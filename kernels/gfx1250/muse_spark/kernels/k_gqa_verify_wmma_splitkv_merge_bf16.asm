@@ -1,0 +1,195 @@
+; ============================================================================
+; muse_spark/kernels/k_gqa_verify_wmma_splitkv_merge_bf16.asm
+; Pass 2 of 2-Pass 96-192 WG Exact 2-Term BF16 WMMA Split-KV GQA
+; 8-WG (B=8 TP8) / 16-WG (B=16 TP8) Online Softmax Merge (base-2 m_s)
+; + Weightless O-Norm (eps=1e-5f) + Sigmoid(attn_gate) -> RNE BF16
+; Target: gfx1250, Wave32
+;
+; EXACT SAME 48B kernarg ABI as k_gqa_splitkv_merge_bf16_w8g.asm:
+; +0x00: u64 out_bf16 (bf16[B, q_heads_pg, 64] = ws.x_bf16)
+; +0x08: u64 partials (ws.sk_partials from k_gqa_verify_wmma_splitkv_bf16)
+; +0x10: u64 attn_gate (f32[B, q_heads_pg, 64])
+; +0x18: u32 total_heads (B * q_heads_pg, e.g. 128 at B=8 TP8, 256 at B=16 TP8)
+; +0x1C: u32 n_splits (number of KV splits from Pass 1, >= 1)
+; +0x20: u64 out_f32 (optional f32[B, q_heads_pg, 64]; 0 = BF16 only)
+; +0x28: u64 _pad
+;
+; Difference vs k_gqa_splitkv_merge_bf16_w8g.asm:
+; - Pass 1 stores m_s already in base-2 (log2) units (matching
+; k_gqa_verify_fused_1k_bf16.asm), so V_EXP_F32(m - m_new) is direct
+; with ZERO log2(e) multiply overhead and exact base-2 parity!
+; - Initializes m_acc = -inf (0xFF800000).
+;
+; Launch: block_x = 512 (16 Wave32s/WG = 1 Wave32 per Q head),
+; grid_x = ((total_heads + 15) / 16) * 512 (8 WGs @ B=8 TP8),
+; lds_bytes = 0, ZERO S_BARRIER.
+; ============================================================================
+bits 64
+%include "gfx1250_strict.inc"
+
+GFX1250_KERNEL_DESC 256, 48, 0, 24, 0, 0x80
+times (256 - 64) db 0
+
+    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_bf16, s[6:7]=partials, s[8:9]=attn_gate, s10=total_heads, s11=n_splits
+    R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=out_f32 (optional, 0=skip)
+
+    ; Extract wave_id = tid_x >> 5 (0..15) and lane_id = tid_x & 31 (0..31)
+    R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 16, 1                    ; s16 = wave_id (0..15)
+    R4_V_AND_B32_E32     0, R_IMM(31), 0            ; v0 = lane_id (0..31)
+
+    ; q_idx = tgid * 16 + wave_id
+    R4_S_LSHL_B32        2, 2, R_IMM(4)             ; tgid * 16
+    R4_S_ADD_CO_U32      2, 2, 16                   ; s2 = q_idx
+
+    R4_S_WAIT_KMCNT      0
+
+    ; Per-wave bounds check: q_idx < total_heads
+    R4_S_CMP_LT_U32      2, 10
+    R4_S_CBRANCH_SCC1    .head_ok
+    R4_S_ENDPGM
+.head_ok:
+
+    ; Advance out_bf16 by q_idx * 128 (64 BF16s = 128B)
+    R4_S_LSHL_B32        16, 2, R_IMM(7)
+    R4_S_ADD_CO_U32      4, 4, 16
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+
+    ; Advance attn_gate by q_idx * 256 (64 F32s = 256B)
+    R4_S_LSHL_B32        16, 2, R_IMM(8)
+    R4_S_ADD_CO_U32      8, 8, 16
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+
+    ; Advance partials to (q_idx * n_splits) * 320
+    R4_S_MOV_B32_LIT     14, 320                    ; s14 = split record stride (320B)
+    R4_S_MUL_I32         16, 2, 11                  ; q_idx * n_splits
+    R4_S_MUL_I32         16, 16, 14                 ; * 320
+    R4_S_ADD_CO_U32      6, 6, 16
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+
+    ; Lane byte offsets (v0 == lane_id in 0..31)
+    R4_V_LSHLREV_B32_E32 1,  R_IMM(3), 0            ; v1 = lane_id * 8 (F32 b64 offset)
+    R4_V_LSHLREV_B32_E32 16, R_IMM(2), 0            ; v16 = lane_id * 4 (BF16 b32 offset)
+
+    ; Initialize online softmax merge accumulators (base-2 m_acc = -inf)
+    R4_V_MOV_B32_E32     4, R_IMM(0)                ; v4 = o0_acc = 0.0f
+    R4_V_MOV_B32_E32     5, R_IMM(0)                ; v5 = o1_acc = 0.0f
+    R4_V_MOV_B32_LIT     6, 0xFF800000              ; v6 = m_acc = -inf (base-2)
+    R4_V_MOV_B32_E32     7, R_IMM(0)                ; v7 = l_acc = 0.0f
+
+    R4_S_MOV_B32         15, 11                     ; s15 = rem_splits = n_splits
+
+    ; --- Base-2 online merge across n_splits (software-pipelined scalar prefetch) ---
+    R4_S_LOAD_B64        20, 6, 256
+.merge_lp:
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32         18, 20                     ; s18 = m_s (base-2)
+    R4_S_MOV_B32         19, 21                     ; s19 = l_s
+    R4_S_SUB_CO_U32      15, 15, R_IMM(1)           ; s15 = splits remaining after this one
+
+    R4_S_CMP_EQ_U32      15, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_prefetch
+    R4_S_LOAD_B64        20, 6, 576
+.no_prefetch:
+
+    R4_S_CMP_EQ_U32      19, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .next_split
+
+    R4_GLOBAL_LOAD_B64   8, 1, 6, 0                 ; v[8:9] = (o0_s, o1_s)
+
+    R4_V_MAX_NUM_F32_E32 13, 18, 6                  ; v13 = m_new = max(m_s, m_acc)
+
+    R4_V_SUB_F32_E32     14, R_VSRC(6), 13          ; m_acc - m_new (already base-2!)
+    R4_V_EXP_F32_E32     14, R_VSRC(14)             ; v14 = alpha = 2^(m_acc - m_new)
+
+    R4_V_SUB_F32_E32     15, 18, 13                 ; m_s - m_new (already base-2!)
+    R4_V_EXP_F32_E32     15, R_VSRC(15)             ; v15 = beta = 2^(m_s - m_new)
+
+    R4_V_MUL_F32_E32     7, R_VSRC(7), 14
+    R4_V_FMAC_F32_E32    7, 19, 15                  ; l_acc = l_acc * alpha + l_s * beta
+
+    R4_S_WAIT_LOADCNT    0
+
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 14
+    R4_V_FMAC_F32_E32    4, R_VSRC(15), 8           ; o0_acc = o0_acc * alpha + o0_s * beta
+
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 14
+    R4_V_FMAC_F32_E32    5, R_VSRC(15), 9           ; o1_acc = o1_acc * alpha + o1_s * beta
+
+    R4_V_MOV_B32_E32     6, R_VSRC(13)              ; m_acc = m_new
+
+.next_split:
+    R4_S_CMP_EQ_U32      15, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .merge_done
+    R4_S_ADD_CO_U32      6, 6, 14                   ; partials += 320
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_BRANCH          .merge_lp
+.merge_done:
+
+    ; --- Fused Epilogue: O-Norm (eps=1e-5f) + Sigmoid(attn_gate) -> RNE BF16 ---
+    R4_GLOBAL_LOAD_B64   8, 1, 8, 0                 ; v[8:9] = (g0, g1)
+
+    ; Final softmax normalization: o /= l_acc
+    R4_V_RCP_F32_E32     7, R_VSRC(7)
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 7            ; v4 = o0
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 7            ; v5 = o1
+
+    ; Per-head weightless O-Norm (head_dim=64, eps=1e-5=0x3727C5AC, ZERO LDS)
+    R4_V_MUL_F32_E32     12, R_VSRC(4), 4           ; v12 = o0^2
+    R4_V_FMAC_F32_E32    12, R_VSRC(5), 5           ; v12 = o0^2 + o1^2
+    R4_WAVE32_SUM_F32    12, 13                     ; lane 0 = sum_sq across all 64 dims
+    R4_V_READFIRSTLANE_B32 28, 12                   ; s28 = sum_sq
+    R4_V_MOV_B32_E32     12, 28                     ; broadcast sum_sq
+    R4_V_MUL_F32_LIT     12, 0x3C800000, 12         ; mean_sq = sum_sq * (1/64.0f)
+    R4_V_ADD_F32_LIT     12, 0x3727C5AC, 12         ; mean_sq + 1e-5f
+    R4_V_RSQ_F32_E32     12, R_VSRC(12)             ; inv_rms
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 12           ; v4 = norm_o0
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 12           ; v5 = norm_o1
+
+    ; Prepare sigmoid & BF16 RNE constants
+    R4_S_MOV_B32_LIT     25, 0xBFB8AA3B             ; s25 = -log2(e)
+    R4_S_MOV_B32_LIT     28, 0x00007FFF             ; s28 = BF16 RNE rounding bias
+    R4_S_MOV_B32_LIT     31, 0x07060302             ; s31 = V_PERM_B32 BF16 pack selector
+
+    ; Wait for attn_gate (g0, g1) and apply sigmoid(g)
+    R4_S_WAIT_LOADCNT    0
+
+    R4_V_MUL_F32_E32     8, 25, 8                   ; -g0 * log2(e)
+    R4_V_EXP_F32_E32     8, R_VSRC(8)               ; exp(-g0)
+    R4_V_ADD_F32_E32     8, R_F1, 8                 ; 1.0 + exp(-g0)
+    R4_V_RCP_F32_E32     8, R_VSRC(8)               ; sigmoid(g0)
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 8            ; v4 = norm_o0 * sigmoid(g0)
+
+    R4_V_MUL_F32_E32     9, 25, 9                   ; -g1 * log2(e)
+    R4_V_EXP_F32_E32     9, R_VSRC(9)               ; exp(-g1)
+    R4_V_ADD_F32_E32     9, R_F1, 9                 ; 1.0 + exp(-g1)
+    R4_V_RCP_F32_E32     9, R_VSRC(9)               ; sigmoid(g1)
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 9            ; v5 = norm_o1 * sigmoid(g1)
+
+    ; Optional F32 output store (if out_f32 != 0)
+    R4_S_OR_B32          16, 12, 13
+    R4_S_CMP_EQ_U32      16, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .pack_bf16
+    R4_S_LSHL_B32        16, 2, R_IMM(8)            ; q_idx * 256
+    R4_S_ADD_CO_U32      12, 12, 16
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+    R4_GLOBAL_STORE_B32  1, 4, 12, 0                ; out_f32[q_idx, 2*lane]
+    R4_GLOBAL_STORE_B32  1, 5, 12, 4                ; out_f32[q_idx, 2*lane + 1]
+
+.pack_bf16:
+    ; Round-to-nearest-even BF16 pack via V_PERM_B32
+    R4_V_LSHRREV_B32_E32 14, R_IMM(16), 4
+    R4_V_AND_B32_E32     14, R_IMM(1), 14
+    R4_V_ADD_NC_U32_E32  4, 28, 4
+    R4_V_ADD_NC_U32_E32  4, R_VSRC(14), 4
+
+    R4_V_LSHRREV_B32_E32 15, R_IMM(16), 5
+    R4_V_AND_B32_E32     15, R_IMM(1), 15
+    R4_V_ADD_NC_U32_E32  5, 28, 5
+    R4_V_ADD_NC_U32_E32  5, R_VSRC(15), 5
+
+    R4_V_PERM_B32        4, R_VSRC(5), R_VSRC(4), 31
+    R4_GLOBAL_STORE_B32  16, 4, 4, 0                ; out_bf16[tok, q_h, 2*l..2*l+1]
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM

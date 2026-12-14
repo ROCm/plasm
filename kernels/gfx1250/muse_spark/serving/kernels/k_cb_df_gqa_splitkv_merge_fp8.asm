@@ -1,0 +1,259 @@
+; ============================================================================
+; serving/kernels/k_cb_df_gqa_splitkv_merge_fp8.asm
+; FlashDecoding LSE Merge for Batched DFlash2 GQA (d=128, n_q=8)
+; + Direct Per-Token Dynamic OCP FP8 E4M3 Quantization (or BF16 if out_scale==0)!
+; Eliminates separate quant_bf16_to_fp8 dispatch before DFlash2 o_proj!
+; Target: gfx1250, Wave32, 256 threads/WG = 1 token = 8 heads x 128 dims
+;
+; Kernarg (48B):
+; +0x00: u64 out_ptr (u8[M_df, 1024] if out_scale!=0, else bf16[M_df, 1024])
+; +0x08: u64 out_scale (f32[M_df], or 0 for BF16 output)
+; +0x10: u64 O_part (f32[c_active * n_splits, 8, 8, 128])
+; +0x18: u64 ml_part (f32[c_active * n_splits, 8, 8, 2])
+; +0x20: u32 M_df (c_active * 8)
+; +0x24: u32 n_splits (2, 3, or 4)
+; +0x28: u64 _pad
+;
+; Launch: block_x = 256, grid_x = M_df * 256, lds_bytes = 32, vgprs = 32
+; ============================================================================
+bits 64
+%include "gfx1250_strict.inc"
+
+%macro G1250_V_CVT_PK_FP8_F32_LO 3
+    dd (0xD7690000 | ((%1) & 0xFF))
+    dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
+%endmacro
+
+%macro G1250_V_CVT_PK_FP8_F32_HI 3
+    dd (0xD7694000 | ((%1) & 0xFF))
+    dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
+%endmacro
+
+%macro PACK_2F32_BF16 3 ; vdst, vlo, vhi (scratch v14, v15; s28=0x7FFF, s29=0xFFFF0000)
+    R4_V_LSHRREV_B32_E32 14, R_IMM(16), (%2)
+    R4_V_AND_B32_E32     14, R_IMM(1), 14
+    R4_V_ADD_NC_U32_E32  15, 28, (%2)
+    R4_V_ADD_NC_U32_E32  15, R_VSRC(14), 15
+    R4_V_LSHRREV_B32_E32 15, R_IMM(16), 15
+
+    R4_V_LSHRREV_B32_E32 14, R_IMM(16), (%3)
+    R4_V_AND_B32_E32     14, R_IMM(1), 14
+    R4_V_ADD_NC_U32_E32  (%1), 28, (%3)
+    R4_V_ADD_NC_U32_E32  (%1), R_VSRC(14), (%1)
+    R4_V_AND_B32_E32     (%1), 29, (%1)
+    R4_V_OR_B32_E32      (%1), R_VSRC(%1), 15
+%endmacro
+
+GFX1250_KERNEL_DESC 256, 48, 32, 32, 0, 0x80
+times (256 - 64) db 0
+
+    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0..M_df-1)
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out, s[6:7]=out_scale, s[8:9]=O_part, s[10:11]=ml_part
+    R4_S_LOAD_B64        12, 0, 32                  ; s12=M_df, s13=n_splits
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_CMP_LT_U32      2, 12
+    R4_S_CBRANCH_SCC1    .in_bounds
+    R4_S_ENDPGM
+.in_bounds:
+
+    ; req_idx = tok >> 3 (s14), m_in_blk = tok & 7 (s15), h = wave_id (s16)
+    R4_S_LSHR_B32        14, 2, R_IMM(3)
+    R4_S_AND_B32         15, 2, R_IMM(7)
+    R4_V_LSHRREV_B32_E32 3, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 16, 3                    ; s16 = h (0..7)
+    R4_V_AND_B32_E32     1, R_IMM(31), 0            ; v1 = lane (0..31)
+    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 1             ; v2 = lane * 16 (F32 B128 off within head)
+
+    ; Base tgid = req_idx * n_splits -> s17
+    R4_S_MUL_I32         17, 14, 13
+    ; O_part base = O_part + (tgid_base << 15) + (m_in_blk << 12) + (h << 9)
+    R4_S_LSHL_B32        18, 17, R_IMM(15)
+    R4_S_LSHL_B32        19, 15, R_IMM(12)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_LSHL_B32        19, 16, R_IMM(9)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_ADD_CO_U32      8,  8,  18
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+
+    ; ml_part base = ml_part + (tgid_base << 9) + (m_in_blk << 6) + (h << 3)
+    R4_S_LSHL_B32        18, 17, R_IMM(9)
+    R4_S_LSHL_B32        19, 15, R_IMM(6)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_LSHL_B32        19, 16, R_IMM(3)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_ADD_CO_U32      10, 10, 18
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+
+    R4_S_MOV_B32_LIT     24, 32768                  ; O_part split stride
+    R4_S_MOV_B32_LIT     25, 512                    ; ml_part split stride
+
+    ; Pass 1: find m_max across s = 0..n_splits-1 -> v3
+    R4_V_MOV_B32_LIT     3, 0xFF800000
+    R4_S_MOV_B32         20, 10
+    R4_S_MOV_B32         21, 11
+    R4_S_MOV_B32         22, R_IMM(0)
+.p1_lp:
+    R4_S_CMP_LT_U32      22, 13
+    R4_S_CBRANCH_SCC0    .p1_done
+    R4_S_LOAD_B64        26, 20, 0                  ; s26=m_s, s27=l_s
+    R4_S_WAIT_KMCNT      0
+    R4_V_MOV_B32_E32     10, 26
+    R4_V_MAX_NUM_F32_E32 3, R_VSRC(3), 10
+    R4_S_ADD_CO_U32      20, 20, 25
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+    R4_S_ADD_CO_U32      22, 22, R_IMM(1)
+    R4_S_BRANCH          .p1_lp
+.p1_done:
+
+    ; Pass 2: accumulate O_acc in v[4..7] and l_tot in v8
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_MOV_B32_E32     5, R_IMM(0)
+    R4_V_MOV_B32_E32     6, R_IMM(0)
+    R4_V_MOV_B32_E32     7, R_IMM(0)
+    R4_V_MOV_B32_E32     8, R_IMM(0)
+
+    R4_S_MOV_B32         18, 8
+    R4_S_MOV_B32         19, 9
+    R4_S_MOV_B32         20, 10
+    R4_S_MOV_B32         21, 11
+    R4_S_MOV_B32         22, R_IMM(0)
+.p2_lp:
+    R4_S_CMP_LT_U32      22, 13
+    R4_S_CBRANCH_SCC0    .p2_done
+    R4_S_LOAD_B64        26, 20, 0                  ; s26=m_s, s27=l_s
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .p2_next
+
+    R4_GLOBAL_LOAD_B128  12, 2, 18, 0
+    R4_V_SUB_F32_E32     10, 26, 3
+    R4_V_EXP_F32_E32     10, R_VSRC(10)             ; w_s = exp2(m_s - m_max)
+    R4_V_FMAC_F32_E32    8, 27, 10                  ; l_tot += w_s * l_s
+    R4_S_WAIT_LOADCNT    0
+    R4_V_FMAC_F32_E32    4, R_VSRC(10), 12
+    R4_V_FMAC_F32_E32    5, R_VSRC(10), 13
+    R4_V_FMAC_F32_E32    6, R_VSRC(10), 14
+    R4_V_FMAC_F32_E32    7, R_VSRC(10), 15
+
+.p2_next:
+    R4_S_ADD_CO_U32      18, 18, 24
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    R4_S_ADD_CO_U32      20, 20, 25
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+    R4_S_ADD_CO_U32      22, 22, R_IMM(1)
+    R4_S_BRANCH          .p2_lp
+.p2_done:
+
+    ; Normalize O_acc *= rcp(l_tot)
+    R4_V_RCP_F32_E32     8, R_VSRC(8)
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 8
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 8
+    R4_V_MUL_F32_E32     6, R_VSRC(6), 8
+    R4_V_MUL_F32_E32     7, R_VSRC(7), 8
+
+    ; Check if out_scale != 0 -> FP8 output, else BF16 output
+    R4_S_OR_B32          23, 6, 7
+    R4_S_CMP_EQ_U32      23, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .out_bf16
+
+    ; --- Direct FP8 E4M3 Output ---
+    R4_S_MOV_B32_LIT     28, 0x7FFFFFFF
+    R4_V_AND_B32_E32     9,  28, 4
+    R4_V_AND_B32_E32     10, 28, 5
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9), 10
+    R4_V_AND_B32_E32     10, 28, 6
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9), 10
+    R4_V_AND_B32_E32     10, 28, 7
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9), 10
+
+    %assign _xor 16
+    %rep 5
+    R4_V_XOR_B32_E32     10, R_IMM(_xor), 1
+    R4_V_LSHLREV_B32_E32 10, R_IMM(2), 10
+    R4_DS_BPERMUTE_B32   11, 10, 9
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 9, R_VSRC(9), 11
+    %assign _xor _xor >> 1
+    %endrep
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
+    R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .sk_lds
+    R4_S_LSHL_B32        28, 16, R_IMM(2)
+    R4_V_MOV_B32_E32     10, 28
+    R4_DS_STORE_B32      10, 9, 0
+    R4_S_WAIT_DSCNT      0
+.sk_lds:
+    R4_S_MOV_B32         S_EXEC_LO, 29
+    R4_S_BARRIER
+
+    R4_V_MOV_B32_E32     10, R_IMM(0)
+    R4_DS_LOAD_B32       9,  10, 0
+    R4_DS_LOAD_B32       11, 10, 4
+    R4_DS_LOAD_B32       12, 10, 8
+    R4_DS_LOAD_B32       13, 10, 12
+    R4_DS_LOAD_B32       14, 10, 16
+    R4_DS_LOAD_B32       15, 10, 20
+    R4_DS_LOAD_B32       16, 10, 24
+    R4_DS_LOAD_B32       17, 10, 28
+    R4_S_WAIT_DSCNT      0
+
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  11
+    R4_V_MAX_NUM_F32_E32 12, R_VSRC(12), 13
+    R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 17
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  12
+    R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 16
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  14         ; v9 = amax
+
+    R4_S_MOV_B32_LIT     28, 0x43DC0000             ; 440.0f
+    R4_S_MOV_B32_LIT     29, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 9
+    R4_V_MUL_F32_E32     10, 29, 9
+    R4_V_MOV_B32_E32     11, R_F1
+    R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 11         ; scale
+    R4_V_RCP_F32_E32     12, R_VSRC(9)
+    R4_V_MUL_F32_E32     12, 28, 12
+    R4_V_CNDMASK_B32_E32 12, R_VSRC(12), 11         ; inv_scale
+
+    ; Thread 0 stores out_scale[tok]
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .sk_sc
+    R4_S_LSHL_B32        28, 2, R_IMM(2)
+    R4_V_MOV_B32_E32     13, 28
+    R4_GLOBAL_STORE_B32  13, 10, 6, 0
+.sk_sc:
+    R4_S_MOV_B32         S_EXEC_LO, 29
+
+    ; out_fp8 += tok * 1024; store 4 FP8s at tid * 4
+    R4_S_LSHL_B32        28, 2, R_IMM(10)
+    R4_S_ADD_CO_U32      4, 4, 28
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_V_LSHLREV_B32_E32 14, R_IMM(2), 0
+
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 12
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 12
+    R4_V_MUL_F32_E32     6, R_VSRC(6), 12
+    R4_V_MUL_F32_E32     7, R_VSRC(7), 12
+    G1250_V_CVT_PK_FP8_F32_LO 13, 4, 5
+    G1250_V_CVT_PK_FP8_F32_HI 13, 6, 7
+    R4_GLOBAL_STORE_B32  14, 13, 4, 0
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+
+.out_bf16:
+    ; out_bf16 += tok * 2048; store 4 BF16s (8B) at tid * 8
+    R4_S_LSHL_B32        28, 2, R_IMM(11)
+    R4_S_ADD_CO_U32      4, 4, 28
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_MOV_B32_LIT     28, 0x00007FFF
+    R4_S_MOV_B32_LIT     29, 0xFFFF0000
+    R4_V_LSHLREV_B32_E32 10, R_IMM(3), 0
+    PACK_2F32_BF16       12, 4, 5
+    PACK_2F32_BF16       13, 6, 7
+    R4_GLOBAL_STORE_B32  10, 12, 4, 0
+    R4_GLOBAL_STORE_B32  10, 13, 4, 4
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM

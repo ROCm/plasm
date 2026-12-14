@@ -49,7 +49,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ```text
 plasm/
-├── toolchain/                  # Pure NASM gfx1201 ISA macros (rdna4_gfx12.inc) & disassembler/verifier (rdna.py)
+├── toolchain/                  # Pure NASM gfx1201 ISA macros (rdna4_gfx12.inc) & disassembler/verifier (amdgpu.py)
 ├── baremetal/
 │   ├── efi/                    # Clean-room AMD-only PIC PE32+ UEFI scaffold (entry, pci_acpi, runtime, console, state)
 │   ├── drivers/amd_gfx12/      # Cold-boot Navi 48 driver (M0 probe, M1 PSP/SMU, M2 MEC/GPUVM, M3 Qwen3, Qwen4)
@@ -71,8 +71,8 @@ plasm/
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash
 cd baremetal
-make -j qwen4-dflash2-efi  # Assembles & rdna.py-verifies all 66 Wave32 kernels + builds build/BOOTX64_QWEN4_DFLASH2.EFI
-make -j qwen4-efi          # Assembles & rdna.py-verifies all 55 Wave32 kernels + builds build/BOOTX64_QWEN4.EFI
+make -j qwen4-dflash2-efi  # Assembles & amdgpu.py-verifies all 66 Wave32 kernels + builds build/BOOTX64_QWEN4_DFLASH2.EFI
+make -j qwen4-efi          # Assembles & amdgpu.py-verifies all 55 Wave32 kernels + builds build/BOOTX64_QWEN4.EFI
 make test-gpuvm            # Offline 4-level GFX12 GPUVM unit test
 ```
 

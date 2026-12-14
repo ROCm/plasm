@@ -30,7 +30,7 @@
   <text x="50" y="157" fill="#94a3b8" font-size="10">NASM macros: SOP/VOP/VOP3/VOPD/WMMA/FLAT/LDS</text>
 
   <rect x="386" y="126" width="330" height="38" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
-  <text x="400" y="143" fill="#e2e8f0" font-size="12" font-weight="700">rdna.py</text>
+  <text x="400" y="143" fill="#e2e8f0" font-size="12" font-weight="700">amdgpu.py</text>
   <text x="400" y="157" fill="#94a3b8" font-size="10">Standalone gfx1201 disassembler &amp; ISA verifier</text>
 
   <rect x="736" y="126" width="348" height="38" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>

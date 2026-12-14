@@ -1,0 +1,66 @@
+BUILD := build
+ARCH ?= gfx1250
+OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
+
+KERNELS := \
+	k_df_gqa_128 \
+	k_df_gqa_merge_128 \
+	k_df_dyn_conv \
+	k_df_qk_norm_rope_128 \
+	k_df_swiglu_bf16 \
+	k_df_reduce_splitk_w8g \
+	k_df_lamport_ar_8gpu_w16g \
+	k_df_dyn_conv_res_rmsnorm \
+	k_df_gqa_128_w8g \
+	k_df_lmhead_argmax_w8g \
+	k_df_gemm_bf16_n128_tdm_sig \
+	k_df_qkv_norm_rope_128 \
+	k_df_swiglu_gu_bf16 \
+	k_df_quant_bf16_to_fp8 \
+	k_df_gemm_fp8_n128_tdm_sig \
+	k_df_gemm_fp8_wmma_n128_tdm_sig \
+	k_df_bf16_to_fp8 \
+	k_df_quant_act_bf16_to_fp8 \
+	k_df_rmsnorm_fp8 \
+	k_df_taps_f32_to_fp8
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
+
+NASM_ELF_FLAGS := -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I../.. -I. -f elf64
+
+.PHONY: all verify clean kernel-bins
+
+all: $(KERNEL_BINS) $(BUILD)/safetensors_dflash2.o $(BUILD)/dflash2_runner.o $(BUILD)/test_dflash2_bench.o $(BUILD)/test_dflash2_bench
+
+# Every draft kernel dflash2_runner.asm can load; built by the top-level `make all`.
+kernel-bins: $(KERNEL_BINS)
+
+$(BUILD):
+	mkdir -p $@
+
+../build/kfd_mgpu.o: ../../kfd_mgpu.asm ../../kfd_consts.inc
+	$(MAKE) -C .. build/kfd_mgpu.o
+
+$(BUILD)/%.bin: kernels/%.asm ../../../../toolchain/gfx1250_strict.inc ../../../../toolchain/rdna4_gfx12.inc | $(BUILD)
+	nasm -Wall -Werror -I ../../../../toolchain -f bin $< -o $@
+
+$(BUILD)/safetensors_dflash2.o: safetensors_dflash2.asm dflash2_consts.inc ../../kfd_consts.inc | $(BUILD)
+	nasm $(NASM_ELF_FLAGS) $< -o $@
+
+$(BUILD)/dflash2_runner.o: dflash2_runner.asm dflash2_consts.inc ../../kfd_consts.inc | $(BUILD)
+	nasm $(NASM_ELF_FLAGS) $< -o $@
+
+$(BUILD)/test_dflash2_bench.o: test_dflash2_bench.asm dflash2_consts.inc ../../kfd_consts.inc | $(BUILD)
+	nasm $(NASM_ELF_FLAGS) $< -o $@
+
+$(BUILD)/test_dflash2_bench: $(BUILD)/test_dflash2_bench.o $(BUILD)/dflash2_runner.o $(BUILD)/safetensors_dflash2.o ../build/kfd_mgpu.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+verify: all
+	@for k in $(KERNELS); do \
+		python3 ../../../../toolchain/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+	done
+	! readelf -lW $(BUILD)/test_dflash2_bench | grep -q INTERP
+	readelf -lW $(BUILD)/test_dflash2_bench | grep GNU_STACK
+
+clean:
+	rm -rf $(BUILD)

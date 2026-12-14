@@ -27,7 +27,7 @@ $(BUILD)/bench_dflash2: $(BUILD)/bench_dflash2.o $(BUILD)/kfd.o
 verify: $(KERNEL_BINS) $(BUILD)/bench_dflash2
 	@for k in $(KERNELS); do \
 		echo -n "$$k: "; \
-		python3 ../../../toolchain/rdna.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 ../../../toolchain/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
 	done
 	! readelf -lW $(BUILD)/bench_dflash2 | grep -q INTERP
 	readelf -lW $(BUILD)/bench_dflash2 | grep GNU_STACK

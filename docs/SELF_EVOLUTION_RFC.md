@@ -260,6 +260,6 @@ Because Plasm's `DFlash2` engine overlaps **Zen 5 L3-resident drafting** (`--dra
 
 | Phase | Environment | Deliverables | First Target |
 |---|---|---|---|
-| **Phase A** | Linux `/dev/kfd` + `mmap` | `KSlot` + `OpStep[]` registry, Gates 2–4 harness (`sigsetjmp` + KFD fence timeout + composite fusion parity + GPU timestamps), optional Tier-2 external API relay, bootstrap emitter oracle (`llvm-mc` / `rdna.py`). | Optimize & fuse `qwen4-exl3` (`122.95 tok/s` scalar FP16 trellis → vectorized/fused RDNA4) and `dflash2_cpu`. |
+| **Phase A** | Linux `/dev/kfd` + `mmap` | `KSlot` + `OpStep[]` registry, Gates 2–4 harness (`sigsetjmp` + KFD fence timeout + composite fusion parity + GPU timestamps), optional Tier-2 external API relay, bootstrap emitter oracle (`llvm-mc` / `amdgpu.py`). | Optimize & fuse `qwen4-exl3` (`122.95 tok/s` scalar FP16 trellis → vectorized/fused RDNA4) and `dflash2_cpu`. |
 | **Phase B** | Zero-external-tool Linux | Self-contained `uasm_x86` and `uasm_gfx12` in-memory assemblers + Gate 1 static verifier (100% `llvm-objdump` verified) + `corpus.jsonl` self-distillation. | Autonomous multi-round local evolution with periodic Tier-2 frontier escalation. |
 | **Phase C** | Bare-Metal UEFI (`BOOTX64_PLASM.EFI`) | Plug `KSlot`/`OpStep[]`, `uasm_*`, IDT fault trap, PM4 ring-reset timeout, and optional `vsock` relay directly into the clean-room AMD UEFI OS. | Zero-OS live self-evolving `Qwen4-35B-A3B` on R9700 + Zen 5. |

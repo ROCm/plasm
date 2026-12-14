@@ -78,7 +78,7 @@ $(BUILD)/qwen4_dflash2_kfd_cpu: $(BUILD)/dflash2_main_crt.o $(BUILD)/gguf_qwen4.
 
 verify: $(ALL_BINS) $(BUILD)/qwen4_dflash2_kfd
 	@for k in $(Q4_KERNELS) $(DF_KERNELS); do \
-		python3 ../../../toolchain/rdna.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 ../../../toolchain/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
 	done
 	! readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep -q INTERP
 	readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep GNU_STACK

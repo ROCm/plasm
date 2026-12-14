@@ -1,6 +1,6 @@
 # EXL3 Pure-NASM `gfx1201` Kernel ABI Contract (`qwen4-exl3`)
 
-All kernels are pure hand-assembled `gfx1201` RDNA4 NASM, 256-byte HSA descriptor header, `0 invalid instructions` via `rdna.py --skip-desc 256`.
+All kernels are pure hand-assembled `gfx1201` RDNA4 NASM, 256-byte HSA descriptor header, `0 invalid instructions` via `amdgpu.py --skip-desc 256`.
 
 ## 1. `k_exl3_had128_suh.asm` (Pre-rotation: `x_h[t, k] = fp16(H_128(x[t] * suh)[k])`)
 - **Kernarg (32B):**

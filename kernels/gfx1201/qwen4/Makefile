@@ -44,7 +44,7 @@ $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwe
 
 verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 	@for k in $(KERNELS); do \
-		python3 ../../../toolchain/rdna.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 ../../../toolchain/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
 	done
 	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
 	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK

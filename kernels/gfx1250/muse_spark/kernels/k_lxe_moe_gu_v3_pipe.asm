@@ -1,0 +1,1055 @@
+; ============================================================================
+; muse_spark/kernels/k_moe_grouped_gu_highbw_v3.asm
+; Zero-Stall Async w_table + Early TDM Issue + Compacted Active-Only Persistent
+; + Full-K Scale Preload (SCALE_MODE=2) High-BW Grouped MoE MXFP4
+; Gate+Up+SwiGLU + In-Epilogue OCP MXFP4 Quant Kernel
+; (GFX1250, ZERO Barriers, 100% identical 96B kernarg ABI!)
+;
+; Compile-time parameters (-D...):
+; WAVES_PER_WG : 1 (N_TILE=32), 2 (N_TILE=64, default), 4 (N_TILE=128)
+; STAGES : 2 (default) or 3
+; SCALE_MODE : 0 (per-stage TDM scales) or 2 (Full-K Scale Preload, default)
+; WS_PAD : 0 (128B/row, default) or 1 (144B/row)
+; TDM_FLAGS : TDM_FLAG_TH_NT (default) or TDM_FLAG_DEFAULT
+; TDM_SCALE_FLAGS : TDM_FLAG_DEFAULT (default) or TDM_FLAG_TH_NT
+; PERSIST_WGS : 0 (static grid) or >0 (compacted active-only persistent WGs)
+; TILE_ORDER : 0 (slot-major, default) or 1 (N-major)
+; ============================================================================
+bits 64
+%include "gfx1250_strict.inc"
+
+%ifndef TDM_FLAGS
+%define TDM_FLAGS       TDM_FLAG_TH_NT
+%endif
+
+%ifndef TDM_SCALE_FLAGS
+%define TDM_SCALE_FLAGS TDM_FLAG_TH_NT
+%endif
+
+%ifndef WAVES_PER_WG
+%define WAVES_PER_WG    2
+%endif
+
+%ifndef STAGES
+%define STAGES          2
+%endif
+
+%ifndef SCALE_MODE
+%define SCALE_MODE      2
+%endif
+
+%ifndef WS_PAD
+%define WS_PAD          0
+%endif
+
+%ifndef PERSIST_WGS
+%define PERSIST_WGS     0
+%endif
+
+%ifndef TILE_ORDER
+%define TILE_ORDER      0
+%endif
+
+%if WAVES_PER_WG == 1
+    %define N_TILE          32
+    %define N_TILE_SHIFT    5
+%elif WAVES_PER_WG == 2
+    %define N_TILE          64
+    %define N_TILE_SHIFT    6
+%elif WAVES_PER_WG == 4
+    %define N_TILE          128
+    %define N_TILE_SHIFT    7
+%else
+    %error "WAVES_PER_WG must be 1, 2, or 4"
+%endif
+
+%if STAGES != 2 && STAGES != 3
+    %error "STAGES must be 2 or 3"
+%endif
+
+%define SUBTILES        2               ; 32 cols/wave = 1 exact MXFP4 g=32 block
+%define ROWS_PER_WAVE   32
+%define WAVE_ROW_SHIFT  5
+%define VGPR_COUNT      80
+
+%define W_LDS_ROW_STRIDE    144
+%define W_SUBTILE_BYTES     (16 * W_LDS_ROW_STRIDE)             ; 2304 B
+%define W_STAGE_BYTES       (ROWS_PER_WAVE * W_LDS_ROW_STRIDE)  ; 4608 B
+%define WS_SUBTILE_BYTES    (16 * 8)                            ; 128 B
+%define WS_STAGE_BYTES      (ROWS_PER_WAVE * 8)                 ; 256 B
+%define W_U_OFF             W_STAGE_BYTES                       ; 4608 B
+
+%if SCALE_MODE == 0
+    %define WS_G_OFF        (2 * W_STAGE_BYTES)                 ; 9216 B
+    %define WS_U_OFF        (WS_G_OFF + WS_STAGE_BYTES)         ; 9472 B
+    %define STAGE_BYTES     (WS_U_OFF + WS_STAGE_BYTES)         ; 9728 B
+    %define WAVE_LDS_BYTES  (STAGES * STAGE_BYTES)
+    %define OPS_PER_STAGE   4
+    %define OPS_HALF_STAGE  2
+%elif SCALE_MODE == 2
+    %define STAGE_BYTES     (2 * W_STAGE_BYTES)                 ; 9216 B
+    %define WS_PRELOAD_OFF  (STAGES * STAGE_BYTES)              ; after all W stages
+    %if WS_PAD == 0
+        %define WS_PRE_ROW_STRIDE   128
+        %define WS_PRE_SUB_BYTES    (16 * 128)                  ; 2048 B
+        %define WS_PRE_MAT_BYTES    (ROWS_PER_WAVE * 128)       ; 4096 B
+        %define WS_PRE_D1_DW0       TDM_WS_D1_DW0
+    %else
+        %define WS_PRE_ROW_STRIDE   144
+        %define WS_PRE_SUB_BYTES    (16 * 144)                  ; 2304 B
+        %define WS_PRE_MAT_BYTES    (ROWS_PER_WAVE * 144)       ; 4608 B
+        %define WS_PRE_D1_DW0       TDM_W_D1_DW0
+    %endif
+    %define WAVE_LDS_BYTES  (WS_PRELOAD_OFF + 2 * WS_PRE_MAT_BYTES)
+    %define OPS_PER_STAGE   2
+    %define OPS_HALF_STAGE  1
+%else
+    %error "SCALE_MODE must be 0 or 2"
+%endif
+
+%define LDS_TOTAL_BYTES     (WAVES_PER_WG * WAVE_LDS_BYTES)
+
+; TDM D1[0]: data_size=0 (u8), pad_en=1, interval=128B (enc=4), pad=16B (enc=3)
+%define TDM_W_D1_DW0        0x07100000
+%define TDM_WS_D1_DW0       0x00000000
+
+; Async w_table & persistent compaction SGPRs (all < 96, untouched by K-loop!)
+; s[72:79] = async w_table[slot, 0..7]
+; s[80:87] = async w_table[slot, 8..15]
+%define S_ACT_LO            88
+%define S_ACT_HI            89
+%define S_N_ACT             90
+%define S_WTAB_OFF          91
+
+%macro G1250_GLOBAL_STORE_B8 4      ; vaddr, vdata, saddr, offset
+    dd (0xEE060000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+; ============================================================================
+; Helper Macros
+; ============================================================================
+
+%macro ISSUE_TDM_WG 1 ; stage_idx
+    R4_S_MOV_B32         33, (68 + (%1))            ; D0_Wg[1] = stage_base
+%if SCALE_MODE == 0
+    R4_S_ADD_CO_U32      37, (68 + (%1)), 65        ; D0_Wgs[1] = stage_base + 9216
+%endif
+    G1250_TENSOR_LOAD_TO_LDS 32, 40, TDM_FLAGS      ; Wg (32 x 128 B -> LDS)
+%if SCALE_MODE == 0
+    G1250_TENSOR_LOAD_TO_LDS 36, 48, TDM_SCALE_FLAGS ; Wgs (32 x 8 B -> LDS)
+%endif
+    R4_S_ADD_CO_U32      34, 34, 67                 ; Wg_ptr_lo += 128
+    R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
+%if SCALE_MODE == 0
+    R4_S_ADD_CO_U32      38, 38, R_IMM(8)           ; Wgs_ptr_lo += 8
+    R4_S_ADD_CO_CI_U32   39, 39, R_IMM(0)
+%endif
+%endmacro
+
+%macro ISSUE_TDM_WU 1 ; stage_idx
+    R4_S_ADD_CO_U32      57, (68 + (%1)), 64        ; D0_Wu[1] = stage_base + 4608
+%if SCALE_MODE == 0
+    R4_S_ADD_CO_U32      61, (68 + (%1)), 66        ; D0_Wus[1] = stage_base + 9472
+%endif
+    G1250_TENSOR_LOAD_TO_LDS 56, 40, TDM_FLAGS      ; Wu (32 x 128 B -> LDS)
+%if SCALE_MODE == 0
+    G1250_TENSOR_LOAD_TO_LDS 60, 48, TDM_SCALE_FLAGS ; Wus (32 x 8 B -> LDS)
+%endif
+    R4_S_ADD_CO_U32      58, 58, 67                 ; Wu_ptr_lo += 128
+    R4_S_ADD_CO_CI_U32   59, 59, R_IMM(0)
+%if SCALE_MODE == 0
+    R4_S_ADD_CO_U32      62, 62, R_IMM(8)           ; Wus_ptr_lo += 8
+    R4_S_ADD_CO_CI_U32   63, 63, R_IMM(0)
+%endif
+%endmacro
+
+%macro ISSUE_TDM_STAGE 1 ; stage_idx
+    ISSUE_TDM_WG %1
+    ISSUE_TDM_WU %1
+%endmacro
+
+%macro PREFETCH_A_KH0 0
+    R4_GLOBAL_LOAD_B128  10, 3, 8,  0
+    R4_GLOBAL_LOAD_B128  14, 3, 8,  16
+    R4_GLOBAL_LOAD_B32   9,  4, 10, 0
+    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%endmacro
+
+%macro CONSUME_TDM_STAGE 3 ; stage_idx, wu_wait_cnt, reissue_flag
+    R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5          ; v7 = stage_base + v_W_lds_base
+%if SCALE_MODE == 0
+    R4_V_ADD_NC_U32_E32  8, (68 + (%1)), 6          ; v8 = stage_base + v_Ws_lds_base
+    %define _WSG0    WS_G_OFF
+    %define _WSU0    WS_U_OFF
+    %define _WSG1    (WS_G_OFF + WS_SUBTILE_BYTES)
+    %define _WSU1    (WS_U_OFF + WS_SUBTILE_BYTES)
+%else
+    ; SCALE_MODE == 2: v8 already points to Wgs[0, k_tile] in LDS!
+    %define _WSG0    0
+    %define _WSU0    WS_PRE_MAT_BYTES
+    %define _WSG1    WS_PRE_SUB_BYTES
+    %define _WSU1    (WS_PRE_MAT_BYTES + WS_PRE_SUB_BYTES)
+%endif
+
+    R4_DS_LOAD_B128      18, 7, 0
+    R4_DS_LOAD_B128      22, 7, 16
+    R4_DS_LOAD_B32       34, 8, _WSG0
+
+    R4_GLOBAL_LOAD_B128  36, 3, 8,  0
+    R4_GLOBAL_LOAD_B128  40, 3, 8,  16
+    R4_GLOBAL_LOAD_B32   44, 4, 10, 0
+    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+
+    G1250_S_WAIT_TENSORCNT (%2)
+
+    R4_DS_LOAD_B128      26, 7, W_U_OFF
+    R4_DS_LOAD_B128      30, 7, (W_U_OFF + 16)
+    R4_DS_LOAD_B32       35, 8, _WSU0
+
+    R4_S_WAIT_LOADCNT    3
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  28
+    R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 48, 10, 18, 48, 9, 34
+
+    R4_DS_LOAD_B128      18, 7, W_SUBTILE_BYTES
+    R4_DS_LOAD_B128      22, 7, (W_SUBTILE_BYTES + 16)
+    R4_DS_LOAD_B32       34, 8, _WSG1
+
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 56, 10, 26, 56, 9, 35
+
+    R4_DS_LOAD_B128      26, 7, (W_U_OFF + W_SUBTILE_BYTES)
+    R4_DS_LOAD_B128      30, 7, (W_U_OFF + W_SUBTILE_BYTES + 16)
+    R4_DS_LOAD_B32       35, 8, _WSU1
+
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 10, 18, 64, 9, 34
+
+    R4_DS_LOAD_B128      18, 7, 64
+    R4_DS_LOAD_B128      22, 7, 80
+    R4_DS_LOAD_B32       34, 8, (_WSG0 + 4)
+
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 10, 26, 72, 9, 35
+
+    R4_DS_LOAD_B128      26, 7, (W_U_OFF + 64)
+    R4_DS_LOAD_B128      30, 7, (W_U_OFF + 80)
+    R4_DS_LOAD_B32       35, 8, (_WSU0 + 4)
+
+    R4_S_WAIT_LOADCNT    0
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        44, R_VSRC(44), R_VSRC(44), 28
+    R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 48, 36, 18, 48, 44, 34
+
+    R4_DS_LOAD_B128      18, 7, (W_SUBTILE_BYTES + 64)
+    R4_DS_LOAD_B128      22, 7, (W_SUBTILE_BYTES + 80)
+    R4_DS_LOAD_B32       34, 8, (_WSG1 + 4)
+
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 56, 36, 26, 56, 44, 35
+
+    R4_DS_LOAD_B128      26, 7, (W_U_OFF + W_SUBTILE_BYTES + 64)
+    R4_DS_LOAD_B128      30, 7, (W_U_OFF + W_SUBTILE_BYTES + 80)
+    R4_DS_LOAD_B32       35, 8, (_WSU1 + 4)
+
+    R4_S_WAIT_DSCNT      3
+%if (%3) != 0
+    ISSUE_TDM_WG         %1
+%endif
+    R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 36, 18, 64, 44, 34
+
+    R4_S_WAIT_DSCNT      0
+%if (%3) != 0
+    ISSUE_TDM_WU         %1
+%endif
+%if SCALE_MODE == 2
+    R4_V_ADD_NC_U32_E32  8, R_IMM(8), 8             ; advance preloaded Ws LDS col by 8 B!
+%endif
+    R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 36, 26, 72, 44, 35
+%endmacro
+
+; ============================================================================
+; Kernel Descriptor & Entry
+; ============================================================================
+
+; bar=0 Pipelining Coherent Store & Atomic Macros (verified GFX1250 encodings)
+%macro G1250_GLOBAL_STORE_B8_DEV 4      ; vaddr, vdata, saddr, offset
+    dd (0xEE060000 | ((%3) & 0x7F))
+    dd (0x00080000 | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro G1250_GLOBAL_STORE_B32_DEV 4     ; vaddr, vdata, saddr, offset
+    dd (0xEE068000 | ((%3) & 0x7F))
+    dd (0x00080000 | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro G1250_GLOBAL_ATOMIC_ADD_U32_DEV 4 ; vaddr, vdata, saddr, offset
+    dd (0xEE0D4000 | ((%3) & 0x7F))
+    dd (0x00080000 | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+GFX1250_KERNEL_DESC 256, 112, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80
+times (256 - 64) db 0
+
+    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = task_id = tgid
+    ; Load all 96B kernargs ONCE at entry (zero duplicate stall on iter 0!)
+    R4_S_LOAD_B256       4,  0, 0
+    R4_S_LOAD_B256       12, 0, 32
+    R4_S_LOAD_B256       20, 0, 64
+    R4_S_WAIT_KMCNT      0
+
+%if PERSIST_WGS > 0
+    ; Compact active slots from local_ids[0..15] ONCE per WG into s88/s89/s90
+    R4_S_LOAD_B256       32, 20, 0                  ; s[32:39] = local_ids[0..7]
+    R4_S_LOAD_B256       40, 20, 32                 ; s[40:47] = local_ids[8..15]
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_MOV_B32         S_ACT_LO, R_IMM(0)
+    R4_S_MOV_B32         S_ACT_HI, R_IMM(0)
+    R4_S_MOV_B32         S_N_ACT,  R_IMM(0)
+    %assign _s 0
+    %rep 16
+    R4_S_LSHR_B32        28, (32 + _s), R_IMM(31)
+    R4_S_CMP_EQ_U32      28, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .cmp_skip_%[_s]
+    R4_S_CMP_LT_U32      S_N_ACT, R_IMM(8)
+    R4_S_CBRANCH_SCC0    .cmp_hi_%[_s]
+    R4_S_LSHL_B32        28, S_N_ACT, R_IMM(2)
+    R4_S_MOV_B32         29, R_IMM(_s)
+    R4_S_LSHL_B32        29, 29, 28
+    R4_S_OR_B32          S_ACT_LO, S_ACT_LO, 29
+    R4_S_BRANCH          .cmp_inc_%[_s]
+.cmp_hi_%[_s]:
+    R4_S_SUB_CO_U32      28, S_N_ACT, R_IMM(8)
+    R4_S_LSHL_B32        28, 28, R_IMM(2)
+    R4_S_MOV_B32         29, R_IMM(_s)
+    R4_S_LSHL_B32        29, 29, 28
+    R4_S_OR_B32          S_ACT_HI, S_ACT_HI, 29
+.cmp_inc_%[_s]:
+    R4_S_ADD_CO_U32      S_N_ACT, S_N_ACT, R_IMM(1)
+.cmp_skip_%[_s]:
+    %assign _s _s + 1
+    %endrep
+
+    R4_S_CMP_EQ_U32      S_N_ACT, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .persist_iter
+    R4_S_ENDPGM
+
+.persist_reload:
+    R4_S_LOAD_B256       4,  0, 0
+    R4_S_LOAD_B256       12, 0, 32
+    R4_S_LOAD_B256       20, 0, 64
+    R4_S_WAIT_KMCNT      0
+.persist_iter:
+%endif
+
+    ; wg_tiles_n = N >> N_TILE_SHIFT
+    R4_S_LSHR_B32        28, 23, R_IMM(N_TILE_SHIFT)
+
+%if PERSIST_WGS > 0 && TILE_ORDER == 1
+    R4_S_MUL_I32         31, S_N_ACT, 28
+    R4_S_CMP_LT_U32      2, 31
+    R4_S_CBRANCH_SCC1    .task_ok
+    R4_S_ENDPGM
+.task_ok:
+    R4_S_MOV_B32         30, R_IMM(0)
+    R4_S_MOV_B32         29, 2
+.div_lp:
+    R4_S_CMP_LT_U32      29, S_N_ACT
+    R4_S_CBRANCH_SCC1    .div_done
+    R4_S_SUB_CO_U32      29, 29, S_N_ACT
+    R4_S_ADD_CO_U32      30, 30, R_IMM(1)
+    R4_S_BRANCH          .div_lp
+.div_done:
+%else
+    R4_S_MOV_B32         29, R_IMM(0)
+    R4_S_MOV_B32         30, 2
+.div_lp:
+    R4_S_CMP_LT_U32      30, 28
+    R4_S_CBRANCH_SCC1    .div_done
+    R4_S_SUB_CO_U32      30, 30, 28
+    R4_S_ADD_CO_U32      29, 29, R_IMM(1)
+    R4_S_BRANCH          .div_lp
+.div_done:
+%endif
+
+%if PERSIST_WGS > 0
+    R4_S_CMP_LT_U32      29, S_N_ACT
+    R4_S_CBRANCH_SCC1    .act_ok
+    R4_S_ENDPGM
+.act_ok:
+    R4_S_CMP_LT_U32      29, R_IMM(8)
+    R4_S_CBRANCH_SCC0    .get_slot_hi
+    R4_S_LSHL_B32        28, 29, R_IMM(2)
+    R4_S_LSHR_B32        29, S_ACT_LO, 28
+    R4_S_AND_B32         29, 29, R_IMM(15)
+    R4_S_BRANCH          .slot_ok
+.get_slot_hi:
+    R4_S_SUB_CO_U32      28, 29, R_IMM(8)
+    R4_S_LSHL_B32        28, 28, R_IMM(2)
+    R4_S_LSHR_B32        29, S_ACT_HI, 28
+    R4_S_AND_B32         29, 29, R_IMM(15)
+.slot_ok:
+%else
+    R4_S_CMP_LT_U32      29, R_IMM(32)
+    R4_S_CBRANCH_SCC1    .slot_ok
+    R4_S_ENDPGM
+.slot_ok:
+%endif
+
+    R4_S_LSHL_B32        31, 29, R_IMM(2)
+    R4_S_ADD_CO_U32      20, 20, 31
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+    R4_S_LOAD_B32        31, 20, 0                  ; s31 = e_local
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_LSHR_B32        28, 31, R_IMM(31)
+    R4_S_CMP_EQ_U32      28, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .local_ok
+    R4_S_ENDPGM
+.local_ok:
+    R4_S_MOV_B32         92, 29                     ; s92 = slot for pipe flag
+
+    ; Fire ASYNC w_table load into s[72:79] (+ s[80:87] if M>8) with ZERO wait!
+    ; Completes during K-loop -> 0-cycle wait in epilogue!
+    R4_S_MOV_B32         S_WTAB_OFF, 27
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .wtab_async_done
+    R4_S_SUB_CO_U32      32, 22, R_IMM(1)
+    R4_S_LSHL_B32        32, 32, R_IMM(2)
+    R4_S_MUL_I32         32, 32, 29
+    R4_S_ADD_CO_U32      32, 32, 27
+    R4_S_ADD_CO_U32      20, 20, 32
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+    R4_S_LOAD_B256       72, 20, 0
+    R4_S_CMP_GE_U32      22, R_IMM(9)
+    R4_S_CBRANCH_SCC0    .wtab_async_done
+    R4_S_LOAD_B256       80, 20, 32
+.wtab_async_done:
+
+    R4_V_LSHRREV_B32_E32 3, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 28, 3                    ; s28 = wave_id
+    R4_V_AND_B32_E32     1, R_IMM(15), 0            ; v1 = lane_row
+    R4_V_AND_B32_E32     2, R_IMM(31), 0
+    R4_V_LSHRREV_B32_E32 2, R_IMM(4), 2             ; v2 = lane_half
+
+    R4_S_LSHL_B32        27, 30, R_IMM(N_TILE_SHIFT)
+    R4_S_LSHL_B32        32, 28, R_IMM(WAVE_ROW_SHIFT)
+    R4_S_ADD_CO_U32      27, 27, 32                 ; s27 = n_base
+    R4_S_CMP_LT_U32      27, 23
+    R4_S_CBRANCH_SCC1    .nbase_ok
+    R4_S_ENDPGM
+.nbase_ok:
+
+    ; Advance out_fp4 += slot * M * (N/2) + n_base / 2
+    R4_S_LSHR_B32        64, 23, R_IMM(1)
+    R4_S_MUL_I32         65, 22, 64
+    R4_S_MUL_I32         65, 65, 29
+    R4_S_LSHR_B32        66, 27, R_IMM(1)
+    R4_S_ADD_CO_U32      4, 4, 65
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      4, 4, 66
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+
+    ; Advance out_scale += slot * M * (N/32) + n_base / 32
+    R4_S_LSHR_B32        65, 23, R_IMM(5)
+    R4_S_MUL_I32         66, 22, 65
+    R4_S_MUL_I32         66, 66, 29
+    R4_S_LSHR_B32        67, 27, R_IMM(5)
+    R4_S_ADD_CO_U32      6, 6, 66
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 67
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+
+    ; Row strides for K: s30 = K/2, s29 = K/32
+    R4_S_LSHR_B32        30, 24, R_IMM(1)
+    R4_S_LSHR_B32        29, 24, R_IMM(5)
+
+    ; Advance Wg_ptr & Wu_ptr
+    R4_S_MUL_I32         66, 31, 25
+    R4_S_MUL_I32         67, 27, 30
+    R4_S_ADD_CO_U32      12, 12, 66
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+    R4_S_ADD_CO_U32      12, 12, 67
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+    R4_S_ADD_CO_U32      16, 16, 66
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_S_ADD_CO_U32      16, 16, 67
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+
+    ; Advance Wgs_ptr & Wus_ptr
+    R4_S_MUL_I32         66, 31, 26
+    R4_S_MUL_I32         67, 27, 29
+    R4_S_ADD_CO_U32      14, 14, 66
+    R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
+    R4_S_ADD_CO_U32      14, 14, 67
+    R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
+    R4_S_ADD_CO_U32      18, 18, 66
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    R4_S_ADD_CO_U32      18, 18, 67
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+
+    R4_S_MOV_B32         25, 64
+    R4_S_MOV_B32         26, 65
+
+    ; Per-Wave LDS Stage Base Addresses: s[68:69] (or s[68:70])
+    R4_S_MOV_B32_LIT     67, WAVE_LDS_BYTES
+    R4_S_MUL_I32         68, 28, 67                 ; s68 = stage_base[0]
+    R4_S_MOV_B32_LIT     67, STAGE_BYTES
+    R4_S_ADD_CO_U32      69, 68, 67                 ; s69 = stage_base[1]
+%if STAGES == 3
+    R4_S_ADD_CO_U32      70, 69, 67                 ; s70 = stage_base[2]
+%endif
+
+    ; Build GFX1250 2D TDM Descriptors
+    R4_S_MOV_B32_LIT     66, 0x01FFFFFF
+    R4_S_MOV_B32_LIT     67, 0x80000000
+
+    R4_S_MOV_B32         32, R_IMM(1)
+    R4_S_MOV_B32         33, 68
+    R4_S_MOV_B32         34, 12
+    R4_S_AND_B32         35, 13, 66
+    R4_S_OR_B32          35, 35, 67
+
+    R4_S_MOV_B32         56, R_IMM(1)
+    R4_S_MOV_B32         57, 68
+    R4_S_MOV_B32         58, 16
+    R4_S_AND_B32         59, 17, 66
+    R4_S_OR_B32          59, 59, 67
+
+    R4_S_MOV_B32         36, R_IMM(1)
+    R4_S_MOV_B32         37, 68
+    R4_S_MOV_B32         38, 14
+    R4_S_AND_B32         39, 15, 66
+    R4_S_OR_B32          39, 39, 67
+
+    R4_S_MOV_B32         60, R_IMM(1)
+    R4_S_MOV_B32         61, 68
+    R4_S_MOV_B32         62, 18
+    R4_S_AND_B32         63, 19, 66
+    R4_S_OR_B32          63, 63, 67
+
+    R4_S_MOV_B32_LIT     40, TDM_W_D1_DW0
+    R4_S_MOV_B32_LIT     41, (128 << 16)
+    R4_S_MOV_B32_LIT     42, (ROWS_PER_WAVE << 16)
+    R4_S_MOV_B32_LIT     43, (128 << 16)
+    R4_S_MOV_B32_LIT     44, ROWS_PER_WAVE
+    R4_S_MOV_B32         45, 30                     ; stride = K / 2
+    R4_S_MOV_B32         46, R_IMM(0)
+    R4_S_MOV_B32         47, R_IMM(0)
+
+%if SCALE_MODE == 0
+    R4_S_MOV_B32_LIT     48, TDM_WS_D1_DW0
+    R4_S_MOV_B32_LIT     49, (8 << 16)
+    R4_S_MOV_B32_LIT     50, (ROWS_PER_WAVE << 16)
+    R4_S_MOV_B32_LIT     51, (8 << 16)
+    R4_S_MOV_B32_LIT     52, ROWS_PER_WAVE
+    R4_S_MOV_B32         53, 29                     ; stride = K / 32
+    R4_S_MOV_B32         54, R_IMM(0)
+    R4_S_MOV_B32         55, R_IMM(0)
+%else
+    R4_S_MOV_B32_LIT     48, WS_PRE_D1_DW0
+    R4_S_LSHL_B32        49, 29, R_IMM(16)          ; (K/32) << 16
+    R4_S_MOV_B32_LIT     50, (ROWS_PER_WAVE << 16)
+    R4_S_MOV_B32         51, 49                     ; (K/32) << 16
+    R4_S_MOV_B32_LIT     52, ROWS_PER_WAVE
+    R4_S_MOV_B32         53, 29                     ; stride = K / 32
+    R4_S_MOV_B32         54, R_IMM(0)
+    R4_S_MOV_B32         55, R_IMM(0)
+
+    ; Issue upfront Wgs + Wus preload IMMEDIATELY!
+    R4_S_MOV_B32_LIT     65, WS_PRELOAD_OFF
+    R4_S_ADD_CO_U32      37, 68, 65
+    R4_S_MOV_B32_LIT     64, WS_PRE_MAT_BYTES
+    R4_S_ADD_CO_U32      61, 37, 64
+    G1250_TENSOR_LOAD_TO_LDS 36, 48, TDM_SCALE_FLAGS
+    G1250_TENSOR_LOAD_TO_LDS 60, 48, TDM_SCALE_FLAGS
+%endif
+
+    ; Per-lane A/As gmem offsets & W/Ws LDS offsets (overlapped with Wgs+Wus preload!)
+    R4_S_SUB_CO_U32      67, 22, R_IMM(1)
+    R4_V_MOV_B32_E32     9, 67
+    R4_V_CMP_LT_U32_E32  67, 1
+    R4_V_CNDMASK_B32_E32 9, R_VSRC(1), 9
+
+    R4_V_LSHLREV_B32_E32 10, R_IMM(5), 2
+    R4_V_MUL_LO_U32      3, R_VSRC(9), 30
+    R4_V_ADD_NC_U32_E32  3, R_VSRC(3), 10
+    R4_V_MUL_LO_U32      4, R_VSRC(9), 29
+
+    R4_S_MOV_B32_LIT     67, W_LDS_ROW_STRIDE
+    R4_V_MUL_LO_U32      5, R_VSRC(1), 67           ; v5 = lane_row * 144
+%if SCALE_MODE == 2
+    %if WS_PAD == 0
+    R4_V_LSHLREV_B32_E32 8, R_IMM(7), 1             ; v8 = lane_row * 128
+    R4_V_ADD_NC_U32_E32  8, 37, 8
+    %else
+    R4_V_ADD_NC_U32_E32  8, 37, 5
+    %endif
+%else
+    R4_V_LSHLREV_B32_E32 6, R_IMM(3), 1
+%endif
+    R4_V_ADD_NC_U32_E32  5, R_VSRC(5), 10
+
+    ; Constants for K-loop
+    R4_S_MOV_B32_LIT     64, W_U_OFF
+%if SCALE_MODE == 0
+    R4_S_MOV_B32_LIT     65, WS_G_OFF
+    R4_S_MOV_B32_LIT     66, WS_U_OFF
+%endif
+    R4_S_MOV_B32_LIT     67, 128
+    R4_S_MOV_B32_LIT     28, 0x03010200
+
+    ; ========================================================================
+    ; 2-Stage or 3-Stage TDM Async DMA K-Loop (issue TDM BEFORE zeroing accs!)
+    ; ========================================================================
+    R4_S_LSHR_B32        27, 24, R_IMM(8)
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .k_zero_done
+
+    R4_S_CMP_EQ_U32      27, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .k_ge2
+    ISSUE_TDM_STAGE      0
+    %assign _r 48
+    %rep 32
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    0, 0, 0
+    R4_S_BRANCH          .k_done
+
+.k_zero_done:
+    %assign _r 48
+    %rep 32
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    R4_S_BRANCH          .k_done
+
+.k_ge2:
+%if STAGES == 2
+    ISSUE_TDM_STAGE      0
+    ISSUE_TDM_STAGE      1
+    R4_S_SUB_CO_U32      27, 27, R_IMM(2)
+    ; Zero 32 F32 accumulators WHILE Stages 0 & 1 TDM are already in flight!
+    %assign _r 48
+    %rep 32
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+
+.k_lp2:
+    R4_S_CMP_GE_U32      27, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .k_tail2
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 1
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    1, OPS_PER_STAGE, 1
+
+    R4_S_SUB_CO_U32      27, 27, R_IMM(2)
+    R4_S_BRANCH          .k_lp2
+
+.k_tail2:
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .k_tail2_0
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 1
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    1, OPS_PER_STAGE, 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    0, 0, 0
+    R4_S_BRANCH          .k_done
+
+.k_tail2_0:
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    1, 0, 0
+
+%else
+    ; === STAGES == 3 ===
+    R4_S_CMP_EQ_U32      27, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .k_multi
+    ISSUE_TDM_STAGE      0
+    ISSUE_TDM_STAGE      1
+    %assign _r 48
+    %rep 32
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    1, 0, 0
+    R4_S_BRANCH          .k_done
+
+.k_multi:
+    ISSUE_TDM_STAGE      0
+    ISSUE_TDM_STAGE      1
+    ISSUE_TDM_STAGE      2
+    R4_S_SUB_CO_U32      27, 27, R_IMM(3)
+    %assign _r 48
+    %rep 32
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+
+.k_lp3:
+    R4_S_CMP_GE_U32      27, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .k_tail3
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, (2 * OPS_PER_STAGE), 1
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    1, (2 * OPS_PER_STAGE), 1
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    2, (2 * OPS_PER_STAGE), 1
+
+    R4_S_SUB_CO_U32      27, 27, R_IMM(3)
+    R4_S_BRANCH          .k_lp3
+
+.k_tail3:
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .k_tail3_0
+    R4_S_CMP_EQ_U32      27, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .k_tail3_1
+
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, (2 * OPS_PER_STAGE), 1
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    1, (2 * OPS_PER_STAGE), 1
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    2, (2 * OPS_PER_STAGE), 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    1, 0, 0
+    R4_S_BRANCH          .k_done
+
+.k_tail3_1:
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, (2 * OPS_PER_STAGE), 1
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    1, (2 * OPS_PER_STAGE), 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    2, OPS_PER_STAGE, 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    0, 0, 0
+    R4_S_BRANCH          .k_done
+
+.k_tail3_0:
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (2 * OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    0, (2 * OPS_PER_STAGE), 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
+    CONSUME_TDM_STAGE    1, OPS_PER_STAGE, 0
+    PREFETCH_A_KH0
+    G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
+    CONSUME_TDM_STAGE    2, 0, 0
+%endif
+
+.k_done:
+    ; ========================================================================
+    ; In-Register SwiGLU
+    ; ========================================================================
+    R4_S_MOV_B32_LIT     28, 0xBFB8AA3B
+    %assign _i 0
+    %rep 8
+    R4_V_MUL_F32_E32     7, 28, (48 + _i)
+    R4_V_EXP_F32_E32     7, R_VSRC(7)
+    R4_V_ADD_F32_E32     7, R_F1, 7
+    R4_V_RCP_F32_E32     7, R_VSRC(7)
+    R4_V_MUL_F32_E32     7, R_VSRC(48 + _i), 7
+    R4_V_MUL_F32_E32     (48 + _i), R_VSRC(7), (56 + _i)
+
+    R4_V_MUL_F32_E32     7, 28, (64 + _i)
+    R4_V_EXP_F32_E32     7, R_VSRC(7)
+    R4_V_ADD_F32_E32     7, R_F1, 7
+    R4_V_RCP_F32_E32     7, R_VSRC(7)
+    R4_V_MUL_F32_E32     7, R_VSRC(64 + _i), 7
+    R4_V_MUL_F32_E32     (64 + _i), R_VSRC(7), (72 + _i)
+    %assign _i _i + 1
+    %endrep
+
+    ; Build active-token bitmask in s20 from already-arrived s[72:79] (+ s[80:87])!
+    R4_S_CMP_EQ_U32      S_WTAB_OFF, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .build_act_mask
+    R4_S_MOV_B32_LIT     20, 0xFFFFFFFF
+    R4_S_BRANCH          .act_mask_done
+.build_act_mask:
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32_LIT     20, 0xFFFFFF00
+    R4_S_MOV_B32_LIT     40, 0x7FFFFFFF
+    R4_S_MOV_B32         42, R_IMM(1)
+    %assign _b 0
+    %rep 8
+    R4_S_AND_B32         41, (72 + _b), 40
+    R4_S_CMP_EQ_U32      41, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .act_skip_%[_b]
+    R4_S_OR_B32          20, 20, 42
+.act_skip_%[_b]:
+    R4_S_LSHL_B32        42, 42, R_IMM(1)
+    %assign _b _b + 1
+    %endrep
+    R4_S_CMP_GE_U32      22, R_IMM(9)
+    R4_S_CBRANCH_SCC0    .act_mask_done
+    R4_S_MOV_B32_LIT     41, 0xFFFF00FF
+    R4_S_AND_B32         20, 20, 41
+    %assign _b 8
+    %rep 8
+    R4_S_AND_B32         41, (72 + _b), 40
+    R4_S_CMP_EQ_U32      41, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .act_skip_%[_b]
+    R4_S_OR_B32          20, 20, 42
+.act_skip_%[_b]:
+    %if _b < 15
+    R4_S_LSHL_B32        42, 42, R_IMM(1)
+    %endif
+    %assign _b _b + 1
+    %endrep
+.act_mask_done:
+
+    ; ========================================================================
+    ; Per-Wave Zero-Barrier OCP MXFP4 Quantization
+    ; ========================================================================
+    R4_V_LSHLREV_B32_E32 16, R_IMM(10), 2
+    R4_V_LSHLREV_B32_E32 17, R_IMM(2), 1
+    R4_V_ADD_NC_U32_E32  16, R_VSRC(16), 17
+    R4_V_ADD_NC_U32_E32  16, 68, 16
+
+    %assign _r 0
+    %rep 8
+    R4_DS_STORE_B32      16, (48 + _r), (_r * 128)
+    R4_DS_STORE_B32      16, (64 + _r), (_r * 128 + 64)
+    %assign _r _r + 1
+    %endrep
+    R4_S_WAIT_DSCNT      0
+
+    R4_V_AND_B32_E32     17, R_IMM(31), 0
+    R4_V_LSHLREV_B32_E32 19, R_IMM(2), 17
+    R4_V_ADD_NC_U32_E32  19, 68, 19
+    R4_V_LSHRREV_B32_E32 18, R_IMM(3), 17
+    R4_V_LSHLREV_B32_E32 18, R_IMM(2), 18
+
+    R4_S_MOV_B32_LIT     29, 0x7FFFFFFF
+    R4_S_MOV_B32_LIT     30, 254
+    R4_S_MOV_B32         31, R_IMM(0)
+    R4_S_MOV_B32_LIT     64, 128
+
+.ep_row_lp:
+    R4_S_CMP_LT_U32      31, 22
+    R4_S_CBRANCH_SCC0    .done
+
+    R4_S_LSHR_B32        65, 20, 31
+    R4_S_AND_B32         65, 65, R_IMM(1)
+    R4_S_CMP_EQ_U32      65, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .ep_next_row
+
+    R4_DS_LOAD_B32       3, 19, 0
+    R4_S_WAIT_DSCNT      0
+
+    R4_V_AND_B32_E32     4, 29, 3
+
+    R4_V_XOR_B32_E32     7, R_IMM(1), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 4
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
+
+    R4_V_XOR_B32_E32     7, R_IMM(2), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 4
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
+
+    R4_V_XOR_B32_E32     7, R_IMM(4), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 4
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
+
+    R4_V_XOR_B32_E32     7, R_IMM(8), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 4
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
+
+    R4_V_XOR_B32_E32     7, R_IMM(16), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 4
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
+
+    R4_V_LSHRREV_B32_E32 10, R_IMM(23), 4
+    R4_V_MOV_B32_E32     7, R_IMM(3)
+    R4_V_CMP_LT_U32_E32  R_IMM(2), 10
+    R4_V_CNDMASK_B32_E32 10, R_VSRC(7), 10
+    R4_V_MOV_B32_E32     7, R_IMM(2)
+    R4_V_SUB_NC_U32_E32  10, R_VSRC(10), 7
+
+    R4_V_SUB_NC_U32_E32  11, 30, 10
+    R4_V_LSHLREV_B32_E32 11, R_IMM(23), 11
+    R4_V_MUL_F32_E32     3, R_VSRC(11), 3
+
+    R4_V_LSHRREV_B32_E32 5, R_IMM(28), 3
+    R4_V_AND_B32_E32     5, R_IMM(8), 5
+    R4_V_AND_B32_E32     4, 29, 3
+
+    R4_V_MOV_B32_E32     6, R_IMM(0)
+
+    R4_S_MOV_B32_LIT     65, 0x3E800000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(1)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_S_MOV_B32_LIT     65, 0x3F400000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(2)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_S_MOV_B32_LIT     65, 0x3FA00000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(3)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_S_MOV_B32_LIT     65, 0x3FE00000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(4)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_S_MOV_B32_LIT     65, 0x40200000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(5)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_S_MOV_B32_LIT     65, 0x40600000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(6)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_S_MOV_B32_LIT     65, 0x40A00000
+    R4_V_CMP_LT_F32_E32  65, 4
+    R4_V_MOV_B32_E32     7, R_IMM(7)
+    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+
+    R4_V_OR_B32_E32      6, R_VSRC(5), 6
+
+    R4_V_XOR_B32_E32     7, R_IMM(1), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 6
+    R4_S_WAIT_DSCNT      0
+    R4_V_LSHLREV_B32_E32 8, R_IMM(4), 8
+    R4_V_OR_B32_E32      6, R_VSRC(6), 8
+
+    R4_V_XOR_B32_E32     7, R_IMM(2), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 6
+    R4_S_WAIT_DSCNT      0
+    R4_V_LSHLREV_B32_E32 8, R_IMM(8), 8
+    R4_V_OR_B32_E32      6, R_VSRC(6), 8
+
+    R4_V_XOR_B32_E32     7, R_IMM(4), 17
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    R4_DS_BPERMUTE_B32   8, 7, 6
+    R4_S_WAIT_DSCNT      0
+    R4_V_LSHLREV_B32_E32 8, R_IMM(16), 8
+    R4_V_OR_B32_E32      6, R_VSRC(6), 8
+
+    R4_V_AND_B32_E32     7, R_IMM(7), 17
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 7
+    R4_S_AND_SAVEEXEC_B32 66, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .ep_skip_fp4
+    R4_S_MUL_I32         67, 31, 25
+    R4_V_ADD_NC_U32_E32  7, 67, 18
+    G1250_GLOBAL_STORE_B32_DEV 7, 6, 4, 0
+.ep_skip_fp4:
+    R4_S_MOV_B32         S_EXEC_LO, 66
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 17
+    R4_S_AND_SAVEEXEC_B32 66, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .ep_skip_sc
+    R4_S_MUL_I32         67, 31, 26
+    R4_V_MOV_B32_E32     7, 67
+    G1250_GLOBAL_STORE_B8_DEV 7, 10, 6, 0
+.ep_skip_sc:
+    R4_S_MOV_B32         S_EXEC_LO, 66
+
+.ep_next_row:
+    R4_V_ADD_NC_U32_E32  19, 64, 19
+    R4_S_ADD_CO_U32      31, 31, R_IMM(1)
+    R4_S_BRANCH          .ep_row_lp
+
+.done:
+    R4_S_WAIT_STORECNT   0
+    ; bar=0 Per-Slot Signal: Lane 0 of every wave increments slot_done_flags[slot]
+    R4_S_LOAD_B64        70, 0, 0x60                ; s[70:71] = slot_done_flags
+    R4_S_WAIT_KMCNT      0
+    R4_S_OR_B32          64, 70, 71
+    R4_S_CMP_EQ_U32      64, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .skip_pipe_sig
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 17               ; Lane 0 only (v17 = lane_id)
+    R4_S_AND_SAVEEXEC_B32 66, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .skip_pipe_sig_exec
+    R4_S_LSHL_B32        67, 92, R_IMM(2)           ; s67 = slot * 4
+    R4_V_MOV_B32_E32     7, 67
+    R4_V_MOV_B32_E32     8, R_IMM(1)
+    G1250_GLOBAL_ATOMIC_ADD_U32_DEV 7, 8, 70, 0
+    R4_S_WAIT_STORECNT   0
+.skip_pipe_sig_exec:
+    R4_S_MOV_B32         S_EXEC_LO, 66
+.skip_pipe_sig:
+%if PERSIST_WGS > 0
+    R4_S_MOV_B32_LIT     4, PERSIST_WGS
+    R4_S_ADD_CO_U32      2, 2, 4
+    R4_S_BRANCH          .persist_reload
+%else
+    R4_S_ENDPGM
+%endif

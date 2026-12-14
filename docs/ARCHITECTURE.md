@@ -12,7 +12,7 @@
 ## 1. RDNA4 Toolchain (`toolchain/`)
 
 - `toolchain/rdna4_gfx12.inc`: Pure NASM instruction-encoding macro library for AMD RDNA4 (`gfx1201`) Wave32 ISA — covering SOP1/SOP2/SOPC/SOPK/SOPP/SMEM, VOP1/VOP2/VOP3/VOPC/VOPD, WMMA, DS (LDS), and FLAT/GLOBAL memory instructions with `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_kmcnt`.
-- `toolchain/rdna.py`: Standalone `gfx1201` binary disassembler and static ISA verifier (`--check`), verifying every assembled `.bin` kernel has zero invalid encodings before deployment.
+- `toolchain/amdgpu.py`: Standalone `gfx1201` binary disassembler and static ISA verifier (`--check`), verifying every assembled `.bin` kernel has zero invalid encodings before deployment.
 
 ## 2. Bare-Metal UEFI Engine (`baremetal/`)
 

@@ -1,0 +1,165 @@
+NASM      ?= nasm
+CC        ?= gcc
+NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.
+KFLAGS    := -f bin -Wall -Werror -I ../../../../toolchain
+CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
+
+OBJS      := paged_kv.o radix_tree.o
+OBJS_P45  := paged_kv.o radix_tree.o scheduler.o http_epoll.o plasm_serve.o
+TARGET    := test_serving_phase1
+BUILD     := build
+
+P2_BINS   := \
+	$(BUILD)/k_paged_kv_scatter_bf16.bin \
+	$(BUILD)/k_gqa_paged_wmma_bf16.bin \
+	$(BUILD)/k_gqa_paged_wmma_bf16_sp16.bin \
+	$(BUILD)/k_gqa_chunked_prefill_wmma_bf16.bin
+
+P3_BINS   := \
+	$(P2_BINS) \
+	$(BUILD)/k_gqa_mixed_batch_wmma_bf16.bin
+
+P45_BINS  := \
+	$(P3_BINS) \
+	$(BUILD)/k_lmhead_reduce_softcap_argmax_fsm.bin \
+	$(BUILD)/k_prefill_embed.bin \
+	$(BUILD)/k_prefill_rs_8gpu.bin \
+	$(BUILD)/k_prefill_ag_8gpu.bin \
+	$(BUILD)/k_prefill_split_rtr_preexp.bin \
+	$(BUILD)/k_prefill_moe_bucket.bin \
+	$(BUILD)/k_prefill_moe_gather.bin \
+	$(BUILD)/k_prefill_rmsnorm_tiles.bin \
+	$(BUILD)/k_prefill_moe_scatter.bin \
+	$(BUILD)/k_prefill_moe_gu_mxfp4.bin \
+	$(BUILD)/k_prefill_moe_dn_mxfp4.bin \
+	$(BUILD)/k_prefill_moe_gu_bf16.bin \
+	$(BUILD)/k_prefill_moe_dn_bf16.bin \
+	$(BUILD)/k_prefill_res_gate.bin \
+	$(BUILD)/k_prefill_qkvg_rope_kv.bin
+
+CB_BINS   := \
+	$(BUILD)/k_cb_embed_lookup.bin \
+	$(BUILD)/k_cb_split_router_preexp.bin \
+	$(BUILD)/k_cb_split_rtr_preexp_bf16.bin \
+	$(BUILD)/k_cb_qkvg_rope_paged_kv.bin \
+	$(BUILD)/k_cb_moe_tile_build.bin \
+	$(BUILD)/k_cb_moe_gather.bin \
+	$(BUILD)/k_cb_moe_unpermute_accum.bin \
+	$(BUILD)/k_cb_moe_gu_mxfp4.bin \
+	$(BUILD)/k_cb_moe_scatter_bf16.bin \
+	$(BUILD)/k_cb_rs_bf16_8gpu.bin \
+	$(BUILD)/k_cb_ag_bf16_8gpu.bin \
+	$(BUILD)/k_cb_ag_attn_tail_bf16.bin \
+	$(BUILD)/k_cb_ag_postffn_tail_bf16.bin \
+	$(BUILD)/k_cb_ag_preexp_norm_q4.bin \
+	$(BUILD)/k_cb_gemm_bf16_m32_n128_tdm.bin \
+	$(BUILD)/k_cb_reduce_splitk.bin \
+	$(BUILD)/k_cb_moe_bucket_fast.bin \
+	$(BUILD)/k_cb_lamp_push_rs_bf16.bin \
+	$(BUILD)/k_cb_lamp_rs_push_ag_bf16.bin \
+	$(BUILD)/k_cb_lamp_push_ag_bf16.bin \
+	$(BUILD)/k_cb_lamp_ag_bf16_8gpu.bin \
+	$(BUILD)/k_cb_lamp_ag_attn_tail_bf16.bin \
+	$(BUILD)/k_cb_lamp_ag_preexp_norm_q4.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_bf16.bin \
+	$(BUILD)/k_cb_moe_gu_mxfp4_persist.bin \
+	$(BUILD)/k_cb_moe_dn_mxfp4_persist.bin \
+	$(BUILD)/k_cb_moe_gather_persist.bin \
+	$(BUILD)/k_cb_rmsnorm_tiles_persist.bin \
+	$(BUILD)/k_cb_df_taps_pack.bin \
+	$(BUILD)/k_cb_df_dyn_conv.bin \
+	$(BUILD)/k_cb_df_qkv_rope_ring.bin \
+	$(BUILD)/k_cb_df_gqa_128.bin \
+	$(BUILD)/k_cb_gemm_bf16_m64_n128_tdm.bin \
+	$(BUILD)/k_cb_gemm_fp8_m64_n128_tdm.bin \
+	$(BUILD)/k_cb_lmhead_screen_rescore_argmax.bin \
+	$(BUILD)/k_cb_lamp_ag_8k_f32.bin \
+	$(BUILD)/k_cb_df_gqa_128_b8.bin \
+	$(BUILD)/k_cb_df_gqa_128_wmma.bin \
+	$(BUILD)/k_cb_df_swiglu_fp8.bin \
+	$(BUILD)/k_cb_moe_norm_scatter_bf16.bin \
+	$(BUILD)/k_cb_gqa_mixed_splitkv_bf16.bin \
+	$(BUILD)/k_cb_gqa_splitkv_merge_bf16.bin \
+	$(BUILD)/k_cb_gemm_bf16_m64_n64_tdm.bin \
+	$(BUILD)/k_cb_gemm_fp8_m64_n64_tdm.bin \
+	$(BUILD)/k_cb_moe_bucket_m32.bin \
+	$(BUILD)/k_cb_moe_gu_mxfp4_m32_persist.bin \
+	$(BUILD)/k_cb_moe_dn_mxfp4_m32_persist.bin \
+	$(BUILD)/k_cb_df_dyn_conv_res_rmsnorm_fp8.bin \
+	$(BUILD)/k_cb_df_gqa_128_wmma_splitkv.bin \
+	$(BUILD)/k_cb_df_gqa_splitkv_merge_fp8.bin \
+	$(BUILD)/k_cb_split_rtr_preexp_push_ag_bf16.bin \
+	$(BUILD)/k_cb_moe_norm_scatter_push_rs_bf16.bin \
+	$(BUILD)/k_cb_reduce_splitk_push_ag_bf16.bin \
+	$(BUILD)/k_cb_split_rtr_router_push_ag_bf16.bin \
+	$(BUILD)/k_cb_qkvg_rope_paged_kv_fp8.bin \
+	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8.bin
+
+.PHONY: all objs kernels test clean
+
+all: $(TARGET) kernels
+
+objs: $(OBJS_P45)
+
+kernels: $(P45_BINS) $(CB_BINS)
+
+$(BUILD):
+	mkdir -p $@
+
+paged_kv.o: paged_kv.asm serving_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+radix_tree.o: radix_tree.asm serving_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+scheduler.o: scheduler.asm scheduler_consts.inc serving_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+http_epoll.o: http_epoll.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc serving_consts.inc scheduler_consts.inc ../muse_consts.inc ../../kfd_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc serving_consts.inc scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc ../../kfd_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../../kfd_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+$(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+plasm_serve.o: plasm_serve.c plasm_serve.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/k_paged_kv_scatter_bf16.bin: kernels/k_paged_kv_scatter_bf16.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_gqa_paged_wmma_bf16.bin: kernels/k_gqa_paged_wmma_bf16.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_gqa_paged_wmma_bf16_sp16.bin: kernels/k_gqa_paged_wmma_bf16.asm | $(BUILD)
+	$(NASM) $(KFLAGS) -DSPLITS=16 $< -o $@
+
+$(BUILD)/k_gqa_chunked_prefill_wmma_bf16.bin: kernels/k_gqa_chunked_prefill_wmma_bf16.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_gqa_mixed_batch_wmma_bf16.bin: kernels/k_gqa_mixed_batch_wmma_bf16.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_lmhead_reduce_softcap_argmax_fsm.bin: kernels/k_lmhead_reduce_softcap_argmax_fsm.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(TARGET): test_serving_phase1.c $(OBJS)
+	$(CC) $(CFLAGS) $< $(OBJS) -o $@
+
+test: $(TARGET)
+	./$(TARGET)
+
+clean:
+	rm -f $(OBJS_P45) $(TARGET)
+	rm -rf $(BUILD)

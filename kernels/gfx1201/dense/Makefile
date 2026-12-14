@@ -23,7 +23,7 @@ $(BUILD)/test_kernels: $(BUILD)/test_kernels.o $(BUILD)/kfd.o
 
 verify: $(KERNEL_BINS) $(BUILD)/test_kernels
 	@for k in $(KERNELS); do \
-		python3 ../../../toolchain/rdna.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		python3 ../../../toolchain/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
 	done
 	! readelf -lW $(BUILD)/test_kernels | grep -q INTERP
 	readelf -lW $(BUILD)/test_kernels | grep GNU_STACK

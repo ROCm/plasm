@@ -16,7 +16,7 @@ EXL3_KDIR := ../kernels/gfx1201/qwen4-exl3/kernels
 EXL3_EDIR := ../kernels/gfx1201/qwen4-exl3/q4_extra
 DF_KOUT  := $(BUILD)/qwen4_df_k
 EXL3_KOUT := $(BUILD)/qwen4_exl3_k
-RDNA_PY  := ../toolchain/rdna.py
+RDNA_PY  := ../toolchain/amdgpu.py
 RDNA_INC := ../toolchain/rdna4_gfx12.inc
 
 Q4_KERNELS := \
@@ -157,7 +157,7 @@ verify-q4-kernels: $(Q4_BINS)
 		total=$$((total+1)); \
 		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
 	done; \
-	echo "rdna.py verify (qwen4): $$pass/$$total PASS"
+	echo "amdgpu.py verify (qwen4): $$pass/$$total PASS"
 
 verify-df-kernels: $(DF_ALL_BINS)
 	@pass=0; total=0; \
@@ -165,7 +165,7 @@ verify-df-kernels: $(DF_ALL_BINS)
 		total=$$((total+1)); \
 		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
 	done; \
-	echo "rdna.py verify (dflash2): $$pass/$$total PASS"
+	echo "amdgpu.py verify (dflash2): $$pass/$$total PASS"
 
 verify-exl3-kernels: $(EXL3_ALL_BINS)
 	@pass=0; total=0; \
@@ -173,7 +173,7 @@ verify-exl3-kernels: $(EXL3_ALL_BINS)
 		total=$$((total+1)); \
 		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
 	done; \
-	echo "rdna.py verify (exl3-int8): $$pass/$$total PASS"
+	echo "amdgpu.py verify (exl3-int8): $$pass/$$total PASS"
 
 verify-exl3-b16-kernels: $(EXL3_B16_ALL_BINS)
 	@pass=0; total=0; \
@@ -181,7 +181,7 @@ verify-exl3-b16-kernels: $(EXL3_B16_ALL_BINS)
 		total=$$((total+1)); \
 		$(PYTHON) $(RDNA_PY) --skip-desc 256 "$$b" >/dev/null && pass=$$((pass+1)) || exit 1; \
 	done; \
-	echo "rdna.py verify (exl3-int8-b16): $$pass/$$total PASS"
+	echo "amdgpu.py verify (exl3-int8-b16): $$pass/$$total PASS"
 
 $(BUILD)/BOOTX64.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_m3.inc drivers/amd_gfx12/rdna4_decode_gfx12.inc $(RDNA_INC) | $(BUILD)
 	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -f bin -o $@ efi/entry.asm

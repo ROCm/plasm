@@ -4,7 +4,7 @@
 ; Hand-assembled RDNA4 (GFX12 / Navi 48) instruction encoders & 64-byte HSA
 ; kernel_descriptor_t builder. Every encoding is verified against
 ; `/opt/rocm/llvm/bin/llvm-mc --triple=amdgcn-amd-amdhsa --mcpu=gfx1201`
-; and `/opt/rocm/llvm/bin/llvm-objdump -d --mcpu=gfx1201` via rdna.py.
+; and `/opt/rocm/llvm/bin/llvm-objdump -d --mcpu=gfx1201` via amdgpu.py.
 ; ============================================================================
 
 ; --- Register operand encodings (GFX12 9-bit src / 8-bit vdst / 7-bit sdst) ---
