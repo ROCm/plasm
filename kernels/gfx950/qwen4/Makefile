@@ -110,7 +110,7 @@ $(BUILD)/main$(SEQX)$(SMPX).o: main.asm qwen4_consts.inc pf_host.inc ../kfd_cons
 
 $(BUILD)/k_gqa_gate_fast_long.bin: kernels/k_gqa_gate_fast.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -DLONG -f bin $< -o $@
-# QSA indexer (FP8 + MAX_SEQ 8192): k_qk_norm_rope -DIDX, k_idx_select, k_gqa_gate_fast -DLONG -DIDX
+# QSA indexer (FP8 + MAX_SEQ 8192, agent H): k_qk_norm_rope -DIDX, k_idx_select, k_gqa_gate_fast -DLONG -DIDX
 IDX_BINS := $(BUILD)/k_qk_norm_rope_idx.bin $(BUILD)/k_idx_select.bin $(BUILD)/k_gqa_gate_fast_idx.bin
 $(BUILD)/k_qk_norm_rope_idx.bin: kernels/k_qk_norm_rope.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -DIDX -f bin $< -o $@
@@ -126,7 +126,7 @@ $(FP8_BINS): $(BUILD)/%_fp8.bin: kernels/%.asm ../../../toolchain/cdna4_gfx950.i
 	nasm -Wall -Werror -I kernels/ -DFP8 -f bin $< -o $@
 $(BUILD)/gguf_qwen4_fp8.o: gguf_qwen4.asm qwen4_consts.inc ../kfd_consts.inc | $(BUILD)
 	$(NASMH) -DFP8 -f elf64 $< -o $@
-# BF16 dense kernels of the FP8 build (k_gemv_bf16x variants, BF16 HC pair, f32 GDN epilogue)
+# agent B: BF16 dense kernels of the FP8 build (k_gemv_bf16x variants, BF16 HC pair, f32 GDN epilogue)
 FP8B_BINS := $(patsubst %,$(BUILD)/%.bin,k_gemv_bf16x k_gemv_bf16x_ks k_gemv_bf16x_cc2 k_hc_fused_bf16 k_hc_dn_bf16 k_hc_up_bf16 k_gdn_norm_gate_f32 k_delta128_f32 k_hc_norm_8k k_gdn_conv_delta_b4_f32)
 FP8B_SRC_k_gemv_bf16x_ks := k_gemv_bf16x -DKS
 FP8B_SRC_k_gemv_bf16x_cc2 := k_gemv_bf16x -DCC2
@@ -176,10 +176,46 @@ $(BUILD)/k_sample_bv.bin: kernels/k_sample_bv_v2.asm ../../../toolchain/cdna4_gf
 	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
 $(BUILD)/k_ple_l1_fused_b8.bin: kernels/k_ple_l1_fused_b8.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+# Strict native MTP-3 (B=4 verify + B=1 MTP draft, FP8=1 MTP_K=3) XCC-local kernel suite
+$(BUILD)/k_step_accept_fp8.bin: kernels/k_step_accept.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DWRITE_NCOMMIT=1 -f bin $< -o $@
+$(BUILD)/k_gemv_bf16_b4_lm.bin: kernels/k_gemv_bf16_b4_lm.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DCMAX=1 -DX_BF16=0 -DPIPE=3 -DW_CPOL=2 -f bin $< -o $@
+$(BUILD)/k_gemv_bf16_b4_m2.bin: kernels/k_gemv_bf16_b4_m2.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DX_BF16=1 -DM2_ROWS=1 -DXCD_BAL=1 -DW_CPOL=2 -f bin $< -o $@
+$(BUILD)/k_qkv_iqk_b4_mfma.bin: kernels/k_qkv_iqk_b4_mfma.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DX_BF16=1 -DXCD_BAL=1 -DW_CPOL=2 -f bin $< -o $@
+$(BUILD)/k_gemv_bf16_b4_m3.bin: kernels/k_gemv_bf16_b4_m3.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DX_BF16=1 -DSK2=1 -DW_CPOL=2 -f bin $< -o $@
+$(BUILD)/k_gemv_bf16_b4_m3_f32.bin: kernels/k_gemv_bf16_b4_m3.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DX_BF16=0 -DSK2=1 -DW_CPOL=2 -f bin $< -o $@
+$(BUILD)/k_hc_fused_bf16_b4.bin: kernels/k_hc_fused_bf16_b4.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DWD_CPOL=2 -f bin $< -o $@
+$(BUILD)/k_gdn_conv_delta_b4_lazy.bin: kernels/k_gdn_conv_delta_b4_lazy.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_qk_gqa_dense_b4.bin: kernels/k_qk_gqa_dense_b4.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_idx_select_b4_v2.bin: kernels/k_idx_select_b4_v2.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_gqa_idx_b4_v3.bin: kernels/k_gqa_idx_b4_v3.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_ffn_fp8_b4.bin: kernels/k_ffn_fp8_b4.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -DX_BF16=0 -f bin $< -o $@
+$(BUILD)/k_ple_l1_fused_b4.bin: kernels/k_ple_l1_fused_b4.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_sample_mtp3_v2.bin: kernels/k_sample_mtp3_v2.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_mtp_prep_b1.bin: kernels/k_mtp_prep_b1.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_ffn_fp8_b1.bin: kernels/k_ffn_fp8_b1.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+$(BUILD)/k_lmhead_mtp_b1.bin: kernels/k_lmhead_mtp_b1.asm ../../../toolchain/cdna4_gfx950.inc $(wildcard kernels/*.inc) | $(BUILD)
+	nasm -Wall -Werror -I kernels/ -f bin $< -o $@
+FP8_B4_BINS := $(if $(filter 3,$(MTP_K)),$(patsubst %,$(BUILD)/%.bin,k_step_accept_fp8 k_gemv_bf16_b4_lm k_gemv_bf16_b4_m2 k_qkv_iqk_b4_mfma k_gemv_bf16_b4_m3 k_gemv_bf16_b4_m3_f32 k_hc_fused_bf16_b4 k_gdn_conv_delta_b4_lazy k_qk_gqa_dense_b4 k_idx_select_b4_v2 k_gqa_idx_b4_v3 k_ffn_fp8_b4 k_ple_l1_fused_b4 k_sample_mtp3_v2 k_mtp_prep_b1 k_ffn_fp8_b1 k_lmhead_mtp_b1))
 DF_FUSED_BINS := $(if $(filter 1,$(DF2)),$(patsubst %,$(BUILD)/%.bin,k_df_pre_attn_fused k_df_ffn_up_mfma k_df_gemv_norm k_df_kv_fused k_df_topk16_1disp k_repack_bf16_to_fp8 k_df_lmhead_fp8_b7_topk16 k_df_repack_q8_mfma k_df_absorb_v3 k_df_emb_pre_v3 k_df_attn_v3 k_df_o_ffn_v3 k_df_dn_pre_v3))
 FP8_B8_BINS := $(if $(filter 7,$(MTP_K)),$(BUILD)/k_gemv_bf16_b8_lm.bin $(BUILD)/k_gemv_bf16_b8_m2.bin $(BUILD)/k_gemv_bf16_b8_q.bin $(BUILD)/k_gemv_bf16_b8_m3.bin $(BUILD)/k_gemv_bf16_b8_m3_f32.bin $(BUILD)/k_hc_fused_bf16_b8.bin $(BUILD)/k_kv_iqk_b8.bin $(BUILD)/k_qk_norm_rope_idx_b8.bin $(BUILD)/k_idx_select_b8.bin $(BUILD)/k_gqa_idx_b8.bin $(BUILD)/k_qkv_iqk_b8.bin $(BUILD)/k_qk_gqa_dense_b8.bin $(BUILD)/k_gqa_idx_b8_v2.bin $(BUILD)/k_ffn_fp8_b8.bin $(BUILD)/k_ple_fused_b8.bin $(BUILD)/k_ple_l1_fused_b8.bin $(BUILD)/k_tok_ple_b8.bin $(BUILD)/k_hc_combine_b8.bin $(BUILD)/k_gdn_conv_delta_b8_f32.bin $(BUILD)/k_gdn_conv_delta_b8_lazy.bin $(BUILD)/k_df_select_smp.bin $(BUILD)/k_sample_bv.bin $(DF_FUSED_BINS))
 FP8_COMMON_DEPS := $(KERNEL_BINS) $(BUILD)/k_step_accept7.bin $(BUILD)/k_gemv_q4_0_b8_lx.bin $(BUILD)/k_hc_dn_b8.bin $(BUILD)/k_shexp_gu_swiglu_b8.bin $(BUILD)/k_gdn_norm_gate_b8.bin $(BUILD)/k_gemv_q8_b8_fast.bin $(BUILD)/k_gemv_bf16_b8.bin $(BUILD)/k_hc_up_c8_b8.bin $(BUILD)/k_gemv_q4_0_b8.bin $(BUILD)/k_router_select_dedup_b8.bin $(MOE_B8_BINS) $(ATT_B8_BINS) $(BUILD)/k_ple_conv8.bin $(DF_BINS) $(BUILD)/k_lmhead_q4_0_b4_r128_hs.bin $(BUILD)/k_gemv_q4_0_hs.bin $(SMP_BINS)
-$(BUILD)/main_fp8.o: main.asm $(FP8_COMMON_DEPS) $(FP8_BINS) $(FP8B_BINS) $(FP8_B8_BINS) $(SEQBIN) $(BUILD)/k_sample.bin smp_host.inc df_host.inc pf_c1.inc | $(BUILD)
+$(BUILD)/main_fp8.o: main.asm $(FP8_COMMON_DEPS) $(FP8_BINS) $(FP8B_BINS) $(FP8_B8_BINS) $(FP8_B4_BINS) $(SEQBIN) $(BUILD)/k_sample.bin smp_host.inc df_host.inc pf_c1.inc | $(BUILD)
 	$(NASMH) -DFP8 -DSAMPLING -DMTP_K=$(MTP_K) $(SEQDEF) $(if $(filter 1,$(DF2)),-DDRAFT_DF2) $(BENCHDEF) $(PFC1DEF) -f elf64 $< -o $@
 $(BUILD)/qwen4_kfd_fp8: $(BUILD)/main_fp8.o $(BUILD)/gguf_qwen4_fp8.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
@@ -188,7 +224,7 @@ $(BUILD)/k_router_select_dedup_b4_fp8.bin: kernels/k_router_select_dedup_b4.asm 
 $(BUILD)/k_ple_conv4.bin: kernels/k_ple_conv8.asm ../../../toolchain/cdna4_gfx950.inc | $(BUILD)
 	nasm -Wall -Werror -I kernels/ -DB4 -f bin $< -o $@
 $(BUILD)/main_fp8.o: $(patsubst %,$(BUILD)/k_moe_%_fp8.bin,gu dn ggu gdn gudn) $(BUILD)/k_router_select_dedup_b4_fp8.bin $(BUILD)/k_ple_conv4.bin $(BUILD)/k_ple_gate_b8.bin   # FP8 routed-expert MoE + PLE B4
-# c = 1 batched prompt prefill (pf_c1.inc): make FP8=1 PF_C1=1; PF_DUMP=1 (+ or without PF_C1):
+# agent F2: c = 1 batched prompt prefill (pf_c1.inc): make FP8=1 PF_C1=1; PF_DUMP=1 (+ or without PF_C1):
 # post-layer res_hc rows + last-row logits -> plasm_pf_dump.bin (debug)
 PFC1_K := k_pf_gemm_bf16 k_pf_ksum k_pf_conv4_t k_pf_gdn_prep k_pf_gdn_delta k_pf_moe_sort k_pf_moe_xq k_pf_moe_red \
           k_pf_lo_silu k_pf_rowdot k_pf_ple_conv k_pf_ple_gate k_pf_gqa k_pf_norm_x k_pf_norm_x8k $(if $(SEQX),k_pf_qkn_idx k_pf_qkn_idxq k_pf_idx_select k_pf_gqa_idx)
