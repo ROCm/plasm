@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1250/muse_spark/serving/paged_kv.asm
+; serving/paged_kv.asm
 ; Zero-Libc Hybrid Paged KV Allocator (FullKvPool + SwaKvPool, page_size = 16)
 ;
 ; Pure x86-64 NASM 2.16+ (System V ABI, zero libc dependencies).
@@ -10,6 +10,7 @@
 ; - kv_pool_release(KvPool *pool, u32 page_id) -> i32 freed (1 if freed, 0 else)
 ; - kv_pool_free_count(const KvPool *pool) -> u32
 ; - kv_hybrid_evict_swa_window(KvPool *swa_pool, u32 *swa_block_table, u32 seq_len) -> u32 evicted
+; - kv_hybrid_evict_swa_window_ex(KvPool *swa_pool, u32 *swa_block_table, u32 seq_len, u32 swa_window) -> u32 evicted
 ; ============================================================================
 
 bits 64
@@ -25,6 +26,7 @@ global kv_pool_retain
 global kv_pool_release
 global kv_pool_free_count
 global kv_hybrid_evict_swa_window
+global kv_hybrid_evict_swa_window_ex
 
 ; ----------------------------------------------------------------------------
 ; void kv_pool_init(KvPool *pool, u32 num_pages, void *mem_arena)
@@ -146,18 +148,29 @@ kv_pool_free_count:
 ; ----------------------------------------------------------------------------
 ; u32 kv_hybrid_evict_swa_window(KvPool *swa_pool, u32 *swa_block_table, u32 seq_len)
 ; rdi = swa_pool
-; rsi = swa_block_table (u32 array indexed by logical page = pos >> 4)
+; rsi = swa_block_table (u32 array indexed by logical page = pos >> KV_PAGE_SHIFT)
 ; edx = seq_len
-; Releases any SWA page with logical_page < (seq_len - 2048) / 16,
-; setting swa_block_table[p] = RADIX_NULL without touching FullKvPool!
+; Releases any SWA page with logical_page < (seq_len - KV_SWA_WINDOW_DEFAULT) / KV_PAGE_SIZE,
+; setting swa_block_table[p] = RADIX_NULL without touching FullKvPool.
 ; Returns eax = number of SWA pages released from the block table.
 ; ----------------------------------------------------------------------------
 kv_hybrid_evict_swa_window:
-    cmp     edx, MS_SWA_WINDOW
-    jbe     .none                           ; seq_len <= 2048 -> nothing outside window
+    mov     ecx, KV_SWA_WINDOW_DEFAULT
+    ; fall through to kv_hybrid_evict_swa_window_ex
 
-    sub     edx, MS_SWA_WINDOW
-    shr     edx, KV_PAGE_SHIFT              ; cutoff_page = (seq_len - 2048) / 16
+; ----------------------------------------------------------------------------
+; u32 kv_hybrid_evict_swa_window_ex(KvPool *swa_pool, u32 *swa_block_table, u32 seq_len, u32 swa_window)
+; rdi = swa_pool
+; rsi = swa_block_table
+; edx = seq_len
+; ecx = swa_window (sliding window length in tokens)
+; ----------------------------------------------------------------------------
+kv_hybrid_evict_swa_window_ex:
+    cmp     edx, ecx
+    jbe     .none                           ; seq_len <= swa_window -> nothing outside window
+
+    sub     edx, ecx
+    shr     edx, KV_PAGE_SHIFT              ; cutoff_page = (seq_len - swa_window) / KV_PAGE_SIZE
     test    edx, edx
     jz      .none
 

@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1250/muse_spark/serving/scheduler.asm
+; serving/scheduler.asm
 ; Zero-Libc Continuous Batching Iteration-Level Scheduler (Phase 3)
 ;
 ; Pure x86-64 NASM 2.16+ (System V ABI, 0 undefined libc symbols).

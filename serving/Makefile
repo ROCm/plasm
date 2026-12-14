@@ -1,0 +1,49 @@
+NASM      ?= nasm
+CC        ?= gcc
+NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.
+CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
+
+CORE_OBJS := http_epoll.o paged_kv.o radix_tree.o scheduler.o
+LIB_OBJS  := $(CORE_OBJS) plasm_serve.o
+TEST_OBJS := paged_kv.o radix_tree.o
+TARGET    := test_serving_phase1
+
+.PHONY: all objs test verify-zero-libc clean
+
+all: $(LIB_OBJS) $(TARGET)
+
+objs: $(LIB_OBJS)
+
+http_epoll.o: http_epoll.asm
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+paged_kv.o: paged_kv.asm serving_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+radix_tree.o: radix_tree.asm serving_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+scheduler.o: scheduler.asm scheduler_consts.inc serving_consts.inc
+	$(NASM) $(NASMFLAGS) $< -o $@
+
+plasm_serve.o: plasm_serve.c plasm_serve.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(TARGET): test_serving_phase1.c $(TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(TEST_OBJS) -o $@
+
+test: $(TARGET)
+	./$(TARGET)
+
+verify-zero-libc: $(CORE_OBJS)
+	@for f in $(CORE_OBJS); do \
+		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_|plasm_)' || true); \
+		if [ -n "$$ext" ]; then \
+			echo "ERROR: $$f has unexpected external symbols: $$ext"; \
+			exit 1; \
+		fi; \
+	done
+	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
+
+clean:
+	rm -f $(LIB_OBJS) $(TARGET)

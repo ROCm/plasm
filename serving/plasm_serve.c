@@ -1,10 +1,10 @@
 /*
- * kernels/gfx1250/muse_spark/serving/plasm_serve.c
+ * serving/plasm_serve.c
  *
  * Serving RFC Phases 4 & 5:
  *   Minimal OpenAI-Compatible HTTP/1.1 + SSE Server over zero-libc epoll
  *   (http_epoll.o) wired directly to paged_kv.o, radix_tree.o, scheduler.o,
- *   and gfx1250 kernels (scatter, paged/mixed GQA, FSM argmax).
+ *   and pluggable GPU backend hooks (scatter, paged/mixed GQA, FSM argmax).
  */
 #define _GNU_SOURCE
 #include "plasm_serve.h"
@@ -18,13 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* --- KFD direct AQL runtime (weakly declared if CPU-only, linked via kfd_mgpu.o) --- */
-extern void *kfd_mgpu_alloc_vram(int gpu, size_t size, uint32_t flags) __attribute__((weak));
-extern void  kfd_mgpu_enqueue(int gpu, const void *desc_va, const void *kernarg_va,
-                              uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes) __attribute__((weak));
-extern void  kfd_mgpu_kick_all(void) __attribute__((weak));
-extern long  kfd_mgpu_sync_all(void) __attribute__((weak));
-
+/* --- Generic VRAM allocation flags passed to PlasmServeBackend.alloc_vram --- */
 #define KFD_MEM_VRAM            0x00000001u
 #define KFD_MEM_NO_SUBSTITUTE   0x10000000u
 #define KFD_MEM_PUBLIC          0x20000000u
@@ -596,10 +590,12 @@ static void handle_http_request(PlasmServer *srv, HttpConn *c, const char *body)
     /* GET /health */
     if (strncmp(c->rx_buf, "GET /health", 11) == 0) {
         char resp[512];
+        const char *eng = srv->cfg.engine_name ? srv->cfg.engine_name : "plasm-serve";
         snprintf(resp, sizeof(resp),
-            "{\"status\":\"ok\",\"engine\":\"plasm-serve-gfx1250\","
+            "{\"status\":\"ok\",\"engine\":\"%s\","
             "\"active_reqs\":%u,\"free_full_pages\":%u,\"free_swa_pages\":%u,"
             "\"radix_prefix_hits\":%llu,\"gpu_enabled\":%s}",
+            eng,
             srv->sched.n_active,
             kv_pool_free_count(&srv->full_pool),
             kv_pool_free_count(&srv->swa_pool),
@@ -722,7 +718,7 @@ static void read_conn_data(PlasmServer *srv, int idx) {
  * so unconstrained produces readable text and FSM-masked produces strictly valid JSON!) */
 static void fill_step_logits(float *sk0, float *sk1, uint32_t b, uint32_t B,
                              uint64_t req_id, uint32_t step, int is_fsm_json) {
-    const char *free_msg = "Plasm gfx1250 zero-libc serving OK! ";
+    const char *free_msg = "Plasm zero-libc serving OK! ";
     size_t mlen = strlen(free_msg);
     const char *json_hint = "okstatus";
     for (uint32_t v = 0; v < SERVE_VOCAB_LOCAL; v++) {
@@ -774,13 +770,14 @@ static void run_scheduler_step(PlasmServer *srv) {
     uint32_t chosen_toks[SCHED_MAX_REQS];
     memset(chosen_toks, 0, sizeof(chosen_toks));
 
-    if (srv->cfg.gpu_enabled && kfd_mgpu_enqueue && kfd_mgpu_kick_all && kfd_mgpu_sync_all) {
+    const PlasmServeBackend *be = &srv->cfg.backend;
+    if (srv->cfg.gpu_enabled && be->enqueue && be->kick_all && be->sync_all) {
         /* 1. Copy batch metadata + block table to VRAM */
         memcpy(srv->v_meta,  srv->h_tok_meta,   (size_t)M * sizeof(uint64_t));
         memcpy(srv->v_tiles, srv->h_attn_tiles, (size_t)srv->batch.n_attn_tiles * sizeof(AttnTileDesc));
         memcpy(srv->v_bt,    srv->bt_full,      (size_t)srv->cfg.max_reqs * SERVE_MAX_PAGES_REQ * sizeof(uint32_t));
 
-        /* 2. Enqueue Paged KV Scatter + Mixed-Batch WMMA GQA on gfx1250 */
+        /* 2. Enqueue Paged KV Scatter + Mixed-Batch WMMA GQA via backend */
         KA_Scatter *ks = (KA_Scatter *)(srv->v_ka + 0);
         memset(ks, 0, sizeof(*ks));
         ks->k_in = (uint64_t)srv->v_k_in; ks->v_in = (uint64_t)srv->v_v_in;
@@ -800,8 +797,8 @@ static void run_scheduler_step(PlasmServer *srv) {
         km->block_table_ptr = (uint64_t)srv->v_bt; km->attn_tiles_ptr = (uint64_t)srv->v_tiles;
 
         __asm__ volatile("sfence" ::: "memory");
-        kfd_mgpu_enqueue(0, srv->cfg.kernels.k_scat, ks, M * 32u, 32u, 0u);
-        kfd_mgpu_enqueue(0, srv->cfg.kernels.k_mix,  km, (srv->batch.n_attn_tiles * SERVE_KV_HEADS) * 256u, 256u, 18432u);
+        be->enqueue(be->ctx, 0, srv->cfg.kernels.k_scat, ks, M * 32u, 32u, 0u);
+        be->enqueue(be->ctx, 0, srv->cfg.kernels.k_mix,  km, (srv->batch.n_attn_tiles * SERVE_KV_HEADS) * 256u, 256u, 18432u);
 
         /* 3. Enqueue In-Kernel FSM-Bitmasked LM Head Argmax for decode tokens */
         if (n_dec > 0 && srv->cfg.kernels.k_lmhead_fsm) {
@@ -834,11 +831,11 @@ static void run_scheduler_step(PlasmServer *srv) {
             kl->split_k         = 2u;
             kl->fsm_bitmask_ptr = any_fsm ? (uint64_t)srv->v_fsm_mask : 0ULL;
             __asm__ volatile("sfence" ::: "memory");
-            kfd_mgpu_enqueue(0, srv->cfg.kernels.k_lmhead_fsm, kl, n_dec * 256u, 256u, 64u);
+            be->enqueue(be->ctx, 0, srv->cfg.kernels.k_lmhead_fsm, kl, n_dec * 256u, 256u, 64u);
         }
 
-        kfd_mgpu_kick_all();
-        kfd_mgpu_sync_all();
+        be->kick_all(be->ctx);
+        be->sync_all(be->ctx);
 
         for (uint32_t d = 0; d < n_dec; d++) {
             chosen_toks[d] = srv->v_lm_out_idx[d];
@@ -966,24 +963,25 @@ PlasmServer *plasm_serve_create(const PlasmServerConfig *cfg) {
     srv->batch.q_offsets_ptr  = srv->h_q_offsets;
     srv->batch.seq_lens_ptr   = srv->h_seq_lens;
 
-    /* 3. Optional GPU VRAM buffers */
-    if (srv->cfg.gpu_enabled && kfd_mgpu_alloc_vram) {
+    /* 3. Optional GPU VRAM buffers via pluggable backend */
+    const PlasmServeBackend *be = &srv->cfg.backend;
+    if (srv->cfg.gpu_enabled && be->alloc_vram) {
         size_t pg_elems = (size_t)KV_PAGE_SIZE * SERVE_KV_HEADS * SERVE_HEAD_DIM;
-        srv->v_k_pool     = kfd_mgpu_alloc_vram(0, (size_t)N_PG * pg_elems * 2u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_v_pool     = kfd_mgpu_alloc_vram(0, (size_t)N_PG * pg_elems * 2u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_k_in       = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_KV_HEADS * SERVE_HEAD_DIM * 2u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_v_in       = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_KV_HEADS * SERVE_HEAD_DIM * 2u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_q          = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_gate       = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_out_b      = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 2u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_meta       = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_BATCH_TOKS * 8u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_tiles      = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_ATTN_TILES * sizeof(AttnTileDesc), KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_bt         = kfd_mgpu_alloc_vram(0, (size_t)SCHED_MAX_REQS * SERVE_MAX_PAGES_REQ * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_lm_sk      = kfd_mgpu_alloc_vram(0, (size_t)2u * MAX_CONNS * SERVE_VOCAB_LOCAL * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_lm_out_val = kfd_mgpu_alloc_vram(0, (size_t)MAX_CONNS * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_lm_out_idx = kfd_mgpu_alloc_vram(0, (size_t)MAX_CONNS * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_fsm_mask   = kfd_mgpu_alloc_vram(0, (size_t)MAX_CONNS * SERVE_V_WORDS * 4u, KFD_ALLOC_VRAM_PUBLIC);
-        srv->v_ka         = kfd_mgpu_alloc_vram(0, 4096u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_k_pool     = be->alloc_vram(be->ctx, 0, (size_t)N_PG * pg_elems * 2u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_v_pool     = be->alloc_vram(be->ctx, 0, (size_t)N_PG * pg_elems * 2u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_k_in       = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_KV_HEADS * SERVE_HEAD_DIM * 2u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_v_in       = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_KV_HEADS * SERVE_HEAD_DIM * 2u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_q          = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_gate       = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_out_b      = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 2u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_meta       = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_BATCH_TOKS * 8u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_tiles      = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_ATTN_TILES * sizeof(AttnTileDesc), KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_bt         = be->alloc_vram(be->ctx, 0, (size_t)SCHED_MAX_REQS * SERVE_MAX_PAGES_REQ * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_lm_sk      = be->alloc_vram(be->ctx, 0, (size_t)2u * MAX_CONNS * SERVE_VOCAB_LOCAL * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_lm_out_val = be->alloc_vram(be->ctx, 0, (size_t)MAX_CONNS * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_lm_out_idx = be->alloc_vram(be->ctx, 0, (size_t)MAX_CONNS * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_fsm_mask   = be->alloc_vram(be->ctx, 0, (size_t)MAX_CONNS * SERVE_V_WORDS * 4u, KFD_ALLOC_VRAM_PUBLIC);
+        srv->v_ka         = be->alloc_vram(be->ctx, 0, 4096u, KFD_ALLOC_VRAM_PUBLIC);
         memset(srv->v_k_pool, 0, (size_t)N_PG * pg_elems * 2u);
         memset(srv->v_v_pool, 0, (size_t)N_PG * pg_elems * 2u);
         memset(srv->v_q,      0, (size_t)SCHED_MAX_BATCH_TOKS * SERVE_Q_HEADS * SERVE_HEAD_DIM * 4u);

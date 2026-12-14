@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1250/muse_spark/serving/scheduler_consts.inc
+; serving/scheduler_consts.inc
 ; Shared Constants & NASM 2.16+ Structure Definitions for plasm-serve Phase 3:
 ; - Continuous Batching Iteration-Level Scheduler (MAX_ACTIVE_REQS = 128)
 ; - Mixed Prefill + Batched DFlash2 (B=8) Ragged Batch Planner

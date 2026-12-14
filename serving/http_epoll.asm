@@ -1,5 +1,5 @@
 ; ============================================================================
-; muse_spark/serving/http_epoll.asm
+; serving/http_epoll.asm
 ; Serving RFC Phase 5: Zero-Libc x86-64 Raw Linux Syscall TCP + epoll Layer
 ;
 ; ZERO undefined libc symbols (`nm -u http_epoll.o` is completely empty).

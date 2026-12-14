@@ -1,5 +1,5 @@
 /*
- * kernels/gfx1250/muse_spark/serving/test_serving_phase1.c
+ * serving/test_serving_phase1.c
  * Exhaustive Unit & 100,000-Op Soak Test Suite for plasm-serve Phase 1:
  *   - paged_kv.asm  (Zero-libc Hybrid FullKvPool + SwaKvPool, page_size = 16)
  *   - radix_tree.asm (Zero-libc Arena RadixAttention Prefix Tree + LRU)
@@ -14,12 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define KV_PAGE_SIZE        16u
-#define MS_FULL_LAYERS      16u
-#define MS_SWA_LAYERS       46u
-#define MS_SWA_WINDOW       2048u
-#define MS_SWA_MAX_PAGES    129u
-#define RADIX_NULL          0xFFFFFFFFu
+#define KV_PAGE_SIZE              16u
+#define KV_SWA_WINDOW_DEFAULT     2048u
+#define KV_SWA_MAX_PAGES_DEFAULT  129u
+#define RADIX_NULL                0xFFFFFFFFu
 
 #define RADIX_NODE_VALID      1u
 #define RADIX_NODE_PINNED_SYS 2u
@@ -258,10 +256,10 @@ static void test1_paged_kv_and_swa_eviction(void) {
 
         /* Verify Full-Attention pages are 100% untouched */
         assert(full_pool.alloc_count == p + 1);
-        /* Verify SWA active pages <= 128 (and always <= MS_SWA_MAX_PAGES) */
-        assert(swa_pool.alloc_count <= MS_SWA_MAX_PAGES);
-        if (seq_len > MS_SWA_WINDOW) {
-            uint32_t cutoff = (seq_len - MS_SWA_WINDOW) / KV_PAGE_SIZE;
+        /* Verify SWA active pages <= 128 (and always <= KV_SWA_MAX_PAGES_DEFAULT) */
+        assert(swa_pool.alloc_count <= KV_SWA_MAX_PAGES_DEFAULT);
+        if (seq_len > KV_SWA_WINDOW_DEFAULT) {
+            uint32_t cutoff = (seq_len - KV_SWA_WINDOW_DEFAULT) / KV_PAGE_SIZE;
             for (uint32_t q = 0; q < cutoff; q++) {
                 assert(swa_bt[q] == RADIX_NULL);
                 assert(full_bt[q] != RADIX_NULL);

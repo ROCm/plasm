@@ -1,10 +1,10 @@
 /*
- * kernels/gfx1250/muse_spark/serving/plasm_serve.h
+ * serving/plasm_serve.h
  *
  * Serving RFC Phases 4 & 5:
  *   Zero-Libc Raw-Syscall epoll OpenAI HTTP/1.1 + SSE Server
  *   wired to paged_kv.o + radix_tree.o + scheduler.o + http_epoll.o
- *   and gfx1250 GPU kernels (including k_lmhead_reduce_softcap_argmax_fsm).
+ *   and pluggable GPU backend hooks (gfx1201 / gfx1151 / gfx950 / gfx1250).
  */
 #ifndef PLASM_SERVE_H
 #define PLASM_SERVE_H
@@ -42,15 +42,27 @@ typedef struct {
     void *k_lmhead_fsm; /* k_lmhead_reduce_softcap_argmax_fsm.bin */
 } PlasmGpuKernels;
 
+/* --- Pluggable GPU Runtime Backend Hooks (optional; NULL for CPU fallback) --- */
+typedef struct {
+    void *ctx;
+    void *(*alloc_vram)(void *ctx, int gpu, size_t size, uint32_t flags);
+    void  (*enqueue)(void *ctx, int gpu, const void *desc_va, const void *kernarg_va,
+                     uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+    void  (*kick_all)(void *ctx);
+    long  (*sync_all)(void *ctx);
+} PlasmServeBackend;
+
 typedef struct PlasmServer PlasmServer;
 
 typedef struct {
-    uint16_t         port;            /* 0 = ephemeral loopback port */
-    uint32_t         kv_pool_pages;   /* pages in FullKvPool & SwaKvPool */
-    uint32_t         max_reqs;        /* max concurrent requests (<= 128) */
-    uint32_t         token_budget;    /* per-step token budget (e.g. 512) */
-    int              gpu_enabled;     /* 1 = execute GPU scatter/GQA/FSM-LMHead */
-    PlasmGpuKernels  kernels;         /* valid when gpu_enabled == 1 */
+    uint16_t          port;            /* 0 = ephemeral loopback port */
+    uint32_t          kv_pool_pages;   /* pages in FullKvPool & SwaKvPool */
+    uint32_t          max_reqs;        /* max concurrent requests (<= 128) */
+    uint32_t          token_budget;    /* per-step token budget (e.g. 512) */
+    int               gpu_enabled;     /* 1 = execute GPU scatter/GQA/FSM-LMHead via backend */
+    PlasmGpuKernels   kernels;         /* valid when gpu_enabled == 1 */
+    PlasmServeBackend backend;         /* runtime backend hooks (NULL = CPU fallback) */
+    const char       *engine_name;     /* optional /health engine tag (default: "plasm-serve") */
 } PlasmServerConfig;
 
 typedef struct {

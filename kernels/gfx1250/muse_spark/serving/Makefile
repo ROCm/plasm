@@ -1,12 +1,9 @@
 NASM      ?= nasm
-CC        ?= gcc
-NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.
+TOP_SERVE := ../../../../serving
+NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE)
 KFLAGS    := -f bin -Wall -Werror -I ../../../../toolchain
-CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
 
-OBJS      := paged_kv.o radix_tree.o
-OBJS_P45  := paged_kv.o radix_tree.o scheduler.o http_epoll.o plasm_serve.o
-TARGET    := test_serving_phase1
+MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
 BUILD     := build
 
 P2_BINS   := \
@@ -95,33 +92,24 @@ CB_BINS   := \
 	$(BUILD)/k_cb_qkvg_rope_paged_kv_fp8.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8.bin
 
-.PHONY: all objs kernels test clean
+.PHONY: all objs top_objs kernels clean
 
-all: $(TARGET) kernels
+all: objs kernels
 
-objs: $(OBJS_P45)
+objs: top_objs $(MUSE_OBJS)
+
+top_objs:
+	$(MAKE) -C $(TOP_SERVE) http_epoll.o paged_kv.o radix_tree.o scheduler.o
 
 kernels: $(P45_BINS) $(CB_BINS)
 
 $(BUILD):
 	mkdir -p $@
 
-paged_kv.o: paged_kv.asm serving_consts.inc
+muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../../kfd_consts.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-radix_tree.o: radix_tree.asm serving_consts.inc
-	$(NASM) $(NASMFLAGS) $< -o $@
-
-scheduler.o: scheduler.asm scheduler_consts.inc serving_consts.inc
-	$(NASM) $(NASMFLAGS) $< -o $@
-
-http_epoll.o: http_epoll.asm
-	$(NASM) $(NASMFLAGS) $< -o $@
-
-muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc serving_consts.inc scheduler_consts.inc ../muse_consts.inc ../../kfd_consts.inc
-	$(NASM) $(NASMFLAGS) $< -o $@
-
-muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc serving_consts.inc scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc ../../kfd_consts.inc
+muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc ../../kfd_consts.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
 muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../../kfd_consts.inc
@@ -129,9 +117,6 @@ muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../../kfd_co
 
 $(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm | $(BUILD)
 	$(NASM) $(KFLAGS) $< -o $@
-
-plasm_serve.o: plasm_serve.c plasm_serve.h
-	$(CC) $(CFLAGS) -c $< -o $@
 
 $(BUILD)/k_paged_kv_scatter_bf16.bin: kernels/k_paged_kv_scatter_bf16.asm | $(BUILD)
 	$(NASM) $(KFLAGS) $< -o $@
@@ -154,12 +139,6 @@ $(BUILD)/k_lmhead_reduce_softcap_argmax_fsm.bin: kernels/k_lmhead_reduce_softcap
 $(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm | $(BUILD)
 	$(NASM) $(KFLAGS) $< -o $@
 
-$(TARGET): test_serving_phase1.c $(OBJS)
-	$(CC) $(CFLAGS) $< $(OBJS) -o $@
-
-test: $(TARGET)
-	./$(TARGET)
-
 clean:
-	rm -f $(OBJS_P45) $(TARGET)
+	rm -f $(MUSE_OBJS)
 	rm -rf $(BUILD)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1250/muse_spark/serving/serving_consts.inc
+; serving/serving_consts.inc
 ; Shared Constants & NASM 2.16+ Structure Definitions for plasm-serve Phase 1:
 ; - Hybrid Paged KV Allocator (FullKvPool + SwaKvPool, page_size = 16)
 ; - Zero-Libc Arena-Allocated RadixAttention Prefix Tree (64B RadixNode)
@@ -11,13 +11,19 @@
 %ifndef SERVING_CONSTS_INC
 %define SERVING_CONSTS_INC
 
-; --- Muse-Spark-Open-816B-A42B Hybrid KV Geometry ---
+; --- Generic Hybrid KV Geometry Defaults (overridable via -D at assemble time) ---
+%ifndef KV_PAGE_SIZE
 %define KV_PAGE_SIZE            16              ; tokens per physical KV page
+%endif
+%ifndef KV_PAGE_SHIFT
 %define KV_PAGE_SHIFT           4               ; log2(KV_PAGE_SIZE)
-%define MS_FULL_LAYERS          16              ; Full-Attention NoPE layers (il % 4 == 1)
-%define MS_SWA_LAYERS           46              ; Sliding-Window Attention layers
-%define MS_SWA_WINDOW           2048            ; SWA sliding window length in tokens
-%define MS_SWA_MAX_PAGES        129             ; ceil(2048 / 16) + 1 max active SWA pages/req
+%endif
+%ifndef KV_SWA_WINDOW_DEFAULT
+%define KV_SWA_WINDOW_DEFAULT   2048            ; default SWA sliding window length in tokens
+%endif
+%ifndef KV_SWA_MAX_PAGES_DEFAULT
+%define KV_SWA_MAX_PAGES_DEFAULT ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 1)
+%endif
 
 ; --- RadixAttention Constants ---
 %define RADIX_NULL              0xFFFFFFFF      ; sentinel index (u32)
@@ -97,8 +103,8 @@ struc RadixTree
     .hash_tbl:          resq 1      ; +0x08 RadixHashSlot[hash_cap]
     .tok_arena:         resq 1      ; +0x10 u32[max_nodes * 16]
     .node_free_stack:   resq 1      ; +0x18 u32[max_nodes]
-    .full_pool:         resq 1      ; +0x20 KvPool* (Full-Attention 16 layers)
-    .swa_pool:          resq 1      ; +0x28 KvPool* (SWA 46 layers, may be NULL)
+    .full_pool:         resq 1      ; +0x20 KvPool* (Full-Attention KV pool)
+    .swa_pool:          resq 1      ; +0x28 KvPool* (Sliding-Window Attention KV pool, may be NULL)
     .max_nodes:         resd 1      ; +0x30 max node capacity
     .hash_cap:          resd 1      ; +0x34 hash table capacity (power of 2)
     .hash_mask:         resd 1      ; +0x38 hash_cap - 1

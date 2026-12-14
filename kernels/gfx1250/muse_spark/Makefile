@@ -130,9 +130,12 @@ KERNELS := \
 	k_lmhead_screen_rescore_argmax
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 DFLASH2_OBJS := dflash2/build/dflash2_runner.o dflash2/build/safetensors_dflash2.o
-SERVE_OBJS := serving/http_epoll.o serving/paged_kv.o serving/radix_tree.o serving/scheduler.o serving/muse_serve_816b.o serving/muse_prefill_chunked.o serving/muse_batch_816b.o
+TOP_SERVE_DIR := ../../../serving
+TOP_SERVE_OBJS := $(TOP_SERVE_DIR)/http_epoll.o $(TOP_SERVE_DIR)/paged_kv.o $(TOP_SERVE_DIR)/radix_tree.o $(TOP_SERVE_DIR)/scheduler.o
+MUSE_SERVE_OBJS := serving/muse_serve_816b.o serving/muse_prefill_chunked.o serving/muse_batch_816b.o
+SERVE_OBJS := $(TOP_SERVE_OBJS) $(MUSE_SERVE_OBJS)
 
-.PHONY: all dflash2_objs serving_objs verify clean
+.PHONY: all dflash2_objs top_serving_objs serving_objs verify clean
 
 all: $(KERNEL_BINS) $(BUILD)/kfd_mgpu.o $(BUILD)/safetensors_muse.o $(BUILD)/muse_main.o $(BUILD)/muse_spark_kfd
 
@@ -165,10 +168,15 @@ $(DFLASH2_OBJS): dflash2_objs
 dflash2_objs:
 	$(MAKE) -C dflash2 build/dflash2_runner.o build/safetensors_dflash2.o kernel-bins
 
-$(SERVE_OBJS): serving_objs
+$(TOP_SERVE_OBJS): top_serving_objs
+
+top_serving_objs:
+	$(MAKE) -C $(TOP_SERVE_DIR) http_epoll.o paged_kv.o radix_tree.o scheduler.o
+
+$(MUSE_SERVE_OBJS): serving_objs
 
 serving_objs:
-	$(MAKE) -C serving http_epoll.o paged_kv.o radix_tree.o scheduler.o muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o build/k_lmhead_reduce_softcap_argmax_fsm.bin
+	$(MAKE) -C serving muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o build/k_lmhead_reduce_softcap_argmax_fsm.bin
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^

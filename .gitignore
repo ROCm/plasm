@@ -13,6 +13,7 @@ build/
 *.a
 
 # KFD / CPU executables
+serving/test_serving_phase1
 kernels/gfx1201/kfd_smoke
 kernels/gfx1201/dense/dense_kfd
 kernels/gfx1201/qwen4/qwen4_kfd

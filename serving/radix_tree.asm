@@ -1,5 +1,5 @@
 ; ============================================================================
-; kernels/gfx1250/muse_spark/serving/radix_tree.asm
+; serving/radix_tree.asm
 ; Zero-Libc Arena-Allocated RadixAttention Prefix Tree (16-Token Page Granularity)
 ;
 ; Pure x86-64 NASM 2.16+ (System V ABI, zero libc dependencies).
