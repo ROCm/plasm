@@ -155,7 +155,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .sk1_tail_lp
 
     ; ========================================================================
-    ; Pick Top-2 Distinct Candidates per Wave32 -> 16 Candidates in LDS[0..63]
+    ; Each wave keeps its two screened IDs in s24 and s31.
     ; ========================================================================
 .pick_top16:
     R4_V_MOV_B32_E32     16, R_VSRC(2)
@@ -175,14 +175,6 @@ times (256 - 64) db 0
     %endrep
 
     R4_V_READFIRSTLANE_B32 24, 3
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 22
-    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .skip_st_c1
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 23
-    R4_DS_STORE_B32      21, 3, 0
-.skip_st_c1:
-    R4_S_MOV_B32         S_EXEC_LO, 26
-
     R4_V_MOV_B32_E32     2, R_VSRC(16)
     R4_V_MOV_B32_E32     3, R_VSRC(17)
     R4_V_MOV_B32_LIT     18, 0xFF800000
@@ -202,78 +194,91 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    R4_V_CMP_EQ_U32_E32  R_IMM(0), 22
-    R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .skip_st_c2
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 23
-    R4_DS_STORE_B32      21, 3, 32
-.skip_st_c2:
-    R4_S_MOV_B32         S_EXEC_LO, 26
-    R4_S_WAIT_DSCNT      0
-    R4_S_BARRIER
+    R4_V_READFIRSTLANE_B32 31, 3
 
-    ; ========================================================================
-    ; Phase 2: Exact BF16 Dot Product Rescore (2 candidates per Wave32!)
-    ; ========================================================================
-    R4_S_MOV_B32_LIT     29, 0xFFFF0000
-    R4_S_MOV_B32_LIT     30, 512
-    R4_V_MOV_B32_LIT     2, 0xFF800000
-    R4_V_MOV_B32_E32     3, R_IMM(0)
-
-    R4_S_MOV_B32         31, R_IMM(0)
-.rescore_cand_lp:
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 23
-    R4_S_LSHL_B32        24, 31, R_IMM(5)
-    R4_V_ADD_NC_U32_E32  21, 24, 21
-    R4_DS_LOAD_B32       24, 21, 0
-    R4_S_WAIT_DSCNT      0
-    R4_V_READFIRSTLANE_B32 24, 24
-
+    ; Phase 2. Both candidates belong to this wave. Reuse each x vector,
+    ; preserving the low/high BF16 order and independent accumulator chains.
+    ; s[8:9] (former logits pointer) and s[26:27] point to the two rows.
     R4_S_LSHL_B32        25, 24, R_IMM(14)
     R4_S_LSHR_B32        28, 24, R_IMM(18)
+    R4_S_ADD_CO_U32      8, 12, 25
+    R4_S_ADD_CO_CI_U32   9, 13, 28
+    R4_S_LSHL_B32        25, 31, R_IMM(14)
+    R4_S_LSHR_B32        28, 31, R_IMM(18)
     R4_S_ADD_CO_U32      26, 12, 25
     R4_S_ADD_CO_CI_U32   27, 13, 28
 
-    R4_V_MOV_B32_E32     20, R_IMM(0)
-    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 22
-    R4_S_MOV_B32         25, R_IMM(32)
-.dot_lp:
-    R4_GLOBAL_LOAD_B128  4, 1, 10, 0
-    R4_GLOBAL_LOAD_B128  8, 1, 26, 0
-    R4_S_WAIT_LOADCNT    0
+    ; Ping: x v0:3, w0 v4:7, w1 v8:11. Pong: v12:15, v16:19, v24:27.
+    ; v20:21 sums, v22:23 lane/wave, v28:29 and v31 scratch, v30 byte offset.
+%macro RESCORE_PAIR 3 ; packed x, packed w0, packed w1
     %assign _d 0
     %rep 4
-    R4_V_LSHLREV_B32_E32 12, R_IMM(16), (4 + _d)
-    R4_V_LSHLREV_B32_E32 13, R_IMM(16), (8 + _d)
-    R4_V_FMAC_F32_E32    20, R_VSRC(12), 13
-    R4_V_AND_B32_E32     12, 29, (4 + _d)
-    R4_V_AND_B32_E32     13, 29, (8 + _d)
-    R4_V_FMAC_F32_E32    20, R_VSRC(12), 13
+    R4_V_LSHLREV_B32_E32 28, R_IMM(16), (%1 + _d)
+    R4_V_LSHLREV_B32_E32 29, R_IMM(16), (%2 + _d)
+    R4_V_LSHLREV_B32_E32 31, R_IMM(16), (%3 + _d)
+    R4_V_FMAC_F32_E32    20, R_VSRC(28), 29
+    R4_V_FMAC_F32_E32    21, R_VSRC(28), 31
+    R4_V_AND_B32_E32     28, 29, (%1 + _d)
+    R4_V_AND_B32_E32     29, 29, (%2 + _d)
+    R4_V_AND_B32_E32     31, 29, (%3 + _d)
+    R4_V_FMAC_F32_E32    20, R_VSRC(28), 29
+    R4_V_FMAC_F32_E32    21, R_VSRC(28), 31
     %assign _d _d + 1
     %endrep
-    R4_V_ADD_NC_U32_E32  1, 30, 1
+%endmacro
+
+    R4_S_MOV_B32_LIT     29, 0xFFFF0000
+    R4_S_MOV_B32_LIT     30, 1024
+    R4_S_MOV_B32         25, R_IMM(16)
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_V_MOV_B32_E32     21, R_IMM(0)
+    R4_V_LSHLREV_B32_E32 30, R_IMM(4), 22
+    R4_GLOBAL_LOAD_B128  0, 30, 10, 0
+    R4_GLOBAL_LOAD_B128  4, 30, 8, 0
+    R4_GLOBAL_LOAD_B128  8, 30, 26, 0
+.dot_pair:
+    R4_GLOBAL_LOAD_B128  12, 30, 10, 512
+    R4_GLOBAL_LOAD_B128  16, 30, 8, 512
+    R4_GLOBAL_LOAD_B128  24, 30, 26, 512
+    R4_S_WAIT_LOADCNT    3
+    RESCORE_PAIR         0, 4, 8
     R4_S_SUB_CO_U32      25, 25, R_IMM(1)
     R4_S_CMP_EQ_U32      25, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .dot_lp
+    R4_S_CBRANCH_SCC1    .drain_pair
+    R4_V_ADD_NC_U32_E32  30, 30, 30
+    R4_GLOBAL_LOAD_B128  0, 30, 10, 0
+    R4_GLOBAL_LOAD_B128  4, 30, 8, 0
+    R4_GLOBAL_LOAD_B128  8, 30, 26, 0
+    R4_S_WAIT_LOADCNT    3
+    RESCORE_PAIR         12, 16, 24
+    R4_S_BRANCH          .dot_pair
+.drain_pair:
+    R4_S_WAIT_LOADCNT    0
+    RESCORE_PAIR         12, 16, 24
 
     %assign _xor 16
     %rep 5
-    R4_V_XOR_B32_E32     21, R_IMM(_xor), 22
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 21
-    R4_DS_BPERMUTE_B32   4, 21, 20
+    R4_V_XOR_B32_E32     1, R_IMM(_xor), 22
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 1
+    R4_DS_BPERMUTE_B32   4, 1, 20
+    R4_DS_BPERMUTE_B32   5, 1, 21
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_F32_E32     20, R_VSRC(20), 4
+    R4_V_ADD_F32_E32     21, R_VSRC(21), 5
     %assign _xor _xor >> 1
     %endrep
 
+    ; Keep strict comparisons against -inf and then the first winner.
+    R4_V_MOV_B32_LIT     2, 0xFF800000
+    R4_V_MOV_B32_E32     3, R_IMM(0)
     R4_V_MOV_B32_E32     25, 24
+    R4_V_MOV_B32_E32     26, 31
     R4_V_CMP_GT_F32_E32  R_VSRC(20), 2
     R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 20
     R4_V_CNDMASK_B32_E32 3, R_VSRC(3), 25
-
-    R4_S_ADD_CO_U32      31, 31, R_IMM(1)
-    R4_S_CMP_LT_U32      31, R_IMM(2)
-    R4_S_CBRANCH_SCC1    .rescore_cand_lp
+    R4_V_CMP_GT_F32_E32  R_VSRC(21), 2
+    R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 21
+    R4_V_CNDMASK_B32_E32 3, R_VSRC(3), 26
 
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 22
     R4_S_AND_SAVEEXEC_B32 26, S_VCC_LO

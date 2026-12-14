@@ -257,8 +257,8 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .push_remote:
-    ; dst_off = rs_slot_off + (my_rank << 21) + (m << 11) + lane*16
-    R4_S_LSHL_B32        32, 42, R_IMM(21)
+    ; dst_off = rs_slot_off + (my_rank << 22) + (m << 11) + lane*16
+    R4_S_LSHL_B32        32, 42, R_IMM(22)
     R4_S_ADD_CO_U32      32, 32, 43
     R4_S_LSHL_B32        33, 2,  R_IMM(11)
     R4_S_ADD_CO_U32      32, 32, 33

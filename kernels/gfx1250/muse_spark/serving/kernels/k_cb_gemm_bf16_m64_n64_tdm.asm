@@ -556,7 +556,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      58, 56
     R4_S_CBRANCH_SCC1    .ep_rs_local_b128
 
-    ; Remote peer: load rs_inbox[peer] -> s[4:5], advance by rs_slot_off + (my_rank << 21) + (n_wg_base & 1023)*2
+    ; Remote peer: load rs_inbox[peer] -> s[4:5], advance by rs_slot_off + (my_rank << 22) + (n_wg_base & 1023)*2
     R4_S_LSHL_B32        59, 58, R_IMM(3)
     R4_S_ADD_CO_U32      59, 59, R_IMM(48)
     R4_S_ADD_CO_U32      60, 0, 59
@@ -567,7 +567,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     59, 1023
     R4_S_AND_B32         18, 18, 59
     R4_S_LSHL_B32        18, 18, R_IMM(1)           ; (n_wg_base & 1023) * 2
-    R4_S_LSHL_B32        59, 56, R_IMM(21)
+    R4_S_LSHL_B32        59, 56, R_IMM(22)
     R4_S_ADD_CO_U32      59, 59, 57
     R4_S_ADD_CO_U32      59, 59, 18
     R4_S_ADD_CO_U32      4,  4,  59

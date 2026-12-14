@@ -36,6 +36,8 @@ default rel
 
 %include "../kfd_consts.inc"
 %include "muse_consts.inc"
+%define PLASM_PROF_EXTERN
+%include "../common/plasm_prof.inc"
 
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
@@ -355,6 +357,8 @@ m_df_brk_end:       db ' ms)',10,0
 m_df_err_draft:     db 'MUSE-SPARK-DFLASH2 ERR: df_draft_b8 failed ret=',0
 m_df_err_fwd:       db 'MUSE-SPARK-DFLASH2 ERR: muse_forward_b8 failed ret=',0
 m_neg:              db '-',0
+kpm_draft:          db 'draft',0
+kpm_verify:         db 'verify',0
 hex_digits:         db '0123456789abcdef'
 
 ; Kernel binary filenames (relative to kern_dir)
@@ -1199,6 +1203,10 @@ muse_load_kernels:
     ; Save GPU 0 desc_va
     lea r9,[g_kern_va]
     mov [r9 + rbx*8],r8
+    mov rdi,r8
+    lea rsi,[k_name_tbl]
+    mov rsi,[rsi + rbx*8]
+    call prof_register_kernel   ; profiler name table (no-op when off)
 
     ; Replicate executable binary to GPUs 1..n_gpus-1
     mov ecx,1
@@ -1231,6 +1239,10 @@ muse_load_kernels:
     add edx,ebx
     lea r9,[g_kern_va]
     mov [r9 + rdx*8],rax
+    mov rdi,rax
+    lea rsi,[k_name_tbl]
+    mov rsi,[rsi + rbx*8]
+    call prof_register_kernel
     inc ecx
     jmp .rep_gpu
 
@@ -6005,6 +6017,7 @@ muse_forward_b8:
     mov [rsp+56],rdi            ; tok_ids
     mov r13d,esi                ; base_pos
     mov [rsp+8],rdx             ; out_preds
+    PROF_PHASE PROF_PH_VERIFY
 
     ; Precompute compacted MoE num_slots: 16 for B=8, 24 for B=16
     mov eax,16
@@ -6238,6 +6251,7 @@ muse_forward_b8:
 .b8_layer_lp:
     cmp r14d,MS_N_LAYER
     jge .b8_final_stage
+    PROF_LAYER r14b
 
     ; --- 1a. Fused Input RMSNorm + BF16 (Layer 0 only; L1..61 fused into prev layer postffn tail!) ---
     test r14d,r14d
@@ -7488,6 +7502,7 @@ muse_forward_b8:
     jmp .b8_layer_lp
 
 .b8_final_stage:
+    PROF_PHASE PROF_PH_VERIFY_LM
     ; --- 2. Final RMSNorm (B=8) + f32_to_bf16 + TP8/TP4 LM Head (M=8, sk=4) + Softcap Argmax (B=8) ---
     xor ebx,ebx
 .b8_lm_g:
@@ -8531,6 +8546,7 @@ _start:
 .prefill_lp:
     cmp r12d,ebx
     jge .prefill_done
+    PROF_PHASE PROF_PH_PREFILL
     lea r8,[g_prompt_buf]
     mov edi,[r8 + r12*4]
     mov esi,r12d
@@ -8550,6 +8566,7 @@ _start:
     mov edi,[r8 + rax*4]
     mov esi,eax                 ; ctx_pos = p + 1
     lea rdx,[m_draft_ids]
+    PROF_PHASE PROF_PH_DRAFT
     call df_draft_b8
     test rax,rax
     js .prefill_df_fail
@@ -8748,12 +8765,15 @@ _start:
 .df_dec_lp:
     cmp r14d,[g_max_tokens]
     jge .df_dec_done
+    PROF_STEP
+    PROF_PHASE PROF_PH_DRAFT
 
     ; 1. Draft B tokens: draft_ids[0]=cur_tok, draft_ids[1..B-1]=B-1 drafted continuations
     mov edi,CLOCK_MONOTONIC
     lea rsi,[m_ts_t0]
     mov eax,SYS_clock_gettime
     syscall
+    PROF_HOST prof_host_begin, kpm_draft
     mov edi,r13d
     mov esi,r12d
     lea rdx,[m_draft_ids]
@@ -8765,6 +8785,7 @@ _start:
     call df_draft_b16
 .df_draft_ret:
     push rax
+    PROF_HOST prof_host_end, kpm_draft
     mov edi,CLOCK_MONOTONIC
     lea rsi,[m_ts_t1]
     mov eax,SYS_clock_gettime
@@ -8796,11 +8817,13 @@ _start:
     lea rsi,[m_ts_t0]
     mov eax,SYS_clock_gettime
     syscall
+    PROF_HOST prof_host_begin, kpm_verify
     lea rdi,[m_draft_ids]
     mov esi,r12d
     lea rdx,[m_target_preds]
     call muse_forward_b8
     push rax
+    PROF_HOST prof_host_end, kpm_verify
     mov edi,CLOCK_MONOTONIC
     lea rsi,[m_ts_t1]
     mov eax,SYS_clock_gettime

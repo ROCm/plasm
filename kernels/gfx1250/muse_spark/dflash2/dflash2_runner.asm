@@ -125,7 +125,9 @@ extern g_df_dry_run
 %define DF_KID_BF16_TO_FP8      30
 %define DF_KID_RMSNORM_FP8      31
 %define DF_KID_TAPS_F32_TO_FP8  32
-%define DF_KID_COUNT            33
+%define DF_KID_GQA_128_WMMA_SPLITKV 33
+%define DF_KID_GQA_128_WMMA_MERGE   34
+%define DF_KID_COUNT            35
 
 ; Per-GPU DFlash2 workspace descriptor (64 bytes, 1<<6)
 struc DfGpuWs
@@ -173,6 +175,8 @@ df_kn_gemm_fp8_tdm_sig:  db '/k_df_gemm_fp8_wmma_n128_tdm_sig.bin',0
 df_kn_bf16_to_fp8:       db '/k_df_quant_act_bf16_to_fp8.bin',0
 df_kn_rmsnorm_fp8:       db '/k_df_rmsnorm_fp8.bin',0
 df_kn_taps_f32_to_fp8:   db '/k_df_taps_f32_to_fp8.bin',0
+df_kn_gqa_wmma_splitkv:  db '/k_df_gqa_128_wmma_splitkv.bin',0
+df_kn_gqa_wmma_merge:    db '/k_df_gqa_128_wmma_merge.bin',0
 
 align 8
 df_kern_names:
@@ -209,6 +213,8 @@ df_kern_names:
     dq df_kn_bf16_to_fp8
     dq df_kn_rmsnorm_fp8
     dq df_kn_taps_f32_to_fp8
+    dq df_kn_gqa_wmma_splitkv
+    dq df_kn_gqa_wmma_merge
 
 section .bss
 alignb 64
@@ -4464,6 +4470,139 @@ df_draft_block:
     call df_disp_qk_norm_rope_128
 .blk_qkv_done:
 
+    ; GQA: Prefer WMMA 16x16x32 BF16 Split-KV GQA (k_df_gqa_128_wmma_splitkv + parallel merge)
+    ; for B=8 TP8 at ctx > 256 (64x less KV traffic across B=8 x n_q=8 sharing 1 KV head!).
+    cmp dword [rsp+4],256
+    jbe .gqa_try_w8g
+    cmp dword [rsp+16],DF_BLOCK_SIZE
+    jne .gqa_try_w8g
+    cmp dword [g_df_q_per_gpu],8
+    jne .gqa_try_w8g
+    cmp dword [g_df_kv_per_gpu],1
+    jne .gqa_try_w8g
+    mov edi,ebx
+    mov esi,DF_KID_GQA_128_WMMA_SPLITKV
+    call df_r_get_kern
+    test rax,rax
+    jz .gqa_try_w8g
+    mov r15,rax
+    mov edi,ebx
+    mov esi,DF_KID_GQA_128_WMMA_MERGE
+    call df_r_get_kern
+    test rax,rax
+    jz .gqa_try_w8g
+    mov [rsp+40],rax            ; save merge kern_va
+
+    ; Wait on stage (42 + il): blk_qkv_norm_rope waves (80 at B=8 TP8)
+    mov edx,80
+    lea esi,[r14d + 42]
+    mov edi,ebx
+    call df_pipe_set_wait
+    lea esi,[r14d + 90]         ; stage (90 + il): splitkv -> merge
+    mov edi,ebx
+    call df_pipe_set_sig
+
+    ; Dynamic n_splits (r8d) & log2 (r9d) from ctx_pos ([rsp+4])
+    mov ecx,[rsp+4]
+    mov r8d,8
+    mov r9d,3
+    cmp ecx,512
+    jbe .wmma_sp_ok
+    mov r8d,16
+    mov r9d,4
+    cmp ecx,1024
+    jbe .wmma_sp_ok
+    mov r8d,32
+    mov r9d,5
+.wmma_sp_ok:
+    mov [rsp+36],r8d            ; save n_splits
+    shl r9d,16
+    or r9d,r8d                  ; splits_packed = n_splits | (log2 << 16)
+    push r9
+
+    mov edi,ebx
+    mov esi,96
+    call df_r_alloc_ka
+    pop r9
+    mov [rax + 0x00],r13        ; O_part = ws.sk_partials + 0 (<= 1 MiB)
+    lea rdx,[rbp + DF_WS_Q_F32]
+    mov [rax + 0x08],rdx
+    lea rdx,[rbp + DF_WS_K_BLK]
+    mov [rax + 0x10],rdx
+    lea rdx,[rbp + DF_WS_V_BLK]
+    mov [rax + 0x18],rdx
+    mov rdx,[r12 + DFlashLayer.k_ring]
+    mov [rax + 0x20],rdx
+    mov rdx,[r12 + DFlashLayer.v_ring]
+    mov [rax + 0x28],rdx
+    lea rdx,[r13 + 0x100000]    ; ml_part = ws.sk_partials + 1 MiB (16 KiB)
+    mov [rax + 0x30],rdx
+    mov ecx,[rsp+4]             ; ctx_pos
+    mov [rax + 0x38],ecx
+    mov [rax + 0x3C],r9d        ; splits_packed
+    mov rdx,[g_df_wait_ptr]
+    mov [rax + 0x40],rdx
+    mov edx,[g_df_wait_cnt]
+    mov [rax + 0x48],edx
+    mov dword [rax + 0x4C],0
+    mov qword [g_df_wait_ptr],0
+    mov rdx,[g_df_sig_ptr]
+    mov [rax + 0x50],rdx
+    mov qword [g_df_sig_ptr],0
+    mov qword [rax + 0x58],0
+
+    mov ecx,[rsp+36]            ; n_splits
+    shl ecx,8                   ; grid_x = n_splits * 256
+    mov edi,ebx
+    mov rsi,r15
+    mov rdx,rax
+    mov r8d,256
+    mov r9d,12800
+    call kfd_mgpu_enqueue_nobar_norel
+
+    ; Pass 2: k_df_gqa_128_wmma_merge (bar=0 wait stage 90+il, signal stage 49+il*6 for o_proj!)
+    mov edx,[rsp+36]
+    shl edx,3                   ; n_splits * 8 waves
+    lea esi,[r14d + 90]
+    mov edi,ebx
+    call df_pipe_set_wait
+    imul esi,r14d,6
+    add esi,49                  ; stage (49 + il*6): merge -> o_proj (64 waves!)
+    mov edi,ebx
+    call df_pipe_set_sig
+
+    mov edi,ebx
+    mov esi,64
+    call df_r_alloc_ka
+    lea rdx,[rbp + DF_WS_ATT_BF16]
+    mov [rax + 0x00],rdx
+    mov [rax + 0x08],r13        ; O_part
+    lea rdx,[r13 + 0x100000]
+    mov [rax + 0x10],rdx        ; ml_part
+    mov dword [rax + 0x18],DF_BLOCK_SIZE
+    mov ecx,[rsp+36]
+    mov [rax + 0x1C],ecx        ; n_splits
+    mov rdx,[g_df_wait_ptr]
+    mov [rax + 0x20],rdx
+    mov edx,[g_df_wait_cnt]
+    mov [rax + 0x28],edx
+    mov dword [rax + 0x2C],0
+    mov qword [g_df_wait_ptr],0
+    mov rdx,[g_df_sig_ptr]
+    mov [rax + 0x30],rdx
+    mov qword [g_df_sig_ptr],0
+    mov qword [rax + 0x38],0
+
+    mov ecx,(DF_BLOCK_SIZE * 256) ; 8 WGs x 256 threads
+    mov edi,ebx
+    mov rsi,[rsp+40]            ; merge kern_va
+    mov rdx,rax
+    mov r8d,256
+    xor r9d,r9d
+    call kfd_mgpu_enqueue_nobar_norel
+    jmp .gqa_done
+
+.gqa_try_w8g:
     ; GQA: prefer 16-WG Fused 8-Way Split-KV + 16.5 KiB LDS Merge k_df_gqa_128_w8g!
     ; (ZERO 512 KiB global partials, ZERO k_df_gqa_merge_128 launch, ZERO merge barrier, 16 WGs < 32!)
     mov edi,ebx

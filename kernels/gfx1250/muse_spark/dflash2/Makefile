@@ -22,7 +22,9 @@ KERNELS := \
 	k_df_bf16_to_fp8 \
 	k_df_quant_act_bf16_to_fp8 \
 	k_df_rmsnorm_fp8 \
-	k_df_taps_f32_to_fp8
+	k_df_taps_f32_to_fp8 \
+	k_df_gqa_128_wmma_splitkv \
+	k_df_gqa_128_wmma_merge
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 NASM_ELF_FLAGS := -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I../.. -I. -f elf64

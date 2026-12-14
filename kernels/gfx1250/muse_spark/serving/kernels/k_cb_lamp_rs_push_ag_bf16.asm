@@ -70,7 +70,7 @@ bits 64
     ; Precompute the 4 inbox offsets in v[28..31]
     %assign _i 0
     %rep 4
-    R4_S_MOV_B32_LIT     52, (((%1) + _i) << 21)
+    R4_S_MOV_B32_LIT     52, (((%1) + _i) << 22)
     R4_S_ADD_CO_U32      52, 50, 52
     R4_V_ADD_NC_U32_E32  (28 + _i), 52, 1
     %assign _i _i + 1
@@ -219,7 +219,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        47, 27, R_IMM(10)
     R4_S_ADD_CO_U32      46, 46, 47
     R4_S_ADD_CO_U32      50, 13, 46                 ; s50 = rs_base_off
-    R4_S_LSHL_B32        51, 22, R_IMM(21)
+    R4_S_LSHL_B32        51, 22, R_IMM(22)
     R4_S_ADD_CO_U32      51, 51, 14
     R4_S_ADD_CO_U32      51, 51, 46                 ; s51 = ag_dst_off
 

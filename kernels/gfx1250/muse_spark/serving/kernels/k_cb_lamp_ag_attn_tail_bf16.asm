@@ -153,8 +153,8 @@ times (256 - 64) db 0
     R4_S_BRANCH          .unpack_y
 
 .poll_remote:
-    ; own_ag_inbox += ag_slot_off + (p << 21) + (m << 11)
-    R4_S_LSHL_B32        26, 24, R_IMM(21)
+    ; own_ag_inbox += ag_slot_off + (p << 22) + (m << 11)
+    R4_S_LSHL_B32        26, 24, R_IMM(22)
     R4_S_ADD_CO_U32      26, 26, 21
     R4_S_ADD_CO_U32      26, 26, 25                 ; + m * 2048
     R4_S_ADD_CO_U32      4,  4,  26

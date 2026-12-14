@@ -69,6 +69,8 @@ CB_BINS   := \
 	$(BUILD)/k_cb_df_gqa_128.bin \
 	$(BUILD)/k_cb_gemm_bf16_m64_n128_tdm.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n128_tdm.bin \
+	$(BUILD)/k_cb_df_top1_fp8.bin \
+	$(BUILD)/k_cb_df_top1_reduce.bin \
 	$(BUILD)/k_cb_lmhead_screen_rescore_argmax.bin \
 	$(BUILD)/k_cb_lamp_ag_8k_f32.bin \
 	$(BUILD)/k_cb_df_gqa_128_b8.bin \
@@ -77,7 +79,10 @@ CB_BINS   := \
 	$(BUILD)/k_cb_moe_norm_scatter_bf16.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_bf16.bin \
 	$(BUILD)/k_cb_gqa_splitkv_merge_bf16.bin \
+	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab.bin \
+	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab_rs.bin \
 	$(BUILD)/k_cb_gemm_bf16_m64_n64_tdm.bin \
+	$(BUILD)/k_cb_gemm_fp8_m64_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_tdm.bin \
 	$(BUILD)/k_cb_moe_bucket_m32.bin \
 	$(BUILD)/k_cb_moe_gu_mxfp4_m32_persist.bin \
@@ -106,13 +111,13 @@ kernels: $(P45_BINS) $(CB_BINS)
 $(BUILD):
 	mkdir -p $@
 
-muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../../kfd_consts.inc
+muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../../kfd_consts.inc ../../../common/plasm_prof.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc ../../kfd_consts.inc
+muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc ../../kfd_consts.inc ../../../common/plasm_prof.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
-muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../../kfd_consts.inc
+muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../dflash2/dflash2_consts.inc ../../kfd_consts.inc
 	$(NASM) $(NASMFLAGS) $< -o $@
 
 $(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm | $(BUILD)
@@ -134,6 +139,12 @@ $(BUILD)/k_gqa_mixed_batch_wmma_bf16.bin: kernels/k_gqa_mixed_batch_wmma_bf16.as
 	$(NASM) $(KFLAGS) $< -o $@
 
 $(BUILD)/k_lmhead_reduce_softcap_argmax_fsm.bin: kernels/k_lmhead_reduce_softcap_argmax_fsm.asm | $(BUILD)
+	$(NASM) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_cb_df_top1_fp8.bin: kernels/k_cb_gemm_fp8_m64_n128_tdm.asm kernels/df_top1_epilogue.inc kernels/df_top1.inc | $(BUILD)
+	$(NASM) $(KFLAGS) -DDF_TOP1 $< -o $@
+
+$(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top1_reduce.inc kernels/df_top1.inc | $(BUILD)
 	$(NASM) $(KFLAGS) $< -o $@
 
 $(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm | $(BUILD)

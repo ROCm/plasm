@@ -121,7 +121,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      20, 20, 48
     R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
 
-    R4_S_LSHL_B32        50, 22, R_IMM(21)
+    R4_S_LSHL_B32        50, 22, R_IMM(22)
     R4_S_ADD_CO_U32      50, 50, 24
     R4_S_ADD_CO_U32      50, 50, 47
 

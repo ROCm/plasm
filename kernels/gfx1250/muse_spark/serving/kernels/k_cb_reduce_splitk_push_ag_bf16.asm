@@ -103,8 +103,8 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
     R4_S_LSHL_B32        26, 20, R_IMM(12)          ; s26 = M * 1024 * 4
 
-    ; ag_dst_off = ag_slot_off + (my_rank << 21) + (m << 11) + (c << 10) -> s50
-    R4_S_LSHL_B32        50, 22, R_IMM(21)
+    ; ag_dst_off = ag_slot_off + (my_rank << 22) + (m << 11) + (c << 10) -> s50
+    R4_S_LSHL_B32        50, 22, R_IMM(22)
     R4_S_ADD_CO_U32      50, 50, 23
     R4_S_LSHL_B32        46, 24, R_IMM(11)
     R4_S_ADD_CO_U32      50, 50, 46

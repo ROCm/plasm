@@ -21,7 +21,7 @@ $(BUILD)/kfd.o: kfd.asm kfd_consts.inc | $(BUILD)
 $(BUILD)/kfd_smoke.o: kfd_smoke.asm kfd_consts.inc $(BUILD)/k_smoke.bin | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
-$(BUILD)/kfd_mgpu.o: kfd_mgpu.asm kfd_consts.inc | $(BUILD)
+$(BUILD)/kfd_mgpu.o: kfd_mgpu.asm kfd_consts.inc ../common/plasm_prof.asm ../common/plasm_prof.inc | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
 
 $(BUILD)/kfd_mgpu_smoke.o: kfd_smoke.asm kfd_consts.inc $(BUILD)/k_smoke.bin | $(BUILD)

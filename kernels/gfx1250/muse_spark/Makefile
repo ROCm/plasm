@@ -154,13 +154,13 @@ $(BUILD)/k_lxe_moe_dn_v3_pipe.bin: kernels/k_lxe_moe_dn_v3_pipe.asm ../../../too
 $(BUILD)/%.bin: kernels/%.asm ../../../toolchain/gfx1250_strict.inc ../../../toolchain/rdna4_gfx12.inc Makefile | $(BUILD)
 	nasm -Wall -Werror -I ../../../toolchain -f bin $< -o $@
 
-$(BUILD)/kfd_mgpu.o: ../kfd_mgpu.asm ../kfd_consts.inc | $(BUILD)
+$(BUILD)/kfd_mgpu.o: ../kfd_mgpu.asm ../kfd_consts.inc ../../common/plasm_prof.asm ../../common/plasm_prof.inc | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -f elf64 $< -o $@
 
 $(BUILD)/safetensors_muse.o: safetensors_muse.asm muse_consts.inc ../kfd_consts.inc | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
 
-$(BUILD)/muse_main.o: muse_main.asm muse_consts.inc ../kfd_consts.inc | $(BUILD)
+$(BUILD)/muse_main.o: muse_main.asm muse_consts.inc ../kfd_consts.inc ../../common/plasm_prof.inc | $(BUILD)
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
 
 $(DFLASH2_OBJS): dflash2_objs

@@ -106,8 +106,8 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      20, 20, 48
     R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
 
-    ; ag_dst_off = ag_slot_off + (my_rank << 21) + (tok << 11) -> s50
-    R4_S_LSHL_B32        50, 22, R_IMM(21)
+    ; ag_dst_off = ag_slot_off + (my_rank << 22) + (tok << 11) -> s50
+    R4_S_LSHL_B32        50, 22, R_IMM(22)
     R4_S_ADD_CO_U32      50, 50, 24
     R4_S_ADD_CO_U32      50, 50, 47
 

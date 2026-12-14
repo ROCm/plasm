@@ -31,12 +31,19 @@
 ; kfd_mgpu_ib_end(edi = gpu) -> eax = ib_dw_count
 ; kfd_mgpu_enqueue_ib(edi = gpu, rsi = ib_va, edx = ib_dw_count) -> void
 ; kfd_mgpu_fini -> void
+;
+; Per-dispatch profiler backend (opt-in, PLASM_KPROF=1|2, see
+; kernels/common/plasm_prof.inc): sets ENABLE_PROFILING in each amd_queue_t,
+; attaches an amd_signal_t ring per GPU to the portable core and gives every
+; profiled AQL packet its own completion signal, whose start_ts/end_ts the CP
+; fills in. Off: no allocation, no queue property, one branch per enqueue.
 ; ============================================================================
 
 bits 64
 default rel
 
 %include "kfd_consts.inc"
+%include "../common/plasm_prof.inc"
 
 %define MGPU_MAX_GPUS           8
 %define MGPU_AQL_RING_PKTS      4096                    ; 4096 x 64B = 256 KiB (covers full 62-layer step)
@@ -73,10 +80,15 @@ default rel
 %define AMD_Q_MAX_WAVE_ID       0x4C                    ; u32 = 15
 %define AMD_Q_READ_DISP_ID      0x80                    ; u64 = read_dispatch_id
 %define AMD_Q_READ_DISP_OFF     0x88                    ; u32 = 0x80
+%define AMD_Q_PROPERTIES        0xB4                    ; u32 queue_properties
+%define AMD_QP_ENABLE_PROFILING 0x8                     ; bit 3: CP writes signal start_ts/end_ts
 
 ; amd_signal_t byte offsets (stored at va_sig)
 %define AMD_SIG_KIND            0x00                    ; i64 = 1 (AMD_SIGNAL_KIND_USER)
 %define AMD_SIG_VALUE           0x08                    ; i64 = 1 -> 0 on completion
+%define AMD_SIG_START_TS        0x20                    ; u64 dispatch start (profiling queues)
+%define AMD_SIG_END_TS          0x28                    ; u64 dispatch end
+%define AMDKFD_IOC_GET_CLOCK_COUNTERS 0xc0284b05        ; _IOWR('K', 0x05, 40 B)
 
 ; Per-GPU state record (256 bytes per GPU)
 struc GpuCtx
@@ -159,6 +171,27 @@ alignb 16
 m_sysfs_buf:        resb 2048
 m_render_path:      resb 32
 m_ioc_buf:          resb 128
+kp_want:            resd 1              ; prof_init said profiling is requested
+kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (default 1)
+kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
+alignb 8
+kp_clk_args:        resq 5              ; kfd_ioctl_get_clock_counters_args
+
+section .data
+align 8
+kp_backend:                             ; ProfBackend (plasm_prof.inc)
+    dq kp_backend_name                  ; .name
+    dq 0                                ; .sig_base (set in kp_setup)
+    dd 64, AMD_SIG_VALUE, AMD_SIG_START_TS, AMD_SIG_END_TS
+    dq kp_clock                         ; .clock_fn
+    dd 0, 0                             ; .n_queues, .ticks_hz (0 = fitted by the tool)
+    dq 0                                ; .sig_bases (VRAM rings: kp_sig_bases)
+kp_backend_name:    db 'gfx1250-kfd-aql',0
+kp_env_sig:         db 'PLASM_KPROF_SIG=',0
+kp_env_qprop:       db 'PLASM_KPROF_QPROP=',0
+kp_n_ib_copy:       db 'ib_copy',0
+kp_n_kick:          db 'doorbell',0
+kp_n_wait:          db 'sync_wait',0
 
 section .text
 global kfd_mgpu_init
@@ -365,6 +398,19 @@ kfd_mgpu_init:
     cmp edi,MGPU_MAX_GPUS
     jg .bad_n
     mov [g_n_gpus],edi
+    call prof_init              ; eax = 1 if PLASM_KPROF asks for profiling
+    mov [kp_want],eax
+    mov [kp_qprop],eax
+    test eax,eax
+    jz .kp_opts_done
+    lea rsi,[kp_env_qprop]      ; PLASM_KPROF_QPROP=0: diagnostic, signals without CP timestamps
+    call prof_getenv
+    test rax,rax
+    jz .kp_opts_done
+    cmp byte [rax],'0'
+    jne .kp_opts_done
+    mov dword [kp_qprop],0
+.kp_opts_done:
 
     ; Open /dev/kfd once
     mov edi,AT_FDCWD
@@ -653,6 +699,10 @@ kfd_mgpu_init:
     mov [rbx + AMD_Q_MAX_CU_ID],eax
     mov dword [rbx + AMD_Q_MAX_WAVE_ID],15
     mov dword [rbx + AMD_Q_READ_DISP_OFF],AMD_Q_READ_DISP_ID
+    cmp dword [kp_qprop],0
+    je .no_qprof
+    or dword [rbx + AMD_Q_PROPERTIES],AMD_QP_ENABLE_PROFILING
+.no_qprof:
 
     ; Initialize amd_signal_t at va_sig
     mov rbx,[rbp + GpuCtx.va_sig]
@@ -734,6 +784,10 @@ kfd_mgpu_init:
     jmp .gpu_lp
 
 .ok:
+    cmp dword [kp_want],0
+    je .ok_noprof
+    call kp_setup
+.ok_noprof:
     xor eax,eax
     jmp .ret
 .bad_n: mov rax,-100
@@ -1103,6 +1157,9 @@ kfd_mgpu_enqueue:
     mov qword [rbx + 0x28],rdx          ; kernarg_address = kernarg_va
     mov qword [rbx + 0x30],0            ; reserved2 = 0
     mov qword [rbx + 0x38],0            ; completion_signal = 0
+    cmp dword [g_prof_on],0
+    jne .prof_hook
+.prof_back:
     ; Release-store header LAST (x86-64 TSO guarantees prior stores are visible)
     mov word  [rbx + 0x00],r11w
 
@@ -1112,6 +1169,27 @@ kfd_mgpu_enqueue:
     pop rbp
     pop rbx
     ret
+
+.prof_hook:
+    ; Profiling on. IB recording: park the current tag in reserved2 (+0x30) so
+    ; replays keep the layer/phase of the recording. Live ring: own signal.
+    cmp dword [rbp + GpuCtx.ib_rec_mode],0
+    jne .prof_rec
+    push rdx
+    push r9
+    movzx edx,r11w
+    shr edx,8
+    and edx,PROF_F_BARRIER
+    mov r9d,[g_prof_tag]
+    call prof_dispatch_signal           ; edi gpu, rsi desc, ecx grid_x, r8d wg_x
+    mov [rbx + 0x38],rax
+    pop r9
+    pop rdx
+    jmp .prof_back
+.prof_rec:
+    mov eax,[g_prof_tag]
+    mov [rbx + 0x30],rax
+    jmp .prof_back
 
 ; ----------------------------------------------------------------------------
 ; kfd_mgpu_ib_alloc(edi = gpu, rsi = bytes) -> rax = va (0 on failure)
@@ -1193,6 +1271,8 @@ kfd_mgpu_enqueue_ib:
     mov r10,[rbp + GpuCtx.wptr_val]
     mov r11,[rbp + GpuCtx.va_ring]
     mov r12d,edx                ; n_pkts
+    cmp dword [g_prof_on],0
+    jne .prof_copy
 
 .copy_lp:
     mov eax,r10d
@@ -1231,6 +1311,7 @@ kfd_mgpu_enqueue_ib:
     dec edx
     jnz .copy_lp
 
+.copy_done:
     mov [rbp + GpuCtx.wptr_val],r10
     add [rbp + GpuCtx.queued_disps],r12d
 
@@ -1239,6 +1320,61 @@ kfd_mgpu_enqueue_ib:
     pop rbp
     pop rbx
     ret
+
+.prof_copy:
+    ; Profiled replay: same copy, but each packet gets a fresh completion signal
+    ; (+0x38) and reserved2 (+0x30, the tag parked at record time) is cleared.
+    PROF_HOST prof_host_begin, kp_n_ib_copy
+    push rcx
+    push r8
+    push r9
+    push r13
+    push r14
+    mov r13,rsi
+    mov r14d,edx
+.prof_copy_lp:
+    mov eax,r10d
+    and eax,MGPU_AQL_RING_MASK
+    shl rax,6
+    lea rbx,[r11 + rax]
+    mov rax,[r13 + 0x08]
+    mov [rbx + 0x08],rax
+    mov rax,[r13 + 0x10]
+    mov [rbx + 0x10],rax
+    mov rax,[r13 + 0x18]
+    mov [rbx + 0x18],rax
+    mov rax,[r13 + 0x20]
+    mov [rbx + 0x20],rax
+    mov rax,[r13 + 0x28]
+    mov [rbx + 0x28],rax
+    mov qword [rbx + 0x30],0
+    mov rsi,[r13 + 0x20]
+    movzx edx,word [r13 + 0x00]
+    shr edx,8
+    and edx,PROF_F_BARRIER
+    or edx,PROF_F_REPLAY
+    mov ecx,[r13 + 0x0C]
+    movzx r8d,word [r13 + 0x04]
+    mov r9d,[r13 + 0x30]
+    call prof_dispatch_signal
+    mov [rbx + 0x38],rax
+    mov ax,[r13 + 0x02]
+    mov [rbx + 0x02],ax
+    mov eax,[r13 + 0x04]
+    mov [rbx + 0x04],eax
+    mov ax,[r13 + 0x00]
+    mov [rbx + 0x00],ax
+    inc r10
+    add r13,64
+    dec r14d
+    jnz .prof_copy_lp
+    pop r14
+    pop r13
+    pop r9
+    pop r8
+    pop rcx
+    PROF_HOST prof_host_end, kp_n_ib_copy
+    jmp .copy_done
 
 ; ----------------------------------------------------------------------------
 ; kfd_mgpu_enqueue_ib_all_split(rdi = ib_va_arr, rsi = ib_dw_arr,
@@ -1378,6 +1514,7 @@ kfd_mgpu_kick_all:
 
 .done:
     sfence
+    PROF_HOST prof_host_mark, kp_n_kick
 .done_nofence:
     ret
 
@@ -1430,6 +1567,7 @@ kfd_mgpu_sync_all:
 
 .kick:
     call kfd_mgpu_kick_all
+    PROF_HOST prof_host_begin, kp_n_wait
 
     ; Wait for all GPUs to decrement amd_signal_t.value from 1 -> 0
     xor r12d,r12d
@@ -1457,6 +1595,9 @@ kfd_mgpu_sync_all:
 
 .ok:
     lfence
+    cmp dword [g_prof_on],0
+    jne .prof_sync
+.ok_ret:
     xor eax,eax
 .ret:
     pop r12
@@ -1464,10 +1605,16 @@ kfd_mgpu_sync_all:
     pop rbx
     ret
 
+.prof_sync:
+    PROF_HOST prof_host_end, kp_n_wait
+    call prof_sync_point        ; every queue drained: harvest when rings are filling up
+    jmp .ok_ret
+
 ; ----------------------------------------------------------------------------
 ; kfd_mgpu_fini -> destroys all queues and closes fds
 ; ----------------------------------------------------------------------------
 kfd_mgpu_fini:
+    call prof_fini              ; no-op unless profiling is on
     push rbx
     push r12
     xor r12d,r12d
@@ -1497,3 +1644,142 @@ kfd_mgpu_fini:
     pop r12
     pop rbx
     ret
+
+; ----------------------------------------------------------------------------
+; Profiler backend (gfx1250 KFD AQL). Only reached when PLASM_KPROF is set.
+; ----------------------------------------------------------------------------
+
+; kp_setup() -> allocates PROF_RING amd_signal_t per GPU, marks them
+; AMD_SIGNAL_KIND_USER and attaches them to the portable core. Default: one ring
+; per GPU in its own CPU-visible VRAM (CP signal writes stay on the device; GTT
+; signals incur host-fabric barrier overhead). PLASM_KPROF_SIG=gtt (or VRAM alloc
+; failure) uses one coherent GTT block instead. On failure profiling stays off.
+kp_setup:
+    push rbx
+    push r12
+    lea rsi,[kp_env_sig]
+    call prof_getenv
+    test rax,rax
+    jz kp_setup_vram
+    cmp byte [rax],'g'
+    jne kp_setup_vram
+kp_setup_gtt:
+    mov eax,[g_n_gpus]
+    shl rax,PROF_RING_LOG2 + 6
+    mov r12,rax
+    mov rdi,rax
+    call kfd_mgpu_alloc_shared
+    test rax,rax
+    jz .out
+    mov rbx,rax
+    mov rdi,rax
+    mov rcx,r12
+    shr rcx,3
+    xor eax,eax
+    rep stosq
+    mov rdi,rbx
+    mov rcx,r12
+    shr rcx,6
+.kind_lp:
+    mov qword [rdi + AMD_SIG_KIND],1
+    add rdi,64
+    dec rcx
+    jnz .kind_lp
+    sfence
+    lea rdi,[kp_backend]
+    mov [rdi + ProfBackend.sig_base],rbx
+    mov eax,[g_n_gpus]
+    mov [rdi + ProfBackend.n_queues],eax
+    call prof_backend_attach
+.out:
+    pop r12
+    pop rbx
+    ret
+
+; kp_setup_vram (tail of kp_setup; rbx, r12 pushed): one ring per GPU in its own
+; CPU-visible VRAM, so the CP's signal writes stay on the device.
+kp_setup_vram:
+    xor r12d,r12d
+.g_lp:
+    cmp r12d,[g_n_gpus]
+    jge .attach
+    mov edi,r12d
+    mov rsi,PROF_RING * 64
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz kp_setup_gtt                     ; fall back (earlier rings are left allocated)
+    lea rcx,[kp_sig_bases]
+    mov [rcx + r12*8],rax
+    mov rdi,rax
+    mov rbx,rax
+    mov ecx,(PROF_RING * 64) / 8
+    xor eax,eax
+    rep stosq
+    mov rdi,rbx
+    mov ecx,PROF_RING
+.k_lp:
+    mov qword [rdi + AMD_SIG_KIND],1
+    add rdi,64
+    dec ecx
+    jnz .k_lp
+    inc r12d
+    jmp .g_lp
+.attach:
+    sfence
+    lea rdi,[kp_backend]
+    lea rax,[kp_sig_bases]
+    mov [rdi + ProfBackend.sig_bases],rax
+    mov rax,[kp_sig_bases]
+    mov [rdi + ProfBackend.sig_base],rax
+    mov eax,[g_n_gpus]
+    mov [rdi + ProfBackend.n_queues],eax
+    call prof_backend_attach
+.out:
+    pop r12
+    pop rbx
+    ret
+
+; kp_clock(edi = gpu, rsi = u64 out[4]) -> eax 0 ok
+; AMDKFD_IOC_GET_CLOCK_COUNTERS: {gpu_clock_counter, cpu_clock_counter (raw ns),
+; system_clock_counter (boottime ns), system_clock_freq}.
+kp_clock:
+    push rbx
+    mov rbx,rsi
+    lea rdx,[kp_clk_args]
+    xor eax,eax
+    mov [rdx + 0],rax
+    mov [rdx + 8],rax
+    mov [rdx + 16],rax
+    mov [rdx + 24],rax
+    mov [rdx + 32],rax
+    mov eax,edi
+    shl eax,8
+    lea rcx,[g_gpus]
+    mov eax,[rcx + rax + GpuCtx.gpu_id]
+    mov [rdx + 32],eax
+    mov edi,[g_fd_kfd]
+    mov esi,AMDKFD_IOC_GET_CLOCK_COUNTERS
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
+    js .err
+    lea rdx,[kp_clk_args]
+    mov rax,[rdx + 0]
+    mov [rbx + 0],rax
+    mov rax,[rdx + 8]
+    mov [rbx + 8],rax
+    mov rax,[rdx + 16]
+    mov [rbx + 16],rax
+    mov rax,[rdx + 24]
+    mov [rbx + 24],rax
+    xor eax,eax
+    pop rbx
+    ret
+.err:
+    mov eax,-1
+    pop rbx
+    ret
+
+; Portable profiler core (hardware independent)
+%include "../common/plasm_prof.asm"

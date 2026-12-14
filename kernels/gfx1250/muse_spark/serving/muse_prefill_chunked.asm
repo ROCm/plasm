@@ -29,6 +29,7 @@ bits 64
 default rel
 
 %include "../muse_consts.inc"
+%include "../dflash2/dflash2_consts.inc"
 %include "../../kfd_consts.inc"
 
 %define SYS_open                2
@@ -39,8 +40,8 @@ default rel
 %define STAT_ST_SIZE_OFF        48
 
 %define PF_MAX_GPUS             8
-%define PF_MAX_CHUNK            1024
-%define PF_MAX_TILES            576             ; covers ceil(1024*8/16) + 32 = 544 with headroom
+%define PF_MAX_CHUNK            4096
+%define PF_MAX_TILES            768             ; covers M=4096 EP8 (avg 256 tiles/GPU, 3x skew headroom!)
 %define PF_MAX_PAGES            640             ; 640 * 16 = 10240 tokens
 %define PF_KA_POOL_SZ           4194304         ; 4 MiB/GPU VRAM kernarg ring
 %define KFD_ALLOC_VRAM_EXEC     (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
@@ -74,7 +75,9 @@ default rel
 %define PK_REDUCE_SPLITK        22
 %define PK_LMHEAD_ARGMAX        23
 %define PK_GEMM_BF16_M64        24
-%define PK_COUNT                25
+%define PK_DF_TAPS_PACK         25
+%define PK_DF_QKV_ROPE_RING     26
+%define PK_COUNT                27
 
 ; Per-GPU prefill workspace pointers (256 bytes)
 struc PfGpuWs
@@ -108,7 +111,8 @@ struc PfGpuWs
     .bt_identity:       resq 1          ; +0xD8 u32[640] ( 4 KiB)
     .kernargs:          resq 1          ; +0xE0 4 MiB VRAM kernargs
     .ka_cursor:         resq 1          ; +0xE8 current offset
-    ._pad:              resq 2          ; +0xF0..+0xFF
+    .df_taps_bf16:      resq 1          ; +0xF0 bf16[2048, 40960] (160 MiB)
+    .df_ctx_taps:       resq 1          ; +0xF8 bf16[1024, 5120]  (10 MiB)
 endstruc
 
 ; --- Externs ---
@@ -124,6 +128,9 @@ extern g_lm_head
 extern g_ep_remap_host
 extern st_get_layer
 extern df_get_taps_ctx
+extern g_df_fc
+extern g_df_hidden_norm
+extern df_st_get_layer
 extern muse_serve_get_logits_local
 extern muse_print_str
 extern muse_print_dec
@@ -137,7 +144,7 @@ extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
 
 section .rodata
-m_pf_init_ok:       db 'PLASM-PREFILL-816B: chunked causal prefill engine READY (M_CHUNK=1024, 24 kernels)',10,0
+m_pf_init_ok:       db 'PLASM-PREFILL-816B: chunked causal prefill engine READY (M_CHUNK=4096, 27 kernels, 2048-tok DFlash2 ring)',10,0
 m_pf_init_err:      db 'PLASM-PREFILL-816B FATAL: init failed err=',0
 m_pf_kern_err:      db 'PLASM-PREFILL-816B FATAL: missing kernel: ',0
 m_pf_nl:            db 10,0
@@ -175,6 +182,8 @@ kn_pf_22:           db 'k_reduce_splitk.bin',0
 kn_pf_23:           db 'k_lmhead_softcap_argmax.bin',0
 
 kn_pf_24:           db 'k_cb_gemm_bf16_m64_n128_tdm.bin',0
+kn_pf_25:           db 'k_cb_df_taps_pack.bin',0
+kn_pf_26:           db 'k_cb_df_qkv_rope_ring.bin',0
 
 pf_kname_tbl:
     dq kn_pf_0,  kn_pf_1,  kn_pf_2,  kn_pf_3
@@ -183,7 +192,7 @@ pf_kname_tbl:
     dq kn_pf_12, kn_pf_13, kn_pf_14, kn_pf_15
     dq kn_pf_16, kn_pf_17, kn_pf_18, kn_pf_19
     dq kn_pf_20, kn_pf_21, kn_pf_22, kn_pf_23
-    dq kn_pf_24
+    dq kn_pf_24, kn_pf_25, kn_pf_26
 
 section .bss
 alignb 64
@@ -191,6 +200,14 @@ pf_inited:          resd 1
 pf_barrier_step:    resd 1
 pf_barrier_flags:   resq 1                  ; coherent GTT u32[8]
 pf_ep_remap_gpu:    resq 1                  ; coherent GTT u8[62][256] if --ep-remap active
+pf_df_meta_gtt:     resq 1                  ; 32 KiB coherent GTT: +0=u32 idx[2048], +8K=u64 meta[2048]
+pf_df_prev_comm:    resd 1                  ; previous c=1 DFlash2 committed_pos
+pf_df_total_end:    resd 1                  ; prompt_len = start_pos + total_count
+pf_df_win_lo:       resd 1                  ; max(0, total_end - 2048)
+pf_df_is_fsm:       resd 1                  ; 1 if FSM mode (skip DFlash2 ring)
+pf_cur_cap_row0:    resd 1                  ; starting row in chunk x_hidden for ring capture
+pf_cur_cap_n:       resd 1                  ; number of rows in this chunk overlapping 2048-tok window
+pf_cur_cap_pos:     resd 1                  ; starting seq_pos of captured rows
 pf_kern_va:         resq (PF_MAX_GPUS * PK_COUNT)
 pf_p2p_a:           resq PF_MAX_GPUS        ; 32 MiB/GPU P2P VRAM (AR/AG input)
 pf_p2p_b:           resq PF_MAX_GPUS        ; 4 MiB/GPU P2P VRAM (RS output)
@@ -201,6 +218,11 @@ pf_stat_buf:        resb STAT_BUF_SIZE
 section .text
 global muse_prefill_init
 global muse_prefill_chunked_816b
+global muse_prefill_set_df_committed_pos
+
+muse_prefill_set_df_committed_pos:
+    mov     [pf_df_prev_comm], edi
+    ret
 
 ; ============================================================================
 ; Internal Helpers
@@ -445,7 +467,7 @@ pf_lazy_init:
     mov     r12, [r8 + rbx*8]       ; fname
 
     cmp     ebx, PK_GEMM_BF16_M64
-    je      .load_serving
+    jae     .load_serving
     cmp     ebx, PK_REDUCE_QKVG_ROPE
     je      .load_serving
     cmp     ebx, PK_RES_GATE_B8
@@ -536,33 +558,40 @@ pf_lazy_init:
     rep     movsd
 .no_ep_rm:
 
+    ; 2c. Allocate 32 KiB coherent GTT for DFlash2 context ring indices & tok_meta
+    mov     edi, 32768
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .oom
+    mov     [pf_df_meta_gtt], rax
+
     ; 3. Per-GPU P2P buffers + private activation slab + VRAM kernargs
     xor     ebx, ebx                ; g = 0..n_gpus-1
 .alloc_g:
     cmp     ebx, [g_n_gpus]
     jge     .init_done
 
-    ; P2P buf A: 32 MiB (f32[1024, 8192])
+    ; P2P buf A: 128 MiB (f32[4096, 8192])
     mov     edi, ebx
-    mov     rsi, 0x2000000
+    mov     rsi, 0x8000000
     call    kfd_mgpu_alloc_vram_p2p
     test    rax, rax
     jz      .oom
     lea     rcx, [pf_p2p_a]
     mov     [rcx + rbx*8], rax
 
-    ; P2P buf B: 4 MiB (f32[1024, 1024] RS reduced slice)
+    ; P2P buf B: 16 MiB (f32[4096, 1024] RS reduced slice)
     mov     edi, ebx
-    mov     rsi, 0x400000
+    mov     rsi, 0x1000000
     call    kfd_mgpu_alloc_vram_p2p
     test    rax, rax
     jz      .oom
     lea     rcx, [pf_p2p_b]
     mov     [rcx + rbx*8], rax
 
-    ; Private activation slab: 464 MiB (0x1D000000) VRAM_PUBLIC
+    ; Private activation slab: 1136 MiB (0x47000000) VRAM_PUBLIC (M_CHUNK=4096, 768 tiles + 2048-tok DFlash2 taps)
     mov     edi, ebx
-    mov     rsi, 0x1D000000
+    mov     rsi, 0x47000000
     mov     edx, KFD_ALLOC_VRAM_PUBLIC
     call    kfd_mgpu_alloc_vram
     test    rax, rax
@@ -574,59 +603,63 @@ pf_lazy_init:
     mov     rbp, rax
 
     mov     [rbp + PfGpuWs.x_hidden], r12
-    add     r12, 0x2000000          ; +32 MiB
+    add     r12, 0x8000000          ; +128 MiB
     mov     [rbp + PfGpuWs.x_norm], r12
-    add     r12, 0x2000000          ; +32 MiB
+    add     r12, 0x8000000          ; +128 MiB
     mov     [rbp + PfGpuWs.x_bf16], r12
-    add     r12, 0x1000000          ; +16 MiB
+    add     r12, 0x4000000          ; +64 MiB
     mov     [rbp + PfGpuWs.qkvg_out], r12
-    add     r12, 0x900000           ; +9 MiB
+    add     r12, 0x2400000          ; +36 MiB
     mov     [rbp + PfGpuWs.q_rot], r12
-    add     r12, 0x400000           ; +4 MiB
-    mov     [rbp + PfGpuWs.attn_gate], r12
-    add     r12, 0x400000           ; +4 MiB
-    mov     [rbp + PfGpuWs.attn_out_bf16], r12
-    add     r12, 0x200000           ; +2 MiB
-    mov     [rbp + PfGpuWs.rtr_preexp_out], r12
-    add     r12, 0x300000           ; +3 MiB
-    mov     [rbp + PfGpuWs.router_logits], r12
-    add     r12, 0x100000           ; +1 MiB
-    mov     [rbp + PfGpuWs.topk_ids], r12
-    add     r12, 0x10000            ; +64 KiB
-    mov     [rbp + PfGpuWs.topk_weights], r12
-    add     r12, 0x10000            ; +64 KiB
-    mov     [rbp + PfGpuWs.moe_pre], r12
     add     r12, 0x1000000          ; +16 MiB
-    mov     [rbp + PfGpuWs.moe_pre_q4], r12
-    add     r12, 0x200000           ; +2 MiB
-    mov     [rbp + PfGpuWs.moe_pre_sc], r12
-    add     r12, 0x20000            ; +128 KiB
-    mov     [rbp + PfGpuWs.moe_pre_bf16], r12
+    mov     [rbp + PfGpuWs.attn_gate], r12
+    add     r12, 0x1000000          ; +16 MiB
+    mov     [rbp + PfGpuWs.attn_out_bf16], r12
     add     r12, 0x800000           ; +8 MiB
+    mov     [rbp + PfGpuWs.rtr_preexp_out], r12
+    add     r12, 0xC00000           ; +12 MiB
+    mov     [rbp + PfGpuWs.router_logits], r12
+    add     r12, 0x400000           ; +4 MiB
+    mov     [rbp + PfGpuWs.topk_ids], r12
+    add     r12, 0x20000            ; +128 KiB
+    mov     [rbp + PfGpuWs.topk_weights], r12
+    add     r12, 0x20000            ; +128 KiB
+    mov     [rbp + PfGpuWs.moe_pre], r12
+    add     r12, 0x4000000          ; +64 MiB
+    mov     [rbp + PfGpuWs.moe_pre_q4], r12
+    add     r12, 0x800000           ; +8 MiB
+    mov     [rbp + PfGpuWs.moe_pre_sc], r12
+    add     r12, 0x80000            ; +512 KiB
+    mov     [rbp + PfGpuWs.moe_pre_bf16], r12
+    add     r12, 0x2000000          ; +32 MiB
     mov     [rbp + PfGpuWs.tile_local_e], r12
     add     r12, 0x1000             ; +4 KiB
     mov     [rbp + PfGpuWs.tile_tok_ids], r12
     add     r12, 0x10000            ; +64 KiB
     mov     [rbp + PfGpuWs.tok_tile_slot], r12
-    add     r12, 0x10000            ; +64 KiB
+    add     r12, 0x20000            ; +128 KiB
     mov     [rbp + PfGpuWs.meta], r12
     add     r12, 0x1000             ; +4 KiB
     mov     [rbp + PfGpuWs.tile_a_q4], r12
-    add     r12, 0x1200000          ; +18 MiB
+    add     r12, 0x1800000          ; +24 MiB
     mov     [rbp + PfGpuWs.tile_a_sc], r12
     add     r12, 0x200000           ; +2 MiB
     mov     [rbp + PfGpuWs.tile_mid_q4], r12
-    add     r12, 0x1200000          ; +18 MiB
+    add     r12, 0x1800000          ; +24 MiB
     mov     [rbp + PfGpuWs.tile_mid_sc], r12
     add     r12, 0x200000           ; +2 MiB
     mov     [rbp + PfGpuWs.tile_a_bf16], r12
-    add     r12, 0x4800000          ; +72 MiB
+    add     r12, 0x6000000          ; +96 MiB
     mov     [rbp + PfGpuWs.tile_mid_bf16], r12
-    add     r12, 0x4800000          ; +72 MiB
+    add     r12, 0x6000000          ; +96 MiB
     mov     [rbp + PfGpuWs.tile_dn_f32], r12
-    add     r12, 0x9000000          ; +144 MiB
+    add     r12, 0xC000000          ; +192 MiB
     mov     [rbp + PfGpuWs.tok_ids_vram], r12
-    add     r12, 0x1000             ; +4 KiB
+    add     r12, 0x4000             ; +16 KiB
+    mov     [rbp + PfGpuWs.df_taps_bf16], r12
+    add     r12, 0xA000000          ; +160 MiB (bf16[2048, 40960])
+    mov     [rbp + PfGpuWs.df_ctx_taps], r12
+    add     r12, 0xA00000           ; +10 MiB (bf16[1024, 5120])
     mov     [rbp + PfGpuWs.bt_identity], r12
 
     ; Initialize identity block_table [0, 1, 2, ..., PF_MAX_PAGES - 1]
@@ -953,6 +986,36 @@ pf_run_chunk:
     mov     [rsp + 8], esi
     mov     [rsp + 12], edx
     mov     [rsp + 16], ecx
+
+    ; [P2 / G1] Compute overlap of [prefix_len, prefix_len + chunk_m) with last 2048 prompt tokens!
+    mov     dword [pf_cur_cap_n], 0
+    mov     dword [pf_cur_cap_row0], 0
+    mov     dword [pf_cur_cap_pos], 0
+    cmp     qword [g_dflash2_dir], 0
+    je      .cap_done
+    cmp     dword [pf_df_is_fsm], 0
+    jne     .cap_done
+    mov     eax, esi                ; cap_start_pos = max(prefix_len, pf_df_win_lo)
+    cmp     eax, [pf_df_win_lo]
+    jge     .cap_s_ok
+    mov     eax, [pf_df_win_lo]
+.cap_s_ok:
+    lea     r8d, [esi + edx]        ; cap_end_pos = prefix_len + chunk_m
+    sub     r8d, eax                ; cap_n = cap_end_pos - cap_start_pos
+    jle     .cap_done
+    cmp     r8d, 2048
+    jle     .cap_n_ok
+    ; Clamp to last 2048 rows of chunk
+    mov     r9d, r8d
+    sub     r9d, 2048
+    add     eax, r9d
+    mov     r8d, 2048
+.cap_n_ok:
+    mov     [pf_cur_cap_pos], eax
+    mov     [pf_cur_cap_n], r8d
+    sub     eax, esi                ; cap_row0 = cap_start_pos - prefix_len
+    mov     [pf_cur_cap_row0], eax
+.cap_done:
 
     ; All four dense projections have N divisible by 128, split_k=1,
     ; FP32 output and identical block / LDS geometry. Pick the row tile once.
@@ -2111,22 +2174,80 @@ pf_run_chunk:
     jmp     .post_ffn_g
 
 .chk_taps:
-    ; D5. If last chunk & DFlash2 active & il in {1,16,30,44,59}: copy last min(chunk_m, 8) rows -> taps_ctx[g]
-    cmp     dword [rsp + 16], 0
-    je      .next_layer
+    ; D5. [P2 / G1] If DFlash2 active & il in {1,16,30,44,59}:
+    ;   (a) Capture all `pf_cur_cap_n` rows overlapping last <=2048 prompt tokens into df_taps_bf16
+    ;   (b) If last chunk, also copy exact `n_tail` rows into df_get_taps_ctx(g) for df_draft_b8!
     cmp     qword [g_dflash2_dir], 0
     je      .next_layer
+    cmp     dword [pf_cur_cap_n], 0
+    jle     .next_layer
     mov     edi, r14d
     call    pf_layer_to_tap_idx
     test    eax, eax
     js      .next_layer
     mov     [rsp + 32], eax         ; tap_idx (0..4)
 
-    ; n_taps = min(chunk_m, 8), start_row = chunk_m - n_taps
-    mov     r12d, [rsp + 12]
-    cmp     r12d, 8
+    ; (a) Batched F32->BF16 tap pack for all cap_n rows into ws[g].df_taps_bf16
+    xor     ebx, ebx
+.tap_pack_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .tap_chk_tail
+    mov     edi, ebx
+    call    pf_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, PK_DF_TAPS_PACK
+    call    pf_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 40
+    call    pf_alloc_ka
+    mov     rdx, [rbp + PfGpuWs.df_taps_bf16]
+    mov     [rax + 0x00], rdx
+    mov     ecx, [pf_cur_cap_row0]
+    shl     rcx, 15                 ; cap_row0 * 32768
+    add     rcx, [rbp + PfGpuWs.x_hidden]
+    mov     [rax + 0x08], rcx
+    mov     qword [rax + 0x10], 0
+    mov     ecx, [pf_cur_cap_n]
+    mov     [rax + 0x18], ecx       ; count = cap_n
+    mov     edx, [rsp + 32]
+    mov     [rax + 0x1C], edx       ; tap_idx (0..4)
+    mov     dword [rax + 0x20], 0   ; mode = 0 (F32 -> BF16)
+    mov     dword [rax + 0x24], 0
+
+    shl     ecx, 10                 ; cap_n * 16 * 64
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 64
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .tap_pack_g
+
+.tap_chk_tail:
+    ; (b) If last chunk, copy exact n_tail rows into df_get_taps_ctx(g) matching df_draft_b8's n_new!
+    cmp     dword [rsp + 16], 0
+    je      .next_layer
+    mov     eax, [pf_df_total_end]
+    mov     ecx, [pf_df_prev_comm]
+    cmp     eax, ecx
+    jae     .nt_diff
+    xor     ecx, ecx
+.nt_diff:
+    sub     eax, ecx                ; n_new that df_draft_b8 will compute
+    cmp     eax, 8
+    jle     .nt_c1
+    mov     eax, 8
+.nt_c1:
+    test    eax, eax
+    jle     .next_layer             ; n_new == 0 -> df_draft_b8 won't read taps_ctx; ring already filled!
+    mov     r12d, eax
+    cmp     r12d, [rsp + 12]
     jle     .nt_ok
-    mov     r12d, 8
+    mov     r12d, [rsp + 12]
 .nt_ok:
     mov     r13d, [rsp + 12]
     sub     r13d, r12d              ; start_row
@@ -2144,7 +2265,7 @@ pf_run_chunk:
     call    pf_get_ws
     mov     rbp, rax
 
-    ; b = 0..n_taps-1
+    ; b = 0..n_tail-1
     xor     eax, eax
     mov     [rsp + 36], eax
 .tap_b:
@@ -2197,6 +2318,11 @@ pf_run_chunk:
     jmp     .layer_lp
 
 .final_stage:
+    ; [P2 / G1] Commit captured <=2048 prompt rows into c=1 DFlash2 5-layer K/V ring!
+    cmp     dword [pf_cur_cap_n], 0
+    jle     .after_df_ring
+    call    pf_commit_df_ring
+.after_df_ring:
     ; If NOT last chunk, just kick & sync and return 0!
     cmp     dword [rsp + 16], 0
     je      .kick_only
@@ -2364,6 +2490,303 @@ pf_run_chunk:
     ret
 
 ; ============================================================================
+; Internal: pf_commit_df_ring()
+;   Populates the c=1 DFlash2 5-layer K/V ring (DFlashLayer.k_ring / v_ring)
+;   from ws[g].df_taps_bf16[0..pf_cur_cap_n-1] in <=2 batched sub-chunks of 1024!
+;   Uses ONLY x_norm, x_bf16, qkvg_out, pf_p2p_a/b (leaves x_hidden untouched!).
+; ============================================================================
+pf_commit_df_ring:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 40
+    ; Stack locals:
+    ;   [rsp+0]  = sub_off (u32)
+    ;   [rsp+4]  = sub_m (u32, 1..1024)
+    ;   [rsp+8]  = gemm_pkid (u32)
+    ;   [rsp+12] = row_tiles (u32)
+    ;   [rsp+16] = DFlashLayer* (u64)
+
+    mov     r12d, [pf_cur_cap_n]    ; total cap_n (1..2048)
+    test    r12d, r12d
+    jle     .dfr_ret
+    mov     r13d, [pf_cur_cap_pos]  ; starting seq_pos
+
+    ; Populate coherent GTT pf_df_meta_gtt:
+    ;   +0x0000: u32 ctx_idx[k] = k
+    ;   +0x2000: u64 ctx_meta[k] = {lo32 = cap_pos + k, hi32 = 0}
+    mov     r8, [pf_df_meta_gtt]
+    lea     r9, [r8 + 0x2000]
+    xor     ecx, ecx
+.dfr_meta_lp:
+    cmp     ecx, r12d
+    jge     .dfr_meta_done
+    mov     [r8 + rcx*4], ecx
+    lea     eax, [r13d + ecx]
+    mov     qword [r9 + rcx*8], rax ; zero-extended u32 -> lo32=seq_pos, hi32=0!
+    inc     ecx
+    jmp     .dfr_meta_lp
+.dfr_meta_done:
+    sfence
+
+    mov     dword [rsp + 0], 0      ; sub_off = 0
+.dfr_sub_lp:
+    mov     eax, [rsp + 0]
+    cmp     eax, r12d
+    jge     .dfr_ret
+    mov     ecx, r12d
+    sub     ecx, eax
+    cmp     ecx, 1024
+    jle     .dfr_sm_ok
+    mov     ecx, 1024
+.dfr_sm_ok:
+    mov     [rsp + 4], ecx          ; sub_m (1..1024)
+
+    ; Pick GEMM kernel & row_tiles for sub_m
+    mov     eax, PK_GEMM_BF16_N128
+    lea     edx, [ecx + 15]
+    shr     edx, 4
+    cmp     ecx, 64
+    jb      .dfr_gk_ok
+    mov     eax, PK_GEMM_BF16_M64
+    lea     edx, [ecx + 63]
+    shr     edx, 6
+.dfr_gk_ok:
+    mov     [rsp + 8], eax
+    mov     [rsp + 12], edx
+
+    ; 1. Gather 5120-BF16 TP8 tap slice + fc GEMM -> F32 pf_p2p_a[g]
+    xor     ebx, ebx
+.dfr_fc_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .dfr_fc_ar
+
+    mov     edi, ebx
+    call    pf_get_ws
+    mov     rbp, rax
+
+    ; k_cb_df_taps_pack (mode=2, tp_rank=g) -> ws[g].df_ctx_taps[sub_m, 5120]
+    mov     edi, ebx
+    mov     esi, PK_DF_TAPS_PACK
+    call    pf_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 40
+    call    pf_alloc_ka
+    mov     rdx, [rbp + PfGpuWs.df_ctx_taps]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + PfGpuWs.df_taps_bf16]
+    mov     [rax + 0x08], rdx
+    mov     ecx, [rsp + 0]          ; sub_off
+    mov     rdx, [pf_df_meta_gtt]
+    lea     rdx, [rdx + rcx*4]
+    mov     [rax + 0x10], rdx       ; src_idx_ptr
+    mov     ecx, [rsp + 4]          ; sub_m
+    mov     [rax + 0x18], ecx
+    mov     [rax + 0x1C], ebx       ; tp_rank = g
+    mov     dword [rax + 0x20], 2   ; mode = 2
+    mov     dword [rax + 0x24], 0
+
+    imul    ecx, ecx, 640           ; sub_m * 10 * 64
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 64
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue_sys
+
+    ; fc GEMM: [sub_m, 5120] x [8192, 5120]^T -> F32 pf_p2p_a[g]
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    call    pf_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 48
+    call    pf_alloc_ka
+    lea     r8, [pf_p2p_a]
+    mov     rdx, [r8 + rbx*8]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + PfGpuWs.df_ctx_taps]
+    mov     [rax + 0x08], rdx
+    lea     r8, [g_df_fc]
+    mov     rdx, [r8 + rbx*8]
+    mov     [rax + 0x10], rdx
+    mov     ecx, [rsp + 4]
+    mov     [rax + 0x18], ecx       ; M = sub_m
+    mov     dword [rax + 0x1C], DF_HIDDEN
+    mov     dword [rax + 0x20], (DF_FC_IN / 8)
+    mov     dword [rax + 0x24], 1   ; split_k = 1
+    mov     qword [rax + 0x28], 0   ; out_bf16 = 0 (F32)
+
+    mov     ecx, [rsp + 12]
+    shl     ecx, 13                 ; row_tiles * 8192
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 128
+    mov     r9d, 55296
+    call    kfd_mgpu_enqueue
+
+    inc     ebx
+    jmp     .dfr_fc_g
+
+.dfr_fc_ar:
+    ; 2. 8-GPU XGMI RS+AG -> ws[g].x_norm[sub_m, 8192] (F32)
+    mov     edi, [rsp + 4]
+    shl     edi, 13                 ; sub_m * 8192
+    mov     esi, PfGpuWs.x_norm
+    call    pf_allreduce_rs_ag
+
+    ; 3. hidden_norm -> ws[g].x_bf16 + 5-layer kv_proj + k_cb_df_qkv_rope_ring -> DFlashLayer.k_ring/v_ring
+    xor     ebx, ebx
+.dfr_kv_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .dfr_sub_next
+
+    mov     edi, ebx
+    call    pf_get_ws
+    mov     rbp, rax
+
+    mov     edi, ebx
+    mov     esi, PK_RMSNORM_BF16
+    call    pf_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 48
+    call    pf_alloc_ka
+    mov     rdx, [rbp + PfGpuWs.x_bf16]
+    mov     [rax + 0x00], rdx
+    mov     qword [rax + 0x08], 0
+    mov     rdx, [rbp + PfGpuWs.x_norm]
+    mov     [rax + 0x10], rdx
+    lea     r8, [g_df_hidden_norm]
+    mov     rdx, [r8 + rbx*8]
+    mov     [rax + 0x18], rdx
+    mov     dword [rax + 0x20], DF_HIDDEN
+    mov     dword [rax + 0x24], DF_RMS_EPS_F32
+    mov     dword [rax + 0x28], 0   ; MS_NORM_STANDARD
+    mov     dword [rax + 0x2C], 0
+
+    mov     ecx, [rsp + 4]
+    shl     ecx, 8
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue
+
+    xor     r14d, r14d              ; il = 0..DF_N_LAYER-1
+.dfr_l:
+    cmp     r14d, DF_N_LAYER
+    jge     .dfr_kv_ng
+
+    mov     edi, ebx
+    mov     esi, r14d
+    call    df_st_get_layer
+    mov     [rsp + 16], rax
+
+    ; kv_proj GEMM: [sub_m, 8192] x [256, 8192]^T -> F32 ws[g].qkvg_out
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    call    pf_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 48
+    call    pf_alloc_ka
+    mov     r8, [rsp + 16]
+    mov     rdx, [rbp + PfGpuWs.qkvg_out]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + PfGpuWs.x_bf16]
+    mov     [rax + 0x08], rdx
+    mov     rdx, [r8 + DFlashLayer.kv_proj]
+    mov     [rax + 0x10], rdx
+    mov     ecx, [rsp + 4]
+    mov     [rax + 0x18], ecx       ; M = sub_m
+    mov     dword [rax + 0x1C], (2 * DF_KV_DIM_PER_GPU)
+    mov     dword [rax + 0x20], DF_HIDDEN
+    mov     dword [rax + 0x24], 1   ; split_k = 1
+    mov     qword [rax + 0x28], 0   ; out_bf16 = 0 (F32)
+
+    mov     ecx, [rsp + 12]
+    shl     ecx, 8                  ; row_tiles * 256
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 128
+    mov     r9d, 55296
+    call    kfd_mgpu_enqueue
+
+    ; k_cb_df_qkv_rope_ring (mode=0, n_q=0, n_kv=1, ring_stride=0) -> DFlashLayer.k_ring/v_ring!
+    mov     edi, ebx
+    mov     esi, PK_DF_QKV_ROPE_RING
+    call    pf_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 80
+    call    pf_alloc_ka
+    mov     r8, [rsp + 16]
+    mov     qword [rax + 0x00], 0   ; out_q = NULL
+    mov     rdx, [r8 + DFlashLayer.k_ring]
+    mov     [rax + 0x08], rdx
+    mov     rdx, [r8 + DFlashLayer.v_ring]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [rbp + PfGpuWs.qkvg_out]
+    mov     [rax + 0x18], rdx
+    mov     qword [rax + 0x20], 0   ; q_norm = NULL
+    mov     rdx, [r8 + DFlashLayer.k_norm]
+    mov     [rax + 0x28], rdx
+    mov     ecx, [rsp + 0]          ; sub_off
+    mov     rdx, [pf_df_meta_gtt]
+    add     rdx, 0x2000
+    lea     rdx, [rdx + rcx*8]
+    mov     [rax + 0x30], rdx       ; meta_ptr
+    mov     ecx, [rsp + 4]
+    mov     [rax + 0x38], ecx       ; M = sub_m
+    mov     dword [rax + 0x3C], 0   ; n_q = 0 (mode 0)
+    mov     dword [rax + 0x40], DF_KV_PER_GPU
+    mov     dword [rax + 0x44], 0   ; ring_stride_b = 0 (single slot 0)
+    mov     qword [rax + 0x48], 0
+
+    shl     ecx, 6                  ; sub_m * 2 * 32
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 32
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+
+    inc     r14d
+    jmp     .dfr_l
+
+.dfr_kv_ng:
+    inc     ebx
+    jmp     .dfr_kv_g
+
+.dfr_sub_next:
+    mov     eax, [rsp + 4]
+    add     [rsp + 0], eax
+    jmp     .dfr_sub_lp
+
+.dfr_ret:
+    add     rsp, 40
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ============================================================================
 ; Public Entry: muse_prefill_chunked_816b(tok_ids, start_pos, count, is_fsm)
 ; ============================================================================
 muse_prefill_chunked_816b:
@@ -2382,6 +2805,16 @@ muse_prefill_chunked_816b:
 
     test    r14d, r14d
     jle     .bad_arg
+
+    ; Save DFlash2 2048-token sliding-window bounds for this prompt
+    lea     eax, [r13d + r14d]
+    mov     [pf_df_total_end], eax
+    sub     eax, 2048
+    jns     .win_ok
+    xor     eax, eax
+.win_ok:
+    mov     [pf_df_win_lo], eax
+    mov     [pf_df_is_fsm], r15d
 
     call    pf_lazy_init
     test    eax, eax

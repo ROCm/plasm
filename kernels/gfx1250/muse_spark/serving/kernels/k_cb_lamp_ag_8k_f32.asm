@@ -78,8 +78,8 @@ times (256 - 64) db 0
     R4_S_BRANCH          .unpack_store
 
 .do_poll:
-    ; Remote peer: own_ag_inbox + ag_slot_off + (peer << 21) + (m << 11)
-    R4_S_LSHL_B32        16, 14, R_IMM(21)
+    ; Remote peer: own_ag_inbox + ag_slot_off + (peer << 22) + (m << 11)
+    R4_S_LSHL_B32        16, 14, R_IMM(22)
     R4_S_ADD_CO_U32      16, 16, 12
     R4_S_LSHL_B32        17, 15, R_IMM(11)
     R4_S_ADD_CO_U32      16, 16, 17

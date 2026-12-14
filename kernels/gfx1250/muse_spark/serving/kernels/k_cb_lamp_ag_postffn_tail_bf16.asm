@@ -157,7 +157,7 @@ times (256 - 64) db 0
     R4_S_BRANCH          .do_post_norm
 
 .poll_remote:
-    R4_S_LSHL_B32        26, 24, R_IMM(21)
+    R4_S_LSHL_B32        26, 24, R_IMM(22)
     R4_S_ADD_CO_U32      26, 26, 23
     R4_S_ADD_CO_U32      26, 26, 25
     R4_S_ADD_CO_U32      4,  4,  26

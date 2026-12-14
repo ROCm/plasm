@@ -403,6 +403,9 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 37
     R4_S_WAIT_LOADCNT    0
 
+%ifdef DF_TOP1
+%include "kernels/df_top1_epilogue.inc"
+%else
     ; Fast path when scale_A == NULL (LM head argmax is scale-invariant per row!)
     R4_S_CMP_EQ_U32      54, R_IMM(0)
     R4_S_CBRANCH_SCC0    .epilogue_with_sa
@@ -600,3 +603,4 @@ times (256 - 64) db 0
     %endrep
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+%endif

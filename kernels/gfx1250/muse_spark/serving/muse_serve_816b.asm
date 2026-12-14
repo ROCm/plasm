@@ -31,6 +31,8 @@ default rel
 %include "muse_batch_consts.inc"
 %include "../muse_consts.inc"
 %include "../../kfd_consts.inc"
+%define PLASM_PROF_EXTERN
+%include "../../../common/plasm_prof.inc"
 
 ; --- Linux Syscall & Epoll Constants ---
 %define SYS_fstat               5
@@ -45,6 +47,8 @@ default rel
 %define EPOLLIN                 0x00000001
 %define SOCK_NONBLOCK           0x00000800
 %define SOCK_CLOEXEC            0x00080000
+%define IPPROTO_TCP             6
+%define TCP_NODELAY             1
 %define EAGAIN                  11
 %define EINTR                   4
 
@@ -57,9 +61,10 @@ default rel
 %define SV_KV_POOL_PAGES        2048            ; c=1 Radix pool (32,768 tokens)
 %define SV_RADIX_MAX_NODES      4096
 %define SV_RADIX_HASH_CAP       8192
-%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..64 Paged KV pool (8192 pages = 131,072 toks!)
-%define SV_CB_RADIX_MAX_NODES   16384
-%define SV_CB_RADIX_HASH_CAP    32768
+%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..64 Paged KV pool (32768 pages = 524,288 toks!)
+%define SV_CB_RADIX_MAX_NODES   32768
+%define SV_CB_RADIX_HASH_CAP    65536
+%define SV_CB_ADMIT_HEADROOM    512             ; reserve 512 pages for shared Radix & rounding headroom
 %define SV_SCHED_MAX_REQS       64
 %define SV_SCHED_MAX_PAGES_REQ  640             ; 640 * 16 = 10240 tokens/req
 %define SV_TX_BUF_SZ            65536           ; 64 KiB response/SSE formatting buffer
@@ -86,6 +91,8 @@ struc ConnMeta
     .radix_hit_toks:    resd 1      ; +0x2C matched Radix prefix tokens
     .req_id:            resq 1      ; +0x30 monotonic request ID
     .t_start_ns:        resq 1      ; +0x38 request arrival timestamp (ns)
+    .ignore_eos:        resd 1      ; +0x40 1 if "ignore_eos": true
+    ._pad:              resd 1      ; +0x44 align to 72 bytes
 endstruc
 
 ; --- Externs from muse_main.asm ---
@@ -109,6 +116,7 @@ extern df_draft_b8
 ; --- Externs from muse_prefill_chunked.o ---
 extern muse_prefill_init
 extern muse_prefill_chunked_816b
+extern muse_prefill_set_df_committed_pos
 
 ; --- Externs from muse_batch_816b.o ---
 extern muse_cb_init
@@ -128,6 +136,7 @@ extern plasm_sys_epoll_create1
 extern plasm_sys_epoll_ctl
 extern plasm_sys_epoll_wait
 extern plasm_sys_accept4
+extern plasm_sys_setsockopt
 extern plasm_sys_read
 extern plasm_sys_close
 
@@ -140,8 +149,13 @@ extern sched_submit_req
 extern sched_build_batch
 extern sched_step_complete
 extern sched_reap_finished
+extern cb_df_overlap_fn
 
 section .rodata
+kps_http:           db 'http_poll',0
+kps_sched:          db 'sched',0
+kps_fwd:            db 'cb_forward',0
+kps_draft:          db 'cb_draft',0
 m_sv_start:         db 'PLASM-SERVE-816B: listening on 127.0.0.1:',0
 m_sv_fsm_ok:        db 'PLASM-SERVE-816B: in-kernel GPU FSM bitmasking READY (k_lmhead_reduce_softcap_argmax_fsm.bin)',10,0
 m_sv_fsm_warn:      db 'PLASM-SERVE-816B: WARN k_lmhead_reduce_softcap_argmax_fsm.bin not found, FSM fallback disabled',10,0
@@ -156,6 +170,7 @@ m_sv_req_fsm:       db ' fsm=',0
 m_sv_req_ttft:      db ' ttft_ms=',0
 m_sv_nl:            db 10,0
 m_sv_shutdown:      db 'PLASM-SERVE-816B: clean shutdown requested.',10,0
+m_sv_wd_warn:       db 'PLASM-SERVE-816B WARN: CB no-progress watchdog triggered, aborting stalled slots',10,0
 
 s_fsm_path1:        db 'serving/build/k_lmhead_reduce_softcap_argmax_fsm.bin',0
 s_fsm_path2:        db 'build/k_lmhead_reduce_softcap_argmax_fsm.bin',0
@@ -199,6 +214,7 @@ s_usage_p3:         db ',"total_tokens":',0
 s_usage_p4:         db ',"radix_hit_tokens":',0
 s_usage_p5:         db ',"prefill_skipped_tokens":',0
 s_usage_p6:         db ',"fsm_constrained":',0
+s_usage_p7:         db ',"verify_steps":',0
 s_sse_fin_end:      db '}}',10,10,0
 s_json_fin_end:     db '}}',0
 
@@ -222,6 +238,7 @@ s_route_comp:       db 'POST /v1/completions',0
 s_key_ptids:        db '"prompt_token_ids"',0
 s_key_max_toks:     db '"max_tokens"',0
 s_key_stream:       db '"stream"',0
+s_key_ignore_eos:   db '"ignore_eos"',0
 s_key_json_obj:     db '"json_object"',0
 s_key_prompt:       db '"prompt"',0
 s_key_content:      db '"content"',0
@@ -272,7 +289,15 @@ struc CbReqState
     .sse_hdr_sent:      resd 1      ; +0x10 1 if HTTP SSE headers sent
     .skip_toks:         resd 1      ; +0x14 Radix-skipped prompt tokens
     .ttft_ns:           resq 1      ; +0x18 measured first-token latency in ns
+    .verify_steps:      resd 1      ; +0x20 exact target verify steps completed
+    .reserved_pages:    resd 1      ; +0x24 pages reserved at admission
 endstruc
+
+alignb 64
+sv_cb_active_cnt:       resd 1
+sv_cb_reserved_pages:   resd 1
+sv_c1_df_committed_pos: resd 1
+sv_cb_wd_stalls:        resd 1
 
 alignb 64
 sv_cb_full_pool:    resb KvPool_size
@@ -327,6 +352,14 @@ sv_draft_ids:       resd 16
 sv_target_preds:    resd 16
 sv_out_toks:        resd SV_MAX_GEN_TOKS
 sv_tx_buf:          resb SV_TX_BUF_SZ
+%define SV_DEF_SZ   (512 * 1024)        ; deferred SSE chunks of one CB step
+%define SV_DEF_MAX  256
+alignb 16
+sv_def_buf:         resb SV_DEF_SZ
+sv_def_rec:         resb (SV_DEF_MAX * 16) ; {u64 ptr, u32 len, u32 fd}
+sv_def_cur:         resq 1
+sv_req_start:       resq 1
+sv_def_n:           resd 1
 sv_hdr_buf:         resb 512
 sv_epoll_ev:        resb (64 * 12)          ; struct epoll_event[64] (packed 12 bytes on x86-64!)
 sv_stat_buf:        resb STAT_BUF_SIZE
@@ -1165,6 +1198,7 @@ sv_parse_request_json:
     mov     dword [rbx + ConnMeta.max_tokens], 16
     mov     dword [rbx + ConnMeta.is_stream], 0
     mov     dword [rbx + ConnMeta.is_fsm], 0
+    mov     dword [rbx + ConnMeta.ignore_eos], 0
     mov     dword [rbx + ConnMeta.prompt_len], 0
 
     ; 1. "max_tokens"
@@ -1216,7 +1250,36 @@ sv_parse_request_json:
     mov     dword [rbx + ConnMeta.is_stream], 1
 
 .chk_fsm:
-    ; 3. "json_object"
+    ; 3a. "ignore_eos": true
+    mov     rdi, r13
+    mov     esi, r14d
+    lea     rdx, [s_key_ignore_eos]
+    call    sv_find_substr
+    test    rax, rax
+    jz      .chk_fsm_real
+    mov     rcx, rax
+.ie_colon:
+    cmp     rcx, r15
+    jae     .chk_fsm_real
+    cmp     byte [rcx], ':'
+    je      .ie_ws
+    inc     rcx
+    jmp     .ie_colon
+.ie_ws:
+    inc     rcx
+    cmp     rcx, r15
+    jae     .chk_fsm_real
+    mov     al, [rcx]
+    cmp     al, ' '
+    je      .ie_ws
+    cmp     al, 9
+    je      .ie_ws
+    cmp     al, 't'
+    jne     .chk_fsm_real
+    mov     dword [rbx + ConnMeta.ignore_eos], 1
+
+.chk_fsm_real:
+    ; 3b. "json_object"
     mov     rdi, r13
     mov     esi, r14d
     lea     rdx, [s_key_json_obj]
@@ -1609,6 +1672,17 @@ sv_poll_epoll:
     jl      .ev_next
     mov     ebp, eax                ; client_fd
 
+    ; Set TCP_NODELAY=1 immediately to eliminate Nagle delayed-ACK SSE stalls
+    sub     rsp, 16
+    mov     dword [rsp], 1
+    mov     edi, ebp
+    mov     esi, IPPROTO_TCP
+    mov     edx, TCP_NODELAY
+    mov     rcx, rsp
+    mov     r8d, 4
+    call    plasm_sys_setsockopt
+    add     rsp, 16
+
     ; Find free ConnMeta slot
     xor     ecx, ecx
 .find_slot:
@@ -1671,9 +1745,10 @@ sv_execute_request:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 56                 ; [rsp+0]=skip_toks, [rsp+4]=emitted, [rsp+8]=eos_hit, [rsp+12]=conn_idx, [rsp+16]=ttft_ns, [rsp+24]=used_b8, [rsp+32]=tx_ptr
+    sub     rsp, 56                 ; [rsp+0]=skip_toks, [rsp+4]=emitted, [rsp+8]=eos_hit, [rsp+12]=conn_idx, [rsp+16]=ttft_ns, [rsp+24]=used_b8, [rsp+32]=tx_ptr, [rsp+44]=verify_steps
 
     mov     [rsp + 12], edi         ; conn_idx
+    mov     dword [rsp + 44], 0     ; verify_steps = 0
     mov     r15d, edi
     imul    rax, r15, ConnMeta_size
     lea     rbx, [sv_conns + rax]   ; rbx = ConnMeta*
@@ -1822,7 +1897,10 @@ sv_execute_request:
     jmp     .tok0_ready
 
 .pf_chunked:
-    ; Chunked Causal Prefill (M_CHUNK=1024, 62 layers, 8x gfx1250 TP8/EP8)
+    ; Inform prefill engine of current c=1 DFlash2 committed_pos for exact tail tap sync
+    mov     edi, [sv_c1_df_committed_pos]
+    call    muse_prefill_set_df_committed_pos
+    ; Chunked Causal Prefill (M_CHUNK=4096, 62 layers, 8x gfx1250 TP8/EP8 + 2048-tok DFlash2 ring!)
     mov     rdi, rbp                ; tok_buf (pos 0)
     mov     esi, r12d               ; start_pos = skip_toks
     mov     edx, r14d
@@ -1858,6 +1936,8 @@ sv_execute_request:
     mov     [rbp + rax*4], r13d
     mov     dword [rsp + 4], 1      ; emitted = 1
     mov     dword [rsp + 8], 0      ; eos_hit = 0
+    cmp     dword [rbx + ConnMeta.ignore_eos], 0
+    jne     .t0_emit
     cmp     r13d, MS_EOS_ID
     jne     .t0_emit
     mov     dword [rsp + 8], 1
@@ -1926,12 +2006,15 @@ sv_execute_request:
     call    sv_poll_epoll
 
     ; Draft B=8 tokens
+    PROF_STEP
+    PROF_PHASE PROF_PH_DRAFT
     mov     edi, r13d
     mov     esi, r12d
     lea     rdx, [sv_draft_ids]
     call    df_draft_b8
     test    rax, rax
     js      .gen_done
+    mov     [sv_c1_df_committed_pos], r12d
 
     ; Verify B=8 tokens on 816B target model
     lea     rdi, [sv_draft_ids]
@@ -1940,6 +2023,7 @@ sv_execute_request:
     call    muse_forward_b8
     test    eax, eax
     js      .gen_done
+    inc     dword [rsp + 44]        ; verify_steps++
 
     ; Greedy verify: accept k=0..6 while target_preds[k] == draft_ids[k+1]
     xor     ecx, ecx
@@ -1985,6 +2069,8 @@ sv_execute_request:
     mov     [rsp + 32], rax
     mov     eax, [rsp + 40]
 .emit_chk_eos:
+    cmp     dword [rbx + ConnMeta.ignore_eos], 0
+    jne     .emit_next
     cmp     eax, MS_EOS_ID
     jne     .emit_next
     mov     dword [rsp + 8], 1
@@ -2022,6 +2108,7 @@ sv_execute_request:
     call    muse_forward_token
     test    eax, eax
     js      .gen_done
+    inc     dword [rsp + 44]        ; verify_steps++
     mov     r13d, eax
 
     ; Apply in-kernel GPU FSM bitmask if enabled!
@@ -2050,6 +2137,8 @@ sv_execute_request:
     mov     esi, r13d
     call    sv_send_sse_chunk
 .b1_chk_eos:
+    cmp     dword [rbx + ConnMeta.ignore_eos], 0
+    jne     .b1_decode_lp
     cmp     r13d, MS_EOS_ID
     jne     .b1_decode_lp
     mov     dword [rsp + 8], 1
@@ -2155,6 +2244,12 @@ sv_execute_request:
     lea     rsi, [s_false]
 .sf_fw:
     call    sv_append_str
+    mov     rdi, rax
+    lea     rsi, [s_usage_p7]
+    call    sv_append_str
+    mov     rdi, rax
+    mov     esi, [rsp + 44]         ; verify_steps
+    call    sv_append_u64
     mov     rdi, rax
     lea     rsi, [s_sse_fin_end]
     call    sv_append_str
@@ -2281,6 +2376,12 @@ sv_execute_request:
 .ns_fw:
     call    sv_append_str
     mov     rdi, rax
+    lea     rsi, [s_usage_p7]
+    call    sv_append_str
+    mov     rdi, rax
+    mov     esi, [rsp + 44]         ; verify_steps
+    call    sv_append_u64
+    mov     rdi, rax
     lea     rsi, [s_json_fin_end]
     call    sv_append_str
 
@@ -2365,13 +2466,16 @@ sv_execute_request:
 ; ============================================================================
 
 ; sv_cb_admit_queued -> eax = number of newly admitted connections
-; Submits all CONN_QUEUED connections into sv_cb_sched and initializes CbReqState.
+; Submits CONN_QUEUED connections into sv_cb_sched with strict KV page-reservation
+; admission control so concurrent 8k c=64 distinct-prompt waves never OOM/thrash!
 sv_cb_admit_queued:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
+    push    r15
+    sub     rsp, 24                 ; [rsp+0]=last_node (u32), [rsp+4]=req_pages (u32)
     xor     r14d, r14d              ; admitted count
     xor     ebx, ebx                ; conn_idx = 0..SV_MAX_CONNS-1
 .lp:
@@ -2382,11 +2486,51 @@ sv_cb_admit_queued:
     cmp     dword [rbp + ConnMeta.state], CONN_QUEUED
     jne     .next
 
+    ; Compute unshared KV pages needed: probe sv_cb_radix so shared-prefix warm waves
+    ; only reserve their unshared tail + decode pages, while distinct prompts reserve full!
+    imul    rax, rbx, (SV_MAX_TOTAL_TOKS * 4)
+    lea     r15, [sv_tok_bufs + rax]
+    xor     eax, eax                ; hit_pages = 0
+    mov     edx, [rbp + ConnMeta.prompt_len]
+    cmp     edx, KV_PAGE_SIZE
+    jbe     .calc_pages
+    dec     edx
+    mov     dword [rsp + 0], RADIX_NULL
+    lea     rdi, [sv_cb_radix]
+    mov     rsi, r15
+    lea     rcx, [sv_cb_tmp_full]
+    lea     r8,  [sv_cb_tmp_swa]
+    lea     r9,  [rsp + 0]
+    call    radix_match_prefix
+.calc_pages:
+    shl     eax, KV_PAGE_SHIFT      ; hit_toks
+    mov     ecx, [rbp + ConnMeta.prompt_len]
+    sub     ecx, eax                ; unshared prompt tokens
+    jns     .unsh_ok
+    xor     ecx, ecx
+.unsh_ok:
+    add     ecx, [rbp + ConnMeta.max_tokens]
+    add     ecx, 31
+    shr     ecx, KV_PAGE_SHIFT      ; req_pages = ceil((unshared_prompt + max_tokens + 16) / 16)
+    test    ecx, ecx
+    jnz     .rp_ok
+    mov     ecx, 1
+.rp_ok:
+    mov     [rsp + 4], ecx          ; save req_pages
+
+    ; Always allow at least 1 active request; otherwise enforce page budget!
+    cmp     dword [sv_cb_active_cnt], 0
+    je      .admit_go
+    mov     eax, [sv_cb_reserved_pages]
+    add     eax, ecx
+    cmp     eax, (SV_CB_KV_POOL_PAGES - SV_CB_ADMIT_HEADROOM)
+    ja      .next                   ; leave CONN_QUEUED until an active request finishes!
+
+.admit_go:
     ; Submit to sv_cb_sched
     lea     rdi, [sv_cb_sched]
     mov     rsi, [rbp + ConnMeta.req_id]
-    imul    rax, rbx, (SV_MAX_TOTAL_TOKS * 4)
-    lea     rdx, [sv_tok_bufs + rax]
+    mov     rdx, r15
     mov     ecx, [rbp + ConnMeta.prompt_len]
     mov     r8d, [rbp + ConnMeta.max_tokens]
     mov     r9d, 8
@@ -2415,12 +2559,19 @@ sv_cb_admit_queued:
     mov     dword [r13 + CbReqState.sse_hdr_sent], 0
     mov     dword [r13 + CbReqState.skip_toks], 0
     mov     qword [r13 + CbReqState.ttft_ns], 0
+    mov     dword [r13 + CbReqState.verify_steps], 0
+    mov     ecx, [rsp + 4]
+    mov     [r13 + CbReqState.reserved_pages], ecx
+    add     [sv_cb_reserved_pages], ecx
+    inc     dword [sv_cb_active_cnt]
     inc     r14d
 .next:
     inc     ebx
     jmp     .lp
 .done:
     mov     eax, r14d
+    add     rsp, 24
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
@@ -2564,6 +2715,12 @@ sv_cb_finish_slot:
     lea     rsi, [s_false]
     call    sv_append_str
     mov     rdi, rax
+    lea     rsi, [s_usage_p7]
+    call    sv_append_str
+    mov     rdi, rax
+    mov     esi, [r13 + CbReqState.verify_steps]
+    call    sv_append_u64
+    mov     rdi, rax
     lea     rsi, [s_sse_fin_end]
     call    sv_append_str
     mov     rdi, rax
@@ -2682,6 +2839,12 @@ sv_cb_finish_slot:
     lea     rsi, [s_false]
     call    sv_append_str
     mov     rdi, rax
+    lea     rsi, [s_usage_p7]
+    call    sv_append_str
+    mov     rdi, rax
+    mov     esi, [r13 + CbReqState.verify_steps]
+    call    sv_append_u64
+    mov     rdi, rax
     lea     rsi, [s_json_fin_end]
     call    sv_append_str
 
@@ -2708,6 +2871,17 @@ sv_cb_finish_slot:
     call    plasm_http_write_all
 
 .close_it:
+    ; Release admission page reservation & active count
+    mov     eax, [r13 + CbReqState.reserved_pages]
+    sub     [sv_cb_reserved_pages], eax
+    jns     .rp_rel_ok
+    mov     dword [sv_cb_reserved_pages], 0
+.rp_rel_ok:
+    mov     dword [r13 + CbReqState.reserved_pages], 0
+    dec     dword [sv_cb_active_cnt]
+    jns     .ac_rel_ok
+    mov     dword [sv_cb_active_cnt], 0
+.ac_rel_ok:
     mov     dword [r13 + CbReqState.conn_idx], -1
     mov     edi, r14d
     call    sv_close_conn
@@ -2752,9 +2926,14 @@ sv_df_ring_on_write:
     shl     rax, 9                  ; * 128 * 4 = 512
     lea     rbp, [sv_df_ring_pages + rax]
 
-    ; Case 1: cold write starting at seq_pos == 0 -> replace slot tracking!
+    ; Case 1: cold write starting at seq_pos == 0 OR full-ring write (w_end - w_start >= 2048) -> replace slot tracking!
     test    r13d, r13d
-    jnz     .ow_cont
+    jz      .ow_case1
+    mov     eax, r14d
+    sub     eax, r13d
+    cmp     eax, 2048
+    jl      .ow_cont
+.ow_case1:
     xor     eax, eax
     cmp     r14d, 2048
     jle     .ow_c1_lo
@@ -3187,6 +3366,32 @@ sv_cb_mirror_c1_prefix:
     ret
 
 ; sv_cb_run_engine
+; sv_defer_flush: write the SSE chunks deferred by .proc_lp (called inside the draft after its kick,
+; and at the top of each CB step as a fallback). Preserves rbx/r12 (and all callee-saved registers).
+sv_defer_flush:
+    push    rbx
+    push    r12
+    xor     ebx, ebx
+.sdf_lp:
+    cmp     ebx, [sv_def_n]
+    jge     .sdf_done
+    mov     r12, rbx
+    shl     r12, 4
+    lea     rax, [sv_def_rec]
+    add     r12, rax
+    mov     edi, [r12 + 12]
+    mov     rsi, [r12]
+    mov     edx, [r12 + 8]
+    call    plasm_http_write_all
+    inc     ebx
+    jmp     .sdf_lp
+.sdf_done:
+    mov     dword [sv_def_n], 0
+    mov     qword [sv_def_cur], 0
+    pop     r12
+    pop     rbx
+    ret
+
 ; Runs true continuous batching loop until all active & queued CB requests complete!
 sv_cb_run_engine:
     push    rbx
@@ -3209,21 +3414,58 @@ sv_cb_run_engine:
     ; [rsp+40] = tmp_tok (u32)
 
 .cb_step:
+    call    sv_defer_flush          ; no-op unless SSE writes were deferred and no draft ran
     cmp     dword [sv_stop_flag], 0
     jne     .cb_done
 
     ; 1. Non-blocking epoll poll + admit any newly arrived CONN_QUEUED requests!
+    PROF_HOST prof_host_begin, kps_http
     xor     edi, edi
     call    sv_poll_epoll
     call    sv_cb_admit_queued
+    PROF_HOST prof_host_end, kps_http
 
     ; 2. Build next ragged mixed batch via scheduler.o
+    PROF_HOST prof_host_begin, kps_sched
     lea     rdi, [sv_cb_sched]
     lea     rsi, [sv_cb_batch]
     call    sched_build_batch
+    PROF_HOST prof_host_end, kps_sched
     mov     eax, [sv_cb_batch + SchedBatch.M_total]
     test    eax, eax
+    jg      .cb_has_work
+    ; No-progress watchdog: if no active CB requests remain, exit cleanly!
+    cmp     dword [sv_cb_active_cnt], 0
     jle     .cb_done
+    inc     dword [sv_cb_wd_stalls]
+    cmp     dword [sv_cb_wd_stalls], 3
+    jl      .cb_step
+    ; Watchdog triggered: cleanly finish all stalled active slots so no client hangs!
+    lea     rdi, [m_sv_wd_warn]
+    call    muse_print_str
+    xor     r12d, r12d
+.wd_abort_lp:
+    cmp     r12d, SV_SCHED_MAX_REQS
+    jge     .wd_abort_done
+    imul    rax, r12, CbReqState_size
+    cmp     dword [sv_cb_req_st + rax + CbReqState.conn_idx], 0
+    jl      .wd_abort_next
+    lea     rdi, [sv_cb_sched]
+    mov     esi, r12d
+    xor     edx, edx
+    mov     ecx, 1
+    call    sched_step_complete
+    mov     edi, r12d
+    call    sv_cb_finish_slot
+.wd_abort_next:
+    inc     r12d
+    jmp     .wd_abort_lp
+.wd_abort_done:
+    mov     dword [sv_cb_wd_stalls], 0
+    jmp     .cb_done
+
+.cb_has_work:
+    mov     dword [sv_cb_wd_stalls], 0
 
     mov     eax, [sv_cb_batch + SchedBatch.n_decode_reqs]
     add     eax, [sv_cb_batch + SchedBatch.n_prefill_reqs]
@@ -3336,7 +3578,9 @@ sv_cb_run_engine:
     mov     [r8 + CbFwdArgs.n_decode_reqs], rax
 
     mov     rdi, r8
+    PROF_HOST prof_host_begin, kps_fwd
     call    muse_cb_forward_816b
+    PROF_HOST prof_host_end, kps_fwd
     test    eax, eax
     js      .cb_done
 
@@ -3428,6 +3672,8 @@ sv_cb_run_engine:
     call    sv_send_sse_chunk
 .pf_chk_eos:
     mov     dword [rsp + 28], 0     ; is_done = 0
+    cmp     dword [r14 + ConnMeta.ignore_eos], 0
+    jne     .pf_chk_max
     cmp     r15d, MS_EOS_ID
     jne     .pf_chk_max
     mov     dword [rbx + CbReqState.eos_hit], 1
@@ -3478,6 +3724,7 @@ sv_cb_run_engine:
 
     ; --- 5b. Decode / Verify request ---
 .proc_decode:
+    inc     dword [rbx + CbReqState.verify_steps]
     mov     r8d, [rsp + 20]         ; t0
     sub     r8d, [rsp + 4]          ; pred_base = t0 - lm_start_tok
     mov     r9d, [rsp + 24]         ; cnt (8 for DFlash2, 1 for B=1)
@@ -3527,7 +3774,22 @@ sv_cb_run_engine:
 
 .dec_emit_init:
     mov     dword [rsp + 28], 0     ; is_done = 0
+    ; Format into the defer buffer (written while the GPU runs the draft); fall back to sv_tx_buf when full.
     lea     rax, [sv_tx_buf]
+    cmp     dword [sv_def_n], SV_DEF_MAX
+    jae     .dei_set
+    mov     rcx, [sv_def_cur]
+    test    rcx, rcx
+    jnz     .dei_room
+    lea     rcx, [sv_def_buf]
+    mov     [sv_def_cur], rcx
+.dei_room:
+    lea     rdx, [sv_def_buf + SV_DEF_SZ - 16384]
+    cmp     rcx, rdx
+    ja      .dei_set
+    mov     rax, rcx
+.dei_set:
+    mov     [sv_req_start], rax
     mov     [rsp + 32], rax         ; batch all accepted SSE chunks into 1 write syscall!
     xor     r12d, r12d              ; k = 0..accepted
 .dec_emit_lp:
@@ -3559,6 +3821,8 @@ sv_cb_run_engine:
     mov     [rsp + 32], rax
     mov     eax, [rsp + 40]
 .dec_chk_eos:
+    cmp     dword [r14 + ConnMeta.ignore_eos], 0
+    jne     .dec_chk_m2
     cmp     eax, MS_EOS_ID
     jne     .dec_chk_m2
     mov     dword [rbx + CbReqState.eos_hit], 1
@@ -3579,10 +3843,29 @@ sv_cb_run_engine:
     ; Flush batched SSE chunks for this request in ONE write syscall!
     cmp     dword [r14 + ConnMeta.is_stream], 0
     je      .dec_flushed
-    lea     rsi, [sv_tx_buf]
+    mov     rsi, [sv_req_start]
     mov     rdx, [rsp + 32]
     sub     rdx, rsi
     jle     .dec_flushed
+    lea     rax, [sv_tx_buf]
+    cmp     rsi, rax
+    je      .dec_write_now          ; defer buffer full: write now
+    cmp     dword [rsp + 28], 0
+    jne     .dec_write_now          ; finishing request: write now so [DONE] follows its chunks
+    mov     ecx, [sv_def_n]
+    mov     r8, rcx
+    shl     r8, 4
+    lea     r9, [sv_def_rec]
+    mov     [r9 + r8], rsi          ; ptr
+    mov     [r9 + r8 + 8], edx      ; len
+    mov     eax, [r14 + ConnMeta.fd]
+    mov     [r9 + r8 + 12], eax     ; fd
+    inc     ecx
+    mov     [sv_def_n], ecx
+    add     rsi, rdx
+    mov     [sv_def_cur], rsi
+    jmp     .dec_flushed
+.dec_write_now:
     mov     edi, [r14 + ConnMeta.fd]
     call    plasm_http_write_all
 .dec_flushed:
@@ -3652,8 +3935,17 @@ sv_cb_run_engine:
     mov     eax, [rsp + 12]
     mov     [r8 + CbDfArgs.c_draft], eax
 
+    mov     qword [cb_df_overlap_fn], 0
+    cmp     dword [sv_def_n], 0
+    je      .df_noovl
+    lea     rax, [sv_defer_flush]
+    mov     [cb_df_overlap_fn], rax
+.df_noovl:
     mov     rdi, r8
+    PROF_HOST prof_host_begin, kps_draft
     call    muse_cb_dflash2_step
+    PROF_HOST prof_host_end, kps_draft
+    mov     qword [cb_df_overlap_fn], 0
     test    eax, eax
     js      .cb_done
 
@@ -3689,6 +3981,10 @@ sv_cb_run_engine:
 ; ============================================================================
 sv_reset_cache:
     mov     dword [sv_live_kv_len], 0
+    mov     dword [sv_cb_active_cnt], 0
+    mov     dword [sv_cb_reserved_pages], 0
+    mov     dword [sv_c1_df_committed_pos], 0
+    mov     dword [sv_cb_wd_stalls], 0
 
     ; --- c=1 Fast Path Pools & Scheduler ---
     lea     rdi, [sv_full_pool]

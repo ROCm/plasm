@@ -62,6 +62,9 @@ s_nl:           db 10,0
 s_hex:          db '0123456789abcdef'
 
 section .bss
+global g_early_kick_head
+alignb 16
+g_early_kick_head: resd 1
 alignb 16
 g_b_model_dir:  resq 1
 g_b_mkern_dir:  resq 1
