@@ -191,6 +191,9 @@ m_sv_req_fsm:       db ' fsm=',0
 m_sv_req_ttft:      db ' ttft_ms=',0
 m_sv_nl:            db 10,0
 m_sv_shutdown:      db 'PLASM-SERVE-816B: clean shutdown requested.',10,0
+m_sv_sig_err:       db 'PLASM-SERVE-816B ERR: rt_sigaction failed',10,0
+m_sv_cb_err:        db 'PLASM-SERVE-816B ERR: muse_cb_init failed',10,0
+m_sv_gpu_fault:     db 'PLASM-SERVE-816B FATAL: GPU wait failed; holding process idle without teardown.',10,0
 m_sv_wd_warn:       db 'PLASM-SERVE-816B WARN: CB no-progress watchdog triggered, aborting stalled slots',10,0
 
 s_fsm_path1:        db 'serving/build/k_lmhead_reduce_softcap_argmax_fsm.bin',0
@@ -270,6 +273,7 @@ sv_listen_fd:       resd 1
 sv_epfd:            resd 1
 sv_bound_port:      resw 1
 sv_stop_flag:       resd 1
+sv_gpu_fault:       resd 1
 sv_req_counter:     resq 1
 sv_fsm_ready:       resd 1
 
@@ -1965,7 +1969,7 @@ sv_execute_request:
     lea     rdx, [sv_target_preds]
     call    muse_forward_b8
     test    eax, eax
-    js      .req_abort
+    js      .req_gpu_fault
     mov     r13d, [sv_target_preds + 7*4] ; exact tok[0] predicted from pos = prompt_len - 1!
     mov     r12d, r14d              ; pos = prompt_len
     mov     dword [rsp + 24], 1     ; used_b8_prefill = 1 (Lamport + IB step already in lockstep!)
@@ -1983,7 +1987,7 @@ sv_execute_request:
     mov     ecx, [rbx + ConnMeta.is_fsm]
     call    muse_prefill_chunked_816b
     test    eax, eax
-    js      .req_abort
+    js      .req_gpu_fault
     mov     r13d, eax               ; tok[0]
     mov     r12d, r14d              ; pos = prompt_len
     jmp     .pf_done
@@ -2072,6 +2076,8 @@ sv_execute_request:
     call    muse_serve_reset_lamport
 
 .df_lp:
+    cmp     dword [sv_stop_flag], 0
+    jne     .gen_done
     mov     eax, [rsp + 4]
     cmp     eax, [rbx + ConnMeta.max_tokens]
     jge     .gen_done
@@ -2079,6 +2085,8 @@ sv_execute_request:
     ; Non-blocking epoll poll so concurrent clients can connect & /health responds!
     xor     edi, edi
     call    sv_poll_epoll
+    cmp     dword [sv_stop_flag], 0
+    jne     .gen_done
 
     ; Draft B=8 tokens
     PROF_STEP
@@ -2088,7 +2096,7 @@ sv_execute_request:
     lea     rdx, [sv_draft_ids]
     call    df_draft_b8
     test    rax, rax
-    js      .gen_done
+    js      .req_gpu_fault
     mov     [sv_c1_df_committed_pos], r12d
 
     ; Verify B=8 tokens on 816B target model
@@ -2097,7 +2105,7 @@ sv_execute_request:
     lea     rdx, [sv_target_preds]
     call    muse_forward_b8
     test    eax, eax
-    js      .gen_done
+    js      .req_gpu_fault
     inc     dword [rsp + 44]        ; verify_steps++
 
     ; Greedy verify: accept k=0..6 while target_preds[k] == draft_ids[k+1]
@@ -2174,6 +2182,8 @@ sv_execute_request:
 
     ; --- 6b. B=1 Decode Loop (used for FSM constrained or non-DFlash2) ---
 .b1_decode_lp:
+    cmp     dword [sv_stop_flag], 0
+    jne     .gen_done
     mov     eax, [rsp + 4]
     cmp     eax, [rbx + ConnMeta.max_tokens]
     jge     .gen_done
@@ -2182,7 +2192,7 @@ sv_execute_request:
     mov     esi, r12d
     call    muse_forward_token
     test    eax, eax
-    js      .gen_done
+    js      .req_gpu_fault
     inc     dword [rsp + 44]        ; verify_steps++
     mov     r13d, eax
 
@@ -2521,7 +2531,10 @@ sv_execute_request:
     call    muse_print_dec
     lea     rdi, [m_sv_nl]
     call    muse_print_str
+    jmp     .req_abort              ; normal close after a successful response
 
+.req_gpu_fault:
+    mov     dword [sv_gpu_fault], 1
 .req_abort:
     mov     edi, [rsp + 12]
     call    sv_close_conn
@@ -3566,8 +3579,15 @@ sv_cb_run_engine:
     PROF_HOST prof_host_begin, kps_http
     xor     edi, edi
     call    sv_poll_epoll
+    cmp     dword [sv_stop_flag], 0
+    jne     .cb_http_stop
     call    sv_cb_admit_queued
     PROF_HOST prof_host_end, kps_http
+    jmp     .cb_http_done
+.cb_http_stop:
+    PROF_HOST prof_host_end, kps_http
+    jmp     .cb_done
+.cb_http_done:
 
     ; 2. Build next ragged mixed batch via scheduler.o
     PROF_HOST prof_host_begin, kps_sched
@@ -3765,7 +3785,7 @@ sv_cb_run_engine:
     call    muse_cb_forward_816b
     PROF_HOST prof_host_end, kps_fwd
     test    eax, eax
-    js      .cb_done
+    js      .cb_gpu_fault
 
     ; 5. Process outputs for every active request + build batched DFlash2 args
     mov     dword [rsp + 8], 0      ; n_ctx = 0
@@ -4112,6 +4132,8 @@ sv_cb_run_engine:
 
     ; 6. Batched DFlash2 Context KV Commit + B=8 Draft for all active requests!
 .do_dflash2:
+    cmp     dword [sv_stop_flag], 0
+    jne     .cb_step
     cmp     qword [g_dflash2_dir], 0
     je      .cb_step
     mov     eax, [rsp + 8]
@@ -4148,7 +4170,7 @@ sv_cb_run_engine:
     PROF_HOST prof_host_end, kps_draft
     mov     qword [cb_df_overlap_fn], 0
     test    eax, eax
-    js      .cb_done
+    js      .cb_gpu_fault
 
     ; Copy drafted B=8 blocks back into each SchedReq.draft_toks[0..7]
     xor     r12d, r12d
@@ -4171,6 +4193,8 @@ sv_cb_run_engine:
     inc     r12d
     jmp     .cp_dr
 
+.cb_gpu_fault:
+    mov     dword [sv_gpu_fault], 1
 .cb_done:
     add     rsp, 56
     pop     r15
@@ -4366,6 +4390,17 @@ sv_reset_cache:
 ; void muse_serve_loop(uint32_t port [edi])
 ; Main entry point called from muse_main.asm when `--serve <port>` is passed.
 ; ============================================================================
+; Async-signal-safe SIGINT/SIGTERM handler (zero-libc x86-64).
+; Sets sv_stop_flag = 1 without modifying GPRs or flags; kernel restores
+; the interrupted context via sv_sig_restorer -> SYS_rt_sigreturn.
+sv_sig_handler:
+    mov     dword [sv_stop_flag], 1
+    ret
+
+sv_sig_restorer:
+    mov     eax, 15                 ; SYS_rt_sigreturn
+    syscall
+
 muse_serve_loop:
     push    rbx
     push    rbp
@@ -4376,6 +4411,9 @@ muse_serve_loop:
 
     mov     r12d, edi               ; requested port
     mov     dword [sv_stop_flag], 0
+    mov     dword [sv_gpu_fault], 0
+    mov     dword [sv_listen_fd], -1
+    mov     dword [sv_epfd], -1
     mov     qword [sv_req_counter], 0
 
     ; Ignore SIGPIPE (13) so dropped client connections never kill the server!
@@ -4390,6 +4428,32 @@ muse_serve_loop:
     mov     r10d, 8                 ; sigsetsize = 8
     mov     eax, 13                 ; SYS_rt_sigaction
     syscall
+
+    ; Catch SIGINT (2) and SIGTERM (15) to drain the active GPU step cleanly.
+    ; SA_RESTORER (0x04000000) is required by raw Linux x86-64 rt_sigaction;
+    ; omit SA_RESTART so blocking epoll_wait returns -EINTR immediately.
+    lea     rax, [sv_sig_handler]
+    mov     [rsp + 0], rax          ; sa_handler = sv_sig_handler
+    mov     qword [rsp + 8], 0x04000000 ; sa_flags = SA_RESTORER
+    lea     rax, [sv_sig_restorer]
+    mov     [rsp + 16], rax         ; sa_restorer = sv_sig_restorer
+    mov     qword [rsp + 24], 0     ; sa_mask = 0
+    mov     edi, 2                  ; SIGINT
+    mov     rsi, rsp
+    xor     edx, edx
+    mov     r10d, 8
+    mov     eax, 13                 ; SYS_rt_sigaction
+    syscall
+    test    rax, rax
+    js      .sig_err
+    mov     edi, 15                 ; SIGTERM
+    mov     rsi, rsp
+    xor     edx, edx
+    mov     r10d, 8
+    mov     eax, 13                 ; SYS_rt_sigaction
+    syscall
+    test    rax, rax
+    js      .sig_err
     add     rsp, 32
 
     ; 1. Initialize connection slots
@@ -4409,6 +4473,8 @@ muse_serve_loop:
 %ifdef MS_SPX_TP4
     ; Eagerly initialize CB engine (allocates 131.75 GiB/GPU FP8 KV pool once at startup!)
     call    muse_cb_init
+    test    eax, eax
+    js      .cb_init_err
 %endif
 
     ; Wire SchedBatch scratch pointers (both c=1 and CB)
@@ -4428,6 +4494,8 @@ muse_serve_loop:
 
     ; 3. Load in-kernel GPU FSM argmax binary (k_lmhead_reduce_softcap_argmax_fsm.bin)
     call    sv_load_fsm_kernel
+    cmp     dword [sv_stop_flag], 0
+    jne     .init_stop
 
     ; 4. Bind & listen TCP socket via http_epoll.o
     mov     edi, r12d
@@ -4437,6 +4505,7 @@ muse_serve_loop:
     jns     .listen_ok
     lea     rdi, [m_sv_listen_err]
     call    muse_print_str
+    mov     eax, 1
     jmp     .ret
 
 .listen_ok:
@@ -4448,7 +4517,11 @@ muse_serve_loop:
     jns     .ep_ok
     lea     rdi, [m_sv_epoll_err]
     call    muse_print_str
-    jmp     .close_listen
+    mov     edi, [sv_listen_fd]
+    call    plasm_sys_close
+    mov     dword [sv_listen_fd], -1
+    mov     eax, 1
+    jmp     .ret
 
 .ep_ok:
     mov     [sv_epfd], eax
@@ -4475,6 +4548,8 @@ muse_serve_loop:
 
     ; 5. Main Serving Loop
 .main_lp:
+    cmp     dword [sv_gpu_fault], 0
+    jne     .gpu_fault_hold
     cmp     dword [sv_stop_flag], 0
     jne     .do_shutdown
 
@@ -4561,6 +4636,10 @@ muse_serve_loop:
     jmp     .drain_lp
 
 .dispatch_ready:
+    cmp     dword [sv_gpu_fault], 0
+    jne     .gpu_fault_hold
+    cmp     dword [sv_stop_flag], 0
+    jne     .do_shutdown
     test    r14d, r14d
     jz      .main_lp
 %ifndef MS_SPX_TP4
@@ -4569,17 +4648,26 @@ muse_serve_loop:
 %endif
     ; c >= 2 (or c >= 1 in native 4x SPX TP4/EP4) -> True Continuous Batching Engine!
     call    sv_cb_run_engine
+    cmp     dword [sv_gpu_fault], 0
+    jne     .gpu_fault_hold
     jmp     .main_lp
 
 .run_c1_fast:
     ; c = 1 fast path -> zero-overhead 128/128 bit-exact CLI parity!
     mov     edi, r13d
     call    sv_execute_request
+    cmp     dword [sv_gpu_fault], 0
+    jne     .gpu_fault_hold
     jmp     .main_lp
 
 .do_shutdown:
+    cmp     dword [sv_gpu_fault], 0
+    jne     .gpu_fault_hold
     lea     rdi, [m_sv_shutdown]
     call    muse_print_str
+    call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .gpu_fault_hold
     ; Close any open client sockets
     xor     ebx, ebx
 .cls_lp:
@@ -4592,9 +4680,54 @@ muse_serve_loop:
 .close_ep:
     mov     edi, [sv_epfd]
     call    plasm_sys_close
+    mov     dword [sv_epfd], -1
 .close_listen:
     mov     edi, [sv_listen_fd]
     call    plasm_sys_close
+    mov     dword [sv_listen_fd], -1
+    xor     eax, eax                ; SV_RET_OK = 0 (clean drain)
+    jmp     .ret
+
+.init_stop:
+    lea     rdi, [m_sv_shutdown]
+    call    muse_print_str
+    call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .gpu_fault_hold
+    xor     eax, eax                ; SV_RET_OK = 0 (clean drain before listen)
+    jmp     .ret
+
+.sig_err:
+    add     rsp, 32
+    lea     rdi, [m_sv_sig_err]
+    call    muse_print_str
+    mov     eax, 1                  ; SV_RET_INIT_ERR = 1 (no GPU work pending)
+    jmp     .ret
+
+.cb_init_err:
+    lea     rdi, [m_sv_cb_err]
+    call    muse_print_str
+    mov     eax, 1                  ; SV_RET_INIT_ERR = 1 (no GPU work pending)
+    jmp     .ret
+
+.gpu_fault_hold:
+    ; Failed GPU wait/sync: do NOT re-sync, reuse buffers, or call normal teardown.
+    ; Close listening fds so no new work enters, and return status 2 to hold idle.
+    lea     rdi, [m_sv_gpu_fault]
+    call    muse_print_str
+    mov     edi, [sv_epfd]
+    test    edi, edi
+    js      .gf_chk_listen
+    call    plasm_sys_close
+    mov     dword [sv_epfd], -1
+.gf_chk_listen:
+    mov     edi, [sv_listen_fd]
+    test    edi, edi
+    js      .gf_ret
+    call    plasm_sys_close
+    mov     dword [sv_listen_fd], -1
+.gf_ret:
+    mov     eax, 2                  ; SV_RET_GPU_FAULT = 2 (hold idle, skip kfd_mgpu_fini)
 
 .ret:
     pop     r15
