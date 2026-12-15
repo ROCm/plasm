@@ -49,11 +49,16 @@ class BPETokenizer:
         self.id_to_tok = {idx: tok for tok, idx in self.vocab.items()}
         self.added_special = {}
         self.added_ids = {}
+        # Added tokens can carry visible content, e.g. MiniMax <mm:think>.
+        # Only IDs marked special should be dropped during decoding.
+        self.special_ids = set()
         for item in data.get("added_tokens", []):
             content = item["content"]
             tid = item["id"]
             self.added_special[content] = tid
             self.added_ids[tid] = content
+            if item.get("special", True):
+                self.special_ids.add(tid)
             self.id_to_tok[tid] = content
 
         merges = data["model"]["merges"]
@@ -198,7 +203,7 @@ class BPETokenizer:
     def decode_ids(self, ids):
         buf = bytearray()
         for tid in ids:
-            if tid in self.added_ids:
+            if tid in self.special_ids:
                 continue
             b = self.id_to_bytes.get(tid)
             if b:
@@ -236,6 +241,33 @@ class BPETokenizer:
         )
 
 
+class CheckpointTokenizer(BPETokenizer):
+    """Use the local HF template and exact pre-tokenizer for byte-level BPE models."""
+
+    def __init__(self, model_dir):
+        from transformers import AutoTokenizer
+
+        super().__init__(model_dir)
+        self.hf = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
+
+    def encode(self, text, add_bos=False):
+        ids = self.hf.encode(text, add_special_tokens=False)
+        if add_bos and self.bos_id is not None and ids[:1] != [self.bos_id]:
+            ids.insert(0, self.bos_id)
+        return ids
+
+    def chat_ids(self, request):
+        # A template may put a document marker before BOS. Never add another BOS.
+        options = {k: request[k] for k in ("tools", "reasoning_effort") if k in request}
+        return self.hf.apply_chat_template(
+            request.get("messages", []),
+            add_generation_prompt=request.get("add_generation_prompt", True),
+            tokenize=True,
+            return_dict=False,
+            **options,
+        )
+
+
 class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
@@ -249,6 +281,7 @@ class ProxyServer(ThreadingHTTPServer):
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True  # Send each SSE token without waiting for a delayed ACK.
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -323,6 +356,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # Encode prompt -> BPE token IDs
         if req_obj.get("prompt_token_ids"):
             prompt_ids = [int(x) for x in req_obj["prompt_token_ids"]]
+        elif is_chat and isinstance(tok, CheckpointTokenizer):
+            try:
+                prompt_ids = tok.chat_ids(req_obj)
+            except (ValueError, TypeError, jinja2.TemplateError) as e:
+                self._send_json(400, {"error": str(e)})
+                return
         elif is_chat:
             try:
                 rendered = tok.render_chat(
@@ -357,6 +396,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             conn.request("POST", "/v1/completions", body=be_body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
+            if resp.status != 200:
+                # Surface admission failures before sending a successful SSE header.
+                body = resp.read()
+                self.send_response(resp.status)
+                self.send_header("Content-Type", resp.getheader("Content-Type", "application/json"))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             radix_hits = int(resp.getheader("X-Plasm-Radix-Hit-Tokens") or "0")
             req_id = ("chatcmpl-" if is_chat else "cmpl-") + uuid.uuid4().hex[:16]
             created = int(time.time())
@@ -405,7 +453,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             hit_eos = True
                             break
                         comp_toks += 1
-                        if tid not in tok.added_ids:
+                        if tid not in tok.special_ids:
                             b = tok.id_to_bytes.get(tid)
                             if b:
                                 step_bytes.extend(b)
@@ -454,6 +502,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         "completion_tokens": comp_toks,
                         "total_tokens": len(prompt_ids) + comp_toks,
                         "radix_hit_tokens": radix_hits,
+                        "prompt_tokens_details": {"cached_tokens": radix_hits},
                     },
                 }
                 send_sse(json.dumps(fin_obj))
@@ -496,6 +545,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     "prompt_tokens": len(prompt_ids),
                     "completion_tokens": len(gen_ids),
                     "total_tokens": len(prompt_ids) + len(gen_ids),
+                    "prompt_tokens_details": {"cached_tokens": radix_hits},
                     "radix_hit_tokens": radix_hits,
                 }
                 if is_chat:
@@ -533,6 +583,7 @@ def main():
     ap.add_argument(
         "--model-name", default=None, help="Model ID reported by /v1/models (defaults to model-dir basename)"
     )
+    ap.add_argument("--hf-tokenizer", action="store_true", help="Use the local Transformers tokenizer and template")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18081)
     ap.add_argument("--backend-host", default="127.0.0.1")
@@ -541,10 +592,10 @@ def main():
 
     model_name = args.model_name or os.path.basename(os.path.normpath(args.model_dir))
     t0 = time.monotonic()
-    tok = BPETokenizer(args.model_dir)
+    tok = (CheckpointTokenizer if args.hf_tokenizer else BPETokenizer)(args.model_dir)
     print(
-        f"Loaded BPETokenizer for {model_name} in {time.monotonic() - t0:.2f}s "
-        f"(vocab={len(tok.vocab)}, special={len(tok.added_special)}, bos={tok.bos_id}, eos={sorted(tok.eos_ids)})",
+        f"Loaded {type(tok).__name__} for {model_name} in {time.monotonic() - t0:.2f}s "
+        f"(vocab={len(tok.vocab)}, special={len(tok.special_ids)}, bos={tok.bos_id}, eos={sorted(tok.eos_ids)})",
         flush=True,
     )
     srv = ProxyServer((args.host, args.port), ProxyHandler, tok, model_name, args.backend_host, args.backend_port)

@@ -22,6 +22,7 @@ KERNELS := \
 	k_gemv_f32 \
 	k_qk_norm_rope_kv \
 	k_gqa_decode \
+	k_gqa_merge \
 	k_swigluoai \
 	k_router_topk4 \
 	k_allreduce_8gpu_res \
@@ -32,7 +33,8 @@ KERNELS := \
 	k_lamport_ar_8gpu_res
 
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
-CHECK_BINS := $(BUILD)/k_read_bw.bin $(addprefix $(BUILD)/k_verify_,6144x6144.bin 6144x3072.bin 1536x6144.bin 6144x768.bin)
+CHECK_BINS := $(addprefix $(BUILD)/k_math_rate_,4.bin 8.bin 16.bin 32.bin) \
+	$(BUILD)/k_read_bw.bin $(addprefix $(BUILD)/k_verify_,6144x6144.bin 6144x3072.bin 1536x6144.bin 6144x768.bin)
 
 .PHONY: all verify clean
 
@@ -65,7 +67,13 @@ $(BUILD)/safetensors_minimax.o: safetensors_minimax.asm minimax_consts.inc $(ROO
 $(BUILD)/minimax_main.o: minimax_main.asm minimax_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -I. -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
 
-$(BUILD)/minimax_m31_kfd: $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
+$(BUILD)/http_epoll.o: $(ROOT)/serving/http_epoll.asm | $(BUILD)
+	nasm -Wall -Werror -f elf64 $< -o $@
+
+$(BUILD)/serve_c1.o: serve_c1.c $(ROOT)/serving/plasm_serve.h | $(BUILD)
+	$(CC) -I$(ROOT)/serving -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+
+$(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(CHECK_BINS) $(BUILD)/minimax_m31_kfd
@@ -80,7 +88,7 @@ clean:
 	rm -rf $(BUILD)
 
 .PHONY: checks
-checks: $(BUILD)/reference.so $(BUILD)/bench_gemv $(BUILD)/bench_verify $(CHECK_BINS)
+checks: $(BUILD)/check_gqa $(BUILD)/reference.so $(BUILD)/bench_gemv $(BUILD)/bench_verify $(CHECK_BINS)
 
 $(BUILD)/reference.so: reference.c | $(BUILD)
 	$(CC) -O3 -Wall -Wextra -march=native -fopenmp -fPIC -shared $< -lm -o $@
@@ -93,3 +101,9 @@ $(BUILD)/k_verify_%.bin: kernels/k_verify_mxfp4.asm $(ROOT)/toolchain/isa/gfx125
 
 $(BUILD)/bench_verify: bench_verify.c $(BUILD)/kfd_mgpu.o | $(BUILD)
 	$(CC) -O3 -Wall -Wextra -no-pie $^ -lm -o $@
+
+$(BUILD)/check_gqa: check_gqa.c $(BUILD)/kfd_mgpu.o | $(BUILD)
+	$(CC) -O3 -Wall -Wextra -no-pie $^ -lm -o $@
+
+$(BUILD)/k_math_rate_%.bin: kernels/k_math_rate.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -DWIDTH=$* -f bin $< -o $@

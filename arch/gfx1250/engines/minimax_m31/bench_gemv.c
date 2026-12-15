@@ -157,17 +157,62 @@ static void stream(void *code, Args **args, uint8_t **pool) {
     }
     printf("512 MiB read median %.3f us, %.3f TB/s/rank\n", times[3], BYTES / times[3] / 1e6);
 }
+static void compute(void *code, Args **args, int bits) {
+    enum { WAVES = 16384, REPEATS = 8 };
+    unsigned loops = bits == 32 ? 1024 : 64;
+    unsigned k = bits == 32 ? 1 : 512 / bits;
+    unsigned ops = 2 * k * (bits == 32 ? 32 : 256);
+    float *out[N];
+    for (int g = 0; g < N; g++) {
+        out[g] = vram(g, WAVES * sizeof(float));
+        struct {
+            float *dst;
+            unsigned count, pad;
+        } arg = {out[g], loops, 0};
+        memcpy(args[g], &arg, sizeof(arg));
+        kfd_mgpu_enqueue(g, code, args[g], WAVES * 32, 32, 0);
+    }
+    sync_all();
+    for (int g = 0; g < N; g++)
+        for (int i = 0; i < WAVES; i++) {
+            float x = out[g][i];
+            if (x != (float)(k * 64 * loops)) {
+                fprintf(stderr, "compute check failed at width %d rank %d wave %d: %g\n", bits, g,
+                        i, x);
+                exit(3);
+            }
+        }
+    double times[7];
+    for (int t = 0; t < 7; t++) {
+        double start = now();
+        for (int r = 0; r < REPEATS; r++)
+            for (int g = 0; g < N; g++)
+                kfd_mgpu_enqueue(g, code, args[g], WAVES * 32, 32, 0);
+        sync_all();
+        double elapsed = (now() - start) / REPEATS;
+        int i = t;
+        while (i && times[i - 1] > elapsed) {
+            times[i] = times[i - 1];
+            i--;
+        }
+        times[i] = elapsed;
+    }
+    printf("Compute %d-bit median %.3f us, %.3f TFLOP/s/rank\n", bits, times[3] * 1e6,
+           (double)ops * loops * 64 * WAVES / times[3] / 1e12);
+}
 int main(int argc, char **argv) {
-    if (argc != 4) {
-        fprintf(stderr, "usage: bench_gemv mxfp8.bin mxfp4.bin read.bin\n");
+    if (argc != 4 && argc != 8) {
+        fprintf(
+            stderr,
+            "usage: bench_gemv mxfp8.bin mxfp4.bin read.bin [fp4.bin fp8.bin bf16.bin fp32.bin]\n");
         return 1;
     }
     if (kfd_mgpu_init(N))
         return 1;
-    uint8_t *code = kfd_mgpu_alloc_shared(4 * 4096);
+    uint8_t *code = kfd_mgpu_alloc_shared(argc * 4096);
     if (!code)
         return 1;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < argc - 1; i++) {
         FILE *file = fopen(argv[i + 1], "rb");
         if (!file || fread(code + i * 4096, 1, 4096, file) <= 256 || !feof(file))
             return 1;
@@ -189,5 +234,7 @@ int main(int argc, char **argv) {
         measure(b, cases[i][1], cases[i][2], code + (b == 4 ? 4096 : 0), args, pool, xs, ys);
     }
     stream(code + 8192, args, pool);
+    for (int i = 3; i < argc - 1; i++)
+        compute(code + i * 4096, args, 4 << (i - 3));
     kfd_mgpu_fini();
 }

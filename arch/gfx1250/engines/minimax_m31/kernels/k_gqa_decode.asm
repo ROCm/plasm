@@ -6,10 +6,10 @@
 ;   - DPX TP8: n_q = 8, n_kv = 1 (all 8 Q heads share local kv_h = 0)
 ;   - Causal over t = 0 .. pos (inclusive)
 ;
-; 1 Wave32 per Q head (tgid = q_h), ZERO LDS:
+; 1 Wave32 per (32-position split, Q head), ZERO LDS:
 ;   - Each lane l (0..31) owns 4 head_dim elements: 4*l .. 4*l+3 (GLOBAL_LOAD_B128!)
 ;
-; Kernarg (48B):
+; Kernarg (56B):
 ;   +0x00: u64 out_ptr    (f32[n_q, 128])
 ;   +0x08: u64 q_ptr      (f32[n_q, 128])
 ;   +0x10: u64 kv_cache_k (f32[max_seq, n_kv, 128])
@@ -17,36 +17,59 @@
 ;   +0x20: u32 pos        (current token position; attends 0..pos)
 ;   +0x24: u32 n_q        (8)
 ;   +0x28: u32 n_kv       (1)
-;   +0x2C: u32 _pad
-; Launch: block_x = 32, grid_x = n_q * 32, lds_bytes = 0
+;   +0x2C: u32 splits = 1 for full history or ceil((pos+1)/32)
+;   +0x30: u64 partials [splits, n_q, 132] (128 output, max, sum, padding)
+; Launch: block_x = 32, grid_x = splits * n_q * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 48, 0, 28, 0, 0x80
+GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = q_h
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out, s[6:7]=q, s[8:9]=kc_k, s[10:11]=kc_v
-    R4_S_LOAD_B96        12, 0, 32                  ; s12=pos, s13=n_q, s14=n_kv
+    R4_S_LOAD_B128       12, 0, 32                  ; s12=pos, s13=n_q, s14=n_kv, s15=splits
+    R4_S_LOAD_B64        22, 0, 48
     R4_S_WAIT_KMCNT      0
 
-    R4_S_CMP_LT_U32      2, 13
-    R4_S_CBRANCH_SCC1    .ok
-    R4_S_ENDPGM
-.ok:
+    R4_S_ADD_CO_U32 17, 12, R_IMM(1)
+    R4_S_LSHL_B32 16, 14, R_IMM(9)
+    R4_S_MOV_B32 18, R_IMM(0)
+    R4_S_CMP_EQ_U32 15, R_IMM(1)
+    R4_S_CBRANCH_SCC1 .single
 
-    ; Advance out_ptr and q_ptr by q_h * 512
-    R4_S_LSHL_B32        15, 2, R_IMM(9)
-    R4_S_ADD_CO_U32      4, 4, 15
-    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_ADD_CO_U32      6, 6, 15
-    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-
-    ; kv_step = n_kv * 512; t_end = pos + 1
-    R4_S_LSHL_B32        16, 14, R_IMM(9)           ; s16 = kv_step
-    R4_S_ADD_CO_U32      17, 12, R_IMM(1)           ; s17 = t_end = pos + 1
-    R4_S_MOV_B32         18, R_IMM(0)               ; s18 = t = 0
+    ; TGID = split * n_q + head. SPX has 16 local heads, DPX has 8.
+    R4_S_MOV_B32_LIT 24, 528
+    R4_S_MUL_I32 24, 2, 24
+    R4_S_ADD_CO_U32 4, 22, 24
+    R4_S_ADD_CO_CI_U32 5, 23, R_IMM(0)
+    R4_S_LSHR_B32 18, 2, R_IMM(3)
+    R4_S_CMP_EQ_U32 13, R_IMM(8)
+    R4_S_CBRANCH_SCC1 .split
+    R4_S_LSHR_B32 18, 18, R_IMM(1)
+.split:
+    R4_S_SUB_CO_U32 24, 13, R_IMM(1)
+    R4_S_AND_B32 2, 2, 24
+    R4_S_LSHL_B32 18, 18, R_IMM(5)
+    R4_S_LSHL_B32 24, 18, R_IMM(9)
+    R4_S_ADD_CO_U32 8, 8, 24
+    R4_S_ADD_CO_CI_U32 9, 9, R_IMM(0)
+    R4_S_ADD_CO_U32 10, 10, 24
+    R4_S_ADD_CO_CI_U32 11, 11, R_IMM(0)
+    R4_S_ADD_CO_U32 24, 18, R_IMM(32)
+    R4_S_CMP_LT_U32 17, 24
+    R4_S_CBRANCH_SCC1 .query
+    R4_S_MOV_B32 17, 24
+    R4_S_BRANCH .query
+.single:
+    R4_S_LSHL_B32 24, 2, R_IMM(9)
+    R4_S_ADD_CO_U32 4, 4, 24
+    R4_S_ADD_CO_CI_U32 5, 5, R_IMM(0)
+.query:
+    R4_S_LSHL_B32 24, 2, R_IMM(9)
+    R4_S_ADD_CO_U32 6, 6, 24
+    R4_S_ADD_CO_CI_U32 7, 7, R_IMM(0)
 
     R4_S_MOV_B32_LIT     19, 0x3FB8AA3B             ; log2(e)
     R4_S_MOV_B32_LIT     20, 0x3DB504F3             ; 1 / sqrt(128)
@@ -115,6 +138,19 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      18, 17
     R4_S_CBRANCH_SCC1    .kv_lp
 
+    R4_S_CMP_EQ_U32 15, R_IMM(1)
+    R4_S_CBRANCH_SCC1 .normalize
+    ; Save the unnormalized numerator and the two softmax statistics.
+    R4_GLOBAL_STORE_B32 1, 6, 4, 0
+    R4_GLOBAL_STORE_B32 1, 7, 4, 4
+    R4_GLOBAL_STORE_B32 1, 8, 4, 8
+    R4_GLOBAL_STORE_B32 1, 9, 4, 12
+    R4_V_CMP_EQ_U32_E32 R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 24, S_VCC_LO
+    R4_GLOBAL_STORE_B32 1, 10, 4, 512
+    R4_GLOBAL_STORE_B32 1, 11, 4, 516
+    R4_S_ENDPGM
+.normalize:
     ; Normalize o /= l_i and store
     R4_V_RCP_F32_E32     11, R_VSRC(11)
     R4_V_MUL_F32_E32     6, R_VSRC(6), 11
