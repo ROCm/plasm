@@ -90,7 +90,7 @@ def test_gemv_fp8_block128(kfd):
     x_buf.write_array(x)
 
     ka = struct.pack("<QQQQII", y_buf.va, w_buf.va, s_buf.va, x_buf.va, M, K)
-    kfd.dispatch(kbuf, ka, grid_x=M * 32, block_x=32, lds_bytes=512)
+    kfd.dispatch(kbuf, ka, grid_x=(M // 4) * 32, block_x=32, lds_bytes=0)
     got = y_buf.read_array(np.float32, M).astype(np.float64)
 
     w_f64 = E4M3_TBL[w]
@@ -255,8 +255,7 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     np.testing.assert_array_equal(got_ids, ref_local_ids)
     np.testing.assert_allclose(got_w.astype(np.float64), ref_local_w, atol=1e-5, rtol=1e-5)
 
-    # 3. Routed MoE MXFP4 Gate+Up+SwiGLU + Down+Accum (1 active expert at slot 0 -> local_id=0, test row 0..3)
-    # Allocate full 1-expert slice (6 MiB W, 384 KiB S) since local_id=0 only touches expert 0!
+    # 3. Routed MoE MXFP4 Gate+Up+SwiGLU + Down+Accum (1 active expert at slot 0 -> local_id=0)
     wg = rng.integers(0, 256, size=(2048, 3072), dtype=np.uint8)
     sg = rng.integers(120, 130, size=(2048, 192), dtype=np.uint8)
     wu = rng.integers(0, 256, size=(2048, 3072), dtype=np.uint8)
@@ -268,7 +267,6 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     lids = np.array([0, -1, -1, -1, -1, -1, -1, -1], dtype=np.int32)
     lw = np.array([0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], dtype=np.float32)
 
-    # Dispatch only first 4 rows of slot 0 for GU (fast on emulator!) and first 4 rows for DN
     k_gu = kfd.load_kernel(BUILD / "k_glm_moe_gu_swiglu_mxfp4.bin")
     k_dn = kfd.load_kernel(BUILD / "k_glm_moe_dn_accum_mxfp4.bin")
     hb = kfd.alloc(8 * 2048 * 4)
@@ -284,13 +282,12 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     idb.write_array(lids)
     wb.write_array(lw)
 
-    # Run 4 rows of GU (tgid = 0..3 -> slot=0, m=0..3)
     kfd.dispatch(
         k_gu,
         struct.pack("<QQQQQQQ", hb.va, wgb.va, sgb.va, wub.va, sub.va, xb.va, idb.va),
-        grid_x=4 * 32,
+        grid_x=2 * 32,
         block_x=32,
-        lds_bytes=32,
+        lds_bytes=0,
     )
     got_h = hb.read_array(np.float32, 4).astype(np.float64)
 
@@ -307,7 +304,7 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     xd = x.astype(np.float64)
     ref_h = np.array(
         [
-            (lambda g, u: (g / (1.0 + math.exp(-g))) * u)(  # noqa: PLC3002 - g and u are evaluated once each
+            (lambda g, u: (g / (1.0 + math.exp(-g))) * u)(  # noqa: PLC3002
                 float(deq_row(wg[m], sg[m]) @ xd),
                 float(deq_row(wu[m], su[m]) @ xd),
             )
@@ -316,7 +313,6 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     )
     np.testing.assert_allclose(got_h, ref_h, atol=5e-4, rtol=5e-4)
 
-    # Now test DN accum on 4 rows with known h_in[0, :]
     h_full = rng.standard_normal(2048).astype(np.float32) * 0.05
     hb.write_array(h_full)
     yb = kfd.alloc(y0.nbytes)
@@ -327,10 +323,136 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     kfd.dispatch(
         k_dn,
         struct.pack("<QQQQQQ", yb.va, wdb.va, sdb.va, hb.va, idb.va, wb.va),
-        grid_x=4 * 32,
+        grid_x=1 * 32,
         block_x=32,
-        lds_bytes=32,
+        lds_bytes=0,
     )
     got_y = yb.read_array(np.float32, 4).astype(np.float64)
     ref_y = np.array([float(y0[m]) + 0.75 * float(deq_row(wd[m], sd[m]) @ h_full.astype(np.float64)) for m in range(4)])
     np.testing.assert_allclose(got_y, ref_y, atol=5e-4, rtol=5e-4)
+
+    # 4. High-BW Dense/Shared MXFP4 GEMV (K=256) & Fused Gate+Up+SwiGLU (K=512)
+    k_gm = kfd.load_kernel(BUILD / "k_glm_gemv_mxfp4.bin")
+    k_dgu = kfd.load_kernel(BUILD / "k_glm_dense_gu_swiglu_mxfp4.bin")
+    M_gm, K_gm = 8, 256
+    w_gm = rng.integers(0, 256, size=(M_gm, K_gm // 2), dtype=np.uint8)
+    s_gm = rng.integers(120, 130, size=(M_gm, K_gm // 32), dtype=np.uint8)
+    x_gm = rng.standard_normal(K_gm).astype(np.float32) * 0.1
+    ygm_b, wgm_b, sgm_b, xgm_b = (
+        kfd.alloc(M_gm * 4),
+        kfd.alloc(w_gm.nbytes),
+        kfd.alloc(s_gm.nbytes),
+        kfd.alloc(x_gm.nbytes),
+    )
+    wgm_b.write_array(w_gm.ravel())
+    sgm_b.write_array(s_gm.ravel())
+    xgm_b.write_array(x_gm)
+    kfd.dispatch(
+        k_gm,
+        struct.pack("<QQQQII", ygm_b.va, wgm_b.va, sgm_b.va, xgm_b.va, M_gm, K_gm),
+        grid_x=(M_gm // 4) * 32,
+        block_x=32,
+        lds_bytes=0,
+    )
+    got_gm = ygm_b.read_array(np.float32, M_gm).astype(np.float64)
+    ref_gm = np.array([float(deq_row(w_gm[m], s_gm[m]) @ x_gm.astype(np.float64)) for m in range(M_gm)])
+    np.testing.assert_allclose(got_gm, ref_gm, atol=5e-4, rtol=5e-4)
+
+    M_dgu, K_dgu = 4, 512
+    wg_d = rng.integers(0, 256, size=(M_dgu, K_dgu // 2), dtype=np.uint8)
+    sg_d = rng.integers(120, 130, size=(M_dgu, K_dgu // 32), dtype=np.uint8)
+    wu_d = rng.integers(0, 256, size=(M_dgu, K_dgu // 2), dtype=np.uint8)
+    su_d = rng.integers(120, 130, size=(M_dgu, K_dgu // 32), dtype=np.uint8)
+    x_d = rng.standard_normal(K_dgu).astype(np.float32) * 0.1
+    hd_b = kfd.alloc(M_dgu * 4)
+    wgd_b, sgd_b = kfd.alloc(wg_d.nbytes), kfd.alloc(sg_d.nbytes)
+    wud_b, sud_b = kfd.alloc(wu_d.nbytes), kfd.alloc(su_d.nbytes)
+    xd_b = kfd.alloc(x_d.nbytes)
+    wgd_b.write_array(wg_d.ravel())
+    sgd_b.write_array(sg_d.ravel())
+    wud_b.write_array(wu_d.ravel())
+    sud_b.write_array(su_d.ravel())
+    xd_b.write_array(x_d)
+    kfd.dispatch(
+        k_dgu,
+        struct.pack("<QQQQQQII", hd_b.va, wgd_b.va, sgd_b.va, wud_b.va, sud_b.va, xd_b.va, M_dgu, K_dgu),
+        grid_x=(M_dgu // 2) * 32,
+        block_x=32,
+        lds_bytes=0,
+    )
+    got_dgu = hd_b.read_array(np.float32, M_dgu).astype(np.float64)
+    xd_f64 = x_d.astype(np.float64)
+    ref_dgu = np.array(
+        [
+            (lambda g, u: (g / (1.0 + math.exp(-g))) * u)(  # noqa: PLC3002
+                float(deq_row(wg_d[m], sg_d[m]) @ xd_f64),
+                float(deq_row(wu_d[m], su_d[m]) @ xd_f64),
+            )
+            for m in range(M_dgu)
+        ]
+    )
+    np.testing.assert_allclose(got_dgu, ref_dgu, atol=5e-4, rtol=5e-4)
+
+
+def test_lamport_ar_res_and_fill(kfd):
+    rng = np.random.default_rng(7)
+    N = 256
+    slot_bytes = 8 * N * 4
+    ring_bytes = 3 * slot_bytes
+
+    k_fill = kfd.load_kernel(BUILD / "k_glm_fill_u32.bin")
+    k_lar = kfd.load_kernel(BUILD / "k_glm_lamport_ar_res.bin")
+
+    inbox = kfd.alloc(ring_bytes)
+    kfd.dispatch(
+        k_fill,
+        struct.pack("<QII", inbox.va, ring_bytes // 4, 0x80000000),
+        grid_x=((ring_bytes // 4 + 63) // 64) * 64,
+        block_x=64,
+        lds_bytes=0,
+    )
+    got_fill = inbox.read_array(np.uint32, ring_bytes // 4)
+    assert np.all(got_fill == 0x80000000)
+
+    partials = rng.standard_normal((8, N)).astype(np.float32)
+    partials[3, 0] = np.float32(-0.0)
+    res0 = rng.standard_normal(N).astype(np.float32)
+
+    ring_u32 = np.full(ring_bytes // 4, 0x80000000, dtype=np.uint32)
+    ring_u32[0 : 8 * N] = 0x3F800000
+    for r in range(8):
+        if r != 3:
+            off = 8 * N + r * N
+            ring_u32[off : off + N] = partials[r].view(np.uint32)
+    inbox.write_array(ring_u32)
+
+    res_b = kfd.alloc(N * 4)
+    in_b = kfd.alloc(N * 4)
+    res_b.write_array(res0)
+    in_b.write_array(partials[3])
+
+    ka = struct.pack(
+        "<QQQQQQQQQQIIII",
+        res_b.va,
+        in_b.va,
+        inbox.va,
+        inbox.va,
+        inbox.va,
+        inbox.va,
+        inbox.va,
+        inbox.va,
+        inbox.va,
+        inbox.va,
+        N,
+        3,
+        slot_bytes,
+        0,
+    )
+    kfd.dispatch(k_lar, ka, grid_x=(N // 128) * 64, block_x=64, lds_bytes=0)
+
+    got_res = res_b.read_array(np.float32, N).astype(np.float64)
+    ref_res = res0.astype(np.float64) + partials.astype(np.float64).sum(axis=0)
+    np.testing.assert_allclose(got_res, ref_res, atol=2e-5, rtol=2e-5)
+
+    after_u32 = inbox.read_array(np.uint32, ring_bytes // 4)
+    assert np.all(after_u32[0 : 8 * N] == 0x80000000)

@@ -17,10 +17,14 @@ GLM_KERNELS := \
 	k_glm_rmsnorm_bf16 \
 	k_glm_gemv_fp8 \
 	k_glm_gemv_bf16 \
+	k_glm_gemv_mxfp4 \
+	k_glm_dense_gu_swiglu_mxfp4 \
 	k_glm_mla_rope_kv \
 	k_glm_mla_decode \
 	k_glm_moe_gu_swiglu_mxfp4 \
 	k_glm_moe_dn_accum_mxfp4 \
+	k_glm_lamport_ar_res \
+	k_glm_fill_u32 \
 	k_glm_swiglu \
 	k_glm_res_add \
 	k_glm_lmhead_argmax
@@ -44,8 +48,8 @@ all: $(ALL_BINS) $(BUILD)/glm53_744b_kfd
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/k_glm_%.bin: kernels/k_glm_%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+$(BUILD)/k_glm_%.bin: kernels/k_glm_%.asm kernels/glm_dev_mem.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -I . -f bin $< -o $@
 
 $(BUILD)/k_gemv_mxfp4.bin: ../muse_spark/kernels/k_gemv_mxfp4.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@

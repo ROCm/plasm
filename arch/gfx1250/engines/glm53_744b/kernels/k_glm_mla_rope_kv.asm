@@ -27,6 +27,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/glm_dev_mem.inc"
 
 GFX1250_KERNEL_DESC 256, 48, 0, 24, 0, 0x80
 times (256 - 64) db 0
@@ -64,23 +65,23 @@ times (256 - 64) db 0
     ; --- Part A (all 64 lanes): copy k_nope[0..191] (3 F32/lane) & v[0..255] (4 F32/lane) ---
     ; k_nope: lane l copies elements l, l+64, l+128 (byte off = l*4, +256, +512)
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
-    R4_GLOBAL_LOAD_B32   2, 1, 8, 0
-    R4_GLOBAL_LOAD_B32   3, 1, 8, 256
-    R4_GLOBAL_LOAD_B32   4, 1, 8, 512
+    G1250_GLOBAL_LOAD_B32_DEV 2, 1, 8, 0
+    G1250_GLOBAL_LOAD_B32_DEV 3, 1, 8, 256
+    G1250_GLOBAL_LOAD_B32_DEV 4, 1, 8, 512
 
     ; v: lane l copies 4 F32s at byte off = tid*16 from kv_b + 768 (192*4) -> kc_v
     R4_V_LSHLREV_B32_E32 5, R_IMM(4), 0             ; v5 = tid * 16
-    R4_GLOBAL_LOAD_B128  6, 5, 8, 768               ; v[6:9] = v[4*tid..+3]
+    G1250_GLOBAL_LOAD_B128_DEV 6, 5, 8, 768         ; v[6:9] = v[4*tid..+3]
     R4_S_WAIT_LOADCNT    0
 
-    R4_GLOBAL_STORE_B32  1, 2, 10, 0
-    R4_GLOBAL_STORE_B32  1, 3, 10, 256
-    R4_GLOBAL_STORE_B32  1, 4, 10, 512
+    G1250_GLOBAL_STORE_B32_DEV 1, 2, 10, 0
+    G1250_GLOBAL_STORE_B32_DEV 1, 3, 10, 256
+    G1250_GLOBAL_STORE_B32_DEV 1, 4, 10, 512
 
-    R4_GLOBAL_STORE_B32  5, 6, 12, 0
-    R4_GLOBAL_STORE_B32  5, 7, 12, 4
-    R4_GLOBAL_STORE_B32  5, 8, 12, 8
-    R4_GLOBAL_STORE_B32  5, 9, 12, 12
+    G1250_GLOBAL_STORE_B32_DEV 5, 6, 12, 0
+    G1250_GLOBAL_STORE_B32_DEV 5, 7, 12, 4
+    G1250_GLOBAL_STORE_B32_DEV 5, 8, 12, 8
+    G1250_GLOBAL_STORE_B32_DEV 5, 9, 12, 12
 
     ; --- Part B (lanes 0..31 only): interleaved RoPE on q_pe & k_pe ---
     R4_V_CMP_GT_U32_E32  R_IMM(32), 0               ; vcc = (tid < 32)
@@ -90,9 +91,9 @@ times (256 - 64) db 0
     ; Byte offset for pair i = tid: tid * 8
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0
     ; Load q_pe[h, 2i..2i+1] from q_b + 768 (192*4)
-    R4_GLOBAL_LOAD_B64   2, 1, 4, 768               ; v[2:3] = (qx0, qx1)
+    G1250_GLOBAL_LOAD_B64_DEV 2, 1, 4, 768          ; v[2:3] = (qx0, qx1)
     ; Load k_pe[2i..2i+1] from kv_a + 2048 (512*4)
-    R4_GLOBAL_LOAD_B64   4, 1, 6, 2048              ; v[4:5] = (kx0, kx1)
+    G1250_GLOBAL_LOAD_B64_DEV 4, 1, 6, 2048         ; v[4:5] = (kx0, kx1)
     R4_S_WAIT_LOADCNT    0
 
     ; theta = pos * 2^(i * (-log2(8000000)/32)) * (1 / 2pi)
@@ -111,8 +112,8 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     14, R_VSRC(14), 15         ; qy0 = qx0*cos - qx1*sin
     R4_V_MUL_F32_E32     15, R_VSRC(2), 13
     R4_V_FMAC_F32_E32    15, R_VSRC(3), 12          ; qy1 = qx0*sin + qx1*cos
-    R4_GLOBAL_STORE_B32  1, 14, 4, 768
-    R4_GLOBAL_STORE_B32  1, 15, 4, 772
+    G1250_GLOBAL_STORE_B32_DEV 1, 14, 4, 768
+    G1250_GLOBAL_STORE_B32_DEV 1, 15, 4, 772
 
     ; Rotate k_pe -> K_cache[pos, h, 192 + 2i..+1]
     R4_V_MUL_F32_E32     14, R_VSRC(4), 12
@@ -120,8 +121,8 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     14, R_VSRC(14), 15         ; ky0
     R4_V_MUL_F32_E32     15, R_VSRC(4), 13
     R4_V_FMAC_F32_E32    15, R_VSRC(5), 12          ; ky1
-    R4_GLOBAL_STORE_B32  1, 14, 10, 768
-    R4_GLOBAL_STORE_B32  1, 15, 10, 772
+    G1250_GLOBAL_STORE_B32_DEV 1, 14, 10, 768
+    G1250_GLOBAL_STORE_B32_DEV 1, 15, 10, 772
 
 .done:
     R4_S_WAIT_STORECNT   0

@@ -17,6 +17,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/glm_dev_mem.inc"
 
 GFX1250_KERNEL_DESC 256, 32, 16, 24, 0, 0x80
 times (256 - 64) db 0
@@ -38,7 +39,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     21, 0xFFFF0000
 
 .ss_lp:
-    R4_GLOBAL_LOAD_B128  4, 1, 6, 0
+    G1250_GLOBAL_LOAD_B128_DEV 4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_FMAC_F32_E32    2, R_VSRC(4), 4
     R4_V_FMAC_F32_E32    2, R_VSRC(5), 5
@@ -100,7 +101,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         15, R_IMM(0)
 
 .out_lp:
-    R4_GLOBAL_LOAD_B128  4, 1, 6, 0                 ; v[4:7] = 4 x F32 x
+    G1250_GLOBAL_LOAD_B128_DEV 4, 1, 6, 0           ; v[4:7] = 4 x F32 x
     R4_GLOBAL_LOAD_B64   12, 11, 8, 0               ; v[12:13] = 4 x BF16 w
     R4_S_WAIT_LOADCNT    0
 
@@ -119,10 +120,10 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     6, R_VSRC(6), 16
     R4_V_MUL_F32_E32     7, R_VSRC(7), 17
 
-    R4_GLOBAL_STORE_B32  1, 4, 4, 0
-    R4_GLOBAL_STORE_B32  1, 5, 4, 4
-    R4_GLOBAL_STORE_B32  1, 6, 4, 8
-    R4_GLOBAL_STORE_B32  1, 7, 4, 12
+    G1250_GLOBAL_STORE_B32_DEV 1, 4, 4, 0
+    G1250_GLOBAL_STORE_B32_DEV 1, 5, 4, 4
+    G1250_GLOBAL_STORE_B32_DEV 1, 6, 4, 8
+    G1250_GLOBAL_STORE_B32_DEV 1, 7, 4, 12
 
     R4_S_ADD_CO_U32      4, 4, 16
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)

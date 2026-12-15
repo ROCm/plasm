@@ -14,6 +14,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/glm_dev_mem.inc"
 
 GFX1250_KERNEL_DESC 256, 32, 0, 16, 0, 0x80
 times (256 - 64) db 0
@@ -31,7 +32,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 0             ; lane * 4
 
 .lp:
-    R4_GLOBAL_LOAD_B32   4, 5, 8, 0
+    G1250_GLOBAL_LOAD_B32_DEV 4, 5, 8, 0
     R4_S_WAIT_LOADCNT    0
 
     R4_V_CMP_GT_F32_E32  R_VSRC(4), 2
