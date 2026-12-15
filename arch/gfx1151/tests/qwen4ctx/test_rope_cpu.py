@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
 """test_rope_cpu.py - CPU-side tests for k_qsa_qk_rope / k_qsa_iprep (no GPU; stdlib only).
 
- 1. qsa_rope_tab.inc holds exactly the frequencies of qsa_common.FREQ (gen_rope_tab.py output).
- 2. Rope angle error, cos/sin vs math.cos/sin of llama.cpp's f32 angle, max over i = 0..31 and positions near
-    2K, 16K, 128K, 1M: (a) the kernels' f64 fract reduction (f32 turns, then exact cos/sin) must stay within
-    the derived bound 2*pi*2^-25 + 2*pi*theta_max*2^-52 = 1.9e-7; (b) Plasm's k_qk_norm_rope method (exp2
-    frequency, f32 angle, f32 turns) is reported for comparison.
- 3. Pooling rule: the kernel's control flow (which rows pool, LDS vs IK members) against llama's rule (block j
-    is pooled when cell 4j+3 is written, from the raw keys of cells 4j..4j+3), p0 % 4 = 0..3, nrows 1..8.
- 4. The scalar divisions by 18 and 5 in the kernels are exact over their ranges.
- 5. check_rope.py on synthetic dumps whose outputs come from the f32 emulation of the kernels (emu_*): every
-    case passes, every planted corruption is caught, and two wrong kernels (Plasm's f32-turns rope at large
-    positions; pooling that reads the launch's own IK rows from global memory) are rejected."""
+1. qsa_rope_tab.inc holds exactly the frequencies of qsa_common.FREQ (gen_rope_tab.py output).
+2. Rope angle error, cos/sin vs math.cos/sin of llama.cpp's f32 angle, max over i = 0..31 and positions near
+   2K, 16K, 128K, 1M: (a) the kernels' f64 fract reduction (f32 turns, then exact cos/sin) must stay within
+   the derived bound 2*pi*2^-25 + 2*pi*theta_max*2^-52 = 1.9e-7; (b) Plasm's k_qk_norm_rope method (exp2
+   frequency, f32 angle, f32 turns) is reported for comparison.
+3. Pooling rule: the kernel's control flow (which rows pool, LDS vs IK members) against llama's rule (block j
+   is pooled when cell 4j+3 is written, from the raw keys of cells 4j..4j+3), p0 % 4 = 0..3, nrows 1..8.
+4. The scalar divisions by 18 and 5 in the kernels are exact over their ranges.
+5. check_rope.py on synthetic dumps whose outputs come from the f32 emulation of the kernels (emu_*): every
+   case passes, every planted corruption is caught, and two wrong kernels (Plasm's f32-turns rope at large
+   positions; pooling that reads the launch's own IK rows from global memory) are rejected."""
+
 import math
 import os
 import random
@@ -22,9 +23,12 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-import check_rope  # noqa: E402
-import ref_rope  # noqa: E402
-from qsa_common import FREQ, f16, f32, f32_bits, theta  # noqa: E402
+import functools
+import operator
+from pathlib import Path
+
+import ref_rope
+from qsa_common import FREQ, f16, f32, f32_bits, theta
 
 FAILS = []
 
@@ -37,7 +41,7 @@ def ok(cond, msg):
 
 # ---------- 1. table ----------
 def test_table():
-    tab = open(os.path.join(HERE, "..", "..", "engines", "qwen4ctx", "qsa_rope_tab.inc")).read().split("\n")
+    tab = Path(os.path.join(HERE, "..", "..", "engines", "qwen4ctx", "qsa_rope_tab.inc")).read_text().split("\n")
     vals = [int(l.split()[1], 16) for l in tab if l.strip().startswith(".long")]
     ok(vals == [f32_bits(v) for v in FREQ] and len(vals) == 32, "qsa_rope_tab.inc == FREQ (32 entries)")
 
@@ -54,7 +58,7 @@ def cs_ours(p, i):
 
 
 def cs_plasm(p, i):
-    e = f32(2.0 ** f32(f32(f32(i) * -0.03125) * LOG2T))     # v_exp_f32 taken as exact
+    e = f32(2.0 ** f32(f32(f32(i) * -0.03125) * LOG2T))  # v_exp_f32 taken as exact
     ang = f32(e * f32(p))
     turns = f32(ang * INV2PI32)
     fr = turns - math.floor(turns)
@@ -63,7 +67,7 @@ def cs_plasm(p, i):
 
 def test_rope_error():
     rnd = random.Random(1)
-    bound = 2 * math.pi * 2 ** -25 + 2 * math.pi * 1.05e6 * 2 ** -52
+    bound = 2 * math.pi * 2**-25 + 2 * math.pi * 1.05e6 * 2**-52
     print("    context   ours max|dcos|,|dsin|   Plasm f32-turns max|dcos|,|dsin|")
     for n in (2048, 16384, 131072, 1048576):
         ps = list(range(n - 512, n)) + [rnd.randrange(n) for _ in range(1500)]
@@ -102,7 +106,7 @@ def test_pool_rule():
             p0 = base + r4
             for nrows in range(1, 9):
                 plan = kernel_pool_plan(p0, nrows)
-                want = {j for j in range(0, (p0 + nrows) // 4 + 1) if p0 <= 4 * j + 3 < p0 + nrows}
+                want = {j for j in range((p0 + nrows) // 4 + 1) if p0 <= 4 * j + 3 < p0 + nrows}
                 if set(plan) != want:
                     good = False
                 for j, mem in plan.items():
@@ -131,7 +135,7 @@ def test_pool_rule():
                     ha, hb = struct.unpack("<H", struct.pack("<e", a))[0], struct.unpack("<H", struct.pack("<e", b))[0]
                     if abs(ha - hb) > 1:
                         good = False
-            wrong = {j for j in range(0, (p0 + nrows) // 4 + 1) if p0 <= 4 * j < p0 + nrows}
+            wrong = {j for j in range((p0 + nrows) // 4 + 1) if p0 <= 4 * j < p0 + nrows}
             if wrong != set(ipr):
                 caught_any = True
     ok(good, "emulated iprep pooled keys == float64 reference within 1 f16 ulp, same blocks")
@@ -159,7 +163,7 @@ def hbytes(v):
 
 def synth_dump(path, p0, nrows, trig=False, variant=None, seed=3):
     rnd = random.Random(seed * 1000003 + p0 * 11 + nrows)
-    f32r = lambda lo, hi: f32(rnd.uniform(lo, hi))  # noqa: E731
+    f32r = lambda lo, hi: f32(rnd.uniform(lo, hi))
     qfull = [f32r(-2, 2) for _ in range(nrows * 8192)]
     kin = [f32r(-2, 2) for _ in range(nrows * 512)]
     vin = [f32r(-2, 2) for _ in range(nrows * 512)]
@@ -179,18 +183,19 @@ def synth_dump(path, p0, nrows, trig=False, variant=None, seed=3):
         saved = ref_rope.emu_head
 
         def emu_plasm(x, w, p):
-            y = saved(x, w, 0)              # norm, rope at 0 is identity
+            y = saved(x, w, 0)  # norm, rope at 0 is identity
             for i in range(32):
                 c, s = cs_plasm(p, i)
                 x0, x1 = y[i], y[i + 32]
                 y[i], y[i + 32] = f32(x0 * c - x1 * s), f32(x0 * s + x1 * c)
             return y
+
         ref_rope.emu_head = emu_plasm
     qo, go, kc, vc = ref_rope.emu_qk_rope(qfull, kin, vin, qn, kn, p0, nrows)
     iqo, ikn_new, ip = ref_rope.emu_iprep(iqk, iqn, ikn, prev, p0, nrows)
     if variant == "plasm_rope":
         ref_rope.emu_head = saved
-    if variant == "global_member":     # in-launch members read from global memory: the NaN-filled IK rows
+    if variant == "global_member":  # in-launch members read from global memory: the NaN-filled IK rows
         for j in ip:
             if 4 * j < p0 + nrows and any(4 * j + t >= p0 for t in range(4)):
                 ip[j] = [float("nan")] * 128
@@ -204,9 +209,21 @@ def synth_dump(path, p0, nrows, trig=False, variant=None, seed=3):
         ipb += [struct.unpack("<H", struct.pack("<e", v))[0] for v in ip[j]] if j in ip else [0x7E00] * 128
     with open(path, "wb") as f:
         sec(f, "params", struct.pack("<6I", p0, nrows, 1 if trig else 0, p_lo, jlo, nblk))
-        for name, v in (("qfull", qfull), ("kin", kin), ("vin", vin), ("qn", qn), ("kn", kn),
-                        ("qout", sum(qo, [])), ("gout", sum(go, [])), ("kc", sum(kc, [])), ("vc", sum(vc, [])),
-                        ("iqk", iqk), ("iqn", iqn), ("ikn", ikn), ("iqo", sum(iqo, []))):
+        for name, v in (
+            ("qfull", qfull),
+            ("kin", kin),
+            ("vin", vin),
+            ("qn", qn),
+            ("kn", kn),
+            ("qout", functools.reduce(operator.iadd, qo, [])),
+            ("gout", functools.reduce(operator.iadd, go, [])),
+            ("kc", functools.reduce(operator.iadd, kc, [])),
+            ("vc", functools.reduce(operator.iadd, vc, [])),
+            ("iqk", iqk),
+            ("iqn", iqn),
+            ("ikn", ikn),
+            ("iqo", functools.reduce(operator.iadd, iqo, [])),
+        ):
             sec(f, name, fbytes(v))
         sec(f, "ik", hbytes(ik))
         sec(f, "ip", hbytes(ipb))
@@ -214,7 +231,7 @@ def synth_dump(path, p0, nrows, trig=False, variant=None, seed=3):
 
 def run_check(path, plant=False):
     a = [sys.executable, "-I", os.path.join(HERE, "check_rope.py")] + (["--plant"] if plant else []) + [path]
-    r = subprocess.run(a, capture_output=True, text=True)
+    r = subprocess.run(a, capture_output=True, text=True, check=False)
     return r.returncode, (r.stdout + r.stderr).strip()
 
 

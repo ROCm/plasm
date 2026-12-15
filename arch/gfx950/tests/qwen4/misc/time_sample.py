@@ -6,6 +6,7 @@ with / without the SMP logits store (weights in the scratch pool, not shipped).
     (host) PLASM_PROF=1 KTEST_VRAM=1 arch/gfx950/tests/ktest/ktest_remote.sh <dir>/jobs/tsample
     python3 -I ../../../ktest/ktime.py jobs/tsample/plasm_prof.bin
 """
+
 import sys
 from pathlib import Path
 
@@ -14,8 +15,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg  # noqa: E402
-from sample_test import LOG2E, realistic, okey, F  # noqa: E402
+from ktest import Job, Kernarg
+from sample_test import LOG2E, F, okey, realistic
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 M, NC, N = 248320, 1940, 40
@@ -29,7 +30,8 @@ def main():
     cm = lg.reshape(4, NC, 128).max(axis=2).astype(F)
     cmo = j.buf(np.concatenate([cm.ravel(), np.zeros(2048, F)]))
     ci = j.buf(np.zeros(4 * NC + 2048, np.uint32))
-    st = np.zeros(8, np.uint32); st[0] = 100
+    st = np.zeros(8, np.uint32)
+    st[0] = 100
     so = j.buf(st)
     hist = np.zeros(128, np.uint32)
     o = np.lexsort((np.arange(M), -okey(lg[0]).astype(np.int64)))
@@ -37,8 +39,24 @@ def main():
     ho = j.buf(hist)
     out = j.buf(64)
     ks = j.blob((KB / "k_sample.bin").read_bytes())
-    ka = Kernarg().ptr(out).ptr(lo).ptr(cmo).ptr(so).ptr(ho).u32(M).u32(NC).u32(20).f32(0.95) \
-        .f32(float(LOG2E)).u32(3).u32(7).u32(0).u32(0).u32(0)
+    ka = (
+        Kernarg()
+        .ptr(out)
+        .ptr(lo)
+        .ptr(cmo)
+        .ptr(so)
+        .ptr(ho)
+        .u32(M)
+        .u32(NC)
+        .u32(20)
+        .f32(0.95)
+        .f32(float(LOG2E))
+        .u32(3)
+        .u32(7)
+        .u32(0)
+        .u32(0)
+        .u32(0)
+    )
     for _ in range(N):
         j.launch(ks, ka, grid_x=4 * 64, block_x=64, lds=34816)
     ka_ = j.blob((KB / "k_argmax_partials.bin").read_bytes())

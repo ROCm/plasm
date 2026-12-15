@@ -28,6 +28,7 @@ Binary format (dflash2_fp4_g16.bin):
     0:+0.0, 1:+0.5, 2:+1.0, 3:+1.5, 4:+2.0, 5:+3.0, 6:+4.0, 7:+6.0
     8:-0.0, 9:-0.5, 10:-1.0, 11:-1.5, 12:-2.0, 13:-3.0, 14:-4.0, 15:-6.0
 """
+
 import argparse
 import ctypes
 import json
@@ -188,9 +189,7 @@ def build_cpp_helper():
     )
     lib = ctypes.CDLL(so_path)
     lib.bf16_to_f32_buf.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t]
-    lib.quantize_bf16_to_fp4_k64.argtypes = [
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p
-    ]
+    lib.quantize_bf16_to_fp4_k64.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     lib.quantize_bf16_to_fp4_k64.restype = ctypes.c_double
     return lib
 
@@ -227,6 +226,7 @@ def pack_model(safetensors_path: str, out_path: str):
     stats = []  # (name, n_elems, cos, n_bytes)
 
     with open(safetensors_path, "rb") as f:
+
         def read_raw(info: dict) -> bytes:
             assert info["dtype"] == "BF16", f"Expected BF16, got {info['dtype']}"
             off0, off1 = info["data_offsets"]
@@ -289,19 +289,19 @@ def pack_model(safetensors_path: str, out_path: str):
         buf,
         0,
         b"DFLASH2\x00",
-        1,       # version
-        4,       # quant_type = 4 (FP4_G16 K64-tiled)
-        5,       # n_layers
-        2048,    # hidden_size
-        6144,    # inter_size
-        16,      # n_heads
-        2,       # n_kv_heads
-        128,     # head_dim
-        8,       # block_size
-        2048,    # window_size
-        128,     # conv_groups
-        256,     # sel_rank
-        16,      # sel_topk
+        1,  # version
+        4,  # quant_type = 4 (FP4_G16 K64-tiled)
+        5,  # n_layers
+        2048,  # hidden_size
+        6144,  # inter_size
+        16,  # n_heads
+        2,  # n_kv_heads
+        128,  # head_dim
+        8,  # block_size
+        2048,  # window_size
+        128,  # conv_groups
+        256,  # sel_rank
+        16,  # sel_topk
         248077,  # mask_tok_id
         off_fc,
         off_hidden_norm,
@@ -320,7 +320,7 @@ def pack_model(safetensors_path: str, out_path: str):
     min_cos_entry = min(stats, key=lambda x: x[2])
 
     print(f"Packed FP4(g16) K64-tiled -> {out_path}")
-    print(f"  File size : {total_bytes:,} bytes ({total_bytes / (1024*1024):.2f} MiB) in {dt:.2f}s")
+    print(f"  File size : {total_bytes:,} bytes ({total_bytes / (1024 * 1024):.2f} MiB) in {dt:.2f}s")
     print(f"  Linear    : {tot_elems / 1e6:.2f} M params across {len(stats)} tensors")
     print(f"  Weighted cosine : {w_cos:.6f}  (min: {min_cos_entry[2]:.6f} on {min_cos_entry[0]})")
 
@@ -344,7 +344,7 @@ def pack_model(safetensors_path: str, out_path: str):
         ne = sum(x[0] for x in items)
         nb = sum(x[2] for x in items)
         mc = sum(x[0] * x[1] for x in items) / ne
-        print(f"  {cat:<12} {ne/1e6:10.2f} {nb/(1024*1024):8.2f} {mc:10.6f}")
+        print(f"  {cat:<12} {ne / 1e6:10.2f} {nb / (1024 * 1024):8.2f} {mc:10.6f}")
 
     assert w_cos >= 0.9955, f"Element-weighted cosine {w_cos:.6f} < 0.9955!"
 

@@ -1,10 +1,14 @@
 """dbg_gemm.py <job>: k_pf_gemm_bf16 built with DBG_STOP = 1, 2, 3, 0 (in order), mini shape."""
+
 import sys
 from pathlib import Path
+
 import numpy as np
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
+
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "pf"
 j = Job()
 T, N, K = 16, 128, 64

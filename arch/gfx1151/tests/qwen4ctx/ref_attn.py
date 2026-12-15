@@ -5,14 +5,14 @@ row r (qsa_common.kept_cells: all cells 0..r when nv <= 512, else the 512 select
 Also: the kernel's list-entry -> cell mapping (modes dense / block / tail by groups of 4), its chunk split
 and log2-domain merge emulated in float64 (must equal the direct formula), and an f32 emulation of the
 kernel's arithmetic order used to size the GPU check bound."""
+
 import math
 import operator
 import os
-import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from qsa_common import kept_cells, nv_of, f32  # noqa: E402
+from qsa_common import f32, nv_of
 
 CHUNK = 64
 NCH = 33
@@ -99,10 +99,10 @@ def chunked_head(q, cells, krows, vrows, scale, rescale=True):
     """float64 emulation of the kernel: chunks of 64, groups of 4, online softmax in the log2 domain, merge"""
     parts = []
     for c0 in range(0, len(cells), CHUNK):
-        ch = cells[c0:c0 + CHUNK]
-        m, l, o = -2.0 ** 99, 0.0, [0.0] * 256
+        ch = cells[c0 : c0 + CHUNK]
+        m, l, o = -(2.0**99), 0.0, [0.0] * 256
         for g0 in range(0, len(ch), 4):
-            grp = ch[g0:g0 + 4]
+            grp = ch[g0 : g0 + 4]
             t = [scale * LOG2E * sum(map(operator.mul, q, krows[c])) for c in grp]
             mn = max([m] + t)
             alpha = 2.0 ** (m - mn) if rescale else 1.0
@@ -128,22 +128,30 @@ def f32_head(q, cells, krows, vrows, scale):
     sc = f32(f32(scale) * f32(LOG2E))
     parts = []
     for c0 in range(0, len(cells), CHUNK):
-        ch = cells[c0:c0 + CHUNK]
-        m, l, o = f32(-2.0 ** 99), 0.0, [0.0] * 256
+        ch = cells[c0 : c0 + CHUNK]
+        m, l, o = f32(-(2.0**99)), 0.0, [0.0] * 256
         for g0 in range(0, len(ch), 4):
-            grp = ch[g0:g0 + 4]
+            grp = ch[g0 : g0 + 4]
             t = []
             for c in grp:
                 k = krows[c]
                 lane = []
                 for ln in range(32):
-                    idx = [4 * ln, 4 * ln + 1, 4 * ln + 2, 4 * ln + 3, 128 + 4 * ln, 129 + 4 * ln, 130 + 4 * ln,
-                           131 + 4 * ln]
+                    idx = [
+                        4 * ln,
+                        4 * ln + 1,
+                        4 * ln + 2,
+                        4 * ln + 3,
+                        128 + 4 * ln,
+                        129 + 4 * ln,
+                        130 + 4 * ln,
+                        131 + 4 * ln,
+                    ]
                     a = f32(q[idx[0]] * k[idx[0]])
                     for i in idx[1:]:
-                        a = f32(a + q[i] * k[i])          # fma: one rounding
+                        a = f32(a + q[i] * k[i])  # fma: one rounding
                     lane.append(a)
-                for off in (1, 2, 4, 8, 16):              # butterfly; the f32 sum is order-symmetric
+                for off in (1, 2, 4, 8, 16):  # butterfly; the f32 sum is order-symmetric
                     lane = [f32(lane[i] + lane[i ^ off]) for i in range(32)]
                 t.append(f32(lane[0] * sc))
             mn = max([m] + t)

@@ -3,8 +3,11 @@
 benchmarks on GPU 3 (75) for:
   1. k_gemv_bf16_b8_m3_fast.asm (X_BF16=0/1, SK2=0/1, PAR_ATOM=0/1, plus M2/Q BF16-X bonus)
   2. k_gdn_conv_delta_b8_fast_bf16out.asm (bit-exact vs f32_to_bf16(f32out)!)"""
-import subprocess, sys
+
+import subprocess
+import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -14,7 +17,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -50,31 +53,44 @@ def compile_all(out_dir: Path):
     for tag, ks, rb, half, m2r in [
         ("mf_m3_base", 8, 1, 1, 2),
         ("mf_m2_base", 4, 3, 0, 2),
-        ("mf_q_base",  4, 2, 0, 2),
+        ("mf_q_base", 4, 2, 0, 2),
     ]:
-        b = nasm_build(KDIR / "k_gemv_bf16_b8_mfma.asm", out_dir / f"{tag}.bin",
-                       [f"-DKSPLIT={ks}", f"-DRB={rb}", f"-DHALF_BLK={half}",
-                        f"-DM2_ROWS={m2r}", "-DW_CPOL=2"])
+        b = nasm_build(
+            KDIR / "k_gemv_bf16_b8_mfma.asm",
+            out_dir / f"{tag}.bin",
+            [f"-DKSPLIT={ks}", f"-DRB={rb}", f"-DHALF_BLK={half}", f"-DM2_ROWS={m2r}", "-DW_CPOL=2"],
+        )
         bins[tag] = (b, ks * 64, m3_lds(ks, rb, half, 0))
 
-    b = nasm_build(KDIR / "k_gemv_bf16_b8_v2.asm", out_dir / "v2_m3.bin",
-                   ["-DKSPLIT=8", "-DTILE_M=8", "-DW_CPOL=2", "-DCMAX=0"])
+    b = nasm_build(
+        KDIR / "k_gemv_bf16_b8_v2.asm", out_dir / "v2_m3.bin", ["-DKSPLIT=8", "-DTILE_M=8", "-DW_CPOL=2", "-DCMAX=0"]
+    )
     bins["v2_m3"] = (b, 512, 8 * 8 * 36)
 
     # New k_gemv_bf16_b8_m3_fast.asm variants
     for tag, xbf, sk2, pa, ks, rb, half in [
         ("m3_sk2_bf16_pa1", 1, 1, 1, 4, 1, 0),
         ("m3_sk2_bf16_pa0", 1, 1, 0, 4, 1, 0),
-        ("m3_sk2_f32_pa1",  0, 1, 1, 4, 1, 0),
-        ("m3_sk2_f32_pa0",  0, 1, 0, 4, 1, 0),
-        ("m3_ks8_bf16",     1, 0, 0, 8, 1, 1),
-        ("m2_bf16x",        1, 0, 0, 4, 3, 0),
-        ("q_bf16x",         1, 0, 0, 4, 2, 0),
+        ("m3_sk2_f32_pa1", 0, 1, 1, 4, 1, 0),
+        ("m3_sk2_f32_pa0", 0, 1, 0, 4, 1, 0),
+        ("m3_ks8_bf16", 1, 0, 0, 8, 1, 1),
+        ("m2_bf16x", 1, 0, 0, 4, 3, 0),
+        ("q_bf16x", 1, 0, 0, 4, 2, 0),
     ]:
-        b = nasm_build(KDIR / "k_gemv_bf16_b8_m3_fast.asm", out_dir / f"{tag}.bin",
-                       [f"-DX_BF16={xbf}", f"-DSK2={sk2}", f"-DPAR_ATOM={pa}",
-                        f"-DKSPLIT={ks}", f"-DRB={rb}", f"-DHALF_BLK={half}",
-                        "-DM2_ROWS=2", "-DW_CPOL=2"])
+        b = nasm_build(
+            KDIR / "k_gemv_bf16_b8_m3_fast.asm",
+            out_dir / f"{tag}.bin",
+            [
+                f"-DX_BF16={xbf}",
+                f"-DSK2={sk2}",
+                f"-DPAR_ATOM={pa}",
+                f"-DKSPLIT={ks}",
+                f"-DRB={rb}",
+                f"-DHALF_BLK={half}",
+                "-DM2_ROWS=2",
+                "-DW_CPOL=2",
+            ],
+        )
         bins[tag] = (b, ks * 64, m3_lds(ks, rb, half, sk2))
 
     # GDN original f32out vs new bf16out
@@ -90,17 +106,29 @@ def build_acc(out_dir: Path, bins):
     j = Job()
     cases = [
         # (name, tag, M1, K, n_tok, h1_mode, M2, n_wg, x_bf16, sk2, y_init)
-        ("m3_sk2_bf16_pa1",  "m3_sk2_bf16_pa1", 2048,  4096, 8, "halves", 0,  256, True,  True,  "zero"),
-        ("m3_sk2_bf16_res",  "m3_sk2_bf16_pa1", 2048,  4096, 8, "halves", 0,  256, True,  True,  "rand"),  # fused Y += W@X!
-        ("m3_sk2_bf16_pa0",  "m3_sk2_bf16_pa0", 2048,  4096, 8, "halves", 0,  256, True,  True,  "zero"),
-        ("m3_sk2_f32_pa1",   "m3_sk2_f32_pa1",  2048,  4096, 8, "halves", 0,  256, False, True,  "zero"),
-        ("m3_sk2_f32_pa0",   "m3_sk2_f32_pa0",  2048,  4096, 8, "halves", 0,  256, False, True,  "zero"),
-        ("m3_sk2_bf16_b7p",  "m3_sk2_bf16_pa1", 503,   4096, 7, "halves", 0,  32,  True,  True,  "zero"),  # non-mult-of-4 + persistent + B=7!
-        ("m3_sk2_f32_b7c",   "m3_sk2_f32_pa1",  500,   4096, 7, "contig", 0,  32,  False, True,  "zero"),
-        ("m3_ks8_bf16_hlv",  "m3_ks8_bf16",     2048,  4096, 8, "halves", 0,  256, True,  False, "junk"),
-        ("m2_bf16x_hlv",     "m2_bf16x",        12288, 2048, 8, "halves", 64, 256, True,  False, "junk"),
-        ("m2_bf16x_b7p",     "m2_bf16x",        500,   2048, 7, "contig", 64, 9,   True,  False, "junk"),
-        ("q_bf16x_hlv",      "q_bf16x",         8192,  2048, 8, "halves", 0,  256, True,  False, "junk"),
+        ("m3_sk2_bf16_pa1", "m3_sk2_bf16_pa1", 2048, 4096, 8, "halves", 0, 256, True, True, "zero"),
+        ("m3_sk2_bf16_res", "m3_sk2_bf16_pa1", 2048, 4096, 8, "halves", 0, 256, True, True, "rand"),  # fused Y += W@X!
+        ("m3_sk2_bf16_pa0", "m3_sk2_bf16_pa0", 2048, 4096, 8, "halves", 0, 256, True, True, "zero"),
+        ("m3_sk2_f32_pa1", "m3_sk2_f32_pa1", 2048, 4096, 8, "halves", 0, 256, False, True, "zero"),
+        ("m3_sk2_f32_pa0", "m3_sk2_f32_pa0", 2048, 4096, 8, "halves", 0, 256, False, True, "zero"),
+        (
+            "m3_sk2_bf16_b7p",
+            "m3_sk2_bf16_pa1",
+            503,
+            4096,
+            7,
+            "halves",
+            0,
+            32,
+            True,
+            True,
+            "zero",
+        ),  # non-mult-of-4 + persistent + B=7!
+        ("m3_sk2_f32_b7c", "m3_sk2_f32_pa1", 500, 4096, 7, "contig", 0, 32, False, True, "zero"),
+        ("m3_ks8_bf16_hlv", "m3_ks8_bf16", 2048, 4096, 8, "halves", 0, 256, True, False, "junk"),
+        ("m2_bf16x_hlv", "m2_bf16x", 12288, 2048, 8, "halves", 64, 256, True, False, "junk"),
+        ("m2_bf16x_b7p", "m2_bf16x", 500, 2048, 7, "contig", 64, 9, True, False, "junk"),
+        ("q_bf16x_hlv", "q_bf16x", 8192, 2048, 8, "halves", 0, 256, True, False, "junk"),
     ]
     meta = []
     for name, tag, M1, K, n_tok, h1_mode, M2, n_wg, x_bf16, sk2, y_init in cases:
@@ -117,12 +145,12 @@ def build_acc(out_dir: Path, bins):
                 Xbuf = np.zeros(x_h1 // 2 + 4 * K, np.uint16)
                 for t in range(n_tok):
                     base = (t & 3) * K + (t // 4) * (x_h1 // 2)
-                    Xbuf[base:base + K] = Xbf[t]
+                    Xbuf[base : base + K] = Xbf[t]
             else:
                 Xbuf = np.zeros(x_h1 // 4 + 4 * K, np.float32)
                 for t in range(n_tok):
                     base = (t & 3) * K + (t // 4) * (x_h1 // 4)
-                    Xbuf[base:base + K] = Xf[t]
+                    Xbuf[base : base + K] = Xf[t]
             Y1_len = y1_h1 // 4 + 4 * M1
         else:
             x_h1, y1_h1 = 4 * ldx, 4 * ldy1
@@ -137,7 +165,7 @@ def build_acc(out_dir: Path, bins):
             Y1_add = np.zeros((n_tok, M1), np.float64)
             for t in range(n_tok):
                 base = (t & 3) * M1 + (t // 4) * (y1_h1 // 4)
-                Y1_add[t] = Y1_buf[base:base + M1].astype(np.float64)
+                Y1_add[t] = Y1_buf[base : base + M1].astype(np.float64)
         else:
             Y1_buf = np.full(Y1_len, -99.0, np.float32)
             Y1_add = np.zeros((n_tok, M1), np.float64)
@@ -150,14 +178,50 @@ def build_acc(out_dir: Path, bins):
             Y2_len = (y2_h1 // 4 + 4 * M2) if h1_mode == "halves" else (n_tok * M2)
             bW2, bY2 = j.buf(W2), j.buf(np.full(Y2_len, -99.0, np.float32))
             ref2 = bf16_u16_to_f32(Xbf).astype(np.float64) @ bf16_u16_to_f32(W2).astype(np.float64).T
-            ka = (Kernarg().ptr(bY1).ptr(bW1).ptr(bX).u64(0)
-                  .u32(M1).u32(K).u32(n_tok).u32(ldx).u32(ldy1).u32(x_h1).u32(y1_h1).u32(0).u32(n_wg).u32(M2)
-                  .ptr(bY2).ptr(bW2).u32(ldy2).u32(y2_h1))
+            ka = (
+                Kernarg()
+                .ptr(bY1)
+                .ptr(bW1)
+                .ptr(bX)
+                .u64(0)
+                .u32(M1)
+                .u32(K)
+                .u32(n_tok)
+                .u32(ldx)
+                .u32(ldy1)
+                .u32(x_h1)
+                .u32(y1_h1)
+                .u32(0)
+                .u32(n_wg)
+                .u32(M2)
+                .ptr(bY2)
+                .ptr(bW2)
+                .u32(ldy2)
+                .u32(y2_h1)
+            )
         else:
             ldy2, y2_h1, bY2, ref2 = 0, 0, None, None
-            ka = (Kernarg().ptr(bY1).ptr(bW1).ptr(bX).u64(0)
-                  .u32(M1).u32(K).u32(n_tok).u32(ldx).u32(ldy1).u32(x_h1).u32(y1_h1).u32(0).u32(n_wg).u32(0)
-                  .u64(0).u64(0).u32(0).u32(0))
+            ka = (
+                Kernarg()
+                .ptr(bY1)
+                .ptr(bW1)
+                .ptr(bX)
+                .u64(0)
+                .u32(M1)
+                .u32(K)
+                .u32(n_tok)
+                .u32(ldx)
+                .u32(ldy1)
+                .u32(x_h1)
+                .u32(y1_h1)
+                .u32(0)
+                .u32(n_wg)
+                .u32(0)
+                .u64(0)
+                .u64(0)
+                .u32(0)
+                .u32(0)
+            )
 
         j.launch(kb, ka, grid_x=n_wg * blk, block_x=blk, lds=lds, queued=False)
         ref1 = Y1_add + (bf16_u16_to_f32(Xbf).astype(np.float64) @ bf16_u16_to_f32(W1).astype(np.float64).T)
@@ -250,8 +314,7 @@ times (256 - 64) db 0
     copy_dw(p_ba + H1, b_ba1, 4 * 64)
 
     def gdn_ka(p_out, p_ctr):
-        ka = (Kernarg().ptr(p_out).ptr(p_qkv).ptr(p_z).ptr(p_ba)
-              .ptr(b_Sin).ptr(b_dt).ptr(b_a).ptr(b_nm))
+        ka = Kernarg().ptr(p_out).ptr(p_qkv).ptr(p_z).ptr(p_ba).ptr(b_Sin).ptr(b_dt).ptr(b_a).ptr(b_nm)
         for t in range(4):
             ka = ka.ptr(s_arena + t * sout_stride)
         ka = ka.ptr(b_csin).ptr(b_cw).u64(conv_delta).ptr(p_ctr)
@@ -268,8 +331,9 @@ times (256 - 64) db 0
     copy_dw(b_out_bf16_1, p_out_bf16 + H1, 4 * 2048)
 
     j.write(out_dir / "gdn_acc_job.bin")
-    np.save(out_dir / "gdn_acc_meta.npy",
-            np.array([b_out_f32_0, b_out_f32_1, b_out_bf16_0, b_out_bf16_1], dtype=np.int64))
+    np.save(
+        out_dir / "gdn_acc_meta.npy", np.array([b_out_f32_0, b_out_f32_1, b_out_bf16_0, b_out_bf16_1], dtype=np.int64)
+    )
     print("Built GDN BF16OUT bit-exact accuracy job (with exact 0x2A000000 halves!)")
 
 
@@ -283,7 +347,7 @@ def check_acc(out_dir: Path):
         got = np.zeros((n_tok, M1), np.float32)
         for t in range(n_tok):
             base = (t & 3) * M1 + (t // 4) * (y1_h1 // 4)
-            got[t] = raw[base:base + M1]
+            got[t] = raw[base : base + M1]
         max_abs = float(np.max(np.abs(got - ref1)))
         rel = max_abs / float(np.max(np.abs(ref1)))
         ok = rel < 1e-5
@@ -294,7 +358,7 @@ def check_acc(out_dir: Path):
             got2 = np.zeros((n_tok, M2), np.float32)
             for t in range(n_tok):
                 base = (t & 3) * M2 + (t // 4) * (y2_h1 // 4)
-                got2[t] = raw2[base:base + M2]
+                got2[t] = raw2[base : base + M2]
             rel2 = float(np.max(np.abs(got2 - ref2))) / float(np.max(np.abs(ref2)))
             extra = f" m2_rel={rel2:.2e}"
             ok = ok and (rel2 < 1e-5)
@@ -312,10 +376,13 @@ def check_acc(out_dir: Path):
     ref_b0, ref_b1 = f32_to_bf16_u16(f0), f32_to_bf16_u16(f1)
     mism0 = int(np.sum(b0 != ref_b0))
     mism1 = int(np.sum(b1 != ref_b1))
-    max_diff = float(np.max(np.abs(bf16_u16_to_f32(b0) - bf16_u16_to_f32(ref_b0)))) + \
-               float(np.max(np.abs(bf16_u16_to_f32(b1) - bf16_u16_to_f32(ref_b1))))
+    max_diff = float(np.max(np.abs(bf16_u16_to_f32(b0) - bf16_u16_to_f32(ref_b0)))) + float(
+        np.max(np.abs(bf16_u16_to_f32(b1) - bf16_u16_to_f32(ref_b1)))
+    )
     nz = int(np.sum(b0 != 0)) + int(np.sum(b1 != 0))
-    print(f"  gdn_bf16out        mism_h0={mism0} mism_h1={mism1} max_diff={max_diff:.2e} nonzero={nz}/32768 {'PASS' if (mism0==0 and mism1==0 and nz>30000) else 'FAIL'}")
+    print(
+        f"  gdn_bf16out        mism_h0={mism0} mism_h1={mism1} max_diff={max_diff:.2e} nonzero={nz}/32768 {'PASS' if (mism0 == 0 and mism1 == 0 and nz > 30000) else 'FAIL'}"
+    )
     assert mism0 == 0 and mism1 == 0 and nz > 30000, "GDN BF16OUT mismatch!"
     print("GDN BF16OUT BIT-EXACT PASS!")
 
@@ -326,19 +393,19 @@ def build_time(out_dir: Path, bins):
     specs = [
         # (sname, tag, M1, M2, K, n_wg, x_bf16)
         # M3 (2048 x 4096, 16.8 MB) — exact B8_HALVES 0x2A000000
-        ("m3_0_v2_f32x",     "v2_m3",           2048,  0,  4096, 256, False),
-        ("m3_1_mf_f32x",     "mf_m3_base",      2048,  0,  4096, 256, False),
-        ("m3_2_ks8_bf16x",   "m3_ks8_bf16",     2048,  0,  4096, 256, True),
-        ("m3_3_sk2_f32_pa0", "m3_sk2_f32_pa0",  2048,  0,  4096, 256, False),
-        ("m3_4_sk2_f32_pa1", "m3_sk2_f32_pa1",  2048,  0,  4096, 256, False),
-        ("m3_5_sk2_bf16_pa0","m3_sk2_bf16_pa0", 2048,  0,  4096, 256, True),
-        ("m3_6_sk2_bf16_pa1","m3_sk2_bf16_pa1", 2048,  0,  4096, 256, True),
+        ("m3_0_v2_f32x", "v2_m3", 2048, 0, 4096, 256, False),
+        ("m3_1_mf_f32x", "mf_m3_base", 2048, 0, 4096, 256, False),
+        ("m3_2_ks8_bf16x", "m3_ks8_bf16", 2048, 0, 4096, 256, True),
+        ("m3_3_sk2_f32_pa0", "m3_sk2_f32_pa0", 2048, 0, 4096, 256, False),
+        ("m3_4_sk2_f32_pa1", "m3_sk2_f32_pa1", 2048, 0, 4096, 256, False),
+        ("m3_5_sk2_bf16_pa0", "m3_sk2_bf16_pa0", 2048, 0, 4096, 256, True),
+        ("m3_6_sk2_bf16_pa1", "m3_sk2_bf16_pa1", 2048, 0, 4096, 256, True),
         # Bonus M2 (12288+64 x 2048, 50.6 MB)
-        ("m2_0_mf_f32x",     "mf_m2_base",      12288, 64, 2048, 256, False),
-        ("m2_1_mf_bf16x",    "m2_bf16x",        12288, 64, 2048, 256, True),
+        ("m2_0_mf_f32x", "mf_m2_base", 12288, 64, 2048, 256, False),
+        ("m2_1_mf_bf16x", "m2_bf16x", 12288, 64, 2048, 256, True),
         # Bonus Q (8192 x 2048, 33.6 MB)
-        ("q_0_mf_f32x",      "mf_q_base",       8192,  0,  2048, 256, False),
-        ("q_1_mf_bf16x",     "q_bf16x",         8192,  0,  2048, 256, True),
+        ("q_0_mf_f32x", "mf_q_base", 8192, 0, 2048, 256, False),
+        ("q_1_mf_bf16x", "q_bf16x", 8192, 0, 2048, 256, True),
     ]
     for sname, tag, M1, M2, K, n_wg, x_bf16 in specs:
         bpath, blk, lds = bins[tag]
@@ -356,8 +423,23 @@ def build_time(out_dir: Path, bins):
         for r in range(40):
             w1 = Wpool + (r % nslots) * wsz
             w2 = w1 + M1 * K * 2
-            ka = (Kernarg().ptr(Y1).ptr(w1).ptr(X).u64(0)
-                  .u32(M1).u32(K).u32(8).u32(ldx).u32(ldy1).u32(H1_REAL).u32(H1_REAL).u32(0).u32(n_wg).u32(M2))
+            ka = (
+                Kernarg()
+                .ptr(Y1)
+                .ptr(w1)
+                .ptr(X)
+                .u64(0)
+                .u32(M1)
+                .u32(K)
+                .u32(8)
+                .u32(ldx)
+                .u32(ldy1)
+                .u32(H1_REAL)
+                .u32(H1_REAL)
+                .u32(0)
+                .u32(n_wg)
+                .u32(M2)
+            )
             ka = ka.ptr(Y2).ptr(w2).u32(M2 * 4).u32(H1_REAL) if M2 > 0 else ka.u64(0).u64(0).u32(0).u32(0)
             j.launch(kb, ka, grid_x=n_wg * blk, block_x=blk, lds=lds, queued=True, mark=(r == 10))
         j.write(out_dir / f"time_{sname}.bin")

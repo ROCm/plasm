@@ -8,10 +8,10 @@ llama.cpp v1.1.1 (1579b025) semantics, HIP backend (the one llama-server runs on
             (argsort.cu k_argsort_f32_i32, DESC) and the first k entries; ncols > 1024 -> top_k_radix_*.
   live    : build_qsa_sel keeps a picked pool when its score is finite (clamp(score + 1, 0, 1)).
 """
-import math
+
 import struct
 
-from qsa_common import IDX_SCALE, f32, nv_of
+from qsa_common import IDX_SCALE, nv_of
 
 NEG_INF = float("-inf")
 TOPB = 512
@@ -28,7 +28,7 @@ def score_ref(q, keys, pos0, nrows, nv_max):
     """float64 scores. q[b][h] = 128 floats (f32 values), keys[c] = 128 floats (f16 values).
     Returns (scores[b][c], bound[b][c]): bound is the worst-case f32 error of the kernel's arithmetic
     (sequential fma over 128 dims: |err| <= 129 u sum|q k| per head, then 4 fmas with w, u = 2^-24)."""
-    u = 2.0 ** -24
+    u = 2.0**-24
     sc, bd = [], []
     for b in range(nrows):
         nvb = nv_of(pos0 + b)
@@ -69,7 +69,7 @@ def bitonic_llama(x, ncols):
     while k <= pad:
         j = k // 2
         while j > 0:
-            for col in range(pad):          # bitonic_step, owner = lower index
+            for col in range(pad):  # bitonic_step, owner = lower index
                 ixj = col ^ j
                 if ixj <= col:
                     continue
@@ -122,6 +122,6 @@ def select_ref(srow, r, ncols):
         dst = bitonic_llama(x, ncols)
         ids = sorted(i for i in dst[:ntop] if x[i] != NEG_INF)
         return len(ids), nv, 1, 0, ids
-    thr, rank, ids = radix_llama(x, ntop)
+    thr, _rank, ids = radix_llama(x, ntop)
     ids = [i for i in ids if x[i] != NEG_INF]
     return len(ids), nv, 2, thr, ids

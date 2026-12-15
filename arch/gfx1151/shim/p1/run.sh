@@ -5,7 +5,7 @@
 # Start it detached so a dropped ssh session cannot kill it: setsid -f ./run.sh; then read build/p1_run_*.log
 set -u
 klog() { dmesg 2>/dev/null || sudo -n dmesg 2>/dev/null || true; }
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit
 LOG=build/p1_run_$(date -u +%Y%m%dT%H%M%S.%NZ)_$$.log
 {
   echo "start $(date -u +%FT%TZ) kernel $(uname -r) host $(hostname)"

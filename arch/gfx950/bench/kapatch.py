@@ -11,6 +11,7 @@ check: each k_karead kernarg starts as 0xDEAD0000 | i.
     KTEST_VRAM=1 ../ktest/ktest_remote.sh jobs/ka
     python3 kapatch.py check jobs/ka
 """
+
 import pickle
 import struct
 import sys
@@ -20,7 +21,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 PAIRS, NWG = 256, 256
 
@@ -34,17 +35,16 @@ def build(d):
         out = j.buf(NWG * 4)
         j.launch(kp, Kernarg().ptr(0).u32(i + 1), grid_x=64, block_x=64, queued=True)
         kp_ka = j.launches[-1][1]
-        j.launch(kr, Kernarg().ptr(out).u32(0xDEAD0000 | i), grid_x=NWG * 64, block_x=64,
-                 queued=True)
+        j.launch(kr, Kernarg().ptr(out).u32(0xDEAD0000 | i), grid_x=NWG * 64, block_x=64, queued=True)
         kr_ka = j.launches[-1][1]
-        j.img[kp_ka:kp_ka + 8] = struct.pack("<Q", kr_ka + 8)   # arena offset, relocated
+        j.img[kp_ka : kp_ka + 8] = struct.pack("<Q", kr_ka + 8)  # arena offset, relocated
         outs.append(out)
     j.write(f"{d}/job.bin")
-    pickle.dump(outs, open(f"{d}/cases.pkl", "wb"))
+    Path(f"{d}/cases.pkl").write_bytes(pickle.dumps(outs))
 
 
 def check(d):
-    outs = pickle.load(open(f"{d}/cases.pkl", "rb"))
+    outs = pickle.loads(Path(f"{d}/cases.pkl").read_bytes())
     out = Job.read(f"{d}/out.bin")
     bad = 0
     for i, o in enumerate(outs):

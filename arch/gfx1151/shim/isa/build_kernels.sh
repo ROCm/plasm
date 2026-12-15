@@ -66,7 +66,7 @@ build_one() {
   local step=nasm
   {
     (cd "$edir" && "$NASM" -Wall -Werror -I "$sub" -I "$PORT/toolchain/isa/" -f bin "$sub/$k.asm" -o "$w/k.gfx12.bin") &&
-    step=split && "$PY" -I "$TOOL" split "$w/k.gfx12.bin" "$w/k.code" "$w/k.desc.json" &&
+    step="split" && "$PY" -I "$TOOL" split "$w/k.gfx12.bin" "$w/k.code" "$w/k.desc.json" &&
     step=lift && printf '.text\n.p2align 8\nplasm_kernel:\n.incbin "%s"\n' "$w/k.code" > "$w/k.wrap.s" &&
     "$MC" "${MCFLAGS12[@]}" -filetype=obj "$w/k.wrap.s" -o "$w/k.wrap.o" &&
     "$OBJDUMP" -d --mcpu=gfx1201 --mattr=+wavefrontsize32 "$w/k.wrap.o" > "$w/k.gfx12.dis" &&

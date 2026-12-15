@@ -19,12 +19,12 @@ Usage:
   python3 -I test/ktest_ffn_fp8_b8.py build_time <reps>
   python3 -I test/ktest_ffn_fp8_b8.py report_time
 """
+
 import json
 import struct
 import sys
 from pathlib import Path
 
-import ml_dtypes
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -32,9 +32,9 @@ Q4 = HERE.parents[1] / "engines" / "qwen4"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
 sys.path.insert(0, str(HERE / "moe"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg  # noqa: E402
-from fp8_test import F8, bf16_rne, quant, gen_w, bdot, silu, acts  # noqa: E402
-from ktest_moe_fp8_b8 import dedup_b4, dedup_b8  # noqa: E402
+from fp8_test import F8, acts, bf16_rne, gen_w, quant, silu
+from ktest import Job, Kernarg
+from ktest_moe_fp8_b8 import dedup_b4, dedup_b8
 
 OUT_DIR = HERE / "moe_b8_out"
 JOB_CHK = OUT_DIR / "job_ffn_chk"
@@ -101,11 +101,11 @@ def build_check():
     #   (pool, fused_mode, use_halves) -> U<=32 K-split AND U>32 1-wave, contig AND halves, sep AND fused!
     specs = [
         (24, False, False),  # U <= 32 (K-split!), separate outputs, contiguous
-        (36, False, True),   # U > 32 (1-wave!),  separate outputs, B8_HALVES
-        (46, True,  False),  # U > 32 (1-wave!),  fused residual,   contiguous
-        (28, True,  True),   # U <= 32 (K-split!), fused residual,  B8_HALVES
-        (60, False, True),   # high U (~48-55),   separate outputs, B8_HALVES
-        (64, True,  False),  # high U (~50-60),   fused residual,   contiguous
+        (36, False, True),  # U > 32 (1-wave!),  separate outputs, B8_HALVES
+        (46, True, False),  # U > 32 (1-wave!),  fused residual,   contiguous
+        (28, True, True),  # U <= 32 (K-split!), fused residual,  B8_HALVES
+        (60, False, True),  # high U (~48-55),   separate outputs, B8_HALVES
+        (64, True, False),  # high U (~50-60),   fused residual,   contiguous
     ]
 
     cases = []
@@ -125,8 +125,8 @@ def build_check():
         else:
             H1 = 0x20000
             xb = np.zeros(H1 + 4 * 8192, np.uint8)
-            xb[:4 * 8192] = x[:4].view(np.uint8).reshape(-1)
-            xb[H1:H1 + 4 * 8192] = x[4:].view(np.uint8).reshape(-1)
+            xb[: 4 * 8192] = x[:4].view(np.uint8).reshape(-1)
+            xb[H1 : H1 + 4 * 8192] = x[4:].view(np.uint8).reshape(-1)
             x_off = j.buf(xb)
             out_moe_off = j.buf(H1 + 4 * 8192)
             out_sh_off = 0 if fused else j.buf(H1 + 4 * 8192)
@@ -135,18 +135,32 @@ def build_check():
 
         scratch = j.buf(SCRATCH_SZ)
 
-        ka = (Kernarg()
-              .ptr(out_moe_off)
-              .u64(0) if fused else Kernarg().ptr(out_moe_off).ptr(out_sh_off))
+        ka = Kernarg().ptr(out_moe_off).u64(0) if fused else Kernarg().ptr(out_moe_off).ptr(out_sh_off)
         if fused:
             ka.u64(0)  # out_shgate = 0
         else:
             ka.ptr(out_sg_off)
-        (ka.ptr(x_off).ptr(w_rtr_o).ptr(w_shg_o).ptr(w_shu_o).ptr(w_shd_o).ptr(w_shgate_o)
-         .ptr(wgo).ptr(wgo + MB).ptr(wdo)
-         .ptr(sgo).ptr(sgo + 256).ptr(sdo)
-         .ptr(scratch).ptr(bar_ctr)
-         .u32(xh1).u32(yh1).u32(sgh1).u32(0).u64(0))
+        (
+            ka.ptr(x_off)
+            .ptr(w_rtr_o)
+            .ptr(w_shg_o)
+            .ptr(w_shu_o)
+            .ptr(w_shd_o)
+            .ptr(w_shgate_o)
+            .ptr(wgo)
+            .ptr(wgo + MB)
+            .ptr(wdo)
+            .ptr(sgo)
+            .ptr(sgo + 256)
+            .ptr(sdo)
+            .ptr(scratch)
+            .ptr(bar_ctr)
+            .u32(xh1)
+            .u32(yh1)
+            .u32(sgh1)
+            .u32(0)
+            .u64(0)
+        )
         j.launch(kffn, ka, grid_x=256 * 512, block_x=512, lds=LDS_FFN)
 
         # Float64 Reference for entire FFN!
@@ -163,7 +177,7 @@ def build_check():
         shu_ref = xb64 @ bf16_u16_to_f64(w_shu).T
         sh_act = bf16_rne((silu(shg_ref) * shu_ref).astype(np.float32)).astype(np.float64)
         shexp_ref = sh_act @ bf16_u16_to_f64(w_shd).T
-        shgate_ref = (x.astype(np.float64) @ w_shgate.astype(np.float64))
+        shgate_ref = x.astype(np.float64) @ w_shgate.astype(np.float64)
 
         # Also run 2x B=4 k_moe_gudn_fp8 baseline on exact same (x, ids_ref, tw_ref)
         # so we can verify MoE matches baseline to ~1e-7 even with outlier flips!
@@ -179,25 +193,61 @@ def build_check():
         tw_o = j.buf(tw_ref)
         out_b4 = j.buf(8 * 8192)
         h_b4 = j.buf(8 * 8 * FF * 2)
-        ka4_0 = (Kernarg().ptr(out_b4).ptr(wgo).ptr(wgo + MB).ptr(wdo)
-                 .ptr(j.buf(xq4_0)).ptr(h_b4).ptr(tw_o)
-                 .ptr(j.buf(a0)).ptr(j.buf(m0)).ptr(j.buf(s0))
-                 .ptr(sgo).ptr(sgo + 256).ptr(sdo).ptr(bar_ctr_b4))
+        ka4_0 = (
+            Kernarg()
+            .ptr(out_b4)
+            .ptr(wgo)
+            .ptr(wgo + MB)
+            .ptr(wdo)
+            .ptr(j.buf(xq4_0))
+            .ptr(h_b4)
+            .ptr(tw_o)
+            .ptr(j.buf(a0))
+            .ptr(j.buf(m0))
+            .ptr(j.buf(s0))
+            .ptr(sgo)
+            .ptr(sgo + 256)
+            .ptr(sdo)
+            .ptr(bar_ctr_b4)
+        )
         j.launch(kgd4, ka4_0, grid_x=256 * 512, block_x=512, lds=25216)
-        ka4_1 = (Kernarg().ptr(out_b4 + 32768).ptr(wgo).ptr(wgo + MB).ptr(wdo)
-                 .ptr(j.buf(xq4_1)).ptr(h_b4 + 32768).ptr(tw_o + 128)
-                 .ptr(j.buf(a1)).ptr(j.buf(m1)).ptr(j.buf(s1))
-                 .ptr(sgo).ptr(sgo + 256).ptr(sdo).ptr(bar_ctr_b4))
+        ka4_1 = (
+            Kernarg()
+            .ptr(out_b4 + 32768)
+            .ptr(wgo)
+            .ptr(wgo + MB)
+            .ptr(wdo)
+            .ptr(j.buf(xq4_1))
+            .ptr(h_b4 + 32768)
+            .ptr(tw_o + 128)
+            .ptr(j.buf(a1))
+            .ptr(j.buf(m1))
+            .ptr(j.buf(s1))
+            .ptr(sgo)
+            .ptr(sgo + 256)
+            .ptr(sdo)
+            .ptr(bar_ctr_b4)
+        )
         j.launch(kgd4, ka4_1, grid_x=256 * 512, block_x=512, lds=25216)
 
         tag = ("fus" if fused else "sep") + "_" + ("h" if use_halves else "c")
-        cases.append(dict(
-            name=f"ffn_{tag}_U{nu_r}",
-            fused=int(fused), yh1=yh1, sgh1=sgh1,
-            out_moe_off=out_moe_off, out_sh_off=out_sh_off, out_sg_off=out_sg_off,
-            out_b4_off=out_b4, scratch_off=scratch, nu_r=nu_r,
-            ids_ref=ids_ref, shexp_ref=shexp_ref, shgate_ref=shgate_ref,
-        ))
+        cases.append(
+            {
+                "name": f"ffn_{tag}_U{nu_r}",
+                "fused": int(fused),
+                "yh1": yh1,
+                "sgh1": sgh1,
+                "out_moe_off": out_moe_off,
+                "out_sh_off": out_sh_off,
+                "out_sg_off": out_sg_off,
+                "out_b4_off": out_b4,
+                "scratch_off": scratch,
+                "nu_r": nu_r,
+                "ids_ref": ids_ref,
+                "shexp_ref": shexp_ref,
+                "shgate_ref": shgate_ref,
+            }
+        )
 
     JOB_CHK.mkdir(parents=True, exist_ok=True)
     j.write(JOB_CHK / "job.bin")
@@ -231,7 +281,7 @@ def check():
         got_u = int(Job.view(out, scr + 0x18900, np.uint32, 1)[0])
         got_ids = Job.view(out, scr + 0x18400, np.uint32, 64).reshape(8, 8)
         ids_ok = bool((got_ids == meta[p + "ids_ref"]).all())
-        u_ok = (got_u == int(meta[p + "nu_r"]))
+        u_ok = got_u == int(meta[p + "nu_r"])
 
         if not fused:
             sh_base = int(meta[p + "out_sh_off"])
@@ -245,16 +295,22 @@ def check():
 
             moe_err = float(np.abs(got_moe.astype(np.float64) - b4_moe).max()) / float(np.abs(b4_moe).max())
             sh_err = float(np.abs(got_sh.astype(np.float64) - shexp_ref).max()) / float(np.abs(shexp_ref).max())
-            sg_err = float(np.abs(got_sg.astype(np.float64) - shgate_ref).max()) / max(1e-6, float(np.abs(shgate_ref).max()))
+            sg_err = float(np.abs(got_sg.astype(np.float64) - shgate_ref).max()) / max(
+                1e-6, float(np.abs(shgate_ref).max())
+            )
             good = np.isfinite(got_moe).all() and ids_ok and u_ok and moe_err < 5e-5 and sh_err < 2e-4 and sg_err < 1e-5
             ok &= good
-            print(f"{nm:18s} ids={ids_ok} U={got_u:2d}/{int(meta[p+'nu_r']):2d}  moe_vs_b4={moe_err:.2e}  shexp={sh_err:.2e}  shgate={sg_err:.2e}  {'PASS' if good else 'FAIL'}")
+            print(
+                f"{nm:18s} ids={ids_ok} U={got_u:2d}/{int(meta[p + 'nu_r']):2d}  moe_vs_b4={moe_err:.2e}  shexp={sh_err:.2e}  shgate={sg_err:.2e}  {'PASS' if good else 'FAIL'}"
+            )
         else:
             ref_comb = b4_moe + sigmoid(shgate_ref)[:, None] * shexp_ref
             comb_err = float(np.abs(got_moe.astype(np.float64) - ref_comb).max()) / float(np.abs(ref_comb).max())
             good = np.isfinite(got_moe).all() and ids_ok and u_ok and comb_err < 2e-4
             ok &= good
-            print(f"{nm:18s} ids={ids_ok} U={got_u:2d}/{int(meta[p+'nu_r']):2d}  fused_comb_err={comb_err:.2e}  {'PASS' if good else 'FAIL'}")
+            print(
+                f"{nm:18s} ids={ids_ok} U={got_u:2d}/{int(meta[p + 'nu_r']):2d}  fused_comb_err={comb_err:.2e}  {'PASS' if good else 'FAIL'}"
+            )
 
     print("ALL PASS" if ok else "SOME FAIL")
     if not ok:
@@ -321,8 +377,9 @@ def build_time(reps):
             a0, m0, s0, nu0 = dedup_b4(ids[:4])
             a1, m1, s1, nu1 = dedup_b4(ids[4:])
             _, _, _, nu8 = dedup_b8(ids)
-            rtr_mats[p].append((j.buf(wr), j.buf(a0), j.buf(m0), j.buf(s0), nu0,
-                                j.buf(a1), j.buf(m1), j.buf(s1), nu1, nu8))
+            rtr_mats[p].append(
+                (j.buf(wr), j.buf(a0), j.buf(m0), j.buf(s0), nu0, j.buf(a1), j.buf(m1), j.buf(s1), nu1, nu8)
+            )
 
     log = []
     l_idx = 0
@@ -342,72 +399,229 @@ def build_time(reps):
 
             # --- 1. 9-dispatch baseline (Pool 0) ---
             for h_i, (xo, yo) in enumerate([(x_o, b_shg0), (x_o + 32768, b_shg1)]):
-                ka = (Kernarg().ptr(yo).ptr(w_shg_o).ptr(xo)
-                      .u32(FF).u32(EMBD).u32(2048).u32(8192).u32(2).u32(1)
-                      .ptr(w_shu_o).u64(0).u64(0).u32(0).u32(0).u64(0).u32(0).u32(11))
+                ka = (
+                    Kernarg()
+                    .ptr(yo)
+                    .ptr(w_shg_o)
+                    .ptr(xo)
+                    .u32(FF)
+                    .u32(EMBD)
+                    .u32(2048)
+                    .u32(8192)
+                    .u32(2)
+                    .u32(1)
+                    .ptr(w_shu_o)
+                    .u64(0)
+                    .u64(0)
+                    .u32(0)
+                    .u32(0)
+                    .u64(0)
+                    .u32(0)
+                    .u32(11)
+                )
                 j.launch(k_bfx_cc2, ka, grid_x=(FF // 8) * 256, block_x=256, lds=32768, queued=True, nobar=(h_i == 1))
                 log.append((f"base_shgu_p{p}", nu0 + nu1, 4 * 1024 * 1024))
 
-            ka_rtr = (Kernarg().ptr(b_rtr).ptr(wr_o).ptr(x_o).u64(0)
-                      .u32(256).u32(EMBD).u32(8).u32(8192).u32(1024)
-                      .u32(32768).u32(4096).u32(0).u32(8).u32(0))
+            ka_rtr = (
+                Kernarg()
+                .ptr(b_rtr)
+                .ptr(wr_o)
+                .ptr(x_o)
+                .u64(0)
+                .u32(256)
+                .u32(EMBD)
+                .u32(8)
+                .u32(8192)
+                .u32(1024)
+                .u32(32768)
+                .u32(4096)
+                .u32(0)
+                .u32(8)
+                .u32(0)
+            )
             j.launch(k_rtr_b8, ka_rtr, grid_x=8 * 256, block_x=256, lds=6144, queued=True, nobar=True)
             log.append((f"base_rtrbf_p{p}", nu0 + nu1, 1 * 1024 * 1024))
 
-            for h_i, (lo, xo, xqo, sgo_y, tko, two) in enumerate([
-                (b_rtr, x_o, b_xq0, out_sg, b_tk_ids, b_tk_w),
-                (b_rtr + 4096, x_o + 32768, b_xq1, out_sg + 64, b_tk_ids + 128, b_tk_w + 128),
-            ]):
-                ka_rd = (Kernarg().ptr(tko).ptr(two).ptr(lo)
-                         .ptr(j.buf(48 * 4)).ptr(j.buf(48 * 4)).ptr(j.buf(48 * 4))
-                         .u32(4).u32(0).ptr(sgo_y).ptr(w_shgate).ptr(xo)
-                         .u32(16).u32(8192).ptr(xqo))
+            for h_i, (lo, xo, xqo, sgo_y, tko, two) in enumerate(
+                [
+                    (b_rtr, x_o, b_xq0, out_sg, b_tk_ids, b_tk_w),
+                    (b_rtr + 4096, x_o + 32768, b_xq1, out_sg + 64, b_tk_ids + 128, b_tk_w + 128),
+                ]
+            ):
+                ka_rd = (
+                    Kernarg()
+                    .ptr(tko)
+                    .ptr(two)
+                    .ptr(lo)
+                    .ptr(j.buf(48 * 4))
+                    .ptr(j.buf(48 * 4))
+                    .ptr(j.buf(48 * 4))
+                    .u32(4)
+                    .u32(0)
+                    .ptr(sgo_y)
+                    .ptr(w_shgate)
+                    .ptr(xo)
+                    .u32(16)
+                    .u32(8192)
+                    .ptr(xqo)
+                )
                 j.launch(k_rd4, ka_rd, grid_x=2 * 256, block_x=256, lds=1280, queued=True, nobar=(h_i == 1))
                 log.append((f"base_rd4_p{p}", nu0 + nu1, 0))
 
             for h_i, (xo, yo) in enumerate([(b_shg0, out_sh), (b_shg1, out_sh + 32768)]):
-                ka_sd = (Kernarg().ptr(yo).ptr(w_shd_o).ptr(xo)
-                         .u32(EMBD).u32(FF).u32(8192).u32(2048).u32(0).u32(1)
-                         .u64(0).u64(0).u64(0).u32(0).u32(0).u64(0).u32(0).u32(9))
+                ka_sd = (
+                    Kernarg()
+                    .ptr(yo)
+                    .ptr(w_shd_o)
+                    .ptr(xo)
+                    .u32(EMBD)
+                    .u32(FF)
+                    .u32(8192)
+                    .u32(2048)
+                    .u32(0)
+                    .u32(1)
+                    .u64(0)
+                    .u64(0)
+                    .u64(0)
+                    .u32(0)
+                    .u32(0)
+                    .u64(0)
+                    .u32(0)
+                    .u32(9)
+                )
                 j.launch(k_bfx_ks, ka_sd, grid_x=(EMBD // 16) * 256, block_x=256, lds=32768, queued=True, nobar=True)
                 log.append((f"base_shdn_p{p}", nu0 + nu1, 2 * 1024 * 1024))
 
-            ka4_0 = (Kernarg().ptr(out_moe).ptr(wg0).ptr(wu0).ptr(wd0)
-                     .ptr(b_xq0).ptr(b_h0).ptr(b_tk_w)
-                     .ptr(a0o).ptr(m0o).ptr(s0o).ptr(sg).ptr(su).ptr(sd).ptr(bar_ctr))
+            ka4_0 = (
+                Kernarg()
+                .ptr(out_moe)
+                .ptr(wg0)
+                .ptr(wu0)
+                .ptr(wd0)
+                .ptr(b_xq0)
+                .ptr(b_h0)
+                .ptr(b_tk_w)
+                .ptr(a0o)
+                .ptr(m0o)
+                .ptr(s0o)
+                .ptr(sg)
+                .ptr(su)
+                .ptr(sd)
+                .ptr(bar_ctr)
+            )
             j.launch(k_gd4, ka4_0, grid_x=256 * 512, block_x=512, lds=25216, queued=True)
             log.append((f"base_moe0_p{p}", nu0, 3 * nu0 * MB))
 
-            ka4_1 = (Kernarg().ptr(out_moe + 32768).ptr(wg0).ptr(wu0).ptr(wd0)
-                     .ptr(b_xq1).ptr(b_h1).ptr(b_tk_w + 128)
-                     .ptr(a1o).ptr(m1o).ptr(s1o).ptr(sg).ptr(su).ptr(sd).ptr(bar_ctr))
+            ka4_1 = (
+                Kernarg()
+                .ptr(out_moe + 32768)
+                .ptr(wg0)
+                .ptr(wu0)
+                .ptr(wd0)
+                .ptr(b_xq1)
+                .ptr(b_h1)
+                .ptr(b_tk_w + 128)
+                .ptr(a1o)
+                .ptr(m1o)
+                .ptr(s1o)
+                .ptr(sg)
+                .ptr(su)
+                .ptr(sd)
+                .ptr(bar_ctr)
+            )
             j.launch(k_gd4, ka4_1, grid_x=256 * 512, block_x=512, lds=25216, queued=True)
             log.append((f"base_moe1_p{p}", nu1, 3 * nu1 * MB))
 
             # --- 2. Mega-Fused FFN separate (CPOL_NT, Pool 1) ---
-            d_base1 = dense_pool + (l_idx % NL) * DENSE_L; l_idx += 1
-            ka_sep = (Kernarg().ptr(out_moe).ptr(out_sh).ptr(out_sg).ptr(x_o)
-                      .ptr(wr_o).ptr(d_base1 + 1*1024*1024).ptr(d_base1 + 3*1024*1024).ptr(d_base1 + 5*1024*1024)
-                      .ptr(w_shgate).ptr(wg1).ptr(wu1).ptr(wd1).ptr(sg).ptr(su).ptr(sd)
-                      .ptr(scratch).ptr(bar_ctr).u32(32768).u32(32768).u32(64).u32(0).u64(0))
+            d_base1 = dense_pool + (l_idx % NL) * DENSE_L
+            l_idx += 1
+            ka_sep = (
+                Kernarg()
+                .ptr(out_moe)
+                .ptr(out_sh)
+                .ptr(out_sg)
+                .ptr(x_o)
+                .ptr(wr_o)
+                .ptr(d_base1 + 1 * 1024 * 1024)
+                .ptr(d_base1 + 3 * 1024 * 1024)
+                .ptr(d_base1 + 5 * 1024 * 1024)
+                .ptr(w_shgate)
+                .ptr(wg1)
+                .ptr(wu1)
+                .ptr(wd1)
+                .ptr(sg)
+                .ptr(su)
+                .ptr(sd)
+                .ptr(scratch)
+                .ptr(bar_ctr)
+                .u32(32768)
+                .u32(32768)
+                .u32(64)
+                .u32(0)
+                .u64(0)
+            )
             j.launch(kffn_nt, ka_sep, grid_x=256 * 512, block_x=512, lds=LDS_FFN, queued=True)
             log.append((f"ffn_sep_nt_p{p}", nu8, (3 * nu8 + 7) * 1024 * 1024))
 
             # --- 3. Mega-Fused FFN fused (CPOL_NT, Pool 2) ---
-            d_base2 = dense_pool + (l_idx % NL) * DENSE_L; l_idx += 1
-            ka_fus = (Kernarg().ptr(out_moe).u64(0).u64(0).ptr(x_o)
-                      .ptr(wr_o).ptr(d_base2 + 1*1024*1024).ptr(d_base2 + 3*1024*1024).ptr(d_base2 + 5*1024*1024)
-                      .ptr(w_shgate).ptr(wg2).ptr(wu2).ptr(wd2).ptr(sg).ptr(su).ptr(sd)
-                      .ptr(scratch).ptr(bar_ctr).u32(32768).u32(32768).u32(64).u32(0).u64(0))
+            d_base2 = dense_pool + (l_idx % NL) * DENSE_L
+            l_idx += 1
+            ka_fus = (
+                Kernarg()
+                .ptr(out_moe)
+                .u64(0)
+                .u64(0)
+                .ptr(x_o)
+                .ptr(wr_o)
+                .ptr(d_base2 + 1 * 1024 * 1024)
+                .ptr(d_base2 + 3 * 1024 * 1024)
+                .ptr(d_base2 + 5 * 1024 * 1024)
+                .ptr(w_shgate)
+                .ptr(wg2)
+                .ptr(wu2)
+                .ptr(wd2)
+                .ptr(sg)
+                .ptr(su)
+                .ptr(sd)
+                .ptr(scratch)
+                .ptr(bar_ctr)
+                .u32(32768)
+                .u32(32768)
+                .u32(64)
+                .u32(0)
+                .u64(0)
+            )
             j.launch(kffn_nt, ka_fus, grid_x=256 * 512, block_x=512, lds=LDS_FFN, queued=True)
             log.append((f"ffn_fus_nt_p{p}", nu8, (3 * nu8 + 7) * 1024 * 1024))
 
             # --- 4. Mega-Fused FFN fused (W_CPOL=0, Pool 3) ---
-            d_base3 = dense_pool + (l_idx % NL) * DENSE_L; l_idx += 1
-            ka_c0 = (Kernarg().ptr(out_moe).u64(0).u64(0).ptr(x_o)
-                     .ptr(wr_o).ptr(d_base3 + 1*1024*1024).ptr(d_base3 + 3*1024*1024).ptr(d_base3 + 5*1024*1024)
-                     .ptr(w_shgate).ptr(wg3).ptr(wu3).ptr(wd3).ptr(sg).ptr(su).ptr(sd)
-                     .ptr(scratch).ptr(bar_ctr).u32(32768).u32(32768).u32(64).u32(0).u64(0))
+            d_base3 = dense_pool + (l_idx % NL) * DENSE_L
+            l_idx += 1
+            ka_c0 = (
+                Kernarg()
+                .ptr(out_moe)
+                .u64(0)
+                .u64(0)
+                .ptr(x_o)
+                .ptr(wr_o)
+                .ptr(d_base3 + 1 * 1024 * 1024)
+                .ptr(d_base3 + 3 * 1024 * 1024)
+                .ptr(d_base3 + 5 * 1024 * 1024)
+                .ptr(w_shgate)
+                .ptr(wg3)
+                .ptr(wu3)
+                .ptr(wd3)
+                .ptr(sg)
+                .ptr(su)
+                .ptr(sd)
+                .ptr(scratch)
+                .ptr(bar_ctr)
+                .u32(32768)
+                .u32(32768)
+                .u32(64)
+                .u32(0)
+                .u64(0)
+            )
             j.launch(kffn_c0, ka_c0, grid_x=256 * 512, block_x=512, lds=LDS_FFN, queued=True)
             log.append((f"ffn_fus_c0_p{p}", nu8, (3 * nu8 + 7) * 1024 * 1024))
 
@@ -444,7 +658,9 @@ def report_time():
         per_pool[p]["u4"].append(log[i0 + 7][1] + log[i0 + 8][1])
         per_pool[p]["u8"].append(log[i0 + 9][1])
 
-    print(f"{'pool':>5s} {'U4+U4':>6s} {'U_B8':>5s} {'MiB':>5s} | {'9-disp':>8s} {'sep_nt':>8s} {'fus_nt':>8s} {'fus_c0':>8s} | {'BW_best':>7s} {'save/L':>8s} {'40L base':>9s} {'40L best':>9s} {'40L save':>9s}")
+    print(
+        f"{'pool':>5s} {'U4+U4':>6s} {'U_B8':>5s} {'MiB':>5s} | {'9-disp':>8s} {'sep_nt':>8s} {'fus_nt':>8s} {'fus_c0':>8s} | {'BW_best':>7s} {'save/L':>8s} {'40L base':>9s} {'40L best':>9s} {'40L save':>9s}"
+    )
     for p in pools:
         d = per_pool[p]
         u4 = np.mean(d["u4"])
@@ -457,7 +673,9 @@ def report_time():
         best = min(s_nt, f_nt, f_c0)
         bw = (mib * 1024 * 1024 / 1e12) / (best / 1e6)
         sav = b_sp - best
-        print(f"{p:5d} {u4:6.1f} {u8:5.1f} {mib:5.1f} | {b_sp:6.2f}us {s_nt:6.2f}us {f_nt:6.2f}us {f_c0:6.2f}us | {bw:5.2f} T {sav:+6.2f}us {b_sp*40:7.0f}us {best*40:7.0f}us {sav*40:+7.0f}us")
+        print(
+            f"{p:5d} {u4:6.1f} {u8:5.1f} {mib:5.1f} | {b_sp:6.2f}us {s_nt:6.2f}us {f_nt:6.2f}us {f_c0:6.2f}us | {bw:5.2f} T {sav:+6.2f}us {b_sp * 40:7.0f}us {best * 40:7.0f}us {sav * 40:+7.0f}us"
+        )
 
 
 if __name__ == "__main__":

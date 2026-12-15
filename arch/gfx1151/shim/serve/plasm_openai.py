@@ -24,13 +24,23 @@ accepted and ignored (temperature 0 is what the engine does).
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions (prompt
 string, no template; stream or not). 400 when the prompt plus max_tokens does not fit the context.
 """
-import argparse, json, os, struct, subprocess, sys, threading, time, uuid
+
+import argparse
+import contextlib
+import json
+import os
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-TOKDIR = os.path.join(HERE, '..', '..', '..', 'gfx1201', 'tests', 'tok')
+TOKDIR = os.path.join(HERE, "..", "..", "..", "gfx1201", "tests", "tok")
 
-SYSTEM_OFF = 'Reasoning effort is set to off.'
+SYSTEM_OFF = "Reasoning effort is set to off."
 
 
 class BadRequest(Exception):
@@ -39,7 +49,7 @@ class BadRequest(Exception):
 
 def content_text(c):
     if c is None:
-        return ''
+        return ""
     if isinstance(c, str):
         return c
     if isinstance(c, list):
@@ -47,86 +57,88 @@ def content_text(c):
         for it in c:
             if isinstance(it, str):
                 out.append(it)
-            elif isinstance(it, dict) and it.get('type') == 'text':
-                out.append(it.get('text') or '')
+            elif isinstance(it, dict) and it.get("type") == "text":
+                out.append(it.get("text") or "")
             else:
-                raise BadRequest('only text content parts are supported')
-        return ''.join(out)
+                raise BadRequest("only text content parts are supported")
+        return "".join(out)
     return json.dumps(c)
 
 
 def render_chat(messages):
     """The GGUF template (chat_template.jinja) with enable_thinking=false, no tools, add_generation_prompt."""
     if not isinstance(messages, list) or not messages:
-        raise BadRequest('messages must be a non-empty list')
-    s = ['<|im_start|>system\n' + SYSTEM_OFF + '<|im_end|>\n']
+        raise BadRequest("messages must be a non-empty list")
+    s = ["<|im_start|>system\n" + SYSTEM_OFF + "<|im_end|>\n"]
     for m in messages:
         if not isinstance(m, dict):
-            raise BadRequest('each message must be an object')
-        role = m.get('role')
-        role = 'system' if role == 'developer' else role
-        if role in ('system', 'user'):
-            s.append('<|im_start|>' + role + '\n' + content_text(m.get('content')) + '<|im_end|>\n')
-        elif role == 'assistant':
-            if m.get('tool_calls'):
-                raise BadRequest('tool calls are not supported')
-            r = m.get('reasoning_content', m.get('reasoning'))
-            r = content_text(r).strip() if r is not None else ''
-            c = content_text(m.get('content')).strip()
-            s.append('<|im_start|>assistant\n<think>' + (r + '</think>' if r else '</think>') + c + '<|im_end|>\n')
-        elif role == 'tool':
-            s.append('<|im_start|>tool\n' + content_text(m.get('content')) + '\n<|im_end|>\n')
+            raise BadRequest("each message must be an object")
+        role = m.get("role")
+        role = "system" if role == "developer" else role
+        if role in ("system", "user"):
+            s.append("<|im_start|>" + role + "\n" + content_text(m.get("content")) + "<|im_end|>\n")
+        elif role == "assistant":
+            if m.get("tool_calls"):
+                raise BadRequest("tool calls are not supported")
+            r = m.get("reasoning_content", m.get("reasoning"))
+            r = content_text(r).strip() if r is not None else ""
+            c = content_text(m.get("content")).strip()
+            s.append("<|im_start|>assistant\n<think>" + (r + "</think>" if r else "</think>") + c + "<|im_end|>\n")
+        elif role == "tool":
+            s.append("<|im_start|>tool\n" + content_text(m.get("content")) + "\n<|im_end|>\n")
         else:
-            raise BadRequest('unsupported role %r' % m.get('role'))
-    s.append('<|im_start|>assistant\n<think></think>')
-    return ''.join(s)
+            raise BadRequest("unsupported role %r" % m.get("role"))
+    s.append("<|im_start|>assistant\n<think></think>")
+    return "".join(s)
 
 
 class Vocab:
     def __init__(self, gguf, udata):
         sys.path.insert(0, os.path.abspath(TOKDIR))
-        import tokref  # noqa: E402  (llama.cpp v1.1.1 tokenizer port, stdlib)
+        import tokref
+
         self.ref = tokref.Ref(gguf, udata)
-        u2b = {v.decode('utf-8'): b for b, v in self.ref.b2u.items()}
+        u2b = {v.decode("utf-8"): b for b, v in self.ref.b2u.items()}
         self.piece = []
         for t, ty in zip(self.ref.tokens, self.ref.ttype):
             if ty in (1, 4, 6):  # NORMAL, USER_DEFINED (text), BYTE: byte-level text
                 try:
-                    self.piece.append(bytes(u2b[ch] for ch in t.decode('utf-8')))
+                    self.piece.append(bytes(u2b[ch] for ch in t.decode("utf-8")))
                 except (KeyError, UnicodeDecodeError):
                     self.piece.append(t)
             else:  # CONTROL, UNKNOWN, UNUSED: no text (llama-server with special=false)
-                self.piece.append(b'')
+                self.piece.append(b"")
 
     def encode(self, text):
-        return self.ref.tokenize(text.encode('utf-8'))
+        return self.ref.tokenize(text.encode("utf-8"))
 
     def decode(self, ids):
-        return b''.join(self.piece[i] for i in ids)
+        return b"".join(self.piece[i] for i in ids)
 
 
 class Utf8Stream:
     """Bytes in, complete UTF-8 text out (holds back an incomplete tail)."""
+
     def __init__(self):
-        self.buf = b''
+        self.buf = b""
 
     def push(self, b):
         self.buf += b
         n = len(self.buf)
-        for back in range(0, min(4, n) + 1):
+        for back in range(min(4, n) + 1):
             try:
-                s = self.buf[:n - back].decode('utf-8')
+                s = self.buf[: n - back].decode("utf-8")
             except UnicodeDecodeError:
                 continue
-            self.buf = self.buf[n - back:]
+            self.buf = self.buf[n - back :]
             return s
-        s = self.buf.decode('utf-8', 'replace')
-        self.buf = b''
+        s = self.buf.decode("utf-8", "replace")
+        self.buf = b""
         return s
 
     def flush(self):
-        s = self.buf.decode('utf-8', 'replace')
-        self.buf = b''
+        s = self.buf.decode("utf-8", "replace")
+        self.buf = b""
         return s
 
 
@@ -144,55 +156,56 @@ class Engine:
         self.p = subprocess.Popen([self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         t0 = time.monotonic()
         for raw in self.p.stdout:
-            line = raw.decode(errors='replace').rstrip('\n')
-            if line.startswith('C:'):
-                self.max_total = int(line[2:], 16)
-            elif line == 'READY':
+            line = raw.decode(errors="replace").rstrip("\n")
+            if line.startswith("C:"):
+                self.max_total = int(line.removeprefix("C:"), 16)
+            elif line == "READY":
                 break
-            elif 'FAIL' in line:
-                print('engine:', line, file=sys.stderr, flush=True)
+            elif "FAIL" in line:
+                print("engine:", line, file=sys.stderr, flush=True)
         else:
-            raise RuntimeError('engine exited during load rc=%s' % self.p.wait())
+            raise RuntimeError("engine exited during load rc=%s" % self.p.wait())
         if not self.max_total:
-            raise RuntimeError('engine did not print its context size (C: line): not a persistent serve build')
-        print('engine ready in %.1f s, context %d tokens per request' % (time.monotonic() - t0, self.max_total),
-              file=sys.stderr, flush=True)
+            raise RuntimeError("engine did not print its context size (C: line): not a persistent serve build")
+        print(
+            "engine ready in %.1f s, context %d tokens per request" % (time.monotonic() - t0, self.max_total),
+            file=sys.stderr,
+            flush=True,
+        )
         self.ready = True
 
     def generate(self, ids, max_new):
         """Yields ('tok', id) per token, then ('end', stats dict). Caller holds self.lock."""
         try:
-            self.p.stdin.write(struct.pack('<II', len(ids), max_new) + struct.pack('<%dI' % len(ids), *ids))
+            self.p.stdin.write(struct.pack("<II", len(ids), max_new) + struct.pack("<%dI" % len(ids), *ids))
             self.p.stdin.flush()
         except BrokenPipeError:
             self.restart()
-            raise RuntimeError('engine was not running; restarted')
+            raise RuntimeError("engine was not running; restarted")
         stats = {}
         for raw in self.p.stdout:
-            line = raw.decode(errors='replace').rstrip('\n')
-            if line.startswith('T:') and len(line) == 18:
-                yield 'tok', int(line[2:], 16)
-            elif line == 'READY':
-                yield 'end', stats
+            line = raw.decode(errors="replace").rstrip("\n")
+            if line.startswith("T:") and len(line) == 18:
+                yield "tok", int(line.removeprefix("T:"), 16)
+            elif line == "READY":
+                yield "end", stats
                 return
             else:
-                for key, name in (('Decoded tokens: ', 'decoded'), ('MTP steps: ', 'steps')):
+                for key, name in (("Decoded tokens: ", "decoded"), ("MTP steps: ", "steps")):
                     if key in line:
                         stats[name] = int(line.split(key)[1].split()[0])
-                if 'Decode time (ms): ' in line:
-                    stats['decode_ms'] = int(line.split('Decode time (ms): ')[1].split()[0])
-                if 'FAIL' in line:
-                    stats['fail'] = line
+                if "Decode time (ms): " in line:
+                    stats["decode_ms"] = int(line.split("Decode time (ms): ")[1].split()[0])
+                if "FAIL" in line:
+                    stats["fail"] = line
         rc = self.p.wait()
         self.restart()
-        raise RuntimeError('engine exited during a request rc=%s %s' % (rc, stats.get('fail', '')))
+        raise RuntimeError("engine exited during a request rc=%s %s" % (rc, stats.get("fail", "")))
 
     def restart(self):
-        try:
+        with contextlib.suppress(Exception):
             self.p.kill()
             self.p.wait()
-        except Exception:
-            pass
         self.start()
 
 
@@ -204,28 +217,30 @@ class App:
 
     def prepare(self, body, chat):
         if chat:
-            text = render_chat(body.get('messages'))
+            text = render_chat(body.get("messages"))
         else:
-            text = body.get('prompt')
+            text = body.get("prompt")
             if isinstance(text, list) and len(text) == 1:
                 text = text[0]
             if not isinstance(text, str):
-                raise BadRequest('prompt must be a string')
-        if body.get('tools'):
-            raise BadRequest('tools are not supported')
+                raise BadRequest("prompt must be a string")
+        if body.get("tools"):
+            raise BadRequest("tools are not supported")
         ids = self.vocab.encode(text)
         if not ids:
-            raise BadRequest('the prompt has no tokens')
+            raise BadRequest("the prompt has no tokens")
         room = self.eng.max_total - len(ids)
-        mt = body.get('max_completion_tokens', body.get('max_tokens'))
+        mt = body.get("max_completion_tokens", body.get("max_tokens"))
         if mt is None:
             mt = room
         if not isinstance(mt, int) or mt < 1:
-            raise BadRequest('max_tokens must be a positive integer')
+            raise BadRequest("max_tokens must be a positive integer")
         if len(ids) + mt > self.eng.max_total:
-            raise BadRequest('the prompt is %d tokens and max_tokens is %d; this engine holds %d tokens per request '
-                             '(prompt + output)' % (len(ids), mt, self.eng.max_total))
-        stop = body.get('stop') or []
+            raise BadRequest(
+                "the prompt is %d tokens and max_tokens is %d; this engine holds %d tokens per request "
+                "(prompt + output)" % (len(ids), mt, self.eng.max_total)
+            )
+        stop = body.get("stop") or []
         if isinstance(stop, str):
             stop = [stop]
         return ids, mt, [s for s in stop if s]
@@ -236,13 +251,13 @@ class App:
         t_first = None
         n = 0
         u8 = Utf8Stream()
-        text = ''
+        text = ""
         stopped = False
         closed = False
         stats = {}
         with self.eng.lock:
             for kind, v in self.eng.generate(ids, mt):
-                if kind == 'end':
+                if kind == "end":
                     stats = v
                     break
                 n += 1
@@ -259,7 +274,7 @@ class App:
                         if i >= 0 and (cut is None or i < cut):
                             cut = i
                     if cut is not None:
-                        d = full[len(text):cut] if cut > len(text) else ''
+                        d = full[len(text) : cut] if cut > len(text) else ""
                         stopped = True
                 text += d
                 if d and not closed:
@@ -274,68 +289,85 @@ class App:
             if d:
                 yield d
         t_end = time.monotonic()
-        finish = 'stop' if (stopped or n < mt) else 'length'
-        steps = stats.get('steps', 0)
-        dec = stats.get('decoded', n)
-        timings = {'prompt_n': len(ids), 'prompt_ms': round(1000 * ((t_first or t_end) - t0), 3),
-                   'predicted_n': n, 'predicted_ms': round(1000 * (t_end - (t_first or t_end)), 3),
-                   'mtp_steps': steps,
-                   # each verify step checks 3 drafts; it emits its first token plus the accepted drafts
-                   'draft_n': 3 * steps, 'draft_n_accepted': max(0, dec - steps) if steps else 0}
+        finish = "stop" if (stopped or n < mt) else "length"
+        steps = stats.get("steps", 0)
+        dec = stats.get("decoded", n)
+        timings = {
+            "prompt_n": len(ids),
+            "prompt_ms": round(1000 * ((t_first or t_end) - t0), 3),
+            "predicted_n": n,
+            "predicted_ms": round(1000 * (t_end - (t_first or t_end)), 3),
+            "mtp_steps": steps,
+            # each verify step checks 3 drafts; it emits its first token plus the accepted drafts
+            "draft_n": 3 * steps,
+            "draft_n_accepted": max(0, dec - steps) if steps else 0,
+        }
         return finish, n, timings
 
 
 class Handler(BaseHTTPRequestHandler):
-    protocol_version = 'HTTP/1.1'
+    protocol_version = "HTTP/1.1"
     app = None
 
     def log_message(self, fmt, *args):
-        sys.stderr.write('%s %s\n' % (time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), fmt % args))
+        sys.stderr.write("%s %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), fmt % args))
 
     def send_json(self, code, obj):
         b = json.dumps(obj).encode()
         self.send_response(code)
-        self.send_header('Content-Type', 'application/json')
-        self.send_header('Content-Length', str(len(b)))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(b)))
         self.end_headers()
         self.wfile.write(b)
 
-    def err(self, code, msg, typ='invalid_request_error'):
-        self.send_json(code, {'error': {'message': msg, 'type': typ, 'code': code}})
+    def err(self, code, msg, typ="invalid_request_error"):
+        self.send_json(code, {"error": {"message": msg, "type": typ, "code": code}})
 
     def do_GET(self):
-        if self.path == '/health':
+        if self.path == "/health":
             ok = self.app.eng.ready
-            self.send_json(200 if ok else 503, {'status': 'ok' if ok else 'loading'})
-        elif self.path == '/v1/models':
-            self.send_json(200, {'object': 'list', 'data': [{
-                'id': self.app.a.model_id, 'object': 'model', 'created': int(time.time()), 'owned_by': 'plasm',
-                'meta': {'n_ctx': self.app.eng.max_total}}]})
+            self.send_json(200 if ok else 503, {"status": "ok" if ok else "loading"})
+        elif self.path == "/v1/models":
+            self.send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self.app.a.model_id,
+                            "object": "model",
+                            "created": int(time.time()),
+                            "owned_by": "plasm",
+                            "meta": {"n_ctx": self.app.eng.max_total},
+                        }
+                    ],
+                },
+            )
         else:
-            self.err(404, 'not found')
+            self.err(404, "not found")
 
     def do_POST(self):
-        chat = self.path == '/v1/chat/completions'
-        if not chat and self.path != '/v1/completions':
-            return self.err(404, 'not found')
+        chat = self.path == "/v1/chat/completions"
+        if not chat and self.path != "/v1/completions":
+            return self.err(404, "not found")
         try:
-            n = int(self.headers.get('Content-Length') or 0)
-            body = json.loads(self.rfile.read(n) or b'{}')
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
-                raise BadRequest('body must be a JSON object')
+                raise BadRequest("body must be a JSON object")
             ids, mt, stop = self.app.prepare(body, chat)
         except (BadRequest, ValueError) as e:
             return self.err(400, str(e))
-        rid = ('chatcmpl-' if chat else 'cmpl-') + uuid.uuid4().hex[:24]
+        rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         model = self.app.a.model_id
-        obj = 'chat.completion' if chat else 'text_completion'
+        obj = "chat.completion" if chat else "text_completion"
         gen = self.app.run(ids, mt, stop)
-        if body.get('stream'):
+        if body.get("stream"):
             self.send_response(200)
-            self.send_header('Content-Type', 'text/event-stream')
-            self.send_header('Cache-Control', 'no-cache')
-            self.send_header('Connection', 'close')
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.close_connection = True
             alive = [True]
@@ -344,40 +376,58 @@ class Handler(BaseHTTPRequestHandler):
                 if not alive[0]:
                     return
                 try:
-                    self.wfile.write(b'data: ' + json.dumps(o).encode() + b'\n\n')
+                    self.wfile.write(b"data: " + json.dumps(o).encode() + b"\n\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     alive[0] = False
 
             def chunk(delta, finish=None):
                 if chat:
-                    c = {'index': 0, 'delta': delta, 'finish_reason': finish}
+                    c = {"index": 0, "delta": delta, "finish_reason": finish}
                 else:
-                    c = {'index': 0, 'text': delta.get('content', ''), 'finish_reason': finish}
-                return {'id': rid, 'object': obj + '.chunk' if chat else obj, 'created': created, 'model': model,
-                        'choices': [c]}
+                    c = {"index": 0, "text": delta.get("content", ""), "finish_reason": finish}
+                return {
+                    "id": rid,
+                    "object": obj + ".chunk" if chat else obj,
+                    "created": created,
+                    "model": model,
+                    "choices": [c],
+                }
+
             if chat:
-                ev(chunk({'role': 'assistant', 'content': ''}))
+                ev(chunk({"role": "assistant", "content": ""}))
             try:
                 while True:
                     d = next(gen)
-                    ev(chunk({'content': d}))
+                    ev(chunk({"content": d}))
             except StopIteration as si:
                 finish, ntok, timings = si.value
             except RuntimeError as e:
-                ev({'error': {'message': str(e), 'type': 'server_error'}})
-                ev_done = b'data: [DONE]\n\n'
+                ev({"error": {"message": str(e), "type": "server_error"}})
+                ev_done = b"data: [DONE]\n\n"
                 if alive[0]:
                     self.wfile.write(ev_done)
                 return
             ev(chunk({}, finish))
-            if (body.get('stream_options') or {}).get('include_usage', True):
-                ev({'id': rid, 'object': obj + '.chunk' if chat else obj, 'created': created, 'model': model,
-                    'choices': [], 'usage': {'prompt_tokens': len(ids), 'completion_tokens': ntok,
-                                             'total_tokens': len(ids) + ntok}, 'timings': timings})
+            if (body.get("stream_options") or {}).get("include_usage", True):
+                ev(
+                    {
+                        "id": rid,
+                        "object": obj + ".chunk" if chat else obj,
+                        "created": created,
+                        "model": model,
+                        "choices": [],
+                        "usage": {
+                            "prompt_tokens": len(ids),
+                            "completion_tokens": ntok,
+                            "total_tokens": len(ids) + ntok,
+                        },
+                        "timings": timings,
+                    }
+                )
             if alive[0]:
                 try:
-                    self.wfile.write(b'data: [DONE]\n\n')
+                    self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     pass
@@ -389,32 +439,41 @@ class Handler(BaseHTTPRequestHandler):
         except StopIteration as si:
             finish, ntok, timings = si.value
         except RuntimeError as e:
-            return self.err(500, str(e), 'server_error')
-        text = ''.join(parts)
+            return self.err(500, str(e), "server_error")
+        text = "".join(parts)
         if chat:
-            choice = {'index': 0, 'message': {'role': 'assistant', 'content': text}, 'finish_reason': finish}
+            choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}
         else:
-            choice = {'index': 0, 'text': text, 'finish_reason': finish}
-        self.send_json(200, {'id': rid, 'object': obj, 'created': created, 'model': model, 'choices': [choice],
-                             'usage': {'prompt_tokens': len(ids), 'completion_tokens': ntok,
-                                       'total_tokens': len(ids) + ntok}, 'timings': timings})
+            choice = {"index": 0, "text": text, "finish_reason": finish}
+        self.send_json(
+            200,
+            {
+                "id": rid,
+                "object": obj,
+                "created": created,
+                "model": model,
+                "choices": [choice],
+                "usage": {"prompt_tokens": len(ids), "completion_tokens": ntok, "total_tokens": len(ids) + ntok},
+                "timings": timings,
+            },
+        )
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--engine', required=True)
-    ap.add_argument('--gguf', required=True, help='shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)')
-    ap.add_argument('--udata', required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
-    ap.add_argument('--host', default='127.0.0.1')
-    ap.add_argument('--port', type=int, default=18563)
-    ap.add_argument('--model-id', default='qwen4-35b-a3b-plasm')
+    ap.add_argument("--engine", required=True)
+    ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
+    ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=18563)
+    ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
     a = ap.parse_args()
     Handler.app = App(a)
     srv = ThreadingHTTPServer((a.host, a.port), Handler)
     srv.daemon_threads = True
-    print('listening on %s:%d' % (a.host, a.port), file=sys.stderr, flush=True)
+    print("listening on %s:%d" % (a.host, a.port), file=sys.stderr, flush=True)
     srv.serve_forever()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

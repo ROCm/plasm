@@ -4,10 +4,12 @@ Tests every kernel against an FP64 NumPy reference on BOTH:
   - gfx950 (CDNA4, Wave64, --wait-checking on)
   - gfx1250 (Wave32, --wait-checking all)
 """
+
 import math
 import os
 import struct
 from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -36,7 +38,7 @@ def decode_fp8_e4m3fn(b: np.ndarray) -> np.ndarray:
     s = (b_u8 >> 7) & 1
     e = (b_u8 >> 3) & 0xF
     m = b_u8 & 0x7
-    val = np.where(e == 0, (m / 8.0) * (2.0 ** -6), (1.0 + m / 8.0) * (2.0 ** (e.astype(np.int32) - 7)))
+    val = np.where(e == 0, (m / 8.0) * (2.0**-6), (1.0 + m / 8.0) * (2.0 ** (e.astype(np.int32) - 7)))
     return np.where(s == 1, -val, val).astype(np.float64)
 
 
@@ -76,7 +78,7 @@ def test_rmsnorm_gemma(kfd):
     w_u16 = f32_to_bf16_u16(rng.uniform(-0.95, 1.5, dim).astype(np.float32))
     w_f64 = bf16_u16_to_f64(w_u16)
     x64 = x.astype(np.float64)
-    ref = x64 / np.sqrt(np.mean(x64 ** 2) + eps) * (1.0 + w_f64)
+    ref = x64 / np.sqrt(np.mean(x64**2) + eps) * (1.0 + w_f64)
 
     kbuf = kfd.load_kernel(BIN_DIR / "k_rmsnorm_gemma.bin")
     out_b = kfd.alloc(dim * 4)
@@ -222,7 +224,7 @@ def test_qk_norm_rope_kv_and_gqa(kfd):
     def ref_norm_rope(x_mat, w_u16, p):
         w64 = 1.0 + bf16_u16_to_f64(w_u16)
         x64 = x_mat.astype(np.float64)
-        xn = x64 / np.sqrt(np.mean(x64 ** 2, axis=-1, keepdims=True) + 1e-6) * w64
+        xn = x64 / np.sqrt(np.mean(x64**2, axis=-1, keepdims=True) + 1e-6) * w64
         i = np.arange(32, dtype=np.float64)
         inv_freq = 10000000.0 ** (-2.0 * i / 64.0)
         ang = p * inv_freq
@@ -240,13 +242,20 @@ def test_qk_norm_rope_kv_and_gqa(kfd):
     kc_v = rng.standard_normal((pos + 1, n_kv, hd)).astype(np.float32)
 
     kq = kfd.load_kernel(BIN_DIR / "k_qk_norm_rope_kv.bin")
-    q_b = kfd.alloc(q.nbytes); q_b.write_array(q)
-    k_b = kfd.alloc(k.nbytes); k_b.write_array(k)
-    v_b = kfd.alloc(v.nbytes); v_b.write_array(v)
-    kck_b = kfd.alloc(kc_k.nbytes); kck_b.write_array(kc_k)
-    kcv_b = kfd.alloc(kc_v.nbytes); kcv_b.write_array(kc_v)
-    qn_b = kfd.alloc(qn_u16.nbytes); qn_b.write_array(qn_u16)
-    kn_b = kfd.alloc(kn_u16.nbytes); kn_b.write_array(kn_u16)
+    q_b = kfd.alloc(q.nbytes)
+    q_b.write_array(q)
+    k_b = kfd.alloc(k.nbytes)
+    k_b.write_array(k)
+    v_b = kfd.alloc(v.nbytes)
+    v_b.write_array(v)
+    kck_b = kfd.alloc(kc_k.nbytes)
+    kck_b.write_array(kc_k)
+    kcv_b = kfd.alloc(kc_v.nbytes)
+    kcv_b.write_array(kc_v)
+    qn_b = kfd.alloc(qn_u16.nbytes)
+    qn_b.write_array(qn_u16)
+    kn_b = kfd.alloc(kn_u16.nbytes)
+    kn_b.write_array(kn_u16)
 
     ka = struct.pack("<QQQQQQQIIII", q_b.va, k_b.va, v_b.va, kck_b.va, kcv_b.va, qn_b.va, kn_b.va, pos, n_q, n_kv, 0)
     kfd.dispatch(kq, ka, grid_x=(n_q + 2 * n_kv) * WAVE, block_x=WAVE, lds_bytes=0)
@@ -290,8 +299,10 @@ def test_router_topk4_and_argmax(kfd):
     kr = kfd.load_kernel(BIN_DIR / "k_router_topk4.bin")
     ids_b = kfd.alloc(16)
     w_b = kfd.alloc(16)
-    l_b = kfd.alloc(128 * 4); l_b.write_array(logits)
-    b_b = kfd.alloc(128 * 4); b_b.write_array(bias)
+    l_b = kfd.alloc(128 * 4)
+    l_b.write_array(logits)
+    b_b = kfd.alloc(128 * 4)
+    b_b.write_array(bias)
     ka = struct.pack("<QQQQIIfI", ids_b.va, w_b.va, l_b.va, b_b.va, 0, 128, 2.0, 0)
     kfd.dispatch(kr, ka, grid_x=WAVE, block_x=WAVE, lds_bytes=0)
     got_ids = ids_b.read_array(np.int32, 4)
@@ -306,7 +317,8 @@ def test_router_topk4_and_argmax(kfd):
     ka_k = kfd.load_kernel(BIN_DIR / "k_argmax_f32.bin")
     ov_b = kfd.alloc(4)
     oi_b = kfd.alloc(4)
-    vl_b = kfd.alloc(N * 4); vl_b.write_array(vlogits)
+    vl_b = kfd.alloc(N * 4)
+    vl_b.write_array(vlogits)
     ka_a = struct.pack("<QQQII", ov_b.va, oi_b.va, vl_b.va, N, voff)
     kfd.dispatch(ka_k, ka_a, grid_x=WAVE, block_x=WAVE, lds_bytes=0)
     assert int(oi_b.read_array(np.uint32, 1)[0]) == voff + 731
@@ -322,7 +334,8 @@ def test_allreduce_8gpu_res(kfd):
     ref = res.astype(np.float64) + sum(p.astype(np.float64) for p in parts)
 
     kar = kfd.load_kernel(BIN_DIR / "k_allreduce_8gpu_res.bin")
-    res_b = kfd.alloc(N * 4); res_b.write_array(res)
+    res_b = kfd.alloc(N * 4)
+    res_b.write_array(res)
     p_bs = [kfd.alloc(N * 4) for _ in range(8)]
     for b, p in zip(p_bs, parts):
         b.write_array(p)

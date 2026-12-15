@@ -1,0 +1,14 @@
+# Lint hooks for Plasm. Run once: `pip install pre-commit && pre-commit install`.
+# CI runs the same hooks on every PR (`pre-commit run --all-files`); the versions are pinned so
+# the rule sets do not change under us.
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.16.5
+    hooks:
+      - id: ruff-check
+      - id: ruff-format
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.11.0.1
+    hooks:
+      - id: shellcheck
+        args: [--severity=warning]

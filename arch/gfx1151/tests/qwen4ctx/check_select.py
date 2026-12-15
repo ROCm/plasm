@@ -9,33 +9,34 @@
 3. Selection from the float64 scores: may differ only at columns whose float64 score is within the score bound
    of the row's 512th score (near ties that f32 rounding can order either way); reported, not a failure.
 --plant corrupts the dump in memory (one selected id, or one score) and must FAIL."""
+
 import math
 import os
 import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import qsa_dump  # noqa: E402
-from qsa_common import nv_of  # noqa: E402
-from ref_select import NEG_INF, TOPB, score_ref, select_ref  # noqa: E402
+import qsa_dump
+from qsa_common import nv_of
+from ref_select import NEG_INF, TOPB, score_ref, select_ref
 
 
 def check(d, plant=False):
     pos0, nrows, stride, nv_max, ncols, tie, _, _ = qsa_dump.u32s(d["params"])
     iqv = qsa_dump.f32s(d["iq"])
-    q = [[iqv[b * 512 + h * 128: b * 512 + h * 128 + 128] for h in range(4)] for b in range(nrows)]
+    q = [[iqv[b * 512 + h * 128 : b * 512 + h * 128 + 128] for h in range(4)] for b in range(nrows)]
     kv = struct.unpack("<%de" % (len(d["ip"]) // 2), d["ip"])
-    keys = [list(kv[c * 128:(c + 1) * 128]) for c in range(nv_max)]
+    keys = [list(kv[c * 128 : (c + 1) * 128]) for c in range(nv_max)]
     gs = qsa_dump.f32s(d["scores"])
     sel = qsa_dump.u32s(d["sel"])
-    gsr = [gs[b * stride: b * stride + nv_max] for b in range(nrows)]
+    gsr = [gs[b * stride : b * stride + nv_max] for b in range(nrows)]
     if plant:
         # corrupt: the first sparse row's first selected id, else one visible score
         done = False
         for b in range(nrows):
             base = b * 1024
             if sel[base + 2] in (1, 2) and sel[base] > 0:
-                ids = set(sel[base + 4: base + 4 + sel[base]])
+                ids = set(sel[base + 4 : base + 4 + sel[base]])
                 sel[base + 4] = next(c for c in range(nv_max) if c not in ids)
                 done = True
                 break
@@ -63,21 +64,22 @@ def check(d, plant=False):
     for b in range(nrows):
         r = pos0 + b
         base = b * 1024
-        n_live, nv, mode, thr = sel[base: base + 4]
+        n_live, nv, mode, thr = sel[base : base + 4]
         exp = select_ref(gsr[b], r, ncols)
         modes.append(exp[2])
-        got_ids = sel[base + 4: base + 4 + n_live] if exp[2] != 0 else []
+        got_ids = sel[base + 4 : base + 4 + n_live] if exp[2] != 0 else []
         if (n_live, nv, mode, thr) != exp[:4]:
             errs.append(f"row {b}: header {(n_live, nv, mode, thr)} != ref {exp[:4]}")
         elif got_ids != exp[4]:
             diff = sorted(set(got_ids) ^ set(exp[4]))
-            errs.append(f"row {b}: ids differ at {len(diff)} columns, first {diff[:8]} (order ok: "
-                        f"{got_ids == sorted(got_ids)})")
+            errs.append(
+                f"row {b}: ids differ at {len(diff)} columns, first {diff[:8]} (order ok: {got_ids == sorted(got_ids)})"
+            )
         # informative: the selection from the float64 scores
         if exp[2] != 0:
             e64 = select_ref(ref[b], r, ncols)
             if e64[4] != exp[4]:
-                vis = sorted((x for x in ref[b][:nv_of(r)]), reverse=True)
+                vis = sorted((x for x in ref[b][: nv_of(r)]), reverse=True)
                 t = vis[TOPB - 1]
                 diff = set(e64[4]) ^ set(exp[4])
                 tol = max(bound[b][c] for c in diff) if diff else 0.0
@@ -90,7 +92,7 @@ def check(d, plant=False):
 
 def main():
     plant = "--plant" in sys.argv
-    path = [a for a in sys.argv[1:] if a != "--plant"][0]
+    path = next(a for a in sys.argv[1:] if a != "--plant")
     errs, worst, near, modes, prm = check(qsa_dump.read(path), plant)
     tag = os.path.basename(path)
     if errs:
@@ -98,8 +100,10 @@ def main():
         for e in errs[:12]:
             print("  ", e)
         sys.exit(1)
-    print(f"PASS {tag} pos0/nrows/nv_max/ncols/tie {prm}: modes {modes}, ids exact, "
-          f"worst score error {worst:.3f} of bound, float64-selection near-tie diffs {near}")
+    print(
+        f"PASS {tag} pos0/nrows/nv_max/ncols/tie {prm}: modes {modes}, ids exact, "
+        f"worst score error {worst:.3f} of bound, float64-selection near-tie diffs {near}"
+    )
 
 
 if __name__ == "__main__":

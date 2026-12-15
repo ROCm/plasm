@@ -5,17 +5,18 @@ Wraps raw assembled AMDGPU code bytes (or extracts a symbol from an ELF .o)
 into a minimal ELF64 AMDGPU object and verifies every instruction decodes
 cleanly with `/opt/rocm/llvm/bin/llvm-objdump -d --mcpu=<arch>`.
 """
+
 import argparse
-from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
 ELF_MACH_FLAGS = {
-    "gfx1201": 0x4E,          # EF_AMDGPU_MACH_AMDGCN_GFX1201
-    "gfx1250": 0x4F,          # EF_AMDGPU_MACH_AMDGCN_GFX1250
-    "gfx1250-strict": 0xEB,   # EF_AMDGPU_MACH_AMDGCN_GFX1250_STRICT
+    "gfx1201": 0x4E,  # EF_AMDGPU_MACH_AMDGCN_GFX1201
+    "gfx1250": 0x4F,  # EF_AMDGPU_MACH_AMDGCN_GFX1250
+    "gfx1250-strict": 0xEB,  # EF_AMDGPU_MACH_AMDGCN_GFX1250_STRICT
 }
 
 
@@ -39,20 +40,29 @@ def wrap_amdgpu_elf(code: bytes, sym_name: str = "kernel", arch: str = "gfx1201"
     ehdr = struct.pack(
         "<16sHHIQQQIHHHHHH",
         b"\x7fELF\x02\x01\x01\x40\x02" + b"\x00" * 7,  # ELF64, LE, ELFOSABI_AMDGPU_HSA
-        1,          # ET_REL
-        224,        # EM_AMDGPU
-        1,          # EV_CURRENT
-        0, 0, sh_off,
+        1,  # ET_REL
+        224,  # EM_AMDGPU
+        1,  # EV_CURRENT
+        0,
+        0,
+        sh_off,
         e_flags,
-        ehdr_sz, 0, 0, 64, 5, 2,
+        ehdr_sz,
+        0,
+        0,
+        64,
+        5,
+        2,
     )
-    shdrs = b"".join([
-        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
-        struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, text_off, len(code), 0, 0, 4, 0),        # .text
-        struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0),   # .shstrtab
-        struct.pack("<IIQQQQIIQQ", 17, 2, 0, 0, sym_off, len(symtab), 4, 1, 8, 24),     # .symtab
-        struct.pack("<IIQQQQIIQQ", 25, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),      # .strtab
-    ])
+    shdrs = b"".join(
+        [
+            struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+            struct.pack("<IIQQQQIIQQ", 1, 1, 6, 0, text_off, len(code), 0, 0, 4, 0),  # .text
+            struct.pack("<IIQQQQIIQQ", 7, 3, 0, 0, shstr_off, len(shstrtab), 0, 0, 1, 0),  # .shstrtab
+            struct.pack("<IIQQQQIIQQ", 17, 2, 0, 0, sym_off, len(symtab), 4, 1, 8, 24),  # .symtab
+            struct.pack("<IIQQQQIIQQ", 25, 3, 0, 0, str_off, len(strtab), 0, 0, 1, 0),  # .strtab
+        ]
+    )
     return ehdr + code + shstrtab + strtab + pad + symtab + shdrs
 
 
@@ -66,7 +76,11 @@ def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int) -> int:
     try:
         out = subprocess.check_output([objdump, "-d", f"--mcpu={arch}", str(tmp)], text=True)
         print(out)
-        bad = [ln for ln in out.splitlines() if "invalid" in ln.lower() or "<unknown>" in ln.lower() or "code_end" in ln.lower()]
+        bad = [
+            ln
+            for ln in out.splitlines()
+            if "invalid" in ln.lower() or "<unknown>" in ln.lower() or "code_end" in ln.lower()
+        ]
         if bad:
             print("VERIFY FAIL — invalid/unknown instructions:", file=sys.stderr)
             for ln in bad:

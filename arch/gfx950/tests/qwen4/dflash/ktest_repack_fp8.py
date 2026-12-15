@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """Verify correctness and full-248K boot timing of k_repack_bf16_to_fp8.asm."""
+
 import pickle
 import struct
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
 Q4 = HERE.parents[2] / "engines" / "qwen4"
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 
 def build_e4m3fn_table():
@@ -21,7 +23,7 @@ def build_e4m3fn_table():
         if e == 15 and m == 7:
             vals[b] = np.nan
         elif e == 0:
-            vals[b] = s * (m / 8.0) * (2.0 ** -6)
+            vals[b] = s * (m / 8.0) * (2.0**-6)
         else:
             vals[b] = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
     return vals
@@ -76,7 +78,7 @@ def check_corr(out_dir: Path):
     out = (out_dir / "out_corr.bin").read_bytes()
     w_fp8 = Job.view(out, b_fp8, np.uint8, M * K)
     w_sc = Job.view(out, b_sc, np.uint16, M * 16)
-    w_deq, fp8_row, sc_f32 = unpack_w_fp8(w_fp8, w_sc, M, K)
+    w_deq, _fp8_row, sc_f32 = unpack_w_fp8(w_fp8, w_sc, M, K)
     assert np.all(np.isfinite(w_deq)), "NaN/Inf in dequantized FP8 weights!"
 
     # Check exact BF16 ceiling scale match
@@ -92,7 +94,9 @@ def check_corr(out_dir: Path):
     # Check zero row exact zero
     z_max = float(np.max(np.abs(w_deq[0])))
     print(f"  scale_max_abs_diff = {sc_diff:.3e}")
-    print(f"  deq_rel_l2         = {rel_l2:.5f}  cos = {cos:.6f}  max_abs = {float(diff.max()):.4e}  row0_max = {z_max:.3e}")
+    print(
+        f"  deq_rel_l2         = {rel_l2:.5f}  cos = {cos:.6f}  max_abs = {float(diff.max()):.4e}  row0_max = {z_max:.3e}"
+    )
     ok = (sc_diff <= 1e-6) and (cos > 0.999) and (z_max == 0.0)
     print("REPACK PASS" if ok else "REPACK FAIL")
     sys.exit(0 if ok else 1)
@@ -103,9 +107,9 @@ def build_bench(out_dir: Path, kbin: Path):
     M, K = 248320, 2048
     j = Job()
     kb = j.blob(kbin.read_bytes())
-    b_in = j.scratch(M * K * 2)      # 1017 MB
-    b_fp8 = j.scratch(M * K)         # 508.5 MB
-    b_sc = j.scratch(M * 16 * 2)     # 7.95 MB
+    b_in = j.scratch(M * K * 2)  # 1017 MB
+    b_fp8 = j.scratch(M * K)  # 508.5 MB
+    b_sc = j.scratch(M * 16 * 2)  # 7.95 MB
     for _ in range(12):
         ka = Kernarg().ptr(b_fp8).ptr(b_sc).ptr(b_in).u32(M).u32(K)
         j.launch(kb, ka, grid_x=(M // 4) * 256, block_x=256, lds=8192, queued=True)
@@ -123,7 +127,9 @@ def prof_bench(out_dir: Path):
     d = dur[4:]
     med = float(np.median(d))
     bw = (248320 * 2048 * 3 + 248320 * 32) / (med * 1e-6) / 1e12
-    print(f"k_repack_bf16_to_fp8 (M=248320, K=2048): median={med:.1f} us ({med/1000:.3f} ms)  min={d.min():.1f} us  eff_BW={bw:.2f} TB/s")
+    print(
+        f"k_repack_bf16_to_fp8 (M=248320, K=2048): median={med:.1f} us ({med / 1000:.3f} ms)  min={d.min():.1f} us  eff_BW={bw:.2f} TB/s"
+    )
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ Blob (all offsets from file start, 256-B aligned):
   The codebooks are last: off[6] = size of the drafter part (the engine may load them separately).
 Q8_0 row: K/32 blocks of {f16 d, int8 q[32]} (34 B), d = amax/127, q = rint(x/d) (gfx1201 packer).
 """
+
 import json
 import math
 import struct
@@ -26,13 +27,25 @@ from pathlib import Path
 import numpy as np
 
 N_OFF = 68
-LAYER_KEYS = ["input_norm", "attn_conv_base", "attn_conv_proj", "qkv", "q_norm", "k_norm",
-              "o_proj", "post_norm", "mlp_conv_base", "mlp_conv_proj", "gate_up", "down"]
+LAYER_KEYS = [
+    "input_norm",
+    "attn_conv_base",
+    "attn_conv_proj",
+    "qkv",
+    "q_norm",
+    "k_norm",
+    "o_proj",
+    "post_norm",
+    "mlp_conv_base",
+    "mlp_conv_proj",
+    "gate_up",
+    "down",
+]
 Q8_KEYS = {"attn_conv_proj", "qkv", "o_proj", "mlp_conv_proj", "gate_up", "down"}
 
 
 def st_open(path):
-    f = open(path, "rb")
+    f = open(path, "rb")  # noqa: SIM115 - returned to the caller, which reads the tensors from it
     n = struct.unpack("<Q", f.read(8))[0]
     hdr = json.loads(f.read(n))
     hdr.pop("__metadata__", None)
@@ -70,7 +83,7 @@ def dq8_0(raw, M, K):
 
 def pack(st_path, out_path):
     f, hdr, base = st_open(st_path)
-    g = lambda n: st_f32(f, hdr, base, n)  # noqa: E731
+    g = lambda n: st_f32(f, hdr, base, n)
     buf = bytearray(4096)
     off = [0] * N_OFF
 
@@ -80,13 +93,15 @@ def pack(st_path, out_path):
         off[i] = len(buf)
         buf.extend(raw)
 
-    f32 = lambda a: np.ascontiguousarray(a, dtype=np.float32).tobytes()  # noqa: E731
+    f32 = lambda a: np.ascontiguousarray(a, dtype=np.float32).tobytes()
     put(0, q8_0(g("fc.weight")))
     put(1, f32(g("hidden_norm.weight")))
     put(2, f32(g("norm.weight")))
     put(3, q8_0(g("candidate_selector.hidden_projection.weight")))
-    kv = [np.concatenate([g(f"layers.{i}.self_attn.k_proj.weight"), g(f"layers.{i}.self_attn.v_proj.weight")])
-          for i in range(5)]
+    kv = [
+        np.concatenate([g(f"layers.{i}.self_attn.k_proj.weight"), g(f"layers.{i}.self_attn.v_proj.weight")])
+        for i in range(5)
+    ]
     put(4, q8_0(np.concatenate(kv)))
     put(5, f32(np.stack([g(f"layers.{i}.self_attn.k_norm.weight") for i in range(5)])))
     for i in range(5):
@@ -95,8 +110,15 @@ def pack(st_path, out_path):
             "input_norm": f32(g(p + "input_layernorm.weight")),
             "attn_conv_base": f32(g(p + "attention_conv.base_kernel")),
             "attn_conv_proj": q8_0(g(p + "attention_conv.kernel_projection.weight")),
-            "qkv": q8_0(np.concatenate([g(p + "self_attn.q_proj.weight"), g(p + "self_attn.k_proj.weight"),
-                                        g(p + "self_attn.v_proj.weight")])),
+            "qkv": q8_0(
+                np.concatenate(
+                    [
+                        g(p + "self_attn.q_proj.weight"),
+                        g(p + "self_attn.k_proj.weight"),
+                        g(p + "self_attn.v_proj.weight"),
+                    ]
+                )
+            ),
             "q_norm": f32(g(p + "self_attn.q_norm.weight")),
             "k_norm": f32(g(p + "self_attn.k_norm.weight")),
             "o_proj": q8_0(g(p + "self_attn.o_proj.weight")),
@@ -124,41 +146,72 @@ def offsets(blob):
 def load(blob):
     """Dequantized f32 weights from the blob (for the reference)."""
     o = offsets(blob)
-    fl = lambda i, n: np.frombuffer(blob, np.float32, n, o[i]).copy()  # noqa: E731
-    w = {"fc": dq8_0(blob[o[0]:], 2048, 10240), "hidden_norm": fl(1, 2048), "final_norm": fl(2, 2048),
-         "sel_hproj": dq8_0(blob[o[3]:], 256, 2048), "layers": []}
+    fl = lambda i, n: np.frombuffer(blob, np.float32, n, o[i]).copy()
+    w = {
+        "fc": dq8_0(blob[o[0] :], 2048, 10240),
+        "hidden_norm": fl(1, 2048),
+        "final_norm": fl(2, 2048),
+        "sel_hproj": dq8_0(blob[o[3] :], 256, 2048),
+        "layers": [],
+    }
     for i in range(5):
         b = 8 + 12 * i
-        qkv = dq8_0(blob[o[b + 3]:], 2560, 2048)
-        gu = dq8_0(blob[o[b + 10]:], 12288, 2048)
-        w["layers"].append({
-            "input_norm": fl(b + 0, 2048), "attn_conv_base": fl(b + 1, 8192).reshape(2, 2, 2048),
-            "attn_conv_proj": dq8_0(blob[o[b + 2]:], 512, 2048),
-            "q_proj": qkv[:2048], "k_proj": qkv[2048:2304], "v_proj": qkv[2304:],
-            "q_norm": fl(b + 4, 128), "k_norm": fl(b + 5, 128), "o_proj": dq8_0(blob[o[b + 6]:], 2048, 2048),
-            "post_norm": fl(b + 7, 2048), "mlp_conv_base": fl(b + 8, 8192).reshape(2, 2, 2048),
-            "mlp_conv_proj": dq8_0(blob[o[b + 9]:], 512, 2048),
-            "gate_proj": gu[:6144], "up_proj": gu[6144:], "down_proj": dq8_0(blob[o[b + 11]:], 2048, 6144)})
+        qkv = dq8_0(blob[o[b + 3] :], 2560, 2048)
+        gu = dq8_0(blob[o[b + 10] :], 12288, 2048)
+        w["layers"].append(
+            {
+                "input_norm": fl(b + 0, 2048),
+                "attn_conv_base": fl(b + 1, 8192).reshape(2, 2, 2048),
+                "attn_conv_proj": dq8_0(blob[o[b + 2] :], 512, 2048),
+                "q_proj": qkv[:2048],
+                "k_proj": qkv[2048:2304],
+                "v_proj": qkv[2304:],
+                "q_norm": fl(b + 4, 128),
+                "k_norm": fl(b + 5, 128),
+                "o_proj": dq8_0(blob[o[b + 6] :], 2048, 2048),
+                "post_norm": fl(b + 7, 2048),
+                "mlp_conv_base": fl(b + 8, 8192).reshape(2, 2, 2048),
+                "mlp_conv_proj": dq8_0(blob[o[b + 9] :], 512, 2048),
+                "gate_proj": gu[:6144],
+                "up_proj": gu[6144:],
+                "down_proj": dq8_0(blob[o[b + 11] :], 2048, 6144),
+            }
+        )
     return w
 
 
 def load_bf16(st_path):
     """BF16 weights (as f32) from model.safetensors, same dict layout as load()."""
     f, hdr, base = st_open(st_path)
-    g = lambda n: st_f32(f, hdr, base, n)  # noqa: E731
-    w = {"fc": g("fc.weight"), "hidden_norm": g("hidden_norm.weight"), "final_norm": g("norm.weight"),
-         "sel_hproj": g("candidate_selector.hidden_projection.weight"), "layers": []}
+    g = lambda n: st_f32(f, hdr, base, n)
+    w = {
+        "fc": g("fc.weight"),
+        "hidden_norm": g("hidden_norm.weight"),
+        "final_norm": g("norm.weight"),
+        "sel_hproj": g("candidate_selector.hidden_projection.weight"),
+        "layers": [],
+    }
     for i in range(5):
         p = f"layers.{i}."
-        w["layers"].append({
-            "input_norm": g(p + "input_layernorm.weight"), "attn_conv_base": g(p + "attention_conv.base_kernel"),
-            "attn_conv_proj": g(p + "attention_conv.kernel_projection.weight"),
-            "q_proj": g(p + "self_attn.q_proj.weight"), "k_proj": g(p + "self_attn.k_proj.weight"),
-            "v_proj": g(p + "self_attn.v_proj.weight"), "q_norm": g(p + "self_attn.q_norm.weight"),
-            "k_norm": g(p + "self_attn.k_norm.weight"), "o_proj": g(p + "self_attn.o_proj.weight"),
-            "post_norm": g(p + "post_attention_layernorm.weight"), "mlp_conv_base": g(p + "mlp_conv.base_kernel"),
-            "mlp_conv_proj": g(p + "mlp_conv.kernel_projection.weight"), "gate_proj": g(p + "mlp.gate_proj.weight"),
-            "up_proj": g(p + "mlp.up_proj.weight"), "down_proj": g(p + "mlp.down_proj.weight")})
+        w["layers"].append(
+            {
+                "input_norm": g(p + "input_layernorm.weight"),
+                "attn_conv_base": g(p + "attention_conv.base_kernel"),
+                "attn_conv_proj": g(p + "attention_conv.kernel_projection.weight"),
+                "q_proj": g(p + "self_attn.q_proj.weight"),
+                "k_proj": g(p + "self_attn.k_proj.weight"),
+                "v_proj": g(p + "self_attn.v_proj.weight"),
+                "q_norm": g(p + "self_attn.q_norm.weight"),
+                "k_norm": g(p + "self_attn.k_norm.weight"),
+                "o_proj": g(p + "self_attn.o_proj.weight"),
+                "post_norm": g(p + "post_attention_layernorm.weight"),
+                "mlp_conv_base": g(p + "mlp_conv.base_kernel"),
+                "mlp_conv_proj": g(p + "mlp_conv.kernel_projection.weight"),
+                "gate_proj": g(p + "mlp.gate_proj.weight"),
+                "up_proj": g(p + "mlp.up_proj.weight"),
+                "down_proj": g(p + "mlp.down_proj.weight"),
+            }
+        )
     return w
 
 
@@ -173,7 +226,7 @@ def rope(x, pos, theta=1e7):
     a = pos[:, None].astype(np.float64) * fr[None]
     c = np.cos(a).astype(np.float32)[:, None, :]
     s = np.sin(a).astype(np.float32)[:, None, :]
-    x0, x1 = x[..., :D // 2], x[..., D // 2:]
+    x0, x1 = x[..., : D // 2], x[..., D // 2 :]
     return np.concatenate([x0 * c - x1 * s, x0 * s + x1 * c], axis=-1)
 
 

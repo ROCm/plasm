@@ -14,6 +14,7 @@ Pass rules:
   GDN state: max |S_pf - S_ref| <= 1e-5 * max |S_ref| (other sum order).
   output: max |deq_pf - deq_ref| <= 1.01 * d_ref + 1e-6 per Q8_1 block (one step).
 """
+
 import sys
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KD = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 KB = KD / "pf"
@@ -43,8 +44,21 @@ def pf_arm(j, ks, c, T):
     j.launch(kp, ka, grid_x=T * 16 * 128, block_x=128, lds=2048)
     ka = Kernarg().ptr(c["qkn"]).ptr(c["gb"]).ptr(c["cpf"]).ptr(c["SB"]).u32(T).u32(LDQ)
     j.launch(kd, ka, grid_x=1024 * 64, block_x=64)
-    ka = (Kernarg().ptr(c["qpf"]).ptr(c["cpf"]).ptr(c["x"] + 32768).u64(0).u64(0).u64(0).u64(0)
-          .ptr(c["nrm"]).u64(0).u64(0).u64(0).u64(0))
+    ka = (
+        Kernarg()
+        .ptr(c["qpf"])
+        .ptr(c["cpf"])
+        .ptr(c["x"] + 32768)
+        .u64(0)
+        .u64(0)
+        .u64(0)
+        .u64(0)
+        .ptr(c["nrm"])
+        .u64(0)
+        .u64(0)
+        .u64(0)
+        .u64(0)
+    )
     j.launch(kn, ka, grid_x=T * 32 * 64, block_x=64)
 
 
@@ -88,8 +102,17 @@ def build(name, mode):
             for t in range(T):
                 ka = Kernarg().ptr(c["cref"] + t * LDQ).ptr(c["x"] + t * LDIN).ptr(c["stA"]).ptr(c["w"])
                 j.launch(k1, ka, grid_x=8192, block_x=256)
-                ka = (Kernarg().ptr(c["qref"] + t * LDO).ptr(c["cref"] + t * LDQ).ptr(c["x"] + t * LDIN + 32768)
-                      .ptr(c["ba"] + t * 256).ptr(c["SA"]).ptr(c["dtb"]).ptr(c["ssa"]).ptr(c["nrm"]))
+                ka = (
+                    Kernarg()
+                    .ptr(c["qref"] + t * LDO)
+                    .ptr(c["cref"] + t * LDQ)
+                    .ptr(c["x"] + t * LDIN + 32768)
+                    .ptr(c["ba"] + t * 256)
+                    .ptr(c["SA"])
+                    .ptr(c["dtb"])
+                    .ptr(c["ssa"])
+                    .ptr(c["nrm"])
+                )
                 j.launch(k2, ka, grid_x=32 * 128, block_x=128, lds=2048)
             conv_t(j, kc, c["cchk"], c["x"], c["stC"], c["w"], T, LDQ)
             pf_arm(j, (kc, kp, kd, kn), c, T)
@@ -97,9 +120,17 @@ def build(name, mode):
         np.save(JOBS / name / "meta.npy", np.array(meta, dtype=object), allow_pickle=True)
     else:
         # one blob set per T: ktime.py rows = T in TIME_T order x (conv, prep, delta, norm)
-        cs = [(make_case(j, rng, T), tuple(j.blob((KB / f).read_bytes()) for f in
-               ("k_pf_conv4_t.bin", "k_pf_gdn_prep.bin", "k_pf_gdn_delta.bin")) +
-               (j.blob((KD / "k_gdn_norm_gate_q8.bin").read_bytes()),)) for T in TIME_T]
+        cs = [
+            (
+                make_case(j, rng, T),
+                tuple(
+                    j.blob((KB / f).read_bytes())
+                    for f in ("k_pf_conv4_t.bin", "k_pf_gdn_prep.bin", "k_pf_gdn_delta.bin")
+                )
+                + (j.blob((KD / "k_gdn_norm_gate_q8.bin").read_bytes()),),
+            )
+            for T in TIME_T
+        ]
         for rep in range(4):
             for T, (c, ks) in zip(TIME_T, cs):
                 pf_arm(j, ks, c, T)
@@ -136,9 +167,11 @@ def check(name):
         qdiff = float((qp != qr).mean())
         good = conv_bad == 0 and st_bad == 0 and serr <= sbound and ybad == 0
         ok &= good
-        print(f"T={T:4d}: conv diff {conv_bad}, conv state diff {st_bad}, |S| max err {serr:.3e} "
-              f"(bound {sbound:.3e}), out blocks > 1 step {ybad}, int8 changed {qdiff:.4f}, "
-              f"|S| max {np.abs(SA).max():.3f} {'ok' if good else 'FAIL'}")
+        print(
+            f"T={T:4d}: conv diff {conv_bad}, conv state diff {st_bad}, |S| max err {serr:.3e} "
+            f"(bound {sbound:.3e}), out blocks > 1 step {ybad}, int8 changed {qdiff:.4f}, "
+            f"|S| max {np.abs(SA).max():.3f} {'ok' if good else 'FAIL'}"
+        )
     print("PASS" if ok else "FAIL")
 
 

@@ -9,6 +9,7 @@ Weights in a 768 MiB pool past the job image (gate | up | down of 256 experts,
 real strides), so launches stream from HBM. Each rep runs the specs round-robin,
 every launch with a new random expert set. Floor = max(4 us, bytes / 6.5 TB/s).
 """
+
 import json
 import struct
 import sys
@@ -19,12 +20,12 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg  # noqa: E402
-from moe_test import dedup  # noqa: E402
+from ktest import Job, Kernarg
+from moe_test import dedup
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 EMBD, FF, NUSED, NEXP = 2048, 512, 8, 256
-MB = FF * EMBD                       # bytes per expert matrix
+MB = FF * EMBD  # bytes per expert matrix
 GU_LDS, DN_LDS = 12544, 25216
 
 
@@ -59,15 +60,13 @@ def build(d, reps, pools):
                 a, m, sl, nu = dedup(ids)
             ao, mo, so = j.buf(a), j.buf(m), j.buf(sl)
             if name.startswith("gu"):
-                ka = (Kernarg().ptr(outg).ptr(wg).ptr(wu).ptr(x).ptr(ao).ptr(mo).ptr(so)
-                      .u32(nt).u32(sh).ptr(sg).ptr(su))
+                ka = Kernarg().ptr(outg).ptr(wg).ptr(wu).ptr(x).ptr(ao).ptr(mo).ptr(so).u32(nt).u32(sh).ptr(sg).ptr(su)
                 blk = 256 << sh
                 nexp = 8 if nt == 1 else 8 * nt
                 j.launch(kg, ka, grid_x=nexp * (32 >> sh) * blk, block_x=blk, lds=GU_LDS)
                 byt = 2 * nu * MB
             else:
-                ka = (Kernarg().ptr(outd).ptr(wd).ptr(h).ptr(tw).ptr(ao).ptr(mo).ptr(so)
-                      .u32(nt).u32(sh).ptr(sd))
+                ka = Kernarg().ptr(outd).ptr(wd).ptr(h).ptr(tw).ptr(ao).ptr(mo).ptr(so).u32(nt).u32(sh).ptr(sd)
                 blk = 64 << sh
                 j.launch(kd, ka, grid_x=(EMBD // 8) * blk, block_x=blk, lds=DN_LDS)
                 byt = nu * MB
@@ -95,7 +94,9 @@ def report(d):
         b = np.mean([log[i][2] for i in idx])
         fl = max(4.0, b / 6.5e6)
         med = np.median(d_)
-        print(f"{nm:18s} {len(idx):3d} {u:5.1f} {b / 2**20:6.1f} {med:7.2f} {d_.min():7.2f} {fl:6.2f} {100 * fl / med:5.0f}%")
+        print(
+            f"{nm:18s} {len(idx):3d} {u:5.1f} {b / 2**20:6.1f} {med:7.2f} {d_.min():7.2f} {fl:6.2f} {100 * fl / med:5.0f}%"
+        )
 
 
 if __name__ == "__main__":

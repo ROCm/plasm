@@ -10,6 +10,7 @@ past the last key are NaN (must not be read), and for L <= 2048 the long kernel 
 must be bit-identical to the default kernel (k_gqa_gate_fast.bin) on the same inputs.
 time: 10 layers of KV in the scratch arena, B = 4 / 1, last token sees T keys.
 """
+
 import os
 import pickle
 import sys
@@ -19,14 +20,16 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 F32 = np.float32
-SCALE = 0x3D800000          # 0.0625
+SCALE = 0x3D800000  # 0.0625
 WS_BYTES = 0x8000 + 6 * 2 * 32 * 8192
-SHAPES = tuple(tuple(int(x) for x in p.split(",")) for p in
-               os.environ.get("SHAPES", "4,2048 4,4096 4,8192 1,2048 1,4096 1,8192").split())
+SHAPES = tuple(
+    tuple(int(x) for x in p.split(","))
+    for p in os.environ.get("SHAPES", "4,2048 4,4096 4,8192 1,2048 1,4096 1,8192").split()
+)
 
 
 def bf16(a):
@@ -63,8 +66,23 @@ def build_check():
     ws = j.buf(WS_BYTES)
     meta, ref = [], []
     # (B, seq_len): tokens see seq_len .. seq_len + B - 1 keys
-    cases = [(1, 2049), (4, 2046), (4, 4093), (1, 4097), (4, 8189), (1, 8192), (1, 3000),
-             (4, 5000), (1, 6143), (4, 2111), (4, 1001), (1, 2048), (4, 64), (1, 129), (4, 2045)]
+    cases = [
+        (1, 2049),
+        (4, 2046),
+        (4, 4093),
+        (1, 4097),
+        (4, 8189),
+        (1, 8192),
+        (1, 3000),
+        (4, 5000),
+        (1, 6143),
+        (4, 2111),
+        (4, 1001),
+        (1, 2048),
+        (4, 64),
+        (1, 129),
+        (4, 2045),
+    ]
     for B, L in cases:
         n = L + B - 1
         Kc = rng.normal(0, 1, (n + 64, 2, 256)).astype(F32)
@@ -83,8 +101,7 @@ def build_check():
             od = j.buf(B * 4096 * 4)
             launch(j, kd, od, qo, kco, vco, go, L, B, ws)
         meta.append({"B": B, "L": L, "out": ol, "def": od})
-        ref.append(ref_gqa(Q.astype(np.float64), unbf(bf16(Kc[:n])), unbf(bf16(Vc[:n])),
-                           G.astype(np.float64), L, B))
+        ref.append(ref_gqa(Q.astype(np.float64), unbf(bf16(Kc[:n])), unbf(bf16(Vc[:n])), G.astype(np.float64), L, B))
     meta.append({"ws": ws})
     return j, meta, ref
 
@@ -99,8 +116,7 @@ def check_check(out, meta, ref):
         good = bool(np.all(np.isfinite(g64)) and np.all(ae <= 2e-5 + 1e-4 * np.abs(r)))
         s = f"max abs {ae.max():.3e} nrm {np.linalg.norm(g64 - r) / np.linalg.norm(r):.2e}"
         if m["def"] is not None:
-            same = bool(np.array_equal(got.view(np.uint32),
-                                       Job.view(out, m["def"], np.uint32, m["B"] * 4096)))
+            same = bool(np.array_equal(got.view(np.uint32), Job.view(out, m["def"], np.uint32, m["B"] * 4096)))
             s += f", bits == default kernel: {same}"
             good &= same
         print(f"  long B={m['B']} seq_len={m['L']}..{m['L'] + m['B'] - 1}: {s} {'PASS' if good else 'FAIL'}")
@@ -133,11 +149,13 @@ def prof(path):
     dur = (sig_[:, 5].astype(np.int64) - sig_[:, 4].astype(np.int64)) / 100.0
     per = n // len(SHAPES)
     for i, (B, T) in enumerate(SHAPES):
-        d = dur[i * per + 10:(i + 1) * per]
+        d = dur[i * per + 10 : (i + 1) * per]
         kv = T * 2 * 256 * 2 * 2
         fl = max(4.0, kv / 6.5e6)
-        print(f"  B={B} T={T:5d}: median {np.median(d):7.2f} us  min {d.min():7.2f}  "
-              f"floor {fl:5.2f} us ({100 * fl / np.median(d):4.1f} % of floor)")
+        print(
+            f"  B={B} T={T:5d}: median {np.median(d):7.2f} us  min {d.min():7.2f}  "
+            f"floor {fl:5.2f} us ({100 * fl / np.median(d):4.1f} % of floor)"
+        )
 
 
 def main():

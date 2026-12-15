@@ -4,6 +4,7 @@ ref_*: llama.cpp's math in float64 on the same inputs (qsa_common: rms_norm, rop
 f16 rounding where llama stores F16). emu_*: the kernels' f32 operation order, with exact cos/sin of the
 reduced angle; used on the CPU to check that check_rope.py's tolerances accept a correct f32 kernel.
 Kernel semantics: arch/gfx1201/engines/qwen4/qwen4_ctx.inc section 1."""
+
 import math
 import struct
 
@@ -26,16 +27,16 @@ def ref_qk_rope(qfull, kin, vin, qn, kn, p0, nrows):
         q, g = [], []
         for h in range(16):
             base = r * 8192 + h * 512
-            q += ref_head(qfull[base:base + 256], qn, p)
-            g += qfull[base + 256:base + 512]
+            q += ref_head(qfull[base : base + 256], qn, p)
+            g += qfull[base + 256 : base + 512]
         qout.append(q)
         gout.append(g)
         k = []
         for kvh in range(2):
             base = r * 512 + kvh * 256
-            k += ref_head(kin[base:base + 256], kn, p)
+            k += ref_head(kin[base : base + 256], kn, p)
         kc.append(k)
-        vc.append(vin[r * 512:(r + 1) * 512])
+        vc.append(vin[r * 512 : (r + 1) * 512])
     return qout, gout, kc, vc
 
 
@@ -50,10 +51,10 @@ def ref_iprep(iqk, iqn, ikn, ik_prev, p0, nrows):
     iqo, ik_new, ip = [], {}, {}
     for r in range(nrows):
         p = p0 + r
-        row = iqk[r * 640:(r + 1) * 640]
+        row = iqk[r * 640 : (r + 1) * 640]
         q = []
         for h in range(4):
-            q += ref_head(row[h * 128:(h + 1) * 128], iqn, p)
+            q += ref_head(row[h * 128 : (h + 1) * 128], iqn, p)
         iqo.append(q)
         ik_new[p] = [f16(v) for v in row[512:640]]
     allk = dict(ik_prev)
@@ -69,6 +70,7 @@ def ref_iprep(iqk, iqn, ikn, ik_prev, p0, nrows):
 
 
 # ---- f32 emulation of the kernels (operation order of qsa_qk_rope.s / qsa_iprep.s) ----
+
 
 def _fma(a, b, c):
     return f32(a * b + c)
@@ -106,12 +108,12 @@ def emu_qk_rope(qfull, kin, vin, qn, kn, p0, nrows):
         q, g = [], []
         for h in range(16):
             base = r * 8192 + h * 512
-            q += emu_head(qfull[base:base + 256], qn, p)
-            g += qfull[base + 256:base + 512]
+            q += emu_head(qfull[base : base + 256], qn, p)
+            g += qfull[base + 256 : base + 512]
         qout.append(q)
         gout.append(g)
-        kc.append(emu_head(kin[r * 512:r * 512 + 256], kn, p) + emu_head(kin[r * 512 + 256:r * 512 + 512], kn, p))
-        vc.append(vin[r * 512:(r + 1) * 512])
+        kc.append(emu_head(kin[r * 512 : r * 512 + 256], kn, p) + emu_head(kin[r * 512 + 256 : r * 512 + 512], kn, p))
+        vc.append(vin[r * 512 : (r + 1) * 512])
     return qout, gout, kc, vc
 
 
@@ -121,10 +123,10 @@ def emu_iprep(iqk, iqn, ikn, ik_prev, p0, nrows):
     lds = {}
     for r in range(nrows):
         p = p0 + r
-        row = iqk[r * 640:(r + 1) * 640]
+        row = iqk[r * 640 : (r + 1) * 640]
         q = []
         for h in range(4):
-            q += emu_head(row[h * 128:(h + 1) * 128], iqn, p)
+            q += emu_head(row[h * 128 : (h + 1) * 128], iqn, p)
         iqo.append(q)
         ik_new[p] = [f16(v) for v in row[512:640]]
         lds[r] = ik_new[p]

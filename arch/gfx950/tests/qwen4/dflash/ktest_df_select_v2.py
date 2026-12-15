@@ -1,7 +1,8 @@
 """ktest_df_select_v2.py - Verify and benchmark k_df_select_smp_v2 vs k_df_select_smp on MI355X."""
-import struct
+
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -25,10 +26,20 @@ def f32_bits(x):
 def make_ka(oo, ao, ho, io, vo, po, so, V, qo, scale_f, seed_u64, sto, scr=None):
     ka = (
         Kernarg()
-        .ptr(oo).ptr(ao).ptr(ho).ptr(io).ptr(vo).ptr(po).ptr(so)
-        .u32(V).u32(0)
-        .ptr(qo).u32(f32_bits(scale_f)).u32(0)
-        .u64(seed_u64).ptr(sto)
+        .ptr(oo)
+        .ptr(ao)
+        .ptr(ho)
+        .ptr(io)
+        .ptr(vo)
+        .ptr(po)
+        .ptr(so)
+        .u32(V)
+        .u32(0)
+        .ptr(qo)
+        .u32(f32_bits(scale_f))
+        .u32(0)
+        .u64(seed_u64)
+        .ptr(sto)
     )
     if scr is not None:
         ka.ptr(scr)
@@ -53,24 +64,52 @@ def build_acc():
         P = 128 + i * 7
         steps = i
         seed = 0x123456789ABCDEF0 + i * 17
-        cases.append(dict(name=f"smp_{i}", hp=hp, ids=ids, vals=vals, anchor=anchor,
-                          scale=scale, P=P, steps=steps, seed=seed))
+        cases.append(
+            {
+                "name": f"smp_{i}",
+                "hp": hp,
+                "ids": ids,
+                "vals": vals,
+                "anchor": anchor,
+                "scale": scale,
+                "P": P,
+                "steps": steps,
+                "seed": seed,
+            }
+        )
 
     for i in range(10):
         hp = rng.standard_normal((8, R)).astype(np.float32) * (1.0 + 5.0 * (i % 3))
         ids = rng.integers(0, V, (7, 16)).astype(np.uint32)
         vals = (10.0 + 2.5 * rng.standard_normal((7, 16))).astype(np.float32)
         anchor = int(rng.integers(0, V))
-        cases.append(dict(name=f"greedy_{i}", hp=hp, ids=ids, vals=vals, anchor=anchor,
-                          scale=0.0, P=64 + i, steps=i, seed=0x42 + i))
+        cases.append(
+            {
+                "name": f"greedy_{i}",
+                "hp": hp,
+                "ids": ids,
+                "vals": vals,
+                "anchor": anchor,
+                "scale": 0.0,
+                "P": 64 + i,
+                "steps": i,
+                "seed": 0x42 + i,
+            }
+        )
 
     # Edge cases (both greedy and sampling)
     for scale, tag in [(0.0, "gr"), (1.2, "smp")]:
-        c = dict(name=f"anchor_oob_{tag}",
-                 hp=rng.standard_normal((8, R)).astype(np.float32),
-                 ids=rng.integers(0, V, (7, 16)).astype(np.uint32),
-                 vals=(10.0 + 2.0 * rng.standard_normal((7, 16))).astype(np.float32),
-                 anchor=V + 123, scale=scale, P=50, steps=3, seed=999)
+        c = {
+            "name": f"anchor_oob_{tag}",
+            "hp": rng.standard_normal((8, R)).astype(np.float32),
+            "ids": rng.integers(0, V, (7, 16)).astype(np.uint32),
+            "vals": (10.0 + 2.0 * rng.standard_normal((7, 16))).astype(np.float32),
+            "anchor": V + 123,
+            "scale": scale,
+            "P": 50,
+            "steps": 3,
+            "seed": 999,
+        }
         cases.append(c)
 
         ids_inv = rng.integers(0, V, (7, 16)).astype(np.uint32)
@@ -78,28 +117,54 @@ def build_acc():
         ids_inv[5, 0] = 0xFFFFFFFF
         vals_inv = (10.0 + 2.0 * rng.standard_normal((7, 16))).astype(np.float32)
         vals_inv[5, 0] = 1e6
-        cases.append(dict(name=f"slot2_nowin_{tag}",
-                          hp=rng.standard_normal((8, R)).astype(np.float32),
-                          ids=ids_inv, vals=vals_inv, anchor=42,
-                          scale=scale, P=77, steps=4, seed=1001))
+        cases.append(
+            {
+                "name": f"slot2_nowin_{tag}",
+                "hp": rng.standard_normal((8, R)).astype(np.float32),
+                "ids": ids_inv,
+                "vals": vals_inv,
+                "anchor": 42,
+                "scale": scale,
+                "P": 77,
+                "steps": 4,
+                "seed": 1001,
+            }
+        )
 
         vals_nan = (10.0 + 2.0 * rng.standard_normal((7, 16))).astype(np.float32)
         vals_nan[1, ::2] = np.nan
         vals_nan[4, :] = np.nan
-        cases.append(dict(name=f"nan_logits_{tag}",
-                          hp=rng.standard_normal((8, R)).astype(np.float32),
-                          ids=rng.integers(0, V, (7, 16)).astype(np.uint32),
-                          vals=vals_nan, anchor=17,
-                          scale=scale, P=88, steps=5, seed=1002))
+        cases.append(
+            {
+                "name": f"nan_logits_{tag}",
+                "hp": rng.standard_normal((8, R)).astype(np.float32),
+                "ids": rng.integers(0, V, (7, 16)).astype(np.uint32),
+                "vals": vals_nan,
+                "anchor": 17,
+                "scale": scale,
+                "P": 88,
+                "steps": 5,
+                "seed": 1002,
+            }
+        )
 
         ids_tie = np.tile(np.arange(1, 17, dtype=np.uint32), (7, 1))
         vals_tie = np.full((7, 16), 7.0, np.float32)
         vals_tie[:, 5] = 8.0
         vals_tie[:, 9] = 8.0
-        cases.append(dict(name=f"exact_tie_{tag}",
-                          hp=rng.standard_normal((8, R)).astype(np.float32),
-                          ids=ids_tie, vals=vals_tie, anchor=1,
-                          scale=scale, P=99, steps=6, seed=1003))
+        cases.append(
+            {
+                "name": f"exact_tie_{tag}",
+                "hp": rng.standard_normal((8, R)).astype(np.float32),
+                "ids": ids_tie,
+                "vals": vals_tie,
+                "anchor": 1,
+                "scale": scale,
+                "P": 99,
+                "steps": 6,
+                "seed": 1003,
+            }
+        )
 
     j = Job()
     k_ref = j.blob((BUILD / "k_df_select_smp.bin").read_bytes())
@@ -174,7 +239,9 @@ def check_acc():
             print(f"  v2 ={o_v2.tolist()}")
         else:
             print(f"PASS {c['name']:20s} tok_exact=True q_err={case_err:.2e}")
-    print(f"SUMMARY: {len(cases) - n_fail}/{len(cases)} PASS, tok_exact={tok_exact}/{len(cases)}, max_q_err={max_q_err:.3e}")
+    print(
+        f"SUMMARY: {len(cases) - n_fail}/{len(cases)} PASS, tok_exact={tok_exact}/{len(cases)}, max_q_err={max_q_err:.3e}"
+    )
     sys.exit(1 if n_fail else 0)
 
 

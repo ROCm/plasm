@@ -8,6 +8,7 @@ Times k_delta128_b4_fast-ABI kernels (grid 256*64, block 64) over 6 rotated
 state sets (S_in 2 MiB + 4 x S_out 2 MiB each, as 6 layers), 8 reps.
 Mode 'fused': k_gdn_conv_delta_b4 (grid 256*256, block 256); 'conv': k_conv4_silu_b4.
 """
+
 import sys
 from pathlib import Path
 
@@ -15,7 +16,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 F32 = np.float32
 NSET, REPS = 6, 8
@@ -37,12 +38,16 @@ def build(name, kbin, fused):
     CONV_OFF = SZ + 0x10000
     sets = []
     for _ in range(NSET):
-        sets.append((j.buf(rng.normal(0, 0.05, (32, 128, 128)).astype(F32)),
-                     [j.buf(CONV_OFF + 3 * 8192 * 4) for _ in range(4)],
-                     j.buf(rng.normal(0, 1, (3, 8192)).astype(F32))))
+        sets.append(
+            (
+                j.buf(rng.normal(0, 0.05, (32, 128, 128)).astype(F32)),
+                [j.buf(CONV_OFF + 3 * 8192 * 4) for _ in range(4)],
+                j.buf(rng.normal(0, 1, (3, 8192)).astype(F32)),
+            )
+        )
     for _ in range(REPS):
         for si, so, ci in sets:
-            if fused == "conv":          # k_conv4_silu_b4 alone (64 B kernarg)
+            if fused == "conv":  # k_conv4_silu_b4 alone (64 B kernarg)
                 ka = Kernarg().ptr(qkv).ptr(qkvz).ptr(ci).ptr(convw)
                 for s_ in so:
                     ka.ptr(s_ + CONV_OFF)

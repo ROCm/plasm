@@ -8,25 +8,26 @@ first-launch order: launches, median / min / mean duration in microseconds.
 The first `skip` launches of each kernel (default 2) are warm-up and dropped.
 To time a kernel, add the same launch several times to the job.
 """
+
 import struct
 import sys
+from pathlib import Path
 
 import numpy as np
 
 
 def main():
-    f = open(sys.argv[1], 'rb').read()
+    f = Path(sys.argv[1]).read_bytes()
     skip = int(sys.argv[2]) if len(sys.argv) > 2 else 2
-    magic, n, _ = struct.unpack_from('<4sII', f, 0)
-    assert magic == b'PRF1', magic
+    magic, n, _ = struct.unpack_from("<4sII", f, 0)
+    assert magic == b"PRF1", magic
     off = 64 + 256
-    rec = np.frombuffer(f, dtype=np.dtype([('ko', '<u8'), ('grid', '<u4'),
-                                           ('block', '<u2'), ('bar', '<u2')]),
-                        count=n, offset=off)
-    sig = np.frombuffer(f, dtype='<u8', count=n * 8,
-                        offset=off + 16 * n).reshape(n, 8)
+    rec = np.frombuffer(
+        f, dtype=np.dtype([("ko", "<u8"), ("grid", "<u4"), ("block", "<u2"), ("bar", "<u2")]), count=n, offset=off
+    )
+    sig = np.frombuffer(f, dtype="<u8", count=n * 8, offset=off + 16 * n).reshape(n, 8)
     dur = (sig[:, 5].astype(np.int64) - sig[:, 4].astype(np.int64)) / 100.0
-    keys = list(zip(rec['ko'].tolist(), rec['grid'].tolist()))
+    keys = list(zip(rec["ko"].tolist(), rec["grid"].tolist()))
     order = list(dict.fromkeys(keys))
     base = min(k for k, _ in order)
     print(f"{'kernel+off':>10s} {'grid':>8s} {'n':>4s} {'median':>8s} {'min':>8s} {'mean':>8s}  (us)")
@@ -35,9 +36,8 @@ def main():
         if not m:
             continue
         d = dur[m]
-        print(f'{key[0] - base:#10x} {key[1]:8d} {len(m):4d} '
-              f'{np.median(d):8.2f} {d.min():8.2f} {d.mean():8.2f}')
+        print(f"{key[0] - base:#10x} {key[1]:8d} {len(m):4d} {np.median(d):8.2f} {d.min():8.2f} {d.mean():8.2f}")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

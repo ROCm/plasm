@@ -2,17 +2,18 @@
 """Evaluate E2M1 FP4 (g=16, g=32, MXFP4 UE8M0) vs Q4_0 vs Q8_0 cosine similarity
 on actual RadixArk/Qwen4-35B-A3B-Dflash2 weights (model.safetensors).
 """
+
 import json
 import os
 import struct
 import sys
+
 import numpy as np
 
 # Exact E2M1 FP4 representable values (magnitudes: 0, 0.5, 1, 1.5, 2, 3, 4, 6)
-E2M1_VALS = np.array([
-    -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0,
-     0.5,  1.0,  1.5,  2.0,  3.0,  4.0,  6.0
-], dtype=np.float32)
+E2M1_VALS = np.array(
+    [-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float32
+)
 
 # Midpoints for nearest-neighbor quantization to E2M1
 E2M1_MIDS = 0.5 * (E2M1_VALS[:-1] + E2M1_VALS[1:])
@@ -34,7 +35,7 @@ def quant_dequant_q8_0(w: np.ndarray, g: int = 32) -> np.ndarray:
     scale = np.where(amax > 0, amax / 127.0, 1.0)
     q = np.clip(np.round(blk / scale), -127, 127)
     out = (q * scale).reshape(-1)
-    return out[:w.size].reshape(w.shape)
+    return out[: w.size].reshape(w.shape)
 
 
 def quant_dequant_q4_0(w: np.ndarray, g: int = 32) -> np.ndarray:
@@ -47,7 +48,7 @@ def quant_dequant_q4_0(w: np.ndarray, g: int = 32) -> np.ndarray:
     scale = np.where(amax > 0, amax / 7.0, 1.0)
     q = np.clip(np.round(blk / scale), -8, 7)
     out = (q * scale).reshape(-1)
-    return out[:w.size].reshape(w.shape)
+    return out[: w.size].reshape(w.shape)
 
 
 def quant_dequant_fp4_e2m1(w: np.ndarray, g: int = 16, ue8m0: bool = False) -> np.ndarray:
@@ -68,7 +69,7 @@ def quant_dequant_fp4_e2m1(w: np.ndarray, g: int = 16, ue8m0: bool = False) -> n
     idx = np.searchsorted(E2M1_MIDS, scaled)
     dq = E2M1_VALS[idx] * scale
     out = dq.reshape(-1)
-    return out[:w.size].reshape(w.shape)
+    return out[: w.size].reshape(w.shape)
 
 
 def cos_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -82,8 +83,7 @@ def cos_sim(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def main():
-    default_path = os.path.join(os.environ.get("PLASM_MODEL_DIR", "models"),
-                                "qwen4-dflash2/model.safetensors")
+    default_path = os.path.join(os.environ.get("PLASM_MODEL_DIR", "models"), "qwen4-dflash2/model.safetensors")
     path = sys.argv[1] if len(sys.argv) > 1 else default_path
     with open(path, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
@@ -94,13 +94,15 @@ def main():
         tensors.sort(key=lambda x: x[0])
 
         print(f"Loaded {len(tensors)} tensors from {path}\n")
-        print(f"{'Tensor':<45} {'Shape':<16} {'Q4_0(g32)':>10} {'MXFP4(g32)':>11} {'FP4(g32)':>10} {'FP4(g16)':>10} {'Q8_0(g32)':>10}")
+        print(
+            f"{'Tensor':<45} {'Shape':<16} {'Q4_0(g32)':>10} {'MXFP4(g32)':>11} {'FP4(g32)':>10} {'FP4(g16)':>10} {'Q8_0(g32)':>10}"
+        )
         print("-" * 116)
 
         buckets = {}
         total_elems = 0
         # Also test matmul output cosine (y = x @ W.T with random N(0,1) x, M=16)
-        rng = np.random.default_rng(42)
+        np.random.default_rng(42)
 
         for name, meta in tensors:
             shape = meta["shape"]
@@ -142,15 +144,19 @@ def main():
             total_elems += w.size
 
             if cat in ("fc", "conv", "other") or "layers.0." in name:
-                print(f"{name:<45} {str(shape):<16} {c_q4:10.6f} {c_mx:11.6f} {c_f32:10.6f} {c_f16:10.6f} {c_q8:10.6f}")
+                print(f"{name:<45} {shape!s:<16} {c_q4:10.6f} {c_mx:11.6f} {c_f32:10.6f} {c_f16:10.6f} {c_q8:10.6f}")
 
         print("\n=== Category Summary (element-weighted mean cosine) ===")
-        print(f"{'Category':<15} {'Params (M)':>10} {'Q4_0(g32)':>10} {'MXFP4(g32)':>11} {'FP4(g32)':>10} {'FP4(g16)':>10} {'Q8_0(g32)':>10}")
+        print(
+            f"{'Category':<15} {'Params (M)':>10} {'Q4_0(g32)':>10} {'MXFP4(g32)':>11} {'FP4(g32)':>10} {'FP4(g16)':>10} {'Q8_0(g32)':>10}"
+        )
         print("-" * 80)
         for cat, items in sorted(buckets.items()):
             n = sum(x[0] for x in items)
             means = [sum(x[0] * x[i] for x in items) / n for i in range(1, 6)]
-            print(f"{cat:<15} {n/1e6:10.2f} {means[0]:10.6f} {means[1]:11.6f} {means[2]:10.6f} {means[3]:10.6f} {means[4]:10.6f}")
+            print(
+                f"{cat:<15} {n / 1e6:10.2f} {means[0]:10.6f} {means[1]:11.6f} {means[2]:10.6f} {means[3]:10.6f} {means[4]:10.6f}"
+            )
 
 
 if __name__ == "__main__":

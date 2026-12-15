@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Encode/decode GLM-5.3 token IDs using tokenizer.json (stdlib only)."""
+
 import hashlib
 import json
 import sys
@@ -16,9 +17,7 @@ def load_vocab(tok_json: Path):
 
 
 def bytes_unicode_inv():
-    bs = (list(range(ord("!"), ord("~") + 1)) +
-          list(range(ord("¡"), ord("¬") + 1)) +
-          list(range(ord("®"), ord("ÿ") + 1)))
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
     n = 0
     for b in range(256):

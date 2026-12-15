@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """CPU unit tests for GLM-5.3 744B gfx1250 kernels via rocjitsu."""
+
 import math
 import struct
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from tests.rocjitsu.harness import RocjitsuKFD
 
 BUILD = Path(__file__).resolve().parent / "build"
@@ -28,7 +31,7 @@ def decode_e4m3fn_table() -> np.ndarray:
         exp = (b >> 3) & 0xF
         mant = b & 7
         if exp == 0:
-            tbl[b] = s * (mant * (2.0 ** -9))
+            tbl[b] = s * (mant * (2.0**-9))
         else:
             tbl[b] = s * (2.0 ** (exp - 7)) * (1.0 + mant / 8.0)
     return tbl
@@ -168,11 +171,11 @@ def test_mla_rope_kv_and_decode(kfd):
         got = out_buf.read_array(np.float32, n_heads * 256).reshape(n_heads, 256).astype(np.float64)
 
         for h in range(n_heads):
-            scores = (ref_k[:pos + 1, h, :] @ q_ref[h]) * 0.0625
+            scores = (ref_k[: pos + 1, h, :] @ q_ref[h]) * 0.0625
             scores -= scores.max()
             p = np.exp(scores)
             p /= p.sum()
-            ref_out = p @ ref_v[:pos + 1, h, :]
+            ref_out = p @ ref_v[: pos + 1, h, :]
             np.testing.assert_allclose(got[h], ref_out, atol=2e-4, rtol=2e-4)
 
 
@@ -273,13 +276,22 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
     wgb, sgb = kfd.alloc(wg.nbytes), kfd.alloc(sg.nbytes)
     wub, sub = kfd.alloc(wu.nbytes), kfd.alloc(su.nbytes)
     xb, idb, wb = kfd.alloc(x.nbytes), kfd.alloc(32), kfd.alloc(32)
-    wgb.write_array(wg.ravel()); sgb.write_array(sg.ravel())
-    wub.write_array(wu.ravel()); sub.write_array(su.ravel())
-    xb.write_array(x); idb.write_array(lids); wb.write_array(lw)
+    wgb.write_array(wg.ravel())
+    sgb.write_array(sg.ravel())
+    wub.write_array(wu.ravel())
+    sub.write_array(su.ravel())
+    xb.write_array(x)
+    idb.write_array(lids)
+    wb.write_array(lw)
 
     # Run 4 rows of GU (tgid = 0..3 -> slot=0, m=0..3)
-    kfd.dispatch(k_gu, struct.pack("<QQQQQQQ", hb.va, wgb.va, sgb.va, wub.va, sub.va, xb.va, idb.va),
-                 grid_x=4 * 32, block_x=32, lds_bytes=32)
+    kfd.dispatch(
+        k_gu,
+        struct.pack("<QQQQQQQ", hb.va, wgb.va, sgb.va, wub.va, sub.va, xb.va, idb.va),
+        grid_x=4 * 32,
+        block_x=32,
+        lds_bytes=32,
+    )
     got_h = hb.read_array(np.float32, 4).astype(np.float64)
 
     def deq_row(w_row, s_row):
@@ -293,26 +305,32 @@ def test_embed_lookup_and_router_and_moe_mxfp4(kfd):
         return vals * np.repeat(scales, 32)
 
     xd = x.astype(np.float64)
-    ref_h = np.array([
-        (lambda g, u: (g / (1.0 + math.exp(-g))) * u)(
-            float(deq_row(wg[m], sg[m]) @ xd),
-            float(deq_row(wu[m], su[m]) @ xd),
-        )
-        for m in range(4)
-    ])
+    ref_h = np.array(
+        [
+            (lambda g, u: (g / (1.0 + math.exp(-g))) * u)(  # noqa: PLC3002 - g and u are evaluated once each
+                float(deq_row(wg[m], sg[m]) @ xd),
+                float(deq_row(wu[m], su[m]) @ xd),
+            )
+            for m in range(4)
+        ]
+    )
     np.testing.assert_allclose(got_h, ref_h, atol=5e-4, rtol=5e-4)
 
     # Now test DN accum on 4 rows with known h_in[0, :]
     h_full = rng.standard_normal(2048).astype(np.float32) * 0.05
     hb.write_array(h_full)
-    yb = kfd.alloc(y0.nbytes); yb.write_array(y0)
+    yb = kfd.alloc(y0.nbytes)
+    yb.write_array(y0)
     wdb, sdb = kfd.alloc(wd.nbytes), kfd.alloc(sd.nbytes)
-    wdb.write_array(wd.ravel()); sdb.write_array(sd.ravel())
-    kfd.dispatch(k_dn, struct.pack("<QQQQQQ", yb.va, wdb.va, sdb.va, hb.va, idb.va, wb.va),
-                 grid_x=4 * 32, block_x=32, lds_bytes=32)
+    wdb.write_array(wd.ravel())
+    sdb.write_array(sd.ravel())
+    kfd.dispatch(
+        k_dn,
+        struct.pack("<QQQQQQ", yb.va, wdb.va, sdb.va, hb.va, idb.va, wb.va),
+        grid_x=4 * 32,
+        block_x=32,
+        lds_bytes=32,
+    )
     got_y = yb.read_array(np.float32, 4).astype(np.float64)
-    ref_y = np.array([
-        float(y0[m]) + 0.75 * float(deq_row(wd[m], sd[m]) @ h_full.astype(np.float64))
-        for m in range(4)
-    ])
+    ref_y = np.array([float(y0[m]) + 0.75 * float(deq_row(wd[m], sd[m]) @ h_full.astype(np.float64)) for m in range(4)])
     np.testing.assert_allclose(got_y, ref_y, atol=5e-4, rtol=5e-4)

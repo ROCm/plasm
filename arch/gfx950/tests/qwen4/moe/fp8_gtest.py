@@ -14,6 +14,7 @@ step). GDN: y vs the float64 dot of independent random hq / hs: the gfx950 fp8
 MFMA (16x16x128) sums its 128 products with less than f32 precision (measured
 median rel err 2.3e-5, max abs / max|ref| 8.5e-5): pass rule < 2e-4.
 """
+
 import sys
 from pathlib import Path
 
@@ -22,8 +23,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg  # noqa: E402
-from fp8_test import F8, EMBD, FF, NUSED, bdot, gen_w, quant, silu, acts  # noqa: E402
+from fp8_test import EMBD, F8, FF, NUSED, acts, bdot, gen_w, quant, silu
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 JOB = HERE.parents[2] / "engines" / "qwen4" / "jobs" / "moe_fp8g"
@@ -32,11 +33,11 @@ GGU_LDS, GDN_LDS, TILE = 81920, 70144, 128
 
 def tables(ids):
     """F's sort: cnt, off[257], pick (sorted by expert, stable in t), tiles."""
-    T = ids.shape[0]
+    ids.shape[0]
     flat = ids.reshape(-1)
     cnt = np.bincount(flat, minlength=256).astype(np.uint32)
     off = np.concatenate([[0], np.cumsum(cnt)]).astype(np.uint32)
-    pick = np.argsort(flat, kind="stable").astype(np.uint32)    # pick id t*8+slot
+    pick = np.argsort(flat, kind="stable").astype(np.uint32)  # pick id t*8+slot
     tiles = []
     for e in range(256):
         for p0 in range(int(off[e]), int(off[e + 1]), TILE):
@@ -58,21 +59,45 @@ def build():
     P = 8 * T
     pr = np.arange(1, 13) ** 3.0
     ids = np.stack([rng.choice(12, NUSED, replace=False, p=pr / pr.sum()) for _ in range(T)]).astype(np.uint32)
-    cnt, off, pick, tiles, tab = tables(ids)
+    _cnt, off, pick, tiles, tab = tables(ids)
     maxt = P // TILE + 12
     x = acts(T, EMBD, rng)
     xq, xs = quant(x)
     xqb = xq.astype(F8).view(np.uint8)
-    o = dict(wg=j.buf(wg.view(np.uint8).reshape(-1)), sg=j.buf(sg), wd=j.buf(wd.view(np.uint8).reshape(-1)),
-             sd=j.buf(sd), xq=j.buf(xqb), xs=j.buf(xs), tab=j.buf(tab), off=j.buf(off), pick=j.buf(pick))
+    o = {
+        "wg": j.buf(wg.view(np.uint8).reshape(-1)),
+        "sg": j.buf(sg),
+        "wd": j.buf(wd.view(np.uint8).reshape(-1)),
+        "sd": j.buf(sd),
+        "xq": j.buf(xqb),
+        "xs": j.buf(xs),
+        "tab": j.buf(tab),
+        "off": j.buf(off),
+        "pick": j.buf(pick),
+    }
     hq, hs = j.buf(P * FF), j.buf(P * 16)
-    ka = (Kernarg().ptr(hq).ptr(hs).ptr(o["wg"]).ptr(o["wg"] + FF * EMBD).ptr(o["xq"]).ptr(o["xs"])
-          .ptr(o["tab"]).ptr(o["off"]).ptr(o["pick"]).ptr(o["sg"]).ptr(o["sg"] + 256).u32(P).u32(0))
+    ka = (
+        Kernarg()
+        .ptr(hq)
+        .ptr(hs)
+        .ptr(o["wg"])
+        .ptr(o["wg"] + FF * EMBD)
+        .ptr(o["xq"])
+        .ptr(o["xs"])
+        .ptr(o["tab"])
+        .ptr(o["off"])
+        .ptr(o["pick"])
+        .ptr(o["sg"])
+        .ptr(o["sg"] + 256)
+        .u32(P)
+        .u32(0)
+    )
     j.launch(kg, ka, grid_x=maxt * 4 * 512, block_x=512, lds=GGU_LDS)
     # reference h per sorted q
     href = np.zeros((P, FF))
     for q in range(P):
-        pid = int(pick[q]); t, e = pid >> 3, int(ids[pid >> 3, pid & 7])
+        pid = int(pick[q])
+        t, e = pid >> 3, int(ids[pid >> 3, pid & 7])
         g = bdot(wg[e], sg[e], xq[t], xs[t])
         u = bdot(wg[e + 1], sg[e + 1], xq[t], xs[t])
         href[q] = silu(g) * u
@@ -82,16 +107,26 @@ def build():
     hq2 = j.buf(hq2f.astype(F8).view(np.uint8))
     hs2o = j.buf(hs2)
     y = j.buf(P * EMBD * 4)
-    ka = (Kernarg().ptr(y).ptr(o["wd"]).ptr(hq2).ptr(hs2o).ptr(o["tab"]).ptr(o["off"]).ptr(o["pick"])
-          .ptr(o["sd"]))
+    ka = Kernarg().ptr(y).ptr(o["wd"]).ptr(hq2).ptr(hs2o).ptr(o["tab"]).ptr(o["off"]).ptr(o["pick"]).ptr(o["sd"])
     j.launch(kd, ka, grid_x=maxt * 8 * 512, block_x=512, lds=GDN_LDS)
     yref = np.zeros((P, EMBD))
     for q in range(P):
-        pid = int(pick[q]); e = int(ids[pid >> 3, pid & 7])
+        pid = int(pick[q])
+        e = int(ids[pid >> 3, pid & 7])
         yref[pid] = bdot(wd[e], sd[e], hq2f[q], hs2[q])
     j.write(JOB / "job.bin")
-    np.savez(JOB / "meta.npz", hq=hq, hs=hs, y=y, P=P, hqr=hqr.astype(F8).view(np.uint8), hsr=hsr,
-             hqrf=hqr, yref=yref, ntile=len(tiles))
+    np.savez(
+        JOB / "meta.npz",
+        hq=hq,
+        hs=hs,
+        y=y,
+        P=P,
+        hqr=hqr.astype(F8).view(np.uint8),
+        hsr=hsr,
+        hqrf=hqr,
+        yref=yref,
+        ntile=len(tiles),
+    )
     print(f"wrote {JOB}/job.bin: T {T}, P {P}, {len(tiles)} tiles, {len(j.img) / 2**20:.1f} MiB")
 
 
@@ -109,8 +144,10 @@ def check():
     deqr = m["hqrf"].astype(np.float64) * np.repeat(hsr, 128, 1)
     rd = np.abs(deq - deqr).max() / np.abs(deqr).max()
     ok_g = rs < 1e-2 and nb <= P * FF * 1e-2 and rd < 1 / 16
-    print(f"ggu: hs maxrel/max {rs:.2e}  hq bytes differ {nb} / {P * FF}  dequant maxabs/max {rd:.2e}  "
-          f"{'PASS' if ok_g else 'FAIL'}")
+    print(
+        f"ggu: hs maxrel/max {rs:.2e}  hq bytes differ {nb} / {P * FF}  dequant maxabs/max {rd:.2e}  "
+        f"{'PASS' if ok_g else 'FAIL'}"
+    )
     yr = m["yref"]
     ry = np.abs(y - yr).max() / np.abs(yr).max()
     ok_d = np.isfinite(y).all() and ry < 2e-4

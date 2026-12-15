@@ -9,6 +9,7 @@ no FMA) with the C-version clamps (pred >= V -> 0, candidate id >= V skipped).
     (host) arch/gfx950/tests/ktest/ktest_remote.sh <dir>/jobs/select       (KTEST_VRAM=1 for _t, _te)
     python3 select_test.py check
 """
+
 import sys
 from pathlib import Path
 
@@ -16,12 +17,12 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 V = 5000
 R = 256
-NEG = np.float32(-(2.0 ** 99))
+NEG = np.float32(-(2.0**99))
 
 
 def bf16_to_f32(u16):
@@ -40,16 +41,16 @@ def ref_walk(anchor, hp, ids, vals, pcb, scb, V):
     for e in range(7):
         if pred >= V:
             pred = 0
-        pvec = bf16_to_f32(pcb[pred]) * hp[e + 1]                    # f32 * f32 -> f32
+        pvec = bf16_to_f32(pcb[pred]) * hp[e + 1]  # f32 * f32 -> f32
         best, tok = NEG, 0
         for c in range(16):
             cid = int(ids[e, c])
             if cid >= V:
                 continue
-            prod = pvec * bf16_to_f32(scb[cid])                     # rounded mul
+            prod = pvec * bf16_to_f32(scb[cid])  # rounded mul
             a = np.zeros(4, np.float32)
             for k in range(64):
-                a = a + prod[4 * k:4 * k + 4]                       # rounded add, d ascending
+                a = a + prod[4 * k : 4 * k + 4]  # rounded add, d ascending
             dot = np.float32(np.float32(a[0] + a[2]) + np.float32(a[1] + a[3]))
             s = np.float32(dot + vals[e, c])
             if s > best:
@@ -68,7 +69,7 @@ def make_cases(rng):
         ids = rng.integers(0, V, (7, 16)).astype(np.uint32)
         vals = (10 + 2 * rng.standard_normal((7, 16))).astype(np.float32)
         anchor = int(rng.integers(0, V))
-        d = dict(name=name, hp=hp, ids=ids, vals=vals, anchor=anchor)
+        d = {"name": name, "hp": hp, "ids": ids, "vals": vals, "anchor": anchor}
         d.update(kw)
         return d
 
@@ -138,12 +139,15 @@ def near_ties(rng, cases, pcb, scb):
                 prod = pvec * bf16_to_f32(scb[ids[e, c]])
                 a = np.zeros(4, np.float32)
                 for k in range(64):
-                    a = a + prod[4 * k:4 * k + 4]
+                    a = a + prod[4 * k : 4 * k + 4]
                 dot = np.float32(np.float32(a[0] + a[2]) + np.float32(a[1] + a[3]))
                 vals[e, c] = np.float32(10.0) - dot
-                vals[e, c] = np.nextafter(vals[e, c], np.float32(rng.choice([-1e9, 1e9])), dtype=np.float32) \
-                    if rng.random() < 0.3 else vals[e, c]
-            sub = dict(hp=hp, ids=ids, vals=vals)
+                vals[e, c] = (
+                    np.nextafter(vals[e, c], np.float32(rng.choice([-1e9, 1e9])), dtype=np.float32)
+                    if rng.random() < 0.3
+                    else vals[e, c]
+                )
+            sub = {"hp": hp, "ids": ids, "vals": vals}
             pred = ref_walk(anchor, hp, ids, vals, pcb, scb, V)[0][e + 1]
         cases.append(dict(name=f"near tie {i}", anchor=anchor, **sub))
 
@@ -151,7 +155,7 @@ def near_ties(rng, cases, pcb, scb):
 def codebooks(rng):
     pcb = f32_to_bf16(0.05 * rng.standard_normal((V, R)).astype(np.float32))
     scb = f32_to_bf16(0.05 * rng.standard_normal((V, R)).astype(np.float32))
-    scb[1:17] = 0                       # zero succ rows for the tie cases
+    scb[1:17] = 0  # zero succ rows for the tie cases
     return pcb, scb
 
 
@@ -171,7 +175,7 @@ def build():
         j.launch(kb, ka, grid_x=64, block_x=64, lds=124992)
     d = HERE / "jobs" / "select"
     j.write(d / "job.bin")
-    np.save(d / "cases.npy", np.array([dict(pcb=pcb, scb=scb, cases=cases)], dtype=object), allow_pickle=True)
+    np.save(d / "cases.npy", np.array([{"pcb": pcb, "scb": scb, "cases": cases}], dtype=object), allow_pickle=True)
     print("wrote", d / "job.bin", len(cases), "cases")
 
 
@@ -181,7 +185,7 @@ def check():
     out = Job.read(d / "out.bin")
     nf = 0
     for c in meta["cases"]:
-        ref, sc = ref_walk(c["anchor"], c["hp"], c["ids"], c["vals"], meta["pcb"], meta["scb"], V)
+        ref, _sc = ref_walk(c["anchor"], c["hp"], c["ids"], c["vals"], meta["pcb"], meta["scb"], V)
         got = [int(x) for x in Job.view(out, c["oo"], np.uint32, 8)]
         ok = got == ref
         nf += not ok
@@ -214,7 +218,7 @@ def buildtime():
         j.launch(kb, kas[i], grid_x=64, block_x=64, lds=124992, queued=True, mark=(i == 0))
     d = HERE / "jobs" / "select_t"
     j.write(d / "job.bin")
-    je = Job()                                                       # dispatch floor
+    je = Job()  # dispatch floor
     ke = je.blob((KB / "k_empty.bin").read_bytes())
     for i in range(n):
         je.launch(ke, Kernarg().u64(0), grid_x=64, block_x=64, queued=True, mark=(i == 0))

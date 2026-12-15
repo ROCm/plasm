@@ -12,6 +12,7 @@ gfx950 changes of notes/moe.md. Weights: random GGML blocks (valid f16 d),
 activations: Q8_1 (f32 d, f32 s = d*sum(q), 32 x i8). The reference is the
 exact float64 dot of the dequantized weights and the dequantized Q8_1 input.
 """
+
 import sys
 from pathlib import Path
 
@@ -19,13 +20,13 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 KV = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float64)
 BB = {"q4k": 144, "q5k": 176, "q6k": 210, "iq4xs": 136}
 EMBD, FF, NUSED = 2048, 512, 8
-DN_B128_LDS = {"q5k": 33408, "q6k": 33408}   # k_moe_dn_*_b128 launch: (EMBD/4)*512 / 512 / lds
+DN_B128_LDS = {"q5k": 33408, "q6k": 33408}  # k_moe_dn_*_b128 launch: (EMBD/4)*512 / 512 / lds
 # k_moe_gu_*_b128 perf versions: 72-B kernarg (+64 out_q8), launch (B*8)*16*512 / 512 / lds
 GU_B128_LDS = {"q4k": 16896, "q5k": 16896, "iq4xs": 16896}
 
@@ -82,14 +83,16 @@ def deq_blocks(fmt, b):
         d = f16v(b[:, 208:210])
         l = np.arange(32)
         for hn in range(2):
-            L, H = ql[:, 64 * hn:64 * hn + 64], qh[:, 32 * hn:32 * hn + 32]
-            q = [(L[:, 0:32] & 15) | (((H >> 0) & 3) << 4),
-                 (L[:, 32:64] & 15) | (((H >> 2) & 3) << 4),
-                 (L[:, 0:32] >> 4) | (((H >> 4) & 3) << 4),
-                 (L[:, 32:64] >> 4) | (((H >> 6) & 3) << 4)]
+            L, H = ql[:, 64 * hn : 64 * hn + 64], qh[:, 32 * hn : 32 * hn + 32]
+            q = [
+                (L[:, 0:32] & 15) | (((H >> 0) & 3) << 4),
+                (L[:, 32:64] & 15) | (((H >> 2) & 3) << 4),
+                (L[:, 0:32] >> 4) | (((H >> 4) & 3) << 4),
+                (L[:, 32:64] >> 4) | (((H >> 6) & 3) << 4),
+            ]
             for c in range(4):
                 s = sc[:, 8 * hn + 2 * c + (l >> 4)]
-                out[:, 128 * hn + 32 * c:128 * hn + 32 * c + 32] = d[:, None] * s * (q[c] - 32)
+                out[:, 128 * hn + 32 * c : 128 * hn + 32 * c + 32] = d[:, None] * s * (q[c] - 32)
     else:
         d = f16v(b[:, 0:2])
         sh = bi[:, 2] | (bi[:, 3] << 8)
@@ -98,8 +101,8 @@ def deq_blocks(fmt, b):
         for ib in range(8):
             ls = ((sl[:, ib // 2] >> (4 * (ib % 2))) & 15) | (((sh >> (2 * ib)) & 3) << 4)
             dl = d * (ls - 32)
-            out[:, 32 * ib:32 * ib + 16] = dl[:, None] * KV[qs[:, ib] & 15]
-            out[:, 32 * ib + 16:32 * ib + 32] = dl[:, None] * KV[qs[:, ib] >> 4]
+            out[:, 32 * ib : 32 * ib + 16] = dl[:, None] * KV[qs[:, ib] & 15]
+            out[:, 32 * ib + 16 : 32 * ib + 32] = dl[:, None] * KV[qs[:, ib] >> 4]
     return out
 
 
@@ -116,7 +119,7 @@ class Tensor:
 
     def deq(self, e):
         if e not in self._deq:
-            blk = self.raw[e * self.M * self.nsb:(e + 1) * self.M * self.nsb]
+            blk = self.raw[e * self.M * self.nsb : (e + 1) * self.M * self.nsb]
             self._deq[e] = deq_blocks(self.fmt, blk).reshape(self.M, self.K)
         return self._deq[e]
 
@@ -143,12 +146,16 @@ def dedup(ids):
         for s in range(ids.shape[1]):
             e = int(ids[t, s])
             if e not in u_ids:
-                u_ids.append(e); u_mask.append(0); u_slots.append(0)
+                u_ids.append(e)
+                u_mask.append(0)
+                u_slots.append(0)
             u = u_ids.index(e)
             u_mask[u] |= 1 << t
             u_slots[u] |= s << (4 * t)
     n = len(u_ids)
-    a = np.zeros(48, np.uint32); m = np.zeros(48, np.uint32); sl = np.zeros(48, np.uint32)
+    a = np.zeros(48, np.uint32)
+    m = np.zeros(48, np.uint32)
+    sl = np.zeros(48, np.uint32)
     a[:] = 0xFFFFFFFF
     a[:n], m[:n], sl[:n] = u_ids, u_mask, u_slots
     return a, m, sl, n
@@ -163,8 +170,8 @@ class Builder:
     def __init__(self):
         self.j = Job()
         self.k = {}
-        self.cases = []     # (name, out_off, ref)
-        self.exact = []     # (name, off_a, off_b, nbytes): bytes must be equal
+        self.cases = []  # (name, out_off, ref)
+        self.exact = []  # (name, off_a, off_b, nbytes): bytes must be equal
 
     def kern(self, name):
         if name not in self.k:
@@ -180,7 +187,7 @@ def build(group):
     rng = np.random.default_rng(20261211)
     B = Builder()
     j = B.j
-    POOL = 9   # experts used by the dedup tests; up tensor = gate tensor + 1 expert
+    POOL = 9  # experts used by the dedup tests; up tensor = gate tensor + 1 expert
 
     tens = {}
 
@@ -212,28 +219,32 @@ def build(group):
                 io = j.buf(ids)
                 if mode == "gu":
                     y = j.buf(NUSED * FF * 4)
-                    ka = (Kernarg().ptr(y).ptr(t.off).ptr(xo).ptr(io).u64(0)
-                          .u32(FF).u32(EMBD).u32(NUSED).u32(t.stride))
+                    ka = Kernarg().ptr(y).ptr(t.off).ptr(xo).ptr(io).u64(0).u32(FF).u32(EMBD).u32(NUSED).u32(t.stride)
                     ref = np.concatenate([t.deq(int(e)) @ x_deq for e in ids])
                     B.case(f"k_moe_{fmt}", ka, NUSED * FF * 64, 64, y, ref)
                 else:
                     y = j.buf(EMBD * 4)
-                    ka = (Kernarg().ptr(y).ptr(t.off).ptr(xdo).ptr(io).ptr(two)
-                          .u32(EMBD).u32(FF).u32(NUSED).u32(t.stride))
-                    ref = sum(float(tw[s]) * (t.deq(int(ids[s])) @ xd_deq[s * FF:(s + 1) * FF])
-                              for s in range(NUSED))
+                    ka = (
+                        Kernarg().ptr(y).ptr(t.off).ptr(xdo).ptr(io).ptr(two).u32(EMBD).u32(FF).u32(NUSED).u32(t.stride)
+                    )
+                    ref = sum(float(tw[s]) * (t.deq(int(ids[s])) @ xd_deq[s * FF : (s + 1) * FF]) for s in range(NUSED))
                     B.case(f"k_moe_{fmt}", ka, EMBD * 64, 64, y, ref)
 
     def topk(nb, pool=POOL, distinct=False):
-        if distinct:   # nb * 8 different experts (U = 32 for nb = 4)
+        if distinct:  # nb * 8 different experts (U = 32 for nb = 4)
             return rng.choice(pool, nb * NUSED, replace=False).reshape(nb, NUSED).astype(np.uint32)
         return np.stack([rng.choice(pool, NUSED, replace=False) for _ in range(nb)]).astype(np.uint32)
 
     # (n_tok, suffix, expert pool, all distinct): the b128 kernels split the unique
     # experts over 8 waves (u = w + 8k), so also test U ~ 24 and U = 32 (pool BIG).
     BIG = 40
-    VARS = ((6, "", POOL, False), (5, "", POOL, False), (4, "_b128", POOL, False),
-            (4, "_b128", BIG, False), (4, "_b128", BIG, True))
+    VARS = (
+        (6, "", POOL, False),
+        (5, "", POOL, False),
+        (4, "_b128", POOL, False),
+        (4, "_b128", BIG, False),
+        (4, "_b128", BIG, True),
+    )
 
     if group in ("gu", "all"):
         for nb, suf, pool, dis in VARS:
@@ -245,25 +256,33 @@ def build(group):
             for fmt in ("q4k", "q5k", "iq4xs"):
                 t = T(fmt, "gu", pool + 1)
                 out = j.buf(nb * NUSED * FF * 4)
-                ka = (Kernarg().ptr(out).ptr(t.off).ptr(t.off + t.stride).ptr(xo)
-                      .ptr(uao).ptr(umo).ptr(uso).u32(EMBD).u32(t.stride))
+                ka = (
+                    Kernarg()
+                    .ptr(out)
+                    .ptr(t.off)
+                    .ptr(t.off + t.stride)
+                    .ptr(xo)
+                    .ptr(uao)
+                    .ptr(umo)
+                    .ptr(uso)
+                    .u32(EMBD)
+                    .u32(t.stride)
+                )
                 ref = np.zeros(nb * NUSED * FF)
                 for tok in range(nb):
-                    xt = x_deq[tok * EMBD:(tok + 1) * EMBD]
+                    xt = x_deq[tok * EMBD : (tok + 1) * EMBD]
                     for s in range(NUSED):
                         e = int(ids[tok, s])
                         g = t.deq(e) @ xt
                         u = t.deq(e + 1) @ xt
-                        ref[tok * 4096 + s * 512:tok * 4096 + s * 512 + 512] = silu(g) * u
+                        ref[tok * 4096 + s * 512 : tok * 4096 + s * 512 + 512] = silu(g) * u
                 if suf and fmt in GU_B128_LDS:
                     # fused Q8_1 output, checked byte-exact against k_quant_q8_1 on the f32 output
                     nq = nb * NUSED * FF
                     q8, q8r = j.buf(nq // 32 * 40), j.buf(nq // 32 * 40)
                     ka.ptr(q8)
-                    B.case(f"k_moe_gu_{fmt}{suf}", ka, nb * NUSED * 16 * 512, 512, out, ref,
-                           lds=GU_B128_LDS[fmt])
-                    j.launch(B.kern("k_quant_q8_1"), Kernarg().ptr(q8r).ptr(out).u32(nq),
-                             grid_x=nq, block_x=64)
+                    B.case(f"k_moe_gu_{fmt}{suf}", ka, nb * NUSED * 16 * 512, 512, out, ref, lds=GU_B128_LDS[fmt])
+                    j.launch(B.kern("k_quant_q8_1"), Kernarg().ptr(q8r).ptr(out).u32(nq), grid_x=nq, block_x=64)
                     B.exact.append((f"k_moe_gu_{fmt}{suf} q8 U{nu}", q8, q8r, nq // 32 * 40))
                     continue
                 grid = nb * NUSED * FF * 64
@@ -281,27 +300,28 @@ def build(group):
             for fmt in ("q5k", "q6k"):
                 t = T(fmt, "dn", pool)
                 out = j.buf(nb * EMBD * 4)
-                ka = (Kernarg().ptr(out).ptr(t.off).ptr(xo).ptr(two)
-                      .ptr(uao).ptr(umo).ptr(uso).u32(t.stride).u32(nb))
+                ka = Kernarg().ptr(out).ptr(t.off).ptr(xo).ptr(two).ptr(uao).ptr(umo).ptr(uso).u32(t.stride).u32(nb)
                 ref = np.zeros(nb * EMBD)
                 for tok in range(nb):
                     for s in range(NUSED):
                         e = int(ids[tok, s])
-                        xs = x_deq[(tok * NUSED + s) * FF:(tok * NUSED + s + 1) * FF]
-                        ref[tok * EMBD:(tok + 1) * EMBD] += float(tw[tok * NUSED + s]) * (t.deq(e) @ xs)
-                if suf:   # perf version: 4 rows x 8 waves per WG, LDS x
-                    B.case(f"k_moe_dn_{fmt}{suf}", ka, (EMBD // 4) * 512, 512, out, ref,
-                           lds=DN_B128_LDS[fmt])
-                else:     # (a) K-split: grid x2
+                        xs = x_deq[(tok * NUSED + s) * FF : (tok * NUSED + s + 1) * FF]
+                        ref[tok * EMBD : (tok + 1) * EMBD] += float(tw[tok * NUSED + s]) * (t.deq(e) @ xs)
+                if suf:  # perf version: 4 rows x 8 waves per WG, LDS x
+                    B.case(f"k_moe_dn_{fmt}{suf}", ka, (EMBD // 4) * 512, 512, out, ref, lds=DN_B128_LDS[fmt])
+                else:  # (a) K-split: grid x2
                     B.case(f"k_moe_dn_{fmt}{suf}", ka, EMBD * 64, 64, out, ref)
 
     d = HERE / "jobs" / f"moe_{group}"
     j.write(d / "job.bin")
-    np.savez(d / "meta.npz", names=np.array([c[0] for c in B.cases]),
-             offs=np.array([c[1] for c in B.cases]),
-             exact=np.array([c[1:] for c in B.exact], np.int64).reshape(-1, 3),
-             exact_names=np.array([c[0] for c in B.exact]),
-             **{f"ref{i}": c[2] for i, c in enumerate(B.cases)})
+    np.savez(
+        d / "meta.npz",
+        names=np.array([c[0] for c in B.cases]),
+        offs=np.array([c[1] for c in B.cases]),
+        exact=np.array([c[1:] for c in B.exact], np.int64).reshape(-1, 3),
+        exact_names=np.array([c[0] for c in B.exact]),
+        **{f"ref{i}": c[2] for i, c in enumerate(B.cases)},
+    )
     print(f"wrote {d / 'job.bin'}: {len(B.cases)} launches, image {len(j.img) / 2**20:.1f} MiB")
 
 
@@ -321,7 +341,9 @@ def check(group):
         nrm = err.max() / mx if mx > 0 else err.max()
         good = np.isfinite(got).all() and nrm < 1e-4
         ok &= bool(good)
-        print(f"{name:28s} {ref.size:6d} {mx:10.4g} {err.max():10.3g} {rel:10.3g} {nrm:10.3g} {'OK' if good else 'FAIL'}")
+        print(
+            f"{name:28s} {ref.size:6d} {mx:10.4g} {err.max():10.3g} {rel:10.3g} {nrm:10.3g} {'OK' if good else 'FAIL'}"
+        )
     for name, (a, b, n) in zip(meta["exact_names"], meta["exact"]):
         ga, gb = Job.view(out, int(a), np.uint8, int(n)), Job.view(out, int(b), np.uint8, int(n))
         nd = int((ga != gb).sum())

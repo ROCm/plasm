@@ -11,6 +11,7 @@ reference of cur is also reported (sanity, nrm < 1e-4).
 Cases: M=260 combine+shexp (post-FFN), M=260 combine no-shexp (post-attn),
 M=260 norm only (layers 0/1), M=256 combine+shexp (final output mix).
 """
+
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 KG = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
@@ -26,8 +27,12 @@ F32 = np.float32
 EPS_BITS = 0x358637BD
 Q80 = np.dtype([("d", "<f2"), ("qs", "i1", (32,))])
 Q81 = np.dtype([("d", "<f4"), ("s", "<f4"), ("qs", "i1", (32,))])
-CASES = [("M260 comb shexp", 260, "comb", True), ("M260 comb no-shexp", 260, "comb", False),
-         ("M260 norm only", 260, "norm", False), ("M256 comb shexp", 256, "comb", True)]
+CASES = [
+    ("M260 comb shexp", 260, "comb", True),
+    ("M260 comb no-shexp", 260, "comb", False),
+    ("M260 norm only", 260, "norm", False),
+    ("M256 comb shexp", 256, "comb", True),
+]
 
 
 def q80(rng, rows, blocks):
@@ -43,8 +48,10 @@ def dn_grid(M):
 
 def make():
     j = Job()
-    kb = {n: j.blob((KM / f"{n}.bin").read_bytes()) for n in
-          ["k_hc_comb_norm", "k_hc_norm", "k_hc_up_mix_b4", "k_hc_dn_b4", "k_hc_up_mix2_b4"]}
+    kb = {
+        n: j.blob((KM / f"{n}.bin").read_bytes())
+        for n in ["k_hc_comb_norm", "k_hc_norm", "k_hc_up_mix_b4", "k_hc_dn_b4", "k_hc_up_mix2_b4"]
+    }
     kb["k_gemv_q8_b4_k8192"] = j.blob((KG / "k_gemv_q8_b4_k8192.bin").read_bytes())
     checks = []
     rng = np.random.default_rng(4242)
@@ -57,11 +64,24 @@ def make():
         nw = rng.uniform(0.5, 1.5, (4, 2048)).astype(F32)
         wd = q80(rng, M, 256)
         wu = q80(rng, 8192, 8)
-        b = dict(bo=j.buf(bo), inj=j.buf(inj), so=j.buf(so), sg=j.buf(sg), nw=j.buf(nw),
-                 wd=j.buf(wd.tobytes()), wu=j.buf(wu.tobytes()))
+        b = {
+            "bo": j.buf(bo),
+            "inj": j.buf(inj),
+            "so": j.buf(so),
+            "sg": j.buf(sg),
+            "nw": j.buf(nw),
+            "wd": j.buf(wd.tobytes()),
+            "wu": j.buf(wu.tobytes()),
+        }
         # old chain
-        o = dict(res=j.buf(res), xn=j.buf(4 * 8192 * 4), q8=j.buf(4 * 4 * 2560),
-                 lo=j.buf(inj), cur=j.buf(4 * 2048 * 4), cq=j.buf(4 * 2560))
+        o = {
+            "res": j.buf(res),
+            "xn": j.buf(4 * 8192 * 4),
+            "q8": j.buf(4 * 4 * 2560),
+            "lo": j.buf(inj),
+            "cur": j.buf(4 * 2048 * 4),
+            "cq": j.buf(4 * 2560),
+        }
         if mode == "comb":
             ka = Kernarg().ptr(o["res"]).ptr(b["bo"]).ptr(b["inj"])
             ka = ka.ptr(b["so"]).ptr(b["sg"]) if sh else ka.u64(0).u64(0)
@@ -75,8 +95,15 @@ def make():
         ka = Kernarg().ptr(o["cur"]).ptr(o["cq"]).ptr(b["wu"]).ptr(o["lo"]).ptr(o["xn"])
         j.launch(kb["k_hc_up_mix_b4"], ka, grid_x=64 * 1024, block_x=1024, lds=1792)
         # new chain (inject in and out share one buffer, as ACT_HC_LO_INJ in the engine)
-        n = dict(res=j.buf(res), xn=j.buf(4 * 8192 * 4), rn=j.buf(4 * 8192 * 4),
-                 P=j.buf(4 * 4 * 2048), lo=j.buf(inj), cur=j.buf(4 * 2048 * 4), cq=j.buf(4 * 2560))
+        n = {
+            "res": j.buf(res),
+            "xn": j.buf(4 * 8192 * 4),
+            "rn": j.buf(4 * 8192 * 4),
+            "P": j.buf(4 * 4 * 2048),
+            "lo": j.buf(inj),
+            "cur": j.buf(4 * 2048 * 4),
+            "cq": j.buf(4 * 2560),
+        }
         ka = Kernarg().ptr(n["res"])
         ka = ka.ptr(b["bo"]) if mode == "comb" else ka.u64(0)
         ka = ka.ptr(n["lo"])
@@ -99,7 +126,8 @@ def bits(out, off, n):
 def check(out, checks):
     nfail = 0
     for case, M, mode, sh, o, n, res, bo, inj, so, sg, nw, wd, wu in checks:
-        def same(name, a, b, cnt, dt=np.uint32):
+
+        def same(name, a, b, cnt, dt=np.uint32, case=case):
             nonlocal nfail
             x, y = Job.view(out, a, dt, cnt), Job.view(out, b, dt, cnt)
             nd = int((x != y).sum())
@@ -112,6 +140,7 @@ def check(out, checks):
             ok = nd == 0
             nfail += not ok
             print(f"{case:22s} {name:18s} {'PASS' if ok else 'FAIL'}  bit-identical: {msg}")
+
         same("res_hc", o["res"], n["res"], 4 * 8192)
         same("xn", o["xn"], n["xn"], 4 * 8192)
         same("cur", o["cur"], n["cur"], 4 * 2048)
@@ -122,7 +151,9 @@ def check(out, checks):
         lo_old = Job.view(out, o["lo"], F32, 4 * 512).reshape(4, 512)[:, :M]
         nd = int((lo_new.view(np.uint32) != lo_old.view(np.uint32)).sum())
         nfail += nd != 0
-        print(f"{case:22s} {'lo (P sum)':18s} {'PASS' if nd == 0 else 'FAIL'}  bit-identical: {nd}/{lo_old.size} differ")
+        print(
+            f"{case:22s} {'lo (P sum)':18s} {'PASS' if nd == 0 else 'FAIL'}  bit-identical: {nd}/{lo_old.size} differ"
+        )
         if M > 256:
             li = Job.view(out, n["lo"], F32, 4 * 512).reshape(4, 512)[:, 256:260]
             nd = int((li.view(np.uint32) != lo_old[:, 256:260].view(np.uint32)).sum())
@@ -146,7 +177,9 @@ def check(out, checks):
         cur = 0.25 * (xn / (1.0 + np.exp(-g))).sum(1)
         got = Job.view(out, n["cur"], F32, 4 * 2048).reshape(4, 2048)
         nrm = np.linalg.norm(got - cur) / np.linalg.norm(cur)
-        print(f"{case:22s} {'cur vs f64 ref':18s} info  nrm={nrm:.2e} (Q8_1 activation rounding; same for the old chain)")
+        print(
+            f"{case:22s} {'cur vs f64 ref':18s} info  nrm={nrm:.2e} (Q8_1 activation rounding; same for the old chain)"
+        )
     return nfail
 
 

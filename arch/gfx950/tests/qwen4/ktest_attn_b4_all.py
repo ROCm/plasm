@@ -4,8 +4,12 @@
   2. k_idx_select_b4_v2.asm (adaptive 8-wave QSA indexer top-512 block selection)
   3. k_gqa_idx_b4_v3.asm    (128-WG 1-burst Q+K+V_lo+V_hi MFMA-HiLo GQA sparse & dense)
 vs current FP8 MTP_K=3 B=4 baselines (k_qk_norm_rope -DIDX, k_idx_select, k_gqa_gate_fast -DLONG -DIDX)."""
-import struct, subprocess, sys
+
+import struct
+import subprocess
+import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -15,7 +19,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 ATTN_SCALE = float(np.uint32(0x3D800000).view(np.float32))
 ROPE_LOG2_THETA = float(np.uint32(0x41BA0727).view(np.float32))
@@ -61,8 +65,7 @@ def fp32_gqa_oracle(Q, K_u16, V_u16, gate, seq_len, mask_bytes=None):
             idx_list = []
             for b in blks:
                 idx_list.extend([4 * b, 4 * b + 1, 4 * b + 2, 4 * b + 3])
-            for k in range(4 * V, L):
-                idx_list.append(k)
+            idx_list.extend(range(4 * V, L))
             ks = np.array(idx_list, dtype=np.int64)
         else:
             ks = np.arange(L, dtype=np.int64)
@@ -94,7 +97,9 @@ def make_sparse_mask_b4(seq_len: int, rng=None, seed_off=0) -> bytes:
                 blks.sort()
             else:
                 stride = max(1, V // 512)
-                blks = np.array([(b * stride + (t * 7 + seed_off) % max(1, V)) % V for b in range(512)], dtype=np.uint32)
+                blks = np.array(
+                    [(b * stride + (t * 7 + seed_off) % max(1, V)) % V for b in range(512)], dtype=np.uint32
+                )
                 blks.sort()
             # Write bits[64] at +256 and sel[512] at +512
             bits = np.zeros(64, dtype=np.uint32)
@@ -114,15 +119,21 @@ def compile_all(out_dir: Path):
     bins["base_gqa_idx"] = nasm_build(KDIR / "k_gqa_gate_fast.asm", out_dir / "base_gqa_idx.bin", ["-DLONG", "-DIDX"])
 
     # New native B=4 attention kernels
-    bins["dense_b4"] = nasm_build(KDIR / "k_qk_gqa_dense_b4.asm", out_dir / "dense_b4.bin",
-                                  ["-DMAX_NCH=4", "-DNCH1_LIM=256", "-DNCH2_LIM=384"])
-    bins["dense_b4_nch2"] = nasm_build(KDIR / "k_qk_gqa_dense_b4.asm", out_dir / "dense_b4_nch2.bin",
-                                       ["-DMAX_NCH=4", "-DNCH1_LIM=128", "-DNCH2_LIM=384"])
+    bins["dense_b4"] = nasm_build(
+        KDIR / "k_qk_gqa_dense_b4.asm", out_dir / "dense_b4.bin", ["-DMAX_NCH=4", "-DNCH1_LIM=256", "-DNCH2_LIM=384"]
+    )
+    bins["dense_b4_nch2"] = nasm_build(
+        KDIR / "k_qk_gqa_dense_b4.asm",
+        out_dir / "dense_b4_nch2.bin",
+        ["-DMAX_NCH=4", "-DNCH1_LIM=128", "-DNCH2_LIM=384"],
+    )
     bins["idx_sel_b4"] = nasm_build(KDIR / "k_idx_select_b4_v2.asm", out_dir / "idx_sel_b4.bin")
-    bins["gqa_v3_sp16"] = nasm_build(KDIR / "k_gqa_idx_b4_v3.asm", out_dir / "gqa_v3_sp16.bin",
-                                     ["-DMAX_NCH=16", "-DSP_NCH=16"])
-    bins["gqa_v3_sp8"] = nasm_build(KDIR / "k_gqa_idx_b4_v3.asm", out_dir / "gqa_v3_sp8.bin",
-                                    ["-DMAX_NCH=8", "-DSP_NCH=8"])
+    bins["gqa_v3_sp16"] = nasm_build(
+        KDIR / "k_gqa_idx_b4_v3.asm", out_dir / "gqa_v3_sp16.bin", ["-DMAX_NCH=16", "-DSP_NCH=16"]
+    )
+    bins["gqa_v3_sp8"] = nasm_build(
+        KDIR / "k_gqa_idx_b4_v3.asm", out_dir / "gqa_v3_sp8.bin", ["-DMAX_NCH=8", "-DSP_NCH=8"]
+    )
     return bins
 
 
@@ -173,28 +184,87 @@ def build_acc(out_dir: Path, bins):
         b_iq_b, b_il_b = j.buf(bytes(iq_init)), j.buf(bytes(idx_lay_init))
         b_out_b = j.buf(4 * 16 * 256 * 4)
 
-        ka_qkn = (Kernarg().ptr(b_Qtmp).ptr(b_Gtmp).ptr(b_Qfull).ptr(b_Kin).ptr(b_Vin)
-                  .ptr(b_Kc_b).ptr(b_Vc_b).ptr(b_qn).ptr(b_kn)
-                  .u32(base_pos).f32(ROPE_LOG2_THETA)
-                  .ptr(b_qk).ptr(b_iqn).ptr(b_ikn).ptr(b_iq_b).ptr(b_il_b).u64(0))
+        ka_qkn = (
+            Kernarg()
+            .ptr(b_Qtmp)
+            .ptr(b_Gtmp)
+            .ptr(b_Qfull)
+            .ptr(b_Kin)
+            .ptr(b_Vin)
+            .ptr(b_Kc_b)
+            .ptr(b_Vc_b)
+            .ptr(b_qn)
+            .ptr(b_kn)
+            .u32(base_pos)
+            .f32(ROPE_LOG2_THETA)
+            .ptr(b_qk)
+            .ptr(b_iqn)
+            .ptr(b_ikn)
+            .ptr(b_iq_b)
+            .ptr(b_il_b)
+            .u64(0)
+        )
         j.launch(kb_base_qkn, ka_qkn, grid_x=4 * 32 * 256, block_x=256, lds=1024, queued=False)
-        ka_gqa_b = (Kernarg().ptr(b_out_b).ptr(b_Qtmp).ptr(b_Kc_b).ptr(b_Vc_b).ptr(b_Gtmp)
-                    .u32(base_pos + 1).f32(ATTN_SCALE).ptr(b_ws_d_base).u64(0))
+        ka_gqa_b = (
+            Kernarg()
+            .ptr(b_out_b)
+            .ptr(b_Qtmp)
+            .ptr(b_Kc_b)
+            .ptr(b_Vc_b)
+            .ptr(b_Gtmp)
+            .u32(base_pos + 1)
+            .f32(ATTN_SCALE)
+            .ptr(b_ws_d_base)
+            .u64(0)
+        )
         j.launch(kb_base_gqa, ka_gqa_b, grid_x=4 * 2 * 32 * 512, block_x=512, lds=40960, queued=False)
 
         # New fused k_qk_gqa_dense_b4 buffers
         b_Kc_n, b_Vc_n = j.buf(Kc_init.copy()), j.buf(Vc_init.copy())
         b_iq_n, b_il_n = j.buf(bytes(iq_init)), j.buf(bytes(idx_lay_init))
         b_out_n = j.buf(4 * 16 * 256 * 4)
-        ka_n = (Kernarg().ptr(b_out_n).ptr(b_ws_d_new).ptr(b_Qfull).ptr(b_Kin).ptr(b_Vin)
-                .ptr(b_Kc_n).ptr(b_Vc_n).ptr(b_qn).ptr(b_kn)
-                .u32(base_pos).f32(ROPE_LOG2_THETA)
-                .ptr(b_qk).ptr(b_iqn).ptr(b_ikn).ptr(b_iq_n).ptr(b_il_n)
-                .u32(0).f32(ATTN_SCALE))
+        ka_n = (
+            Kernarg()
+            .ptr(b_out_n)
+            .ptr(b_ws_d_new)
+            .ptr(b_Qfull)
+            .ptr(b_Kin)
+            .ptr(b_Vin)
+            .ptr(b_Kc_n)
+            .ptr(b_Vc_n)
+            .ptr(b_qn)
+            .ptr(b_kn)
+            .u32(base_pos)
+            .f32(ROPE_LOG2_THETA)
+            .ptr(b_qk)
+            .ptr(b_iqn)
+            .ptr(b_ikn)
+            .ptr(b_iq_n)
+            .ptr(b_il_n)
+            .u32(0)
+            .f32(ATTN_SCALE)
+        )
         j.launch(kb_dense, ka_n, grid_x=(40 + 4 * 64) * 512, block_x=512, lds=9280, queued=False)
 
-        dense_meta.append((base_pos, Lmax, b_out_b, b_out_n, b_Kc_b, b_Kc_n, b_Vc_b, b_Vc_n,
-                           b_iq_b, b_iq_n, b_il_b, b_il_n, b_Qtmp, b_Gtmp, b_ws_d_new))
+        dense_meta.append(
+            (
+                base_pos,
+                Lmax,
+                b_out_b,
+                b_out_n,
+                b_Kc_b,
+                b_Kc_n,
+                b_Vc_b,
+                b_Vc_n,
+                b_iq_b,
+                b_iq_n,
+                b_il_b,
+                b_il_n,
+                b_Qtmp,
+                b_Gtmp,
+                b_ws_d_new,
+            )
+        )
 
     # ---- 2. k_idx_select_b4_v2 accuracy (0-byte-diff vs base_idx_sel!) ----
     sel_meta = []
@@ -202,8 +272,14 @@ def build_acc(out_dir: Path, bins):
     b_ws_sel_n = j.buf(0x8100)
     for base_pos in (1000, 2050, 2052, 2767, 4096, 8184):
         # Random valid FP8 E4M3 bytes (avoid NaN 0x7F/0xFF by masking exponent bits)
-        q_fp8 = (rng.integers(0, 120, size=(4, 4, 128), dtype=np.uint8) | (rng.integers(0, 2, size=(4, 4, 128), dtype=np.uint8) << 7)).astype(np.uint8)
-        kc_fp8 = (rng.integers(0, 120, size=(2048, 128), dtype=np.uint8) | (rng.integers(0, 2, size=(2048, 128), dtype=np.uint8) << 7)).astype(np.uint8)
+        q_fp8 = (
+            rng.integers(0, 120, size=(4, 4, 128), dtype=np.uint8)
+            | (rng.integers(0, 2, size=(4, 4, 128), dtype=np.uint8) << 7)
+        ).astype(np.uint8)
+        kc_fp8 = (
+            rng.integers(0, 120, size=(2048, 128), dtype=np.uint8)
+            | (rng.integers(0, 2, size=(2048, 128), dtype=np.uint8) << 7)
+        ).astype(np.uint8)
         b_q, b_kc = j.buf(q_fp8), j.buf(kc_fp8)
         b_m_b = j.buf(4 * 4096)
         b_m_n = j.buf(4 * 4096)
@@ -215,10 +291,17 @@ def build_acc(out_dir: Path, bins):
     # Edge cases: all-zero & 500-way tie across top-512 boundary (exercises 4-pass tie-break!)
     for tag_pos, q_e, kc_e in [
         (4096, np.zeros((4, 4, 128), dtype=np.uint8), np.zeros((2048, 128), dtype=np.uint8)),
-        (4096, np.full((4, 4, 128), 0x38, dtype=np.uint8),
-         np.vstack([np.full((300, 128), 0x40, dtype=np.uint8),
+        (
+            4096,
+            np.full((4, 4, 128), 0x38, dtype=np.uint8),
+            np.vstack(
+                [
+                    np.full((300, 128), 0x40, dtype=np.uint8),
                     np.full((500, 128), 0x38, dtype=np.uint8),
-                    np.zeros((1248, 128), dtype=np.uint8)])),
+                    np.zeros((1248, 128), dtype=np.uint8),
+                ]
+            ),
+        ),
     ]:
         b_q, b_kc = j.buf(q_e), j.buf(kc_e)
         b_m_b, b_m_n = j.buf(4 * 4096), j.buf(4 * 4096)
@@ -237,18 +320,18 @@ def build_acc(out_dir: Path, bins):
     b_ws_gqa = j.buf(0x308000)
 
     gqa_cases = [
-        ("dense_L154",  154,  False),
-        ("dense_L512",  512,  False),
+        ("dense_L154", 154, False),
+        ("dense_L512", 512, False),
         ("dense_L1500", 1500, False),
-        ("bnd_p2049",   2050, True),
-        ("sp_p2052",    2053, True),
-        ("sp_p2767",    2768, True),
-        ("sp_p4096",    4097, True),
-        ("sp_p8184",    8185, True),
+        ("bnd_p2049", 2050, True),
+        ("sp_p2052", 2053, True),
+        ("sp_p2767", 2768, True),
+        ("sp_p4096", 4097, True),
+        ("sp_p8184", 8185, True),
         # Back-to-back stress reusing SAME b_ws_gqa!
-        ("stress1_sp",  2768, True),
-        ("stress2_dn",  1024, False),
-        ("stress3_sp",  4097, True),
+        ("stress1_sp", 2768, True),
+        ("stress2_dn", 1024, False),
+        ("stress3_sp", 4097, True),
     ]
     for cname, seq_len, use_mask in gqa_cases:
         Q = (rng.standard_normal((4, 16, 256)) * 0.5).astype(np.float32)
@@ -260,8 +343,7 @@ def build_acc(out_dir: Path, bins):
             b_mask = j.buf(mb)
         else:
             mb, b_mask = None, 0
-        ka = (Kernarg().ptr(b_out).ptr(b_Q).ptr(b_K).ptr(b_V).ptr(b_G)
-              .u32(seq_len).f32(ATTN_SCALE).ptr(b_ws_gqa))
+        ka = Kernarg().ptr(b_out).ptr(b_Q).ptr(b_K).ptr(b_V).ptr(b_G).u32(seq_len).f32(ATTN_SCALE).ptr(b_ws_gqa)
         ka = ka.ptr(b_mask) if use_mask else ka.u64(0)
         j.launch(kb_gqa, ka, grid_x=128 * 512, block_x=512, lds=115712, queued=False)
         ref = fp32_gqa_oracle(Q, K_u16, V_u16, G, seq_len, mb)
@@ -269,7 +351,9 @@ def build_acc(out_dir: Path, bins):
 
     j.write(out_dir / "attn_acc_job.bin")
     np.save(out_dir / "attn_acc_meta.npy", np.array([dense_meta, sel_meta, gqa_meta], dtype=object), allow_pickle=True)
-    print(f"Built attention accuracy job: {len(dense_meta)} dense + {len(sel_meta)} idx_sel + {len(gqa_meta)} gqa_v3 cases")
+    print(
+        f"Built attention accuracy job: {len(dense_meta)} dense + {len(sel_meta)} idx_sel + {len(gqa_meta)} gqa_v3 cases"
+    )
 
 
 def check_acc(out_dir: Path):
@@ -278,8 +362,23 @@ def check_acc(out_dir: Path):
     ok_all = True
 
     print("=== 1. k_qk_gqa_dense_b4 ACCURACY ===")
-    for (base_pos, Lmax, b_ob, b_on, b_Kb, b_Kn, b_Vb, b_Vn,
-         b_iqb, b_iqn, b_ilb, b_iln, b_Qtmp, b_Gtmp, b_ws) in dense_meta:
+    for (
+        base_pos,
+        Lmax,
+        b_ob,
+        b_on,
+        b_Kb,
+        b_Kn,
+        b_Vb,
+        b_Vn,
+        b_iqb,
+        b_iqn,
+        b_ilb,
+        b_iln,
+        b_Qtmp,
+        b_Gtmp,
+        b_ws,
+    ) in dense_meta:
         ob = Job.view(out, b_ob, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
         on = Job.view(out, b_on, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
         Qt = Job.view(out, b_Qtmp, np.float32, 4 * 16 * 256).reshape(4, 16, 256)
@@ -293,14 +392,24 @@ def check_acc(out_dir: Path):
         k_diff = int(np.sum(Kb != Kn))
         k_max_lsb = int(np.max(np.abs(Kb.astype(np.int32) - Kn.astype(np.int32)))) if k_diff > 0 else 0
         v_diff = int(np.sum(Vb != Vn))
-        iq_diff = sum(a != b for a, b in zip(out[b_iqb:b_iqb + 0x800], out[b_iqn:b_iqn + 0x800]))
-        il_diff = sum(a != b for a, b in zip(out[b_ilb:b_ilb + 0x41000], out[b_iln:b_iln + 0x41000]))
+        iq_diff = sum(a != b for a, b in zip(out[b_iqb : b_iqb + 0x800], out[b_iqn : b_iqn + 0x800]))
+        il_diff = sum(a != b for a, b in zip(out[b_ilb : b_ilb + 0x41000], out[b_iln : b_iln + 0x41000]))
         max_vs_ref = float(np.max(np.abs(on - ref)))
         max_vs_base = float(np.max(np.abs(on - ob)))
         ctr_max = int(Job.view(out, b_ws, np.uint32, 64).max())
-        ok = (k_max_lsb <= 1 and k_diff <= 2 and v_diff == 0 and iq_diff == 0 and il_diff == 0 and max_vs_ref < 5e-4 and ctr_max == 0)
-        print(f"  pos={base_pos:4d} max_ref={max_vs_ref:.2e} max_base={max_vs_base:.2e} "
-              f"K(lsb={k_max_lsb})/V/iq/il_diff={k_diff}/{v_diff}/{iq_diff}/{il_diff} ctr={ctr_max} {'PASS' if ok else 'FAIL'}")
+        ok = (
+            k_max_lsb <= 1
+            and k_diff <= 2
+            and v_diff == 0
+            and iq_diff == 0
+            and il_diff == 0
+            and max_vs_ref < 5e-4
+            and ctr_max == 0
+        )
+        print(
+            f"  pos={base_pos:4d} max_ref={max_vs_ref:.2e} max_base={max_vs_base:.2e} "
+            f"K(lsb={k_max_lsb})/V/iq/il_diff={k_diff}/{v_diff}/{iq_diff}/{il_diff} ctr={ctr_max} {'PASS' if ok else 'FAIL'}"
+        )
         ok_all &= ok
 
     print("=== 2. k_idx_select_b4_v2 ACCURACY (bit-exact vs baseline) ===")
@@ -309,7 +418,7 @@ def check_acc(out_dir: Path):
         mn = out[b_mn : b_mn + 4 * 4096]
         ndiff = sum(a != b for a, b in zip(mb, mn))
         ctr_max = int(Job.view(out, b_ws + 0x8000, np.uint32, 4).max())
-        ok = (ndiff == 0 and ctr_max == 0)
+        ok = ndiff == 0 and ctr_max == 0
         print(f"  pos={base_pos:4d} byte_diff={ndiff} ctr={ctr_max} {'PASS' if ok else 'FAIL'}")
         ok_all &= ok
 
@@ -320,7 +429,7 @@ def check_acc(out_dir: Path):
         rms = float(np.sqrt(np.mean((got - ref) ** 2)))
         nans = int(np.sum(~np.isfinite(got)))
         ctr_max = int(Job.view(out, b_ws, np.uint32, 512).max())
-        ok = (nans == 0 and mabs < 5e-4 and ctr_max == 0)
+        ok = nans == 0 and mabs < 5e-4 and ctr_max == 0
         print(f"  {cname:14s} max_abs={mabs:.2e} rms={rms:.2e} nans={nans} ctr={ctr_max} {'PASS' if ok else 'FAIL'}")
         ok_all &= ok
 
@@ -355,12 +464,38 @@ def build_time(out_dir: Path, bins):
         ws = j.buf(0x308000)
         for r in range(40):
             s = r % nslots
-            ka1 = (Kernarg().ptr(Qtmp).ptr(Gtmp).ptr(Qfull).ptr(Kin).ptr(Vin)
-                   .ptr(Kpool + s * kv_slot).ptr(Vpool + s * kv_slot).ptr(qn).ptr(kn)
-                   .u32(base_pos).f32(ROPE_LOG2_THETA)
-                   .ptr(qk).ptr(iqn).ptr(ikn).ptr(iq).ptr(il).u64(0))
-            ka2 = (Kernarg().ptr(Out).ptr(Qtmp).ptr(Kpool + s * kv_slot).ptr(Vpool + s * kv_slot).ptr(Gtmp)
-                   .u32(base_pos + 1).f32(ATTN_SCALE).ptr(ws).u64(0))
+            ka1 = (
+                Kernarg()
+                .ptr(Qtmp)
+                .ptr(Gtmp)
+                .ptr(Qfull)
+                .ptr(Kin)
+                .ptr(Vin)
+                .ptr(Kpool + s * kv_slot)
+                .ptr(Vpool + s * kv_slot)
+                .ptr(qn)
+                .ptr(kn)
+                .u32(base_pos)
+                .f32(ROPE_LOG2_THETA)
+                .ptr(qk)
+                .ptr(iqn)
+                .ptr(ikn)
+                .ptr(iq)
+                .ptr(il)
+                .u64(0)
+            )
+            ka2 = (
+                Kernarg()
+                .ptr(Out)
+                .ptr(Qtmp)
+                .ptr(Kpool + s * kv_slot)
+                .ptr(Vpool + s * kv_slot)
+                .ptr(Gtmp)
+                .u32(base_pos + 1)
+                .f32(ATTN_SCALE)
+                .ptr(ws)
+                .u64(0)
+            )
             j.launch(kb_qkn, ka1, grid_x=4 * 32 * 256, block_x=256, lds=1024, queued=True, mark=(r == 10))
             j.launch(kb_gqa, ka2, grid_x=4 * 2 * 32 * 512, block_x=512, lds=40960, queued=True)
         j.write(out_dir / f"t_base_dense_p{base_pos}.bin")
@@ -382,23 +517,46 @@ def build_time(out_dir: Path, bins):
             ws = j.buf(0x308000)
             for r in range(40):
                 s = r % nslots
-                ka = (Kernarg().ptr(Out).ptr(ws).ptr(Qfull).ptr(Kin).ptr(Vin)
-                      .ptr(Kpool + s * kv_slot).ptr(Vpool + s * kv_slot).ptr(qn).ptr(kn)
-                      .u32(base_pos).f32(ROPE_LOG2_THETA)
-                      .ptr(qk).ptr(iqn).ptr(ikn).ptr(iq).ptr(il).u32(0).f32(ATTN_SCALE))
+                ka = (
+                    Kernarg()
+                    .ptr(Out)
+                    .ptr(ws)
+                    .ptr(Qfull)
+                    .ptr(Kin)
+                    .ptr(Vin)
+                    .ptr(Kpool + s * kv_slot)
+                    .ptr(Vpool + s * kv_slot)
+                    .ptr(qn)
+                    .ptr(kn)
+                    .u32(base_pos)
+                    .f32(ROPE_LOG2_THETA)
+                    .ptr(qk)
+                    .ptr(iqn)
+                    .ptr(ikn)
+                    .ptr(iq)
+                    .ptr(il)
+                    .u32(0)
+                    .f32(ATTN_SCALE)
+                )
                 j.launch(kb_d, ka, grid_x=(40 + 4 * 64) * 512, block_x=512, lds=9280, queued=True, mark=(r == 10))
             j.write(out_dir / f"t_{dtag}_p{base_pos}.bin")
 
     # ---- 2. Sparse timing: idx_select + gqa_idx (baseline vs new) at p=2767, 4096, 8184 ----
     rng_t = np.random.default_rng(7777)
-    q_real = (rng_t.integers(32, 96, size=(4, 4, 128), dtype=np.uint8) | (rng_t.integers(0, 2, size=(4, 4, 128), dtype=np.uint8) << 7)).astype(np.uint8)
-    kc_real = (rng_t.integers(32, 96, size=(2048, 128), dtype=np.uint8) | (rng_t.integers(0, 2, size=(2048, 128), dtype=np.uint8) << 7)).astype(np.uint8)
+    q_real = (
+        rng_t.integers(32, 96, size=(4, 4, 128), dtype=np.uint8)
+        | (rng_t.integers(0, 2, size=(4, 4, 128), dtype=np.uint8) << 7)
+    ).astype(np.uint8)
+    kc_real = (
+        rng_t.integers(32, 96, size=(2048, 128), dtype=np.uint8)
+        | (rng_t.integers(0, 2, size=(2048, 128), dtype=np.uint8) << 7)
+    ).astype(np.uint8)
     for base_pos in (2767, 4096, 8184):
         seq_len = base_pos + 1
         # idx_select baseline vs new with realistic random FP8 (40 distinct KC slots = 10 MiB)
         for stag, bname, grid_x, blk, lds_s in [
             ("base_sel", "base_idx_sel", 4 * 32 * 256, 256, 4352),
-            ("new_sel",  "idx_sel_b4",   4 * 16 * 512, 512, 11776),
+            ("new_sel", "idx_sel_b4", 4 * 16 * 512, 512, 11776),
         ]:
             j = Job()
             kb = j.blob(bins[bname].read_bytes())
@@ -417,8 +575,8 @@ def build_time(out_dir: Path, bins):
         mb = make_sparse_mask_b4(seq_len)
         for gtag, bname, grid_x, lds in [
             ("base_gqa", "base_gqa_idx", 4 * 2 * 32 * 512, 40960),
-            ("new_sp16", "gqa_v3_sp16",  128 * 512,        115712),
-            ("new_sp8",  "gqa_v3_sp8",   64 * 512,         115712),
+            ("new_sp16", "gqa_v3_sp16", 128 * 512, 115712),
+            ("new_sp8", "gqa_v3_sp8", 64 * 512, 115712),
         ]:
             j = Job()
             kb = j.blob(bins[bname].read_bytes())
@@ -429,8 +587,18 @@ def build_time(out_dir: Path, bins):
             b_m = j.buf(mb)
             for r in range(40):
                 s = r % nslots
-                ka = (Kernarg().ptr(Out).ptr(Q).ptr(Kpool + s * kv_slot).ptr(Vpool + s * kv_slot).ptr(G)
-                      .u32(seq_len).f32(ATTN_SCALE).ptr(ws).ptr(b_m))
+                ka = (
+                    Kernarg()
+                    .ptr(Out)
+                    .ptr(Q)
+                    .ptr(Kpool + s * kv_slot)
+                    .ptr(Vpool + s * kv_slot)
+                    .ptr(G)
+                    .u32(seq_len)
+                    .f32(ATTN_SCALE)
+                    .ptr(ws)
+                    .ptr(b_m)
+                )
                 j.launch(kb, ka, grid_x=grid_x, block_x=512, lds=lds, queued=True, mark=(r == 10))
             j.write(out_dir / f"t_{gtag}_p{base_pos}.bin")
 

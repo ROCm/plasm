@@ -9,6 +9,7 @@ Tolerances: iu8 kernels |y - ref| <= 1e-5 * sum_k |x_k w_k| (f32 epilogue sums; 
 bf16 kernels 4e-5 * sum|x w| (x split into two bf16: |x - hi - lo| <= 2^-16 |x|); SwiGLU+Q8_1 output within
 half a quantization step plus 1e-4 of the block max; integer outputs (grouping) exact.
 """
+
 import ctypes
 import json
 import math
@@ -20,19 +21,21 @@ import sys
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, '..', 'gen'))
-import pfemu  # noqa: E402
-import pfgen  # noqa: E402
+sys.path.insert(0, os.path.join(HERE, "..", "gen"))
+from pathlib import Path
 
-NANB = struct.pack('<I', 0x7FC00000)
-TID = {'Q4_0': 2, 'Q8_0': 8, 'Q4_K': 12, 'Q5_K': 13, 'Q6_K': 14, 'IQ4_XS': 23}
+import pfemu
+import pfgen
+
+NANB = struct.pack("<I", 0x7FC00000)
+TID = {"Q4_0": 2, "Q8_0": 8, "Q4_K": 12, "Q5_K": 13, "Q6_K": 14, "IQ4_XS": 23}
 
 
 class Ref:
     def __init__(self, so):
         L = ctypes.CDLL(so)
         self.L = L
-        P, I, D = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_double)
+        P, I, _D = ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_double)
         L.pf_quant_q8_1.argtypes = [P, P, I]
         L.pf_ref_mm_q8.argtypes = [P, I, I, I, P, I, P, I]
         L.pf_ref_mm_q8_abs.argtypes = [P, I, I, I, P, I, P, I]
@@ -52,14 +55,14 @@ class Ref:
         xb = ctypes.create_string_buffer(X, len(X))
         wb = ctypes.create_string_buffer(W, len(W))
         (self.L.pf_ref_mm_q8_abs if absv else self.L.pf_ref_mm_q8)(xb, C, K, t, wb, N, Y, N)
-        return [list(Y[m * N:(m + 1) * N]) for m in range(C)]
+        return [list(Y[m * N : (m + 1) * N]) for m in range(C)]
 
     def mm_bf16(self, X, C, K, W, N):
         Y = (ctypes.c_double * (C * N))()
         xb = ctypes.create_string_buffer(X, len(X))
         wb = ctypes.create_string_buffer(W, len(W))
         self.L.pf_ref_mm_bf16(xb, C, K, wb, N, Y, N)
-        return [list(Y[m * N:(m + 1) * N]) for m in range(C)]
+        return [list(Y[m * N : (m + 1) * N]) for m in range(C)]
 
     def group(self, ids, w, C):
         ib = (ctypes.c_uint32 * (C * 8))(*ids)
@@ -82,8 +85,8 @@ def check_q8_block(G, U, GB, UB, base, Hb, o):
     scale follows its own amax, so the budget is half a step + eh_i + max(eh) (scale shift)."""
     hd = [silu(G[i]) * U[i] for i in range(32)]
     eh = [1e-5 * (1.1 * GB[i] * abs(U[i]) + abs(silu(G[i])) * UB[i]) + 1e-6 * abs(hd[i]) for i in range(32)]
-    d, s = struct.unpack_from('<ff', Hb, o)
-    q = struct.unpack_from('<32b', Hb, o + 8)
+    d, s = struct.unpack_from("<ff", Hb, o)
+    q = struct.unpack_from("<32b", Hb, o + 8)
     amax = max(abs(v) for v in hd)
     meh = max(eh)
     bad, worst = 0, 0.0
@@ -100,41 +103,41 @@ def check_q8_block(G, U, GB, UB, base, Hb, o):
 
 
 def f16b(x):
-    return struct.pack('<e', x)
+    return struct.pack("<e", x)
 
 
 def rand_blocks(t, nblk, rng):
-    bb = pfgen.FMT[t]['bb']
+    bb = pfgen.FMT[t]["bb"]
     out = bytearray(rng.getrandbits(8) for _ in range(nblk * bb))
     for i in range(nblk):
         b = i * bb
-        if t in ('Q4_0', 'Q8_0'):
-            out[b:b + 2] = f16b(rng.uniform(-0.02, 0.02))
-        elif t == 'IQ4_XS':
-            out[b:b + 2] = f16b(rng.uniform(-0.0005, 0.0005))
-        elif t in ('Q4_K', 'Q5_K'):
-            out[b:b + 2] = f16b(rng.uniform(1e-4, 4e-3))
-            out[b + 2:b + 4] = f16b(rng.uniform(1e-4, 4e-3))
-        elif t == 'Q6_K':
-            out[b + 208:b + 210] = f16b(rng.uniform(1e-4, 2e-3))
+        if t in ("Q4_0", "Q8_0"):
+            out[b : b + 2] = f16b(rng.uniform(-0.02, 0.02))
+        elif t == "IQ4_XS":
+            out[b : b + 2] = f16b(rng.uniform(-0.0005, 0.0005))
+        elif t in ("Q4_K", "Q5_K"):
+            out[b : b + 2] = f16b(rng.uniform(1e-4, 4e-3))
+            out[b + 2 : b + 4] = f16b(rng.uniform(1e-4, 4e-3))
+        elif t == "Q6_K":
+            out[b + 208 : b + 210] = f16b(rng.uniform(1e-4, 2e-3))
     return bytes(out)
 
 
 def rand_matrix(t, N, K, rng):
-    return rand_blocks(t, N * K // pfgen.FMT[t]['qk'], rng)
+    return rand_blocks(t, N * K // pfgen.FMT[t]["qk"], rng)
 
 
 def pack_kargs(man, vals):
-    buf = bytearray(man['karg_size'])
-    for off, size, name in man['kargs']:
-        if name == 'pad':
+    buf = bytearray(man["karg_size"])
+    for off, size, name in man["kargs"]:
+        if name == "pad":
             continue
-        struct.pack_into('<Q' if size == 8 else '<I', buf, off, vals[name])
+        struct.pack_into("<Q" if size == 8 else "<I", buf, off, vals[name])
     return bytes(buf)
 
 
 def readf(mem, base, n):
-    return list(struct.unpack('<%df' % n, bytes(mem.region(base)[:4 * n])))
+    return list(struct.unpack("<%df" % n, bytes(mem.region(base)[: 4 * n])))
 
 
 class Fail(Exception):
@@ -145,7 +148,7 @@ def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False):
     worst = 0.0
     nbad = 0
     for g, r, b in zip(got, ref, bnd):
-        if g != g:
+        if math.isnan(g):
             nbad += 1
             continue
         e = abs(g - r) / (b + 1e-30)
@@ -157,63 +160,63 @@ def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False):
 
 # ------------------------------------------------------------------------------------------------
 def test_dense(name, man, text, ref, rng, quick):
-    cfg = man['cfg']
-    K, segs, TM, CMAX = cfg['K'], cfg['segs'], cfg['TM'], cfg['CMAX']
-    epi = cfg['epi']
+    cfg = man["cfg"]
+    K, segs, TM, CMAX = cfg["K"], cfg["segs"], cfg["TM"], cfg["CMAX"]
+    epi = cfg["epi"]
     BM = 16 * TM
     MB = CMAX // BM
-    C = BM + 9 if BM + 9 <= CMAX else CMAX - 7          # one full M-block and one partial
+    C = BM + 9 if BM + 9 <= CMAX else CMAX - 7  # one full M-block and one partial
     mem = pfemu.Mem()
     xs = [rng.uniform(-2, 2) * (8.0 if rng.random() < 0.02 else 1.0) for _ in range(C * K)]
     X = ref.quant(xs)
-    xa = mem.alloc(X, 'X')
-    vals = dict(X=xa, C=C)
+    xa = mem.alloc(X, "X")
+    vals = {"X": xa, "C": C}
     Ws, Ys = [], []
     for i, (f, n) in enumerate(segs):
         W = rand_matrix(f, n, K, rng)
-        wa = mem.alloc(W, 'W%d' % i)
+        wa = mem.alloc(W, "W%d" % i)
         Ws.append((f, n, W, wa))
-    if epi == 'swiglu':
-        H = mem.alloc(bytearray(C * (segs[0][1] // 32) * 40), 'H')
+    if epi == "swiglu":
+        H = mem.alloc(bytearray(C * (segs[0][1] // 32) * 40), "H")
         vals.update(W0=Ws[0][3], W1=Ws[1][3], Y0=H, Y1=0)
     else:
         for i, (f, n, W, wa) in enumerate(Ws):
-            ya = mem.alloc(NANB * (C * n), 'Y%d' % i)
+            ya = mem.alloc(NANB * (C * n), "Y%d" % i)
             Ys.append(ya)
-            vals['W%d' % i] = wa
-            vals['Y%d' % i] = ya
+            vals["W%d" % i] = wa
+            vals["Y%d" % i] = ya
     emu = pfemu.Emu(text, mem)
     ka = pack_kargs(man, vals)
-    NT = man['notes']['NT']
+    NT = man["notes"]["NT"]
     # choose tiles: first, last, each segment start/end
-    tiles = set([0, NT - 1])
-    BN = 64 if epi == 'swiglu' else 64 * cfg['TN']
+    tiles = {0, NT - 1}
+    BN = 64 if epi == "swiglu" else 64 * cfg["TN"]
     t0 = 0
-    if epi != 'swiglu':
+    if epi != "swiglu":
         for f, n in segs:
             nt = (n + BN - 1) // BN
             tiles |= {t0, t0 + nt - 1}
             t0 += nt
     if quick:
         tiles = set(sorted(tiles)[:2])
-    mbs = sorted(set([0, (C - 1) // BM]))
+    mbs = sorted({0, (C - 1) // BM})
     wgs = [t * MB + mb for t in sorted(tiles) for mb in mbs]
-    emu.dispatch(ka, 128, wgs, order=OPTS['order'])
+    emu.dispatch(ka, 128, wgs, order=OPTS["order"])
     # also one WG beyond C (must exit without writing)
     if MB > (C - 1) // BM + 1:
-        emu.dispatch(ka, 128, [sorted(tiles)[0] * MB + MB - 1], order=OPTS['order'])
+        emu.dispatch(ka, 128, [min(tiles) * MB + MB - 1], order=OPTS["order"])
     worst, nbad, ncheck = 0.0, 0, 0
-    if epi == 'swiglu':
+    if epi == "swiglu":
         f, n, Wg, _ = Ws[0]
         Wu = Ws[1][2]
         rb = pfgen.rowbytes(f, K)
         Hb = bytes(mem.region(H))
         for t in sorted(tiles):
             c0, c1 = t * 64, min(n, t * 64 + 64)
-            G = ref.mm(X, C, K, TID[f], Wg[c0 * rb:c1 * rb], c1 - c0)
-            U = ref.mm(X, C, K, TID[f], Wu[c0 * rb:c1 * rb], c1 - c0)
-            GB = ref.mm(X, C, K, TID[f], Wg[c0 * rb:c1 * rb], c1 - c0, absv=True)
-            UB = ref.mm(X, C, K, TID[f], Wu[c0 * rb:c1 * rb], c1 - c0, absv=True)
+            G = ref.mm(X, C, K, TID[f], Wg[c0 * rb : c1 * rb], c1 - c0)
+            U = ref.mm(X, C, K, TID[f], Wu[c0 * rb : c1 * rb], c1 - c0)
+            GB = ref.mm(X, C, K, TID[f], Wg[c0 * rb : c1 * rb], c1 - c0, absv=True)
+            UB = ref.mm(X, C, K, TID[f], Wu[c0 * rb : c1 * rb], c1 - c0, absv=True)
             for m in range(C):
                 for blk in range((c1 - c0) // 32):
                     sl = slice(32 * blk, 32 * blk + 32)
@@ -237,10 +240,10 @@ def test_dense(name, man, text, ref, rng, quick):
                         if Yg[m * n + cc] == Yg[m * n + cc]:
                             nbad += 1
                 continue
-            R = ref.mm(X, C, K, TID[f], W[c0 * rb:c1 * rb], c1 - c0)
-            B = ref.mm(X, C, K, TID[f], W[c0 * rb:c1 * rb], c1 - c0, absv=True)
+            R = ref.mm(X, C, K, TID[f], W[c0 * rb : c1 * rb], c1 - c0)
+            B = ref.mm(X, C, K, TID[f], W[c0 * rb : c1 * rb], c1 - c0, absv=True)
             for m in range(C):
-                got = Yg[m * n + c0:m * n + c1]
+                got = Yg[m * n + c0 : m * n + c1]
                 w_, b_ = check_close(name, got, R[m], B[m], 1e-5)
                 worst = max(worst, w_)
                 nbad += b_
@@ -249,29 +252,32 @@ def test_dense(name, man, text, ref, rng, quick):
 
 
 def test_bf16(name, man, text, ref, rng, quick):
-    cfg = man['cfg']
-    K, segs, CMAX = cfg['K'], cfg['segs'], cfg['CMAX']
+    cfg = man["cfg"]
+    K, segs, CMAX = cfg["K"], cfg["segs"], cfg["CMAX"]
     BM, MB = 32, CMAX // 32
     C = 41
     mem = pfemu.Mem()
     xs = [rng.uniform(-3, 3) for _ in range(C * K)]
-    X = struct.pack('<%df' % len(xs), *xs)
-    xa = mem.alloc(X, 'X')
-    vals = dict(X=xa, C=C)
+    X = struct.pack("<%df" % len(xs), *xs)
+    xa = mem.alloc(X, "X")
+    vals = {"X": xa, "C": C}
     Ws, Ys = [], []
     for i, (f, n) in enumerate(segs):
-        W = struct.pack('<%dH' % (n * K), *[(struct.unpack('<I', struct.pack('<f', rng.uniform(-0.05, 0.05)))[0] >> 16) for _ in range(n * K)])
+        W = struct.pack(
+            "<%dH" % (n * K),
+            *[(struct.unpack("<I", struct.pack("<f", rng.uniform(-0.05, 0.05)))[0] >> 16) for _ in range(n * K)],
+        )
         Ws.append((n, W))
-        vals['W%d' % i] = mem.alloc(W, 'W%d' % i)
-        Ys.append(mem.alloc(NANB * (C * n), 'Y%d' % i))
-        vals['Y%d' % i] = Ys[-1]
+        vals["W%d" % i] = mem.alloc(W, "W%d" % i)
+        Ys.append(mem.alloc(NANB * (C * n), "Y%d" % i))
+        vals["Y%d" % i] = Ys[-1]
     emu = pfemu.Emu(text, mem)
     ka = pack_kargs(man, vals)
-    NT = man['notes']['NT']
+    NT = man["notes"]["NT"]
     tiles = sorted(set([0, NT - 1] + ([] if quick else [len(range(0, segs[0][1], 64))])))
     tiles = [t for t in tiles if t < NT]
     mbs = [0, (C - 1) // BM]
-    emu.dispatch(ka, 128, [t * MB + mb for t in tiles for mb in mbs], order=OPTS['order'])
+    emu.dispatch(ka, 128, [t * MB + mb for t in tiles for mb in mbs], order=OPTS["order"])
     worst, nbad, ncheck = 0.0, 0, 0
     t0 = 0
     for i, (n, W) in enumerate(Ws):
@@ -281,18 +287,18 @@ def test_bf16(name, man, text, ref, rng, quick):
             if not (t0 <= t < t0 + nt):
                 continue
             c0 = (t - t0) * 64
-            Wt = W[c0 * K * 2:(c0 + 64) * K * 2]
+            Wt = W[c0 * K * 2 : (c0 + 64) * K * 2]
             R = ref.mm_bf16(X, C, K, Wt, 64)
             # bound: sum |x w|
-            wv = struct.unpack('<%dH' % (64 * K), Wt)
+            wv = struct.unpack("<%dH" % (64 * K), Wt)
             for m in range(C):
-                xr = xs[m * K:(m + 1) * K]
+                xr = xs[m * K : (m + 1) * K]
                 for cc in range(64):
-                    b = sum(abs(xr[k] * pfemu.bf2f(wv[cc * K + k])) for k in range(0, K))
+                    b = sum(abs(xr[k] * pfemu.bf2f(wv[cc * K + k])) for k in range(K))
                     g = Yg[m * n + c0 + cc]
-                    if g != g or abs(g - R[m][cc]) > 4e-5 * b:
+                    if math.isnan(g) or abs(g - R[m][cc]) > 4e-5 * b:
                         nbad += 1
-                    worst = max(worst, abs(g - R[m][cc]) / (b + 1e-30) if g == g else 1)
+                    worst = max(worst, abs(g - R[m][cc]) / (b + 1e-30) if not math.isnan(g) else 1)
                     ncheck += 1
         t0 += nt
     return worst, nbad, ncheck, len(tiles) * len(mbs)
@@ -316,58 +322,66 @@ def routing(C, rng, hot=None, hot_n=0):
 
 
 def test_moe(name, man, text, ref, rng, quick):
-    cfg = man['cfg']
-    mode, K, f, CMAX = cfg['mode'], cfg['K'], cfg['segs'][0][0], cfg['CMAX']
+    cfg = man["cfg"]
+    mode, K, f, _CMAX = cfg["mode"], cfg["K"], cfg["segs"][0][0], cfg["CMAX"]
     C = 48
     hot = 7
-    ids, w = routing(C, rng, hot=hot, hot_n=40)        # expert 7: 40+ rows -> two M-groups
-    ei, st, sw, ts = ref.group(ids, w, C)
+    ids, w = routing(C, rng, hot=hot, hot_n=40)  # expert 7: 40+ rows -> two M-groups
+    ei, st, sw, _ts = ref.group(ids, w, C)
     one = next(e for e in range(256) if ei[2 * e + 1] == 1)
     zero = next((e for e in range(256) if ei[2 * e + 1] == 0), None)
     mem = pfemu.Mem()
-    NE = 512 if mode == 'gu' else 2048
+    NE = 512 if mode == "gu" else 2048
     rb = pfgen.rowbytes(f, K)
     # weights for all 256 experts would be large; allocate the full tensor but fill only tested experts
     exps = [hot, one] + ([zero] if zero is not None else [])
-    full = bytearray(256 * NE * rb) if mode == 'dn' else None
+    bytearray(256 * NE * rb) if mode == "dn" else None
     tensors = []
-    for g in range(2 if mode == 'gu' else 1):
+    for g in range(2 if mode == "gu" else 1):
         buf = bytearray(256 * NE * rb)
         for e in exps:
-            buf[e * NE * rb:(e + 1) * NE * rb] = rand_matrix(f, NE, K, rng)
+            buf[e * NE * rb : (e + 1) * NE * rb] = rand_matrix(f, NE, K, rng)
         tensors.append(bytes(buf))
-    eib = struct.pack('<512I', *ei)
-    ea = mem.alloc(eib, 'einfo')
-    if mode == 'gu':
+    eib = struct.pack("<512I", *ei)
+    ea = mem.alloc(eib, "einfo")
+    if mode == "gu":
         xs = [rng.uniform(-2, 2) for _ in range(C * K)]
         X = ref.quant(xs)
-        xa = mem.alloc(X, 'X')
-        H = mem.alloc(bytearray(C * 8 * 16 * 40 + 64 * 40), 'H')
-        sta = mem.alloc(struct.pack('<%dI' % (C * 8 + 64), *(st + [0] * 64)), 'slot_tok')
-        vals = dict(X=xa, C=C, Wgate=mem.alloc(tensors[0]), Wup=mem.alloc(tensors[1]), H=H, einfo=ea, slot_tok=sta)
+        xa = mem.alloc(X, "X")
+        H = mem.alloc(bytearray(C * 8 * 16 * 40 + 64 * 40), "H")
+        sta = mem.alloc(struct.pack("<%dI" % (C * 8 + 64), *(st + [0] * 64)), "slot_tok")
+        vals = {
+            "X": xa,
+            "C": C,
+            "Wgate": mem.alloc(tensors[0]),
+            "Wup": mem.alloc(tensors[1]),
+            "H": H,
+            "einfo": ea,
+            "slot_tok": sta,
+        }
     else:
         hs = [rng.uniform(-1, 1) for _ in range(C * 8 * K)]
         Hq = ref.quant(hs)
-        ha = mem.alloc(Hq, 'H')
-        Yp = mem.alloc(NANB * (C * 8 * 2048), 'Ypair')
-        swa = mem.alloc(struct.pack('<%df' % (C * 8 + 64), *(sw + [0.0] * 64)), 'slot_w')
-        vals = dict(H=ha, C=C, Wdown=mem.alloc(tensors[0]), Ypair=Yp, einfo=ea, slot_w=swa)
+        ha = mem.alloc(Hq, "H")
+        Yp = mem.alloc(NANB * (C * 8 * 2048), "Ypair")
+        swa = mem.alloc(struct.pack("<%df" % (C * 8 + 64), *(sw + [0.0] * 64)), "slot_w")
+        vals = {"H": ha, "C": C, "Wdown": mem.alloc(tensors[0]), "Ypair": Yp, "einfo": ea, "slot_w": swa}
     emu = pfemu.Emu(text, mem)
     ka = pack_kargs(man, vals)
-    NT = man['notes']['NT']
+    NT = man["notes"]["NT"]
     nts = [0, NT - 1] if not quick else [0]
     wgs = [e * NT + t for e in exps for t in nts]
-    emu.dispatch(ka, 128, wgs, order=OPTS['order'])
+    emu.dispatch(ka, 128, wgs, order=OPTS["order"])
     worst, nbad, ncheck = 0.0, 0, 0
-    if mode == 'gu':
+    if mode == "gu":
         Hb = bytes(mem.region(H))
         for e in exps[:2]:
             off, cnt = ei[2 * e], ei[2 * e + 1]
-            Xg = b''.join(X[st[s] * (K // 32 * 40):(st[s] + 1) * (K // 32 * 40)] for s in range(off, off + cnt))
+            Xg = b"".join(X[st[s] * (K // 32 * 40) : (st[s] + 1) * (K // 32 * 40)] for s in range(off, off + cnt))
             for t in nts:
                 c0 = t * 64
-                Wg = tensors[0][e * NE * rb + c0 * rb:e * NE * rb + (c0 + 64) * rb]
-                Wu = tensors[1][e * NE * rb + c0 * rb:e * NE * rb + (c0 + 64) * rb]
+                Wg = tensors[0][e * NE * rb + c0 * rb : e * NE * rb + (c0 + 64) * rb]
+                Wu = tensors[1][e * NE * rb + c0 * rb : e * NE * rb + (c0 + 64) * rb]
                 G = ref.mm(Xg, cnt, K, TID[f], Wg, 64)
                 U = ref.mm(Xg, cnt, K, TID[f], Wu, 64)
                 GB = ref.mm(Xg, cnt, K, TID[f], Wg, 64, absv=True)
@@ -386,15 +400,15 @@ def test_moe(name, man, text, ref, rng, quick):
         off, cnt = ei[2 * e], ei[2 * e + 1]
         for t in nts:
             c0 = t * 64
-            Wt = tensors[0][e * NE * rb + c0 * rb:e * NE * rb + (c0 + 64) * rb]
-            Hs = Hq[off * (K // 32 * 40):(off + cnt) * (K // 32 * 40)]
+            Wt = tensors[0][e * NE * rb + c0 * rb : e * NE * rb + (c0 + 64) * rb]
+            Hs = Hq[off * (K // 32 * 40) : (off + cnt) * (K // 32 * 40)]
             if cnt == 0:
                 continue
             R = ref.mm(Hs, cnt, K, TID[f], Wt, 64)
             B = ref.mm(Hs, cnt, K, TID[f], Wt, 64, absv=True)
             for m in range(cnt):
                 ws = sw[off + m]
-                got = Yg[(off + m) * 2048 + c0:(off + m) * 2048 + c0 + 64]
+                got = Yg[(off + m) * 2048 + c0 : (off + m) * 2048 + c0 + 64]
                 w_, b_ = check_close(name, got, [r * ws for r in R[m]], [b * ws for b in B[m]], 1e-5)
                 worst = max(worst, w_)
                 nbad += b_
@@ -412,33 +426,45 @@ def test_moe(name, man, text, ref, rng, quick):
 
 
 def test_group(name, man, text, ref, rng, quick):
-    C = man['cfg']['CMAX'] - 3
+    C = man["cfg"]["CMAX"] - 3
     ids, w = routing(C, rng, hot=3, hot_n=C // 2)
     ei, st, sw, ts = ref.group(ids, w, C)
     mem = pfemu.Mem()
-    vals = dict(topk_ids=mem.alloc(struct.pack('<%dI' % (C * 8), *ids)),
-                topk_w=mem.alloc(struct.pack('<%df' % (C * 8), *w)), C=C,
-                einfo=mem.alloc(bytearray(2048)), slot_tok=mem.alloc(bytearray(4 * C * 8)),
-                slot_w=mem.alloc(bytearray(4 * C * 8)), tok_slot=mem.alloc(bytearray(4 * C * 8)))
+    vals = {
+        "topk_ids": mem.alloc(struct.pack("<%dI" % (C * 8), *ids)),
+        "topk_w": mem.alloc(struct.pack("<%df" % (C * 8), *w)),
+        "C": C,
+        "einfo": mem.alloc(bytearray(2048)),
+        "slot_tok": mem.alloc(bytearray(4 * C * 8)),
+        "slot_w": mem.alloc(bytearray(4 * C * 8)),
+        "tok_slot": mem.alloc(bytearray(4 * C * 8)),
+    }
     emu = pfemu.Emu(text, mem)
-    emu.dispatch(pack_kargs(man, vals), 1024, [0], order=OPTS['order'])
-    g = lambda k, n, fmt='I': list(struct.unpack('<%d%s' % (n, fmt), bytes(mem.region(vals[k]))[:4 * n]))
-    nbad = (g('einfo', 512) != ei) + (g('slot_tok', C * 8) != st) + (g('tok_slot', C * 8) != ts) + \
-        (g('slot_w', C * 8, 'f') != [pfemu.rf(x) for x in sw])
+    emu.dispatch(pack_kargs(man, vals), 1024, [0], order=OPTS["order"])
+    g = lambda k, n, fmt="I": list(struct.unpack("<%d%s" % (n, fmt), bytes(mem.region(vals[k]))[: 4 * n]))
+    nbad = (
+        (g("einfo", 512) != ei)
+        + (g("slot_tok", C * 8) != st)
+        + (g("tok_slot", C * 8) != ts)
+        + (g("slot_w", C * 8, "f") != [pfemu.rf(x) for x in sw])
+    )
     return 0.0, nbad, C * 8, 1
 
 
 def test_combine(name, man, text, ref, rng, quick):
     C = 5
     ids, w = routing(C, rng)
-    ei, st, sw, ts = ref.group(ids, w, C)
+    _ei, _st, _sw, ts = ref.group(ids, w, C)
     mem = pfemu.Mem()
     yp = [pfemu.rf(rng.uniform(-1, 1)) for _ in range(C * 8 * 2048)]
-    vals = dict(out=mem.alloc(NANB * (C * 2048)), Ypair=mem.alloc(struct.pack('<%df' % len(yp), *yp)),
-                tok_slot=mem.alloc(struct.pack('<%dI' % (C * 8), *ts)))
+    vals = {
+        "out": mem.alloc(NANB * (C * 2048)),
+        "Ypair": mem.alloc(struct.pack("<%df" % len(yp), *yp)),
+        "tok_slot": mem.alloc(struct.pack("<%dI" % (C * 8), *ts)),
+    }
     emu = pfemu.Emu(text, mem)
-    emu.dispatch(pack_kargs(man, vals), 256, list(range(C)), order=OPTS['order'])
-    got = readf(mem, vals['out'], C * 2048)
+    emu.dispatch(pack_kargs(man, vals), 256, list(range(C)), order=OPTS["order"])
+    got = readf(mem, vals["out"], C * 2048)
     nbad = 0
     for t in range(C):
         for n in range(2048):
@@ -454,11 +480,14 @@ def test_dot(name, man, text, ref, rng, quick):
     xs = [pfemu.rf(rng.uniform(-2, 2)) for _ in range(C * K)]
     ws = [pfemu.rf(rng.uniform(-0.1, 0.1)) for _ in range(K)]
     mem = pfemu.Mem()
-    vals = dict(y=mem.alloc(NANB * C), X=mem.alloc(struct.pack('<%df' % len(xs), *xs)),
-                w=mem.alloc(struct.pack('<%df' % K, *ws)))
+    vals = {
+        "y": mem.alloc(NANB * C),
+        "X": mem.alloc(struct.pack("<%df" % len(xs), *xs)),
+        "w": mem.alloc(struct.pack("<%df" % K, *ws)),
+    }
     emu = pfemu.Emu(text, mem)
-    emu.dispatch(pack_kargs(man, vals), 32, list(range(C)), order=OPTS['order'])
-    got = readf(mem, vals['y'], C)
+    emu.dispatch(pack_kargs(man, vals), 32, list(range(C)), order=OPTS["order"])
+    got = readf(mem, vals["y"], C)
     nbad, worst = 0, 0.0
     for t in range(C):
         r = sum(xs[t * K + k] * ws[k] for k in range(K))
@@ -469,66 +498,73 @@ def test_dot(name, man, text, ref, rng, quick):
     return worst, nbad, C, C
 
 
-OPTS = dict(order='fwd')
+OPTS = {"order": "fwd"}
 
 
 def plant(text, name):
     """Mutate one instruction so a correct test must fail."""
-    if 'row_share:2 ' in text:
-        return text.replace('row_share:2 ', 'row_share:4 ', 1), 'DPP row_share:2 -> 4 (one row scale)'
-    if 'v_bcnt_u32_b32' in text:
-        return text.replace('v_bcnt_u32_b32', 'v_add_nc_u32', 1), 'popcount -> add'
-    if 'row_xmask:8' in text:
-        return text.replace('row_xmask:8', 'row_xmask:4', 1), 'DPP row_xmask:8 -> 4'
-    m = re.search(r'v_wmma_f32_16x16x16_bf16 (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\])', text)
+    if "row_share:2 " in text:
+        return text.replace("row_share:2 ", "row_share:4 ", 1), "DPP row_share:2 -> 4 (one row scale)"
+    if "v_bcnt_u32_b32" in text:
+        return text.replace("v_bcnt_u32_b32", "v_add_nc_u32", 1), "popcount -> add"
+    if "row_xmask:8" in text:
+        return text.replace("row_xmask:8", "row_xmask:4", 1), "DPP row_xmask:8 -> 4"
+    m = re.search(r"v_wmma_f32_16x16x16_bf16 (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\])", text)
     if m:
-        return text.replace(m.group(0), 'v_nop', 1), 'drop one bf16 WMMA'
-    if 'global_load_b128' in text:
-        i = text.index('v_add_f32_e32')
-        return text[:i] + 'v_sub_f32_e32' + text[i + len('v_add_f32_e32'):], 'add -> sub'
-    raise SystemExit('no plant for ' + name)
+        return text.replace(m.group(0), "v_nop", 1), "drop one bf16 WMMA"
+    if "global_load_b128" in text:
+        i = text.index("v_add_f32_e32")
+        return text[:i] + "v_sub_f32_e32" + text[i + len("v_add_f32_e32") :], "add -> sub"
+    raise SystemExit("no plant for " + name)
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith('--')]
-    flags = [a for a in sys.argv[1:] if a.startswith('--')]
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    flags = [a for a in sys.argv[1:] if a.startswith("--")]
     bdir, so = args[0], args[1]
     filt = args[2:]
-    if '--rev' in flags:
-        OPTS['order'] = 'rev'
-    quick = '--quick' in flags
+    if "--rev" in flags:
+        OPTS["order"] = "rev"
+    quick = "--quick" in flags
     ref = Ref(so)
-    man = json.load(open(os.path.join(bdir, 'src', 'pf_manifest.json')))
+    man = json.loads(Path(os.path.join(bdir, "src", "pf_manifest.json")).read_text())
     results = []
     for name in sorted(man):
         if filt and not any(f in name for f in filt):
             continue
         m = man[name]
-        text = open(os.path.join(bdir, 'src', name + '.s')).read()
-        note = ''
-        if '--plant' in flags:
+        text = Path(os.path.join(bdir, "src", name + ".s")).read_text()
+        note = ""
+        if "--plant" in flags:
             text, note = plant(text, name)
-        mode = m['notes'].get('mode')
-        fn = {'dense': test_dense, 'bf16': test_bf16, 'gu': test_moe, 'dn': test_moe, 'group': test_group,
-              'combine': test_combine, 'dot': test_dot}[mode]
-        rng = random.Random(zlib.crc32(name.encode()) + int(os.environ.get('PF_SEED', '0')))
+        mode = m["notes"].get("mode")
+        fn = {
+            "dense": test_dense,
+            "bf16": test_bf16,
+            "gu": test_moe,
+            "dn": test_moe,
+            "group": test_group,
+            "combine": test_combine,
+            "dot": test_dot,
+        }[mode]
+        rng = random.Random(zlib.crc32(name.encode()) + int(os.environ.get("PF_SEED", "0")))
         try:
             worst, nbad, ncheck, nwg = fn(name, m, text, ref, rng, quick)
             ok = nbad == 0
-            msg = 'checked %d outputs on %d WGs, worst err/bound %.2e, %d bad' % (ncheck, nwg, worst, nbad)
+            msg = "checked %d outputs on %d WGs, worst err/bound %.2e, %d bad" % (ncheck, nwg, worst, nbad)
         except pfemu.EmuError as e:
-            ok, msg = False, 'EMU ERROR: %s' % e
-        if '--plant' in flags:
-            status = 'PLANT CAUGHT' if not ok else 'PLANT MISSED'
+            ok, msg = False, "EMU ERROR: %s" % e
+        if "--plant" in flags:
+            status = "PLANT CAUGHT" if not ok else "PLANT MISSED"
             ok = not ok
-            msg = note + ' -> ' + msg
+            msg = note + " -> " + msg
         else:
-            status = 'PASS' if ok else 'FAIL'
-        print('%-28s %-12s %s' % (name, status, msg), flush=True)
+            status = "PASS" if ok else "FAIL"
+        print("%-28s %-12s %s" % (name, status, msg), flush=True)
         results.append(ok)
-    print('%s: %d/%d' % ('ALL PASS' if all(results) else 'SOME FAIL', sum(results), len(results)))
+    print("%s: %d/%d" % ("ALL PASS" if all(results) else "SOME FAIL", sum(results), len(results)))
     sys.exit(0 if all(results) else 1)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()

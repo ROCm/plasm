@@ -13,6 +13,7 @@ timing), so successive launches do not hit L2 / MALL. The specs are launched
 round-robin (like the engine, other kernels run in between). Outputs are not
 checked (use moe_test.py for correctness).
 """
+
 import struct
 import sys
 from pathlib import Path
@@ -22,8 +23,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg, MAGIC  # noqa: E402
-from moe_test import BB, dedup, quant_q81  # noqa: E402
+from ktest import MAGIC, Job, Kernarg
+from moe_test import BB, dedup, quant_q81
 
 EMBD, FF, NUSED, NB, NEXP = 2048, 512, 8, 4, 256
 POOL = 1536 << 20
@@ -36,10 +37,11 @@ class TailJob(Job):
         path.parent.mkdir(parents=True, exist_ok=True)
         size = ((len(self.img) + 4095) & ~4095) + tail
         hdr = struct.pack("<IIQQ", MAGIC, len(self.launches), size, len(self.img)).ljust(64, b"\0")
-        tab = b"".join(struct.pack("<QQIIIIQ", c, k, g, b, l, 0, f).ljust(64, b"\0")
-                       for c, k, g, b, l, f in self.launches)
+        tab = b"".join(
+            struct.pack("<QQIIIIQ", c, k, g, b, l, 0, f).ljust(64, b"\0") for c, k, g, b, l, f in self.launches
+        )
         path.write_bytes(hdr + tab + bytes(self.img))
-        return ((len(self.img) + 4095) & ~4095)
+        return (len(self.img) + 4095) & ~4095
 
 
 def main():
@@ -49,7 +51,7 @@ def main():
     tabs = []
     for _ in range(NT):
         ids = np.stack([rng.choice(NEXP, NUSED, replace=False) for _ in range(NB)]).astype(np.uint32)
-        ua, um, us, nu = dedup(ids)
+        ua, um, us, _nu = dedup(ids)
         tabs.append((j.buf(ua), j.buf(um), j.buf(us)))
     xg = [j.buf(quant_q81(rng.normal(0, 1, NB * EMBD))[0]) for _ in range(4)]
     xd = [j.buf(quant_q81(rng.normal(0, 1, NB * NUSED * FF))[0]) for _ in range(4)]
@@ -60,10 +62,19 @@ def main():
     kern = []
     for s in specs:
         f = s.split(":")
-        shp = [int(v, 0) for v in f[3:6]] if len(f) > 3 else (
-            [NB * NUSED * FF * 64, 64, 0] if f[0] == "gu" else
-            [NB * NUSED * 16 * 512, 512, 16896] if f[0] == "gu8" else
-            [NB * NUSED * FF, 64, 0] if f[0] == "quant" else [EMBD * 32, 64, 0])
+        shp = (
+            [int(v, 0) for v in f[3:6]]
+            if len(f) > 3
+            else (
+                [NB * NUSED * FF * 64, 64, 0]
+                if f[0] == "gu"
+                else [NB * NUSED * 16 * 512, 512, 16896]
+                if f[0] == "gu8"
+                else [NB * NUSED * FF, 64, 0]
+                if f[0] == "quant"
+                else [EMBD * 32, 64, 0]
+            )
+        )
         kern.append((f[0], f[1], j.blob(Path(f[2]).read_bytes()), shp))
     # weight pool = arena tail; its offset is known only after the image is complete, so
     # build the kernargs with a placeholder and patch them after (ptr fields are offsets).
@@ -73,15 +84,14 @@ def main():
         for kind, fmt, code, shp in kern:
             ua, um, us = tabs[n % NT]
             n += 1
-            if kind == "quant":   # k_quant_q8_1 on the gu output (the dispatch gu8 removes)
+            if kind == "quant":  # k_quant_q8_1 on the gu output (the dispatch gu8 removes)
                 ka = Kernarg().ptr(outq).ptr(outg).u32(NB * NUSED * FF)
                 j.launch(code, ka, grid_x=shp[0], block_x=shp[1], lds=shp[2])
             elif kind in ("gu", "gu8"):
                 stride = FF * (EMBD // 256) * BB[fmt]
                 b0 = int(rng.integers(0, (POOL - NEXP * stride) // 256)) * 256
                 b1 = int(rng.integers(0, (POOL - NEXP * stride) // 256)) * 256
-                ka = (Kernarg().ptr(outg).ptr(b0).ptr(b1).ptr(xg[n % 4])
-                      .ptr(ua).ptr(um).ptr(us).u32(EMBD).u32(stride))
+                ka = Kernarg().ptr(outg).ptr(b0).ptr(b1).ptr(xg[n % 4]).ptr(ua).ptr(um).ptr(us).u32(EMBD).u32(stride)
                 if kind == "gu8":
                     ka.ptr(outq)
                 j.launch(code, ka, grid_x=shp[0], block_x=shp[1], lds=shp[2])
@@ -89,8 +99,7 @@ def main():
             else:
                 stride = EMBD * (FF // 256) * BB[fmt]
                 b0 = int(rng.integers(0, (POOL - NEXP * stride) // 256)) * 256
-                ka = (Kernarg().ptr(outd).ptr(b0).ptr(xd[n % 4]).ptr(tw)
-                      .ptr(ua).ptr(um).ptr(us).u32(stride).u32(NB))
+                ka = Kernarg().ptr(outd).ptr(b0).ptr(xd[n % 4]).ptr(tw).ptr(ua).ptr(um).ptr(us).u32(stride).u32(NB)
                 j.launch(code, ka, grid_x=shp[0], block_x=shp[1], lds=shp[2])
                 pend.append((len(j.launches) - 1, (8,)))
     tail0 = (len(j.img) + 4095) & ~4095

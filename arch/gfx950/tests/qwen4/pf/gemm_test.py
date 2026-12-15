@@ -9,6 +9,7 @@ check: shapes with edge tiles; reference = float64 matmul of the bf16-rounded X
 and the bf16 W. Pass: max |got - ref| <= 2e-6 * max over rows of sum |x||w|.
 time: engine shapes (weights from a 400 MB pool, so from HBM).
 """
+
 import sys
 from pathlib import Path
 
@@ -16,19 +17,39 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "pf"
 JOBS = HERE / "jobs"
 
 # (T, N, K, ldx_extra_floats, ldy_floats, S)
-CHECK = [(100, 260, 8192, 0, 260, 1), (100, 260, 8192, 0, 260, 8), (128, 512, 2048, 16, 512, 1),
-         (64, 1, 2048, 0, 4, 2), (1, 64, 2048, 0, 64, 1), (300, 384, 4096, 0, 400, 1),
-         (77, 8192, 256, 0, 8192, 1), (257, 2048, 512, 0, 2048, 1)]
+CHECK = [
+    (100, 260, 8192, 0, 260, 1),
+    (100, 260, 8192, 0, 260, 8),
+    (128, 512, 2048, 16, 512, 1),
+    (64, 1, 2048, 0, 4, 2),
+    (1, 64, 2048, 0, 64, 1),
+    (300, 384, 4096, 0, 400, 1),
+    (77, 8192, 256, 0, 8192, 1),
+    (257, 2048, 512, 0, 2048, 1),
+]
 # (T, N, K, S)
-TIME = [(1024, 12288, 2048, 1), (1024, 2048, 4096, 1), (1024, 2048, 4096, 4), (1024, 260, 8192, 8),
-        (1024, 260, 8192, 16), (1024, 8192, 256, 1), (1024, 512, 2048, 1), (1024, 512, 2048, 4), (1024, 8192, 2048, 1),
-        (1024, 256, 2048, 4), (256, 12288, 2048, 1), (2048, 12288, 2048, 1), (128, 12288, 2048, 1), (128, 2048, 4096, 8)]
+TIME = [
+    (1024, 12288, 2048, 1),
+    (1024, 2048, 4096, 1),
+    (1024, 2048, 4096, 4),
+    (1024, 260, 8192, 8),
+    (1024, 260, 8192, 16),
+    (1024, 8192, 256, 1),
+    (1024, 512, 2048, 1),
+    (1024, 512, 2048, 4),
+    (1024, 8192, 2048, 1),
+    (1024, 256, 2048, 4),
+    (256, 12288, 2048, 1),
+    (2048, 12288, 2048, 1),
+    (128, 12288, 2048, 1),
+    (128, 2048, 4096, 8),
+]
 
 
 def bf16_round(x):
@@ -45,8 +66,7 @@ def gemm(j, kg, ks, y, part, w, x, T, N, K, ldx, ldy, S):
     nt = (N + 127) // 128
     ysplit = T * ldy
     dst = y if S == 1 else part
-    ka = (Kernarg().ptr(dst).ptr(w).ptr(x).u32(N).u32(K).u32(T).u32(ldx).u32(ldy).u32(nt)
-          .u32(S).u32(ysplit))
+    ka = Kernarg().ptr(dst).ptr(w).ptr(x).u32(N).u32(K).u32(T).u32(ldx).u32(ldy).u32(nt).u32(S).u32(ysplit)
     j.launch(kg, ka, grid_x=nt * ((T + 127) // 128) * S * 256, block_x=256, lds=40960)
     if S > 1:
         n4 = ysplit // 16

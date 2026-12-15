@@ -6,6 +6,7 @@ theta 1e7 over 128 dims, GQA 16/2, scale 1/sqrt(128), causal block).
     (host) ktest_remote.sh test/dflash/jobs/attn ; KTEST_VRAM=1 ... attn_t{L}
     python3 attn_test.py check
 """
+
 import sys
 from pathlib import Path
 
@@ -13,13 +14,13 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 JOBS = HERE / "jobs"
-RING_SZ = 2 << 20                       # layer stride (bf16 ring uses 512 KiB)
+RING_SZ = 2 << 20  # layer stride (bf16 ring uses 512 KiB)
 SENT = np.uint16(0xDEAD)
-RING_CASES = [(5, 1), (2044, 5), (99995, 8)]           # pos0, n
+RING_CASES = [(5, 1), (2044, 5), (99995, 8)]  # pos0, n
 ATT_CASES = [(0, 0), (99, 100), (5, 42), (1900, 2200), (3000, 5048), (99700, 100000)]
 T_LENS = [0, 64, 512, 2048]
 
@@ -70,7 +71,7 @@ def make_inputs():
     I = {}
     I["kv"] = [rng.standard_normal((n, 2560)).astype(np.float32) for _, n in RING_CASES]
     I["kn5"] = rng.uniform(0.2, 1.5, (5, 128)).astype(np.float32)
-    I["kr"] = bf16(rng.standard_normal((2048, 2, 128)))   # bf16 ring contents
+    I["kr"] = bf16(rng.standard_normal((2048, 2, 128)))  # bf16 ring contents
     I["vr"] = bf16(rng.standard_normal((2048, 2, 128)))
     I["qn"] = rng.uniform(0.1, 0.6, 128).astype(np.float32)
     I["kn"] = rng.uniform(0.1, 0.6, 128).astype(np.float32)
@@ -87,8 +88,8 @@ def ref_attn(I, qkv, rb, re):
     slots = np.arange(rb, re) & 2047
     kr, vr = unbf16(I["kr"][slots]).astype(np.float64), unbf16(I["vr"][slots]).astype(np.float64)
     for b in range(8):
-        K = np.concatenate([kr, kb[:b + 1]], 0)
-        V = np.concatenate([vr, vb[:b + 1]], 0)
+        K = np.concatenate([kr, kb[: b + 1]], 0)
+        V = np.concatenate([vr, vb[: b + 1]], 0)
         for h in range(16):
             sc = K[:, h // 8] @ q[b, h] / np.sqrt(128.0)
             p = np.exp(sc - sc.max())
@@ -121,16 +122,32 @@ def build():
         t = Job()
         ka_ = t.blob((KB / "k_df_attn.bin").read_bytes())
         o = t.buf(8 * 2560)
-        args = Kernarg().ptr(o).ptr(t.buf(I["qkv"][0])).ptr(t.buf(I["kr"])).ptr(t.buf(I["vr"])) \
-            .ptr(t.buf(I["qn"])).ptr(t.buf(I["kn"])).u32(4096 - L).u32(4096)
+        args = (
+            Kernarg()
+            .ptr(o)
+            .ptr(t.buf(I["qkv"][0]))
+            .ptr(t.buf(I["kr"]))
+            .ptr(t.buf(I["vr"]))
+            .ptr(t.buf(I["qn"]))
+            .ptr(t.buf(I["kn"]))
+            .u32(4096 - L)
+            .u32(4096)
+        )
         t.launch(ka_, args, grid_x=128 * 512, block_x=512, lds=17472)
         for i in range(20):
             t.launch(ka_, args, grid_x=128 * 512, block_x=512, lds=17472, queued=True, mark=(i == 0))
         t.write(JOBS / f"attn_t{L}" / "job.bin")
-    t = Job()                                               # k_df_kv_ring timing, n = 8
+    t = Job()  # k_df_kv_ring timing, n = 8
     kr_ = t.blob((KB / "k_df_kv_ring.bin").read_bytes())
-    args = Kernarg().ptr(t.buf(I["kv"][2])).ptr(t.buf(5 * RING_SZ)).ptr(t.buf(5 * RING_SZ)) \
-        .ptr(t.buf(I["kn5"])).u32(1000).u32(8)
+    args = (
+        Kernarg()
+        .ptr(t.buf(I["kv"][2]))
+        .ptr(t.buf(5 * RING_SZ))
+        .ptr(t.buf(5 * RING_SZ))
+        .ptr(t.buf(I["kn5"]))
+        .u32(1000)
+        .u32(8)
+    )
     t.launch(kr_, args, grid_x=8 * 16 * 64, block_x=64)
     for i in range(20):
         t.launch(kr_, args, grid_x=8 * 16 * 64, block_x=64, queued=True, mark=(i == 0))
@@ -151,16 +168,15 @@ def check():
     ok = True
     gk_all = np.frombuffer(out, np.uint16, 5 * RING_SZ // 2, rk).reshape(5, -1)
     gv_all = np.frombuffer(out, np.uint16, 5 * RING_SZ // 2, rv).reshape(5, -1)
-    gk = gk_all[:, :2048 * 256].reshape(5, 2048, 2, 128)
-    gv = gv_all[:, :2048 * 256].reshape(5, 2048, 2, 128)
+    gk = gk_all[:, : 2048 * 256].reshape(5, 2048, 2, 128)
+    gv = gv_all[:, : 2048 * 256].reshape(5, 2048, 2, 128)
     touched = np.zeros((5, 2048), bool)
     for (pos0, n), kv in zip(RING_CASES, I["kv"]):
         pos = pos0 + np.arange(n)
         sl = pos & 2047
         touched[:, sl] = True
         kv64 = kv.astype(np.float64).reshape(n, 5, 512)
-        kref = rope(rms(kv64[:, :, :256].reshape(n, 5, 2, 128), I["kn5"][None, :, None, :]),
-                    pos[:, None, None])
+        kref = rope(rms(kv64[:, :, :256].reshape(n, 5, 2, 128), I["kn5"][None, :, None, :]), pos[:, None, None])
         vref = kv.reshape(n, 5, 512)[:, :, 256:].reshape(n, 5, 2, 128)
         gh = gk[:, sl].transpose(1, 0, 2, 3)
         g = unbf16(gh)
@@ -168,31 +184,41 @@ def check():
         rh = bf16(kref)
         ulp = np.abs(gh.astype(np.int32) - rh.astype(np.int32))
         vex = np.array_equal(gv[:, sl].transpose(1, 0, 2, 3), bf16(vref))
-        print(f"ring pos0={pos0:6d} n={n}: k (bf16) max_abs={e:.2e} cos={cos(g, kref):.8f} max|k|={np.abs(kref).max():.2f};"
-              f" vs bf16(ref): {np.sum(ulp > 0)} differ, {np.sum(ulp > 1)} by >1 ulp / {ulp.size}; v == bf16(v): {vex}")
+        print(
+            f"ring pos0={pos0:6d} n={n}: k (bf16) max_abs={e:.2e} cos={cos(g, kref):.8f} max|k|={np.abs(kref).max():.2f};"
+            f" vs bf16(ref): {np.sum(ulp > 0)} differ, {np.sum(ulp > 1)} by >1 ulp / {ulp.size}; v == bf16(v): {vex}"
+        )
         ok &= vex and e < (2e-2 if pos0 < 3000 else 5e-2) and (pos0 > 100 or int(np.sum(ulp > 0)) == 0)
-    un = np.all(gk[~touched] == SENT) and np.all(gv[~touched] == SENT) and \
-        np.all(gk_all[:, 2048 * 256:] == SENT) and np.all(gv_all[:, 2048 * 256:] == SENT)
+    un = (
+        np.all(gk[~touched] == SENT)
+        and np.all(gv[~touched] == SENT)
+        and np.all(gk_all[:, 2048 * 256 :] == SENT)
+        and np.all(gv_all[:, 2048 * 256 :] == SENT)
+    )
     print(f"ring untouched slots keep sentinel: {un}")
     ok &= bool(un)
     for (rb, re), qkv, o in zip(ATT_CASES, I["qkv"], offs[2:]):
         ref = ref_attn(I, qkv, rb, re)
-        d, s, q = deq_q8_1(out[o:o + 8 * 2560], 8 * 64)
+        d, s, q = deq_q8_1(out[o : o + 8 * 2560], 8 * 64)
         got = (q * d[:, None]).reshape(8, 2048)
         rd, rq = q8_1(ref)
         qmis = int(np.sum(np.abs(q - rq) > 1)), int(np.sum(q != rq))
         srel = np.abs(s - d * q.sum(1)).max()
-        guard = out[o + 8 * 2560:o + 8 * 2560 + 64] == b"\xff" * 64
+        guard = out[o + 8 * 2560 : o + 8 * 2560 + 64] == b"\xff" * 64
         e = np.abs(got - ref).max()
         c = cos(got, ref)
         drel = np.abs(d - rd).max() / rd.max()
-        print(f"attn L={re - rb:4d} (ring {rb}..{re}): deq max_abs={e:.2e} cos={c:.7f} | q mism >1: {qmis[0]}, !=: {qmis[1]}/16384 | d rel={drel:.1e} s err={srel:.1e} guard={guard}")
+        print(
+            f"attn L={re - rb:4d} (ring {rb}..{re}): deq max_abs={e:.2e} cos={c:.7f} | q mism >1: {qmis[0]}, !=: {qmis[1]}/16384 | d rel={drel:.1e} s err={srel:.1e} guard={guard}"
+        )
         ok &= c > 0.9999 and qmis[0] == 0 and guard
     for L in T_LENS + ["ring"]:
         p = JOBS / f"attn_t{L}" / "wall.txt"
         if p.exists():
             ns = int(p.read_text().split("=")[1], 16)
-            print(f"time {'k_df_kv_ring n=8' if L == 'ring' else 'k_df_attn L=' + str(L)}: {ns / 20 / 1000:.2f} us per call (20 queued)")
+            print(
+                f"time {'k_df_kv_ring n=8' if L == 'ring' else 'k_df_attn L=' + str(L)}: {ns / 20 / 1000:.2f} us per call (20 queued)"
+            )
     print("PASS" if ok else "FAIL")
 
 

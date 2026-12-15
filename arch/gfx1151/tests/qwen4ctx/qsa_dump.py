@@ -1,19 +1,21 @@
 """qsa_dump.py - read the dump files that the QSA GPU tests write (see qsa_gpu.h dump_sec)."""
+
 import struct
+from pathlib import Path
 
 
 def read(path):
-    d = open(path, "rb").read()
+    d = Path(path).read_bytes()
     o = 0
     out = {}
     while o < len(d):
-        n, = struct.unpack_from("<I", d, o)
+        (n,) = struct.unpack_from("<I", d, o)
         o += 4
-        name = d[o:o + n].decode()
+        name = d[o : o + n].decode()
         o += n
-        b, = struct.unpack_from("<Q", d, o)
+        (b,) = struct.unpack_from("<Q", d, o)
         o += 8
-        out[name] = d[o:o + b]
+        out[name] = d[o : o + b]
         o += b
     return out
 

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Full Accuracy (2-round bit-exact + BF16 comparison) + Cold-VRAM 248K Benchmark
 for k_df_lmhead_fp8_b7_topk16.asm on MI355X."""
-import subprocess
+
 import pickle
 import struct
+import subprocess
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -14,7 +16,7 @@ Q4 = HERE.parents[2] / "engines" / "qwen4"
 ROOT = Path(__file__).resolve().parents[5]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 
 def make_realistic_inputs(M: int, K: int, B: int = 7, seed: int = 2026, inject_ties: bool = True):
@@ -63,7 +65,7 @@ def build_corr_fused(
 ):
     out_dir.mkdir(parents=True, exist_ok=True)
     K, B = 2048, 7
-    W_u16, W_bf16, X0, X1 = make_realistic_inputs(M, K, B, seed=2026 + n_wg)
+    W_u16, _W_bf16, X0, X1 = make_realistic_inputs(M, K, B, seed=2026 + n_wg)
 
     j = Job()
     kb_rep = j.blob(repack_bin.read_bytes())
@@ -111,9 +113,19 @@ def build_corr_fused(
     # 2. Round 0 & Round 1 of FUSED kernel (reusing b_ctr_fus with NO reset!)
     for b_x, b_tv, b_ti in [(b_x0, b_fus_tv0, b_fus_ti0), (b_x1, b_fus_tv1, b_fus_ti1)]:
         ka_fus = (
-            Kernarg().ptr(b_tv).ptr(b_ti).ptr(b_wfp8).ptr(b_wsc).ptr(b_x)
-            .ptr(b_scr_pv).ptr(b_scr_pi).ptr(b_ctr_fus)
-            .u32(M).u32(K).u32(n_wg).u32(16)
+            Kernarg()
+            .ptr(b_tv)
+            .ptr(b_ti)
+            .ptr(b_wfp8)
+            .ptr(b_wsc)
+            .ptr(b_x)
+            .ptr(b_scr_pv)
+            .ptr(b_scr_pi)
+            .ptr(b_ctr_fus)
+            .u32(M)
+            .u32(K)
+            .u32(n_wg)
+            .u32(16)
         )
         j.launch(kb_fus, ka_fus, grid_x=n_wg * 256, block_x=256, lds=31232, queued=True)
 
@@ -123,37 +135,89 @@ def build_corr_fused(
         (b_x1, b_log_fp8_1, b_ref_tv1, b_ref_ti1),
     ]:
         ka_log = (
-            Kernarg().ptr(b_log).ptr(b_dummy).ptr(b_wfp8).ptr(b_wsc).ptr(b_x)
-            .ptr(b_dummy).ptr(b_dummy).ptr(b_dummy)
-            .u32(M).u32(K).u32(n_wg).u32(M)
+            Kernarg()
+            .ptr(b_log)
+            .ptr(b_dummy)
+            .ptr(b_wfp8)
+            .ptr(b_wsc)
+            .ptr(b_x)
+            .ptr(b_dummy)
+            .ptr(b_dummy)
+            .ptr(b_dummy)
+            .u32(M)
+            .u32(K)
+            .u32(n_wg)
+            .u32(M)
         )
         j.launch(kb_log, ka_log, grid_x=n_wg * 256, block_x=256, lds=16896, queued=True)
         ka_tk = (
-            Kernarg().ptr(b_tv).ptr(b_ti).ptr(b_log).ptr(b_tk_pv).ptr(b_tk_pi).ptr(b_ctr_tk)
-            .u32(M).u32(M).u32(16).u32(0)
+            Kernarg()
+            .ptr(b_tv)
+            .ptr(b_ti)
+            .ptr(b_log)
+            .ptr(b_tk_pv)
+            .ptr(b_tk_pi)
+            .ptr(b_ctr_tk)
+            .u32(M)
+            .u32(M)
+            .u32(16)
+            .u32(0)
         )
         j.launch(kb_topk, ka_tk, grid_x=7 * 32 * 256, block_x=256, lds=5632, queued=True)
 
     # 4. Reference BF16_B8_LM + k_df_topk16_1disp (Round 0)
     n_wg_bf16 = (M + 127) // 128
     ka_bf16 = (
-        Kernarg().ptr(b_log_bf16_0).ptr(b_wbf16).ptr(b_x0).u64(0)
-        .u32(M).u32(K).u32(B).u32(K * 4).u32(M * 4).u32(4 * K * 4).u32(4 * M * 4)
-        .u32(0).u32(n_wg_bf16).u32(0)
+        Kernarg()
+        .ptr(b_log_bf16_0)
+        .ptr(b_wbf16)
+        .ptr(b_x0)
+        .u64(0)
+        .u32(M)
+        .u32(K)
+        .u32(B)
+        .u32(K * 4)
+        .u32(M * 4)
+        .u32(4 * K * 4)
+        .u32(4 * M * 4)
+        .u32(0)
+        .u32(n_wg_bf16)
+        .u32(0)
     )
     j.launch(kb_bf16, ka_bf16, grid_x=n_wg_bf16 * 256, block_x=256, lds=18432, queued=True)
     ka_tk_bf16 = (
-        Kernarg().ptr(b_bf16_tv0).ptr(b_bf16_ti0).ptr(b_log_bf16_0).ptr(b_tk_pv).ptr(b_tk_pi).ptr(b_ctr_tk)
-        .u32(M).u32(M).u32(16).u32(0)
+        Kernarg()
+        .ptr(b_bf16_tv0)
+        .ptr(b_bf16_ti0)
+        .ptr(b_log_bf16_0)
+        .ptr(b_tk_pv)
+        .ptr(b_tk_pi)
+        .ptr(b_ctr_tk)
+        .u32(M)
+        .u32(M)
+        .u32(16)
+        .u32(0)
     )
     j.launch(kb_topk, ka_tk_bf16, grid_x=7 * 32 * 256, block_x=256, lds=5632, queued=True)
 
     j.write(out_dir / "job_corr.bin")
     meta = (
-        b_fus_tv0, b_fus_ti0, b_fus_tv1, b_fus_ti1,
-        b_ref_tv0, b_ref_ti0, b_ref_tv1, b_ref_ti1,
-        b_log_fp8_0, b_log_bf16_0, b_bf16_tv0, b_bf16_ti0,
-        M, K, B, n_wg,
+        b_fus_tv0,
+        b_fus_ti0,
+        b_fus_tv1,
+        b_fus_ti1,
+        b_ref_tv0,
+        b_ref_ti0,
+        b_ref_tv1,
+        b_ref_ti1,
+        b_log_fp8_0,
+        b_log_bf16_0,
+        b_bf16_tv0,
+        b_bf16_ti0,
+        M,
+        K,
+        B,
+        n_wg,
     )
     (out_dir / "corr_meta.pkl").write_bytes(pickle.dumps(meta))
     print(f"Built corr_fused job: M={M}, K={K}, B={B}, n_wg={n_wg} (2 rounds, ties injected)")
@@ -161,18 +225,32 @@ def build_corr_fused(
 
 def check_corr_fused(out_dir: Path):
     (
-        b_fus_tv0, b_fus_ti0, b_fus_tv1, b_fus_ti1,
-        b_ref_tv0, b_ref_ti0, b_ref_tv1, b_ref_ti1,
-        b_log_fp8_0, b_log_bf16_0, b_bf16_tv0, b_bf16_ti0,
-        M, K, B, n_wg,
+        b_fus_tv0,
+        b_fus_ti0,
+        b_fus_tv1,
+        b_fus_ti1,
+        b_ref_tv0,
+        b_ref_ti0,
+        b_ref_tv1,
+        b_ref_ti1,
+        b_log_fp8_0,
+        b_log_bf16_0,
+        _b_bf16_tv0,
+        b_bf16_ti0,
+        M,
+        _K,
+        B,
+        n_wg,
     ) = pickle.loads((out_dir / "corr_meta.pkl").read_bytes())
     out = (out_dir / "out_corr.bin").read_bytes()
 
     ok = True
-    for rnd, (btv, bti, rtv, rti) in enumerate([
-        (b_fus_tv0, b_fus_ti0, b_ref_tv0, b_ref_ti0),
-        (b_fus_tv1, b_fus_ti1, b_ref_tv1, b_ref_ti1),
-    ]):
+    for rnd, (btv, bti, rtv, rti) in enumerate(
+        [
+            (b_fus_tv0, b_fus_ti0, b_ref_tv0, b_ref_ti0),
+            (b_fus_tv1, b_fus_ti1, b_ref_tv1, b_ref_ti1),
+        ]
+    ):
         ftv = Job.view(out, btv, np.float32, B * 16).reshape(B, 16)
         fti = Job.view(out, bti, np.uint32, B * 16).reshape(B, 16)
         rtv_a = Job.view(out, rtv, np.float32, B * 16).reshape(B, 16)
@@ -181,7 +259,9 @@ def check_corr_fused(out_dir: Path):
         i_exact = np.array_equal(fti, rti_a)
         v_diff = float(np.max(np.abs(ftv - rtv_a)))
         i_mis = int(np.sum(fti != rti_a))
-        print(f"  Round {rnd} (M={M}, n_wg={n_wg}) fused vs FP8+topk16_1disp: bit_exact_val={v_exact} (max_diff={v_diff:.3e})  exact_idx={i_exact} (mismatches={i_mis}/112)")
+        print(
+            f"  Round {rnd} (M={M}, n_wg={n_wg}) fused vs FP8+topk16_1disp: bit_exact_val={v_exact} (max_diff={v_diff:.3e})  exact_idx={i_exact} (mismatches={i_mis}/112)"
+        )
         if not (v_exact and i_exact):
             ok = False
             for t in range(B):
@@ -199,11 +279,13 @@ def check_corr_fused(out_dir: Path):
 
     diff = np.abs(y_fp8 - y_bf16)
     max_err = float(diff.max())
-    rmse = float(np.sqrt(np.mean(diff ** 2)))
+    rmse = float(np.sqrt(np.mean(diff**2)))
     cos = float(np.sum(y_fp8 * y_bf16) / (np.linalg.norm(y_fp8) * np.linalg.norm(y_bf16)))
     top1_hit = int(np.sum(fti0[:, 0] == bti0[:, 0]))
     top16_ov = [len(set(fti0[t].tolist()) & set(bti0[t].tolist())) for t in range(B)]
-    print(f"  FP8 vs BF16 (M={M}): max_err={max_err:.4f}  rmse={rmse:.5f}  cos={cos:.6f}  top1={top1_hit}/{B}  top16={np.mean(top16_ov):.2f}/16 (min={min(top16_ov)})")
+    print(
+        f"  FP8 vs BF16 (M={M}): max_err={max_err:.4f}  rmse={rmse:.5f}  cos={cos:.6f}  top1={top1_hit}/{B}  top16={np.mean(top16_ov):.2f}/16 (min={min(top16_ov)})"
+    )
     if not (cos >= 0.9995 and top1_hit == B and min(top16_ov) >= 15):
         ok = False
     print("FUSED CORR PASS" if ok else "FUSED CORR FAIL")
@@ -265,11 +347,11 @@ def build_bench_fused(out_dir: Path, repack_bin: Path, fused_bin: Path, bf16_bin
     kb_topk = j.blob(topk_bin.read_bytes())
     kb_fus = j.blob(fused_bin.read_bytes())
 
-    b_wbf16 = j.scratch(M * K * 2)      # 1017 MB
-    b_wfp8 = j.scratch(M * K)           # 508.56 MB
-    b_wsc = j.scratch(M * 16 * 2)       # 7.95 MB
-    b_x = j.buf(X)                      # 56 KiB realistic X_f32!
-    b_log = j.scratch(B * M * 4)        # 6.95 MB
+    b_wbf16 = j.scratch(M * K * 2)  # 1017 MB
+    b_wfp8 = j.scratch(M * K)  # 508.56 MB
+    b_wsc = j.scratch(M * 16 * 2)  # 7.95 MB
+    b_x = j.buf(X)  # 56 KiB realistic X_f32!
+    b_log = j.scratch(B * M * 4)  # 6.95 MB
     b_pv = j.scratch(B * 512 * 4)
     b_pi = j.scratch(B * 512 * 4)
     b_scr_pv = j.scratch(0x44000)
@@ -294,24 +376,55 @@ def build_bench_fused(out_dir: Path, repack_bin: Path, fused_bin: Path, bf16_bin
     reps = 14
     for r in range(reps):
         ka_bf16 = (
-            Kernarg().ptr(b_log).ptr(b_wbf16).ptr(b_x).u64(0)
-            .u32(M).u32(K).u32(B).u32(K * 4).u32(M * 4).u32(4 * K * 4).u32(4 * M * 4)
-            .u32(0).u32(1940).u32(0)
+            Kernarg()
+            .ptr(b_log)
+            .ptr(b_wbf16)
+            .ptr(b_x)
+            .u64(0)
+            .u32(M)
+            .u32(K)
+            .u32(B)
+            .u32(K * 4)
+            .u32(M * 4)
+            .u32(4 * K * 4)
+            .u32(4 * M * 4)
+            .u32(0)
+            .u32(1940)
+            .u32(0)
         )
         j.launch(kb_bf16, ka_bf16, grid_x=1940 * 256, block_x=256, lds=18432, queued=True)
         labels.append(("bf16_lm", r))
         ka_tk = (
-            Kernarg().ptr(b_tv_bf16).ptr(b_ti_bf16).ptr(b_log).ptr(b_pv).ptr(b_pi).ptr(b_ctr_tk)
-            .u32(M).u32(M).u32(16).u32(0)
+            Kernarg()
+            .ptr(b_tv_bf16)
+            .ptr(b_ti_bf16)
+            .ptr(b_log)
+            .ptr(b_pv)
+            .ptr(b_pi)
+            .ptr(b_ctr_tk)
+            .u32(M)
+            .u32(M)
+            .u32(16)
+            .u32(0)
         )
         j.launch(kb_topk, ka_tk, grid_x=7 * 32 * 256, block_x=256, lds=5632, queued=True)
         labels.append(("topk16_1disp", r))
 
     for r in range(reps):
         ka_fus = (
-            Kernarg().ptr(b_tv_fus).ptr(b_ti_fus).ptr(b_wfp8).ptr(b_wsc).ptr(b_x)
-            .ptr(b_scr_pv).ptr(b_scr_pi).ptr(b_ctr_512)
-            .u32(M).u32(K).u32(512).u32(16)
+            Kernarg()
+            .ptr(b_tv_fus)
+            .ptr(b_ti_fus)
+            .ptr(b_wfp8)
+            .ptr(b_wsc)
+            .ptr(b_x)
+            .ptr(b_scr_pv)
+            .ptr(b_scr_pi)
+            .ptr(b_ctr_512)
+            .u32(M)
+            .u32(K)
+            .u32(512)
+            .u32(16)
         )
         j.launch(kb_fus, ka_fus, grid_x=512 * 256, block_x=256, lds=31232, queued=True)
         labels.append(("fused_fp8_topk16_512", r))
@@ -343,15 +456,21 @@ def prof_bench_fused(out_dir: Path):
     fus_med = float(np.median(by_name["fused_fp8_topk16_512"]))
     fus_min = min(by_name["fused_fp8_topk16_512"])
     fp8_bytes = 248320 * 2048 + 248320 * 16 * 2
-    print(f"Boot repack (M=248320):       {repack_us:.1f} us ({repack_us/1000:.3f} ms)")
+    print(f"Boot repack (M=248320):       {repack_us:.1f} us ({repack_us / 1000:.3f} ms)")
     print(f"{'kernel':28s} | {'median us':>10s} | {'min us':>8s} | {'eff TB/s':>8s}")
     print("-" * 64)
-    print(f"{'bf16_lm (baseline)':28s} | {bf16_med:10.2f} | {min(by_name['bf16_lm']):8.2f} | {(248320*2048*2)/(bf16_med*1e-6)/1e12:8.2f}")
+    print(
+        f"{'bf16_lm (baseline)':28s} | {bf16_med:10.2f} | {min(by_name['bf16_lm']):8.2f} | {(248320 * 2048 * 2) / (bf16_med * 1e-6) / 1e12:8.2f}"
+    )
     print(f"{'topk16_1disp (baseline)':28s} | {tk_med:10.2f} | {min(by_name['topk16_1disp']):8.2f} | {'-':>8s}")
-    print(f"{'BASELINE TOTAL':28s} | {bf16_med+tk_med:10.2f} | {'-':>8s} | {'-':>8s}")
+    print(f"{'BASELINE TOTAL':28s} | {bf16_med + tk_med:10.2f} | {'-':>8s} | {'-':>8s}")
     print("-" * 64)
-    print(f"{'fused_fp8_topk16 (512x256)':28s} | {fus_med:10.2f} | {fus_min:8.2f} | {fp8_bytes/(fus_med*1e-6)/1e12:8.2f}")
-    print(f"SAVED vs GPU75 baseline:     {(bf16_med + tk_med) - fus_med:+.2f} us/step  ({(bf16_med+tk_med)/fus_med:.2f}x speedup)")
+    print(
+        f"{'fused_fp8_topk16 (512x256)':28s} | {fus_med:10.2f} | {fus_min:8.2f} | {fp8_bytes / (fus_med * 1e-6) / 1e12:8.2f}"
+    )
+    print(
+        f"SAVED vs GPU75 baseline:     {(bf16_med + tk_med) - fus_med:+.2f} us/step  ({(bf16_med + tk_med) / fus_med:.2f}x speedup)"
+    )
     print(f"SAVED vs engine 170.3 us:    {170.3 - fus_med:+.2f} us/step")
 
     # Sanity-check full-248K top-16 output validity & overlap vs BF16!
@@ -363,10 +482,14 @@ def prof_bench_fused(out_dir: Path):
         tv_f = Job.view(out, b_tv_fus, np.float32, 7 * 16).reshape(7, 16)
         ti_f = Job.view(out, b_ti_fus, np.uint32, 7 * 16).reshape(7, 16)
         ov = [len(set(ti_f[t].tolist()) & set(ti_b[t].tolist())) for t in range(7)]
-        print(f"248K sanity: top1_val_bf16={tv_b[0,0]:.3f} (idx={ti_b[0,0]})  top1_val_fp8={tv_f[0,0]:.3f} (idx={ti_f[0,0]})  rand_248K_top16_overlap={np.mean(ov):.1f}/16")
+        print(
+            f"248K sanity: top1_val_bf16={tv_b[0, 0]:.3f} (idx={ti_b[0, 0]})  top1_val_fp8={tv_f[0, 0]:.3f} (idx={ti_f[0, 0]})  rand_248K_top16_overlap={np.mean(ov):.1f}/16"
+        )
 
 
-def build_ablation(out_dir: Path, repack_bin: Path, ns_bin: Path, l0_bin: Path, l1a_bin: Path, l2a_bin: Path, fus_bin: Path):
+def build_ablation(
+    out_dir: Path, repack_bin: Path, ns_bin: Path, l0_bin: Path, l1a_bin: Path, l2a_bin: Path, fus_bin: Path
+):
     out_dir.mkdir(parents=True, exist_ok=True)
     fill_asm = out_dir / "_fill_bf16.asm"
     fill_bin = out_dir / "_fill_bf16.bin"
@@ -398,22 +521,39 @@ def build_ablation(out_dir: Path, repack_bin: Path, ns_bin: Path, l0_bin: Path, 
     n_dw4 = (M * K * 2) // 16
     j.launch(kb_fill, Kernarg().ptr(b_wbf16).u32(n_dw4).u32(0), grid_x=n_dw4, block_x=256, lds=0, queued=True)
     labels.append(("init", 0))
-    j.launch(kb_rep, Kernarg().ptr(b_wfp8).ptr(b_wsc).ptr(b_wbf16).u32(M).u32(K), grid_x=(M // 4) * 256, block_x=256, lds=8192, queued=True)
+    j.launch(
+        kb_rep,
+        Kernarg().ptr(b_wfp8).ptr(b_wsc).ptr(b_wbf16).u32(M).u32(K),
+        grid_x=(M // 4) * 256,
+        block_x=256,
+        lds=8192,
+        queued=True,
+    )
     labels.append(("init", 1))
     reps = 10
     configs = [
-        ("1_ns_lds31k",  kb_ns,  31232),
-        ("2_l0_only",    kb_l0,  31232),
-        ("3_l1_atom",    kb_l1a, 31232),
+        ("1_ns_lds31k", kb_ns, 31232),
+        ("2_l0_only", kb_l0, 31232),
+        ("3_l1_atom", kb_l1a, 31232),
         ("4_l1_mrg+l2a", kb_l2a, 31232),
-        ("5_full_fus",   kb_fus, 31232),
+        ("5_full_fus", kb_fus, 31232),
     ]
     for name, kb, lds in configs:
         for r in range(reps):
             ka = (
-                Kernarg().ptr(b_tv).ptr(b_ti).ptr(b_wfp8).ptr(b_wsc).ptr(b_x)
-                .ptr(b_scr_pv).ptr(b_scr_pi).ptr(b_ctr)
-                .u32(M).u32(K).u32(512).u32(16)
+                Kernarg()
+                .ptr(b_tv)
+                .ptr(b_ti)
+                .ptr(b_wfp8)
+                .ptr(b_wsc)
+                .ptr(b_x)
+                .ptr(b_scr_pv)
+                .ptr(b_scr_pi)
+                .ptr(b_ctr)
+                .u32(M)
+                .u32(K)
+                .u32(512)
+                .u32(16)
             )
             j.launch(kb, ka, grid_x=512 * 256, block_x=256, lds=lds, queued=True)
             labels.append((name, r))
@@ -442,8 +582,14 @@ if __name__ == "__main__":
     d = Path(sys.argv[2])
     if mode == "build_corr_fused":
         build_corr_fused(
-            d, Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]),
-            Path(sys.argv[6]), Path(sys.argv[7]), int(sys.argv[8]), int(sys.argv[9]),
+            d,
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
+            Path(sys.argv[6]),
+            Path(sys.argv[7]),
+            int(sys.argv[8]),
+            int(sys.argv[9]),
         )
     elif mode == "check_corr_fused":
         check_corr_fused(d)
@@ -452,6 +598,14 @@ if __name__ == "__main__":
     elif mode == "prof_bench_fused":
         prof_bench_fused(d)
     elif mode == "build_ablation":
-        build_ablation(d, Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]), Path(sys.argv[6]), Path(sys.argv[7]), Path(sys.argv[8]))
+        build_ablation(
+            d,
+            Path(sys.argv[3]),
+            Path(sys.argv[4]),
+            Path(sys.argv[5]),
+            Path(sys.argv[6]),
+            Path(sys.argv[7]),
+            Path(sys.argv[8]),
+        )
     elif mode == "prof_ablation":
         prof_ablation(d)

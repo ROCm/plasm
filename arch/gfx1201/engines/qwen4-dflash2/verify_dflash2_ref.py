@@ -7,12 +7,14 @@ Verifies:
   3. Quantization fidelity: BF16 vs Q8_0 vs Q4_0 cosine similarity, max abs diff, and hidden_projection fidelity.
   4. Saves deterministic test inputs & golden reference outputs (.bin) for validating our pure-NASM gfx1201 KFD prototype.
 """
+
 import argparse
 import json
 import math
 import os
 import struct
 import time
+
 import numpy as np
 
 
@@ -58,7 +60,7 @@ def rmsnorm(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
 
 def neox_rope(x: np.ndarray, positions: np.ndarray, theta: float = 10000000.0) -> np.ndarray:
     """x: [B, H, D], positions: [B], NeoX half-split RoPE over all D=128 dims."""
-    B, H, D = x.shape
+    _B, _H, D = x.shape
     half = D // 2
     freqs = 1.0 / (theta ** (np.arange(0, D, 2, dtype=np.float64) / D))  # [half]
     ang = positions[:, None].astype(np.float64) * freqs[None, :]  # [B, half]
@@ -107,23 +109,25 @@ def load_weights_from_safetensors(path: str):
         layers = []
         for i in range(5):
             p = f"layers.{i}"
-            layers.append({
-                "input_norm": read_bf16_f32(f, base, hdr[f"{p}.input_layernorm.weight"]),
-                "attn_conv_base": read_bf16_f32(f, base, hdr[f"{p}.attention_conv.base_kernel"]),
-                "attn_conv_proj": read_bf16_f32(f, base, hdr[f"{p}.attention_conv.kernel_projection.weight"]),
-                "q_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.q_proj.weight"]),
-                "k_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.k_proj.weight"]),
-                "v_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.v_proj.weight"]),
-                "q_norm": read_bf16_f32(f, base, hdr[f"{p}.self_attn.q_norm.weight"]),
-                "k_norm": read_bf16_f32(f, base, hdr[f"{p}.self_attn.k_norm.weight"]),
-                "o_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.o_proj.weight"]),
-                "post_norm": read_bf16_f32(f, base, hdr[f"{p}.post_attention_layernorm.weight"]),
-                "mlp_conv_base": read_bf16_f32(f, base, hdr[f"{p}.mlp_conv.base_kernel"]),
-                "mlp_conv_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp_conv.kernel_projection.weight"]),
-                "gate_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp.gate_proj.weight"]),
-                "up_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp.up_proj.weight"]),
-                "down_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp.down_proj.weight"]),
-            })
+            layers.append(
+                {
+                    "input_norm": read_bf16_f32(f, base, hdr[f"{p}.input_layernorm.weight"]),
+                    "attn_conv_base": read_bf16_f32(f, base, hdr[f"{p}.attention_conv.base_kernel"]),
+                    "attn_conv_proj": read_bf16_f32(f, base, hdr[f"{p}.attention_conv.kernel_projection.weight"]),
+                    "q_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.q_proj.weight"]),
+                    "k_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.k_proj.weight"]),
+                    "v_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.v_proj.weight"]),
+                    "q_norm": read_bf16_f32(f, base, hdr[f"{p}.self_attn.q_norm.weight"]),
+                    "k_norm": read_bf16_f32(f, base, hdr[f"{p}.self_attn.k_norm.weight"]),
+                    "o_proj": read_bf16_f32(f, base, hdr[f"{p}.self_attn.o_proj.weight"]),
+                    "post_norm": read_bf16_f32(f, base, hdr[f"{p}.post_attention_layernorm.weight"]),
+                    "mlp_conv_base": read_bf16_f32(f, base, hdr[f"{p}.mlp_conv.base_kernel"]),
+                    "mlp_conv_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp_conv.kernel_projection.weight"]),
+                    "gate_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp.gate_proj.weight"]),
+                    "up_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp.up_proj.weight"]),
+                    "down_proj": read_bf16_f32(f, base, hdr[f"{p}.mlp.down_proj.weight"]),
+                }
+            )
         w["layers"] = layers
     return w
 
@@ -139,11 +143,11 @@ def load_weights_from_packed(path: str):
 
     def rd_lin(off, M, K):
         sz = M * (K // 32) * bpb
-        return dq(data[off:off + sz], M, K)
+        return dq(data[off : off + sz], M, K)
 
     def rd_f32(off, shape):
         n = int(np.prod(shape))
-        return np.frombuffer(data[off:off + n * 4], dtype=np.float32).reshape(shape).copy()
+        return np.frombuffer(data[off : off + n * 4], dtype=np.float32).reshape(shape).copy()
 
     off_fc, off_hnorm, off_fnorm, off_hp = hdr[15], hdr[16], hdr[17], hdr[18]
     lt_offs = hdr[19:24]
@@ -156,23 +160,25 @@ def load_weights_from_packed(path: str):
     }
     for loff in lt_offs:
         lt = struct.unpack_from("<16Q", data, loff)
-        w["layers"].append({
-            "input_norm": rd_f32(lt[0], (2048,)),
-            "attn_conv_base": rd_f32(lt[1], (2, 2, 2048)),
-            "attn_conv_proj": rd_lin(lt[2], 512, 2048),
-            "q_proj": rd_lin(lt[3], 2048, 2048),
-            "k_proj": rd_lin(lt[4], 256, 2048),
-            "v_proj": rd_lin(lt[5], 256, 2048),
-            "q_norm": rd_f32(lt[6], (128,)),
-            "k_norm": rd_f32(lt[7], (128,)),
-            "o_proj": rd_lin(lt[8], 2048, 2048),
-            "post_norm": rd_f32(lt[9], (2048,)),
-            "mlp_conv_base": rd_f32(lt[10], (2, 2, 2048)),
-            "mlp_conv_proj": rd_lin(lt[11], 512, 2048),
-            "gate_proj": rd_lin(lt[12], 6144, 2048),
-            "up_proj": rd_lin(lt[13], 6144, 2048),
-            "down_proj": rd_lin(lt[14], 2048, 6144),
-        })
+        w["layers"].append(
+            {
+                "input_norm": rd_f32(lt[0], (2048,)),
+                "attn_conv_base": rd_f32(lt[1], (2, 2, 2048)),
+                "attn_conv_proj": rd_lin(lt[2], 512, 2048),
+                "q_proj": rd_lin(lt[3], 2048, 2048),
+                "k_proj": rd_lin(lt[4], 256, 2048),
+                "v_proj": rd_lin(lt[5], 256, 2048),
+                "q_norm": rd_f32(lt[6], (128,)),
+                "k_norm": rd_f32(lt[7], (128,)),
+                "o_proj": rd_lin(lt[8], 2048, 2048),
+                "post_norm": rd_f32(lt[9], (2048,)),
+                "mlp_conv_base": rd_f32(lt[10], (2, 2, 2048)),
+                "mlp_conv_proj": rd_lin(lt[11], 512, 2048),
+                "gate_proj": rd_lin(lt[12], 6144, 2048),
+                "up_proj": rd_lin(lt[13], 6144, 2048),
+                "down_proj": rd_lin(lt[14], 2048, 6144),
+            }
+        )
     return w
 
 
@@ -244,7 +250,7 @@ def run_dflash2(w, taps_ctx: np.ndarray, emb_block: np.ndarray, pos0_ctx: int = 
         h = h2 + dyn_conv(down, dyn_m, lyr["mlp_conv_base"], side=1)
 
     x_final = rmsnorm(h[1:], w["final_norm"], 1e-6)  # [7, 2048]
-    hp = x_final @ w["sel_hproj"].T                   # [7, 256]
+    hp = x_final @ w["sel_hproj"].T  # [7, 256]
     return x_final, hp, K_ring, V_ring
 
 
@@ -271,17 +277,21 @@ def main():
     t0 = time.time()
     w_bf16 = load_weights_from_safetensors(args.safetensors)
     xf_bf16, hp_bf16, _, _ = run_dflash2(w_bf16, taps_ctx, emb_block)
-    print(f"  BF16 done in {time.time()-t0:.2f}s | x_final norm={np.linalg.norm(xf_bf16):.4f}")
+    print(f"  BF16 done in {time.time() - t0:.2f}s | x_final norm={np.linalg.norm(xf_bf16):.4f}")
 
     if args.q8 and os.path.exists(args.q8):
         w_q8 = load_weights_from_packed(args.q8)
         xf_q8, hp_q8, _, _ = run_dflash2(w_q8, taps_ctx, emb_block)
-        print(f"  Q8_0 vs BF16: x_final cos={cosine_sim(xf_bf16, xf_q8):.6f}, max_diff={np.max(np.abs(xf_bf16-xf_q8)):.5f} | hp cos={cosine_sim(hp_bf16, hp_q8):.6f}")
+        print(
+            f"  Q8_0 vs BF16: x_final cos={cosine_sim(xf_bf16, xf_q8):.6f}, max_diff={np.max(np.abs(xf_bf16 - xf_q8)):.5f} | hp cos={cosine_sim(hp_bf16, hp_q8):.6f}"
+        )
 
     if args.q4 and os.path.exists(args.q4):
         w_q4 = load_weights_from_packed(args.q4)
-        xf_q4, hp_q4, kr_q4, vr_q4 = run_dflash2(w_q4, taps_ctx, emb_block)
-        print(f"  Q4_0 vs BF16: x_final cos={cosine_sim(xf_bf16, xf_q4):.6f}, max_diff={np.max(np.abs(xf_bf16-xf_q4)):.5f} | hp cos={cosine_sim(hp_bf16, hp_q4):.6f}")
+        xf_q4, hp_q4, _kr_q4, _vr_q4 = run_dflash2(w_q4, taps_ctx, emb_block)
+        print(
+            f"  Q4_0 vs BF16: x_final cos={cosine_sim(xf_bf16, xf_q4):.6f}, max_diff={np.max(np.abs(xf_bf16 - xf_q4)):.5f} | hp cos={cosine_sim(hp_bf16, hp_q4):.6f}"
+        )
         if args.dump_dir:
             os.makedirs(args.dump_dir, exist_ok=True)
             taps_ctx.tofile(os.path.join(args.dump_dir, "taps_ctx.f32"))

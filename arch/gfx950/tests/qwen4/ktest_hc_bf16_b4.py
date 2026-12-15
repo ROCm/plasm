@@ -8,11 +8,13 @@ Usage (inside build container):
   python3 /work/plasm/kernels/gfx950/qwen4/test/ktest_hc_bf16_b4.py check <out_dir>
   python3 /work/plasm/kernels/gfx950/qwen4/test/ktest_hc_bf16_b4.py prof  <out_dir>
 """
+
 import json
 import struct
 import subprocess
 import sys
 from pathlib import Path
+
 import numpy as np
 
 Q4 = Path(__file__).resolve().parents[2] / "engines" / "qwen4"
@@ -24,7 +26,7 @@ RDNA = str(Q4.parents[3] / "toolchain" / "verify" / "rdna.py")
 HAZ = str(Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py")
 OBJDUMP = "/opt/rocm/llvm/bin/llvm-objdump"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 kread = Job.read
 kview = Job.view
@@ -40,13 +42,30 @@ def f32_to_bf16_rne(arr_f32: np.ndarray) -> np.ndarray:
 
 
 def asm_verify(src: Path, dst: Path, defs=(), verify=True) -> bytes:
-    cmd = ["nasm", "-Wall", "-Werror", "-f", "bin", "-I", str(KDIR), *NASM_INC, *(f"-D{d}" for d in defs), str(src), "-o", str(dst)]
+    cmd = [
+        "nasm",
+        "-Wall",
+        "-Werror",
+        "-f",
+        "bin",
+        "-I",
+        str(KDIR),
+        *NASM_INC,
+        *(f"-D{d}" for d in defs),
+        str(src),
+        "-o",
+        str(dst),
+    ]
     subprocess.run(cmd, check=True)
     sz = dst.stat().st_size
     assert sz <= 8192, f"{dst.name} size {sz} > 8192!"
     if verify:
-        r = subprocess.run([sys.executable, RDNA, "--arch", "gfx950", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
-                           check=True, capture_output=True, text=True)
+        r = subprocess.run(
+            [sys.executable, RDNA, "--arch", "gfx950", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
         print(" ", r.stdout.strip().splitlines()[-1])
         h = subprocess.run([sys.executable, HAZ, str(dst)], check=True, capture_output=True, text=True)
         print(" ", h.stdout.strip())
@@ -56,17 +75,127 @@ def asm_verify(src: Path, dst: Path, defs=(), verify=True) -> bytes:
 
 MODES = [
     # B=4 modes
-    dict(name="b4_m0_norm_cbf",     k="b4_wd2",      n_tok=4, has_blk=False, zblk=0, sh=False, cbf=True,  q8=False, M=260, seed=20000),
-    dict(name="b4_m1_comb_zblk",    k="b4_wd2",      n_tok=4, has_blk=True,  zblk=1, sh=False, cbf=False, q8=False, M=260, seed=20100),
-    dict(name="b4_m2_shexp_cbf",    k="b4_wd2",      n_tok=4, has_blk=True,  zblk=0, sh=True,  cbf=True,  q8=False, M=260, seed=20200),
-    dict(name="b4_m2_m256_q8",      k="b4_wd2",      n_tok=4, has_blk=True,  zblk=0, sh=True,  cbf=False, q8=True,  M=256, seed=20300),
-    dict(name="b4_bar1_sc0",        k="b4_bar1_wd2", n_tok=4, has_blk=True,  zblk=1, sh=False, cbf=False, q8=False, M=260, seed=20100),
-    dict(name="b4_nospx",           k="b4_nospx",    n_tok=4, has_blk=True,  zblk=0, sh=True,  cbf=True,  q8=False, M=260, seed=20200),
+    {
+        "name": "b4_m0_norm_cbf",
+        "k": "b4_wd2",
+        "n_tok": 4,
+        "has_blk": False,
+        "zblk": 0,
+        "sh": False,
+        "cbf": True,
+        "q8": False,
+        "M": 260,
+        "seed": 20000,
+    },
+    {
+        "name": "b4_m1_comb_zblk",
+        "k": "b4_wd2",
+        "n_tok": 4,
+        "has_blk": True,
+        "zblk": 1,
+        "sh": False,
+        "cbf": False,
+        "q8": False,
+        "M": 260,
+        "seed": 20100,
+    },
+    {
+        "name": "b4_m2_shexp_cbf",
+        "k": "b4_wd2",
+        "n_tok": 4,
+        "has_blk": True,
+        "zblk": 0,
+        "sh": True,
+        "cbf": True,
+        "q8": False,
+        "M": 260,
+        "seed": 20200,
+    },
+    {
+        "name": "b4_m2_m256_q8",
+        "k": "b4_wd2",
+        "n_tok": 4,
+        "has_blk": True,
+        "zblk": 0,
+        "sh": True,
+        "cbf": False,
+        "q8": True,
+        "M": 256,
+        "seed": 20300,
+    },
+    {
+        "name": "b4_bar1_sc0",
+        "k": "b4_bar1_wd2",
+        "n_tok": 4,
+        "has_blk": True,
+        "zblk": 1,
+        "sh": False,
+        "cbf": False,
+        "q8": False,
+        "M": 260,
+        "seed": 20100,
+    },
+    {
+        "name": "b4_nospx",
+        "k": "b4_nospx",
+        "n_tok": 4,
+        "has_blk": True,
+        "zblk": 0,
+        "sh": True,
+        "cbf": True,
+        "q8": False,
+        "M": 260,
+        "seed": 20200,
+    },
     # B=1 modes (MTP-3!)
-    dict(name="b1_m0_norm_cbf",     k="b4_wd2",      n_tok=1, has_blk=False, zblk=0, sh=False, cbf=True,  q8=False, M=260, seed=20600),
-    dict(name="b1_m1_comb_zblk",    k="b4_wd2",      n_tok=1, has_blk=True,  zblk=1, sh=False, cbf=False, q8=False, M=260, seed=20700),
-    dict(name="b1_m2_shexp_m256_q8",k="b4_wd2",      n_tok=1, has_blk=True,  zblk=0, sh=True,  cbf=False, q8=True,  M=256, seed=20800),
-    dict(name="b1_m2_shexp_m260",   k="b4_wd2",      n_tok=1, has_blk=True,  zblk=0, sh=True,  cbf=True,  q8=False, M=260, seed=20900),
+    {
+        "name": "b1_m0_norm_cbf",
+        "k": "b4_wd2",
+        "n_tok": 1,
+        "has_blk": False,
+        "zblk": 0,
+        "sh": False,
+        "cbf": True,
+        "q8": False,
+        "M": 260,
+        "seed": 20600,
+    },
+    {
+        "name": "b1_m1_comb_zblk",
+        "k": "b4_wd2",
+        "n_tok": 1,
+        "has_blk": True,
+        "zblk": 1,
+        "sh": False,
+        "cbf": False,
+        "q8": False,
+        "M": 260,
+        "seed": 20700,
+    },
+    {
+        "name": "b1_m2_shexp_m256_q8",
+        "k": "b4_wd2",
+        "n_tok": 1,
+        "has_blk": True,
+        "zblk": 0,
+        "sh": True,
+        "cbf": False,
+        "q8": True,
+        "M": 256,
+        "seed": 20800,
+    },
+    {
+        "name": "b1_m2_shexp_m260",
+        "k": "b4_wd2",
+        "n_tok": 1,
+        "has_blk": True,
+        "zblk": 0,
+        "sh": True,
+        "cbf": True,
+        "q8": False,
+        "M": 260,
+        "seed": 20900,
+    },
 ]
 
 
@@ -76,11 +205,13 @@ def build(out_dir: Path):
     b4_src = KDIR / "k_hc_fused_bf16_b4.asm"
 
     bins = {
-        "orig":          asm_verify(orig_src, out_dir / "orig.bin",          (), verify=False),
-        "b4_wd2":        asm_verify(b4_src,   out_dir / "b4_wd2.bin",        ("WD_CPOL=2",), verify=True),
-        "b4_wd0":        asm_verify(b4_src,   out_dir / "b4_wd0.bin",        ("WD_CPOL=0",), verify=True),
-        "b4_bar1_wd2":   asm_verify(b4_src,   out_dir / "b4_bar1_wd2.bin",   ("BAR_MODE=1", "XCC_SC0=1", "WD_CPOL=2"), verify=True),
-        "b4_nospx":      asm_verify(b4_src,   out_dir / "b4_nospx.bin",      ("XCC_SC0=0", "WD_CPOL=2"), verify=True),
+        "orig": asm_verify(orig_src, out_dir / "orig.bin", (), verify=False),
+        "b4_wd2": asm_verify(b4_src, out_dir / "b4_wd2.bin", ("WD_CPOL=2",), verify=True),
+        "b4_wd0": asm_verify(b4_src, out_dir / "b4_wd0.bin", ("WD_CPOL=0",), verify=True),
+        "b4_bar1_wd2": asm_verify(
+            b4_src, out_dir / "b4_bar1_wd2.bin", ("BAR_MODE=1", "XCC_SC0=1", "WD_CPOL=2"), verify=True
+        ),
+        "b4_nospx": asm_verify(b4_src, out_dir / "b4_nospx.bin", ("XCC_SC0=0", "WD_CPOL=2"), verify=True),
     }
 
     # Build 20-iter back-to-back verification jobs (ref = k_hc_fused_bf16 vs cand = k_hc_fused_bf16_b4)
@@ -89,16 +220,18 @@ def build(out_dir: Path):
         iters_data = []
         for it in range(N_ITERS):
             rng = np.random.default_rng(m["seed"] + it)
-            iters_data.append(dict(
-                res=rng.standard_normal((4, 4, 2048)).astype(np.float32) * 0.5,
-                blk=rng.standard_normal((4, 2048)).astype(np.float32) * 0.5,
-                lo=rng.standard_normal((4, 512)).astype(np.float32) * 0.5,
-                sh=rng.standard_normal((4, 2048)).astype(np.float32) * 0.5,
-                shg=rng.standard_normal((4, 4)).astype(np.float32) * 0.5,
-                nw=rng.uniform(0.5, 1.5, (4, 2048)).astype(np.float32),
-                wd=f32_to_bf16_rne(rng.standard_normal((m["M"], 8192)).astype(np.float32) * 0.05),
-                wu=f32_to_bf16_rne(rng.standard_normal((8192, 256)).astype(np.float32) * 0.05),
-            ))
+            iters_data.append(
+                {
+                    "res": rng.standard_normal((4, 4, 2048)).astype(np.float32) * 0.5,
+                    "blk": rng.standard_normal((4, 2048)).astype(np.float32) * 0.5,
+                    "lo": rng.standard_normal((4, 512)).astype(np.float32) * 0.5,
+                    "sh": rng.standard_normal((4, 2048)).astype(np.float32) * 0.5,
+                    "shg": rng.standard_normal((4, 4)).astype(np.float32) * 0.5,
+                    "nw": rng.uniform(0.5, 1.5, (4, 2048)).astype(np.float32),
+                    "wd": f32_to_bf16_rne(rng.standard_normal((m["M"], 8192)).astype(np.float32) * 0.05),
+                    "wu": f32_to_bf16_rne(rng.standard_normal((8192, 256)).astype(np.float32) * 0.05),
+                }
+            )
         meta[m["name"]] = {}
         for role, kkey in [("ref", "orig"), ("cand", m["k"])]:
             j = Job()
@@ -148,7 +281,7 @@ def build(out_dir: Path):
                     ka = ka.ptr(q8_b) if m["q8"] else ka.u64(0)
                     ka = ka.ptr(wu_b).u64(0).ptr(ctr)
                     j.launch(kb, ka, grid_x=256 * 256, block_x=256, lds=4608, queued=True)
-                offs.append(dict(cur=cur_b, res=res_b, lo=lo_b, blk=blk_b, cbf=cbf_b, q8=q8_b))
+                offs.append({"cur": cur_b, "res": res_b, "lo": lo_b, "blk": blk_b, "cbf": cbf_b, "q8": q8_b})
             j.write(out_dir / f"acc_{m['name']}_{role}.bin")
             meta[m["name"]][role] = offs
     (out_dir / "acc_meta.json").write_text(json.dumps(meta))
@@ -186,8 +319,11 @@ def build(out_dir: Path):
         ctr_v = j.buf(np.zeros(4096, dtype=np.uint8))
         for r in range(REPS):
             s = r % n_slots
-            ka = (Kernarg().ptr(res).ptr(blk).ptr(lo + 1024)
-                  .ptr(sh) if use_sh else Kernarg().ptr(res).ptr(blk).ptr(lo + 1024).u64(0))
+            ka = (
+                Kernarg().ptr(res).ptr(blk).ptr(lo + 1024).ptr(sh)
+                if use_sh
+                else Kernarg().ptr(res).ptr(blk).ptr(lo + 1024).u64(0)
+            )
             ka = ka.ptr(shg) if use_sh else ka.u64(0)
             ka = ka.ptr(nw).ptr(xn).ptr(rn).ptr(wd_p + s * wd_sz).ptr(P).u32(M).u32(EPS_BITS).ptr(cur)
             ka = ka.ptr(q8) if use_q8 else ka.u64(0)
@@ -212,15 +348,15 @@ def build(out_dir: Path):
             j.launch(kb, ka, grid_x=256 * 256, block_x=256, lds=4608, queued=True)
         bench_entries.append((label, REPS, SKIP))
 
-    enq_orig("orig_b4_m1",           use_sh=False)
-    enq_orig("orig_b4_m2_shexp",     use_sh=True)
-    enq_orig("orig_b1_m2_q8",        use_sh=True, use_q8=True, M=256)
-    enq_b4("b4_wd2_m1_zblk",         k_wd2,      n_tok=4, use_sh=False, use_cbf=False, zblk=1)
-    enq_b4("b4_wd2_m2_shexp_cbf",    k_wd2,      n_tok=4, use_sh=True,  use_cbf=True,  zblk=0)
-    enq_b4("b4_wd0_m1_zblk",         k_wd0,      n_tok=4, use_sh=False, use_cbf=False, zblk=1)
-    enq_b4("b4_bar1_wd2_m1_zblk",    k_bar1,     n_tok=4, use_sh=False, use_cbf=False, zblk=1)
-    enq_b4("b1_wd2_m1_mtp",          k_wd2,      n_tok=1, use_sh=False, use_cbf=False, zblk=0)
-    enq_b4("b1_wd2_m2_shexp_q8_mtp", k_wd2,      n_tok=1, use_sh=True,  use_cbf=False, zblk=0, use_q8=True, M=256)
+    enq_orig("orig_b4_m1", use_sh=False)
+    enq_orig("orig_b4_m2_shexp", use_sh=True)
+    enq_orig("orig_b1_m2_q8", use_sh=True, use_q8=True, M=256)
+    enq_b4("b4_wd2_m1_zblk", k_wd2, n_tok=4, use_sh=False, use_cbf=False, zblk=1)
+    enq_b4("b4_wd2_m2_shexp_cbf", k_wd2, n_tok=4, use_sh=True, use_cbf=True, zblk=0)
+    enq_b4("b4_wd0_m1_zblk", k_wd0, n_tok=4, use_sh=False, use_cbf=False, zblk=1)
+    enq_b4("b4_bar1_wd2_m1_zblk", k_bar1, n_tok=4, use_sh=False, use_cbf=False, zblk=1)
+    enq_b4("b1_wd2_m1_mtp", k_wd2, n_tok=1, use_sh=False, use_cbf=False, zblk=0)
+    enq_b4("b1_wd2_m2_shexp_q8_mtp", k_wd2, n_tok=1, use_sh=True, use_cbf=False, zblk=0, use_q8=True, M=256)
 
     j.write(out_dir / "bench_hc_b4.bin")
     (out_dir / "bench_meta.json").write_text(json.dumps(bench_entries))
@@ -276,10 +412,10 @@ def check(out_dir: Path):
                 for t in range(nt):
                     for blk_i in range(64):
                         off = blk_i * 40
-                        dr = np.frombuffer(q_ref[t, off:off+4].tobytes(), dtype=np.float32)[0]
-                        dc = np.frombuffer(q_cand[t, off:off+4].tobytes(), dtype=np.float32)[0]
-                        qr = q_ref[t, off+8:off+40].view(np.int8).astype(np.float32) * dr
-                        qc = q_cand[t, off+8:off+40].view(np.int8).astype(np.float32) * dc
+                        dr = np.frombuffer(q_ref[t, off : off + 4].tobytes(), dtype=np.float32)[0]
+                        dc = np.frombuffer(q_cand[t, off : off + 4].tobytes(), dtype=np.float32)[0]
+                        qr = q_ref[t, off + 8 : off + 40].view(np.int8).astype(np.float32) * dr
+                        qc = q_cand[t, off + 8 : off + 40].view(np.int8).astype(np.float32) * dc
                         wq8 = max(wq8, float(np.max(np.abs(qc - qr))))
                 if nt == 1:
                     wtouch = max(wtouch, float(np.count_nonzero(q_cand[1:] != 0xA5)))
@@ -287,22 +423,54 @@ def check(out_dir: Path):
         med_c = float(np.median(np.concatenate(cdiffs)))
         # Note: PF_V_PK_FMA_F32 vs orig scalar v_fmac_f32 causes 1-ULP FP32 sum_sq diff (~6e-9 median),
         # which occasionally flips 1 of 655,360 BF16 RNE midpoints (~1e-3 in lo, ~3.5e-4 in cur).
-        ok = (med_c < 1e-6) and (wc < 5e-4) and (wr == 0.0) and (wl < 2e-3) and (wb == 0.0) and (wbf == 0) and (wq8 < 2e-2) and (wtouch == 0)
+        ok = (
+            (med_c < 1e-6)
+            and (wc < 5e-4)
+            and (wr == 0.0)
+            and (wl < 2e-3)
+            and (wb == 0.0)
+            and (wbf == 0)
+            and (wq8 < 2e-2)
+            and (wtouch == 0)
+        )
         all_ok &= ok
-        print(f"  [{'PASS' if ok else 'FAIL'}] {name:20s} ({N_ITERS}/{N_ITERS}): "
-              f"cur_med={med_c:.2e} cur_max={wc:.2e} res={wr:.2e} lo={wl:.2e} blk={wb:.1e} cbf_ulp={wbf:.0f} q8={wq8:.2e} oob={wtouch:.0f}")
+        print(
+            f"  [{'PASS' if ok else 'FAIL'}] {name:20s} ({N_ITERS}/{N_ITERS}): "
+            f"cur_med={med_c:.2e} cur_max={wc:.2e} res={wr:.2e} lo={wl:.2e} blk={wb:.1e} cbf_ulp={wbf:.0f} q8={wq8:.2e} oob={wtouch:.0f}"
+        )
     # Cross-variant 0-ULP bit-exactness checks (identical inputs across BAR_MODE and XCC_SC0!)
     for a_name, b_name in [("b4_m1_comb_zblk", "b4_bar1_sc0"), ("b4_m2_shexp_cbf", "b4_nospx")]:
         aa = kread(out_dir / f"out_{a_name}_cand.bin")
         ab = kread(out_dir / f"out_{b_name}_cand.bin")
         bc = br = bl = 0.0
         for oa, ob in zip(meta[a_name]["cand"], meta[b_name]["cand"]):
-            bc = max(bc, float(np.max(np.abs(kview(aa, oa["cur"], np.float32, 4 * 2048) - kview(ab, ob["cur"], np.float32, 4 * 2048)))))
-            br = max(br, float(np.max(np.abs(kview(aa, oa["res"], np.float32, 4 * 8192) - kview(ab, ob["res"], np.float32, 4 * 8192)))))
-            bl = max(bl, float(np.max(np.abs(kview(aa, oa["lo"],  np.float32, 4 * 512)  - kview(ab, ob["lo"],  np.float32, 4 * 512)))))
-        bok = (bc == 0.0 and br == 0.0 and bl == 0.0)
+            bc = max(
+                bc,
+                float(
+                    np.max(
+                        np.abs(kview(aa, oa["cur"], np.float32, 4 * 2048) - kview(ab, ob["cur"], np.float32, 4 * 2048))
+                    )
+                ),
+            )
+            br = max(
+                br,
+                float(
+                    np.max(
+                        np.abs(kview(aa, oa["res"], np.float32, 4 * 8192) - kview(ab, ob["res"], np.float32, 4 * 8192))
+                    )
+                ),
+            )
+            bl = max(
+                bl,
+                float(
+                    np.max(np.abs(kview(aa, oa["lo"], np.float32, 4 * 512) - kview(ab, ob["lo"], np.float32, 4 * 512)))
+                ),
+            )
+        bok = bc == 0.0 and br == 0.0 and bl == 0.0
         all_ok &= bok
-        print(f"  [{'PASS' if bok else 'FAIL'}] BIT-EXACT {a_name} vs {b_name} ({N_ITERS}/{N_ITERS}): cur={bc:.2e} res={br:.2e} lo={bl:.2e}")
+        print(
+            f"  [{'PASS' if bok else 'FAIL'}] BIT-EXACT {a_name} vs {b_name} ({N_ITERS}/{N_ITERS}): cur={bc:.2e} res={br:.2e} lo={bl:.2e}"
+        )
     assert all_ok, "ACCURACY VERIFICATION FAILED!"
     print("ALL 10 B=4 & B=1 MODES x 20 CONSECUTIVE ITERATIONS + BIT-EXACT CROSS-CHECKS PASSED!")
 
@@ -321,7 +489,7 @@ def prof(out_dir: Path):
         d = dur[cur + skip : cur + reps]
         cur += reps
         med = float(np.median(d))
-        print(f"{label:26s} {med:8.2f} {float(d.min()):8.2f} {float(d.mean()):8.2f} {med*91:9.1f}")
+        print(f"{label:26s} {med:8.2f} {float(d.min()):8.2f} {float(d.mean()):8.2f} {med * 91:9.1f}")
 
 
 if __name__ == "__main__":
