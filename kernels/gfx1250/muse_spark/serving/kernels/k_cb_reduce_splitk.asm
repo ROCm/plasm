@@ -35,12 +35,17 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out, s[6:7]=partials, s8=total_elems, s9=split_k, s10=out_bf16
     R4_S_WAIT_KMCNT      0
 
-    ; base_elem = tgid * 256; bounds check < total_elems
+    ; base_elem = tgid * 256; per-lane bounds guard (supports any total_elems % 4 == 0!)
     R4_S_LSHL_B32        12, 2, R_IMM(8)
     R4_S_CMP_LT_U32      12, 8
     R4_S_CBRANCH_SCC1    .ok
     R4_S_ENDPGM
 .ok:
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2), 0             ; v3 = tid * 4
+    R4_V_ADD_NC_U32_E32  3, 12, 3                   ; v3 = base_elem + tid * 4
+    R4_V_CMP_GT_U32_E32  8, 3                       ; vcc = (total_elems > elem)
+    R4_S_AND_SAVEEXEC_B32 18, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .done_ret
 
     ; partials += base_elem * 4; slice_stride = total_elems * 4
     R4_S_LSHL_B32        13, 12, R_IMM(2)
@@ -119,4 +124,5 @@ times (256 - 64) db 0
 
     G1250_GLOBAL_STORE_B64 2, 8, 4, 0
     R4_S_WAIT_STORECNT   0
+.done_ret:
     R4_S_ENDPGM

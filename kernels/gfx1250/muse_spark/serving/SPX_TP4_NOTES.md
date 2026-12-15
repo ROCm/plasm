@@ -26,9 +26,9 @@ make -C kernels/gfx1250/muse_spark -j16 SPX_TP4=0 CB_PROFILE=0
   - BF16: `qkvg` 46.3 -> 11.2 us (~10.1 TB/s), `rtr_pexp` 22.5 -> 8.8 us, `o_proj` 17.9 -> 7.3 us, `post_exp` 18.0 -> 6.9 us.
   - FP8 (DFlash2): `df_conv` 17.8 -> 7.1 us, `df_qkv` 18.9 -> 7.8 us, `df_oproj` 17.5 -> 6.1 us, `df_gu` 37.8 -> 12.5 us.
 - **Fused single-split FP8 GQA (`k_cb_gqa_mixed_splitkv_fp8.asm`):** `n_splits=0` sentinel fuses RMSNorm + sigmoid gate + BF16 write directly, skipping `k_cb_gqa_splitkv_merge_bf16` (bit-exact, -31 us/layer).
-- **1-hop 4-GPU Lamport AR8k (`k_cb_lamp_{bcast8k_bf16,ar1hop_attn_tail_bf16,ar1hop_8k_f32}.asm`):** Single-hop 3-peer reduction for `M <= 16`.
-- **MoE kernels:** M16-specialized half-loop for `valid_rows <= 16` in `k_cb_moe_dn_mxfp4_m32_persist.asm`, singleton `valid_rows == 1` SwiGLU-in-registers in `k_cb_moe_gu_mxfp4_persist.asm`, and 1-barrier 256 B LDS reduction in `k_cb_moe_norm_scatter_push_rs_bf16.asm`.
-- **DFlash2:** WMMA Split-KV `n_splits=8` and LM-head row-0 skip (`c_draft * 7`).
+- **1-hop 4-GPU Lamport AR8k (`k_cb_lamp_{bcast8k_bf16,ar1hop_attn_tail_bf16,ar1hop_8k_f32}.asm`, `k_cb_reduce_splitk_bcast8k_bf16.asm`):** Single-hop 3-peer reduction for `M <= 32`, with Split-K reduction + 8K broadcast fused into one kernel on `o_proj` (`AR8k` stage: 26 -> 18 us/layer at `M=8`, 33 -> 19 us/layer at `M=32`).
+- **MoE kernels:** `WAVES_PER_WG=1` (`N_TILE=32`, 26,624 B LDS, 4 WGs/CU, L2-cached scales) + singleton SwiGLU-in-registers in `k_cb_moe_gu_mxfp4_persist.asm` (`M=32`: 45 -> 38 us/layer); `WAVES_PER_WG=2, STAGES=4, WS_PAD=0` (`N_TILE=64`, 45,056 B LDS, 2 WGs/CU) in `k_cb_moe_dn_mxfp4_persist.asm` (`M=8`: 18 -> 15 us/layer, `M=32`: 23 -> 18 us/layer); M16-specialized half-loop for `valid_rows <= 16` in `k_cb_moe_dn_mxfp4_m32_persist.asm`; 1-barrier 256 B LDS reduction in `k_cb_moe_norm_scatter_push_rs_bf16.asm`.
+- **DFlash2:** Per-lane bounds-guarded `k_cb_reduce_splitk.asm` (`total_elems % 4 == 0`, enabling Split-K on `N=2576` conv projections), full `M16_N64_AB` dispatch for `M <= 64`, WMMA Split-KV (`n_splits=2..32`, runtime `8` for `c <= 16`), and LM-head row-0 skip (`c_draft * 7`).
 
 ## Kernel Verification
 
