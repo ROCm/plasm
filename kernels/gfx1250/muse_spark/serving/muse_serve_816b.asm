@@ -53,7 +53,7 @@ default rel
 %define EINTR                   4
 
 ; --- Server Capacity Constants ---
-%define SV_MAX_CONNS            64
+%define SV_MAX_CONNS            256
 %ifdef MS_SPX_TP4
 %define SV_RX_BUF_SZ            8388608         ; 8 MiB per HTTP connection (covers 1M prompt_token_ids)
 %define SV_MAX_PROMPT_TOKS      1048576         ; up to 1,048,576 prompt tokens (1M AgentX contexts!)
@@ -77,9 +77,9 @@ default rel
 %define SV_KV_POOL_PAGES        2048            ; c=1 Radix pool (32,768 tokens)
 %define SV_RADIX_MAX_NODES      4096
 %define SV_RADIX_HASH_CAP       8192
-%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..64 Paged KV pool (32768 pages = 524,288 toks!)
-%define SV_CB_RADIX_MAX_NODES   32768
-%define SV_CB_RADIX_HASH_CAP    65536
+%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..64 Paged KV pool (40960 pages = 655,360 toks!)
+%define SV_CB_RADIX_MAX_NODES   65536
+%define SV_CB_RADIX_HASH_CAP    131072
 %define SV_CB_ADMIT_HEADROOM    512             ; reserve 512 pages for shared Radix & rounding headroom
 %define SV_SCHED_MAX_REQS       64
 %define SV_SCHED_MAX_PAGES_REQ  640             ; 640 * 16 = 10240 tokens/req
@@ -412,7 +412,7 @@ sv_def_cur:         resq 1
 sv_req_start:       resq 1
 sv_def_n:           resd 1
 sv_hdr_buf:         resb 512
-sv_epoll_ev:        resb (64 * 12)          ; struct epoll_event[64] (packed 12 bytes on x86-64!)
+sv_epoll_ev:        resb (SV_MAX_CONNS * 12) ; struct epoll_event[SV_MAX_CONNS] (packed 12 bytes on x86-64!)
 sv_stat_buf:        resb STAT_BUF_SIZE
 sv_ts0:             resq 2
 sv_ts1:             resq 2
@@ -1519,7 +1519,7 @@ sv_poll_epoll:
     mov     r12d, edi               ; timeout_ms
     mov     edi, [sv_epfd]
     lea     rsi, [sv_epoll_ev]
-    mov     edx, 64
+    mov     edx, SV_MAX_CONNS
     mov     ecx, r12d
     call    plasm_sys_epoll_wait
     cmp     rax, 0
@@ -2537,8 +2537,9 @@ sv_execute_request:
 ; ============================================================================
 
 ; sv_cb_admit_queued -> eax = number of newly admitted connections
-; Submits CONN_QUEUED connections into sv_cb_sched with strict KV page-reservation
-; admission control so concurrent 8k c=64 distinct-prompt waves never OOM/thrash!
+; Strict FCFS admission by ConnMeta.req_id with KV page-reservation admission
+; control: stops at the oldest queued request if its page reservation doesn't
+; fit (zero starvation tails on 8k c=64 and fair c=128 queueing!).
 sv_cb_admit_queued:
     push    rbx
     push    rbp
@@ -2548,14 +2549,32 @@ sv_cb_admit_queued:
     push    r15
     sub     rsp, 24                 ; [rsp+0]=last_node (u32), [rsp+4]=req_pages (u32)
     xor     r14d, r14d              ; admitted count
-    xor     ebx, ebx                ; conn_idx = 0..SV_MAX_CONNS-1
-.lp:
-    cmp     ebx, SV_MAX_CONNS
-    jge     .done
+
+.fcfs_lp:
+    ; Find CONN_QUEUED connection with smallest ConnMeta.req_id (strict FCFS)
+    mov     ebx, -1                 ; best_conn = -1
+    mov     r12, -1                 ; best_req_id = UINT64_MAX
+    xor     ecx, ecx
+.find_oldest:
+    cmp     ecx, SV_MAX_CONNS
+    jge     .oldest_found
+    imul    rax, rcx, ConnMeta_size
+    cmp     dword [sv_conns + rax + ConnMeta.state], CONN_QUEUED
+    jne     .find_oldest_next
+    mov     rdx, [sv_conns + rax + ConnMeta.req_id]
+    cmp     rdx, r12
+    jae     .find_oldest_next
+    mov     r12, rdx
+    mov     ebx, ecx
+.find_oldest_next:
+    inc     ecx
+    jmp     .find_oldest
+
+.oldest_found:
+    test    ebx, ebx
+    js      .done
     imul    rax, rbx, ConnMeta_size
     lea     rbp, [sv_conns + rax]
-    cmp     dword [rbp + ConnMeta.state], CONN_QUEUED
-    jne     .next
 
     ; Compute unshared KV pages needed: probe sv_cb_radix so shared-prefix warm waves
     ; only reserve their unshared tail + decode pages, while distinct prompts reserve full!
@@ -2599,13 +2618,13 @@ sv_cb_admit_queued:
 .rp_ok:
     mov     [rsp + 4], ecx          ; save req_pages
 
-    ; Always allow at least 1 active request; otherwise enforce page budget!
+    ; Always allow at least 1 active request; otherwise enforce strict FCFS page budget!
     cmp     dword [sv_cb_active_cnt], 0
     je      .admit_go
     mov     eax, [sv_cb_reserved_pages]
     add     eax, ecx
     cmp     eax, (SV_CB_KV_POOL_PAGES - SV_CB_ADMIT_HEADROOM)
-    ja      .next                   ; leave CONN_QUEUED until an active request finishes!
+    ja      .done                   ; head-of-line blocked: stop so newer reqs cannot starve oldest!
 
 .admit_go:
     ; Submit to sv_cb_sched
@@ -2625,7 +2644,7 @@ sv_cb_admit_queued:
 .do_sub:
     call    sched_submit_req
     test    eax, eax
-    js      .next                   ; scheduler full; leave CONN_QUEUED for next step
+    js      .done                   ; scheduler full (64 active slots); stop FCFS admission until a slot frees
 
     mov     r12d, eax               ; sched_slot
     mov     [rbp + ConnMeta.sched_slot], r12d
@@ -2646,9 +2665,7 @@ sv_cb_admit_queued:
     add     [sv_cb_reserved_pages], ecx
     inc     dword [sv_cb_active_cnt]
     inc     r14d
-.next:
-    inc     ebx
-    jmp     .lp
+    jmp     .fcfs_lp
 .done:
     mov     eax, r14d
     add     rsp, 24

@@ -191,9 +191,9 @@ plasm_http_listen_tcp:
     test    rax, rax
     js      .fail_close
 
-    ; 5. listen(fd, 128)
+    ; 5. listen(fd, 512)
     mov     rdi, rbx
-    mov     esi, 128
+    mov     esi, 512
     mov     eax, SYS_listen
     syscall
     test    rax, rax

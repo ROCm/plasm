@@ -47,12 +47,6 @@ default rel
 %define CB_KV_FP8_PAGE_B        4096            ; 16 toks * 4 KV heads * 64 * 1B
 %define CB_KV_FP8_SC_PAGE_B     256             ; 16 toks * 4 KV heads * 4B
 %define CB_KV_BF16_PAGE_B       8192            ; 16 toks * 4 KV heads * 64 * 2B
-%define CB_KV_FP8_PLANE_SH      30              ; 1 GiB/plane (262144 * 4096)
-%define CB_KV_FP8_LAYER_SH      31              ; 2 GiB/layer (62L = 124 GiB/GPU)
-%define CB_KV_FP8_SC_PLANE_SH   26              ; 64 MiB/plane (262144 * 256)
-%define CB_KV_FP8_SC_LAYER_SH   27              ; 128 MiB/layer (62L = 7.75 GiB/GPU)
-%define CB_KV_BF16_PLANE_SH     31              ; 2 GiB/plane
-%define CB_KV_BF16_LAYER_SH     32              ; 4 GiB/layer
 %define CB_DF_KV_PLANE_SH       26              ; 64 MiB/plane (64 * 1 MiB BF16 rings)
 %define CB_DF_KV_LAYER_SH       27              ; 128 MiB/layer (640 MiB/GPU total)
 %define CB_SK_ML_OFF            (96 * 1024 * 1024)
@@ -60,16 +54,16 @@ default rel
 %define CB_KV_FP8_PAGE_B        2048            ; 16 toks * 2 KV heads * 64 * 1B
 %define CB_KV_FP8_SC_PAGE_B     128             ; 16 toks * 2 KV heads * 4B
 %define CB_KV_BF16_PAGE_B       4096            ; 16 toks * 2 KV heads * 64 * 2B
-%define CB_KV_FP8_PLANE_SH      26              ; 64 MiB/plane (32768 * 2048)
-%define CB_KV_FP8_LAYER_SH      27              ; 128 MiB/layer
-%define CB_KV_FP8_SC_PLANE_SH   22              ; 4 MiB/plane (32768 * 128)
-%define CB_KV_FP8_SC_LAYER_SH   23              ; 8 MiB/layer
-%define CB_KV_BF16_PLANE_SH     27              ; 128 MiB/plane (32768 * 4096)
-%define CB_KV_BF16_LAYER_SH     28              ; 256 MiB/layer
 %define CB_DF_KV_PLANE_SH       26              ; 64 MiB/plane (64 * 1 MiB)
 %define CB_DF_KV_LAYER_SH       27              ; 128 MiB/layer
 %define CB_SK_ML_OFF            (48 * 1024 * 1024)
 %endif
+%define CB_KV_FP8_PLANE_B       (CB_KV_POOL_PAGES * CB_KV_FP8_PAGE_B)
+%define CB_KV_FP8_LAYER_B       (2 * CB_KV_FP8_PLANE_B)
+%define CB_KV_FP8_SC_PLANE_B    (CB_KV_POOL_PAGES * CB_KV_FP8_SC_PAGE_B)
+%define CB_KV_FP8_SC_LAYER_B    (2 * CB_KV_FP8_SC_PLANE_B)
+%define CB_KV_BF16_PLANE_B      (CB_KV_POOL_PAGES * CB_KV_BF16_PAGE_B)
+%define CB_KV_BF16_LAYER_B      (2 * CB_KV_BF16_PLANE_B)
 
 ; Offsets inside 512 KiB coherent GTT metadata slab (cb_shared_meta)
 %define CB_SM_SIZE              524288          ; 512 KiB
@@ -3838,11 +3832,12 @@ muse_cb_forward_816b:
     mov     [rax + 0x10], rdx
     ; FP8 KV pool & scale plane offsets
     mov     r9, [cb_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_FP8_LAYER_SH
+    mov     r10, CB_KV_FP8_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x18], r9
-    add     r9, (1 << CB_KV_FP8_PLANE_SH)
+    mov     r10, CB_KV_FP8_PLANE_B
+    add     r9, r10
     mov     [rax + 0x20], r9
     mov     rdx, [rsp + 40]
     lea     r10, [rdx + CB_SM_TOK_META]
@@ -3871,11 +3866,12 @@ muse_cb_forward_816b:
     mov     dword [rax + 0x4C], MS_QK_SCALE_F32
     ; Scale table plane offsets
     mov     r9, [cb_kv_scale_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_FP8_SC_LAYER_SH
+    mov     r10, CB_KV_FP8_SC_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x50], r9
-    add     r9, (1 << CB_KV_FP8_SC_PLANE_SH)
+    mov     r10, CB_KV_FP8_SC_PLANE_B
+    add     r9, r10
     mov     [rax + 0x58], r9
 
     mov     ecx, [rsp + 8]
@@ -3907,11 +3903,11 @@ muse_cb_forward_816b:
     mov     [rax + 0x10], rdx
     ; BF16 KV pool plane offsets
     mov     r9, [cb_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_BF16_LAYER_SH
+    mov     r10, CB_KV_BF16_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x18], r9
-    mov     r10, (1 << CB_KV_BF16_PLANE_SH)
+    mov     r10, CB_KV_BF16_PLANE_B
     add     r9, r10
     mov     [rax + 0x20], r9
     mov     rdx, [rsp + 40]
@@ -3971,11 +3967,11 @@ muse_cb_forward_816b:
     mov     rdx, [rbp + CbGpuWs.q_rot]
     mov     [rax + 0x08], rdx
     mov     r9, [cb_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_BF16_LAYER_SH
+    mov     r10, CB_KV_BF16_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x10], r9        ; k_pool
-    mov     r10, (1 << CB_KV_BF16_PLANE_SH)
+    mov     r10, CB_KV_BF16_PLANE_B
     add     r9, r10
     mov     [rax + 0x18], r9        ; v_pool
     mov     rdx, [rbp + CbGpuWs.attn_gate]
@@ -4069,11 +4065,11 @@ muse_cb_forward_816b:
     mov     rdx, [rbp + CbGpuWs.q_rot]
     mov     [rax + 0x08], rdx
     mov     r9, [cb_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_BF16_LAYER_SH
+    mov     r10, CB_KV_BF16_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x10], r9        ; k_pool
-    mov     r10, (1 << CB_KV_BF16_PLANE_SH)
+    mov     r10, CB_KV_BF16_PLANE_B
     add     r9, r10
     mov     [rax + 0x18], r9        ; v_pool
     mov     rdx, [rbp + CbGpuWs.sk_partials]
@@ -4280,11 +4276,12 @@ muse_cb_forward_816b:
     mov     rdx, [rbp + CbGpuWs.q_rot]
     mov     [rax + 0x08], rdx
     mov     r9, [cb_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_FP8_LAYER_SH
+    mov     r10, CB_KV_FP8_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x10], r9        ; k_pool (FP8)
-    add     r9, (1 << CB_KV_FP8_PLANE_SH)
+    mov     r10, CB_KV_FP8_PLANE_B
+    add     r9, r10
     mov     [rax + 0x18], r9        ; v_pool (FP8)
     mov     edx, [rsp + 20]
     mov     [rax + 0x28], edx       ; max_pages_req
@@ -4314,11 +4311,12 @@ muse_cb_forward_816b:
     lea     r10, [rdx + CB_SM_ATTN_TILES]
     mov     [rax + 0x50], r10
     mov     r9, [cb_kv_scale_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_FP8_SC_LAYER_SH
+    mov     r10, CB_KV_FP8_SC_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x58], r9        ; k_scale_pool
-    add     r9, (1 << CB_KV_FP8_SC_PLANE_SH)
+    mov     r10, CB_KV_FP8_SC_PLANE_B
+    add     r9, r10
     mov     [rax + 0x60], r9        ; v_scale_pool
     mov     qword [rax + 0x68], 0
 
@@ -4350,11 +4348,11 @@ muse_cb_forward_816b:
     mov     rdx, [rbp + CbGpuWs.q_rot]
     mov     [rax + 0x08], rdx
     mov     r9, [cb_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_KV_BF16_LAYER_SH
+    mov     r10, CB_KV_BF16_LAYER_B
+    imul    r10, r14
     add     r9, r10
     mov     [rax + 0x10], r9        ; k_pool
-    mov     r10, (1 << CB_KV_BF16_PLANE_SH)
+    mov     r10, CB_KV_BF16_PLANE_B
     add     r9, r10
     mov     [rax + 0x18], r9        ; v_pool
     mov     rdx, [rbp + CbGpuWs.attn_gate]

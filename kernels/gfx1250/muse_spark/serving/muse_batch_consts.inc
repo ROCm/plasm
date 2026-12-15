@@ -20,7 +20,7 @@
 %define CB_MAX_M                2048            ; max ragged tokens per 816B step
 %define CB_MAX_TILES            1152            ; MoE 16-tok expert tiles (covers M=2048)
 %define CB_MAX_ATTN_TILES       512             ; max 8-tok GQA AttnTileDesc entries
-%define CB_KV_POOL_PAGES        32768           ; 32768 * 16 = 524,288 tokens BF16 (15.5 GiB/GPU) / 7.75 GiB FP8
+%define CB_KV_POOL_PAGES        40960           ; 40960 * 16 = 655,360 tokens BF16 (20.8 GiB/GPU) / 10.4 GiB FP8
 %define CB_MAX_PAGES_REQ        640             ; 640 * 16 = 10,240 tokens/req
 %define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP8 (2048 * 1 * 128 * 4)
 %endif
