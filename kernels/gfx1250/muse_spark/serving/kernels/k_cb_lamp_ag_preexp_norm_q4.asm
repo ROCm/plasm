@@ -83,10 +83,20 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     1, R_IMM(31), 0            ; v1 = lane (0..31)
     R4_V_LSHLREV_B32_E32 2, R_IMM(4), 1             ; v2 = lane * 16 (BF16 offset)
 
-    ; local_in += m * 1024; norm_w += p * 1024
+    ; local_in += m * slice_bytes (+ half*1024 in TP4); norm_w += p * 1024
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        20, 24, R_IMM(1)           ; s20 = peer (0..3)
+    R4_S_AND_B32         21, 24, R_IMM(1)           ; s21 = half (0..1)
+    R4_S_LSHL_B32        25, 2,  R_IMM(11)          ; m * 2048
+    R4_S_LSHL_B32        26, 21, R_IMM(10)          ; half * 1024
+    R4_S_ADD_CO_U32      25, 25, 26
+    R4_S_ADD_CO_U32      6,  6,  25
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+%else
     R4_S_LSHL_B32        25, 2,  R_IMM(10)
     R4_S_ADD_CO_U32      6,  6,  25
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+%endif
     R4_S_LSHL_B32        26, 24, R_IMM(10)
     R4_S_ADD_CO_U32      12, 12, 26
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
@@ -99,7 +109,11 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  32, 2, 12, 0
     R4_GLOBAL_LOAD_B128  36, 2, 12, 512
 
+%ifdef MS_SPX_TP4
+    R4_S_CMP_EQ_U32      20, 17
+%else
     R4_S_CMP_EQ_U32      24, 17
+%endif
     R4_S_CBRANCH_SCC0    .poll_remote
 
     R4_GLOBAL_LOAD_B128  16, 2, 6, 0
@@ -108,11 +122,21 @@ times (256 - 64) db 0
     R4_S_BRANCH          .unpack_y
 
 .poll_remote:
+%ifdef MS_SPX_TP4
+    ; own_ag_inbox += ag_slot_off + (peer << 24) + (m << 12) + (half << 10)
+    R4_S_LSHL_B32        26, 20, R_IMM(24)
+    R4_S_ADD_CO_U32      26, 26, 18
+    R4_S_LSHL_B32        27, 2,  R_IMM(12)
+    R4_S_ADD_CO_U32      26, 26, 27
+    R4_S_LSHL_B32        27, 21, R_IMM(10)
+    R4_S_ADD_CO_U32      26, 26, 27
+%else
     ; own_ag_inbox += ag_slot_off + (p << 22) + (m << 11)
     R4_S_LSHL_B32        26, 24, R_IMM(22)
     R4_S_ADD_CO_U32      26, 26, 18
     R4_S_LSHL_B32        27, 2,  R_IMM(11)
     R4_S_ADD_CO_U32      26, 26, 27
+%endif
     R4_S_ADD_CO_U32      4,  4,  26
     R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
 
@@ -148,9 +172,6 @@ times (256 - 64) db 0
     R4_S_BRANCH          .unpack_y
 
 .delay:
-    R4_S_NOP             15
-    R4_S_NOP             15
-    R4_S_NOP             15
     R4_S_NOP             15
     R4_S_SUB_CO_U32      37, 37, R_IMM(1)
     R4_S_CMP_EQ_U32      37, R_IMM(0)

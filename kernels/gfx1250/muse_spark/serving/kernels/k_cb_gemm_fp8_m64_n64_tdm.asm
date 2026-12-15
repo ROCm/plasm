@@ -150,7 +150,32 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        14, 14, R_IMM(6)
 
     ; Decompose mn_wg (s16) -> (wg_n = s15, tile_m = s16)
+    ; Fast-path power-of-2 d (0 sub trips!) + 16x coarse fallback for non-pow2 d
+    R4_S_SUB_CO_U32      27, 14, R_IMM(1)
+    R4_S_AND_B32         29, 14, 27
+    R4_S_CMP_EQ_U32      29, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .div_slow
+    R4_S_MOV_B32         29, R_IMM(0)
+    R4_S_MOV_B32         15, 14
+.d_log_lp:
+    R4_S_CMP_GE_U32      15, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .d_log_done
+    R4_S_LSHR_B32        15, 15, R_IMM(1)
+    R4_S_ADD_CO_U32      29, 29, R_IMM(1)
+    R4_S_BRANCH          .d_log_lp
+.d_log_done:
+    R4_S_LSHR_B32        15, 16, 29
+    R4_S_AND_B32         16, 16, 27
+    R4_S_BRANCH          .div_done
+.div_slow:
     R4_S_MOV_B32         15, R_IMM(0)
+    R4_S_LSHL_B32        27, 14, R_IMM(4)
+.div_lp16:
+    R4_S_CMP_LT_U32      16, 27
+    R4_S_CBRANCH_SCC1    .div_lp
+    R4_S_SUB_CO_U32      16, 16, 27
+    R4_S_ADD_CO_U32      15, 15, R_IMM(16)
+    R4_S_BRANCH          .div_lp16
 .div_lp:
     R4_S_CMP_LT_U32      16, 14
     R4_S_CBRANCH_SCC1    .div_done

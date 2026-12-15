@@ -23,7 +23,7 @@
 ; +0x18: u32 vocab_local (25256 in TP8, 50512 in TP4)
 ; +0x1C: u32 vocab_offset (tp_rank * vocab_local)
 ; +0x20: u32 B (batch size)
-; +0x24: u32 write_capped (0 = argmax only, 1 = write softcapped logits back)
+; +0x24: u32 write_capped (0 = argmax + softcap winner, 1 = write softcapped logits back, 2 = raw un-clamped argmax)
 ; Launch: block_x = 32, grid_x = B * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
@@ -60,12 +60,12 @@ times (256 - 64) db 0
     R4_V_MOV_B32_LIT     2, 0xF149F2CA              ; v2 = best_val = -1e30f
     R4_V_MOV_B32_E32     3, R_IMM(0)                ; v3 = best_idx = 0
 
-    ; Fast path when write_capped == 0:
+    ; Fast path when write_capped != 1 (0 = softcap winner once, 2 = raw un-clamped argmax):
     ; 20.0 * tanh((x * 0.176776695) / 20.0) is strictly monotonic, so we find
     ; argmax on raw F32 logits using double-buffered GLOBAL_LOAD_B128 (128 logits/iter,
-    ; ZERO exp/rcp in the loop!) and apply softcap ONCE to the winning logit!
-    R4_S_CMP_EQ_U32      13, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .fast_argmax
+    ; ZERO exp/rcp in the loop!). Mode 0 applies softcap ONCE; mode 2 stores raw max!
+    R4_S_CMP_EQ_U32      13, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .fast_argmax
 
     ; --- Slow / Writeback Path (write_capped != 0): softcap + store every logit ---
     R4_V_MOV_B32_E32     1, R_VSRC(0)               ; v1 = idx = lane

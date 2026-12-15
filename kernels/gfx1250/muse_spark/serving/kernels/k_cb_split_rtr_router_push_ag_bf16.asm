@@ -88,6 +88,84 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .ag_ok:
 
+%ifdef MS_SPX_TP4
+    ; Compute 3 bijective remote peer ranks in s[56:58]
+    R4_S_XOR_B32         56, 22, R_IMM(1)
+    R4_S_ADD_CO_U32      57, 22, R_IMM(2)
+    R4_S_AND_B32         57, 57, R_IMM(3)
+    R4_S_ADD_CO_U32      58, 56, R_IMM(2)
+    R4_S_AND_B32         58, 58, R_IMM(3)
+
+    %assign _k 0
+    %rep 3
+    R4_S_LSHL_B32        46, (56 + _k), R_IMM(3)
+    R4_S_ADD_CO_U32      48, 0, 46
+    R4_S_ADD_CO_CI_U32   49, 1, R_IMM(0)
+    R4_S_LOAD_B64        (32 + _k * 2), 48, 0
+    %assign _k _k + 1
+    %endrep
+
+    ; preexp_bf16 += tok * 2048; rp_in += tok * 5120 (1280 * 4)
+    R4_S_LSHL_B32        46, 2, R_IMM(11)
+    R4_S_ADD_CO_U32      18, 18, 46
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+
+    R4_S_LSHL_B32        46, 2, R_IMM(10)
+    R4_S_LSHL_B32        47, 2, R_IMM(12)
+    R4_S_ADD_CO_U32      48, 46, 47                 ; tok * 5120
+    R4_S_ADD_CO_U32      20, 20, 48
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+
+    ; ag_dst_off = ag_slot_off + (my_rank << 24) + (tok << 12)
+    R4_S_LSHL_B32        50, 22, R_IMM(24)
+    R4_S_ADD_CO_U32      50, 50, 24
+    R4_S_ADD_CO_U32      50, 50, 47
+
+    R4_S_MOV_B32_LIT     28, 0x00007FFF
+    R4_S_MOV_B32_LIT     29, 0xFFFF0000
+    R4_S_MOV_B32_LIT     30, 0x00008000
+    R4_S_MOV_B32_LIT     31, 0x80000000
+
+    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16
+    R4_V_LSHLREV_B32_E32 2, R_IMM(5), 0             ; v2 = tid * 32
+    R4_V_ADD_NC_U32_E32  3, 50, 1
+
+    ; Half 0 (dims 256..767 -> local +0, ag +0)
+    R4_GLOBAL_LOAD_B128  8,  2, 20, 1024
+    R4_GLOBAL_LOAD_B128  12, 2, 20, 1040
+    R4_S_WAIT_KMCNT      0
+    R4_S_WAIT_LOADCNT    0
+
+    PACK_2F32_BF16_SAN   16, 8,  9
+    PACK_2F32_BF16_SAN   17, 10, 11
+    PACK_2F32_BF16_SAN   18, 12, 13
+    PACK_2F32_BF16_SAN   19, 14, 15
+
+    G1250_GLOBAL_STORE_B128 1, 16, 18, 0
+    %assign _k 0
+    %rep 3
+    G1250_GLOBAL_STORE_B128_SYS 3, 16, (32 + _k * 2), 0
+    %assign _k _k + 1
+    %endrep
+
+    ; Half 1 (dims 768..1279 -> local +1024, ag +1024)
+    R4_GLOBAL_LOAD_B128  8,  2, 20, 3072
+    R4_GLOBAL_LOAD_B128  12, 2, 20, 3088
+    R4_S_WAIT_LOADCNT    0
+    R4_S_WAIT_STORECNT   0
+
+    PACK_2F32_BF16_SAN   16, 8,  9
+    PACK_2F32_BF16_SAN   17, 10, 11
+    PACK_2F32_BF16_SAN   18, 12, 13
+    PACK_2F32_BF16_SAN   19, 14, 15
+
+    G1250_GLOBAL_STORE_B128 1, 16, 18, 1024
+    %assign _k 0
+    %rep 3
+    G1250_GLOBAL_STORE_B128_SYS 3, 16, (32 + _k * 2), 1024
+    %assign _k _k + 1
+    %endrep
+%else
     ; Compute 7 bijective remote peer ranks in s[56:62]
     R4_S_XOR_B32         56, 22, R_IMM(1)
     R4_S_ADD_CO_U32      57, 22, R_IMM(2)
@@ -150,6 +228,7 @@ times (256 - 64) db 0
     G1250_GLOBAL_STORE_B128_SYS 3, 16, (32 + _k * 2), 0
     %assign _k _k + 1
     %endrep
+%endif
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
@@ -175,9 +254,13 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .rtr_ok:
 
-    ; rp_in += tok * 3072 (768 * 4); ids, w += tok * 32
+    ; rp_in += tok * (TP4 ? 5120 : 3072); ids, w += tok * 32
     R4_S_LSHL_B32        14, 2, R_IMM(10)
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        15, 2, R_IMM(12)
+%else
     R4_S_LSHL_B32        15, 2, R_IMM(11)
+%endif
     R4_S_ADD_CO_U32      14, 14, 15
     R4_S_ADD_CO_U32      8, 8, 14
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
@@ -270,19 +353,26 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 16, R_IMM(2), 16
     R4_DS_BPERMUTE_B32   17, 16, 4
     R4_DS_BPERMUTE_B32   18, 16, 5
-    R4_DS_BPERMUTE_B32   7,  16, 6
     R4_S_WAIT_DSCNT      0
     R4_V_CMP_GT_F32_E32  R_VSRC(17), 4
     R4_V_CNDMASK_B32_E32 4, R_VSRC(4), 17
     R4_V_CNDMASK_B32_E32 5, R_VSRC(5), 18
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
     %assign _xor _xor >> 1
     %endrep
+
+    ; Broadcast single winning ID (s20) and fetch its unbiased weight (v6) from lane (s20 & 31)
+    ; BEFORE deleting from candidates (prevents deleting 2 tied experts + saves 32 bpermutes/tok!)
+    R4_V_READFIRSTLANE_B32 20, 5
+    R4_S_AND_B32         24, 20, R_IMM(31)
+    R4_S_LSHL_B32        24, 24, R_IMM(2)
+    R4_V_MOV_B32_E32     16, 24
+    R4_DS_BPERMUTE_B32   6,  16, 6
+    R4_V_MOV_B32_E32     17, 20
 
     R4_V_MOV_B32_E32     16, R_VSRC(0)
     %assign _j 0
     %rep 8
-    R4_V_CMP_EQ_U32_E32  R_VSRC(16), 5
+    R4_V_CMP_EQ_U32_E32  R_VSRC(16), 17
     R4_V_CNDMASK_B32_E32 (24 + _j), R_VSRC(24 + _j), 19
     %if _j < 7
     R4_V_ADD_NC_U32_E32  16, R_IMM(32), 16
@@ -290,9 +380,9 @@ times (256 - 64) db 0
     %assign _j _j + 1
     %endrep
 
+    R4_S_WAIT_DSCNT      0
     R4_V_ADD_F32_E32     22, R_VSRC(22), 6
 
-    R4_V_READFIRSTLANE_B32 20, 5
     R4_S_MOV_B32_LIT     21, 0xFFFFFFFF
     R4_V_MOV_B32_E32     7, R_IMM(0)
 

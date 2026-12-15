@@ -43,7 +43,11 @@ bits 64
 %endif
 
 %ifndef PERSIST_WGS
+%ifdef MS_SPX_TP4
+%define PERSIST_WGS     1536
+%else
 %define PERSIST_WGS     576
+%endif
 %endif
 
 %ifndef TILE_ORDER
@@ -120,6 +124,7 @@ bits 64
 %define S_ACT_HI            89
 %define S_N_ACT             90
 %define S_WTAB_OFF          91
+%define S_VALID_M           92
 
 %macro G1250_GLOBAL_STORE_B8 4      ; vaddr, vdata, saddr, offset
     dd (0xEE060000 | ((%3) & 0x7F))
@@ -332,6 +337,14 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .local_ok
     R4_S_ENDPGM
 .local_ok:
+    ; Unpack optional valid_rows (bits 8..15) and local_e (bits 0..7); default valid=M_TILE (16) if 0!
+    R4_S_LSHR_B32        S_VALID_M, 31, R_IMM(8)
+    R4_S_CMP_EQ_U32      S_VALID_M, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .valid_m_ok
+    R4_S_MOV_B32         S_VALID_M, 22
+.valid_m_ok:
+    R4_S_MOV_B32_LIT     28, 0xFF
+    R4_S_AND_B32         31, 31, 28
 
     ; Fire ASYNC w_table load into s[72:79] (+ s[80:87] if M>8) with ZERO wait!
     ; Completes during K-loop -> 0-cycle wait in epilogue!
@@ -716,9 +729,51 @@ times (256 - 64) db 0
 
 .k_done:
     ; ========================================================================
-    ; In-Register SwiGLU
+    ; Fast Path: Singleton Tile (S_VALID_M == 1, no weight table) -> In-Register SwiGLU!
+    ; Replaces 16 SwiGLU chains + 16 LDS stores + 1 LDS load with 2 chains + 1 bpermute!
     ; ========================================================================
     R4_S_MOV_B32_LIT     28, 0xBFB8AA3B
+    R4_S_CMP_EQ_U32      S_VALID_M, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .swiglu_full
+    R4_S_CMP_EQ_U32      S_WTAB_OFF, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .swiglu_full
+
+    ; SwiGLU for row 0 only (subtile 0: v48/v56, subtile 1: v64/v72)
+    R4_V_MUL_F32_E32     7, 28, 48
+    R4_V_EXP_F32_E32     7, R_VSRC(7)
+    R4_V_ADD_F32_E32     7, R_F1, 7
+    R4_V_RCP_F32_E32     7, R_VSRC(7)
+    R4_V_MUL_F32_E32     7, R_VSRC(48), 7
+    R4_V_MUL_F32_E32     48, R_VSRC(7), 56
+
+    R4_V_MUL_F32_E32     7, 28, 64
+    R4_V_EXP_F32_E32     7, R_VSRC(7)
+    R4_V_ADD_F32_E32     7, R_F1, 7
+    R4_V_RCP_F32_E32     7, R_VSRC(7)
+    R4_V_MUL_F32_E32     7, R_VSRC(64), 7
+    R4_V_MUL_F32_E32     64, R_VSRC(7), 72
+
+    ; Assemble row 0's 32 cols in v3: lanes 0..15 = v48[0..15], lanes 16..31 = v64[0..15]
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 1             ; (lane & 15) * 4
+    R4_DS_BPERMUTE_B32   3, 7, 64
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 2                ; vcc = (lane < 16)
+    R4_V_CNDMASK_B32_E32 3, R_VSRC(3), 48
+
+    R4_V_AND_B32_E32     17, R_IMM(31), 0
+    R4_V_LSHRREV_B32_E32 18, R_IMM(3), 17
+    R4_V_LSHLREV_B32_E32 18, R_IMM(2), 18
+    R4_S_MOV_B32_LIT     20, 0xFFFFFFFF
+    R4_S_MOV_B32_LIT     29, 0x7FFFFFFF
+    R4_S_MOV_B32_LIT     30, 254
+    R4_S_MOV_B32         31, R_IMM(0)
+    R4_S_MOV_B32_LIT     64, 128
+    R4_S_BRANCH          .ep_quant_v3
+
+.swiglu_full:
+    ; ========================================================================
+    ; In-Register SwiGLU
+    ; ========================================================================
     %assign _i 0
     %rep 8
     R4_V_MUL_F32_E32     7, 28, (48 + _i)
@@ -803,7 +858,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     64, 128
 
 .ep_row_lp:
-    R4_S_CMP_LT_U32      31, 22
+    R4_S_CMP_LT_U32      31, S_VALID_M
     R4_S_CBRANCH_SCC0    .done
 
     R4_S_LSHR_B32        65, 20, 31
@@ -814,6 +869,7 @@ times (256 - 64) db 0
     R4_DS_LOAD_B32       3, 19, 0
     R4_S_WAIT_DSCNT      0
 
+.ep_quant_v3:
     R4_V_AND_B32_E32     4, 29, 3
 
     R4_V_XOR_B32_E32     7, R_IMM(1), 17
@@ -950,7 +1006,10 @@ times (256 - 64) db 0
 %if PERSIST_WGS > 0
     R4_S_MOV_B32_LIT     4, PERSIST_WGS
     R4_S_ADD_CO_U32      2, 2, 4
-    R4_S_BRANCH          .persist_reload
+    R4_S_LSHR_B32        4, 2, R_IMM(6)
+    R4_S_CMP_LT_U32      4, S_N_ACT
+    R4_S_CBRANCH_SCC1    .persist_reload
+    R4_S_ENDPGM
 %else
     R4_S_ENDPGM
 %endif

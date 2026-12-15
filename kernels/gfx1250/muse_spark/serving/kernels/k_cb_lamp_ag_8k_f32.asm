@@ -66,6 +66,32 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 3, R_IMM(5), 0             ; v3 = tid * 32 (F32 out off)
     R4_S_MOV_B32_LIT     29, 0xFFFF0000
 
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        18, 14, R_IMM(1)           ; s18 = peer (0..3)
+    R4_S_AND_B32         19, 14, R_IMM(1)           ; s19 = half (0..1)
+    R4_S_CMP_EQ_U32      18, 10
+    R4_S_CBRANCH_SCC0    .do_poll
+
+    ; Local peer: load from local_in + (m << 12) + (half << 11)
+    R4_S_LSHL_B32        16, 15, R_IMM(12)
+    R4_S_LSHL_B32        17, 19, R_IMM(11)
+    R4_S_ADD_CO_U32      16, 16, 17
+    R4_S_ADD_CO_U32      6, 6, 16
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_GLOBAL_LOAD_B128  4, 1, 6, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_S_BRANCH          .unpack_store
+
+.do_poll:
+    ; Remote peer: own_ag_inbox + ag_slot_off + (peer << 24) + (m << 12) + (half << 11)
+    R4_S_LSHL_B32        16, 18, R_IMM(24)
+    R4_S_ADD_CO_U32      16, 16, 12
+    R4_S_LSHL_B32        17, 15, R_IMM(12)
+    R4_S_ADD_CO_U32      16, 16, 17
+    R4_S_LSHL_B32        17, 19, R_IMM(11)
+    R4_S_ADD_CO_U32      16, 16, 17
+    R4_V_ADD_NC_U32_E32  2, 16, 1                   ; v2 = inbox byte offset
+%else
     R4_S_CMP_EQ_U32      14, 10
     R4_S_CBRANCH_SCC0    .do_poll
 
@@ -84,6 +110,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        17, 15, R_IMM(11)
     R4_S_ADD_CO_U32      16, 16, 17
     R4_V_ADD_NC_U32_E32  2, 16, 1                   ; v2 = inbox byte offset
+%endif
 
     R4_S_MOV_B32_LIT     31, 0x80000000
     R4_S_MOV_B32_LIT     20, 0x04000000             ; spin-timeout guard
@@ -124,9 +151,6 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .delay:
-    R4_S_NOP             15
-    R4_S_NOP             15
-    R4_S_NOP             15
     R4_S_NOP             15
     R4_S_SUB_CO_U32      20, 20, R_IMM(1)
     R4_S_CMP_EQ_U32      20, R_IMM(0)

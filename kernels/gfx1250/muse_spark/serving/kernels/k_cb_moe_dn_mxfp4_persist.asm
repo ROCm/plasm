@@ -33,7 +33,11 @@ bits 64
 %endif
 
 %ifndef PERSIST_WGS
+%ifdef MS_SPX_TP4
+%define PERSIST_WGS     1024
+%else
 %define PERSIST_WGS     384
+%endif
 %endif
 
 %ifndef TILE_ORDER
@@ -108,6 +112,7 @@ bits 64
 %define S_ACT_HI            81
 %define S_N_ACT             82
 %define S_WTAB_OFF          83
+%define S_VALID_M           84
 
 %macro G1250_GLOBAL_STORE_B16 4 ; vaddr, vdata, saddr, offset
     dd (0xEE064000 | ((%3) & 0x7F))
@@ -256,6 +261,14 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .local_ok
     R4_S_ENDPGM
 .local_ok:
+    ; Unpack optional valid_rows (bits 8..15) and local_e (bits 0..7); default valid=M_TILE (16) if 0!
+    R4_S_LSHR_B32        S_VALID_M, 28, R_IMM(8)
+    R4_S_CMP_EQ_U32      S_VALID_M, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .valid_m_ok
+    R4_S_MOV_B32         S_VALID_M, 16
+.valid_m_ok:
+    R4_S_MOV_B32_LIT     29, 0xFF
+    R4_S_AND_B32         28, 28, 29
     ; Extract bf16_out (s3) and fire ASYNC w_table load into s[64:71] (+ s[72:79]) with ZERO wait!
     R4_S_LSHR_B32        3, 23, R_IMM(31)
     R4_S_MOV_B32_LIT     40, 0x7FFFFFFF
@@ -391,7 +404,7 @@ times (256 - 64) db 0
     G1250_TENSOR_LOAD_TO_LDS 36, 48, TDM_SCALE_FLAGS
 %endif
 
-    R4_S_SUB_CO_U32      62, 16, R_IMM(1)
+    R4_S_SUB_CO_U32      62, S_VALID_M, R_IMM(1)
     R4_V_MOV_B32_E32     9, 62
     R4_V_CMP_LT_U32_E32  62, 1
     R4_V_CNDMASK_B32_E32 9, R_VSRC(1), 9
@@ -820,7 +833,7 @@ times (256 - 64) db 0
 
         %assign _i 0
         %rep 8
-            R4_V_CMP_GT_U32_E32  16, 12
+            R4_V_CMP_GT_U32_E32  S_VALID_M, 12
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .skip_st_%[_s]_%[_i]
             R4_V_LSHRREV_B32_E32 15, R_VSRC(12), 14
@@ -865,7 +878,7 @@ times (256 - 64) db 0
 
         %assign _i 0
         %rep 8
-            R4_V_CMP_GT_U32_E32  16, 12
+            R4_V_CMP_GT_U32_E32  S_VALID_M, 12
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .skip_st_bf16_%[_s]_%[_i]
             R4_V_LSHRREV_B32_E32 15, R_VSRC(12), 14
@@ -896,7 +909,10 @@ times (256 - 64) db 0
 %if PERSIST_WGS > 0
     R4_S_MOV_B32_LIT     4, PERSIST_WGS
     R4_S_ADD_CO_U32      2, 2, 4
-    R4_S_BRANCH          .persist_reload
+    R4_S_LSHR_B32        4, 2, R_IMM(5)
+    R4_S_CMP_LT_U32      4, S_N_ACT
+    R4_S_CBRANCH_SCC1    .persist_reload
+    R4_S_ENDPGM
 %else
     R4_S_ENDPGM
 %endif

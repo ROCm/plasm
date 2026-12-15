@@ -26,7 +26,7 @@
 ; +0x18: u64 w_bf16 (bf16[dim], ignored if flags & 2)
 ; +0x20: u32 dim (4096 or 8192, multiple of 1024)
 ; +0x24: f32 eps (1e-5f or 1e-8f)
-; +0x28: u32 flags (bit 0: ZERO_CENTER, bit 1: WEIGHTLESS, bit 2: INPUT_SCALED)
+; +0x28: u32 flags (bit 0: ZERO_CENTER, bit 1: WEIGHTLESS, bit 2: INPUT_SCALED, bit 3: SRC_ROW_MAP via y_f32 ptr)
 ; +0x2C: u32 _pad
 ; Launch: block_x = 256, grid_x = B * 256, lds_bytes = 32
 ; ============================================================================
@@ -41,6 +41,27 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       12, 0, 32                  ; s12=dim, s13=eps, s14=flags, s15=_pad
     R4_S_WAIT_KMCNT      0
 
+    ; If flags & 8 (SRC_ROW_MAP): s[6:7] = const u32* src_row_idx, y_f32 disabled!
+    R4_S_AND_B32         29, 14, R_IMM(8)
+    R4_S_CMP_EQ_U32      29, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_row_map
+    R4_S_LSHL_B32        29, 2, R_IMM(2)            ; tok * 4
+    R4_S_ADD_CO_U32      6, 6, 29
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_LOAD_B32        29, 6, 0                   ; s29 = src_row_idx[tok]
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32         30, R_IMM(0)               ; disable y_f32 store
+    R4_S_LSHL_B32        16, 12, R_IMM(2)           ; s16 = row_bytes_f32 = dim * 4
+    R4_S_MUL_I32         17, 2, 16                  ; tok * dim * 4
+    R4_S_LSHR_B32        18, 17, R_IMM(1)           ; dst y_bf16 off = tok * dim * 2
+    R4_S_ADD_CO_U32      4, 4, 18
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_MUL_I32         17, 29, 16                 ; src x_in off = src_row * dim * 4
+    R4_S_ADD_CO_U32      8, 8, 17
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    R4_S_BRANCH          .ptr_ready
+
+.no_row_map:
     ; Record whether optional y_f32 pointer is non-zero (s30 != 0 -> also store F32)
     R4_S_OR_B32          30, 6, 7
 
@@ -54,6 +75,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
     R4_S_ADD_CO_U32      8, 8, 17
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+.ptr_ready:
 
     ; Pass 1: sum of squares (1024 elems/iter = 4096B F32, 2048B BF16)
     R4_S_LSHR_B32        19, 12, R_IMM(10)          ; s19 = n_iters = dim / 1024 (4 or 8)

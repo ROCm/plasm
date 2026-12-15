@@ -13,7 +13,11 @@ bits 64
 %define STAGES              3
 %define TDM_FLAGS           TDM_FLAG_DEFAULT
 %define TDM_SCALE_FLAGS     TDM_FLAG_DEFAULT
+%ifdef MS_SPX_TP4
+%define PERSIST_WGS         1024
+%else
 %define PERSIST_WGS         384
+%endif
 
 %define N_TILE              128
 %define N_TILE_SHIFT        7
@@ -119,6 +123,70 @@ bits 64
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 23
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 48, 26, 72, 46, 35
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 88, 56, 26, 88, 47, 35
+%endmacro
+
+; M16-only prefetch & consume macros (when valid_rows s83 <= 16: 2x fewer A loads & WMMAs!)
+%macro PREFETCH_A_KH0_M16 0
+    R4_GLOBAL_LOAD_B128  10, 3,  6, 0
+    R4_GLOBAL_LOAD_B128  14, 3,  6, 16
+    R4_GLOBAL_LOAD_B32   9,  4,  8, 0
+    R4_S_ADD_CO_U32      6,  6, R_IMM(64)
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_S_ADD_CO_U32      8,  8, R_IMM(4)
+    R4_S_ADD_CO_CI_U32   9,  9, R_IMM(0)
+%endmacro
+
+%macro CONSUME_TDM_STAGE_M16 2 ; stage_idx, reissue_flag
+    R4_V_ADD_NC_U32_E32  7, (56 + (%1)), 5
+
+    R4_DS_LOAD_B128      18, 7, 0
+    R4_DS_LOAD_B128      22, 7, 16
+    R4_DS_LOAD_B32       34, 8, 0
+
+    ; Prefetch kh=1 A_m0 ONLY (3 global loads)
+    R4_GLOBAL_LOAD_B128  48, 3,  6, 0
+    R4_GLOBAL_LOAD_B128  52, 3,  6, 16
+    R4_GLOBAL_LOAD_B32   46, 4,  8, 0
+    R4_S_ADD_CO_U32      6,  6, R_IMM(64)
+    R4_S_ADD_CO_CI_U32   7,  7, R_IMM(0)
+    R4_S_ADD_CO_U32      8,  8, R_IMM(4)
+    R4_S_ADD_CO_CI_U32   9,  9, R_IMM(0)
+
+    R4_DS_LOAD_B128      26, 7, W_SUBTILE_BYTES
+    R4_DS_LOAD_B128      30, 7, (W_SUBTILE_BYTES + 16)
+    R4_DS_LOAD_B32       35, 8, WS_PRE_SUB_BYTES
+
+    R4_S_WAIT_LOADCNT    3
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  23
+    R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 10, 18, 64, 9,  34
+
+    R4_DS_LOAD_B128      18, 7, 64
+    R4_DS_LOAD_B128      22, 7, 80
+    R4_DS_LOAD_B32       34, 8, 4
+
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 23
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 10, 26, 72, 9,  35
+
+    R4_DS_LOAD_B128      26, 7, (W_SUBTILE_BYTES + 64)
+    R4_DS_LOAD_B128      30, 7, (W_SUBTILE_BYTES + 80)
+    R4_DS_LOAD_B32       35, 8, (WS_PRE_SUB_BYTES + 4)
+
+    R4_S_WAIT_LOADCNT    0
+    R4_S_WAIT_DSCNT      3
+    R4_V_PERM_B32        46, R_VSRC(46), R_VSRC(46), 23
+    R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 48, 18, 64, 46, 34
+
+    R4_S_WAIT_DSCNT      0
+%if (%2) != 0
+    ISSUE_TDM_STAGE      %1
+%endif
+    R4_V_ADD_NC_U32_E32  8, R_IMM(8), 8
+    R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 23
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 72, 48, 26, 72, 46, 35
 %endmacro
 
 ; ============================================================================
@@ -303,6 +371,10 @@ times (256 - 64) db 0
     ISSUE_TDM_STAGE      2
     R4_S_SUB_CO_U32      24, 24, R_IMM(3)
 
+    ; Fast M16 specialization when valid_rows <= 16 (half A loads, half WMMAs, half stores!)
+    R4_S_CMP_LT_U32      83, R_IMM(17)
+    R4_S_CBRANCH_SCC1    .k_m16_entry
+
     %assign _r 64
     %rep 32
     R4_V_MOV_B32_E32     _r, R_IMM(0)
@@ -376,6 +448,82 @@ times (256 - 64) db 0
     PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT 0
     CONSUME_TDM_STAGE    2, 0
+    R4_S_BRANCH          .k_done
+
+.k_m16_entry:
+    %assign _r 64
+    %rep 16
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+
+.k_lp3_m16:
+    R4_S_CMP_GE_U32      24, R_IMM(3)
+    R4_S_CBRANCH_SCC0    .k_tail3_m16
+
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 0, 1
+
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 1, 1
+
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 2, 1
+
+    R4_S_SUB_CO_U32      24, 24, R_IMM(3)
+    R4_S_BRANCH          .k_lp3_m16
+
+.k_tail3_m16:
+    R4_S_CMP_EQ_U32      24, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .k_tail3_m16_0
+    R4_S_CMP_EQ_U32      24, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .k_tail3_m16_1
+
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 0, 1
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 1, 1
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 2, 0
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 1
+    CONSUME_TDM_STAGE_M16 0, 0
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 0
+    CONSUME_TDM_STAGE_M16 1, 0
+    R4_S_BRANCH          .k_done
+
+.k_tail3_m16_1:
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 0, 1
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 1, 0
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 1
+    CONSUME_TDM_STAGE_M16 2, 0
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 0
+    CONSUME_TDM_STAGE_M16 0, 0
+    R4_S_BRANCH          .k_done
+
+.k_tail3_m16_0:
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 2
+    CONSUME_TDM_STAGE_M16 0, 0
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 1
+    CONSUME_TDM_STAGE_M16 1, 0
+    PREFETCH_A_KH0_M16
+    G1250_S_WAIT_TENSORCNT 0
+    CONSUME_TDM_STAGE_M16 2, 0
 
 .k_done:
     ; ========================================================================
@@ -386,6 +534,10 @@ times (256 - 64) db 0
 
     %assign _m 0
     %rep 2
+        %if _m == 1
+            R4_S_CMP_LT_U32  83, R_IMM(17)
+            R4_S_CBRANCH_SCC1 .st_done
+        %endif
         %assign _s 0
         %rep 2
             %if _s == 0
@@ -428,7 +580,11 @@ times (256 - 64) db 0
         %assign _m _m + 1
     %endrep
 
+.st_done:
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32_LIT     4, PERSIST_WGS
     R4_S_ADD_CO_U32      2, 2, 4
-    R4_S_BRANCH          .persist_reload
+    R4_S_LSHR_B32        4, 2, R_IMM(5)
+    R4_S_CMP_LT_U32      4, S_N_ACT
+    R4_S_CBRANCH_SCC1    .persist_reload
+    R4_S_ENDPGM

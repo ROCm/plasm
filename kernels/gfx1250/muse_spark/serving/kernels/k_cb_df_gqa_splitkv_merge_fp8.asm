@@ -44,7 +44,11 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 15
 %endmacro
 
+%ifdef MS_SPX_TP4
+GFX1250_KERNEL_DESC 256, 48, 64, 32, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 48, 32, 32, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0..M_df-1)
@@ -65,7 +69,31 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     1, R_IMM(31), 0            ; v1 = lane (0..31)
     R4_V_LSHLREV_B32_E32 2, R_IMM(4), 1             ; v2 = lane * 16 (F32 B128 off within head)
 
-    ; Base tgid = req_idx * n_splits -> s17
+    ; Base tgid = (TP4 ? (req_idx * 2 + kv_h) : req_idx) * n_splits -> s17
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        18, 16, R_IMM(3)           ; kv_h = h_global >> 3 (0..1)
+    R4_S_LSHL_B32        17, 14, R_IMM(1)           ; req_idx * 2
+    R4_S_ADD_CO_U32      17, 17, 18                 ; req_idx * 2 + kv_h
+    R4_S_MUL_I32         17, 17, 13                 ; * n_splits
+    R4_S_AND_B32         30, 16, R_IMM(7)           ; s30 = h_local (0..7)
+    ; O_part base = O_part + (tgid_base << 15) + (m_in_blk << 12) + (h_local << 9)
+    R4_S_LSHL_B32        18, 17, R_IMM(15)
+    R4_S_LSHL_B32        19, 15, R_IMM(12)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_LSHL_B32        19, 30, R_IMM(9)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_ADD_CO_U32      8,  8,  18
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+
+    ; ml_part base = ml_part + (tgid_base << 9) + (m_in_blk << 6) + (h_local << 3)
+    R4_S_LSHL_B32        18, 17, R_IMM(9)
+    R4_S_LSHL_B32        19, 15, R_IMM(6)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_LSHL_B32        19, 30, R_IMM(3)
+    R4_S_ADD_CO_U32      18, 18, 19
+    R4_S_ADD_CO_U32      10, 10, 18
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%else
     R4_S_MUL_I32         17, 14, 13
     ; O_part base = O_part + (tgid_base << 15) + (m_in_blk << 12) + (h << 9)
     R4_S_LSHL_B32        18, 17, R_IMM(15)
@@ -84,14 +112,82 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      18, 18, 19
     R4_S_ADD_CO_U32      10, 10, 18
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%endif
 
     R4_S_MOV_B32_LIT     24, 32768                  ; O_part split stride
     R4_S_MOV_B32_LIT     25, 512                    ; ml_part split stride
 
-    ; Pass 1: find m_max across s = 0..n_splits-1 -> v3
+    ; Pass 1 + Pass 2: 1-burst SGPR preload for n_splits <= 8 (eliminates 16 blocking KMCNT waits!)
     R4_V_MOV_B32_LIT     3, 0xFF800000
     R4_S_MOV_B32         20, 10
     R4_S_MOV_B32         21, 11
+    R4_S_CMP_GE_U32      13, R_IMM(9)
+    R4_S_CBRANCH_SCC1    .p1_slow
+
+    ; Issue all n_splits (2..8) scalar loads in ONE burst into s[32..47]
+    R4_S_LOAD_B64        32, 20, 0
+    R4_S_ADD_CO_U32      20, 20, 25
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+    R4_S_LOAD_B64        34, 20, 0
+    %assign _k 2
+    %rep 6
+    R4_S_CMP_LT_U32      R_IMM(_k), 13
+    R4_S_CBRANCH_SCC0    .df_ld_done
+    R4_S_ADD_CO_U32      20, 20, 25
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+    R4_S_LOAD_B64        (32 + _k * 2), 20, 0
+    %assign _k _k + 1
+    %endrep
+.df_ld_done:
+    R4_S_WAIT_KMCNT      0
+
+    ; Pass 1 from cached SGPRs s[32..47]
+    R4_V_MOV_B32_E32     10, 32
+    R4_V_MAX_NUM_F32_E32 3, R_VSRC(3), 10
+    R4_V_MOV_B32_E32     10, 34
+    R4_V_MAX_NUM_F32_E32 3, R_VSRC(3), 10
+    %assign _k 2
+    %rep 6
+    R4_S_CMP_LT_U32      R_IMM(_k), 13
+    R4_S_CBRANCH_SCC0    .df_p1_done
+    R4_V_MOV_B32_E32     10, (32 + _k * 2)
+    R4_V_MAX_NUM_F32_E32 3, R_VSRC(3), 10
+    %assign _k _k + 1
+    %endrep
+.df_p1_done:
+    ; Pass 2 from cached SGPRs s[32..47]: ZERO scalar loads!
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_MOV_B32_E32     5, R_IMM(0)
+    R4_V_MOV_B32_E32     6, R_IMM(0)
+    R4_V_MOV_B32_E32     7, R_IMM(0)
+    R4_V_MOV_B32_E32     8, R_IMM(0)
+    R4_S_MOV_B32         18, 8
+    R4_S_MOV_B32         19, 9
+    %assign _k 0
+    %rep 8
+    %if _k >= 2
+    R4_S_CMP_LT_U32      R_IMM(_k), 13
+    R4_S_CBRANCH_SCC0    .p2_done
+    %endif
+    R4_S_CMP_EQ_U32      (33 + _k * 2), R_IMM(0)
+    R4_S_CBRANCH_SCC1    .df_p2_nxt_%[_k]
+    R4_GLOBAL_LOAD_B128  12, 2, 18, 0
+    R4_V_SUB_F32_E32     10, (32 + _k * 2), 3
+    R4_V_EXP_F32_E32     10, R_VSRC(10)
+    R4_V_FMAC_F32_E32    8, (33 + _k * 2), 10
+    R4_S_WAIT_LOADCNT    0
+    R4_V_FMAC_F32_E32    4, R_VSRC(10), 12
+    R4_V_FMAC_F32_E32    5, R_VSRC(10), 13
+    R4_V_FMAC_F32_E32    6, R_VSRC(10), 14
+    R4_V_FMAC_F32_E32    7, R_VSRC(10), 15
+.df_p2_nxt_%[_k]:
+    R4_S_ADD_CO_U32      18, 18, 24
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    %assign _k _k + 1
+    %endrep
+    R4_S_BRANCH          .p2_done
+
+.p1_slow:
     R4_S_MOV_B32         22, R_IMM(0)
 .p1_lp:
     R4_S_CMP_LT_U32      22, 13
@@ -205,7 +301,26 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 17
     R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  12
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 16
-    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  14         ; v9 = amax
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  14         ; v9 = amax (waves 0..7)
+%ifdef MS_SPX_TP4
+    R4_DS_LOAD_B32       11, 10, 32
+    R4_DS_LOAD_B32       12, 10, 36
+    R4_DS_LOAD_B32       13, 10, 40
+    R4_DS_LOAD_B32       14, 10, 44
+    R4_DS_LOAD_B32       15, 10, 48
+    R4_DS_LOAD_B32       16, 10, 52
+    R4_DS_LOAD_B32       17, 10, 56
+    R4_DS_LOAD_B32       18, 10, 60
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 12
+    R4_V_MAX_NUM_F32_E32 13, R_VSRC(13), 14
+    R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 16
+    R4_V_MAX_NUM_F32_E32 17, R_VSRC(17), 18
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 13
+    R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 17
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 15
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  11         ; v9 = amax across all 16 waves
+%endif
 
     R4_S_MOV_B32_LIT     28, 0x43DC0000             ; 440.0f
     R4_S_MOV_B32_LIT     29, 0x3B14E5E1             ; 1.0f / 440.0f
@@ -227,8 +342,12 @@ times (256 - 64) db 0
 .sk_sc:
     R4_S_MOV_B32         S_EXEC_LO, 29
 
-    ; out_fp8 += tok * 1024; store 4 FP8s at tid * 4
+    ; out_fp8 += tok * (TP4 ? 2048 : 1024); store 4 FP8s at tid * 4
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        28, 2, R_IMM(11)
+%else
     R4_S_LSHL_B32        28, 2, R_IMM(10)
+%endif
     R4_S_ADD_CO_U32      4, 4, 28
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 0
@@ -244,8 +363,12 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .out_bf16:
-    ; out_bf16 += tok * 2048; store 4 BF16s (8B) at tid * 8
+    ; out_bf16 += tok * (TP4 ? 4096 : 2048); store 4 BF16s (8B) at tid * 8
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        28, 2, R_IMM(12)
+%else
     R4_S_LSHL_B32        28, 2, R_IMM(11)
+%endif
     R4_S_ADD_CO_U32      4, 4, 28
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_MOV_B32_LIT     28, 0x00007FFF

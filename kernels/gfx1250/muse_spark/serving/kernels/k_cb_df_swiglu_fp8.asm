@@ -60,7 +60,11 @@ bits 64
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 15           ; amax = max(amax, |y|)
 %endmacro
 
+%ifdef MS_SPX_TP4
+GFX1250_KERNEL_DESC 256, 40, 64, 48, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 40, 32, 48, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
@@ -104,6 +108,18 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     8, R_IMM(0)                ; v8 = 0 (LDS load base)
     R4_V_MOV_B32_E32     4, R_IMM(0)                ; v4 = amax = 0.0f
 
+%ifdef MS_SPX_TP4
+    ; TP4: block_x = 512 (16 Wave32s), inter_pg = 7168 -> 3x 2048-elem chunks + 1x 1024-elem chunk = 14 elems/thread!
+    R4_GLOBAL_LOAD_B128  16, 1, 8,  0
+    R4_GLOBAL_LOAD_B128  32, 1, 16, 0
+    R4_GLOBAL_LOAD_B128  20, 1, 8,  8192
+    R4_GLOBAL_LOAD_B128  36, 1, 16, 8192
+    R4_GLOBAL_LOAD_B128  24, 1, 8,  16384
+    R4_GLOBAL_LOAD_B128  40, 1, 16, 16384
+    R4_GLOBAL_LOAD_B64   28, 2, 8,  24576
+    R4_GLOBAL_LOAD_B64   44, 2, 16, 24576
+    R4_S_WAIT_LOADCNT    0
+%else
     ; Load 3 full chunks of 1024 elems (4 F32s/thread each -> v[16..27]) + 1 half chunk of 512 elems (2 F32s/thread -> v[28..29])
     ; Total = 3584 elems (exact TP8 DF_INTER_PER_GPU!)
     ; Chunk 0 (off 0): gate -> v[16..19], up -> v[32..35]
@@ -119,6 +135,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B64   28, 2, 8,  12288
     R4_GLOBAL_LOAD_B64   44, 2, 16, 12288
     R4_S_WAIT_LOADCNT    0
+%endif
 
     ; Compute SwiGLU on all 14 elements & accumulate per-thread amax in v4
     %assign _i 0
@@ -162,7 +179,26 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
     R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  10
     R4_V_MAX_NUM_F32_E32 12, R_VSRC(12), 14
-    R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  12         ; v4 = row amax
+    R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  12         ; v4 = row amax (waves 0..7)
+%ifdef MS_SPX_TP4
+    R4_DS_LOAD_B32       9,  8, 32
+    R4_DS_LOAD_B32       10, 8, 36
+    R4_DS_LOAD_B32       11, 8, 40
+    R4_DS_LOAD_B32       12, 8, 44
+    R4_DS_LOAD_B32       13, 8, 48
+    R4_DS_LOAD_B32       14, 8, 52
+    R4_DS_LOAD_B32       15, 8, 56
+    R4_DS_LOAD_B32       32, 8, 60
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  10
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 12
+    R4_V_MAX_NUM_F32_E32 13, R_VSRC(13), 14
+    R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 32
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  11
+    R4_V_MAX_NUM_F32_E32 13, R_VSRC(13), 15
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  13
+    R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  9          ; v4 = row amax across all 16 waves
+%endif
 
     ; scale = (amax == 0) ? 1.0f : (amax / 440.0f) -> v9
     ; inv_scale = (amax == 0) ? 0.0f : (440.0f / amax) -> v10
@@ -194,6 +230,22 @@ times (256 - 64) db 0
     %endrep
 
     ; Pack & store Chunk 0..2 (3x B32 = 4 FP8s each) + Chunk 3 (1x B16 = 2 FP8s)
+%ifdef MS_SPX_TP4
+    G1250_V_CVT_PK_FP8_F32_LO 32, 16, 17
+    G1250_V_CVT_PK_FP8_F32_HI 32, 18, 19
+    R4_GLOBAL_STORE_B32  3, 32, 4, 0
+
+    G1250_V_CVT_PK_FP8_F32_LO 33, 20, 21
+    G1250_V_CVT_PK_FP8_F32_HI 33, 22, 23
+    R4_GLOBAL_STORE_B32  3, 33, 4, 2048
+
+    G1250_V_CVT_PK_FP8_F32_LO 34, 24, 25
+    G1250_V_CVT_PK_FP8_F32_HI 34, 26, 27
+    R4_GLOBAL_STORE_B32  3, 34, 4, 4096
+
+    G1250_V_CVT_PK_FP8_F32_LO 35, 28, 29
+    G1250_GLOBAL_STORE_B16 5, 35, 4, 6144
+%else
     G1250_V_CVT_PK_FP8_F32_LO 32, 16, 17
     G1250_V_CVT_PK_FP8_F32_HI 32, 18, 19
     R4_GLOBAL_STORE_B32  3, 32, 4, 0
@@ -208,6 +260,7 @@ times (256 - 64) db 0
 
     G1250_V_CVT_PK_FP8_F32_LO 35, 28, 29
     G1250_GLOBAL_STORE_B16 5, 35, 4, 3072
+%endif
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

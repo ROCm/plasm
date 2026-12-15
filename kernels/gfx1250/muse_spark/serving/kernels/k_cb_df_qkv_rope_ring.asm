@@ -30,6 +30,12 @@
 bits 64
 %include "gfx1250_strict.inc"
 
+%macro G1250_GLOBAL_STORE_B16 4 ; vaddr, vdata, saddr, offset
+    dd (0xEE064000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
 GFX1250_KERNEL_DESC 256, 80, 0, 24, 0, 0x80
 times (256 - 64) db 0
 
@@ -43,11 +49,11 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        22, 20, R_IMM(1)
     R4_S_ADD_CO_U32      22, 19, 22                 ; s22 = H_tot
 
-    ; Exact 11-bit binary long division: tgid / H_tot -> s24 = tok, s25 = h_local
+    ; Exact 13-bit binary long division: tgid / H_tot -> s24 = tok (0..8191), s25 = h_local
     R4_S_MOV_B32         24, R_IMM(0)
     R4_S_MOV_B32         25, 2
-    %assign _bit 10
-    %rep 11
+    %assign _bit 12
+    %rep 13
     R4_S_LSHL_B32        26, 22, R_IMM(_bit)
     R4_S_CMP_GE_U32      25, 26
     R4_S_CBRANCH_SCC0    .div_s_%[_bit]
@@ -88,8 +94,16 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
     R4_S_BRANCH          .classify
 .meta_m1:
-    ; Mode 1: seq_pos = (req_base_pos[tok >> 3] & 0xFFFF) + (tok & 7)
+    ; Mode 1: seq_pos = ring_end + (tok & 7)
     R4_S_LSHR_B32        26, 24, R_IMM(3)
+%ifdef MS_SPX_TP4
+    ; TP4 64-bit req_base_pos[req] = {lo32=ring_end (full 32-bit), hi32=req_ring_begin}
+    R4_S_LSHL_B32        26, 26, R_IMM(3)
+    R4_S_ADD_CO_U32      16, 16, 26
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_S_LOAD_B32        28, 16, 0                  ; full 32-bit ring_end (supports 1M+ seq_pos)
+    R4_S_WAIT_KMCNT      0
+%else
     R4_S_LSHL_B32        26, 26, R_IMM(2)
     R4_S_ADD_CO_U32      16, 16, 26
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
@@ -97,6 +111,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
     R4_S_MOV_B32_LIT     27, 0xFFFF
     R4_S_AND_B32         28, 28, 27                 ; lo16 = ring_end (seq_pos)
+%endif
     R4_S_AND_B32         27, 24, R_IMM(7)
     R4_S_ADD_CO_U32      28, 28, 27                 ; s28 = seq_pos
 
@@ -196,6 +211,54 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     5, R_VSRC(15)
 
 .do_store:
+%ifdef MS_SPX_TP4
+    ; Under MS_SPX_TP4: Q (h_local < n_q) stored as F32 (512B/head);
+    ; K and V (both Mode 0 rings & Mode 1 K_blk/V_blk) stored as RNE BF16 (256B/head, 2x less HBM4!)
+    R4_S_CMP_LT_U32      25, 19
+    R4_S_CBRANCH_SCC1    .st_q_f32
+
+    ; RNE F32->BF16 in-place on v2..v5 -> u16 in low 16 bits
+    R4_S_MOV_B32_LIT     35, 0x00007FFF
+    %assign _r 2
+    %rep 4
+    R4_V_LSHRREV_B32_E32 14, R_IMM(16), _r
+    R4_V_AND_B32_E32     14, R_IMM(1), 14
+    R4_V_ADD_NC_U32_E32  _r, 35, _r
+    R4_V_ADD_NC_U32_E32  _r, R_VSRC(14), _r
+    R4_V_LSHRREV_B32_E32 _r, R_IMM(16), _r
+    %assign _r _r + 1
+    %endrep
+
+    R4_S_CMP_EQ_U32      19, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .st_kv_lin_bf16
+    ; Mode 0 BF16 ring: dst += req_slot * ring_stride_b + ((seq_pos & 2047) * n_kv + dst_h) * 256
+    R4_S_MUL_I32         33, 29, 21
+    R4_S_MOV_B32_LIT     34, 2047
+    R4_S_AND_B32         34, 28, 34
+    R4_S_MUL_I32         34, 34, 30
+    R4_S_ADD_CO_U32      34, 34, 31
+    R4_S_LSHL_B32        34, 34, R_IMM(8)
+    R4_S_ADD_CO_U32      33, 33, 34
+    R4_S_ADD_CO_U32      4, 4, 33
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_BRANCH          .st_write_bf16
+.st_kv_lin_bf16:
+    ; Mode 1 BF16 K_blk/V_blk: dst += (tok * n_kv + dst_h) * 256
+    R4_S_MUL_I32         33, 24, 30
+    R4_S_ADD_CO_U32      33, 33, 31
+    R4_S_LSHL_B32        33, 33, R_IMM(8)
+    R4_S_ADD_CO_U32      4, 4, 33
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+.st_write_bf16:
+    R4_V_LSHLREV_B32_E32 1, R_IMM(1), 0             ; v1 = l * 2 (BF16 byte offset)
+    G1250_GLOBAL_STORE_B16 1, 2, 4, 0
+    G1250_GLOBAL_STORE_B16 1, 3, 4, 64
+    G1250_GLOBAL_STORE_B16 1, 4, 4, 128
+    G1250_GLOBAL_STORE_B16 1, 5, 4, 192
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+.st_q_f32:
+%endif
     R4_S_CMP_EQ_U32      19, R_IMM(0)
     R4_S_CBRANCH_SCC0    .st_linear
     ; Mode 0: dst += req_slot * ring_stride_b + ((seq_pos & 2047) * n_kv + dst_h) * 512

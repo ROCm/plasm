@@ -107,8 +107,8 @@ times (256 - 64) db 0
     R4_S_MOV_B32         14, R_IMM(0)
     R4_S_MOV_B32         15, 2
     R4_S_MOV_B32_LIT     18, 80
-    %assign _bit 10
-    %rep 11
+    %assign _bit 12
+    %rep 13
     R4_S_LSHL_B32        19, 18, R_IMM(_bit)
     R4_S_CMP_GE_U32      15, 19
     R4_S_CBRANCH_SCC0    .m1_d_%[_bit]
@@ -155,13 +155,21 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .mode2:
-    ; --- Mode 2: Gather TP8 5120-BF16 slice (10240 B = 10 chunks of 1024 B) per ctx token ---
+%ifdef MS_SPX_TP4
+    ; --- Mode 2 (TP4): Gather 10240-BF16 slice (20480 B = 20 chunks of 1024 B) per ctx token ---
+    ; Exact binary division tgid / 20 -> s14 = i (0..n_ctx-1), s15 = c (0..19)
+    R4_S_MOV_B32         14, R_IMM(0)
+    R4_S_MOV_B32         15, 2
+    R4_S_MOV_B32         18, R_IMM(20)
+%else
+    ; --- Mode 2 (TP8): Gather 5120-BF16 slice (10240 B = 10 chunks of 1024 B) per ctx token ---
     ; Exact binary division tgid / 10 -> s14 = i (0..n_ctx-1), s15 = c (0..9)
     R4_S_MOV_B32         14, R_IMM(0)
     R4_S_MOV_B32         15, 2
     R4_S_MOV_B32         18, R_IMM(10)
-    %assign _bit 10
-    %rep 11
+%endif
+    %assign _bit 12
+    %rep 13
     R4_S_LSHL_B32        19, 18, R_IMM(_bit)
     R4_S_CMP_GE_U32      15, 19
     R4_S_CBRANCH_SCC0    .m2_d_%[_bit]
@@ -188,7 +196,11 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     R4_S_MOV_B32_LIT     21, 81920
+%ifdef MS_SPX_TP4
+    R4_S_MOV_B32_LIT     23, 20480
+%else
     R4_S_MOV_B32_LIT     23, 10240
+%endif
     R4_S_LSHL_B32        22, 15, R_IMM(10)          ; c * 1024
     ; src += src_tok * 81920 + tp_rank * 10240 + c * 1024
     R4_S_MUL_I32         16, 20, 21

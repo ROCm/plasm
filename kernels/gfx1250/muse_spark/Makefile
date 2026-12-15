@@ -1,6 +1,15 @@
 BUILD := build
 ARCH ?= gfx1250
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
+SPX_TP4 ?= 0
+CB_PROFILE ?= 0
+EXTRA_NASM_FLAGS :=
+ifeq ($(SPX_TP4),1)
+EXTRA_NASM_FLAGS += -DMS_SPX_TP4
+endif
+ifeq ($(CB_PROFILE),1)
+EXTRA_NASM_FLAGS += -DCB_PROFILE
+endif
 
 KERNELS := \
 	k_rmsnorm_muse \
@@ -158,25 +167,25 @@ $(BUILD)/kfd_mgpu.o: ../kfd_mgpu.asm ../kfd_consts.inc ../../common/plasm_prof.a
 	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -f elf64 $< -o $@
 
 $(BUILD)/safetensors_muse.o: safetensors_muse.asm muse_consts.inc ../kfd_consts.inc | $(BUILD)
-	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. $(EXTRA_NASM_FLAGS) -f elf64 $< -o $@
 
 $(BUILD)/muse_main.o: muse_main.asm muse_consts.inc ../kfd_consts.inc ../../common/plasm_prof.inc | $(BUILD)
-	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. -f elf64 $< -o $@
+	nasm -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.. -I. $(EXTRA_NASM_FLAGS) -f elf64 $< -o $@
 
 $(DFLASH2_OBJS): dflash2_objs
 
 dflash2_objs:
-	$(MAKE) -C dflash2 build/dflash2_runner.o build/safetensors_dflash2.o kernel-bins
+	$(MAKE) -C dflash2 SPX_TP4=$(SPX_TP4) build/dflash2_runner.o build/safetensors_dflash2.o kernel-bins
 
 $(TOP_SERVE_OBJS): top_serving_objs
 
 top_serving_objs:
-	$(MAKE) -C $(TOP_SERVE_DIR) http_epoll.o paged_kv.o radix_tree.o scheduler.o
+	$(MAKE) -C $(TOP_SERVE_DIR) SPX_TP4=$(SPX_TP4) http_epoll.o paged_kv.o radix_tree.o scheduler.o
 
 $(MUSE_SERVE_OBJS): serving_objs
 
 serving_objs:
-	$(MAKE) -C serving muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o build/k_lmhead_reduce_softcap_argmax_fsm.bin
+	$(MAKE) -C serving SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^

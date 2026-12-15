@@ -61,7 +61,9 @@ times (256 - 64) db 0
     R4_S_MOV_B32         65, 25
     R4_S_MOV_B32         66, 23                     ; s66 = n_splits (2, 3, or 4)
 
-    ; Decompose tgid (s3) -> req_idx (s2), split_id (s67)
+    ; Decompose tgid (s3) -> req_idx (s2), split_id (s67) (supports n_splits = 2, 3, 4, 8!)
+    R4_S_CMP_EQ_U32      66, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .dec_8
     R4_S_CMP_EQ_U32      66, R_IMM(4)
     R4_S_CBRANCH_SCC1    .dec_4
     R4_S_CMP_EQ_U32      66, R_IMM(3)
@@ -69,6 +71,10 @@ times (256 - 64) db 0
     ; n_splits == 2
     R4_S_LSHR_B32        2,  3, R_IMM(1)
     R4_S_AND_B32         67, 3, R_IMM(1)
+    R4_S_BRANCH          .dec_ok
+.dec_8:
+    R4_S_LSHR_B32        2,  3, R_IMM(3)
+    R4_S_AND_B32         67, 3, R_IMM(7)
     R4_S_BRANCH          .dec_ok
 .dec_4:
     R4_S_LSHR_B32        2,  3, R_IMM(2)
@@ -82,11 +88,35 @@ times (256 - 64) db 0
     R4_S_MUL_I32         29, 2, R_IMM(3)
     R4_S_SUB_CO_U32      67, 3, 29
 .dec_ok:
+%ifdef MS_SPX_TP4
+    ; TP4: tgid = (req_idx * 2 + kv_h) * n_splits + split_id -> s2 = req_idx, s68 = kv_h (0..1)
+    R4_S_AND_B32         68, 2, R_IMM(1)
+    R4_S_LSHR_B32        2,  2, R_IMM(1)
+%endif
     R4_S_CMP_LT_U32      2, 20
     R4_S_CBRANCH_SCC1    .ok
     R4_S_ENDPGM
 .ok:
-    ; Load req_slot (s27) and ring_end (s28)
+    ; Load req_slots[req_idx] and req_base_pos[req_idx]
+%ifdef MS_SPX_TP4
+    ; TP4 64-bit metadata (supports 1M+ seq_pos):
+    ; req_slots[req]    = {lo32=(donor_slot<<8)|req_slot, hi32=prefix_len}
+    ; req_base_pos[req] = {lo32=ring_end, hi32=req_ring_begin}
+    R4_S_LSHL_B32        29, 2, R_IMM(3)
+    R4_S_ADD_CO_U32      16, 16, 29
+    R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
+    R4_S_ADD_CO_U32      18, 18, 29
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    R4_S_LOAD_B64        26, 16, 0                  ; s26 = lo32(slots), s27 = hi32(prefix_len)
+    R4_S_LOAD_B64        28, 18, 0                  ; s28 = lo32(ring_end), s29 = hi32(req_ring_begin)
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32         23, 29                     ; s23 = req_ring_begin
+    R4_S_MOV_B32         24, 27                     ; s24 = prefix_len
+    R4_S_MOV_B32_LIT     29, 0xFF
+    R4_S_AND_B32         25, 26, 29                 ; s25 = req_slot
+    R4_S_LSHR_B32        20, 26, R_IMM(8)
+    R4_S_AND_B32         20, 20, 29                 ; s20 = donor_slot
+%else
     R4_S_LSHL_B32        29, 2, R_IMM(2)
     R4_S_ADD_CO_U32      16, 16, 29
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
@@ -105,9 +135,14 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        20, 27, R_IMM(8)
     R4_S_AND_B32         20, 20, 29
     R4_S_LSHR_B32        24, 27, R_IMM(16)
+%endif
 
     ; Donor ring pointers -> s[16:17], s[18:19]
     R4_S_MUL_I32         29, 20, 22
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        30, 68, R_IMM(8)           ; + kv_h * 256 (BF16 head)
+    R4_S_ADD_CO_U32      29, 29, 30
+%endif
     R4_S_ADD_CO_U32      16, 12, 29
     R4_S_ADD_CO_CI_U32   17, 13, R_IMM(0)
     R4_S_ADD_CO_U32      18, 14, 29
@@ -115,13 +150,23 @@ times (256 - 64) db 0
 
     ; Own ring pointers -> s[12:13], s[14:15]
     R4_S_MUL_I32         29, 25, 22
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        30, 68, R_IMM(8)           ; + kv_h * 256 (BF16 head)
+    R4_S_ADD_CO_U32      29, 29, 30
+%endif
     R4_S_ADD_CO_U32      12, 12, 29
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
     R4_S_ADD_CO_U32      14, 14, 29
     R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
 
-    ; Advance K_blk & V_blk to blk_base = req_idx * 8: += req_idx << 12
+    ; Advance K_blk & V_blk to blk_base = req_idx * 8 (+ kv_h * 256 BF16 in TP4)
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        29, 2, R_IMM(12)           ; req_idx * 8 * 2 * 256 = req_idx * 4096
+    R4_S_LSHL_B32        30, 68, R_IMM(8)           ; + kv_h * 256
+    R4_S_ADD_CO_U32      29, 29, 30
+%else
     R4_S_LSHL_B32        29, 2, R_IMM(12)
+%endif
     R4_S_ADD_CO_U32      8,  8,  29
     R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
     R4_S_ADD_CO_U32      10, 10, 29
@@ -185,12 +230,18 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      29, 34, R_IMM(15)
     R4_S_LSHR_B32        29, 29, R_IMM(4)
     ; tiles_per_split -> s30
+    R4_S_CMP_EQ_U32      66, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .tps_8
     R4_S_CMP_EQ_U32      66, R_IMM(4)
     R4_S_CBRANCH_SCC1    .tps_4
     R4_S_CMP_EQ_U32      66, R_IMM(3)
     R4_S_CBRANCH_SCC1    .tps_3
     R4_S_ADD_CO_U32      30, 29, R_IMM(1)
     R4_S_LSHR_B32        30, 30, R_IMM(1)
+    R4_S_BRANCH          .tps_ok
+.tps_8:
+    R4_S_ADD_CO_U32      30, 29, R_IMM(7)
+    R4_S_LSHR_B32        30, 30, R_IMM(3)
     R4_S_BRANCH          .tps_ok
 .tps_4:
     R4_S_ADD_CO_U32      30, 29, R_IMM(3)
@@ -226,10 +277,18 @@ times (256 - 64) db 0
     R4_S_BRANCH          .store_ml_only
 
 .split_active:
-    ; Preload Q[req_idx*8 + 0..7, h, 0..127] -> BF16 WMMA A-layout in v[16..47]
+    ; Preload Q[req_idx*8 + 0..7, h_global, 0..127] -> BF16 WMMA A-layout in v[16..47]
+%ifdef MS_SPX_TP4
+    R4_S_LSHL_B32        29, 2,  R_IMM(16)          ; req_idx * 8 * 16 * 512 = req_idx * 65536
+    R4_S_LSHL_B32        30, 68, R_IMM(12)          ; kv_h * 8 * 512 = kv_h * 4096
+    R4_S_ADD_CO_U32      29, 29, 30
+    R4_S_LSHL_B32        30, 26, R_IMM(9)           ; h_local * 512
+    R4_S_ADD_CO_U32      29, 29, 30
+%else
     R4_S_LSHL_B32        29, 2,  R_IMM(15)
     R4_S_LSHL_B32        30, 26, R_IMM(9)
     R4_S_ADD_CO_U32      29, 29, 30
+%endif
     R4_S_ADD_CO_U32      6,  6,  29
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
 
@@ -244,7 +303,11 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .q_ld_done
 
+%ifdef MS_SPX_TP4
+    R4_V_LSHLREV_B32_E32 9,  R_IMM(13), 1           ; lane_row * (16 * 512) = lane_row * 8192
+%else
     R4_V_LSHLREV_B32_E32 9,  R_IMM(12), 1
+%endif
     R4_V_LSHLREV_B32_E32 10, R_IMM(6),  2
     R4_V_ADD_NC_U32_E32  9,  R_VSRC(9), 10
 
@@ -284,13 +347,22 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .tiles_done
 
     R4_V_ADD_NC_U32_E32  9, 35, 3
+%ifdef MS_SPX_TP4
+    R4_V_LSHLREV_B32_E32 10, R_IMM(4), 4            ; BF16: 8 dims = 16 bytes
+    %assign _r 48
+    %rep 4
+    R4_V_MOV_B32_E32     _r, R_IMM(0)
+    R4_V_MOV_B32_E32     (_r + 8), R_IMM(0)
+    %assign _r _r + 1
+    %endrep
+%else
     R4_V_LSHLREV_B32_E32 10, R_IMM(5), 4
-
     %assign _r 48
     %rep 16
     R4_V_MOV_B32_E32     _r, R_IMM(0)
     %assign _r _r + 1
     %endrep
+%endif
 
     ; Case A: k_idx < n_ring
     R4_V_CMP_GT_U32_E32  33, 9
@@ -300,23 +372,31 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  11, 32, 9
     R4_S_MOV_B32_LIT     29, 2047
     R4_V_AND_B32_E32     12, 29, 11
-    R4_V_LSHLREV_B32_E32 12, R_IMM(9), 12
+    R4_V_LSHLREV_B32_E32 12, R_IMM(9), 12           ; TP4 BF16: 2*256=512 B/tok; TP8 F32: 1*512=512 B/tok
     R4_V_ADD_NC_U32_E32  12, R_VSRC(12), 10
 
     R4_V_CMP_GT_U32_E32  24, 11
     R4_S_AND_SAVEEXEC_B32 46, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .kv_ring_own
     R4_GLOBAL_LOAD_B128  48, 12, 16, 0
+%ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  52, 12, 16, 16
+%endif
     R4_GLOBAL_LOAD_B128  56, 12, 18, 0
+%ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  60, 12, 18, 16
+%endif
 .kv_ring_own:
     R4_S_XOR_B32         S_EXEC_LO, 46, S_EXEC_LO
     R4_S_CBRANCH_EXECZ   .kv_ring_done
     R4_GLOBAL_LOAD_B128  48, 12, 12, 0
+%ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  52, 12, 12, 16
+%endif
     R4_GLOBAL_LOAD_B128  56, 12, 14, 0
+%ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  60, 12, 14, 16
+%endif
 .kv_ring_done:
     R4_S_MOV_B32         S_EXEC_LO, 45
 
@@ -329,22 +409,28 @@ times (256 - 64) db 0
 
     R4_S_SUB_CO_U32      29, R_IMM(0), 33
     R4_V_ADD_NC_U32_E32  11, 29, 9
-    R4_V_LSHLREV_B32_E32 12, R_IMM(9), 11
+    R4_V_LSHLREV_B32_E32 12, R_IMM(9), 11           ; 512 B/tok (BF16 TP4 / F32 TP8)
     R4_V_ADD_NC_U32_E32  12, R_VSRC(12), 10
     R4_GLOBAL_LOAD_B128  48, 12, 8,  0
+%ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  52, 12, 8,  16
+%endif
     R4_GLOBAL_LOAD_B128  56, 12, 10, 0
+%ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  60, 12, 10, 16
+%endif
 .kv_ld_wait:
     R4_S_MOV_B32         S_EXEC_LO, 45
     R4_S_WAIT_LOADCNT    0
 
+%ifndef MS_SPX_TP4
     %assign _p 0
     %rep 4
     PACK_2F32_BF16       (48 + _p), (48 + _p * 2), (48 + _p * 2 + 1)
     PACK_2F32_BF16       (56 + _p), (56 + _p * 2), (56 + _p * 2 + 1)
     %assign _p _p + 1
     %endrep
+%endif
 
     R4_DS_STORE_B128     5, 48, K_LDS_BASE
     R4_DS_STORE_B128     5, 56, V_LDS_BASE
@@ -367,10 +453,11 @@ times (256 - 64) db 0
     %assign _kc _kc + 1
     %endrep
 
-    ; Step 3: Online Softmax
+    ; Step 3: Online Softmax (wait for WMMA write to v[48:55] before VALU mask!)
     R4_V_ADD_NC_U32_E32  9, 35, 1
     R4_V_CMP_LE_U32_E32  34, 9
     R4_V_MOV_B32_LIT     10, 0xF1800000
+    R4_S_NOP             12
     %assign _m 0
     %rep 8
     R4_V_CNDMASK_B32_E32 (48 + _m), R_VSRC(48 + _m), 10

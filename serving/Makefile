@@ -1,6 +1,11 @@
 NASM      ?= nasm
 CC        ?= gcc
-NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I.
+SPX_TP4   ?= 0
+EXTRA_NASM :=
+ifeq ($(SPX_TP4),1)
+EXTRA_NASM += -DMS_SPX_TP4
+endif
+NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. $(EXTRA_NASM)
 CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
 
 CORE_OBJS := http_epoll.o paged_kv.o radix_tree.o scheduler.o

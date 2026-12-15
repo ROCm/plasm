@@ -171,6 +171,8 @@ alignb 16
 m_sysfs_buf:        resb 2048
 m_render_path:      resb 32
 m_ioc_buf:          resb 128
+alignb 64
+g_desc_cache:       resq (1024 * 2)     ; Host cache: {desc_va, (priv<<32)|group} to avoid VRAM MMIO reads
 kp_want:            resd 1              ; prof_init said profiling is requested
 kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (default 1)
 kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
@@ -411,6 +413,12 @@ kfd_mgpu_init:
     jne .kp_opts_done
     mov dword [kp_qprop],0
 .kp_opts_done:
+
+    ; Zero host-side kernel descriptor cache
+    lea rdi,[g_desc_cache]
+    xor eax,eax
+    mov ecx,(1024 * 2)
+    rep stosq
 
     ; Open /dev/kfd once
     mov edi,AT_FDCWD
@@ -1147,9 +1155,28 @@ kfd_mgpu_enqueue:
     mov dword [rbx + 0x0C],ecx          ; grid_size_x = grid_x (total work-items)
     mov dword [rbx + 0x10],1            ; grid_size_y = 1
     mov dword [rbx + 0x14],1            ; grid_size_z = 1
-    mov eax,[rsi + 0x04]                ; desc.private_segment_fixed_size
-    mov dword [rbx + 0x18],eax          ; private_segment_size
-    mov eax,[rsi + 0x00]                ; desc.group_segment_fixed_size
+    ; Host-cached lookup of desc[0..7] = {group_segment_fixed_size, private_segment_fixed_size}
+    mov rax,rsi
+    shr rax,12
+    mov r10,rsi
+    shr r10,22
+    xor rax,r10
+    and eax,1023
+    shl rax,4
+    lea r10,[g_desc_cache]
+    add r10,rax
+    cmp qword [r10],rsi
+    je .desc_hit
+    mov rax,[rsi]                       ; single 64-bit VRAM read on cold miss
+    mov [r10],rsi
+    mov [r10 + 8],rax
+    jmp .desc_ready
+.desc_hit:
+    mov rax,[r10 + 8]
+.desc_ready:
+    mov r10,rax
+    shr r10,32
+    mov dword [rbx + 0x18],r10d         ; private_segment_size
     cmp r9d,eax
     cmova eax,r9d                       ; max(lds_bytes, desc.group_segment_fixed_size)
     mov dword [rbx + 0x1C],eax          ; group_segment_size

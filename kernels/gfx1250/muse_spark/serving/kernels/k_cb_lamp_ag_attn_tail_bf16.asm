@@ -112,10 +112,20 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 2, R_IMM(4), 1             ; v2 = lane * 16 (BF16 offset)
     R4_V_LSHLREV_B32_E32 3, R_IMM(5), 1             ; v3 = lane * 32 (F32 offset)
 
-    ; Advance pointers for token m and peer p
+    ; Advance pointers for token m and peer/wave p
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        22, 24, R_IMM(1)           ; s22 = peer (0..3)
+    R4_S_AND_B32         23, 24, R_IMM(1)           ; s23 = half (0..1)
+    R4_S_LSHL_B32        25, 2,  R_IMM(12)          ; s25 = m * 4096
+    R4_S_LSHL_B32        26, 23, R_IMM(11)          ; half * 2048
+    R4_S_ADD_CO_U32      26, 25, 26
+    R4_S_ADD_CO_U32      6,  6,  26                 ; local_in += m * 4096 + half * 2048
+    R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+%else
     R4_S_LSHL_B32        25, 2,  R_IMM(11)          ; m * 2048
     R4_S_ADD_CO_U32      6,  6,  25                 ; local_in += m * 2048
     R4_S_ADD_CO_CI_U32   7,  7,  R_IMM(0)
+%endif
 
     R4_S_LSHL_B32        26, 2,  R_IMM(15)          ; m * 32768
     R4_S_LSHL_B32        27, 24, R_IMM(12)          ; p * 4096
@@ -141,8 +151,12 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     33, 0xBFB8AA3B             ; -log2(e)
     R4_S_MOV_B32_LIT     34, 0x3A83126F             ; 0.001f
 
-    ; --- Phase 1: Wave p == my_rank loads local_in; Wave p != my_rank polls own_ag_inbox + self-clears ---
+    ; --- Phase 1: Wave peer == my_rank loads local_in; remote polls own_ag_inbox + self-clears ---
+%ifdef MS_SPX_TP4
+    R4_S_CMP_EQ_U32      22, 20
+%else
     R4_S_CMP_EQ_U32      24, 20
+%endif
     R4_S_CBRANCH_SCC0    .poll_remote
 
     R4_GLOBAL_LOAD_B128  16, 2, 6, 0
@@ -153,10 +167,19 @@ times (256 - 64) db 0
     R4_S_BRANCH          .unpack_y
 
 .poll_remote:
+%ifdef MS_SPX_TP4
+    ; own_ag_inbox += ag_slot_off + (peer << 24) + (m << 12) + (half << 11)
+    R4_S_LSHL_B32        26, 22, R_IMM(24)
+    R4_S_ADD_CO_U32      26, 26, 21
+    R4_S_ADD_CO_U32      26, 26, 25                 ; + m * 4096
+    R4_S_LSHL_B32        27, 23, R_IMM(11)          ; + half * 2048
+    R4_S_ADD_CO_U32      26, 26, 27
+%else
     ; own_ag_inbox += ag_slot_off + (p << 22) + (m << 11)
     R4_S_LSHL_B32        26, 24, R_IMM(22)
     R4_S_ADD_CO_U32      26, 26, 21
     R4_S_ADD_CO_U32      26, 26, 25                 ; + m * 2048
+%endif
     R4_S_ADD_CO_U32      4,  4,  26
     R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
 
@@ -196,9 +219,6 @@ times (256 - 64) db 0
     R4_S_BRANCH          .unpack_y
 
 .delay:
-    R4_S_NOP             15
-    R4_S_NOP             15
-    R4_S_NOP             15
     R4_S_NOP             15
     R4_S_SUB_CO_U32      37, 37, R_IMM(1)
     R4_S_CMP_EQ_U32      37, R_IMM(0)

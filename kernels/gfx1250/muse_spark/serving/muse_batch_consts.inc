@@ -8,13 +8,22 @@
 
 %define CB_MAX_GPUS             8
 %define CB_MAX_REQS             64
-%define CB_MAX_M                2048            ; max ragged tokens per 816B step
 %define CB_MAX_DF_M             512             ; max batched DFlash2 tokens (64 * 8)
+%ifdef MS_SPX_TP4
+%define CB_MAX_M                4096            ; max ragged tokens per step (TP4)
+%define CB_MAX_TILES            2112            ; covers M=4096 (M16 L0/L61: 2048+64, M32 MXFP4: 1024+64)
+%define CB_MAX_ATTN_TILES       576             ; 512 prefill tiles (4096/8) + 64 decode tiles
+%define CB_KV_POOL_PAGES        262144          ; 262,144 * 16 = 4,194,304 tokens (131.75 GiB/GPU FP8 KV)
+%define CB_MAX_PAGES_REQ        66560           ; 66,560 * 16 = 1,064,960 tokens/req
+%define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP4 BF16 rings (2048 * 2 * 128 * 2)
+%else
+%define CB_MAX_M                2048            ; max ragged tokens per 816B step
 %define CB_MAX_TILES            1152            ; MoE 16-tok expert tiles (covers M=2048)
 %define CB_MAX_ATTN_TILES       512             ; max 8-tok GQA AttnTileDesc entries
-%define CB_KV_POOL_PAGES        32768           ; 32768 * 16 = 524,288 tokens BF16 (15.5 GiB/GPU) / 7.75 GiB FP8!
+%define CB_KV_POOL_PAGES        32768           ; 32768 * 16 = 524,288 tokens BF16 (15.5 GiB/GPU) / 7.75 GiB FP8
 %define CB_MAX_PAGES_REQ        640             ; 640 * 16 = 10,240 tokens/req
 %define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP8 (2048 * 1 * 128 * 4)
+%endif
 
 ; ============================================================================
 ; CbFwdArgs (80 bytes) — passed to muse_cb_forward_816b(rdi = CbFwdArgs*)
@@ -33,6 +42,9 @@ struc CbFwdArgs
     .capture_taps:      resd 1      ; +0x40 1 = capture 5 DFlash2 tap layers to taps_bf16
     .lm_start_tok:      resd 1      ; +0x44 start token for LM head (0 = all M tokens)
     .n_decode_reqs:     resq 1      ; +0x48 one attention tile per decoding request
+    .lm_row_idx:        resq 1      ; +0x50 optional const u32[n_lm] compact LM row indices (0 = contiguous)
+    .n_lm:              resd 1      ; +0x58 compact LM row count when lm_row_idx != 0
+    ._pad_lm:           resd 1      ; +0x5C
 endstruc
 
 ; ============================================================================

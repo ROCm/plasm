@@ -330,10 +330,11 @@ times (256 - 64) db 0
     %endrep
 
     ; --- Step 3: Online Softmax over 16 keys (lane_half==0 holds S[m=0..7, k=lane_row]) ---
-    ; Mask out k_base + lane_row >= total_keys with -1e30f
+    ; Mask out k_base + lane_row >= total_keys with -1e30f (wait for WMMA write to v[48:55]!)
     R4_V_ADD_NC_U32_E32  9, 35, 1                   ; v9 = k_base + lane_row
     R4_V_CMP_LE_U32_E32  34, 9                      ; vcc = (k_base + lane_row >= total_keys)
     R4_V_MOV_B32_LIT     10, 0xF1800000             ; -1e30f
+    R4_S_NOP             12
     %assign _m 0
     %rep 8
     R4_V_CNDMASK_B32_E32 (48 + _m), R_VSRC(48 + _m), 10

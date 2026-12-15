@@ -198,7 +198,32 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        14, 14, R_IMM(6)
 
     ; Decompose mn_wg (s16) -> (wg_n = s15, tile_m = s16)
+    ; Fast-path power-of-2 d (0 sub trips!) + 16x coarse fallback for non-pow2 d
+    R4_S_SUB_CO_U32      27, 14, R_IMM(1)
+    R4_S_AND_B32         29, 14, 27
+    R4_S_CMP_EQ_U32      29, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .div_slow
+    R4_S_MOV_B32         29, R_IMM(0)
+    R4_S_MOV_B32         15, 14
+.d_log_lp:
+    R4_S_CMP_GE_U32      15, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .d_log_done
+    R4_S_LSHR_B32        15, 15, R_IMM(1)
+    R4_S_ADD_CO_U32      29, 29, R_IMM(1)
+    R4_S_BRANCH          .d_log_lp
+.d_log_done:
+    R4_S_LSHR_B32        15, 16, 29
+    R4_S_AND_B32         16, 16, 27
+    R4_S_BRANCH          .div_done
+.div_slow:
     R4_S_MOV_B32         15, R_IMM(0)
+    R4_S_LSHL_B32        27, 14, R_IMM(4)
+.div_lp16:
+    R4_S_CMP_LT_U32      16, 27
+    R4_S_CBRANCH_SCC1    .div_lp
+    R4_S_SUB_CO_U32      16, 16, 27
+    R4_S_ADD_CO_U32      15, 15, R_IMM(16)
+    R4_S_BRANCH          .div_lp16
 .div_lp:
     R4_S_CMP_LT_U32      16, 14
     R4_S_CBRANCH_SCC1    .div_done
@@ -535,12 +560,16 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; Load my_rank (s56), rs_slot_off (s57), compute peer = n_wg_base / 1024 (s58)
+    ; Load my_rank (s56), rs_slot_off (s57), compute peer = n_wg_base / (2048 TP4 | 1024 TP8) (s58)
     R4_S_LOAD_B64        56, 0, 112
     R4_S_WAIT_KMCNT      0
     R4_S_MOV_B32_LIT     59, 0xFFFFFFC0
     R4_S_AND_B32         18, 18, 59                 ; s18 = n_wg_base (64-aligned)
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        58, 18, R_IMM(11)          ; s58 = peer (0..3)
+%else
     R4_S_LSHR_B32        58, 18, R_IMM(10)          ; s58 = peer (0..7)
+%endif
 
     ; Cooperatively flush [64 rows x 128 B] LDS via 64 threads x 8 rows x B128!
     ; tid = (wave_id << 5) | lane -> v8; chunk = tid & 7 (0..7); r0 = tid >> 3 (0..7)
@@ -556,7 +585,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      58, 56
     R4_S_CBRANCH_SCC1    .ep_rs_local_b128
 
-    ; Remote peer: load rs_inbox[peer] -> s[4:5], advance by rs_slot_off + (my_rank << 22) + (n_wg_base & 1023)*2
+    ; Remote peer: load rs_inbox[peer] -> s[4:5], advance by rs_slot_off + sender_off + local_col_bytes
     R4_S_LSHL_B32        59, 58, R_IMM(3)
     R4_S_ADD_CO_U32      59, 59, R_IMM(48)
     R4_S_ADD_CO_U32      60, 0, 59
@@ -564,6 +593,21 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        4,  60, 0
     R4_S_WAIT_KMCNT      0
 
+%ifdef MS_SPX_TP4
+    R4_S_MOV_B32_LIT     59, 2047
+    R4_S_AND_B32         18, 18, 59
+    R4_S_LSHL_B32        18, 18, R_IMM(1)           ; (n_wg_base & 2047) * 2
+    R4_S_LSHL_B32        59, 56, R_IMM(24)          ; my_rank * 16 MiB
+    R4_S_ADD_CO_U32      59, 59, 57
+    R4_S_ADD_CO_U32      59, 59, 18
+    R4_S_ADD_CO_U32      4,  4,  59
+    R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
+
+    ; v14 = global_row0 * 4096 + chunk * 16; s36 = 8 * 4096 = 32768
+    R4_V_LSHLREV_B32_E32 14, R_IMM(12), 13
+    R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 12
+    R4_S_MOV_B32_LIT     36, 32768
+%else
     R4_S_MOV_B32_LIT     59, 1023
     R4_S_AND_B32         18, 18, 59
     R4_S_LSHL_B32        18, 18, R_IMM(1)           ; (n_wg_base & 1023) * 2
@@ -577,6 +621,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 14, R_IMM(11), 13
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 12
     R4_S_MOV_B32_LIT     36, 16384
+%endif
 
     ; 2 batches of 4 rows -> 8 coalesced B128_SYS remote stores!
     %assign _b 0
