@@ -71,6 +71,14 @@ static void load_kern_4(const char *name, void *va[NG]) { load_kern_dir_4(KDIR, 
 
 static void *ka_buf[NG];
 static size_t ka_off[NG];
+/* Include the first repeated task for each persistent MoE kernel. */
+static const uint32_t persist_counts[] = {1, 8, 9, 15, 16, 17, 19, 20, 32, 33};
+
+static int still_filled(const uint8_t *p, size_t n, uint8_t fill) {
+    for (size_t i = 0; i < n; ++i) if (p[i] != fill) return 0;
+    return 1;
+}
+
 static void reset_ka(void) { for (int g = 0; g < NG; g++) ka_off[g] = 0; }
 static void *alloc_ka(int g, size_t sz) {
     sz = (sz + 63) & ~63ULL;
@@ -1841,20 +1849,22 @@ static int test_wave7_kernels(int only) {
         load_kern_4("k_cb_moe_dn_mxfp4_persist.bin", k_dn16);
         load_kern_4("k_cb_moe_dn_mxfp4_m32_persist.bin", k_dn32);
 
-        const uint32_t N = 4096, K = 4096;
-        float   *O1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)16 * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        const uint32_t N = 4096, K = 4096, rows = 33 * 16;
+        float   *O1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)rows * N * 4, KFD_ALLOC_VRAM_PUBLIC);
         float   *O2  = (float *)kfd_mgpu_alloc_vram(0, (size_t)32 * N * 4, KFD_ALLOC_VRAM_PUBLIC);
-        uint8_t *A   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)32 * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
-        uint8_t *As  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)32 * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *A   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)rows * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *As  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)rows * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
         uint8_t *W   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
         uint8_t *Ws  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
         uint32_t *el = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
         uint32_t *mt = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
-        for (size_t i = 0; i < (size_t)32 * (K / 2); i++) A[i] = (uint8_t)(((i * 37) & 0x77) | 0x11);
-        for (size_t i = 0; i < (size_t)32 * (K / 32); i++) As[i] = 127;
+        for (size_t i = 0; i < (size_t)rows * (K / 2); i++) A[i] = (uint8_t)(((i * 37) & 0x77) | 0x11);
+        for (size_t i = 0; i < (size_t)rows * (K / 32); i++) As[i] = 127;
         for (size_t i = 0; i < (size_t)N * (K / 2); i++) W[i] = (uint8_t)(((i * 29) & 0x77) | 0x22);
         for (size_t i = 0; i < (size_t)N * (K / 32); i++) Ws[i] = (uint8_t)(124 + (i % 5));
-        el[0] = 0u | (16u << 8);
+        /* Every 16-row input has the same bytes and uses expert zero. */
+        for (uint32_t t = 0; t < 33; ++t) el[t] = 16u << 8;
+        memset(O2, 0xff, (size_t)32 * N * sizeof(float));
         mt[0] = 1;
         __sync_synchronize();
         reset_ka();
@@ -1865,7 +1875,7 @@ static int test_wave7_kernels(int only) {
         *(uint32_t *)(ka1 + 0x3C) = 16 * (K / 2); *(uint32_t *)(ka1 + 0x40) = 16 * (K / 32);
         *(uint32_t *)(ka1 + 0x44) = N * (K / 2); *(uint32_t *)(ka1 + 0x48) = N * (K / 32);
         *(uint32_t *)(ka1 + 0x4C) = 0; *(uint64_t *)(ka1 + 0x50) = (uint64_t)mt;
-        kfd_mgpu_enqueue(0, k_dn16[0], ka1, 1024 * 64, 64, 45056);
+
 
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
         memcpy(ka2, ka1, 128);
@@ -1875,7 +1885,25 @@ static int test_wave7_kernels(int only) {
         kfd_mgpu_enqueue(0, k_dn32[0], ka2, 1024 * 128, 128, 73728);
         if (kfd_mgpu_sync_all() < 0) return 1;
         int errs = 0;
-        for (size_t i = 0; i < (size_t)16 * N; i++) if (fabsf(O1[i] - O2[i]) > 1e-4f) errs++;
+        /* O2 holds one M32 reference. Only its first 16 rows are live. */
+        for (size_t p = 0; p < sizeof(persist_counts) / sizeof(persist_counts[0]); ++p) {
+            const uint32_t live = persist_counts[p];
+            mt[0] = live;
+            memset(O1, 0xff, (size_t)rows * N * sizeof(float));  /* NaN poison */
+            __sync_synchronize();
+            kfd_mgpu_enqueue(0, k_dn16[0], ka1, 1024 * 64, 64, 45056);
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (uint32_t t = 0; t < live; ++t) {
+                const float *out = O1 + (size_t)t * 16 * N;
+                for (size_t i = 0; i < (size_t)16 * N; ++i) {
+                    if (!isfinite(out[i]) || !isfinite(O2[i]) || fabsf(out[i] - O2[i]) > 1e-4f) {
+                        fprintf(stderr, "DN live=%u tile=%u word=%zu\n", live, t, i);
+                        ++errs;
+                        break;
+                    }
+                }
+            }
+        }
         printf("[%s] MoE DN M16 Persist (W=2 S=4 PAD=0 N64) vs M32 (errs=%d)\n",
                errs ? "FAIL" : "PASS", errs);
         total_errs += errs;
@@ -2789,7 +2817,7 @@ static int test_wave7_kernels(int only) {
         load_kern_4("k_cb_moe_gather_persist.bin", k_gath);
         load_kern_4("k_cb_moe_gu_mxfp4_persist.bin", k_gu);
 
-        const uint32_t M_tok = 28, n_tiles = 20, N = 4096, K = 4096;
+        const uint32_t M_tok = 28, n_tiles = 33, N = 4096, K = 4096;
         uint8_t  *src_a  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M_tok * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
         uint8_t  *src_s  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M_tok * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
         uint8_t  *gath_a = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
@@ -2816,17 +2844,13 @@ static int test_wave7_kernels(int only) {
             Wgs[i] = (uint8_t)(0x7A + (i & 3));
             Wus[i] = (uint8_t)(0x7B + (i & 3));
         }
-        uint32_t vr[20] = {1, 5, 16, 3, 12, 1, 8, 2, 16, 4, 1, 7, 11, 16, 2, 9, 1, 15, 6, 3};
+        uint32_t vr[33] = {1, 5, 16, 3, 12, 1, 8, 2, 16, 4, 1, 7, 11, 16, 2, 9, 1, 15, 6, 3,
+                           4, 1, 12, 13, 9, 3, 2, 7, 8, 10, 15, 16, 1};
         for (uint32_t s = 0; s < n_tiles; s++) {
             el[s] = (s & 1u) | (vr[s] << 8);
             for (uint32_t r = 0; r < 16; r++)
                 toks[s * 16 + r] = (r < vr[s]) ? (int32_t)((s * 7 + r * 5 + 3) % M_tok) : -1;
         }
-        meta[0] = n_tiles;
-        memset(out1, 0xA5, (size_t)n_tiles * 16 * (N / 2)); memset(sc1, 0xA5, (size_t)n_tiles * 16 * (N / 32));
-        memset(out2, 0xA5, (size_t)n_tiles * 16 * (N / 2)); memset(sc2, 0xA5, (size_t)n_tiles * 16 * (N / 32));
-        __sync_synchronize();
-
         reset_ka();
         /* Ref: gather_persist + GU (tile_tok_ids=0) */
         uint8_t *kg = (uint8_t *)alloc_ka(0, 64);
@@ -2834,7 +2858,6 @@ static int test_wave7_kernels(int only) {
         *(uint64_t *)(kg + 0x10) = (uint64_t)src_a;  *(uint64_t *)(kg + 0x18) = (uint64_t)src_s;
         *(uint64_t *)(kg + 0x20) = (uint64_t)toks;   *(uint64_t *)(kg + 0x28) = (uint64_t)meta;
         *(uint32_t *)(kg + 0x30) = 0; *(uint32_t *)(kg + 0x34) = 4; *(uint32_t *)(kg + 0x38) = 64;
-        kfd_mgpu_enqueue(0, k_gath[0], kg, 64 * 64, 64, 0);
 
         uint8_t *ka1 = (uint8_t *)alloc_ka(0, 128);
         *(uint64_t *)(ka1 + 0x00) = (uint64_t)out1;   *(uint64_t *)(ka1 + 0x08) = (uint64_t)sc1;
@@ -2846,7 +2869,6 @@ static int test_wave7_kernels(int only) {
         *(uint32_t *)(ka1 + 0x54) = N * (K / 2); *(uint32_t *)(ka1 + 0x58) = N * (K / 32);
         *(uint32_t *)(ka1 + 0x5C) = 0; *(uint64_t *)(ka1 + 0x60) = (uint64_t)meta;
         *(uint64_t *)(ka1 + 0x68) = 0;
-        kfd_mgpu_enqueue(0, k_gu[0], ka1, 1024 * 32, 32, 26624);
 
         /* Direct Indirect-Gather GU (no gather kernel!) */
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
@@ -2854,19 +2876,36 @@ static int test_wave7_kernels(int only) {
         *(uint64_t *)(ka2 + 0x00) = (uint64_t)out2;  *(uint64_t *)(ka2 + 0x08) = (uint64_t)sc2;
         *(uint64_t *)(ka2 + 0x10) = (uint64_t)src_a; *(uint64_t *)(ka2 + 0x18) = (uint64_t)src_s;
         *(uint64_t *)(ka2 + 0x68) = (uint64_t)toks;
-        kfd_mgpu_enqueue(0, k_gu[0], ka2, 1024 * 32, 32, 26624);
 
-        if (kfd_mgpu_sync_all() < 0) return 1;
         int errs = 0;
-        for (uint32_t s = 0; s < n_tiles; s++) {
-            for (uint32_t r = 0; r < vr[s]; r++) {
-                size_t a_off = ((size_t)s * 16 + r) * (N / 2);
-                size_t s_off = ((size_t)s * 16 + r) * (N / 32);
-                if (memcmp(out1 + a_off, out2 + a_off, N / 2) != 0) errs++;
-                if (memcmp(sc1 + s_off, sc2 + s_off, N / 32) != 0) errs++;
+        for (size_t p = 0; p < sizeof(persist_counts) / sizeof(persist_counts[0]); ++p) {
+            const uint32_t live = persist_counts[p];
+            meta[0] = live;
+            /* Equal poison would let both paths skip the same tile and pass. */
+            memset(out1, 0xA5, (size_t)n_tiles * 16 * (N / 2));
+            memset(sc1,  0xA5, (size_t)n_tiles * 16 * (N / 32));
+            memset(out2, 0x5A, (size_t)n_tiles * 16 * (N / 2));
+            memset(sc2,  0x5A, (size_t)n_tiles * 16 * (N / 32));
+            __sync_synchronize();
+            kfd_mgpu_enqueue(0, k_gath[0], kg, 64 * 64, 64, 0);
+            kfd_mgpu_enqueue(0, k_gu[0], ka1, 1024 * 32, 32, 26624);
+            kfd_mgpu_enqueue(0, k_gu[0], ka2, 1024 * 32, 32, 26624);
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (uint32_t t = 0; t < live; ++t) {
+                for (uint32_t r = 0; r < vr[t]; ++r) {
+                    size_t a = ((size_t)t * 16 + r) * (N / 2);
+                    size_t b = ((size_t)t * 16 + r) * (N / 32);
+                    if (still_filled(out1 + a, N / 2, 0xA5) || still_filled(out2 + a, N / 2, 0x5A) ||
+                        still_filled(sc1 + b, N / 32, 0xA5) || still_filled(sc2 + b, N / 32, 0x5A) ||
+                        memcmp(out1 + a, out2 + a, N / 2) || memcmp(sc1 + b, sc2 + b, N / 32)) {
+                        fprintf(stderr, "GU live=%u tile=%u row=%u\n", live, t, r);
+                        ++errs;
+                        break;
+                    }
+                }
             }
         }
-        printf("[%s] Direct Indirect-Gather MoE GU vs Gather+GU (20 slots, multi-iter persist, errs=%d)\n",
+        printf("[%s] Direct Indirect-Gather MoE GU vs Gather+GU (1..33 tiles, multi-iter persist, errs=%d)\n",
                errs ? "FAIL" : "PASS", errs);
         total_errs += errs;
     }
