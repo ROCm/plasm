@@ -133,7 +133,7 @@ def run(a):
                 str(a.model),
                 "--serve",
                 str(backend),
-                "--timings",
+                *(["--timings"] if a.timings else []),
             ],
             cwd=ROOT,
             stdout=engine,
@@ -206,6 +206,7 @@ if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "traces", "out"):
         p.add_argument("--" + name, type=lambda s: Path(s).resolve(), required=True)
+    p.add_argument("--timings", action="store_true", help="Synchronize each decode phase for diagnostic timing")
     p.add_argument("--pairs", action="store_true", help="Use four two-turn prefixes instead of the first turn")
     p.add_argument("--check", action="store_true", help="Run proxy and KV correctness checks before the diagnostic")
     p.add_argument("--seconds", type=int, default=65)

@@ -46,14 +46,17 @@ $(BUILD):
 # Make does not track changes in NASM flags. Keep the sharding, launch ABI
 # and embedded reduction kernel in sync when switching modes without clean.
 MODE_DEPS := $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/k_allreduce_8gpu_res.bin
-$(MODE_DEPS): $(BUILD)/.spx_tp4
+MODE_DEPS += $(BUILD)/k_lamport_ar_8gpu_res.bin $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin \
+             $(BUILD)/k_moe_dn_accum_mxfp4.bin
+$(MODE_DEPS): $(BUILD)/.spx_tp4 minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
 
-$(BUILD)/k_gemv_mxfp4.bin $(BUILD)/k_gemv_mxfp8.bin: kernels/mx_dot.inc
+$(BUILD)/k_gemv_mxfp4.bin $(BUILD)/k_gemv_mxfp8.bin \
+$(BUILD)/k_moe_gu_swigluoai_mxfp4.bin $(BUILD)/k_moe_dn_accum_mxfp4.bin: kernels/mx_dot.inc
 
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@

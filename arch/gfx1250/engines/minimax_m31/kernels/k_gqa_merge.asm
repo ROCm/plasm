@@ -15,6 +15,11 @@ times (256-64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
     R4_V_MOV_B32_E32 26, R_IMM(0)
     R4_S_WAIT_KMCNT 0
+    ; The replay stream includes this packet even when decode wrote directly to out.
+    R4_S_CMP_EQ_U32 15, R_IMM(1)
+    R4_S_CBRANCH_SCC0 .partials
+    R4_S_ENDPGM
+.partials:
     R4_S_ADD_CO_U32 4, 4, 18
     R4_S_ADD_CO_CI_U32 5, 5, R_IMM(0)
     R4_S_ADD_CO_U32 6, 6, 17

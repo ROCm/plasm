@@ -42,7 +42,8 @@ static void check(unsigned n, unsigned heads, unsigned splits, Args *args[RANKS]
         host[g].splits = splits;
         memcpy(args[g], host + g, sizeof(Args));
         kfd_mgpu_enqueue(g, code, args[g], heads * splits * 32, 32, 0);
-        if (splits > 1)
+        // SPX always records the merge, including for the first 32 positions.
+        if (heads == HEADS || splits > 1)
             kfd_mgpu_enqueue(g, code + 4096, args[g], heads * 32, 32, 0);
     }
     if (kfd_mgpu_sync_all())

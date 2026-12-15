@@ -20,13 +20,7 @@
 ;   * Routed experts/GPU = 16 (EP8)
 ; ============================================================================
 
-; Build with SPX_TP4=1 for four ranks. DPX uses eight ranks by default.
-%ifdef MM_SPX_TP4
-%define MM_TP_SIZE              4
-%else
-%define MM_TP_SIZE              8
-%endif
-%define MM_EP_SIZE              MM_TP_SIZE
+%include "minimax_parallel.inc"
 
 %define MM_N_LAYER              60
 %define MM_N_DENSE_LAYERS       3
@@ -48,9 +42,7 @@
 %define MM_Q_DIM_PER_GPU        (MM_Q_PER_GPU * MM_HEAD_DIM)
 %define MM_KV_DIM_PER_GPU       128             ; 1 * 128
 
-%define MM_N_EXPERT             128
 %define MM_N_EXPERT_USED        4
-%define MM_EXPERTS_PER_GPU      (MM_N_EXPERT / MM_EP_SIZE)
 
 %define MM_MAX_SEQ              2048            ; <= sparse_topk_blocks(16) * block_size(128)
 %define MM_N_SHARDS             48

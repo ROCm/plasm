@@ -49,6 +49,9 @@ def profile(directory):
             "client_itl_ms": metrics["inter_token_latency"],
             "client_e2e_ms": metrics["request_latency"],
         }
+        if not any(e["phase_ns"]):
+            yield row
+            continue
         for phase, ns in zip(("attention", "shared_router", "routed", "debug", "head"), e["phase_ns"], strict=True):
             row[phase + "_ms"] = ns / steps / 1e6
         yield row

@@ -23,6 +23,10 @@ BIN_DIR = REPO / "arch" / ARCH / "engines" / "minimax_m31" / "build"
 E2M1_LUT = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
 
 
+def gfx1250_ranks() -> int:
+    return {"0": 8, "1": 4}[(BIN_DIR / ".spx_tp4").read_text().strip()]
+
+
 def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     u32 = arr.astype(np.float32).view(np.uint32)
     return (u32 >> 16).astype(np.uint16)
@@ -271,7 +275,11 @@ def test_qk_norm_rope_kv_and_gqa(kfd):
     # Now test GQA decode over 0..pos!
     kg = kfd.load_kernel(BIN_DIR / "k_gqa_decode.bin")
     out_b = kfd.alloc(n_q * hd * 4)
-    ka_g = struct.pack("<QQQQIIII", out_b.va, q_b.va, kck_b.va, kcv_b.va, pos, n_q, n_kv, 0)
+    gqa_args = (out_b.va, q_b.va, kck_b.va, kcv_b.va, pos, n_q, n_kv)
+    if ARCH == "gfx1250":
+        ka_g = struct.pack("<QQQQIIIIQ", *gqa_args, 1, 0)
+    else:
+        ka_g = struct.pack("<QQQQIIII", *gqa_args, 0)
     kfd.dispatch(kg, ka_g, grid_x=n_q * WAVE, block_x=WAVE, lds_bytes=0)
     gqa_got = out_b.read_array(np.float32, n_q * hd).reshape(n_q, hd).astype(np.float64)
 
@@ -325,21 +333,22 @@ def test_router_topk4_and_argmax(kfd):
     np.testing.assert_allclose(float(ov_b.read_array(np.float32, 1)[0]), 42.5, atol=1e-6)
 
 
-@pytest.mark.skipif(ARCH != "gfx1250", reason="8-GPU DPX allreduce is gfx1250-only")
+@pytest.mark.skipif(ARCH != "gfx1250", reason="TP4/TP8 allreduce is gfx1250-only")
 def test_allreduce_8gpu_res(kfd):
     rng = np.random.default_rng(9)
+    ranks = gfx1250_ranks()
     N = 1024
     res = rng.standard_normal(N).astype(np.float32)
-    parts = [rng.standard_normal(N).astype(np.float32) for _ in range(8)]
+    parts = [rng.standard_normal(N).astype(np.float32) for _ in range(ranks)]
     ref = res.astype(np.float64) + sum(p.astype(np.float64) for p in parts)
 
     kar = kfd.load_kernel(BIN_DIR / "k_allreduce_8gpu_res.bin")
     res_b = kfd.alloc(N * 4)
     res_b.write_array(res)
-    p_bs = [kfd.alloc(N * 4) for _ in range(8)]
+    p_bs = [kfd.alloc(N * 4) for _ in range(ranks)]
     for b, p in zip(p_bs, parts):
         b.write_array(p)
-    ka = struct.pack("<QQQQQQQQQQII", res_b.va, res_b.va, *(b.va for b in p_bs), N, 0)
+    ka = struct.pack(f"<{2 + ranks}QII", res_b.va, res_b.va, *(b.va for b in p_bs), N, 0)
     kfd.dispatch(kar, ka, grid_x=(N // 256) * 64, block_x=64, lds_bytes=0)
     got = res_b.read_array(np.float32, N).astype(np.float64)
     np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
@@ -361,7 +370,7 @@ def test_mlp_gu_swigluoai_mxfp8(kfd):
     wu_f = decode_fp8_e4m3fn(wu_u8) * np.repeat(decode_e8m0(su_u8), 32, axis=1)
     g = np.minimum(wg_f @ x.astype(np.float64), 7.0)
     u = np.clip(wu_f @ x.astype(np.float64), -7.0, 7.0) + 1.0
-    ref = g * (1.0 / (1.0 + np.exp(-1.702 * g))) * u
+    ref = g * np.exp(-np.logaddexp(0, -1.702 * g)) * u
 
     kern = kfd.load_kernel(BIN_DIR / "k_mlp_gu_swigluoai_mxfp8.bin")
     ob = kfd.alloc(M * 4)
@@ -406,7 +415,7 @@ def test_moe_fused_indirect_mxfp4(kfd):
 
     g_ref = np.minimum(deq_fp4(wg_u8[:rows_test], sg_u8[:rows_test]) @ x.astype(np.float64), 7.0)
     u_ref = np.clip(deq_fp4(wu_u8[:rows_test], su_u8[:rows_test]) @ x.astype(np.float64), -7.0, 7.0) + 1.0
-    h_ref = g_ref * (1.0 / (1.0 + np.exp(-1.702 * g_ref))) * u_ref
+    h_ref = g_ref * np.exp(-np.logaddexp(0, -1.702 * g_ref)) * u_ref
 
     k_gu = kfd.load_kernel(BIN_DIR / "k_moe_gu_swigluoai_mxfp4.bin")
     hb = kfd.alloc(4 * M_gu * 4)
@@ -418,7 +427,7 @@ def test_moe_fused_indirect_mxfp4(kfd):
     ids_b = kfd.alloc(16); ids_b.write_array(np.array([0, -1, -1, -1], dtype=np.int32))
 
     ka_gu = struct.pack("<QQQQQQQ", hb.va, wgb.va, sgb.va, wub.va, sub.va, xb.va, ids_b.va)
-    kfd.dispatch(k_gu, ka_gu, grid_x=rows_test * 32, block_x=32, lds_bytes=32)
+    kfd.dispatch(k_gu, ka_gu, grid_x=rows_test * 32, block_x=32, lds_bytes=0)
     got_h = hb.read_array(np.float32, rows_test).astype(np.float64)
     np.testing.assert_allclose(got_h, h_ref, atol=2e-3, rtol=2e-3)
 
@@ -440,42 +449,69 @@ def test_moe_fused_indirect_mxfp4(kfd):
     wb = kfd.alloc(16); wb.write_array(w_slot)
 
     ka_dn = struct.pack("<QQQQQQ", yb.va, wdb.va, sdb.va, hin_b.va, ids_b.va, wb.va)
-    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=32)
+    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=0)
     got_y = yb.read_array(np.float32, rows_test).astype(np.float64)
     np.testing.assert_allclose(got_y, y_ref, atol=2e-3, rtol=2e-3)
+
+    # Reuse the same rows as the last local expert. Bias the virtual bases
+    # so only that expert maps to the test data, including ID 31 on SPX.
+    last = 128 // gfx1250_ranks() - 1
+    weights_offset = last * M_gu * K_gu // 2
+    scales_offset = last * M_gu * K_gu // 32
+    ids_b.write_array(np.array([last, -1, -1, -1], dtype=np.int32))
+    hb.write_array(np.zeros(rows_test, dtype=np.float32))
+    ka_gu = struct.pack(
+        "<7Q",
+        hb.va,
+        wgb.va - weights_offset,
+        sgb.va - scales_offset,
+        wub.va - weights_offset,
+        sub.va - scales_offset,
+        xb.va,
+        ids_b.va,
+    )
+    kfd.dispatch(k_gu, ka_gu, grid_x=rows_test * 32, block_x=32, lds_bytes=0)
+    np.testing.assert_allclose(hb.read_array(np.float32, rows_test), h_ref, atol=2e-3, rtol=2e-3)
+    yb.write_array(y_init)
+    ka_dn = struct.pack(
+        "<6Q", yb.va, wdb.va - weights_offset, sdb.va - scales_offset, hin_b.va, ids_b.va, wb.va
+    )
+    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=0)
+    np.testing.assert_allclose(yb.read_array(np.float32, rows_test), y_ref, atol=2e-3, rtol=2e-3)
 
     # Verify early-exit when all local_ids == -1 leaves y untouched
     ids_b.write_array(np.array([-1, -1, -1, -1], dtype=np.int32))
     yb.write_array(y_init)
-    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=32)
+    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=0)
     np.testing.assert_array_equal(yb.read_array(np.float32, rows_test), y_init)
 
 
-@pytest.mark.skipif(ARCH != "gfx1250", reason="Lamport 8-GPU AR is gfx1250-only")
+@pytest.mark.skipif(ARCH != "gfx1250", reason="Lamport TP4/TP8 AR is gfx1250-only")
 def test_lamport_ar_8gpu_res(kfd):
     rng = np.random.default_rng(12)
+    ranks = gfx1250_ranks()
     N = 512
-    slot_bytes = 8 * N * 4
+    slot_bytes = ranks * N * 4
     inbox_bytes = 3 * slot_bytes
     res = rng.standard_normal(N).astype(np.float32)
-    parts = [rng.standard_normal(N).astype(np.float32) for _ in range(8)]
+    parts = [rng.standard_normal(N).astype(np.float32) for _ in range(ranks)]
     parts[0][0] = np.float32(-0.0)  # exercise -0.0f sentinel sanitization!
     ref = res.astype(np.float64) + sum(p.astype(np.float64) for p in parts)
 
-    # Allocate 8 simulated peer inboxes initialized to SENT = 0x80000000
+    # Allocate simulated peer inboxes initialized to SENT = 0x80000000
     sent_arr = np.full(inbox_bytes // 4, 0x80000000, dtype=np.uint32)
-    inboxes = [kfd.alloc(inbox_bytes) for _ in range(8)]
+    inboxes = [kfd.alloc(inbox_bytes) for _ in range(ranks)]
     for b in inboxes:
         b.write_array(sent_arr)
 
-    # Pre-populate rank 0's inbox cur_slot=0 for peer ranks 1..7, and put garbage in clr_slot=2
+    # Pre-populate rank 0's inbox cur_slot=0 for the other ranks, and put garbage in clr_slot=2
     cur_slot, clr_slot = 0, 2
     ib0_u32 = sent_arr.copy()
-    for r in range(1, 8):
+    for r in range(1, ranks):
         off = (cur_slot * slot_bytes + r * N * 4) // 4
         ib0_u32[off : off + N] = parts[r].view(np.uint32)
     clr_off = (clr_slot * slot_bytes) // 4
-    ib0_u32[clr_off : clr_off + 8 * N] = np.uint32(0x3F800000)
+    ib0_u32[clr_off : clr_off + ranks * N] = np.uint32(0x3F800000)
     inboxes[0].write_array(ib0_u32)
 
     res_b = kfd.alloc(N * 4); res_b.write_array(res)
@@ -488,6 +524,7 @@ def test_lamport_ar_8gpu_res(kfd):
         res_b.va,
         in0_b.va,
         *(b.va for b in inboxes),
+        *([0] * (8 - ranks)),  # Fixed 104-byte ABI in both modes
         N,
         0,
         cur_slot * slot_bytes,
@@ -499,4 +536,4 @@ def test_lamport_ar_8gpu_res(kfd):
 
     # Verify clr_slot in rank 0's inbox was reset to SENT = 0x80000000
     after_u32 = inboxes[0].read_array(np.uint32, inbox_bytes // 4)
-    np.testing.assert_array_equal(after_u32[clr_off : clr_off + 8 * N], np.full(8 * N, 0x80000000, dtype=np.uint32))
+    np.testing.assert_array_equal(after_u32[clr_off : clr_off + ranks * N], np.uint32(0x80000000))

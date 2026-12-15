@@ -1,9 +1,9 @@
 ; ============================================================================
 ; minimax_m31/kernels/k_lamport_ar_8gpu_res.asm
-; Zero-Barrier 8-GPU Lamport Push-Memory AllReduce (F32 Wire) + Residual Add
+; Zero-Barrier TP4/TP8 Lamport Push-Memory AllReduce (F32 Wire) + Residual Add
 ; Target: gfx1250, Wave32
 ;
-; Computes: out_f32[i] = res_f32[i] + sum_{r=0..7} in_local_f32_r[i]
+; Computes: out_f32[i] = res_f32[i] + sum_{rank} in_local_f32_r[i]
 ; Exact F32 precision (ZERO BF16 wire rounding loss) using 3-slot Lamport
 ; inbox ring in XGMI P2P VRAM (kfd_mgpu_alloc_vram_p2p), pre-initialized to
 ; SENT = 0x80000000 (-0.0f).
@@ -19,18 +19,19 @@
 ;   +0x20: u64 inbox_p1
 ;   +0x28: u64 inbox_p2
 ;   +0x30: u64 inbox_p3
-;   +0x38: u64 inbox_p4
+;   +0x38: u64 inbox_p4 (p4..p7 unused on TP4)
 ;   +0x40: u64 inbox_p5
 ;   +0x48: u64 inbox_p6
 ;   +0x50: u64 inbox_p7
 ;   +0x58: u32 N              (multiple of 256, e.g. 6144)
-;   +0x5C: u32 my_rank        (0..7)
-;   +0x60: u32 cur_slot_bytes ((call_idx % 3) * 8 * N * 4)
-;   +0x64: u32 clr_slot_bytes (((call_idx + 2) % 3) * 8 * N * 4)
-; Launch: block_x = 64, grid_x = (N / 256) * 64, lds_bytes = 0, vgprs = 24
+;   +0x5C: u32 my_rank        (0..MM_TP_SIZE-1)
+;   +0x60: u32 cur_slot_bytes ((call_idx % 3) * MM_TP_SIZE * N * 4)
+;   +0x64: u32 clr_slot_bytes (((call_idx + 2) % 3) * MM_TP_SIZE * N * 4)
+; Launch: block_x = 64, grid_x = (N / 256) * 64, lds_bytes = 0, vgprs = 32
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "minimax_parallel.inc"
 
 ; GFX1250 coherent system-bypass global_load_b128 / global_store_b128
 ; Verified for gfx1250 ISA encoding
@@ -46,7 +47,7 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 104, 0, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 104, 0, 32, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
@@ -95,7 +96,7 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
 
     ; ------------------------------------------------------------------------
-    ; Phase 1: Sanitize -0.0f -> +0.0f on v[4:7], push B128 to ALL 8 peer inboxes
+    ; Phase 1: Sanitize -0.0f -> +0.0f on v[4:7], push B128 to all peer inboxes
     ; ------------------------------------------------------------------------
     R4_V_CMP_NE_U32_E32  32, 4
     R4_V_CNDMASK_B32_E32 4, R_IMM(0), 4
@@ -106,67 +107,62 @@ times (256 - 64) db 0
     R4_V_CMP_NE_U32_E32  32, 7
     R4_V_CNDMASK_B32_E32 7, R_IMM(0), 7
 
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 10, 0         ; inbox_p0
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 12, 0         ; inbox_p1
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 14, 0         ; inbox_p2
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 16, 0         ; inbox_p3
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 18, 0         ; inbox_p4
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 20, 0         ; inbox_p5
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 22, 0         ; inbox_p6
-    G1250_GLOBAL_STORE_B128_SYS 2, 4, 24, 0         ; inbox_p7
+    %assign peer 0
+    %rep MM_TP_SIZE
+        G1250_GLOBAL_STORE_B128_SYS 2, 4, (10 + 2*peer), 0
+        %assign peer peer+1
+    %endrep
 
     ; ------------------------------------------------------------------------
-    ; Phase 2: Spin-wait on OWN local inbox for src_r = 0..7 and accumulate into v[8:11]
-    ; ------------------------------------------------------------------------
-    R4_S_WAIT_KMCNT      0                          ; ensure s[30:31] = my_inbox is valid
-    R4_V_ADD_NC_U32_E32  3, 28, 1                   ; v3 = cur_slot_bytes + f32_byte_off
-    R4_S_MOV_B32         35, R_IMM(8)               ; s35 = 8 ranks
+    ; Clear the previous slot while waiting for the current round. No
+    ; sender can reuse it until this rank has participated in the next
+    ; reduction. Each replay has 120 calls, a multiple of three.
+    R4_S_WAIT_KMCNT      0
+    R4_V_ADD_NC_U32_E32  2, 29, 1
+    %assign j 0
+    %rep 4
+        R4_V_MOV_B32_E32 28+j, 32
+        %assign j j+1
+    %endrep
+    %rep MM_TP_SIZE
+        G1250_GLOBAL_STORE_B128_SYS 2, 28, 30, 0
+        R4_V_ADD_NC_U32_E32 2, 33, 2
+    %endrep
 
-.rank_lp:
-.spin_load:
-    G1250_GLOBAL_LOAD_B128_SYS 12, 3, 30, 0         ; v[12:15] = my_inbox[v3]
-    R4_S_WAIT_LOADCNT    0
-    R4_V_CMP_EQ_U32_E32  32, 12
-    R4_S_CBRANCH_VCCNZ   .spin_delay
-    R4_V_CMP_EQ_U32_E32  32, 13
-    R4_S_CBRANCH_VCCNZ   .spin_delay
-    R4_V_CMP_EQ_U32_E32  32, 14
-    R4_S_CBRANCH_VCCNZ   .spin_delay
-    R4_V_CMP_EQ_U32_E32  32, 15
-    R4_S_CBRANCH_VCCZ    .got_rank
-.spin_delay:
-    R4_S_NOP             15
-    R4_S_BRANCH          .spin_load
-.got_rank:
-    R4_V_ADD_F32_E32     8,  R_VSRC(8),  12
-    R4_V_ADD_F32_E32     9,  R_VSRC(9),  13
-    R4_V_ADD_F32_E32     10, R_VSRC(10), 14
-    R4_V_ADD_F32_E32     11, R_VSRC(11), 15
-    R4_V_ADD_NC_U32_E32  3, 33, 3                   ; v3 += msg_bytes
-    R4_S_SUB_CO_U32      35, 35, R_IMM(1)
-    R4_S_CMP_EQ_U32      35, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .rank_lp
-
-    ; ------------------------------------------------------------------------
-    ; Phase 3: Write reduced F32 + residual to out_f32, clear (c + 2) % 3 slot
-    ; ------------------------------------------------------------------------
+    ; Fetch four rank contributions together. Poll every word because
+    ; peer writes need not become visible across a full vector at once.
+    R4_V_ADD_NC_U32_E32 3, 28, 1
+    %assign batch 0
+    %rep MM_TP_SIZE / 4
+        %assign j 0
+        %rep 4
+            R4_V_MOV_B32_E32 4+j, R_VSRC(3)
+            R4_V_ADD_NC_U32_E32 3, 33, 3
+            %assign j j+1
+        %endrep
+        %assign batch batch+1
+        .poll %+ batch:
+        %assign j 0
+        %rep 4
+            G1250_GLOBAL_LOAD_B128_SYS (12+4*j), (4+j), 30, 0
+            %assign j j+1
+        %endrep
+        R4_S_WAIT_LOADCNT 0
+        %assign j 0
+        %rep 16
+            R4_V_CMP_EQ_U32_E32 32, 12+j
+            R4_S_CBRANCH_VCCNZ .poll %+ batch
+            %assign j j+1
+        %endrep
+        %assign j 0
+        %rep 16
+            R4_V_ADD_F32_E32 (8 + (j % 4)), R_VSRC(8 + (j % 4)), 12+j
+            %assign j j+1
+        %endrep
+    %endrep
     R4_GLOBAL_STORE_B32  1, 8,  4, 0
     R4_GLOBAL_STORE_B32  1, 9,  4, 4
     R4_GLOBAL_STORE_B32  1, 10, 4, 8
     R4_GLOBAL_STORE_B32  1, 11, 4, 12
-
-    R4_V_ADD_NC_U32_E32  2, 29, 1                   ; v2 = clr_slot_bytes + f32_byte_off
-    R4_V_MOV_B32_E32     16, 32                     ; v[16:19] = {SENT, SENT, SENT, SENT}
-    R4_V_MOV_B32_E32     17, 32
-    R4_V_MOV_B32_E32     18, 32
-    R4_V_MOV_B32_E32     19, 32
-    R4_S_MOV_B32         35, R_IMM(8)
-.clr_lp:
-    G1250_GLOBAL_STORE_B128_SYS 2, 16, 30, 0
-    R4_V_ADD_NC_U32_E32  2, 33, 2                   ; v2 += msg_bytes
-    R4_S_SUB_CO_U32      35, 35, R_IMM(1)
-    R4_S_CMP_EQ_U32      35, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .clr_lp
-
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
