@@ -171,18 +171,28 @@ default rel
 %define CK_GEMM_BF16_M16_AB     73
 %define CK_GEMM_FP8_M16_AB      74
 %define CK_REDUCE_SK_BCAST8K    75
-%define CK_SERVING_COUNT        76
+%define CK_GEMM_BF16_M16_AB_SK  76
+%define CK_GEMM_FP8_M16_AB_SK   77
+%define CK_LAMP_AR1HOP_ATTN_4WG_TP4 78
+%define CK_LAMP_AG_POSTFFN_4WG_TP4  79
+%define CK_MOE_NORM_SCAT_AR1HOP_4K  80
+%define CK_LAMP_AR1HOP_8K_F32_FUSED 81
+%define CK_SPLIT_AG_PREEXP_Q4       82
+%define CK_ROUTER_BUCKET_FUSED      83
+%define CK_SERVING_COUNT        84
 ; Shared kernels from g_kern_dir (build/)
-%define CK_RMSNORM              76
-%define CK_RMSNORM_BF16         77
-%define CK_GEMM_BF16_N128       78
-%define CK_MOE_ROUTER           79
-%define CK_QUANT_MXFP4          80
-%define CK_F32_TO_BF16          81
-%define CK_XGMI_BARRIER         82
-%define CK_SWIGLU               83
-%define CK_LMHEAD_ARGMAX        84
-%define CK_COUNT                85
+%define CK_RMSNORM              84
+%define CK_RMSNORM_BF16         85
+%define CK_GEMM_BF16_N128       86
+%define CK_MOE_ROUTER           87
+%define CK_QUANT_MXFP4          88
+%define CK_F32_TO_BF16          89
+%define CK_XGMI_BARRIER         90
+%define CK_SWIGLU               91
+%define CK_LMHEAD_ARGMAX        92
+%define CK_COUNT                93
+
+%define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
 
 ; Per-GPU CB workspace pointers (320 bytes)
 struc CbGpuWs
@@ -227,6 +237,8 @@ struc CbGpuWs
     .kernargs:          resq 1          ; +0x128 8 MiB VRAM kernarg ring
     .ka_cursor:         resq 1          ; +0x130 current offset
     .sk_partials:       resq 1          ; +0x138 32 MiB Split-K GEMM partials scratch
+    .sk_tile_done:      resq 1          ; +0x140 64 KiB self-resetting atomic Split-K tile counters
+    .ssq_scratch:       resq 1          ; +0x148 8 KiB 3-slot 4-WG L2 Lamport sum_sq scratch (init 0x80000000)
 endstruc
 
 ; --- Externs from muse_main / safetensors_muse / dflash2 / kfd_mgpu ---
@@ -370,8 +382,17 @@ kn_cb_72l:          db 'k_cb_lamp_ar1hop_8k_f32.bin',0
 kn_cb_73l:          db 'k_cb_gemm_bf16_m16_n64_ab.bin',0
 kn_cb_74l:          db 'k_cb_gemm_fp8_m16_n64_ab.bin',0
 kn_cb_75l:          db 'k_cb_reduce_splitk_bcast8k_bf16.bin',0
+kn_cb_76l:          db 'k_cb_gemm_bf16_m16_n64_ab_sk.bin',0
+kn_cb_77l:          db 'k_cb_gemm_fp8_m16_n64_ab_sk.bin',0
+kn_cb_78l:          db 'k_cb_lamp_ar1hop_attn_tail_4wg_tp4.bin',0
+kn_cb_79l:          db 'k_cb_lamp_ag_postffn_tail_4wg_tp4.bin',0
+kn_cb_80l:          db 'k_cb_moe_norm_scatter_ar1hop_4k_bf16.bin',0
+kn_cb_81l:          db 'k_cb_lamp_ar1hop_8k_f32_fused_tp4.bin',0
+kn_cb_82l:          db 'k_cb_split_ag_preexp_norm_q4_tp4.bin',0
+kn_cb_83l:          db 'k_cb_router_bucket_fused_tp4.bin',0
 s_proc_environ:     db '/proc/self/environ',0
 s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
+s_env_4wg:          db 'PLASM_CB_4WG=',0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (32768 pages, 7936+496 MiB/GPU)',10
 m_fp8_kv_on_end:
 ; Shared kernels from g_kern_dir (69..77)
@@ -407,6 +428,8 @@ cb_kname_tbl:
     dq kn_cb_fp8_ab, kn_cb_ab_rs
     dq kn_cb_70l, kn_cb_71l, kn_cb_72l
     dq kn_cb_73l, kn_cb_74l, kn_cb_75l
+    dq kn_cb_76l, kn_cb_77l
+    dq kn_cb_78l, kn_cb_79l, kn_cb_80l, kn_cb_81l, kn_cb_82l, kn_cb_83l
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
@@ -432,6 +455,8 @@ cb_lamp_ag_slot:    resd 1
 cb_kv_base:         resq CB_MAX_GPUS ; Paged KV pool (3968 MiB FP8 / 7936 MiB BF16 for 16384 pages)
 cb_kv_scale_base:   resq CB_MAX_GPUS ; 248 MiB/GPU FP8 KV scale pool (62L x 2 x 2 MiB)
 cb_fp8_kv_enabled:  resd 1           ; 1 = OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV
+cb_ssq_slot:        resd 1           ; 3-slot ring (0..2) for 4-WG L2 Lamport sum_sq exchange
+cb_4wg_enabled:     resd 1           ; 1 (default on TP4) = fused 1-hop AR/AG collectives (PLASM_CB_4WG=0 to disable)
 cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 MiB)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
@@ -966,6 +991,8 @@ cb_parse_fp8_kv_env:
     push    rbx
     push    r12
     mov     dword [cb_fp8_kv_enabled], 0        ; default OFF until verified; flip after A/B
+    mov     dword [cb_4wg_enabled], 1           ; default ON on TP4 (PLASM_CB_4WG=0 to disable)
+    mov     dword [cb_ssq_slot], 0
     lea     rdi, [s_proc_environ]
     xor     esi, esi                            ; O_RDONLY
     xor     edx, edx
@@ -990,7 +1017,7 @@ cb_parse_fp8_kv_env:
     xor     ecx, ecx
 .env_scan:
     cmp     rcx, r12
-    jge     .env_done
+    jge     .env_print
     lea     rsi, [rdi + rcx]
     ; Compare prefix "PLASM_CB_FP8_KV=" (16 bytes)
     lea     rdx, [s_env_fp8_kv]
@@ -1000,7 +1027,7 @@ cb_parse_fp8_kv_env:
     je      .env_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_4wg
     inc     r8d
     jmp     .env_cmp
 .env_match:
@@ -1008,15 +1035,33 @@ cb_parse_fp8_kv_env:
     cmp     al, '1'
     jne     .env_chk0
     mov     dword [cb_fp8_kv_enabled], 1
-    jmp     .env_print
+    jmp     .env_next
 .env_chk0:
     cmp     al, '0'
     jne     .env_next
     mov     dword [cb_fp8_kv_enabled], 0
-    jmp     .env_done
+    jmp     .env_next
+.env_chk_4wg:
+    lea     rdx, [s_env_4wg]
+    xor     r8d, r8d
+.env_4wg_cmp:
+    cmp     r8d, 13
+    je      .env_4wg_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_4wg_cmp
+.env_4wg_match:
+    xor     eax, eax
+    cmp     byte [rsi + 13], '0'
+    je      .env_4wg_set
+    mov     eax, 1
+.env_4wg_set:
+    mov     [cb_4wg_enabled], eax
 .env_next:
     cmp     rcx, r12
-    jge     .env_done
+    jge     .env_print
     cmp     byte [rdi + rcx], 0
     je      .env_adv
     inc     rcx
@@ -1282,6 +1327,8 @@ muse_cb_init:
     CB_SLICE df_up,          ( 14 * 1024 * 1024)
     CB_SLICE df_swiglu_bf16, (  7 * 1024 * 1024)
     CB_SLICE sk_partials,    (128 * 1024 * 1024)
+    CB_SLICE sk_tile_done,   ( 64 * 1024)
+    CB_SLICE ssq_scratch,    (  8 * 1024)
 %else
     CB_SLICE x_hidden,       (64 * 1024 * 1024)
     CB_SLICE x_norm,         (64 * 1024 * 1024)
@@ -1321,8 +1368,22 @@ muse_cb_init:
     CB_SLICE df_up,          (14 * 1024 * 1024)
     CB_SLICE df_swiglu_bf16, ( 8 * 1024 * 1024)
     CB_SLICE sk_partials,    (64 * 1024 * 1024)
+    CB_SLICE sk_tile_done,   (64 * 1024)
+    CB_SLICE ssq_scratch,    ( 8 * 1024)
 %endif
     %unmacro CB_SLICE 2
+
+    ; Zero self-resetting sk_tile_done[16384] once at init (CPU-mapped VRAM)
+    mov     rdi, [rbp + CbGpuWs.sk_tile_done]
+    xor     eax, eax
+    mov     ecx, (64 * 1024 / 8)
+    rep stosq
+
+    ; Init 3-slot 4-WG L2 Lamport ssq_scratch[2048] to 0x80000000 (-0.0f sentinel)
+    mov     rdi, [rbp + CbGpuWs.ssq_scratch]
+    mov     eax, 0x80000000
+    mov     ecx, (8 * 1024 / 4)
+    rep stosd
 
     ; Local VRAM kernarg ring (8 MiB — GPU L2/K-cache hits at 15.2 TB/s vs slow PCIe GTT!)
     mov     edi, ebx
@@ -1806,18 +1867,27 @@ cb_disp_gemm_bf16_opt:
     jge     .sk_chosen
 %ifdef MS_SPX_TP4
     cmp     r15d, 8
+    jl      .sk_cap_ok
+    cmp     r15d, 16
+    jge     .sk_chosen
+    ; Allow sk=16 for M16_AB_SK when base_wgs*sk < 256 (e.g. rtr_preexp N=1280 M<=16 -> 320 WGs)
+    cmp     dword [rsp + 24], 5
+    jne     .sk_chosen
+    cmp     eax, 256
+    jge     .sk_chosen
+.sk_cap_ok:
 %else
     cmp     r15d, 16
-%endif
     jge     .sk_chosen
-    ; Check K % (64 * sk * 2) == 0 (and K >= 128 * (2 * sk) for M64_N64_AB!)
+%endif
+    ; Check K % (64 * sk * 2) == 0 (and K >= 128 * (2 * sk) for M64_N64_AB & M16_N64_AB_SK)
     mov     edx, r15d
     shl     edx, 7                  ; 128 * sk = 64 * (2 * sk)
     dec     edx
     test    [rsp + 8], edx
     jnz     .sk_chosen
     cmp     dword [rsp + 24], 4
-    jne     .sk_ab_ok
+    jb      .sk_ab_ok
     mov     edx, r15d
     shl     edx, 8                  ; 256 * sk = 128 * (2 * sk)
     cmp     [rsp + 8], edx
@@ -1860,6 +1930,45 @@ cb_disp_gemm_bf16_opt:
     cmp     dword [rsp + 24], 4
     je      .got_kid
     mov     esi, CK_GEMM_BF16_M16_AB
+    cmp     dword [rsp + 16], 1
+    jle     .got_kid
+    ; Single-pass self-reducing atomic Split-K (eliminates k_cb_reduce_splitk + AQL barrier)
+    mov     esi, CK_GEMM_BF16_M16_AB_SK
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 64
+    call    cb_alloc_ka
+    mov     [rax + 0x00], r12       ; final C_out
+    mov     [rax + 0x08], r13       ; A
+    mov     [rax + 0x10], r14       ; B
+    mov     ecx, [rsp + 0]
+    mov     [rax + 0x18], ecx       ; M
+    mov     ecx, [rsp + 4]
+    mov     [rax + 0x1C], ecx       ; N
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x20], ecx       ; K
+    mov     ecx, [rsp + 16]
+    mov     [rax + 0x24], ecx       ; split_k
+    mov     ecx, [rsp + 12]
+    mov     [rax + 0x28], ecx       ; flags = out_bf16
+    mov     dword [rax + 0x2C], 0
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+    mov     [rax + 0x30], rdx       ; sk_partials
+    mov     rdx, [rbp + CbGpuWs.sk_tile_done]
+    mov     [rax + 0x38], rdx       ; tile_done (self-resetting)
+
+    mov     ecx, [rsp + 20]
+    imul    ecx, [rsp + 16]
+    shl     ecx, 5                  ; base_wgs * sk * 32
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 32
+    mov     r9d, 34560
+    call    kfd_mgpu_enqueue
+    jmp     .opt_done
 %else
     ; A2 and B4 produce F32. The AB kernel uses the same tile and split-K
     ; partition, with one wave per tile and three pairs of LDS panels.
@@ -2206,6 +2315,49 @@ cb_disp_gemm_fp8_opt:
     cmp     dword [rsp + 40], 2
     jne     .fp8_got_kid
     mov     esi, CK_GEMM_FP8_M16_AB
+    cmp     dword [rsp + 16], 1
+    jle     .fp8_got_kid
+    ; Single-pass self-reducing atomic Split-K FP8 (eliminates k_cb_reduce_splitk + AQL barrier)
+    mov     esi, CK_GEMM_FP8_M16_AB_SK
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 80
+    call    cb_alloc_ka
+    mov     [rax + 0x00], r12       ; final C_out
+    mov     [rax + 0x08], r13       ; A_fp8
+    mov     [rax + 0x10], r14       ; B_fp8
+    mov     ecx, [rsp + 0]
+    mov     [rax + 0x18], ecx       ; M
+    mov     ecx, [rsp + 4]
+    mov     [rax + 0x1C], ecx       ; N
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x20], ecx       ; K
+    mov     ecx, [rsp + 16]
+    mov     [rax + 0x24], ecx       ; split_k
+    mov     ecx, [rsp + 12]
+    mov     [rax + 0x28], ecx       ; flags = out_bf16
+    mov     dword [rax + 0x2C], 0
+    mov     rdx, [rsp + 24]
+    mov     [rax + 0x30], rdx       ; scale_B
+    mov     rdx, [rsp + 32]
+    mov     [rax + 0x38], rdx       ; scale_A
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+    mov     [rax + 0x40], rdx       ; sk_partials
+    mov     rdx, [rbp + CbGpuWs.sk_tile_done]
+    mov     [rax + 0x48], rdx       ; tile_done (self-resetting)
+
+    mov     ecx, [rsp + 20]
+    imul    ecx, [rsp + 16]
+    shl     ecx, 5                  ; base_wgs * sk * 32
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 32
+    mov     r9d, 34560
+    call    kfd_mgpu_enqueue
+    jmp     .fp8_done
 .fp8_got_kid:
 %else
     mov     esi, CK_GEMM_FP8_M64_N64
@@ -2362,6 +2514,24 @@ cb_next_ag_slot:
 %else
     shl     eax, 25
 %endif
+    ret
+
+; cb_next_ssq_slot -> eax = cur_ssq_off (slot*2048), edx = clr_ssq_off (((slot+2)%3)*2048)
+cb_next_ssq_slot:
+    mov     eax, [cb_ssq_slot]
+    lea     ecx, [eax + 1]
+    cmp     ecx, 3
+    jb      .s_ok
+    xor     ecx, ecx
+.s_ok:
+    mov     [cb_ssq_slot], ecx
+    lea     edx, [eax + 2]
+    cmp     edx, 3
+    jb      .c_ok
+    sub     edx, 3
+.c_ok:
+    shl     eax, 11                 ; * 2048
+    shl     edx, 11                 ; * 2048
     ret
 
 ; cb_lamp_rs_push_ag(edi = M, esi = col_shift, edx = rs_slot_off, ecx = ag_slot_off)
@@ -3337,6 +3507,209 @@ cb_ag_postffn_tail_bf16_nopush:
     ret
 
 %ifdef MS_SPX_TP4
+; cb_ar_attn_tail_4wg_tp4(edi = M, esi = il, edx = rs_slot_off)
+; 4-WG/token Fused Split-K (sk=4 for M<=16, sk=2 for 17..32) + 1-Hop 8K AR + Attn Tail
+cb_ar_attn_tail_4wg_tp4:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
+    mov     r12d, edi               ; M
+    mov     r13d, esi               ; il
+    mov     [rsp + 0], edx          ; rs_slot_off
+    call    cb_next_ssq_slot
+    mov     [rsp + 4], eax          ; cur_ssq_off
+    mov     [rsp + 8], edx          ; clr_ssq_off
+    mov     eax, 4
+    cmp     r12d, 16
+    jbe     .ar4w_sk_ok
+    mov     eax, 2
+.ar4w_sk_ok:
+    mov     [rsp + 12], eax         ; sk
+
+    xor     ebx, ebx
+.ar4w_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .ar4w_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r13d
+    call    st_get_layer
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, CK_LAMP_AR1HOP_ATTN_4WG_TP4
+    call    cb_get_kern
+    mov     r14, rax
+
+    mov     edi, ebx
+    mov     esi, 160
+    call    cb_alloc_ka
+    xor     edx, edx
+.ar4w_cp:
+    mov     rcx, [cb_lamp_rs + rdx*8]
+    mov     [rax + rdx*8], rcx
+    inc     edx
+    cmp     edx, 4
+    jl      .ar4w_cp
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+    mov     [rax + 0x20], rdx
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     [rax + 0x28], rdx
+    mov     rdx, [rbp + CbGpuWs.x_hidden]
+    mov     [rax + 0x30], rdx
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [rax + 0x38], rdx
+    mov     rdx, [r15 + MuseLayer.res_gate_attn]
+    mov     [rax + 0x40], rdx
+    mov     rdx, [r15 + MuseLayer.pre_ffn_norm]
+    mov     [rax + 0x48], rdx
+    mov     rdx, [rbp + CbGpuWs.ssq_scratch]
+    mov     [rax + 0x50], rdx
+    mov     [rax + 0x58], r12d
+    mov     edx, [rsp + 12]
+    mov     [rax + 0x5C], edx
+    mov     dword [rax + 0x60], MS_POST_NORM_EPS_F32
+    mov     dword [rax + 0x64], MS_RMS_EPS_F32
+    mov     dword [rax + 0x68], MS_INV_RES_TEMP_F32
+    mov     [rax + 0x6C], ebx
+    mov     edx, [rsp + 0]
+    mov     [rax + 0x70], edx
+    mov     edx, [rsp + 4]
+    mov     [rax + 0x74], edx
+    mov     edx, [rsp + 8]
+    mov     [rax + 0x78], edx
+    mov     dword [rax + 0x7C], 0
+
+    mov     ecx, r12d
+    shl     ecx, 10                 ; (4 * M) * 256
+    mov     edi, ebx
+    mov     rsi, r14
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .ar4w_lp
+.ar4w_done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; cb_ag_postffn_tail_4wg_tp4(edi = M, esi = il, edx = ag_slot_off)
+; 4-WG/token Fused Split-K (sk=8) + 1-Hop 8K AG + Post-FFN Tail
+cb_ag_postffn_tail_4wg_tp4:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
+    mov     r12d, edi               ; M
+    mov     r13d, esi               ; il
+    mov     [rsp + 8], edx          ; ag_slot_off
+    call    cb_next_ssq_slot
+    mov     [rsp + 12], eax         ; cur_ssq_off
+    mov     [rsp + 16], edx         ; clr_ssq_off
+
+    xor     ebx, ebx
+.ag4w_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .ag4w_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r13d
+    call    st_get_layer
+    mov     r15, rax
+
+    mov     qword [rsp + 0], 0
+    lea     esi, [r13d + 1]
+    cmp     esi, MS_N_LAYER
+    jge     .ag4w_no_next
+    mov     edi, ebx
+    call    st_get_layer
+    mov     rdx, [rax + MuseLayer.input_layernorm]
+    mov     [rsp + 0], rdx
+.ag4w_no_next:
+
+    mov     edi, ebx
+    mov     esi, CK_LAMP_AG_POSTFFN_4WG_TP4
+    call    cb_get_kern
+    mov     r14, rax
+
+    mov     edi, ebx
+    mov     esi, 176
+    call    cb_alloc_ka
+    xor     edx, edx
+.ag4w_cp:
+    mov     rcx, [cb_lamp_ag + rdx*8]
+    mov     [rax + rdx*8], rcx
+    inc     edx
+    cmp     edx, 4
+    jl      .ag4w_cp
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+    mov     [rax + 0x20], rdx
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     [rax + 0x28], rdx
+    mov     rdx, [rbp + CbGpuWs.x_hidden]
+    mov     [rax + 0x30], rdx
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [rax + 0x38], rdx
+    mov     rdx, [r15 + MuseLayer.post_ffn_norm]
+    mov     [rax + 0x40], rdx
+    mov     rdx, [r15 + MuseLayer.res_gate_ffn]
+    mov     [rax + 0x48], rdx
+    mov     rdx, [rsp + 0]
+    mov     [rax + 0x50], rdx
+    mov     rdx, [rbp + CbGpuWs.ssq_scratch]
+    mov     [rax + 0x58], rdx
+    mov     [rax + 0x60], r12d
+    mov     dword [rax + 0x64], 8   ; sk = 8 (matches .d2_tp4_m16)
+    mov     dword [rax + 0x68], MS_POST_NORM_EPS_F32
+    mov     dword [rax + 0x6C], MS_RMS_EPS_F32
+    mov     dword [rax + 0x70], MS_INV_RES_TEMP_F32
+    mov     [rax + 0x74], ebx
+    mov     edx, [rsp + 8]
+    mov     [rax + 0x78], edx
+    mov     edx, [rsp + 12]
+    mov     [rax + 0x7C], edx
+    mov     edx, [rsp + 16]
+    mov     [rax + 0x80], edx
+    mov     dword [rax + 0x84], 0
+
+    mov     ecx, r12d
+    shl     ecx, 10                 ; (4 * M) * 256
+    mov     edi, ebx
+    mov     rsi, r14
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .ag4w_lp
+.ag4w_done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; cb_ar_attn_tail_1hop_nopush(edi = M, esi = il, edx = rs_slot_off)
 ; 1-Hop Direct 4-GPU Lamport AR tail when bcast8k was ALREADY fused into o_proj Split-K reduce!
 cb_ar_attn_tail_1hop_nopush:
@@ -3372,6 +3745,52 @@ cb_ar_8k_bf16_to_f32:
     ; 1-Hop Direct 4-GPU Lamport AR->F32 for M <= 32 (c=1..4 DFlash2)
     cmp     r12d, 32
     ja      .df_2hop
+    cmp     dword [cb_4wg_enabled], 0
+    je      .df_ar1_2kern
+    ; Single-dispatch fused Bcast8K + Poll + Self-Clear + AR->F32
+    xor     ebx, ebx
+.df_ar1_fus_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, CK_LAMP_AR1HOP_8K_F32_FUSED
+    call    cb_get_kern
+    mov     r14, rax
+
+    mov     edi, ebx
+    mov     esi, 96
+    call    cb_alloc_ka
+    xor     ecx, ecx
+.df_fus_cp:
+    mov     rdx, [cb_lamp_rs + rcx*8]
+    mov     [rax + rcx*8], rdx
+    inc     ecx
+    cmp     ecx, 8
+    jl      .df_fus_cp
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     [rax + 0x40], rdx
+    mov     rdx, [rbp + r13]
+    mov     [rax + 0x48], rdx       ; dst_out (f32[M, 8192])
+    mov     [rax + 0x50], ebx       ; my_rank
+    mov     [rax + 0x54], r12d      ; M
+    mov     edx, [rsp + 0]
+    mov     [rax + 0x58], edx       ; rs_slot_off
+    mov     dword [rax + 0x5C], 0
+
+    mov     ecx, r12d
+    shl     ecx, 10                 ; 8 * M * 128
+    mov     edi, ebx
+    mov     rsi, r14
+    mov     rdx, rax
+    mov     r8d, 128
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .df_ar1_fus_lp
+.df_ar1_2kern:
     mov     edi, r12d
     mov     edx, [rsp + 0]
     call    cb_lamp_bcast8k
@@ -4185,10 +4604,18 @@ muse_cb_forward_816b:
     lea     r10d, [eax + 127]
     shr     r10d, 7
     ; target_wgs (r9d) & max_cap (r11d):
-    ; - SWA & short Full (<8192): target=256 (fused n_splits=1 at c=64 & prefill), max_cap=4
-    ; - Long Full (>=8192): target=1024, max_cap=64 (16-way parallel merge -> 4 bursts!)
+    ; - SWA & short Full (<8192): target=256, max_cap=4 (or 16 for c=1 eff_len>=1536)
+    ; - Long Full (>=8192): target=1024, max_cap=64 (16-way parallel merge -> 4 bursts)
     mov     r11d, 4
     mov     r9d, 256
+    cmp     dword [rsp + 12], 1
+    jne     .sp4_cap_def
+    cmp     eax, 1536
+    jb      .sp4_cap_def
+    mov     r11d, 16
+    lea     r10d, [eax + 63]
+    shr     r10d, 6
+.sp4_cap_def:
     test    ecx, ecx
     jz      .sp4_tgt_ok
     cmp     eax, 8192
@@ -4505,6 +4932,10 @@ muse_cb_forward_816b:
     mov     r9d, 34560
     call    kfd_mgpu_enqueue
 
+    ; When PLASM_CB_4WG=1 (default), skip reduce_sk_bcast8k — fused into 4-WG/token attn tail
+    cmp     dword [cb_4wg_enabled], 0
+    jne     .a5_done
+
     ; Fused Split-K reduce + local cb_p2p_a write + 3-peer B128_SYS 8K broadcast!
     mov     edi, ebx
     mov     esi, CK_REDUCE_SK_BCAST8K
@@ -4583,6 +5014,11 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
 .a6_tp4_1hop_nopush:
     mov     edx, [rsp + 36]
+    cmp     dword [cb_4wg_enabled], 0
+    je      .a6_tp4_1wg
+    call    cb_ar_attn_tail_4wg_tp4
+    jmp     .a6_done
+.a6_tp4_1wg:
     call    cb_ar_attn_tail_1hop_nopush
     jmp     .a6_done
 %endif
@@ -4620,6 +5056,14 @@ muse_cb_forward_816b:
     mov     r9d, (256 + MS_PRE_EXP_PER_GPU)
     call    cb_disp_gemm_bf16_opt
     add     rsp, 16
+%ifdef MS_SPX_TP4
+    ; When cb_4wg_enabled!=0 and M<=16, skip B5+B6 here and run fused (B5+B8) || (B6+B7) in .preexp_ag
+    cmp     dword [rsp + 8], 16
+    ja      .b5_run_legacy
+    cmp     dword [cb_4wg_enabled], 0
+    jne     .b5_next_g
+.b5_run_legacy:
+%endif
 
     ; B5+B6+PushAG MEGA-FUSED: Waves 0..1 pack+push AG || Wave 2 runs Top-8 Router + EP8 Remap!
     ; Eliminates standalone B6 (k_moe_router_muse_remap, -62 dispatches/step & -124 MiB HBM4/step)
@@ -4676,6 +5120,7 @@ muse_cb_forward_816b:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
+.b5_next_g:
     inc     ebx
     jmp     .ffn_pre_g
 
@@ -4692,6 +5137,139 @@ muse_cb_forward_816b:
     je      .m32_dec_done
     mov     dword [rsp + 48], 1
 .m32_dec_done:
+%ifdef MS_SPX_TP4
+    ; TP4 M<=16 fused Stage B: (B5+B8 split_ag_preexp_norm_q4, bar=1) || (B6+B7 router_bucket_fused, nobar)
+    cmp     dword [rsp + 8], 16
+    ja      .stage_b_legacy
+    cmp     dword [cb_4wg_enabled], 0
+    je      .stage_b_legacy
+    xor     ebx, ebx
+.stage_b_fus_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .preexp_ag_done
+
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r14d
+    call    st_get_layer
+    mov     [rsp + 24], rax
+
+    ; 1. Fused B5+B8: k_cb_split_ag_preexp_norm_q4_tp4 (bar=1 -> waits for B4)
+    mov     edi, ebx
+    mov     esi, CK_SPLIT_AG_PREEXP_Q4
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 128
+    call    cb_alloc_ka
+    xor     ecx, ecx
+.sbf_ag_cp:
+    mov     rdx, [cb_lamp_ag + rcx*8]
+    mov     [rax + rcx*8], rdx
+    inc     ecx
+    cmp     ecx, 8
+    jl      .sbf_ag_cp
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.rtr_preexp_out]
+    mov     [rax + 0x40], rdx
+    cmp     dword [r8 + MuseLayer.quant_type], MS_QUANT_BF16
+    je      .sbf_is_bf16
+    mov     rdx, [rbp + CbGpuWs.moe_pre_q4]
+    mov     [rax + 0x48], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_sc]
+    mov     [rax + 0x50], rdx
+    mov     dword [rax + 0x68], 0
+    jmp     .sbf_mode_ok
+.sbf_is_bf16:
+    mov     rdx, [rbp + CbGpuWs.moe_pre_bf16]
+    mov     [rax + 0x48], rdx
+    mov     qword [rax + 0x50], 0
+    mov     dword [rax + 0x68], 1
+.sbf_mode_ok:
+    mov     rdx, [r8 + MuseLayer.pre_expert_norm]
+    mov     [rax + 0x58], rdx
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x60], ecx
+    mov     dword [rax + 0x64], MS_RMS_EPS_F32
+    mov     [rax + 0x6C], ebx
+    mov     edx, [rsp + 36]
+    mov     [rax + 0x70], edx
+    mov     dword [rax + 0x74], 0
+    mov     qword [rax + 0x78], 0
+
+    shl     ecx, 8                  ; M * 256
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue
+
+    ; 2. Fused B6+B7: k_cb_router_bucket_fused_tp4 (nobar -> overlaps with B5+B8)
+    mov     edi, ebx
+    mov     esi, CK_ROUTER_BUCKET_FUSED
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 112
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.rtr_preexp_out]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_ids]
+    mov     [rax + 0x08], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [r8 + MuseLayer.router_bias]
+    mov     [rax + 0x18], rdx
+    mov     rdx, [cb_ep_remap_gpu]
+    test    rdx, rdx
+    jz      .sbf_nrm
+    mov     ecx, r14d
+    shl     ecx, 8
+    add     rdx, rcx
+.sbf_nrm:
+    mov     [rax + 0x20], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0x28], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [rax + 0x30], rdx
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0x38], rdx
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [rax + 0x40], rdx
+    mov     [rax + 0x48], ebx
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x4C], ecx
+    mov     dword [rax + 0x50], MS_OUT_MULT_F32
+    mov     dword [rax + 0x54], MS_EXPERTS_PER_GPU
+    mov     ecx, [rsp + 16]
+    mov     [rax + 0x58], ecx
+    xor     ecx, ecx
+    cmp     dword [r8 + MuseLayer.quant_type], MS_QUANT_BF16
+    je      .sbf_pv_ok
+    mov     ecx, 1
+.sbf_pv_ok:
+    mov     [rax + 0x5C], ecx
+    mov     qword [rax + 0x60], 0
+    mov     qword [rax + 0x68], 0
+
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     ecx, 256                ; 1 WG x 256 threads
+    mov     r8d, 256
+    mov     r9d, 4096               ; 4 KiB LDS
+    call    kfd_mgpu_enqueue_nobar
+
+    inc     ebx
+    jmp     .stage_b_fus_g
+.stage_b_legacy:
+%endif
     ; B6-B8: push_ag ALREADY fused into B5! Run router (bar=1), then bucket (1 CU, bar=1) || ag_preexp_norm_q4 (95 CUs, nobar)!
 
     xor     ebx, ebx
@@ -4839,6 +5417,19 @@ muse_cb_forward_816b:
 
     ; MXFP4 Path (L1..60): pre_expert_norm + quant_mxfp4 already fused into B8!
     CB_PROF_SUB_START
+%ifdef MS_SPX_TP4
+    ; Direct indirect-gather inside k_cb_moe_gu_mxfp4_persist skips k_cb_moe_gather_persist
+    ; for M_TILE=16 & M<=256 (eliminates 60 launches + 60 barriers/step)
+    cmp     dword [cb_4wg_enabled], 0
+    je      .moe_run_gath
+    cmp     dword [rsp + 48], 0
+    jne     .moe_run_gath
+    cmp     dword [rsp + 8], 256
+    ja      .moe_run_gath
+    CB_PROF_SUB 4
+    jmp     .moe_gu_start
+.moe_run_gath:
+%endif
     ; k_cb_moe_gather_persist (mode=0, tile_shift = 5 if M_TILE=32 else 4)
     mov     edi, ebx
     mov     esi, CK_MOE_GATHER_PERSIST
@@ -4870,7 +5461,17 @@ muse_cb_forward_816b:
     mov     qword [rax + 0x38], 0
 
 %ifdef MS_SPX_TP4
-    mov     ecx, (1024 * 64)
+    ; Dynamic grid_wgs avoids 1024-WG barrier drain at small M
+    mov     ecx, 64
+    cmp     dword [rsp + 8], 16
+    jbe     .gath_gw_ok
+    mov     ecx, 128
+    cmp     dword [rsp + 8], 64
+    jbe     .gath_gw_ok
+    mov     ecx, 1024
+.gath_gw_ok:
+    mov     [rax + 0x38], ecx       ; grid_wgs stride
+    shl     ecx, 6                  ; grid_wgs * 64
 %else
     mov     ecx, (384 * 64)
 %endif
@@ -4882,6 +5483,7 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
     CB_PROF_SUB 4
 
+.moe_gu_start:
     ; k_cb_moe_gu_mxfp4_{m32_,}persist (M_TILE=32 when M>=128, else M_TILE=16!)
     mov     edi, ebx
     mov     esi, CK_MOE_GU_PERSIST
@@ -4904,6 +5506,22 @@ muse_cb_forward_816b:
     mov     [rax + 0x10], rdx
     mov     rdx, [rbp + CbGpuWs.tile_a_sc]
     mov     [rax + 0x18], rdx
+    mov     qword [rax + 0x68], 0
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_4wg_enabled], 0
+    je      .gu_a_ok
+    cmp     dword [rsp + 48], 0
+    jne     .gu_a_ok
+    cmp     dword [rsp + 8], 256
+    ja      .gu_a_ok
+    mov     rdx, [rbp + CbGpuWs.moe_pre_q4]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_sc]
+    mov     [rax + 0x18], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [rax + 0x68], rdx
+.gu_a_ok:
+%endif
     mov     rdx, [r8 + MuseLayer.exp_gate_w]
     mov     [rax + 0x20], rdx
     mov     rdx, [r8 + MuseLayer.exp_gate_s]
@@ -5047,7 +5665,16 @@ muse_cb_forward_816b:
     mov     qword [rax + 0x38], 0
 
 %ifdef MS_SPX_TP4
-    mov     ecx, (1024 * 64)
+    mov     ecx, 64
+    cmp     dword [rsp + 8], 16
+    jbe     .gath_bf16_gw_ok
+    mov     ecx, 128
+    cmp     dword [rsp + 8], 64
+    jbe     .gath_bf16_gw_ok
+    mov     ecx, 1024
+.gath_bf16_gw_ok:
+    mov     [rax + 0x38], ecx       ; grid_wgs stride
+    shl     ecx, 6                  ; grid_wgs * 64
 %else
     mov     ecx, (384 * 64)
 %endif
@@ -5130,6 +5757,14 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
 
 .moe_post_exp:
+%ifdef MS_SPX_TP4
+    ; When cb_4wg_enabled!=0 and M<=64, defer fused Norm+Scatter+1Hop AR4K to .moe_ar
+    cmp     dword [rsp + 8], 64
+    ja      .c6_run_in_moe_g
+    cmp     dword [cb_4wg_enabled], 0
+    jne     .moe_g_next
+.c6_run_in_moe_g:
+%endif
     ; C6+C7+PushRS FUSED: k_cb_moe_norm_scatter_push_rs_bf16 (1-pass Norm + Scatter + Direct 7-Peer RS Push!)
     mov     edi, ebx
     mov     esi, CK_MOE_NORM_SCAT_PUSH_RS
@@ -5174,15 +5809,79 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
     CB_PROF_SUB 7
 
+.moe_g_next:
     inc     ebx
     jmp     .moe_g
 
 .moe_ar:
     CB_PROF_MARK 4
-    ; C8. Fused 4K BF16 RS+AG (push_rs already fused into C6+C7!) -> moe_pre_bf16[M, 4096]
+    ; C8. TP4 M<=64 (cb_4wg_enabled!=0): single-dispatch fused Norm+Scatter+1Hop AR4K -> moe_pre_bf16;
+    ;     else 2-hop RS+AG!
+%ifdef MS_SPX_TP4
+    cmp     dword [rsp + 8], 64
+    ja      .moe_ar_2hop
+    cmp     dword [cb_4wg_enabled], 0
+    je      .moe_ar_2hop
+    xor     ebx, ebx
+.moe_ar_fus_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .moe_ar_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r14d
+    call    st_get_layer
+    mov     [rsp + 24], rax
+    mov     edi, ebx
+    mov     esi, CK_MOE_NORM_SCAT_AR1HOP_4K
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 128
+    call    cb_alloc_ka
+    xor     ecx, ecx
+.moe_fus_cp:
+    mov     rdx, [cb_lamp_rs + rcx*8]
+    mov     [rax + rcx*8], rdx
+    inc     ecx
+    cmp     ecx, 8
+    jl      .moe_fus_cp
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.moe_pre_bf16]
+    mov     [rax + 0x40], rdx       ; dst_out directly to ws.moe_pre_bf16
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + 0x48], rdx
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0x50], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [rax + 0x58], rdx
+    mov     rdx, [r8 + MuseLayer.post_expert_norm]
+    mov     [rax + 0x60], rdx
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x68], ecx
+    mov     dword [rax + 0x6C], MS_POST_NORM_EPS_F32
+    mov     [rax + 0x70], ebx
+    mov     edx, [rsp + 36]
+    mov     [rax + 0x74], edx
+    mov     qword [rax + 0x78], 0
+
+    shl     ecx, 8                  ; M * 256
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 256
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .moe_ar_fus_lp
+.moe_ar_2hop:
+%endif
     mov     edi, [rsp + 8]
     mov     esi, [rsp + 36]
     call    cb_ar_moe_bf16_nopush
+.moe_ar_done:
     CB_PROF_MARK 5
 
     ; --- Stage D: post_expert_proj (BF16) + Fused Split-K PushAG -> Fused AG + post_ffn_norm + res_gate + next inorm ---
@@ -5287,6 +5986,8 @@ muse_cb_forward_816b:
     mov     r8d, 32
     mov     r9d, 34560
     call    kfd_mgpu_enqueue
+    cmp     dword [cb_4wg_enabled], 0
+    jne     .d2_done                ; fused into 4-WG/token post_ffn tail
     jmp     .d2_reduce_push_ag
 %else
     cmp     dword [rsp + 8], 48
@@ -5406,7 +6107,16 @@ muse_cb_forward_816b:
     ; Under MS_SPX_TP4 push_ag is ALWAYS fused into D2 k_cb_reduce_splitk_push_ag_bf16!
     mov     edi, [rsp + 8]
     mov     esi, r14d
-%ifndef MS_SPX_TP4
+%ifdef MS_SPX_TP4
+    cmp     edi, 64
+    ja      .d3_tp4_1wg
+    cmp     dword [cb_4wg_enabled], 0
+    je      .d3_tp4_1wg
+    mov     edx, [rsp + 36]
+    call    cb_ag_postffn_tail_4wg_tp4
+    jmp     .d3_done
+.d3_tp4_1wg:
+%else
     cmp     edi, 48
     jb      .d3_std
 %endif
@@ -6083,7 +6793,8 @@ muse_cb_dflash2_step:
     mov     esi, CbGpuWs.x_norm
     call    cb_ar_8k_bf16_to_f32
 
-    ; A3. hidden_norm (flags=0) -> ws.x_bf16[n_ctx, 8192], then 5-layer ctx KV scatter
+    ; A3. hidden_norm -> direct FP8 (ws.df_ctx_taps, scale at +CB_DFP8_ACT_SC_OFF/16MiB) when qkv_fp8 ready,
+    ;     else BF16 (ws.x_bf16), then 5-layer ctx KV projection (reusing tail of qkv_fp8) + scatter
     xor     ebx, ebx
 .ctx_kv_g:
     cmp     ebx, [g_n_gpus]
@@ -6093,6 +6804,63 @@ muse_cb_dflash2_step:
     call    cb_get_ws
     mov     rbp, rax
 
+    ; Check if FP8 qkv_proj weights are loaded for this GPU -> FP8 hidden_norm + 5x FP8 kv_proj
+    xor     r13d, r13d
+    mov     edi, ebx
+    xor     esi, esi
+    mov     edx, 1
+    call    df_get_l_fp8
+    test    rax, rax
+    jz      .ctx_hn_bf16
+    mov     edi, ebx
+    xor     esi, esi
+    mov     edx, 1
+    call    df_get_l_sc
+    test    rax, rax
+    jz      .ctx_hn_bf16
+    mov     r13d, 1
+
+    ; Fused Mode 2: hidden_norm(x_norm) -> direct FP8 (df_ctx_taps, scale at +40 MiB TP4 / +16 MiB TP8)
+    mov     edi, ebx
+    mov     esi, CK_DF_CONV_NORM_FP8
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 80
+    call    cb_alloc_ka
+    mov     rdx, [rbp + CbGpuWs.df_ctx_taps]
+    mov     [rax + 0x00], rdx
+%ifdef MS_SPX_TP4
+    add     rdx, CB_DFP8_ACT_SC_OFF
+%else
+    add     rdx, 0x01000000
+%endif
+    mov     [rax + 0x08], rdx
+    mov     rdx, [rbp + CbGpuWs.x_norm]
+    mov     [rax + 0x10], rdx
+    mov     qword [rax + 0x18], 0
+    mov     qword [rax + 0x20], 0
+    mov     qword [rax + 0x28], 0
+    mov     qword [rax + 0x30], 0
+    mov     rdx, [g_df_hidden_norm + rbx*8]
+    mov     [rax + 0x38], rdx
+    mov     dword [rax + 0x40], 2   ; mode = 2 (standard RMSNorm -> FP8)
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x44], ecx
+    mov     dword [rax + 0x48], DF_RMS_EPS_F32
+    mov     dword [rax + 0x4C], 0
+
+    shl     ecx, 8
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue
+    jmp     .ctx_hn_done
+
+.ctx_hn_bf16:
     mov     edi, ebx
     mov     esi, CK_RMSNORM_BF16
     call    cb_get_kern
@@ -6121,6 +6889,7 @@ muse_cb_dflash2_step:
     mov     r8d, 256
     mov     r9d, 32
     call    kfd_mgpu_enqueue
+.ctx_hn_done:
 
     ; For each DFlash2 layer il = 0..4: kv_proj + k_cb_df_qkv_rope_ring (mode=0)
     xor     r14d, r14d
@@ -6133,8 +6902,47 @@ muse_cb_dflash2_step:
     call    df_st_get_layer
     mov     [rsp + 24], rax
 
+    test    r13d, r13d
+    jz      .ctx_kv_bf16
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 1
+    call    df_get_l_fp8
+    test    rax, rax
+    jz      .ctx_kv_bf16
+    lea     r12, [rax + (DF_Q_DIM_PER_GPU * DF_HIDDEN)] ; kv_fp8 = qkv_fp8 tail
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 1
+    call    df_get_l_sc
+    test    rax, rax
+    jz      .ctx_kv_bf16
+    lea     r15, [rax + (DF_Q_DIM_PER_GPU * 4)]         ; kv_sc = qkv_sc tail
+
+    sub     rsp, 32
+    mov     dword [rsp + 0], DF_HIDDEN
+    mov     dword [rsp + 8], 0              ; out_bf16 = 0 (F32)
+    mov     [rsp + 16], r15                 ; scale_B
+    mov     rax, [rbp + CbGpuWs.df_ctx_taps]
+%ifdef MS_SPX_TP4
+    add     rax, CB_DFP8_ACT_SC_OFF
+%else
+    add     rax, 0x01000000
+%endif
+    mov     [rsp + 24], rax                 ; scale_A
+    mov     edi, ebx
+    mov     rsi, [rbp + CbGpuWs.df_qkv_out]
+    mov     rdx, [rbp + CbGpuWs.df_ctx_taps]
+    mov     rcx, r12
+    mov     r8d, [rsp + 32 + 8]
+    mov     r9d, (2 * DF_KV_DIM_PER_GPU)
+    call    cb_disp_gemm_fp8_opt
+    add     rsp, 32
+    jmp     .ctx_kv_done
+
+.ctx_kv_bf16:
     ; kv_proj: [n_ctx, 8192] x [256, 8192]^T -> ws.df_qkv_out (M64 TDM + Split-K)
-    mov     r8, rax
+    mov     r8, [rsp + 24]
     sub     rsp, 16
     mov     dword [rsp + 0], DF_HIDDEN
     mov     dword [rsp + 8], 0              ; out_bf16 = 0 (F32)
@@ -6146,6 +6954,7 @@ muse_cb_dflash2_step:
     mov     r9d, (2 * DF_KV_DIM_PER_GPU) ; 256
     call    cb_disp_gemm_bf16_opt
     add     rsp, 16
+.ctx_kv_done:
 
     ; k_cb_df_qkv_rope_ring (mode 0: n_q=0, n_kv=1) -> cb_df_kv_base[g][il]
     mov     edi, ebx

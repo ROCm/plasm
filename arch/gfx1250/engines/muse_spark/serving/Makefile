@@ -126,7 +126,15 @@ CB_BINS   := \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_bf16_m16_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_fp8_m16_n64_ab.bin \
-	$(BUILD)/k_cb_reduce_splitk_bcast8k_bf16.bin
+	$(BUILD)/k_cb_gemm_bf16_m16_n64_ab_sk.bin \
+	$(BUILD)/k_cb_gemm_fp8_m16_n64_ab_sk.bin \
+	$(BUILD)/k_cb_reduce_splitk_bcast8k_bf16.bin \
+	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_tp4.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_tp4.bin \
+	$(BUILD)/k_cb_moe_norm_scatter_ar1hop_4k_bf16.bin \
+	$(BUILD)/k_cb_lamp_ar1hop_8k_f32_fused_tp4.bin \
+	$(BUILD)/k_cb_split_ag_preexp_norm_q4_tp4.bin \
+	$(BUILD)/k_cb_router_bucket_fused_tp4.bin
 
 .PHONY: all objs top_objs kernels clean
 

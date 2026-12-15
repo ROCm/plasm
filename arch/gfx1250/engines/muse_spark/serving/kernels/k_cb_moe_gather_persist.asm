@@ -11,8 +11,10 @@
 ; +0x20: u64 tile_tok_ids
 ; +0x28: u64 meta_ptr (&total_tiles)
 ; +0x30: u32 mode (0 = MXFP4 2048B+128B, 1 = BF16 8192B)
-; +0x34: u32 _pad[3]
-; Launch: block_x = 64, grid_x = 384 * 64, lds_bytes = 0, vgprs = 16
+; +0x34: u32 tile_shift (0 -> 4, else 4 or 5)
+; +0x38: u32 grid_wgs (0 -> PERSIST_WGS, else dynamic WG stride)
+; +0x3C: u32 _pad
+; Launch: block_x = 64, grid_x = grid_wgs * 64, lds_bytes = 0, vgprs = 16
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -41,7 +43,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = flat_slot
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=dst_a, s[6:7]=dst_s, s[8:9]=src_a, s[10:11]=src_s
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=tile_tok_ids, s[14:15]=meta_ptr
-    R4_S_LOAD_B64        16, 0, 48                  ; s16 = mode, s17 = tile_shift (0 -> 4)
+    R4_S_LOAD_B128       16, 0, 48                  ; s16 = mode, s17 = tile_shift (0 -> 4), s18 = grid_wgs (0 -> PERSIST_WGS)
     R4_S_WAIT_KMCNT      0
 
     R4_S_MOV_B32         3, 17
@@ -49,13 +51,17 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .sh_ok
     R4_S_MOV_B32         3, R_IMM(4)
 .sh_ok:
+    R4_S_MOV_B32         30, 18
+    R4_S_CMP_EQ_U32      30, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .gw_ok
+    R4_S_MOV_B32_LIT     30, PERSIST_WGS
+.gw_ok:
     R4_S_LOAD_B32        17, 14, 0                  ; s17 = total_tiles
     R4_S_WAIT_KMCNT      0
     R4_S_LSHL_B32        17, 17, 3                  ; s17 = total_rows = total_tiles << tile_shift
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16
     R4_V_LSHLREV_B32_E32 2, R_IMM(1), 0             ; v2 = tid * 2
-    R4_S_MOV_B32_LIT     30, PERSIST_WGS
     R4_S_MOV_B32_LIT     31, 0x00007F7F
 
 .row_lp:

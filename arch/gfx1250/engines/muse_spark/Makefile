@@ -183,16 +183,19 @@ $(BUILD)/muse_main.o: muse_main.asm muse_consts.inc $(ROOT)/arch/gfx1250/runtime
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -I. $(EXTRA_NASM_FLAGS) -f elf64 $< -o $@
 
 $(DFLASH2_OBJS): dflash2_objs
+	@:
 
 dflash2_objs:
 	$(MAKE) -C dflash2 ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) build/dflash2_runner.o build/safetensors_dflash2.o kernel-bins
 
 $(TOP_SERVE_OBJS): top_serving_objs
+	@:
 
 top_serving_objs:
 	$(MAKE) -C $(TOP_SERVE_DIR) SPX_TP4=$(SPX_TP4) http_epoll.o paged_kv.o radix_tree.o scheduler.o
 
 $(MUSE_SERVE_OBJS): serving_objs
+	@:
 
 serving_objs:
 	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
