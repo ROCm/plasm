@@ -22,7 +22,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 F32 = np.float32
@@ -695,6 +695,16 @@ def make(group):
         TESTS[n](t, np.random.default_rng(1000 + list(TESTS).index(n)))
     _ = i
     return t
+
+
+def test_misc():
+    t = make("all")
+    d = HERE / "jobs" / "misc_all"
+    t.j.write(d / "job.bin")
+    out = Job.read(run_job(d / "job.bin"))
+    for c in t.checks:
+        c(out)
+    assert all(r[2] for r in RES)
 
 
 def main():

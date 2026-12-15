@@ -23,7 +23,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 BUILD = HERE.parents[2] / "engines" / "qwen4" / "build"
 BINS = {"b4": "k_gemv_bf16x.bin", "ks": "k_gemv_bf16x_ks.bin"}
@@ -217,6 +217,12 @@ def check(name):
         print(f"{'PASS' if ok else 'FAIL'} {m['name']}: " + "; ".join(msg))
     print(f"{len(meta) - nfail}/{len(meta)} PASS")
     return nfail
+
+
+def test_bf16x():
+    build("bf16x")
+    run_job(HERE / "jobs" / "bf16x" / "job.bin")
+    assert not check("bf16x")
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -703,6 +703,12 @@ def build_time(out_dir: Path, bins):
         j.write(out_dir / f"t_{tag}_w{n_wg}.bin")
 
     print("Built all cold-VRAM timing jobs!")
+
+
+def test_bf16_b4_acc(tmp_path):
+    build_acc(tmp_path, compile_all(tmp_path))
+    run_job(tmp_path / "acc_job.bin")
+    check_acc(tmp_path)
 
 
 def main():

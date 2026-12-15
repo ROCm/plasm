@@ -20,7 +20,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 NEG_BIG = np.frombuffer(np.uint32(0xF1000000).tobytes(), np.float32)[0]  # -2^99
@@ -644,31 +644,44 @@ for _K in [4096, 4 * 4096, 4 * 8 * 512, 2080, 32]:
 
 
 # ----------------------------------------------------------------------------
+def make_cases(pref):
+    """One job with the cases whose names start with a prefix in pref (all if empty), and their checks."""
+    sel = [(n, f) for n, f in CASES if not pref or any(n.startswith(p) for p in pref)]
+    j = Job()
+    c = Ctx(j)
+    return j, [f(c) for _, f in sel]
+
+
+def check(checks, out):
+    allok = True
+    for chk in checks:
+        ok, msg = chk(out)
+        print(msg)
+        allok &= ok
+    print("ALL PASS" if allok else "SOME FAILED")
+    return allok
+
+
+def test_gemv():
+    j, checks = make_cases([])
+    d = HERE / "jobs" / "ci"
+    j.write(d / "job.bin")
+    assert check(checks, Job.read(run_job(d / "job.bin")))
+
+
 def main():
     mode = sys.argv[1]
     if mode == "list":
         for n, _ in CASES:
             print(n)
         return
-    jobname = sys.argv[2]
-    pref = sys.argv[3:]
-    sel = [(n, f) for n, f in CASES if not pref or any(n.startswith(p) for p in pref)]
-    j = Job()
-    c = Ctx(j)
-    checks = [(n, f(c)) for n, f in sel]
-    d = HERE / "jobs" / jobname
+    j, checks = make_cases(sys.argv[3:])
+    d = HERE / "jobs" / sys.argv[2]
     if mode == "build":
         j.write(d / "job.bin")
         print(f"wrote {d / 'job.bin'}: {len(j.launches)} launches, {len(j.img) / 1e6:.1f} MB")
         return
-    out = Job.read(d / "out.bin")
-    allok = True
-    for n, chk in checks:
-        ok, msg = chk(out)
-        print(msg)
-        allok &= ok
-    print("ALL PASS" if allok else "SOME FAILED")
-    sys.exit(0 if allok else 1)
+    sys.exit(0 if check(checks, Job.read(d / "out.bin")) else 1)
 
 
 if __name__ == "__main__":

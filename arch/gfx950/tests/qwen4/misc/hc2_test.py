@@ -19,7 +19,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 KG = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
@@ -181,6 +181,13 @@ def check(out, checks):
             f"{case:22s} {'cur vs f64 ref':18s} info  nrm={nrm:.2e} (Q8_1 activation rounding; same for the old chain)"
         )
     return nfail
+
+
+def test_hc2():
+    j, checks = make()
+    d = HERE / "jobs" / "hc2"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), checks) == 0
 
 
 def main():

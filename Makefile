@@ -89,7 +89,7 @@ G950_TEST_KBINS := k_moe_gu_fp8 k_moe_dn_fp8 k_moe_ggu_fp8 k_moe_gdn_fp8
 test-gfx950:
 	$(MAKE) -C $(G950)/engines/qwen4 $(G950_TEST_BINS:%=build/%.bin)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn $(G950_TEST_KBINS:%=build/%.bin)
-	bash ci/run_gpu_tests.sh $(G950)/tests/ci_tests.txt
+	python3 -m pytest $(G950)/tests
 
 test-cpu:
 	$(MAKE) -C serving test

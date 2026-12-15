@@ -19,7 +19,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 ATTN_SCALE = float(np.uint32(0x3D800000).view(np.float32))
 ROPE_LOG2_THETA = float(np.uint32(0x41BA0727).view(np.float32))
@@ -603,6 +603,12 @@ def build_time(out_dir: Path, bins):
             j.write(out_dir / f"t_{gtag}_p{base_pos}.bin")
 
     print("Built all attention cold-VRAM timing jobs!")
+
+
+def test_attn_acc(tmp_path):
+    build_acc(tmp_path, compile_all(tmp_path))
+    run_job(tmp_path / "attn_acc_job.bin")
+    check_acc(tmp_path)
 
 
 def main():

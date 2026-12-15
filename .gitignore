@@ -34,11 +34,10 @@ MODEL.DAT
 
 # Python & OS
 __pycache__/
+.pytest_cache/
 *.pyc
 .DS_Store
 Thumbs.db
 
-# ktest job files and CI test output (generated)
+# ktest job files (generated)
 **/jobs/
-ci-out/
-/ci-logs/

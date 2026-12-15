@@ -1,5 +1,5 @@
 # Kernel correctness CI on AMD self-hosted runners. gfx950 (MI355X): build and statically verify every
-# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (ci/run_gpu_tests.sh).
+# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (pytest).
 #
 # Runner: an MI355X with access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
 # python3 with venv, and ROCm LLVM at /opt/rocm/llvm/bin (or the ROCM_LLVM repository variable).
@@ -13,7 +13,7 @@ on:
     paths:
       - "arch/gfx950/**"
       - "toolchain/**"
-      - "ci/run_gpu_tests.sh"
+      - "pyproject.toml"
       - "Makefile"
       - ".github/workflows/kernel-correctness.yml"
 
@@ -40,16 +40,9 @@ jobs:
       - name: Python packages for the tests
         run: |
           python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy ml_dtypes
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy ml_dtypes pytest
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
       - name: Build and verify every gfx950 kernel and engine
         run: make -j"$(nproc)" verify-gfx950 LLVM="$LLVM"
       - name: Kernel correctness on the GPU
         run: make test-gfx950 LLVM="$LLVM"
-      - name: Upload the test logs
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: gfx950-test-logs
-          path: ci-logs/
-          if-no-files-found: ignore

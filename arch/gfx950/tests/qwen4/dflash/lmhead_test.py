@@ -15,7 +15,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 JOBS = HERE / "jobs"
@@ -241,8 +241,17 @@ def check():
             f"dup ties ordered {tie_ok} | {'PASS' if ok else 'FAIL'}"
         )
     print("ALL PASS" if ok_all else "SOME FAIL")
-    sys.exit(0 if ok_all else 1)
+    return ok_all
+
+
+def test_lmhead():
+    build()
+    run_job(JOBS / "lmhead" / "job.bin")
+    assert check()
 
 
 if __name__ == "__main__":
-    {"build": build, "check": check}[sys.argv[1]]()
+    if sys.argv[1] == "build":
+        build()
+    else:
+        sys.exit(0 if check() else 1)

@@ -21,7 +21,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
@@ -485,9 +485,32 @@ def check_d(out, meta, ref):
 JOBS = {"a": (build_a, check_a), "d": (build_d, check_d)}
 
 
+def job_dir(which):
+    return HERE / "jobs" / (f"gdn_{which}" + "_b8" * (os.environ.get("B8") == "1"))
+
+
+def run_case(which):
+    """Build case `which`, run it on the GPU and check it."""
+    b, c = JOBS[which]
+    j, meta, ref = b()
+    d = job_dir(which)
+    j.write(d / "job.bin")
+    ok = c(Job.read(run_job(d / "job.bin")), meta, ref)
+    print("ALL PASS" if ok else "SOME FAIL")
+    return ok
+
+
+def test_gdn_a():
+    assert run_case("a")
+
+
+def test_gdn_d():
+    assert run_case("d")
+
+
 def main():
     mode, which = sys.argv[1], sys.argv[2]
-    d = HERE / "jobs" / (f"gdn_{which}" + "_b8" * (os.environ.get("B8") == "1"))
+    d = job_dir(which)
     b, c = JOBS[which]
     if mode == "build":
         j, meta, ref = b()
@@ -501,4 +524,5 @@ def main():
         sys.exit(0 if ok else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

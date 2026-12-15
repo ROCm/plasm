@@ -17,7 +17,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 V = 5000
@@ -224,6 +224,12 @@ def buildtime():
         je.launch(ke, Kernarg().u64(0), grid_x=64, block_x=64, queued=True, mark=(i == 0))
     je.write(HERE / "jobs" / "select_te" / "job.bin")
     print("wrote", d / "job.bin")
+
+
+def test_select():
+    build()
+    run_job(HERE / "jobs" / "select" / "job.bin")
+    assert check() == 0
 
 
 if __name__ == "__main__":

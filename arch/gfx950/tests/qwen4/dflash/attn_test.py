@@ -14,7 +14,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 JOBS = HERE / "jobs"
@@ -220,8 +220,17 @@ def check():
                 f"time {'k_df_kv_ring n=8' if L == 'ring' else 'k_df_attn L=' + str(L)}: {ns / 20 / 1000:.2f} us per call (20 queued)"
             )
     print("PASS" if ok else "FAIL")
-    sys.exit(0 if ok else 1)
+    return ok
+
+
+def test_attn():
+    build()
+    run_job(JOBS / "attn" / "job.bin")
+    assert check()
 
 
 if __name__ == "__main__":
-    {"build": build, "check": check}[sys.argv[1]]()
+    if sys.argv[1] == "build":
+        build()
+    else:
+        sys.exit(0 if check() else 1)
