@@ -220,7 +220,7 @@ smp_enq:
     jnz .rows
     mov edx,1
 .rows:
-%if %isdef(FP8) && %isdef(DRAFT_DF2)
+%if (%isdef(FP8) && %isdef(DRAFT_DF2)) || %isdef(FP8_B4)
     shl edx,8
     mov rdi,[g_code_vram]
     add rdi,KSLOT_SAMPLE

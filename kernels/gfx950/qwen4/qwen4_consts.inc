@@ -363,7 +363,7 @@ endstruc
 %undef KSLOT_CODE_SIZE
 %define KSLOT_CODE_SIZE         0x100000    ; ranges: main 0x8C000..0xCFFFF, B8 0xD0000-0xFFFFF
 %endif
-%ifdef FP8                      ; 0x90000-0x9FFFF: BF16 dense kernels
+%ifdef FP8                      ; agent B range 0x90000-0x9FFFF: BF16 dense kernels
 %define KSLOT_BFX_B4            0x90000     ; 8 KiB (k_gemv_bf16x: BF16 GEMV, B = 4, 7.4 KiB)
 %define KSLOT_BFX_KS            0x92000     ; 4 KiB (k_gemv_bf16x -DKS: B = 4, K = 512, 3.7 KiB)
 %define KSLOT_HC_FUSED_BF16     0x93000     ; 8 KiB (k_hc_fused_bf16: 1-dispatch 256-WG 128-VGPR HC dn+up, 5.1 KiB)
@@ -398,9 +398,26 @@ endstruc
 %define KSLOT_QK_GQA_DENSE_B8   0xF3000     ; 12 KiB (k_qk_gqa_dense_b8, 9.02 KiB)
 %define KSLOT_GQA_IDX_B8_V2     0xF6000     ; 20 KiB (k_gqa_idx_b8_v2, 17.44 KiB)
 %define KSLOT_PLE_L1_FUSED_B8   0xFB000     ; 8 KiB  (k_ple_l1_fused_b8, 7.32 KiB)
+%if (B_VERIFY == 4) && !%isdef(N_SEQ) && !%isdef(C4)
+; Native B=4 / MTP-3 FP8 XCC-local kernel suite (shares 0xD0000..0xFFFFF, unused when B_VERIFY == 4)
+%define KSLOT_BF16_B4_LM        0xD0000     ; 16 KiB (k_gemv_bf16_b4_lm, 12.6 KiB)
+%define KSLOT_BF16_B4_M2        0xD4000     ; 16 KiB (k_gemv_bf16_b4_m2, 12.4 KiB)
+%define KSLOT_QKV_IQK_B4        0xD8000     ; 16 KiB (k_qkv_iqk_b4_mfma, 15.0 KiB)
+%define KSLOT_BF16_B4_M3        0xDC000     ; 8 KiB  (k_gemv_bf16_b4_m3, 5.8 KiB)
+%define KSLOT_BF16_B4_M3_F32    0xDE000     ; 8 KiB  (k_gemv_bf16_b4_m3_f32, 6.0 KiB)
+%define KSLOT_HC_FUSED_BF16_B4  0xE0000     ; 8 KiB  (k_hc_fused_bf16_b4, 6.2 KiB)
+%define KSLOT_GDN_CONV_DELTA_B4_LAZY 0xE2000 ; 8 KiB (k_gdn_conv_delta_b4_lazy, 4.7 KiB)
+%define KSLOT_QK_GQA_DENSE_B4   0xE4000     ; 12 KiB (k_qk_gqa_dense_b4, 8.6 KiB)
+%define KSLOT_GQA_IDX_B4        0xE7000     ; 16 KiB (k_gqa_idx_b4_v3, 12.1 KiB)
+%define KSLOT_FFN_FP8_B4        0xEB000     ; 16 KiB (k_ffn_fp8_b4, 12.5 KiB)
+%define KSLOT_PLE_L1_FUSED_B4   0xEF000     ; 8 KiB  (k_ple_l1_fused_b4, 5.9 KiB)
+%define KSLOT_MTP_PREP_B1       0xF1000     ; 4 KiB  (k_mtp_prep_b1, 1.7 KiB)
+%define KSLOT_FFN_FP8_B1        0xF2000     ; 8 KiB  (k_ffn_fp8_b1, 6.7 KiB)
+%define KSLOT_LMHEAD_MTP_B1     0xF4000     ; 8 KiB  (k_lmhead_mtp_b1, 3.9 KiB)
+%endif
 %endif
 %ifdef SAMPLING
-%define KSLOT_SAMPLE            0xAC000     ; 16 KiB (0xAC000-0xAFFFF: k_sample, 5.5 KiB)
+%define KSLOT_SAMPLE            0xAC000     ; 16 KiB (agent D range 0xAC000-0xAFFFF: k_sample, 5.5 KiB)
 %endif
 %define KSLOT_KERNARG           0x4B000
 %define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
@@ -435,12 +452,12 @@ endstruc
 %endif
 %endif
 %ifdef FP8
-%define KSLOT_MOE_GU_FP8        0xA0000     ; 8 KiB (0xA0000-0xA7FFF): k_moe_gu_fp8, 4 KiB
+%define KSLOT_MOE_GU_FP8        0xA0000     ; 8 KiB (agent C range 0xA0000-0xA7FFF): k_moe_gu_fp8, 4 KiB
 %define KSLOT_MOE_DN_FP8        0xA2000     ; 8 KiB: k_moe_dn_fp8, 4.9 KiB
 %define KSLOT_MOE_GGU_FP8       0xA4000     ; 12 KiB: k_moe_ggu_fp8 (grouped prefill), 9.3 KiB
 %define KSLOT_MOE_GDN_FP8       0xA7000     ; 4 KiB: k_moe_gdn_fp8 (grouped prefill), 3.8 KiB
 %endif
-%if %isdef(FP8) && Q4_MAX_SEQ > 2048    ; QSA indexer (0xC8000-0xD7FFF)
+%if %isdef(FP8) && Q4_MAX_SEQ > 2048    ; QSA indexer (agent H range 0xC8000-0xD7FFF, fp8/indexer.md)
 %define QSA_IDX
 %define KSLOT_QK_NORM_ROPE_IDX  0xC8000     ; 4 KiB: k_qk_norm_rope -DIDX (2.9 KiB)
 %define KSLOT_IDX_SELECT        0xC9000     ; 8 KiB: k_idx_select (4.2 KiB)
