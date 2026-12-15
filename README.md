@@ -41,7 +41,7 @@ Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and
 
 ![Plasm Architecture](docs/plasm_architecture.svg)
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdown of the RDNA4 toolchain, clean-room UEFI scaffold, PSP/SMU/MEC bare-metal driver, and `/dev/kfd` AQL engines.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdown of the RDNA4 toolchain, clean-room UEFI scaffold, PSP/SMU/MEC bare-metal driver, and `/dev/kfd` AQL engines, and [docs/OPTIMIZATION_PLAYBOOK.md](docs/OPTIMIZATION_PLAYBOOK.md) for the cross-architecture optimization catalog and negative-results reference (`gfx1201`, `gfx1151`, `gfx950`, `gfx1250`, and `host`).
 
 ---
 
@@ -64,7 +64,7 @@ plasm/
 │   └── dflash-fp4/             # FP4 cosine evaluation tools
 ├── kernels/gfx1151/qwen4ctx/   # Strix Halo (RDNA 3.5): QSA long-context, chunked-prefill & WMMA GEMM kernels
 ├── shim/                       # Strix Halo port: KFD/PM4 host shim, gfx12 -> gfx11.5 kernel translator, serve front
-└── docs/                       # Architecture, performance charts & Self-Evolution RFC
+└── docs/                       # Architecture, Optimization Playbook, performance charts & Self-Evolution RFC
 ```
 
 ---
