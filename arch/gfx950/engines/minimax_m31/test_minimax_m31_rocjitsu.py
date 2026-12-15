@@ -18,7 +18,7 @@ from tests.rocjitsu.harness import RocjitsuKFD
 ARCH = os.environ.get("MM_ARCH", "gfx950")
 WAVE = 64 if ARCH == "gfx950" else 32
 REPO = Path(__file__).resolve().parents[4]
-BIN_DIR = REPO / "arch" / ARCH / "minimax_m31" / "build"
+BIN_DIR = REPO / "arch" / ARCH / "engines" / "minimax_m31" / "build"
 
 E2M1_LUT = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
 
@@ -343,3 +343,160 @@ def test_allreduce_8gpu_res(kfd):
     kfd.dispatch(kar, ka, grid_x=(N // 256) * 64, block_x=64, lds_bytes=0)
     got = res_b.read_array(np.float32, N).astype(np.float64)
     np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.skipif(ARCH != "gfx1250", reason="Fused gfx1250 MXFP8 MLP kernel")
+def test_mlp_gu_swigluoai_mxfp8(kfd):
+    rng = np.random.default_rng(10)
+    M, K = 16, 1024
+    wg_u8 = rng.integers(0, 256, size=(M, K), dtype=np.uint8)
+    wg_u8 = np.where((wg_u8 & 0x7F) == 0x7F, np.uint8(0), wg_u8)
+    sg_u8 = rng.integers(123, 131, size=(M, K // 32), dtype=np.uint8)
+    wu_u8 = rng.integers(0, 256, size=(M, K), dtype=np.uint8)
+    wu_u8 = np.where((wu_u8 & 0x7F) == 0x7F, np.uint8(0), wu_u8)
+    su_u8 = rng.integers(123, 131, size=(M, K // 32), dtype=np.uint8)
+    x = rng.standard_normal(K).astype(np.float32)
+
+    wg_f = decode_fp8_e4m3fn(wg_u8) * np.repeat(decode_e8m0(sg_u8), 32, axis=1)
+    wu_f = decode_fp8_e4m3fn(wu_u8) * np.repeat(decode_e8m0(su_u8), 32, axis=1)
+    g = np.minimum(wg_f @ x.astype(np.float64), 7.0)
+    u = np.clip(wu_f @ x.astype(np.float64), -7.0, 7.0) + 1.0
+    ref = g * (1.0 / (1.0 + np.exp(-1.702 * g))) * u
+
+    kern = kfd.load_kernel(BIN_DIR / "k_mlp_gu_swigluoai_mxfp8.bin")
+    ob = kfd.alloc(M * 4)
+    wgb = kfd.alloc(wg_u8.nbytes); wgb.write_bytes(wg_u8.tobytes())
+    sgb = kfd.alloc(sg_u8.nbytes); sgb.write_bytes(sg_u8.tobytes())
+    wub = kfd.alloc(wu_u8.nbytes); wub.write_bytes(wu_u8.tobytes())
+    sub = kfd.alloc(su_u8.nbytes); sub.write_bytes(su_u8.tobytes())
+    xb = kfd.alloc(x.nbytes); xb.write_array(x)
+
+    ka = struct.pack("<QQQQQQII", ob.va, wgb.va, sgb.va, wub.va, sub.va, xb.va, M, K)
+    kfd.dispatch(kern, ka, grid_x=M * 128, block_x=128, lds_bytes=32)
+    got = ob.read_array(np.float32, M).astype(np.float64)
+    np.testing.assert_allclose(got, ref, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(ARCH != "gfx1250", reason="Fused gfx1250 indirect MXFP4 MoE kernels")
+def test_moe_fused_indirect_mxfp4(kfd):
+    rng = np.random.default_rng(11)
+    # Test slot 0 with e=0 on first 8 rows of full-stride MoE geometry (M_gu=3072, K_gu=6144; M_dn=6144, K_dn=3072)
+    rows_test = 8
+    M_gu, K_gu = 3072, 6144
+    M_dn, K_dn = 6144, 3072
+
+    wg_u8 = np.zeros((M_gu, K_gu // 2), dtype=np.uint8)
+    sg_u8 = np.full((M_gu, K_gu // 32), 127, dtype=np.uint8)
+    wu_u8 = np.zeros((M_gu, K_gu // 2), dtype=np.uint8)
+    su_u8 = np.full((M_gu, K_gu // 32), 127, dtype=np.uint8)
+    wg_u8[:rows_test] = rng.integers(0, 256, size=(rows_test, K_gu // 2), dtype=np.uint8)
+    sg_u8[:rows_test] = rng.integers(123, 130, size=(rows_test, K_gu // 32), dtype=np.uint8)
+    wu_u8[:rows_test] = rng.integers(0, 256, size=(rows_test, K_gu // 2), dtype=np.uint8)
+    su_u8[:rows_test] = rng.integers(123, 130, size=(rows_test, K_gu // 32), dtype=np.uint8)
+    x = rng.standard_normal(K_gu).astype(np.float32)
+
+    def deq_fp4(w_u8, s_u8):
+        lo = w_u8 & 0xF
+        hi = (w_u8 >> 4) & 0xF
+        nibs = np.empty((w_u8.shape[0], w_u8.shape[1] * 2), dtype=np.uint8)
+        nibs[:, 0::2] = lo
+        nibs[:, 1::2] = hi
+        vals = E2M1_LUT[nibs & 7] * np.where((nibs & 8) != 0, -1.0, 1.0)
+        return vals * np.repeat(decode_e8m0(s_u8), 32, axis=1)
+
+    g_ref = np.minimum(deq_fp4(wg_u8[:rows_test], sg_u8[:rows_test]) @ x.astype(np.float64), 7.0)
+    u_ref = np.clip(deq_fp4(wu_u8[:rows_test], su_u8[:rows_test]) @ x.astype(np.float64), -7.0, 7.0) + 1.0
+    h_ref = g_ref * (1.0 / (1.0 + np.exp(-1.702 * g_ref))) * u_ref
+
+    k_gu = kfd.load_kernel(BIN_DIR / "k_moe_gu_swigluoai_mxfp4.bin")
+    hb = kfd.alloc(4 * M_gu * 4)
+    wgb = kfd.alloc(wg_u8.nbytes); wgb.write_bytes(wg_u8.tobytes())
+    sgb = kfd.alloc(sg_u8.nbytes); sgb.write_bytes(sg_u8.tobytes())
+    wub = kfd.alloc(wu_u8.nbytes); wub.write_bytes(wu_u8.tobytes())
+    sub = kfd.alloc(su_u8.nbytes); sub.write_bytes(su_u8.tobytes())
+    xb = kfd.alloc(x.nbytes); xb.write_array(x)
+    ids_b = kfd.alloc(16); ids_b.write_array(np.array([0, -1, -1, -1], dtype=np.int32))
+
+    ka_gu = struct.pack("<QQQQQQQ", hb.va, wgb.va, sgb.va, wub.va, sub.va, xb.va, ids_b.va)
+    kfd.dispatch(k_gu, ka_gu, grid_x=rows_test * 32, block_x=32, lds_bytes=32)
+    got_h = hb.read_array(np.float32, rows_test).astype(np.float64)
+    np.testing.assert_allclose(got_h, h_ref, atol=2e-3, rtol=2e-3)
+
+    # Now test k_moe_dn_accum_mxfp4 on first 8 rows with slot 0 active (e=0, w=1.25)
+    h_in = rng.standard_normal((4, K_dn)).astype(np.float32)
+    wd_u8 = np.zeros((rows_test, K_dn // 2), dtype=np.uint8)
+    sd_u8 = np.full((rows_test, K_dn // 32), 127, dtype=np.uint8)
+    wd_u8[:] = rng.integers(0, 256, size=(rows_test, K_dn // 2), dtype=np.uint8)
+    sd_u8[:] = rng.integers(123, 130, size=(rows_test, K_dn // 32), dtype=np.uint8)
+    y_init = rng.standard_normal(rows_test).astype(np.float32)
+    w_slot = np.array([1.25, 0.0, 0.0, 0.0], dtype=np.float32)
+    y_ref = y_init.astype(np.float64) + 1.25 * (deq_fp4(wd_u8, sd_u8) @ h_in[0].astype(np.float64))
+
+    k_dn = kfd.load_kernel(BIN_DIR / "k_moe_dn_accum_mxfp4.bin")
+    yb = kfd.alloc(M_dn * 4); yb.write_array(y_init)
+    wdb = kfd.alloc(wd_u8.nbytes); wdb.write_bytes(wd_u8.tobytes())
+    sdb = kfd.alloc(sd_u8.nbytes); sdb.write_bytes(sd_u8.tobytes())
+    hin_b = kfd.alloc(h_in.nbytes); hin_b.write_array(h_in.ravel())
+    wb = kfd.alloc(16); wb.write_array(w_slot)
+
+    ka_dn = struct.pack("<QQQQQQ", yb.va, wdb.va, sdb.va, hin_b.va, ids_b.va, wb.va)
+    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=32)
+    got_y = yb.read_array(np.float32, rows_test).astype(np.float64)
+    np.testing.assert_allclose(got_y, y_ref, atol=2e-3, rtol=2e-3)
+
+    # Verify early-exit when all local_ids == -1 leaves y untouched
+    ids_b.write_array(np.array([-1, -1, -1, -1], dtype=np.int32))
+    yb.write_array(y_init)
+    kfd.dispatch(k_dn, ka_dn, grid_x=rows_test * 32, block_x=32, lds_bytes=32)
+    np.testing.assert_array_equal(yb.read_array(np.float32, rows_test), y_init)
+
+
+@pytest.mark.skipif(ARCH != "gfx1250", reason="Lamport 8-GPU AR is gfx1250-only")
+def test_lamport_ar_8gpu_res(kfd):
+    rng = np.random.default_rng(12)
+    N = 512
+    slot_bytes = 8 * N * 4
+    inbox_bytes = 3 * slot_bytes
+    res = rng.standard_normal(N).astype(np.float32)
+    parts = [rng.standard_normal(N).astype(np.float32) for _ in range(8)]
+    parts[0][0] = np.float32(-0.0)  # exercise -0.0f sentinel sanitization!
+    ref = res.astype(np.float64) + sum(p.astype(np.float64) for p in parts)
+
+    # Allocate 8 simulated peer inboxes initialized to SENT = 0x80000000
+    sent_arr = np.full(inbox_bytes // 4, 0x80000000, dtype=np.uint32)
+    inboxes = [kfd.alloc(inbox_bytes) for _ in range(8)]
+    for b in inboxes:
+        b.write_array(sent_arr)
+
+    # Pre-populate rank 0's inbox cur_slot=0 for peer ranks 1..7, and put garbage in clr_slot=2
+    cur_slot, clr_slot = 0, 2
+    ib0_u32 = sent_arr.copy()
+    for r in range(1, 8):
+        off = (cur_slot * slot_bytes + r * N * 4) // 4
+        ib0_u32[off : off + N] = parts[r].view(np.uint32)
+    clr_off = (clr_slot * slot_bytes) // 4
+    ib0_u32[clr_off : clr_off + 8 * N] = np.uint32(0x3F800000)
+    inboxes[0].write_array(ib0_u32)
+
+    res_b = kfd.alloc(N * 4); res_b.write_array(res)
+    in0_b = kfd.alloc(N * 4); in0_b.write_array(parts[0])
+
+    kern = kfd.load_kernel(BIN_DIR / "k_lamport_ar_8gpu_res.bin")
+    ka = struct.pack(
+        "<QQQQQQQQQQQIIII",
+        res_b.va,
+        res_b.va,
+        in0_b.va,
+        *(b.va for b in inboxes),
+        N,
+        0,
+        cur_slot * slot_bytes,
+        clr_slot * slot_bytes,
+    )
+    kfd.dispatch(kern, ka, grid_x=(N // 256) * 64, block_x=64, lds_bytes=0)
+    got = res_b.read_array(np.float32, N).astype(np.float64)
+    np.testing.assert_allclose(got, ref, atol=1e-5, rtol=1e-5)
+
+    # Verify clr_slot in rank 0's inbox was reset to SENT = 0x80000000
+    after_u32 = inboxes[0].read_array(np.uint32, inbox_bytes // 4)
+    np.testing.assert_array_equal(after_u32[clr_off : clr_off + 8 * N], np.full(8 * N, 0x80000000, dtype=np.uint32))
