@@ -14,6 +14,7 @@ Pass criterion for floats: max_abs <= tol * max|ref| (tol per test, 1e-6..2e-5).
 Q8_1 outputs: d / s compared as floats, qs compared as integers (count of
 |dq| = 1 differences is reported; |dq| > 1 fails).
 """
+
 import sys
 from pathlib import Path
 
@@ -21,7 +22,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 F32 = np.float32
@@ -111,11 +112,14 @@ def q8check(kernel, case, raw, x_ref, own=False):
     _, drel = errs(blk["d"], d)
     sabs = np.abs(blk["s"].astype(np.float64) - s).max() / max(np.abs(d).max() * 32 * 127, 1e-30)
     n1 = int((dq == 1).sum())
-    ok = dq.max() <= 1 and drel <= (1e-6 if own else 1e-4) and sabs <= 1e-4 \
-        and n1 <= max(2, (dq.size // 200))
-    report(kernel, case + " [q8]", ok,
-           f"blocks={blk.size} d_rel={drel:.2e} s_err/(32*127*dmax)={sabs:.2e} "
-           f"qs |dq|=1: {n1}/{dq.size} max|dq|={dq.max()}")
+    ok = dq.max() <= 1 and drel <= (1e-6 if own else 1e-4) and sabs <= 1e-4 and n1 <= max(2, (dq.size // 200))
+    report(
+        kernel,
+        case + " [q8]",
+        ok,
+        f"blocks={blk.size} d_rel={drel:.2e} s_err/(32*127*dmax)={sabs:.2e} "
+        f"qs |dq|=1: {n1}/{dq.size} max|dq|={dq.max()}",
+    )
 
 
 # ============================================================================
@@ -124,11 +128,13 @@ def q8check(kernel, case, raw, x_ref, own=False):
 def t_hc_norm(t, rng):
     name = "k_hc_norm"
     dim = 2048
-    for case, groups, grid, q8 in [("B4 16 groups q8 (16*256)", 16, 16 * 256, True),
-                                   ("4 groups no-q8 (4*256)", 4, 4 * 256, False),
-                                   ("MTP 1 group q8 (256)", 1, 256, True)]:
+    for case, groups, grid, q8 in [
+        ("B4 16 groups q8 (16*256)", 16, 16 * 256, True),
+        ("4 groups no-q8 (4*256)", 4, 4 * 256, False),
+        ("MTP 1 group q8 (256)", 1, 256, True),
+    ]:
         x = (rng.standard_normal((groups, dim)) * 2.0).astype(F32)
-        x[0, :7] = 0.0                                   # zero lanes in a block
+        x[0, :7] = 0.0  # zero lanes in a block
         w = rng.uniform(0.5, 1.5, (4, dim)).astype(F32)
         xo, wo = t.buf(x), t.buf(w)
         oo = t.buf(groups * dim * 4)
@@ -144,7 +150,8 @@ def t_hc_norm(t, rng):
             ref = x64 * inv * w[np.arange(groups) & 3].astype(np.float64)
             fcheck(name, case, got, ref, 2e-6)
             if qo is not None:
-                q8check(name, case, out[qo:qo + groups * 64 * 40], got.ravel(), own=True)
+                q8check(name, case, out[qo : qo + groups * 64 * 40], got.ravel(), own=True)
+
         t.check(chk)
 
 
@@ -161,19 +168,23 @@ def t_hc_pre_mix(t, rng):
             got = Job.view(out, co, F32, B * 2048).reshape(B, 2048)
             ref = 0.25 * (xn.astype(np.float64) * sig(g)).sum(1)
             fcheck(name, case, got, ref, 2e-6)
-            q8check(name, case, out[qo:qo + B * 2560], got.ravel(), own=True)
+            q8check(name, case, out[qo : qo + B * 2560], got.ravel(), own=True)
+
         t.check(chk)
 
 
 def t_hc_combine(t, rng):
     name = "k_hc_combine"
-    for case, B, sh in [("B1 no-shexp (8192)", 1, False), ("B4 shexp (4*8192)", 4, True),
-                        ("B6 shexp (6*8192)", 6, True)]:
+    for case, B, sh in [
+        ("B1 no-shexp (8192)", 1, False),
+        ("B4 shexp (4*8192)", 4, True),
+        ("B6 shexp (6*8192)", 6, True),
+    ]:
         res = rng.standard_normal((B, 4, 2048)).astype(F32)
         bo = rng.standard_normal((B, 2048)).astype(F32)
-        inj = rng.standard_normal((B, 512)).astype(F32)       # inject[c] at [tok, c]
+        inj = rng.standard_normal((B, 512)).astype(F32)  # inject[c] at [tok, c]
         so = rng.standard_normal((B, 2048)).astype(F32)
-        sg = rng.standard_normal((B, 4)).astype(F32)          # gate at [tok, 0]
+        sg = rng.standard_normal((B, 4)).astype(F32)  # gate at [tok, 0]
         ro, boo, io = t.buf(res), t.buf(bo), t.buf(inj)
         ka = Kernarg().ptr(ro).ptr(boo).ptr(io)
         if sh:
@@ -184,12 +195,13 @@ def t_hc_combine(t, rng):
 
         def chk(out, res=res, bo=bo, inj=inj, so=so, sg=sg, ro=ro, B=B, sh=sh, case=case):
             got = Job.view(out, ro, F32, B * 8192).reshape(B, 4, 2048)
-            w = 2.0 * sig(inj[:, :4] * F32(0.25)).astype(np.float64)       # [B, 4]
+            w = 2.0 * sig(inj[:, :4] * F32(0.25)).astype(np.float64)  # [B, 4]
             add = bo.astype(np.float64)
             if sh:
                 add = add + sig(sg[:, 0])[:, None] * so.astype(np.float64)
             ref = res + add[:, None, :] * w[:, :, None]
             fcheck(name, case, got, ref, 2e-6)
+
         t.check(chk)
 
 
@@ -209,8 +221,7 @@ def t_hc_comb_norm(t, rng):
         ka = ka.ptr(nwo).ptr(xo).ptr(qo)
         t.launch(name, ka, B * 4 * 256, 256, 1024)
 
-        def chk(out, res=res, bo=bo, inj=inj, so=so, sg=sg, nw=nw, ro=ro, xo=xo, qo=qo,
-                B=B, sh=sh, case=case):
+        def chk(out, res=res, bo=bo, inj=inj, so=so, sg=sg, nw=nw, ro=ro, xo=xo, qo=qo, B=B, sh=sh, case=case):
             got_r = Job.view(out, ro, F32, B * 8192).reshape(B, 4, 2048)
             got_x = Job.view(out, xo, F32, B * 8192).reshape(B, 4, 2048)
             w = 2.0 * sig(inj[:, :4] * F32(0.25)).astype(np.float64)
@@ -221,7 +232,8 @@ def t_hc_comb_norm(t, rng):
             inv = 1.0 / np.sqrt((r * r).sum(2, keepdims=True) / 2048.0 + 1e-6)
             fcheck(name, case + " res_hc", got_r, r, 2e-6)
             fcheck(name, case + " out_xn", got_x, r * nw[None] * inv, 4e-6)
-            q8check(name, case, out[qo:qo + B * 4 * 2560], got_x.ravel(), own=True)
+            q8check(name, case, out[qo : qo + B * 4 * 2560], got_x.ravel(), own=True)
+
         t.check(chk)
 
 
@@ -234,7 +246,7 @@ def t_hc_up_mix_b4(t, rng):
     # silu(0.25 * lo) -> Q8_1 itself. k_scale_silu on the same input gives the
     # GPU lo_q8 the reference uses, so the check is exact up to f32 sums.
     lof = (rng.standard_normal((4, 512)) * 4).astype(F32)
-    lof[1, 64:96] = 0.0                                             # all-zero block
+    lof[1, 64:96] = 0.0  # all-zero block
     xn = rng.standard_normal((4, 4, 2048)).astype(F32)
     wo, lfo, xo = t.buf(W.tobytes()), t.buf(lof), t.buf(xn)
     loo = t.buf(4 * 320)
@@ -243,14 +255,15 @@ def t_hc_up_mix_b4(t, rng):
     t.launch(name, Kernarg().ptr(co).ptr(qo).ptr(wo).ptr(lfo).ptr(xo), 64 * 1024, 1024, 1792)
 
     def chk(out):
-        lo = np.frombuffer(out[loo:loo + 4 * 320], Q81).reshape(4, 8)
+        lo = np.frombuffer(out[loo : loo + 4 * 320], Q81).reshape(4, 8)
         got = Job.view(out, co, F32, 4 * 2048).reshape(4, 2048)
         dot = np.einsum("rbj,tbj->trb", W["qs"].astype(np.int64), lo["qs"].astype(np.int64))
         g = (dot * W["d"].astype(np.float64)[None] * lo["d"].astype(np.float64)[:, None, :]).sum(2)
-        g = g.reshape(4, 4, 2048)                                   # [t, c, col]
+        g = g.reshape(4, 4, 2048)  # [t, c, col]
         ref = 0.25 * (sig(g).astype(np.float64) * xn).sum(1)
         fcheck(name, "B4 (64*1024 / 1024)", got, ref, 2e-5)
-        q8check(name, "B4", out[qo:qo + 4 * 2560], got.ravel(), own=True)
+        q8check(name, "B4", out[qo : qo + 4 * 2560], got.ravel(), own=True)
+
     t.check(chk)
 
 
@@ -258,8 +271,8 @@ def t_ple_gate(t, rng):
     name = "k_ple_gate"
     key = rng.standard_normal((4, 2048)).astype(F32)
     qry = (rng.standard_normal((4, 2048)) * 0.5).astype(F32)
-    qry[1] = -key[1] * 0.3                                          # negative s
-    key[3] = 0.0                                                    # s == 0
+    qry[1] = -key[1] * 0.3  # negative s
+    key[3] = 0.0  # s == 0
     val = rng.standard_normal(2048).astype(F32)
     ko, qo, vo = t.buf(key), t.buf(qry), t.buf(val)
     go = t.buf(4 * 2048 * 4)
@@ -272,6 +285,7 @@ def t_ple_gate(t, rng):
         m[s == 0] = 0.0
         ref = val[None].astype(np.float64) * sig(m)[:, None]
         fcheck(name, "4 streams (4*256)", got, ref, 2e-5)
+
     t.check(chk)
 
 
@@ -293,6 +307,7 @@ def t_ple_conv_add(t, rng):
         fcheck(name, "hidden (8192)", gh, hid + gat + silu(y), 2e-6)
         rh = np.concatenate([hist[1:], nrm[None]], 0)
         report(name, "hist shift (exact)", np.array_equal(gs, rh), "")
+
     t.check(chk)
 
 
@@ -306,6 +321,7 @@ def t_init_hc(t, rng):
         def chk(out, emb=emb, ro=ro, B=B, case=case):
             got = Job.view(out, ro, F32, B * 8192).reshape(B, 4, 2048)
             report(name, case + " (exact)", np.array_equal(got, np.repeat(emb[:, None], 4, 1)), "")
+
         t.check(chk)
 
 
@@ -319,16 +335,16 @@ def t_mtp_pack_eh(t, rng):
 
     def chk(out):
         got = np.frombuffer(out, np.uint8, 20480 + 256, oo)
-        ref = np.concatenate([np.concatenate([e, h[c * 2560:(c + 1) * 2560]]) for c in range(4)])
+        ref = np.concatenate([np.concatenate([e, h[c * 2560 : (c + 1) * 2560]]) for c in range(4)])
         ok = np.array_equal(got[:20480], ref) and np.all(got[20480:] == 0xA5)
         report(name, "768 / 256 (exact)", ok, "")
+
     t.check(chk)
 
 
 def t_copy_f32(t, rng):
     name = "k_copy_f32"
-    for case, n in [("N=8192 (2048)", 8192), ("N=9*8192 (18432)", 9 * 8192),
-                    ("N=6*8192 (12288)", 6 * 8192)]:
+    for case, n in [("N=8192 (2048)", 8192), ("N=9*8192 (18432)", 9 * 8192), ("N=6*8192 (12288)", 6 * 8192)]:
         src = rng.standard_normal(n).astype(F32)
         so = t.buf(src)
         do = t.buf(np.full(n + 64, SENT, np.uint32))
@@ -338,6 +354,7 @@ def t_copy_f32(t, rng):
             got = Job.view(out, do, np.uint32, n + 64)
             ok = np.array_equal(got[:n], src.view(np.uint32)) and np.all(got[n:] == SENT)
             report(name, case + " (exact)", ok, "")
+
         t.check(chk)
 
 
@@ -350,20 +367,22 @@ def t_zero_f32(t, rng):
     def chk(out):
         got = Job.view(out, do, np.uint32, 1024 + 64)
         report(name, "N=1000 tail (1024)", np.all(got[:n] == 0) and np.all(got[n:] == SENT), "")
+
     t.check(chk)
 
 
 def t_scale_silu(t, rng):
     name = "k_scale_silu"
     for case, B in [("B1 (256)", 1), ("B6 (6*256)", 6)]:
-        x = (rng.standard_normal((B, 512)) * 4).astype(F32)      # token stride 2048 B
-        x[0, 32:64] = 0.0                                          # all-zero block
+        x = (rng.standard_normal((B, 512)) * 4).astype(F32)  # token stride 2048 B
+        x[0, 32:64] = 0.0  # all-zero block
         xo, qo = t.buf(x), t.buf(B * 320)
         t.launch(name, Kernarg().ptr(qo).ptr(xo).u32(256), B * 256, 256, 0)
 
         def chk(out, x=x, qo=qo, B=B, case=case):
             v = (x[:, :256] * F32(0.25)).astype(F32)
-            q8check(name, case, out[qo:qo + B * 320], silu(v).ravel())
+            q8check(name, case, out[qo : qo + B * 320], silu(v).ravel())
+
         t.check(chk)
 
 
@@ -379,6 +398,7 @@ def t_add_shexp(t, rng):
         def chk(out, mo=mo, sh=sh, g=g, moo=moo, B=B, case=case):
             got = Job.view(out, moo, F32, B * 2048).reshape(B, 2048)
             fcheck(name, case, got, mo + sig(g[:, 0])[:, None] * sh.astype(np.float64), 2e-6)
+
         t.check(chk)
 
 
@@ -396,6 +416,7 @@ def t_swiglu(t, rng):
         got = Job.view(out, oo, F32, 1024)
         fcheck(name, "f32 N=1000 (1024)", got[:n], silu(g[:n]) * u[:n].astype(np.float64), 2e-6)
         report(name, "f32 tail untouched", np.all(got[n:].view(np.uint32) == SENT), "")
+
     t.check(chk_f)
     # q8 mode, in place (out_f32 = gate) as main.asm
     for case, n in [("q8 N=8*512 (4096)", 4096), ("q8 N=6*512 (3072)", 3072)]:
@@ -405,8 +426,9 @@ def t_swiglu(t, rng):
         t.launch(name, Kernarg().ptr(go).ptr(go).ptr(uo).u32(n).u32(0).ptr(qo), n, 256, 0)
 
         def chk(out, g=g, u=u, go=go, qo=qo, n=n, case=case):
-            q8check(name, case, out[qo:qo + n // 32 * 40], (silu(g) * u).astype(F32))
+            q8check(name, case, out[qo : qo + n // 32 * 40], (silu(g) * u).astype(F32))
             report(name, case + " gate untouched", np.array_equal(Job.view(out, go, F32, n), g), "")
+
         t.check(chk)
 
 
@@ -416,9 +438,9 @@ def tree_argmax(vals):
     idx = np.arange(256)
     s = 128
     while s >= 1:
-        m = v[s:2 * s] > v[:s]
-        v[:s] = np.where(m, v[s:2 * s], v[:s])
-        idx[:s] = np.where(m, idx[s:2 * s], idx[:s])
+        m = v[s : 2 * s] > v[:s]
+        v[:s] = np.where(m, v[s : 2 * s], v[:s])
+        idx[:s] = np.where(m, idx[s : 2 * s], idx[:s])
         s //= 2
     return int(idx[0]), v[0]
 
@@ -441,11 +463,11 @@ def router_ref(logits):
 def router_logits(rng, kind):
     if kind == "random":
         return (rng.standard_normal(256) * 2).astype(F32)
-    if kind == "int ties":                       # many exact ties
+    if kind == "int ties":  # many exact ties
         return rng.integers(0, 4, 256).astype(F32)
     if kind == "all equal":
         return np.full(256, 0.75, F32)
-    if kind == "tree ties":                      # ties where lowest index != tree winner
+    if kind == "tree ties":  # ties where lowest index != tree winner
         l = (rng.standard_normal(256) - 6).astype(F32)
         for i in (200, 72, 136, 8, 64, 128, 192, 255, 1, 129):
             l[i] = 3.0
@@ -474,15 +496,16 @@ def dedup_expect(u, m, s, nout):
     a = np.full(nout, 0xFFFFFFFF, np.uint32)
     b = np.zeros(nout, np.uint32)
     c = np.zeros(nout, np.uint32)
-    a[:len(u)], b[:len(m)], c[:len(s)] = u, m, s
+    a[: len(u)], b[: len(m)], c[: len(s)] = u, m, s
     return a, b, c
 
 
 def t_moe_router(t, rng):
     name = "k_moe_router"
-    for case, kinds in [("B1 random (256)", ["random"]),
-                        ("B6 ties (6*256)", ["random", "int ties", "all equal", "tree ties",
-                                             "random", "int ties"])]:
+    for case, kinds in [
+        ("B1 random (256)", ["random"]),
+        ("B6 ties (6*256)", ["random", "int ties", "all equal", "tree ties", "random", "int ties"]),
+    ]:
         B = len(kinds)
         lg = np.stack([router_logits(rng, k) for k in kinds])
         lo = t.buf(lg)
@@ -493,17 +516,18 @@ def t_moe_router(t, rng):
         def chk(out, lg=lg, io=io, wo=wo, B=B, case=case, kinds=kinds):
             gi = Job.view(out, io, np.uint32, B * 8 + 8)
             gw = Job.view(out, wo, F32, B * 8 + 8)
-            ok = np.all(gi[B * 8:] == SENT)
+            ok = np.all(gi[B * 8 :] == SENT)
             amax = rmax = 0.0
             for b in range(B):
                 ri, rw = router_ref(lg[b])
-                if not np.array_equal(gi[b * 8:(b + 1) * 8], ri):
+                if not np.array_equal(gi[b * 8 : (b + 1) * 8], ri):
                     ok = False
-                    print(f"   tok {b} ({kinds[b]}): got {gi[b*8:(b+1)*8]} ref {ri}")
-                a, r = errs(gw[b * 8:(b + 1) * 8], rw)
+                    print(f"   tok {b} ({kinds[b]}): got {gi[b * 8 : (b + 1) * 8]} ref {ri}")
+                a, r = errs(gw[b * 8 : (b + 1) * 8], rw)
                 amax, rmax = max(amax, a), max(rmax, r)
             ok = ok and rmax <= 1e-5
             report(name, case, ok, f"ids exact={ok}; w max_abs={amax:.2e} max_rel={rmax:.2e}")
+
         t.check(chk)
 
 
@@ -521,7 +545,7 @@ def t_dedup(t, rng, name, cases, nout, shift, grid, block, lds, with_n):
     for case, n, kind in cases:
         ids = np.zeros(64, np.uint32)
         ids[:n] = dedup_ids(rng, n, kind)
-        ids[n:] = rng.integers(0, 256, 64 - n)             # garbage beyond n_pairs
+        ids[n:] = rng.integers(0, 256, 64 - n)  # garbage beyond n_pairs
         io = t.buf(ids)
         ou = [t.buf(np.full(64, SENT, np.uint32)) for _ in range(3)]
         ka = Kernarg().ptr(io).ptr(ou[0]).ptr(ou[1]).ptr(ou[2])
@@ -536,31 +560,57 @@ def t_dedup(t, rng, name, cases, nout, shift, grid, block, lds, with_n):
                 g = Job.view(out, o, np.uint32, 64)
                 ok &= np.array_equal(g[:nout], e) and np.all(g[nout:] == SENT)
             report(name, case, ok, f"uniq={len(dedup_ref(ids, n, shift)[0])}")
+
         t.check(chk)
 
 
 def t_moe_dedup_b4(t, rng):
-    t_dedup(t, rng, "k_moe_dedup_b4",
-            [("32 dups (32/32)", 32, "dups"), ("32 distinct", 32, "distinct"),
-             ("32 all same", 32, "all same")], 32, 8, 32, 32, 1024, False)
+    t_dedup(
+        t,
+        rng,
+        "k_moe_dedup_b4",
+        [("32 dups (32/32)", 32, "dups"), ("32 distinct", 32, "distinct"), ("32 all same", 32, "all same")],
+        32,
+        8,
+        32,
+        32,
+        1024,
+        False,
+    )
 
 
 def t_moe_dedup_b6(t, rng):
-    t_dedup(t, rng, "k_moe_dedup_b6",
-            [("n=32 dups (64/64)", 32, "dups"), ("n=40 dups", 40, "dups"),
-             ("n=48 dups", 48, "dups"), ("n=48 distinct", 48, "distinct"),
-             ("n=48 all same", 48, "all same")], 48, 4, 64, 64, 1024, True)
+    t_dedup(
+        t,
+        rng,
+        "k_moe_dedup_b6",
+        [
+            ("n=32 dups (64/64)", 32, "dups"),
+            ("n=40 dups", 40, "dups"),
+            ("n=48 dups", 48, "dups"),
+            ("n=48 distinct", 48, "distinct"),
+            ("n=48 all same", 48, "all same"),
+        ],
+        48,
+        4,
+        64,
+        64,
+        1024,
+        True,
+    )
 
 
 def t_router_select_dedup_b4(t, rng):
     """Fused router + dedup (gfx950): B tokens, B6 dedup layout (4-bit nibbles, 48 entries)."""
     name = "k_router_select_dedup_b4"
     base = router_logits(rng, "random")
-    for case, extra in [("B4 ties + shexp gate (256/256/1280)", []),
-                        ("B6 ties, no shexp gate (384/384/1280)", ["all equal", "random"])]:
+    for case, extra in [
+        ("B4 ties + shexp gate (256/256/1280)", []),
+        ("B6 ties, no shexp gate (384/384/1280)", ["all equal", "random"]),
+    ]:
         lg = [base, base + F32(0.0), router_logits(rng, "int ties"), router_logits(rng, "tree ties")]
         lg = np.stack(lg + [router_logits(rng, k) for k in extra]).astype(F32)
-        lg[1, :5] = -9.0                               # token 1 overlaps token 0 partly
+        lg[1, :5] = -9.0  # token 1 overlaps token 0 partly
         B = len(lg)
         lo = t.buf(lg)
         io = t.buf(np.full(B * 8 + 8, SENT, np.uint32))
@@ -580,10 +630,10 @@ def t_router_select_dedup_b4(t, rng):
             ys = Job.view(out, yso, np.uint32, B * 4 + 4)
             if sg:
                 ref = xsg.astype(np.float64) @ wsg.astype(np.float64)
-                gy = ys.view(F32)[0:B * 4:4]
+                gy = ys.view(F32)[0 : B * 4 : 4]
                 ab = np.abs(xsg.astype(np.float64)) @ np.abs(wsg.astype(np.float64))
                 ys = ys.copy()
-                ys[0:B * 4:4] = SENT
+                ys[0 : B * 4 : 4] = SENT
                 oks = bool(np.all(np.abs(gy - ref) <= 1e-5 * ab)) and np.all(ys == SENT)
                 msg = f"; shexp gate max_abs={np.abs(gy - ref).max():.2e}"
             else:
@@ -595,7 +645,7 @@ def t_router_select_dedup_b4(t, rng):
             rid = np.zeros(n, np.uint32)
             rw = np.zeros(n)
             for b in range(B):
-                rid[b * 8:(b + 1) * 8], rw[b * 8:(b + 1) * 8] = router_ref(lg[b])
+                rid[b * 8 : (b + 1) * 8], rw[b * 8 : (b + 1) * 8] = router_ref(lg[b])
             ok = np.array_equal(gi[:n], rid) and np.all(gi[n:] == SENT)
             if not ok:
                 print("   ids got", gi[:n], "\n   ids ref", rid)
@@ -605,20 +655,36 @@ def t_router_select_dedup_b4(t, rng):
             for o, e in zip(ou, exp):
                 g = Job.view(out, o, np.uint32, 64)
                 okd &= np.array_equal(g[:48], e) and np.all(g[48:] == SENT)
-            report(name, case, ok and okd and r <= 1e-5 and oks,
-                   f"ids exact={ok} dedup exact={okd} (uniq={len(dedup_ref(rid, n, 4)[0])}); "
-                   f"w max_abs={a:.2e} max_rel={r:.2e}" + msg)
+            report(
+                name,
+                case,
+                ok and okd and r <= 1e-5 and oks,
+                f"ids exact={ok} dedup exact={okd} (uniq={len(dedup_ref(rid, n, 4)[0])}); "
+                f"w max_abs={a:.2e} max_rel={r:.2e}" + msg,
+            )
+
         t.check(chk)
 
 
 TESTS = {
-    "k_hc_norm": t_hc_norm, "k_hc_pre_mix": t_hc_pre_mix, "k_hc_combine": t_hc_combine,
-    "k_hc_comb_norm": t_hc_comb_norm, "k_hc_up_mix_b4": t_hc_up_mix_b4,
-    "k_ple_gate": t_ple_gate, "k_ple_conv_add": t_ple_conv_add, "k_init_hc": t_init_hc,
-    "k_mtp_pack_eh": t_mtp_pack_eh, "k_copy_f32": t_copy_f32, "k_zero_f32": t_zero_f32,
-    "k_scale_silu": t_scale_silu, "k_add_shexp": t_add_shexp, "k_swiglu": t_swiglu,
-    "k_moe_router": t_moe_router, "k_moe_dedup_b4": t_moe_dedup_b4,
-    "k_moe_dedup_b6": t_moe_dedup_b6, "k_router_select_dedup_b4": t_router_select_dedup_b4,
+    "k_hc_norm": t_hc_norm,
+    "k_hc_pre_mix": t_hc_pre_mix,
+    "k_hc_combine": t_hc_combine,
+    "k_hc_comb_norm": t_hc_comb_norm,
+    "k_hc_up_mix_b4": t_hc_up_mix_b4,
+    "k_ple_gate": t_ple_gate,
+    "k_ple_conv_add": t_ple_conv_add,
+    "k_init_hc": t_init_hc,
+    "k_mtp_pack_eh": t_mtp_pack_eh,
+    "k_copy_f32": t_copy_f32,
+    "k_zero_f32": t_zero_f32,
+    "k_scale_silu": t_scale_silu,
+    "k_add_shexp": t_add_shexp,
+    "k_swiglu": t_swiglu,
+    "k_moe_router": t_moe_router,
+    "k_moe_dedup_b4": t_moe_dedup_b4,
+    "k_moe_dedup_b6": t_moe_dedup_b6,
+    "k_router_select_dedup_b4": t_router_select_dedup_b4,
 }
 
 

@@ -14,6 +14,7 @@ The kernel uses v_rcp_f32 for 1/s (1 ulp), so a rare q differs by one e4m3
 step: pass rule max abs err / max |ref| < 2e-4 (typical values ~1e-7). GU writes h as bf16
 (RNE): its error may also have half a bf16 step (2^-8 |ref|).
 """
+
 import sys
 from pathlib import Path
 
@@ -23,13 +24,13 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg  # noqa: E402
-from moe_test import dedup  # noqa: E402
+from ktest import Job, Kernarg
+from moe_test import dedup
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 JOB = HERE.parents[2] / "engines" / "qwen4" / "jobs" / "moe_fp8"
 EMBD, FF, NUSED = 2048, 512, 8
-NE_GU, NE_DN = 33, 32           # experts in the test tensors (up(e) = gate(e + 1))
+NE_GU, NE_DN = 33, 32  # experts in the test tensors (up(e) = gate(e + 1))
 GU_LDS, DN_LDS = 12544, 25216
 F8 = ml_dtypes.float8_e4m3fn
 
@@ -71,7 +72,7 @@ def silu(g):
 
 def acts(n, K, rng):
     x = rng.normal(0, 1, (n, K)).astype(np.float32)
-    x[:, rng.integers(0, K, 8)] *= 20.0          # outliers: per-group scales differ
+    x[:, rng.integers(0, K, 8)] *= 20.0  # outliers: per-group scales differ
     return x
 
 
@@ -106,8 +107,20 @@ def build():
         q, s = quant(x)
         xo = j.buf(np.concatenate([x, np.zeros((6 - nt, EMBD), np.float32)]))
         out = j.buf(6 * NUSED * FF * 4)
-        ka = (Kernarg().ptr(out).ptr(wgo).ptr(wgo + FF * EMBD).ptr(xo).ptr(j.buf(a)).ptr(j.buf(m))
-              .ptr(j.buf(sl)).u32(nt).u32(rs).ptr(sgo).ptr(sgo + 256))
+        ka = (
+            Kernarg()
+            .ptr(out)
+            .ptr(wgo)
+            .ptr(wgo + FF * EMBD)
+            .ptr(xo)
+            .ptr(j.buf(a))
+            .ptr(j.buf(m))
+            .ptr(j.buf(sl))
+            .u32(nt)
+            .u32(rs)
+            .ptr(sgo)
+            .ptr(sgo + 256)
+        )
         ref = np.full((nt, NUSED, FF), np.nan)
         for t in range(nt):
             for sl_ in range(NUSED):
@@ -126,12 +139,23 @@ def build():
         h = acts(nt * NUSED, FF, rng).reshape(nt, NUSED, FF)
         tw = rng.uniform(0.02, 0.3, (nt, NUSED)).astype(np.float32)
         q, s = quant(h)
-        hb = (bf16_rne(h).view(np.uint32) >> 16).astype(np.uint16)       # GU writes h as bf16
+        hb = (bf16_rne(h).view(np.uint32) >> 16).astype(np.uint16)  # GU writes h as bf16
         ho = j.buf(np.concatenate([hb.reshape(-1), np.zeros((6 - nt) * NUSED * FF, np.uint16)]))
         two = j.buf(np.concatenate([tw.reshape(-1), np.zeros((6 - nt) * NUSED, np.float32)]))
         out = j.buf(6 * EMBD * 4)
-        ka = (Kernarg().ptr(out).ptr(wdo).ptr(ho).ptr(two).ptr(j.buf(a)).ptr(j.buf(m))
-              .ptr(j.buf(sl)).u32(nt).u32(nws).ptr(sdo))
+        ka = (
+            Kernarg()
+            .ptr(out)
+            .ptr(wdo)
+            .ptr(ho)
+            .ptr(two)
+            .ptr(j.buf(a))
+            .ptr(j.buf(m))
+            .ptr(j.buf(sl))
+            .u32(nt)
+            .u32(nws)
+            .ptr(sdo)
+        )
         ref = np.zeros((nt, EMBD))
         for t in range(nt):
             for sl_ in range(NUSED):
@@ -142,9 +166,13 @@ def build():
         cases.append((f"dn nt{nt} nws{nws} U{nu}", out, ref.reshape(-1), nt * EMBD))
 
     j.write(JOB / "job.bin")
-    np.savez(JOB / "meta.npz", names=np.array([c[0] for c in cases]),
-             offs=np.array([c[1] for c in cases]), ns=np.array([c[3] for c in cases]),
-             **{f"ref{i}": c[2] for i, c in enumerate(cases)})
+    np.savez(
+        JOB / "meta.npz",
+        names=np.array([c[0] for c in cases]),
+        offs=np.array([c[1] for c in cases]),
+        ns=np.array([c[3] for c in cases]),
+        **{f"ref{i}": c[2] for i, c in enumerate(cases)},
+    )
     print(f"wrote {JOB}/job.bin: {len(j.launches)} launches, {len(j.img) / 2**20:.1f} MiB")
 
 
@@ -154,20 +182,26 @@ def check():
     ok = True
     for i, name in enumerate(meta["names"]):
         ref = meta[f"ref{i}"]
-        bf = str(name).startswith("gu")       # gu: h as bf16 (RNE): + half a bf16 step (2^-8 rel) allowed
+        bf = str(name).startswith("gu")  # gu: h as bf16 (RNE): + half a bf16 step (2^-8 rel) allowed
         if bf:
-            got = (Job.view(out, int(meta["offs"][i]), np.uint16, int(meta["ns"][i])).astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            got = (
+                (Job.view(out, int(meta["offs"][i]), np.uint16, int(meta["ns"][i])).astype(np.uint32) << 16)
+                .view(np.float32)
+                .astype(np.float64)
+            )
         else:
             got = Job.view(out, int(meta["offs"][i]), np.float32, int(meta["ns"][i])).astype(np.float64)
         err = np.abs(got - ref)
         mx = np.abs(ref).max()
         big = np.abs(ref) > 1e-3 * mx
         rel = (err[big] / np.abs(ref[big])).max()
-        r = np.maximum(err - (2.0 ** -8) * np.abs(ref) * bf, 0).max() / mx
+        r = np.maximum(err - (2.0**-8) * np.abs(ref) * bf, 0).max() / mx
         good = np.isfinite(got).all() and r < 2e-4
         ok &= good
-        print(f"{str(name):24s} max|ref| {mx:10.4g}  maxabs/max|ref| {r:.2e}  maxrel {rel:.2e}  "
-              f"n>1e-5 {(err > 1e-5 * mx).sum():5d}  {'PASS' if good else 'FAIL'}")
+        print(
+            f"{name!s:24s} max|ref| {mx:10.4g}  maxabs/max|ref| {r:.2e}  maxrel {rel:.2e}  "
+            f"n>1e-5 {(err > 1e-5 * mx).sum():5d}  {'PASS' if good else 'FAIL'}"
+        )
     print("ALL PASS" if ok else "SOME FAIL")
 
 

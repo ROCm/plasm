@@ -13,6 +13,7 @@ For ';~' lines it builds the same kernel descriptor with an LLVM
 Needs nasm and llvm-mc (AMD LLVM) on PATH, or LLVM_BIN=<dir>.
 Exit status 0 = all tests pass.
 """
+
 import argparse
 import os
 import re
@@ -34,16 +35,19 @@ def nasm_bytes(inc: Path, body: str, tmp: Path) -> bytes:
     src = tmp / "t.asm"
     out = tmp / "t.bin"
     src.write_text(f'bits 64\n%include "{inc}"\n{body}\nt_next:\n')
-    subprocess.run([tool("nasm"), "-f", "bin", str(src), "-o", str(out)],
-                   check=True, capture_output=True, text=True)
+    subprocess.run([tool("nasm"), "-f", "bin", str(src), "-o", str(out)], check=True, capture_output=True, text=True)
     return out.read_bytes()
 
 
 def llvm_encodings(lines, tmp: Path):
     src = tmp / "l.s"
     src.write_text(".text\n" + "\n".join(lines) + "\n")
-    r = subprocess.run([tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950",
-                        "-show-encoding", str(src)], capture_output=True, text=True)
+    r = subprocess.run(
+        [tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-show-encoding", str(src)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if r.returncode != 0:
         sys.exit("llvm-mc failed:\n" + r.stderr)
     encs = []
@@ -57,16 +61,18 @@ def llvm_encodings(lines, tmp: Path):
 
 
 def elf_section(data: bytes, want: str) -> bytes:
-    shoff, = struct.unpack_from("<Q", data, 0x28)
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
     shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+
     def sh(i):
         return struct.unpack_from("<IIQQQQIIQQ", data, shoff + i * shentsize)
+
     stro = sh(shstrndx)[4]
     for i in range(shnum):
         s = sh(i)
-        name = data[stro + s[0]:data.index(b"\0", stro + s[0])].decode()
+        name = data[stro + s[0] : data.index(b"\0", stro + s[0])].decode()
         if name == want:
-            return data[s[4]:s[4] + s[5]]
+            return data[s[4] : s[4] + s[5]]
     raise KeyError(want)
 
 
@@ -98,9 +104,12 @@ k:
 .end_amdhsa_kernel
 """)
     obj = tmp / "d.o"
-    r = subprocess.run([tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950",
-                        "-filetype=obj", str(src), "-o", str(obj)],
-                       capture_output=True, text=True)
+    r = subprocess.run(
+        [tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-filetype=obj", str(src), "-o", str(obj)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
     if r.returncode != 0:
         sys.exit("llvm-mc (descriptor) failed:\n" + r.stderr)
     return elf_section(obj.read_bytes(), ".rodata")[:64]
@@ -146,15 +155,20 @@ def main():
             # +0x10 kernel_code_entry_byte_offset is a relocation in the LLVM
             # object (0 there); NASM writes the real offset. Check it apart.
             entry = int.from_bytes(got[16:24], "little")
-            ok = (len(got) == 64 and got[:16] + got[24:] == want[:16] + want[24:]
-                  and entry == int(mac.split()[1].rstrip(","), 0))
+            ok = (
+                len(got) == 64
+                and got[:16] + got[24:] == want[:16] + want[24:]
+                and entry == int(mac.split()[1].rstrip(","), 0)
+            )
             fails += not ok
             if a.verbose or not ok:
                 print(f"{'ok  ' if ok else 'FAIL'} {n:4d} {mac}")
                 if not ok:
                     for off in range(0, 64, 16):
-                        print(f"       +{off:02x} nasm {got[off:off+16].hex(' ')}\n"
-                              f"           llvm {want[off:off+16].hex(' ')}")
+                        print(
+                            f"       +{off:02x} nasm {got[off : off + 16].hex(' ')}\n"
+                            f"           llvm {want[off : off + 16].hex(' ')}"
+                        )
     total = len(ins) + len(descs)
     print(f"cdna4_verify: {total - fails}/{total} pass")
     return 1 if fails else 0

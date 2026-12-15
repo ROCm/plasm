@@ -11,6 +11,7 @@ rows), then with the current build. Rows: kernel offset + grid, in this order:
   hc_norm 16 groups q8 (4096), 4 groups no-q8 (1024), 4 groups q8 (1024),
   1 group q8 (256).
 """
+
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 EPS_BITS = 0x358637BD
@@ -33,14 +34,16 @@ def main():
     B = 4
     sets = []
     for _ in range(NSET):
-        s = dict(
-            res=j.buf(rng.standard_normal(B * 8192).astype(np.float32)),
-            bo=j.buf(rng.standard_normal(B * 2048).astype(np.float32)),
-            inj=j.buf(rng.standard_normal(B * 512).astype(np.float32)),
-            so=j.buf(rng.standard_normal(B * 2048).astype(np.float32)),
-            sg=j.buf(rng.standard_normal(B * 4).astype(np.float32)),
-            nw=j.buf(rng.uniform(0.5, 1.5, 8192).astype(np.float32)),
-            xo=j.buf(B * 8192 * 4), qo=j.buf(B * 4 * 2560))
+        s = {
+            "res": j.buf(rng.standard_normal(B * 8192).astype(np.float32)),
+            "bo": j.buf(rng.standard_normal(B * 2048).astype(np.float32)),
+            "inj": j.buf(rng.standard_normal(B * 512).astype(np.float32)),
+            "so": j.buf(rng.standard_normal(B * 2048).astype(np.float32)),
+            "sg": j.buf(rng.standard_normal(B * 4).astype(np.float32)),
+            "nw": j.buf(rng.uniform(0.5, 1.5, 8192).astype(np.float32)),
+            "xo": j.buf(B * 8192 * 4),
+            "qo": j.buf(B * 4 * 2560),
+        }
         sets.append(s)
     dirs = ([old] if old else []) + [KDIR]
     for d in dirs:

@@ -11,9 +11,9 @@ weights come from HBM, not MALL. The marked region runs RUNS x 8 layers.
     python3 mksynth.py build jobs/ms_disp disp 256
     KTEST_VRAM=1 ../ktest/ktest_remote.sh jobs/ms_disp    # prints KTEST WALL_NS
 """
+
 import math
 import os
-import struct
 import sys
 from pathlib import Path
 
@@ -21,7 +21,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 # hc_dn, up_mix, qkvz+ba, gdn (2 MB read + 8 MB write), norm_gate, out_proj,
 # hc_dn, up_mix, shexp_gu+router, rtr_dedup, shexp_dn, moe_gu, moe_dn
@@ -42,12 +42,14 @@ def build(d, cfg, nwg):
         for c in chunks:
             tab += [off, c]
             off += c * 4096 * nwg
-    table = j.buf(np.array([v for i in range(0, len(tab), 2)
-                            for v in (tab[i] & 0xFFFFFFFF, tab[i] >> 32, tab[i + 1], 0)],
-                           np.uint32))
+    table = j.buf(
+        np.array(
+            [v for i in range(0, len(tab), 2) for v in (tab[i] & 0xFFFFFFFF, tab[i] >> 32, tab[i + 1], 0)], np.uint32
+        )
+    )
     act = j.buf(65536)
     nph = len(chunks) * LAYERS
-    for run in range(1 + RUNS):                       # run 0 = warm-up
+    for run in range(1 + RUNS):  # run 0 = warm-up
         mark = run == 1
         if cfg == "disp":
             for p in range(nph):
@@ -61,8 +63,10 @@ def build(d, cfg, nwg):
             ka = Kernarg().ptr(pool).ptr(act).ptr(ctr).ptr(table).u32(0).u32(nph).u32(mode).u32(nwg)
             j.launch(k, ka, grid_x=nwg * 256, block_x=256, queued=True, mark=mark)
     j.write(f"{d}/job.bin")
-    print(f"{cfg} nwg {nwg}: {nph} phases/run, {layer_bytes / 1e6:.1f} MB/layer, "
-          f"ideal {layer_bytes / 6.5e12 * 1e6:.1f} us/layer at 6.5 TB/s")
+    print(
+        f"{cfg} nwg {nwg}: {nph} phases/run, {layer_bytes / 1e6:.1f} MB/layer, "
+        f"ideal {layer_bytes / 6.5e12 * 1e6:.1f} us/layer at 6.5 TB/s"
+    )
 
 
 if __name__ == "__main__":

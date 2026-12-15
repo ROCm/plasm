@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """ktest_mtp3_part1.py - Verify & cold-VRAM benchmark k_sample_mtp3_v2 and k_ple_l1_fused_b4 on GPU 75."""
+
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -25,13 +27,42 @@ def to_bf16_u16(x: np.ndarray) -> np.ndarray:
 # ============================================================================
 # 1. k_sample_mtp3_v2 vs k_sample (100% BIT-EXACT + timing)
 # ============================================================================
-def launch_smp(j, k_off, bx, lds, out_off, lg_off, cm_off, st_off, hi_off,
-               K, top_p, scale, n_draft, seed, pos0, req, queued=False, mark=False):
+def launch_smp(
+    j,
+    k_off,
+    bx,
+    lds,
+    out_off,
+    lg_off,
+    cm_off,
+    st_off,
+    hi_off,
+    K,
+    top_p,
+    scale,
+    n_draft,
+    seed,
+    pos0,
+    req,
+    queued=False,
+    mark=False,
+):
     ka = (
         Kernarg()
-        .ptr(out_off).ptr(lg_off).ptr(cm_off).ptr(st_off).ptr(hi_off)
-        .u32(M_VOCAB).u32(NC_VOCAB).u32(K).f32(top_p).f32(scale).u32(n_draft)
-        .u64(seed).u32(pos0).u32(req)
+        .ptr(out_off)
+        .ptr(lg_off)
+        .ptr(cm_off)
+        .ptr(st_off)
+        .ptr(hi_off)
+        .u32(M_VOCAB)
+        .u32(NC_VOCAB)
+        .u32(K)
+        .f32(top_p)
+        .f32(scale)
+        .u32(n_draft)
+        .u64(seed)
+        .u32(pos0)
+        .u32(req)
     )
     rows = n_draft + 1 if n_draft > 0 else 1
     j.launch(k_off, ka, grid_x=rows * bx, block_x=bx, lds=lds, queued=queued, mark=mark)
@@ -64,20 +95,20 @@ def build_smp_acc():
         hist = np.zeros(P + 16, dtype=np.uint32)
         # Mix matching top-0, top-k, and rejected drafts
         if i % 4 == 0:
-            hist[P + 1:P + 4] = top_ids[:3]
+            hist[P + 1 : P + 4] = top_ids[:3]
         elif i % 4 == 1:
-            hist[P + 1:P + 4] = [top_ids[0], 99999, top_ids[2]]
+            hist[P + 1 : P + 4] = [top_ids[0], 99999, top_ids[2]]
         elif i % 4 == 2:
-            hist[P + 1:P + 4] = top_ids[5:8]
+            hist[P + 1 : P + 4] = top_ids[5:8]
         else:
-            hist[P + 1:P + 4] = [123456, 234567, 10]
+            hist[P + 1 : P + 4] = [123456, 234567, 10]
         b_hi = j.buf(hist)
         o_ref = j.buf(np.full(4, 0xDEADBEEF, dtype=np.uint32))
         o_v2 = j.buf(np.full(4, 0xDEADBEEF, dtype=np.uint32))
         scale = float(F32(LOG2E / Ts[i]))
         seed = 0x550000 + i * 97
-        launch_smp(j, k_ref, 64,  34816, o_ref, b_lg, b_cm, b_st, b_hi, Ks[i], Ps[i], scale, 3, seed, 0, i)
-        launch_smp(j, k_v2,  256, 33792, o_v2,  b_lg, b_cm, b_st, b_hi, Ks[i], Ps[i], scale, 3, seed, 0, i)
+        launch_smp(j, k_ref, 64, 34816, o_ref, b_lg, b_cm, b_st, b_hi, Ks[i], Ps[i], scale, 3, seed, 0, i)
+        launch_smp(j, k_v2, 256, 33792, o_v2, b_lg, b_cm, b_st, b_hi, Ks[i], Ps[i], scale, 3, seed, 0, i)
         cases.append((f"mtp3_{i:02d}_K{Ks[i]}_p{Ps[i]}", 4, o_ref, o_v2))
 
     # B. n_draft = 0 (prefill first token) x 6 cases (K=1, 20, 32)
@@ -86,26 +117,34 @@ def build_smp_acc():
     lg0[tids] = np.array([10.0, 9.8, 9.6, 9.2, 8.9], dtype=F32)
     cm0 = np.full(1984, -30.0, dtype=F32)
     cm0[:NC_VOCAB] = lg0.reshape(NC_VOCAB, 128).max(axis=1)
-    b_lg0 = j.buf(lg0); b_cm0 = j.buf(cm0)
+    b_lg0 = j.buf(lg0)
+    b_cm0 = j.buf(cm0)
     b_st0 = j.buf(np.zeros(8, dtype=np.uint32))
     b_hi0 = j.buf(np.zeros(16, dtype=np.uint32))
-    for i, (K, p, T) in enumerate([(1, 1.0, 1.0), (20, 0.95, 1.0), (32, 0.9, 0.7), (20, 0.5, 1.5), (1, 0.1, 0.5), (32, 1.0, 1.0)]):
+    for i, (K, p, T) in enumerate(
+        [(1, 1.0, 1.0), (20, 0.95, 1.0), (32, 0.9, 0.7), (20, 0.5, 1.5), (1, 0.1, 0.5), (32, 1.0, 1.0)]
+    ):
         o_ref = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
         o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
-        launch_smp(j, k_ref, 64,  34816, o_ref, b_lg0, b_cm0, b_st0, b_hi0, K, p, float(F32(LOG2E / T)), 0, 1000 + i, 42 + i, i)
-        launch_smp(j, k_v2,  256, 33792, o_v2,  b_lg0, b_cm0, b_st0, b_hi0, K, p, float(F32(LOG2E / T)), 0, 1000 + i, 42 + i, i)
+        launch_smp(
+            j, k_ref, 64, 34816, o_ref, b_lg0, b_cm0, b_st0, b_hi0, K, p, float(F32(LOG2E / T)), 0, 1000 + i, 42 + i, i
+        )
+        launch_smp(
+            j, k_v2, 256, 33792, o_v2, b_lg0, b_cm0, b_st0, b_hi0, K, p, float(F32(LOG2E / T)), 0, 1000 + i, 42 + i, i
+        )
         cases.append((f"ndraft0_{i}_K{K}", 1, o_ref, o_v2))
 
     # C. All-equal ties (triggers .th1_multi AND .th2_multi AND PACK_4W_CONTIG!)
     b_lgt = j.buf(np.full(4 * M_VOCAB, -1.5, dtype=F32))
     b_cmt = j.buf(np.full(4 * NC_VOCAB + 2048, -1.5, dtype=F32))
-    h_t = np.zeros(16, dtype=np.uint32); h_t[1:4] = [0, 15, 31]
+    h_t = np.zeros(16, dtype=np.uint32)
+    h_t[1:4] = [0, 15, 31]
     b_ht = j.buf(h_t)
     for K in (1, 20, 32):
         o_ref = j.buf(np.full(4, 0xDEADBEEF, dtype=np.uint32))
         o_v2 = j.buf(np.full(4, 0xDEADBEEF, dtype=np.uint32))
-        launch_smp(j, k_ref, 64,  34816, o_ref, b_lgt, b_cmt, b_st0, b_ht, K, 1.0, LOG2E, 3, 8888 + K, 0, 0)
-        launch_smp(j, k_v2,  256, 33792, o_v2,  b_lgt, b_cmt, b_st0, b_ht, K, 1.0, LOG2E, 3, 8888 + K, 0, 0)
+        launch_smp(j, k_ref, 64, 34816, o_ref, b_lgt, b_cmt, b_st0, b_ht, K, 1.0, LOG2E, 3, 8888 + K, 0, 0)
+        launch_smp(j, k_v2, 256, 33792, o_v2, b_lgt, b_cmt, b_st0, b_ht, K, 1.0, LOG2E, 3, 8888 + K, 0, 0)
         cases.append((f"all_equal_ties_K{K}", 4, o_ref, o_v2))
 
     # D. 32 distinct chunks (8 chunks/wave!) + partial ties at theta1 and theta2
@@ -115,31 +154,33 @@ def build_smp_acc():
         lg32[tid] = F32(6.0 - 0.05 * (idx // 2))  # intentional adjacent pairs tied!
     cm32 = np.full(1984, -30.0, dtype=F32)
     cm32[:NC_VOCAB] = lg32.reshape(NC_VOCAB, 128).max(axis=1)
-    b_lg32 = j.buf(lg32); b_cm32 = j.buf(cm32)
+    b_lg32 = j.buf(lg32)
+    b_cm32 = j.buf(cm32)
     for s in range(4):
         o_ref = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
         o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
-        launch_smp(j, k_ref, 64,  34816, o_ref, b_lg32, b_cm32, b_st0, b_hi0, 32, 0.95, LOG2E, 0, 9000 + s, 5, 0)
-        launch_smp(j, k_v2,  256, 33792, o_v2,  b_lg32, b_cm32, b_st0, b_hi0, 32, 0.95, LOG2E, 0, 9000 + s, 5, 0)
+        launch_smp(j, k_ref, 64, 34816, o_ref, b_lg32, b_cm32, b_st0, b_hi0, 32, 0.95, LOG2E, 0, 9000 + s, 5, 0)
+        launch_smp(j, k_v2, 256, 33792, o_v2, b_lg32, b_cm32, b_st0, b_hi0, 32, 0.95, LOG2E, 0, 9000 + s, 5, 0)
         cases.append((f"chunks32_ties_{s}", 1, o_ref, o_v2))
 
     # E. > 64 candidates inside <= 32 chunks (triggers .th2_multi ONLY while Step A fast path ran!)
     lg_c = np.full(M_VOCAB, -30.0, dtype=F32)
-    lg_c[256:256 + 100] = F32(4.0)  # 100 equal candidates in 1 chunk!
+    lg_c[256 : 256 + 100] = F32(4.0)  # 100 equal candidates in 1 chunk!
     lg_c[256 + 77] = F32(5.0)
     cm_c = np.full(1984, -30.0, dtype=F32)
     cm_c[:NC_VOCAB] = lg_c.reshape(NC_VOCAB, 128).max(axis=1)
-    b_lgc = j.buf(lg_c); b_cmc = j.buf(cm_c)
+    b_lgc = j.buf(lg_c)
+    b_cmc = j.buf(cm_c)
     o_ref = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
     o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
-    launch_smp(j, k_ref, 64,  34816, o_ref, b_lgc, b_cmc, b_st0, b_hi0, 20, 0.95, LOG2E, 0, 4242, 3, 0)
-    launch_smp(j, k_v2,  256, 33792, o_v2,  b_lgc, b_cmc, b_st0, b_hi0, 20, 0.95, LOG2E, 0, 4242, 3, 0)
+    launch_smp(j, k_ref, 64, 34816, o_ref, b_lgc, b_cmc, b_st0, b_hi0, 20, 0.95, LOG2E, 0, 4242, 3, 0)
+    launch_smp(j, k_v2, 256, 33792, o_v2, b_lgc, b_cmc, b_st0, b_hi0, 20, 0.95, LOG2E, 0, 4242, 3, 0)
     cases.append(("nc100_1chunk_K20", 1, o_ref, o_v2))
 
     d = HERE / "jobs" / "smp_mtp3_acc"
     d.mkdir(parents=True, exist_ok=True)
     j.write(d / "job.bin")
-    np.save(d / "meta.npy", np.array([dict(cases=cases)], dtype=object), allow_pickle=True)
+    np.save(d / "meta.npy", np.array([{"cases": cases}], dtype=object), allow_pickle=True)
     print(f"wrote {d / 'job.bin'} ({len(cases)} cases, {len(j.launches)} launches)")
 
 
@@ -157,7 +198,9 @@ def check_smp_acc():
         if not ok:
             n_fail += 1
             print(f"FAIL {name}: ref={r.tolist()} v2={v.tolist()}")
-    print(f"SAMPLE_MTP3_V2 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} cases ({total_rows} rows) BIT-EXACT PASS")
+    print(
+        f"SAMPLE_MTP3_V2 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} cases ({total_rows} rows) BIT-EXACT PASS"
+    )
     sys.exit(1 if n_fail else 0)
 
 
@@ -165,7 +208,6 @@ def build_smp_bench():
     rng = np.random.default_rng(77)
     # 72 distinct 4-row logit sets = 72 * 4 * 248320 * 4 B = 286 MB > 256 MB MALL (100% cold!)
     # Use a single realistic logit pattern copied into 72 sets? Build compactly: 72 sets with realistic top-32 chunks!
-    n_sets = 72
     lgs0 = rng.normal(-2.0, 2.5, size=(4, M_VOCAB)).astype(F32)
     top_ids = rng.choice(M_VOCAB, size=32, replace=False).astype(np.uint32)
     for r in range(4):
@@ -191,8 +233,26 @@ def build_smp_bench():
             b_cms = [j.buf(cm_pad0) for _ in range(n_s)]
             for it in range(n_it):
                 s = it % n_s
-                launch_smp(j, k_off, bx, lds, b_out, b_lgs[s], b_cms[s], b_st, b_hi,
-                           20, 0.95, LOG2E, 3, 1234 + it, 0, 0, queued=True, mark=(it == 0))
+                launch_smp(
+                    j,
+                    k_off,
+                    bx,
+                    lds,
+                    b_out,
+                    b_lgs[s],
+                    b_cms[s],
+                    b_st,
+                    b_hi,
+                    20,
+                    0.95,
+                    LOG2E,
+                    3,
+                    1234 + it,
+                    0,
+                    0,
+                    queued=True,
+                    mark=(it == 0),
+                )
             d = HERE / "jobs" / f"smp_mtp3_{label}_{mode}"
             d.mkdir(parents=True, exist_ok=True)
             j.write(d / "job.bin")
@@ -207,11 +267,23 @@ def ka_bfx_b4(y, w, x, M, K, ldx, ldy, mode=0, gpw=1, w2=0):
     log2k = int(np.log2(K))
     return (
         Kernarg()
-        .ptr(y).ptr(w).ptr(x)
-        .u32(M).u32(K).u32(ldy).u32(ldx)
-        .u32(mode).u32(gpw)
-        .ptr(w2).u64(0).u64(0).u32(0).u32(0)
-        .u64(0).u32(0).u32(log2k)
+        .ptr(y)
+        .ptr(w)
+        .ptr(x)
+        .u32(M)
+        .u32(K)
+        .u32(ldy)
+        .u32(ldx)
+        .u32(mode)
+        .u32(gpw)
+        .ptr(w2)
+        .u64(0)
+        .u64(0)
+        .u32(0)
+        .u32(0)
+        .u64(0)
+        .u32(0)
+        .u32(log2k)
     )
 
 
@@ -245,7 +317,7 @@ def ple_ref_fp64(res4, emb4, w_key_bf16, w_val_bf16, w_nk, w_nq, w_nc, hist_in, 
         cv = wc[:, 0] * hist[0] + wc[:, 1] * hist[3] + wc[:, 2] * hist[6] + wc[:, 3] * normed[t]
         cv = cv / (1.0 + np.exp(-cv))
         res_out[t] += gated_flat[t] + cv
-        hist = np.vstack([hist[1:], normed[t:t + 1]])
+        hist = np.vstack([hist[1:], normed[t : t + 1]])
         ckpts.append(hist.copy())
     return res_out.astype(F32), [c.astype(F32) for c in ckpts]
 
@@ -269,8 +341,12 @@ def build_ple_acc():
     w_nc = rng.uniform(0.5, 1.5, (4, 2048)).astype(F32)
     w_conv = rng.standard_normal((8192, 4)).astype(F16)
 
-    b_wkey = j.buf(w_key); b_wval = j.buf(w_val)
-    b_wnk = j.buf(w_nk); b_wnq = j.buf(w_nq); b_wnc = j.buf(w_nc); b_wconv = j.buf(w_conv)
+    b_wkey = j.buf(w_key)
+    b_wval = j.buf(w_val)
+    b_wnk = j.buf(w_nk)
+    b_wnq = j.buf(w_nq)
+    b_wnc = j.buf(w_nc)
+    b_wconv = j.buf(w_conv)
     ctr_new = j.buf(np.zeros(1280, np.uint8))
     scr_new = j.buf(np.zeros(64 * 1024, np.uint8))
 
@@ -294,18 +370,42 @@ def build_ple_acc():
         r_nrm = j.buf(np.zeros((4, 8192), F32))
         r_ck = j.buf(np.zeros(3 * CKPT_STRIDE + CKPT_BYTES, np.uint8))
 
-        j.launch(k_bfx, ka_bfx_b4(r_key, b_wkey, b_emb, 8192, 2048, 8192, 32768),
-                 grid_x=(8192 // 4) * 64, block_x=256, lds=32768)
-        j.launch(k_bfx, ka_bfx_b4(r_val, b_wval, b_emb, 2048, 2048, 8192, 8192),
-                 grid_x=(2048 // 4) * 64, block_x=256, lds=32768)
-        j.launch(k_norm, Kernarg().ptr(r_xn).ptr(r_key).ptr(b_wnk).u32(2048).u32(EPS_BITS).u64(0),
-                 grid_x=16 * 256, block_x=256, lds=1024)
-        j.launch(k_norm, Kernarg().ptr(r_hcg).ptr(r_res).ptr(b_wnq).u32(2048).u32(EPS_BITS).u64(0),
-                 grid_x=16 * 256, block_x=256, lds=1024)
-        j.launch(k_gate, Kernarg().ptr(r_gat).ptr(r_xn).ptr(r_hcg).ptr(r_val),
-                 grid_x=16 * 256, block_x=256, lds=1024)
-        j.launch(k_norm, Kernarg().ptr(r_nrm).ptr(r_gat).ptr(b_wnc).u32(2048).u32(EPS_BITS).u64(0),
-                 grid_x=16 * 256, block_x=256, lds=1024)
+        j.launch(
+            k_bfx,
+            ka_bfx_b4(r_key, b_wkey, b_emb, 8192, 2048, 8192, 32768),
+            grid_x=(8192 // 4) * 64,
+            block_x=256,
+            lds=32768,
+        )
+        j.launch(
+            k_bfx,
+            ka_bfx_b4(r_val, b_wval, b_emb, 2048, 2048, 8192, 8192),
+            grid_x=(2048 // 4) * 64,
+            block_x=256,
+            lds=32768,
+        )
+        j.launch(
+            k_norm,
+            Kernarg().ptr(r_xn).ptr(r_key).ptr(b_wnk).u32(2048).u32(EPS_BITS).u64(0),
+            grid_x=16 * 256,
+            block_x=256,
+            lds=1024,
+        )
+        j.launch(
+            k_norm,
+            Kernarg().ptr(r_hcg).ptr(r_res).ptr(b_wnq).u32(2048).u32(EPS_BITS).u64(0),
+            grid_x=16 * 256,
+            block_x=256,
+            lds=1024,
+        )
+        j.launch(k_gate, Kernarg().ptr(r_gat).ptr(r_xn).ptr(r_hcg).ptr(r_val), grid_x=16 * 256, block_x=256, lds=1024)
+        j.launch(
+            k_norm,
+            Kernarg().ptr(r_nrm).ptr(r_gat).ptr(b_wnc).u32(2048).u32(EPS_BITS).u64(0),
+            grid_x=16 * 256,
+            block_x=256,
+            lds=1024,
+        )
         ka_c = Kernarg().ptr(r_res).ptr(r_gat).ptr(r_nrm).ptr(b_hin).ptr(b_wconv)
         for t in range(4):
             ka_c.ptr(r_ck + t * CKPT_STRIDE)
@@ -316,11 +416,21 @@ def build_ple_acc():
         n_ck = j.buf(np.zeros(3 * CKPT_STRIDE + CKPT_BYTES, np.uint8))
         ka_new = (
             Kernarg()
-            .ptr(n_res).ptr(b_emb).ptr(b_wkey).ptr(b_wval)
-            .ptr(scr_new).ptr(b_wnk).ptr(b_wnq).ptr(b_wnc)
-            .ptr(b_hin).ptr(b_wconv)
-            .ptr(n_ck).u64(CKPT_STRIDE)
-            .ptr(ctr_new).u32(EPS_BITS).u32(0)
+            .ptr(n_res)
+            .ptr(b_emb)
+            .ptr(b_wkey)
+            .ptr(b_wval)
+            .ptr(scr_new)
+            .ptr(b_wnk)
+            .ptr(b_wnq)
+            .ptr(b_wnc)
+            .ptr(b_hin)
+            .ptr(b_wconv)
+            .ptr(n_ck)
+            .u64(CKPT_STRIDE)
+            .ptr(ctr_new)
+            .u32(EPS_BITS)
+            .u32(0)
         )
         j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=78848)
 
@@ -331,7 +441,7 @@ def build_ple_acc():
     d = HERE / "jobs" / "ple_l1_b4_acc"
     d.mkdir(parents=True, exist_ok=True)
     j.write(d / "job.bin")
-    np.save(d / "meta.npy", np.array([dict(cases=cases, ctr_new=ctr_new)], dtype=object), allow_pickle=True)
+    np.save(d / "meta.npy", np.array([{"cases": cases, "ctr_new": ctr_new}], dtype=object), allow_pickle=True)
     print(f"wrote {d / 'job.bin'} ({len(cases)} iters, {len(j.launches)} launches)")
 
 
@@ -350,7 +460,8 @@ def check_ple_acc():
             rc = Job.view(out, r_ck + t * ck_stride, F32, 9 * 8192)
             nc = Job.view(out, n_ck + t * ck_stride, F32, 9 * 8192)
             ec = max(ec, float(np.max(np.abs(rc - nc))))
-        max_r = max(max_r, er); max_c = max(max_c, ec)
+        max_r = max(max_r, er)
+        max_c = max(max_c, ec)
         cpu_str = ""
         if cpu_ref is not None:
             cr, cck = cpu_ref
@@ -366,8 +477,11 @@ def check_ple_acc():
         print(f"{'PASS' if ok else 'FAIL'} {name}: vs_ref7_res={er:.3e}  vs_ref7_ckpt={ec:.3e}{cpu_str}")
     ctr = Job.view(out, meta["ctr_new"], np.uint32, 320)
     go_flag = int(ctr[0x440 // 4])
-    wg_min = int(np.min(ctr[:256])); wg_max = int(np.max(ctr[:256]))
-    print(f"PLE_L1_FUSED_B4 SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} PASS, max_res={max_r:.3e}, max_ck={max_c:.3e}, max_fp64={max_cpu:.3e}, go={go_flag}, wg=[{wg_min}..{wg_max}]")
+    wg_min = int(np.min(ctr[:256]))
+    wg_max = int(np.max(ctr[:256]))
+    print(
+        f"PLE_L1_FUSED_B4 SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} PASS, max_res={max_r:.3e}, max_ck={max_c:.3e}, max_fp64={max_cpu:.3e}, go={go_flag}, wg=[{wg_min}..{wg_max}]"
+    )
     assert go_flag == 10 and wg_min == 10 and wg_max == 10
     sys.exit(1 if n_fail else 0)
 
@@ -407,18 +521,57 @@ def build_ple_bench(n_sets=8):
         for it in range(n_iters):
             s = it % n_sets
             if mode == "ref7":
-                j.launch(k_bfx, ka_bfx_b4(b_key, wkeys[s], b_emb, 8192, 2048, 8192, 32768),
-                         grid_x=(8192 // 4) * 64, block_x=256, lds=32768, queued=True, mark=(it == 0))
-                j.launch(k_bfx, ka_bfx_b4(b_val, wvals[s], b_emb, 2048, 2048, 8192, 8192),
-                         grid_x=(2048 // 4) * 64, block_x=256, lds=32768, queued=True, nobar=True)
-                j.launch(k_norm, Kernarg().ptr(b_xn).ptr(b_key).ptr(b_wnk).u32(2048).u32(EPS_BITS).u64(0),
-                         grid_x=16 * 256, block_x=256, lds=1024, queued=True)
-                j.launch(k_norm, Kernarg().ptr(b_hcg).ptr(b_res).ptr(b_wnq).u32(2048).u32(EPS_BITS).u64(0),
-                         grid_x=16 * 256, block_x=256, lds=1024, queued=True, nobar=True)
-                j.launch(k_gate, Kernarg().ptr(b_gat).ptr(b_xn).ptr(b_hcg).ptr(b_val),
-                         grid_x=16 * 256, block_x=256, lds=1024, queued=True)
-                j.launch(k_norm, Kernarg().ptr(b_nrm).ptr(b_gat).ptr(b_wnc).u32(2048).u32(EPS_BITS).u64(0),
-                         grid_x=16 * 256, block_x=256, lds=1024, queued=True)
+                j.launch(
+                    k_bfx,
+                    ka_bfx_b4(b_key, wkeys[s], b_emb, 8192, 2048, 8192, 32768),
+                    grid_x=(8192 // 4) * 64,
+                    block_x=256,
+                    lds=32768,
+                    queued=True,
+                    mark=(it == 0),
+                )
+                j.launch(
+                    k_bfx,
+                    ka_bfx_b4(b_val, wvals[s], b_emb, 2048, 2048, 8192, 8192),
+                    grid_x=(2048 // 4) * 64,
+                    block_x=256,
+                    lds=32768,
+                    queued=True,
+                    nobar=True,
+                )
+                j.launch(
+                    k_norm,
+                    Kernarg().ptr(b_xn).ptr(b_key).ptr(b_wnk).u32(2048).u32(EPS_BITS).u64(0),
+                    grid_x=16 * 256,
+                    block_x=256,
+                    lds=1024,
+                    queued=True,
+                )
+                j.launch(
+                    k_norm,
+                    Kernarg().ptr(b_hcg).ptr(b_res).ptr(b_wnq).u32(2048).u32(EPS_BITS).u64(0),
+                    grid_x=16 * 256,
+                    block_x=256,
+                    lds=1024,
+                    queued=True,
+                    nobar=True,
+                )
+                j.launch(
+                    k_gate,
+                    Kernarg().ptr(b_gat).ptr(b_xn).ptr(b_hcg).ptr(b_val),
+                    grid_x=16 * 256,
+                    block_x=256,
+                    lds=1024,
+                    queued=True,
+                )
+                j.launch(
+                    k_norm,
+                    Kernarg().ptr(b_nrm).ptr(b_gat).ptr(b_wnc).u32(2048).u32(EPS_BITS).u64(0),
+                    grid_x=16 * 256,
+                    block_x=256,
+                    lds=1024,
+                    queued=True,
+                )
                 ka_c = Kernarg().ptr(b_res).ptr(b_gat).ptr(b_nrm).ptr(b_hin).ptr(b_wconv)
                 for t in range(4):
                     ka_c.ptr(b_ck + t * CKPT_STRIDE)
@@ -426,11 +579,21 @@ def build_ple_bench(n_sets=8):
             else:
                 ka_new = (
                     Kernarg()
-                    .ptr(b_res).ptr(b_emb).ptr(wkeys[s]).ptr(wvals[s])
-                    .ptr(scr_new).ptr(b_wnk).ptr(b_wnq).ptr(b_wnc)
-                    .ptr(b_hin).ptr(b_wconv)
-                    .ptr(b_ck).u64(CKPT_STRIDE)
-                    .ptr(ctr_new).u32(EPS_BITS).u32(0)
+                    .ptr(b_res)
+                    .ptr(b_emb)
+                    .ptr(wkeys[s])
+                    .ptr(wvals[s])
+                    .ptr(scr_new)
+                    .ptr(b_wnk)
+                    .ptr(b_wnq)
+                    .ptr(b_wnc)
+                    .ptr(b_hin)
+                    .ptr(b_wconv)
+                    .ptr(b_ck)
+                    .u64(CKPT_STRIDE)
+                    .ptr(ctr_new)
+                    .u32(EPS_BITS)
+                    .u32(0)
                 )
                 j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=78848, queued=True, mark=(it == 0))
         d = HERE / "jobs" / f"ple_l1_b4_{mode}_bench"
@@ -441,10 +604,17 @@ def build_ple_bench(n_sets=8):
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
-    if cmd == "build_smp_acc": build_smp_acc()
-    elif cmd == "check_smp_acc": check_smp_acc()
-    elif cmd == "build_smp_bench": build_smp_bench()
-    elif cmd == "build_ple_acc": build_ple_acc()
-    elif cmd == "check_ple_acc": check_ple_acc()
-    elif cmd == "build_ple_bench": build_ple_bench()
-    else: raise SystemExit(f"unknown cmd: {cmd}")
+    if cmd == "build_smp_acc":
+        build_smp_acc()
+    elif cmd == "check_smp_acc":
+        check_smp_acc()
+    elif cmd == "build_smp_bench":
+        build_smp_bench()
+    elif cmd == "build_ple_acc":
+        build_ple_acc()
+    elif cmd == "check_ple_acc":
+        check_ple_acc()
+    elif cmd == "build_ple_bench":
+        build_ple_bench()
+    else:
+        raise SystemExit(f"unknown cmd: {cmd}")

@@ -8,8 +8,8 @@ bin-packing (and compares LPT vs LPT + co-activation swap), evaluates exact
 BEFORE vs AFTER straggler skew across all 60 MXFP4 layers (L1..60) both
 in-sample and cross-prompt held-out, and saves ep_remap_62x256.bin (15,872 B).
 """
+
 import argparse
-import os
 import struct
 
 MAGIC = 0x45504331
@@ -292,6 +292,7 @@ def main():
         print(f"  {name:22s}: mean_layer_skew={avg_r:.4f}x, worst_layer_skew={max_r:.4f}x")
 
     print("\n=== 60 MXFP4 Layers (L1..60) Real B=8 Decode Straggler Skew (max_g(n_active) / mean_g(n_active)) ===")
+
     def report(label, rm, eval_set):
         st = eval_b8_skew(rm, eval_set)
         print(
@@ -336,19 +337,28 @@ def main():
 
     delta_max = st_base_all["mean_max"] - st_chosen["mean_max"]
     pct_red = 100.0 * delta_max / st_base_all["mean_max"]
-    print(f"\n=== 60L MXFP4 MoE Load-Balance Reduction (Combined B=8) ===")
-    print(f"  mean(max_g) reduction: {st_base_all['mean_max']:.3f} -> {st_chosen['mean_max']:.3f} (delta = -{delta_max:.3f} experts/L, -{pct_red:.2f}%)")
+    print("\n=== 60L MXFP4 MoE Load-Balance Reduction (Combined B=8) ===")
+    print(
+        f"  mean(max_g) reduction: {st_base_all['mean_max']:.3f} -> {st_chosen['mean_max']:.3f} (delta = -{delta_max:.3f} experts/L, -{pct_red:.2f}%)"
+    )
 
     # Held-out generalization (1k -> 162)
     delta_ho = st_base_162["mean_max"] - st_lpt_x162["mean_max"]
     pct_ho = 100.0 * delta_ho / st_base_162["mean_max"]
-    print(f"\n=== Held-Out Generalization (Train 1k -> Test 162) ===")
-    print(f"  mean(max_g) reduction: {st_base_162['mean_max']:.3f} -> {st_lpt_x162['mean_max']:.3f} (delta = -{delta_ho:.3f} experts/L, -{pct_ho:.2f}%)")
+    print("\n=== Held-Out Generalization (Train 1k -> Test 162) ===")
+    print(
+        f"  mean(max_g) reduction: {st_base_162['mean_max']:.3f} -> {st_lpt_x162['mean_max']:.3f} (delta = -{delta_ho:.3f} experts/L, -{pct_ho:.2f}%)"
+    )
 
     diffs = [
-        (st_base_all["per_layer_max"][i] - st_chosen["per_layer_max"][i], i + 1,
-         st_base_all["per_layer_max"][i], st_chosen["per_layer_max"][i],
-         st_base_all["per_layer_ratio"][i], st_chosen["per_layer_ratio"][i])
+        (
+            st_base_all["per_layer_max"][i] - st_chosen["per_layer_max"][i],
+            i + 1,
+            st_base_all["per_layer_max"][i],
+            st_chosen["per_layer_max"][i],
+            st_base_all["per_layer_ratio"][i],
+            st_chosen["per_layer_ratio"][i],
+        )
         for i in range(60)
     ]
     diffs.sort(reverse=True)

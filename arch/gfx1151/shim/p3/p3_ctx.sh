@@ -20,7 +20,7 @@ M=$PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 LL=${LL:?set LL to the install prefix of a llama.cpp build (LL/bin/llama-server)}
 TEXT=${TEXT:-$(python3 -I -c 'import argparse; print(argparse.__file__)')}
 CTX=$((N + NEW + 512))
-cd $O
+cd $O || exit
 echo "start $(date -u +%FT%TZ) n_prompt=$N n_new=$NEW text=$TEXT eng=$ENG" > $TAG.log
 flock -w 3600 /tmp/qwen4-gpu.lock bash -c "
   LD_LIBRARY_PATH=$LL/lib:$LL/lib/x86_64-linux-gnu $LL/bin/llama-server -m $M -ngl 99 -c $CTX -np 1 --port 18094 --host 127.0.0.1 > $TAG.server.log 2>&1 &

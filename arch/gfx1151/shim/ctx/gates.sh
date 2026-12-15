@@ -18,7 +18,7 @@ O=$WORK/gates; mkdir -p $O
 L="flock -w 900 /tmp/qwen4-gpu.lock"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a $O/gates.log; }
 stage=${1:-all}
-if [ $stage = all -o $stage = build ]; then
+if [ $stage = all ] || [ $stage = build ]; then
   log build start
   $L bash $PORT/arch/gfx1151/shim/isa/build_kernels.sh -o $WORK/isa $PORT/arch/gfx1151/shim/isa/lists/qwen4_mtp3.txt $PORT/arch/gfx1151/shim/isa/lists/qwen4_other.txt > $O/b-isa.log 2>&1; log "isa rc=$?"
   $L bash $PORT/arch/gfx1151/engines/qwen4ctx/build_qsa.sh > $O/b-qsa.log 2>&1; log "qsa rc=$?"
@@ -27,7 +27,7 @@ if [ $stage = all -o $stage = build ]; then
   $L env B=$WORK/b-pf SERVE=1 PF=1 PF_C=512 MAX_SEQ=32768 bash $PORT/arch/gfx1151/shim/engines/build_qwen4.sh > $O/b-eng-pf.log 2>&1; log "engine pf rc=$?"
   $L env B=$WORK/b-tok SERVE=1 MAX_SEQ=32768 bash $PORT/arch/gfx1151/shim/engines/build_qwen4.sh > $O/b-eng-tok.log 2>&1; log "engine tok rc=$?"
 fi
-if [ $stage = all -o $stage = unit ]; then
+if [ $stage = all ] || [ $stage = unit ]; then
   bash $PORT/arch/gfx1151/tests/qwen4ctx/run_halo_tests.sh > $O/u-qsa.log 2>&1; log "qsa kernels rc=$? $(tail -1 $O/u-qsa.log)"
   (cd $PORT/arch/gfx1151/tests/qwen4ctx && bash run_halo.sh harness && bash run_halo.sh gemm) > $O/u-pf.log 2>&1; log "prefill kernels rc=$? $(tail -1 $O/u-pf.log)"
   T=$PORT/arch/gfx1201/tests/tok
@@ -36,7 +36,7 @@ if [ $stage = all -o $stage = unit ]; then
   UDATA=${UDATA:-/dev/null} bash $T/run_tests.sh $PORT/arch/gfx1201/engines/qwen4 $SHARD1 $WORK/tok-corpus $WORK/tok-llama-ids $WORK/tok-test >> $O/u-tok.log 2>&1
   log "tokenizer rc=$? $(tail -1 $O/u-tok.log)"
 fi
-if [ $stage = all -o $stage = gates ]; then
+if [ $stage = all ] || [ $stage = gates ]; then
   for N in 1024 4096 16384; do
     OUT=$WORK/p3ctx ENG=$WORK/b-pf/qwen4/build/qwen4_kfd bash $PORT/arch/gfx1151/shim/p3/p3_ctx.sh $N g$N 256 > $O/g$N.p3.log 2>&1
     $L timeout 3600 python3 -I $PORT/arch/gfx1151/shim/ctx/timed_serve.py $WORK/b-pf/qwen4/build/qwen4_kfd $WORK/p3ctx/g$N.ids.json 256 $O/g$N.timed.json > $O/g$N.timed.log 2>&1

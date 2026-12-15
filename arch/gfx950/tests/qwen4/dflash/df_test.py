@@ -8,6 +8,7 @@
 Jobs: jobs/df_unit, jobs/df_e2e, jobs/df_time  (host: ktest_remote.sh <job dir>)
 Blob: $DF_BLOB (default <repo>/models/qwen4-dflash2/dflash2_gfx950_q8_0.bin, made by df_pack.py).
 """
+
 import os
 import sys
 from pathlib import Path
@@ -17,10 +18,10 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-import ktest  # noqa: E402
-from ktest import Job, Kernarg  # noqa: E402
-import df_pack as P  # noqa: E402
-from select_test import ref_walk  # noqa: E402
+import df_pack as P
+import ktest
+from ktest import Job, Kernarg
+from select_test import ref_walk
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 JOBS = HERE / "jobs"
@@ -64,9 +65,22 @@ class Chain:
 
     def __init__(self, j):
         self.j = j
-        self.k = {n: kbin(j, n) for n in ["k_df_gemv_q8_b8", "k_df_norm", "k_df_conv0", "k_df_attn", "k_df_kv_ring",
-                                         "k_quant_q8_1", "k_swiglu", "k_df_lmhead_q4_0_b7", "k_df_topk16",
-                                         "k_df_topk16_merge", "k_df_select"]}
+        self.k = {
+            n: kbin(j, n)
+            for n in [
+                "k_df_gemv_q8_b8",
+                "k_df_norm",
+                "k_df_conv0",
+                "k_df_attn",
+                "k_df_kv_ring",
+                "k_quant_q8_1",
+                "k_swiglu",
+                "k_df_lmhead_q4_0_b7",
+                "k_df_topk16",
+                "k_df_topk16_merge",
+                "k_df_select",
+            ]
+        }
         self.n = 0
         self.mark = False
 
@@ -80,8 +94,9 @@ class Chain:
         ka = ka.ptr(y2) if y2 else ka.u64(0)
         self.L("k_df_gemv_q8_b8", ka, M * 16, 64, nobar=nobar)
 
-    def norm(self, n, xq, w, hout=None, xf=None, src=None, dyn=None, base1=None, hin0=0, hin1=0, stride=8192,
-             nobar=False):
+    def norm(
+        self, n, xq, w, hout=None, xf=None, src=None, dyn=None, base1=None, hin0=0, hin1=0, stride=8192, nobar=False
+    ):
         ka = Kernarg()
         for p in (hout, xq, w, src, dyn, base1, hin0, hin1):
             ka = ka.ptr(p) if p else ka.u64(0)
@@ -99,10 +114,16 @@ def unit_build():
     j = Job()
     c = Chain(j)
     meta = {"gemv": [], "norm": [], "conv": []}
-    for (M, K, nt, M1) in [(2560, 2048, 8, None), (300, 10240, 5, None), (12288, 2048, 8, 6144), (256, 256, 8, None),
-                           (2048, 6144, 7, None), (512, 2048, 1, None)]:
+    for M, K, nt, M1 in [
+        (2560, 2048, 8, None),
+        (300, 10240, 5, None),
+        (12288, 2048, 8, 6144),
+        (256, 256, 8, None),
+        (2048, 6144, 7, None),
+        (512, 2048, 1, None),
+    ]:
         w = rng.standard_normal((M, K)).astype(np.float32) * 0.02
-        x = rng.standard_normal((8, K)).astype(np.float32)      # 8 rows: the kernel reads all 8
+        x = rng.standard_normal((8, K)).astype(np.float32)  # 8 rows: the kernel reads all 8
         wb, xb = P.q8_0(w), q8_1(x)
         Wo, Xo = j.buf(np.frombuffer(wb, np.uint8)), j.buf(xb)
         m1 = M if M1 is None else M1
@@ -119,7 +140,11 @@ def unit_build():
         base = rng.standard_normal((2, 2, 2048)).astype(np.float32) * 0.5
         w = (1 + 0.1 * rng.standard_normal(2048)).astype(np.float32)
         Hin, Src, Dyn, Base, Wn = j.buf(h0), j.buf(src), j.buf(dyn), j.buf(base), j.buf(w)
-        Hout, Xf, Xq = j.buf(np.full(n * 2048, -7, np.float32)), j.buf(np.full(n * 2048, -7, np.float32)), j.buf(n * 2560 + 64)
+        Hout, Xf, Xq = (
+            j.buf(np.full(n * 2048, -7, np.float32)),
+            j.buf(np.full(n * 2048, -7, np.float32)),
+            j.buf(n * 2560 + 64),
+        )
         if case == 0:
             c.norm(n, Xq, Wn, Hout, Xf, Src, Dyn, Base + 16384, Hin, Hin + 8192)
         elif case == 1:
@@ -143,7 +168,7 @@ def unit_check():
     meta = np.load(d / "meta.npy", allow_pickle=True)[0]
     out = Job.read(d / "out.bin")
     ok = True
-    for (M, K, nt, m1, wb, xb, Y, Y2, ys) in meta["gemv"]:
+    for M, K, nt, m1, wb, xb, Y, Y2, ys in meta["gemv"]:
         a = np.frombuffer(wb, np.uint8).reshape(M, K // 32, 34)
         dw = a[..., :2].copy().view(np.float16).astype(np.float64)[..., 0]
         qw = a[..., 2:].view(np.int8).astype(np.float64)
@@ -161,8 +186,10 @@ def unit_check():
         err = np.abs(got - ref)
         good = bool((err <= tol).all())
         ok &= good
-        print(f"gemv M={M} K={K} n={nt} M1={m1}: max abs {err.max():.2e}, max err/tol {(err / tol).max():.3f} {'PASS' if good else 'FAIL'}")
-    for (case, n, h0, src, dyn, base, w, Hout, Xf, Xq) in meta["norm"]:
+        print(
+            f"gemv M={M} K={K} n={nt} M1={m1}: max abs {err.max():.2e}, max err/tol {(err / tol).max():.3f} {'PASS' if good else 'FAIL'}"
+        )
+    for case, n, h0, src, dyn, base, w, Hout, Xf, Xq in meta["norm"]:
         if case == 0:
             h = h0 + P.dyn_conv(src, dyn, base, 1)
         elif case == 1:
@@ -180,7 +207,7 @@ def unit_check():
             good &= np.abs(gh - h).max() < 1e-5 and np.abs(gxf - x).max() < 1e-5
         ok &= bool(good)
         print(res, "PASS" if good else "FAIL")
-    for (x, dyn, base, Yq) in meta["conv"]:
+    for x, dyn, base, Yq in meta["conv"]:
         y = P.dyn_conv(x.astype(np.float64), dyn, base, 0)
         gy = dq8_1(Job.view(out, Yq, np.uint8, 8 * 2560), 8, 2048)
         good = cos(gy, y) > 0.9999
@@ -192,13 +219,38 @@ def unit_check():
 # ------------------------------------------------------------------ drafter step
 def alloc_state(j, V):
     S = {}
-    for name, size in [("TAPS", 8 * 40960), ("TAPSQ", 8 * 12800), ("TH", 8 * 8192), ("THNQ", 8 * 2560),
-                       ("KV", 8 * 10240), ("KR", 5 * RING), ("VR", 5 * RING), ("EMB", 8192), ("MASK", 8192),
-                       ("H", 8 * 8192), ("H2", 8 * 8192), ("X", 8 * 8192), ("XQ", 8 * 2560), ("DYN", 8 * 2048),
-                       ("XINQ", 8 * 2560), ("QKV", 8 * 10240), ("ATTQ", 8 * 2560), ("AO", 8 * 8192),
-                       ("G", 8 * 24576), ("U", 8 * 24576), ("MQ", 8 * 7680), ("DN", 8 * 8192), ("HP", 8 * 1024),
-                       ("LOG", 7 * V * 4), ("PV", 7 * 64 * 16 * 4), ("PI", 7 * 64 * 16 * 4), ("TV", 7 * 16 * 4),
-                       ("TI", 7 * 16 * 4), ("ANCH", 64), ("OUT", 64)]:
+    for name, size in [
+        ("TAPS", 8 * 40960),
+        ("TAPSQ", 8 * 12800),
+        ("TH", 8 * 8192),
+        ("THNQ", 8 * 2560),
+        ("KV", 8 * 10240),
+        ("KR", 5 * RING),
+        ("VR", 5 * RING),
+        ("EMB", 8192),
+        ("MASK", 8192),
+        ("H", 8 * 8192),
+        ("H2", 8 * 8192),
+        ("X", 8 * 8192),
+        ("XQ", 8 * 2560),
+        ("DYN", 8 * 2048),
+        ("XINQ", 8 * 2560),
+        ("QKV", 8 * 10240),
+        ("ATTQ", 8 * 2560),
+        ("AO", 8 * 8192),
+        ("G", 8 * 24576),
+        ("U", 8 * 24576),
+        ("MQ", 8 * 7680),
+        ("DN", 8 * 8192),
+        ("HP", 8 * 1024),
+        ("LOG", 7 * V * 4),
+        ("PV", 7 * 64 * 16 * 4),
+        ("PI", 7 * 64 * 16 * 4),
+        ("TV", 7 * 16 * 4),
+        ("TI", 7 * 16 * 4),
+        ("ANCH", 64),
+        ("OUT", 64),
+    ]:
         S[name] = j.buf(size)
     return S
 
@@ -219,15 +271,16 @@ def enq_draft(c, S, Wb, o, ring_end, V, Hd, PCB, SCB, absorb=None):
     A = []
     if absorb:
         pos0, n, T = absorb
-        A = [lambda: c.L("k_quant_q8_1", Kernarg().ptr(S["TAPSQ"]).ptr(T).u32(8 * 10240), 8 * 10240, 64,
-                         nobar=True),
-             lambda: c.gemv(S["TH"], Wb + o[0], S["TAPSQ"], 2048, 10240, 8192, 12800, 8, nobar=True),
-             lambda: c.norm(8, S["THNQ"], Wb + o[1], hin0=S["TH"], hin1=S["TH"] + 8192, nobar=True),
-             lambda: c.gemv(S["KV"], Wb + o[4], S["THNQ"], 2560, 2048, 10240, 2560, 8, nobar=True)]
-    nxt = lambda: A.pop(0)() if A else None  # noqa: E731
+        A = [
+            lambda: c.L("k_quant_q8_1", Kernarg().ptr(S["TAPSQ"]).ptr(T).u32(8 * 10240), 8 * 10240, 64, nobar=True),
+            lambda: c.gemv(S["TH"], Wb + o[0], S["TAPSQ"], 2048, 10240, 8192, 12800, 8, nobar=True),
+            lambda: c.norm(8, S["THNQ"], Wb + o[1], hin0=S["TH"], hin1=S["TH"] + 8192, nobar=True),
+            lambda: c.gemv(S["KV"], Wb + o[4], S["THNQ"], 2560, 2048, 10240, 2560, 8, nobar=True),
+        ]
+    nxt = lambda: A.pop(0)() if A else None
     for i in range(5):
         b = 8 + 12 * i
-        W = lambda j: Wb + o[b + j]  # noqa: E731
+        W = lambda j, b=b: Wb + o[b + j]
         if i == 0:
             c.norm(8, S["XQ"], W(0), S["H"], S["X"], hin0=S["EMB"], hin1=S["MASK"], stride=0)
             nxt()
@@ -238,10 +291,27 @@ def enq_draft(c, S, Wb, o, ring_end, V, Hd, PCB, SCB, absorb=None):
         c.gemv(S["QKV"], W(3), S["XINQ"], 2560, 2048, 10240, 2560, 8)
         nxt()
         if absorb and i == 0:
-            c.L("k_df_kv_ring", Kernarg().ptr(S["KV"]).ptr(S["KR"]).ptr(S["VR"]).ptr(Wb + o[5]).u32(pos0).u32(n),
-                8 * 16 * 64, 64)
-        c.L("k_df_attn", Kernarg().ptr(S["ATTQ"]).ptr(S["QKV"]).ptr(S["KR"] + i * RING).ptr(S["VR"] + i * RING)
-            .ptr(W(4)).ptr(W(5)).u32(rb).u32(ring_end), 128 * 512, 512, 17472)
+            c.L(
+                "k_df_kv_ring",
+                Kernarg().ptr(S["KV"]).ptr(S["KR"]).ptr(S["VR"]).ptr(Wb + o[5]).u32(pos0).u32(n),
+                8 * 16 * 64,
+                64,
+            )
+        c.L(
+            "k_df_attn",
+            Kernarg()
+            .ptr(S["ATTQ"])
+            .ptr(S["QKV"])
+            .ptr(S["KR"] + i * RING)
+            .ptr(S["VR"] + i * RING)
+            .ptr(W(4))
+            .ptr(W(5))
+            .u32(rb)
+            .u32(ring_end),
+            128 * 512,
+            512,
+            17472,
+        )
         c.gemv(S["AO"], W(6), S["ATTQ"], 2048, 2048, 8192, 2560, 8)
         c.norm(8, S["XQ"], W(7), S["H2"], S["X"], S["AO"], S["DYN"], W(1) + 16384, S["H"], S["H"] + 8192)
         c.gemv(S["DYN"], W(9), S["XQ"], 512, 2048, 2048, 2560, 8)
@@ -253,14 +323,33 @@ def enq_draft(c, S, Wb, o, ring_end, V, Hd, PCB, SCB, absorb=None):
         c.norm(8, S["XQ"], wn, S["H"], S["X"], S["DN"], S["DYN"], W(8) + 16384, S["H2"], S["H2"] + 8192)
     nwg = (V + 4095) // 4096
     c.gemv(S["HP"], Wb + o[3], S["XQ"], 256, 2048, 1024, 2560, 8)
-    c.L("k_df_lmhead_q4_0_b7", Kernarg().ptr(S["LOG"]).u64(0).ptr(Hd).ptr(S["XQ"] + 2560).u32(V).u32(V * 4)
-        .u32(2560).u32(0), (V + 127) // 128 * 64, 64, nobar=True)
-    c.L("k_df_topk16", Kernarg().ptr(S["PV"]).ptr(S["PI"]).ptr(S["LOG"]).u64(0).u32(V).u32(V).u32(nwg)
-        .u32(nwg * 16), 7 * nwg * 256, 256, 64)
-    c.L("k_df_topk16_merge", Kernarg().ptr(S["TV"]).ptr(S["TI"]).ptr(S["PV"]).ptr(S["PI"]).u32(nwg)
-        .u32(nwg * 16).u32(16).u32(0), 7 * 64, 64)
-    c.L("k_df_select", Kernarg().ptr(S["OUT"]).ptr(S["ANCH"]).ptr(S["HP"]).ptr(S["TI"]).ptr(S["TV"]).ptr(PCB)
-        .ptr(SCB).u32(V), 64, 64, 124992)
+    c.L(
+        "k_df_lmhead_q4_0_b7",
+        Kernarg().ptr(S["LOG"]).u64(0).ptr(Hd).ptr(S["XQ"] + 2560).u32(V).u32(V * 4).u32(2560).u32(0),
+        (V + 127) // 128 * 64,
+        64,
+        nobar=True,
+    )
+    c.L(
+        "k_df_topk16",
+        Kernarg().ptr(S["PV"]).ptr(S["PI"]).ptr(S["LOG"]).u64(0).u32(V).u32(V).u32(nwg).u32(nwg * 16),
+        7 * nwg * 256,
+        256,
+        64,
+    )
+    c.L(
+        "k_df_topk16_merge",
+        Kernarg().ptr(S["TV"]).ptr(S["TI"]).ptr(S["PV"]).ptr(S["PI"]).u32(nwg).u32(nwg * 16).u32(16).u32(0),
+        7 * 64,
+        64,
+    )
+    c.L(
+        "k_df_select",
+        Kernarg().ptr(S["OUT"]).ptr(S["ANCH"]).ptr(S["HP"]).ptr(S["TI"]).ptr(S["TV"]).ptr(PCB).ptr(SCB).u32(V),
+        64,
+        64,
+        124992,
+    )
 
 
 def q4_0_head(rng, V):
@@ -279,8 +368,8 @@ def q4_0_head(rng, V):
 
 
 E2E_V = 20000
-E2E_CTX = [8, 8, 8, 8, 5]           # absorb chunks (37 context tokens), then n_acc = 3 before the draft
-if os.environ.get("DF_LONG"):       # 2100 context tokens: ring wrap + 2048 window
+E2E_CTX = [8, 8, 8, 8, 5]  # absorb chunks (37 context tokens), then n_acc = 3 before the draft
+if os.environ.get("DF_LONG"):  # 2100 context tokens: ring wrap + 2048 window
     E2E_CTX = [8] * 262 + [4]
 
 
@@ -290,7 +379,7 @@ def e2e_build():
     o = P.offsets(blob)
     j = Job()
     c = Chain(j)
-    Wb = j.blob(blob[:o[6]], 4096)
+    Wb = j.blob(blob[: o[6]], 4096)
     V = E2E_V
     hraw, _ = q4_0_head(rng, V)
     Hd = j.blob(hraw)
@@ -305,21 +394,29 @@ def e2e_build():
     # each absorb chunk needs its own taps buffer (queued launches read them later)
     pos = 0
     for n in chunks[:-1]:
-        T = j.buf(taps[pos:pos + n])
+        T = j.buf(taps[pos : pos + n])
         c.L("k_quant_q8_1", Kernarg().ptr(S["TAPSQ"]).ptr(T).u32(n * 10240), n * 10240, 64)
 
         enq_absorb_from_q(c, S, Wb, o, pos, n)
         pos += n
-    j.img[S["EMB"]:S["EMB"] + 8192] = emb[0].tobytes()
-    j.img[S["MASK"]:S["MASK"] + 8192] = emb[1].tobytes()
-    j.img[S["ANCH"]:S["ANCH"] + 4] = np.uint32(anchor).tobytes()
-    n = chunks[-1]                     # last absorb (n_acc = 3) interleaved with the draft, as in a step
-    T = j.buf(np.concatenate([taps[pos:pos + n], np.zeros((8 - n, 10240), np.float32)]))
+    j.img[S["EMB"] : S["EMB"] + 8192] = emb[0].tobytes()
+    j.img[S["MASK"] : S["MASK"] + 8192] = emb[1].tobytes()
+    j.img[S["ANCH"] : S["ANCH"] + 4] = np.uint32(anchor).tobytes()
+    n = chunks[-1]  # last absorb (n_acc = 3) interleaved with the draft, as in a step
+    T = j.buf(np.concatenate([taps[pos : pos + n], np.zeros((8 - n, 10240), np.float32)]))
     enq_draft(c, S, Wb, o, pos + n, V, Hd, PCB, SCB, absorb=(pos, n, T))
     d = JOBS / "df_e2e"
     j.write(d / "job.bin")
-    np.savez(d / "meta.npz", taps=taps, emb=emb, cb=cbu, chunks=np.array(chunks), S=np.array(
-        [S[k] for k in sorted(S)]), Skeys=np.array(sorted(S)), seed=5)
+    np.savez(
+        d / "meta.npz",
+        taps=taps,
+        emb=emb,
+        cb=cbu,
+        chunks=np.array(chunks),
+        S=np.array([S[k] for k in sorted(S)]),
+        Skeys=np.array(sorted(S)),
+        seed=5,
+    )
     print("e2e job:", c.n + len(chunks), "launches, image", len(j.img) >> 20, "MiB")
 
 
@@ -327,8 +424,12 @@ def enq_absorb_from_q(c, S, Wb, o, pos0, n):
     c.gemv(S["TH"], Wb + o[0], S["TAPSQ"], 2048, 10240, 8192, 12800, 8)
     c.norm(8, S["THNQ"], Wb + o[1], hin0=S["TH"], hin1=S["TH"] + 8192)
     c.gemv(S["KV"], Wb + o[4], S["THNQ"], 2560, 2048, 10240, 2560, 8)
-    c.L("k_df_kv_ring", Kernarg().ptr(S["KV"]).ptr(S["KR"]).ptr(S["VR"]).ptr(Wb + o[5]).u32(pos0).u32(n),
-        8 * 16 * 64, 64)
+    c.L(
+        "k_df_kv_ring",
+        Kernarg().ptr(S["KV"]).ptr(S["KR"]).ptr(S["VR"]).ptr(Wb + o[5]).u32(pos0).u32(n),
+        8 * 16 * 64,
+        64,
+    )
 
 
 def e2e_check():
@@ -342,34 +443,47 @@ def e2e_check():
     V = E2E_V
     _, hdeq = q4_0_head(rng, V)
     taps, emb, cbu, chunks = m["taps"], m["emb"], m["cb"], m["chunks"]
-    Kr, Vr = [dict() for _ in range(5)], [dict() for _ in range(5)]
+    Kr, Vr = [{} for _ in range(5)], [{} for _ in range(5)]
     pos = 0
     for n in chunks:
-        P.absorb(w, taps[pos:pos + n], pos, Kr, Vr)
+        P.absorb(w, taps[pos : pos + n], pos, Kr, Vr)
         pos += n
     # ring check (bf16 ring)
     gk = Job.view(out, S["KR"], np.uint16, 5 * RING // 2).reshape(5, -1)
     gv = Job.view(out, S["VR"], np.uint16, 5 * RING // 2).reshape(5, -1)
-    unb = lambda h: (h.astype(np.uint32) << 16).view(np.float32)  # noqa: E731
-    live = list(range(max(0, pos - 2048), pos))                 # positions still in the ring
+    unb = lambda h: (h.astype(np.uint32) << 16).view(np.float32)
+    live = list(range(max(0, pos - 2048), pos))  # positions still in the ring
     sl = np.array([(p & 2047) for p in live])
     rk = np.array([[Kr[i][p] for p in live] for i in range(5)]).reshape(5, -1)
     rv = np.array([[Vr[i][p] for p in live] for i in range(5)]).reshape(5, -1)
-    gk = unb(gk[:, :2048 * 256].reshape(5, 2048, 256)[:, sl].reshape(5, -1))
-    gv = unb(gv[:, :2048 * 256].reshape(5, 2048, 256)[:, sl].reshape(5, -1))
-    print(f"absorb ({pos} tokens, {len(chunks)} chunks): K ring cos {cos(gk, rk):.6f} max abs {np.abs(gk - rk).max():.3e};"
-          f" V ring cos {cos(gv, rv):.6f} max abs {np.abs(gv - rv).max():.3e}")
+    gk = unb(gk[:, : 2048 * 256].reshape(5, 2048, 256)[:, sl].reshape(5, -1))
+    gv = unb(gv[:, : 2048 * 256].reshape(5, 2048, 256)[:, sl].reshape(5, -1))
+    print(
+        f"absorb ({pos} tokens, {len(chunks)} chunks): K ring cos {cos(gk, rk):.6f} max abs {np.abs(gk - rk).max():.3e};"
+        f" V ring cos {cos(gv, rv):.6f} max abs {np.abs(gv - rv).max():.3e}"
+    )
     e8 = np.concatenate([emb[:1], np.repeat(emb[1:2], 7, 0)])
     xf, hp = P.draft(w, e8, pos, Kr, Vr)
-    rnd = lambda a: unb(((a.astype(np.float32).view(np.uint32).astype(np.uint64) + 0x7FFF  # noqa: E731
-                          + ((a.astype(np.float32).view(np.uint32) >> 16) & 1)) >> 16).astype(np.uint16))
-    xf16, _ = P.draft(w, e8, pos, [{p: rnd(v) for p, v in d.items()} for d in Kr],
-                      [{p: rnd(v) for p, v in d.items()} for d in Vr])
+    rnd = lambda a: unb(
+        (
+            (
+                a.astype(np.float32).view(np.uint32).astype(np.uint64)
+                + 0x7FFF
+                + ((a.astype(np.float32).view(np.uint32) >> 16) & 1)
+            )
+            >> 16
+        ).astype(np.uint16)
+    )
+    xf16, _ = P.draft(
+        w, e8, pos, [{p: rnd(v) for p, v in d.items()} for d in Kr], [{p: rnd(v) for p, v in d.items()} for d in Vr]
+    )
     print(f"f32 reference with a bf16 ring vs f32 ring: x_final cos {cos(xf16[1:], xf[1:]):.6f}")
     gx = Job.view(out, S["X"], np.float32, 8 * 2048).reshape(8, 2048)
     ghp = Job.view(out, S["HP"], np.float32, 8 * 256).reshape(8, 256)
-    print(f"draft x_final rows 1..7: cos {cos(gx[1:], xf[1:]):.6f} max abs {np.abs(gx[1:] - xf[1:]).max():.3e}"
-          f" (per row min cos {min(cos(gx[r], xf[r]) for r in range(1, 8)):.6f})")
+    print(
+        f"draft x_final rows 1..7: cos {cos(gx[1:], xf[1:]):.6f} max abs {np.abs(gx[1:] - xf[1:]).max():.3e}"
+        f" (per row min cos {min(cos(gx[r], xf[r]) for r in range(1, 8)):.6f})"
+    )
     print(f"draft hp rows 1..7: cos {cos(ghp[1:], hp[1:]):.6f} max abs {np.abs(ghp[1:] - hp[1:]).max():.3e}")
     lg = xf[1:].astype(np.float64) @ hdeq.T.astype(np.float64)
     gti = Job.view(out, S["TI"], np.uint32, 7 * 16).reshape(7, 16)
@@ -377,8 +491,10 @@ def e2e_check():
     rti = np.array([np.lexsort((np.arange(V), -lg[r]))[:16] for r in range(7)])
     same = sum(len(set(gti[r]) & set(rti[r])) for r in range(7))
     top1 = sum(int(gti[r, 0] == rti[r, 0]) for r in range(7))
-    print(f"top-16 vs f32 reference: overlap {same}/112, top-1 {top1}/7, value max abs "
-          f"{np.abs(gtv - np.take_along_axis(lg, gti.astype(np.int64), 1)).max():.3e} (gpu ids, ref logits)")
+    print(
+        f"top-16 vs f32 reference: overlap {same}/112, top-1 {top1}/7, value max abs "
+        f"{np.abs(gtv - np.take_along_axis(lg, gti.astype(np.int64), 1)).max():.3e} (gpu ids, ref logits)"
+    )
     gout = Job.view(out, S["OUT"], np.uint32, 8)
     hp_ref = np.zeros((8, 256), np.float32)
     hp_ref[1:] = hp[1:]
@@ -387,20 +503,25 @@ def e2e_check():
     gpu_inputs_toks, _ = ref_walk(1234, ghp, gti, gtv, cbu[0], cbu[1], V)
     print("draft tokens GPU          :", list(gout))
     print("CPU walk on GPU inputs    :", gpu_inputs_toks, "bit-exact" if list(gout) == gpu_inputs_toks else "MISMATCH")
-    print("f32 reference pipeline    :", ref_toks, f"agree {sum(int(a == b) for a, b in zip(gout[1:], ref_toks[1:]))}/7")
+    print(
+        "f32 reference pipeline    :", ref_toks, f"agree {sum(int(a == b) for a, b in zip(gout[1:], ref_toks[1:]))}/7"
+    )
     st = os.environ.get("DF_ST", str(Path(BLOB).parent / "model.safetensors"))
     if Path(st).exists():
         wb = P.load_bf16(st)
-        wc = [cos(w["fc"], wb["fc"])] + [cos(w["layers"][i][k], wb["layers"][i][k]) for i in range(5)
-                                          for k in ("q_proj", "gate_proj", "down_proj")]
-        Kb, Vb = [dict() for _ in range(5)], [dict() for _ in range(5)]
+        wc = [cos(w["fc"], wb["fc"])] + [
+            cos(w["layers"][i][k], wb["layers"][i][k]) for i in range(5) for k in ("q_proj", "gate_proj", "down_proj")
+        ]
+        Kb, Vb = [{} for _ in range(5)], [{} for _ in range(5)]
         p0 = 0
         for n in chunks:
-            P.absorb(wb, taps[p0:p0 + n], p0, Kb, Vb)
+            P.absorb(wb, taps[p0 : p0 + n], p0, Kb, Vb)
             p0 += n
         xb, hb = P.draft(wb, e8, pos, Kb, Vb)
-        print(f"vs BF16 weights: Q8_0 weight cos min {min(wc):.6f}; x_final cos GPU {cos(gx[1:], xb[1:]):.6f}"
-              f" (f32 Q8_0 ref {cos(xf[1:], xb[1:]):.6f}); hp cos GPU {cos(ghp[1:], hb[1:]):.6f}")
+        print(
+            f"vs BF16 weights: Q8_0 weight cos min {min(wc):.6f}; x_final cos GPU {cos(gx[1:], xb[1:]):.6f}"
+            f" (f32 Q8_0 ref {cos(xf[1:], xb[1:]):.6f}); hp cos GPU {cos(ghp[1:], hb[1:]):.6f}"
+        )
 
 
 def time_build(n_acc=8, ring=512, reps=20):
@@ -411,20 +532,20 @@ def time_build(n_acc=8, ring=512, reps=20):
     o = P.offsets(blob)
     j = Job()
     c = Chain(j)
-    Wb = j.blob(blob[:o[6]], 4096)
+    Wb = j.blob(blob[: o[6]], 4096)
     V = 248320
     S = alloc_state(j, V)
     Hd = j.scratch(V * 1152)
     PCB, SCB = j.scratch(V * 512), j.scratch(V * 512)
     rng = np.random.default_rng(1)
-    j.img[S["TAPS"]:S["TAPS"] + 8 * 40960] = (rng.standard_normal(8 * 10240) * 0.5).astype(np.float32).tobytes()
-    j.img[S["EMB"]:S["EMB"] + 8192] = (rng.standard_normal(2048) * 0.1).astype(np.float32).tobytes()
-    j.img[S["MASK"]:S["MASK"] + 8192] = (rng.standard_normal(2048) * 0.1).astype(np.float32).tobytes()
-    for r in range(reps + 2):            # 2 warm-up steps
+    j.img[S["TAPS"] : S["TAPS"] + 8 * 40960] = (rng.standard_normal(8 * 10240) * 0.5).astype(np.float32).tobytes()
+    j.img[S["EMB"] : S["EMB"] + 8192] = (rng.standard_normal(2048) * 0.1).astype(np.float32).tobytes()
+    j.img[S["MASK"] : S["MASK"] + 8192] = (rng.standard_normal(2048) * 0.1).astype(np.float32).tobytes()
+    for r in range(reps + 2):  # 2 warm-up steps
         if r == 2:
             c.mark = True
         n0 = c.n
-        if not os.environ.get("DF_IL"):     # DF_IL=1: absorb interleaved with the layer-0 prefix (no gain: 516 vs 517 us)
+        if not os.environ.get("DF_IL"):  # DF_IL=1: absorb interleaved with the layer-0 prefix (no gain: 516 vs 517 us)
             enq_absorb(c, S, Wb, o, ring - n_acc, n_acc)
             enq_draft(c, S, Wb, o, ring, V, Hd, PCB, SCB)
         else:
@@ -432,8 +553,10 @@ def time_build(n_acc=8, ring=512, reps=20):
         na, nd = 5, c.n - n0 - 5
     d = JOBS / "df_time"
     j.write(d / "job.bin")
-    print(f"time job: {reps} steps (n_acc={n_acc}, ring_end={ring}), {na} absorb + {nd} draft dispatches/step;"
-          f" WALL_NS / {reps} = us per step")
+    print(
+        f"time job: {reps} steps (n_acc={n_acc}, ring_end={ring}), {na} absorb + {nd} draft dispatches/step;"
+        f" WALL_NS / {reps} = us per step"
+    )
 
 
 if __name__ == "__main__":

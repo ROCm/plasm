@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """CPU unit tests for GLM-5.3 744B gfx950 (CDNA4) kernels via rocjitsu (mi350x)."""
+
 import math
 import struct
 from pathlib import Path
+
 import numpy as np
 import pytest
+
 from tests.rocjitsu.harness import RocjitsuKFD
 
 BUILD = Path(__file__).resolve().parent / "build"
@@ -28,7 +31,7 @@ def decode_e4m3fn_table() -> np.ndarray:
         exp = (b >> 3) & 0xF
         mant = b & 7
         if exp == 0:
-            tbl[b] = s * (mant * (2.0 ** -9))
+            tbl[b] = s * (mant * (2.0**-9))
         else:
             tbl[b] = s * (2.0 ** (exp - 7)) * (1.0 + mant / 8.0)
     return tbl
@@ -50,7 +53,8 @@ def test_gfx950_rmsnorm_bf16(kfd):
         x = rng.standard_normal(dim).astype(np.float32)
         w_u16 = f32_to_bf16_u16(rng.uniform(0.5, 1.5, dim))
         y_buf, x_buf, w_buf = kfd.alloc(dim * 4), kfd.alloc(dim * 4), kfd.alloc(dim * 2)
-        x_buf.write_array(x); w_buf.write_array(w_u16)
+        x_buf.write_array(x)
+        w_buf.write_array(w_u16)
         ka = struct.pack("<QQQIf", y_buf.va, x_buf.va, w_buf.va, dim, 1e-5)
         kfd.dispatch(kbuf, ka, grid_x=256, block_x=256, lds_bytes=16)
         got = y_buf.read_array(np.float32, dim).astype(np.float64)
@@ -62,16 +66,20 @@ def test_gfx950_rmsnorm_bf16(kfd):
 def test_gfx950_gemv_fp8(kfd):
     rng = np.random.default_rng(12)
     M, K = 160, 256
-    w = (rng.integers(0, 127, size=(M, K), dtype=np.uint8) |
-         (rng.integers(0, 2, size=(M, K), dtype=np.uint8) << 7)).astype(np.uint8)
+    w = (
+        rng.integers(0, 127, size=(M, K), dtype=np.uint8) | (rng.integers(0, 2, size=(M, K), dtype=np.uint8) << 7)
+    ).astype(np.uint8)
     s = rng.uniform(0.01, 0.2, size=((M + 127) // 128, K // 128)).astype(np.float32)
     x = rng.standard_normal(K).astype(np.float32)
 
     kbuf = kfd.load_kernel(BUILD / "k_glm_gemv_fp8.bin")
     yb, wb, sb, xb = kfd.alloc(M * 4), kfd.alloc(w.nbytes), kfd.alloc(s.nbytes), kfd.alloc(x.nbytes)
-    wb.write_array(w.ravel()); sb.write_array(s.ravel()); xb.write_array(x)
-    kfd.dispatch(kbuf, struct.pack("<QQQQII", yb.va, wb.va, sb.va, xb.va, M, K),
-                 grid_x=M * 64, block_x=64, lds_bytes=512)
+    wb.write_array(w.ravel())
+    sb.write_array(s.ravel())
+    xb.write_array(x)
+    kfd.dispatch(
+        kbuf, struct.pack("<QQQQII", yb.va, wb.va, sb.va, xb.va, M, K), grid_x=M * 64, block_x=64, lds_bytes=512
+    )
     got = yb.read_array(np.float32, M).astype(np.float64)
     s_exp = np.repeat(np.repeat(s.astype(np.float64), 128, axis=0)[:M], 128, axis=1)
     ref = (E4M3_TBL[w] * s_exp) @ x.astype(np.float64)
@@ -87,9 +95,12 @@ def test_gfx950_gemv_mxfp4(kfd):
 
     kbuf = kfd.load_kernel(BUILD / "k_glm_gemv_mxfp4.bin")
     yb, wb, sb, xb = kfd.alloc(M * 4), kfd.alloc(w.nbytes), kfd.alloc(s.nbytes), kfd.alloc(x.nbytes)
-    wb.write_array(w.ravel()); sb.write_array(s.ravel()); xb.write_array(x)
-    kfd.dispatch(kbuf, struct.pack("<QQQQII", yb.va, wb.va, sb.va, xb.va, M, K),
-                 grid_x=M * 64, block_x=64, lds_bytes=32)
+    wb.write_array(w.ravel())
+    sb.write_array(s.ravel())
+    xb.write_array(x)
+    kfd.dispatch(
+        kbuf, struct.pack("<QQQQII", yb.va, wb.va, sb.va, xb.va, M, K), grid_x=M * 64, block_x=64, lds_bytes=32
+    )
     got = yb.read_array(np.float32, M).astype(np.float64)
 
     lo = w & 0xF
@@ -111,9 +122,9 @@ def test_gfx950_gemv_bf16(kfd):
 
     kbuf = kfd.load_kernel(BUILD / "k_glm_gemv_bf16.bin")
     yb, wb, xb = kfd.alloc(M * 4), kfd.alloc(w_u16.nbytes), kfd.alloc(x.nbytes)
-    wb.write_array(w_u16.ravel()); xb.write_array(x)
-    kfd.dispatch(kbuf, struct.pack("<QQQII", yb.va, wb.va, xb.va, M, K),
-                 grid_x=M * 64, block_x=64, lds_bytes=0)
+    wb.write_array(w_u16.ravel())
+    xb.write_array(x)
+    kfd.dispatch(kbuf, struct.pack("<QQQII", yb.va, wb.va, xb.va, M, K), grid_x=M * 64, block_x=64, lds_bytes=0)
     got = yb.read_array(np.float32, M).astype(np.float64)
     ref = bf16_u16_to_f64(w_u16) @ x.astype(np.float64)
     np.testing.assert_allclose(got, ref, atol=2e-4, rtol=2e-4)
@@ -141,9 +152,16 @@ def test_gfx950_mla_rope_and_decode(kfd):
         q_b = rng.standard_normal((n_heads, 256)).astype(np.float32)
         kv_a = rng.standard_normal(576).astype(np.float32)
         kv_b = rng.standard_normal((n_heads, 448)).astype(np.float32)
-        q_buf.write_array(q_b.ravel()); kva_buf.write_array(kv_a); kvb_buf.write_array(kv_b.ravel())
-        kfd.dispatch(k_rope, struct.pack("<QQQQQII", q_buf.va, kva_buf.va, kvb_buf.va, kc_k.va, kc_v.va, pos, n_heads),
-                     grid_x=n_heads * 64, block_x=64, lds_bytes=0)
+        q_buf.write_array(q_b.ravel())
+        kva_buf.write_array(kv_a)
+        kvb_buf.write_array(kv_b.ravel())
+        kfd.dispatch(
+            k_rope,
+            struct.pack("<QQQQQII", q_buf.va, kva_buf.va, kvb_buf.va, kc_k.va, kc_v.va, pos, n_heads),
+            grid_x=n_heads * 64,
+            block_x=64,
+            lds_bytes=0,
+        )
 
         cos = np.cos(pos * inv_freq)
         sin = np.sin(pos * inv_freq)
@@ -160,14 +178,20 @@ def test_gfx950_mla_rope_and_decode(kfd):
             ref_k[pos, h, 192:] = kpe_rot
             ref_v[pos, h, :] = kv_b[h, 192:]
 
-        kfd.dispatch(k_dec, struct.pack("<QQQQII", out_buf.va, q_buf.va, kc_k.va, kc_v.va, pos, n_heads),
-                     grid_x=n_heads * 256, block_x=256, lds_bytes=16)
+        kfd.dispatch(
+            k_dec,
+            struct.pack("<QQQQII", out_buf.va, q_buf.va, kc_k.va, kc_v.va, pos, n_heads),
+            grid_x=n_heads * 256,
+            block_x=256,
+            lds_bytes=16,
+        )
         got = out_buf.read_array(np.float32, n_heads * 256).reshape(n_heads, 256).astype(np.float64)
         for h in range(n_heads):
-            scores = (ref_k[:pos + 1, h, :] @ q_ref[h]) * 0.0625
+            scores = (ref_k[: pos + 1, h, :] @ q_ref[h]) * 0.0625
             scores -= scores.max()
-            p = np.exp(scores); p /= p.sum()
-            np.testing.assert_allclose(got[h], p @ ref_v[:pos + 1, h, :], atol=2e-4, rtol=2e-4)
+            p = np.exp(scores)
+            p /= p.sum()
+            np.testing.assert_allclose(got[h], p @ ref_v[: pos + 1, h, :], atol=2e-4, rtol=2e-4)
 
 
 def test_gfx950_router_swiglu_resadd_argmax(kfd):
@@ -177,9 +201,11 @@ def test_gfx950_router_swiglu_resadd_argmax(kfd):
     bias = rng.standard_normal(256).astype(np.float32) * 0.1
     k_rtr = kfd.load_kernel(BUILD / "k_glm_router.bin")
     idb, wb, lgb, bib = kfd.alloc(32), kfd.alloc(32), kfd.alloc(1024), kfd.alloc(1024)
-    lgb.write_array(logits); bib.write_array(bias)
-    kfd.dispatch(k_rtr, struct.pack("<QQQQfI", idb.va, wb.va, lgb.va, bib.va, 2.5, 0),
-                 grid_x=64, block_x=64, lds_bytes=0)
+    lgb.write_array(logits)
+    bib.write_array(bias)
+    kfd.dispatch(
+        k_rtr, struct.pack("<QQQQfI", idb.va, wb.va, lgb.va, bib.va, 2.5, 0), grid_x=64, block_x=64, lds_bytes=0
+    )
     scores = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
     top8 = np.argsort(-(scores + bias.astype(np.float64)))[:8]
     ref_w = scores[top8]
@@ -193,18 +219,24 @@ def test_gfx950_router_swiglu_resadd_argmax(kfd):
     u = rng.standard_normal(N).astype(np.float32)
     k_sw = kfd.load_kernel(BUILD / "k_swiglu.bin")
     ob, gb, ub = kfd.alloc(N * 4), kfd.alloc(N * 4), kfd.alloc(N * 4)
-    gb.write_array(g); ub.write_array(u)
+    gb.write_array(g)
+    ub.write_array(u)
     kfd.dispatch(k_sw, struct.pack("<QQQII", ob.va, gb.va, ub.va, N, 0), grid_x=N, block_x=256, lds_bytes=0)
     gd = g.astype(np.float64)
-    np.testing.assert_allclose(ob.read_array(np.float32, N).astype(np.float64),
-                               (gd / (1.0 + np.exp(-gd))) * u.astype(np.float64), atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(
+        ob.read_array(np.float32, N).astype(np.float64),
+        (gd / (1.0 + np.exp(-gd))) * u.astype(np.float64),
+        atol=1e-5,
+        rtol=1e-5,
+    )
 
     # Res add
     k_ra = kfd.load_kernel(BUILD / "k_glm_res_add.bin")
     a = rng.standard_normal(512).astype(np.float32)
     b = rng.standard_normal(512).astype(np.float32)
     ab, bb = kfd.alloc(512 * 4), kfd.alloc(512 * 4)
-    ab.write_array(a); bb.write_array(b)
+    ab.write_array(a)
+    bb.write_array(b)
     kfd.dispatch(k_ra, struct.pack("<QQII", ab.va, bb.va, 512, 0), grid_x=512, block_x=256, lds_bytes=0)
     np.testing.assert_allclose(ab.read_array(np.float32, 512), a + b, atol=1e-6)
 

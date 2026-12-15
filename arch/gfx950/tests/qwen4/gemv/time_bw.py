@@ -15,6 +15,7 @@ One 300 MB weight pool (> 256 MB MALL; content zero, it does not change the
 time). Each launch takes the next disjoint region of the pool, so the weights
 come from HBM as in the engine. Rows of ktime.py: per binary and shape (blob offset), in the shape order above.
 """
+
 import sys
 from pathlib import Path
 
@@ -22,7 +23,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 POOL = 300 << 20
 PASSES = 8
@@ -39,7 +40,7 @@ def main():
         x = np.zeros((4, 256, 40), np.uint8)
         x[:, :, 8:] = rng.integers(0, 256, (4, 256, 32))
         x[:, :, 0:4] = np.frombuffer(np.float32(0.01).tobytes(), np.uint8)
-        xs.append(j.buf(x))          # 4 tokens x 10240 B (K up to 8192)
+        xs.append(j.buf(x))  # 4 tokens x 10240 B (K up to 8192)
     yb = j.buf(4 * 12288 * 4 + 4096)
     # one blob copy per (binary, shape): ktime.py keys rows by blob offset + grid
     kb = [({sh: j.blob(Path(b).read_bytes()) for sh in range(4)}, mode) for b, mode in kern]

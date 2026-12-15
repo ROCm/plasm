@@ -12,6 +12,7 @@ Runs anywhere (stdlib). Checks:
   4. scores: the f32 emulation of k_qsa_score stays inside score_ref's bound; -0 never appears.
   5. check_select.check on a synthetic dump (kernel emulation) passes, and its --plant corruption fails.
   6. planted bugs (bitonic <=, radix highest-column ties, wrong slot, missing relu) are each caught."""
+
 import math
 import os
 import random
@@ -20,11 +21,19 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import check_select  # noqa: E402
-import qsa_dump  # noqa: E402
-from qsa_common import IDX_SCALE, f16, f32, ncols_of, nv_of  # noqa: E402
-from ref_select import (NEG_INF, TOPB, bitonic_llama, next_pow2, okey, radix_llama, row_values,  # noqa: E402
-                        score_ref, select_ref)
+import check_select
+import qsa_dump
+from qsa_common import IDX_SCALE, f16, f32, ncols_of, nv_of
+from ref_select import (
+    NEG_INF,
+    TOPB,
+    bitonic_llama,
+    okey,
+    radix_llama,
+    row_values,
+    score_ref,
+    select_ref,
+)
 
 FAILS = []
 
@@ -80,7 +89,7 @@ def radix_kernel(srow, nv, bug=None):
                     lane = ((c - w * seg) % 128) // 4
                     hist[(key >> shift) & 255][lane] += 1
         htot = [sum(h) for h in hist]
-        lsum = [sum(htot[8 * l: 8 * l + 8]) for l in range(32)]
+        lsum = [sum(htot[8 * l : 8 * l + 8]) for l in range(32)]
         cand, tc, hc, tend = [-1] * 32, [0] * 32, [0] * 32, [0] * 32
         for l in range(32):
             t = sum(lsum[i] for i in range(l + 1, 32))
@@ -127,7 +136,7 @@ def radix_kernel(srow, nv, bug=None):
                     tt += ti
             base += 512
     n_acc = sum(1 for c in out if c is not None)
-    return thr, rank, out[:n_acc]   # slot order as written; a gap (None) is a kernel bug
+    return thr, rank, out[:n_acc]  # slot order as written; a gap (None) is a kernel bug
 
 
 # ---------------------------------------------------------------- 1. bitonic
@@ -159,8 +168,10 @@ def test_bitonic(rng):
                 pos = sorted(i for i in a[:ntop])
                 low = sorted(range(ncols), key=lambda c: (-x[c], c))[:ntop]
                 if pos != low:
-                    print(f"   ncols {ncols}: bitonic tie order differs from lowest-column order "
-                          f"({len(set(pos) ^ set(low))} columns): the emulation matters")
+                    print(
+                        f"   ncols {ncols}: bitonic tie order differs from lowest-column order "
+                        f"({len(set(pos) ^ set(low))} columns): the emulation matters"
+                    )
     print(f"   {n_cases} cases")
 
 
@@ -178,14 +189,16 @@ def test_radix(rng):
             elif kind == "dups":
                 srow = [f32(rng.choice((0.0, 0.25, 0.5, 3.0))) for _ in range(nv)]
             else:
-                srow = [f32(rng.uniform(1.0, 1.0 + 2 ** -10)) for _ in range(nv)]
+                srow = [f32(rng.uniform(1.0, 1.0 + 2**-10)) for _ in range(nv)]
             x = row_values(srow, nv, ncols)
             thr, rank, ids = radix_llama(x, TOPB)
             order = sorted(range(ncols), key=lambda c: (-okey(x[c]), c))[:TOPB]
             expect(ids == sorted(order), f"radix_llama != sort nv {nv} {kind}")
             thr_k, rank_k, ids_k = radix_kernel(srow, nv)
-            expect((thr_k, rank_k) == (thr, rank), f"kernel radix threshold/rank nv {nv} {kind}: "
-                   f"{(hex(thr_k), rank_k)} vs {(hex(thr), rank)}")
+            expect(
+                (thr_k, rank_k) == (thr, rank),
+                f"kernel radix threshold/rank nv {nv} {kind}: {(hex(thr_k), rank_k)} vs {(hex(thr), rank)}",
+            )
             expect(ids_k == ids, f"kernel radix ids nv {nv} {kind}")
             n_cases += 1
             if kind == "zeros" and sum(1 for v in srow if v > 0) < TOPB:
@@ -255,8 +268,10 @@ def test_scores(rng):
 def write_dump(path, pos0, nrows, nv, ncols, tie, q, keys, scores_rows, sel_rows):
     stride = (nv + 63) // 64 * 64 + 64
     with open(path, "wb") as f:
+
         def sec(name, data):
             f.write(struct.pack("<I", len(name)) + name.encode() + struct.pack("<Q", len(data)) + data)
+
         sec("params", struct.pack("<8I", pos0, nrows, stride, nv, ncols, tie, 0, 0))
         sec("iq", struct.pack("<%df" % (nrows * 512), *[v for b in q for h in b for v in h]))
         sec("ip", struct.pack("<%de" % (nv * 128), *[v for k in keys for v in k]))
@@ -284,7 +299,7 @@ def test_checker(rng):
                 sels.append(((nvb, nvb, 0, 0), []))
             elif ncols <= 1024:
                 x = row_values(row, nvb, ncols)
-                ids = sorted(i for i in bitonic_kernel(x, ncols)[:min(ncols, 512)] if i < nvb)
+                ids = sorted(i for i in bitonic_kernel(x, ncols)[: min(ncols, 512)] if i < nvb)
                 sels.append(((len(ids), nvb, 1, 0), ids))
             else:
                 thr, rank, ids = radix_kernel(row, nvb)
@@ -302,8 +317,7 @@ def test_checker(rng):
             x = rows[-1]
             nvb = nv_of(pos0 + nrows - 1)
             thr, rank, ids = radix_kernel(x, nvb)
-            bad = [c for c in range(nvb) if okey(x[c]) > thr] + \
-                  [c for c in range(nvb) if okey(x[c]) == thr][-rank:]
+            bad = [c for c in range(nvb) if okey(x[c]) > thr] + [c for c in range(nvb) if okey(x[c]) == thr][-rank:]
             expect(sorted(bad) != ids, "planted highest-column ties not different")
             try:
                 bad_ids = radix_kernel(x, nvb, bug="slot")[2]
@@ -314,8 +328,7 @@ def test_checker(rng):
         if modes[-1] == 1:
             nvb = nv_of(pos0 + nrows - 1)
             x = row_values(rows[-1], nvb, ncols)
-            expect(bitonic_kernel(x, ncols, buggy=True) != bitonic_llama(x, ncols),
-                   "planted bitonic <= not caught")
+            expect(bitonic_kernel(x, ncols, buggy=True) != bitonic_llama(x, ncols), "planted bitonic <= not caught")
         os.unlink(path)
         print(f"   nv {nv} nrows {nrows} tie {tie}: modes {modes}, worst {worst:.3f} of bound, near-tie diffs {near}")
 

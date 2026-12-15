@@ -11,6 +11,7 @@ engine does (81 distinct layers' weights per step). Activations rotate over
 8 sets. Each kernel is launched once per chain (outputs feed the next kernel).
 ktime rows in order: comb_norm, k8192, up_mix (old) / dn_b4, up_mix2 (new).
 """
+
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 KG = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
@@ -31,19 +32,33 @@ M = 260
 def main():
     rng = np.random.default_rng(11)
     j = Job()
-    kb = {n: j.blob((KM / f"{n}.bin").read_bytes()) for n in
-          ["k_hc_comb_norm", "k_hc_up_mix_b4", "k_hc_dn_b4", "k_hc_up_mix2_b4"]}
+    kb = {
+        n: j.blob((KM / f"{n}.bin").read_bytes())
+        for n in ["k_hc_comb_norm", "k_hc_up_mix_b4", "k_hc_dn_b4", "k_hc_up_mix2_b4"]
+    }
     kb["k8192"] = j.blob((KG / "k_gemv_q8_b4_k8192.bin").read_bytes())
     wsz_d, wsz_u = M * 8704, 8192 * 272
-    wd = j.buf(rng.integers(0, 256, NSET * wsz_d, dtype=np.uint8) & 0x3F)   # small d (f16 < 2), any qs
+    wd = j.buf(rng.integers(0, 256, NSET * wsz_d, dtype=np.uint8) & 0x3F)  # small d (f16 < 2), any qs
     wu = j.buf(rng.integers(0, 256, NSET * wsz_u, dtype=np.uint8) & 0x3F)
     acts = []
     for _ in range(NACT):
-        f = lambda n: j.buf(rng.standard_normal(n).astype(np.float32))  # noqa: E731
-        acts.append(dict(res=f(4 * 8192), bo=f(4 * 2048), lo=f(4 * 512), so=f(4 * 2048),
-                         sg=f(16), nw=j.buf(rng.uniform(0.5, 1.5, 8192).astype(np.float32)),
-                         xn=j.buf(4 * 8192 * 4), q8=j.buf(4 * 4 * 2560), rn=j.buf(4 * 8192 * 4),
-                         P=j.buf(4 * 4 * 2048), cur=j.buf(4 * 2048 * 4), cq=j.buf(4 * 2560)))
+        f = lambda n: j.buf(rng.standard_normal(n).astype(np.float32))
+        acts.append(
+            {
+                "res": f(4 * 8192),
+                "bo": f(4 * 2048),
+                "lo": f(4 * 512),
+                "so": f(4 * 2048),
+                "sg": f(16),
+                "nw": j.buf(rng.uniform(0.5, 1.5, 8192).astype(np.float32)),
+                "xn": j.buf(4 * 8192 * 4),
+                "q8": j.buf(4 * 4 * 2560),
+                "rn": j.buf(4 * 8192 * 4),
+                "P": j.buf(4 * 4 * 2048),
+                "cur": j.buf(4 * 2048 * 4),
+                "cq": j.buf(4 * 2560),
+            }
+        )
     for s in range(NSET):
         a = acts[s % NACT]
         ka = Kernarg().ptr(a["res"]).ptr(a["bo"]).ptr(a["lo"] + 1024).ptr(a["so"]).ptr(a["sg"])
@@ -55,7 +70,7 @@ def main():
         j.launch(kb["k_hc_up_mix_b4"], ka, grid_x=64 * 1024, block_x=1024, lds=1792)
     for s in range(NSET):
         a = acts[s % NACT]
-        s2 = (s + NSET // 2) % NSET                 # other weight sets than the old chain's last reads
+        s2 = (s + NSET // 2) % NSET  # other weight sets than the old chain's last reads
         ka = Kernarg().ptr(a["res"]).ptr(a["bo"]).ptr(a["lo"] + 1024).ptr(a["so"]).ptr(a["sg"])
         ka = ka.ptr(a["nw"]).ptr(a["xn"]).ptr(a["rn"]).ptr(wd + s2 * wsz_d).ptr(a["P"]).u32(M).u32(EPS_BITS)
         j.launch(kb["k_hc_dn_b4"], ka, grid_x=16 * ((M + 15) // 16) * 256, block_x=256, lds=2560)

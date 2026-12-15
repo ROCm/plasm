@@ -5,19 +5,21 @@ Plasm's kfd_enqueue sets COMPUTE_PGM_LO/RSRC1/RSRC2 from the descriptor, passes 
 USER_DATA_0/1 and launches a 1-D grid (TGID X only, wave32). So the descriptor must enable exactly the kernarg
 user SGPR pair, workgroup id X, wave32, and no scratch. Prints VGPRs, SGPRs, static LDS, code bytes and the
 VGPR-limited waves per SIMD (gfx11.5: 1536 VGPRs per lane per SIMD for wave32, at most 16 waves)."""
+
 import struct
 import sys
+from pathlib import Path
 
 SLOT = 0x2000  # KSLOT_QSA_SLOT_SIZE
 
 
 def main():
     path = sys.argv[1]
-    b = open(path, "rb").read()
+    b = Path(path).read_bytes()
     lds_s, priv, karg = struct.unpack_from("<III", b, 0)
-    entry, = struct.unpack_from("<q", b, 0x10)
-    rsrc3, rsrc1, rsrc2 = struct.unpack_from("<III", b, 0x2C)
-    props, = struct.unpack_from("<H", b, 0x38)
+    (entry,) = struct.unpack_from("<q", b, 0x10)
+    _rsrc3, rsrc1, rsrc2 = struct.unpack_from("<III", b, 0x2C)
+    (props,) = struct.unpack_from("<H", b, 0x38)
     errs = []
     if entry != 256:
         errs.append(f"entry offset {entry}")
@@ -47,8 +49,10 @@ def main():
     if len(b) > SLOT:
         errs.append(f"blob {len(b)} B > slot {SLOT} B")
     waves = min(16, 1536 // vgpr)
-    print(f"{path.rsplit('/', 1)[-1]}: code {code} B, VGPRs {vgpr} (waves/SIMD <= {waves}), "
-          f"kernarg {karg} B, static LDS {lds_s} B, rsrc1 0x{rsrc1:08x} rsrc2 0x{rsrc2:08x} props 0x{props:04x}")
+    print(
+        f"{path.rsplit('/', 1)[-1]}: code {code} B, VGPRs {vgpr} (waves/SIMD <= {waves}), "
+        f"kernarg {karg} B, static LDS {lds_s} B, rsrc1 0x{rsrc1:08x} rsrc2 0x{rsrc2:08x} props 0x{props:04x}"
+    )
     if errs:
         for e in errs:
             print("  DESCRIPTOR ERROR:", e)

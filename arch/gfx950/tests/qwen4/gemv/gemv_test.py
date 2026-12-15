@@ -12,6 +12,7 @@ References follow the gfx1201 kernel semantics and the GGML block formats
 (Q8_0 34 B, Q4_0 18 B, Q5_K 176 B, BF16, F32) and the engine Q8_1 layout
 (40 B: f32 d, f32 s = d * sum(q), int8 q[32]).
 """
+
 import sys
 from pathlib import Path
 
@@ -19,10 +20,10 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
-NEG_BIG = np.frombuffer(np.uint32(0xF1000000).tobytes(), np.float32)[0]   # -2^99
+NEG_BIG = np.frombuffer(np.uint32(0xF1000000).tobytes(), np.float32)[0]  # -2^99
 
 
 # ----------------------------------------------------------------------------
@@ -46,8 +47,8 @@ def gen_q4_0(rng, M, K):
     raw = np.zeros((M, nb, 18), np.uint8)
     raw[:, :, 0:2] = d.view(np.uint8).reshape(M, nb, 2)
     raw[:, :, 2:] = qs
-    n = np.concatenate([qs & 15, qs >> 4], axis=2).astype(np.float64)   # elems 0..15 lo, 16..31 hi
-    return raw.reshape(M, nb * 18), d.astype(np.float64), n   # n: unsigned nibbles (M, nb, 32)
+    n = np.concatenate([qs & 15, qs >> 4], axis=2).astype(np.float64)  # elems 0..15 lo, 16..31 hi
+    return raw.reshape(M, nb * 18), d.astype(np.float64), n  # n: unsigned nibbles (M, nb, 32)
 
 
 def gen_q8_1(rng, n_tok, K):
@@ -75,7 +76,8 @@ def gen_q5k(rng, M, K):
     sc = raw[:, :, 4:16].astype(np.int64)
     qh = raw[:, :, 16:48].astype(np.int64)
     qs = raw[:, :, 48:176].astype(np.int64)
-    scale = np.zeros((M, ns, 8)); mn = np.zeros((M, ns, 8))
+    scale = np.zeros((M, ns, 8))
+    mn = np.zeros((M, ns, 8))
     for j in range(8):
         if j < 4:
             scale[:, :, j] = sc[:, :, j] & 63
@@ -85,7 +87,7 @@ def gen_q5k(rng, M, K):
             mn[:, :, j] = (sc[:, :, j + 4] >> 4) | ((sc[:, :, j] >> 6) << 4)
     q5 = np.zeros((M, ns, 8, 32))
     for j in range(4):
-        ql = qs[:, :, 32 * j:32 * j + 32]
+        ql = qs[:, :, 32 * j : 32 * j + 32]
         q5[:, :, 2 * j] = (ql & 15) + ((qh >> (2 * j)) & 1) * 16
         q5[:, :, 2 * j + 1] = (ql >> 4) + ((qh >> (2 * j + 1)) & 1) * 16
     ds = d.astype(np.float64)[:, :, None] * scale
@@ -109,12 +111,15 @@ def ref_q4_q81(d, n, xd, xs, xq):
 
 def ref_q5k_q81(ds, dm, q5, xd, xs, xq):
     T = xd.shape[0]
-    M, ns = ds.shape[:2]
-    xd = xd.reshape(T, ns, 8); xs = xs.reshape(T, ns, 8); xq = xq.reshape(T, ns, 8, 32)
+    _M, ns = ds.shape[:2]
+    xd = xd.reshape(T, ns, 8)
+    xs = xs.reshape(T, ns, 8)
+    xq = xq.reshape(T, ns, 8, 32)
     dot = np.einsum("msjl,tsjl->tmsj", q5, xq)
     y = (ds[None] * xd[:, None] * dot - dm[None] * xs[:, None]).sum(axis=(2, 3))
-    ab = (ds[None] * np.abs(xd[:, None]) * np.einsum("msjl,tsjl->tmsj", q5, np.abs(xq))
-          + np.abs(dm[None] * xs[:, None])).sum(axis=(2, 3))
+    ab = (
+        ds[None] * np.abs(xd[:, None]) * np.einsum("msjl,tsjl->tmsj", q5, np.abs(xq)) + np.abs(dm[None] * xs[:, None])
+    ).sum(axis=(2, 3))
     return y, ab
 
 
@@ -167,6 +172,7 @@ def case(name):
     def deco(f):
         CASES.append((name, f))
         return f
+
     return deco
 
 
@@ -185,19 +191,21 @@ def mk_gemv_q8(M, K, seed):
     def f(c):
         rng = np.random.default_rng(seed)
         Wraw, Wdeq = gen_q8_0(rng, M, K)
-        xraw, xd, xs, xq = gen_q8_1(rng, 1, K)
+        xraw, xd, _xs, xq = gen_q8_1(rng, 1, K)
         ref, ab = ref_q8_q81(Wdeq, xd, xq)
-        w = c.inp(Wraw); x = c.inp(xraw); y = c.out(M * 4)
-        c.j.launch(c.k("k_gemv_q8"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K),
-                   grid_x=M * 32, block_x=64)
-        return lambda out: cmp_float(f"k_gemv_q8 M={M} K={K}", Job.view(out, y, np.float32, M),
-                                     ref[0], ab[0], guard_ok(out, y, M * 4))
+        w = c.inp(Wraw)
+        x = c.inp(xraw)
+        y = c.out(M * 4)
+        c.j.launch(c.k("k_gemv_q8"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K), grid_x=M * 32, block_x=64)
+        return lambda out: cmp_float(
+            f"k_gemv_q8 M={M} K={K}", Job.view(out, y, np.float32, M), ref[0], ab[0], guard_ok(out, y, M * 4)
+        )
+
     return f
 
 
 for _M, _K in [(260, 8192), (256, 8192), (8192, 256), (64, 2048), (6, 768)]:
     case(f"q8/{_M}x{_K}")(mk_gemv_q8(_M, _K, 100 + _M + _K))
-
 
 
 def ystrided_out(c, n_tok, M, ys):
@@ -209,7 +217,7 @@ def y_untouched_ok(out, off, n_tok, M, ys, guard=256):
     """All bytes of the region that are not y[t, 0..M-1] must still be 0xFF."""
     b = np.frombuffer(out, np.uint8, count=n_tok * ys + guard, offset=off).copy()
     for t in range(n_tok):
-        b[t * ys:t * ys + M * 4] = 0xFF
+        b[t * ys : t * ys + M * 4] = 0xFF
     return bool((b == 0xFF).all())
 
 
@@ -218,7 +226,7 @@ def x_strided(raw, xs):
     n_tok, nb = raw.shape
     buf = np.zeros(n_tok * xs, np.uint8)
     for t in range(n_tok):
-        buf[t * xs:t * xs + nb] = raw[t]
+        buf[t * xs : t * xs + nb] = raw[t]
     return buf
 
 
@@ -230,6 +238,7 @@ def bf16_round(a):
 
 def mk_dense(kname, fmt, M, K, n_tok, ys, xs, seed):
     """F32 / BF16 GEMV; n_tok = 0 -> B=1 mode (y_stride = 0)."""
+
     def f(c):
         rng = np.random.default_rng(seed)
         W = rng.standard_normal((M, K)).astype(np.float32)
@@ -246,21 +255,35 @@ def mk_dense(kname, fmt, M, K, n_tok, ys, xs, seed):
         xo = c.inp(x_strided(x.view(np.uint8).reshape(T, K * 4), xs))
         ysb = ys if n_tok else M * 4
         y = c.out(T * ysb)
-        c.j.launch(c.k(kname), Kernarg().ptr(y).ptr(w).ptr(xo).u32(M).u32(K)
-                   .u32(ys if n_tok else 0).u32(xs).u32(n_tok), grid_x=M * 64, block_x=64)
+        c.j.launch(
+            c.k(kname),
+            Kernarg().ptr(y).ptr(w).ptr(xo).u32(M).u32(K).u32(ys if n_tok else 0).u32(xs).u32(n_tok),
+            grid_x=M * 64,
+            block_x=64,
+        )
         nm = f"{kname} M={M} K={K} n_tok={n_tok}"
-        return lambda out: cmp_float(nm, read_y(out, y, T, M, ysb), ref, ab,
-                                     y_untouched_ok(out, y, T, M, ysb))
+        return lambda out: cmp_float(nm, read_y(out, y, T, M, ysb), ref, ab, y_untouched_ok(out, y, T, M, ysb))
+
     return f
 
 
-for _M, _K, _n, _ys, _xs, _sd in [(1, 2048, 0, 0, 8192, 1), (5, 384, 0, 0, 1536, 2),
-                                  (1, 2048, 4, 16, 8192, 3), (1, 2048, 5, 16, 8192, 4),
-                                  (3, 384, 6, 16, 1600, 5), (256, 2048, 4, 1024, 8192, 6)]:
+for _M, _K, _n, _ys, _xs, _sd in [
+    (1, 2048, 0, 0, 8192, 1),
+    (5, 384, 0, 0, 1536, 2),
+    (1, 2048, 4, 16, 8192, 3),
+    (1, 2048, 5, 16, 8192, 4),
+    (3, 384, 6, 16, 1600, 5),
+    (256, 2048, 4, 1024, 8192, 6),
+]:
     case(f"f32/{_M}x{_K}n{_n}")(mk_dense("k_gemv_f32", "f32", _M, _K, _n, _ys, _xs, 200 + _sd))
-for _M, _K, _n, _ys, _xs, _sd in [(2048, 2048, 0, 0, 8192, 1), (256, 2048, 0, 0, 8192, 2),
-                                  (7, 384, 0, 0, 1536, 3), (256, 2048, 4, 1024, 8192, 4),
-                                  (256, 2048, 6, 1024, 8192, 5), (7, 384, 5, 64, 1600, 6)]:
+for _M, _K, _n, _ys, _xs, _sd in [
+    (2048, 2048, 0, 0, 8192, 1),
+    (256, 2048, 0, 0, 8192, 2),
+    (7, 384, 0, 0, 1536, 3),
+    (256, 2048, 4, 1024, 8192, 4),
+    (256, 2048, 6, 1024, 8192, 5),
+    (7, 384, 5, 64, 1600, 6),
+]:
     case(f"bf16/{_M}x{_K}n{_n}")(mk_dense("k_gemv_bf16", "bf16", _M, _K, _n, _ys, _xs, 300 + _sd))
 
 
@@ -270,11 +293,14 @@ def mk_q4_0(M, K, seed):
         Wraw, d, n = gen_q4_0(rng, M, K)
         xraw, xd, xs, xq = gen_q8_1(rng, 1, K)
         ref, ab = ref_q4_q81(d, n, xd, xs, xq)
-        w = c.inp(Wraw); x = c.inp(xraw); y = c.out(M * 4)
-        c.j.launch(c.k("k_gemv_q4_0"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K),
-                   grid_x=M * 16, block_x=64)
-        return lambda out: cmp_float(f"k_gemv_q4_0 M={M} K={K}", Job.view(out, y, np.float32, M),
-                                     ref[0], ab[0], guard_ok(out, y, M * 4))
+        w = c.inp(Wraw)
+        x = c.inp(xraw)
+        y = c.out(M * 4)
+        c.j.launch(c.k("k_gemv_q4_0"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K), grid_x=M * 16, block_x=64)
+        return lambda out: cmp_float(
+            f"k_gemv_q4_0 M={M} K={K}", Job.view(out, y, np.float32, M), ref[0], ab[0], guard_ok(out, y, M * 4)
+        )
+
     return f
 
 
@@ -288,11 +314,14 @@ def mk_q5k(M, K, seed):
         Wraw, ds, dm, q5 = gen_q5k(rng, M, K)
         xraw, xd, xs, xq = gen_q8_1(rng, 1, K)
         ref, ab = ref_q5k_q81(ds, dm, q5, xd, xs, xq)
-        w = c.inp(Wraw); x = c.inp(xraw); y = c.out(M * 4)
-        c.j.launch(c.k("k_gemv_q5k"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K),
-                   grid_x=M * 64, block_x=64)
-        return lambda out: cmp_float(f"k_gemv_q5k M={M} K={K}", Job.view(out, y, np.float32, M),
-                                     ref[0], ab[0], guard_ok(out, y, M * 4))
+        w = c.inp(Wraw)
+        x = c.inp(xraw)
+        y = c.out(M * 4)
+        c.j.launch(c.k("k_gemv_q5k"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K), grid_x=M * 64, block_x=64)
+        return lambda out: cmp_float(
+            f"k_gemv_q5k M={M} K={K}", Job.view(out, y, np.float32, M), ref[0], ab[0], guard_ok(out, y, M * 4)
+        )
+
     return f
 
 
@@ -302,6 +331,7 @@ for _M, _K in [(256, 8192), (8192, 256), (2048, 4096), (8192, 2048), (512, 2048)
 
 def mk_batched(kname, fmt, M, K, n_tok, ys, xs, seed, grid_mul=64, block=64, lds=0, kn_tok=None, grid=None):
     """Batched Q8_0 / Q4_0 x Q8_1 kernels (kernarg +0x28 = kn_tok)."""
+
     def f(c):
         rng = np.random.default_rng(seed)
         if fmt == "q8":
@@ -313,65 +343,96 @@ def mk_batched(kname, fmt, M, K, n_tok, ys, xs, seed, grid_mul=64, block=64, lds
             ref, ab = ref_q8_q81(Wdeq, xd, xq)
         else:
             ref, ab = ref_q4_q81(d, n, xd, xsf, xq)
-        w = c.inp(Wraw); x = c.inp(x_strided(xraw, xs)); y = c.out(n_tok * ys)
-        c.j.launch(c.k(kname), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K).u32(ys).u32(xs)
-                   .u32(n_tok if kn_tok is None else kn_tok), grid_x=grid or M * grid_mul, block_x=block, lds=lds)
+        w = c.inp(Wraw)
+        x = c.inp(x_strided(xraw, xs))
+        y = c.out(n_tok * ys)
+        c.j.launch(
+            c.k(kname),
+            Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K).u32(ys).u32(xs).u32(n_tok if kn_tok is None else kn_tok),
+            grid_x=grid or M * grid_mul,
+            block_x=block,
+            lds=lds,
+        )
         nm = f"{kname} M={M} K={K} n_tok={n_tok}"
-        return lambda out: cmp_float(nm, read_y(out, y, n_tok, M, ys), ref, ab,
-                                     y_untouched_ok(out, y, n_tok, M, ys))
+        return lambda out: cmp_float(nm, read_y(out, y, n_tok, M, ys), ref, ab, y_untouched_ok(out, y, n_tok, M, ys))
+
     return f
 
 
 for _M, _K, _ys in [(64, 2048, 256), (300, 512, 1200), (40, 1536, 160), (8192, 256, 32768), (260, 8192, 2048)]:
     case(f"q8_b4/{_M}x{_K}")(mk_batched("k_gemv_q8_b4", "q8", _M, _K, 4, _ys, _K // 32 * 40, 600 + _M + _K))
-for _M, _K, _n, _ys in [(8192, 256, 5, 32768), (260, 8192, 6, 2048), (64, 2048, 6, 256), (40, 1536, 5, 160), (16, 512, 4, 64)]:
+for _M, _K, _n, _ys in [
+    (8192, 256, 5, 32768),
+    (260, 8192, 6, 2048),
+    (64, 2048, 6, 256),
+    (40, 1536, 5, 160),
+    (16, 512, 4, 64),
+]:
     case(f"q8_b6/{_M}x{_K}n{_n}")(mk_batched("k_gemv_q8_b6", "q8", _M, _K, _n, _ys, _K // 32 * 40, 700 + _M + _K))
 for _M, _K, _ys in [(2048, 512, 8192), (512, 2048, 2048), (64, 1536, 256), (33, 1024, 132)]:
     case(f"q4_0_b4/{_M}x{_K}")(mk_batched("k_gemv_q4_0_b4", "q4", _M, _K, 4, _ys, _K // 32 * 40, 800 + _M + _K))
-for _M, _K, _n, _ys in [(2048, 2048, 6, 8192), (2048, 4096, 5, 8192), (2048, 512, 6, 8192), (4096, 2048, 6, 16384), (33, 1536, 4, 132)]:
+for _M, _K, _n, _ys in [
+    (2048, 2048, 6, 8192),
+    (2048, 4096, 5, 8192),
+    (2048, 512, 6, 8192),
+    (4096, 2048, 6, 16384),
+    (33, 1536, 4, 132),
+]:
     case(f"q4_0_b6/{_M}x{_K}n{_n}")(mk_batched("k_gemv_q4_0_b6", "q4", _M, _K, _n, _ys, _K // 32 * 40, 900 + _M + _K))
 
 
-for _M, _K, _ys, _xs in [(12288, 2048, 49152, 2560), (2048, 4096, 8192, 5120), (512, 2048, 2048, 2560), (7, 2048, 64, 2624)]:
-    case(f"q4_0_b4_fast/{_M}x{_K}")(mk_batched("k_gemv_q4_0_b4_fast", "q4", _M, _K, 4, _ys, _xs, 1000 + _M + _K, lds=32,
-                                                                  grid=-(-_M * _K // 8192) * 64))  # perf pass: 4 vrows per WG
+for _M, _K, _ys, _xs in [
+    (12288, 2048, 49152, 2560),
+    (2048, 4096, 8192, 5120),
+    (512, 2048, 2048, 2560),
+    (7, 2048, 64, 2624),
+]:
+    case(f"q4_0_b4_fast/{_M}x{_K}")(
+        mk_batched(
+            "k_gemv_q4_0_b4_fast", "q4", _M, _K, 4, _ys, _xs, 1000 + _M + _K, lds=32, grid=-(-_M * _K // 8192) * 64
+        )
+    )  # perf pass: 4 vrows per WG
 for _M, _K, _ys, _xs in [(64, 2048, 256, 2560), (128, 4096, 512, 5120), (7, 2048, 64, 2624)]:
     case(f"q8_b4_fast/{_M}x{_K}")(mk_batched("k_gemv_q8_b4_fast", "q8", _M, _K, 4, _ys, _xs, 1100 + _M + _K, lds=32))
 for _M, _ys, _xs in [(8192, 32768, 320), (8, 32, 320), (12, 64, 384)]:
     case(f"q8_b4_k256/{_M}")(mk_batched("k_gemv_q8_b4_k256", "q8", _M, 256, 4, _ys, _xs, 1200 + _M, grid_mul=8))
 for _M, _ys, _xs in [(260, 2048, 10240), (256, 2048, 10240), (3, 16, 10240)]:
-    case(f"q8_b4_k8192/{_M}")(mk_batched("k_gemv_q8_b4_k8192", "q8", _M, 8192, 4, _ys, _xs, 1300 + _M,
-                                          grid_mul=256, block=256, lds=128))
+    case(f"q8_b4_k8192/{_M}")(
+        mk_batched("k_gemv_q8_b4_k8192", "q8", _M, 8192, 4, _ys, _xs, 1300 + _M, grid_mul=256, block=256, lds=128)
+    )
 
 
 def tree_argmax(val, idx):
     """gfx1201 LDS tree: slot i takes slot i+s only if strictly greater."""
-    val = val.copy(); idx = idx.copy()
+    val = val.copy()
+    idx = idx.copy()
     s = val.shape[-1] // 2
     while s:
-        tk = val[..., s:2 * s] > val[..., :s]
-        val[..., :s] = np.where(tk, val[..., s:2 * s], val[..., :s])
-        idx[..., :s] = np.where(tk, idx[..., s:2 * s], idx[..., :s])
+        tk = val[..., s : 2 * s] > val[..., :s]
+        val[..., :s] = np.where(tk, val[..., s : 2 * s], val[..., :s])
+        idx[..., :s] = np.where(tk, idx[..., s : 2 * s], idx[..., :s])
         s //= 2
     return val[..., 0], idx[..., 0]
 
 
 def strided_scan(vals, start, stride, n_threads):
     """Thread t scans start+t, +stride, ... (strict '>'), init (-2^99, 0)."""
-    bv = np.full(n_threads, NEG_BIG, np.float32); bi = np.zeros(n_threads, np.uint32)
+    bv = np.full(n_threads, NEG_BIG, np.float32)
+    bi = np.zeros(n_threads, np.uint32)
     i = start + np.arange(n_threads)
     while (i < len(vals)).any():
         ok = i < len(vals)
         v = np.where(ok, vals[np.minimum(i, len(vals) - 1)], NEG_BIG)
         tk = ok & (v > bv)
-        bv = np.where(tk, v, bv); bi = np.where(tk, i, bi).astype(np.uint32)
+        bv = np.where(tk, v, bv)
+        bi = np.where(tk, i, bi).astype(np.uint32)
         i = i + stride
     return bv, bi
 
 
 def logits_gen(rng, V, ties):
     if ties:
-        return rng.integers(0, 40, V).astype(np.float32)      # many equal maxima
+        return rng.integers(0, 40, V).astype(np.float32)  # many equal maxima
     return rng.standard_normal(V).astype(np.float32)
 
 
@@ -379,29 +440,48 @@ def mk_argmax_s1(V, ties, seed):
     def f(c):
         rng = np.random.default_rng(seed)
         lg = logits_gen(rng, V, ties)
-        lo = c.inp(lg); ov = c.out(1024); oi = c.out(1024)
-        c.j.launch(c.k("k_argmax_s1"), Kernarg().ptr(ov).ptr(oi).ptr(lo).u32(V),
-                   grid_x=256 * 256, block_x=256, lds=2048)
-        rv = np.zeros(256, np.float32); ri = np.zeros(256, np.uint32)
+        lo = c.inp(lg)
+        ov = c.out(1024)
+        oi = c.out(1024)
+        c.j.launch(
+            c.k("k_argmax_s1"), Kernarg().ptr(ov).ptr(oi).ptr(lo).u32(V), grid_x=256 * 256, block_x=256, lds=2048
+        )
+        rv = np.zeros(256, np.float32)
+        ri = np.zeros(256, np.uint32)
         for wg in range(256):
             bv, bi = strided_scan(lg, wg * 256, 65536, 256)
             rv[wg], ri[wg] = tree_argmax(bv, bi)
 
         def chk(out):
-            gv = Job.view(out, ov, np.float32, 256); gi = Job.view(out, oi, np.uint32, 256)
-            ok = (gi == ri).all() and (gv.view(np.uint32) == rv.view(np.uint32)).all() \
-                and guard_ok(out, ov, 1024) and guard_ok(out, oi, 1024)
-            return ok, f"{'k_argmax_s1 V=%d ties=%d' % (V, ties):44s} {'PASS' if ok else 'FAIL'} exact idx+val " \
-                       f"mismatch_idx={(gi != ri).sum()} global_best={ri[np.argmax(rv)] if not ties else ''}"
+            gv = Job.view(out, ov, np.float32, 256)
+            gi = Job.view(out, oi, np.uint32, 256)
+            ok = (
+                (gi == ri).all()
+                and (gv.view(np.uint32) == rv.view(np.uint32)).all()
+                and guard_ok(out, ov, 1024)
+                and guard_ok(out, oi, 1024)
+            )
+            return (
+                ok,
+                (
+                    f"{'k_argmax_s1 V=%d ties=%d' % (V, ties):44s} {'PASS' if ok else 'FAIL'} exact idx+val "
+                    f"mismatch_idx={(gi != ri).sum()} global_best={ri[np.argmax(rv)] if not ties else ''}"
+                ),
+            )
+
         return chk
+
     return f
 
 
 def mk_argmax_s2(ties, seed):
     def f(c):
         rng = np.random.default_rng(seed)
-        v = logits_gen(rng, 256, ties); ix = rng.permutation(1 << 20)[:256].astype(np.uint32)
-        vo = c.inp(v); io = c.inp(ix); o = c.out(4)
+        v = logits_gen(rng, 256, ties)
+        ix = rng.permutation(1 << 20)[:256].astype(np.uint32)
+        vo = c.inp(v)
+        io = c.inp(ix)
+        o = c.out(4)
         c.j.launch(c.k("k_argmax_s2"), Kernarg().ptr(o).ptr(vo).ptr(io), grid_x=256, block_x=256, lds=2048)
         _, ri = tree_argmax(v, ix)
 
@@ -409,7 +489,9 @@ def mk_argmax_s2(ties, seed):
             g = Job.view(out, o, np.uint32, 1)[0]
             ok = g == ri and guard_ok(out, o, 4)
             return ok, f"{'k_argmax_s2 ties=%d' % ties:44s} {'PASS' if ok else 'FAIL'} got={g} ref={ri}"
+
         return chk
+
     return f
 
 
@@ -418,21 +500,33 @@ def mk_argmax_partials(n_chunks, B, ties, seed):
         rng = np.random.default_rng(seed)
         v = np.stack([logits_gen(rng, n_chunks, ties) for _ in range(B)])
         ix = rng.integers(0, 1 << 30, (B, n_chunks)).astype(np.uint32)
-        vo = c.inp(v); io = c.inp(ix); o = c.out(4 * B)
-        c.j.launch(c.k("k_argmax_partials"), Kernarg().ptr(o).ptr(vo).ptr(io).u32(n_chunks).u32(0),
-                   grid_x=B * 256, block_x=256, lds=2048)
+        vo = c.inp(v)
+        io = c.inp(ix)
+        o = c.out(4 * B)
+        c.j.launch(
+            c.k("k_argmax_partials"),
+            Kernarg().ptr(o).ptr(vo).ptr(io).u32(n_chunks).u32(0),
+            grid_x=B * 256,
+            block_x=256,
+            lds=2048,
+        )
         ri = np.zeros(B, np.uint32)
         for t in range(B):
             bv, bi = strided_scan(v[t], 0, 256, 256)
             bi = ix[t][bi]
-            bi = np.where(bv == NEG_BIG, 0, bi).astype(np.uint32)   # untouched threads keep idx 0
+            bi = np.where(bv == NEG_BIG, 0, bi).astype(np.uint32)  # untouched threads keep idx 0
             _, ri[t] = tree_argmax(bv, bi)
 
         def chk(out):
             g = Job.view(out, o, np.uint32, B)
             ok = (g == ri).all() and guard_ok(out, o, 4 * B)
-            return ok, f"{'k_argmax_partials n=%d B=%d ties=%d' % (n_chunks, B, ties):44s} {'PASS' if ok else 'FAIL'} got={list(g)} ref={list(ri)}"
+            return (
+                ok,
+                f"{'k_argmax_partials n=%d B=%d ties=%d' % (n_chunks, B, ties):44s} {'PASS' if ok else 'FAIL'} got={list(g)} ref={list(ri)}",
+            )
+
         return chk
+
     return f
 
 
@@ -455,9 +549,11 @@ def mk_lmhead(B, M, n_chunks, xs, seed):
         rng = np.random.default_rng(seed)
         Wraw, d, n = gen_q4_0(rng, M, K)
         xraw, xd, xsf, xq = gen_q8_1(rng, B, K)
-        ref, ab = ref_q4_q81(d, n, xd, xsf, xq)              # (B, M)
-        w = c.inp(Wraw); x = c.inp(x_strided(xraw, xs))
-        pv = c.out(B * n_chunks * 4); pi = c.out(B * n_chunks * 4)
+        ref, ab = ref_q4_q81(d, n, xd, xsf, xq)  # (B, M)
+        w = c.inp(Wraw)
+        x = c.inp(x_strided(xraw, xs))
+        pv = c.out(B * n_chunks * 4)
+        pi = c.out(B * n_chunks * 4)
         ka = Kernarg().ptr(pv).ptr(pi).ptr(w).ptr(x).u32(M).u32(n_chunks)
         ka = ka.u32(xs).u32(0) if B == 4 else ka.u64(0)
         c.j.launch(c.k(kname), ka, grid_x=n_chunks * 64, block_x=64, lds=4096 if B == 4 else 1024)
@@ -465,7 +561,8 @@ def mk_lmhead(B, M, n_chunks, xs, seed):
         def chk(out):
             gv = Job.view(out, pv, np.float32, B * n_chunks).reshape(B, n_chunks)
             gi = Job.view(out, pi, np.uint32, B * n_chunks).reshape(B, n_chunks)
-            n_bad = n_tie = 0; mabs = 0.0
+            n_bad = n_tie = 0
+            mabs = 0.0
             for t in range(B):
                 for ch in range(n_chunks):
                     r0, r1 = ch * 128, min(M, ch * 128 + 128)
@@ -473,20 +570,26 @@ def mk_lmhead(B, M, n_chunks, xs, seed):
                     ri = r0 + int(np.argmax(seg))
                     g = int(gi[t, ch])
                     if not (r0 <= g < r1):
-                        n_bad += 1; continue
-                    e = abs(gv[t, ch] - ref[t, g]); mabs = max(mabs, e)
+                        n_bad += 1
+                        continue
+                    e = abs(gv[t, ch] - ref[t, g])
+                    mabs = max(mabs, e)
                     if e > 1e-4 * ab[t, g] + 1e-6:
                         n_bad += 1
                     if g != ri:
                         if ref[t, ri] - ref[t, g] <= 1e-4 * ab[t, ri]:
-                            n_tie += 1          # near-tie: float order differs
+                            n_tie += 1  # near-tie: float order differs
                         else:
                             n_bad += 1
             ok = n_bad == 0 and guard_ok(out, pv, B * n_chunks * 4) and guard_ok(out, pi, B * n_chunks * 4)
-            return ok, (f"{kname + ' M=%d n_chunks=%d' % (M, n_chunks):44s} {'PASS' if ok else 'FAIL'} "
-                        f"idx exact {B * n_chunks - n_bad - n_tie}/{B * n_chunks} near_ties={n_tie} "
-                        f"bad={n_bad} max_abs(val)={mabs:.3e}")
+            return ok, (
+                f"{kname + ' M=%d n_chunks=%d' % (M, n_chunks):44s} {'PASS' if ok else 'FAIL'} "
+                f"idx exact {B * n_chunks - n_bad - n_tie}/{B * n_chunks} near_ties={n_tie} "
+                f"bad={n_bad} max_abs(val)={mabs:.3e}"
+            )
+
         return chk
+
     return f
 
 
@@ -500,8 +603,10 @@ def mk_quant(K, seed):
     def f(c):
         rng = np.random.default_rng(seed)
         x = (rng.standard_normal(K) * rng.uniform(0.01, 10, K // 32).repeat(32)).astype(np.float32)
-        x[:32] = 0.0                                          # amax == 0 block
-        xi = c.inp(x); nb = K // 32; o = c.out(nb * 40)
+        x[:32] = 0.0  # amax == 0 block
+        xi = c.inp(x)
+        nb = K // 32
+        o = c.out(nb * 40)
         c.j.launch(c.k("k_quant_q8_1"), Kernarg().ptr(o).ptr(xi).u32(K), grid_x=K, block_x=64)
         xb = x.reshape(nb, 32)
         amax = np.abs(xb).max(axis=1)
@@ -512,21 +617,31 @@ def mk_quant(K, seed):
 
         def chk(out):
             raw = np.frombuffer(out, np.uint8, count=nb * 40, offset=o).reshape(nb, 40)
-            gd = raw[:, 0:4].copy().view(np.float32).ravel(); gs = raw[:, 4:8].copy().view(np.float32).ravel()
+            gd = raw[:, 0:4].copy().view(np.float32).ravel()
+            gs = raw[:, 4:8].copy().view(np.float32).ravel()
             gq = raw[:, 8:].copy().view(np.int8).astype(np.float64)
             dq = np.abs(gq - q)
             s_ref = (gd * gq.sum(axis=1).astype(np.float32)).astype(np.float32)
-            ok = (gd == d).all() and dq.max() <= 1 and np.allclose(gs, s_ref, rtol=1e-6, atol=0) \
+            ok = (
+                (gd == d).all()
+                and dq.max() <= 1
+                and np.allclose(gs, s_ref, rtol=1e-6, atol=0)
                 and guard_ok(out, o, nb * 40)
-            return ok, (f"{'k_quant_q8_1 K=%d' % K:44s} {'PASS' if ok else 'FAIL'} d exact={bool((gd == d).all())} "
-                        f"q off-by-1={int((dq == 1).sum())}/{q.size} q max diff={int(dq.max())} "
-                        f"s max_rel={float(np.max(np.abs(gs - s_ref) / np.maximum(np.abs(s_ref), 1e-30))):.1e}")
+            )
+            return ok, (
+                f"{'k_quant_q8_1 K=%d' % K:44s} {'PASS' if ok else 'FAIL'} d exact={bool((gd == d).all())} "
+                f"q off-by-1={int((dq == 1).sum())}/{q.size} q max diff={int(dq.max())} "
+                f"s max_rel={float(np.max(np.abs(gs - s_ref) / np.maximum(np.abs(s_ref), 1e-30))):.1e}"
+            )
+
         return chk
+
     return f
 
 
 for _K in [4096, 4 * 4096, 4 * 8 * 512, 2080, 32]:
     case(f"quant/{_K}")(mk_quant(_K, 1800 + _K))
+
 
 # ----------------------------------------------------------------------------
 def main():

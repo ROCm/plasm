@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """ktest_mtp3_part2.py - Verify & cold-VRAM benchmark k_mtp_prep_b1, k_lmhead_mtp_b1, and k_ffn_fp8_b1 on GPU 75."""
+
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -22,12 +24,7 @@ def to_bf16_u16(x: np.ndarray) -> np.ndarray:
 
 def ka_bfx_b4(y, w, x, M, K, ldx, ldy, mode=0, gpw=1, w2=0):
     log2k = int(np.log2(K))
-    ka = (
-        Kernarg()
-        .ptr(y).ptr(w).ptr(x)
-        .u32(M).u32(K).u32(ldy).u32(ldx)
-        .u32(mode).u32(gpw)
-    )
+    ka = Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K).u32(ldy).u32(ldx).u32(mode).u32(gpw)
     if w2:
         ka.ptr(w2)
     else:
@@ -37,7 +34,7 @@ def ka_bfx_b4(y, w, x, M, K, ldx, ldy, mode=0, gpw=1, w2=0):
 
 def rand_fp8_bytes(rng, shape):
     mag = rng.integers(0, 120, size=shape, dtype=np.uint8)  # finite E4M3FN
-    sgn = (rng.integers(0, 2, size=shape, dtype=np.uint8) << 7)
+    sgn = rng.integers(0, 2, size=shape, dtype=np.uint8) << 7
     return (mag | sgn).astype(np.uint8)
 
 
@@ -73,12 +70,21 @@ def build_prep_acc():
         r_emb = j.buf(np.zeros(2048, F32))
         r_e = j.buf(np.zeros(2048, F32))
         r_h = j.buf(np.zeros(8192, F32))
-        j.launch(k_emb, Kernarg().ptr(r_emb).ptr(b_tok).ptr(b_tbl).u64(0).u64(0),
-                 grid_x=2048, block_x=256, lds=0)
-        j.launch(k_n2, Kernarg().ptr(r_e).ptr(r_emb).ptr(b_we).u32(2048).u32(EPS_BITS).u64(0),
-                 grid_x=256, block_x=256, lds=1024)
-        j.launch(k_n8, Kernarg().ptr(r_h).ptr(b_hin).ptr(b_wh).u32(8192).u32(EPS_BITS).u64(0),
-                 grid_x=256, block_x=256, lds=1024)
+        j.launch(k_emb, Kernarg().ptr(r_emb).ptr(b_tok).ptr(b_tbl).u64(0).u64(0), grid_x=2048, block_x=256, lds=0)
+        j.launch(
+            k_n2,
+            Kernarg().ptr(r_e).ptr(r_emb).ptr(b_we).u32(2048).u32(EPS_BITS).u64(0),
+            grid_x=256,
+            block_x=256,
+            lds=1024,
+        )
+        j.launch(
+            k_n8,
+            Kernarg().ptr(r_h).ptr(b_hin).ptr(b_wh).u32(8192).u32(EPS_BITS).u64(0),
+            grid_x=256,
+            block_x=256,
+            lds=1024,
+        )
 
         # New 1-dispatch k_mtp_prep_b1 (both split + packed!)
         n_e = j.buf(np.zeros(2048, F32))
@@ -86,9 +92,16 @@ def build_prep_acc():
         n_pk = j.buf(np.zeros((4, 4096), F32))
         ka_new = (
             Kernarg()
-            .ptr(n_e).ptr(n_h).ptr(n_pk).ptr(b_tok)
-            .ptr(b_tbl).ptr(b_we).ptr(b_hin).ptr(b_wh)
-            .u32(EPS_BITS).u32(0)
+            .ptr(n_e)
+            .ptr(n_h)
+            .ptr(n_pk)
+            .ptr(b_tok)
+            .ptr(b_tbl)
+            .ptr(b_we)
+            .ptr(b_hin)
+            .ptr(b_wh)
+            .u32(EPS_BITS)
+            .u32(0)
         )
         j.launch(k_new, ka_new, grid_x=512, block_x=256, lds=1024)
         cases.append((f"prep_{it}_tok{tok_id}", r_e, r_h, n_e, n_h, n_pk))
@@ -96,7 +109,7 @@ def build_prep_acc():
     d = HERE / "jobs" / "mtp_prep_acc"
     d.mkdir(parents=True, exist_ok=True)
     j.write(d / "job.bin")
-    np.save(d / "meta.npy", np.array([dict(cases=cases)], dtype=object), allow_pickle=True)
+    np.save(d / "meta.npy", np.array([{"cases": cases}], dtype=object), allow_pickle=True)
     print(f"wrote {d / 'job.bin'} ({len(cases)} cases, {len(j.launches)} launches)")
 
 
@@ -113,12 +126,18 @@ def check_prep_acc():
         npk = Job.view(out, n_pk, F32, 4 * 4096).reshape(4, 4096)
         ok_e = bool(np.array_equal(re, ne))
         ok_h = bool(np.array_equal(rh, nh))
-        ok_pk = all(bool(np.array_equal(npk[c, :2048], re)) and bool(np.array_equal(npk[c, 2048:], rh[c * 2048:(c + 1) * 2048])) for c in range(4))
+        ok_pk = all(
+            bool(np.array_equal(npk[c, :2048], re))
+            and bool(np.array_equal(npk[c, 2048:], rh[c * 2048 : (c + 1) * 2048]))
+            for c in range(4)
+        )
         ok = ok_e and ok_h and ok_pk
         if not ok:
             n_fail += 1
             print(f"FAIL {name}: ok_e={ok_e} ok_h={ok_h} ok_pk={ok_pk}")
-    print(f"MTP_PREP_B1 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} cases 0.0-ULP BIT-EXACT PASS")
+    print(
+        f"MTP_PREP_B1 BIT-EXACT SUMMARY: {len(meta['cases']) - n_fail}/{len(meta['cases'])} cases 0.0-ULP BIT-EXACT PASS"
+    )
     sys.exit(1 if n_fail else 0)
 
 
@@ -143,20 +162,48 @@ def build_prep_bench():
         b_h2 = j.scratch(8192 * 4)
         for it in range(n_iters):
             if mode == "ref4":
-                j.launch(k_emb, Kernarg().ptr(b_emb).ptr(b_tok).ptr(b_tbl).u64(0).u64(0),
-                         grid_x=2048, block_x=256, lds=0, queued=True, mark=(it == 0))
-                j.launch(k_n2, Kernarg().ptr(b_e).ptr(b_emb).ptr(b_we).u32(2048).u32(EPS_BITS).u64(0),
-                         grid_x=256, block_x=256, lds=1024, queued=True)
-                j.launch(k_n8, Kernarg().ptr(b_h).ptr(b_hin).ptr(b_wh).u32(8192).u32(EPS_BITS).u64(0),
-                         grid_x=256, block_x=256, lds=1024, queued=True, nobar=True)
-                j.launch(k_cp, Kernarg().ptr(b_h2).ptr(b_hin).u32(8192).u32(0),
-                         grid_x=2048, block_x=256, lds=0, queued=True)
+                j.launch(
+                    k_emb,
+                    Kernarg().ptr(b_emb).ptr(b_tok).ptr(b_tbl).u64(0).u64(0),
+                    grid_x=2048,
+                    block_x=256,
+                    lds=0,
+                    queued=True,
+                    mark=(it == 0),
+                )
+                j.launch(
+                    k_n2,
+                    Kernarg().ptr(b_e).ptr(b_emb).ptr(b_we).u32(2048).u32(EPS_BITS).u64(0),
+                    grid_x=256,
+                    block_x=256,
+                    lds=1024,
+                    queued=True,
+                )
+                j.launch(
+                    k_n8,
+                    Kernarg().ptr(b_h).ptr(b_hin).ptr(b_wh).u32(8192).u32(EPS_BITS).u64(0),
+                    grid_x=256,
+                    block_x=256,
+                    lds=1024,
+                    queued=True,
+                    nobar=True,
+                )
+                j.launch(
+                    k_cp, Kernarg().ptr(b_h2).ptr(b_hin).u32(8192).u32(0), grid_x=2048, block_x=256, lds=0, queued=True
+                )
             else:
                 ka_new = (
                     Kernarg()
-                    .ptr(b_e).ptr(b_h).u64(0).ptr(b_tok)
-                    .ptr(b_tbl).ptr(b_we).ptr(b_hin).ptr(b_wh)
-                    .u32(EPS_BITS).u32(0)
+                    .ptr(b_e)
+                    .ptr(b_h)
+                    .u64(0)
+                    .ptr(b_tok)
+                    .ptr(b_tbl)
+                    .ptr(b_we)
+                    .ptr(b_hin)
+                    .ptr(b_wh)
+                    .u32(EPS_BITS)
+                    .u32(0)
                 )
                 j.launch(k_new, ka_new, grid_x=512, block_x=256, lds=1024, queued=True, mark=(it == 0))
         d = HERE / "jobs" / f"mtp_prep_{mode}_bench"
@@ -218,15 +265,29 @@ def build_lm_acc():
         o_256 = j.buf(np.array([0xDEADBEEF], np.uint32))
         o_512 = j.buf(np.array([0xDEADBEEF], np.uint32))
 
-        j.launch(k_ref1, Kernarg().ptr(b_pv).ptr(b_pi).ptr(b_W).ptr(b_x).u32(M).u32(512).u64(0),
-                 grid_x=512 * 64, block_x=64, lds=1024)
-        j.launch(k_ref2, Kernarg().ptr(o_ref).ptr(b_pv).ptr(b_pi).u32(512).u32(0),
-                 grid_x=256, block_x=256, lds=2048)
+        j.launch(
+            k_ref1,
+            Kernarg().ptr(b_pv).ptr(b_pi).ptr(b_W).ptr(b_x).u32(M).u32(512).u64(0),
+            grid_x=512 * 64,
+            block_x=64,
+            lds=1024,
+        )
+        j.launch(k_ref2, Kernarg().ptr(o_ref).ptr(b_pv).ptr(b_pi).u32(512).u32(0), grid_x=256, block_x=256, lds=2048)
 
-        j.launch(k_new, Kernarg().ptr(o_256).ptr(b_W).ptr(b_x).ptr(b_scr).u32(M).u32(256).u32(8).u32(0),
-                 grid_x=256 * 256, block_x=256, lds=36864)
-        j.launch(k_new, Kernarg().ptr(o_512).ptr(b_W).ptr(b_x).ptr(b_scr).u32(M).u32(512).u32(4).u32(0),
-                 grid_x=512 * 256, block_x=256, lds=36864)
+        j.launch(
+            k_new,
+            Kernarg().ptr(o_256).ptr(b_W).ptr(b_x).ptr(b_scr).u32(M).u32(256).u32(8).u32(0),
+            grid_x=256 * 256,
+            block_x=256,
+            lds=36864,
+        )
+        j.launch(
+            k_new,
+            Kernarg().ptr(o_512).ptr(b_W).ptr(b_x).ptr(b_scr).u32(M).u32(512).u32(4).u32(0),
+            grid_x=512 * 256,
+            block_x=256,
+            lds=36864,
+        )
         cases.append((f"lm_{it}", o_ref, o_256, o_512))
 
     # Dedicated exact-tie test: all rows identical -> MUST return token 0!
@@ -236,20 +297,34 @@ def build_lm_acc():
     o_ref = j.buf(np.array([0xDEADBEEF], np.uint32))
     o_256 = j.buf(np.array([0xDEADBEEF], np.uint32))
     o_512 = j.buf(np.array([0xDEADBEEF], np.uint32))
-    j.launch(k_ref1, Kernarg().ptr(b_pv).ptr(b_pi).ptr(b_Wt).ptr(b_xt).u32(M).u32(512).u64(0),
-             grid_x=512 * 64, block_x=64, lds=1024)
-    j.launch(k_ref2, Kernarg().ptr(o_ref).ptr(b_pv).ptr(b_pi).u32(512).u32(0),
-             grid_x=256, block_x=256, lds=2048)
-    j.launch(k_new, Kernarg().ptr(o_256).ptr(b_Wt).ptr(b_xt).ptr(b_scr).u32(M).u32(256).u32(8).u32(0),
-             grid_x=256 * 256, block_x=256, lds=36864)
-    j.launch(k_new, Kernarg().ptr(o_512).ptr(b_Wt).ptr(b_xt).ptr(b_scr).u32(M).u32(512).u32(4).u32(0),
-             grid_x=512 * 256, block_x=256, lds=36864)
+    j.launch(
+        k_ref1,
+        Kernarg().ptr(b_pv).ptr(b_pi).ptr(b_Wt).ptr(b_xt).u32(M).u32(512).u64(0),
+        grid_x=512 * 64,
+        block_x=64,
+        lds=1024,
+    )
+    j.launch(k_ref2, Kernarg().ptr(o_ref).ptr(b_pv).ptr(b_pi).u32(512).u32(0), grid_x=256, block_x=256, lds=2048)
+    j.launch(
+        k_new,
+        Kernarg().ptr(o_256).ptr(b_Wt).ptr(b_xt).ptr(b_scr).u32(M).u32(256).u32(8).u32(0),
+        grid_x=256 * 256,
+        block_x=256,
+        lds=36864,
+    )
+    j.launch(
+        k_new,
+        Kernarg().ptr(o_512).ptr(b_Wt).ptr(b_xt).ptr(b_scr).u32(M).u32(512).u32(4).u32(0),
+        grid_x=512 * 256,
+        block_x=256,
+        lds=36864,
+    )
     cases.append(("lm_all_tie", o_ref, o_256, o_512))
 
     d = HERE / "jobs" / "lmhead_mtp_acc"
     d.mkdir(parents=True, exist_ok=True)
     j.write(d / "job.bin")
-    np.save(d / "meta.npy", np.array([dict(cases=cases, b_scr=b_scr)], dtype=object), allow_pickle=True)
+    np.save(d / "meta.npy", np.array([{"cases": cases, "b_scr": b_scr}], dtype=object), allow_pickle=True)
     print(f"wrote {d / 'job.bin'} ({len(cases)} cases, {len(j.launches)} launches)")
 
 
@@ -293,16 +368,43 @@ def build_lm_bench(n_sets=5):
         for it in range(n_iters):
             s = it % n_sets
             if mode == "ref2":
-                j.launch(k_ref1, Kernarg().ptr(b_pv).ptr(b_pi).ptr(Ws[s]).ptr(b_x).u32(M).u32(512).u64(0),
-                         grid_x=512 * 64, block_x=64, lds=1024, queued=True, mark=(it == 0))
-                j.launch(k_ref2, Kernarg().ptr(b_out).ptr(b_pv).ptr(b_pi).u32(512).u32(0),
-                         grid_x=256, block_x=256, lds=2048, queued=True)
+                j.launch(
+                    k_ref1,
+                    Kernarg().ptr(b_pv).ptr(b_pi).ptr(Ws[s]).ptr(b_x).u32(M).u32(512).u64(0),
+                    grid_x=512 * 64,
+                    block_x=64,
+                    lds=1024,
+                    queued=True,
+                    mark=(it == 0),
+                )
+                j.launch(
+                    k_ref2,
+                    Kernarg().ptr(b_out).ptr(b_pv).ptr(b_pi).u32(512).u32(0),
+                    grid_x=256,
+                    block_x=256,
+                    lds=2048,
+                    queued=True,
+                )
             elif mode == "fused_wg256":
-                j.launch(k_new, Kernarg().ptr(b_out).ptr(Ws[s]).ptr(b_x).ptr(b_scr).u32(M).u32(256).u32(8).u32(0),
-                         grid_x=256 * 256, block_x=256, lds=36864, queued=True, mark=(it == 0))
+                j.launch(
+                    k_new,
+                    Kernarg().ptr(b_out).ptr(Ws[s]).ptr(b_x).ptr(b_scr).u32(M).u32(256).u32(8).u32(0),
+                    grid_x=256 * 256,
+                    block_x=256,
+                    lds=36864,
+                    queued=True,
+                    mark=(it == 0),
+                )
             else:
-                j.launch(k_new, Kernarg().ptr(b_out).ptr(Ws[s]).ptr(b_x).ptr(b_scr).u32(M).u32(512).u32(4).u32(0),
-                         grid_x=512 * 256, block_x=256, lds=36864, queued=True, mark=(it == 0))
+                j.launch(
+                    k_new,
+                    Kernarg().ptr(b_out).ptr(Ws[s]).ptr(b_x).ptr(b_scr).u32(M).u32(512).u32(4).u32(0),
+                    grid_x=512 * 256,
+                    block_x=256,
+                    lds=36864,
+                    queued=True,
+                    mark=(it == 0),
+                )
         d = HERE / "jobs" / f"lmhead_mtp_{mode}_bench"
         d.mkdir(parents=True, exist_ok=True)
         j.write(d / "job.bin")
@@ -341,10 +443,17 @@ def build_ffn_acc():
     up_s = rng.uniform(0.002, 0.01, (N_EXP_ALLOC, 4, 16)).astype(F32)
     down_s = rng.uniform(0.002, 0.01, (N_EXP_ALLOC, 16, 4)).astype(F32)
 
-    b_wrtr = j.buf(W_rtr); b_wshg = j.buf(W_shg); b_wshu = j.buf(W_shu)
-    b_wshd = j.buf(W_shd); b_wshgate = j.buf(W_shgate)
-    b_wg = j.buf(W_gate); b_wu = j.buf(W_up); b_wd = j.buf(W_down)
-    b_gs = j.buf(gate_s); b_us = j.buf(up_s); b_ds = j.buf(down_s)
+    b_wrtr = j.buf(W_rtr)
+    b_wshg = j.buf(W_shg)
+    b_wshu = j.buf(W_shu)
+    b_wshd = j.buf(W_shd)
+    b_wshgate = j.buf(W_shgate)
+    b_wg = j.buf(W_gate)
+    b_wu = j.buf(W_up)
+    b_wd = j.buf(W_down)
+    b_gs = j.buf(gate_s)
+    b_us = j.buf(up_s)
+    b_ds = j.buf(down_s)
 
     # Shared scratch & monotonic bar_ctr across ALL 6 consecutive calls!
     b_scr = j.buf(np.zeros(24 * 1024, np.uint8))
@@ -352,7 +461,7 @@ def build_ffn_acc():
 
     cases = []
     for it in range(6):
-        fused_comb = (it >= 3)
+        fused_comb = it >= 3
         # Positive-biased x so W_rtr[32..255] = -0.5 gets deeply negative logits!
         x = (0.5 + 0.3 * rng.standard_normal(2048)).astype(F32)
         # k_gemv_bf16x expects 4-token buffer stride 8192 B (rows 1..3 unused)
@@ -370,24 +479,62 @@ def build_ffn_acc():
         r_sh_out = j.buf(np.zeros((4, 2048), F32))
         r_moe_out = j.buf(np.zeros(2048, F32))
 
-        j.launch(k_rtr_g, Kernarg().ptr(r_log).ptr(b_wrtr).ptr(b_x).u32(256).u32(2048).u32(0).u32(0).u32(1).u32(0),
-                 grid_x=256 * 64, block_x=64, lds=0)
-        j.launch(k_bfx_cc2, ka_bfx_b4(r_shg, b_wshg, b_x, 512, 2048, 8192, 2048, mode=2, gpw=1, w2=b_wshu),
-                 grid_x=(512 // 2) * 64, block_x=256, lds=32768)
-        j.launch(k_f32, Kernarg().ptr(r_shgate).ptr(b_wshgate).ptr(b_x).u32(1).u32(2048).u32(0).u32(0).u32(1).u32(0),
-                 grid_x=64, block_x=64, lds=0)
-        j.launch(k_rtr, Kernarg().ptr(r_ids).ptr(r_tw).ptr(r_log),
-                 grid_x=256, block_x=256, lds=3072)
-        j.launch(k_gu, (Kernarg().ptr(r_h).ptr(b_wg).ptr(b_wu).ptr(b_x)
-                        .ptr(r_ids).u64(0).u64(0).u32(1).u32(0)
-                        .ptr(b_gs).ptr(b_us)),
-                 grid_x=8 * 32 * 256, block_x=256, lds=12544)
-        j.launch(k_bfx_ks, ka_bfx_b4(r_sh_out, b_wshd, r_shg, 2048, 512, 2048, 8192, mode=0, gpw=1),
-                 grid_x=(2048 // 4) * 64, block_x=256, lds=32768)
-        j.launch(k_dn, (Kernarg().ptr(r_moe_out).ptr(b_wd).ptr(r_h).ptr(r_tw)
-                        .ptr(r_ids).u64(0).u64(0).u32(1).u32(1)
-                        .ptr(b_ds)),
-                 grid_x=256 * 128, block_x=128, lds=25216)
+        j.launch(
+            k_rtr_g,
+            Kernarg().ptr(r_log).ptr(b_wrtr).ptr(b_x).u32(256).u32(2048).u32(0).u32(0).u32(1).u32(0),
+            grid_x=256 * 64,
+            block_x=64,
+            lds=0,
+        )
+        j.launch(
+            k_bfx_cc2,
+            ka_bfx_b4(r_shg, b_wshg, b_x, 512, 2048, 8192, 2048, mode=2, gpw=1, w2=b_wshu),
+            grid_x=(512 // 2) * 64,
+            block_x=256,
+            lds=32768,
+        )
+        j.launch(
+            k_f32,
+            Kernarg().ptr(r_shgate).ptr(b_wshgate).ptr(b_x).u32(1).u32(2048).u32(0).u32(0).u32(1).u32(0),
+            grid_x=64,
+            block_x=64,
+            lds=0,
+        )
+        j.launch(k_rtr, Kernarg().ptr(r_ids).ptr(r_tw).ptr(r_log), grid_x=256, block_x=256, lds=3072)
+        j.launch(
+            k_gu,
+            (
+                Kernarg()
+                .ptr(r_h)
+                .ptr(b_wg)
+                .ptr(b_wu)
+                .ptr(b_x)
+                .ptr(r_ids)
+                .u64(0)
+                .u64(0)
+                .u32(1)
+                .u32(0)
+                .ptr(b_gs)
+                .ptr(b_us)
+            ),
+            grid_x=8 * 32 * 256,
+            block_x=256,
+            lds=12544,
+        )
+        j.launch(
+            k_bfx_ks,
+            ka_bfx_b4(r_sh_out, b_wshd, r_shg, 2048, 512, 2048, 8192, mode=0, gpw=1),
+            grid_x=(2048 // 4) * 64,
+            block_x=256,
+            lds=32768,
+        )
+        j.launch(
+            k_dn,
+            (Kernarg().ptr(r_moe_out).ptr(b_wd).ptr(r_h).ptr(r_tw).ptr(r_ids).u64(0).u64(0).u32(1).u32(1).ptr(b_ds)),
+            grid_x=256 * 128,
+            block_x=128,
+            lds=25216,
+        )
 
         # ---- New 1-dispatch k_ffn_fp8_b1 ----
         n_moe = j.buf(np.zeros(2048, F32))
@@ -398,21 +545,42 @@ def build_ffn_acc():
             ka_new.u64(0)
         else:
             ka_new.ptr(n_sh)
-        (ka_new
-         .ptr(n_sg)
-         .ptr(b_x)
-         .ptr(b_wrtr).ptr(b_wshg).ptr(b_wshu).ptr(b_wshd).ptr(b_wshgate)
-         .ptr(b_wg).ptr(b_wu).ptr(b_wd)
-         .ptr(b_gs).ptr(b_us).ptr(b_ds)
-         .ptr(b_scr).ptr(b_bar).u64(0))
+        (
+            ka_new.ptr(n_sg)
+            .ptr(b_x)
+            .ptr(b_wrtr)
+            .ptr(b_wshg)
+            .ptr(b_wshu)
+            .ptr(b_wshd)
+            .ptr(b_wshgate)
+            .ptr(b_wg)
+            .ptr(b_wu)
+            .ptr(b_wd)
+            .ptr(b_gs)
+            .ptr(b_us)
+            .ptr(b_ds)
+            .ptr(b_scr)
+            .ptr(b_bar)
+            .u64(0)
+        )
         j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=1024)
-        cases.append((f"ffn_b1_{it}_{'fuse' if fused_comb else 'sep'}", fused_comb,
-                      r_moe_out, r_sh_out, r_shgate, n_moe, n_sh, n_sg))
+        cases.append(
+            (
+                f"ffn_b1_{it}_{'fuse' if fused_comb else 'sep'}",
+                fused_comb,
+                r_moe_out,
+                r_sh_out,
+                r_shgate,
+                n_moe,
+                n_sh,
+                n_sg,
+            )
+        )
 
     d = HERE / "jobs" / "ffn_fp8_b1_acc"
     d.mkdir(parents=True, exist_ok=True)
     j.write(d / "job.bin")
-    np.save(d / "meta.npy", np.array([dict(cases=cases)], dtype=object), allow_pickle=True)
+    np.save(d / "meta.npy", np.array([{"cases": cases}], dtype=object), allow_pickle=True)
     print(f"wrote {d / 'job.bin'} ({len(cases)} iters, {len(j.launches)} launches)")
 
 
@@ -435,7 +603,9 @@ def check_ffn_acc():
             es = float(np.max(np.abs(rs - ns)))
             rel_s = es / max(float(np.max(np.abs(rs))), 1e-6)
             ok = (rel_m < 1e-5) and (rel_s < 5e-3) and (eg < 1e-5)
-            print(f"{'PASS' if ok else 'FAIL'} {name:14s}: moe_err={em:.3e} (rel={rel_m:.3e})  sh_err={es:.3e} (rel={rel_s:.3e})  sg_err={eg:.3e}")
+            print(
+                f"{'PASS' if ok else 'FAIL'} {name:14s}: moe_err={em:.3e} (rel={rel_m:.3e})  sh_err={es:.3e} (rel={rel_s:.3e})  sg_err={eg:.3e}"
+            )
         else:
             sig = 1.0 / (1.0 + np.exp(-rg))
             ref_comb = rm + F32(sig) * rs
@@ -453,7 +623,7 @@ def build_ffn_bench(n_sets=10):
     """Cold-VRAM benchmark: 10 disjoint active sets x 31 MB = 310 MB > 256 MB MALL!"""
     # Use 128 experts allocated (384 MB > 256 MB MALL!) and 10 distinct BF16 shexp+rtr sets (70 MB)!
     # Each set s selects disjoint experts [8*s .. 8*s+7] so EVERY call reads 31 MB of 100% cold HBM!
-    rng = np.random.default_rng(999)
+    np.random.default_rng(999)
     N_EXP = 128
     for mode in ("ref7", "fused1"):
         j = Job()
@@ -470,7 +640,7 @@ def build_ffn_bench(n_sets=10):
         b_wrtrs = []
         for s in range(n_sets):
             wr = np.full((256, 2048), -0.05, dtype=F32)
-            wr[8 * s:8 * s + 8, :] = 0.05
+            wr[8 * s : 8 * s + 8, :] = 0.05
             b_wrtrs.append(j.buf(to_bf16_u16(wr)))
         b_wshgs = [j.scratch(512 * 2048 * 2) for _ in range(n_sets)]
         b_wshus = [j.scratch(512 * 2048 * 2) for _ in range(n_sets)]
@@ -501,32 +671,107 @@ def build_ffn_bench(n_sets=10):
         for it in range(n_iters):
             s = it % n_sets
             if mode == "ref7":
-                j.launch(k_rtr_g, Kernarg().ptr(b_log).ptr(b_wrtrs[s]).ptr(b_x).u32(256).u32(2048).u32(0).u32(0).u32(1).u32(0),
-                         grid_x=256 * 64, block_x=64, lds=0, queued=True, mark=(it == 0))
-                j.launch(k_bfx_cc2, ka_bfx_b4(b_shg, b_wshgs[s], b_x, 512, 2048, 8192, 2048, mode=2, gpw=1, w2=b_wshus[s]),
-                         grid_x=(512 // 2) * 64, block_x=256, lds=32768, queued=True, nobar=True)
-                j.launch(k_f32, Kernarg().ptr(b_shgate).ptr(b_wshgate).ptr(b_x).u32(1).u32(2048).u32(0).u32(0).u32(1).u32(0),
-                         grid_x=64, block_x=64, lds=0, queued=True, nobar=True)
-                j.launch(k_rtr, Kernarg().ptr(b_ids).ptr(b_tw).ptr(b_log),
-                         grid_x=256, block_x=256, lds=3072, queued=True)
-                j.launch(k_gu, (Kernarg().ptr(b_h).ptr(b_wg).ptr(b_wu).ptr(b_x)
-                                .ptr(b_ids).u64(0).u64(0).u32(1).u32(0)
-                                .ptr(b_gs).ptr(b_us)),
-                         grid_x=8 * 32 * 256, block_x=256, lds=12544, queued=True)
-                j.launch(k_bfx_ks, ka_bfx_b4(b_sh_out, b_wshds[s], b_shg, 2048, 512, 2048, 8192, mode=0, gpw=1),
-                         grid_x=(2048 // 4) * 64, block_x=256, lds=32768, queued=True, nobar=True)
-                j.launch(k_dn, (Kernarg().ptr(b_moe_out).ptr(b_wd).ptr(b_h).ptr(b_tw)
-                                .ptr(b_ids).u64(0).u64(0).u32(1).u32(1)
-                                .ptr(b_ds)),
-                         grid_x=256 * 128, block_x=128, lds=25216, queued=True)
+                j.launch(
+                    k_rtr_g,
+                    Kernarg().ptr(b_log).ptr(b_wrtrs[s]).ptr(b_x).u32(256).u32(2048).u32(0).u32(0).u32(1).u32(0),
+                    grid_x=256 * 64,
+                    block_x=64,
+                    lds=0,
+                    queued=True,
+                    mark=(it == 0),
+                )
+                j.launch(
+                    k_bfx_cc2,
+                    ka_bfx_b4(b_shg, b_wshgs[s], b_x, 512, 2048, 8192, 2048, mode=2, gpw=1, w2=b_wshus[s]),
+                    grid_x=(512 // 2) * 64,
+                    block_x=256,
+                    lds=32768,
+                    queued=True,
+                    nobar=True,
+                )
+                j.launch(
+                    k_f32,
+                    Kernarg().ptr(b_shgate).ptr(b_wshgate).ptr(b_x).u32(1).u32(2048).u32(0).u32(0).u32(1).u32(0),
+                    grid_x=64,
+                    block_x=64,
+                    lds=0,
+                    queued=True,
+                    nobar=True,
+                )
+                j.launch(
+                    k_rtr, Kernarg().ptr(b_ids).ptr(b_tw).ptr(b_log), grid_x=256, block_x=256, lds=3072, queued=True
+                )
+                j.launch(
+                    k_gu,
+                    (
+                        Kernarg()
+                        .ptr(b_h)
+                        .ptr(b_wg)
+                        .ptr(b_wu)
+                        .ptr(b_x)
+                        .ptr(b_ids)
+                        .u64(0)
+                        .u64(0)
+                        .u32(1)
+                        .u32(0)
+                        .ptr(b_gs)
+                        .ptr(b_us)
+                    ),
+                    grid_x=8 * 32 * 256,
+                    block_x=256,
+                    lds=12544,
+                    queued=True,
+                )
+                j.launch(
+                    k_bfx_ks,
+                    ka_bfx_b4(b_sh_out, b_wshds[s], b_shg, 2048, 512, 2048, 8192, mode=0, gpw=1),
+                    grid_x=(2048 // 4) * 64,
+                    block_x=256,
+                    lds=32768,
+                    queued=True,
+                    nobar=True,
+                )
+                j.launch(
+                    k_dn,
+                    (
+                        Kernarg()
+                        .ptr(b_moe_out)
+                        .ptr(b_wd)
+                        .ptr(b_h)
+                        .ptr(b_tw)
+                        .ptr(b_ids)
+                        .u64(0)
+                        .u64(0)
+                        .u32(1)
+                        .u32(1)
+                        .ptr(b_ds)
+                    ),
+                    grid_x=256 * 128,
+                    block_x=128,
+                    lds=25216,
+                    queued=True,
+                )
             else:
                 ka_new = (
                     Kernarg()
-                    .ptr(b_moe_out).u64(0).u64(0).ptr(b_x)
-                    .ptr(b_wrtrs[s]).ptr(b_wshgs[s]).ptr(b_wshus[s]).ptr(b_wshds[s]).ptr(b_wshgate)
-                    .ptr(b_wg).ptr(b_wu).ptr(b_wd)
-                    .ptr(b_gs).ptr(b_us).ptr(b_ds)
-                    .ptr(b_scr).ptr(b_bar).u64(0)
+                    .ptr(b_moe_out)
+                    .u64(0)
+                    .u64(0)
+                    .ptr(b_x)
+                    .ptr(b_wrtrs[s])
+                    .ptr(b_wshgs[s])
+                    .ptr(b_wshus[s])
+                    .ptr(b_wshds[s])
+                    .ptr(b_wshgate)
+                    .ptr(b_wg)
+                    .ptr(b_wu)
+                    .ptr(b_wd)
+                    .ptr(b_gs)
+                    .ptr(b_us)
+                    .ptr(b_ds)
+                    .ptr(b_scr)
+                    .ptr(b_bar)
+                    .u64(0)
                 )
                 j.launch(k_new, ka_new, grid_x=256 * 256, block_x=256, lds=1024, queued=True, mark=(it == 0))
         d = HERE / "jobs" / f"ffn_fp8_b1_{mode}_bench"
@@ -537,13 +782,23 @@ def build_ffn_bench(n_sets=10):
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
-    if cmd == "build_prep_acc": build_prep_acc()
-    elif cmd == "check_prep_acc": check_prep_acc()
-    elif cmd == "build_prep_bench": build_prep_bench()
-    elif cmd == "build_lm_acc": build_lm_acc()
-    elif cmd == "check_lm_acc": check_lm_acc()
-    elif cmd == "build_lm_bench": build_lm_bench()
-    elif cmd == "build_ffn_acc": build_ffn_acc()
-    elif cmd == "check_ffn_acc": check_ffn_acc()
-    elif cmd == "build_ffn_bench": build_ffn_bench()
-    else: raise SystemExit(f"unknown cmd: {cmd}")
+    if cmd == "build_prep_acc":
+        build_prep_acc()
+    elif cmd == "check_prep_acc":
+        check_prep_acc()
+    elif cmd == "build_prep_bench":
+        build_prep_bench()
+    elif cmd == "build_lm_acc":
+        build_lm_acc()
+    elif cmd == "check_lm_acc":
+        check_lm_acc()
+    elif cmd == "build_lm_bench":
+        build_lm_bench()
+    elif cmd == "build_ffn_acc":
+        build_ffn_acc()
+    elif cmd == "check_ffn_acc":
+        check_ffn_acc()
+    elif cmd == "build_ffn_bench":
+        build_ffn_bench()
+    else:
+        raise SystemExit(f"unknown cmd: {cmd}")

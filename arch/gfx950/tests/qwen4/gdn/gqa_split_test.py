@@ -9,6 +9,7 @@ Launch (new): grid_x = B*2*32*512, block_x = 512, lds = 40960, kernarg +0x30 = w
 'time' with an old_bin argument times the old one-wave-per-head kernel
 (grid B*16*64, block 64) at the same shapes, for the before/after table.
 """
+
 import pickle
 import sys
 from pathlib import Path
@@ -17,16 +18,16 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
 MS = 2048
-SCALE = 0x3D800000          # 0.0625
+SCALE = 0x3D800000  # 0.0625
 WS_BYTES = 0x8000 + 6 * 2 * 32 * 8192
 
 
-def bf16(a):     # f32 -> bf16 bits, round to nearest even (the KV cache format)
+def bf16(a):  # f32 -> bf16 bits, round to nearest even (the KV cache format)
     u = np.asarray(a, F32).view(np.uint32).astype(np.uint64)
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
@@ -65,21 +66,31 @@ def build_check():
     ws = j.buf(WS_BYTES)
     meta, ref = [], []
     # (B, L, nan_tail): nan_tail fills KV rows >= L+B-1 with NaN (must not be read)
-    cases = [(1, 37, True), (4, 1001, True), (1, 1, True), (4, 2044, False), (4, 64, True),
-             (1, 2048, False), (4, 61, True), (1, 129, True), (4, 1001, False), (4, 512, True)]
+    cases = [
+        (1, 37, True),
+        (4, 1001, True),
+        (1, 1, True),
+        (4, 2044, False),
+        (4, 64, True),
+        (1, 2048, False),
+        (4, 61, True),
+        (1, 129, True),
+        (4, 1001, False),
+        (4, 512, True),
+    ]
     for B, L, nan_tail in cases:
         Kc = rng.normal(0, 1, (MS, 2, 256)).astype(F32)
         Vc = rng.normal(0, 1, (MS, 2, 256)).astype(F32)
         if nan_tail:
-            Kc[L + B - 1:] = np.nan
-            Vc[L + B - 1:] = np.nan
+            Kc[L + B - 1 :] = np.nan
+            Vc[L + B - 1 :] = np.nan
         Q = rng.normal(0, 1, (B, 16, 256)).astype(F32)
         G = rng.normal(0, 1, (B, 16, 256)).astype(F32)
-        kco, vco, qo, go = j.buf(bf16(Kc)), j.buf(bf16(Vc)), j.buf(Q), j.buf(G)   # bf16 KV cache
+        kco, vco, qo, go = j.buf(bf16(Kc)), j.buf(bf16(Vc)), j.buf(Q), j.buf(G)  # bf16 KV cache
         oo = j.buf(B * 16 * 256 * 4)
         launch_new(j, k, oo, qo, kco, vco, go, L, B, ws)
-        Kc = np.nan_to_num((bf16(Kc[:L + B]).astype(np.uint32) << 16).view(F32), nan=0.0).astype(np.float64)
-        Vc = np.nan_to_num((bf16(Vc[:L + B]).astype(np.uint32) << 16).view(F32), nan=0.0).astype(np.float64)
+        Kc = np.nan_to_num((bf16(Kc[: L + B]).astype(np.uint32) << 16).view(F32), nan=0.0).astype(np.float64)
+        Vc = np.nan_to_num((bf16(Vc[: L + B]).astype(np.uint32) << 16).view(F32), nan=0.0).astype(np.float64)
         meta.append({"B": B, "L": L, "out": oo, "nan": nan_tail})
         ref.append(ref_gqa(Q.astype(np.float64), Kc, Vc, G.astype(np.float64), L, B))
     meta.append({"ws": ws})
@@ -94,9 +105,11 @@ def check_check(out, meta, ref):
         ae = np.abs(got - r)
         good = bool(np.all(np.isfinite(got)) and np.all(ae <= 2e-5 + 1e-4 * np.abs(r)))
         nrm = np.linalg.norm(got - r) / np.linalg.norm(r)
-        print(f"  k_gqa_gate_fast B={m['B']} seq_len={m['L']}..{m['L'] + m['B'] - 1}"
-              f"{' nan-tail' if m['nan'] else ''}: max abs {ae.max():.3e} nrm {nrm:.2e} "
-              f"{'PASS' if good else 'FAIL'}")
+        print(
+            f"  k_gqa_gate_fast B={m['B']} seq_len={m['L']}..{m['L'] + m['B'] - 1}"
+            f"{' nan-tail' if m['nan'] else ''}: max abs {ae.max():.3e} nrm {nrm:.2e} "
+            f"{'PASS' if good else 'FAIL'}"
+        )
         ok &= good
     ctr = Job.view(out, meta[-1]["ws"], np.uint32, 64)
     z = bool(np.all(ctr == 0))
@@ -109,21 +122,24 @@ def build_time(old):
     rng = np.random.default_rng(1)
     j = Job()
     import os
+
     newb = os.environ.get("KBIN", str(KB / "k_gqa_gate_fast.bin"))
     kbin = Path(old).read_bytes() if old else Path(newb).read_bytes()
     k = j.blob(kbin)
     ws = j.buf(WS_BYTES)
     NL = 10
-    kv = [(j.buf(rng.normal(0, 1, (MS, 2, 256)).astype(F32)),
-           j.buf(rng.normal(0, 1, (MS, 2, 256)).astype(F32))) for _ in range(NL)]
+    kv = [
+        (j.buf(rng.normal(0, 1, (MS, 2, 256)).astype(F32)), j.buf(rng.normal(0, 1, (MS, 2, 256)).astype(F32)))
+        for _ in range(NL)
+    ]
     q = j.buf(rng.normal(0, 1, (4, 16, 256)).astype(F32))
     g = j.buf(rng.normal(0, 1, (4, 16, 256)).astype(F32))
     o = j.buf(4 * 16 * 256 * 4)
     reps = 6
-    for (B, T) in TIME_SHAPES:
-        L = T - B + 1          # last token sees T keys
+    for B, T in TIME_SHAPES:
+        L = T - B + 1  # last token sees T keys
         for _ in range(reps):
-            for (kc, vc) in kv:
+            for kc, vc in kv:
                 if old:
                     launch_old(j, k, o, q, kc, vc, g, L, B)
                 else:
@@ -131,9 +147,11 @@ def build_time(old):
     return j, [], []
 
 
-import os  # noqa: E402
-TIME_SHAPES = tuple(tuple(int(x) for x in p.split(",")) for p in
-                    os.environ.get("SHAPES", "4,512 4,2048 1,512 1,2048").split())
+import os
+
+TIME_SHAPES = tuple(
+    tuple(int(x) for x in p.split(",")) for p in os.environ.get("SHAPES", "4,512 4,2048 1,512 1,2048").split()
+)
 
 
 def prof(path):
@@ -144,7 +162,7 @@ def prof(path):
     dur = (sig_[:, 5].astype(np.int64) - sig_[:, 4].astype(np.int64)) / 100.0
     per = n // len(TIME_SHAPES)
     for i, (B, T) in enumerate(TIME_SHAPES):
-        d = dur[i * per + 10:(i + 1) * per]          # drop the first 10 (warm-up)
+        d = dur[i * per + 10 : (i + 1) * per]  # drop the first 10 (warm-up)
         print(f"  B={B} T={T:5d}: median {np.median(d):8.2f} us  min {d.min():8.2f}  mean {d.mean():8.2f}")
 
 

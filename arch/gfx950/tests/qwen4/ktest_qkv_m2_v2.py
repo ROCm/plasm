@@ -3,8 +3,11 @@
 benchmarks on GPU 0 (05) for:
   1. k_qkv_iqk_b8_mfma.asm (XCD_BAL=1/0, X_BF16=0/1) vs k_qkv_iqk_b8.asm
   2. k_gemv_bf16_b8_m2_v2.asm (XCD_BAL=1/0, M2_ROWS=1/2, X_BF16=0/1) vs k_gemv_bf16_b8_mfma.asm"""
-import subprocess, sys
+
+import subprocess
+import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -14,7 +17,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -44,31 +47,40 @@ def compile_all(out_dir: Path):
     b = nasm_build(KDIR / "k_qkv_iqk_b8.asm", out_dir / "qkv_base.bin", ["-DTILE_M=40", "-DW_CPOL=2"])
     bins["qkv_base"] = (b, 247, 256, 5760)
 
-    b = nasm_build(KDIR / "k_gemv_bf16_b8_mfma.asm", out_dir / "m2_base.bin",
-                   ["-DKSPLIT=4", "-DRB=3", "-DHALF_BLK=0", "-DM2_ROWS=2", "-DW_CPOL=2"])
+    b = nasm_build(
+        KDIR / "k_gemv_bf16_b8_mfma.asm",
+        out_dir / "m2_base.bin",
+        ["-DKSPLIT=4", "-DRB=3", "-DHALF_BLK=0", "-DM2_ROWS=2", "-DW_CPOL=2"],
+    )
     bins["m2_base"] = (b, 256, 256, 82944)
 
     # New k_qkv_iqk_b8_mfma.asm
     for tag, xbal, xbf in [
-        ("qkv_xbal1_f32",  1, 0),
-        ("qkv_xbal0_f32",  0, 0),
+        ("qkv_xbal1_f32", 1, 0),
+        ("qkv_xbal0_f32", 0, 0),
         ("qkv_xbal1_bf16", 1, 1),
         ("qkv_xbal0_bf16", 0, 1),
     ]:
-        b = nasm_build(KDIR / "k_qkv_iqk_b8_mfma.asm", out_dir / f"{tag}.bin",
-                       [f"-DXCD_BAL={xbal}", f"-DX_BF16={xbf}", "-DW_CPOL=2"])
+        b = nasm_build(
+            KDIR / "k_qkv_iqk_b8_mfma.asm",
+            out_dir / f"{tag}.bin",
+            [f"-DXCD_BAL={xbal}", f"-DX_BF16={xbf}", "-DW_CPOL=2"],
+        )
         bins[tag] = (b, 256, 256, 78848)
 
     # New k_gemv_bf16_b8_m2_v2.asm
     for tag, xbal, m2r, xbf in [
-        ("m2_r2_xbal1_f32",  1, 2, 0),
-        ("m2_r2_xbal0_f32",  0, 2, 0),
-        ("m2_r1_xbal1_f32",  1, 1, 0),
+        ("m2_r2_xbal1_f32", 1, 2, 0),
+        ("m2_r2_xbal0_f32", 0, 2, 0),
+        ("m2_r1_xbal1_f32", 1, 1, 0),
         ("m2_r2_xbal1_bf16", 1, 2, 1),
         ("m2_r1_xbal1_bf16", 1, 1, 1),
     ]:
-        b = nasm_build(KDIR / "k_gemv_bf16_b8_m2_v2.asm", out_dir / f"{tag}.bin",
-                       [f"-DXCD_BAL={xbal}", f"-DM2_ROWS={m2r}", f"-DX_BF16={xbf}", "-DW_CPOL=2"])
+        b = nasm_build(
+            KDIR / "k_gemv_bf16_b8_m2_v2.asm",
+            out_dir / f"{tag}.bin",
+            [f"-DXCD_BAL={xbal}", f"-DM2_ROWS={m2r}", f"-DX_BF16={xbf}", "-DW_CPOL=2"],
+        )
         bins[tag] = (b, 256, 256, 82944)
 
     return bins
@@ -83,12 +95,12 @@ def pack_x(Xf, Xbf, x_bf16, h1_mode):
             Xbuf = np.zeros(x_h1 // 2 + 4 * K, np.uint16)
             for t in range(n_tok):
                 base = (t & 3) * K + (t // 4) * (x_h1 // 2)
-                Xbuf[base:base + K] = Xbf[t]
+                Xbuf[base : base + K] = Xbf[t]
         else:
             Xbuf = np.zeros(x_h1 // 4 + 4 * K, np.float32)
             for t in range(n_tok):
                 base = (t & 3) * K + (t // 4) * (x_h1 // 4)
-                Xbuf[base:base + K] = Xf[t]
+                Xbuf[base : base + K] = Xf[t]
     else:
         x_h1 = 4 * ldx
         Xbuf = Xbf.reshape(-1) if x_bf16 else Xf.reshape(-1)
@@ -111,7 +123,7 @@ def read_y(out, buf_off, M, n_tok, y_h1, ylen):
     got = np.zeros((n_tok, M), np.float32)
     for t in range(n_tok):
         base = (t & 3) * M + (t // 4) * (y_h1 // 4)
-        got[t] = raw[base:base + M]
+        got[t] = raw[base : base + M]
     return got
 
 
@@ -120,11 +132,11 @@ def build_acc(out_dir: Path, bins):
     j = Job()
     qkv_meta = []
     qkv_cases = [
-        ("qkv_xbal1_f32_h",  "qkv_xbal1_f32",  8192, 512, 640, 2048, 8, "halves", False),
-        ("qkv_xbal1_noi",    "qkv_xbal1_f32",  8192, 512, 0,   2048, 8, "halves", False),
-        ("qkv_xbal1_b7c",    "qkv_xbal1_f32",  500,  64,  80,  2048, 7, "contig", False),
+        ("qkv_xbal1_f32_h", "qkv_xbal1_f32", 8192, 512, 640, 2048, 8, "halves", False),
+        ("qkv_xbal1_noi", "qkv_xbal1_f32", 8192, 512, 0, 2048, 8, "halves", False),
+        ("qkv_xbal1_b7c", "qkv_xbal1_f32", 500, 64, 80, 2048, 7, "contig", False),
         ("qkv_xbal1_bf16_h", "qkv_xbal1_bf16", 8192, 512, 640, 2048, 8, "halves", True),
-        ("qkv_xbal0_f32_h",  "qkv_xbal0_f32",  8192, 512, 640, 2048, 8, "halves", False),
+        ("qkv_xbal0_f32_h", "qkv_xbal0_f32", 8192, 512, 640, 2048, 8, "halves", False),
     ]
     for name, tag, MQ, MKV, MIQK, K, n_tok, h1_mode, x_bf16 in qkv_cases:
         bpath, n_wg, blk, lds = bins[tag]
@@ -151,32 +163,56 @@ def build_acc(out_dir: Path, bins):
         else:
             bWI, bYI, ldyi, yih1, yilen, refI = 0, 0, 0, 0, 0, None
 
-        ka = (Kernarg()
-              .ptr(bYQ).ptr(bWQ).ptr(bYK).ptr(bWK).ptr(bYV).ptr(bWV)
-              .ptr(bYI if MIQK > 0 else 0).ptr(bWI if MIQK > 0 else 0)
-              .ptr(bX)
-              .u32(MQ).u32(MKV).u32(MIQK).u32(K).u32(n_tok).u32(ldx)
-              .u32(ldyq).u32(ldykv).u32(ldyi)
-              .u32(x_h1).u32(yqh1).u32(ykvh1).u32(yih1).u32(0))
+        ka = (
+            Kernarg()
+            .ptr(bYQ)
+            .ptr(bWQ)
+            .ptr(bYK)
+            .ptr(bWK)
+            .ptr(bYV)
+            .ptr(bWV)
+            .ptr(bYI if MIQK > 0 else 0)
+            .ptr(bWI if MIQK > 0 else 0)
+            .ptr(bX)
+            .u32(MQ)
+            .u32(MKV)
+            .u32(MIQK)
+            .u32(K)
+            .u32(n_tok)
+            .u32(ldx)
+            .u32(ldyq)
+            .u32(ldykv)
+            .u32(ldyi)
+            .u32(x_h1)
+            .u32(yqh1)
+            .u32(ykvh1)
+            .u32(yih1)
+            .u32(0)
+        )
         j.launch(kb, ka, grid_x=n_wg * blk, block_x=blk, lds=lds, queued=False)
 
         refQ = Xref @ bf16_u16_to_f32(WQ).astype(np.float64).T
         refK = Xref @ bf16_u16_to_f32(WK).astype(np.float64).T
         refV = Xref @ bf16_u16_to_f32(WV).astype(np.float64).T
-        qkv_meta.append((name, n_tok,
-                         (MQ, bYQ, yqh1, yqlen, refQ),
-                         (MKV, bYK, ykvh1, ykvlen, refK),
-                         (MKV, bYV, ykvh1, ykvlen, refV),
-                         (MIQK, bYI, yih1, yilen, refI)))
+        qkv_meta.append(
+            (
+                name,
+                n_tok,
+                (MQ, bYQ, yqh1, yqlen, refQ),
+                (MKV, bYK, ykvh1, ykvlen, refK),
+                (MKV, bYV, ykvh1, ykvlen, refV),
+                (MIQK, bYI, yih1, yilen, refI),
+            )
+        )
 
     m2_meta = []
     m2_cases = [
-        ("m2_r2_xb1_f32",  "m2_r2_xbal1_f32",  12288, 64, 2048, 8, "halves", 256, False),
-        ("m2_r1_xb1_f32",  "m2_r1_xbal1_f32",  12288, 64, 2048, 8, "halves", 256, False),
+        ("m2_r2_xb1_f32", "m2_r2_xbal1_f32", 12288, 64, 2048, 8, "halves", 256, False),
+        ("m2_r1_xb1_f32", "m2_r1_xbal1_f32", 12288, 64, 2048, 8, "halves", 256, False),
         ("m2_r2_xb1_bf16", "m2_r2_xbal1_bf16", 12288, 64, 2048, 8, "halves", 256, True),
         ("m2_r1_xb1_bf16", "m2_r1_xbal1_bf16", 12288, 64, 2048, 8, "halves", 256, True),
-        ("m2_r2_b7p_ctg",  "m2_r2_xbal1_f32",  500,   64, 2048, 7, "contig", 9,   False),
-        ("m2_r1_b7p_hlv",  "m2_r1_xbal1_bf16", 500,   64, 2048, 7, "halves", 9,   True),
+        ("m2_r2_b7p_ctg", "m2_r2_xbal1_f32", 500, 64, 2048, 7, "contig", 9, False),
+        ("m2_r1_b7p_hlv", "m2_r1_xbal1_bf16", 500, 64, 2048, 7, "halves", 9, True),
     ]
     for name, tag, M1, M2, K, n_tok, h1_mode, n_wg, x_bf16 in m2_cases:
         bpath, _, blk, lds = bins[tag]
@@ -190,15 +226,31 @@ def build_acc(out_dir: Path, bins):
         bW1, bW2, bX = j.buf(W1), j.buf(W2), j.buf(Xbuf)
         bY1, ldy1, y1h1, y1len = alloc_y(j, M1, n_tok, h1_mode)
         bY2, ldy2, y2h1, y2len = alloc_y(j, M2, n_tok, h1_mode)
-        ka = (Kernarg().ptr(bY1).ptr(bW1).ptr(bX).u64(0)
-              .u32(M1).u32(K).u32(n_tok).u32(ldx).u32(ldy1).u32(x_h1).u32(y1h1).u32(0).u32(n_wg).u32(M2)
-              .ptr(bY2).ptr(bW2).u32(ldy2).u32(y2h1))
+        ka = (
+            Kernarg()
+            .ptr(bY1)
+            .ptr(bW1)
+            .ptr(bX)
+            .u64(0)
+            .u32(M1)
+            .u32(K)
+            .u32(n_tok)
+            .u32(ldx)
+            .u32(ldy1)
+            .u32(x_h1)
+            .u32(y1h1)
+            .u32(0)
+            .u32(n_wg)
+            .u32(M2)
+            .ptr(bY2)
+            .ptr(bW2)
+            .u32(ldy2)
+            .u32(y2h1)
+        )
         j.launch(kb, ka, grid_x=n_wg * blk, block_x=blk, lds=lds, queued=False)
         ref1 = Xref @ bf16_u16_to_f32(W1).astype(np.float64).T
         ref2 = Xref @ bf16_u16_to_f32(W2).astype(np.float64).T
-        m2_meta.append((name, n_tok,
-                        (M1, bY1, y1h1, y1len, ref1),
-                        (M2, bY2, y2h1, y2len, ref2)))
+        m2_meta.append((name, n_tok, (M1, bY1, y1h1, y1len, ref1), (M2, bY2, y2h1, y2len, ref2)))
 
     j.write(out_dir / "acc_job.bin")
     np.save(out_dir / "acc_meta.npy", np.array([qkv_meta, m2_meta], dtype=object), allow_pickle=True)
@@ -240,9 +292,9 @@ def build_time(out_dir: Path, bins):
     H1_REAL = 0x2A000000
 
     qkv_specs = [
-        ("qkv_0_vdot_base",  "qkv_base",       False),
-        ("qkv_1_xbal0_f32",  "qkv_xbal0_f32",  False),
-        ("qkv_2_xbal1_f32",  "qkv_xbal1_f32",  False),
+        ("qkv_0_vdot_base", "qkv_base", False),
+        ("qkv_1_xbal0_f32", "qkv_xbal0_f32", False),
+        ("qkv_2_xbal1_f32", "qkv_xbal1_f32", False),
         ("qkv_3_xbal0_bf16", "qkv_xbal0_bf16", True),
         ("qkv_4_xbal1_bf16", "qkv_xbal1_bf16", True),
     ]
@@ -267,20 +319,40 @@ def build_time(out_dir: Path, bins):
             wK = wQ + MQ * K * 2
             wV = wK + MKV * K * 2
             wI = wV + MKV * K * 2
-            ka = (Kernarg()
-                  .ptr(YQ).ptr(wQ).ptr(YK).ptr(wK).ptr(YV).ptr(wV).ptr(YI).ptr(wI)
-                  .ptr(X)
-                  .u32(MQ).u32(MKV).u32(MIQK).u32(K).u32(8).u32(ldx)
-                  .u32(MQ * 4).u32(MKV * 4).u32(MIQK * 4)
-                  .u32(H1_REAL).u32(H1_REAL).u32(H1_REAL).u32(H1_REAL).u32(0))
+            ka = (
+                Kernarg()
+                .ptr(YQ)
+                .ptr(wQ)
+                .ptr(YK)
+                .ptr(wK)
+                .ptr(YV)
+                .ptr(wV)
+                .ptr(YI)
+                .ptr(wI)
+                .ptr(X)
+                .u32(MQ)
+                .u32(MKV)
+                .u32(MIQK)
+                .u32(K)
+                .u32(8)
+                .u32(ldx)
+                .u32(MQ * 4)
+                .u32(MKV * 4)
+                .u32(MIQK * 4)
+                .u32(H1_REAL)
+                .u32(H1_REAL)
+                .u32(H1_REAL)
+                .u32(H1_REAL)
+                .u32(0)
+            )
             j.launch(kb, ka, grid_x=n_wg * blk, block_x=blk, lds=lds, queued=True, mark=(r == 10))
         j.write(out_dir / f"time_{sname}.bin")
 
     m2_specs = [
-        ("m2_0_mf_base",     "m2_base",          False),
-        ("m2_1_r2_xb0_f32",  "m2_r2_xbal0_f32",  False),
-        ("m2_2_r2_xb1_f32",  "m2_r2_xbal1_f32",  False),
-        ("m2_3_r1_xb1_f32",  "m2_r1_xbal1_f32",  False),
+        ("m2_0_mf_base", "m2_base", False),
+        ("m2_1_r2_xb0_f32", "m2_r2_xbal0_f32", False),
+        ("m2_2_r2_xb1_f32", "m2_r2_xbal1_f32", False),
+        ("m2_3_r1_xb1_f32", "m2_r1_xbal1_f32", False),
         ("m2_4_r2_xb1_bf16", "m2_r2_xbal1_bf16", True),
         ("m2_5_r1_xb1_bf16", "m2_r1_xbal1_bf16", True),
     ]
@@ -300,9 +372,27 @@ def build_time(out_dir: Path, bins):
         for r in range(40):
             w1 = Wpool + (r % nslots) * wsz
             w2 = w1 + M1 * K * 2
-            ka = (Kernarg().ptr(Y1).ptr(w1).ptr(X).u64(0)
-                  .u32(M1).u32(K).u32(8).u32(ldx).u32(M1 * 4).u32(H1_REAL).u32(H1_REAL).u32(0).u32(n_wg).u32(M2)
-                  .ptr(Y2).ptr(w2).u32(M2 * 4).u32(H1_REAL))
+            ka = (
+                Kernarg()
+                .ptr(Y1)
+                .ptr(w1)
+                .ptr(X)
+                .u64(0)
+                .u32(M1)
+                .u32(K)
+                .u32(8)
+                .u32(ldx)
+                .u32(M1 * 4)
+                .u32(H1_REAL)
+                .u32(H1_REAL)
+                .u32(0)
+                .u32(n_wg)
+                .u32(M2)
+                .ptr(Y2)
+                .ptr(w2)
+                .u32(M2 * 4)
+                .u32(H1_REAL)
+            )
             j.launch(kb, ka, grid_x=n_wg * blk, block_x=blk, lds=lds, queued=True, mark=(r == 10))
         j.write(out_dir / f"time_{sname}.bin")
 

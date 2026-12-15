@@ -1,6 +1,8 @@
 """ktest_sample_bv_v2.py - Verify and benchmark k_sample_bv_v2 vs k_sample_bv on MI355X."""
+
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -19,10 +21,10 @@ def make_qbuf(q_rows):
     for i, (qids, qprs) in enumerate(q_rows):
         ids16 = np.full(16, 0xFFFFFFFF, dtype=np.uint32)
         prs16 = np.zeros(16, dtype=F)
-        ids16[:len(qids)] = qids
-        prs16[:len(qprs)] = np.asarray(qprs, dtype=F)
-        arr[i * 32: i * 32 + 16] = ids16
-        arr[i * 32 + 16: i * 32 + 32] = prs16.view(np.uint32)
+        ids16[: len(qids)] = qids
+        prs16[: len(qprs)] = np.asarray(qprs, dtype=F)
+        arr[i * 32 : i * 32 + 16] = ids16
+        arr[i * 32 + 16 : i * 32 + 32] = prs16.view(np.uint32)
     return arr
 
 
@@ -37,14 +39,46 @@ def make_logits_from_probs(token_ids, probs, scale=LOG2E, base_logit=-30.0):
     return lg, cm
 
 
-def launch_bv(job, k_off, bx, lds, out_off, lg_off, cm_off, st_off, hi_off,
-              K, top_p, scale, n_draft, seed, pos0, req, qb_off, scr_off,
-              queued=False, mark=False):
+def launch_bv(
+    job,
+    k_off,
+    bx,
+    lds,
+    out_off,
+    lg_off,
+    cm_off,
+    st_off,
+    hi_off,
+    K,
+    top_p,
+    scale,
+    n_draft,
+    seed,
+    pos0,
+    req,
+    qb_off,
+    scr_off,
+    queued=False,
+    mark=False,
+):
     ka = (
         Kernarg()
-        .ptr(out_off).ptr(lg_off).ptr(cm_off).ptr(st_off).ptr(hi_off)
-        .u32(M).u32(NC).u32(K).f32(top_p).f32(scale).u32(n_draft)
-        .u64(seed).u32(pos0).u32(req).ptr(qb_off).ptr(scr_off)
+        .ptr(out_off)
+        .ptr(lg_off)
+        .ptr(cm_off)
+        .ptr(st_off)
+        .ptr(hi_off)
+        .u32(M)
+        .u32(NC)
+        .u32(K)
+        .f32(top_p)
+        .f32(scale)
+        .u32(n_draft)
+        .u64(seed)
+        .u32(pos0)
+        .u32(req)
+        .ptr(qb_off)
+        .ptr(scr_off)
     )
     rows = n_draft + 1 if n_draft > 0 else 1
     job.launch(k_off, ka, grid_x=rows * bx, block_x=bx, lds=lds, queued=queued, mark=mark)
@@ -74,15 +108,17 @@ def build_acc():
         b_cm = j.buf(cm_pad)
         P = 10 + i * 3
         st = np.zeros(8, dtype=np.uint32)
-        st[0] = P; st[5] = i
+        st[0] = P
+        st[5] = i
         b_st = j.buf(st)
         hist = np.zeros(P + 16, dtype=np.uint32)
         # Mix matching & non-matching drafts to exercise L=0..7, forward & backward passes!
-        hist[P + 1:P + 8] = top_ids[:7] if (i % 3 != 0) else top_ids[2:9]
+        hist[P + 1 : P + 8] = top_ids[:7] if (i % 3 != 0) else top_ids[2:9]
         if i == 4:
             hist[P + 3] = 77777  # mid-block reject
         b_hi = j.buf(hist)
-        q_prs = np.exp(-0.32 * np.arange(16)); q_prs /= q_prs.sum()
+        q_prs = np.exp(-0.32 * np.arange(16))
+        q_prs /= q_prs.sum()
         b_qb = j.buf(make_qbuf([(top_ids[:16], q_prs)] * 7))
 
         K = 20 if (i % 2 == 0) else 32
@@ -98,7 +134,8 @@ def build_acc():
     # 2. n_draft = 0 (prefill first token) x 4 seeds
     tids = np.array([10, 50000, 123456, 240000], dtype=np.uint32)
     lg0, cm0 = make_logits_from_probs(tids, [0.4, 0.3, 0.2, 0.1])
-    b_lg0 = j.buf(lg0); b_cm0 = j.buf(cm0)
+    b_lg0 = j.buf(lg0)
+    b_cm0 = j.buf(cm0)
     b_st0 = j.buf(np.zeros(8, dtype=np.uint32))
     b_h0 = j.buf(np.zeros(16, dtype=np.uint32))
     for s in range(4):
@@ -111,8 +148,10 @@ def build_acc():
     # 3. q_buf = 0 (fallback sampling with n_draft = 7)
     lg8 = np.stack([lg0] * 8)
     cm8 = np.concatenate([cm0[:NC]] * 8 + [np.full(1984, -30.0, dtype=F)])
-    b_lg8 = j.buf(lg8.ravel()); b_cm8 = j.buf(cm8)
-    h_fb = np.zeros(16, dtype=np.uint32); h_fb[1:8] = [10, 50000, 123456, 77777, 10, 50000, 240000]
+    b_lg8 = j.buf(lg8.ravel())
+    b_cm8 = j.buf(cm8)
+    h_fb = np.zeros(16, dtype=np.uint32)
+    h_fb[1:8] = [10, 50000, 123456, 77777, 10, 50000, 240000]
     b_hfb = j.buf(h_fb)
     o_ref = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
     o_v2 = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
@@ -127,13 +166,16 @@ def build_acc():
     lg_g2, cm_g2 = make_logits_from_probs(t2, [0.5, 0.5])
     b_lgg = j.buf(np.stack([lg_g0, lg_g1, lg_g2]).ravel())
     b_cmg = j.buf(np.concatenate([cm_g0[:NC], cm_g1[:NC], cm_g2[:NC], np.full(1984, -30.0, dtype=F)]))
-    h_g = np.zeros(16, dtype=np.uint32); h_g[1:3] = [10, 10]
+    h_g = np.zeros(16, dtype=np.uint32)
+    h_g[1:3] = [10, 10]
     b_hg = j.buf(h_g)
     b_qg = j.buf(make_qbuf([(t2, [0.8, 0.2]), (t2, [0.2, 0.8])]))
     for s in range(4):
         o_ref = j.buf(np.full(3, 0xDEADBEEF, dtype=np.uint32))
         o_v2 = j.buf(np.full(3, 0xDEADBEEF, dtype=np.uint32))
-        launch_bv(j, k_ref, 64, 34816, o_ref, b_lgg, b_cmg, b_st0, b_hg, 20, 1.0, LOG2E, 2, 7000 + s, 0, 0, b_qg, scr_ref)
+        launch_bv(
+            j, k_ref, 64, 34816, o_ref, b_lgg, b_cmg, b_st0, b_hg, 20, 1.0, LOG2E, 2, 7000 + s, 0, 0, b_qg, scr_ref
+        )
         launch_bv(j, k_v2, 256, 33792, o_v2, b_lgg, b_cmg, b_st0, b_hg, 20, 1.0, LOG2E, 2, 7000 + s, 0, 0, b_qg, scr_v2)
         cases.append((f"bv_rescue_{s}", 3, o_ref, o_v2))
 
@@ -153,17 +195,21 @@ def build_acc():
         lg32[tid] = F(5.0 - 0.05 * idx)
     cm32 = np.full(1984, -30.0, dtype=F)
     cm32[:NC] = lg32.reshape(NC, 128).max(axis=1)
-    b_lg32 = j.buf(lg32); b_cm32 = j.buf(cm32)
+    b_lg32 = j.buf(lg32)
+    b_cm32 = j.buf(cm32)
     for s in range(4):
         o_ref = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
         o_v2 = j.buf(np.full(1, 0xDEADBEEF, dtype=np.uint32))
-        launch_bv(j, k_ref, 64, 34816, o_ref, b_lg32, b_cm32, b_st0, b_h0, 32, 1.0, LOG2E, 0, 9000 + s, 5, 0, 0, scr_ref)
+        launch_bv(
+            j, k_ref, 64, 34816, o_ref, b_lg32, b_cm32, b_st0, b_h0, 32, 1.0, LOG2E, 0, 9000 + s, 5, 0, 0, scr_ref
+        )
         launch_bv(j, k_v2, 256, 33792, o_v2, b_lg32, b_cm32, b_st0, b_h0, 32, 1.0, LOG2E, 0, 9000 + s, 5, 0, 0, scr_v2)
         cases.append((f"k32_32chunks_{s}", 1, o_ref, o_v2))
 
     # 7. Edge: q_t(d_t) = 0 (NaN-free) + deterministic T->0
     b_qe = j.buf(make_qbuf([([77777], [1.0])] * 7))
-    h_e = np.zeros(16, dtype=np.uint32); h_e[1:8] = [10, 50000, 123456, 240000, 10, 50000, 123456]
+    h_e = np.zeros(16, dtype=np.uint32)
+    h_e[1:8] = [10, 50000, 123456, 240000, 10, 50000, 123456]
     b_he = j.buf(h_e)
     o_ref = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
     o_v2 = j.buf(np.full(8, 0xDEADBEEF, dtype=np.uint32))
@@ -174,7 +220,7 @@ def build_acc():
     d = HERE / "jobs" / "bv_v2_acc"
     d.mkdir(parents=True, exist_ok=True)
     j.write(d / "job.bin")
-    np.save(d / "meta.npy", np.array([dict(cases=cases, scr_v2=scr_v2)], dtype=object), allow_pickle=True)
+    np.save(d / "meta.npy", np.array([{"cases": cases, "scr_v2": scr_v2}], dtype=object), allow_pickle=True)
     print(f"wrote {d / 'job.bin'} ({len(cases)} cases, {len(j.launches)} launches)")
 
 
@@ -209,7 +255,8 @@ def build_bench(n_iters=40):
     hist = np.zeros(16, dtype=np.uint32)
     # Realistic decode: draft matches pos 0..3, mismatches pos 4..6 -> exercises backward pass + qsub + sample_y!
     hist[1:8] = [top_ids[0], top_ids[1], top_ids[2], top_ids[3], top_ids[10], top_ids[11], top_ids[12]]
-    q_prs = np.exp(-0.35 * np.arange(16)); q_prs /= q_prs.sum()
+    q_prs = np.exp(-0.35 * np.arange(16))
+    q_prs /= q_prs.sum()
     qbuf = make_qbuf([(top_ids[:16], q_prs)] * 7)
 
     for tag, bname, bx, lds in [
@@ -226,9 +273,28 @@ def build_bench(n_iters=40):
         b_scr = j.buf(np.zeros(1024, dtype=np.uint32))
         b_out = j.buf(np.zeros(16, dtype=np.uint32))
         for s in range(n_iters):
-            launch_bv(j, kb, bx, lds, b_out, b_lg, b_cm, b_st, b_hi,
-                      32, 0.95, LOG2E, 7, 500 + s, 0, 0, b_qb, b_scr,
-                      queued=True, mark=(s == 0))
+            launch_bv(
+                j,
+                kb,
+                bx,
+                lds,
+                b_out,
+                b_lg,
+                b_cm,
+                b_st,
+                b_hi,
+                32,
+                0.95,
+                LOG2E,
+                7,
+                500 + s,
+                0,
+                0,
+                b_qb,
+                b_scr,
+                queued=True,
+                mark=(s == 0),
+            )
         d = HERE / "jobs" / f"bv_{tag}_bench"
         d.mkdir(parents=True, exist_ok=True)
         j.write(d / "job.bin")
@@ -237,7 +303,11 @@ def build_bench(n_iters=40):
 
 if __name__ == "__main__":
     cmd = sys.argv[1]
-    if cmd == "build_acc": build_acc()
-    elif cmd == "check_acc": check_acc()
-    elif cmd == "build_bench": build_bench()
-    else: raise SystemExit(f"unknown cmd: {cmd}")
+    if cmd == "build_acc":
+        build_acc()
+    elif cmd == "check_acc":
+        check_acc()
+    elif cmd == "build_bench":
+        build_bench()
+    else:
+        raise SystemExit(f"unknown cmd: {cmd}")

@@ -88,6 +88,4 @@ def test_gfx1250_rmsnorm_vs_fp64(tmp_path: Path) -> None:
     max_abs = float(np.max(np.abs(got.astype(np.float64) - ref64)))
     assert np.all(np.isfinite(got)), "Non-finite values in gfx1250 rmsnorm output"
     assert max_abs < 1e-5, f"gfx1250 rmsnorm max_abs_err={max_abs:.3e} >= 1e-5"
-    print(
-        f"[gfx1250 k_ergo_rmsnorm] PASS (B={batch}, dim={dim}, max_abs_err={max_abs:.3e}, {dt_ms:.2f} ms)"
-    )
+    print(f"[gfx1250 k_ergo_rmsnorm] PASS (B={batch}, dim={dim}, max_abs_err={max_abs:.3e}, {dt_ms:.2f} ms)")

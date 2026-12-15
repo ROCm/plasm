@@ -6,6 +6,7 @@ the patch rule (kind 0: u32 += K*stride, 1: u64 += K*stride, 2: u64 += k*stride)
     (host) arch/gfx950/tests/ktest/ktest_remote.sh <dir>/jobs/accept
     python3 accept_test.py check
 """
+
 import sys
 from pathlib import Path
 
@@ -13,11 +14,11 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 EOS, PLE_EOS, IM_END = 248046, 248044, 248045
-NE = 300                                            # patch entries (> 256: 2 loop rounds)
+NE = 300  # patch entries (> 256: 2 loop rounds)
 
 
 def ref(st, v, hist, nd, cap):
@@ -38,6 +39,7 @@ def ref(st, v, hist, nd, cap):
         ring[cnt] = t
         cnt += 1
         return cnt >= cap
+
     s = False
     for i in range(1, k + 1):
         if emit(int(hist[P + i])):
@@ -75,7 +77,7 @@ def make():
         P = st0[0]
         hist = rng.integers(0, 200000, 128).astype(np.uint32)
         v = rng.integers(0, 200000, 8).astype(np.uint32)
-        v[:m] = hist[P + 1:P + 1 + m]
+        v[:m] = hist[P + 1 : P + 1 + m]
         if m < nd:
             v[m] = hist[P + 1 + m] ^ 1
         if sp and sp[0] == "d":
@@ -89,19 +91,34 @@ def make():
         fld = np.zeros(2 * NE, np.uint32)
         fld[0::2] = rng.integers(0, 1 << 32, NE, dtype=np.uint64).astype(np.uint32)
         fld[1::2] = rng.integers(0, 16, NE)
-        fld[0:2 * NE:14] = 0xFFFFFFF0                # carries into the high half
+        fld[0 : 2 * NE : 14] = 0xFFFFFFF0  # carries into the high half
         kinds = rng.integers(0, 3, NE).astype(np.uint32)
         strides = rng.choice([1, 4, 32768, 1 << 26], NE).astype(np.uint32)
         tab = np.zeros((NE, 4), np.uint32)
-        tab[:, 0] = np.arange(NE) * 8                # offset from base (= field buffer)
+        tab[:, 0] = np.arange(NE) * 8  # offset from base (= field buffer)
         tab[:, 2] = strides
         tab[:, 3] = kinds
         so, ho, vo, fo, to = j.buf(st), j.buf(hist), j.buf(v), j.buf(fld), j.buf(tab)
         mo, ro = j.buf(64), j.buf(256 * 4)
-        cases.append(dict(name=name, nd=nd, cap=cap, st=st, hist=hist, v=v, fld=fld, kinds=kinds,
-                          strides=strides, so=so, ho=ho, mo=mo, ro=ro, fo=fo))
-        ka = (Kernarg().ptr(so).ptr(ho).ptr(vo).ptr(mo).ptr(ro).ptr(to)
-              .u32(NE).u32(nd).u32(IM_END).u32(cap).ptr(fo))
+        cases.append(
+            {
+                "name": name,
+                "nd": nd,
+                "cap": cap,
+                "st": st,
+                "hist": hist,
+                "v": v,
+                "fld": fld,
+                "kinds": kinds,
+                "strides": strides,
+                "so": so,
+                "ho": ho,
+                "mo": mo,
+                "ro": ro,
+                "fo": fo,
+            }
+        )
+        ka = Kernarg().ptr(so).ptr(ho).ptr(vo).ptr(mo).ptr(ro).ptr(to).u32(NE).u32(nd).u32(IM_END).u32(cap).ptr(fo)
         j.launch(kb, ka, grid_x=256, block_x=256)
     return j, cases
 
@@ -117,21 +134,35 @@ def check(out, cases):
         g_f = Job.view(out, c["fo"], np.uint64, NE)
         f0 = c["fld"].view(np.uint64)
         if st[4] or c["st"][4]:
-            fref = f0                                 # stopped: no patch
+            fref = f0  # stopped: no patch
         else:
             K, kl = st[1], st[2]
             mult = np.where(c["kinds"] == 2, kl, K).astype(np.uint64)
             d = mult * c["strides"].astype(np.uint64)
-            lo = (f0 & 0xFFFFFFFF)
-            fref = np.where(c["kinds"] == 0, (f0 & ~np.uint64(0xFFFFFFFF)) | ((lo + d) & 0xFFFFFFFF),
-                            f0 + d)
-        ok = (list(g_st) == st and (g_h == hist).all() and list(g_m) == [st[6], st[4], st[3], st[5]]
-              and all(g_r[i] == t for i, t in ring.items()) and (g_f == fref).all())
+            lo = f0 & 0xFFFFFFFF
+            fref = np.where(c["kinds"] == 0, (f0 & ~np.uint64(0xFFFFFFFF)) | ((lo + d) & 0xFFFFFFFF), f0 + d)
+        ok = (
+            list(g_st) == st
+            and (g_h == hist).all()
+            and list(g_m) == [st[6], st[4], st[3], st[5]]
+            and all(g_r[i] == t for i, t in ring.items())
+            and (g_f == fref).all()
+        )
         nf += not ok
         print(f"{'PASS' if ok else 'FAIL'} {c['name']:22s} k={k} state {st} ring {ring}")
         if not ok:
-            print("   got state", list(g_st), "mirror", list(g_m), "ring", {i: int(g_r[i]) for i in ring},
-                  "hist ok", (g_h == hist).all(), "patch bad", int((g_f != fref).sum()))
+            print(
+                "   got state",
+                list(g_st),
+                "mirror",
+                list(g_m),
+                "ring",
+                {i: int(g_r[i]) for i in ring},
+                "hist ok",
+                (g_h == hist).all(),
+                "patch bad",
+                int((g_f != fref).sum()),
+            )
     return nf
 
 

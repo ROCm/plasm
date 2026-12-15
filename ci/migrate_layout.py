@@ -19,6 +19,7 @@ folder move too, then rewrites the paths the move breaks:
   * comments, docstrings, docs and .gitignore: repo-root path mentions;
   * a few scripts with their own path logic: see EDITS.
 """
+
 import os
 import posixpath
 import re
@@ -31,11 +32,39 @@ RUNTIME = {"kfd.asm", "kfd_consts.inc", "model_paths.inc", "kfd_mgpu.asm"}
 SMOKE = {"k_smoke.asm", "kfd_smoke.asm", "Makefile", "build", "kfd_smoke"}
 VERIFY_TOOLS = {"amdgpu.py", "rdna.py", "cdna4_verify.py"}
 # include files that become bare names (found through NASM_INC)
-BARE = {"rdna4_gfx12.inc", "gfx1250_strict.inc", "cdna4_gfx950.inc",
-        "plasm_prof.inc", "plasm_prof.asm", "serving_consts.inc", "scheduler_consts.inc",
-        "kfd_consts.inc", "model_paths.inc", "kfd.asm", "kfd_mgpu.asm"}
-TEXT_EXT = {".asm", ".inc", ".s", ".S", ".py", ".sh", ".md", ".txt", ".tsv", ".c", ".h", ".cpp",
-            ".hip", ".cl", ".ld", ".service", ".json", ".svg"}
+BARE = {
+    "rdna4_gfx12.inc",
+    "gfx1250_strict.inc",
+    "cdna4_gfx950.inc",
+    "plasm_prof.inc",
+    "plasm_prof.asm",
+    "serving_consts.inc",
+    "scheduler_consts.inc",
+    "kfd_consts.inc",
+    "model_paths.inc",
+    "kfd.asm",
+    "kfd_mgpu.asm",
+}
+TEXT_EXT = {
+    ".asm",
+    ".inc",
+    ".s",
+    ".S",
+    ".py",
+    ".sh",
+    ".md",
+    ".txt",
+    ".tsv",
+    ".c",
+    ".h",
+    ".cpp",
+    ".hip",
+    ".cl",
+    ".ld",
+    ".service",
+    ".json",
+    ".svg",
+}
 
 
 # ----------------------------------------------------------------------------- path rules
@@ -102,16 +131,20 @@ def rel(target, start):
 
 
 # ----------------------------------------------------------------------------- rewriters
-INCLUDE_RE = re.compile(r'^(\s*(?:%include|incbin)\s+")([^"]+)(")', re.I | re.M)
+INCLUDE_RE = re.compile(r'^(\s*(?:%include|incbin)\s+")([^"]+)(")', re.IGNORECASE | re.MULTILINE)
 
 
 def fix_asm_includes(text):
     def sub(m):
         path = m.group(2)
-        if "/" in path and posixpath.basename(path) in BARE and (
-                path.startswith("..") or path.split("/")[0] in ("toolchain", "kernels", "serving")):
+        if (
+            "/" in path
+            and posixpath.basename(path) in BARE
+            and (path.startswith("..") or path.split("/")[0] in ("toolchain", "kernels", "serving"))
+        ):
             return m.group(1) + posixpath.basename(path) + m.group(3)
         return m.group(0)
+
     return INCLUDE_RE.sub(sub, text)
 
 
@@ -122,8 +155,7 @@ DOC_RE = re.compile(r"(?<![\w/.$-])((?:kernels|toolchain|shim)/[\w.*%+-]*(?:/[\w
 def is_root_path(tok, tree):
     """tok names a real place in the old tree, not an engine-local kernels/ subfolder."""
     parts = tok.rstrip("/").split("/")
-    if parts[0] == "kernels" and (len(parts) < 2 or not (ARCH_RE.match(parts[1])
-                                                         or parts[1] == "common")):
+    if parts[0] == "kernels" and (len(parts) < 2 or not (ARCH_RE.match(parts[1]) or parts[1] == "common")):
         return False
     if tree is None:
         return True
@@ -148,6 +180,7 @@ def fix_doc_paths(text, tree=None):
         slash = tok.endswith("/")
         new = new_path(tok.rstrip("/"))
         return new + ("/" if slash and not new.endswith("/") else "") + tail
+
     out = []
     for line in text.split("\n"):
         if INCLUDE_RE.match(line):  # the path itself is fix_asm_includes' job; map only the comment
@@ -216,6 +249,7 @@ def fix_makefile(text, old_path, new_path_, tree):
             changed = True
             new = "$(ROOT)" if target == "." else "$(ROOT)/" + target
             return flag + new + ("/" if tok.endswith("/") else "")
+
         line = MK_TOKEN.sub(sub, line)
         if re.match(r"\t@?\s*(nasm|\$\(NASM\))(?=\s)", line) and "$(NASM_INC)" not in line:
             line = re.sub(r"(nasm|\$\(NASM\))", r"\1 $(NASM_INC)", line, count=1)
@@ -224,8 +258,7 @@ def fix_makefile(text, old_path, new_path_, tree):
     text = "\n".join(out)
     if changed or "$(NASM_INC)" in text:
         inc = [f"-I$(ROOT)/{d}/" for d in nasm_inc_dirs(arch)]
-        header = (f"ROOT := {root}\n"
-                  f"NASM_INC := {' '.join(inc)}\n")
+        header = f"ROOT := {root}\nNASM_INC := {' '.join(inc)}\n"
         lines = text.split("\n")
         i = 0
         while i < len(lines) and lines[i].startswith("#"):
@@ -255,6 +288,7 @@ def fix_shell(text, old_path, new_path_, tree):
             return m.group(0)
         new_rel = rel(new_path(resolved), b_new)
         return m.group(0).replace(var + "/" + path, var + "/" + new_rel, 1)
+
     text = re.sub(r'\$\(cd "(\$HERE|\$\(dirname "\$0"\))/([.\w/-]+)" && pwd\)', cd_sub, text)
 
     # 2. $PORT/<old repo path>
@@ -263,6 +297,7 @@ def fix_shell(text, old_path, new_path_, tree):
         if path.split("/")[0] not in OLD_TOP:
             return m.group(0)
         return var + "/" + new_path(path.rstrip("/")) + ("/" if path.endswith("/") else "")
+
     text = re.sub(ROOTVAR.replace("(?:", "(", 1) + r"/([\w./*-]+)", port_sub, text)
 
     # 3. $HERE/<relative path> (up the tree, or into a child folder that moved elsewhere)
@@ -275,6 +310,7 @@ def fix_shell(text, old_path, new_path_, tree):
         if new_rel == posixpath.normpath(path.rstrip("/")):
             return m.group(0)
         return var + "/" + new_rel + ("/" if path.endswith("/") else "")
+
     # (not inside $(cd "$HERE/..." && pwd): step 1 already rewrote those against the new base)
     text = re.sub(r'(?<!cd )(?<!cd ")("?\$\{?HERE\}?"?)/([\w./*-]+)', here_sub, text)
 
@@ -286,6 +322,7 @@ def fix_shell(text, old_path, new_path_, tree):
         if sep and rest.startswith(" ") and code.count('"') % 2 == 0 and code.count("'") % 2 == 0:
             return code + sep + fix_doc_paths(rest, tree)
         return l
+
     return "\n".join(comment(l) for l in text.split("\n"))
 
 
@@ -295,10 +332,13 @@ PY_FILEDIR = r"os\.path\.dirname\(os\.path\.abspath\(__file__\)\)"
 def fix_python(text, old_path, new_path_):
     """os.path.join(<this file's folder>, '<lit>', ...) -> the same target from the new folder."""
     d_old, d_new = posixpath.dirname(old_path), posixpath.dirname(new_path_)
-    bases = [PY_FILEDIR] + [re.escape(v) for v in
-                            re.findall(r"^(\w+)\s*=\s*" + PY_FILEDIR + r"\s*$", text, re.M)]
-    join = re.compile(r"os\.path\.join\(\s*(?:" + "|".join(bases) + r")"
-                      r"((?:\s*,\s*(['\"])[^'\"]*\2)+)")
+    bases = [PY_FILEDIR] + [
+        re.escape(v) for v in re.findall(r"^(\w+)\s*=\s*" + PY_FILEDIR + r"\s*$", text, re.MULTILINE)
+    ]
+    join = re.compile(
+        r"os\.path\.join\(\s*(?:" + "|".join(bases) + r")"
+        r"((?:\s*,\s*(['\"])[^'\"]*\2)+)"
+    )
 
     def sub(m):
         args = m.group(1)
@@ -311,22 +351,28 @@ def fix_python(text, old_path, new_path_):
         if new_rel == posixpath.normpath(posixpath.join(*parts)):
             return m.group(0)
         new_args = "".join(f", {q}{p}{q}" for p in new_rel.split("/"))
-        return m.group(0)[:m.start(1) - m.start(0)] + new_args
+        return m.group(0)[: m.start(1) - m.start(0)] + new_args
+
     return join.sub(sub, text)
 
 
-import ast  # noqa: E402
+import ast
 
 PATH_NODES = (ast.BinOp, ast.Attribute, ast.Subscript, ast.Call)
 
 
 def _is_file_root(e):
     """Path(__file__) or Path(__file__).resolve()."""
-    if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "resolve" \
-            and not e.args:
+    if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "resolve" and not e.args:
         e = e.func.value
-    return (isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "Path"
-            and len(e.args) == 1 and isinstance(e.args[0], ast.Name) and e.args[0].id == "__file__")
+    return (
+        isinstance(e, ast.Call)
+        and isinstance(e.func, ast.Name)
+        and e.func.id == "Path"
+        and len(e.args) == 1
+        and isinstance(e.args[0], ast.Name)
+        and e.args[0].id == "__file__"
+    )
 
 
 def path_eval(e, env, file):
@@ -340,20 +386,34 @@ def path_eval(e, env, file):
     if isinstance(e, ast.Attribute) and e.attr == "parent":
         v = path_eval(e.value, env, file)
         return None if v in (None, ".") else (posixpath.dirname(v) or ".")
-    if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Attribute) and e.value.attr == "parents" \
-            and isinstance(e.slice, ast.Constant) and isinstance(e.slice.value, int):
+    if (
+        isinstance(e, ast.Subscript)
+        and isinstance(e.value, ast.Attribute)
+        and e.value.attr == "parents"
+        and isinstance(e.slice, ast.Constant)
+        and isinstance(e.slice.value, int)
+    ):
         v = path_eval(e.value.value, env, file)
         for _ in range(e.slice.value + 1):
             if v in (None, "."):
                 return None
             v = posixpath.dirname(v) or "."
         return v
-    if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div) and isinstance(e.right, ast.Constant) \
-            and isinstance(e.right.value, str):
+    if (
+        isinstance(e, ast.BinOp)
+        and isinstance(e.op, ast.Div)
+        and isinstance(e.right, ast.Constant)
+        and isinstance(e.right.value, str)
+    ):
         v = path_eval(e.left, env, file)
         return None if v is None else posixpath.normpath(posixpath.join(v, e.right.value))
-    if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and e.func.attr == "joinpath" \
-            and e.args and all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in e.args):
+    if (
+        isinstance(e, ast.Call)
+        and isinstance(e.func, ast.Attribute)
+        and e.func.attr == "joinpath"
+        and e.args
+        and all(isinstance(a, ast.Constant) and isinstance(a.value, str) for a in e.args)
+    ):
         v = path_eval(e.func.value, env, file)
         return None if v is None else posixpath.normpath(posixpath.join(v, *[a.value for a in e.args]))
     return None
@@ -379,8 +439,14 @@ def _root(e):
 def path_envs(tree, file_old, file_new):
     """Old and new values of every name assigned a pathlib path; names keep their meaning."""
     env_old, env_new = {}, {}
-    assigns = sorted((n for n in ast.walk(tree) if isinstance(n, ast.Assign) and len(n.targets) == 1
-                      and isinstance(n.targets[0], ast.Name)), key=lambda n: (n.lineno, n.col_offset))
+    assigns = sorted(
+        (
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Assign) and len(n.targets) == 1 and isinstance(n.targets[0], ast.Name)
+        ),
+        key=lambda n: (n.lineno, n.col_offset),
+    )
     for a in assigns:
         v = path_eval(a.value, env_old, file_old)
         if v is not None:
@@ -406,9 +472,15 @@ def fix_pathlib(text, old_path, new_path_):
     # a folder on sys.path is an import root: toolchain's modules now live in toolchain/verify
     on_syspath = set()
     for c in ast.walk(tree):
-        if isinstance(c, ast.Call) and isinstance(c.func, ast.Attribute) and c.func.attr in ("insert", "append") \
-                and isinstance(c.func.value, ast.Attribute) and c.func.value.attr == "path" \
-                and isinstance(c.func.value.value, ast.Name) and c.func.value.value.id == "sys":
+        if (
+            isinstance(c, ast.Call)
+            and isinstance(c.func, ast.Attribute)
+            and c.func.attr in ("insert", "append")
+            and isinstance(c.func.value, ast.Attribute)
+            and c.func.value.attr == "path"
+            and isinstance(c.func.value.value, ast.Name)
+            and c.func.value.value.id == "sys"
+        ):
             on_syspath.update(id(x) for a in c.args for x in ast.walk(a))
     lines = [ln + "\n" for ln in text.split("\n")]
     offs = [0]
@@ -463,15 +535,17 @@ def fix_nasm_calls(text, new_path_):
     nasm calls the search path of the Makefiles, as a NASM_INC list defined after KDIR / Q4."""
     if '"nasm"' not in text or not NASM_KDIR.search(text):
         return text
-    anchor = re.search(r"^KDIR = .*\n", text, re.M) or re.search(r"^Q4 = .*\n", text, re.M)
-    assert anchor and not re.search(r"^(ROOT|NASM_INC) =", text, re.M), new_path_
+    anchor = re.search(r"^KDIR = .*\n", text, re.MULTILINE) or re.search(r"^Q4 = .*\n", text, re.MULTILINE)
+    assert anchor and not re.search(r"^(ROOT|NASM_INC) =", text, re.MULTILINE), new_path_
     d_new = posixpath.dirname(new_path_)
     arch = d_new.split("/")[1] if d_new.startswith("arch/") else None
     dirs = ", ".join(f'"{d}"' for d in nasm_inc_dirs(arch))
-    block = ("# NASM search path, as NASM_INC in the Makefiles: the kernels %include these by bare name\n"
-             f"ROOT = Path(__file__).resolve().parents[{d_new.count('/') + 1}]\n"
-             f'NASM_INC = [f"-I{{ROOT / d}}/" for d in ({dirs})]\n')
-    text = text[:anchor.end()] + block + text[anchor.end():]
+    block = (
+        "# NASM search path, as NASM_INC in the Makefiles: the kernels %include these by bare name\n"
+        f"ROOT = Path(__file__).resolve().parents[{d_new.count('/') + 1}]\n"
+        f'NASM_INC = [f"-I{{ROOT / d}}/" for d in ({dirs})]\n'
+    )
+    text = text[: anchor.end()] + block + text[anchor.end() :]
     return NASM_KDIR.sub(lambda m: m.group(0) + ", *NASM_INC", text)
 
 
@@ -487,42 +561,65 @@ def rel_token(old_file, token, base_old_dir):
 def explicit_edits():
     q4c = "kernels/gfx1151/qwen4ctx"
     return [
-        ("arch/gfx1151/shim/isa/build_kernels.sh",
-         'KROOT="$PORT/arch/gfx1201"', 'KROOT="$PORT/arch/gfx1201/engines"'),
-        ("arch/gfx1151/shim/isa/build_kernels.sh",
-         "path relative to arch/gfx1201>", "path relative to arch/gfx1201/engines>"),
-        ("arch/gfx1151/shim/isa/build_kernels.sh",
-         '"$NASM" -Wall -Werror -I "$sub" -f bin',
-         '"$NASM" -Wall -Werror -I "$sub" -I "$PORT/toolchain/isa/" -f bin'),
-        ("arch/gfx1151/shim/isa/build_kernels.sh",
-         '"$sub/$k.asm" "$sub" --bin', '"$sub/$k.asm" "$sub:$PORT/toolchain/isa" --bin'),
-        ("arch/gfx1151/shim/isa/nasm_lite.py",
-         "a = assemble(path, [inc])", "a = assemble(path, inc.split(os.pathsep))"),
-        ("arch/gfx1151/shim/isa/nasm_lite.py",
-         "<kernel.asm> <include_dir>", "<kernel.asm> <include_dir[:include_dir...]>"),
-        ("arch/gfx1151/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh",
-         "-I ../../../../shim/host/ ../../../../shim/host/kfd.asm",
-         "-I {0} {1}".format(rel_token(None, "../../../../shim/host/", q4c + "/pf_gemm"),
-                             rel_token(None, "../../../../shim/host/kfd.asm", q4c + "/pf_gemm"))),
-        ("arch/gfx1151/shim/serve/plasm-qwen4.service",
-         "/opt/plasm/src/shim/serve/", "/opt/plasm/src/arch/gfx1151/shim/serve/"),
+        ("arch/gfx1151/shim/isa/build_kernels.sh", 'KROOT="$PORT/arch/gfx1201"', 'KROOT="$PORT/arch/gfx1201/engines"'),
+        (
+            "arch/gfx1151/shim/isa/build_kernels.sh",
+            "path relative to arch/gfx1201>",
+            "path relative to arch/gfx1201/engines>",
+        ),
+        (
+            "arch/gfx1151/shim/isa/build_kernels.sh",
+            '"$NASM" -Wall -Werror -I "$sub" -f bin',
+            '"$NASM" -Wall -Werror -I "$sub" -I "$PORT/toolchain/isa/" -f bin',
+        ),
+        (
+            "arch/gfx1151/shim/isa/build_kernels.sh",
+            '"$sub/$k.asm" "$sub" --bin',
+            '"$sub/$k.asm" "$sub:$PORT/toolchain/isa" --bin',
+        ),
+        (
+            "arch/gfx1151/shim/isa/nasm_lite.py",
+            "a = assemble(path, [inc])",
+            "a = assemble(path, inc.split(os.pathsep))",
+        ),
+        (
+            "arch/gfx1151/shim/isa/nasm_lite.py",
+            "<kernel.asm> <include_dir>",
+            "<kernel.asm> <include_dir[:include_dir...]>",
+        ),
+        (
+            "arch/gfx1151/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh",
+            "-I ../../../../shim/host/ ../../../../shim/host/kfd.asm",
+            "-I {} {}".format(
+                rel_token(None, "../../../../shim/host/", q4c + "/pf_gemm"),
+                rel_token(None, "../../../../shim/host/kfd.asm", q4c + "/pf_gemm"),
+            ),
+        ),
+        (
+            "arch/gfx1151/shim/serve/plasm-qwen4.service",
+            "/opt/plasm/src/shim/serve/",
+            "/opt/plasm/src/arch/gfx1151/shim/serve/",
+        ),
         # pf_gpu_test.asm used "../kfd_consts.inc" from $H = $W/harness; the bare name needs $W
-        ("arch/gfx1151/tests/qwen4ctx/run_halo.sh",
-         '-I"$H/" -f elf64 "$HERE/pf_gpu_test.asm"', '-I"$H/" -I"$W/" -f elf64 "$HERE/pf_gpu_test.asm"'),
+        (
+            "arch/gfx1151/tests/qwen4ctx/run_halo.sh",
+            '-I"$H/" -f elf64 "$HERE/pf_gpu_test.asm"',
+            '-I"$H/" -I"$W/" -f elf64 "$HERE/pf_gpu_test.asm"',
+        ),
         # the tokenizer test lived in qwen4/tests/tok and found kfd_consts.inc in qwen4/..
-        ("arch/gfx1201/tests/tok/run_tests.sh",
-         "arch/gfx1201/engines/qwen4 (with ../kfd_consts.inc)", "arch/gfx1201/engines/qwen4"),
-        ("arch/gfx1201/tests/tok/run_tests.sh",
-         "T=$Q/tests/tok\n", 'T=$(cd "$(dirname "$0")" && pwd)\n'),
-        ("arch/gfx1201/tests/tok/run_tests.sh",
-         "$3 -I.. -I. -f elf64", '$3 -I"$T/../../runtime/" -I. -f elf64'),
+        (
+            "arch/gfx1201/tests/tok/run_tests.sh",
+            "arch/gfx1201/engines/qwen4 (with ../kfd_consts.inc)",
+            "arch/gfx1201/engines/qwen4",
+        ),
+        ("arch/gfx1201/tests/tok/run_tests.sh", "T=$Q/tests/tok\n", 'T=$(cd "$(dirname "$0")" && pwd)\n'),
+        ("arch/gfx1201/tests/tok/run_tests.sh", "$3 -I.. -I. -f elf64", '$3 -I"$T/../../runtime/" -I. -f elf64'),
     ]
 
 
 # ----------------------------------------------------------------------------- main
 def git(*args, capture=True):
-    return subprocess.run(["git"] + list(args), check=True, text=True,
-                          capture_output=capture).stdout
+    return subprocess.run(["git"] + list(args), check=True, text=True, capture_output=capture).stdout
 
 
 def main():

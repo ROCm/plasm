@@ -9,11 +9,13 @@ Usage (inside build container):
   python3 test/gdn/ktest_gdn_b4_lazy.py build_bench  <out_dir>
   python3 test/gdn/ktest_gdn_b4_lazy.py prof_bench   <out_dir>
 """
+
 import pickle
 import struct
 import subprocess
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -25,7 +27,7 @@ NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "
 RDNA = str(Q4.parents[3] / "toolchain" / "verify" / "rdna.py")
 OBJDUMP = "/opt/rocm/llvm/bin/llvm-objdump"
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 F32 = np.float32
 D_BUF_STRIDE = 0x54000
@@ -55,8 +57,12 @@ def assemble(src: Path, dst: Path, defs=(), verify=True):
     sz = dst.stat().st_size
     assert sz <= 8192, f"{dst.name} size {sz} > 8192!"
     if verify:
-        r = subprocess.run([sys.executable, RDNA, "--arch", "gfx950", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
-                           check=True, capture_output=True, text=True)
+        r = subprocess.run(
+            [sys.executable, RDNA, "--arch", "gfx950", "--objdump", OBJDUMP, "--skip-desc", "256", str(dst)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
         print(" ", r.stdout.strip().splitlines()[-1])
     print(f"  built {dst.name:28s} {sz:5d} B")
     return dst
@@ -88,9 +94,9 @@ times (256 - 64) db 0
 
 def build_corr10(out_dir: Path):
     """10 consecutive speculative B=4 steps with varying n_commit = [0, 1, 2, 3, 4, 1, 4, 2, 3, 4]:
-      1. Compares k_gdn_conv_delta_b4_lazy (EP_SC0=1) vs k_gdn_conv_delta_b4_lazy (EP_SC0=0) -> 0 ULP!
-      2. Compares k_gdn_conv_delta_b4_lazy (-DF32OUT) vs production k_gdn_conv_delta_b4_f32 baseline!
-      3. Compares BF16OUT vs RNE(F32OUT) -> 0 ULP bit-exact!"""
+    1. Compares k_gdn_conv_delta_b4_lazy (EP_SC0=1) vs k_gdn_conv_delta_b4_lazy (EP_SC0=0) -> 0 ULP!
+    2. Compares k_gdn_conv_delta_b4_lazy (-DF32OUT) vs production k_gdn_conv_delta_b4_f32 baseline!
+    3. Compares BF16OUT vs RNE(F32OUT) -> 0 ULP bit-exact!"""
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(202612144)
 
@@ -99,15 +105,15 @@ def build_corr10(out_dir: Path):
 
     b_bf16_sc0 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_bf16_sc0.bin", [])
     b_bf16_sc1 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_bf16_sc1.bin", ["-DEP_SC0=0"])
-    b_f32_sc0  = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_f32_sc0.bin",  ["-DF32OUT"])
-    b_old_f32  = assemble(KDIR / "k_gdn_conv_delta_b4.asm",      out_dir / "old_b4_f32.bin",    ["-DF32OUT"], verify=False)
+    b_f32_sc0 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_f32_sc0.bin", ["-DF32OUT"])
+    b_old_f32 = assemble(KDIR / "k_gdn_conv_delta_b4.asm", out_dir / "old_b4_f32.bin", ["-DF32OUT"], verify=False)
 
     j = Job()
     k_bf16_sc0 = j.blob(b_bf16_sc0.read_bytes())
     k_bf16_sc1 = j.blob(b_bf16_sc1.read_bytes())
-    k_f32_sc0  = j.blob(b_f32_sc0.read_bytes())
-    k_old_f32  = j.blob(b_old_f32.read_bytes())
-    k_copy     = j.blob(make_copy_kernel(out_dir))
+    k_f32_sc0 = j.blob(b_f32_sc0.read_bytes())
+    k_old_f32 = j.blob(b_old_f32.read_bytes())
+    k_copy = j.blob(make_copy_kernel(out_dir))
 
     def enqueue_copy(dst, src, n_bytes):
         n_dw = n_bytes // 4
@@ -141,10 +147,10 @@ def build_corr10(out_dir: Path):
     img_nc = [j.buf(np.array([nc], dtype=np.uint32)) for nc in N_COMMIT_SEQ]
 
     # Captures for all 4 runs
-    cap_sc0 = [dict(out=j.buf(4 * 8192),  S=j.buf(0x200000), conv=j.buf(0x18000)) for _ in range(N_STEPS)]
-    cap_sc1 = [dict(out=j.buf(4 * 8192),  S=j.buf(0x200000), conv=j.buf(0x18000)) for _ in range(N_STEPS)]
-    cap_f32 = [dict(out=j.buf(4 * 16384), S=j.buf(0x200000), conv=j.buf(0x18000)) for _ in range(N_STEPS)]
-    cap_old = [dict(out=j.buf(4 * 16384), S=j.buf(0x200000), conv=j.buf(0x18000)) for _ in range(N_STEPS)]
+    cap_sc0 = [{"out": j.buf(4 * 8192), "S": j.buf(0x200000), "conv": j.buf(0x18000)} for _ in range(N_STEPS)]
+    cap_sc1 = [{"out": j.buf(4 * 8192), "S": j.buf(0x200000), "conv": j.buf(0x18000)} for _ in range(N_STEPS)]
+    cap_f32 = [{"out": j.buf(4 * 16384), "S": j.buf(0x200000), "conv": j.buf(0x18000)} for _ in range(N_STEPS)]
+    cap_old = [{"out": j.buf(4 * 16384), "S": j.buf(0x200000), "conv": j.buf(0x18000)} for _ in range(N_STEPS)]
 
     sc_out = j.scratch(4 * 16384)
     sc_qkv_conv = j.scratch(192 * 1024)
@@ -158,9 +164,23 @@ def build_corr10(out_dir: Path):
         for s in range(N_STEPS):
             d_in = D_buf[s & 1]
             d_out = D_buf[(s + 1) & 1]
-            ka = (Kernarg().ptr(sc_out).ptr(sc_qkv_conv).ptr(img_qkvz[s] + 32768).ptr(img_ba[s])
-                  .ptr(S_base).ptr(img_dt).ptr(img_sa).ptr(img_sn)
-                  .ptr(d_in).ptr(d_out).ptr(img_nc[s]).ptr(img_cw).ptr(ctr).u64(0))
+            ka = (
+                Kernarg()
+                .ptr(sc_out)
+                .ptr(sc_qkv_conv)
+                .ptr(img_qkvz[s] + 32768)
+                .ptr(img_ba[s])
+                .ptr(S_base)
+                .ptr(img_dt)
+                .ptr(img_sa)
+                .ptr(img_sn)
+                .ptr(d_in)
+                .ptr(d_out)
+                .ptr(img_nc[s])
+                .ptr(img_cw)
+                .ptr(ctr)
+                .u64(0)
+            )
             j.launch(kb, ka, grid_x=GRID, block_x=BLK, lds=LAZY_LDS, queued=True)
             enqueue_copy(cap[s]["out"], sc_out, out_bytes)
             enqueue_copy(cap[s]["S"], S_base, 0x200000)
@@ -181,23 +201,40 @@ def build_corr10(out_dir: Path):
                 # Commit previous step's checkpoint (nc - 1) into slots[4]
                 enqueue_copy(slots[4], slots[nc - 1], 0x200000)
                 enqueue_copy(slots[4] + 0x200000, slots[nc - 1] + 0x200000, 0x18000)
-            ka = (Kernarg().ptr(sc_out).ptr(sc_qkv_conv).ptr(img_qkvz[s] + 32768).ptr(img_ba[s])
-                  .ptr(slots[4]).ptr(img_dt).ptr(img_sa).ptr(img_sn)
-                  .ptr(slots[0]).ptr(slots[1]).ptr(slots[2]).ptr(slots[3])
-                  .ptr(slots[4] + 0x200000).ptr(img_cw).u64(0x200000).ptr(ctr))
+            ka = (
+                Kernarg()
+                .ptr(sc_out)
+                .ptr(sc_qkv_conv)
+                .ptr(img_qkvz[s] + 32768)
+                .ptr(img_ba[s])
+                .ptr(slots[4])
+                .ptr(img_dt)
+                .ptr(img_sa)
+                .ptr(img_sn)
+                .ptr(slots[0])
+                .ptr(slots[1])
+                .ptr(slots[2])
+                .ptr(slots[3])
+                .ptr(slots[4] + 0x200000)
+                .ptr(img_cw)
+                .u64(0x200000)
+                .ptr(ctr)
+            )
             j.launch(k_old_f32, ka, grid_x=OLD_GRID, block_x=OLD_BLK, lds=OLD_LDS, queued=True)
             enqueue_copy(cap[s]["out"], sc_out, 4 * 16384)
             enqueue_copy(cap[s]["S"], slots[4], 0x200000)
             enqueue_copy(cap[s]["conv"], slots[4] + 0x200000, 0x18000)
 
-    run_lazy_seq(k_bf16_sc0, 4 * 8192,  cap_sc0)
-    run_lazy_seq(k_bf16_sc1, 4 * 8192,  cap_sc1)
-    run_lazy_seq(k_f32_sc0,  4 * 16384, cap_f32)
+    run_lazy_seq(k_bf16_sc0, 4 * 8192, cap_sc0)
+    run_lazy_seq(k_bf16_sc1, 4 * 8192, cap_sc1)
+    run_lazy_seq(k_f32_sc0, 4 * 16384, cap_f32)
     run_old_seq(cap_old)
 
     j.write(out_dir / "job_corr10.bin")
     (out_dir / "corr10_meta.pkl").write_bytes(pickle.dumps((N_COMMIT_SEQ, cap_sc0, cap_sc1, cap_f32, cap_old)))
-    print(f"Built 10-step B=4 GDN corr job: image={len(j.img)>>20} MiB, scratch={j.scratch_used>>20} MiB, launches={len(j.launches)}")
+    print(
+        f"Built 10-step B=4 GDN corr job: image={len(j.img) >> 20} MiB, scratch={j.scratch_used >> 20} MiB, launches={len(j.launches)}"
+    )
 
 
 def check_corr10(out_dir: Path):
@@ -209,8 +246,8 @@ def check_corr10(out_dir: Path):
     for s, nc in enumerate(n_commit_seq):
         y_sc0 = Job.view(out, cap_sc0[s]["out"], np.uint16, 4 * 4096)
         y_sc1 = Job.view(out, cap_sc1[s]["out"], np.uint16, 4 * 4096)
-        y_f32 = Job.view(out, cap_f32[s]["out"], F32,       4 * 4096)
-        y_old = Job.view(out, cap_old[s]["out"], F32,       4 * 4096)
+        y_f32 = Job.view(out, cap_f32[s]["out"], F32, 4 * 4096)
+        y_old = Job.view(out, cap_old[s]["out"], F32, 4 * 4096)
 
         S_sc0 = Job.view(out, cap_sc0[s]["S"], np.uint32, 32 * 128 * 128)
         S_sc1 = Job.view(out, cap_sc1[s]["S"], np.uint32, 32 * 128 * 128)
@@ -233,9 +270,16 @@ def check_corr10(out_dir: Path):
         Sm_old = float(np.max(np.abs(S_f32.view(F32) - S_old.view(F32))))
         cm_old = int(np.count_nonzero(c_sc0 != c_old))
 
-        step_ok = (sc_y_mism == 0 and sc_S_mism == 0 and sc_c_mism == 0
-                   and bf_vs_f32_mism == 0 and f32_S_mism == 0
-                   and cm_old == 0 and ym_old < 5e-5 and Sm_old < 5e-5)
+        step_ok = (
+            sc_y_mism == 0
+            and sc_S_mism == 0
+            and sc_c_mism == 0
+            and bf_vs_f32_mism == 0
+            and f32_S_mism == 0
+            and cm_old == 0
+            and ym_old < 5e-5
+            and Sm_old < 5e-5
+        )
         ok &= step_ok
         print(
             f"  Step {s:2d} (nc={nc}): "
@@ -244,34 +288,40 @@ def check_corr10(out_dir: Path):
             f"vs old_b4_f32: out={ym_old:.2e} S={Sm_old:.2e} conv_mism={cm_old}  "
             f"{'PASS' if step_ok else 'FAIL'}"
         )
-    print("ALL 10 STEPS 100% VERIFIED (0-ULP SC0==SC1 & BF16==RNE(F32), EXACT MATCH vs old_b4_f32)!" if ok else "VERIFICATION FAILED!")
+    print(
+        "ALL 10 STEPS 100% VERIFIED (0-ULP SC0==SC1 & BF16==RNE(F32), EXACT MATCH vs old_b4_f32)!"
+        if ok
+        else "VERIFICATION FAILED!"
+    )
     sys.exit(0 if ok else 1)
 
 
 def build_bench(out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
-    b_old      = assemble(KDIR / "k_gdn_conv_delta_b4.asm",      out_dir / "old_b4_f32.bin",      ["-DF32OUT"], verify=False)
-    b_bf16_sc0 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_bf16_sc0.bin",   [], verify=True)
-    b_bf16_sc1 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_bf16_sc1.bin",   ["-DEP_SC0=0"], verify=True)
-    b_f32_sc0  = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_f32_sc0.bin",    ["-DF32OUT"], verify=True)
+    b_old = assemble(KDIR / "k_gdn_conv_delta_b4.asm", out_dir / "old_b4_f32.bin", ["-DF32OUT"], verify=False)
+    b_bf16_sc0 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_bf16_sc0.bin", [], verify=True)
+    b_bf16_sc1 = assemble(
+        KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_bf16_sc1.bin", ["-DEP_SC0=0"], verify=True
+    )
+    b_f32_sc0 = assemble(KDIR / "k_gdn_conv_delta_b4_lazy.asm", out_dir / "lazy_f32_sc0.bin", ["-DF32OUT"], verify=True)
 
     j = Job()
-    k_old      = j.blob(b_old.read_bytes())
+    k_old = j.blob(b_old.read_bytes())
     k_bf16_sc0 = j.blob(b_bf16_sc0.read_bytes())
     k_bf16_sc1 = j.blob(b_bf16_sc1.read_bytes())
-    k_f32_sc0  = j.blob(b_f32_sc0.read_bytes())
+    k_f32_sc0 = j.blob(b_f32_sc0.read_bytes())
 
-    out_buf  = j.scratch(4 * 16384)
+    out_buf = j.scratch(4 * 16384)
     qkv_conv = j.scratch(192 * 1024)
-    qkvz     = j.scratch(4 * 49152)
-    ba       = j.scratch(4 * 256)
-    dt_bias  = j.scratch(4096)
-    ssm_a    = j.scratch(4096)
+    qkvz = j.scratch(4 * 49152)
+    ba = j.scratch(4 * 256)
+    dt_bias = j.scratch(4096)
+    ssm_a = j.scratch(4096)
     ssm_norm = j.scratch(4096)
 
     # 140 cold slots * 2 MiB = 280 MiB > 256 MiB MALL!
     N_COLD = 140
-    lazy_s  = j.scratch(N_COLD * 0x200000)
+    lazy_s = j.scratch(N_COLD * 0x200000)
     lazy_d0 = j.scratch(N_COLD * D_BUF_STRIDE)
     lazy_d1 = j.scratch(N_COLD * D_BUF_STRIDE)
     lazy_cw = j.scratch(N_COLD * 8192 * 16)
@@ -293,10 +343,25 @@ def build_bench(out_dir: Path):
         s1 = old_sout + (l * 4 + 1) * 0x200000
         s2 = old_sout + (l * 4 + 2) * 0x200000
         s3 = old_sout + (l * 4 + 3) * 0x200000
-        ka = (Kernarg().ptr(out_buf).ptr(qkv_conv).ptr(qkvz + 32768).ptr(ba)
-              .ptr(s_in).ptr(dt_bias).ptr(ssm_a).ptr(ssm_norm)
-              .ptr(s0).ptr(s1).ptr(s2).ptr(s3)
-              .ptr(old_conv + l * 0x18000).ptr(lazy_cw + l * 8192 * 16).u64(0).ptr(ctr_old))
+        ka = (
+            Kernarg()
+            .ptr(out_buf)
+            .ptr(qkv_conv)
+            .ptr(qkvz + 32768)
+            .ptr(ba)
+            .ptr(s_in)
+            .ptr(dt_bias)
+            .ptr(ssm_a)
+            .ptr(ssm_norm)
+            .ptr(s0)
+            .ptr(s1)
+            .ptr(s2)
+            .ptr(s3)
+            .ptr(old_conv + l * 0x18000)
+            .ptr(lazy_cw + l * 8192 * 16)
+            .u64(0)
+            .ptr(ctr_old)
+        )
         j.launch(k_old, ka, grid_x=OLD_GRID, block_x=OLD_BLK, lds=OLD_LDS, queued=True)
     entries.append(("old_b4_f32_30L", REPS, SKIP))
 
@@ -305,11 +370,25 @@ def build_bench(out_dir: Path):
         for r in range(REPS):
             s_idx = (r + 13) % N_COLD
             d_idx = r % d_mod
-            d_in  = (lazy_d0 if ((r // d_mod) & 1) == 0 else lazy_d1) + d_idx * D_BUF_STRIDE
+            d_in = (lazy_d0 if ((r // d_mod) & 1) == 0 else lazy_d1) + d_idx * D_BUF_STRIDE
             d_out = (lazy_d1 if ((r // d_mod) & 1) == 0 else lazy_d0) + d_idx * D_BUF_STRIDE
-            ka = (Kernarg().ptr(out_buf).ptr(qkv_conv).ptr(qkvz + 32768).ptr(ba)
-                  .ptr(lazy_s + s_idx * 0x200000).ptr(dt_bias).ptr(ssm_a).ptr(ssm_norm)
-                  .ptr(d_in).ptr(d_out).ptr(nc_bufs[nc]).ptr(lazy_cw + d_idx * 8192 * 16).ptr(ctr_v).u64(0))
+            ka = (
+                Kernarg()
+                .ptr(out_buf)
+                .ptr(qkv_conv)
+                .ptr(qkvz + 32768)
+                .ptr(ba)
+                .ptr(lazy_s + s_idx * 0x200000)
+                .ptr(dt_bias)
+                .ptr(ssm_a)
+                .ptr(ssm_norm)
+                .ptr(d_in)
+                .ptr(d_out)
+                .ptr(nc_bufs[nc])
+                .ptr(lazy_cw + d_idx * 8192 * 16)
+                .ptr(ctr_v)
+                .u64(0)
+            )
             j.launch(kb, ka, grid_x=GRID, block_x=BLK, lds=LAZY_LDS, queued=True)
         entries.append((label, REPS, SKIP))
 
@@ -318,12 +397,12 @@ def build_bench(out_dir: Path):
     for nc in (1, 3, 4):
         enq_lazy(f"b4_lazy_bf16_cold_nc{nc}", k_bf16_sc0, nc, N_COLD)
     for nc in (3, 4):
-        enq_lazy(f"b4_lazy_f32_30L_nc{nc}",  k_f32_sc0,  nc, 30)
-        enq_lazy(f"b4_lazy_sc1_30L_nc{nc}",  k_bf16_sc1, nc, 30)
+        enq_lazy(f"b4_lazy_f32_30L_nc{nc}", k_f32_sc0, nc, 30)
+        enq_lazy(f"b4_lazy_sc1_30L_nc{nc}", k_bf16_sc1, nc, 30)
 
     j.write(out_dir / "job_bench.bin")
     (out_dir / "bench_meta.pkl").write_bytes(pickle.dumps(entries))
-    print(f"Built B=4 GDN bench job: {len(j.launches)} launches, scratch={j.scratch_used>>20} MiB")
+    print(f"Built B=4 GDN bench job: {len(j.launches)} launches, scratch={j.scratch_used >> 20} MiB")
 
 
 def parse_bench(out_dir: Path):
@@ -347,7 +426,7 @@ def parse_bench(out_dir: Path):
         rows.append((label, med, float(d.min()), float(d.mean())))
     for label, med, mn, avg in rows:
         d30 = (med - old_med) * 30.0 if old_med else 0.0
-        print(f"{label:28s} {med:8.2f} {mn:8.2f} {avg:8.2f} {med*30:8.1f} {d30:+9.1f}us")
+        print(f"{label:28s} {med:8.2f} {mn:8.2f} {avg:8.2f} {med * 30:8.1f} {d30:+9.1f}us")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ Timing: KTEST_REPS=N when building repeats every launch N times; run with
 PLASM_PROF=1 ktest_remote.sh and read jobs/x/plasm_prof.bin with ktime.py.
 Use N > 1 only for kernels whose output does not feed their own input.
 """
+
 import os
 import struct
 from pathlib import Path
@@ -92,7 +93,7 @@ class Job:
 
     def blob(self, data, align=256):
         off = self._alloc(len(data), align)
-        self.img[off:off + len(data)] = data
+        self.img[off : off + len(data)] = data
         return off
 
     def buf(self, x, align=256):
@@ -112,7 +113,9 @@ class Job:
         for _ in range(int(os.environ.get("KTEST_REPS", "1"))):
             # one kernarg copy per launch: ktest relocates ptr fields in place
             ko = self.blob(bytes(ka.b) + b"\0" * 64, align=64)
-            self.launches.append((code_off, ko, grid_x, block_x, lds, int(queued) | (2 if mark else 0) | (4 if nobar else 0), ka.fix))
+            self.launches.append(
+                (code_off, ko, grid_x, block_x, lds, int(queued) | (2 if mark else 0) | (4 if nobar else 0), ka.fix)
+            )
             mark = False
 
     def write(self, path):
@@ -123,8 +126,9 @@ class Job:
             assert len(self.img) <= SCRATCH_BASE, "image overlaps the scratch region"
             size = SCRATCH_BASE + self.scratch_used
         hdr = struct.pack("<IIQQ", MAGIC, len(self.launches), size, len(self.img)).ljust(64, b"\0")
-        tab = b"".join(struct.pack("<QQIIIIQ", c, k, g, b, l, q, f).ljust(64, b"\0")
-                       for c, k, g, b, l, q, f in self.launches)
+        tab = b"".join(
+            struct.pack("<QQIIIIQ", c, k, g, b, l, q, f).ljust(64, b"\0") for c, k, g, b, l, q, f in self.launches
+        )
         path.write_bytes(hdr + tab + bytes(self.img))
 
     def scratch(self, n, align=4096):

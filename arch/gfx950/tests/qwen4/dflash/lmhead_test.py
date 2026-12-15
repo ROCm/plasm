@@ -6,6 +6,7 @@ and the exact top-16 (k_df_topk16 stage 1 + k_df_topk16_merge stage 2), 3 dispat
     (host) KTEST_VRAM=1 arch/gfx950/tests/ktest/ktest_remote.sh <dir>/jobs/<name>
     python3 lmhead_test.py check      (reads jobs/lmhead/out.bin)
 """
+
 import pickle
 import sys
 from pathlib import Path
@@ -14,7 +15,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
 JOBS = HERE / "jobs"
@@ -50,7 +51,9 @@ def q4_0(rng, M):
 def ref_logits(dw, nib, dx, sx, qx):
     """float64: sum_b dw * (dx * dot(nib, qx) - 8 s); also sum |terms|."""
     dot = np.einsum("mbk,tbk->tmb", nib.astype(np.float64), qx.astype(np.float64))
-    term = dw.astype(np.float64)[None] * (dx.astype(np.float64)[:, None, :] * dot - 8.0 * sx.astype(np.float64)[:, None, :])
+    term = dw.astype(np.float64)[None] * (
+        dx.astype(np.float64)[:, None, :] * dot - 8.0 * sx.astype(np.float64)[:, None, :]
+    )
     return term.sum(-1), np.abs(term).sum(-1)
 
 
@@ -61,12 +64,31 @@ def top16(v):
 
 def add_chain(j, kl, kt, km, M, wb, xb, lg, pv, pi, ov, oi, queued=False, mark=False):
     nwg = (M + 4095) // 4096
-    j.launch(kl, Kernarg().ptr(lg).u64(0).ptr(wb).ptr(xb + XS).u32(M).u32(M * 4).u32(XS).u32(0),
-             grid_x=((M + 127) // 128) * 64, block_x=64, lds=0, queued=queued, mark=mark)
-    j.launch(kt, Kernarg().ptr(pv).ptr(pi).ptr(lg).u64(0).u32(M).u32(M).u32(nwg).u32(nwg * 16),
-             grid_x=NT * nwg * 256, block_x=256, lds=64, queued=queued)
-    j.launch(km, Kernarg().ptr(ov).ptr(oi).ptr(pv).ptr(pi).u32(nwg).u32(nwg * 16).u32(16).u32(0),
-             grid_x=NT * 64, block_x=64, lds=0, queued=queued)
+    j.launch(
+        kl,
+        Kernarg().ptr(lg).u64(0).ptr(wb).ptr(xb + XS).u32(M).u32(M * 4).u32(XS).u32(0),
+        grid_x=((M + 127) // 128) * 64,
+        block_x=64,
+        lds=0,
+        queued=queued,
+        mark=mark,
+    )
+    j.launch(
+        kt,
+        Kernarg().ptr(pv).ptr(pi).ptr(lg).u64(0).u32(M).u32(M).u32(nwg).u32(nwg * 16),
+        grid_x=NT * nwg * 256,
+        block_x=256,
+        lds=64,
+        queued=queued,
+    )
+    j.launch(
+        km,
+        Kernarg().ptr(ov).ptr(oi).ptr(pv).ptr(pi).u32(nwg).u32(nwg * 16).u32(16).u32(0),
+        grid_x=NT * 64,
+        block_x=64,
+        lds=0,
+        queued=queued,
+    )
 
 
 def build():
@@ -81,7 +103,7 @@ def build():
         r = np.random.default_rng(seed)
         raw, dw, nib = q4_0(r, M)
         x = r.standard_normal((8, K)).astype(np.float32)
-        if "ties" in name:   # a strong row duplicated at several positions (exact ties)
+        if "ties" in name:  # a strong row duplicated at several positions (exact ties)
             strong = r.integers(0, 16, (K // 32, 32), dtype=np.uint8)
             xs = x[1:].reshape(NT, K // 32, 32).sum(0)
             strong = np.where(xs > 0, 15, 0).astype(np.uint8)
@@ -91,13 +113,13 @@ def build():
                 dw[m] = np.float16(0.02)
                 raw[m, :, 0:2] = dw[m].view(np.uint8).reshape(K // 32, 2)
                 raw[m, :, 2:] = strong[:, :16] | (strong[:, 16:] << 4)
-        elif "thread" in name:   # 20 strong rows in ONE thread of ONE slice (sort + shift path)
+        elif "thread" in name:  # 20 strong rows in ONE thread of ONE slice (sort + shift path)
             xs = x[1:].reshape(NT, K // 32, 32).sum(0)
             strong = np.where(xs > 0, 15, 0).astype(np.uint8)
             for jj in range(20):
                 m = 2 * 4096 + 37 + 256 * jj
                 nib[m] = strong
-                dw[m] = np.float16(0.02 - 0.0004 * (jj if jj != 6 else 5))   # rows j=5, 6: exact tie
+                dw[m] = np.float16(0.02 - 0.0004 * (jj if jj != 6 else 5))  # rows j=5, 6: exact tie
                 raw[m, :, 0:2] = dw[m].view(np.uint8).reshape(K // 32, 2)
                 raw[m, :, 2:] = strong[:, :16] | (strong[:, 16:] << 4)
             dups = []
@@ -111,8 +133,21 @@ def build():
         pv, pi = j.buf(NT * nwg * 64), j.buf(NT * nwg * 64)
         ov, oi = j.buf(NT * 64), j.buf(NT * 64)
         add_chain(j, kl, kt, km, M, wb, xb, lg, pv, pi, ov, oi)
-        meta.append(dict(name=name, M=M, lg=lg, ov=ov, oi=oi, dups=dups,
-                         dw=dw, nib=nib, dx=dx[1:], sx=sx[1:], qx=qx[1:]))
+        meta.append(
+            {
+                "name": name,
+                "M": M,
+                "lg": lg,
+                "ov": ov,
+                "oi": oi,
+                "dups": dups,
+                "dw": dw,
+                "nib": nib,
+                "dx": dx[1:],
+                "sx": sx[1:],
+                "qx": qx[1:],
+            }
+        )
     j.write(JOBS / "lmhead" / "job.bin")
     with open(JOBS / "lmhead" / "meta.pkl", "wb") as f:
         pickle.dump(meta, f)
@@ -137,20 +172,40 @@ def build():
             if tag in ("chain", "rot"):
                 add_chain(j, kl, kt, km, M, wb, xb, lg, pv, pi, ov, oi, queued=True, mark=(i == 0))
             elif tag == "gemv":
-                j.launch(kl, Kernarg().ptr(lg).u64(0).ptr(wb).ptr(xb + XS).u32(M).u32(M * 4).u32(XS).u32(0),
-                         grid_x=((M + 127) // 128) * 64, block_x=64, lds=0, queued=True, mark=(i == 0))
+                j.launch(
+                    kl,
+                    Kernarg().ptr(lg).u64(0).ptr(wb).ptr(xb + XS).u32(M).u32(M * 4).u32(XS).u32(0),
+                    grid_x=((M + 127) // 128) * 64,
+                    block_x=64,
+                    lds=0,
+                    queued=True,
+                    mark=(i == 0),
+                )
             else:
-                j.launch(kt, Kernarg().ptr(pv).ptr(pi).ptr(lg).u64(0).u32(M).u32(M).u32(nwg).u32(nwg * 16),
-                         grid_x=NT * nwg * 256, block_x=256, lds=64, queued=True, mark=(i == 0))
-                j.launch(km, Kernarg().ptr(ov).ptr(oi).ptr(pv).ptr(pi).u32(nwg).u32(nwg * 16).u32(16).u32(0),
-                         grid_x=NT * 64, block_x=64, lds=0, queued=True)
+                j.launch(
+                    kt,
+                    Kernarg().ptr(pv).ptr(pi).ptr(lg).u64(0).u32(M).u32(M).u32(nwg).u32(nwg * 16),
+                    grid_x=NT * nwg * 256,
+                    block_x=256,
+                    lds=64,
+                    queued=True,
+                    mark=(i == 0),
+                )
+                j.launch(
+                    km,
+                    Kernarg().ptr(ov).ptr(oi).ptr(pv).ptr(pi).u32(nwg).u32(nwg * 16).u32(16).u32(0),
+                    grid_x=NT * 64,
+                    block_x=64,
+                    lds=0,
+                    queued=True,
+                )
         j.write(JOBS / f"lmhead_t{tag}" / "job.bin")
     print("built")
 
 
 def check():
     out = Job.read(JOBS / "lmhead" / "out.bin")
-    meta = pickle.load(open(JOBS / "lmhead" / "meta.pkl", "rb"))
+    meta = pickle.loads((JOBS / "lmhead" / "meta.pkl").read_bytes())
     ok_all = True
     for m in meta:
         M = m["M"]
@@ -165,9 +220,9 @@ def check():
         topk_exact = near = mism = 0
         tie_ok = True
         for t in range(NT):
-            gi, gv = top16(lg[t])                         # exact on the GPU's own logits
+            gi, gv = top16(lg[t])  # exact on the GPU's own logits
             topk_exact += int((gi == oi[t]).all() and (gv == ov[t]).all())
-            ri, rv = top16(ref[t])                        # vs float64 reference
+            ri, rv = top16(ref[t])  # vs float64 reference
             for k in range(16):
                 if ri[k] != oi[t][k]:
                     gap = np.abs(ref[t] - rv[k]) <= 2 * tol[t]
@@ -180,9 +235,11 @@ def check():
                 tie_ok &= d == sorted(d) and len(d) == len(m["dups"])
         ok = lg_ok and topk_exact == NT and mism == 0 and tie_ok
         ok_all &= ok
-        print(f"{m['name']:12s} logits max_abs {err.max():.3e} max(err/tol) {(err / tol).max():.3f} guard {'ok' if not guard.any() else 'BAD'} | "
-              f"top16 exact vs GPU logits {topk_exact}/{NT} | vs f64 ref: {mism} mismatches, {near} near-tie swaps | "
-              f"dup ties ordered {tie_ok} | {'PASS' if ok else 'FAIL'}")
+        print(
+            f"{m['name']:12s} logits max_abs {err.max():.3e} max(err/tol) {(err / tol).max():.3f} guard {'ok' if not guard.any() else 'BAD'} | "
+            f"top16 exact vs GPU logits {topk_exact}/{NT} | vs f64 ref: {mism} mismatches, {near} near-tie swaps | "
+            f"dup ties ordered {tie_ok} | {'PASS' if ok else 'FAIL'}"
+        )
     print("ALL PASS" if ok_all else "SOME FAIL")
 
 

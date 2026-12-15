@@ -9,6 +9,7 @@ unchanged k_gdn_norm_gate_q8 epilogue (same kernarg prefix). Checks the conv
 checkpoints, S_out[0..3], the pre-norm out over v and the Q8_1 outputs against
 numpy float64 references (same math as gdn_test.py job d + conv).
 """
+
 import pickle
 import sys
 from pathlib import Path
@@ -17,13 +18,13 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
 SZ = 32 * 128 * 128
-CONV_OFF = SZ * 4 + 0x10000           # conv checkpoint t = S_out[t] + CONV_OFF
-GDN_LDS = 7424                        # perf_bw: k_gdn_conv_delta_b4 LDS (was 5376)
+CONV_OFF = SZ * 4 + 0x10000  # conv checkpoint t = S_out[t] + CONV_OFF
+GDN_LDS = 7424  # perf_bw: k_gdn_conv_delta_b4 LDS (was 5376)
 
 
 def sig(x):
@@ -44,9 +45,9 @@ def ref_gdn_token(S, qkv, z, ba, dt_bias, ssm_a, ssm_norm):
     pre = np.zeros(4096)
     for hv in range(32):
         hk = hv & 15
-        q = qkv[hk * 128:(hk + 1) * 128]
-        k = qkv[2048 + hk * 128:2048 + (hk + 1) * 128]
-        v = qkv[4096 + hv * 128:4096 + (hv + 1) * 128]
+        q = qkv[hk * 128 : (hk + 1) * 128]
+        k = qkv[2048 + hk * 128 : 2048 + (hk + 1) * 128]
+        v = qkv[4096 + hv * 128 : 4096 + (hv + 1) * 128]
         qn = q / np.sqrt((q * q).sum() + 1e-6) / np.sqrt(128.0)
         kn = k / np.sqrt((k * k).sum() + 1e-6)
         b = sig(ba[hv])
@@ -59,9 +60,9 @@ def ref_gdn_token(S, qkv, z, ba, dt_bias, ssm_a, ssm_norm):
         Sh += np.outer(kn, delta)
         S[hv] = Sh
         o = qn @ Sh
-        pre[hv * 128:(hv + 1) * 128] = o
+        pre[hv * 128 : (hv + 1) * 128] = o
         r = 1.0 / np.sqrt((o * o).mean() + 1e-6)
-        y[hv * 128:(hv + 1) * 128] = o * r * ssm_norm * sig(z[hv * 128:(hv + 1) * 128])
+        y[hv * 128 : (hv + 1) * 128] = o * r * ssm_norm * sig(z[hv * 128 : (hv + 1) * 128])
     return y, pre
 
 
@@ -111,7 +112,7 @@ def build():
     cst = rng.normal(0, 1, (3, 8192)).astype(F32)
     cw = rng.normal(0, 0.5, (8192, 4)).astype(F32)
     S0 = rng.normal(0, 0.05, (32, 128, 128)).astype(F32)
-    qkv_conv0 = rng.normal(0, 1, (6, 8192)).astype(F32)   # garbage: kernel writes only pre-norm out over v
+    qkv_conv0 = rng.normal(0, 1, (6, 8192)).astype(F32)  # garbage: kernel writes only pre-norm out over v
     dto, sao, sno = j.buf(dt), j.buf(sa), j.buf(sn)
     qzo, bao, csto, cwo, sio = j.buf(qkvz), j.buf(ba), j.buf(cst), j.buf(cw), j.buf(S0)
     qco = j.buf(qkv_conv0)
@@ -124,7 +125,7 @@ def build():
     j.launch(kf, ka, grid_x=256 * 256, block_x=256, lds=GDN_LDS)
     j.launch(kn, ka, grid_x=128 * 64, block_x=64)
     # reference
-    p64 = lambda a: a.astype(np.float64)  # noqa: E731
+    p64 = lambda a: a.astype(np.float64)
     st = p64(cst)
     S = p64(S0)
     ref = {"st": [], "S": [], "pre": [], "y": []}
@@ -143,18 +144,21 @@ def check(out, meta, ref):
     ok = True
     print("k_gdn_conv_delta_b4 + k_gdn_norm_gate_q8 (n_tok 4)")
     for t in range(4):
-        ok &= f32_check(f"conv st_out[{t}]", Job.view(out, meta["so"][t] + CONV_OFF, F32, 3 * 8192),
-                        ref["st"][t], 0, 0)
+        ok &= f32_check(f"conv st_out[{t}]", Job.view(out, meta["so"][t] + CONV_OFF, F32, 3 * 8192), ref["st"][t], 0, 0)
     for t in range(4):
         ok &= f32_check(f"S_out[{t}]", Job.view(out, meta["so"][t], F32, SZ), ref["S"][t], 1e-5, 1e-4)
     qc = Job.view(out, meta["qco"], F32, 6 * 8192).reshape(6, 8192)
     for t in range(4):
         ok &= f32_check(f"pre-norm out[{t}] (over v)", qc[t, 4096:], ref["pre"][t], 1e-5, 1e-4)
-    ok &= f32_check("qkv_conv q/k + tokens>=4 untouched",
-                    np.concatenate([qc[:4, :4096].ravel(), qc[4:].ravel()]),
-                    np.concatenate([meta["qc0"][:4, :4096].ravel(), meta["qc0"][4:].ravel()]), 0, 0)
+    ok &= f32_check(
+        "qkv_conv q/k + tokens>=4 untouched",
+        np.concatenate([qc[:4, :4096].ravel(), qc[4:].ravel()]),
+        np.concatenate([meta["qc0"][:4, :4096].ravel(), meta["qc0"][4:].ravel()]),
+        0,
+        0,
+    )
     for t in range(4):
-        ok &= q8_check(f"gdn_out_q8[{t}]", out[meta["oq"] + t * 5120:meta["oq"] + (t + 1) * 5120], ref["y"][t])
+        ok &= q8_check(f"gdn_out_q8[{t}]", out[meta["oq"] + t * 5120 : meta["oq"] + (t + 1) * 5120], ref["y"][t])
     return ok
 
 

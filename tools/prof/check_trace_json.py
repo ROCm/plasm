@@ -7,13 +7,18 @@ s/t/f flow events with id), numeric timestamps, non-negative durations, matched 
 and that complete events on one (pid, tid) nest properly (Perfetto drops improperly
 nested slices). Exit status 0 = valid.
 """
-import collections, json, numbers, sys
+
+import collections
+import json
+import numbers
+import sys
+from pathlib import Path
 
 META = {"process_name", "process_labels", "process_sort_index", "thread_name", "thread_sort_index"}
 
 
 def main(path):
-    t = json.load(open(path))
+    t = json.loads(Path(path).read_text())
     errs = []
     if not isinstance(t, dict) or not isinstance(t.get("traceEvents"), list):
         print("FAIL: top level must be an object with a traceEvents list")
@@ -58,7 +63,7 @@ def main(path):
         if "s" not in phs or "f" not in phs:
             errs.append(f"flow {fid}: needs both s and f")
     nest_bad = 0
-    for key, sl in tracks.items():
+    for sl in tracks.values():
         sl.sort(key=lambda x: (x[0], -x[1]))
         stack = []
         for b, e, i in sl:

@@ -9,6 +9,7 @@ Weights come from a 1.5 GB scratch pool (> 256 MB MALL, contents undefined); eac
 launch takes the next disjoint region, so W comes from HBM as in the engine. One
 blob copy per case: ktime.py rows are in CASES order.
 """
+
 import sys
 from pathlib import Path
 
@@ -16,7 +17,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 BUILD = HERE.parents[2] / "engines" / "qwen4" / "build"
 POOL = 1536 << 20
@@ -84,9 +85,10 @@ def main():
             w2 = region(M * K * 2) if nmat == 2 else 0
             rpg = RG[v] // 2 if nmat == 2 else RG[v]
             G = -(-M // rpg)
-            nwg = -(-(-(-G // gpw)) // 4)
+            ngrp = -(-G // gpw)  # ceil(G / gpw), then ceil(ngrp / 4)
+            nwg = -(-ngrp // 4)
             ys = M * 4
-            ka = Kernarg().ptr(y if mode != 3 else y).ptr(w1).ptr(x).u32(M).u32(K).u32(ys)
+            ka = Kernarg().ptr(y).ptr(w1).ptr(x).u32(M).u32(K).u32(ys)
             ka.u32(0 if split else K * 4).u32(mode).u32(gpw)
             ka.ptr(w2) if w2 else ka.u64(0)
             ka.ptr(hv if mode == 3 else y2)

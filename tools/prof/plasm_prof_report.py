@@ -16,14 +16,39 @@ Usage:
       [--skip-steps N] [--trace-steps A:B | --trace-all] [--flows none|first|all]
       [--bytes BYTES.json] [--meta key=value ...]
 """
-import argparse, bisect, collections, csv, hashlib, json, math, os, statistics, struct, sys
+
+import argparse
+import bisect
+import collections
+import csv
+import hashlib
+import json
+import math
+import os
+import struct
+from pathlib import Path
 
 K_DISPATCH, K_HOST, K_STRING, K_KNAME, K_BLOB, K_CALIB, K_HEADER, K_STATS, K_BACKEND = range(1, 10)
 F_BARRIER, F_INCOMPLETE, F_REPLAY = 1, 2, 4
-PHASES = {0: "none", 1: "prefill", 2: "draft", 3: "verify", 4: "verify_lm",
-          8: "cb_fwd", 9: "cb_lm", 10: "cb_draft"}
-COLLECTIVE_KEYS = ("lamport", "allreduce", "allgather", "xgmi", "_ar_", "_ag_", "_rs_", "push_rs",
-                   "push_ag", "rs_bf16", "ag_bf16", "_ag.", "_rs.", "ar8", "ar_8gpu", "ag_8gpu")
+PHASES = {0: "none", 1: "prefill", 2: "draft", 3: "verify", 4: "verify_lm", 8: "cb_fwd", 9: "cb_lm", 10: "cb_draft"}
+COLLECTIVE_KEYS = (
+    "lamport",
+    "allreduce",
+    "allgather",
+    "xgmi",
+    "_ar_",
+    "_ag_",
+    "_rs_",
+    "push_rs",
+    "push_ag",
+    "rs_bf16",
+    "ag_bf16",
+    "_ag.",
+    "_rs.",
+    "ar8",
+    "ar_8gpu",
+    "ag_8gpu",
+)
 
 
 # ----------------------------------------------------------------------------- parsing
@@ -32,11 +57,11 @@ class Profile:
         self.header = {}
         self.backend = None
         self.ticks_hz = 0
-        self.disp = []          # tuples, see parse()
-        self.host = []          # (tsc, flag, name_ptr, step, tag)
+        self.disp = []  # tuples, see parse()
+        self.host = []  # (tsc, flag, name_ptr, step, tag)
         self.strings = {}
         self.knames = {}
-        self.blobs = {}         # va -> bytes
+        self.blobs = {}  # va -> bytes
         self.calib = collections.defaultdict(list)  # q -> [(ticks, raw, boot, freq, m0, m1, t0, t1)]
         self.stats = []
         self.truncated = False
@@ -44,7 +69,7 @@ class Profile:
 
 def parse(path):
     p = Profile()
-    data = open(path, "rb").read()
+    data = Path(path).read_bytes()
     n, off = len(data), 0
     u = struct.Struct("<Q")
 
@@ -62,15 +87,21 @@ def parse(path):
                 break
             if kind == K_DISPATCH:
                 s5 = q(5)
-                p.disp.append((queue, q(1), q(2), q(3), q(4), s5 & 0xFFFFFFFF, s5 >> 32, q(6) & 0xFFFF,
-                               aux, flags))
+                p.disp.append((queue, q(1), q(2), q(3), q(4), s5 & 0xFFFFFFFF, s5 >> 32, q(6) & 0xFFFF, aux, flags))
             elif kind == K_HOST:
                 p.host.append((q(1), flags, q(2), q(3) & 0xFFFFFFFF, aux))
             elif kind == K_CALIB:
                 p.calib[queue].append(tuple(q(i) for i in range(1, 9)))
             elif kind == K_HEADER:
-                p.header = dict(magic=data[off + 8:off + 16].decode("ascii", "replace"), version=q(2),
-                                n_queues=q(3), ring=q(4), blob_bytes=q(5), pid=q(6), mode=q(7))
+                p.header = {
+                    "magic": data[off + 8 : off + 16].decode("ascii", "replace"),
+                    "version": q(2),
+                    "n_queues": q(3),
+                    "ring": q(4),
+                    "blob_bytes": q(5),
+                    "pid": q(6),
+                    "mode": q(7),
+                }
             elif kind == K_STATS:
                 p.stats.append((q(1), q(2), q(3)))
             off += size
@@ -84,7 +115,7 @@ def parse(path):
             if nb > (1 << 24) or off + size > n:
                 p.truncated = True
                 break
-            payload = data[off + 24:off + 24 + nb]
+            payload = data[off + 24 : off + 24 + nb]
             if kind == K_STRING:
                 p.strings[key] = payload.decode("utf-8", "replace")
             elif kind == K_KNAME:
@@ -143,19 +174,22 @@ class Clock:
             x0, y0, a, b = fit
             res = [y - (y0 + a + b * (x - x0)) for x, y in zip(xs, ys)]
             self.dev[qid] = fit
-            self.info[qid] = dict(samples=len(xs), ticks_hz=1e9 / b if b else 0,
-                                  span_s=(ys[-1] - ys[0]) / 1e9,
-                                  resid_rms_ns=math.sqrt(sum(r * r for r in res) / len(res)),
-                                  resid_max_ns=max(abs(r) for r in res),
-                                  bracket_mean_ns=sum(unc) / len(unc),
-                                  boot_minus_mono_ns=samples[0][2] - ys[0])
+            self.info[qid] = {
+                "samples": len(xs),
+                "ticks_hz": 1e9 / b if b else 0,
+                "span_s": (ys[-1] - ys[0]) / 1e9,
+                "resid_rms_ns": math.sqrt(sum(r * r for r in res) / len(res)),
+                "resid_max_ns": max(abs(r) for r in res),
+                "bracket_mean_ns": sum(unc) / len(unc),
+                "boot_minus_mono_ns": samples[0][2] - ys[0],
+            }
         fit = linfit(tsc_x, tsc_y) if len(tsc_x) > 1 else None
         if fit is None:
             raise SystemExit("need >=2 calibration samples for host TSC")
         self.tsc = fit
         x0, y0, a, b = fit
         res = [y - (y0 + a + b * (x - x0)) for x, y in zip(tsc_x, tsc_y)]
-        self.tsc_info = dict(tsc_hz=1e9 / b, resid_rms_ns=math.sqrt(sum(r * r for r in res) / len(res)))
+        self.tsc_info = {"tsc_hz": 1e9 / b, "resid_rms_ns": math.sqrt(sum(r * r for r in res) / len(res))}
 
     def dev_ns(self, qid, ticks):
         x0, y0, a, b = self.dev[qid]
@@ -174,7 +208,7 @@ def load_bins(dirs):
             continue
         for f in sorted(os.listdir(d)):
             if f.endswith(".bin"):
-                b = open(os.path.join(d, f), "rb").read()
+                b = Path(os.path.join(d, f)).read_bytes()
                 out.append((f, b, hashlib.sha256(b).hexdigest()))
     return out
 
@@ -206,7 +240,7 @@ def resolve_names(prof, bins):
 
 
 def short(nm):
-    return nm[:-4] if nm.endswith(".bin") else nm
+    return nm.removesuffix(".bin")
 
 
 def is_collective(nm):
@@ -254,17 +288,33 @@ def pearson(xs, ys):
     return sxy / (sxx * syy) ** 0.5 if sxx > 0 and syy > 0 else float("nan")
 
 
-CSTEP_METRICS = ("sclk_MHz", "gfxclk_xcc_min_MHz", "gfxclk_xcc_max_MHz", "mclk_MHz", "uclk_MHz", "fclk_MHz",
-                 "power_W", "socket_power_W", "temp_junction_C", "temp_hotspot_C", "gfx_busy_pct",
-                 "thr_ppt_res_frac", "thr_socket_thm_res_frac", "thr_hbm_thm_res_frac", "thr_prochot_res_frac",
-                 "thr_vr_thm_res_frac", "thr_gfx_below_host_limit_ppt_frac", "thr_gfx_below_host_limit_thm_frac",
-                 "thr_gfx_below_host_limit_total_frac")
+CSTEP_METRICS = (
+    "sclk_MHz",
+    "gfxclk_xcc_min_MHz",
+    "gfxclk_xcc_max_MHz",
+    "mclk_MHz",
+    "uclk_MHz",
+    "fclk_MHz",
+    "power_W",
+    "socket_power_W",
+    "temp_junction_C",
+    "temp_hotspot_C",
+    "gfx_busy_pct",
+    "thr_ppt_res_frac",
+    "thr_socket_thm_res_frac",
+    "thr_hbm_thm_res_frac",
+    "thr_prochot_res_frac",
+    "thr_vr_thm_res_frac",
+    "thr_gfx_below_host_limit_ppt_frac",
+    "thr_gfx_below_host_limit_thm_frac",
+    "thr_gfx_below_host_limit_total_frac",
+)
 
 
 def counter_steps(path, step_win, gpu_compute):
     """Counters vs step time. step_win: {step: (t0_ns, t1_ns, wall_ms)} on CLOCK_MONOTONIC;
     gpu_compute: {(step, gpu): non-collective kernel ms}. Returns (csv rows, markdown lines)."""
-    ser = collections.defaultdict(list)          # (dev_index, metric) -> [(ns, v)]
+    ser = collections.defaultdict(list)  # (dev_index, metric) -> [(ns, v)]
     devgpus = {}
     with open(path) as f:
         for row in csv.DictReader(f):
@@ -292,7 +342,7 @@ def counter_steps(path, step_win, gpu_compute):
         i, j = bisect.bisect_left(ts, t0), bisect.bisect_right(ts, t1)
         if j > i:
             vals = [x[1] for x in series[i:j]]
-        else:                                     # no sample inside: nearest preceding sample
+        else:  # no sample inside: nearest preceding sample
             if i == 0:
                 return None
             vals = [series[i - 1][1]]
@@ -302,7 +352,7 @@ def counter_steps(path, step_win, gpu_compute):
     tcache = {k: v for k, v in ser.items()}
     for st in sorted(step_win):
         t0, t1, wall = step_win[st]
-        row = dict(step=st, wall_ms=wall)
+        row = {"step": st, "wall_ms": wall}
         for m in CSTEP_METRICS:
             vals = [mean_in(tcache[(di, m)], t0, t1) for di in sorted(devgpus) if (di, m) in tcache]
             vals = [v for v in vals if v is not None]
@@ -311,8 +361,10 @@ def counter_steps(path, step_win, gpu_compute):
                 row[f"{m}_min"] = min(vals)
         rows.append(row)
     L = ["## Counters vs step time\n"]
-    L.append(f"{len(rows)} steps; counters averaged over the samples inside each step window (all GPUs), "
-             "`_min` = lowest device. Throttle `_frac` = residency fraction from gpu_metrics accumulators.\n")
+    L.append(
+        f"{len(rows)} steps; counters averaged over the samples inside each step window (all GPUs), "
+        "`_min` = lowest device. Throttle `_frac` = residency fraction from gpu_metrics accumulators.\n"
+    )
     L.append("| metric | mean | min (any device, any step) | max | corr(step wall) |\n|---|---|---|---|---|")
     walls = [r["wall_ms"] for r in rows]
     for m in CSTEP_METRICS:
@@ -322,8 +374,10 @@ def counter_steps(path, step_win, gpu_compute):
             continue
         mins = [r[f"{m}_min"] for r in rows if f"{m}_min" in r]
         c = pearson([p[0] for p in pts], [p[1] for p in pts])
-        L.append(f"| {m} | {sum(p[0] for p in pts) / len(pts):.3f} | {min(mins):.3f} | "
-                 f"{max(p[0] for p in pts):.3f} | {'n/a' if c != c else f'{c:+.2f}'} |")
+        L.append(
+            f"| {m} | {sum(p[0] for p in pts) / len(pts):.3f} | {min(mins):.3f} | "
+            f"{max(p[0] for p in pts):.3f} | {'n/a' if math.isnan(c) else f'{c:+.2f}'} |"
+        )
     # per-GPU compute time vs its device clock
     L.append("\nPer GPU: exclusive non-collective kernel time per step vs the device's sclk during the step.\n")
     L.append("| GPU | device | compute ms/step | sclk MHz mean | sclk min | power W mean | corr(compute, sclk) |")
@@ -348,16 +402,20 @@ def counter_steps(path, step_win, gpu_compute):
                     pw.append(pv)
         if not xs:
             continue
-        L.append(f"| {g} | {devgpus.get(di, di)} | {sum(ys) / len(ys):.3f} | {sum(xs) / len(xs):.0f} | {min(xs):.0f} | "
-                 f"{(sum(pw) / len(pw)) if pw else float('nan'):.0f} | {pearson(xs, ys):+.2f} |".replace("+nan", "n/a"))
+        L.append(
+            f"| {g} | {devgpus.get(di, di)} | {sum(ys) / len(ys):.3f} | {sum(xs) / len(xs):.0f} | {min(xs):.0f} | "
+            f"{(sum(pw) / len(pw)) if pw else float('nan'):.0f} | {pearson(xs, ys):+.2f} |".replace("+nan", "n/a")
+        )
     if walls:
         q = sorted(rows, key=lambda r: r.get("sclk_MHz_mean", 0))
         n4 = max(1, len(q) // 4)
         lo, hi = q[:n4], q[-n4:]
         f = lambda rs, k: sum(r.get(k, 0) for r in rs) / len(rs)
-        L.append(f"\nSteps in the lowest sclk quartile: mean sclk {f(lo, 'sclk_MHz_mean'):.0f} MHz, wall "
-                 f"{f(lo, 'wall_ms'):.3f} ms; highest quartile: {f(hi, 'sclk_MHz_mean'):.0f} MHz, wall "
-                 f"{f(hi, 'wall_ms'):.3f} ms.\n")
+        L.append(
+            f"\nSteps in the lowest sclk quartile: mean sclk {f(lo, 'sclk_MHz_mean'):.0f} MHz, wall "
+            f"{f(lo, 'wall_ms'):.3f} ms; highest quartile: {f(hi, 'sclk_MHz_mean'):.0f} MHz, wall "
+            f"{f(hi, 'wall_ms'):.3f} ms.\n"
+        )
     return rows, L
 
 
@@ -375,10 +433,16 @@ def main():
     ap.add_argument("--bytes", help="JSON {kernel_name: bytes_per_call} for achieved TB/s")
     ap.add_argument("--meta", nargs="*", default=[], help="key=value pairs for trace metadata")
     ap.add_argument("--meta-json", help="JSON object merged into trace metadata (see plasm_prof_meta.sh)")
-    ap.add_argument("--step-phases", default="",
-                    help="comma list (e.g. cb_fwd): statistics only over steps that contain these phases")
-    ap.add_argument("--drop-step-phases", default="",
-                    help="comma list (e.g. verify): drop steps that contain any of these phases from statistics")
+    ap.add_argument(
+        "--step-phases",
+        default="",
+        help="comma list (e.g. cb_fwd): statistics only over steps that contain these phases",
+    )
+    ap.add_argument(
+        "--drop-step-phases",
+        default="",
+        help="comma list (e.g. verify): drop steps that contain any of these phases from statistics",
+    )
     ap.add_argument("--label", default="")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -389,18 +453,33 @@ def main():
     clk = Clock(prof)
     bins = load_bins(a.bins)
     names, bin_hash, unresolved = resolve_names(prof, bins)
-    nbytes = json.load(open(a.bytes)) if a.bytes else {}
+    nbytes = json.loads(Path(a.bytes).read_text()) if a.bytes else {}
 
     # dispatch rows: (gpu, s_ns, e_ns, name, layer, phase, aux, step, grid, wg, flags, enq_ns, code)
     D = []
     bad_ts = 0
-    for (qid, st, en, code, tsc, step, grid, wg, tag, flags) in prof.disp:
+    for qid, st, en, code, tsc, step, grid, wg, tag, flags in prof.disp:
         if flags & F_INCOMPLETE or st == 0 or en == 0 or en < st:
             bad_ts += 1
             continue
         nm = short(names.get(code, f"code@{code:#x}"))
-        D.append((qid, clk.dev_ns(qid, st), clk.dev_ns(qid, en), nm, tag & 0xFF, (tag >> 8) & 0xFF,
-                  tag >> 16, step, grid, wg, flags, clk.tsc_ns(tsc), code))
+        D.append(
+            (
+                qid,
+                clk.dev_ns(qid, st),
+                clk.dev_ns(qid, en),
+                nm,
+                tag & 0xFF,
+                (tag >> 8) & 0xFF,
+                tag >> 16,
+                step,
+                grid,
+                wg,
+                flags,
+                clk.tsc_ns(tsc),
+                code,
+            )
+        )
     if not D:
         raise SystemExit(f"no usable dispatch timestamps (records={len(prof.disp)}, unusable={bad_ts})")
     D.sort(key=lambda r: (r[0], r[1]))
@@ -418,10 +497,10 @@ def main():
     gpus = sorted({r[0] for r in D})
 
     # host ranges
-    H = []          # (name, b_ns, e_ns, step)
-    marks = []      # (name, ns)
+    H = []  # (name, b_ns, e_ns, step)
+    marks = []  # (name, ns)
     stacks = collections.defaultdict(list)
-    for tsc, flag, ptr, step, tag in prof.host:          # file order = emission order
+    for tsc, flag, ptr, step, tag in prof.host:  # file order = emission order
         nm = prof.strings.get(ptr, f"host@{ptr:#x}")
         ns = clk.tsc_ns(tsc)
         if flag == 0:
@@ -482,15 +561,22 @@ def main():
         wall = max(r[2] for r in rs_all) - min(r[1] for r in rs_all)
         step_win[st] = (min(r[1] for r in rs_all), max(r[2] for r in rs_all), wall / 1e6)
         for g in gpus:
-            gpu_compute[(st, g)] = sum(EXCL[id(r)] for r in by_step_gpu.get((st, g), [])
-                                       if not is_collective(r[3])) / 1e6
-        m = lambda f: sum(f(p) for p in per) / len(per)
-        row = dict(step=st, gpus=len(per), dispatches_per_gpu=m(lambda p: p[5]),
-                   span_ms=m(lambda p: p[1]) / 1e6, wall_ms=wall / 1e6,
-                   busy_ms=m(lambda p: p[2]) / 1e6, idle_ms=m(lambda p: p[1] - p[2]) / 1e6,
-                   collective_ms=m(lambda p: p[3]) / 1e6)
+            gpu_compute[(st, g)] = (
+                sum(EXCL[id(r)] for r in by_step_gpu.get((st, g), []) if not is_collective(r[3])) / 1e6
+            )
+        m = lambda f, per=per: sum(f(p) for p in per) / len(per)
+        row = {
+            "step": st,
+            "gpus": len(per),
+            "dispatches_per_gpu": m(lambda p: p[5]),
+            "span_ms": m(lambda p: p[1]) / 1e6,
+            "wall_ms": wall / 1e6,
+            "busy_ms": m(lambda p: p[2]) / 1e6,
+            "idle_ms": m(lambda p: p[1] - p[2]) / 1e6,
+            "collective_ms": m(lambda p: p[3]) / 1e6,
+        }
         for k in sorted({k for p in per for k in p[4]}):
-            row[f"{k}_span_ms"] = m(lambda p: p[4].get(k, 0.0)) / 1e6
+            row[f"{k}_span_ms"] = m(lambda p, k=k: p[4].get(k, 0.0)) / 1e6
         for k, v in host_by_step.get(st, {}).items():
             row[f"host_{k}_ms"] = v
         step_rows.append(row)
@@ -510,15 +596,24 @@ def main():
     krows = []
     for nm, ds in kern.items():
         tot = sum(ds)
-        row = dict(kernel=nm, phases="/".join(sorted(kphase[nm])), calls=len(ds),
-                   calls_per_step_gpu=len(ds) / nst / ng, total_ms_per_step_gpu=tot / nst / ng / 1e6,
-                   excl_ms_per_step_gpu=kexcl[nm] / nst / ng / 1e6,
-                   pct_step_excl=100.0 * kexcl[nm] / ng / total_span_ns if total_span_ns else 0.0,
-                   mean_us=tot / len(ds) / 1e3, p50_us=pct(ds, 50) / 1e3, p90_us=pct(ds, 90) / 1e3,
-                   p99_us=pct(ds, 99) / 1e3, min_us=min(ds) / 1e3, max_us=max(ds) / 1e3,
-                   pct_step=100.0 * tot / ng / total_span_ns if total_span_ns else 0.0,
-                   pct_wall=100.0 * tot / ng / (wall_ns * 1.0) if wall_ns else 0.0,
-                   collective=is_collective(nm))
+        row = {
+            "kernel": nm,
+            "phases": "/".join(sorted(kphase[nm])),
+            "calls": len(ds),
+            "calls_per_step_gpu": len(ds) / nst / ng,
+            "total_ms_per_step_gpu": tot / nst / ng / 1e6,
+            "excl_ms_per_step_gpu": kexcl[nm] / nst / ng / 1e6,
+            "pct_step_excl": 100.0 * kexcl[nm] / ng / total_span_ns if total_span_ns else 0.0,
+            "mean_us": tot / len(ds) / 1e3,
+            "p50_us": pct(ds, 50) / 1e3,
+            "p90_us": pct(ds, 90) / 1e3,
+            "p99_us": pct(ds, 99) / 1e3,
+            "min_us": min(ds) / 1e3,
+            "max_us": max(ds) / 1e3,
+            "pct_step": 100.0 * tot / ng / total_span_ns if total_span_ns else 0.0,
+            "pct_wall": 100.0 * tot / ng / (wall_ns * 1.0) if wall_ns else 0.0,
+            "collective": is_collective(nm),
+        }
         b = nbytes.get(nm) or nbytes.get(nm + ".bin")
         row["tb_s"] = (b / (tot / len(ds))) / 1e3 if b else ""
         krows.append(row)
@@ -534,13 +629,21 @@ def main():
         out = []
         for k, ds in g.items():
             tot = sum(ds)
-            out.append(dict(key=k, calls=len(ds), total_ms_per_step_gpu=tot / nst / ng / 1e6,
-                            excl_ms_per_step_gpu=gx[k] / nst / ng / 1e6,
-                            pct_step_excl=100.0 * gx[k] / ng / total_span_ns if total_span_ns else 0.0,
-                            mean_us=tot / len(ds) / 1e3, p50_us=pct(ds, 50) / 1e3, p90_us=pct(ds, 90) / 1e3,
-                            p99_us=pct(ds, 99) / 1e3,
-                            pct_step=100.0 * tot / ng / total_span_ns if total_span_ns else 0.0,
-                            pct_wall=100.0 * tot / ng / wall_ns if wall_ns else 0.0))
+            out.append(
+                {
+                    "key": k,
+                    "calls": len(ds),
+                    "total_ms_per_step_gpu": tot / nst / ng / 1e6,
+                    "excl_ms_per_step_gpu": gx[k] / nst / ng / 1e6,
+                    "pct_step_excl": 100.0 * gx[k] / ng / total_span_ns if total_span_ns else 0.0,
+                    "mean_us": tot / len(ds) / 1e3,
+                    "p50_us": pct(ds, 50) / 1e3,
+                    "p90_us": pct(ds, 90) / 1e3,
+                    "p99_us": pct(ds, 99) / 1e3,
+                    "pct_step": 100.0 * tot / ng / total_span_ns if total_span_ns else 0.0,
+                    "pct_wall": 100.0 * tot / ng / wall_ns if wall_ns else 0.0,
+                }
+            )
         return out
 
     prow = group_rows(lambda r: PHASES.get(r[5], str(r[5])))
@@ -576,8 +679,17 @@ def main():
             if cur_end is None or r[2] > cur_end:
                 cur_end, prev = r[2], r
     for (pa, pb, cls), (cnt, tot, mx, hostpart) in gap_pairs.items():
-        gap_rows.append(dict(after=pa, before=pb, cls=cls, count=cnt, total_ms_per_step_gpu=tot / nst / ng / 1e6,
-                             mean_us=tot / cnt / 1e3, max_us=mx / 1e3))
+        gap_rows.append(
+            {
+                "after": pa,
+                "before": pb,
+                "cls": cls,
+                "count": cnt,
+                "total_ms_per_step_gpu": tot / nst / ng / 1e6,
+                "mean_us": tot / cnt / 1e3,
+                "max_us": mx / 1e3,
+            }
+        )
     gap_rows.sort(key=lambda r: -r["total_ms_per_step_gpu"])
 
     # ---------------- write CSVs ----------------
@@ -599,8 +711,10 @@ def main():
 
     wcsv("kernels.csv", krows)
     wcsv("phases.csv", [dict(phase=r["key"], **{k: v for k, v in r.items() if k != "key"}) for r in prow])
-    wcsv("layers.csv", [dict(phase=r["key"][0], layer=r["key"][1], **{k: v for k, v in r.items() if k != "key"})
-                        for r in lrow])
+    wcsv(
+        "layers.csv",
+        [dict(phase=r["key"][0], layer=r["key"][1], **{k: v for k, v in r.items() if k != "key"}) for r in lrow],
+    )
     wcsv("steps.csv", step_rows)
     wcsv("gaps.csv", gap_rows)
 
@@ -609,10 +723,30 @@ def main():
     # Agent_Id "Agent <KFD node id>" (GPU g = node g + 2 on this machine's KFD topology), timestamps in ns.
     # Plasm timestamps are CLOCK_MONOTONIC ns. LDS/scratch come from the kernel descriptor captured in
     # the profile (group/private_segment_fixed_size); VGPR/SGPR counts are not decoded (0).
-    roc_cols = ["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Thread_Id", "Dispatch_Id", "Kernel_Id",
-                "Kernel_Name", "Correlation_Id", "Start_Timestamp", "End_Timestamp", "LDS_Block_Size",
-                "Scratch_Size", "VGPR_Count", "Accum_VGPR_Count", "SGPR_Count", "Workgroup_Size_X",
-                "Workgroup_Size_Y", "Workgroup_Size_Z", "Grid_Size_X", "Grid_Size_Y", "Grid_Size_Z"]
+    roc_cols = [
+        "Kind",
+        "Agent_Id",
+        "Queue_Id",
+        "Stream_Id",
+        "Thread_Id",
+        "Dispatch_Id",
+        "Kernel_Id",
+        "Kernel_Name",
+        "Correlation_Id",
+        "Start_Timestamp",
+        "End_Timestamp",
+        "LDS_Block_Size",
+        "Scratch_Size",
+        "VGPR_Count",
+        "Accum_VGPR_Count",
+        "SGPR_Count",
+        "Workgroup_Size_X",
+        "Workgroup_Size_Y",
+        "Workgroup_Size_Z",
+        "Grid_Size_X",
+        "Grid_Size_Y",
+        "Grid_Size_Z",
+    ]
     kd = {}
     for va, blob in prof.blobs.items():
         if len(blob) >= 8:
@@ -624,8 +758,32 @@ def main():
         for i, r in enumerate(sorted(D, key=lambda r: r[1])):
             k = kid.setdefault(r[3], len(kid) + 1)
             lds, scratch = kd.get(r[12], (0, 0))
-            w.writerow(["KERNEL_DISPATCH", f"Agent {r[0] + 2}", r[0] + 1, 0, prof.header.get("pid", 0), i + 1, k,
-                        r[3], i + 1, int(r[1]), int(r[2]), lds, scratch, 0, 0, 0, r[9], 1, 1, r[8], 1, 1])
+            w.writerow(
+                [
+                    "KERNEL_DISPATCH",
+                    f"Agent {r[0] + 2}",
+                    r[0] + 1,
+                    0,
+                    prof.header.get("pid", 0),
+                    i + 1,
+                    k,
+                    r[3],
+                    i + 1,
+                    int(r[1]),
+                    int(r[2]),
+                    lds,
+                    scratch,
+                    0,
+                    0,
+                    0,
+                    r[9],
+                    1,
+                    1,
+                    r[8],
+                    1,
+                    1,
+                ]
+            )
 
     # ---------------- trace.json ----------------
     if a.trace_all:
@@ -645,36 +803,53 @@ def main():
     us = lambda ns: round((ns - t0) / 1e3, 3)
     ev = []
     HOST_PID = 100
-    meta = json.load(open(a.meta_json)) if a.meta_json else {}
+    meta = json.loads(Path(a.meta_json).read_text()) if a.meta_json else {}
     meta.update(dict(kv.split("=", 1) for kv in a.meta if "=" in kv))
-    meta.update(backend=prof.backend, profile=os.path.basename(a.profile), mode=prof.header.get("mode"),
-                pid=prof.header.get("pid"), t0_monotonic_ns=int(t0), trace_steps=list(win),
-                clock={str(k): v for k, v in clk.info.items()}, tsc=clk.tsc_info,
-                kernel_bin_sha256={short(f): h[:16] for f, h in sorted(bin_hash.items())})
-    ev.append(dict(ph="M", pid=HOST_PID, name="process_name", args=dict(name="Host: muse_spark_kfd")))
-    ev.append(dict(ph="M", pid=HOST_PID, name="process_sort_index", args=dict(sort_index=0)))
-    ev.append(dict(ph="M", pid=HOST_PID, tid=1, name="thread_name", args=dict(name="engine main thread")))
+    meta.update(
+        backend=prof.backend,
+        profile=os.path.basename(a.profile),
+        mode=prof.header.get("mode"),
+        pid=prof.header.get("pid"),
+        t0_monotonic_ns=int(t0),
+        trace_steps=list(win),
+        clock={str(k): v for k, v in clk.info.items()},
+        tsc=clk.tsc_info,
+        kernel_bin_sha256={short(f): h[:16] for f, h in sorted(bin_hash.items())},
+    )
+    ev.append({"ph": "M", "pid": HOST_PID, "name": "process_name", "args": {"name": "Host: muse_spark_kfd"}})
+    ev.append({"ph": "M", "pid": HOST_PID, "name": "process_sort_index", "args": {"sort_index": 0}})
+    ev.append({"ph": "M", "pid": HOST_PID, "tid": 1, "name": "thread_name", "args": {"name": "engine main thread"}})
     for g in gpus:
-        ev.append(dict(ph="M", pid=g + 1, name="process_name", args=dict(name=f"GPU {g} (KFD node {g + 2})")))
-        ev.append(dict(ph="M", pid=g + 1, name="process_sort_index", args=dict(sort_index=g + 1)))
-        ev.append(dict(ph="M", pid=g + 1, tid=1, name="thread_name", args=dict(name="phase / layer")))
-        ev.append(dict(ph="M", pid=g + 1, tid=2, name="thread_name", args=dict(name="AQL queue 0")))
+        ev.append({"ph": "M", "pid": g + 1, "name": "process_name", "args": {"name": f"GPU {g} (KFD node {g + 2})"}})
+        ev.append({"ph": "M", "pid": g + 1, "name": "process_sort_index", "args": {"sort_index": g + 1}})
+        ev.append({"ph": "M", "pid": g + 1, "tid": 1, "name": "thread_name", "args": {"name": "phase / layer"}})
+        ev.append({"ph": "M", "pid": g + 1, "tid": 2, "name": "thread_name", "args": {"name": "AQL queue 0"}})
     # host ranges and doorbells in window
     for nm, b, e, st in H:
         if e < w0 or b > w1:
             continue
-        ev.append(dict(ph="X", pid=HOST_PID, tid=1, name=nm, cat="host", ts=us(b), dur=round(us(e) - us(b), 3),
-                       args=dict(step=st)))
+        ev.append(
+            {
+                "ph": "X",
+                "pid": HOST_PID,
+                "tid": 1,
+                "name": nm,
+                "cat": "host",
+                "ts": us(b),
+                "dur": round(us(e) - us(b), 3),
+                "args": {"step": st},
+            }
+        )
     for nm, ns in marks:
         if w0 <= ns <= w1:
-            ev.append(dict(ph="i", s="t", pid=HOST_PID, tid=1, name=nm, cat="host", ts=us(ns)))
+            ev.append({"ph": "i", "s": "t", "pid": HOST_PID, "tid": 1, "name": nm, "cat": "host", "ts": us(ns)})
     # step markers (global instants at the first dispatch of each step)
     first_of_step = {}
     for r in TD:
         if r[7] not in first_of_step or r[1] < first_of_step[r[7]]:
             first_of_step[r[7]] = r[1]
     for st, ns in sorted(first_of_step.items()):
-        ev.append(dict(ph="i", s="g", pid=HOST_PID, tid=1, name=f"step {st}", cat="step", ts=us(ns)))
+        ev.append({"ph": "i", "s": "g", "pid": HOST_PID, "tid": 1, "name": f"step {st}", "cat": "step", "ts": us(ns)})
     # GPU dispatches: lane assignment for overlapping (barrier=0) packets
     flow_id = 0
     for g in gpus:
@@ -686,15 +861,39 @@ def main():
                 lane = len(lanes)
                 lanes.append(0)
                 if lane:
-                    ev.append(dict(ph="M", pid=g + 1, tid=2 + lane, name="thread_name",
-                                   args=dict(name=f"AQL queue 0 (overlap {lane})")))
+                    ev.append(
+                        {
+                            "ph": "M",
+                            "pid": g + 1,
+                            "tid": 2 + lane,
+                            "name": "thread_name",
+                            "args": {"name": f"AQL queue 0 (overlap {lane})"},
+                        }
+                    )
             lanes[lane] = r[2]
             ph = PHASES.get(r[5], str(r[5]))
-            ev.append(dict(ph="X", pid=g + 1, tid=2 + lane, name=r[3], cat=ph, ts=us(r[1]),
-                           dur=round(us(r[2]) - us(r[1]), 3),
-                           args=dict(layer=(r[4] if r[4] != 0xFF else None), phase=ph, aux=r[6], step=r[7],
-                                     grid_x=r[8], wg_x=r[9], barrier=bool(r[10] & F_BARRIER),
-                                     ib_replay=bool(r[10] & F_REPLAY), enqueue_to_start_us=round((r[1] - r[11]) / 1e3, 3))))
+            ev.append(
+                {
+                    "ph": "X",
+                    "pid": g + 1,
+                    "tid": 2 + lane,
+                    "name": r[3],
+                    "cat": ph,
+                    "ts": us(r[1]),
+                    "dur": round(us(r[2]) - us(r[1]), 3),
+                    "args": {
+                        "layer": (r[4] if r[4] != 0xFF else None),
+                        "phase": ph,
+                        "aux": r[6],
+                        "step": r[7],
+                        "grid_x": r[8],
+                        "wg_x": r[9],
+                        "barrier": bool(r[10] & F_BARRIER),
+                        "ib_replay": bool(r[10] & F_REPLAY),
+                        "enqueue_to_start_us": round((r[1] - r[11]) / 1e3, 3),
+                    },
+                }
+            )
         # phase / layer track
         cur = None
         segs = []
@@ -709,8 +908,18 @@ def main():
             if i + 1 < len(segs):
                 e = min(e, segs[i + 1][1])
             ph = PHASES.get(key[1], str(key[1]))
-            ev.append(dict(ph="X", pid=g + 1, tid=1, name=ph, cat="phase", ts=us(b), dur=round(us(e) - us(b), 3),
-                           args=dict(step=key[0])))
+            ev.append(
+                {
+                    "ph": "X",
+                    "pid": g + 1,
+                    "tid": 1,
+                    "name": ph,
+                    "cat": "phase",
+                    "ts": us(b),
+                    "dur": round(us(e) - us(b), 3),
+                    "args": {"step": key[0]},
+                }
+            )
             lay = []
             for r in rr:
                 if r[4] == 0xFF:
@@ -724,8 +933,18 @@ def main():
                     le = min(le, lay[j + 1][1])
                 le = min(le, e)
                 if le > lb:
-                    ev.append(dict(ph="X", pid=g + 1, tid=1, name=f"L{L}", cat="layer", ts=us(lb),
-                                   dur=round(us(le) - us(lb), 3), args=dict(step=key[0], layer=L)))
+                    ev.append(
+                        {
+                            "ph": "X",
+                            "pid": g + 1,
+                            "tid": 1,
+                            "name": f"L{L}",
+                            "cat": "layer",
+                            "ts": us(lb),
+                            "dur": round(us(le) - us(lb), 3),
+                            "args": {"step": key[0], "layer": L},
+                        }
+                    )
         # flows host enqueue -> dispatch
         if a.flows != "none":
             seen = set()
@@ -736,9 +955,29 @@ def main():
                         continue
                     seen.add(key)
                 flow_id += 1
-                ev.append(dict(ph="s", id=flow_id, pid=HOST_PID, tid=1, name="enqueue", cat="flow", ts=us(r[11])))
-                ev.append(dict(ph="f", bp="e", id=flow_id, pid=g + 1, tid=2, name="enqueue", cat="flow",
-                               ts=us(r[1])))
+                ev.append(
+                    {
+                        "ph": "s",
+                        "id": flow_id,
+                        "pid": HOST_PID,
+                        "tid": 1,
+                        "name": "enqueue",
+                        "cat": "flow",
+                        "ts": us(r[11]),
+                    }
+                )
+                ev.append(
+                    {
+                        "ph": "f",
+                        "bp": "e",
+                        "id": flow_id,
+                        "pid": g + 1,
+                        "tid": 2,
+                        "name": "enqueue",
+                        "cat": "flow",
+                        "ts": us(r[1]),
+                    }
+                )
     # counters
     ncount = 0
     if a.counters and os.path.exists(a.counters):
@@ -758,7 +997,7 @@ def main():
                     val = float(row["value"])
                 except ValueError:
                     continue
-                ev.append(dict(ph="C", pid=pid, name=name, ts=us(ns), args={"value": val}))
+                ev.append({"ph": "C", "pid": pid, "name": name, "ts": us(ns), "args": {"value": val}})
                 ncount += 1
         devs = {}
         with open(a.counters) as f:
@@ -766,39 +1005,63 @@ def main():
                 if not row["device"].startswith("cpu"):
                     devs[int(row.get("dev_index", 0))] = row["device"] + " (" + row.get("gpus", "") + ")"
         for i, nm in devs.items():
-            ev.append(dict(ph="M", pid=200 + i, name="process_name", args=dict(name=f"Device {nm} counters")))
-            ev.append(dict(ph="M", pid=200 + i, name="process_sort_index", args=dict(sort_index=50 + i)))
-    trace = dict(traceEvents=ev, displayTimeUnit="ns", otherData=dict(plasm=meta))
+            ev.append({"ph": "M", "pid": 200 + i, "name": "process_name", "args": {"name": f"Device {nm} counters"}})
+            ev.append({"ph": "M", "pid": 200 + i, "name": "process_sort_index", "args": {"sort_index": 50 + i}})
+    trace = {"traceEvents": ev, "displayTimeUnit": "ns", "otherData": {"plasm": meta}}
     with open(os.path.join(a.out, "trace.json"), "w") as f:
         json.dump(trace, f, separators=(",", ":"))
 
     # ---------------- summary + markdown ----------------
-    summ = dict(label=a.label, records=len(prof.disp), usable=len(D), unusable_ts=bad_ts,
-                dropped=(prof.stats[-1][0] if prof.stats else 0), truncated=prof.truncated,
-                unresolved_code_objects=unresolved, steps_total=len(steps_all), steps_stats=len(stat_steps),
-                skip_steps=a.skip_steps, gpus=gpus, clock=clk.info, tsc=clk.tsc_info,
-                causality=dict(dispatches=len(slack), violations=len(viol),
-                               min_enqueue_to_start_us=min(slack) / 1e3 if slack else 0,
-                               p01_enqueue_to_start_us=pct(slack, 1) / 1e3 if slack else 0),
-                mean_step=({k: sum(r.get(k, 0) for r in step_rows) / len(step_rows) for k in step_rows[0]}
-                           if step_rows else {}),
-                idle_gap_ms_per_step_gpu={k: v / nst / ng / 1e6 for k, v in gap_cls.items()},
-                trace_window=win, trace_events=len(ev), counter_events=ncount, meta=meta)
-    json.dump(summ, open(os.path.join(a.out, "summary.json"), "w"), indent=1, default=str)
+    summ = {
+        "label": a.label,
+        "records": len(prof.disp),
+        "usable": len(D),
+        "unusable_ts": bad_ts,
+        "dropped": (prof.stats[-1][0] if prof.stats else 0),
+        "truncated": prof.truncated,
+        "unresolved_code_objects": unresolved,
+        "steps_total": len(steps_all),
+        "steps_stats": len(stat_steps),
+        "skip_steps": a.skip_steps,
+        "gpus": gpus,
+        "clock": clk.info,
+        "tsc": clk.tsc_info,
+        "causality": {
+            "dispatches": len(slack),
+            "violations": len(viol),
+            "min_enqueue_to_start_us": min(slack) / 1e3 if slack else 0,
+            "p01_enqueue_to_start_us": pct(slack, 1) / 1e3 if slack else 0,
+        },
+        "mean_step": (
+            {k: sum(r.get(k, 0) for r in step_rows) / len(step_rows) for k in step_rows[0]} if step_rows else {}
+        ),
+        "idle_gap_ms_per_step_gpu": {k: v / nst / ng / 1e6 for k, v in gap_cls.items()},
+        "trace_window": win,
+        "trace_events": len(ev),
+        "counter_events": ncount,
+        "meta": meta,
+    }
+    Path(os.path.join(a.out, "summary.json")).write_text(json.dumps(summ, indent=1, default=str))
 
     L = []
     L.append(f"# Plasm kernel profile {a.label}\n")
-    L.append(f"profile `{os.path.basename(a.profile)}`, backend `{prof.backend}`, mode {prof.header.get('mode')}, "
-             f"{len(D)} dispatches with timestamps ({bad_ts} without, {summ['dropped']} dropped), "
-             f"{len(gpus)} GPUs, steps {stat_steps[0]}..{stat_steps[-1]} used for statistics "
-             f"(first {a.skip_steps} skipped" + (f"; only steps with phases {a.step_phases}" if a.step_phases else "")
-             + (f"; steps with phases {a.drop_step_phases} dropped" if a.drop_step_phases else "") + ").\n")
+    L.append(
+        f"profile `{os.path.basename(a.profile)}`, backend `{prof.backend}`, mode {prof.header.get('mode')}, "
+        f"{len(D)} dispatches with timestamps ({bad_ts} without, {summ['dropped']} dropped), "
+        f"{len(gpus)} GPUs, steps {stat_steps[0]}..{stat_steps[-1]} used for statistics "
+        f"(first {a.skip_steps} skipped"
+        + (f"; only steps with phases {a.step_phases}" if a.step_phases else "")
+        + (f"; steps with phases {a.drop_step_phases} dropped" if a.drop_step_phases else "")
+        + ").\n"
+    )
     ci = clk.info.get(gpus[0], {})
-    L.append(f"Device clock: {ci.get('ticks_hz', 0) / 1e6:.3f} MHz fitted over {ci.get('samples')} KFD clock-counter "
-             f"samples ({ci.get('span_s', 0):.1f} s); fit residual rms {ci.get('resid_rms_ns', 0):.0f} ns, max "
-             f"{ci.get('resid_max_ns', 0):.0f} ns; ioctl bracket {ci.get('bracket_mean_ns', 0):.0f} ns. "
-             f"Host TSC {clk.tsc_info['tsc_hz'] / 1e6:.1f} MHz. Causality: {len(viol)} of {len(slack)} dispatches "
-             f"start before their host enqueue (min slack {summ['causality']['min_enqueue_to_start_us']:.2f} us).\n")
+    L.append(
+        f"Device clock: {ci.get('ticks_hz', 0) / 1e6:.3f} MHz fitted over {ci.get('samples')} KFD clock-counter "
+        f"samples ({ci.get('span_s', 0):.1f} s); fit residual rms {ci.get('resid_rms_ns', 0):.0f} ns, max "
+        f"{ci.get('resid_max_ns', 0):.0f} ns; ioctl bracket {ci.get('bracket_mean_ns', 0):.0f} ns. "
+        f"Host TSC {clk.tsc_info['tsc_hz'] / 1e6:.1f} MHz. Causality: {len(viol)} of {len(slack)} dispatches "
+        f"start before their host enqueue (min slack {summ['causality']['min_enqueue_to_start_us']:.2f} us).\n"
+    )
     if step_rows:
         ms = summ["mean_step"]
         L.append("## Mean step (per GPU, averaged over GPUs)\n")
@@ -807,9 +1070,11 @@ def main():
             if k.endswith("_ms"):
                 L.append(f"| {k} | {v:.3f} |")
         L.append(f"| dispatches per GPU | {ms.get('dispatches_per_gpu', 0):.0f} |\n")
-        L.append("`span` = first dispatch start to last dispatch end on a GPU within the step; `busy` = union of "
-                 "dispatch intervals; `idle` = span - busy; `collective` = union of collective kernels; "
-                 "`<phase>_span` = first-to-last dispatch of that phase; `host_*` = host ranges.\n")
+        L.append(
+            "`span` = first dispatch start to last dispatch end on a GPU within the step; `busy` = union of "
+            "dispatch intervals; `idle` = span - busy; `collective` = union of collective kernels; "
+            "`<phase>_span` = first-to-last dispatch of that phase; `host_*` = host ranges.\n"
+        )
     if a.counters and os.path.exists(a.counters):
         crow, cmd = counter_steps(a.counters, step_win, gpu_compute)
         wcsv("counters_steps.csv", crow)
@@ -818,45 +1083,82 @@ def main():
     L.append("| class | ms |\n|---|---|")
     for k, v in sorted(summ["idle_gap_ms_per_step_gpu"].items()):
         L.append(f"| {k if k.startswith('idle') else k + '-bound'} | {v:.3f} |")
-    L.append("\n`host`-bound: the next packet's doorbell (or its enqueue) came after the GPU went idle. "
-             "`device`-bound: the packet was already visible to the CP (launch latency, barrier/acquire fence, "
-             "dependency wait). `step_boundary_*`: the gap between the last dispatch of one step and the first of "
-             "the next (host argmax read-back, accept/emit, next step's enqueue). `idle_no_work`: gaps across a dropped "
-             "step or longer than 1 s (server waiting for requests); not a per-step cost.\n")
-    L.append("Top gaps:\n\n| after | before | class | count | ms/step/GPU | mean us | max us |\n|---|---|---|---|---|---|---|")
+    L.append(
+        "\n`host`-bound: the next packet's doorbell (or its enqueue) came after the GPU went idle. "
+        "`device`-bound: the packet was already visible to the CP (launch latency, barrier/acquire fence, "
+        "dependency wait). `step_boundary_*`: the gap between the last dispatch of one step and the first of "
+        "the next (host argmax read-back, accept/emit, next step's enqueue). `idle_no_work`: gaps across a dropped "
+        "step or longer than 1 s (server waiting for requests); not a per-step cost.\n"
+    )
+    L.append(
+        "Top gaps:\n\n| after | before | class | count | ms/step/GPU | mean us | max us |\n|---|---|---|---|---|---|---|"
+    )
     for r in gap_rows[:15]:
-        L.append(f"| {r['after']} | {r['before']} | {r['cls']} | {r['count']} | {r['total_ms_per_step_gpu']:.3f} | "
-                 f"{r['mean_us']:.1f} | {r['max_us']:.1f} |")
+        L.append(
+            f"| {r['after']} | {r['before']} | {r['cls']} | {r['count']} | {r['total_ms_per_step_gpu']:.3f} | "
+            f"{r['mean_us']:.1f} | {r['max_us']:.1f} |"
+        )
     L.append("\n## Kernels (sorted by time per step per GPU)\n")
-    L.append("`ms/step/GPU` and the percentiles use inclusive durations (CP start to end). Packets without the "
-             "barrier bit start while their predecessor still runs (signal-pipelined kernels), so inclusive times "
-             "overlap and can sum past 100 %. `excl` = time not overlapped by an earlier dispatch on the same GPU; "
-             "exclusive times add up to the busy time.\n")
-    L.append("| kernel | phase | calls/step/GPU | ms/step/GPU | excl ms | mean us | p50 | p90 | p99 | % step | excl % step | % wall | TB/s |")
+    L.append(
+        "`ms/step/GPU` and the percentiles use inclusive durations (CP start to end). Packets without the "
+        "barrier bit start while their predecessor still runs (signal-pipelined kernels), so inclusive times "
+        "overlap and can sum past 100 %. `excl` = time not overlapped by an earlier dispatch on the same GPU; "
+        "exclusive times add up to the busy time.\n"
+    )
+    L.append(
+        "| kernel | phase | calls/step/GPU | ms/step/GPU | excl ms | mean us | p50 | p90 | p99 | % step | excl % step | % wall | TB/s |"
+    )
     L.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in krows[:40]:
         tb = f"{r['tb_s']:.2f}" if r["tb_s"] != "" else ""
-        L.append(f"| {r['kernel']} | {r['phases']} | {r['calls_per_step_gpu']:.1f} | {r['total_ms_per_step_gpu']:.3f} | "
-                 f"{r['excl_ms_per_step_gpu']:.3f} | {r['mean_us']:.1f} | {r['p50_us']:.1f} | {r['p90_us']:.1f} | "
-                 f"{r['p99_us']:.1f} | {r['pct_step']:.1f} | {r['pct_step_excl']:.1f} | {r['pct_wall']:.1f} | {tb} |")
+        L.append(
+            f"| {r['kernel']} | {r['phases']} | {r['calls_per_step_gpu']:.1f} | {r['total_ms_per_step_gpu']:.3f} | "
+            f"{r['excl_ms_per_step_gpu']:.3f} | {r['mean_us']:.1f} | {r['p50_us']:.1f} | {r['p90_us']:.1f} | "
+            f"{r['p99_us']:.1f} | {r['pct_step']:.1f} | {r['pct_step_excl']:.1f} | {r['pct_wall']:.1f} | {tb} |"
+        )
     L.append("\n## Phases\n")
-    L.append("| phase | calls | ms/step/GPU | excl ms | mean us | p50 | p90 | p99 | % step | excl % step | % wall |\n"
-             "|---|---|---|---|---|---|---|---|---|---|---|")
+    L.append(
+        "| phase | calls | ms/step/GPU | excl ms | mean us | p50 | p90 | p99 | % step | excl % step | % wall |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|"
+    )
     for r in prow:
-        L.append(f"| {r['key']} | {r['calls']} | {r['total_ms_per_step_gpu']:.3f} | {r['excl_ms_per_step_gpu']:.3f} | "
-                 f"{r['mean_us']:.1f} | {r['p50_us']:.1f} | {r['p90_us']:.1f} | {r['p99_us']:.1f} | {r['pct_step']:.1f} | "
-                 f"{r['pct_step_excl']:.1f} | {r['pct_wall']:.1f} |")
+        L.append(
+            f"| {r['key']} | {r['calls']} | {r['total_ms_per_step_gpu']:.3f} | {r['excl_ms_per_step_gpu']:.3f} | "
+            f"{r['mean_us']:.1f} | {r['p50_us']:.1f} | {r['p90_us']:.1f} | {r['p99_us']:.1f} | {r['pct_step']:.1f} | "
+            f"{r['pct_step_excl']:.1f} | {r['pct_wall']:.1f} |"
+        )
     L.append("\n## Layers (phase, layer; -1 = outside the layer loop)\n")
-    L.append("| phase | layer | calls | ms/step/GPU | excl ms | mean us | p50 | p90 | p99 |\n|---|---|---|---|---|---|---|---|---|")
+    L.append(
+        "| phase | layer | calls | ms/step/GPU | excl ms | mean us | p50 | p90 | p99 |\n|---|---|---|---|---|---|---|---|---|"
+    )
     for r in lrow:
-        L.append(f"| {r['key'][0]} | {r['key'][1]} | {r['calls']} | {r['total_ms_per_step_gpu']:.3f} | "
-                 f"{r['excl_ms_per_step_gpu']:.3f} | {r['mean_us']:.1f} | {r['p50_us']:.1f} | {r['p90_us']:.1f} | "
-                 f"{r['p99_us']:.1f} |")
-    L.append("\nPer-step rows: `steps.csv`. Note ms/step/GPU sums kernel durations; overlapping (barrier=0) "
-             "dispatches can make the sum exceed the busy time.\n")
-    open(os.path.join(a.out, "hotspots.md"), "w").write("\n".join(L) + "\n")
-    print(json.dumps({k: summ[k] for k in ("records", "usable", "unusable_ts", "dropped", "steps_stats",
-                                            "causality", "idle_gap_ms_per_step_gpu")}, default=str))
+        L.append(
+            f"| {r['key'][0]} | {r['key'][1]} | {r['calls']} | {r['total_ms_per_step_gpu']:.3f} | "
+            f"{r['excl_ms_per_step_gpu']:.3f} | {r['mean_us']:.1f} | {r['p50_us']:.1f} | {r['p90_us']:.1f} | "
+            f"{r['p99_us']:.1f} |"
+        )
+    L.append(
+        "\nPer-step rows: `steps.csv`. Note ms/step/GPU sums kernel durations; overlapping (barrier=0) "
+        "dispatches can make the sum exceed the busy time.\n"
+    )
+    Path(os.path.join(a.out, "hotspots.md")).write_text("\n".join(L) + "\n")
+    print(
+        json.dumps(
+            {
+                k: summ[k]
+                for k in (
+                    "records",
+                    "usable",
+                    "unusable_ts",
+                    "dropped",
+                    "steps_stats",
+                    "causality",
+                    "idle_gap_ms_per_step_gpu",
+                )
+            },
+            default=str,
+        )
+    )
     print("mean_step:", json.dumps({k: round(v, 3) for k, v in summ["mean_step"].items()}))
 
 

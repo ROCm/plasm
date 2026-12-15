@@ -13,6 +13,7 @@ at every engine shape of run_gemv_q4_0_b4 plus tails (main.asm launches:
 fast grid ceil(M*K/8192)*64 / block 64; lx grid ceil(M*K/32768)*256 / block 256
 / LDS 20480 here, 5*K in main.asm).
 """
+
 import sys
 from pathlib import Path
 
@@ -20,8 +21,8 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import gemv_test as G  # noqa: E402
-from gemv_test import Job, Kernarg  # noqa: E402
+import gemv_test as G
+from gemv_test import Job, Kernarg
 
 CASES = []
 
@@ -30,6 +31,7 @@ def case(name):
     def deco(f):
         CASES.append((name, f))
         return f
+
     return deco
 
 
@@ -39,11 +41,16 @@ def mk_q5k_sk(M, K, seed):
         Wraw, ds, dm, q5 = G.gen_q5k(rng, M, K)
         xraw, xd, xs, xq = G.gen_q8_1(rng, 1, K)
         ref, ab = G.ref_q5k_q81(ds, dm, q5, xd, xs, xq)
-        w = c.inp(Wraw); x = c.inp(xraw); y = c.out(M * 4)
-        c.j.launch(c.k("k_gemv_q5k_sk"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K),
-                   grid_x=M * 256, block_x=256, lds=16)
-        return lambda out: G.cmp_float(f"k_gemv_q5k_sk M={M} K={K}", Job.view(out, y, np.float32, M),
-                                       ref[0], ab[0], G.guard_ok(out, y, M * 4))
+        w = c.inp(Wraw)
+        x = c.inp(xraw)
+        y = c.out(M * 4)
+        c.j.launch(
+            c.k("k_gemv_q5k_sk"), Kernarg().ptr(y).ptr(w).ptr(x).u32(M).u32(K), grid_x=M * 256, block_x=256, lds=16
+        )
+        return lambda out: G.cmp_float(
+            f"k_gemv_q5k_sk M={M} K={K}", Job.view(out, y, np.float32, M), ref[0], ab[0], G.guard_ok(out, y, M * 4)
+        )
+
     return f
 
 
@@ -56,19 +63,47 @@ def q4f_grid(M, K):
 
 
 # every run_gemv_q4_0_b4 fast-path shape of main.asm (y_stride, x_stride) + odd M
-for _M, _K, _ys, _xs in [(12288, 2048, 49152, 2560), (8192, 2048, 32768, 2560), (2048, 4096, 8192, 5120),
-                         (512, 2048, 2048, 2560), (7, 2048, 64, 2624), (5, 4096, 64, 5120),
-                         (4100, 2048, 16400, 2560)]:
-    case(f"q4f/{_M}x{_K}")(G.mk_batched("k_gemv_q4_0_b4_fast", "q4", _M, _K, 4, _ys, _xs, 1000 + _M + _K,
-                                        lds=32, grid=q4f_grid(_M, _K)))
+for _M, _K, _ys, _xs in [
+    (12288, 2048, 49152, 2560),
+    (8192, 2048, 32768, 2560),
+    (2048, 4096, 8192, 5120),
+    (512, 2048, 2048, 2560),
+    (7, 2048, 64, 2624),
+    (5, 4096, 64, 5120),
+    (4100, 2048, 16400, 2560),
+]:
+    case(f"q4f/{_M}x{_K}")(
+        G.mk_batched("k_gemv_q4_0_b4_fast", "q4", _M, _K, 4, _ys, _xs, 1000 + _M + _K, lds=32, grid=q4f_grid(_M, _K))
+    )
 
 
 # k_gemv_q4_0_b4_lx (x through LDS, WG = 4 waves = 16 vrows)
-for _M, _K, _ys, _xs in [(12288, 2048, 49152, 2560), (8192, 2048, 32768, 2560), (2048, 4096, 8192, 5120),
-                         (512, 2048, 2048, 2560), (12300, 2048, 49200, 2560), (4097, 4096, 16388, 5120),
-                         (6200, 4096, 24800, 5200), (7, 2048, 64, 2624), (5, 4096, 64, 5120)]:
-    case(f"q4lx/{_M}x{_K}")(G.mk_batched("k_gemv_q4_0_b4_lx", "q4", _M, _K, 4, _ys, _xs, 3000 + _M + _K,
-                                         block=256, lds=20480, grid=-(-_M * _K // 32768) * 256))
+for _M, _K, _ys, _xs in [
+    (12288, 2048, 49152, 2560),
+    (8192, 2048, 32768, 2560),
+    (2048, 4096, 8192, 5120),
+    (512, 2048, 2048, 2560),
+    (12300, 2048, 49200, 2560),
+    (4097, 4096, 16388, 5120),
+    (6200, 4096, 24800, 5200),
+    (7, 2048, 64, 2624),
+    (5, 4096, 64, 5120),
+]:
+    case(f"q4lx/{_M}x{_K}")(
+        G.mk_batched(
+            "k_gemv_q4_0_b4_lx",
+            "q4",
+            _M,
+            _K,
+            4,
+            _ys,
+            _xs,
+            3000 + _M + _K,
+            block=256,
+            lds=20480,
+            grid=-(-_M * _K // 32768) * 256,
+        )
+    )
 
 
 def main():

@@ -11,6 +11,7 @@ Job d: k_delta128 (3 chained steps), k_delta128_b4, k_delta128_b6 (n_tok 6 and 5
 References are numpy float64, written from the gfx1201 kernel semantics.
 Launch shapes are the gfx950 shapes (see notes/gdn.md).
 """
+
 import os
 import pickle
 import sys
@@ -20,24 +21,24 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
 
 
 def kbin(name):
-    if name in ("k_qk_norm_rope", "k_gqa_gate_fast"):    # B8=1: the -DB8 builds (tok < 4 = half 0)
+    if name in ("k_qk_norm_rope", "k_gqa_gate_fast"):  # B8=1: the -DB8 builds (tok < 4 = half 0)
         name += "_b8" * (os.environ.get("B8") == "1")
     return (KB / f"{name}.bin").read_bytes()
 
 
-def bf16(a):     # f32 -> bf16 bits, round to nearest even (the KV cache format)
+def bf16(a):  # f32 -> bf16 bits, round to nearest even (the KV cache format)
     u = np.asarray(a, F32).view(np.uint32).astype(np.uint64)
     return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
 
 
-def bf16f(b):    # bf16 bits -> f32
+def bf16f(b):  # bf16 bits -> f32
     return (np.asarray(b).astype(np.uint32) << 16).view(F32)
 
 
@@ -72,7 +73,7 @@ def q8_dec(raw, nblk):
 def q8_check(name, raw, yref):
     nblk = yref.size // 32
     d, s, q = q8_dec(raw, nblk)
-    rd, rs, rq = q8_ref(yref)
+    rd, _rs, rq = q8_ref(yref)
     yb = np.asarray(yref, np.float64).reshape(-1, 32)
     amax = np.abs(yb).max(1, keepdims=True)
     deq = d[:, None] * q
@@ -80,10 +81,11 @@ def q8_check(name, raw, yref):
     d_rel = np.max(np.abs(d - rd) / np.maximum(np.abs(rd), 1e-30))
     qd = np.abs(q - rq)
     s_cons = np.max(np.abs(s - d * q.sum(1)) / np.maximum(np.abs(d) * 32 * 127, 1e-30))
-    ok = d_rel < 1e-4 and qd.max() <= 1 and (qd > 0).mean() < 0.01 and dq_err < 0.5 / 127 + 1e-4 \
-        and s_cons < 1e-6
-    print(f"  {name:34s} q8: d_rel {d_rel:.2e}  q mism {int((qd > 0).sum())}/{qd.size} (max {int(qd.max())})"
-          f"  |deq-y|/amax {dq_err:.2e}  s-cons {s_cons:.1e}  {'PASS' if ok else 'FAIL'}")
+    ok = d_rel < 1e-4 and qd.max() <= 1 and (qd > 0).mean() < 0.01 and dq_err < 0.5 / 127 + 1e-4 and s_cons < 1e-6
+    print(
+        f"  {name:34s} q8: d_rel {d_rel:.2e}  q mism {int((qd > 0).sum())}/{qd.size} (max {int(qd.max())})"
+        f"  |deq-y|/amax {dq_err:.2e}  s-cons {s_cons:.1e}  {'PASS' if ok else 'FAIL'}"
+    )
     return ok
 
 
@@ -111,9 +113,9 @@ def ref_gdn_token(S, qkv, z, ba, dt_bias, ssm_a, ssm_norm):
     pre = np.zeros(4096)
     for hv in range(32):
         hk = hv & 15
-        q = qkv[hk * 128:(hk + 1) * 128]
-        k = qkv[2048 + hk * 128:2048 + (hk + 1) * 128]
-        v = qkv[4096 + hv * 128:4096 + (hv + 1) * 128]
+        q = qkv[hk * 128 : (hk + 1) * 128]
+        k = qkv[2048 + hk * 128 : 2048 + (hk + 1) * 128]
+        v = qkv[4096 + hv * 128 : 4096 + (hv + 1) * 128]
         qn = q / np.sqrt((q * q).sum() + 1e-6) / np.sqrt(128.0)
         kn = k / np.sqrt((k * k).sum() + 1e-6)
         b = sig(ba[hv])
@@ -126,9 +128,9 @@ def ref_gdn_token(S, qkv, z, ba, dt_bias, ssm_a, ssm_norm):
         Sh += np.outer(kn, delta)
         S[hv] = Sh
         o = qn @ Sh
-        pre[hv * 128:(hv + 1) * 128] = o
+        pre[hv * 128 : (hv + 1) * 128] = o
         r = 1.0 / np.sqrt((o * o).mean() + 1e-6)
-        y[hv * 128:(hv + 1) * 128] = o * r * ssm_norm * sig(z[hv * 128:(hv + 1) * 128])
+        y[hv * 128 : (hv + 1) * 128] = o * r * ssm_norm * sig(z[hv * 128 : (hv + 1) * 128])
     return y, pre
 
 
@@ -136,7 +138,7 @@ def rope_norm(x, wn, pos, log2_theta, f32_angle=False):
     n = x / np.sqrt((x * x).mean() + 1e-6) * wn
     out = n.copy()
     d = np.arange(32)
-    if f32_angle:   # the kernel's fp32 angle path: turns = f32(f32(exp2(f32(-d/32)*lt)) * pos) * f32(1/2pi)
+    if f32_angle:  # the kernel's fp32 angle path: turns = f32(f32(exp2(f32(-d/32)*lt)) * pos) * f32(1/2pi)
         e = np.exp2((F32(-1.0 / 32) * d.astype(F32)) * F32(log2_theta)).astype(F32)
         turns = (e * F32(pos)).astype(F32) * F32(0.15915494)
         ang = 2 * np.pi * turns.astype(np.float64)
@@ -234,15 +236,27 @@ def build_a():
     qno, kno = j.buf(qn), j.buf(kn)
     meta["qkr"] = []
     ref["qkr"] = []
-    for (B, pos) in ((1, 5), (1, 1500), (4, 2040)):
+    for B, pos in ((1, 5), (1, 1500), (4, 2040)):
         qfull = rng.normal(0, 2, (B, 16, 512)).astype(F32)
         kin = rng.normal(0, 2, (B, 2, 256)).astype(F32)
         vin = rng.normal(0, 2, (B, 2, 256)).astype(F32)
         qo, go = j.buf(B * 16 * 256 * 4), j.buf(B * 16 * 256 * 4)
         qfo, kio, vio = j.buf(qfull), j.buf(kin), j.buf(vin)
         kco, vco = j.buf(MS * 2 * 256 * 2), j.buf(MS * 2 * 256 * 2)
-        ka = (Kernarg().ptr(qo).ptr(go).ptr(qfo).ptr(kio).ptr(vio).ptr(kco).ptr(vco)
-              .ptr(qno).ptr(kno).u32(pos).u32(LOG2_THETA))
+        ka = (
+            Kernarg()
+            .ptr(qo)
+            .ptr(go)
+            .ptr(qfo)
+            .ptr(kio)
+            .ptr(vio)
+            .ptr(kco)
+            .ptr(vco)
+            .ptr(qno)
+            .ptr(kno)
+            .u32(pos)
+            .u32(LOG2_THETA)
+        )
         grid = 18 * 256 if B == 1 else B * 32 * 256
         j.launch(kqr, ka, grid_x=grid, block_x=256, lds=1024)
         lt = u2f(LOG2_THETA)
@@ -264,14 +278,20 @@ def build_a():
     Kc = rng.normal(0, 1, (MS, 2, 256)).astype(F32)
     Vc = rng.normal(0, 1, (MS, 2, 256)).astype(F32)
     kco, vco = j.buf(Kc), j.buf(Vc)
-    kcb, vcb = j.buf(bf16(Kc)), j.buf(bf16(Vc))    # k_gqa_gate_fast: bf16 KV
+    kcb, vcb = j.buf(bf16(Kc)), j.buf(bf16(Vc))  # k_gqa_gate_fast: bf16 KV
     gws = j.buf(0x8000 + 6 * 2 * 32 * 8192)
     meta["gqa"] = []
     ref["gqa"] = []
-    cases = [("k_gqa_gate_fast", kgf, 1, 37, False), ("k_gqa_gate_fast", kgf, 4, 1001, False),
-             ("k_gqa_gate_fast", kgf, 1, 1, False), ("k_gqa_gate_fast", kgf, 4, 2044, False),
-             ("k_gqa_gate", kg, 1, 37, False), ("k_gqa_gate", kg, 4, 501, False),
-             ("k_gqa_gate", kg, 1, 77, True), ("k_gqa_gate", kg, 4, 130, True)]
+    cases = [
+        ("k_gqa_gate_fast", kgf, 1, 37, False),
+        ("k_gqa_gate_fast", kgf, 4, 1001, False),
+        ("k_gqa_gate_fast", kgf, 1, 1, False),
+        ("k_gqa_gate_fast", kgf, 4, 2044, False),
+        ("k_gqa_gate", kg, 1, 37, False),
+        ("k_gqa_gate", kg, 4, 501, False),
+        ("k_gqa_gate", kg, 1, 77, True),
+        ("k_gqa_gate", kg, 4, 130, True),
+    ]
     for name, kern, B, L, q8 in cases:
         Q = rng.normal(0, 1, (B, 16, 256)).astype(F32)
         G = rng.normal(0, 1, (B, 16, 256)).astype(F32)
@@ -283,17 +303,18 @@ def build_a():
         if q8:
             ka.ptr(Q8o)
         elif kern == kgf:
-            ka.ptr(gws)                 # split-K workspace (counters zero)
+            ka.ptr(gws)  # split-K workspace (counters zero)
         else:
             ka.u64(0)
-        if kern == kgf:                 # split-K: 32 chunk WGs of 512 per (token, kv head)
+        if kern == kgf:  # split-K: 32 chunk WGs of 512 per (token, kv head)
             j.launch(kern, ka, grid_x=B * 2 * 32 * 512, block_x=512, lds=40960)
         else:
             j.launch(kern, ka, grid_x=B * 16 * 64, block_x=64, lds=1024)
         meta["gqa"].append({"name": name, "B": B, "L": L, "q8": q8, "out": Oo, "q8o": Q8o})
         Kr, Vr = (bf16f(bf16(Kc)), bf16f(bf16(Vc))) if kern == kgf else (Kc, Vc)
-        ref["gqa"].append(ref_gqa(Q.astype(np.float64), Kr.astype(np.float64), Vr.astype(np.float64),
-                                  G.astype(np.float64), L, B))
+        ref["gqa"].append(
+            ref_gqa(Q.astype(np.float64), Kr.astype(np.float64), Vr.astype(np.float64), G.astype(np.float64), L, B)
+        )
     return j, meta, ref
 
 
@@ -309,9 +330,9 @@ def check_a(out, meta, ref):
         ys, ss = ref[key]
         print(f"{'k_conv4_silu_b4' if key == 'conv_b4' else 'k_conv4_silu_b6'} (n_tok {m['ntok']})")
         o = Job.view(out, m["out"], F32, 6 * C).reshape(6, C)
-        ok &= f32_check("out[t] all tokens", o[:m["ntok"]], np.array(ys), 1e-5, 1e-5)
+        ok &= f32_check("out[t] all tokens", o[: m["ntok"]], np.array(ys), 1e-5, 1e-5)
         if m["ntok"] < 6:
-            ok &= f32_check("out[t >= n_tok] untouched", o[m["ntok"]:], np.zeros((6 - m["ntok"], C)), 0, 0)
+            ok &= f32_check("out[t >= n_tok] untouched", o[m["ntok"] :], np.zeros((6 - m["ntok"], C)), 0, 0)
         for t in range(m["nslots"]):
             got = Job.view(out, m["st"][t], F32, 3 * C)
             exp = ss[t] if t < m["ntok"] else np.zeros((3, C))
@@ -325,14 +346,19 @@ def check_a(out, meta, ref):
         kc = bf16f(Job.view(out, m["kc"], np.uint16, 2048 * 512))
         rkb = bf16f(bf16(rk.ravel()))
         print(f"  K_cache bf16 bitwise equal to RNE(ref): {np.mean((kc == rkb)[rkb != 0]) * 100:.3f} % (written rows)")
-        ok &= f32_check("K_cache bf16 (<= 1 ulp of RNE(ref))", kc, rkb, 5e-4, 2 ** -7)
-        ok &= f32_check("V_cache bf16 (bitwise RNE)", bf16f(Job.view(out, m["vc"], np.uint16, 2048 * 512)),
-                        bf16f(bf16(rv.ravel())), 0, 0)
+        ok &= f32_check("K_cache bf16 (<= 1 ulp of RNE(ref))", kc, rkb, 5e-4, 2**-7)
+        ok &= f32_check(
+            "V_cache bf16 (bitwise RNE)",
+            bf16f(Job.view(out, m["vc"], np.uint16, 2048 * 512)),
+            bf16f(bf16(rv.ravel())),
+            0,
+            0,
+        )
     for m, r in zip(meta["gqa"], ref["gqa"]):
         B, L = m["B"], m["L"]
         print(f"{m['name']} (B={B}, seq_len={L}..{L + B - 1}{', Q8_1 out' if m['q8'] else ''})")
         if m["q8"]:
-            raw = out[m["q8o"]:m["q8o"] + B * 16 * 320]
+            raw = out[m["q8o"] : m["q8o"] + B * 16 * 320]
             ok &= q8_check("out_q8", raw, r)
             ok &= f32_check("F32 out untouched", Job.view(out, m["out"], F32, B * 4096), np.zeros(B * 4096), 0, 0)
         else:
@@ -343,9 +369,9 @@ def check_a(out, meta, ref):
 # ---------------------------------------------------------------- job d
 def gdn_inputs(rng, ntok):
     qkv = rng.normal(0, 0.5, (ntok, 8192)).astype(F32)
-    qkvz = rng.normal(0, 1, (ntok, 12288)).astype(F32)       # z at +8192 floats
+    qkvz = rng.normal(0, 1, (ntok, 12288)).astype(F32)  # z at +8192 floats
     ba = rng.normal(0, 1, (ntok, 64)).astype(F32)
-    ba[:, 32 + 7] = 25.0                                      # softplus x > 20 branch on head 7
+    ba[:, 32 + 7] = 25.0  # softplus x > 20 branch on head 7
     return qkv, qkvz, ba
 
 
@@ -364,7 +390,7 @@ def build_d():
     ssm_norm = rng.uniform(0.5, 1.5, 128).astype(F32)
     dto, sao, sno = j.buf(dt_bias), j.buf(ssm_a), j.buf(ssm_norm)
     SZ = 32 * 128 * 128
-    p64 = lambda a: a.astype(np.float64)  # noqa: E731
+    p64 = lambda a: a.astype(np.float64)
 
     # k_delta128: 3 chained steps on one state
     S0 = rng.normal(0, 0.05, (32, 128, 128)).astype(F32)
@@ -421,10 +447,14 @@ def check_d(out, meta, ref):
     SZ = 32 * 128 * 128
     print("k_delta128 (3 chained steps)")
     for i, (oo, y) in enumerate(zip(meta["d1"]["out"], ref["d1"])):
-        ok &= q8_check(f"step {i} gdn_out", out[oo:oo + 5120], y)
+        ok &= q8_check(f"step {i} gdn_out", out[oo : oo + 5120], y)
     ok &= f32_check("state after 3 steps", Job.view(out, meta["d1"]["S"], F32, SZ), ref["d1_S"], 1e-5, 1e-4)
-    for key, name in [("d_b4", "k_delta128_b4"), ("d_b6_n6", "k_delta128_b6"), ("d_b6_n5", "k_delta128_b6"),
-                      ("d_b4_fast", "k_delta128_b4_fast + k_gdn_norm_gate_q8")]:
+    for key, name in [
+        ("d_b4", "k_delta128_b4"),
+        ("d_b6_n6", "k_delta128_b6"),
+        ("d_b6_n5", "k_delta128_b6"),
+        ("d_b4_fast", "k_delta128_b4_fast + k_gdn_norm_gate_q8"),
+    ]:
         m = meta[key]
         ys, Ss, pres, qkv = ref[key]
         n = m["ntok"]
@@ -436,7 +466,7 @@ def check_d(out, meta, ref):
             else:
                 ok &= f32_check(f"S_out[{t}] untouched", got, np.zeros(SZ), 0, 0)
         for t in range(n):
-            ok &= q8_check(f"gdn_out_q8[{t}]", out[m["out"] + t * 5120:m["out"] + (t + 1) * 5120], ys[t])
+            ok &= q8_check(f"gdn_out_q8[{t}]", out[m["out"] + t * 5120 : m["out"] + (t + 1) * 5120], ys[t])
         if n < 6:
             raw = np.frombuffer(out, np.uint8, count=(6 - n) * 5120, offset=m["out"] + n * 5120)
             z = bool(np.all(raw == 0))

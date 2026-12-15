@@ -16,7 +16,7 @@ ENG=${ENG:-$WORK/b-ids/qwen4/build/qwen4_kfd}
 export PLASM_MODEL_DIR=${MODELS:-$PORT/models}
 M=$PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 LL=${LL:?set LL to the install prefix of a llama.cpp build (LL/bin/llama-server)}
-cd $O
+cd $O || exit
 echo "start $(date -u +%FT%TZ)" > $TAG.log
 flock -w 1800 /tmp/qwen4-gpu.lock timeout -k 10 1800 $ENG "$P" > $TAG.plasm.txt 2>&1
 echo "plasm exit=$? $(date -u +%FT%TZ)" >> $TAG.log

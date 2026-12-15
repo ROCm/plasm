@@ -11,6 +11,7 @@ pass is cold); B1 heads and GEMVs rotate over disjoint regions of it.
 what = comma list of lmh4, lmh1, gemv (default all). Rows per binary (old
 first if old_dir): kernel blob offset + grid.
 """
+
 import os
 import sys
 from pathlib import Path
@@ -19,10 +20,10 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KDIR = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
-ROW = 1152                       # Q4_0 row bytes for K = 2048
+ROW = 1152  # Q4_0 row bytes for K = 2048
 V4 = 248320
 PASSES = int(os.environ.get("HC_PASSES", "6"))
 GEMV_SHAPES = [(12288, 2048), (8192, 2048), (2048, 4096), (512, 2048)]
@@ -45,7 +46,7 @@ def main():
         x = np.zeros((4, 128, 40), np.uint8)
         x[:, :, 8:] = rng.integers(0, 256, (4, 128, 32))
         x[:, :, 0:4] = np.frombuffer(np.float32(0.01).tobytes(), np.uint8)
-        xs.append(j.buf(x))       # 4 tokens, stride 5120 (fits K = 4096)
+        xs.append(j.buf(x))  # 4 tokens, stride 5120 (fits K = 4096)
     nch4, nch1 = V4 // 128, 512
     pv = j.buf(4 * nch4 * 4)
     pi = j.buf(4 * nch4 * 4)

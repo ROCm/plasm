@@ -7,12 +7,13 @@ Modes:
   --gen     Generate deterministic build/test_inputs.bin
   --check   Compare build/test_outputs.bin against reference oracle
 """
+
 import argparse
 import math
-from pathlib import Path
 import random
 import struct
 import sys
+from pathlib import Path
 
 IN_SIZE = 0x1F000
 OUT_SIZE = 0x08000
@@ -42,7 +43,7 @@ def pack_q8_0(rows: int, cols: int, rng: random.Random) -> tuple[bytes, list[lis
             amax = max(abs(v) for v in blk)
             d_bytes, d_val = f16_round(amax / 127.0 if amax > 0.0 else 0.0)
             inv_d = (1.0 / d_val) if d_val != 0.0 else 0.0
-            qs = [max(-127, min(127, int(round(v * inv_d)))) for v in blk]
+            qs = [max(-127, min(127, round(v * inv_d))) for v in blk]
             out += d_bytes + struct.pack("<32b", *qs)
             row_deq.extend([q * d_val for q in qs])
         deq.append(row_deq)
@@ -126,7 +127,7 @@ def build_datasets():
     ref_attn = [0.0] * (8 * 64)
     for h in range(8):
         kvh = h >> 2
-        qh = attn_Q[h * 64:(h + 1) * 64]
+        qh = attn_Q[h * 64 : (h + 1) * 64]
         scores = []
         for t in range(16):
             koff = (t * 2 + kvh) * 64
@@ -154,8 +155,9 @@ def build_datasets():
     ref_argmax = max(range(4096), key=lambda idx: argmax_logits[idx])
 
     in_buf = bytearray(IN_SIZE)
+
     def put(off: int, data: bytes):
-        in_buf[off:off + len(data)] = data
+        in_buf[off : off + len(data)] = data
 
     put(0x00000, embed_bytes)
     put(0x05000, pack_f32(rms_x))
@@ -173,14 +175,14 @@ def build_datasets():
     put(0x1B000, pack_f32(argmax_logits))
 
     refs = {
-        "k_embed":    (0x0000, ref_embed),
-        "k_rmsnorm":  (0x1000, ref_rms),
-        "k_gemv_q8":  (0x2000, ref_q8),
+        "k_embed": (0x0000, ref_embed),
+        "k_rmsnorm": (0x1000, ref_rms),
+        "k_gemv_q8": (0x2000, ref_q8),
         "k_gemv_q4k": (0x3000, ref_q4k),
-        "k_rope":     (0x4000, ref_rope),
-        "k_attn":     (0x5000, ref_attn),
-        "k_swiglu":   (0x6000, ref_swiglu),
-        "k_argmax":   (0x7000, ref_argmax),
+        "k_rope": (0x4000, ref_rope),
+        "k_attn": (0x5000, ref_attn),
+        "k_swiglu": (0x6000, ref_swiglu),
+        "k_argmax": (0x7000, ref_argmax),
     }
     return bytes(in_buf), refs
 
@@ -209,7 +211,7 @@ def main():
         for name, (off, ref) in refs.items():
             if name == "k_argmax":
                 got = struct.unpack_from("<I", out_bytes, off)[0]
-                ok = (got == ref)
+                ok = got == ref
                 status = f"PASS (idx={got})" if ok else f"FAIL (got={got}, ref={ref})"
                 print(f"{name:<12} {'1':<8} {'0 (exact)':<14} {status}")
                 all_ok = all_ok and ok

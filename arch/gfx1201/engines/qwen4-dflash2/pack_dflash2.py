@@ -49,11 +49,13 @@ Binary format (dflash2_<quant>.bin):
     +0x70: off_down_proj        (Q4_0/Q8_0 [2048, 6144])
     +0x78: reserved (0)
 """
+
 import argparse
 import json
 import os
 import struct
 import time
+
 import numpy as np
 
 
@@ -141,6 +143,7 @@ def pack_model(safetensors_path: str, out_path: str, quant: str, codebooks_path:
         return off
 
     with open(safetensors_path, "rb") as f:
+
         def pack_lin(name: str) -> int:
             w = read_tensor_f32(f, data_base, hdr[name])
             return append_blob(qfn(w))
@@ -182,7 +185,7 @@ def pack_model(safetensors_path: str, out_path: str, quant: str, codebooks_path:
             with open(codebooks_path, "wb") as cf:
                 cf.write(pred)
                 cf.write(succ)
-            print(f"Wrote host codebooks: {codebooks_path} ({(len(pred)+len(succ))/1e6:.2f} MB)")
+            print(f"Wrote host codebooks: {codebooks_path} ({(len(pred) + len(succ)) / 1e6:.2f} MB)")
 
     pad = align64(len(buf)) - len(buf)
     if pad:
@@ -195,19 +198,19 @@ def pack_model(safetensors_path: str, out_path: str, quant: str, codebooks_path:
         buf,
         0,
         b"DFLASH2\x00",
-        1,       # version
-        qtype,   # 2=Q4_0, 8=Q8_0
-        5,       # n_layers
-        2048,    # hidden_size
-        6144,    # inter_size
-        16,      # n_heads
-        2,       # n_kv_heads
-        128,     # head_dim
-        8,       # block_size
-        2048,    # window_size
-        128,     # conv_groups
-        256,     # sel_rank
-        16,      # sel_topk
+        1,  # version
+        qtype,  # 2=Q4_0, 8=Q8_0
+        5,  # n_layers
+        2048,  # hidden_size
+        6144,  # inter_size
+        16,  # n_heads
+        2,  # n_kv_heads
+        128,  # head_dim
+        8,  # block_size
+        2048,  # window_size
+        128,  # conv_groups
+        256,  # sel_rank
+        16,  # sel_topk
         248077,  # mask_tok_id
         off_fc,
         off_hidden_norm,
@@ -220,7 +223,7 @@ def pack_model(safetensors_path: str, out_path: str, quant: str, codebooks_path:
     with open(out_path, "wb") as out_f:
         out_f.write(buf)
     dt = time.time() - t0
-    print(f"Packed {quant.upper()} -> {out_path} ({total_bytes/1e6:.2f} MB) in {dt:.2f}s")
+    print(f"Packed {quant.upper()} -> {out_path} ({total_bytes / 1e6:.2f} MB) in {dt:.2f}s")
 
 
 if __name__ == "__main__":

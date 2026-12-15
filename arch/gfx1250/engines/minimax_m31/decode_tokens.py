@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Zero-dependency tokenizer helper for MiniMax M3.1 Flash (reads tokenizer.json)."""
+
 import json
 import sys
 from pathlib import Path

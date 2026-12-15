@@ -11,6 +11,7 @@ Cases: embed n=1 (draft), n=4 (verify: + res_hc broadcast + token copy);
 PLE n=4 at pos0 = 0, 1, 5, 40 (EOS resets in the history), n=1 at pos0 = 2,
 and n=1 "division" cases with 64-bit vocab sizes (2^32+x, 2^63+x, 2^64-1, 1).
 """
+
 import sys
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 F32 = np.float32
@@ -31,7 +32,7 @@ N_HIST = 64
 
 # ---------------------------------------------------------------- references
 def f16(b, off):
-    return np.frombuffer(bytes(b[off:off + 2]), np.float16)[0].astype(F32)
+    return np.frombuffer(bytes(b[off : off + 2]), np.float16)[0].astype(F32)
 
 
 def get_sm(sc, j):
@@ -44,7 +45,7 @@ def embed_ref(row):
     """qwen4_embed_token: Q5_K row (8 x 176 B) -> f32[2048]."""
     out = np.zeros(2048, F32)
     for s in range(8):
-        b = row[s * 176:(s + 1) * 176]
+        b = row[s * 176 : (s + 1) * 176]
         d, dmin = f16(b, 0), f16(b, 2)
         sc, qh, qs = b[4:16], b[16:48].astype(np.int32), b[48:176].astype(np.int32)
         for g in range(4):
@@ -53,9 +54,8 @@ def embed_ref(row):
                 s_, m_ = get_sm(sc, j)
                 dsc = F32(s_) * d
                 dm = F32(m_) * dmin
-                q = ((qs[g * 32:g * 32 + 32] >> (4 * half)) & 15) | (((qh >> j) & 1) << 4)
-                out[s * 256 + g * 64 + half * 32:s * 256 + g * 64 + half * 32 + 32] = \
-                    q.astype(F32) * dsc - dm
+                q = ((qs[g * 32 : g * 32 + 32] >> (4 * half)) & 15) | (((qh >> j) & 1) << 4)
+                out[s * 256 + g * 64 + half * 32 : s * 256 + g * 64 + half * 32 + 32] = q.astype(F32) * dsc - dm
     return out
 
 
@@ -80,12 +80,12 @@ def ple_ref(table, rows):
     out = np.zeros(2048, F32)
     for h, r in enumerate(rows):
         for b in range(4):
-            blk = table[r * 72 + b * 18:r * 72 + b * 18 + 18]
+            blk = table[r * 72 + b * 18 : r * 72 + b * 18 + 18]
             d = f16(blk, 0)
             qs = blk[2:18].astype(np.int32)
             o = h * 128 + b * 32
-            out[o:o + 16] = KV[qs & 15].astype(F32) * d
-            out[o + 16:o + 32] = KV[qs >> 4].astype(F32) * d
+            out[o : o + 16] = KV[qs & 15].astype(F32) * d
+            out[o + 16 : o + 32] = KV[qs >> 4].astype(F32) * d
     return out
 
 
@@ -150,7 +150,7 @@ def make():
 
     # ---- PLE: realistic-shape small table (cumulative head offsets)
     voc = [int(v) for v in rng.integers(700, 1300, 16)]
-    voc[3] = 1                                      # degenerate head (r = 0)
+    voc[3] = 1  # degenerate head (r = 0)
     off = [int(sum(voc[:h])) for h in range(16)]
     mult = [int(x) for x in rng.integers(0, 1 << 63, 3, dtype=np.uint64) * 2 + 1]
     mult[1] |= 1 << 63
@@ -159,7 +159,7 @@ def make():
     tab_o = j.buf(tab.tobytes())
     prm_o = j.buf(params_buf(mult, off, voc))
     hist = rng.integers(0, 248320, N_HIST).astype(np.uint32)
-    hist[[3, 9, 10, 20, 38]] = EOS                  # resets at p-1 / p-2, EOS as ctx0
+    hist[[3, 9, 10, 20, 38]] = EOS  # resets at p-1 / p-2, EOS as ctx0
     hist[41] = 0xFFFFFFFF & 248319
     hist_o = j.buf(hist)
     for pos0, n in [(0, 4), (1, 4), (5, 4), (8, 4), (36, 4), (40, 4), (2, 1)]:
@@ -170,11 +170,26 @@ def make():
         checks.append((f"ple n={n} pos0={pos0}", dst, ref))
 
     # ---- PLE: 64-bit vocab sizes; off chosen so that row = small known k
-    big = [(1 << 32) + 15, (1 << 63) + 12345, M64, (1 << 40) - 3, 1, 7, (1 << 33) - 1, 3 << 62,
-           (1 << 64) - 59, 1 << 32, 0xDEADBEEFCAFEBABE, 99991, (1 << 62) + 1, 2, 0x8000000000000001,
-           (1 << 48) + 77]
+    big = [
+        (1 << 32) + 15,
+        (1 << 63) + 12345,
+        M64,
+        (1 << 40) - 3,
+        1,
+        7,
+        (1 << 33) - 1,
+        3 << 62,
+        (1 << 64) - 59,
+        1 << 32,
+        0xDEADBEEFCAFEBABE,
+        99991,
+        (1 << 62) + 1,
+        2,
+        0x8000000000000001,
+        (1 << 48) + 77,
+    ]
     for case, p in [("div A", 12), ("div B", 41), ("div C", 1)]:
-        raw = ple_rows(hist, p, mult, [0] * 16, big)            # r = mixed % voc
+        raw = ple_rows(hist, p, mult, [0] * 16, big)  # r = mixed % voc
         ks = [int(k) for k in rng.integers(0, tab_rows, 16)]
         offb = [(k - r) & M64 for k, r in zip(ks, raw)]
         assert ple_rows(hist, p, mult, offb, big) == ks

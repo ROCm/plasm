@@ -1,16 +1,17 @@
 """qsa_common.py - float64 reference helpers shared by the QSA kernel checkers (stdlib only).
 
 Semantics follow llama.cpp v1.1.1 (1579b025), see arch/gfx1201/engines/qwen4/qwen4_ctx.inc section 1."""
+
 import math
 import struct
 from decimal import Decimal, getcontext
 
 getcontext().prec = 60
 
-N_ROT = 64          # rope dims per head (qwen4exp.rope.dimension_count)
+N_ROT = 64  # rope dims per head (qwen4exp.rope.dimension_count)
 FREQ_BASE = 10000000.0
 RMS_EPS = 1e-6
-IDX_SCALE = struct.unpack("<f", struct.pack("<I", 0x3DB504F3))[0]   # f32(1/sqrt(128))
+IDX_SCALE = struct.unpack("<f", struct.pack("<I", 0x3DB504F3))[0]  # f32(1/sqrt(128))
 ATTN_SCALE = 0.0625
 
 

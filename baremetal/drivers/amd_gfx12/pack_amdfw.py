@@ -24,8 +24,8 @@ Binary format (little-endian):
     +52  4B  blob_crc32  (IEEE CRC32 of full blob)
     +56  8B  reserved (0)
 """
+
 import argparse
-import os
 import struct
 import subprocess
 import sys
@@ -37,19 +37,19 @@ AMDFW_VERSION = 1
 
 # (fw_id, short_name, filename_stem, psp_gfx_fw_type)
 NAVI48_BLOBS = [
-    (1,  "psp_sos",    "psp_14_0_3_sos",     0),
-    (2,  "gc_toc",     "gc_12_0_1_toc",      0),
-    (3,  "gc_imu",     "gc_12_0_1_imu",      68),  # GFX_FW_TYPE_IMU_I
-    (4,  "gc_rlc",     "gc_12_0_1_rlc",      8),   # GFX_FW_TYPE_RLC_G
-    (5,  "smu",        "smu_14_0_3",         18),  # GFX_FW_TYPE_SMU
-    (6,  "sdma0",      "sdma_7_0_1",         9),   # GFX_FW_TYPE_SDMA0
-    (7,  "gc_mec",     "gc_12_0_1_mec",      4),   # GFX_FW_TYPE_CP_MEC
-    (8,  "gc_me",      "gc_12_0_1_me",       1),   # GFX_FW_TYPE_CP_ME
-    (9,  "gc_pfp",     "gc_12_0_1_pfp",      2),   # GFX_FW_TYPE_CP_PFP
-    (10, "gc_mes",     "gc_12_0_1_mes",      33),  # GFX_FW_TYPE_CP_MES
-    (11, "gc_mes1",    "gc_12_0_1_mes1",     81),  # GFX_FW_TYPE_CP_MES_KIQ
-    (12, "gc_uni_mes", "gc_12_0_1_uni_mes",  33),  # Unified MES
-    (13, "psp_ta",     "psp_14_0_3_ta",      0),
+    (1, "psp_sos", "psp_14_0_3_sos", 0),
+    (2, "gc_toc", "gc_12_0_1_toc", 0),
+    (3, "gc_imu", "gc_12_0_1_imu", 68),  # GFX_FW_TYPE_IMU_I
+    (4, "gc_rlc", "gc_12_0_1_rlc", 8),  # GFX_FW_TYPE_RLC_G
+    (5, "smu", "smu_14_0_3", 18),  # GFX_FW_TYPE_SMU
+    (6, "sdma0", "sdma_7_0_1", 9),  # GFX_FW_TYPE_SDMA0
+    (7, "gc_mec", "gc_12_0_1_mec", 4),  # GFX_FW_TYPE_CP_MEC
+    (8, "gc_me", "gc_12_0_1_me", 1),  # GFX_FW_TYPE_CP_ME
+    (9, "gc_pfp", "gc_12_0_1_pfp", 2),  # GFX_FW_TYPE_CP_PFP
+    (10, "gc_mes", "gc_12_0_1_mes", 33),  # GFX_FW_TYPE_CP_MES
+    (11, "gc_mes1", "gc_12_0_1_mes1", 81),  # GFX_FW_TYPE_CP_MES_KIQ
+    (12, "gc_uni_mes", "gc_12_0_1_uni_mes", 33),  # Unified MES
+    (13, "psp_ta", "psp_14_0_3_ta", 0),
 ]
 
 
@@ -79,16 +79,16 @@ def pack_amdfw(fw_dir: Path, out_path: Path, optional_missing: bool = False) -> 
         if len(raw) < 32:
             raise ValueError(f"{stem}: too small ({len(raw)} bytes)")
         (
-            size_bytes,
-            hdr_sz,
-            hmaj,
-            hmin,
-            ipmaj,
-            ipmin,
+            _size_bytes,
+            _hdr_sz,
+            _hmaj,
+            _hmin,
+            _ipmaj,
+            _ipmin,
             ucode_ver,
             ucode_sz,
             ucode_off,
-            hdr_crc,
+            _hdr_crc,
         ) = struct.unpack_from("<IIHHHHIIII", raw, 0)
         blobs.append(
             {
@@ -158,10 +158,7 @@ def pack_amdfw(fw_dir: Path, out_path: Path, optional_missing: bool = False) -> 
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_bytes(out)
-    print(
-        f"Packed {num_entries} Navi 48 firmware blobs -> {out_path} "
-        f"({total_size} bytes, CRC32=0x{payload_crc:08x})"
-    )
+    print(f"Packed {num_entries} Navi 48 firmware blobs -> {out_path} ({total_size} bytes, CRC32=0x{payload_crc:08x})")
     for b in blobs:
         print(
             f"  [{b['fw_id']:2d}] {b['name']:12s} type={b['psp_type']:2d} "

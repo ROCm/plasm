@@ -357,8 +357,12 @@ def compile_helper():
     lib.int8_w32_to_bf16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
     lib.f16_to_bf16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64]
     lib.build_lm_head_shadows_int8_k6.argtypes = [
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
     ]
     return lib
 
@@ -369,7 +373,7 @@ class ShardReader:
         self.index = {}
         for i in (1, 2, 3):
             p = os.path.join(model_dir, f"model-0000{i}-of-00003.safetensors")
-            f = open(p, "rb")
+            f = open(p, "rb")  # noqa: SIM115 - kept open with its mmap for the reader's lifetime
             hlen = struct.unpack("<Q", f.read(8))[0]
             hdr = json.loads(f.read(hlen))
             data_off = 8 + hlen
@@ -406,7 +410,7 @@ class ShardReader:
 
 class BinWriter:
     def __init__(self, out_path):
-        self.f = open(out_path, "wb")
+        self.f = open(out_path, "wb")  # noqa: SIM115 - the writer owns the file across its methods
         self.f.write(b"\x00" * HEADER_SIZE)
         self.pos = HEADER_SIZE
 
@@ -536,18 +540,22 @@ def main():
     out_hc_norm = [v + 1.0 for v in sr.get_f32_list("model.language_model.hyper_connection_mixer.hc_norm.weight")]
     off_out_hc_norm = bw.write_blob(struct.pack(f"<{len(out_hc_norm)}f", *out_hc_norm))
 
-    off_out_hc_down = bw.write_blob(pack_int8_w32_to_q8_0(lib, sr, "model.language_model.hyper_connection_mixer.input_mix_weight_down"))
-    off_out_hc_up   = bw.write_blob(pack_int8_w32_to_q8_0(lib, sr, "model.language_model.hyper_connection_mixer.input_mix_weight_up"))
+    off_out_hc_down = bw.write_blob(
+        pack_int8_w32_to_q8_0(lib, sr, "model.language_model.hyper_connection_mixer.input_mix_weight_down")
+    )
+    off_out_hc_up = bw.write_blob(
+        pack_int8_w32_to_q8_0(lib, sr, "model.language_model.hyper_connection_mixer.input_mix_weight_up")
+    )
 
     # Layer 1 PLE
-    off_ple_key  = bw.write_blob(pack_bf16(lib, sr.get_bytes("model.language_model.layers.1.ple.key_proj.weight")))
-    off_ple_val  = bw.write_blob(pack_bf16(lib, sr.get_bytes("model.language_model.layers.1.ple.value_proj.weight")))
+    off_ple_key = bw.write_blob(pack_bf16(lib, sr.get_bytes("model.language_model.layers.1.ple.key_proj.weight")))
+    off_ple_val = bw.write_blob(pack_bf16(lib, sr.get_bytes("model.language_model.layers.1.ple.value_proj.weight")))
     ple_nk = [v + 1.0 for v in sr.get_f32_list("model.language_model.layers.1.ple.norm_key.weight")]
     ple_nq = [v + 1.0 for v in sr.get_f32_list("model.language_model.layers.1.ple.norm_query.weight")]
     ple_nc = [v + 1.0 for v in sr.get_f32_list("model.language_model.layers.1.ple.norm_conv.weight")]
-    off_ple_nk   = bw.write_blob(struct.pack(f"<{len(ple_nk)}f", *ple_nk))
-    off_ple_nq   = bw.write_blob(struct.pack(f"<{len(ple_nq)}f", *ple_nq))
-    off_ple_nc   = bw.write_blob(struct.pack(f"<{len(ple_nc)}f", *ple_nc))
+    off_ple_nk = bw.write_blob(struct.pack(f"<{len(ple_nk)}f", *ple_nk))
+    off_ple_nq = bw.write_blob(struct.pack(f"<{len(ple_nq)}f", *ple_nq))
+    off_ple_nc = bw.write_blob(struct.pack(f"<{len(ple_nc)}f", *ple_nc))
     off_ple_conv = bw.write_blob(sr.get_bytes("model.language_model.layers.1.ple.conv1d.weight"))
 
     # LM Head: dequantize EXL3-INT8 K=6 -> 2-bit head_screen (135.1 MB) + Q4_0 output.weight (286.1 MB)
@@ -558,14 +566,16 @@ def main():
     lm_suh_mv, _, _ = sr.get_view("lm_head.suh")
     lm_svh_mv, _, _ = sr.get_view("lm_head.svh")
     off_lm_trellis = 0
-    off_lm_suh     = bw.write_blob(lm_suh_mv)
-    off_lm_svh     = bw.write_blob(lm_svh_mv)
+    off_lm_suh = bw.write_blob(lm_suh_mv)
+    off_lm_svh = bw.write_blob(lm_svh_mv)
 
-    print("[pack_exl3_int8] Building 2-bit head_screen (135.1 MB) + Q4_0 output.weight (286.1 MB) from EXL3-INT8 K=6 lm_head...")
+    print(
+        "[pack_exl3_int8] Building 2-bit head_screen (135.1 MB) + Q4_0 output.weight (286.1 MB) from EXL3-INT8 K=6 lm_head..."
+    )
     w2bit_sz = (N_VOCAB // 128) * 69632
-    q4_0_sz  = N_VOCAB * 1152
+    q4_0_sz = N_VOCAB * 1152
     out_w2bit = (ctypes.c_ubyte * w2bit_sz)()
-    out_q4_0  = (ctypes.c_ubyte * q4_0_sz)()
+    out_q4_0 = (ctypes.c_ubyte * q4_0_sz)()
     stats = (ctypes.c_float * 3)()
     tr_bytes = bytes(lm_trellis_mv)
     su_bytes = bytes(lm_suh_mv)
@@ -581,7 +591,7 @@ def main():
     del tr_bytes, su_bytes, sv_bytes
     print(f"[pack_exl3_int8] LM head chunk-0 stats: mean={stats[0]:.6f}, rms={stats[1]:.6f}, max_abs={stats[2]:.6f}")
     off_lm_w2bit = bw.write_blob(memoryview(out_w2bit))
-    off_lm_q4_0  = bw.write_blob(memoryview(out_q4_0))
+    off_lm_q4_0 = bw.write_blob(memoryview(out_q4_0))
     del out_w2bit, out_q4_0
     print(f"[pack_exl3_int8] LM head shadows built in {time.time() - t_lm:.2f}s")
 
@@ -607,14 +617,14 @@ def main():
         hc_ad_q8 = pack_int8_w32_to_q8_0(lib, sr, f"{pfx}.attn_hyper_connection.input_mix_weight_down")
         hc_ai_q8 = pack_q8_0(lib, sr.get_bytes(f"{pfx}.attn_hyper_connection.block_inject_weight.weight"))
         off_hc_adi = bw.write_blob(hc_ad_q8 + hc_ai_q8)
-        off_hc_au  = bw.write_blob(pack_int8_w32_to_q8_0(lib, sr, f"{pfx}.attn_hyper_connection.input_mix_weight_up"))
+        off_hc_au = bw.write_blob(pack_int8_w32_to_q8_0(lib, sr, f"{pfx}.attn_hyper_connection.input_mix_weight_up"))
 
         hc_fn = [v + 1.0 for v in sr.get_f32_list(f"{pfx}.mlp_hyper_connection.hc_norm.weight")]
         off_hc_fn = bw.write_blob(struct.pack(f"<{len(hc_fn)}f", *hc_fn))
         hc_fd_q8 = pack_int8_w32_to_q8_0(lib, sr, f"{pfx}.mlp_hyper_connection.input_mix_weight_down")
         hc_fi_q8 = pack_q8_0(lib, sr.get_bytes(f"{pfx}.mlp_hyper_connection.block_inject_weight.weight"))
         off_hc_fdi = bw.write_blob(hc_fd_q8 + hc_fi_q8)
-        off_hc_fu  = bw.write_blob(pack_int8_w32_to_q8_0(lib, sr, f"{pfx}.mlp_hyper_connection.input_mix_weight_up"))
+        off_hc_fu = bw.write_blob(pack_int8_w32_to_q8_0(lib, sr, f"{pfx}.mlp_hyper_connection.input_mix_weight_up"))
 
         # Token Mixer
         if not is_full:
@@ -705,8 +715,8 @@ def main():
             off_aux2 = off_aux3 = off_aux4 = 0
 
         # MoE Router (BF16) & Shared Expert Gate (F32)
-        off_rtr   = bw.write_blob(pack_bf16(lib, sr.get_bytes(f"{pfx}.mlp.gate.weight")))
-        sh_g_inp  = sr.get_f32_list(f"{pfx}.mlp.shared_expert_gate.weight")
+        off_rtr = bw.write_blob(pack_bf16(lib, sr.get_bytes(f"{pfx}.mlp.gate.weight")))
+        sh_g_inp = sr.get_f32_list(f"{pfx}.mlp.shared_expert_gate.weight")
         off_shinp = bw.write_blob(struct.pack(f"<{len(sh_g_inp)}f", *sh_g_inp))
 
         # Shared Expert (EXL3-INT8 K=4)
@@ -728,41 +738,79 @@ def main():
         stride_trellis = len(e0_mv)
         assert moe_bits == 4 and stride_trellis == 524288, f"L{il}: moe_bits={moe_bits}, stride={stride_trellis}"
 
-        off_eg_tr = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.gate_proj.trellis")[0] for e in range(N_EXPERTS))
-        off_eg_su = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.gate_proj.suh")[0]     for e in range(N_EXPERTS))
-        off_eg_sv = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.gate_proj.svh")[0]     for e in range(N_EXPERTS))
+        off_eg_tr = bw.write_chunks(
+            sr.get_view(f"{pfx}.mlp.experts.{e}.gate_proj.trellis")[0] for e in range(N_EXPERTS)
+        )
+        off_eg_su = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.gate_proj.suh")[0] for e in range(N_EXPERTS))
+        off_eg_sv = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.gate_proj.svh")[0] for e in range(N_EXPERTS))
 
-        off_eu_tr = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.up_proj.trellis")[0]   for e in range(N_EXPERTS))
-        off_eu_su = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.up_proj.suh")[0]       for e in range(N_EXPERTS))
-        off_eu_sv = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.up_proj.svh")[0]       for e in range(N_EXPERTS))
+        off_eu_tr = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.up_proj.trellis")[0] for e in range(N_EXPERTS))
+        off_eu_su = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.up_proj.suh")[0] for e in range(N_EXPERTS))
+        off_eu_sv = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.up_proj.svh")[0] for e in range(N_EXPERTS))
 
-        off_ed_tr = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.down_proj.trellis")[0] for e in range(N_EXPERTS))
-        off_ed_su = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.down_proj.suh")[0]     for e in range(N_EXPERTS))
-        off_ed_sv = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.down_proj.svh")[0]     for e in range(N_EXPERTS))
+        off_ed_tr = bw.write_chunks(
+            sr.get_view(f"{pfx}.mlp.experts.{e}.down_proj.trellis")[0] for e in range(N_EXPERTS)
+        )
+        off_ed_su = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.down_proj.suh")[0] for e in range(N_EXPERTS))
+        off_ed_sv = bw.write_chunks(sr.get_view(f"{pfx}.mlp.experts.{e}.down_proj.svh")[0] for e in range(N_EXPERTS))
 
         rec = struct.pack(
             "<43Q4I24s",
-            off_hc_an, off_hc_adi, off_hc_au,
-            off_hc_fn, off_hc_fdi, off_hc_fu,
-            off_mq_tr, off_mq_su, off_mq_sv,
-            off_mk_tr, off_mk_su, off_mk_sv,
-            off_mv_tr, off_mv_su, off_mv_sv,
-            off_mo_tr, off_mo_su, off_mo_sv,
-            off_aux0, off_aux1, off_aux2, off_aux3, off_aux4,
-            off_rtr, off_shinp,
-            off_shg_tr, off_shg_su, off_shg_sv,
-            off_shu_tr, off_shu_su, off_shu_sv,
-            off_shd_tr, off_shd_su, off_shd_sv,
-            off_eg_tr, off_eg_su, off_eg_sv,
-            off_eu_tr, off_eu_su, off_eu_sv,
-            off_ed_tr, off_ed_su, off_ed_sv,
-            is_full, state_idx, moe_bits, stride_trellis,
+            off_hc_an,
+            off_hc_adi,
+            off_hc_au,
+            off_hc_fn,
+            off_hc_fdi,
+            off_hc_fu,
+            off_mq_tr,
+            off_mq_su,
+            off_mq_sv,
+            off_mk_tr,
+            off_mk_su,
+            off_mk_sv,
+            off_mv_tr,
+            off_mv_su,
+            off_mv_sv,
+            off_mo_tr,
+            off_mo_su,
+            off_mo_sv,
+            off_aux0,
+            off_aux1,
+            off_aux2,
+            off_aux3,
+            off_aux4,
+            off_rtr,
+            off_shinp,
+            off_shg_tr,
+            off_shg_su,
+            off_shg_sv,
+            off_shu_tr,
+            off_shu_su,
+            off_shu_sv,
+            off_shd_tr,
+            off_shd_su,
+            off_shd_sv,
+            off_eg_tr,
+            off_eg_su,
+            off_eg_sv,
+            off_eu_tr,
+            off_eu_su,
+            off_eu_sv,
+            off_ed_tr,
+            off_ed_su,
+            off_ed_sv,
+            is_full,
+            state_idx,
+            moe_bits,
+            stride_trellis,
             b"\x00" * 24,
         )
         assert len(rec) == LAYER_STRUCT_SIZE
         layer_records.extend(rec)
         if il in (0, 3, 19, 20, 39):
-            print(f"  Layer {il:2d} ({'QSA' if is_full else 'GDN'}, K={moe_bits}): pos={bw.pos/1e9:.3f} GB ({time.time()-t_l:.2f}s)")
+            print(
+                f"  Layer {il:2d} ({'QSA' if is_full else 'GDN'}, K={moe_bits}): pos={bw.pos / 1e9:.3f} GB ({time.time() - t_l:.2f}s)"
+            )
 
     bw.align64()
     vram_bytes = bw.pos
@@ -788,7 +836,7 @@ def main():
         hdr,
         0,
         0x334C5845,  # "EXL3"
-        1,           # version
+        1,  # version
         vram_bytes,
         file_bytes,
         off_embed_tokens,

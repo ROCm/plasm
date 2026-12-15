@@ -14,6 +14,7 @@ Pass rules:
         <= 0.1 % of the bytes differ, and those by one e4m3 step.
   red:  vs float64 sum_s w y: max |d| <= 1e-6 * max sum_s |w y|.
 """
+
 import sys
 from pathlib import Path
 
@@ -22,8 +23,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE.parent / "moe"))
-from ktest import Job, Kernarg  # noqa: E402
-from fp8_test import F8, quant, acts  # noqa: E402
+from fp8_test import F8, acts, quant
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "pf"
 JOBS = HERE / "jobs"
@@ -49,7 +50,7 @@ def ref_sort(ids):
 
 def sort_launch(j, k, ids, T):
     P = 8 * T
-    o = dict(cnt=j.buf(1024), off=j.buf(1028 + 60), pick=j.buf(4 * P), tiles=j.buf(8 * (P // TILE + 256) + 8))
+    o = {"cnt": j.buf(1024), "off": j.buf(1028 + 60), "pick": j.buf(4 * P), "tiles": j.buf(8 * (P // TILE + 256) + 8)}
     ka = Kernarg().ptr(ids).ptr(o["cnt"]).ptr(o["off"]).ptr(o["pick"]).ptr(o["tiles"]).u32(T)
     j.launch(k, ka, grid_x=1024, block_x=1024, lds=2560)
     return o
@@ -73,7 +74,7 @@ def build(name, mode):
             xq, xs = j.buf(T * 2048), j.buf(T * 64)
             ka = Kernarg().ptr(xq).ptr(xs).ptr(j.buf(x)).u32(ldf * 4)
             j.launch(kx, ka, grid_x=T * 512, block_x=512)
-            meta.append(("xq", T, x[:, :2048], dict(xq=xq, xs=xs)))
+            meta.append(("xq", T, x[:, :2048], {"xq": xq, "xs": xs}))
         for T in RED:
             y = rng.standard_normal((8 * T, 2048)).astype(np.float32)
             w = rng.uniform(0, 0.3, (T, 8)).astype(np.float32)
@@ -81,13 +82,14 @@ def build(name, mode):
             out = j.buf(T * ldf * 4)
             ka = Kernarg().ptr(out).ptr(j.buf(y)).ptr(j.buf(w)).u32(ldf * 4)
             j.launch(kr, ka, grid_x=T * 512, block_x=512)
-            meta.append(("red", T, (y, w, ldf), dict(out=out)))
+            meta.append(("red", T, (y, w, ldf), {"out": out}))
         np.save(JOBS / name / "meta.npy", np.array(meta, dtype=object), allow_pickle=True)
     else:
         # ktime.py rows: per T in TIME_T: sort, xq, red
         for T in TIME_T:
-            ks2, kx2, kr2 = (j.blob((KB / f).read_bytes()) for f in
-                             ("k_pf_moe_sort.bin", "k_pf_moe_xq.bin", "k_pf_moe_red.bin"))
+            ks2, kx2, kr2 = (
+                j.blob((KB / f).read_bytes()) for f in ("k_pf_moe_sort.bin", "k_pf_moe_xq.bin", "k_pf_moe_red.bin")
+            )
             ids = j.buf(gen_ids(rng, T, 256))
             x = j.buf(acts(T, 2048, rng))
             y = j.buf(8 * T * 2048 * 4)
@@ -115,13 +117,19 @@ def check(name):
             nt = int(Job.view(out, o["tiles"], np.uint32, 1)[0])
             gt = Job.view(out, o["tiles"] + 8, np.uint32, 2 * max(nt, 1)).reshape(-1, 2)[:nt]
             flat = ids.reshape(-1)
-            sets = all(np.array_equal(np.sort(gp[off[e]:off[e + 1]]), np.nonzero(flat == e)[0])
-                       for e in range(256))
-            good = (np.array_equal(gc, cnt) and np.array_equal(go, off) and nt == len(tiles)
-                    and np.array_equal(gt, np.array(tiles, np.uint32).reshape(-1, 2)) and sets)
-            print(f"sort T={T:5d}: cnt {np.array_equal(gc, cnt)} off {np.array_equal(go, off)} "
-                  f"ntile {nt}/{len(tiles)} tiles {nt == len(tiles) and np.array_equal(gt, np.array(tiles, np.uint32).reshape(-1, 2))} "
-                  f"pick sets {sets} {'ok' if good else 'FAIL'}")
+            sets = all(np.array_equal(np.sort(gp[off[e] : off[e + 1]]), np.nonzero(flat == e)[0]) for e in range(256))
+            good = (
+                np.array_equal(gc, cnt)
+                and np.array_equal(go, off)
+                and nt == len(tiles)
+                and np.array_equal(gt, np.array(tiles, np.uint32).reshape(-1, 2))
+                and sets
+            )
+            print(
+                f"sort T={T:5d}: cnt {np.array_equal(gc, cnt)} off {np.array_equal(go, off)} "
+                f"ntile {nt}/{len(tiles)} tiles {nt == len(tiles) and np.array_equal(gt, np.array(tiles, np.uint32).reshape(-1, 2))} "
+                f"pick sets {sets} {'ok' if good else 'FAIL'}"
+            )
         elif kind == "xq":
             x = data
             qr, sr = quant(x)
@@ -135,8 +143,10 @@ def check(name):
             sok = np.array_equal(gs.view(np.uint32), sr.view(np.uint32))
             good = sok and nb <= 1e-3 * T * 2048 and step <= 1
             ok &= good
-            print(f"xq   T={T:5d}: scales identical {sok}, bytes differ {nb} (max code step {step}), "
-                  f"max |deq diff| {np.abs(gqf - qr).max():.3e} {'ok' if good else 'FAIL'}")
+            print(
+                f"xq   T={T:5d}: scales identical {sok}, bytes differ {nb} (max code step {step}), "
+                f"max |deq diff| {np.abs(gqf - qr).max():.3e} {'ok' if good else 'FAIL'}"
+            )
             continue
         else:
             y, w, ldf = data

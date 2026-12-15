@@ -15,6 +15,7 @@ rel 1e-5. Head: partial (val, idx) per 128-row chunk: idx exact against the nump
 argmax of the GPU logits (first index), val bit-exact to the GPU logit; logits
 as single. Every output buffer has a 0xFF guard and 0xFF y_stride gaps.
 """
+
 import sys
 from pathlib import Path
 
@@ -22,7 +23,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 BUILD = HERE.parents[2] / "engines" / "qwen4" / "build"
 BINS = {"b4": "k_gemv_bf16x.bin", "ks": "k_gemv_bf16x_ks.bin"}
@@ -82,16 +83,16 @@ def build(name):
         nmat = 2 if mode in (1, 2) else 1
         Ws = [gen_w(rng, M, K) for _ in range(nmat)]
         if cname == "b4_head_ties":
-            Ws[0][200] = Ws[0][100]          # same logit: lower row wins
+            Ws[0][200] = Ws[0][100]  # same logit: lower row wins
             Ws[0][1300] = Ws[0][1290]
         X = (rng.standard_normal((nt, K)) * 2.0).astype(np.float32)
-        if split:      # eh_proj: x1 = e (shared, stride 0, K1 elements), x2 = h_c (stride 8192 B)
+        if split:  # eh_proj: x1 = e (shared, stride 0, K1 elements), x2 = h_c (stride 8192 B)
             K1 = K // 2
             e = X[0, :K1].copy()
             X[:, :K1] = e
             x1 = j.buf(e)
             h = np.full((nt, 2048), np.nan, np.float32)
-            h[:, :K - K1] = X[:, K1:]
+            h[:, : K - K1] = X[:, K1:]
             x2 = j.buf(h)
             xs1, xs2 = 0, 8192
         else:
@@ -114,7 +115,7 @@ def build(name):
             y2 = hv
         else:
             nch = 0
-        ka = (Kernarg().ptr(y1).ptr(wofs[0]).ptr(x1).u32(M).u32(K).u32(ys).u32(xs1).u32(mode).u32(gpw))
+        ka = Kernarg().ptr(y1).ptr(wofs[0]).ptr(x1).u32(M).u32(K).u32(ys).u32(xs1).u32(mode).u32(gpw)
         ka.ptr(wofs[1]) if nmat == 2 else ka.u64(0)
         ka.ptr(y2) if y2 else ka.u64(0)
         ka.ptr(x2) if x2 else ka.u64(0)
@@ -122,8 +123,24 @@ def build(name):
         ka.ptr(hi) if hi else ka.u64(0)
         ka.u32(nch).u32(int(np.log2(K)))
         j.launch(kern[v], ka, grid_x=nwg * 256, block_x=256, lds=nt * 8192)
-        meta.append(dict(name=cname, v=v, mode=mode, M=M, K=K, ys=ys, nt=nt, Ws=Ws, X=X,
-                         y1=y1, y2=y2, hi=hi, nch=nch, ny=ny))
+        meta.append(
+            {
+                "name": cname,
+                "v": v,
+                "mode": mode,
+                "M": M,
+                "K": K,
+                "ys": ys,
+                "nt": nt,
+                "Ws": Ws,
+                "X": X,
+                "y1": y1,
+                "y2": y2,
+                "hi": hi,
+                "nch": nch,
+                "ny": ny,
+            }
+        )
     out = HERE / "jobs" / name
     j.write(out / "job.bin")
     np.save(out / "meta.npy", np.array(meta, dtype=object), allow_pickle=True)
@@ -136,9 +153,9 @@ def read_y(out, off, M, ys, nt):
 
 def guard_ok(out, off, M, ys, nt):
     b = np.frombuffer(out, np.uint8, count=ys * (nt - 1) + M * 4 + GUARD, offset=off)
-    ok = (b[ys * (nt - 1) + M * 4:] == 0xFF).all()
+    ok = (b[ys * (nt - 1) + M * 4 :] == 0xFF).all()
     for t in range(nt - 1):
-        ok &= (b[t * ys + M * 4:(t + 1) * ys] == 0xFF).all()
+        ok &= (b[t * ys + M * 4 : (t + 1) * ys] == 0xFF).all()
     return bool(ok)
 
 
@@ -148,14 +165,14 @@ def check(name):
     meta = np.load(d / "meta.npy", allow_pickle=True)
     nfail = 0
     for m in meta:
-        M, K, nt, ys = m["M"], m["K"], m["nt"], m["ys"]
+        M, _K, nt, ys = m["M"], m["K"], m["nt"], m["ys"]
         xb = bf16_rne(m["X"]).astype(np.float64)
-        refs = [xb @ w.astype(np.float64).T for w in m["Ws"]]           # [nt][M]
+        refs = [xb @ w.astype(np.float64).T for w in m["Ws"]]  # [nt][M]
         mags = [np.abs(xb) @ np.abs(w.astype(np.float64)).T for w in m["Ws"]]
         msg = []
         ok = True
 
-        def cmpf(got, ref, mag, what):
+        def cmpf(got, ref, mag, what, msg=msg):
             nonlocal ok
             err = np.abs(got.astype(np.float64) - ref)
             tol = 2e-6 * mag + 1e-7
@@ -179,7 +196,9 @@ def check(name):
             err = np.abs(got - ref)
             tol = 1e-5 * np.abs(ref) + 2e-6 * (mags[0] * np.abs(u) + mags[1] * np.abs(g)) + 1e-7
             bad = int((~(err <= tol)).sum())
-            msg.append(f"swiglu: max_abs {err.max():.2e} max_rel {float((err / np.maximum(np.abs(ref), 1e-6)).max()):.2e} bad {bad}")
+            msg.append(
+                f"swiglu: max_abs {err.max():.2e} max_rel {float((err / np.maximum(np.abs(ref), 1e-6)).max()):.2e} bad {bad}"
+            )
             ok &= bad == 0 and guard_ok(out, m["y1"], M, ys, nt)
         if m["mode"] == 3:
             nch = m["nch"]
@@ -189,7 +208,7 @@ def check(name):
             nbad = 0
             for t in range(4):
                 for c in range(-(-M // 128)):
-                    seg = logit[t, c * 128:min(M, c * 128 + 128)]
+                    seg = logit[t, c * 128 : min(M, c * 128 + 128)]
                     a = int(np.argmax(seg)) + c * 128
                     nbad += int(pi[t, c] != a) + int(pv[t, c] != logit[t, a])
             msg.append(f"argmax partials: {nbad} mismatches")

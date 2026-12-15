@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """ktest_gdn_lazy_v2.py - 10-step bit-exactness (0 ULP) and 30-layer cold-HBM benchmark harness
 for k_gdn_conv_delta_b8_lazy_v2.asm vs k_gdn_conv_delta_b8_lazy.asm on MI355X (gfx950)."""
+
 import pickle
 import struct
 import subprocess
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -15,7 +17,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[5]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 F32 = np.float32
 ACT_H1_OFF = 0x2A000000
@@ -110,8 +112,8 @@ def build_corr10(out_dir: Path, v1_bin: Path, v2_bin: Path):
     ctr_v1 = j.buf(np.zeros(1280, np.uint8))
     ctr_v2 = j.buf(np.zeros(1280, np.uint8))
 
-    cap_v1 = [dict(out_bf16=j.buf(8 * 8192), S=j.buf(0x200000), conv=j.buf(0x18000)) for _ in range(N_STEPS)]
-    cap_v2 = [dict(out_bf16=j.buf(8 * 8192), S=j.buf(0x200000), conv=j.buf(0x18000)) for _ in range(N_STEPS)]
+    cap_v1 = [{"out_bf16": j.buf(8 * 8192), "S": j.buf(0x200000), "conv": j.buf(0x18000)} for _ in range(N_STEPS)]
+    cap_v2 = [{"out_bf16": j.buf(8 * 8192), "S": j.buf(0x200000), "conv": j.buf(0x18000)} for _ in range(N_STEPS)]
 
     acts_scr = j.scratch(ACT_H1_OFF + 0x100000)
     sc_out_bf16 = acts_scr + 0x00000
@@ -133,9 +135,23 @@ def build_corr10(out_dir: Path, v1_bin: Path, v2_bin: Path):
 
             d_in = D_buf[s & 1]
             d_out = D_buf[(s + 1) & 1]
-            ka = (Kernarg().ptr(sc_out_bf16).ptr(sc_qkv_conv).ptr(sc_qkvz + 32768).ptr(sc_ba)
-                  .ptr(S_base).ptr(img_dt).ptr(img_sa).ptr(img_sn)
-                  .ptr(d_in).ptr(d_out).ptr(img_nc[s]).ptr(img_cw).ptr(ctr).u64(0))
+            ka = (
+                Kernarg()
+                .ptr(sc_out_bf16)
+                .ptr(sc_qkv_conv)
+                .ptr(sc_qkvz + 32768)
+                .ptr(sc_ba)
+                .ptr(S_base)
+                .ptr(img_dt)
+                .ptr(img_sa)
+                .ptr(img_sn)
+                .ptr(d_in)
+                .ptr(d_out)
+                .ptr(img_nc[s])
+                .ptr(img_cw)
+                .ptr(ctr)
+                .u64(0)
+            )
             j.launch(kb, ka, grid_x=GRID, block_x=BLK, lds=LAZY_LDS, queued=True)
 
             enqueue_copy(cap[s]["out_bf16"], sc_out_bf16, 4 * 8192)
@@ -148,7 +164,9 @@ def build_corr10(out_dir: Path, v1_bin: Path, v2_bin: Path):
 
     j.write(out_dir / "job_corr10.bin")
     (out_dir / "corr10_meta.pkl").write_bytes(pickle.dumps((N_COMMIT_SEQ, cap_v1, cap_v2)))
-    print(f"Built 10-step corr job: image={len(j.img)>>20} MiB, scratch={j.scratch_used>>20} MiB, launches={len(j.launches)}")
+    print(
+        f"Built 10-step corr job: image={len(j.img) >> 20} MiB, scratch={j.scratch_used >> 20} MiB, launches={len(j.launches)}"
+    )
 
 
 def check_corr10(out_dir: Path):
@@ -187,7 +205,7 @@ def build_bench_v2(out_dir: Path, v1_bin: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     variants = [
         ("v2_default", []),
-        ("v2_SC1",     ["-DEP_SC0=0"]),
+        ("v2_SC1", ["-DEP_SC0=0"]),
     ]
     v_bins = {}
     for nm, defs in variants:
@@ -226,9 +244,23 @@ def build_bench_v2(out_dir: Path, v1_bin: Path):
             d_idx = r % d_mod
             d_in = (lazy_d0 if ((r // d_mod) & 1) == 0 else lazy_d1) + d_idx * D_BUF_STRIDE
             d_out = (lazy_d1 if ((r // d_mod) & 1) == 0 else lazy_d0) + d_idx * D_BUF_STRIDE
-            ka = (Kernarg().ptr(out_bf16).ptr(qkv_conv).ptr(qkvz + 32768).ptr(ba)
-                  .ptr(lazy_s + s_idx * 0x200000).ptr(dt_bias).ptr(ssm_a).ptr(ssm_norm)
-                  .ptr(d_in).ptr(d_out).ptr(nc_bufs[nc]).ptr(lazy_cw + d_idx * 8192 * 16).ptr(ctr).u64(0))
+            ka = (
+                Kernarg()
+                .ptr(out_bf16)
+                .ptr(qkv_conv)
+                .ptr(qkvz + 32768)
+                .ptr(ba)
+                .ptr(lazy_s + s_idx * 0x200000)
+                .ptr(dt_bias)
+                .ptr(ssm_a)
+                .ptr(ssm_norm)
+                .ptr(d_in)
+                .ptr(d_out)
+                .ptr(nc_bufs[nc])
+                .ptr(lazy_cw + d_idx * 8192 * 16)
+                .ptr(ctr)
+                .u64(0)
+            )
             j.launch(kb, ka, grid_x=GRID, block_x=BLK, lds=LAZY_LDS, queued=True)
         entries.append((label, REPS, SKIP))
 
@@ -246,7 +278,7 @@ def build_bench_v2(out_dir: Path, v1_bin: Path):
 
     j.write(out_dir / "job_bench_v2.bin")
     (out_dir / "bench_v2_meta.pkl").write_bytes(pickle.dumps(entries))
-    print(f"Built v2 bench job: {len(j.launches)} launches, scratch={j.scratch_used>>20} MiB")
+    print(f"Built v2 bench job: {len(j.launches)} launches, scratch={j.scratch_used >> 20} MiB")
 
 
 def parse_bench_v2(out_dir: Path):
@@ -270,7 +302,7 @@ def parse_bench_v2(out_dir: Path):
         rows.append((label, med, float(d.min()), float(d.mean())))
     for label, med, mn, avg in rows:
         d30 = (med - v1_nc4) * 30.0 if v1_nc4 else 0.0
-        print(f"{label:28s} {med:8.2f} {mn:8.2f} {avg:8.2f} {med*30:8.1f} {d30:+9.1f}us")
+        print(f"{label:28s} {med:8.2f} {mn:8.2f} {avg:8.2f} {med * 30:8.1f} {d30:+9.1f}us")
 
 
 if __name__ == "__main__":

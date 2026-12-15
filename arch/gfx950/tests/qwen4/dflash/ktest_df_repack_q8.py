@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Bit-exact correctness + full 33-matrix DFlash2 boot timing for k_df_repack_q8_mfma.asm."""
+
 import re
 import struct
 import subprocess
 import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -16,7 +18,7 @@ NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "
 TOOL = Q4.parents[3] / "toolchain"
 DOT_CHK = Q4.parents[1] / "tests" / "qwen4" / "gemv" / "dot_haz_check.py"
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 
 def ref_repack_q8_mfma(raw_q8: bytes, M: int, K: int, flags: int = 0) -> bytes:
@@ -33,8 +35,8 @@ def ref_repack_q8_mfma(raw_q8: bytes, M: int, K: int, flags: int = 0) -> bytes:
     n_kc = K // 128
     # Shape: (n_rt, 16, n_kc, 4, 34)
     t = a.reshape(n_rt, 16, n_kc, 4, 34)
-    d = t[..., :2]        # (n_rt, 16, n_kc, 4, 2)
-    q = t[..., 2:]        # (n_rt, 16, n_kc, 4, 32)
+    d = t[..., :2]  # (n_rt, 16, n_kc, 4, 2)
+    q = t[..., 2:]  # (n_rt, 16, n_kc, 4, 32)
     # q -> (n_rt, n_kc, 2 pairs, 2 blks, 4 g, 16 r, 8 bytes) -> transpose to (n_rt, n_kc, 2 pairs, 4 g, 16 r, 2 blks, 8 bytes)
     q_s = q.reshape(n_rt, 16, n_kc, 2, 2, 4, 8).transpose(0, 2, 3, 5, 1, 4, 6).reshape(n_rt, n_kc, 2048)
     # d -> (n_rt, n_kc, 16 r, 4 blks, 2 bytes) -> (n_rt, n_kc, 128)
@@ -47,17 +49,31 @@ def build_and_verify(bdir: Path):
     bdir.mkdir(parents=True, exist_ok=True)
     out = bdir / "k_df_repack_q8_mfma.bin"
     subprocess.run(
-        ["nasm", "-Wall", "-Werror", "-I", str(KDIR), *NASM_INC, "-f", "bin",
-         str(KDIR / "k_df_repack_q8_mfma.asm"), "-o", str(out)],
+        [
+            "nasm",
+            "-Wall",
+            "-Werror",
+            "-I",
+            str(KDIR),
+            *NASM_INC,
+            "-f",
+            "bin",
+            str(KDIR / "k_df_repack_q8_mfma.asm"),
+            "-o",
+            str(out),
+        ],
         check=True,
     )
     subprocess.run(
         [sys.executable, str(TOOL / "verify" / "rdna.py"), "--arch", "gfx950", str(out)],
-        check=True, stdout=subprocess.DEVNULL,
+        check=True,
+        stdout=subprocess.DEVNULL,
     )
     r_dot = subprocess.run(
         [sys.executable, str(DOT_CHK), str(out)],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     m = re.search(r"(\d+\s+dot hazards)", r_dot.stdout)
     print(f"  [k_df_repack_q8_mfma] {out.stat().st_size} B  rdna=PASS  {m.group(1) if m else r_dot.stdout.strip()}")
@@ -72,7 +88,7 @@ def build_jobs(jdir: Path):
     # 1. Bit-exact correctness job: 3 shapes (flags=0 K=2048, flags=0 K=6144, flags=1 M=512 K=2048)
     cases = [
         ("qkv_f0", 256, 2048, 0),
-        ("dn_f0",  128, 6144, 0),
+        ("dn_f0", 128, 6144, 0),
         ("dyn_f1", 512, 2048, 1),
     ]
     job = Job()
@@ -95,17 +111,17 @@ def build_jobs(jdir: Path):
     # 2. Full 33-matrix DFlash2 boot repack timing job (all 290.2 MB!)
     mats = [
         (2048, 10240, 0),  # fc
-        (256, 2048, 0),    # sel_hproj
-        (2560, 2048, 0),   # abs_kv
+        (256, 2048, 0),  # sel_hproj
+        (2560, 2048, 0),  # abs_kv
     ]
     for _ in range(5):
         mats += [
-            (512, 2048, 1),    # attn_dyn
-            (2560, 2048, 0),   # qkv
-            (2048, 2048, 0),   # o_proj
-            (512, 2048, 1),    # mlp_dyn
+            (512, 2048, 1),  # attn_dyn
+            (2560, 2048, 0),  # qkv
+            (2048, 2048, 0),  # o_proj
+            (512, 2048, 1),  # mlp_dyn
             (12288, 2048, 0),  # gate_up
-            (2048, 6144, 0),   # down_proj
+            (2048, 6144, 0),  # down_proj
         ]
     tjob = Job()
     tkb = tjob.blob(kbin.read_bytes(), align=4096)
@@ -159,7 +175,9 @@ def report_bench(jdir: Path):
         walls.append((e - s) * 0.01)
     med = float(np.median(walls))
     bw = (290.2e6 * 2) / (med * 1e-6) / 1e12
-    print(f"33-matrix DFlash2 boot repack (290.2 MB): wall_med={med:.1f} us ({med/1000:.3f} ms)  min={np.min(walls):.1f} us  eff_BW={bw:.2f} TB/s")
+    print(
+        f"33-matrix DFlash2 boot repack (290.2 MB): wall_med={med:.1f} us ({med / 1000:.3f} ms)  min={np.min(walls):.1f} us  eff_BW={bw:.2f} TB/s"
+    )
 
 
 if __name__ == "__main__":

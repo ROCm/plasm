@@ -13,6 +13,7 @@ vs numpy exp2 differ in the last ulp). Statistical check: 4000 seeds x 4 rows on
 fixed logits, chi-square of the output tokens vs p (a draft row's output is
 distributed as p too: accept d with p(d), else a draw from p without d).
 """
+
 import sys
 from pathlib import Path
 
@@ -21,8 +22,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE.parent / "gemv"))
-from ktest import Job, Kernarg  # noqa: E402
-from gemv_test import gen_q4_0, gen_q8_1, ref_q4_q81, x_strided  # noqa: E402
+from gemv_test import gen_q4_0, gen_q8_1, ref_q4_q81, x_strided
+from ktest import Job, Kernarg
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 U32 = 0xFFFFFFFF
@@ -72,8 +73,8 @@ def ref_sample(logits, K, p, scale, seed, pos, req, d):
     W = excl[n] if n < K else acc
     near = bool(np.any(np.abs(excl[1:] - thr) <= 1e-5 * acc))
     x = philox([pos & U32, req, 0, 0], (seed & U32, seed >> 32))
-    u = F(x[0] >> 8) * F(2.0 ** -24)
-    v = F(x[1] >> 8) * F(2.0 ** -24)
+    u = F(x[0] >> 8) * F(2.0**-24)
+    v = F(x[1] >> 8) * F(2.0**-24)
     rd = -1
     if d is not None:
         hit = np.nonzero(top[:n] == d)[0]
@@ -124,8 +125,9 @@ def realistic(rng, M, n_peak=40):
 
 class Case:
     def __init__(self, name, logits, K, p, T, n_draft, drafts, seeds, P=37, pos0=0, req=0):
-        self.__dict__.update(name=name, logits=logits, K=K, p=p, n_draft=n_draft,
-                             drafts=drafts, seeds=seeds, P=P, pos0=pos0, req=req)
+        self.__dict__.update(
+            name=name, logits=logits, K=K, p=p, n_draft=n_draft, drafts=drafts, seeds=seeds, P=P, pos0=pos0, req=req
+        )
         self.scale = F(LOG2E / F(T)) if T != 1.0 else LOG2E
 
 
@@ -137,22 +139,32 @@ def make_cases():
     def drafts_for(lg, K):
         key = okey(lg).astype(np.int64)
         o = np.lexsort((np.arange(lg.size), -key))
-        return [int(o[0]), int(o[3]), int(o[200])]     # top-1, rank 3, not kept
+        return [int(o[0]), int(o[3]), int(o[200])]  # top-1, rank 3, not kept
 
     lg = np.stack([realistic(rng, M) for _ in range(4)])
-    cs.append(Case("real K20 p.95 T1", lg, 20, 0.95, 1.0, 3,
-                   [drafts_for(lg[t], 20)[t] for t in range(3)], list(range(24))))
+    cs.append(
+        Case("real K20 p.95 T1", lg, 20, 0.95, 1.0, 3, [drafts_for(lg[t], 20)[t] for t in range(3)], list(range(24)))
+    )
     lg2 = np.stack([realistic(rng, M, 8) for _ in range(4)])
-    cs.append(Case("real K32 p.8 T.7", lg2, 32, 0.8, 0.7, 3,
-                   [drafts_for(lg2[t], 32)[t] for t in range(3)], list(range(100, 116))))
-    cs.append(Case("real K1", lg2, 1, 0.95, 1.0, 3,
-                   [drafts_for(lg2[t], 1)[t] for t in range(3)], [5, 6]))
+    cs.append(
+        Case(
+            "real K32 p.8 T.7",
+            lg2,
+            32,
+            0.8,
+            0.7,
+            3,
+            [drafts_for(lg2[t], 32)[t] for t in range(3)],
+            list(range(100, 116)),
+        )
+    )
+    cs.append(Case("real K1", lg2, 1, 0.95, 1.0, 3, [drafts_for(lg2[t], 1)[t] for t in range(3)], [5, 6]))
     # ties: 50 equal maxima spread over chunks + equal values inside one chunk
     lt = np.stack([(rng.standard_normal(M)).astype(F) for _ in range(4)])
     tie = rng.choice(M, 50, replace=False)
     lt[:, tie] = F(7.25)
-    lt[1, 1280:1280 + 40] = F(9.5)                      # 40 ties in one chunk (row 1)
-    lt[2, :] = F(3.0)                                  # flat row: K lowest ids
+    lt[1, 1280 : 1280 + 40] = F(9.5)  # 40 ties in one chunk (row 1)
+    lt[2, :] = F(3.0)  # flat row: K lowest ids
     cs.append(Case("ties / flat", lt, 20, 0.95, 1.0, 3, [int(tie.min()), 1290, 5], list(range(200, 212))))
     # clustered: the top 200 tokens in two adjacent chunks (many candidates)
     lc = np.stack([(rng.standard_normal(M) * 0.5).astype(F) for _ in range(4)])
@@ -172,8 +184,11 @@ def stat_case():
     lg = np.stack([x] * 4)
     key = okey(x).astype(np.int64)
     o = np.lexsort((np.arange(M), -key))
-    return Case("stat", lg, 20, 0.95, 1.0, 3, [int(o[0]), int(o[4]), int(o[300])],
-                list(range(1000, 1000 + NSTAT))), M, M // 128
+    return (
+        Case("stat", lg, 20, 0.95, 1.0, 3, [int(o[0]), int(o[4]), int(o[300])], list(range(1000, 1000 + NSTAT))),
+        M,
+        M // 128,
+    )
 
 
 def add_launches(j, kb, c, M, NC, rows):
@@ -190,9 +205,24 @@ def add_launches(j, kb, c, M, NC, rows):
     outs = []
     for sd in c.seeds:
         oo = j.buf(16 * 4)
-        ka = (Kernarg().ptr(oo).ptr(lo).ptr(cmo).ptr(so).ptr(ho).u32(M).u32(NC).u32(c.K)
-              .f32(c.p).f32(float(c.scale)).u32(c.n_draft).u32(sd & U32).u32(sd >> 32)
-              .u32(c.pos0).u32(c.req))
+        ka = (
+            Kernarg()
+            .ptr(oo)
+            .ptr(lo)
+            .ptr(cmo)
+            .ptr(so)
+            .ptr(ho)
+            .u32(M)
+            .u32(NC)
+            .u32(c.K)
+            .f32(c.p)
+            .f32(float(c.scale))
+            .u32(c.n_draft)
+            .u32(sd & U32)
+            .u32(sd >> 32)
+            .u32(c.pos0)
+            .u32(c.req)
+        )
         j.launch(kb, ka, grid_x=rows * 64, block_x=64, lds=34816)
         outs.append(oo)
     c.outs = outs
@@ -210,9 +240,8 @@ def head_case(j):
     pv, pi = j.buf(4 * nch * 4), j.buf(4 * nch * 4)
     lo = j.buf(np.full(4 * M + 64, -7.0, F))
     ka = Kernarg().ptr(pv).ptr(pi).ptr(w).ptr(x).u32(M).u32(nch).u32(xs).u32(0).ptr(lo)
-    j.launch(j.blob((KB / "k_lmhead_q4_0_b4_r128_smp.bin").read_bytes()), ka, grid_x=nch * 64,
-             block_x=64, lds=4096)
-    return dict(M=M, nch=nch, ref=ref, ab=ab, pv=pv, pi=pi, lo=lo)
+    j.launch(j.blob((KB / "k_lmhead_q4_0_b4_r128_smp.bin").read_bytes()), ka, grid_x=nch * 64, block_x=64, lds=4096)
+    return {"M": M, "nch": nch, "ref": ref, "ab": ab, "pv": pv, "pi": pi, "lo": lo}
 
 
 def make():
@@ -247,16 +276,17 @@ def check(out, cs, sc, hc):
                             print(f"   {c.name} seed {sd} row {t}: gpu {int(g[t])} ref {r}")
         ok = nb == 0
         nf += not ok
-        print(f"{'PASS' if ok else 'FAIL'} exact {c.name:20s} draws={len(c.seeds) * rows} "
-              f"mismatch={nb} near-boundary={nn}")
+        print(
+            f"{'PASS' if ok else 'FAIL'} exact {c.name:20s} draws={len(c.seeds) * rows} "
+            f"mismatch={nb} near-boundary={nn}"
+        )
     # statistics
     toks, pr = probs(sc.logits[0], sc.K, sc.p, sc.scale)
     G = np.stack([Job.view(out, oo, np.uint32, 4) for oo in sc.outs])
     nb = 0
     for i, sd in enumerate(sc.seeds):
         for t in range(4):
-            r, near = ref_sample(sc.logits[t], sc.K, sc.p, sc.scale, sd, sc.P + t, 0,
-                                 sc.drafts[t] if t < 3 else None)
+            r, near = ref_sample(sc.logits[t], sc.K, sc.p, sc.scale, sd, sc.P + t, 0, sc.drafts[t] if t < 3 else None)
             nb += int(G[i, t]) != r and not near
     print(f"{'PASS' if nb == 0 else 'FAIL'} exact stat draws={G.size} mismatch={nb}")
     nf += nb != 0
@@ -269,23 +299,26 @@ def check(out, cs, sc, hc):
         dof = len(toks) - 1
         # p-value via Wilson-Hilferty (no scipy): z of (chi2/dof)^(1/3)
         z = ((chi2 / dof) ** (1 / 3) - (1 - 2 / (9 * dof))) / np.sqrt(2 / (9 * dof))
-        ok = bool(inset.all()) and z < 3.09        # p > 0.001
+        ok = bool(inset.all()) and z < 3.09  # p > 0.001
         nf += not ok
         kind = "bonus" if t == 3 else f"draft rank {[0, 4, 300][t]}"
-        print(f"{'PASS' if ok else 'FAIL'} chi2 row {t} ({kind:14s}) n_kept={len(toks)} chi2={chi2:.1f} "
-              f"dof={dof} z={z:.2f} outside-kept={int((~inset).sum())}")
+        print(
+            f"{'PASS' if ok else 'FAIL'} chi2 row {t} ({kind:14s}) n_kept={len(toks)} chi2={chi2:.1f} "
+            f"dof={dof} z={z:.2f} outside-kept={int((~inset).sum())}"
+        )
     # SMP head
     ref = hc["ref"]
     M, nch = hc["M"], hc["nch"]
     gl = Job.view(out, hc["lo"], np.float32, 4 * M + 64)
-    err = np.abs(gl[:4 * M].reshape(4, M).astype(np.float64) - ref)
-    okl = bool((err <= 1e-4 * hc["ab"] + 1e-6).all()) and bool((gl[4 * M:] == F(-7.0)).all())
+    err = np.abs(gl[: 4 * M].reshape(4, M).astype(np.float64) - ref)
+    okl = bool((err <= 1e-4 * hc["ab"] + 1e-6).all()) and bool((gl[4 * M :] == F(-7.0)).all())
     gv = Job.view(out, hc["pv"], np.float32, 4 * nch).reshape(4, nch)
-    gm = np.array([[gl[t * M + c * 128:t * M + min(M, c * 128 + 128)].max() for c in range(nch)]
-                   for t in range(4)])
+    gm = np.array([[gl[t * M + c * 128 : t * M + min(M, c * 128 + 128)].max() for c in range(nch)] for t in range(4)])
     okp = bool((gv == gm).all())
-    print(f"{'PASS' if okl and okp else 'FAIL'} SMP head M={M}: logits max_abs={err.max():.3e} "
-          f"(tol 1e-4*sum|terms|), tail untouched, partials == max(stored logits): {okp}")
+    print(
+        f"{'PASS' if okl and okp else 'FAIL'} SMP head M={M}: logits max_abs={err.max():.3e} "
+        f"(tol 1e-4*sum|terms|), tail untouched, partials == max(stored logits): {okp}"
+    )
     nf += not (okl and okp)
     return nf
 

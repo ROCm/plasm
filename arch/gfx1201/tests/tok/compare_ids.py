@@ -1,6 +1,7 @@
 """compare_ids.py EXPECT.ids GOT.ids -> prints "equal/total first_diff"; exit 0 only on an exact match.
 Equal = ids equal position by position; total = max(len(expect), len(got)). --plant: also checks that a copy of
 EXPECT with one id changed is reported as a mismatch (the comparison's planted failure)."""
+
 import sys
 
 
@@ -15,12 +16,12 @@ def cmp(a, b):
     return eq, n, first
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     a, b = load(sys.argv[1]), load(sys.argv[2])
-    if '--plant' in sys.argv[3:]:
+    if "--plant" in sys.argv[3:]:
         bad = list(a)
         bad[len(bad) // 2] ^= 1
-        assert cmp(a, bad)[2] >= 0, 'planted mismatch not caught'
+        assert cmp(a, bad)[2] >= 0, "planted mismatch not caught"
     eq, n, first = cmp(a, b)
-    print('%d/%d %s' % (eq, n, 'exact' if first < 0 else 'first_diff=%d' % first))
+    print("%d/%d %s" % (eq, n, "exact" if first < 0 else "first_diff=%d" % first))
     sys.exit(0 if first < 0 else 1)

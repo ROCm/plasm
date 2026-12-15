@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """ktest_attn_v3.py - Accuracy (10-iter multi-input stress) & cold-VRAM benchmark
 harness for k_df_attn_v3 and k_gqa_idx_b8_v3 on MI355X (gfx950)."""
-import struct, subprocess, sys
+
+import struct
+import subprocess
+import sys
 from pathlib import Path
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
@@ -12,7 +16,7 @@ KDIR = Q4 / "kernels"
 ROOT = Path(__file__).resolve().parents[4]
 NASM_INC = [f"-I{ROOT / d}/" for d in ("toolchain/isa", "arch/gfx950/runtime", "tools/prof", "serving")]
 sys.path.insert(0, str(Q4.parents[1] / "tests" / "ktest"))
-from ktest import Job, Kernarg  # noqa: E402
+from ktest import Job, Kernarg
 
 ATTN_SCALE = float(np.uint32(0x3D800000).view(np.float32))
 
@@ -53,7 +57,7 @@ def make_sparse_mask_bytes(H1: int, seq_len: int, rng=None, seed_off=0) -> bytes
                 if rng is not None and V >= 512:
                     blks = rng.choice(V, size=512, replace=False).astype(np.uint32)
                     blks.sort()
-                    mbuf[off + 512:off + 512 + 2048] = blks.tobytes()
+                    mbuf[off + 512 : off + 512 + 2048] = blks.tobytes()
                 else:
                     stride = max(1, V // 512)
                     for b in range(512):
@@ -88,9 +92,17 @@ def build_baseline_time(out_dir: Path):
         ring_end = ring_begin + Lr
         for r in range(40):
             s = r % nslots
-            ka = (Kernarg().ptr(att_q8).ptr(qkv)
-                  .ptr(k_pool + s * ring_bytes).ptr(v_pool + s * ring_bytes)
-                  .ptr(qn).ptr(kn).u32(ring_begin).u32(ring_end))
+            ka = (
+                Kernarg()
+                .ptr(att_q8)
+                .ptr(qkv)
+                .ptr(k_pool + s * ring_bytes)
+                .ptr(v_pool + s * ring_bytes)
+                .ptr(qn)
+                .ptr(kn)
+                .u32(ring_begin)
+                .u32(ring_end)
+            )
             j.launch(kb, ka, grid_x=128 * 512, block_x=512, lds=8768, queued=True, mark=(r == 10))
         j.write(out_dir / f"t_df_v2_Lr{Lr}.bin")
 
@@ -107,10 +119,20 @@ def build_baseline_time(out_dir: Path):
         Vpool = j.scratch(nslots * kv_slot)
         for r in range(40):
             s = r % nslots
-            ka = (Kernarg().ptr(act + 0x00000).ptr(act + 0x10000)
-                  .ptr(Kpool + s * kv_slot).ptr(Vpool + s * kv_slot)
-                  .ptr(act + 0x20000).u32(seq_len).f32(ATTN_SCALE).ptr(act + 0x38000)
-                  .ptr(b_mask).u32(H1).u32(0))
+            ka = (
+                Kernarg()
+                .ptr(act + 0x00000)
+                .ptr(act + 0x10000)
+                .ptr(Kpool + s * kv_slot)
+                .ptr(Vpool + s * kv_slot)
+                .ptr(act + 0x20000)
+                .u32(seq_len)
+                .f32(ATTN_SCALE)
+                .ptr(act + 0x38000)
+                .ptr(b_mask)
+                .u32(H1)
+                .u32(0)
+            )
             j.launch(kb, ka, grid_x=128 * 512, block_x=512, lds=77824, queued=True, mark=(r == 10))
         j.write(out_dir / f"t_gqa_v2_{tag}.bin")
     print("Built baseline timing jobs!")
@@ -137,14 +159,14 @@ def build_df_v3_acc(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384):
     # - Edge & wrap-around cases: Lr = 0, 1, 7, 32, 154, 512, 1024, 2048 with ring_begin > 0 (wrap!)
     # - Plus 10 back-to-back iterations at Lr = 2048, 154, 512, 1024 with DIFFERENT random inputs each iter!
     cases = [
-        ("Lr0_rb0",       0,    0),
-        ("Lr1_rb2047",    2047, 1),
-        ("Lr7_rb2044",    2044, 7),
-        ("Lr32_rb2030",   2030, 32),
-        ("Lr154_rb1950",  1950, 154),
-        ("Lr512_rb1800",  1800, 512),
+        ("Lr0_rb0", 0, 0),
+        ("Lr1_rb2047", 2047, 1),
+        ("Lr7_rb2044", 2044, 7),
+        ("Lr32_rb2030", 2030, 32),
+        ("Lr154_rb1950", 1950, 154),
+        ("Lr512_rb1800", 1800, 512),
         ("Lr1024_rb1500", 1500, 1024),
-        ("Lr2048_rb0",    0,    2048),
+        ("Lr2048_rb0", 0, 2048),
         ("Lr2048_rb1337", 1337, 2048),
     ]
     # 10 back-to-back stress iterations with distinct random data reusing SAME b_scr
@@ -168,18 +190,16 @@ def build_df_v3_acc(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384):
         b_o2 = j.buf(8 * 64 * 40)
         b_o3 = j.buf(8 * 64 * 40)
 
-        ka2 = (Kernarg().ptr(b_o2).ptr(b_qkv).ptr(b_kr).ptr(b_vr)
-               .ptr(b_qn).ptr(b_kn).u32(rb).u32(rb + Lr))
+        ka2 = Kernarg().ptr(b_o2).ptr(b_qkv).ptr(b_kr).ptr(b_vr).ptr(b_qn).ptr(b_kn).u32(rb).u32(rb + Lr)
         j.launch(kb_v2, ka2, grid_x=128 * 512, block_x=512, lds=8768, queued=False)
 
-        ka3 = (Kernarg().ptr(b_o3).ptr(b_qkv).ptr(b_kr).ptr(b_vr)
-               .ptr(b_qn).ptr(b_kn).u32(rb).u32(rb + Lr).ptr(b_scr))
+        ka3 = Kernarg().ptr(b_o3).ptr(b_qkv).ptr(b_kr).ptr(b_vr).ptr(b_qn).ptr(b_kn).u32(rb).u32(rb + Lr).ptr(b_scr)
         j.launch(kb_v3, ka3, grid_x=nwg * blk, block_x=blk, lds=lds, queued=False)
         meta.append((cname, b_o2, b_o3, b_scr))
 
     j.write(out_dir / "df_v3_acc_job.bin")
     np.save(out_dir / "df_v3_acc_meta.npy", np.array(meta, dtype=object), allow_pickle=True)
-    print(f"Built {len(cases)} df_v3 accuracy cases (img={len(j.img)/1e6:.1f} MB)")
+    print(f"Built {len(cases)} df_v3 accuracy cases (img={len(j.img) / 1e6:.1f} MB)")
 
 
 def check_df_v3_acc(out_dir: Path):
@@ -187,8 +207,8 @@ def check_df_v3_acc(out_dir: Path):
     meta = np.load(out_dir / "df_v3_acc_meta.npy", allow_pickle=True)
     ok_all = True
     for cname, b_o2, b_o3, b_scr in meta:
-        r2 = out[b_o2:b_o2 + 8 * 64 * 40]
-        r3 = out[b_o3:b_o3 + 8 * 64 * 40]
+        r2 = out[b_o2 : b_o2 + 8 * 64 * 40]
+        r3 = out[b_o3 : b_o3 + 8 * 64 * 40]
         x2 = dequant_q8_1(r2, 8 * 64)
         x3 = dequant_q8_1(r3, 8 * 64)
         # Also compare Q8_1 d/s headers and int8 diffs directly
@@ -207,8 +227,17 @@ def check_df_v3_acc(out_dir: Path):
         ctrs = Job.view(out, b_scr, np.uint32, 1024)
         ctr_max = int(ctrs.max())
         # Q8_1 output: underlying FP32 scale matches to <= 1e-5 (max_d), rms < 1e-4, at most +/-1 int8 LSB flip on <0.5% of dims
-        ok = (nan_cnt == 0) and (max_d < 1e-5) and (rms < 1e-4) and (max_qdiff <= 1) and (n_qdiff < 82) and (ctr_max == 0)
-        print(f"  {cname:22s} max_d={max_d:.2e} rms={rms:.2e} max_dq={max_abs:.2e} qdiff={max_qdiff}({n_qdiff}/16384) nans={nan_cnt} ctr={ctr_max} {'PASS' if ok else 'FAIL'}")
+        ok = (
+            (nan_cnt == 0)
+            and (max_d < 1e-5)
+            and (rms < 1e-4)
+            and (max_qdiff <= 1)
+            and (n_qdiff < 82)
+            and (ctr_max == 0)
+        )
+        print(
+            f"  {cname:22s} max_d={max_d:.2e} rms={rms:.2e} max_dq={max_abs:.2e} qdiff={max_qdiff}({n_qdiff}/16384) nans={nan_cnt} ctr={ctr_max} {'PASS' if ok else 'FAIL'}"
+        )
         ok_all &= ok
     assert ok_all, "df_v3 accuracy FAILED!"
     print("ALL DF_ATTN_V3 ACCURACY TESTS PASS!")
@@ -233,9 +262,18 @@ def build_df_v3_time(out_dir: Path, defs=(), nwg=256, blk=256, lds=16384, tag="v
         ring_end = ring_begin + Lr
         for r in range(40):
             s = r % nslots
-            ka = (Kernarg().ptr(att_q8).ptr(qkv)
-                  .ptr(k_pool + s * ring_bytes).ptr(v_pool + s * ring_bytes)
-                  .ptr(qn).ptr(kn).u32(ring_begin).u32(ring_end).ptr(scr))
+            ka = (
+                Kernarg()
+                .ptr(att_q8)
+                .ptr(qkv)
+                .ptr(k_pool + s * ring_bytes)
+                .ptr(v_pool + s * ring_bytes)
+                .ptr(qn)
+                .ptr(kn)
+                .u32(ring_begin)
+                .u32(ring_end)
+                .ptr(scr)
+            )
             j.launch(kb, ka, grid_x=nwg * blk, block_x=blk, lds=lds, queued=True, mark=(r == 10))
         j.write(out_dir / f"t_df_{tag}_Lr{Lr}.bin")
     print(f"Built df_{tag} timing jobs!")
@@ -268,17 +306,17 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
 
     # Core cases + 10 back-to-back iterations with different random inputs reusing SAME WS
     cases = [
-        ("dense_L154_hlv",   154,  False, H1_WS),
-        ("dense_L512_hlv",   512,  False, H1_WS),
-        ("dense_L1500_hlv",  1500, False, H1_WS),
-        ("bnd_p2049_hlv",    2050, True,  H1_WS),
-        ("sp_p2052_hlv",     2053, True,  H1_WS),
-        ("sp_p2052_ctg",     2053, True,  0),
-        ("sp_p2767_hlv",     2768, True,  H1_WS),
-        ("sp_p2767_ctg",     2768, True,  0),
-        ("sp_p4096_hlv",     4097, True,  H1_WS),
-        ("sp_p4096_ctg",     4097, True,  0),
-        ("sp_p8190_hlv",     8191, True,  H1_WS),
+        ("dense_L154_hlv", 154, False, H1_WS),
+        ("dense_L512_hlv", 512, False, H1_WS),
+        ("dense_L1500_hlv", 1500, False, H1_WS),
+        ("bnd_p2049_hlv", 2050, True, H1_WS),
+        ("sp_p2052_hlv", 2053, True, H1_WS),
+        ("sp_p2052_ctg", 2053, True, 0),
+        ("sp_p2767_hlv", 2768, True, H1_WS),
+        ("sp_p2767_ctg", 2768, True, 0),
+        ("sp_p4096_hlv", 4097, True, H1_WS),
+        ("sp_p4096_ctg", 4097, True, 0),
+        ("sp_p8190_hlv", 8191, True, H1_WS),
     ]
     stress_seq = [2768, 4097, 2053, 8191, 2050, 2768, 4097, 1500, 2768, 8191]
     for it, sl in enumerate(stress_seq):
@@ -309,14 +347,26 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
             mb = make_sparse_mask_bytes(H1_use, seq_len, rng=rng) if use_mask else None
             for h in (0, 1):
                 hb = h * H1_use
-                arena[hb + O_Q:hb + O_Q + 65536] = q_f[4 * h:4 * h + 4].tobytes()
-                arena[hb + O_GATE:hb + O_GATE + 65536] = g_f[4 * h:4 * h + 4].tobytes()
+                arena[hb + O_Q : hb + O_Q + 65536] = q_f[4 * h : 4 * h + 4].tobytes()
+                arena[hb + O_GATE : hb + O_GATE + 65536] = g_f[4 * h : 4 * h + 4].tobytes()
                 if use_mask:
-                    arena[hb + O_MASK:hb + O_MASK + 16384] = mb[hb:hb + 16384]
+                    arena[hb + O_MASK : hb + O_MASK + 16384] = mb[hb : hb + 16384]
             b_a2 = j.buf(bytes(arena))
             b_a3 = j.buf(bytes(arena))
-            p_o2, p_q2, p_g2, p_w2, p_m2 = b_a2 + O_OUT, b_a2 + O_Q, b_a2 + O_GATE, b_a2 + O_WS, (b_a2 + O_MASK if use_mask else 0)
-            p_o3, p_q3, p_g3, p_w3, p_m3 = b_a3 + O_OUT, b_a3 + O_Q, b_a3 + O_GATE, b_a3 + O_WS, (b_a3 + O_MASK if use_mask else 0)
+            p_o2, p_q2, p_g2, p_w2, p_m2 = (
+                b_a2 + O_OUT,
+                b_a2 + O_Q,
+                b_a2 + O_GATE,
+                b_a2 + O_WS,
+                (b_a2 + O_MASK if use_mask else 0),
+            )
+            p_o3, p_q3, p_g3, p_w3, p_m3 = (
+                b_a3 + O_OUT,
+                b_a3 + O_Q,
+                b_a3 + O_GATE,
+                b_a3 + O_WS,
+                (b_a3 + O_MASK if use_mask else 0),
+            )
         else:
             H1_use = 0
             p_q2 = j.buf(q_f)
@@ -328,14 +378,12 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
             p_m2 = j.buf(make_sparse_mask_bytes(0, seq_len, rng=rng)) if use_mask else 0
             p_m3 = p_m2
 
-        ka2 = (Kernarg().ptr(p_o2).ptr(p_q2).ptr(b_K).ptr(b_V).ptr(p_g2)
-               .u32(seq_len).f32(ATTN_SCALE).ptr(p_w2))
+        ka2 = Kernarg().ptr(p_o2).ptr(p_q2).ptr(b_K).ptr(b_V).ptr(p_g2).u32(seq_len).f32(ATTN_SCALE).ptr(p_w2)
         ka2 = ka2.ptr(p_m2) if use_mask else ka2.u64(0)
         ka2 = ka2.u32(H1_use).u32(0)
         j.launch(kb_v2, ka2, grid_x=128 * 512, block_x=512, lds=77824, queued=False)
 
-        ka3 = (Kernarg().ptr(p_o3).ptr(p_q3).ptr(b_K).ptr(b_V).ptr(p_g3)
-               .u32(seq_len).f32(ATTN_SCALE).ptr(p_w3))
+        ka3 = Kernarg().ptr(p_o3).ptr(p_q3).ptr(b_K).ptr(b_V).ptr(p_g3).u32(seq_len).f32(ATTN_SCALE).ptr(p_w3)
         ka3 = ka3.ptr(p_m3) if use_mask else ka3.u64(0)
         ka3 = ka3.u32(H1_use).u32(0)
         j.launch(kb_v3, ka3, grid_x=nwg * blk, block_x=blk, lds=lds, queued=False)
@@ -352,14 +400,12 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
         p_o2 = j.buf(8 * 16384)
         p_o3 = j.buf(8 * 16384)
         p_m = j.buf(make_sparse_mask_bytes(0, sl, rng=rng)) if use_mask else 0
-        ka2 = (Kernarg().ptr(p_o2).ptr(p_q).ptr(b_K).ptr(b_V).ptr(p_g)
-               .u32(sl).f32(ATTN_SCALE).ptr(b_ws_v2))
+        ka2 = Kernarg().ptr(p_o2).ptr(p_q).ptr(b_K).ptr(b_V).ptr(p_g).u32(sl).f32(ATTN_SCALE).ptr(b_ws_v2)
         ka2 = ka2.ptr(p_m) if use_mask else ka2.u64(0)
         ka2 = ka2.u32(0).u32(0)
         j.launch(kb_v2, ka2, grid_x=128 * 512, block_x=512, lds=77824, queued=False)
 
-        ka3 = (Kernarg().ptr(p_o3).ptr(p_q).ptr(b_K).ptr(b_V).ptr(p_g)
-               .u32(sl).f32(ATTN_SCALE).ptr(b_ws_v3))
+        ka3 = Kernarg().ptr(p_o3).ptr(p_q).ptr(b_K).ptr(b_V).ptr(p_g).u32(sl).f32(ATTN_SCALE).ptr(b_ws_v3)
         ka3 = ka3.ptr(p_m) if use_mask else ka3.u64(0)
         ka3 = ka3.u32(0).u32(0)
         j.launch(kb_v3, ka3, grid_x=nwg * blk, block_x=blk, lds=lds, queued=False)
@@ -367,7 +413,7 @@ def build_gqa_v3_acc(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152):
 
     j.write(out_dir / "gqa_v3_acc_job.bin")
     np.save(out_dir / "gqa_v3_acc_meta.npy", np.array(meta, dtype=object), allow_pickle=True)
-    print(f"Built {len(meta)} gqa_v3 accuracy cases (img={len(j.img)/1e6:.1f} MB)")
+    print(f"Built {len(meta)} gqa_v3 accuracy cases (img={len(j.img) / 1e6:.1f} MB)")
 
 
 def check_gqa_v3_acc(out_dir: Path):
@@ -376,14 +422,18 @@ def check_gqa_v3_acc(out_dir: Path):
     ok_all = True
     for cname, H1, p_o2, p_o3, p_w3 in meta:
         if H1 > 0:
-            o2 = np.concatenate([
-                Job.view(out, p_o2, np.float32, 4 * 4096),
-                Job.view(out, p_o2 + H1, np.float32, 4 * 4096),
-            ])
-            o3 = np.concatenate([
-                Job.view(out, p_o3, np.float32, 4 * 4096),
-                Job.view(out, p_o3 + H1, np.float32, 4 * 4096),
-            ])
+            o2 = np.concatenate(
+                [
+                    Job.view(out, p_o2, np.float32, 4 * 4096),
+                    Job.view(out, p_o2 + H1, np.float32, 4 * 4096),
+                ]
+            )
+            o3 = np.concatenate(
+                [
+                    Job.view(out, p_o3, np.float32, 4 * 4096),
+                    Job.view(out, p_o3 + H1, np.float32, 4 * 4096),
+                ]
+            )
         else:
             o2 = Job.view(out, p_o2, np.float32, 8 * 4096)
             o3 = Job.view(out, p_o3, np.float32, 8 * 4096)
@@ -393,7 +443,9 @@ def check_gqa_v3_acc(out_dir: Path):
         nan_cnt = int(np.sum(~np.isfinite(o3)))
         ctr_max = int(ctrs.max())
         ok = (nan_cnt == 0) and (max_abs < 1e-4) and (ctr_max == 0)
-        print(f"  {cname:22s} max_abs={max_abs:.2e} rms={rms:.2e} nans={nan_cnt} ctr={ctr_max} {'PASS' if ok else 'FAIL'}")
+        print(
+            f"  {cname:22s} max_abs={max_abs:.2e} rms={rms:.2e} nans={nan_cnt} ctr={ctr_max} {'PASS' if ok else 'FAIL'}"
+        )
         ok_all &= ok
     assert ok_all, "gqa_v3 accuracy FAILED!"
     print("ALL GQA_IDX_B8_V3 ACCURACY TESTS PASS!")
@@ -403,8 +455,8 @@ def build_gqa_v3_time(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152, tag="
     out_dir.mkdir(parents=True, exist_ok=True)
     gqa_v3 = nasm_build(KDIR / "k_gqa_idx_b8_v3.asm", out_dir / f"gqa_idx_b8_{tag}.bin", list(defs))
     for cname, seq_len, sparse in (
-        ("L154",  154,  False),
-        ("L512",  512,  False),
+        ("L154", 154, False),
+        ("L512", 512, False),
         ("L1500", 1500, False),
         ("p2767", 2768, True),
         ("p4096", 4097, True),
@@ -420,9 +472,17 @@ def build_gqa_v3_time(out_dir: Path, defs=(), nwg=256, blk=512, lds=49152, tag="
         Vpool = j.scratch(nslots * kv_slot)
         for r in range(40):
             s = r % nslots
-            ka = (Kernarg().ptr(act + 0x00000).ptr(act + 0x10000)
-                  .ptr(Kpool + s * kv_slot).ptr(Vpool + s * kv_slot)
-                  .ptr(act + 0x20000).u32(seq_len).f32(ATTN_SCALE).ptr(act + 0x38000))
+            ka = (
+                Kernarg()
+                .ptr(act + 0x00000)
+                .ptr(act + 0x10000)
+                .ptr(Kpool + s * kv_slot)
+                .ptr(Vpool + s * kv_slot)
+                .ptr(act + 0x20000)
+                .u32(seq_len)
+                .f32(ATTN_SCALE)
+                .ptr(act + 0x38000)
+            )
             ka = ka.ptr(b_mask) if sparse else ka.u64(0)
             ka = ka.u32(H1).u32(0)
             j.launch(kb, ka, grid_x=nwg * blk, block_x=blk, lds=lds, queued=True, mark=(r == 10))

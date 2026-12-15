@@ -13,15 +13,16 @@ Tolerances (per output element; x0n, x1n = the rope pair after RMSNorm*w in floa
   IP blocks the launch must not pool: still the f16 NaN sentinel 0x7E00.
 --plant: corrupts one element of each output class in turn; exits 1 (the expected FAIL) only if every
 corruption is caught, 0 if one slips through."""
+
 import math
 import os
 import struct
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import qsa_dump  # noqa: E402
-from qsa_common import f16, rms_norm, theta  # noqa: E402
-from ref_rope import pool_pre, ref_iprep, ref_qk_rope  # noqa: E402
+import qsa_dump
+from qsa_common import rms_norm, theta
+from ref_rope import pool_pre, ref_iprep, ref_qk_rope
 
 REL = 2e-6
 E_TRIG = 2e-6
@@ -64,7 +65,7 @@ class Ctx:
         self.p0, self.nrows, self.trig, self.p_lo, self.jlo, self.nblk = p0, nrows, trig, p_lo, jlo, nblk
         self.qr = ref_qk_rope(D["qfull"], D["kin"], D["vin"], D["qn"], D["kn"], p0, nrows)
         ik = D["ik"]
-        self.ik_prev = {p: [h2f(v) for v in ik[(p - p_lo) * 128:(p - p_lo + 1) * 128]] for p in range(p_lo, p0)}
+        self.ik_prev = {p: [h2f(v) for v in ik[(p - p_lo) * 128 : (p - p_lo + 1) * 128]] for p in range(p_lo, p0)}
         self.ipr = ref_iprep(D["iqk"], D["iqn"], D["ikn"], self.ik_prev, p0, nrows)
         # tolerances
         self.tq, self.tk, self.ti = [], [], []
@@ -72,14 +73,16 @@ class Ctx:
             t = []
             for h in range(16):
                 b = r * 8192 + h * 512
-                t += head_tols(D["qfull"][b:b + 256], D["qn"])
+                t += head_tols(D["qfull"][b : b + 256], D["qn"])
             self.tq.append(t)
-            self.tk.append(head_tols(D["kin"][r * 512:r * 512 + 256], D["kn"])
-                           + head_tols(D["kin"][r * 512 + 256:r * 512 + 512], D["kn"]))
+            self.tk.append(
+                head_tols(D["kin"][r * 512 : r * 512 + 256], D["kn"])
+                + head_tols(D["kin"][r * 512 + 256 : r * 512 + 512], D["kn"])
+            )
             t = []
             for h in range(4):
                 b = r * 640 + h * 128
-                t += head_tols(D["iqk"][b:b + 128], D["iqn"])
+                t += head_tols(D["iqk"][b : b + 128], D["iqn"])
             self.ti.append(t)
         allk = dict(self.ik_prev)
         allk.update(self.ipr[1])
@@ -102,16 +105,16 @@ def check(C, D, verbose=True):
         stats[name] = max(stats.get(name, 0.0), worst)
 
     p0, nrows = C.p0, C.nrows
-    qout, gout, kc, vc = C.qr
+    qout, _gout, kc, _vc = C.qr
     for r in range(nrows):
-        cmp_f32(f"qout.r{r}", D["qout"][r * 4096:(r + 1) * 4096], qout[r], C.tq[r])
-        cmp_f32(f"kc.r{r}", D["kc"][r * 512:(r + 1) * 512], kc[r], C.tk[r])
-        cmp_f32(f"iqo.r{r}", D["iqo"][r * 512:(r + 1) * 512], C.ipr[0][r], C.ti[r])
+        cmp_f32(f"qout.r{r}", D["qout"][r * 4096 : (r + 1) * 4096], qout[r], C.tq[r])
+        cmp_f32(f"kc.r{r}", D["kc"][r * 512 : (r + 1) * 512], kc[r], C.tk[r])
+        cmp_f32(f"iqo.r{r}", D["iqo"][r * 512 : (r + 1) * 512], C.ipr[0][r], C.ti[r])
     # bit-exact copies: gate = Qfull[.., 256..511] per head, V cache = V_in
     for r in range(nrows):
         for h in range(16):
-            a = D["raw"]["gout"][(r * 4096 + h * 256) * 4:(r * 4096 + h * 256 + 256) * 4]
-            b = D["raw"]["qfull"][(r * 8192 + h * 512 + 256) * 4:(r * 8192 + h * 512 + 512) * 4]
+            a = D["raw"]["gout"][(r * 4096 + h * 256) * 4 : (r * 4096 + h * 256 + 256) * 4]
+            b = D["raw"]["qfull"][(r * 8192 + h * 512 + 256) * 4 : (r * 8192 + h * 512 + 512) * 4]
             if a != b:
                 fails.append(f"gate r{r} h{h} not a bit-exact copy")
     if D["raw"]["vc"] != D["raw"]["vin"]:
@@ -119,7 +122,7 @@ def check(C, D, verbose=True):
     # raw indexer keys: f16 of the f32 inputs, bit exact
     for r in range(nrows):
         p = p0 + r
-        got = D["ik"][(p - C.p_lo) * 128:(p - C.p_lo + 1) * 128]
+        got = D["ik"][(p - C.p_lo) * 128 : (p - C.p_lo + 1) * 128]
         want = [f2h(v) for v in C.ipr[1][p]]
         if got != want:
             i = next(i for i in range(128) if got[i] != want[i])
@@ -128,7 +131,7 @@ def check(C, D, verbose=True):
     worst = 0.0
     for jj in range(C.nblk):
         j = C.jlo + jj
-        got = D["ip"][jj * 128:(jj + 1) * 128]
+        got = D["ip"][jj * 128 : (jj + 1) * 128]
         if j not in C.ipr[2]:
             if any(v != 0x7E00 for v in got):
                 fails.append(f"IP[{j}] written but the launch does not complete block {j}")
@@ -170,23 +173,27 @@ def check(C, D, verbose=True):
         stats["trig_angle_err_rad"] = ea
         stats["trig_amplitude_rel_err"] = em
     if verbose:
-        print(f"p0 {p0} nrows {nrows}{' trig' if C.trig else ''}: "
-              + ", ".join(f"{k} {v:.3g}" for k, v in sorted(stats.items()) if not k.startswith(("qout.", "kc.", "iqo.")))
-              + f"; worst err/tol qout {max((v for k, v in stats.items() if k.startswith('qout.')), default=0):.3g}"
-              + f" kc {max((v for k, v in stats.items() if k.startswith('kc.')), default=0):.3g}"
-              + f" iqo {max((v for k, v in stats.items() if k.startswith('iqo.')), default=0):.3g}")
+        print(
+            f"p0 {p0} nrows {nrows}{' trig' if C.trig else ''}: "
+            + ", ".join(f"{k} {v:.3g}" for k, v in sorted(stats.items()) if not k.startswith(("qout.", "kc.", "iqo.")))
+            + f"; worst err/tol qout {max((v for k, v in stats.items() if k.startswith('qout.')), default=0):.3g}"
+            + f" kc {max((v for k, v in stats.items() if k.startswith('kc.')), default=0):.3g}"
+            + f" iqo {max((v for k, v in stats.items() if k.startswith('iqo.')), default=0):.3g}"
+        )
     return fails
 
 
 def plants(C, D):
     """yield (name, corrupted copy of D)"""
     import copy
+
     r = C.nrows - 1
 
     def bumped(key, idx, tol):
         E = copy.deepcopy(D)
         E[key][idx] += 10 * tol + 1e-6
         return E
+
     yield "qout rope dim", bumped("qout", r * 4096 + 5 * 256 + 3, C.tq[r][5 * 256 + 3])
     yield "qout pass dim", bumped("qout", r * 4096 + 7 * 256 + 100, C.tq[r][7 * 256 + 100])
     yield "kc rope dim", bumped("kc", r * 512 + 256 + 31, C.tk[r][256 + 31])
@@ -213,12 +220,11 @@ def plants(C, D):
                 if D["ip"][jj * 128 + i] != w or want[i] == 0:
                     continue
                 # the f16 neighbour on the far side of w from the reference value
-                away = next((c for c in (w + 1, w - 1)
-                             if (h2f(c) - h2f(w)) * (h2f(w) - pre[i]) > 0), None)
+                away = next((c for c in (w + 1, w - 1) if (h2f(c) - h2f(w)) * (h2f(w) - pre[i]) > 0), None)
                 if away is None:
                     continue
                 if 0.5 * abs(h2f(away) - h2f(w)) <= 2 * C.tp[j][i]:
-                    continue        # f16 step below the f32 tolerance here: the check cannot see it
+                    continue  # f16 step below the f32 tolerance here: the check cannot see it
                 E = copy.deepcopy(D)
                 E["ip"][jj * 128 + i] = away
                 yield "IP f16 ulp away", E
@@ -235,7 +241,7 @@ def plants(C, D):
 def main():
     args = sys.argv[1:]
     plant = "--plant" in args
-    path = [a for a in args if a != "--plant"][0]
+    path = next(a for a in args if a != "--plant")
     D = load(path)
     C = Ctx(D)
     if not plant:

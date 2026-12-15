@@ -7,6 +7,7 @@ tokenization (`tokenizer.json`), special-token handling, Jinja2 chat template re
 (`chat_template.jinja` or `tokenizer_config.json`), incremental UTF-8 streaming decode,
 EOS stopping, and OpenAI `/v1/chat/completions` + `/v1/completions` compatibility.
 """
+
 import argparse
 import codecs
 import datetime
@@ -19,6 +20,7 @@ import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 import jinja2
 
 
@@ -55,10 +57,7 @@ class BPETokenizer:
             self.id_to_tok[tid] = content
 
         merges = data["model"]["merges"]
-        self.ranks = {
-            tuple(m.split() if isinstance(m, str) else m): i
-            for i, m in enumerate(merges)
-        }
+        self.ranks = {tuple(m.split() if isinstance(m, str) else m): i for i, m in enumerate(merges)}
 
         bs = (
             list(range(ord("!"), ord("~") + 1))
@@ -121,7 +120,7 @@ class BPETokenizer:
             eos = [eid] if eid is not None else []
         if eos is None:
             eos = []
-        self.eos_ids = set(int(x) for x in (eos if isinstance(eos, list) else [eos]))
+        self.eos_ids = {int(x) for x in (eos if isinstance(eos, list) else [eos])}
         if self.eos_token is None and self.eos_ids:
             self.eos_token = self.id_to_tok.get(min(self.eos_ids))
 
@@ -152,7 +151,7 @@ class BPETokenizer:
     def _raise_exc(msg):
         raise ValueError(msg)
 
-    @functools.lru_cache(maxsize=262144)
+    @functools.lru_cache(maxsize=262144)  # noqa: B019 - one tokenizer per process: the cache is the point
     def _bpe_word(self, wb: bytes):
         toks = [self.b2u[b] for b in wb]
         ranks = self.ranks
@@ -221,7 +220,7 @@ class BPETokenizer:
                     if isinstance(fn.get("arguments"), str):
                         try:
                             fn["arguments"] = json.loads(fn["arguments"])
-                        except Exception:
+                        except Exception:  # noqa: BLE001 - any malformed arguments fall back to {}
                             fn["arguments"] = {}
                     tcc["function"] = fn
                     tcs.append(tcc)
@@ -284,15 +283,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.startswith("/v1/models"):
-            self._send_json(200, {
-                "object": "list",
-                "data": [{
-                    "id": self.server.model_name,
-                    "object": "model",
-                    "created": int(time.time()),
-                    "owned_by": "amd-plasm",
-                }],
-            })
+            self._send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self.server.model_name,
+                            "object": "model",
+                            "created": int(time.time()),
+                            "owned_by": "amd-plasm",
+                        }
+                    ],
+                },
+            )
             return
         self._passthrough("GET")
 
@@ -305,7 +309,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": f"Unknown endpoint {path}"})
             return
 
-        is_chat = (path == "/v1/chat/completions")
+        is_chat = path == "/v1/chat/completions"
         clen = int(self.headers.get("Content-Length", "0"))
         req_obj = json.loads(self.rfile.read(clen).decode("utf-8"))
 
@@ -317,7 +321,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         temperature = float(req_obj.get("temperature", 0.0))
 
         # Encode prompt -> BPE token IDs
-        if "prompt_token_ids" in req_obj and req_obj["prompt_token_ids"]:
+        if req_obj.get("prompt_token_ids"):
             prompt_ids = [int(x) for x in req_obj["prompt_token_ids"]]
         elif is_chat:
             try:
@@ -338,14 +342,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 prompt = prompt[0] if prompt else ""
             prompt_ids = tok.encode(str(prompt), add_bos=True)
 
-        be_body = json.dumps({
-            "model": model,
-            "prompt_token_ids": prompt_ids,
-            "max_tokens": max_tokens,
-            "stream": True,
-            "ignore_eos": ignore_eos,
-            "temperature": temperature,
-        }).encode("utf-8")
+        be_body = json.dumps(
+            {
+                "model": model,
+                "prompt_token_ids": prompt_ids,
+                "max_tokens": max_tokens,
+                "stream": True,
+                "ignore_eos": ignore_eos,
+                "temperature": temperature,
+            }
+        ).encode("utf-8")
 
         conn = http.client.HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=1800)
         try:
@@ -364,7 +370,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.end_headers()
 
                 def send_sse(payload_str: str):
-                    chunk = f"data: {payload_str}\n\n".encode("utf-8")
+                    chunk = f"data: {payload_str}\n\n".encode()
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
 
@@ -407,14 +413,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if piece or first_chunk:
                         first_chunk = False
                         if is_chat:
-                            delta = {"role": "assistant", "content": piece} if comp_toks <= 8 and not piece else {"content": piece}
+                            delta = (
+                                {"role": "assistant", "content": piece}
+                                if comp_toks <= 8 and not piece
+                                else {"content": piece}
+                            )
                             chunk_obj = {
-                                "id": req_id, "object": "chat.completion.chunk", "created": created, "model": model,
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model,
                                 "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                             }
                         else:
                             chunk_obj = {
-                                "id": req_id, "object": "text_completion", "created": created, "model": model,
+                                "id": req_id,
+                                "object": "text_completion",
+                                "created": created,
+                                "model": model,
                                 "choices": [{"index": 0, "text": piece, "finish_reason": None}],
                             }
                         send_sse(json.dumps(chunk_obj))
@@ -424,8 +440,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 tail = utf8_dec.decode(b"", final=True)
                 fin_choice = (
                     {"index": 0, "delta": {"content": tail} if tail else {}, "finish_reason": finish_reason}
-                    if is_chat else
-                    {"index": 0, "text": tail, "finish_reason": finish_reason}
+                    if is_chat
+                    else {"index": 0, "text": tail, "finish_reason": finish_reason}
                 )
                 fin_obj = {
                     "id": req_id,
@@ -484,13 +500,25 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 }
                 if is_chat:
                     out_obj = {
-                        "id": req_id, "object": "chat.completion", "created": created, "model": model,
-                        "choices": [{"index": 0, "message": {"role": "assistant", "content": full_text}, "finish_reason": finish_reason}],
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model,
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": full_text},
+                                "finish_reason": finish_reason,
+                            }
+                        ],
                         "usage": usage,
                     }
                 else:
                     out_obj = {
-                        "id": req_id, "object": "text_completion", "created": created, "model": model,
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model,
                         "choices": [{"index": 0, "text": full_text, "finish_reason": finish_reason}],
                         "usage": usage,
                     }
@@ -502,7 +530,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
 def main():
     ap = argparse.ArgumentParser(description="OpenAI-compatible BPE + chat_template proxy for plasm-serve")
     ap.add_argument("--model-dir", required=True, help="HuggingFace model directory containing tokenizer.json")
-    ap.add_argument("--model-name", default=None, help="Model ID reported by /v1/models (defaults to model-dir basename)")
+    ap.add_argument(
+        "--model-name", default=None, help="Model ID reported by /v1/models (defaults to model-dir basename)"
+    )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18081)
     ap.add_argument("--backend-host", default="127.0.0.1")
@@ -512,12 +542,16 @@ def main():
     model_name = args.model_name or os.path.basename(os.path.normpath(args.model_dir))
     t0 = time.monotonic()
     tok = BPETokenizer(args.model_dir)
-    print(f"Loaded BPETokenizer for {model_name} in {time.monotonic()-t0:.2f}s "
-          f"(vocab={len(tok.vocab)}, special={len(tok.added_special)}, bos={tok.bos_id}, eos={sorted(tok.eos_ids)})",
-          flush=True)
+    print(
+        f"Loaded BPETokenizer for {model_name} in {time.monotonic() - t0:.2f}s "
+        f"(vocab={len(tok.vocab)}, special={len(tok.added_special)}, bos={tok.bos_id}, eos={sorted(tok.eos_ids)})",
+        flush=True,
+    )
     srv = ProxyServer((args.host, args.port), ProxyHandler, tok, model_name, args.backend_host, args.backend_port)
-    print(f"OpenAI proxy listening on http://{args.host}:{args.port} -> {args.backend_host}:{args.backend_port}",
-          flush=True)
+    print(
+        f"OpenAI proxy listening on http://{args.host}:{args.port} -> {args.backend_host}:{args.backend_port}",
+        flush=True,
+    )
     srv.serve_forever()
 
 
