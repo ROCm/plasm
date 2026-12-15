@@ -1,7 +1,7 @@
 ; ============================================================================
 ; arch/gfx1250/engines/minimax_m31/safetensors_minimax.asm
 ; Zero-libc x86-64 NASM Multi-Shard HuggingFace Safetensors Loader
-; Target: MiniMax M3.1 Flash (amd/MiniMax-M3.1-Flash-Quark-MXFP4) on 8x gfx1250
+; Target: MiniMax M3.1 Flash (amd/MiniMax-M3.1-Flash-Quark-MXFP4) on 4x or 8x gfx1250
 ; ============================================================================
 
 bits 64
@@ -814,7 +814,9 @@ st_upload_tp_kv_pair:
     push rax
     mov rdi,rax
     mov eax,ecx
-    shr eax,1                   ; kv_h = g >> 1 (for TP8)
+%if MM_TP_SIZE == 8
+    shr eax,1                   ; only DPX replicates each KV head
+%endif
     imul rax,r13
     lea rsi,[r12 + rax]
     mov rcx,r13
@@ -1431,6 +1433,8 @@ st_load_model_dir:
     push r12
     push r13
     push r14
+    cmp esi,MM_TP_SIZE
+    jne .err
     mov r12,rdi                 ; dir_path
     mov r13d,esi                ; n_gpus
     mov r14d,edx                ; n_shards

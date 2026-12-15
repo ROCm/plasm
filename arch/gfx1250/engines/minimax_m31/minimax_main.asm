@@ -1,10 +1,11 @@
 ; ============================================================================
 ; arch/gfx1250/engines/minimax_m31/minimax_main.asm
-; Zero-libc Static ELF64 8-GPU DPX TP8/EP8 Inference Engine for MiniMax M3.1 Flash
+; Zero-libc Static ELF64 TP4/EP4 or TP8/EP8 Inference Engine for MiniMax M3.1 Flash
 ;
 ; CLI:
 ;   minimax_m31_kfd --model-dir <dir> [--prompt-ids <id,id,...>]
-;                   [--max-tokens <N>] [--dry-run]
+;                   [--max-tokens <N>] [--dry-run] [--repeat <N>] [--timings]
+;                   [--dump-hidden] (rank-0 residuals to fd 3 on first pass)
 ; ============================================================================
 
 bits 64
@@ -15,10 +16,10 @@ default rel
 
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
+extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_enqueue_sys
-extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
 extern kfd_mgpu_fini
 
@@ -34,7 +35,7 @@ extern g_st_dry_run
 %define CLOCK_MONOTONIC         1
 %define SYS_exit_group          231
 
-%define N_GPUS                  8
+%define N_GPUS                  MM_TP_SIZE
 %define KSLOT_SIZE              0x1000          ; 4096 B per kernel slot
 %define N_KERNELS               12
 %define KCODE_TOTAL             (N_KERNELS * KSLOT_SIZE)
@@ -56,11 +57,11 @@ extern g_st_dry_run
 
 ; Per-GPU activation scratch sizes (F32)
 %define SZ_HIDDEN               (MM_HIDDEN * 4)             ; 24576 B
-%define SZ_Q                    (MM_Q_DIM_PER_GPU * 4)      ; 4096 B
+%define SZ_Q                    (MM_Q_DIM_PER_GPU * 4)
 %define SZ_KV                   (MM_KV_DIM_PER_GPU * 4)     ; 512 B
 %define SZ_INTER                (MM_MOE_INTER * 4)          ; 12288 B (covers 1536, 384, 3072)
 %define SZ_ROUTER_LOGITS        (MM_N_EXPERT * 4)           ; 512 B
-%define SZ_LM_LOGITS            (MM_VOCAB_PER_GPU * 4)      ; 100032 B
+%define SZ_LM_LOGITS            (MM_VOCAB_PER_GPU * 4)
 %define SZ_KV_CACHE_LAYER       (MM_MAX_SEQ * MM_KV_PER_GPU * MM_HEAD_DIM * 4) ; 1 MiB
 %define SZ_KARG_RING            (256 * 1024)                ; 256 KiB per GPU
 
@@ -69,40 +70,40 @@ extern g_st_dry_run
 
 section .rodata
 align 64
-kbin_embed:         incbin "build/k_embed_bf16.bin"
+kbin_embed:         incbin "k_embed_bf16.bin"
 kbin_embed_end:
 align 64
-kbin_rmsnorm:       incbin "build/k_rmsnorm_gemma.bin"
+kbin_rmsnorm:       incbin "k_rmsnorm_gemma.bin"
 kbin_rmsnorm_end:
 align 64
-kbin_mxfp8:         incbin "build/k_gemv_mxfp8.bin"
+kbin_mxfp8:         incbin "k_gemv_mxfp8.bin"
 kbin_mxfp8_end:
 align 64
-kbin_mxfp4:         incbin "build/k_gemv_mxfp4.bin"
+kbin_mxfp4:         incbin "k_gemv_mxfp4.bin"
 kbin_mxfp4_end:
 align 64
-kbin_bf16:          incbin "build/k_gemv_bf16.bin"
+kbin_bf16:          incbin "k_gemv_bf16.bin"
 kbin_bf16_end:
 align 64
-kbin_f32:           incbin "build/k_gemv_f32.bin"
+kbin_f32:           incbin "k_gemv_f32.bin"
 kbin_f32_end:
 align 64
-kbin_qkrope:        incbin "build/k_qk_norm_rope_kv.bin"
+kbin_qkrope:        incbin "k_qk_norm_rope_kv.bin"
 kbin_qkrope_end:
 align 64
-kbin_gqa:           incbin "build/k_gqa_decode.bin"
+kbin_gqa:           incbin "k_gqa_decode.bin"
 kbin_gqa_end:
 align 64
-kbin_swiglu:        incbin "build/k_swigluoai.bin"
+kbin_swiglu:        incbin "k_swigluoai.bin"
 kbin_swiglu_end:
 align 64
-kbin_router:        incbin "build/k_router_topk4.bin"
+kbin_router:        incbin "k_router_topk4.bin"
 kbin_router_end:
 align 64
-kbin_ar:            incbin "build/k_allreduce_8gpu_res.bin"
+kbin_ar:            incbin "k_allreduce_8gpu_res.bin"
 kbin_ar_end:
 align 64
-kbin_argmax:        incbin "build/k_argmax_f32.bin"
+kbin_argmax:        incbin "k_argmax_f32.bin"
 kbin_argmax_end:
 
 align 8
@@ -127,10 +128,18 @@ kbin_lens:
 s_arg_model:        db '--model-dir',0
 s_arg_prompt:       db '--prompt-ids',0
 s_arg_maxtok:       db '--max-tokens',0
+s_arg_repeat:       db '--repeat',0
+s_arg_time:         db '--timings',0
+s_times:            db '[minimax-m31] phase_ns attention shared_router routed debug_residual head',0
+s_arg_dump:         db '--dump-hidden',0
 s_arg_dry:          db '--dry-run',0
 s_def_model:        db '/mnt/model/MiniMax-M3.1-Flash-Quark-MXFP4',0
 
-s_banner:           db '[minimax-m31] gfx1250 8-GPU DPX TP8/EP8 engine starting...',10,0
+%ifdef MM_SPX_TP4
+s_banner:           db '[minimax-m31] gfx1250 SPX TP4/EP4',10,0
+%else
+s_banner:           db '[minimax-m31] gfx1250 DPX TP8/EP8',10,0
+%endif
 s_err_kfd:          db '[minimax-m31] FATAL: kfd_mgpu_init failed',10,0
 s_err_st:           db '[minimax-m31] FATAL: safetensors load failed',10,0
 s_err_alloc:        db '[minimax-m31] FATAL: VRAM/GTT alloc failed',10,0
@@ -138,13 +147,20 @@ s_err_sync:         db '[minimax-m31] FATAL: GPU sync timeout',10,0
 s_tok_pre:          db '[minimax-m31] generated_ids:',0
 s_sp:               db ' ',0
 s_nl:               db 10,0
-s_perf1:            db '[minimax-m31] decode_tokens=',0
+s_perf1:            db '[minimax-m31] decode_steps=',0
 s_perf2:            db ' elapsed_ms=',0
 s_perf3:            db ' us_per_tok=',0
 s_dry_ok:           db '[minimax-m31] dry-run complete',10,0
 
 section .bss
 alignb 8
+g_decode_steps:     resq 1
+g_repeat:           resq 1
+g_timing:           resq 1
+g_time_start:       resq 1
+g_time_now:         resq 2
+g_durations:        resq 5
+g_dump_hidden:      resq 1
 g_model_dir:        resq 1
 g_max_tokens:       resd 1
 g_n_prompt:         resd 1
@@ -168,7 +184,7 @@ g_act_buf:          resq N_GPUS
 g_router_logits:    resq N_GPUS
 g_lm_logits:        resq N_GPUS
 
-; Shared coherent GTT buffers (mapped to all 8 GPUs)
+; Shared buffers (peer or coherent host memory)
 g_p_attn:           resq N_GPUS
 g_p_ffn:            resq N_GPUS
 g_local_ids:        resq N_GPUS
@@ -241,6 +257,8 @@ parse_u32:
     ja .done
     imul eax,eax,10
     add eax,ecx
+    cmp eax,MM_VOCAB
+    jae parse_prompt_csv.bad
     inc rdi
     jmp .lp
 .done:
@@ -256,16 +274,30 @@ parse_prompt_csv:
     jz .done
     cmp al,','
     jne .num
+    test r9d,r9d
+    jz .bad
     inc rdi
-    jmp .lp
+    mov al,[rdi]
+    jmp .num
 .num:
     cmp r9d,MAX_PROMPT
-    jge .done
+    jge .bad
+    cmp al,'0'
+    jb .bad
+    cmp al,'9'
+    ja .bad
     call parse_u32
     mov [r8 + r9*4],eax
     inc r9d
     jmp .lp
 .done:
+    test r9d,r9d
+    jnz .store
+.bad:
+    mov edi,64
+    mov eax,SYS_exit_group
+    syscall
+.store:
     mov [g_n_prompt],r9d
     ret
 
@@ -300,10 +332,31 @@ kdesc_va:
     add rax,[g_kcode_va]
     ret
 
+; End-to-end timing by phase includes host dispatch, synchronization and GPU work.
+; These boundaries already exist for correctness. Only time decode.
+%macro TIME_MARK 1
+    cmp byte [g_timing],0
+    je %%skip
+    cmp dword [g_decode_steps],0
+    je %%skip
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[g_time_now]
+    mov eax,SYS_clock_gettime
+    syscall
+    imul rax,[g_time_now],1000000000
+    add rax,[g_time_now+8]
+%if %1 >= 0
+    mov rdx,rax
+    sub rdx,[g_time_start]
+    add [g_durations + 8*%1],rdx
+%endif
+    mov [g_time_start],rax
+%%skip:
+%endmacro
+
 ; sync_check(): kick all & sync all, exit on error
 sync_check:
-    call kfd_mgpu_kick_all
-    call kfd_mgpu_sync_all
+    call kfd_mgpu_sync_all         ; includes the kick
     test rax,rax
     jz .ok
     lea rdi,[s_err_sync]
@@ -330,7 +383,8 @@ forward_one_token:
     mov [rsp+0],edi
     mov [rsp+4],esi
 
-    ; 1. Embedding lookup on all 8 GPUs
+    TIME_MARK -1
+    ; 1. Embedding lookup on all GPUs
     xor ebx,ebx
 .emb_lp:
     mov edi,ebx
@@ -397,83 +451,39 @@ forward_one_token:
     mov r9d,32
     call kfd_mgpu_enqueue
 
-    ; Q proj (MXFP8 [1024, 6144])
+    ; One dispatch for Q/K/V. Descriptors share the normalized input.
+    ; First record is a standard GEMV, subsequent records are 32B each.
+    %macro PROJECTION 4
+        lea rcx,[%2]
+        mov r8,[rcx + rbx*8]
+        mov [rdx + %1],r8
+        mov r8,[r13 + MiniMaxLayer.%3 %+ _w]
+        mov [rdx + %1 + 8],r8
+        mov r8,[r13 + MiniMaxLayer.%3 %+ _s]
+        mov [rdx + %1 + 16],r8
+        %if %1 == 0
+            lea rcx,[g_normed]
+            mov r8,[rcx + rbx*8]
+            mov [rdx + 24],r8
+            mov dword [rdx + 32],%4
+            mov dword [rdx + 36],MM_HIDDEN
+            mov qword [rdx + 40],0
+        %else
+            mov dword [rdx + %1 + 24],%4
+        %endif
+    %endmacro
     mov edi,ebx
-    mov esi,64
+    mov esi,128
     call karg_alloc
     mov rdx,rax
-    lea rcx,[g_q_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov r8,[r13 + MiniMaxLayer.q_proj_w]
-    mov [rdx + 0x08],r8
-    mov r8,[r13 + MiniMaxLayer.q_proj_s]
-    mov [rdx + 0x10],r8
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov dword [rdx + 0x20],MM_Q_DIM_PER_GPU
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0
+    PROJECTION  0, g_q_buf, q_proj, MM_Q_DIM_PER_GPU
+    PROJECTION 48, g_k_buf, k_proj, MM_KV_DIM_PER_GPU
+    PROJECTION 80, g_v_buf, v_proj, MM_KV_DIM_PER_GPU
     mov edi,KID_GEMV_MXFP8
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
-    mov ecx,(MM_Q_DIM_PER_GPU * 32)
-    mov r8d,32
-    xor r9d,r9d
-    call kfd_mgpu_enqueue
-
-    ; K proj (MXFP8 [128, 6144])
-    mov edi,ebx
-    mov esi,64
-    call karg_alloc
-    mov rdx,rax
-    lea rcx,[g_k_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov r8,[r13 + MiniMaxLayer.k_proj_w]
-    mov [rdx + 0x08],r8
-    mov r8,[r13 + MiniMaxLayer.k_proj_s]
-    mov [rdx + 0x10],r8
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov dword [rdx + 0x20],MM_KV_DIM_PER_GPU
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0
-    mov edi,KID_GEMV_MXFP8
-    call kdesc_va
-    mov rsi,rax
-    mov edi,ebx
-    mov ecx,(MM_KV_DIM_PER_GPU * 32)
-    mov r8d,32
-    xor r9d,r9d
-    call kfd_mgpu_enqueue
-
-    ; V proj (MXFP8 [128, 6144])
-    mov edi,ebx
-    mov esi,64
-    call karg_alloc
-    mov rdx,rax
-    lea rcx,[g_v_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov r8,[r13 + MiniMaxLayer.v_proj_w]
-    mov [rdx + 0x08],r8
-    mov r8,[r13 + MiniMaxLayer.v_proj_s]
-    mov [rdx + 0x10],r8
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov dword [rdx + 0x20],MM_KV_DIM_PER_GPU
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0
-    mov edi,KID_GEMV_MXFP8
-    call kdesc_va
-    mov rsi,rax
-    mov edi,ebx
-    mov ecx,(MM_KV_DIM_PER_GPU * 32)
+    mov ecx,((MM_Q_DIM_PER_GPU + 2*MM_KV_DIM_PER_GPU)*32)
     mov r8d,32
     xor r9d,r9d
     call kfd_mgpu_enqueue
@@ -541,7 +551,7 @@ forward_one_token:
     xor r9d,r9d
     call kfd_mgpu_enqueue
 
-    ; O proj (MXFP8 [6144, 1024]) -> g_p_attn[ebx] (system scope for 8-GPU AR!)
+    ; O proj (MXFP8) -> g_p_attn[ebx] (system scope for AR!)
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -573,8 +583,9 @@ forward_one_token:
     jl .attn_lp
 
     call sync_check
+    TIME_MARK 0
 
-    ; --- 2b. 8-GPU AllReduce + Residual + Post-Attn GemmaRMSNorm ---
+    ; --- 2b. AllReduce + Residual + Post-Attn GemmaRMSNorm ---
     xor ebx,ebx
 .ar1_lp:
     mov edi,ebx
@@ -582,7 +593,7 @@ forward_one_token:
     call st_get_layer
     mov r13,rax
 
-    ; AllReduce g_p_attn[0..7] + hidden -> hidden
+    ; AllReduce g_p_attn[all ranks] + hidden -> hidden
     mov edi,ebx
     mov esi,128
     call karg_alloc
@@ -599,7 +610,7 @@ forward_one_token:
     inc r9d
     cmp r9d,N_GPUS
     jl .cp_p1
-    mov dword [rdx + 0x50],MM_HIDDEN
+    mov dword [rdx + 0x10 + N_GPUS*8],MM_HIDDEN
     mov edi,KID_ALLREDUCE_RES
     call kdesc_va
     mov rsi,rax
@@ -633,64 +644,25 @@ forward_one_token:
     mov r9d,32
     call kfd_mgpu_enqueue
 
-    ; Dense MLP (L0..2, inter=1536) OR Shared Expert (L3..59, inter=384)
+    ; Dense MLP (L0..2) OR Shared Expert (L3..59)
     mov r14d,MM_DENSE_INTER_GPU
     cmp dword [r13 + MiniMaxLayer.is_moe],0
     je .got_inter
     mov r14d,MM_SHARED_INTER_GPU
 .got_inter:
-    ; gate_proj
+    ; Gate and up projections occupy consecutive row ranges.
     mov edi,ebx
-    mov esi,64
+    mov esi,128
     call karg_alloc
     mov rdx,rax
-    lea rcx,[g_gate_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov r8,[r13 + MiniMaxLayer.mlp_gate_w]
-    mov [rdx + 0x08],r8
-    mov r8,[r13 + MiniMaxLayer.mlp_gate_s]
-    mov [rdx + 0x10],r8
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov [rdx + 0x20],r14d
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0
+    PROJECTION  0, g_gate_buf, mlp_gate, r14d
+    PROJECTION 48, g_up_buf,   mlp_up,   r14d
     mov edi,KID_GEMV_MXFP8
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
     mov ecx,r14d
-    shl ecx,5
-    mov r8d,32
-    xor r9d,r9d
-    call kfd_mgpu_enqueue
-
-    ; up_proj
-    mov edi,ebx
-    mov esi,64
-    call karg_alloc
-    mov rdx,rax
-    lea rcx,[g_up_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov r8,[r13 + MiniMaxLayer.mlp_up_w]
-    mov [rdx + 0x08],r8
-    mov r8,[r13 + MiniMaxLayer.mlp_up_s]
-    mov [rdx + 0x10],r8
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov [rdx + 0x20],r14d
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0
-    mov edi,KID_GEMV_MXFP8
-    call kdesc_va
-    mov rsi,rax
-    mov edi,ebx
-    mov ecx,r14d
-    shl ecx,5
+    shl ecx,6                    ; two projections, 32 lanes per row
     mov r8d,32
     xor r9d,r9d
     call kfd_mgpu_enqueue
@@ -806,6 +778,7 @@ forward_one_token:
     jl .ar1_lp
 
     call sync_check
+    TIME_MARK 1
 
     ; --- 2c. If MoE layer: run local active routed experts (MXFP4) and accumulate into g_p_ffn[g] ---
     cmp r12d,MM_N_DENSE_LAYERS
@@ -822,76 +795,50 @@ forward_one_token:
 .moe_slot_lp:
     lea rcx,[g_local_ids]
     mov r8,[rcx + rbx*8]
-    mov eax,[r8 + r14*4]        ; local expert id (0..15 or -1)
+    mov eax,[r8 + r14*4]        ; local expert id (0..experts_per_gpu-1 or -1)
     test eax,eax
     js .moe_slot_nxt
+    cmp eax,MM_EXPERTS_PER_GPU
+    jae .invalid_route
     mov r15d,eax                ; r15d = local_e
     lea rcx,[g_local_w]
     mov r8,[rcx + rbx*8]
     mov ebp,[r8 + r14*4]        ; ebp = f32 router weight
 
-    ; w1 (MXFP4 [3072, 6144]): stride_w = 3072*3072, stride_s = 3072*192
+    ; Gate and up are separate arrays, both indexed by the same local ID.
     mov edi,ebx
-    mov esi,64
+    mov esi,128
     call karg_alloc
     mov rdx,rax
-    lea rcx,[g_gate_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov rax,r15
-    imul rax,rax,(MM_MOE_INTER * (MM_HIDDEN / 2))
-    add rax,[r13 + MiniMaxLayer.exp_w1_w]
-    mov [rdx + 0x08],rax
-    mov rax,r15
-    imul rax,rax,(MM_MOE_INTER * (MM_HIDDEN / 32))
-    add rax,[r13 + MiniMaxLayer.exp_w1_s]
-    mov [rdx + 0x10],rax
+    imul r9,r15,(MM_MOE_INTER * (MM_HIDDEN / 2))
+    imul r10,r15,(MM_MOE_INTER * (MM_HIDDEN / 32))
+    %macro EXPERT_PROJECTION 3
+        lea rcx,[%2]
+        mov r8,[rcx + rbx*8]
+        mov [rdx + %1],r8
+        mov rax,[r13 + MiniMaxLayer.%3 %+ _w]
+        add rax,r9
+        mov [rdx + %1 + 8],rax
+        mov rax,[r13 + MiniMaxLayer.%3 %+ _s]
+        add rax,r10
+        mov [rdx + %1 + 16],rax
+    %endmacro
+    EXPERT_PROJECTION  0, g_gate_buf, exp_w1
+    EXPERT_PROJECTION 48, g_up_buf,   exp_w3
     lea rcx,[g_normed]
     mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov dword [rdx + 0x20],MM_MOE_INTER
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0x3F800000 ; 1.0f
-    mov dword [rdx + 0x2C],0
+    mov [rdx + 24],r8
+    mov dword [rdx + 32],MM_MOE_INTER
+    mov dword [rdx + 36],MM_HIDDEN
+    mov qword [rdx + 40],0x3F800000
+    mov dword [rdx + 72],MM_MOE_INTER
     mov edi,KID_GEMV_MXFP4
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
-    mov ecx,(MM_MOE_INTER * 32)
+    mov ecx,(MM_MOE_INTER * 64)
     mov r8d,32
-    mov r9d,32
-    call kfd_mgpu_enqueue
-
-    ; w3 (MXFP4 [3072, 6144])
-    mov edi,ebx
-    mov esi,64
-    call karg_alloc
-    mov rdx,rax
-    lea rcx,[g_up_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    mov rax,r15
-    imul rax,rax,(MM_MOE_INTER * (MM_HIDDEN / 2))
-    add rax,[r13 + MiniMaxLayer.exp_w3_w]
-    mov [rdx + 0x08],rax
-    mov rax,r15
-    imul rax,rax,(MM_MOE_INTER * (MM_HIDDEN / 32))
-    add rax,[r13 + MiniMaxLayer.exp_w3_s]
-    mov [rdx + 0x10],rax
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x18],r8
-    mov dword [rdx + 0x20],MM_MOE_INTER
-    mov dword [rdx + 0x24],MM_HIDDEN
-    mov dword [rdx + 0x28],0x3F800000
-    mov dword [rdx + 0x2C],0
-    mov edi,KID_GEMV_MXFP4
-    call kdesc_va
-    mov rsi,rax
-    mov edi,ebx
-    mov ecx,(MM_MOE_INTER * 32)
-    mov r8d,32
-    mov r9d,32
+    xor r9d,r9d
     call kfd_mgpu_enqueue
 
     ; swigluoai (3072)
@@ -947,7 +894,7 @@ forward_one_token:
     mov edi,ebx
     mov ecx,(MM_HIDDEN * 32)
     mov r8d,32
-    mov r9d,32
+    xor r9d,r9d
     call kfd_mgpu_enqueue_sys
 
 .moe_slot_nxt:
@@ -960,9 +907,10 @@ forward_one_token:
     jl .moe_gpu_lp
 
     call sync_check
+    TIME_MARK 2
 
 .do_ffn_ar:
-    ; --- 2d. 8-GPU AllReduce g_p_ffn[0..7] + hidden -> hidden ---
+    ; --- 2d. AllReduce g_p_ffn[all ranks] + hidden -> hidden ---
     xor ebx,ebx
 .ar2_lp:
     mov edi,ebx
@@ -981,7 +929,7 @@ forward_one_token:
     inc r9d
     cmp r9d,N_GPUS
     jl .cp_p2
-    mov dword [rdx + 0x50],MM_HIDDEN
+    mov dword [rdx + 0x10 + N_GPUS*8],MM_HIDDEN
     mov edi,KID_ALLREDUCE_RES
     call kdesc_va
     mov rsi,rax
@@ -994,12 +942,34 @@ forward_one_token:
     cmp ebx,N_GPUS
     jl .ar2_lp
 
+    ; Each rank consumes its own reduced hidden state. Queue the next
+    ; attention (or LM head) behind it. The attention sync precedes reuse
+    ; of g_p_ffn. Debug reads alone need a separate host wait.
+    cmp byte [g_dump_hidden],0
+    je .next_layer
     call sync_check
-
+    TIME_MARK 3
+    mov eax,1
+    mov edi,3
+    mov rsi,[g_hidden]
+    mov edx,SZ_HIDDEN
+    syscall
+    cmp rax,SZ_HIDDEN
+    jne .invalid_route
+.next_layer:
     inc dword [rsp+8]
     jmp .layer_lp
 
 .layers_done:
+    ; During prefill, only the last token needs logits.
+    mov eax,[rsp+4]
+    inc eax
+    cmp eax,[g_n_prompt]
+    jae .head
+    call sync_check
+    xor eax,eax
+    jmp .return
+.head:
     ; 3. Final GemmaRMSNorm + LM Head BF16 GEMV + Local Argmax
     xor ebx,ebx
 .lm_lp:
@@ -1027,7 +997,7 @@ forward_one_token:
     mov r9d,32
     call kfd_mgpu_enqueue
 
-    ; LM head BF16 GEMV [25008, 6144]
+    ; LM head BF16 GEMV
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1052,7 +1022,7 @@ forward_one_token:
     xor r9d,r9d
     call kfd_mgpu_enqueue
 
-    ; Local argmax over 25008 logits
+    ; Local argmax over local logits
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1084,8 +1054,9 @@ forward_one_token:
     jl .lm_lp
 
     call sync_check
+    TIME_MARK 4
 
-    ; Host-side 8-GPU global argmax
+    ; Host-side global argmax
     lea rcx,[g_argmax_val]
     lea rdx,[g_argmax_idx]
     mov rax,[rcx]
@@ -1107,6 +1078,9 @@ forward_one_token:
     jl .gm_lp
 
     mov eax,r15d
+    cmp eax,MM_VOCAB
+    jae .invalid_route
+.return:
     add rsp,24
     pop r15
     pop r14
@@ -1119,12 +1093,18 @@ forward_one_token:
 ; ============================================================================
 ; _start
 ; ============================================================================
+.invalid_route:
+    mov edi,3
+    mov eax,SYS_exit_group
+    syscall
+
 _start:
     mov r12,[rsp]               ; argc
     lea r13,[rsp+8]             ; argv
 
     lea rax,[s_def_model]
     mov [g_model_dir],rax
+    mov dword [g_repeat],1
     mov dword [g_max_tokens],32
     mov dword [g_n_prompt],1
     mov dword [g_prompt_ids],MM_BOS_ID
@@ -1140,7 +1120,7 @@ _start:
     jz .chk_p
     inc rbx
     cmp rbx,r12
-    jge .arg_done
+    jge .bad_args
     mov rax,[r13 + rbx*8]
     mov [g_model_dir],rax
     jmp .arg_nxt
@@ -1152,7 +1132,7 @@ _start:
     jz .chk_m
     inc rbx
     cmp rbx,r12
-    jge .arg_done
+    jge .bad_args
     mov rdi,[r13 + rbx*8]
     call parse_prompt_csv
     jmp .arg_nxt
@@ -1164,11 +1144,13 @@ _start:
     jz .chk_d
     inc rbx
     cmp rbx,r12
-    jge .arg_done
+    jge .bad_args
     mov rdi,[r13 + rbx*8]
     call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
     cmp eax,MAX_GEN
-    jle .set_m
+    jbe .set_m
     mov eax,MAX_GEN
 .set_m:
     mov [g_max_tokens],eax
@@ -1178,11 +1160,47 @@ _start:
     lea rsi,[s_arg_dry]
     call str_eq
     test eax,eax
-    jz .arg_nxt
+    jz .chk_dump
     mov dword [g_st_dry_run],1
+    jmp .arg_nxt
+.chk_dump:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_dump]
+    call str_eq
+    test eax,eax
+    jz .chk_time
+    mov byte [g_dump_hidden],1
+    jmp .arg_nxt
+.chk_time:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_time]
+    call str_eq
+    test eax,eax
+    jz .chk_repeat
+    mov byte [g_timing],1
+    jmp .arg_nxt
+.chk_repeat:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_repeat]
+    call str_eq
+    test eax,eax
+    jz .bad_args
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    test eax,eax
+    jz .bad_args
+    mov [g_repeat],eax
 .arg_nxt:
     inc rbx
     jmp .arg_lp
+.bad_args:
+    mov edi,64
+    jmp .exit
 .arg_done:
 
     lea rdi,[s_banner]
@@ -1191,7 +1209,7 @@ _start:
     cmp dword [g_st_dry_run],0
     jne .load_weights
 
-    ; Init 8 GPUs
+    ; Init GPUs
     mov edi,N_GPUS
     call kfd_mgpu_init
     test rax,rax
@@ -1224,7 +1242,7 @@ _start:
     cmp ebx,N_KERNELS
     jl .kcp_lp
 
-    ; Allocate per-GPU scratch & shared coherent buffers
+    ; Allocate per-GPU scratch and shared buffers
     xor ebx,ebx
 .buf_lp:
     %macro ALLOC_VRAM 2
@@ -1259,9 +1277,26 @@ _start:
     ALLOC_VRAM g_router_logits, SZ_ROUTER_LOGITS
     ALLOC_VRAM g_lm_logits,     SZ_LM_LOGITS
 
-    ALLOC_SH   g_karg_base,     SZ_KARG_RING
-    ALLOC_SH   g_p_attn,        SZ_HIDDEN
-    ALLOC_SH   g_p_ffn,         SZ_HIDDEN
+    ALLOC_VRAM g_karg_base,     SZ_KARG_RING
+    ; Keep partial sums local to their producer. Only the reduction reads peers.
+    %macro ALLOC_PARTIAL 1
+%ifdef MM_SPX_TP4
+    mov edi,ebx
+    mov esi,SZ_HIDDEN
+    call kfd_mgpu_alloc_vram_p2p
+    test rax,rax
+    jnz %%save
+%endif
+    mov edi,SZ_HIDDEN
+    call kfd_mgpu_alloc_shared
+    test rax,rax
+    jz .alloc_err
+%%save:
+    lea rcx,[%1]
+    mov [rcx + rbx*8],rax
+    %endmacro
+    ALLOC_PARTIAL g_p_attn
+    ALLOC_PARTIAL g_p_ffn
     ALLOC_SH   g_local_ids,     64
     ALLOC_SH   g_local_w,       64
     ALLOC_SH   g_argmax_val,    64
@@ -1318,6 +1353,12 @@ _start:
     jmp .exit
 
 .run_decode:
+    ; Prefill from position zero overwrites every KV entry read on each pass.
+    mov dword [g_decode_steps],0
+    lea rdi,[g_durations]
+    xor eax,eax
+    mov ecx,5
+    rep stosq
     ; Prefill prompt tokens 0..n_prompt-1
     xor r14d,r14d               ; pos = 0
     xor r15d,r15d               ; next_tok
@@ -1333,7 +1374,7 @@ _start:
     jmp .pf_lp
 .pf_done:
 
-    ; Time greedy decode of g_max_tokens tokens
+    ; Time only forward passes after the first token produced by prefill
     mov edi,CLOCK_MONOTONIC
     lea rsi,[g_ts0]
     mov eax,SYS_clock_gettime
@@ -1345,17 +1386,18 @@ _start:
     jge .dec_done
     lea rcx,[g_gen_ids]
     mov [rcx + rbx*4],r15d
+    inc ebx
+    cmp ebx,[g_max_tokens]
+    jae .dec_done
     cmp r15d,MM_EOS_ID
-    je .dec_eos
+    je .dec_done
+    inc dword [g_decode_steps]
     mov edi,r15d
     mov esi,r14d
     call forward_one_token
     mov r15d,eax
     inc r14d
-    inc ebx
     jmp .dec_lp
-.dec_eos:
-    inc ebx
 .dec_done:
     mov r12d,ebx                ; generated count
 
@@ -1364,6 +1406,23 @@ _start:
     mov eax,SYS_clock_gettime
     syscall
 
+    cmp byte [g_timing],0
+    je .no_times
+    lea rdi,[s_times]
+    call write_cstr
+    xor ebx,ebx
+.print_times:
+    lea rdi,[s_sp]
+    call write_cstr
+    lea rcx,[g_durations]
+    mov rdi,[rcx+rbx*8]
+    call write_u64
+    inc ebx
+    cmp ebx,5
+    jb .print_times
+    lea rdi,[s_nl]
+    call write_cstr
+.no_times:
     ; Print generated token IDs
     lea rdi,[s_tok_pre]
     call write_cstr
@@ -1392,7 +1451,7 @@ _start:
 
     lea rdi,[s_perf1]
     call write_cstr
-    mov edi,r12d
+    mov edi,[g_decode_steps]
     call write_u64
     lea rdi,[s_perf2]
     call write_cstr
@@ -1408,17 +1467,23 @@ _start:
     xor edx,edx
     mov rcx,1000
     div rcx                     ; elapsed_us
-    test r12d,r12d
+    mov ecx,[g_decode_steps]
+    test ecx,ecx
     jz .zero_tok
     xor edx,edx
-    mov ecx,r12d
     div rcx
+    jmp .duration_done
 .zero_tok:
+    xor eax,eax
+.duration_done:
     mov rdi,rax
     call write_u64
     lea rdi,[s_nl]
     call write_cstr
 
+    mov byte [g_dump_hidden],0
+    dec dword [g_repeat]
+    jnz .run_decode
     xor edi,edi
 .exit_fini:
     push rdi
