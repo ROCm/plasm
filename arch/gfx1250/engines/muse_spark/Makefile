@@ -1,7 +1,15 @@
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
 ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 SPX_TP4 ?= 0
 CB_PROFILE ?= 0
@@ -154,16 +162,16 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/k_lxe_moe_gu_v3_pipe.bin: kernels/k_lxe_moe_gu_v3_pipe.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc Makefile | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -DTILE_ORDER=1 -DTDM_SCALE_FLAGS=TDM_FLAG_DEFAULT -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -DTILE_ORDER=1 -DTDM_SCALE_FLAGS=TDM_FLAG_DEFAULT -f bin $< -o $@
 
 # The engine launches KID 123 with 2 waves/WG and 45056 B of LDS (muse_main.asm .dn_flag_done).
 # That is WAVES_PER_WG=2, STAGES=4, WS_PAD=0: 2 * (4*4608 + 4096). The kernel default WS_PAD=1
 # needs 46080 B and must not be paired with that launch.
 $(BUILD)/k_lxe_moe_dn_v3_pipe.bin: kernels/k_lxe_moe_dn_v3_pipe.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc Makefile | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -DWAVES_PER_WG=2 -DSTAGES=4 -DWS_PAD=0 -DPOLL_BEFORE_TDM=0 -DTILE_ORDER=1 -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -DWAVES_PER_WG=2 -DSTAGES=4 -DWS_PAD=0 -DPOLL_BEFORE_TDM=0 -DTILE_ORDER=1 -f bin $< -o $@
 
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc Makefile | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
@@ -177,7 +185,7 @@ $(BUILD)/muse_main.o: muse_main.asm muse_consts.inc $(ROOT)/arch/gfx1250/runtime
 $(DFLASH2_OBJS): dflash2_objs
 
 dflash2_objs:
-	$(MAKE) -C dflash2 SPX_TP4=$(SPX_TP4) build/dflash2_runner.o build/safetensors_dflash2.o kernel-bins
+	$(MAKE) -C dflash2 ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) build/dflash2_runner.o build/safetensors_dflash2.o kernel-bins
 
 $(TOP_SERVE_OBJS): top_serving_objs
 
@@ -187,7 +195,7 @@ top_serving_objs:
 $(MUSE_SERVE_OBJS): serving_objs
 
 serving_objs:
-	$(MAKE) -C serving SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
+	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^

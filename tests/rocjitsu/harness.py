@@ -34,10 +34,12 @@ ARCH_TO_PROFILE = {
     "gfx950": "mi350x",
     "gfx1250": "mi450x",
 }
+ARCH_TO_PROFILE["gfx1250-strict"] = ARCH_TO_PROFILE["gfx1250"]
 
 ARCH_TO_GFX_VER = {
     "gfx950": 90500,
     "gfx1250": 120500,
+    "gfx1250-strict": 120500,
 }
 
 # AMDKFD ioctl command numbers (linux/kfd_ioctl.h)
@@ -130,6 +132,7 @@ def assemble_nasm(
     asm_path: str | Path,
     out_bin: str | Path | None = None,
     include_dirs: Sequence[str | Path] | None = None,
+    defines: Sequence[str] | None = None,
 ) -> Path:
     """Assemble a plasm `.asm` kernel into a raw `.bin` file using NASM."""
     asm_path = Path(asm_path).resolve()
@@ -145,11 +148,14 @@ def assemble_nasm(
         out_path.parent.mkdir(parents=True, exist_ok=True)
 
     cmd = ["nasm", "-Wall", "-Werror", "-f", "bin"]
-    inc_list = [TOOLCHAIN_DIR, asm_path.parent]
+    inc_list = [TOOLCHAIN_DIR / "isa", TOOLCHAIN_DIR, asm_path.parent]
     if include_dirs:
         inc_list.extend(Path(d).resolve() for d in include_dirs)
     for inc in inc_list:
         cmd.extend(["-I", str(inc) + "/"])
+    if defines:
+        for d in defines:
+            cmd.append(f"-D{d}")
     cmd.extend([str(asm_path), "-o", str(out_path)])
 
     r = subprocess.run(cmd, cwd=str(asm_path.parent), capture_output=True, text=True, check=False)
@@ -164,7 +170,7 @@ def verify_objdump(bin_path: str | Path, arch: str, skip_desc: int = 256) -> Non
     objdump = shutil.which("llvm-objdump") or os.path.join(
         os.environ.get("LLVM_BIN", "/opt/rocm/llvm/bin"), "llvm-objdump"
     )
-    script = TOOLCHAIN_DIR / ("rdna.py" if arch == "gfx950" else "amdgpu.py")
+    script = TOOLCHAIN_DIR / "verify" / ("rdna.py" if arch == "gfx950" else "amdgpu.py")
     r = subprocess.run(
         [
             sys.executable,

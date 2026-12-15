@@ -1,7 +1,15 @@
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
 ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 
 GLM_KERNELS := \
@@ -37,16 +45,16 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/k_glm_%.bin: kernels/k_glm_%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/k_gemv_mxfp4.bin: ../muse_spark/kernels/k_gemv_mxfp4.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/k_allreduce_8gpu.bin: ../muse_spark/kernels/k_allreduce_8gpu.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/k_ergo_router.bin: ../ergo/kernels/k_ergo_router.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@

@@ -11,6 +11,10 @@
 ; - v_wmma_f32_16x16x64_fp8_fp8 (64-bit, FP8 attention / KV)
 ; ============================================================================
 
+%ifndef GFX1250_STRICT
+%define GFX1250_STRICT 0
+%endif
+
 %include "rdna4_gfx12.inc"
 
 ; --- 64-byte HSA kernel_descriptor_t (gfx1250-strict / Wave32) ---

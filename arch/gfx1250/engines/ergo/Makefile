@@ -1,7 +1,16 @@
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
 ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
+OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 
 ERGO_KERNELS := \
 	k_ergo_rmsnorm \
@@ -35,10 +44,10 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/k_ergo_%.bin: kernels/k_ergo_%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/%.bin: ../muse_spark/kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@

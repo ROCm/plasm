@@ -1,7 +1,15 @@
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
 ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
 
 GLM_KERNELS := \
 	k_glm_rmsnorm_bf16w \
@@ -41,7 +49,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/k_glm_%.bin: kernels/k_glm_%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
@@ -57,11 +65,12 @@ $(BUILD)/glm53_flash_kfd: $(BUILD)/glm53_main.o $(BUILD)/safetensors_glm53.o $(B
 	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
 
 verify-isa: $(ALL_BINS)
-	@OBJDUMP=$${LLVM_OBJDUMP:-$$(command -v llvm-objdump || echo /opt/rocm/llvm/bin/llvm-objdump)}; \
+	@OBJDUMP_BIN="$(OBJDUMP)"; \
+	if [ -z "$$OBJDUMP_BIN" ]; then OBJDUMP_BIN="$${LLVM_OBJDUMP:-$$(command -v llvm-objdump || echo /opt/rocm/llvm/bin/llvm-objdump)}"; fi; \
 	PASS=0; TOTAL=0; \
 	for b in $(ALL_BINS); do \
 		TOTAL=$$((TOTAL+1)); \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py "$$b" --arch $(ARCH) --skip-desc 256 --objdump "$$OBJDUMP" >/dev/null || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py "$$b" --arch $(ARCH) --skip-desc 256 --objdump "$$OBJDUMP_BIN" >/dev/null || exit 1; \
 		PASS=$$((PASS+1)); \
 	done; \
 	echo "ISA_VERIFY_OK: $$PASS/$$TOTAL PASS (0 invalid on $(ARCH))"

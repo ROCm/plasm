@@ -1,7 +1,15 @@
 ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
 ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 SPX_TP4 ?= 0
 EXTRA_NASM :=
@@ -50,7 +58,7 @@ $(BUILD):
 	$(MAKE) -C .. build/kfd_mgpu.o
 
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/safetensors_dflash2.o: safetensors_dflash2.asm dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) $(NASM_ELF_FLAGS) $< -o $@

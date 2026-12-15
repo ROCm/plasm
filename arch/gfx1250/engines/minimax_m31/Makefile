@@ -10,7 +10,15 @@ EXTRA_NASM_FLAGS += -DMM_SPX_TP4
 else ifneq ($(SPX_TP4),0)
 $(error SPX_TP4 must be 0 or 1)
 endif
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
 ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 
 KERNELS := \
@@ -59,7 +67,7 @@ $(BUILD)/k_gemv_mxfp4.bin $(BUILD)/k_gemv_mxfp8.bin \
 $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin $(BUILD)/k_moe_dn_accum_mxfp4.bin: kernels/mx_dot.inc
 
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
@@ -100,7 +108,7 @@ $(BUILD)/bench_gemv: bench_gemv.c reference.c $(BUILD)/kfd_mgpu.o | $(BUILD)
 	$(CC) -O3 -Wall -Wextra -march=native -fopenmp -no-pie $^ -lm -o $@
 
 $(BUILD)/k_verify_%.bin: kernels/k_verify_mxfp4.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -DN=$(word 1,$(subst x, ,$*)) -DK=$(word 2,$(subst x, ,$*)) -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -DN=$(word 1,$(subst x, ,$*)) -DK=$(word 2,$(subst x, ,$*)) -f bin $< -o $@
 
 $(BUILD)/bench_verify: bench_verify.c $(BUILD)/kfd_mgpu.o | $(BUILD)
 	$(CC) -O3 -Wall -Wextra -no-pie $^ -lm -o $@

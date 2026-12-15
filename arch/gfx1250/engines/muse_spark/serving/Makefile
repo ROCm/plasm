@@ -2,6 +2,15 @@ ROOT := ../../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM      ?= nasm
 TOP_SERVE := $(ROOT)/serving
+TARGET ?=
+ifneq ($(TARGET),)
+ARCH := $(TARGET)
+endif
+ARCH ?= gfx1250
+STRICT_NASM_FLAGS :=
+ifeq ($(ARCH),gfx1250-strict)
+STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
+endif
 SPX_TP4   ?= 0
 CB_PROFILE ?= 0
 EXTRA_NASM :=
@@ -12,7 +21,7 @@ ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
 endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
-KFLAGS    := -f bin -Wall -Werror -I $(ROOT)/toolchain/isa $(EXTRA_NASM)
+KFLAGS    := -f bin -Wall -Werror -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
 
 MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
 BUILD     := build

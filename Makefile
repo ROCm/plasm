@@ -21,7 +21,14 @@ G1250 := arch/gfx1250
 G1151 := arch/gfx1151
 G950  := arch/gfx950
 
-.PHONY: all verify verify-gfx950 verify-gfx1201 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal \
+TARGET ?=
+ifneq ($(TARGET),)
+G1250_ARCH := $(TARGET)
+else
+G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
+endif
+
+.PHONY: all verify verify-gfx950 verify-gfx1201 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-serving verify-baremetal \
         test-cpu gfx1151 clean
 
 all: verify
@@ -55,15 +62,18 @@ verify-gfx1201:
 
 # muse_spark links the top-level serving objects: build them first, not in parallel with verify-serving
 verify-gfx1250: verify-serving
-	$(MAKE) -C $(G1250)/tests/smoke all verify OBJDUMP=$(LLVM)/llvm-objdump
-	$(MAKE) -C $(G1250)/engines/muse_spark all verify OBJDUMP=$(LLVM)/llvm-objdump
-	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify OBJDUMP=$(LLVM)/llvm-objdump
-	$(MAKE) -C $(G1250)/engines/muse_spark/serving all
-	$(MAKE) -C $(G1250)/engines/ergo all
-	$(MAKE) -C $(G1250)/engines/glm53_744b all verify OBJDUMP=$(OBJDUMP)
-	$(MAKE) -C $(G1250)/engines/glm53_flash all bins verify-isa OBJDUMP=$(OBJDUMP)
-	$(MAKE) -C $(G1250)/engines/kimi_k3 all kernels verify OBJDUMP=$(OBJDUMP)
-	$(MAKE) -C $(G1250)/engines/minimax_m31 all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G1250)/tests/smoke all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
+	$(MAKE) -C $(G1250)/engines/muse_spark all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
+	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
+	$(MAKE) -C $(G1250)/engines/muse_spark/serving all ARCH=$(G1250_ARCH)
+	$(MAKE) -C $(G1250)/engines/ergo all ARCH=$(G1250_ARCH)
+	$(MAKE) -C $(G1250)/engines/glm53_744b all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G1250)/engines/glm53_flash all bins verify-isa ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G1250)/engines/kimi_k3 all kernels verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G1250)/engines/minimax_m31 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
+
+verify-gfx1250-strict:
+	$(MAKE) verify-gfx1250 TARGET=gfx1250-strict OBJDUMP=$(OBJDUMP)
 
 verify-gfx1151:
 	bash $(G1151)/engines/qwen4ctx/build_qsa.sh

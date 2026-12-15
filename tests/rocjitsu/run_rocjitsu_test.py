@@ -28,6 +28,7 @@ from tests.rocjitsu.harness import run_under_mirage
 DEFAULT_SUITES = {
     "gfx950": str(REPO_ROOT / "tests/rocjitsu/test_gfx950_kernels.py"),
     "gfx1250": str(REPO_ROOT / "tests/rocjitsu/test_gfx1250_kernels.py"),
+    "gfx1250-strict": str(REPO_ROOT / "tests/rocjitsu/test_gfx1250_kernels.py"),
 }
 
 
@@ -35,7 +36,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Run plasm AMDGPU kernel tests on CPU via rocjitsu.")
     ap.add_argument(
         "--arch",
-        choices=["all", "gfx950", "gfx1250"],
+        choices=["all", "gfx950", "gfx1250", "gfx1250-strict"],
         default="all",
         help="Target AMDGPU architecture to emulate (default: all).",
     )
@@ -70,12 +71,18 @@ def main() -> int:
 
     arches = ["gfx950", "gfx1250"] if args.arch == "all" else [args.arch]
     if extra and len(arches) > 1:
-        ap.error("Specify --arch gfx950 or --arch gfx1250 when passing custom pytest args.")
+        ap.error("Specify --arch gfx950, gfx1250, or gfx1250-strict when passing custom pytest args.")
 
-    env = {"PYTHONPATH": str(REPO_ROOT)}
     rc_total = 0
     for arch in arches:
-        print(f"=== rocjitsu CPU test suite: {arch} (threads={args.cpu_thread_budget}) ===", flush=True)
+        wait_checking = args.wait_checking
+        if wait_checking is None and arch == "gfx1250-strict":
+            wait_checking = "all"
+        env = {"PYTHONPATH": str(REPO_ROOT), "PLASM_TARGET_ARCH": arch}
+        print(
+            f"=== rocjitsu CPU test suite: {arch} (threads={args.cpu_thread_budget}, wait_checking={wait_checking}) ===",
+            flush=True,
+        )
         pytest_cmd = [sys.executable, "-m", "pytest", "-v", "-s"]
         if extra:
             pytest_cmd.extend(extra)
@@ -86,7 +93,7 @@ def main() -> int:
             arch,
             pytest_cmd,
             cpu_thread_budget=args.cpu_thread_budget,
-            wait_checking=args.wait_checking,
+            wait_checking=wait_checking,
             exec_mode=args.exec_mode,
             env=env,
             check=False,
