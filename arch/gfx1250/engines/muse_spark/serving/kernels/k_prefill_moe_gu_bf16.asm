@@ -478,6 +478,7 @@ times (256 - 64) db 0
     ; sub1: silu(v[64+i]) * v[72+i] -> v[64+i] (cols 16..31)
     ; ========================================================================
     R4_S_MOV_B32_LIT     28, 0xBFB8AA3B             ; s28 = -log2(e) = -1.44269504f
+    times 1 dd 0x7e000000    ; v_nop. Three later BF16 WMMA ops precede the first read of v48.
     %assign _i 0
     %rep 8
     R4_V_MUL_F32_E32     7, 28, (48 + _i)
