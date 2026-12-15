@@ -113,7 +113,7 @@ To enable true self-evolution on both Linux and zero-OS UEFI without shelling ou
 - **Diagnostics:** Returns exact `"Line N: <reason>"` strings (invalid register width, out-of-range displacement, unsupported opcode) directly into the agent tool response.
 
 ### 4.2 `uasm_gfx12` (RDNA4 `gfx1201` GPU Emitter)
-- **Scope:** Derived directly from Plasm's verified `toolchain/rdna4_gfx12.inc` tables—covering `SOP1/2/C/K/P`, `SMEM`, `VOP1/2/3/3P/VOPD` (dual-issue), `VINTERP`, `DS` (LDS), `GLOBAL` / `FLAT` loads & stores, `v_dot4_i32_i8` (DP4A), `v_wmma_*`, and `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_alu` / `s_barrier_*`.
+- **Scope:** Derived directly from Plasm's verified `toolchain/isa/rdna4_gfx12.inc` tables—covering `SOP1/2/C/K/P`, `SMEM`, `VOP1/2/3/3P/VOPD` (dual-issue), `VINTERP`, `DS` (LDS), `GLOBAL` / `FLAT` loads & stores, `v_dot4_i32_i8` (DP4A), `v_wmma_*`, and `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_alu` / `s_barrier_*`.
 - **Metadata emission:** Automatically computes `COMPUTE_PGM_RSRC1` (`VGPR` granularity) and `COMPUTE_PGM_RSRC2` (`LDS` blocks, `USER_SGPR` count) from the registers and directives actually used in the candidate source.
 - **Bootstrap verification:** During development (Phase A), every emitted instruction stream is cross-checked against `llvm-objdump -mcpu=gfx1201` (`0` invalid instructions, bit-exact encoding parity).
 

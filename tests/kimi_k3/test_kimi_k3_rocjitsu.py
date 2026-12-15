@@ -22,7 +22,7 @@ from tests.rocjitsu.harness import RocjitsuKFD
 REPO = Path(__file__).resolve().parents[2]
 ARCH = os.environ.get("K3_TEST_ARCH", "gfx950")
 WAVE = 64 if ARCH == "gfx950" else 32
-BIN_DIR = REPO / "kernels" / ARCH / "kimi_k3" / "build"
+BIN_DIR = REPO / "arch" / ARCH / "kimi_k3" / "build"
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:

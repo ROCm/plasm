@@ -23,7 +23,7 @@ Model and GPU-architecture backends plug into `serving/` at either layer:
    - Assemble with `-I<path-to-repo>/serving` and `%include "serving_consts.inc"` / `%include "scheduler_consts.inc"`.
    - Link `serving/{http_epoll,paged_kv,radix_tree,scheduler}.o` directly with `ld -static -nostdlib`.
    - The backend owns model-specific KV geometry, VRAM allocation, kernel dispatch (`kfd.asm` / `kfd_mgpu.asm`), tokenizer, and per-step execution loop; `serving/` provides TCP/epoll I/O, paged KV pools, prefix caching, and ragged batch planning.
-   - Reference integration: `kernels/gfx1250/muse_spark/serving/`.
+   - Reference integration: `arch/gfx1250/engines/muse_spark/serving/`.
 
 2. **C Library Server (`plasm_serve.h`):**
    - Populate `PlasmServerConfig.backend` (`PlasmServeBackend`) with runtime callbacks:

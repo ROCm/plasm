@@ -14,7 +14,7 @@
 ;   - r4_k_argmax_p1 / p2   : 2-stage parallel vocab argmax (128x256 -> 1x128)
 ; ============================================================================
 
-%include "../toolchain/rdna4_gfx12.inc"
+%include "rdna4_gfx12.inc"
 
 ; Local GFX12 GLOBAL_LOAD_B128 macro (verified via llvm-mc --mcpu=gfx1201)
 %macro R4_DEC_GLOBAL_LOAD_B128 4    ; vdst, vaddr, saddr, offset

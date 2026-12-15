@@ -10,7 +10,7 @@
 
 Modern LLM serving engines achieve high multi-tenant throughput (`c = 1..64+`) through five foundational mechanisms: **RadixAttention (prefix caching)**, **Paged KV caching**, **continuous batching with chunked prefill**, **CPU/GPU overlap scheduling**, and **FSM-guided structured output decoding**. However, conventional serving stacks pay a heavy host-side tax: Python interpreter overhead, framework dispatcher latency, runtime command-buffer translation, dynamic memory fragmentation, and inter-process serialization between HTTP workers, tokenizers, and GPU schedulers.
 
-**Plasm (`pl.asm`)** already eliminates the entire GPU software stack: a single static ELF64 binary speaks raw `ioctl(/dev/kfd)` (`kernels/gfx1250/kfd_mgpu.asm`), writes 64-byte HSA 1.1 AQL packets directly into 3-XCC user-mode queues (`KFD_QUEUE_TYPE_COMPUTE_AQL = 2`), synchronizes 8 GPUs via XGMI Lamport rings without RCCL, and launches 62 layers + LM head in 8 BAR2 doorbell writes (`--ib-replay`).
+**Plasm (`pl.asm`)** already eliminates the entire GPU software stack: a single static ELF64 binary speaks raw `ioctl(/dev/kfd)` (`arch/gfx1250/runtime/kfd_mgpu.asm`), writes 64-byte HSA 1.1 AQL packets directly into 3-XCC user-mode queues (`KFD_QUEUE_TYPE_COMPUTE_AQL = 2`), synchronizes 8 GPUs via XGMI Lamport rings without RCCL, and launches 62 layers + LM head in 8 BAR2 doorbell writes (`--ib-replay`).
 
 Building these serving mechanisms natively into Plasm yields a uniquely deterministic serving engine (`plasm-serve`) with minimal host scheduling overhead per iteration:
 
