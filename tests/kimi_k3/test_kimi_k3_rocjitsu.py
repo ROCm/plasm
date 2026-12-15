@@ -3,13 +3,13 @@ on BOTH gfx950 (CDNA4 / mi350x) and gfx1250 (gfx1250) vs FP64 NumPy!
 
 Run via:
   source <rocjitsu-venv>/bin/activate
-  PYTHONPATH=. \
+  K3_TEST_ARCH=gfx950 PYTHONPATH=. \
     mirage run --in-process --profile mi350x --wait-checking on --cpu-thread-budget 2 -- \
-    pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py --arch gfx950
+    pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py
 
-  PYTHONPATH=. \
+  K3_TEST_ARCH=gfx1250 PYTHONPATH=. \
     mirage run --in-process --profile mi450x --wait-checking all --cpu-thread-budget 2 -- \
-    pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py --arch gfx1250
+    pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py
 """
 
 import os
@@ -19,12 +19,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.rocjitsu.harness import RocjitsuKFD
+from tests.rocjitsu.harness import RocjitsuKFD, in_mirage_session
 
 REPO = Path(__file__).resolve().parents[2]
 ARCH = os.environ.get("K3_TEST_ARCH", "gfx950")
 WAVE = 64 if ARCH == "gfx950" else 32
-BIN_DIR = REPO / "arch" / ARCH / "kimi_k3" / "build"
+BIN_DIR = REPO / "arch" / ARCH / "engines" / "kimi_k3" / "build"
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -63,6 +63,12 @@ def decode_mxfp4_row(w_bytes: np.ndarray, s_bytes: np.ndarray) -> np.ndarray:
             out[blk * 32 + 2 * j] = v0
             out[blk * 32 + 2 * j + 1] = v1
     return out
+
+
+pytestmark = pytest.mark.skipif(
+    not in_mirage_session(),
+    reason="Must run inside `mirage run --in-process` (use run_rocjitsu_test.py)",
+)
 
 
 @pytest.fixture(scope="module")

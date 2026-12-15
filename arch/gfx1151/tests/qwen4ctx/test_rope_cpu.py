@@ -40,7 +40,7 @@ def ok(cond, msg):
 
 
 # ---------- 1. table ----------
-def test_table():
+def check_table():
     tab = Path(os.path.join(HERE, "..", "..", "engines", "qwen4ctx", "qsa_rope_tab.inc")).read_text().split("\n")
     vals = [int(l.split()[1], 16) for l in tab if l.strip().startswith(".long")]
     ok(vals == [f32_bits(v) for v in FREQ] and len(vals) == 32, "qsa_rope_tab.inc == FREQ (32 entries)")
@@ -65,7 +65,7 @@ def cs_plasm(p, i):
     return math.cos(2 * math.pi * fr), math.sin(2 * math.pi * fr)
 
 
-def test_rope_error():
+def check_rope_error():
     rnd = random.Random(1)
     bound = 2 * math.pi * 2**-25 + 2 * math.pi * 1.05e6 * 2**-52
     print("    context   ours max|dcos|,|dsin|   Plasm f32-turns max|dcos|,|dsin|")
@@ -99,7 +99,7 @@ def kernel_pool_plan(p0, nrows):
     return plan
 
 
-def test_pool_rule():
+def check_pool_rule():
     good = True
     for base in (0, 1000, 1048568):
         for r4 in range(4):
@@ -143,7 +143,7 @@ def test_pool_rule():
 
 
 # ---------- 4. divisions ----------
-def test_div():
+def check_div():
     ok(all((w * 3641) >> 16 == w // 18 for w in range(8 * 18)), "wg / 18 == (wg*3641)>>16 for wg < 144")
     ok(all((t * 13108) >> 16 == t // 5 for t in range(8 * 5 + 8)), "task / 5 == (task*13108)>>16 for task < 48")
 
@@ -235,7 +235,7 @@ def run_check(path, plant=False):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
-def test_checker():
+def check_checker():
     tmp = tempfile.mkdtemp(prefix="qsa_rope_")
     cases = [(0, 1), (1, 4), (2, 6), (3, 8), (2045, 8), (16381, 4), (131069, 6), (1048570, 8)]
     for p0, nrows in cases:
@@ -259,11 +259,19 @@ def test_checker():
     ok(rc == 1, "wrong kernel rejected: pooling reads this launch's IK rows from global memory")
 
 
-if __name__ == "__main__":
-    test_table()
-    test_div()
-    test_rope_error()
-    test_pool_rule()
-    test_checker()
+def main():
+    check_table()
+    check_div()
+    check_rope_error()
+    check_pool_rule()
+    check_checker()
     print("ALL ROPE CPU TESTS PASS" if not FAILS else f"{len(FAILS)} ROPE CPU TESTS FAILED")
-    sys.exit(1 if FAILS else 0)
+    return not FAILS
+
+
+def test_rope_cpu():
+    assert main(), FAILS
+
+
+if __name__ == "__main__":
+    sys.exit(0 if main() else 1)

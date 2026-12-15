@@ -114,9 +114,14 @@ def main():
         f"planted defect (pool a block only once) caught in {caught}/40 histories"
     )
     if not ok_all or caught == 0:
-        sys.exit(1)
+        return False
     print("PASS")
+    return True
+
+
+def test_qsa_seq_cpu():
+    assert main()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)

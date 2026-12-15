@@ -158,5 +158,9 @@ def main():
     print("AMD GFX12 GPUVM & GART unit test PASS (PDB2->PDB1->PDB0->PTB, 2M huge, 4K sysmem, GART)")
 
 
+def test_amd_gpuvm():
+    main()
+
+
 if __name__ == "__main__":
     main()

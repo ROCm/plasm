@@ -28,8 +28,8 @@ if [ $stage = all ] || [ $stage = build ]; then
   $L env B=$WORK/b-tok SERVE=1 MAX_SEQ=32768 bash $PORT/arch/gfx1151/shim/engines/build_qwen4.sh > $O/b-eng-tok.log 2>&1; log "engine tok rc=$?"
 fi
 if [ $stage = all ] || [ $stage = unit ]; then
-  bash $PORT/arch/gfx1151/tests/qwen4ctx/run_halo_tests.sh > $O/u-qsa.log 2>&1; log "qsa kernels rc=$? $(tail -1 $O/u-qsa.log)"
-  (cd $PORT/arch/gfx1151/tests/qwen4ctx && bash run_halo.sh harness && bash run_halo.sh gemm) > $O/u-pf.log 2>&1; log "prefill kernels rc=$? $(tail -1 $O/u-pf.log)"
+  (cd $PORT && python3 -m pytest arch/gfx1151/tests/qwen4ctx/qsa_gpu_test.py) > $O/u-qsa.log 2>&1; log "qsa kernels rc=$? $(tail -1 $O/u-qsa.log)"
+  (cd $PORT && python3 -m pytest arch/gfx1151/tests/qwen4ctx/prefill_gpu_test.py::test_prefill_kernels arch/gfx1151/tests/pf_gemm/pf_gemm_gpu_test.py) > $O/u-pf.log 2>&1; log "prefill kernels rc=$? $(tail -1 $O/u-pf.log)"
   T=$PORT/arch/gfx1201/tests/tok
   python3 -I $T/gen_corpus.py $WORK/tok-corpus ${WORKLOADS:-} > $O/u-tok.log 2>&1
   MODEL=$SHARD1 bash $T/llama_ids.sh $WORK/tok-corpus $WORK/tok-llama-ids >> $O/u-tok.log 2>&1; log "tokenizer llama ids rc=$?"

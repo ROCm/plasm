@@ -10,7 +10,7 @@ Examples:
     python3 tests/rocjitsu/run_rocjitsu_test.py --arch gfx1250 --wait-checking all
 
     # Run a custom pytest file under a specific emulated architecture:
-    python3 tests/rocjitsu/run_rocjitsu_test.py --arch gfx1250 -- tests/rocjitsu/test_gfx1250_kernels.py -k rmsnorm
+    python3 tests/rocjitsu/run_rocjitsu_test.py --arch gfx1250 -- arch/gfx1250/tests/rocjitsu/test_kernels_rocjitsu.py -k rmsnorm
 """
 
 from __future__ import annotations
@@ -26,8 +26,8 @@ if str(REPO_ROOT) not in sys.path:
 from tests.rocjitsu.harness import run_under_mirage
 
 DEFAULT_SUITES = {
-    "gfx950": str(REPO_ROOT / "tests/rocjitsu/test_gfx950_kernels.py"),
-    "gfx1250": str(REPO_ROOT / "tests/rocjitsu/test_gfx1250_kernels.py"),
+    "gfx950": str(REPO_ROOT / "arch/gfx950/tests/rocjitsu/test_kernels_rocjitsu.py"),
+    "gfx1250": str(REPO_ROOT / "arch/gfx1250/tests/rocjitsu/test_kernels_rocjitsu.py"),
 }
 
 

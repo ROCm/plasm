@@ -60,9 +60,9 @@ The serve wire protocol is described at the top of `arch/gfx1151/shim/serve/plas
 ## Tests
 
 ```bash
-bash arch/gfx1151/tests/qwen4ctx/run_halo_tests.sh       # QSA kernels vs float64, planted failures (GPU)
-bash arch/gfx1151/tests/qwen4ctx/run_halo.sh all         # prefill kernels, pf_gemm, engine A/B (GPU)
-bash arch/gfx1151/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh   # pf_gemm CPU emulator vs float64 (CPU)
+python3 -m pytest arch/gfx1151/tests/qwen4ctx/qsa_gpu_test.py   # QSA kernels vs float64, planted failures (GPU)
+MODELS=<models dir> python3 -m pytest arch/gfx1151/tests/qwen4ctx/prefill_gpu_test.py arch/gfx1151/tests/pf_gemm/pf_gemm_gpu_test.py   # prefill kernels, pf_gemm, engine A/B (GPU)
+GGML_DIR=<llama.cpp ggml src> python3 -m pytest arch/gfx1151/tests/pf_gemm/test_pf_gemm_cpu.py   # pf_gemm CPU emulator vs float64 (CPU)
 LL=/path/to/llama.cpp/install bash arch/gfx1151/shim/ctx/gates.sh       # all of the above + tokenizer + 1K/4K/16K parity
 ```
 

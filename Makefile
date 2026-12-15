@@ -4,6 +4,9 @@
 #                   engine and check that it is static with a non-executable stack
 #   make test-cpu   the tests that run on the CPU
 #   make test-gfx950  kernel correctness on an MI355X (after make verify-gfx950)
+#   make test-gfx1250 gfx1250 unit tests on a gfx1250 node (after make verify-gfx1250)
+#   make test-gfx1151 gfx1151 unit tests on a Strix Halo (the *_cpu tests run anywhere)
+#   make test-gfx1201 gfx1201 unit tests on a gfx1201 GPU (the *_cpu tests run anywhere)
 #   make shim       gfx1151 port: translate the gfx1201 kernels and build the qwen4 engine
 #                   (ROCm LLVM >= 20; some kernels do not round-trip with newer LLVM)
 #   make clean
@@ -23,7 +26,7 @@ G1151 := arch/gfx1151
 G950  := arch/gfx950
 
 .PHONY: all verify verify-gfx950 verify-gfx1201 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal \
-        test-cpu test-gfx950 shim clean
+        test-cpu test-gfx950 test-gfx1250 test-gfx1151 test-gfx1201 shim clean
 
 all: verify
 
@@ -91,10 +94,19 @@ test-gfx950:
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn $(G950_TEST_KBINS:%=build/%.bin)
 	python3 -m pytest $(G950)/tests
 
+test-gfx1250:
+	python3 -m pytest $(G1250)/tests
+
+test-gfx1151:
+	python3 -m pytest $(G1151)/tests
+
+test-gfx1201:
+	python3 -m pytest $(G1201)/tests
+
 test-cpu:
 	$(MAKE) -C serving test
 	$(MAKE) -C baremetal test-gpuvm
-	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
+	python3 -m pytest $(wildcard $(G1151)/tests/qwen4ctx/test_*_cpu.py)
 
 shim:
 	bash $(G1151)/shim/isa/build_kernels.sh -o $(CURDIR)/$(G1151)/shim/build/isa $(G1151)/shim/isa/lists/*.txt

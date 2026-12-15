@@ -7,7 +7,7 @@
 ; every kernarg qword whose bit is set in reloc_mask, runs the entries in order (barrier between
 ; each), and writes the data region back to <dir>/out.bin. pf_gpu_check verify <dir> checks it.
 ; Kernel ids: 0..6 prefill kernels (build/pf_*.bin), 7..12 Plasm decode kernels (build/k_*.bin).
-; Build (Halo, arch/gfx1151/tests/qwen4ctx/run_halo.sh): nasm -f elf64 + ld -static with kfd.asm.
+; Build (Halo, arch/gfx1151/tests/qwen4ctx/prefill_gpu_test.py): nasm -f elf64 + ld -static with kfd.asm.
 ; ============================================================================
 bits 64
 default rel
