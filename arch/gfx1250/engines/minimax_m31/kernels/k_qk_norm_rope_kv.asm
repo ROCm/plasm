@@ -159,7 +159,7 @@ times (256 - 64) db 0
     ; Partial NeoX RoPE on dims 0..63 (v2=x[i], v3=x[i+32]); dims 64..127 (v4, v5) NoPE!
     ; inv_freq = 10000000^(-2*i/64) = 2^(i * -0.72667397f)
     R4_V_CVT_F32_U32_E32 8, R_VSRC(0)
-    R4_V_MUL_F32_LIT     8, 0xBF3A0716, 8
+    R4_V_MUL_F32_LIT     8, 0xBF3A0729, 8
     R4_V_EXP_F32_E32     8, R_VSRC(8)               ; v8 = inv_freq
 
     R4_V_CVT_F32_U32_E32 9, 18                      ; v9 = (float)pos
