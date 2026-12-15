@@ -1880,6 +1880,81 @@ static int test_wave7_kernels(void) {
         total_errs += errs;
     }
 
+    /* === Test 27: Parallel-Burst GQA Split-KV Merge (n_splits=2,4,8,9,16,32,64 + empty splits) === */
+    {
+        void *k_mrg[NG];
+        load_kern_4("k_cb_gqa_splitkv_merge_bf16.bin", k_mrg);
+
+        const uint32_t th = 256, max_sp = 64;
+        uint16_t *out_bf = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)th * 64 * 2, KFD_ALLOC_VRAM_PUBLIC);
+        float    *O_part = (float *)kfd_mgpu_alloc_vram(0, (size_t)max_sp * th * 64 * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *ml_part = (float *)kfd_mgpu_alloc_vram(0, (size_t)max_sp * th * 2 * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *gate = (float *)kfd_mgpu_alloc_vram(0, (size_t)th * 64 * 4, KFD_ALLOC_VRAM_PUBLIC);
+
+        for (uint32_t h = 0; h < th; h++) {
+            for (uint32_t d = 0; d < 64; d++)
+                gate[(size_t)h * 64 + d] = 0.5f * sinf((float)(h * 17 + d) * 0.05f);
+            for (uint32_t s = 0; s < max_sp; s++) {
+                /* Mix empty splits (l == 0) with live splits */
+                int empty = ((s % 5) == 3 && s > 0);
+                ml_part[((size_t)s * th + h) * 2 + 0] = empty ? -1e30f : (-2.0f + 0.1f * (float)(s & 15) + 0.01f * (float)(h & 7));
+                ml_part[((size_t)s * th + h) * 2 + 1] = empty ? 0.0f : (1.0f + 0.05f * (float)(s & 7));
+                for (uint32_t d = 0; d < 64; d++)
+                    O_part[((size_t)s * th + h) * 64 + d] = empty ? 999.0f : (0.1f * cosf((float)(s * 31 + h * 7 + d) * 0.03f));
+            }
+        }
+        __sync_synchronize();
+
+        uint32_t sps[7] = {2, 4, 8, 9, 16, 32, 64};
+        int errs = 0;
+        float max_err = 0.0f;
+        for (int si = 0; si < 7; si++) {
+            uint32_t ns = sps[si];
+            reset_ka();
+            uint8_t *ka = (uint8_t *)alloc_ka(0, 48);
+            *(uint64_t *)(ka + 0x00) = (uint64_t)out_bf;
+            *(uint64_t *)(ka + 0x08) = (uint64_t)O_part;
+            *(uint64_t *)(ka + 0x10) = (uint64_t)ml_part;
+            *(uint64_t *)(ka + 0x18) = (uint64_t)gate;
+            *(uint32_t *)(ka + 0x20) = th;
+            *(uint32_t *)(ka + 0x24) = ns;
+            kfd_mgpu_enqueue(0, k_mrg[0], ka, th * 32, 32, 0);
+            if (kfd_mgpu_sync_all() < 0) return 1;
+
+            for (uint32_t h = 0; h < th; h += 13) {
+                float mmax = -1e38f;
+                for (uint32_t s = 0; s < ns; s++) {
+                    float ms = ml_part[((size_t)s * th + h) * 2 + 0];
+                    if (ms > mmax) mmax = ms;
+                }
+                float acc[64] = {0}, ltot = 0.0f;
+                for (uint32_t s = 0; s < ns; s++) {
+                    float ls = ml_part[((size_t)s * th + h) * 2 + 1];
+                    if (ls == 0.0f) continue;
+                    float ms = ml_part[((size_t)s * th + h) * 2 + 0];
+                    float w = exp2f(ms - mmax);
+                    ltot += w * ls;
+                    for (uint32_t d = 0; d < 64; d++) acc[d] += w * O_part[((size_t)s * th + h) * 64 + d];
+                }
+                float ss = 0.0f;
+                for (uint32_t d = 0; d < 64; d++) { acc[d] /= ltot; ss += acc[d] * acc[d]; }
+                float inv_rms = 1.0f / sqrtf(ss / 64.0f + 1e-5f);
+                for (uint32_t d = 0; d < 64; d++) {
+                    float gval = gate[(size_t)h * 64 + d];
+                    float sig = 1.0f / (1.0f + expf(-gval));
+                    float ref = acc[d] * inv_rms * sig;
+                    float got = bf16_to_f32(out_bf[(size_t)h * 64 + d]);
+                    float e = fabsf(got - ref);
+                    if (e > max_err) max_err = e;
+                    if (e > 0.02f) errs++;
+                }
+            }
+        }
+        printf("[%s] Parallel-Burst GQA Merge TP4 (n_splits=2,4,8,9,16,32,64 + empty, max_err=%.5f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
     return total_errs;
 }
 

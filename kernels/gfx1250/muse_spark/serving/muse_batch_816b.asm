@@ -4175,12 +4175,12 @@ muse_cb_forward_816b:
     ; base_wgs = n_tiles * MS_KV_PER_GPU (4) -> r8d
     mov     r8d, [rsp + 12]
     shl     r8d, 2
-    ; max_useful = ceil(eff_len / 128) (at least 128 keys/split -> low merge overhead!)
+    ; max_useful = ceil(eff_len / 128) (avoids excess Q-quant & O_part write overhead!)
     lea     r10d, [eax + 127]
     shr     r10d, 7
     ; target_wgs (r9d) & max_cap (r11d):
-    ; - SWA & short Full (<8192): target=256 (so c=64 & prefill use fused n_splits=1!), max_cap=4
-    ; - Long Full (>=8192): target=1024, max_cap=64
+    ; - SWA & short Full (<8192): target=256 (fused n_splits=1 at c=64 & prefill), max_cap=4
+    ; - Long Full (>=8192): target=1024, max_cap=64 (16-way parallel merge -> 4 bursts!)
     mov     r11d, 4
     mov     r9d, 256
     test    ecx, ecx
