@@ -126,6 +126,7 @@ def check(name):
         ok &= bool(good)
         print(f"T={T:5d} N={N:6d} K={K:5d}: max err {err:.3e}  (bound {2e-6 * scale:.3e}) {'ok' if good else 'FAIL'}")
     print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

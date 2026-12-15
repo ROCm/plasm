@@ -220,6 +220,7 @@ def check():
                 f"time {'k_df_kv_ring n=8' if L == 'ring' else 'k_df_attn L=' + str(L)}: {ns / 20 / 1000:.2f} us per call (20 queued)"
             )
     print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

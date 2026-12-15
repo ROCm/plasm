@@ -241,6 +241,7 @@ def check():
             f"dup ties ordered {tie_ok} | {'PASS' if ok else 'FAIL'}"
         )
     print("ALL PASS" if ok_all else "SOME FAIL")
+    sys.exit(0 if ok_all else 1)
 
 
 if __name__ == "__main__":

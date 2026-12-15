@@ -3,6 +3,7 @@
 (instructions; s_nop k counts k+1) must not read vN, except a v_dot4 reading
 it as src2 (accumulator chain)."""
 
+import os
 import re
 import subprocess
 import sys
@@ -10,9 +11,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
-from rdna import wrap_amdgpu_elf
+from amdgpu import wrap_amdgpu_elf
 
-OD = "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/llvm-objdump"
+OD = os.environ.get("LLVM", "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin") + "/llvm-objdump"
 bad = 0
 for p in sys.argv[1:]:
     p = Path(p)

@@ -203,6 +203,7 @@ def check():
             f"n>1e-5 {(err > 1e-5 * mx).sum():5d}  {'PASS' if good else 'FAIL'}"
         )
     print("ALL PASS" if ok else "SOME FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

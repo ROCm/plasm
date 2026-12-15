@@ -173,6 +173,7 @@ def check(name):
             f"|S| max {np.abs(SA).max():.3f} {'ok' if good else 'FAIL'}"
         )
     print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

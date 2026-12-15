@@ -153,6 +153,7 @@ def check():
     ok_d = np.isfinite(y).all() and ry < 2e-4
     print(f"gdn: y maxabs/max|ref| {ry:.2e}  {'PASS' if ok_d else 'FAIL'}")
     print("ALL PASS" if ok_g and ok_d else "SOME FAIL")
+    sys.exit(0 if ok_g and ok_d else 1)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,9 @@
-# Plasm top-level build. Nothing here needs a GPU.
+# Plasm top-level build. Only test-gfx950 needs a GPU.
 #
 #   make verify     assemble every kernel, run the static ISA verifier (toolchain/verify), link every
 #                   engine and check that it is static with a non-executable stack
 #   make test-cpu   the tests that run on the CPU
+#   make test-gfx950  kernel correctness on an MI355X (after make verify-gfx950)
 #   make shim       gfx1151 port: translate the gfx1201 kernels and build the qwen4 engine
 #                   (ROCm LLVM >= 20; some kernels do not round-trip with newer LLVM)
 #   make clean
@@ -22,7 +23,7 @@ G1151 := arch/gfx1151
 G950  := arch/gfx950
 
 .PHONY: all verify verify-gfx950 verify-gfx1201 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal \
-        test-cpu shim clean
+        test-cpu test-gfx950 shim clean
 
 all: verify
 
@@ -32,8 +33,10 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/dense all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G950)/engines/qwen4 FP8=1
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.dflash all verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gemv gemv gemv-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.moe moe moe-verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.pf all OBJDUMP=$(OBJDUMP)
@@ -77,6 +80,16 @@ verify-serving:
 
 verify-baremetal:
 	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi
+
+# kernels the GPU tests read that verify-gfx950 does not assemble: other qwen4 variants
+# (SAMPLING=1, FP8=1 MTP_K=7, multi-sequence) and the FP8 MoE kernels
+G950_TEST_BINS := k_sample k_lmhead_q4_0_b4_r128_smp k_gemv_bf16_b8_q k_ple_fused_b8 k_ple_l1_fused_b8 k_gqa_ns
+G950_TEST_KBINS := k_moe_gu_fp8 k_moe_dn_fp8 k_moe_ggu_fp8 k_moe_gdn_fp8
+
+test-gfx950:
+	$(MAKE) -C $(G950)/engines/qwen4 $(G950_TEST_BINS:%=build/%.bin)
+	$(MAKE) -C $(G950)/engines/qwen4/kernels -f Makefile.gdn $(G950_TEST_KBINS:%=build/%.bin)
+	bash ci/run_gpu_tests.sh $(G950)/tests/ci_tests.txt
 
 test-cpu:
 	$(MAKE) -C serving test

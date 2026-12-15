@@ -214,6 +214,7 @@ def unit_check():
         ok &= good
         print(f"conv0: cos {cos(gy, y):.7f} max abs {np.abs(gy - y).max():.2e} {'PASS' if good else 'FAIL'}")
     print("UNIT", "PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 # ------------------------------------------------------------------ drafter step

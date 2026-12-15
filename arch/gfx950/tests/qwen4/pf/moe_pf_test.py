@@ -159,6 +159,7 @@ def check(name):
             print(f"red  T={T:5d}: max err {err:.3e} (bound {1e-6 * sc:.3e}) {'ok' if good else 'FAIL'}")
         ok &= good
     print("PASS" if ok else "FAIL")
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
