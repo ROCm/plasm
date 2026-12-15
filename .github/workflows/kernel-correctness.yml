@@ -1,11 +1,11 @@
-# gfx950 (MI355X) CI on AMD self-hosted runners: build and statically verify every gfx950 kernel and
-# engine, then run the kernel correctness tests on the GPU (ci/run_gpu_tests.sh).
+# Kernel correctness CI on AMD self-hosted runners. gfx950 (MI355X): build and statically verify every
+# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (ci/run_gpu_tests.sh).
 #
-# Runner: label `gfx950`, access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
+# Runner: an MI355X with access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
 # python3 with venv, and ROCm LLVM at /opt/rocm/llvm/bin (or the ROCM_LLVM repository variable).
 # With several GPUs per machine, register one runner per GPU and set PLASM_KFD_NODE in each
 # runner's environment.
-name: gfx950
+name: kernel correctness
 
 on:
   workflow_dispatch:
@@ -15,20 +15,21 @@ on:
       - "toolchain/**"
       - "ci/run_gpu_tests.sh"
       - "Makefile"
-      - ".github/workflows/gfx950.yml"
+      - ".github/workflows/kernel-correctness.yml"
 
 permissions:
   contents: read
 
 concurrency:
-  group: gfx950-${{ github.ref }}
+  group: kernel-correctness-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   gfx950:
     # Pull requests from forks never reach the self-hosted runners.
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, gfx950]
+    # Self-hosted MI355X runners: add their labels here once the runners are registered.
+    runs-on: self-hosted
     # Repo admins: add required reviewers to this environment so each run waits for approval.
     environment: gfx950
     timeout-minutes: 120
