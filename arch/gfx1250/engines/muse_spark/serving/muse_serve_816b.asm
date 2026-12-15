@@ -77,11 +77,15 @@ default rel
 %define SV_KV_POOL_PAGES        2048            ; c=1 Radix pool (32,768 tokens)
 %define SV_RADIX_MAX_NODES      4096
 %define SV_RADIX_HASH_CAP       8192
-%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..64 Paged KV pool (40960 pages = 655,360 toks!)
+%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; c=2..128 Paged KV pool (40960 pages = 655,360 toks!)
 %define SV_CB_RADIX_MAX_NODES   65536
 %define SV_CB_RADIX_HASH_CAP    131072
 %define SV_CB_ADMIT_HEADROOM    512             ; reserve 512 pages for shared Radix & rounding headroom
+%ifdef MS_SPX_TP4
 %define SV_SCHED_MAX_REQS       64
+%else
+%define SV_SCHED_MAX_REQS       128
+%endif
 %define SV_SCHED_MAX_PAGES_REQ  640             ; 640 * 16 = 10240 tokens/req
 %define SV_TX_BUF_SZ            65536           ; 64 KiB response/SSE formatting buffer
 %endif
@@ -403,8 +407,8 @@ sv_draft_ids:       resd 16
 sv_target_preds:    resd 16
 sv_out_toks:        resd SV_MAX_GEN_TOKS
 sv_tx_buf:          resb SV_TX_BUF_SZ
-%define SV_DEF_SZ   (512 * 1024)        ; deferred SSE chunks of one CB step
-%define SV_DEF_MAX  256
+%define SV_DEF_SZ   (1024 * 1024)       ; deferred SSE chunks of one CB step (c=1..128)
+%define SV_DEF_MAX  512
 alignb 16
 sv_def_buf:         resb SV_DEF_SZ
 sv_def_rec:         resb (SV_DEF_MAX * 16) ; {u64 ptr, u32 len, u32 fd}

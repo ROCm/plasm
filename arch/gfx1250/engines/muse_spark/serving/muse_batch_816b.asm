@@ -54,8 +54,8 @@ default rel
 %define CB_KV_FP8_PAGE_B        2048            ; 16 toks * 2 KV heads * 64 * 1B
 %define CB_KV_FP8_SC_PAGE_B     128             ; 16 toks * 2 KV heads * 4B
 %define CB_KV_BF16_PAGE_B       4096            ; 16 toks * 2 KV heads * 64 * 2B
-%define CB_DF_KV_PLANE_SH       26              ; 64 MiB/plane (64 * 1 MiB)
-%define CB_DF_KV_LAYER_SH       27              ; 128 MiB/layer
+%define CB_DF_KV_PLANE_SH       27              ; 128 MiB/plane (128 * 1 MiB)
+%define CB_DF_KV_LAYER_SH       28              ; 256 MiB/layer
 %define CB_SK_ML_OFF            (48 * 1024 * 1024)
 %endif
 %define CB_KV_FP8_PLANE_B       (CB_KV_POOL_PAGES * CB_KV_FP8_PAGE_B)
@@ -65,9 +65,9 @@ default rel
 %define CB_KV_BF16_PLANE_B      (CB_KV_POOL_PAGES * CB_KV_BF16_PAGE_B)
 %define CB_KV_BF16_LAYER_B      (2 * CB_KV_BF16_PLANE_B)
 
-; Offsets inside 512 KiB coherent GTT metadata slab (cb_shared_meta)
-%define CB_SM_SIZE              524288          ; 512 KiB
+; Offsets inside coherent GTT metadata slab (cb_shared_meta)
 %ifdef MS_SPX_TP4
+%define CB_SM_SIZE              524288          ; 512 KiB
 %define CB_SM_TOK_IDS           0x00000         ; u32[4096] (16 KiB)
 %define CB_SM_TOK_META          0x04000         ; u64[4096] (32 KiB)
 %define CB_SM_ATTN_TILES        0x0C000         ; AttnTileDesc[576] (9 KiB, 16 KiB slot)
@@ -80,17 +80,18 @@ default rel
 %define CB_SM_BT_FULL           0x22000         ; unused in TP4 (zero-copy GTT)
 %define CB_SM_BT_SWA            0x4A000         ; unused in TP4 (zero-copy GTT)
 %else
+%define CB_SM_SIZE              1048576         ; 1 MiB (covers 128 reqs * 640 pages * 2 tables + DF)
 %define CB_SM_TOK_IDS           0x00000         ; u32[2048]        (  8 KiB)
 %define CB_SM_TOK_META          0x02000         ; u64[2048]        ( 16 KiB)
 %define CB_SM_ATTN_TILES        0x06000         ; AttnTileDesc[512](  8 KiB)
-%define CB_SM_BT_FULL           0x08000         ; u32[64 * 640]    (160 KiB)
-%define CB_SM_BT_SWA            0x30000         ; u32[64 * 640]    (160 KiB)
-%define CB_SM_DF_CTX_IDX        0x58000         ; u32[2048]        (  8 KiB)
-%define CB_SM_DF_CTX_META       0x5A000         ; u64[2048]        ( 16 KiB)
-%define CB_SM_DF_TOK_IDS        0x5E000         ; u32[512]         (  2 KiB)
-%define CB_SM_DF_SLOTS          0x5E800         ; u32[64]          (256 B)
-%define CB_SM_DF_BASEPOS        0x5EC00         ; u32[64]          (256 B)
-%define CB_SM_LM_ROWS           0x5F000         ; u32[2048]        (  8 KiB, selective LM row map)
+%define CB_SM_BT_FULL           0x08000         ; u32[128 * 640]   (320 KiB)
+%define CB_SM_BT_SWA            0x58000         ; u32[128 * 640]   (320 KiB)
+%define CB_SM_DF_CTX_IDX        0xA8000         ; u32[2048]        (  8 KiB)
+%define CB_SM_DF_CTX_META       0xAA000         ; u64[2048]        ( 16 KiB)
+%define CB_SM_DF_TOK_IDS        0xAE000         ; u32[1024]        (  4 KiB)
+%define CB_SM_DF_SLOTS          0xAF000         ; u32[128]         (512 B)
+%define CB_SM_DF_BASEPOS        0xAF400         ; u32[128]         (512 B)
+%define CB_SM_LM_ROWS           0xAF800         ; u32[2048]        (  8 KiB, selective LM row map)
 %endif
 
 ; Kernel indices (39 total: 30 from serving/build/, 9 from g_kern_dir/)
@@ -185,44 +186,44 @@ default rel
 
 ; Per-GPU CB workspace pointers (320 bytes)
 struc CbGpuWs
-    .x_hidden:          resq 1          ; +0x000 f32[1024, 8192] (32 MiB)
-    .x_norm:            resq 1          ; +0x008 f32[1024, 8192] (32 MiB)
-    .x_bf16:            resq 1          ; +0x010 bf16[1024, 8192] (16 MiB)
-    .qkvg_out:          resq 1          ; +0x018 f32[1024, 2304] ( 9 MiB)
-    .q_rot:             resq 1          ; +0x020 f32[1024, 1024] ( 4 MiB)
-    .attn_gate:         resq 1          ; +0x028 f32[1024, 1024] ( 4 MiB)
-    .attn_out_bf16:     resq 1          ; +0x030 bf16[1024, 1024] ( 2 MiB)
-    .rtr_preexp_out:    resq 1          ; +0x038 f32[1024, 768] ( 3 MiB)
-    .router_logits:     resq 1          ; +0x040 f32[1024, 256] ( 1 MiB)
-    .topk_ids:          resq 1          ; +0x048 i32[1024, 8] (32 KiB)
-    .topk_weights:      resq 1          ; +0x050 f32[1024, 8] (32 KiB)
-    .moe_pre:           resq 1          ; +0x058 f32[1024, 4096] (16 MiB)
-    .moe_pre_q4:        resq 1          ; +0x060 u8[1024, 2048] ( 2 MiB)
-    .moe_pre_sc:        resq 1          ; +0x068 u8[1024, 128] (128 KiB)
-    .moe_pre_bf16:      resq 1          ; +0x070 bf16[1024, 4096] ( 8 MiB)
-    .tile_local_e:      resq 1          ; +0x078 i32[576] ( 4 KiB)
-    .tile_tok_ids:      resq 1          ; +0x080 i32[576 * 16] (40 KiB)
-    .tok_tile_slot:     resq 1          ; +0x088 i32[1024 * 8] (32 KiB)
-    .meta:              resq 1          ; +0x090 u32[16] (64 B)
-    .tile_a_q4:         resq 1          ; +0x098 u8[576*16, 2048] (18 MiB)
-    .tile_a_sc:         resq 1          ; +0x0A0 u8[576*16, 128] (1.125 MiB)
-    .tile_mid_q4:       resq 1          ; +0x0A8 u8[576*16, 2048] (18 MiB)
-    .tile_mid_sc:       resq 1          ; +0x0B0 u8[576*16, 128] (1.125 MiB)
-    .tile_a_bf16:       resq 1          ; +0x0B8 bf16[576*16, 4096] (72 MiB)
-    .tile_mid_bf16:     resq 1          ; +0x0C0 bf16[576*16, 4096] (72 MiB)
-    .tile_dn_f32:       resq 1          ; +0x0C8 f32[576*16, 4096] (144 MiB)
-    .taps_bf16:         resq 1          ; +0x0D0 bf16[1024, 40960] (80 MiB)
-    .logits:            resq 1          ; +0x0D8 f32[1024, 25256] (104 MiB)
-    ; DFlash2 batched scratch (all disjoint from taps_bf16!)
-    .df_ctx_taps:       resq 1          ; +0x0E0 bf16[1024, 5120] (10 MiB)
-    .df_conv_dyn:       resq 1          ; +0x0E8 f32[512, 2048] ( 4 MiB)
-    .df_qkv_out:        resq 1          ; +0x0F0 f32[512, 1280] ( 2.5 MiB)
-    .df_q:              resq 1          ; +0x0F8 f32[512, 1024] ( 2 MiB)
-    .df_k_blk:          resq 1          ; +0x100 f32[512, 128] (256 KiB)
-    .df_v_blk:          resq 1          ; +0x108 f32[512, 128] (256 KiB)
-    .df_gate:           resq 1          ; +0x110 f32[512, 3584] ( 7 MiB)
-    .df_up:             resq 1          ; +0x118 f32[512, 3584] ( 7 MiB)
-    .df_swiglu_bf16:    resq 1          ; +0x120 bf16[512, 3584] ( 3.5 MiB)
+    .x_hidden:          resq 1          ; +0x000 f32[1024, 8192]     (32 MiB)
+    .x_norm:            resq 1          ; +0x008 f32[1024, 8192]     (32 MiB)
+    .x_bf16:            resq 1          ; +0x010 bf16[1024, 8192]    (16 MiB)
+    .qkvg_out:          resq 1          ; +0x018 f32[1024, 2304]     ( 9 MiB)
+    .q_rot:             resq 1          ; +0x020 f32[1024, 1024]     ( 4 MiB)
+    .attn_gate:         resq 1          ; +0x028 f32[1024, 1024]     ( 4 MiB)
+    .attn_out_bf16:     resq 1          ; +0x030 bf16[1024, 1024]    ( 2 MiB)
+    .rtr_preexp_out:    resq 1          ; +0x038 f32[1024, 768]      ( 3 MiB)
+    .router_logits:     resq 1          ; +0x040 f32[1024, 256]      ( 1 MiB)
+    .topk_ids:          resq 1          ; +0x048 i32[1024, 8]        (32 KiB)
+    .topk_weights:      resq 1          ; +0x050 f32[1024, 8]        (32 KiB)
+    .moe_pre:           resq 1          ; +0x058 f32[1024, 4096]     (16 MiB)
+    .moe_pre_q4:        resq 1          ; +0x060 u8[1024, 2048]      ( 2 MiB)
+    .moe_pre_sc:        resq 1          ; +0x068 u8[1024, 128]       (128 KiB)
+    .moe_pre_bf16:      resq 1          ; +0x070 bf16[1024, 4096]    ( 8 MiB)
+    .tile_local_e:      resq 1          ; +0x078 i32[576]            ( 4 KiB)
+    .tile_tok_ids:      resq 1          ; +0x080 i32[576 * 16]       (40 KiB)
+    .tok_tile_slot:     resq 1          ; +0x088 i32[1024 * 8]       (32 KiB)
+    .meta:              resq 1          ; +0x090 u32[16]             (64 B)
+    .tile_a_q4:         resq 1          ; +0x098 u8[576*16, 2048]    (18 MiB)
+    .tile_a_sc:         resq 1          ; +0x0A0 u8[576*16, 128]     (1.125 MiB)
+    .tile_mid_q4:       resq 1          ; +0x0A8 u8[576*16, 2048]    (18 MiB)
+    .tile_mid_sc:       resq 1          ; +0x0B0 u8[576*16, 128]     (1.125 MiB)
+    .tile_a_bf16:       resq 1          ; +0x0B8 bf16[576*16, 4096]  (72 MiB)
+    .tile_mid_bf16:     resq 1          ; +0x0C0 bf16[576*16, 4096]  (72 MiB)
+    .tile_dn_f32:       resq 1          ; +0x0C8 f32[576*16, 4096]   (144 MiB)
+    .taps_bf16:         resq 1          ; +0x0D0 bf16[1024, 40960]   (80 MiB)
+    .logits:            resq 1          ; +0x0D8 f32[1024, 25256]    (104 MiB)
+    ; DFlash2 batched scratch (all disjoint from taps_bf16!, sized for M_df=1024)
+    .df_ctx_taps:       resq 1          ; +0x0E0 bf16[2048, 5120]    (20 MiB)
+    .df_conv_dyn:       resq 1          ; +0x0E8 f32[1024, 2048]     ( 8 MiB)
+    .df_qkv_out:        resq 1          ; +0x0F0 f32[1024, 1280]     ( 5 MiB)
+    .df_q:              resq 1          ; +0x0F8 f32[1024, 1024]     ( 4 MiB)
+    .df_k_blk:          resq 1          ; +0x100 f32[1024, 128]      (512 KiB)
+    .df_v_blk:          resq 1          ; +0x108 f32[1024, 128]      (512 KiB)
+    .df_gate:           resq 1          ; +0x110 f32[1024, 3584]     (14 MiB)
+    .df_up:             resq 1          ; +0x118 f32[1024, 3584]     (14 MiB)
+    .df_swiglu_bf16:    resq 1          ; +0x120 bf16[1024, 3584]    ( 7 MiB)
     .kernargs:          resq 1          ; +0x128 8 MiB VRAM kernarg ring
     .ka_cursor:         resq 1          ; +0x130 current offset
     .sk_partials:       resq 1          ; +0x138 32 MiB Split-K GEMM partials scratch
@@ -266,7 +267,7 @@ extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
 
 section .rodata
-m_cb_init_ok:       db 'PLASM-CB-816B: continuous batching engine READY (c=1..64, 8192 KV pages, 28 kernels)',10,0
+m_cb_init_ok:       db 'PLASM-CB-816B: continuous batching engine READY (c=1..128, 40960 KV pages, 79 kernels)',10,0
 m_cb_init_err:      db 'PLASM-CB-816B FATAL: init failed err=',0
 m_cb_kern_err:      db 'PLASM-CB-816B FATAL: missing kernel: ',0
 m_cb_nl:            db 10,0
@@ -1311,14 +1312,14 @@ muse_cb_init:
     CB_SLICE taps_bf16,      (160 * 1024 * 1024)
     CB_SLICE logits,         (208 * 1024 * 1024)
     CB_SLICE df_ctx_taps,    (20 * 1024 * 1024)
-    CB_SLICE df_conv_dyn,    ( 4 * 1024 * 1024)
-    CB_SLICE df_qkv_out,     ( 3 * 1024 * 1024)
-    CB_SLICE df_q,           ( 2 * 1024 * 1024)
-    CB_SLICE df_k_blk,       (256 * 1024)
-    CB_SLICE df_v_blk,       (256 * 1024)
-    CB_SLICE df_gate,        ( 7 * 1024 * 1024)
-    CB_SLICE df_up,          ( 7 * 1024 * 1024)
-    CB_SLICE df_swiglu_bf16, ( 4 * 1024 * 1024)
+    CB_SLICE df_conv_dyn,    ( 8 * 1024 * 1024)
+    CB_SLICE df_qkv_out,     ( 6 * 1024 * 1024)
+    CB_SLICE df_q,           ( 4 * 1024 * 1024)
+    CB_SLICE df_k_blk,       (512 * 1024)
+    CB_SLICE df_v_blk,       (512 * 1024)
+    CB_SLICE df_gate,        (14 * 1024 * 1024)
+    CB_SLICE df_up,          (14 * 1024 * 1024)
+    CB_SLICE df_swiglu_bf16, ( 8 * 1024 * 1024)
     CB_SLICE sk_partials,    (64 * 1024 * 1024)
 %endif
     %unmacro CB_SLICE 2
@@ -3551,8 +3552,17 @@ muse_cb_forward_816b:
     PROF_PHASE PROF_PH_CB_FWD
     PROF_AUX ax
     mov     ecx, [r12 + CbFwdArgs.n_tiles]
+    test    ecx, ecx
+    jle     .err_inval
+    cmp     ecx, CB_MAX_ATTN_TILES
+    ja      .err_inval
     mov     [rsp + 12], ecx
+    mov     ecx, [r12 + CbFwdArgs.max_reqs]
+    cmp     ecx, CB_MAX_REQS
+    ja      .err_inval
     mov     ecx, [r12 + CbFwdArgs.max_pages_req]
+    cmp     ecx, CB_MAX_PAGES_REQ
+    ja      .err_inval
     mov     [rsp + 20], ecx
     mov     ecx, [r12 + CbFwdArgs.capture_taps]
     mov     [rsp + 32], ecx
@@ -5845,8 +5855,12 @@ muse_cb_dflash2_step:
 
     mov     r12, [rsp + 0]
     mov     eax, [r12 + CbDfArgs.n_ctx]
+    cmp     eax, CB_MAX_M
+    ja      .df_err_inval
     mov     [rsp + 8], eax
     mov     ecx, [r12 + CbDfArgs.c_draft]
+    cmp     ecx, CB_MAX_REQS
+    ja      .df_err_inval
     mov     [rsp + 12], ecx
     shl     ecx, 3
     mov     [rsp + 16], ecx         ; M_df = c_draft * 8
@@ -6145,11 +6159,10 @@ muse_cb_dflash2_step:
     mov     r8, [rsp + 24]
     mov     qword [rax + 0x00], 0   ; out_q = NULL
     mov     r9, [cb_df_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_DF_KV_LAYER_SH
+    imul    r10, r14, CB_DF_LAYER_BYTES
     add     r9, r10
     mov     [rax + 0x08], r9        ; K_rings_base
-    add     r9, (1 << CB_DF_KV_PLANE_SH)
+    add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x10], r9        ; V_rings_base
     mov     rdx, [rbp + CbGpuWs.df_qkv_out]
     mov     [rax + 0x18], rdx
@@ -6574,11 +6587,10 @@ muse_cb_dflash2_step:
     mov     rdx, [rbp + CbGpuWs.df_v_blk]
     mov     [rax + 0x18], rdx
     mov     r9, [cb_df_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_DF_KV_LAYER_SH
+    imul    r10, r14, CB_DF_LAYER_BYTES
     add     r9, r10
     mov     [rax + 0x20], r9
-    add     r9, (1 << CB_DF_KV_PLANE_SH)
+    add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x28], r9
     mov     rdx, [rsp + 32]
     lea     r10, [rdx + CB_SM_DF_SLOTS]
@@ -6695,11 +6707,10 @@ muse_cb_dflash2_step:
     mov     rdx, [rbp + CbGpuWs.df_v_blk]
     mov     [rax + 0x18], rdx
     mov     r9, [cb_df_kv_base + rbx*8]
-    mov     r10, r14
-    shl     r10, CB_DF_KV_LAYER_SH
+    imul    r10, r14, CB_DF_LAYER_BYTES
     add     r9, r10
     mov     [rax + 0x20], r9
-    add     r9, (1 << CB_DF_KV_PLANE_SH)
+    add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x28], r9
     mov     rdx, [rsp + 32]
     lea     r10, [rdx + CB_SM_DF_SLOTS]
@@ -7608,6 +7619,10 @@ muse_cb_dflash2_step:
 
 .sync_only:
     call    kfd_mgpu_sync_all
+    jmp     .ret
+
+.df_err_inval:
+    mov     eax, -22
     jmp     .ret
 
 .ok_ret:
