@@ -3,7 +3,7 @@
 **Plasm (`pl.asm`) — Phase-Locked ASM** is a standalone, self-evolving LLM inference engine written in native x86-64 and AMD RDNA4 (`gfx1201`) Wave32 assembly. It executes directly on AMD silicon in two modes:
 
 1. **Bare-Metal UEFI (`baremetal/`)**: Boots directly from UEFI firmware (`BOOTX64_QWEN4.EFI`) with no operating system, initializes the Navi 48 GPU from cold boot, and runs Qwen4-35B-A3B at **214.19 tok/s**.
-2. **Linux `/dev/kfd` (`kernels/gfx1201/`)**: Static zero-`libc` x86-64 ELF binaries speaking raw `ioctl(/dev/kfd)` + AQL user-mode queues directly to the GPU, reaching **367.81 tok/s** with DFlash2 speculative decoding.
+2. **Linux `/dev/kfd` (`arch/gfx1201/`)**: Static zero-`libc` x86-64 ELF binaries speaking raw `ioctl(/dev/kfd)` + AQL user-mode queues directly to the GPU, reaching **367.81 tok/s** with DFlash2 speculative decoding.
 
 ![Plasm Architecture](plasm_architecture.svg)
 
@@ -11,8 +11,8 @@
 
 ## 1. RDNA4 Toolchain (`toolchain/`)
 
-- `toolchain/rdna4_gfx12.inc`: Pure NASM instruction-encoding macro library for AMD RDNA4 (`gfx1201`) Wave32 ISA — covering SOP1/SOP2/SOPC/SOPK/SOPP/SMEM, VOP1/VOP2/VOP3/VOPC/VOPD, WMMA, DS (LDS), and FLAT/GLOBAL memory instructions with `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_kmcnt`.
-- `toolchain/amdgpu.py`: Standalone `gfx1201` binary disassembler and static ISA verifier (`--check`), verifying every assembled `.bin` kernel has zero invalid encodings before deployment.
+- `toolchain/isa/rdna4_gfx12.inc`: Pure NASM instruction-encoding macro library for AMD RDNA4 (`gfx1201`) Wave32 ISA — covering SOP1/SOP2/SOPC/SOPK/SOPP/SMEM, VOP1/VOP2/VOP3/VOPC/VOPD, WMMA, DS (LDS), and FLAT/GLOBAL memory instructions with `s_wait_loadcnt` / `s_wait_dscnt` / `s_wait_kmcnt`.
+- `toolchain/verify/amdgpu.py`: Standalone `gfx1201` binary disassembler and static ISA verifier (`--check`), verifying every assembled `.bin` kernel has zero invalid encodings before deployment.
 
 ## 2. Bare-Metal UEFI Engine (`baremetal/`)
 
@@ -30,7 +30,7 @@
 - `amd_m2.inc` + `amd_gpuvm.asm` (**M2**): 4-level GFX12 GPUVM page tables (`PDB2 → PDB1 → PDB0` 2 MiB huge pages), 256 KiB PM4 compute ring on direct MEC HQD, and Wave32 `k_smoke` verification.
 - `amd_qwen4.inc`: Full Qwen4-35B-A3B engine with 55 embedded Wave32 kernels, single-kick batched PM4 dispatches (1,137 dispatches per `B=4` step), and MTP=3 speculative decode.
 
-## 3. Linux `/dev/kfd` Engines (`kernels/gfx1201/`)
+## 3. Linux `/dev/kfd` Engines (`arch/gfx1201/`)
 
 - `kfd.asm` / `kfd_consts.inc`: Raw Linux syscall + `/dev/kfd` `ioctl` driver with direct AQL queue ring submission and hardware doorbell ringing.
 - `qwen4/`: Qwen4-35B-A3B (40 layers: 30 Gated DeltaNet + 10 Full GQA, 256 MoE experts Top-8, GGUF Q4_K/Q5_K/Q6_K/IQ4_XS) with MTP=3 speculative decoding.

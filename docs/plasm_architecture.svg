@@ -65,7 +65,7 @@
 
   <!-- Right: Linux /dev/kfd Engine -->
   <rect x="574" y="196" width="526" height="330" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/>
-  <text x="590" y="218" fill="#34d399" font-size="14" font-weight="700">LINUX /dev/kfd ENGINE (kernels/gfx1201/)</text>
+  <text x="590" y="218" fill="#34d399" font-size="14" font-weight="700">LINUX /dev/kfd ENGINE (arch/gfx1201/)</text>
   <text x="590" y="234" fill="#94a3b8" font-size="11">Static Zero-libc x86-64 ELFs · Direct AQL Ring &amp; Doorbell</text>
 
   <rect x="590" y="248" width="494" height="54" rx="6" fill="#1e293b" stroke="#475569"/>

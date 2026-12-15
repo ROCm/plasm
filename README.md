@@ -49,27 +49,52 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ```text
 plasm/
-├── toolchain/                  # Pure NASM gfx1201 ISA macros (rdna4_gfx12.inc) & disassembler/verifier (amdgpu.py)
+├── Makefile                    # make verify | test-cpu | shim | clean (no GPU needed)
+├── toolchain/
+│   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
+│   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py)
+├── arch/                       # One folder per GPU: runtime/, engines/, tests/, bench/, tools/
+│   ├── gfx950/                 # CDNA4 (MI355X)
+│   │   ├── runtime/            # AQL /dev/kfd driver (kfd.asm)
+│   │   ├── engines/            # qwen4, dense, glm53_744b, glm53_flash, kimi_k3, minimax_m31
+│   │   ├── tests/              # smoke/, ktest/ (GPU kernel test runner), qwen4/ (kernel tests)
+│   │   └── bench/              # synthetic benchmarks
+│   ├── gfx1201/                # RDNA4 (Radeon AI PRO R9700)
+│   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm)
+│   │   ├── engines/
+│   │   │   ├── qwen4/          # Qwen4-35B-A3B engine + 55 native Wave32 kernels
+│   │   │   ├── qwen4-dflash2/  # DFlash2 GPU & AVX-512 CPU speculative drafter engines
+│   │   │   ├── qwen4-exl3/     # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
+│   │   │   └── dense/          # Dense Qwen3-0.6B /dev/kfd engine
+│   │   ├── tests/              # smoke/ (/dev/kfd smoke test), tok/ (tokenizer parity)
+│   │   └── bench/dflash-fp4/   # FP4 cosine evaluation tools
+│   ├── gfx1250/                # MI455X: runtime/ (+ multi-GPU), engines/ (muse_spark, ergo, glm53_*, kimi_k3, minimax_m31), tests/smoke/, tools/
+│   └── gfx1151/                # Strix Halo (RDNA 3.5)
+│       ├── engines/qwen4ctx/   # QSA long-context, chunked-prefill & WMMA GEMM kernels
+│       ├── tests/qwen4ctx/     # CPU and GPU checks of those kernels
+│       └── shim/               # KFD/PM4 host shim, gfx12 -> gfx11.5 kernel translator, serve front
 ├── serving/                    # Arch- & model-agnostic zero-libc serving core (http_epoll, paged_kv, radix_tree, scheduler, OpenAI HTTP/SSE)
 ├── baremetal/
 │   ├── efi/                    # Clean-room AMD-only PIC PE32+ UEFI scaffold (entry, pci_acpi, runtime, console, state)
 │   ├── drivers/amd_gfx12/      # Cold-boot Navi 48 driver (M0 probe, M1 PSP/SMU, M2 MEC/GPUVM, M3 Qwen3, Qwen4)
 │   └── tests/                  # Offline GPUVM unit test & QEMU/VFIO boot harness
-├── kernels/gfx1201/
-│   ├── kfd.asm                 # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver
-│   ├── qwen4/                  # Qwen4-35B-A3B engine + 55 native Wave32 kernels
-│   ├── qwen4-dflash2/          # DFlash2 GPU & AVX-512 CPU speculative drafter engines
-│   ├── qwen4-exl3/             # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
-│   ├── dense/                  # Dense Qwen3-0.6B /dev/kfd engine
-│   └── dflash-fp4/             # FP4 cosine evaluation tools
-├── kernels/gfx1151/qwen4ctx/   # Strix Halo (RDNA 3.5): QSA long-context, chunked-prefill & WMMA GEMM kernels
-├── shim/                       # Strix Halo port: KFD/PM4 host shim, gfx12 -> gfx11.5 kernel translator, serve front
-└── docs/                       # Architecture, Optimization Playbook, performance charts & Self-Evolution RFC
+├── tests/                      # rocjitsu CPU-emulator kernel tests (gfx950, gfx1250) and model harnesses
+├── tools/prof/                 # PLASM_KPROF kernel profiler (plasm_prof.asm) and its report scripts
+├── ci/migrate_layout.py        # Moves a branch from the old kernels/<arch>/ layout to arch/<arch>/
+└── docs/                       # Architecture, performance charts & Self-Evolution RFC
 ```
 
 ---
 
 ## Build & Verify
+
+### Everything (no GPU needed)
+```bash
+make -j verify   # assemble & statically verify every kernel, link & check every engine, all arches
+make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference checks
+```
+Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM
+for gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
 
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash
@@ -82,18 +107,18 @@ make test-gpuvm            # Offline 4-level GFX12 GPUVM unit test
 ### Linux `/dev/kfd` Engines
 ```bash
 # Base Qwen4-35B-A3B (static zero-libc ELF)
-cd kernels/gfx1201/qwen4 && make -j verify
+cd arch/gfx1201/engines/qwen4 && make -j verify
 
 # DFlash2 Speculative Decode (GPU + AVX-512 CPU drafter)
-cd kernels/gfx1201/qwen4-dflash2 && make -f Makefile_e2e -j all cpu verify
+cd arch/gfx1201/engines/qwen4-dflash2 && make -f Makefile_e2e -j all cpu verify
 
 # EXL3 QTIP 4-bit Trellis Engine
-cd kernels/gfx1201/qwen4-exl3 && make -f Makefile_exl3 -j all cpu verify
+cd arch/gfx1201/engines/qwen4-exl3 && make -f Makefile_exl3 -j all cpu verify
 ```
 
 ### AMD Strix Halo (`gfx1151`, RDNA 3.5)
 The Qwen4-35B-A3B engine also runs on the Radeon 8060S iGPU, with context up to 1,048,576 tokens, chunked
-prefill and an OpenAI-style serve mode. It is a separate, opt-in build; see [shim/README.md](shim/README.md).
+prefill and an OpenAI-style serve mode. It is a separate, opt-in build; see [arch/gfx1151/shim/README.md](arch/gfx1151/shim/README.md).
 
 ---
 

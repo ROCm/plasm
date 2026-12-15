@@ -1,3 +1,5 @@
+ROOT := ..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 NASM      ?= nasm
 CC        ?= gcc
 SPX_TP4   ?= 0
@@ -20,16 +22,16 @@ all: $(LIB_OBJS) $(TARGET)
 objs: $(LIB_OBJS)
 
 http_epoll.o: http_epoll.asm
-	$(NASM) $(NASMFLAGS) $< -o $@
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 paged_kv.o: paged_kv.asm serving_consts.inc
-	$(NASM) $(NASMFLAGS) $< -o $@
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 radix_tree.o: radix_tree.asm serving_consts.inc
-	$(NASM) $(NASMFLAGS) $< -o $@
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 scheduler.o: scheduler.asm scheduler_consts.inc serving_consts.inc
-	$(NASM) $(NASMFLAGS) $< -o $@
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 plasm_serve.o: plasm_serve.c plasm_serve.h
 	$(CC) $(CFLAGS) -c $< -o $@

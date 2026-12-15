@@ -14,14 +14,14 @@ build/
 
 # KFD / CPU executables
 serving/test_serving_phase1
-kernels/gfx1201/kfd_smoke
-kernels/gfx1201/dense/dense_kfd
-kernels/gfx1201/qwen4/qwen4_kfd
-kernels/gfx1201/qwen4-dflash2/qwen4_dflash2_kfd
-kernels/gfx1201/qwen4-dflash2/qwen4_dflash2_kfd_cpu
-kernels/gfx1201/qwen4-dflash2/cpu_drafter/bench_dflash2_cpu
-kernels/gfx1201/qwen4-exl3/qwen4_exl3_kfd
-kernels/gfx1201/qwen4-exl3/qwen4_exl3_kfd_cpu
+arch/gfx1201/tests/smoke/kfd_smoke
+arch/gfx1201/engines/dense/dense_kfd
+arch/gfx1201/engines/qwen4/qwen4_kfd
+arch/gfx1201/engines/qwen4-dflash2/qwen4_dflash2_kfd
+arch/gfx1201/engines/qwen4-dflash2/qwen4_dflash2_kfd_cpu
+arch/gfx1201/engines/qwen4-dflash2/cpu_drafter/bench_dflash2_cpu
+arch/gfx1201/engines/qwen4-exl3/qwen4_exl3_kfd
+arch/gfx1201/engines/qwen4-exl3/qwen4_exl3_kfd_cpu
 
 # Model weights, firmware bundles & logs
 models/

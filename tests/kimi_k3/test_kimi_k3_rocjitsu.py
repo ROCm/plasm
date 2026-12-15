@@ -11,9 +11,11 @@ Run via:
     mirage run --in-process --profile mi450x --wait-checking all --cpu-thread-budget 2 -- \
     pytest -v -s tests/kimi_k3/test_kimi_k3_rocjitsu.py --arch gfx1250
 """
+
 import os
 import struct
 from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -22,7 +24,7 @@ from tests.rocjitsu.harness import RocjitsuKFD
 REPO = Path(__file__).resolve().parents[2]
 ARCH = os.environ.get("K3_TEST_ARCH", "gfx950")
 WAVE = 64 if ARCH == "gfx950" else 32
-BIN_DIR = REPO / "kernels" / ARCH / "kimi_k3" / "build"
+BIN_DIR = REPO / "arch" / ARCH / "kimi_k3" / "build"
 
 
 def f32_to_bf16_u16(x: np.ndarray) -> np.ndarray:
@@ -41,7 +43,7 @@ def e4m3_byte_to_f64(b: int) -> float:
     exp4 = (b >> 3) & 0xF
     man3 = b & 0x7
     if exp4 == 0:
-        return sign * float(man3) * (2.0 ** -9)
+        return sign * float(man3) * (2.0**-9)
     return sign * (1.0 + man3 / 8.0) * (2.0 ** (exp4 - 7))
 
 
@@ -78,7 +80,7 @@ def test_k3_rmsnorm(kfd):
     w_f64 = bf16_u16_to_f64(w_bf16)
 
     x64 = x.astype(np.float64)
-    ref = x64 / np.sqrt(np.mean(x64 ** 2) + eps) * w_f64
+    ref = x64 / np.sqrt(np.mean(x64**2) + eps) * w_f64
 
     kbuf = kfd.load_kernel(BIN_DIR / "k_rmsnorm_k3.bin")
     b_y = kfd.alloc(dim * 4)
@@ -128,7 +130,7 @@ def test_k3_attn_res(kfd):
 
     v64 = blks.astype(np.float64)
     sw = bf16_u16_to_f64(nw_bf16) * bf16_u16_to_f64(pw_bf16)
-    rms = 1.0 / np.sqrt(np.mean(v64 ** 2, axis=-1, keepdims=True) + eps)
+    rms = 1.0 / np.sqrt(np.mean(v64**2, axis=-1, keepdims=True) + eps)
     scores = np.sum((v64 * rms) * sw[None, :], axis=-1)
     probs = np.exp(scores - np.max(scores))
     probs /= np.sum(probs)
@@ -186,10 +188,9 @@ def test_k3_gemv_mxfp4(kfd):
     S_e8m0 = rng.integers(123, 131, size=(M, K // 32), dtype=np.uint8)
     x_f32 = rng.standard_normal(K).astype(np.float32)
 
-    ref = np.array([
-        np.dot(decode_mxfp4_row(W_fp4[m], S_e8m0[m]), x_f32.astype(np.float64))
-        for m in range(M)
-    ], dtype=np.float64)
+    ref = np.array(
+        [np.dot(decode_mxfp4_row(W_fp4[m], S_e8m0[m]), x_f32.astype(np.float64)) for m in range(M)], dtype=np.float64
+    )
 
     kbuf = kfd.load_kernel(BIN_DIR / "k_gemv_mxfp4_k3.bin")
     b_y = kfd.alloc(M * 4)
@@ -277,7 +278,7 @@ def test_k3_kda_recurrent(kfd):
     delta = beta * (v.astype(np.float64) - kv_pred)
     S_new = S_dec + np.outer(k64, delta)
     out_raw = q64 @ S_new
-    rms = 1.0 / np.sqrt(np.mean(out_raw ** 2) + 1e-5)
+    rms = 1.0 / np.sqrt(np.mean(out_raw**2) + 1e-5)
     sig_g = 1.0 / (1.0 + np.exp(-g.astype(np.float64)))
     ref = out_raw * rms * o_norm.astype(np.float64) * sig_g
 
@@ -293,12 +294,18 @@ def test_k3_kda_recurrent(kfd):
     b_A = kfd.alloc(4)
     b_dt = kfd.alloc(D * 4)
     b_on = kfd.alloc(D * 4)
-    b_S.write_array(S.ravel()); b_q.write_array(q); b_k.write_array(k); b_v.write_array(v)
-    b_f.write_array(f); b_b.write_array(b); b_g.write_array(g); b_A.write_array(A_log)
-    b_dt.write_array(dt_bias); b_on.write_array(o_norm)
+    b_S.write_array(S.ravel())
+    b_q.write_array(q)
+    b_k.write_array(k)
+    b_v.write_array(v)
+    b_f.write_array(f)
+    b_b.write_array(b)
+    b_g.write_array(g)
+    b_A.write_array(A_log)
+    b_dt.write_array(dt_bias)
+    b_on.write_array(o_norm)
 
-    ka = struct.pack("<11Q", b_o.va, b_S.va, b_q.va, b_k.va, b_v.va,
-                     b_f.va, b_b.va, b_g.va, b_A.va, b_dt.va, b_on.va)
+    ka = struct.pack("<11Q", b_o.va, b_S.va, b_q.va, b_k.va, b_v.va, b_f.va, b_b.va, b_g.va, b_A.va, b_dt.va, b_on.va)
     kfd.dispatch(kbuf, ka, grid_x=128, block_x=128, lds_bytes=1568)
     got = b_o.read_array(np.float32, D).astype(np.float64)
     np.testing.assert_allclose(got, ref, atol=1e-3, rtol=1e-3)
@@ -325,8 +332,10 @@ def test_k3_mla_decode(kfd):
     b_k = kfd.alloc(T * H * QK * 4)
     b_v = kfd.alloc(T * H * V * 4)
     b_g = kfd.alloc(H * V * 4)
-    b_q.write_array(q.ravel()); b_k.write_array(kc.ravel())
-    b_v.write_array(vc.ravel()); b_g.write_array(g.ravel())
+    b_q.write_array(q.ravel())
+    b_k.write_array(kc.ravel())
+    b_v.write_array(vc.ravel())
+    b_g.write_array(g.ravel())
 
     lds = 8 if ARCH == "gfx950" else 16
     ka = struct.pack("<QQQQQIIfI", b_o.va, b_q.va, b_k.va, b_v.va, b_g.va, H, T, scale, 0)
@@ -352,7 +361,8 @@ def test_k3_moe_router(kfd):
     b_w = kfd.alloc(top_k * 4)
     b_l = kfd.alloc(N_exp * 4)
     b_b = kfd.alloc(N_exp * 4)
-    b_l.write_array(logits); b_b.write_array(bias)
+    b_l.write_array(logits)
+    b_b.write_array(bias)
 
     ka = struct.pack("<QQQQIIfI", b_i.va, b_w.va, b_l.va, b_b.va, N_exp, top_k, 1.0, 0)
     kfd.dispatch(kbuf, ka, grid_x=WAVE, block_x=WAVE, lds_bytes=7168)
@@ -375,7 +385,9 @@ def test_k3_dspark_markov_and_conf(kfd):
     b_b = kfd.alloc(V * 4)
     b_e = kfd.alloc(rank * 2)
     b_w = kfd.alloc(V * rank * 2)
-    b_b.write_array(base); b_e.write_array(m_emb); b_w.write_array(m_w2.ravel())
+    b_b.write_array(base)
+    b_e.write_array(m_emb)
+    b_w.write_array(m_w2.ravel())
 
     ka = struct.pack("<QQQQIIfI", b_o.va, b_b.va, b_e.va, b_w.va, V, rank, 0.0, 0)
     kfd.dispatch(kbuf, ka, grid_x=V * WAVE, block_x=WAVE, lds_bytes=0)
@@ -386,14 +398,18 @@ def test_k3_dspark_markov_and_conf(kfd):
     h = rng.standard_normal(H).astype(np.float32)
     cw = f32_to_bf16_u16(rng.standard_normal(H + rank) * 0.05)
     bias = 0.25
-    dot = np.dot(h.astype(np.float64), bf16_u16_to_f64(cw[:H])) + \
-          np.dot(bf16_u16_to_f64(m_emb), bf16_u16_to_f64(cw[H:])) + bias
+    dot = (
+        np.dot(h.astype(np.float64), bf16_u16_to_f64(cw[:H]))
+        + np.dot(bf16_u16_to_f64(m_emb), bf16_u16_to_f64(cw[H:]))
+        + bias
+    )
     ref_prob = 1.0 / (1.0 + np.exp(-dot))
 
     b_c = kfd.alloc(4)
     b_h = kfd.alloc(H * 4)
     b_cw = kfd.alloc((H + rank) * 2)
-    b_h.write_array(h); b_cw.write_array(cw)
+    b_h.write_array(h)
+    b_cw.write_array(cw)
 
     ka1 = struct.pack("<QQQQIIfI", b_c.va, b_h.va, b_e.va, b_cw.va, H, rank, bias, 1)
     kfd.dispatch(kbuf, ka1, grid_x=WAVE, block_x=WAVE, lds_bytes=0)

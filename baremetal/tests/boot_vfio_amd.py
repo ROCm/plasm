@@ -4,7 +4,7 @@ VFIO passthrough of an AMD GPU (default: 0000:13:00.0 on shark-a).
 
 Always restores the GPU back to amdgpu on exit (even on error or timeout).
 """
-from pathlib import Path
+
 import os
 import re
 import selectors
@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 DEV = os.environ.get("AMD_PCI_DEV", "0000:13:00.0")
 BUILD = Path(os.environ.get("BUILD_DIR", "build"))
@@ -29,6 +30,7 @@ def run_sudo(cmd, input_text=None):
         input=input_text,
         text=True,
         capture_output=True,
+        check=False,
     )
 
 
@@ -76,8 +78,7 @@ def make_esp(model_path: Path | None = None, efi_path: Path | None = None):
         ISO.unlink()
     esp_size = "768M" if model_path is not None else "36M"
     subprocess.check_call(["truncate", "-s", esp_size, str(ESP)])
-    subprocess.check_call(["mkfs.vfat", "-F", "32", "-n", "AMDM0ESP", str(ESP)],
-                          stdout=subprocess.DEVNULL)
+    subprocess.check_call(["mkfs.vfat", "-F", "32", "-n", "AMDM0ESP", str(ESP)], stdout=subprocess.DEVNULL)
     subprocess.check_call(["mmd", "-i", str(ESP), "::/EFI", "::/EFI/BOOT"])
     subprocess.check_call(["mcopy", "-i", str(ESP), str(efi), "::/EFI/BOOT/BOOTX64.EFI"])
     if AMDFW.exists():
@@ -86,11 +87,22 @@ def make_esp(model_path: Path | None = None, efi_path: Path | None = None):
         assert model_path.exists(), f"missing model {model_path}"
         subprocess.check_call(["mcopy", "-i", str(ESP), str(model_path), "::/MODEL.DAT"])
     else:
-        subprocess.check_call([
-            "xorriso", "-as", "mkisofs", "-quiet",
-            "-V", "AMDM0", "-e", "esp.img", "-no-emul-boot",
-            "-o", str(ISO), str(ISO_DIR),
-        ])
+        subprocess.check_call(
+            [
+                "xorriso",
+                "-as",
+                "mkisofs",
+                "-quiet",
+                "-V",
+                "AMDM0",
+                "-e",
+                "esp.img",
+                "-no-emul-boot",
+                "-o",
+                str(ISO),
+                str(ISO_DIR),
+            ]
+        )
 
 
 def main():
@@ -130,8 +142,8 @@ def main():
         else:
             commands.append(argv[i])
             i += 1
-    is_dflash2 = (dflash2_w is not None or dflash2_cb is not None)
-    is_qwen4 = (qwen4_s1 is not None or qwen4_s2 is not None or is_dflash2)
+    is_dflash2 = dflash2_w is not None or dflash2_cb is not None
+    is_qwen4 = qwen4_s1 is not None or qwen4_s2 is not None or is_dflash2
     if is_qwen4:
         assert qwen4_s1 is not None and qwen4_s1.exists(), f"missing --qwen4-s1 {qwen4_s1}"
         assert qwen4_s2 is not None and qwen4_s2.exists(), f"missing --qwen4-s2 {qwen4_s2}"
@@ -150,44 +162,60 @@ def main():
     bind_vfio(DEV)
     try:
         boot_drive = (
-            ["-drive", f"format=raw,file={ESP}"]
-            if model_path is not None
-            else ["-cdrom", str(ISO), "-boot", "order=d"]
+            ["-drive", f"format=raw,file={ESP}"] if model_path is not None else ["-cdrom", str(ISO), "-boot", "order=d"]
         )
         extra_drives = []
         if is_qwen4:
             extra_drives = [
-                "-drive", f"if=virtio,format=raw,readonly=on,file={qwen4_s1}",
-                "-drive", f"if=virtio,format=raw,readonly=on,file={qwen4_s2}",
+                "-drive",
+                f"if=virtio,format=raw,readonly=on,file={qwen4_s1}",
+                "-drive",
+                f"if=virtio,format=raw,readonly=on,file={qwen4_s2}",
             ]
             if is_dflash2:
                 extra_drives += [
-                    "-drive", f"if=virtio,format=raw,readonly=on,file={dflash2_w}",
-                    "-drive", f"if=virtio,format=raw,readonly=on,file={dflash2_cb}",
+                    "-drive",
+                    f"if=virtio,format=raw,readonly=on,file={dflash2_w}",
+                    "-drive",
+                    f"if=virtio,format=raw,readonly=on,file={dflash2_cb}",
                 ]
         ram_size = "46G" if is_dflash2 else ("44G" if is_qwen4 else "4G")
         args = [
-            "sudo", "qemu-system-x86_64",
-            "-machine", "q35,accel=kvm",
-            "-cpu", "host,host-phys-bits=on",
-            "-smp", str(smp),
-            "-m", ram_size,
-            "-vga", "std",
-            "-display", "none",
-            "-serial", "stdio",
-            "-monitor", "none",
-            "-net", "none",
-            "-fw_cfg", "name=opt/ovmf/X-PciMmio64Mb,string=65536",
-            "-drive", "if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
-            "-drive", f"if=pflash,unit=1,format=raw,file={VARS}",
+            "sudo",
+            "qemu-system-x86_64",
+            "-machine",
+            "q35,accel=kvm",
+            "-cpu",
+            "host,host-phys-bits=on",
+            "-smp",
+            str(smp),
+            "-m",
+            ram_size,
+            "-vga",
+            "std",
+            "-display",
+            "none",
+            "-serial",
+            "stdio",
+            "-monitor",
+            "none",
+            "-net",
+            "none",
+            "-fw_cfg",
+            "name=opt/ovmf/X-PciMmio64Mb,string=65536",
+            "-drive",
+            "if=pflash,unit=0,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
+            "-drive",
+            f"if=pflash,unit=1,format=raw,file={VARS}",
             *boot_drive,
             *extra_drives,
-            "-device", "pcie-root-port,id=rp0,slot=0,chassis=1,bus=pcie.0",
-            "-device", f"vfio-pci,host={DEV},bus=rp0,rombar=1",
+            "-device",
+            "pcie-root-port,id=rp0,slot=0,chassis=1,bus=pcie.0",
+            "-device",
+            f"vfio-pci,host={DEV},bus=rp0,rombar=1",
         ]
         log = bytearray()
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         timeout_s = 600 if is_qwen4 else (180 if model_path is not None else 45)
         try:
             sel = selectors.DefaultSelector()

@@ -1,6 +1,8 @@
 # ============================================================================
 # baremetal/Makefile - Plasm (pl.asm) Bare-Metal AMD RDNA4 (gfx1201) UEFI Build
 # ============================================================================
+ROOT := ..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 
 NASM     ?= nasm
 CC       ?= gcc
@@ -8,16 +10,16 @@ LD       ?= ld
 OBJCOPY  ?= objcopy
 PYTHON   ?= python3
 BUILD    ?= build
-Q4_KDIR  := ../kernels/gfx1201/qwen4/kernels
+Q4_KDIR  := $(ROOT)/arch/gfx1201/engines/qwen4/kernels
 Q4_KOUT  := $(BUILD)/qwen4_k
-DF_Q4DIR := ../kernels/gfx1201/qwen4-dflash2/q4_kernels
-DF_KDIR  := ../kernels/gfx1201/qwen4-dflash2/kernels
-EXL3_KDIR := ../kernels/gfx1201/qwen4-exl3/kernels
-EXL3_EDIR := ../kernels/gfx1201/qwen4-exl3/q4_extra
+DF_Q4DIR := $(ROOT)/arch/gfx1201/engines/qwen4-dflash2/q4_kernels
+DF_KDIR  := $(ROOT)/arch/gfx1201/engines/qwen4-dflash2/kernels
+EXL3_KDIR := $(ROOT)/arch/gfx1201/engines/qwen4-exl3/kernels
+EXL3_EDIR := $(ROOT)/arch/gfx1201/engines/qwen4-exl3/q4_extra
 DF_KOUT  := $(BUILD)/qwen4_df_k
 EXL3_KOUT := $(BUILD)/qwen4_exl3_k
-RDNA_PY  := ../toolchain/amdgpu.py
-RDNA_INC := ../toolchain/rdna4_gfx12.inc
+RDNA_PY  := $(ROOT)/toolchain/verify/amdgpu.py
+RDNA_INC := $(ROOT)/toolchain/isa/rdna4_gfx12.inc
 
 Q4_KERNELS := \
 	k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k \
@@ -128,28 +130,28 @@ $(BUILD) $(Q4_KOUT) $(DF_KOUT) $(EXL3_KOUT):
 	mkdir -p $@
 
 $(Q4_KOUT)/%.bin: $(Q4_KDIR)/%.asm $(RDNA_INC) | $(Q4_KOUT)
-	$(NASM) -I $(Q4_KDIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(Q4_KDIR)/ -f bin -o $@ $<
 
 $(DF_Q4_BINS): $(DF_KOUT)/%.bin: $(DF_Q4DIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
-	$(NASM) -I $(DF_Q4DIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(DF_Q4DIR)/ -f bin -o $@ $<
 
 $(DF_K_BINS): $(DF_KOUT)/%.bin: $(DF_KDIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
-	$(NASM) -I $(DF_KDIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(DF_KDIR)/ -f bin -o $@ $<
 
 $(DF_EXL3_BINS): $(DF_KOUT)/%.bin: $(EXL3_KDIR)/%.asm $(RDNA_INC) | $(DF_KOUT)
-	$(NASM) -I $(EXL3_KDIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(EXL3_KDIR)/ -f bin -o $@ $<
 
 $(EXL3_Q4_BINS): $(EXL3_KOUT)/%.bin: $(DF_Q4DIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
-	$(NASM) -I $(DF_Q4DIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(DF_Q4DIR)/ -f bin -o $@ $<
 
 $(EXL3_EXTRA_BINS): $(EXL3_KOUT)/%.bin: $(EXL3_EDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
-	$(NASM) -I $(EXL3_EDIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(EXL3_EDIR)/ -f bin -o $@ $<
 
 $(sort $(EXL3_I8_BINS) $(EXL3_B16_I8_BINS)): $(EXL3_KOUT)/%.bin: $(EXL3_KDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
-	$(NASM) -I $(EXL3_KDIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(EXL3_KDIR)/ -f bin -o $@ $<
 
 $(EXL3_DF_BINS): $(EXL3_KOUT)/%.bin: $(DF_KDIR)/%.asm $(RDNA_INC) | $(EXL3_KOUT)
-	$(NASM) -I $(DF_KDIR)/ -f bin -o $@ $<
+	$(NASM) $(NASM_INC) -I $(DF_KDIR)/ -f bin -o $@ $<
 
 verify-q4-kernels: $(Q4_BINS)
 	@pass=0; total=0; \
@@ -184,11 +186,11 @@ verify-exl3-b16-kernels: $(EXL3_B16_ALL_BINS)
 	echo "amdgpu.py verify (exl3-int8-b16): $$pass/$$total PASS"
 
 $(BUILD)/BOOTX64.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_m3.inc drivers/amd_gfx12/rdna4_decode_gfx12.inc $(RDNA_INC) | $(BUILD)
-	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -f bin -o $@ efi/entry.asm
+	$(NASM) $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/BOOTX64_QWEN4.EFI: $(EFI_SRCS) drivers/amd_gfx12/amd_qwen4.inc $(Q4_BINS) | $(BUILD)
-	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_ENGINE -f bin -o $@ efi/entry.asm
+	$(NASM) $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_ENGINE -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/dflash2_cpu_bm.bin: drivers/amd_gfx12/dflash2_cpu_bm.c drivers/amd_gfx12/dflash2_cpu_bm.ld | $(BUILD)
@@ -201,15 +203,15 @@ $(BUILD)/dflash2_cpu_bm.bin: drivers/amd_gfx12/dflash2_cpu_bm.c drivers/amd_gfx1
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/BOOTX64_QWEN4_DFLASH2.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_dflash2.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(DF_ALL_BINS) | $(BUILD)
-	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_DFLASH2 -f bin -o $@ efi/entry.asm
+	$(NASM) $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_DFLASH2 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/BOOTX64_QWEN4_EXL3_INT8.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_exl3_int8.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(EXL3_ALL_BINS) | $(BUILD)
-	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8 -f bin -o $@ efi/entry.asm
+	$(NASM) $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 $(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gfx12/amd_qwen4_exl3_int8_b16.inc drivers/amd_gfx12/prompt_lookup.inc $(BUILD)/dflash2_cpu_bm.bin $(EXL3_B16_ALL_BINS) | $(BUILD)
-	$(NASM) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8_B16 -f bin -o $@ efi/entry.asm
+	$(NASM) $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8_B16 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
 efi: $(BUILD)/BOOTX64.EFI

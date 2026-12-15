@@ -38,8 +38,8 @@ def _fp64_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
 
 
 def test_gfx1250_k_smoke(tmp_path: Path) -> None:
-    """Assemble and execute kernels/gfx1250/k_smoke.asm (256 work-items, 8 wave32s)."""
-    asm = REPO_ROOT / "kernels/gfx1250/k_smoke.asm"
+    """Assemble and execute arch/gfx1250/tests/smoke/k_smoke.asm (256 work-items, 8 wave32s)."""
+    asm = REPO_ROOT / "arch/gfx1250/tests/smoke/k_smoke.asm"
     bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_smoke_gfx1250.bin")
     verify_objdump(bin_path, arch="gfx1250", skip_desc=256)
 
@@ -60,8 +60,8 @@ def test_gfx1250_k_smoke(tmp_path: Path) -> None:
 
 
 def test_gfx1250_rmsnorm_vs_fp64(tmp_path: Path) -> None:
-    """Assemble and execute kernels/gfx1250/ergo/kernels/k_ergo_rmsnorm.asm vs FP64 NumPy reference."""
-    asm = REPO_ROOT / "kernels/gfx1250/ergo/kernels/k_ergo_rmsnorm.asm"
+    """Assemble and execute arch/gfx1250/engines/ergo/kernels/k_ergo_rmsnorm.asm vs FP64 NumPy reference."""
+    asm = REPO_ROOT / "arch/gfx1250/engines/ergo/kernels/k_ergo_rmsnorm.asm"
     bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_ergo_rmsnorm_gfx1250.bin")
     verify_objdump(bin_path, arch="gfx1250", skip_desc=256)
 
@@ -88,6 +88,4 @@ def test_gfx1250_rmsnorm_vs_fp64(tmp_path: Path) -> None:
     max_abs = float(np.max(np.abs(got.astype(np.float64) - ref64)))
     assert np.all(np.isfinite(got)), "Non-finite values in gfx1250 rmsnorm output"
     assert max_abs < 1e-5, f"gfx1250 rmsnorm max_abs_err={max_abs:.3e} >= 1e-5"
-    print(
-        f"[gfx1250 k_ergo_rmsnorm] PASS (B={batch}, dim={dim}, max_abs_err={max_abs:.3e}, {dt_ms:.2f} ms)"
-    )
+    print(f"[gfx1250 k_ergo_rmsnorm] PASS (B={batch}, dim={dim}, max_abs_err={max_abs:.3e}, {dt_ms:.2f} ms)")

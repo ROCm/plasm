@@ -38,8 +38,8 @@ def _fp64_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
 
 
 def test_gfx950_k_smoke(tmp_path: Path) -> None:
-    """Assemble and execute kernels/gfx950/k_smoke.asm across 2 workgroups (512 work-items)."""
-    asm = REPO_ROOT / "kernels/gfx950/k_smoke.asm"
+    """Assemble and execute arch/gfx950/tests/smoke/k_smoke.asm across 2 workgroups (512 work-items)."""
+    asm = REPO_ROOT / "arch/gfx950/tests/smoke/k_smoke.asm"
     bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_smoke_gfx950.bin")
     verify_objdump(bin_path, arch="gfx950", skip_desc=256)
 
@@ -60,8 +60,8 @@ def test_gfx950_k_smoke(tmp_path: Path) -> None:
 
 
 def test_gfx950_rmsnorm_vs_fp64(tmp_path: Path) -> None:
-    """Assemble and execute kernels/gfx950/dense/k_rmsnorm.asm vs FP64 NumPy reference."""
-    asm = REPO_ROOT / "kernels/gfx950/dense/k_rmsnorm.asm"
+    """Assemble and execute arch/gfx950/engines/dense/k_rmsnorm.asm vs FP64 NumPy reference."""
+    asm = REPO_ROOT / "arch/gfx950/engines/dense/k_rmsnorm.asm"
     bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_rmsnorm_gfx950.bin")
     verify_objdump(bin_path, arch="gfx950", skip_desc=256)
 

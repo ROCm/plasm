@@ -21,9 +21,9 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -59,12 +59,7 @@ KFD_MEM_PUBLIC = 0x20000000
 KFD_MEM_EXECUTABLE = 0x40000000
 KFD_MEM_WRITABLE = 0x80000000
 KFD_ALLOC_GTT_EXEC = (
-    KFD_MEM_GTT
-    | KFD_MEM_WRITABLE
-    | KFD_MEM_PUBLIC
-    | KFD_MEM_COHERENT
-    | KFD_MEM_UNCACHED
-    | KFD_MEM_EXECUTABLE
+    KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED | KFD_MEM_EXECUTABLE
 )
 
 MAP_FIXED = 0x10
@@ -88,9 +83,7 @@ def find_mirage() -> str:
     default = Path(os.environ.get("ROCJITSU_ROOT", "/opt/rocjitsu")) / "bin" / "mirage"
     if default.exists():
         return str(default)
-    raise FileNotFoundError(
-        "mirage CLI not found. Activate <rocjitsu-venv>/bin/activate first."
-    )
+    raise FileNotFoundError("mirage CLI not found. Activate <rocjitsu-venv>/bin/activate first.")
 
 
 def in_mirage_session() -> bool:
@@ -102,9 +95,9 @@ def run_under_mirage(
     cmd: Sequence[str],
     *,
     cpu_thread_budget: int = 2,
-    wait_checking: Optional[str] = None,
+    wait_checking: str | None = None,
     exec_mode: str = "functional",
-    env: Optional[dict] = None,
+    env: dict | None = None,
     check: bool = True,
 ) -> subprocess.CompletedProcess:
     """Run a command inside an in-process `mirage` rocjitsu session."""
@@ -134,9 +127,9 @@ def run_under_mirage(
 
 
 def assemble_nasm(
-    asm_path: Union[str, Path],
-    out_bin: Optional[Union[str, Path]] = None,
-    include_dirs: Optional[Sequence[Union[str, Path]]] = None,
+    asm_path: str | Path,
+    out_bin: str | Path | None = None,
+    include_dirs: Sequence[str | Path] | None = None,
 ) -> Path:
     """Assemble a plasm `.asm` kernel into a raw `.bin` file using NASM."""
     asm_path = Path(asm_path).resolve()
@@ -159,21 +152,34 @@ def assemble_nasm(
         cmd.extend(["-I", str(inc) + "/"])
     cmd.extend([str(asm_path), "-o", str(out_path)])
 
-    r = subprocess.run(cmd, cwd=str(asm_path.parent), capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=str(asm_path.parent), capture_output=True, text=True, check=False)
     if r.returncode != 0:
         raise RuntimeError(f"NASM failed for {asm_path}:\n{r.stderr}\n{r.stdout}")
     return out_path
 
 
-def verify_objdump(bin_path: Union[str, Path], arch: str, skip_desc: int = 256) -> None:
+def verify_objdump(bin_path: str | Path, arch: str, skip_desc: int = 256) -> None:
     """Verify every instruction in a `.bin` kernel decodes cleanly via llvm-objdump."""
     bin_path = Path(bin_path).resolve()
-    objdump = shutil.which("llvm-objdump") or os.path.join(os.environ.get("LLVM_BIN", "/opt/rocm/llvm/bin"), "llvm-objdump")
+    objdump = shutil.which("llvm-objdump") or os.path.join(
+        os.environ.get("LLVM_BIN", "/opt/rocm/llvm/bin"), "llvm-objdump"
+    )
     script = TOOLCHAIN_DIR / ("rdna.py" if arch == "gfx950" else "amdgpu.py")
     r = subprocess.run(
-        [sys.executable, str(script), "--arch", arch, "--objdump", objdump, "--skip-desc", str(skip_desc), str(bin_path)],
+        [
+            sys.executable,
+            str(script),
+            "--arch",
+            arch,
+            "--objdump",
+            objdump,
+            "--skip-desc",
+            str(skip_desc),
+            str(bin_path),
+        ],
         capture_output=True,
         text=True,
+        check=False,
     )
     if r.returncode != 0:
         raise RuntimeError(f"objdump verification failed for {bin_path} ({arch}):\n{r.stderr}\n{r.stdout}")
@@ -195,7 +201,7 @@ class GpuBuffer:
             raise ValueError(f"Write of {len(data)}B at +{offset} exceeds buffer size {self.size}B")
         ctypes.memmove(self.va + offset, data, len(data))
 
-    def read_bytes(self, length: Optional[int] = None, offset: int = 0) -> bytes:
+    def read_bytes(self, length: int | None = None, offset: int = 0) -> bytes:
         n = self.size - offset if length is None else length
         if offset + n > self.size:
             raise ValueError(f"Read of {n}B at +{offset} exceeds buffer size {self.size}B")
@@ -205,7 +211,7 @@ class GpuBuffer:
         raw = np.ascontiguousarray(arr).tobytes()
         self.write_bytes(raw, offset=offset)
 
-    def read_array(self, dtype, shape: Union[int, Tuple[int, ...]], offset: int = 0) -> np.ndarray:
+    def read_array(self, dtype, shape: int | tuple[int, ...], offset: int = 0) -> np.ndarray:
         dt = np.dtype(dtype)
         count = int(np.prod(shape)) if isinstance(shape, tuple) else int(shape)
         raw = self.read_bytes(count * dt.itemsize, offset=offset)
@@ -223,7 +229,7 @@ class RocjitsuKFD:
     RING_PKTS = RING_SIZE // 64
     RING_MASK = RING_PKTS - 1
 
-    def __init__(self, expected_arch: Optional[str] = None, base_va: int = 0x1000000000):
+    def __init__(self, expected_arch: str | None = None, base_va: int = 0x1000000000):
         self.expected_arch = expected_arch
         self._base_va = base_va
         self._va_cursor = base_va
@@ -241,10 +247,10 @@ class RocjitsuKFD:
         self._wptr: int = 0
         self._allocs: list[GpuBuffer] = []
 
-        self._buf_ring: Optional[GpuBuffer] = None
-        self._buf_ptrs: Optional[GpuBuffer] = None
-        self._buf_sig: Optional[GpuBuffer] = None
-        self._buf_kernarg: Optional[GpuBuffer] = None
+        self._buf_ring: GpuBuffer | None = None
+        self._buf_ptrs: GpuBuffer | None = None
+        self._buf_sig: GpuBuffer | None = None
+        self._buf_kernarg: GpuBuffer | None = None
 
     def _setup_libc(self) -> None:
         self._libc.open.argtypes = [ctypes.c_char_p, ctypes.c_int]
@@ -267,7 +273,7 @@ class RocjitsuKFD:
         self._libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
         self._libc.munmap.restype = ctypes.c_int
 
-    def _read_sysfs(self, path: str, max_bytes: int = 8192) -> Optional[str]:
+    def _read_sysfs(self, path: str, max_bytes: int = 8192) -> str | None:
         fd = self._libc.open(path.encode(), os.O_RDONLY)
         if fd < 0:
             return None
@@ -317,12 +323,10 @@ class RocjitsuKFD:
             "Are you running inside `mirage run --in-process`?"
         )
 
-    def open(self) -> "RocjitsuKFD":
+    def open(self) -> RocjitsuKFD:
         self._discover_gpu()
 
-        self._fd_drm = self._libc.open(
-            f"/dev/dri/renderD{self.render_minor}".encode(), os.O_RDWR | os.O_CLOEXEC
-        )
+        self._fd_drm = self._libc.open(f"/dev/dri/renderD{self.render_minor}".encode(), os.O_RDWR | os.O_CLOEXEC)
         if self._fd_drm < 0:
             err = ctypes.get_errno()
             raise OSError(err, f"Failed to open /dev/dri/renderD{self.render_minor}")
@@ -348,12 +352,12 @@ class RocjitsuKFD:
 
         # Initialize amd_queue_t
         ptrs = self._buf_ptrs.va
-        ctypes.c_uint32.from_address(ptrs + 0).value = 0               # HSA_QUEUE_TYPE_MULTIPLE
-        ctypes.c_uint32.from_address(ptrs + 4).value = 3               # KERNEL_DISPATCH | AGENT_DISPATCH
+        ctypes.c_uint32.from_address(ptrs + 0).value = 0  # HSA_QUEUE_TYPE_MULTIPLE
+        ctypes.c_uint32.from_address(ptrs + 4).value = 3  # KERNEL_DISPATCH | AGENT_DISPATCH
         ctypes.c_uint64.from_address(ptrs + 8).value = self._buf_ring.va
         ctypes.c_uint32.from_address(ptrs + 24).value = self.RING_PKTS
-        ctypes.c_uint32.from_address(ptrs + 136).value = 128           # read_dispatch_id offset
-        ctypes.c_uint32.from_address(ptrs + 180).value = 2             # AMD_QUEUE_PROPERTIES_IS_PTR64
+        ctypes.c_uint32.from_address(ptrs + 136).value = 128  # read_dispatch_id offset
+        ctypes.c_uint32.from_address(ptrs + 180).value = 2  # AMD_QUEUE_PROPERTIES_IS_PTR64
 
         # Create AQL compute queue
         qbuf = (ctypes.c_ubyte * 96)()
@@ -362,16 +366,20 @@ class RocjitsuKFD:
             qbuf,
             0,
             self._buf_ring.va,
-            ptrs + 56,   # write_dispatch_id
+            ptrs + 56,  # write_dispatch_id
             ptrs + 128,  # read_dispatch_id
-            0,           # doorbell_offset (out)
+            0,  # doorbell_offset (out)
             self.RING_SIZE,
             self.gpu_id,
-            2,           # KFD_QUEUE_TYPE_COMPUTE_AQL
-            100,         # queue_percentage
-            7,           # queue_priority
-            0,           # queue_id (out)
-            0, 0, 0, 0, 0,
+            2,  # KFD_QUEUE_TYPE_COMPUTE_AQL
+            100,  # queue_percentage
+            7,  # queue_priority
+            0,  # queue_id (out)
+            0,
+            0,
+            0,
+            0,
+            0,
         )
         self._kfd_ioctl(AMDKFD_IOC_CREATE_QUEUE, qbuf)
         doorbell_off = struct.unpack_from("<Q", qbuf, 24)[0]
@@ -430,7 +438,7 @@ class RocjitsuKFD:
             self._libc.close(self._fd_drm)
             self._fd_drm = -1
 
-    def __enter__(self) -> "RocjitsuKFD":
+    def __enter__(self) -> RocjitsuKFD:  # noqa: PYI034 - not subclassed
         return self.open()
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
@@ -477,7 +485,7 @@ class RocjitsuKFD:
         self._allocs.append(gbuf)
         return gbuf
 
-    def load_kernel(self, bin_path_or_bytes: Union[str, Path, bytes]) -> GpuBuffer:
+    def load_kernel(self, bin_path_or_bytes: str | Path | bytes) -> GpuBuffer:
         """Load a raw plasm `.bin` kernel (descriptor + code) into executable GPU memory."""
         data = (
             bin_path_or_bytes
@@ -490,7 +498,7 @@ class RocjitsuKFD:
 
     def dispatch(
         self,
-        kernel: Union[GpuBuffer, int],
+        kernel: GpuBuffer | int,
         kernarg_bytes: bytes,
         *,
         grid_x: int,
@@ -559,8 +567,7 @@ class RocjitsuKFD:
                 rptr = ctypes.c_uint64.from_address(self._buf_ptrs.va + 128).value
                 sval = ctypes.c_int64.from_address(sig_va + 8).value
                 raise TimeoutError(
-                    f"rocjitsu dispatch timed out after {timeout_s}s "
-                    f"(wptr={self._wptr}, rptr={rptr}, signal={sval})"
+                    f"rocjitsu dispatch timed out after {timeout_s}s (wptr={self._wptr}, rptr={rptr}, signal={sval})"
                 )
             time.sleep(0.0005)
         return (time.monotonic() - t0) * 1000.0

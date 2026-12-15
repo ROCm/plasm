@@ -4,9 +4,9 @@
 Verifies every PDE/PTE bitfield against Linux drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
 and gmc_v12_0.c constants.
 """
+
 import ctypes
 import subprocess
-import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -67,9 +67,7 @@ def main():
     # 1. Init 4-level GPUVM arena (64 pages, sysmem tables, PDB1 BFS=9 enabled)
     arena = (ctypes.c_uint64 * (64 * 512))()
     dma_base = 0x10000000
-    ctx = (ctypes.c_uint64 * 6)(
-        ctypes.addressof(arena), dma_base, 64, 0, 1, 1
-    )
+    ctx = (ctypes.c_uint64 * 6)(ctypes.addressof(arena), dma_base, 64, 0, 1, 1)
     assert lib.amd_gpuvm_init(ctx) == 1
     assert ctx[3] == 1, f"expected used_pages=1, got {ctx[3]}"
 
@@ -155,7 +153,7 @@ def main():
             | AMDGPU_PTE_MTYPE_GFX12(MTYPE_UC)
             | AMDGPU_PDE_PTE_GFX12
         )
-        assert gart[16 + i] == exp, f"GART[{16+i}] mismatch: got 0x{gart[16+i]:016x} exp 0x{exp:016x}"
+        assert gart[16 + i] == exp, f"GART[{16 + i}] mismatch: got 0x{gart[16 + i]:016x} exp 0x{exp:016x}"
 
     print("AMD GFX12 GPUVM & GART unit test PASS (PDB2->PDB1->PDB0->PTB, 2M huge, 4K sysmem, GART)")
 
