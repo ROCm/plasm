@@ -23,11 +23,19 @@ bits 64
 %endif
 
 %ifndef TDM_SCALE_FLAGS
+%ifdef MS_SPX_TP4
+%define TDM_SCALE_FLAGS TDM_FLAG_DEFAULT
+%else
 %define TDM_SCALE_FLAGS TDM_FLAG_TH_NT
+%endif
 %endif
 
 %ifndef WAVES_PER_WG
+%ifdef MS_SPX_TP4
+%define WAVES_PER_WG    1
+%else
 %define WAVES_PER_WG    2
+%endif
 %endif
 
 %ifndef STAGES
@@ -44,7 +52,7 @@ bits 64
 
 %ifndef PERSIST_WGS
 %ifdef MS_SPX_TP4
-%define PERSIST_WGS     1536
+%define PERSIST_WGS     1024
 %else
 %define PERSIST_WGS     576
 %endif
@@ -317,9 +325,16 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 .persist_iter:
 
+%if N_TILE == 32
+    ; O(1) decompose for N=4096, N_TILE=32 -> n_tiles_N=128
+    R4_S_LSHR_B32        29, 2, R_IMM(7)            ; s29 = slot (0..S_N_ACT-1)
+    R4_S_MOV_B32_LIT     30, 127
+    R4_S_AND_B32         30, 2, 30                  ; s30 = n_tile (0..127)
+%else
     ; O(1) decompose for N=4096, N_TILE=64 -> n_tiles_N=64
     R4_S_LSHR_B32        29, 2, R_IMM(6)            ; s29 = slot (0..S_N_ACT-1)
     R4_S_AND_B32         30, 2, R_IMM(63)           ; s30 = n_tile (0..63)
+%endif
 
     R4_S_CMP_LT_U32      29, S_N_ACT
     R4_S_CBRANCH_SCC1    .slot_ok

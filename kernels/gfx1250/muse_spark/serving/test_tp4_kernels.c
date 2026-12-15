@@ -283,8 +283,8 @@ static int test_df_gqa(void) {
     uint16_t *out_wmma  = kfd_mgpu_alloc_vram(0, M_df * n_q * 128 * 2, KFD_ALLOC_VRAM_PUBLIC);
     uint8_t  *out_fp8   = kfd_mgpu_alloc_vram(0, M_df * n_q * 128, KFD_ALLOC_VRAM_PUBLIC);
     float    *out_sc    = kfd_mgpu_alloc_vram(0, M_df * 4, KFD_ALLOC_VRAM_PUBLIC);
-    float *O_part = kfd_mgpu_alloc_vram(0, M_df * n_q * 128 * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
-    float *ml_part = kfd_mgpu_alloc_vram(0, M_df * n_q * 8 * 8, KFD_ALLOC_VRAM_PUBLIC);
+    float *O_part = kfd_mgpu_alloc_vram(0, (size_t)M_df * n_q * 128 * 32 * 4, KFD_ALLOC_VRAM_PUBLIC);
+    float *ml_part = kfd_mgpu_alloc_vram(0, (size_t)M_df * n_q * 32 * 8, KFD_ALLOC_VRAM_PUBLIC);
     uint64_t *req_slots = kfd_mgpu_alloc_shared(64);
     uint64_t *req_bpos  = kfd_mgpu_alloc_shared(64);
 
@@ -366,8 +366,8 @@ static int test_df_gqa(void) {
     }
 
     float max_err_wm = 0.0f, max_sc_rel = 0.0f;
-    const uint32_t sp_list[4] = {2, 3, 4, 8};
-    for (uint32_t si = 0; si < 4; si++) {
+    const uint32_t sp_list[6] = {2, 3, 4, 8, 16, 32};
+    for (uint32_t si = 0; si < 6; si++) {
         uint32_t n_splits = sp_list[si];
         reset_ka();
         uint64_t *ka2 = alloc_ka(0, 96);
@@ -407,7 +407,7 @@ static int test_df_gqa(void) {
     }
     free(ref_all);
     int errs = (max_err_sm > 0.01f || max_err_wm > 0.01f || max_sc_rel > 0.02f) ? 1 : 0;
-    printf("[%s] DFlash2 GQA TP4 (small_max_err=%.5f, wmma_splitkv_2..8_max_err=%.5f, fp8_sc_rel=%.5f)\n",
+    printf("[%s] DFlash2 GQA TP4 (small_max_err=%.5f, wmma_splitkv_2..32_max_err=%.5f, fp8_sc_rel=%.5f)\n",
            errs ? "FAIL" : "PASS", max_err_sm, max_err_wm, max_sc_rel);
     return errs;
 }
@@ -1558,13 +1558,13 @@ static int test_wave7_kernels(void) {
         *(uint32_t *)(ka1 + 0x48) = M; *(uint32_t *)(ka1 + 0x4C) = N; *(uint32_t *)(ka1 + 0x50) = K;
         *(uint32_t *)(ka1 + 0x54) = N * (K / 2); *(uint32_t *)(ka1 + 0x58) = N * (K / 32);
         *(uint32_t *)(ka1 + 0x5C) = 0; *(uint64_t *)(ka1 + 0x60) = (uint64_t)meta;
-        kfd_mgpu_enqueue(0, k_gu[0], ka1, 1536 * 64, 64, 53248);
+        kfd_mgpu_enqueue(0, k_gu[0], ka1, 1024 * 32, 32, 26624);
 
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
         memcpy(ka2, ka1, 128);
         *(uint64_t *)(ka2 + 0x00) = (uint64_t)out2; *(uint64_t *)(ka2 + 0x08) = (uint64_t)sc2;
         *(uint64_t *)(ka2 + 0x40) = (uint64_t)el2;
-        kfd_mgpu_enqueue(0, k_gu[0], ka2, 1536 * 64, 64, 53248);
+        kfd_mgpu_enqueue(0, k_gu[0], ka2, 1024 * 32, 32, 26624);
         if (kfd_mgpu_sync_all() < 0) return 1;
 
         int errs = 0;
@@ -1703,6 +1703,255 @@ static int test_wave7_kernels(void) {
         }
         printf("[%s] GEMM FP8 M16_N64_AB vs M64_N64_AB (M=1,8,16, N=2560,2576, sk=1,4,8, f=0,1, bit_diffs=%d)\n",
                errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 24: Fused k_cb_reduce_splitk_bcast8k_bf16 + 1-Hop AR8K->F32 (M=8 sk=4 & M=32 sk=2) === */
+    {
+        void *k_redbc[NG], *k_ar1[NG];
+        load_kern_4("k_cb_reduce_splitk_bcast8k_bf16.bin", k_redbc);
+        load_kern_4("k_cb_lamp_ar1hop_8k_f32.bin", k_ar1);
+
+        void *rs_in[NG], *p2p_a[NG], *parts[NG], *dst_f32[NG];
+        for (int g = 0; g < NG; g++) {
+            rs_in[g]   = kfd_mgpu_alloc_vram_p2p(g, 192ULL * 1024 * 1024);
+            p2p_a[g]   = kfd_mgpu_alloc_vram(g, 4ULL * 1024 * 1024, KFD_ALLOC_VRAM_PUBLIC);
+            parts[g]   = kfd_mgpu_alloc_vram(g, 8ULL * 1024 * 1024, KFD_ALLOC_VRAM_PUBLIC);
+            dst_f32[g] = kfd_mgpu_alloc_vram(g, 4ULL * 1024 * 1024, KFD_ALLOC_VRAM_PUBLIC);
+            uint16_t *r16 = (uint16_t *)rs_in[g];
+            for (size_t i = 0; i < (64ULL * 1024 * 1024) / 2; i++) r16[i] = 0x8000u;
+        }
+        int errs = 0;
+        uint32_t cfg_m[2] = {8, 32}, cfg_sk[2] = {4, 2};
+        for (int ci = 0; ci < 2; ci++) {
+            uint32_t M = cfg_m[ci], sk = cfg_sk[ci];
+            for (int g = 0; g < NG; g++) {
+                float *pf = (float *)parts[g];
+                for (uint32_t s = 0; s < sk; s++)
+                    for (uint32_t m = 0; m < M; m++)
+                        for (uint32_t c = 0; c < 8192; c++)
+                            pf[((size_t)s * M + m) * 8192 + c] = 0.25f * (float)(g + 1) + 0.01f * (float)(s + 1) + 0.0001f * (float)((m + c) & 63);
+            }
+            __sync_synchronize();
+            reset_ka();
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 112);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_in[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)p2p_a[g];
+                *(uint64_t *)(ka + 0x48) = (uint64_t)parts[g];
+                *(uint32_t *)(ka + 0x50) = M;
+                *(uint32_t *)(ka + 0x54) = sk;
+                *(uint32_t *)(ka + 0x58) = (uint32_t)g;
+                *(uint32_t *)(ka + 0x5C) = 0;
+                kfd_mgpu_enqueue_norel(g, k_redbc[g], ka, M * 16 * 64, 64, 0);
+            }
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 48);
+                *(uint64_t *)(ka + 0x00) = (uint64_t)rs_in[g];
+                *(uint64_t *)(ka + 0x08) = (uint64_t)p2p_a[g];
+                *(uint64_t *)(ka + 0x10) = (uint64_t)dst_f32[g];
+                *(uint32_t *)(ka + 0x18) = (uint32_t)g;
+                *(uint32_t *)(ka + 0x1C) = M;
+                *(uint32_t *)(ka + 0x20) = 0;
+                kfd_mgpu_enqueue(g, k_ar1[g], ka, M * 8 * 128, 128, 0);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                float *got = (float *)dst_f32[g];
+                for (uint32_t m = 0; m < M; m++) {
+                    for (uint32_t c = 0; c < 8192; c += 17) {
+                        float ref = 0.0f;
+                        for (int p = 0; p < NG; p++) {
+                            float acc = 0.0f;
+                            for (uint32_t s = 0; s < sk; s++)
+                                acc += 0.25f * (float)(p + 1) + 0.01f * (float)(s + 1) + 0.0001f * (float)((m + c) & 63);
+                            ref += bf16_to_f32(f32_to_bf16_rne(acc));
+                        }
+                        if (fabsf(got[(size_t)m * 8192 + c] - ref) > 1e-4f) errs++;
+                    }
+                }
+            }
+        }
+        printf("[%s] Fused ReduceSplitK+Bcast8K+1HopAR TP4 (M=8 sk=4, M=32 sk=2, errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 25: Non-256-Aligned k_cb_reduce_splitk (M=8, N=2576, sk=8) & FP8 M16 K=7168 sk=4 === */
+    {
+        void *k_red[NG], *k_m16[NG], *k_m64[NG];
+        load_kern_4("k_cb_reduce_splitk.bin", k_red);
+        load_kern_4("k_cb_gemm_fp8_m16_n64_ab.bin", k_m16);
+        load_kern_4("k_cb_gemm_fp8_m64_n64_ab.bin", k_m64);
+
+        const uint32_t tot = 8 * 2576, sk = 8;
+        float *P = (float *)kfd_mgpu_alloc_vram(0, (size_t)sk * tot * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float *O = (float *)kfd_mgpu_alloc_vram(0, (size_t)(tot + 256) * 4, KFD_ALLOC_VRAM_PUBLIC);
+        for (uint32_t s = 0; s < sk; s++)
+            for (uint32_t i = 0; i < tot; i++) P[(size_t)s * tot + i] = 0.1f * (float)(s + 1) + 0.001f * (float)(i & 127);
+        for (uint32_t i = tot; i < tot + 256; i++) O[i] = 1234.5f;
+        __sync_synchronize();
+        reset_ka();
+        uint8_t *ka = (uint8_t *)alloc_ka(0, 32);
+        *(uint64_t *)(ka + 0x00) = (uint64_t)O; *(uint64_t *)(ka + 0x08) = (uint64_t)P;
+        *(uint32_t *)(ka + 0x10) = tot; *(uint32_t *)(ka + 0x14) = sk; *(uint32_t *)(ka + 0x18) = 0;
+        kfd_mgpu_enqueue(0, k_red[0], ka, ((tot + 255) / 256) * 64, 64, 0);
+        if (kfd_mgpu_sync_all() < 0) return 1;
+        int errs = 0;
+        for (uint32_t i = 0; i < tot; i++) {
+            float ref = 0.0f;
+            for (uint32_t s = 0; s < sk; s++) ref += 0.1f * (float)(s + 1) + 0.001f * (float)(i & 127);
+            if (fabsf(O[i] - ref) > 1e-4f) errs++;
+        }
+        for (uint32_t i = tot; i < tot + 256; i++) if (O[i] != 1234.5f) errs++;
+
+        /* Also verify FP8 M16_N64_AB at K=7168, N=2048, M=8, sk=4 vs M64_N64_AB */
+        const uint32_t M = 8, N = 2048, K = 7168, sk4 = 4;
+        uint8_t *A = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M * K, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *B = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * K, KFD_ALLOC_VRAM_PUBLIC);
+        float *sA = (float *)kfd_mgpu_alloc_vram(0, 64, KFD_ALLOC_VRAM_PUBLIC);
+        float *sB = (float *)kfd_mgpu_alloc_vram(0, (size_t)N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float *C1 = (float *)kfd_mgpu_alloc_vram(0, (size_t)sk4 * M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float *C2 = (float *)kfd_mgpu_alloc_vram(0, (size_t)sk4 * M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        for (size_t i = 0; i < (size_t)M * K; i++) A[i] = (uint8_t)((i * 17) & 0x37);
+        for (size_t i = 0; i < (size_t)N * K; i++) B[i] = (uint8_t)((i * 23) & 0x37);
+        for (uint32_t i = 0; i < M; i++) sA[i] = 0.02f;
+        for (uint32_t i = 0; i < N; i++) sB[i] = 0.01f;
+        __sync_synchronize();
+        reset_ka();
+        uint8_t *k1 = (uint8_t *)alloc_ka(0, 64);
+        *(uint64_t *)(k1 + 0x00) = (uint64_t)C1; *(uint64_t *)(k1 + 0x08) = (uint64_t)A; *(uint64_t *)(k1 + 0x10) = (uint64_t)B;
+        *(uint32_t *)(k1 + 0x18) = M; *(uint32_t *)(k1 + 0x1C) = N; *(uint32_t *)(k1 + 0x20) = K; *(uint32_t *)(k1 + 0x24) = sk4;
+        *(uint64_t *)(k1 + 0x30) = (uint64_t)sB; *(uint64_t *)(k1 + 0x38) = (uint64_t)sA;
+        kfd_mgpu_enqueue(0, k_m16[0], k1, (N / 64) * sk4 * 32, 32, 34560);
+        uint8_t *k2 = (uint8_t *)alloc_ka(0, 64);
+        memcpy(k2, k1, 64); *(uint64_t *)(k2 + 0x00) = (uint64_t)C2;
+        kfd_mgpu_enqueue(0, k_m64[0], k2, (N / 64) * sk4 * 32, 32, 55296);
+        if (kfd_mgpu_sync_all() < 0) return 1;
+        for (size_t i = 0; i < (size_t)sk4 * M * N; i++) if (C1[i] != C2[i]) errs++;
+        printf("[%s] ReduceSplitK Non-256 (tot=20608, sk=8) + FP8 M16 K=7168 sk=4 (errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 26: MoE DN M16 Persist (WAVES_PER_WG=2, STAGES=4, WS_PAD=0, N_TILE=64) vs M32 === */
+    {
+        void *k_dn16[NG], *k_dn32[NG];
+        load_kern_4("k_cb_moe_dn_mxfp4_persist.bin", k_dn16);
+        load_kern_4("k_cb_moe_dn_mxfp4_m32_persist.bin", k_dn32);
+
+        const uint32_t N = 4096, K = 4096;
+        float   *O1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)16 * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float   *O2  = (float *)kfd_mgpu_alloc_vram(0, (size_t)32 * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *A   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)32 * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *As  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)32 * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *W   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *Ws  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *el = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *mt = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
+        for (size_t i = 0; i < (size_t)32 * (K / 2); i++) A[i] = (uint8_t)(((i * 37) & 0x77) | 0x11);
+        for (size_t i = 0; i < (size_t)32 * (K / 32); i++) As[i] = 127;
+        for (size_t i = 0; i < (size_t)N * (K / 2); i++) W[i] = (uint8_t)(((i * 29) & 0x77) | 0x22);
+        for (size_t i = 0; i < (size_t)N * (K / 32); i++) Ws[i] = (uint8_t)(124 + (i % 5));
+        el[0] = 0u | (16u << 8);
+        mt[0] = 1;
+        __sync_synchronize();
+        reset_ka();
+        uint8_t *ka1 = (uint8_t *)alloc_ka(0, 128);
+        *(uint64_t *)(ka1 + 0x00) = (uint64_t)O1; *(uint64_t *)(ka1 + 0x08) = (uint64_t)A; *(uint64_t *)(ka1 + 0x10) = (uint64_t)As;
+        *(uint64_t *)(ka1 + 0x18) = (uint64_t)W;  *(uint64_t *)(ka1 + 0x20) = (uint64_t)Ws; *(uint64_t *)(ka1 + 0x28) = (uint64_t)el;
+        *(uint32_t *)(ka1 + 0x30) = 16; *(uint32_t *)(ka1 + 0x34) = N; *(uint32_t *)(ka1 + 0x38) = K;
+        *(uint32_t *)(ka1 + 0x3C) = 16 * (K / 2); *(uint32_t *)(ka1 + 0x40) = 16 * (K / 32);
+        *(uint32_t *)(ka1 + 0x44) = N * (K / 2); *(uint32_t *)(ka1 + 0x48) = N * (K / 32);
+        *(uint32_t *)(ka1 + 0x4C) = 0; *(uint64_t *)(ka1 + 0x50) = (uint64_t)mt;
+        kfd_mgpu_enqueue(0, k_dn16[0], ka1, 1024 * 64, 64, 45056);
+
+        uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
+        memcpy(ka2, ka1, 128);
+        *(uint64_t *)(ka2 + 0x00) = (uint64_t)O2;
+        *(uint32_t *)(ka2 + 0x30) = 32;
+        *(uint32_t *)(ka2 + 0x3C) = 32 * (K / 2); *(uint32_t *)(ka2 + 0x40) = 32 * (K / 32);
+        kfd_mgpu_enqueue(0, k_dn32[0], ka2, 1024 * 128, 128, 73728);
+        if (kfd_mgpu_sync_all() < 0) return 1;
+        int errs = 0;
+        for (size_t i = 0; i < (size_t)16 * N; i++) if (fabsf(O1[i] - O2[i]) > 1e-4f) errs++;
+        printf("[%s] MoE DN M16 Persist (W=2 S=4 PAD=0 N64) vs M32 (errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 27: Parallel-Burst GQA Split-KV Merge (n_splits=2,4,8,9,16,32,64 + empty splits) === */
+    {
+        void *k_mrg[NG];
+        load_kern_4("k_cb_gqa_splitkv_merge_bf16.bin", k_mrg);
+
+        const uint32_t th = 256, max_sp = 64;
+        uint16_t *out_bf = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)th * 64 * 2, KFD_ALLOC_VRAM_PUBLIC);
+        float    *O_part = (float *)kfd_mgpu_alloc_vram(0, (size_t)max_sp * th * 64 * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *ml_part = (float *)kfd_mgpu_alloc_vram(0, (size_t)max_sp * th * 2 * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *gate = (float *)kfd_mgpu_alloc_vram(0, (size_t)th * 64 * 4, KFD_ALLOC_VRAM_PUBLIC);
+
+        for (uint32_t h = 0; h < th; h++) {
+            for (uint32_t d = 0; d < 64; d++)
+                gate[(size_t)h * 64 + d] = 0.5f * sinf((float)(h * 17 + d) * 0.05f);
+            for (uint32_t s = 0; s < max_sp; s++) {
+                /* Mix empty splits (l == 0) with live splits */
+                int empty = ((s % 5) == 3 && s > 0);
+                ml_part[((size_t)s * th + h) * 2 + 0] = empty ? -1e30f : (-2.0f + 0.1f * (float)(s & 15) + 0.01f * (float)(h & 7));
+                ml_part[((size_t)s * th + h) * 2 + 1] = empty ? 0.0f : (1.0f + 0.05f * (float)(s & 7));
+                for (uint32_t d = 0; d < 64; d++)
+                    O_part[((size_t)s * th + h) * 64 + d] = empty ? 999.0f : (0.1f * cosf((float)(s * 31 + h * 7 + d) * 0.03f));
+            }
+        }
+        __sync_synchronize();
+
+        uint32_t sps[7] = {2, 4, 8, 9, 16, 32, 64};
+        int errs = 0;
+        float max_err = 0.0f;
+        for (int si = 0; si < 7; si++) {
+            uint32_t ns = sps[si];
+            reset_ka();
+            uint8_t *ka = (uint8_t *)alloc_ka(0, 48);
+            *(uint64_t *)(ka + 0x00) = (uint64_t)out_bf;
+            *(uint64_t *)(ka + 0x08) = (uint64_t)O_part;
+            *(uint64_t *)(ka + 0x10) = (uint64_t)ml_part;
+            *(uint64_t *)(ka + 0x18) = (uint64_t)gate;
+            *(uint32_t *)(ka + 0x20) = th;
+            *(uint32_t *)(ka + 0x24) = ns;
+            kfd_mgpu_enqueue(0, k_mrg[0], ka, th * 32, 32, 0);
+            if (kfd_mgpu_sync_all() < 0) return 1;
+
+            for (uint32_t h = 0; h < th; h += 13) {
+                float mmax = -1e38f;
+                for (uint32_t s = 0; s < ns; s++) {
+                    float ms = ml_part[((size_t)s * th + h) * 2 + 0];
+                    if (ms > mmax) mmax = ms;
+                }
+                float acc[64] = {0}, ltot = 0.0f;
+                for (uint32_t s = 0; s < ns; s++) {
+                    float ls = ml_part[((size_t)s * th + h) * 2 + 1];
+                    if (ls == 0.0f) continue;
+                    float ms = ml_part[((size_t)s * th + h) * 2 + 0];
+                    float w = exp2f(ms - mmax);
+                    ltot += w * ls;
+                    for (uint32_t d = 0; d < 64; d++) acc[d] += w * O_part[((size_t)s * th + h) * 64 + d];
+                }
+                float ss = 0.0f;
+                for (uint32_t d = 0; d < 64; d++) { acc[d] /= ltot; ss += acc[d] * acc[d]; }
+                float inv_rms = 1.0f / sqrtf(ss / 64.0f + 1e-5f);
+                for (uint32_t d = 0; d < 64; d++) {
+                    float gval = gate[(size_t)h * 64 + d];
+                    float sig = 1.0f / (1.0f + expf(-gval));
+                    float ref = acc[d] * inv_rms * sig;
+                    float got = bf16_to_f32(out_bf[(size_t)h * 64 + d]);
+                    float e = fabsf(got - ref);
+                    if (e > max_err) max_err = e;
+                    if (e > 0.02f) errs++;
+                }
+            }
+        }
+        printf("[%s] Parallel-Burst GQA Merge TP4 (n_splits=2,4,8,9,16,32,64 + empty, max_err=%.5f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
         total_errs += errs;
     }
 

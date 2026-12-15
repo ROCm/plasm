@@ -114,7 +114,8 @@ CB_BINS   := \
 	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab_rs.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_bf16_m16_n64_ab.bin \
-	$(BUILD)/k_cb_gemm_fp8_m16_n64_ab.bin
+	$(BUILD)/k_cb_gemm_fp8_m16_n64_ab.bin \
+	$(BUILD)/k_cb_reduce_splitk_bcast8k_bf16.bin
 
 .PHONY: all objs top_objs kernels clean
 

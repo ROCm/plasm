@@ -61,7 +61,11 @@ times (256 - 64) db 0
     R4_S_MOV_B32         65, 25
     R4_S_MOV_B32         66, 23                     ; s66 = n_splits (2, 3, or 4)
 
-    ; Decompose tgid (s3) -> req_idx (s2), split_id (s67) (supports n_splits = 2, 3, 4, 8!)
+    ; Decompose tgid (s3) -> req_idx (s2), split_id (s67) (supports n_splits = 2, 3, 4, 8, 16, 32!)
+    R4_S_CMP_EQ_U32      66, R_IMM(32)
+    R4_S_CBRANCH_SCC1    .dec_32
+    R4_S_CMP_EQ_U32      66, R_IMM(16)
+    R4_S_CBRANCH_SCC1    .dec_16
     R4_S_CMP_EQ_U32      66, R_IMM(8)
     R4_S_CBRANCH_SCC1    .dec_8
     R4_S_CMP_EQ_U32      66, R_IMM(4)
@@ -71,6 +75,14 @@ times (256 - 64) db 0
     ; n_splits == 2
     R4_S_LSHR_B32        2,  3, R_IMM(1)
     R4_S_AND_B32         67, 3, R_IMM(1)
+    R4_S_BRANCH          .dec_ok
+.dec_32:
+    R4_S_LSHR_B32        2,  3, R_IMM(5)
+    R4_S_AND_B32         67, 3, R_IMM(31)
+    R4_S_BRANCH          .dec_ok
+.dec_16:
+    R4_S_LSHR_B32        2,  3, R_IMM(4)
+    R4_S_AND_B32         67, 3, R_IMM(15)
     R4_S_BRANCH          .dec_ok
 .dec_8:
     R4_S_LSHR_B32        2,  3, R_IMM(3)
@@ -230,6 +242,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      29, 34, R_IMM(15)
     R4_S_LSHR_B32        29, 29, R_IMM(4)
     ; tiles_per_split -> s30
+    R4_S_CMP_EQ_U32      66, R_IMM(32)
+    R4_S_CBRANCH_SCC1    .tps_32
+    R4_S_CMP_EQ_U32      66, R_IMM(16)
+    R4_S_CBRANCH_SCC1    .tps_16
     R4_S_CMP_EQ_U32      66, R_IMM(8)
     R4_S_CBRANCH_SCC1    .tps_8
     R4_S_CMP_EQ_U32      66, R_IMM(4)
@@ -238,6 +254,14 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .tps_3
     R4_S_ADD_CO_U32      30, 29, R_IMM(1)
     R4_S_LSHR_B32        30, 30, R_IMM(1)
+    R4_S_BRANCH          .tps_ok
+.tps_32:
+    R4_S_ADD_CO_U32      30, 29, R_IMM(31)
+    R4_S_LSHR_B32        30, 30, R_IMM(5)
+    R4_S_BRANCH          .tps_ok
+.tps_16:
+    R4_S_ADD_CO_U32      30, 29, R_IMM(15)
+    R4_S_LSHR_B32        30, 30, R_IMM(4)
     R4_S_BRANCH          .tps_ok
 .tps_8:
     R4_S_ADD_CO_U32      30, 29, R_IMM(7)

@@ -9,11 +9,19 @@ bits 64
 %include "gfx1250_strict.inc"
 
 %ifndef WAVES_PER_WG
+%ifdef MS_SPX_TP4
+%define WAVES_PER_WG    2
+%else
 %define WAVES_PER_WG    4
+%endif
 %endif
 
 %ifndef STAGES
+%ifdef MS_SPX_TP4
+%define STAGES          4
+%else
 %define STAGES          3
+%endif
 %endif
 
 %ifndef SCALE_MODE
@@ -21,7 +29,11 @@ bits 64
 %endif
 
 %ifndef WS_PAD
+%ifdef MS_SPX_TP4
+%define WS_PAD          0
+%else
 %define WS_PAD          1
+%endif
 %endif
 
 %ifndef TDM_FLAGS
@@ -241,9 +253,15 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 .persist_iter:
 
+%if N_TILE == 64
+    ; O(1) decompose for N=4096, N_TILE=64 -> n_tiles_N=64
+    R4_S_LSHR_B32        25, 2, R_IMM(6)            ; s25 = slot (0..S_N_ACT-1)
+    R4_S_AND_B32         26, 2, R_IMM(63)           ; s26 = n_tile (0..63)
+%else
     ; O(1) decompose for N=4096, N_TILE=128 -> n_tiles_N=32
     R4_S_LSHR_B32        25, 2, R_IMM(5)            ; s25 = slot (0..S_N_ACT-1)
     R4_S_AND_B32         26, 2, R_IMM(31)           ; s26 = n_tile (0..31)
+%endif
 
     R4_S_CMP_LT_U32      25, S_N_ACT
     R4_S_CBRANCH_SCC1    .slot_ok
