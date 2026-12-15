@@ -12,6 +12,7 @@ import argparse
 import math
 import random
 import struct
+import sys
 from pathlib import Path
 
 KVALUES_IQ4NL = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -231,6 +232,7 @@ def main():
     ap.add_argument("--gen", action="store_true")
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
+    all_ok = True
     in_b, (ref_q5, ref_q6, ref_iq, ref_ids, ref_w8, ref_gdn) = build()
     Path("build").mkdir(exist_ok=True)
     if args.gen:
@@ -247,6 +249,7 @@ def main():
             scale = max(1.0, max(abs(r) for r in ref))
             err = max(abs(a - b) for a, b in zip(got, ref)) if all(math.isfinite(x) for x in got) else float("inf")
             ok = err < 1e-4 * scale
+            all_ok &= ok
             print(f"{name:<16} max_err={err:.3e} (bound {1e-4 * scale:.1e})  {'PASS' if ok else 'FAIL'}")
             if not ok:
                 print("  got[:4] =", [round(x, 5) for x in got[:4]], "ref[:4] =", [round(x, 5) for x in ref[:4]])
@@ -254,12 +257,15 @@ def main():
         got, ds = dq8_1(ob, 0x4000, len(ref_gdn))
         err = max(abs(a - b) - 0.5 * d for a, b, d in zip(got, ref_gdn, ds))
         ok = all(math.isfinite(x) for x in got) and err < 1e-4
+        all_ok &= ok
         print(f"{'k_delta128':<16} max_err_beyond_half_step={err:.3e}  {'PASS' if ok else 'FAIL'}")
         if not ok:
             print("  got[:4] =", [round(x, 5) for x in got[:4]], "ref[:4] =", [round(x, 5) for x in ref_gdn[:4]])
         got_ids = uu32(ob, 0x3000, 8)
         print(f"{'k_moe_router_id':<16} got={got_ids} ref={ref_ids}  {'PASS' if got_ids == ref_ids else 'FAIL'}")
+        all_ok &= got_ids == ref_ids
+    return all_ok
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)

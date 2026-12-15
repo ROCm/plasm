@@ -11,10 +11,21 @@ target-version = "py310"
 ignore = ["UP031"]
 
 [tool.pytest.ini_options]
-# GPU kernel tests (make test-gfx950): every test_* function in a test script (*_test.py, ktest_*.py,
-# and the grouped-MoE fp8_gtest.py) builds its job, runs it on the GPU with ktest.run_job and
-# asserts the check.
-testpaths = ["arch/gfx950/tests"]
-python_files = ["*_test.py", "*_gtest.py", "ktest_*.py"]
+# Unit tests of every arch, run per arch on a machine with that GPU: make test-<gfx> or
+# python3 -m pytest arch/<gfx>/tests. A test is a test_* function in test_*.py, *_test.py, ktest_*.py
+# or the grouped-MoE fp8_gtest.py. GPU tests fail without their GPU; *_cpu.py tests run anywhere;
+# *_rocjitsu.py tests run on the rocjitsu emulator (tests/rocjitsu/run_rocjitsu_test.py) and skip
+# outside a mirage session.
+testpaths = [
+    "arch/gfx950/tests",
+    "arch/gfx1250/tests",
+    "arch/gfx1151/tests",
+    "arch/gfx1201/tests",
+    "tests",
+    "baremetal/tests",
+]
+python_files = ["test_*.py", "*_test.py", "*_gtest.py", "ktest_*.py"]
 # the test folders are not packages and reuse file names (gdn/gdn_test.py, pf/gdn_test.py)
 addopts = "--import-mode=importlib"
+# the repo root, for `from tests.rocjitsu.harness import ...`
+pythonpath = ["."]

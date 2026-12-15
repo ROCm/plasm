@@ -3,6 +3,7 @@
 Tests every kernel against an FP64 NumPy reference on BOTH:
   - gfx950 (CDNA4, Wave64, --wait-checking on)
   - gfx1250 (Wave32, --wait-checking all)
+MM_ARCH=gfx950 (default) or gfx1250 picks the arch.
 """
 
 import math
@@ -13,12 +14,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.rocjitsu.harness import RocjitsuKFD
+from tests.rocjitsu.harness import RocjitsuKFD, in_mirage_session
 
 ARCH = os.environ.get("MM_ARCH", "gfx950")
 WAVE = 64 if ARCH == "gfx950" else 32
-REPO = Path(__file__).resolve().parents[4]
-BIN_DIR = REPO / "arch" / ARCH / "minimax_m31" / "build"
+REPO = Path(__file__).resolve().parents[2]
+BIN_DIR = REPO / "arch" / ARCH / "engines" / "minimax_m31" / "build"
 
 E2M1_LUT = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
 
@@ -45,6 +46,12 @@ def decode_fp8_e4m3fn(b: np.ndarray) -> np.ndarray:
 def decode_e8m0(s: np.ndarray) -> np.ndarray:
     u32 = s.astype(np.uint32) << 23
     return u32.view(np.float32).astype(np.float64)
+
+
+pytestmark = pytest.mark.skipif(
+    not in_mirage_session(),
+    reason="Must run inside `mirage run --in-process` (use run_rocjitsu_test.py)",
+)
 
 
 @pytest.fixture(scope="module")

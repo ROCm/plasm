@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.rocjitsu.harness import RocjitsuKFD
+from tests.rocjitsu.harness import RocjitsuKFD, in_mirage_session
 
-BUILD = Path(__file__).resolve().parent / "build"
+BUILD = Path(__file__).resolve().parents[2] / "engines" / "glm53_744b" / "build"
 
 E2M1_LUT = np.array([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=np.float64)
 
@@ -38,6 +38,12 @@ def decode_e4m3fn_table() -> np.ndarray:
 
 
 E4M3_TBL = decode_e4m3fn_table()
+
+
+pytestmark = pytest.mark.skipif(
+    not in_mirage_session(),
+    reason="Must run inside `mirage run --in-process --profile mi450x` (use run_rocjitsu_test.py)",
+)
 
 
 @pytest.fixture(scope="module")

@@ -21,7 +21,7 @@ import sys
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "..", "gen"))
+sys.path.insert(0, os.path.join(HERE, "..", "..", "engines", "qwen4ctx", "pf_gemm", "gen"))
 from pathlib import Path
 
 import pfemu
@@ -159,7 +159,7 @@ def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False):
 
 
 # ------------------------------------------------------------------------------------------------
-def test_dense(name, man, text, ref, rng, quick):
+def check_dense(name, man, text, ref, rng, quick):
     cfg = man["cfg"]
     K, segs, TM, CMAX = cfg["K"], cfg["segs"], cfg["TM"], cfg["CMAX"]
     epi = cfg["epi"]
@@ -251,7 +251,7 @@ def test_dense(name, man, text, ref, rng, quick):
     return worst, nbad, ncheck, len(wgs)
 
 
-def test_bf16(name, man, text, ref, rng, quick):
+def check_bf16(name, man, text, ref, rng, quick):
     cfg = man["cfg"]
     K, segs, CMAX = cfg["K"], cfg["segs"], cfg["CMAX"]
     BM, MB = 32, CMAX // 32
@@ -321,7 +321,7 @@ def routing(C, rng, hot=None, hot_n=0):
     return ids, w
 
 
-def test_moe(name, man, text, ref, rng, quick):
+def check_moe(name, man, text, ref, rng, quick):
     cfg = man["cfg"]
     mode, K, f, _CMAX = cfg["mode"], cfg["K"], cfg["segs"][0][0], cfg["CMAX"]
     C = 48
@@ -425,7 +425,7 @@ def test_moe(name, man, text, ref, rng, quick):
     return worst, nbad, ncheck, len(wgs)
 
 
-def test_group(name, man, text, ref, rng, quick):
+def check_group(name, man, text, ref, rng, quick):
     C = man["cfg"]["CMAX"] - 3
     ids, w = routing(C, rng, hot=3, hot_n=C // 2)
     ei, st, sw, ts = ref.group(ids, w, C)
@@ -451,7 +451,7 @@ def test_group(name, man, text, ref, rng, quick):
     return 0.0, nbad, C * 8, 1
 
 
-def test_combine(name, man, text, ref, rng, quick):
+def check_combine(name, man, text, ref, rng, quick):
     C = 5
     ids, w = routing(C, rng)
     _ei, _st, _sw, ts = ref.group(ids, w, C)
@@ -475,7 +475,7 @@ def test_combine(name, man, text, ref, rng, quick):
     return 0.0, nbad, C * 2048, C
 
 
-def test_dot(name, man, text, ref, rng, quick):
+def check_dot(name, man, text, ref, rng, quick):
     C, K = 3, 2048
     xs = [pfemu.rf(rng.uniform(-2, 2)) for _ in range(C * K)]
     ws = [pfemu.rf(rng.uniform(-0.1, 0.1)) for _ in range(K)]
@@ -539,13 +539,13 @@ def main():
             text, note = plant(text, name)
         mode = m["notes"].get("mode")
         fn = {
-            "dense": test_dense,
-            "bf16": test_bf16,
-            "gu": test_moe,
-            "dn": test_moe,
-            "group": test_group,
-            "combine": test_combine,
-            "dot": test_dot,
+            "dense": check_dense,
+            "bf16": check_bf16,
+            "gu": check_moe,
+            "dn": check_moe,
+            "group": check_group,
+            "combine": check_combine,
+            "dot": check_dot,
         }[mode]
         rng = random.Random(zlib.crc32(name.encode()) + int(os.environ.get("PF_SEED", "0")))
         try:

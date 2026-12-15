@@ -7,9 +7,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.rocjitsu.harness import RocjitsuKFD
+from tests.rocjitsu.harness import RocjitsuKFD, in_mirage_session
 
-BUILD = Path(__file__).resolve().parent / "build"
+BUILD = Path(__file__).resolve().parents[2] / "engines" / "glm53_flash" / "build"
 
 E2M1_LUT = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=np.float64
@@ -39,6 +39,12 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
 
 def bf16_u16_to_f64(u16: np.ndarray) -> np.ndarray:
     return (u16.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+
+
+pytestmark = pytest.mark.skipif(
+    not in_mirage_session(),
+    reason="Must run inside `mirage run --in-process --profile mi450x` (use run_rocjitsu_test.py)",
+)
 
 
 @pytest.fixture(scope="module")

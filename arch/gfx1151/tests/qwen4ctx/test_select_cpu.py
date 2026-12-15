@@ -140,7 +140,7 @@ def radix_kernel(srow, nv, bug=None):
 
 
 # ---------------------------------------------------------------- 1. bitonic
-def test_bitonic(rng):
+def check_bitonic(rng):
     print("1. bitonic: kernel form vs argsort.cu transliteration")
     n_cases = 0
     for ncols in (65, 448, 513, 576, 704, 960, 1000, 1024):
@@ -176,7 +176,7 @@ def test_bitonic(rng):
 
 
 # ---------------------------------------------------------------- 2. radix
-def test_radix(rng):
+def check_radix(rng):
     print("2. radix: top-k.cu transliteration vs sort, and the kernel form")
     n_cases = 0
     for nv in (1025, 1500, 4096, 9000, 16384, 20000):
@@ -207,7 +207,7 @@ def test_radix(rng):
 
 
 # ---------------------------------------------------------------- 3. dense and the boundary
-def test_dense():
+def check_dense():
     print("3. dense rows and the 512/513 boundary")
     for r in (0, 3, 100, 2047, 2050):
         h = select_ref([0.0] * 600, r, ncols_of(r, 1))
@@ -238,7 +238,7 @@ def make_case(rng, nv, nrows, tie):
     return pos0, q, keys
 
 
-def test_scores(rng):
+def check_scores(rng):
     print("4. score emulation inside the reference bound")
     pos0, q, keys = make_case(rng, 700, 4, False)
     ref, bound = score_ref(q, keys, pos0, 4, 700)
@@ -285,7 +285,7 @@ def write_dump(path, pos0, nrows, nv, ncols, tie, q, keys, scores_rows, sel_rows
         sec("sel", struct.pack("<%dI" % len(sel), *sel))
 
 
-def test_checker(rng):
+def check_checker(rng):
     print("5. check_select on synthetic kernel-emulated dumps (+ --plant)")
     for nv, nrows, tie in ((700, 2, 1), (1500, 3, 1), (2000, 1, 0)):
         pos0, q, keys = make_case(rng, nv, nrows, tie)
@@ -335,16 +335,21 @@ def test_checker(rng):
 
 def main():
     rng = random.Random(20261210)
-    test_bitonic(rng)
-    test_radix(rng)
-    test_dense()
-    test_scores(rng)
-    test_checker(rng)
+    check_bitonic(rng)
+    check_radix(rng)
+    check_dense()
+    check_scores(rng)
+    check_checker(rng)
     if FAILS:
         print(f"SELECT CPU TESTS FAILED: {len(FAILS)}")
-        sys.exit(1)
+        return False
     print("SELECT CPU TESTS PASS")
+    return True
+
+
+def test_select_cpu():
+    assert main(), FAILS
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(0 if main() else 1)

@@ -5,7 +5,7 @@ Run directly via:
     python3 tests/rocjitsu/run_rocjitsu_test.py --arch gfx1250
 or inside a mirage session:
     mirage run --in-process --profile mi450x --cpu-thread-budget 2 -- \
-        pytest -v tests/rocjitsu/test_gfx1250_kernels.py
+        pytest -v arch/gfx1250/tests/rocjitsu/test_kernels_rocjitsu.py
 """
 
 from __future__ import annotations
