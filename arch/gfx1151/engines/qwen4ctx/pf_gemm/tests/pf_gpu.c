@@ -1,12 +1,12 @@
-// pf_gpu.c - GPU harness for the pf_* prefill kernels on a Halo (gfx1151), through the shim's kfd.o
-// (arch/gfx1151/shim/host/kfd.asm: kfd_init/kfd_alloc/kfd_enqueue/kfd_sync, the same calls the engine makes).
+// pf_gpu.c - GPU harness for the pf_* prefill kernels on a Halo (gfx1151), through the runtime's kfd.o
+// (arch/gfx1151/runtime/kfd.asm: kfd_init/kfd_alloc/kfd_enqueue/kfd_sync, the same calls the engine makes).
 // For each kernel: random inputs in Plasm's in-memory formats, the full grid at C = CMAX and at a
 // partial C, outputs compared with the float64 references (pf_ref.c), untouched outputs checked,
 // then timing (back-to-back dispatches) against the memory and WMMA floors.
 //
 // Build (on the Strix Halo, or on any x86-64 Linux for a compile check only), from pf_gemm/:
 //   ./build_pf.sh                    # kernels -> build/bin/*.bin, build/src/pf_kernels.h
-//   nasm -w-reloc-rel -w-reloc-abs -f elf64 -I ../../../../shim/host/ ../../../../shim/host/kfd.asm -o build/kfd.o
+//   nasm -w-reloc-rel -w-reloc-abs -f elf64 -I ../../../../runtime/ ../../../../runtime/kfd.asm -o build/kfd.o
 //   gcc -O2 -no-pie -I build/src -I tests tests/pf_gpu.c tests/pf_ref.c build/kfd.o -lm -o build/pf_gpu
 // Run: flock /tmp/qwen4-gpu.lock build/pf_gpu build/bin [name-substring ...] [--time N] [--plant]
 // Exit 0 only if every selected kernel passes (and, with --plant, every planted failure is caught).

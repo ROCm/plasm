@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1151/shim/p3/p3_set.sh: P3 prompt set (short prompts within Plasm's 2,048-token context and 80-token default).
+# arch/gfx1151/tests/p3/p3_set.sh: P3 prompt set (short prompts within Plasm's 2,048-token context and 80-token default).
 S=$(dirname "$0")/p3_run.sh
 bash $S "Explain in two short sentences what a GPU is." gpu
 bash $S "Write a Python function that returns the n-th Fibonacci number." fib

@@ -1,7 +1,7 @@
 ; ============================================================================
-; arch/gfx1151/shim/host/kfd_consts.inc - AMDKFD ioctl ABI and PM4 values for gfx1151 (RDNA 3.5 APU)
+; arch/gfx1151/runtime/kfd_consts.inc - AMDKFD ioctl ABI and PM4 values for gfx1151 (RDNA 3.5 APU)
 ;
-; Host shim of the gfx1151 port. Same symbol names as Plasm's arch/gfx1201/runtime/kfd_consts.inc,
+; Host runtime of the gfx1151 port. Same symbol names as Plasm's arch/gfx1201/runtime/kfd_consts.inc,
 ; so the engines build unchanged. Sources for every value (Linux a05103f5, 2026-12-09):
 ;   ioctl numbers, structs, flags : include/uapi/linux/kfd_ioctl.h:414-428, 1596-1668
 ;   PM4 opcodes and GCR fields    : drivers/gpu/drm/amd/amdgpu/nvd.h:48-61, 326-389, 447-526

@@ -1,6 +1,6 @@
 #!/bin/bash
-# arch/gfx1151/shim/p3/p3_run.sh "<prompt>" <tag>: P3 greedy parity for one prompt on a Strix Halo (CLI build, <= 2K context).
-#  1. Plasm qwen4_kfd (gfx1151 shim, parity build) prints prompt ids (P:) and [id] per output token.
+# arch/gfx1151/tests/p3/p3_run.sh "<prompt>" <tag>: P3 greedy parity for one prompt on a Strix Halo (CLI build, <= 2K context).
+#  1. Plasm qwen4_kfd (gfx1151 runtime, parity build) prints prompt ids (P:) and [id] per output token.
 #  2. llama.cpp v1.1.1 llama-server on the same GGUF gets the SAME prompt ids,
 #     greedy (top_k 1, temperature 0), no speculation, n_predict = Plasm's token count.
 #  3. Compare the id sequences: first divergence position and length.
@@ -10,7 +10,7 @@
 set -u
 P="$1"; TAG="$2"
 PORT=$(cd "$(dirname "$0")/../../../.." && pwd)
-WORK=${WORK:-$PORT/arch/gfx1151/shim/build}
+WORK=${WORK:-$PORT/arch/gfx1151/build}
 O=${OUT:-$WORK/p3}; mkdir -p $O
 ENG=${ENG:-$WORK/b-ids/qwen4/build/qwen4_kfd}
 export PLASM_MODEL_DIR=${MODELS:-$PORT/models}

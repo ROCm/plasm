@@ -1,6 +1,6 @@
 #!/bin/bash
 # arch/gfx1151/engines/qwen4ctx/build_qsa.sh - assemble the QSA long-context kernels (qsa_*.s, LLVM AMDGPU asm) for
-# gfx1151 and pack each into a Plasm blob (64-byte descriptor, code at byte 256) with arch/gfx1151/shim/tools/mkblob.py.
+# gfx1151 and pack each into a Plasm blob (64-byte descriptor, code at byte 256) with arch/gfx1151/tools/mkblob.py.
 # Runs with ROCm's LLVM (/opt/rocm/llvm/bin) or any LLVM >= 20 (CPU only;
 # NOLINK=1 packs from the object file where ld.lld cannot run).
 # Usage: [LLVM=<bindir>] [OUT=<dir>] [NOLINK=1] build_qsa.sh [kernel.s ...]   (default: every qsa_*.s here)
@@ -24,7 +24,7 @@ for s in "${SRCS[@]}"; do
   fi
   "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$OUT/$k.so" > "$OUT/$k.dis"
   if grep -qiE 'invalid|<unknown>' "$OUT/$k.dis"; then echo "BAD DECODE in $k" >&2; exit 1; fi
-  python3 -I "$PORT/arch/gfx1151/shim/tools/mkblob.py" "$OUT/$k.so" "$k" "$OUT/$k.bin"
+  python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$OUT/$k.so" "$k" "$OUT/$k.bin"
   python3 -I "$HERE/../../tests/qwen4ctx/kd_check.py" "$OUT/$k.bin"
 done
 echo QSA BUILD OK "$OUT"

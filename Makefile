@@ -3,7 +3,7 @@
 #   make verify     assemble every kernel, run the static ISA verifier (toolchain/verify), link every
 #                   engine and check that it is static with a non-executable stack
 #   make test-cpu   the tests that run on the CPU
-#   make shim       gfx1151 port: translate the gfx1201 kernels and build the qwen4 engine
+#   make gfx1151    gfx1151 port: translate the gfx1201 kernels and build the qwen4 engine
 #                   (ROCm LLVM >= 20; some kernels do not round-trip with newer LLVM)
 #   make clean
 #
@@ -22,7 +22,7 @@ G1151 := arch/gfx1151
 G950  := arch/gfx950
 
 .PHONY: all verify verify-gfx950 verify-gfx1201 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal \
-        test-cpu shim clean
+        test-cpu gfx1151 clean
 
 all: verify
 
@@ -70,7 +70,7 @@ verify-gfx1151:
 	bash $(G1151)/engines/qwen4ctx/build_prefill.sh
 	bash $(G1151)/engines/qwen4ctx/pf_gemm/build_pf.sh
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
-	bash $(G1151)/shim/p1/build.sh
+	bash $(G1151)/tests/p1/build.sh
 
 verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
@@ -83,9 +83,9 @@ test-cpu:
 	$(MAKE) -C baremetal test-gpuvm
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 
-shim:
-	bash $(G1151)/shim/isa/build_kernels.sh -o $(CURDIR)/$(G1151)/shim/build/isa $(G1151)/shim/isa/lists/*.txt
-	bash $(G1151)/shim/engines/build_qwen4.sh
+gfx1151:
+	bash $(G1151)/translate/build_kernels.sh -o $(CURDIR)/$(G1151)/build/isa $(G1151)/translate/lists/*.txt
+	bash $(G1151)/tools/build_qwen4.sh
 
 clean:
 	for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
@@ -107,4 +107,4 @@ clean:
 	$(MAKE) -C serving clean
 	$(MAKE) -C baremetal clean
 	rm -rf $(G1151)/engines/qwen4ctx/build $(G1151)/engines/qwen4ctx/build-prefill \
-	       $(G1151)/engines/qwen4ctx/pf_gemm/build $(G1151)/shim/build $(G1151)/shim/p1/build
+	       $(G1151)/engines/qwen4ctx/pf_gemm/build $(G1151)/build $(G1151)/tests/p1/build

@@ -1,6 +1,6 @@
 # gfx1151 (AMD Strix Halo, RDNA 3.5) port of the Qwen4 `/dev/kfd` engine
 
-This directory and `arch/gfx1151/` run Plasm's Qwen4-35B-A3B engine (`arch/gfx1201/engines/qwen4`) on the
+This directory runs Plasm's Qwen4-35B-A3B engine (`arch/gfx1201/engines/qwen4`) on the
 Radeon 8060S iGPU of Strix Halo (gfx1151). The gfx1201 build is unchanged: `make` in `arch/gfx1201/engines/qwen4`
 builds the same engine as before. Everything below is opt-in.
 
@@ -8,13 +8,13 @@ builds the same engine as before. Everything below is opt-in.
 
 | Path | What it does |
 |---|---|
-| `arch/gfx1151/shim/host/` | Host shim: raw KFD ioctls and a PM4 compute queue for gfx1151, with the same symbols as `arch/gfx1201/runtime/kfd.asm`. It finds the gfx11.5 KFD node from the topology, maps the doorbell slice as ROCr does, enables the runtime (`AMDKFD_IOC_RUNTIME_ENABLE`) before the queue exists, and creates the queue only on the first GPU use, after the process's large allocations, then checks it with one fence. A queue that fails to start ends the process with exit status 3. |
-| `arch/gfx1151/shim/isa/` | Source-to-source translator from Plasm's gfx1201 kernels to gfx1151. NASM assembles each unchanged kernel to gfx12 words; `llvm-objdump` lifts them (the lift must re-assemble byte for byte); `plasm_isa.py` rewrites the text; `llvm-mc --mcpu=gfx1151` assembles it; the descriptor is rebuilt for gfx11. Every rule and its LLVM citation is in `isa-map.tsv`. |
+| `arch/gfx1151/runtime/` | Host runtime: raw KFD ioctls and a PM4 compute queue for gfx1151, with the same symbols as `arch/gfx1201/runtime/kfd.asm`. It finds the gfx11.5 KFD node from the topology, maps the doorbell slice as ROCr does, enables the runtime (`AMDKFD_IOC_RUNTIME_ENABLE`) before the queue exists, and creates the queue only on the first GPU use, after the process's large allocations, then checks it with one fence. A queue that fails to start ends the process with exit status 3. |
+| `arch/gfx1151/translate/` | Source-to-source translator from Plasm's gfx1201 kernels to gfx1151. NASM assembles each unchanged kernel to gfx12 words; `llvm-objdump` lifts them (the lift must re-assemble byte for byte); `plasm_isa.py` rewrites the text; `llvm-mc --mcpu=gfx1151` assembles it; the descriptor is rebuilt for gfx11. Every rule and its LLVM citation is in `isa-map.tsv`. |
 | `arch/gfx1151/engines/qwen4ctx/` | Native gfx1151 kernels (LLVM AMDGPU assembly): QSA long-context attention (`qsa_*.s`), chunked prefill (`pf_*.s`, from `gen_pf.py`) and the prefill matrix kernels with iu8 WMMA (`pf_gemm/`, from `gen/pfgen.py`). Each has CPU float64 references, a CPU emulator check where it applies, and a GPU test with planted failures. |
 | `arch/gfx1201/engines/qwen4/` | Engine options, all off in the default build: `-DQSA_CTX` (QSA attention over a context store sized by `-DQ4_MAX_SEQ`, up to the model's 1,048,576), `-DPF_CHUNK` (chunked prefill, `PF_C` = 128, 256 or 512 rows per chunk; needs `QSA_CTX`), `-DSERVE_STDIN` (persistent engine: load once, then requests on stdin), `-DPRINT_IDS` (parity output). The tokenizer is a port of llama.cpp's `qwen4` pre-tokenizer and is used by every build. |
-| `arch/gfx1151/shim/engines/build_qwen4.sh` | Builds the gfx1151 engine: engine sources with `-DQSA_CTX`, the host shim, the translated kernels and the gfx1151 kernels. |
-| `arch/gfx1151/shim/serve/` | `plasm_openai.py`, an OpenAI-style HTTP front (Python stdlib) for the serve build, and an example systemd unit. |
-| `arch/gfx1151/shim/p1/`, `arch/gfx1151/shim/p3/`, `arch/gfx1151/shim/ctx/` | Tests: P1 queue and dispatch smoke test (with a ROCr reference), greedy-id parity against llama.cpp, and `gates.sh` (build, unit tests, 1K/4K/16K parity with timed prefill and decode). |
+| `arch/gfx1151/tools/` | `build_qwen4.sh` (builds the gfx1151 engine: engine sources with `-DQSA_CTX`, `arch/gfx1151/runtime/`, translated kernels, and native gfx1151 kernels) and `mkblob.py` (packs ELF `.so` kernels into Plasm blobs). |
+| `arch/gfx1151/tools/serve/` | `plasm_openai.py`, a Python stdlib OpenAI-style HTTP front for the `SERVE_STDIN` build, and an example systemd unit (`plasm-qwen4.service`). For HTTP-based `plasm-serve` deployments with `tokenizer.json` and Jinja2 templates, see top-level `serving/openai_proxy.py`. |
+| `arch/gfx1151/tests/` | `qwen4ctx/` (kernel unit/GPU tests), `p1/` (P1 queue and dispatch smoke test with ROCr reference), `p3/` (greedy-id parity against llama.cpp), and `ctx/` (`gates.sh`: build, unit tests, 1K/4K/16K parity with timed prefill and decode). |
 
 ## Requirements
 
@@ -28,17 +28,17 @@ builds the same engine as before. Everything below is opt-in.
 
 ## Build
 
-All steps run on the CPU. Outputs go to `shim/build/` unless `WORK` is set.
+All steps run on the CPU. Outputs go to `arch/gfx1151/build/` unless `WORK` is set.
 
 ```bash
-bash arch/gfx1151/shim/isa/build_kernels.sh -o shim/build/isa arch/gfx1151/shim/isa/lists/qwen4_mtp3.txt arch/gfx1151/shim/isa/lists/qwen4_other.txt
+bash arch/gfx1151/translate/build_kernels.sh -o arch/gfx1151/build/isa arch/gfx1151/translate/lists/qwen4_mtp3.txt arch/gfx1151/translate/lists/qwen4_other.txt
 bash arch/gfx1151/engines/qwen4ctx/build_qsa.sh
 bash arch/gfx1151/engines/qwen4ctx/build_prefill.sh
 bash arch/gfx1151/engines/qwen4ctx/pf_gemm/build_pf.sh
 # one-shot CLI engine, 16K context, per-token prefill:
-bash arch/gfx1151/shim/engines/build_qwen4.sh
+bash arch/gfx1151/tools/build_qwen4.sh
 # serve engine, full context, chunked prefill:
-SERVE=1 PF=1 PF_C=512 MAX_SEQ=1048576 bash arch/gfx1151/shim/engines/build_qwen4.sh
+SERVE=1 PF=1 PF_C=512 MAX_SEQ=1048576 bash arch/gfx1151/tools/build_qwen4.sh
 ```
 
 `arch/gfx1151/tests/qwen4ctx/link_check.sh` assembles and links six engine configurations with placeholder
@@ -48,14 +48,14 @@ blobs on any x86-64 Linux, without a GPU.
 
 ```bash
 export PLASM_MODEL_DIR=/path/to/models        # or --model-dir; holds qwen4-35b-a3b/
-E=shim/build/engine/qwen4/build/qwen4_kfd
+E=arch/gfx1151/build/engine/qwen4/build/qwen4_kfd
 $E "Explain in two short sentences what a GPU is."     # CLI build: [--model-dir D] [prompt | @file] [max_new]
-python3 -I arch/gfx1151/shim/serve/plasm_openai.py --engine $E \
+python3 -I arch/gfx1151/tools/serve/plasm_openai.py --engine $E \
     --gguf $PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
     --udata /path/to/llama.cpp/src/unicode-data.cpp     # serve build (SERVE=1): OpenAI API on 127.0.0.1:18563
 ```
 
-The serve wire protocol is described at the top of `arch/gfx1151/shim/serve/plasm_openai.py`.
+The serve wire protocol is described at the top of `arch/gfx1151/tools/serve/plasm_openai.py` (for HTTP `plasm-serve` deployments, see top-level `serving/openai_proxy.py`).
 
 ## Tests
 
@@ -63,7 +63,7 @@ The serve wire protocol is described at the top of `arch/gfx1151/shim/serve/plas
 bash arch/gfx1151/tests/qwen4ctx/run_halo_tests.sh       # QSA kernels vs float64, planted failures (GPU)
 bash arch/gfx1151/tests/qwen4ctx/run_halo.sh all         # prefill kernels, pf_gemm, engine A/B (GPU)
 bash arch/gfx1151/engines/qwen4ctx/pf_gemm/tests/run_cpu_checks.sh   # pf_gemm CPU emulator vs float64 (CPU)
-LL=/path/to/llama.cpp/install bash arch/gfx1151/shim/ctx/gates.sh       # all of the above + tokenizer + 1K/4K/16K parity
+LL=/path/to/llama.cpp/install bash arch/gfx1151/tests/ctx/gates.sh       # all of the above + tokenizer + 1K/4K/16K parity
 ```
 
 GPU steps hold `/tmp/qwen4-gpu.lock`, so two GPU jobs never overlap.

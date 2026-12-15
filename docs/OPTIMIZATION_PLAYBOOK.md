@@ -81,7 +81,7 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
   - Pre-rotating and quantizing activations once per projection removes redundant per-tile Hadamard transforms from the GEMM inner loop.
   - Hardware `iu8` WMMA delivers higher throughput than FP16/F32 SIMT dequantization while QTIP trellis packing compresses weights to ~4 bits per weight with minimal KL divergence.
 - **Pitfalls / Regime Boundaries:**
-  - `gfx1151` (RDNA3.5) uses a different WMMA register layout than `gfx1201` (RDNA4), so `gfx1201` WMMA kernels cannot be mechanically translated without a hand rewrite (`arch/gfx1151/shim/isa/isa-map.tsv`).
+  - `gfx1151` (RDNA3.5) uses a different WMMA register layout than `gfx1201` (RDNA4), so `gfx1201` WMMA kernels cannot be mechanically translated without a hand rewrite (`arch/gfx1151/translate/isa-map.tsv`).
 
 ### `OPT-GEMM-06`: Zero-LDS 2-Row Vectorized BF16/FP8/MXFP4 GEMV & Fused Epilogues
 - **Target Archs:** `gfx1250`, `gfx950`, `gfx1201`
@@ -455,7 +455,7 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 - **Mechanism & Repo Files:**
   - Issues raw Linux `open`/`ioctl`/`mmap` syscalls directly to `/dev/kfd` and writes PM4 (`gfx1201`, `gfx1151`) or AQL (`gfx950`, `gfx1250`) packets directly into user-space ring buffers, linked with `ld -static -nostdlib` (verified by `! readelf -lW <bin> | grep -q INTERP` and `GNU_STACK RW`).
   - On `gfx1201`, also cold-boots the GPU from bare-metal UEFI without an OS (`baremetal/efi/`, `baremetal/drivers/amd_gfx12/`).
-  - Implementations: `arch/gfx1201/runtime/kfd.asm`, `arch/gfx1151/shim/host/kfd.asm`, `arch/gfx950/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd_mgpu.asm`.
+  - Implementations: `arch/gfx1201/runtime/kfd.asm`, `arch/gfx1151/runtime/kfd.asm`, `arch/gfx950/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd_mgpu.asm`.
 - **Why It Works (Hardware Physics):**
   - Removes the entire ROCr/HIP/PyTorch runtime stack, cutting binary size to ~50 KB, eliminating dynamic-loader and driver-layer dispatch jitter, and giving cycle-exact control over cache scopes, barriers, and doorbell timing.
 - **Pitfalls / Regime Boundaries:**
@@ -533,11 +533,11 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 ### `OPT-TOOL-03`: Deterministic Source-to-Source `gfx1201 -> gfx1151` ISA Translation
 - **Target Archs:** `gfx1151`
 - **Mechanism & Repo Files:**
-  - Assembles unchanged `gfx1201` NASM kernels to words, lifts them with `llvm-objdump` (enforcing byte-for-byte re-assembly parity), rewrites architectural deltas via a cited rule table (`arch/gfx1151/shim/isa/isa-map.tsv`, `arch/gfx1151/shim/isa/plasm_isa.py`), re-assembles for `gfx1151`, and rebuilds the `gfx11` kernel descriptor (`arch/gfx1151/shim/isa/build_kernels.sh`).
+  - Assembles unchanged `gfx1201` NASM kernels to words, lifts them with `llvm-objdump` (enforcing byte-for-byte re-assembly parity), rewrites architectural deltas via a cited rule table (`arch/gfx1151/translate/isa-map.tsv`, `arch/gfx1151/translate/plasm_isa.py`), re-assembles for `gfx1151`, and rebuilds the `gfx11` kernel descriptor (`arch/gfx1151/translate/build_kernels.sh`).
 - **Why It Works (Hardware Physics):**
   - Lets `gfx1151` (RDNA3.5) reuse dozens of tuned `gfx1201` Wave32 kernels automatically without maintaining a forked assembly tree, reserving hand-written `gfx1151` assembly (`arch/gfx1151/engines/qwen4ctx/`) strictly for long-context QSA and `gfx11` `iu8` WMMA prefill kernels.
 - **Pitfalls / Regime Boundaries:**
-  - Kernels using `gfx12`-only instructions (`wmma_fp8`, `cvt_fp8`, or `gfx12` WMMA register layouts) cannot be auto-translated and are marked unsupported in `arch/gfx1151/shim/isa/isa-map.tsv`.
+  - Kernels using `gfx12`-only instructions (`wmma_fp8`, `cvt_fp8`, or `gfx12` WMMA register layouts) cannot be auto-translated and are marked unsupported in `arch/gfx1151/translate/isa-map.tsv`.
 
 ### `OPT-TOOL-04`: Explicit CDNA4 Hardware Hazard Macros & `ktest` / `PLL` Verification Discipline
 - **Target Archs:** `gfx950`, `gfx1201`

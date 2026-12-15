@@ -2,11 +2,11 @@
 # build_pf.sh - generate, assemble, link and pack the qwen4 prefill kernels (pf_*) for gfx1151.
 # CPU only (llvm-mc, ld.lld, llvm-objdump, python3); any x86-64 Linux with LLVM >= 20.
 # Usage: build_pf.sh [CMAX list, default 128,256,512]
-# Env: LLVM (dir with llvm-mc, ld.lld, llvm-objdump), MKBLOB (arch/gfx1151/shim/tools/mkblob.py)
+# Env: LLVM (dir with llvm-mc, ld.lld, llvm-objdump), MKBLOB (arch/gfx1151/tools/mkblob.py)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 LLVM=${LLVM:-/opt/rocm/llvm/bin}
-MKBLOB=${MKBLOB:-$HERE/../../../shim/tools/mkblob.py}
+MKBLOB=${MKBLOB:-$HERE/../../../tools/mkblob.py}
 CM=${1:-128,256,512}
 OUT=$HERE/build
 mkdir -p "$OUT/src" "$OUT/obj" "$OUT/bin"

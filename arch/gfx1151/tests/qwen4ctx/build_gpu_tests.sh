@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1151/tests/qwen4ctx/build_gpu_tests.sh - build the QSA kernel GPU tests (C + the shim's kfd.asm).
+# arch/gfx1151/tests/qwen4ctx/build_gpu_tests.sh - build the QSA kernel GPU tests (C + the runtime's kfd.asm).
 # Linux x86-64. Off the Strix Halo it is a compile and link check; the binaries run on gfx1151 (run_halo_tests.sh).
 # Usage: [NASM=...] [OUT=dir] build_gpu_tests.sh
 set -euo pipefail
@@ -8,7 +8,7 @@ PORT="$(cd "$HERE/../../../.." && pwd)"
 NASM="${NASM:-nasm}"
 OUT="${OUT:-$HERE/../../engines/qwen4ctx/build/test}"
 mkdir -p "$OUT"
-"$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I "$PORT/arch/gfx1151/shim/host/" -f elf64 "$PORT/arch/gfx1151/shim/host/kfd.asm" -o "$OUT/kfd.o"
+"$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I "$PORT/arch/gfx1151/runtime/" -f elf64 "$PORT/arch/gfx1151/runtime/kfd.asm" -o "$OUT/kfd.o"
 "$NASM" -Wall -Werror -w-reloc-rel-dword -f elf64 "$HERE/kfd_c.asm" -o "$OUT/kfd_c.o"
 for c in "$HERE"/gpu_test_*.c; do
   [ -e "$c" ] || continue

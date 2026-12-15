@@ -3,7 +3,7 @@
 #
 # usage: build_kernels.sh [-k] [-o OUT] LIST...
 #   LIST : files with lines "<engine>\t<path relative to arch/gfx1201/engines>/k_*.asm"
-#          (arch/gfx1151/shim/isa/lists/*.txt)
+#          (arch/gfx1151/translate/lists/*.txt)
 #   -k   : keep going after a kernel fails (census mode); exit status is still 1
 #   -o   : output directory (default: $PWD/out)
 #
@@ -20,7 +20,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-PORT="${PORT:-$(cd "$HERE/../../../.." && pwd)}"          # fork root (has kernels/ and toolchain/)
+PORT="${PORT:-$(cd "$HERE/../../.." && pwd)}"             # repo root (has arch/ and toolchain/)
 NASM="${NASM:-nasm}"
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
 PY="${PY:-python3}"

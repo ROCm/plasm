@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx1151/shim/p1/p1_smoke.asm - P1 test of the gfx1151 host shim (zero libc, raw /dev/kfd).
+; arch/gfx1151/tests/p1/p1_smoke.asm - P1 test of the gfx1151 host runtime (zero libc, raw /dev/kfd).
 ;
 ; Stage A: the Plasm smoke test on gfx1151: allocate, create the PM4 queue, dispatch one kernel
 ;          (out[tid] = tid*3 + 0x1000, 256 threads), wait on the RELEASE_MEM fence, check 256 dwords.

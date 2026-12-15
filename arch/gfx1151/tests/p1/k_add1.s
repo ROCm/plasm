@@ -1,4 +1,4 @@
-// arch/gfx1151/shim/p1/k_add1.s - P1 coherence kernel for gfx1151 (wave32).
+// arch/gfx1151/tests/p1/k_add1.s - P1 coherence kernel for gfx1151 (wave32).
 // buf[wg*256 + tid] += 1. Kernarg (8 B): { u64 buf }. Workgroup id X arrives in s2
 // (COMPUTE_PGM_RSRC2.TGID_X_EN, after the two kernarg user SGPRs).
 // Each dispatch reads what the previous dispatch wrote, possibly on another CU or shader array,

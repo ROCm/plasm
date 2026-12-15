@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1151/shim/p3/p3_ctx.sh <n_prompt> <tag> [n_new]: long-context greedy parity on a Strix Halo (QSA path).
+# arch/gfx1151/tests/p3/p3_ctx.sh <n_prompt> <tag> [n_new]: long-context greedy parity on a Strix Halo (QSA path).
 #  1. llama.cpp v1.1.1 llama-server (same GGUF) tokenizes a chat prompt around the first
 #     tokens of TEXT (default: CPython's argparse.py, ~25K tokens of code) so the prompt has exactly n_prompt
 #     ids, and generates n_new tokens greedy (top_k 1, no speculation, n_probs 2). Then the server exits.
@@ -12,7 +12,7 @@
 set -u
 N="$1"; TAG="$2"; NEW="${3:-64}"
 PORT=$(cd "$(dirname "$0")/../../../.." && pwd)
-WORK=${WORK:-$PORT/arch/gfx1151/shim/build}
+WORK=${WORK:-$PORT/arch/gfx1151/build}
 O=${OUT:-$WORK/p3ctx}; mkdir -p $O
 ENG=${ENG:-$WORK/engine/qwen4/build/qwen4_kfd}
 export PLASM_MODEL_DIR=${MODELS:-$PORT/models}

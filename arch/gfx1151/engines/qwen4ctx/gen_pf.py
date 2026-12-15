@@ -3,7 +3,7 @@
 
 Usage: python3 -I gen_pf.py <out_dir>
 Writes one <name>.s per kernel. The generated .s files are committed next to this script, so a box
-build needs only llvm-mc, ld.lld and arch/gfx1151/shim/tools/mkblob.py (build_prefill.sh).
+build needs only llvm-mc, ld.lld and arch/gfx1151/tools/mkblob.py (build_prefill.sh).
 
 Kernels (shapes are Qwen4-35B-A3B constants; one prefill chunk = n <= PF_C rows):
   pf_gdn_scan         gated delta rule over n tokens, 32 v-heads x 128 x 128 f32 state held in VGPRs

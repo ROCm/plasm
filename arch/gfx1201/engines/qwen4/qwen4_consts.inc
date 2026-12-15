@@ -33,7 +33,7 @@
 %define Q4_HEAD_DIM             256
 %define Q4_ROPE_DIM             64
 ; Context positions. Default build: Plasm's dense KV cache, 2048 positions. -DQSA_CTX (gfx1151 builds,
-; arch/gfx1151/shim/engines/build_qwen4.sh): QSA long-context attention over the context store of qwen4_ctx.inc, sized by
+; arch/gfx1151/tools/build_qwen4.sh): QSA long-context attention over the context store of qwen4_ctx.inc, sized by
 ; -DQ4_MAX_SEQ=N (a multiple of 1024 in 4096..1048576, default 16384).
 %ifdef QSA_CTX
 %ifndef Q4_MAX_SEQ

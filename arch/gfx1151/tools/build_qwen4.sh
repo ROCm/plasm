@@ -1,7 +1,7 @@
 #!/bin/bash
-# arch/gfx1151/shim/engines/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for gfx1151:
-# the arch/gfx1201/engines/qwen4 engine sources built with -DQSA_CTX + the host shim (arch/gfx1151/shim/host) + kernels from
-# the ISA translator (arch/gfx1151/shim/isa) and the gfx1151 kernels in arch/gfx1151/engines/qwen4ctx.
+# arch/gfx1151/tools/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for gfx1151:
+# the arch/gfx1201/engines/qwen4 engine sources built with -DQSA_CTX + the host runtime (arch/gfx1151/runtime) + kernels from
+# the ISA translator (arch/gfx1151/translate) and the gfx1151 kernels in arch/gfx1151/engines/qwen4ctx.
 # Linux x86-64, CPU only (nasm, GNU ld): nothing here opens /dev/kfd.
 #
 # Layout it creates (nasm resolves "../kfd_consts.inc" and "build/k_*.bin" from the cwd, as Plasm's
@@ -9,11 +9,11 @@
 # The model is found at run time as in the gfx1201 build: --model-dir <dir> or PLASM_MODEL_DIR=<dir>, where
 # <dir> holds qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf (arch/gfx1201/runtime/model_paths.inc).
 set -euo pipefail
-PORT="${PORT:-$(cd "$(dirname "$0")/../../../.." && pwd)}"
-WORK="${WORK:-$PORT/arch/gfx1151/shim/build}"
+PORT="${PORT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
+WORK="${WORK:-$PORT/arch/gfx1151/build}"
 B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
-KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx1151 kernel blobs from arch/gfx1151/shim/isa/build_kernels.sh
+KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx1151 kernel blobs from arch/gfx1151/translate/build_kernels.sh
 KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1151/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1151/engines/qwen4ctx/build_qsa.sh
 MAX_SEQ="${MAX_SEQ:-16384}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
@@ -27,8 +27,8 @@ PF_KBIN="${PF_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/build-prefill}"  # pf_*.
 PF_GEMM_KBIN="${PF_GEMM_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/build/bin}"  # pf_gemm_*.bin (pf_gemm/build_pf.sh)
 PF_GEMV="${PF_GEMV:-0}"                          # 1: Plasm's one-row GEMV kernels instead of the pf_gemm GEMMs (A/B, PF_C any)
 rm -rf "$B/qwen4"; mkdir -p "$B/qwen4/build"
-cp "$PORT/arch/gfx1151/shim/host/kfd_consts.inc" "$B/kfd_consts.inc"
-cp "$PORT/arch/gfx1151/shim/host/kfd.asm" "$B/kfd.asm"
+cp "$PORT/arch/gfx1151/runtime/kfd_consts.inc" "$B/kfd_consts.inc"
+cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$B/kfd.asm"
 cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*.inc "$PORT"/arch/gfx1201/engines/qwen4/verify_unit.py "$B/qwen4/"
 cd "$B/qwen4"

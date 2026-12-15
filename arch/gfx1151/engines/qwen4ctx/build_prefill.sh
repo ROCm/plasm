@@ -1,6 +1,6 @@
 #!/bin/bash
 # arch/gfx1151/engines/qwen4ctx/build_prefill.sh - assemble the chunked-prefill kernels (pf_gdn_*, pf_conv_*, pf_misc_*)
-# for gfx1151 and pack them as Plasm blobs (descriptor at 0, code at 256; arch/gfx1151/shim/tools/mkblob.py).
+# for gfx1151 and pack them as Plasm blobs (descriptor at 0, code at 256; arch/gfx1151/tools/mkblob.py).
 # CPU only (llvm-mc, ld.lld, python3): any x86-64 Linux with LLVM >= 20. No GPU.
 #   LLVM=<dir with llvm-mc, ld.lld, llvm-objdump>  OUT=<blob dir> (default: ./build)
 set -euo pipefail
@@ -21,7 +21,7 @@ for k in $KERNELS; do
   # mkblob reads a relocatable object the same way (it rewrites the entry offset itself), so the
   # object stands in when ld.lld cannot run (some LLVM 20 builds of ld.lld need libxml2.so.2)
   "$LLVM/ld.lld" -shared "$OUT/$k.o" -o "$OUT/$k.so" 2>/dev/null || cp "$OUT/$k.o" "$OUT/$k.so"
-  info=$(python3 -I "$PORT/arch/gfx1151/shim/tools/mkblob.py" "$OUT/$k.so" "$k" "$OUT/$k.bin")
+  info=$(python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$OUT/$k.so" "$k" "$OUT/$k.bin")
   # descriptor fields: group_segment (+0x00), rsrc1 (+0x30): VGPR granule [5:0] (8 per granule, wave32)
   read -r lds rsrc1 rsrc2 < <(python3 -I - "$OUT/$k.bin" <<'EOF'
 import struct, sys

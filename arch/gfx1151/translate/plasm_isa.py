@@ -1061,7 +1061,7 @@ def translate(name, insns, desc):
     new_vgprs = max(desc_vgprs(desc["rsrc1"]), (max(ctx.tmp_vgprs) + 1) if ctx.tmp_vgprs else 0)
     ctx.report["vgprs_desc_out"] = new_vgprs
     hdr = [
-        "; translated from gfx1201 by arch/gfx1151/shim/isa/plasm_isa.py for gfx1151",
+        "; translated from gfx1201 by arch/gfx1151/translate/plasm_isa.py for gfx1151",
         ".text",
         ".p2align 8",
         "plasm_kernel:",

@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx1151/shim/host/kfd.asm - host shim of the gfx1151 (RDNA 3.5 APU) port of Plasm.
+; arch/gfx1151/runtime/kfd.asm - host runtime of the gfx1151 (RDNA 3.5 APU) port of Plasm.
 ;
 ; Derived from Plasm arch/gfx1201/runtime/kfd.asm (45713d5). Same exported ABI, so the engines link
 ; unchanged. Changes for gfx1151 (Strix Halo APU, MES-scheduled, KFD ioctl 1.23):
@@ -9,7 +9,7 @@
 ;      size differs from align(cwsr_size + debug_memory_size, 4K) (kfd_queue.c:304-331).
 ;   2. The CWSR BO is host GTT, coherent, writable, executable, CPU-mapped, and carries the
 ;      HsaUserContextSaveAreaHeader that ROCr writes (libhsakmt queues.c fill_cwsr_header).
-;   3. PM4 cache-control values are the gfx11 ones (kfd_consts.inc of the shim): GL1_INV in
+;   3. PM4 cache-control values are the gfx11 ones (kfd_consts.inc of the runtime): GL1_INV in
 ;      every acquire, GLM_WB|GLM_INV in RELEASE_MEM, plain CS_PARTIAL_FLUSH event dword.
 ;   4. VRAM allocations need no change: on an APU whose carve-out is smaller than GTT
 ;      (adev->apu_prefer_gtt, amdgpu_ttm.c:2246-2249) KFD places VRAM BOs in GTT

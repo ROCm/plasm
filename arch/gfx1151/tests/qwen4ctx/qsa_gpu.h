@@ -14,7 +14,7 @@ uint64_t c_kfd_alloc(uint64_t size, uint32_t flags);
 int64_t c_kfd_dispatch(uint64_t desc, uint64_t ka, uint32_t grid_x, uint32_t block_x, uint32_t lds);
 void c_kfd_fini(void);
 
-/* arch/gfx1151/shim/host/kfd_consts.inc */
+/* arch/gfx1151/runtime/kfd_consts.inc */
 #define KFD_MEM_VRAM 0x00000001u
 #define KFD_MEM_GTT 0x00000002u
 #define KFD_MEM_UNCACHED 0x02000000u

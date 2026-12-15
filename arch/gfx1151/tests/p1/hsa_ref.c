@@ -1,4 +1,4 @@
-// arch/gfx1151/shim/p1/hsa_ref.c - known-good comparison for P1: the same k_add1 code object dispatched
+// arch/gfx1151/tests/p1/hsa_ref.c - known-good comparison for P1: the same k_add1 code object dispatched
 // through ROCr's HSA runtime (AQL queue) on the same chip.
 // A pass proves the kernel, its descriptor and the memory path work on gfx1151, so a failure of
 // the raw-KFD shim lies in the queue or the PM4 stream, not in the kernel.

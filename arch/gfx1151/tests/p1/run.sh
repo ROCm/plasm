@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1151/shim/p1/run.sh - run the P1 test once on a Strix Halo (gfx1151) running Linux.
+# arch/gfx1151/tests/p1/run.sh - run the P1 test once on a Strix Halo (gfx1151) running Linux.
 # Holds the GPU lock for the whole run, bounds it at 180 s, and keeps the kernel log delta.
 # A GPU hang: record the log, do not retry, do not reboot.
 # Start it detached so a dropped ssh session cannot kill it: setsid -f ./run.sh; then read build/p1_run_*.log
