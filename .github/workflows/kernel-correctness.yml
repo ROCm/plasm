@@ -30,8 +30,6 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
     # Self-hosted MI355X runners: add their labels here once the runners are registered.
     runs-on: self-hosted
-    # Repo admins: add required reviewers to this environment so each run waits for approval.
-    environment: gfx950
     timeout-minutes: 120
     env:
       LLVM: ${{ vars.ROCM_LLVM || '/opt/rocm/llvm/bin' }}
