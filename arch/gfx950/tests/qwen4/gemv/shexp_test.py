@@ -27,6 +27,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import gemv_test as gt
 from gemv_test import Ctx, Job, Kernarg, cmp_float, gen_q4_0, gen_q8_1, guard_ok, ref_q4_q81, x_strided
+from ktest import run_job
 
 KDIR = gt.KDIR
 K = 2048
@@ -223,32 +224,45 @@ case("dual/512")(mk_dual(512, 2560, 2048, 3101))  # engine shape (GQA K, V)
 case("dual/514")(mk_dual(514, 2624, 514 * 4 + 64, 3102))  # M % 4 tail + gaps
 
 
+def make_cases(pref):
+    """One job with the cases whose names start with a prefix in pref (all if empty), and their checks."""
+    sel = [(n, f) for n, f in CASES if not pref or any(n.startswith(p) for p in pref)]
+    j = Job()
+    c = Ctx(j)
+    c.j_swiglu = j.blob((KDIR / "misc" / "k_swiglu.bin").read_bytes())
+    return j, [f(c) for _, f in sel]
+
+
+def check(checks, out):
+    allok = True
+    for chk in checks:
+        ok, msg = chk(out)
+        print(msg)
+        allok &= ok
+    print("ALL PASS" if allok else "SOME FAILED")
+    return allok
+
+
+def test_shexp():
+    j, checks = make_cases([])
+    d = HERE / "jobs" / "shexp"
+    j.write(d / "job.bin")
+    assert check(checks, Job.read(run_job(d / "job.bin")))
+
+
 def main():
     mode = sys.argv[1]
     if mode == "list":
         for n, _ in CASES:
             print(n)
         return
-    jobname = sys.argv[2]
-    pref = sys.argv[3:]
-    sel = [(n, f) for n, f in CASES if not pref or any(n.startswith(p) for p in pref)]
-    j = Job()
-    c = Ctx(j)
-    c.j_swiglu = j.blob((KDIR / "misc" / "k_swiglu.bin").read_bytes())
-    checks = [(n, f(c)) for n, f in sel]
-    d = HERE / "jobs" / jobname
+    j, checks = make_cases(sys.argv[3:])
+    d = HERE / "jobs" / sys.argv[2]
     if mode == "build":
         j.write(d / "job.bin")
         print(f"wrote {d / 'job.bin'}: {len(j.launches)} launches, {len(j.img) / 1e6:.1f} MB")
         return
-    out = Job.read(d / "out.bin")
-    allok = True
-    for n, chk in checks:
-        ok, msg = chk(out)
-        print(msg)
-        allok &= ok
-    print("ALL PASS" if allok else "SOME FAILED")
-    sys.exit(0 if allok else 1)
+    sys.exit(0 if check(checks, Job.read(d / "out.bin")) else 1)
 
 
 if __name__ == "__main__":

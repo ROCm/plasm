@@ -9,3 +9,12 @@ target-version = "py310"
 # All of ruff's default rules except printf-style formatting: the code generators build
 # assembly text with "%" formatting on purpose.
 ignore = ["UP031"]
+
+[tool.pytest.ini_options]
+# GPU kernel tests (make test-gfx950): every test_* function in a test script (*_test.py, ktest_*.py,
+# and the grouped-MoE fp8_gtest.py) builds its job, runs it on the GPU with ktest.run_job and
+# asserts the check.
+testpaths = ["arch/gfx950/tests"]
+python_files = ["*_test.py", "*_gtest.py", "ktest_*.py"]
+# the test folders are not packages and reuse file names (gdn/gdn_test.py, pf/gdn_test.py)
+addopts = "--import-mode=importlib"

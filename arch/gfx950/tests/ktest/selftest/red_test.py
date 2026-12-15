@@ -61,4 +61,5 @@ def check():
     sys.exit(0 if ok else 1)
 
 
-{"build": build, "check": check}[sys.argv[1]]()
+if __name__ == "__main__":
+    {"build": build, "check": check}[sys.argv[1]]()

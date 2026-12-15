@@ -19,7 +19,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KM = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "misc"
 F32 = np.float32
@@ -216,6 +216,13 @@ def check(out, checks):
         nf += bad != 0
         print(f"{st} {name:34s} bit mismatches {bad}/{ref.size}  ({extra})")
     return nf
+
+
+def test_gpuloop():
+    j, checks = make()
+    d = HERE / "jobs" / "gpuloop"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), checks) == 0
 
 
 def main():

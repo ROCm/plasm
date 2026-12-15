@@ -18,7 +18,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
@@ -162,6 +162,13 @@ def check(out, meta, ref):
     return ok
 
 
+def test_gdn_fused():
+    j, meta, ref = build()
+    d = HERE / "jobs" / "gdn_fused"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), meta, ref)
+
+
 def main():
     d = HERE / "jobs" / "gdn_fused"
     if sys.argv[1] == "build":
@@ -176,4 +183,5 @@ def main():
         sys.exit(0 if ok else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

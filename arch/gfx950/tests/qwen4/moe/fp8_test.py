@@ -24,7 +24,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 from moe_test import dedup
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
@@ -203,7 +203,17 @@ def check():
             f"n>1e-5 {(err > 1e-5 * mx).sum():5d}  {'PASS' if good else 'FAIL'}"
         )
     print("ALL PASS" if ok else "SOME FAIL")
+    return ok
+
+
+def test_moe_fp8():
+    build()
+    run_job(JOB / "job.bin")
+    assert check()
 
 
 if __name__ == "__main__":
-    {"build": build, "check": check}[sys.argv[1]]()
+    if sys.argv[1] == "build":
+        build()
+    else:
+        sys.exit(0 if check() else 1)

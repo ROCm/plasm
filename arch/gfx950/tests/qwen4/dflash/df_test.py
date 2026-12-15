@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
 import df_pack as P
 import ktest
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 from select_test import ref_walk
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build" / "dflash"
@@ -214,6 +214,7 @@ def unit_check():
         ok &= good
         print(f"conv0: cos {cos(gy, y):.7f} max abs {np.abs(gy - y).max():.2e} {'PASS' if good else 'FAIL'}")
     print("UNIT", "PASS" if ok else "FAIL")
+    return ok
 
 
 # ------------------------------------------------------------------ drafter step
@@ -559,12 +560,18 @@ def time_build(n_acc=8, ring=512, reps=20):
     )
 
 
+def test_df_unit():
+    unit_build()
+    run_job(JOBS / "df_unit" / "job.bin")
+    assert unit_check()
+
+
 if __name__ == "__main__":
     m = sys.argv[1]
     if m == "unit-build":
         unit_build()
     elif m == "unit-check":
-        unit_check()
+        sys.exit(0 if unit_check() else 1)
     elif m == "e2e-build":
         e2e_build()
     elif m == "e2e-check":

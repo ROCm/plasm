@@ -1,0 +1,46 @@
+# Kernel correctness CI on AMD self-hosted runners. gfx950 (MI355X): build and statically verify every
+# gfx950 kernel and engine, then run the kernel correctness tests on the GPU (pytest).
+#
+# Runner: an MI355X with access to /dev/kfd and /dev/dri, NASM >= 2.16.03, GNU binutils, make,
+# python3 with venv, and ROCm LLVM at /opt/rocm/llvm/bin (or the ROCM_LLVM repository variable).
+# With several GPUs per machine, register one runner per GPU and set PLASM_KFD_NODE in each
+# runner's environment.
+name: kernel correctness
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "arch/gfx950/**"
+      - "toolchain/**"
+      - "pyproject.toml"
+      - "Makefile"
+      - ".github/workflows/kernel-correctness.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-correctness-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gfx950:
+    # Pull requests from forks never reach the self-hosted runners.
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    # Self-hosted MI355X runners: add their labels here once the runners are registered.
+    runs-on: self-hosted
+    timeout-minutes: 120
+    env:
+      LLVM: ${{ vars.ROCM_LLVM || '/opt/rocm/llvm/bin' }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Python packages for the tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy ml_dtypes pytest
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+      - name: Build and verify every gfx950 kernel and engine
+        run: make -j"$(nproc)" verify-gfx950 LLVM="$LLVM"
+      - name: Kernel correctness on the GPU
+        run: make test-gfx950 LLVM="$LLVM"

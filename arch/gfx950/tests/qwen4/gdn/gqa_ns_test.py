@@ -22,7 +22,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 F32 = np.float32
@@ -239,6 +239,13 @@ def prof(path, rows):
         )
 
 
+def test_gqa_ns():
+    j, meta, ref = build_check()
+    d = HERE / "jobs" / "gqans_check"
+    j.write(d / "job.bin")
+    assert check_check(Job.read(run_job(d / "job.bin")), meta, ref)
+
+
 def main():
     mode, which = sys.argv[1], sys.argv[2]
     d = HERE / "jobs" / (f"gqans_{which}" + os.environ.get("JOBSUF", ""))
@@ -259,4 +266,5 @@ def main():
         sys.exit(0 if ok else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()

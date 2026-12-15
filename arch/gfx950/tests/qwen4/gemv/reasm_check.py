@@ -5,6 +5,7 @@ the bytes. Catches operand rules the decoder accepts but the assembler
 rejects (GFX9 constant bus limit = 1 SGPR/literal per VALU op, VCC counts).
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -12,9 +13,9 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "toolchain" / "verify"))
-from rdna import wrap_amdgpu_elf
+from amdgpu import wrap_amdgpu_elf
 
-LLVM = "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin/"
+LLVM = os.environ.get("LLVM", "/usr/local/lib/python3.14/dist-packages/_rocm_sdk_devel/lib/llvm/bin") + "/"
 
 
 def check(path: Path) -> int:

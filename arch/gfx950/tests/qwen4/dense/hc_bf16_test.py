@@ -28,7 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 sys.path.insert(0, str(HERE))
 from bf16x_test import bf16_rne, gen_w, w_bytes
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 BUILD = HERE.parents[2] / "engines" / "qwen4" / "build"
 F32 = np.float32
@@ -252,6 +252,13 @@ def check(out, checks):
             f"vs f64 {d8:.2e} vs generic {dg:.2e} guard={'ok' if guard else 'BAD'}",
         )
     return nfail
+
+
+def test_hc_bf16():
+    j, checks = make()
+    d = HERE / "jobs" / "hc_bf16"
+    j.write(d / "job.bin")
+    assert check(Job.read(run_job(d / "job.bin")), checks) == 0
 
 
 def main():

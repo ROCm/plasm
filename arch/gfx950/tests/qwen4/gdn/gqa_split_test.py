@@ -18,7 +18,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
-from ktest import Job, Kernarg
+from ktest import Job, Kernarg, run_job
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
@@ -166,6 +166,13 @@ def prof(path):
         print(f"  B={B} T={T:5d}: median {np.median(d):8.2f} us  min {d.min():8.2f}  mean {d.mean():8.2f}")
 
 
+def test_gqa_split():
+    j, meta, ref = build_check()
+    d = HERE / "jobs" / "gqa_check"
+    j.write(d / "job.bin")
+    assert check_check(Job.read(run_job(d / "job.bin")), meta, ref)
+
+
 def main():
     if sys.argv[1] == "prof":
         prof(sys.argv[2])
@@ -185,4 +192,5 @@ def main():
         sys.exit(0 if ok else 1)
 
 
-main()
+if __name__ == "__main__":
+    main()
