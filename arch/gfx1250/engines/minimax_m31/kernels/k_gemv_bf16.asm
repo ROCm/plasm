@@ -1,21 +1,22 @@
 ; ============================================================================
-; minimax_m31/kernels/k_gemv_bf16.asm - gfx1250 BF16 GEMV (for lm_head)
+; minimax_m31/kernels/k_gemv_bf16.asm - gfx1250 Fast BF16 GEMV (for lm_head)
 ;
 ; Computes y[m] = dot(bf16_to_f32(W[m, :]), x[:]) for m = 0..M-1.
-; 1 Wave32 per row m = tgid_x, 128 K-elements/iter (4 BF16s + 4 F32s/lane).
+; 1 Wave32 per row m = tgid_x, 256 K-elements/iter (8 BF16s via B128 + 8 F32s via 2xB128).
+; Optional 128-K tail if K & 128.
 ;
 ; Kernarg (32B):
 ;   +0x00: u64 y_out  (f32[M])
 ;   +0x08: u64 W_bf16 (bf16[M, K])
 ;   +0x10: u64 x_f32  (f32[K])
-;   +0x18: u32 M (local vocabulary)
-;   +0x1C: u32 K (fixed at 6144)
+;   +0x18: u32 M (25008)
+;   +0x1C: u32 K (6144, multiple of 128)
 ; Launch: block_x = 32, grid_x = M * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 32, 0, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 32, 0, 24, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row m
@@ -26,60 +27,83 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .row_ok
     R4_S_ENDPGM
 .row_ok:
-    ; The unrolled loop is specialized for the MiniMax hidden size.
-    R4_S_MOV_B32_LIT 12, 6144
-    R4_S_CMP_EQ_U32 11, 12
-    R4_S_CBRANCH_SCC1 .width_ok
-    R4_S_ENDPGM
-.width_ok:
 
-    ; Advance W by m * K * 2 (max 50016 * 12288 = 615 MB < 4 GB)
+    ; Advance W by m * K * 2 (max 25008 * 12288 = 307 MB < 4 GB)
     R4_S_LSHL_B32        12, 11, R_IMM(1)           ; K * 2
     R4_S_MUL_I32         13, 2, 12
     R4_S_ADD_CO_U32      6, 6, 13
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
 
-    R4_S_LSHR_B32        15, 11, R_IMM(7)           ; n_iters = K / 128
-    R4_S_MOV_B32         16, R_IMM(0)
-    R4_S_MOV_B32_LIT     17, 2048                   ; 8 tiles x 128 BF16
-    R4_S_MOV_B32_LIT     18, 4096                   ; 8 tiles x 128 F32
     R4_S_MOV_B32_LIT     19, 0xFFFF0000
+    R4_V_MOV_B32_E32     1, R_IMM(0)                ; acc0
+    R4_V_MOV_B32_E32     20, R_IMM(0)               ; acc1 (dual accumulator ILP)
 
-    R4_V_MOV_B32_E32     1, R_IMM(0)                ; acc
-    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; lane * 8 (W b64 offset)
-    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0             ; lane * 16 (x b128 offset)
+    ; Main loop: 256 K-elements/iter (s15 = K >> 8)
+    R4_S_LSHR_B32        15, 11, R_IMM(8)
+    R4_S_CMP_EQ_U32      15, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .check_tail
 
-    ; LM head K=6144. Issue eight tiles before consuming the first.
-.k_lp:
-    %assign t 0
-    %rep 8
-        R4_GLOBAL_LOAD_B64  16+t*6, 2, 6, 256*t
-        R4_GLOBAL_LOAD_B128 18+t*6, 3, 8, 512*t
-        %assign t t+1
-    %endrep
-    %assign t 0
-    %rep 8
-        R4_S_WAIT_LOADCNT (14-2*t)
-        R4_V_LSHLREV_B32_E32 12, R_IMM(16), 16+t*6
-        R4_V_AND_B32_E32     13, 19, 16+t*6
-        R4_V_LSHLREV_B32_E32 14, R_IMM(16), 17+t*6
-        R4_V_AND_B32_E32     15, 19, 17+t*6
-        %assign j 0
-        %rep 4
-            R4_V_FMAC_F32_E32 1, R_VSRC(12+j), 18+t*6+j
-            %assign j j+1
-        %endrep
-        %assign t t+1
-    %endrep
+    R4_S_MOV_B32         16, R_IMM(0)
+    R4_S_MOV_B32_LIT     17, 512                    ; W stride = 256 * 2 B
+    R4_S_MOV_B32_LIT     18, 1024                   ; x stride = 256 * 4 B
+
+    R4_V_LSHLREV_B32_E32 2, R_IMM(4), 0             ; lane * 16 (W B128 offset)
+    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 0             ; lane * 32 (x 2xB128 offset)
+
+.k256_lp:
+    R4_GLOBAL_LOAD_B128  4,  2, 6, 0                ; v[4:7] = 8 x BF16
+    R4_GLOBAL_LOAD_B128  8,  3, 8, 0                ; v[8:11] = x[0..3]
+    R4_GLOBAL_LOAD_B128  12, 3, 8, 16               ; v[12:15] = x[4..7]
+    R4_S_WAIT_LOADCNT    0
+
+    R4_V_LSHLREV_B32_E32 16, R_IMM(16), 4
+    R4_V_AND_B32_E32     17, 19, 4
+    R4_V_LSHLREV_B32_E32 18, R_IMM(16), 5
+    R4_V_AND_B32_E32     19, 19, 5
+    R4_V_FMAC_F32_E32    1,  R_VSRC(16), 8
+    R4_V_FMAC_F32_E32    20, R_VSRC(17), 9
+    R4_V_FMAC_F32_E32    1,  R_VSRC(18), 10
+    R4_V_FMAC_F32_E32    20, R_VSRC(19), 11
+
+    R4_V_LSHLREV_B32_E32 16, R_IMM(16), 6
+    R4_V_AND_B32_E32     17, 19, 6
+    R4_V_LSHLREV_B32_E32 18, R_IMM(16), 7
+    R4_V_AND_B32_E32     19, 19, 7
+    R4_V_FMAC_F32_E32    1,  R_VSRC(16), 12
+    R4_V_FMAC_F32_E32    20, R_VSRC(17), 13
+    R4_V_FMAC_F32_E32    1,  R_VSRC(18), 14
+    R4_V_FMAC_F32_E32    20, R_VSRC(19), 15
 
     R4_S_ADD_CO_U32      6, 6, 17
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
     R4_S_ADD_CO_U32      8, 8, 18
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
-    R4_S_ADD_CO_U32      16, 16, R_IMM(8)
+    R4_S_ADD_CO_U32      16, 16, R_IMM(1)
     R4_S_CMP_LT_U32      16, 15
-    R4_S_CBRANCH_SCC1    .k_lp
+    R4_S_CBRANCH_SCC1    .k256_lp
 
+.check_tail:
+    R4_V_ADD_F32_E32     1, R_VSRC(1), 20
+    R4_S_MOV_B32_LIT     17, 128
+    R4_S_AND_B32         17, 11, 17
+    R4_S_CMP_EQ_U32      17, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .reduce
+
+    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; lane * 8 (W B64)
+    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0             ; lane * 16 (x B128)
+    R4_GLOBAL_LOAD_B64   4, 2, 6, 0
+    R4_GLOBAL_LOAD_B128  8, 3, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 16, R_IMM(16), 4
+    R4_V_AND_B32_E32     17, 19, 4
+    R4_V_LSHLREV_B32_E32 18, R_IMM(16), 5
+    R4_V_AND_B32_E32     19, 19, 5
+    R4_V_FMAC_F32_E32    1, R_VSRC(16), 8
+    R4_V_FMAC_F32_E32    1, R_VSRC(17), 9
+    R4_V_FMAC_F32_E32    1, R_VSRC(18), 10
+    R4_V_FMAC_F32_E32    1, R_VSRC(19), 11
+
+.reduce:
     R4_WAVE32_SUM_F32    1, 12
 
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0

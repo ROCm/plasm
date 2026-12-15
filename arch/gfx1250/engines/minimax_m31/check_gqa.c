@@ -33,8 +33,8 @@ static void load(uint8_t *dst, const char *path) {
         exit(1);
     fclose(f);
 }
-static void check(unsigned n, unsigned heads, Args *args[RANKS], Args host[RANKS], uint8_t *code) {
-    unsigned splits = (n + 31) / 32;
+static void check(unsigned n, unsigned heads, unsigned splits, Args *args[RANKS], Args host[RANKS],
+                  uint8_t *code) {
     for (int g = 0; g < RANKS; g++) {
         memset(host[g].out, 0xff, sizeof(q));
         host[g].pos = n - 1;
@@ -83,7 +83,7 @@ static void check(unsigned n, unsigned heads, Args *args[RANKS], Args host[RANKS
         }
         worst = fmax(worst, rel);
     }
-    printf("heads=%u n=%u max relative L2 %.4g\n", heads, n, worst);
+    printf("heads=%u n=%u splits=%u max relative L2 %.4g\n", heads, n, splits, worst);
 }
 int main(void) {
     if (kfd_mgpu_init(RANKS))
@@ -116,6 +116,10 @@ int main(void) {
     unsigned lengths[] = {1, 31, 32, 33, 63, 64, 65, 198, 843, 1025, 2047, 2048};
     for (unsigned h = 8; h <= 16; h *= 2)
         for (unsigned j = 0; j < sizeof(lengths) / sizeof(*lengths); j++)
-            check(lengths[j], h, args, host, code);
+            check(lengths[j], h, (lengths[j] + 31) / 32, args, host, code);
+    // Reproduce the fixed DPX replay grid and its null scratch pointer on SPX hardware.
+    for (int g = 0; g < RANKS; g++)
+        host[g].partial = NULL;
+    check(LEN, 8, 1, args, host, code);
     kfd_mgpu_fini();
 }

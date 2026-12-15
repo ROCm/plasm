@@ -26,7 +26,11 @@ KERNELS := \
 	k_swigluoai \
 	k_router_topk4 \
 	k_allreduce_8gpu_res \
-	k_argmax_f32
+	k_argmax_f32 \
+	k_mlp_gu_swigluoai_mxfp8 \
+	k_moe_gu_swigluoai_mxfp4 \
+	k_moe_dn_accum_mxfp4 \
+	k_lamport_ar_8gpu_res
 
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 CHECK_BINS := $(addprefix $(BUILD)/k_math_rate_,4.bin 8.bin 16.bin 32.bin) \

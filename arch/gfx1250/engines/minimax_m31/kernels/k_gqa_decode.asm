@@ -17,7 +17,7 @@
 ;   +0x20: u32 pos        (current token position; attends 0..pos)
 ;   +0x24: u32 n_q        (8)
 ;   +0x28: u32 n_kv       (1)
-;   +0x2C: u32 splits = ceil((pos+1)/32)
+;   +0x2C: u32 splits = 1 for full history or ceil((pos+1)/32)
 ;   +0x30: u64 partials [splits, n_q, 132] (128 output, max, sum, padding)
 ; Launch: block_x = 32, grid_x = splits * n_q * 32, lds_bytes = 0
 ; ============================================================================
