@@ -266,17 +266,17 @@ sched_ensure_pages:
     mov     rdi, [r12 + Scheduler.radix]
     test    rdi, rdi
     jz      .try_preempt
+    ; radix_evict_lru stops when pool->free_top >= target, so pass total
+    ; required free pages (r15d) rather than the deficit (r15d - free).
     xor     esi, esi
     cmp     ebx, r15d
     jae     .ev_calc_swa
-    mov     esi, r15d
-    sub     esi, ebx                        ; need_full
+    mov     esi, r15d                       ; target free_full >= need_pages
 .ev_calc_swa:
     xor     edx, edx
     cmp     eax, r15d
     jae     .ev_call
-    mov     edx, r15d
-    sub     edx, eax                        ; need_swa
+    mov     edx, r15d                       ; target free_swa >= need_pages
 .ev_call:
     call    radix_evict_lru
 
