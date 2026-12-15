@@ -5,6 +5,7 @@
 ; CLI:
 ;   minimax_m31_kfd --model-dir <dir> [--prompt-ids <id,id,...>]
 ;                   [--max-tokens <N>] [--dry-run] [--repeat <N>] [--timings]
+;                   [--serve <loopback-port>]
 ;                   [--dump-hidden] (rank-0 residuals to fd 3 on first pass)
 ; ============================================================================
 
@@ -23,6 +24,8 @@ extern kfd_mgpu_enqueue_sys
 extern kfd_mgpu_sync_all
 extern kfd_mgpu_fini
 
+extern serve_c1
+global forward_one_token, g_n_prompt, g_decode_steps, g_durations
 extern st_load_model_dir
 extern st_get_layer
 extern st_print_stats
@@ -37,7 +40,7 @@ extern g_st_dry_run
 
 %define N_GPUS                  MM_TP_SIZE
 %define KSLOT_SIZE              0x1000          ; 4096 B per kernel slot
-%define N_KERNELS               12
+%define N_KERNELS               13
 %define KCODE_TOTAL             (N_KERNELS * KSLOT_SIZE)
 %define KCODE_ALLOC             (KCODE_TOTAL + 4096) ; +4096 B executable guard pad!
 
@@ -50,6 +53,7 @@ extern g_st_dry_run
 %define KID_GEMV_F32            5
 %define KID_QK_ROPE_KV          6
 %define KID_GQA_DECODE          7
+%define KID_GQA_MERGE           12
 %define KID_SWIGLUOAI           8
 %define KID_ROUTER_TOPK4        9
 %define KID_ALLREDUCE_RES       10
@@ -105,12 +109,15 @@ kbin_ar_end:
 align 64
 kbin_argmax:        incbin "k_argmax_f32.bin"
 kbin_argmax_end:
+align 64
+kbin_merge:         incbin "k_gqa_merge.bin"
+kbin_merge_end:
 
 align 8
 kbin_ptrs:
     dq kbin_embed, kbin_rmsnorm, kbin_mxfp8, kbin_mxfp4
     dq kbin_bf16, kbin_f32, kbin_qkrope, kbin_gqa
-    dq kbin_swiglu, kbin_router, kbin_ar, kbin_argmax
+    dq kbin_swiglu, kbin_router, kbin_ar, kbin_argmax, kbin_merge
 kbin_lens:
     dq kbin_embed_end - kbin_embed
     dq kbin_rmsnorm_end - kbin_rmsnorm
@@ -124,11 +131,13 @@ kbin_lens:
     dq kbin_router_end - kbin_router
     dq kbin_ar_end - kbin_ar
     dq kbin_argmax_end - kbin_argmax
+    dq kbin_merge_end - kbin_merge
 
 s_arg_model:        db '--model-dir',0
 s_arg_prompt:       db '--prompt-ids',0
 s_arg_maxtok:       db '--max-tokens',0
 s_arg_repeat:       db '--repeat',0
+s_arg_serve:        db '--serve',0
 s_arg_time:         db '--timings',0
 s_times:            db '[minimax-m31] phase_ns attention shared_router routed debug_residual head',0
 s_arg_dump:         db '--dump-hidden',0
@@ -154,6 +163,7 @@ s_dry_ok:           db '[minimax-m31] dry-run complete',10,0
 
 section .bss
 alignb 8
+g_port:             resq 1
 g_decode_steps:     resq 1
 g_repeat:           resq 1
 g_timing:           resq 1
@@ -177,6 +187,7 @@ g_normed:           resq N_GPUS
 g_q_buf:            resq N_GPUS
 g_k_buf:            resq N_GPUS
 g_v_buf:            resq N_GPUS
+g_partials:         resq N_GPUS
 g_attn_out:         resq N_GPUS
 g_gate_buf:         resq N_GPUS
 g_up_buf:           resq N_GPUS
@@ -542,7 +553,28 @@ forward_one_token:
     mov [rdx + 0x20],eax
     mov dword [rdx + 0x24],MM_Q_PER_GPU
     mov dword [rdx + 0x28],MM_KV_PER_GPU
+    ; Split the KV reduction across 32-position ranges. Both kernels
+    ; consume the same immutable argument record on the same queue.
+    mov r14d,eax
+    shr r14d,5
+    inc r14d
+    mov [rdx + 0x2C],r14d
+    lea rcx,[g_partials]
+    mov r8,[rcx + rbx*8]
+    mov [rdx + 0x30],r8
+    mov r15,rdx
     mov edi,KID_GQA_DECODE
+    call kdesc_va
+    mov rsi,rax
+    mov edi,ebx
+    imul ecx,r14d,(MM_Q_PER_GPU * 32)
+    mov r8d,32
+    xor r9d,r9d
+    call kfd_mgpu_enqueue
+    cmp r14d,1
+    je .gqa_done
+    mov rdx,r15
+    mov edi,KID_GQA_MERGE
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
@@ -551,6 +583,7 @@ forward_one_token:
     xor r9d,r9d
     call kfd_mgpu_enqueue
 
+.gqa_done:
     ; O proj (MXFP8) -> g_p_attn[ebx] (system scope for AR!)
     mov edi,ebx
     mov esi,64
@@ -1181,6 +1214,25 @@ _start:
     jmp .arg_nxt
 .chk_repeat:
     mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_serve]
+    call str_eq
+    test eax,eax
+    jz .repeat_flag
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    test eax,eax
+    jz .bad_args
+    cmp eax,65535
+    ja .bad_args
+    mov [g_port],eax
+    jmp .arg_nxt
+.repeat_flag:
+    mov rdi,[r13 + rbx*8]
     lea rsi,[s_arg_repeat]
     call str_eq
     test eax,eax
@@ -1202,6 +1254,13 @@ _start:
     mov edi,64
     jmp .exit
 .arg_done:
+    cmp dword [g_port],0
+    je .args_ok
+    cmp byte [g_dump_hidden],0
+    jne .bad_args
+    cmp dword [g_repeat],1
+    jne .bad_args
+.args_ok:
 
     lea rdi,[s_banner]
     call write_cstr
@@ -1220,7 +1279,7 @@ _start:
     jmp .exit
 .kfd_ok:
 
-    ; Upload 12 GPU kernels into shared coherent exec GTT (+4096 B guard pad)
+    ; Upload GPU kernels into shared coherent exec GTT (+4096 B guard pad)
     mov rdi,KCODE_ALLOC
     call kfd_mgpu_alloc_shared
     test rax,rax
@@ -1270,6 +1329,7 @@ _start:
     ALLOC_VRAM g_q_buf,         SZ_Q
     ALLOC_VRAM g_k_buf,         SZ_KV
     ALLOC_VRAM g_v_buf,         SZ_KV
+    ALLOC_VRAM g_partials,      (528 * MM_Q_PER_GPU * ((MM_MAX_SEQ + 31) / 32))
     ALLOC_VRAM g_attn_out,      SZ_Q
     ALLOC_VRAM g_gate_buf,      SZ_INTER
     ALLOC_VRAM g_up_buf,        SZ_INTER
@@ -1346,7 +1406,17 @@ _start:
 .st_ok:
     call st_print_stats
     cmp dword [g_st_dry_run],0
-    je .run_decode
+    jne .dry_ok
+    mov edi,[g_port]
+    test edi,edi
+    jz .run_decode
+    mov esi,MM_MAX_SEQ
+    mov edx,MM_VOCAB
+    mov ecx,MM_EOS_ID
+    call serve_c1
+    mov edi,eax
+    jmp .exit_fini
+.dry_ok:
     lea rdi,[s_dry_ok]
     call write_cstr
     xor edi,edi
