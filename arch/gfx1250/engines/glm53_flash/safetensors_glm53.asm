@@ -58,9 +58,9 @@ ne_us:              db 'up_proj.weight_scale',0
 ne_dw:              db 'down_proj.weight',0
 ne_ds:              db 'down_proj.weight_scale',0
 
-; Replicated per-layer suffix -> Glm53Layer field offset table
-%macro LMAP 2
-    dq %1, %2
+; Per-layer suffix -> (Glm53Layer field offset, shard_mode: 0=repl, 1=row_split_2gpu)
+%macro LMAP 3
+    dq %1, %2, %3
 %endmacro
 
 ns_hc_afn:          db 'hc_attn_fn',0
@@ -117,53 +117,54 @@ ns_sh_ds:           db 'mlp.shared_experts.down_proj.weight_scale',0
 
 align 8
 layer_suffix_table:
-    LMAP ns_hc_afn,     Glm53Layer.hc_attn_fn
-    LMAP ns_hc_abase,   Glm53Layer.hc_attn_base
-    LMAP ns_hc_ascale,  Glm53Layer.hc_attn_scale
-    LMAP ns_hc_ffn,     Glm53Layer.hc_ffn_fn
-    LMAP ns_hc_fbase,   Glm53Layer.hc_ffn_base
-    LMAP ns_hc_fscale,  Glm53Layer.hc_ffn_scale
-    LMAP ns_in_norm,    Glm53Layer.in_norm
-    LMAP ns_post_norm,  Glm53Layer.post_norm
-    LMAP ns_kda_q,      Glm53Layer.kda_q_proj
-    LMAP ns_kda_k,      Glm53Layer.kda_k_proj
-    LMAP ns_kda_v,      Glm53Layer.kda_v_proj
-    LMAP ns_kda_qc,     Glm53Layer.kda_q_conv
-    LMAP ns_kda_kc,     Glm53Layer.kda_k_conv
-    LMAP ns_kda_vc,     Glm53Layer.kda_v_conv
-    LMAP ns_kda_fa,     Glm53Layer.kda_f_a
-    LMAP ns_kda_fb,     Glm53Layer.kda_f_b
-    LMAP ns_kda_ga,     Glm53Layer.kda_g_a
-    LMAP ns_kda_gb,     Glm53Layer.kda_g_b
-    LMAP ns_kda_b,      Glm53Layer.kda_b_proj
-    LMAP ns_kda_alog,   Glm53Layer.kda_a_log
-    LMAP ns_kda_dt,     Glm53Layer.kda_dt_bias
-    LMAP ns_kda_onorm,  Glm53Layer.kda_o_norm
-    LMAP ns_mla_qaw,    Glm53Layer.mla_qa_w
-    LMAP ns_mla_qas,    Glm53Layer.mla_qa_s
-    LMAP ns_mla_qan,    Glm53Layer.mla_qa_norm
-    LMAP ns_mla_qbw,    Glm53Layer.mla_qb_w
-    LMAP ns_mla_qbs,    Glm53Layer.mla_qb_s
-    LMAP ns_mla_kvaw,   Glm53Layer.mla_kva_w
-    LMAP ns_mla_kvas,   Glm53Layer.mla_kva_s
-    LMAP ns_mla_kvan,   Glm53Layer.mla_kva_norm
-    LMAP ns_mla_kvbw,   Glm53Layer.mla_kvb_w
-    LMAP ns_mla_os,     Glm53Layer.mla_o_s
-    LMAP ns_dg_w,       Glm53Layer.dense_g_w
-    LMAP ns_dg_s,       Glm53Layer.dense_g_s
-    LMAP ns_du_w,       Glm53Layer.dense_u_w
-    LMAP ns_du_s,       Glm53Layer.dense_u_s
-    LMAP ns_dd_w,       Glm53Layer.dense_d_w
-    LMAP ns_dd_s,       Glm53Layer.dense_d_s
-    LMAP ns_mg_w,       Glm53Layer.moe_gate_w
-    LMAP ns_mg_b,       Glm53Layer.moe_gate_bias
-    LMAP ns_sh_gw,      Glm53Layer.sh_g_w
-    LMAP ns_sh_gs,      Glm53Layer.sh_g_s
-    LMAP ns_sh_uw,      Glm53Layer.sh_u_w
-    LMAP ns_sh_us,      Glm53Layer.sh_u_s
-    LMAP ns_sh_dw,      Glm53Layer.sh_d_w
-    LMAP ns_sh_ds,      Glm53Layer.sh_d_s
-    dq 0, 0
+    LMAP ns_hc_afn,     Glm53Layer.hc_attn_fn,    0
+    LMAP ns_hc_abase,   Glm53Layer.hc_attn_base,  0
+    LMAP ns_hc_ascale,  Glm53Layer.hc_attn_scale, 0
+    LMAP ns_hc_ffn,     Glm53Layer.hc_ffn_fn,     0
+    LMAP ns_hc_fbase,   Glm53Layer.hc_ffn_base,   0
+    LMAP ns_hc_fscale,  Glm53Layer.hc_ffn_scale,  0
+    LMAP ns_in_norm,    Glm53Layer.in_norm,       0
+    LMAP ns_post_norm,  Glm53Layer.post_norm,     0
+    ; KDA TP2 row-sharded (32 heads/GPU)
+    LMAP ns_kda_q,      Glm53Layer.kda_q_proj,    1
+    LMAP ns_kda_k,      Glm53Layer.kda_k_proj,    1
+    LMAP ns_kda_v,      Glm53Layer.kda_v_proj,    1
+    LMAP ns_kda_qc,     Glm53Layer.kda_q_conv,    1
+    LMAP ns_kda_kc,     Glm53Layer.kda_k_conv,    1
+    LMAP ns_kda_vc,     Glm53Layer.kda_v_conv,    1
+    LMAP ns_kda_fa,     Glm53Layer.kda_f_a,       0
+    LMAP ns_kda_fb,     Glm53Layer.kda_f_b,       1
+    LMAP ns_kda_ga,     Glm53Layer.kda_g_a,       0
+    LMAP ns_kda_gb,     Glm53Layer.kda_g_b,       1
+    LMAP ns_kda_b,      Glm53Layer.kda_b_proj,    1
+    LMAP ns_kda_alog,   Glm53Layer.kda_a_log,     1
+    LMAP ns_kda_dt,     Glm53Layer.kda_dt_bias,   1
+    LMAP ns_kda_onorm,  Glm53Layer.kda_o_norm,    0
+    ; MLA TP2 (q_b & kv_b row-sharded; q_a & kv_a replicated)
+    LMAP ns_mla_qaw,    Glm53Layer.mla_qa_w,      0
+    LMAP ns_mla_qas,    Glm53Layer.mla_qa_s,      0
+    LMAP ns_mla_qan,    Glm53Layer.mla_qa_norm,   0
+    LMAP ns_mla_qbw,    Glm53Layer.mla_qb_w,      1
+    LMAP ns_mla_qbs,    Glm53Layer.mla_qb_s,      1
+    LMAP ns_mla_kvaw,   Glm53Layer.mla_kva_w,     0
+    LMAP ns_mla_kvas,   Glm53Layer.mla_kva_s,     0
+    LMAP ns_mla_kvan,   Glm53Layer.mla_kva_norm,  0
+    LMAP ns_mla_kvbw,   Glm53Layer.mla_kvb_w,     1
+    ; Dense MLP TP2 (gate & up row-sharded; down handled as col-split below)
+    LMAP ns_dg_w,       Glm53Layer.dense_g_w,     1
+    LMAP ns_dg_s,       Glm53Layer.dense_g_s,     1
+    LMAP ns_du_w,       Glm53Layer.dense_u_w,     1
+    LMAP ns_du_s,       Glm53Layer.dense_u_s,     1
+    ; MoE Router & Shared Expert (replicated)
+    LMAP ns_mg_w,       Glm53Layer.moe_gate_w,    0
+    LMAP ns_mg_b,       Glm53Layer.moe_gate_bias, 0
+    LMAP ns_sh_gw,      Glm53Layer.sh_g_w,        0
+    LMAP ns_sh_gs,      Glm53Layer.sh_g_s,        0
+    LMAP ns_sh_uw,      Glm53Layer.sh_u_w,        0
+    LMAP ns_sh_us,      Glm53Layer.sh_u_s,        0
+    LMAP ns_sh_dw,      Glm53Layer.sh_d_w,        0
+    LMAP ns_sh_ds,      Glm53Layer.sh_d_s,        0
+    dq 0, 0, 0
 
 msg_shard:          db '[GLM53] Loaded shard ',0
 msg_of62:           db '/62',10,0
@@ -364,6 +365,135 @@ replicate_tensor:
     pop     rbx
     ret
 
+; split_row_2gpu(rdi=src, rsi=len) -> rax=va_gpu0, rdx=va_gpu1
+; GPU 0 gets [0 .. len/2), GPU 1 gets [len/2 .. len)
+split_row_2gpu:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     r12, rdi
+    mov     r13, rsi
+    shr     r13, 1                                  ; half = len / 2
+
+    xor     edi, edi
+    mov     rsi, r13
+    call    alloc_vram_track
+    test    rax, rax
+    jz      .err
+    mov     rbx, rax
+    mov     rdi, rbx
+    mov     rsi, r12
+    mov     rdx, r13
+    call    fast_memcpy
+
+    mov     edi, 1
+    mov     rsi, r13
+    call    alloc_vram_track
+    test    rax, rax
+    jz      .err
+    mov     r14, rax
+    mov     rdi, r14
+    lea     rsi, [r12 + r13]
+    mov     rdx, r13
+    call    fast_memcpy
+
+    mov     rax, rbx
+    mov     rdx, r14
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.err:
+    xor     eax, eax
+    xor     edx, edx
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; split_col_2gpu(rdi=src, rsi=rows, rdx=full_row_bytes) -> rax=va_gpu0, rdx=va_gpu1
+; For each row r in 0..rows-1: GPU 0 gets [0..half_row), GPU 1 gets [half_row..full_row)
+split_col_2gpu:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                                 ; [rsp]=va0, [rsp+8]=va1, [rsp+16]=half_row
+    mov     r12, rdi                                ; src
+    mov     r13, rsi                                ; rows
+    mov     r14, rdx                                ; full_row_bytes
+    mov     r15, rdx
+    shr     r15, 1                                  ; half_row
+    mov     [rsp + 16], r15
+
+    mov     rax, r13
+    imul    rax, r15                                ; total_half = rows * half_row
+    mov     rbx, rax
+
+    xor     edi, edi
+    mov     rsi, rbx
+    call    alloc_vram_track
+    test    rax, rax
+    jz      .err
+    mov     [rsp], rax
+
+    mov     edi, 1
+    mov     rsi, rbx
+    call    alloc_vram_track
+    test    rax, rax
+    jz      .err
+    mov     [rsp + 8], rax
+
+    ; Copy row-by-row to GPU 0 and GPU 1
+    xor     rbx, rbx                                ; row idx r = 0
+.rlp:
+    cmp     rbx, r13
+    jae     .done
+    mov     rax, rbx
+    imul    rax, r14
+    lea     rsi, [r12 + rax]                        ; src + r * full_row_bytes
+    mov     rax, rbx
+    imul    rax, r15
+    mov     rdi, [rsp]
+    add     rdi, rax                                ; va0 + r * half_row
+    mov     rdx, r15
+    push    rsi
+    call    fast_memcpy
+    pop     rsi
+    add     rsi, r15                                ; src + r * full_row_bytes + half_row
+    mov     rax, rbx
+    imul    rax, r15
+    mov     rdi, [rsp + 8]
+    add     rdi, rax                                ; va1 + r * half_row
+    mov     rdx, r15
+    call    fast_memcpy
+    inc     rbx
+    jmp     .rlp
+.done:
+    mov     rax, [rsp]
+    mov     rdx, [rsp + 8]
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+.err:
+    xor     eax, eax
+    xor     edx, edx
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; glm53_get_layer(edi=gpu, esi=layer_idx) -> rax
 glm53_get_layer:
     imul    edi, edi, GLM_N_LAYER
@@ -404,21 +534,21 @@ prealloc_layers:
     test    eax, eax
     jnz     .alloc_mla
 
-    ; KDA conv states (3 x 8192*4*4 = 131072 B) + state (64*128*128*4 = 4194304 B)
+    ; KDA TP2 states: conv (3 x 4096*4*4 = 65536 B) + state (32*128*128*4 = 2097152 B)
     mov     edi, r12d
-    mov     rsi, 131072
+    mov     rsi, 65536
     call    alloc_vram_track
     mov     [rbx + Glm53Layer.kda_conv_q_st], rax
     mov     edi, r12d
-    mov     rsi, 131072
+    mov     rsi, 65536
     call    alloc_vram_track
     mov     [rbx + Glm53Layer.kda_conv_k_st], rax
     mov     edi, r12d
-    mov     rsi, 131072
+    mov     rsi, 65536
     call    alloc_vram_track
     mov     [rbx + Glm53Layer.kda_conv_v_st], rax
     mov     edi, r12d
-    mov     rsi, 4194304
+    mov     rsi, 2097152
     call    alloc_vram_track
     mov     [rbx + Glm53Layer.kda_state], rax
     jmp     .alloc_moe
@@ -690,21 +820,70 @@ handle_tensor:
     jmp     .ret
 
 .not_exp:
-    ; Special case: "self_attn.o_proj.weight" -> kda_o_proj if KDA, mla_o_w if MLA!
+    ; Column-sharded TP2 tensors:
+    ;   1. self_attn.o_proj.weight -> kda_o_proj [4096, 8192 BF16] or mla_o_w [4096, 16384 FP8]
+    ;      (both have rows=4096, full_row_bytes=16384!)
     mov     rdi, rbx
     lea     rsi, [ns_kda_o]
     call    streq
     test    eax, eax
-    jz      .tbl_scan
+    jz      .chk_mla_os
     mov     eax, r15d
     and     eax, 3
     cmp     eax, 3
     je      .is_mla_o
     mov     rbx, Glm53Layer.kda_o_proj
-    jmp     .do_repl_field
+    jmp     .do_col_4096_16k
 .is_mla_o:
     mov     rbx, Glm53Layer.mla_o_w
-    jmp     .do_repl_field
+.do_col_4096_16k:
+    mov     rdi, r13
+    mov     rsi, 4096
+    mov     rdx, 16384
+    call    split_col_2gpu
+    jmp     .store_2gpu
+
+.chk_mla_os:
+    ;   2. self_attn.o_proj.weight_scale -> mla_o_s [32, 128 F32] (rows=32, row_bytes=512)
+    mov     rdi, rbx
+    lea     rsi, [ns_mla_os]
+    call    streq
+    test    eax, eax
+    jz      .chk_dd_w
+    mov     rbx, Glm53Layer.mla_o_s
+    mov     rdi, r13
+    mov     rsi, 32
+    mov     rdx, 512
+    call    split_col_2gpu
+    jmp     .store_2gpu
+
+.chk_dd_w:
+    ;   3. mlp.down_proj.weight -> dense_d_w [4096, 12288 FP8] (rows=4096, row_bytes=12288)
+    mov     rdi, rbx
+    lea     rsi, [ns_dd_w]
+    call    streq
+    test    eax, eax
+    jz      .chk_dd_s
+    mov     rbx, Glm53Layer.dense_d_w
+    mov     rdi, r13
+    mov     rsi, 4096
+    mov     rdx, 12288
+    call    split_col_2gpu
+    jmp     .store_2gpu
+
+.chk_dd_s:
+    ;   4. mlp.down_proj.weight_scale -> dense_d_s [32, 96 F32] (rows=32, row_bytes=384)
+    mov     rdi, rbx
+    lea     rsi, [ns_dd_s]
+    call    streq
+    test    eax, eax
+    jz      .tbl_scan
+    mov     rbx, Glm53Layer.dense_d_s
+    mov     rdi, r13
+    mov     rsi, 32
+    mov     rdx, 384
+    call    split_col_2gpu
+    jmp     .store_2gpu
 
 .tbl_scan:
     lea     r8, [layer_suffix_table]
@@ -718,15 +897,21 @@ handle_tensor:
     pop     r8
     test    eax, eax
     jnz     .found
-    add     r8, 16
+    add     r8, 24
     jmp     .tlp
 .found:
     mov     rbx, [r8 + 8]                           ; field offset in Glm53Layer
-
-.do_repl_field:
+    mov     rax, [r8 + 16]                          ; shard mode (0=repl, 1=row_split)
     mov     rdi, r13
     mov     rsi, r14
+    test    rax, rax
+    jnz     .do_row_split
     call    replicate_tensor
+    jmp     .store_2gpu
+.do_row_split:
+    call    split_row_2gpu
+
+.store_2gpu:
     push    rdx
     push    rax
     xor     edi, edi

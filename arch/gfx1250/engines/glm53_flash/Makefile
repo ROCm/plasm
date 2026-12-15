@@ -7,10 +7,16 @@ GLM_KERNELS := \
 	k_glm_rmsnorm_bf16w \
 	k_glm_hc_sinkhorn \
 	k_glm_hc_collapse \
+	k_glm_hc_collapse_rmsnorm \
+	k_glm_hc_pre_proj \
 	k_glm_hc_expand_mix \
 	k_glm_gemv_bf16 \
+	k_glm_gemv_bf16_3way \
+	k_glm_gemv_bf16_ksplit \
+	k_glm_gemv_bf16_ksplit_3way \
 	k_glm_gemv_fp8 \
 	k_glm_conv1d_silu \
+	k_glm_conv1d_silu_3way \
 	k_glm_kda_step \
 	k_glm_mla_q_absorb \
 	k_glm_mla_attn \

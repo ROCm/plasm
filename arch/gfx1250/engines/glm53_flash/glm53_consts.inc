@@ -28,22 +28,27 @@
 %define GLM_HC_FLAT                 16384       ; 4 * 4096
 %define GLM_HC_OUT                  24          ; (2 + 4) * 4
 
-; KDA Linear Attention (il % 4 != 3)
+; KDA Linear Attention (il % 4 != 3) — TP2 across GPUs 0 & 1 (32 heads/GPU)
 %define GLM_KDA_HEADS               64
+%define GLM_KDA_HEADS_LOCAL         32          ; 64 / 2 (TP2)
 %define GLM_KDA_HDIM                128
 %define GLM_KDA_DIM                 8192        ; 64 * 128
+%define GLM_KDA_DIM_LOCAL           4096        ; 32 * 128 (TP2)
 %define GLM_KDA_CONV_K              4
 
-; MLA NoPE Full Attention (il % 4 == 3)
+; MLA NoPE Full Attention (il % 4 == 3) — TP2 across GPUs 0 & 1 (32 heads/GPU)
 %define GLM_MLA_HEADS               64
+%define GLM_MLA_HEADS_LOCAL         32          ; 64 / 2 (TP2)
 %define GLM_MLA_Q_RANK              1536
 %define GLM_MLA_KV_RANK             512
 %define GLM_MLA_HDIM                256
 %define GLM_MLA_Q_DIM               16384       ; 64 * 256
+%define GLM_MLA_Q_DIM_LOCAL         8192        ; 32 * 256 (TP2)
 %define GLM_MLA_KVB_ROWS            32768       ; 64 * (256 + 256)
 
-; MLP / MoE
+; MLP / MoE — TP2 Dense MLP (6144/GPU) + EP2 MoE (144 experts/GPU)
 %define GLM_DENSE_INTER             12288
+%define GLM_DENSE_INTER_LOCAL       6144        ; 12288 / 2 (TP2)
 %define GLM_MOE_INTER               2048
 %define GLM_N_EXPERT                288
 %define GLM_N_EXPERT_USED           8

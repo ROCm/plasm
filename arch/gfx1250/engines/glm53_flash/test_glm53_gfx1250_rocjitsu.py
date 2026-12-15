@@ -124,6 +124,42 @@ def test_hc_sinkhorn_collapse_expand(kfd):
     ref_col = (ref_pre[:, None] * streams.astype(np.float64)).sum(axis=0)
     np.testing.assert_allclose(got_col, ref_col, atol=1e-5, rtol=1e-5)
 
+    # Fused Collapse + RMSNorm
+    nw_u16 = f32_to_bf16_u16(rng.uniform(0.5, 1.5, size=dim).astype(np.float32))
+    b_nw, b_cn = kfd.alloc(dim * 2), kfd.alloc(dim * 4)
+    b_nw.write_array(nw_u16)
+    kb_cn = kfd.load_kernel(BUILD / "k_glm_hc_collapse_rmsnorm.bin")
+    kfd.dispatch(
+        kb_cn,
+        struct.pack("<QQQQIfII", b_cn.va, b_st.va, b_pre.va, b_nw.va, dim, 1e-5, 0, 0),
+        grid_x=256,
+        block_x=256,
+        lds_bytes=16416,
+    )
+    got_cn = b_cn.read_array(np.float32, dim).astype(np.float64)
+    ref_cn = ref_col / np.sqrt(np.mean(ref_col * ref_col) + 1e-5) * bf16_u16_to_f64(nw_u16)
+    np.testing.assert_allclose(got_cn, ref_cn, atol=2e-5, rtol=2e-5)
+
+    # Fused Unweighted RMSNorm + hc_proj[24]
+    N_hc, K_hc = 24, 2048
+    st_hc = rng.standard_normal(K_hc).astype(np.float32)
+    fn_hc = f32_to_bf16_u16(rng.standard_normal((N_hc, K_hc)).astype(np.float32))
+    b_hy, b_hx, b_hw = kfd.alloc(N_hc * 4), kfd.alloc(K_hc * 4), kfd.alloc(N_hc * K_hc * 2)
+    b_hx.write_array(st_hc)
+    b_hw.write_array(fn_hc.ravel())
+    kb_hp = kfd.load_kernel(BUILD / "k_glm_hc_pre_proj.bin")
+    kfd.dispatch(
+        kb_hp,
+        struct.pack("<QQQII", b_hy.va, b_hx.va, b_hw.va, N_hc, K_hc),
+        grid_x=N_hc * 256,
+        block_x=256,
+        lds_bytes=64,
+    )
+    got_hp = b_hy.read_array(np.float32, N_hc).astype(np.float64)
+    st64 = st_hc.astype(np.float64)
+    ref_hp = (bf16_u16_to_f64(fn_hc) @ st64) / np.sqrt(np.mean(st64 * st64) + 1e-5)
+    np.testing.assert_allclose(got_hp, ref_hp, atol=5e-4, rtol=5e-4)
+
     kb_exp = kfd.load_kernel(BUILD / "k_glm_hc_expand_mix.bin")
     kfd.dispatch(
         kb_exp, struct.pack("<QQQQII", b_st.va, b_blk.va, b_post.va, b_comb.va, dim, 0), grid_x=dim, block_x=256
@@ -142,36 +178,87 @@ def test_gemv_bf16_and_fp8(kfd):
     b_y, b_x, b_W = kfd.alloc(N * 4), kfd.alloc(K * 4), kfd.alloc(N * K * 2)
     b_x.write_array(x)
     b_W.write_array(W_u16.ravel())
-    kfd.dispatch(kb_bf, struct.pack("<QQQII", b_y.va, b_x.va, b_W.va, N, K), grid_x=N * 32, block_x=32)
+    kfd.dispatch(kb_bf, struct.pack("<QQQII", b_y.va, b_x.va, b_W.va, N, K), grid_x=(N // 4) * 32, block_x=32)
     got = b_y.read_array(np.float32, N).astype(np.float64)
     ref = bf16_u16_to_f64(W_u16) @ x.astype(np.float64)
     np.testing.assert_allclose(got, ref, atol=1e-4, rtol=1e-4)
 
-    # FP8 128x128 blockwise
+    # BF16 1-shot K=128 path
+    N128, K128 = 16, 128
+    x128 = rng.standard_normal(K128).astype(np.float32)
+    W128 = f32_to_bf16_u16(rng.standard_normal((N128, K128)).astype(np.float32))
+    by1, bx1, bw1 = kfd.alloc(N128 * 4), kfd.alloc(K128 * 4), kfd.alloc(N128 * K128 * 2)
+    bx1.write_array(x128)
+    bw1.write_array(W128.ravel())
+    kfd.dispatch(kb_bf, struct.pack("<QQQII", by1.va, bx1.va, bw1.va, N128, K128), grid_x=(N128 // 4) * 32, block_x=32)
+    np.testing.assert_allclose(
+        by1.read_array(np.float32, N128).astype(np.float64),
+        bf16_u16_to_f64(W128) @ x128.astype(np.float64),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # BF16 8-wave K-split for small-N projections
+    kb_ks = kfd.load_kernel(BUILD / "k_glm_gemv_bf16_ksplit.bin")
+    Nks, Kks = 8, 2048
+    xks = rng.standard_normal(Kks).astype(np.float32)
+    Wks = f32_to_bf16_u16(rng.standard_normal((Nks, Kks)).astype(np.float32))
+    byk, bxk, bwk = kfd.alloc(Nks * 4), kfd.alloc(Kks * 4), kfd.alloc(Nks * Kks * 2)
+    bxk.write_array(xks)
+    bwk.write_array(Wks.ravel())
+    kfd.dispatch(
+        kb_ks, struct.pack("<QQQII", byk.va, bxk.va, bwk.va, Nks, Kks), grid_x=Nks * 256, block_x=256, lds_bytes=32
+    )
+    np.testing.assert_allclose(
+        byk.read_array(np.float32, Nks).astype(np.float64),
+        bf16_u16_to_f64(Wks) @ xks.astype(np.float64),
+        atol=5e-4,
+        rtol=5e-4,
+    )
+
+    # Fused 3-way BF16 GEMV (K=256)
+    kb_3w = kfd.load_kernel(BUILD / "k_glm_gemv_bf16_3way.bin")
+    by0, by1, by2 = kfd.alloc(N * 4), kfd.alloc(N * 4), kfd.alloc(N * 4)
+    W0 = f32_to_bf16_u16(rng.standard_normal((N, K)).astype(np.float32))
+    W1 = f32_to_bf16_u16(rng.standard_normal((N, K)).astype(np.float32))
+    W2 = f32_to_bf16_u16(rng.standard_normal((N, K)).astype(np.float32))
+    bw0, bw1, bw2 = kfd.alloc(N * K * 2), kfd.alloc(N * K * 2), kfd.alloc(N * K * 2)
+    bw0.write_array(W0.ravel())
+    bw1.write_array(W1.ravel())
+    bw2.write_array(W2.ravel())
+    ka3w = struct.pack("<9QII", by0.va, b_x.va, bw0.va, by1.va, b_x.va, bw1.va, by2.va, b_x.va, bw2.va, N, K)
+    kfd.dispatch(kb_3w, ka3w, grid_x=3 * (N // 4) * 32, block_x=32)
+    for byi, Wi in [(by0, W0), (by1, W1), (by2, W2)]:
+        np.testing.assert_allclose(
+            byi.read_array(np.float32, N).astype(np.float64),
+            bf16_u16_to_f64(Wi) @ x.astype(np.float64),
+            atol=2e-4,
+            rtol=2e-4,
+        )
+
+    # FP8 128x128 blockwise (hardware V_CVT_PK_F32_FP8, 4-row/wave, K=512 main + K=128 tail = 640)
     lut = make_fp8_e4m3fn_lut()
-    N8, K8 = 128, 256
+    N8, K8 = 128, 640
     x8 = rng.standard_normal(K8).astype(np.float32)
     W8 = rng.integers(0, 120, size=(N8, K8), dtype=np.uint8)
     W8[rng.random((N8, K8)) < 0.5] |= 0x80
     S8 = rng.uniform(0.5, 2.0, size=(N8 // 128, K8 // 128)).astype(np.float32)
     kb_fp8 = kfd.load_kernel(BUILD / "k_glm_gemv_fp8.bin")
-    b_y8, b_x8, b_W8, b_S8, b_lut = (
+    b_y8, b_x8, b_W8, b_S8 = (
         kfd.alloc(N8 * 4),
         kfd.alloc(K8 * 4),
         kfd.alloc(N8 * K8),
         kfd.alloc(S8.size * 4),
-        kfd.alloc(1024),
     )
     b_x8.write_array(x8)
     b_W8.write_array(W8.ravel())
     b_S8.write_array(S8.ravel())
-    b_lut.write_array(lut)
-    ka8 = struct.pack("<QQQQQII", b_y8.va, b_x8.va, b_W8.va, b_S8.va, b_lut.va, N8, K8)
-    kfd.dispatch(kb_fp8, ka8, grid_x=N8 * 32, block_x=32, lds_bytes=1024)
+    ka8 = struct.pack("<QQQQQII", b_y8.va, b_x8.va, b_W8.va, b_S8.va, 0, N8, K8)
+    kfd.dispatch(kb_fp8, ka8, grid_x=(N8 // 4) * 32, block_x=32, lds_bytes=0)
     got8 = b_y8.read_array(np.float32, N8).astype(np.float64)
     W_deq = lut[W8].astype(np.float64) * np.repeat(np.repeat(S8.astype(np.float64), 128, axis=0), 128, axis=1)
     ref8 = W_deq @ x8.astype(np.float64)
-    np.testing.assert_allclose(got8, ref8, atol=2e-4, rtol=2e-4)
+    np.testing.assert_allclose(got8, ref8, atol=5e-4, rtol=5e-4)
 
 
 def test_conv1d_silu_and_swiglu_clamp(kfd):
@@ -350,7 +437,7 @@ def test_moe_mxfp4_gu_and_dn_accum(kfd):
 
     # Dispatch first 8 rows (grid_x = 8 * 32) to keep CPU emu instant!
     ka_gu = struct.pack("<QQQQQQQII", b_mid.va, b_x.va, b_ids.va, b_Wg.va, b_Sg.va, b_Wu.va, b_Su.va, 1, 0)
-    kfd.dispatch(kb_gu, ka_gu, grid_x=8 * 32, block_x=32, lds_bytes=32)
+    kfd.dispatch(kb_gu, ka_gu, grid_x=8 * 32, block_x=32, lds_bytes=64)
     got_mid = b_mid.read_array(np.float32, 8).astype(np.float64)
 
     def deq_row(W_row, S_row):
@@ -391,7 +478,7 @@ def test_moe_mxfp4_gu_and_dn_accum(kfd):
     b_Wd.write_array(W_d.ravel())
     b_Sd.write_array(S_d.ravel())
     ka_dn = struct.pack("<QQQQQQII", b_y.va, b_mi.va, b_id2.va, b_w2.va, b_Wd.va, b_Sd.va, 2, 0)
-    kfd.dispatch(kb_dn, ka_dn, grid_x=8 * 32, block_x=32, lds_bytes=32)
+    kfd.dispatch(kb_dn, ka_dn, grid_x=8 * 32, block_x=32, lds_bytes=64)
     got_y = b_y.read_array(np.float32, 8).astype(np.float64)
     ref_y = np.array([1.75 * (deq_row(W_d[m], S_d[m]) @ mid_in[0].astype(np.float64)) for m in range(8)])
     np.testing.assert_allclose(got_y, ref_y, atol=2e-4, rtol=2e-4)

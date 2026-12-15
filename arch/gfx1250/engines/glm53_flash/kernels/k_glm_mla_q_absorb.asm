@@ -17,7 +17,7 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 24, 0, 12, 0, 0x80
+GFX1250_KERNEL_DESC 256, 24, 0, 16, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0..511)
@@ -45,21 +45,30 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         14, R_IMM(0)               ; d = 0
     R4_S_MOV_B32_LIT     15, 256
-    R4_S_MOV_B32_LIT     16, 1024                   ; kvb row stride = 512 * 2 B
+    R4_S_MOV_B32_LIT     16, 4096                   ; 4 kvb rows = 4 * 1024 B
 
 .d_lp:
-    R4_S_LOAD_B32        17, 6, 0                   ; s17 = q[h, d]
-    R4_GLOBAL_LOAD_U16   4, 2, 8, 0                 ; v4 = W_K[h, d, r] (bf16)
+    R4_S_LOAD_B128       20, 6, 0                   ; s[20:23] = q[h, d..d+3]
+    R4_GLOBAL_LOAD_U16   4, 2, 8, 0                 ; W_K[h, d+0, r]
+    R4_GLOBAL_LOAD_U16   5, 2, 8, 1024              ; W_K[h, d+1, r]
+    R4_GLOBAL_LOAD_U16   6, 2, 8, 2048              ; W_K[h, d+2, r]
+    R4_GLOBAL_LOAD_U16   7, 2, 8, 3072              ; W_K[h, d+3, r]
     R4_S_WAIT_KMCNT      0
     R4_S_WAIT_LOADCNT    0
-    R4_V_LSHLREV_B32_E32 4, R_IMM(16), 4            ; bf16 -> f32
-    R4_V_FMAC_F32_E32    3, 17, 4
+    R4_V_LSHLREV_B32_E32 4, R_IMM(16), 4
+    R4_V_FMAC_F32_E32    3, 20, 4
+    R4_V_LSHLREV_B32_E32 5, R_IMM(16), 5
+    R4_V_FMAC_F32_E32    3, 21, 5
+    R4_V_LSHLREV_B32_E32 6, R_IMM(16), 6
+    R4_V_FMAC_F32_E32    3, 22, 6
+    R4_V_LSHLREV_B32_E32 7, R_IMM(16), 7
+    R4_V_FMAC_F32_E32    3, 23, 7
 
-    R4_S_ADD_CO_U32      6, 6, R_IMM(4)
+    R4_S_ADD_CO_U32      6, 6, R_IMM(16)
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
     R4_S_ADD_CO_U32      8, 8, 16
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
-    R4_S_ADD_CO_U32      14, 14, R_IMM(1)
+    R4_S_ADD_CO_U32      14, 14, R_IMM(4)
     R4_S_CMP_LT_U32      14, 15
     R4_S_CBRANCH_SCC1    .d_lp
 
