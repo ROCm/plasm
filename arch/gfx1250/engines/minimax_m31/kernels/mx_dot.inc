@@ -36,6 +36,43 @@
     dd 0xD5EE0800 | ((%1)+2), 0x02010100 | (%2)
 %endmacro
 
+%macro MX_FP4_LUT 0
+    R4_S_MOV_B32_LIT     24, 0x00FF00FF
+    R4_S_MOV_B32_LIT     25, 0x07070707
+    R4_S_MOV_B32_LIT     26, 0x08080808
+    R4_V_MOV_B32_LIT     14, 0x3C383000
+    R4_V_MOV_B32_LIT     15, 0x4C484440
+%endmacro
+
+; Four FP32 inputs, scale, packed weight, accumulator (VGPR indices).
+%macro MX_ACCUM 4
+%if MX_BITS == 4
+    ; Expand 4 nibbles to byte selectors. Permute the eight positive
+    ; E2M1 magnitudes as E4M3 bytes, then insert all four signs at once.
+    R4_V_LSHLREV_B32_E32 5, R_IMM(8), %3
+    R4_V_OR_B32_E32      5, R_VSRC(5), %3
+    R4_V_AND_B32_E32     5, 24, 5
+    R4_V_LSHLREV_B32_E32 6, R_IMM(4), 5
+    R4_V_OR_B32_E32      5, R_VSRC(6), 5
+    R4_V_AND_B32_E32     6, 25, 5
+    R4_V_PERM_B32        6, R_VSRC(15), R_VSRC(14), R_VSRC(6)
+    R4_V_AND_B32_E32     5, 26, 5
+    R4_V_LSHLREV_B32_E32 5, R_IMM(4), 5
+    R4_V_OR_B32_E32      5, R_VSRC(6), 5
+    FP8_UNPACK 8, 5
+%else
+    FP8_UNPACK 8, %3
+%endif
+    R4_V_LSHLREV_B32_E32 6, R_IMM(23), %2
+    R4_V_MOV_B32_E32     7, R_IMM(0)
+    %assign elem 0
+    %rep 4
+        R4_V_FMAC_F32_E32 7, R_VSRC(8+elem), %1+elem
+        %assign elem elem+1
+    %endrep
+    R4_V_FMAC_F32_E32 %4, R_VSRC(7), 6
+%endmacro
+
 %macro MX_BLOCK 1
     %assign tile 0
     %rep %1
@@ -54,31 +91,7 @@
     %rep %1
         %assign base 16 + 6*tile
         R4_S_WAIT_LOADCNT (3*(%1-tile-1))
-%if MX_BITS == 4
-        ; Expand 4 nibbles to byte selectors. Permute the eight positive
-        ; E2M1 magnitudes as E4M3 bytes, then insert all four signs at once.
-        R4_V_LSHLREV_B32_E32 5, R_IMM(8), base+5
-        R4_V_OR_B32_E32      5, R_VSRC(5), base+5
-        R4_V_AND_B32_E32     5, 24, 5
-        R4_V_LSHLREV_B32_E32 6, R_IMM(4), 5
-        R4_V_OR_B32_E32      5, R_VSRC(6), 5
-        R4_V_AND_B32_E32     6, 25, 5
-        R4_V_PERM_B32        6, R_VSRC(15), R_VSRC(14), R_VSRC(6)
-        R4_V_AND_B32_E32     5, 26, 5
-        R4_V_LSHLREV_B32_E32 5, R_IMM(4), 5
-        R4_V_OR_B32_E32      5, R_VSRC(6), 5
-        FP8_UNPACK 8, 5
-%else
-        FP8_UNPACK 8, base+5
-%endif
-        R4_V_LSHLREV_B32_E32 6, R_IMM(23), base+4
-        R4_V_MOV_B32_E32     7, R_IMM(0)
-        %assign elem 0
-        %rep 4
-            R4_V_FMAC_F32_E32 7, R_VSRC(8+elem), base+elem
-            %assign elem elem+1
-        %endrep
-        R4_V_FMAC_F32_E32 1, R_VSRC(7), 6
+        MX_ACCUM base, base+4, base+5, 1
         %assign tile tile+1
     %endrep
 %endmacro
@@ -90,11 +103,7 @@
     R4_S_MOV_B32_LIT     22, 512*MX_TILES
     R4_V_MOV_B32_E32     1, R_IMM(0)
 %if MX_BITS == 4
-    R4_S_MOV_B32_LIT     24, 0x00FF00FF
-    R4_S_MOV_B32_LIT     25, 0x07070707
-    R4_S_MOV_B32_LIT     26, 0x08080808
-    R4_V_MOV_B32_LIT     14, 0x3C383000
-    R4_V_MOV_B32_LIT     15, 0x4C484440
+    MX_FP4_LUT
     R4_V_LSHLREV_B32_E32 2, R_IMM(1), 0
 %else
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 0

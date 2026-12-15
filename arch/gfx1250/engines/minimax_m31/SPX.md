@@ -11,7 +11,52 @@ Pass the same flag to subsequent make invocations, including `verify`. The build
 
 A single KFD process owns all four queues. The SPX greedy engine assigns 16 query heads, one KV head and 32 whole routed experts to each rank.
 
-## Measured short-context greedy decode
+## Full-step replay
+
+Both builds record the 60-layer dispatch sequence once per rank. A single
+process patches the token and positions, copies the recorded AQL packets
+into each queue and waits once per model step. Kernel arguments stay in
+rank-local VRAM. Intermediate prompt positions skip the final norm, vocabulary
+projection and argmax.
+
+SPX keeps grouped QKV and updates the attention grid whenever the active
+number of 32-position ranges changes, including when a prefix hit moves the
+position backwards. One range writes its output directly and the recorded
+merge returns immediately. DPX keeps its fixed one-wave-per-head grid.
+
+The fused MXFP8 MLP overlaps the router projection with the gate and up
+projections. The router leaves four expert IDs and weights in VRAM. The fused
+MXFP4 kernels consume them directly, including expert IDs 16–31 on EP4.
+Both routed projections unpack weights in registers. Two Lamport reductions
+per layer exchange FP32 partials through peer-mapped VRAM and add the
+residual. The three inbox slots rotate over 120 calls per step.
+
+## Short-context comparison with main
+
+The 27-token question below generated nine IDs, including EOS. These are
+medians over ten repetitions of eight timed decode steps after a separate
+residual trace. Both binaries ran with phase timers disabled.
+
+| Four gfx1250 SPX GPUs | Main at `18515c9` | Full-step replay |
+|---|---:|---:|
+| Decode time per step | 11.397 ms | 8.060 ms |
+| Decode tokens/s | 87.7 | 124.1 |
+| Maximum relative L2 error vs CPU | 3.93e-6 | 2.49e-6 |
+
+All 11 generations in each build matched the unsharded CPU reference. The
+first pass checked rank 0 at 35 positions across 60 layers, crossing the
+first split-KV boundary. The reference routes exercised all 32 local
+expert indices and zero through four active slots per rank.
+
+The first replay port took 17.00 ms/step. Pipelining
+the routed projections and polling four peer messages together brought that
+to 15.54 ms. Moving the kernel arguments from shared host memory to local
+VRAM brought it to 8.07 ms in that experiment.
+
+The checkpoint uses MXFP4 expert weights. The engine still computes with
+FP32 activations. See [C1.md](C1.md) for the separate serving measurements.
+
+## Earlier short-context measurements
 
 The 27-token question about the capital of France produced nine identical IDs across 11 runs. The first comes from prefill. The original port divided elapsed decode time by all generated IDs. The corrected baseline for the eight timed steps is approximately 26.55 ms/step on one run. The optimized port measured **11.480 ms/step** median across ten runs after a trace pass (11.385–11.559 ms, 87.1 tokens/s). This is a 2.31× improvement over the initial local port on that prompt. Short runs vary with machine state.
 
@@ -50,7 +95,7 @@ Run each GPU binary exclusively with the wrapper. It checks the host topology, a
 ```bash
 PROMPT=200034,200019,28463,10,200020,10,200019,53556,10,200020,10,200019,3995,10,3376,355,275,5505,300,5969,63,200020,10,200019,1361,10,200060
 python3 spx_run.py build/minimax_m31_kfd --model-dir "$MODEL" \
-    --prompt-ids "$PROMPT" --max-tokens 24 --timings --repeat 11 --dump-hidden \
+    --prompt-ids "$PROMPT" --max-tokens 24 --repeat 11 --dump-hidden \
     3>build/final.f32 | tee build/final.log
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=16 python3 reference.py "$MODEL" "$PROMPT" \
     --compare build/final.f32 --log build/final.log --routes build/routes.npy
@@ -69,4 +114,18 @@ python3 spx_budget.py build/routes.npy build/final_bw.log build/tiled{,2,3}.log
 
 Append `--traces /path/to/traces.jsonl` to the last command to include the input length distribution.
 
-Both SPX and DPX passed static verification of all 17 binaries and dry-ran the loader. Only the four-device SPX build was executed on GPUs.
+For phase diagnostics, add `--timings` to the CLI. This divides the recorded
+stream into smaller ranges and synchronizes between phases. Leave it off
+when measuring full-step replay. The first `--dump-hidden` pass also uses
+the diagnostic path.
+
+Both builds passed 26 ISA checks, static ELF checks, loader dry runs and
+12 ROCjitsu tests each. Only the SPX build ran on physical GPUs. To repeat
+the emulator tests, first build the desired partition and then run from the
+repository root with Mirage, NumPy and pytest installed.
+
+```bash
+MM_ARCH=gfx1250 OPENBLAS_NUM_THREADS=1 mirage run --in-process --profile mi450x \
+    --exec-mode functional --cpu-thread-budget 4 --wait-checking all -- \
+    python -m pytest -q arch/gfx950/engines/minimax_m31/test_minimax_m31_rocjitsu.py
+```

@@ -180,7 +180,7 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32_LIT     24, 0x40E00000             ; +7.0f
     R4_S_MOV_B32_LIT     25, 0xC0E00000             ; -7.0f
-    R4_S_MOV_B32_LIT     26, 0xC01D266A             ; -1.702 * log2(e)
+    R4_S_MOV_B32_LIT     26, 0xC01D265F             ; -1.702 * log2(e)
 
     R4_V_MIN_NUM_F32_E32 1,  24, 1
     R4_V_MIN_NUM_F32_E32 24, 24, 24
