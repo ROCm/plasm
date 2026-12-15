@@ -29,6 +29,22 @@ bits 64
     dd (0x02000000 | (((128 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
+%ifdef MS_SPX_TP4
+%macro P1_COUNT_TOK 1 ; sbase (32, 40, 48, or 56) — counts experts 0..31 in v1, 32..63 in v11
+    %assign _k 0
+    %rep 8
+    R4_V_CMP_EQ_U32_E32  ((%1) + _k), 12
+    R4_V_ADD_NC_U32_E32  2, R_IMM(1), 1
+    R4_V_CNDMASK_B32_E32 1, R_VSRC(1), 2
+    R4_V_CMP_EQ_U32_E32  ((%1) + _k), 10
+    R4_V_ADD_NC_U32_E32  2, R_IMM(1), 11
+    R4_V_CNDMASK_B32_E32 11, R_VSRC(11), 2
+    %assign _k _k + 1
+    %endrep
+%endmacro
+
+GFX1250_KERNEL_DESC 256, 64, 2048, 24, 0, 0x80
+%else
 %macro P1_COUNT_TOK 1 ; sbase (32, 40, 48, or 56)
     %assign _k 0
     %rep 8
@@ -40,6 +56,7 @@ bits 64
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 64, 1024, 24, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = e_my = tgid (0..31)
@@ -55,6 +72,9 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 13, R_IMM(5), 0
     R4_V_READFIRSTLANE_B32 16, 13                   ; s16 = wave_id (0..7)
     R4_V_AND_B32_E32     12, R_IMM(31), 0           ; v12 = lane (0..31)
+%ifdef MS_SPX_TP4
+    R4_V_ADD_NC_U32_E32  10, R_IMM(32), 12          ; v10 = lane + 32 (32..63)
+%endif
 
     ; Contiguous eighth: chunk = (M + 7) >> 3, m_start = w * chunk, m_end = min(M, m_start + chunk)
     R4_S_ADD_CO_U32      17, 14, R_IMM(7)
@@ -79,6 +99,9 @@ times (256 - 64) db 0
     R4_S_MOV_B32         4, 20
     R4_S_MOV_B32         5, 21
     R4_V_MOV_B32_E32     1, R_IMM(0)                ; v1 = local_cnt[lane]
+%ifdef MS_SPX_TP4
+    R4_V_MOV_B32_E32     11, R_IMM(0)               ; v11 = local_cnt[lane + 32]
+%endif
     R4_S_MOV_B32         24, 18                     ; s24 = m = m_start
     R4_S_MOV_B32_LIT     30, 128
 .p1_lp4:
@@ -111,6 +134,127 @@ times (256 - 64) db 0
     R4_S_BRANCH          .p1_lp1
 .p1_done:
 
+%ifdef MS_SPX_TP4
+    ; Write local_cnt[0..63] -> LDS[wave_id * 256 + e * 4]
+    R4_S_LSHL_B32        22, 16, R_IMM(8)
+    R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12           ; v14 = lane * 4
+    R4_V_ADD_NC_U32_E32  15, 22, 14
+    R4_DS_STORE_B32      15, 1,  0
+    R4_DS_STORE_B32      15, 11, 128
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; All 8 waves read c0..c7 -> total cnt_lo (v1), wave_off_lo (v16), cnt_hi (v11), wave_off_hi (v18)
+    R4_V_MOV_B32_E32     1,  R_IMM(0)
+    R4_V_MOV_B32_E32     16, R_IMM(0)
+    R4_V_MOV_B32_E32     11, R_IMM(0)
+    R4_V_MOV_B32_E32     18, R_IMM(0)
+    %assign _w 0
+    %rep 8
+    R4_DS_LOAD_B32       17, 14, (_w * 256)
+    R4_DS_LOAD_B32       19, 14, (_w * 256 + 128)
+    R4_S_WAIT_DSCNT      0
+    R4_S_CMP_LT_U32      R_IMM(_w), 16
+    R4_S_CBRANCH_SCC0    .no_wo_%[_w]
+    R4_V_ADD_NC_U32_E32  16, R_VSRC(16), 17
+    R4_V_ADD_NC_U32_E32  18, R_VSRC(18), 19
+.no_wo_%[_w]:
+    R4_V_ADD_NC_U32_E32  1,  R_VSRC(1),  17
+    R4_V_ADD_NC_U32_E32  11, R_VSRC(11), 19
+    %assign _w _w + 1
+    %endrep
+
+    ; n_tiles_lo = (v1 + 31) >> 5 -> v6, Wave32 inclusive prefix sum -> v2
+    R4_V_ADD_NC_U32_E32  6, R_IMM(31), 1
+    R4_V_LSHRREV_B32_E32 6, R_IMM(5), 6
+    R4_V_MOV_B32_E32     2, R_VSRC(6)
+
+    %assign _step 1
+    %rep 5
+    R4_S_MOV_B32_LIT     29, (0x100000000 - _step)
+    R4_V_ADD_NC_U32_E32  3, 29, 12
+    R4_V_CMP_LE_U32_E32  R_IMM(_step), 12
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_CNDMASK_B32_E32 3, R_VSRC(4), 3
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2), 3
+    R4_DS_BPERMUTE_B32   4, 3, 2
+    R4_S_WAIT_DSCNT      0
+    R4_V_ADD_NC_U32_E32  5, R_VSRC(2), 4
+    R4_V_CMP_LE_U32_E32  R_IMM(_step), 12
+    R4_V_CNDMASK_B32_E32 2, R_VSRC(2), 5
+    %assign _step (_step * 2)
+    %endrep
+
+    R4_V_SUB_NC_U32_E32  3, R_VSRC(2), 6            ; v3 = tile_off_lo[0..31]
+    G1250_V_READLANE_B32_IMM 26, 2, 31              ; s26 = lo_total_tiles
+
+    ; n_tiles_hi = (v11 + 31) >> 5 -> v7, Wave32 inclusive prefix sum -> v8
+    R4_V_ADD_NC_U32_E32  7, R_IMM(31), 11
+    R4_V_LSHRREV_B32_E32 7, R_IMM(5), 7
+    R4_V_MOV_B32_E32     8, R_VSRC(7)
+
+    %assign _step 1
+    %rep 5
+    R4_S_MOV_B32_LIT     29, (0x100000000 - _step)
+    R4_V_ADD_NC_U32_E32  9, 29, 12
+    R4_V_CMP_LE_U32_E32  R_IMM(_step), 12
+    R4_V_MOV_B32_E32     4, R_IMM(0)
+    R4_V_CNDMASK_B32_E32 9, R_VSRC(4), 9
+    R4_V_LSHLREV_B32_E32 9, R_IMM(2), 9
+    R4_DS_BPERMUTE_B32   4, 9, 8
+    R4_S_WAIT_DSCNT      0
+    R4_V_ADD_NC_U32_E32  5, R_VSRC(8), 4
+    R4_V_CMP_LE_U32_E32  R_IMM(_step), 12
+    R4_V_CNDMASK_B32_E32 8, R_VSRC(8), 5
+    %assign _step (_step * 2)
+    %endrep
+
+    R4_V_SUB_NC_U32_E32  9, R_VSRC(8), 7
+    R4_V_ADD_NC_U32_E32  9, 26, 9                   ; v9 = tile_off_hi[32..63] = lo_total + prefix_hi
+    G1250_V_READLANE_B32_IMM 25, 8, 31
+    R4_S_ADD_CO_U32      25, 25, 26                 ; s25 = total_tiles (all 64 experts!)
+
+    R4_S_BARRIER
+
+    ; Extract scalar params for THIS WG's expert e_my (s2 = 0..63):
+    R4_S_CMP_LT_U32      2, R_IMM(32)
+    R4_S_CBRANCH_SCC0    .extract_hi
+
+    R4_V_CMP_EQ_U32_E32  2, 12
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_S_LSHL_B32        22, 16, R_IMM(2)
+    R4_S_ADD_CO_U32      22, 22, R_IMM(32)
+    R4_V_MOV_B32_E32     15, 22
+    R4_DS_STORE_B32      15, 16, 0
+    R4_S_CMP_EQ_U32      16, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .skip_w0_lds_lo
+    R4_V_MOV_B32_E32     15, R_IMM(0)
+    R4_DS_STORE_B32      15, 1, 0
+    R4_DS_STORE_B32      15, 6, 4
+    R4_DS_STORE_B32      15, 3, 8
+.skip_w0_lds_lo:
+    R4_S_MOV_B32         S_EXEC_LO, 28
+    R4_S_BRANCH          .extract_done
+
+.extract_hi:
+    R4_V_CMP_EQ_U32_E32  2, 10
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_S_LSHL_B32        22, 16, R_IMM(2)
+    R4_S_ADD_CO_U32      22, 22, R_IMM(32)
+    R4_V_MOV_B32_E32     15, 22
+    R4_DS_STORE_B32      15, 18, 0
+    R4_S_CMP_EQ_U32      16, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .skip_w0_lds_hi
+    R4_V_MOV_B32_E32     15, R_IMM(0)
+    R4_DS_STORE_B32      15, 11, 0
+    R4_DS_STORE_B32      15, 7,  4
+    R4_DS_STORE_B32      15, 9,  8
+.skip_w0_lds_hi:
+    R4_S_MOV_B32         S_EXEC_LO, 28
+.extract_done:
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+%else
     ; Write local_cnt[e] -> LDS[wave_id * 128 + e * 4]
     R4_S_LSHL_B32        22, 16, R_IMM(7)
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12           ; v14 = lane * 4
@@ -180,6 +324,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 28
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
+%endif
 
     ; All waves broadcast s66=cnt_my, s67=n_tiles_my, s68=tile_off_my, s69=wave_off_my
     R4_V_MOV_B32_E32     15, R_IMM(0)
@@ -286,8 +431,14 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      14, R_IMM(0)
     R4_S_CBRANCH_SCC1    .skip_w1_nl
 
+%ifdef MS_SPX_TP4
+    R4_S_ADD_CO_U32      26, 14, R_IMM(63)
+    R4_S_LSHR_B32        26, 26, R_IMM(6)           ; s26 = tok_per_wg = (M + 63) >> 6
+    R4_S_MOV_B32_LIT     22, 64                     ; s22 = 64 (EP4 local expert count)
+%else
     R4_S_ADD_CO_U32      26, 14, R_IMM(31)
     R4_S_LSHR_B32        26, 26, R_IMM(5)           ; s26 = tok_per_wg
+%endif
     R4_S_MUL_I32         24, 2, 26                  ; s24 = nl_start
     R4_S_ADD_CO_U32      27, 24, 26                 ; s27 = nl_end
     R4_S_CMP_LT_U32      27, 14
@@ -313,7 +464,11 @@ times (256 - 64) db 0
     R4_S_CBRANCH_EXECZ   .nl_next
     %assign _k 0
     %rep 8
+%ifdef MS_SPX_TP4
+    R4_V_CMP_LE_U32_E32  22, (16 + _k)              ; unsigned id[k] >= 64 (non-local or <0)
+%else
     R4_V_CMP_LE_U32_E32  R_IMM(32), (16 + _k)       ; unsigned id[k] >= 32 (non-local or <0)
+%endif
     R4_S_AND_SAVEEXEC_B32 31, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .nl_sk_%[_k]
     R4_GLOBAL_STORE_B32  4, 15, 10, (_k * 4)        ; tok_tile_slot[m*8 + k] = -1

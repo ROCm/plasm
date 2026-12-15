@@ -971,12 +971,23 @@ sched_build_batch:
 
     ; ========================================================================
     ; PASS 3: Schedule chunked PREFILLING requests with remaining token_budget
+    ; Under MS_SPX_TP4: use full token_budget (4096) for pure prefill,
+    ; and cap total batch to 2048 when decoding requests are active.
     ; ========================================================================
 .pass3_prefill:
     xor     ebx, ebx                        ; slot r = 0
 .pref_loop:
+    mov     ecx, [r12 + Scheduler.token_budget]
+%ifdef MS_SPX_TP4
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    je      .p3_bud_ok
+    cmp     ecx, 1024
+    jbe     .p3_bud_ok
+    mov     ecx, 1024
+.p3_bud_ok:
+%endif
     mov     eax, [rsp + 0x00]               ; M_total
-    cmp     eax, [r12 + Scheduler.token_budget]
+    cmp     eax, ecx
     jae     .finalize
     cmp     ebx, [r12 + Scheduler.max_reqs]
     jae     .finalize
@@ -992,8 +1003,7 @@ sched_build_batch:
     sub     r14d, [rbp + SchedReq.prefill_done]
     jbe     .pref_next
 
-    ; chunk = min(rem, token_budget - M_total)
-    mov     ecx, [r12 + Scheduler.token_budget]
+    ; chunk = min(rem, eff_budget - M_total)
     sub     ecx, [rsp + 0x00]
     cmp     r14d, ecx
     jbe     .pref_chk_pages

@@ -17,7 +17,11 @@
 bits 64
 %include "gfx1250_strict.inc"
 
+%ifdef MS_SPX_TP4
+%define PERSIST_WGS 1024
+%else
 %define PERSIST_WGS 384
+%endif
 
 %macro G1250_GLOBAL_STORE_B128 4
     dd (0xEE074000 | ((%3) & 0x7F))

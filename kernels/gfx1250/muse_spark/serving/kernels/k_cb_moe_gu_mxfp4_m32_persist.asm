@@ -14,7 +14,11 @@ bits 64
 %define TDM_SCALE_FLAGS     TDM_FLAG_DEFAULT
 %define WAVES_PER_WG        2
 %define STAGES              2
+%ifdef MS_SPX_TP4
+%define PERSIST_WGS         1536
+%else
 %define PERSIST_WGS         576
+%endif
 
 %define N_TILE              64
 %define N_TILE_SHIFT        6
@@ -800,4 +804,7 @@ times (256 - 64) db 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32_LIT     4, PERSIST_WGS
     R4_S_ADD_CO_U32      2, 2, 4
-    R4_S_BRANCH          .persist_reload
+    R4_S_LSHR_B32        4, 2, R_IMM(6)
+    R4_S_CMP_LT_U32      4, S_N_ACT
+    R4_S_CBRANCH_SCC1    .persist_reload
+    R4_S_ENDPGM

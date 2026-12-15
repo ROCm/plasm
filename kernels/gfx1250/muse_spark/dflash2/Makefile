@@ -1,6 +1,11 @@
 BUILD := build
 ARCH ?= gfx1250
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
+SPX_TP4 ?= 0
+EXTRA_NASM :=
+ifeq ($(SPX_TP4),1)
+EXTRA_NASM += -DMS_SPX_TP4
+endif
 
 KERNELS := \
 	k_df_gqa_128 \
@@ -27,7 +32,7 @@ KERNELS := \
 	k_df_gqa_128_wmma_merge
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-NASM_ELF_FLAGS := -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I../.. -I. -f elf64
+NASM_ELF_FLAGS := -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I../.. -I. $(EXTRA_NASM) -f elf64
 
 .PHONY: all verify clean kernel-bins
 

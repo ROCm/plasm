@@ -54,6 +54,22 @@ default rel
 
 ; --- Server Capacity Constants ---
 %define SV_MAX_CONNS            64
+%ifdef MS_SPX_TP4
+%define SV_RX_BUF_SZ            8388608         ; 8 MiB per HTTP connection (covers 1M prompt_token_ids)
+%define SV_MAX_PROMPT_TOKS      1048576         ; up to 1,048,576 prompt tokens (1M AgentX contexts!)
+%define SV_MAX_GEN_TOKS         16384           ; up to 16,384 generated tokens
+%define SV_MAX_TOTAL_TOKS       (SV_MAX_PROMPT_TOKS + SV_MAX_GEN_TOKS)
+%define SV_KV_POOL_PAGES        2048            ; unused c=1 legacy pool
+%define SV_RADIX_MAX_NODES      4096
+%define SV_RADIX_HASH_CAP       8192
+%define SV_CB_KV_POOL_PAGES     CB_KV_POOL_PAGES ; 262,144 pages = 4,194,304 tokens!
+%define SV_CB_RADIX_MAX_NODES   524288          ; 524K nodes (8.39M token capacity)
+%define SV_CB_RADIX_HASH_CAP    1048576         ; 1M open-addressed hash slots
+%define SV_CB_ADMIT_HEADROOM    512             ; reserve 512 pages for shared Radix & rounding headroom
+%define SV_SCHED_MAX_REQS       64
+%define SV_SCHED_MAX_PAGES_REQ  CB_MAX_PAGES_REQ ; 66,560 * 16 = 1,064,960 tokens/req
+%define SV_TX_BUF_SZ            524288          ; 512 KiB response/SSE formatting buffer
+%else
 %define SV_RX_BUF_SZ            131072          ; 128 KiB per HTTP connection (covers 8k prompt_token_ids)
 %define SV_MAX_PROMPT_TOKS      10240           ; up to 10240 prompt tokens (8k+)
 %define SV_MAX_GEN_TOKS         1024            ; up to 1024 generated tokens
@@ -68,6 +84,7 @@ default rel
 %define SV_SCHED_MAX_REQS       64
 %define SV_SCHED_MAX_PAGES_REQ  640             ; 640 * 16 = 10240 tokens/req
 %define SV_TX_BUF_SZ            65536           ; 64 KiB response/SSE formatting buffer
+%endif
 
 ; Connection states
 %define CONN_FREE               0
@@ -270,15 +287,33 @@ sv_full_arena:      resb (SV_KV_POOL_PAGES * 6 + 64)
 sv_swa_arena:       resb (SV_KV_POOL_PAGES * 6 + 64)
 sv_radix_arena:     resb (SV_RADIX_MAX_NODES * 132 + SV_RADIX_HASH_CAP * 16 + 64)
 sv_sched_reqs:      resb (SV_SCHED_MAX_REQS * SchedReq_size)
+%ifdef MS_SPX_TP4
+sv_bt_full:         resd (SV_SCHED_MAX_REQS * 64)
+sv_bt_swa:          resd (SV_SCHED_MAX_REQS * 64)
+%else
 sv_bt_full:         resd (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ)
 sv_bt_swa:          resd (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ)
+%endif
 sv_tok_meta:        resq SCHED_MAX_BATCH_TOKS
 sv_attn_tiles:      resb (SCHED_MAX_ATTN_TILES * AttnTileDesc_size)
 
 alignb 64
 sv_conns:           resb (SV_MAX_CONNS * ConnMeta_size)
+%ifdef MS_SPX_TP4
+sv_arenas_inited:   resd 1
+sv_rx_bufs_ptr:     resq 1          ; mmap 64 * 8 MiB (demand-paged)
+sv_tok_bufs_ptr:    resq 1          ; mmap 64 * 1064960 * 4B (demand-paged)
+sv_cb_full_arena_p: resq 1          ; mmap SV_CB_KV_POOL_PAGES * 6 + 64
+sv_cb_swa_arena_p:  resq 1          ; mmap SV_CB_KV_POOL_PAGES * 6 + 64
+sv_cb_radix_arena_p:resq 1          ; mmap RadixTree arena (82 MiB)
+sv_cb_bt_full_p:    resq 1          ; kfd_mgpu_alloc_shared (16.25 MiB zero-copy GTT!)
+sv_cb_bt_swa_p:     resq 1          ; kfd_mgpu_alloc_shared (16.25 MiB zero-copy GTT!)
+sv_cb_tmp_full_p:   resq 1          ; mmap SV_SCHED_MAX_PAGES_REQ * 4
+sv_cb_tmp_swa_p:    resq 1          ; mmap SV_SCHED_MAX_PAGES_REQ * 4
+%else
 sv_rx_bufs:         resb (SV_MAX_CONNS * SV_RX_BUF_SZ)
 sv_tok_bufs:        resd (SV_MAX_CONNS * SV_MAX_TOTAL_TOKS)
+%endif
 
 ; --- Dedicated Continuous-Batching (c=2..64) Scheduler, RadixTree, KV Pools & Scratch ---
 struc CbReqState
@@ -308,12 +343,16 @@ sv_cb_sched_cfg:    resb SchedConfig_size
 sv_cb_batch:        resb SchedBatch_size
 
 alignb 64
+%ifndef MS_SPX_TP4
 sv_cb_full_arena:   resb (SV_CB_KV_POOL_PAGES * 6 + 64)
 sv_cb_swa_arena:    resb (SV_CB_KV_POOL_PAGES * 6 + 64)
 sv_cb_radix_arena:  resb (SV_CB_RADIX_MAX_NODES * 132 + SV_CB_RADIX_HASH_CAP * 16 + 64)
+%endif
 sv_cb_sched_reqs:   resb (SV_SCHED_MAX_REQS * SchedReq_size)
+%ifndef MS_SPX_TP4
 sv_cb_bt_full:      resd (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ)
 sv_cb_bt_swa:       resd (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ)
+%endif
 sv_cb_tok_meta:     resq SCHED_MAX_BATCH_TOKS
 sv_cb_attn_tiles:   resb (SCHED_MAX_ATTN_TILES * AttnTileDesc_size)
 
@@ -323,11 +362,17 @@ sv_cb_fwd_args:     resb CbFwdArgs_size
 sv_cb_df_args:      resb CbDfArgs_size
 sv_cb_tok_ids:      resd CB_MAX_M
 sv_cb_preds:        resd CB_MAX_M
+sv_cb_lm_rows:      resd CB_MAX_M
 sv_cb_df_ctx_idx:   resd CB_MAX_M
 sv_cb_df_ctx_meta:  resq CB_MAX_M
 sv_cb_df_cur_toks:  resd CB_MAX_REQS
+%ifdef MS_SPX_TP4
+sv_cb_df_slots:     resq CB_MAX_REQS
+sv_cb_df_base_pos:  resq CB_MAX_REQS
+%else
 sv_cb_df_slots:     resd CB_MAX_REQS
 sv_cb_df_base_pos:  resd CB_MAX_REQS
+%endif
 sv_cb_df_drafts:    resd (CB_MAX_REQS * 8)
 
 ; DFlash2 per-slot ring prefix tracker (zero-copy shared donor prefix on warm Radix hits!)
@@ -338,12 +383,18 @@ sv_df_ring_valid_hi:    resd SV_SCHED_MAX_REQS  ; highest valid prefix seq_pos+1
 sv_df_ring_n_pages:     resd SV_SCHED_MAX_REQS  ; number of valid tracked 16-tok full pages (<= 128)
 sv_df_ring_evict_gen:   resq SV_SCHED_MAX_REQS  ; sv_cb_radix.stat_evictions at last record
 sv_df_ring_pages:       resd (SV_SCHED_MAX_REQS * SV_DF_MAX_TRACK_PAGES) ; 32 KiB
+%ifndef MS_SPX_TP4
 sv_cb_tmp_full:         resd SV_SCHED_MAX_PAGES_REQ ; scratch for c=1->CB radix_match_prefix probe
 sv_cb_tmp_swa:          resd SV_SCHED_MAX_PAGES_REQ ; scratch for c=1->CB radix_match_prefix probe
+%endif
 
 alignb 64
 ; Live GPU KV cache mirror (exact tokens currently in 8-GPU target KV cache)
+%ifdef MS_SPX_TP4
+sv_live_kv_toks:    resd 64
+%else
 sv_live_kv_toks:    resd SV_MAX_TOTAL_TOKS
+%endif
 sv_live_kv_len:     resd 1
 
 alignb 64
@@ -1187,7 +1238,12 @@ sv_parse_request_json:
     lea     rbx, [sv_conns + rax]   ; rbx = ConnMeta*
 
     imul    rax, r12, SV_RX_BUF_SZ
+%ifdef MS_SPX_TP4
+    mov     r13, [sv_rx_bufs_ptr]
+    add     r13, rax
+%else
     lea     r13, [sv_rx_bufs + rax]
+%endif
     mov     ecx, [rbx + ConnMeta.body_off]
     add     r13, rcx                ; r13 = body_ptr
     mov     r14d, [rbx + ConnMeta.rx_len]
@@ -1291,7 +1347,12 @@ sv_parse_request_json:
 .parse_tokens:
     ; Destination tok_buf for this connection
     imul    rax, r12, (SV_MAX_TOTAL_TOKS * 4)
+%ifdef MS_SPX_TP4
+    mov     rbp, [sv_tok_bufs_ptr]
+    add     rbp, rax
+%else
     lea     rbp, [sv_tok_bufs + rax] ; rbp = u32* tok_buf
+%endif
 
     ; 4a. Check "prompt_token_ids": [ ... ]
     mov     rdi, r13
@@ -1483,7 +1544,12 @@ sv_poll_epoll:
     jne     .ev_next
 
     imul    rax, r15, SV_RX_BUF_SZ
+%ifdef MS_SPX_TP4
+    mov     rbp, [sv_rx_bufs_ptr]
+    add     rbp, rax
+%else
     lea     rbp, [sv_rx_bufs + rax]
+%endif
 
 .rd_lp:
     mov     ecx, [rbx + ConnMeta.rx_len]
@@ -1754,7 +1820,12 @@ sv_execute_request:
     lea     rbx, [sv_conns + rax]   ; rbx = ConnMeta*
 
     imul    rax, r15, (SV_MAX_TOTAL_TOKS * 4)
+%ifdef MS_SPX_TP4
+    mov     rbp, [sv_tok_bufs_ptr]
+    add     rbp, rax
+%else
     lea     rbp, [sv_tok_bufs + rax] ; rbp = u32* tok_buf
+%endif
 
     ; 0. Submit to c=1 scheduler (sv_sched) if not yet submitted
     cmp     dword [rbx + ConnMeta.sched_slot], 0
@@ -2489,7 +2560,12 @@ sv_cb_admit_queued:
     ; Compute unshared KV pages needed: probe sv_cb_radix so shared-prefix warm waves
     ; only reserve their unshared tail + decode pages, while distinct prompts reserve full!
     imul    rax, rbx, (SV_MAX_TOTAL_TOKS * 4)
+%ifdef MS_SPX_TP4
+    mov     r15, [sv_tok_bufs_ptr]
+    add     r15, rax
+%else
     lea     r15, [sv_tok_bufs + rax]
+%endif
     xor     eax, eax                ; hit_pages = 0
     mov     edx, [rbp + ConnMeta.prompt_len]
     cmp     edx, KV_PAGE_SIZE
@@ -2498,8 +2574,13 @@ sv_cb_admit_queued:
     mov     dword [rsp + 0], RADIX_NULL
     lea     rdi, [sv_cb_radix]
     mov     rsi, r15
+%ifdef MS_SPX_TP4
+    mov     rcx, [sv_cb_tmp_full_p]
+    mov     r8,  [sv_cb_tmp_swa_p]
+%else
     lea     rcx, [sv_cb_tmp_full]
     lea     r8,  [sv_cb_tmp_swa]
+%endif
     lea     r9,  [rsp + 0]
     call    radix_match_prefix
 .calc_pages:
@@ -2642,7 +2723,12 @@ sv_cb_finish_slot:
     imul    rax, r14, ConnMeta_size
     lea     rbx, [sv_conns + rax]
     imul    rax, r14, (SV_MAX_TOTAL_TOKS * 4)
+%ifdef MS_SPX_TP4
+    mov     rbp, [sv_tok_bufs_ptr]
+    add     rbp, rax
+%else
     lea     rbp, [sv_tok_bufs + rax]
+%endif
 
     ; Reap slot in sv_cb_sched (releases paged KV back to pool!)
     lea     rdi, [sv_cb_sched]
@@ -2920,7 +3006,12 @@ sv_df_ring_on_write:
 
     ; rbx = &sv_cb_bt_full[slot * SV_SCHED_MAX_PAGES_REQ]
     imul    rax, r12, (SV_SCHED_MAX_PAGES_REQ * 4)
+%ifdef MS_SPX_TP4
+    mov     rbx, [sv_cb_bt_full_p]
+    add     rbx, rax
+%else
     lea     rbx, [sv_cb_bt_full + rax]
+%endif
     ; rbp = &sv_df_ring_pages[slot * SV_DF_MAX_TRACK_PAGES]
     mov     rax, r12
     shl     rax, 9                  ; * 128 * 4 = 512
@@ -3105,8 +3196,10 @@ sv_df_find_donor:
     mov     r13d, esi               ; skip_toks
     test    r13d, r13d
     jz      .fd_cold
+%ifndef MS_SPX_TP4
     cmp     r13d, 65535
     ja      .fd_fallback
+%endif
     test    r13d, 15
     jnz     .fd_fallback
 
@@ -3118,7 +3211,12 @@ sv_df_find_donor:
     lea     r10d, [r13d - 2048]
 .fd_nlo_ok:
     imul    rax, r12, (SV_SCHED_MAX_PAGES_REQ * 4)
+%ifdef MS_SPX_TP4
+    mov     rbx, [sv_cb_bt_full_p]
+    add     rbx, rax                ; bt_req
+%else
     lea     rbx, [sv_cb_bt_full + rax] ; bt_req
+%endif
     mov     r15, [sv_cb_radix + RadixTree.stat_evictions]
 
     mov     r8d, -1                 ; best_d = -1
@@ -3172,6 +3270,16 @@ sv_df_find_donor:
 .fd_done:
     test    r8d, r8d
     js      .fd_fallback
+%ifdef MS_SPX_TP4
+    ; Return rax = (u64(prefix_len) << 32) | (donor_slot << 8) | req_slot
+    mov     eax, r13d
+    shl     rax, 32
+    mov     edx, r8d
+    shl     edx, 8
+    or      edx, r12d
+    or      rax, rdx
+    mov     edx, r9d                ; req_ring_begin = best_lo
+%else
     mov     eax, r13d
     shl     eax, 16
     mov     edx, r8d
@@ -3179,6 +3287,7 @@ sv_df_find_donor:
     or      eax, edx
     or      eax, r12d
     mov     edx, r9d                ; req_ring_begin = best_lo
+%endif
     jmp     .fd_ret
 
 .fd_cold:
@@ -3225,8 +3334,13 @@ sv_cb_mirror_c1_prefix:
     lea     rdi, [sv_cb_radix]
     mov     rsi, r12
     mov     edx, r13d
+%ifdef MS_SPX_TP4
+    mov     rcx, [sv_cb_tmp_full_p]
+    mov     r8,  [sv_cb_tmp_swa_p]
+%else
     lea     rcx, [sv_cb_tmp_full]
     lea     r8,  [sv_cb_tmp_swa]
+%endif
     lea     r9,  [rsp + 0]
     call    radix_match_prefix
     mov     ecx, r13d
@@ -3272,10 +3386,17 @@ sv_cb_mirror_c1_prefix:
     mov     [r8 + CbFwdArgs.tok_meta], rax
     lea     rax, [sv_cb_attn_tiles]
     mov     [r8 + CbFwdArgs.attn_tiles], rax
+%ifdef MS_SPX_TP4
+    mov     rax, [sv_cb_bt_full_p]
+    mov     [r8 + CbFwdArgs.bt_full], rax
+    mov     rax, [sv_cb_bt_swa_p]
+    mov     [r8 + CbFwdArgs.bt_swa], rax
+%else
     lea     rax, [sv_cb_bt_full]
     mov     [r8 + CbFwdArgs.bt_full], rax
     lea     rax, [sv_cb_bt_swa]
     mov     [r8 + CbFwdArgs.bt_swa], rax
+%endif
     mov     qword [r8 + CbFwdArgs.out_preds], 0
     mov     [r8 + CbFwdArgs.M], r15d
     mov     eax, [sv_cb_batch + SchedBatch.n_attn_tiles]
@@ -3288,6 +3409,8 @@ sv_cb_mirror_c1_prefix:
     mov     [r8 + CbFwdArgs.capture_taps], eax
     mov     dword [r8 + CbFwdArgs.lm_start_tok], 0
     mov     qword [r8 + CbFwdArgs.n_decode_reqs], 0
+    mov     qword [r8 + CbFwdArgs.lm_row_idx], 0
+    mov     dword [r8 + CbFwdArgs.n_lm], 0
     mov     rdi, r8
     call    muse_cb_forward_816b
     test    eax, eax
@@ -3527,27 +3650,57 @@ sv_cb_run_engine:
     jmp     .build_ids
 
 .ids_ready:
-    ; 4. Run 62-Layer Batched 816B Target Forward Pass!
-    ; Optimization: if pure single-request prefill chunk, only run LM head on last token (or skip if intermediate)!
-    mov     dword [rsp + 4], 0      ; lm_start_tok = 0
-    lea     rdx, [sv_cb_preds]      ; out_preds
-    cmp     dword [sv_cb_batch + SchedBatch.n_decode_reqs], 0
-    jne     .fwd_go
-    cmp     dword [sv_cb_batch + SchedBatch.n_prefill_reqs], 1
-    jne     .fwd_go
-    mov     r13d, [sv_cb_batch + SchedBatch.req_slots]
+    ; 4. Run 62-Layer Batched 816B Target Forward Pass with Selective LM Head!
+    ; Collect ONLY rows that actually need logits: all decode/verify rows + final prefill token of finishing prompts!
+    xor     ecx, ecx                ; n_lm = 0
+    xor     r12d, r12d              ; i = 0..n_active-1
+.sel_lm_lp:
+    cmp     r12d, [rsp + 0]
+    jge     .sel_lm_done
+    mov     r13d, [sv_cb_batch + SchedBatch.req_slots + r12*4]
+    mov     r14d, [sv_cb_batch + SchedBatch.req_tok_start + r12*4]
+    mov     r15d, [sv_cb_batch + SchedBatch.req_tok_count + r12*4]
     imul    rax, r13, SchedReq_size
     lea     rbp, [sv_cb_sched_reqs + rax]
+    cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .sel_lm_dec
     mov     eax, [rbp + SchedReq.prefill_done]
-    add     eax, [sv_cb_batch + SchedBatch.req_tok_count]
+    add     eax, r15d
     cmp     eax, [rbp + SchedReq.prompt_len]
-    jb      .fwd_skip_lm
-    mov     eax, [sv_cb_batch + SchedBatch.M_total]
-    dec     eax
-    mov     [rsp + 4], eax          ; lm_start_tok = M_total - 1
+    jb      .sel_lm_next
+    ; Final prefill chunk: append only last token (t0 + cnt - 1)
+    lea     eax, [r14d + r15d - 1]
+    mov     [sv_cb_lm_rows + rcx*4], eax
+    inc     ecx
+    jmp     .sel_lm_next
+.sel_lm_dec:
+    ; Decode/verify request: append all cnt rows [t0 .. t0 + cnt - 1]
+    xor     edx, edx
+.sel_lm_dec_lp:
+    cmp     edx, r15d
+    jge     .sel_lm_next
+    lea     eax, [r14d + edx]
+    mov     [sv_cb_lm_rows + rcx*4], eax
+    inc     ecx
+    inc     edx
+    jmp     .sel_lm_dec_lp
+.sel_lm_next:
+    inc     r12d
+    jmp     .sel_lm_lp
+.sel_lm_done:
+    mov     dword [rsp + 4], 0      ; lm_start_tok = 0 (always original-row indexed in sv_cb_preds!)
+    xor     r9d, r9d                ; r9 = lm_row_idx (0 = contiguous)
+    xor     r10d, r10d              ; r10d = n_lm
+    test    ecx, ecx
+    jz      .fwd_skip_lm
+    lea     rdx, [sv_cb_preds]      ; out_preds
+    cmp     ecx, [sv_cb_batch + SchedBatch.M_total]
+    je      .fwd_go                 ; all rows needed (pure decode) -> contiguous fast path!
+    lea     r9, [sv_cb_lm_rows]
+    mov     r10d, ecx
     jmp     .fwd_go
 .fwd_skip_lm:
-    xor     edx, edx                ; intermediate chunk -> skip LM head!
+    xor     edx, edx                ; zero LM rows needed (all intermediate prefill) -> skip LM head!
 
 .fwd_go:
     lea     r8, [sv_cb_fwd_args]
@@ -3557,10 +3710,17 @@ sv_cb_run_engine:
     mov     [r8 + CbFwdArgs.tok_meta], rax
     lea     rax, [sv_cb_attn_tiles]
     mov     [r8 + CbFwdArgs.attn_tiles], rax
+%ifdef MS_SPX_TP4
+    mov     rax, [sv_cb_bt_full_p]
+    mov     [r8 + CbFwdArgs.bt_full], rax
+    mov     rax, [sv_cb_bt_swa_p]
+    mov     [r8 + CbFwdArgs.bt_swa], rax
+%else
     lea     rax, [sv_cb_bt_full]
     mov     [r8 + CbFwdArgs.bt_full], rax
     lea     rax, [sv_cb_bt_swa]
     mov     [r8 + CbFwdArgs.bt_swa], rax
+%endif
     mov     [r8 + CbFwdArgs.out_preds], rdx
     mov     eax, [sv_cb_batch + SchedBatch.M_total]
     mov     [r8 + CbFwdArgs.M], eax
@@ -3576,6 +3736,8 @@ sv_cb_run_engine:
     mov     [r8 + CbFwdArgs.lm_start_tok], eax
     mov     eax, [sv_cb_batch + SchedBatch.n_decode_reqs]
     mov     [r8 + CbFwdArgs.n_decode_reqs], rax
+    mov     [r8 + CbFwdArgs.lm_row_idx], r9
+    mov     [r8 + CbFwdArgs.n_lm], r10d
 
     mov     rdi, r8
     PROF_HOST prof_host_begin, kps_fwd
@@ -3702,14 +3864,22 @@ sv_cb_run_engine:
     je      .proc_next
     mov     edi, r13d
     mov     esi, [rbx + CbReqState.skip_toks]
-    call    sv_df_find_donor        ; eax = packed_slot, edx = req_ring_begin
+    call    sv_df_find_donor        ; rax = packed_slot, edx = req_ring_begin
     mov     ecx, [rsp + 12]
     mov     [sv_cb_df_cur_toks + rcx*4], r15d
+%ifdef MS_SPX_TP4
+    mov     [sv_cb_df_slots + rcx*8], rax
+    shl     rdx, 32
+    mov     eax, [rbp + SchedReq.prompt_len]
+    or      rax, rdx
+    mov     [sv_cb_df_base_pos + rcx*8], rax
+%else
     mov     [sv_cb_df_slots + rcx*4], eax
     shl     edx, 16
     mov     eax, [rbp + SchedReq.prompt_len]
     or      eax, edx
     mov     [sv_cb_df_base_pos + rcx*4], eax
+%endif
     inc     ecx
     mov     [rsp + 12], ecx
     jmp     .proc_next
@@ -3893,8 +4063,17 @@ sv_cb_run_engine:
     je      .proc_next
     mov     edi, r13d
     mov     esi, [rbx + CbReqState.skip_toks]
-    call    sv_df_find_donor        ; eax = packed_slot, edx = req_ring_begin
+    call    sv_df_find_donor        ; rax = packed_slot, edx = req_ring_begin
     mov     ecx, [rsp + 12]
+%ifdef MS_SPX_TP4
+    mov     [sv_cb_df_slots + rcx*8], rax
+    mov     eax, [rbx + CbReqState.cur_tok]
+    mov     [sv_cb_df_cur_toks + rcx*4], eax
+    shl     rdx, 32
+    mov     eax, [rbp + SchedReq.seq_len]
+    or      rax, rdx
+    mov     [sv_cb_df_base_pos + rcx*8], rax
+%else
     mov     [sv_cb_df_slots + rcx*4], eax
     mov     eax, [rbx + CbReqState.cur_tok]
     mov     [sv_cb_df_cur_toks + rcx*4], eax
@@ -3902,6 +4081,7 @@ sv_cb_run_engine:
     mov     eax, [rbp + SchedReq.seq_len]
     or      eax, edx
     mov     [sv_cb_df_base_pos + rcx*4], eax
+%endif
     inc     ecx
     mov     [rsp + 12], ecx
 
@@ -3954,7 +4134,11 @@ sv_cb_run_engine:
 .cp_dr:
     cmp     r12d, [rsp + 12]
     jge     .cb_step
+%ifdef MS_SPX_TP4
+    mov     r13d, [sv_cb_df_slots + r12*8]
+%else
     mov     r13d, [sv_cb_df_slots + r12*4]
+%endif
     and     r13d, 0xFF              ; unpack req_slot (lo8)
     imul    rax, r13, SchedReq_size
     lea     rdi, [sv_cb_sched_reqs + rax + SchedReq.draft_toks]
@@ -3976,10 +4160,62 @@ sv_cb_run_engine:
     pop     rbx
     ret
 
+%ifdef MS_SPX_TP4
+; sv_mmap_anon(rdi = byte_len) -> rax = ptr (zero-libc anonymous demand-paged RAM)
+sv_mmap_anon:
+    mov     rsi, rdi                ; length
+    xor     edi, edi                ; addr = NULL
+    mov     edx, 3                  ; PROT_READ | PROT_WRITE
+    mov     r10d, 0x22              ; MAP_PRIVATE | MAP_ANONYMOUS
+    mov     r8, -1                  ; fd = -1
+    xor     r9d, r9d                ; offset = 0
+    mov     eax, 9                  ; SYS_mmap
+    syscall
+    ret
+
+sv_ensure_arenas:
+    cmp     dword [sv_arenas_inited], 0
+    jne     .ea_ret
+    mov     rdi, (SV_MAX_CONNS * SV_RX_BUF_SZ)
+    call    sv_mmap_anon
+    mov     [sv_rx_bufs_ptr], rax
+    mov     rdi, (SV_MAX_CONNS * SV_MAX_TOTAL_TOKS * 4)
+    call    sv_mmap_anon
+    mov     [sv_tok_bufs_ptr], rax
+    mov     rdi, (SV_CB_KV_POOL_PAGES * 6 + 64)
+    call    sv_mmap_anon
+    mov     [sv_cb_full_arena_p], rax
+    mov     rdi, (SV_CB_KV_POOL_PAGES * 6 + 64)
+    call    sv_mmap_anon
+    mov     [sv_cb_swa_arena_p], rax
+    mov     rdi, (SV_CB_RADIX_MAX_NODES * 132 + SV_CB_RADIX_HASH_CAP * 16 + 64)
+    call    sv_mmap_anon
+    mov     [sv_cb_radix_arena_p], rax
+    mov     rdi, (SV_SCHED_MAX_PAGES_REQ * 4 + 64)
+    call    sv_mmap_anon
+    mov     [sv_cb_tmp_full_p], rax
+    mov     rdi, (SV_SCHED_MAX_PAGES_REQ * 4 + 64)
+    call    sv_mmap_anon
+    mov     [sv_cb_tmp_swa_p], rax
+    ; Zero-copy GPU-coherent GTT block tables (mapped to all 4 GPUs!)
+    mov     rdi, (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ * 4)
+    call    kfd_mgpu_alloc_shared
+    mov     [sv_cb_bt_full_p], rax
+    mov     rdi, (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ * 4)
+    call    kfd_mgpu_alloc_shared
+    mov     [sv_cb_bt_swa_p], rax
+    mov     dword [sv_arenas_inited], 1
+.ea_ret:
+    ret
+%endif
+
 ; ============================================================================
 ; sv_reset_cache - Reinitializes BOTH c=1 & CB KvPools, RadixTrees, Schedulers
 ; ============================================================================
 sv_reset_cache:
+%ifdef MS_SPX_TP4
+    call    sv_ensure_arenas
+%endif
     mov     dword [sv_live_kv_len], 0
     mov     dword [sv_cb_active_cnt], 0
     mov     dword [sv_cb_reserved_pages], 0
@@ -4018,7 +4254,11 @@ sv_reset_cache:
     lea     rax, [sv_radix]
     mov     [sv_sched_cfg + SchedConfig.radix], rax
     mov     dword [sv_sched_cfg + SchedConfig.max_reqs], SV_SCHED_MAX_REQS
+%ifdef MS_SPX_TP4
+    mov     dword [sv_sched_cfg + SchedConfig.max_pages_req], 64
+%else
     mov     dword [sv_sched_cfg + SchedConfig.max_pages_req], SV_SCHED_MAX_PAGES_REQ
+%endif
     mov     dword [sv_sched_cfg + SchedConfig.token_budget], 1024
     mov     dword [sv_sched_cfg + SchedConfig.default_draft_b], 8
 
@@ -4026,31 +4266,50 @@ sv_reset_cache:
     lea     rsi, [sv_sched_cfg]
     call    sched_init
 
-    ; --- c=2..64 Continuous Batching Pools & Scheduler (8192 pages = 131,072 toks!) ---
+    ; --- c=1..64 Continuous Batching Pools & Scheduler ---
     lea     rdi, [sv_cb_full_pool]
     mov     esi, SV_CB_KV_POOL_PAGES
+%ifdef MS_SPX_TP4
+    mov     rdx, [sv_cb_full_arena_p]
+%else
     lea     rdx, [sv_cb_full_arena]
+%endif
     call    kv_pool_init
 
     lea     rdi, [sv_cb_swa_pool]
     mov     esi, SV_CB_KV_POOL_PAGES
+%ifdef MS_SPX_TP4
+    mov     rdx, [sv_cb_swa_arena_p]
+%else
     lea     rdx, [sv_cb_swa_arena]
+%endif
     call    kv_pool_init
 
     lea     rdi, [sv_cb_radix]
     mov     esi, SV_CB_RADIX_MAX_NODES
     mov     edx, SV_CB_RADIX_HASH_CAP
+%ifdef MS_SPX_TP4
+    mov     rcx, [sv_cb_radix_arena_p]
+%else
     lea     rcx, [sv_cb_radix_arena]
+%endif
     lea     r8, [sv_cb_full_pool]
     lea     r9, [sv_cb_swa_pool]
     call    radix_init
 
     lea     rax, [sv_cb_sched_reqs]
     mov     [sv_cb_sched_cfg + SchedConfig.reqs], rax
+%ifdef MS_SPX_TP4
+    mov     rax, [sv_cb_bt_full_p]
+    mov     [sv_cb_sched_cfg + SchedConfig.bt_full], rax
+    mov     rax, [sv_cb_bt_swa_p]
+    mov     [sv_cb_sched_cfg + SchedConfig.bt_swa], rax
+%else
     lea     rax, [sv_cb_bt_full]
     mov     [sv_cb_sched_cfg + SchedConfig.bt_full], rax
     lea     rax, [sv_cb_bt_swa]
     mov     [sv_cb_sched_cfg + SchedConfig.bt_swa], rax
+%endif
     lea     rax, [sv_cb_full_pool]
     mov     [sv_cb_sched_cfg + SchedConfig.full_pool], rax
     lea     rax, [sv_cb_swa_pool]
@@ -4098,6 +4357,20 @@ muse_serve_loop:
     mov     dword [sv_stop_flag], 0
     mov     qword [sv_req_counter], 0
 
+    ; Ignore SIGPIPE (13) so dropped client connections never kill the server!
+    sub     rsp, 32
+    mov     qword [rsp + 0], 1      ; sa_handler = SIG_IGN
+    mov     qword [rsp + 8], 0      ; sa_flags = 0
+    mov     qword [rsp + 16], 0     ; sa_restorer = NULL
+    mov     qword [rsp + 24], 0     ; sa_mask = 0
+    mov     edi, 13                 ; SIGPIPE
+    mov     rsi, rsp
+    xor     edx, edx
+    mov     r10d, 8                 ; sigsetsize = 8
+    mov     eax, 13                 ; SYS_rt_sigaction
+    syscall
+    add     rsp, 32
+
     ; 1. Initialize connection slots
     xor     ecx, ecx
 .init_conns:
@@ -4112,6 +4385,10 @@ muse_serve_loop:
 .init_pools:
     ; 2. Initialize FullKvPool, SwaKvPool, RadixTree, Scheduler
     call    sv_reset_cache
+%ifdef MS_SPX_TP4
+    ; Eagerly initialize CB engine (allocates 131.75 GiB/GPU FP8 KV pool once at startup!)
+    call    muse_cb_init
+%endif
 
     ; Wire SchedBatch scratch pointers (both c=1 and CB)
     lea     rax, [sv_tok_meta]
@@ -4265,9 +4542,11 @@ muse_serve_loop:
 .dispatch_ready:
     test    r14d, r14d
     jz      .main_lp
+%ifndef MS_SPX_TP4
     cmp     r14d, 1
     je      .run_c1_fast
-    ; c >= 2 concurrent requests -> True Continuous Batching Engine!
+%endif
+    ; c >= 2 (or c >= 1 in native 4x SPX TP4/EP4) -> True Continuous Batching Engine!
     call    sv_cb_run_engine
     jmp     .main_lp
 

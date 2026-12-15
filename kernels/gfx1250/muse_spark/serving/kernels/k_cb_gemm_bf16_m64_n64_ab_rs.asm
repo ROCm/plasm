@@ -331,7 +331,11 @@ times (256 - 64) db 0
 
     R4_S_LOAD_B64        56, 0, 112                 ; s56 = my_rank, s57 = rs_slot_off
     R4_S_WAIT_KMCNT      0
-    R4_S_LSHR_B32        58, 18, R_IMM(10)          ; s58 = peer = n_base / 1024
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        58, 18, R_IMM(11)          ; s58 = peer = n_base / 2048 (0..3)
+%else
+    R4_S_LSHR_B32        58, 18, R_IMM(10)          ; s58 = peer = n_base / 1024 (0..7)
+%endif
     R4_S_CMP_EQ_U32      58, 56
     R4_S_CBRANCH_SCC1    .ep_rs_local
 
@@ -341,6 +345,28 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   61, 1, R_IMM(0)
     R4_S_LOAD_B64        4,  60, 0                  ; s[4:5] = rs_inbox[peer]
     R4_S_WAIT_KMCNT      0
+%ifdef MS_SPX_TP4
+    R4_S_MOV_B32_LIT     59, 2047
+    R4_S_AND_B32         18, 18, 59
+    R4_S_LSHL_B32        18, 18, R_IMM(1)           ; (n_base & 2047) * 2
+    R4_S_LSHL_B32        59, 56, R_IMM(24)          ; my_rank * 16 MiB (CB_MAX_M=4096)
+    R4_S_ADD_CO_U32      59, 59, 57
+    R4_S_ADD_CO_U32      59, 59, 18
+    R4_S_ADD_CO_U32      4,  4,  59
+    R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
+    R4_V_LSHLREV_B32_E32 14, R_IMM(12), 13          ; global_row0 * 4096
+    R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 12         ; + chunk * 16
+    R4_S_WAIT_DSCNT      0
+    %assign _j 0
+    %rep 16
+        R4_V_ADD_NC_U32_E32  15, R_IMM(4 * _j), 13
+        R4_V_CMP_GT_U32_E32  10, 15
+        R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
+        G1250_GLOBAL_STORE_B128_SYS 14, (16 + 4 * _j), 4, (_j * 16384)
+        R4_S_MOV_B32         S_EXEC_LO, 38
+        %assign _j _j + 1
+    %endrep
+%else
     R4_S_MOV_B32_LIT     59, 1023
     R4_S_AND_B32         18, 18, 59
     R4_S_LSHL_B32        18, 18, R_IMM(1)           ; (n_base & 1023) * 2
@@ -361,6 +387,7 @@ times (256 - 64) db 0
         R4_S_MOV_B32         S_EXEC_LO, 38
         %assign _j _j + 1
     %endrep
+%endif
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
 

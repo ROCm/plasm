@@ -65,7 +65,7 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 15
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 128, 32, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 128, 256, 64, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
@@ -89,8 +89,14 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     3, R_IMM(31), 0            ; v3 = lane (0..31)
     R4_V_MOV_B32_E32     13, R_IMM(0)               ; v13 = 0
 
-    ; Load rs_inbox[p] -> s[48:49] (async with slots/weights!)
+    ; Load rs_inbox[peer] -> s[48:49] (async with slots/weights!)
+%ifdef MS_SPX_TP4
+    R4_S_LSHR_B32        50, 46, R_IMM(1)           ; s50 = peer (0..3)
+    R4_S_AND_B32         51, 46, R_IMM(1)           ; s51 = half (0..1)
+    R4_S_LSHL_B32        32, 50, R_IMM(3)
+%else
     R4_S_LSHL_B32        32, 46, R_IMM(3)
+%endif
     R4_S_ADD_CO_U32      48, 0, 32
     R4_S_ADD_CO_CI_U32   49, 1, R_IMM(0)
     R4_S_LOAD_B64        48, 48, 0
@@ -197,21 +203,14 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 3
     R4_S_AND_SAVEEXEC_B32 41, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .sk_st_%+_k
-    R4_DS_STORE_B32      12, 4, 0
+    R4_DS_STORE_B32      12, 4, (_k * 32)
     R4_S_WAIT_DSCNT      0
 .sk_st_%+_k:
     R4_S_MOV_B32         S_EXEC_LO, 41
     R4_S_BARRIER
-    R4_DS_LOAD_B32       4,  13, 0
-    R4_DS_LOAD_B32       5,  13, 4
-    R4_DS_LOAD_B32       6,  13, 8
-    R4_DS_LOAD_B32       7,  13, 12
-    R4_DS_LOAD_B32       8,  13, 16
-    R4_DS_LOAD_B32       9,  13, 20
-    R4_DS_LOAD_B32       10, 13, 24
-    R4_DS_LOAD_B32       11, 13, 28
+    R4_DS_LOAD_B128      4,  13, (_k * 32)
+    R4_DS_LOAD_B128      8,  13, (_k * 32 + 16)
     R4_S_WAIT_DSCNT      0
-    R4_S_BARRIER
 
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  5
     R4_V_ADD_F32_E32     6,  R_VSRC(6),  7
@@ -247,8 +246,12 @@ times (256 - 64) db 0
     PACK_2F32_BF16_SAN 22, 60, 61
     PACK_2F32_BF16_SAN 23, 62, 63
 
-    ; Wave p == my_rank stores to local_out; Wave p != my_rank pushes DIRECTLY to rs_inbox[p]!
+    ; Wave peer == my_rank stores to local_out; remote pushes DIRECTLY to rs_inbox[peer]!
+%ifdef MS_SPX_TP4
+    R4_S_CMP_EQ_U32      50, 42
+%else
     R4_S_CMP_EQ_U32      46, 42
+%endif
     R4_S_CBRANCH_SCC0    .push_remote
 
     G1250_GLOBAL_STORE_B128 2, 16, 4, 0
@@ -257,11 +260,21 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .push_remote:
+%ifdef MS_SPX_TP4
+    ; dst_off = rs_slot_off + (my_rank << 24) + (m << 12) + (half << 10) + lane*16
+    R4_S_LSHL_B32        32, 42, R_IMM(24)
+    R4_S_ADD_CO_U32      32, 32, 43
+    R4_S_LSHL_B32        33, 2,  R_IMM(12)
+    R4_S_ADD_CO_U32      32, 32, 33
+    R4_S_LSHL_B32        33, 51, R_IMM(10)
+    R4_S_ADD_CO_U32      32, 32, 33
+%else
     ; dst_off = rs_slot_off + (my_rank << 22) + (m << 11) + lane*16
     R4_S_LSHL_B32        32, 42, R_IMM(22)
     R4_S_ADD_CO_U32      32, 32, 43
     R4_S_LSHL_B32        33, 2,  R_IMM(11)
     R4_S_ADD_CO_U32      32, 32, 33
+%endif
     R4_V_ADD_NC_U32_E32  24, 32, 2
 
     G1250_GLOBAL_STORE_B128_SYS 24, 16, 48, 0

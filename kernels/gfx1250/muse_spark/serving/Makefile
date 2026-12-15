@@ -1,7 +1,16 @@
 NASM      ?= nasm
 TOP_SERVE := ../../../../serving
-NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE)
-KFLAGS    := -f bin -Wall -Werror -I ../../../../toolchain
+SPX_TP4   ?= 0
+CB_PROFILE ?= 0
+EXTRA_NASM :=
+ifeq ($(SPX_TP4),1)
+EXTRA_NASM += -DMS_SPX_TP4
+endif
+ifeq ($(CB_PROFILE),1)
+EXTRA_NASM += -DCB_PROFILE
+endif
+NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
+KFLAGS    := -f bin -Wall -Werror -I ../../../../toolchain $(EXTRA_NASM)
 
 MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
 BUILD     := build
@@ -95,7 +104,17 @@ CB_BINS   := \
 	$(BUILD)/k_cb_reduce_splitk_push_ag_bf16.bin \
 	$(BUILD)/k_cb_split_rtr_router_push_ag_bf16.bin \
 	$(BUILD)/k_cb_qkvg_rope_paged_kv_fp8.bin \
-	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8.bin
+	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8.bin \
+	$(BUILD)/k_cb_lamp_bcast8k_bf16.bin \
+	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_bf16.bin \
+	$(BUILD)/k_cb_lamp_ar1hop_8k_f32.bin \
+	$(BUILD)/k_cb_df_top1_fp8.bin \
+	$(BUILD)/k_cb_df_top1_reduce.bin \
+	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab.bin \
+	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab_rs.bin \
+	$(BUILD)/k_cb_gemm_fp8_m64_n64_ab.bin \
+	$(BUILD)/k_cb_gemm_bf16_m16_n64_ab.bin \
+	$(BUILD)/k_cb_gemm_fp8_m16_n64_ab.bin
 
 .PHONY: all objs top_objs kernels clean
 

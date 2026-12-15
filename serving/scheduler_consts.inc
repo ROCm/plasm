@@ -27,8 +27,13 @@
 
 ; --- Scheduler Capacity Constants ---
 %define SCHED_MAX_REQS          128             ; supports c=1..64+ concurrent requests
+%ifdef MS_SPX_TP4
+%define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks!)
+%define SCHED_MAX_ATTN_TILES    576             ; max 8-token attention tiles per iteration
+%else
 %define SCHED_MAX_BATCH_TOKS    2048            ; max ragged tokens per iteration
 %define SCHED_MAX_ATTN_TILES    512             ; max 8-token attention tiles per iteration
+%endif
 %define SCHED_DFLASH_B          8               ; default DFlash2 verify block size
 %define SCHED_ATTN_TILE_M       8               ; 8 Q tokens per AttnTileDesc WG
 

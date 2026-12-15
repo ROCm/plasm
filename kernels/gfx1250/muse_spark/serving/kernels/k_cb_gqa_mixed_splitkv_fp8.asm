@@ -232,15 +232,49 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=O_part, s[6:7]=q_rot, s[8:9]=k_pool, s[10:11]=v_pool
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=ml_part, s14=max_pages_req, s15=n_tiles,
                                                     ; s16=is_full_attn, s17=q_heads_pg, s18=kv_heads_pg, s19=page_idx_mask
-    R4_S_LOAD_B64        60, 0, 64                  ; s60=M_total, s61=n_splits
+    R4_S_LOAD_B64        60, 0, 64                  ; s60=M_total, s61=n_splits (0 = fused single-split BF16!)
     R4_S_LOAD_B64        42, 0, 72                  ; s[42:43] = block_table_ptr
     R4_S_LOAD_B64        52, 0, 80                  ; s[52:53] = attn_tiles_ptr
     R4_S_LOAD_B128       64, 0, 88                  ; s[64:65]=k_scale_pool, s[66:67]=v_scale_pool
     R4_S_WAIT_KMCNT      0
 
+    ; Fused single-split direct BF16 mode when n_splits == 0:
+    ; s68 = 1 (fused), s61 = 1 (n_splits=1), s[4:5] = out_bf16, s[12:13] = attn_gate!
+    R4_S_MOV_B32         68, R_IMM(0)
+    R4_S_CMP_EQ_U32      61, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .ns_nonzero
+    R4_S_MOV_B32         68, R_IMM(1)
+    R4_S_MOV_B32         61, R_IMM(1)
+.ns_nonzero:
+
     ; Decompose tgid (s2) -> (split_idx = s62, kv_h = s21, tile_idx = s20)
+    ; Fast-path power-of-2 n_splits (1,2,4,8,16,32,64) & kv_heads_pg (2,4) — ZERO subtraction loops!
+    R4_S_SUB_CO_U32      30, 61, R_IMM(1)
+    R4_S_AND_B32         31, 61, 30
+    R4_S_CMP_EQ_U32      31, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .div_sp_slow
+    R4_S_MOV_B32         31, R_IMM(0)
+    R4_S_MOV_B32         21, 61
+.sp_log_lp:
+    R4_S_CMP_GE_U32      21, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .sp_log_done
+    R4_S_LSHR_B32        21, 21, R_IMM(1)
+    R4_S_ADD_CO_U32      31, 31, R_IMM(1)
+    R4_S_BRANCH          .sp_log_lp
+.sp_log_done:
+    R4_S_LSHR_B32        21, 2, 31                  ; q = tgid >> log2(n_splits)
+    R4_S_AND_B32         62, 2, 30                  ; split_idx = tgid & (n_splits - 1)
+    R4_S_BRANCH          .div_sp_done
+.div_sp_slow:
     R4_S_MOV_B32         21, R_IMM(0)
     R4_S_MOV_B32         62, 2
+    R4_S_LSHL_B32        30, 61, R_IMM(4)           ; 16 * n_splits
+.div_sp_lp16:
+    R4_S_CMP_LT_U32      62, 30
+    R4_S_CBRANCH_SCC1    .div_sp_lp
+    R4_S_SUB_CO_U32      62, 62, 30
+    R4_S_ADD_CO_U32      21, 21, R_IMM(16)
+    R4_S_BRANCH          .div_sp_lp16
 .div_sp_lp:
     R4_S_CMP_LT_U32      62, 61
     R4_S_CBRANCH_SCC1    .div_sp_done
@@ -248,6 +282,19 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      21, 21, R_IMM(1)
     R4_S_BRANCH          .div_sp_lp
 .div_sp_done:
+    ; Fast-path kv_heads_pg == 4 (TP4) or 2 (TP8)
+    R4_S_CMP_EQ_U32      18, R_IMM(4)
+    R4_S_CBRANCH_SCC0    .chk_kv2
+    R4_S_LSHR_B32        20, 21, R_IMM(2)
+    R4_S_AND_B32         21, 21, R_IMM(3)
+    R4_S_BRANCH          .div_done
+.chk_kv2:
+    R4_S_CMP_EQ_U32      18, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .div_kv_slow
+    R4_S_LSHR_B32        20, 21, R_IMM(1)
+    R4_S_AND_B32         21, 21, R_IMM(1)
+    R4_S_BRANCH          .div_done
+.div_kv_slow:
     R4_S_MOV_B32         20, R_IMM(0)
 .div_lp:
     R4_S_CMP_LT_U32      21, 18
@@ -330,7 +377,31 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        30, 30, R_IMM(5)           ; s30 = n_chunks
     R4_S_ADD_CO_U32      30, 30, 61
     R4_S_SUB_CO_U32      30, 30, R_IMM(1)
+    ; Fast-path power-of-2 n_splits (0 subtraction trips even at 1M context!)
+    R4_S_SUB_CO_U32      34, 61, R_IMM(1)
+    R4_S_AND_B32         35, 61, 34
+    R4_S_CMP_EQ_U32      35, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .div_ch_slow
+    R4_S_MOV_B32         35, R_IMM(0)
+    R4_S_MOV_B32         31, 61
+.ch_log_lp:
+    R4_S_CMP_GE_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .ch_log_done
+    R4_S_LSHR_B32        31, 31, R_IMM(1)
+    R4_S_ADD_CO_U32      35, 35, R_IMM(1)
+    R4_S_BRANCH          .ch_log_lp
+.ch_log_done:
+    R4_S_LSHR_B32        31, 30, 35
+    R4_S_BRANCH          .div_ch_done
+.div_ch_slow:
     R4_S_MOV_B32         31, R_IMM(0)
+    R4_S_LSHL_B32        34, 61, R_IMM(4)
+.div_ch_lp16:
+    R4_S_CMP_LT_U32      30, 34
+    R4_S_CBRANCH_SCC1    .div_ch_lp
+    R4_S_SUB_CO_U32      30, 30, 34
+    R4_S_ADD_CO_U32      31, 31, R_IMM(16)
+    R4_S_BRANCH          .div_ch_lp16
 .div_ch_lp:
     R4_S_CMP_LT_U32      30, 61
     R4_S_CBRANCH_SCC1    .div_ch_done
@@ -876,6 +947,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      34, 34, 20
     R4_S_MUL_I32         34, 34, 17
     R4_S_ADD_CO_U32      34, 34, 22
+
+    R4_S_CMP_EQ_U32      68, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .ep_fused
+
     R4_S_LSHL_B32        35, 17, R_IMM(8)           ; s35 = o_tok_stride = q_heads_pg * 256
     R4_S_LSHL_B32        36, 17, R_IMM(3)           ; s36 = ml_tok_stride = q_heads_pg * 8
 
@@ -922,6 +997,93 @@ times (256 - 64) db 0
 
     R4_S_ADD_CO_U32      37, 37, R_IMM(1)
     R4_S_BRANCH          .ep_lp
+
+.ep_fused:
+    ; Fused single-split epilogue: 1/l norm + Per-Head RMSNorm(64, 1e-5) + Sigmoid(gate) + RNE BF16
+    ; s[4:5] = out_bf16 (stride q_heads_pg * 128), s[12:13] = attn_gate (stride q_heads_pg * 256)
+    R4_S_LSHL_B32        35, 17, R_IMM(7)           ; s35 = out_bf16 tok stride = q_heads_pg * 128
+    R4_S_LSHL_B32        36, 17, R_IMM(8)           ; s36 = gate tok stride = q_heads_pg * 256
+
+    R4_S_LSHL_B32        30, 34, R_IMM(7)           ; base_head * 128
+    R4_S_ADD_CO_U32      4,  4,  30
+    R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
+
+    R4_S_LSHL_B32        33, 34, R_IMM(8)           ; base_head * 256
+    R4_S_ADD_CO_U32      12, 12, 33
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+
+    R4_V_LSHLREV_B32_E32 1,  R_IMM(3), 0            ; v1 = lane * 8 (F32 B64 off)
+    R4_V_LSHLREV_B32_E32 2,  R_IMM(2), 0            ; v2 = lane * 4 (BF16 B32 off)
+    R4_V_ADD_NC_U32_E32  17, 31, 1                  ; v17 = LDS O ptr
+    R4_V_MOV_B32_E32     18, 31                     ; v18 = LDS l ptr
+    R4_S_MOV_B32_LIT     25, 0xBFB8AA3B             ; -log2(e)
+    R4_S_MOV_B32_LIT     26, 0x00007FFF             ; RNE round base
+    R4_S_MOV_B32_LIT     28, 0x07060302             ; BF16 pack perm
+    R4_S_MOV_B32         37, R_IMM(0)
+
+.ep_fused_lp:
+    R4_S_CMP_LT_U32      37, 23
+    R4_S_CBRANCH_SCC0    .ep_done
+
+    R4_GLOBAL_LOAD_B64   8, 1, 12, 0                ; preload attn_gate[tok, qh] (overlaps LDS + RMSNorm!)
+    R4_DS_LOAD_B64       4, 17, 0                   ; v[4:5] = O_acc
+    R4_DS_LOAD_B32       7, 18, 2048                ; v7 = l_tot
+    R4_S_WAIT_DSCNT      0
+
+    ; Normalize O by 1 / l_tot
+    R4_V_RCP_F32_E32     7, R_VSRC(7)
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 7
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 7
+
+    ; Per-head RMSNorm (dim=64, eps=1e-5)
+    R4_V_MUL_F32_E32     12, R_VSRC(4), 4
+    R4_V_FMAC_F32_E32    12, R_VSRC(5), 5
+    R4_WAVE32_SUM_F32    12, 13
+    R4_V_READFIRSTLANE_B32 24, 12
+    R4_V_MOV_B32_E32     12, 24
+    R4_V_MUL_F32_LIT     12, 0x3C800000, 12         ; / 64.0f
+    R4_V_ADD_F32_LIT     12, 0x3727C5AC, 12         ; + 1e-5f
+    R4_V_RSQ_F32_E32     12, R_VSRC(12)
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 12
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 12
+
+    ; Sigmoid(attn_gate) multiplication
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MUL_F32_E32     8, 25, 8
+    R4_V_EXP_F32_E32     8, R_VSRC(8)
+    R4_V_ADD_F32_E32     8, R_F1, 8
+    R4_V_RCP_F32_E32     8, R_VSRC(8)
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 8
+
+    R4_V_MUL_F32_E32     9, 25, 9
+    R4_V_EXP_F32_E32     9, R_VSRC(9)
+    R4_V_ADD_F32_E32     9, R_F1, 9
+    R4_V_RCP_F32_E32     9, R_VSRC(9)
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 9
+
+    ; RNE BF16 pack -> out_bf16
+    R4_V_LSHRREV_B32_E32 14, R_IMM(16), 4
+    R4_V_AND_B32_E32     14, R_IMM(1), 14
+    R4_V_ADD_NC_U32_E32  4, 26, 4
+    R4_V_ADD_NC_U32_E32  4, R_VSRC(14), 4
+
+    R4_V_LSHRREV_B32_E32 15, R_IMM(16), 5
+    R4_V_AND_B32_E32     15, R_IMM(1), 15
+    R4_V_ADD_NC_U32_E32  5, 26, 5
+    R4_V_ADD_NC_U32_E32  5, R_VSRC(15), 5
+
+    R4_V_PERM_B32        4, R_VSRC(5), R_VSRC(4), 28
+    R4_GLOBAL_STORE_B32  2, 4, 4, 0
+
+    R4_V_ADD_NC_U32_E32  17, 32, 17
+    R4_V_ADD_NC_U32_E32  18, R_IMM(4), 18
+    R4_S_ADD_CO_U32      4,  4,  35
+    R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
+    R4_S_ADD_CO_U32      12, 12, 36
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+
+    R4_S_ADD_CO_U32      37, 37, R_IMM(1)
+    R4_S_BRANCH          .ep_fused_lp
 
 .ep_done:
     R4_S_WAIT_STORECNT   0

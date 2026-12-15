@@ -70,7 +70,11 @@ bits 64
     ; Precompute the 4 inbox offsets in v[28..31]
     %assign _i 0
     %rep 4
+%ifdef MS_SPX_TP4
+    R4_S_MOV_B32_LIT     52, (((%1) + _i) << 24)
+%else
     R4_S_MOV_B32_LIT     52, (((%1) + _i) << 22)
+%endif
     R4_S_ADD_CO_U32      52, 50, 52
     R4_V_ADD_NC_U32_E32  (28 + _i), 52, 1
     %assign _i _i + 1
@@ -127,9 +131,6 @@ bits 64
 
 .dly_grp_%1:
     R4_S_NOP             15
-    R4_S_NOP             15
-    R4_S_NOP             15
-    R4_S_NOP             15
     R4_S_SUB_CO_U32      53, 53, R_IMM(1)
     R4_S_CMP_EQ_U32      53, R_IMM(0)
     R4_S_CBRANCH_SCC0    .spin_grp_%1
@@ -169,13 +170,61 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       12, 0, 96                  ; s12=col_shift, s13=rs_slot_off, s14=ag_slot_off, s15=_pad
     R4_S_WAIT_KMCNT      0
 
+%ifdef MS_SPX_TP4
+    R4_S_ADD_CO_U32      55, 12, R_IMM(1)           ; s55 = c_shift (1 for 4K, 2 for 8K)
+    R4_S_LSHL_B32        63, R_IMM(1), 55
+    R4_S_SUB_CO_U32      63, 63, R_IMM(1)           ; s63 = c_mask (1 or 3)
+    R4_S_LSHR_B32        26, 2, 55                  ; s26 = m
+    R4_S_AND_B32         27, 2, 63                  ; s27 = c (0..1 or 0..3)
+%else
     R4_S_LSHR_B32        26, 2, 12                  ; s26 = m
     R4_S_AND_B32         27, 2, 12                  ; s27 = c (0 or 1)
+%endif
     R4_S_CMP_LT_U32      26, 23
     R4_S_CBRANCH_SCC1    .in_bounds
     R4_S_ENDPGM
 .in_bounds:
 
+%ifdef MS_SPX_TP4
+    ; Compute 3 bijective remote peer ranks in s[56:58]
+    R4_S_XOR_B32         56, 22, R_IMM(1)
+    R4_S_ADD_CO_U32      57, 22, R_IMM(2)
+    R4_S_AND_B32         57, 57, R_IMM(3)
+    R4_S_ADD_CO_U32      58, 56, R_IMM(2)
+    R4_S_AND_B32         58, 58, R_IMM(3)
+
+    ; Load all 3 remote ag_inbox pointers into s[32:37]
+    %assign _k 0
+    %rep 3
+    R4_S_LSHL_B32        46, (56 + _k), R_IMM(3)
+    R4_S_ADD_CO_U32      48, 0, 46
+    R4_S_ADD_CO_CI_U32   49, 1, R_IMM(0)
+    R4_S_LOAD_B64        (32 + _k * 2), 48, 0
+    %assign _k _k + 1
+    %endrep
+
+    ; Advance local_out by tgid * 1024
+    R4_S_LSHL_B32        46, 2, R_IMM(10)
+    R4_S_ADD_CO_U32      20, 20, 46
+    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
+
+    ; Advance local_in to (((m << 2) + rank) << c_shift + c) * 1024
+    R4_S_LSHL_B32        46, 26, R_IMM(2)
+    R4_S_ADD_CO_U32      46, 46, 22
+    R4_S_LSHL_B32        46, 46, 55
+    R4_S_ADD_CO_U32      46, 46, 27
+    R4_S_LSHL_B32        46, 46, R_IMM(10)
+    R4_S_ADD_CO_U32      18, 18, 46
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+
+    R4_S_LSHL_B32        46, 26, R_IMM(12)
+    R4_S_LSHL_B32        47, 27, R_IMM(10)
+    R4_S_ADD_CO_U32      46, 46, 47
+    R4_S_ADD_CO_U32      50, 13, 46                 ; s50 = rs_base_off
+    R4_S_LSHL_B32        51, 22, R_IMM(24)
+    R4_S_ADD_CO_U32      51, 51, 14
+    R4_S_ADD_CO_U32      51, 51, 46                 ; s51 = ag_dst_off
+%else
     ; Compute 7 bijective remote peer ranks in s[56:62]
     R4_S_XOR_B32         56, 22, R_IMM(1)
     R4_S_ADD_CO_U32      57, 22, R_IMM(2)
@@ -222,6 +271,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        51, 22, R_IMM(22)
     R4_S_ADD_CO_U32      51, 51, 14
     R4_S_ADD_CO_U32      51, 51, 46                 ; s51 = ag_dst_off
+%endif
 
     R4_S_MOV_B32_LIT     28, 0x00007FFF
     R4_S_MOV_B32_LIT     29, 0xFFFF0000
@@ -239,9 +289,11 @@ times (256 - 64) db 0
 
     R4_S_WAIT_KMCNT      0
 
-    ; Parallel 4-peer poll & deterministic 0..7 accumulation!
+    ; Parallel 4-peer poll & deterministic accumulation!
     POLL_4_PEERS_AND_ACC 0
+%ifndef MS_SPX_TP4
     POLL_4_PEERS_AND_ACC 4
+%endif
 
     ; RNE-pack v[4..11] -> sanitized BF16 v[12..15]
     PACK_2F32_BF16_SAN 12, 4,  5
@@ -250,8 +302,13 @@ times (256 - 64) db 0
     PACK_2F32_BF16_SAN 15, 10, 11
 
     G1250_GLOBAL_STORE_B128     1, 12, 20, 0
+%ifdef MS_SPX_TP4
+    %define _LAMP_REM_PEERS 3
+%else
+    %define _LAMP_REM_PEERS 7
+%endif
     %assign _k 0
-    %rep 7
+    %rep _LAMP_REM_PEERS
     G1250_GLOBAL_STORE_B128_SYS 3, 12, (32 + _k * 2), 0
     %assign _k _k + 1
     %endrep
