@@ -12,6 +12,10 @@
 #define T4_ROUTED_SCALE    MM_ROUTED_SCALE_BITS
 #define T4_LAMPORT_SENT    MM_LAMPORT_SENTINEL
 #define T4_KARG_RING_BYTES (4u * 1024u * 1024u)
+#define T4_IB_CACHE_SLOTS  8u
+#define T4_IB_MAX_BYTES    (128u * 1024u)
+#define T4_IB_KARG_BYTES   (256u * 1024u)
+#define T4_KARG_TRANSIENT_BYTES (T4_KARG_RING_BYTES - T4_IB_CACHE_SLOTS * T4_IB_KARG_BYTES)
 #define T4_EXPERT_TAG_OFF  64u
 #define T4_EXPERT_LAYOUT   0x31503457u /* 'W4P1' */
 
@@ -292,6 +296,46 @@ typedef struct __attribute__((packed)) {
 } T4KaArgmax;
 _Static_assert(sizeof(T4KaArgmax) == 32, "T4KaArgmax size");
 
+/* --- Fixed-M_pad AQL Command Replay Cache --- */
+
+typedef struct {
+    uint64_t ib_va;
+    uint32_t ib_dw;
+    uint64_t karg_base;
+    uint64_t karg_limit;
+    uint32_t n_score;
+    uint32_t n_gqa;
+    uint32_t n_ar;
+    T4KaIndexScore *score_ka[T4_MAX_LAYERS];
+    uint32_t *score_gx[T4_MAX_LAYERS];
+    T4KaGqaHeads *gqa_ka[T4_MAX_LAYERS];
+    uint32_t *gqa_gx[T4_MAX_LAYERS];
+    uint32_t *ar_cur[2u * T4_MAX_LAYERS];
+    uint32_t *ar_clr[2u * T4_MAX_LAYERS];
+    T4KaLmHead *lm_ka;
+    uint32_t *lm_gx;
+    uint32_t *am_gx;
+} T4IbGpuRec;
+
+typedef struct {
+    uint8_t valid;
+    uint8_t has_score;
+    uint8_t has_head;
+    uint8_t ar_phase;
+    uint32_t m_pad;
+    uint32_t last_n_tiles;
+    uint32_t last_max_blocks;
+    uint32_t last_grid_splits;
+    uint32_t last_n_head;
+    uint64_t last_use;
+    T4IbGpuRec gpu[T4_MAX_GPUS];
+} T4IbSlot;
+
+typedef struct {
+    uint64_t use_clock;
+    T4IbSlot slots[T4_IB_CACHE_SLOTS];
+} T4IbCache;
+
 /* --- Freestanding Helpers --- */
 
 static void eng_zero(void *dst, size_t n) {
@@ -378,10 +422,24 @@ static void eng_ensure_ds_rope_pos(T4Engine *eng, uint32_t target_end) {
 }
 static void *karg_alloc(T4Engine *eng, uint32_t g, uint32_t bytes) {
     uint64_t align_b = (bytes + 63u) & ~63ull;
-    if (eng->karg_cur[g] + align_b > eng->karg_limit[g])
+    uint64_t ring_lim = eng->karg_base[g] + T4_KARG_TRANSIENT_BYTES;
+    if (eng->karg_cur[g] + align_b > ring_lim)
         eng->karg_cur[g] = eng->karg_base[g];
     uint64_t va = eng->karg_cur[g];
     eng->karg_cur[g] += align_b;
+    eng_zero((void *)(uintptr_t)va, (size_t)align_b);
+    return (void *)(uintptr_t)va;
+}
+
+static void *step_karg_alloc(T4Engine *eng, uint32_t g, T4IbGpuRec *rec,
+                             uint64_t *rec_cur, uint32_t bytes) {
+    if (!rec)
+        return karg_alloc(eng, g, bytes);
+    uint64_t align_b = (bytes + 63u) & ~63ull;
+    if (*rec_cur + align_b > rec->karg_limit)
+        return NULL;
+    uint64_t va = *rec_cur;
+    *rec_cur += align_b;
     eng_zero((void *)(uintptr_t)va, (size_t)align_b);
     return (void *)(uintptr_t)va;
 }
@@ -716,9 +774,42 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         }
     }
 
+    /* Optional fixed-M_pad AQL command replay cache (8 LRU slots; permanent kernarg
+     * slabs live in the upper 2 MiB of karg_base[g], disjoint from the 2 MiB transient ring). */
+    if (ops->ib_alloc && ops->ib_begin && ops->ib_end && ops->enqueue_ib) {
+        uint64_t ic_va = ops->alloc_shared(ops->ctx, sizeof(T4IbCache));
+        if (!ic_va)
+            return -4;
+        T4IbCache *cache = (T4IbCache *)(uintptr_t)ic_va;
+        eng_zero(cache, sizeof(*cache));
+        for (uint32_t si = 0; si < T4_IB_CACHE_SLOTS; si++) {
+            for (uint32_t g = 0; g < ng; g++) {
+                uint64_t ib_va = ops->ib_alloc(ops->ctx, g, T4_IB_MAX_BYTES);
+                if (!ib_va)
+                    return -5;
+                cache->slots[si].gpu[g].ib_va = ib_va;
+                cache->slots[si].gpu[g].karg_base =
+                    eng->karg_base[g] + T4_KARG_TRANSIENT_BYTES + (uint64_t)si * T4_IB_KARG_BYTES;
+                cache->slots[si].gpu[g].karg_limit =
+                    cache->slots[si].gpu[g].karg_base + T4_IB_KARG_BYTES;
+            }
+        }
+        eng->ib_cache = cache;
+    }
+
     eng_flush_vram_writes(eng->vram_meta, ng);
     eng->initialized = 1;
     return 0;
+}
+
+static int step_emit(T4Engine *eng, uint32_t g, uint32_t kid,
+                     const void *ka_ptr, uint32_t ka_bytes,
+                     uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes,
+                     int fence_mode, uint32_t *pkt_idx) {
+    int rc = eng_emit(eng, g, kid, ka_ptr, ka_bytes, grid_x, block_x, lds_bytes, fence_mode);
+    if (rc == 0 && pkt_idx)
+        (*pkt_idx)++;
+    return rc;
 }
 
 static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
@@ -726,7 +817,8 @@ static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
                                       uint64_t out_f32, uint64_t res_f32, uint64_t in_local,
                                       uint64_t norm_out, uint64_t norm_w,
                                       uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
-                                      uint32_t call_idx) {
+                                      uint32_t call_idx,
+                                      T4IbGpuRec *rec, uint64_t *rec_cur, uint32_t *pkt_idx) {
     uint32_t ng = eng->cfg.n_gpus;
     uint32_t H = eng->cfg.hidden;
     uint32_t msg_bytes = H * M_pad * 4u;
@@ -738,16 +830,22 @@ static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
      * so small decode/verify batches saturate all CUs; use 1-WG/row fused reduction at >= threshold. */
     if (M_pad < eng->cfg.fused_ar_min_rows && eng->cfg.kcode_va[g][T4K_LAMPORT_AR_UNFUSED]) {
         if (moe_plan) {
-            T4KaMoeFold *ka_f = (T4KaMoeFold *)karg_alloc(eng, g, sizeof(T4KaMoeFold));
+            T4KaMoeFold *ka_f = (T4KaMoeFold *)step_karg_alloc(eng, g, rec, rec_cur, sizeof(T4KaMoeFold));
+            if (!ka_f)
+                return -39;
             ka_f->shared_inout = in_local;
             ka_f->moe_down = moe_down;
             ka_f->moe_plan = moe_plan;
             ka_f->moe_w = moe_w;
-            rc = eng_emit(eng, g, T4K_MOE_FOLD, ka_f, sizeof(*ka_f), M_pad * 12u * 128u, 128u, 0u, 0);
+            rc = step_emit(eng, g, T4K_MOE_FOLD, ka_f, sizeof(*ka_f),
+                           M_pad * 12u * 128u, 128u, 0u, 0, pkt_idx);
             if (rc != 0)
                 return rc;
         }
-        T4KaLamportArUnfused *ka_u = (T4KaLamportArUnfused *)karg_alloc(eng, g, sizeof(T4KaLamportArUnfused));
+        T4KaLamportArUnfused *ka_u =
+            (T4KaLamportArUnfused *)step_karg_alloc(eng, g, rec, rec_cur, sizeof(T4KaLamportArUnfused));
+        if (!ka_u)
+            return -39;
         ka_u->out_f32 = out_f32;
         ka_u->res_f32 = res_f32;
         ka_u->in_local = in_local;
@@ -765,26 +863,39 @@ static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
         ka_u->cur_slot_bytes = cur_sb;
         ka_u->clr_slot_bytes = clr_sb;
         ka_u->timeout_rec = eng->sh_timeout_rec + (uint64_t)g * 16u;
-        rc = eng_emit(eng, g, T4K_LAMPORT_AR_UNFUSED, ka_u, sizeof(*ka_u),
-                      ((H * M_pad) / 256u) * 64u, 64u, 0u, 0);
+        if (rec) {
+            if (rec->n_ar >= 2u * T4_MAX_LAYERS)
+                return -39;
+            rec->ar_cur[rec->n_ar] =
+                (uint32_t *)((uintptr_t)ka_u + offsetof(T4KaLamportArUnfused, cur_slot_bytes));
+            rec->ar_clr[rec->n_ar] =
+                (uint32_t *)((uintptr_t)ka_u + offsetof(T4KaLamportArUnfused, clr_slot_bytes));
+            rec->n_ar++;
+        }
+        rc = step_emit(eng, g, T4K_LAMPORT_AR_UNFUSED, ka_u, sizeof(*ka_u),
+                       ((H * M_pad) / 256u) * 64u, 64u, 0u, 0, pkt_idx);
         if (rc != 0)
             return rc;
         if (norm_out) {
-            T4KaRmsNorm *ka_n = (T4KaRmsNorm *)karg_alloc(eng, g, sizeof(T4KaRmsNorm));
+            T4KaRmsNorm *ka_n = (T4KaRmsNorm *)step_karg_alloc(eng, g, rec, rec_cur, sizeof(T4KaRmsNorm));
+            if (!ka_n)
+                return -39;
             ka_n->y_out = norm_out;
             ka_n->x_in = out_f32;
             ka_n->w_bf16 = norm_w;
             ka_n->dim = H;
             ka_n->eps = T4_RMS_EPS_U32;
             ka_n->M_pad = M_pad;
-            rc = eng_emit(eng, g, T4K_RMSNORM, ka_n, sizeof(*ka_n), M_pad * 256u, 256u, 32u, 0);
+            rc = step_emit(eng, g, T4K_RMSNORM, ka_n, sizeof(*ka_n), M_pad * 256u, 256u, 32u, 0, pkt_idx);
             if (rc != 0)
                 return rc;
         }
         return 0;
     }
 
-    T4KaLamportAr *ka = (T4KaLamportAr *)karg_alloc(eng, g, sizeof(T4KaLamportAr));
+    T4KaLamportAr *ka = (T4KaLamportAr *)step_karg_alloc(eng, g, rec, rec_cur, sizeof(T4KaLamportAr));
+    if (!ka)
+        return -39;
     ka->out_f32 = out_f32;
     ka->res_f32 = res_f32;
     ka->in_local = in_local;
@@ -811,18 +922,29 @@ static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
     ka->pair_limit = moe_plan ? 4096u : 0u;
     ka->plan_off = moe_plan ? 0x5000u : 0u;
     ka->M_pad = M_pad;
+    if (rec) {
+        if (rec->n_ar >= 2u * T4_MAX_LAYERS)
+            return -39;
+        rec->ar_cur[rec->n_ar] =
+            (uint32_t *)((uintptr_t)ka + offsetof(T4KaLamportAr, cur_slot_bytes));
+        rec->ar_clr[rec->n_ar] =
+            (uint32_t *)((uintptr_t)ka + offsetof(T4KaLamportAr, clr_slot_bytes));
+        rec->n_ar++;
+    }
 
-    return eng_emit(eng, g, T4K_LAMPORT_AR, ka, sizeof(*ka), M_pad * 256u, 256u, 32u, 0);
+    return step_emit(eng, g, T4K_LAMPORT_AR, ka, sizeof(*ka), M_pad * 256u, 256u, 32u, 0, pkt_idx);
 }
 
 static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
                            uint64_t out_f32, uint64_t res_f32, uint64_t in_local,
                            uint64_t norm_out, uint64_t norm_w,
                            uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
-                           uint32_t call_idx) {
+                           uint32_t call_idx,
+                           T4IbGpuRec *rec, uint64_t *rec_cur, uint32_t *pkt_idx) {
     return emit_lamport_ar_with_inbox(eng, g, M_pad, eng->ar_inbox,
                                       out_f32, res_f32, in_local,
-                                      norm_out, norm_w, moe_down, moe_plan, moe_w, call_idx);
+                                      norm_out, norm_w, moe_down, moe_plan, moe_w, call_idx,
+                                      rec, rec_cur, pkt_idx);
 }
 
 void t4_engine_set_phase_logger(T4Engine *eng,
@@ -839,6 +961,525 @@ static void eng_log_phase(const T4Engine *eng, const char *phase, uint32_t a, ui
         eng->phase_log(eng->phase_log_ctx, phase, a, b, rc);
 }
 
+static int t4_emit_step_gpu(T4Engine *eng, const T4StepPlan *plan, uint32_t g,
+                            uint32_t step_ar_base, T4IbGpuRec *rec, uint32_t *out_pkts) {
+    const T4EngineConfig *cfg = &eng->cfg;
+    uint32_t M_pad = plan->m_pad;
+    uint32_t n_m_tiles = (M_pad + 15u) >> 4;
+    uint32_t H = cfg->hidden;
+    uint32_t q_dim = cfg->q_per_gpu * T4_HEAD_DIM;
+    uint32_t kv_dim = cfg->kv_per_gpu * T4_HEAD_DIM;
+    uint32_t total_qkv_cols = q_dim + 2u * kv_dim + 2u * T4_HEAD_DIM;
+    uint32_t max_moe_tiles = (M_pad * 4u + cfg->experts_per_gpu * 15u) / 16u;
+    if (max_moe_tiles == 0)
+        max_moe_tiles = 1;
+
+    uint32_t local_ar_idx = step_ar_base;
+    uint32_t pkt_idx = 0u;
+    uint32_t *pkt_ptr = rec ? &pkt_idx : NULL;
+    uint64_t rec_cur = rec ? rec->karg_base : 0ull;
+    uint64_t *rec_cur_ptr = rec ? &rec_cur : NULL;
+    int first_pkt = 1;
+    int rc;
+
+    /* 0. Partial-page CoW KV/IK copy before any layer writes into forked pages */
+    if (plan->n_cow_ops > 0 && cfg->kv_k_pool[g] && cfg->kv_v_pool[g] && cfg->kv_ik_pool[g]) {
+        T4KaCowCopy *ka = (T4KaCowCopy *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaCowCopy));
+        if (!ka)
+            return -39;
+        ka->k_base = cfg->kv_k_pool[g];
+        ka->v_base = cfg->kv_v_pool[g];
+        ka->ik_base = cfg->kv_ik_pool[g];
+        ka->cow_ops = eng->vram_cow_ops[g];
+        ka->layer_stride_b = cfg->kv_layer_stride_b;
+        ka->n_ops = plan->n_cow_ops;
+        ka->n_layers = cfg->n_layers;
+        rc = step_emit(eng, g, T4K_KV_COW_COPY, ka, sizeof(*ka),
+                       plan->n_cow_ops * cfg->n_layers * 32u, 32u, 0u,
+                       first_pkt ? ENG_FENCE_SYS : ENG_FENCE_NOREL, pkt_ptr);
+        if (rc != 0)
+            return rc;
+        first_pkt = 0;
+    }
+
+    /* 1. Token embedding lookup [M_pad, H] FP32 */
+    {
+        T4KaEmbed *ka = (T4KaEmbed *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaEmbed));
+        if (!ka)
+            return -39;
+        ka->out_f32 = eng->hidden[g];
+        ka->embed_bf16 = cfg->embed_vram[g];
+        ka->tok_ids_ptr = eng->vram_tok_ids[g];
+        ka->M_pad = M_pad;
+        ka->dim = H;
+        rc = step_emit(eng, g, T4K_EMBED, ka, sizeof(*ka), M_pad * (H / 256u) * 64u, 64u, 0u,
+                       first_pkt ? ENG_FENCE_SYS : ENG_FENCE_NOREL, pkt_ptr);
+        if (rc != 0)
+            return rc;
+        first_pkt = 0;
+    }
+
+    /* 2. Initial input GemmaRMSNorm for layer 0 */
+    const T4LayerPtrs *l0 = eng->ops.get_layer(eng->ops.ctx, g, 0);
+    if (!l0)
+        return -10;
+    {
+        T4KaRmsNorm *ka = (T4KaRmsNorm *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaRmsNorm));
+        if (!ka)
+            return -39;
+        ka->y_out = eng->normed[g];
+        ka->x_in = eng->hidden[g];
+        ka->w_bf16 = l0->input_layernorm;
+        ka->dim = H;
+        ka->eps = T4_RMS_EPS_U32;
+        ka->M_pad = M_pad;
+        rc = step_emit(eng, g, T4K_RMSNORM, ka, sizeof(*ka), M_pad * 256u, 256u, 32u, 0, pkt_ptr);
+        if (rc != 0)
+            return rc;
+    }
+
+    /* 3. Layer loop (0 .. n_layers - 1) */
+    for (uint32_t l = 0; l < cfg->n_layers; l++) {
+        const T4LayerPtrs *lp = eng->ops.get_layer(eng->ops.ctx, g, l);
+        const T4LayerPtrs *next_lp = (l + 1u < cfg->n_layers)
+                                         ? eng->ops.get_layer(eng->ops.ctx, g, l + 1u)
+                                         : NULL;
+        if (!lp)
+            return -11;
+
+        /* 3a. Grouped Q/K/V/IQ/IK MXFP8 projection */
+        {
+            T4KaMxfp8GroupedQkv *ka =
+                (T4KaMxfp8GroupedQkv *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMxfp8GroupedQkv));
+            if (!ka)
+                return -39;
+            ka->q.out = eng->q_buf[g];
+            ka->q.w = lp->q_proj_w;
+            ka->q.s = lp->q_proj_s;
+            ka->q.x = eng->normed[g];
+            ka->q.N = q_dim;
+            ka->q.K = H;
+            ka->q.M_pad = M_pad;
+            ka->extra[0].out = eng->k_buf[g]; ka->extra[0].w = lp->k_proj_w; ka->extra[0].s = lp->k_proj_s; ka->extra[0].N = kv_dim;
+            ka->extra[1].out = eng->v_buf[g]; ka->extra[1].w = lp->v_proj_w; ka->extra[1].s = lp->v_proj_s; ka->extra[1].N = kv_dim;
+            ka->extra[2].out = eng->iq_buf[g]; ka->extra[2].w = lp->iq_w; ka->extra[2].s = lp->iq_s; ka->extra[2].N = T4_HEAD_DIM;
+            ka->extra[3].out = eng->ik_buf[g]; ka->extra[3].w = lp->ik_w; ka->extra[3].s = lp->ik_s; ka->extra[3].N = T4_HEAD_DIM;
+            rc = step_emit(eng, g, T4K_GEMM_LIN, ka, sizeof(*ka),
+                           (total_qkv_cols / 16u) * n_m_tiles * 256u, 256u, 8192u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        }
+
+        /* 3b. Combined Q/K/V + Index IQ/IK Norm, Partial RoPE, and Paged KV/IK Store */
+        {
+            T4KaQkRopeKv *ka =
+                (T4KaQkRopeKv *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaQkRopeKv));
+            if (!ka)
+                return -39;
+            ka->q_io = eng->q_buf[g];
+            ka->k_in = eng->k_buf[g];
+            ka->v_in = eng->v_buf[g];
+            ka->kv_cache_k = lp->kv_cache_k;
+            ka->kv_cache_v = lp->kv_cache_v;
+            ka->q_norm_w = lp->q_norm;
+            ka->k_norm_w = lp->k_norm;
+            ka->n_q = cfg->q_per_gpu;
+            ka->n_kv = cfg->kv_per_gpu;
+            ka->use_table = 1u;
+            eng_copy(ka->inv_freq, eng->inv_freq, sizeof(ka->inv_freq));
+            ka->iq_io = eng->iq_buf[g];
+            ka->ik_in = eng->ik_buf[g];
+            ka->index_cache = lp->index_cache;
+            ka->iq_norm_w = lp->iq_norm;
+            ka->ik_norm_w = lp->ik_norm;
+            ka->row_meta = eng->vram_row_meta[g];
+            ka->block_table = eng->vram_block_table[g];
+            ka->M_pad = M_pad;
+            ka->bt_stride = cfg->max_pages_req;
+            uint32_t heads_per_row = cfg->q_per_gpu + 2u * cfg->kv_per_gpu + 2u;
+            rc = step_emit(eng, g, T4K_QK_ROPE_KV, ka, sizeof(*ka),
+                           M_pad * heads_per_row * 32u, 32u, 0u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        }
+
+        /* 3c. Per-sequence Indexer Score + Streaming Top-15 (when any row has >= 16 completed blocks) */
+        if (plan->max_score_blocks >= 16u && plan->n_score_tiles > 0) {
+            T4KaIndexScore *ka_sc =
+                (T4KaIndexScore *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaIndexScore));
+            if (!ka_sc)
+                return -39;
+            ka_sc->iq = eng->iq_buf[g];
+            ka_sc->ik_cache = lp->index_cache;
+            ka_sc->scores = eng->scores[g];
+            ka_sc->row_meta = eng->vram_row_meta[g];
+            ka_sc->block_table = eng->vram_block_table[g];
+            ka_sc->n_tiles = plan->n_score_tiles;
+            ka_sc->iq_stride_b = T4_ROW_BYTES;
+            ka_sc->score_stride_b = T4_SCORE_STRIDE_BYTES;
+            ka_sc->max_blocks = plan->max_score_blocks;
+            ka_sc->bt_stride = cfg->max_pages_req;
+            ka_sc->tile_descs = eng->vram_score_tiles[g];
+            if (rec) {
+                if (rec->n_score >= T4_MAX_LAYERS)
+                    return -39;
+                rec->score_ka[rec->n_score] = ka_sc;
+                rec->score_gx[rec->n_score] =
+                    (uint32_t *)(uintptr_t)(rec->ib_va + (uint64_t)pkt_idx * 64u + 12u);
+                rec->n_score++;
+            }
+            rc = step_emit(eng, g, T4K_INDEX_SCORE, ka_sc, sizeof(*ka_sc),
+                           plan->n_score_tiles * plan->max_score_blocks * 256u, 256u, 512u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            T4KaIndexTopk *ka_tk =
+                (T4KaIndexTopk *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaIndexTopk));
+            if (!ka_tk)
+                return -39;
+            ka_tk->blocks = eng->topk_blocks[g];
+            ka_tk->scores = eng->scores[g];
+            ka_tk->row_meta = eng->vram_row_meta[g];
+            ka_tk->M_pad = M_pad;
+            ka_tk->score_stride_b = T4_SCORE_STRIDE_BYTES;
+            rc = step_emit(eng, g, T4K_INDEX_TOPK, ka_tk, sizeof(*ka_tk),
+                           M_pad * 512u, 512u, 29696u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        }
+
+        /* 3d. Paged GQA Heads + Split Merge */
+        {
+            T4KaGqaHeads *ka =
+                (T4KaGqaHeads *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaGqaHeads));
+            if (!ka)
+                return -39;
+            ka->out = eng->attn_out[g];
+            ka->q = eng->q_buf[g];
+            ka->kv_k = lp->kv_cache_k;
+            ka->kv_v = lp->kv_cache_v;
+            ka->partials = eng->partials[g];
+            ka->blocks = eng->topk_blocks[g];
+            ka->row_meta = eng->vram_row_meta[g];
+            ka->block_table = eng->vram_block_table[g];
+            ka->err_flag = eng->sh_err_flags + (uint64_t)g * 16u;
+            ka->M_pad = M_pad;
+            ka->n_q = cfg->q_per_gpu;
+            ka->n_kv = cfg->kv_per_gpu;
+            ka->grid_splits = plan->grid_splits;
+            ka->q_stride_b = T4_ROW_BYTES;
+            ka->bt_stride = cfg->max_pages_req;
+            if (rec) {
+                if (rec->n_gqa >= T4_MAX_LAYERS)
+                    return -39;
+                rec->gqa_ka[rec->n_gqa] = ka;
+                rec->gqa_gx[rec->n_gqa] =
+                    (uint32_t *)(uintptr_t)(rec->ib_va + (uint64_t)pkt_idx * 64u + 12u);
+                rec->n_gqa++;
+            }
+            rc = step_emit(eng, g, T4K_GQA_HEADS, ka, sizeof(*ka),
+                           M_pad * plan->grid_splits * 32u, 32u, 8192u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+            rc = step_emit(eng, g, T4K_GQA_MERGE, ka, sizeof(*ka),
+                           M_pad * cfg->q_per_gpu * 32u, 32u, 0u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        }
+
+        /* 3e. O Projection MXFP8 */
+        {
+            T4KaMxfp8Linear *ka =
+                (T4KaMxfp8Linear *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMxfp8Linear));
+            if (!ka)
+                return -39;
+            ka->out = eng->p_attn[g];
+            ka->w = lp->o_proj_w;
+            ka->s = lp->o_proj_s;
+            ka->x = eng->attn_out[g];
+            ka->N = H;
+            ka->K = q_dim;
+            ka->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_GEMM_LIN, ka, sizeof(*ka),
+                           (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        }
+
+        /* 3f. Fused Attention Lamport AR + Residual + Post-Attn GemmaRMSNorm */
+        rc = emit_lamport_ar(eng, g, M_pad,
+                             eng->hidden[g], eng->hidden[g], eng->p_attn[g],
+                             eng->normed[g], lp->post_attn_layernorm,
+                             0ull, 0ull, 0ull, local_ar_idx++,
+                             rec, rec_cur_ptr, pkt_ptr);
+        if (rc != 0)
+            return rc;
+
+        /* 3g. FFN: Dense MLP (layers < n_dense_layers) OR Shared + Grouped MoE */
+        if (!lp->is_moe) {
+            T4KaMxfp8Gate *ka_g =
+                (T4KaMxfp8Gate *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMxfp8Gate));
+            if (!ka_g)
+                return -39;
+            ka_g->out = eng->act_buf[g];
+            ka_g->wg = lp->mlp_gate_w;
+            ka_g->sg = lp->mlp_gate_s;
+            ka_g->wu = lp->mlp_up_w;
+            ka_g->su = lp->mlp_up_s;
+            ka_g->x = eng->normed[g];
+            ka_g->N = cfg->dense_inter_gpu;
+            ka_g->K = H;
+            ka_g->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_GEMM_GATE, ka_g, sizeof(*ka_g),
+                           (cfg->dense_inter_gpu / 16u) * n_m_tiles * 256u, 256u, 16384u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            T4KaMxfp8Linear *ka_d =
+                (T4KaMxfp8Linear *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMxfp8Linear));
+            if (!ka_d)
+                return -39;
+            ka_d->out = eng->p_ffn[g];
+            ka_d->w = lp->mlp_down_w;
+            ka_d->s = lp->mlp_down_s;
+            ka_d->x = eng->act_buf[g];
+            ka_d->N = H;
+            ka_d->K = cfg->dense_inter_gpu;
+            ka_d->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_GEMM_LIN, ka_d, sizeof(*ka_d),
+                           (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            uint64_t next_norm_out = next_lp ? eng->normed[g] : 0ull;
+            uint64_t next_norm_w = next_lp ? next_lp->input_layernorm : 0ull;
+            rc = emit_lamport_ar(eng, g, M_pad,
+                                 eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
+                                 next_norm_out, next_norm_w,
+                                 0ull, 0ull, 0ull, local_ar_idx++,
+                                 rec, rec_cur_ptr, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        } else {
+            /* Shared expert Gate+Up SwiGLU (waits for post-attn norm) + Router GEMV concurrently
+             * (NOBAR_NOREL: both read normed, write disjoint act_buf vs router_logits). */
+            T4KaMxfp8Gate *ka_sg =
+                (T4KaMxfp8Gate *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMxfp8Gate));
+            if (!ka_sg)
+                return -39;
+            ka_sg->out = eng->act_buf[g];
+            ka_sg->wg = lp->mlp_gate_w;
+            ka_sg->sg = lp->mlp_gate_s;
+            ka_sg->wu = lp->mlp_up_w;
+            ka_sg->su = lp->mlp_up_s;
+            ka_sg->x = eng->normed[g];
+            ka_sg->N = cfg->shared_inter_gpu;
+            ka_sg->K = H;
+            ka_sg->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_GEMM_GATE, ka_sg, sizeof(*ka_sg),
+                           (cfg->shared_inter_gpu / 16u) * n_m_tiles * 256u, 256u, 16384u,
+                           ENG_FENCE_NOREL, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            /* Router GEMV (128 experts, variable M_pad) overlaps with Shared Gate+Up! */
+            T4KaRouterGemv *ka_rg =
+                (T4KaRouterGemv *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaRouterGemv));
+            if (!ka_rg)
+                return -39;
+            ka_rg->y_out = eng->router_logits[g];
+            ka_rg->w_f32 = lp->router_w;
+            ka_rg->x = eng->normed[g];
+            ka_rg->M_exp = 128u;
+            ka_rg->K = H;
+            ka_rg->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_ROUTER_GEMV, ka_rg, sizeof(*ka_rg),
+                           128u * (M_pad / 8u) * 256u, 256u, 256u, ENG_FENCE_NOBAR_NOREL, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            /* Shared Down (barrier waits for BOTH Shared Gate+Up and Router GEMV!) */
+            T4KaMxfp8Linear *ka_sd =
+                (T4KaMxfp8Linear *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMxfp8Linear));
+            if (!ka_sd)
+                return -39;
+            ka_sd->out = eng->p_ffn[g];
+            ka_sd->w = lp->mlp_down_w;
+            ka_sd->s = lp->mlp_down_s;
+            ka_sd->x = eng->act_buf[g];
+            ka_sd->N = H;
+            ka_sd->K = cfg->shared_inter_gpu;
+            ka_sd->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_GEMM_LIN, ka_sd, sizeof(*ka_sd),
+                           (H / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_NOREL, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            /* Router Top-4 overlaps with Shared Down (NOBAR: reads completed router_logits,
+             * writes disjoint route_ids/route_w with AGENT release for MoE Group)! */
+            T4KaRouterTopk *ka_rt =
+                (T4KaRouterTopk *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaRouterTopk));
+            if (!ka_rt)
+                return -39;
+            ka_rt->local_ids = eng->route_ids[g];
+            ka_rt->local_w = eng->route_w[g];
+            ka_rt->logits = eng->router_logits[g];
+            ka_rt->bias = lp->router_bias;
+            ka_rt->ep_rank = g;
+            ka_rt->epg = cfg->experts_per_gpu;
+            ka_rt->routed_scale = T4_ROUTED_SCALE;
+            ka_rt->row_meta = eng->vram_row_meta[g];
+            ka_rt->M_pad = M_pad;
+            rc = step_emit(eng, g, T4K_ROUTER_TOPK, ka_rt, sizeof(*ka_rt),
+                           M_pad * 32u, 32u, 0u, ENG_FENCE_NOBAR, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            /* MoE Group (barrier waits for BOTH Shared Down and Router Top-4!) */
+            uint32_t waves = (M_pad + 31u) / 32u;
+            T4KaMoeGroup *ka_mg =
+                (T4KaMoeGroup *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMoeGroup));
+            if (!ka_mg)
+                return -39;
+            ka_mg->plan = eng->moe_plan[g];
+            ka_mg->ids = eng->route_ids[g];
+            ka_mg->rows = M_pad;
+            ka_mg->waves = waves;
+            rc = step_emit(eng, g, T4K_MOE_GROUP, ka_mg, sizeof(*ka_mg),
+                           waves * 32u, waves * 32u, 4096u, ENG_FENCE_AGENT, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            T4KaMoeW4a16 *ka_gu =
+                (T4KaMoeW4a16 *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMoeW4a16));
+            if (!ka_gu)
+                return -39;
+            ka_gu->out = eng->moe_gu[g];
+            ka_gu->w = lp->exp_w1_w;
+            ka_gu->s = lp->exp_w1_s;
+            ka_gu->w_up = lp->exp_w3_w;
+            ka_gu->s_up = lp->exp_w3_s;
+            ka_gu->x = eng->normed[g];
+            ka_gu->plan = eng->moe_plan[g];
+            rc = step_emit(eng, g, T4K_MOE_W4A16_GU, ka_gu, sizeof(*ka_gu),
+                           max_moe_tiles * 192u * 128u, 128u, 8192u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            T4KaMoeW4a16 *ka_dn =
+                (T4KaMoeW4a16 *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaMoeW4a16));
+            if (!ka_dn)
+                return -39;
+            ka_dn->out = eng->moe_dn[g];
+            ka_dn->w = lp->exp_w2_w;
+            ka_dn->s = lp->exp_w2_s;
+            ka_dn->x = eng->moe_gu[g];
+            ka_dn->plan = eng->moe_plan[g];
+            rc = step_emit(eng, g, T4K_MOE_W4A16_DN, ka_dn, sizeof(*ka_dn),
+                           max_moe_tiles * 384u * 128u, 128u, 4096u, 0, pkt_ptr);
+            if (rc != 0)
+                return rc;
+
+            /* Fused MoE Fold + Lamport AR + Residual + Next Input GemmaRMSNorm */
+            uint64_t next_norm_out = next_lp ? eng->normed[g] : 0ull;
+            uint64_t next_norm_w = next_lp ? next_lp->input_layernorm : 0ull;
+            rc = emit_lamport_ar(eng, g, M_pad,
+                                 eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
+                                 next_norm_out, next_norm_w,
+                                 eng->moe_dn[g], eng->moe_plan[g], eng->route_w[g],
+                                 local_ar_idx++,
+                                 rec, rec_cur_ptr, pkt_ptr);
+            if (rc != 0)
+                return rc;
+        }
+
+        /* 3h. Optional per-sequence aux tap capture (layers {3, 17, 31, 45, 59}) */
+        if (cfg->enable_dspark) {
+            int tap = tap_index_for_layer(cfg, l);
+            if (tap >= 0) {
+                uint32_t ring_slots = cfg->aux_ring_slots ? cfg->aux_ring_slots : 4096u;
+                T4KaAuxCapture *ka_ax =
+                    (T4KaAuxCapture *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaAuxCapture));
+                if (!ka_ax)
+                    return -39;
+                ka_ax->dst_base = eng->aux_rings[g] + (uint64_t)tap * T4_ROW_BYTES;
+                ka_ax->src_f32 = eng->hidden[g];
+                ka_ax->dim = H;
+                ka_ax->dst_row_bytes = 5u * T4_ROW_BYTES;
+                ka_ax->ring_mask = ring_slots - 1u;
+                ka_ax->row_meta = eng->vram_row_meta[g];
+                ka_ax->M_pad = M_pad;
+                ka_ax->aux_ring_stride_b = eng->aux_ring_stride_b;
+                rc = step_emit(eng, g, T4K_AUX_CAPTURE, ka_ax, sizeof(*ka_ax),
+                               M_pad * (H / 256u) * 64u, 64u, 0u, 0, pkt_ptr);
+                if (rc != 0)
+                    return rc;
+            }
+        }
+    }
+
+    /* 4. Final GemmaRMSNorm + Compacted LM-Head Gather + Local Argmax (only if n_head > 0) */
+    if (plan->n_head > 0) {
+        T4KaRmsNorm *ka_fn =
+            (T4KaRmsNorm *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaRmsNorm));
+        if (!ka_fn)
+            return -39;
+        ka_fn->y_out = eng->normed[g];
+        ka_fn->x_in = eng->hidden[g];
+        ka_fn->w_bf16 = cfg->final_norm_vram[g];
+        ka_fn->dim = H;
+        ka_fn->eps = T4_RMS_EPS_U32;
+        ka_fn->M_pad = M_pad;
+        rc = step_emit(eng, g, T4K_RMSNORM, ka_fn, sizeof(*ka_fn), M_pad * 256u, 256u, 32u, 0, pkt_ptr);
+        if (rc != 0)
+            return rc;
+
+        uint32_t h_shift = 0u;
+        while ((16u << h_shift) < plan->n_head && h_shift < 8u)
+            h_shift++;
+        T4KaLmHead *ka_lm =
+            (T4KaLmHead *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaLmHead));
+        if (!ka_lm)
+            return -39;
+        ka_lm->y_out = eng->lm_logits[g];
+        ka_lm->w_bf16 = cfg->lm_head_vram[g];
+        ka_lm->x = eng->normed[g];
+        ka_lm->M_vocab = cfg->vocab_local;
+        ka_lm->K = H;
+        ka_lm->head_gather = eng->vram_head_gather[g];
+        ka_lm->n_head = plan->n_head;
+        ka_lm->h_tile_shift = h_shift;
+        if (rec) {
+            rec->lm_ka = ka_lm;
+            rec->lm_gx = (uint32_t *)(uintptr_t)(rec->ib_va + (uint64_t)pkt_idx * 64u + 12u);
+        }
+        rc = step_emit(eng, g, T4K_LM_HEAD, ka_lm, sizeof(*ka_lm),
+                       (cfg->vocab_local / 16u) * (1u << h_shift) * 32u, 32u, 0u, 0, pkt_ptr);
+        if (rc != 0)
+            return rc;
+
+        T4KaArgmax *ka_am =
+            (T4KaArgmax *)step_karg_alloc(eng, g, rec, rec_cur_ptr, sizeof(T4KaArgmax));
+        if (!ka_am)
+            return -39;
+        ka_am->out_val = eng->sh_argmax_val[g];
+        ka_am->out_idx = eng->sh_argmax_idx[g];
+        ka_am->logits_in = eng->lm_logits[g];
+        ka_am->vocab_local = cfg->vocab_local;
+        ka_am->vocab_offset = g * cfg->vocab_local;
+        if (rec)
+            rec->am_gx = (uint32_t *)(uintptr_t)(rec->ib_va + (uint64_t)pkt_idx * 64u + 12u);
+        rc = step_emit(eng, g, T4K_ARGMAX, ka_am, sizeof(*ka_am),
+                       plan->n_head * 512u, 512u, 4096u, 1, pkt_ptr);
+        if (rc != 0)
+            return rc;
+    }
+
+    if (out_pkts)
+        *out_pkts = pkt_idx;
+    return 0;
+}
+
 int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *plan,
                         uint32_t *out_head_toks, float *out_head_logits) {
     if (!eng || !eng->initialized || !rt || !plan)
@@ -850,14 +1491,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     uint32_t ng = cfg->n_gpus;
     uint32_t v_total = ng * cfg->vocab_local;
     uint32_t M_pad = plan->m_pad;
-    uint32_t n_m_tiles = (M_pad + 15u) >> 4;
     uint32_t H = cfg->hidden;
-    uint32_t q_dim = cfg->q_per_gpu * T4_HEAD_DIM;
-    uint32_t kv_dim = cfg->kv_per_gpu * T4_HEAD_DIM;
-    uint32_t total_qkv_cols = q_dim + 2u * kv_dim + 2u * T4_HEAD_DIM;
-    uint32_t max_moe_tiles = (M_pad * 4u + cfg->experts_per_gpu * 15u) / 16u;
-    if (max_moe_tiles == 0)
-        max_moe_tiles = 1;
 
     /* Reject out-of-range input tokens before embedding lookup can read OOB. */
     if (v_total > 0u) {
@@ -968,424 +1602,166 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     }
     eng_flush_vram_writes(eng->vram_meta, ng);
 
-    /* Reset per-step kernarg ring cursors */
-    for (uint32_t g = 0; g < ng; g++)
-        eng->karg_cur[g] = eng->karg_base[g];
-
     uint32_t step_ar_base = eng->ar_call_idx;
-    int rc;
+    int rc = 0;
 
-    for (uint32_t g = 0; g < ng; g++) {
-        uint32_t local_ar_idx = step_ar_base;
-        int first_pkt = 1;
-
-        /* 0. Partial-page CoW KV/IK copy before any layer writes into forked pages */
-        if (plan->n_cow_ops > 0 && cfg->kv_k_pool[g] && cfg->kv_v_pool[g] && cfg->kv_ik_pool[g]) {
-            T4KaCowCopy *ka = (T4KaCowCopy *)karg_alloc(eng, g, sizeof(T4KaCowCopy));
-            ka->k_base = cfg->kv_k_pool[g];
-            ka->v_base = cfg->kv_v_pool[g];
-            ka->ik_base = cfg->kv_ik_pool[g];
-            ka->cow_ops = eng->vram_cow_ops[g];
-            ka->layer_stride_b = cfg->kv_layer_stride_b;
-            ka->n_ops = plan->n_cow_ops;
-            ka->n_layers = cfg->n_layers;
-            rc = eng_emit(eng, g, T4K_KV_COW_COPY, ka, sizeof(*ka),
-                          plan->n_cow_ops * cfg->n_layers * 32u, 32u, 0u,
-                          first_pkt ? ENG_FENCE_SYS : ENG_FENCE_NOREL);
-            if (rc != 0)
-                return rc;
-            first_pkt = 0;
+    if (eng->ib_cache && plan->n_cow_ops == 0u) {
+        T4IbCache *cache = (T4IbCache *)eng->ib_cache;
+        uint8_t has_score = (plan->max_score_blocks >= 16u && plan->n_score_tiles > 0u) ? 1u : 0u;
+        uint8_t has_head = (plan->n_head > 0u) ? 1u : 0u;
+        T4IbSlot *hit = NULL;
+        for (uint32_t si = 0; si < T4_IB_CACHE_SLOTS; si++) {
+            T4IbSlot *sl = &cache->slots[si];
+            if (sl->valid && sl->m_pad == M_pad && sl->has_score == has_score && sl->has_head == has_head) {
+                hit = sl;
+                break;
+            }
         }
+        if (hit) {
+            int score_dirty = has_score && (plan->n_score_tiles != hit->last_n_tiles ||
+                                            plan->max_score_blocks != hit->last_max_blocks);
+            int gqa_dirty = (plan->grid_splits != hit->last_grid_splits);
+            int ar_dirty = (ng > 1u && (uint8_t)(step_ar_base % 3u) != hit->ar_phase);
+            int head_dirty = has_head && (plan->n_head != hit->last_n_head);
 
-        /* 1. Token embedding lookup [M_pad, H] FP32 */
-        {
-            T4KaEmbed *ka = (T4KaEmbed *)karg_alloc(eng, g, sizeof(T4KaEmbed));
-            ka->out_f32 = eng->hidden[g];
-            ka->embed_bf16 = cfg->embed_vram[g];
-            ka->tok_ids_ptr = eng->vram_tok_ids[g];
-            ka->M_pad = M_pad;
-            ka->dim = H;
-            rc = eng_emit(eng, g, T4K_EMBED, ka, sizeof(*ka), M_pad * (H / 256u) * 64u, 64u, 0u,
-                          first_pkt ? ENG_FENCE_SYS : ENG_FENCE_NOREL);
-            if (rc != 0)
-                return rc;
-            first_pkt = 0;
-        }
-
-        /* 2. Initial input GemmaRMSNorm for layer 0 */
-        const T4LayerPtrs *l0 = eng->ops.get_layer(eng->ops.ctx, g, 0);
-        if (!l0)
-            return -10;
-        {
-            T4KaRmsNorm *ka = (T4KaRmsNorm *)karg_alloc(eng, g, sizeof(T4KaRmsNorm));
-            ka->y_out = eng->normed[g];
-            ka->x_in = eng->hidden[g];
-            ka->w_bf16 = l0->input_layernorm;
-            ka->dim = H;
-            ka->eps = T4_RMS_EPS_U32;
-            ka->M_pad = M_pad;
-            rc = eng_emit(eng, g, T4K_RMSNORM, ka, sizeof(*ka), M_pad * 256u, 256u, 32u, 0);
-            if (rc != 0)
-                return rc;
-        }
-
-        /* 3. Layer loop (0 .. n_layers - 1) */
-        for (uint32_t l = 0; l < cfg->n_layers; l++) {
-            const T4LayerPtrs *lp = eng->ops.get_layer(eng->ops.ctx, g, l);
-            const T4LayerPtrs *next_lp = (l + 1u < cfg->n_layers)
-                                             ? eng->ops.get_layer(eng->ops.ctx, g, l + 1u)
-                                             : NULL;
-            if (!lp)
-                return -11;
-
-            /* 3a. Grouped Q/K/V/IQ/IK MXFP8 projection */
-            {
-                T4KaMxfp8GroupedQkv *ka = (T4KaMxfp8GroupedQkv *)karg_alloc(eng, g, sizeof(T4KaMxfp8GroupedQkv));
-                ka->q.out = eng->q_buf[g];
-                ka->q.w = lp->q_proj_w;
-                ka->q.s = lp->q_proj_s;
-                ka->q.x = eng->normed[g];
-                ka->q.N = q_dim;
-                ka->q.K = H;
-                ka->q.M_pad = M_pad;
-                ka->extra[0].out = eng->k_buf[g]; ka->extra[0].w = lp->k_proj_w; ka->extra[0].s = lp->k_proj_s; ka->extra[0].N = kv_dim;
-                ka->extra[1].out = eng->v_buf[g]; ka->extra[1].w = lp->v_proj_w; ka->extra[1].s = lp->v_proj_s; ka->extra[1].N = kv_dim;
-                ka->extra[2].out = eng->iq_buf[g]; ka->extra[2].w = lp->iq_w; ka->extra[2].s = lp->iq_s; ka->extra[2].N = T4_HEAD_DIM;
-                ka->extra[3].out = eng->ik_buf[g]; ka->extra[3].w = lp->ik_w; ka->extra[3].s = lp->ik_s; ka->extra[3].N = T4_HEAD_DIM;
-                rc = eng_emit(eng, g, T4K_GEMM_LIN, ka, sizeof(*ka),
-                              (total_qkv_cols / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
-                if (rc != 0)
-                    return rc;
+            uint32_t sc_gx = 0u, gqa_gx = 0u, h_shift = 0u, lm_gx = 0u, am_gx = 0u;
+            if (score_dirty) {
+                sc_gx = plan->n_score_tiles * plan->max_score_blocks * 256u;
+                if (plan->n_score_tiles == 0u || plan->max_score_blocks == 0u ||
+                    sc_gx < 256u || (sc_gx % 256u) != 0u)
+                    return -36;
+            }
+            if (gqa_dirty) {
+                gqa_gx = M_pad * plan->grid_splits * 32u;
+                if (plan->grid_splits == 0u || gqa_gx < 32u || (gqa_gx % 32u) != 0u)
+                    return -36;
+            }
+            if (head_dirty) {
+                while ((16u << h_shift) < plan->n_head && h_shift < 8u)
+                    h_shift++;
+                lm_gx = (cfg->vocab_local / 16u) * (1u << h_shift) * 32u;
+                am_gx = plan->n_head * 512u;
+                if (plan->n_head == 0u || lm_gx < 32u || am_gx < 512u)
+                    return -36;
             }
 
-            /* 3b. Combined Q/K/V + Index IQ/IK Norm, Partial RoPE, and Paged KV/IK Store */
-            {
-                T4KaQkRopeKv *ka = (T4KaQkRopeKv *)karg_alloc(eng, g, sizeof(T4KaQkRopeKv));
-                ka->q_io = eng->q_buf[g];
-                ka->k_in = eng->k_buf[g];
-                ka->v_in = eng->v_buf[g];
-                ka->kv_cache_k = lp->kv_cache_k;
-                ka->kv_cache_v = lp->kv_cache_v;
-                ka->q_norm_w = lp->q_norm;
-                ka->k_norm_w = lp->k_norm;
-                ka->n_q = cfg->q_per_gpu;
-                ka->n_kv = cfg->kv_per_gpu;
-                ka->use_table = 1u;
-                eng_copy(ka->inv_freq, eng->inv_freq, sizeof(ka->inv_freq));
-                ka->iq_io = eng->iq_buf[g];
-                ka->ik_in = eng->ik_buf[g];
-                ka->index_cache = lp->index_cache;
-                ka->iq_norm_w = lp->iq_norm;
-                ka->ik_norm_w = lp->ik_norm;
-                ka->row_meta = eng->vram_row_meta[g];
-                ka->block_table = eng->vram_block_table[g];
-                ka->M_pad = M_pad;
-                ka->bt_stride = cfg->max_pages_req;
-                uint32_t heads_per_row = cfg->q_per_gpu + 2u * cfg->kv_per_gpu + 2u;
-                rc = eng_emit(eng, g, T4K_QK_ROPE_KV, ka, sizeof(*ka),
-                              M_pad * heads_per_row * 32u, 32u, 0u, 0);
-                if (rc != 0)
-                    return rc;
-            }
-
-            /* 3c. Per-sequence Indexer Score + Streaming Top-15 (when any row has >= 16 completed blocks) */
-            if (plan->max_score_blocks >= 16u && plan->n_score_tiles > 0) {
-                T4KaIndexScore *ka_sc = (T4KaIndexScore *)karg_alloc(eng, g, sizeof(T4KaIndexScore));
-                ka_sc->iq = eng->iq_buf[g];
-                ka_sc->ik_cache = lp->index_cache;
-                ka_sc->scores = eng->scores[g];
-                ka_sc->row_meta = eng->vram_row_meta[g];
-                ka_sc->block_table = eng->vram_block_table[g];
-                ka_sc->n_tiles = plan->n_score_tiles;
-                ka_sc->iq_stride_b = T4_ROW_BYTES;
-                ka_sc->score_stride_b = T4_SCORE_STRIDE_BYTES;
-                ka_sc->max_blocks = plan->max_score_blocks;
-                ka_sc->bt_stride = cfg->max_pages_req;
-                ka_sc->tile_descs = eng->vram_score_tiles[g];
-                rc = eng_emit(eng, g, T4K_INDEX_SCORE, ka_sc, sizeof(*ka_sc),
-                              plan->n_score_tiles * plan->max_score_blocks * 256u, 256u, 512u, 0);
-                if (rc != 0)
-                    return rc;
-
-                T4KaIndexTopk *ka_tk = (T4KaIndexTopk *)karg_alloc(eng, g, sizeof(T4KaIndexTopk));
-                ka_tk->blocks = eng->topk_blocks[g];
-                ka_tk->scores = eng->scores[g];
-                ka_tk->row_meta = eng->vram_row_meta[g];
-                ka_tk->M_pad = M_pad;
-                ka_tk->score_stride_b = T4_SCORE_STRIDE_BYTES;
-                rc = eng_emit(eng, g, T4K_INDEX_TOPK, ka_tk, sizeof(*ka_tk), M_pad * 512u, 512u, 29696u, 0);
-                if (rc != 0)
-                    return rc;
-            }
-
-            /* 3d. Paged GQA Heads + Split Merge */
-            {
-                T4KaGqaHeads *ka = (T4KaGqaHeads *)karg_alloc(eng, g, sizeof(T4KaGqaHeads));
-                ka->out = eng->attn_out[g];
-                ka->q = eng->q_buf[g];
-                ka->kv_k = lp->kv_cache_k;
-                ka->kv_v = lp->kv_cache_v;
-                ka->partials = eng->partials[g];
-                ka->blocks = eng->topk_blocks[g];
-                ka->row_meta = eng->vram_row_meta[g];
-                ka->block_table = eng->vram_block_table[g];
-                ka->err_flag = eng->sh_err_flags + (uint64_t)g * 16u;
-                ka->M_pad = M_pad;
-                ka->n_q = cfg->q_per_gpu;
-                ka->n_kv = cfg->kv_per_gpu;
-                ka->grid_splits = plan->grid_splits;
-                ka->q_stride_b = T4_ROW_BYTES;
-                ka->bt_stride = cfg->max_pages_req;
-                rc = eng_emit(eng, g, T4K_GQA_HEADS, ka, sizeof(*ka),
-                              M_pad * plan->grid_splits * 32u, 32u, 8192u, 0);
-                if (rc != 0)
-                    return rc;
-                rc = eng_emit(eng, g, T4K_GQA_MERGE, ka, sizeof(*ka),
-                              M_pad * cfg->q_per_gpu * 32u, 32u, 0u, 0);
-                if (rc != 0)
-                    return rc;
-            }
-
-            /* 3e. O Projection MXFP8 */
-            {
-                T4KaMxfp8Linear *ka = (T4KaMxfp8Linear *)karg_alloc(eng, g, sizeof(T4KaMxfp8Linear));
-                ka->out = eng->p_attn[g];
-                ka->w = lp->o_proj_w;
-                ka->s = lp->o_proj_s;
-                ka->x = eng->attn_out[g];
-                ka->N = H;
-                ka->K = q_dim;
-                ka->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_GEMM_LIN, ka, sizeof(*ka),
-                              (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
-                if (rc != 0)
-                    return rc;
-            }
-
-            /* 3f. Fused Attention Lamport AR + Residual + Post-Attn GemmaRMSNorm */
-            rc = emit_lamport_ar(eng, g, M_pad,
-                                 eng->hidden[g], eng->hidden[g], eng->p_attn[g],
-                                 eng->normed[g], lp->post_attn_layernorm,
-                                 0ull, 0ull, 0ull, local_ar_idx++);
-            if (rc != 0)
-                return rc;
-
-            /* 3g. FFN: Dense MLP (layers < n_dense_layers) OR Shared + Grouped MoE */
-            if (!lp->is_moe) {
-                T4KaMxfp8Gate *ka_g = (T4KaMxfp8Gate *)karg_alloc(eng, g, sizeof(T4KaMxfp8Gate));
-                ka_g->out = eng->act_buf[g];
-                ka_g->wg = lp->mlp_gate_w;
-                ka_g->sg = lp->mlp_gate_s;
-                ka_g->wu = lp->mlp_up_w;
-                ka_g->su = lp->mlp_up_s;
-                ka_g->x = eng->normed[g];
-                ka_g->N = cfg->dense_inter_gpu;
-                ka_g->K = H;
-                ka_g->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_GEMM_GATE, ka_g, sizeof(*ka_g),
-                              (cfg->dense_inter_gpu / 16u) * n_m_tiles * 256u, 256u, 16384u, 0);
-                if (rc != 0)
-                    return rc;
-
-                T4KaMxfp8Linear *ka_d = (T4KaMxfp8Linear *)karg_alloc(eng, g, sizeof(T4KaMxfp8Linear));
-                ka_d->out = eng->p_ffn[g];
-                ka_d->w = lp->mlp_down_w;
-                ka_d->s = lp->mlp_down_s;
-                ka_d->x = eng->act_buf[g];
-                ka_d->N = H;
-                ka_d->K = cfg->dense_inter_gpu;
-                ka_d->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_GEMM_LIN, ka_d, sizeof(*ka_d),
-                              (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
-                if (rc != 0)
-                    return rc;
-
-                uint64_t next_norm_out = next_lp ? eng->normed[g] : 0ull;
-                uint64_t next_norm_w = next_lp ? next_lp->input_layernorm : 0ull;
-                rc = emit_lamport_ar(eng, g, M_pad,
-                                     eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
-                                     next_norm_out, next_norm_w,
-                                     0ull, 0ull, 0ull, local_ar_idx++);
-                if (rc != 0)
-                    return rc;
-            } else {
-                /* Shared expert Gate+Up SwiGLU (waits for post-attn norm) + Router GEMV concurrently
-                 * (NOBAR_NOREL: both read normed, write disjoint act_buf vs router_logits). */
-                T4KaMxfp8Gate *ka_sg = (T4KaMxfp8Gate *)karg_alloc(eng, g, sizeof(T4KaMxfp8Gate));
-                ka_sg->out = eng->act_buf[g];
-                ka_sg->wg = lp->mlp_gate_w;
-                ka_sg->sg = lp->mlp_gate_s;
-                ka_sg->wu = lp->mlp_up_w;
-                ka_sg->su = lp->mlp_up_s;
-                ka_sg->x = eng->normed[g];
-                ka_sg->N = cfg->shared_inter_gpu;
-                ka_sg->K = H;
-                ka_sg->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_GEMM_GATE, ka_sg, sizeof(*ka_sg),
-                              (cfg->shared_inter_gpu / 16u) * n_m_tiles * 256u, 256u, 16384u,
-                              ENG_FENCE_NOREL);
-                if (rc != 0)
-                    return rc;
-
-                /* Router GEMV (128 experts, variable M_pad) overlaps with Shared Gate+Up! */
-                T4KaRouterGemv *ka_rg = (T4KaRouterGemv *)karg_alloc(eng, g, sizeof(T4KaRouterGemv));
-                ka_rg->y_out = eng->router_logits[g];
-                ka_rg->w_f32 = lp->router_w;
-                ka_rg->x = eng->normed[g];
-                ka_rg->M_exp = 128u;
-                ka_rg->K = H;
-                ka_rg->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_ROUTER_GEMV, ka_rg, sizeof(*ka_rg),
-                              128u * (M_pad / 8u) * 256u, 256u, 256u, ENG_FENCE_NOBAR_NOREL);
-                if (rc != 0)
-                    return rc;
-
-                /* Shared Down (barrier waits for BOTH Shared Gate+Up and Router GEMV!) */
-                T4KaMxfp8Linear *ka_sd = (T4KaMxfp8Linear *)karg_alloc(eng, g, sizeof(T4KaMxfp8Linear));
-                ka_sd->out = eng->p_ffn[g];
-                ka_sd->w = lp->mlp_down_w;
-                ka_sd->s = lp->mlp_down_s;
-                ka_sd->x = eng->act_buf[g];
-                ka_sd->N = H;
-                ka_sd->K = cfg->shared_inter_gpu;
-                ka_sd->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_GEMM_LIN, ka_sd, sizeof(*ka_sd),
-                              (H / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_NOREL);
-                if (rc != 0)
-                    return rc;
-
-                /* Router Top-4 overlaps with Shared Down (NOBAR: reads completed router_logits,
-                 * writes disjoint route_ids/route_w with AGENT release for MoE Group)! */
-                T4KaRouterTopk *ka_rt = (T4KaRouterTopk *)karg_alloc(eng, g, sizeof(T4KaRouterTopk));
-                ka_rt->local_ids = eng->route_ids[g];
-                ka_rt->local_w = eng->route_w[g];
-                ka_rt->logits = eng->router_logits[g];
-                ka_rt->bias = lp->router_bias;
-                ka_rt->ep_rank = g;
-                ka_rt->epg = cfg->experts_per_gpu;
-                ka_rt->routed_scale = T4_ROUTED_SCALE;
-                ka_rt->row_meta = eng->vram_row_meta[g];
-                ka_rt->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_ROUTER_TOPK, ka_rt, sizeof(*ka_rt),
-                              M_pad * 32u, 32u, 0u, ENG_FENCE_NOBAR);
-                if (rc != 0)
-                    return rc;
-
-                /* MoE Group (barrier waits for BOTH Shared Down and Router Top-4!) */
-                uint32_t waves = (M_pad + 31u) / 32u;
-                T4KaMoeGroup *ka_mg = (T4KaMoeGroup *)karg_alloc(eng, g, sizeof(T4KaMoeGroup));
-                ka_mg->plan = eng->moe_plan[g];
-                ka_mg->ids = eng->route_ids[g];
-                ka_mg->rows = M_pad;
-                ka_mg->waves = waves;
-                rc = eng_emit(eng, g, T4K_MOE_GROUP, ka_mg, sizeof(*ka_mg),
-                              waves * 32u, waves * 32u, 4096u, ENG_FENCE_AGENT);
-                if (rc != 0)
-                    return rc;
-
-                T4KaMoeW4a16 *ka_gu = (T4KaMoeW4a16 *)karg_alloc(eng, g, sizeof(T4KaMoeW4a16));
-                ka_gu->out = eng->moe_gu[g];
-                ka_gu->w = lp->exp_w1_w;
-                ka_gu->s = lp->exp_w1_s;
-                ka_gu->w_up = lp->exp_w3_w;
-                ka_gu->s_up = lp->exp_w3_s;
-                ka_gu->x = eng->normed[g];
-                ka_gu->plan = eng->moe_plan[g];
-                rc = eng_emit(eng, g, T4K_MOE_W4A16_GU, ka_gu, sizeof(*ka_gu),
-                              max_moe_tiles * 192u * 128u, 128u, 8192u, 0);
-                if (rc != 0)
-                    return rc;
-
-                T4KaMoeW4a16 *ka_dn = (T4KaMoeW4a16 *)karg_alloc(eng, g, sizeof(T4KaMoeW4a16));
-                ka_dn->out = eng->moe_dn[g];
-                ka_dn->w = lp->exp_w2_w;
-                ka_dn->s = lp->exp_w2_s;
-                ka_dn->x = eng->moe_gu[g];
-                ka_dn->plan = eng->moe_plan[g];
-                rc = eng_emit(eng, g, T4K_MOE_W4A16_DN, ka_dn, sizeof(*ka_dn),
-                              max_moe_tiles * 384u * 128u, 128u, 4096u, 0);
-                if (rc != 0)
-                    return rc;
-
-                /* Fused MoE Fold + Lamport AR + Residual + Next Input GemmaRMSNorm */
-                uint64_t next_norm_out = next_lp ? eng->normed[g] : 0ull;
-                uint64_t next_norm_w = next_lp ? next_lp->input_layernorm : 0ull;
-                rc = emit_lamport_ar(eng, g, M_pad,
-                                     eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
-                                     next_norm_out, next_norm_w,
-                                     eng->moe_dn[g], eng->moe_plan[g], eng->route_w[g],
-                                     local_ar_idx++);
-                if (rc != 0)
-                    return rc;
-            }
-
-            /* 3h. Optional per-sequence aux tap capture (layers {3, 17, 31, 45, 59}) */
-            if (cfg->enable_dspark) {
-                int tap = tap_index_for_layer(cfg, l);
-                if (tap >= 0) {
-                    uint32_t ring_slots = cfg->aux_ring_slots ? cfg->aux_ring_slots : 4096u;
-                    T4KaAuxCapture *ka_ax = (T4KaAuxCapture *)karg_alloc(eng, g, sizeof(T4KaAuxCapture));
-                    ka_ax->dst_base = eng->aux_rings[g] + (uint64_t)tap * T4_ROW_BYTES;
-                    ka_ax->src_f32 = eng->hidden[g];
-                    ka_ax->dim = H;
-                    ka_ax->dst_row_bytes = 5u * T4_ROW_BYTES;
-                    ka_ax->ring_mask = ring_slots - 1u;
-                    ka_ax->row_meta = eng->vram_row_meta[g];
-                    ka_ax->M_pad = M_pad;
-                    ka_ax->aux_ring_stride_b = eng->aux_ring_stride_b;
-                    rc = eng_emit(eng, g, T4K_AUX_CAPTURE, ka_ax, sizeof(*ka_ax),
-                                  M_pad * (H / 256u) * 64u, 64u, 0u, 0);
-                    if (rc != 0)
-                        return rc;
+            uint32_t msg_bytes = H * M_pad * 4u;
+            for (uint32_t g = 0; g < ng; g++) {
+                T4IbGpuRec *rec = &hit->gpu[g];
+                if ((has_score && rec->n_score != cfg->n_layers) || rec->n_gqa != cfg->n_layers ||
+                    (has_head && (!rec->lm_ka || !rec->lm_gx || !rec->am_gx)))
+                    return -38;
+                if (score_dirty) {
+                    for (uint32_t i = 0; i < rec->n_score; i++) {
+                        *(volatile uint32_t *)((uintptr_t)rec->score_ka[i] +
+                                               offsetof(T4KaIndexScore, n_tiles)) = plan->n_score_tiles;
+                        *(volatile uint32_t *)((uintptr_t)rec->score_ka[i] +
+                                               offsetof(T4KaIndexScore, max_blocks)) = plan->max_score_blocks;
+                        *(volatile uint32_t *)rec->score_gx[i] = sc_gx;
+                    }
+                }
+                if (gqa_dirty) {
+                    for (uint32_t i = 0; i < rec->n_gqa; i++) {
+                        *(volatile uint32_t *)((uintptr_t)rec->gqa_ka[i] +
+                                               offsetof(T4KaGqaHeads, grid_splits)) = plan->grid_splits;
+                        *(volatile uint32_t *)rec->gqa_gx[i] = gqa_gx;
+                    }
+                }
+                if (ar_dirty) {
+                    for (uint32_t i = 0; i < rec->n_ar; i++) {
+                        uint32_t c_idx = step_ar_base + i;
+                        *(volatile uint32_t *)rec->ar_cur[i] = ((c_idx % 3u) * 4u * msg_bytes);
+                        *(volatile uint32_t *)rec->ar_clr[i] = (((c_idx + 2u) % 3u) * 4u * msg_bytes);
+                    }
+                }
+                if (head_dirty) {
+                    *(volatile uint32_t *)((uintptr_t)rec->lm_ka +
+                                           offsetof(T4KaLmHead, n_head)) = plan->n_head;
+                    *(volatile uint32_t *)((uintptr_t)rec->lm_ka +
+                                           offsetof(T4KaLmHead, h_tile_shift)) = h_shift;
+                    *(volatile uint32_t *)rec->lm_gx = lm_gx;
+                    *(volatile uint32_t *)rec->am_gx = am_gx;
                 }
             }
+            if (score_dirty) {
+                hit->last_n_tiles = plan->n_score_tiles;
+                hit->last_max_blocks = plan->max_score_blocks;
+            }
+            if (gqa_dirty)
+                hit->last_grid_splits = plan->grid_splits;
+            if (ar_dirty)
+                hit->ar_phase = (uint8_t)(step_ar_base % 3u);
+            if (head_dirty)
+                hit->last_n_head = plan->n_head;
+            hit->last_use = ++cache->use_clock;
+
+            if (score_dirty || gqa_dirty || ar_dirty || head_dirty)
+                eng_flush_vram_writes(eng->karg_base, ng);
+            for (uint32_t g = 0; g < ng; g++)
+                eng->ops.enqueue_ib(eng->ops.ctx, g, hit->gpu[g].ib_va, hit->gpu[g].ib_dw);
+            eng->stat_ib_hits++;
+        } else {
+            /* Select free slot or LRU slot and record a fresh fixed-M_pad IB across all GPUs. */
+            T4IbSlot *sl = &cache->slots[0];
+            for (uint32_t si = 0; si < T4_IB_CACHE_SLOTS; si++) {
+                if (!cache->slots[si].valid) {
+                    sl = &cache->slots[si];
+                    break;
+                }
+                if (cache->slots[si].last_use < sl->last_use)
+                    sl = &cache->slots[si];
+            }
+            sl->valid = 0u;
+            for (uint32_t g = 0; g < ng; g++) {
+                T4IbGpuRec *rec = &sl->gpu[g];
+                rec->ib_dw = 0u;
+                rec->n_score = 0u;
+                rec->n_gqa = 0u;
+                rec->n_ar = 0u;
+                rec->lm_ka = NULL;
+                rec->lm_gx = NULL;
+                rec->am_gx = NULL;
+
+                eng->ops.ib_begin(eng->ops.ctx, g, rec->ib_va, T4_IB_MAX_BYTES);
+                uint32_t pkts = 0u;
+                rc = t4_emit_step_gpu(eng, plan, g, step_ar_base, rec, &pkts);
+                uint32_t dw = eng->ops.ib_end(eng->ops.ctx, g);
+                if (rc != 0)
+                    return rc;
+                if (dw == 0u || dw != pkts * 16u)
+                    return -38;
+                rec->ib_dw = dw;
+            }
+            sl->valid = 1u;
+            sl->m_pad = M_pad;
+            sl->has_score = has_score;
+            sl->has_head = has_head;
+            sl->ar_phase = (uint8_t)(step_ar_base % 3u);
+            sl->last_n_tiles = plan->n_score_tiles;
+            sl->last_max_blocks = plan->max_score_blocks;
+            sl->last_grid_splits = plan->grid_splits;
+            sl->last_n_head = plan->n_head;
+            sl->last_use = ++cache->use_clock;
+
+            eng_flush_vram_writes(eng->karg_base, ng);
+            for (uint32_t g = 0; g < ng; g++)
+                eng->ops.enqueue_ib(eng->ops.ctx, g, sl->gpu[g].ib_va, sl->gpu[g].ib_dw);
+            eng->stat_ib_misses++;
         }
-
-        /* 4. Final GemmaRMSNorm + Compacted LM-Head Gather + Local Argmax (only if n_head > 0) */
-        if (plan->n_head > 0) {
-            T4KaRmsNorm *ka_fn = (T4KaRmsNorm *)karg_alloc(eng, g, sizeof(T4KaRmsNorm));
-            ka_fn->y_out = eng->normed[g];
-            ka_fn->x_in = eng->hidden[g];
-            ka_fn->w_bf16 = cfg->final_norm_vram[g];
-            ka_fn->dim = H;
-            ka_fn->eps = T4_RMS_EPS_U32;
-            ka_fn->M_pad = M_pad;
-            rc = eng_emit(eng, g, T4K_RMSNORM, ka_fn, sizeof(*ka_fn), M_pad * 256u, 256u, 32u, 0);
-            if (rc != 0)
-                return rc;
-
-            uint32_t h_shift = 0u;
-            while ((16u << h_shift) < plan->n_head && h_shift < 8u)
-                h_shift++;
-            T4KaLmHead *ka_lm = (T4KaLmHead *)karg_alloc(eng, g, sizeof(T4KaLmHead));
-            ka_lm->y_out = eng->lm_logits[g];
-            ka_lm->w_bf16 = cfg->lm_head_vram[g];
-            ka_lm->x = eng->normed[g];
-            ka_lm->M_vocab = cfg->vocab_local;
-            ka_lm->K = H;
-            ka_lm->head_gather = eng->vram_head_gather[g];
-            ka_lm->n_head = plan->n_head;
-            ka_lm->h_tile_shift = h_shift;
-            rc = eng_emit(eng, g, T4K_LM_HEAD, ka_lm, sizeof(*ka_lm),
-                          (cfg->vocab_local / 16u) * (1u << h_shift) * 32u, 32u, 0u, 0);
-            if (rc != 0)
-                return rc;
-
-            T4KaArgmax *ka_am = (T4KaArgmax *)karg_alloc(eng, g, sizeof(T4KaArgmax));
-            ka_am->out_val = eng->sh_argmax_val[g];
-            ka_am->out_idx = eng->sh_argmax_idx[g];
-            ka_am->logits_in = eng->lm_logits[g];
-            ka_am->vocab_local = cfg->vocab_local;
-            ka_am->vocab_offset = g * cfg->vocab_local;
-            rc = eng_emit(eng, g, T4K_ARGMAX, ka_am, sizeof(*ka_am), plan->n_head * 512u, 512u, 4096u, 1);
+    } else {
+        /* Reset per-step transient kernarg ring cursors and emit live. */
+        for (uint32_t g = 0; g < ng; g++)
+            eng->karg_cur[g] = eng->karg_base[g];
+        for (uint32_t g = 0; g < ng; g++) {
+            rc = t4_emit_step_gpu(eng, plan, g, step_ar_base, NULL, NULL);
             if (rc != 0)
                 return rc;
         }
+        eng_flush_vram_writes(eng->karg_base, ng);
     }
 
     eng->ar_call_idx = step_ar_base + 2u * cfg->n_layers;
 
-    eng_flush_vram_writes(eng->karg_base, ng);
     if (eng->ops.sync_all(eng->ops.ctx) != 0) {
         eng_log_phase(eng, step_end, plan->m_valid, M_pad, -20);
         return -20;
@@ -1805,7 +2181,8 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             rc = emit_lamport_ar_with_inbox(eng, g, M_draft, eng->ds_ar_inbox,
                                             eng->hidden[g], eng->hidden[g], eng->p_attn[g],
                                             eng->normed[g], dlp->post_attn_layernorm,
-                                            0ull, 0ull, 0ull, local_ar_idx++);
+                                            0ull, 0ull, 0ull, local_ar_idx++,
+                                            NULL, NULL, NULL);
             if (rc != 0)
                 return rc;
 
@@ -1829,7 +2206,8 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
 
             rc = emit_lamport_ar_with_inbox(eng, g, M_draft, eng->ds_ar_inbox,
                                             eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
-                                            0ull, 0ull, 0ull, 0ull, 0ull, local_ar_idx++);
+                                            0ull, 0ull, 0ull, 0ull, 0ull, local_ar_idx++,
+                                            NULL, NULL, NULL);
             if (rc != 0)
                 return rc;
         }

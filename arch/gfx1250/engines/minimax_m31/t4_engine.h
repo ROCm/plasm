@@ -150,6 +150,11 @@ typedef struct {
     int64_t (*sync_all)(void *ctx);
     const T4LayerPtrs *(*get_layer)(void *ctx, uint32_t gpu, uint32_t layer_idx);
     const T4DraftLayerPtrs *(*get_draft_layer)(void *ctx, uint32_t gpu, uint32_t draft_layer_idx);
+    /* Optional AQL command replay buffer callbacks (NULL disables IB caching). */
+    uint64_t (*ib_alloc)(void *ctx, uint32_t gpu, uint64_t bytes);
+    void (*ib_begin)(void *ctx, uint32_t gpu, uint64_t ib_va, uint32_t max_bytes);
+    uint32_t (*ib_end)(void *ctx, uint32_t gpu);
+    void (*enqueue_ib)(void *ctx, uint32_t gpu, uint64_t ib_va, uint32_t ib_dw_count);
 } T4BackendOps;
 
 typedef struct {
@@ -257,6 +262,9 @@ typedef struct {
     uint64_t vram_block_table[T4_MAX_GPUS];  /* u32[max_reqs * max_pages_req] */
     uint32_t *bt_shadow;                     /* host shadow of vram_block_table (init 0xFFFFFFFF) */
     uint64_t stat_bt_writes;                 /* total block-table u32 entries written per GPU */
+    void *ib_cache;                          /* optional fixed-M_pad AQL command replay cache */
+    uint64_t stat_ib_hits;                   /* total forward steps replayed from cached IB */
+    uint64_t stat_ib_misses;                 /* total forward steps recorded into cached IB */
 
     /* Host-visible coherent GPU-write-only status & reduction buffers */
     uint64_t sh_err_flags;    /* u32[T4_MAX_GPUS * 4] */

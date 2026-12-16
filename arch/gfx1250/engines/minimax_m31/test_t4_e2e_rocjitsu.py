@@ -134,6 +134,10 @@ CB_ENQ = ctypes.CFUNCTYPE(
 CB_SYNC = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p)
 CB_LAYER = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
 CB_DLAYER = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
+CB_IB_ALLOC = ctypes.CFUNCTYPE(ctypes.c_uint64, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64)
+CB_IB_BEGIN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint32)
+CB_IB_END = ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32)
+CB_ENQ_IB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint64, ctypes.c_uint32)
 
 
 class T4BackendOps(ctypes.Structure):
@@ -150,6 +154,10 @@ class T4BackendOps(ctypes.Structure):
         ("sync_all", CB_SYNC),
         ("get_layer", CB_LAYER),
         ("get_draft_layer", CB_DLAYER),
+        ("ib_alloc", CB_IB_ALLOC),
+        ("ib_begin", CB_IB_BEGIN),
+        ("ib_end", CB_IB_END),
+        ("enqueue_ib", CB_ENQ_IB),
     ]
 
 
@@ -365,6 +373,8 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         shared_ranges = []
         step_disp_count = [0]
         first_disp_was_sys = []
+        ib_bufs = []
+        ib_state = {"rec": False, "va": 0, "dw": 0, "max_dw": 0, "replays": 0}
 
         @CB_ALLOC_VRAM
         def cb_alloc_vram(_ctx, _g, sz, _fl):
@@ -387,6 +397,19 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
             return b.va
 
         def _do_enq(desc_va, ka_va, gx, bx, lds, is_sys):
+            if ib_state["rec"]:
+                assert ib_state["dw"] + 16 <= ib_state["max_dw"]
+                pkt_va = ib_state["va"] + ib_state["dw"] * 4
+                hdr = 1 if (ib_state["dw"] == 0 or is_sys) else 0
+                ctypes.c_uint16.from_address(pkt_va + 0x00).value = hdr
+                ctypes.c_uint16.from_address(pkt_va + 0x02).value = 1
+                ctypes.c_uint16.from_address(pkt_va + 0x04).value = int(bx)
+                ctypes.c_uint32.from_address(pkt_va + 0x0C).value = int(gx)
+                ctypes.c_uint32.from_address(pkt_va + 0x1C).value = int(lds)
+                ctypes.c_uint64.from_address(pkt_va + 0x20).value = int(desc_va)
+                ctypes.c_uint64.from_address(pkt_va + 0x28).value = int(ka_va)
+                ib_state["dw"] += 16
+                return
             if step_disp_count[0] == 0:
                 first_disp_was_sys.append(is_sys)
             step_disp_count[0] += 1
@@ -401,6 +424,39 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         def cb_enq_sys(_ctx, _g, desc_va, ka_va, gx, bx, lds):
             _do_enq(desc_va, ka_va, gx, bx, lds, True)
 
+        @CB_IB_ALLOC
+        def cb_ib_alloc(_ctx, _g, sz):
+            buf = (ctypes.c_ubyte * int(sz))()
+            ib_bufs.append(buf)
+            return ctypes.addressof(buf)
+
+        @CB_IB_BEGIN
+        def cb_ib_begin(_ctx, _g, ib_va, max_bytes):
+            ib_state["rec"] = True
+            ib_state["va"] = int(ib_va)
+            ib_state["max_dw"] = int(max_bytes) // 4
+            ib_state["dw"] = 0
+
+        @CB_IB_END
+        def cb_ib_end(_ctx, _g):
+            ib_state["rec"] = False
+            ib_state["va"] = 0
+            return ib_state["dw"]
+
+        @CB_ENQ_IB
+        def cb_enq_ib(_ctx, _g, ib_va, ib_dw_count):
+            ib_state["replays"] += 1
+            n_pkts = int(ib_dw_count) // 16
+            for i in range(n_pkts):
+                pkt_va = int(ib_va) + i * 64
+                hdr = ctypes.c_uint16.from_address(pkt_va + 0x00).value
+                bx = ctypes.c_uint16.from_address(pkt_va + 0x04).value
+                gx = ctypes.c_uint32.from_address(pkt_va + 0x0C).value
+                lds = ctypes.c_uint32.from_address(pkt_va + 0x1C).value
+                desc_va = ctypes.c_uint64.from_address(pkt_va + 0x20).value
+                ka_va = ctypes.c_uint64.from_address(pkt_va + 0x28).value
+                _do_enq(desc_va, ka_va, gx, bx, lds, bool(hdr == 1))
+
         @CB_SYNC
         def cb_sync(_ctx):
             step_disp_count[0] = 0
@@ -414,7 +470,11 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         def cb_dlayer(_ctx, _g, _dl):
             return 0
 
-        ops = T4BackendOps(None, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh, cb_enq, cb_enq, cb_enq_sys, cb_enq, cb_enq, cb_sync, cb_layer, cb_dlayer)
+        ops = T4BackendOps(
+            None, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh,
+            cb_enq, cb_enq, cb_enq_sys, cb_enq, cb_enq, cb_sync, cb_layer, cb_dlayer,
+            cb_ib_alloc, cb_ib_begin, cb_ib_end, cb_enq_ib,
+        )
 
         ecfg = T4EngineConfig()
         ecfg.n_gpus = 1
@@ -572,4 +632,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         assert np.array_equal(restored_toks[0], c4_toks[0])
         assert len(first_disp_was_sys) >= 8 and all(first_disp_was_sys), (
             f"Every step must start with SYSTEM acquire fence after host VRAM writes: {first_disp_was_sys}"
+        )
+        assert ib_state["replays"] >= 7, (
+            f"Expected >= 7 IB-replayed non-CoW forward steps (record + patched hits), got {ib_state['replays']}"
         )

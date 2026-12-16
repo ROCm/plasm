@@ -43,9 +43,9 @@ typedef struct {
     uint32_t ar_seen[4];
     uint32_t ar_unfused_seen[4];
     uint32_t moe_fold_seen[4];
-    uint32_t ar_cur_slots[4][256];
-    uint32_t ar_clr_slots[4][256];
-    uint32_t ar_m_pad[4][256];
+    uint32_t ar_cur_slots[4][1024];
+    uint32_t ar_clr_slots[4][1024];
+    uint32_t ar_m_pad[4][1024];
     uint32_t mk_seen[4];
     uint32_t mk_cur_slots[4][32];
     uint32_t mk_clr_slots[4][32];
@@ -63,6 +63,16 @@ typedef struct {
     uint32_t router_topk_nobar_seen[4];
     uint32_t batch_disps[4];
     uint32_t vram_meta_checks[4];
+    int ib_rec_mode[4];
+    uint64_t ib_va[4];
+    uint32_t ib_max_dw[4];
+    uint32_t ib_dw_count[4];
+    uint32_t ib_replay_calls[4];
+    uint32_t last_score_max_blocks[4];
+    uint32_t last_score_gx[4];
+    uint32_t last_gqa_splits[4];
+    uint32_t last_gqa_gx[4];
+    uint32_t last_am_gx[4];
     T4LayerPtrs layers[4][60];
     T4DraftLayerPtrs dlayers[4][5];
     void *allocs[4096];
@@ -148,6 +158,8 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[4]); /* block_table */
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[8]); /* tile_descs */
         m->vram_meta_checks[g] += 3u;
+        m->last_score_max_blocks[g] = u[52 / 4];
+        m->last_score_gx[g] = gx;
     } else if (kid == T4K_INDEX_TOPK) {
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[2]); /* row_meta */
         m->vram_meta_checks[g]++;
@@ -155,6 +167,8 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[6]); /* row_meta */
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[7]); /* block_table */
         m->vram_meta_checks[g] += 2u;
+        m->last_gqa_splits[g] = u[84 / 4];
+        m->last_gqa_gx[g] = gx;
     } else if (kid == T4K_ROUTER_GEMV) {
         CHECK(is_sys == 4); /* NOBAR_NOREL concurrent with Shared Gate+Up */
         m->router_gemv_nobar_seen[g]++;
@@ -169,7 +183,7 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->ar_unfused_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR) {
         uint32_t idx = m->ar_seen[g]++;
-        CHECK(idx < 256u);
+        CHECK(idx < 1024u);
         uint32_t M_pad = u[0xA4 / 4];
         uint32_t N = u[0x58 / 4];
         uint32_t slot_stride = 4u * N * M_pad * 4u;
@@ -186,6 +200,8 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->vram_meta_checks[g]++;
         m->lm_head_seen[g]++;
         m->lm_head_n_head[g] = u[0x28 / 4];
+    } else if (kid == T4K_ARGMAX) {
+        m->last_am_gx[g] = gx;
     } else if (kid == T4K_DS_FC) {
         const DsparkFcKernarg *kf = (const DsparkFcKernarg *)(uintptr_t)ka_va;
         if ((kf->flags & 2u) != 0u) {
@@ -227,20 +243,81 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     }
 }
 
+static void emit_or_rec(MockCtx *m, uint32_t g, uint64_t d, uint64_t k,
+                        uint32_t gx, uint32_t bx, uint32_t lds, int fence) {
+    CHECK(g < 4u);
+    if (m->ib_rec_mode[g]) {
+        CHECK(m->ib_dw_count[g] + 16u <= m->ib_max_dw[g]);
+        uint8_t *pkt = (uint8_t *)(uintptr_t)(m->ib_va[g] + (uint64_t)m->ib_dw_count[g] * 4u);
+        memset(pkt, 0, 64u);
+        uint16_t hdr = (m->ib_dw_count[g] == 0u) ? 1u : (uint16_t)fence;
+        uint16_t setup = 1u;
+        uint16_t wg_x = (uint16_t)bx;
+        memcpy(pkt + 0x00, &hdr, 2u);
+        memcpy(pkt + 0x02, &setup, 2u);
+        memcpy(pkt + 0x04, &wg_x, 2u);
+        memcpy(pkt + 0x0C, &gx, 4u);
+        memcpy(pkt + 0x1C, &lds, 4u);
+        memcpy(pkt + 0x20, &d, 8u);
+        memcpy(pkt + 0x28, &k, 8u);
+        m->ib_dw_count[g] += 16u;
+        return;
+    }
+    record_dispatch(m, g, d, k, gx, bx, lds, fence);
+}
+
 static void cb_enq(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
-    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 2);
+    emit_or_rec((MockCtx *)ctx, g, d, k, gx, bx, l, 2);
 }
 static void cb_enq_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
-    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 0);
+    emit_or_rec((MockCtx *)ctx, g, d, k, gx, bx, l, 0);
 }
 static void cb_enq_sys(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
-    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 1);
+    emit_or_rec((MockCtx *)ctx, g, d, k, gx, bx, l, 1);
 }
 static void cb_enq_nb(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
-    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 3);
+    emit_or_rec((MockCtx *)ctx, g, d, k, gx, bx, l, 3);
 }
 static void cb_enq_nb_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
-    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 4);
+    emit_or_rec((MockCtx *)ctx, g, d, k, gx, bx, l, 4);
+}
+static uint64_t cb_ib_alloc(void *ctx, uint32_t g, uint64_t bytes) {
+    (void)g;
+    return mock_alloc((MockCtx *)ctx, bytes);
+}
+static void cb_ib_begin(void *ctx, uint32_t g, uint64_t ib_va, uint32_t max_bytes) {
+    MockCtx *m = (MockCtx *)ctx;
+    CHECK(g < 4u);
+    m->ib_rec_mode[g] = 1;
+    m->ib_va[g] = ib_va;
+    m->ib_max_dw[g] = max_bytes >> 2;
+    m->ib_dw_count[g] = 0u;
+}
+static uint32_t cb_ib_end(void *ctx, uint32_t g) {
+    MockCtx *m = (MockCtx *)ctx;
+    CHECK(g < 4u);
+    m->ib_rec_mode[g] = 0;
+    m->ib_va[g] = 0u;
+    return m->ib_dw_count[g];
+}
+static void cb_enqueue_ib(void *ctx, uint32_t g, uint64_t ib_va, uint32_t ib_dw_count) {
+    MockCtx *m = (MockCtx *)ctx;
+    CHECK(g < 4u && ib_va != 0u && (ib_dw_count % 16u) == 0u && ib_dw_count > 0u);
+    m->ib_replay_calls[g]++;
+    uint32_t n_pkts = ib_dw_count / 16u;
+    for (uint32_t i = 0; i < n_pkts; i++) {
+        const uint8_t *pkt = (const uint8_t *)(uintptr_t)(ib_va + (uint64_t)i * 64u);
+        uint16_t hdr = 0, wg_x = 0;
+        uint32_t gx = 0, lds = 0;
+        uint64_t desc_va = 0, ka_va = 0;
+        memcpy(&hdr, pkt + 0x00, 2u);
+        memcpy(&wg_x, pkt + 0x04, 2u);
+        memcpy(&gx, pkt + 0x0C, 4u);
+        memcpy(&lds, pkt + 0x1C, 4u);
+        memcpy(&desc_va, pkt + 0x20, 8u);
+        memcpy(&ka_va, pkt + 0x28, 8u);
+        record_dispatch(m, g, desc_va, ka_va, gx, (uint32_t)wg_x, lds, (int)hdr);
+    }
 }
 
 static int64_t cb_sync(void *ctx) {
@@ -298,7 +375,7 @@ int main(void) {
     mock.inject_ar_timeout_rank = -1;
     mock.inject_mk_timeout_rank = -1;
     mock.inject_mk_mismatch_rank = -1;
-    mock.cap = 32768u;
+    mock.cap = 65536u;
     mock.log = (RecDisp *)calloc(mock.cap, sizeof(RecDisp));
     CHECK(mock.log != NULL);
 
@@ -409,7 +486,8 @@ int main(void) {
 
     T4BackendOps ops = {
         &mock, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh,
-        cb_enq, cb_enq_nr, cb_enq_sys, cb_enq_nb, cb_enq_nb_nr, cb_sync, cb_layer, cb_dlayer
+        cb_enq, cb_enq_nr, cb_enq_sys, cb_enq_nb, cb_enq_nb_nr, cb_sync, cb_layer, cb_dlayer,
+        cb_ib_alloc, cb_ib_begin, cb_ib_end, cb_enqueue_ib
     };
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
@@ -474,10 +552,12 @@ int main(void) {
         }
     }
 
-    /* Verify small-M (M_pad=16 < 32) target path exercises unfused 24-WG/row AR + k_moe_fold + RMSNorm
-     * and passes every packet against its real compiled 64-byte HSA descriptor.
+    /* Verify small-M (M_pad=16 < 32) target path exercises unfused 24-WG/row AR + k_moe_fold + RMSNorm,
+     * fixed-M_pad IB record + in-place patch + replay, and passes every replayed packet against its
+     * real compiled 64-byte HSA descriptor.
      * Also verify incremental block-table delta writes: s0's pages are unchanged -> 0 new writes,
      * then mutating one page writes exactly 1 entry across all 4 GPUs! */
+    CHECK(eng.stat_ib_misses == 0u && eng.stat_ib_hits == 0u); /* CoW step bypassed IB cache */
     uint64_t bt_w_after_step1 = eng.stat_bt_writes;
     CHECK(bt_w_after_step1 > 0u);
     t4_cancel_request(&rt, (uint32_t)s1);
@@ -486,8 +566,10 @@ int main(void) {
     CHECK(t4_build_step(&rt, &plan) == 0);
     CHECK(plan.m_pad == 16u);
     CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_ib_misses == 1u && eng.stat_ib_hits == 0u);
     CHECK(eng.stat_bt_writes == bt_w_after_step1); /* unchanged pages: 0 VRAM writes! */
     for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.ib_replay_calls[g] == 1u);
         CHECK(mock.ar_unfused_seen[g] == 120u); /* 2 ARs x 60 layers */
         CHECK(mock.moe_fold_seen[g] == 57u);    /* 57 MoE layers */
         CHECK(mock.vram_meta_checks[g] > 500u); /* every kernel-read table verified in local VRAM */
@@ -495,18 +577,77 @@ int main(void) {
         const uint32_t *vbt = (const uint32_t *)(uintptr_t)eng.vram_block_table[g];
         CHECK(vbt[(uint64_t)s0 * ecfg.max_pages_req + 0u] == rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u]);
     }
-    /* Force a single page change (CoW / page swap) on s0 -> MUST write exactly 1 block-table entry! */
+    /* Force a single page change (CoW / page swap) on s0 -> MUST write exactly 1 block-table entry
+     * AND replay from cached IB! */
     uint32_t orig_s0_p0 = rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u];
     rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u] = orig_s0_p0 ^ 1u;
     CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_ib_misses == 1u && eng.stat_ib_hits == 1u);
     CHECK(eng.stat_bt_writes == bt_w_after_step1 + 1u);
     for (uint32_t g = 0; g < 4u; g++) {
         const uint32_t *vbt = (const uint32_t *)(uintptr_t)eng.vram_block_table[g];
         CHECK(vbt[(uint64_t)s0 * ecfg.max_pages_req + 0u] == (orig_s0_p0 ^ 1u));
     }
+    /* Restore page and mutate grid_splits + n_head on IB hit -> MUST patch GQA + LM-head + Argmax in-place! */
     rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u] = orig_s0_p0;
-    CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    T4StepPlan patched_plan = plan;
+    patched_plan.grid_splits = 4u;
+    patched_plan.n_head = 3u;
+    CHECK(t4_engine_exec_step(&eng, &rt, &patched_plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_ib_misses == 1u && eng.stat_ib_hits == 2u);
     CHECK(eng.stat_bt_writes == bt_w_after_step1 + 2u);
+    for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.ib_replay_calls[g] == 3u);
+        CHECK(mock.last_gqa_splits[g] == 4u);
+        CHECK(mock.last_gqa_gx[g] == 16u * 4u * 32u);
+        CHECK(mock.lm_head_n_head[g] == 3u);
+        CHECK(mock.last_am_gx[g] == 3u * 512u);
+    }
+    /* Exercise IB record + score-patch hit (has_score=1: max_score_blocks 16 -> 20, n_score_tiles 1 -> 2). */
+    T4StepPlan score_plan = plan;
+    score_plan.max_score_blocks = 16u;
+    score_plan.n_score_tiles = 1u;
+    score_plan.score_tiles[0] = (T4ScoreTileDesc){0u, 8u, (uint32_t)s0, 16u};
+    CHECK(t4_engine_exec_step(&eng, &rt, &score_plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_ib_misses == 2u && eng.stat_ib_hits == 2u);
+    score_plan.max_score_blocks = 20u;
+    score_plan.n_score_tiles = 2u;
+    score_plan.score_tiles[0] = (T4ScoreTileDesc){0u, 4u, (uint32_t)s0, 20u};
+    score_plan.score_tiles[1] = (T4ScoreTileDesc){4u, 4u, (uint32_t)s0, 20u};
+    CHECK(t4_engine_exec_step(&eng, &rt, &score_plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_ib_misses == 2u && eng.stat_ib_hits == 3u);
+    for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.ib_replay_calls[g] == 5u);
+        CHECK(mock.last_score_max_blocks[g] == 20u);
+        CHECK(mock.last_score_gx[g] == 2u * 20u * 256u);
+    }
+    /* Verify large fixed-M_pad steps (M_pad=128 and M_pad=256) record and replay cleanly in IB cache. */
+    {
+        T4StepPlan big_plan = plan;
+        big_plan.m_valid = 128u;
+        big_plan.m_pad = 128u;
+        for (uint32_t r = 0; r < 128u; r++) {
+            big_plan.tok_ids[r] = 100u + r;
+            big_plan.row_meta[r] = plan.row_meta[0];
+        }
+        CHECK(t4_engine_exec_step(&eng, &rt, &big_plan, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_misses == 3u && eng.stat_ib_hits == 3u);
+        CHECK(t4_engine_exec_step(&eng, &rt, &big_plan, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_misses == 3u && eng.stat_ib_hits == 4u);
+
+        big_plan.m_valid = 256u;
+        big_plan.m_pad = 256u;
+        for (uint32_t r = 128u; r < 256u; r++) {
+            big_plan.tok_ids[r] = 100u + r;
+            big_plan.row_meta[r] = plan.row_meta[0];
+        }
+        CHECK(t4_engine_exec_step(&eng, &rt, &big_plan, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_misses == 4u && eng.stat_ib_hits == 4u);
+        CHECK(t4_engine_exec_step(&eng, &rt, &big_plan, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_misses == 4u && eng.stat_ib_hits == 5u);
+        for (uint32_t g = 0; g < 4u; g++)
+            CHECK(mock.ib_replay_calls[g] == 9u);
+    }
 
 #if MM_DSPARK
     /* Re-admit 3 more decodes to verify batched draft at C=1, C=2, C=3, C=4 (all 71 pkts + 1 sync!)
@@ -540,7 +681,7 @@ int main(void) {
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
-        CHECK(mock.ar_unfused_seen[g] == 360u + 50u); /* 3 small-M target steps x 120 + 5 draft rounds x 10 */
+        CHECK(mock.ar_unfused_seen[g] == 600u + 50u); /* 5 small-M target steps x 120 + 5 draft rounds x 10 */
         CHECK(mock.ds_agent_seen[g] > 0u);            /* draft RoPE/Attn use AGENT fence */
         CHECK(mock.ds_fc_ind_seen[g] == 3u);          /* 3 rounds had unprojected ctx rows */
         CHECK(mock.mk_seen[g] == 5u);

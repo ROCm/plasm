@@ -66,6 +66,10 @@ extern void kfd_mgpu_enqueue_nobar(uint32_t gpu, uint64_t desc_va, uint64_t kern
 extern void kfd_mgpu_enqueue_nobar_norel(uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
                                          uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
 extern int64_t kfd_mgpu_sync_all(void);
+extern uint64_t kfd_mgpu_ib_alloc(uint32_t gpu, uint64_t bytes);
+extern void kfd_mgpu_ib_begin(uint32_t gpu, uint64_t ib_va, uint32_t max_bytes);
+extern uint32_t kfd_mgpu_ib_end(uint32_t gpu);
+extern void kfd_mgpu_enqueue_ib(uint32_t gpu, uint64_t ib_va, uint32_t ib_dw_count);
 extern int kfd_mgpu_get_fd(void);
 extern void kfd_mgpu_queue_snapshot(uint32_t gpu, uint64_t *out3);
 
@@ -493,6 +497,22 @@ static const T4DraftLayerPtrs *kfd_cb_dlayer(void *ctx, uint32_t g, uint32_t dl)
     (void)ctx;
     return (const T4DraftLayerPtrs *)st_get_layer(g, 60u + dl);
 }
+static uint64_t kfd_cb_ib_alloc(void *ctx, uint32_t g, uint64_t bytes) {
+    (void)ctx;
+    return kfd_mgpu_ib_alloc(g, bytes);
+}
+static void kfd_cb_ib_begin(void *ctx, uint32_t g, uint64_t ib_va, uint32_t max_bytes) {
+    (void)ctx;
+    kfd_mgpu_ib_begin(g, ib_va, max_bytes);
+}
+static uint32_t kfd_cb_ib_end(void *ctx, uint32_t g) {
+    (void)ctx;
+    return kfd_mgpu_ib_end(g);
+}
+static void kfd_cb_enqueue_ib(void *ctx, uint32_t g, uint64_t ib_va, uint32_t ib_dw_count) {
+    (void)ctx;
+    kfd_mgpu_enqueue_ib(g, ib_va, ib_dw_count);
+}
 
 /* --- Per-connection state --- */
 
@@ -676,6 +696,10 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
         kfd_cb_sync,
         kfd_cb_layer,
         kfd_cb_dlayer,
+        kfd_cb_ib_alloc,
+        kfd_cb_ib_begin,
+        kfd_cb_ib_end,
+        kfd_cb_enqueue_ib,
     };
     if (t4_engine_init(&g_t4_eng, &ecfg, &ops) != 0)
         return -4;
