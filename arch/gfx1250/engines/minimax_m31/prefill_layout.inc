@@ -1,5 +1,9 @@
 ; Shared by the SPX host and prefill kernels. Each stride is in bytes.
-%define MM_ROW_BITS 3
+%ifdef MM_TILE64
+    %define MM_ROW_BITS 6
+%else
+    %define MM_ROW_BITS 3
+%endif
 %define MM_ROWS (1 << MM_ROW_BITS)
 %ifdef MM_BF16_ACT
 %define ACT_SHIFT 1

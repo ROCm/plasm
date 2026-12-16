@@ -17,7 +17,7 @@ extern unsigned forward_prompt(const unsigned *, unsigned);
 static Packet rings[RANKS][RING];
 static uint64_t queues[RANKS][17], signals[RANKS][2];
 static unsigned inject_timeout;
-static unsigned char arena[64 << 20] __attribute__((aligned(4096)));
+static unsigned char arena[(MM_CHUNK_PREFILL ? 256 : 64) << 20] __attribute__((aligned(4096)));
 static size_t used;
 static unsigned position, steps, wraps;
 
@@ -30,7 +30,7 @@ void *kfd_mgpu_alloc_shared(size_t n) {
 void *kfd_mgpu_alloc_vram(unsigned g, size_t n) {
     CHECK(g < RANKS);
     // Cache contents are never accessed on the host. Give each one a unique address.
-    return kfd_mgpu_alloc_shared(n > (1 << 24) ? 4096 : n);
+    return kfd_mgpu_alloc_shared(n > (1 << (MM_CHUNK_PREFILL ? 25 : 24)) ? 4096 : n);
 }
 void *kfd_mgpu_alloc_vram_p2p(unsigned g, size_t n) { return kfd_mgpu_alloc_vram(g, n); }
 void *kfd_mgpu_ib_alloc(unsigned g, size_t n) { return kfd_mgpu_alloc_vram(g, n); }
@@ -46,6 +46,123 @@ int kfd_mgpu_init(unsigned n) {
     return 0;
 }
 void kfd_mgpu_fini(void) {}
+enum { SCRATCH_ROWS = MM_CHUNK_PREFILL ? 64 : ROWS };
+static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g) {
+    const Packet *first = &ctx->ring[start];
+    const uint32_t *attention = NULL, *score = NULL, *plan = NULL, *qkv = NULL, *qk = NULL,
+                   *index = NULL, *router = NULL;
+    unsigned layers_seen = 0, ar = 0, plans = 0, rope = 0, linear = 0, gate = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const Packet *p = &ctx->ring[(start + i) % RING];
+        unsigned kid = (p->code - first->code) / SLOT;
+        const uint32_t *a = p->args;
+        CHECK(kid < KERNELS && p->code == first->code + kid * SLOT);
+        CHECK(a && !((uintptr_t)a % 64) && !p->completion && !p->private_bytes);
+        CHECK(p->block && p->grid && !(p->grid % p->block));
+        switch (kid) {
+        case 0:
+            CHECK(!i && p->grid == 64 * 1536 && p->block == 64);
+            for (unsigned j = 0; j < 64; j++)
+                CHECK(a[6 + j] == position + j);
+            break;
+        case 2: {
+            CHECK(p->block == 128 && p->lds == 6400 && p->grid == a[8] * 128);
+            CHECK(a[4] == 64 && a[6] == 12288 && !a[9] && address(a, 8));
+            CHECK(address(a, 0) == (uintptr_t)(a + 16));
+            unsigned n = 0;
+            CHECK(a[7] == (linear % 3 ? 1u : 5u));
+            for (unsigned j = 0; j < a[7]; j++) {
+                const uint32_t *proj = a + 16 + 8 * j;
+                CHECK(address(proj, 0) && proj[7] == 12288);
+                CHECK(proj[6] == (linear % 3 ? 6144u : j ? 128u : 2048u));
+                n += proj[6] / 64;
+            }
+            CHECK(n == a[8]);
+            if (!(linear % 3))
+                qkv = a + 16;
+            linear++;
+            break;
+        }
+        case 12:
+            CHECK(p->block == 128 && p->lds == 6400 && p->grid == a[13] / 64 * 128);
+            CHECK(a[12] == 64 && a[14] == 6144 && a[15] == 12288 && a[16] == 12288);
+            gate++;
+            break;
+        case QK:
+            CHECK(qkv && a[14] == position);
+            if (rope % 2)
+                index = a;
+            else
+                qk = a;
+            CHECK(p->grid == 64 * 32 * (rope % 2 ? 2 : 18));
+            rope++;
+            break;
+        case SCORE: {
+            unsigned blocks = (position + 63) / 128;
+            CHECK(p->block == 128 && p->lds == 4096 && p->grid == 128 * (blocks < 16 ? 1 : blocks));
+            CHECK(qk && index && qkv && address(qkv, 0) == address(qk, 0));
+            CHECK(address(qkv, 32) == address(qk, 8) && address(qkv, 64) == address(qk, 16));
+            CHECK(address(qkv, 96) == address(index, 0) && address(qkv, 128) == address(index, 8));
+            CHECK(address(a, 0) == address(index, 0) && address(a, 8) == address(index, 24));
+            CHECK(a[10] == 64 && a[11] == 12288 && a[12] == 32768 && a[13] == 8192);
+            score = a;
+            break;
+        }
+        case TOPK:
+            CHECK(score && address(a, 8) == address(score, 16) &&
+                  address(a, 16) == address(score, 24));
+            CHECK(a[6] == 64 && a[7] == 32768 && p->grid == 64 * 256 && p->lds == 64);
+            break;
+        case GQA: {
+            CHECK(score && !attention && address(a, 48) == address(score, 24));
+            CHECK(p->grid == 64 * 64 * 16 * 32 && p->block == 32 && a[18] == 64 && a[21] == 64);
+            const uint32_t *meta = (const uint32_t *)address(a, 48);
+            for (unsigned j = 0; j < 64; j++, meta += 4) {
+                unsigned t = position + j;
+                CHECK(meta[0] == t && !meta[1] && meta[2] == t / 128);
+                CHECK(meta[3] == (t < 2048 ? t / 32 + 1 : 61 + (t % 128) / 32));
+            }
+            attention = a;
+            break;
+        }
+        case MERGE:
+            CHECK(a == attention && p->grid == 64 * 16 * 32 && p->block == 32);
+            attention = score = NULL;
+            layers_seen++;
+            break;
+        case ROUTER:
+            router = a;
+            break;
+        case GROUP:
+            CHECK(router && address(a, 8) == address(router, 0));
+            CHECK(p->grid == 64 && p->block == 64 && p->lds == 4096 && a[4] == 64 && a[5] == 2);
+            plan = a;
+            plans++;
+            break;
+        case GATE_UP:
+        case DOWN:
+            CHECK(plan && address(a, 48) == address(plan, 0));
+            CHECK(p->grid == 46 * (kid == GATE_UP ? 192 : 384) * 128 && p->block == 128);
+            CHECK(p->lds == (kid == GATE_UP ? 8192 : 4096));
+            break;
+        case FOLD:
+            CHECK(plan && address(a, 16) == address(plan, 0) &&
+                  address(a, 24) == address(router, 8));
+            CHECK(p->grid == 64 * 1536);
+            plan = router = NULL;
+            break;
+        case REDUCE:
+            CHECK(a[23] == g && a[22] == 6144 && p->grid == 64 * 1536);
+            CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * 64 &&
+                  a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * 64);
+            ar++;
+            break;
+        }
+    }
+    CHECK(layers_seen == LAYERS && gate == LAYERS && linear == LAYERS * 3 && ar == 2 * LAYERS);
+    CHECK(rope == 2 * LAYERS && plans == LAYERS - 3);
+}
+
 static unsigned check_rank(unsigned g) {
     Context *ctx = &g_gpus[g];
     unsigned count = ctx->queued;
@@ -60,6 +177,13 @@ static unsigned check_rank(unsigned g) {
         CHECK(first->code != other->code);
     }
     unsigned rows = first->grid / 1536;
+    if(MM_CHUNK_PREFILL && position+64<g_n_prompt) {
+        CHECK(rows==64);
+        check_tile(ctx,start,count,g);
+        ctx->queued=0;
+        ctx->write++;
+        return rows;
+    }
     CHECK(rows == 1 || rows == ROWS);
     // A cached prefix can end anywhere. Each prefill packet must use
     // one split count and leave the final prompt row for the scalar head.
@@ -184,8 +308,8 @@ static unsigned check_rank(unsigned g) {
         }
         case REDUCE:
             CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 1536);
-            CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * ROWS &&
-                  a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * ROWS);
+            CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS &&
+                  a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS);
             ar++;
             break;
         }
@@ -272,6 +396,18 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
         forward_one_token(0, 2048);
         CHECK(0);
     }
+    if (MM_CHUNK_PREFILL) {
+        for (unsigned j = 0; j < 1048576; j++)
+            prompt[j] = j;
+        const unsigned points[] = {0,    11,   31,   65,   2017, 2044,
+                                   2048, 2080, 2111, 2175, 4095, 1048511};
+        for (unsigned j = 0; j < sizeof(points) / sizeof(*points); j++) {
+            position = points[j];
+            g_n_prompt = position + 65;
+            forward_prompt(prompt, position);
+            CHECK(position == g_n_prompt);
+        }
+    }
     const unsigned spans[][2] = {
         {0, 27},      {0, 4096},    {2040, 2048},       {2048, 2049}, {2045, 2053}, {2053, 4096},
         {2000, 2176}, {8179, 8193}, {1048444, 1048575}, {11, 22},     {4090, 4095}};
@@ -294,6 +430,6 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
             CHECK(position == g_n_prompt);
         }
     }
-    CHECK(steps > 800 && wraps > RANKS);
+    CHECK(steps > (MM_CHUNK_PREFILL ? 250u : 800u) && wraps > RANKS);
     return 0;
 }

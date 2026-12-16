@@ -14,14 +14,7 @@ enum {
     SCORE = 17, TOPK = 18, GROUP = 19, FOLD = 20, KERNELS = 19 + 2 * MM_GROUPED_MOE
 };
 
-typedef struct {
-    uint16_t header, setup, block, by, bz, reserved;
-    uint32_t grid, gy, gz, private_bytes, lds;
-    uintptr_t code;
-    uint32_t *args;
-    uint64_t reserved2, completion;
-} Packet;
-_Static_assert(sizeof(Packet) == 64 && offsetof(Packet, code) == 32, "AQL packet layout");
+#include "chunk_packet.h"
 
 extern uint64_t layers[RANKS][LAYERS][40];
 

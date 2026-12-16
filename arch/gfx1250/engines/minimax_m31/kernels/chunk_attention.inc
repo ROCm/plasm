@@ -13,6 +13,17 @@
 ; ============================================================================
 %include "gfx1250_strict.inc"
 
+; Only vector instructions fill the WMMA result wait slots.
+%ifndef G1250_WMMA_WAIT_VNOP_DEFINED
+%define G1250_WMMA_WAIT_VNOP_DEFINED 1
+%macro G1250_WMMA_WAIT_VNOP 1
+    times (%1) dd 0x7E000000
+%endmacro
+%macro G1250_WMMA_WAIT_VALU_BF16 0
+    G1250_WMMA_WAIT_VNOP 4
+%endmacro
+%endif
+
 ; Verified via llvm-mc -mcpu=gfx1250: s_mul_hi_u32 sdst, ssrc0, ssrc1
 ; SOP2 op=0x2D: [0x0b, 0x0c, 0x8a, 0x96] for s10, s11, s12
 %macro CHUNK_S_MUL_HI_U32 3 ; sdst, ssrc0, ssrc1
@@ -105,4 +116,8 @@
     BF16_PACK %2, %2, (%2)+1
     BF16_PACK (%2)+1, (%2)+2, (%2)+3
     dd 0xee06c000 | (%3), (%2) << 23, (%1)
+%endmacro
+
+%macro CHUNK_V_CMP_EQ_F32_E32 2
+    dd (0x7C240000 | (((%2) & 0xFF) << 9) | ((%1) & 0x1FF))
 %endmacro
