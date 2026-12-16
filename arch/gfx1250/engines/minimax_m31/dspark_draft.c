@@ -420,7 +420,10 @@ static int ds_emit_rmsnorm64(uint32_t gpu, uint64_t y_va, uint64_t x_va, uint64_
 }
 
 static uint64_t ds_emit_lamport_ar8(uint32_t gpu, uint64_t in_local_va, uint32_t call_idx) {
-    uint64_t ka = ds_karg_alloc(gpu, 128u);
+    /* The BF16 prefill reduction uses one eight-wave workgroup per row.
+     * Draft layers keep their separate norms and have no routed experts. */
+    enum { AR_BYTES = 176, AR_THREADS = 256, AR_LDS = 32 };
+    uint64_t ka = ds_karg_alloc(gpu, AR_BYTES);
     if (!ka)
         return 0u;
     volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)ka;
@@ -437,7 +440,10 @@ static uint64_t ds_emit_lamport_ar8(uint32_t gpu, uint64_t in_local_va, uint32_t
     p32[24] = cur * DS_AR_SLOT_BYTES;
     p32[25] = clr * DS_AR_SLOT_BYTES;
     p64[13] = g_replay_errors;
-    kfd_mgpu_enqueue_norel(gpu, ds_prefill_kdesc(gpu, DS_KID_LAMPORT_AR), ka, (DS_HIDDEN / 256u) * 64u * 8u, 64u, 0u);
+    for (uint32_t i = 14u; i < AR_BYTES / sizeof(*p64); ++i)
+        p64[i] = 0u;
+    kfd_mgpu_enqueue_norel(gpu, ds_prefill_kdesc(gpu, DS_KID_LAMPORT_AR), ka,
+                           8u * AR_THREADS, AR_THREADS, AR_LDS);
     return ka;
 }
 

@@ -96,7 +96,7 @@ times (256 - 64) db 0
     ; Load kernargs (all naturally aligned, no overlapping destination SGPRs)
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=out, s[6:7]=res, s[8:9]=in_local, s[10:11]=p0
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=p1, s[14:15]=p2
-    R4_S_LOAD_B64        16, 0, 48                  ; s[16:17]=p3
+    R4_S_LOAD_B64        16, 0, 48                  ; s[16:17]=p3 (s[18:19] holds norm_out)
     R4_S_LOAD_B64        26, 0, 88                  ; s26=N (6144), s27=my_rank
     R4_S_LOAD_B64        28, 0, 96                  ; s28=cur_slot_bytes, s29=clr_slot_bytes
     R4_S_LOAD_B64        18, 0, 112                 ; s[18:19]=norm_out
@@ -170,7 +170,7 @@ times (256 - 64) db 0
     R4_S_OR_B32          34, 24, 25
     R4_S_CMP_EQ_U32      34, R_IMM(0)
     R4_S_CBRANCH_SCC1    .fold_init_done
-    ; Keep all three scalar load bases (s[36:37], s[24:25], s[40:41]) distinct until wait.
+    ; Keep the three scalar load bases distinct until the wait for replay safety.
     ; Load 4 plan pair IDs -> s[48:51] and 4 local weights -> s[52:55] for this row
     R4_S_LSHL_B32        35, 2, R_IMM(4)            ; row * 16
     R4_S_ADD_CO_U32      35, 35, 44                 ; + plan_off
