@@ -331,6 +331,8 @@ static void log_kfd_fault_and_queues(const T4Engine *eng, const char *phase, int
 }
 
 static void kfd_cb_phase_log(void *ctx, const char *phase, uint32_t a, uint32_t b, int rc) {
+    if (rc >= 0)
+        return;
     const T4Engine *eng = (const T4Engine *)ctx;
     char buf[256];
     char *p = str_append(buf, "[serve-phase] ");
@@ -851,12 +853,16 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
 
     uint32_t head_toks[T4_TOKEN_BUDGET];
     uint32_t draft_slots[T4S_MAX_CONNS];
+    uint64_t idle_accum_ns = 0ull;
     int shutdown = 0;
 
     int exit_rc = 0;
     while (!shutdown) {
         int has_work = (g_t4_rt.sched.n_active > 0 || g_t4_rt.sched.n_waiting > 0);
+        uint64_t t_ep0 = has_work ? 0ull : now_ns();
         int n_ev = (int)plasm_sys_epoll_wait(ep, events, 32, has_work ? 0 : -1);
+        if (!has_work)
+            idle_accum_ns += now_ns() - t_ep0;
         if (n_ev < 0 && n_ev != -4)
             break;
 
@@ -961,8 +967,9 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
             continue;
 
         /* 1. Batched speculative draft for all active decoding sequences */
-#ifdef MM_DSPARK
+        uint64_t ts0 = now_ns();
         uint32_t n_draft = 0;
+#ifdef MM_DSPARK
         for (uint32_t s = 0; s < g_t4_rt.cfg.max_reqs; s++) {
             if (g_t4_rt.seqs[s].state == T4_SEQ_DECODING && g_t4_rt.sched_reqs[s].draft_b > 1u)
                 draft_slots[n_draft++] = s;
@@ -976,6 +983,7 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
 #else
         (void)draft_slots;
 #endif
+        uint64_t ts1 = now_ns();
 
         /* 2. Build and execute one multi-sequence forward step */
         if (t4_build_step(&g_t4_rt, &g_t4_plan) != 0) {
@@ -984,13 +992,46 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
         }
         if (g_t4_plan.m_valid == 0)
             continue;
+        uint32_t max_ctx_len = 0u;
+        for (uint32_t r = 0; r < g_t4_plan.m_valid; r++) {
+            uint32_t c_len = g_t4_plan.row_meta[r].pos + 1u;
+            if (c_len > max_ctx_len)
+                max_ctx_len = c_len;
+        }
+        uint64_t ts2 = now_ns();
         if (t4_engine_exec_step(&g_t4_eng, &g_t4_rt, &g_t4_plan, head_toks, NULL) != 0) {
             exit_rc = 2;
             break;
         }
+        uint64_t ts3 = now_ns();
         if (t4_complete_step(&g_t4_rt, &g_t4_plan, head_toks) != 0) {
             exit_rc = 2;
             break;
+        }
+        uint64_t ts4 = now_ns();
+        {
+            uint64_t rvals[11] = {
+                n_draft,
+                g_t4_plan.n_prefill_toks,
+                g_t4_plan.n_decode_toks,
+                ts1 - ts0,
+                ts2 - ts1,
+                ts3 - ts2,
+                ts4 - ts3,
+                ts4,
+                idle_accum_ns,
+                g_t4_plan.n_decode_reqs,
+                max_ctx_len,
+            };
+            idle_accum_ns = 0ull;
+            char rbuf[256];
+            char *rp = str_append(rbuf, "ROUND");
+            for (unsigned k = 0; k < 11u; k++) {
+                *rp++ = ' ';
+                rp = u64_append(rp, rvals[k]);
+            }
+            *rp++ = '\n';
+            plasm_http_write_all(2, rbuf, (uint64_t)(rp - rbuf));
         }
 
         /* 3. Stream newly emitted tokens and finish completed sequences */
@@ -1019,7 +1060,7 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
             } else if (seq->state == T4_SEQ_FINISHED) {
                 uint64_t t_end = now_ns();
                 SEND_LIT(c->fd, "data: [DONE]\n\n");
-                char log[320];
+                char log[384];
                 char *p = str_append(log, "{\"prompt\":");
                 p = u64_append(p, c->prompt_len);
                 p = str_append(p, ",\"cached\":");
@@ -1030,6 +1071,10 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
                 p = u64_append(p, c->t_first ? (c->t_first - c->t_start) : 0ull);
                 p = str_append(p, ",\"decode_ns\":");
                 p = u64_append(p, c->t_first ? (t_end - c->t_first) : 0ull);
+                p = str_append(p, ",\"start_ns\":");
+                p = u64_append(p, c->t_start);
+                p = str_append(p, ",\"end_ns\":");
+                p = u64_append(p, t_end);
 #ifdef MM_DSPARK
                 if (g_t4_rt.synth_enabled) {
                     p = str_append(p, ",\"mode\":\"SYNTHETIC ACCEPTANCE\",\"synthetic_al\":");
