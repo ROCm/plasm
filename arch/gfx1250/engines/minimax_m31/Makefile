@@ -60,6 +60,16 @@ EXTRA_NASM_FLAGS += -DMM_SPX_TP4
 else ifneq ($(SPX_TP4),0)
 $(error SPX_TP4 must be 0 or 1)
 endif
+TP_EXPERTS ?= 0
+ifeq ($(TP_EXPERTS),1)
+ifneq ($(GROUPED_MOE),1)
+$(error TP_EXPERTS=1 needs GROUPED_MOE=1)
+endif
+TP_EXPERT_FLAGS := -DMM_TP_EXPERTS
+EXTRA_NASM_FLAGS += $(TP_EXPERT_FLAGS)
+else ifneq ($(TP_EXPERTS),0)
+$(error TP_EXPERTS must be 0 or 1)
+endif
 TARGET ?=
 ifneq ($(TARGET),)
 ARCH := $(TARGET)
@@ -176,6 +186,9 @@ $(BUILD)/minimax_main.o $(BUILD)/attention_main.o: moe_layout.inc
 $(BUILD)/k_moe_w4a16.bin $(BUILD)/k_moe_w4a16_dn.bin: moe_layout.inc
 $(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc
 
+$(BUILD)/.tp_experts: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(TP_EXPERTS)" ]; then echo "$(TP_EXPERTS)" > $@; fi
+$(MODE_DEPS) $(CHUNK_MOE_BINS) $(BUILD)/chunk_stream.o $(BUILD)/attention_main.o $(BUILD)/serve_t4.o $(BUILD)/t4_engine.o: $(BUILD)/.tp_experts
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
@@ -184,7 +197,7 @@ REPLAY_OBJS := $(addprefix $(BUILD)/,minimax_main.o check_replay.o replay_fixtur
 $(BUILD)/.chunk_rows: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(CHUNK_ROWS)" ]; then echo "$(CHUNK_ROWS)" > $@; fi
 $(BUILD)/chunk_stream.o $(BUILD)/minimax_main.o $(BUILD)/check_replay.o: $(BUILD)/.chunk_rows
-$(REPLAY_OBJS): $(BUILD)/.grouped_moe $(BUILD)/.chunk_gqa $(BUILD)/.chunk_prefill $(BUILD)/.dspark
+$(REPLAY_OBJS): $(BUILD)/.tp_experts $(BUILD)/.grouped_moe $(BUILD)/.chunk_gqa $(BUILD)/.chunk_prefill $(BUILD)/.dspark
 ifeq ($(CHUNK_PREFILL),1)
 $(BUILD)/minimax_main.o: $(CHUNK_MOE_BINS)
 endif
@@ -261,7 +274,7 @@ $(BUILD)/dspark_draft.o: dspark_draft.c dspark_host.h mm_common.h rope.h | $(BUI
 $(BUILD)/.dspark: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(DSPARK)" ]; then echo "$(DSPARK)" > $@; fi
 
-REPLAY_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -mstackrealign
+REPLAY_CFLAGS := $(TP_EXPERT_FLAGS) -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -mstackrealign
 $(BUILD)/replay_timeout.o: replay_timeout.c $(BUILD)/.grouped_moe $(BUILD)/.dspark | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) $(REPLAY_CFLAGS) -c $< -o $@
 
@@ -399,7 +412,7 @@ $(BUILD)/large/k_moe_w4a16_dn.bin: kernels/k_moe_w4a16.asm
 $(filter-out $(BUILD)/large/k_moe_w4a16_dn.bin,$(CHUNK_MOE_BINS)): $(BUILD)/large/%.bin: kernels/%.asm
 $(CHUNK_MOE_BINS): kernels/activation.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(BUILD)/.strict_isa
 	mkdir -p $(@D)
-	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_CHUNK_MOE $(PROJ_FLAGS) -Wall -Werror -f bin $(filter %.asm,$^) -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_CHUNK_MOE $(TP_EXPERT_FLAGS) $(PROJ_FLAGS) -Wall -Werror -f bin $(filter %.asm,$^) -o $@
 
 # Standalone DSpark draft/scoring kernels for ROCjitsu host integration checks.
 DSPARK_WIP_BINS := $(addprefix $(BUILD)/dspark_wip/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_index_score_wmma.bin)
@@ -428,7 +441,7 @@ $(BUILD)/t4_batch.o: t4_batch.c t4_batch.h | $(BUILD)
 $(BUILD)/test_t4_serving_cpu: test_t4_serving_cpu.c $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
 $(BUILD)/test_t4_engine_replay: test_t4_engine_replay.c $(BUILD)/t4_engine.o $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o $(BUILD)/t4_kblobs.o $(BUILD)/.dspark
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DMM_DSPARK=$(DSPARK) -no-pie $(filter %.c %.o,$^) -lm -o $@
+	$(CC) $(TP_EXPERT_FLAGS) -std=c11 -O2 -Wall -Wextra -Werror -DMM_DSPARK=$(DSPARK) -no-pie $(filter %.c %.o,$^) -lm -o $@
 .PHONY: check-t4
 check-t4: $(BUILD)/test_t4_serving_cpu $(BUILD)/test_t4_engine_replay
 	@for obj in $(BUILD)/t4_batch.o $(BUILD)/t4_engine.o; do \

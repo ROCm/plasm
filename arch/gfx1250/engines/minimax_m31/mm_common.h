@@ -24,7 +24,23 @@ enum {
     MM_MLP_INTER_GPU    = 3072u,
     MM_MLP_ROW_BYTES    = MM_MLP_INTER_GPU * 2u,          /* 6144 B */
     MM_SHARED_INTER_GPU = 768u,
+#ifdef MM_TP_EXPERTS
+    MM_EXPERTS_PER_GPU  = 128u,
+    MM_EXPERT_INTER_GPU = 768u,
+    MM_MOE_PLAN_OFFSET  = 0x6000u,
+    MM_MOE_GROUP_LDS    = 17408u,
+    MM_MOE_DN_BLOCK     = 64u,
+    MM_MOE_DN_THREADS   = 384u * 32u,
+    MM_MOE_DN_LDS       = 0u,
+#else
     MM_EXPERTS_PER_GPU  = 32u,
+    MM_EXPERT_INTER_GPU = 3072u,
+    MM_MOE_PLAN_OFFSET  = 0x5000u,
+    MM_MOE_GROUP_LDS    = 4096u,
+    MM_MOE_DN_BLOCK     = 128u,
+    MM_MOE_DN_THREADS   = 384u * 128u,
+    MM_MOE_DN_LDS       = 4096u,
+#endif
     MM_VOCAB_TOTAL      = 200064u,
     MM_VOCAB_PER_GPU    = 50016u,
     MM_EOS_TOKEN_ID     = 200020u,

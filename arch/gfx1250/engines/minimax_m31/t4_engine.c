@@ -13,7 +13,11 @@
 #define T4_LAMPORT_SENT    MM_LAMPORT_SENTINEL
 #define T4_KARG_RING_BYTES (4u * 1024u * 1024u)
 #define T4_EXPERT_TAG_OFF  64u
+#ifdef MM_TP_EXPERTS
+#define T4_EXPERT_LAYOUT   0x31543457u /* 'W4T1' */
+#else
 #define T4_EXPERT_LAYOUT   0x31503457u /* 'W4P1' */
+#endif
 
 enum {
     ENG_FENCE_NOREL = 0,
@@ -493,6 +497,10 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     if (cfg->max_rows == 0 || cfg->max_rows > T4_TOKEN_BUDGET)
         return -3;
 
+#ifdef MM_TP_EXPERTS
+    if (cfg->experts_per_gpu != MM_EXPERTS_PER_GPU || cfg->n_gpus != 4u)
+        return -12;
+#endif
     eng_zero(eng, sizeof(*eng));
     eng->cfg = *cfg;
     if (eng->cfg.fused_ar_min_rows == 0)
@@ -550,7 +558,7 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     uint64_t ar_msg_max = (uint64_t)M * H * 4u;
     uint64_t ar_inbox_sz = 3ull * 4ull * ar_msg_max;
     uint64_t part_sz = (uint64_t)M * 64u * cfg->q_per_gpu * 528u;
-    uint64_t moe_gu_sz = (uint64_t)M * 4u * 3072u * 2u;
+    uint64_t moe_gu_sz = (uint64_t)M * 4u * MM_EXPERT_INTER_GPU * 2u;
     uint64_t moe_dn_sz = (uint64_t)M * 4u * T4_ROW_BYTES;
     uint64_t lm_logits_sz = (uint64_t)M * cfg->vocab_local * 4u;
 
@@ -683,7 +691,7 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     }
 
     /* Parse and cache every populated 64-byte HSA kernel descriptor for dispatch validation,
-     * and confirm packed expert kernels carry the matching W4P1 in-memory layout tag. */
+     * and confirm packed expert kernels carry the selected in-memory layout tag. */
     for (uint32_t g = 0; g < ng; g++) {
         for (uint32_t k = 0; k < T4K_COUNT; k++) {
             uint64_t dva = cfg->kcode_va[g][k];
@@ -792,7 +800,7 @@ static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
     ka->moe_w = moe_w;
     ka->norm_eps = T4_RMS_EPS_U32;
     ka->pair_limit = moe_plan ? 4096u : 0u;
-    ka->plan_off = moe_plan ? 0x5000u : 0u;
+    ka->plan_off = moe_plan ? MM_MOE_PLAN_OFFSET : 0u;
     ka->M_pad = M_pad;
 
     return eng_emit(eng, g, T4K_LAMPORT_AR, ka, sizeof(*ka), M_pad * 256u, 256u, 32u, 0);
@@ -839,6 +847,11 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     uint32_t kv_dim = cfg->kv_per_gpu * T4_HEAD_DIM;
     uint32_t total_qkv_cols = q_dim + 2u * kv_dim + 2u * T4_HEAD_DIM;
     uint32_t max_moe_tiles = (M_pad * 4u + cfg->experts_per_gpu * 15u) / 16u;
+#ifdef MM_TP_EXPERTS
+    /* Each active row routes four pairs. Padded rows have no winners. */
+    if (max_moe_tiles > plan->m_valid * 4u)
+        max_moe_tiles = plan->m_valid * 4u;
+#endif
     if (max_moe_tiles == 0)
         max_moe_tiles = 1;
 
@@ -1215,7 +1228,11 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_rt->local_w = eng->route_w[g];
                 ka_rt->logits = eng->router_logits[g];
                 ka_rt->bias = lp->router_bias;
+#ifdef MM_TP_EXPERTS
+                ka_rt->ep_rank = 0u;
+#else
                 ka_rt->ep_rank = g;
+#endif
                 ka_rt->epg = cfg->experts_per_gpu;
                 ka_rt->routed_scale = T4_ROUTED_SCALE;
                 ka_rt->row_meta = eng->vram_row_meta[g];
@@ -1231,7 +1248,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_mg->ids = eng->route_ids[g];
                 ka_mg->rows = M_pad;
                 ka_mg->waves = waves;
-                rc = eng_emit(eng, g, T4K_MOE_GROUP, ka_mg, sizeof(*ka_mg), waves * 32u, waves * 32u, 4096u, 0);
+                rc = eng_emit(eng, g, T4K_MOE_GROUP, ka_mg, sizeof(*ka_mg), waves * 32u, waves * 32u, MM_MOE_GROUP_LDS, 0);
                 if (rc != 0)
                     return rc;
 
@@ -1244,7 +1261,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_gu->x = eng->normed[g];
                 ka_gu->plan = eng->moe_plan[g];
                 rc = eng_emit(eng, g, T4K_MOE_W4A16_GU, ka_gu, sizeof(*ka_gu),
-                              max_moe_tiles * 192u * 128u, 128u, 8192u, 0);
+                              max_moe_tiles * (MM_EXPERT_INTER_GPU / 16u) * 128u, 128u, 8192u, 0);
                 if (rc != 0)
                     return rc;
 
@@ -1255,7 +1272,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_dn->x = eng->moe_gu[g];
                 ka_dn->plan = eng->moe_plan[g];
                 rc = eng_emit(eng, g, T4K_MOE_W4A16_DN, ka_dn, sizeof(*ka_dn),
-                              max_moe_tiles * 384u * 128u, 128u, 4096u, 0);
+                              max_moe_tiles * MM_MOE_DN_THREADS, MM_MOE_DN_BLOCK, MM_MOE_DN_LDS, 0);
                 if (rc != 0)
                     return rc;
 

@@ -10,7 +10,9 @@
 %macro PACK_PANELS 2
 %1:
     mov r8d,edx
-    shl r8d,4                       ; bytes in 16 source rows
+%1 %+ _strided:
+    ; r8d = source pitch, edx = bytes to pack per row. These differ for
+    ; column shards of the routed down projection.
 .rows:
     xor r9d,r9d
 .panel:
@@ -38,7 +40,7 @@
     mov [rdi],eax
     add rdi,4
 %endif
-    add r10,rdx
+    add r10,r8
     dec r11d
     jnz .column
 %if %2 == 64
@@ -47,7 +49,8 @@
     add r9d,%2
     cmp r9d,edx
     jb .panel
-    add rsi,r8
+    lea rsi,[rsi+r8*8]
+    lea rsi,[rsi+r8*8]
     sub ecx,16
     jnz .rows
     ret

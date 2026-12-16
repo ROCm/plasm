@@ -24,7 +24,11 @@ times (256-64) db 0
     R4_S_ADD_CO_U32 10, 10, 13
     R4_S_ADD_CO_CI_U32 11, 11, R_IMM(0)
 %ifdef MM_CHUNK_MOE
+%ifdef MM_TP_EXPERTS
+    R4_S_LOAD_B128 16, 8, 0x6000
+%else
     R4_S_LOAD_B128 16, 8, 0x5000
+%endif
     R4_S_MOV_B32_LIT 25, 4096
     %define PAIR_LIMIT 25
 %else

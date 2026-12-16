@@ -1,5 +1,6 @@
-; SPX routed experts, W4A16. One 128-thread block per plan entry and
-; 16 output columns. Four waves split K. The loader packs each
+; Routed W4A16 experts. Four waves split K for a 16-column panel,
+; except in the TP down projection where each of two waves computes
+; its own 16 columns with no reduction. The loader packs each
 ; 16-column panel for contiguous B128 loads, software-pipelined
 ; across K-iterations so the next iteration's weights and scales overlap
 ; with the current iteration's unpack and WMMA.
@@ -14,18 +15,33 @@ bits 64
 %endif
 %ifdef DOWN
     %define N 6144
-    %define K 3072
     %define PROJS 1
-    %define DIV_SHIFT 24
     %define VGPR_COUNT 112
+%ifdef MM_TP_EXPERTS
+    %define K 768
+    %define DIV_SHIFT 23
+    %define SPLIT 1
+    %define COL_SHIFT 5
 %else
-    %define N 3072
+    %define K 3072
+    %define DIV_SHIFT 24
+%endif
+%else
     %define K 6144
     %define PROJS 2
-    %define DIV_SHIFT 23
     %define VGPR_COUNT 128
+%ifdef MM_TP_EXPERTS
+    %define N 768
+    %define DIV_SHIFT 21
+%else
+    %define N 3072
+    %define DIV_SHIFT 23
 %endif
-%define SPLIT 4
+%endif
+%ifndef SPLIT
+    %define SPLIT 4
+    %define COL_SHIFT 4
+%endif
 %define STEP (128*SPLIT)
 %define N_W_LOADS (3*PROJS)
 %ifdef MM_CHUNK_MOE
@@ -118,7 +134,11 @@ bits 64
 %endif
 %endmacro
 
+%if SPLIT == 1
+GFX1250_KERNEL_DESC 256, 64, 0, VGPR_COUNT, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 64, (LDS_PER_PROJ*PROJS), VGPR_COUNT, 0, 0x80
+%endif
 %include "moe_layout.inc"
 times (MM_EXPERT_TAG_OFFSET - ($-$$)) db 0
 dd MM_EXPERT_LAYOUT
@@ -126,8 +146,8 @@ times (256 - ($-$$)) db 0
     R4_S_MOV_B32 2, S_TTMP9
     R4_S_LOAD_B256 4, 0, 0
     R4_S_LOAD_B256 12, 0, 32
-    ; floor(block / (N/16)). Factor out powers of two first for the
-    ; large grid so the multiply cannot overflow at 286 * 384 blocks.
+    ; floor(block / (N >> COL_SHIFT)). Factor out powers of two first for the
+    ; large grid so the multiply cannot overflow in the chunk stream.
 %ifdef MM_CHUNK_MOE
     R4_S_LSHR_B32 3, 2, R_IMM(DIV_SHIFT-17)
     R4_S_MOV_B32_LIT 28, 43691
@@ -144,10 +164,10 @@ times (256 - ($-$$)) db 0
     R4_S_ADD_CO_U32 38, 16, 19
     R4_S_ADD_CO_CI_U32 39, 17, R_IMM(0)
     R4_S_LOAD_B256 20, 38, 64
-    R4_S_MOV_B32_LIT 28, N/16
+    R4_S_MOV_B32_LIT 28, (N >> COL_SHIFT)
     R4_S_MUL_I32 28, 3, 28
     R4_S_SUB_CO_U32 2, 2, 28
-    R4_S_LSHL_B32 2, 2, R_IMM(4)
+    R4_S_LSHL_B32 2, 2, R_IMM(COL_SHIFT)
     R4_S_WAIT_KMCNT 0
     R4_S_CMP_LT_U32 3, 18
     R4_S_CBRANCH_SCC1 .active
@@ -156,7 +176,13 @@ times (256 - ($-$$)) db 0
     ; s20 expert, s21 count, s23:s24 packed row IDs, s25 pair offset.
     ; v1 wave, v2 column, v3 source row, v4 lane half (0 or 16).
     R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
+%if SPLIT == 1
+    R4_V_LSHLREV_B32_E32 5, R_IMM(4), 1
     R4_V_AND_B32_E32 2, R_IMM(15), 0
+    R4_V_ADD_NC_U32_E32 2, R_VSRC(5), 2
+%else
+    R4_V_AND_B32_E32 2, R_IMM(15), 0
+%endif
     R4_V_ADD_NC_U32_E32 2, 2, 2
     R4_V_AND_B32_E32 3, R_IMM(TILE_ROWS-1), 0
     R4_V_AND_B32_E32 4, R_IMM(16), 0
@@ -172,6 +198,11 @@ times (256 - ($-$$)) db 0
     R4_GLOBAL_LOAD_U16 3, 3, 38, 96
     R4_S_WAIT_LOADCNT 0
 %else
+%ifdef MM_TP_EXPERTS
+    ; The TP planner writes just count byte-sized row IDs.
+    R4_V_CMP_GT_U32_E32 21, 3
+    R4_V_CNDMASK_B32_E32 3, R_IMM(0), 3
+%endif
     R4_V_MOV_B32_E32 5, 24
     R4_V_CMP_LE_U32_E32 R_IMM(4), 3
     R4_V_CNDMASK_B32_E32 5, 23, 5
@@ -187,8 +218,10 @@ times (256 - ($-$$)) db 0
     R4_V_LSHRREV_B32_E32 6, R_IMM(4), 5
     R4_S_MOV_B32_LIT 29, 16*K/2
     R4_V_MUL_LO_U32 6, R_VSRC(6), 29
+%if SPLIT > 1
     R4_V_LSHLREV_B32_E32 5, R_IMM(10), 1
     R4_V_ADD_NC_U32_E32 6, R_VSRC(5), 6
+%endif
     R4_V_LSHRREV_B32_E32 7, R_IMM(4), 6
     R4_V_AND_B32_E32 5, R_IMM(15), 0
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 5
@@ -198,8 +231,10 @@ times (256 - ($-$$)) db 0
     R4_V_ADD_NC_U32_E32 6, R_VSRC(5), 6
     R4_S_MOV_B32_LIT 29, K*2
     R4_V_MUL_LO_U32 3, R_VSRC(3), 29
+%if SPLIT > 1
     R4_V_LSHLREV_B32_E32 5, R_IMM(8), 1
     R4_V_ADD_NC_U32_E32 3, R_VSRC(5), 3
+%endif
     R4_V_LSHLREV_B32_E32 5, R_IMM(1), 4
     R4_V_ADD_NC_U32_E32 3, R_VSRC(5), 3
     R4_S_MOV_B32 40, R_IMM(0)
@@ -229,6 +264,31 @@ times (256 - ($-$$)) db 0
 .final:
     COMPUTE_STAGE 1, 0
 
+%if SPLIT == 1
+    ; Each half-wave holds one vector of 8 rows from the same column.
+    R4_V_LSHRREV_B32_E32 5, R_IMM(1), 4
+    R4_S_MOV_B32_LIT 32, N*2
+    R4_V_ADD_NC_U32_E32 3, 25, 5
+    R4_V_MUL_LO_U32 3, R_VSRC(3), 32
+    R4_V_LSHLREV_B32_E32 2, R_IMM(1), 2
+    R4_V_ADD_NC_U32_E32 3, R_VSRC(2), 3
+    %assign i 0
+    %rep 8
+        R4_V_CMP_GT_U32_E32 21, 5
+        R4_S_AND_SAVEEXEC_B32 33, S_VCC_LO
+        R4_S_CBRANCH_EXECZ .done
+        ACT_STORE 3, 8+i, 4, 0
+        R4_S_MOV_B32 S_EXEC_LO, 33
+        %if i < 7
+            R4_V_ADD_NC_U32_E32 5, R_IMM(1), 5
+            R4_V_ADD_NC_U32_E32 3, 32, 3
+        %endif
+        %assign i i+1
+    %endrep
+.done:
+    R4_S_WAIT_STORECNT 0
+    R4_S_ENDPGM
+%else
     ; Transpose to [projection, split, row, column] in LDS.
     R4_V_LSHLREV_B32_E32 5, R_IMM(SPLIT_SHIFT), 1
     R4_V_AND_B32_E32 3, R_IMM(15), 0
@@ -306,3 +366,4 @@ times (256 - ($-$$)) db 0
 %endif
 .end:
     R4_S_ENDPGM
+%endif

@@ -157,7 +157,7 @@ typedef struct {
     uint32_t kv_per_gpu;        /* 1 */
     uint32_t dense_inter_gpu;   /* 3072 */
     uint32_t shared_inter_gpu;  /* 768 */
-    uint32_t experts_per_gpu;   /* 32 */
+    uint32_t experts_per_gpu;   /* 32 whole experts or 128 tensor shards */
     uint32_t vocab_local;       /* 50016 (TP4) or smaller in simulator test */
     uint32_t max_rows;          /* 256 */
     uint32_t max_reqs;          /* <= 128 */
