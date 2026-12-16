@@ -21,7 +21,7 @@ ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
 endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
-KFLAGS    := -f bin -Wall -Werror -I. -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
+KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I. -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
 
 MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
 BUILD     := build
