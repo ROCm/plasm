@@ -190,7 +190,16 @@ default rel
 %define CK_XGMI_BARRIER         90
 %define CK_SWIGLU               91
 %define CK_LMHEAD_ARGMAX        92
+%ifdef CB_D3
+extern cb_d3_mode
+%define CK_D3_PRE               93
+%define CK_D3_QKV               94
+%define CK_D3_O                 95
+%define CK_D3_POST              96
+%define CK_COUNT                97
+%else
 %define CK_COUNT                93
+%endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
 
@@ -436,6 +445,13 @@ cb_kname_tbl:
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
+%ifdef CB_D3
+    dq kn_d3_pre, kn_d3_qkv, kn_d3_o, kn_d3_post
+kn_d3_pre: db 'k_cb_d3_pre.bin',0
+kn_d3_qkv: db 'k_cb_d3_qkv.bin',0
+kn_d3_o: db 'k_cb_d3_o.bin',0
+kn_d3_post: db 'k_cb_d3_post.bin',0
+%endif
 
 section .bss
 alignb 64
@@ -798,9 +814,16 @@ cb_load_kern_one:
     je      .name_ok
     lea     r12, [kn_cb_33_remap]
 .name_ok:
+%ifdef CB_D3
+    cmp     edi, CK_D3_PRE
+    jae     .serving_kernel
+%endif
     cmp     edi, CK_SERVING_COUNT
     jge     .try_kern_dir
 
+%ifdef CB_D3
+.serving_kernel:
+%endif
     ; Serving kernel: try serving/build/<name>, fallback build/<name>
     lea     rdi, [cb_path_buf]
     lea     rsi, [s_cb_dir1]
@@ -1660,6 +1683,19 @@ cb_allgather_col:
 ; ============================================================================
 
 ; cb_disp_gemm_bf16(edi=g, rsi=C_out, rdx=A_bf16, rcx=B_bf16, r8d=M, r9d=N, [rsp+8]=K)
+%ifdef CB_D3
+; Override only the launch image and geometry. Input argument bytes and
+; stock destinations stay unchanged. Read shape from CPU state, never VRAM.
+%macro D3_SET 4 ; CK, N, SK, LDS
+    imul    eax, edi, CK_COUNT
+    lea     r11, [cb_kern_va]
+    mov     rsi, [r11 + rax*8 + %1*8]
+    mov     ecx, ((%2/16)*%3*32)
+    mov     r8d, (%3*32)
+    mov     r9d, %4
+%endmacro
+%endif
+
 cb_disp_gemm_bf16:
     push    rbx
     push    r12
@@ -1970,6 +2006,35 @@ cb_disp_gemm_bf16_opt:
     mov     rdx, rax
     mov     r8d, 32
     mov     r9d, 34560
+%ifdef CB_D3
+    test    dword [cb_d3_mode], 3
+    jz      .d3_keep
+    mov     eax, [rsp]
+    dec     eax
+    cmp     eax, 7
+    ja      .d3_keep
+    cmp     dword [rsp + 12], 0
+    jne     .d3_keep
+    cmp     dword [rsp + 8], 8192
+    jne     .d3_keep
+    cmp     dword [rsp + 4], 1280
+    jne     .d3_maybe_qkv
+    test    dword [cb_d3_mode], 1
+    jz      .d3_keep
+    cmp     dword [rsp + 16], 16
+    jne     .d3_keep
+    D3_SET  CK_D3_PRE, 1280, 16, 118784
+    jmp     .d3_keep
+.d3_maybe_qkv:
+    test    dword [cb_d3_mode], 2
+    jz      .d3_keep
+    cmp     dword [rsp + 4], 4608
+    jne     .d3_keep
+    cmp     dword [rsp + 16], 8
+    jne     .d3_keep
+    D3_SET  CK_D3_QKV, 4608, 8, 59392
+.d3_keep:
+%endif
     call    kfd_mgpu_enqueue
     jmp     .opt_done
 %else
@@ -4933,6 +4998,16 @@ muse_cb_forward_816b:
     mov     rdx, rax
     mov     r8d, 32
     mov     r9d, 34560
+%ifdef CB_D3
+    test    dword [cb_d3_mode], 4
+    jz      .d3_skip_O
+    cmp     dword [rsp + 8], 8
+    ja      .d3_skip_O
+    cmp     r13d, 4
+    jne     .d3_skip_O
+    D3_SET  CK_D3_O, 8192, 4, 27648
+.d3_skip_O:
+%endif
     call    kfd_mgpu_enqueue
 
     ; When PLASM_CB_4WG=1 (default), skip reduce_sk_bcast8k — fused into 4-WG/token attn tail
@@ -5988,6 +6063,16 @@ muse_cb_forward_816b:
     mov     rdx, rax
     mov     r8d, 32
     mov     r9d, 34560
+%ifdef CB_D3
+    test    dword [cb_d3_mode], 8
+    jz      .d3_skip_POST
+    cmp     dword [rsp + 8], 8
+    ja      .d3_skip_POST
+    cmp     r13d, 8
+    jne     .d3_skip_POST
+    D3_SET  CK_D3_POST, 2048, 8, 55296
+.d3_skip_POST:
+%endif
     call    kfd_mgpu_enqueue
     cmp     dword [cb_4wg_enabled], 0
     jne     .d2_done                ; fused into 4-WG/token post_ffn tail

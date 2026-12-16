@@ -7825,11 +7825,64 @@ muse_forward_b8:
     ret
 
 ; ============================================================================
+%ifdef CB_D3
+section .rodata
+d3_key: db 'PLASM_D3='
+d3_len equ $-d3_key
+section .data
+global cb_d3_mode
+cb_d3_mode: dd 0
+section .text
+d3_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [d3_key]
+    mov ecx, d3_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .bad
+    cmp byte [rdi+1], 0
+    je .save
+    cmp eax, 1
+    jne .bad
+    movzx eax, byte [rdi+1]
+    sub eax, '0'
+    cmp eax, 5
+    ja .bad
+    cmp byte [rdi+2], 0
+    jne .bad
+    add eax, 10
+.save:
+    mov [cb_d3_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+%ifdef CB_D3
+    lea rdi, [rsp + rbx*8 + 16]
+    call d3_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str

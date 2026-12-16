@@ -16,6 +16,9 @@ CB_PROFILE ?= 0
 EXTRA_NASM :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM += -DMS_SPX_TP4
+ifeq ($(CB_D3),1)
+EXTRA_NASM += -DCB_D3
+endif
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
@@ -135,6 +138,18 @@ CB_BINS   := \
 	$(BUILD)/k_cb_lamp_ar1hop_8k_f32_fused_tp4.bin \
 	$(BUILD)/k_cb_split_ag_preexp_norm_q4_tp4.bin \
 	$(BUILD)/k_cb_router_bucket_fused_tp4.bin
+
+ifeq ($(SPX_TP4)$(CB_D3),11)
+CB_BINS += $(BUILD)/k_cb_d3_pre.bin $(BUILD)/k_cb_d3_qkv.bin $(BUILD)/k_cb_d3_o.bin $(BUILD)/k_cb_d3_post.bin
+$(BUILD)/k_cb_d3_pre.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=0 $< -o $@
+$(BUILD)/k_cb_d3_qkv.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=1 $< -o $@
+$(BUILD)/k_cb_d3_o.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=2 $< -o $@
+$(BUILD)/k_cb_d3_post.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=3 $< -o $@
+endif
 
 .PHONY: all objs top_objs kernels clean
 
