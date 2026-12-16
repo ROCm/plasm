@@ -378,6 +378,15 @@ $(BUILD)/check_attention_cpu: $(ATTENTION_DEPS) $(BUILD)/check_attention_cpu.o $
 check-replay: $(BUILD)/check_replay $(BUILD)/check_attention_cpu
 	$(BUILD)/check_attention_cpu
 	$< --serve 18080
+	@$< --serve 18132 --max-prefill-rows 32 >/dev/null
+	@$< --serve 18356 --max-prefill-rows 256 >/dev/null
+	@$< --serve 18612 --max-prefill-rows 512 >/dev/null
+	@$< --serve 19124 --max-prefill-rows 1024 >/dev/null
+	@$< --serve 18132 --max-prefill-rows 1 >/dev/null; test $$? = 64
+	@$< --serve 18132 --max-prefill-rows 16 >/dev/null; test $$? = 64
+	@$< --serve 18132 --max-prefill-rows 257 >/dev/null; test $$? = 64
+	@$< --serve 18132 --max-prefill-rows 1025 >/dev/null; test $$? = 64
+	@$< --serve 18132 --max-prefill-rows 1040 >/dev/null; test $$? = 64
 ifeq ($(GROUPED_MOE),1)
 	@$< --serve 18082 > $(BUILD)/prefill_timeout.log; test $$? = 2
 	@grep -Eq 'rank=0 .*read=k_moe_group8 packet=[0-9]+ layer=4 ' $(BUILD)/prefill_timeout.log
