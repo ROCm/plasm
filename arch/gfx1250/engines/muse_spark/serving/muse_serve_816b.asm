@@ -3929,11 +3929,18 @@ sv_cb_run_engine:
     jne     .proc_decode
 
     ; --- 5a. Prefill request ---
-    ; Queue all `cnt` prefill tokens for DFlash2 context KV ring commit!
+    ; Only the newest 2048 positions fit in a slot's DFlash2 ring.
+    ; Keep the original source rows and the full logical write range.
     cmp     qword [g_dflash2_dir], 0
     je      .pf_chk_final
     mov     ecx, [rsp + 8]          ; n_ctx
-    xor     edx, edx                ; k = 0..cnt-1
+    xor     edx, edx
+%ifdef MS_SPX_TP4
+    ; k = max(cnt - 2048, 0). Avoid two workgroups writing p & 2047.
+    mov     eax, [rsp + 24]
+    sub     eax, 2048
+    cmova   edx, eax
+%endif
     mov     r8d, [rsp + 20]         ; t0
     mov     r9d, [rbp + SchedReq.prefill_done]
 .pf_ctx_lp:
