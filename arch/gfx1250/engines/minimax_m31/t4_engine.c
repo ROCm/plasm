@@ -387,7 +387,7 @@ typedef struct {
     uint32_t batch_c[T4_DS_MAX_MK_GROUPS];
     uint32_t cur_slot[T4_DS_MAX_MK_GROUPS];
     uint32_t clr_slot[T4_DS_MAX_MK_GROUPS];
-    uint32_t anchors[T4_DS_MAX_MK_GROUPS][4];
+    uint32_t anchors[T4_DS_MAX_MK_GROUPS][MM_T4_MK_MAX_SEQS];
 } T4DsMkPlan;
 
 /* --- Freestanding Helpers --- */
@@ -2342,7 +2342,7 @@ static int t4_emit_draft_p12_gpu(T4Engine *eng, uint32_t g, uint32_t n_seqs,
         ka_mk->base.clr_slot_idx = mk_plan->clr_slot[m];
         ka_mk->base.poll_limit = DSPARK_DEFAULT_POLL_LIMIT;
         ka_mk->base.reserved = batch_c;
-        for (uint32_t b = 0; b < 4u; b++)
+        for (uint32_t b = 0; b < MM_T4_MK_MAX_SEQS; b++)
             ka_mk->last_tokens[b] = mk_plan->anchors[m][b];
         if (rec) {
             if (rec->n_mk >= T4_DS_MAX_MK_GROUPS)
@@ -2350,7 +2350,7 @@ static int t4_emit_draft_p12_gpu(T4Engine *eng, uint32_t g, uint32_t n_seqs,
             rec->mk_ka[rec->n_mk++] = ka_mk;
         }
         rc = step_emit(eng, g, T4K_DS_MARKOV, ka_mk, sizeof(*ka_mk),
-                       mk_nwgs * 128u, 128u, 8192u, ENG_FENCE_SYS, pkt_ptr);
+                       mk_nwgs * 128u, 128u, MM_T4_MK_LDS_BYTES, ENG_FENCE_SYS, pkt_ptr);
         if (rc != 0)
             return rc;
     }
@@ -2625,7 +2625,9 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
         if (batch_c > MM_T4_MK_MAX_SEQS)
             batch_c = MM_T4_MK_MAX_SEQS;
         uint32_t any_active = 0u;
-        uint32_t anchors[4] = {0u, 0u, 0u, 0u};
+        uint32_t anchors[MM_T4_MK_MAX_SEQS];
+        for (uint32_t b = 0; b < MM_T4_MK_MAX_SEQS; b++)
+            anchors[b] = 0u;
         for (uint32_t b = 0; b < batch_c; b++) {
             const T4SeqState *seq = &rt->seqs[slots[s0 + b]];
             if (seq->state == T4_SEQ_DECODING) {
@@ -2642,7 +2644,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
         mk_plan.s0[m] = s0;
         mk_plan.batch_c[m] = batch_c;
         t4_next_markov_slot(rt, &mk_plan.cur_slot[m], &mk_plan.clr_slot[m]);
-        for (uint32_t b = 0; b < 4u; b++)
+        for (uint32_t b = 0; b < MM_T4_MK_MAX_SEQS; b++)
             mk_plan.anchors[m][b] = anchors[b];
     }
 
@@ -2679,7 +2681,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                         mk_plan.cur_slot[m];
                     *(volatile uint32_t *)((uintptr_t)ka_mk + offsetof(T4DsparkMarkovKernarg, base.clr_slot_idx)) =
                         mk_plan.clr_slot[m];
-                    for (uint32_t b = 0; b < 4u; b++) {
+                    for (uint32_t b = 0; b < MM_T4_MK_MAX_SEQS; b++) {
                         *(volatile uint32_t *)((uintptr_t)ka_mk +
                                                offsetof(T4DsparkMarkovKernarg, last_tokens) + b * 4u) =
                             mk_plan.anchors[m][b];

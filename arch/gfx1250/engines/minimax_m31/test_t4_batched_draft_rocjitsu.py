@@ -2,7 +2,7 @@
   1. k_dspark_fc_bf16_t4.bin: indirect row-pointer batching (flags=3, mixed slots +
      wrapping aux ring) vs contiguous (flags=1) vs single-sequence k_dspark_fc_bf16.bin.
   2. k_dspark_markov_conf_t4.bin: batched multi-sequence Markov + confidence head
-     (n_seqs=1..4, n_wgs=1/2/33/64, multi-rank Lamport 3-slot rotation, -0.0f sentinel
+     (n_seqs=1..8, n_wgs=1/2/33/64, multi-rank Lamport 3-slot rotation, -0.0f sentinel
      sanitization, tie-breaking, NaN/invalid winner stage-4 fail-closed, peer timeout stage-2)
      verified bit-for-bit against single-sequence k_dspark_markov_conf.bin.
 """
@@ -70,7 +70,7 @@ def _pack_t4_mk_ka(
     my_rank, tp_size, n_wgs, cur_slot, clr_slot, poll_limit, n_seqs,
 ):
     p0, p1, p2, p3 = (inboxes + [0, 0, 0, 0])[:4]
-    lt = (list(last_tokens) + [0, 0, 0, 0])[:4]
+    lt = (list(last_tokens) + [0] * 8)[:8]
     return struct.pack(
         "<QQQQQQQQQQQQQQIIIIIIIIIIIIIIIIIIII",
         draft_tokens_ptr, conf_probs_ptr, base_logits_ptr,
@@ -80,8 +80,7 @@ def _pack_t4_mk_ka(
         wg_sync_ptr, timeout_rec_ptr,
         K, V_local, vocab_base, H, lt[0],
         my_rank, tp_size, n_wgs, cur_slot, clr_slot, poll_limit, n_seqs,
-        lt[0], lt[1], lt[2], lt[3],
-        0, 0, 0, 0,
+        lt[0], lt[1], lt[2], lt[3], lt[4], lt[5], lt[6], lt[7],
     )
 
 
@@ -147,9 +146,9 @@ def test_dspark_fc_indirect_bit_exact(M, N, K):
     assert np.array_equal(y_c1, y_t4_i), "Indirect T4 FC differed from C1 FC"
 
 
-@pytest.mark.parametrize("n_seqs,n_wgs", [(1, 1), (2, 1), (3, 1), (4, 1)])
+@pytest.mark.parametrize("n_seqs,n_wgs", [(1, 1), (2, 1), (4, 1), (5, 1), (7, 1), (8, 1)])
 def test_markov_batched_parity_vs_c1(n_seqs, n_wgs):
-    """Batched Markov+Confidence kernel (n_seqs=1..4) matches single-seq C1 bit-for-bit."""
+    """Batched Markov+Confidence kernel (n_seqs=1..8) matches single-seq C1 bit-for-bit."""
     mk_c1_path = BUILD / "k_dspark_markov_conf.bin"
     mk_t4_path = T4_BUILD / "k_dspark_markov_conf_t4.bin"
     assert mk_c1_path.exists() and mk_t4_path.exists()
@@ -189,8 +188,8 @@ def test_markov_batched_parity_vs_c1(n_seqs, n_wgs):
         b_cw = _up(conf_w)
         b_cb = _up(conf_b)
 
-        sent_wgs = np.full(131072 // 4, 0x80000000, dtype=np.uint32)
-        sent_inb = np.full(8192 // 4, 0x80000000, dtype=np.uint32)
+        sent_wgs = np.full(262144 // 4, 0x80000000, dtype=np.uint32)
+        sent_inb = np.full(16384 // 4, 0x80000000, dtype=np.uint32)
         b_wgs = _up(sent_wgs)
         b_inb = _up(sent_inb)
         b_to = _up(np.zeros(4, dtype=np.uint32))
@@ -231,7 +230,7 @@ def test_markov_batched_parity_vs_c1(n_seqs, n_wgs):
             K, V_local, 0, H, anchors,
             0, 1, n_wgs, 0, 2, 256, n_seqs,
         )
-        kfd.dispatch(k_t4, ka_t4, grid_x=n_wgs * 128, block_x=128, lds_bytes=8192)
+        kfd.dispatch(k_t4, ka_t4, grid_x=n_wgs * 128, block_x=128, lds_bytes=16384)
         to_rec = np.frombuffer(b_to.read_bytes(16), dtype=np.uint32)
         assert to_rec[0] == 0, f"T4 unexpected timeout {to_rec}"
         t4_toks = np.frombuffer(b_dt_t4.read_bytes(n_seqs * K * 4), dtype=np.uint32).reshape(n_seqs, K)
@@ -243,11 +242,11 @@ def test_markov_batched_parity_vs_c1(n_seqs, n_wgs):
 
 
 def test_markov_batched_neg_zero_sentinel_and_tp4_lamport():
-    """Verify -0.0f sentinel sanitization, 4-rank Lamport exchange, and 3-slot clear/reuse."""
+    """Verify -0.0f sentinel sanitization, 4-rank Lamport exchange, and 3-slot clear/reuse at n_seqs=8."""
     mk_t4_path = T4_BUILD / "k_dspark_markov_conf_t4.bin"
     assert mk_t4_path.exists()
 
-    n_seqs = 4
+    n_seqs = 8
     K = 7
     V_local = 128
     tp_size = 4
@@ -262,8 +261,7 @@ def test_markov_batched_neg_zero_sentinel_and_tp4_lamport():
     conf_w = np.zeros(H + R, dtype=np.uint16)
     conf_b = np.zeros(1, dtype=np.float32)
 
-    # Pre-populate peers 1..3 in rank 0's inbox for all 7 steps and 4 sequences,
-    # with rank 2 winning seq 1 (idx = 2*V_local + 5) and rank 3 tying rank 0 on seq 0 (-0.0f -> +0.0f)!
+    # Pre-populate peers 1..3 in rank 0's inbox for all 7 steps and 8 sequences!
     with RocjitsuKFD() as kfd:
         k_t4 = kfd.load_kernel(mk_t4_path)
 
@@ -282,8 +280,8 @@ def test_markov_batched_neg_zero_sentinel_and_tp4_lamport():
         b_cp = _up(np.zeros(n_seqs * K, dtype=np.float32))
         b_to = _up(np.zeros(4, dtype=np.uint32))
 
-        inb0 = np.full(8192 // 4, 0x80000000, dtype=np.uint32)
-        step_words = tp_size * 4 * 4  # tp_size * 4 seqs * 4 u32
+        inb0 = np.full(16384 // 4, 0x80000000, dtype=np.uint32)
+        step_words = tp_size * 8 * 4  # tp_size * 8 seqs * 4 u32
         cur_slot = 1
         clr_slot = 0
         slot_words = K * step_words
@@ -296,7 +294,7 @@ def test_markov_batched_neg_zero_sentinel_and_tp4_lamport():
             base = cur_slot * slot_words + step * step_words
             for peer in range(1, tp_size):
                 for s in range(n_seqs):
-                    off = base + (peer * 4 + s) * 4
+                    off = base + (peer * 8 + s) * 4
                     val = np.float32(0.0).view(np.uint32)
                     idx = np.uint32(peer * V_local + 10)
                     if peer == 2 and s == 1:
@@ -305,39 +303,49 @@ def test_markov_batched_neg_zero_sentinel_and_tp4_lamport():
                     elif peer == 3 and s == 3:
                         val = np.float32(1.25).view(np.uint32)
                         idx = np.uint32(3 * V_local + 9)
+                    elif peer == 1 and s == 6:
+                        val = np.float32(2.75).view(np.uint32)
+                        idx = np.uint32(1 * V_local + 21)
+                    elif peer == 3 and s == 7:
+                        val = np.float32(4.5).view(np.uint32)
+                        idx = np.uint32(3 * V_local + 33)
                     inb0[off + 0] = val
                     inb0[off + 1] = idx
                     inb0[off + 2] = np.uint32(step + 1)
                     inb0[off + 3] = np.uint32(s)
 
-        b_inbs = [_up(inb0)] + [_up(np.full(8192 // 4, 0x80000000, dtype=np.uint32)) for _ in range(3)]
-        b_wgs = _up(np.full(131072 // 4, 0x80000000, dtype=np.uint32))
+        b_inbs = [_up(inb0)] + [_up(np.full(16384 // 4, 0x80000000, dtype=np.uint32)) for _ in range(3)]
+        b_wgs = _up(np.full(262144 // 4, 0x80000000, dtype=np.uint32))
 
         ka = _pack_t4_mk_ka(
             b_dt.va, b_cp.va, b_bl.va,
             b_w1.va, b_w2.va, b_hh.va,
             b_cw.va, b_cb.va,
             [b.va for b in b_inbs], b_wgs.va, b_to.va,
-            K, V_local, 0, H, [1, 2, 3, 4],
+            K, V_local, 0, H, [1, 2, 3, 4, 5, 6, 7, 8],
             0, tp_size, 1, cur_slot, clr_slot, 64, n_seqs,
         )
-        kfd.dispatch(k_t4, ka, grid_x=128, block_x=128, lds_bytes=8192)
+        kfd.dispatch(k_t4, ka, grid_x=128, block_x=128, lds_bytes=16384)
         to_rec = np.frombuffer(b_to.read_bytes(16), dtype=np.uint32)
         assert to_rec[0] == 0, f"Unexpected timeout on -0.0f sentinel test: {to_rec}"
 
         toks = np.frombuffer(b_dt.read_bytes(n_seqs * K * 4), dtype=np.uint32).reshape(n_seqs, K)
-        # Seq 0 & 2: all ranks tied at +0.0f (rank 0 sanitized -0.0f -> +0.0f) -> rank 0 idx 0 wins!
+        # Seqs 0,2,4,5: all ranks tied at +0.0f (rank 0 sanitized -0.0f -> +0.0f) -> rank 0 idx 0 wins!
         assert np.all(toks[0] == 0)
         assert np.all(toks[1] == 2 * V_local + 5)
         assert np.all(toks[2] == 0)
         assert np.all(toks[3] == 3 * V_local + 9)
+        assert np.all(toks[4] == 0)
+        assert np.all(toks[5] == 0)
+        assert np.all(toks[6] == 1 * V_local + 21)
+        assert np.all(toks[7] == 3 * V_local + 33)
 
         # Verify clr_slot was cleanly reset to 0x80000000!
-        inb0_after = np.frombuffer(b_inbs[0].read_bytes(8192), dtype=np.uint32)
+        inb0_after = np.frombuffer(b_inbs[0].read_bytes(16384), dtype=np.uint32)
         assert np.all(inb0_after[clr_slot * slot_words : (clr_slot + 1) * slot_words] == 0x80000000)
 
         # Verify rank 0 pushed sanitized +0.0f (0x00000000) to peer 1's inbox!
-        inb1_after = np.frombuffer(b_inbs[1].read_bytes(8192), dtype=np.uint32)
+        inb1_after = np.frombuffer(b_inbs[1].read_bytes(16384), dtype=np.uint32)
         for step in range(K):
             base = cur_slot * slot_words + step * step_words
             for s in range(n_seqs):
@@ -348,11 +356,11 @@ def test_markov_batched_neg_zero_sentinel_and_tp4_lamport():
 
 
 def test_markov_batched_fail_closed_nan_and_peer_timeout():
-    """Verify fail-closed stage-4 (NaN/invalid token) and stage-2 (peer timeout) exits."""
+    """Verify fail-closed stage-4 (NaN/invalid token) and stage-2 (peer timeout) exits at n_seqs=8."""
     mk_t4_path = T4_BUILD / "k_dspark_markov_conf_t4.bin"
     assert mk_t4_path.exists()
 
-    n_seqs = 4
+    n_seqs = 8
     K = 7
     V_local = 128
     H = 128
@@ -369,15 +377,15 @@ def test_markov_batched_fail_closed_nan_and_peer_timeout():
         b_w1 = _up(np.zeros((V_local * 4, R), dtype=np.uint16))
         b_w2 = _up(np.zeros((V_local, R), dtype=np.uint16))
         bl_nan = np.zeros((n_seqs, K, V_local), dtype=np.float32)
-        bl_nan[2, 0, :] = np.nan  # NaN logits on seq 2 -> argmax stays 0xFFFFFFFF -> stage 4!
+        bl_nan[6, 0, :] = np.nan  # NaN logits on seq 6 -> argmax stays 0xFFFFFFFF -> stage 4!
         b_bl = _up(bl_nan)
         b_hh = _up(np.zeros((n_seqs, K, H), dtype=np.uint16))
         b_cw = _up(np.zeros(H + R, dtype=np.uint16))
         b_cb = _up(np.zeros(1, dtype=np.float32))
         b_dt = _up(np.zeros(n_seqs * K, dtype=np.uint32))
         b_cp = _up(np.zeros(n_seqs * K, dtype=np.float32))
-        b_inb = _up(np.full(8192 // 4, 0x80000000, dtype=np.uint32))
-        b_wgs = _up(np.full(131072 // 4, 0x80000000, dtype=np.uint32))
+        b_inb = _up(np.full(16384 // 4, 0x80000000, dtype=np.uint32))
+        b_wgs = _up(np.full(262144 // 4, 0x80000000, dtype=np.uint32))
         b_to = _up(np.zeros(4, dtype=np.uint32))
 
         # Case 1: NaN logits -> stage 4 fail-closed
@@ -386,26 +394,26 @@ def test_markov_batched_fail_closed_nan_and_peer_timeout():
             b_w1.va, b_w2.va, b_hh.va,
             b_cw.va, b_cb.va,
             [b_inb.va], b_wgs.va, b_to.va,
-            K, V_local, 0, H, [0, 1, 2, 3],
+            K, V_local, 0, H, [0, 1, 2, 3, 4, 5, 6, 7],
             0, 1, 1, 0, 2, 16, n_seqs,
         )
-        kfd.dispatch(k_t4, ka_nan, grid_x=128, block_x=128, lds_bytes=8192)
+        kfd.dispatch(k_t4, ka_nan, grid_x=128, block_x=128, lds_bytes=16384)
         to_nan = np.frombuffer(b_to.read_bytes(16), dtype=np.uint32)
         assert to_nan[0] == 1 and to_nan[3] == 4, f"Expected stage-4 NaN exit, got {to_nan}"
 
         # Case 2: Missing peer on TP4 -> bounded poll stage 2 timeout
         b_bl.write_bytes(np.zeros((n_seqs, K, V_local), dtype=np.float32).tobytes())
         b_to.write_bytes(np.zeros(4, dtype=np.uint32).tobytes())
-        b_inb.write_bytes(np.full(8192 // 4, 0x80000000, dtype=np.uint32).tobytes())
+        b_inb.write_bytes(np.full(16384 // 4, 0x80000000, dtype=np.uint32).tobytes())
         ka_to = _pack_t4_mk_ka(
             b_dt.va, b_cp.va, b_bl.va,
             b_w1.va, b_w2.va, b_hh.va,
             b_cw.va, b_cb.va,
             [b_inb.va, b_inb.va, b_inb.va, b_inb.va], b_wgs.va, b_to.va,
-            K, V_local, 0, H, [0, 1, 2, 3],
+            K, V_local, 0, H, [0, 1, 2, 3, 4, 5, 6, 7],
             0, 4, 1, 0, 2, 8, n_seqs,
         )
-        kfd.dispatch(k_t4, ka_to, grid_x=128, block_x=128, lds_bytes=8192)
+        kfd.dispatch(k_t4, ka_to, grid_x=128, block_x=128, lds_bytes=16384)
         to_peer = np.frombuffer(b_to.read_bytes(16), dtype=np.uint32)
         assert to_peer[0] == 1 and to_peer[3] == 2, f"Expected stage-2 peer timeout, got {to_peer}"
 
@@ -413,11 +421,11 @@ def test_markov_batched_fail_closed_nan_and_peer_timeout():
 @pytest.mark.parametrize("n_wgs", [33, 64])
 def test_markov_batched_multi_wg_parallel_poll_and_bcast(n_wgs):
     """Exercise 32-lane parallel wg_sync poll (>32 WGs, partial & full wave masks),
-    32-lane LDS reduction, single-B128 broadcast, and clr_slot reset."""
+    32-lane LDS reduction, dual-B128 broadcast for n_seqs=8, and clr_slot reset."""
     mk_t4_path = T4_BUILD / "k_dspark_markov_conf_t4.bin"
     assert mk_t4_path.exists()
 
-    n_seqs = 4
+    n_seqs = 8
     K = 7
     V_local = 128 * n_wgs
     H = 128
@@ -434,11 +442,12 @@ def test_markov_batched_multi_wg_parallel_poll_and_bcast(n_wgs):
 
     # WG 0 owns rows 0..127; set seq 0 winner at row 7 (val=2.0) to tie with WG 32 (row 4100, val=2.0)
     base_logits[0, :, 7] = 2.0
+    base_logits[5, :, 99] = 3.25
 
-    step_wg_words = (n_wgs * 4 + 1) * 4  # u32s per step
+    step_wg_words = (n_wgs * 8 + 2) * 4  # u32s per step
     slot_wg_words = K * step_wg_words
     wgs = np.full(3 * slot_wg_words, 0x80000000, dtype=np.uint32)
-    # Poison clr_slot to verify WG 0 clears its own entries and the broadcast slot
+    # Poison clr_slot to verify WG 0 clears its own entries and both broadcast slots
     wgs[clr_slot * slot_wg_words : (clr_slot + 1) * slot_wg_words] = 0xDEADBEEF
 
     # Populate remote WGs 1..n_wgs-1 in cur_slot for all K steps:
@@ -446,11 +455,15 @@ def test_markov_batched_multi_wg_parallel_poll_and_bcast(n_wgs):
     #   seq 1: WG (n_wgs-1) wins in 2nd 32-lane wave iter (val=5.5, idx=V_local-3)
     #   seq 2: WG 17 wins in 1st 32-lane wave iter (val=4.25, idx=17*128+11)
     #   seq 3: all WGs report +0.0f -> WG 0 idx=0 MUST win!
+    #   seq 4: WG 32 wins (val=6.0, idx=32*128+9)
+    #   seq 5: WG 0 wins (val=3.25, idx=99)
+    #   seq 6: WG (n_wgs-1) wins (val=7.5, idx=V_local-1)
+    #   seq 7: WG 5 wins (val=2.5, idx=5*128+2)
     for step in range(K):
         base = cur_slot * slot_wg_words + step * step_wg_words
         for g in range(1, n_wgs):
             for s in range(n_seqs):
-                off = base + (g * 4 + s) * 4
+                off = base + (g * 8 + s) * 4
                 val = np.float32(0.0).view(np.uint32)
                 idx = np.uint32(g * 128)
                 if s == 0 and g == 32:
@@ -462,6 +475,15 @@ def test_markov_batched_multi_wg_parallel_poll_and_bcast(n_wgs):
                 elif s == 2 and g == 17:
                     val = np.float32(4.25).view(np.uint32)
                     idx = np.uint32(17 * 128 + 11)
+                elif s == 4 and g == 32:
+                    val = np.float32(6.0).view(np.uint32)
+                    idx = np.uint32(32 * 128 + 9)
+                elif s == 6 and g == n_wgs - 1:
+                    val = np.float32(7.5).view(np.uint32)
+                    idx = np.uint32(V_local - 1)
+                elif s == 7 and g == 5:
+                    val = np.float32(2.5).view(np.uint32)
+                    idx = np.uint32(5 * 128 + 2)
                 wgs[off + 0] = val
                 wgs[off + 1] = idx
                 wgs[off + 2] = np.uint32(step + 1)
@@ -479,7 +501,7 @@ def test_markov_batched_multi_wg_parallel_poll_and_bcast(n_wgs):
         b_hh = _up(head_hidden); b_cw = _up(conf_w); b_cb = _up(conf_b)
         b_dt = _up(np.zeros(n_seqs * K, dtype=np.uint32))
         b_cp = _up(np.zeros(n_seqs * K, dtype=np.float32))
-        b_inb = _up(np.full(8192 // 4, 0x80000000, dtype=np.uint32))
+        b_inb = _up(np.full(16384 // 4, 0x80000000, dtype=np.uint32))
         b_wgs = _up(wgs)
         b_to = _up(np.zeros(4, dtype=np.uint32))
 
@@ -488,35 +510,34 @@ def test_markov_batched_multi_wg_parallel_poll_and_bcast(n_wgs):
             b_w1.va, b_w2.va, b_hh.va,
             b_cw.va, b_cb.va,
             [b_inb.va], b_wgs.va, b_to.va,
-            K, V_local, 0, H, [1, 2, 3, 4],
+            K, V_local, 0, H, [1, 2, 3, 4, 5, 6, 7, 8],
             0, 1, n_wgs, cur_slot, clr_slot, 64, n_seqs,
         )
         # Launch WG 0 alone with n_wgs=33/64 to exercise full multi-iter 32-lane parallel poll + bcast
-        kfd.dispatch(k_t4, ka, grid_x=128, block_x=128, lds_bytes=8192)
+        kfd.dispatch(k_t4, ka, grid_x=128, block_x=128, lds_bytes=16384)
         to_rec = np.frombuffer(b_to.read_bytes(16), dtype=np.uint32)
         assert to_rec[0] == 0, f"Multi-WG poll unexpected timeout: {to_rec}"
 
+        expected = [7, V_local - 3, 17 * 128 + 11, 0, 32 * 128 + 9, 99, V_local - 1, 5 * 128 + 2]
         toks = np.frombuffer(b_dt.read_bytes(n_seqs * K * 4), dtype=np.uint32).reshape(n_seqs, K)
-        assert np.all(toks[0] == 7)
-        assert np.all(toks[1] == V_local - 3)
-        assert np.all(toks[2] == 17 * 128 + 11)
-        assert np.all(toks[3] == 0)
+        for s, exp_id in enumerate(expected):
+            assert np.all(toks[s] == exp_id), f"seq {s} expected {exp_id}, got {toks[s]}"
 
         wgs_after = np.frombuffer(b_wgs.read_bytes(wgs.nbytes), dtype=np.uint32)
         for step in range(K):
-            bcast_off = cur_slot * slot_wg_words + step * step_wg_words + n_wgs * 4 * 4
-            assert list(wgs_after[bcast_off : bcast_off + 4]) == [7, V_local - 3, 17 * 128 + 11, 0]
-            clr_bcast = clr_slot * slot_wg_words + step * step_wg_words + n_wgs * 4 * 4
-            assert np.all(wgs_after[clr_bcast : clr_bcast + 4] == 0x80000000)
+            bcast_off = cur_slot * slot_wg_words + step * step_wg_words + n_wgs * 8 * 4
+            assert list(wgs_after[bcast_off : bcast_off + 8]) == expected
+            clr_bcast = clr_slot * slot_wg_words + step * step_wg_words + n_wgs * 8 * 4
+            assert np.all(wgs_after[clr_bcast : clr_bcast + 8] == 0x80000000)
 
 
 def test_markov_batched_non_wg0_live_bcast():
-    """Launch 2 WGs (WG 0 + WG 1) so WG 1 executes .wg_push_lp and .non_wg0_wait_bcast
-    consuming WG 0's live B128 broadcast across all 7 steps."""
+    """Launch 2 WGs (WG 0 + WG 1) at n_seqs=7 so WG 1 executes parallel wg_push and
+    dual-B128 .non_wg0_wait_bcast consuming WG 0's live broadcast across all 7 steps."""
     mk_t4_path = T4_BUILD / "k_dspark_markov_conf_t4.bin"
     assert mk_t4_path.exists()
 
-    n_seqs = 3
+    n_seqs = 7
     n_wgs = 2
     K = 7
     V_local = 256
@@ -526,14 +547,14 @@ def test_markov_batched_non_wg0_live_bcast():
     w1 = np.zeros((V_local, R), dtype=np.uint16)
     w2 = np.zeros((V_local, R), dtype=np.uint16)
     base_logits = np.zeros((n_seqs, K, V_local), dtype=np.float32)
-    base_logits[0, :, 13] = 3.0
-    base_logits[1, :, 128 + 19] = 4.0  # WG 1 wins seq 1!
-    base_logits[2, :, 25] = 2.0
+    expected = [13, 128 + 19, 25, 128 + 77, 41, 128 + 3, 255]
+    for s, exp_id in enumerate(expected):
+        base_logits[s, :, exp_id] = 3.0 + s * 0.25
     head_hidden = np.zeros((n_seqs, K, H), dtype=np.uint16)
     conf_w = np.zeros(H + R, dtype=np.uint16)
     conf_b = np.zeros(1, dtype=np.float32)
 
-    step_wg_words = (n_wgs * 4 + 1) * 4
+    step_wg_words = (n_wgs * 8 + 2) * 4
     slot_wg_words = K * step_wg_words
     wgs = np.full(3 * slot_wg_words, 0x80000000, dtype=np.uint32)
 
@@ -549,7 +570,7 @@ def test_markov_batched_non_wg0_live_bcast():
         b_hh = _up(head_hidden); b_cw = _up(conf_w); b_cb = _up(conf_b)
         b_dt = _up(np.zeros(n_seqs * K, dtype=np.uint32))
         b_cp = _up(np.zeros(n_seqs * K, dtype=np.float32))
-        b_inb = _up(np.full(8192 // 4, 0x80000000, dtype=np.uint32))
+        b_inb = _up(np.full(16384 // 4, 0x80000000, dtype=np.uint32))
         b_wgs = _up(wgs)
         b_to = _up(np.zeros(4, dtype=np.uint32))
 
@@ -558,16 +579,15 @@ def test_markov_batched_non_wg0_live_bcast():
             b_w1.va, b_w2.va, b_hh.va,
             b_cw.va, b_cb.va,
             [b_inb.va], b_wgs.va, b_to.va,
-            K, V_local, 0, H, [1, 2, 3],
+            K, V_local, 0, H, [1, 2, 3, 4, 5, 6, 7],
             0, 1, n_wgs, 0, 2, 65536, n_seqs,
         )
-        kfd.dispatch(k_t4, ka, grid_x=n_wgs * 128, block_x=128, lds_bytes=8192)
+        kfd.dispatch(k_t4, ka, grid_x=n_wgs * 128, block_x=128, lds_bytes=16384)
         to_rec = np.frombuffer(b_to.read_bytes(16), dtype=np.uint32)
         assert to_rec[0] == 0, f"2-WG live bcast unexpected timeout: {to_rec}"
         toks = np.frombuffer(b_dt.read_bytes(n_seqs * K * 4), dtype=np.uint32).reshape(n_seqs, K)
-        assert np.all(toks[0] == 13)
-        assert np.all(toks[1] == 147)
-        assert np.all(toks[2] == 25)
+        for s, exp_id in enumerate(expected):
+            assert np.all(toks[s] == exp_id), f"seq {s} expected {exp_id}, got {toks[s]}"
 
 
 def test_dspark_attn_split32_merge_bit_exact_vs_c1():

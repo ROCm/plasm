@@ -133,9 +133,8 @@ _Static_assert(sizeof(T4DsparkSeqDesc) == 32, "T4DsparkSeqDesc ABI mismatch");
 
 /* 192-byte kernarg for batched multi-sequence Markov + Confidence head (-DMM_T4_PAGED). */
 typedef struct __attribute__((packed)) {
-    DsparkMarkovKernarg base;     /* +0x00..+0x9F (base.reserved = n_seqs in 1..4) */
-    uint32_t last_tokens[4];      /* +0xA0..+0xAF: initial prev token per sequence */
-    uint32_t _pad[4];             /* +0xB0..+0xBF */
+    DsparkMarkovKernarg base;     /* +0x00..+0x9F (base.reserved = n_seqs in 1..8) */
+    uint32_t last_tokens[8];      /* +0xA0..+0xBF: initial prev token per sequence */
 } T4DsparkMarkovKernarg;
 _Static_assert(sizeof(T4DsparkMarkovKernarg) == 192, "T4DsparkMarkovKernarg ABI mismatch");
 

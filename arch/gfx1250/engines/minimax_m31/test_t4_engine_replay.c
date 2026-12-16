@@ -65,7 +65,7 @@ typedef struct {
     uint32_t mk_clr_slots[4][256];
     uint32_t mk_n_seqs[4][256];
     uint32_t mk_base_last_tok[4][256];
-    uint32_t mk_last_tokens[4][256][4];
+    uint32_t mk_last_tokens[4][256][MM_T4_MK_MAX_SEQS];
     uint64_t mk_tok_ptrs[4][256];
     uint64_t mk_conf_ptrs[4][256];
     uint64_t mk_conf_b_ptrs[4][256];
@@ -315,7 +315,7 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->mk_clr_slots[g][idx] = u[0x94 / 4];
         m->mk_n_seqs[g][idx] = u[0x9C / 4];
         m->mk_base_last_tok[g][idx] = km->base.last_token;
-        for (uint32_t b = 0u; b < 4u; b++)
+        for (uint32_t b = 0u; b < MM_T4_MK_MAX_SEQS; b++)
             m->mk_last_tokens[g][idx][b] = km->last_tokens[b];
     }
 }
@@ -955,7 +955,7 @@ int main(void) {
     }
     CHECK(rt.markov_call_idx == 5u);
 
-    /* Verify C=5 splits cleanly into 2 batched Markov launches (4 + 1) with 0 Phase-0 syncs */
+    /* Verify C=5..8 fit in ONE batched Markov launch (MM_T4_MK_MAX_SEQS=8) with 0 Phase-0 syncs */
     int s4 = t4_admit_preloaded_decode(&rt, tok_a, 256u, 32u, 8u, 7005u);
     CHECK(s4 >= 0);
     uint32_t dslots5[5] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2, (uint32_t)s3, (uint32_t)s4};
@@ -968,15 +968,13 @@ int main(void) {
         uint32_t syncs_b = mock.sync_calls;
         uint32_t mk_b = mock.mk_seen[0];
         CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots5, 5u) == 0);
-        CHECK(mock.per_gpu[0] - pkts_b == 82u); /* 17 + 63 (fused AR M_draft=35 + 5 split-KV merges) + 2 Markov launches */
+        CHECK(mock.per_gpu[0] - pkts_b == 81u); /* 17 + 63 (fused AR M_draft=35 + 5 split-KV merges) + 1 Markov launch */
         CHECK(mock.sync_calls - syncs_b == 1u);
-        CHECK(mock.mk_seen[0] - mk_b == 2u);
-        CHECK(mock.mk_n_seqs[0][mk_b] == 4u);
-        CHECK(mock.mk_n_seqs[0][mk_b + 1u] == 1u);
+        CHECK(mock.mk_seen[0] - mk_b == 1u);
+        CHECK(mock.mk_n_seqs[0][mk_b] == 5u);
     }
 
-    /* Exercise a second Markov group of two, three and four sequences.
-     * Output ranges must not overlap. Both launches advance the slot ring. */
+    /* Exercise C=6..8 (single 8-seq Markov launch, including IB cache hit patching all 8 anchors). */
     uint32_t slots[8];
     for (uint32_t i = 0; i < 5u; ++i)
         slots[i] = dslots5[i];
@@ -993,15 +991,26 @@ int main(void) {
         CHECK(t4_engine_exec_batched_draft(&eng, &rt, slots, n) == 0);
         CHECK(mock.sync_calls == syncs + 1u);
         for (uint32_t g = 0; g < 4u; ++g) {
-            CHECK(mock.mk_seen[g] == start + 2u);
-            CHECK(mock.mk_n_seqs[g][start] == 4u);
-            CHECK(mock.mk_n_seqs[g][start + 1u] == n - 4u);
-            uint32_t stride = 4u * T4_DRAFT_K * sizeof(uint32_t);
-            CHECK(mock.mk_tok_ptrs[g][start + 1u] == mock.mk_tok_ptrs[g][start] + stride);
-            CHECK(mock.mk_conf_ptrs[g][start + 1u] == mock.mk_conf_ptrs[g][start] + stride);
-            for (uint32_t i = start; i < start + 2u; ++i) {
-                CHECK(mock.mk_cur_slots[g][i] == i % 3u);
-                CHECK(mock.mk_clr_slots[g][i] == (i + 2u) % 3u);
+            CHECK(mock.mk_seen[g] == start + 1u);
+            CHECK(mock.mk_n_seqs[g][start] == n);
+            CHECK(mock.mk_cur_slots[g][start] == start % 3u);
+            CHECK(mock.mk_clr_slots[g][start] == (start + 2u) % 3u);
+        }
+        if (n == 8u) {
+            /* Repeat C=8 immediately to verify draft IB cache hit patches all 8 anchors in place */
+            uint32_t hits_b = eng.stat_ds_ib_hits;
+            uint32_t mk_hit = mock.mk_seen[0];
+            for (uint32_t i = 0; i < 8u; ++i) {
+                rt.seqs[slots[i]].pending_anchor = 8800u + i;
+                rt.seqs[slots[i]].draft_projected_end = rt.seqs[slots[i]].seq_len;
+            }
+            CHECK(t4_engine_exec_batched_draft(&eng, &rt, slots, 8u) == 0);
+            CHECK(eng.stat_ds_ib_hits == hits_b + 1u);
+            for (uint32_t g = 0; g < 4u; ++g) {
+                CHECK(mock.mk_seen[g] == mk_hit + 1u);
+                CHECK(mock.mk_base_last_tok[g][mk_hit] == 8800u);
+                for (uint32_t b = 0; b < 8u; ++b)
+                    CHECK(mock.mk_last_tokens[g][mk_hit][b] == 8800u + b);
             }
         }
     }
@@ -1250,27 +1259,35 @@ int main(void) {
         CHECK(mock.ar_all_inbox[0][ar32_start + 4u * 4u][0] == eng32.ar_inbox[0] + eng32.ar_shape_off[8]);  /* 128 */
 
 #if MM_DSPARK
-        /* Batched draft across 32 -> 16 -> 1 -> 32 -> 16 (224, 112, 7, 224, 112 rows; 8, 4, 1, 8, 4 Markov launches) */
-        uint32_t dseq32[5] = {32u, 16u, 1u, 32u, 16u};
+        /* Batched draft across 32 -> 16 -> 9 -> 1 -> 32 -> 16 (4, 2, 2 [8+1], 1, 4, 2 Markov launches) */
+        uint32_t dseq32[6] = {32u, 16u, 9u, 1u, 32u, 16u};
         uint32_t ds32_start = mock.ar_all_seen[0];
-        for (uint32_t si = 0u; si < 5u; si++) {
+        for (uint32_t si = 0u; si < 6u; si++) {
             uint32_t nc = dseq32[si];
             for (uint32_t i = 0u; i < nc; i++)
                 rt32.seqs[slots32[i]].draft_projected_end = rt32.seqs[slots32[i]].seq_len;
             uint32_t mk_b = mock.mk_seen[0];
             rt32.seqs[slots32[0]].pending_anchor = 12000u + si;
+            if (nc >= 9u)
+                rt32.seqs[slots32[8]].pending_anchor = 13000u + si;
             CHECK(t4_engine_exec_batched_draft(&eng32, &rt32, slots32, nc) == 0);
             uint32_t expect_mk = (nc + MM_T4_MK_MAX_SEQS - 1u) / MM_T4_MK_MAX_SEQS;
             CHECK(mock.mk_seen[0] - mk_b == expect_mk);
             CHECK(mock.mk_base_last_tok[0][mk_b] == 12000u + si);
+            if (nc == 9u) {
+                CHECK(mock.mk_n_seqs[0][mk_b] == 8u);
+                CHECK(mock.mk_n_seqs[0][mk_b + 1u] == 1u);
+                CHECK(mock.mk_last_tokens[0][mk_b + 1u][0] == 13000u + si);
+            }
             for (uint32_t m = 1u; m < expect_mk; m++) {
-                uint32_t stride = 4u * T4_DRAFT_K * sizeof(uint32_t);
+                uint32_t stride = MM_T4_MK_MAX_SEQS * T4_DRAFT_K * sizeof(uint32_t);
                 CHECK(mock.mk_tok_ptrs[0][mk_b + m] == mock.mk_tok_ptrs[0][mk_b + m - 1u] + stride);
+                CHECK(mock.mk_conf_ptrs[0][mk_b + m] == mock.mk_conf_ptrs[0][mk_b + m - 1u] + stride);
             }
         }
         uint32_t ds32_end = mock.ar_all_seen[0];
-        CHECK(ds32_end - ds32_start == 5u * 10u);
-        CHECK(eng32.stat_ds_ib_misses == 3u && eng32.stat_ds_ib_hits == 2u);
+        CHECK(ds32_end - ds32_start == 6u * 10u);
+        CHECK(eng32.stat_ds_ib_misses == 4u && eng32.stat_ds_ib_hits == 2u);
         verify_lamport_wire_seq(&mock, eng32.ds_ar_inbox, eng32.ds_ar_inbox_bytes,
                                 ds32_start, ds32_end, cfg32.hidden);
 #endif
