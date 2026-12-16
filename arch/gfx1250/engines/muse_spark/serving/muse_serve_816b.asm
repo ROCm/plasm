@@ -436,6 +436,26 @@ sv_ts1:             resq 2
 
 section .text
 global muse_serve_loop
+%ifdef MUSE_SERVE_TEST_EXPORTS
+global sv_reset_cache
+global sv_cb_run_engine
+global sv_cb_sched
+global sv_cb_radix
+global sv_cb_batch
+global sv_cb_sched_reqs
+global sv_cb_req_st
+global sv_conns
+%ifdef MS_SPX_TP4
+global sv_tok_bufs_ptr
+%else
+global sv_tok_bufs
+%endif
+global sv_cb_tok_meta
+global sv_cb_attn_tiles
+global sv_cb_active_cnt
+global sv_cb_reserved_pages
+global sv_stop_flag
+%endif
 
 ; ============================================================================
 ; String & Formatting Helpers (zero-libc)
@@ -3819,9 +3839,15 @@ sv_cb_run_engine:
     lea     rbp, [sv_cb_sched_reqs + rax]
     cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
     jne     .sel_lm_dec
+    ; Resumed re-prefill after preemption already emitted cur_tok -> skip LM head
+    imul    rax, r13, CbReqState_size
+    cmp     dword [sv_cb_req_st + rax + CbReqState.emitted], 0
+    jne     .sel_lm_next
     mov     eax, [rbp + SchedReq.prefill_done]
     add     eax, r15d
-    cmp     eax, [rbp + SchedReq.prompt_len]
+    mov     edx, [rbp + SchedReq.prompt_len]
+    add     edx, [rbp + SchedReq.gen_toks]
+    cmp     eax, edx
     jb      .sel_lm_next
     ; Final prefill chunk: append only last token (t0 + cnt - 1)
     lea     eax, [r14d + r15d - 1]
@@ -3960,10 +3986,18 @@ sv_cb_run_engine:
 .pf_chk_final:
     mov     eax, [rbp + SchedReq.prefill_done]
     add     eax, [rsp + 24]
-    cmp     eax, [rbp + SchedReq.prompt_len]
+    mov     edx, [rbp + SchedReq.prompt_len]
+    add     edx, [rbp + SchedReq.gen_toks]
+    cmp     eax, edx
     jb      .pf_interm
 
-    ; Final prefill chunk -> emit tok[0]!
+    ; Resumed prefill after preemption: cur_tok is already emitted and stored in
+    ; tok_buf[prompt_len + gen_toks]. Preserve ttft_ns, tok_buf, emitted, and SSE
+    ; stream, then transition back to DECODING and re-queue draft at seq_len.
+    cmp     dword [rbx + CbReqState.emitted], 0
+    jne     .pf_resume_done
+
+    ; Final initial prefill chunk -> emit tok[0]!
     mov     eax, [rsp + 20]
     add     eax, [rsp + 24]
     dec     eax
@@ -4002,6 +4036,11 @@ sv_cb_run_engine:
     cmp     dword [r14 + ConnMeta.max_tokens], 1
     jg      .pf_step_comp
     mov     dword [rsp + 28], 1
+    jmp     .pf_step_comp
+
+.pf_resume_done:
+    mov     r15d, [rbx + CbReqState.cur_tok]
+    mov     dword [rsp + 28], 0     ; is_done = 0 (resume decoding pending cur_tok)
 
 .pf_step_comp:
     lea     rdi, [sv_cb_sched]
@@ -4017,7 +4056,7 @@ sv_cb_run_engine:
     jmp     .proc_next
 
 .pf_q_draft:
-    ; Queue initial DFlash2 B=8 draft with shared donor prefix (ring_begin=0 on hit!)
+    ; Queue initial or resumed DFlash2 B=8 draft at base_pos = seq_len (prompt_len + gen_toks)
     cmp     qword [g_dflash2_dir], 0
     je      .proc_next
     mov     edi, r13d
@@ -4028,13 +4067,13 @@ sv_cb_run_engine:
 %ifdef MS_SPX_TP4
     mov     [sv_cb_df_slots + rcx*8], rax
     shl     rdx, 32
-    mov     eax, [rbp + SchedReq.prompt_len]
+    mov     eax, [rbp + SchedReq.seq_len]
     or      rax, rdx
     mov     [sv_cb_df_base_pos + rcx*8], rax
 %else
     mov     [sv_cb_df_slots + rcx*4], eax
     shl     edx, 16
-    mov     eax, [rbp + SchedReq.prompt_len]
+    mov     eax, [rbp + SchedReq.seq_len]
     or      eax, edx
     mov     [sv_cb_df_base_pos + rcx*4], eax
 %endif
