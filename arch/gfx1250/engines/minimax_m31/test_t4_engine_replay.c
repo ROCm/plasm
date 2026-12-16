@@ -59,6 +59,8 @@ typedef struct {
     uint32_t aux_seen[4];
     uint32_t lm_head_seen[4];
     uint32_t lm_head_n_head[4];
+    uint32_t router_gemv_nobar_seen[4];
+    uint32_t router_topk_nobar_seen[4];
     uint32_t batch_disps[4];
     uint32_t vram_meta_checks[4];
     T4LayerPtrs layers[4][60];
@@ -153,7 +155,12 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[6]); /* row_meta */
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[7]); /* block_table */
         m->vram_meta_checks[g] += 2u;
+    } else if (kid == T4K_ROUTER_GEMV) {
+        CHECK(is_sys == 4); /* NOBAR_NOREL concurrent with Shared Gate+Up */
+        m->router_gemv_nobar_seen[g]++;
     } else if (kid == T4K_ROUTER_TOPK) {
+        CHECK(is_sys == 3); /* NOBAR concurrent with Shared Down */
+        m->router_topk_nobar_seen[g]++;
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[48 / 8]); /* row_meta */
         m->vram_meta_checks[g]++;
     } else if (kid == T4K_MOE_FOLD) {
@@ -228,6 +235,12 @@ static void cb_enq_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx
 }
 static void cb_enq_sys(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
     record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 1);
+}
+static void cb_enq_nb(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 3);
+}
+static void cb_enq_nb_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 4);
 }
 
 static int64_t cb_sync(void *ctx) {
@@ -396,7 +409,7 @@ int main(void) {
 
     T4BackendOps ops = {
         &mock, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh,
-        cb_enq, cb_enq_nr, cb_enq_sys, cb_sync, cb_layer, cb_dlayer
+        cb_enq, cb_enq_nr, cb_enq_sys, cb_enq_nb, cb_enq_nb_nr, cb_sync, cb_layer, cb_dlayer
     };
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
@@ -451,6 +464,8 @@ int main(void) {
         CHECK(mock.aux_seen[g] == (ecfg.enable_dspark ? 5u : 0u));
         CHECK(mock.lm_head_seen[g] == 1u);
         CHECK(mock.lm_head_n_head[g] == 25u);
+        CHECK(mock.router_gemv_nobar_seen[g] == 57u); /* 57 MoE layers overlapped */
+        CHECK(mock.router_topk_nobar_seen[g] == 57u);
         CHECK(mock.ar_seen[g] == 120u); /* 2 ARs x 60 layers */
         for (uint32_t c = 0; c < 120u; c++) {
             CHECK(mock.ar_m_pad[g][c] == 48u);

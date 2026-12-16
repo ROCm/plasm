@@ -145,6 +145,8 @@ class T4BackendOps(ctypes.Structure):
         ("enqueue", CB_ENQ),
         ("enqueue_norel", CB_ENQ),
         ("enqueue_sys", CB_ENQ),
+        ("enqueue_nobar", CB_ENQ),
+        ("enqueue_nobar_norel", CB_ENQ),
         ("sync_all", CB_SYNC),
         ("get_layer", CB_LAYER),
         ("get_draft_layer", CB_DLAYER),
@@ -412,7 +414,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         def cb_dlayer(_ctx, _g, _dl):
             return 0
 
-        ops = T4BackendOps(None, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh, cb_enq, cb_enq, cb_enq_sys, cb_sync, cb_layer, cb_dlayer)
+        ops = T4BackendOps(None, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh, cb_enq, cb_enq, cb_enq_sys, cb_enq, cb_enq, cb_sync, cb_layer, cb_dlayer)
 
         ecfg = T4EngineConfig()
         ecfg.n_gpus = 1

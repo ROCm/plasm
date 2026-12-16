@@ -143,6 +143,10 @@ typedef struct {
                           uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
     void (*enqueue_sys)(void *ctx, uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
                         uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+    void (*enqueue_nobar)(void *ctx, uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                          uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+    void (*enqueue_nobar_norel)(void *ctx, uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                                uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
     int64_t (*sync_all)(void *ctx);
     const T4LayerPtrs *(*get_layer)(void *ctx, uint32_t gpu, uint32_t layer_idx);
     const T4DraftLayerPtrs *(*get_draft_layer)(void *ctx, uint32_t gpu, uint32_t draft_layer_idx);

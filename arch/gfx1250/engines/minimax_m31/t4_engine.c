@@ -19,6 +19,8 @@ enum {
     ENG_FENCE_NOREL = 0,
     ENG_FENCE_SYS   = 1,
     ENG_FENCE_AGENT = 2,
+    ENG_FENCE_NOBAR = 3,
+    ENG_FENCE_NOBAR_NOREL = 4,
 };
 
 /* --- Exact GPU Kernel Argument Structs --- */
@@ -479,6 +481,12 @@ static int eng_emit(T4Engine *eng, uint32_t g, uint32_t kid,
     if (fence_mode == ENG_FENCE_SYS)
         eng->ops.enqueue_sys(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
     else if (fence_mode == ENG_FENCE_AGENT)
+        eng->ops.enqueue(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
+    else if (fence_mode == ENG_FENCE_NOBAR && eng->ops.enqueue_nobar)
+        eng->ops.enqueue_nobar(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
+    else if (fence_mode == ENG_FENCE_NOBAR_NOREL && eng->ops.enqueue_nobar_norel)
+        eng->ops.enqueue_nobar_norel(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
+    else if (fence_mode == ENG_FENCE_NOBAR)
         eng->ops.enqueue(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
     else
         eng->ops.enqueue_norel(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
@@ -1167,7 +1175,8 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 if (rc != 0)
                     return rc;
             } else {
-                /* Shared expert Gate+Up SwiGLU & Down */
+                /* Shared expert Gate+Up SwiGLU (waits for post-attn norm) + Router GEMV concurrently
+                 * (NOBAR_NOREL: both read normed, write disjoint act_buf vs router_logits). */
                 T4KaMxfp8Gate *ka_sg = (T4KaMxfp8Gate *)karg_alloc(eng, g, sizeof(T4KaMxfp8Gate));
                 ka_sg->out = eng->act_buf[g];
                 ka_sg->wg = lp->mlp_gate_w;
@@ -1179,10 +1188,25 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_sg->K = H;
                 ka_sg->M_pad = M_pad;
                 rc = eng_emit(eng, g, T4K_GEMM_GATE, ka_sg, sizeof(*ka_sg),
-                              (cfg->shared_inter_gpu / 16u) * n_m_tiles * 256u, 256u, 16384u, 0);
+                              (cfg->shared_inter_gpu / 16u) * n_m_tiles * 256u, 256u, 16384u,
+                              ENG_FENCE_NOREL);
                 if (rc != 0)
                     return rc;
 
+                /* Router GEMV (128 experts, variable M_pad) overlaps with Shared Gate+Up! */
+                T4KaRouterGemv *ka_rg = (T4KaRouterGemv *)karg_alloc(eng, g, sizeof(T4KaRouterGemv));
+                ka_rg->y_out = eng->router_logits[g];
+                ka_rg->w_f32 = lp->router_w;
+                ka_rg->x = eng->normed[g];
+                ka_rg->M_exp = 128u;
+                ka_rg->K = H;
+                ka_rg->M_pad = M_pad;
+                rc = eng_emit(eng, g, T4K_ROUTER_GEMV, ka_rg, sizeof(*ka_rg),
+                              128u * (M_pad / 8u) * 256u, 256u, 256u, ENG_FENCE_NOBAR_NOREL);
+                if (rc != 0)
+                    return rc;
+
+                /* Shared Down (barrier waits for BOTH Shared Gate+Up and Router GEMV!) */
                 T4KaMxfp8Linear *ka_sd = (T4KaMxfp8Linear *)karg_alloc(eng, g, sizeof(T4KaMxfp8Linear));
                 ka_sd->out = eng->p_ffn[g];
                 ka_sd->w = lp->mlp_down_w;
@@ -1192,24 +1216,12 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_sd->K = cfg->shared_inter_gpu;
                 ka_sd->M_pad = M_pad;
                 rc = eng_emit(eng, g, T4K_GEMM_LIN, ka_sd, sizeof(*ka_sd),
-                              (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
+                              (H / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_NOREL);
                 if (rc != 0)
                     return rc;
 
-                /* Router GEMV (128 experts, variable M_pad) */
-                T4KaRouterGemv *ka_rg = (T4KaRouterGemv *)karg_alloc(eng, g, sizeof(T4KaRouterGemv));
-                ka_rg->y_out = eng->router_logits[g];
-                ka_rg->w_f32 = lp->router_w;
-                ka_rg->x = eng->normed[g];
-                ka_rg->M_exp = 128u;
-                ka_rg->K = H;
-                ka_rg->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_ROUTER_GEMV, ka_rg, sizeof(*ka_rg),
-                              128u * (M_pad / 8u) * 256u, 256u, 256u, 0);
-                if (rc != 0)
-                    return rc;
-
-                /* Router Top-4 (neutralizes padded seq_slot=-1 rows before reading logits) */
+                /* Router Top-4 overlaps with Shared Down (NOBAR: reads completed router_logits,
+                 * writes disjoint route_ids/route_w with AGENT release for MoE Group)! */
                 T4KaRouterTopk *ka_rt = (T4KaRouterTopk *)karg_alloc(eng, g, sizeof(T4KaRouterTopk));
                 ka_rt->local_ids = eng->route_ids[g];
                 ka_rt->local_w = eng->route_w[g];
@@ -1220,18 +1232,20 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_rt->routed_scale = T4_ROUTED_SCALE;
                 ka_rt->row_meta = eng->vram_row_meta[g];
                 ka_rt->M_pad = M_pad;
-                rc = eng_emit(eng, g, T4K_ROUTER_TOPK, ka_rt, sizeof(*ka_rt), M_pad * 32u, 32u, 0u, 0);
+                rc = eng_emit(eng, g, T4K_ROUTER_TOPK, ka_rt, sizeof(*ka_rt),
+                              M_pad * 32u, 32u, 0u, ENG_FENCE_NOBAR);
                 if (rc != 0)
                     return rc;
 
-                /* MoE Group + W4A16 Gate/Up + Down */
+                /* MoE Group (barrier waits for BOTH Shared Down and Router Top-4!) */
                 uint32_t waves = (M_pad + 31u) / 32u;
                 T4KaMoeGroup *ka_mg = (T4KaMoeGroup *)karg_alloc(eng, g, sizeof(T4KaMoeGroup));
                 ka_mg->plan = eng->moe_plan[g];
                 ka_mg->ids = eng->route_ids[g];
                 ka_mg->rows = M_pad;
                 ka_mg->waves = waves;
-                rc = eng_emit(eng, g, T4K_MOE_GROUP, ka_mg, sizeof(*ka_mg), waves * 32u, waves * 32u, 4096u, 0);
+                rc = eng_emit(eng, g, T4K_MOE_GROUP, ka_mg, sizeof(*ka_mg),
+                              waves * 32u, waves * 32u, 4096u, ENG_FENCE_AGENT);
                 if (rc != 0)
                     return rc;
 

@@ -61,6 +61,10 @@ extern void kfd_mgpu_enqueue_norel(uint32_t gpu, uint64_t desc_va, uint64_t kern
                                    uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
 extern void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
                                  uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue_nobar(uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                                   uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue_nobar_norel(uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                                         uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
 extern int64_t kfd_mgpu_sync_all(void);
 extern int kfd_mgpu_get_fd(void);
 extern void kfd_mgpu_queue_snapshot(uint32_t gpu, uint64_t *out3);
@@ -469,6 +473,14 @@ static void kfd_cb_enq_sys(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32
     (void)ctx;
     kfd_mgpu_enqueue_sys(g, d, k, gx, bx, l);
 }
+static void kfd_cb_enq_nb(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    (void)ctx;
+    kfd_mgpu_enqueue_nobar(g, d, k, gx, bx, l);
+}
+static void kfd_cb_enq_nb_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    (void)ctx;
+    kfd_mgpu_enqueue_nobar_norel(g, d, k, gx, bx, l);
+}
 static int64_t kfd_cb_sync(void *ctx) {
     (void)ctx;
     return kfd_mgpu_sync_all();
@@ -659,6 +671,8 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
         kfd_cb_enq,
         kfd_cb_enq_nr,
         kfd_cb_enq_sys,
+        kfd_cb_enq_nb,
+        kfd_cb_enq_nb_nr,
         kfd_cb_sync,
         kfd_cb_layer,
         kfd_cb_dlayer,
