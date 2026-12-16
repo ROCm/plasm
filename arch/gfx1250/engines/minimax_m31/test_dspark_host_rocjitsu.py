@@ -160,6 +160,11 @@ class DsparkState(ctypes.Structure):
         ("total_rollbacks", ctypes.c_uint64),
         ("block_rollbacks", ctypes.c_uint64),
         ("markov_timeouts", ctypes.c_uint64),
+        ("synthetic_enabled", ctypes.c_uint32),
+        ("synthetic_al", ctypes.c_float),
+        ("synthetic_rates", ctypes.c_float * 7),
+        ("synthetic_seed", ctypes.c_uint64),
+        ("synthetic_req_idx", ctypes.c_uint64),
     ]
 
 
@@ -1588,6 +1593,133 @@ def test_dspark_mxfp8_split_generalized_rocjitsu():
         ref_t = x_t_r @ wt_f.T
         cos_t = float(np.dot(got_t.ravel(), ref_t.ravel()) / (np.linalg.norm(got_t) * np.linalg.norm(ref_t)))
         assert cos_t > 0.9999, f"target fixed-stride prefill: cos={cos_t}"
+
+
+def test_dspark_synthetic_acceptance_mode(dspark_lib):
+    """Verify opt-in synthetic acceptance mode (K=7, mean 4.04) matches the public
+    minimum-variance schedule + Philox4x32-10 (seed, pos) RNG, preserves exact
+    KV rollback / ring invariants, and stays OFF by default."""
+    lib = dspark_lib
+    lib.dspark_state_init.argtypes = [
+        ctypes.POINTER(DsparkState), ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32
+    ]
+    lib.dspark_state_set_synthetic.argtypes = [
+        ctypes.POINTER(DsparkState), ctypes.c_float, ctypes.c_uint64
+    ]
+    lib.dspark_state_set_synthetic.restype = ctypes.c_int
+    lib.dspark_parse_al_str.argtypes = [ctypes.c_char_p]
+    lib.dspark_parse_al_str.restype = ctypes.c_float
+    lib.dspark_parse_u64_str.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint64)]
+    lib.dspark_parse_u64_str.restype = ctypes.c_int
+    lib.dspark_philox_rand32.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
+    lib.dspark_philox_rand32.restype = ctypes.c_float
+    lib.dspark_verify_accept_and_rollback.argtypes = [
+        ctypes.POINTER(DsparkState),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(DsparkVerifyResult),
+    ]
+
+    # 1. Decimal AL parser validation
+    assert abs(lib.dspark_parse_al_str(b"4.04") - 4.04) < 1e-5
+    assert abs(lib.dspark_parse_al_str(b"1.0") - 1.0) < 1e-5
+    assert abs(lib.dspark_parse_al_str(b"8") - 8.0) < 1e-5
+    assert abs(lib.dspark_parse_al_str(b"3.5") - 3.5) < 1e-5
+    for bad in (b"", b"0.5", b"8.01", b"-4.0", b"4.0.4", b"abc", b".5"):
+        assert lib.dspark_parse_al_str(bad) < 0.0, f"expected reject for {bad!r}"
+
+    u64_out = ctypes.c_uint64(0)
+    assert lib.dspark_parse_u64_str(b"123456789", ctypes.byref(u64_out)) == 0
+    assert u64_out.value == 123456789
+    assert lib.dspark_parse_u64_str(b"bad", ctypes.byref(u64_out)) != 0
+
+    # 2. Default state has synthetic mode OFF -> exact greedy verification
+    st = DsparkState()
+    lib.dspark_state_init(ctypes.byref(st), 1048576, 200020, 98304)
+    assert st.synthetic_enabled == 0
+    draft = (ctypes.c_uint32 * 7)(10, 20, 30, 40, 50, 60, 70)
+    target = (ctypes.c_uint32 * 8)(10, 999, 30, 40, 50, 60, 70, 80)
+    seq_valid = ctypes.c_uint32(100)
+    res = DsparkVerifyResult()
+    lib.dspark_verify_accept_and_rollback(
+        ctypes.byref(st), draft, target, 100, ctypes.byref(seq_valid), ctypes.byref(res)
+    )
+    assert res.accepted == 1 and res.emitted_count == 2
+    assert list(res.emitted_tokens[:2]) == [10, 999]
+
+    # 3. Range validation & exact vLLM minimum-variance rate schedule for K=7, al=4.04
+    assert lib.dspark_state_set_synthetic(ctypes.byref(st), 0.99, 42) != 0
+    assert lib.dspark_state_set_synthetic(ctypes.byref(st), 8.01, 42) != 0
+    assert lib.dspark_state_set_synthetic(ctypes.byref(st), 4.04, 42) == 0
+    assert st.synthetic_enabled == 1
+    expected_rates = [1.0, 1.0, 1.0, 0.04, 0.0, 0.0, 0.0]
+    for i, exp_r in enumerate(expected_rates):
+        assert abs(st.synthetic_rates[i] - exp_r) < 1e-6
+
+    # 4. Statistical mean over 10,000 steps + determinism + token/rollback invariants
+    target_all_mismatch = (ctypes.c_uint32 * 8)(101, 102, 103, 104, 105, 106, 107, 108)
+    counts = []
+    lib.dspark_state_init(ctypes.byref(st), 1048576, 200020, 98304)
+    assert lib.dspark_state_set_synthetic(ctypes.byref(st), 4.04, 42) == 0
+    pos = 123  # crosses 128-token block boundary on first step!
+    for step in range(10000):
+        seq_v = ctypes.c_uint32(pos)
+        lib.dspark_verify_accept_and_rollback(
+            ctypes.byref(st), draft, target_all_mismatch, pos, ctypes.byref(seq_v), ctypes.byref(res)
+        )
+        assert res.accepted in (3, 4), f"step={step}: non-min-variance tau={res.accepted}"
+        assert res.emitted_count == res.accepted + 1
+        assert seq_v.value == pos + res.emitted_count
+        assert res.rollback_tokens == 7 - res.accepted
+        # Real-draft-token prefix + target bonus token at tau
+        for j in range(res.accepted):
+            assert res.emitted_tokens[j] == draft[j]
+        assert res.emitted_tokens[res.accepted] == target_all_mismatch[res.accepted]
+        assert res.next_ctx_start == pos and res.next_ctx_count == res.emitted_count
+        if step == 0:
+            # pos=123: verify_last=130 (blk 1), accepted_last=126 or 127 (blk 0) -> block rollback!
+            assert res.rolled_back_block == 1 and res.rolled_back_block_id == 1
+        counts.append(res.emitted_count)
+        pos += res.emitted_count
+    mean_al = sum(counts) / len(counts)
+    assert abs(mean_al - 4.04) < 0.02, f"mean_al={mean_al} outside 4.04 +/- 0.02"
+
+    # Reproducibility check: same seed + same pos -> identical sequence
+    st2 = DsparkState()
+    lib.dspark_state_init(ctypes.byref(st2), 1048576, 200020, 98304)
+    assert lib.dspark_state_set_synthetic(ctypes.byref(st2), 4.04, 42) == 0
+    pos2 = 123
+    for step in range(100):
+        seq_v = ctypes.c_uint32(pos2)
+        lib.dspark_verify_accept_and_rollback(
+            ctypes.byref(st2), draft, target_all_mismatch, pos2, ctypes.byref(seq_v), ctypes.byref(res)
+        )
+        assert res.emitted_count == counts[step]
+        pos2 += res.emitted_count
+
+    # 5. Boundary AL=1.0 (always 1 token, tau=0) and AL=8.0 (always 8 tokens, tau=7)
+    for al_val, exp_tau in ((1.0, 0), (8.0, 7)):
+        assert lib.dspark_state_set_synthetic(ctypes.byref(st), al_val, 7) == 0
+        for p in range(20):
+            seq_v = ctypes.c_uint32(p * 10)
+            lib.dspark_verify_accept_and_rollback(
+                ctypes.byref(st), draft, target_all_mismatch, p * 10, ctypes.byref(seq_v), ctypes.byref(res)
+            )
+            assert res.accepted == exp_tau
+            assert res.emitted_count == exp_tau + 1
+            assert res.rollback_tokens == 7 - exp_tau
+
+    # Disabling via 0.0 restores real greedy verification
+    assert lib.dspark_state_set_synthetic(ctypes.byref(st), 0.0, 0) == 0
+    assert st.synthetic_enabled == 0
+    seq_v = ctypes.c_uint32(200)
+    lib.dspark_verify_accept_and_rollback(
+        ctypes.byref(st), draft, target, 200, ctypes.byref(seq_v), ctypes.byref(res)
+    )
+    assert res.accepted == 1 and list(res.emitted_tokens[:2]) == [10, 999]
+
 
 
 

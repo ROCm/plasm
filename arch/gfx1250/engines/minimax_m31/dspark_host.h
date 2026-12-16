@@ -194,6 +194,12 @@ typedef struct {
     uint64_t total_rollbacks;
     uint64_t block_rollbacks;
     uint64_t markov_timeouts;
+    /* Opt-in synthetic acceptance (OFF by default; benchmarking only). */
+    uint32_t synthetic_enabled;
+    float synthetic_al;
+    float synthetic_rates[DSPARK_K];
+    uint64_t synthetic_seed;
+    uint64_t synthetic_req_idx;
 } DsparkState;
 
 typedef struct {
@@ -248,6 +254,13 @@ typedef struct {
 void dspark_state_init(DsparkState *st, uint32_t max_seq, uint32_t eos_token, uint32_t poll_limit);
 void dspark_state_reset(DsparkState *st);
 void dspark_on_prefill_done(DsparkState *st, uint32_t prefix_hit, uint32_t prompt_len);
+
+/* Opt-in synthetic acceptance (minimum-variance schedule + Philox4x32-10 RNG). */
+float dspark_philox_rand32(uint64_t seed, uint32_t offset);
+int dspark_state_set_synthetic(DsparkState *st, float target_al, uint64_t seed);
+float dspark_parse_al_str(const char *s);
+int dspark_parse_u64_str(const char *s, uint64_t *out);
+int dspark_validate_synth_args(const char *al_str, const char *seed_str);
 
 /* Kernel dispatch packers (validate alignment, grid, block, and Lamport slots). */
 void dspark_pack_fc_dispatch(DsparkDispatch *out, const DsparkFcKernarg *ka);

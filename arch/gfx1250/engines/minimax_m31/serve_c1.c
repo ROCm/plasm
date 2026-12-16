@@ -23,9 +23,35 @@ extern int forward_dspark_draft_7(
 extern int forward_verify_8(const uint32_t verify_tokens[8], uint32_t start_pos, uint32_t out_argmax[8]);
 extern void rollback_kv_cache(
     uint32_t new_valid, uint32_t old_end, uint32_t rolled_back_block, uint32_t block_id);
+extern const char *g_dspark_synth_al_str;
+extern const char *g_dspark_synth_seed_str;
 
 static DsparkState g_dspark;
 static int g_dspark_ready;
+
+static void serve_dspark_ensure_init(void) {
+    if (g_dspark_ready)
+        return;
+    dspark_state_init(&g_dspark, MAX_SEQ, EOS, DSPARK_DEFAULT_POLL_LIMIT);
+    if (g_dspark_synth_al_str) {
+        float al = dspark_parse_al_str(g_dspark_synth_al_str);
+        uint64_t seed = 0u;
+        if (g_dspark_synth_seed_str)
+            dspark_parse_u64_str(g_dspark_synth_seed_str, &seed);
+        if (al > 0.0f && dspark_state_set_synthetic(&g_dspark, al, seed) == 0) {
+            char msg[192];
+            char *q = msg;
+            const char *p0 = "[serve_c1] SYNTHETIC ACCEPTANCE active (K=7, target_al=";
+            while (*p0) *q++ = *p0++;
+            const char *p1 = g_dspark_synth_al_str;
+            while (*p1 && (q - msg) < 170) *q++ = *p1++;
+            const char *p2 = ")\n";
+            while (*p2) *q++ = *p2++;
+            plasm_http_write_all(1, msg, (unsigned)(q - msg));
+        }
+    }
+    g_dspark_ready = 1;
+}
 
 static int serve_dspark_draft_cb(
     void *ctx, uint32_t last_token, uint32_t ctx_start, uint32_t ctx_count, uint32_t query_start_pos,
@@ -237,10 +263,12 @@ static void run(int fd, unsigned max, int ignore) {
     unsigned next = forward_prompt(cached, hit);
     valid = g_n_prompt;
 #ifdef MM_DSPARK
-    if (!g_dspark_ready) {
-        dspark_state_init(&g_dspark, MAX_SEQ, EOS, DSPARK_DEFAULT_POLL_LIMIT);
-        g_dspark_ready = 1;
-    }
+    serve_dspark_ensure_init();
+    if (g_dspark.synthetic_enabled)
+        g_dspark.synthetic_req_idx++;
+    uint64_t ds_rounds0 = g_dspark.draft_rounds;
+    uint64_t ds_acc0 = g_dspark.total_accepted;
+    uint64_t ds_emit0 = g_dspark.total_emitted;
     dspark_on_prefill_done(&g_dspark, hit, g_n_prompt);
 #endif
     uint64_t first = now_ns();
@@ -323,7 +351,20 @@ static void run(int fd, unsigned max, int ignore) {
             *p++ = ',';
         p = num(p, g_durations[i]);
     }
-    p = str(p, "]}\n");
+    p = str(p, "]");
+#ifdef MM_DSPARK
+    if (g_dspark.synthetic_enabled) {
+        p = str(p, ",\"mode\":\"SYNTHETIC ACCEPTANCE\",\"synthetic_al\":");
+        p = str(p, g_dspark_synth_al_str ? g_dspark_synth_al_str : "4.04");
+        p = str(p, ",\"draft_rounds\":");
+        p = num(p, g_dspark.draft_rounds - ds_rounds0);
+        p = str(p, ",\"accepted_drafts\":");
+        p = num(p, g_dspark.total_accepted - ds_acc0);
+        p = str(p, ",\"emitted_tokens\":");
+        p = num(p, g_dspark.total_emitted - ds_emit0);
+    }
+#endif
+    p = str(p, "}\n");
     plasm_http_write_all(1, buf, p - buf);
 }
 
@@ -370,7 +411,17 @@ static int handle(int fd) {
             goto bad;
     char *path = rx;
     if (consume(&path, "GET /health ")) {
+#ifdef MM_DSPARK
+        if (g_dspark.synthetic_enabled) {
+            REPLY(fd, "200 OK",
+                  "{\"status\":\"ok\",\"max_seq\":" STR(MAX_SEQ)
+                  ",\"mode\":\"SYNTHETIC ACCEPTANCE\",\"synthetic_acceptance\":true}");
+        } else {
+            REPLY(fd, "200 OK", "{\"status\":\"ok\",\"max_seq\":" STR(MAX_SEQ) "}");
+        }
+#else
         REPLY(fd, "200 OK", "{\"status\":\"ok\",\"max_seq\":" STR(MAX_SEQ) "}");
+#endif
     } else if (consume(&path, "POST /flush_cache ")) {
         valid = 0;
 #ifdef MM_DSPARK
@@ -406,6 +457,9 @@ large:
 int serve_c1(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
     if (max_seq != MAX_SEQ || vocab != VOCAB || eos != EOS)
         return 1;
+#ifdef MM_DSPARK
+    serve_dspark_ensure_init();
+#endif
     int listener = plasm_http_listen_tcp(port, 0);
     int ep = plasm_sys_epoll_create1(0);
     struct __attribute__((packed)) {

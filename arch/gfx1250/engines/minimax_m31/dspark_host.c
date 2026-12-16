@@ -27,6 +27,120 @@ void dspark_state_reset(DsparkState *st) {
     st->pending_ctx_count = 0;
 }
 
+float dspark_philox_rand32(uint64_t seed, uint32_t offset) {
+    uint32_t c0 = offset, c1 = 0u, c2 = 0u, c3 = 0u;
+    uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFu);
+    uint32_t k1 = (uint32_t)(seed >> 32);
+    for (uint32_t r = 0u; r < 10u; ++r) {
+        uint64_t p0 = (uint64_t)0xD2511F53u * (uint64_t)c0;
+        uint64_t p1 = (uint64_t)0xCD9E8D57u * (uint64_t)c2;
+        uint32_t hi0 = (uint32_t)(p0 >> 32), lo0 = (uint32_t)p0;
+        uint32_t hi1 = (uint32_t)(p1 >> 32), lo1 = (uint32_t)p1;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    union { uint32_t u; float f; } v;
+    v.u = 0x3F800000u | (c0 >> 9);
+    float u = v.f - 1.0f;
+    if (u < 4.6566127342e-10f)
+        u = 4.6566127342e-10f;
+    return u;
+}
+
+int dspark_state_set_synthetic(DsparkState *st, float target_al, uint64_t seed) {
+    if (target_al == 0.0f) {
+        st->synthetic_enabled = 0u;
+        st->synthetic_al = 0.0f;
+        for (uint32_t i = 0u; i < DSPARK_K; ++i)
+            st->synthetic_rates[i] = 0.0f;
+        st->synthetic_seed = 0u;
+        st->synthetic_req_idx = 0u;
+        return 0;
+    }
+    /* Reject NaN or out-of-range [1.0, K + 1]. */
+    if (!(target_al >= 1.0f && target_al <= (float)(DSPARK_K + 1u)))
+        return -1;
+    double num_drafts = (double)target_al - 1.0;
+    uint32_t num_full = (uint32_t)num_drafts;
+    if (num_full > DSPARK_K)
+        num_full = DSPARK_K;
+    float frac = (float)(num_drafts - (double)num_full);
+    for (uint32_t i = 0u; i < DSPARK_K; ++i) {
+        if (i < num_full)
+            st->synthetic_rates[i] = 1.0f;
+        else if (i == num_full)
+            st->synthetic_rates[i] = frac;
+        else
+            st->synthetic_rates[i] = 0.0f;
+    }
+    st->synthetic_enabled = 1u;
+    st->synthetic_al = target_al;
+    st->synthetic_seed = seed;
+    st->synthetic_req_idx = 0u;
+    return 0;
+}
+
+float dspark_parse_al_str(const char *s) {
+    if (!s || s[0] < '0' || s[0] > '9')
+        return -1.0f;
+    double val = 0.0;
+    while (*s >= '0' && *s <= '9') {
+        val = val * 10.0 + (double)(*s - '0');
+        if (val > 100.0)
+            return -1.0f;
+        ++s;
+    }
+    if (*s == '.') {
+        ++s;
+        if (*s < '0' || *s > '9')
+            return -1.0f;
+        double scale = 0.1;
+        while (*s >= '0' && *s <= '9') {
+            val += (double)(*s - '0') * scale;
+            scale *= 0.1;
+            ++s;
+        }
+    }
+    if (*s != '\0')
+        return -1.0f;
+    float f = (float)val;
+    if (!(f >= 1.0f && f <= (float)(DSPARK_K + 1u)))
+        return -1.0f;
+    return f;
+}
+
+int dspark_parse_u64_str(const char *s, uint64_t *out) {
+    if (!s || s[0] < '0' || s[0] > '9')
+        return -1;
+    uint64_t v = 0u;
+    while (*s >= '0' && *s <= '9') {
+        uint64_t d = (uint64_t)(*s - '0');
+        if (v > (UINT64_MAX - d) / 10u)
+            return -1;
+        v = v * 10u + d;
+        ++s;
+    }
+    if (*s != '\0')
+        return -1;
+    if (out)
+        *out = v;
+    return 0;
+}
+
+int dspark_validate_synth_args(const char *al_str, const char *seed_str) {
+    if (!al_str)
+        return seed_str ? -1 : 0;
+    if (dspark_parse_al_str(al_str) < 0.0f)
+        return -1;
+    if (seed_str && dspark_parse_u64_str(seed_str, (uint64_t *)0) != 0)
+        return -1;
+    return 0;
+}
+
 void dspark_on_prefill_done(DsparkState *st, uint32_t prefix_hit, uint32_t prompt_len) {
     /* If prefix jumped backwards past our draft ring progress, reset ring and re-project.
      * Otherwise resume from ring_valid (never skip [ring_valid .. prefix_hit) on warm hits). */
@@ -136,23 +250,37 @@ void dspark_verify_accept_and_rollback(
     DsparkVerifyResult *res) {
     dspark_zero_bytes(res, (uint32_t)sizeof(*res));
 
-    /* Exact greedy verification:
-     * target_argmax[i] is the target prediction after position (base_pos + i).
-     * Compare target_argmax[0..6] against draft_tokens[0..6]; emit target_argmax[tau]
-     * as recovery (tau < 7) or bonus (tau == 7).
+    /* Verification:
+     * Default (real): exact greedy match of draft_tokens[0..6] vs target_argmax[0..6].
+     * Opt-in synthetic: minimum-variance schedule + Philox4x32-10 (seed, pos) draw,
+     * emitting real draft_tokens[0..tau-1] plus target_argmax[tau] as bonus/recovery.
      */
     uint32_t tau = 0u;
-    for (uint32_t i = 0u; i < DSPARK_K; ++i) {
-        uint32_t t_tok = target_argmax[i];
-        res->emitted_tokens[i] = t_tok;
-        if (t_tok == draft_tokens[i]) {
-            tau++;
-        } else {
-            break;
+    if (st->synthetic_enabled) {
+        uint64_t req_seed = st->synthetic_seed ^ (st->synthetic_req_idx << 32);
+        for (uint32_t i = 0u; i < DSPARK_K; ++i) {
+            float u = dspark_philox_rand32(req_seed, base_pos + i);
+            if (u < st->synthetic_rates[i]) {
+                res->emitted_tokens[i] = draft_tokens[i];
+                tau++;
+            } else {
+                break;
+            }
         }
-    }
-    if (tau == DSPARK_K) {
-        res->emitted_tokens[DSPARK_K] = target_argmax[DSPARK_K];
+        res->emitted_tokens[tau] = target_argmax[tau];
+    } else {
+        for (uint32_t i = 0u; i < DSPARK_K; ++i) {
+            uint32_t t_tok = target_argmax[i];
+            res->emitted_tokens[i] = t_tok;
+            if (t_tok == draft_tokens[i]) {
+                tau++;
+            } else {
+                break;
+            }
+        }
+        if (tau == DSPARK_K) {
+            res->emitted_tokens[DSPARK_K] = target_argmax[DSPARK_K];
+        }
     }
 
     uint32_t emitted = tau + 1u;
