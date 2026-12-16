@@ -46,9 +46,11 @@
 #define DS_CTX_CHUNK_MAX    64u
 #define DS_POS_BUF_BYTES    (32u * 1024u)
 #define DS_QPOS_OFFSET      (4096u * 4u)
-#define DS_MK_NWGS          16u
-#define DS_MK_INBOX_BYTES   4096u
-#define DS_MK_WGSYNC_BYTES  8192u
+#define DS_MK_NWGS          64u
+#define DS_MK_INBOX_BYTES   8192u
+#define DS_MK_WGSYNC_BYTES  131072u
+#define DS_MK_LDS_BYTES     8192u
+#define DS_MK_KARG_BYTES    192u
 #define DS_CTX_IB_BYTES     4096u
 #define DS_BB_IB_BYTES      8192u
 #define DS_CTX_IB_PKTS      12u
@@ -652,12 +654,16 @@ static int ds_record_ibs(void) {
             0u, /* patched */
             0u, /* patched */
             DSPARK_DEFAULT_POLL_LIMIT, /* patched */
-            0u
+            0u  /* n_seqs == 0 -> single-sequence mode reading last_token at +0x80 */
         };
-        dspark_pack_markov_dispatch(&disp, (const DsparkState *)0, &mka);
-        uint64_t mka_va = ds_emit_packed(g, 3u, &disp, 1);
+        /* Emit 192-byte kernarg for k_dspark_markov_conf_batched.bin (64 WGs, 8 KiB LDS,
+         * double-buffered B128 markov_w2 stream, 32-lane parallel wg_sync poll). */
+        uint64_t mka_va = ds_karg_alloc(g, DS_MK_KARG_BYTES);
         if (!mka_va)
             return -1;
+        ds_fill_u32(mka_va, DS_MK_KARG_BYTES / 4u, 0u);
+        ds_copy_words((void *)(uintptr_t)mka_va, &mka, (uint32_t)sizeof(mka));
+        kfd_mgpu_enqueue_sys(g, ds_kdesc(g, 3u), mka_va, DS_MK_NWGS * 128u, 128u, DS_MK_LDS_BYTES);
         g_ds_rt.p_bb_mk_tok[g] = (volatile uint32_t *)(uintptr_t)(mka_va + __builtin_offsetof(DsparkMarkovKernarg, last_token));
         g_ds_rt.p_bb_mk_cur[g] = (volatile uint32_t *)(uintptr_t)(mka_va + __builtin_offsetof(DsparkMarkovKernarg, cur_slot_idx));
         g_ds_rt.p_bb_mk_clr[g] = (volatile uint32_t *)(uintptr_t)(mka_va + __builtin_offsetof(DsparkMarkovKernarg, clr_slot_idx));

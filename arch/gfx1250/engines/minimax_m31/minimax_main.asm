@@ -372,7 +372,7 @@ dspark_draft_code:
     DS_BIN 0, "k_dspark_fc_bf16.bin"
     DS_BIN 1, "k_dspark_rope_ring.bin"
     DS_BIN 2, "k_dspark_attn_4096.bin"
-    DS_BIN 3, "k_dspark_markov_conf.bin"
+    DS_BIN 3, "k_dspark_markov_conf_batched.bin"
     DS_BIN 4, "k_gemm_mxfp8_dspark_linear.bin"
     DS_BIN 5, "k_gemm_mxfp8_dspark_gate.bin"
     DS_BIN 6, "k_rmsnorm_gemma_tile64.bin"

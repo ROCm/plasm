@@ -650,6 +650,7 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
     uint64_t g_embed_tokens_vram[4], g_lm_head[4], g_dspark_fc[4], g_dspark_hidden_norm[4];
     uint64_t g_dspark_final_norm[4], g_dspark_conf_w[4], g_dspark_conf_b[4];
     uint64_t g_dspark_markov_w1[4], g_dspark_markov_w2[4];
+    uint32_t g_cache_slots = 1u;
 
     static MockLayer g_mock_layers[4][65];
     static uint16_t g_mock_conf_b_bf16[4] = {0x3FC0u, 0x3FC0u, 0x3FC0u, 0x3FC0u}; /* +1.5f */
@@ -1049,6 +1050,7 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
     uint64_t g_embed_tokens_vram[4], g_lm_head[4], g_dspark_fc[4], g_dspark_hidden_norm[4];
     uint64_t g_dspark_final_norm[4], g_dspark_conf_w[4], g_dspark_conf_b[4];
     uint64_t g_dspark_markov_w1[4], g_dspark_markov_w2[4];
+    uint32_t g_cache_slots = 1u;
 
     static MockLayer g_mock_layers[4][65];
     static uint16_t g_mock_conf_b_bf16[4] = {0x3F80u, 0x3F80u, 0x3F80u, 0x3F80u};
@@ -1147,9 +1149,9 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
         for (uint32_t g = 0; g < 4u; ++g) g_dspark_conf_b[g] = (uint64_t)(uintptr_t)&g_mock_conf_b_bf16[g];
         uint32_t dt[7], to[4]; float cf[7];
 
-        /* Case A: 130 rows straddling 4096 wrap [4050..4180) -> chunks 46, 64, 20 */
+        /* Case A: 130 rows straddling 16384 physical aux ring wrap [16338..16468) -> chunks 46, 64, 20 */
         g_fc_n = 0; g_rope_n = 0;
-        if (forward_dspark_draft_7(5u, 4050u, 130u, 4180u, 0u, 2u, 98304u, dt, cf, to) != 0)
+        if (forward_dspark_draft_7(5u, 16338u, 130u, 16468u, 0u, 2u, 98304u, dt, cf, to) != 0)
             return -1;
         out_n[0] = g_fc_n;
         uint32_t s0 = 0;
@@ -1170,13 +1172,13 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
         for (uint32_t i = 0; i < g_fc_n; ++i) s1 += g_fc_m_list[i];
         out_sum[1] = s1;
 
-        /* Case C: small 5-row wrap [4093..4098) -> MUST split into [3, 2], never use single-chunk ctx_ib */
+        /* Case C: small 5-row wrap [16381..16386) -> MUST split into [3, 2], never use single-chunk ctx_ib */
         g_fc_n = 0; g_rope_n = 0;
-        if (forward_dspark_draft_7(7u, 4093u, 5u, 4098u, 2u, 1u, 98304u, dt, cf, to) != 0)
+        if (forward_dspark_draft_7(7u, 16381u, 5u, 16386u, 2u, 1u, 98304u, dt, cf, to) != 0)
             return -3;
         if (g_fc_n != 2u || g_fc_m_list[0] != 3u || g_fc_m_list[1] != 2u)
             return -4;
-        if (g_fc_x_list[0] != 4093ull * 61440ull || g_fc_x_list[1] != 0ull)
+        if (g_fc_x_list[0] != 16381ull * 61440ull || g_fc_x_list[1] != 0ull)
             return -5;
         return 0;
     }
@@ -1203,8 +1205,8 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
         assert rc == 0, f"run_tail_test failed with {rc}"
         assert out_n[0] == 3 and out_sum[0] == 130
         assert list(out_m3) == [46, 64, 20]
-        assert list(out_x3) == [4050 * 61440, 0, 64 * 61440]
-        assert list(out_p3) == [4050, 4096, 4160]
+        assert list(out_x3) == [16338 * 61440, 0, 64 * 61440]
+        assert list(out_p3) == [16338, 16384, 16448]
         assert out_n[1] == 64 and out_sum[1] == 4096
 
 

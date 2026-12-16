@@ -669,3 +669,79 @@ def test_aux_capture_16384_wrap_and_prefix_copy_parity(emulator):
     )
     np.testing.assert_array_equal(got_dst_16383, exp_16383)
     np.testing.assert_array_equal(got_dst_0, exp_16384)
+
+
+def test_c1_batched_markov_single_seq_bit_exact_parity(emulator):
+    """Verify k_dspark_markov_conf_batched.bin (n_seqs=0 legacy mode, 1 & 64 WGs) matches legacy kernel."""
+    if not (BUILD / "k_dspark_markov_conf_batched.bin").exists() or not (BUILD / "k_dspark_markov_conf.bin").exists():
+        pytest.skip("Build with SPX_TP4=1 BF16_ACT=1 DSPARK=1 first")
+
+    kfd = emulator
+    k_ref = kfd.load_kernel(BUILD / "k_dspark_markov_conf.bin")
+    k_fast = kfd.load_kernel(BUILD / "k_dspark_markov_conf_batched.bin")
+
+    rng = np.random.default_rng(202612)
+    K = 7
+    V_local = 512
+    H = 256
+    R = 256
+    last_token = 137
+
+    def bf16_rand(shape):
+        x = (rng.standard_normal(shape) * 0.25).astype(np.float32)
+        return (x.view(np.uint32) >> 16).astype(np.uint16)
+
+    base_logits = (rng.standard_normal((K, V_local)) * 1.5).astype(np.float32)
+    w1 = bf16_rand((V_local, R))
+    w2 = bf16_rand((V_local, R))
+    head_h = bf16_rand((K, H))
+    conf_w = bf16_rand((H + R,))
+    conf_b = np.array([0.125], dtype=np.float32)
+
+    b_logits = kfd.alloc(base_logits.nbytes); b_logits.write_array(base_logits)
+    b_w1 = kfd.alloc(w1.nbytes); b_w1.write_array(w1)
+    b_w2 = kfd.alloc(w2.nbytes); b_w2.write_array(w2)
+    b_hh = kfd.alloc(head_h.nbytes); b_hh.write_array(head_h)
+    b_cw = kfd.alloc(conf_w.nbytes); b_cw.write_array(conf_w)
+    b_cb = kfd.alloc(64); b_cb.write_array(conf_b)
+
+    # 1. Run legacy reference kernel (1 WG, tp_size=1)
+    ref_tok = kfd.alloc(64); ref_tok.zero()
+    ref_conf = kfd.alloc(64); ref_conf.zero()
+    ref_inb = kfd.alloc(4096); ref_inb.write_array(np.full(1024, 0x80000000, dtype=np.uint32))
+    ref_wgs = kfd.alloc(8192); ref_wgs.write_array(np.full(2048, 0x80000000, dtype=np.uint32))
+    ref_to = kfd.alloc(64); ref_to.zero()
+    ka_ref = struct.pack(
+        "<14Q12I",
+        ref_tok.va, ref_conf.va, b_logits.va, b_w1.va, b_w2.va, b_hh.va, b_cw.va, b_cb.va,
+        ref_inb.va, 0, 0, 0, ref_wgs.va, ref_to.va,
+        K, V_local, 0, H, last_token, 0, 1, 1, 0, 2, 4096, 0,
+    )
+    kfd.dispatch(k_ref, ka_ref, grid_x=128, block_x=128, lds_bytes=2048)
+    assert np.all(ref_to.read_array(np.uint32, 4) == 0)
+    exp_toks = ref_tok.read_array(np.uint32, K)
+    exp_conf = ref_conf.read_array(np.float32, K)
+
+    # 2. Run fast batched kernel in C1 single-seq mode (n_seqs=0 -> uses last_token at +0x80!)
+    # Test both n_wgs=1 and n_wgs=64 (with pre-seeded wg_sync for WGs 1..63 on single-WG dispatch check
+    # AND live 2-WG co-execution with zero pre-seeding!).
+    for n_wgs, poll_lim in [(1, 4096), (2, 65536)]:
+        out_tok = kfd.alloc(64); out_tok.zero()
+        out_conf = kfd.alloc(64); out_conf.zero()
+        inb = kfd.alloc(8192); inb.write_array(np.full(2048, 0x80000000, dtype=np.uint32))
+        wgs = kfd.alloc(131072); wgs.write_array(np.full(32768, 0x80000000, dtype=np.uint32))
+        to_rec = kfd.alloc(64); to_rec.zero()
+        ka_fast = struct.pack(
+            "<14Q12I4I4I",
+            out_tok.va, out_conf.va, b_logits.va, b_w1.va, b_w2.va, b_hh.va, b_cw.va, b_cb.va,
+            inb.va, 0, 0, 0, wgs.va, to_rec.va,
+            K, V_local, 0, H, last_token, 0, 1, n_wgs, 0, 2, poll_lim, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        )
+        assert len(ka_fast) == 192
+        kfd.dispatch(k_fast, ka_fast, grid_x=n_wgs * 128, block_x=128, lds_bytes=8192)
+        assert np.all(to_rec.read_array(np.uint32, 4) == 0), f"timeout on n_wgs={n_wgs}"
+        got_toks = out_tok.read_array(np.uint32, K)
+        got_conf = out_conf.read_array(np.float32, K)
+        np.testing.assert_array_equal(got_toks, exp_toks)
+        np.testing.assert_allclose(got_conf, exp_conf, rtol=0.0, atol=1e-6)

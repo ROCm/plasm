@@ -316,6 +316,12 @@ int main(void) {
     g_n_disps = 0u;
     assert(forward_dspark_draft_7(42u, 16380u, 8u, 16388u, 1u, 0u, 1024u, out_d, out_c, out_to) == 0);
     assert(g_n_disps > 0u); /* Took multichunk path cleanly across 16384 wrap without touching PROT_NONE! */
+    /* Verify bb_ib's last packet is the 64-WG fast batched Markov kernel (8 KiB LDS, 64*128 grid). */
+    for (uint32_t g = 0u; g < N_GPUS; g++) {
+        assert(g_ib_cur_pkts[g] == 59u);
+        const Packet *mk_pkt = (const Packet *)(uintptr_t)(g_ib_cur_va[g] + 58ULL * 64ULL);
+        assert(mk_pkt->grid == 64u * 128u && mk_pkt->block == 128u && mk_pkt->lds == 8192u);
+    }
 
     printf("PASS: test_c1_prot_none_cpu (prot_none_allocs=%u, public_allocs=%u, copy_disps=%u)\n",
            g_prot_none_allocs, g_public_allocs, g_n_disps);
