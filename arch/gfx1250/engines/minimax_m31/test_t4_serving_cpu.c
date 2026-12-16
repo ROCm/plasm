@@ -430,7 +430,9 @@ static void test_draft_ring_lease_and_global_markov_phase(void) {
         CHECK(clr == ((step + 2) % 3));
     }
 
-    /* Finished conversation 1 at seq_len=260 (2 full 128-token pages + 4 unproj aux rows) */
+    /* Finished conversation 1 at seq_len=260 (2 full 128-token pages = 256 committed).
+     * Mark draft_projected_end=250 (6 unproj rows within committed prefix <= 8) so
+     * release retains the 10 MiB draft KV ring + exact 6 unproj aux rows! */
     uint32_t conv1[260];
     for (uint32_t i = 0; i < 260; i++) conv1[i] = 3000 + i;
     int s1 = t4_admit_request(rt, conv1, 260, 1, 8, 0);
@@ -442,11 +444,12 @@ static void test_draft_ring_lease_and_global_markov_phase(void) {
         CHECK(t4_complete_step(rt, &pl, am) == 0);
     }
     CHECK(rt->seqs[s1].state == T4_SEQ_FINISHED);
-    /* Retain draft KV ring (10 MiB) + 4 unproj aux rows (<=8) on release */
+    t4_mark_draft_projected(rt, (uint32_t)s1, 250);
     uint32_t ring1 = rt->seqs[s1].draft_ring_id;
     CHECK(t4_release_finished(rt, (uint32_t)s1) == 0);
 
-    /* Turn 2 shares exact first 256 committed tokens -> MUST match & lease ring1! */
+    /* Turn 2 shares exact first 256 committed tokens -> MUST match & lease ring1
+     * with exact unproj_aux_cnt == 6 (256 - 250)! */
     uint32_t conv1_t2[300];
     memcpy(conv1_t2, conv1, 256 * sizeof(uint32_t));
     for (uint32_t i = 256; i < 300; i++) conv1_t2[i] = 40000 + i;
@@ -455,7 +458,27 @@ static void test_draft_ring_lease_and_global_markov_phase(void) {
     CHECK(rt->seqs[s2].radix_hit_toks == 256);
     CHECK(rt->seqs[s2].draft_ring_id == ring1);
     CHECK(rt->seqs[s2].draft_ring_valid_end == 256);
+    CHECK(rt->seqs[s2].draft_projected_end == 250);
+    CHECK(rt->seqs[s2].unproj_aux_cnt == 6);
     CHECK(rt->seqs[s2].draft_ring_oldest == 0);
+
+    /* If a finished max_new=1 conversation never projected its draft ring
+     * (unproj gap = 256 > 8), release MUST NOT retain an invalid lease! */
+    uint32_t conv2[260];
+    for (uint32_t i = 0; i < 260; i++) conv2[i] = 60000 + i;
+    int s_unproj = t4_admit_request(rt, conv2, 260, 1, 8, 0);
+    CHECK(s_unproj >= 0);
+    while (rt->seqs[s_unproj].state == T4_SEQ_PREFILLING) {
+        T4StepPlan pl;
+        CHECK(t4_build_step(rt, &pl) == 0);
+        uint32_t am[8] = {6666};
+        CHECK(t4_complete_step(rt, &pl, am) == 0);
+    }
+    CHECK(rt->seqs[s_unproj].state == T4_SEQ_FINISHED);
+    /* draft_projected_end == 0, gap == 256 > 8 -> lease invalidated safely! */
+    uint32_t ring_unproj = rt->seqs[s_unproj].draft_ring_id;
+    CHECK(t4_release_finished(rt, (uint32_t)s_unproj) == 0);
+    CHECK(rt->leases[ring_unproj].valid == 0);
 
     /* Concurrent fork (s3 hits same 256-token Radix prefix while s2 owns ring1):
      * MUST NOT alias s2's ring; gets a distinct ring via CoW copy op! */
@@ -498,6 +521,62 @@ static void test_admit_by_actual_page_budget_391k(void) {
     printf("PASS: test_admit_by_actual_page_budget_391k\n");
 }
 
+/* 7. Automatic KV-pressure preemption inside sched_build_batch (cdx 16:32Z review):
+ *    Ensure victim preempted automatically after 1 emitted token (and after verify)
+ *    sets resuming=1, invalidates draft ring, and NEVER duplicates tok0 on resume! */
+static void test_automatic_pressure_preemption_no_dup_tok0(void) {
+    /* Tiny 3-page pool:
+     *   seq0 at pos=127 (1 page, needs page 2 on verify-8 -> total 2 pages)
+     *   seq1 at pos=125 (1 page, admitted later -> newer admit_step -> victim!)
+     *   seq2 at pos=125 (1 page, admitted last -> newest -> preempted automatically!)
+     * Pool has only 3 pages: when seq0 runs verify-8 crossing 128, sched_ensure_pages
+     * automatically calls sched_preempt_req on newest victim (seq2)! */
+    T4Runtime *rt = make_rt(3, 4, 8, 128, 8);
+    uint32_t t0[127], t1[125], t2[125];
+    for (uint32_t i = 0; i < 127; i++) t0[i] = 1000 + i;
+    for (uint32_t i = 0; i < 125; i++) { t1[i] = 2000 + i; t2[i] = 3000 + i; }
+
+    rt->sched.step_counter = 1;
+    int s0 = t4_admit_preloaded_decode(rt, t0, 127, 16, 8, 9001);
+    rt->sched_reqs[s0].admit_step = 1;
+    rt->sched.step_counter = 2;
+    int s1 = t4_admit_preloaded_decode(rt, t1, 125, 16, 8, 9002);
+    rt->sched_reqs[s1].admit_step = 2;
+    rt->sched.step_counter = 3;
+    int s2 = t4_admit_preloaded_decode(rt, t2, 125, 16, 8, 9003);
+    rt->sched_reqs[s2].admit_step = 3;
+    CHECK(s0 >= 0 && s1 >= 0 && s2 >= 0);
+    CHECK(rt->full_pool.free_top == 0);
+
+    /* Building next step triggers automatic sched_ensure_pages -> sched_preempt_req on s2! */
+    T4StepPlan pl;
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(rt->sbatch.preempted_count >= 1);
+    /* s2 was preempted automatically after 1 emitted token (9003): MUST set resuming=1
+     * and invalidate its draft ring! */
+    CHECK(rt->seqs[s2].state == T4_SEQ_WAITING);
+    CHECK(rt->seqs[s2].resuming == 1);
+    CHECK(rt->seqs[s2].gen_toks == 1);
+    CHECK(rt->seqs[s2].pending_anchor == 9003);
+    CHECK(rt->seqs[s2].resume_target_kv == 125);
+    CHECK(t4_draft_valid_ctx_len(&rt->seqs[s2], 125) == 0);
+
+    /* Cancel s0 and s1 so pages free up, then resume s2 and verify NO duplicate tok0! */
+    CHECK(t4_cancel_request(rt, (uint32_t)s0) == 0);
+    CHECK(t4_cancel_request(rt, (uint32_t)s1) == 0);
+    T4StepPlan pl_res;
+    CHECK(t4_build_step(rt, &pl_res) == 0);
+    CHECK(pl_res.n_head == 0); /* resuming prefill must NOT emit a duplicate tok0! */
+    CHECK(t4_complete_step(rt, &pl_res, NULL) == 0);
+    CHECK(rt->seqs[s2].state == T4_SEQ_DECODING);
+    CHECK(rt->seqs[s2].gen_toks == 1);
+    CHECK(rt->seqs[s2].emitted_toks[0] == 9003);
+    CHECK(rt->seqs[s2].pending_anchor == 9003);
+
+    free_rt(rt);
+    printf("PASS: test_automatic_pressure_preemption_no_dup_tok0\n");
+}
+
 int main(void) {
     test_c4_mixed_positions_tiles_and_permutation();
     test_shared_prefix_cow_and_tail_overlap_guard();
@@ -505,6 +584,7 @@ int main(void) {
     test_preempt_resume_and_mixed_prefill_cap();
     test_draft_ring_lease_and_global_markov_phase();
     test_admit_by_actual_page_budget_391k();
-    printf("ALL 6 T4 CPU SPECIFICATION TESTS PASSED\n");
+    test_automatic_pressure_preemption_no_dup_tok0();
+    printf("ALL 7 T4 CPU SPECIFICATION TESTS PASSED\n");
     return 0;
 }

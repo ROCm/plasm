@@ -62,13 +62,16 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
     R4_S_CMP_LT_U32      2, 10
     R4_S_CBRANCH_SCC0    .done
-    ; Load score_blocks = RowMeta[row].score_blocks (+8)
+    ; Load seq_slot (+4) and score_blocks (+8) from RowMeta[row]
     R4_S_LSHL_B32        13, 2, R_IMM(4)
     CHUNK_ADD_U64_U32    8, 13
     R4_V_MOV_B32_E32     1, R_IMM(0)
-    R4_GLOBAL_LOAD_B32   2, 1, 8, 8
+    R4_GLOBAL_LOAD_B64   2, 1, 8, 4                 ; v2 = seq_slot, v3 = score_blocks
     R4_S_WAIT_LOADCNT    0
-    R4_V_READFIRSTLANE_B32 12, 2                    ; s12 = score_blocks
+    R4_V_READFIRSTLANE_B32 13, 2                    ; s13 = seq_slot
+    R4_S_CMP_EQ_U32      13, R_NEG(1)
+    R4_S_CBRANCH_SCC1    .done
+    R4_V_READFIRSTLANE_B32 12, 3                    ; s12 = score_blocks
     R4_S_CMP_LT_U32      12, R_IMM(16)
     R4_S_CBRANCH_SCC1    .done
 %endif

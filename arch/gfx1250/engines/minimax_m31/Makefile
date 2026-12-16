@@ -400,3 +400,27 @@ check-t4: $(BUILD)/test_t4_serving_cpu
 	@ext=$$(nm -u $(BUILD)/t4_batch.o | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_)' || true); \
 	if [ -n "$$ext" ]; then echo "ERROR: t4_batch.o has libc symbols: $$ext"; exit 1; fi
 	$<
+
+# T4 multi-sequence paged kernels (single parameterized source files)
+T4_BINS := $(addprefix $(BUILD)/t4/,k_qk_norm_rope_kv_t4.bin k_index_score_t4.bin k_index_topk_chunk.bin k_gqa_heads.bin k_gqa_merge_chunk.bin k_aux_capture_t4.bin)
+T4_KFLAGS := $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_T4_PAGED -Wall -Werror
+.PHONY: t4-kernels
+t4-kernels: $(T4_BINS)
+	@for k in $^; do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "$$k exceeds 4096 B"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+
+$(BUILD)/t4/k_qk_norm_rope_kv_t4.bin: kernels/k_qk_norm_rope_kv.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_index_score_t4.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_aux_capture_t4.bin: kernels/k_aux_capture_bf16.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -f bin $< -o $@
+$(BUILD)/t4/%.bin: kernels/%.asm kernels/chunk_attention.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -f bin $< -o $@

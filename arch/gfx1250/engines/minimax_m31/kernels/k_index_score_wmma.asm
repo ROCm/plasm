@@ -29,6 +29,9 @@ bits 64
 %else
 %define GQA_ROWS 1
 %endif
+%elifdef MM_T4_PAGED
+%define Q_TILES_PER_WG 1
+%define ARG_BYTES 72
 %else
 %ifndef Q_TILES_PER_WG
 %define Q_TILES_PER_WG 2
@@ -97,6 +100,68 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .done
 
     R4_S_MOV_B32         29, 21                     ; phys_blk = blk (contiguous)
+%elifdef MM_T4_PAGED
+    ; T4 per-sequence ScoreTileDesc mode:
+    ; +0..+31: iq, ik_cache, scores, meta
+    ; +32..+59: bt, n_tiles, iq_stride, score_stride_b, max_blocks, bt_stride
+    ; +64: tile_descs (T4ScoreTileDesc[n_tiles]: {q_base, q_len, seq_slot, tile_max_blocks})
+    R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=iq, s[6:7]=ik_cache, s[8:9]=scores, s[10:11]=meta
+    R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=bt, s14=n_tiles, s15=iq_stride, s16=score_stride_b, s17=max_blocks, s18=bt_stride
+    R4_S_LOAD_B64        36, 0, 64                  ; s[36:37]=tile_descs
+    R4_S_WAIT_KMCNT      0
+
+    ; blk (s21) = tgid / n_tiles, q_tile (s22) = tgid % n_tiles
+    CHUNK_UDIV_MOD       2, 14, 21, 22, 23, 2, 3
+    R4_S_CMP_LT_U32      21, 17
+    R4_S_CBRANCH_SCC0    .done
+
+    ; Load ScoreTileDesc[q_tile] -> s40=q_base, s41=q_len, s42=seq_slot, s43=tile_max_blocks
+    R4_S_LSHL_B32        32, 22, R_IMM(4)
+    CHUNK_ADD_U64_U32    36, 32
+    R4_S_LOAD_B128       40, 36, 0
+    R4_S_WAIT_KMCNT      0
+
+    ; Guard BEFORE any block_table or RowMeta reads!
+    R4_S_CMP_EQ_U32      42, R_NEG(1)
+    R4_S_CBRANCH_SCC1    .done
+    R4_S_CMP_EQ_U32      41, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
+    R4_S_CMP_LT_U32      43, R_IMM(16)
+    R4_S_CBRANCH_SCC1    .done
+    R4_S_CMP_LT_U32      21, 43
+    R4_S_CBRANCH_SCC0    .done
+
+    R4_S_MOV_B32         25, 40                     ; s25 = q_base
+    R4_S_ADD_CO_U32      14, 40, 41                 ; s14 = q_base + q_len (bounds Q0 loads strictly to q_len!)
+    R4_S_MOV_B32         28, 42                     ; s28 = seq_slot (single sequence per tile!)
+
+    ; Thread coordinates: v1=wave (0..7), s24=wave, v2=lane (0..31), v3=l_col (0..15), v4=l_half (0..1)
+    R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 24, 1
+    R4_V_AND_B32_E32     2, R_IMM(31), 0
+    R4_V_AND_B32_E32     3, R_IMM(15), 2
+    R4_V_LSHRREV_B32_E32 4, R_IMM(4), 2
+
+    ; Load per-row score_blocks ONLY for lane < q_len (<= 16)
+    R4_V_ADD_NC_U32_E32  5, 25, 2                   ; v5 = q_base + lane
+    R4_V_MOV_B32_E32     8, R_IMM(0)                ; v8 = sb_r
+    R4_V_CMP_GT_U32_E32  41, 2                      ; lane < q_len
+    R4_S_MOV_B32         30, S_VCC_LO
+    R4_S_AND_SAVEEXEC_B32 31, 30
+    R4_V_LSHLREV_B32_E32 10, R_IMM(4), 5            ; q_row * 16
+    R4_GLOBAL_LOAD_B32   8, 10, 10, 8               ; score_blocks (+8)
+    R4_S_WAIT_LOADCNT    0
+    R4_S_MOV_B32         S_EXEC_LO, 31
+
+    ; Build 16-bit need mask s27: lane < q_len && sb_r >= 16 && blk < sb_r
+    R4_V_CMP_LE_U32_E32  R_IMM(16), 8
+    R4_S_AND_B32         27, 30, S_VCC_LO
+    R4_V_CMP_LT_U32_E32  21, 8
+    R4_S_AND_B32         27, 27, S_VCC_LO
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .done
+
+    CHUNK_RESOLVE_BLK    29, 21, 28, 12, 18, 32, 34, 10, 11
 %else
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=iq, s[6:7]=ik_cache, s[8:9]=scores, s[10:11]=meta
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=bt, s14=M, s15=iq_stride, s16=score_stride_b, s17=max_blocks, s18=bt_stride

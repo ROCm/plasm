@@ -191,6 +191,7 @@ static void acquire_draft_ring_for_seq(T4Runtime *rt, uint32_t slot,
     seq->draft_ring_cow_src = T4_INVALID_SLOT;
     seq->draft_ring_oldest = hit_toks;
     seq->draft_ring_valid_end = hit_toks;
+    seq->draft_projected_end = hit_toks;
     seq->unproj_aux_cnt = 0;
 
     if (hit_toks > 0 && tail_node != RADIX_NULL) {
@@ -214,6 +215,7 @@ static void acquire_draft_ring_for_seq(T4Runtime *rt, uint32_t slot,
                 seq->draft_ring_id = L->ring_id;
                 seq->draft_ring_oldest = L->oldest_pos;
                 seq->draft_ring_valid_end = L->valid_end;
+                seq->draft_projected_end = L->valid_end - L->unproj_aux_cnt;
                 seq->unproj_aux_cnt = L->unproj_aux_cnt;
                 return;
             }
@@ -227,6 +229,7 @@ static void acquire_draft_ring_for_seq(T4Runtime *rt, uint32_t slot,
                 seq->draft_ring_cow_src = L->ring_id;
                 seq->draft_ring_oldest = L->oldest_pos;
                 seq->draft_ring_valid_end = L->valid_end;
+                seq->draft_projected_end = L->valid_end - L->unproj_aux_cnt;
                 seq->unproj_aux_cnt = L->unproj_aux_cnt;
                 return;
             }
@@ -260,21 +263,28 @@ static void release_draft_ring_for_seq(T4Runtime *rt, uint32_t slot, int retain)
     uint32_t full_pages = seq->seq_len >> T4_PAGE_SHIFT;
     if (retain && full_pages > 0) {
         uint32_t committed_toks = full_pages << T4_PAGE_SHIFT;
-        uint32_t tail_node = RADIX_NULL;
-        uint32_t matched = radix_match_prefix(&rt->radix, seq->tok_buf, committed_toks,
-                                              NULL, NULL, &tail_node);
-        if (matched == full_pages && tail_node != RADIX_NULL) {
-            L->valid = 1;
-            L->radix_tail_node = tail_node;
-            L->prefix_hash = t4_hash_tokens(seq->tok_buf, committed_toks);
-            L->oldest_pos = (committed_toks > T4_DRAFT_WINDOW) ? (committed_toks - T4_DRAFT_WINDOW) : 0u;
-            if (seq->draft_ring_oldest > L->oldest_pos)
-                L->oldest_pos = seq->draft_ring_oldest;
-            L->valid_end = committed_toks;
-            uint32_t tail_rem = seq->seq_len - committed_toks;
-            L->unproj_aux_cnt = tail_rem > T4_RETAIN_AUX_MAX ? T4_RETAIN_AUX_MAX : tail_rem;
-            seq->draft_ring_id = T4_INVALID_SLOT;
-            return;
+        uint32_t proj_end = seq->draft_projected_end;
+        if (proj_end > committed_toks)
+            proj_end = committed_toks;
+        /* Only retain if the exact unprojected gap within the committed prefix
+         * fits in the <= 8 retained aux rows (otherwise materialize first or invalidate). */
+        uint32_t unproj_gap = committed_toks - proj_end;
+        if (unproj_gap <= T4_RETAIN_AUX_MAX) {
+            uint32_t tail_node = RADIX_NULL;
+            uint32_t matched = radix_match_prefix(&rt->radix, seq->tok_buf, committed_toks,
+                                                  NULL, NULL, &tail_node);
+            if (matched == full_pages && tail_node != RADIX_NULL) {
+                L->valid = 1;
+                L->radix_tail_node = tail_node;
+                L->prefix_hash = t4_hash_tokens(seq->tok_buf, committed_toks);
+                L->oldest_pos = (committed_toks > T4_DRAFT_WINDOW) ? (committed_toks - T4_DRAFT_WINDOW) : 0u;
+                if (seq->draft_ring_oldest > L->oldest_pos)
+                    L->oldest_pos = seq->draft_ring_oldest;
+                L->valid_end = committed_toks;
+                L->unproj_aux_cnt = unproj_gap;
+                seq->draft_ring_id = T4_INVALID_SLOT;
+                return;
+            }
         }
     }
     L->valid = 0;
@@ -478,6 +488,7 @@ int t4_admit_preloaded_decode(T4Runtime *rt, const uint32_t *kv_toks, uint32_t s
     acquire_draft_ring_for_seq(rt, (uint32_t)slot, RADIX_NULL, 0, kv_toks);
     seq->draft_ring_oldest = (seq_len > T4_DRAFT_WINDOW) ? (seq_len - T4_DRAFT_WINDOW) : 0u;
     seq->draft_ring_valid_end = seq_len;
+    seq->draft_projected_end = seq_len;
     return slot;
 }
 
@@ -543,12 +554,34 @@ int t4_build_step(T4Runtime *rt, T4StepPlan *plan) {
         prefill_cap = rem_budget;
     rt->sched.token_budget = reserved_decode + prefill_cap;
 
+    /* Snapshot active slot states BEFORE sched_build_batch so we catch any
+     * automatic KV-pressure preemption invoked internally by sched_ensure_pages! */
+    uint32_t prev_state[T4_MAX_REQS];
+    for (uint32_t s = 0; s < rt->cfg.max_reqs; s++)
+        prev_state[s] = rt->sched_reqs[s].state;
+
     /* Run shared serving/scheduler.asm batch planner! */
     t4_zero(&rt->sbatch, sizeof(rt->sbatch));
     rt->sbatch.tok_meta_ptr = rt->tok_meta_buf;
     rt->sbatch.attn_tiles_ptr = rt->attn_tiles_buf;
     uint32_t m_valid = sched_build_batch(&rt->sched, &rt->sbatch);
     rt->sched.token_budget = rt->cfg.token_budget;
+
+    /* Handle any automatic KV-pressure victims preempted inside sched_build_batch:
+     * set resuming + resume_target_kv and invalidate unretained draft ring so
+     * resumed requests never re-emit tok0 or read stale ring history! */
+    for (uint32_t s = 0; s < rt->cfg.max_reqs; s++) {
+        if ((prev_state[s] == T4_SEQ_DECODING || prev_state[s] == T4_SEQ_PREFILLING) &&
+            rt->sched_reqs[s].state == T4_SEQ_WAITING) {
+            T4SeqState *vseq = &rt->seqs[s];
+            SchedReq *vsr = &rt->sched_reqs[s];
+            release_draft_ring_for_seq(rt, s, 0);
+            acquire_draft_ring_for_seq(rt, s, RADIX_NULL, 0, vseq->tok_buf);
+            vseq->resuming = vseq->has_anchor ? 1u : 0u;
+            vseq->resume_target_kv = vsr->prompt_len + vsr->gen_toks;
+            sync_seq_from_sched(rt, s);
+        }
+    }
     if (m_valid == 0)
         return 0;
 
@@ -750,6 +783,8 @@ int t4_complete_step(T4Runtime *rt, const T4StepPlan *plan, const uint32_t *head
         sync_seq_from_sched(rt, slot);
         /* Track valid draft ring [oldest, valid_end): clamp/drop rejected slots! */
         seq->draft_ring_valid_end = seq->seq_len;
+        if (seq->draft_projected_end > seq->seq_len)
+            seq->draft_projected_end = seq->seq_len;
         if (seq->seq_len > T4_DRAFT_WINDOW &&
             seq->draft_ring_oldest < seq->seq_len - T4_DRAFT_WINDOW) {
             seq->draft_ring_oldest = seq->seq_len - T4_DRAFT_WINDOW;
@@ -837,4 +872,19 @@ void t4_next_markov_slot(T4Runtime *rt, uint32_t *out_cur, uint32_t *out_clr) {
         *out_cur = cur;
     if (out_clr)
         *out_clr = clr;
+}
+
+void t4_mark_draft_projected(T4Runtime *rt, uint32_t slot, uint32_t projected_end) {
+    if (!rt || slot >= rt->cfg.max_reqs)
+        return;
+    T4SeqState *seq = &rt->seqs[slot];
+    if (projected_end > seq->seq_len)
+        projected_end = seq->seq_len;
+    seq->draft_projected_end = projected_end;
+    if (projected_end > seq->draft_ring_valid_end)
+        seq->draft_ring_valid_end = projected_end;
+    if (projected_end > T4_DRAFT_WINDOW &&
+        seq->draft_ring_oldest < projected_end - T4_DRAFT_WINDOW) {
+        seq->draft_ring_oldest = projected_end - T4_DRAFT_WINDOW;
+    }
 }

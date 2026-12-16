@@ -74,6 +74,12 @@ times (256 - 64) db 0
     R4_V_READFIRSTLANE_B32 34, 6                    ; s34 = score_blocks
     R4_V_READFIRSTLANE_B32 35, 7                    ; s35 = n_splits
 
+    ; Padded rows carry seq_slot = -1: exit BEFORE any block_table / KV read!
+    R4_S_CMP_EQ_U32      33, R_NEG(1)
+    R4_S_CBRANCH_SCC0    .slot_ok
+    R4_S_ENDPGM
+.slot_ok:
+
     R4_V_MOV_B32_E32     6, R_IMM(0)
     R4_V_MOV_B32_E32     7, R_IMM(0)
     R4_V_MOV_B32_E32     8, R_IMM(0)

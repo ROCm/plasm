@@ -303,6 +303,7 @@ typedef struct {
     uint32_t draft_ring_cow_src; /* T4_INVALID_SLOT if no CoW copy needed */
     uint32_t draft_ring_oldest;
     uint32_t draft_ring_valid_end;
+    uint32_t draft_projected_end; /* exclusive pos actually projected into draft KV ring */
     uint32_t unproj_aux_cnt;
     uint32_t *tok_buf;          /* per-slot token history buffer */
     uint32_t tok_buf_cap;
@@ -370,6 +371,7 @@ uint32_t t4_get_phys_page(const T4Runtime *rt, uint32_t slot, uint32_t logical_p
 uint32_t t4_clamp_tail_overlap_start(const T4SeqState *seq, uint32_t proposed_start);
 uint32_t t4_draft_valid_ctx_len(const T4SeqState *seq, uint32_t query_start_pos);
 void t4_next_markov_slot(T4Runtime *rt, uint32_t *out_cur, uint32_t *out_clr);
+void t4_mark_draft_projected(T4Runtime *rt, uint32_t slot, uint32_t projected_end);
 uint64_t t4_hash_tokens(const uint32_t *toks, uint32_t n_tokens);
 
 #ifdef __cplusplus

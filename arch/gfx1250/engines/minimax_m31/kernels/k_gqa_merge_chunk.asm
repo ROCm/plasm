@@ -51,9 +51,15 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        22, 20, R_IMM(4)
     CHUNK_ADD_U64_U32      8, 22
     R4_V_MOV_B32_E32     1, R_IMM(0)
-    R4_GLOBAL_LOAD_B32   2, 1, 8, 12
+    R4_GLOBAL_LOAD_B32   2, 1, 8, 4                 ; seq_slot (+4)
+    R4_GLOBAL_LOAD_B32   3, 1, 8, 12                ; n_splits (+12)
     R4_S_WAIT_LOADCNT    0
-    R4_V_READFIRSTLANE_B32 23, 2                    ; s23 = n_splits
+    R4_V_READFIRSTLANE_B32 22, 2                    ; s22 = seq_slot
+    R4_V_READFIRSTLANE_B32 23, 3                    ; s23 = n_splits
+    R4_S_CMP_EQ_U32      22, R_NEG(1)
+    R4_S_CBRANCH_SCC0    .slot_ok
+    R4_S_ENDPGM
+.slot_ok:
 
     R4_S_CMP_LT_U32      23, R_IMM(2)
     R4_S_CBRANCH_SCC0    .do_merge
