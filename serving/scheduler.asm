@@ -26,6 +26,19 @@ default rel
 
 %include "scheduler_consts.inc"
 
+%if (1 << KV_PAGE_SHIFT) != KV_PAGE_SIZE
+    %error "KV_PAGE_SIZE must equal (1 << KV_PAGE_SHIFT)"
+%endif
+%if SCHED_DFLASH_B < 1 || SCHED_DFLASH_B > 8
+    %error "SCHED_DFLASH_B must be in 1..8 (SchedReq.draft_toks holds 8 words)"
+%endif
+%if SCHED_ATTN_TILE_M < 1
+    %error "SCHED_ATTN_TILE_M must be >= 1"
+%endif
+%if SCHED_MAX_BATCH_TOKS < 1
+    %error "SCHED_MAX_BATCH_TOKS must be >= 1"
+%endif
+
 extern kv_pool_alloc
 extern kv_pool_retain
 extern kv_pool_release
@@ -63,7 +76,10 @@ sched_get_bt_rows:
     imul    rax, rcx
     shl     rax, 2                          ; byte offset = slot * max_pages_req * 4
     mov     rdx, [rdi + Scheduler.bt_swa]
+    test    rdx, rdx
+    jz      .no_swa
     add     rdx, rax
+.no_swa:
     add     rax, [rdi + Scheduler.bt_full]
     ret
 
@@ -113,6 +129,8 @@ sched_release_slot_pages:
     call    kv_pool_release
 
 .rel_swa:
+    test    r15, r15
+    jz      .rel_next
     mov     rcx, [rsp]
     mov     esi, [r15 + rcx*4]
     cmp     esi, RADIX_NULL
@@ -255,11 +273,19 @@ sched_ensure_pages:
     mov     ebx, eax                        ; ebx = free_full
 
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .chk_full_only
     call    kv_pool_free_count              ; eax = free_swa
 
     cmp     ebx, r15d
     jb      .try_evict
     cmp     eax, r15d
+    jae     .do_alloc
+    jmp     .try_evict
+
+.chk_full_only:
+    mov     eax, r15d                       ; satisfy SWA check when SWA pool is absent
+    cmp     ebx, r15d
     jae     .do_alloc
 
 .try_evict:
@@ -274,6 +300,8 @@ sched_ensure_pages:
     mov     esi, r15d                       ; target free_full >= need_pages
 .ev_calc_swa:
     xor     edx, edx
+    cmp     qword [r12 + Scheduler.swa_pool], 0
+    je      .ev_call
     cmp     eax, r15d
     jae     .ev_call
     mov     edx, r15d                       ; target free_swa >= need_pages
@@ -284,10 +312,12 @@ sched_ensure_pages:
     mov     rdi, [r12 + Scheduler.full_pool]
     call    kv_pool_free_count
     mov     ebx, eax
-    mov     rdi, [r12 + Scheduler.swa_pool]
-    call    kv_pool_free_count
     cmp     ebx, r15d
     jb      .try_preempt
+    mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .do_alloc
+    call    kv_pool_free_count
     cmp     eax, r15d
     jae     .do_alloc
 
@@ -331,12 +361,15 @@ sched_ensure_pages:
     mov     [rcx + rbx*4], eax
 
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .alloc_next
     call    kv_pool_alloc
     cmp     eax, 0
     jl      .fail
     mov     rcx, [rsp + 0x18]
     mov     [rcx + rbx*4], eax
 
+.alloc_next:
     inc     ebx
     mov     [rbp + SchedReq.n_pages_alloc], ebx
     jmp     .alloc_loop
@@ -443,6 +476,24 @@ sched_init:
     test    ecx, ecx
     jz      .bad_cfg
 
+    ; Require core buffers/pool (reqs, bt_full, full_pool)
+    cmp     qword [rsi + SchedConfig.reqs], 0
+    je      .bad_cfg
+    cmp     qword [rsi + SchedConfig.bt_full], 0
+    je      .bad_cfg
+    cmp     qword [rsi + SchedConfig.full_pool], 0
+    je      .bad_cfg
+
+    ; Consistent SWA mode: both bt_swa and swa_pool present, or both NULL
+    xor     eax, eax
+    cmp     qword [rsi + SchedConfig.bt_swa], 0
+    setne   al
+    xor     ecx, ecx
+    cmp     qword [rsi + SchedConfig.swa_pool], 0
+    setne   cl
+    cmp     eax, ecx
+    jne     .bad_cfg
+
     ; Copy config pointers & fields
     mov     rax, [rsi + SchedConfig.reqs]
     mov     [rdi + Scheduler.reqs], rax
@@ -507,19 +558,28 @@ sched_init:
     cmp     ecx, r9d
     jb      .zero_reqs
 
-    ; Fill bt_full and bt_swa with RADIX_NULL
+    ; Fill bt_full (and bt_swa if present) with RADIX_NULL
     mov     eax, [rdi + Scheduler.max_reqs]
     mov     ecx, [rdi + Scheduler.max_pages_req]
     imul    rax, rcx                        ; total u32 entries
     mov     r8, [rdi + Scheduler.bt_full]
     mov     r9, [rdi + Scheduler.bt_swa]
     xor     rcx, rcx
+    test    r9, r9
+    jz      .fill_bt_full_only
 .fill_bt:
     mov     dword [r8 + rcx*4], RADIX_NULL
     mov     dword [r9 + rcx*4], RADIX_NULL
     inc     rcx
     cmp     rcx, rax
     jb      .fill_bt
+    jmp     .fill_bt_done
+.fill_bt_full_only:
+    mov     dword [r8 + rcx*4], RADIX_NULL
+    inc     rcx
+    cmp     rcx, rax
+    jb      .fill_bt_full_only
+.fill_bt_done:
 
     xor     eax, eax
     ret
@@ -753,10 +813,10 @@ sched_build_batch:
     cmp     eax, [r12 + Scheduler.token_budget]
     ja      .dec_next                       ; budget full for this decode req
 
-    ; target_pages = (seq_len + b_req + 15) >> 4
+    ; target_pages = (seq_len + b_req + KV_PAGE_SIZE - 1) >> KV_PAGE_SHIFT
     mov     edx, [rbp + SchedReq.seq_len]
     add     edx, r14d
-    add     edx, 15
+    add     edx, (KV_PAGE_SIZE - 1)
     shr     edx, KV_PAGE_SHIFT
     cmp     edx, [r12 + Scheduler.max_pages_req]
     ja      .dec_next
@@ -861,15 +921,21 @@ sched_build_batch:
     cmp     dword [rbp + SchedReq.state], REQ_STATE_WAITING
     jne     .admit_next
 
-    ; Ensure at least 1 free page in both pools before admitting (backpressure!)
+    ; Ensure at least 1 free page in active pool(s) before admitting (backpressure!)
     mov     rdi, [r12 + Scheduler.full_pool]
     call    kv_pool_free_count
     mov     r14d, eax
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .admit_chk_full_only
     call    kv_pool_free_count
     test    r14d, r14d
     jz      .admit_evict
     test    eax, eax
+    jnz     .admit_match
+    jmp     .admit_evict
+.admit_chk_full_only:
+    test    r14d, r14d
     jnz     .admit_match
 
 .admit_evict:
@@ -877,13 +943,19 @@ sched_build_batch:
     test    rdi, rdi
     jz      .pass3_prefill                  ; no radix to evict -> stop admitting
     mov     esi, 1
+    xor     edx, edx
+    cmp     qword [r12 + Scheduler.swa_pool], 0
+    je      .admit_evict_go
     mov     edx, 1
+.admit_evict_go:
     call    radix_evict_lru
     mov     rdi, [r12 + Scheduler.full_pool]
     call    kv_pool_free_count
     test    eax, eax
     jz      .pass3_prefill
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .admit_match
     call    kv_pool_free_count
     test    eax, eax
     jz      .pass3_prefill
@@ -930,10 +1002,14 @@ sched_build_batch:
     call    kv_pool_retain
 .ret_hit_swa:
     mov     rcx, [rsp + 0x18]
+    test    rcx, rcx
+    jz      .ret_hit_next
     mov     esi, [rcx + r15*4]
     cmp     esi, RADIX_NULL
     je      .ret_hit_next
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .ret_hit_next
     call    kv_pool_retain
 .ret_hit_next:
     inc     r15d
@@ -1013,10 +1089,10 @@ sched_build_batch:
     mov     r14d, ecx
 
 .pref_chk_pages:
-    ; target_pages = (prefill_done + chunk + 15) >> 4
+    ; target_pages = (prefill_done + chunk + KV_PAGE_SIZE - 1) >> KV_PAGE_SHIFT
     mov     edx, [rbp + SchedReq.prefill_done]
     add     edx, r14d
-    add     edx, 15
+    add     edx, (KV_PAGE_SIZE - 1)
     shr     edx, KV_PAGE_SHIFT
     cmp     edx, [r12 + Scheduler.max_pages_req]
     jbe     .pref_ensure
@@ -1035,14 +1111,17 @@ sched_build_batch:
     test    eax, eax
     jns     .pref_emit
 
-    ; Pool was tight -> shrink chunk to fit available pages in both pools
+    ; Pool was tight -> shrink chunk to fit available pages in active pool(s)
     mov     rdi, [r12 + Scheduler.full_pool]
     call    kv_pool_free_count
     mov     r15d, eax
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .pref_avail_ok
     call    kv_pool_free_count
     cmp     eax, r15d
     cmova   eax, r15d                       ; eax = min(free_full, free_swa)
+.pref_avail_ok:
 
     mov     edx, [rbp + SchedReq.n_pages_alloc]
     add     edx, eax                        ; max_pages
@@ -1305,9 +1384,9 @@ sched_step_complete:
     mov     eax, r14d
     add     [r12 + Scheduler.stat_decode_toks], rax
 
-    ; Speculative rollback: release any allocated tail pages >= ceil(seq_len / 16)
+    ; Speculative rollback: release any allocated tail pages >= ceil(seq_len / KV_PAGE_SIZE)
     mov     ebx, [rbp + SchedReq.seq_len]
-    add     ebx, 15
+    add     ebx, (KV_PAGE_SIZE - 1)
     shr     ebx, KV_PAGE_SHIFT              ; keep_pages
 .rb_loop:
     mov     ecx, [rbp + SchedReq.n_pages_alloc]
@@ -1329,11 +1408,15 @@ sched_step_complete:
 
 .rb_swa:
     mov     rax, [rsp + 0x08]
+    test    rax, rax
+    jz      .rb_loop
     mov     esi, [rax + rcx*4]
     cmp     esi, RADIX_NULL
     je      .rb_loop
     mov     dword [rax + rcx*4], RADIX_NULL
     mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .rb_loop
     call    kv_pool_release
     jmp     .rb_loop
 
