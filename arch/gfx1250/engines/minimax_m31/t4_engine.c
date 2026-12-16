@@ -7,6 +7,8 @@
 #include "t4_engine.h"
 #include "rope.h"
 
+_Static_assert(sizeof(T4Engine) <= 16384u, "T4Engine size limit");
+
 #define T4_KFD_VRAM_PUBLIC MM_KFD_VRAM_PUBLIC
 #define T4_RMS_EPS_U32     MM_RMS_EPS_BITS
 #define T4_ROUTED_SCALE    MM_ROUTED_SCALE_BITS
@@ -562,7 +564,7 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         return -1;
     if (cfg->n_gpus == 0 || cfg->n_gpus > T4_MAX_GPUS)
         return -2;
-    if (cfg->max_rows == 0 || cfg->max_rows > T4_TOKEN_BUDGET)
+    if (cfg->max_rows == 0 || cfg->max_rows > T4_TOKEN_BUDGET || (cfg->max_rows & 15u) != 0u)
         return -3;
 
 #ifdef MM_TP_EXPERTS
@@ -632,8 +634,38 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         meta_end = 64u;
     eng->vram_meta_bytes = meta_end;
 
-    uint64_t ar_msg_max = (uint64_t)M * H * 4u;
-    uint64_t ar_inbox_sz = 3ull * 4ull * ar_msg_max;
+    uint32_t ar_n_shapes = M / 16u;
+    if (ar_n_shapes == 0u || ar_n_shapes > T4_AR_MAX_SHAPES)
+        return -3;
+    eng->ar_n_shapes = ar_n_shapes;
+    uint64_t ar_inbox_sz = 0u;
+    for (uint32_t s = 0u; s < ar_n_shapes; s++) {
+        uint64_t m_s = (uint64_t)(s + 1u) * 16u;
+        eng->ar_shape_off[s] = ar_inbox_sz;
+        ar_inbox_sz += 3ull * 4ull * m_s * H * 4u;
+    }
+    eng->ar_inbox_bytes = ar_inbox_sz;
+    uint64_t ar_sink_sz = 3ull * 4ull * (uint64_t)M * H * 4u;
+
+    uint32_t ds_ar_n_shapes = 0u;
+    uint64_t ds_ar_inbox_sz = 0u;
+    if (cfg->enable_dspark) {
+        ds_ar_n_shapes = cfg->max_reqs;
+        uint32_t ds_row_cap = M / T4_DRAFT_K;
+        if (ds_ar_n_shapes > ds_row_cap)
+            ds_ar_n_shapes = ds_row_cap;
+        if (ds_ar_n_shapes > T4_DS_AR_MAX_SHAPES)
+            ds_ar_n_shapes = T4_DS_AR_MAX_SHAPES;
+        eng->ds_ar_n_shapes = ds_ar_n_shapes;
+        for (uint32_t d = 0u; d < ds_ar_n_shapes; d++) {
+            uint64_t m_d = (uint64_t)(d + 1u) * T4_DRAFT_K;
+            eng->ds_ar_shape_off[d] = ds_ar_inbox_sz;
+            ds_ar_inbox_sz += 3ull * 4ull * m_d * H * 4u;
+        }
+        if (ds_ar_inbox_sz == 0u)
+            ds_ar_inbox_sz = 4096u;
+        eng->ds_ar_inbox_bytes = ds_ar_inbox_sz;
+    }
     uint64_t part_sz = (uint64_t)M * 64u * cfg->q_per_gpu * 528u;
     uint64_t moe_gu_sz = (uint64_t)M * 4u * MM_EXPERT_INTER_GPU * 2u;
     uint64_t moe_dn_sz = (uint64_t)M * 4u * T4_ROW_BYTES;
@@ -701,7 +733,7 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         if (ng == 1) {
             /* Single-GPU mode: pre-fill peer slots 1..3 in slot 0 with +0.0f so
              * k_lamport_ar_8gpu_res_t4 executes verbatim without remote peers. */
-            eng->ar_sink[g] = ops->alloc_vram_p2p(ops->ctx, g, ar_inbox_sz);
+            eng->ar_sink[g] = ops->alloc_vram_p2p(ops->ctx, g, ar_sink_sz);
             if (!eng->ar_sink[g])
                 return -6;
             eng_fill_u32(eng->ar_inbox[g], 0x00000000u, (size_t)(ar_inbox_sz / 4u));
@@ -722,8 +754,6 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
             eng->ds_ring_layer_stride_b = (uint64_t)d_slots * cfg->kv_per_gpu * T4_HEAD_DIM * 2u;
             eng->ds_ring_lease_stride_b = (uint64_t)T4_DRAFT_LAYERS * eng->ds_ring_layer_stride_b;
             uint64_t total_ring_b = (uint64_t)n_leases * eng->ds_ring_lease_stride_b;
-            uint64_t ds_ar_max_m = (uint64_t)cfg->max_reqs * T4_DRAFT_K;
-            uint64_t ds_ar_inbox_sz = 3ull * 4ull * ds_ar_max_m * H * 4u;
             eng->ds_ring_k[g] = ops->alloc_vram(ops->ctx, g, total_ring_b, T4_KFD_VRAM_PUBLIC);
             eng->ds_ring_v[g] = ops->alloc_vram(ops->ctx, g, total_ring_b, T4_KFD_VRAM_PUBLIC);
             eng->ds_ctx_fc[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * T4_RES_BYTES, T4_KFD_VRAM_PUBLIC);
@@ -809,6 +839,9 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     }
 
     eng_flush_vram_writes(eng->vram_meta, ng);
+    eng_flush_vram_writes(eng->ar_inbox, ng);
+    if (cfg->enable_dspark)
+        eng_flush_vram_writes(eng->ds_ar_inbox, ng);
     eng->initialized = 1;
     return 0;
 }
@@ -954,7 +987,14 @@ static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
                            uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
                            uint32_t call_idx, int use_moe8,
                            T4IbGpuRec *rec, uint64_t *rec_cur, uint32_t *pkt_idx) {
-    return emit_lamport_ar_with_inbox(eng, g, M_pad, eng->ar_inbox,
+    uint32_t shape = (M_pad >> 4) - 1u;
+    if (M_pad < 16u || (M_pad & 15u) != 0u || shape >= eng->ar_n_shapes)
+        return -2;
+    uint64_t shape_inboxes[T4_MAX_GPUS];
+    uint64_t off = eng->ar_shape_off[shape];
+    for (uint32_t r = 0u; r < eng->cfg.n_gpus; r++)
+        shape_inboxes[r] = eng->ar_inbox[r] + off;
+    return emit_lamport_ar_with_inbox(eng, g, M_pad, shape_inboxes,
                                       out_f32, res_f32, in_local,
                                       norm_out, norm_w, moe_down, moe_plan, moe_w, call_idx,
                                       use_moe8, rec, rec_cur, pkt_idx);
@@ -1587,6 +1627,11 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     uint32_t v_total = ng * cfg->vocab_local;
     uint32_t M_pad = plan->m_pad;
     uint32_t H = cfg->hidden;
+    if (M_pad < 16u || M_pad > cfg->max_rows || (M_pad & 15u) != 0u)
+        return -2;
+    uint32_t ar_shape = (M_pad >> 4) - 1u;
+    if (ar_shape >= eng->ar_n_shapes)
+        return -2;
 
     /* Reject out-of-range input tokens before embedding lookup can read OOB. */
     if (v_total > 0u) {
@@ -1684,20 +1729,11 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     }
     eng_zero((void *)(uintptr_t)eng->sh_err_flags, 64u);
     eng_zero((void *)(uintptr_t)eng->sh_timeout_rec, 64u);
-    /* Re-initialize Lamport inbox whenever M_pad changes across steps so
-     * variable-M peer/slot strides never alias residual data from a prior M_pad. */
-    if (M_pad != eng->last_ar_m_pad) {
-        uint32_t clear_m = (M_pad > eng->last_ar_m_pad) ? M_pad : eng->last_ar_m_pad;
-        size_t clear_words = (size_t)3u * 4u * clear_m * H;
-        for (uint32_t g = 0; g < ng; g++) {
-            eng_fill_u32(eng->ar_inbox[g], (ng == 1u) ? 0x00000000u : T4_LAMPORT_SENT, clear_words);
-        }
-        eng->ar_call_idx = 0u;
-        eng->last_ar_m_pad = M_pad;
-    }
     eng_flush_vram_writes(eng->vram_meta, ng);
 
-    uint32_t step_ar_base = eng->ar_call_idx;
+    /* Each M_pad shape owns a disjoint 3-slot Lamport ring pre-filled at init,
+     * so shape transitions never alias prior rows or stall on CPU VRAM clears. */
+    uint32_t step_ar_base = eng->ar_call_idx[ar_shape];
     uint8_t moe_mode = (uint8_t)t4_step_use_moe8(eng, plan);
     int rc = 0;
 
@@ -1858,7 +1894,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
         eng_flush_vram_writes(eng->karg_base, ng);
     }
 
-    eng->ar_call_idx = step_ar_base + 2u * cfg->n_layers;
+    eng->ar_call_idx[ar_shape] = step_ar_base + 2u * cfg->n_layers;
 
     if (eng->ops.sync_all(eng->ops.ctx) != 0) {
         eng_log_phase(eng, step_end, plan->m_valid, M_pad, -20);
@@ -1928,8 +1964,13 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     uint32_t aux_slots = cfg->aux_ring_slots ? cfg->aux_ring_slots : 4096u;
     uint32_t aux_mask = aux_slots - 1u;
     uint32_t M_draft = n_seqs * T4_DRAFT_K;
-    if (M_draft > cfg->max_rows)
+    uint32_t ds_ar_shape = n_seqs - 1u;
+    if (M_draft > cfg->max_rows || ds_ar_shape >= eng->ds_ar_n_shapes)
         return -3;
+    uint64_t ds_shape_inboxes[T4_MAX_GPUS];
+    uint64_t ds_shape_off = eng->ds_ar_shape_off[ds_ar_shape];
+    for (uint32_t r = 0u; r < ng; r++)
+        ds_shape_inboxes[r] = eng->ds_ar_inbox[r] + ds_shape_off;
     uint32_t n_m_tiles = (M_draft + 15u) >> 4;
     int rc;
 
@@ -2032,14 +2073,6 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
 
     eng_zero((void *)(uintptr_t)eng->sh_timeout_rec, 64u);
     eng_zero((void *)(uintptr_t)eng->sh_ds_mk_to, 64u);
-    if (M_draft != eng->last_ds_ar_m_pad) {
-        uint32_t clear_m = (M_draft > eng->last_ds_ar_m_pad) ? M_draft : eng->last_ds_ar_m_pad;
-        size_t clear_words = (size_t)3u * 4u * clear_m * H;
-        for (uint32_t g = 0; g < ng; g++)
-            eng_fill_u32(eng->ds_ar_inbox[g], (ng == 1u) ? 0x00000000u : T4_LAMPORT_SENT, clear_words);
-        eng->ds_ar_call_idx = 0u;
-        eng->last_ds_ar_m_pad = M_draft;
-    }
 
     if (total_rem > 0u) {
         while (total_rem > 0u) {
@@ -2165,7 +2198,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     uint32_t ds_splits = (max_ctx_len > 0u && eng->kdesc[0][T4K_DS_ATTN_MERGE].valid)
                              ? MM_DS_ATTN_SPLITS
                              : 1u;
-    uint32_t ds_ar_base = eng->ds_ar_call_idx;
+    uint32_t ds_ar_base = eng->ds_ar_call_idx[ds_ar_shape];
     for (uint32_t g = 0; g < ng; g++) {
         uint32_t local_ar_idx = ds_ar_base;
         T4KaEmbed *ka_e = (T4KaEmbed *)karg_alloc(eng, g, sizeof(T4KaEmbed));
@@ -2276,7 +2309,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             if (rc != 0)
                 return rc;
 
-            rc = emit_lamport_ar_with_inbox(eng, g, M_draft, eng->ds_ar_inbox,
+            rc = emit_lamport_ar_with_inbox(eng, g, M_draft, ds_shape_inboxes,
                                             eng->hidden[g], eng->hidden[g], eng->p_attn[g],
                                             eng->normed[g], dlp->post_attn_layernorm,
                                             0ull, 0ull, 0ull, local_ar_idx++, 0,
@@ -2302,7 +2335,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             if (rc != 0)
                 return rc;
 
-            rc = emit_lamport_ar_with_inbox(eng, g, M_draft, eng->ds_ar_inbox,
+            rc = emit_lamport_ar_with_inbox(eng, g, M_draft, ds_shape_inboxes,
                                             eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
                                             0ull, 0ull, 0ull, 0ull, 0ull, local_ar_idx++, 0,
                                             NULL, NULL, NULL);
@@ -2339,7 +2372,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
         if (rc != 0)
             return rc;
     }
-    eng->ds_ar_call_idx = ds_ar_base + 2u * T4_DRAFT_LAYERS;
+    eng->ds_ar_call_idx[ds_ar_shape] = ds_ar_base + 2u * T4_DRAFT_LAYERS;
     eng_log_phase(eng, "draft_phase1_enq_done", n_seqs, M_draft, 0);
 
     /* 2. Batched Markov + Confidence head (up to 4 sequences per launch, 7 shared TP4 barriers) */

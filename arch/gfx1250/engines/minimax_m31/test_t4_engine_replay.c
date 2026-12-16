@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -48,9 +49,15 @@ typedef struct {
     uint32_t moe_dn8_seen[4];
     uint32_t moe_fold8_seen[4];
     uint32_t moe_group16_seen[4];
-    uint32_t ar_cur_slots[4][1024];
-    uint32_t ar_clr_slots[4][1024];
-    uint32_t ar_m_pad[4][1024];
+    uint32_t ar_cur_slots[4][4096];
+    uint32_t ar_clr_slots[4][4096];
+    uint32_t ar_m_pad[4][4096];
+    uint32_t ar_all_seen[4];
+    uint64_t ar_all_inbox[4][4096][4];
+    uint32_t ar_all_msg_bytes[4][4096];
+    uint32_t ar_all_cur_sb[4][4096];
+    uint32_t ar_all_clr_sb[4][4096];
+    uint32_t ar_all_m_rows[4][4096];
     uint32_t mk_seen[4];
     uint32_t mk_cur_slots[4][32];
     uint32_t mk_clr_slots[4][32];
@@ -90,27 +97,33 @@ typedef struct {
     uint16_t conf_b_bf16_host[4];
 } MockCtx;
 
-static uint64_t mock_alloc(MockCtx *m, uint64_t sz) {
-    if (sz > (128ull << 20))
+static uint64_t mock_alloc_raw(MockCtx *m, uint64_t sz, int allow_stub) {
+    if (allow_stub && sz > (128ull << 20))
         sz = 4096u; /* only multi-hundred-MiB uninitialized ring pools are stubbed */
+    size_t alloc_sz = (size_t)(sz ? sz : 4096u);
+    alloc_sz = (alloc_sz + 4095u) & ~4095u;
     void *p = NULL;
-    CHECK(posix_memalign(&p, 4096, (size_t)(sz ? sz : 4096)) == 0);
-    memset(p, 0, (size_t)(sz ? sz : 4096));
+    CHECK(posix_memalign(&p, 4096, alloc_sz) == 0);
+    memset(p, 0, alloc_sz);
     CHECK(m->n_allocs < 4096);
     m->allocs[m->n_allocs++] = p;
     return (uint64_t)(uintptr_t)p;
 }
 
+static uint64_t mock_alloc(MockCtx *m, uint64_t sz) {
+    return mock_alloc_raw(m, sz, 1);
+}
+
 static uint64_t cb_alloc_vram(void *ctx, uint32_t g, uint64_t sz, uint32_t fl) {
     (void)g; (void)fl;
-    return mock_alloc((MockCtx *)ctx, sz);
+    return mock_alloc_raw((MockCtx *)ctx, sz, 1);
 }
 static uint64_t cb_alloc_p2p(void *ctx, uint32_t g, uint64_t sz) {
     (void)g;
-    return mock_alloc((MockCtx *)ctx, sz);
+    return mock_alloc_raw((MockCtx *)ctx, sz, 0);
 }
 static uint64_t cb_alloc_sh(void *ctx, uint64_t sz) {
-    return mock_alloc((MockCtx *)ctx, sz);
+    return mock_alloc_raw((MockCtx *)ctx, sz, 1);
 }
 
 static void check_in_gpu_vram_meta(const T4Engine *e, uint32_t g, uint64_t ptr) {
@@ -211,18 +224,38 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->moe_fold8_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR_UNFUSED) {
         m->ar_unfused_seen[g]++;
+        uint32_t aidx = m->ar_all_seen[g]++;
+        CHECK(aidx < 4096u);
+        uint32_t N_tot = u[0x58 / 4];
+        uint32_t msg_b = N_tot * 4u;
+        CHECK(msg_b > 0u && (N_tot % m->eng_ptr->cfg.hidden) == 0u);
+        for (uint32_t r = 0u; r < 4u; r++)
+            m->ar_all_inbox[g][aidx][r] = u64[3u + r];
+        m->ar_all_msg_bytes[g][aidx] = msg_b;
+        m->ar_all_cur_sb[g][aidx] = u[0x60 / 4];
+        m->ar_all_clr_sb[g][aidx] = u[0x64 / 4];
+        m->ar_all_m_rows[g][aidx] = N_tot / m->eng_ptr->cfg.hidden;
     } else if (kid == T4K_LAMPORT_AR) {
         uint32_t idx = m->ar_seen[g]++;
-        CHECK(idx < 1024u);
+        CHECK(idx < 4096u);
         if (u64[136 / 8])
             CHECK(u[39] == 4096u && u[40] == MM_MOE_PLAN_OFFSET);
         uint32_t M_pad = u[0xA4 / 4];
         uint32_t N = u[0x58 / 4];
-        uint32_t slot_stride = 4u * N * M_pad * 4u;
+        uint32_t msg_b = N * M_pad * 4u;
+        uint32_t slot_stride = 4u * msg_b;
         CHECK(slot_stride > 0);
         m->ar_cur_slots[g][idx] = u[0x60 / 4] / slot_stride;
         m->ar_clr_slots[g][idx] = u[0x64 / 4] / slot_stride;
         m->ar_m_pad[g][idx] = M_pad;
+        uint32_t aidx = m->ar_all_seen[g]++;
+        CHECK(aidx < 4096u);
+        for (uint32_t r = 0u; r < 4u; r++)
+            m->ar_all_inbox[g][aidx][r] = u64[3u + r];
+        m->ar_all_msg_bytes[g][aidx] = msg_b;
+        m->ar_all_cur_sb[g][aidx] = u[0x60 / 4];
+        m->ar_all_clr_sb[g][aidx] = u[0x64 / 4];
+        m->ar_all_m_rows[g][aidx] = M_pad;
     } else if (kid == T4K_AUX_CAPTURE) {
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[32 / 8]); /* row_meta */
         m->vram_meta_checks[g]++;
@@ -401,13 +434,107 @@ static const T4DraftLayerPtrs *cb_dlayer(void *ctx, uint32_t g, uint32_t dl) {
     return &((MockCtx *)ctx)->dlayers[g][dl];
 }
 
+/* Simulate 4-rank Lamport push/poll/clear on recorded AR packets [start..end) against
+ * per-GPU inbox backing slabs (initialized to MM_LAMPORT_SENTINEL), proving that:
+ *   1. Every packet's inbox range lies strictly inside [base[r], base[r] + slab_bytes).
+ *   2. Before each collective push, EVERY row (first & last word) in cur_slot on all 4 ranks
+ *      still holds SENTINEL (zero stale data from any prior shape!).
+ *   3. All 4 ranks push distinct non-sentinel payloads and clear clr_slot rows back to SENTINEL.
+ */
+static void verify_lamport_wire_seq(const MockCtx *m, const uint64_t *base, uint64_t slab_bytes,
+                                    uint32_t start, uint32_t end, uint32_t H) {
+    CHECK(end > start);
+    for (uint32_t g = 0u; g < 4u; g++)
+        CHECK(m->ar_all_seen[g] >= end);
+
+    /* Keep one 32-bit state word per row-endpoint (2 words per 24576-byte row) in shadow memory. */
+    uint64_t row_bytes = (uint64_t)H * 4u;
+    CHECK((slab_bytes % row_bytes) == 0u);
+    uint64_t total_rows = slab_bytes / row_bytes;
+    uint32_t *sim[4];
+    for (uint32_t r = 0u; r < 4u; r++) {
+        sim[r] = (uint32_t *)malloc((size_t)(total_rows * 2u * sizeof(uint32_t)));
+        CHECK(sim[r] != NULL);
+        for (uint64_t i = 0u; i < total_rows * 2u; i++)
+            sim[r][i] = MM_LAMPORT_SENTINEL;
+    }
+
+    for (uint32_t c = start; c < end; c++) {
+        uint32_t msg_b = m->ar_all_msg_bytes[0][c];
+        uint32_t cur_sb = m->ar_all_cur_sb[0][c];
+        uint32_t clr_sb = m->ar_all_clr_sb[0][c];
+        uint32_t m_rows = m->ar_all_m_rows[0][c];
+        CHECK(msg_b == (uint32_t)(m_rows * row_bytes));
+        for (uint32_t g = 0u; g < 4u; g++) {
+            CHECK(m->ar_all_msg_bytes[g][c] == msg_b);
+            CHECK(m->ar_all_cur_sb[g][c] == cur_sb);
+            CHECK(m->ar_all_clr_sb[g][c] == clr_sb);
+            CHECK(m->ar_all_m_rows[g][c] == m_rows);
+            for (uint32_t r = 0u; r < 4u; r++) {
+                uint64_t ptr = m->ar_all_inbox[g][c][r];
+                CHECK(ptr == m->ar_all_inbox[0][c][r]);
+                CHECK(ptr >= base[r] && ptr + 3ull * 4ull * msg_b <= base[r] + slab_bytes);
+                CHECK(((ptr - base[r]) % row_bytes) == 0u);
+            }
+        }
+        uint64_t base_row_off[4];
+        for (uint32_t r = 0u; r < 4u; r++)
+            base_row_off[r] = (m->ar_all_inbox[0][c][r] - base[r]) / row_bytes;
+        uint64_t cur_row = cur_sb / row_bytes;
+        uint64_t clr_row = clr_sb / row_bytes;
+        CHECK(cur_sb % row_bytes == 0u && clr_sb % row_bytes == 0u);
+
+        /* Phase 1: Verify cur_slot is strictly SENTINEL before any rank pushes, then push! */
+        for (uint32_t dst = 0u; dst < 4u; dst++) {
+            for (uint32_t src = 0u; src < 4u; src++) {
+                uint64_t r0 = base_row_off[dst] + cur_row + (uint64_t)src * m_rows;
+                for (uint32_t row = 0u; row < m_rows; row++) {
+                    uint64_t idx = (r0 + row) * 2u;
+                    CHECK(sim[dst][idx + 0u] == MM_LAMPORT_SENTINEL);
+                    CHECK(sim[dst][idx + 1u] == MM_LAMPORT_SENTINEL);
+                    uint32_t tag = 0x3F800000u ^ ((c & 0xFFu) << 12) ^ (src << 8) ^ row;
+                    CHECK(tag != MM_LAMPORT_SENTINEL);
+                    sim[dst][idx + 0u] = tag;
+                    sim[dst][idx + 1u] = tag ^ 1u;
+                }
+            }
+        }
+        /* Phase 2: Clear clr_slot back to SENTINEL on own inbox for all 4 peer slices. */
+        for (uint32_t dst = 0u; dst < 4u; dst++) {
+            for (uint32_t src = 0u; src < 4u; src++) {
+                uint64_t r0 = base_row_off[dst] + clr_row + (uint64_t)src * m_rows;
+                for (uint32_t row = 0u; row < m_rows; row++) {
+                    uint64_t idx = (r0 + row) * 2u;
+                    sim[dst][idx + 0u] = MM_LAMPORT_SENTINEL;
+                    sim[dst][idx + 1u] = MM_LAMPORT_SENTINEL;
+                }
+            }
+        }
+        /* Phase 3: Poll cur_slot on own inbox -> every row must equal this call's exact payload! */
+        for (uint32_t dst = 0u; dst < 4u; dst++) {
+            for (uint32_t src = 0u; src < 4u; src++) {
+                uint64_t r0 = base_row_off[dst] + cur_row + (uint64_t)src * m_rows;
+                for (uint32_t row = 0u; row < m_rows; row++) {
+                    uint64_t idx = (r0 + row) * 2u;
+                    uint32_t tag = 0x3F800000u ^ ((c & 0xFFu) << 12) ^ (src << 8) ^ row;
+                    CHECK(sim[dst][idx + 0u] == tag);
+                    CHECK(sim[dst][idx + 1u] == (tag ^ 1u));
+                }
+            }
+        }
+    }
+
+    for (uint32_t r = 0u; r < 4u; r++)
+        free(sim[r]);
+}
+
 int main(void) {
     MockCtx mock;
     memset(&mock, 0, sizeof(mock));
     mock.inject_ar_timeout_rank = -1;
     mock.inject_mk_timeout_rank = -1;
     mock.inject_mk_mismatch_rank = -1;
-    mock.cap = 65536u;
+    mock.cap = 262144u;
     mock.log = (RecDisp *)calloc(mock.cap, sizeof(RecDisp));
     CHECK(mock.log != NULL);
 
@@ -530,6 +657,28 @@ int main(void) {
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
     mock.eng_ptr = &eng;
+
+    /* Verify every per-shape Lamport ring was pre-filled with SENTINEL at init, then
+     * hardware-protect ar_inbox/ds_ar_inbox as PROT_READ so ANY hot-path CPU write
+     * across shape transitions triggers SIGSEGV immediately! */
+    for (uint32_t g = 0u; g < 4u; g++) {
+        CHECK(eng.ar_inbox_bytes > 0u && (eng.ar_inbox_bytes & 4095u) == 0u);
+        const uint32_t *ar_w = (const uint32_t *)(uintptr_t)eng.ar_inbox[g];
+        CHECK(ar_w[0] == MM_LAMPORT_SENTINEL);
+        CHECK(ar_w[eng.ar_inbox_bytes / 4u - 1u] == MM_LAMPORT_SENTINEL);
+        for (uint32_t s = 0u; s < eng.ar_n_shapes; s++)
+            CHECK(ar_w[eng.ar_shape_off[s] / 4u] == MM_LAMPORT_SENTINEL);
+        CHECK(mprotect((void *)(uintptr_t)eng.ar_inbox[g], (size_t)eng.ar_inbox_bytes, PROT_READ) == 0);
+#if MM_DSPARK
+        CHECK(eng.ds_ar_inbox_bytes > 0u && (eng.ds_ar_inbox_bytes & 4095u) == 0u);
+        const uint32_t *ds_w = (const uint32_t *)(uintptr_t)eng.ds_ar_inbox[g];
+        CHECK(ds_w[0] == MM_LAMPORT_SENTINEL);
+        CHECK(ds_w[eng.ds_ar_inbox_bytes / 4u - 1u] == MM_LAMPORT_SENTINEL);
+        for (uint32_t d = 0u; d < eng.ds_ar_n_shapes; d++)
+            CHECK(ds_w[eng.ds_ar_shape_off[d] / 4u] == MM_LAMPORT_SENTINEL);
+        CHECK(mprotect((void *)(uintptr_t)eng.ds_ar_inbox[g], (size_t)eng.ds_ar_inbox_bytes, PROT_READ) == 0);
+#endif
+    }
 
     /* Verify RoPE inv_freq[0..31] matches exact IEEE-754 10000000^(-2*i/64) bit-for-bit */
     for (uint32_t i = 0; i < 32u; i++) {
@@ -887,6 +1036,108 @@ int main(void) {
         bad_cfg.kcode_va[0][T4K_MOE_W4A16_DN] = (uint64_t)(uintptr_t)(bad_blob + (size_t)T4K_MOE_W4A16_DN * T4_KSLOT_BYTES);
         CHECK(t4_engine_init(&bad_eng, &bad_cfg, &ops) == -12);
         free(bad_blob);
+    }
+
+    /* Explicit shape-transition stale-data check across 8 -> 1 -> 8 -> 4 (and back):
+     *   - Verify (M_pad = 64 -> 16 -> 64 -> 32 -> 64 -> 16 -> 32) on 60-layer engine
+     *   - Draft (n_seqs = 8 -> 1 -> 8 -> 4 -> 8 -> 1 -> 4, 10 calls/step where 10 % 3 == 1!)
+     *   - Non-multiple-of-3 verify engine (n_layers = 1, 2 calls/step) with IB cache on 8 -> 1 -> 8 -> 4
+     * All run while ar_inbox/ds_ar_inbox remain mprotect(PROT_READ) (zero hot-path CPU fills!). */
+    {
+        uint32_t seq_m[7] = {64u, 16u, 64u, 32u, 64u, 16u, 32u};
+        uint32_t ar_start = mock.ar_all_seen[0];
+        for (uint32_t si = 0u; si < 7u; si++) {
+            T4StepPlan sp = plan;
+            sp.m_valid = seq_m[si];
+            sp.m_pad = seq_m[si];
+            for (uint32_t r = 0u; r < seq_m[si]; r++) {
+                sp.tok_ids[r] = 300u + r;
+                sp.row_meta[r] = plan.row_meta[0];
+            }
+            CHECK(t4_engine_exec_step(&eng, &rt, &sp, head_toks, NULL) == 0);
+        }
+        uint32_t ar_end = mock.ar_all_seen[0];
+        CHECK(ar_end - ar_start == 7u * 120u);
+        verify_lamport_wire_seq(&mock, eng.ar_inbox, eng.ar_inbox_bytes, ar_start, ar_end, ecfg.hidden);
+        /* Confirm disjoint shape base VAs for 64, 16, 32 */
+        uint64_t va64 = mock.ar_all_inbox[0][ar_start + 0u * 120u][0];
+        uint64_t va16 = mock.ar_all_inbox[0][ar_start + 1u * 120u][0];
+        uint64_t va32 = mock.ar_all_inbox[0][ar_start + 3u * 120u][0];
+        CHECK(va64 == eng.ar_inbox[0] + eng.ar_shape_off[3]);
+        CHECK(va16 == eng.ar_inbox[0] + eng.ar_shape_off[0]);
+        CHECK(va32 == eng.ar_inbox[0] + eng.ar_shape_off[1]);
+        CHECK(va16 < va32 && va32 < va64);
+    }
+#if MM_DSPARK
+    {
+        uint32_t seq_c[7] = {8u, 1u, 8u, 4u, 8u, 1u, 4u};
+        uint32_t ds_start = mock.ar_all_seen[0];
+        uint32_t c8_before = eng.ds_ar_call_idx[7];
+        uint32_t c1_before = eng.ds_ar_call_idx[0];
+        uint32_t c4_before = eng.ds_ar_call_idx[3];
+        for (uint32_t si = 0u; si < 7u; si++) {
+            uint32_t nc = seq_c[si];
+            for (uint32_t i = 0u; i < nc; i++)
+                rt.seqs[slots[i]].draft_projected_end = rt.seqs[slots[i]].seq_len;
+            CHECK(t4_engine_exec_batched_draft(&eng, &rt, slots, nc) == 0);
+        }
+        uint32_t ds_end = mock.ar_all_seen[0];
+        CHECK(ds_end - ds_start == 7u * 10u);
+        CHECK(eng.ds_ar_call_idx[7] == c8_before + 30u);
+        CHECK(eng.ds_ar_call_idx[0] == c1_before + 20u);
+        CHECK(eng.ds_ar_call_idx[3] == c4_before + 20u);
+        /* Verify 4-rank Lamport wire state machine on 8 -> 1 -> 8 -> 4 with 10 % 3 == 1 phase shift! */
+        verify_lamport_wire_seq(&mock, eng.ds_ar_inbox, eng.ds_ar_inbox_bytes,
+                                ds_start, ds_end, ecfg.hidden);
+    }
+#endif
+    /* Non-multiple-of-3 layer count (n_layers = 1 => 2 ARs/step, phase shifts mod 3 every step)
+     * with IB cache enabled across 8 -> 1 -> 8 -> 4 -> 8 -> 1 -> 8! */
+    {
+        T4EngineConfig cfg1 = ecfg;
+        cfg1.n_layers = 1u;
+        cfg1.n_dense_layers = 1u;
+        cfg1.enable_dspark = 0u;
+        cfg1.max_rows = 64u;
+        T4Engine eng1;
+        CHECK(t4_engine_init(&eng1, &cfg1, &ops) == 0);
+        for (uint32_t g = 0u; g < 4u; g++)
+            CHECK(mprotect((void *)(uintptr_t)eng1.ar_inbox[g], (size_t)eng1.ar_inbox_bytes, PROT_READ) == 0);
+        T4Engine *saved_eng = mock.eng_ptr;
+        mock.eng_ptr = &eng1;
+        uint32_t seq1[7] = {64u, 16u, 64u, 32u, 64u, 16u, 64u};
+        uint32_t s1_start = mock.ar_all_seen[0];
+        for (uint32_t si = 0u; si < 7u; si++) {
+            T4StepPlan sp = plan;
+            sp.m_valid = seq1[si];
+            sp.m_pad = seq1[si];
+            for (uint32_t r = 0u; r < seq1[si]; r++) {
+                sp.tok_ids[r] = 400u + r;
+                sp.row_meta[r] = plan.row_meta[0];
+            }
+            CHECK(t4_engine_exec_step(&eng1, &rt, &sp, head_toks, NULL) == 0);
+        }
+        uint32_t s1_end = mock.ar_all_seen[0];
+        CHECK(s1_end - s1_start == 7u * 2u);
+        CHECK(eng1.ar_call_idx[3] == 8u); /* 64 ran 4 times x 2 ARs */
+        CHECK(eng1.ar_call_idx[0] == 4u); /* 16 ran 2 times x 2 ARs */
+        CHECK(eng1.ar_call_idx[1] == 2u); /* 32 ran 1 time  x 2 ARs */
+        CHECK(eng1.stat_ib_misses == 3u && eng1.stat_ib_hits == 4u);
+        verify_lamport_wire_seq(&mock, eng1.ar_inbox, eng1.ar_inbox_bytes,
+                                s1_start, s1_end, cfg1.hidden);
+        for (uint32_t g = 0u; g < 4u; g++)
+            CHECK(mprotect((void *)(uintptr_t)eng1.ar_inbox[g], (size_t)eng1.ar_inbox_bytes,
+                           PROT_READ | PROT_WRITE) == 0);
+        mock.eng_ptr = saved_eng;
+    }
+
+    for (uint32_t g = 0u; g < 4u; g++) {
+        CHECK(mprotect((void *)(uintptr_t)eng.ar_inbox[g], (size_t)eng.ar_inbox_bytes,
+                       PROT_READ | PROT_WRITE) == 0);
+#if MM_DSPARK
+        CHECK(mprotect((void *)(uintptr_t)eng.ds_ar_inbox[g], (size_t)eng.ds_ar_inbox_bytes,
+                       PROT_READ | PROT_WRITE) == 0);
+#endif
     }
 
     for (uint32_t i = 0; i < mock.n_allocs; i++)

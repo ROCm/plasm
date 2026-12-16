@@ -34,6 +34,8 @@ enum {
     T4_SCORE_STRIDE_ELEMS = 8192,
     T4_SCORE_STRIDE_BYTES = T4_SCORE_STRIDE_ELEMS * 4,
     T4_KSLOT_BYTES = MM_KSLOT_BYTES,
+    T4_AR_MAX_SHAPES = T4_TOKEN_BUDGET / 16u,          /* M_pad = 16, 32, ..., 256 */
+    T4_DS_AR_MAX_SHAPES = T4_TOKEN_BUDGET / T4_DRAFT_K, /* M_draft = 7, 14, ..., 252 */
 };
 
 /* Kernel slot indices inside each GPU's T4 kernel table (24 slots x 4096 B). */
@@ -217,10 +219,14 @@ typedef struct {
     T4EngineConfig cfg;
     T4BackendOps ops;
     int initialized;
-    uint32_t ar_call_idx;
-    uint32_t last_ar_m_pad;
-    uint32_t ds_ar_call_idx;
-    uint32_t last_ds_ar_m_pad;
+    uint32_t ar_n_shapes;
+    uint32_t ds_ar_n_shapes;
+    uint32_t ar_call_idx[T4_AR_MAX_SHAPES];
+    uint32_t ds_ar_call_idx[T4_DS_AR_MAX_SHAPES];
+    uint64_t ar_shape_off[T4_AR_MAX_SHAPES];
+    uint64_t ar_inbox_bytes;
+    uint64_t ds_ar_shape_off[T4_DS_AR_MAX_SHAPES];
+    uint64_t ds_ar_inbox_bytes;
     uint32_t ds_cos_filled;
     uint32_t ds_cos_cap;
     T4KernelDescInfo kdesc[T4_MAX_GPUS][T4K_COUNT];
