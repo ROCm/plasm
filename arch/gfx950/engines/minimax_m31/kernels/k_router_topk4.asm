@@ -78,29 +78,36 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    C4_V_ADD_F32         22, R_VSRC(22), 6
+    ; Broadcast canonical lane-0 winner (win_id, win_score) before sum4 and masking.
+    ; Under exact score ties, different lanes can hold different winning IDs after
+    ; strict-GT XOR reductions; broadcasting prevents masking multiple tied slots
+    ; or accumulating mismatched per-lane unbiased scores.
+    C4_HAZ_READLANE
+    C4_V_READFIRSTLANE_B32 20, R_VSRC(5)            ; s20 = win_id
+    C4_V_READFIRSTLANE_B32 21, R_VSRC(6)            ; s21 = win_score
 
-    ; Mask winning slot
-    C4_V_CMP_EQ_U32      R_VSRC(5), 0
+    C4_V_ADD_F32         22, 21, 22                 ; sum4 += win_score
+
+    ; Mask only the canonical winning slot (s20)
+    C4_V_CMP_EQ_U32      20, 0
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     10, R_VSRC(10), 19
-    C4_V_CMP_EQ_U32      R_VSRC(5), 12
+    C4_V_CMP_EQ_U32      20, 12
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     11, R_VSRC(11), 19
 
-    ; Record winner in lane k if local
-    C4_HAZ_READLANE
-    C4_V_READFIRSTLANE_B32 20, R_VSRC(5)
+    ; Record canonical winner in lane k if local
     C4_S_CMP_GE_U32      20, 15
     C4_S_CBRANCH_SCC0    .not_local
     C4_S_CMP_LT_U32      20, 16
     C4_S_CBRANCH_SCC0    .not_local
-    C4_S_SUB_U32         21, 20, 15
-    C4_V_MOV_B32         23, 21
+    C4_S_SUB_U32         22, 20, 15                 ; s22 = local_id = win_id - lo
+    C4_V_MOV_B32         23, 22
+    C4_V_MOV_B32         16, 21                     ; v16 = win_score
     C4_V_CMP_EQ_U32      18, 0
     C4_HAZ_VALU_SGPR
     C4_V_CNDMASK_B32     20, R_VSRC(20), 23
-    C4_V_CNDMASK_B32     21, R_VSRC(21), 6
+    C4_V_CNDMASK_B32     21, R_VSRC(21), 16
 .not_local:
     C4_S_ADD_U32         18, 18, R_IMM(1)
     C4_S_CMP_LT_U32      18, 19
