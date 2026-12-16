@@ -291,6 +291,16 @@ static unsigned check_rank(unsigned g) {
         if (MM_CHUNK_PREFILL && (id == 2 || id == 12))
             check_split(p, id, rows);
         switch (id) {
+#if MM_BF16_ACT
+        case 4: // LM head
+            CHECK(a[6] == 50016 && a[7] == 6144);
+            CHECK(p->grid == (50016 / 16) * 32 && p->block == 32 && !p->lds);
+            break;
+        case 11: // Local argmax
+            CHECK(a[6] == 50016 && a[7] == g * 50016);
+            CHECK(p->grid == rows * 512 && p->block == 512 && p->lds == 4096);
+            break;
+#endif
         case SCORE:
             // Link each consumer to the combined QK + index RoPE output.
             CHECK(score < LAYERS && rope == score + 1 && qk);

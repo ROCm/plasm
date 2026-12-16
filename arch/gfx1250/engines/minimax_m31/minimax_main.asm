@@ -68,6 +68,12 @@ extern check_attention
 %define N_GPUS                  MM_TP_SIZE
 %define KSLOT_SIZE              0x1000          ; 4096 B per kernel slot
 %ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+%define MM_TILED_HEAD
+%if (MM_VOCAB_PER_GPU % 16) || (MM_HIDDEN % 128)
+    %error "Invalid BF16 LM head tile dimensions"
+%endif
+%endif
 %define KID_INDEX_SCORE         17
 %define KID_INDEX_TOPK          18
 %ifdef MM_GROUPED_MOE
@@ -200,7 +206,7 @@ prefill_code:
     PREFILL_BIN KID_GQA_DECODE,      GQA_PREFILL_BIN
     PREFILL_BIN KID_ROUTER_TOPK4,    "k_router_topk4_prefill.bin"
 %ifdef MM_DSPARK
-    PREFILL_BIN KID_ARGMAX,          "k_argmax_f32_prefill.bin"
+    PREFILL_BIN KID_ARGMAX,          "k_argmax_f32.bin"
 %endif
 %ifdef MM_CHUNK_PREFILL
     PREFILL_BIN KID_MLP_GU_MXFP8,    "k_gemm_mxfp8_gate_prefill.bin"
@@ -1563,7 +1569,7 @@ record_step_ib:
     mov r9d,32
     call kfd_mgpu_enqueue_norel
 
-    ; LM head BF16 GEMV [MM_VOCAB_PER_GPU, MM_HIDDEN]
+    ; LM head [MM_VOCAB_PER_GPU, MM_HIDDEN]
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1583,7 +1589,11 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
+%ifdef MM_TILED_HEAD
+    mov ecx,(MM_VOCAB_PER_GPU / 16 * 32)
+%else
     mov ecx,(MM_VOCAB_PER_GPU * 32)
+%endif
     mov r8d,32
     xor r9d,r9d
     call kfd_mgpu_enqueue_norel
@@ -1610,9 +1620,15 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
+%ifdef MM_TILED_HEAD
+    mov ecx,512
+    mov r8d,512
+    mov r9d,4096
+%else
     mov ecx,32
     mov r8d,32
     xor r9d,r9d
+%endif
     call kfd_mgpu_enqueue_sys
 
     ; End IB recording for GPU ebx
@@ -1672,6 +1688,9 @@ record_step_ib:
     je .split_grid
 %endif
 %ifdef MM_BF16_ACT
+    ; One head tile covers all eight rows. Argmax still needs one group per row.
+    cmp r8,KID_GEMV_BF16 * KSLOT_SIZE
+    je .split_grid
     cmp r8,KID_GEMV_F32 * KSLOT_SIZE
     jne .not_split
 %else

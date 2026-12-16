@@ -550,7 +550,7 @@ def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
         pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
 
     build_dir = Path(os.environ.get("MINIMAX_VERIFY8_BUILD", str(HERE / "build")))
-    req = [build_dir / f for f in ("k_aux_capture_bf16_prefill.bin", "k_gemv_bf16_prefill.bin", "k_argmax_f32_prefill.bin")]
+    req = [build_dir / f for f in ("k_aux_capture_bf16_prefill.bin", "k_gemv_bf16_prefill.bin", "k_gemv_bf16.bin", "k_argmax_f32.bin")]
     if not all(p.exists() for p in req):
         pytest.skip("Missing compiled 8-row verify binaries (build with SPX_TP4=1 DSPARK=1)")
 
@@ -558,12 +558,13 @@ def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
     rows = 8
     H = 6144
     M_vocab = 64
-    K_head = 256  # k_gemv_bf16 main loop uses 256-K chunks
+    K_head = 256
 
     with RocjitsuKFD(expected_arch="gfx1250") as kfd:
         k_aux = kfd.load_kernel(build_dir / "k_aux_capture_bf16_prefill.bin")
         k_head = kfd.load_kernel(build_dir / "k_gemv_bf16_prefill.bin")
-        k_arg = kfd.load_kernel(build_dir / "k_argmax_f32_prefill.bin")
+        k_scalar = kfd.load_kernel(build_dir / "k_gemv_bf16.bin")
+        k_arg = kfd.load_kernel(build_dir / "k_argmax_f32.bin")
 
         # 1. 5-tap aux capture: F32 [8, 6144] -> BF16 [8, 5, 6144] (row stride 61440 B)
         b_aux = kfd.alloc(rows * 5 * H * 2)
@@ -591,11 +592,11 @@ def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
         bidx = kfd.alloc(rows * 4)
 
         ka_head = struct.pack("<QQQII", blog.va, bw.va, bx.va, M_vocab, K_head)
-        kfd.dispatch(k_head, ka_head, grid_x=M_vocab * 32 * rows, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_head, ka_head, grid_x=(M_vocab // 16) * 32, block_x=32, lds_bytes=0)
 
         voff = 50016
         ka_arg = struct.pack("<QQQII", bval.va, bidx.va, blog.va, M_vocab, voff)
-        kfd.dispatch(k_arg, ka_arg, grid_x=32 * rows, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_arg, ka_arg, grid_x=512 * rows, block_x=512, lds_bytes=4096)
 
         got_log = blog.read_array(np.float32, rows * M_vocab).reshape(rows, M_vocab)
         ref_log = _bf16_to_f32(x_bf16[:, :K_head]) @ _bf16_to_f32(w_bf16).T
@@ -607,6 +608,24 @@ def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
         ref_val = np.max(got_log, axis=1)
         assert np.array_equal(got_idx, ref_idx), f"8-row argmax idx {got_idx} != {ref_idx}"
         assert np.array_equal(got_val, ref_val), "8-row argmax val mismatch!"
+
+        for r in range(rows):
+            ka = struct.pack("<QQQII", blog.va, bw.va, bx.va + r * H * 2, M_vocab, K_head)
+            kfd.dispatch(k_scalar, ka, grid_x=(M_vocab // 16) * 32, block_x=32, lds_bytes=0)
+            assert np.array_equal(blog.read_array(np.float32, M_vocab), got_log[r])
+
+        # The original wave visited stripes in order, then reduced lanes
+        # with XOR 16,8,4,2,1. Preserve both tie rules across wave boundaries.
+        n = 50016
+        scores = np.zeros((2, n), dtype=np.float32)
+        scores[0, [1, 16, n - 16]] = 10
+        scores[1, -1] = 20
+        buf = kfd.alloc(scores.nbytes)
+        buf.write_array(scores)
+        ka = struct.pack("<QQQII", bval.va, bidx.va, buf.va, n, voff)
+        kfd.dispatch(k_arg, ka, grid_x=2 * 512, block_x=512, lds_bytes=4096)
+        assert np.array_equal(bidx.read_array(np.uint32, 2), [voff + 16, voff + n - 1])
+        assert np.array_equal(bval.read_array(np.float32, 2), [10, 20])
 
 
 def test_dspark_draft_c_dispatch_plan_and_sincos():

@@ -107,8 +107,11 @@ PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce
 endif
 ifeq ($(SPX_BF16),1)
 INDEX_FAST_BINS := $(addprefix $(BUILD)/,k_index_score.bin k_index_score_prefill.bin k_index_topk.bin k_index_topk_prefill.bin)
-PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(filter-out k_index_score k_index_topk,$(PREFILL_KERNELS)))
+PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(filter-out k_index_score k_index_topk k_gemv_bf16 k_argmax_f32,$(PREFILL_KERNELS)))
 KERNEL_BINS += $(PREFILL_BINS) $(BUILD)/k_index_score_prefill.bin $(BUILD)/k_index_topk_prefill.bin
+ifeq ($(DSPARK),1)
+KERNEL_BINS += $(BUILD)/k_gemv_bf16_prefill.bin
+endif
 else
 PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
 ifeq ($(SPX_TP4),1)
@@ -202,6 +205,12 @@ $(PREFILL_BINS): $(BUILD)/%_prefill.bin: kernels/%.asm minimax_parallel.inc kern
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -Wall -Werror -f bin $< -o $@
 
 ifeq ($(SPX_BF16),1)
+$(BUILD)/k_gemv_bf16.bin $(BUILD)/k_gemv_bf16_prefill.bin: kernels/k_head_bf16.asm kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) $(if $(findstring _prefill.bin,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/k_argmax_f32.bin: kernels/k_argmax_parallel.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -f bin $< -o $@
+
 $(BUILD)/k_index_score.bin $(BUILD)/k_index_score_prefill.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SCORE_GQA_ABI $(if $(findstring _prefill,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
 
