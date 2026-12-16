@@ -89,6 +89,10 @@ static const DsparkBackendOps g_dspark_ops = {
 #endif
 extern unsigned g_n_prompt, g_decode_steps;
 extern uint64_t g_durations[5];
+#if defined(MM_SPX_TP4) && defined(MM_BF16_ACT)
+extern uint32_t g_max_concurrency;
+extern int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos);
+#endif
 
 static char rx[RX + 1];
 static unsigned prompt[MAX_SEQ], cached[MAX_SEQ], valid;
@@ -455,6 +459,10 @@ large:
 }
 
 int serve_c1(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
+#if defined(MM_SPX_TP4) && defined(MM_BF16_ACT)
+    if (g_max_concurrency > 1u)
+        return serve_t4(port, max_seq, vocab, eos);
+#endif
     if (max_seq != MAX_SEQ || vocab != VOCAB || eos != EOS)
         return 1;
 #ifdef MM_DSPARK

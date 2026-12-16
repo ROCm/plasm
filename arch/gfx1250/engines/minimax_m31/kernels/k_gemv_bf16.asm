@@ -38,29 +38,29 @@ times (256 - 64) db 0
 %ifdef MM_T4_PAGED
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K
-    R4_S_LOAD_B128       22, 0, 32                  ; s[22:23]=head_gather, s24=n_head
+    R4_S_LOAD_B128       24, 0, 32                  ; s[24:25]=head_gather, s26=n_head (4-aligned!)
     R4_S_WAIT_KMCNT      0
-    R4_S_CMP_EQ_U32      24, R_IMM(0)
+    R4_S_CMP_EQ_U32      26, R_IMM(0)
     R4_S_CBRANCH_SCC0    .t4_has_head
     R4_S_ENDPGM
 .t4_has_head:
-    CHUNK_UDIV_MOD       2, 24, 26, 3, 27, 2, 3     ; s26 = m, s3 = h_idx
-    R4_S_MOV_B32         2, 26
+    CHUNK_UDIV_MOD       2, 26, 28, 3, 27, 2, 3     ; s28 = m, s3 = h_idx
+    R4_S_MOV_B32         2, 28
     R4_S_CMP_LT_U32      2, 10
     R4_S_CBRANCH_SCC1    .t4_row_ok
     R4_S_ENDPGM
 .t4_row_ok:
     ; Load src_row = head_gather[h_idx].batch_row
-    R4_S_LSHL_B32        26, 3, R_IMM(4)
-    R4_S_ADD_CO_U32      26, 22, 26
-    R4_S_ADD_CO_CI_U32   27, 23, R_IMM(0)
-    R4_S_LOAD_B32        28, 26, 0
+    R4_S_LSHL_B32        28, 3, R_IMM(4)
+    R4_S_ADD_CO_U32      28, 24, 28
+    R4_S_ADD_CO_CI_U32   29, 25, R_IMM(0)
+    R4_S_LOAD_B32        30, 28, 0
     R4_S_WAIT_KMCNT      0
     ; Advance x += src_row * MM_ROW_BYTES, y_out += h_idx * (M * 4)
-    R4_S_MOV_B32_LIT     29, MM_ROW_BYTES
-    CHUNK_ADD_MUL_U64    8, 28, 29, 26, 27
-    R4_S_LSHL_B32        29, 10, R_IMM(2)
-    CHUNK_ADD_MUL_U64    4, 3, 29, 26, 27
+    R4_S_MOV_B32_LIT     27, MM_ROW_BYTES
+    CHUNK_ADD_MUL_U64    8, 30, 27, 28, 29
+    R4_S_LSHL_B32        27, 10, R_IMM(2)
+    CHUNK_ADD_MUL_U64    4, 3, 27, 28, 29
 %else
     MM_ROW_ID
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K

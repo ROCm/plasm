@@ -732,8 +732,7 @@ int t4_complete_step(T4Runtime *rt, const T4StepPlan *plan, const uint32_t *head
                     uint32_t tok0 = (plan->active_head_cnt[i] > 0 && head_argmax)
                                         ? head_argmax[hoff]
                                         : 0u;
-                    if (seq->gen_toks < T4_MAX_EMIT_BUF)
-                        seq->emitted_toks[seq->gen_toks] = tok0;
+                    seq->emitted_toks[seq->gen_toks & (T4_MAX_EMIT_BUF - 1u)] = tok0;
                     seq->gen_toks = 1;
                     seq->pending_anchor = tok0;
                     seq->has_anchor = 1;
@@ -774,8 +773,7 @@ int t4_complete_step(T4Runtime *rt, const T4StepPlan *plan, const uint32_t *head
         uint32_t emit_cnt = 0;
         uint32_t hit_eos = 0;
         for (uint32_t k = 0; k < cand_cnt; k++) {
-            if (seq->gen_toks + emit_cnt < T4_MAX_EMIT_BUF)
-                seq->emitted_toks[seq->gen_toks + emit_cnt] = cand[k];
+            seq->emitted_toks[(seq->gen_toks + emit_cnt) & (T4_MAX_EMIT_BUF - 1u)] = cand[k];
             emit_cnt++;
             if (!seq->ignore_eos && cand[k] == rt->cfg.eos_token) {
                 hit_eos = 1;

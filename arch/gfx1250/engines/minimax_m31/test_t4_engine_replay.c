@@ -1,0 +1,329 @@
+/*
+ * test_t4_engine_replay.c - CPU 60-layer 4-rank replay validator for t4_engine.c
+ *
+ * Verifies every dispatch packet, kernarg alignment, grid/block/LDS, CoW copy,
+ * Lamport 3-slot rotation, compacted LM-head, cross-rank argmax tie-breaking,
+ * and batched C4 speculative draft + global monotonic Markov Lamport slot phase.
+ */
+#define _POSIX_C_SOURCE 200809L
+#include "t4_batch.h"
+#include "t4_engine.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+typedef struct {
+    uint32_t gpu;
+    uint32_t kid;
+    uint64_t kernarg_va;
+    uint32_t grid_x;
+    uint32_t block_x;
+    uint32_t lds_bytes;
+    int is_sys;
+} RecDisp;
+
+typedef struct {
+    RecDisp *log;
+    uint32_t count;
+    uint32_t cap;
+    uint32_t per_gpu[4];
+    uint32_t cow_seen[4];
+    uint32_t ar_seen[4];
+    uint32_t ar_cur_slots[4][256];
+    uint32_t ar_clr_slots[4][256];
+    uint32_t ar_m_pad[4][256];
+    uint32_t mk_seen[4];
+    uint32_t mk_cur_slots[4][32];
+    uint32_t mk_clr_slots[4][32];
+    uint32_t aux_seen[4];
+    uint32_t lm_head_seen[4];
+    uint32_t lm_head_n_head[4];
+    T4LayerPtrs layers[4][60];
+    T4DraftLayerPtrs dlayers[4][5];
+    void *allocs[4096];
+    uint32_t n_allocs;
+    T4Engine *eng_ptr;
+    uint32_t sim_step;
+} MockCtx;
+
+static uint64_t mock_alloc(MockCtx *m, uint64_t sz) {
+    if (sz > (128ull << 20))
+        sz = 4096u; /* only multi-hundred-MiB uninitialized ring pools are stubbed */
+    void *p = NULL;
+    CHECK(posix_memalign(&p, 4096, (size_t)(sz ? sz : 4096)) == 0);
+    memset(p, 0, (size_t)(sz ? sz : 4096));
+    CHECK(m->n_allocs < 4096);
+    m->allocs[m->n_allocs++] = p;
+    return (uint64_t)(uintptr_t)p;
+}
+
+static uint64_t cb_alloc_vram(void *ctx, uint32_t g, uint64_t sz, uint32_t fl) {
+    (void)g; (void)fl;
+    return mock_alloc((MockCtx *)ctx, sz);
+}
+static uint64_t cb_alloc_p2p(void *ctx, uint32_t g, uint64_t sz) {
+    (void)g;
+    return mock_alloc((MockCtx *)ctx, sz);
+}
+static uint64_t cb_alloc_sh(void *ctx, uint64_t sz) {
+    return mock_alloc((MockCtx *)ctx, sz);
+}
+
+static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t ka_va,
+                            uint32_t gx, uint32_t bx, uint32_t lds, int is_sys) {
+    CHECK(g < 4u);
+    CHECK((ka_va & 63ull) == 0);
+    CHECK(bx > 0 && gx > 0 && (gx % bx) == 0);
+    uint32_t kid = (uint32_t)((desc_va - (0x10000000ull + (uint64_t)g * 0x1000000ull)) / T4_KSLOT_BYTES);
+    CHECK(kid < T4K_COUNT);
+    CHECK(m->count < m->cap);
+    m->log[m->count++] = (RecDisp){g, kid, ka_va, gx, bx, lds, is_sys};
+    m->per_gpu[g]++;
+
+    const uint32_t *u = (const uint32_t *)(uintptr_t)ka_va;
+    if (kid == T4K_KV_COW_COPY) {
+        m->cow_seen[g]++;
+    } else if (kid == T4K_LAMPORT_AR) {
+        uint32_t idx = m->ar_seen[g]++;
+        CHECK(idx < 256u);
+        uint32_t M_pad = u[0xA4 / 4];
+        uint32_t N = u[0x58 / 4];
+        uint32_t slot_stride = 4u * N * M_pad * 4u;
+        CHECK(slot_stride > 0);
+        m->ar_cur_slots[g][idx] = u[0x60 / 4] / slot_stride;
+        m->ar_clr_slots[g][idx] = u[0x64 / 4] / slot_stride;
+        m->ar_m_pad[g][idx] = M_pad;
+    } else if (kid == T4K_AUX_CAPTURE) {
+        m->aux_seen[g]++;
+    } else if (kid == T4K_LM_HEAD) {
+        m->lm_head_seen[g]++;
+        m->lm_head_n_head[g] = u[0x28 / 4];
+    } else if (kid == T4K_DS_MARKOV) {
+        uint32_t idx = m->mk_seen[g]++;
+        CHECK(idx < 32u);
+        m->mk_cur_slots[g][idx] = u[0x90 / 4];
+        m->mk_clr_slots[g][idx] = u[0x94 / 4];
+    }
+}
+
+static void cb_enq(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 0);
+}
+static void cb_enq_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 0);
+}
+static void cb_enq_sys(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
+    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 1);
+}
+
+static int64_t cb_sync(void *ctx) {
+    MockCtx *m = (MockCtx *)ctx;
+    T4Engine *e = m->eng_ptr;
+    /* Populate deterministic cross-rank argmax outputs including an exact tie! */
+    for (uint32_t g = 0; g < 4u; g++) {
+        float *vals = (float *)(uintptr_t)e->sh_argmax_val[g];
+        uint32_t *idxs = (uint32_t *)(uintptr_t)e->sh_argmax_idx[g];
+        for (uint32_t h = 0; h < 64u; h++) {
+            if (h == 0) {
+                /* Exact tie between rank 1 and rank 3 -> rank 1 (lower global ID) MUST win! */
+                vals[h] = (g == 1 || g == 3) ? 9.5f : 1.0f;
+                idxs[h] = g * e->cfg.vocab_local + 77u;
+            } else {
+                uint32_t win_g = (h + m->sim_step) & 3u;
+                vals[h] = (g == win_g) ? (10.0f + (float)h) : 0.5f;
+                idxs[h] = g * e->cfg.vocab_local + h + 10u;
+            }
+        }
+    }
+    if (e->sh_ds_out_toks) {
+        uint32_t *dt = (uint32_t *)(uintptr_t)e->sh_ds_out_toks;
+        for (uint32_t i = 0; i < 4u * 7u; i++)
+            dt[i] = 4000u + i;
+    }
+    return 0;
+}
+
+static const T4LayerPtrs *cb_layer(void *ctx, uint32_t g, uint32_t l) {
+    return &((MockCtx *)ctx)->layers[g][l];
+}
+static const T4DraftLayerPtrs *cb_dlayer(void *ctx, uint32_t g, uint32_t dl) {
+    return &((MockCtx *)ctx)->dlayers[g][dl];
+}
+
+int main(void) {
+    MockCtx mock;
+    memset(&mock, 0, sizeof(mock));
+    mock.cap = 16384u;
+    mock.log = (RecDisp *)calloc(mock.cap, sizeof(RecDisp));
+    CHECK(mock.log != NULL);
+
+    for (uint32_t g = 0; g < 4u; g++) {
+        for (uint32_t l = 0; l < 60u; l++) {
+            T4LayerPtrs *lp = &mock.layers[g][l];
+            uint64_t base = 0x20000000ull + (uint64_t)g * 0x1000000ull + (uint64_t)l * 0x10000ull;
+            lp->input_layernorm = base + 0x100;
+            lp->post_attn_layernorm = base + 0x200;
+            lp->q_norm = base + 0x300;
+            lp->k_norm = base + 0x400;
+            lp->q_proj_w = base + 0x500; lp->q_proj_s = base + 0x600;
+            lp->k_proj_w = base + 0x700; lp->k_proj_s = base + 0x800;
+            lp->v_proj_w = base + 0x900; lp->v_proj_s = base + 0xA00;
+            lp->o_proj_w = base + 0xB00; lp->o_proj_s = base + 0xC00;
+            lp->mlp_gate_w = base + 0xD00; lp->mlp_gate_s = base + 0xE00;
+            lp->mlp_up_w = base + 0xF00; lp->mlp_up_s = base + 0x1000;
+            lp->mlp_down_w = base + 0x1100; lp->mlp_down_s = base + 0x1200;
+            lp->router_w = base + 0x1300; lp->router_bias = base + 0x1400;
+            lp->exp_w1_w = base + 0x1500; lp->exp_w1_s = base + 0x1600;
+            lp->exp_w3_w = base + 0x1700; lp->exp_w3_s = base + 0x1800;
+            lp->exp_w2_w = base + 0x1900; lp->exp_w2_s = base + 0x1A00;
+            lp->kv_cache_k = base + 0x2000;
+            lp->kv_cache_v = base + 0x3000;
+            lp->index_cache = base + 0x4000;
+            lp->iq_w = base + 0x5000; lp->iq_s = base + 0x5100;
+            lp->ik_w = base + 0x5200; lp->ik_s = base + 0x5300;
+            lp->iq_norm = base + 0x5400; lp->ik_norm = base + 0x5500;
+            lp->is_moe = (l >= 3u) ? 1u : 0u;
+        }
+        for (uint32_t dl = 0; dl < 5u; dl++) {
+            T4DraftLayerPtrs *dp = &mock.dlayers[g][dl];
+            uint64_t base = 0x50000000ull + (uint64_t)g * 0x1000000ull + (uint64_t)dl * 0x10000ull;
+            dp->input_layernorm = base + 0x100;
+            dp->post_attn_layernorm = base + 0x200;
+            dp->q_norm = base + 0x300; dp->k_norm = base + 0x400;
+            dp->q_proj_w = base + 0x500; dp->q_proj_s = base + 0x600;
+            dp->k_proj_w = base + 0x700; dp->k_proj_s = base + 0x800;
+            dp->v_proj_w = base + 0x900; dp->v_proj_s = base + 0xA00;
+            dp->o_proj_w = base + 0xB00; dp->o_proj_s = base + 0xC00;
+            dp->mlp_gate_w = base + 0xD00; dp->mlp_gate_s = base + 0xE00;
+            dp->mlp_up_w = base + 0xF00; dp->mlp_up_s = base + 0x1000;
+            dp->mlp_down_w = base + 0x1100; dp->mlp_down_s = base + 0x1200;
+        }
+    }
+
+    /* Init T4Runtime (pool=256 pages, max_reqs=8, max_pages_req=64) */
+    T4Config rcfg = {256u, 8u, 64u, 256u, 128u, 16u, 200020u};
+    size_t arena_sz = t4_runtime_arena_bytes(&rcfg);
+    void *arena = calloc(1, arena_sz);
+    CHECK(arena != NULL);
+    T4Runtime rt;
+    CHECK(t4_runtime_init(&rt, &rcfg, arena, arena_sz) == 0);
+
+    T4EngineConfig ecfg;
+    memset(&ecfg, 0, sizeof(ecfg));
+    ecfg.n_gpus = 4u;
+    ecfg.n_layers = 60u;
+    ecfg.n_dense_layers = 3u;
+    ecfg.hidden = 6144u;
+    ecfg.q_per_gpu = 16u;
+    ecfg.kv_per_gpu = 1u;
+    ecfg.dense_inter_gpu = 3072u;
+    ecfg.shared_inter_gpu = 768u;
+    ecfg.experts_per_gpu = 32u;
+    ecfg.vocab_local = 50016u;
+    ecfg.max_rows = 256u;
+    ecfg.max_reqs = 8u;
+    ecfg.max_pages_req = 64u;
+    ecfg.kv_pool_pages = 256u;
+    ecfg.aux_ring_slots = 64u;
+    ecfg.enable_dspark = 1u;
+    ecfg.n_draft_leases = rt.n_leases;
+    ecfg.draft_ring_slots = 4096u;
+    ecfg.draft_cos_max_pos = 4096u;
+    ecfg.tap_layers[0] = 3u; ecfg.tap_layers[1] = 17u; ecfg.tap_layers[2] = 31u;
+    ecfg.tap_layers[3] = 45u; ecfg.tap_layers[4] = 59u;
+    ecfg.kv_layer_stride_b = 256ull * 32768ull;
+    for (uint32_t g = 0; g < 4u; g++) {
+        for (uint32_t k = 0; k < T4K_COUNT; k++)
+            ecfg.kcode_va[g][k] = 0x10000000ull + (uint64_t)g * 0x1000000ull + (uint64_t)k * T4_KSLOT_BYTES;
+        ecfg.embed_vram[g] = 0x30000000ull + g * 0x1000u;
+        ecfg.final_norm_vram[g] = 0x31000000ull + g * 0x1000u;
+        ecfg.lm_head_vram[g] = 0x32000000ull + g * 0x1000u;
+        ecfg.kv_k_pool[g] = 0x40000000ull + g * 0x100000ull;
+        ecfg.kv_v_pool[g] = 0x41000000ull + g * 0x100000ull;
+        ecfg.kv_ik_pool[g] = 0x42000000ull + g * 0x100000ull;
+        ecfg.ds_fc[g] = 0x60000000ull + g * 0x1000u;
+        ecfg.ds_hidden_norm[g] = 0x61000000ull + g * 0x1000u;
+        ecfg.ds_final_norm[g] = 0x62000000ull + g * 0x1000u;
+        ecfg.ds_conf_w[g] = 0x63000000ull + g * 0x1000u;
+        ecfg.ds_conf_b_f32[g] = 0x64000000ull + g * 0x1000u;
+        ecfg.ds_markov_w1[g] = 0x65000000ull + g * 0x1000u;
+        ecfg.ds_markov_w2[g] = 0x66000000ull + g * 0x1000u;
+    }
+
+    T4BackendOps ops = {
+        &mock, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh,
+        cb_enq, cb_enq_nr, cb_enq_sys, cb_sync, cb_layer, cb_dlayer
+    };
+    T4Engine eng;
+    CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
+    mock.eng_ptr = &eng;
+
+    /* Admit C=4 mixed workload: 3 verify-8 decodes (pos 31, 127, 2300) + 1 prefill (18 toks) => M_valid=42, M_pad=48!
+     * Also simulate a shared partial page on seq 0 so CoW copy triggers! */
+    uint32_t tok_a[2300];
+    for (uint32_t i = 0; i < 2300u; i++) tok_a[i] = 100u + i;
+    int s0 = t4_admit_preloaded_decode(&rt, tok_a, 31u, 32u, 8u, 7001u);
+    int s1 = t4_admit_preloaded_decode(&rt, tok_a, 127u, 32u, 8u, 7002u);
+    int s2 = t4_admit_preloaded_decode(&rt, tok_a, 2300u, 32u, 8u, 7003u);
+    int s3 = t4_admit_request(&rt, tok_a, 18u, 32u, 8u, 0u);
+    CHECK(s0 >= 0 && s1 >= 0 && s2 >= 0 && s3 >= 0);
+    /* Force ref_cnt=2 on seq 0's partial page 0 so CoW copy emits 1 T4CowCopyOp! */
+    uint32_t p0 = t4_get_phys_page(&rt, (uint32_t)s0, 0u);
+    kv_pool_retain(&rt.full_pool, p0);
+
+    T4StepPlan plan;
+    CHECK(t4_build_step(&rt, &plan) == 0);
+    CHECK(plan.m_valid == 42u);
+    CHECK(plan.m_pad == 48u);       /* non-power-of-2! */
+    CHECK(plan.n_cow_ops == 1u);
+    CHECK(plan.n_head == 25u);      /* 8 + 8 + 8 + 1 final prefill token! */
+
+    uint32_t head_toks[256];
+    CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+
+    /* Verify exact tie-break at head 0 (rank 1 vs rank 3 -> rank 1 wins!) */
+    CHECK(head_toks[0] == 1u * 50016u + 77u);
+
+    /* Verify ALL 4 ranks received IDENTICAL dispatch counts, 1 CoW, 5 aux taps, 120 ARs, 1 LM-head! */
+    for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.per_gpu[g] == mock.per_gpu[0]);
+        CHECK(mock.cow_seen[g] == 1u);
+        CHECK(mock.aux_seen[g] == 5u);
+        CHECK(mock.lm_head_seen[g] == 1u);
+        CHECK(mock.lm_head_n_head[g] == 25u);
+        CHECK(mock.ar_seen[g] == 120u); /* 2 ARs x 60 layers */
+        for (uint32_t c = 0; c < 120u; c++) {
+            CHECK(mock.ar_m_pad[g][c] == 48u);
+            CHECK(mock.ar_cur_slots[g][c] == (c % 3u));
+            CHECK(mock.ar_clr_slots[g][c] == ((c + 2u) % 3u));
+        }
+    }
+
+    /* Verify batched C=3 DSpark draft with global monotonic Markov Lamport slot rotation! */
+    uint32_t dslots[3] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2};
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
+    /* Run a second draft round to prove monotonic phase continues (0,1,2 -> 0,1,2, NEVER resets!) */
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
+    for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.mk_seen[g] == 6u);
+        for (uint32_t i = 0; i < 6u; i++) {
+            CHECK(mock.mk_cur_slots[g][i] == (i % 3u));
+            CHECK(mock.mk_clr_slots[g][i] == ((i + 2u) % 3u));
+        }
+    }
+    CHECK(rt.markov_call_idx == 6u);
+
+    for (uint32_t i = 0; i < mock.n_allocs; i++)
+        free(mock.allocs[i]);
+    free(mock.log);
+    free(arena);
+    printf("PASS: test_t4_engine_replay (60-layer 4-rank TP4, M_pad=48, CoW, 120 ARs, C3 batched draft + monotonic Markov)\n");
+    return 0;
+}

@@ -1,0 +1,297 @@
+/*
+ * t4_engine.h - Freestanding Multi-Sequence Paged Forward & Batched Draft Dispatcher
+ *
+ * Orchestrates variable-M paged forward passes (mixed prefill + decode/verify,
+ * partial-page CoW KV/IK copy, per-sequence indexer scoring, paged GQA, grouped
+ * MoE with padded-row neutralization, fused Lamport AllReduce + residual + norm,
+ * compacted LM-head gather + argmax) and batched multi-sequence speculative draft
+ * passes across 1..4 ranks.
+ *
+ * Zero libc dependencies: links cleanly into minimax_m31_kfd, CPU replay tests,
+ * and shared libraries for Mirage ROCjitsu simulator parity testing.
+ */
+#ifndef MINIMAX_T4_ENGINE_H
+#define MINIMAX_T4_ENGINE_H
+
+#include "t4_batch.h"
+#include "dspark_host.h"
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+enum {
+    T4_MAX_GPUS = 4,
+    T4_MAX_LAYERS = 60,
+    T4_DRAFT_LAYERS = 5,
+    T4_HIDDEN = 6144,
+    T4_HEAD_DIM = 128,
+    T4_ROW_BYTES = T4_HIDDEN * 2,
+    T4_RES_BYTES = T4_HIDDEN * 4,
+    T4_SCORE_STRIDE_ELEMS = 8192,
+    T4_SCORE_STRIDE_BYTES = T4_SCORE_STRIDE_ELEMS * 4,
+    T4_KSLOT_BYTES = 4096,
+};
+
+/* Kernel slot indices inside each GPU's T4 kernel table (24 slots x 4096 B). */
+enum T4KernelSlot {
+    T4K_EMBED = 0,
+    T4K_RMSNORM = 1,
+    T4K_GEMM_LIN = 2,
+    T4K_GEMM_GATE = 3,
+    T4K_GEMM_LIN_PK = 4,
+    T4K_GEMM_GATE_PK = 5,
+    T4K_ROUTER_GEMV = 6,
+    T4K_ROUTER_TOPK = 7,
+    T4K_MOE_GROUP = 8,
+    T4K_MOE_W4A16_GU = 9,
+    T4K_MOE_W4A16_DN = 10,
+    T4K_LAMPORT_AR = 11,
+    T4K_LM_HEAD = 12,
+    T4K_ARGMAX = 13,
+    T4K_QK_ROPE_KV = 14,
+    T4K_INDEX_SCORE = 15,
+    T4K_INDEX_TOPK = 16,
+    T4K_GQA_HEADS = 17,
+    T4K_GQA_MERGE = 18,
+    T4K_AUX_CAPTURE = 19,
+    T4K_KV_COW_COPY = 20,
+    T4K_DS_FC = 21,
+    T4K_DS_ROPE_RING = 22,
+    T4K_DS_ATTN = 23,
+    T4K_DS_ATTN_MERGE = 24,
+    T4K_DS_MARKOV = 25,
+    T4K_COUNT = 26,
+};
+
+/* Matches MiniMaxLayer in minimax_consts.inc for SPX TP4 */
+typedef struct {
+    uint64_t input_layernorm;
+    uint64_t post_attn_layernorm;
+    uint64_t q_norm;
+    uint64_t k_norm;
+    uint64_t q_proj_w;
+    uint64_t q_proj_s;
+    uint64_t k_proj_w;
+    uint64_t k_proj_s;
+    uint64_t v_proj_w;
+    uint64_t v_proj_s;
+    uint64_t o_proj_w;
+    uint64_t o_proj_s;
+    uint64_t mlp_gate_w;
+    uint64_t mlp_gate_s;
+    uint64_t mlp_up_w;
+    uint64_t mlp_up_s;
+    uint64_t mlp_down_w;
+    uint64_t mlp_down_s;
+    uint64_t router_w;
+    uint64_t router_bias;
+    uint64_t exp_w1_w;
+    uint64_t exp_w1_s;
+    uint64_t exp_w3_w;
+    uint64_t exp_w3_s;
+    uint64_t exp_w2_w;
+    uint64_t exp_w2_s;
+    uint64_t kv_cache_k;
+    uint64_t kv_cache_v;
+    uint32_t is_moe;
+    uint32_t _pad[7];
+    uint64_t iq_w;
+    uint64_t iq_s;
+    uint64_t ik_w;
+    uint64_t ik_s;
+    uint64_t iq_norm;
+    uint64_t ik_norm;
+    uint64_t index_cache;
+} T4LayerPtrs;
+
+typedef struct {
+    uint64_t input_layernorm;
+    uint64_t post_attn_layernorm;
+    uint64_t q_norm;
+    uint64_t k_norm;
+    uint64_t q_proj_w;
+    uint64_t q_proj_s;
+    uint64_t k_proj_w;
+    uint64_t k_proj_s;
+    uint64_t v_proj_w;
+    uint64_t v_proj_s;
+    uint64_t o_proj_w;
+    uint64_t o_proj_s;
+    uint64_t mlp_gate_w;
+    uint64_t mlp_gate_s;
+    uint64_t mlp_up_w;
+    uint64_t mlp_up_s;
+    uint64_t mlp_down_w;
+    uint64_t mlp_down_s;
+} T4DraftLayerPtrs;
+
+/* 32-byte per-sequence descriptor for batched draft attention (k_dspark_attn_4096_t4). */
+typedef struct __attribute__((packed)) {
+    uint64_t k_ring_ptr;
+    uint64_t v_ring_ptr;
+    uint32_t valid_ctx_start;
+    uint32_t ctx_len;
+    uint32_t query_start_pos;
+    uint32_t seq_active;
+} T4DsparkSeqDesc;
+_Static_assert(sizeof(T4DsparkSeqDesc) == 32, "T4DsparkSeqDesc ABI mismatch");
+
+/* Backend callbacks for KFD hardware, CPU replay, or Mirage ROCjitsu. */
+typedef struct {
+    void *ctx;
+    uint64_t (*alloc_vram)(void *ctx, uint32_t gpu, uint64_t size, uint32_t flags);
+    uint64_t (*alloc_vram_p2p)(void *ctx, uint32_t gpu, uint64_t size);
+    uint64_t (*alloc_shared)(void *ctx, uint64_t size);
+    void (*enqueue)(void *ctx, uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                    uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+    void (*enqueue_norel)(void *ctx, uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                          uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+    void (*enqueue_sys)(void *ctx, uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+                        uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+    int64_t (*sync_all)(void *ctx);
+    const T4LayerPtrs *(*get_layer)(void *ctx, uint32_t gpu, uint32_t layer_idx);
+    const T4DraftLayerPtrs *(*get_draft_layer)(void *ctx, uint32_t gpu, uint32_t draft_layer_idx);
+} T4BackendOps;
+
+typedef struct {
+    uint32_t n_gpus;            /* 1 (simulator) or 4 (SPX TP4) */
+    uint32_t n_layers;          /* 60 (production) or smaller (unit/simulator test) */
+    uint32_t n_dense_layers;    /* 3 (production) */
+    uint32_t hidden;            /* 6144 */
+    uint32_t q_per_gpu;         /* 16 */
+    uint32_t kv_per_gpu;        /* 1 */
+    uint32_t dense_inter_gpu;   /* 3072 */
+    uint32_t shared_inter_gpu;  /* 768 */
+    uint32_t experts_per_gpu;   /* 32 */
+    uint32_t vocab_local;       /* 50016 (TP4) or smaller in simulator test */
+    uint32_t max_rows;          /* 256 */
+    uint32_t max_reqs;          /* <= 128 */
+    uint32_t max_pages_req;     /* bt_stride */
+    uint32_t kv_pool_pages;     /* physical 128-token pages per layer */
+    uint32_t aux_ring_slots;    /* 4096 (production) or power-of-2 in test */
+    uint32_t enable_dspark;     /* 1 = capture aux taps + batched draft */
+    uint32_t n_draft_leases;    /* number of 10 MiB draft KV rings per GPU */
+    uint32_t draft_ring_slots;  /* 4096 */
+    uint32_t draft_cos_max_pos; /* max RoPE positions in draft cos/sin table */
+    uint32_t tap_layers[5];     /* default {3, 17, 31, 45, 59} */
+    uint64_t kcode_va[T4_MAX_GPUS][T4K_COUNT];
+    uint64_t embed_vram[T4_MAX_GPUS];
+    uint64_t final_norm_vram[T4_MAX_GPUS];
+    uint64_t lm_head_vram[T4_MAX_GPUS];
+    uint64_t kv_k_pool[T4_MAX_GPUS];
+    uint64_t kv_v_pool[T4_MAX_GPUS];
+    uint64_t kv_ik_pool[T4_MAX_GPUS];
+    uint64_t kv_layer_stride_b; /* bytes between contiguous layers for CoW copy */
+    /* Optional draft model weights (used when enable_dspark == 1) */
+    uint64_t ds_fc[T4_MAX_GPUS];
+    uint64_t ds_hidden_norm[T4_MAX_GPUS];
+    uint64_t ds_final_norm[T4_MAX_GPUS];
+    uint64_t ds_conf_w[T4_MAX_GPUS];
+    uint64_t ds_conf_b_f32[T4_MAX_GPUS];
+    uint64_t ds_markov_w1[T4_MAX_GPUS];
+    uint64_t ds_markov_w2[T4_MAX_GPUS];
+} T4EngineConfig;
+
+typedef struct {
+    T4EngineConfig cfg;
+    T4BackendOps ops;
+    int initialized;
+    uint32_t ar_call_idx;
+    uint32_t last_ar_m_pad;
+    uint32_t ds_ar_call_idx;
+
+    /* Per-GPU scratch & dynamic metadata buffers */
+    uint64_t hidden[T4_MAX_GPUS];
+    uint64_t normed[T4_MAX_GPUS];
+    uint64_t q_buf[T4_MAX_GPUS];
+    uint64_t k_buf[T4_MAX_GPUS];
+    uint64_t v_buf[T4_MAX_GPUS];
+    uint64_t iq_buf[T4_MAX_GPUS];
+    uint64_t ik_buf[T4_MAX_GPUS];
+    uint64_t attn_out[T4_MAX_GPUS];
+    uint64_t p_attn[T4_MAX_GPUS];
+    uint64_t p_ffn[T4_MAX_GPUS];
+    uint64_t act_buf[T4_MAX_GPUS];
+    uint64_t scores[T4_MAX_GPUS];
+    uint64_t topk_blocks[T4_MAX_GPUS];
+    uint64_t partials[T4_MAX_GPUS];
+    uint64_t router_logits[T4_MAX_GPUS];
+    uint64_t route_ids[T4_MAX_GPUS];
+    uint64_t route_w[T4_MAX_GPUS];
+    uint64_t moe_plan[T4_MAX_GPUS];
+    uint64_t moe_gu[T4_MAX_GPUS];
+    uint64_t moe_dn[T4_MAX_GPUS];
+    uint64_t lm_logits[T4_MAX_GPUS];
+    uint64_t ar_inbox[T4_MAX_GPUS];
+    uint64_t ar_sink[T4_MAX_GPUS]; /* single-GPU simulator peer sink */
+    uint64_t karg_base[T4_MAX_GPUS];
+    uint64_t karg_cur[T4_MAX_GPUS];
+    uint64_t karg_limit[T4_MAX_GPUS];
+    uint64_t aux_rings[T4_MAX_GPUS];
+    uint32_t aux_ring_stride_b;
+
+    /* Host-visible coherent step buffers */
+    uint64_t sh_tok_ids;      /* u32[max_rows] */
+    uint64_t sh_row_meta;     /* T4RowMeta[max_rows] */
+    uint64_t sh_score_tiles;  /* T4ScoreTileDesc[T4_MAX_SCORE_TILES] */
+    uint64_t sh_head_gather;  /* T4HeadGatherEntry[max_rows] */
+    uint64_t sh_cow_ops;      /* T4CowCopyOp[T4_MAX_COW_OPS] */
+    uint64_t sh_block_table;  /* u32[max_reqs * max_pages_req] */
+    uint64_t sh_err_flags;    /* u32[T4_MAX_GPUS * 4] */
+    uint64_t sh_timeout_rec;  /* u32[T4_MAX_GPUS * 4] */
+    uint64_t sh_argmax_val[T4_MAX_GPUS]; /* f32[max_rows] */
+    uint64_t sh_argmax_idx[T4_MAX_GPUS]; /* u32[max_rows] */
+
+    /* Batched draft buffers (allocated when enable_dspark == 1) */
+    uint64_t ds_ring_k[T4_MAX_GPUS]; /* [n_draft_leases, 5, draft_ring_slots, kv, 128] BF16 */
+    uint64_t ds_ring_v[T4_MAX_GPUS];
+    uint64_t ds_ring_layer_stride_b;
+    uint64_t ds_ring_lease_stride_b;
+    uint64_t ds_ctx_fc[T4_MAX_GPUS];
+    uint64_t ds_ctx_norm[T4_MAX_GPUS];
+    uint64_t ds_ctx_k[T4_MAX_GPUS];
+    uint64_t ds_ctx_v[T4_MAX_GPUS];
+    uint64_t ds_attn_parts[T4_MAX_GPUS];
+    uint64_t ds_cos_tab[T4_MAX_GPUS];
+    uint64_t ds_sin_tab[T4_MAX_GPUS];
+    uint64_t ds_mk_inbox[T4_MAX_GPUS];
+    uint64_t ds_mk_wgsync[T4_MAX_GPUS];
+    uint64_t sh_ds_seq_descs[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* T4DsparkSeqDesc[max_reqs] */
+    uint64_t sh_ds_ring_ktab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
+    uint64_t sh_ds_ring_vtab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
+    uint64_t sh_ds_pos;       /* u32[max_rows] */
+    uint64_t sh_ds_slots;     /* u32[max_rows] */
+    uint64_t sh_ds_out_toks;  /* u32[max_reqs * 7] */
+    uint64_t sh_ds_out_conf;  /* f32[max_reqs * 7] */
+    uint64_t sh_ds_mk_to;     /* u32[4] */
+
+    /* Cached RoPE inverse frequencies (32 FP32s) */
+    float inv_freq[32];
+} T4Engine;
+
+/* Initialize engine buffers and RoPE tables. Returns 0 on success. */
+int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps *ops);
+
+/* Execute one multi-sequence forward step for plan (plus CoW copies, if any).
+ * Copies compacted selected token IDs into out_head_toks[0..plan->n_head-1].
+ * If out_head_logits != NULL, also copies rank-0 compacted logits
+ * [plan->n_head * cfg.vocab_local] (useful for bit-exact simulator checks).
+ * Returns 0 on success, negative on sync/index/peer timeout error. */
+int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *plan,
+                        uint32_t *out_head_toks, float *out_head_logits);
+
+/* Execute one batched C-sequence draft pass for all active decoding slots listed
+ * in slots[0..n_seqs-1], updating seq->draft_toks[0..6] and seq->draft_projected_end.
+ * Uses global monotonic Markov Lamport slot rotation via t4_next_markov_slot().
+ * Returns 0 on success. */
+int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
+                                 const uint32_t *slots, uint32_t n_seqs);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MINIMAX_T4_ENGINE_H */

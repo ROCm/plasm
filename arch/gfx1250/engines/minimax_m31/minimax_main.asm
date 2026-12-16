@@ -36,6 +36,9 @@ extern kfd_mgpu_fini
 
 extern serve_c1
 global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
+global g_max_concurrency, g_max_prefill_rows, g_kv_pages
+global g_kv_pool_pages_alloc, g_kv_layer_stride_b
+global g_kv_k_pool, g_kv_v_pool, g_kv_ik_pool
 %ifdef MM_DSPARK
 global forward_verify_8, rollback_kv_cache
 global g_kcode_va, g_dspark_kcode_base, g_dspark_prefill_off
@@ -410,6 +413,9 @@ s_arg_prompt:       db '--prompt-ids',0
 s_arg_maxtok:       db '--max-tokens',0
 s_arg_repeat:       db '--repeat',0
 s_arg_serve:        db '--serve',0
+s_arg_max_conc:     db '--max-concurrency',0
+s_arg_max_prefill:  db '--max-prefill-rows',0
+s_arg_kv_pages:     db '--kv-pages',0
 s_arg_time:         db '--timings',0
 s_times:            db '[minimax-m31] phase_ns attention shared_router routed debug_residual head',0
 s_arg_dump:         db '--dump-hidden',0
@@ -449,6 +455,14 @@ s_dry_ok:           db '[minimax-m31] dry-run complete',10,0
 section .bss
 alignb 8
 g_port:             resq 1
+g_max_concurrency:  resd 1
+g_max_prefill_rows: resd 1
+g_kv_pages:         resd 1
+g_kv_pool_pages_alloc: resd 1
+g_kv_layer_stride_b: resq 1
+g_kv_k_pool:        resq N_GPUS
+g_kv_v_pool:        resq N_GPUS
+g_kv_ik_pool:       resq N_GPUS
 g_decode_steps:     resq 1
 g_repeat:           resq 1
 %ifdef MM_DSPARK
@@ -2474,6 +2488,9 @@ _start:
     lea rax,[s_def_model]
     mov [g_model_dir],rax
     mov dword [g_repeat],1
+    mov dword [g_max_concurrency],1
+    mov dword [g_max_prefill_rows],128
+    mov dword [g_kv_pages],0
     mov dword [g_max_tokens],32
     mov dword [g_n_prompt],1
     mov dword [g_prompt_ids],MM_BOS_ID
@@ -2585,6 +2602,63 @@ _start:
     mov [g_repeat],eax
     jmp .arg_nxt
 .chk_synth:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_max_conc]
+    call str_eq
+    test eax,eax
+    jz .chk_max_prefill
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    test eax,eax
+    jz .bad_args
+    cmp eax,32
+    ja .bad_args
+    mov [g_max_concurrency],eax
+    jmp .arg_nxt
+.chk_max_prefill:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_max_prefill]
+    call str_eq
+    test eax,eax
+    jz .chk_kv_pages
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    cmp eax,32
+    jb .bad_args
+    cmp eax,256
+    ja .bad_args
+    test eax,15
+    jnz .bad_args
+    mov [g_max_prefill_rows],eax
+    jmp .arg_nxt
+.chk_kv_pages:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_kv_pages]
+    call str_eq
+    test eax,eax
+    jz .chk_synth_real
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    cmp eax,60000
+    ja .bad_args
+    mov [g_kv_pages],eax
+    jmp .arg_nxt
+.chk_synth_real:
 %ifdef MM_DSPARK
     mov rdi,[r13 + rbx*8]
     lea rsi,[s_arg_synth_al]
@@ -2867,6 +2941,83 @@ _start:
     ALLOC_SH   g_argmax_idx,    64
 
     ; Allocate 60-layer KV caches on GPU ebx
+    cmp dword [g_max_concurrency],1
+    jbe .kv_single_seq
+
+    ; Multi-sequence paged KV pool: allocate contiguous [60, num_pages, 128, 128] pools
+    ; per cache (K, V, IK) so partial-page CoW copies span all layers in one dispatch.
+    mov eax,[g_kv_pages]
+    test eax,eax
+    jnz .kv_have_pages
+    mov eax,[g_max_concurrency]
+    imul eax,eax,3072
+    cmp eax,60000
+    jbe .kv_have_pages
+    mov eax,60000
+.kv_have_pages:
+    mov [g_kv_pool_pages_alloc],eax
+    mov rax,rax
+    shl rax,15                      ; num_pages * 32768 B per layer
+    mov [g_kv_layer_stride_b],rax
+    imul rsi,rax,MM_N_LAYER         ; total bytes per pool (K, V, or IK)
+    mov edi,ebx
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    lea rcx,[g_kv_k_pool]
+    mov [rcx + rbx*8],rax
+
+    mov rax,[g_kv_layer_stride_b]
+    imul rsi,rax,MM_N_LAYER
+    mov edi,ebx
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    lea rcx,[g_kv_v_pool]
+    mov [rcx + rbx*8],rax
+
+%ifdef MM_SPX_TP4
+    mov rax,[g_kv_layer_stride_b]
+    imul rsi,rax,MM_N_LAYER
+    mov edi,ebx
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    lea rcx,[g_kv_ik_pool]
+    mov [rcx + rbx*8],rax
+%endif
+
+    xor r14d,r14d
+.kv_pool_lp:
+    mov edi,ebx
+    mov esi,r14d
+    call st_get_layer
+    mov r15,rax
+    mov rax,[g_kv_layer_stride_b]
+    imul rax,r14
+    lea rcx,[g_kv_k_pool]
+    mov rdx,[rcx + rbx*8]
+    add rdx,rax
+    mov [r15 + MiniMaxLayer.kv_cache_k],rdx
+    lea rcx,[g_kv_v_pool]
+    mov rdx,[rcx + rbx*8]
+    add rdx,rax
+    mov [r15 + MiniMaxLayer.kv_cache_v],rdx
+%ifdef MM_SPX_TP4
+    lea rcx,[g_kv_ik_pool]
+    mov rdx,[rcx + rbx*8]
+    add rdx,rax
+    mov [r15 + MiniMaxLayer.index_cache],rdx
+%endif
+    inc r14d
+    cmp r14d,MM_N_LAYER
+    jl .kv_pool_lp
+    jmp .kv_alloc_done
+
+.kv_single_seq:
     xor r14d,r14d
 .kv_lp:
     mov edi,ebx
@@ -2899,6 +3050,7 @@ _start:
     inc r14d
     cmp r14d,MM_N_LAYER
     jl .kv_lp
+.kv_alloc_done:
 
     inc ebx
     cmp ebx,N_GPUS
