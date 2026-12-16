@@ -70,6 +70,16 @@ EXTRA_NASM_FLAGS += $(TP_EXPERT_FLAGS)
 else ifneq ($(TP_EXPERTS),0)
 $(error TP_EXPERTS must be 0 or 1)
 endif
+FP8_INDEX_K ?= 0
+ifeq ($(FP8_INDEX_K),1)
+ifneq ($(SPX_TP4)$(BF16_ACT),11)
+$(error FP8_INDEX_K=1 requires SPX_TP4=1 and BF16_ACT=1)
+endif
+FP8_INDEX_K_FLAGS := -DMM_FP8_INDEX_K
+EXTRA_NASM_FLAGS += $(FP8_INDEX_K_FLAGS)
+else ifneq ($(FP8_INDEX_K),0)
+$(error FP8_INDEX_K must be 0 or 1)
+endif
 TARGET ?=
 ifneq ($(TARGET),)
 ARCH := $(TARGET)
@@ -188,7 +198,10 @@ $(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc
 
 $(BUILD)/.tp_experts: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(TP_EXPERTS)" ]; then echo "$(TP_EXPERTS)" > $@; fi
+$(BUILD)/.fp8_index_k: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(FP8_INDEX_K)" ]; then echo "$(FP8_INDEX_K)" > $@; fi
 $(MODE_DEPS) $(CHUNK_MOE_BINS) $(BUILD)/chunk_stream.o $(BUILD)/attention_main.o $(BUILD)/serve_t4.o $(BUILD)/t4_engine.o: $(BUILD)/.tp_experts
+$(MODE_DEPS) $(BUILD)/t4_kblobs.o $(BUILD)/attention_main.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o $(BUILD)/check_replay.o: $(BUILD)/.fp8_index_k
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
@@ -292,6 +305,7 @@ T4_BINS := $(addprefix $(BUILD)/t4/, \
 	k_gqa_heads.bin k_gqa_merge_chunk.bin k_aux_capture_t4.bin \
 	k_kv_cow_copy.bin \
 	k_dspark_fc_bf16_t4.bin k_dspark_attn_4096_t4.bin k_dspark_attn_merge_t4.bin k_dspark_rope_ring_t4.bin k_dspark_markov_conf_t4.bin)
+$(T4_BINS): $(BUILD)/.fp8_index_k
 
 DSPARK_OBJS := $(if $(filter 1,$(DSPARK)),$(BUILD)/dspark_host.o $(BUILD)/dspark_draft.o)
 T4_SERV_OBJS := $(if $(filter 1,$(SPX_BF16)),$(BUILD)/serve_t4.o $(BUILD)/t4_engine.o $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o $(BUILD)/t4_kblobs.o)
@@ -452,7 +466,7 @@ check-t4: $(BUILD)/test_t4_serving_cpu $(BUILD)/test_t4_engine_replay
 	$(BUILD)/test_t4_serving_cpu
 	$(BUILD)/test_t4_engine_replay
 
-T4_KFLAGS := $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_T4_PAGED -Wall -Werror
+T4_KFLAGS := $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_T4_PAGED $(FP8_INDEX_K_FLAGS) -Wall -Werror
 .PHONY: t4-kernels
 t4-kernels: $(T4_BINS) $(BUILD)/k_argmax_f32.bin
 	@for k in $^; do \

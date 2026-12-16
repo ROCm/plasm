@@ -39,6 +39,19 @@
 ; Launch: block_x = 32, grid_x = (n_q + 2*n_kv [+ 2 if fused index]) * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
+%ifdef MM_FP8_INDEX_K
+; v_cvt_pk_fp8_f32 vdst, vsrc0, vsrc1 (OCP E4M3FN, byte0=vsrc0, byte1=vsrc1)
+%macro G1250_V_CVT_PK_FP8_F32_LO 3 ; vdst, vsrc0, vsrc1
+    dd (0xD7690000 | ((%1) & 0xFF))
+    dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
+%endmacro
+; global_store_b8 vaddr, vdata, saddr offset:off
+%macro G1250_GLOBAL_STORE_B8 4 ; vaddr, vdata, saddr, offset
+    dd (0xEE060000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+%endif
 %ifdef MM_T4_PAGED
 %include "kernels/chunk_attention.inc"
 %include "kernels/activation.inc"
@@ -153,6 +166,9 @@ times (256 - 64) db 0
 %endif
     R4_S_MOV_B32         22, 4
     R4_S_MOV_B32         23, 5
+%ifdef MM_FP8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(1)
+%endif
     R4_S_BRANCH          .do_qk_common
 .do_ik:
     R4_S_LOAD_B64        4,  0, 216                 ; s[4:5] = ik_in
@@ -161,16 +177,32 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 %ifdef MM_T4_PAGED
     CHUNK_ADD_MUL_U64    4, 3, 47, 44, 45
+%ifdef MM_FP8_INDEX_K
+    ; 64-bit physical index_cache offset = (u64)phys_pos * 128 (FP8 E4M3)
+    R4_S_LSHL_B32        24, 42, R_IMM(7)
+    R4_S_LSHR_B32        25, 42, R_IMM(25)
+%else
     ; 64-bit physical index_cache offset = (u64)phys_pos * (128 * ACT_BYTES)
     R4_S_LSHL_B32        24, 42, R_IMM(7+ACT_SHIFT)
     R4_S_LSHR_B32        25, 42, R_IMM(25-ACT_SHIFT)
+%endif
     R4_S_ADD_CO_U32      22, 22, 24
     R4_S_ADD_CO_CI_U32   23, 23, 25
 %else
     MM_ADVANCE MM_ROW_BYTES, 4
+%ifdef MM_FP8_INDEX_K
+    R4_S_LSHL_B32        24, 18, R_IMM(7)           ; pos * 128 (FP8 E4M3)
+    R4_S_LSHR_B32        25, 18, R_IMM(25)
+    R4_S_ADD_CO_U32      22, 22, 24
+    R4_S_ADD_CO_CI_U32   23, 23, 25
+%else
     R4_S_LSHL_B32        24, 18, R_IMM(7+ACT_SHIFT) ; pos * 128 * ACT_BYTES (n_kv=1)
     R4_S_ADD_CO_U32      22, 22, 24
     R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
+%endif
+%endif
+%ifdef MM_FP8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(1)
 %endif
     R4_S_BRANCH          .do_qk_common
 %endif
@@ -214,6 +246,9 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_MOV_B32         22, 4                      ; dst_lo
     R4_S_MOV_B32         23, 5                      ; dst_hi
+%ifdef MM_FP8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(0)
+%endif
     ; norm_w in s[14:15], src in s[4:5]
     R4_S_BRANCH          .do_qk_common
 
@@ -242,6 +277,9 @@ times (256 - 64) db 0
     ; norm_w = k_norm_w -> put into s[14:15]
     R4_S_MOV_B32         14, 16
     R4_S_MOV_B32         15, 17
+%ifdef MM_FP8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(0)
+%endif
 
 .do_qk_common:
     ; Load 4 head dims: x0=head[i], x1=head[i+32], x2=head[i+64], x3=head[i+96]
@@ -337,6 +375,20 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    17, R_VSRC(3), 10          ; y1 = x0*sin + x1*cos
 
     ; Store all 4 dims to dst (s[22:23])
+%ifdef MM_FP8_INDEX_K
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .store_act
+    G1250_V_CVT_PK_FP8_F32_LO 20, 16, 17            ; byte0=y[i], byte1=y[i+32]
+    G1250_V_CVT_PK_FP8_F32_LO 21, 4,  5             ; byte0=y[i+64], byte1=y[i+96]
+    R4_V_LSHRREV_B32_E32 22, R_IMM(8), 20           ; byte0=y[i+32]
+    R4_V_LSHRREV_B32_E32 23, R_IMM(8), 21           ; byte0=y[i+96]
+    G1250_GLOBAL_STORE_B8 0, 20, 22, 0
+    G1250_GLOBAL_STORE_B8 0, 22, 22, 32
+    G1250_GLOBAL_STORE_B8 0, 21, 22, 64
+    G1250_GLOBAL_STORE_B8 0, 23, 22, 96
+    R4_S_ENDPGM
+.store_act:
+%endif
     ACT_STORE 1, 16, 22, 0
     ACT_STORE 1, 17, 22, 32*ACT_BYTES
     ACT_STORE 1, 4, 22, 64*ACT_BYTES
