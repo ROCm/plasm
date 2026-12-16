@@ -521,9 +521,9 @@ static void test_admit_by_actual_page_budget_391k(void) {
     printf("PASS: test_admit_by_actual_page_budget_391k\n");
 }
 
-/* 7. Automatic KV-pressure preemption inside sched_build_batch (cdx 16:32Z review):
+/* 7. Automatic KV-pressure preemption inside sched_build_batch:
  *    Ensure victim preempted automatically after 1 emitted token (and after verify)
- *    sets resuming=1, invalidates draft ring, and NEVER duplicates tok0 on resume! */
+ *    sets resuming=1, invalidates draft ring, and NEVER duplicates tok0 on resume. */
 static void test_automatic_pressure_preemption_no_dup_tok0(void) {
     /* Tiny 3-page pool:
      *   seq0 at pos=127 (1 page, needs page 2 on verify-8 -> total 2 pages)
@@ -577,6 +577,106 @@ static void test_automatic_pressure_preemption_no_dup_tok0(void) {
     printf("PASS: test_automatic_pressure_preemption_no_dup_tok0\n");
 }
 
+/* 8. Same-step automatic preemption + immediate PASS 2 readmission AND repeat preemption:
+ *    Pool=4 with pos 127 (1 page), 100 (1 page), 200 (2 pages) and draft_b=8.
+ *    sched_build_batch preempts s2 (releasing 2 pages), consumes 1 page for s0,
+ *    then immediately readmits s2 in PASS 2 as PREFILLING within the same call.
+ *    Must still set resuming=1, reconcile radix_hit_toks/first_private_row/draft ring,
+ *    suppress duplicate tok0 head selection, and handle repeat preemptions cleanly. */
+static void test_same_step_preempt_readmit_and_repeat_preemption(void) {
+    T4Runtime *rt = make_rt(4, 4, 8, 128, 8);
+    uint32_t t0[127], t1[100], t2[200];
+    for (uint32_t i = 0; i < 127; i++) t0[i] = 1000 + i;
+    for (uint32_t i = 0; i < 100; i++) t1[i] = 2000 + i;
+    for (uint32_t i = 0; i < 200; i++) t2[i] = 3000 + i;
+
+    rt->sched.step_counter = 1;
+    int s0 = t4_admit_preloaded_decode(rt, t0, 127, 16, 8, 9001);
+    rt->sched_reqs[s0].admit_step = 1;
+    rt->sched.step_counter = 2;
+    int s1 = t4_admit_preloaded_decode(rt, t1, 100, 16, 8, 9002);
+    rt->sched_reqs[s1].admit_step = 2;
+    rt->sched.step_counter = 3;
+    int s2 = t4_admit_preloaded_decode(rt, t2, 200, 16, 8, 9003);
+    rt->sched_reqs[s2].admit_step = 3;
+    CHECK(s0 >= 0 && s1 >= 0 && s2 >= 0);
+    CHECK(rt->full_pool.free_top == 0);
+
+    /* Step 1: sched_build_batch preempts s2 (2 pages -> free), gives 1 page to s0,
+     * and immediately readmits s2 in PASS 2 as PREFILLING in the SAME step! */
+    T4StepPlan pl1;
+    CHECK(t4_build_step(rt, &pl1) == 0);
+    CHECK(rt->sbatch.preempted_count >= 1);
+    CHECK(rt->seqs[s2].state == T4_SEQ_PREFILLING);
+    CHECK(rt->seqs[s2].resuming == 1);
+    CHECK(rt->seqs[s2].resume_target_kv == 200);
+    CHECK(rt->seqs[s2].radix_hit_toks == (rt->sched_reqs[s2].radix_hit_pages << T4_PAGE_SHIFT));
+    CHECK(rt->seqs[s2].first_private_row == rt->seqs[s2].radix_hit_toks);
+    CHECK((rt->sched_reqs[s2].flags & 1u) == 0);
+    CHECK(t4_draft_valid_ctx_len(&rt->seqs[s2], rt->seqs[s2].seq_len) == 0);
+    /* Verify s2 has NO head_gather entry (resuming prefill must not emit duplicate tok0). */
+    for (uint32_t h = 0; h < pl1.n_head; h++)
+        CHECK(pl1.head_gather[h].seq_slot != (uint32_t)s2);
+
+    /* Complete step 1: s0 accepts 1, s1 accepts 1, s2 completes first prefill chunk. */
+    uint32_t out1[64];
+    for (uint32_t i = 0; i < 64; i++) out1[i] = 50000 + i;
+    CHECK(t4_complete_step(rt, &pl1, out1) == 0);
+    CHECK(rt->seqs[s2].gen_toks == 1);
+    CHECK(rt->seqs[s2].emitted_toks[0] == 9003);
+
+    /* Complete s2's remaining resume prefill by cancelling s0 so pages are available,
+     * then bring s2 back to DECODING, re-create pressure, and preempt s2 a SECOND time! */
+    CHECK(t4_cancel_request(rt, (uint32_t)s0) == 0);
+    T4StepPlan pl2;
+    CHECK(t4_build_step(rt, &pl2) == 0);
+    for (uint32_t h = 0; h < pl2.n_head; h++)
+        CHECK(pl2.head_gather[h].seq_slot != (uint32_t)s2);
+    CHECK(t4_complete_step(rt, &pl2, out1) == 0);
+    CHECK(rt->seqs[s2].state == T4_SEQ_DECODING);
+    CHECK(rt->seqs[s2].resuming == 0);
+    CHECK(rt->seqs[s2].gen_toks == 1);
+    CHECK(rt->seqs[s2].pending_anchor == 9003);
+    CHECK(rt->seqs[s2].emitted_toks[0] == 9003);
+
+    /* Now fill pool again and trigger a SECOND automatic preemption of s2!
+     * Currently s1 uses 1 page (pos=102) and s2 uses 2 pages (pos=200) => 1 free page.
+     * Admit s3 at pos=127 (1 page, older admit_step than s2) => 0 free pages, s2 is newest. */
+    rt->sched.step_counter = 10;
+    rt->sched_reqs[s2].admit_step = 20;
+    int s3 = t4_admit_preloaded_decode(rt, t0, 127, 16, 8, 9004);
+    rt->sched_reqs[s3].admit_step = 10;
+    CHECK(s3 >= 0);
+    CHECK(rt->full_pool.free_top == 0);
+
+    T4StepPlan pl3;
+    CHECK(t4_build_step(rt, &pl3) == 0);
+    CHECK(rt->sbatch.preempted_count >= 1);
+    CHECK(rt->seqs[s2].resuming == 1);
+    CHECK((rt->sched_reqs[s2].flags & 1u) == 0);
+    CHECK(rt->seqs[s2].gen_toks == 1);
+    CHECK(rt->seqs[s2].pending_anchor == 9003);
+    CHECK(t4_draft_valid_ctx_len(&rt->seqs[s2], rt->seqs[s2].seq_len) == 0);
+    for (uint32_t h = 0; h < pl3.n_head; h++)
+        CHECK(pl3.head_gather[h].seq_slot != (uint32_t)s2);
+
+    /* Free s1 and s3, finish s2's second resume, and confirm tok0 was NEVER duplicated. */
+    CHECK(t4_cancel_request(rt, (uint32_t)s1) == 0);
+    CHECK(t4_cancel_request(rt, (uint32_t)s3) == 0);
+    while (rt->seqs[s2].state != T4_SEQ_DECODING) {
+        T4StepPlan plr;
+        CHECK(t4_build_step(rt, &plr) == 0);
+        CHECK(plr.n_head == 0);
+        CHECK(t4_complete_step(rt, &plr, NULL) == 0);
+    }
+    CHECK(rt->seqs[s2].gen_toks == 1);
+    CHECK(rt->seqs[s2].emitted_toks[0] == 9003);
+    CHECK(rt->seqs[s2].pending_anchor == 9003);
+
+    free_rt(rt);
+    printf("PASS: test_same_step_preempt_readmit_and_repeat_preemption\n");
+}
+
 int main(void) {
     test_c4_mixed_positions_tiles_and_permutation();
     test_shared_prefix_cow_and_tail_overlap_guard();
@@ -585,6 +685,7 @@ int main(void) {
     test_draft_ring_lease_and_global_markov_phase();
     test_admit_by_actual_page_budget_391k();
     test_automatic_pressure_preemption_no_dup_tok0();
-    printf("ALL 7 T4 CPU SPECIFICATION TESTS PASSED\n");
+    test_same_step_preempt_readmit_and_repeat_preemption();
+    printf("ALL 8 T4 CPU SPECIFICATION TESTS PASSED\n");
     return 0;
 }

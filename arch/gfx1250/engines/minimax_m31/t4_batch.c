@@ -567,18 +567,38 @@ int t4_build_step(T4Runtime *rt, T4StepPlan *plan) {
     uint32_t m_valid = sched_build_batch(&rt->sched, &rt->sbatch);
     rt->sched.token_budget = rt->cfg.token_budget;
 
-    /* Handle any automatic KV-pressure victims preempted inside sched_build_batch:
-     * set resuming + resume_target_kv and invalidate unretained draft ring so
-     * resumed requests never re-emit tok0 or read stale ring history! */
+    /* Handle any automatic KV-pressure preemption (including same-step preempt +
+     * PASS 2 readmission and repeat preemptions) and any WAITING -> PREFILLING
+     * readmission BEFORE building rows/tiles/heads. */
     for (uint32_t s = 0; s < rt->cfg.max_reqs; s++) {
-        if ((prev_state[s] == T4_SEQ_DECODING || prev_state[s] == T4_SEQ_PREFILLING) &&
-            rt->sched_reqs[s].state == T4_SEQ_WAITING) {
-            T4SeqState *vseq = &rt->seqs[s];
-            SchedReq *vsr = &rt->sched_reqs[s];
+        T4SeqState *vseq = &rt->seqs[s];
+        SchedReq *vsr = &rt->sched_reqs[s];
+        int was_preempted = ((vsr->flags & 1u) != 0) ||
+                            ((prev_state[s] == T4_SEQ_DECODING || prev_state[s] == T4_SEQ_PREFILLING) &&
+                             (vsr->state == T4_SEQ_WAITING ||
+                              (prev_state[s] == T4_SEQ_DECODING && vsr->state == T4_SEQ_PREFILLING)));
+        int was_readmitted = (vsr->state == T4_SEQ_PREFILLING) &&
+                             (was_preempted || prev_state[s] == T4_SEQ_WAITING);
+        if (was_preempted) {
+            /* Clear REQ_FLAG_PREEMPTED so repeat preemptions are detected cleanly. */
+            vsr->flags &= ~1u;
             release_draft_ring_for_seq(rt, s, 0);
-            acquire_draft_ring_for_seq(rt, s, RADIX_NULL, 0, vseq->tok_buf);
             vseq->resuming = vseq->has_anchor ? 1u : 0u;
             vseq->resume_target_kv = vsr->prompt_len + vsr->gen_toks;
+            if (!was_readmitted) {
+                vseq->radix_hit_toks = 0;
+                vseq->first_private_row = 0;
+                acquire_draft_ring_for_seq(rt, s, RADIX_NULL, 0, vseq->tok_buf);
+            }
+            sync_seq_from_sched(rt, s);
+        }
+        if (was_readmitted) {
+            uint32_t hit_toks = vsr->radix_hit_pages << T4_PAGE_SHIFT;
+            if (!was_preempted)
+                release_draft_ring_for_seq(rt, s, 0);
+            vseq->radix_hit_toks = hit_toks;
+            vseq->first_private_row = hit_toks;
+            acquire_draft_ring_for_seq(rt, s, vsr->radix_tail_node, hit_toks, vseq->tok_buf);
             sync_seq_from_sched(rt, s);
         }
     }
@@ -805,10 +825,14 @@ int t4_preempt_request(T4Runtime *rt, uint32_t slot) {
 
     if (sched_preempt_req(&rt->sched, slot) != 0)
         return -2;
+    /* Clear sticky REQ_FLAG_PREEMPTED now that preemption state is reconciled. */
+    sr->flags &= ~1u;
     /* Invalidate unretained private draft ring on preemption. */
     release_draft_ring_for_seq(rt, slot, 0);
     acquire_draft_ring_for_seq(rt, slot, RADIX_NULL, 0, seq->tok_buf);
 
+    seq->radix_hit_toks = 0;
+    seq->first_private_row = 0;
     seq->resuming = seq->has_anchor ? 1u : 0u;
     seq->resume_target_kv = seq->prompt_len + kv_gen;
     sync_seq_from_sched(rt, slot);
