@@ -93,7 +93,7 @@ extern check_attention
 %ifdef MM_CHUNK_PREFILL
 extern chunk_stream
 %define MM_STREAMS              3
-%define MM_SCRATCH_ROWS         64
+%define MM_SCRATCH_ROWS         MM_CHUNK_ROWS
 %else
 %define MM_STREAMS              2
 %define MM_SCRATCH_ROWS         MM_ROWS
@@ -185,7 +185,11 @@ prefill_code:
 %endmacro
     PREFILL_BIN KID_EMBED,           "k_embed_bf16_prefill.bin"
     PREFILL_BIN KID_RMSNORM,         "k_rmsnorm_gemma_prefill.bin"
+%ifdef MM_CHUNK_PREFILL
+    PREFILL_BIN KID_GEMV_MXFP8,      "k_gemm_mxfp8_linear_prefill.bin"
+%else
     PREFILL_BIN KID_GEMV_MXFP8,      "k_gemv_mxfp8_prefill.bin"
+%endif
 %ifdef MM_DSPARK
     PREFILL_BIN KID_GEMV_BF16,       "k_gemv_bf16_prefill.bin"
 %endif
@@ -196,7 +200,11 @@ prefill_code:
 %ifdef MM_DSPARK
     PREFILL_BIN KID_ARGMAX,          "k_argmax_f32_prefill.bin"
 %endif
+%ifdef MM_CHUNK_PREFILL
+    PREFILL_BIN KID_MLP_GU_MXFP8,    "k_gemm_mxfp8_gate_prefill.bin"
+%else
     PREFILL_BIN KID_MLP_GU_MXFP8,    "k_mlp_gu_swigluoai_mxfp8_prefill.bin"
+%endif
 %ifdef MM_GROUPED_MOE
     PREFILL_BIN KID_MOE_GU_MXFP4,    "k_moe_w4a16.bin"
     PREFILL_BIN KID_MOE_DN_MXFP4,    "k_moe_w4a16_dn.bin"
@@ -222,24 +230,24 @@ tile_code:
     times ((%1)*KSLOT_SIZE - ($-tile_code)) db 0
     incbin %2
 %endmacro
-    TILE_BIN KID_EMBED,           "k_embed_bf16_tile64.bin"
-    TILE_BIN KID_RMSNORM,         "k_rmsnorm_gemma_tile64.bin"
-    TILE_BIN KID_GEMV_MXFP8,      "k_gemm_mxfp8_bf16.bin"
-    TILE_BIN KID_GEMV_F32,        "k_gemv_f32_tile64.bin"
-    TILE_BIN KID_QK_ROPE_KV,      "k_qk_norm_rope_kv_tile64.bin"
+    TILE_BIN KID_EMBED,           "k_embed_bf16_batch.bin"
+    TILE_BIN KID_RMSNORM,         "k_rmsnorm_gemma_batch.bin"
+    TILE_BIN KID_GEMV_MXFP8,      "k_gemm_mxfp8_linear_batch.bin"
+    TILE_BIN KID_GEMV_F32,        "k_gemv_f32_batch.bin"
+    TILE_BIN KID_QK_ROPE_KV,      "k_qk_norm_rope_kv_batch.bin"
     TILE_BIN KID_GQA_DECODE,      GQA_PREFILL_BIN
-    TILE_BIN KID_ROUTER_TOPK4,    "k_router_topk4_tile64.bin"
-    TILE_BIN KID_MLP_GU_MXFP8,    "k_gemm_mxfp8_swiglu.bin"
+    TILE_BIN KID_ROUTER_TOPK4,    "k_router_topk4_batch.bin"
+    TILE_BIN KID_MLP_GU_MXFP8,    "k_gemm_mxfp8_gate_batch.bin"
     TILE_BIN KID_MOE_GU_MXFP4,    "large/k_moe_w4a16.bin"
     TILE_BIN KID_MOE_DN_MXFP4,    "large/k_moe_w4a16_dn.bin"
-    TILE_BIN KID_LAMPORT_AR_RES,  "k_lamport_ar_8gpu_res_tile64.bin"
+    TILE_BIN KID_LAMPORT_AR_RES,  "k_lamport_ar_8gpu_res_batch.bin"
     TILE_BIN KID_GQA_MERGE,       MERGE_PREFILL_BIN
     TILE_BIN KID_INDEX_SCORE,     "k_index_score_wmma.bin"
     TILE_BIN KID_INDEX_TOPK,      "k_index_topk_chunk.bin"
     TILE_BIN KID_GROUP,           "large/k_moe_group_chunk.bin"
     TILE_BIN KID_FOLD,            "large/k_moe_fold.bin"
 %ifdef MM_DSPARK
-    TILE_BIN KID_AUX_CAPTURE,     "k_aux_capture_bf16_tile64.bin"
+    TILE_BIN KID_AUX_CAPTURE,     "k_aux_capture_bf16_batch.bin"
 %endif
     times (KCODE_TOTAL - ($-tile_code)) db 0
 %endif
@@ -251,7 +259,11 @@ align 64
 kbin_rmsnorm:       incbin "k_rmsnorm_gemma.bin"
 kbin_rmsnorm_end:
 align 64
+%ifdef MM_CHUNK_PREFILL
+kbin_mxfp8:         incbin "k_gemm_mxfp8_linear.bin"
+%else
 kbin_mxfp8:         incbin "k_gemv_mxfp8.bin"
+%endif
 kbin_mxfp8_end:
 align 64
 kbin_mxfp4:         incbin "k_gemv_mxfp4.bin"
@@ -281,7 +293,11 @@ align 64
 kbin_argmax:        incbin "k_argmax_f32.bin"
 kbin_argmax_end:
 align 64
+%ifdef MM_CHUNK_PREFILL
+kbin_mlp_gu:        incbin "k_gemm_mxfp8_gate.bin"
+%else
 kbin_mlp_gu:        incbin "k_mlp_gu_swigluoai_mxfp8.bin"
+%endif
 kbin_mlp_gu_end:
 align 64
 %ifdef MM_GROUPED_MOE
@@ -829,6 +845,18 @@ record_step_ib:
     mov r9d,32
     call kfd_mgpu_enqueue_norel
 
+    ; Split-K handles up to 16 rows in one workgroup per 16 columns.
+    %macro LINEAR_GRID 1
+%ifdef MM_CHUNK_PREFILL
+        mov ecx,((%1)/16 * 256)
+        mov r8d,256
+        mov r9d,8192
+%else
+        mov ecx,((%1)*32)
+        mov r8d,32
+        xor r9d,r9d
+%endif
+    %endmacro
 %ifdef MM_SPX_TP4
     ; One dispatch for Q/K/V and index Q/K. Descriptors share the normalized input.
     ; First record is a standard GEMV, subsequent records are 32B each.
@@ -864,9 +892,7 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
-    mov ecx,((MM_Q_DIM_PER_GPU + 2*MM_KV_DIM_PER_GPU + 2*MM_HEAD_DIM)*32)
-    mov r8d,32
-    xor r9d,r9d
+    LINEAR_GRID MM_Q_DIM_PER_GPU + 2*MM_KV_DIM_PER_GPU + 2*MM_HEAD_DIM
     call kfd_mgpu_enqueue
 
 %else
@@ -1135,9 +1161,7 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
-    mov ecx,(MM_HIDDEN * 32)
-    mov r8d,32
-    xor r9d,r9d
+    LINEAR_GRID MM_HIDDEN
     call kfd_mgpu_enqueue_norel
 
     ; --- 2f. Zero-Barrier Lamport AllReduce (Attn) + Residual ---
@@ -1205,9 +1229,15 @@ record_step_ib:
     mov rsi,rax
     mov edi,ebx
     mov ecx,r14d
+%ifdef MM_CHUNK_PREFILL
+    shl ecx,4                   ; N/16 workgroups of 256 threads
+    mov r8d,256
+    mov r9d,16384
+%else
     shl ecx,7                   ; M * 128 (4 waves/WG!)
     mov r8d,128
     mov r9d,32
+%endif
     call kfd_mgpu_enqueue_norel
 
     ; If MoE layer: launch Router F32 GEMV concurrently (NOBAR_NOREL) with Shared Gate+Up!
@@ -1261,9 +1291,7 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
-    mov ecx,(MM_HIDDEN * 32)
-    mov r8d,32
-    xor r9d,r9d
+    LINEAR_GRID MM_HIDDEN
     call kfd_mgpu_enqueue_norel
 
     cmp dword [r13 + MiniMaxLayer.is_moe],0
@@ -1611,6 +1639,18 @@ record_step_ib:
     mov r8,[rsi + 32]
     lea r10,[g_kcode_va]
     sub r8,[r10 + rbx*8]
+%ifdef MM_CHUNK_PREFILL
+    ; The scalar and 8-row split-K grids are identical.
+    cmp r8,KID_GEMV_MXFP8 * KSLOT_SIZE
+    je .split_grid
+    cmp r8,KID_MLP_GU_MXFP8 * KSLOT_SIZE
+    jne .not_split
+.split_grid:
+    mov r10d,[rsi + 12]
+    mov [rsi + SZ_IB_BUF + 12],r10d
+    jmp .next
+.not_split:
+%endif
 %ifdef MM_GROUPED_MOE
     ; One wave builds the plan for the entire group of rows.
     cmp r8,KID_GROUP * KSLOT_SIZE
@@ -1836,7 +1876,7 @@ forward_one_token:
     jae .tile_sparse
     mov eax,1
 .tile_sparse:
-    shl eax,7
+    imul eax,eax,(128 * (MM_SCRATCH_ROWS / 64))
     lea r11,[g_patch_score]
     xor ebx,ebx
 .tile_grid:
