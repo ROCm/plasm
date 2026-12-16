@@ -568,7 +568,7 @@ def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
             hid = rng.standard_normal((rows, H)).astype(np.float32) * 2.0
             b_hid.write_array(hid)
             ref_aux[:, tap, :] = _f32_to_bf16(hid)
-            ka = struct.pack("<QQII", b_aux.va + tap * H * 2, b_hid.va, H, 5 * H * 2)
+            ka = struct.pack("<QQIIII", b_aux.va + tap * H * 2, b_hid.va, H, 5 * H * 2, 0, 4095)
             kfd.dispatch(k_aux, ka, grid_x=(H // 4) * rows, block_x=64, lds_bytes=0)
         got_aux = b_aux.read_array(np.uint16, rows * 5 * H).reshape(rows, 5, H)
         assert np.array_equal(got_aux, ref_aux), "8-row aux BF16 RNE mismatch!"
@@ -832,6 +832,187 @@ def test_long_context_ring_attn_in_rocjitsu():
                 ref = probs @ V_all
                 err = float(np.max(np.abs(got[r] - ref)))
                 assert err < 2e-2, f"q_start={q_start} row={r} max_err={err}"
+
+
+def test_prompt_tail_aux_ring_capture_1_8_64_in_rocjitsu():
+    """Verify 1-row, 8-row, and 64-row k_aux_capture_bf16 write into the 4096-slot aux ring across wraparound."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+    build_dir = Path(os.environ.get("MINIMAX_VERIFY8_BUILD", str(HERE / "build")))
+    req = [build_dir / f for f in (
+        "k_aux_capture_bf16.bin",
+        "k_aux_capture_bf16_prefill.bin",
+        "k_aux_capture_bf16_tile64.bin",
+    )]
+    if not all(p.exists() for p in req):
+        pytest.skip("Missing compiled 1/8/64-row aux capture binaries (build with CHUNK_PREFILL=1 DSPARK=1)")
+
+    rng = np.random.default_rng(20261219)
+    H = 6144
+    ring_sz = 4096
+    ring_mask = ring_sz - 1
+    row_stride = 5 * H * 2  # 61440 B
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k1 = kfd.load_kernel(build_dir / "k_aux_capture_bf16.bin")
+        k8 = kfd.load_kernel(build_dir / "k_aux_capture_bf16_prefill.bin")
+        k64 = kfd.load_kernel(build_dir / "k_aux_capture_bf16_tile64.bin")
+
+        b_ring = kfd.alloc(ring_sz * row_stride)
+        b_hid = kfd.alloc(64 * H * 4)
+
+        # Keep reference only for the positions we write (check wraparound around 4096)
+        expected = {}  # slot -> uint16[5, H]
+
+        def run_capture(kern, rows, start_pos):
+            for tap in range(5):
+                hid = rng.standard_normal((rows, H)).astype(np.float32) * 1.5
+                b_hid.write_array(hid)
+                bf = _f32_to_bf16(hid)
+                for r in range(rows):
+                    slot = (start_pos + r) & ring_mask
+                    if slot not in expected:
+                        expected[slot] = np.zeros((5, H), dtype=np.uint16)
+                    expected[slot][tap, :] = bf[r]
+                ka = struct.pack("<QQIIII", b_ring.va + tap * H * 2, b_hid.va, H, row_stride, start_pos, ring_mask)
+                kfd.dispatch(kern, ka, grid_x=(H // 4) * rows, block_x=64, lds_bytes=0)
+
+        # 64-row chunk ending at 4096, 64-row chunk wrapping to slot 0..63, 8-row straddling 4092..4099, 1-row at 8191
+        run_capture(k64, 64, 4032)
+        run_capture(k64, 64, 4096)
+        run_capture(k8, 8, 4092)
+        run_capture(k1, 1, 8191)
+
+        ring_raw = b_ring.read_array(np.uint16, ring_sz * 5 * H).reshape(ring_sz, 5, H)
+        for slot, ref_mat in expected.items():
+            assert np.array_equal(ring_raw[slot], ref_mat), f"Aux ring mismatch at slot {slot}"
+
+
+def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
+    """Verify dspark_draft.c projects full prompt tails (130 rows across 4096 wrap and full 4096 rows at 128K)."""
+    harness_c = r"""
+    #include <stdint.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include "dspark_host.h"
+
+    typedef struct { uint64_t f[18]; } MockLayer;
+
+    uint64_t g_kcode_va[4] = {0x10000000ULL, 0x20000000ULL, 0x30000000ULL, 0x40000000ULL};
+    uint64_t g_dspark_kcode_base[4] = {0x11000000ULL, 0x21000000ULL, 0x31000000ULL, 0x41000000ULL};
+    uint64_t g_dspark_prefill_off = 0x20000ULL;
+    uint64_t g_hidden[4], g_normed[4], g_q_buf[4], g_k_buf[4], g_v_buf[4], g_attn_out[4];
+    uint64_t g_p_attn[4], g_p_ffn[4], g_act_buf[4], g_lm_logits[4];
+    uint64_t g_dspark_aux[4] = {0x70000000ULL, 0x71000000ULL, 0x72000000ULL, 0x73000000ULL};
+    uint64_t g_replay_errors = 0x55000000ULL;
+    uint64_t g_embed_tokens_vram[4], g_lm_head[4], g_dspark_fc[4], g_dspark_hidden_norm[4];
+    uint64_t g_dspark_final_norm[4], g_dspark_conf_w[4], g_dspark_conf_b[4];
+    uint64_t g_dspark_markov_w1[4], g_dspark_markov_w2[4];
+
+    static MockLayer g_mock_layers[4][65];
+    static uint16_t g_mock_conf_b_bf16[4] = {0x3F80u, 0x3F80u, 0x3F80u, 0x3F80u};
+    static uint64_t g_last_sh_io;
+    static uint32_t g_fc_m_list[128];
+    static uint64_t g_fc_x_list[128];
+    static uint32_t g_fc_n;
+    static uint32_t g_rope_pos0_list[128];
+    static uint32_t g_rope_n;
+
+    const void *st_get_layer(uint32_t gpu, uint32_t layer_idx) { return &g_mock_layers[gpu][layer_idx]; }
+    uint64_t kfd_mgpu_alloc_vram(uint32_t gpu, uint64_t size, uint32_t flags) {
+        (void)gpu; (void)flags;
+        return (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+    }
+    uint64_t kfd_mgpu_alloc_vram_p2p(uint32_t owner_gpu, uint64_t size) {
+        (void)owner_gpu;
+        return (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+    }
+    uint64_t kfd_mgpu_alloc_shared(uint64_t size) {
+        g_last_sh_io = (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+        return g_last_sh_io;
+    }
+    void kfd_mgpu_enqueue(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        (void)gx; (void)bx; (void)lds;
+        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 0u * 4096u) {
+            const DsparkFcKernarg *fka = (const DsparkFcKernarg *)(uintptr_t)ka;
+            if (fka->K == 5u * 6144u && g_fc_n < 128u) {
+                g_fc_m_list[g_fc_n] = fka->M;
+                g_fc_x_list[g_fc_n] = fka->x_ptr - g_dspark_aux[0];
+                g_fc_n++;
+            }
+        }
+        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 1u * 4096u) {
+            const DsparkRopeRingKernarg *rka = (const DsparkRopeRingKernarg *)(uintptr_t)ka;
+            if (rka->flags == 0u && g_rope_n < 128u) {
+                const uint32_t *pp = (const uint32_t *)(uintptr_t)rka->pos_ptr;
+                g_rope_pos0_list[g_rope_n++] = pp[0];
+            }
+        }
+    }
+    void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        (void)gpu; (void)desc; (void)ka; (void)gx; (void)bx; (void)lds;
+    }
+    int64_t kfd_mgpu_sync_all(void) { return 0; }
+
+    extern int forward_dspark_draft_7(
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+        uint32_t[7], float[7], uint32_t[4]);
+
+    int run_tail_test(uint32_t out_n[2], uint32_t out_sum[2], uint32_t out_m3[3], uint64_t out_x3[3], uint32_t out_p3[3]) {
+        for (uint32_t g = 0; g < 4u; ++g) g_dspark_conf_b[g] = (uint64_t)(uintptr_t)&g_mock_conf_b_bf16[g];
+        uint32_t dt[7], to[4]; float cf[7];
+
+        /* Case A: 130 rows straddling 4096 wrap [4050..4180) -> chunks 46, 64, 20 */
+        g_fc_n = 0; g_rope_n = 0;
+        if (forward_dspark_draft_7(5u, 4050u, 130u, 4180u, 0u, 2u, 98304u, dt, cf, to) != 0)
+            return -1;
+        out_n[0] = g_fc_n;
+        uint32_t s0 = 0;
+        for (uint32_t i = 0; i < g_fc_n; ++i) s0 += g_fc_m_list[i];
+        out_sum[0] = s0;
+        for (uint32_t i = 0; i < 3u && i < g_fc_n; ++i) {
+            out_m3[i] = g_fc_m_list[i];
+            out_x3[i] = g_fc_x_list[i];
+            out_p3[i] = g_rope_pos0_list[i * 5u];
+        }
+
+        /* Case B: full 4096-row prompt tail at 128K [126976..131072) -> 64 chunks of 64 */
+        g_fc_n = 0; g_rope_n = 0;
+        if (forward_dspark_draft_7(6u, 126976u, 4096u, 131072u, 1u, 0u, 98304u, dt, cf, to) != 0)
+            return -2;
+        out_n[1] = g_fc_n;
+        uint32_t s1 = 0;
+        for (uint32_t i = 0; i < g_fc_n; ++i) s1 += g_fc_m_list[i];
+        out_sum[1] = s1;
+        return 0;
+    }
+    """
+    with tempfile.TemporaryDirectory() as td:
+        hc = Path(td) / "tail_harness.c"
+        so = Path(td) / "libdspark_tail_mock.so"
+        hc.write_text(harness_c)
+        subprocess.run(
+            [
+                "gcc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                f"-I{HERE}", str(HERE / "dspark_host.c"), str(HERE / "dspark_draft.c"),
+                str(hc), "-o", str(so),
+            ],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so))
+        out_n = (ctypes.c_uint32 * 2)()
+        out_sum = (ctypes.c_uint32 * 2)()
+        out_m3 = (ctypes.c_uint32 * 3)()
+        out_x3 = (ctypes.c_uint64 * 3)()
+        out_p3 = (ctypes.c_uint32 * 3)()
+        rc = lib.run_tail_test(out_n, out_sum, out_m3, out_x3, out_p3)
+        assert rc == 0, f"run_tail_test failed with {rc}"
+        assert out_n[0] == 3 and out_sum[0] == 130
+        assert list(out_m3) == [46, 64, 20]
+        assert list(out_x3) == [4050 * 61440, 0, 64 * 61440]
+        assert list(out_p3) == [4050, 4096, 4160]
+        assert out_n[1] == 64 and out_sum[1] == 4096
+
 
 
 

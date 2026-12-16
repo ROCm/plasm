@@ -31,7 +31,10 @@
 #define DS_LAMPORT_SENT     0x80000000u
 #define DS_AR_SLOT_BYTES    (DS_N_GPUS * DS_RES_BYTES * 8u)
 #define DS_KFD_VRAM_PUBLIC  0xB0000001u
-#define DS_KARG_BYTES       (256u * 1024u)
+#define DS_KARG_BYTES       (512u * 1024u)
+#define DS_CTX_CHUNK_MAX    64u
+#define DS_POS_BUF_BYTES    (32u * 1024u)
+#define DS_QPOS_OFFSET      (4096u * 4u)
 #define DS_MK_NWGS          16u
 #define DS_MK_INBOX_BYTES   4096u
 #define DS_MK_WGSYNC_BYTES  8192u
@@ -110,6 +113,10 @@ typedef struct {
     uint32_t ar_call_idx;
     uint64_t ring_k[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     uint64_t ring_v[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    uint64_t ctx_fc[DS_N_GPUS];
+    uint64_t ctx_norm[DS_N_GPUS];
+    uint64_t ctx_k[DS_N_GPUS];
+    uint64_t ctx_v[DS_N_GPUS];
     uint64_t cos_tab[DS_N_GPUS];
     uint64_t sin_tab[DS_N_GPUS];
     uint64_t pos_buf[DS_N_GPUS];
@@ -226,15 +233,20 @@ static int ds_ensure_init(void) {
                 return -1;
         }
         uint64_t tab_sz = (uint64_t)DS_MAX_SEQ * 32u * 4u;
+        g_ds_rt.ctx_fc[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_RES_BYTES, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.ctx_norm[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_ROW_BYTES, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.ctx_k[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_KV_ROW_BYTES, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.ctx_v[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_KV_ROW_BYTES, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.cos_tab[g] = kfd_mgpu_alloc_vram(g, tab_sz, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.sin_tab[g] = kfd_mgpu_alloc_vram(g, tab_sz, DS_KFD_VRAM_PUBLIC);
-        g_ds_rt.pos_buf[g] = kfd_mgpu_alloc_vram(g, 4096u, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.pos_buf[g] = kfd_mgpu_alloc_vram(g, DS_POS_BUF_BYTES, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.karg_base[g] = kfd_mgpu_alloc_vram(g, DS_KARG_BYTES, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.conf_b_f32[g] = kfd_mgpu_alloc_vram(g, 64u, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.ar_inbox[g] = kfd_mgpu_alloc_vram_p2p(g, 3u * DS_AR_SLOT_BYTES);
         g_ds_rt.mk_inbox[g] = kfd_mgpu_alloc_vram_p2p(g, DS_MK_INBOX_BYTES);
         g_ds_rt.mk_wgsync[g] = kfd_mgpu_alloc_vram(g, DS_MK_WGSYNC_BYTES, DS_KFD_VRAM_PUBLIC);
-        if (!g_ds_rt.cos_tab[g] || !g_ds_rt.sin_tab[g] || !g_ds_rt.pos_buf[g] ||
+        if (!g_ds_rt.ctx_fc[g] || !g_ds_rt.ctx_norm[g] || !g_ds_rt.ctx_k[g] || !g_ds_rt.ctx_v[g] ||
+            !g_ds_rt.cos_tab[g] || !g_ds_rt.sin_tab[g] || !g_ds_rt.pos_buf[g] ||
             !g_ds_rt.karg_base[g] || !g_ds_rt.conf_b_f32[g] || !g_ds_rt.ar_inbox[g] ||
             !g_ds_rt.mk_inbox[g] || !g_ds_rt.mk_wgsync[g])
             return -1;
@@ -290,6 +302,21 @@ static int ds_emit_rmsnorm8(uint32_t gpu, uint64_t y_va, uint64_t x_va, uint64_t
     return 0;
 }
 
+static int ds_emit_rmsnorm64(uint32_t gpu, uint64_t y_va, uint64_t x_va, uint64_t w_va) {
+    uint64_t ka = ds_karg_alloc(gpu, 64u);
+    if (!ka)
+        return -1;
+    volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)ka;
+    volatile uint32_t *p32 = (volatile uint32_t *)(uintptr_t)ka;
+    p64[0] = y_va;
+    p64[1] = x_va;
+    p64[2] = w_va;
+    p32[6] = DS_HIDDEN;
+    p32[7] = DS_RMS_EPS_BITS;
+    kfd_mgpu_enqueue(gpu, ds_kdesc(gpu, 6u), ka, 256u * 64u, 256u, 32u);
+    return 0;
+}
+
 static int ds_emit_lamport_ar8(uint32_t gpu, uint64_t in_local_va, uint32_t call_idx) {
     uint64_t ka = ds_karg_alloc(gpu, 128u);
     if (!ka)
@@ -335,12 +362,12 @@ int forward_dspark_draft_7(
             r_to[i] = 0u;
     }
 
-    /* Clamp aux projection rows to the 8-row g_dspark_aux buffer */
+    /* Clamp aux projection rows to the 4096-row prompt-tail aux ring */
     uint32_t ctx_m = ctx_count;
     uint32_t ctx_pos0 = ctx_start;
-    if (ctx_m > DSPARK_VERIFY_ROWS) {
-        ctx_pos0 += (ctx_m - DSPARK_VERIFY_ROWS);
-        ctx_m = DSPARK_VERIFY_ROWS;
+    if (ctx_m > DSPARK_WINDOW) {
+        ctx_pos0 += (ctx_m - DSPARK_WINDOW);
+        ctx_m = DSPARK_WINDOW;
     }
 
     if (ctx_m > 0u) {
@@ -353,7 +380,7 @@ int forward_dspark_draft_7(
     }
     ds_fill_rope_rows(query_start_pos, DSPARK_K);
     for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
-        volatile uint32_t *qpos = (volatile uint32_t *)(uintptr_t)(g_ds_rt.pos_buf[g] + 64u);
+        volatile uint32_t *qpos = (volatile uint32_t *)(uintptr_t)(g_ds_rt.pos_buf[g] + DS_QPOS_OFFSET);
         for (uint32_t r = 0u; r < DSPARK_K; ++r)
             qpos[r] = query_start_pos + r;
     }
@@ -364,13 +391,23 @@ int forward_dspark_draft_7(
     uint32_t base_ar = g_ds_rt.ar_call_idx;
 
     for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
-        /* --- Phase 1: Project accepted target aux rows -> 5-layer ring KV --- */
-        if (ctx_m > 0u) {
+        /* --- Phase 1: Project accepted target aux ring rows -> 5-layer ring KV ---
+         * Processes up to 64 contiguous ring rows per chunk without crossing 4096 wrap. */
+        uint32_t off = 0u;
+        while (off < ctx_m) {
+            uint32_t p0 = ctx_pos0 + off;
+            uint32_t slot = p0 & DSPARK_RING_MASK;
+            uint32_t rem = ctx_m - off;
+            uint32_t to_wrap = DSPARK_WINDOW - slot;
+            uint32_t b_m = (rem < to_wrap) ? rem : to_wrap;
+            if (b_m > DS_CTX_CHUNK_MAX)
+                b_m = DS_CTX_CHUNK_MAX;
+
             DsparkFcKernarg fka;
-            fka.y_ptr = g_hidden[g];
+            fka.y_ptr = g_ds_rt.ctx_fc[g];
             fka.w_ptr = g_dspark_fc[g];
-            fka.x_ptr = g_dspark_aux[g];
-            fka.M = ctx_m;
+            fka.x_ptr = g_dspark_aux[g] + (uint64_t)slot * DS_AUX_ROW_BYTES;
+            fka.M = b_m;
             fka.N = DS_HIDDEN;
             fka.K = 5u * DS_HIDDEN;
             fka.y_stride_b = DS_RES_BYTES; /* flags=1 -> FP32 output for GemmaRMSNorm */
@@ -383,7 +420,10 @@ int forward_dspark_draft_7(
             dspark_pack_fc_dispatch(&disp, &fka);
             if (ds_emit_packed(g, 0u, &disp, 0) != 0)
                 return -1;
-            if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], g_dspark_hidden_norm[g]) != 0)
+            int nrc = (b_m <= 8u)
+                ? ds_emit_rmsnorm8(g, g_ds_rt.ctx_norm[g], g_ds_rt.ctx_fc[g], g_dspark_hidden_norm[g])
+                : ds_emit_rmsnorm64(g, g_ds_rt.ctx_norm[g], g_ds_rt.ctx_fc[g], g_dspark_hidden_norm[g]);
+            if (nrc != 0)
                 return -1;
 
             for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
@@ -392,14 +432,14 @@ int forward_dspark_draft_7(
                 if (!pd_va)
                     return -1;
                 DsparkMxfp8ProjDesc pds[2];
-                pds[0].y_ptr = g_k_buf[g]; pds[0].w_ptr = lp->k_proj_w; pds[0].s_ptr = lp->k_proj_s;
+                pds[0].y_ptr = g_ds_rt.ctx_k[g]; pds[0].w_ptr = lp->k_proj_w; pds[0].s_ptr = lp->k_proj_s;
                 pds[0].N = 128u; pds[0].y_stride_b = DS_KV_ROW_BYTES;
-                pds[1].y_ptr = g_v_buf[g]; pds[1].w_ptr = lp->v_proj_w; pds[1].s_ptr = lp->v_proj_s;
+                pds[1].y_ptr = g_ds_rt.ctx_v[g]; pds[1].w_ptr = lp->v_proj_w; pds[1].s_ptr = lp->v_proj_s;
                 pds[1].N = 128u; pds[1].y_stride_b = DS_KV_ROW_BYTES;
                 ds_copy_bytes((void *)(uintptr_t)pd_va, pds, (uint32_t)sizeof(pds));
 
                 DsparkMxfp8LinearKernarg lka = {
-                    pd_va, g_normed[g], ctx_m, DS_HIDDEN, DS_ROW_BYTES, 2u, 4u, 0u, 0u
+                    pd_va, g_ds_rt.ctx_norm[g], b_m, DS_HIDDEN, DS_ROW_BYTES, 2u, 4u, 0u, 0u
                 };
                 dspark_pack_mxfp8_linear_dispatch(&disp, &lka);
                 if (ds_emit_packed(g, 4u, &disp, 0) != 0)
@@ -407,15 +447,16 @@ int forward_dspark_draft_7(
 
                 DsparkRopeRingKernarg rka = {
                     0u, g_ds_rt.ring_k[g][l], g_ds_rt.ring_v[g][l],
-                    0u, g_k_buf[g], g_v_buf[g],
+                    0u, g_ds_rt.ctx_k[g], g_ds_rt.ctx_v[g],
                     0u, lp->k_norm, g_ds_rt.cos_tab[g], g_ds_rt.sin_tab[g],
-                    g_ds_rt.pos_buf[g], ctx_m, DS_Q_PER_GPU, DS_KV_PER_GPU,
+                    g_ds_rt.pos_buf[g] + (uint64_t)off * 4u, b_m, DS_Q_PER_GPU, DS_KV_PER_GPU,
                     DSPARK_RING_MASK, 0u, 0u
                 };
                 dspark_pack_rope_ring_dispatch(&disp, &rka);
                 if (ds_emit_packed(g, 1u, &disp, 0) != 0)
                     return -1;
             }
+            off += b_m;
         }
 
         /* --- Phase 2: 5-layer non-causal 4096-window backbone on 7 query tokens --- */
@@ -464,7 +505,7 @@ int forward_dspark_draft_7(
             DsparkRopeRingKernarg qr_ka = {
                 g_q_buf[g], g_k_buf[g], 0u, g_q_buf[g], g_k_buf[g], 0u,
                 lp->q_norm, lp->k_norm, g_ds_rt.cos_tab[g], g_ds_rt.sin_tab[g],
-                g_ds_rt.pos_buf[g] + 64u, DSPARK_K, DS_Q_PER_GPU, DS_KV_PER_GPU,
+                g_ds_rt.pos_buf[g] + DS_QPOS_OFFSET, DSPARK_K, DS_Q_PER_GPU, DS_KV_PER_GPU,
                 DSPARK_RING_MASK, 1u, 0u
             };
             dspark_pack_rope_ring_dispatch(&disp, &qr_ka);

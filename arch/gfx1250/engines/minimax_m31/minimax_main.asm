@@ -334,8 +334,9 @@ dspark_draft_code:
     DS_BIN 3, "k_dspark_markov_conf.bin"
     DS_BIN 4, "k_gemm_mxfp8_bf16.bin"
     DS_BIN 5, "k_gemm_mxfp8_swiglu.bin"
-    times (6*KSLOT_SIZE - ($-dspark_draft_code)) db 0
-%define DSPARK_CODE_ALLOC (6*KSLOT_SIZE + 4096)
+    DS_BIN 6, "k_rmsnorm_gemma_tile64.bin"
+    times (7*KSLOT_SIZE - ($-dspark_draft_code)) db 0
+%define DSPARK_CODE_ALLOC (7*KSLOT_SIZE + 4096)
 g_dspark_prefill_off: dq KCODE_TOTAL
 %endif
 
@@ -478,7 +479,7 @@ g_prefill:          resq 1
 g_verify_head:      resq 1
 g_dspark_kcode_base: resq N_GPUS
 g_dspark_aux:       resq N_GPUS
-g_dspark_aux_save:  resb (N_GPUS * 5 * MM_HIDDEN * 2)
+g_patch_aux:        resq (N_GPUS * 5)
 %endif
 g_dump_rows:        resb MM_ROWS * MM_N_LAYER * SZ_HIDDEN
 %endif
@@ -1452,15 +1453,23 @@ record_step_ib:
     call karg_alloc
     mov rdx,rax
     pop rax
+    mov r8,rax                  ; save tap_idx (0..4)
     imul rax,rax,(MM_HIDDEN * 2)
     lea rcx,[g_dspark_aux]
     add rax,[rcx + rbx*8]
     mov [rdx + 0x00],rax
     lea rcx,[g_hidden]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x08],r8
+    mov r9,[rcx + rbx*8]
+    mov [rdx + 0x08],r9
     mov dword [rdx + 0x10],MM_HIDDEN
     mov dword [rdx + 0x14],(5 * MM_HIDDEN * 2)
+    mov dword [rdx + 0x18],0    ; start_pos: patched per step!
+    mov dword [rdx + 0x1C],4095 ; ring_mask (4096-slot prompt-tail aux ring)
+    imul eax,ebx,5
+    add eax,r8d
+    lea r9,[rdx + 0x18]
+    lea rcx,[g_patch_aux]
+    mov [rcx + rax*8],r9
     mov edi,KID_AUX_CAPTURE
     call kdesc_va
     mov rsi,rax
@@ -1800,6 +1809,18 @@ forward_one_token:
     inc ebx
     cmp ebx,N_POS_PATCHES
     jb .pp_lp
+%ifdef MM_DSPARK
+    ; Patch start_pos for all 5 DSpark aux-capture taps on all ranks
+    ; (shared across 1-row, 8-row, and 64-row streams).
+    lea rcx,[g_patch_aux]
+    xor ebx,ebx
+.pa_lp:
+    mov rax,[rcx + rbx*8]
+    mov [rax],esi
+    inc ebx
+    cmp ebx,(N_GPUS * 5)
+    jb .pa_lp
+%endif
 %ifdef MM_SPX_TP4
 %ifdef MM_CHUNK_PREFILL
     cmp byte [g_prefill],2
@@ -2043,53 +2064,18 @@ forward_verify_8:
     jmp .vrow_lp
 
 .split_cross:
-    ; Boundary path: 8 scalar forward_one_token steps; collect each row's aux tap.
+    ; Boundary path: 8 scalar forward_one_token steps; each step writes directly
+    ; into g_dspark_aux ring slot (start_pos + r) & 4095.
     xor r15d,r15d
 .sc_lp:
     cmp r15d,MM_ROWS
-    jge .sc_restore0
+    jge .ok
     mov edi,[r12 + r15*4]
     lea esi,[r13d + r15d]
     call forward_one_token
     mov [r14 + r15*4],eax
-    ; Copy row 0 aux (61440 B) into row r15 (or save row 0 in host buffer first).
-    xor ebx,ebx
-.sc_gpu:
-    cmp ebx,N_GPUS
-    jge .sc_nxt
-    lea rcx,[g_dspark_aux]
-    mov rsi,[rcx + rbx*8]
-    test r15d,r15d
-    jnz .sc_to_row
-    imul rax,rbx,(5 * MM_HIDDEN * 2)
-    lea rdi,[g_dspark_aux_save]
-    add rdi,rax
-    jmp .sc_cp
-.sc_to_row:
-    imul rax,r15,(5 * MM_HIDDEN * 2)
-    lea rdi,[rsi + rax]
-.sc_cp:
-    mov ecx,(5 * MM_HIDDEN * 2) / 8
-    rep movsq
-    inc ebx
-    jmp .sc_gpu
-.sc_nxt:
     inc r15d
     jmp .sc_lp
-.sc_restore0:
-    xor ebx,ebx
-.sc_r0:
-    cmp ebx,N_GPUS
-    jge .ok
-    lea rcx,[g_dspark_aux]
-    mov rdi,[rcx + rbx*8]
-    imul rax,rbx,(5 * MM_HIDDEN * 2)
-    lea rsi,[g_dspark_aux_save]
-    add rsi,rax
-    mov ecx,(5 * MM_HIDDEN * 2) / 8
-    rep movsq
-    inc ebx
-    jmp .sc_r0
 
 .ok:
     sfence
@@ -2516,7 +2502,7 @@ _start:
     cmp r12d,N_GPUS
     jb .code_rank
 %ifdef MM_DSPARK
-    ; Upload the 6 DSpark draft kernels (B20 + B18) + guard page to each GPU.
+    ; Upload the 7 DSpark draft kernels (B20 + B18 + 64-row RMSNorm) + guard page to each GPU.
     xor r12d,r12d
 .ds_code_rank:
     mov edi,r12d
@@ -2529,7 +2515,7 @@ _start:
     mov [rcx + r12*8],rax
     mov rdi,rax
     lea rsi,[dspark_draft_code]
-    mov ecx,(6 * KSLOT_SIZE) / 8
+    mov ecx,(7 * KSLOT_SIZE) / 8
     rep movsq
     xor eax,eax
     mov ecx,4096 / 8
@@ -2537,7 +2523,7 @@ _start:
     mfence
     mov rdi,[rcx + r12*8]
     lea rsi,[dspark_draft_code]
-    mov ecx,(6 * KSLOT_SIZE) / 8
+    mov ecx,(7 * KSLOT_SIZE) / 8
     repe cmpsq
     jne .code_err
     inc r12d
@@ -2607,7 +2593,7 @@ _start:
     ALLOC_ACT g_router_logits, SZ_ROUTER_LOGITS, MM_LOGIT_BYTES
 %ifdef MM_DSPARK
     ALLOC_VRAM g_lm_logits,    (MM_ROWS * SZ_LM_LOGITS)
-    ALLOC_VRAM g_dspark_aux,   (MM_ROWS * 5 * MM_HIDDEN * 2)
+    ALLOC_VRAM g_dspark_aux,   (4096 * 5 * MM_HIDDEN * 2)
 %else
     ALLOC_VRAM g_lm_logits,    SZ_LM_LOGITS
 %endif

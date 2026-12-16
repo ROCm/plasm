@@ -92,7 +92,7 @@ KERNELS += k_aux_capture_bf16
 endif
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 ifeq ($(DSPARK),1)
-DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin)
+DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin k_rmsnorm_gemma_tile64.bin)
 KERNEL_BINS += $(DSPARK_DRAFT_BINS)
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_swigluoai k_allreduce_8gpu_res,$(KERNELS))
 else
@@ -124,11 +124,11 @@ TILE64_KERNELS += k_aux_capture_bf16
 endif
 TILE64_BINS := $(addsuffix _tile64.bin,$(addprefix $(BUILD)/,$(TILE64_KERNELS)))
 TILE64_WMMA := $(addprefix $(BUILD)/,k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin k_index_score_wmma.bin k_index_topk_chunk.bin)
-$(TILE64_BINS): $(BUILD)/%_tile64.bin: kernels/%.asm kernels/mx_dot.inc | $(BUILD)
-	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -DMM_TILE64 -Wall -Werror -f bin $< -o $@
 $(TILE64_WMMA): kernels/chunk_attention.inc
 KERNEL_BINS := $(sort $(KERNEL_BINS) $(TILE64_BINS) $(TILE64_WMMA))
 endif
+$(BUILD)/%_tile64.bin: kernels/%.asm kernels/mx_dot.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -DMM_TILE64 -Wall -Werror -f bin $< -o $@
 CHECK_BINS := $(addprefix $(BUILD)/k_math_rate_,4.bin 8.bin 16.bin 32.bin) \
 	$(BUILD)/k_read_bw.bin $(addprefix $(BUILD)/k_verify_,6144x6144.bin 6144x3072.bin 1536x6144.bin 6144x768.bin)
 

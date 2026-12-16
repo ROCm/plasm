@@ -6,12 +6,14 @@
 ; Each thread converts 4 F32 elements (16 B load -> 8 B BF16 RNE store).
 ;
 ; Kernarg (32B):
-;   +0x00: u64 dst_bf16      (base + tap_idx * 12288)
+;   +0x00: u64 dst_bf16      (g_dspark_aux ring base + tap_idx * 12288)
 ;   +0x08: u64 src_f32       (g_hidden)
 ;   +0x10: u32 dim           (6144, multiple of 256)
 ;   +0x14: u32 dst_row_bytes (61440 = 5 * 6144 * 2)
+;   +0x18: u32 start_pos     (logical position of row 0, patched per step)
+;   +0x1C: u32 ring_mask     (4095 for 4096-slot prompt-tail aux ring)
 ; Launch: block_x = 64, grid_x = dim / 4 (1536), lds_bytes = 0
-;   (With -DMM_PREFILL, grid_x is scaled by MM_ROWS = 8 via MM_ROW_ID.)
+;   (With -DMM_PREFILL: 8 rows; with -DMM_PREFILL -DMM_TILE64: 64 rows.)
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -25,12 +27,19 @@ GFX1250_KERNEL_DESC 256, 16, 0, 24, 0, 0x80
 times (256 - 64) db 0
 
     MM_ROW_ID
-    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=dst, s[6:7]=src, s8=dim, s9=dst_row_bytes
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=dst, s[6:7]=src, s8=dim, s9=dst_row_bytes, s10=start_pos, s11=ring_mask
     R4_S_WAIT_KMCNT      0
 %ifdef MM_PREFILL
     MM_ADVANCE MM_RES_BYTES, 6
-    R4_S_MUL_I32         48, 3, 9                   ; row * dst_row_bytes
+    R4_S_ADD_CO_U32      48, 10, 3                  ; start_pos + row
+    R4_S_AND_B32         48, 48, 11                 ; ring_slot = (start_pos + row) & ring_mask
+    R4_S_MUL_I32         48, 48, 9                  ; ring_slot * dst_row_bytes (< 252 MB)
     R4_S_ADD_CO_U32      4, 4, 48
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+%else
+    R4_S_AND_B32         15, 10, 11                 ; ring_slot = start_pos & ring_mask
+    R4_S_MUL_I32         15, 15, 9                  ; ring_slot * dst_row_bytes
+    R4_S_ADD_CO_U32      4, 4, 15
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 %endif
 
