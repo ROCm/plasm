@@ -1,3 +1,91 @@
+%ifdef MM_TP_EXPERTS
+; A single Wave32 ranks up to 32 global route slots by (expert, slot).
+; Emit one record per distinct expert and a reverse index per slot.
+bits 64
+%include "gfx1250_strict.inc"
+GFX1250_KERNEL_DESC 256, 32, 0, 20, 0, 0x80
+times (256 - 64) db 0
+    R4_S_LOAD_B128 4, 0, 0
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0
+    R4_S_WAIT_KMCNT 0
+%ifdef SINGLE_ROW
+    ; Top-4 winners are distinct. Each has one pair on every rank.
+    R4_S_MOV_B32 S_EXEC_LO, R_IMM(15)
+    R4_GLOBAL_LOAD_B32 2, 1, 6, 0
+    R4_V_LSHLREV_B32_E32 3, R_IMM(6), 0
+    R4_V_MOV_B32_E32 4, R_IMM(1)
+    R4_V_MOV_B32_E32 5, R_IMM(0)
+    R4_GLOBAL_STORE_B32 1, 0, 4, 0x840
+    R4_GLOBAL_STORE_B32 3, 0, 4, 84
+    R4_GLOBAL_STORE_B32 3, 4, 4, 68
+    R4_GLOBAL_STORE_B32 3, 5, 4, 76
+    R4_GLOBAL_STORE_B32 3, 5, 4, 80
+    R4_S_WAIT_LOADCNT 0
+    R4_GLOBAL_STORE_B32 3, 2, 4, 64
+    R4_V_MOV_B32_E32 8, R_IMM(4)
+    R4_V_MOV_B32_E32 9, R_IMM(4)
+%else
+    R4_V_AND_B32_E32 2, R_IMM(15), 1
+    R4_V_LSHRREV_B32_E32 3, R_IMM(2), 0
+    R4_V_LSHLREV_B32_E32 3, R_IMM(6), 3
+    R4_V_OR_B32_E32 2, R_VSRC(3), 2
+    R4_GLOBAL_LOAD_B32 3, 2, 6, 0
+    R4_V_MOV_B32_E32 4, R_IMM(0)
+    R4_V_MOV_B32_E32 5, R_IMM(1)
+    R4_S_WAIT_LOADCNT 0
+    ; Sort by (expert, slot) so every key has a unique rank.
+    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 3
+    R4_V_OR_B32_E32 3, R_VSRC(0), 3
+%assign i 0
+%rep 32
+    dd 0xd760000f, 0x02000103 | (R_IMM(i)<<9) ; v_readlane_b32 s15, v3, i
+    R4_V_CMP_LT_U32_E32 15, 3
+    R4_V_CNDMASK_B32_E32 6, R_IMM(0), 5
+    R4_V_ADD_NC_U32_E32 4, R_VSRC(6), 4
+%assign i i+1
+%endrep
+    R4_GLOBAL_STORE_B32 1, 4, 4, 0x840
+    R4_V_LSHLREV_B32_E32 7, R_IMM(2), 4
+    dd 0xdac80000, 0x06000307 ; ds_permute_b32 v6, v7, v3
+    R4_V_ADD_NC_U32_E32 2, R_NEG(4), 1
+    R4_V_MOV_B32_E32 10, R_NEG(1)
+    R4_V_SUB_NC_U32_E32 11, R_IMM(31), 0
+    R4_V_LSHRREV_B32_E32 10, R_VSRC(11), 10
+    R4_S_WAIT_DSCNT 0
+    R4_V_LSHRREV_B32_E32 12, R_IMM(5), 6
+    R4_DS_BPERMUTE_B32 13, 2, 12
+    R4_V_BFE_U32 14, R_VSRC(6), R_IMM(2), R_IMM(3)
+    R4_S_WAIT_DSCNT 0
+    ; s14 marks the first pair of each expert. The shifted mask
+    ; gives the last pair, which writes the complete tile header.
+    R4_V_CMP_NE_U32_E32 R_VSRC(12), 13
+    R4_S_OR_B32 14, S_VCC_LO, R_IMM(1)
+    R4_S_LSHR_B32 15, 14, R_IMM(1)
+    dd 0xd71f0008, 0x0201000f ; v_mbcnt_lo_u32_b32 v8, s15, 0
+    R4_V_AND_B32_E32 6, 14, 10
+    dd 0x7e0e7306 ; v_clz_i32_u32_e32 v7, v6
+    R4_V_SUB_NC_U32_E32 7, R_IMM(31), 7
+    R4_V_SUB_NC_U32_E32 9, R_VSRC(0), 7
+    R4_V_LSHLREV_B32_E32 8, R_IMM(6), 8
+    R4_V_ADD_NC_U32_E32 15, R_VSRC(8), 9
+    dd 0xee060004, (14<<23), (76<<8)|15 ; global_store_b8 v15, v14, s[4:5] offset:76
+    R4_V_ADD_NC_U32_E32 9, R_IMM(1), 9
+    R4_S_MOV_B32_LIT 16, 0x80000000
+    R4_S_OR_B32 S_EXEC_LO, 15, 16
+    R4_GLOBAL_STORE_B32 8, 12, 4, 64
+    R4_GLOBAL_STORE_B32 8, 9, 4, 68
+    R4_GLOBAL_STORE_B32 8, 7, 4, 84
+    dd 0xbe8f180e ; s_bcnt1_i32_b32 s15, s14
+    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)
+    R4_V_MOV_B32_E32 8, 15
+    R4_V_MOV_B32_E32 9, R_IMM(32)
+%endif
+    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)
+    R4_GLOBAL_STORE_B32 1, 8, 4, 0
+    R4_GLOBAL_STORE_B32 1, 9, 4, 4
+    R4_S_WAIT_STORECNT 0
+    R4_S_ENDPGM
+%else
 ; ============================================================================
 ; k_moe_group8.asm - gfx1250 Zero-Host-Wait 8-Row EP4 Expert Grouping Kernel
 ;
@@ -252,3 +340,5 @@ times (256 - 64) db 0
 .done:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+%endif

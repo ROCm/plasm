@@ -35,6 +35,9 @@ REQUIRED_BINS = (
 H_DIM = 6144
 INTER_DIM = 3072
 N_LOCAL_EXPERTS = 32
+_tp_flag = BUILD / ".tp_experts"
+TP_EXPERTS = _tp_flag.exists() and _tp_flag.read_text().strip() == "1"
+ep_only = pytest.mark.skipif(TP_EXPERTS, reason="Requires rank-local expert IDs and whole expert weights")
 E2M1_LUT = np.array(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=np.float32,
@@ -138,6 +141,7 @@ def _verify_group8_plan(
 
 
 @pytest.mark.parametrize("rows", [1, 8])
+@ep_only
 def test_group8_and_fold_routing_patterns(kfd, rows):
     """Verify k_moe_group8 plan + reverse map and k_moe_fold across diverse routing patterns."""
     rng = np.random.default_rng(101)
@@ -209,6 +213,7 @@ def test_group8_and_fold_routing_patterns(kfd, rows):
         np.testing.assert_array_equal(got, ref, err_msg=f"k_moe_fold mismatch in case {name}")
 
 
+@ep_only
 def test_grouped_moe_empty_rank_all_four_kernels(kfd):
     """Empty EP4 rank (n_active == 0): all four kernels exit cleanly without touching outputs."""
     rng = np.random.default_rng(202)
@@ -268,6 +273,7 @@ def test_grouped_moe_empty_rank_all_four_kernels(kfd):
     np.testing.assert_array_equal(shared_buf.read_array(np.uint16, (8, H_DIM)), shared_bf16)
 
 
+@ep_only
 def test_grouped_moe_end_to_end_multi_expert_high_id(kfd):
     """End-to-end chain: k_moe_group8 -> k_moe_w4a16 -> k_moe_w4a16_dn -> k_moe_fold.
 
@@ -444,6 +450,7 @@ def test_grouped_moe_end_to_end_multi_expert_high_id(kfd):
     np.testing.assert_allclose(_bf16_to_f32(fold_got_u16), e2e_ref_f32, rtol=1.5e-2, atol=3e-3)
 
 
+@ep_only
 def test_grouped_moe_one_row_and_eight_row_boundaries(kfd):
     """Test 1-row and full 8-row expert counts with nonzero pair offset and mixed scales.
 
@@ -588,7 +595,9 @@ def test_expert_tile_coverage(kernel, width):
 
     scale = literal(r"s_mov_b32 s3, (0x[0-9a-f]+|[0-9]+)")
     shift = literal(r"s_lshr_b32 s3, s3, ([0-9]+)")
-    tiles = literal(r"s_mov_b32 s28, (0x[0-9a-f]+|[0-9]+)")
+    tiles = literal(r"s_mov_b32 s28, (?:lit\()?(0x[0-9a-f]+|[0-9]+)")
+    if TP_EXPERTS:
+        width //= 4 if kernel == "k_moe_w4a16" else 2
     assert tiles == width // 16
     for group in range(32 * tiles):
         entry = ((group * scale) & 0xFFFFFFFF) >> shift
@@ -604,7 +613,8 @@ def test_loader_packs_expert_panels(tmp_path):
     lib = tmp_path / "pack.so"
     asm = tmp_path / "pack.asm"
     asm.write_text(
-        'bits 64\nsection .text\nglobal pack_expert_weights, pack_expert_scales\n%include "moe_pack.inc"\n'
+        "bits 64\nsection .text\nglobal pack_expert_weights, pack_expert_scales\n"
+        'global pack_expert_weights_strided, pack_expert_scales_strided\n%include "moe_pack.inc"\n'
     )
     subprocess.run(["nasm", "-felf64", "-o", obj, asm], cwd=folder, check=True)
     subprocess.run(["ld", "-shared", "-z", "noexecstack", "-o", lib, obj], check=True)
@@ -626,3 +636,115 @@ def test_loader_packs_expert_panels(tmp_path):
             fn(dst.ctypes.data + 64, raw.ctypes.data + 1, src.shape[1], n)
             assert np.all(dst[:64] == 0xA5) and np.all(dst[-64:] == 0xA5)
             np.testing.assert_array_equal(dst[64:-64], expected.ravel())
+
+            # Tensor shards select rows in gate/up and columns in down.
+            pack = getattr(loader, fn.__name__ + "_strided")
+            pack.argtypes = [*fn.argtypes, ctypes.c_uint]
+            pack.restype = None
+            axis = int(n == H_DIM)
+            for rank in range(4):
+                shard = np.split(src, 4, axis=axis)[rank]
+                offset = shard.ctypes.data - src.ctypes.data
+                dst = np.full(shard.size + 128, 0xA5, np.uint8)
+                pack(dst.ctypes.data + 64, raw.ctypes.data + 1 + offset, shard.shape[1], shard.shape[0], src.shape[1])
+                ref = _pack_expert(np.split(codes, 4, axis)[rank], np.split(scales, 4, axis)[rank])
+                np.testing.assert_array_equal(dst[64:-64], ref[int(src is scales)].ravel())
+                assert np.all(dst[:64] == 0xA5) and np.all(dst[-64:] == 0xA5)
+
+
+@pytest.mark.skipif(not TP_EXPERTS, reason="Build with TP_EXPERTS=1 and chunk-kernels")
+def test_tensor_expert_pipeline(kfd):
+    """Check one rank's projections, plan and fold across all three row layouts."""
+    rng = np.random.default_rng(77)
+    H = H_DIM
+    J = 768
+    experts = (0, 31, 64, 92, 127)
+    route = np.full((64, 16), 0xDEADBEEF, "u4")
+    for i in range(64):
+        route[i, :4] = rng.choice(experts, size=4, replace=False)
+    wts = np.zeros((64, 16), "f4")
+    wts[:, :4] = rng.integers(1, 9, size=(64, 4)).astype("f4") / 8
+    x = _f32_to_bf16(rng.normal(0, 0.28, (64, H)))
+    shared = _f32_to_bf16(rng.normal(0, 0.17, (64, H)))
+
+    def upload(v):
+        b = kfd.alloc(v.nbytes)
+        b.write_array(v)
+        return b
+
+    def projection(n, k):
+        w, s = kfd.alloc(128 * n * k // 2), kfd.alloc(128 * n * k // 32)
+        ref = {}
+        for e in experts:
+            packed, scales, ref[e] = _make_mxfp4_expert(rng, n, k, 116, 121)
+            _write_expert_slice(w, e, packed)
+            _write_expert_slice(s, e, scales)
+        return w, s, ref
+
+    gate, sg, wg = projection(J, H)
+    up, su, wu = projection(J, H)
+    down, sd, wd = projection(H, J)
+    ids, wt, xx = map(upload, [route, wts, x])
+    a = kfd.alloc(257 * J * 2)
+    y = kfd.alloc(257 * H * 2)
+    plan = kfd.alloc(41024)
+    out = kfd.alloc(shared.nbytes)
+    prior = []
+    for m in (1, 8, 64):
+        root = BUILD if m < 64 else BUILD / "large"
+
+        def run(name, args, groups, block, lds=0):
+            kfd.dispatch(
+                kfd.load_kernel(root / ("k_moe_" + name + ".bin")),
+                args,
+                grid_x=groups * block,
+                block_x=block,
+                lds_bytes=lds,
+            )
+
+        out.write_array(shared)
+        plan.write_array(np.full(41024 // 4, 0xFFFFFFFF, "u4"))
+        a.write_array(np.full((257, J), 0xFFFF, "u2"))
+        y.write_array(np.full((257, H), 0xFFFF, "u2"))
+        if m < 64:
+            run("group" + str(m), struct.pack("<4Q", plan.va, ids.va, wt.va, 0), 1, 32)
+        else:
+            run("group_chunk", struct.pack("<2Q2IQ", plan.va, ids.va, m, m // 32, 0), 1, m, 17408)
+        p = plan.read_array("u4", (41024 // 4,))
+        num = int(p[0])
+        off = (0x840 if m < 64 else 0x6000) // 4
+        rev = p[off : off + 4 * m].reshape(m, 4)
+        assert p[1] == 4 * m and sorted(rev.ravel()) == list(range(4 * m))
+        assert np.all(p[-16:] == 0xFFFFFFFF)
+        run(
+            "w4a16",
+            struct.pack("<8Q", a.va, gate.va, sg.va, up.va, su.va, xx.va, plan.va, 0),
+            num * 48 + 3,
+            128,
+            4096 if m < 64 else 8192,
+        )
+        ag = a.read_array("u2", (257, J))
+        assert np.all(ag[m * 4 :] == 65535)
+        run("w4a16_dn", struct.pack("<8Q", y.va, down.va, sd.va, 0, 0, a.va, plan.va, 0), num * 192 + 3, 64)
+        yg = y.read_array("u2", (257, H))
+        assert np.all(yg[m * 4 :] == 65535)
+        run("fold", struct.pack("<4Q", out.va, y.va, plan.va, wt.va), m * 12, 128)
+        z = out.read_array("u2", (64, H))
+        assert np.all(z[m:] == shared[m:])
+        for e in experts:
+            i, j = np.where(route[:m, :4] == e)
+            if not i.size:
+                continue
+            ii = rev[i, j]
+            src = _bf16_to_f32(x[i])
+            ar = _f32_to_bf16(_swiglu_oai_ref(src @ wg[e].T, src @ wu[e].T))
+            yr = _f32_to_bf16(_bf16_to_f32(ag[ii]) @ wd[e].T)
+            np.testing.assert_allclose(_bf16_to_f32(ag[ii]), _bf16_to_f32(ar), rtol=0.01, atol=0.002)
+            np.testing.assert_allclose(_bf16_to_f32(yg[ii]), _bf16_to_f32(yr), rtol=0.01, atol=0.002)
+        calc = np.zeros((m, H), dtype="f4")
+        for j in range(4):
+            calc += _bf16_to_f32(yg[rev[:, j]]) * wts[:m, j : j + 1]
+        np.testing.assert_array_equal(z[:m], _f32_to_bf16(_bf16_to_f32(shared[:m]) + calc))
+        for old in prior:
+            np.testing.assert_array_equal(z[: len(old)], old)
+        prior.append(z[:m].copy())

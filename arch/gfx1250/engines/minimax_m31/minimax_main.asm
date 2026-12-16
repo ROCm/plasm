@@ -437,7 +437,9 @@ s_synth_banner2:    db ')',10,0
 %endif
 s_def_model:        db '/mnt/model/MiniMax-M3.1-Flash-Quark-MXFP4',0
 
-%ifdef MM_SPX_TP4
+%ifdef MM_TP_EXPERTS
+s_banner:           db '[minimax-m31] gfx1250 SPX TP4, tensor-parallel experts',10,0
+%elifdef MM_SPX_TP4
 s_banner:           db '[minimax-m31] gfx1250 SPX TP4/EP4',10,0
 %else
 s_banner:           db '[minimax-m31] gfx1250 DPX TP8/EP8',10,0
@@ -1363,8 +1365,14 @@ record_step_ib:
     mov [rdx + 0x10],r8
     mov r8,[r13 + MiniMaxLayer.router_bias]
     mov [rdx + 0x18],r8
+%ifdef MM_TP_EXPERTS
+    ; Every rank routes all four winners with global expert IDs.
+    mov dword [rdx + 0x20],0
+    mov dword [rdx + 0x24],MM_N_EXPERT
+%else
     mov [rdx + 0x20],ebx
     mov dword [rdx + 0x24],MM_EXPERTS_PER_GPU
+%endif
     mov dword [rdx + 0x28],MM_ROUTED_SCALE_F32
     mov edi,KID_ROUTER_TOPK4
     call kdesc_va
@@ -1407,7 +1415,11 @@ record_step_ib:
     LAYER_ARG exp_w3_s, 32
     RANK_ARG g_normed, 40
     RANK_ARG g_moe_plan, 48
+%ifdef MM_TP_EXPERTS
+    EXPERT_PACKET KID_MOE_GU_MXFP4, (MM_N_EXPERT_USED*MM_MOE_INTER/64*128), 128, 4096
+%else
     EXPERT_PACKET KID_MOE_GU_MXFP4, (MM_N_EXPERT_USED*MM_MOE_INTER/16*128), 128, 4096
+%endif
 
     EXPERT_ARGS
     RANK_ARG g_moe_down, 0
@@ -1415,7 +1427,11 @@ record_step_ib:
     LAYER_ARG exp_w2_s, 16
     RANK_ARG g_moe_act, 40
     RANK_ARG g_moe_plan, 48
+%ifdef MM_TP_EXPERTS
+    EXPERT_PACKET KID_MOE_DN_MXFP4, (MM_N_EXPERT_USED*MM_HIDDEN/16*32), 64, 0
+%else
     EXPERT_PACKET KID_MOE_DN_MXFP4, (MM_N_EXPERT_USED*MM_HIDDEN/16*128), 128, 2048
+%endif
 
     EXPERT_ARGS
     RANK_ARG g_p_ffn, 0

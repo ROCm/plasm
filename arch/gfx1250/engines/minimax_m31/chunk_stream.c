@@ -2,11 +2,16 @@
 // the same weights and KV history. Per-step patches touch only positions,
 // the score grid, token IDs and the shared per-row metadata.
 #include "chunk_packet.h"
+#ifdef MM_TP_EXPERTS
+#define ROUTED_EXPERTS 128
+#else
+#define ROUTED_EXPERTS 32
+#endif
 
 #ifdef MM_DSPARK
-enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 22, TILES = (M * 4 + 32 * 15) / 16 };
+enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 22, TILES = (M * 4 + ROUTED_EXPERTS * 15) / 16 };
 #else
-enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 21, TILES = (M * 4 + 32 * 15) / 16 };
+enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 21, TILES = (M * 4 + ROUTED_EXPERTS * 15) / 16 };
 #endif
 enum {
     NORM = 1,
@@ -107,8 +112,14 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
             continue;
         case UP:
         case DOWN:
+#ifdef MM_TP_EXPERTS
+            p->grid = TILES * (kid == UP ? 48 * 128 : 384 * 32);
+            p->block = kid == UP ? 128 : 64;
+            p->lds = kid == UP ? 8192 : 0;
+#else
             p->grid = TILES * (kid == UP ? 192 : 384) * 128;
             p->lds = kid == UP ? 8192 : 4096;
+#endif
             continue;
         default:
             continue;
@@ -131,7 +142,11 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
                 put(x, 136, ptr(fold, 16));
                 put(x, 144, ptr(fold, 24));
                 x[39] = 4096;
+#ifdef MM_TP_EXPERTS
+                x[40] = 0x6000;
+#else
                 x[40] = 0x5000;
+#endif
                 fold = NULL;
             }
             p->grid = M * 256;
@@ -175,7 +190,11 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
             x[4] = M;
             x[5] = M / 32;
             p->grid = p->block = M;
+#ifdef MM_TP_EXPERTS
+            p->lds = 17408;
+#else
             p->lds = 4096;
+#endif
             break;
         }
     }

@@ -177,6 +177,18 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->router_topk_nobar_seen[g]++;
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[48 / 8]); /* row_meta */
         m->vram_meta_checks[g]++;
+#ifdef MM_TP_EXPERTS
+        CHECK(u[8] == 0u && u[9] == 128u);
+#else
+        CHECK(u[8] == g && u[9] == 32u);
+#endif
+    } else if (kid == T4K_MOE_GROUP) {
+        CHECK(gx == bx && bx == 32u * u[5] && u[5] == (u[4] + 31u) / 32u);
+        CHECK(lds == MM_MOE_GROUP_LDS);
+    } else if (kid == T4K_MOE_W4A16_GU) {
+        CHECK(gx % ((MM_EXPERT_INTER_GPU / 16u) * 128u) == 0 && bx == 128u && lds == 8192u);
+    } else if (kid == T4K_MOE_W4A16_DN) {
+        CHECK(gx % MM_MOE_DN_THREADS == 0 && bx == MM_MOE_DN_BLOCK && lds == MM_MOE_DN_LDS);
     } else if (kid == T4K_MOE_FOLD) {
         m->moe_fold_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR_UNFUSED) {
@@ -184,6 +196,8 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     } else if (kid == T4K_LAMPORT_AR) {
         uint32_t idx = m->ar_seen[g]++;
         CHECK(idx < 1024u);
+        if (u64[136 / 8])
+            CHECK(u[39] == 4096u && u[40] == MM_MOE_PLAN_OFFSET);
         uint32_t M_pad = u[0xA4 / 4];
         uint32_t N = u[0x58 / 4];
         uint32_t slot_stride = 4u * N * M_pad * 4u;
@@ -440,7 +454,7 @@ int main(void) {
     ecfg.kv_per_gpu = 1u;
     ecfg.dense_inter_gpu = 3072u;
     ecfg.shared_inter_gpu = 768u;
-    ecfg.experts_per_gpu = 32u;
+    ecfg.experts_per_gpu = MM_EXPERTS_PER_GPU;
     ecfg.vocab_local = 50016u;
     ecfg.max_rows = 256u;
     ecfg.max_reqs = 8u;
@@ -717,6 +731,37 @@ int main(void) {
         CHECK(mock.mk_n_seqs[0][mk_b + 1u] == 1u);
     }
 
+    /* Exercise a second Markov group of two, three and four sequences.
+     * Output ranges must not overlap. Both launches advance the slot ring. */
+    uint32_t slots[8];
+    for (uint32_t i = 0; i < 5u; ++i)
+        slots[i] = dslots5[i];
+    for (uint32_t n = 6u; n <= 8u; ++n) {
+        int added = t4_admit_preloaded_decode(&rt, tok_a, 32u * n, 32u, 8u, 7000u + n);
+        CHECK(added >= 0);
+        slots[n - 1u] = (uint32_t)added;
+        for (uint32_t i = 0; i < n; ++i) {
+            T4SeqState *seq = &rt.seqs[slots[i]];
+            seq->draft_projected_end = seq->seq_len - 4u;
+        }
+        uint32_t start = mock.mk_seen[0];
+        uint32_t syncs = mock.sync_calls;
+        CHECK(t4_engine_exec_batched_draft(&eng, &rt, slots, n) == 0);
+        CHECK(mock.sync_calls == syncs + 1u);
+        for (uint32_t g = 0; g < 4u; ++g) {
+            CHECK(mock.mk_seen[g] == start + 2u);
+            CHECK(mock.mk_n_seqs[g][start] == 4u);
+            CHECK(mock.mk_n_seqs[g][start + 1u] == n - 4u);
+            uint32_t stride = 4u * T4_DRAFT_K * sizeof(uint32_t);
+            CHECK(mock.mk_tok_ptrs[g][start + 1u] == mock.mk_tok_ptrs[g][start] + stride);
+            CHECK(mock.mk_conf_ptrs[g][start + 1u] == mock.mk_conf_ptrs[g][start] + stride);
+            for (uint32_t i = start; i < start + 2u; ++i) {
+                CHECK(mock.mk_cur_slots[g][i] == i % 3u);
+                CHECK(mock.mk_clr_slots[g][i] == (i + 2u) % 3u);
+            }
+        }
+    }
+
     /* Verify draft fail-closed on rank-2 AR timeout (-22), rank-3 Markov timeout (-23),
      * and cross-rank draft token disagreement (-24). */
     mock.inject_ar_timeout_rank = 2;
@@ -766,7 +811,7 @@ int main(void) {
         memset(bad_desc, 0, sizeof(bad_desc));
         CHECK(t4_validate_packet_desc((uint64_t)(uintptr_t)bad_desc, ka_base, 176u, ka_base, ka_lim, 256u, 256u, 32u) == -30);
 
-        /* Negative W4P1 expert layout tag check: corrupted tag in GU or DN must fail closed with -12 */
+        /* Negative expert layout tag check: corrupted tag in GU or DN must fail closed with -12 */
         uint8_t *bad_blob = NULL;
         CHECK(posix_memalign((void **)&bad_blob, 4096, (size_t)g_t4_kcode_bytes) == 0);
         memcpy(bad_blob, g_t4_kcode_blob, (size_t)g_t4_kcode_bytes);
