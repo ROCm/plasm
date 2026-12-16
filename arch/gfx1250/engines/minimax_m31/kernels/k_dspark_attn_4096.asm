@@ -128,14 +128,14 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      42, 42, 36
     R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
     R4_S_LOAD_B128       8,  42, 0                  ; s[8:9]=k_ring, s[10:11]=v_ring
-    R4_S_LOAD_B128       46, 42, 16                 ; s46=valid_ctx_start, s47=ctx_len, s48=q_start, s49=active
+    R4_S_LOAD_B128       48, 42, 16                 ; s48=valid_ctx_start, s49=ctx_len, s50=q_start, s51=active
     R4_S_WAIT_KMCNT      0
-    R4_S_CMP_EQ_U32      49, R_IMM(0)
+    R4_S_CMP_EQ_U32      51, R_IMM(0)
     R4_S_CBRANCH_SCC0    .row_ok
     R4_S_ENDPGM
 .row_ok:
-    R4_S_MOV_B32         19, 47                     ; s19 = ctx_len
-    R4_S_MOV_B32         20, 48                     ; s20 = query_start_pos
+    R4_S_MOV_B32         19, 49                     ; s19 = ctx_len
+    R4_S_MOV_B32         20, 50                     ; s20 = query_start_pos
     R4_S_MOV_B32         26, 45                     ; s26 = local_row (0..M_per_seq-1)
 %else
     R4_S_CMP_LT_U32      26, 16
@@ -196,10 +196,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      32, 32, R_IMM(1)           ; q_pos - window + 1
 .ctx_start_ok:
 %ifdef MM_T4_PAGED
-    ; Never read ring slots before valid_ctx_start (s46) — protects unretained/poisoned prefix history
-    R4_S_CMP_LT_U32      32, 46
+    ; Never read ring slots before valid_ctx_start (s48) — protects unretained/poisoned prefix history
+    R4_S_CMP_LT_U32      32, 48
     R4_S_CBRANCH_SCC0    .valid_ctx_ok
-    R4_S_MOV_B32         32, 46
+    R4_S_MOV_B32         32, 48
 .valid_ctx_ok:
 %endif
     R4_S_MOV_B32         39, 19                     ; s39 = split_hi = ctx_len

@@ -430,6 +430,7 @@ t4-kernels: $(T4_BINS)
 	@for k in $^; do \
 		test "$$(wc -c < $$k)" -le 4096 || { echo "$$k exceeds 4096 B"; exit 1; }; \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		if grep -E 'Warning: SGPR_[0-9]+: .*align' $$k.verify; then echo "$$k has a misaligned scalar tuple"; exit 1; fi; \
 		tail -n 1 $$k.verify; \
 	done
 
