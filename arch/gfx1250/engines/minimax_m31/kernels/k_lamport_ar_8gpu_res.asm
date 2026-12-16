@@ -61,9 +61,11 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
+%ifndef MM_T4_UNFUSED_AR
 %ifdef MM_SPX_TP4
 %ifdef MM_BF16_ACT
 %define MM_FUSED_AR 1
+%endif
 %endif
 %endif
 
@@ -101,8 +103,7 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        20, 0, 120                 ; s[20:21]=norm_w
     R4_S_LOAD_B64        22, 0, 128                 ; s[22:23]=moe_down
     R4_S_LOAD_B64        24, 0, 136                 ; s[24:25]=moe_plan
-    R4_S_LOAD_B64        40, 0, 144                 ; s[40:41]=moe_w
-    R4_S_LOAD_B64        42, 0, 152                 ; s42=norm_eps, s43=pair_limit
+    R4_S_LOAD_B128       40, 0, 144                 ; s[40:41]=moe_w, s42=norm_eps, s43=pair_limit
     R4_S_LOAD_B32        44, 0, 160                 ; s44=plan_off
 %ifdef MM_T4_PAGED
     R4_S_LOAD_B32        58, 0, 164                 ; s58=M_pad (runtime row count)
@@ -169,17 +170,17 @@ times (256 - 64) db 0
     R4_S_OR_B32          34, 24, 25
     R4_S_CMP_EQ_U32      34, R_IMM(0)
     R4_S_CBRANCH_SCC1    .fold_init_done
+    ; Keep all three scalar load bases (s[36:37], s[24:25], s[40:41]) distinct until wait.
     ; Load 4 plan pair IDs -> s[48:51] and 4 local weights -> s[52:55] for this row
-    ; Use distinct base pairs s[36:37] and s[38:39] to avoid XNACK replay overwrite hazards.
     R4_S_LSHL_B32        35, 2, R_IMM(4)            ; row * 16
     R4_S_ADD_CO_U32      35, 35, 44                 ; + plan_off
-    R4_S_ADD_CO_U32      36, 24, 35
-    R4_S_ADD_CO_CI_U32   37, 25, R_IMM(0)
-    R4_S_LOAD_B128       48, 36, 0
+    R4_S_ADD_CO_U32      24, 24, 35
+    R4_S_ADD_CO_CI_U32   25, 25, R_IMM(0)
+    R4_S_LOAD_B128       48, 24, 0
     R4_S_LSHL_B32        35, 2, R_IMM(6)            ; row * 64
-    R4_S_ADD_CO_U32      38, 40, 35
-    R4_S_ADD_CO_CI_U32   39, 41, R_IMM(0)
-    R4_S_LOAD_B128       52, 38, 0
+    R4_S_ADD_CO_U32      40, 40, 35
+    R4_S_ADD_CO_CI_U32   41, 41, R_IMM(0)
+    R4_S_LOAD_B128       52, 40, 0
 .fold_init_done:
 
     R4_S_LSHL_B32        33, 26, R_IMM(2)           ; s33 = msg_bytes = N_total * 4

@@ -204,6 +204,27 @@ typedef struct __attribute__((packed)) {
 _Static_assert(sizeof(T4KaMoeW4a16) == 64, "T4KaMoeW4a16 size");
 
 typedef struct __attribute__((packed)) {
+    uint64_t shared_inout;
+    uint64_t moe_down;
+    uint64_t moe_plan;
+    uint64_t moe_w;
+} T4KaMoeFold;
+_Static_assert(sizeof(T4KaMoeFold) == 32, "T4KaMoeFold size");
+
+typedef struct __attribute__((packed)) {
+    uint64_t out_f32;
+    uint64_t res_f32;
+    uint64_t in_local;
+    uint64_t inbox[8];
+    uint32_t N;
+    uint32_t my_rank;
+    uint32_t cur_slot_bytes;
+    uint32_t clr_slot_bytes;
+    uint64_t timeout_rec;
+} T4KaLamportArUnfused;
+_Static_assert(sizeof(T4KaLamportArUnfused) == 112, "T4KaLamportArUnfused size");
+
+typedef struct __attribute__((packed)) {
     uint64_t out_f32;
     uint64_t res_f32;
     uint64_t in_local;
@@ -352,6 +373,8 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
 
     eng_zero(eng, sizeof(*eng));
     eng->cfg = *cfg;
+    if (eng->cfg.fused_ar_min_rows == 0)
+        eng->cfg.fused_ar_min_rows = 32u;
     eng->ops = *ops;
 
     for (int i = 0; i < 32; i++) {
@@ -509,29 +532,75 @@ static void emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
                             uint64_t norm_out, uint64_t norm_w,
                             uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
                             uint32_t call_idx) {
-    T4KaLamportAr *ka = (T4KaLamportAr *)karg_alloc(eng, g, sizeof(T4KaLamportAr));
     uint32_t ng = eng->cfg.n_gpus;
-    uint32_t msg_bytes = eng->cfg.hidden * M_pad * 4u;
+    uint32_t H = eng->cfg.hidden;
+    uint32_t msg_bytes = H * M_pad * 4u;
+    uint32_t cur_sb = (ng == 1u) ? 0u : ((call_idx % 3u) * 4u * msg_bytes);
+    uint32_t clr_sb = (ng == 1u) ? (4u * msg_bytes) : (((call_idx + 2u) % 3u) * 4u * msg_bytes);
+
+    /* Use multi-WG (24 WGs/row) original reduction for small M_pad (< fused_ar_min_rows)
+     * so small decode/verify batches saturate all CUs; use 1-WG/row fused reduction at >= threshold. */
+    if (M_pad < eng->cfg.fused_ar_min_rows && eng->cfg.kcode_va[g][T4K_LAMPORT_AR_UNFUSED]) {
+        if (moe_plan) {
+            T4KaMoeFold *ka_f = (T4KaMoeFold *)karg_alloc(eng, g, sizeof(T4KaMoeFold));
+            ka_f->shared_inout = in_local;
+            ka_f->moe_down = moe_down;
+            ka_f->moe_plan = moe_plan;
+            ka_f->moe_w = moe_w;
+            eng->ops.enqueue_norel(eng->ops.ctx, g, eng->cfg.kcode_va[g][T4K_MOE_FOLD],
+                                   (uint64_t)(uintptr_t)ka_f, M_pad * 12u * 128u, 128u, 0u);
+        }
+        T4KaLamportArUnfused *ka_u = (T4KaLamportArUnfused *)karg_alloc(eng, g, sizeof(T4KaLamportArUnfused));
+        ka_u->out_f32 = out_f32;
+        ka_u->res_f32 = res_f32;
+        ka_u->in_local = in_local;
+        if (ng == 1u) {
+            ka_u->inbox[0] = eng->ar_inbox[0];
+            ka_u->inbox[1] = eng->ar_sink[0];
+            ka_u->inbox[2] = eng->ar_sink[0];
+            ka_u->inbox[3] = eng->ar_sink[0];
+        } else {
+            for (uint32_t r = 0; r < ng; r++)
+                ka_u->inbox[r] = eng->ar_inbox[r];
+        }
+        ka_u->N = H * M_pad;
+        ka_u->my_rank = g;
+        ka_u->cur_slot_bytes = cur_sb;
+        ka_u->clr_slot_bytes = clr_sb;
+        ka_u->timeout_rec = eng->sh_timeout_rec + (uint64_t)g * 16u;
+        eng->ops.enqueue_norel(eng->ops.ctx, g, eng->cfg.kcode_va[g][T4K_LAMPORT_AR_UNFUSED],
+                               (uint64_t)(uintptr_t)ka_u, ((H * M_pad) / 256u) * 64u, 64u, 0u);
+        if (norm_out) {
+            T4KaRmsNorm *ka_n = (T4KaRmsNorm *)karg_alloc(eng, g, sizeof(T4KaRmsNorm));
+            ka_n->y_out = norm_out;
+            ka_n->x_in = out_f32;
+            ka_n->w_bf16 = norm_w;
+            ka_n->dim = H;
+            ka_n->eps = T4_RMS_EPS_U32;
+            ka_n->M_pad = M_pad;
+            eng->ops.enqueue_norel(eng->ops.ctx, g, eng->cfg.kcode_va[g][T4K_RMSNORM],
+                                   (uint64_t)(uintptr_t)ka_n, M_pad * 256u, 256u, 32u);
+        }
+        return;
+    }
+
+    T4KaLamportAr *ka = (T4KaLamportAr *)karg_alloc(eng, g, sizeof(T4KaLamportAr));
     ka->out_f32 = out_f32;
     ka->res_f32 = res_f32;
     ka->in_local = in_local;
-    if (ng == 1) {
-        /* Slot 0 has peers 1..3 pre-filled to +0.0f; clear dummy slot 1 so slot 0 stays valid. */
+    if (ng == 1u) {
         ka->inbox[0] = eng->ar_inbox[0];
         ka->inbox[1] = eng->ar_sink[0];
         ka->inbox[2] = eng->ar_sink[0];
         ka->inbox[3] = eng->ar_sink[0];
-        ka->cur_slot_bytes = 0u;
-        ka->clr_slot_bytes = 4u * msg_bytes;
     } else {
         for (uint32_t r = 0; r < ng; r++)
             ka->inbox[r] = eng->ar_inbox[r];
-        uint32_t slot_stride = 4u * msg_bytes;
-        ka->cur_slot_bytes = (call_idx % 3u) * slot_stride;
-        ka->clr_slot_bytes = ((call_idx + 2u) % 3u) * slot_stride;
     }
-    ka->N = eng->cfg.hidden;
+    ka->N = H;
     ka->my_rank = g;
+    ka->cur_slot_bytes = cur_sb;
+    ka->clr_slot_bytes = clr_sb;
     ka->timeout_rec = eng->sh_timeout_rec + (uint64_t)g * 16u;
     ka->norm_out = norm_out;
     ka->norm_w = norm_w;

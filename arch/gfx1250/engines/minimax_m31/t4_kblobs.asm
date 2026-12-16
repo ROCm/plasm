@@ -4,7 +4,7 @@ bits 64
 default rel
 
 %define T4_KSLOT_SIZE 4096
-%define T4_KSLOT_COUNT 26
+%define T4_KSLOT_COUNT 28
 
 global g_t4_kcode_blob
 global g_t4_kcode_bytes
@@ -46,6 +46,8 @@ g_t4_kcode_blob:
 %ifdef MM_DSPARK
     T4_BIN 25, "k_dspark_markov_conf.bin"
 %endif
+    T4_BIN 26, "large/k_moe_fold.bin"
+    T4_BIN 27, "t4/k_lamport_ar_8gpu_res_unfused_t4.bin"
     times (T4_KSLOT_COUNT*T4_KSLOT_SIZE - ($-g_t4_kcode_blob)) db 0
 
 align 8

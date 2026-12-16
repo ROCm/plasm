@@ -63,7 +63,9 @@ enum T4KernelSlot {
     T4K_DS_ATTN = 23,
     T4K_DS_ATTN_MERGE = 24,
     T4K_DS_MARKOV = 25,
-    T4K_COUNT = 26,
+    T4K_MOE_FOLD = 26,
+    T4K_LAMPORT_AR_UNFUSED = 27,
+    T4K_COUNT = 28,
 };
 
 /* Matches MiniMaxLayer in minimax_consts.inc for SPX TP4 */
@@ -173,6 +175,7 @@ typedef struct {
     uint32_t kv_pool_pages;     /* physical 128-token pages per layer */
     uint32_t aux_ring_slots;    /* 4096 (production) or power-of-2 in test */
     uint32_t enable_dspark;     /* 1 = capture aux taps + batched draft */
+    uint32_t fused_ar_min_rows; /* M_pad threshold for 1-WG/row fused AR (default 32) */
     uint32_t n_draft_leases;    /* number of 10 MiB draft KV rings per GPU */
     uint32_t draft_ring_slots;  /* 4096 */
     uint32_t draft_cos_max_pos; /* max RoPE positions in draft cos/sin table */

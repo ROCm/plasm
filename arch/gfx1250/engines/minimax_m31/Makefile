@@ -418,7 +418,7 @@ T4_BINS := $(addprefix $(BUILD)/t4/, \
 	k_embed_bf16_t4.bin k_rmsnorm_gemma_t4.bin \
 	k_gemm_mxfp8_linear_t4.bin k_gemm_mxfp8_gate_t4.bin \
 	k_gemm_mxfp8_linear_packed_t4.bin k_gemm_mxfp8_gate_packed_t4.bin \
-	k_gemv_f32_t4.bin k_router_topk4_t4.bin k_lamport_ar_8gpu_res_t4.bin \
+	k_gemv_f32_t4.bin k_router_topk4_t4.bin k_lamport_ar_8gpu_res_t4.bin k_lamport_ar_8gpu_res_unfused_t4.bin \
 	k_gemv_bf16_t4.bin k_argmax_f32_t4.bin \
 	k_qk_norm_rope_kv_t4.bin k_index_score_t4.bin k_index_topk_chunk.bin \
 	k_gqa_heads.bin k_gqa_merge_chunk.bin k_aux_capture_t4.bin \
@@ -460,6 +460,9 @@ $(BUILD)/t4/k_router_topk4_t4.bin: kernels/k_router_topk4.asm kernels/prefill.in
 $(BUILD)/t4/k_lamport_ar_8gpu_res_t4.bin: kernels/k_lamport_ar_8gpu_res.asm kernels/prefill.inc minimax_parallel.inc | $(BUILD)
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_lamport_ar_8gpu_res_unfused_t4.bin: kernels/k_lamport_ar_8gpu_res.asm kernels/prefill.inc minimax_parallel.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -DMM_T4_UNFUSED_AR -f bin $< -o $@
 $(BUILD)/t4/k_gemv_bf16_t4.bin: kernels/k_gemv_bf16.asm kernels/chunk_attention.inc kernels/prefill.inc | $(BUILD)
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -f bin $< -o $@

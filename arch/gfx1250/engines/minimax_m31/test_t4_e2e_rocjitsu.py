@@ -101,11 +101,12 @@ class T4EngineConfig(ctypes.Structure):
         ("kv_pool_pages", ctypes.c_uint32),
         ("aux_ring_slots", ctypes.c_uint32),
         ("enable_dspark", ctypes.c_uint32),
+        ("fused_ar_min_rows", ctypes.c_uint32),
         ("n_draft_leases", ctypes.c_uint32),
         ("draft_ring_slots", ctypes.c_uint32),
         ("draft_cos_max_pos", ctypes.c_uint32),
         ("tap_layers", ctypes.c_uint32 * 5),
-        ("kcode_va", (ctypes.c_uint64 * 26) * 4),
+        ("kcode_va", (ctypes.c_uint64 * 28) * 4),
         ("embed_vram", ctypes.c_uint64 * 4),
         ("final_norm_vram", ctypes.c_uint64 * 4),
         ("lm_head_vram", ctypes.c_uint64 * 4),
@@ -309,6 +310,8 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
             18: kfd.load_kernel(t4_dir / "k_gqa_merge_chunk.bin"),
             19: kfd.load_kernel(t4_dir / "k_aux_capture_t4.bin"),
             20: kfd.load_kernel(t4_dir / "k_kv_cow_copy.bin"),
+            26: kfd.load_kernel(lg_dir / "k_moe_fold.bin"),
+            27: kfd.load_kernel(t4_dir / "k_lamport_ar_8gpu_res_unfused_t4.bin"),
         }
 
         def _up(arr: np.ndarray):
@@ -411,6 +414,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         ecfg.kv_pool_pages = pool_pages
         ecfg.aux_ring_slots = 64
         ecfg.enable_dspark = 0
+        ecfg.fused_ar_min_rows = 32  # M_pad=16 (C=1) uses unfused 24-WG/row AR; M_pad=32 (C=4) uses fused AR!
         ecfg.tap_layers[0] = 1
         ecfg.embed_vram[0] = b_embed.va
         ecfg.final_norm_vram[0] = b_fnw.va

@@ -36,7 +36,7 @@ extern kfd_mgpu_fini
 
 extern serve_c1
 global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
-global g_max_concurrency, g_max_prefill_rows, g_kv_pages
+global g_max_concurrency, g_max_prefill_rows, g_kv_pages, g_fused_ar_min_rows
 global g_kv_pool_pages_alloc, g_kv_layer_stride_b
 global g_kv_k_pool, g_kv_v_pool, g_kv_ik_pool
 %ifdef MM_DSPARK
@@ -416,6 +416,7 @@ s_arg_serve:        db '--serve',0
 s_arg_max_conc:     db '--max-concurrency',0
 s_arg_max_prefill:  db '--max-prefill-rows',0
 s_arg_kv_pages:     db '--kv-pages',0
+s_arg_fused_ar_min: db '--fused-ar-min-rows',0
 s_arg_time:         db '--timings',0
 s_times:            db '[minimax-m31] phase_ns attention shared_router routed debug_residual head',0
 s_arg_dump:         db '--dump-hidden',0
@@ -458,6 +459,7 @@ g_port:             resq 1
 g_max_concurrency:  resd 1
 g_max_prefill_rows: resd 1
 g_kv_pages:         resd 1
+g_fused_ar_min_rows: resd 1
 g_kv_pool_pages_alloc: resd 1
 g_kv_layer_stride_b: resq 1
 g_kv_k_pool:        resq N_GPUS
@@ -2491,6 +2493,7 @@ _start:
     mov dword [g_max_concurrency],1
     mov dword [g_max_prefill_rows],128
     mov dword [g_kv_pages],0
+    mov dword [g_fused_ar_min_rows],32
     mov dword [g_max_tokens],32
     mov dword [g_n_prompt],1
     mov dword [g_prompt_ids],MM_BOS_ID
@@ -2646,7 +2649,7 @@ _start:
     lea rsi,[s_arg_kv_pages]
     call str_eq
     test eax,eax
-    jz .chk_synth_real
+    jz .chk_fused_ar_min
     inc rbx
     cmp rbx,r12
     jae .bad_args
@@ -2657,6 +2660,23 @@ _start:
     cmp eax,60000
     ja .bad_args
     mov [g_kv_pages],eax
+    jmp .arg_nxt
+.chk_fused_ar_min:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_fused_ar_min]
+    call str_eq
+    test eax,eax
+    jz .chk_synth_real
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    test eax,eax
+    jz .bad_args
+    mov [g_fused_ar_min_rows],eax
     jmp .arg_nxt
 .chk_synth_real:
 %ifdef MM_DSPARK

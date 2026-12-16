@@ -26,6 +26,7 @@
 /* Globals exported by minimax_main.asm / safetensors_minimax.asm / kfd_mgpu.asm */
 extern uint32_t g_max_concurrency;
 extern uint32_t g_max_prefill_rows;
+extern uint32_t g_fused_ar_min_rows;
 extern uint32_t g_kv_pool_pages_alloc;
 extern uint64_t g_kv_layer_stride_b;
 extern uint64_t g_kv_k_pool[4];
@@ -344,6 +345,7 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     ecfg.max_pages_req = max_pages_req;
     ecfg.kv_pool_pages = kv_pages;
     ecfg.aux_ring_slots = 4096u;
+    ecfg.fused_ar_min_rows = g_fused_ar_min_rows ? g_fused_ar_min_rows : 32u;
     ecfg.n_draft_leases = g_t4_rt.n_leases;
     ecfg.draft_ring_slots = T4_DRAFT_WINDOW;
     ecfg.draft_cos_max_pos = max_seq;

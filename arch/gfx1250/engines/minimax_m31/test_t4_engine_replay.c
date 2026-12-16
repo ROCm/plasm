@@ -36,6 +36,8 @@ typedef struct {
     uint32_t per_gpu[4];
     uint32_t cow_seen[4];
     uint32_t ar_seen[4];
+    uint32_t ar_unfused_seen[4];
+    uint32_t moe_fold_seen[4];
     uint32_t ar_cur_slots[4][256];
     uint32_t ar_clr_slots[4][256];
     uint32_t ar_m_pad[4][256];
@@ -90,6 +92,10 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     const uint32_t *u = (const uint32_t *)(uintptr_t)ka_va;
     if (kid == T4K_KV_COW_COPY) {
         m->cow_seen[g]++;
+    } else if (kid == T4K_MOE_FOLD) {
+        m->moe_fold_seen[g]++;
+    } else if (kid == T4K_LAMPORT_AR_UNFUSED) {
+        m->ar_unfused_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR) {
         uint32_t idx = m->ar_seen[g]++;
         CHECK(idx < 256u);
@@ -306,12 +312,14 @@ int main(void) {
         }
     }
 
-    /* Verify batched C=3 DSpark draft with global monotonic Markov Lamport slot rotation! */
+    /* Verify batched C=3 DSpark draft (M_draft=21 < 32 uses unfused 24-WG/row AR!)
+     * with global monotonic Markov Lamport slot rotation! */
     uint32_t dslots[3] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2};
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     /* Run a second draft round to prove monotonic phase continues (0,1,2 -> 0,1,2, NEVER resets!) */
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.ar_unfused_seen[g] == 20u); /* 2 rounds x 5 draft layers x 2 ARs (M_draft=21 < 32) */
         CHECK(mock.mk_seen[g] == 6u);
         for (uint32_t i = 0; i < 6u; i++) {
             CHECK(mock.mk_cur_slots[g][i] == (i % 3u));
