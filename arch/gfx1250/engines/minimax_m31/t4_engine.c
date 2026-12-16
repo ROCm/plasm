@@ -509,14 +509,17 @@ static void *ds_karg_alloc(T4Engine *eng, uint32_t g, T4DsIbGpuRec *rec,
 }
 
 static int t4_ar_shape_index(uint32_t M_pad, uint32_t ar_n_shapes) {
-    if (M_pad == 8u)
-        return (ar_n_shapes > 0u) ? 0 : -1;
-    if (M_pad >= 16u && (M_pad & 15u) == 0u) {
-        uint32_t idx = M_pad >> 4;
-        if (idx < ar_n_shapes)
-            return (int)idx;
+    uint32_t idx;
+    if (M_pad == 8u) {
+        idx = 0u;
+    } else if (M_pad >= 16u && M_pad <= 256u && (M_pad & 15u) == 0u) {
+        idx = M_pad >> 4;
+    } else if (M_pad > 256u && (M_pad & 63u) == 0u) {
+        idx = 16u + ((M_pad - 256u) >> 6);
+    } else {
+        return -1;
     }
-    return -1;
+    return (idx < ar_n_shapes) ? (int)idx : -1;
 }
 
 static int tap_index_for_layer(const T4EngineConfig *cfg, uint32_t layer) {
@@ -631,7 +634,8 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         return -1;
     if (cfg->n_gpus == 0 || cfg->n_gpus > T4_MAX_GPUS)
         return -2;
-    if (cfg->max_rows == 0 || cfg->max_rows > T4_TOKEN_BUDGET || (cfg->max_rows & 15u) != 0u)
+    if (cfg->max_rows == 0 || cfg->max_rows > T4_TOKEN_BUDGET ||
+        (cfg->max_rows <= 256u ? ((cfg->max_rows & 15u) != 0u) : ((cfg->max_rows & 63u) != 0u)))
         return -3;
 
 #ifdef MM_TP_EXPERTS
@@ -701,13 +705,14 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         meta_end = 64u;
     eng->vram_meta_bytes = meta_end;
 
-    uint32_t ar_n_shapes = 1u + (M / 16u);
+    uint32_t ar_n_shapes = (M <= 256u) ? (1u + (M / 16u)) : (1u + 16u + ((M - 256u) / 64u));
     if (ar_n_shapes <= 1u || ar_n_shapes > T4_AR_MAX_SHAPES)
         return -3;
     eng->ar_n_shapes = ar_n_shapes;
     uint64_t ar_inbox_sz = 0u;
     for (uint32_t s = 0u; s < ar_n_shapes; s++) {
-        uint64_t m_s = (s == 0u) ? 8ull : ((uint64_t)s * 16ull);
+        uint64_t m_s = (s == 0u) ? 8ull :
+                       ((s <= 16u) ? ((uint64_t)s * 16ull) : (256ull + (uint64_t)(s - 16u) * 64ull));
         eng->ar_shape_off[s] = ar_inbox_sz;
         ar_inbox_sz += 3ull * 4ull * m_s * H * 4u;
     }
@@ -777,7 +782,10 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         eng->router_logits[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * 128u * 4u, T4_KFD_VRAM_PUBLIC);
         eng->route_ids[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * 64u, T4_KFD_VRAM_PUBLIC);
         eng->route_w[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * 64u, T4_KFD_VRAM_PUBLIC);
-        eng->moe_plan[g] = ops->alloc_vram(ops->ctx, g, 0x6000u + (uint64_t)max_tiles * 64u, T4_KFD_VRAM_PUBLIC);
+        uint64_t moe_plan_sz = 0x6000u + (uint64_t)M * 16u;
+        if (moe_plan_sz < 0x6000u + (uint64_t)max_tiles * 64u)
+            moe_plan_sz = 0x6000u + (uint64_t)max_tiles * 64u;
+        eng->moe_plan[g] = ops->alloc_vram(ops->ctx, g, moe_plan_sz, T4_KFD_VRAM_PUBLIC);
         eng->moe_gu[g] = ops->alloc_vram(ops->ctx, g, moe_gu_sz, T4_KFD_VRAM_PUBLIC);
         eng->moe_dn[g] = ops->alloc_vram(ops->ctx, g, moe_dn_sz, T4_KFD_VRAM_PUBLIC);
         eng->lm_logits[g] = ops->alloc_vram(ops->ctx, g, lm_logits_sz, T4_KFD_VRAM_PUBLIC);
@@ -827,7 +835,12 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
             eng->ds_ctx_norm[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * T4_ROW_BYTES, T4_KFD_VRAM_PUBLIC);
             eng->ds_ctx_k[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * cfg->kv_per_gpu * T4_HEAD_DIM * 2u, T4_KFD_VRAM_PUBLIC);
             eng->ds_ctx_v[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * cfg->kv_per_gpu * T4_HEAD_DIM * 2u, T4_KFD_VRAM_PUBLIC);
-            eng->ds_attn_parts[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * cfg->q_per_gpu * MM_DS_ATTN_SPLITS * 528u, T4_KFD_VRAM_PUBLIC);
+            uint32_t ds_part_rows = ds_ar_n_shapes ? (ds_ar_n_shapes * T4_DRAFT_K) : M;
+            if (ds_part_rows > M)
+                ds_part_rows = M;
+            eng->ds_attn_parts[g] = ops->alloc_vram(ops->ctx, g,
+                                                    (uint64_t)ds_part_rows * cfg->q_per_gpu * MM_DS_ATTN_SPLITS * 528u,
+                                                    T4_KFD_VRAM_PUBLIC);
             eng->ds_cos_tab[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)cos_max * 32u * 4u, T4_KFD_VRAM_PUBLIC);
             eng->ds_sin_tab[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)cos_max * 32u * 4u, T4_KFD_VRAM_PUBLIC);
             eng->ds_ar_inbox[g] = ops->alloc_vram_p2p(ops->ctx, g, ds_ar_inbox_sz);

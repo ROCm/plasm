@@ -694,9 +694,15 @@ int t4_build_step(T4Runtime *rt, T4StepPlan *plan) {
     if (m_valid == 0)
         return 0;
 
-    /* Use exact 8-row shape for small steps (m_valid <= 8, e.g. C=1 verify-8 or decode-1)
-     * so norm, QK-RoPE, GQA, router, dense GEMM, MoE, and AllReduce never waste a second 8-row tile. */
-    uint32_t m_pad = (m_valid <= 8u) ? 8u : ((m_valid + 15u) & ~15u);
+    /* Exact 8-row shape for small steps (m_valid <= 8), step-16 through 256 (C=2..32 verify),
+     * and step-64 above 256 (mixed/prefill through 1024) to keep disjoint Lamport rings compact. */
+    uint32_t m_pad;
+    if (m_valid <= 8u)
+        m_pad = 8u;
+    else if (m_valid <= 256u)
+        m_pad = (m_valid + 15u) & ~15u;
+    else
+        m_pad = (m_valid + 63u) & ~63u;
     plan->m_valid = m_valid;
     plan->m_pad = m_pad;
     plan->n_decode_reqs = rt->sbatch.n_decode_reqs;

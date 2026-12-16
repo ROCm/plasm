@@ -779,6 +779,136 @@ static void test_synthetic_acceptance_and_radix_branch_preserve(void) {
     printf("PASS: test_synthetic_acceptance_and_radix_branch_preserve (mean_emit=%.3f)\n", mean_emit);
 }
 
+/* 10. 16-sequence and 32-sequence scaling, mixed positions (31..137728), bucket-64
+ *     m_pad above 256 up to 1024, 49,152..57,344 page pools, and join/leave churn. */
+static void test_c16_and_c32_mixed_positions_join_leave(void) {
+    /* Confirm 57,344-page pool initializes cleanly for 32 sequences. */
+    {
+        T4Runtime *rt57 = make_rt(57344u, 32u, 1200u, 512u, 64u);
+        CHECK(rt57->full_pool.num_pages == 57344u && rt57->full_pool.free_top == 57344u);
+        CHECK(rt57->cfg.token_budget == 1024u);
+        free_rt(rt57);
+    }
+
+    T4Runtime *rt = make_rt(49152u, 32u, 1200u, 512u, 64u);
+    static uint32_t tok_pool[138000];
+    for (uint32_t i = 0; i < 138000u; i++)
+        tok_pool[i] = 1000u + (i % 190000u);
+
+    /* Phase A: 16 active decode sequences at mixed positions (31..137728) + 2 prefills (600, 400). */
+    const uint32_t pos16[16] = {
+        31u, 127u, 255u, 512u, 1024u, 2044u, 2048u, 4096u,
+        8192u, 16384u, 32768u, 65536u, 98304u, 131073u, 137728u, 700u
+    };
+    int slots[32];
+    for (uint32_t i = 0; i < 16u; i++) {
+        /* Distinct token streams per sequence so radix tree keeps separate private pages */
+        for (uint32_t k = 0; k < 16u && k < pos16[i]; k++)
+            tok_pool[k] = 5000u + i * 100u + k;
+        slots[i] = t4_admit_preloaded_decode(rt, tok_pool, pos16[i], 32u, 8u, 200u + i);
+        CHECK(slots[i] >= 0);
+    }
+    static uint32_t pf_toks[1024];
+    for (uint32_t k = 0; k < 1024u; k++) pf_toks[k] = 80000u + k;
+    int pf0 = t4_admit_request(rt, pf_toks, 600u, 16u, 8u, 0u);
+    for (uint32_t k = 0; k < 1024u; k++) pf_toks[k] = 90000u + k;
+    int pf1 = t4_admit_request(rt, pf_toks, 400u, 16u, 8u, 0u);
+    CHECK(pf0 >= 0 && pf1 >= 0);
+
+    T4StepPlan pl;
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(pl.n_decode_reqs == 16u && pl.n_decode_toks == 128u);
+    CHECK(pl.n_prefill_toks == 512u);
+    CHECK(pl.m_valid == 640u && pl.m_pad == 640u); /* exact bucket-64 above 256! */
+    CHECK(pl.n_score_tiles <= T4_MAX_SCORE_TILES);
+    CHECK(pl.grid_splits == 64u);
+    uint32_t argmax[T4_TOKEN_BUDGET];
+    for (uint32_t i = 0; i < T4_TOKEN_BUDGET; i++) argmax[i] = 300u + (i % 1000u);
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    /* Complete remaining prefill of pf0 + pf1 so both enter DECODING (18 decoding seqs). */
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(pl.n_decode_reqs == 16u && pl.n_prefill_toks == 488u);
+    CHECK(pl.m_valid == 616u && pl.m_pad == 640u); /* 616 -> bucket-64 rounds to 640! */
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    CHECK(rt->seqs[pf0].state == T4_SEQ_DECODING && rt->seqs[pf1].state == T4_SEQ_DECODING);
+    slots[16] = pf0;
+    slots[17] = pf1;
+
+    /* Phase B: Join 14 more decoding sequences -> 32 active sequences (256 verify rows!). */
+    for (uint32_t i = 18u; i < 32u; i++) {
+        uint32_t p = 64u + (i * 197u);
+        for (uint32_t k = 0; k < 16u; k++)
+            tok_pool[k] = 7000u + i * 100u + k;
+        slots[i] = t4_admit_preloaded_decode(rt, tok_pool, p, 16u, 8u, 400u + i);
+        CHECK(slots[i] >= 0);
+    }
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(pl.n_decode_reqs == 32u && pl.n_decode_toks == 256u);
+    CHECK(pl.m_valid == 256u && pl.m_pad == 256u);
+    CHECK(pl.n_head == 256u && pl.n_score_tiles == 32u);
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+    /* Phase C: Leave 4 sequences, join 4 prefills with max_prefill_rows=1024 -> full 1024-row mixed step! */
+    for (uint32_t i = 28u; i < 32u; i++)
+        t4_cancel_request(rt, (uint32_t)slots[i]);
+    rt->cfg.max_prefill_rows = 1024u;
+    for (uint32_t i = 28u; i < 32u; i++) {
+        for (uint32_t k = 0; k < 300u; k++) pf_toks[k] = 110000u + i * 1000u + k;
+        slots[i] = t4_admit_request(rt, pf_toks, 300u, 8u, 8u, 0u);
+        CHECK(slots[i] >= 0);
+    }
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(pl.n_decode_reqs == 28u && pl.n_decode_toks == 224u);
+    CHECK(pl.n_prefill_toks == 800u); /* 224 + 800 = 1024 exact token_budget! */
+    CHECK(pl.m_valid == 1024u && pl.m_pad == 1024u);
+    CHECK(pl.n_score_tiles <= T4_MAX_SCORE_TILES);
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+    /* Phase D: Dynamic leave 16 (mix of cancel + EOS) & join 16 new sequences hitting radix prefixes,
+     * then drain all 32 and verify zero page leaks. */
+    for (uint32_t i = 0u; i < 8u; i++)
+        t4_cancel_request(rt, (uint32_t)slots[i]);
+    /* Force EOS on next step for slots 8..15 */
+    CHECK(t4_build_step(rt, &pl) == 0);
+    for (uint32_t h = 0; h < pl.n_head; h++) {
+        uint32_t ss = pl.head_gather[h].seq_slot;
+        int force_eos = 0;
+        for (uint32_t i = 8u; i < 16u; i++) {
+            if ((uint32_t)slots[i] == ss)
+                force_eos = 1;
+        }
+        argmax[h] = force_eos ? rt->cfg.eos_token : (500u + h);
+    }
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    for (uint32_t i = 8u; i < 16u; i++) {
+        CHECK(rt->seqs[slots[i]].state == T4_SEQ_FINISHED);
+        CHECK(t4_release_finished(rt, (uint32_t)slots[i]) == 0);
+    }
+    /* Re-join 16 fresh sequences into the freed slots (slots 0..15) */
+    for (uint32_t i = 0u; i < 16u; i++) {
+        for (uint32_t k = 0; k < 256u; k++) pf_toks[k] = 150000u + i * 500u + k;
+        slots[i] = t4_admit_request(rt, pf_toks, 256u, 4u, 8u, 0u);
+        CHECK(slots[i] >= 0);
+    }
+    /* Drain all 32 active sequences cleanly to completion */
+    uint32_t guard = 0u;
+    while (guard++ < 100u) {
+        CHECK(t4_build_step(rt, &pl) == 0);
+        if (pl.m_valid == 0u)
+            break;
+        for (uint32_t h = 0; h < pl.n_head; h++) argmax[h] = rt->cfg.eos_token;
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+        for (uint32_t s = 0; s < 32u; s++) {
+            if (rt->seqs[s].state == T4_SEQ_FINISHED)
+                CHECK(t4_release_finished(rt, s) == 0);
+        }
+    }
+    CHECK(guard < 100u);
+    CHECK(rt->full_pool.alloc_count == rt->radix.live_nodes);
+    free_rt(rt);
+    printf("PASS: test_c16_and_c32_mixed_positions_join_leave\n");
+}
+
 int main(void) {
     test_c4_mixed_positions_tiles_and_permutation();
     test_shared_prefix_cow_and_tail_overlap_guard();
@@ -789,6 +919,7 @@ int main(void) {
     test_automatic_pressure_preemption_no_dup_tok0();
     test_same_step_preempt_readmit_and_repeat_preemption();
     test_synthetic_acceptance_and_radix_branch_preserve();
-    printf("ALL 9 T4 CPU SPECIFICATION TESTS PASSED\n");
+    test_c16_and_c32_mixed_positions_join_leave();
+    printf("ALL 10 T4 CPU SPECIFICATION TESTS PASSED\n");
     return 0;
 }

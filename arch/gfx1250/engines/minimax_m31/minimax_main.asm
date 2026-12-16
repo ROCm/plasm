@@ -3024,9 +3024,9 @@ _start:
     jnz .kv_have_pages
     mov eax,[g_max_concurrency]
     imul eax,eax,3072
-    cmp eax,60000
+    cmp eax,57344
     jbe .kv_have_pages
-    mov eax,60000
+    mov eax,57344
 .kv_have_pages:
     mov [g_kv_pool_pages_alloc],eax
     mov rax,rax

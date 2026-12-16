@@ -34,8 +34,8 @@ enum {
     T4_SCORE_STRIDE_ELEMS = 8192,
     T4_SCORE_STRIDE_BYTES = T4_SCORE_STRIDE_ELEMS * 4,
     T4_KSLOT_BYTES = MM_KSLOT_BYTES,
-    T4_AR_MAX_SHAPES = 1u + (T4_TOKEN_BUDGET / 16u),    /* M_pad = 8, 16, 32, ..., 256 (17 shapes) */
-    T4_DS_AR_MAX_SHAPES = T4_TOKEN_BUDGET / T4_DRAFT_K, /* M_draft = 7, 14, ..., 252 */
+    T4_AR_MAX_SHAPES = 1u + (256u / 16u) + ((T4_TOKEN_BUDGET - 256u) / 64u), /* 8, 16..256 (step 16), 320..1024 (step 64) */
+    T4_DS_AR_MAX_SHAPES = 32u, /* M_draft = 7, 14, ..., 224 (1..32 sequences) */
 };
 
 /* Kernel slot indices inside each GPU's T4 kernel table (24 slots x 4096 B). */

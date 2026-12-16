@@ -61,14 +61,14 @@ typedef struct {
     uint32_t ar_all_clr_sb[4][4096];
     uint32_t ar_all_m_rows[4][4096];
     uint32_t mk_seen[4];
-    uint32_t mk_cur_slots[4][64];
-    uint32_t mk_clr_slots[4][64];
-    uint32_t mk_n_seqs[4][64];
-    uint32_t mk_base_last_tok[4][64];
-    uint32_t mk_last_tokens[4][64][4];
-    uint64_t mk_tok_ptrs[4][64];
-    uint64_t mk_conf_ptrs[4][64];
-    uint64_t mk_conf_b_ptrs[4][64];
+    uint32_t mk_cur_slots[4][256];
+    uint32_t mk_clr_slots[4][256];
+    uint32_t mk_n_seqs[4][256];
+    uint32_t mk_base_last_tok[4][256];
+    uint32_t mk_last_tokens[4][256][4];
+    uint64_t mk_tok_ptrs[4][256];
+    uint64_t mk_conf_ptrs[4][256];
+    uint64_t mk_conf_b_ptrs[4][256];
     uint32_t ds_fc_ind_seen[4];
     uint32_t sync_calls;
     uint32_t ds_agent_seen[4];
@@ -306,7 +306,7 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     } else if (kid == T4K_DS_MARKOV) {
         const T4DsparkMarkovKernarg *km = (const T4DsparkMarkovKernarg *)(uintptr_t)ka_va;
         uint32_t idx = m->mk_seen[g]++;
-        CHECK(idx < 64u);
+        CHECK(idx < 256u);
         CHECK(is_sys == 1);
         m->mk_tok_ptrs[g][idx] = u64[0];
         m->mk_conf_ptrs[g][idx] = u64[1];
@@ -728,7 +728,7 @@ int main(void) {
     CHECK(plan.n_cow_ops == 1u);
     CHECK(plan.n_head == 25u);      /* 8 + 8 + 8 + 1 final prefill token! */
 
-    uint32_t head_toks[256];
+    uint32_t head_toks[T4_TOKEN_BUDGET];
     CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
 
     /* Verify exact tie-break at head 0 (rank 1 vs rank 3 -> rank 1 wins!) */
@@ -1165,6 +1165,125 @@ int main(void) {
             CHECK(mprotect((void *)(uintptr_t)eng1.ar_inbox[g], (size_t)eng1.ar_inbox_bytes,
                            PROT_READ | PROT_WRITE) == 0);
         mock.eng_ptr = saved_eng;
+    }
+
+    /* 16-sequence and 32-sequence scaling validation (max_reqs=32, max_rows=1024,
+     * bucket-64 Lamport rings above 256 = 29 shapes / 2.81 GiB, draft 224 rows = 32 shapes / 1.02 GiB):
+     * verifies M_pad=640 (16x8 + 512 prefill), M_pad=256 (32x8), M_pad=1024 (32x8 + 768 prefill),
+     * 32->16->1->32->8->16 join/leave transitions, and 16/32-seq batched draft (4 and 8 Markov launches)
+     * with ds_ib_cache replay under mprotect(PROT_READ)! */
+    {
+        T4Config rcfg32 = {49152u, 32u, 1200u, 1024u, 512u, 64u, 200020u};
+        size_t arena32_sz = t4_runtime_arena_bytes(&rcfg32);
+        void *arena32 = calloc(1, arena32_sz);
+        CHECK(arena32 != NULL);
+        T4Runtime rt32;
+        CHECK(t4_runtime_init(&rt32, &rcfg32, arena32, arena32_sz) == 0);
+
+        T4EngineConfig cfg32 = ecfg;
+        cfg32.n_layers = 2u;       /* 1 dense + 1 MoE, 4 ARs/step (4 % 3 == 1 phase shift!) */
+        cfg32.n_dense_layers = 1u;
+        cfg32.max_rows = 1024u;
+        cfg32.max_reqs = 32u;
+        cfg32.max_pages_req = 1200u;
+        cfg32.kv_pool_pages = 49152u;
+        cfg32.n_draft_leases = 64u;
+        T4Engine eng32;
+        CHECK(t4_engine_init(&eng32, &cfg32, &ops) == 0);
+        CHECK(eng32.ar_n_shapes == 29u); /* 8, 16..256 (step 16), 320..1024 (step 64) */
+        CHECK(eng32.ar_inbox_bytes == 3ull * 4ull * 10248ull * ecfg.hidden * 4u); /* exact 2.81 GiB */
+#if MM_DSPARK
+        CHECK(eng32.ds_ar_n_shapes == 32u); /* n_seqs = 1..32 -> M_draft = 7..224 */
+        CHECK(eng32.ds_ar_inbox_bytes == 3ull * 4ull * 3696ull * ecfg.hidden * 4u); /* exact 1.02 GiB */
+#endif
+        for (uint32_t g = 0u; g < 4u; g++) {
+            CHECK(mprotect((void *)(uintptr_t)eng32.ar_inbox[g], (size_t)eng32.ar_inbox_bytes, PROT_READ) == 0);
+#if MM_DSPARK
+            CHECK(mprotect((void *)(uintptr_t)eng32.ds_ar_inbox[g], (size_t)eng32.ds_ar_inbox_bytes, PROT_READ) == 0);
+#endif
+        }
+        T4Engine *saved_eng = mock.eng_ptr;
+        mock.eng_ptr = &eng32;
+
+        uint32_t slots32[32];
+        for (uint32_t i = 0u; i < 32u; i++) {
+            uint32_t pos = 31u + (i * 73u);
+            int sl = t4_admit_preloaded_decode(&rt32, tok_a, pos, 32u, 8u, 9000u + i);
+            CHECK(sl >= 0);
+            slots32[i] = (uint32_t)sl;
+        }
+        /* Verify shapes across join/leave: 256 (C=32), 640 (C=16+512pf), 8 (C=1), 1024 (C=32+768pf), 128 (C=16), 256 (C=32) */
+        uint32_t seq32_m[6] = {256u, 640u, 8u, 1024u, 128u, 256u};
+        uint32_t ar32_start = mock.ar_all_seen[0];
+        for (uint32_t si = 0u; si < 6u; si++) {
+            T4StepPlan sp;
+            memset(&sp, 0, sizeof(sp));
+            sp.m_valid = seq32_m[si];
+            sp.m_pad = seq32_m[si];
+            sp.grid_splits = 2u;
+            sp.n_head = (seq32_m[si] <= 256u) ? seq32_m[si] : 256u;
+            for (uint32_t r = 0u; r < sp.m_valid; r++) {
+                sp.tok_ids[r] = 100u + (r % 1000u);
+                sp.row_meta[r].pos = 31u + (r % 32u);
+                sp.row_meta[r].seq_slot = slots32[r % 32u];
+                sp.row_meta[r].score_blocks = 0u;
+                sp.row_meta[r].n_splits = 2u;
+            }
+            for (uint32_t h = 0u; h < sp.n_head; h++) {
+                sp.head_gather[h].batch_row = h;
+                sp.head_gather[h].seq_slot = slots32[h % 32u];
+                sp.head_gather[h].verify_idx = h & 7u;
+                sp.head_gather[h].is_decode = 1u;
+            }
+            CHECK(t4_engine_exec_step(&eng32, &rt32, &sp, head_toks, NULL) == 0);
+        }
+        uint32_t ar32_end = mock.ar_all_seen[0];
+        CHECK(ar32_end - ar32_start == 6u * 4u);
+        CHECK(eng32.stat_ib_misses == 5u && eng32.stat_ib_hits == 1u);
+        verify_lamport_wire_seq(&mock, eng32.ar_inbox, eng32.ar_inbox_bytes,
+                                ar32_start, ar32_end, cfg32.hidden);
+        /* Confirm disjoint shape base VAs for 8, 128, 256, 640, 1024 */
+        CHECK(mock.ar_all_inbox[0][ar32_start + 0u * 4u][0] == eng32.ar_inbox[0] + eng32.ar_shape_off[16]); /* 256 */
+        CHECK(mock.ar_all_inbox[0][ar32_start + 1u * 4u][0] == eng32.ar_inbox[0] + eng32.ar_shape_off[22]); /* 640 */
+        CHECK(mock.ar_all_inbox[0][ar32_start + 2u * 4u][0] == eng32.ar_inbox[0] + eng32.ar_shape_off[0]);  /* 8 */
+        CHECK(mock.ar_all_inbox[0][ar32_start + 3u * 4u][0] == eng32.ar_inbox[0] + eng32.ar_shape_off[28]); /* 1024 */
+        CHECK(mock.ar_all_inbox[0][ar32_start + 4u * 4u][0] == eng32.ar_inbox[0] + eng32.ar_shape_off[8]);  /* 128 */
+
+#if MM_DSPARK
+        /* Batched draft across 32 -> 16 -> 1 -> 32 -> 16 (224, 112, 7, 224, 112 rows; 8, 4, 1, 8, 4 Markov launches) */
+        uint32_t dseq32[5] = {32u, 16u, 1u, 32u, 16u};
+        uint32_t ds32_start = mock.ar_all_seen[0];
+        for (uint32_t si = 0u; si < 5u; si++) {
+            uint32_t nc = dseq32[si];
+            for (uint32_t i = 0u; i < nc; i++)
+                rt32.seqs[slots32[i]].draft_projected_end = rt32.seqs[slots32[i]].seq_len;
+            uint32_t mk_b = mock.mk_seen[0];
+            rt32.seqs[slots32[0]].pending_anchor = 12000u + si;
+            CHECK(t4_engine_exec_batched_draft(&eng32, &rt32, slots32, nc) == 0);
+            uint32_t expect_mk = (nc + MM_T4_MK_MAX_SEQS - 1u) / MM_T4_MK_MAX_SEQS;
+            CHECK(mock.mk_seen[0] - mk_b == expect_mk);
+            CHECK(mock.mk_base_last_tok[0][mk_b] == 12000u + si);
+            for (uint32_t m = 1u; m < expect_mk; m++) {
+                uint32_t stride = 4u * T4_DRAFT_K * sizeof(uint32_t);
+                CHECK(mock.mk_tok_ptrs[0][mk_b + m] == mock.mk_tok_ptrs[0][mk_b + m - 1u] + stride);
+            }
+        }
+        uint32_t ds32_end = mock.ar_all_seen[0];
+        CHECK(ds32_end - ds32_start == 5u * 10u);
+        CHECK(eng32.stat_ds_ib_misses == 3u && eng32.stat_ds_ib_hits == 2u);
+        verify_lamport_wire_seq(&mock, eng32.ds_ar_inbox, eng32.ds_ar_inbox_bytes,
+                                ds32_start, ds32_end, cfg32.hidden);
+#endif
+        for (uint32_t g = 0u; g < 4u; g++) {
+            CHECK(mprotect((void *)(uintptr_t)eng32.ar_inbox[g], (size_t)eng32.ar_inbox_bytes,
+                           PROT_READ | PROT_WRITE) == 0);
+#if MM_DSPARK
+            CHECK(mprotect((void *)(uintptr_t)eng32.ds_ar_inbox[g], (size_t)eng32.ds_ar_inbox_bytes,
+                           PROT_READ | PROT_WRITE) == 0);
+#endif
+        }
+        mock.eng_ptr = saved_eng;
+        free(arena32);
     }
 
     for (uint32_t g = 0u; g < 4u; g++) {
