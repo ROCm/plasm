@@ -358,7 +358,9 @@ int forward_dspark_draft_7(
             qpos[r] = query_start_pos + r;
     }
 
-    uint32_t ctx_len = (query_start_pos > DSPARK_WINDOW) ? DSPARK_WINDOW : query_start_pos;
+    /* k_dspark_attn_4096 compares absolute lower bound (q_pos - (window - 1)) against
+     * ctx_len and masks (p & ring_mask), so ctx_len is the exclusive logical upper bound. */
+    uint32_t ctx_len = query_start_pos;
     uint32_t base_ar = g_ds_rt.ar_call_idx;
 
     for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {

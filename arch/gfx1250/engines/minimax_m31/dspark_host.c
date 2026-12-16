@@ -28,12 +28,13 @@ void dspark_state_reset(DsparkState *st) {
 }
 
 void dspark_on_prefill_done(DsparkState *st, uint32_t prefix_hit, uint32_t prompt_len) {
-    /* If prefix jumped backwards past our draft ring progress, re-project up to 4096 tail rows. */
-    uint32_t start = prefix_hit;
+    /* If prefix jumped backwards past our draft ring progress, reset ring and re-project.
+     * Otherwise resume from ring_valid (never skip [ring_valid .. prefix_hit) on warm hits). */
+    uint32_t start;
     if (prefix_hit < st->ring_valid) {
         st->ring_valid = 0;
         start = 0;
-    } else if (st->ring_valid > start) {
+    } else {
         start = st->ring_valid;
     }
     if (prompt_len <= start) {

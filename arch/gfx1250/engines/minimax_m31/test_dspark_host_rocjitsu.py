@@ -268,6 +268,19 @@ def test_c_host_state_prefill_clamp_and_rollback(dspark_lib):
     assert st.pending_ctx_start == 10000 - 4096
     assert st.pending_ctx_count == 4096
 
+    # Warm prefix hit ahead of ring_valid must NOT skip [ring_valid .. prefix_hit)
+    st.ring_valid = 492
+    dspark_lib.dspark_on_prefill_done(ctypes.byref(st), 500, 520)
+    assert st.ring_valid == 492
+    assert st.pending_ctx_start == 492
+    assert st.pending_ctx_count == 28
+
+    # Prefix divergence backwards past ring_valid resets ring_valid and re-projects from 0
+    dspark_lib.dspark_on_prefill_done(ctypes.byref(st), 400, 520)
+    assert st.ring_valid == 0
+    assert st.pending_ctx_start == 0
+    assert st.pending_ctx_count == 520
+
     # Verify accept/reject across 128-token block boundary (base_pos = 124, tau = 2 -> block 1 rolled back!)
     draft = (ctypes.c_uint32 * 7)(10, 20, 30, 40, 50, 60, 70)
     target = (ctypes.c_uint32 * 8)(10, 20, 99, 40, 50, 60, 70, 80)
@@ -620,6 +633,9 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
     static uint32_t g_sys_count[4];
     static uint32_t g_ar_cur_slots[32];
     static uint32_t g_ar_n;
+    static uint32_t g_attn_ctx_lens[64];
+    static uint32_t g_attn_qstarts[64];
+    static uint32_t g_attn_n;
     static uint64_t g_last_sh_io;
     static uint64_t g_cos_va0, g_sin_va0;
     static uint64_t g_conf_b_f32_va0;
@@ -655,6 +671,12 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
             const uint32_t *p32 = (const uint32_t *)(uintptr_t)ka;
             g_ar_cur_slots[g_ar_n++] = p32[24] / (4u * 6144u * 4u * 8u);
         }
+        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 2u * 4096u && g_attn_n < 64u) {
+            const DsparkAttnKernarg *aka = (const DsparkAttnKernarg *)(uintptr_t)ka;
+            g_attn_ctx_lens[g_attn_n] = aka->ctx_len;
+            g_attn_qstarts[g_attn_n] = aka->query_start_pos;
+            g_attn_n++;
+        }
     }
     void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
         (void)desc; (void)ka; (void)gx; (void)bx; (void)lds;
@@ -676,26 +698,42 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
         uint32_t[7], float[7], uint32_t[4]);
 
-    int run_mock_test(uint32_t out_counts[8], float out_conf_b[1], float out_sc[4], uint32_t out_to[4], uint32_t out_ar[20]) {
+    int run_mock_test(uint32_t out_counts[8], float out_conf_b[1], float out_sc[4], uint32_t out_to[4], uint32_t out_ar[20], uint32_t out_attn_ctx[4], uint32_t out_attn_qstart[4]) {
         for (uint32_t g = 0; g < 4u; ++g) {
             g_dspark_conf_b[g] = (uint64_t)(uintptr_t)&g_mock_conf_b_bf16[g];
             g_pkt_count[g] = 0; g_sys_count[g] = 0;
         }
-        g_ar_n = 0; g_inject_timeout_rank2 = 0;
+        g_ar_n = 0; g_attn_n = 0; g_inject_timeout_rank2 = 0;
         uint32_t dt[7], to[4]; float cf[7];
-        /* Call 1: ctx_count = 3, query_start_pos = 131072 -> 61 packets/rank */
+        /* Call 1: ctx_count = 3, query_start_pos = 131072 -> 66 packets/rank */
         if (forward_dspark_draft_7(42u, 131069u, 3u, 131072u, 0u, 2u, 98304u, dt, cf, to) != 0)
             return -1;
         for (uint32_t g = 0; g < 4u; ++g) out_counts[g] = g_pkt_count[g];
         if (dt[0] != 100u || dt[6] != 106u || to[0] != 0u) return -2;
+        out_attn_ctx[0] = g_attn_ctx_lens[0];
+        out_attn_qstart[0] = g_attn_qstarts[0];
 
-        /* Call 2: ctx_count = 0, query_start_pos = 131080, inject rank-2 timeout -> 49 packets/rank */
+        /* Call 2: ctx_count = 0, query_start_pos = 131080, inject rank-2 timeout -> 54 packets/rank */
         for (uint32_t g = 0; g < 4u; ++g) g_pkt_count[g] = 0;
         g_inject_timeout_rank2 = 1;
         if (forward_dspark_draft_7(77u, 131080u, 0u, 131080u, 1u, 0u, 98304u, dt, cf, to) != 0)
             return -3;
         for (uint32_t g = 0; g < 4u; ++g) out_counts[4u + g] = g_pkt_count[g];
         for (uint32_t i = 0; i < 4u; ++i) out_to[i] = to[i];
+        out_attn_ctx[1] = g_attn_ctx_lens[5];
+        out_attn_qstart[1] = g_attn_qstarts[5];
+
+        /* Calls 3 & 4: long-context ring wrap positions 4097 and 8191 */
+        g_inject_timeout_rank2 = 0;
+        if (forward_dspark_draft_7(11u, 4096u, 1u, 4097u, 2u, 1u, 98304u, dt, cf, to) != 0)
+            return -4;
+        out_attn_ctx[2] = g_attn_ctx_lens[10];
+        out_attn_qstart[2] = g_attn_qstarts[10];
+        if (forward_dspark_draft_7(12u, 8190u, 1u, 8191u, 0u, 2u, 98304u, dt, cf, to) != 0)
+            return -5;
+        out_attn_ctx[3] = g_attn_ctx_lens[15];
+        out_attn_qstart[3] = g_attn_qstarts[15];
+
         out_conf_b[0] = *(const float *)(uintptr_t)g_conf_b_f32_va0;
         const float *ct = (const float *)(uintptr_t)g_cos_va0;
         const float *st = (const float *)(uintptr_t)g_sin_va0;
@@ -725,12 +763,17 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         sc = (ctypes.c_float * 4)()
         to = (ctypes.c_uint32 * 4)()
         ar = (ctypes.c_uint32 * 20)()
-        rc = lib.run_mock_test(counts, conf_b, sc, to, ar)
+        attn_ctx = (ctypes.c_uint32 * 4)()
+        attn_qs = (ctypes.c_uint32 * 4)()
+        rc = lib.run_mock_test(counts, conf_b, sc, to, ar, attn_ctx, attn_qs)
         assert rc == 0, f"run_mock_test failed with {rc}"
         # Call 1 (ctx>0): 2 (fc+hnorm) + 5*2 (kv+rope) + 1 (embed) + 5*10 (layers) + 3 (fnorm+lm+markov) = 66
         assert list(counts[:4]) == [66, 66, 66, 66]
         # Call 2 (ctx==0): 1 + 50 + 3 = 54
         assert list(counts[4:]) == [54, 54, 54, 54]
+        # Long-context ctx_len must equal query_start_pos (exclusive upper bound), never capped at 4096!
+        assert list(attn_ctx) == [131072, 131080, 4097, 8191]
+        assert list(attn_qs) == [131072, 131080, 4097, 8191]
         # BF16 0x3FC0 -> +1.5f exact
         assert conf_b[0] == 1.5
         # Rank-2 timeout aggregated cleanly
@@ -744,5 +787,51 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         assert abs(sc[1] - math.cos(131072.0 * float(inv0))) < 2e-6
         assert abs(sc[2] - math.sin(131072.0 * float(inv15))) < 2e-6
         assert abs(sc[3] - math.cos(131072.0 * float(inv15))) < 2e-6
+
+
+def test_long_context_ring_attn_in_rocjitsu():
+    """Verify k_dspark_attn_4096 visits all 4095 ring context rows at q_start = 4097, 8191, 131072."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build" / "dspark_wip")))
+    k_path = build_dir / "k_dspark_attn_4096.bin"
+    if not k_path.exists():
+        pytest.skip("Missing compiled k_dspark_attn_4096.bin")
+
+    rng = np.random.default_rng(20261218)
+    M, n_q, n_kv, D, ring_sz = 7, 1, 1, 128, 4096
+    scale = 1.0 / math.sqrt(D)
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_attn = kfd.load_kernel(k_path)
+        k_ring = _bf16_to_f32(_f32_to_bf16(rng.standard_normal((ring_sz, n_kv, D)).astype(np.float32) * 0.25))
+        v_ring = _bf16_to_f32(_f32_to_bf16(rng.standard_normal((ring_sz, n_kv, D)).astype(np.float32) * 0.25))
+        q_in = _bf16_to_f32(_f32_to_bf16(rng.standard_normal((M, n_q, D)).astype(np.float32) * 0.25))
+        k_q = _bf16_to_f32(_f32_to_bf16(rng.standard_normal((M, n_kv, D)).astype(np.float32) * 0.25))
+        v_q = _bf16_to_f32(_f32_to_bf16(rng.standard_normal((M, n_kv, D)).astype(np.float32) * 0.25))
+        b_kr = kfd.alloc(ring_sz * D * 2); b_kr.write_array(_f32_to_bf16(k_ring))
+        b_vr = kfd.alloc(ring_sz * D * 2); b_vr.write_array(_f32_to_bf16(v_ring))
+        b_q = kfd.alloc(M * D * 2); b_q.write_array(_f32_to_bf16(q_in))
+        b_kq = kfd.alloc(M * D * 2); b_kq.write_array(_f32_to_bf16(k_q))
+        b_vq = kfd.alloc(M * D * 2); b_vq.write_array(_f32_to_bf16(v_q))
+        b_out = kfd.alloc(M * D * 2)
+
+        for q_start in (4097, 8191, 131072):
+            aka = DsparkAttnKernarg(
+                b_out.va, b_q.va, b_kr.va, b_vr.va, b_kq.va, b_vq.va,
+                M, n_q, n_kv, q_start, q_start, ring_sz, ring_sz - 1, 0, 0, 0,
+            )
+            kfd.dispatch(k_attn, bytes(aka), grid_x=M * n_q * 128, block_x=128, lds_bytes=0)
+            got = _bf16_to_f32(b_out.read_array(np.uint16, M * D).reshape(M, D))
+            for r in range(M):
+                q_pos = q_start + r
+                p_lo = q_pos - (ring_sz - 1)
+                c_idx = np.arange(p_lo, q_start, dtype=np.int64) & (ring_sz - 1)
+                K_all = np.concatenate([k_ring[c_idx, 0], k_q[:, 0]], axis=0)
+                V_all = np.concatenate([v_ring[c_idx, 0], v_q[:, 0]], axis=0)
+                probs = _softmax((q_in[r, 0] @ K_all.T) * scale)
+                ref = probs @ V_all
+                err = float(np.max(np.abs(got[r] - ref)))
+                assert err < 2e-2, f"q_start={q_start} row={r} max_err={err}"
+
 
 
