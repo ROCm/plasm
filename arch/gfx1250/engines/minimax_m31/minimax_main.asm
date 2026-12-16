@@ -90,8 +90,14 @@ extern check_attention
 %endif
 %define KCODE_TOTAL             (N_KERNELS * KSLOT_SIZE)
 %ifdef MM_SPX_TP4
+%ifdef MM_CHUNK_PREFILL
+extern chunk_stream
+%define MM_STREAMS              3
+%define MM_SCRATCH_ROWS         64
+%else
 %define MM_STREAMS              2
 %define MM_SCRATCH_ROWS         MM_ROWS
+%endif
 %else
 %define MM_STREAMS              1
 %define MM_SCRATCH_ROWS         1
@@ -210,6 +216,33 @@ prefill_code:
     PREFILL_BIN KID_AUX_CAPTURE,     "k_aux_capture_bf16_prefill.bin"
 %endif
     times (KCODE_TOTAL - ($-prefill_code)) db 0
+%ifdef MM_CHUNK_PREFILL
+tile_code:
+%macro TILE_BIN 2
+    times ((%1)*KSLOT_SIZE - ($-tile_code)) db 0
+    incbin %2
+%endmacro
+    TILE_BIN KID_EMBED,           "k_embed_bf16_tile64.bin"
+    TILE_BIN KID_RMSNORM,         "k_rmsnorm_gemma_tile64.bin"
+    TILE_BIN KID_GEMV_MXFP8,      "k_gemm_mxfp8_bf16.bin"
+    TILE_BIN KID_GEMV_F32,        "k_gemv_f32_tile64.bin"
+    TILE_BIN KID_QK_ROPE_KV,      "k_qk_norm_rope_kv_tile64.bin"
+    TILE_BIN KID_GQA_DECODE,      GQA_PREFILL_BIN
+    TILE_BIN KID_ROUTER_TOPK4,    "k_router_topk4_tile64.bin"
+    TILE_BIN KID_MLP_GU_MXFP8,    "k_gemm_mxfp8_swiglu.bin"
+    TILE_BIN KID_MOE_GU_MXFP4,    "large/k_moe_w4a16.bin"
+    TILE_BIN KID_MOE_DN_MXFP4,    "large/k_moe_w4a16_dn.bin"
+    TILE_BIN KID_LAMPORT_AR_RES,  "k_lamport_ar_8gpu_res_tile64.bin"
+    TILE_BIN KID_GQA_MERGE,       MERGE_PREFILL_BIN
+    TILE_BIN KID_INDEX_SCORE,     "k_index_score_wmma.bin"
+    TILE_BIN KID_INDEX_TOPK,      "k_index_topk_chunk.bin"
+    TILE_BIN KID_GROUP,           "large/k_moe_group_chunk.bin"
+    TILE_BIN KID_FOLD,            "large/k_moe_fold.bin"
+%ifdef MM_DSPARK
+    TILE_BIN KID_AUX_CAPTURE,     "k_aux_capture_bf16_tile64.bin"
+%endif
+    times (KCODE_TOTAL - ($-tile_code)) db 0
+%endif
 %endif
 align 64
 kbin_embed:         incbin "k_embed_bf16.bin"
@@ -736,7 +769,7 @@ record_step_ib:
 
     ; 1. Embedding lookup (first packet -> auto-upgraded to SYS by kfd_mgpu_enqueue!)
     mov edi,ebx
-    mov esi,64
+    mov esi,24 + 4*MM_SCRATCH_ROWS
     call karg_alloc
     mov rdx,rax
     lea rcx,[g_hidden]
@@ -1601,6 +1634,23 @@ record_step_ib:
     jne replay_error
     cmp edx,MM_N_LAYER
     jne replay_error
+%ifdef MM_CHUNK_PREFILL
+    mov edi,ebx
+    mov esi,128*1024
+    call karg_alloc
+    mov rcx,rax
+    lea rsi,[g_ib_va]
+    mov rsi,[rsi + rbx*8]
+    lea rdi,[rsi + 2*SZ_IB_BUF]
+    mov edx,[g_ib_dw]
+    sub edx,HEAD_DWORDS
+    shr edx,4
+    lea r8,[g_row_meta]
+    mov r8,[r8 + rbx*8]
+    call chunk_stream
+    test eax,eax
+    jnz replay_error
+%endif
 %endif
 
     inc ebx
@@ -1628,6 +1678,22 @@ forward_prompt:
 .loop:
     mov esi,ebx
 %ifdef MM_SPX_TP4
+%ifdef MM_CHUNK_PREFILL
+    ; Keep the scalar final row for logits. The larger stream has its own
+    ; per-row metadata and may cross a split or a sparse block boundary.
+    lea eax,[rbx + MM_SCRATCH_ROWS]
+    cmp eax,r13d
+    jae .small
+    cmp byte [g_dump_hidden],0
+    jne .small
+    mov byte [g_prefill],2
+    lea rdi,[r12 + rbx*4]
+    call forward_one_token
+    mov byte [g_prefill],0
+    add ebx,MM_SCRATCH_ROWS
+    jmp .loop
+.small:
+%endif
     lea eax,[rbx + MM_ROWS]
     cmp eax,r13d
     jae .scalar
@@ -1669,6 +1735,26 @@ forward_one_token:
 %ifdef MM_SPX_TP4
     cmp byte [g_prefill],0
     je .single
+%ifdef MM_CHUNK_PREFILL
+    cmp byte [g_prefill],2
+    jne .eight
+    mov r8,rdi
+    mov r9d,esi
+    xor ebx,ebx
+    lea r10,[g_patch_tok]
+.tile_ids:
+    mov rdi,[r10+rbx*8]
+    add rdi,8
+    mov rsi,r8
+    mov ecx,MM_SCRATCH_ROWS/2
+    rep movsq
+    inc ebx
+    cmp ebx,N_GPUS
+    jb .tile_ids
+    mov esi,r9d
+    jmp .positions
+.eight:
+%endif
     movdqu xmm0,[rdi]
     movdqu xmm1,[rdi + 16]
     lea rcx,[g_patch_tok]
@@ -1715,6 +1801,29 @@ forward_one_token:
     cmp ebx,N_POS_PATCHES
     jb .pp_lp
 %ifdef MM_SPX_TP4
+%ifdef MM_CHUNK_PREFILL
+    cmp byte [g_prefill],2
+    jne .short_grid
+    ; The last row sets the upper bound on the number of completed blocks.
+    lea eax,[rsi+MM_SCRATCH_ROWS-1]
+    shr eax,7
+    cmp eax,16
+    jae .tile_sparse
+    mov eax,1
+.tile_sparse:
+    shl eax,7
+    lea r11,[g_patch_score]
+    xor ebx,ebx
+.tile_grid:
+    mov rdi,[r11+rbx*8]
+    mov [rdi+2*SZ_IB_BUF],eax
+    inc ebx
+    cmp ebx,N_POS_PATCHES
+    jb .tile_grid
+    mov r8d,MM_SCRATCH_ROWS
+    jmp .fill_meta
+.short_grid:
+%endif
     ; Update the recorded grid only at 32-position boundaries or cache jumps.
     mov edx,esi
     shr edx,5
@@ -1763,7 +1872,7 @@ forward_one_token:
 .grid_ready:
 %ifdef MM_CHUNK_GQA
     ; RowMeta = {position, sequence slot, full blocks, active splits}.
-    ; Every row in this stream lies in the same 32-token split.
+    ; The scalar and eight-row streams stay within one split.
     mov r8d,1
     cmp byte [g_prefill],0
     je .fill_meta
@@ -1779,6 +1888,16 @@ forward_one_token:
     mov [rdi],rax
     shr eax,7
     mov [rdi+8],eax
+%ifdef MM_CHUNK_PREFILL
+    lea edx,[rsi+rcx]
+    shr edx,5
+    cmp eax,16
+    jb .meta_dense
+    and edx,3
+    add edx,60
+.meta_dense:
+    inc edx
+%endif
     mov [rdi+12],edx
     add rdi,16
     inc ecx
@@ -2004,6 +2123,11 @@ replay_range:
     cmp byte [g_prefill],0
     je .source
     add rsi,SZ_IB_BUF
+%ifdef MM_CHUNK_PREFILL
+    cmp byte [g_prefill],2
+    jne .source
+    add rsi,SZ_IB_BUF
+%endif
 .source:
 %endif
     lea rsi,[rsi + r12*4]
@@ -2363,7 +2487,7 @@ _start:
     mov rdi,r15
     add rdi,KCODE_TOTAL
     lea rsi,[prefill_code]
-    mov ecx,KCODE_TOTAL / 8
+    mov ecx,(MM_STREAMS - 1) * KCODE_TOTAL / 8
     rep movsq
 
     ; Avoid concurrent reads of one GTT descriptor by all four queues.
@@ -2449,7 +2573,7 @@ _start:
     ; stride so a grouped projection can select its destination first.
     %macro ALLOC_ACT 3
 %ifdef MM_SPX_TP4
-        ALLOC_VRAM %1, (MM_ROWS * (%3))
+        ALLOC_VRAM %1, (MM_SCRATCH_ROWS * (%3))
 %else
         ALLOC_VRAM %1, %2
 %endif
@@ -2462,17 +2586,21 @@ _start:
     ALLOC_ACT g_attn_out,      SZ_Q, MM_ROW_BYTES
 %ifdef MM_SPX_TP4
 %ifdef MM_GROUPED_MOE
+%ifdef MM_CHUNK_PREFILL
+    ALLOC_VRAM g_moe_plan,     40960
+%else
     ALLOC_VRAM g_moe_plan,     4096
-    ALLOC_VRAM g_moe_down,     (MM_ROWS * MM_N_EXPERT_USED * MM_ROW_BYTES)
 %endif
-    ALLOC_VRAM g_iq,           (MM_ROWS * MM_ROW_BYTES)
-    ALLOC_VRAM g_ik,           (MM_ROWS * MM_ROW_BYTES)
-    ALLOC_VRAM g_scores,       (MM_ROWS * MM_SCORE_BYTES)
+    ALLOC_VRAM g_moe_down,     (MM_SCRATCH_ROWS * MM_N_EXPERT_USED * MM_ROW_BYTES)
+%endif
+    ALLOC_VRAM g_iq,           (MM_SCRATCH_ROWS * MM_ROW_BYTES)
+    ALLOC_VRAM g_ik,           (MM_SCRATCH_ROWS * MM_ROW_BYTES)
+    ALLOC_VRAM g_scores,       (MM_SCRATCH_ROWS * MM_SCORE_BYTES)
 %ifdef MM_CHUNK_GQA
-    ALLOC_VRAM g_row_meta,     (MM_ROWS * 16)
+    ALLOC_VRAM g_row_meta,     (MM_SCRATCH_ROWS * 16)
 %endif
-    ALLOC_VRAM g_blocks,       (MM_ROWS * MM_ROUTE_BYTES)
-    ALLOC_VRAM g_partials,     (MM_ROWS * MM_PARTIAL_BYTES)
+    ALLOC_VRAM g_blocks,       (MM_SCRATCH_ROWS * MM_ROUTE_BYTES)
+    ALLOC_VRAM g_partials,     (MM_SCRATCH_ROWS * MM_PARTIAL_BYTES)
 %endif
     ALLOC_ACT g_act_buf,       SZ_INTER, MM_ROW_BYTES
     ALLOC_ACT g_moe_act,       SZ_MOE_ACT, MM_MOE_BYTES

@@ -1,5 +1,5 @@
 ; ============================================================================
-; k_index_score_wmma.asm - B17 BF16 WMMA Tiled Lightning Indexer Score Kernel
+; k_index_score_wmma.asm - BF16 WMMA Tiled Lightning Indexer Score Kernel
 ;
 ; Reads each 128-token index key block ONCE from HBM per 64 queries (4 waves x 16 Q).
 ; Streams 8 tiles of [16 keys x 128 BF16] (4096 B) through LDS and executes
@@ -28,7 +28,7 @@
 ;   (tgid = blk * ceil(M / 64) + q_tile for L2 key-block locality)
 ; ============================================================================
 bits 64
-%include "b17_common.inc"
+%include "kernels/chunk_attention.inc"
 
 GFX1250_KERNEL_DESC 256, 64, 4096, 76, 0, 0x80
 times (256 - 64) db 0
@@ -43,7 +43,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        20, 20, R_IMM(6)
 
     ; blk (s21) = tgid / n_qtiles, q_tile (s22) = tgid % n_qtiles
-    B17_UDIV_MOD         2, 20, 21, 22, 23, 2, 3
+    CHUNK_UDIV_MOD         2, 20, 21, 22, 23, 2, 3
     R4_S_CMP_LT_U32      21, 17
     R4_S_CBRANCH_SCC1    .blk_ok
     R4_S_ENDPGM
@@ -86,7 +86,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         27, S_VCC_LO
     R4_V_CMP_LE_U32_E32  R_IMM(16), 8               ; VCC = (16 <= sb)
     R4_S_AND_B32         27, 27, S_VCC_LO
-    B17_V_CMP_LT_U32_E32 21, 8                      ; VCC = (blk < sb)
+    R4_V_CMP_LT_U32_E32 21, 8                      ; VCC = (blk < sb)
     R4_S_AND_B32         27, 27, S_VCC_LO           ; s27 = wave need mask
     R4_S_MOV_B32         S_VCC_LO, 27
     R4_V_MOV_B32_E32     10, R_IMM(1)
@@ -125,7 +125,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .done
 
     ; Resolve physical block ID for logical block blk (s21) -> s30
-    B17_RESOLVE_BLK      30, 21, 29, 12, 18, 32, 34, 10, 11
+    CHUNK_RESOLVE_BLK      30, 21, 29, 12, 18, 32, 34, 10, 11
 
     ; Advance index_cache base (s[6:7]) += (u64)phys_blk * 32768 (128 keys * 128 BF16 * 2 B)
     R4_S_LSHL_B32        32, 30, R_IMM(15)
@@ -134,7 +134,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7, 7, 33
 
     ; Advance iq base (s[4:5]) += (u64)q_tile_base * iq_stride
-    B17_ADD_MUL_U64      4, 25, 15, 32, 33
+    CHUNK_ADD_MUL_U64      4, 25, 15, 32, 33
 
     ; Load this wave's 16 query rows (all 128 BF16 dims) into v[16:47] ONCE.
     ; Zero-initialize first so out-of-range tail rows (q_row >= M) are clean zeros.
@@ -202,7 +202,6 @@ times (256 - 64) db 0
         %assign ks ks+1
     %endrep
     ; Wait 4 VALU cycles (v_nop) for BF16 WMMA -> dependent VALU read of v[56:63]
-    ; (LLVM GCNHazardRecognizer.cpp Category 0 latency-8 rule).
     G1250_WMMA_WAIT_VALU_BF16
 
     ; Update per-query running max over this lane's 8 keys
@@ -212,7 +211,7 @@ times (256 - 64) db 0
         %assign i i+1
     %endrep
 
-    B17_ADD_U64_U32      6, 35
+    CHUNK_ADD_U64_U32      6, 35
     R4_S_BARRIER
     R4_S_SUB_CO_U32      36, 36, R_IMM(1)
     R4_S_CMP_EQ_U32      36, R_IMM(0)
@@ -226,9 +225,9 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(11), 15
 
     ; Advance scores base (s[8:9]) += (u64)q_tile_base * score_stride_bytes + blk * 4
-    B17_ADD_MUL_U64      8, 25, 16, 32, 33
+    CHUNK_ADD_MUL_U64      8, 25, 16, 32, 33
     R4_S_LSHL_B32        32, 21, R_IMM(2)
-    B17_ADD_U64_U32      8, 32
+    CHUNK_ADD_U64_U32      8, 32
 
     ; Store scores[q_row, blk] ONLY for lanes 0..15 with need != 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 4                ; VCC = (l_half == 0)

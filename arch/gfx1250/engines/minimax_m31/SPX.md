@@ -184,3 +184,24 @@ Each expert can waste at most 15 slots. Inactive blocks exit on the tile
 count. Use 192 blocks per tile and 8192 bytes of LDS for gate and up, then
 384 blocks and 4096 bytes for down. Fold uses 12 blocks per input row.
 All three dispatches use 128 threads per block.
+
+## Experimental chunk prefill
+
+Build the optional third replay stream with
+`make SPX_TP4=1 GROUPED_MOE=1 CHUNK_GQA=1 CHUNK_PREFILL=1 verify chunk-kernels check-replay`.
+The serving binary and the partition configuration stay the same. This
+option defaults to off. Changing the number of rows changes matrix reduction
+order and can change greedy results. Check token agreement and task accuracy
+before using this option for benchmarking.
+
+The scheduler sends 64 rows when at least 65 prompt tokens remain. Smaller
+suffixes retain the existing eight-row and scalar paths. The scalar path
+computes the final logits. All streams use the same KV history, expert
+weights and residual buffers. The 64-row path builds projection descriptors
+from the scalar stream once per rank and uses per-row block counts and split
+counts across arbitrary prefix-cache boundaries. Activations use BF16
+storage with an FP32 residual. Hidden-state dumps keep the shorter streams.
+
+The CPU replay check exercises the three stream sizes, including unaligned
+prefixes around dense and sparse attention boundaries and the last full tile
+in the context window. It checks the recorded packets and their arguments.

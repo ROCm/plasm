@@ -1,20 +1,17 @@
 ; ============================================================================
-; k_gemm_mxfp8_bf16.asm - B18 Large-Chunk (M=1..1024) OCP MXFP8 W8A16 GEMM
+; k_gemm_mxfp8_bf16.asm - Large-Chunk (M=1..1024) OCP MXFP8 W8A16 GEMM
 ;
 ; Builds two <4096 B binaries from one source:
 ;   1. k_gemm_mxfp8_bf16.bin  (default): Linear single or grouped Q/K/V/IQ/IK, O, down
 ;   2. k_gemm_mxfp8_swiglu.bin (-DSWIGLU): Fused Gate + Up + SwiGLU-OAI (dense/shared MLP)
 ;
-; Format & Hardware Safety:
 ;   - OCP MXFP8 weights: W F8_E4M3 [N, K], S U8 E8M0 [N, K/32]
 ;   - Input x: BF16 [M, K], FP32 WMMA accumulation (v_wmma_f32_16x16x32_bf16), BF16 output
 ;   - Unpacks 8 FP8 weights at a time via v_cvt_scale_pk8_bf16_fp8 with scale_sel:0
 ;     and replicated [s,s,s,s] scale byte (v_perm_b32). Lanes L and L+16 share column L
-;     (same 32-element scale block) on gfx1250.
+;     (same 32-element scale block, scale_sel:0).
 ;   - Tiling: block_x = 128 (2x2 waves -> M_TILE=64, N_TILE=64, K_STEP=32), lds = 6400 B.
 ;     Reads each 64x32 weight tile ONCE from HBM per 64 rows; tail rows (>= M) zero-padded.
-;   - Explicit WMMA hazard separation (v_nop macros per LLVM gfx1250 hazard rules).
-;   - Bit-exact across chunk sizes M = 1, 8, 64, 1024.
 ;
 ; Linear Kernarg (48 B):
 ;   ProjDesc (32 B): {u64 y, u64 W, u64 S, u32 N, u32 y_stride_bytes}
@@ -31,7 +28,7 @@
 ;   Grid: block_x = 128, lds = 6400, grid_x = ceil(M / 64) * (N / 64) * 128
 ; ============================================================================
 bits 64
-%include "b17_common.inc"
+%include "kernels/chunk_attention.inc"
 
 ; v_cvt_scale_pk8_bf16_fp8 vdst[0:3], vsrc_fp8[0:1], v_scale_rep scale_sel:0
 ; Verified via llvm-mc -mcpu=gfx1250: [0x50,0x00,0xa9,0xd6, 0x20,0x31,0x02,0x02]
@@ -109,7 +106,7 @@ times (256 - 64) db 0
     ; n_mtiles (s23) = ceil(M / 64)
     R4_S_ADD_CO_U32      23, 16, R_IMM(63)
     R4_S_LSHR_B32        23, 23, R_IMM(6)
-    B17_UDIV_MOD         2, 23, 24, 25, 26, 2, 3    ; s24 = n_tile, s25 = m_tile
+    CHUNK_UDIV_MOD         2, 23, 24, 25, 26, 2, 3    ; s24 = n_tile, s25 = m_tile
     R4_S_CMP_LT_U32      24, 22
     R4_S_CBRANCH_SCC1    .tile_ok
     R4_S_ENDPGM
@@ -117,11 +114,11 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        26, 25, R_IMM(6)           ; s26 = m_base = m_tile * 64
     R4_S_LSHL_B32        27, 24, R_IMM(6)           ; s27 = n_base = n_tile * 64
     ; Advance Wg/Wu by n_base * K; Sg/Su by n_base * (K/32)
-    B17_ADD_MUL_U64      6,  27, 18, 28, 29
-    B17_ADD_MUL_U64      10, 27, 18, 28, 29
+    CHUNK_ADD_MUL_U64      6,  27, 18, 28, 29
+    CHUNK_ADD_MUL_U64      10, 27, 18, 28, 29
     R4_S_LSHR_B32        30, 18, R_IMM(5)           ; s30 = K / 32 (scale row stride)
-    B17_ADD_MUL_U64      8,  27, 30, 28, 29
-    B17_ADD_MUL_U64      12, 27, 30, 28, 29
+    CHUNK_ADD_MUL_U64      8,  27, 30, 28, 29
+    CHUNK_ADD_MUL_U64      12, 27, 30, 28, 29
     ; Unified aliases: s[4:5]=y, s[6:7]=W, s[8:9]=S, s[14:15]=x, s16=M, s18=K, s19=y_stride, s20=x_stride
 %else
     ; Linear kernarg (48 B):
@@ -139,7 +136,7 @@ times (256 - 64) db 0
     ; n_mtiles (s23) = ceil(M / 64)
     R4_S_ADD_CO_U32      23, 16, R_IMM(63)
     R4_S_LSHR_B32        23, 23, R_IMM(6)
-    B17_UDIV_MOD         2, 23, 24, 25, 26, 2, 3    ; s24 = global_n_tile, s25 = m_tile
+    CHUNK_UDIV_MOD         2, 23, 24, 25, 26, 2, 3    ; s24 = global_n_tile, s25 = m_tile
     R4_S_CMP_LT_U32      24, 12
     R4_S_CBRANCH_SCC1    .tile_ok
     R4_S_ENDPGM
@@ -175,13 +172,13 @@ times (256 - 64) db 0
 
     R4_S_LSHL_B32        26, 25, R_IMM(6)           ; s26 = m_base = m_tile * 64
     R4_S_LSHL_B32        27, 24, R_IMM(6)           ; s27 = n_base = local_n_tile * 64
-    B17_ADD_MUL_U64      6,  27, 18, 28, 29         ; W += n_base * K
+    CHUNK_ADD_MUL_U64      6,  27, 18, 28, 29         ; W += n_base * K
     R4_S_LSHR_B32        30, 18, R_IMM(5)           ; s30 = K / 32
-    B17_ADD_MUL_U64      8,  27, 30, 28, 29         ; S += n_base * (K / 32)
+    CHUNK_ADD_MUL_U64      8,  27, 30, 28, 29         ; S += n_base * (K / 32)
 %endif
 
     ; Advance x (s[14:15]) += (u64)m_base * x_stride_b
-    B17_ADD_MUL_U64      14, 26, 20, 28, 29
+    CHUNK_ADD_MUL_U64      14, 26, 20, 28, 29
 
     ; Precompute thread/wave coordinates:
     ;   v0 = tid (0..127)
@@ -295,12 +292,12 @@ times (256 - 64) db 0
 
     ; Advance global pointers for next K_STEP = 32:
     ;   x += 64 B, W += 32 B, S += 1 B
-    B17_ADD_U64_U32      14, R_IMM(64)
-    B17_ADD_U64_U32      6,  R_IMM(32)
-    B17_ADD_U64_U32      8,  R_IMM(1)
+    CHUNK_ADD_U64_U32      14, R_IMM(64)
+    CHUNK_ADD_U64_U32      6,  R_IMM(32)
+    CHUNK_ADD_U64_U32      8,  R_IMM(1)
 %ifdef SWIGLU
-    B17_ADD_U64_U32      10, R_IMM(32)
-    B17_ADD_U64_U32      12, R_IMM(1)
+    CHUNK_ADD_U64_U32      10, R_IMM(32)
+    CHUNK_ADD_U64_U32      12, R_IMM(1)
 %endif
 
     R4_S_SUB_CO_U32      36, 36, R_IMM(1)
@@ -312,11 +309,11 @@ times (256 - 64) db 0
 
     ; --- Epilogue: store 32x32 wave tile directly to y[row, col] (BF16) ---
     ; Advance y (s[4:5]) += (u64)m_base * y_stride + (n_base + wave_n * 32) * 2
-    B17_ADD_MUL_U64      4, 26, 19, 28, 29
+    CHUNK_ADD_MUL_U64      4, 26, 19, 28, 29
     R4_S_LSHL_B32        35, 34, R_IMM(5)           ; wave_n * 32
     R4_S_ADD_CO_U32      35, 27, 35                 ; n_base + wave_n * 32
     R4_S_LSHL_B32        35, 35, R_IMM(1)           ; * 2 bytes
-    B17_ADD_U64_U32      4, 35
+    CHUNK_ADD_U64_U32      4, 35
 
     ; Base row inside 64-row tile for m_sub=0: v104 = wave_m*32 + l_half*8
     ; Global row for bounds check:             v105 = m_base + v104
