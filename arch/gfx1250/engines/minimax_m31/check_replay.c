@@ -11,7 +11,7 @@ typedef struct {
 } Context;
 _Static_assert(sizeof(Context) == 256 && offsetof(Context, write) == 0x48, "GpuCtx layout");
 extern Context g_gpus[];
-extern unsigned g_n_gpus, g_n_prompt;
+extern unsigned g_n_gpus, g_n_prompt, g_max_prefill_rows;
 extern unsigned forward_prompt(const unsigned *, unsigned);
 #if MM_DSPARK
 extern int forward_verify_8(const unsigned *, unsigned, unsigned *);
@@ -587,6 +587,18 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
         inject_timeout = 1;
         forward_one_token(0, 2048);
         CHECK(0);
+    }
+    if (port == 18083) {
+        CHECK(g_max_prefill_rows == 32u);
+        return 0;
+    }
+    if (port == 18084) {
+        CHECK(g_max_prefill_rows == 512u);
+        return 0;
+    }
+    if (port == 18085) {
+        CHECK(g_max_prefill_rows == 1024u);
+        return 0;
     }
     if (MM_CHUNK_PREFILL) {
         for (unsigned j = 0; j < 1048576; j++)

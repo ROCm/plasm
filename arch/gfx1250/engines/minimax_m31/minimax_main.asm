@@ -2691,7 +2691,7 @@ _start:
     jne .bad_args
     cmp eax,32
     jb .bad_args
-    cmp eax,256
+    cmp eax,1024
     ja .bad_args
     test eax,15
     jnz .bad_args
