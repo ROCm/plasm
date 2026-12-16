@@ -82,9 +82,12 @@ radix_hash_block:
 .done:
     ret
 
+%define KV_PAGE_BYTE_SHIFT      (KV_PAGE_SHIFT + 2)
+%define KV_PAGE_QWORDS          (KV_PAGE_SIZE / 2)
+
 ; ----------------------------------------------------------------------------
 ; u32 radix_tok_eq64(const void *a [rdi], const void *b [rsi])
-; Returns eax = 1 if 64 bytes (16 u32 tokens) are equal, 0 otherwise.
+; Returns eax = 1 if KV_PAGE_SIZE u32 tokens are equal, 0 otherwise.
 ; Clobbers: rax, rcx, rdx
 ; ----------------------------------------------------------------------------
 radix_tok_eq64:
@@ -94,7 +97,7 @@ radix_tok_eq64:
     cmp     rdx, [rsi + rcx*8]
     jne     .ne
     inc     ecx
-    cmp     ecx, 8
+    cmp     ecx, KV_PAGE_QWORDS
     jb      .cmp_loop
     mov     eax, 1
     ret
@@ -237,10 +240,10 @@ radix_hash_find:
     cmp     [r8 + rax + RadixHashSlot.parent_idx], r13d
     jne     .next_slot
 
-    ; Candidate match -> verify exact 16 tokens (64 bytes)
+    ; Candidate match -> verify exact KV_PAGE_SIZE tokens
     mov     r11d, [r8 + rax + RadixHashSlot.node_idx]
     mov     rdi, r11
-    shl     rdi, 6                          ; node_idx * 64
+    shl     rdi, KV_PAGE_BYTE_SHIFT         ; node_idx * (KV_PAGE_SIZE * 4)
     add     rdi, [r12 + RadixTree.tok_arena]
     mov     rsi, r15
     ; Save r8/r9/r10/r11 across call? radix_tok_eq64 only clobbers rax, rcx, rdx!
@@ -424,6 +427,8 @@ radix_init:
     lea     rcx, [r11 + rax]                ; tok_arena
     mov     [rdi + RadixTree.tok_arena], rcx
 
+    mov     r10d, esi                       ; zero-extended max_nodes
+    shl     r10, KV_PAGE_BYTE_SHIFT         ; max_nodes * (KV_PAGE_SIZE * 4)
     lea     rcx, [rcx + r10]                ; node_free_stack
     mov     [rdi + RadixTree.node_free_stack], rcx
 
@@ -536,9 +541,9 @@ radix_match_prefix:
     cmp     ebx, [rsp + 0x20]
     jae     .done
 
-    ; tok_ptr = tokens + p * 64
+    ; tok_ptr = tokens + p * (KV_PAGE_SIZE * 4)
     mov     rbp, rbx
-    shl     rbp, 6
+    shl     rbp, KV_PAGE_BYTE_SHIFT
     add     rbp, r13
 
     ; h = radix_hash_block(parent_hash, tok_ptr)
@@ -651,9 +656,9 @@ radix_insert:
     cmp     ebx, [rsp + 0x18]
     jae     .done
 
-    ; tok_ptr = tokens + p * 64
+    ; tok_ptr = tokens + p * (KV_PAGE_SIZE * 4)
     mov     rbp, rbx
-    shl     rbp, 6
+    shl     rbp, KV_PAGE_BYTE_SHIFT
     add     rbp, r13
     mov     [rsp + 0x20], rbp
 
@@ -760,9 +765,9 @@ radix_insert:
     mov     [rbp + RadixNode.flags], ecx
     mov     dword [rbp + RadixNode._pad], 0
 
-    ; Copy 16 tokens (64 bytes) into tok_arena[new_node_idx]
+    ; Copy KV_PAGE_SIZE tokens into tok_arena[new_node_idx]
     mov     rdi, rdx
-    shl     rdi, 6
+    shl     rdi, KV_PAGE_BYTE_SHIFT
     add     rdi, [r12 + RadixTree.tok_arena]
     mov     rsi, [rsp + 0x20]
     xor     ecx, ecx
@@ -770,7 +775,7 @@ radix_insert:
     mov     rax, [rsi + rcx*8]
     mov     [rdi + rcx*8], rax
     inc     ecx
-    cmp     ecx, 8
+    cmp     ecx, KV_PAGE_QWORDS
     jb      .copy_tok
 
     ; Retain pid_full in full_pool
