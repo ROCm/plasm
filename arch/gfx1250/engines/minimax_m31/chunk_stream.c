@@ -83,7 +83,7 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
                 x[j] = a[j];
             x[18] = M;
             x[21] = 64;
-            p->grid = M * 64 * 16 * 32;
+            p->grid = M * 64 * 32;
             attn = x;
             break;
         case SCORE:

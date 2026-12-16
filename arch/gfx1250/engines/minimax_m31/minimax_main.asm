@@ -151,7 +151,7 @@ extern chunk_stream
 ; The same pipelined kernels serve both streams. Their argument records
 ; contain the row capacity. The grid selects the active rows for each call.
 %ifdef MM_CHUNK_GQA
-%define GQA_BIN "k_gqa_chunk.bin"
+%define GQA_BIN "k_gqa_heads.bin"
 %define MERGE_BIN "k_gqa_merge_chunk.bin"
 %define GQA_PREFILL_BIN GQA_BIN
 %define MERGE_PREFILL_BIN MERGE_BIN
@@ -1121,9 +1121,15 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
+%ifdef MM_CHUNK_GQA
+    ; One wave processes all 16 query heads of a KV split.
+    mov ecx,32
+    mov r9d,8192
+%else
     mov ecx,(MM_Q_PER_GPU * 32)
-    mov r8d,32
     xor r9d,r9d
+%endif
+    mov r8d,32
     call kfd_mgpu_enqueue
 
 %ifdef MM_SPX_TP4
@@ -1936,7 +1942,11 @@ forward_one_token:
     mov [g_last_block],r10d
     shl r10d,8
     mov [g_last_splits],edx
+%ifdef MM_CHUNK_GQA
+    imul edi,edx,32
+%else
     imul edi,edx,(MM_Q_PER_GPU * 32)
+%endif
     lea r8,[g_patch_grid]
     lea r11,[g_patch_score]
     xor ebx,ebx

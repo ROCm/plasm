@@ -144,7 +144,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             break;
         case GQA: {
             CHECK(score && !attention && address(a, 48) == address(score, 24));
-            CHECK(p->grid == M * 64 * 16 * 32 && p->block == 32 && a[18] == M && a[21] == 64);
+            CHECK(p->grid == M * 64 * 32 && p->block == 32 && p->lds == 8192 && a[18] == M && a[21] == 64);
             const uint32_t *meta = (const uint32_t *)address(a, 48);
             for (unsigned j = 0; j < M; j++, meta += 4) {
                 unsigned t = position + j;
@@ -318,7 +318,9 @@ static unsigned check_rank(unsigned g) {
             break;
 #endif
         case GQA:
-            CHECK(topk == gqa + 1 && p->grid == rows * 16 * 32 * splits && p->block == 32);
+            CHECK(topk == gqa + 1 && p->block == 32);
+            CHECK(p->grid == rows * (MM_CHUNK_GQA ? 1u : 16u) * 32 * splits);
+            CHECK(p->lds == (MM_CHUNK_GQA ? 8192u : 0u));
             gqa++;
             break;
         case MERGE:
@@ -426,7 +428,7 @@ int kfd_mgpu_sync_all(void) {
                     check_gqa_args(p->args, index, rows);
                 unsigned sparse = index[8] >= 2048;
                 unsigned groups = sparse ? index[8] / 128 : 1;
-                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * 512, 512};
+                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512), 512};
                 CHECK(p->code == g_kcode_va[g] + (g_prefill * KERNELS + ids[i]) * SLOT);
                 CHECK(p->grid == rows * grids[i]);
             }

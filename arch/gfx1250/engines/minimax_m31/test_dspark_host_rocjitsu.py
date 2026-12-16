@@ -1167,7 +1167,7 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
 
 
 def test_verify8_split_and_block_crossing_rocjitsu():
-    """Run compiled k_index_score_prefill, k_index_topk_prefill, k_gqa_chunk, and
+    """Run compiled k_index_score_prefill, k_index_topk_prefill, k_gqa_heads, and
     k_gqa_merge_chunk in Mirage ROCjitsu across 32-split, 128-block, and 2048
     dense->sparse transitions in a single 8-row pass."""
     if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
@@ -1179,7 +1179,7 @@ def test_verify8_split_and_block_crossing_rocjitsu():
         for f in (
             "k_index_score_prefill.bin",
             "k_index_topk_prefill.bin",
-            "k_gqa_chunk.bin",
+            "k_gqa_heads.bin",
             "k_gqa_merge_chunk.bin",
         )
     ]
@@ -1214,7 +1214,7 @@ def test_verify8_split_and_block_crossing_rocjitsu():
     with RocjitsuKFD(expected_arch="gfx1250") as kfd:
         k_score = kfd.load_kernel(build_dir / "k_index_score_prefill.bin")
         k_topk = kfd.load_kernel(build_dir / "k_index_topk_prefill.bin")
-        k_gqa = kfd.load_kernel(build_dir / "k_gqa_chunk.bin")
+        k_gqa = kfd.load_kernel(build_dir / "k_gqa_heads.bin")
         k_merge = kfd.load_kernel(build_dir / "k_gqa_merge_chunk.bin")
 
         b_out = kfd.alloc(rows * row_stride_elems * 2)
@@ -1263,7 +1263,7 @@ def test_verify8_split_and_block_crossing_rocjitsu():
 
             kfd.dispatch(k_score, ka_idx, grid_x=rows * score_groups * 256, block_x=256, lds_bytes=32)
             kfd.dispatch(k_topk, ka_idx, grid_x=rows * 256, block_x=256, lds_bytes=64)
-            kfd.dispatch(k_gqa, ka_gqa, grid_x=rows * grid_splits * n_q * 32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_gqa, ka_gqa, grid_x=rows * grid_splits * 32, block_x=32, lds_bytes=8192)
             kfd.dispatch(k_merge, ka_gqa, grid_x=rows * n_q * 32, block_x=32, lds_bytes=0)
 
             err_val = int(b_err.read_array(np.uint32, 1)[0])

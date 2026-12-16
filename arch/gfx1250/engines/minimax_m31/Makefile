@@ -108,7 +108,7 @@ PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
 ifeq ($(SPX_TP4),1)
 KERNEL_BINS += $(PREFILL_BINS)
 ifeq ($(CHUNK_GQA),1)
-GQA_BINS := $(BUILD)/k_gqa_chunk.bin $(BUILD)/k_gqa_merge_chunk.bin
+GQA_BINS := $(BUILD)/k_gqa_chunk.bin $(BUILD)/k_gqa_heads.bin $(BUILD)/k_gqa_merge_chunk.bin
 $(GQA_BINS): kernels/chunk_attention.inc
 KERNEL_BINS += $(GQA_BINS)
 endif

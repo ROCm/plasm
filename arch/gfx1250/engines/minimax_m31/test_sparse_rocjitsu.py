@@ -64,7 +64,7 @@ def test_sparse_transition(emulator, rows, chunk_gqa):
         for name in ("index_score", "index_topk", "gqa_decode", "gqa_merge")
     ]
     if chunk_gqa:
-        decode = kfd.load_kernel(BUILD / "k_gqa_chunk.bin")
+        decode = kfd.load_kernel(BUILD / "k_gqa_heads.bin")
         merge = kfd.load_kernel(BUILD / "k_gqa_merge_chunk.bin")
         meta = kfd.alloc(rows * 16)
     # Reuse the same argument storage and partials on both sides of position 2048.
@@ -111,7 +111,13 @@ def test_sparse_transition(emulator, rows, chunk_gqa):
                 6144 * 2,
                 0,
             )
-        kfd.dispatch(decode, args, grid_x=rows * splits * 16 * 32, block_x=32)
+        kfd.dispatch(
+            decode,
+            args,
+            grid_x=rows * splits * (1 if chunk_gqa else 16) * 32,
+            block_x=32,
+            lds_bytes=8192 if chunk_gqa else 0,
+        )
         kfd.dispatch(merge, args, grid_x=rows * 16 * 32, block_x=32)
         assert status.read_array(np.uint32, 1)[0] == 0
         result = unpack(out.read_array(dtype, rows * 6144)).reshape(rows, -1)
@@ -129,3 +135,91 @@ def test_sparse_transition(emulator, rows, chunk_gqa):
             ref = prob @ vr[idx] / prob.sum(axis=1, keepdims=True)
             err = np.linalg.norm(ref.ravel() - result[row, :2048]) / np.linalg.norm(ref)
             assert err < (0.003 if bf16 else 1e-5)
+
+
+def test_gqa_heads_causal_tails(emulator):
+    """Exercise all split lengths and verify FP32 partials before the merge."""
+    if not (BUILD / "k_gqa_heads.bin").exists():
+        pytest.skip("Build with SPX_TP4=1 CHUNK_GQA=1")
+    kfd = emulator
+    rng = np.random.default_rng(22)
+    positions = np.arange(64, dtype=np.uint32)
+    rows, heads, grid = len(positions), 16, 3
+    stride = 6144
+
+    def upload(values):
+        buf = kfd.alloc(values.nbytes)
+        buf.write_array(values)
+        return buf
+
+    def bf16(shape):
+        x = rng.standard_normal(shape, dtype=np.float32)
+        return (x.view(np.uint32) >> 16).astype(np.uint16)
+
+    q = bf16((rows, stride))
+    keys = bf16((256, 128))
+    values = bf16((256, 128))
+    # Map logical block zero to the second physical page. Poison the first.
+    keys[:128] = values[:128] = 0x7FC0
+    page = upload(np.array([1], dtype=np.uint32))
+    meta = np.zeros((rows, 4), dtype=np.uint32)
+    meta[:, 0] = positions
+    meta[:, 3] = positions // 32 + 1
+    qbuf, kbuf, vbuf, metadata = map(upload, (q, keys, values, meta))
+    sentry = np.uint16(0xDEAD)
+    out = upload(np.full_like(q, sentry))
+    shape = (rows, grid, heads, 132)
+    partial = upload(np.full(shape, np.nan, dtype=np.float32))
+    args = struct.pack(
+        "<9Q6I",
+        out.va,
+        qbuf.va,
+        kbuf.va,
+        vbuf.va,
+        partial.va,
+        0,
+        metadata.va,
+        page.va,
+        0,
+        rows,
+        heads,
+        1,
+        grid,
+        2 * stride,
+        1,
+    )
+    kfd.dispatch(
+        kfd.load_kernel(BUILD / "k_gqa_heads.bin"),
+        args,
+        grid_x=rows * grid * 32,
+        block_x=32,
+        lds_bytes=8192,
+    )
+    states = partial.read_array(np.float32, shape)
+    kfd.dispatch(kfd.load_kernel(BUILD / "k_gqa_merge_chunk.bin"), args, grid_x=rows * heads * 32, block_x=32)
+    got = out.read_array(np.uint16, q.shape)
+    assert np.all(got[:, heads * 128 :] == sentry)
+    k, v = unpack(keys[128:]), unpack(values[128:])
+    for row in range(rows):
+        qrow = unpack(q[row, : heads * 128]).reshape(heads, 128)
+        scores = qrow @ k[: row + 1].T * np.float32(128**-0.5)
+        prob = np.exp(scores - scores.max(1, keepdims=True))
+        ref = prob @ v[: row + 1] / prob.sum(1, keepdims=True)
+        result = unpack(got[row, : heads * 128]).reshape(heads, 128)
+        assert np.linalg.norm(result - ref) < 0.003 * np.linalg.norm(ref)
+        if row < 32:
+            # Single-split rows bypass the partial buffer.
+            assert np.isnan(states[row]).all()
+            continue
+        for split in range(2):
+            span = slice(32 * split, min(row + 1, 32 * (split + 1)))
+            local = scores[:, span]
+            maximum = local.max(1)
+            weight = np.exp(local - maximum[:, None])
+            state = states[row, split]
+            np.testing.assert_allclose(state[:, 128], maximum, atol=2e-6)
+            np.testing.assert_allclose(state[:, 129], weight.sum(1), atol=1e-5)
+            np.testing.assert_allclose(state[:, :128], weight @ v[span], atol=4e-5)
+        assert np.all(states[row, 2, :, :128] == 0)
+        assert np.all(states[row, 2, :, 128] < -1e28)
+        assert np.all(states[row, 2, :, 129] == 0)
