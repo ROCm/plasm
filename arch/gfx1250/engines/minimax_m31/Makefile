@@ -105,9 +105,17 @@ PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_swigluoai k_allreduce_8gpu_res,$(
 else
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce_8gpu_res k_argmax_f32,$(KERNELS))
 endif
+ifeq ($(SPX_BF16),1)
+INDEX_FAST_BINS := $(addprefix $(BUILD)/,k_index_score.bin k_index_score_prefill.bin k_index_topk.bin k_index_topk_prefill.bin)
+PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(filter-out k_index_score k_index_topk,$(PREFILL_KERNELS)))
+KERNEL_BINS += $(PREFILL_BINS) $(BUILD)/k_index_score_prefill.bin $(BUILD)/k_index_topk_prefill.bin
+else
 PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
 ifeq ($(SPX_TP4),1)
 KERNEL_BINS += $(PREFILL_BINS)
+endif
+endif
+ifeq ($(SPX_TP4),1)
 ifeq ($(CHUNK_GQA),1)
 GQA_BINS := $(BUILD)/k_gqa_chunk.bin $(BUILD)/k_gqa_heads.bin $(BUILD)/k_gqa_merge_chunk.bin
 $(GQA_BINS): kernels/chunk_attention.inc
@@ -192,6 +200,14 @@ $(BUILD)/minimax_main.o $(KERNEL_BINS): prefill_layout.inc
 $(KERNEL_BINS): kernels/prefill.inc kernels/activation.inc
 $(PREFILL_BINS): $(BUILD)/%_prefill.bin: kernels/%.asm minimax_parallel.inc kernels/mx_dot.inc kernels/prefill.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -Wall -Werror -f bin $< -o $@
+
+ifeq ($(SPX_BF16),1)
+$(BUILD)/k_index_score.bin $(BUILD)/k_index_score_prefill.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SCORE_GQA_ABI $(if $(findstring _prefill,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/k_index_topk.bin $(BUILD)/k_index_topk_prefill.bin: kernels/k_index_topk_chunk.asm kernels/chunk_attention.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_TOPK_GQA_ABI $(if $(findstring _prefill,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
+endif
 
 $(DSPARK_SPLIT_BINS): kernels/k_gemm_mxfp8_split.asm kernels/mx_dot.inc kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PACKED_STRIDE $(if $(findstring gate,$@),-DSWIGLU) $(if $(findstring batch,$@),-DMM_BATCH -DMM_TILE_BITS=6,-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
@@ -289,8 +305,8 @@ $(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
 $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
 
-$(BUILD)/check_replay.o: check_replay.c replay_fixture.h chunk_packet.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
+$(BUILD)/check_replay.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
 
 $(BUILD)/check_replay: $(CHUNK_HOST) $(DSPARK_OBJS) $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
@@ -303,8 +319,8 @@ $(BUILD)/attention_main.o: minimax_main.asm $(BUILD)/minimax_main.o
 $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: check_attention.c replay_fixture.h $(BUILD)/.bf16_act
 	$(CC) $(REPLAY_CFLAGS) $(EXTRA_NASM_FLAGS) $(if $(findstring _cpu,$@),-DMM_CPU_ONLY) -c $< -o $@
 
-$(BUILD)/attention_transport.o: check_replay.c replay_fixture.h chunk_packet.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -DMM_CHECK_ATTENTION -c $< -o $@
+$(BUILD)/attention_transport.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -DMM_CHECK_ATTENTION -c $< -o $@
 
 $(BUILD)/check_attention: $(ATTENTION_DEPS) $(BUILD)/check_attention.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^

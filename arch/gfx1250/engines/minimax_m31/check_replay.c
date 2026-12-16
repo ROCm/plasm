@@ -128,7 +128,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             break;
         case SCORE: {
             unsigned blocks = (position + M - 1) / 128;
-            CHECK(p->block == 128 && p->lds == 4096 && p->grid == 128 * (M / 64) * (blocks < 16 ? 1 : blocks));
+            CHECK(p->block == 256 && p->lds == 1024 && p->grid == 256 * (M / 32) * (blocks < 16 ? 1 : blocks));
             CHECK(qk && index && qkv && address(qkv, 0) == address(qk, 0));
             CHECK(address(qkv, 48) == address(qk, 8) && address(qkv, 80) == address(qk, 16));
             CHECK(address(qkv, 112) == address(index, 0) && address(qkv, 144) == address(index, 8));
@@ -140,7 +140,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         case TOPK:
             CHECK(score && address(a, 8) == address(score, 16) &&
                   address(a, 16) == address(score, 24));
-            CHECK(a[6] == M && a[7] == 32768 && p->grid == M * 256 && p->lds == 64);
+            CHECK(a[6] == M && a[7] == 32768 && p->grid == M * 32 && p->block == 32 && p->lds == 0);
             break;
         case GQA: {
             CHECK(score && !attention && address(a, 48) == address(score, 24));
@@ -302,12 +302,21 @@ static unsigned check_rank(unsigned g) {
             for (unsigned u = 0; u < sizeof buffers / sizeof *buffers; u++)
                 for (unsigned v = 0; v < u; v++)
                     CHECK(address(a, buffers[u]) != address(a, buffers[v]));
+#if MM_BF16_ACT
+            CHECK(score == topk && p->block == 256 && p->lds == 512);
+            CHECK(p->grid == 256 * (completed < 16 ? 1 : completed));
+#else
             CHECK(score == topk && p->block == 256 && p->lds == 32);
             CHECK(p->grid == rows * 256 * (completed < 16 ? 1 : completed));
+#endif
             score++;
             break;
         case TOPK:
+#if MM_BF16_ACT
+            CHECK(score == topk + 1 && p->grid == rows * 32 && p->block == 32 && p->lds == 0);
+#else
             CHECK(score == topk + 1 && p->grid == rows * 256 && p->block == 256 && p->lds == 64);
+#endif
             topk++;
             break;
 #if MM_DSPARK
@@ -428,9 +437,14 @@ int kfd_mgpu_sync_all(void) {
                     check_gqa_args(p->args, index, rows);
                 unsigned sparse = index[8] >= 2048;
                 unsigned groups = sparse ? index[8] / 128 : 1;
-                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512), 512};
                 CHECK(p->code == g_kcode_va[g] + (g_prefill * KERNELS + ids[i]) * SLOT);
+#if MM_BF16_ACT
+                unsigned grids[] = {groups * 256, 32 * rows, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512) * rows, 512 * rows};
+                CHECK(p->grid == grids[i]);
+#else
+                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512), 512};
                 CHECK(p->grid == rows * grids[i]);
+#endif
             }
             ctx->queued = 0;
             ctx->write++;

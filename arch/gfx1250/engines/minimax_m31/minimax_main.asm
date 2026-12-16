@@ -1087,19 +1087,24 @@ record_step_ib:
     mov [rdx + 88],rcx
     mov rbp,rdx
     ; The index packets share the patched position and the key history.
-    %macro INDEX_DISPATCH 2
+    %macro INDEX_DISPATCH 3
         mov edi,%1
         call kdesc_va
         mov rsi,rax
         mov rdx,rbp
         mov edi,ebx
-        mov ecx,256
-        mov r8d,256
-        mov r9d,%2
+        mov ecx,%2
+        mov r8d,%2
+        mov r9d,%3
         call kfd_mgpu_enqueue
     %endmacro
-    INDEX_DISPATCH KID_INDEX_SCORE, 32
-    INDEX_DISPATCH KID_INDEX_TOPK, 64
+%ifdef MM_BF16_ACT
+    INDEX_DISPATCH KID_INDEX_SCORE, 256, 512
+    INDEX_DISPATCH KID_INDEX_TOPK, 32, 0
+%else
+    INDEX_DISPATCH KID_INDEX_SCORE, 256, 32
+    INDEX_DISPATCH KID_INDEX_TOPK, 256, 64
+%endif
     mov rdx,rbp
 %else
     mov qword [rdx + 0x30],0
@@ -1684,6 +1689,11 @@ record_step_ib:
     jne .check_gqa
     cmp edx,MM_N_LAYER
     jae replay_error
+%ifdef MM_BF16_ACT
+    ; 8-wave WMMA score covers all MM_ROWS rows in one WG per block (same grid as scalar).
+    mov r10d,[rsi + 12]
+    mov [rsi + SZ_IB_BUF + 12],r10d
+%endif
     lea r8,[rsi + 12]
     mov [r9 + rdx*8],r8
     inc edx
@@ -1897,7 +1907,7 @@ forward_one_token:
     jae .tile_sparse
     mov eax,1
 .tile_sparse:
-    imul eax,eax,(128 * (MM_SCRATCH_ROWS / 64))
+    imul eax,eax,(256 * (MM_SCRATCH_ROWS / 32))
     lea r11,[g_patch_score]
     xor ebx,ebx
 .tile_grid:
@@ -1973,8 +1983,12 @@ forward_one_token:
 %endif
     mov rax,[r11 + rbx*8]
     mov [rax],r10d
+%ifdef MM_BF16_ACT
+    mov [rax + SZ_IB_BUF],r10d
+%else
     imul r9d,r10d,MM_ROWS
     mov [rax + SZ_IB_BUF],r9d
+%endif
     mov rax,[r8 + rbx*8]
     mov [rax],edi
     imul r9d,edi,MM_ROWS
