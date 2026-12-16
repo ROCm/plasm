@@ -677,6 +677,108 @@ static void test_same_step_preempt_readmit_and_repeat_preemption(void) {
     printf("PASS: test_same_step_preempt_readmit_and_repeat_preemption\n");
 }
 
+/* 9. Synthetic acceptance 4.04 (Philox4x32-10 minimum-variance schedule) and
+ *    radix prefix cache parent preservation across 3 branching children. */
+static void test_synthetic_acceptance_and_radix_branch_preserve(void) {
+    T4Runtime *rt = make_rt(128, 8, 64, 128, 16);
+    CHECK(t4_runtime_set_synthetic(rt, 4.04f, 0ull) == 0);
+    CHECK(t4_runtime_set_synthetic(rt, 9.0f, 0ull) == -1);
+    CHECK(t4_runtime_set_synthetic(rt, 0.5f, 0ull) == -1);
+    CHECK(t4_runtime_set_synthetic(rt, 4.04f, 0ull) == 0);
+
+    /* Part A: 1000 synthetic verify-8 steps should average ~4.04 tokens/step. */
+    uint32_t prompt[64];
+    for (uint32_t i = 0; i < 64; i++) prompt[i] = 100u + i;
+    int s0 = t4_admit_request(rt, prompt, 64, 5000, 8, 1);
+    CHECK(s0 >= 0);
+    T4StepPlan pl;
+    uint32_t argmax[64];
+    for (uint32_t i = 0; i < 64; i++) argmax[i] = 7000u + i;
+    /* Finish prefill */
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    CHECK(rt->seqs[s0].state == T4_SEQ_DECODING);
+    for (uint32_t step = 0; step < 500; step++) {
+        for (uint32_t k = 0; k < 7; k++)
+            rt->seqs[s0].draft_toks[k] = 8000u + k;
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    }
+    double mean_emit = (double)rt->seqs[s0].draft_emitted / (double)rt->seqs[s0].draft_rounds;
+    CHECK(rt->seqs[s0].draft_rounds == 500u);
+    CHECK(mean_emit >= 3.95 && mean_emit <= 4.13);
+    CHECK(t4_cancel_request(rt, (uint32_t)s0) == 0);
+
+    /* Part B: Parent (1024 toks) -> 3 branching children sharing 256 toks -> parent returns (1152 toks)
+     * must preserve ALL 1024 parent tokens in the radix cache! */
+    CHECK(t4_runtime_set_synthetic(rt, 0.0f, 0ull) == 0);
+    uint32_t parent_toks[1152];
+    for (uint32_t i = 0; i < 1152; i++) parent_toks[i] = 10000u + i;
+    int sp = t4_admit_request(rt, parent_toks, 1024, 1, 8, 1);
+    CHECK(sp >= 0);
+    CHECK(rt->seqs[sp].radix_hit_toks == 0u);
+    while (rt->seqs[sp].state != T4_SEQ_FINISHED) {
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    }
+    CHECK(t4_release_finished(rt, (uint32_t)sp) == 0);
+
+    /* Run 3 concurrent children that share the first 256 tokens and diverge thereafter */
+    int sc[3];
+    uint32_t child_toks[3][512];
+    for (uint32_t c = 0; c < 3; c++) {
+        for (uint32_t i = 0; i < 256; i++) child_toks[c][i] = parent_toks[i];
+        for (uint32_t i = 256; i < 512; i++) child_toks[c][i] = 30000u + c * 1000u + i;
+        sc[c] = t4_admit_request(rt, child_toks[c], 512, 1, 8, 1);
+        CHECK(sc[c] >= 0);
+        CHECK(rt->seqs[sc[c]].radix_hit_toks == 256u);
+    }
+    while (rt->seqs[sc[0]].state != T4_SEQ_FINISHED ||
+           rt->seqs[sc[1]].state != T4_SEQ_FINISHED ||
+           rt->seqs[sc[2]].state != T4_SEQ_FINISHED) {
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    }
+    for (uint32_t c = 0; c < 3; c++)
+        CHECK(t4_release_finished(rt, (uint32_t)sc[c]) == 0);
+
+    /* Parent returns with 1152 tokens: MUST hit ALL 1024 tokens from radix tree! */
+    int sp2 = t4_admit_request(rt, parent_toks, 1152, 1, 8, 1);
+    CHECK(sp2 >= 0);
+    CHECK(rt->seqs[sp2].radix_hit_toks == 1024u);
+    CHECK(t4_cancel_request(rt, (uint32_t)sp2) == 0);
+
+    /* Part C: Full linear radix chain (lru_count == 1, free_top == 0): admission MUST
+     * count recursively-evictable unpinned ancestors instead of falsely returning -6! */
+    free_rt(rt);
+    rt = make_rt(16, 4, 16, 128, 8);
+    uint32_t chain_a[16 * 128], chain_b[10 * 128];
+    for (uint32_t i = 0; i < 16u * 128u; i++) chain_a[i] = 50000u + i;
+    for (uint32_t i = 0; i < 10u * 128u; i++) chain_b[i] = 90000u + i;
+    int sa = t4_admit_request(rt, chain_a, 15u * 128u, 1, 1, 1);
+    CHECK(sa >= 0);
+    while (rt->seqs[sa].state != T4_SEQ_FINISHED) {
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    }
+    CHECK(t4_release_finished(rt, (uint32_t)sa) == 0);
+    /* Linear 15-page chain has lru_count == 1 (only leaf!), free_top == 1, live_nodes == 15 */
+    CHECK(rt->radix.lru_count == 1u);
+    CHECK(rt->radix.live_nodes == 15u);
+    CHECK(rt->full_pool.free_top == 1u);
+    int sb = t4_admit_request(rt, chain_b, 10u * 128u, 1, 1, 1);
+    CHECK(sb >= 0);
+    while (rt->seqs[sb].state != T4_SEQ_FINISHED) {
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+    }
+    CHECK(t4_release_finished(rt, (uint32_t)sb) == 0);
+    CHECK(rt->radix.stat_evictions >= 9u);
+
+    free_rt(rt);
+    printf("PASS: test_synthetic_acceptance_and_radix_branch_preserve (mean_emit=%.3f)\n", mean_emit);
+}
+
 int main(void) {
     test_c4_mixed_positions_tiles_and_permutation();
     test_shared_prefix_cow_and_tail_overlap_guard();
@@ -686,6 +788,7 @@ int main(void) {
     test_admit_by_actual_page_budget_391k();
     test_automatic_pressure_preemption_no_dup_tok0();
     test_same_step_preempt_readmit_and_repeat_preemption();
-    printf("ALL 8 T4 CPU SPECIFICATION TESTS PASSED\n");
+    test_synthetic_acceptance_and_radix_branch_preserve();
+    printf("ALL 9 T4 CPU SPECIFICATION TESTS PASSED\n");
     return 0;
 }

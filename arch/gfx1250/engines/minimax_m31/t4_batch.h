@@ -305,6 +305,10 @@ typedef struct {
     uint32_t draft_ring_valid_end;
     uint32_t draft_projected_end; /* exclusive pos actually projected into draft KV ring */
     uint32_t unproj_aux_cnt;
+    uint64_t synth_req_idx;     /* monotonic request index for deterministic synthetic acceptance */
+    uint64_t draft_rounds;
+    uint64_t draft_accepted;
+    uint64_t draft_emitted;
     uint32_t *tok_buf;          /* per-slot token history buffer */
     uint32_t tok_buf_cap;
     uint32_t emitted_toks[T4_MAX_EMIT_BUF];
@@ -335,6 +339,12 @@ typedef struct {
     uint64_t lease_clock;
     /* Global monotonic Markov Lamport slot phase across shared physical inbox! */
     uint32_t markov_call_idx;
+    /* Opt-in synthetic acceptance (OFF by default; matches C1 minimum-variance Philox schedule). */
+    uint32_t synth_enabled;
+    float synth_al;
+    float synth_rates[T4_DRAFT_K];
+    uint64_t synth_seed;
+    uint64_t synth_req_counter;
     /* Scratch for SchedBatch built inside t4_build_step */
     SchedBatch sbatch;
     uint64_t tok_meta_buf[T4_TOKEN_BUDGET];
@@ -343,6 +353,8 @@ typedef struct {
 
 size_t t4_runtime_arena_bytes(const T4Config *cfg);
 int t4_runtime_init(T4Runtime *rt, const T4Config *cfg, void *arena, size_t arena_bytes);
+int t4_runtime_set_synthetic(T4Runtime *rt, float target_al, uint64_t seed);
+float t4_philox_rand32(uint64_t seed, uint32_t offset);
 
 /* Admission check strictly by actual free + evictable page budget. */
 int t4_can_admit_pages(const T4Runtime *rt, uint32_t prompt_len, uint32_t shared_hit_toks);

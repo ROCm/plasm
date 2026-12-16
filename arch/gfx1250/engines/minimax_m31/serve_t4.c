@@ -36,6 +36,7 @@ extern uint64_t g_embed_tokens_vram[4];
 extern uint64_t g_final_norm[4];
 extern uint64_t g_lm_head[4];
 #ifdef MM_DSPARK
+#include "dspark_host.h"
 extern uint64_t g_dspark_fc[4];
 extern uint64_t g_dspark_hidden_norm[4];
 extern uint64_t g_dspark_final_norm[4];
@@ -43,6 +44,8 @@ extern uint64_t g_dspark_conf_w[4];
 extern uint64_t g_dspark_conf_b[4];
 extern uint64_t g_dspark_markov_w1[4];
 extern uint64_t g_dspark_markov_w2[4];
+extern const char *g_dspark_synth_al_str;
+extern const char *g_dspark_synth_seed_str;
 #endif
 extern const uint8_t g_t4_kcode_blob[];
 extern const uint64_t g_t4_kcode_bytes;
@@ -527,14 +530,17 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     uint32_t max_pages_req = (max_seq + T4_PAGE_SIZE - 1u) >> T4_PAGE_SHIFT;
     if (max_pages_req > kv_pages)
         max_pages_req = kv_pages;
+    uint32_t max_reqs = max_conc * 2u;
+    if (max_reqs > T4S_MAX_CONNS)
+        max_reqs = T4S_MAX_CONNS;
 
     T4Config rcfg;
     rcfg.pool_pages = kv_pages;
-    rcfg.max_reqs = max_conc;
+    rcfg.max_reqs = max_reqs;
     rcfg.max_pages_req = max_pages_req;
     rcfg.token_budget = T4_TOKEN_BUDGET;
     rcfg.max_prefill_rows = max_prefill;
-    rcfg.retain_draft_slots = (max_conc * 4u > 64u) ? 64u : (max_conc * 4u);
+    rcfg.retain_draft_slots = (max_reqs * 2u > 64u) ? 64u : (max_reqs * 2u);
     rcfg.eos_token = eos;
 
     size_t arena_sz = t4_runtime_arena_bytes(&rcfg);
@@ -543,6 +549,23 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
         return -1;
     if (t4_runtime_init(&g_t4_rt, &rcfg, arena, arena_sz) != 0)
         return -2;
+#ifdef MM_DSPARK
+    if (g_dspark_synth_al_str) {
+        float al = dspark_parse_al_str(g_dspark_synth_al_str);
+        uint64_t seed = 0u;
+        if (g_dspark_synth_seed_str)
+            dspark_parse_u64_str(g_dspark_synth_seed_str, &seed);
+        if (al > 0.0f && t4_runtime_set_synthetic(&g_t4_rt, al, seed) == 0) {
+            char msg[192];
+            char *q = str_append(msg, "[serve_t4] SYNTHETIC ACCEPTANCE active (K=7, target_al=");
+            const char *p1 = g_dspark_synth_al_str;
+            while (*p1 && (q - msg) < 170)
+                *q++ = *p1++;
+            q = str_append(q, ")\n");
+            plasm_http_write_all(1, msg, (uint64_t)(q - msg));
+        }
+    }
+#endif
 
     T4EngineConfig ecfg;
     for (size_t i = 0; i < sizeof(ecfg); i++)
@@ -558,7 +581,7 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     ecfg.experts_per_gpu = MM_EXPERTS_PER_GPU;
     ecfg.vocab_local = MM_VOCAB_PER_GPU;
     ecfg.max_rows = T4_TOKEN_BUDGET;
-    ecfg.max_reqs = max_conc;
+    ecfg.max_reqs = max_reqs;
     ecfg.max_pages_req = max_pages_req;
     ecfg.kv_pool_pages = kv_pages;
     ecfg.aux_ring_slots = 4096u;
@@ -676,7 +699,7 @@ static int handle_http_request(int ep, T4Conn *c, uint32_t max_seq, uint32_t max
 
     char *path = rx;
     if (consume_lit(&path, "GET /health ")) {
-        char buf[256];
+        char buf[320];
         char *p = str_append(buf, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n"
                                   "{\"status\":\"ok\",\"max_seq\":");
         p = u64_append(p, max_seq);
@@ -684,6 +707,10 @@ static int handle_http_request(int ep, T4Conn *c, uint32_t max_seq, uint32_t max
         p = u64_append(p, max_conc);
         p = str_append(p, ",\"free_pages\":");
         p = u64_append(p, g_t4_rt.full_pool.free_top);
+#ifdef MM_DSPARK
+        if (g_t4_rt.synth_enabled)
+            p = str_append(p, ",\"mode\":\"SYNTHETIC ACCEPTANCE\"");
+#endif
         p = str_append(p, "}");
         send_bytes(c->fd, buf, (unsigned)(p - buf));
         close_conn(ep, c);
@@ -948,7 +975,7 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
             } else if (seq->state == T4_SEQ_FINISHED) {
                 uint64_t t_end = now_ns();
                 SEND_LIT(c->fd, "data: [DONE]\n\n");
-                char log[256];
+                char log[320];
                 char *p = str_append(log, "{\"prompt\":");
                 p = u64_append(p, c->prompt_len);
                 p = str_append(p, ",\"cached\":");
@@ -959,6 +986,18 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
                 p = u64_append(p, c->t_first ? (c->t_first - c->t_start) : 0ull);
                 p = str_append(p, ",\"decode_ns\":");
                 p = u64_append(p, c->t_first ? (t_end - c->t_first) : 0ull);
+#ifdef MM_DSPARK
+                if (g_t4_rt.synth_enabled) {
+                    p = str_append(p, ",\"mode\":\"SYNTHETIC ACCEPTANCE\",\"synthetic_al\":");
+                    p = str_append(p, g_dspark_synth_al_str ? g_dspark_synth_al_str : "4.04");
+                }
+                p = str_append(p, ",\"draft_rounds\":");
+                p = u64_append(p, seq->draft_rounds);
+                p = str_append(p, ",\"accepted_drafts\":");
+                p = u64_append(p, seq->draft_accepted);
+                p = str_append(p, ",\"emitted_tokens\":");
+                p = u64_append(p, seq->draft_emitted);
+#endif
                 p = str_append(p, "}\n");
                 plasm_http_write_all(1, log, (uint64_t)(p - log));
                 t4_release_finished(&g_t4_rt, c->seq_slot);

@@ -163,6 +163,64 @@ int t4_runtime_init(T4Runtime *rt, const T4Config *cfg, void *arena, size_t aren
     return 0;
 }
 
+float t4_philox_rand32(uint64_t seed, uint32_t offset) {
+    uint32_t c0 = offset, c1 = 0u, c2 = 0u, c3 = 0u;
+    uint32_t k0 = (uint32_t)(seed & 0xFFFFFFFFu);
+    uint32_t k1 = (uint32_t)(seed >> 32);
+    for (uint32_t r = 0u; r < 10u; ++r) {
+        uint64_t p0 = (uint64_t)0xD2511F53u * (uint64_t)c0;
+        uint64_t p1 = (uint64_t)0xCD9E8D57u * (uint64_t)c2;
+        uint32_t hi0 = (uint32_t)(p0 >> 32), lo0 = (uint32_t)p0;
+        uint32_t hi1 = (uint32_t)(p1 >> 32), lo1 = (uint32_t)p1;
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    union { uint32_t u; float f; } v;
+    v.u = 0x3F800000u | (c0 >> 9);
+    float u = v.f - 1.0f;
+    if (u < 4.6566127342e-10f)
+        u = 4.6566127342e-10f;
+    return u;
+}
+
+int t4_runtime_set_synthetic(T4Runtime *rt, float target_al, uint64_t seed) {
+    if (!rt)
+        return -1;
+    if (target_al == 0.0f) {
+        rt->synth_enabled = 0u;
+        rt->synth_al = 0.0f;
+        for (uint32_t i = 0u; i < T4_DRAFT_K; ++i)
+            rt->synth_rates[i] = 0.0f;
+        rt->synth_seed = 0u;
+        rt->synth_req_counter = 0u;
+        return 0;
+    }
+    if (!(target_al >= 1.0f && target_al <= (float)(T4_DRAFT_K + 1u)))
+        return -1;
+    double num_drafts = (double)target_al - 1.0;
+    uint32_t num_full = (uint32_t)num_drafts;
+    if (num_full > T4_DRAFT_K)
+        num_full = T4_DRAFT_K;
+    float frac = (float)(num_drafts - (double)num_full);
+    for (uint32_t i = 0u; i < T4_DRAFT_K; ++i) {
+        if (i < num_full)
+            rt->synth_rates[i] = 1.0f;
+        else if (i == num_full)
+            rt->synth_rates[i] = frac;
+        else
+            rt->synth_rates[i] = 0.0f;
+    }
+    rt->synth_enabled = 1u;
+    rt->synth_al = target_al;
+    rt->synth_seed = seed;
+    rt->synth_req_counter = 0u;
+    return 0;
+}
+
 static uint32_t alloc_free_lease_ring(T4Runtime *rt) {
     /* Prefer an unused, invalid slot first; otherwise evict oldest unused LRU lease. */
     uint32_t best = T4_INVALID_SLOT;
@@ -301,6 +359,25 @@ static void sync_seq_from_sched(T4Runtime *rt, uint32_t slot) {
     seq->committed_pages = sr->committed_pages;
 }
 
+static uint32_t count_evictable_radix_pages(const T4Runtime *rt) {
+    /* RadixTree.lru_count counts ONLY current leaf nodes; radix_evict_lru() evicts
+     * recursively up to any unpinned ancestor. Because radix_pin_path() increments
+     * ref_cnt on every ancestor of every pinned node, a valid non-sys-pinned node
+     * with ref_cnt == 0 is guaranteed to be recursively evictable. */
+    const uint8_t *nodes = (const uint8_t *)rt->radix.nodes;
+    uint32_t max_nodes = rt->radix.max_nodes;
+    uint32_t evictable = 0u;
+    for (uint32_t i = 0; i < max_nodes; i++) {
+        const uint32_t *u = (const uint32_t *)(nodes + (size_t)i * 64u);
+        uint32_t pid_full = u[0x0Cu / 4u];
+        uint32_t ref_cnt  = u[0x14u / 4u];
+        uint32_t flags    = u[0x38u / 4u];
+        if ((flags & 1u) && !(flags & 2u) && ref_cnt == 0u && pid_full != RADIX_NULL)
+            evictable++;
+    }
+    return evictable;
+}
+
 int t4_can_admit_pages(const T4Runtime *rt, uint32_t prompt_len, uint32_t shared_hit_toks) {
     if (!rt || prompt_len == 0)
         return 0;
@@ -309,8 +386,11 @@ int t4_can_admit_pages(const T4Runtime *rt, uint32_t prompt_len, uint32_t shared
     uint32_t new_pages = (total_pages > hit_pages) ? (total_pages - hit_pages) : 1u;
     /* Reserve +1 spare page for verify-8 / next decode boundary crossing. */
     uint32_t need = new_pages + 1u;
-    uint32_t avail = rt->full_pool.free_top + rt->radix.lru_count;
-    return avail >= need ? 1 : 0;
+    uint32_t fast_avail = rt->full_pool.free_top + rt->radix.lru_count;
+    if (fast_avail >= need)
+        return 1;
+    uint32_t evictable = count_evictable_radix_pages(rt);
+    return (rt->full_pool.free_top + evictable >= need) ? 1 : 0;
 }
 
 int t4_admit_request(T4Runtime *rt, const uint32_t *prompt_toks, uint32_t prompt_len,
@@ -362,15 +442,20 @@ int t4_admit_request(T4Runtime *rt, const uint32_t *prompt_toks, uint32_t prompt
     }
     uint32_t hit_toks = hit_pages << T4_PAGE_SHIFT;
 
+    /* Pin matched radix path FIRST so count_evictable_radix_pages never counts
+     * this incoming request's own matched prefix nodes as evictable. */
+    if (tail_node != RADIX_NULL)
+        radix_pin_path(&rt->radix, tail_node);
+
     if (!t4_can_admit_pages(rt, prompt_len, hit_toks)) {
+        if (tail_node != RADIX_NULL)
+            radix_unpin_path(&rt->radix, tail_node);
         sched_cancel_req(&rt->sched, (uint32_t)slot);
         return -6;
     }
 
     for (uint32_t p = 0; p < hit_pages; p++)
         kv_pool_retain(&rt->full_pool, bt_row[p]);
-    if (tail_node != RADIX_NULL)
-        radix_pin_path(&rt->radix, tail_node);
 
     sr->radix_hit_pages = hit_pages;
     sr->radix_tail_node = tail_node;
@@ -400,6 +485,10 @@ int t4_admit_request(T4Runtime *rt, const uint32_t *prompt_toks, uint32_t prompt
     seq->first_private_row = hit_toks;
     seq->n_pages_alloc = hit_pages;
     seq->committed_pages = hit_pages;
+    seq->synth_req_idx = ++rt->synth_req_counter;
+    seq->draft_rounds = 0u;
+    seq->draft_accepted = 0u;
+    seq->draft_emitted = 0u;
 
     acquire_draft_ring_for_seq(rt, (uint32_t)slot, tail_node, hit_toks, prompt_toks);
     return slot;
@@ -754,8 +843,15 @@ int t4_complete_step(T4Runtime *rt, const T4StepPlan *plan, const uint32_t *head
 
         uint32_t tau = 0;
         if (pending > 1u && head_argmax) {
-            while (tau < pending - 1u && head_argmax[hoff + tau] == seq->draft_toks[tau])
-                tau++;
+            if (rt->synth_enabled) {
+                uint64_t req_seed = rt->synth_seed ^ (seq->synth_req_idx << 32);
+                float u = t4_philox_rand32(req_seed, base_pos);
+                while (tau < pending - 1u && u < rt->synth_rates[tau])
+                    tau++;
+            } else {
+                while (tau < pending - 1u && head_argmax[hoff + tau] == seq->draft_toks[tau])
+                    tau++;
+            }
         }
 
         /* Candidate emitted tokens: draft[0..tau-1] + target_argmax[tau] (tau + 1 tokens) */
@@ -794,6 +890,11 @@ int t4_complete_step(T4Runtime *rt, const T4StepPlan *plan, const uint32_t *head
                 seq->tok_buf[base_pos + k] = seq->draft_toks[k - 1];
         }
         seq->gen_toks += emit_cnt;
+        if (pending > 1u) {
+            seq->draft_rounds++;
+            seq->draft_accepted += tau;
+            seq->draft_emitted += emit_cnt;
+        }
         if (!finished && emit_cnt > 0)
             seq->pending_anchor = cand[emit_cnt - 1u];
 
