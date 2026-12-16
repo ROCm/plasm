@@ -5,6 +5,7 @@
  * verification, and Mirage ROCjitsu simulator parity testing.
  */
 #include "t4_engine.h"
+#include "rope.h"
 
 #define T4_KFD_VRAM_PUBLIC 0xB0000001u
 #define T4_RMS_EPS_U32     0x358637BDu /* 1e-6f */
@@ -308,47 +309,6 @@ static void eng_sfence(void) {
     __asm__ volatile("sfence" ::: "memory");
 }
 
-/* Freestanding Cody-Waite double-precision sin/cos for RoPE table init (no libm). */
-static void eng_sincos_f32(double x, float *out_sin, float *out_cos) {
-    const double inv_pi2 = 0.63661977236758134308;     /* 2 / pi */
-    const double pi2_hi  = 1.57079632673412561417;     /* pi/2 hi */
-    const double pi2_lo  = 6.07710050650619224932e-11; /* pi/2 lo */
-    double kd = x * inv_pi2;
-    int64_t k = (kd >= 0.0) ? (int64_t)(kd + 0.5) : (int64_t)(kd - 0.5);
-    double r = (x - (double)k * pi2_hi) - (double)k * pi2_lo;
-    double r2 = r * r;
-    double s = r * (1.0 + r2 * (-1.66666666666666324348e-1
-                  + r2 * ( 8.33333333332248946124e-3
-                  + r2 * (-1.98412698298579493134e-4
-                  + r2 * ( 2.75573137070700676789e-6
-                  + r2 * (-2.50507602534068634195e-8))))));
-    double c = 1.0 + r2 * (-0.5
-                  + r2 * ( 4.16666666666666019037e-2
-                  + r2 * (-1.38888888888741095749e-3
-                  + r2 * ( 2.48015872894767294178e-5
-                  + r2 * (-2.75573143513906633035e-7
-                  + r2 * ( 2.08757232129817482790e-9))))));
-    switch ((uint32_t)k & 3u) {
-        case 0u: *out_sin = (float)s;  *out_cos = (float)c;  break;
-        case 1u: *out_sin = (float)c;  *out_cos = (float)-s; break;
-        case 2u: *out_sin = (float)-s; *out_cos = (float)-c; break;
-        default: *out_sin = (float)-c; *out_cos = (float)s;  break;
-    }
-}
-
-/* Exact IEEE-754 FP32 inverse frequencies for rotary_dim=64, rope_theta=10,000,000:
- * inv_freq[i] = 10000000^(-2*i/64), bit-identical to minimax_main.asm and dspark_draft.c. */
-static const uint32_t k_rope_inv_freq_bits[32] = {
-    0x3f800000u, 0x3f1ab32bu, 0x3ebaf81au, 0x3e61f836u,
-    0x3e088d77u, 0x3da50957u, 0x3d47763fu, 0x3cf11176u,
-    0x3c91ad39u, 0x3c301052u, 0x3bd4ca14u, 0x3b80967du,
-    0x3b1b690du, 0x3abbd3ecu, 0x3a6301e2u, 0x3a092e02u,
-    0x39a5cb5fu, 0x394860c1u, 0x38f22ce3u, 0x3892587fu,
-    0x3830df51u, 0x37d5c442u, 0x37812dacu, 0x371c1fc4u,
-    0x36bcb0c1u, 0x36640cc6u, 0x3609cf4bu, 0x35a68e4cu,
-    0x35494c56u, 0x34f3499cu, 0x3493048eu, 0x3431af44u,
-};
-
 static void eng_ensure_ds_rope_pos(T4Engine *eng, uint32_t target_end) {
     if (target_end > eng->ds_cos_cap)
         target_end = eng->ds_cos_cap;
@@ -359,7 +319,7 @@ static void eng_ensure_ds_rope_pos(T4Engine *eng, uint32_t target_end) {
     for (uint32_t p = eng->ds_cos_filled; p < target_end; p++) {
         for (uint32_t j = 0; j < 32u; j++) {
             double ang = (double)p * (double)eng->inv_freq[j];
-            eng_sincos_f32(ang, &s_row[j], &c_row[j]);
+            mm_rope_sincos(ang, &s_row[j], &c_row[j]);
         }
         uint64_t off = (uint64_t)p * 32u * 4u;
         for (uint32_t g = 0; g < ng; g++) {
@@ -369,7 +329,6 @@ static void eng_ensure_ds_rope_pos(T4Engine *eng, uint32_t target_end) {
     }
     eng->ds_cos_filled = target_end;
 }
-
 static void *karg_alloc(T4Engine *eng, uint32_t g, uint32_t bytes) {
     uint64_t align_b = (bytes + 63u) & ~63ull;
     if (eng->karg_cur[g] + align_b > eng->karg_limit[g])
@@ -493,11 +452,8 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         eng->cfg.fused_ar_min_rows = 32u;
     eng->ops = *ops;
 
-    for (int i = 0; i < 32; i++) {
-        union { uint32_t u; float f; } cvt;
-        cvt.u = k_rope_inv_freq_bits[i];
-        eng->inv_freq[i] = cvt.f;
-    }
+    for (unsigned i = 0; i < 32; ++i)
+        eng->inv_freq[i] = mm_rope_frequency(i);
 
     uint32_t M = cfg->max_rows;
     uint32_t H = cfg->hidden;

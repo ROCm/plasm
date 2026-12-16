@@ -304,6 +304,8 @@ int main(void) {
     };
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
+    for (unsigned i = 0; i < 32; ++i)
+        CHECK(eng.inv_freq[i] == (float)pow(10000000.0, -(double)i / 32.0));
     mock.eng_ptr = &eng;
 
     /* Verify RoPE inv_freq[0..31] matches exact IEEE-754 10000000^(-2*i/64) bit-for-bit */
