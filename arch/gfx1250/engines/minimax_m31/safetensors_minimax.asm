@@ -66,6 +66,19 @@ extern kfd_mgpu_alloc_vram
 %define TK_IQ_NORM                 64
 %define TK_IK_NORM                 65
 %endif
+%ifdef MM_DSPARK
+%define MM_DSPARK_N_LAYER          5
+%define MM_N_TOTAL_LAYERS          (MM_N_LAYER + MM_DSPARK_N_LAYER)
+%define TK_DSPARK_FC               70
+%define TK_DSPARK_HIDDEN_NORM      71
+%define TK_DSPARK_FINAL_NORM       72
+%define TK_DSPARK_CONF_W           73
+%define TK_DSPARK_CONF_B           74
+%define TK_DSPARK_MARKOV_W1        75
+%define TK_DSPARK_MARKOV_W2        76
+%else
+%define MM_N_TOTAL_LAYERS          MM_N_LAYER
+%endif
 struc StShard
     .base:          resq 1      ; +0x00
     .file_size:     resq 1      ; +0x08
@@ -150,6 +163,26 @@ s_w2_s:             db '.w2.weight_scale',0
 s_shard_pre:        db '/model-',0
 s_shard_mid:        db '-of-',0
 s_shard_suf:        db '.safetensors',0
+%ifdef MM_DSPARK
+s_dspark_shard:     db '/dspark/model-dspark-00001.safetensors',0
+p_dspark:           db 'language_model.model.dspark.',0
+p_dspark_layers:    db 'layers.',0
+p_dspark_dec:       db '.decoder_layer',0
+s_ds_fc:            db 'fc.weight',0
+s_ds_hnorm:         db 'hidden_norm.weight',0
+s_ds_fnorm:         db 'final_norm.weight',0
+s_ds_cw:            db 'confidence_head.proj.weight',0
+s_ds_cb:            db 'confidence_head.proj.bias',0
+s_ds_mw1:           db 'markov_head.markov_w1.weight',0
+s_ds_mw2:           db 'markov_head.markov_w2.weight',0
+s_q_si:             db '.self_attn.q_proj.weight_scale_inv',0
+s_k_si:             db '.self_attn.k_proj.weight_scale_inv',0
+s_v_si:             db '.self_attn.v_proj.weight_scale_inv',0
+s_o_si:             db '.self_attn.o_proj.weight_scale_inv',0
+s_mlp_gsi:          db '.mlp.gate_proj.weight_scale_inv',0
+s_mlp_usi:          db '.mlp.up_proj.weight_scale_inv',0
+s_mlp_dsi:          db '.mlp.down_proj.weight_scale_inv',0
+%endif
 
 s_stat_hdr:         db '[minimax-st] Loaded tensors=',0
 s_stat_skip:        db ' skipped=',0
@@ -159,7 +192,7 @@ s_nl:               db 10,0
 section .bss
 alignb 64
 global g_layers
-g_layers:           resb (ST_MAX_GPUS * MM_N_LAYER * MiniMaxLayer_size)
+g_layers:           resb (ST_MAX_GPUS * MM_N_TOTAL_LAYERS * MiniMaxLayer_size)
 alignb 8
 global g_embed_tokens_vram
 g_embed_tokens_vram: resq ST_MAX_GPUS
@@ -167,6 +200,17 @@ global g_final_norm
 g_final_norm:       resq ST_MAX_GPUS
 global g_lm_head
 g_lm_head:          resq ST_MAX_GPUS
+%ifdef MM_DSPARK
+global g_dspark_fc, g_dspark_hidden_norm, g_dspark_final_norm
+global g_dspark_conf_w, g_dspark_conf_b, g_dspark_markov_w1, g_dspark_markov_w2
+g_dspark_fc:          resq ST_MAX_GPUS
+g_dspark_hidden_norm: resq ST_MAX_GPUS
+g_dspark_final_norm:  resq ST_MAX_GPUS
+g_dspark_conf_w:      resq ST_MAX_GPUS
+g_dspark_conf_b:      resq ST_MAX_GPUS
+g_dspark_markov_w1:   resq ST_MAX_GPUS
+g_dspark_markov_w2:   resq ST_MAX_GPUS
+%endif
 global g_st_dry_run
 g_st_dry_run:       resd 1
 alignb 8
@@ -190,6 +234,9 @@ global st_open_shard
 global st_close_shard
 global st_parse_and_load_shard
 global st_load_model_dir
+%ifdef MM_DSPARK
+global st_load_dspark_shard
+%endif
 global st_get_layer
 global st_print_stats
 
@@ -282,7 +329,7 @@ st_write_u64:
 ; st_get_layer(edi=gpu, esi=layer_idx) -> rax = &g_layers[gpu][layer_idx]
 st_get_layer:
     mov eax,edi
-    imul eax,eax,MM_N_LAYER
+    imul eax,eax,MM_N_TOTAL_LAYERS
     add eax,esi
     imul rax,rax,MiniMaxLayer_size
     lea rcx,[g_layers]
@@ -570,7 +617,7 @@ st_classify_name:
     lea rsi,[p_layers]
     call st_starts_with
     test rax,rax
-    jz .done
+    jz .chk_dspark
     mov rdi,rax
     call st_parse_uint
     cmp rdx,rdi
@@ -649,6 +696,61 @@ st_classify_name:
     CHK_SFX s_sh_ds,    TK_MLP_DOWN_S
     CHK_SFX s_router_w, TK_ROUTER_W
     CHK_SFX s_router_b, TK_ROUTER_BIAS
+    jmp .done
+
+.chk_dspark:
+%ifdef MM_DSPARK
+    lea rdi,[g_cur_name]
+    lea rsi,[p_dspark]
+    call st_starts_with
+    test rax,rax
+    jz .done
+    mov r12,rax
+    CHK_SFX s_ds_fc,    TK_DSPARK_FC
+    CHK_SFX s_ds_hnorm, TK_DSPARK_HIDDEN_NORM
+    CHK_SFX s_ds_fnorm, TK_DSPARK_FINAL_NORM
+    CHK_SFX s_ds_cw,    TK_DSPARK_CONF_W
+    CHK_SFX s_ds_cb,    TK_DSPARK_CONF_B
+    CHK_SFX s_ds_mw1,   TK_DSPARK_MARKOV_W1
+    CHK_SFX s_ds_mw2,   TK_DSPARK_MARKOV_W2
+    mov rdi,r12
+    lea rsi,[p_dspark_layers]
+    call st_starts_with
+    test rax,rax
+    jz .done
+    mov rdi,rax
+    call st_parse_uint
+    cmp rdx,rdi
+    je .done
+    cmp rax,MM_DSPARK_N_LAYER
+    jae .done
+    add eax,MM_N_LAYER
+    mov [rbx + StEntry.layer_idx],eax
+    mov rdi,rdx
+    lea rsi,[p_dspark_dec]
+    call st_starts_with
+    test rax,rax
+    jz .done
+    mov r12,rax
+    CHK_SFX s_in_ln,    TK_INPUT_NORM
+    CHK_SFX s_pa_ln,    TK_POST_ATTN_NORM
+    CHK_SFX s_q_norm,   TK_Q_NORM
+    CHK_SFX s_k_norm,   TK_K_NORM
+    CHK_SFX s_q_w,      TK_Q_PROJ_W
+    CHK_SFX s_q_si,     TK_Q_PROJ_S
+    CHK_SFX s_k_w,      TK_K_PROJ_W
+    CHK_SFX s_k_si,     TK_K_PROJ_S
+    CHK_SFX s_v_w,      TK_V_PROJ_W
+    CHK_SFX s_v_si,     TK_V_PROJ_S
+    CHK_SFX s_o_w,      TK_O_PROJ_W
+    CHK_SFX s_o_si,     TK_O_PROJ_S
+    CHK_SFX s_mlp_gw,   TK_MLP_GATE_W
+    CHK_SFX s_mlp_gsi,  TK_MLP_GATE_S
+    CHK_SFX s_mlp_uw,   TK_MLP_UP_W
+    CHK_SFX s_mlp_usi,  TK_MLP_UP_S
+    CHK_SFX s_mlp_dw,   TK_MLP_DOWN_W
+    CHK_SFX s_mlp_dsi,  TK_MLP_DOWN_S
+%endif
 .done:
     pop r12
     pop rbx
@@ -1208,9 +1310,11 @@ st_parse_and_load_shard:
     mov r8d,[g_cur_entry + StEntry.layer_idx]
     mov eax,[g_cur_entry + StEntry.kind]
 
-    ; Mark is_moe for layers >= 3
+    ; Mark is_moe for base model layers 3..59 (never for DSpark draft layers >= 60)
     cmp r8d,MM_N_DENSE_LAYERS
     jl .dispatch_kind
+    cmp r8d,MM_N_LAYER
+    jge .dispatch_kind
     push rax
     push rdi
     push rsi
@@ -1312,6 +1416,22 @@ st_parse_and_load_shard:
     je .do_e2w
     cmp eax,TK_EXP_W2_S
     je .do_e2s
+%ifdef MM_DSPARK
+    cmp eax,TK_DSPARK_FC
+    je .do_ds_fc
+    cmp eax,TK_DSPARK_HIDDEN_NORM
+    je .do_ds_hnorm
+    cmp eax,TK_DSPARK_FINAL_NORM
+    je .do_ds_fnorm
+    cmp eax,TK_DSPARK_CONF_W
+    je .do_ds_cw
+    cmp eax,TK_DSPARK_CONF_B
+    je .do_ds_cb
+    cmp eax,TK_DSPARK_MARKOV_W1
+    je .do_ds_mw1
+    cmp eax,TK_DSPARK_MARKOV_W2
+    je .do_ds_mw2
+%endif
     jmp .entry_lp
 
 .do_embed:
@@ -1405,6 +1525,31 @@ UP_EXP .do_e3w,    exp_w3_w
 UP_EXP .do_e3s,    exp_w3_s
 UP_EXP .do_e2w,    exp_w2_w
 UP_EXP .do_e2s,    exp_w2_s
+%ifdef MM_DSPARK
+%macro UP_DS_REP 2
+%1:
+    lea rcx,[%2]
+    mov r8d,-1
+    xor r9d,r9d
+    call st_upload_replicated
+    jmp .after_up
+%endmacro
+%macro UP_DS_ROW 2
+%1:
+    lea rcx,[%2]
+    mov r8d,-1
+    xor r9d,r9d
+    call st_upload_tp_row_split
+    jmp .after_up
+%endmacro
+UP_DS_REP .do_ds_fc,    g_dspark_fc
+UP_DS_REP .do_ds_hnorm, g_dspark_hidden_norm
+UP_DS_REP .do_ds_fnorm, g_dspark_final_norm
+UP_DS_REP .do_ds_cw,    g_dspark_conf_w
+UP_DS_REP .do_ds_cb,    g_dspark_conf_b
+UP_DS_ROW .do_ds_mw1,   g_dspark_markov_w1
+UP_DS_ROW .do_ds_mw2,   g_dspark_markov_w2
+%endif
 
 .after_up:
     test rax,rax
@@ -1535,3 +1680,40 @@ st_load_model_dir:
     pop rbp
     pop rbx
     ret
+
+%ifdef MM_DSPARK
+; st_load_dspark_shard(rdi=model_dir, esi=n_gpus) -> rax (loaded tensors or <0)
+st_load_dspark_shard:
+    push rbx
+    push r12
+    push r13
+    cmp esi,MM_TP_SIZE
+    jne .err
+    mov r12,rdi
+    mov r13d,esi
+    lea rdi,[g_shard_path]
+    mov rsi,r12
+    call st_append_cstr
+    lea rsi,[s_dspark_shard]
+    call st_append_cstr
+    lea rdi,[g_shard_path]
+    lea rsi,[g_shard_obj]
+    call st_open_shard
+    test rax,rax
+    js .err
+    lea rdi,[g_shard_obj]
+    mov esi,r13d
+    call st_parse_and_load_shard
+    mov rbx,rax
+    lea rdi,[g_shard_obj]
+    call st_close_shard
+    mov rax,rbx
+    jmp .ret
+.err:
+    mov rax,-1
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+%endif

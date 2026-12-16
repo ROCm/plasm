@@ -15,14 +15,25 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
-%include "kernels/activation.inc"
+%include "kernels/prefill.inc"
 
+%ifdef MM_PREFILL
+GFX1250_KERNEL_DESC 256, 32, 0, 56, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 32, 0, 24, 0, 0x80
+%endif
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row m
+    MM_ROW_ID
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K
     R4_S_WAIT_KMCNT      0
+%ifdef MM_PREFILL
+    MM_ADVANCE MM_ROW_BYTES, 8
+    R4_S_LSHL_B32        48, 10, R_IMM(2)           ; M * 4 bytes/row
+    R4_S_MUL_I32         48, 3, 48
+    R4_S_ADD_CO_U32      4, 4, 48
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+%endif
 
     R4_S_CMP_LT_U32      2, 10
     R4_S_CBRANCH_SCC1    .row_ok

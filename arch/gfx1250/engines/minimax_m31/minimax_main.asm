@@ -36,6 +36,10 @@ extern kfd_mgpu_fini
 
 extern serve_c1
 global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
+%ifdef MM_DSPARK
+global forward_verify_8, forward_dspark_draft_7, rollback_kv_cache, g_dspark_aux
+extern st_load_dspark_shard
+%endif
 extern st_load_model_dir
 extern st_get_layer
 extern st_print_stats
@@ -63,9 +67,19 @@ extern check_attention
 %ifdef MM_GROUPED_MOE
 %define KID_GROUP               19
 %define KID_FOLD                20
+%ifdef MM_DSPARK
+%define KID_AUX_CAPTURE         21
+%define N_KERNELS               22
+%else
 %define N_KERNELS               21
+%endif
+%else
+%ifdef MM_DSPARK
+%define KID_AUX_CAPTURE         19
+%define N_KERNELS               20
 %else
 %define N_KERNELS               19
+%endif
 %endif
 %else
 %define N_KERNELS               17
@@ -162,10 +176,16 @@ prefill_code:
     PREFILL_BIN KID_EMBED,           "k_embed_bf16_prefill.bin"
     PREFILL_BIN KID_RMSNORM,         "k_rmsnorm_gemma_prefill.bin"
     PREFILL_BIN KID_GEMV_MXFP8,      "k_gemv_mxfp8_prefill.bin"
+%ifdef MM_DSPARK
+    PREFILL_BIN KID_GEMV_BF16,       "k_gemv_bf16_prefill.bin"
+%endif
     PREFILL_BIN KID_GEMV_F32,        "k_gemv_f32_prefill.bin"
     PREFILL_BIN KID_QK_ROPE_KV,      "k_qk_norm_rope_kv_prefill.bin"
     PREFILL_BIN KID_GQA_DECODE,      GQA_PREFILL_BIN
     PREFILL_BIN KID_ROUTER_TOPK4,    "k_router_topk4_prefill.bin"
+%ifdef MM_DSPARK
+    PREFILL_BIN KID_ARGMAX,          "k_argmax_f32_prefill.bin"
+%endif
     PREFILL_BIN KID_MLP_GU_MXFP8,    "k_mlp_gu_swigluoai_mxfp8_prefill.bin"
 %ifdef MM_GROUPED_MOE
     PREFILL_BIN KID_MOE_GU_MXFP4,    "k_moe_w4a16.bin"
@@ -181,6 +201,9 @@ prefill_code:
 %ifdef MM_GROUPED_MOE
     PREFILL_BIN KID_GROUP,           "k_moe_group8.bin"
     PREFILL_BIN KID_FOLD,            "k_moe_fold.bin"
+%endif
+%ifdef MM_DSPARK
+    PREFILL_BIN KID_AUX_CAPTURE,     "k_aux_capture_bf16_prefill.bin"
 %endif
     times (KCODE_TOTAL - ($-prefill_code)) db 0
 %endif
@@ -258,6 +281,11 @@ align 64
 %endif
 kbin_merge:         incbin MERGE_BIN
 kbin_merge_end:
+%ifdef MM_DSPARK
+align 64
+kbin_aux_cap:       incbin "k_aux_capture_bf16.bin"
+kbin_aux_cap_end:
+%endif
 
 align 8
 kbin_ptrs:
@@ -270,6 +298,9 @@ kbin_ptrs:
     dq kbin_score, kbin_topk
 %ifdef MM_GROUPED_MOE
     dq kbin_group, kbin_fold
+%endif
+%ifdef MM_DSPARK
+    dq kbin_aux_cap
 %endif
 %endif
 kbin_lens:
@@ -294,6 +325,9 @@ kbin_lens:
     dq kbin_score_end - kbin_score, kbin_topk_end - kbin_topk
 %ifdef MM_GROUPED_MOE
     dq kbin_group_end - kbin_group, kbin_fold_end - kbin_fold
+%endif
+%ifdef MM_DSPARK
+    dq kbin_aux_cap_end - kbin_aux_cap
 %endif
 %endif
 
@@ -388,6 +422,11 @@ g_partials:         resq N_GPUS
 g_patch_grid:       resq N_POS_PATCHES
 g_patch_score:      resq N_POS_PATCHES
 g_prefill:          resq 1
+%ifdef MM_DSPARK
+g_verify_head:      resq 1
+g_dspark_aux:       resq N_GPUS
+g_dspark_aux_save:  resb (N_GPUS * 5 * MM_HIDDEN * 2)
+%endif
 g_dump_rows:        resb MM_ROWS * MM_N_LAYER * SZ_HIDDEN
 %endif
 g_ib_va:            resq N_GPUS
@@ -1326,6 +1365,60 @@ record_step_ib:
     call emit_lamport_ar_safe
     inc r15d
 
+%ifdef MM_DSPARK
+    ; Capture post-layer residual hidden state at DSpark tap layers [3,17,31,45,59]
+    ; into g_dspark_aux[rank][row, tap_idx, :] (BF16 [MM_ROWS, 5, 6144]).
+    mov eax,-1
+    cmp r12d,3
+    jne .tap_chk1
+    xor eax,eax
+    jmp .tap_emit
+.tap_chk1:
+    cmp r12d,17
+    jne .tap_chk2
+    mov eax,1
+    jmp .tap_emit
+.tap_chk2:
+    cmp r12d,31
+    jne .tap_chk3
+    mov eax,2
+    jmp .tap_emit
+.tap_chk3:
+    cmp r12d,45
+    jne .tap_chk4
+    mov eax,3
+    jmp .tap_emit
+.tap_chk4:
+    cmp r12d,59
+    jne .tap_done
+    mov eax,4
+.tap_emit:
+    push rax
+    mov edi,ebx
+    mov esi,64
+    call karg_alloc
+    mov rdx,rax
+    pop rax
+    imul rax,rax,(MM_HIDDEN * 2)
+    lea rcx,[g_dspark_aux]
+    add rax,[rcx + rbx*8]
+    mov [rdx + 0x00],rax
+    lea rcx,[g_hidden]
+    mov r8,[rcx + rbx*8]
+    mov [rdx + 0x08],r8
+    mov dword [rdx + 0x10],MM_HIDDEN
+    mov dword [rdx + 0x14],(5 * MM_HIDDEN * 2)
+    mov edi,KID_AUX_CAPTURE
+    call kdesc_va
+    mov rsi,rax
+    mov edi,ebx
+    mov ecx,(MM_HIDDEN / 4)
+    mov r8d,64
+    xor r9d,r9d
+    call kfd_mgpu_enqueue_norel
+.tap_done:
+%endif
+
     inc r12d
     jmp .layer_lp
 
@@ -1423,20 +1516,26 @@ record_step_ib:
 .size_ok:
     mov [g_ib_dw],eax
 %ifdef MM_SPX_TP4
-    ; Copy the transformer body once. Only the grid and kernel object
-    ; differ between the two streams. Each uses one collective per residual.
+    ; Copy the transformer body (and batched head packets when MM_DSPARK is set)
+    ; once. Only the grid and kernel object differ between the two streams.
     lea rcx,[g_ib_va]
     mov rsi,[rcx + rbx*8]
     lea rdi,[rsi + SZ_IB_BUF]
     mov ecx,eax
+%ifndef MM_DSPARK
     sub ecx,HEAD_DWORDS
+%endif
     shr ecx,1
     rep movsq
     ; Save grid_size_x addresses in the same rank/layer order as g_patch_gqa.
     ; AQL packets are 64 bytes with kernel_object at +32 and grid_size_x at +12.
     lea rcx,[g_ib_va]
     mov rsi,[rcx + rbx*8]
+%ifdef MM_DSPARK
+    lea rdi,[rsi + rax*4]
+%else
     lea rdi,[rsi + rax*4 - HEAD_DWORDS*4]
+%endif
     imul eax,ebx,MM_N_LAYER
     lea rcx,[g_patch_grid]
     lea rcx,[rcx + rax*8]
@@ -1687,6 +1786,10 @@ forward_one_token:
     ; argmax for intermediate prompt rows. Each AQL packet is 16 dwords.
     xor r12d,r12d
     mov r14d,[g_ib_dw]
+%ifdef MM_DSPARK
+    cmp byte [g_verify_head],0
+    jne .select
+%endif
     inc esi
     cmp esi,[g_n_prompt]
     jae .select
@@ -1737,6 +1840,142 @@ forward_one_token:
     pop r15
     pop rbx
     ret
+
+%ifdef MM_DSPARK
+; ============================================================================
+; forward_verify_8(rdi=verify_tokens[8], esi=start_pos, rdx=out_argmax[8]) -> eax=0
+; Reuses the existing 8-row prefill IB with aux capture + 8-row head/argmax
+; when all 8 rows lie in one 32-token split; falls back to 8 scalar steps
+; across 32-token split boundaries while assembling g_dspark_aux[0..7].
+; ============================================================================
+forward_verify_8:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi                 ; verify_tokens[8]
+    mov r13d,esi                ; start_pos
+    mov r14,rdx                 ; out_argmax[8]
+
+    mov eax,r13d
+    and eax,31
+    cmp eax,32 - MM_ROWS
+    ja .split_cross
+
+    ; Fast path: single 8-row IB replay (body + aux capture + 8-row head + argmax).
+    mov byte [g_prefill],1
+    mov byte [g_verify_head],1
+    mov rdi,r12
+    mov esi,r13d
+    call forward_one_token
+    mov byte [g_verify_head],0
+    mov byte [g_prefill],0
+
+    ; Host-side global TP4 argmax for each row r = 0..7 -> out_argmax[r]
+    xor r15d,r15d
+.vrow_lp:
+    cmp r15d,MM_ROWS
+    jge .ok
+    lea rcx,[g_argmax_val]
+    lea rdx,[g_argmax_idx]
+    mov rax,[rcx]
+    movss xmm0,[rax + r15*4]
+    mov rax,[rdx]
+    mov ebp,[rax + r15*4]
+    mov ebx,1
+.vgpu_lp:
+    cmp ebx,N_GPUS
+    jge .vrow_store
+    mov rax,[rcx + rbx*8]
+    movss xmm1,[rax + r15*4]
+    ucomiss xmm1,xmm0
+    jbe .vgpu_nxt
+    movaps xmm0,xmm1
+    mov rax,[rdx + rbx*8]
+    mov ebp,[rax + r15*4]
+.vgpu_nxt:
+    inc ebx
+    jmp .vgpu_lp
+.vrow_store:
+    mov [r14 + r15*4],ebp
+    inc r15d
+    jmp .vrow_lp
+
+.split_cross:
+    ; Boundary path: 8 scalar forward_one_token steps; collect each row's aux tap.
+    xor r15d,r15d
+.sc_lp:
+    cmp r15d,MM_ROWS
+    jge .sc_restore0
+    mov edi,[r12 + r15*4]
+    lea esi,[r13d + r15d]
+    call forward_one_token
+    mov [r14 + r15*4],eax
+    ; Copy row 0 aux (61440 B) into row r15 (or save row 0 in host buffer first).
+    xor ebx,ebx
+.sc_gpu:
+    cmp ebx,N_GPUS
+    jge .sc_nxt
+    lea rcx,[g_dspark_aux]
+    mov rsi,[rcx + rbx*8]
+    test r15d,r15d
+    jnz .sc_to_row
+    imul rax,rbx,(5 * MM_HIDDEN * 2)
+    lea rdi,[g_dspark_aux_save]
+    add rdi,rax
+    jmp .sc_cp
+.sc_to_row:
+    imul rax,r15,(5 * MM_HIDDEN * 2)
+    lea rdi,[rsi + rax]
+.sc_cp:
+    mov ecx,(5 * MM_HIDDEN * 2) / 8
+    rep movsq
+    inc ebx
+    jmp .sc_gpu
+.sc_nxt:
+    inc r15d
+    jmp .sc_lp
+.sc_restore0:
+    xor ebx,ebx
+.sc_r0:
+    cmp ebx,N_GPUS
+    jge .ok
+    lea rcx,[g_dspark_aux]
+    mov rdi,[rcx + rbx*8]
+    imul rax,rbx,(5 * MM_HIDDEN * 2)
+    lea rsi,[g_dspark_aux_save]
+    add rsi,rax
+    mov ecx,(5 * MM_HIDDEN * 2) / 8
+    rep movsq
+    inc ebx
+    jmp .sc_r0
+
+.ok:
+    sfence
+    xor eax,eax
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; rollback_kv_cache(edi=new_valid, esi=old_end, edx=rolled_back_block, ecx=block_id)
+; KV and index entries are overwritten by position on subsequent steps.
+; Invalidate cached split/block counts so the next step repatches grid_size_x.
+rollback_kv_cache:
+    mov dword [g_last_block],-1
+    mov dword [g_last_splits],-1
+    ret
+
+; Placeholder until draft IB dispatch is wired; dspark_host.c falls back cleanly.
+forward_dspark_draft_7:
+    mov eax,-1
+    ret
+%endif
 
 ; Replay [r12d, r13d) in dwords on all ranks. sync_all appends a system
 ; barrier and kicks the queues. The normal path calls this once per token.
@@ -2194,7 +2433,12 @@ _start:
     ALLOC_ACT g_act_buf,       SZ_INTER, MM_ROW_BYTES
     ALLOC_ACT g_moe_act,       SZ_MOE_ACT, MM_MOE_BYTES
     ALLOC_ACT g_router_logits, SZ_ROUTER_LOGITS, MM_LOGIT_BYTES
+%ifdef MM_DSPARK
+    ALLOC_VRAM g_lm_logits,    (MM_ROWS * SZ_LM_LOGITS)
+    ALLOC_VRAM g_dspark_aux,   (MM_ROWS * 5 * MM_HIDDEN * 2)
+%else
     ALLOC_VRAM g_lm_logits,    SZ_LM_LOGITS
+%endif
     ALLOC_ACT g_p_attn,        MM_ROW_BYTES, MM_ROW_BYTES
     ALLOC_ACT g_p_ffn,         MM_ROW_BYTES, MM_ROW_BYTES
     ALLOC_ACT g_local_ids,     64, MM_ROUTE_BYTES
@@ -2281,6 +2525,18 @@ _start:
     mov edi,1
     jmp .exit_fini
 .st_ok:
+%ifdef MM_DSPARK
+    mov rdi,[g_model_dir]
+    mov esi,N_GPUS
+    call st_load_dspark_shard
+    test rax,rax
+    jns .st_ds_ok
+    lea rdi,[s_err_st]
+    call write_cstr
+    mov edi,1
+    jmp .exit_fini
+.st_ds_ok:
+%endif
     call st_print_stats
     cmp dword [g_st_dry_run],0
     je .prep_decode

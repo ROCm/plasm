@@ -77,8 +77,15 @@ KERNELS := \
 ifeq ($(SPX_TP4),1)
 KERNELS += k_index_score k_index_topk
 endif
+ifeq ($(DSPARK),1)
+KERNELS += k_aux_capture_bf16
+endif
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
+ifeq ($(DSPARK),1)
+PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_swigluoai k_allreduce_8gpu_res,$(KERNELS))
+else
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce_8gpu_res k_argmax_f32,$(KERNELS))
+endif
 PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
 ifeq ($(SPX_TP4),1)
 KERNEL_BINS += $(PREFILL_BINS)
@@ -114,7 +121,7 @@ $(KERNEL_BINS) $(CHECK_BINS): $(BUILD)/.strict_isa
 $(BUILD)/.strict_isa: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(ARCH)" ]; then echo "$(ARCH)" > $@; fi
 
-$(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act minimax_parallel.inc
+$(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.dspark minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 
 .PHONY: FORCE

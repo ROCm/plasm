@@ -524,3 +524,69 @@ def test_c_host_drives_b20_kernels_and_rollback_in_rocjitsu(dspark_lib):
             sb = p // 128
             if sb > 0:
                 assert np.array_equal(ssc[p, :sb], rsc[p, :sb])
+
+
+def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
+    """Verify 8-row aux tap capture, batched BF16 lm_head, and batched argmax on ROCjitsu."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_VERIFY8_BUILD", str(HERE / "build")))
+    req = [build_dir / f for f in ("k_aux_capture_bf16_prefill.bin", "k_gemv_bf16_prefill.bin", "k_argmax_f32_prefill.bin")]
+    if not all(p.exists() for p in req):
+        pytest.skip("Missing compiled 8-row verify binaries (build with SPX_TP4=1 DSPARK=1)")
+
+    rng = np.random.default_rng(20261217)
+    rows = 8
+    H = 6144
+    M_vocab = 64
+    K_head = 256  # k_gemv_bf16 main loop uses 256-K chunks
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_aux = kfd.load_kernel(build_dir / "k_aux_capture_bf16_prefill.bin")
+        k_head = kfd.load_kernel(build_dir / "k_gemv_bf16_prefill.bin")
+        k_arg = kfd.load_kernel(build_dir / "k_argmax_f32_prefill.bin")
+
+        # 1. 5-tap aux capture: F32 [8, 6144] -> BF16 [8, 5, 6144] (row stride 61440 B)
+        b_aux = kfd.alloc(rows * 5 * H * 2)
+        b_hid = kfd.alloc(rows * H * 4)
+        ref_aux = np.zeros((rows, 5, H), dtype=np.uint16)
+        for tap in range(5):
+            hid = rng.standard_normal((rows, H)).astype(np.float32) * 2.0
+            b_hid.write_array(hid)
+            ref_aux[:, tap, :] = _f32_to_bf16(hid)
+            ka = struct.pack("<QQII", b_aux.va + tap * H * 2, b_hid.va, H, 5 * H * 2)
+            kfd.dispatch(k_aux, ka, grid_x=(H // 4) * rows, block_x=64, lds_bytes=0)
+        got_aux = b_aux.read_array(np.uint16, rows * 5 * H).reshape(rows, 5, H)
+        assert np.array_equal(got_aux, ref_aux), "8-row aux BF16 RNE mismatch!"
+
+        # 2. 8-row BF16 lm_head + 8-row argmax
+        # Note: k_gemv_bf16_prefill advances x by MM_ROW_BYTES = 6144*2 = 12288 B.
+        x_f32 = rng.standard_normal((rows, H)).astype(np.float32) * 0.5
+        x_bf16 = _f32_to_bf16(x_f32)
+        w_f32 = rng.standard_normal((M_vocab, K_head)).astype(np.float32) * 0.5
+        w_bf16 = _f32_to_bf16(w_f32)
+        bx = kfd.alloc(x_bf16.nbytes); bx.write_array(x_bf16)
+        bw = kfd.alloc(w_bf16.nbytes); bw.write_array(w_bf16)
+        blog = kfd.alloc(rows * M_vocab * 4)
+        bval = kfd.alloc(rows * 4)
+        bidx = kfd.alloc(rows * 4)
+
+        ka_head = struct.pack("<QQQII", blog.va, bw.va, bx.va, M_vocab, K_head)
+        kfd.dispatch(k_head, ka_head, grid_x=M_vocab * 32 * rows, block_x=32, lds_bytes=0)
+
+        voff = 50016
+        ka_arg = struct.pack("<QQQII", bval.va, bidx.va, blog.va, M_vocab, voff)
+        kfd.dispatch(k_arg, ka_arg, grid_x=32 * rows, block_x=32, lds_bytes=0)
+
+        got_log = blog.read_array(np.float32, rows * M_vocab).reshape(rows, M_vocab)
+        ref_log = _bf16_to_f32(x_bf16[:, :K_head]) @ _bf16_to_f32(w_bf16).T
+        assert np.max(np.abs(got_log - ref_log)) < 1e-4, "8-row lm_head logits mismatch!"
+
+        got_val = bval.read_array(np.float32, rows)
+        got_idx = bidx.read_array(np.uint32, rows)
+        ref_idx = np.argmax(got_log, axis=1).astype(np.uint32) + voff
+        ref_val = np.max(got_log, axis=1)
+        assert np.array_equal(got_idx, ref_idx), f"8-row argmax idx {got_idx} != {ref_idx}"
+        assert np.array_equal(got_val, ref_val), "8-row argmax val mismatch!"
+

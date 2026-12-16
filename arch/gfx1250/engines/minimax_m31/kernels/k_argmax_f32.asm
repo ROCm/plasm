@@ -14,12 +14,29 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
+%ifdef MM_PREFILL
+GFX1250_KERNEL_DESC 256, 32, 0, 56, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 32, 0, 16, 0, 0x80
+%endif
 times (256 - 64) db 0
 
+    MM_ROW
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_val, s[6:7]=out_idx, s[8:9]=logits, s10=vloc, s11=voff
     R4_S_WAIT_KMCNT      0
+%ifdef MM_PREFILL
+    R4_S_LSHL_B32        48, 3, R_IMM(2)            ; row * 4 bytes
+    R4_S_ADD_CO_U32      4, 4, 48
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 48
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_LSHL_B32        48, 10, R_IMM(2)           ; vloc * 4 bytes/row
+    R4_S_MUL_I32         48, 3, 48
+    R4_S_ADD_CO_U32      8, 8, 48
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+%endif
 
     R4_V_MOV_B32_LIT     2, 0xF149F2CA              ; best_val = -1e30f
     R4_V_MOV_B32_E32     3, R_IMM(0)                ; best_idx = 0
