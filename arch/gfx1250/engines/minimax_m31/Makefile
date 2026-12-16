@@ -331,8 +331,12 @@ $(BUILD)/check_replay.o: check_replay.c c1_cache.h replay_fixture.h chunk_packet
 $(BUILD)/test_c1_cache_cpu: test_c1_cache_cpu.c c1_cache.c dspark_host.c c1_cache.h dspark_host.h | $(BUILD)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -DC1_CACHE_CPU_ONLY -I. -o $@ test_c1_cache_cpu.c c1_cache.c dspark_host.c
 
-check-c1-cache: $(BUILD)/test_c1_cache_cpu
+$(BUILD)/test_c1_prot_none_cpu: test_c1_prot_none_cpu.c c1_cache.c dspark_draft.c dspark_host.c c1_cache.h dspark_host.h chunk_packet.h | $(BUILD)
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_CHUNK_GQA -DMM_CHUNK_PREFILL -DMM_DSPARK -I. -o $@ test_c1_prot_none_cpu.c c1_cache.c dspark_draft.c dspark_host.c
+
+check-c1-cache: $(BUILD)/test_c1_cache_cpu $(BUILD)/test_c1_prot_none_cpu
 	$(BUILD)/test_c1_cache_cpu
+	$(BUILD)/test_c1_prot_none_cpu
 
 $(BUILD)/check_replay: $(CHUNK_HOST) $(BUILD)/c1_cache.o $(DSPARK_OBJS) $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
 	ld -static -nostdlib -z noexecstack -o $@ $^

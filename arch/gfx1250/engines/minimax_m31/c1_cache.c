@@ -292,7 +292,7 @@ int c1_fd_cancelled(int fd) {
 #define C1_N_DRAFT_LAYERS   5u
 #define C1_KSLOT_BYTES      4096u
 #define C1_KFD_VRAM_PUBLIC  0xB0000001u
-#define C1_KFD_VRAM_EXEC    0xCC000001u
+#define C1_KFD_VRAM_EXEC    (C1_KFD_VRAM_PUBLIC | 0x40000000u) /* 0xF0000001: PUBLIC | EXEC */
 #define C1_SLOT_KV_BYTES    (1048576ULL * 256ULL)          /* 256 MiB per layer per slot */
 #define C1_AUX_TAP_STRIDE   (6144ULL * 2ULL)               /* 12288 B per tap */
 #define C1_DS_LAYER_STRIDE  (4096ULL * 256ULL)             /* 1 MiB per draft layer */
