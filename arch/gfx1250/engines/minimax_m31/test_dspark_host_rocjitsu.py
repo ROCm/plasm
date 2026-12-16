@@ -2517,6 +2517,145 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
         assert np.all(ln8 == 0xBEEF), "norm_out written when norm_w == 0"
 
 
+def test_markov_uniform_timeout_and_zero_limit_rocjitsu():
+    """Verify uniform 4-wave timeout exit, poll_limit == 0 zero-spin rejection,
+    exact stage == 2 missing-rank reporting (n_wgs=1, tp_size=4), NaN bounds
+    guard (stage == 4), and exact multi-WG TP4 outputs in k_dspark_markov_conf.
+    """
+    if "librocjitsu" not in os.environ.get("LD_PRELOAD", ""):
+        pytest.skip("Requires the in-process ROCjitsu emulator")
+    build_dir = HERE / "build"
+    mk_bin = build_dir / "k_dspark_markov_conf.bin"
+    if not mk_bin.exists():
+        pytest.skip("Build with DSPARK=1 first")
+
+    rng = np.random.default_rng(2026121603)
+    K = 7
+    V_local = 128
+    tp_size = 4
+    n_wgs = 4
+    H = 256
+    V_total = V_local * tp_size
+    SENT = 0x80000000
+
+    base_logits = rng.standard_normal((K, V_local)).astype(np.float32)
+    markov_w1 = _f32_to_bf16(rng.standard_normal((V_total, 256)).astype(np.float32) * 0.1)
+    markov_w2 = _f32_to_bf16(rng.standard_normal((V_local, 256)).astype(np.float32) * 0.1)
+    head_h = _f32_to_bf16(rng.standard_normal((K, H)).astype(np.float32) * 0.1)
+    conf_w = _f32_to_bf16(rng.standard_normal(H + 256).astype(np.float32) * 0.1)
+    conf_b = np.array([0.25], dtype=np.float32)
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_mk = kfd.load_kernel(mk_bin)
+        b_out_toks = kfd.alloc(64)
+        b_out_conf = kfd.alloc(64)
+        b_logits = kfd.alloc(base_logits.nbytes); b_logits.write_array(base_logits)
+        b_w1 = kfd.alloc(markov_w1.nbytes); b_w1.write_array(markov_w1)
+        b_w2 = kfd.alloc(markov_w2.nbytes); b_w2.write_array(markov_w2)
+        b_hh = kfd.alloc(head_h.nbytes); b_hh.write_array(head_h)
+        b_cw = kfd.alloc(conf_w.nbytes); b_cw.write_array(conf_w)
+        b_cb = kfd.alloc(64); b_cb.write_array(conf_b)
+        b_inboxes = [kfd.alloc(4096) for _ in range(4)]
+        b_wgsync = kfd.alloc(8192)
+        b_to = kfd.alloc(64)
+
+        def _reset(prefill_peers=False, missing_rank=None):
+            b_out_toks.zero()
+            b_out_conf.zero()
+            b_to.zero()
+            b_wgsync.write_array(np.full(8192 // 4, SENT, dtype=np.uint32))
+            for r in range(4):
+                b_inboxes[r].write_array(np.full(4096 // 4, SENT, dtype=np.uint32))
+            if prefill_peers:
+                arr = np.full(4096 // 4, SENT, dtype=np.uint32)
+                for step in range(K):
+                    for r in range(1, tp_size):
+                        if r == missing_rank:
+                            continue
+                        off = (step * tp_size + r) * 4
+                        arr[off + 0] = np.float32(-100.0).view(np.uint32)
+                        arr[off + 1] = np.uint32(r * V_local)
+                        arr[off + 2] = np.uint32(step + 1)
+                        arr[off + 3] = np.uint32(0)
+                b_inboxes[0].write_array(arr)
+
+        def _pack(poll_limit, nw=n_wgs, tp=tp_size):
+            return struct.pack(
+                "<14Q12I",
+                b_out_toks.va, b_out_conf.va, b_logits.va,
+                b_w1.va, b_w2.va, b_hh.va, b_cw.va, b_cb.va,
+                b_inboxes[0].va, b_inboxes[1].va, b_inboxes[2].va, b_inboxes[3].va,
+                b_wgsync.va, b_to.va,
+                K, V_local, 0, H, 13, 0, tp, nw, 0, 2, poll_limit, 0,
+            )
+
+        # 1) Exact stage == 2 missing-rank timeout (n_wgs=1, tp_size=4, rank 3 missing)
+        _reset(prefill_peers=True, missing_rank=3)
+        kfd.dispatch(k_mk, _pack(poll_limit=64, nw=1, tp=4), grid_x=128, block_x=128, lds_bytes=2048)
+        to = tuple(int(x) for x in b_to.read_array(np.uint32, 4))
+        assert to == (1, 0, 0, 2), f"expected exact stage==2, got {to}"
+
+        # 2) poll_limit == 0 immediate timeout without 4B wraparound (exact stage == 2)
+        _reset(prefill_peers=True, missing_rank=3)
+        kfd.dispatch(k_mk, _pack(poll_limit=0, nw=1, tp=4), grid_x=128, block_x=128, lds_bytes=2048)
+        to = tuple(int(x) for x in b_to.read_array(np.uint32, 4))
+        assert to == (1, 0, 0, 2), f"expected zero-limit exact stage==2, got {to}"
+
+        # 3) poll_limit == 0 in multi-WG arrival / broadcast (n_wgs=4, missing WG 3)
+        _reset(prefill_peers=True)
+        kfd.dispatch(k_mk, _pack(poll_limit=0, nw=4, tp=4), grid_x=3 * 128, block_x=128, lds_bytes=2048)
+        to = tuple(int(x) for x in b_to.read_array(np.uint32, 4))
+        assert to[0] == 1 and to[3] in (1, 3), f"expected zero-limit stage 1/3, got {to}"
+
+        # 4) Missing WG 3 with bounded poll_limit=64
+        _reset(prefill_peers=True)
+        kfd.dispatch(k_mk, _pack(poll_limit=64, nw=4, tp=4), grid_x=3 * 128, block_x=128, lds_bytes=2048)
+        to = tuple(int(x) for x in b_to.read_array(np.uint32, 4))
+        assert to[0] == 1 and to[3] in (1, 3), f"expected stage 1/3, got {to}"
+
+        # 5) NaN base_logits bounds guard -> exact stage == 4 (both n_wgs=1 and n_wgs=4)
+        b_logits.write_array(np.full((K, V_local), np.nan, dtype=np.float32))
+        for nw in (1, 4):
+            _reset(prefill_peers=False)
+            arr = np.full(4096 // 4, SENT, dtype=np.uint32)
+            for r in range(1, tp_size):
+                arr[r * 4 + 0] = np.float32(-np.inf).view(np.uint32)
+                arr[r * 4 + 1] = np.uint32(0xFFFFFFFF)
+                arr[r * 4 + 2] = np.uint32(1)
+                arr[r * 4 + 3] = np.uint32(0)
+            b_inboxes[0].write_array(arr)
+            kfd.dispatch(k_mk, _pack(poll_limit=64, nw=nw, tp=4), grid_x=nw * 128, block_x=128, lds_bytes=2048)
+            to = tuple(int(x) for x in b_to.read_array(np.uint32, 4))
+            assert to == (1, 0, 0, 4), f"nw={nw}: expected stage==4 NaN guard, got {to}"
+
+        # 6) Exact multi-WG TP4 normal execution matches CPU reference
+        b_logits.write_array(base_logits)
+        _reset(prefill_peers=True)
+        kfd.dispatch(k_mk, _pack(poll_limit=256, nw=4, tp=4), grid_x=4 * 128, block_x=128, lds_bytes=2048)
+        to = tuple(int(x) for x in b_to.read_array(np.uint32, 4))
+        assert to[0] == 0, f"unexpected timeout: {to}"
+
+        w1_f = _bf16_to_f32(markov_w1)
+        w2_f = _bf16_to_f32(markov_w2)
+        hh_f = _bf16_to_f32(head_h)
+        cw_f = _bf16_to_f32(conf_w)
+        prev = 13
+        ref_toks, ref_conf = [], []
+        for s in range(K):
+            emb = w1_f[prev]
+            scores = base_logits[s] + w2_f @ emb
+            tok = int(np.argmax(scores))
+            ref_toks.append(tok)
+            logit = float(np.dot(hh_f[s], cw_f[:H]) + np.dot(emb, cw_f[H:]) + conf_b[0])
+            ref_conf.append(1.0 / (1.0 + math.exp(-logit)))
+            prev = tok
+        got_toks = b_out_toks.read_array(np.uint32, K)
+        got_conf = b_out_conf.read_array(np.float32, K)
+        assert np.array_equal(got_toks, np.array(ref_toks, dtype=np.uint32))
+        np.testing.assert_allclose(got_conf, np.array(ref_conf, dtype=np.float32), atol=1e-4, rtol=1e-4)
+
+
+
 
 
 

@@ -311,7 +311,7 @@ times (256 - 64) db 0
     .poll_%[_pi]:
         R4_S_SUB_CO_U32  39, 39, R_IMM(1)
         R4_S_CMP_EQ_U32  39, R_IMM(0)
-        R4_S_CBRANCH_SCC1 .timed_out
+        R4_S_CBRANCH_SCC1 .poll_timeout_wave
         %assign _pj 0
         %rep 4
             G1250_GLOBAL_LOAD_B128_SYS (8 + 4*_pj), (4 + _pj), 30, 0
@@ -353,6 +353,7 @@ times (256 - 64) db 0
 
     ; Reduce sum_sq across Wave32 -> LDS[wave_id*4] (identical to k_rmsnorm_gemma)
     R4_WAVE32_SUM_F32    3, 4
+.lds_store_wave:
     R4_V_LSHRREV_B32_E32 8, R_IMM(5), 0             ; wave_id (0..7)
     R4_V_AND_B32_E32     9, R_IMM(31), 0            ; lane (0..31)
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 9
@@ -365,24 +366,23 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 35
     R4_S_BARRIER
 
-    ; Sum 8 wave partials in identical balanced tree order
-    R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_DS_LOAD_B32       4,  10, 0
-    R4_DS_LOAD_B32       5,  10, 4
-    R4_DS_LOAD_B32       6,  10, 8
-    R4_DS_LOAD_B32       7,  10, 12
-    R4_DS_LOAD_B32       8,  10, 16
-    R4_DS_LOAD_B32       9,  10, 20
-    R4_DS_LOAD_B32       11, 10, 24
-    R4_DS_LOAD_B32       12, 10, 28
+    ; Sum 8 wave partials in identical balanced tree order; any timed-out wave
+    ; stored -inf (0xFF800000), which propagates sign bit 31 through v_add_f32
+    ; so all 8 waves branch uniformly to .timed_out before writing norm_out.
+    R4_V_MOV_B32_E32     12, R_IMM(0)
+    R4_DS_LOAD_B128      4,  12, 0
+    R4_DS_LOAD_B128      8,  12, 16
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  5
     R4_V_ADD_F32_E32     6,  R_VSRC(6),  7
     R4_V_ADD_F32_E32     8,  R_VSRC(8),  9
-    R4_V_ADD_F32_E32     11, R_VSRC(11), 12
+    R4_V_ADD_F32_E32     10, R_VSRC(10), 11
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  6
-    R4_V_ADD_F32_E32     8,  R_VSRC(8),  11
+    R4_V_ADD_F32_E32     8,  R_VSRC(8),  10
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  8
+    R4_V_READFIRSTLANE_B32 35, 4
+    R4_S_CMP_GE_U32      35, 32
+    R4_S_CBRANCH_SCC1    .timed_out
 
     ; inv_rms = rsqrt(sum_sq * rcp(6144.0f) + eps) -> v3
     R4_S_MOV_B32_LIT     35, 6144
@@ -420,6 +420,12 @@ times (256 - 64) db 0
 .done_no_norm:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+.poll_timeout_wave:
+    R4_S_CMP_EQ_U32      46, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .timed_out
+    R4_V_MOV_B32_LIT     3, 0xFF800000
+    R4_S_BRANCH          .lds_store_wave
 
 .timed_out:
     R4_S_LOAD_B64        40, 0, 104

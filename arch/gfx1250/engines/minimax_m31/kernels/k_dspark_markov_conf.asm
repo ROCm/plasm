@@ -145,6 +145,10 @@ times (256 - 64) db 0
     ;   v0 = tid (0..127)
     ;   v1 = tid * 4 (byte offset for LDS[0..127])
     ;   v2 = tid * 8 (byte offset for 2 FP32 in LDS[0..255])
+    ;   s73 = wave_id (0..3), s74 = V_total = tp_size * V_local
+    R4_V_LSHRREV_B32_E32 20, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 73, 20                   ; s73 = wave_id (0..3)
+    R4_S_MUL_I32         74, 26, 21                 ; s74 = V_total = tp_size * V_local
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0
     R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0
 
@@ -161,6 +165,12 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .do_step
     R4_S_ENDPGM
 .do_step:
+    ; Guard prev token against out-of-range index before reading markov_w1[prev, :]
+    R4_S_CMP_LT_U32      24, 74
+    R4_S_CBRANCH_SCC1    .prev_ok
+    R4_S_MOV_B32         72, R_IMM(4)
+    R4_S_BRANCH          .write_timeout
+.prev_ok:
 
     ; ------------------------------------------------------------------------
     ; 1. Load m_emb[0..255] = markov_w1[prev, :] -> LDS[0..1023] (2 BF16/thread)
@@ -263,7 +273,16 @@ times (256 - 64) db 0
         %assign st st / 2
     %endrep
 
-    ; Reload WG winner from LDS[1024]/LDS[1536] in all 4 waves -> s60=wg_val, s61=wg_idx
+    ; ------------------------------------------------------------------------
+    ; 4. Cross-WG reduction & TP4 Lamport argmax (Wave 0 only, uniform barrier!)
+    ;    Only Wave 0 reloads LDS[1024]/LDS[1536] and runs cross-WG/peer polls,
+    ;    then publishes (status, winner_tok) to LDS[1536..1543] across
+    ;    .sync_status_barrier so all 4 waves branch uniformly on timeout.
+    ; ------------------------------------------------------------------------
+    R4_S_CMP_EQ_U32      73, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .sync_status_barrier
+
+    ; Reload WG winner from LDS[1024]/LDS[1536] in Wave 0 -> s60=wg_val, s61=wg_idx
     R4_V_MOV_B32_E32     20, R_IMM(0)
     R4_DS_LOAD_B32       10, 20, 1024
     R4_DS_LOAD_B32       11, 20, 1536
@@ -276,9 +295,6 @@ times (256 - 64) db 0
     R4_S_MOV_B32         60, R_IMM(0)
 .wg_val_clean:
 
-    ; ------------------------------------------------------------------------
-    ; 4. Cross-WG reduction (only if n_wgs > 1) with bounded poll
-    ; ------------------------------------------------------------------------
     R4_S_CMP_EQ_U32      27, R_IMM(1)
     R4_S_CBRANCH_SCC1    .rank_argmax_ready         ; n_wgs == 1 -> WG 0 already has rank argmax!
 
@@ -313,7 +329,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      2, R_IMM(0)
     R4_S_CBRANCH_SCC0    .non_wg0_wait_bcast
 
-    ; WG 0 polls all n_wgs slots in wg_sync[cur][step][0..n_wgs-1] with bounded poll_limit
+    ; WG 0 Wave 0 polls all n_wgs slots in wg_sync[cur][step][0..n_wgs-1] with bounded poll_limit
     R4_S_MOV_B32         64, R_IMM(0)               ; g = 0
     R4_V_MOV_B32_LIT     10, 0xFF800000
     R4_V_MOV_B32_LIT     11, 0xFFFFFFFF
@@ -325,9 +341,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     20, 65
     R4_S_MOV_B32         67, 30                     ; s67 = poll_limit
 .wg0_spin_g:
-    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
     R4_S_CMP_EQ_U32      67, R_IMM(0)
     R4_S_CBRANCH_SCC1    .timed_out_wg
+    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
     G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_READFIRSTLANE_B32 68, 24
@@ -348,7 +364,7 @@ times (256 - 64) db 0
 
 .rank_argmax_ready:
     ; ------------------------------------------------------------------------
-    ; 5. WG 0 TP4 Lamport argmax across tp_size ranks (bounded poll!)
+    ; 5. WG 0 Wave 0 TP4 Lamport argmax across tp_size ranks (bounded poll!)
     ; ------------------------------------------------------------------------
     ; If tp_size == 1, skip peer inbox traffic entirely
     R4_S_CMP_EQ_U32      26, R_IMM(1)
@@ -421,9 +437,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     20, 67
     R4_S_MOV_B32         68, 30                     ; s68 = poll_limit
 .spin_peer:
-    R4_S_SUB_CO_U32      68, 68, R_IMM(1)
     R4_S_CMP_EQ_U32      68, R_IMM(0)
     R4_S_CBRANCH_SCC1    .timed_out_peer
+    R4_S_SUB_CO_U32      68, 68, R_IMM(1)
     G1250_GLOBAL_LOAD_B128_SYS 24, 20, 32, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_READFIRSTLANE_B32 69, 24
@@ -439,6 +455,10 @@ times (256 - 64) db 0
     R4_V_READFIRSTLANE_B32 61, 11                   ; s61 = global winner_tok
 
 .global_winner_ready:
+    ; Validate winner_tok < V_total (protects next step markov_w1 load from NaN argmax 0xFFFFFFFF)
+    R4_S_CMP_LT_U32      61, 74
+    R4_S_CBRANCH_SCC0    .wg0_invalid_winner
+
     ; s61 = winner_tok. Store draft_tokens[step] = s61 (lane 0 of WG 0)
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
     R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
@@ -448,10 +468,17 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  20, 21, 4, 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_MOV_B32         72, R_IMM(0)               ; status = OK
+    R4_S_BRANCH          .wg0_maybe_bcast
 
-    ; If n_wgs > 1, WG 0 broadcasts winner_tok to wg_sync[cur][step][n_wgs] and clears clr
+.wg0_invalid_winner:
+    R4_S_MOV_B32         61, R_NEG(1)               ; 0xFFFFFFFF signals invalid winner to non-WG0
+    R4_S_MOV_B32         72, R_IMM(4)               ; status = invalid/NaN token
+
+.wg0_maybe_bcast:
+    ; If n_wgs > 1, WG 0 broadcasts winner_tok (or 0xFFFFFFFF on invalid) to wg_sync[cur][step][n_wgs]
     R4_S_CMP_EQ_U32      27, R_IMM(1)
-    R4_S_CBRANCH_SCC1    .do_confidence
+    R4_S_CBRANCH_SCC1    .w0_publish_status
     R4_S_MUL_I32         62, 49, 40
     R4_S_ADD_CO_U32      63, 43, 62
     R4_S_ADD_CO_U32      62, 42, 62
@@ -460,7 +487,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
     R4_S_ADD_CO_U32      65, 62, 64
     R4_V_MOV_B32_E32     20, 65
-    R4_V_MOV_B32_E32     24, 61                     ; winner_tok
+    R4_V_MOV_B32_E32     24, 61                     ; winner_tok (or 0xFFFFFFFF)
     R4_S_ADD_CO_U32      66, 49, R_IMM(1)
     R4_V_MOV_B32_E32     25, 66                     ; step + 1
     R4_V_MOV_B32_E32     26, R_IMM(0)
@@ -475,6 +502,65 @@ times (256 - 64) db 0
     G1250_GLOBAL_STORE_B128_SYS 20, 24, 34, 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BRANCH          .w0_publish_status
+
+.non_wg0_wait_bcast:
+    ; Non-WG0 Wave 0 polls wg_sync[cur][step][n_wgs] with bounded poll_limit
+    R4_S_LSHL_B32        64, 27, R_IMM(4)
+    R4_S_ADD_CO_U32      65, 62, 64
+    R4_V_MOV_B32_E32     20, 65
+    R4_S_MOV_B32         67, 30                     ; poll_limit
+.spin_bcast:
+    R4_S_CMP_EQ_U32      67, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .timed_out_bcast
+    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
+    G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_READFIRSTLANE_B32 61, 24                   ; winner_tok
+    R4_V_READFIRSTLANE_B32 68, 25                   ; step + 1
+    R4_S_CMP_EQ_U32      68, 38
+    R4_S_CBRANCH_SCC1    .spin_bcast
+    R4_S_CMP_LT_U32      61, 74
+    R4_S_CBRANCH_SCC0    .timed_out_invalid
+
+.w0_ok:
+    R4_S_MOV_B32         72, R_IMM(0)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_wg:
+    R4_S_MOV_B32         72, R_IMM(1)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_peer:
+    R4_S_MOV_B32         72, R_IMM(2)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_bcast:
+    R4_S_MOV_B32         72, R_IMM(3)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_invalid:
+    R4_S_MOV_B32         72, R_IMM(4)
+.w0_publish_status:
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_V_MOV_B32_E32     24, 72
+    R4_V_MOV_B32_E32     25, 61
+    R4_DS_STORE_B32      20, 24, 1536
+    R4_DS_STORE_B32      20, 25, 1540
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+
+.sync_status_barrier:
+    ; All 4 waves of every WG meet here unconditionally and branch uniformly!
+    R4_S_BARRIER
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_DS_LOAD_B32       24, 20, 1536
+    R4_DS_LOAD_B32       25, 20, 1540
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 72, 24
+    R4_V_READFIRSTLANE_B32 61, 25
+    R4_S_CMP_EQ_U32      72, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .write_timeout
+    R4_S_CMP_EQ_U32      2, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .next_step
 
 .do_confidence:
     ; ------------------------------------------------------------------------
@@ -554,24 +640,6 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  20, 28, 6, 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32         S_EXEC_LO, 55
-    R4_S_BRANCH          .next_step
-
-.non_wg0_wait_bcast:
-    ; Non-WG0 workgroups poll wg_sync[cur][step][n_wgs] with bounded poll_limit
-    R4_S_LSHL_B32        64, 27, R_IMM(4)
-    R4_S_ADD_CO_U32      65, 62, 64
-    R4_V_MOV_B32_E32     20, 65
-    R4_S_MOV_B32         67, 30                     ; poll_limit
-.spin_bcast:
-    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
-    R4_S_CMP_EQ_U32      67, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .timed_out_bcast
-    G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
-    R4_S_WAIT_LOADCNT    0
-    R4_V_READFIRSTLANE_B32 61, 24                   ; winner_tok
-    R4_V_READFIRSTLANE_B32 68, 25                   ; step + 1
-    R4_S_CMP_EQ_U32      68, 38
-    R4_S_CBRANCH_SCC1    .spin_bcast
 
 .next_step:
     R4_S_MOV_B32         24, 61                     ; prev = winner_tok
@@ -580,20 +648,15 @@ times (256 - 64) db 0
     R4_S_BRANCH          .step_lp
 
 ; ----------------------------------------------------------------------------
-; Bounded-poll timeout exits: write {1, my_rank, step, stage} to timeout_rec
+; Uniform bounded-poll timeout exit: lane 0 writes {1, my_rank, step, stage}
 ;   stage 1 = inter-WG arrival timeout
 ;   stage 2 = inter-rank Lamport peer timeout
 ;   stage 3 = non-WG0 broadcast timeout
+;   stage 4 = invalid/out-of-range token ID (e.g. NaN logits)
 ; ----------------------------------------------------------------------------
-.timed_out_wg:
-    R4_S_MOV_B32         72, R_IMM(1)
-    R4_S_BRANCH          .write_timeout
-.timed_out_peer:
-    R4_S_MOV_B32         72, R_IMM(2)
-    R4_S_BRANCH          .write_timeout
-.timed_out_bcast:
-    R4_S_MOV_B32         72, R_IMM(3)
 .write_timeout:
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
     R4_V_MOV_B32_E32     20, R_IMM(0)
     R4_V_MOV_B32_E32     24, R_IMM(1)               ; flag = 1
     R4_V_MOV_B32_E32     25, 25                     ; my_rank (from s25!)
@@ -601,4 +664,5 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     27, 72                     ; stage
     G1250_GLOBAL_STORE_B128_SYS 20, 24, 36, 0
     R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
     R4_S_ENDPGM
