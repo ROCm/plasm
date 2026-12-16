@@ -436,6 +436,22 @@ int main(void) {
     mock.inject_mk_mismatch_rank = -1;
     /* Clean draft round after timeout/mismatch zeros prior timeout records and succeeds */
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
+
+    /* Reject out-of-range anchor token (-26) and out-of-range input token (-27) fail-closed */
+    uint32_t saved_anchor = rt.seqs[s0].pending_anchor;
+    rt.seqs[s0].pending_anchor = 0xFFFFFFFFu;
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -26);
+    rt.seqs[s0].pending_anchor = 200064u;
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -26);
+    rt.seqs[s0].pending_anchor = saved_anchor;
+
+    T4StepPlan bad_plan = plan;
+    bad_plan.m_valid = 1u;
+    bad_plan.m_pad = 16u;
+    bad_plan.tok_ids[0] = 0xFFFFFFFFu;
+    CHECK(t4_engine_exec_step(&eng, &rt, &bad_plan, head_toks, NULL) == -27);
+    bad_plan.tok_ids[0] = 200064u;
+    CHECK(t4_engine_exec_step(&eng, &rt, &bad_plan, head_toks, NULL) == -27);
 #endif
 
     /* Negative descriptor validation tests: undersized kernargs, wrong LDS, bad alignment/bounds/grid/header */

@@ -58,8 +58,69 @@ extern void kfd_mgpu_enqueue_norel(uint32_t gpu, uint64_t desc_va, uint64_t kern
 extern void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
                                  uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
 extern int64_t kfd_mgpu_sync_all(void);
+extern int kfd_mgpu_get_fd(void);
+extern void kfd_mgpu_queue_snapshot(uint32_t gpu, uint64_t *out3);
+
+/* --- Linux KFD memory-exception event ioctl ABI --- */
+#define KFD_IOC_CREATE_EVENT_NR  0xC0204B08ul
+#define KFD_IOC_DESTROY_EVENT_NR 0x40084B09ul
+#define KFD_IOC_WAIT_EVENTS_NR   0xC0184B0Cul
+#define KFD_EVENT_TYPE_MEM       8u
+#define KFD_WAIT_COMPLETE        0u
+
+typedef struct {
+    uint64_t event_page_offset;
+    uint32_t event_trigger_data;
+    uint32_t event_type;
+    uint32_t auto_reset;
+    uint32_t node_id;
+    uint32_t event_id;
+    uint32_t event_slot_index;
+} KfdCreateEventArgs;
+_Static_assert(sizeof(KfdCreateEventArgs) == 32, "KfdCreateEventArgs size");
+
+typedef struct {
+    uint32_t event_id;
+    uint32_t pad;
+} KfdDestroyEventArgs;
+_Static_assert(sizeof(KfdDestroyEventArgs) == 8, "KfdDestroyEventArgs size");
+
+typedef struct {
+    uint32_t not_present;
+    uint32_t read_only;
+    uint32_t no_execute;
+    uint32_t imprecise;
+    uint64_t va;
+    uint32_t gpu_id;
+    uint32_t error_type;
+    uint64_t ext_ptr;
+    uint32_t event_id;
+    uint32_t pad;
+} KfdMemEventData;
+_Static_assert(sizeof(KfdMemEventData) == 48, "KfdMemEventData size");
+
+typedef struct {
+    uint64_t events_ptr;
+    uint32_t num_events;
+    uint32_t wait_for_all;
+    uint32_t timeout;
+    uint32_t wait_result;
+} KfdWaitEventsArgs;
+_Static_assert(sizeof(KfdWaitEventsArgs) == 24, "KfdWaitEventsArgs size");
+
+static int g_kfd_mem_ev_valid = 0;
+static uint32_t g_kfd_mem_ev_id = 0;
 
 /* --- Raw Linux syscalls (zero libc) --- */
+
+static long sys_ioctl(int fd, unsigned long req, void *arg) {
+    long ret;
+    __asm__ volatile("syscall"
+                     : "=a"(ret)
+                     : "a"(16), "D"(fd), "S"(req), "d"(arg)
+                     : "rcx", "r11", "memory");
+    return ret;
+}
 
 static void *sys_mmap_anon(size_t size) {
     register long r10 __asm__("r10") = 0x22; /* MAP_PRIVATE | MAP_ANONYMOUS */
@@ -117,6 +178,145 @@ static char *u64_append(char *p, uint64_t x) {
         p = u64_append(p, x / 10);
     *p++ = (char)('0' + (x % 10));
     return p;
+}
+
+static char *i64_append(char *p, int64_t x) {
+    if (x < 0) {
+        *p++ = '-';
+        return u64_append(p, (uint64_t)(-(x + 1)) + 1ull);
+    }
+    return u64_append(p, (uint64_t)x);
+}
+
+static char *hex64_append(char *p, uint64_t x) {
+    static const char hx[] = "0123456789abcdef";
+    *p++ = '0';
+    *p++ = 'x';
+    for (int sh = 60; sh >= 0; sh -= 4)
+        *p++ = hx[(x >> sh) & 0xFu];
+    return p;
+}
+
+static void kfd_mem_event_init(void) {
+    int fd = kfd_mgpu_get_fd();
+    if (fd < 0)
+        return;
+    KfdCreateEventArgs ca;
+    for (size_t i = 0; i < sizeof(ca); i++)
+        ((uint8_t *)&ca)[i] = 0;
+    ca.event_type = KFD_EVENT_TYPE_MEM;
+    ca.auto_reset = 1u;
+    ca.node_id = 0u;
+    if (sys_ioctl(fd, KFD_IOC_CREATE_EVENT_NR, &ca) == 0) {
+        g_kfd_mem_ev_id = ca.event_id;
+        g_kfd_mem_ev_valid = 1;
+    }
+}
+
+static void kfd_mem_event_fini(void) {
+    if (!g_kfd_mem_ev_valid)
+        return;
+    int fd = kfd_mgpu_get_fd();
+    if (fd >= 0) {
+        KfdDestroyEventArgs da;
+        da.event_id = g_kfd_mem_ev_id;
+        da.pad = 0u;
+        sys_ioctl(fd, KFD_IOC_DESTROY_EVENT_NR, &da);
+    }
+    g_kfd_mem_ev_valid = 0;
+    g_kfd_mem_ev_id = 0u;
+}
+
+static void log_kfd_fault_and_queues(const T4Engine *eng, const char *phase, int rc) {
+    char buf[512];
+    int fd = kfd_mgpu_get_fd();
+    if (g_kfd_mem_ev_valid && fd >= 0) {
+        KfdMemEventData ev;
+        for (size_t i = 0; i < sizeof(ev); i++)
+            ((uint8_t *)&ev)[i] = 0;
+        ev.event_id = g_kfd_mem_ev_id;
+        KfdWaitEventsArgs wa;
+        wa.events_ptr = (uint64_t)(uintptr_t)&ev;
+        wa.num_events = 1u;
+        wa.wait_for_all = 0u;
+        wa.timeout = 0u;
+        wa.wait_result = 0u;
+        long r = sys_ioctl(fd, KFD_IOC_WAIT_EVENTS_NR, &wa);
+        char *p = str_append(buf, "[serve-phase] kfd_mem_event phase=");
+        p = str_append(p, phase);
+        p = str_append(p, " rc=");
+        p = i64_append(p, rc);
+        if (r == 0 && wa.wait_result == KFD_WAIT_COMPLETE) {
+            p = str_append(p, " FAULT va=");
+            p = hex64_append(p, ev.va);
+            p = str_append(p, " gpu_id=");
+            p = u64_append(p, ev.gpu_id);
+            p = str_append(p, " err_type=");
+            p = u64_append(p, ev.error_type);
+            p = str_append(p, " np=");
+            p = u64_append(p, ev.not_present);
+            p = str_append(p, " ro=");
+            p = u64_append(p, ev.read_only);
+            p = str_append(p, " nx=");
+            p = u64_append(p, ev.no_execute);
+            p = str_append(p, " imp=");
+            p = u64_append(p, ev.imprecise);
+            p = str_append(p, "\n");
+        } else {
+            p = str_append(p, " none wait_res=");
+            p = u64_append(p, wa.wait_result);
+            p = str_append(p, " ioctl=");
+            p = i64_append(p, r);
+            p = str_append(p, "\n");
+        }
+        plasm_http_write_all(2, buf, (uint64_t)(p - buf));
+    }
+    if (eng && eng->initialized) {
+        const volatile uint32_t *errs = (const volatile uint32_t *)(uintptr_t)eng->sh_err_flags;
+        const volatile uint32_t *tos = (const volatile uint32_t *)(uintptr_t)eng->sh_timeout_rec;
+        const volatile uint32_t *mk_to = eng->sh_ds_mk_to
+            ? (const volatile uint32_t *)(uintptr_t)eng->sh_ds_mk_to
+            : NULL;
+        for (uint32_t g = 0; g < eng->cfg.n_gpus; g++) {
+            uint64_t snap[3] = {0, 0, 0};
+            kfd_mgpu_queue_snapshot(g, snap);
+            char *p = str_append(buf, "[serve-phase] gpu=");
+            p = u64_append(p, g);
+            p = str_append(p, " rptr=");
+            p = u64_append(p, snap[0]);
+            p = str_append(p, " wptr=");
+            p = u64_append(p, snap[1]);
+            p = str_append(p, " sig=");
+            p = u64_append(p, snap[2]);
+            p = str_append(p, " err=");
+            p = u64_append(p, errs ? errs[g * 4u] : 0u);
+            p = str_append(p, " ar_to=");
+            p = u64_append(p, tos ? tos[g * 4u] : 0u);
+            p = str_append(p, " mk_to=");
+            p = u64_append(p, mk_to ? mk_to[g * 4u] : 0u);
+            p = str_append(p, " mk_stage=");
+            p = u64_append(p, mk_to ? mk_to[g * 4u + 3u] : 0u);
+            p = str_append(p, "\n");
+            plasm_http_write_all(2, buf, (uint64_t)(p - buf));
+        }
+    }
+}
+
+static void kfd_cb_phase_log(void *ctx, const char *phase, uint32_t a, uint32_t b, int rc) {
+    const T4Engine *eng = (const T4Engine *)ctx;
+    char buf[256];
+    char *p = str_append(buf, "[serve-phase] ");
+    p = str_append(p, phase);
+    p = str_append(p, " a=");
+    p = u64_append(p, a);
+    p = str_append(p, " b=");
+    p = u64_append(p, b);
+    p = str_append(p, " rc=");
+    p = i64_append(p, rc);
+    p = str_append(p, "\n");
+    plasm_http_write_all(2, buf, (uint64_t)(p - buf));
+    if (rc < 0)
+        log_kfd_fault_and_queues(eng, phase, rc);
 }
 
 static int consume_lit(char **p, const char *s) {
@@ -409,6 +609,8 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     };
     if (t4_engine_init(&g_t4_eng, &ecfg, &ops) != 0)
         return -4;
+    kfd_mem_event_init();
+    t4_engine_set_phase_logger(&g_t4_eng, kfd_cb_phase_log, &g_t4_eng);
 
     g_parse_prompt = (uint32_t *)sys_mmap_anon((size_t)max_seq * 4u);
     if (!g_parse_prompt)
@@ -546,6 +748,7 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
     uint32_t draft_slots[T4S_MAX_CONNS];
     int shutdown = 0;
 
+    int exit_rc = 0;
     while (!shutdown) {
         int has_work = (g_t4_rt.sched.n_active > 0 || g_t4_rt.sched.n_waiting > 0);
         int n_ev = (int)plasm_sys_epoll_wait(ep, events, 32, has_work ? 0 : -1);
@@ -660,22 +863,30 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
                 draft_slots[n_draft++] = s;
         }
         if (n_draft > 0) {
-            if (t4_engine_exec_batched_draft(&g_t4_eng, &g_t4_rt, draft_slots, n_draft) != 0)
-                return 2;
+            if (t4_engine_exec_batched_draft(&g_t4_eng, &g_t4_rt, draft_slots, n_draft) != 0) {
+                exit_rc = 2;
+                break;
+            }
         }
 #else
         (void)draft_slots;
 #endif
 
         /* 2. Build and execute one multi-sequence forward step */
-        if (t4_build_step(&g_t4_rt, &g_t4_plan) != 0)
-            return 2;
+        if (t4_build_step(&g_t4_rt, &g_t4_plan) != 0) {
+            exit_rc = 2;
+            break;
+        }
         if (g_t4_plan.m_valid == 0)
             continue;
-        if (t4_engine_exec_step(&g_t4_eng, &g_t4_rt, &g_t4_plan, head_toks, NULL) != 0)
-            return 2;
-        if (t4_complete_step(&g_t4_rt, &g_t4_plan, head_toks) != 0)
-            return 2;
+        if (t4_engine_exec_step(&g_t4_eng, &g_t4_rt, &g_t4_plan, head_toks, NULL) != 0) {
+            exit_rc = 2;
+            break;
+        }
+        if (t4_complete_step(&g_t4_rt, &g_t4_plan, head_toks) != 0) {
+            exit_rc = 2;
+            break;
+        }
 
         /* 3. Stream newly emitted tokens and finish completed sequences */
         for (uint32_t i = 0; i < T4S_MAX_CONNS; i++) {
@@ -722,6 +933,7 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
         }
     }
 
+    kfd_cb_phase_log(&g_t4_eng, "destroy_begin", (uint32_t)exit_rc, 0u, 0);
     for (uint32_t i = 0; i < T4S_MAX_CONNS; i++) {
         if (g_conns[i].state != CONN_FREE) {
             if (g_conns[i].seq_slot != T4_INVALID_SLOT)
@@ -729,7 +941,9 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
             close_conn(ep, &g_conns[i]);
         }
     }
+    kfd_mem_event_fini();
     plasm_sys_close(ep);
     plasm_sys_close(listener);
-    return 0;
+    kfd_cb_phase_log(&g_t4_eng, "destroy_end", (uint32_t)exit_rc, 0u, 0);
+    return exit_rc;
 }

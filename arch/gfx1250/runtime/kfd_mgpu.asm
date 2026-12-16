@@ -1546,6 +1546,14 @@ kfd_mgpu_kick_all:
     ret
 
 ; ----------------------------------------------------------------------------
+; kfd_mgpu_get_fd -> eax = open /dev/kfd file descriptor (-1 if closed)
+; ----------------------------------------------------------------------------
+global kfd_mgpu_get_fd
+kfd_mgpu_get_fd:
+    mov eax,[g_fd_kfd]
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_queue_snapshot(edi = initialized rank, rsi = three u64s)
 ; Read only the host-mapped queue and signal. No doorbell or driver call.
 global kfd_mgpu_queue_snapshot

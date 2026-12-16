@@ -729,6 +729,20 @@ static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
                                       norm_out, norm_w, moe_down, moe_plan, moe_w, call_idx);
 }
 
+void t4_engine_set_phase_logger(T4Engine *eng,
+                                void (*fn)(void *ctx, const char *phase, uint32_t a, uint32_t b, int rc),
+                                void *ctx) {
+    if (!eng)
+        return;
+    eng->phase_log = fn;
+    eng->phase_log_ctx = ctx;
+}
+
+static void eng_log_phase(const T4Engine *eng, const char *phase, uint32_t a, uint32_t b, int rc) {
+    if (eng && eng->phase_log)
+        eng->phase_log(eng->phase_log_ctx, phase, a, b, rc);
+}
+
 int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *plan,
                         uint32_t *out_head_toks, float *out_head_logits) {
     if (!eng || !eng->initialized || !rt || !plan)
@@ -738,6 +752,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
 
     const T4EngineConfig *cfg = &eng->cfg;
     uint32_t ng = cfg->n_gpus;
+    uint32_t v_total = ng * cfg->vocab_local;
     uint32_t M_pad = plan->m_pad;
     uint32_t n_m_tiles = (M_pad + 15u) >> 4;
     uint32_t H = cfg->hidden;
@@ -747,6 +762,29 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     uint32_t max_moe_tiles = (M_pad * 4u + cfg->experts_per_gpu * 15u) / 16u;
     if (max_moe_tiles == 0)
         max_moe_tiles = 1;
+
+    /* Reject out-of-range input tokens before embedding lookup can read OOB. */
+    if (v_total > 0u) {
+        for (uint32_t r = 0; r < plan->m_valid; r++) {
+            if (plan->tok_ids[r] >= v_total) {
+                eng_log_phase(eng, "step_bad_tok", r, plan->tok_ids[r], -27);
+                return -27;
+            }
+        }
+    }
+    const char *step_begin = (plan->n_prefill_toks > 0u && plan->n_decode_toks == 0u)
+                                 ? "prefill_begin"
+                                 : ((plan->n_decode_toks > 0u && plan->n_prefill_toks == 0u)
+                                        ? "verify_begin"
+                                        : "mixed_step_begin");
+    const char *step_end = (plan->n_prefill_toks > 0u && plan->n_decode_toks == 0u)
+                               ? "prefill_end"
+                               : ((plan->n_decode_toks > 0u && plan->n_prefill_toks == 0u)
+                                      ? "verify_end"
+                                      : "mixed_step_end");
+    eng_log_phase(eng, step_begin, plan->m_valid, M_pad, 0);
+    if (cfg->enable_dspark)
+        eng_log_phase(eng, "aux_capture_enq", plan->m_valid, 5u, 0);
 
     /* Copy step metadata and active block table into coherent host memory. */
     eng_copy((void *)(uintptr_t)eng->sh_tok_ids, plan->tok_ids, (size_t)M_pad * 4u);
@@ -1180,17 +1218,23 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
 
     eng->ar_call_idx = step_ar_base + 2u * cfg->n_layers;
 
-    if (eng->ops.sync_all(eng->ops.ctx) != 0)
+    if (eng->ops.sync_all(eng->ops.ctx) != 0) {
+        eng_log_phase(eng, step_end, plan->m_valid, M_pad, -20);
         return -20;
+    }
 
     /* Check index/peer timeout flags across all ranks */
     const volatile uint32_t *errs = (const volatile uint32_t *)(uintptr_t)eng->sh_err_flags;
     const volatile uint32_t *tos = (const volatile uint32_t *)(uintptr_t)eng->sh_timeout_rec;
     for (uint32_t g = 0; g < ng; g++) {
-        if (errs[g * 4u] != 0)
+        if (errs[g * 4u] != 0) {
+            eng_log_phase(eng, step_end, g, errs[g * 4u], -21);
             return -21;
-        if (tos[g * 4u] != 0)
+        }
+        if (tos[g * 4u] != 0) {
+            eng_log_phase(eng, step_end, g, tos[g * 4u], -22);
             return -22;
+        }
     }
 
     /* Deterministic cross-rank argmax reduction (highest val, lowest global token ID on ties) */
@@ -1206,6 +1250,10 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                     best_i = ci;
                 }
             }
+            if (v_total > 0u && best_i >= v_total) {
+                eng_log_phase(eng, step_end, h, best_i, -28);
+                return -28;
+            }
             out_head_toks[h] = best_i;
         }
     }
@@ -1214,6 +1262,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
         eng_copy(out_head_logits, (const void *)(uintptr_t)eng->lm_logits[0],
                  (size_t)plan->n_head * cfg->vocab_local * sizeof(float));
     }
+    eng_log_phase(eng, step_end, plan->m_valid, plan->n_head, 0);
     return 0;
 }
 
@@ -1228,6 +1277,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
 
     const T4EngineConfig *cfg = &eng->cfg;
     uint32_t ng = cfg->n_gpus;
+    uint32_t v_total = ng * cfg->vocab_local;
     uint32_t H = cfg->hidden;
     uint32_t q_dim = cfg->q_per_gpu * T4_HEAD_DIM;
     uint32_t kv_dim = cfg->kv_per_gpu * T4_HEAD_DIM;
@@ -1238,6 +1288,17 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     uint32_t M_draft = n_seqs * T4_DRAFT_K;
     uint32_t n_m_tiles = (M_draft + 15u) >> 4;
     int rc;
+
+    /* Reject out-of-range anchor tokens before embedding or Markov table reads. */
+    if (v_total > 0u) {
+        for (uint32_t s = 0; s < n_seqs; s++) {
+            const T4SeqState *seq = &rt->seqs[slots[s]];
+            if (seq->state == T4_SEQ_DECODING && seq->pending_anchor >= v_total) {
+                eng_log_phase(eng, "draft_bad_anchor", slots[s], seq->pending_anchor, -26);
+                return -26;
+            }
+        }
+    }
 
     /* Ensure draft RoPE cos/sin tables cover every sequence position in this round. */
     uint32_t max_pos_needed = 0u;
@@ -1250,6 +1311,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
 
     /* 0. Project any unprojected committed aux rows into each sequence's private
      *    draft KV ring BEFORE running the batched 5-layer draft query backbone. */
+    eng_log_phase(eng, "draft_phase0_begin", n_seqs, M_draft, 0);
     for (uint32_t s = 0; s < n_seqs; s++) {
         uint32_t slot = slots[s];
         T4SeqState *seq = &rt->seqs[slot];
@@ -1361,12 +1423,15 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                 }
             }
             eng_sfence();
-            if (eng->ops.sync_all(eng->ops.ctx) != 0)
+            if (eng->ops.sync_all(eng->ops.ctx) != 0) {
+                eng_log_phase(eng, "draft_phase0_end", slot, chunk, -19);
                 return -19;
+            }
             p_lo += chunk;
         }
         t4_mark_draft_projected(rt, slot, seq->seq_len);
     }
+    eng_log_phase(eng, "draft_phase0_end", n_seqs, M_draft, 0);
 
     /* Prepare per-sequence query embeddings [anchor, noise x 6] and query positions */
     uint32_t *tok_ids = (uint32_t *)(uintptr_t)eng->sh_tok_ids;
@@ -1415,6 +1480,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     eng_sfence();
 
     /* 1. Batched query embedding [M_draft, H] + 5-layer draft backbone + batched FC lm_head */
+    eng_log_phase(eng, "draft_phase1_begin", n_seqs, M_draft, 0);
     uint32_t ds_ar_base = eng->ds_ar_call_idx;
     for (uint32_t g = 0; g < ng; g++) {
         uint32_t local_ar_idx = ds_ar_base;
@@ -1581,8 +1647,10 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             return rc;
     }
     eng->ds_ar_call_idx = ds_ar_base + 2u * T4_DRAFT_LAYERS;
+    eng_log_phase(eng, "draft_phase1_end", n_seqs, M_draft, 0);
 
     /* 2. Per-sequence Markov + Confidence head with ONE global monotonic Lamport slot phase */
+    eng_log_phase(eng, "draft_phase2_begin", n_seqs, M_draft, 0);
     for (uint32_t s = 0; s < n_seqs; s++) {
         uint32_t slot = slots[s];
         const T4SeqState *seq = &rt->seqs[slot];
@@ -1628,19 +1696,25 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     }
 
     (void)aux_mask;
-    if (eng->ops.sync_all(eng->ops.ctx) != 0)
+    if (eng->ops.sync_all(eng->ops.ctx) != 0) {
+        eng_log_phase(eng, "draft_phase2_end", n_seqs, M_draft, -20);
         return -20;
+    }
 
     const volatile uint32_t *tos = (const volatile uint32_t *)(uintptr_t)eng->sh_timeout_rec;
     const volatile uint32_t *mk_to = (const volatile uint32_t *)(uintptr_t)eng->sh_ds_mk_to;
     for (uint32_t g = 0; g < ng; g++) {
-        if (tos[g * 4u] != 0)
+        if (tos[g * 4u] != 0) {
+            eng_log_phase(eng, "draft_phase2_end", g, tos[g * 4u], -22);
             return -22;
-        if (mk_to[g * 4u] != 0)
+        }
+        if (mk_to[g * 4u] != 0) {
+            eng_log_phase(eng, "draft_phase2_end", g, mk_to[g * 4u + 3u], -23);
             return -23;
+        }
     }
 
-    /* Copy drafted tokens from rank 0's private slice and verify cross-rank agreement. */
+    /* Copy drafted tokens from rank 0's private slice and verify cross-rank agreement and range. */
     const volatile uint32_t *r0_toks = (const volatile uint32_t *)(uintptr_t)eng->sh_ds_out_toks;
     for (uint32_t s = 0; s < n_seqs; s++) {
         uint32_t slot = slots[s];
@@ -1652,11 +1726,18 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             for (uint32_t g = 1u; g < ng; g++) {
                 const volatile uint32_t *rg_toks =
                     (const volatile uint32_t *)(uintptr_t)(eng->sh_ds_out_toks + (uint64_t)g * eng->ds_out_rank_stride_b);
-                if (rg_toks[s * T4_DRAFT_K + k] != tok)
+                if (rg_toks[s * T4_DRAFT_K + k] != tok) {
+                    eng_log_phase(eng, "draft_phase2_end", g, tok, -24);
                     return -24;
+                }
+            }
+            if (v_total > 0u && tok >= v_total) {
+                eng_log_phase(eng, "draft_phase2_end", s, tok, -25);
+                return -25;
             }
             seq->draft_toks[k] = tok;
         }
     }
+    eng_log_phase(eng, "draft_phase2_end", n_seqs, M_draft, 0);
     return 0;
 }

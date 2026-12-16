@@ -274,7 +274,16 @@ typedef struct {
 
     /* Cached RoPE inverse frequencies (32 FP32s) */
     float inv_freq[32];
+
+    /* Optional host phase logger (called before/after each GPU phase) */
+    void (*phase_log)(void *ctx, const char *phase, uint32_t a, uint32_t b, int rc);
+    void *phase_log_ctx;
 } T4Engine;
+
+/* Register an optional flushed host phase logger callback. */
+void t4_engine_set_phase_logger(T4Engine *eng,
+                                void (*fn)(void *ctx, const char *phase, uint32_t a, uint32_t b, int rc),
+                                void *ctx);
 
 /* Parse a 64-byte HSA kernel descriptor at desc_va. Returns 0 if valid. */
 int t4_parse_kernel_desc(uint64_t desc_va, T4KernelDescInfo *out);
