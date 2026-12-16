@@ -20,6 +20,11 @@ EVICT_TEST := test_scheduler_evict
 .PHONY: all objs test verify-zero-libc clean
 
 all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST)
+PREEMPT_TEST := test_scheduler_preempt
+
+.PHONY: all objs test verify-zero-libc clean
+
+all: $(LIB_OBJS) $(TARGET) $(PREEMPT_TEST)
 
 objs: $(LIB_OBJS)
 
@@ -47,6 +52,12 @@ $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
 test: $(TARGET) $(EVICT_TEST)
 	./$(TARGET)
 	./$(EVICT_TEST)
+$(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
+
+test: $(TARGET) $(PREEMPT_TEST)
+	./$(TARGET)
+	./$(PREEMPT_TEST)
 
 verify-zero-libc: $(CORE_OBJS)
 	@for f in $(CORE_OBJS); do \
@@ -60,3 +71,4 @@ verify-zero-libc: $(CORE_OBJS)
 
 clean:
 	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST)
+	rm -f $(LIB_OBJS) $(TARGET) $(PREEMPT_TEST)
