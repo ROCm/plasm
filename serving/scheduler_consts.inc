@@ -26,15 +26,25 @@
 %define REQ_FLAG_RADIX_COMMIT   2               ; bit 1: committed to RadixTree
 
 ; --- Scheduler Capacity Constants ---
+; Keep SCHED_MAX_REQS (SchedBatch layout) and SCHED_DFLASH_B (SchedReq.draft_toks[8])
+; fixed; batch and attention tile capacities may be overridden via -D at assemble time.
 %define SCHED_MAX_REQS          128             ; supports c=1..64+ concurrent requests
 %ifdef MS_SPX_TP4
+%ifndef SCHED_MAX_BATCH_TOKS
 %define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks!)
+%endif
+%ifndef SCHED_MAX_ATTN_TILES
 %define SCHED_MAX_ATTN_TILES    576             ; max 8-token attention tiles per iteration
+%endif
 %else
+%ifndef SCHED_MAX_BATCH_TOKS
 %define SCHED_MAX_BATCH_TOKS    2048            ; max ragged tokens per iteration
+%endif
+%ifndef SCHED_MAX_ATTN_TILES
 %define SCHED_MAX_ATTN_TILES    512             ; max 8-token attention tiles per iteration
 %endif
-%define SCHED_DFLASH_B          8               ; default DFlash2 verify block size
+%endif
+%define SCHED_DFLASH_B          8               ; fixed DFlash2 verify block size (draft_toks[8])
 %define SCHED_ATTN_TILE_M       8               ; 8 Q tokens per AttnTileDesc WG
 
 ; ============================================================================
