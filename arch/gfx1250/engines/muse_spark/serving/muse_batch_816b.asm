@@ -5552,7 +5552,7 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
     cmp     dword [rsp + 48], 0
     jne     .gu_tp4_m32
-    mov     ecx, (1024 * 32)
+    mov     ecx, (2560 * 32)
     mov     r8d, 32
     mov     r9d, 26624
     jmp     .gu_enq
