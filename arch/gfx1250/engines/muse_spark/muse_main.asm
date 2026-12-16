@@ -336,6 +336,8 @@ m_gu_highbw_on:     db 'MUSE-SPARK-KFD: MoE Gate+Up High-BW (38 KiB LDS, 8 WGs/C
 m_pipe_on:          db 'MUSE-SPARK-KFD: bar=0 Atomic-Flag Pipelines (MoE #10->#11 + Dense->Lamport) ENABLED',10,0
 m_moe_mega_on:      db 'MUSE-SPARK-KFD: Single-Kernel Persistent MoE gu+dn Mega-Kernel (288 WGs, 38 KiB LDS) ENABLED',10,0
 m_dense_mega_on:    db 'MUSE-SPARK-KFD: Single-Kernel Dense+Lamport Mega-Kernels (#5+#6 AR, #13+#14 AG) ENABLED',10,0
+m_ep_remap_err:     db 'MUSE-SPARK-KFD FATAL --ep-remap requires exactly 8 GPUs',10,0
+m_ep_remap_arg_err: db 'MUSE-SPARK-KFD FATAL --ep-remap requires a map file path',10,0
 m_ep_remap_on:      db 'MUSE-SPARK-KFD: Profile-Guided EP8 Expert Remap (62x256) ENABLED',10,0
 m_prefill_pfx:      db 'MUSE-SPARK-KFD: prefilling prompt_len=',0
 m_prefill_sfx:      db ' tokens...',10,0
@@ -8062,7 +8064,7 @@ _start:
     jz .chk_draft_len_flag
     inc r13
     cmp r13,rbx
-    jae .args_done
+    jae .missing_ep_remap_arg
     mov rax,[r12 + r13*8]
     mov [g_ep_remap_path],rax
     jmp .arg_next
@@ -8149,7 +8151,24 @@ _start:
     mov eax,SYS_exit
     syscall
 
+.missing_ep_remap_arg:
+    lea rdi,[m_ep_remap_arg_err]
+    jmp .ep_remap_error
+
 .init_kfd:
+    ; The loader and router encode an EP8 owner and a 5-bit local expert.
+    ; Check after parsing so a positional GPU count can follow the option.
+    cmp qword [g_ep_remap_path],0
+    je .ep_remap_ok
+    cmp dword [g_n_gpus],8
+    je .ep_remap_ok
+    lea rdi,[m_ep_remap_err]
+.ep_remap_error:
+    call muse_print_str
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+.ep_remap_ok:
     ; Compute derived TP/EP shard sizes
     mov eax,MS_N_EXPERT
     xor edx,edx

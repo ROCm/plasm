@@ -7,6 +7,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "muse_batch_consts.inc"
 
 %ifndef WAVES_PER_WG
 %define WAVES_PER_WG    4
@@ -306,7 +307,7 @@ times (256 - 64) db 0
     R4_S_AND_B32         25, 25, R_IMM(15)
 .slot_ok:
 %else
-    R4_S_MOV_B32_LIT     27, 576
+    R4_S_MOV_B32_LIT     27, CB_MAX_TILES
     R4_S_CMP_LT_U32      25, 27
     R4_S_CBRANCH_SCC1    .slot_ok
     R4_S_ENDPGM

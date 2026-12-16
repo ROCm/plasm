@@ -107,16 +107,17 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    ; Broadcast lane 0's winning ID and unbiased score to all lanes so tied
-    ; selection scores mask only the single chosen expert and share one sum4.
+    ; Broadcast canonical lane-0 winner (win_id, win_score) before sum4 and masking.
+    ; Under exact score ties, different lanes can hold different winning IDs after
+    ; strict-GT XOR reductions; broadcasting prevents masking multiple tied slots
+    ; or accumulating mismatched per-lane unbiased scores.
     R4_V_READFIRSTLANE_B32 20, 5                    ; s20 = win_id
     R4_V_READFIRSTLANE_B32 21, 6                    ; s21 = win_score
-    R4_V_MOV_B32_E32     6, 21                      ; v6 = win_score (uniform)
 
-    ; Accumulate global sum4 += best_score
-    R4_V_ADD_F32_E32     22, R_VSRC(22), 6
+    ; Accumulate global sum4 += win_score
+    R4_V_ADD_F32_E32     22, 21, 22
 
-    ; Mask winning slot in v[12:15]
+    ; Mask only the canonical winning slot (s20) in v[12:15]
     R4_V_MOV_B32_E32     16, R_VSRC(0)
     %assign _j 0
     %rep 4
@@ -128,16 +129,17 @@ times (256 - 64) db 0
     %assign _j _j + 1
     %endrep
 
-    ; Record winner in lane k (if local to this EP rank)
+    ; Record canonical winner in lane k (if local to this EP rank)
     R4_S_CMP_GE_U32      20, 15
     R4_S_CBRANCH_SCC0    .not_local
     R4_S_CMP_LT_U32      20, 16
     R4_S_CBRANCH_SCC0    .not_local
-    R4_S_SUB_CO_U32      21, 20, 15                 ; s21 = local_id = win_id - lo
-    R4_V_MOV_B32_E32     23, 21                     ; v23 = local_id
+    R4_S_SUB_CO_U32      22, 20, 15                 ; s22 = local_id = win_id - lo
+    R4_V_MOV_B32_E32     23, 22                     ; v23 = local_id
+    R4_V_MOV_B32_E32     16, 21                     ; v16 = win_score
     R4_V_CMP_EQ_U32_E32  18, 0                      ; lane == k?
     R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 23
-    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 6
+    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 16
 .not_local:
     R4_S_ADD_CO_U32      18, 18, R_IMM(1)
     R4_S_CMP_LT_U32      18, 19

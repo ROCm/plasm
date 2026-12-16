@@ -115,7 +115,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = lane * 4 (0..124)
     R4_S_MOV_B32_LIT     37, 0x7FFFFFFF             ; abs mask
     R4_S_MOV_B32_LIT     38, 0x43DC0000             ; 440.0f (safe OCP E4M3 max)
-    R4_S_MOV_B32_LIT     39, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     39, 0x3B14F209             ; 1.0f / 440.0f
     R4_S_MOV_B32_LIT     46, 0x05040100             ; perm sel: combine two u16 pairs
 
     ; Precompute bpermute addresses for 64B FP8 repack (lanes 0..15):
