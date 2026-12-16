@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Static gfx1250 WMMA co-execution hazard analyzer (SPG 4.6.12.1 / LLVM GCNHazardRecognizer.cpp).
+"""Static gfx1250 WMMA co-execution hazard analyzer (LLVM GCNHazardRecognizer.cpp).
 
 Implements the exact gfx1250 rules from llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp
 (commit 110ee549001e, L1208-1238 & L2734-2953):

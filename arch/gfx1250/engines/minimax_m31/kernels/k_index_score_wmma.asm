@@ -202,7 +202,7 @@ times (256 - 64) db 0
         %assign ks ks+1
     %endrep
     ; Wait 4 VALU cycles (v_nop) for BF16 WMMA -> dependent VALU read of v[56:63]
-    ; (SPG 4.6.12.1 / LLVM GCNHazardRecognizer.cpp Category 0 latency-8 rule).
+    ; (LLVM GCNHazardRecognizer.cpp Category 0 latency-8 rule).
     G1250_WMMA_WAIT_VALU_BF16
 
     ; Update per-query running max over this lane's 8 keys

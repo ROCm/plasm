@@ -13,7 +13,7 @@
 ; ============================================================================
 %include "gfx1250_strict.inc"
 
-; --- Shared gfx1250 WMMA co-execution hazard macros (SPG 4.6.12.1) ---
+; --- Shared gfx1250 WMMA co-execution hazard macros ---
 ; Source: llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp (commit 110ee549001e),
 ; verified with ROCm 10.3 clang (ROCm/llvm-project 2792f8ceeb5aa6e188c1ce2b735923b2406a8e59).
 ; ONLY VALU instructions (v_*, including v_nop = 0x7E000000) count; s_nop = 0.

@@ -167,7 +167,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      32, R_IMM(0)
     R4_S_CBRANCH_SCC0    .k_lp
 
-    ; Explicit BF16 WMMA -> dependent VALU hazard wait (4x v_nop, SPG 4.6.12.1)
+    ; Explicit BF16 WMMA -> dependent VALU hazard wait (4x v_nop)
     G1250_WMMA_WAIT_VALU_BF16
 
     ; Epilogue: lane L holds col = wave_n_base + l_col, rows = m_base + l_half*8 + (0..7)

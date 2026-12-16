@@ -13,7 +13,7 @@
 ;     (same 32-element scale block, scale_sel:0).
 ;   - Tiling: block_x = 128 (2x2 waves -> M_TILE=64, N_TILE=64, K_STEP=32), lds = 6400 B.
 ;     Reads each 64x32 weight tile ONCE from HBM per 64 rows; tail rows (>= M) zero-padded.
-;   - Explicit WMMA hazard separation (v_nop macros per SPG 4.6.12.1 / LLVM gfx1250).
+;   - Explicit WMMA hazard separation (v_nop macros per LLVM gfx1250 hazard rules).
 ;   - Bit-exact across chunk sizes M = 1, 8, 64, 1024.
 ;
 ; Linear Kernarg (48 B):
