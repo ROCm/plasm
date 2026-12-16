@@ -118,7 +118,7 @@ class T4EngineConfig(ctypes.Structure):
         ("ds_hidden_norm", ctypes.c_uint64 * 4),
         ("ds_final_norm", ctypes.c_uint64 * 4),
         ("ds_conf_w", ctypes.c_uint64 * 4),
-        ("ds_conf_b_f32", ctypes.c_uint64 * 4),
+        ("ds_conf_b_bf16", ctypes.c_uint64 * 4),
         ("ds_markov_w1", ctypes.c_uint64 * 4),
         ("ds_markov_w2", ctypes.c_uint64 * 4),
     ]

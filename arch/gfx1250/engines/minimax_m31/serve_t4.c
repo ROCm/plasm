@@ -330,16 +330,16 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     T4EngineConfig ecfg;
     for (size_t i = 0; i < sizeof(ecfg); i++)
         ((uint8_t *)&ecfg)[i] = 0;
-    ecfg.n_gpus = 4u;
-    ecfg.n_layers = 60u;
-    ecfg.n_dense_layers = 3u;
-    ecfg.hidden = T4_HIDDEN;
-    ecfg.q_per_gpu = 16u;
-    ecfg.kv_per_gpu = 1u;
-    ecfg.dense_inter_gpu = 3072u;
-    ecfg.shared_inter_gpu = 768u;
-    ecfg.experts_per_gpu = 32u;
-    ecfg.vocab_local = T4S_VOCAB / 4u;
+    ecfg.n_gpus = MM_N_GPUS;
+    ecfg.n_layers = MM_BASE_N_LAYERS;
+    ecfg.n_dense_layers = MM_DENSE_N_LAYERS;
+    ecfg.hidden = MM_HIDDEN;
+    ecfg.q_per_gpu = MM_Q_PER_GPU;
+    ecfg.kv_per_gpu = MM_KV_PER_GPU;
+    ecfg.dense_inter_gpu = MM_MLP_INTER_GPU;
+    ecfg.shared_inter_gpu = MM_SHARED_INTER_GPU;
+    ecfg.experts_per_gpu = MM_EXPERTS_PER_GPU;
+    ecfg.vocab_local = MM_VOCAB_PER_GPU;
     ecfg.max_rows = T4_TOKEN_BUDGET;
     ecfg.max_reqs = max_conc;
     ecfg.max_pages_req = max_pages_req;
@@ -349,11 +349,8 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     ecfg.n_draft_leases = g_t4_rt.n_leases;
     ecfg.draft_ring_slots = T4_DRAFT_WINDOW;
     ecfg.draft_cos_max_pos = max_seq;
-    ecfg.tap_layers[0] = 3u;
-    ecfg.tap_layers[1] = 17u;
-    ecfg.tap_layers[2] = 31u;
-    ecfg.tap_layers[3] = 45u;
-    ecfg.tap_layers[4] = 59u;
+    for (uint32_t t = 0; t < 5u; t++)
+        ecfg.tap_layers[t] = g_mm_dspark_tap_layers[t];
     ecfg.kv_layer_stride_b = g_kv_layer_stride_b;
 #ifdef MM_DSPARK
     ecfg.enable_dspark = 1u;
@@ -392,7 +389,7 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
         ecfg.ds_hidden_norm[g] = g_dspark_hidden_norm[g];
         ecfg.ds_final_norm[g] = g_dspark_final_norm[g];
         ecfg.ds_conf_w[g] = g_dspark_conf_w[g];
-        ecfg.ds_conf_b_f32[g] = g_dspark_conf_b[g];
+        ecfg.ds_conf_b_bf16[g] = g_dspark_conf_b[g];
         ecfg.ds_markov_w1[g] = g_dspark_markov_w1[g];
         ecfg.ds_markov_w2[g] = g_dspark_markov_w2[g];
 #endif

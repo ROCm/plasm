@@ -242,7 +242,7 @@ $(BUILD)/serve_c1.o: serve_c1.c dspark_host.h $(ROOT)/serving/plasm_serve.h $(BU
 $(BUILD)/dspark_host.o: dspark_host.c dspark_host.h | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 
-$(BUILD)/dspark_draft.o: dspark_draft.c dspark_host.h rope.h | $(BUILD)
+$(BUILD)/dspark_draft.o: dspark_draft.c dspark_host.h mm_common.h rope.h | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 
 $(BUILD)/.dspark: FORCE | $(BUILD)
@@ -257,9 +257,9 @@ $(BUILD)/chunk_stream.o: chunk_stream.c chunk_packet.h $(BUILD)/.dspark | $(BUIL
 
 DSPARK_OBJS := $(if $(filter 1,$(DSPARK)),$(BUILD)/dspark_host.o $(BUILD)/dspark_draft.o)
 T4_SERV_OBJS := $(if $(filter 1,$(SPX_BF16)),$(BUILD)/serve_t4.o $(BUILD)/t4_engine.o $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o $(BUILD)/t4_kblobs.o)
-$(BUILD)/t4_engine.o: t4_engine.c t4_engine.h t4_batch.h dspark_host.h rope.h | $(BUILD)
+$(BUILD)/t4_engine.o: t4_engine.c t4_engine.h t4_batch.h dspark_host.h mm_common.h rope.h | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
-$(BUILD)/serve_t4.o: serve_t4.c t4_engine.h t4_batch.h $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 $(BUILD)/.dspark | $(BUILD)
+$(BUILD)/serve_t4.o: serve_t4.c t4_engine.h t4_batch.h mm_common.h $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 $(BUILD)/.dspark | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I$(ROOT)/serving -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 $(BUILD)/t4_kblobs.o: t4_kblobs.asm $(T4_BINS) $(CHUNK_MOE_BINS) $(if $(filter 1,$(DSPARK)),$(BUILD)/k_dspark_fc_bf16.bin $(BUILD)/k_dspark_markov_conf.bin) $(BUILD)/.dspark | $(BUILD)
 	nasm $(NASM_INC) $(EXTRA_NASM_FLAGS) -Wall -Werror -w-unknown-warning -f elf64 $< -o $@

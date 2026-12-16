@@ -14,38 +14,39 @@
  * Compiled into minimax_m31_kfd only when DSPARK=1 (-DMM_DSPARK).
  */
 #include "dspark_host.h"
+#include "mm_common.h"
 #include "rope.h"
 
-#define DS_N_GPUS           4u
-#define DS_HIDDEN           6144u
-#define DS_ROW_BYTES        (DS_HIDDEN * 2u)            /* 12288 B BF16 */
-#define DS_RES_BYTES        (DS_HIDDEN * 4u)            /* 24576 B FP32 */
-#define DS_AUX_ROW_BYTES    (5u * DS_ROW_BYTES)         /* 61440 B BF16 */
-#define DS_Q_PER_GPU        16u
-#define DS_KV_PER_GPU       1u
-#define DS_HEAD_DIM         128u
-#define DS_Q_ROW_BYTES      (DS_Q_PER_GPU * DS_HEAD_DIM * 2u)  /* 4096 B */
-#define DS_KV_ROW_BYTES     (DS_KV_PER_GPU * DS_HEAD_DIM * 2u) /* 256 B */
-#define DS_MLP_INTER_GPU    3072u
-#define DS_MLP_ROW_BYTES    (DS_MLP_INTER_GPU * 2u)     /* 6144 B */
-#define DS_VOCAB_PER_GPU    50016u
-#define DS_NOISE_TOKEN_ID   200058u
-#define DS_RMS_EPS_BITS     0x358637BDu                 /* 1e-6f */
-#define DS_MAX_SEQ          1048576u
-#define DS_N_DRAFT_LAYERS   5u
-#define DS_BASE_N_LAYERS    60u
-#define DS_KSLOT_SIZE       4096u
-#define DS_LAMPORT_SENT     0x80000000u
+#define DS_N_GPUS           MM_N_GPUS
+#define DS_HIDDEN           MM_HIDDEN
+#define DS_ROW_BYTES        MM_ROW_BYTES
+#define DS_RES_BYTES        MM_RES_BYTES
+#define DS_AUX_ROW_BYTES    MM_AUX_ROW_BYTES
+#define DS_Q_PER_GPU        MM_Q_PER_GPU
+#define DS_KV_PER_GPU       MM_KV_PER_GPU
+#define DS_HEAD_DIM         MM_HEAD_DIM
+#define DS_Q_ROW_BYTES      MM_Q_ROW_BYTES
+#define DS_KV_ROW_BYTES     MM_KV_ROW_BYTES
+#define DS_MLP_INTER_GPU    MM_MLP_INTER_GPU
+#define DS_MLP_ROW_BYTES    MM_MLP_ROW_BYTES
+#define DS_VOCAB_PER_GPU    MM_VOCAB_PER_GPU
+#define DS_NOISE_TOKEN_ID   MM_NOISE_TOKEN_ID
+#define DS_RMS_EPS_BITS     MM_RMS_EPS_BITS
+#define DS_MAX_SEQ          MM_MAX_SEQ
+#define DS_N_DRAFT_LAYERS   MM_DRAFT_N_LAYERS
+#define DS_BASE_N_LAYERS    MM_BASE_N_LAYERS
+#define DS_KSLOT_SIZE       MM_KSLOT_BYTES
+#define DS_LAMPORT_SENT     MM_LAMPORT_SENTINEL
 #define DS_AR_SLOT_BYTES    (DS_N_GPUS * DS_RES_BYTES * 8u)
-#define DS_KFD_VRAM_PUBLIC  0xB0000001u
+#define DS_KFD_VRAM_PUBLIC  MM_KFD_VRAM_PUBLIC
 #define DS_KARG_BYTES       (512u * 1024u)
 #define DS_KARG_PERM_BYTES  (128u * 1024u)
 #define DS_CTX_CHUNK_MAX    64u
 #define DS_POS_BUF_BYTES    (32u * 1024u)
 #define DS_QPOS_OFFSET      (4096u * 4u)
-#define DS_MK_NWGS          16u
-#define DS_MK_INBOX_BYTES   4096u
-#define DS_MK_WGSYNC_BYTES  8192u
+#define DS_MK_NWGS          MM_MK_NWGS
+#define DS_MK_INBOX_BYTES   MM_MK_INBOX_BYTES
+#define DS_MK_WGSYNC_BYTES  MM_MK_WGSYNC_BYTES
 #define DS_CTX_IB_BYTES     4096u
 #define DS_BB_IB_BYTES      8192u
 #define DS_CTX_IB_PKTS      12u
@@ -86,26 +87,7 @@ extern uint64_t g_dspark_conf_b[DS_N_GPUS];
 extern uint64_t g_dspark_markov_w1[DS_N_GPUS];
 extern uint64_t g_dspark_markov_w2[DS_N_GPUS];
 
-typedef struct {
-    uint64_t input_layernorm;
-    uint64_t post_attn_layernorm;
-    uint64_t q_norm;
-    uint64_t k_norm;
-    uint64_t q_proj_w;
-    uint64_t q_proj_s;
-    uint64_t k_proj_w;
-    uint64_t k_proj_s;
-    uint64_t v_proj_w;
-    uint64_t v_proj_s;
-    uint64_t o_proj_w;
-    uint64_t o_proj_s;
-    uint64_t mlp_gate_w;
-    uint64_t mlp_gate_s;
-    uint64_t mlp_up_w;
-    uint64_t mlp_up_s;
-    uint64_t mlp_down_w;
-    uint64_t mlp_down_s;
-} DsparkLayerPtrs;
+typedef MmDraftLayerPtrs DsparkLayerPtrs;
 
 extern const DsparkLayerPtrs *st_get_layer(uint32_t gpu, uint32_t layer_idx);
 
@@ -659,8 +641,7 @@ static int ds_ensure_init(void) {
         uint16_t bf = 0u;
         if (g_dspark_conf_b[g])
             bf = *(const volatile uint16_t *)(uintptr_t)g_dspark_conf_b[g];
-        uint32_t f32_bits = (uint32_t)bf << 16;
-        *(volatile uint32_t *)(uintptr_t)g_ds_rt.conf_b_f32[g] = f32_bits;
+        *(volatile uint32_t *)(uintptr_t)g_ds_rt.conf_b_f32[g] = mm_bf16_to_f32_bits(bf);
     }
     if (ds_record_ibs() != 0)
         return -1;

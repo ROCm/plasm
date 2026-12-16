@@ -119,13 +119,13 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .row_ok:
     R4_S_MUL_I32         26, 26, 58                 ; N_total = 6144 * M_pad
-    R4_S_MOV_B32_LIT     35, MM_RES_BYTES           ; 24576
+    R4_S_MOV_B32_LIT     47, MM_ROW_BYTES           ; 12288
+    R4_S_LSHL_B32        35, 47, R_IMM(1)           ; 24576 (MM_RES_BYTES)
     R4_S_MUL_I32         45, 2, 35                  ; s45 = row * 24576 (F32 row offset)
     R4_S_ADD_CO_U32      4, 4, 45
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_ADD_CO_U32      6, 6, 45
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_MOV_B32_LIT     47, MM_ROW_BYTES           ; 12288
     R4_S_MUL_I32         35, 2, 47                  ; row * 12288 (BF16 row offset)
     R4_S_ADD_CO_U32      8, 8, 35
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
@@ -138,13 +138,13 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .row_ok:
     R4_S_LSHL_B32        26, 26, R_IMM(MM_ROW_BITS) ; N_total = 6144 * MM_ROWS
-    R4_S_MOV_B32_LIT     35, MM_RES_BYTES           ; 24576
+    R4_S_MOV_B32_LIT     47, MM_ROW_BYTES           ; 12288
+    R4_S_LSHL_B32        35, 47, R_IMM(1)           ; 24576 (MM_RES_BYTES)
     R4_S_MUL_I32         45, 2, 35                  ; s45 = row * 24576 (F32 row offset)
     R4_S_ADD_CO_U32      4, 4, 45
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_ADD_CO_U32      6, 6, 45
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_MOV_B32_LIT     47, MM_ROW_BYTES           ; 12288
     R4_S_MUL_I32         35, 2, 47                  ; row * 12288 (BF16 row offset)
     R4_S_ADD_CO_U32      8, 8, 35
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
@@ -317,6 +317,7 @@ times (256 - 64) db 0
     ; ------------------------------------------------------------------------
     ; Phase 3: Poll 4 peers + residual add + store g_hidden + sum_sq (6 iters)
     ; ------------------------------------------------------------------------
+    R4_S_MOV_B32         59, R_IMM(0)               ; s59 = per-wave timeout flag
     R4_V_MOV_B32_E32     3, R_IMM(0)                ; v3 = sum_sq
     R4_S_ADD_CO_U32      35, 28, 45                 ; cur_slot_bytes + row_f32_off
     R4_V_ADD_NC_U32_E32  4, 35, 1                   ; v4 = peer 0 offset
@@ -329,11 +330,10 @@ times (256 - 64) db 0
         R4_S_MOV_B32_LIT 39, 98304
     .poll_%[_pi]:
         R4_S_SUB_CO_U32  39, 39, R_IMM(1)
-        R4_S_CMP_EQ_U32  39, R_IMM(0)
-        R4_S_CBRANCH_SCC1 .timed_out
+        R4_S_CBRANCH_SCC1 .poll_timed_out
         %assign _pj 0
         %rep 4
-            G1250_GLOBAL_LOAD_B128_SYS (8 + 4*_pj), (4 + _pj), 30, 0
+            G1250_GLOBAL_LOAD_B128_SYS (8 + 4*_pj), (4 + _pj), 30, (_pi * 4096)
             %assign _pj _pj+1
         %endrep
         R4_S_WAIT_LOADCNT 0
@@ -354,24 +354,32 @@ times (256 - 64) db 0
             R4_V_FMAC_F32_E32 3, R_VSRC(32 + 4*_pi + _pk), (32 + 4*_pi + _pk)
             %assign _pk _pk+1
         %endrep
-        %if _pi < 5
-            %assign _pj 0
-            %rep 4
-                R4_V_ADD_NC_U32_E32 (4 + _pj), 56, (4 + _pj)
-                %assign _pj _pj+1
-            %endrep
-        %endif
         %assign _pi _pi+1
     %endrep
+    R4_S_BRANCH          .after_poll
+.poll_timed_out:
+    R4_S_MOV_B32         59, R_IMM(1)
+.after_poll:
 
     ; ------------------------------------------------------------------------
     ; Phase 4: Optional GemmaRMSNorm directly from VGPRs v[32..55] & v[56..67]
     ; ------------------------------------------------------------------------
     R4_S_CMP_EQ_U32      46, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .norm_phase
+    R4_S_CMP_EQ_U32      59, R_IMM(0)
     R4_S_CBRANCH_SCC1    .done_no_norm
+    R4_S_BRANCH          .timed_out
 
-    ; Reduce sum_sq across Wave32 -> LDS[wave_id*4] (identical to k_rmsnorm_gemma)
+.norm_phase:
+    ; Reduce sum_sq across Wave32 -> LDS[wave_id*4]. Any timed-out wave encodes bit 31
+    ; (s32 = 0x80000000) so all 8 waves meet at R4_S_BARRIER and exit uniformly if any timed out.
     R4_WAVE32_SUM_F32    3, 4
+    R4_S_ADD_CO_U32      36, 32, R_NEG(1)           ; 0x80000000 - 1 = 0x7FFFFFFF
+    R4_V_AND_B32_E32     3, 36, 3                   ; non-timeout sum_sq always has bit 31 = 0
+    R4_S_CMP_EQ_U32      59, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .sum_ok
+    R4_V_MOV_B32_E32     3, 32                      ; timed-out wave marks bit 31 = 1
+.sum_ok:
     R4_V_LSHRREV_B32_E32 8, R_IMM(5), 0             ; wave_id (0..7)
     R4_V_AND_B32_E32     9, R_IMM(31), 0            ; lane (0..31)
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 9
@@ -384,23 +392,29 @@ times (256 - 64) db 0
     R4_S_MOV_B32         S_EXEC_LO, 35
     R4_S_BARRIER
 
-    ; Sum 8 wave partials in identical balanced tree order
+    ; Load all 8 wave partials via two B128 loads; check bit 31 across all 8 waves uniformly!
     R4_V_MOV_B32_E32     10, R_IMM(0)
-    R4_DS_LOAD_B32       4,  10, 0
-    R4_DS_LOAD_B32       5,  10, 4
-    R4_DS_LOAD_B32       6,  10, 8
-    R4_DS_LOAD_B32       7,  10, 12
-    R4_DS_LOAD_B32       8,  10, 16
-    R4_DS_LOAD_B32       9,  10, 20
-    R4_DS_LOAD_B32       11, 10, 24
-    R4_DS_LOAD_B32       12, 10, 28
+    R4_DS_LOAD_B128      4,  10, 0
+    R4_DS_LOAD_B128      8,  10, 16
     R4_S_WAIT_DSCNT      0
+    R4_V_OR_B32_E32      12, R_VSRC(4),  5
+    R4_V_OR_B32_E32      13, R_VSRC(6),  7
+    R4_V_OR_B32_E32      14, R_VSRC(8),  9
+    R4_V_OR_B32_E32      15, R_VSRC(10), 11
+    R4_V_OR_B32_E32      12, R_VSRC(12), 13
+    R4_V_OR_B32_E32      14, R_VSRC(14), 15
+    R4_V_OR_B32_E32      12, R_VSRC(12), 14
+    R4_V_READFIRSTLANE_B32 35, 12
+    R4_S_AND_B32         35, 35, 32
+    R4_S_CBRANCH_SCC1    .timed_out
+
+    ; Sum 8 wave partials in identical balanced tree order
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  5
     R4_V_ADD_F32_E32     6,  R_VSRC(6),  7
     R4_V_ADD_F32_E32     8,  R_VSRC(8),  9
-    R4_V_ADD_F32_E32     11, R_VSRC(11), 12
+    R4_V_ADD_F32_E32     10, R_VSRC(10), 11
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  6
-    R4_V_ADD_F32_E32     8,  R_VSRC(8),  11
+    R4_V_ADD_F32_E32     8,  R_VSRC(8),  10
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  8
 
     ; inv_rms = rsqrt(sum_sq * rcp(6144.0f) + eps) -> v3

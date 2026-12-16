@@ -49,6 +49,10 @@ typedef struct {
     uint32_t mk_seen[4];
     uint32_t mk_cur_slots[4][32];
     uint32_t mk_clr_slots[4][32];
+    uint64_t mk_tok_ptrs[4][32];
+    uint64_t mk_conf_ptrs[4][32];
+    uint64_t mk_conf_b_ptrs[4][32];
+    uint32_t ds_agent_seen[4];
     uint32_t aux_seen[4];
     uint32_t lm_head_seen[4];
     uint32_t lm_head_n_head[4];
@@ -60,6 +64,8 @@ typedef struct {
     uint32_t sim_step;
     int inject_ar_timeout_rank;
     int inject_mk_timeout_rank;
+    int inject_mk_mismatch_rank;
+    uint16_t conf_b_bf16_host[4];
 } MockCtx;
 
 static uint64_t mock_alloc(MockCtx *m, uint64_t sz) {
@@ -125,16 +131,24 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     } else if (kid == T4K_LM_HEAD) {
         m->lm_head_seen[g]++;
         m->lm_head_n_head[g] = u[0x28 / 4];
+    } else if (kid == T4K_DS_ATTN || kid == T4K_DS_ROPE_RING) {
+        if (is_sys == 2)
+            m->ds_agent_seen[g]++;
     } else if (kid == T4K_DS_MARKOV) {
         uint32_t idx = m->mk_seen[g]++;
         CHECK(idx < 32u);
+        CHECK(is_sys == 1);
+        const uint64_t *u64 = (const uint64_t *)(uintptr_t)ka_va;
+        m->mk_tok_ptrs[g][idx] = u64[0];
+        m->mk_conf_ptrs[g][idx] = u64[1];
+        m->mk_conf_b_ptrs[g][idx] = u64[7];
         m->mk_cur_slots[g][idx] = u[0x90 / 4];
         m->mk_clr_slots[g][idx] = u[0x94 / 4];
     }
 }
 
 static void cb_enq(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
-    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 0);
+    record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 2);
 }
 static void cb_enq_nr(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t gx, uint32_t bx, uint32_t l) {
     record_dispatch((MockCtx *)ctx, g, d, k, gx, bx, l, 0);
@@ -163,9 +177,13 @@ static int64_t cb_sync(void *ctx) {
         }
     }
     if (e->sh_ds_out_toks) {
-        uint32_t *dt = (uint32_t *)(uintptr_t)e->sh_ds_out_toks;
-        for (uint32_t i = 0; i < 4u * 7u; i++)
-            dt[i] = 4000u + i;
+        for (uint32_t g = 0; g < e->cfg.n_gpus; g++) {
+            uint32_t *dt = (uint32_t *)(uintptr_t)(e->sh_ds_out_toks + (uint64_t)g * e->ds_out_rank_stride_b);
+            for (uint32_t i = 0; i < 4u * 7u; i++)
+                dt[i] = 4000u + i;
+            if (m->inject_mk_mismatch_rank == (int)g)
+                dt[0] = 9999u;
+        }
     }
     if (m->inject_ar_timeout_rank >= 0) {
         uint32_t *tos = (uint32_t *)(uintptr_t)e->sh_timeout_rec;
@@ -190,6 +208,7 @@ int main(void) {
     memset(&mock, 0, sizeof(mock));
     mock.inject_ar_timeout_rank = -1;
     mock.inject_mk_timeout_rank = -1;
+    mock.inject_mk_mismatch_rank = -1;
     mock.cap = 32768u;
     mock.log = (RecDisp *)calloc(mock.cap, sizeof(RecDisp));
     CHECK(mock.log != NULL);
@@ -292,8 +311,9 @@ int main(void) {
         ecfg.ds_fc[g] = 0x60000000ull + g * 0x1000u;
         ecfg.ds_hidden_norm[g] = 0x61000000ull + g * 0x1000u;
         ecfg.ds_final_norm[g] = 0x62000000ull + g * 0x1000u;
+        mock.conf_b_bf16_host[g] = 0x3E00u; /* 0.125f in BF16 */
         ecfg.ds_conf_w[g] = 0x63000000ull + g * 0x1000u;
-        ecfg.ds_conf_b_f32[g] = 0x64000000ull + g * 0x1000u;
+        ecfg.ds_conf_b_bf16[g] = (uint64_t)(uintptr_t)&mock.conf_b_bf16_host[g];
         ecfg.ds_markov_w1[g] = 0x65000000ull + g * 0x1000u;
         ecfg.ds_markov_w2[g] = 0x66000000ull + g * 0x1000u;
     }
@@ -304,8 +324,6 @@ int main(void) {
     };
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
-    for (unsigned i = 0; i < 32; ++i)
-        CHECK(eng.inv_freq[i] == (float)pow(10000000.0, -(double)i / 32.0));
     mock.eng_ptr = &eng;
 
     /* Verify RoPE inv_freq[0..31] matches exact IEEE-754 10000000^(-2*i/64) bit-for-bit */
@@ -316,6 +334,13 @@ int main(void) {
         memcpy(&exp_bits, &expected, 4);
         CHECK(got_bits == exp_bits);
     }
+#if MM_DSPARK
+    /* Verify 1-element BF16 confidence bias was widened to FP32 in dedicated VRAM buffer */
+    for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(eng.ds_conf_b_f32[g] != ecfg.ds_conf_b_bf16[g]);
+        CHECK(*(const uint32_t *)(uintptr_t)eng.ds_conf_b_f32[g] == 0x3E000000u);
+    }
+#endif
 
     /* Admit C=4 mixed workload: 3 verify-8 decodes (pos 31, 127, 2300) + 1 prefill (18 toks) => M_valid=42, M_pad=48!
      * Also simulate a shared partial page on seq 0 so CoW copy triggers! */
@@ -384,22 +409,32 @@ int main(void) {
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.ar_unfused_seen[g] == 120u + 20u); /* + 2 rounds x 5 draft layers x 2 ARs */
+        CHECK(mock.ds_agent_seen[g] > 0u);            /* draft RoPE/Attn use AGENT fence */
         CHECK(mock.mk_seen[g] == 6u);
         for (uint32_t i = 0; i < 6u; i++) {
             CHECK(mock.mk_cur_slots[g][i] == (i % 3u));
             CHECK(mock.mk_clr_slots[g][i] == ((i + 2u) % 3u));
+            CHECK(mock.mk_conf_b_ptrs[g][i] == eng.ds_conf_b_f32[g]);
+            for (uint32_t h = g + 1u; h < 4u; h++) {
+                CHECK(mock.mk_tok_ptrs[g][i] != mock.mk_tok_ptrs[h][i]);
+                CHECK(mock.mk_conf_ptrs[g][i] != mock.mk_conf_ptrs[h][i]);
+            }
         }
     }
     CHECK(rt.markov_call_idx == 6u);
 
-    /* Verify draft fail-closed on rank-2 AR timeout (-22) and rank-3 Markov timeout (-23) */
+    /* Verify draft fail-closed on rank-2 AR timeout (-22), rank-3 Markov timeout (-23),
+     * and cross-rank draft token disagreement (-24). */
     mock.inject_ar_timeout_rank = 2;
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -22);
     mock.inject_ar_timeout_rank = -1;
     mock.inject_mk_timeout_rank = 3;
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -23);
     mock.inject_mk_timeout_rank = -1;
-    /* Clean draft round after timeout zeros prior timeout records and succeeds */
+    mock.inject_mk_mismatch_rank = 1;
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -24);
+    mock.inject_mk_mismatch_rank = -1;
+    /* Clean draft round after timeout/mismatch zeros prior timeout records and succeeds */
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
 #endif
 

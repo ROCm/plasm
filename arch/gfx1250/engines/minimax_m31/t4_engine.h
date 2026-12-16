@@ -15,6 +15,7 @@
 
 #include "t4_batch.h"
 #include "dspark_host.h"
+#include "mm_common.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -23,16 +24,16 @@ extern "C" {
 #endif
 
 enum {
-    T4_MAX_GPUS = 4,
-    T4_MAX_LAYERS = 60,
-    T4_DRAFT_LAYERS = 5,
-    T4_HIDDEN = 6144,
-    T4_HEAD_DIM = 128,
-    T4_ROW_BYTES = T4_HIDDEN * 2,
-    T4_RES_BYTES = T4_HIDDEN * 4,
+    T4_MAX_GPUS = MM_N_GPUS,
+    T4_MAX_LAYERS = MM_BASE_N_LAYERS,
+    T4_DRAFT_LAYERS = MM_DRAFT_N_LAYERS,
+    T4_HIDDEN = MM_HIDDEN,
+    T4_HEAD_DIM = MM_HEAD_DIM,
+    T4_ROW_BYTES = MM_ROW_BYTES,
+    T4_RES_BYTES = MM_RES_BYTES,
     T4_SCORE_STRIDE_ELEMS = 8192,
     T4_SCORE_STRIDE_BYTES = T4_SCORE_STRIDE_ELEMS * 4,
-    T4_KSLOT_BYTES = 4096,
+    T4_KSLOT_BYTES = MM_KSLOT_BYTES,
 };
 
 /* Kernel slot indices inside each GPU's T4 kernel table (24 slots x 4096 B). */
@@ -109,26 +110,7 @@ typedef struct {
     uint64_t index_cache;
 } T4LayerPtrs;
 
-typedef struct {
-    uint64_t input_layernorm;
-    uint64_t post_attn_layernorm;
-    uint64_t q_norm;
-    uint64_t k_norm;
-    uint64_t q_proj_w;
-    uint64_t q_proj_s;
-    uint64_t k_proj_w;
-    uint64_t k_proj_s;
-    uint64_t v_proj_w;
-    uint64_t v_proj_s;
-    uint64_t o_proj_w;
-    uint64_t o_proj_s;
-    uint64_t mlp_gate_w;
-    uint64_t mlp_gate_s;
-    uint64_t mlp_up_w;
-    uint64_t mlp_up_s;
-    uint64_t mlp_down_w;
-    uint64_t mlp_down_s;
-} T4DraftLayerPtrs;
+typedef MmDraftLayerPtrs T4DraftLayerPtrs;
 
 /* 32-byte per-sequence descriptor for batched draft attention (k_dspark_attn_4096_t4). */
 typedef struct __attribute__((packed)) {
@@ -193,7 +175,7 @@ typedef struct {
     uint64_t ds_hidden_norm[T4_MAX_GPUS];
     uint64_t ds_final_norm[T4_MAX_GPUS];
     uint64_t ds_conf_w[T4_MAX_GPUS];
-    uint64_t ds_conf_b_f32[T4_MAX_GPUS];
+    uint64_t ds_conf_b_bf16[T4_MAX_GPUS]; /* raw 1-element BF16 VRAM address; widened to FP32 at init */
     uint64_t ds_markov_w1[T4_MAX_GPUS];
     uint64_t ds_markov_w2[T4_MAX_GPUS];
 } T4EngineConfig;
@@ -279,14 +261,16 @@ typedef struct {
     uint64_t ds_ar_inbox[T4_MAX_GPUS];
     uint64_t ds_mk_inbox[T4_MAX_GPUS];
     uint64_t ds_mk_wgsync[T4_MAX_GPUS];
+    uint64_t ds_conf_b_f32[T4_MAX_GPUS]; /* dedicated 64 B FP32 VRAM buffer widened from BF16 */
+    uint64_t ds_out_rank_stride_b;       /* cacheline-aligned per-rank output slice stride */
     uint64_t sh_ds_seq_descs[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* T4DsparkSeqDesc[max_reqs] */
     uint64_t sh_ds_ring_ktab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
     uint64_t sh_ds_ring_vtab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
     uint64_t sh_ds_pos;       /* u32[max_rows] */
     uint64_t sh_ds_slots;     /* u32[max_rows] */
-    uint64_t sh_ds_out_toks;  /* u32[max_reqs * 7] */
-    uint64_t sh_ds_out_conf;  /* f32[max_reqs * 7] */
-    uint64_t sh_ds_mk_to;     /* u32[4] */
+    uint64_t sh_ds_out_toks;  /* u32[n_gpus][ds_out_rank_stride_b/4] rank-private */
+    uint64_t sh_ds_out_conf;  /* f32[n_gpus][ds_out_rank_stride_b/4] rank-private */
+    uint64_t sh_ds_mk_to;     /* u32[T4_MAX_GPUS * 4] */
 
     /* Cached RoPE inverse frequencies (32 FP32s) */
     float inv_freq[32];

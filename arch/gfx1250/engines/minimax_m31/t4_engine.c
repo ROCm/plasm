@@ -7,11 +7,17 @@
 #include "t4_engine.h"
 #include "rope.h"
 
-#define T4_KFD_VRAM_PUBLIC 0xB0000001u
-#define T4_RMS_EPS_U32     0x358637BDu /* 1e-6f */
-#define T4_ROUTED_SCALE    0x40000000u /* 2.0f */
-#define T4_LAMPORT_SENT    0x80000000u /* -0.0f */
+#define T4_KFD_VRAM_PUBLIC MM_KFD_VRAM_PUBLIC
+#define T4_RMS_EPS_U32     MM_RMS_EPS_BITS
+#define T4_ROUTED_SCALE    MM_ROUTED_SCALE_BITS
+#define T4_LAMPORT_SENT    MM_LAMPORT_SENTINEL
 #define T4_KARG_RING_BYTES (4u * 1024u * 1024u)
+
+enum {
+    ENG_FENCE_NOREL = 0,
+    ENG_FENCE_SYS   = 1,
+    ENG_FENCE_AGENT = 2,
+};
 
 /* --- Exact GPU Kernel Argument Structs --- */
 
@@ -421,7 +427,7 @@ int t4_validate_packet_desc(uint64_t desc_va, uint64_t ka_va, uint32_t ka_bytes,
 
 static int eng_emit(T4Engine *eng, uint32_t g, uint32_t kid,
                     const void *ka_ptr, uint32_t ka_bytes,
-                    uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes, int is_sys) {
+                    uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes, int fence_mode) {
     if (g >= eng->cfg.n_gpus || kid >= T4K_COUNT)
         return -30;
     uint64_t desc_va = eng->cfg.kcode_va[g][kid];
@@ -431,8 +437,10 @@ static int eng_emit(T4Engine *eng, uint32_t g, uint32_t kid,
                                   grid_x, block_x, lds_bytes);
     if (rc != 0)
         return rc;
-    if (is_sys)
+    if (fence_mode == ENG_FENCE_SYS)
         eng->ops.enqueue_sys(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
+    else if (fence_mode == ENG_FENCE_AGENT)
+        eng->ops.enqueue(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
     else
         eng->ops.enqueue_norel(eng->ops.ctx, g, desc_va, ka_va, grid_x, block_x, lds_bytes);
     return 0;
@@ -557,17 +565,25 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
             eng->ds_cos_tab[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)cos_max * 32u * 4u, T4_KFD_VRAM_PUBLIC);
             eng->ds_sin_tab[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)cos_max * 32u * 4u, T4_KFD_VRAM_PUBLIC);
             eng->ds_ar_inbox[g] = ops->alloc_vram_p2p(ops->ctx, g, ds_ar_inbox_sz);
-            eng->ds_mk_inbox[g] = ops->alloc_vram_p2p(ops->ctx, g, 4096u);
-            eng->ds_mk_wgsync[g] = ops->alloc_vram(ops->ctx, g, 8192u, T4_KFD_VRAM_PUBLIC);
+            eng->ds_mk_inbox[g] = ops->alloc_vram_p2p(ops->ctx, g, MM_MK_INBOX_BYTES);
+            eng->ds_mk_wgsync[g] = ops->alloc_vram(ops->ctx, g, MM_MK_WGSYNC_BYTES, T4_KFD_VRAM_PUBLIC);
+            eng->ds_conf_b_f32[g] = ops->alloc_vram(ops->ctx, g, 64u, T4_KFD_VRAM_PUBLIC);
             if (!eng->ds_ring_k[g] || !eng->ds_ring_v[g] || !eng->ds_ctx_fc[g] ||
                 !eng->ds_ctx_norm[g] || !eng->ds_ctx_k[g] || !eng->ds_ctx_v[g] ||
                 !eng->ds_attn_parts[g] || !eng->ds_cos_tab[g] || !eng->ds_sin_tab[g] ||
-                !eng->ds_ar_inbox[g] || !eng->ds_mk_inbox[g] || !eng->ds_mk_wgsync[g])
+                !eng->ds_ar_inbox[g] || !eng->ds_mk_inbox[g] || !eng->ds_mk_wgsync[g] ||
+                !eng->ds_conf_b_f32[g])
                 return -8;
             eng_fill_u32(eng->ds_ar_inbox[g], (ng == 1u) ? 0x00000000u : T4_LAMPORT_SENT,
                          (size_t)(ds_ar_inbox_sz / 4u));
-            eng_fill_u32(eng->ds_mk_inbox[g], T4_LAMPORT_SENT, 4096u / 4u);
-            eng_fill_u32(eng->ds_mk_wgsync[g], T4_LAMPORT_SENT, 8192u / 4u);
+            eng_fill_u32(eng->ds_mk_inbox[g], T4_LAMPORT_SENT, MM_MK_INBOX_BYTES / 4u);
+            eng_fill_u32(eng->ds_mk_wgsync[g], T4_LAMPORT_SENT, MM_MK_WGSYNC_BYTES / 4u);
+
+            /* Widen 1-element BF16 confidence bias into dedicated FP32 VRAM buffer. */
+            uint16_t bf_cb = 0u;
+            if (cfg->ds_conf_b_bf16[g])
+                bf_cb = *(const volatile uint16_t *)(uintptr_t)cfg->ds_conf_b_bf16[g];
+            *(volatile uint32_t *)(uintptr_t)eng->ds_conf_b_f32[g] = mm_bf16_to_f32_bits(bf_cb);
 
             for (uint32_t dl = 0; dl < T4_DRAFT_LAYERS; dl++) {
                 eng->sh_ds_seq_descs[g][dl] = ops->alloc_shared(ops->ctx, (uint64_t)cfg->max_reqs * sizeof(T4DsparkSeqDesc));
@@ -580,10 +596,11 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     }
 
     if (cfg->enable_dspark) {
+        eng->ds_out_rank_stride_b = ((uint64_t)cfg->max_reqs * T4_DRAFT_K * 4u + 63u) & ~63ull;
         eng->sh_ds_pos = ops->alloc_shared(ops->ctx, (uint64_t)M * 4u);
         eng->sh_ds_slots = ops->alloc_shared(ops->ctx, (uint64_t)M * 4u);
-        eng->sh_ds_out_toks = ops->alloc_shared(ops->ctx, (uint64_t)cfg->max_reqs * T4_DRAFT_K * 4u);
-        eng->sh_ds_out_conf = ops->alloc_shared(ops->ctx, (uint64_t)cfg->max_reqs * T4_DRAFT_K * 4u);
+        eng->sh_ds_out_toks = ops->alloc_shared(ops->ctx, (uint64_t)ng * eng->ds_out_rank_stride_b);
+        eng->sh_ds_out_conf = ops->alloc_shared(ops->ctx, (uint64_t)ng * eng->ds_out_rank_stride_b);
         eng->sh_ds_mk_to = ops->alloc_shared(ops->ctx, 64u);
         if (!eng->sh_ds_pos || !eng->sh_ds_slots || !eng->sh_ds_out_toks ||
             !eng->sh_ds_out_conf || !eng->sh_ds_mk_to)
@@ -1278,7 +1295,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                 ka_fc->x_stride_b = 5u * T4_ROW_BYTES;
                 ka_fc->flags = 1u;
                 rc = eng_emit(eng, g, T4K_DS_FC, ka_fc, sizeof(*ka_fc),
-                              ((H + 63u) >> 6) * c_mtiles * 128u, 128u, 0u, 0);
+                              ((H + 63u) >> 6) * c_mtiles * 128u, 128u, 0u, ENG_FENCE_SYS);
                 if (rc != 0)
                     return rc;
 
@@ -1289,7 +1306,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                 ka_hn->dim = H;
                 ka_hn->eps = T4_RMS_EPS_U32;
                 ka_hn->M_pad = chunk;
-                rc = eng_emit(eng, g, T4K_RMSNORM, ka_hn, sizeof(*ka_hn), chunk * 256u, 256u, 32u, 0);
+                rc = eng_emit(eng, g, T4K_RMSNORM, ka_hn, sizeof(*ka_hn), chunk * 256u, 256u, 32u, ENG_FENCE_NOREL);
                 if (rc != 0)
                     return rc;
 
@@ -1309,7 +1326,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                     ka_ck->out = eng->ds_ctx_k[g]; ka_ck->w = dlp->k_proj_w; ka_ck->s = dlp->k_proj_s;
                     ka_ck->x = eng->ds_ctx_norm[g]; ka_ck->N = kv_dim; ka_ck->K = H; ka_ck->M_pad = chunk;
                     rc = eng_emit(eng, g, T4K_GEMM_LIN_PK, ka_ck, sizeof(*ka_ck),
-                                  (kv_dim / 16u) * c_mtiles * 256u, 256u, 8192u, 0);
+                                  (kv_dim / 16u) * c_mtiles * 256u, 256u, 8192u, ENG_FENCE_AGENT);
                     if (rc != 0)
                         return rc;
 
@@ -1317,7 +1334,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                     ka_cv->out = eng->ds_ctx_v[g]; ka_cv->w = dlp->v_proj_w; ka_cv->s = dlp->v_proj_s;
                     ka_cv->x = eng->ds_ctx_norm[g]; ka_cv->N = kv_dim; ka_cv->K = H; ka_cv->M_pad = chunk;
                     rc = eng_emit(eng, g, T4K_GEMM_LIN_PK, ka_cv, sizeof(*ka_cv),
-                                  (kv_dim / 16u) * c_mtiles * 256u, 256u, 8192u, 0);
+                                  (kv_dim / 16u) * c_mtiles * 256u, 256u, 8192u, ENG_FENCE_AGENT);
                     if (rc != 0)
                         return rc;
 
@@ -1338,7 +1355,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
                     ka_cr->ring_mask = d_mask;
                     ka_cr->flags = 0u;
                     rc = eng_emit(eng, g, T4K_DS_ROPE_RING, ka_cr, sizeof(*ka_cr),
-                                  chunk * cfg->kv_per_gpu * 32u, 32u, 0u, 0);
+                                  chunk * cfg->kv_per_gpu * 32u, 32u, 0u, ENG_FENCE_AGENT);
                     if (rc != 0)
                         return rc;
                 }
@@ -1407,7 +1424,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
         ka_e->tok_ids_ptr = eng->sh_tok_ids;
         ka_e->M_pad = M_draft;
         ka_e->dim = H;
-        rc = eng_emit(eng, g, T4K_EMBED, ka_e, sizeof(*ka_e), M_draft * (H / 256u) * 64u, 64u, 0u, 0);
+        rc = eng_emit(eng, g, T4K_EMBED, ka_e, sizeof(*ka_e), M_draft * (H / 256u) * 64u, 64u, 0u, ENG_FENCE_SYS);
         if (rc != 0)
             return rc;
 
@@ -1424,7 +1441,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_rn->dim = H;
             ka_rn->eps = T4_RMS_EPS_U32;
             ka_rn->M_pad = M_draft;
-            rc = eng_emit(eng, g, T4K_RMSNORM, ka_rn, sizeof(*ka_rn), M_draft * 256u, 256u, 32u, 0);
+            rc = eng_emit(eng, g, T4K_RMSNORM, ka_rn, sizeof(*ka_rn), M_draft * 256u, 256u, 32u, ENG_FENCE_NOREL);
             if (rc != 0)
                 return rc;
 
@@ -1433,7 +1450,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_q->out = eng->q_buf[g]; ka_q->w = dlp->q_proj_w; ka_q->s = dlp->q_proj_s;
             ka_q->x = eng->normed[g]; ka_q->N = q_dim; ka_q->K = H; ka_q->M_pad = M_draft;
             rc = eng_emit(eng, g, T4K_GEMM_LIN_PK, ka_q, sizeof(*ka_q),
-                          (q_dim / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
+                          (q_dim / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_AGENT);
             if (rc != 0)
                 return rc;
 
@@ -1441,7 +1458,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_k->out = eng->k_buf[g]; ka_k->w = dlp->k_proj_w; ka_k->s = dlp->k_proj_s;
             ka_k->x = eng->normed[g]; ka_k->N = kv_dim; ka_k->K = H; ka_k->M_pad = M_draft;
             rc = eng_emit(eng, g, T4K_GEMM_LIN_PK, ka_k, sizeof(*ka_k),
-                          (kv_dim / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
+                          (kv_dim / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_AGENT);
             if (rc != 0)
                 return rc;
 
@@ -1449,7 +1466,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_v->out = eng->v_buf[g]; ka_v->w = dlp->v_proj_w; ka_v->s = dlp->v_proj_s;
             ka_v->x = eng->normed[g]; ka_v->N = kv_dim; ka_v->K = H; ka_v->M_pad = M_draft;
             rc = eng_emit(eng, g, T4K_GEMM_LIN_PK, ka_v, sizeof(*ka_v),
-                          (kv_dim / 16u) * n_m_tiles * 256u, 256u, 8192u, 0);
+                          (kv_dim / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_AGENT);
             if (rc != 0)
                 return rc;
 
@@ -1470,7 +1487,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_rr->ring_mask = d_mask;
             ka_rr->flags = 1u;
             rc = eng_emit(eng, g, T4K_DS_ROPE_RING, ka_rr, sizeof(*ka_rr),
-                          M_draft * (cfg->q_per_gpu + cfg->kv_per_gpu) * 32u, 32u, 0u, 0);
+                          M_draft * (cfg->q_per_gpu + cfg->kv_per_gpu) * 32u, 32u, 0u, ENG_FENCE_AGENT);
             if (rc != 0)
                 return rc;
 
@@ -1489,7 +1506,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_at->n_splits = 1u;
             ka_at->reserved3 = eng->sh_ds_seq_descs[g][dl];
             rc = eng_emit(eng, g, T4K_DS_ATTN, ka_at, sizeof(*ka_at),
-                          M_draft * cfg->q_per_gpu * 32u, 32u, 0u, 0);
+                          M_draft * cfg->q_per_gpu * 32u, 32u, 0u, ENG_FENCE_AGENT);
             if (rc != 0)
                 return rc;
 
@@ -1575,14 +1592,15 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
         t4_next_markov_slot(rt, &cur_slot, &clr_slot);
         for (uint32_t g = 0; g < ng; g++) {
             DsparkMarkovKernarg *ka_mk = (DsparkMarkovKernarg *)karg_alloc(eng, g, sizeof(DsparkMarkovKernarg));
-            ka_mk->draft_tokens_ptr = eng->sh_ds_out_toks + (uint64_t)s * T4_DRAFT_K * 4u;
-            ka_mk->conf_probs_ptr = eng->sh_ds_out_conf + (uint64_t)s * T4_DRAFT_K * 4u;
+            uint64_t r_off = (uint64_t)g * eng->ds_out_rank_stride_b + (uint64_t)s * T4_DRAFT_K * 4u;
+            ka_mk->draft_tokens_ptr = eng->sh_ds_out_toks + r_off;
+            ka_mk->conf_probs_ptr = eng->sh_ds_out_conf + r_off;
             ka_mk->base_logits_ptr = eng->lm_logits[g] + (uint64_t)s * T4_DRAFT_K * cfg->vocab_local * 4u;
             ka_mk->markov_w1_ptr = cfg->ds_markov_w1[g];
             ka_mk->markov_w2_ptr = cfg->ds_markov_w2[g];
             ka_mk->head_hidden_ptr = eng->normed[g] + (uint64_t)s * T4_DRAFT_K * T4_ROW_BYTES;
             ka_mk->conf_w_ptr = cfg->ds_conf_w[g];
-            ka_mk->conf_b_ptr = cfg->ds_conf_b_f32[g];
+            ka_mk->conf_b_ptr = eng->ds_conf_b_f32[g];
             for (uint32_t r = 0; r < ng; r++) {
                 if (r == 0) ka_mk->inbox_p0 = eng->ds_mk_inbox[r];
                 else if (r == 1) ka_mk->inbox_p1 = eng->ds_mk_inbox[r];
@@ -1598,12 +1616,12 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             ka_mk->last_token = seq->pending_anchor;
             ka_mk->my_rank = g;
             ka_mk->tp_size = ng;
-            ka_mk->n_wgs = (ng == 1) ? 1u : 16u;
+            ka_mk->n_wgs = (ng == 1) ? 1u : MM_MK_NWGS;
             ka_mk->cur_slot_idx = cur_slot;
             ka_mk->clr_slot_idx = clr_slot;
             ka_mk->poll_limit = DSPARK_DEFAULT_POLL_LIMIT;
             rc = eng_emit(eng, g, T4K_DS_MARKOV, ka_mk, sizeof(*ka_mk),
-                          ka_mk->n_wgs * 128u, 128u, 2048u, 1);
+                          ka_mk->n_wgs * 128u, 128u, 2048u, ENG_FENCE_SYS);
             if (rc != 0)
                 return rc;
         }
@@ -1622,15 +1640,23 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             return -23;
     }
 
-    /* Copy drafted tokens back into each sequence's state */
-    const volatile uint32_t *out_toks = (const volatile uint32_t *)(uintptr_t)eng->sh_ds_out_toks;
+    /* Copy drafted tokens from rank 0's private slice and verify cross-rank agreement. */
+    const volatile uint32_t *r0_toks = (const volatile uint32_t *)(uintptr_t)eng->sh_ds_out_toks;
     for (uint32_t s = 0; s < n_seqs; s++) {
         uint32_t slot = slots[s];
         T4SeqState *seq = &rt->seqs[slot];
         if (seq->state != T4_SEQ_DECODING)
             continue;
-        for (uint32_t k = 0; k < T4_DRAFT_K; k++)
-            seq->draft_toks[k] = out_toks[s * T4_DRAFT_K + k];
+        for (uint32_t k = 0; k < T4_DRAFT_K; k++) {
+            uint32_t tok = r0_toks[s * T4_DRAFT_K + k];
+            for (uint32_t g = 1u; g < ng; g++) {
+                const volatile uint32_t *rg_toks =
+                    (const volatile uint32_t *)(uintptr_t)(eng->sh_ds_out_toks + (uint64_t)g * eng->ds_out_rank_stride_b);
+                if (rg_toks[s * T4_DRAFT_K + k] != tok)
+                    return -24;
+            }
+            seq->draft_toks[k] = tok;
+        }
     }
     return 0;
 }
