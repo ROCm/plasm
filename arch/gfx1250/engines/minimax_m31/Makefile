@@ -8,7 +8,16 @@ SPX_TP4 ?= 0
 BF16_ACT ?= $(SPX_TP4)
 GROUPED_MOE ?= 0
 CHUNK_GQA ?= 0
+DSPARK ?= 0
 EXTRA_NASM_FLAGS :=
+ifeq ($(DSPARK),1)
+ifneq ($(SPX_TP4)$(BF16_ACT),11)
+$(error DSPARK=1 requires SPX_TP4=1 and BF16_ACT=1)
+endif
+EXTRA_NASM_FLAGS += -DMM_DSPARK
+else ifneq ($(DSPARK),0)
+$(error DSPARK must be 0 or 1)
+endif
 ifeq ($(CHUNK_GQA),1)
 ifneq ($(SPX_TP4)$(BF16_ACT),11)
 $(error CHUNK_GQA=1 requires SPX_TP4=1 and BF16_ACT=1)
@@ -152,14 +161,21 @@ $(BUILD)/minimax_main.o: minimax_main.asm minimax_consts.inc $(ROOT)/arch/gfx125
 $(BUILD)/http_epoll.o: $(ROOT)/serving/http_epoll.asm | $(BUILD)
 	nasm -Wall -Werror -f elf64 $< -o $@
 
-$(BUILD)/serve_c1.o: serve_c1.c $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 | $(BUILD)
-	$(CC) $(EXTRA_NASM_FLAGS) -I$(ROOT)/serving -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+$(BUILD)/serve_c1.o: serve_c1.c dspark_host.h $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 $(BUILD)/.dspark | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) -I$(ROOT)/serving -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+
+$(BUILD)/dspark_host.o: dspark_host.c dspark_host.h | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+
+$(BUILD)/.dspark: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(DSPARK)" ]; then echo "$(DSPARK)" > $@; fi
 
 REPLAY_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -mstackrealign
 $(BUILD)/replay_timeout.o: replay_timeout.c | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
 
-$(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
+DSPARK_OBJS := $(if $(filter 1,$(DSPARK)),$(BUILD)/dspark_host.o)
+$(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(DSPARK_OBJS) $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(CHECK_BINS) $(BUILD)/minimax_m31_kfd
@@ -268,3 +284,17 @@ $(filter-out $(BUILD)/large/k_moe_w4a16_dn.bin,$(CHUNK_MOE_BINS)): $(BUILD)/larg
 $(CHUNK_MOE_BINS): kernels/activation.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(BUILD)/.strict_isa
 	mkdir -p $(@D)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_CHUNK_MOE $(PROJ_FLAGS) -Wall -Werror -f bin $(filter %.asm,$^) -o $@
+
+# Standalone DSpark draft/scoring kernels for ROCjitsu host integration checks.
+DSPARK_WIP_BINS := $(addprefix $(BUILD)/dspark_wip/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_index_score_wmma.bin)
+.PHONY: dspark-kernels
+dspark-kernels: $(DSPARK_WIP_BINS)
+	@for k in $^; do \
+		test "$$(wc -c < $$k)" -le 4096 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+
+$(DSPARK_WIP_BINS): $(BUILD)/dspark_wip/%.bin: kernels/%.asm kernels/b17_common.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(BUILD)/.strict_isa
+	mkdir -p $(@D)
+	nasm $(NASM_INC) -Ikernels/ $(STRICT_NASM_FLAGS) -Wall -Werror -f bin $< -o $@

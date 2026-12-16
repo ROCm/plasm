@@ -1,6 +1,9 @@
 // Single-request loopback backend for serving/openai_proxy.py. The engine owns
 // all KFD queues and keeps the previous sequence's actual KV entries resident.
 #include "plasm_serve.h"
+#ifdef MM_DSPARK
+#include "dspark_host.h"
+#endif
 
 #ifdef MM_SPX_TP4
 #define MAX_SEQ 1048576
@@ -12,6 +15,52 @@
 enum { RX = 65536 + 8 * MAX_SEQ, VOCAB = 200064, EOS = 200020 };
 extern unsigned forward_prompt(const unsigned *ids, unsigned start);
 extern unsigned forward_one_token(unsigned token, unsigned position);
+#ifdef MM_DSPARK
+extern int forward_dspark_draft_7(
+    uint32_t last_token, uint32_t ctx_start, uint32_t ctx_count, uint32_t query_start_pos,
+    uint32_t cur_slot_idx, uint32_t clr_slot_idx, uint32_t poll_limit,
+    uint32_t out_draft[7], float out_conf[7], uint32_t out_timeout[4]);
+extern int forward_verify_8(const uint32_t verify_tokens[8], uint32_t start_pos, uint32_t out_argmax[8]);
+extern void rollback_kv_cache(
+    uint32_t new_valid, uint32_t old_end, uint32_t rolled_back_block, uint32_t block_id);
+
+static DsparkState g_dspark;
+static int g_dspark_ready;
+
+static int serve_dspark_draft_cb(
+    void *ctx, uint32_t last_token, uint32_t ctx_start, uint32_t ctx_count, uint32_t query_start_pos,
+    uint32_t cur_slot_idx, uint32_t clr_slot_idx, uint32_t poll_limit,
+    uint32_t out_draft[7], float out_conf[7], uint32_t out_timeout[4]) {
+    (void)ctx;
+    return forward_dspark_draft_7(
+        last_token, ctx_start, ctx_count, query_start_pos,
+        cur_slot_idx, clr_slot_idx, poll_limit, out_draft, out_conf, out_timeout);
+}
+
+static int serve_dspark_verify_cb(
+    void *ctx, const uint32_t verify_tokens[8], uint32_t start_pos, uint32_t out_argmax[8]) {
+    (void)ctx;
+    return forward_verify_8(verify_tokens, start_pos, out_argmax);
+}
+
+static void serve_dspark_rollback_cb(
+    void *ctx, uint32_t new_valid, uint32_t old_end, uint32_t rolled_back_block, uint32_t block_id) {
+    (void)ctx;
+    rollback_kv_cache(new_valid, old_end, rolled_back_block, block_id);
+}
+
+static uint32_t serve_dspark_fwd1_cb(void *ctx, uint32_t token, uint32_t position) {
+    (void)ctx;
+    return forward_one_token(token, position);
+}
+
+static const DsparkBackendOps g_dspark_ops = {
+    serve_dspark_draft_cb,
+    serve_dspark_verify_cb,
+    serve_dspark_rollback_cb,
+    serve_dspark_fwd1_cb,
+};
+#endif
 extern unsigned g_n_prompt, g_decode_steps;
 extern uint64_t g_durations[5];
 
@@ -187,8 +236,65 @@ static void run(int fd, unsigned max, int ignore) {
         cached[i] = prompt[i];
     unsigned next = forward_prompt(cached, hit);
     valid = g_n_prompt;
+#ifdef MM_DSPARK
+    if (!g_dspark_ready) {
+        dspark_state_init(&g_dspark, MAX_SEQ, EOS, DSPARK_DEFAULT_POLL_LIMIT);
+        g_dspark_ready = 1;
+    }
+    dspark_on_prefill_done(&g_dspark, hit, g_n_prompt);
+#endif
     uint64_t first = now_ns();
     unsigned sent = 0;
+#ifdef MM_DSPARK
+    /* Send prefill token 0 first, then loop speculative 8-row verify + rollback steps. */
+    if (max > 0) {
+        p = str(buf, "data: {\"choices\":[{\"text\":\"");
+        p = str(num(p, next), "\"}]}\n\n");
+        if (send_bytes(fd, buf, p - buf)) {
+            sent++;
+            while (sent < max && !(next == EOS && !ignore)) {
+                uint32_t base_pos = valid;
+                DsparkVerifyResult vr;
+                dspark_decode_step(&g_dspark, &g_dspark_ops, 0, next, &valid, max - sent, &vr);
+                ++g_decode_steps;
+                cached[base_pos] = next;
+                for (uint32_t i = 0; i + 1u < vr.emitted_count; ++i)
+                    cached[base_pos + 1u + i] = vr.emitted_tokens[i];
+                uint32_t kept = 0;
+                int stop = 0;
+                for (uint32_t i = 0; i < vr.emitted_count && sent < max; ++i) {
+                    next = vr.emitted_tokens[i];
+                    p = str(buf, "data: {\"choices\":[{\"text\":\"");
+                    p = str(num(p, next), "\"}]}\n\n");
+                    if (!send_bytes(fd, buf, p - buf)) {
+                        stop = 1;
+                        break;
+                    }
+                    sent++;
+                    kept = i + 1u;
+                    if (next == EOS && !ignore) {
+                        stop = 1;
+                        break;
+                    }
+                }
+                if (stop || sent >= max) {
+                    uint32_t keep_v = base_pos + kept;
+                    if (keep_v < valid) {
+                        uint32_t old_v = valid;
+                        uint32_t bc = (keep_v > 0u) &&
+                                      (((old_v - 1u) / DSPARK_KV_BLOCK_SIZE) >
+                                       ((keep_v - 1u) / DSPARK_KV_BLOCK_SIZE));
+                        valid = keep_v;
+                        g_dspark.pending_ctx_start = base_pos;
+                        g_dspark.pending_ctx_count = kept;
+                        rollback_kv_cache(keep_v, old_v, bc, bc ? (((keep_v - 1u) / DSPARK_KV_BLOCK_SIZE) + 1u) : 0u);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+#else
     while (sent < max) {
         p = str(buf, "data: {\"choices\":[{\"text\":\"");
         p = str(num(p, next), "\"}]}\n\n");
@@ -202,6 +308,7 @@ static void run(int fd, unsigned max, int ignore) {
         next = forward_one_token(next, valid);
         valid++;
     }
+#endif
     uint64_t end = now_ns();
     SEND(fd, "data: [DONE]\n\n");
     p = str(buf, "{\"prompt\":");
@@ -266,6 +373,10 @@ static int handle(int fd) {
         REPLY(fd, "200 OK", "{\"status\":\"ok\",\"max_seq\":" STR(MAX_SEQ) "}");
     } else if (consume(&path, "POST /flush_cache ")) {
         valid = 0;
+#ifdef MM_DSPARK
+        if (g_dspark_ready)
+            dspark_state_reset(&g_dspark);
+#endif
         REPLY(fd, "200 OK", "{}");
     } else if (consume(&path, "POST /shutdown ")) {
         REPLY(fd, "200 OK", "{}");
