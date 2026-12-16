@@ -232,6 +232,10 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
     page_size = 128
     max_pages_req = 32
     layer_stride_b = pool_pages * page_size * head_dim * 2
+    ik_flag = HERE / "build" / ".int8_index_k"
+    int8_ik = ik_flag.exists() and ik_flag.read_text().strip() == "1"
+    ik_page_b = 16896 if int8_ik else (page_size * head_dim * 2)
+    ik_layer_stride_b = ((layer_stride_b >> 1) + (layer_stride_b >> 6)) if int8_ik else layer_stride_b
 
     # 4 sequences: mixed positions crossing 32-split, 128-page, 2048 dense->sparse, and sparse 18+ blocks
     seq_pos = [31, 127, 2044, 2300]
@@ -291,12 +295,22 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         layer_weights_host.append(d)
 
     # Pre-generate per-sequence logical KV/IK history [layer, pos, head_dim]
-    seq_hist_k, seq_hist_v, seq_hist_ik = [], [], []
+    seq_hist_k, seq_hist_v, seq_hist_ik, seq_hist_ik_s = [], [], [], []
     for s in range(4):
         L = seq_pos[s]
         seq_hist_k.append(_f32_to_bf16(rng.standard_normal((n_layers, L, head_dim)).astype(np.float32) * 0.2))
         seq_hist_v.append(_f32_to_bf16(rng.standard_normal((n_layers, L, head_dim)).astype(np.float32) * 0.2))
-        seq_hist_ik.append(_f32_to_bf16(rng.standard_normal((n_layers, L, head_dim)).astype(np.float32) * 0.2))
+        ik_f = rng.standard_normal((n_layers, L, head_dim)).astype(np.float32) * 0.2
+        if int8_ik:
+            amax = np.max(np.abs(ik_f), axis=-1, keepdims=True)
+            sc = (amax / 127.0).astype(np.float32)
+            inv = np.where(amax > 0.0, 127.0 / np.maximum(amax, 1e-30), 0.0)
+            q8 = np.clip(np.rint(ik_f * inv), -127, 127).astype(np.int8)
+            seq_hist_ik.append(q8)
+            seq_hist_ik_s.append(sc[..., 0])
+        else:
+            seq_hist_ik.append(_f32_to_bf16(ik_f))
+            seq_hist_ik_s.append(None)
 
     with RocjitsuKFD() as kfd:
         # Load all real kernels used in the forward pass
@@ -334,7 +348,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         b_lmh = _up(lm_head_w)
         b_kv_k = kfd.alloc(n_layers * layer_stride_b)
         b_kv_v = kfd.alloc(n_layers * layer_stride_b)
-        b_kv_ik = kfd.alloc(n_layers * layer_stride_b)
+        b_kv_ik = kfd.alloc(n_layers * ik_layer_stride_b)
 
         layer_structs = (T4LayerPtrs * n_layers)()
         keep_bufs = [b_embed, b_fnw, b_lmh, b_kv_k, b_kv_v, b_kv_ik]
@@ -356,7 +370,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
                 setattr(lp, w_attr, bw.va); setattr(lp, s_attr, bs.va)
             lp.kv_cache_k = b_kv_k.va + l * layer_stride_b
             lp.kv_cache_v = b_kv_v.va + l * layer_stride_b
-            lp.index_cache = b_kv_ik.va + l * layer_stride_b
+            lp.index_cache = b_kv_ik.va + l * ik_layer_stride_b
             lp.is_moe = 1 if d["is_moe"] else 0
             if d["is_moe"]:
                 for attr, key in (
@@ -509,11 +523,14 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         assert lib.t4_engine_init(eng_mem, ctypes.byref(ecfg), ctypes.byref(ops)) == 0
 
         def run_order(seq_order: list[int], force_cow_seq0: bool = False, anchor_overrides: dict | None = None):
-            # Poison ENTIRE physical KV/IK pool with BF16 NaN (0x7FC0) before every run!
+            # Poison ENTIRE physical KV/IK pool with NaN / non-zero bytes before every run!
             poison = np.full((n_layers, pool_pages, page_size, head_dim), 0x7FC0, dtype=np.uint16)
             b_kv_k.write_bytes(poison.tobytes())
             b_kv_v.write_bytes(poison.tobytes())
-            b_kv_ik.write_bytes(poison.tobytes())
+            if int8_ik:
+                b_kv_ik.write_bytes(np.full(n_layers * ik_layer_stride_b, 0x7F, dtype=np.uint8).tobytes())
+            else:
+                b_kv_ik.write_bytes(poison.tobytes())
 
             rcfg = T4Config(pool_pages, 8, max_pages_req, 64, 32, 8, 200020)
             arena_sz = lib.t4_runtime_arena_bytes(ctypes.byref(rcfg))
@@ -544,7 +561,12 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
                         off = l * layer_stride_b + phys_p * page_size * head_dim * 2
                         b_kv_k.write_bytes(seq_hist_k[orig_s][l, lo:hi].tobytes(), offset=off)
                         b_kv_v.write_bytes(seq_hist_v[orig_s][l, lo:hi].tobytes(), offset=off)
-                        b_kv_ik.write_bytes(seq_hist_ik[orig_s][l, lo:hi].tobytes(), offset=off)
+                        if int8_ik:
+                            ik_blk_off = l * ik_layer_stride_b + phys_p * ik_page_b
+                            b_kv_ik.write_bytes(seq_hist_ik[orig_s][l, lo:hi].tobytes(), offset=ik_blk_off)
+                            b_kv_ik.write_bytes(seq_hist_ik_s[orig_s][l, lo:hi].tobytes(), offset=ik_blk_off + 16384)
+                        else:
+                            b_kv_ik.write_bytes(seq_hist_ik[orig_s][l, lo:hi].tobytes(), offset=off)
                 if force_cow_seq0 and orig_s == 0:
                     # Retain page 0 (ref_cnt=2) so t4_build_step triggers CoW partial-page copy via k_kv_cow_copy!
                     cow_orig_page = lib.t4_get_phys_page(rt_mem, slot, 0)

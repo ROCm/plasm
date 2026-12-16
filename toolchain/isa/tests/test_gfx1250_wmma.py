@@ -103,6 +103,7 @@ def violations(ins):
     minimum = {
         'v_wmma_f32_16x16x32_bf16': 4,
         'v_wmma_f32_16x16x64_fp8_fp8': 1,
+        'v_wmma_i32_16x16x64_iu8': 8,
         'v_wmma_scale_f32_16x16x128_f8f6f4': 1,
     }
     for op in ins.values():

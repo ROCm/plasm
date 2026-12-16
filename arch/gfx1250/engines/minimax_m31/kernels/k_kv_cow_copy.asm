@@ -70,6 +70,39 @@ times (256 - 64) db 0
     ; Add layer_off to k_base (s[4:5]), v_base (s[6:7]), ik_base (s[8:9])
     COW_ADD64            4, 4, 24, 0
     COW_ADD64            6, 6, 24, 0
+%ifdef MM_INT8_INDEX_K
+    ; INT8 IK page = 16896 B (16384 B keys + 512 B FP32 scales) = (33/64) * 32768 B
+    ; ik_layer_off = (layer_off >> 1) + (layer_off >> 6)
+    R4_S_LSHR_B32        30, 24, R_IMM(1)
+    R4_S_LSHL_B32        31, 25, R_IMM(31)
+    R4_S_OR_B32          30, 30, 31
+    R4_S_LSHR_B32        31, 25, R_IMM(1)
+    R4_S_LSHR_B32        32, 24, R_IMM(6)
+    R4_S_LSHL_B32        33, 25, R_IMM(26)
+    R4_S_OR_B32          32, 32, 33
+    R4_S_LSHR_B32        33, 25, R_IMM(6)
+    COW_ADD64            30, 30, 32, 0
+    COW_ADD64            8, 8, 30, 0
+    ; ik_src_off = src_page * 16896 = (src_page << 14) + (src_page << 9)
+    R4_S_LSHL_B32        38, 20, R_IMM(14)
+    R4_S_LSHR_B32        39, 20, R_IMM(18)
+    R4_S_LSHL_B32        30, 20, R_IMM(9)
+    R4_S_LSHR_B32        31, 20, R_IMM(23)
+    COW_ADD64            38, 38, 30, 0
+    COW_ADD64            38, 8, 38, 0               ; s[38:39] = ik_src_blk
+    ; ik_dst_off = dst_page * 16896 = (dst_page << 14) + (dst_page << 9)
+    R4_S_LSHL_B32        40, 21, R_IMM(14)
+    R4_S_LSHR_B32        41, 21, R_IMM(18)
+    R4_S_LSHL_B32        30, 21, R_IMM(9)
+    R4_S_LSHR_B32        31, 21, R_IMM(23)
+    COW_ADD64            40, 40, 30, 0
+    COW_ADD64            40, 8, 40, 0               ; s[40:41] = ik_dst_blk
+    ; Build src/dst pointers for K (s[30:31]/s[32:33]), V (s[34:35]/s[36:37])
+    COW_ADD64            30, 4, 26, 0
+    COW_ADD64            32, 4, 28, 0
+    COW_ADD64            34, 6, 26, 0
+    COW_ADD64            36, 6, 28, 0
+%else
     COW_ADD64            8, 8, 24, 0
 
     ; Build src/dst pointers for K (s[30:31]/s[32:33]), V (s[34:35]/s[36:37]), IK (s[38:39]/s[40:41])
@@ -79,23 +112,57 @@ times (256 - 64) db 0
     COW_ADD64            36, 6, 28, 0
     COW_ADD64            38, 8, 26, 0
     COW_ADD64            40, 8, 28, 0
+%endif
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; v1 = lane * 8 B (32 lanes = 256 B = 1 token)
+%ifdef MM_INT8_INDEX_K
+    R4_V_LSHLREV_B32_E32 8, R_IMM(2), 0             ; v8 = lane * 4 B (32 lanes = 128 B = 1 INT8 IK token)
+    R4_S_MOV_B32_LIT     44, 128                    ; INT8 IK key token stride = 128 B
+%endif
     R4_S_MOV_B32         42, R_IMM(0)               ; t = 0
     R4_S_MOV_B32_LIT     43, 256                    ; token stride = 256 B
 
 .tok_lp:
     R4_GLOBAL_LOAD_B64   2, 1, 30, 0                ; K[t]
     R4_GLOBAL_LOAD_B64   4, 1, 34, 0                ; V[t]
+%ifdef MM_INT8_INDEX_K
+    R4_GLOBAL_LOAD_B32   6, 8, 38, 0                ; IK_i8[t] (128 B)
+%else
     R4_GLOBAL_LOAD_B64   6, 1, 38, 0                ; IK[t]
+%endif
     R4_S_WAIT_LOADCNT    0
     COW_STORE_B64        1, 2, 32
     COW_STORE_B64        1, 4, 36
+%ifdef MM_INT8_INDEX_K
+    R4_GLOBAL_STORE_B32  8, 6, 40, 0                ; IK_i8[t]
+    R4_V_ADD_NC_U32_E32  8, 44, 8                   ; v8 += 128
+%else
     COW_STORE_B64        1, 6, 40
+%endif
     R4_V_ADD_NC_U32_E32  1, 43, 1                   ; v1 += 256
     R4_S_ADD_CO_U32      42, 42, R_IMM(1)
     R4_S_CMP_LT_U32      42, 22
     R4_S_CBRANCH_SCC1    .tok_lp
+
+%ifdef MM_INT8_INDEX_K
+    ; Copy n_tokens (1..127) FP32 scales at offset +16384 in up to 4 Wave32 iterations
+    R4_S_MOV_B32         42, R_IMM(0)               ; base_t = 0
+.sc_lp:
+    R4_V_ADD_NC_U32_E32  9, 42, 0                   ; v9 = base_t + lane
+    R4_V_CMP_GT_U32_E32  22, 9                      ; v9 < n_tokens
+    R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
+    R4_S_CBRANCH_EXECZ   .sc_done
+    R4_V_LSHLREV_B32_E32 10, R_IMM(2), 9            ; (base_t + lane) * 4
+    R4_GLOBAL_LOAD_B32   6, 10, 38, 16384
+    R4_S_WAIT_LOADCNT    0
+    R4_GLOBAL_STORE_B32  10, 6, 40, 16384
+    R4_S_MOV_B32         S_EXEC_LO, 45
+    R4_S_ADD_CO_U32      42, 42, R_IMM(32)
+    R4_S_CMP_LT_U32      42, 22
+    R4_S_CBRANCH_SCC1    .sc_lp
+.sc_done:
+    R4_S_MOV_B32         S_EXEC_LO, 45
+%endif
 
     R4_S_WAIT_STORECNT   0
 .done:

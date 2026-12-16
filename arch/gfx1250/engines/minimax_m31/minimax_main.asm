@@ -3053,6 +3053,13 @@ _start:
 
 %ifdef MM_SPX_TP4
     mov rax,[g_kv_layer_stride_b]
+%ifdef MM_INT8_INDEX_K
+    ; INT8 IK page = 16896 B = (33/64) * 32768 B -> (stride >> 1) + (stride >> 6)
+    mov rdx,rax
+    shr rax,1
+    shr rdx,6
+    add rax,rdx
+%endif
     imul rsi,rax,MM_N_LAYER
     mov edi,ebx
     mov edx,KFD_ALLOC_VRAM_PUBLIC
@@ -3080,6 +3087,12 @@ _start:
     add rdx,rax
     mov [r15 + MiniMaxLayer.kv_cache_v],rdx
 %ifdef MM_SPX_TP4
+%ifdef MM_INT8_INDEX_K
+    mov rdx,rax
+    shr rax,1
+    shr rdx,6
+    add rax,rdx
+%endif
     lea rcx,[g_kv_ik_pool]
     mov rdx,[rcx + rbx*8]
     add rdx,rax
@@ -3113,7 +3126,11 @@ _start:
     mov [r15 + MiniMaxLayer.kv_cache_v],rax
 %ifdef MM_SPX_TP4
     mov edi,ebx
+%ifdef MM_INT8_INDEX_K
+    mov rsi,((SZ_KV_CACHE_LAYER >> 1) + (SZ_KV_CACHE_LAYER >> 6))
+%else
     mov rsi,SZ_KV_CACHE_LAYER
+%endif
     mov edx,KFD_ALLOC_VRAM_PUBLIC
     call kfd_mgpu_alloc_vram
     test rax,rax
