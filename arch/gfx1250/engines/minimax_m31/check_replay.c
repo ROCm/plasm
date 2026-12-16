@@ -207,7 +207,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
 #if MM_DSPARK
         case AUX:
             CHECK(p->grid == M * 1536 && p->block == 64 && !p->lds);
-            CHECK(a[4] == 6144 && a[5] == 61440 && a[6] == position && a[7] == 4095);
+            CHECK(a[4] == 6144 && a[5] == 61440 && a[6] == position && a[7] == 16383);
             aux_taps++;
             break;
 #endif
@@ -353,7 +353,7 @@ static unsigned check_rank(unsigned g) {
 #if MM_DSPARK
         case AUX:
             CHECK(p->grid == rows * 1536 && p->block == 64 && !p->lds);
-            CHECK(a[4] == 6144 && a[5] == 61440 && a[6] == position && a[7] == 4095);
+            CHECK(a[4] == 6144 && a[5] == 61440 && a[6] == position && a[7] == 16383);
             aux_taps++;
             break;
 #endif

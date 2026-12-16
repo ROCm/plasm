@@ -37,7 +37,8 @@ class C1CacheSlot(ctypes.Structure):
     _fields_ = [
         ("tokens", ctypes.POINTER(ctypes.c_uint32)),
         ("valid", ctypes.c_uint32),
-        ("aux_max_pos", ctypes.c_uint32),
+        ("aux_valid_lo", ctypes.c_uint32),
+        ("ds_ring_lo", ctypes.c_uint32),
         ("ds_ring_valid", ctypes.c_uint32),
         ("ds_pending_ctx_start", ctypes.c_uint32),
         ("ds_pending_ctx_count", ctypes.c_uint32),
@@ -68,7 +69,8 @@ class C1CachePlan(ctypes.Structure):
         ("copy_ds_lo", ctypes.c_uint32),
         ("copy_ds_hi", ctypes.c_uint32),
         ("keep_ds_ring_valid", ctypes.c_uint32),
-        ("post_aux_max_pos", ctypes.c_uint32),
+        ("post_aux_valid_lo", ctypes.c_uint32),
+        ("post_ds_ring_lo", ctypes.c_uint32),
         ("switched", ctypes.c_int),
     ]
 
@@ -304,9 +306,9 @@ def test_multislot_target_sparse_gqa_and_draft_attn_bit_exact_parity(emulator, c
     k_ds_attn = kfd.load_kernel(BUILD / "k_dspark_attn_4096.bin")
     k_ds_merge = kfd.load_kernel(BUILD / "k_dspark_attn_merge.bin")
 
-    # Initialize real C1Cache planner (4 slots, max_seq = 8192)
+    # Initialize real C1Cache planner (4 slots, max_seq = 24576)
     n_slots = 4
-    max_seq = 8192
+    max_seq = 24576
     tok_storage = (ctypes.c_uint32 * (n_slots * max_seq))()
     cache = C1Cache()
     assert c1_cache_lib.c1_cache_init(ctypes.byref(cache), tok_storage, n_slots, max_seq) == 0
@@ -527,8 +529,9 @@ def test_multislot_target_sparse_gqa_and_draft_attn_bit_exact_parity(emulator, c
     ds_out_fresh = run_draft_attn(2, prompt_len)
     np.testing.assert_array_equal(ds_out_copied, ds_out_fresh)
 
-    # --- Sub-case B: Source > 4096 tokens ahead of branch point (rings wrapped!) ---
-    # Advance slot 0 to 5200 -> slots [0..1104) of slot 0's circular ds_ring now hold [4096..5200)!
+    # --- Sub-case B1: Backward trim within 16384 physical aux ring (ds_ring wrapped, aux_ring intact!) ---
+    # Advance slot 0 to 5200 -> slots [0..1104) of slot 0's 4096-slot ds_ring now hold [4096..5200),
+    # while slot 0's 16384-slot physical aux_ring STILL retains [0..5200) intact!
     src_len_b = 5200
     long_toks = (ctypes.c_uint32 * src_len_b)(*[100 + i for i in range(src_len_b)])
     plan_grow = C1CachePlan()
@@ -537,6 +540,7 @@ def test_multislot_target_sparse_gqa_and_draft_attn_bit_exact_parity(emulator, c
     c1_cache_lib.c1_cache_begin_prefill(ctypes.byref(cache), ctypes.byref(plan_grow))
     c1_cache_lib.c1_cache_commit_prefill(ctypes.byref(cache), ctypes.byref(plan_grow), long_toks, src_len_b)
     cache.slots[0].ds_ring_valid = src_len_b
+    cache.slots[0].ds_ring_lo = src_len_b - 4096
 
     # Simulate wrapped slot 0 ds_ring: positions [4096..5200) overwrote ring indices [0..1104)!
     wrap_k = bf16_rand((1104, 128))
@@ -549,22 +553,119 @@ def test_multislot_target_sparse_gqa_and_draft_attn_bit_exact_parity(emulator, c
     ds_v_pool.write_array(arr_v)
 
     # Request branches off slot 0 at non-128-aligned lcp = 507 with prompt_len = 600 (<= 4096).
-    # Flush slot 1 first so only slot 0 (wrapped!) matches!
+    # Flush slot 1 first so only slot 0 matches!
     cache.slots[1].valid = 0
     short_branch_len = 600
     short_lcp = 507
     short_toks = (ctypes.c_uint32 * short_branch_len)(
         *[100 + i if i < short_lcp else 80000 + i for i in range(short_branch_len)]
     )
-    plan_b = C1CachePlan()
-    assert c1_cache_lib.c1_cache_plan(ctypes.byref(cache), short_toks, short_branch_len, 1, 1, ctypes.byref(plan_b)) == 0
-    # Because slot 0 wrapped past 507, c1_cache_plan MUST clamp hit = 0 (and copy_ds = empty)!
-    assert plan_b.hit == 0
-    assert plan_b.copy_from_slot == 0xFFFFFFFF
-    assert plan_b.copy_ds_lo == plan_b.copy_ds_hi
-    assert plan_b.keep_ds_ring_valid == 0
+    plan_b1 = C1CachePlan()
+    assert c1_cache_lib.c1_cache_plan(ctypes.byref(cache), short_toks, short_branch_len, 1, 1, ctypes.byref(plan_b1)) == 0
+    # Because physical aux_ring (16384) still holds [0..507), hit stays 507 (ZERO clamp!),
+    # keep_ds_ring_valid == 0 (ds_ring wrapped!), and aux [0..507) is copied for draft reprojection!
+    assert plan_b1.hit == short_lcp
+    assert plan_b1.copy_from_slot == 0
+    assert plan_b1.copy_aux_lo == 0 and plan_b1.copy_aux_hi == short_lcp
+    assert plan_b1.copy_ds_lo == plan_b1.copy_ds_hi
+    assert plan_b1.keep_ds_ring_valid == 0
+    assert plan_b1.post_aux_valid_lo == 0
 
-    # Verify that an UNCLAMPED naive copy of slot 0's wrapped ds_ring WOULD disagree with fresh slot 2!
+    # Verify that an UNCLAMPED naive read of slot 0's wrapped ds_ring WOULD disagree with fresh slot 2!
     naive_ds_out = run_draft_attn(0, short_branch_len)
     fresh_ds_out_b = run_draft_attn(2, short_branch_len)
     assert not np.array_equal(naive_ds_out, fresh_ds_out_b), "Wrapped slot 0 must differ from fresh prefill"
+
+    # --- Sub-case B2: Deep backward trim past 16384 physical aux ring (MUST still clamp safely!) ---
+    deep_len = 22000
+    deep_toks = (ctypes.c_uint32 * deep_len)(*[100 + i for i in range(deep_len)])
+    plan_deep = C1CachePlan()
+    assert c1_cache_lib.c1_cache_plan(ctypes.byref(cache), deep_toks, deep_len, 1, 1, ctypes.byref(plan_deep)) == 0
+    assert plan_deep.slot == 0
+    c1_cache_lib.c1_cache_begin_prefill(ctypes.byref(cache), ctypes.byref(plan_deep))
+    c1_cache_lib.c1_cache_commit_prefill(ctypes.byref(cache), ctypes.byref(plan_deep), deep_toks, deep_len)
+    cache.slots[0].ds_ring_valid = deep_len
+    cache.slots[0].ds_ring_lo = deep_len - 4096
+    assert cache.slots[0].aux_valid_lo == deep_len - 16384
+
+    plan_b2 = C1CachePlan()
+    assert c1_cache_lib.c1_cache_plan(ctypes.byref(cache), short_toks, short_branch_len, 1, 1, ctypes.byref(plan_b2)) == 0
+    # Because aux_ring (16384) wrapped past 507 (aux_valid_lo = 5616 > 0), MUST clamp hit = 0!
+    assert plan_b2.hit == 0
+    assert plan_b2.copy_from_slot == 0xFFFFFFFF
+    assert plan_b2.copy_aux_lo == plan_b2.copy_aux_hi
+    assert plan_b2.copy_ds_lo == plan_b2.copy_ds_hi
+    assert plan_b2.keep_ds_ring_valid == 0
+
+
+def test_aux_capture_16384_wrap_and_prefix_copy_parity(emulator):
+    """Verify k_aux_capture_bf16 with ring_mask=16383 at slot 16383->0 and 16384 wrap D2D copy."""
+    if not (BUILD / "k_aux_capture_bf16.bin").exists():
+        pytest.skip("Build with SPX_TP4=1 BF16_ACT=1 DSPARK=1 first")
+
+    kfd = emulator
+    k_aux = kfd.load_kernel(BUILD / "k_aux_capture_bf16.bin")
+    k_copy = kfd.load_kernel(BUILD / "k_prefix_copy.bin")
+
+    aux_slots = 16384
+    row_bytes = 5 * 6144 * 2  # 61440 B per token
+    tap_bytes = 6144 * 2      # 12288 B per tap
+    total_bytes = aux_slots * row_bytes  # 1,006,632,960 B (< 1 GiB)
+
+    # Allocate 16384-slot physical aux ring (lazy virtual pages; only touched slots fault)
+    aux_src = kfd.alloc(total_bytes)
+    aux_dst = kfd.alloc(total_bytes)
+
+    rng = np.random.default_rng(16384)
+    src_f32_16383 = (rng.standard_normal(6144) * 0.5).astype(np.float32)
+    src_f32_16384 = (rng.standard_normal(6144) * 0.5).astype(np.float32)
+
+    def f32_to_bf16_rne(arr):
+        u = arr.view(np.uint32)
+        lsb = (u >> 16) & 1
+        return ((u + 0x7FFF + lsb) >> 16).astype(np.uint16)
+
+    b_in0 = kfd.alloc(6144 * 4)
+    b_in1 = kfd.alloc(6144 * 4)
+    b_in0.write_array(src_f32_16383)
+    b_in1.write_array(src_f32_16384)
+
+    # Capture tap 3 at pos=16383 (ring slot 16383, byte offset 16383*61440 = 0x3BFF1000)
+    # and pos=16384 (ring slot 0, wrapped!) with ring_mask = 16383!
+    tap_idx = 3
+    for pos, b_in in [(16383, b_in0), (16384, b_in1)]:
+        ka = struct.pack("<2Q4I", aux_src.va + tap_idx * tap_bytes, b_in.va, 6144, row_bytes, pos, 16383)
+        kfd.dispatch(k_aux, ka, grid_x=(6144 // 4), block_x=64, lds_bytes=0)
+
+    exp_16383 = f32_to_bf16_rne(src_f32_16383)
+    exp_16384 = f32_to_bf16_rne(src_f32_16384)
+
+    got_src_16383 = np.frombuffer(
+        aux_src.read_bytes(tap_bytes, offset=16383 * row_bytes + tap_idx * tap_bytes), dtype=np.uint16
+    )
+    got_src_0 = np.frombuffer(
+        aux_src.read_bytes(tap_bytes, offset=0 * row_bytes + tap_idx * tap_bytes), dtype=np.uint16
+    )
+    np.testing.assert_array_equal(got_src_16383, exp_16383)
+    np.testing.assert_array_equal(got_src_0, exp_16384)
+
+    # Now copy [16383..16385) across the 16384 physical ring wrap into aux_dst via k_prefix_copy.bin!
+    rows_per_tok = 240
+    for tok_start, tok_cnt in [(16383, 1), (0, 1)]:
+        start_r = tok_start * rows_per_tok
+        total_r = tok_cnt * rows_per_tok
+        n_chunks = (total_r + 1023) // 1024
+        ka = _pack_prefix_copy_ka(
+            aux_src.va, aux_dst.va, 0, 0, 0, 0,
+            0, n_chunks, 1, start_r, total_r, 1024,
+        )
+        kfd.dispatch(k_copy, ka, grid_x=n_chunks * 32, block_x=32, lds_bytes=0)
+
+    got_dst_16383 = np.frombuffer(
+        aux_dst.read_bytes(tap_bytes, offset=16383 * row_bytes + tap_idx * tap_bytes), dtype=np.uint16
+    )
+    got_dst_0 = np.frombuffer(
+        aux_dst.read_bytes(tap_bytes, offset=0 * row_bytes + tap_idx * tap_bytes), dtype=np.uint16
+    )
+    np.testing.assert_array_equal(got_dst_16383, exp_16383)
+    np.testing.assert_array_equal(got_dst_0, exp_16384)

@@ -368,8 +368,11 @@ static void run(int fd, unsigned max, int ignore) {
                 dspark_decode_step(&g_dspark, &g_dspark_ops, 0, next, &valid, max - sent, &vr);
                 ++g_decode_steps;
                 uint32_t written_end = vr.used_fallback ? (base_pos + 1u) : (base_pos + DSPARK_VERIFY_ROWS);
-                if (written_end > slot->aux_max_pos)
-                    slot->aux_max_pos = written_end;
+                if (written_end > C1_AUX_RING_SLOTS) {
+                    uint32_t wlo = written_end - C1_AUX_RING_SLOTS;
+                    if (wlo > slot->aux_valid_lo)
+                        slot->aux_valid_lo = wlo;
+                }
                 cached[base_pos] = next;
                 for (uint32_t i = 0; i + 1u < vr.emitted_count; ++i)
                     cached[base_pos + 1u + i] = vr.emitted_tokens[i];
@@ -409,6 +412,11 @@ static void run(int fd, unsigned max, int ignore) {
     }
     slot->valid = valid;
     slot->ds_ring_valid = g_dspark.ring_valid;
+    if (g_dspark.ring_valid > C1_DSPARK_WINDOW) {
+        uint32_t dlo = g_dspark.ring_valid - C1_DSPARK_WINDOW;
+        if (dlo > slot->ds_ring_lo)
+            slot->ds_ring_lo = dlo;
+    }
     slot->ds_pending_ctx_start = g_dspark.pending_ctx_start;
     slot->ds_pending_ctx_count = g_dspark.pending_ctx_count;
 #else
@@ -426,8 +434,11 @@ static void run(int fd, unsigned max, int ignore) {
         valid++;
     }
     slot->valid = valid;
-    if (valid > slot->aux_max_pos)
-        slot->aux_max_pos = valid;
+    if (valid > C1_AUX_RING_SLOTS) {
+        uint32_t wlo = valid - C1_AUX_RING_SLOTS;
+        if (wlo > slot->aux_valid_lo)
+            slot->aux_valid_lo = wlo;
+    }
 #endif
     uint64_t end = now_ns();
     SEND(fd, "data: [DONE]\n\n");

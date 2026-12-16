@@ -270,7 +270,7 @@ int main(void) {
         assert(g_last_block == -1 && g_last_splits == -1);
     }
 
-    /* 4. Exercise c1_kv_copy_prefix_gpu on non-128-aligned KV + wrapping AUX + wrapping DS ring!
+    /* 4. Exercise c1_kv_copy_prefix_gpu on non-128-aligned KV + 16384-wrapping AUX + 4096-wrapping DS ring!
      *    First call runs c1_copy_ensure_init() — verifies C1_KFD_VRAM_EXEC has KFD_MEM_PUBLIC! */
     C1CachePlan plan;
     memset(&plan, 0, sizeof(plan));
@@ -278,10 +278,10 @@ int main(void) {
     plan.copy_from_slot = 0u;
     plan.hit = 25001u;
     plan.copy_kv_tokens = 25001u;
-    plan.copy_aux_lo = 4050u;
-    plan.copy_aux_hi = 4135u; /* wraps 4096: [4050..4096) + [0..39) */
+    plan.copy_aux_lo = 16300u;
+    plan.copy_aux_hi = 16450u; /* wraps 16384: [16300..16384) (84) + [0..66) (66) */
     plan.copy_ds_lo = 4050u;
-    plan.copy_ds_hi = 4135u;  /* wraps 4096: [4050..4096) + [0..39) */
+    plan.copy_ds_hi = 4135u;   /* wraps 4096: [4050..4096) (46) + [0..39) (39) */
     plan.keep_ds_ring_valid = 4135u;
 
     g_n_disps = 0u;
@@ -303,14 +303,19 @@ int main(void) {
 
         const CopyKaCheck *ka_aux1 = (const CopyKaCheck *)(uintptr_t)g_disps[g * 5u + 1u].ka_va;
         const CopyKaCheck *ka_aux2 = (const CopyKaCheck *)(uintptr_t)g_disps[g * 5u + 2u].ka_va;
-        assert(ka_aux1->n_layers == 1u && ka_aux1->start_row == 4050u * 240u && ka_aux1->total_rows == 46u * 240u);
-        assert(ka_aux2->n_layers == 1u && ka_aux2->start_row == 0u && ka_aux2->total_rows == 39u * 240u);
+        assert(ka_aux1->n_layers == 1u && ka_aux1->start_row == 16300u * 240u && ka_aux1->total_rows == 84u * 240u);
+        assert(ka_aux2->n_layers == 1u && ka_aux2->start_row == 0u && ka_aux2->total_rows == 66u * 240u);
 
         const CopyKaCheck *ka_ds1 = (const CopyKaCheck *)(uintptr_t)g_disps[g * 5u + 3u].ka_va;
         const CopyKaCheck *ka_ds2 = (const CopyKaCheck *)(uintptr_t)g_disps[g * 5u + 4u].ka_va;
         assert(ka_ds1->n_layers == 5u && ka_ds1->start_row == 4050u && ka_ds1->total_rows == 46u);
         assert(ka_ds2->n_layers == 5u && ka_ds2->start_row == 0u && ka_ds2->total_rows == 39u);
     }
+
+    /* 5. Exercise forward_dspark_draft_7 multichunk wrap across the 16384 physical aux boundary! */
+    g_n_disps = 0u;
+    assert(forward_dspark_draft_7(42u, 16380u, 8u, 16388u, 1u, 0u, 1024u, out_d, out_c, out_to) == 0);
+    assert(g_n_disps > 0u); /* Took multichunk path cleanly across 16384 wrap without touching PROT_NONE! */
 
     printf("PASS: test_c1_prot_none_cpu (prot_none_allocs=%u, public_allocs=%u, copy_disps=%u)\n",
            g_prot_none_allocs, g_public_allocs, g_n_disps);

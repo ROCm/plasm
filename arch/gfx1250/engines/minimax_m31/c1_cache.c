@@ -31,11 +31,24 @@ static uint32_t c1_pick_victim(const C1Cache *c, uint32_t exclude_slot) {
 
 static void c1_clear_slot(C1CacheSlot *s) {
     s->valid = 0u;
-    s->aux_max_pos = 0u;
+    s->aux_valid_lo = 0u;
+    s->ds_ring_lo = 0u;
     s->ds_ring_valid = 0u;
     s->ds_pending_ctx_start = 0u;
     s->ds_pending_ctx_count = 0u;
     s->in_prefill = 0u;
+}
+
+static uint32_t c1_slot_aux_lo(const C1CacheSlot *s) {
+    uint32_t wrap = (s->valid > C1_AUX_RING_SLOTS) ? (s->valid - C1_AUX_RING_SLOTS) : 0u;
+    uint32_t lo = (s->aux_valid_lo > wrap) ? s->aux_valid_lo : wrap;
+    return (lo <= s->valid) ? lo : s->valid;
+}
+
+static uint32_t c1_slot_ds_lo(const C1CacheSlot *s, uint32_t ds_valid) {
+    uint32_t wrap = (ds_valid > C1_DSPARK_WINDOW) ? (ds_valid - C1_DSPARK_WINDOW) : 0u;
+    uint32_t lo = (s->ds_ring_lo > wrap) ? s->ds_ring_lo : wrap;
+    return (lo <= ds_valid) ? lo : ds_valid;
 }
 
 int c1_cache_init(C1Cache *c, uint32_t *token_storage, uint32_t n_slots, uint32_t max_seq) {
@@ -69,6 +82,7 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
     if (!c || !prompt || prompt_len == 0u || prompt_len > c->max_seq || !out)
         return -1;
 
+    uint32_t wrap_lo = (prompt_len > C1_AUX_RING_SLOTS) ? (prompt_len - C1_AUX_RING_SLOTS) : 0u;
     out->slot = 0u;
     out->hit = 0u;
     out->computed = prompt_len;
@@ -79,7 +93,8 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
     out->copy_ds_lo = 0u;
     out->copy_ds_hi = 0u;
     out->keep_ds_ring_valid = 0u;
-    out->post_aux_max_pos = prompt_len;
+    out->post_aux_valid_lo = wrap_lo;
+    out->post_ds_ring_lo = 0u;
     out->switched = 0;
 
     /* Always recompute at least the last prompt token so final logits are produced. */
@@ -88,6 +103,7 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
     uint32_t best_s = 0u;
     uint32_t best_lcp = 0u;
     uint32_t best_eff_hit = 0u;
+    uint32_t best_kds = 0u;
     int found = 0;
 
     for (uint32_t s = 0u; s < c->n_slots; s++) {
@@ -97,34 +113,42 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
         if (lcp == 0u)
             continue;
         uint32_t eff = lcp;
+        uint32_t kds = 0u;
         if (has_dspark && eff > need_lo) {
             uint32_t sv = c->slots[s].valid;
-            uint32_t sax = (c->slots[s].aux_max_pos >= sv) ? c->slots[s].aux_max_pos : sv;
             uint32_t sds = (c->slots[s].ds_ring_valid <= sv) ? c->slots[s].ds_ring_valid : sv;
-            uint32_t dlo = (sds > C1_DSPARK_WINDOW) ? (sds - C1_DSPARK_WINDOW) : 0u;
-            uint32_t alo = (sax > C1_DSPARK_WINDOW) ? (sax - C1_DSPARK_WINDOW) : 0u;
-            uint32_t kds = (sds > need_lo && dlo <= need_lo) ? ((eff < sds) ? eff : sds) : 0u;
+            uint32_t dlo = c1_slot_ds_lo(&c->slots[s], sds);
+            uint32_t alo = c1_slot_aux_lo(&c->slots[s]);
+            if (sds > need_lo && dlo <= need_lo)
+                kds = (eff < sds) ? eff : sds;
             uint32_t aneed = (kds > need_lo) ? kds : need_lo;
-            if (eff > aneed && alo > aneed)
+            if (eff > aneed && alo > aneed) {
                 eff = need_lo;
+                kds = 0u;
+            }
         }
         int better = !found || (eff > best_eff_hit);
         if (!better && eff == best_eff_hit) {
             if (lcp > best_lcp)
                 better = 1;
             else if (lcp == best_lcp) {
-                int cont_cur = (c->slots[s].valid == lcp);
-                int cont_best = (c->slots[best_s].valid == best_lcp);
-                if (cont_cur != cont_best)
-                    better = cont_cur;
-                else if (c->slots[s].last_used > c->slots[best_s].last_used)
+                if (kds > best_kds)
                     better = 1;
+                else if (kds == best_kds) {
+                    int cont_cur = (c->slots[s].valid == lcp);
+                    int cont_best = (c->slots[best_s].valid == best_lcp);
+                    if (cont_cur != cont_best)
+                        better = cont_cur;
+                    else if (c->slots[s].last_used > c->slots[best_s].last_used)
+                        better = 1;
+                }
             }
         }
         if (better) {
             best_s = s;
             best_lcp = lcp;
             best_eff_hit = eff;
+            best_kds = kds;
             found = 1;
         }
     }
@@ -135,15 +159,17 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
         out->computed = prompt_len;
         out->copy_from_slot = C1_NO_COPY;
         out->keep_ds_ring_valid = 0u;
-        out->post_aux_max_pos = prompt_len;
+        out->post_aux_valid_lo = wrap_lo;
+        out->post_ds_ring_lo = 0u;
         out->switched = (out->slot != c->active_slot) ? 1 : 0;
         return 0;
     }
 
     const C1CacheSlot *src = &c->slots[best_s];
     uint32_t src_valid = src->valid;
-    uint32_t src_aux_max = (src->aux_max_pos >= src_valid) ? src->aux_max_pos : src_valid;
     uint32_t src_ds_valid = (src->ds_ring_valid <= src_valid) ? src->ds_ring_valid : src_valid;
+    uint32_t src_ds_lo = c1_slot_ds_lo(src, src_ds_valid);
+    uint32_t src_aux_lo = c1_slot_aux_lo(src);
     uint32_t tail_lost = (src_valid > best_lcp) ? (src_valid - best_lcp) : 0u;
     int has_free = 0;
     for (uint32_t s = 0u; s < c->n_slots; s++) {
@@ -161,7 +187,8 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
         out->computed = prompt_len;
         out->copy_from_slot = C1_NO_COPY;
         out->keep_ds_ring_valid = 0u;
-        out->post_aux_max_pos = prompt_len;
+        out->post_aux_valid_lo = wrap_lo;
+        out->post_ds_ring_lo = 0u;
         out->switched = (out->slot != c->active_slot) ? 1 : 0;
         return 0;
     }
@@ -169,24 +196,22 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
     uint32_t target = deep_branch ? c1_pick_victim(c, best_s) : best_s;
     uint32_t hit = best_lcp;
     uint32_t keep_ds = 0u;
-    uint32_t ds_ring_lo = (src_ds_valid > C1_DSPARK_WINDOW) ? (src_ds_valid - C1_DSPARK_WINDOW) : 0u;
-    uint32_t src_aux_lo = (src_aux_max > C1_DSPARK_WINDOW) ? (src_aux_max - C1_DSPARK_WINDOW) : 0u;
 
     if (has_dspark) {
         if (hit > need_lo) {
-            if (src_ds_valid > need_lo && ds_ring_lo <= need_lo) {
+            if (src_ds_valid > need_lo && src_ds_lo <= need_lo) {
                 keep_ds = (hit < src_ds_valid) ? hit : src_ds_valid;
             }
             uint32_t aux_need_lo = (keep_ds > need_lo) ? keep_ds : need_lo;
-            /* If the source aux ring already wrapped past the earliest row needed
-             * for draft context projection, clamp hit to need_lo so prefill freshly
-             * populates all min(prompt_len, 4096) aux and draft ring rows. */
+            /* If the source physical aux ring no longer retains rows back to aux_need_lo,
+             * clamp hit to need_lo so prefill freshly populates all min(prompt_len, 4096)
+             * aux and draft ring rows. Logical draft attention window stays strictly 4096. */
             if (hit > aux_need_lo && src_aux_lo > aux_need_lo) {
                 hit = need_lo;
                 keep_ds = 0u;
             }
         } else {
-            /* Prefill recomputes >= 4096 rows, replacing the entire aux/draft window. */
+            /* Prefill recomputes >= 4096 rows, replacing the entire draft window. */
             keep_ds = 0u;
         }
     }
@@ -201,31 +226,46 @@ int c1_cache_plan(const C1Cache *c, const uint32_t *prompt, uint32_t prompt_len,
         if (hit > 0u) {
             out->copy_from_slot = best_s;
             out->copy_kv_tokens = hit;
-            if (has_dspark && hit > need_lo) {
+            if (has_dspark) {
                 if (keep_ds > need_lo) {
                     out->copy_ds_lo = need_lo;
                     out->copy_ds_hi = keep_ds;
+                    out->post_ds_ring_lo = need_lo;
+                } else {
+                    out->post_ds_ring_lo = 0u;
                 }
-                uint32_t aux_copy_start = (src_aux_lo > need_lo) ? src_aux_lo : need_lo;
-                if (hit > aux_copy_start) {
+                /* Copy intact source aux rows up to C1_AUX_COPY_MAX (never below src_aux_lo
+                 * or wrap_lo). The child inherits ONLY the actually copied interval plus
+                 * newly prefilled [hit .. prompt_len). */
+                uint32_t want_lo = (hit > C1_AUX_COPY_MAX) ? (hit - C1_AUX_COPY_MAX) : 0u;
+                uint32_t aux_copy_start = src_aux_lo;
+                if (want_lo > aux_copy_start)
+                    aux_copy_start = want_lo;
+                if (wrap_lo > aux_copy_start)
+                    aux_copy_start = wrap_lo;
+                if (aux_copy_start < hit) {
                     out->copy_aux_lo = aux_copy_start;
                     out->copy_aux_hi = hit;
+                    out->post_aux_valid_lo = aux_copy_start;
+                } else {
+                    out->post_aux_valid_lo = (hit > wrap_lo) ? hit : wrap_lo;
                 }
-                out->post_aux_max_pos = (src_aux_lo > need_lo && src_aux_max > prompt_len)
-                                        ? src_aux_max : prompt_len;
             } else {
-                out->post_aux_max_pos = prompt_len;
+                out->post_aux_valid_lo = (hit > wrap_lo) ? hit : wrap_lo;
+                out->post_ds_ring_lo = 0u;
             }
         } else {
             out->copy_from_slot = C1_NO_COPY;
-            out->post_aux_max_pos = prompt_len;
+            out->post_aux_valid_lo = wrap_lo;
+            out->post_ds_ring_lo = 0u;
         }
     } else {
         out->copy_from_slot = C1_NO_COPY;
-        if (hit <= need_lo || prompt_len >= src_aux_max) {
-            out->post_aux_max_pos = prompt_len;
+        out->post_ds_ring_lo = (keep_ds > 0u) ? src_ds_lo : 0u;
+        if (hit > 0u && src_aux_lo <= hit) {
+            out->post_aux_valid_lo = (src_aux_lo > wrap_lo) ? src_aux_lo : wrap_lo;
         } else {
-            out->post_aux_max_pos = src_aux_max;
+            out->post_aux_valid_lo = (hit > wrap_lo) ? hit : wrap_lo;
         }
     }
     return 0;
@@ -248,8 +288,10 @@ void c1_cache_commit_prefill(C1Cache *c, const C1CachePlan *plan,
     for (uint32_t i = copy_start; i < prompt_len; i++)
         dst->tokens[i] = prompt[i];
     dst->valid = prompt_len;
-    dst->aux_max_pos = (plan->post_aux_max_pos >= prompt_len) ? plan->post_aux_max_pos : prompt_len;
+    dst->aux_valid_lo = (plan->post_aux_valid_lo <= prompt_len) ? plan->post_aux_valid_lo : prompt_len;
     dst->ds_ring_valid = plan->keep_ds_ring_valid;
+    dst->ds_ring_lo = (plan->post_ds_ring_lo <= plan->keep_ds_ring_valid)
+                      ? plan->post_ds_ring_lo : plan->keep_ds_ring_valid;
     dst->ds_pending_ctx_start = 0u;
     dst->ds_pending_ctx_count = 0u;
     dst->in_prefill = 0u;
@@ -579,17 +621,17 @@ int c1_kv_copy_prefix_gpu(const C1CachePlan *plan) {
         idx++;
 
 #ifdef MM_DSPARK
-        /* 2. Target 5-tap auxiliary ring copy (1 plane, 1-2 linear segments if ring wraps). */
+        /* 2. Target 5-tap auxiliary ring copy (1 plane, 1-2 linear segments if 16384-slot ring wraps). */
         if (plan->copy_aux_hi > plan->copy_aux_lo) {
             uint64_t aux_src = g_c1_aux_slots[g * C1_MAX_CACHE_SLOTS + src_slot];
             uint64_t aux_dst = g_c1_aux_slots[g * C1_MAX_CACHE_SLOTS + dst_slot];
             if (aux_src && aux_dst) {
                 uint32_t rem = plan->copy_aux_hi - plan->copy_aux_lo;
-                if (rem > C1_DSPARK_WINDOW)
-                    rem = C1_DSPARK_WINDOW;
-                uint32_t cur = plan->copy_aux_lo & (C1_DSPARK_WINDOW - 1u);
+                if (rem > C1_AUX_RING_SLOTS)
+                    rem = C1_AUX_RING_SLOTS;
+                uint32_t cur = plan->copy_aux_lo & C1_AUX_RING_MASK;
                 while (rem > 0u && idx < C1_MAX_DISPATCH_KA) {
-                    uint32_t seg = C1_DSPARK_WINDOW - cur;
+                    uint32_t seg = C1_AUX_RING_SLOTS - cur;
                     if (seg > rem)
                         seg = rem;
                     uint32_t start_r = cur * C1_AUX_ROWS_PER_TOK;
@@ -604,7 +646,7 @@ int c1_kv_copy_prefix_gpu(const C1CachePlan *plan) {
                     launches[g][idx].ka_va = ka_va;
                     launches[g][idx].grid_x = chunks * 32u;
                     idx++;
-                    cur = (cur + seg) & (C1_DSPARK_WINDOW - 1u);
+                    cur = (cur + seg) & C1_AUX_RING_MASK;
                     rem -= seg;
                 }
             }

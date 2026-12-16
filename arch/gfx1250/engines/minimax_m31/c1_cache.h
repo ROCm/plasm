@@ -23,6 +23,9 @@ enum {
     C1_PREFILL_CANCELLED = 0xFFFFFFFFu,
     C1_BRANCH_TAIL_THRESHOLD = 2048u,
     C1_DSPARK_WINDOW = 4096u,
+    C1_AUX_RING_SLOTS = 16384u,
+    C1_AUX_RING_MASK = 16383u,
+    C1_AUX_COPY_MAX = 8192u,
     C1_KV_COPY_CHUNK = 1024u,
     C1_DS_COPY_CHUNK = 256u,
     C1_AUX_ROWS_PER_TOK = 240u, /* 5 taps * 6144 BF16 * 2 B / 256 B = 240 */
@@ -31,7 +34,8 @@ enum {
 typedef struct {
     uint32_t *tokens;
     uint32_t valid;
-    uint32_t aux_max_pos;
+    uint32_t aux_valid_lo;
+    uint32_t ds_ring_lo;
     uint32_t ds_ring_valid;
     uint32_t ds_pending_ctx_start;
     uint32_t ds_pending_ctx_count;
@@ -58,7 +62,8 @@ typedef struct {
     uint32_t copy_ds_lo;         /* inclusive logical token start for draft ring copy */
     uint32_t copy_ds_hi;         /* exclusive logical token end for draft ring copy */
     uint32_t keep_ds_ring_valid; /* exact ds_ring_valid after copy / before prefill_done */
-    uint32_t post_aux_max_pos;   /* aux_max_pos to record when prefill commits */
+    uint32_t post_aux_valid_lo;  /* exact aux_valid_lo to record when prefill commits */
+    uint32_t post_ds_ring_lo;    /* exact ds_ring_lo to record when prefill commits */
     int switched;                /* 1 if target slot != current active_slot */
 } C1CachePlan;
 

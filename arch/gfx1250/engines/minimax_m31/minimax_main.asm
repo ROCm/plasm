@@ -1560,7 +1560,7 @@ record_step_ib:
     mov dword [rdx + 0x10],MM_HIDDEN
     mov dword [rdx + 0x14],(5 * MM_HIDDEN * 2)
     mov dword [rdx + 0x18],0    ; start_pos: patched per step!
-    mov dword [rdx + 0x1C],4095 ; ring_mask (4096-slot prompt-tail aux ring)
+    mov dword [rdx + 0x1C],16383 ; ring_mask (16384-slot physical aux ring)
     imul eax,ebx,5
     add eax,r8d
     lea r9,[rdx + 0x18]
@@ -2294,7 +2294,7 @@ forward_verify_8:
 
 .split_cross:
     ; Boundary path: 8 scalar forward_one_token steps; each step writes directly
-    ; into g_dspark_aux ring slot (start_pos + r) & 4095.
+    ; into g_dspark_aux ring slot (start_pos + r) & 16383.
     xor r15d,r15d
 .sc_lp:
     cmp r15d,MM_ROWS
@@ -2955,7 +2955,7 @@ _start:
     xor r14d,r14d
 .aux_slot_lp:
     mov edi,ebx
-    mov rsi,(4096 * 5 * MM_HIDDEN * 2)
+    mov rsi,(16384 * 5 * MM_HIDDEN * 2)
     mov edx,KFD_ALLOC_VRAM
     call kfd_mgpu_alloc_vram
     test rax,rax
@@ -2977,7 +2977,7 @@ _start:
 .aux_single:
 %endif
 %endif
-    ALLOC_VRAM g_dspark_aux,   (4096 * 5 * MM_HIDDEN * 2)
+    ALLOC_VRAM g_dspark_aux,   (16384 * 5 * MM_HIDDEN * 2)
     lea rdx,[g_dspark_aux]
     mov rax,[rdx + rbx*8]
     mov ecx,ebx

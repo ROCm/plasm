@@ -786,9 +786,9 @@ static int ds_emit_ctx_multichunk(uint32_t g, uint32_t ctx_pos0, uint32_t ctx_m)
     uint32_t off = 0u;
     while (off < ctx_m) {
         uint32_t p0 = ctx_pos0 + off;
-        uint32_t slot = p0 & DSPARK_RING_MASK;
+        uint32_t slot = p0 & DSPARK_AUX_RING_MASK;
         uint32_t rem = ctx_m - off;
-        uint32_t to_wrap = DSPARK_WINDOW - slot;
+        uint32_t to_wrap = DSPARK_AUX_RING_SLOTS - slot;
         uint32_t b_m = (rem < to_wrap) ? rem : to_wrap;
         if (b_m > DS_CTX_CHUNK_MAX)
             b_m = DS_CTX_CHUNK_MAX;
@@ -887,8 +887,8 @@ int forward_dspark_draft_7(
             qpos[r] = query_start_pos + r;
     }
 
-    uint32_t ctx_slot0 = ctx_pos0 & DSPARK_RING_MASK;
-    int use_ctx_ib = (ctx_m > 0u && ctx_m <= 8u && (ctx_slot0 + ctx_m <= DSPARK_WINDOW));
+    uint32_t ctx_slot0 = ctx_pos0 & DSPARK_AUX_RING_MASK;
+    int use_ctx_ib = (ctx_m > 0u && ctx_m <= 8u && (ctx_slot0 + ctx_m <= DSPARK_AUX_RING_SLOTS));
     uint32_t ctx_len = query_start_pos;
     uint32_t base_ar = g_ds_rt.ar_call_idx;
 

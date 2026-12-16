@@ -6,9 +6,10 @@
  *   2. Deep-branch preservation + D2D prefix copy (parent + interleaved sub-agents).
  *   3. Bit-exact software oracle across 500 randomized sequences covering:
  *      - non-128-aligned branch points
- *      - branch points > 4096 tokens behind source end (AUX + draft ring wrap)
- *      - branch points <= 4096 tokens behind source end (AUX + draft ring copy, with wrap)
- *      - verify-8 rollback aux_max_pos tracking
+ *      - shallow backward trims (< 4096 behind source end: ds_ring wrapped, aux_ring 16384 intact -> zero 4096 clamp!)
+ *      - deep backward trims (> 12288 behind source end: aux_ring 16384 wrapped -> clamps safely!)
+ *      - child aux_valid_lo / ds_ring_lo inheritance (never claims uncopied rows!)
+ *      - verify-8 rollback aux_valid_lo tracking
  *      - in-place shallow rollbacks shorter/longer than source
  *   4. Mid-prefill error / cancellation safety (no slot ever left with a wrong length).
  *   5. Non-blocking Linux poll() disconnect detection via socketpair.
@@ -108,6 +109,7 @@ static void test_branch_preserve_and_lru(void) {
         c1_cache_begin_prefill(&cache, &p);
         c1_cache_commit_prefill(&cache, &p, sub, 26000u);
         cache.slots[s].ds_ring_valid = 26000u;
+        cache.slots[s].ds_ring_lo = 26000u - C1_DSPARK_WINDOW;
     }
 
     /* Parent slot 0 must still be 100% preserved! */
@@ -120,6 +122,7 @@ static void test_branch_preserve_and_lru(void) {
     c1_cache_begin_prefill(&cache, &p);
     c1_cache_commit_prefill(&cache, &p, parent, 168000u);
     cache.slots[0].ds_ring_valid = 168000u;
+    cache.slots[0].ds_ring_lo = 168000u - C1_DSPARK_WINDOW;
 
     /* Request 6: sub-agent 4 branches off parent -> must evict LRU slot 1 (NOT slot 0!) */
     memcpy(sub, parent, 25003u * sizeof(uint32_t));
@@ -137,13 +140,14 @@ static void test_branch_preserve_and_lru(void) {
     printf("PASS: test_branch_preserve_and_lru\n");
 }
 
-/* Test 2: Exact DSpark AUX + draft ring copy cases (<=4096, wrapping 4096, >4096 clamp, verify-8 rollback) */
+/* Test 2: Exact DSpark 16384-slot AUX + 4096-slot draft ring cases (backward trims, deep clamp, child bounds) */
 static void test_dspark_ring_cases(void) {
     const uint32_t n_slots = 4u;
-    const uint32_t max_seq = 32768u;
+    const uint32_t max_seq = 65536u;
     uint32_t *storage = (uint32_t *)calloc((size_t)n_slots * max_seq, sizeof(uint32_t));
     uint32_t *prompt = (uint32_t *)malloc(max_seq * sizeof(uint32_t));
-    assert(storage && prompt);
+    uint32_t *branch = (uint32_t *)malloc(max_seq * sizeof(uint32_t));
+    assert(storage && prompt && branch);
 
     C1Cache cache;
     assert(c1_cache_init(&cache, storage, n_slots, max_seq) == 0);
@@ -157,7 +161,6 @@ static void test_dspark_ring_cases(void) {
     c1_cache_commit_prefill(&cache, &p, prompt, 3000u);
     cache.slots[0].ds_ring_valid = 2990u;
 
-    uint32_t branch[8000];
     memcpy(branch, prompt, 507u * sizeof(uint32_t));
     for (uint32_t i = 507u; i < 700u; i++)
         branch[i] = 90000u + i;
@@ -167,13 +170,15 @@ static void test_dspark_ring_cases(void) {
     assert(p.copy_aux_lo == 0u && p.copy_aux_hi == 507u);
     assert(p.copy_ds_lo == 0u && p.copy_ds_hi == 507u);
     assert(p.keep_ds_ring_valid == 507u);
+    assert(p.post_aux_valid_lo == 0u && p.post_ds_ring_lo == 0u);
 
-    /* Case B: src_valid = 7000, ds_ring_valid = 6990, branch at 4205 (wrapping 4096!), prompt_len = 7996 (need_lo = 3900) */
+    /* Case B: src_valid = 7000, ds_ring_valid = 6990, branch at 4205 (wrapping 4096 ds_ring!), prompt_len = 7996 */
     c1_cache_flush(&cache);
     assert(c1_cache_plan(&cache, prompt, 7000u, 1, 1, &p) == 0);
     c1_cache_begin_prefill(&cache, &p);
     c1_cache_commit_prefill(&cache, &p, prompt, 7000u);
     cache.slots[0].ds_ring_valid = 6990u;
+    cache.slots[0].ds_ring_lo = 6990u - C1_DSPARK_WINDOW;
 
     memcpy(branch, prompt, 4205u * sizeof(uint32_t));
     for (uint32_t i = 4205u; i < 7996u; i++)
@@ -181,59 +186,109 @@ static void test_dspark_ring_cases(void) {
     assert(c1_cache_plan(&cache, branch, 7996u, 1, 1, &p) == 0);
     assert(p.slot == 1u && p.copy_from_slot == 0u);
     assert(p.hit == 4205u && p.copy_kv_tokens == 4205u);
-    /* [3900..4205) crosses 4096 -> GPU copy splits into [3900..4096) and [0..109) */
-    assert(p.copy_aux_lo == 3900u && p.copy_aux_hi == 4205u);
+    /* Physical aux ring (16384) holds [0..7000) intact -> copies [0..4205) for backward-trim slack! */
+    assert(p.copy_aux_lo == 0u && p.copy_aux_hi == 4205u);
+    assert(p.post_aux_valid_lo == 0u);
+    /* Draft KV ring (4096) copies [3900..4205) across 4096 wrap and sets post_ds_ring_lo = 3900! */
     assert(p.copy_ds_lo == 3900u && p.copy_ds_hi == 4205u);
-    assert(p.keep_ds_ring_valid == 4205u);
+    assert(p.keep_ds_ring_valid == 4205u && p.post_ds_ring_lo == 3900u);
 
-    /* Case C: verify-8 rollback continuation (src_valid = 5000, aux_max_pos = 5007, ds_ring_valid = 4999, prompt_len = 5005) */
+    /* Case C: verify-8 rollback continuation at high position (src_valid = 20000, written_end = 20008) */
     c1_cache_flush(&cache);
-    assert(c1_cache_plan(&cache, prompt, 5000u, 1, 1, &p) == 0);
+    assert(c1_cache_plan(&cache, prompt, 20000u, 1, 1, &p) == 0);
     c1_cache_begin_prefill(&cache, &p);
-    c1_cache_commit_prefill(&cache, &p, prompt, 5000u);
-    cache.slots[0].aux_max_pos = 5007u;
-    cache.slots[0].ds_ring_valid = 4999u;
-    assert(c1_cache_plan(&cache, prompt, 5005u, 1, 1, &p) == 0);
+    c1_cache_commit_prefill(&cache, &p, prompt, 20000u);
+    cache.slots[0].aux_valid_lo = 20008u - C1_AUX_RING_SLOTS; /* verify-8 wrote [20000..20008) */
+    cache.slots[0].ds_ring_valid = 19999u;
+    cache.slots[0].ds_ring_lo = 19999u - C1_DSPARK_WINDOW;
+    assert(c1_cache_plan(&cache, prompt, 20005u, 1, 1, &p) == 0);
     assert(p.slot == 0u && p.copy_from_slot == C1_NO_COPY);
-    assert(p.hit == 5000u && p.keep_ds_ring_valid == 4999u && p.computed == 5u);
+    assert(p.hit == 20000u && p.keep_ds_ring_valid == 19999u && p.computed == 5u);
+    assert(p.post_aux_valid_lo == 20008u - C1_AUX_RING_SLOTS);
 
-    /* Case D: shallow rollback shorter than src_valid (src_valid = 6000, lcp = 5000, prompt_len = 5100) */
+    /* Case D: shallow backward trim < 4096 (src_valid = 50800, lcp = 50000, prompt_len = 50100, need_lo = 46004):
+     * ds_ring (4096) wrapped to 46699 > 46004 -> keep_ds == 0,
+     * BUT physical aux_ring (16384) holds [34416..50800) -> ZERO 4096-token target prefill clamp! */
     c1_cache_flush(&cache);
-    assert(c1_cache_plan(&cache, prompt, 6000u, 1, 1, &p) == 0);
+    assert(c1_cache_plan(&cache, prompt, 50800u, 1, 1, &p) == 0);
     c1_cache_begin_prefill(&cache, &p);
-    c1_cache_commit_prefill(&cache, &p, prompt, 6000u);
-    cache.slots[0].ds_ring_valid = 5995u;
-    memcpy(branch, prompt, 5000u * sizeof(uint32_t));
-    for (uint32_t i = 5000u; i < 5100u; i++)
+    c1_cache_commit_prefill(&cache, &p, prompt, 50800u);
+    cache.slots[0].ds_ring_valid = 50795u;
+    cache.slots[0].ds_ring_lo = 50795u - C1_DSPARK_WINDOW;
+    assert(cache.slots[0].aux_valid_lo == 50800u - C1_AUX_RING_SLOTS);
+
+    memcpy(branch, prompt, 50000u * sizeof(uint32_t));
+    for (uint32_t i = 50000u; i < 50100u; i++)
         branch[i] = 150000u + i;
-    /* D1: with free slots available, preserves slot 0 and clamps hit in free slot 1 */
-    assert(c1_cache_plan(&cache, branch, 5100u, 1, 1, &p) == 0);
+    /* D1: with free slots available, preserves slot 0, copies [41808..50000) aux to slot 1, computes ONLY 100! */
+    assert(c1_cache_plan(&cache, branch, 50100u, 1, 1, &p) == 0);
     assert(p.slot == 1u && p.copy_from_slot == 0u);
-    assert(p.hit == 5100u - C1_DSPARK_WINDOW && p.keep_ds_ring_valid == 0u && p.computed == C1_DSPARK_WINDOW);
-    /* D2: with all 4 slots occupied (no free slot), reuses slot 0 in-place and still clamps hit! */
+    assert(p.hit == 50000u && p.computed == 100u);
+    assert(p.keep_ds_ring_valid == 0u && p.copy_ds_lo == p.copy_ds_hi);
+    assert(p.copy_aux_lo == 50000u - C1_AUX_COPY_MAX && p.copy_aux_hi == 50000u);
+    assert(p.post_aux_valid_lo == 50000u - C1_AUX_COPY_MAX);
+
+    /* Commit child into slot 1, then verify Case F (child bound safety!):
+     * child ONLY holds aux in [41808..50100), NOT [33716..41808)!
+     * A follow-up turn trimming back to prompt_len = 45100 (need_lo = 41004 < 41808) MUST clamp on slot 1! */
+    c1_cache_begin_prefill(&cache, &p);
+    c1_cache_commit_prefill(&cache, &p, branch, 50100u);
+    assert(cache.slots[1].aux_valid_lo == 50000u - C1_AUX_COPY_MAX);
+    /* Temporarily invalidate slot 0 so only child slot 1 can match */
+    C1CacheSlot saved_slot0 = cache.slots[0];
+    cache.slots[0].valid = 0u;
+    memcpy(branch, prompt, 45000u * sizeof(uint32_t));
+    for (uint32_t i = 45000u; i < 45100u; i++)
+        branch[i] = 175000u + i;
+    assert(c1_cache_plan(&cache, branch, 45100u, 1, 1, &p) == 0);
+    assert(p.hit == 45100u - C1_DSPARK_WINDOW && p.computed == C1_DSPARK_WINDOW && p.keep_ds_ring_valid == 0u);
+    cache.slots[0] = saved_slot0;
+
+    /* D2: with all 4 slots occupied, shallow backward trim reuses slot 0 in-place with ZERO 4096 clamp! */
     for (uint32_t s = 1u; s < n_slots; s++) {
         cache.slots[s].valid = 100u;
+        cache.slots[s].aux_valid_lo = 0u;
         cache.slots[s].tokens[0] = 199000u + s;
     }
-    assert(c1_cache_plan(&cache, branch, 5100u, 1, 1, &p) == 0);
+    memcpy(branch, prompt, 50000u * sizeof(uint32_t));
+    for (uint32_t i = 50000u; i < 50100u; i++)
+        branch[i] = 150000u + i;
+    assert(c1_cache_plan(&cache, branch, 50100u, 1, 1, &p) == 0);
     assert(p.slot == 0u && p.copy_from_slot == C1_NO_COPY);
-    assert(p.hit == 5100u - C1_DSPARK_WINDOW && p.keep_ds_ring_valid == 0u && p.computed == C1_DSPARK_WINDOW);
+    assert(p.hit == 50000u && p.computed == 100u && p.keep_ds_ring_valid == 0u);
+    assert(p.post_aux_valid_lo == 50800u - C1_AUX_RING_SLOTS);
 
+    /* Case E: deep backward trim past 16384 physical aux ring (src_valid = 60000 -> aux_lo = 43616,
+     * prompt_len = 45100 -> need_lo = 41004 < 43616) MUST still clamp to need_lo (computed == 4096)! */
+    c1_cache_flush(&cache);
+    assert(c1_cache_plan(&cache, prompt, 60000u, 1, 1, &p) == 0);
+    c1_cache_begin_prefill(&cache, &p);
+    c1_cache_commit_prefill(&cache, &p, prompt, 60000u);
+    cache.slots[0].ds_ring_valid = 60000u;
+    cache.slots[0].ds_ring_lo = 60000u - C1_DSPARK_WINDOW;
+    memcpy(branch, prompt, 45000u * sizeof(uint32_t));
+    for (uint32_t i = 45000u; i < 45100u; i++)
+        branch[i] = 188000u + i;
+    assert(c1_cache_plan(&cache, branch, 45100u, 1, 1, &p) == 0);
+    assert(p.hit == 45100u - C1_DSPARK_WINDOW && p.computed == C1_DSPARK_WINDOW && p.keep_ds_ring_valid == 0u);
+
+    free(branch);
     free(prompt);
     free(storage);
     printf("PASS: test_dspark_ring_cases\n");
 }
 
-/* Test 3: 500-request randomized full-state oracle (KV, IK, circular AUX ring, circular DS ring) */
+/* Test 3: 500-request randomized full-state oracle (KV, IK, 16384 AUX ring, 4096 DS ring) */
 static void test_randomized_full_state_oracle(void) {
     const uint32_t n_slots = 4u;
-    const uint32_t max_seq = 16384u;
+    const uint32_t max_seq = 40960u;
     const uint32_t W = C1_DSPARK_WINDOW;
+    const uint32_t AUX_W = C1_AUX_RING_SLOTS;
 
     uint32_t *storage = (uint32_t *)calloc((size_t)n_slots * max_seq, sizeof(uint32_t));
     uint64_t *kv_mem = (uint64_t *)calloc((size_t)n_slots * max_seq, sizeof(uint64_t));
     uint64_t *ik_mem = (uint64_t *)calloc((size_t)n_slots * max_seq, sizeof(uint64_t));
-    uint64_t *aux_mem = (uint64_t *)calloc((size_t)n_slots * W, sizeof(uint64_t));
+    uint64_t *aux_mem = (uint64_t *)calloc((size_t)n_slots * AUX_W, sizeof(uint64_t));
     uint64_t *ds_mem = (uint64_t *)calloc((size_t)n_slots * W, sizeof(uint64_t));
     uint32_t *prompt = (uint32_t *)malloc(max_seq * sizeof(uint32_t));
     uint32_t *trajs[6];
@@ -256,7 +311,7 @@ static void test_randomized_full_state_oracle(void) {
     for (uint32_t i = 0; i < 3000u; i++)
         base_prompt[i] = 1u + (rng_next(&rng) % 50000u);
 
-    uint64_t total_copies = 0, total_clamps = 0, total_aborts = 0;
+    uint64_t total_copies = 0, total_clamps = 0, total_aborts = 0, total_reproj_saved = 0;
 
     for (uint32_t step = 0u; step < 500u; step++) {
         uint32_t mode = rng_next(&rng) % 100u;
@@ -268,16 +323,16 @@ static void test_randomized_full_state_oracle(void) {
             dspark_state_reset(&ds_st);
             memset(kv_mem, 0xCC, (size_t)n_slots * max_seq * sizeof(uint64_t));
             memset(ik_mem, 0xCC, (size_t)n_slots * max_seq * sizeof(uint64_t));
-            memset(aux_mem, 0xCC, (size_t)n_slots * W * sizeof(uint64_t));
+            memset(aux_mem, 0xCC, (size_t)n_slots * AUX_W * sizeof(uint64_t));
             memset(ds_mem, 0xCC, (size_t)n_slots * W * sizeof(uint64_t));
             continue;
         }
 
         int tid = (int)(rng_next(&rng) % 6u);
-        if (traj_lens[tid] == 0u || mode < 25u) {
+        if (traj_lens[tid] == 0u || mode < 20u) {
             /* New branch off shared base or another existing trajectory */
             uint32_t shared = 0u;
-            if (mode < 15u) {
+            if (mode < 12u) {
                 shared = 1u + (rng_next(&rng) % 2999u);
                 memcpy(prompt, base_prompt, shared * sizeof(uint32_t));
             } else {
@@ -290,16 +345,16 @@ static void test_randomized_full_state_oracle(void) {
                     memcpy(prompt, base_prompt, shared * sizeof(uint32_t));
                 }
             }
-            uint32_t extra = 1u + (rng_next(&rng) % 5500u);
+            uint32_t extra = 1u + (rng_next(&rng) % 9000u);
             prompt_len = shared + extra;
             if (prompt_len >= max_seq - 64u)
                 prompt_len = max_seq - 64u;
             for (uint32_t i = shared; i < prompt_len; i++)
                 prompt[i] = 1u + (rng_next(&rng) % 100000u);
-        } else if (mode < 85u) {
+        } else if (mode < 72u) {
             /* Continue existing trajectory */
             uint32_t cur = traj_lens[tid];
-            uint32_t add = 1u + (rng_next(&rng) % 2500u);
+            uint32_t add = 1u + (rng_next(&rng) % 6000u);
             if (cur + add >= max_seq - 64u) {
                 cur = 100u + (rng_next(&rng) % 2500u);
                 memcpy(prompt, base_prompt, cur * sizeof(uint32_t));
@@ -311,11 +366,13 @@ static void test_randomized_full_state_oracle(void) {
             for (uint32_t i = cur; i < prompt_len; i++)
                 prompt[i] = 1u + (rng_next(&rng) % 100000u);
         } else {
-            /* Shallow rollback / shorter edit on existing trajectory */
+            /* Shallow or medium backward trim on existing trajectory (exercises 16384 aux reprojection!) */
             uint32_t cur = traj_lens[tid];
-            uint32_t cut = (cur > 10u) ? (cur - 1u - (rng_next(&rng) % (cur < 1500u ? cur - 1u : 1500u))) : 1u;
+            uint32_t max_back = (mode < 90u) ? 3500u : 18000u;
+            uint32_t span = (cur > 10u) ? ((cur - 1u < max_back) ? (cur - 1u) : max_back) : 1u;
+            uint32_t cut = (cur > 10u) ? (cur - 1u - (rng_next(&rng) % span)) : 1u;
             memcpy(prompt, trajs[tid], cut * sizeof(uint32_t));
-            uint32_t add = 1u + (rng_next(&rng) % 800u);
+            uint32_t add = 1u + (rng_next(&rng) % 600u);
             prompt_len = cut + add;
             if (prompt_len >= max_seq - 64u)
                 prompt_len = max_seq - 64u;
@@ -336,7 +393,7 @@ static void test_randomized_full_state_oracle(void) {
             c1_cache_begin_prefill(&cache, &plan);
             /* Simulate partial corruption of target slot during aborted prefill */
             memset(kv_mem + (size_t)plan.slot * max_seq, 0xEE, max_seq * sizeof(uint64_t));
-            memset(aux_mem + (size_t)plan.slot * W, 0xEE, W * sizeof(uint64_t));
+            memset(aux_mem + (size_t)plan.slot * AUX_W, 0xEE, AUX_W * sizeof(uint64_t));
             c1_cache_abort_prefill(&cache, plan.slot);
             assert(cache.slots[plan.slot].valid == 0u);
             assert(cache.slots[plan.slot].in_prefill == 0u);
@@ -353,7 +410,7 @@ static void test_randomized_full_state_oracle(void) {
 
         uint64_t *dst_kv = kv_mem + (size_t)plan.slot * max_seq;
         uint64_t *dst_ik = ik_mem + (size_t)plan.slot * max_seq;
-        uint64_t *dst_aux = aux_mem + (size_t)plan.slot * W;
+        uint64_t *dst_aux = aux_mem + (size_t)plan.slot * AUX_W;
         uint64_t *dst_ds = ds_mem + (size_t)plan.slot * W;
 
         /* Execute exact GPU D2D copy semantics */
@@ -362,13 +419,13 @@ static void test_randomized_full_state_oracle(void) {
             assert(plan.copy_from_slot != plan.slot);
             const uint64_t *src_kv = kv_mem + (size_t)plan.copy_from_slot * max_seq;
             const uint64_t *src_ik = ik_mem + (size_t)plan.copy_from_slot * max_seq;
-            const uint64_t *src_aux = aux_mem + (size_t)plan.copy_from_slot * W;
+            const uint64_t *src_aux = aux_mem + (size_t)plan.copy_from_slot * AUX_W;
             const uint64_t *src_ds = ds_mem + (size_t)plan.copy_from_slot * W;
 
             /* Poison destination before copy to catch any missing copied row! */
             memset(dst_kv, 0xDD, max_seq * sizeof(uint64_t));
             memset(dst_ik, 0xDD, max_seq * sizeof(uint64_t));
-            memset(dst_aux, 0xDD, W * sizeof(uint64_t));
+            memset(dst_aux, 0xDD, AUX_W * sizeof(uint64_t));
             memset(dst_ds, 0xDD, W * sizeof(uint64_t));
 
             for (uint32_t i = 0; i < plan.copy_kv_tokens; i++) {
@@ -376,18 +433,21 @@ static void test_randomized_full_state_oracle(void) {
                 dst_ik[i] = src_ik[i];
             }
             for (uint32_t pos = plan.copy_aux_lo; pos < plan.copy_aux_hi; pos++)
-                dst_aux[pos & (W - 1u)] = src_aux[pos & (W - 1u)];
+                dst_aux[pos & (AUX_W - 1u)] = src_aux[pos & (AUX_W - 1u)];
             for (uint32_t pos = plan.copy_ds_lo; pos < plan.copy_ds_hi; pos++)
                 dst_ds[pos & (W - 1u)] = src_ds[pos & (W - 1u)];
         } else if (plan.hit == 0u) {
             memset(dst_kv, 0xBB, max_seq * sizeof(uint64_t));
             memset(dst_ik, 0xBB, max_seq * sizeof(uint64_t));
-            memset(dst_aux, 0xBB, W * sizeof(uint64_t));
+            memset(dst_aux, 0xBB, AUX_W * sizeof(uint64_t));
             memset(dst_ds, 0xBB, W * sizeof(uint64_t));
         }
 
+        uint32_t win_lo = (prompt_len > W) ? (prompt_len - W) : 0u;
         if (plan.hit > 0u && plan.computed == W)
             total_clamps++;
+        if (plan.hit > win_lo && plan.keep_ds_ring_valid == 0u)
+            total_reproj_saved++;
 
         /* Execute prefill for [plan.hit .. prompt_len):
          * causal state at pos depends on previously stored dst_kv[pos-1]! */
@@ -396,7 +456,7 @@ static void test_randomized_full_state_oracle(void) {
             uint64_t h = causal_hash_step(prev_h, prompt[pos], pos);
             dst_kv[pos] = h;
             dst_ik[pos] = h ^ 0xA5A5A5A5A5A5A5A5ULL;
-            dst_aux[pos & (W - 1u)] = h ^ 0x5A5A5A5A5A5A5A5AULL;
+            dst_aux[pos & (AUX_W - 1u)] = h ^ 0x5A5A5A5A5A5A5A5AULL;
         }
 
         c1_cache_commit_prefill(&cache, &plan, prompt, prompt_len);
@@ -408,31 +468,33 @@ static void test_randomized_full_state_oracle(void) {
         dspark_on_prefill_done(&ds_st, plan.hit, prompt_len);
 
         if (ds_st.pending_ctx_count > 0u) {
+            assert(ds_st.pending_ctx_count <= W);
             for (uint32_t r = 0; r < ds_st.pending_ctx_count; r++) {
                 uint32_t pos = ds_st.pending_ctx_start + r;
-                /* Draft KV ring row is projected directly from dst_aux[pos & 4095]! */
-                dst_ds[pos & (W - 1u)] = dst_aux[pos & (W - 1u)] ^ 0xF0F0F0F0F0F0F0F0ULL;
+                /* Draft KV ring row is projected directly from 16384-slot dst_aux[pos & 16383]! */
+                dst_ds[pos & (W - 1u)] = dst_aux[pos & (AUX_W - 1u)] ^ 0xF0F0F0F0F0F0F0F0ULL;
             }
             ds_st.ring_valid = ds_st.pending_ctx_start + ds_st.pending_ctx_count;
             ds_st.pending_ctx_count = 0u;
         }
 
-        /* ORACLE CHECK: Compare ALL target KV, IK, AUX ring, and DS ring entries
+        /* ORACLE CHECK: Compare ALL target KV, IK, 16384 AUX ring, and 4096 DS ring entries
          * against a FRESH PREFILL FROM POSITION 0! */
         uint64_t ref_h = 0x1122334455667788ULL;
-        uint32_t win_lo = (prompt_len > W) ? (prompt_len - W) : 0u;
+        uint32_t aux_lo = cache.slots[plan.slot].aux_valid_lo;
+        assert(aux_lo <= prompt_len);
+        assert(prompt_len - aux_lo <= AUX_W);
         for (uint32_t pos = 0; pos < prompt_len; pos++) {
             ref_h = causal_hash_step(ref_h, prompt[pos], pos);
             assert(dst_kv[pos] == ref_h);
             assert(dst_ik[pos] == (ref_h ^ 0xA5A5A5A5A5A5A5A5ULL));
+            if (pos >= aux_lo) {
+                /* Physical 16384 AUX ring MUST match fresh prefill for EVERY row >= aux_valid_lo! */
+                assert(dst_aux[pos & (AUX_W - 1u)] == (ref_h ^ 0x5A5A5A5A5A5A5A5AULL));
+            }
             if (pos >= win_lo) {
                 /* Draft KV ring MUST match fresh prefill bit-for-bit across full 4096 window! */
                 assert(dst_ds[pos & (W - 1u)] == ((ref_h ^ 0x5A5A5A5A5A5A5A5AULL) ^ 0xF0F0F0F0F0F0F0F0ULL));
-                /* AUX ring MUST match fresh prefill for every row >= aux_valid_lo */
-                uint32_t aux_lo = (cache.slots[plan.slot].aux_max_pos > W)
-                                  ? (cache.slots[plan.slot].aux_max_pos - W) : 0u;
-                if (pos >= aux_lo)
-                    assert(dst_aux[pos & (W - 1u)] == (ref_h ^ 0x5A5A5A5A5A5A5A5AULL));
             }
         }
 
@@ -442,7 +504,7 @@ static void test_randomized_full_state_oracle(void) {
         for (uint32_t d = 0; d < dec_rounds && valid + 8u < max_seq; d++) {
             uint32_t base_pos = valid;
             uint32_t tau = rng_next(&rng) % 8u; /* 0..7 accepted drafts */
-            /* verify_8 writes all 8 rows into KV, IK, and AUX ring */
+            /* verify_8 writes all 8 rows into KV, IK, and 16384-slot AUX ring */
             for (uint32_t r = 0; r < 8u; r++) {
                 uint32_t pos = base_pos + r;
                 uint32_t tok = 1u + (rng_next(&rng) % 50000u);
@@ -451,20 +513,29 @@ static void test_randomized_full_state_oracle(void) {
                 uint64_t h = causal_hash_step(dst_kv[pos - 1u], tok, pos);
                 dst_kv[pos] = h;
                 dst_ik[pos] = h ^ 0xA5A5A5A5A5A5A5A5ULL;
-                dst_aux[pos & (W - 1u)] = h ^ 0x5A5A5A5A5A5A5A5AULL;
+                dst_aux[pos & (AUX_W - 1u)] = h ^ 0x5A5A5A5A5A5A5A5AULL;
             }
-            if (base_pos + 8u > cache.slots[plan.slot].aux_max_pos)
-                cache.slots[plan.slot].aux_max_pos = base_pos + 8u;
+            uint32_t written_end = base_pos + 8u;
+            if (written_end > AUX_W) {
+                uint32_t wlo = written_end - AUX_W;
+                if (wlo > cache.slots[plan.slot].aux_valid_lo)
+                    cache.slots[plan.slot].aux_valid_lo = wlo;
+            }
             valid = base_pos + tau + 1u;
             /* Project only accepted [base_pos .. valid) on next step (or leave pending on last round) */
             if (d + 1u < dec_rounds) {
                 for (uint32_t pos = base_pos; pos < valid; pos++)
-                    dst_ds[pos & (W - 1u)] = dst_aux[pos & (W - 1u)] ^ 0xF0F0F0F0F0F0F0F0ULL;
+                    dst_ds[pos & (W - 1u)] = dst_aux[pos & (AUX_W - 1u)] ^ 0xF0F0F0F0F0F0F0F0ULL;
                 ds_st.ring_valid = valid;
             }
         }
         cache.slots[plan.slot].valid = valid;
         cache.slots[plan.slot].ds_ring_valid = ds_st.ring_valid;
+        if (ds_st.ring_valid > W) {
+            uint32_t dlo = ds_st.ring_valid - W;
+            if (dlo > cache.slots[plan.slot].ds_ring_lo)
+                cache.slots[plan.slot].ds_ring_lo = dlo;
+        }
 
         memcpy(trajs[tid], cache.slots[plan.slot].tokens, valid * sizeof(uint32_t));
         traj_lens[tid] = valid;
@@ -478,9 +549,11 @@ static void test_randomized_full_state_oracle(void) {
     free(ik_mem);
     free(kv_mem);
     free(storage);
-    printf("PASS: test_randomized_full_state_oracle (500 steps, copies=%llu, clamps=%llu, aborts=%llu)\n",
-           (unsigned long long)total_copies, (unsigned long long)total_clamps, (unsigned long long)total_aborts);
+    printf("PASS: test_randomized_full_state_oracle (500 steps, copies=%llu, reproj_saved=%llu, clamps=%llu, aborts=%llu)\n",
+           (unsigned long long)total_copies, (unsigned long long)total_reproj_saved,
+           (unsigned long long)total_clamps, (unsigned long long)total_aborts);
     assert(total_copies > 20u);
+    assert(total_reproj_saved > 5u);
     assert(total_aborts > 10u);
 }
 
