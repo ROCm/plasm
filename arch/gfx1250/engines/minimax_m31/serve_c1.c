@@ -16,6 +16,16 @@
 enum { RX = 65536 + 8 * MAX_SEQ, VOCAB = 200064, EOS = 200020 };
 extern unsigned forward_prompt(const unsigned *ids, unsigned start);
 extern unsigned forward_one_token(unsigned token, unsigned position);
+
+static uint64_t g_req_draft_ns, g_req_verify_ns, g_idle_ns_since_req;
+
+static uint64_t now_ns(void) {
+    long ts[2];
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(228), "D"(1), "S"(ts) : "rcx", "r11", "memory");
+    return ret == 0 ? ts[0] * 1000000000UL + ts[1] : 0;
+}
+
 #ifdef MM_DSPARK
 extern int forward_dspark_draft_7(
     uint32_t last_token, uint32_t ctx_start, uint32_t ctx_count, uint32_t query_start_pos,
@@ -59,15 +69,21 @@ static int serve_dspark_draft_cb(
     uint32_t cur_slot_idx, uint32_t clr_slot_idx, uint32_t poll_limit,
     uint32_t out_draft[7], float out_conf[7], uint32_t out_timeout[4]) {
     (void)ctx;
-    return forward_dspark_draft_7(
+    uint64_t t0 = now_ns();
+    int rc = forward_dspark_draft_7(
         last_token, ctx_start, ctx_count, query_start_pos,
         cur_slot_idx, clr_slot_idx, poll_limit, out_draft, out_conf, out_timeout);
+    g_req_draft_ns += now_ns() - t0;
+    return rc;
 }
 
 static int serve_dspark_verify_cb(
     void *ctx, const uint32_t verify_tokens[8], uint32_t start_pos, uint32_t out_argmax[8]) {
     (void)ctx;
-    return forward_verify_8(verify_tokens, start_pos, out_argmax);
+    uint64_t t0 = now_ns();
+    int rc = forward_verify_8(verify_tokens, start_pos, out_argmax);
+    g_req_verify_ns += now_ns() - t0;
+    return rc;
 }
 
 static void serve_dspark_rollback_cb(
@@ -78,7 +94,10 @@ static void serve_dspark_rollback_cb(
 
 static uint32_t serve_dspark_fwd1_cb(void *ctx, uint32_t token, uint32_t position) {
     (void)ctx;
-    return forward_one_token(token, position);
+    uint64_t t0 = now_ns();
+    uint32_t tok = forward_one_token(token, position);
+    g_req_verify_ns += now_ns() - t0;
+    return tok;
 }
 
 static const DsparkBackendOps g_dspark_ops = {
@@ -109,13 +128,6 @@ static void *c1_mmap_anon(uint64_t bytes) {
     if (r < 0 && r > -4096)
         return (void *)0;
     return (void *)(uintptr_t)r;
-}
-
-static uint64_t now_ns(void) {
-    long ts[2];
-    long ret;
-    __asm__ volatile("syscall" : "=a"(ret) : "a"(228), "D"(1), "S"(ts) : "rcx", "r11", "memory");
-    return ret == 0 ? ts[0] * 1000000000UL + ts[1] : 0;
 }
 
 static char *str(char *p, const char *s) {
@@ -279,7 +291,7 @@ static void serve_log_abort(uint32_t slot, uint32_t prompt_len, uint32_t reused,
 }
 
 static void run(int fd, unsigned max, int ignore) {
-    char buf[640];
+    char buf[896];
     C1CachePlan plan;
 #ifdef MM_DSPARK
     const int has_dspark = 1;
@@ -301,6 +313,11 @@ static void run(int fd, unsigned max, int ignore) {
         return;
 
     g_decode_steps = 0;
+    g_req_draft_ns = 0;
+    g_req_verify_ns = 0;
+    uint64_t idle_ns = g_idle_ns_since_req;
+    g_idle_ns_since_req = 0;
+    uint64_t copy_ns = 0;
     for (unsigned i = 0; i < 5; ++i)
         g_durations[i] = 0;
     uint64_t start = now_ns();
@@ -308,11 +325,13 @@ static void run(int fd, unsigned max, int ignore) {
     /* Mark target slot in-prefill (valid = 0) before any GPU copy or prefill writes. */
     c1_cache_begin_prefill(&g_cache, &plan);
     if (plan.copy_from_slot != C1_NO_COPY) {
+        uint64_t copy0 = now_ns();
         if (c1_kv_copy_prefix_gpu(&plan) != 0) {
             c1_cache_abort_prefill(&g_cache, plan.slot);
             serve_log_abort(plan.slot, g_n_prompt, plan.hit, plan.copy_kv_tokens, "copy_failed");
             return;
         }
+        copy_ns = now_ns() - copy0;
     }
     if (plan.switched) {
         if (c1_kv_select_slot(plan.slot) != 0) {
@@ -430,7 +449,9 @@ static void run(int fd, unsigned max, int ignore) {
             break;
         cached[valid] = next;
         ++g_decode_steps;
+        uint64_t v0 = now_ns();
         next = forward_one_token(next, valid);
+        g_req_verify_ns += now_ns() - v0;
         valid++;
     }
     slot->valid = valid;
@@ -450,8 +471,14 @@ static void run(int fd, unsigned max, int ignore) {
     p = str(num(p, plan.copy_kv_tokens), ",\"computed\":");
     p = str(num(p, plan.computed), ",\"sent\":");
     p = str(num(p, sent), ",\"prefill_ns\":");
-    p = str(num(p, first - start), ",\"decode_ns\":");
-    p = str(num(p, end - first), ",\"decode_steps\":");
+    p = str(num(p, first - start), ",\"copy_ns\":");
+    p = str(num(p, copy_ns), ",\"decode_ns\":");
+    p = str(num(p, end - first), ",\"draft_ns\":");
+    p = str(num(p, g_req_draft_ns), ",\"verify_ns\":");
+    p = str(num(p, g_req_verify_ns), ",\"idle_ns\":");
+    p = str(num(p, idle_ns), ",\"start_ns\":");
+    p = str(num(p, start), ",\"end_ns\":");
+    p = str(num(p, end), ",\"decode_steps\":");
     p = str(num(p, g_decode_steps), ",\"phase_ns\":[");
     for (unsigned i = 0; i < 5; ++i) {
         if (i)
@@ -463,13 +490,13 @@ static void run(int fd, unsigned max, int ignore) {
     if (g_dspark.synthetic_enabled) {
         p = str(p, ",\"mode\":\"SYNTHETIC ACCEPTANCE\",\"synthetic_al\":");
         p = str(p, g_dspark_synth_al_str ? g_dspark_synth_al_str : "4.04");
-        p = str(p, ",\"draft_rounds\":");
-        p = num(p, g_dspark.draft_rounds - ds_rounds0);
-        p = str(p, ",\"accepted_drafts\":");
-        p = num(p, g_dspark.total_accepted - ds_acc0);
-        p = str(p, ",\"emitted_tokens\":");
-        p = num(p, g_dspark.total_emitted - ds_emit0);
     }
+    p = str(p, ",\"draft_rounds\":");
+    p = num(p, g_dspark.draft_rounds - ds_rounds0);
+    p = str(p, ",\"accepted_drafts\":");
+    p = num(p, g_dspark.total_accepted - ds_acc0);
+    p = str(p, ",\"emitted_tokens\":");
+    p = num(p, g_dspark.total_emitted - ds_emit0);
 #endif
     p = str(p, "}\n");
     plasm_http_write_all(1, buf, p - buf);
@@ -585,8 +612,11 @@ int serve_c1(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
     if (listener < 0 || ep < 0 || plasm_sys_epoll_ctl(ep, 1, listener, &event) < 0)
         return 1;
     int done = 0;
+    g_idle_ns_since_req = 0;
     while (!done) {
+        uint64_t wait0 = now_ns();
         int n = plasm_sys_epoll_wait(ep, &event, 1, -1);
+        g_idle_ns_since_req += now_ns() - wait0;
         if (n == -4)
             continue;
         if (n < 0)
