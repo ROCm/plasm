@@ -9,6 +9,11 @@ uint64_t g_dspark_markov_w1[RANKS], g_dspark_markov_w2[RANKS];
 int st_load_dspark_shard(void) { return 0; }
 #endif
 
+#if MM_GROUPED_MOE
+const char st_expert_layout[] = "W4P1";
+#else
+const uint32_t st_expert_layout = 0;
+#endif
 int st_load_model_dir(void) { return 0; }
 void st_print_stats(void) {}
 void *st_get_layer(unsigned g, unsigned layer) {

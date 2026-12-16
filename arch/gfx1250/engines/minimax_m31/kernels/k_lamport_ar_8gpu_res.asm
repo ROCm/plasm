@@ -64,7 +64,13 @@ bits 64
 %ifndef MM_T4_UNFUSED_AR
 %ifdef MM_SPX_TP4
 %ifdef MM_BF16_ACT
+%ifdef MM_T4_PAGED
 %define MM_FUSED_AR 1
+%elifdef MM_BATCH
+%if MM_CHUNK_ROWS = 256
+%define MM_FUSED_AR 1
+%endif
+%endif
 %endif
 %endif
 %endif

@@ -23,7 +23,7 @@ import pytest
 
 from tests.rocjitsu.harness import RocjitsuKFD
 
-BUILD = Path(__file__).resolve().parent / "build"
+BUILD = Path(os.environ.get("MINIMAX_DSPARK_BUILD", Path(__file__).resolve().parent / "build"))
 REQUIRED_BINS = (
     "k_moe_group8.bin",
     "k_moe_group1.bin",
@@ -57,6 +57,15 @@ def _swiglu_oai_ref(gate: np.ndarray, up: np.ndarray) -> np.ndarray:
     return (g * sig * (1.0 + u)).astype(np.float32)
 
 
+def _pack_expert(codes: np.ndarray, scales: np.ndarray):
+    """Mirror the grouped loader panel order independently of the kernels."""
+    n, k_bytes = codes.shape
+    assert scales.shape == (n, k_bytes // 16)
+    w = codes.reshape(n // 16, 16, -1, 2, 2, 2, 8).transpose(0, 2, 3, 5, 1, 4, 6)
+    s = scales.reshape(n // 16, 16, -1, 4).transpose(0, 2, 1, 3)
+    return w.copy().reshape(codes.shape), s.copy().reshape(scales.shape)
+
+
 def _make_mxfp4_expert(rng: np.random.Generator, n_cols: int, k_dim: int, scale_lo: int = 112, scale_hi: int = 125):
     """Generate random MXFP4 codes + mixed E8M0 scale bytes for one expert and dequantize to FP32."""
     codes = rng.integers(0, 256, size=(n_cols, k_dim // 2), dtype=np.uint8)
@@ -65,6 +74,7 @@ def _make_mxfp4_expert(rng: np.random.Generator, n_cols: int, k_dim: int, scale_
     nibbles = np.stack([codes & 0xF, codes >> 4], axis=-1).reshape(n_cols, k_dim)
     scale_f32 = np.exp2(scales.astype(np.float32) - 127.0)
     w_f32 = E2M1_LUT[nibbles] * np.repeat(scale_f32, 32, axis=1)
+    codes, scales = _pack_expert(codes, scales)
     return codes, scales, w_f32
 
 
@@ -583,3 +593,36 @@ def test_expert_tile_coverage(kernel, width):
     for group in range(32 * tiles):
         entry = ((group * scale) & 0xFFFFFFFF) >> shift
         assert (entry, group - entry * tiles) == divmod(group, width // 16)
+
+
+def test_loader_packs_expert_panels(tmp_path):
+    """Exercise the actual x86 loader code, including unaligned source tensors."""
+    import ctypes
+
+    folder = Path(__file__).resolve().parent
+    obj = tmp_path / "pack.o"
+    lib = tmp_path / "pack.so"
+    asm = tmp_path / "pack.asm"
+    asm.write_text(
+        'bits 64\nsection .text\nglobal pack_expert_weights, pack_expert_scales\n%include "moe_pack.inc"\n'
+    )
+    subprocess.run(["nasm", "-felf64", "-o", obj, asm], cwd=folder, check=True)
+    subprocess.run(["ld", "-shared", "-z", "noexecstack", "-o", lib, obj], check=True)
+    loader = ctypes.CDLL(str(lib))
+    rng = np.random.default_rng(219)
+    for n, k in [(3072, 6144), (6144, 3072)]:
+        codes = rng.integers(0, 256, size=(n, k // 2), dtype=np.uint8)
+        scales = rng.integers(0, 256, size=(n, k // 32), dtype=np.uint8)
+        weights, factors = _pack_expert(codes, scales)
+        for fn, src, expected in (
+            (loader.pack_expert_weights, codes, weights),
+            (loader.pack_expert_scales, scales, factors),
+        ):
+            fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint]
+            fn.restype = None
+            raw = np.empty(src.size + 1, np.uint8)
+            raw[1:] = src.ravel()
+            dst = np.full(src.size + 128, 0xA5, np.uint8)
+            fn(dst.ctypes.data + 64, raw.ctypes.data + 1, src.shape[1], n)
+            assert np.all(dst[:64] == 0xA5) and np.all(dst[-64:] == 0xA5)
+            np.testing.assert_array_equal(dst[64:-64], expected.ravel())

@@ -59,7 +59,6 @@ times (256-64) db 0
     R4_S_CBRANCH_SCC0    .slot_ok
     R4_S_ENDPGM
 .slot_ok:
-
     R4_S_CMP_EQ_U32      35, R_IMM(1)
     R4_S_CBRANCH_SCC0    .multi_split
     R4_S_CMP_EQ_U32      31, R_IMM(0)

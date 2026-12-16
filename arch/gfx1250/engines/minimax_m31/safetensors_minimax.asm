@@ -103,6 +103,14 @@ struc StEntry
 endstruc
 
 section .rodata
+%include "moe_layout.inc"
+global st_expert_layout
+st_expert_layout:
+%ifdef MM_GROUPED_MOE
+    dd MM_EXPERT_LAYOUT
+%else
+    dd 0
+%endif
 k_metadata:         db '__metadata__',0
 k_shape:            db 'shape',0
 k_data_offsets:     db 'data_offsets',0
@@ -1065,6 +1073,10 @@ st_upload_tp_col_split:
     pop rbx
     ret
 
+%ifdef MM_GROUPED_MOE
+%include "moe_pack.inc"
+%endif
+
 ; st_upload_ep_expert(rdi=src, rsi=exp_bytes, edx=n_gpus, ecx=exp_idx, r8d=layer, r9d=off)
 st_upload_ep_expert:
     push rbx
@@ -1077,6 +1089,32 @@ st_upload_ep_expert:
     mov r13,rsi                 ; exp_bytes
     mov r14d,r8d                ; layer
     mov r15d,r9d                ; field_off
+
+%ifdef MM_GROUPED_MOE
+    ; Check the source shape and size before allocating or reading a panel.
+    cmp ecx,MM_N_EXPERT
+    jae .err
+    mov eax,MM_MOE_INTER
+    mov r8d,MM_HIDDEN/2
+    cmp r15d,MiniMaxLayer.exp_w2_w
+    jb .check_shape
+    mov eax,MM_HIDDEN
+    mov r8d,MM_MOE_INTER/2
+.check_shape:
+    test r15d,8                     ; each weight pointer is followed by its scale pointer
+    jz .check_bytes
+    shr r8d,4
+.check_bytes:
+    cmp dword [g_cur_entry + StEntry.ndim],2
+    jne .err
+    cmp [g_cur_entry + StEntry.shape0],rax
+    jne .err
+    cmp [g_cur_entry + StEntry.shape1],r8
+    jne .err
+    imul rax,r8
+    cmp rax,r13
+    jne .err
+%endif
 
     ; epg = MM_N_EXPERT / n_gpus (16 for 8 GPUs)
     mov eax,MM_N_EXPERT
@@ -1133,8 +1171,19 @@ st_upload_ep_expert:
     imul rdx,r13
     lea rdi,[rax + rdx]
     mov rsi,r12
+%ifdef MM_GROUPED_MOE
+    mov ecx,[g_cur_entry + StEntry.shape0]
+    mov edx,[g_cur_entry + StEntry.shape1]
+    test r15d,8
+    jnz .scales
+    call pack_expert_weights
+    jmp .ok
+.scales:
+    call pack_expert_scales
+%else
     mov rcx,r13
     rep movsb
+%endif
 .ok:
     xor eax,eax
     jmp .ret

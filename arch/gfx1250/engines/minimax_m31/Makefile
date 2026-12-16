@@ -107,8 +107,11 @@ PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce
 endif
 ifeq ($(SPX_BF16),1)
 INDEX_FAST_BINS := $(addprefix $(BUILD)/,k_index_score.bin k_index_score_prefill.bin k_index_topk.bin k_index_topk_prefill.bin)
-PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(filter-out k_index_score k_index_topk,$(PREFILL_KERNELS)))
+PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(filter-out k_index_score k_index_topk k_gemv_bf16 k_argmax_f32,$(PREFILL_KERNELS)))
 KERNEL_BINS += $(PREFILL_BINS) $(BUILD)/k_index_score_prefill.bin $(BUILD)/k_index_topk_prefill.bin
+ifeq ($(DSPARK),1)
+KERNEL_BINS += $(BUILD)/k_gemv_bf16_prefill.bin
+endif
 else
 PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
 ifeq ($(SPX_TP4),1)
@@ -117,7 +120,7 @@ endif
 endif
 ifeq ($(SPX_TP4),1)
 ifeq ($(CHUNK_GQA),1)
-GQA_BINS := $(BUILD)/k_gqa_chunk.bin $(BUILD)/k_gqa_merge_chunk.bin
+GQA_BINS := $(BUILD)/k_gqa_chunk.bin $(BUILD)/k_gqa_heads.bin $(BUILD)/k_gqa_merge_chunk.bin
 $(GQA_BINS): kernels/chunk_attention.inc
 KERNEL_BINS += $(GQA_BINS)
 endif
@@ -168,6 +171,10 @@ $(BUILD)/.strict_isa: FORCE | $(BUILD)
 
 $(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.dspark minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
+$(BUILD)/safetensors_minimax.o: $(BUILD)/.grouped_moe moe_pack.inc moe_layout.inc
+$(BUILD)/minimax_main.o $(BUILD)/attention_main.o: moe_layout.inc
+$(BUILD)/k_moe_w4a16.bin $(BUILD)/k_moe_w4a16_dn.bin: moe_layout.inc
+$(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc
 
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
@@ -202,6 +209,12 @@ $(PREFILL_BINS): $(BUILD)/%_prefill.bin: kernels/%.asm minimax_parallel.inc kern
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -Wall -Werror -f bin $< -o $@
 
 ifeq ($(SPX_BF16),1)
+$(BUILD)/k_gemv_bf16.bin $(BUILD)/k_gemv_bf16_prefill.bin: kernels/k_head_bf16.asm kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) $(if $(findstring _prefill.bin,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/k_argmax_f32.bin: kernels/k_argmax_parallel.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -f bin $< -o $@
+
 $(BUILD)/k_index_score.bin $(BUILD)/k_index_score_prefill.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SCORE_GQA_ABI $(if $(findstring _prefill,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
 
@@ -310,7 +323,7 @@ $(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
 	    --localize-symbol=kfd_mgpu_sync_all $< $@
 
 $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -DMM_GROUPED_MOE=$(GROUPED_MOE) -c $< -o $@
 
 $(BUILD)/check_replay.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -c $< -o $@

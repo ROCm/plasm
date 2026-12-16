@@ -175,7 +175,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             break;
         case GQA: {
             CHECK(score && !attention && address(a, 48) == address(score, 24));
-            CHECK(p->grid == M * 64 * 16 * 32 && p->block == 32 && a[18] == M && a[21] == 64);
+            CHECK(p->grid == M * 64 * 32 && p->block == 32 && p->lds == 8192 && a[18] == M && a[21] == 64);
             const uint32_t *meta = (const uint32_t *)address(a, 48);
             for (unsigned j = 0; j < M; j++, meta += 4) {
                 unsigned t = position + j;
@@ -208,22 +208,26 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             CHECK(p->lds == (kid == GATE_UP ? 8192 : 4096));
             break;
         case FOLD:
+            CHECK(M != 256);
             CHECK(plan && address(a, 16) == address(plan, 0) &&
                   address(a, 24) == address(router, 8));
             CHECK(p->grid == M * 1536);
             plan = router = NULL;
             break;
         case REDUCE:
-#if MM_BF16_ACT
-            CHECK(a[23] == g && a[22] == 6144 && p->grid == M * 256 && p->block == 256 && p->lds == 32);
-            if (plan && (ar % 2)) {
-                CHECK(address(a, 136) == address(plan, 0) && address(a, 144) == address(router, 8));
-                CHECK(a[39] == 4096 && a[40] == 0x5000);
-                plan = router = NULL;
+            CHECK(a[23] == g && a[22] == 6144);
+            if (M == 256) {
+                CHECK(p->grid == M * 256 && p->block == 256 && p->lds == 32);
+                CHECK(!!address(a, 112) == (ar + 1 < 2 * LAYERS));
+                CHECK(!!address(a, 136) == !!plan);
+                if (plan) {
+                    CHECK(address(a, 136) == address(plan, 0) && address(a, 144) == address(router, 8));
+                    CHECK(a[39] == 4096 && a[40] == 0x5000);
+                    plan = router = NULL;
+                }
+            } else {
+                CHECK(p->grid == M * 1536 && p->block == 64 && !p->lds);
             }
-#else
-            CHECK(a[23] == g && a[22] == 6144 && p->grid == M * 1536);
-#endif
             CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * M &&
                   a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * M);
             ar++;
@@ -267,8 +271,7 @@ static unsigned check_rank(unsigned g) {
         return rows;
     }
     CHECK(rows == 1 || rows == ROWS);
-    // A cached prefix can end anywhere. Each prefill packet must use
-    // one split count and leave the final prompt row for the scalar head.
+    // A matched prefix can end anywhere. Leave the last row for logits.
 #if MM_DSPARK
     if (in_verify_8) {
         if (MM_CHUNK_GQA)
@@ -278,9 +281,16 @@ static unsigned check_rank(unsigned g) {
     } else
 #endif
     {
-        unsigned expected = position + ROWS < g_n_prompt && position % 32 <= 32 - ROWS ? ROWS : 1;
-        CHECK(rows == expected);
-        CHECK(position / 32 == (position + rows - 1) / 32);
+        int can_batch = position + ROWS < g_n_prompt &&
+                        (MM_CHUNK_PREFILL || position % 32 <= 32 - ROWS);
+        CHECK(rows == (can_batch ? ROWS : 1));
+        if (!MM_CHUNK_PREFILL)
+            CHECK(position / 32 == (position + rows - 1) / 32);
+        if (MM_CHUNK_PREFILL && rows == ROWS) {
+            const uint32_t *ids = first->args;
+            for (unsigned j = 0; j < rows; ++j)
+                CHECK(ids[6 + j] == position + j);
+        }
     }
     unsigned last_pos = position + rows - 1;
     unsigned completed = last_pos / 128;
@@ -319,6 +329,16 @@ static unsigned check_rank(unsigned g) {
         if (MM_CHUNK_PREFILL && (id == 2 || id == 12))
             check_split(p, id, rows);
         switch (id) {
+#if MM_BF16_ACT
+        case 4: // LM head
+            CHECK(a[6] == 50016 && a[7] == 6144);
+            CHECK(p->grid == (50016 / 16) * 32 && p->block == 32 && !p->lds);
+            break;
+        case 11: // Local argmax
+            CHECK(a[6] == 50016 && a[7] == g * 50016);
+            CHECK(p->grid == rows * 512 && p->block == 512 && p->lds == 4096);
+            break;
+#endif
         case SCORE:
             // Link each consumer to the combined QK + index RoPE output.
             CHECK(score < LAYERS && rope == score + 1 && qk);
@@ -327,21 +347,7 @@ static unsigned check_rank(unsigned g) {
             const Packet *norm = &ctx->ring[(start + i - 3) % RING];
             const Packet *out = &ctx->ring[(start + i + 4) % RING];
             CHECK(proj->code == first->code + 2 * SLOT && out->code == proj->code);
-#if MM_BF16_ACT
-            if (score == 0) {
-                CHECK(address(proj->args, 24) == address(norm->args, 0));
-            } else {
-                const Packet *prev_ar = norm;
-#if MM_DSPARK
-                if (prev_ar->code == first->code + AUX * SLOT)
-                    prev_ar = &ctx->ring[(start + i - 4) % RING];
-#endif
-                CHECK(prev_ar->code == first->code + REDUCE * SLOT);
-                CHECK(address(proj->args, 24) == address(prev_ar->args, 112));
-            }
-#else
             CHECK(address(proj->args, 24) == address(norm->args, 0));
-#endif
             CHECK(address(qk, 0) == address(proj->args, 0));
             CHECK(address(qk, 8) == address(proj->args, 48));
             CHECK(address(qk, 16) == address(proj->args, 80));
@@ -384,7 +390,9 @@ static unsigned check_rank(unsigned g) {
             break;
 #endif
         case GQA:
-            CHECK(topk == gqa + 1 && p->grid == rows * 16 * 32 * splits && p->block == 32);
+            CHECK(topk == gqa + 1 && p->block == 32);
+            CHECK(p->grid == rows * (MM_CHUNK_GQA ? 1u : 16u) * 32 * splits);
+            CHECK(p->lds == (MM_CHUNK_GQA ? 8192u : 0u));
             gqa++;
             break;
         case MERGE:
@@ -400,28 +408,32 @@ static unsigned check_rank(unsigned g) {
             break;
 #if MM_GROUPED_MOE
         case GROUP: {
-            CHECK(MM_GROUPED_MOE && i && i + 3 < count);
+            CHECK(MM_GROUPED_MOE && i && i + 4 < count);
             CHECK(score == plans + 4 && p->header == 0x0b02);
             CHECK(p->grid == 32 && p->block == 32 && p->lds == 0);
             const Packet *router = &ctx->ring[(start + i - 1) % RING];
             const Packet *gu = &ctx->ring[(start + i + 1) % RING];
             const Packet *dn = &ctx->ring[(start + i + 2) % RING];
-            const Packet *reduce = &ctx->ring[(start + i + 3) % RING];
+            const Packet *fold = &ctx->ring[(start + i + 3) % RING];
+            const Packet *reduce = &ctx->ring[(start + i + 4) % RING];
             CHECK(router->code == first->code + ROUTER * SLOT && router->header == 0x0802);
             CHECK(address(router->args, 0) == address(a, 8) && address(router->args, 8) == address(a, 16));
             CHECK(gu->code == first->code + GATE_UP * SLOT && dn->code == first->code + DOWN * SLOT);
-            CHECK(gu->header == 0x0b02 && dn->header == 0x0b02);
+            CHECK(gu->header == 0x0b02 && dn->header == 0x0b02 && fold->header == 0x0b02);
             CHECK(gu->grid == rows * 4 * 192 * 128 && gu->block == 128 && gu->lds == 4096);
             CHECK(dn->grid == rows * 4 * 384 * 128 && dn->block == 128 && dn->lds == 2048);
             CHECK(address(gu->args, 0) == address(dn->args, 40));
             CHECK(address(gu->args, 48) == address(a, 0) && address(dn->args, 48) == address(a, 0));
             for (unsigned w = 0; w < 6; w++)
                 CHECK(address(w < 4 ? gu->args : dn->args, 8 * (1 + w % 4)) == layers[g][score - 1][20 + w]);
+            CHECK(fold->code == first->code + FOLD * SLOT);
+            CHECK(fold->grid == rows * 6144 / 4 && fold->block == 128 && fold->lds == 0);
+            CHECK(address(fold->args, 8) == address(dn->args, 0));
+            CHECK(address(fold->args, 16) == address(a, 0) && address(fold->args, 24) == address(a, 16));
             CHECK(reduce->code == first->code + REDUCE * SLOT);
-            CHECK(address(reduce->args, 128) == address(dn->args, 0));
-            CHECK(address(reduce->args, 136) == address(a, 0) && address(reduce->args, 144) == address(a, 16));
+            CHECK(address(fold->args, 0) == address(reduce->args, 16));
             uintptr_t buffers[] = {address(a, 0), address(a, 8), address(a, 16), address(gu->args, 0),
-                                   address(dn->args, 0), address(reduce->args, 16), address(gu->args, 40)};
+                                   address(dn->args, 0), address(fold->args, 0), address(gu->args, 40)};
             for (unsigned j = 0; j < 7; j++) {
                 CHECK(buffers[j]);
                 for (unsigned k = 0; k < j; k++)
@@ -432,11 +444,7 @@ static unsigned check_rank(unsigned g) {
         }
 #endif
         case REDUCE:
-#if MM_BF16_ACT
-            CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 256 && p->block == 256 && p->lds == 32);
-#else
             CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 1536);
-#endif
             CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS &&
                   a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS);
             ar++;
@@ -492,10 +500,10 @@ int kfd_mgpu_sync_all(void) {
                 unsigned groups = sparse ? index[8] / 128 : 1;
                 CHECK(p->code == g_kcode_va[g] + (g_prefill * KERNELS + ids[i]) * SLOT);
 #if MM_BF16_ACT
-                unsigned grids[] = {groups * 256, 32 * rows, (sparse ? 61 : 64) * 512 * rows, 512 * rows};
+                unsigned grids[] = {groups * 256, 32 * rows, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512) * rows, 512 * rows};
                 CHECK(p->grid == grids[i]);
 #else
-                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * 512, 512};
+                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512), 512};
                 CHECK(p->grid == rows * grids[i]);
 #endif
             }
@@ -510,6 +518,22 @@ int kfd_mgpu_sync_all(void) {
             timeout_snapshot(g);
         return -1;
     }
+#if MM_CHUNK_PREFILL
+    // For a partial final tile check its exact start, token IDs, and KV
+    // positions on all ranks. Verify and decode never move backwards.
+    if (position < g_n_prompt
+#if MM_DSPARK
+        && !in_verify_8
+#endif
+    ) {
+        unsigned body = g_n_prompt - 1;
+        unsigned left = body - position;
+        if (SCRATCH_ROWS == 256 && body >= SCRATCH_ROWS && left >= 5 * ROWS && left < SCRATCH_ROWS)
+            position = body - SCRATCH_ROWS;
+        else if (body >= ROWS && left >= 2 && left < ROWS)
+            position = body - ROWS;
+    }
+#endif
     unsigned rows = check_rank(0);
     for (unsigned g = 1; g < RANKS; g++)
         CHECK(check_rank(g) == rows);
@@ -541,6 +565,18 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
             g_n_prompt = position + SCRATCH_ROWS + 1;
             forward_prompt(prompt, position);
             CHECK(position == g_n_prompt);
+        }
+    }
+    if (MM_CHUNK_PREFILL) {
+        const unsigned tails[] = {0, 1, 2, 7, 8, 9, 39, 40, 41, 127, 255, 256, 257, 296};
+        const unsigned starts[] = {0, 31, 2044, 4095, 1048278};
+        for (unsigned i = 0; i < sizeof starts / sizeof *starts; i++) {
+            for (unsigned j = 0; j < sizeof tails / sizeof *tails; j++) {
+                position = starts[i];
+                g_n_prompt = position + tails[j] + 1;
+                forward_prompt(prompt, position);
+                CHECK(position == g_n_prompt);
+            }
         }
     }
     const unsigned spans[][2] = {
