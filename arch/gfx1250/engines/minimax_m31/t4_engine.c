@@ -308,42 +308,67 @@ static void eng_sfence(void) {
     __asm__ volatile("sfence" ::: "memory");
 }
 
-/* Freestanding double-precision sin/cos for RoPE table init (no libm). */
-static void eng_sincos_f64(double x, double *out_s, double *out_c) {
-    const double two_pi = 6.283185307179586476925286766559;
-    const double pi = 3.1415926535897932384626433832795;
-    const double half_pi = 1.5707963267948966192313216916398;
-    double k = (double)(int64_t)(x / two_pi);
-    x -= k * two_pi;
-    if (x > pi) x -= two_pi;
-    if (x < -pi) x += two_pi;
-    int flip_c = 0;
-    if (x > half_pi) {
-        x = pi - x;
-        flip_c = 1;
-    } else if (x < -half_pi) {
-        x = -pi - x;
-        flip_c = 1;
+/* Freestanding Cody-Waite double-precision sin/cos for RoPE table init (no libm). */
+static void eng_sincos_f32(double x, float *out_sin, float *out_cos) {
+    const double inv_pi2 = 0.63661977236758134308;     /* 2 / pi */
+    const double pi2_hi  = 1.57079632673412561417;     /* pi/2 hi */
+    const double pi2_lo  = 6.07710050650619224932e-11; /* pi/2 lo */
+    double kd = x * inv_pi2;
+    int64_t k = (kd >= 0.0) ? (int64_t)(kd + 0.5) : (int64_t)(kd - 0.5);
+    double r = (x - (double)k * pi2_hi) - (double)k * pi2_lo;
+    double r2 = r * r;
+    double s = r * (1.0 + r2 * (-1.66666666666666324348e-1
+                  + r2 * ( 8.33333333332248946124e-3
+                  + r2 * (-1.98412698298579493134e-4
+                  + r2 * ( 2.75573137070700676789e-6
+                  + r2 * (-2.50507602534068634195e-8))))));
+    double c = 1.0 + r2 * (-0.5
+                  + r2 * ( 4.16666666666666019037e-2
+                  + r2 * (-1.38888888888741095749e-3
+                  + r2 * ( 2.48015872894767294178e-5
+                  + r2 * (-2.75573143513906633035e-7
+                  + r2 * ( 2.08757232129817482790e-9))))));
+    switch ((uint32_t)k & 3u) {
+        case 0u: *out_sin = (float)s;  *out_cos = (float)c;  break;
+        case 1u: *out_sin = (float)c;  *out_cos = (float)-s; break;
+        case 2u: *out_sin = (float)-s; *out_cos = (float)-c; break;
+        default: *out_sin = (float)-c; *out_cos = (float)s;  break;
     }
-    double x2 = x * x;
-    double s = x * (1.0 - x2 * (1.0 / 6.0 - x2 * (1.0 / 120.0 - x2 * (1.0 / 5040.0 - x2 / 362880.0))));
-    double c = 1.0 - x2 * (0.5 - x2 * (1.0 / 24.0 - x2 * (1.0 / 720.0 - x2 * (1.0 / 40320.0 - x2 / 3628800.0))));
-    *out_s = s;
-    *out_c = flip_c ? -c : c;
 }
 
-/* Exact freestanding 10000000^(-2*i/64) via IEEE-754 exp2(-0.72667397f * i).
- * Precomputed exact IEEE-754 FP32 constants for rotary_dim=64, theta=10,000,000. */
+/* Exact IEEE-754 FP32 inverse frequencies for rotary_dim=64, rope_theta=10,000,000:
+ * inv_freq[i] = 10000000^(-2*i/64), bit-identical to minimax_main.asm and dspark_draft.c. */
 static const uint32_t k_rope_inv_freq_bits[32] = {
-    0x3F800000u, 0x3F1AE991u, 0x3EB892A2u, 0x3E5A8F7Cu,
-    0x3DFED85Eu, 0x3D9E9BB2u, 0x3D3DE831u, 0x3CDCD03Au,
-    0x3C7B02F7u, 0x3C1720D2u, 0x3BB6A6EBu, 0x3B5997C4u,
-    0x3AFD8C1Du, 0x3A9D8F0Bu, 0x3A3D1770u, 0x39DC31FCu,
-    0x397A0BF0u, 0x3916278Du, 0x38B5E264u, 0x3858A528u,
-    0x37FC451Au, 0x379C853Cu, 0x373C48A3u, 0x36DB956Au,
-    0x367916CBu, 0x3615300Du, 0x35B51FD1u, 0x3557B5F8u,
-    0x34FB02AEu, 0x349B7E3Au, 0x343B7B93u, 0x33DAFAA1u,
+    0x3f800000u, 0x3f1ab32bu, 0x3ebaf81au, 0x3e61f836u,
+    0x3e088d77u, 0x3da50957u, 0x3d47763fu, 0x3cf11176u,
+    0x3c91ad39u, 0x3c301052u, 0x3bd4ca14u, 0x3b80967du,
+    0x3b1b690du, 0x3abbd3ecu, 0x3a6301e2u, 0x3a092e02u,
+    0x39a5cb5fu, 0x394860c1u, 0x38f22ce3u, 0x3892587fu,
+    0x3830df51u, 0x37d5c442u, 0x37812dacu, 0x371c1fc4u,
+    0x36bcb0c1u, 0x36640cc6u, 0x3609cf4bu, 0x35a68e4cu,
+    0x35494c56u, 0x34f3499cu, 0x3493048eu, 0x3431af44u,
 };
+
+static void eng_ensure_ds_rope_pos(T4Engine *eng, uint32_t target_end) {
+    if (target_end > eng->ds_cos_cap)
+        target_end = eng->ds_cos_cap;
+    if (target_end <= eng->ds_cos_filled)
+        return;
+    uint32_t ng = eng->cfg.n_gpus;
+    float c_row[32], s_row[32];
+    for (uint32_t p = eng->ds_cos_filled; p < target_end; p++) {
+        for (uint32_t j = 0; j < 32u; j++) {
+            double ang = (double)p * (double)eng->inv_freq[j];
+            eng_sincos_f32(ang, &s_row[j], &c_row[j]);
+        }
+        uint64_t off = (uint64_t)p * 32u * 4u;
+        for (uint32_t g = 0; g < ng; g++) {
+            eng_copy((void *)(uintptr_t)(eng->ds_cos_tab[g] + off), c_row, 128u);
+            eng_copy((void *)(uintptr_t)(eng->ds_sin_tab[g] + off), s_row, 128u);
+        }
+    }
+    eng->ds_cos_filled = target_end;
+}
 
 static void *karg_alloc(T4Engine *eng, uint32_t g, uint32_t bytes) {
     uint64_t align_b = (bytes + 63u) & ~63ull;
@@ -560,9 +585,12 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
             uint32_t d_slots = cfg->draft_ring_slots ? cfg->draft_ring_slots : T4_DRAFT_WINDOW;
             uint32_t n_leases = cfg->n_draft_leases ? cfg->n_draft_leases : cfg->max_reqs;
             uint32_t cos_max = cfg->draft_cos_max_pos ? cfg->draft_cos_max_pos : 4096u;
+            eng->ds_cos_cap = cos_max;
             eng->ds_ring_layer_stride_b = (uint64_t)d_slots * cfg->kv_per_gpu * T4_HEAD_DIM * 2u;
             eng->ds_ring_lease_stride_b = (uint64_t)T4_DRAFT_LAYERS * eng->ds_ring_layer_stride_b;
             uint64_t total_ring_b = (uint64_t)n_leases * eng->ds_ring_lease_stride_b;
+            uint64_t ds_ar_max_m = (uint64_t)cfg->max_reqs * T4_DRAFT_K;
+            uint64_t ds_ar_inbox_sz = 3ull * 4ull * ds_ar_max_m * H * 4u;
             eng->ds_ring_k[g] = ops->alloc_vram(ops->ctx, g, total_ring_b, T4_KFD_VRAM_PUBLIC);
             eng->ds_ring_v[g] = ops->alloc_vram(ops->ctx, g, total_ring_b, T4_KFD_VRAM_PUBLIC);
             eng->ds_ctx_fc[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * T4_RES_BYTES, T4_KFD_VRAM_PUBLIC);
@@ -572,23 +600,16 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
             eng->ds_attn_parts[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)M * cfg->q_per_gpu * 8u * 528u, T4_KFD_VRAM_PUBLIC);
             eng->ds_cos_tab[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)cos_max * 32u * 4u, T4_KFD_VRAM_PUBLIC);
             eng->ds_sin_tab[g] = ops->alloc_vram(ops->ctx, g, (uint64_t)cos_max * 32u * 4u, T4_KFD_VRAM_PUBLIC);
+            eng->ds_ar_inbox[g] = ops->alloc_vram_p2p(ops->ctx, g, ds_ar_inbox_sz);
             eng->ds_mk_inbox[g] = ops->alloc_vram_p2p(ops->ctx, g, 4096u);
             eng->ds_mk_wgsync[g] = ops->alloc_vram(ops->ctx, g, 8192u, T4_KFD_VRAM_PUBLIC);
             if (!eng->ds_ring_k[g] || !eng->ds_ring_v[g] || !eng->ds_ctx_fc[g] ||
                 !eng->ds_ctx_norm[g] || !eng->ds_ctx_k[g] || !eng->ds_ctx_v[g] ||
                 !eng->ds_attn_parts[g] || !eng->ds_cos_tab[g] || !eng->ds_sin_tab[g] ||
-                !eng->ds_mk_inbox[g] || !eng->ds_mk_wgsync[g])
+                !eng->ds_ar_inbox[g] || !eng->ds_mk_inbox[g] || !eng->ds_mk_wgsync[g])
                 return -8;
-            float *ctab = (float *)(uintptr_t)eng->ds_cos_tab[g];
-            float *stab = (float *)(uintptr_t)eng->ds_sin_tab[g];
-            for (uint32_t p = 0; p < cos_max; p++) {
-                for (uint32_t j = 0; j < 32u; j++) {
-                    double s_val = 0.0, c_val = 1.0;
-                    eng_sincos_f64((double)p * (double)eng->inv_freq[j], &s_val, &c_val);
-                    ctab[p * 32u + j] = (float)c_val;
-                    stab[p * 32u + j] = (float)s_val;
-                }
-            }
+            eng_fill_u32(eng->ds_ar_inbox[g], (ng == 1u) ? 0x00000000u : T4_LAMPORT_SENT,
+                         (size_t)(ds_ar_inbox_sz / 4u));
             eng_fill_u32(eng->ds_mk_inbox[g], T4_LAMPORT_SENT, 4096u / 4u);
             eng_fill_u32(eng->ds_mk_wgsync[g], T4_LAMPORT_SENT, 8192u / 4u);
 
@@ -611,6 +632,8 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         if (!eng->sh_ds_pos || !eng->sh_ds_slots || !eng->sh_ds_out_toks ||
             !eng->sh_ds_out_conf || !eng->sh_ds_mk_to)
             return -10;
+        /* Pre-populate initial 4096 RoPE rows; higher positions are extended lazily on demand. */
+        eng_ensure_ds_rope_pos(eng, 4096u);
     }
 
     /* Parse and cache every populated 64-byte HSA kernel descriptor for dispatch validation. */
@@ -629,11 +652,12 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     return 0;
 }
 
-static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
-                           uint64_t out_f32, uint64_t res_f32, uint64_t in_local,
-                           uint64_t norm_out, uint64_t norm_w,
-                           uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
-                           uint32_t call_idx) {
+static int emit_lamport_ar_with_inbox(T4Engine *eng, uint32_t g, uint32_t M_pad,
+                                      const uint64_t *inboxes,
+                                      uint64_t out_f32, uint64_t res_f32, uint64_t in_local,
+                                      uint64_t norm_out, uint64_t norm_w,
+                                      uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
+                                      uint32_t call_idx) {
     uint32_t ng = eng->cfg.n_gpus;
     uint32_t H = eng->cfg.hidden;
     uint32_t msg_bytes = H * M_pad * 4u;
@@ -659,13 +683,13 @@ static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
         ka_u->res_f32 = res_f32;
         ka_u->in_local = in_local;
         if (ng == 1u) {
-            ka_u->inbox[0] = eng->ar_inbox[0];
+            ka_u->inbox[0] = inboxes[0];
             ka_u->inbox[1] = eng->ar_sink[0];
             ka_u->inbox[2] = eng->ar_sink[0];
             ka_u->inbox[3] = eng->ar_sink[0];
         } else {
             for (uint32_t r = 0; r < ng; r++)
-                ka_u->inbox[r] = eng->ar_inbox[r];
+                ka_u->inbox[r] = inboxes[r];
         }
         ka_u->N = H * M_pad;
         ka_u->my_rank = g;
@@ -696,13 +720,13 @@ static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
     ka->res_f32 = res_f32;
     ka->in_local = in_local;
     if (ng == 1u) {
-        ka->inbox[0] = eng->ar_inbox[0];
+        ka->inbox[0] = inboxes[0];
         ka->inbox[1] = eng->ar_sink[0];
         ka->inbox[2] = eng->ar_sink[0];
         ka->inbox[3] = eng->ar_sink[0];
     } else {
         for (uint32_t r = 0; r < ng; r++)
-            ka->inbox[r] = eng->ar_inbox[r];
+            ka->inbox[r] = inboxes[r];
     }
     ka->N = H;
     ka->my_rank = g;
@@ -720,6 +744,16 @@ static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
     ka->M_pad = M_pad;
 
     return eng_emit(eng, g, T4K_LAMPORT_AR, ka, sizeof(*ka), M_pad * 256u, 256u, 32u, 0);
+}
+
+static int emit_lamport_ar(T4Engine *eng, uint32_t g, uint32_t M_pad,
+                           uint64_t out_f32, uint64_t res_f32, uint64_t in_local,
+                           uint64_t norm_out, uint64_t norm_w,
+                           uint64_t moe_down, uint64_t moe_plan, uint64_t moe_w,
+                           uint32_t call_idx) {
+    return emit_lamport_ar_with_inbox(eng, g, M_pad, eng->ar_inbox,
+                                      out_f32, res_f32, in_local,
+                                      norm_out, norm_w, moe_down, moe_plan, moe_w, call_idx);
 }
 
 int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *plan,
@@ -1232,6 +1266,15 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     uint32_t n_m_tiles = (M_draft + 15u) >> 4;
     int rc;
 
+    /* Ensure draft RoPE cos/sin tables cover every sequence position in this round. */
+    uint32_t max_pos_needed = 0u;
+    for (uint32_t s = 0; s < n_seqs; s++) {
+        const T4SeqState *seq = &rt->seqs[slots[s]];
+        if (seq->state == T4_SEQ_DECODING && seq->seq_len + T4_DRAFT_K > max_pos_needed)
+            max_pos_needed = seq->seq_len + T4_DRAFT_K;
+    }
+    eng_ensure_ds_rope_pos(eng, max_pos_needed);
+
     /* 0. Project any unprojected committed aux rows into each sequence's private
      *    draft KV ring BEFORE running the batched 5-layer draft query backbone. */
     for (uint32_t s = 0; s < n_seqs; s++) {
@@ -1388,18 +1431,18 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
     }
     eng_zero((void *)(uintptr_t)eng->sh_timeout_rec, 64u);
     eng_zero((void *)(uintptr_t)eng->sh_ds_mk_to, 64u);
-    if (M_draft != eng->last_ar_m_pad) {
-        uint32_t clear_m = (M_draft > eng->last_ar_m_pad) ? M_draft : eng->last_ar_m_pad;
+    if (M_draft != eng->last_ds_ar_m_pad) {
+        uint32_t clear_m = (M_draft > eng->last_ds_ar_m_pad) ? M_draft : eng->last_ds_ar_m_pad;
         size_t clear_words = (size_t)3u * 4u * clear_m * H;
         for (uint32_t g = 0; g < ng; g++)
-            eng_fill_u32(eng->ar_inbox[g], (ng == 1u) ? 0x00000000u : T4_LAMPORT_SENT, clear_words);
-        eng->ar_call_idx = 0u;
-        eng->last_ar_m_pad = M_draft;
+            eng_fill_u32(eng->ds_ar_inbox[g], (ng == 1u) ? 0x00000000u : T4_LAMPORT_SENT, clear_words);
+        eng->ds_ar_call_idx = 0u;
+        eng->last_ds_ar_m_pad = M_draft;
     }
     eng_sfence();
 
     /* 1. Batched query embedding [M_draft, H] + 5-layer draft backbone + batched FC lm_head */
-    uint32_t ds_ar_base = eng->ar_call_idx;
+    uint32_t ds_ar_base = eng->ds_ar_call_idx;
     for (uint32_t g = 0; g < ng; g++) {
         uint32_t local_ar_idx = ds_ar_base;
         T4KaEmbed *ka_e = (T4KaEmbed *)karg_alloc(eng, g, sizeof(T4KaEmbed));
@@ -1503,10 +1546,10 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             if (rc != 0)
                 return rc;
 
-            rc = emit_lamport_ar(eng, g, M_draft,
-                                 eng->hidden[g], eng->hidden[g], eng->p_attn[g],
-                                 eng->normed[g], dlp->post_attn_layernorm,
-                                 0ull, 0ull, 0ull, local_ar_idx++);
+            rc = emit_lamport_ar_with_inbox(eng, g, M_draft, eng->ds_ar_inbox,
+                                            eng->hidden[g], eng->hidden[g], eng->p_attn[g],
+                                            eng->normed[g], dlp->post_attn_layernorm,
+                                            0ull, 0ull, 0ull, local_ar_idx++);
             if (rc != 0)
                 return rc;
 
@@ -1528,9 +1571,9 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
             if (rc != 0)
                 return rc;
 
-            rc = emit_lamport_ar(eng, g, M_draft,
-                                 eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
-                                 0ull, 0ull, 0ull, 0ull, 0ull, local_ar_idx++);
+            rc = emit_lamport_ar_with_inbox(eng, g, M_draft, eng->ds_ar_inbox,
+                                            eng->hidden[g], eng->hidden[g], eng->p_ffn[g],
+                                            0ull, 0ull, 0ull, 0ull, 0ull, local_ar_idx++);
             if (rc != 0)
                 return rc;
         }
@@ -1564,7 +1607,7 @@ int t4_engine_exec_batched_draft(T4Engine *eng, T4Runtime *rt,
         if (rc != 0)
             return rc;
     }
-    eng->ar_call_idx = ds_ar_base + 2u * T4_DRAFT_LAYERS;
+    eng->ds_ar_call_idx = ds_ar_base + 2u * T4_DRAFT_LAYERS;
 
     /* 2. Per-sequence Markov + Confidence head with ONE global monotonic Lamport slot phase */
     for (uint32_t s = 0; s < n_seqs; s++) {

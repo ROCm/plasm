@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "t4_batch.h"
 #include "t4_engine.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -304,6 +305,15 @@ int main(void) {
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
     mock.eng_ptr = &eng;
+
+    /* Verify RoPE inv_freq[0..31] matches exact IEEE-754 10000000^(-2*i/64) bit-for-bit */
+    for (uint32_t i = 0; i < 32u; i++) {
+        float expected = (float)pow(10000000.0, -2.0 * (double)i / 64.0);
+        uint32_t got_bits = 0, exp_bits = 0;
+        memcpy(&got_bits, &eng.inv_freq[i], 4);
+        memcpy(&exp_bits, &expected, 4);
+        CHECK(got_bits == exp_bits);
+    }
 
     /* Admit C=4 mixed workload: 3 verify-8 decodes (pos 31, 127, 2300) + 1 prefill (18 toks) => M_valid=42, M_pad=48!
      * Also simulate a shared partial page on seq 0 so CoW copy triggers! */

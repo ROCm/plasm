@@ -217,6 +217,9 @@ typedef struct {
     uint32_t ar_call_idx;
     uint32_t last_ar_m_pad;
     uint32_t ds_ar_call_idx;
+    uint32_t last_ds_ar_m_pad;
+    uint32_t ds_cos_filled;
+    uint32_t ds_cos_cap;
     T4KernelDescInfo kdesc[T4_MAX_GPUS][T4K_COUNT];
 
     /* Per-GPU scratch & dynamic metadata buffers */
@@ -273,6 +276,7 @@ typedef struct {
     uint64_t ds_attn_parts[T4_MAX_GPUS];
     uint64_t ds_cos_tab[T4_MAX_GPUS];
     uint64_t ds_sin_tab[T4_MAX_GPUS];
+    uint64_t ds_ar_inbox[T4_MAX_GPUS];
     uint64_t ds_mk_inbox[T4_MAX_GPUS];
     uint64_t ds_mk_wgsync[T4_MAX_GPUS];
     uint64_t sh_ds_seq_descs[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* T4DsparkSeqDesc[max_reqs] */
