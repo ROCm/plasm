@@ -1,0 +1,30 @@
+NASM ?= nasm
+PYTHON ?= python3
+OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
+ROOT := ../../../../..
+ISA_DIR := $(ROOT)/toolchain/isa
+VERIFY := $(ROOT)/toolchain/verify/amdgpu.py
+WMMA_CHECK := $(ROOT)/toolchain/verify/wmma_hazards.py
+BUILD ?= ../build/dspark_wip
+KSLOT_MAX ?= 4096
+
+KERNELS := k_dspark_fc_bf16 k_dspark_rope_ring k_dspark_attn_4096 k_dspark_markov_conf
+BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
+
+.PHONY: all clean check-hazards
+
+all: $(BINS) check-hazards
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/%.bin: %.asm b17_common.inc $(ISA_DIR)/gfx1250_strict.inc | $(BUILD)
+	$(NASM) -f bin -I $(ISA_DIR)/ -I ./ $< -o $@
+	@sz=$$(stat -c%s $@); if [ "$$sz" -gt $(KSLOT_MAX) ]; then echo "ERROR: $@ is $$sz B > $(KSLOT_MAX) B"; rm -f $@; exit 1; fi
+	$(PYTHON) $(VERIFY) --arch gfx1250 --objdump $(OBJDUMP) --skip-desc 256 $@ > $(BUILD)/$*.verify
+
+check-hazards: $(BINS)
+	$(PYTHON) $(WMMA_CHECK) $(BINS)
+
+clean:
+	rm -rf $(BUILD)
