@@ -354,6 +354,7 @@ m_df_tps_sfx:       db ' tok/s',0
 m_df_brk_draft:     db ' (draft=',0
 m_df_brk_ver:       db ' ms, verify=',0
 m_df_brk_end:       db ' ms)',10,0
+m_sv_drain_ok:      db 'PLASM-SERVE-816B: drain complete',10,0
 m_df_err_draft:     db 'MUSE-SPARK-DFLASH2 ERR: df_draft_b8 failed ret=',0
 m_df_err_fwd:       db 'MUSE-SPARK-DFLASH2 ERR: muse_forward_b8 failed ret=',0
 m_neg:              db '-',0
@@ -8455,11 +8456,41 @@ _start:
 
 .chk_smoke_max:
     ; --serve <port> -> enter live 816B OpenAI HTTP/SSE serving loop
+    ; Return codes: 0=clean drain, 1=init error (no GPU work pending), 2=GPU wait failed (hold idle)
     cmp dword [g_serve_port],0
     je .chk_smoke_max_orig
     mov edi,[g_serve_port]
     call muse_serve_loop
-    jmp .shutdown
+    test eax,eax
+    jz .serve_drain_ok
+    cmp eax,1
+    je .serve_init_err
+    ; Status 2 (GPU wait/sync failure): do NOT call kfd_mgpu_fini; hold idle for user inspection.
+.serve_fault_hold:
+    sub rsp,16
+.sfh_lp:
+    mov qword [rsp + 0],1           ; tv_sec = 1
+    mov qword [rsp + 8],0           ; tv_nsec = 0
+    mov rdi,rsp
+    xor esi,esi
+    mov eax,35                      ; SYS_nanosleep
+    syscall
+    jmp .sfh_lp
+.serve_init_err:
+    cmp dword [g_st_dry_run],0
+    jne .serve_exit_err
+    call kfd_mgpu_fini
+.serve_exit_err:
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+.serve_drain_ok:
+    cmp dword [g_st_dry_run],0
+    jne .exit_ok
+    call kfd_mgpu_fini
+    lea rdi,[m_sv_drain_ok]
+    call muse_print_str
+    jmp .exit_ok
 .chk_smoke_max_orig:
     ; max_tokens == 0 (or --load-only / --dry-run) -> clean smoke-test exit
     cmp dword [g_max_tokens],0

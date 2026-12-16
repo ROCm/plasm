@@ -384,6 +384,7 @@ times (256 - 64) db 0
     ; GFX1250 Wave32 16x16 layout: col = n_base + 16*sub + lane_row,
     ; row = m_base + 8*lane_half + i
     ; ========================================================================
+    times 2 dd 0x7e000000    ; v_nop. Allow four VALU slots before reusing BF16 WMMA input v10.
     R4_V_LSHLREV_B32_E32 10, R_IMM(3), 2            ; v10 = 8 * lane_half
     R4_V_ADD_NC_U32_E32  10, 17, 10                 ; v10 = row0 = m_base + 8 * lane_half
     R4_S_LSHL_B32        36, 11, R_IMM(2)           ; s36 = N * 4 (1-row byte stride)

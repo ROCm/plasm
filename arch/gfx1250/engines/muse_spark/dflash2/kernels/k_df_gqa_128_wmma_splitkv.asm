@@ -337,6 +337,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  9, 35, 1
     R4_V_CMP_LE_U32_E32  34, 9
     R4_V_MOV_B32_LIT     10, 0xF1800000
+    times 1 dd 0x7e000000    ; v_nop. Fourth VALU slot before the mask reads WMMA result v48.
     %assign _m 0
     %rep 8
     R4_V_CNDMASK_B32_E32 (48 + _m), R_VSRC(48 + _m), 10
@@ -469,6 +470,11 @@ times (256 - 64) db 0
         R4_S_MOV_B32         S_EXEC_LO, 45
 
         G1250_V_WMMA_F32_16X16X32_BF16 (64 + _dt * 8), 48, 56, (64 + _dt * 8)
+        %if _dt < 7
+            times 4 dd 0x7e000000    ; v_nop. Protect v56 before the next V tile.
+        %else
+            times 2 dd 0x7e000000    ; v_nop. Two more VALU slots precede v48 reuse on the loop edge.
+        %endif
         %assign _dt _dt + 1
     %endrep
 

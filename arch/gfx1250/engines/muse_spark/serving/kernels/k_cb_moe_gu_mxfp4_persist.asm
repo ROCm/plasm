@@ -1044,7 +1044,12 @@ times (256 - 64) db 0
 %if PERSIST_WGS > 0
     R4_S_MOV_B32_LIT     4, PERSIST_WGS
     R4_S_ADD_CO_U32      2, 2, 4
+    ; Use the same slot divisor as .persist_iter (4096 / N_TILE tasks per slot).
+%if N_TILE == 32
+    R4_S_LSHR_B32        4, 2, R_IMM(7)
+%else
     R4_S_LSHR_B32        4, 2, R_IMM(6)
+%endif
     R4_S_CMP_LT_U32      4, S_N_ACT
     R4_S_CBRANCH_SCC1    .persist_reload
     R4_S_ENDPGM
