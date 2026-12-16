@@ -21,7 +21,7 @@ ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
 endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
-KFLAGS    := -f bin -Wall -Werror -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
+KFLAGS    := -f bin -Wall -Werror -I. -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
 
 MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
 BUILD     := build
@@ -159,7 +159,7 @@ muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/servin
 muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
-$(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm | $(BUILD)
+$(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
 
 $(BUILD)/k_paged_kv_scatter_bf16.bin: kernels/k_paged_kv_scatter_bf16.asm | $(BUILD)
@@ -186,7 +186,7 @@ $(BUILD)/k_cb_df_top1_fp8.bin: kernels/k_cb_gemm_fp8_m64_n128_tdm.asm kernels/df
 $(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top1_reduce.inc kernels/df_top1.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
 
-$(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm | $(BUILD)
+$(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
 
 clean:
