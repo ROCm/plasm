@@ -168,7 +168,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     32, 0x7FFFFFFF             ; abs mask
     R4_S_MOV_B32_LIT     33, 0x39000000             ; 1.0f / 8192.0f
     R4_S_MOV_B32_LIT     34, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     35, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     35, 0x3B14F209             ; 1.0f / 440.0f
 
     ; Dispatch on mode (0, 1, or 2)
     R4_S_CMP_EQ_U32      20, R_IMM(2)

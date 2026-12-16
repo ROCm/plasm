@@ -343,7 +343,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride!)
     R4_S_LSHL_B32        41, 18, R_IMM(10)          ; s41 = page_bytes = 16 * kv_stride (2048B for TP8)
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     27, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
     R4_S_MOV_B32_LIT     28, 0x05040100             ; perm sel: combine two u16 pairs
     R4_S_MOV_B32_LIT     29, 0xFF800000             ; -inf
     R4_S_MOV_B32_LIT     63, 0x7FFFFFFF             ; abs mask
