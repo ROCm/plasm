@@ -171,7 +171,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         case TOPK:
             CHECK(score && address(a, 8) == address(score, 16) &&
                   address(a, 16) == address(score, 24));
-            CHECK(a[6] == M && a[7] == 32768 && p->grid == M * 32 && p->block == 32 && p->lds == 0);
+            CHECK(a[6] == M && a[7] == 32768 && p->grid == M * 512 && p->block == 512 && p->lds == 29696);
             break;
         case GQA: {
             CHECK(score && !attention && address(a, 48) == address(score, 24));
@@ -376,7 +376,7 @@ static unsigned check_rank(unsigned g) {
             break;
         case TOPK:
 #if MM_BF16_ACT
-            CHECK(score == topk + 1 && p->grid == rows * 32 && p->block == 32 && p->lds == 0);
+            CHECK(score == topk + 1 && p->grid == rows * 512 && p->block == 512 && p->lds == 29696);
 #else
             CHECK(score == topk + 1 && p->grid == rows * 256 && p->block == 256 && p->lds == 64);
 #endif
@@ -500,7 +500,7 @@ int kfd_mgpu_sync_all(void) {
                 unsigned groups = sparse ? index[8] / 128 : 1;
                 CHECK(p->code == g_kcode_va[g] + (g_prefill * KERNELS + ids[i]) * SLOT);
 #if MM_BF16_ACT
-                unsigned grids[] = {groups * 256, 32 * rows, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512) * rows, 512 * rows};
+                unsigned grids[] = {groups * 256, 512 * rows, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512) * rows, 512 * rows};
                 CHECK(p->grid == grids[i]);
 #else
                 unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * (MM_CHUNK_GQA ? 32 : 512), 512};

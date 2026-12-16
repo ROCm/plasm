@@ -156,8 +156,13 @@ static void check(unsigned n, unsigned heads, unsigned splits, unsigned rows, Ar
         host[g].splits = splits;
         memcpy(args[g], host + g, sizeof(Args));
         if (n > LEN) {
+#ifdef MM_BF16_ACT
+            kfd_mgpu_enqueue(g, code + 16384, args[g], ((n + rows - 2) / 128) * 256, 256, 512);
+            kfd_mgpu_enqueue(g, code + 20480, args[g], rows * 512, 512, 29696);
+#else
             kfd_mgpu_enqueue(g, code + 16384, args[g], rows * ((n - 1) / 128) * 256, 256, 32);
             kfd_mgpu_enqueue(g, code + 20480, args[g], rows * 256, 256, 64);
+#endif
         }
         kfd_mgpu_enqueue(g, code, args[g], rows * heads * splits * 32, 32, 0);
         // SPX always records the merge, including for the first 32 positions.

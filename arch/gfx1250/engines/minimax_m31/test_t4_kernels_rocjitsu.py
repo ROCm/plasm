@@ -232,7 +232,7 @@ def test_t4_c4_paged_attention_pipeline_bit_exact_rocjitsu():
 
             # 3) Zero-barrier Streaming Top-15 Indexer
             ka_topk = struct.pack("<QQQII", b_blocks.va, b_scores.va, b_meta.va, m_pad, score_stride_bytes)
-            kfd.dispatch(k_topk, ka_topk, grid_x=m_pad * 32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_topk, ka_topk, grid_x=m_pad * 512, block_x=512, lds_bytes=29696)
 
             # 4) k_gqa_heads + k_gqa_merge_chunk
             ka_gqa = struct.pack(
