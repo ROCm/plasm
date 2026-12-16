@@ -630,16 +630,102 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
     static MockLayer g_mock_layers[4][65];
     static uint16_t g_mock_conf_b_bf16[4] = {0x3FC0u, 0x3FC0u, 0x3FC0u, 0x3FC0u}; /* +1.5f */
     static uint32_t g_pkt_count[4];
+    static uint32_t g_live_direct[4];
+    static uint32_t g_ib_calls[4];
+    static uint32_t g_ib_rec_calls[4];
     static uint32_t g_sys_count[4];
     static uint32_t g_ar_cur_slots[32];
     static uint32_t g_ar_n;
     static uint32_t g_attn_ctx_lens[64];
     static uint32_t g_attn_qstarts[64];
     static uint32_t g_attn_n;
+    static uint32_t g_ctx_rope_gx[16];
+    static uint32_t g_ctx_rope_n;
+    static uint32_t g_embed_toks[8];
+    static uint32_t g_embed_n;
+    static uint32_t g_mk_toks[8];
+    static uint32_t g_mk_n;
     static uint64_t g_last_sh_io;
     static uint64_t g_cos_va0, g_sin_va0;
     static uint64_t g_conf_b_f32_va0;
     static int g_inject_timeout_rank2;
+
+    static uint64_t g_rec_va[4];
+    static uint32_t g_rec_max_dw[4];
+    static uint32_t g_rec_dw[4];
+    static int g_rec_on[4];
+
+    static void mock_inspect_pkt(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, int is_sys) {
+        g_pkt_count[gpu]++;
+        if (is_sys) g_sys_count[gpu]++;
+        if (gpu == 0 && desc == g_kcode_va[0] + g_dspark_prefill_off + 0u * 4096u && g_embed_n < 8u) {
+            const uint32_t *p32 = (const uint32_t *)(uintptr_t)ka;
+            g_embed_toks[g_embed_n++] = p32[6];
+        }
+        if (gpu == 0 && desc == g_kcode_va[0] + g_dspark_prefill_off + 15u * 4096u && g_ar_n < 32u) {
+            const uint32_t *p32 = (const uint32_t *)(uintptr_t)ka;
+            g_ar_cur_slots[g_ar_n++] = p32[24] / (4u * 6144u * 4u * 8u);
+        }
+        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 1u * 4096u) {
+            const DsparkRopeRingKernarg *rka = (const DsparkRopeRingKernarg *)(uintptr_t)ka;
+            if (rka->flags == 0u && g_ctx_rope_n < 16u) g_ctx_rope_gx[g_ctx_rope_n++] = gx;
+        }
+        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 2u * 4096u && g_attn_n < 64u) {
+            const DsparkAttnKernarg *aka = (const DsparkAttnKernarg *)(uintptr_t)ka;
+            g_attn_ctx_lens[g_attn_n] = aka->ctx_len;
+            g_attn_qstarts[g_attn_n] = aka->query_start_pos;
+            g_attn_n++;
+        }
+        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 3u * 4096u && g_mk_n < 8u) {
+            const DsparkMarkovKernarg *mka = (const DsparkMarkovKernarg *)(uintptr_t)ka;
+            g_mk_toks[g_mk_n++] = mka->last_token;
+        }
+    }
+
+    static void mock_emit(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds, int is_sys) {
+        if (g_rec_on[gpu]) {
+            uint8_t *p = (uint8_t *)(uintptr_t)(g_rec_va[gpu] + (uint64_t)g_rec_dw[gpu] * 4u);
+            memset(p, 0, 64u);
+            *(uint16_t *)(p + 0x00) = is_sys ? 0x1502u : 0x0B02u;
+            *(uint16_t *)(p + 0x04) = (uint16_t)bx;
+            *(uint32_t *)(p + 0x0C) = gx;
+            *(uint32_t *)(p + 0x1C) = lds;
+            *(uint64_t *)(p + 0x20) = desc;
+            *(uint64_t *)(p + 0x28) = ka;
+            g_rec_dw[gpu] += 16u;
+            return;
+        }
+        g_live_direct[gpu]++;
+        mock_inspect_pkt(gpu, desc, ka, gx, is_sys);
+    }
+
+    uint64_t kfd_mgpu_ib_alloc(uint32_t gpu, uint64_t size) {
+        (void)gpu;
+        return (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+    }
+    void kfd_mgpu_ib_begin(uint32_t gpu, uint64_t ib_va, uint32_t max_bytes) {
+        g_rec_va[gpu] = ib_va;
+        g_rec_max_dw[gpu] = max_bytes / 4u;
+        g_rec_dw[gpu] = 0u;
+        g_rec_on[gpu] = 1;
+        g_ib_rec_calls[gpu]++;
+    }
+    uint32_t kfd_mgpu_ib_end(uint32_t gpu) {
+        g_rec_on[gpu] = 0;
+        return g_rec_dw[gpu];
+    }
+    void kfd_mgpu_enqueue_ib(uint32_t gpu, uint64_t ib_va, uint32_t ib_dw) {
+        g_ib_calls[gpu]++;
+        uint32_t npkts = ib_dw / 16u;
+        for (uint32_t i = 0u; i < npkts; ++i) {
+            const uint8_t *p = (const uint8_t *)(uintptr_t)(ib_va + (uint64_t)i * 64u);
+            uint16_t hdr = *(const uint16_t *)(p + 0x00);
+            uint32_t gx = *(const uint32_t *)(p + 0x0C);
+            uint64_t desc = *(const uint64_t *)(p + 0x20);
+            uint64_t ka = *(const uint64_t *)(p + 0x28);
+            mock_inspect_pkt(gpu, desc, ka, gx, hdr == 0x1502u);
+        }
+    }
 
     const void *st_get_layer(uint32_t gpu, uint32_t layer_idx) {
         return &g_mock_layers[gpu][layer_idx];
@@ -665,23 +751,13 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         return g_last_sh_io;
     }
     void kfd_mgpu_enqueue(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
-        (void)gx; (void)bx; (void)lds;
-        g_pkt_count[gpu]++;
-        if (gpu == 0 && desc == g_kcode_va[0] + g_dspark_prefill_off + 15u * 4096u && g_ar_n < 32u) {
-            const uint32_t *p32 = (const uint32_t *)(uintptr_t)ka;
-            g_ar_cur_slots[g_ar_n++] = p32[24] / (4u * 6144u * 4u * 8u);
-        }
-        if (gpu == 0 && desc == g_dspark_kcode_base[0] + 2u * 4096u && g_attn_n < 64u) {
-            const DsparkAttnKernarg *aka = (const DsparkAttnKernarg *)(uintptr_t)ka;
-            g_attn_ctx_lens[g_attn_n] = aka->ctx_len;
-            g_attn_qstarts[g_attn_n] = aka->query_start_pos;
-            g_attn_n++;
-        }
+        mock_emit(gpu, desc, ka, gx, bx, lds, 0);
+    }
+    void kfd_mgpu_enqueue_norel(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        mock_emit(gpu, desc, ka, gx, bx, lds, 0);
     }
     void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
-        (void)desc; (void)ka; (void)gx; (void)bx; (void)lds;
-        g_pkt_count[gpu]++;
-        g_sys_count[gpu]++;
+        mock_emit(gpu, desc, ka, gx, bx, lds, 1);
     }
     int64_t kfd_mgpu_sync_all(void) {
         uint32_t *sh = (uint32_t *)(uintptr_t)g_last_sh_io;
@@ -698,27 +774,32 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
         uint32_t[7], float[7], uint32_t[4]);
 
-    int run_mock_test(uint32_t out_counts[8], float out_conf_b[1], float out_sc[4], uint32_t out_to[4], uint32_t out_ar[20], uint32_t out_attn_ctx[4], uint32_t out_attn_qstart[4]) {
+    int run_mock_test(uint32_t out_counts[8], float out_conf_b[1], float out_sc[4], uint32_t out_to[4], uint32_t out_ar[20], uint32_t out_attn_ctx[4], uint32_t out_attn_qstart[4], uint32_t out_ib_stats[12]) {
         for (uint32_t g = 0; g < 4u; ++g) {
             g_dspark_conf_b[g] = (uint64_t)(uintptr_t)&g_mock_conf_b_bf16[g];
-            g_pkt_count[g] = 0; g_sys_count[g] = 0;
+            g_pkt_count[g] = 0; g_sys_count[g] = 0; g_live_direct[g] = 0; g_ib_calls[g] = 0; g_ib_rec_calls[g] = 0;
         }
-        g_ar_n = 0; g_attn_n = 0; g_inject_timeout_rank2 = 0;
+        g_ar_n = 0; g_attn_n = 0; g_ctx_rope_n = 0; g_embed_n = 0; g_mk_n = 0; g_inject_timeout_rank2 = 0;
         uint32_t dt[7], to[4]; float cf[7];
-        /* Call 1: ctx_count = 3, query_start_pos = 131072 -> 66 packets/rank */
+        /* Call 1: ctx_count = 3, query_start_pos = 131072 -> 66 packets/rank via 2 IB replays */
         if (forward_dspark_draft_7(42u, 131069u, 3u, 131072u, 0u, 2u, 98304u, dt, cf, to) != 0)
             return -1;
         for (uint32_t g = 0; g < 4u; ++g) out_counts[g] = g_pkt_count[g];
+        out_ib_stats[0] = g_ib_calls[0];
+        out_ib_stats[1] = g_live_direct[0];
+        out_ib_stats[2] = g_ctx_rope_gx[0];
         if (dt[0] != 100u || dt[6] != 106u || to[0] != 0u) return -2;
         out_attn_ctx[0] = g_attn_ctx_lens[0];
         out_attn_qstart[0] = g_attn_qstarts[0];
 
-        /* Call 2: ctx_count = 0, query_start_pos = 131080, inject rank-2 timeout -> 54 packets/rank */
-        for (uint32_t g = 0; g < 4u; ++g) g_pkt_count[g] = 0;
+        /* Call 2: ctx_count = 0, query_start_pos = 131080, inject rank-2 timeout -> 54 packets/rank via 1 IB replay */
+        for (uint32_t g = 0; g < 4u; ++g) { g_pkt_count[g] = 0; g_ib_calls[g] = 0; g_live_direct[g] = 0; }
         g_inject_timeout_rank2 = 1;
         if (forward_dspark_draft_7(77u, 131080u, 0u, 131080u, 1u, 0u, 98304u, dt, cf, to) != 0)
             return -3;
         for (uint32_t g = 0; g < 4u; ++g) out_counts[4u + g] = g_pkt_count[g];
+        out_ib_stats[3] = g_ib_calls[0];
+        out_ib_stats[4] = g_live_direct[0];
         for (uint32_t i = 0; i < 4u; ++i) out_to[i] = to[i];
         out_attn_ctx[1] = g_attn_ctx_lens[5];
         out_attn_qstart[1] = g_attn_qstarts[5];
@@ -733,6 +814,13 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
             return -5;
         out_attn_ctx[3] = g_attn_ctx_lens[15];
         out_attn_qstart[3] = g_attn_qstarts[15];
+        out_ib_stats[5] = g_ib_rec_calls[0];
+        out_ib_stats[6] = g_ctx_rope_gx[5];
+        out_ib_stats[7] = g_embed_toks[0];
+        out_ib_stats[8] = g_embed_toks[1];
+        out_ib_stats[9] = g_mk_toks[0];
+        out_ib_stats[10] = g_mk_toks[1];
+        out_ib_stats[11] = g_mk_toks[3];
 
         out_conf_b[0] = *(const float *)(uintptr_t)g_conf_b_f32_va0;
         const float *ct = (const float *)(uintptr_t)g_cos_va0;
@@ -765,12 +853,18 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         ar = (ctypes.c_uint32 * 20)()
         attn_ctx = (ctypes.c_uint32 * 4)()
         attn_qs = (ctypes.c_uint32 * 4)()
-        rc = lib.run_mock_test(counts, conf_b, sc, to, ar, attn_ctx, attn_qs)
+        ib_stats = (ctypes.c_uint32 * 12)()
+        rc = lib.run_mock_test(counts, conf_b, sc, to, ar, attn_ctx, attn_qs, ib_stats)
         assert rc == 0, f"run_mock_test failed with {rc}"
-        # Call 1 (ctx>0): 2 (fc+hnorm) + 5*2 (kv+rope) + 1 (embed) + 5*10 (layers) + 3 (fnorm+lm+markov) = 66
+        # Call 1 (ctx=3): 66 packets via 2 IB replays (ctx_ib + bb_ib), 0 direct enqueues
         assert list(counts[:4]) == [66, 66, 66, 66]
-        # Call 2 (ctx==0): 1 + 50 + 3 = 54
+        assert ib_stats[0] == 2 and ib_stats[1] == 0 and ib_stats[2] == 3 * 32
+        # Call 2 (ctx==0): 54 packets via 1 IB replay (bb_ib), 0 direct enqueues
         assert list(counts[4:]) == [54, 54, 54, 54]
+        assert ib_stats[3] == 1 and ib_stats[4] == 0
+        # IBs recorded once during init (ctx_ib + bb_ib = 2), patched across calls
+        assert ib_stats[5] == 2 and ib_stats[6] == 1 * 32
+        assert list(ib_stats[7:12]) == [42, 77, 42, 77, 12]
         # Long-context ctx_len must equal query_start_pos (exclusive upper bound), never capped at 4096!
         assert list(attn_ctx) == [131072, 131080, 4097, 8191]
         assert list(attn_qs) == [131072, 131080, 4097, 8191]
@@ -922,6 +1016,9 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
     static uint32_t g_fc_n;
     static uint32_t g_rope_pos0_list[128];
     static uint32_t g_rope_n;
+    static uint64_t g_rec_va[4];
+    static uint32_t g_rec_dw[4];
+    static int g_rec_on[4];
 
     const void *st_get_layer(uint32_t gpu, uint32_t layer_idx) { return &g_mock_layers[gpu][layer_idx]; }
     uint64_t kfd_mgpu_alloc_vram(uint32_t gpu, uint64_t size, uint32_t flags) {
@@ -936,8 +1033,21 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
         g_last_sh_io = (uint64_t)(uintptr_t)calloc(1, (size_t)size);
         return g_last_sh_io;
     }
-    void kfd_mgpu_enqueue(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
-        (void)gx; (void)bx; (void)lds;
+    uint64_t kfd_mgpu_ib_alloc(uint32_t gpu, uint64_t size) {
+        (void)gpu;
+        return (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+    }
+    void kfd_mgpu_ib_begin(uint32_t gpu, uint64_t ib_va, uint32_t max_bytes) {
+        (void)max_bytes;
+        g_rec_va[gpu] = ib_va;
+        g_rec_dw[gpu] = 0u;
+        g_rec_on[gpu] = 1;
+    }
+    uint32_t kfd_mgpu_ib_end(uint32_t gpu) {
+        g_rec_on[gpu] = 0;
+        return g_rec_dw[gpu];
+    }
+    static void tail_inspect(uint32_t gpu, uint64_t desc, uint64_t ka) {
         if (gpu == 0 && desc == g_dspark_kcode_base[0] + 0u * 4096u) {
             const DsparkFcKernarg *fka = (const DsparkFcKernarg *)(uintptr_t)ka;
             if (fka->K == 5u * 6144u && g_fc_n < 128u) {
@@ -954,8 +1064,36 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
             }
         }
     }
+    static void tail_emit(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx) {
+        if (g_rec_on[gpu]) {
+            uint8_t *p = (uint8_t *)(uintptr_t)(g_rec_va[gpu] + (uint64_t)g_rec_dw[gpu] * 4u);
+            memset(p, 0, 64u);
+            *(uint32_t *)(p + 0x0C) = gx;
+            *(uint64_t *)(p + 0x20) = desc;
+            *(uint64_t *)(p + 0x28) = ka;
+            g_rec_dw[gpu] += 16u;
+            return;
+        }
+        tail_inspect(gpu, desc, ka);
+    }
+    void kfd_mgpu_enqueue_ib(uint32_t gpu, uint64_t ib_va, uint32_t ib_dw) {
+        uint32_t n = ib_dw / 16u;
+        for (uint32_t i = 0u; i < n; ++i) {
+            const uint8_t *p = (const uint8_t *)(uintptr_t)(ib_va + (uint64_t)i * 64u);
+            tail_inspect(gpu, *(const uint64_t *)(p + 0x20), *(const uint64_t *)(p + 0x28));
+        }
+    }
+    void kfd_mgpu_enqueue(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        (void)bx; (void)lds;
+        tail_emit(gpu, desc, ka, gx);
+    }
+    void kfd_mgpu_enqueue_norel(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        (void)bx; (void)lds;
+        tail_emit(gpu, desc, ka, gx);
+    }
     void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
-        (void)gpu; (void)desc; (void)ka; (void)gx; (void)bx; (void)lds;
+        (void)bx; (void)lds;
+        tail_emit(gpu, desc, ka, gx);
     }
     int64_t kfd_mgpu_sync_all(void) { return 0; }
 
@@ -989,6 +1127,15 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
         uint32_t s1 = 0;
         for (uint32_t i = 0; i < g_fc_n; ++i) s1 += g_fc_m_list[i];
         out_sum[1] = s1;
+
+        /* Case C: small 5-row wrap [4093..4098) -> MUST split into [3, 2], never use single-chunk ctx_ib */
+        g_fc_n = 0; g_rope_n = 0;
+        if (forward_dspark_draft_7(7u, 4093u, 5u, 4098u, 2u, 1u, 98304u, dt, cf, to) != 0)
+            return -3;
+        if (g_fc_n != 2u || g_fc_m_list[0] != 3u || g_fc_m_list[1] != 2u)
+            return -4;
+        if (g_fc_x_list[0] != 4093ull * 61440ull || g_fc_x_list[1] != 0ull)
+            return -5;
         return 0;
     }
     """
