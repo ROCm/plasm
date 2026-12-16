@@ -26,6 +26,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/cb_timeout.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -94,7 +95,7 @@ bits 64
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 96, 32, 64, 0, 0x80
-times (256 - 64) db 0
+CB_TIMEOUT_HEADER 36
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=own_ag, s[6:7]=local_in, s[8:9]=x_hidden, s[10:11]=out_bf16
@@ -224,8 +225,8 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      37, 37, R_IMM(1)
     R4_S_CMP_EQ_U32      37, R_IMM(0)
     R4_S_CBRANCH_SCC0    .spin
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    CB_TIMEOUT           4
+    ; Continue through all local barriers. The host rejects this step.
 
 .do_post_norm:
     ; Unpack 16 dwords v[16..31] backwards -> 32 F32s in v[16..47]

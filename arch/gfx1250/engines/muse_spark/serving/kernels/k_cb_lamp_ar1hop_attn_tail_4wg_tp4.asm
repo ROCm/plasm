@@ -38,6 +38,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/cb_timeout.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 %define SSQ_DEV_MOD  0x00080000
@@ -172,6 +173,7 @@ bits 64
     R4_S_SUB_CO_U32      37, 37, R_IMM(1)
     R4_S_CMP_EQ_U32      37, R_IMM(0)
     R4_S_CBRANCH_SCC0    %%ssq_spin
+    CB_TIMEOUT           8
 %%ssq_ok:
     R4_V_ADD_F32_E32     48, R_VSRC(48), 49
     R4_V_ADD_F32_E32     50, R_VSRC(50), 51
@@ -187,7 +189,7 @@ bits 64
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 160, 32, 64, 0, 0x80
-times (256 - 64) db 0
+CB_TIMEOUT_HEADER 78
 
     ; tgid = m * 4 + q
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
@@ -437,6 +439,7 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      37, 37, R_IMM(1)
     R4_S_CMP_EQ_U32      37, R_IMM(0)
     R4_S_CBRANCH_SCC0    .spin_all
+    CB_TIMEOUT           9
 
 .clr_all:
     %assign _p 0

@@ -279,6 +279,10 @@ extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
 
 section .rodata
+m_cb_timeout:       db 'CB collective timeout. Rank ',0
+m_cb_bits:          db ' poll mask (decimal) ',0
+m_cb_wait_fail:     db 'CB host wait failed. Queue state unknown.',10,0
+m_cb_bad_marker:    db 'CB timeout marker missing or invalid. Rebuild serving kernel ',0
 %defstr CB_REQS_TEXT CB_MAX_REQS
 %defstr CB_PAGES_TEXT CB_KV_POOL_PAGES
 %defstr CB_COUNT_TEXT CK_COUNT
@@ -410,6 +414,12 @@ kn_cb_36:           db 'k_xgmi_barrier_8gpu.bin',0
 kn_cb_37:           db 'k_swiglu_muse.bin',0
 kn_cb_38:           db 'k_lmhead_softcap_argmax.bin',0
 
+cb_has_timeout:
+    db 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,0,1,1,1,1,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,0,0,0,0,0,1,1,1,1,1,0,0,0,0,0,0,0,0,0,0
+%if ($ - cb_has_timeout) != CK_COUNT
+    %error "Update the timeout kernel map"
+%endif
+align 8
 cb_kname_tbl:
     dq kn_cb_0,  kn_cb_1,  kn_cb_2,  kn_cb_3
     dq kn_cb_4,  kn_cb_5,  kn_cb_6,  kn_cb_7
@@ -439,6 +449,8 @@ cb_kname_tbl:
 
 section .bss
 alignb 64
+cb_timeout_page:    resq 1
+cb_failure:         resd 1
 cb_inited:          resd 1
 cb_barrier_step:    resd 1
 cb_barrier_flags:   resq 1          ; 4 KiB coherent GTT
@@ -532,6 +544,8 @@ cb_alloc_ka:
     add     rax, rcx
     ret
 
+%include "cb_wait.inc"
+
 ; cb_reset_ka
 cb_reset_ka:
     xor     ecx, ecx
@@ -596,7 +610,11 @@ cb_prof_check_start:
     or      [cb_prof_seen], ecx
     mov     dword [cb_prof_active], 1
     mov     [cb_prof_M], edi
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    jns     .wait_ok
+    ret
+.wait_ok:
     call    cb_prof_now_ns
     mov     [cb_prof_t0], rax
 .already:
@@ -608,7 +626,12 @@ cb_prof_mark:
     je      .skip
     push    rbx
     mov     ebx, edi
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    jns     .wait_ok
+    pop     rbx
+    ret
+.wait_ok:
     call    cb_prof_now_ns
     mov     rcx, rax
     sub     rcx, [cb_prof_t0]
@@ -669,6 +692,8 @@ cb_prof_dump:
     jne     %%sk
     mov     edi, (%1)
     call    cb_prof_mark
+    cmp     dword [cb_failure], 0
+    jne     .wait_failed
 %%sk:
 %endif
 %endmacro
@@ -677,7 +702,11 @@ cb_prof_dump:
 cb_prof_sub_start:
     cmp     dword [cb_prof_active], 0
     je      .sk
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    jns     .wait_ok
+    ret
+.wait_ok:
     call    cb_prof_now_ns
     mov     [cb_prof_sub_t0], rax
 .sk:
@@ -689,7 +718,12 @@ cb_prof_sub_mark:
     je      .sk
     push    rbx
     mov     ebx, edi
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    jns     .wait_ok
+    pop     rbx
+    ret
+.wait_ok:
     call    cb_prof_now_ns
     mov     rcx, rax
     sub     rcx, [cb_prof_sub_t0]
@@ -748,6 +782,8 @@ cb_prof_sub_dump:
     test    ebx, ebx
     jnz     %%sk
     call    cb_prof_sub_start
+    cmp     dword [cb_failure], 0
+    jne     .wait_failed
 %%sk:
 %endif
 %endmacro
@@ -760,6 +796,8 @@ cb_prof_sub_dump:
     jnz     %%sk
     mov     edi, (%1)
     call    cb_prof_sub_mark
+    cmp     dword [cb_failure], 0
+    jne     .wait_failed
 %%sk:
 %endif
 %endmacro
@@ -936,7 +974,22 @@ cb_load_kern_one:
     syscall
     sfence
 
+    ; Old binaries cannot report timeouts. Reject stale or mismatched files.
     mov     eax, [rsp + 0]
+    mov     dword [rsp + 4], 0
+    cmp     eax, CK_COUNT
+    jae     .err_oom
+    cmp     byte [cb_has_timeout + rax], 0
+    je      .bound0
+    cmp     dword [r15 + 240], 0x31544243
+    jne     .bad_marker
+    cmp     [r15 + 244], eax
+    jne     .bad_marker
+    mov     dword [rsp + 4], 1
+    mov     rdx, [cb_timeout_page]
+    mov     [r15 + 248], rdx
+    sfence
+.bound0:
     lea     rdx, [cb_kern_va]
     mov     [rdx + rax*8], r15
     mov     rdi, r15
@@ -959,6 +1012,13 @@ cb_load_kern_one:
     mov     rcx, r14
     shr     rcx, 3
     rep     movsq
+    cmp     dword [rsp + 4], 0
+    je      .bound_peer
+    mov     ecx, ebx
+    shl     ecx, 6
+    add     rcx, [cb_timeout_page]
+    mov     [rax + 248], rcx
+.bound_peer:
     sfence
     imul    ecx, ebx, CK_COUNT
     add     ecx, [rsp + 0]
@@ -973,6 +1033,14 @@ cb_load_kern_one:
 .ok:
     xor     eax, eax
     jmp     .ret
+.bad_marker:
+    lea     rdi, [m_cb_bad_marker]
+    call    muse_print_str
+    mov     rdi, r12
+    call    muse_print_str
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+    jmp     .err_oom
 .err_close:
     mov     rdi, [rsp + 16]
     mov     eax, SYS_close
@@ -1089,9 +1157,13 @@ cb_parse_fp8_kv_env:
 ; i32 muse_cb_init(void) -> eax = 0 or < 0 (idempotent)
 ; ============================================================================
 muse_cb_init:
+    call    cb_entry_status
+    test    eax, eax
+    jnz     .blocked
     cmp     dword [cb_inited], 0
     je      .do_init
     xor     eax, eax
+.blocked:
     ret
 .do_init:
     push    rbx
@@ -1106,6 +1178,18 @@ muse_cb_init:
     ; Default to OCP FP8 E4M3 KV on 4x gfx1250 SPX (262,144 pages = 4.19M toks in 131.75 GiB/GPU)
     mov     dword [cb_fp8_kv_enabled], 1
 %endif
+
+    ; Reserve a cache line per rank. Never clear a failure in a live process.
+    mov     edi, 4096
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .fail_oom
+    mov     [cb_timeout_page], rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, 512
+    rep     stosq
+    sfence
 
     ; 1. Load all kernels
     xor     ebx, ebx
@@ -4163,6 +4247,8 @@ muse_cb_forward_816b:
     jne     .prof_no_st
     mov     edi, [rsp + 8]
     call    cb_prof_check_start
+    cmp     dword [cb_failure], 0
+    jne     .wait_failed
 .prof_no_st:
 %endif
 
@@ -6231,7 +6317,9 @@ muse_cb_forward_816b:
     jb      .pf_no1
     cmp     dword [cb_prof_fwd_seen], 8
     jae     .pf_no1
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    js      .ret
     call    cb_prof_now_ns
     mov     [cb_prof_lm_t0], rax
 .pf_no1:
@@ -6480,8 +6568,8 @@ muse_cb_forward_816b:
     jmp     .lm_g
 
 .lm_sync:
-    call    kfd_mgpu_sync_all
-    test    rax, rax
+    call    cb_sync_checked
+    test    eax, eax
     js      .ret
 %ifdef CB_PROFILE
     cmp     dword [rsp + 8], 6
@@ -6526,9 +6614,14 @@ muse_cb_forward_816b:
     jmp     .ret
 
 .sync_only:
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    js      .ret
     jmp     .ret
 
+.wait_failed:
+    mov     eax, [cb_failure]
+    jmp     .ret
 .err_inval:
     mov     eax, -22
 .ret:
@@ -7016,7 +7109,9 @@ muse_cb_dflash2_step:
     jb      .pdf_na1
     cmp     dword [cb_prof_df_seen], 8
     jae     .pdf_na1
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    js      .ret
     call    cb_prof_now_ns
     mov     [cb_prof_df_t1], rax
 .pdf_na1:
@@ -8163,7 +8258,9 @@ muse_cb_dflash2_step:
     jb      .pdf_na2
     cmp     dword [cb_prof_df_seen], 8
     jae     .pdf_na2
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    js      .ret
     call    cb_prof_now_ns
     mov     [cb_prof_df_t2], rax
 .pdf_na2:
@@ -8352,8 +8449,8 @@ muse_cb_dflash2_step:
     call    kfd_mgpu_kick_all
     call    [cb_df_overlap_fn]
 .df_sync_now:
-    call    kfd_mgpu_sync_all
-    test    rax, rax
+    call    cb_sync_checked
+    test    eax, eax
     js      .ret
 %ifdef CB_PROFILE
     cmp     dword [rsp + 16], 6
@@ -8431,7 +8528,9 @@ muse_cb_dflash2_step:
     jmp     .fix_s0
 
 .sync_only:
-    call    kfd_mgpu_sync_all
+    call    cb_sync_checked
+    test    eax, eax
+    js      .ret
     jmp     .ret
 
 .df_err_inval:

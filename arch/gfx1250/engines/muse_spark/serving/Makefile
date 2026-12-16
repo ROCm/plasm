@@ -153,7 +153,7 @@ $(BUILD):
 muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
-muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.inc
+muse_batch_816b.o: muse_batch_816b.asm cb_wait.inc muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
@@ -186,9 +186,19 @@ $(BUILD)/k_cb_df_top1_fp8.bin: kernels/k_cb_gemm_fp8_m64_n128_tdm.asm kernels/df
 $(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top1_reduce.inc kernels/df_top1.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
 
-$(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm muse_batch_consts.inc | $(BUILD)
+$(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm muse_batch_consts.inc kernels/cb_timeout.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
 
 clean:
 	rm -f $(MUSE_OBJS)
 	rm -rf $(BUILD)
+
+# Build only. This target never starts a GPU job. Build ../build/kfd_mgpu.o first.
+.PHONY: c2-unit
+c2-unit: $(BUILD)/test_cb_timeout
+$(BUILD)/c2_ag_short.bin: kernels/k_cb_lamp_ag_bf16_8gpu.asm kernels/cb_timeout.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DMS_SPX_TP4=1 -DCB_TEST_SHORT_WAIT=1 $< -o $@
+$(BUILD)/test_cb_timeout.o: test_cb_timeout.asm cb_wait.inc $(BUILD)/c2_ag_short.bin | $(BUILD)
+	$(NASM) $(NASMFLAGS) $< -o $@
+$(BUILD)/test_cb_timeout: test_cb_timeout.c $(BUILD)/test_cb_timeout.o ../build/kfd_mgpu.o
+	$(CC) -O2 -Wall -Wextra -Werror -no-pie $^ -o $@

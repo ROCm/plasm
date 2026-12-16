@@ -23,6 +23,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/cb_timeout.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -134,6 +135,7 @@ bits 64
     R4_S_SUB_CO_U32      53, 53, R_IMM(1)
     R4_S_CMP_EQ_U32      53, R_IMM(0)
     R4_S_CBRANCH_SCC0    .spin_grp_%1
+    CB_TIMEOUT           0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
 
@@ -163,7 +165,7 @@ bits 64
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 112, 0, 48, 0, 0x80
-times (256 - 64) db 0
+CB_TIMEOUT_HEADER 31
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
     R4_S_LOAD_B256       16, 0, 64                  ; s[16:17]=own_rs, s[18:19]=local_in, s[20:21]=local_out, s22=rank, s23=M

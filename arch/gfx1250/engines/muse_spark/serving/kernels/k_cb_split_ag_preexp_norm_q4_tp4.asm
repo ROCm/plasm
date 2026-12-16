@@ -27,6 +27,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/cb_timeout.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -87,7 +88,7 @@ bits 64
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 128, 32, 64, 0, 0x80
-times (256 - 64) db 0
+CB_TIMEOUT_HEADER 82
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
     R4_S_LOAD_B256       48, 0, 0                   ; s[48:55] = ag_inbox[0..3]
@@ -259,12 +260,18 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      37, 37, R_IMM(1)
     R4_S_CMP_EQ_U32      37, R_IMM(0)
     R4_S_CBRANCH_SCC0    .spin
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    CB_TIMEOUT           15
+    ; Continue through all local barriers. The host rejects this step.
 
     ; ========================================================================
     ; All 8 waves: ZC pre_expert_norm (dim=4096) + MXFP4 / BF16 Output
     ; ========================================================================
+    ; The failed wave has no valid unpacked values. Keep its sum finite.
+    %assign _err_v 16
+    %rep 16
+    R4_V_MOV_B32_E32 _err_v, R_IMM(0)
+    %assign _err_v _err_v + 1
+    %endrep
 .sum_sq:
     R4_V_MOV_B32_E32     4, R_IMM(0)
     %assign _i 16
