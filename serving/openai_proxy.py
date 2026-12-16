@@ -269,6 +269,7 @@ class CheckpointTokenizer(BPETokenizer):
 
 
 class ProxyServer(ThreadingHTTPServer):
+    request_queue_size = 256
     daemon_threads = True
     allow_reuse_address = True
 
