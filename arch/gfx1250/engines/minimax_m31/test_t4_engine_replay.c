@@ -43,6 +43,11 @@ typedef struct {
     uint32_t ar_seen[4];
     uint32_t ar_unfused_seen[4];
     uint32_t moe_fold_seen[4];
+    uint32_t moe_group8_seen[4];
+    uint32_t moe_gu8_seen[4];
+    uint32_t moe_dn8_seen[4];
+    uint32_t moe_fold8_seen[4];
+    uint32_t moe_group16_seen[4];
     uint32_t ar_cur_slots[4][1024];
     uint32_t ar_clr_slots[4][1024];
     uint32_t ar_m_pad[4][1024];
@@ -185,12 +190,25 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     } else if (kid == T4K_MOE_GROUP) {
         CHECK(gx == bx && bx == 32u * u[5] && u[5] == (u[4] + 31u) / 32u);
         CHECK(lds == MM_MOE_GROUP_LDS);
+        m->moe_group16_seen[g]++;
     } else if (kid == T4K_MOE_W4A16_GU) {
         CHECK(gx % ((MM_EXPERT_INTER_GPU / 16u) * 128u) == 0 && bx == 128u && lds == 8192u);
     } else if (kid == T4K_MOE_W4A16_DN) {
         CHECK(gx % MM_MOE_DN_THREADS == 0 && bx == MM_MOE_DN_BLOCK && lds == MM_MOE_DN_LDS);
     } else if (kid == T4K_MOE_FOLD) {
         m->moe_fold_seen[g]++;
+    } else if (kid == T4K_MOE_GROUP8) {
+        CHECK(gx == 32u && bx == 32u && lds == 0u);
+        m->moe_group8_seen[g]++;
+    } else if (kid == T4K_MOE_W4A16_GU8) {
+        CHECK(gx == 32u * (MM_EXPERT_INTER_GPU / 16u) * 128u && bx == 128u && lds == 4096u);
+        m->moe_gu8_seen[g]++;
+    } else if (kid == T4K_MOE_W4A16_DN8) {
+        CHECK(gx == 32u * MM_MOE_DN_THREADS && bx == MM_MOE_DN_BLOCK && lds == MM_MOE_DN_LDS);
+        m->moe_dn8_seen[g]++;
+    } else if (kid == T4K_MOE_FOLD8) {
+        CHECK(gx == 8u * 12u * 128u && bx == 128u && lds == 0u);
+        m->moe_fold8_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR_UNFUSED) {
         m->ar_unfused_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR) {
@@ -482,6 +500,12 @@ int main(void) {
         ecfg.kcode_va[g][T4K_DS_FC] = 0;
         ecfg.kcode_va[g][T4K_DS_MARKOV] = 0;
 #endif
+#ifndef MM_TP_EXPERTS
+        ecfg.kcode_va[g][T4K_MOE_GROUP8] = 0;
+        ecfg.kcode_va[g][T4K_MOE_W4A16_GU8] = 0;
+        ecfg.kcode_va[g][T4K_MOE_W4A16_DN8] = 0;
+        ecfg.kcode_va[g][T4K_MOE_FOLD8] = 0;
+#endif
         ecfg.embed_vram[g] = 0x30000000ull + g * 0x1000u;
         ecfg.final_norm_vram[g] = 0x31000000ull + g * 0x1000u;
         ecfg.lm_head_vram[g] = 0x32000000ull + g * 0x1000u;
@@ -585,7 +609,15 @@ int main(void) {
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.ib_replay_calls[g] == 1u);
         CHECK(mock.ar_unfused_seen[g] == 120u); /* 2 ARs x 60 layers */
+#ifdef MM_TP_EXPERTS
+        CHECK(mock.moe_group8_seen[g] == 57u);  /* m_valid=8, M_pad=16 -> 8-row TP4 fast path! */
+        CHECK(mock.moe_gu8_seen[g] == 57u);
+        CHECK(mock.moe_dn8_seen[g] == 57u);
+        CHECK(mock.moe_fold8_seen[g] == 57u);
+        CHECK(mock.moe_fold_seen[g] == 0u);
+#else
         CHECK(mock.moe_fold_seen[g] == 57u);    /* 57 MoE layers */
+#endif
         CHECK(mock.vram_meta_checks[g] > 500u); /* every kernel-read table verified in local VRAM */
         CHECK(((const uint32_t *)(uintptr_t)eng.vram_tok_ids[g])[0] == plan.tok_ids[0]);
         const uint32_t *vbt = (const uint32_t *)(uintptr_t)eng.vram_block_table[g];
@@ -662,6 +694,31 @@ int main(void) {
         for (uint32_t g = 0; g < 4u; g++)
             CHECK(mock.ib_replay_calls[g] == 9u);
     }
+#ifdef MM_TP_EXPERTS
+    /* Verify IB cache separates (M_pad=16, m_valid=8 -> moe_mode=1) from (M_pad=16, m_valid=16 -> moe_mode=0)
+     * so an 8-row IB can never underdispatch a 16-row step! */
+    {
+        uint32_t g16_before = mock.moe_group16_seen[0];
+        uint32_t g8_before = mock.moe_group8_seen[0];
+        uint64_t misses_before = eng.stat_ib_misses;
+        uint64_t hits_before = eng.stat_ib_hits;
+        T4StepPlan full16 = plan;
+        full16.m_valid = 16u;
+        full16.m_pad = 16u;
+        for (uint32_t r = 8u; r < 16u; r++) {
+            full16.tok_ids[r] = 200u + r;
+            full16.row_meta[r] = plan.row_meta[0];
+        }
+        CHECK(t4_engine_exec_step(&eng, &rt, &full16, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_misses == misses_before + 1u); /* distinct moe_mode=0 IB slot! */
+        CHECK(mock.moe_group16_seen[0] == g16_before + 57u);
+        CHECK(mock.moe_group8_seen[0] == g8_before);
+        /* Re-running m_valid=8, M_pad=16 MUST hit the cached moe_mode=1 IB slot! */
+        CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_hits == hits_before + 1u);
+        CHECK(mock.moe_group8_seen[0] == g8_before + 57u);
+    }
+#endif
 
 #if MM_DSPARK
     /* Re-admit 3 more decodes to verify batched draft at C=1, C=2, C=3, C=4 (all 71 pkts + 1 sync!)
@@ -695,7 +752,11 @@ int main(void) {
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
+#ifdef MM_TP_EXPERTS
+        CHECK(mock.ar_unfused_seen[g] == 840u + 50u); /* 7 small-M target steps x 120 + 5 draft rounds x 10 */
+#else
         CHECK(mock.ar_unfused_seen[g] == 600u + 50u); /* 5 small-M target steps x 120 + 5 draft rounds x 10 */
+#endif
         CHECK(mock.ds_agent_seen[g] > 0u);            /* draft RoPE/Attn use AGENT fence */
         CHECK(mock.ds_fc_ind_seen[g] == 3u);          /* 3 rounds had unprojected ctx rows */
         CHECK(mock.mk_seen[g] == 5u);

@@ -666,6 +666,12 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
         ecfg.kcode_va[g][T4K_DS_FC] = 0;
         ecfg.kcode_va[g][T4K_DS_MARKOV] = 0;
 #endif
+#ifndef MM_TP_EXPERTS
+        ecfg.kcode_va[g][T4K_MOE_GROUP8] = 0;
+        ecfg.kcode_va[g][T4K_MOE_W4A16_GU8] = 0;
+        ecfg.kcode_va[g][T4K_MOE_W4A16_DN8] = 0;
+        ecfg.kcode_va[g][T4K_MOE_FOLD8] = 0;
+#endif
         ecfg.embed_vram[g] = g_embed_tokens_vram[g];
         ecfg.final_norm_vram[g] = g_final_norm[g];
         ecfg.lm_head_vram[g] = g_lm_head[g];

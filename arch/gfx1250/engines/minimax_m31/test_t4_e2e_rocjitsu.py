@@ -106,7 +106,7 @@ class T4EngineConfig(ctypes.Structure):
         ("draft_ring_slots", ctypes.c_uint32),
         ("draft_cos_max_pos", ctypes.c_uint32),
         ("tap_layers", ctypes.c_uint32 * 5),
-        ("kcode_va", (ctypes.c_uint64 * 28) * 4),
+        ("kcode_va", (ctypes.c_uint64 * 32) * 4),
         ("embed_vram", ctypes.c_uint64 * 4),
         ("final_norm_vram", ctypes.c_uint64 * 4),
         ("lm_head_vram", ctypes.c_uint64 * 4),

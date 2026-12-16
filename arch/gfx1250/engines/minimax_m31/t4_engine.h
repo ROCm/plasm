@@ -66,7 +66,11 @@ enum T4KernelSlot {
     T4K_DS_MARKOV = 25,
     T4K_MOE_FOLD = 26,
     T4K_LAMPORT_AR_UNFUSED = 27,
-    T4K_COUNT = 28,
+    T4K_MOE_GROUP8 = 28,
+    T4K_MOE_W4A16_GU8 = 29,
+    T4K_MOE_W4A16_DN8 = 30,
+    T4K_MOE_FOLD8 = 31,
+    T4K_COUNT = 32,
 };
 
 /* Matches MiniMaxLayer in minimax_consts.inc for SPX TP4 */

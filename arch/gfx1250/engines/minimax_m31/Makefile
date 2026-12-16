@@ -299,7 +299,8 @@ $(BUILD)/t4_engine.o: t4_engine.c t4_engine.h t4_batch.h dspark_host.h mm_common
 	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 $(BUILD)/serve_t4.o: serve_t4.c t4_engine.h t4_batch.h mm_common.h $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 $(BUILD)/.dspark | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I$(ROOT)/serving -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
-$(BUILD)/t4_kblobs.o: t4_kblobs.asm $(T4_BINS) $(CHUNK_MOE_BINS) $(BUILD)/k_argmax_f32.bin $(BUILD)/.dspark | $(BUILD)
+T4_MOE8_BINS := $(if $(filter 1,$(TP_EXPERTS)),$(addprefix $(BUILD)/,k_moe_group8.bin k_moe_w4a16.bin k_moe_w4a16_dn.bin k_moe_fold.bin))
+$(BUILD)/t4_kblobs.o: t4_kblobs.asm $(T4_BINS) $(CHUNK_MOE_BINS) $(T4_MOE8_BINS) $(BUILD)/k_argmax_f32.bin $(BUILD)/.dspark $(BUILD)/.tp_experts | $(BUILD)
 	nasm $(NASM_INC) $(EXTRA_NASM_FLAGS) -Wall -Werror -w-unknown-warning -f elf64 $< -o $@
 $(BUILD)/minimax_m31_kfd: $(CHUNK_HOST) $(BUILD)/serve_c1.o $(T4_SERV_OBJS) $(DSPARK_OBJS) $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
