@@ -88,8 +88,9 @@ static void check_split(const Packet *p, unsigned kid, unsigned rows) {
     } else {
         CHECK((n == 3072 || n == 768) && k == 6144);
     }
-    CHECK(p->block == 256 && p->lds == (kid == 2 ? 8192u : 16384u));
-    CHECK(p->grid == n / 16 * ((rows + 15) / 16) * 256);
+    unsigned cols = kid == 2 && rows >= 16 ? 32 : 16;
+    CHECK(p->block == 256 && p->lds == (kid == 2 && cols == 16 ? 8192u : 16384u));
+    CHECK(p->grid == n / cols * ((rows + 15) / 16) * 256);
 }
 
 static void check_expert_range(const uint32_t *args, unsigned rank) {

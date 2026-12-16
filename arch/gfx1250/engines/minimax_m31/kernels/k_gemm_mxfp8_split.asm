@@ -1,7 +1,7 @@
 ; SPX dense MXFP8, BF16 input/output, FP32 accumulation.
 ; Reuse the scalar linear and gate+up arguments for all three streams.
-; Each workgroup covers 16 columns and up to 16 rows. Eight waves
-; partition K in 128-element blocks and reduce their partials in LDS.
+; Eight waves partition K in 128-element blocks and reduce in LDS.
+; A workgroup computes up to 16 rows of one or two 16-column panels.
 bits 64
 %include "kernels/chunk_attention.inc"
 %include "kernels/activation.inc"
@@ -51,6 +51,13 @@ bits 64
         %define PANEL 16
     %endif
 %endif
+; Use the second accumulator for the adjacent panel in chunk linear
+; projections. All target widths, including grouped QKV, divide by 32.
+%define COL_SHIFT 4
+%if PANEL == 16 && ROWS == 16 && PROJS == 1
+    %define COL_SHIFT 5
+    %define PROJS 2
+%endif
 %define UNROLL 1
 %if PANEL = 16 && ROWS < 16
     %ifdef SWIGLU
@@ -87,7 +94,7 @@ times (256-64) db 0
 %else
     R4_S_MOV_B32 25, R_IMM(0)
 %endif
-    R4_S_LSHL_B32 2, 2, R_IMM(4)
+    R4_S_LSHL_B32 2, 2, R_IMM(COL_SHIFT)
     R4_S_WAIT_KMCNT 0
 %ifdef SWIGLU
 %ifdef MM_PACKED_STRIDE
@@ -110,6 +117,18 @@ times (256-64) db 0
     R4_S_MOV_B32 15, 11
     R4_S_MOV_B32 18, 13
     MX_GROUP_ROW
+%if COL_SHIFT == 5
+    ; Form the second weight and scale bases after selecting the
+    ; projection. A panel contains 16*K bytes and 16*K/32 scales.
+    R4_S_MOV_B32 10, 6
+    R4_S_MOV_B32 11, 7
+    R4_S_MOV_B32 12, 8
+    R4_S_MOV_B32 13, 9
+    R4_S_LSHL_B32 26, 18, R_IMM(4)
+    CHUNK_ADD_U64_U32 10, 26
+    R4_S_LSHR_B32 26, 18, R_IMM(1)
+    CHUNK_ADD_U64_U32 12, 26
+%endif
 %ifdef MM_PACKED_STRIDE
     R4_S_LSHL_B32 19, 18, R_IMM(1)
     R4_S_LSHL_B32 20, 12, R_IMM(1)
@@ -268,7 +287,7 @@ times (256-64) db 0
     CHUNK_ADD_U64_U32 14, 32
     CHUNK_ADD_U64_U32 6, 31
     CHUNK_ADD_U64_U32 8, 33
-%ifdef SWIGLU
+%if PROJS == 2
     CHUNK_ADD_U64_U32 10, 31
     CHUNK_ADD_U64_U32 12, 33
 %endif
@@ -290,7 +309,7 @@ times (256-64) db 0
             %endrep
             R4_S_WAIT_LOADCNT pending
             G1250_V_WMMA_F32_16X16X32_BF16 8, v+16*PROJS+8*i, dst, 8
-%ifdef SWIGLU
+%if PROJS == 2
             G1250_V_WMMA_F32_16X16X32_BF16 16, v+16*PROJS+8*i, dst+8, 16
 %endif
             %assign i i+1
@@ -378,5 +397,8 @@ times (256-64) db 0
     R4_V_MUL_F32_E32 8, R_VSRC(8), 12
 %endif
     ACT_STORE 3, 8, 4, 0
+%if COL_SHIFT == 5
+    ACT_STORE 3, 16, 4, 32
+%endif
 .end:
     R4_S_ENDPGM

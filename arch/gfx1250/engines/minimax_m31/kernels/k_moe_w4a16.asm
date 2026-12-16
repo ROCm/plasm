@@ -107,12 +107,15 @@ bits 64
 
 ; Compute stage %1. When %2 is set, keep the next weights and scales
 ; outstanding behind this stage's eight activation loads. TP down issues
-; these loads before the first wait. The split-K path issues them after it.
+; both stages in the caller. TP gate/up queues the next stage here.
 %macro COMPUTE_STAGE 2
     %assign _sb (24 + 2*(%1))
     %assign _wb (32 + 16*(%1))
     %assign _tail ((%2) * N_W_LOADS)
-%if SPLIT == 1
+%ifdef MM_TP_EXPERTS
+%if %2 && SPLIT > 1
+    ISSUE_WS (1 - (%1))
+%endif
     R4_S_WAIT_LOADCNT (8 + _tail)
 %else
     R4_S_WAIT_LOADCNT 8
