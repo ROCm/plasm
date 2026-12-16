@@ -65,7 +65,7 @@
 %endmacro
 
 ; ============================================================================
-; GFX1250 WMMA Co-Execution Hazard Spacing Macros (SPG 4.6.12.1)
+; GFX1250 WMMA Co-Execution Hazard Spacing Macros
 ;
 ; Source: llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp (commit 110ee549001e,
 ; L1208-1238 & L2734-2953), verified with ROCm 10.3 clang (ROCm/llvm-project
