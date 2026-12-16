@@ -42,6 +42,24 @@ bits 64
 %include "gfx1250_strict.inc"
 %include "kernels/prefill.inc"
 
+%ifdef MM_INT8_INDEX_K
+%macro IK_V_MAX_NUM_F32_DPP 4       ; vdst, vsrc0, vsrc1, dpp_ctrl16
+    dd (0x2C0000FA | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+%macro IK_V_MAX_I32_E32 3           ; vdst, src0, vsrc1
+    dd (0x24000000 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+%macro IK_V_MIN_I32_E32 3           ; vdst, src0, vsrc1
+    dd (0x22000000 | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
+%endmacro
+%macro IK_GLOBAL_STORE_B8 4         ; vaddr, vdata, saddr, offset
+    dd (0xEE060000 | ((%3) & 0x7F))
+    dd (((%2) & 0xFF) << 23)
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+%endif
+
 %ifdef MM_SPX_TP4
 GFX1250_KERNEL_DESC 256, 248, 0, 24, 0, 0x80
 %else
@@ -96,6 +114,9 @@ times (256 - 64) db 0
     MM_ADVANCE MM_ROW_BYTES, 4
     R4_S_MOV_B32         22, 4
     R4_S_MOV_B32         23, 5
+%ifdef MM_INT8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(1)               ; s27 = 1 (INT8 index Q, no scale store)
+%endif
     R4_S_BRANCH          .do_qk_common
 .do_ik:
     R4_S_LOAD_B64        4,  0, 216                 ; s[4:5] = ik_in
@@ -103,9 +124,38 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        14, 0, 240                 ; s[14:15] = ik_norm_w
     R4_S_WAIT_KMCNT      0
     MM_ADVANCE MM_ROW_BYTES, 4
+%ifdef MM_INT8_INDEX_K
+    ; Block-packed INT8 index_cache layout: 16896 B per 128-token block
+    ;   [0 .. 16383]:     128 tokens x 128 B signed int8 keys
+    ;   [16384 .. 16895]: 128 tokens x 4 B FP32 per-token scale (amax / 127.0f)
+    R4_S_LSHR_B32        24, 18, R_IMM(7)           ; s24 = blk (pos >> 7)
+    R4_S_MOV_B32_LIT     25, 127
+    R4_S_AND_B32         25, 18, 25                 ; s25 = tok_in_blk (pos & 127)
+    ; blk_off = ((u64)blk << 14) + ((u64)blk << 9) = blk * 16896
+    R4_S_LSHL_B32        28, 24, R_IMM(14)
+    R4_S_LSHR_B32        29, 24, R_IMM(18)
+    R4_S_ADD_CO_U32      22, 22, 28
+    R4_S_ADD_CO_CI_U32   23, 23, 29
+    R4_S_LSHL_B32        28, 24, R_IMM(9)
+    R4_S_LSHR_B32        29, 24, R_IMM(23)
+    R4_S_ADD_CO_U32      22, 22, 28
+    R4_S_ADD_CO_CI_U32   23, 23, 29
+    ; Scale pointer s[28:29] = blk_base + 16384 + tok_in_blk * 4
+    R4_S_LSHL_B32        24, 25, R_IMM(2)
+    R4_S_MOV_B32_LIT     28, 16384
+    R4_S_ADD_CO_U32      24, 24, 28
+    R4_S_ADD_CO_U32      28, 22, 24
+    R4_S_ADD_CO_CI_U32   29, 23, R_IMM(0)
+    ; Key pointer s[22:23] = blk_base + tok_in_blk * 128
+    R4_S_LSHL_B32        24, 25, R_IMM(7)
+    R4_S_ADD_CO_U32      22, 22, 24
+    R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
+    R4_S_MOV_B32         27, R_IMM(2)               ; s27 = 2 (INT8 index K + FP32 scale store)
+%else
     R4_S_LSHL_B32        24, 18, R_IMM(7+ACT_SHIFT) ; pos * 128 * ACT_BYTES (n_kv=1)
     R4_S_ADD_CO_U32      22, 22, 24
     R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
+%endif
     R4_S_BRANCH          .do_qk_common
 %endif
 .v_ok:
@@ -139,6 +189,9 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_MOV_B32         22, 4                      ; dst_lo
     R4_S_MOV_B32         23, 5                      ; dst_hi
+%ifdef MM_INT8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(0)               ; s27 = 0 (normal Q head)
+%endif
     ; norm_w in s[14:15], src in s[4:5]
     R4_S_BRANCH          .do_qk_common
 
@@ -158,6 +211,9 @@ times (256 - 64) db 0
     ; norm_w = k_norm_w -> put into s[14:15]
     R4_S_MOV_B32         14, 16
     R4_S_MOV_B32         15, 17
+%ifdef MM_INT8_INDEX_K
+    R4_S_MOV_B32         27, R_IMM(0)               ; s27 = 0 (normal K head)
+%endif
 
 .do_qk_common:
     ; Load 4 head dims: x0=head[i], x1=head[i+32], x2=head[i+64], x3=head[i+96]
@@ -253,8 +309,90 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    17, R_VSRC(3), 10          ; y1 = x0*sin + x1*cos
 
     ; Store all 4 dims to dst (s[22:23])
+%ifdef MM_INT8_INDEX_K
+    R4_S_CMP_EQ_U32      27, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .store_int8_index
+%endif
     ACT_STORE 1, 16, 22, 0
     ACT_STORE 1, 17, 22, 32*ACT_BYTES
     ACT_STORE 1, 4, 22, 64*ACT_BYTES
     ACT_STORE 1, 5, 22, 96*ACT_BYTES
     R4_S_ENDPGM
+
+%ifdef MM_INT8_INDEX_K
+.store_int8_index:
+    ; Per-token symmetric INT8 quantization across all 128 dims (v16, v17, v4, v5):
+    ;   amax = max_{d=0..127} |y[d]|
+    ;   scale = amax / 127.0f
+    ;   inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f
+    ;   q[d] = clamp(rndne(y[d] * inv_scale), -127, 127)
+    R4_S_MOV_B32_LIT     24, 0x7FFFFFFF             ; abs mask
+    R4_V_AND_B32_E32     19, 24, 16
+    R4_V_AND_B32_E32     20, 24, 17
+    R4_V_AND_B32_E32     21, 24, 4
+    R4_V_AND_B32_E32     22, 24, 5
+    R4_V_MAX_NUM_F32_E32 19, R_VSRC(19), 20
+    R4_V_MAX_NUM_F32_E32 21, R_VSRC(21), 22
+    R4_V_MAX_NUM_F32_E32 19, R_VSRC(19), 21
+    ; Zero-LDS Wave32 max reduction into lane 0, then broadcast to all lanes
+    IK_V_MAX_NUM_F32_DPP 19, 19, 19, 0x00B1         ; xor 1
+    IK_V_MAX_NUM_F32_DPP 19, 19, 19, 0x004E         ; xor 2
+    IK_V_MAX_NUM_F32_DPP 19, 19, 19, 0x0164         ; xor 4
+    IK_V_MAX_NUM_F32_DPP 19, 19, 19, 0x0168         ; xor 8
+    R4_V_MOV_B32_E32     20, R_IMM(64)              ; lane 16 * 4
+    R4_DS_BPERMUTE_B32   20, 20, 19
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 19, R_VSRC(19), 20
+    R4_V_READFIRSTLANE_B32 24, 19
+    R4_V_MOV_B32_E32     19, 24                     ; v19 = amax (uniform across wave)
+
+    ; inv_scale (v20) = (amax > 0.0f) ? (127.0f * rcp(amax)) : 0.0f
+    R4_V_RCP_F32_E32     20, R_VSRC(19)
+    R4_V_MUL_F32_LIT     20, 0x42FE0000, 20         ; 127.0f / amax
+    R4_V_MOV_B32_E32     21, R_IMM(0)
+    R4_V_CMP_GT_F32_E32  R_VSRC(19), 21             ; vcc = (amax > 0.0f)
+    R4_V_CNDMASK_B32_E32 20, R_IMM(0), 20           ; v20 = inv_scale (0.0f if amax == 0)
+
+    ; Quantize 4 dims: rndne(y * inv_scale) -> i32 -> clamp [-127, 127]
+    R4_S_MOV_B32_LIT     24, 0xFFFFFF81             ; -127
+    R4_S_MOV_B32_LIT     25, 127                    ; +127
+
+    R4_V_MUL_F32_E32     16, R_VSRC(16), 20
+    R4_V_MUL_F32_E32     17, R_VSRC(17), 20
+    R4_V_MUL_F32_E32     4,  R_VSRC(4),  20
+    R4_V_MUL_F32_E32     5,  R_VSRC(5),  20
+    R4_V_RNDNE_F32_E32   16, R_VSRC(16)
+    R4_V_RNDNE_F32_E32   17, R_VSRC(17)
+    R4_V_RNDNE_F32_E32   4,  R_VSRC(4)
+    R4_V_RNDNE_F32_E32   5,  R_VSRC(5)
+    R4_V_CVT_I32_F32_E32 16, R_VSRC(16)
+    R4_V_CVT_I32_F32_E32 17, R_VSRC(17)
+    R4_V_CVT_I32_F32_E32 4,  R_VSRC(4)
+    R4_V_CVT_I32_F32_E32 5,  R_VSRC(5)
+    IK_V_MAX_I32_E32     16, 24, 16
+    IK_V_MIN_I32_E32     16, 25, 16
+    IK_V_MAX_I32_E32     17, 24, 17
+    IK_V_MIN_I32_E32     17, 25, 17
+    IK_V_MAX_I32_E32     4,  24, 4
+    IK_V_MIN_I32_E32     4,  25, 4
+    IK_V_MAX_I32_E32     5,  24, 5
+    IK_V_MIN_I32_E32     5,  25, 5
+
+    ; Store 128 B signed int8 (4 bytes per lane, v0 = lane 0..31)
+    IK_GLOBAL_STORE_B8   0, 16, 22, 0
+    IK_GLOBAL_STORE_B8   0, 17, 22, 32
+    IK_GLOBAL_STORE_B8   0, 4,  22, 64
+    IK_GLOBAL_STORE_B8   0, 5,  22, 96
+
+    ; For index K (s27 == 2), lane 0 stores FP32 scale_k = amax / 127.0f at s[28:29]
+    R4_S_CMP_EQ_U32      27, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .done_int8_store
+    R4_V_MUL_F32_LIT     19, 0x3C010204, 19         ; scale_k = amax * (1.0f / 127.0f)
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0                ; lane == 0
+    R4_S_AND_SAVEEXEC_B32 24, S_VCC_LO
+    R4_GLOBAL_STORE_B32  0, 19, 28, 0
+    R4_S_MOV_B32         S_EXEC_LO, 24
+.done_int8_store:
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+%endif

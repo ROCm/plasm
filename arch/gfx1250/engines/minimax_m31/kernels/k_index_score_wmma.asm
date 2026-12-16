@@ -36,6 +36,26 @@ bits 64
 %define ARG_BYTES 64
 %endif
 
+%ifdef MM_INT8_INDEX_K
+%if Q_TILES_PER_WG == 1
+%define LDS_WAVE_STRIDE 64
+%define LDS_BYTES       512
+%define VGPR_COUNT      64
+%define A_BASE          32
+%define S_BASE          48
+%define C0_BASE         56
+%elif Q_TILES_PER_WG == 2
+%define LDS_WAVE_STRIDE 128
+%define LDS_BYTES       1024
+%define VGPR_COUNT      88
+%define A_BASE          48
+%define S_BASE          64
+%define C0_BASE         72
+%define C1_BASE         80
+%else
+%error "Q_TILES_PER_WG must be 1 or 2"
+%endif
+%else
 %if Q_TILES_PER_WG == 1
 %define LDS_WAVE_STRIDE 64
 %define LDS_BYTES       512
@@ -51,6 +71,7 @@ bits 64
 %define C1_BASE         120
 %else
 %error "Q_TILES_PER_WG must be 1 or 2"
+%endif
 %endif
 
 GFX1250_KERNEL_DESC 256, ARG_BYTES, LDS_BYTES, VGPR_COUNT, 0, 0x80
@@ -159,6 +180,137 @@ times (256 - 64) db 0
     CHUNK_RESOLVE_BLK    29, 21, 28, 12, 18, 32, 34, 10, 11
 %endif
 
+%ifdef MM_INT8_INDEX_K
+    ; Block-packed INT8 index_cache: 16896 B/block = 16384 B keys + 512 B FP32 scales.
+    ; blk_off = ((u64)phys_blk << 14) + ((u64)phys_blk << 9)
+    R4_S_LSHL_B32        32, 29, R_IMM(14)
+    R4_S_LSHR_B32        33, 29, R_IMM(18)
+    R4_S_ADD_CO_U32      6, 6, 32
+    R4_S_ADD_CO_CI_U32   7, 7, 33
+    R4_S_LSHL_B32        32, 29, R_IMM(9)
+    R4_S_LSHR_B32        33, 29, R_IMM(23)
+    R4_S_ADD_CO_U32      6, 6, 32
+    R4_S_ADD_CO_CI_U32   7, 7, 33
+
+    ; Wave's FP32 scale_k base s[36:37] = blk_base + 16384 + wave * 64 (1 exact 64B cacheline)
+    R4_S_LSHL_B32        32, 24, R_IMM(6)
+    R4_S_MOV_B32_LIT     33, 16384
+    R4_S_ADD_CO_U32      32, 32, 33
+    R4_S_ADD_CO_U32      36, 6, 32
+    R4_S_ADD_CO_CI_U32   37, 7, R_IMM(0)
+
+    ; Wave's INT8 key base s[6:7] = blk_base + wave * 2048 (16 keys x 128 B)
+    R4_S_LSHL_B32        32, 24, R_IMM(11)
+    CHUNK_ADD_U64_U32    6, 32
+
+    ; Issue cold HBM key + scale_k loads FIRST so Q0 zeroing & L2 Q0 loads overlap in flight!
+    ; v11 = l_half * 32, v12 = l_col * 128 + l_half * 32
+    R4_V_LSHLREV_B32_E32 11, R_IMM(5), 4
+    R4_V_LSHLREV_B32_E32 12, R_IMM(7), 3
+    R4_V_ADD_NC_U32_E32  12, R_VSRC(11), 12
+    R4_GLOBAL_LOAD_B128  (A_BASE + 0),  12, 6, 0
+    R4_GLOBAL_LOAD_B128  (A_BASE + 4),  12, 6, 16
+    R4_GLOBAL_LOAD_B128  (A_BASE + 8),  12, 6, 64
+    R4_GLOBAL_LOAD_B128  (A_BASE + 12), 12, 6, 80
+    R4_GLOBAL_LOAD_B128  (S_BASE + 0),  11, 36, 0
+    R4_GLOBAL_LOAD_B128  (S_BASE + 4),  11, 36, 16
+
+    ; Advance iq base (s[4:5]) += (u64)q_base * iq_stride while K/scale loads are in flight
+    CHUNK_ADD_MUL_U64    4, 25, 15, 32, 33
+
+    ; Zero Q0 (v[16:31]) and optionally Q1 (v[32:47]) while K loads fly from HBM
+    %assign i 0
+    %rep 16 * Q_TILES_PER_WG
+        R4_V_MOV_B32_E32 16+i, R_IMM(0)
+        %assign i i+1
+    %endrep
+
+    R4_V_MUL_LO_U32      13, R_VSRC(3), 15          ; l_col * iq_stride
+    R4_V_ADD_NC_U32_E32  13, R_VSRC(11), 13         ; v13 = l_col * iq_stride + l_half * 32
+
+    ; Load Q0 (int8, 128 B/tok -> 4 x B128) guarded by (q_base + l_col < M)
+    R4_V_ADD_NC_U32_E32  5, 25, 3
+    R4_V_CMP_GT_U32_E32  14, 5
+    R4_S_AND_SAVEEXEC_B32 34, S_VCC_LO
+    R4_GLOBAL_LOAD_B128  16, 13, 4, 0
+    R4_GLOBAL_LOAD_B128  20, 13, 4, 16
+    R4_GLOBAL_LOAD_B128  24, 13, 4, 64
+    R4_GLOBAL_LOAD_B128  28, 13, 4, 80
+    R4_S_MOV_B32         S_EXEC_LO, 34
+
+%if Q_TILES_PER_WG == 2
+    R4_S_LSHL_B32        32, 15, R_IMM(4)           ; 16 * iq_stride
+    R4_V_ADD_NC_U32_E32  13, 32, 13
+    R4_V_ADD_NC_U32_E32  5, R_IMM(16), 5
+    R4_V_CMP_GT_U32_E32  14, 5
+    R4_S_AND_SAVEEXEC_B32 34, S_VCC_LO
+    R4_GLOBAL_LOAD_B128  32, 13, 4, 0
+    R4_GLOBAL_LOAD_B128  36, 13, 4, 16
+    R4_GLOBAL_LOAD_B128  40, 13, 4, 64
+    R4_GLOBAL_LOAD_B128  44, 13, 4, 80
+    R4_S_MOV_B32         S_EXEC_LO, 34
+%endif
+
+    ; Zero WMMA accumulator(s) while Q0/K/scale loads complete in parallel
+    %assign i 0
+    %rep 8
+        R4_V_MOV_B32_E32 C0_BASE+i, R_IMM(0)
+%if Q_TILES_PER_WG == 2
+        R4_V_MOV_B32_E32 C1_BASE+i, R_IMM(0)
+%endif
+        %assign i i+1
+    %endrep
+
+    ; Single unified wait for overlapped K + scale_k + Q0/Q1 loads!
+    R4_S_WAIT_LOADCNT    0
+
+    ; 2x signed INT8 WMMA (K = 128 = 2 x 64): D[l_half*8+i, l_col] = dot_i32(K[k], Q[q])
+    G1250_V_WMMA_I32_16X16X64_I8 C0_BASE, (A_BASE + 0), 16, C0_BASE
+%if Q_TILES_PER_WG == 2
+    G1250_V_WMMA_I32_16X16X64_I8 C1_BASE, (A_BASE + 0), 32, C1_BASE
+%endif
+    G1250_V_WMMA_I32_16X16X64_I8 C0_BASE, (A_BASE + 8), 24, C0_BASE
+%if Q_TILES_PER_WG == 2
+    G1250_V_WMMA_I32_16X16X64_I8 C1_BASE, (A_BASE + 8), 40, C1_BASE
+%endif
+    G1250_WMMA_WAIT_VALU_IU8
+
+    ; Convert i32 -> f32, multiply by per-key scale_k (scale_q > 0 cancels across blocks),
+    ; then balanced-tree max over 8 keys in half-wave!
+    %assign i 0
+    %rep 8
+        R4_V_CVT_F32_I32_E32 C0_BASE+i, R_VSRC(C0_BASE+i)
+%if Q_TILES_PER_WG == 2
+        R4_V_CVT_F32_I32_E32 C1_BASE+i, R_VSRC(C1_BASE+i)
+%endif
+        %assign i i+1
+    %endrep
+    %assign i 0
+    %rep 8
+        R4_V_MUL_F32_E32 C0_BASE+i, R_VSRC(C0_BASE+i), (S_BASE + i)
+%if Q_TILES_PER_WG == 2
+        R4_V_MUL_F32_E32 C1_BASE+i, R_VSRC(C1_BASE+i), (S_BASE + i)
+%endif
+        %assign i i+1
+    %endrep
+
+    R4_V_MAX_NUM_F32_E32 14,          R_VSRC(C0_BASE+0), C0_BASE+1
+    R4_V_MAX_NUM_F32_E32 C0_BASE+2,   R_VSRC(C0_BASE+2), C0_BASE+3
+    R4_V_MAX_NUM_F32_E32 C0_BASE+4,   R_VSRC(C0_BASE+4), C0_BASE+5
+    R4_V_MAX_NUM_F32_E32 C0_BASE+6,   R_VSRC(C0_BASE+6), C0_BASE+7
+    R4_V_MAX_NUM_F32_E32 14,          R_VSRC(14),        C0_BASE+2
+    R4_V_MAX_NUM_F32_E32 C0_BASE+4,   R_VSRC(C0_BASE+4), C0_BASE+6
+    R4_V_MAX_NUM_F32_E32 14,          R_VSRC(14),        C0_BASE+4
+%if Q_TILES_PER_WG == 2
+    R4_V_MAX_NUM_F32_E32 15,          R_VSRC(C1_BASE+0), C1_BASE+1
+    R4_V_MAX_NUM_F32_E32 C1_BASE+2,   R_VSRC(C1_BASE+2), C1_BASE+3
+    R4_V_MAX_NUM_F32_E32 C1_BASE+4,   R_VSRC(C1_BASE+4), C1_BASE+5
+    R4_V_MAX_NUM_F32_E32 C1_BASE+6,   R_VSRC(C1_BASE+6), C1_BASE+7
+    R4_V_MAX_NUM_F32_E32 15,          R_VSRC(15),        C1_BASE+2
+    R4_V_MAX_NUM_F32_E32 C1_BASE+4,   R_VSRC(C1_BASE+4), C1_BASE+6
+    R4_V_MAX_NUM_F32_E32 15,          R_VSRC(15),        C1_BASE+4
+%endif
+%else
     ; Advance index_cache base (s[6:7]) += (u64)phys_blk * 32768 + wave * 4096
     R4_S_LSHL_B32        32, 29, R_IMM(15)
     R4_S_LSHR_B32        33, 29, R_IMM(17)
@@ -258,6 +410,7 @@ times (256 - 64) db 0
         %assign i i+1
     %endrep
 %endif
+%endif
 
     R4_V_XOR_B32_E32     10, R_IMM(16), 2
     R4_V_LSHLREV_B32_E32 10, R_IMM(2), 10
@@ -311,11 +464,13 @@ times (256 - 64) db 0
         %assign w w+1
     %endrep
     R4_S_WAIT_DSCNT      0
-    %assign w 1
-    %rep 7
-        R4_V_MAX_NUM_F32_E32 16, R_VSRC(16+w), 16
-        %assign w w+1
-    %endrep
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 17
+    R4_V_MAX_NUM_F32_E32 18, R_VSRC(18), 19
+    R4_V_MAX_NUM_F32_E32 20, R_VSRC(20), 21
+    R4_V_MAX_NUM_F32_E32 22, R_VSRC(22), 23
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 18
+    R4_V_MAX_NUM_F32_E32 20, R_VSRC(20), 22
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 20
     ; scores base += q_base * score_stride_b + blk * 4
     CHUNK_ADD_MUL_U64    8, 25, 16, 32, 33
     R4_S_LSHL_B32        32, 21, R_IMM(2)
@@ -338,11 +493,13 @@ times (256 - 64) db 0
         %assign w w+1
     %endrep
     R4_S_WAIT_DSCNT      0
-    %assign w 1
-    %rep 7
-        R4_V_MAX_NUM_F32_E32 16, R_VSRC(16+w), 16
-        %assign w w+1
-    %endrep
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 17
+    R4_V_MAX_NUM_F32_E32 18, R_VSRC(18), 19
+    R4_V_MAX_NUM_F32_E32 20, R_VSRC(20), 21
+    R4_V_MAX_NUM_F32_E32 22, R_VSRC(22), 23
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 18
+    R4_V_MAX_NUM_F32_E32 20, R_VSRC(20), 22
+    R4_V_MAX_NUM_F32_E32 16, R_VSRC(16), 20
     ; scores base += (q_base + 16) * score_stride_b + blk * 4
     R4_S_ADD_CO_U32      25, 25, R_IMM(16)
     CHUNK_ADD_MUL_U64    8, 25, 16, 32, 33

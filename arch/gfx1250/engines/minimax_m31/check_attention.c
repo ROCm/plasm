@@ -70,16 +70,35 @@ static Args *prepare(unsigned g) {
     for (unsigned row = 0; row < ROWS; row++) {
         for (unsigned i = 0; i < HEADS * DIM; i++)
             a->q[row * STRIDE + i] = 0;
+#ifdef MM_INT8_INDEX_K
+        int8_t *iq8 = (int8_t *)a->iq + (size_t)row * (STRIDE * sizeof(act));
+        for (unsigned d = 0; d < DIM; d++)
+            iq8[d] = (d == 0) ? 127 : 0;
+#else
         for (unsigned d = 0; d < DIM; d++)
             a->iq[row * STRIDE + d] = pack(d == 0);
+#endif
     }
-    for (unsigned t = 0; t < TOKENS; t++)
+    for (unsigned t = 0; t < TOKENS; t++) {
         for (unsigned d = 0; d < DIM; d++) {
             unsigned i = t * DIM + d;
             a->k[i] = 0;
             a->v[i] = pack((g + 1) * (t < 128 ? 2 : 1));
+#ifndef MM_INT8_INDEX_K
             a->ik[i] = pack(d == 0 ? t / 128 : 0);
+#endif
         }
+#ifdef MM_INT8_INDEX_K
+        unsigned blk = t >> 7;
+        unsigned in_blk = t & 127u;
+        uint8_t *blk_base = (uint8_t *)a->ik + (size_t)blk * 16896u;
+        int8_t *k_tok = (int8_t *)(blk_base + (size_t)in_blk * DIM);
+        for (unsigned d = 0; d < DIM; d++)
+            k_tok[d] = (d == 0 && blk > 0) ? 1 : 0;
+        float *sc = (float *)(blk_base + 16384u);
+        sc[in_blk] = (float)blk / 127.0f;
+#endif
+    }
     return a;
 }
 

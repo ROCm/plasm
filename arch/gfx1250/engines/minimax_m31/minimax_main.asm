@@ -3097,9 +3097,21 @@ _start:
     jl .kv_mv_lp
 
     xor r14d,r14d
+%ifdef MM_INT8_INDEX_K
+    ; INT8 IK block = 16896 B = (33/64) * 32768 B -> 132 MiB/slot (exact 4 MiB aligned!)
+    mov r13,r12
+    shr r13,1
+    mov rax,r12
+    shr rax,6
+    add r13,rax
+%endif
 .kv_mik_lp:
     mov edi,ebx
+%ifdef MM_INT8_INDEX_K
+    mov rsi,r13
+%else
     mov rsi,r12
+%endif
     mov edx,KFD_ALLOC_VRAM
     call kfd_mgpu_alloc_vram
     test rax,rax
@@ -3143,7 +3155,11 @@ _start:
     mov [r15 + MiniMaxLayer.kv_cache_v],rax
 %ifdef MM_SPX_TP4
     mov edi,ebx
+%ifdef MM_INT8_INDEX_K
+    mov rsi,((SZ_KV_CACHE_LAYER >> 1) + (SZ_KV_CACHE_LAYER >> 6))
+%else
     mov rsi,SZ_KV_CACHE_LAYER
+%endif
     mov edx,KFD_ALLOC_VRAM_PUBLIC
     call kfd_mgpu_alloc_vram
     test rax,rax

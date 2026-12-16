@@ -46,6 +46,15 @@
     dd (0x1C000000 | (((256 + (%4)) & 0x1FF) << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
+; v_wmma_i32_16x16x64_iu8 vdst[0:7], src0(A)[0:7], src1(B)[0:7], src2(C)[0:7] neg_lo:[1,1,0]
+; Signed int8 x signed int8 -> int32 (neg_lo:[1,1,0] sets dw1 bits [30:29] = 11 -> 0x7C000000).
+; Verified via ROCm llvm-mc -mcpu=gfx1250 -show-encoding:
+;   [0x00,0x00,0x72,0xcc, 0x08,0x21,0x02,0x7c]
+%macro G1250_V_WMMA_I32_16X16X64_I8 4  ; vdst, vsrcA, vsrcB, vsrcC
+    dd (0xCC720000 | ((%1) & 0xFF))
+    dd (0x7C000000 | (((256 + (%4)) & 0x1FF) << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
+%endmacro
+
 ; v_wmma_scale_f32_16x16x128_f8f6f4 (FP4 x FP4, E8M0 MXFP4 / E4M3 NVFP4)
 ; Verified: v_wmma_scale_f32_16x16x128_f8f6f4 v[0:7], v[8:15], v[16:23], v[0:7], v24, v25
 ; matrix_a_fmt:MATRIX_FMT_FP4 matrix_b_fmt:MATRIX_FMT_FP4
@@ -106,6 +115,10 @@
 %endmacro
 %macro G1250_WMMA_WAIT_WMMA_FP8_64 0
     G1250_WMMA_WAIT_VNOP 2
+%endmacro
+; v_wmma_i32_16x16x64_iu8 -> dependent VALU requires 8 VALU wait states (verified via clang -mcpu=gfx1250).
+%macro G1250_WMMA_WAIT_VALU_IU8 0
+    G1250_WMMA_WAIT_VNOP 8
 %endmacro
 %endif
 

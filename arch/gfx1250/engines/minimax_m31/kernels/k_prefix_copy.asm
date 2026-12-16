@@ -86,6 +86,20 @@ times (256 - 64) db 0
     R4_S_MUL_I32         34, 25, 17
     R4_S_ADD_CO_U32      33, 33, 34
 
+%ifdef MM_INT8_INDEX_K
+    ; Compute INT8 IK layer_off (s[40:41]) = (layer_off >> 1) + (layer_off >> 6)
+    ; BEFORE adding byte_off to s[32:33]!
+    R4_S_LSHR_B32        40, 32, R_IMM(1)
+    R4_S_LSHL_B32        41, 33, R_IMM(31)
+    R4_S_OR_B32          40, 40, 41
+    R4_S_LSHR_B32        41, 33, R_IMM(1)
+    R4_S_LSHR_B32        42, 32, R_IMM(6)
+    R4_S_LSHL_B32        43, 33, R_IMM(26)
+    R4_S_OR_B32          42, 42, 43
+    R4_S_LSHR_B32        43, 33, R_IMM(6)
+    PCOPY_ADD64          40, 40, 42
+%endif
+
     ; total_off (s[32:33]) = layer_off + byte_off
     PCOPY_ADD64          32, 32, 30
 
@@ -112,6 +126,51 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .loop_2p
 
     ; Plane 2 addresses: s[12:13] = src2 + total_off, s[14:15] = dst2 + total_off
+%ifdef MM_INT8_INDEX_K
+    ; Plane 2 (IK) uses block-packed 16896 B/block (16384 B int8 keys + 512 B FP32 scales).
+    ; s[12:13] / s[14:15] hold the layer base; per-token block+offset computed from s28 (tok).
+    PCOPY_ADD64          12, 12, 40
+    PCOPY_ADD64          14, 14, 40
+    R4_V_LSHLREV_B32_E32 9, R_IMM(2), 0             ; v9 = lane * 4 B (32 lanes = 128 B/tok)
+    R4_S_MOV_B32_LIT     44, 16896                  ; bytes per 128-token IK block
+    R4_S_MOV_B32_LIT     46, 16384                  ; scale offset within block
+
+.loop_3p:
+    ; Compute block-packed IK key offset (s42) and FP32 scale offset (s43) for token s28
+    R4_S_LSHR_B32        40, 28, R_IMM(7)           ; blk = tok >> 7
+    R4_S_MUL_I32         40, 40, 44                 ; blk * 16896
+    R4_S_MOV_B32_LIT     41, 127
+    R4_S_AND_B32         41, 28, 41                 ; in_blk = tok & 127
+    R4_S_LSHL_B32        42, 41, R_IMM(7)           ; in_blk * 128
+    R4_S_ADD_CO_U32      42, 40, 42                 ; key_off = blk*16896 + in_blk*128
+    R4_V_ADD_NC_U32_E32  10, 42, 9                  ; v10 = key_off + lane * 4
+    R4_S_LSHL_B32        43, 41, R_IMM(2)           ; in_blk * 4
+    R4_S_ADD_CO_U32      43, 43, 46                 ; + 16384
+    R4_S_ADD_CO_U32      43, 40, 43                 ; scale_off = blk*16896 + 16384 + in_blk*4
+    R4_V_MOV_B32_E32     11, 43                     ; v11 = scale_off
+
+    R4_GLOBAL_LOAD_B64   2, 1, 4, 0                 ; plane 0 (K) -> v[2:3]
+    R4_GLOBAL_LOAD_B64   4, 1, 8, 0                 ; plane 1 (V) -> v[4:5]
+    R4_GLOBAL_LOAD_B32   6, 10, 12, 0               ; plane 2 (IK int8 key, 128 B) -> v6
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0                ; lane == 0
+    R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
+    R4_GLOBAL_LOAD_B32   12, 11, 12, 0              ; plane 2 (IK scale_k, 4 B) -> v12
+    R4_S_MOV_B32         S_EXEC_LO, 45
+    R4_S_WAIT_LOADCNT    0
+    PCOPY_STORE_B64      1, 2, 6
+    PCOPY_STORE_B64      1, 4, 10
+    R4_GLOBAL_STORE_B32  10, 6, 14, 0
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 45, S_VCC_LO
+    R4_GLOBAL_STORE_B32  11, 12, 14, 0
+    R4_S_MOV_B32         S_EXEC_LO, 45
+    R4_V_ADD_NC_U32_E32  1, 37, 1                   ; v1 += 256
+    R4_S_ADD_CO_U32      28, 28, R_IMM(1)           ; tok++
+    R4_S_ADD_CO_U32      36, 36, R_IMM(1)
+    R4_S_CMP_LT_U32      36, 27
+    R4_S_CBRANCH_SCC1    .loop_3p
+    R4_S_BRANCH          .wait_store
+%else
     PCOPY_ADD64          12, 12, 32
     PCOPY_ADD64          14, 14, 32
 
@@ -128,6 +187,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      36, 27
     R4_S_CBRANCH_SCC1    .loop_3p
     R4_S_BRANCH          .wait_store
+%endif
 
 .loop_2p:
     R4_GLOBAL_LOAD_B64   2, 1, 4, 0                 ; plane 0 (draft K)

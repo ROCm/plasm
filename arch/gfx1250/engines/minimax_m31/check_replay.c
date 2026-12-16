@@ -626,12 +626,20 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
         unsigned s = slot & 3u;
         CHECK(c1_kv_select_slot(s) == 0);
         uint64_t soff = (uint64_t)s * 1048576ULL * 256ULL;
+#if MM_INT8_INDEX_K
+        uint64_t ik_soff = (soff >> 1) + (soff >> 6);
+        uint64_t ik_lstride = (g_kv_layer_stride_b >> 1) + (g_kv_layer_stride_b >> 6);
+#else
+        uint64_t ik_soff = soff;
+        uint64_t ik_lstride = g_kv_layer_stride_b;
+#endif
         for (unsigned g = 0; g < RANKS; g++) {
             for (unsigned l = 0; l < 60u; l++) {
                 uint64_t loff = (uint64_t)l * g_kv_layer_stride_b;
+                uint64_t ik_loff = (uint64_t)l * ik_lstride;
                 uint64_t ek = g_kv_k_pool[g] + soff + loff;
                 uint64_t ev = g_kv_v_pool[g] + soff + loff;
-                uint64_t eik = g_kv_ik_pool[g] + soff + loff;
+                uint64_t eik = g_kv_ik_pool[g] + ik_soff + ik_loff;
                 uintptr_t pr = (uintptr_t)g_patch_rope[g * 60u + l];
                 uintptr_t pg = (uintptr_t)g_patch_gqa[g * 60u + l];
                 CHECK(*(const uint64_t *)(pr - 32u) == ek);

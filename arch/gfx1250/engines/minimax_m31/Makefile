@@ -70,6 +70,16 @@ EXTRA_NASM_FLAGS += $(TP_EXPERT_FLAGS)
 else ifneq ($(TP_EXPERTS),0)
 $(error TP_EXPERTS must be 0 or 1)
 endif
+INT8_INDEX_K ?= 0
+ifeq ($(INT8_INDEX_K),1)
+ifneq ($(SPX_BF16),1)
+$(error INT8_INDEX_K=1 requires SPX_TP4=1 and BF16_ACT=1)
+endif
+INT8_INDEX_K_FLAGS := -DMM_INT8_INDEX_K
+EXTRA_NASM_FLAGS += $(INT8_INDEX_K_FLAGS)
+else ifneq ($(INT8_INDEX_K),0)
+$(error INT8_INDEX_K must be 0 or 1)
+endif
 TARGET ?=
 ifneq ($(TARGET),)
 ARCH := $(TARGET)
@@ -188,7 +198,10 @@ $(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc
 
 $(BUILD)/.tp_experts: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(TP_EXPERTS)" ]; then echo "$(TP_EXPERTS)" > $@; fi
+$(BUILD)/.int8_index_k: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(INT8_INDEX_K)" ]; then echo "$(INT8_INDEX_K)" > $@; fi
 $(MODE_DEPS) $(CHUNK_MOE_BINS) $(BUILD)/chunk_stream.o $(BUILD)/attention_main.o: $(BUILD)/.tp_experts
+$(MODE_DEPS) $(BUILD)/attention_main.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o $(BUILD)/c1_cache.o: $(BUILD)/.int8_index_k
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
@@ -340,8 +353,8 @@ $(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
 $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -DMM_GROUPED_MOE=$(GROUPED_MOE) -c $< -o $@
 
-$(BUILD)/check_replay.o: check_replay.c c1_cache.h replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
+$(BUILD)/check_replay.o: check_replay.c c1_cache.h replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act $(BUILD)/.int8_index_k | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -DMM_INT8_INDEX_K=$(INT8_INDEX_K) -c $< -o $@
 
 .PHONY: check-c1-cache
 $(BUILD)/test_c1_cache_cpu: test_c1_cache_cpu.c c1_cache.c dspark_host.c c1_cache.h dspark_host.h | $(BUILD)
@@ -365,8 +378,8 @@ $(BUILD)/attention_main.o: minimax_main.asm $(BUILD)/minimax_main.o
 $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: check_attention.c replay_fixture.h $(BUILD)/.bf16_act
 	$(CC) $(REPLAY_CFLAGS) $(EXTRA_NASM_FLAGS) $(if $(findstring _cpu,$@),-DMM_CPU_ONLY) -c $< -o $@
 
-$(BUILD)/attention_transport.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -DMM_CHECK_ATTENTION -c $< -o $@
+$(BUILD)/attention_transport.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act $(BUILD)/.int8_index_k | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -DMM_INT8_INDEX_K=$(INT8_INDEX_K) -DMM_CHECK_ATTENTION -c $< -o $@
 
 $(BUILD)/check_attention: $(ATTENTION_DEPS) $(BUILD)/check_attention.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
