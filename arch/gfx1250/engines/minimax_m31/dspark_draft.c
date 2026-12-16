@@ -7,7 +7,7 @@
  *
  * Records two reusable AQL indirect buffers (IBs) per GPU on first call:
  *   - ctx_ib (12 pkts/GPU): steady-state 1..8-row context projection without wrap
- *   - bb_ib  (54 pkts/GPU): 5-layer non-causal backbone + lm_head + Markov/conf
+ *   - bb_ib  (59 pkts/GPU): 5-layer non-causal backbone + lm_head + Markov/conf
  * Steady-state draft steps patch only the changing scalar fields, issue sfence,
  * and replay via kfd_mgpu_enqueue_ib + one kfd_mgpu_sync_all.
  *
@@ -59,7 +59,7 @@
 
 /* Exported from minimax_main.asm when MM_DSPARK is enabled */
 extern uint64_t g_kcode_va[DS_N_GPUS];
-extern uint64_t g_dspark_kcode_base[DS_N_GPUS]; /* 7 slots: fc, rope, attn, markov, mxfp8, swiglu, rms64 */
+extern uint64_t g_dspark_kcode_base[DS_N_GPUS]; /* 9 slots: fc, rope, attn, markov, split_lin, split_gate, rms64, attn_merge, split_batch */
 extern uint64_t g_dspark_prefill_off;           /* byte offset from g_kcode_va to prefill_code */
 extern uint64_t g_hidden[DS_N_GPUS];
 extern uint64_t g_normed[DS_N_GPUS];
@@ -308,6 +308,87 @@ static uint64_t ds_emit_packed(uint32_t gpu, uint32_t slot, const DsparkDispatch
     return ka;
 }
 
+typedef struct {
+    uint64_t out_va;
+    uint64_t w_va;
+    uint64_t s_va;
+    uint32_t N;
+} DsSplitProj;
+
+/* Emit generalized split-K MXFP8 linear (1..3 grouped projs, packed strides).
+ * Returns kernarg VA (M sits at byte +40 for runtime patching) or 0 on error.
+ * Uses slot 4 (M <= 8, 1 m-tile) or slot 8 (9..64, 4 m-tiles of 16 rows). */
+static uint64_t ds_emit_split_linear(
+    uint32_t gpu, const DsSplitProj *projs, uint32_t n_projs,
+    uint64_t x_va, uint32_t K, uint32_t M, int use_batch64, int fence_mode) {
+    uint32_t ka_bytes = 48u + (n_projs - 1u) * 32u;
+    uint64_t ka = ds_karg_alloc(gpu, ka_bytes);
+    if (!ka)
+        return 0u;
+    volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)ka;
+    volatile uint32_t *p32 = (volatile uint32_t *)(uintptr_t)ka;
+    p64[0] = projs[0].out_va;
+    p64[1] = projs[0].w_va;
+    p64[2] = projs[0].s_va;
+    p64[3] = x_va;
+    p32[8] = projs[0].N;
+    p32[9] = K;
+    p32[10] = M;
+    p32[11] = 0u;
+    uint32_t total_n = projs[0].N;
+    for (uint32_t i = 1u; i < n_projs; ++i) {
+        uint64_t rec = ka + 48u + (uint64_t)(i - 1u) * 32u;
+        volatile uint64_t *r64 = (volatile uint64_t *)(uintptr_t)rec;
+        volatile uint32_t *r32 = (volatile uint32_t *)(uintptr_t)rec;
+        r64[0] = projs[i].out_va;
+        r64[1] = projs[i].w_va;
+        r64[2] = projs[i].s_va;
+        r32[6] = projs[i].N;
+        r32[7] = 0u;
+        total_n += projs[i].N;
+    }
+    uint32_t slot = use_batch64 ? 8u : 4u;
+    uint32_t m_tiles = use_batch64 ? 4u : 1u;
+    uint32_t grid_x = (total_n / 16u) * m_tiles * 256u;
+    if (fence_mode == 1)
+        kfd_mgpu_enqueue_sys(gpu, ds_kdesc(gpu, slot), ka, grid_x, 256u, 8192u);
+    else if (fence_mode == 2)
+        kfd_mgpu_enqueue_norel(gpu, ds_kdesc(gpu, slot), ka, grid_x, 256u, 8192u);
+    else
+        kfd_mgpu_enqueue(gpu, ds_kdesc(gpu, slot), ka, grid_x, 256u, 8192u);
+    return ka;
+}
+
+/* Emit generalized split-K MXFP8 fused Gate+Up SwiGLU-OAI (slot 5, packed strides). */
+static uint64_t ds_emit_split_swiglu(
+    uint32_t gpu, uint64_t out_va,
+    uint64_t wg_va, uint64_t sg_va, uint64_t wu_va, uint64_t su_va,
+    uint64_t x_va, uint32_t N, uint32_t K, uint32_t M, int fence_mode) {
+    uint64_t ka = ds_karg_alloc(gpu, 64u);
+    if (!ka)
+        return 0u;
+    volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)ka;
+    volatile uint32_t *p32 = (volatile uint32_t *)(uintptr_t)ka;
+    p64[0] = out_va;
+    p64[1] = wg_va;
+    p64[2] = sg_va;
+    p64[3] = wu_va;
+    p64[4] = su_va;
+    p64[5] = x_va;
+    p32[12] = N;
+    p32[13] = K;
+    p32[14] = M;
+    p32[15] = 0u;
+    uint32_t grid_x = (N / 16u) * 256u;
+    if (fence_mode == 1)
+        kfd_mgpu_enqueue_sys(gpu, ds_kdesc(gpu, 5u), ka, grid_x, 256u, 16384u);
+    else if (fence_mode == 2)
+        kfd_mgpu_enqueue_norel(gpu, ds_kdesc(gpu, 5u), ka, grid_x, 256u, 16384u);
+    else
+        kfd_mgpu_enqueue(gpu, ds_kdesc(gpu, 5u), ka, grid_x, 256u, 16384u);
+    return ka;
+}
+
 static int ds_emit_rmsnorm8(uint32_t gpu, uint64_t y_va, uint64_t x_va, uint64_t w_va) {
     uint64_t ka = ds_karg_alloc(gpu, 64u);
     if (!ka)
@@ -393,24 +474,15 @@ static int ds_record_ibs(void) {
 
         for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
             const DsparkLayerPtrs *lp = st_get_layer(g, DS_BASE_N_LAYERS + l);
-            uint64_t pd_va = ds_karg_alloc(g, 2u * (uint32_t)sizeof(DsparkMxfp8ProjDesc));
-            if (!pd_va)
-                return -1;
-            DsparkMxfp8ProjDesc pds[2];
-            pds[0].y_ptr = g_ds_rt.ctx_k[g]; pds[0].w_ptr = lp->k_proj_w; pds[0].s_ptr = lp->k_proj_s;
-            pds[0].N = 128u; pds[0].y_stride_b = DS_KV_ROW_BYTES;
-            pds[1].y_ptr = g_ds_rt.ctx_v[g]; pds[1].w_ptr = lp->v_proj_w; pds[1].s_ptr = lp->v_proj_s;
-            pds[1].N = 128u; pds[1].y_stride_b = DS_KV_ROW_BYTES;
-            ds_copy_words((void *)(uintptr_t)pd_va, pds, (uint32_t)sizeof(pds));
-
-            DsparkMxfp8LinearKernarg lka = {
-                pd_va, g_ds_rt.ctx_norm[g], 1u, DS_HIDDEN, DS_ROW_BYTES, 2u, 4u, 0u, 0u
+            DsSplitProj kv_projs[2] = {
+                { g_ds_rt.ctx_k[g], lp->k_proj_w, lp->k_proj_s, 128u },
+                { g_ds_rt.ctx_v[g], lp->v_proj_w, lp->v_proj_s, 128u },
             };
-            dspark_pack_mxfp8_linear_dispatch(&disp, &lka);
-            uint64_t lka_va = ds_emit_packed(g, 4u, &disp, 0);
+            uint64_t lka_va = ds_emit_split_linear(
+                g, kv_projs, 2u, g_ds_rt.ctx_norm[g], DS_HIDDEN, 1u, 0, 0);
             if (!lka_va)
                 return -1;
-            g_ds_rt.p_ctx_kv_m[g][l] = (volatile uint32_t *)(uintptr_t)(lka_va + __builtin_offsetof(DsparkMxfp8LinearKernarg, M));
+            g_ds_rt.p_ctx_kv_m[g][l] = (volatile uint32_t *)(uintptr_t)(lka_va + 40u);
 
             DsparkRopeRingKernarg rka = {
                 0u, g_ds_rt.ring_k[g][l], g_ds_rt.ring_v[g][l],
@@ -458,23 +530,13 @@ static int ds_record_ibs(void) {
             if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], lp->input_layernorm) != 0)
                 return -1;
 
-            /* Grouped Q (2048) + K (128) + V (128) = 36 N-tiles */
-            uint64_t pd_va = ds_karg_alloc(g, 3u * (uint32_t)sizeof(DsparkMxfp8ProjDesc));
-            if (!pd_va)
-                return -1;
-            DsparkMxfp8ProjDesc pds[3];
-            pds[0].y_ptr = g_q_buf[g]; pds[0].w_ptr = lp->q_proj_w; pds[0].s_ptr = lp->q_proj_s;
-            pds[0].N = 2048u; pds[0].y_stride_b = DS_Q_ROW_BYTES;
-            pds[1].y_ptr = g_k_buf[g]; pds[1].w_ptr = lp->k_proj_w; pds[1].s_ptr = lp->k_proj_s;
-            pds[1].N = 128u;  pds[1].y_stride_b = DS_KV_ROW_BYTES;
-            pds[2].y_ptr = g_v_buf[g]; pds[2].w_ptr = lp->v_proj_w; pds[2].s_ptr = lp->v_proj_s;
-            pds[2].N = 128u;  pds[2].y_stride_b = DS_KV_ROW_BYTES;
-            ds_copy_words((void *)(uintptr_t)pd_va, pds, (uint32_t)sizeof(pds));
-            DsparkMxfp8LinearKernarg qkv_ka = {
-                pd_va, g_normed[g], DSPARK_K, DS_HIDDEN, DS_ROW_BYTES, 3u, 36u, 0u, 0u
+            /* Grouped Q (2048) + K (128) + V (128) via generalized split-K MXFP8 */
+            DsSplitProj qkv_projs[3] = {
+                { g_q_buf[g], lp->q_proj_w, lp->q_proj_s, 2048u },
+                { g_k_buf[g], lp->k_proj_w, lp->k_proj_s, 128u  },
+                { g_v_buf[g], lp->v_proj_w, lp->v_proj_s, 128u  },
             };
-            dspark_pack_mxfp8_linear_dispatch(&disp, &qkv_ka);
-            if (!ds_emit_packed(g, 4u, &disp, 0))
+            if (!ds_emit_split_linear(g, qkv_projs, 3u, g_normed[g], DS_HIDDEN, DSPARK_K, 0, 0))
                 return -1;
 
             /* Query QK-Norm + partial NeoX RoPE (in-place) */
@@ -503,16 +565,8 @@ static int ds_record_ibs(void) {
             g_ds_rt.p_bb_attn_qpos[g][l] = (volatile uint32_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, query_start_pos));
 
             /* O projection [7, 2048] -> [7, 6144] + TP4 Lamport AR + residual */
-            uint64_t opd_va = ds_karg_alloc(g, (uint32_t)sizeof(DsparkMxfp8ProjDesc));
-            if (!opd_va)
-                return -1;
-            DsparkMxfp8ProjDesc opd = { g_p_attn[g], lp->o_proj_w, lp->o_proj_s, DS_HIDDEN, DS_ROW_BYTES };
-            ds_copy_words((void *)(uintptr_t)opd_va, &opd, (uint32_t)sizeof(opd));
-            DsparkMxfp8LinearKernarg oka = {
-                opd_va, g_attn_out[g], DSPARK_K, 2048u, DS_Q_ROW_BYTES, 1u, DS_HIDDEN / 64u, 0u, 0u
-            };
-            dspark_pack_mxfp8_linear_dispatch(&disp, &oka);
-            if (!ds_emit_packed(g, 4u, &disp, 2))
+            DsSplitProj o_proj = { g_p_attn[g], lp->o_proj_w, lp->o_proj_s, DS_HIDDEN };
+            if (!ds_emit_split_linear(g, &o_proj, 1u, g_attn_out[g], 2048u, DSPARK_K, 0, 2))
                 return -1;
             uint64_t ar0_va = ds_emit_lamport_ar8(g, g_p_attn[g], 2u * l);
             if (!ar0_va)
@@ -524,24 +578,14 @@ static int ds_record_ibs(void) {
             if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], lp->post_attn_layernorm) != 0)
                 return -1;
 
-            DsparkMxfp8SwigluKernarg ska = {
-                g_act_buf[g], lp->mlp_gate_w, lp->mlp_gate_s, lp->mlp_up_w, lp->mlp_up_s,
-                g_normed[g], DSPARK_K, DS_MLP_INTER_GPU, DS_HIDDEN, DS_MLP_ROW_BYTES, DS_ROW_BYTES, 0u
-            };
-            dspark_pack_mxfp8_swiglu_dispatch(&disp, &ska);
-            if (!ds_emit_packed(g, 5u, &disp, 2))
+            if (!ds_emit_split_swiglu(
+                    g, g_act_buf[g],
+                    lp->mlp_gate_w, lp->mlp_gate_s, lp->mlp_up_w, lp->mlp_up_s,
+                    g_normed[g], DS_MLP_INTER_GPU, DS_HIDDEN, DSPARK_K, 2))
                 return -1;
 
-            uint64_t dpd_va = ds_karg_alloc(g, (uint32_t)sizeof(DsparkMxfp8ProjDesc));
-            if (!dpd_va)
-                return -1;
-            DsparkMxfp8ProjDesc dpd = { g_p_ffn[g], lp->mlp_down_w, lp->mlp_down_s, DS_HIDDEN, DS_ROW_BYTES };
-            ds_copy_words((void *)(uintptr_t)dpd_va, &dpd, (uint32_t)sizeof(dpd));
-            DsparkMxfp8LinearKernarg dka = {
-                dpd_va, g_act_buf[g], DSPARK_K, DS_MLP_INTER_GPU, DS_MLP_ROW_BYTES, 1u, DS_HIDDEN / 64u, 0u, 0u
-            };
-            dspark_pack_mxfp8_linear_dispatch(&disp, &dka);
-            if (!ds_emit_packed(g, 4u, &disp, 2))
+            DsSplitProj d_proj = { g_p_ffn[g], lp->mlp_down_w, lp->mlp_down_s, DS_HIDDEN };
+            if (!ds_emit_split_linear(g, &d_proj, 1u, g_act_buf[g], DS_MLP_INTER_GPU, DSPARK_K, 0, 2))
                 return -1;
             uint64_t ar1_va = ds_emit_lamport_ar8(g, g_p_ffn[g], 2u * l + 1u);
             if (!ar1_va)
@@ -703,21 +747,12 @@ static int ds_emit_ctx_multichunk(uint32_t g, uint32_t ctx_pos0, uint32_t ctx_m)
 
         for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
             const DsparkLayerPtrs *lp = st_get_layer(g, DS_BASE_N_LAYERS + l);
-            uint64_t pd_va = ds_karg_alloc(g, 2u * (uint32_t)sizeof(DsparkMxfp8ProjDesc));
-            if (!pd_va)
-                return -1;
-            DsparkMxfp8ProjDesc pds[2];
-            pds[0].y_ptr = g_ds_rt.ctx_k[g]; pds[0].w_ptr = lp->k_proj_w; pds[0].s_ptr = lp->k_proj_s;
-            pds[0].N = 128u; pds[0].y_stride_b = DS_KV_ROW_BYTES;
-            pds[1].y_ptr = g_ds_rt.ctx_v[g]; pds[1].w_ptr = lp->v_proj_w; pds[1].s_ptr = lp->v_proj_s;
-            pds[1].N = 128u; pds[1].y_stride_b = DS_KV_ROW_BYTES;
-            ds_copy_words((void *)(uintptr_t)pd_va, pds, (uint32_t)sizeof(pds));
-
-            DsparkMxfp8LinearKernarg lka = {
-                pd_va, g_ds_rt.ctx_norm[g], b_m, DS_HIDDEN, DS_ROW_BYTES, 2u, 4u, 0u, 0u
+            DsSplitProj kv_projs[2] = {
+                { g_ds_rt.ctx_k[g], lp->k_proj_w, lp->k_proj_s, 128u },
+                { g_ds_rt.ctx_v[g], lp->v_proj_w, lp->v_proj_s, 128u },
             };
-            dspark_pack_mxfp8_linear_dispatch(&disp, &lka);
-            if (!ds_emit_packed(g, 4u, &disp, 0))
+            if (!ds_emit_split_linear(
+                    g, kv_projs, 2u, g_ds_rt.ctx_norm[g], DS_HIDDEN, b_m, (b_m > 8u) ? 1 : 0, 0))
                 return -1;
 
             DsparkRopeRingKernarg rka = {

@@ -1392,6 +1392,205 @@ def test_dspark_attn_4096_split_kv_rocjitsu():
             assert cos > 0.99995, f"ctx_len={ctx_len} n_splits={n_splits}: cos={cos}"
 
 
+def _fp8_e4m3_to_f32(u8: np.ndarray) -> np.ndarray:
+    u = u8.astype(np.uint32)
+    sign = np.where((u & 0x80) != 0, -1.0, 1.0).astype(np.float32)
+    exp = (u >> 3) & 0xF
+    mant = u & 0x7
+    normal = (1.0 + mant.astype(np.float32) / 8.0) * np.ldexp(np.float32(1.0), exp.astype(np.int32) - 7)
+    sub = (mant.astype(np.float32) / 8.0) * np.float32(2.0 ** -6)
+    return (sign * np.where(exp == 0, sub, normal)).astype(np.float32)
+
+
+def _make_mxfp8_weights(rng: np.random.Generator, N: int, K: int):
+    # Valid non-NaN E4M3 codes: exponents 1..11, mantissas 0..7, random sign
+    sign = rng.integers(0, 2, size=(N, K), dtype=np.uint8) << 7
+    exp = rng.integers(4, 10, size=(N, K), dtype=np.uint8) << 3
+    mant = rng.integers(0, 8, size=(N, K), dtype=np.uint8)
+    w_u8 = (sign | exp | mant).astype(np.uint8)
+    s_u8 = rng.integers(123, 128, size=(N, K // 32), dtype=np.uint8)
+    w_f32 = _fp8_e4m3_to_f32(w_u8) * np.repeat(
+        np.ldexp(np.float32(1.0), s_u8.astype(np.int32) - 127), 32, axis=1
+    )
+    return w_u8, s_u8, w_f32
+
+
+def test_dspark_mxfp8_split_generalized_rocjitsu():
+    """Verify generalized k_gemm_mxfp8_split.asm across all DSpark shapes
+    (grouped QKV with heterogeneous packed strides, O K=2048, Down K=3072,
+    steady ctx_kv M=1..8, SwiGLU-OAI M=7, batch64 ctx_kv M=17/37/64, small K=768)
+    with sentinel guard rows to prove zero out-of-bounds writes, plus target fixed-stride ABI."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p_lin = build_dir / "k_gemm_mxfp8_dspark_linear.bin"
+    p_gate = build_dir / "k_gemm_mxfp8_dspark_gate.bin"
+    p_batch = build_dir / "k_gemm_mxfp8_dspark_batch.bin"
+    p_tgt = build_dir / "k_gemm_mxfp8_linear_prefill.bin"
+    assert p_lin.exists(), f"Missing {p_lin}"
+    assert p_gate.exists(), f"Missing {p_gate}"
+    assert p_batch.exists(), f"Missing {p_batch}"
+    assert p_tgt.exists(), f"Missing {p_tgt}"
+
+    rng = np.random.default_rng(2026121602)
+    sentinel = np.uint16(0xBEEF)
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_lin = kfd.load_kernel(p_lin)
+        k_gate = kfd.load_kernel(p_gate)
+        k_batch = kfd.load_kernel(p_batch)
+        k_tgt = kfd.load_kernel(p_tgt)
+
+        # 1. Grouped 3-proj QKV (M=7, K=1024, heterogeneous packed y_strides: N=64, 32, 32)
+        M, K = 7, 1024
+        x_f32 = rng.standard_normal((M, K)).astype(np.float32) * 0.25
+        x_bf = _f32_to_bf16(x_f32)
+        x_r = _bf16_to_f32(x_bf)
+        b_x = kfd.alloc(x_bf.nbytes)
+        b_x.write_array(x_bf)
+
+        proj_ns = [64, 32, 32]
+        projs = []
+        for N in proj_ns:
+            w_u8, s_u8, w_f32 = _make_mxfp8_weights(rng, N, K)
+            b_w = kfd.alloc(w_u8.nbytes); b_w.write_array(w_u8)
+            b_s = kfd.alloc(s_u8.nbytes); b_s.write_array(s_u8)
+            # Allocate M+2 rows filled with sentinel to catch any OOB row write
+            b_y = kfd.alloc((M + 2) * N * 2)
+            b_y.write_array(np.full((M + 2, N), sentinel, dtype=np.uint16))
+            projs.append((N, b_y, b_w, b_s, w_f32))
+
+        ka = struct.pack(
+            "<QQQQIIII",
+            projs[0][1].va, projs[0][2].va, projs[0][3].va, b_x.va,
+            projs[0][0], K, M, 0,
+        )
+        for N, b_y, b_w, b_s, _ in projs[1:]:
+            ka += struct.pack("<QQQII", b_y.va, b_w.va, b_s.va, N, 0)
+        kfd.dispatch(k_lin, ka, grid_x=(sum(proj_ns) // 16) * 256, block_x=256, lds_bytes=8192)
+        for N, b_y, _, _, w_f32 in projs:
+            raw = b_y.read_array(np.uint16, (M + 2) * N).reshape(M + 2, N)
+            assert np.all(raw[M:] == sentinel), f"OOB write in grouped QKV N={N}"
+            got = _bf16_to_f32(raw[:M])
+            ref = x_r @ w_f32.T
+            cos = float(np.dot(got.ravel(), ref.ravel()) / (np.linalg.norm(got) * np.linalg.norm(ref)))
+            assert cos > 0.9999, f"grouped QKV N={N}: cos={cos}"
+
+        # 2. Single-proj O (K=2048), Down (K=3072), and small-K (K=768) with M=7
+        for K_case in (2048, 3072, 768):
+            N_case = 64
+            x_bf_k = _f32_to_bf16(rng.standard_normal((M, K_case)).astype(np.float32) * 0.2)
+            x_r_k = _bf16_to_f32(x_bf_k)
+            w_u8, s_u8, w_f32 = _make_mxfp8_weights(rng, N_case, K_case)
+            bx = kfd.alloc(x_bf_k.nbytes); bx.write_array(x_bf_k)
+            bw = kfd.alloc(w_u8.nbytes); bw.write_array(w_u8)
+            bs = kfd.alloc(s_u8.nbytes); bs.write_array(s_u8)
+            by = kfd.alloc((M + 2) * N_case * 2)
+            by.write_array(np.full((M + 2, N_case), sentinel, dtype=np.uint16))
+            ka = struct.pack("<QQQQIIII", by.va, bw.va, bs.va, bx.va, N_case, K_case, M, 0)
+            kfd.dispatch(k_lin, ka, grid_x=(N_case // 16) * 256, block_x=256, lds_bytes=8192)
+            raw = by.read_array(np.uint16, (M + 2) * N_case).reshape(M + 2, N_case)
+            assert np.all(raw[M:] == sentinel), f"OOB write in single linear K={K_case}"
+            got = _bf16_to_f32(raw[:M])
+            ref = x_r_k @ w_f32.T
+            cos = float(np.dot(got.ravel(), ref.ravel()) / (np.linalg.norm(got) * np.linalg.norm(ref)))
+            assert cos > 0.9999, f"single linear K={K_case}: cos={cos}"
+
+        # 3. Steady ctx_kv grouped 2-proj across runtime-patched M in {1, 3, 5, 8}
+        K_ctx, N_kv = 1024, 32
+        wk, sk, wk_f = _make_mxfp8_weights(rng, N_kv, K_ctx)
+        wv, sv, wv_f = _make_mxfp8_weights(rng, N_kv, K_ctx)
+        bwk = kfd.alloc(wk.nbytes); bwk.write_array(wk)
+        bsk = kfd.alloc(sk.nbytes); bsk.write_array(sk)
+        bwv = kfd.alloc(wv.nbytes); bwv.write_array(wv)
+        bsv = kfd.alloc(sv.nbytes); bsv.write_array(sv)
+        for m_ctx in (1, 3, 5, 8):
+            x_bf_c = _f32_to_bf16(rng.standard_normal((m_ctx, K_ctx)).astype(np.float32) * 0.25)
+            x_r_c = _bf16_to_f32(x_bf_c)
+            bx = kfd.alloc(x_bf_c.nbytes); bx.write_array(x_bf_c)
+            byk = kfd.alloc((m_ctx + 2) * N_kv * 2)
+            byv = kfd.alloc((m_ctx + 2) * N_kv * 2)
+            byk.write_array(np.full((m_ctx + 2, N_kv), sentinel, dtype=np.uint16))
+            byv.write_array(np.full((m_ctx + 2, N_kv), sentinel, dtype=np.uint16))
+            ka = struct.pack("<QQQQIIII", byk.va, bwk.va, bsk.va, bx.va, N_kv, K_ctx, m_ctx, 0)
+            ka += struct.pack("<QQQII", byv.va, bwv.va, bsv.va, N_kv, 0)
+            kfd.dispatch(k_lin, ka, grid_x=((2 * N_kv) // 16) * 256, block_x=256, lds_bytes=8192)
+            for tag, by, wf in (("K", byk, wk_f), ("V", byv, wv_f)):
+                raw = by.read_array(np.uint16, (m_ctx + 2) * N_kv).reshape(m_ctx + 2, N_kv)
+                assert np.all(raw[m_ctx:] == sentinel), f"OOB write in steady ctx_kv {tag} M={m_ctx}"
+                got = _bf16_to_f32(raw[:m_ctx])
+                ref = x_r_c @ wf.T
+                cos = float(np.dot(got.ravel(), ref.ravel()) / (np.linalg.norm(got) * np.linalg.norm(ref)))
+                assert cos > 0.9999, f"steady ctx_kv {tag} M={m_ctx}: cos={cos}"
+
+        # 4. Fused SwiGLU-OAI (M=7, K=1024, N=64, packed strides)
+        N_sw = 64
+        wg, sg, wg_f = _make_mxfp8_weights(rng, N_sw, K)
+        wu, su, wu_f = _make_mxfp8_weights(rng, N_sw, K)
+        bwg = kfd.alloc(wg.nbytes); bwg.write_array(wg)
+        bsg = kfd.alloc(sg.nbytes); bsg.write_array(sg)
+        bwu = kfd.alloc(wu.nbytes); bwu.write_array(wu)
+        bsu = kfd.alloc(su.nbytes); bsu.write_array(su)
+        by_sw = kfd.alloc((M + 2) * N_sw * 2)
+        by_sw.write_array(np.full((M + 2, N_sw), sentinel, dtype=np.uint16))
+        ka_sw = struct.pack(
+            "<QQQQQQIIII",
+            by_sw.va, bwg.va, bsg.va, bwu.va, bsu.va, b_x.va,
+            N_sw, K, M, 0,
+        )
+        kfd.dispatch(k_gate, ka_sw, grid_x=(N_sw // 16) * 256, block_x=256, lds_bytes=16384)
+        raw_sw = by_sw.read_array(np.uint16, (M + 2) * N_sw).reshape(M + 2, N_sw)
+        assert np.all(raw_sw[M:] == sentinel), "OOB write in DSpark SwiGLU"
+        got_sw = _bf16_to_f32(raw_sw[:M])
+        g_ref = np.minimum(x_r @ wg_f.T, 7.0)
+        u_ref = np.clip(x_r @ wu_f.T, -7.0, 7.0) + 1.0
+        ref_sw = (g_ref / (1.0 + np.exp(-1.702 * g_ref))) * u_ref
+        cos_sw = float(np.dot(got_sw.ravel(), ref_sw.ravel()) / (np.linalg.norm(got_sw) * np.linalg.norm(ref_sw)))
+        assert cos_sw > 0.9999, f"DSpark SwiGLU: cos={cos_sw}"
+
+        # 5. Batch64 (MM_TILE_BITS=6) grouped 2-proj ctx_kv across M in {17, 37, 64}
+        for m_b in (17, 37, 64):
+            x_bf_b = _f32_to_bf16(rng.standard_normal((m_b, K_ctx)).astype(np.float32) * 0.25)
+            x_r_b = _bf16_to_f32(x_bf_b)
+            bx = kfd.alloc(x_bf_b.nbytes); bx.write_array(x_bf_b)
+            byk = kfd.alloc((m_b + 2) * N_kv * 2)
+            byv = kfd.alloc((m_b + 2) * N_kv * 2)
+            byk.write_array(np.full((m_b + 2, N_kv), sentinel, dtype=np.uint16))
+            byv.write_array(np.full((m_b + 2, N_kv), sentinel, dtype=np.uint16))
+            ka = struct.pack("<QQQQIIII", byk.va, bwk.va, bsk.va, bx.va, N_kv, K_ctx, m_b, 0)
+            ka += struct.pack("<QQQII", byv.va, bwv.va, bsv.va, N_kv, 0)
+            # 64/16 = 4 m-tiles per 16-col n-tile
+            kfd.dispatch(k_batch, ka, grid_x=((2 * N_kv) // 16) * 4 * 256, block_x=256, lds_bytes=8192)
+            for tag, by, wf in (("K", byk, wk_f), ("V", byv, wv_f)):
+                raw = by.read_array(np.uint16, (m_b + 2) * N_kv).reshape(m_b + 2, N_kv)
+                assert np.all(raw[m_b:] == sentinel), f"OOB write in batch64 ctx_kv {tag} M={m_b}"
+                got = _bf16_to_f32(raw[:m_b])
+                ref = x_r_b @ wf.T
+                cos = float(np.dot(got.ravel(), ref.ravel()) / (np.linalg.norm(got) * np.linalg.norm(ref)))
+                assert cos > 0.9999, f"batch64 ctx_kv {tag} M={m_b}: cos={cos}"
+
+        # 6. Target fixed-stride (MM_ROW_BYTES=12288) ABI compatibility check
+        M_t, K_t, N_t, stride_elems = 8, 1024, 32, 6144
+        x_t = np.zeros((M_t, stride_elems), dtype=np.uint16)
+        x_t_f = rng.standard_normal((M_t, K_t)).astype(np.float32) * 0.25
+        x_t[:, :K_t] = _f32_to_bf16(x_t_f)
+        x_t_r = _bf16_to_f32(x_t[:, :K_t])
+        wt, st, wt_f = _make_mxfp8_weights(rng, N_t, K_t)
+        bx_t = kfd.alloc(x_t.nbytes); bx_t.write_array(x_t)
+        bw_t = kfd.alloc(wt.nbytes); bw_t.write_array(wt)
+        bs_t = kfd.alloc(st.nbytes); bs_t.write_array(st)
+        by_t = kfd.alloc(M_t * stride_elems * 2)
+        by_t.write_array(np.zeros((M_t, stride_elems), dtype=np.uint16))
+        ka_t = struct.pack("<QQQQIIII", by_t.va, bw_t.va, bs_t.va, bx_t.va, N_t, K_t, 0, 0)
+        kfd.dispatch(k_tgt, ka_t, grid_x=(N_t // 16) * 256, block_x=256, lds_bytes=8192)
+        got_t = _bf16_to_f32(by_t.read_array(np.uint16, M_t * stride_elems).reshape(M_t, stride_elems)[:, :N_t])
+        ref_t = x_t_r @ wt_f.T
+        cos_t = float(np.dot(got_t.ravel(), ref_t.ravel()) / (np.linalg.norm(got_t) * np.linalg.norm(ref_t)))
+        assert cos_t > 0.9999, f"target fixed-stride prefill: cos={cos_t}"
+
+
+
 
 
 
