@@ -80,6 +80,9 @@ bits 64
     R4_V_PERM_B32        86, R_VSRC(101), R_VSRC(100), R_VSRC(7)
     R4_V_PERM_B32        87, R_VSRC(103), R_VSRC(102), R_VSRC(7)
     G1250_V_WMMA_F32_16X16X32_BF16 (%1), 64, 80, (%1)
+    %if %1 != 56
+        times 4 dd 0x7e000000    ; v_nop. Protect v80 before the next V tile.
+    %endif
 %endmacro
 
 ; Cooperative 8-wave coalesced load of 32 K tokens + 32 V tokens at t_cur (s24),
@@ -473,6 +476,7 @@ times (256 - 64) db 0
     G1250_V_WMMA_F32_16X16X32_BF16 64, 72, 16, 64
     G1250_V_WMMA_F32_16X16X32_BF16 64, 88, 24, 64
 
+    times 3 dd 0x7e000000    ; v_nop. Protect input v72 after the second QK WMMA.
     %assign _r 72
     %rep 8
     R4_V_MOV_B32_E32     _r, R_IMM(0)
@@ -488,6 +492,7 @@ times (256 - 64) db 0
     G1250_V_WMMA_F32_16X16X32_BF16 72, 96, 16, 72
     G1250_V_WMMA_F32_16X16X32_BF16 72, 80, 24, 72
 
+    times 4 dd 0x7e000000    ; v_nop. Separate the BF16 WMMA from the first DPP read of v72.
     %assign _s 72
     %rep 8
     R4_V_ADD_F32_DPP     _s, _s, _s, 0x0168

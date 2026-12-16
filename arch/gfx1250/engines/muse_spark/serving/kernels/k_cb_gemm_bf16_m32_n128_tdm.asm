@@ -357,6 +357,7 @@ times (256 - 64) db 0
     ; ========================================================================
     ; Store Epilogue: F32 (flags==0) or BF16 (flags==1)
     ; ========================================================================
+    times 3 dd 0x7e000000    ; v_nop. Allow four VALU slots before reusing BF16 WMMA input v10.
     R4_V_LSHLREV_B32_E32 10, R_IMM(3), 2            ; v10 = 8 * lane_half
     R4_V_ADD_NC_U32_E32  10, 17, 10                 ; v10 = row0_m0 = m_base + 8 * lane_half
 
