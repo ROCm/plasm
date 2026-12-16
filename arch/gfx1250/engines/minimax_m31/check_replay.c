@@ -51,7 +51,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
     const Packet *first = &ctx->ring[start];
     const uint32_t *attention = NULL, *score = NULL, *plan = NULL, *qkv = NULL, *qk = NULL,
                    *index = NULL, *router = NULL;
-    unsigned layers_seen = 0, ar = 0, plans = 0, rope = 0, linear = 0, gate = 0;
+    unsigned layers_seen = 0, ar = 0, plans = 0, rope = 0, linear = 0, gate = 0, aux_taps = 0;
     for (unsigned i = 0; i < count; i++) {
         const Packet *p = &ctx->ring[(start + i) % RING];
         unsigned kid = (p->code - first->code) / SLOT;
@@ -133,12 +133,14 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         case ROUTER:
             router = a;
             break;
+#if MM_GROUPED_MOE
         case GROUP:
             CHECK(router && address(a, 8) == address(router, 0));
             CHECK(p->grid == 64 && p->block == 64 && p->lds == 4096 && a[4] == 64 && a[5] == 2);
             plan = a;
             plans++;
             break;
+#endif
         case GATE_UP:
         case DOWN:
             CHECK(plan && address(a, 48) == address(plan, 0));
@@ -157,10 +159,17 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
                   a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * 64);
             ar++;
             break;
+#if MM_DSPARK
+        case AUX:
+            CHECK(p->grid == 64 * 1536 && p->block == 64 && !p->lds);
+            CHECK(a[4] == 6144 && a[5] == 61440 && a[6] == position && a[7] == 4095);
+            aux_taps++;
+            break;
+#endif
         }
     }
     CHECK(layers_seen == LAYERS && gate == LAYERS && linear == LAYERS * 3 && ar == 2 * LAYERS);
-    CHECK(rope == 2 * LAYERS && plans == LAYERS - 3);
+    CHECK(rope == 2 * LAYERS && plans == LAYERS - 3 && aux_taps == (MM_DSPARK ? 5u : 0u));
 }
 
 static unsigned check_rank(unsigned g) {
@@ -193,7 +202,7 @@ static unsigned check_rank(unsigned g) {
     unsigned completed = position / 128;
     unsigned splits = completed < 16 ? position / 32 + 1 : 61 + (position % 128) / 32;
     unsigned plans = 0;
-    unsigned score = 0, topk = 0, gqa = 0, ar = 0, rope = 0;
+    unsigned score = 0, topk = 0, gqa = 0, ar = 0, rope = 0, aux_taps = 0;
     uint32_t *attention = NULL, *qk = NULL, *index = NULL;
     for (unsigned i = 0; i < count; i++) {
         Packet *p = &ctx->ring[(start + i) % RING];
@@ -253,6 +262,13 @@ static unsigned check_rank(unsigned g) {
             CHECK(score == topk + 1 && p->grid == rows * 256 && p->block == 256 && p->lds == 64);
             topk++;
             break;
+#if MM_DSPARK
+        case AUX:
+            CHECK(p->grid == rows * 1536 && p->block == 64 && !p->lds);
+            CHECK(a[4] == 6144 && a[5] == 61440 && a[6] == position && a[7] == 4095);
+            aux_taps++;
+            break;
+#endif
         case GQA:
             CHECK(topk == gqa + 1 && p->grid == rows * 16 * 32 * splits && p->block == 32);
             gqa++;
@@ -271,6 +287,7 @@ static unsigned check_rank(unsigned g) {
             CHECK(p->grid == rows * 32 * (rope % 2 ? 2u : 18u));
             rope++;
             break;
+#if MM_GROUPED_MOE
         case GROUP: {
             CHECK(MM_GROUPED_MOE && i && i + 4 < count);
             CHECK(score == plans + 4 && p->header == 0x0b02);
@@ -306,6 +323,7 @@ static unsigned check_rank(unsigned g) {
             plans++;
             break;
         }
+#endif
         case REDUCE:
             CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 1536);
             CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS &&
@@ -316,7 +334,7 @@ static unsigned check_rank(unsigned g) {
     }
     CHECK(plans == (MM_GROUPED_MOE ? LAYERS - 3 : 0));
     CHECK(score == LAYERS && topk == LAYERS && gqa == LAYERS && !attention);
-    CHECK(ar == 2 * LAYERS && rope == 2 * LAYERS);
+    CHECK(ar == 2 * LAYERS && rope == 2 * LAYERS && aux_taps == (MM_DSPARK ? 5u : 0u));
     ctx->queued = 0;
     ctx->write++; // Reserve the system completion barrier slot.
     return rows;

@@ -2,6 +2,12 @@
 
 uint64_t layers[RANKS][LAYERS][40];
 uint64_t g_final_norm[RANKS], g_lm_head[RANKS], g_embed_tokens_vram[RANKS], g_st_dry_run;
+#if MM_DSPARK
+uint64_t g_dspark_fc[RANKS], g_dspark_hidden_norm[RANKS], g_dspark_final_norm[RANKS];
+uint64_t g_dspark_conf_w[RANKS], g_dspark_conf_b[RANKS];
+uint64_t g_dspark_markov_w1[RANKS], g_dspark_markov_w2[RANKS];
+int st_load_dspark_shard(void) { return 0; }
+#endif
 
 int st_load_model_dir(void) { return 0; }
 void st_print_stats(void) {}

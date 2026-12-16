@@ -31,8 +31,13 @@ static const char *const names[] = {
     "k_gqa_merge",
     "k_index_score",
     "k_index_topk",
+#if !defined(MM_DSPARK) || defined(MM_GROUPED_MOE)
     "k_moe_group8",
     "k_moe_fold",
+#endif
+#ifdef MM_DSPARK
+    "k_aux_capture_bf16",
+#endif
 };
 
 static void field(const char *label, uint64_t value) {

@@ -153,8 +153,8 @@ $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
 
-REPLAY_OBJS := $(addprefix $(BUILD)/,minimax_main.o check_replay.o attention_transport.o check_attention.o check_attention_cpu.o)
-$(REPLAY_OBJS): $(BUILD)/.grouped_moe $(BUILD)/.chunk_gqa $(BUILD)/.chunk_prefill
+REPLAY_OBJS := $(addprefix $(BUILD)/,minimax_main.o check_replay.o replay_fixture.o attention_transport.o check_attention.o check_attention_cpu.o)
+$(REPLAY_OBJS): $(BUILD)/.grouped_moe $(BUILD)/.chunk_gqa $(BUILD)/.chunk_prefill $(BUILD)/.dspark
 ifeq ($(CHUNK_PREFILL),1)
 $(BUILD)/minimax_main.o: $(CHUNK_MOE_BINS)
 endif
@@ -215,8 +215,8 @@ $(BUILD)/.dspark: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(DSPARK)" ]; then echo "$(DSPARK)" > $@; fi
 
 REPLAY_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -mstackrealign
-$(BUILD)/replay_timeout.o: replay_timeout.c | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
+$(BUILD)/replay_timeout.o: replay_timeout.c $(BUILD)/.grouped_moe $(BUILD)/.dspark | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) $(REPLAY_CFLAGS) -c $< -o $@
 
 $(BUILD)/chunk_stream.o: chunk_stream.c chunk_packet.h $(BUILD)/.dspark | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) $(REPLAY_CFLAGS) -c $< -o $@
@@ -269,16 +269,16 @@ $(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
 	    --localize-symbol=kfd_mgpu_sync_all $< $@
 
 $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
 
 $(BUILD)/check_replay.o: check_replay.c replay_fixture.h chunk_packet.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_DSPARK=$(DSPARK) -c $< -o $@
 
-$(BUILD)/check_replay: $(CHUNK_HOST) $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
+$(BUILD)/check_replay: $(CHUNK_HOST) $(DSPARK_OBJS) $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 # Build the hardware test explicitly. Only the CPU transport runs in check-replay.
-ATTENTION_DEPS := $(CHUNK_HOST) $(BUILD)/attention_main.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o
+ATTENTION_DEPS := $(CHUNK_HOST) $(DSPARK_OBJS) $(BUILD)/attention_main.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o
 $(BUILD)/attention_main.o: minimax_main.asm $(BUILD)/minimax_main.o
 	nasm $(NASM_INC) $(EXTRA_NASM_FLAGS) -DMM_CHECK_ATTENTION -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -f elf64 $< -o $@
 
@@ -286,7 +286,7 @@ $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: check_attention.c rep
 	$(CC) $(REPLAY_CFLAGS) $(EXTRA_NASM_FLAGS) $(if $(findstring _cpu,$@),-DMM_CPU_ONLY) -c $< -o $@
 
 $(BUILD)/attention_transport.o: check_replay.c replay_fixture.h chunk_packet.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHECK_ATTENTION -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_DSPARK=$(DSPARK) -DMM_CHECK_ATTENTION -c $< -o $@
 
 $(BUILD)/check_attention: $(ATTENTION_DEPS) $(BUILD)/check_attention.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
@@ -301,7 +301,11 @@ ifeq ($(GROUPED_MOE),1)
 	@$< --serve 18082 > $(BUILD)/prefill_timeout.log; test $$? = 2
 	@grep -Eq 'rank=0 .*read=k_moe_group8 packet=[0-9]+ layer=4 ' $(BUILD)/prefill_timeout.log
 	@grep -Eq 'rank=1 .*read=k_moe_gu_swigluoai_mxfp4 packet=[0-9]+ layer=4 previous=k_moe_group8' $(BUILD)/prefill_timeout.log
+ifeq ($(DSPARK),1)
+	@grep -q 'rank=2 .*read=completion-barrier previous=k_aux_capture_bf16' $(BUILD)/prefill_timeout.log
+else
 	@grep -q 'rank=2 .*read=completion-barrier previous=k_lamport' $(BUILD)/prefill_timeout.log
+endif
 endif
 	@$< --serve 18081 > $(BUILD)/replay_timeout.log; test $$? = 2
 	@grep -Eq 'rank=0 read_dispatch_id=8[0-9]{9} .*read=k_index_score packet=[0-9]+ layer=3 ' $(BUILD)/replay_timeout.log

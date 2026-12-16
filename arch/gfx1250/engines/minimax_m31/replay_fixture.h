@@ -9,9 +9,14 @@ enum { RANKS = 4, LAYERS = 60, RING = 4096, ROWS = 8, SLOT = 4096 };
 #ifndef MM_GROUPED_MOE
 #define MM_GROUPED_MOE 0
 #endif
+#ifndef MM_DSPARK
+#define MM_DSPARK 0
+#endif
 enum {
     QK = 6, GQA = 7, ROUTER = 9, GATE_UP = 13, DOWN = 14, REDUCE = 15, MERGE = 16,
-    SCORE = 17, TOPK = 18, GROUP = 19, FOLD = 20, KERNELS = 19 + 2 * MM_GROUPED_MOE
+    SCORE = 17, TOPK = 18, GROUP = 19, FOLD = 20,
+    AUX = 19 + 2 * MM_GROUPED_MOE,
+    KERNELS = 19 + 2 * MM_GROUPED_MOE + MM_DSPARK
 };
 
 #include "chunk_packet.h"

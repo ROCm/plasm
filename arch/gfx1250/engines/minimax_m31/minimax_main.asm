@@ -1816,10 +1816,14 @@ forward_one_token:
     xor ebx,ebx
 .pa_lp:
     mov rax,[rcx + rbx*8]
+    test rax,rax
+    jz .pa_nxt
     mov [rax],esi
+.pa_nxt:
     inc ebx
     cmp ebx,(N_GPUS * 5)
     jb .pa_lp
+    lea rcx,[g_patch_gqa]
 %endif
 %ifdef MM_SPX_TP4
 %ifdef MM_CHUNK_PREFILL
@@ -2521,6 +2525,7 @@ _start:
     mov ecx,4096 / 8
     rep stosq
     mfence
+    lea rcx,[g_dspark_kcode_base]
     mov rdi,[rcx + r12*8]
     lea rsi,[dspark_draft_code]
     mov ecx,(7 * KSLOT_SIZE) / 8

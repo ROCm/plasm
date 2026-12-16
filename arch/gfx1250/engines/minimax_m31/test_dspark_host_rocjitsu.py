@@ -847,6 +847,11 @@ def test_prompt_tail_aux_ring_capture_1_8_64_in_rocjitsu():
     if not all(p.exists() for p in req):
         pytest.skip("Missing compiled 1/8/64-row aux capture binaries (build with CHUNK_PREFILL=1 DSPARK=1)")
 
+    # Verify kernel descriptor kernarg_segment_size (+0x08) >= 32 B on all three variants!
+    for p in req:
+        ka_size = struct.unpack_from("<I", p.read_bytes(), 8)[0]
+        assert ka_size >= 32, f"{p.name} descriptor kernarg_segment_size={ka_size} < 32"
+
     rng = np.random.default_rng(20261219)
     H = 6144
     ring_sz = 4096

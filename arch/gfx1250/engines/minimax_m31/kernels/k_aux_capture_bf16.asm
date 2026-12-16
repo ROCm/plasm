@@ -20,9 +20,9 @@ bits 64
 %include "kernels/prefill.inc"
 
 %ifdef MM_PREFILL
-GFX1250_KERNEL_DESC 256, 16, 0, 56, 0, 0x80
+GFX1250_KERNEL_DESC 256, 32, 0, 56, 0, 0x80
 %else
-GFX1250_KERNEL_DESC 256, 16, 0, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 32, 0, 24, 0, 0x80
 %endif
 times (256 - 64) db 0
 
