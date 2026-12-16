@@ -16,6 +16,9 @@ CB_PROFILE ?= 0
 EXTRA_NASM :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM += -DMS_SPX_TP4
+ifeq ($(CB_S7),1)
+EXTRA_NASM += -DCB_S7
+endif
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE

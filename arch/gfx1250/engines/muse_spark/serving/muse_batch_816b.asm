@@ -464,6 +464,21 @@ cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 Mi
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles (MS_SPX_TP4)
+%ifdef CB_S7
+extern cb_s7_mode
+; The TP4 full block table lives outside the metadata arena. Its old slice
+; has room for a private prefill list without changing the SWA descriptors.
+%define CB_SM_S7_TILES 0x28000
+%if CB_SM_S7_TILES + CB_MAX_ATTN_TILES * 16 > CB_SM_BT_SWA
+    %error "S7 descriptor list overlaps SWA metadata"
+%endif
+cb_s7_pass:         resd 1           ; 0 ordinary, 1 decode, 2 prefill
+cb_s7_dec_end:      resd 1
+cb_s7_pf_end:       resd 1
+cb_s7_dec:          resd 2           ; (M, n_tiles) pairs mirror [rsp + 8..15]
+cb_s7_pf:           resd 2
+cb_s7_whole:        resd 2
+%endif
 cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 
 alignb 64
@@ -505,6 +520,107 @@ cb_get_ws:
     ret
 
 ; cb_get_kern(edi = g, esi = kid) -> rax = kern_va
+%ifdef CB_S7
+; The scheduler emits one tile per decoding request, then prefill tiles.
+; rdi = tiles, rsi = private suffix list, edx = n_tiles, ecx = rows,
+; r8 = n_decode_reqs. Both lists must describe complete, contiguous ranges.
+cb_plan_s7:
+    mov     dword [cb_s7_pass], 0
+    mov     dword [cb_s7_dec], 0
+    cmp     dword [cb_s7_mode], 0
+    je      .done
+    cmp     dword [cb_fp8_kv_enabled], 1
+    jne     .done
+    cmp     dword [g_n_gpus], 4
+    jne     .done
+    test    r8, r8
+    jz      .done
+    cmp     r8, CB_MAX_REQS
+    ja      .done
+    cmp     r8, rdx
+    jae     .done
+    mov     [cb_s7_dec + 4], r8d
+    mov     [cb_s7_pf + 4], edx
+    sub     [cb_s7_pf + 4], r8d
+    xor     r9d, r9d                ; cumulative rows
+    xor     r10d, r10d              ; maximum decode start
+    xor     r11d, r11d              ; maximum decode end
+.decode:
+    cmp     [rdi], r9d
+    jne     .done
+    cmp     dword [rdi + 8], CB_MAX_REQS
+    jae     .done
+    mov     eax, [rdi + 12]
+    dec     eax
+    cmp     eax, 7
+    ja      .done
+    inc     eax
+    add     r9d, eax
+    cmp     r10d, [rdi + 4]
+    cmovb   r10d, [rdi + 4]
+    add     eax, [rdi + 4]
+    jc      .done
+    cmp     eax, CB_MAX_PAGES_REQ * 16
+    ja      .done
+    cmp     eax, r11d
+    cmova   r11d, eax
+    add     rdi, 16
+    dec     r8d
+    jnz     .decode
+    mov     [cb_s7_dec_end], r11d
+    mov     edx, [cb_s7_pf + 4]
+    xor     r11d, r11d              ; maximum prefill end
+.prefill:
+    lea     eax, [r9 + r8]
+    cmp     eax, [rdi]
+    jne     .done
+    cmp     dword [rdi + 8], CB_MAX_REQS
+    jae     .done
+    mov     [rsi], r8d
+    mov     eax, [rdi + 4]
+    mov     [rsi + 4], eax
+    mov     rax, [rdi + 8]
+    mov     [rsi + 8], rax
+    shr     rax, 32
+    dec     eax
+    cmp     eax, 7
+    ja      .done
+    inc     eax
+    add     r8d, eax
+    add     eax, [rdi + 4]
+    jc      .done
+    cmp     eax, CB_MAX_PAGES_REQ * 16
+    ja      .done
+    cmp     eax, r11d
+    cmova   r11d, eax
+    add     rdi, 16
+    add     rsi, 16
+    dec     edx
+    jnz     .prefill
+    lea     eax, [r9 + r8]
+    cmp     eax, ecx
+    jne     .done
+    lea     eax, [r11 + r11]
+    cmp     r10d, eax
+    jb      .done
+    mov     [cb_s7_pf_end], r11d
+    mov     [cb_s7_pf], r8d
+    mov     [cb_s7_dec], r9d        ; nonzero publishes the complete plan
+.done:
+    ret
+
+; Shift only the row-major input and final output buffers. Partial buffers
+; are local to a pass and can be reused after its ordered merge.
+%macro CB_S7_OFFSET 1
+    cmp     dword [cb_s7_pass], 2
+    jne     %%done
+    mov     r11d, [cb_s7_dec]
+    shl     r11, %1
+    add     rdx, r11
+%%done:
+%endmacro
+%endif
+
 cb_get_kern:
     imul    eax, edi, CK_COUNT
     add     eax, esi
@@ -4048,6 +4164,16 @@ muse_cb_forward_816b:
     jmp     .msp_lp
 .msp_done:
     mov     [cb_max_seq_pos], edx
+%ifdef CB_S7
+    mov     rax, [rsp + 8]
+    mov     [cb_s7_whole], rax
+    mov     rdi, [r12 + CbFwdArgs.attn_tiles]
+    lea     rsi, [r13 + CB_SM_S7_TILES]
+    mov     edx, [rsp + 12]
+    mov     ecx, [rsp + 8]
+    mov     r8, [r12 + CbFwdArgs.n_decode_reqs]
+    call    cb_plan_s7
+%endif
 %endif
 
 %ifdef MS_SPX_TP4
@@ -4559,12 +4685,18 @@ muse_cb_forward_816b:
     mov     esi, 48
     call    cb_alloc_ka
     mov     rdx, [rbp + CbGpuWs.attn_out_bf16]
+%ifdef CB_S7
+    CB_S7_OFFSET 12
+%endif
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.sk_partials]
     mov     [rax + 0x08], rdx       ; O_part
     add     rdx, CB_SK_ML_OFF
     mov     [rax + 0x10], rdx       ; ml_part
     mov     rdx, [rbp + CbGpuWs.attn_gate]
+%ifdef CB_S7
+    CB_S7_OFFSET 13
+%endif
     mov     [rax + 0x18], rdx
     mov     ecx, [rsp + 8]
     imul    ecx, ecx, MS_Q_PER_GPU  ; total_heads = M * 16
@@ -4593,6 +4725,21 @@ muse_cb_forward_816b:
     add     eax, 8                  ; eff_len = max_seq_pos + 8
     mov     ecx, [r8 + MuseLayer.is_full_attn]
     test    ecx, ecx
+%ifdef CB_S7
+    jz      .s7_stock_size
+    cmp     dword [cb_s7_dec], 0
+    je      .s7_stock_size
+    mov     dword [cb_s7_pass], 1
+    ; Mode 2 computes one split count using the original M and tile count.
+    cmp     dword [cb_s7_mode], 2
+    je      .sp4_len_ok
+    mov     rax, [cb_s7_dec]
+    mov     [rsp + 8], rax
+    mov     eax, [cb_s7_dec_end]
+    jmp     .sp4_len_ok
+.s7_stock_size:
+    test    ecx, ecx
+%endif
     jnz     .sp4_len_ok
     cmp     eax, 2048
     jbe     .sp4_len_ok
@@ -4689,6 +4836,14 @@ muse_cb_forward_816b:
 .gqa_fp8_sp1:
     mov     r13d, 1
 .gqa_fp8_ns_ok:
+%ifdef CB_S7
+    ; The equal-split control narrows M only after the sizing decision.
+    cmp     dword [cb_s7_pass], 1
+    jne     .s7_size_ready
+    mov     rax, [cb_s7_dec]
+    mov     [rsp + 8], rax
+.s7_size_ready:
+%endif
     mov     edi, ebx
     mov     esi, CK_GQA_MIXED_SPLITKV_FP8
     call    cb_get_kern
@@ -4708,12 +4863,21 @@ muse_cb_forward_816b:
     jmp     .gqa_fp8_ka_rest
 .gqa_fp8_ka_fused:
     mov     rdx, [rbp + CbGpuWs.attn_out_bf16]
+%ifdef CB_S7
+    CB_S7_OFFSET 12
+%endif
     mov     [rax + 0x00], rdx       ; direct out_bf16
     mov     rdx, [rbp + CbGpuWs.attn_gate]
+%ifdef CB_S7
+    CB_S7_OFFSET 13
+%endif
     mov     [rax + 0x20], rdx       ; attn_gate (for fused RMSNorm + sigmoid + BF16!)
     mov     dword [rax + 0x44], 0   ; n_splits == 0 -> fused single-split epilogue!
 .gqa_fp8_ka_rest:
     mov     rdx, [rbp + CbGpuWs.q_rot]
+%ifdef CB_S7
+    CB_S7_OFFSET 13
+%endif
     mov     [rax + 0x08], rdx
     mov     r9, [cb_kv_base + rbx*8]
     mov     r10, CB_KV_FP8_LAYER_B
@@ -4749,6 +4913,12 @@ muse_cb_forward_816b:
 .gqa_fp8_bt_ok:
     mov     [rax + 0x48], r10
     lea     r10, [rdx + CB_SM_ATTN_TILES]
+%ifdef CB_S7
+    cmp     dword [cb_s7_pass], 2
+    jne     .s7_tiles_ready
+    lea     r10, [rdx + CB_SM_S7_TILES]
+.s7_tiles_ready:
+%endif
     mov     [rax + 0x50], r10
     mov     r9, [cb_kv_scale_base + rbx*8]
     mov     r10, CB_KV_FP8_SC_LAYER_B
@@ -4835,6 +5005,27 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
 
 .gqa_done:
+%ifdef CB_S7
+    ; Both fused writers and merges reach this point. The next writer has
+    ; an AQL barrier and reuses the completed pass's split scratch.
+    cmp     dword [cb_s7_pass], 0
+    je      .s7_finished
+    cmp     dword [cb_s7_pass], 2
+    je      .s7_restore
+    mov     dword [cb_s7_pass], 2
+    mov     rax, [cb_s7_pf]
+    mov     [rsp + 8], rax
+    cmp     dword [cb_s7_mode], 2
+    je      .gqa_fp8_ns_ok          ; retain r13d from the decode pass
+    mov     ecx, 1                  ; full attention
+    mov     eax, [cb_s7_pf_end]
+    jmp     .sp4_len_ok             ; use the ordinary TP4 selector
+.s7_restore:
+    mov     rax, [cb_s7_whole]
+    mov     [rsp + 8], rax
+    mov     dword [cb_s7_pass], 0
+.s7_finished:
+%endif
     CB_PROF_SUB 2
     ; A5. o_proj: [M, Q_DIM] x [8192, Q_DIM]^T
 %ifdef MS_SPX_TP4
