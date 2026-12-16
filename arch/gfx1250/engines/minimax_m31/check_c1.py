@@ -25,7 +25,9 @@ def request(path, body, expected=200):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=18081)
-    port = parser.parse_args().port
+    parser.add_argument("--long-model", help="Also verify retrieval across sparse attention using this tokenizer")
+    args = parser.parse_args()
+    port = args.port
     path = "/v1/completions"
     ids = [
         200034,
@@ -64,7 +66,7 @@ if __name__ == "__main__":
         assert usage["prompt_tokens_details"]["cached_tokens"] == hit
         print(text, usage, flush=True)
     request(path, dict(body, prompt_token_ids=[200064]), 400)
-    request(path, dict(body, max_tokens=2048), 413)
+    request(path, dict(body, max_tokens=1048576), 413)
     request(path, dict(body, temperature=0.8), 400)
     _, usage = request(path, dict(body, ignore_eos=True, max_tokens=10))
     assert usage["completion_tokens"] == 10
@@ -78,3 +80,28 @@ if __name__ == "__main__":
     _, usage = request(path, dict(body, max_tokens=1))
     assert usage["radix_hit_tokens"] == 0
     print("C1 proxy, prefix cache, error propagation, EOS handling and flush passed.")
+
+    if args.long_model:
+        from pathlib import Path
+
+        from tokenizers import Tokenizer
+
+        tok = Tokenizer.from_file(str(Path(args.long_model) / "tokenizer.json"))
+        # Keep the same chat framing as the short question, including the
+        # end-of-thinking marker. Only change the fact near the start.
+        filler = "".join(f"Archive entry {i}: routine maintenance complete.\n" for i in range(320))
+        for city in ("Boston", "London"):
+            message = (
+                f"The destination for project Juniper is {city}. Remember this fact.\n"
+                + filler
+                + "Which city is the destination for project Juniper? Respond with the city name only."
+            )
+            long_ids = ids[:14] + tok.encode(message, add_special_tokens=False).ids + ids[-6:]
+            assert len(long_ids) > 2048
+            answer, usage = request(path, dict(body, prompt_token_ids=long_ids))
+            print("Retrieval", len(long_ids), city, repr(answer), usage, flush=True)
+            assert city in answer
+            assert usage["prompt_tokens"] == len(long_ids)
+            cached, usage = request(path, dict(body, prompt_token_ids=long_ids))
+            assert cached == answer and usage["radix_hit_tokens"] == len(long_ids) - 1
+        request("/flush_cache", {})

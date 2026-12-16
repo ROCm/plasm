@@ -1,0 +1,291 @@
+// CPU-only SPX replay test. Run the engine's record, patch and copy paths
+// against host memory, with no device initialization, doorbells or GPU waits.
+#include "replay_fixture.h"
+
+// Only the fields used by the runtime's packet writer are populated.
+typedef struct {
+    uint32_t unused[3], queued;
+    Packet *ring;
+    uint64_t eop, *ptrs, *signal, pad[3], write;
+    uint8_t tail[176];
+} Context;
+_Static_assert(sizeof(Context) == 256 && offsetof(Context, write) == 0x48, "GpuCtx layout");
+extern Context g_gpus[];
+extern unsigned g_n_gpus, g_n_prompt;
+extern unsigned forward_prompt(const unsigned *, unsigned);
+
+static Packet rings[RANKS][RING];
+static uint64_t queues[RANKS][17], signals[RANKS][2];
+static unsigned inject_timeout;
+static unsigned char arena[64 << 20] __attribute__((aligned(4096)));
+static size_t used;
+static unsigned position, steps, wraps;
+
+void *kfd_mgpu_alloc_shared(size_t n) {
+    void *p = arena + used;
+    used += (n + 4095) & ~(size_t)4095;
+    CHECK(used <= sizeof arena);
+    return p;
+}
+void *kfd_mgpu_alloc_vram(unsigned g, size_t n) {
+    CHECK(g < RANKS);
+    // Cache contents are never accessed on the host. Give each one a unique address.
+    return kfd_mgpu_alloc_shared(n > (1 << 24) ? 4096 : n);
+}
+void *kfd_mgpu_alloc_vram_p2p(unsigned g, size_t n) { return kfd_mgpu_alloc_vram(g, n); }
+void *kfd_mgpu_ib_alloc(unsigned g, size_t n) { return kfd_mgpu_alloc_vram(g, n); }
+int kfd_mgpu_init(unsigned n) {
+    CHECK(n == RANKS);
+    g_n_gpus = n;
+    for (unsigned g = 0; g < n; g++) {
+        g_gpus[g].ring = rings[g];
+        g_gpus[g].write = (1ull << 33) + RING - 3;
+        g_gpus[g].ptrs = queues[g];
+        g_gpus[g].signal = signals[g];
+    }
+    return 0;
+}
+void kfd_mgpu_fini(void) {}
+static unsigned check_rank(unsigned g) {
+    Context *ctx = &g_gpus[g];
+    unsigned count = ctx->queued;
+    CHECK(count && count < RING);
+    unsigned start = (ctx->write - count) % RING;
+    wraps += start + count >= RING;
+    Packet *first = &ctx->ring[start];
+    // A rank must never dispatch another GPU's local kernel descriptor.
+    if (g) {
+        Context *prev = &g_gpus[g - 1];
+        Packet *other = &prev->ring[(prev->write - 1 - count) % RING];
+        CHECK(first->code != other->code);
+    }
+    unsigned rows = first->grid / 1536;
+    CHECK(rows == 1 || rows == ROWS);
+    // A cached prefix can end anywhere. Each prefill packet must use
+    // one split count and leave the final prompt row for the scalar head.
+    unsigned expected = position + ROWS < g_n_prompt && position % 32 <= 32 - ROWS ? ROWS : 1;
+    CHECK(rows == expected);
+    CHECK(position / 32 == (position + rows - 1) / 32);
+    unsigned completed = position / 128;
+    unsigned splits = completed < 16 ? position / 32 + 1 : 61 + (position % 128) / 32;
+    unsigned plans = 0;
+    unsigned score = 0, topk = 0, gqa = 0, ar = 0, rope = 0;
+    uint32_t *attention = NULL, *qk = NULL, *index = NULL;
+    for (unsigned i = 0; i < count; i++) {
+        Packet *p = &ctx->ring[(start + i) % RING];
+        unsigned id = (p->code - first->code) / SLOT;
+        uint32_t *a = p->args;
+        CHECK(id < KERNELS && (p->code - first->code) % SLOT == 0);
+        CHECK(p->setup == 1 && p->gy == 1 && p->gz == 1 && p->by == 1 && p->bz == 1);
+        CHECK(p->grid && p->block && p->grid % p->block == 0);
+        CHECK(p->args && !((uintptr_t)p->args % 64) && !p->private_bytes && !p->completion);
+        if (id == SCORE || id == TOPK || id == GQA || id == MERGE) {
+            if (id == SCORE)
+                attention = a;
+            CHECK(a == attention && a[8] == position && a[11] == splits);
+            CHECK(a[9] == 16 && a[10] == 1);
+            CHECK(p->header == 0x0b02);
+            for (unsigned j = 12; j < 24; j += 2)
+                CHECK(a[j] || a[j + 1]);
+        }
+        switch (id) {
+        case SCORE:
+            // Link each consumer to the RoPE output, including the index key
+            // history. The temporary projected key holds only the current rows.
+            CHECK(score < LAYERS && rope == 2 * (score + 1) && qk && index);
+            CHECK(i >= 4 && i + 4 < count);
+            const Packet *proj = &ctx->ring[(start + i - 3) % RING];
+            const Packet *norm = &ctx->ring[(start + i - 4) % RING];
+            const Packet *out = &ctx->ring[(start + i + 4) % RING];
+            CHECK(proj->code == first->code + 2 * SLOT && out->code == proj->code);
+            CHECK(address(proj->args, 24) == address(norm->args, 0));
+            CHECK(address(qk, 0) == address(proj->args, 0));
+            CHECK(address(qk, 8) == address(proj->args, 48));
+            CHECK(address(qk, 16) == address(proj->args, 80));
+            CHECK(address(index, 0) == address(proj->args, 112));
+            CHECK(address(index, 8) == address(proj->args, 144));
+            CHECK(address(a, 0) == address(out->args, 24));
+            CHECK(address(a, 8) == address(qk, 0));
+            CHECK(address(a, 16) == address(qk, 24) && address(a, 16) == layers[g][score][26]);
+            CHECK(address(a, 24) == address(qk, 32) && address(a, 24) == layers[g][score][27]);
+            CHECK(address(a, 64) == address(index, 0));
+            CHECK(address(a, 72) == address(index, 24));
+            CHECK(address(a, 72) == layers[g][score][38] && address(a, 72) != address(index, 8));
+            // All four packets share a. Each scratch region is distinct.
+            const unsigned buffers[] = {0, 8, 16, 24, 48, 56, 64, 72, 80, 88};
+            for (unsigned u = 0; u < sizeof buffers / sizeof *buffers; u++)
+                for (unsigned v = 0; v < u; v++)
+                    CHECK(address(a, buffers[u]) != address(a, buffers[v]));
+            CHECK(score == topk && p->block == 256 && p->lds == 32);
+            CHECK(p->grid == rows * 256 * (completed < 16 ? 1 : completed));
+            score++;
+            break;
+        case TOPK:
+            CHECK(score == topk + 1 && p->grid == rows * 256 && p->block == 256 && p->lds == 64);
+            topk++;
+            break;
+        case GQA:
+            CHECK(topk == gqa + 1 && p->grid == rows * 16 * 32 * splits && p->block == 32);
+            gqa++;
+            break;
+        case MERGE:
+            CHECK(p->grid == rows * 16 * 32 && p->block == 32);
+            attention = NULL;
+            break;
+        case QK:
+            if (rope % 2)
+                index = a;
+            else
+                qk = a;
+            CHECK(a[14] == position && a[17] == 1 && a[20] == 0x3f800000);
+            CHECK(a[15] == (rope % 2 ? 1u : 16u) && a[16] == 1);
+            CHECK(p->grid == rows * 32 * (rope % 2 ? 2u : 18u));
+            rope++;
+            break;
+        case GROUP: {
+            CHECK(MM_GROUPED_MOE && i && i + 4 < count);
+            CHECK(score == plans + 4 && p->header == 0x0b02);
+            CHECK(p->grid == 32 && p->block == 32 && p->lds == 0);
+            const Packet *router = &ctx->ring[(start + i - 1) % RING];
+            const Packet *gu = &ctx->ring[(start + i + 1) % RING];
+            const Packet *dn = &ctx->ring[(start + i + 2) % RING];
+            const Packet *fold = &ctx->ring[(start + i + 3) % RING];
+            const Packet *reduce = &ctx->ring[(start + i + 4) % RING];
+            CHECK(router->code == first->code + ROUTER * SLOT && router->header == 0x0802);
+            CHECK(address(router->args, 0) == address(a, 8) && address(router->args, 8) == address(a, 16));
+            CHECK(gu->code == first->code + GATE_UP * SLOT && dn->code == first->code + DOWN * SLOT);
+            CHECK(gu->header == 0x0b02 && dn->header == 0x0b02 && fold->header == 0x0b02);
+            CHECK(gu->grid == rows * 4 * 192 * 128 && gu->block == 128 && gu->lds == 4096);
+            CHECK(dn->grid == rows * 4 * 384 * 128 && dn->block == 128 && dn->lds == 2048);
+            CHECK(address(gu->args, 0) == address(dn->args, 40));
+            CHECK(address(gu->args, 48) == address(a, 0) && address(dn->args, 48) == address(a, 0));
+            for (unsigned w = 0; w < 6; w++)
+                CHECK(address(w < 4 ? gu->args : dn->args, 8 * (1 + w % 4)) == layers[g][score - 1][20 + w]);
+            CHECK(fold->code == first->code + FOLD * SLOT);
+            CHECK(fold->grid == rows * 6144 / 4 && fold->block == 128 && fold->lds == 0);
+            CHECK(address(fold->args, 8) == address(dn->args, 0));
+            CHECK(address(fold->args, 16) == address(a, 0) && address(fold->args, 24) == address(a, 16));
+            CHECK(reduce->code == first->code + REDUCE * SLOT);
+            CHECK(address(fold->args, 0) == address(reduce->args, 16));
+            uintptr_t buffers[] = {address(a, 0), address(a, 8), address(a, 16), address(gu->args, 0),
+                                   address(dn->args, 0), address(fold->args, 0), address(gu->args, 40)};
+            for (unsigned j = 0; j < 7; j++) {
+                CHECK(buffers[j]);
+                for (unsigned k = 0; k < j; k++)
+                    CHECK(buffers[j] != buffers[k]);
+            }
+            plans++;
+            break;
+        }
+        case REDUCE:
+            CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 1536);
+            CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * ROWS &&
+                  a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * ROWS);
+            ar++;
+            break;
+        }
+    }
+    CHECK(plans == (MM_GROUPED_MOE ? LAYERS - 3 : 0));
+    CHECK(score == LAYERS && topk == LAYERS && gqa == LAYERS && !attention);
+    CHECK(ar == 2 * LAYERS && rope == 2 * LAYERS);
+    ctx->queued = 0;
+    ctx->write++; // Reserve the system completion barrier slot.
+    return rows;
+}
+// Model progress at a kernel, the completion barrier, and an empty queue.
+// Start above 2^32 and cross the physical ring boundary on the first step.
+static void timeout_snapshot(unsigned g) {
+    Context *ctx = &g_gpus[g];
+    uint64_t first = ctx->write - ctx->queued;
+    uintptr_t base = ctx->ring[first % RING].code;
+    uint64_t score = first;
+    unsigned n = 0;
+    unsigned target = inject_timeout == 2 ? GROUP : SCORE;
+    unsigned occurrence = inject_timeout == 2 ? 2 : 4;
+    for (; score < ctx->write; score++) {
+        if (ctx->ring[score % RING].code == base + target * SLOT && ++n == occurrence)
+            break;
+    }
+    CHECK(score < ctx->write);
+    queues[g][0x38 / 8] = ctx->write + 1;
+    queues[g][0x80 / 8] = g < 2 ? score + g : ctx->write + g - 2;
+    signals[g][1] = g != 3;
+}
+
+int kfd_mgpu_sync_all(void) {
+#ifdef MM_CHECK_ATTENTION
+    {
+        // In the weight-free CPU test, inspect the four submitted packets.
+        static const unsigned ids[] = {SCORE, TOPK, GQA, MERGE};
+        extern uintptr_t g_kcode_va[RANKS];
+        for (unsigned g = 0; g < RANKS; g++) {
+            Context *ctx = &g_gpus[g];
+            CHECK(ctx->queued == 4);
+            for (unsigned i = 0; i < 4; i++) {
+                Packet *p = &ctx->ring[(ctx->write - 4 + i) % RING];
+                CHECK(p->header == 0x0b02);
+                extern unsigned char g_prefill;
+                unsigned rows = g_prefill ? ROWS : 1;
+                unsigned sparse = p->args[8] >= 2048;
+                unsigned groups = sparse ? p->args[8] / 128 : 1;
+                unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * 512, 512};
+                CHECK(p->code == g_kcode_va[g] + (g_prefill * KERNELS + ids[i]) * SLOT);
+                CHECK(p->grid == rows * grids[i]);
+            }
+            ctx->queued = 0;
+            ctx->write++;
+        }
+        return 0;
+    }
+#endif
+    if (inject_timeout) {
+        for (unsigned g = 0; g < RANKS; g++)
+            timeout_snapshot(g);
+        return -1;
+    }
+    unsigned rows = check_rank(0);
+    for (unsigned g = 1; g < RANKS; g++)
+        CHECK(check_rank(g) == rows);
+    position += rows;
+    steps++;
+    return 0;
+}
+int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
+    static unsigned prompt[1048576];
+    CHECK(port && max == 1048576 && vocab == 200064 && eos == 200020);
+    if (port == 18082 && MM_GROUPED_MOE) {
+        inject_timeout = 2;
+        g_n_prompt = 9;
+        forward_prompt(prompt, 0);
+        CHECK(0);
+    }
+    if (port == 18081) {
+        inject_timeout = 1;
+        forward_one_token(0, 2048);
+        CHECK(0);
+    }
+    const unsigned spans[][2] = {
+        {0, 27},      {0, 4096},    {2040, 2048},       {2048, 2049}, {2045, 2053}, {2053, 4096},
+        {2000, 2176}, {8179, 8193}, {1048444, 1048575}, {11, 22},     {4090, 4095}};
+    for (unsigned i = 0; i < sizeof(spans) / sizeof(*spans); i++) {
+        position = spans[i][0];
+        g_n_prompt = spans[i][1];
+        forward_prompt(prompt, position);
+        CHECK(position == g_n_prompt);
+        forward_one_token(0, position);
+        CHECK(position == g_n_prompt + 1);
+    }
+    // Exercise every unaligned eight-row window on either side of
+    // each transition with enough suffix to permit a full batch.
+    const unsigned boundaries[] = {32, 128, 2048, 2080, 2176, 4096, 1048544};
+    for (unsigned b = 0; b < sizeof(boundaries) / sizeof(*boundaries); b++) {
+        for (unsigned lead = 0; lead <= ROWS; lead++) {
+            position = boundaries[b] - lead;
+            g_n_prompt = position + ROWS + 1;
+            forward_prompt(prompt, position);
+            CHECK(position == g_n_prompt);
+        }
+    }
+    CHECK(steps > 800 && wraps > RANKS);
+    return 0;
+}

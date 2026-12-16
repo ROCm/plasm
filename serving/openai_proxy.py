@@ -272,12 +272,22 @@ class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, handler_cls, tok: BPETokenizer, model_name: str, backend_host: str, backend_port: int):
+    def __init__(
+        self,
+        addr,
+        handler_cls,
+        tok: BPETokenizer,
+        model_name: str,
+        backend_host: str,
+        backend_port: int,
+        backend_timeout: int = 1800,
+    ):
         super().__init__(addr, handler_cls)
         self.tok = tok
         self.model_name = model_name
         self.backend_host = backend_host
         self.backend_port = backend_port
+        self.backend_timeout = backend_timeout
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -392,7 +402,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
             }
         ).encode("utf-8")
 
-        conn = http.client.HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=1800)
+        conn = http.client.HTTPConnection(
+            self.server.backend_host, self.server.backend_port, timeout=self.server.backend_timeout
+        )
         try:
             conn.request("POST", "/v1/completions", body=be_body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
@@ -588,7 +600,10 @@ def main():
     ap.add_argument("--port", type=int, default=18081)
     ap.add_argument("--backend-host", default="127.0.0.1")
     ap.add_argument("--backend-port", type=int, default=18080)
+    ap.add_argument("--backend-timeout", type=int, default=1800, help="Generation socket timeout in seconds")
     args = ap.parse_args()
+    if args.backend_timeout <= 0:
+        ap.error("--backend-timeout must be positive")
 
     model_name = args.model_name or os.path.basename(os.path.normpath(args.model_dir))
     t0 = time.monotonic()
@@ -598,7 +613,15 @@ def main():
         f"(vocab={len(tok.vocab)}, special={len(tok.special_ids)}, bos={tok.bos_id}, eos={sorted(tok.eos_ids)})",
         flush=True,
     )
-    srv = ProxyServer((args.host, args.port), ProxyHandler, tok, model_name, args.backend_host, args.backend_port)
+    srv = ProxyServer(
+        (args.host, args.port),
+        ProxyHandler,
+        tok,
+        model_name,
+        args.backend_host,
+        args.backend_port,
+        args.backend_timeout,
+    )
     print(
         f"OpenAI proxy listening on http://{args.host}:{args.port} -> {args.backend_host}:{args.backend_port}",
         flush=True,

@@ -44,7 +44,11 @@
 
 %define MM_N_EXPERT_USED        4
 
-%define MM_MAX_SEQ              2048            ; <= sparse_topk_blocks(16) * block_size(128)
+%ifdef MM_SPX_TP4
+%define MM_MAX_SEQ              1048576
+%else
+%define MM_MAX_SEQ              2048
+%endif
 %define MM_N_SHARDS             48
 
 ; --- Special Token IDs (generation_config.json) ---
@@ -59,7 +63,7 @@
 %define MM_ROUTED_SCALE_F32     0x40000000      ; 2.0f
 %define MM_ROPE_NEG_STEP_F32    0xBF3A0729      ; -log2(10000000.0) / 32.0 = -0.72667397f
 
-; --- Per-layer weight record (256 bytes/layer, example shapes below for TP8/EP8) ---
+; --- Per-layer weight record (example shapes below for TP8/EP8) ---
 struc MiniMaxLayer
     ; Norms (replicated BF16, zero-centered GemmaRMSNorm)
     .input_layernorm:           resq 1          ; +0x00 BF16 [6144]
@@ -103,9 +107,19 @@ struc MiniMaxLayer
     .exp_w2_w:                  resq 1          ; +0xC0
     .exp_w2_s:                  resq 1          ; +0xC8
 
-    ; KV cache (F32 [MM_MAX_SEQ, 1, 128] per GPU) & layer metadata
+    ; KV cache (activation dtype [MM_MAX_SEQ, 1, 128] per GPU) & layer metadata
     .kv_cache_k:                resq 1          ; +0xD0
     .kv_cache_v:                resq 1          ; +0xD8
     .is_moe:                    resd 1          ; +0xE0 (0 = layers 0..2, 1 = layers 3..59)
-    ._pad:                      resd 7          ; +0xE4..+0xFF (256B aligned)
+    ._pad:                      resd 7          ; +0xE4..+0xFF
+%ifdef MM_SPX_TP4
+    ; One index query head per rank and one replicated key head.
+    .iq_w: resq 1
+    .iq_s: resq 1
+    .ik_w: resq 1
+    .ik_s: resq 1
+    .iq_norm: resq 1
+    .ik_norm: resq 1
+    .index_cache: resq 1
+%endif
 endstruc

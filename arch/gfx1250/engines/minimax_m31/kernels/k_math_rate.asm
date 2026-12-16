@@ -48,7 +48,13 @@ times (256-64) db 0
     R4_S_SUB_CO_U32 6, 6, R_IMM(1)
     R4_S_CMP_EQ_U32 6, R_IMM(0)
     R4_S_CBRANCH_SCC0 .loop
+%if WIDTH == 16
+    ; The last matrix result is consumed by the second add. Together
+    ; with the compare, move and first add, this gives four VALU slots.
+    dd 0x7e000000                     ; v_nop
+%else
     R4_S_NOP 7
+%endif
     R4_V_CMP_EQ_U32_E32 R_IMM(0), 0
     R4_S_AND_SAVEEXEC_B32 8, S_VCC_LO
     R4_S_LSHL_B32 2, 2, R_IMM(2)

@@ -1,4 +1,4 @@
-"""Independent unsharded CPU reference for the Plasm short-context FP32 path."""
+"""Independent unsharded CPU reference for the Plasm short-context path."""
 
 import argparse
 import ctypes as C
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
-gemv = C.CDLL(str(Path(__file__).resolve().parent / "build/reference.so")).gemv
-gemv.argtypes = [C.c_int] * 3 + [C.c_void_p] * 4
+gemv = C.CDLL(str(Path(__file__).resolve().parent / "build/reference.so")).gemv_parts
+gemv.argtypes = [C.c_int] * 4 + [C.c_void_p] * 4
 gemv.restype = None
 
 
@@ -33,6 +33,11 @@ def bf16(w):
     return (w.astype(np.uint32) << 16).view(np.float32)
 
 
+def round_bf16(x):
+    bits = x.view(np.uint32)
+    return bf16((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16)
+
+
 def norm(x, weight):
     return x * (1 + bf16(weight)) / np.sqrt(np.mean(x * x, axis=-1, keepdims=True) + 1e-6)
 
@@ -49,57 +54,79 @@ def activation(g, u):
     return g * np.exp(-np.logaddexp(0, -1.702 * g)) * (np.clip(u, -7, 7) + 1)
 
 
-def forward(weights, token, kv, pos, layers, routes=None):
-    def linear(name, x):
+# Each lane considers its four slots in order. The XOR shuffle masks
+# 16, 8, 4, 2, 1 visit lanes in bit-reversed order from lane zero.
+ROUTER_TIE_ORDER = np.array([int(f"{i:05b}"[::-1], 2) + 32 * slot for i in range(32) for slot in range(4)])
+
+
+def forward(weights, token, kv, pos, layers, routes=None, bf16_tp=0, incoming=None, grouped_moe=False):
+    store = round_bf16 if bf16_tp else lambda x: x
+    tp = bf16_tp or 1
+
+    def linear(name, x, parts=1):
         w = weights[name + ".weight"]
         scale = weights.get(name + ".weight_scale")
         x = np.ascontiguousarray(x, dtype=np.float32)
         bits = w.shape[1] * w.itemsize * 8 // x.size
         assert bits in (4, 8, 16) and w.nbytes * 8 == w.shape[0] * x.size * bits
         assert x.size % 32 == 0 and (bits == 16 or scale.shape == (w.shape[0], x.size // 32))
-        y = np.empty(w.shape[0], np.float32)
+        y = np.empty((parts, w.shape[0]), np.float32)
         gemv(
             bits,
-            y.size,
+            w.shape[0],
             x.size,
+            parts,
             w.ctypes.data,
             None if scale is None else scale.ctypes.data,
             x.ctypes.data,
             y.ctypes.data,
         )
-        return y
+        return y if parts > 1 else y[0]
 
     h = bf16(weights["model.embed_tokens.weight"][token])
     for i in range(layers):
         name = f"model.layers.{i}."
         attn = name + "self_attn."
-        x = norm(h, weights[name + "input_layernorm.weight"])
-        q, k, v = [linear(attn + j + "_proj", x).reshape(-1, 128) for j in "qkv"]
-        q = rotate(norm(q, weights[attn + "q_norm.weight"]), pos)
-        k = rotate(norm(k, weights[attn + "k_norm.weight"]), pos)
+        if incoming is not None and i:
+            h = incoming[i - 1]
+        x = store(norm(h, weights[name + "input_layernorm.weight"]))
+        q, k, v = [store(linear(attn + j + "_proj", x)).reshape(-1, 128) for j in "qkv"]
+        q = store(rotate(norm(q, weights[attn + "q_norm.weight"]), pos))
+        k = store(rotate(norm(k, weights[attn + "k_norm.weight"]), pos))
         kv[i].append((k, v))
         keys, values = map(np.stack, zip(*kv[i]))
         scores = np.einsum("hqd,thd->hqt", q.reshape(4, 16, 128), keys) * np.float32(128**-0.5)
         probs = np.exp(scores - scores.max(axis=-1, keepdims=True))
         probs /= probs.sum(axis=-1, keepdims=True)
         context = np.einsum("hqt,thd->hqd", probs, values)
-        h = h + linear(attn + "o_proj", context.ravel())
-        x = norm(h, weights[name + "post_attention_layernorm.weight"])
+        for part in store(linear(attn + "o_proj", store(context.ravel()), tp)).reshape(tp, -1):
+            h = h + part
+        x = store(norm(h, weights[name + "post_attention_layernorm.weight"]))
         moe = name + "block_sparse_moe."
         mlp = name + "mlp." if i < 3 else moe + "shared_experts."
-        out = linear(mlp + "down_proj", activation(linear(mlp + "gate_proj", x), linear(mlp + "up_proj", x)))
+        act = store(activation(linear(mlp + "gate_proj", x), linear(mlp + "up_proj", x)))
+        out = store(linear(mlp + "down_proj", act, tp)).reshape(tp, -1)
+        routed = np.zeros_like(out)
         if i >= 3:
             score = 1 / (1 + np.exp(-(weights[moe + "gate.weight"] @ x)))
-            ids = np.argsort(-(score + weights[moe + "e_score_correction_bias"]))[:4]
+            selection = score + weights[moe + "e_score_correction_bias"]
+            if bf16_tp == 4:
+                order = np.argsort(-selection[ROUTER_TIE_ORDER], kind="stable")
+                ids = ROUTER_TIE_ORDER[order[:4]]
+            else:
+                ids = np.argsort(-selection)[:4]
             if routes is not None:
                 routes.append(ids)
             for e, prob in zip(ids, score[ids] * 2 / score[ids].sum()):
                 expert = moe + f"experts.{e}."
-                out += prob * linear(expert + "w2", activation(linear(expert + "w1", x), linear(expert + "w3", x)))
-        h = h + out
+                act = store(activation(linear(expert + "w1", x), linear(expert + "w3", x)))
+                down = linear(expert + "w2", act)
+                routed[e // (128 // tp)] += prob * (store(down) if grouped_moe else down)
+        for part in store(out + routed):
+            h = h + part
         yield h
     if layers == 60:
-        yield linear("lm_head", norm(h, weights["model.norm.weight"]))
+        yield linear("lm_head", store(norm(h if incoming is None else incoming[-1], weights["model.norm.weight"])))
 
 
 if __name__ == "__main__":
@@ -108,10 +135,21 @@ if __name__ == "__main__":
     p.add_argument("tokens", type=lambda x: list(map(int, x.split(","))))
     p.add_argument("--layers", type=int, default=60, choices=range(1, 61))
     p.add_argument("--compare", type=Path)
+    p.add_argument(
+        "--bf16-tp", type=int, choices=[4, 8], default=0, help="Round stored activations including TP partials"
+    )
+    p.add_argument(
+        "--isolate-layers", action="store_true", help="Use trace input for each layer to isolate rounding drift"
+    )
+    p.add_argument("--grouped-moe", action="store_true", help="Round expert down projections before folding")
     p.add_argument("--routes", type=Path, help="Save top-4 expert IDs by token and MoE layer")
     p.add_argument("--save", type=Path)
     p.add_argument("--log", type=Path, help="Check every generated ID from a Plasm run")
     args = p.parse_args()
+    if args.grouped_moe and args.bf16_tp != 4:
+        p.error("--grouped-moe requires --bf16-tp 4")
+    if args.isolate_layers and not args.compare:
+        p.error("--isolate-layers requires --compare")
     prompt_length = len(args.tokens)
     if args.log:
         runs = [
@@ -134,7 +172,19 @@ if __name__ == "__main__":
     routes = [] if args.routes else None
     for t, token in enumerate(args.tokens):
         residuals = []
-        for layer, y in enumerate(forward(w, token, cache, t, args.layers, routes)):
+        for layer, y in enumerate(
+            forward(
+                w,
+                token,
+                cache,
+                t,
+                args.layers,
+                routes,
+                args.bf16_tp,
+                actual[t] if args.isolate_layers else None,
+                args.grouped_moe,
+            )
+        ):
             if layer == 60:
                 if args.log and t >= prompt_length - 1 and y.argmax() != runs[0][t - prompt_length + 1]:
                     raise ValueError(f"CPU greedy token mismatch at position {t}")

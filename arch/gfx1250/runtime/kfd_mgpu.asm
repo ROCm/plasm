@@ -1546,6 +1546,24 @@ kfd_mgpu_kick_all:
     ret
 
 ; ----------------------------------------------------------------------------
+; kfd_mgpu_queue_snapshot(edi = initialized rank, rsi = three u64s)
+; Read only the host-mapped queue and signal. No doorbell or driver call.
+global kfd_mgpu_queue_snapshot
+kfd_mgpu_queue_snapshot:
+    imul eax,edi,GpuCtx_size
+    lea rcx,[g_gpus]
+    add rcx,rax
+    mov rdx,[rcx + GpuCtx.va_ptrs]
+    mov rcx,[rcx + GpuCtx.va_sig]
+    mov rax,[rdx + AMD_Q_READ_DISP_ID]
+    mov [rsi],rax
+    mov rax,[rdx + AMD_Q_WRITE_DISP_ID]
+    mov [rsi + 8],rax
+    mov rax,[rcx + AMD_SIG_VALUE]
+    mov [rsi + 16],rax
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_sync_all -> appends AQL BARRIER_AND(SYSTEM) with completion_signal
 ; on all GPUs, kicks doorbells, polls sig->value == 0
 ; ----------------------------------------------------------------------------

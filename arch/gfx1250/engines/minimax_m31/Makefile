@@ -1,10 +1,26 @@
+.DEFAULT_GOAL := all
 ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 NASM_INC += -I$(BUILD)/
 # Same build switch and executable path in both modes, as in muse_spark.
 SPX_TP4 ?= 0
+BF16_ACT ?= $(SPX_TP4)
+GROUPED_MOE ?= 0
 EXTRA_NASM_FLAGS :=
+ifeq ($(GROUPED_MOE),1)
+ifneq ($(SPX_TP4)$(BF16_ACT),11)
+$(error GROUPED_MOE=1 requires SPX_TP4=1 and BF16_ACT=1)
+endif
+EXTRA_NASM_FLAGS += -DMM_GROUPED_MOE
+else ifneq ($(GROUPED_MOE),0)
+$(error GROUPED_MOE must be 0 or 1)
+endif
+ifeq ($(BF16_ACT),1)
+EXTRA_NASM_FLAGS += -DMM_BF16_ACT
+else ifneq ($(BF16_ACT),0)
+$(error BF16_ACT must be 0 or 1)
+endif
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM_FLAGS += -DMM_SPX_TP4
 else ifneq ($(SPX_TP4),0)
@@ -40,7 +56,24 @@ KERNELS := \
 	k_moe_dn_accum_mxfp4 \
 	k_lamport_ar_8gpu_res
 
+ifeq ($(SPX_TP4),1)
+KERNELS += k_index_score k_index_topk
+endif
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
+PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce_8gpu_res k_argmax_f32,$(KERNELS))
+PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
+ifeq ($(SPX_TP4),1)
+KERNEL_BINS += $(PREFILL_BINS)
+ifeq ($(GROUPED_MOE),1)
+$(BUILD)/check_moe_basis: check_moe_basis.c $(BUILD)/kfd_mgpu.o $(BUILD)/k_moe_w4a16_dn.bin
+	$(CC) -O2 -Wall -Wextra -Werror -DDOWN_BINARY='"$(BUILD)/k_moe_w4a16_dn.bin"' -no-pie -Wl,-z,noexecstack -o $@ $< $(BUILD)/kfd_mgpu.o
+KERNEL_BINS += $(addprefix $(BUILD)/,k_moe_group8.bin k_moe_group1.bin k_moe_fold.bin k_moe_w4a16.bin k_moe_w4a16_dn.bin)
+$(BUILD)/k_moe_group1.bin: kernels/k_moe_group8.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DSINGLE_ROW -Wall -Werror -f bin $< -o $@
+$(BUILD)/k_moe_w4a16_dn.bin: kernels/k_moe_w4a16.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DDOWN -Wall -Werror -f bin $< -o $@
+endif
+endif
 CHECK_BINS := $(addprefix $(BUILD)/k_math_rate_,4.bin 8.bin 16.bin 32.bin) \
 	$(BUILD)/k_read_bw.bin $(addprefix $(BUILD)/k_verify_,6144x6144.bin 6144x3072.bin 1536x6144.bin 6144x768.bin)
 
@@ -53,18 +86,32 @@ $(BUILD):
 
 # Make does not track changes in NASM flags. Keep the sharding, launch ABI
 # and embedded reduction kernel in sync when switching modes without clean.
-MODE_DEPS := $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/k_allreduce_8gpu_res.bin
-MODE_DEPS += $(BUILD)/k_lamport_ar_8gpu_res.bin $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin \
-             $(BUILD)/k_moe_dn_accum_mxfp4.bin
-$(MODE_DEPS): $(BUILD)/.spx_tp4 minimax_parallel.inc
+MODE_DEPS := $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(KERNEL_BINS)
+$(KERNEL_BINS) $(CHECK_BINS): $(BUILD)/.strict_isa
+$(BUILD)/.strict_isa: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(ARCH)" ]; then echo "$(ARCH)" > $@; fi
+
+$(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
 
+$(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/attention_transport.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: $(BUILD)/.grouped_moe
+$(BUILD)/.grouped_moe: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(GROUPED_MOE)" ]; then echo "$(GROUPED_MOE)" > $@; fi
+
+$(BUILD)/.bf16_act: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(BF16_ACT)" ]; then echo "$(BF16_ACT)" > $@; fi
+
 $(BUILD)/k_gemv_mxfp4.bin $(BUILD)/k_gemv_mxfp8.bin \
 $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin $(BUILD)/k_moe_dn_accum_mxfp4.bin: kernels/mx_dot.inc
+
+$(BUILD)/minimax_main.o $(KERNEL_BINS): prefill_layout.inc
+$(KERNEL_BINS): kernels/prefill.inc kernels/activation.inc
+$(PREFILL_BINS): $(BUILD)/%_prefill.bin: kernels/%.asm minimax_parallel.inc kernels/mx_dot.inc kernels/prefill.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -Wall -Werror -f bin $< -o $@
 
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
@@ -76,15 +123,25 @@ $(BUILD)/safetensors_minimax.o: safetensors_minimax.asm minimax_consts.inc $(ROO
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -I. -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
 
 $(BUILD)/minimax_main.o: minimax_main.asm minimax_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
+	@set -e; for image in $(KERNEL_BINS); do \
+	    bytes=$$(wc -c < "$$image"); \
+	    if [ "$$bytes" -gt 4096 ]; then \
+	        echo "$$image ($$bytes bytes) exceeds KSLOT_SIZE (4096 bytes)" >&2; exit 1; \
+	    fi; \
+	done
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -I. -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
 
 $(BUILD)/http_epoll.o: $(ROOT)/serving/http_epoll.asm | $(BUILD)
 	nasm -Wall -Werror -f elf64 $< -o $@
 
-$(BUILD)/serve_c1.o: serve_c1.c $(ROOT)/serving/plasm_serve.h | $(BUILD)
-	$(CC) -I$(ROOT)/serving -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+$(BUILD)/serve_c1.o: serve_c1.c $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) -I$(ROOT)/serving -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 
-$(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
+REPLAY_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -mstackrealign
+$(BUILD)/replay_timeout.o: replay_timeout.c | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
+
+$(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(CHECK_BINS) $(BUILD)/minimax_m31_kfd
@@ -113,8 +170,66 @@ $(BUILD)/k_verify_%.bin: kernels/k_verify_mxfp4.asm $(ROOT)/toolchain/isa/gfx125
 $(BUILD)/bench_verify: bench_verify.c $(BUILD)/kfd_mgpu.o | $(BUILD)
 	$(CC) -O3 -Wall -Wextra -no-pie $^ -lm -o $@
 
-$(BUILD)/check_gqa: check_gqa.c $(BUILD)/kfd_mgpu.o | $(BUILD)
-	$(CC) -O3 -Wall -Wextra -no-pie $^ -lm -o $@
+$(BUILD)/check_gqa: check_gqa.c $(BUILD)/kfd_mgpu.o $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) -O3 -Wall -Wextra -no-pie $(filter %.c %.o,$^) -lm -o $@
 
 $(BUILD)/k_math_rate_%.bin: kernels/k_math_rate.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -DWIDTH=$* -f bin $< -o $@
+
+# Only the runtime packet writers are exported to the CPU replay test.
+# Device setup, allocations, synchronization and serving come from check_replay.c.
+.PHONY: check-replay
+ifeq ($(SPX_TP4),1)
+$(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
+	objcopy --globalize-symbol=g_gpus --globalize-symbol=g_n_gpus \
+	    --localize-symbol=kfd_mgpu_init --localize-symbol=kfd_mgpu_fini \
+	    --localize-symbol=kfd_mgpu_alloc_vram --localize-symbol=kfd_mgpu_alloc_vram_p2p \
+	    --localize-symbol=kfd_mgpu_alloc_shared --localize-symbol=kfd_mgpu_ib_alloc \
+	    --localize-symbol=kfd_mgpu_sync_all $< $@
+
+$(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
+
+$(BUILD)/check_replay.o: check_replay.c replay_fixture.h | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -c $< -o $@
+
+$(BUILD)/check_replay: $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# Build the hardware test explicitly. Only the CPU transport runs in check-replay.
+ATTENTION_DEPS := $(BUILD)/attention_main.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o
+$(BUILD)/attention_main.o: minimax_main.asm $(BUILD)/minimax_main.o
+	nasm $(NASM_INC) $(EXTRA_NASM_FLAGS) -DMM_CHECK_ATTENTION -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -f elf64 $< -o $@
+
+$(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: check_attention.c replay_fixture.h $(BUILD)/.bf16_act
+	$(CC) $(REPLAY_CFLAGS) $(EXTRA_NASM_FLAGS) $(if $(findstring _cpu,$@),-DMM_CPU_ONLY) -c $< -o $@
+
+$(BUILD)/attention_transport.o: check_replay.c replay_fixture.h | $(BUILD)
+	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHECK_ATTENTION -c $< -o $@
+
+$(BUILD)/check_attention: $(ATTENTION_DEPS) $(BUILD)/check_attention.o $(BUILD)/kfd_mgpu.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+$(BUILD)/check_attention_cpu: $(ATTENTION_DEPS) $(BUILD)/check_attention_cpu.o $(BUILD)/attention_transport.o $(BUILD)/packet_writer.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+check-replay: $(BUILD)/check_replay $(BUILD)/check_attention_cpu
+	$(BUILD)/check_attention_cpu
+	$< --serve 18080
+ifeq ($(GROUPED_MOE),1)
+	@$< --serve 18082 > $(BUILD)/prefill_timeout.log; test $$? = 2
+	@grep -Eq 'rank=0 .*read=k_moe_group8 packet=[0-9]+ layer=4 ' $(BUILD)/prefill_timeout.log
+	@grep -Eq 'rank=1 .*read=k_moe_gu_swigluoai_mxfp4 packet=[0-9]+ layer=4 previous=k_moe_group8' $(BUILD)/prefill_timeout.log
+	@grep -q 'rank=2 .*read=completion-barrier previous=k_lamport' $(BUILD)/prefill_timeout.log
+endif
+	@$< --serve 18081 > $(BUILD)/replay_timeout.log; test $$? = 2
+	@grep -Eq 'rank=0 read_dispatch_id=8[0-9]{9} .*read=k_index_score packet=[0-9]+ layer=3 ' $(BUILD)/replay_timeout.log
+	@grep -Eq 'rank=1 .*read=k_index_topk packet=[0-9]+ layer=3 previous=k_index_score' $(BUILD)/replay_timeout.log
+	@grep -q 'rank=2 .*read=completion-barrier previous=k_argmax_f32' $(BUILD)/replay_timeout.log
+	@grep -q 'rank=3 .*signal=0 read=past-end previous=completion-barrier' $(BUILD)/replay_timeout.log
+	@grep -q 'GPU sync timeout at position 2048' $(BUILD)/replay_timeout.log
+	@echo "SPX CPU replay checks passed"
+else
+check-replay:
+	@echo "check-replay requires SPX_TP4=1"; exit 1
+endif

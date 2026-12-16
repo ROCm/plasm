@@ -27,13 +27,17 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
 GFX1250_KERNEL_DESC 256, 48, 0, 28, 0, 0x80
 times (256 - 64) db 0
 
+    MM_ROW
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=ids, s[6:7]=w, s[8:9]=logits, s[10:11]=bias
     R4_S_LOAD_B96        12, 0, 32                  ; s12=ep_rank, s13=epg, s14=routed_scale
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROUTE_BYTES, 4, 6
+    MM_ADVANCE MM_LOGIT_BYTES, 8
 
     R4_S_MUL_I32         15, 12, 13                 ; s15 = lo = ep_rank * epg
     R4_S_ADD_CO_U32      16, 15, 13                 ; s16 = hi = lo + epg
@@ -103,6 +107,12 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
+    ; Broadcast lane 0's winning ID and unbiased score to all lanes so tied
+    ; selection scores mask only the single chosen expert and share one sum4.
+    R4_V_READFIRSTLANE_B32 20, 5                    ; s20 = win_id
+    R4_V_READFIRSTLANE_B32 21, 6                    ; s21 = win_score
+    R4_V_MOV_B32_E32     6, 21                      ; v6 = win_score (uniform)
+
     ; Accumulate global sum4 += best_score
     R4_V_ADD_F32_E32     22, R_VSRC(22), 6
 
@@ -113,13 +123,12 @@ times (256 - 64) db 0
     %if _j > 0
     R4_V_ADD_NC_U32_E32  16, R_IMM(32), 16
     %endif
-    R4_V_CMP_EQ_U32_E32  R_VSRC(5), 16
+    R4_V_CMP_EQ_U32_E32  20, 16
     R4_V_CNDMASK_B32_E32 (12 + _j), R_VSRC(12 + _j), 19
     %assign _j _j + 1
     %endrep
 
     ; Record winner in lane k (if local to this EP rank)
-    R4_V_READFIRSTLANE_B32 20, 5                    ; s20 = win_id
     R4_S_CMP_GE_U32      20, 15
     R4_S_CBRANCH_SCC0    .not_local
     R4_S_CMP_LT_U32      20, 16

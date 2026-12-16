@@ -35,7 +35,7 @@ def profile(directory):
             raise ValueError(f"Unmatched request {key}")
         e = engine.pop(i)
         steps = e["decode_steps"]
-        if steps <= 0 or steps + 1 != e["sent"]:
+        if steps < 0 or steps + 1 != e["sent"]:
             raise ValueError("Invalid number of timed decode steps")
         row = {
             "trace": meta["source_trace_id"],
@@ -44,12 +44,12 @@ def profile(directory):
             "reused": e["cached"],
             "output": e["sent"],
             "prefill_ms": e["prefill_ns"] / 1e6,
-            "step_ms": e["decode_ns"] / 1e6 / steps,
+            "step_ms": e["decode_ns"] / 1e6 / steps if steps else None,
             "client_ttft_ms": metrics["time_to_first_token"],
-            "client_itl_ms": metrics["inter_token_latency"],
+            "client_itl_ms": metrics["inter_token_latency"] if steps else None,
             "client_e2e_ms": metrics["request_latency"],
         }
-        if not any(e["phase_ns"]):
+        if not steps or not any(e["phase_ns"]):
             yield row
             continue
         for phase, ns in zip(("attention", "shared_router", "routed", "debug", "head"), e["phase_ns"], strict=True):
@@ -65,14 +65,25 @@ def main():
     if not rows:
         p.error("No profile records")
     with (directory / "timings.csv").open("w", newline="") as out:
-        writer = csv.DictWriter(out, fieldnames=list(rows[0]))
+        fields = list(dict.fromkeys(key for row in rows for key in row))
+        writer = csv.DictWriter(out, fieldnames=fields)
         writer.writeheader()
         writer.writerows(rows)
-    for turn in [None, *sorted({r["turn"] for r in rows})]:
+    summary = json.loads((directory / "profile/profile_export_aiperf.json").read_text())
+    if summary["request_count"]["avg"] != len(rows):
+        p.error("Profile count differs from the number of matched requests")
+    print("submission_valid", summary.get("metadata", {}).get("submission_valid"))
+    print("cache_hit_pct", round(100 * sum(r["reused"] for r in rows) / sum(r["prompt"] for r in rows), 3))
+    print("output_tokens_per_sec_per_gpu", round(summary["output_token_throughput"]["avg"] / 4, 3))
+    for turn in [None, *sorted({r["turn"] for r in rows if r["turn"] is not None})]:
         selected = [r for r in rows if turn is None or r["turn"] == turn]
         print(
             f"turn={turn} count={len(selected)}",
-            {k: round(median(r[k] for r in selected), 3) for k in list(rows[0])[2:]},
+            {
+                k: round(median(values), 3)
+                for k in fields[2:]
+                if (values := [r[k] for r in selected if r.get(k) is not None])
+            },
         )
 
 

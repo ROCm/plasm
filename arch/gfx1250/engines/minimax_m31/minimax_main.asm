@@ -14,11 +14,14 @@ default rel
 
 %include "kfd_consts.inc"
 %include "minimax_consts.inc"
+%include "prefill_layout.inc"
 
 extern kfd_mgpu_init
 extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
+extern kfd_mgpu_enqueue
+extern kfd_mgpu_enqueue_nobar
 extern kfd_mgpu_enqueue_sys
 extern kfd_mgpu_enqueue_norel
 extern kfd_mgpu_enqueue_nobar_norel
@@ -27,10 +30,12 @@ extern kfd_mgpu_ib_begin
 extern kfd_mgpu_ib_end
 extern kfd_mgpu_enqueue_ib
 extern kfd_mgpu_sync_all
+extern report_replay_timeout
+global write_cstr, write_u64
 extern kfd_mgpu_fini
 
 extern serve_c1
-global forward_one_token, g_n_prompt, g_decode_steps, g_durations
+global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
 extern st_load_model_dir
 extern st_get_layer
 extern st_print_stats
@@ -43,11 +48,37 @@ extern g_st_dry_run
 %define CLOCK_MONOTONIC         1
 %define SYS_exit_group          231
 
+%ifdef MM_CHECK_ATTENTION
+; Standalone test executable only. No weights, collectives or logits.
+%define MM_N_LAYER 1
+%define MM_MAX_SEQ 4224
+global g_prefill, g_patch_score, g_kcode_va, g_ib_va, g_ib_dw
+extern check_attention
+%endif
 %define N_GPUS                  MM_TP_SIZE
 %define KSLOT_SIZE              0x1000          ; 4096 B per kernel slot
+%ifdef MM_SPX_TP4
+%define KID_INDEX_SCORE         17
+%define KID_INDEX_TOPK          18
+%ifdef MM_GROUPED_MOE
+%define KID_GROUP               19
+%define KID_FOLD                20
+%define N_KERNELS               21
+%else
+%define N_KERNELS               19
+%endif
+%else
 %define N_KERNELS               17
+%endif
 %define KCODE_TOTAL             (N_KERNELS * KSLOT_SIZE)
-%define KCODE_ALLOC             (KCODE_TOTAL + 4096) ; +4096 B executable guard pad!
+%ifdef MM_SPX_TP4
+%define MM_STREAMS              2
+%define MM_SCRATCH_ROWS         MM_ROWS
+%else
+%define MM_STREAMS              1
+%define MM_SCRATCH_ROWS         1
+%endif
+%define KCODE_ALLOC             (MM_STREAMS * KCODE_TOTAL + 4096)
 
 ; Kernel slot IDs
 %define KID_EMBED               0
@@ -68,30 +99,77 @@ extern g_st_dry_run
 %define KID_LAMPORT_AR_RES      15
 %define KID_GQA_MERGE           16
 
-; Per-GPU activation scratch sizes (F32)
+; FP32 residual, score and reduction buffers. Other activations use ACT_BYTES.
 %define SZ_HIDDEN               (MM_HIDDEN * 4)             ; 24576 B
-%define SZ_Q                    (MM_Q_DIM_PER_GPU * 4)
-%define SZ_KV                   (MM_KV_DIM_PER_GPU * 4)     ; 512 B
-%define SZ_INTER                (MM_MOE_INTER * 4)          ; 12288 B (covers 1536, 384, 3072)
+%define SZ_Q                    (MM_Q_DIM_PER_GPU * ACT_BYTES)
+%define SZ_KV                   (MM_KV_DIM_PER_GPU * ACT_BYTES)
+%define SZ_INTER                (MM_MOE_INTER * ACT_BYTES)
 %define SZ_ROUTER_LOGITS        (MM_N_EXPERT * 4)           ; 512 B
 %define SZ_LM_LOGITS            (MM_VOCAB_PER_GPU * 4)
-%define SZ_KV_CACHE_LAYER       (MM_MAX_SEQ * MM_KV_PER_GPU * MM_HEAD_DIM * 4) ; 1 MiB
-%define SZ_MOE_ACT              (MM_N_EXPERT_USED * MM_MOE_INTER * 4) ; 49152 B
-%define SZ_LAMPORT_SLOT         (N_GPUS * SZ_HIDDEN)
+%define SZ_KV_CACHE_LAYER       (MM_MAX_SEQ * MM_KV_PER_GPU * MM_HEAD_DIM * ACT_BYTES)
+%define SZ_MOE_ACT              (MM_N_EXPERT_USED * MM_MOE_INTER * ACT_BYTES)
+; The slot stride must stay fixed across scalar and batched steps. Both
+; streams finish with slot 2 populated and clear it on the next call.
+%define SZ_LAMPORT_SLOT         (N_GPUS * SZ_HIDDEN * MM_SCRATCH_ROWS)
 %define SZ_LAMPORT_INBOX        (3 * SZ_LAMPORT_SLOT)
 %define SZ_KARG_RING            (512 * 1024)                ; 512 KiB per GPU
 %define SZ_IB_BUF               (128 * 1024)                ; 128 KiB per GPU (2048 pkts)
 %define N_POS_PATCHES           (N_GPUS * MM_N_LAYER)
 %define AQL_DWORDS              16
 %define HEAD_DWORDS             (3 * AQL_DWORDS) ; final norm, LM head, argmax
-%if (MM_N_LAYER * 2) % 3 != 0
+%if MM_N_LAYER > 1 && (MM_N_LAYER * 2) % 3 != 0
     %error "Lamport slot rotation must wrap between tokens"
 %endif
 
-%define MAX_PROMPT              512
+%define MAX_PROMPT              (MM_MAX_SEQ - MAX_GEN)
 %define MAX_GEN                 256
 
 section .rodata
+%ifdef MM_SPX_TP4
+; The prefill descriptors have the same slot IDs as the decode kernels.
+; Their packets share decode kernargs and omit the three head dispatches.
+align 64
+; FP32 inverse frequencies for theta=1e7, rotary dimension 64.
+rope_freq:
+    dd 0x3f800000, 0x3f1ab32b, 0x3ebaf81a, 0x3e61f836
+    dd 0x3e088d77, 0x3da50957, 0x3d47763f, 0x3cf11176
+    dd 0x3c91ad39, 0x3c301052, 0x3bd4ca14, 0x3b80967d
+    dd 0x3b1b690d, 0x3abbd3ec, 0x3a6301e2, 0x3a092e02
+    dd 0x39a5cb5f, 0x394860c1, 0x38f22ce3, 0x3892587f
+    dd 0x3830df51, 0x37d5c442, 0x37812dac, 0x371c1fc4
+    dd 0x36bcb0c1, 0x36640cc6, 0x3609cf4b, 0x35a68e4c
+    dd 0x35494c56, 0x34f3499c, 0x3493048e, 0x3431af44
+align 64
+prefill_code:
+%macro PREFILL_BIN 2
+    times ((%1)*KSLOT_SIZE - ($-prefill_code)) db 0
+    incbin %2
+%endmacro
+    PREFILL_BIN KID_EMBED,           "k_embed_bf16_prefill.bin"
+    PREFILL_BIN KID_RMSNORM,         "k_rmsnorm_gemma_prefill.bin"
+    PREFILL_BIN KID_GEMV_MXFP8,      "k_gemv_mxfp8_prefill.bin"
+    PREFILL_BIN KID_GEMV_F32,        "k_gemv_f32_prefill.bin"
+    PREFILL_BIN KID_QK_ROPE_KV,      "k_qk_norm_rope_kv_prefill.bin"
+    PREFILL_BIN KID_GQA_DECODE,      "k_gqa_decode_prefill.bin"
+    PREFILL_BIN KID_ROUTER_TOPK4,    "k_router_topk4_prefill.bin"
+    PREFILL_BIN KID_MLP_GU_MXFP8,    "k_mlp_gu_swigluoai_mxfp8_prefill.bin"
+%ifdef MM_GROUPED_MOE
+    PREFILL_BIN KID_MOE_GU_MXFP4,    "k_moe_w4a16.bin"
+    PREFILL_BIN KID_MOE_DN_MXFP4,    "k_moe_w4a16_dn.bin"
+%else
+    PREFILL_BIN KID_MOE_GU_MXFP4,    "k_moe_gu_swigluoai_mxfp4_prefill.bin"
+    PREFILL_BIN KID_MOE_DN_MXFP4,    "k_moe_dn_accum_mxfp4_prefill.bin"
+%endif
+    PREFILL_BIN KID_LAMPORT_AR_RES,  "k_lamport_ar_8gpu_res_prefill.bin"
+    PREFILL_BIN KID_GQA_MERGE,       "k_gqa_merge_prefill.bin"
+    PREFILL_BIN KID_INDEX_SCORE,     "k_index_score_prefill.bin"
+    PREFILL_BIN KID_INDEX_TOPK,      "k_index_topk_prefill.bin"
+%ifdef MM_GROUPED_MOE
+    PREFILL_BIN KID_GROUP,           "k_moe_group8.bin"
+    PREFILL_BIN KID_FOLD,            "k_moe_fold.bin"
+%endif
+    times (KCODE_TOTAL - ($-prefill_code)) db 0
+%endif
 align 64
 kbin_embed:         incbin "k_embed_bf16.bin"
 kbin_embed_end:
@@ -132,15 +210,38 @@ align 64
 kbin_mlp_gu:        incbin "k_mlp_gu_swigluoai_mxfp8.bin"
 kbin_mlp_gu_end:
 align 64
+%ifdef MM_GROUPED_MOE
+kbin_group:         incbin "k_moe_group1.bin"
+kbin_group_end:
+align 64
+kbin_fold:          incbin "k_moe_fold.bin"
+kbin_fold_end:
+align 64
+kbin_moe_gu:        incbin "k_moe_w4a16.bin"
+kbin_moe_gu_end:
+align 64
+kbin_moe_dn:        incbin "k_moe_w4a16_dn.bin"
+kbin_moe_dn_end:
+align 64
+%else
 kbin_moe_gu:        incbin "k_moe_gu_swigluoai_mxfp4.bin"
 kbin_moe_gu_end:
 align 64
 kbin_moe_dn:        incbin "k_moe_dn_accum_mxfp4.bin"
 kbin_moe_dn_end:
 align 64
+%endif
 kbin_lamport_ar:    incbin "k_lamport_ar_8gpu_res.bin"
 kbin_lamport_ar_end:
 align 64
+%ifdef MM_SPX_TP4
+kbin_score: incbin "k_index_score.bin"
+kbin_score_end:
+align 64
+kbin_topk: incbin "k_index_topk.bin"
+kbin_topk_end:
+align 64
+%endif
 kbin_merge:         incbin "k_gqa_merge.bin"
 kbin_merge_end:
 
@@ -151,6 +252,12 @@ kbin_ptrs:
     dq kbin_swiglu, kbin_router, kbin_ar, kbin_argmax
     dq kbin_mlp_gu, kbin_moe_gu, kbin_moe_dn, kbin_lamport_ar
     dq kbin_merge
+%ifdef MM_SPX_TP4
+    dq kbin_score, kbin_topk
+%ifdef MM_GROUPED_MOE
+    dq kbin_group, kbin_fold
+%endif
+%endif
 kbin_lens:
     dq kbin_embed_end - kbin_embed
     dq kbin_rmsnorm_end - kbin_rmsnorm
@@ -169,6 +276,12 @@ kbin_lens:
     dq kbin_moe_dn_end - kbin_moe_dn
     dq kbin_lamport_ar_end - kbin_lamport_ar
     dq kbin_merge_end - kbin_merge
+%ifdef MM_SPX_TP4
+    dq kbin_score_end - kbin_score, kbin_topk_end - kbin_topk
+%ifdef MM_GROUPED_MOE
+    dq kbin_group_end - kbin_group, kbin_fold_end - kbin_fold
+%endif
+%endif
 
 s_arg_model:        db '--model-dir',0
 s_arg_prompt:       db '--prompt-ids',0
@@ -188,9 +301,15 @@ s_banner:           db '[minimax-m31] gfx1250 DPX TP8/EP8',10,0
 %endif
 s_err_kfd:          db '[minimax-m31] FATAL: kfd_mgpu_init failed',10,0
 s_err_st:           db '[minimax-m31] FATAL: safetensors load failed',10,0
+s_err_code:         db '[minimax-m31] FATAL: kernel image readback mismatch',10,0
 s_err_alloc:        db '[minimax-m31] FATAL: VRAM/GTT alloc failed',10,0
 s_err_replay:       db '[minimax-m31] FATAL: invalid replay stream or residual dump failed',10,0
-s_err_sync:         db '[minimax-m31] FATAL: GPU sync timeout',10,0
+s_err_sync:         db '[minimax-m31] FATAL: GPU sync timeout at position ',0
+s_err_index:        db '[minimax-m31] FATAL: invalid sparse block, rank=',0
+s_layer:            db ' layer=',0
+s_err_peer:         db '[minimax-m31] FATAL: peer timeout, rank=',0
+s_call:             db ' reduction=',0
+s_position:         db ' position=',0
 s_tok_pre:          db '[minimax-m31] generated_ids:',0
 s_sp:               db ' ',0
 s_nl:               db 10,0
@@ -215,7 +334,21 @@ g_n_prompt:         resd 1
 g_prompt_ids:       resd MAX_PROMPT
 g_gen_ids:          resd MAX_GEN
 
-g_kcode_va:         resq 1
+g_kcode_va:         resq N_GPUS
+%ifdef MM_SPX_TP4
+alignb 64
+g_code_image:       resb KCODE_ALLOC
+%endif
+g_position:         resq 1
+%ifdef MM_SPX_TP4
+%define N_REDUCTIONS (2*MM_N_LAYER)
+%define N_PEER_FLAGS (N_GPUS*N_REDUCTIONS)
+%define N_FLAGS (N_PEER_FLAGS+N_POS_PATCHES)
+%if N_FLAGS*4 > 4096
+    %error "replay status exceeds allocation"
+%endif
+g_replay_errors:      resq 1
+%endif
 g_karg_base:        resq N_GPUS
 g_karg_cur:         resq N_GPUS
 
@@ -227,8 +360,18 @@ g_k_buf:            resq N_GPUS
 g_v_buf:            resq N_GPUS
 g_attn_out:         resq N_GPUS
 %ifdef MM_SPX_TP4
+g_iq:               resq N_GPUS
+g_ik:               resq N_GPUS
+g_blocks:           resq N_GPUS
+g_scores:           resq N_GPUS
+g_patch_index:      resq N_POS_PATCHES
+g_last_block:       resd 1
+alignb 8
 g_partials:         resq N_GPUS
 g_patch_grid:       resq N_POS_PATCHES
+g_patch_score:      resq N_POS_PATCHES
+g_prefill:          resq 1
+g_dump_rows:        resb MM_ROWS * MM_N_LAYER * SZ_HIDDEN
 %endif
 g_ib_va:            resq N_GPUS
 g_ib_dw:            resd 1
@@ -237,6 +380,10 @@ g_patch_tok:        resq N_GPUS
 g_patch_rope:       resq N_POS_PATCHES
 g_patch_gqa:        resq N_POS_PATCHES
 g_moe_act:          resq N_GPUS
+%ifdef MM_GROUPED_MOE
+g_moe_plan:         resq N_GPUS
+g_moe_down:         resq N_GPUS
+%endif
 g_lamport_inbox:    resq N_GPUS
 g_act_buf:          resq N_GPUS
 g_router_logits:    resq N_GPUS
@@ -388,11 +535,12 @@ karg_alloc:
     mov [rcx + rdi*8],rdx
     ret
 
-; kdesc_va(edi=kid) -> rax = g_kcode_va + kid * KSLOT_SIZE
+; kdesc_va(ebx=rank, edi=kid) -> rax = g_kcode_va[rank] + kid * KSLOT_SIZE
 kdesc_va:
     mov eax,edi
     shl eax,12
-    add rax,[g_kcode_va]
+    lea rsi,[g_kcode_va]
+    add rax,[rsi + rbx*8]
     ret
 
 ; Optional diagnostic replay splits the stream at phase boundaries.
@@ -464,6 +612,13 @@ emit_lamport_ar_safe:
 .clr_ok:
     imul eax,eax,SZ_LAMPORT_SLOT
     mov [rbp + 0x64],eax        ; clr_slot_bytes
+%ifdef MM_SPX_TP4
+    imul eax,ebx,N_REDUCTIONS
+    add eax,r13d
+    mov rcx,[g_replay_errors]
+    lea rcx,[rcx + rax*4]
+    mov [rbp + 104],rcx
+%endif
 
     mov edi,KID_LAMPORT_AR_RES
     call kdesc_va
@@ -565,7 +720,7 @@ record_step_ib:
     call kfd_mgpu_enqueue_norel
 
 %ifdef MM_SPX_TP4
-    ; One dispatch for Q/K/V. Descriptors share the normalized input.
+    ; One dispatch for Q/K/V and index Q/K. Descriptors share the normalized input.
     ; First record is a standard GEMV, subsequent records are 32B each.
     %macro PROJECTION 4
         lea rcx,[%2]
@@ -587,20 +742,22 @@ record_step_ib:
         %endif
     %endmacro
     mov edi,ebx
-    mov esi,128
+    mov esi,192
     call karg_alloc
     mov rdx,rax
     PROJECTION  0, g_q_buf, q_proj, MM_Q_DIM_PER_GPU
     PROJECTION 48, g_k_buf, k_proj, MM_KV_DIM_PER_GPU
     PROJECTION 80, g_v_buf, v_proj, MM_KV_DIM_PER_GPU
+    PROJECTION 112, g_iq, iq, MM_HEAD_DIM
+    PROJECTION 144, g_ik, ik, MM_HEAD_DIM
     mov edi,KID_GEMV_MXFP8
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
-    mov ecx,((MM_Q_DIM_PER_GPU + 2*MM_KV_DIM_PER_GPU)*32)
+    mov ecx,((MM_Q_DIM_PER_GPU + 2*MM_KV_DIM_PER_GPU + 2*MM_HEAD_DIM)*32)
     mov r8d,32
     xor r9d,r9d
-    call kfd_mgpu_enqueue_norel
+    call kfd_mgpu_enqueue
 
 %else
     ; --- 2b. Q, K, V MXFP8 GEMVs (K & V run concurrently via NOBAR_NOREL!) ---
@@ -628,7 +785,7 @@ record_step_ib:
     mov ecx,(MM_Q_DIM_PER_GPU * 32)
     mov r8d,32
     xor r9d,r9d
-    call kfd_mgpu_enqueue_norel
+    call kfd_mgpu_enqueue
 
     mov edi,ebx
     mov esi,64
@@ -654,7 +811,7 @@ record_step_ib:
     mov ecx,(MM_KV_DIM_PER_GPU * 32)
     mov r8d,32
     xor r9d,r9d
-    call kfd_mgpu_enqueue_nobar_norel
+    call kfd_mgpu_enqueue
 
     mov edi,ebx
     mov esi,64
@@ -680,73 +837,115 @@ record_step_ib:
     mov ecx,(MM_KV_DIM_PER_GPU * 32)
     mov r8d,32
     xor r9d,r9d
-    call kfd_mgpu_enqueue_nobar_norel
+    call kfd_mgpu_enqueue
 
 %endif
-    ; --- 2c. QK GemmaRMSNorm + Partial RoPE + KV Cache Store ---
+    ; --- 2c. QK GemmaRMSNorm + partial RoPE + KV store ---
+    ; The indexer uses a separate pair of norms and only the Q and K waves.
+    ; Both key histories start at position zero, even during dense attention.
+    %macro RANK_ARG 2
+        lea rcx,[%1]
+        mov r8,[rcx + rbx*8]
+        mov [rdx + %2],r8
+    %endmacro
+    %macro LAYER_ARG 2
+        mov r8,[r13 + MiniMaxLayer.%1]
+        mov [rdx + %2],r8
+    %endmacro
+    %macro RECORD_ROPE 1
+        mov edi,ebx
+        mov esi,256
+        call karg_alloc
+        mov rdx,rax
+    %ifidni %1, index
+        RANK_ARG g_iq, 0
+        RANK_ARG g_ik, 8
+        LAYER_ARG index_cache, 24
+        LAYER_ARG iq_norm, 40
+        LAYER_ARG ik_norm, 48
+        mov dword [rdx + 60],1
+        lea rcx,[g_patch_index]
+        %assign waves 2
+    %else
+        RANK_ARG g_q_buf, 0
+        RANK_ARG g_k_buf, 8
+        RANK_ARG g_v_buf, 16
+        LAYER_ARG kv_cache_k, 24
+        LAYER_ARG kv_cache_v, 32
+        LAYER_ARG q_norm, 40
+        LAYER_ARG k_norm, 48
+        mov dword [rdx + 60],MM_Q_PER_GPU
+        lea rcx,[g_patch_rope]
+        %assign waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU
+    %endif
+        mov dword [rdx + 64],MM_KV_PER_GPU
+        lea r8,[rdx + 56]
+        imul eax,ebx,MM_N_LAYER
+        add eax,r12d
+        mov [rcx + rax*8],r8
+    %ifdef MM_SPX_TP4
+        mov dword [rdx + 68],1
+        lea rsi,[rope_freq]
+        lea rdi,[rdx + 80]
+        mov ecx,16
+        rep movsq
+    %endif
+        mov edi,KID_QK_ROPE_KV
+        call kdesc_va
+        mov rsi,rax
+        mov edi,ebx
+        mov ecx,(waves * 32)
+        mov r8d,32
+        xor r9d,r9d
+        call kfd_mgpu_enqueue
+    %endmacro
+
+    RECORD_ROPE attention
+%ifdef MM_SPX_TP4
+    RECORD_ROPE index
+%endif
+
+    ; --- 2d. GQA Online-Softmax Decode ---
     mov edi,ebx
     mov esi,128
     call karg_alloc
     mov rdx,rax
-    lea rcx,[g_q_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    lea rcx,[g_k_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x08],r8
-    lea rcx,[g_v_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x10],r8
-    mov r8,[r13 + MiniMaxLayer.kv_cache_k]
-    mov [rdx + 0x18],r8
-    mov r8,[r13 + MiniMaxLayer.kv_cache_v]
-    mov [rdx + 0x20],r8
-    mov r8,[r13 + MiniMaxLayer.q_norm]
-    mov [rdx + 0x28],r8
-    mov r8,[r13 + MiniMaxLayer.k_norm]
-    mov [rdx + 0x30],r8
-    mov dword [rdx + 0x38],0    ; pos: patched per step!
-    mov dword [rdx + 0x3C],MM_Q_PER_GPU
-    mov dword [rdx + 0x40],MM_KV_PER_GPU
-    lea r8,[rdx + 0x38]
-    imul eax,ebx,MM_N_LAYER
-    add eax,r12d
-    lea rcx,[g_patch_rope]
-    mov [rcx + rax*8],r8
-    mov edi,KID_QK_ROPE_KV
-    call kdesc_va
-    mov rsi,rax
-    mov edi,ebx
-    mov ecx,((MM_Q_PER_GPU + 2*MM_KV_PER_GPU) * 32)
-    mov r8d,32
-    xor r9d,r9d
-    call kfd_mgpu_enqueue_norel
-
-    ; --- 2d. GQA Online-Softmax Decode ---
-    mov edi,ebx
-    mov esi,64
-    call karg_alloc
-    mov rdx,rax
-    lea rcx,[g_attn_out]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x00],r8
-    lea rcx,[g_q_buf]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x08],r8
-    mov r8,[r13 + MiniMaxLayer.kv_cache_k]
-    mov [rdx + 0x10],r8
-    mov r8,[r13 + MiniMaxLayer.kv_cache_v]
-    mov [rdx + 0x18],r8
+    RANK_ARG g_attn_out, 0
+    RANK_ARG g_q_buf, 8
+    LAYER_ARG kv_cache_k, 16
+    LAYER_ARG kv_cache_v, 24
     mov dword [rdx + 0x20],0    ; pos: patched per step!
     mov dword [rdx + 0x24],MM_Q_PER_GPU
     mov dword [rdx + 0x28],MM_KV_PER_GPU
     ; SPX patches this count as the context changes. DPX keeps one split.
     mov dword [rdx + 0x2C],1
 %ifdef MM_SPX_TP4
-    lea rcx,[g_partials]
-    mov r8,[rcx + rbx*8]
-    mov [rdx + 0x30],r8
+    RANK_ARG g_partials, 48
+    RANK_ARG g_blocks, 56
+    RANK_ARG g_iq, 64
+    LAYER_ARG index_cache, 72
+    RANK_ARG g_scores, 80
+    imul eax,ebx,MM_N_LAYER
+    add eax,r12d
+    mov rcx,[g_replay_errors]
+    lea rcx,[rcx + N_PEER_FLAGS*4 + rax*4]
+    mov [rdx + 88],rcx
     mov rbp,rdx
+    ; All four attention dispatches share one patched argument record.
+    %macro INDEX_DISPATCH 2
+        mov edi,%1
+        call kdesc_va
+        mov rsi,rax
+        mov rdx,rbp
+        mov edi,ebx
+        mov ecx,256
+        mov r8d,256
+        mov r9d,%2
+        call kfd_mgpu_enqueue
+    %endmacro
+    INDEX_DISPATCH KID_INDEX_SCORE, 32
+    INDEX_DISPATCH KID_INDEX_TOPK, 64
+    mov rdx,rbp
 %else
     mov qword [rdx + 0x30],0
 %endif
@@ -762,7 +961,7 @@ record_step_ib:
     mov ecx,(MM_Q_PER_GPU * 32)
     mov r8d,32
     xor r9d,r9d
-    call kfd_mgpu_enqueue_norel
+    call kfd_mgpu_enqueue
 
 %ifdef MM_SPX_TP4
     ; Both packets reference the same patched position, split count and scratch.
@@ -774,7 +973,7 @@ record_step_ib:
     mov ecx,(MM_Q_PER_GPU * 32)
     mov r8d,32
     xor r9d,r9d
-    call kfd_mgpu_enqueue_norel
+    call kfd_mgpu_enqueue
 %endif
 
     ; --- 2e. O proj [MM_HIDDEN, MM_Q_DIM_PER_GPU] -> local VRAM g_p_attn[ebx] ---
@@ -959,6 +1158,57 @@ record_step_ib:
     mov ecx,32
     mov r8d,32
     xor r9d,r9d
+%ifdef MM_GROUPED_MOE
+    call kfd_mgpu_enqueue_nobar
+    ; Both streams use the same projections and slot-order fold. This
+    ; preserves the rounding of rows replayed from partial cache hits.
+    %macro EXPERT_ARGS 0
+        mov edi,ebx
+        mov esi,64
+        call karg_alloc
+        mov rdx,rax
+    %endmacro
+    %macro EXPERT_PACKET 4
+        mov edi,%1
+        call kdesc_va
+        mov rsi,rax
+        mov edi,ebx
+        mov ecx,%2
+        mov r8d,%3
+        mov r9d,%4
+        call kfd_mgpu_enqueue
+    %endmacro
+    EXPERT_ARGS
+    RANK_ARG g_moe_plan, 0
+    RANK_ARG g_local_ids, 8
+    RANK_ARG g_local_w, 16
+    EXPERT_PACKET KID_GROUP, 32, 32, 0
+
+    EXPERT_ARGS
+    RANK_ARG g_moe_act, 0
+    LAYER_ARG exp_w1_w, 8
+    LAYER_ARG exp_w1_s, 16
+    LAYER_ARG exp_w3_w, 24
+    LAYER_ARG exp_w3_s, 32
+    RANK_ARG g_normed, 40
+    RANK_ARG g_moe_plan, 48
+    EXPERT_PACKET KID_MOE_GU_MXFP4, (MM_N_EXPERT_USED*MM_MOE_INTER/16*128), 128, 4096
+
+    EXPERT_ARGS
+    RANK_ARG g_moe_down, 0
+    LAYER_ARG exp_w2_w, 8
+    LAYER_ARG exp_w2_s, 16
+    RANK_ARG g_moe_act, 40
+    RANK_ARG g_moe_plan, 48
+    EXPERT_PACKET KID_MOE_DN_MXFP4, (MM_N_EXPERT_USED*MM_HIDDEN/16*128), 128, 2048
+
+    EXPERT_ARGS
+    RANK_ARG g_p_ffn, 0
+    RANK_ARG g_moe_down, 8
+    RANK_ARG g_moe_plan, 16
+    RANK_ARG g_local_w, 24
+    EXPERT_PACKET KID_FOLD, (MM_HIDDEN/4), 128, 0
+%else
     call kfd_mgpu_enqueue_nobar_norel
 
     ; GPU-Indirect Routed MoE Gate + Up + SwiGLU-OAI (MXFP4, all 4 slots)
@@ -1022,6 +1272,7 @@ record_step_ib:
     xor r9d,r9d
     call kfd_mgpu_enqueue_norel
 
+%endif
 .ffn_ar:
     ; --- 2i. Zero-Barrier Lamport AllReduce (FFN) + Residual ---
     mov edi,ebx
@@ -1128,19 +1379,51 @@ record_step_ib:
 .size_ok:
     mov [g_ib_dw],eax
 %ifdef MM_SPX_TP4
+    ; Copy the transformer body once. Only the grid and kernel object
+    ; differ between the two streams. Each uses one collective per residual.
+    lea rcx,[g_ib_va]
+    mov rsi,[rcx + rbx*8]
+    lea rdi,[rsi + SZ_IB_BUF]
+    mov ecx,eax
+    sub ecx,HEAD_DWORDS
+    shr ecx,1
+    rep movsq
     ; Save grid_size_x addresses in the same rank/layer order as g_patch_gqa.
     ; AQL packets are 64 bytes with kernel_object at +32 and grid_size_x at +12.
     lea rcx,[g_ib_va]
     mov rsi,[rcx + rbx*8]
-    lea rdi,[rsi + rax*4]
-    mov rdx,[g_kcode_va]
-    add rdx,KID_GQA_DECODE * KSLOT_SIZE
+    lea rdi,[rsi + rax*4 - HEAD_DWORDS*4]
     imul eax,ebx,MM_N_LAYER
     lea rcx,[g_patch_grid]
     lea rcx,[rcx + rax*8]
+    lea r9,[g_patch_score]
+    lea r9,[r9 + rax*8]
     xor eax,eax
+    xor edx,edx
 .scan:
-    cmp [rsi + 32],rdx
+    shl dword [rsi + SZ_IB_BUF + 12],MM_ROW_BITS
+    add qword [rsi + SZ_IB_BUF + 32],KCODE_TOTAL
+    mov r8,[rsi + 32]
+    lea r10,[g_kcode_va]
+    sub r8,[r10 + rbx*8]
+%ifdef MM_GROUPED_MOE
+    ; One wave builds the plan for the entire group of rows.
+    cmp r8,KID_GROUP * KSLOT_SIZE
+    jne .not_group
+    mov dword [rsi + SZ_IB_BUF + 12],32
+    jmp .next
+.not_group:
+%endif
+    cmp r8,KID_INDEX_SCORE * KSLOT_SIZE
+    jne .check_gqa
+    cmp edx,MM_N_LAYER
+    jae replay_error
+    lea r8,[rsi + 12]
+    mov [r9 + rdx*8],r8
+    inc edx
+    jmp .next
+.check_gqa:
+    cmp r8,KID_GQA_DECODE * KSLOT_SIZE
     jne .next
     cmp eax,MM_N_LAYER
     jae replay_error
@@ -1152,6 +1435,8 @@ record_step_ib:
     cmp rsi,rdi
     jb .scan
     cmp eax,MM_N_LAYER
+    jne replay_error
+    cmp edx,MM_N_LAYER
     jne replay_error
 %endif
 
@@ -1167,6 +1452,45 @@ record_step_ib:
     pop rbx
     ret
 
+; forward_prompt(rdi=prompt IDs, esi=first uncached position) -> next ID.
+; Every query in a batch must have the same split count. Never pad input
+; or cross a 32-position boundary, and retain the final row for logits.
+forward_prompt:
+    push rbx
+    push r12
+    push r13
+    mov r12,rdi
+    mov ebx,esi
+    mov r13d,[g_n_prompt]
+.loop:
+    mov esi,ebx
+%ifdef MM_SPX_TP4
+    lea eax,[rbx + MM_ROWS]
+    cmp eax,r13d
+    jae .scalar
+    ; The last row must still be in the starting split.
+    mov eax,ebx
+    and eax,31
+    cmp eax,32-MM_ROWS
+    ja .scalar
+    mov byte [g_prefill],1
+    lea rdi,[r12 + rbx*4]
+    call forward_one_token
+    mov byte [g_prefill],0
+    add ebx,MM_ROWS
+    jmp .loop
+.scalar:
+%endif
+    mov edi,[r12 + rbx*4]
+    call forward_one_token
+    inc ebx
+    cmp ebx,r13d
+    jb .loop
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 ; ============================================================================
 ; forward_one_token(edi = token_id, esi = pos) -> eax = next_token_id
 ; Patches token_id & pos, replays full 60-layer IB on all ranks, one host wait.
@@ -1178,6 +1502,24 @@ forward_one_token:
     push r13
     push r12
 
+    ; The batched embedding kernel reads eight IDs from kernarg +24.
+%ifdef MM_SPX_TP4
+    cmp byte [g_prefill],0
+    je .single
+    movdqu xmm0,[rdi]
+    movdqu xmm1,[rdi + 16]
+    lea rcx,[g_patch_tok]
+    xor ebx,ebx
+.batch_ids:
+    mov rax,[rcx + rbx*8]
+    movdqu [rax + 8],xmm0
+    movdqu [rax + 24],xmm1
+    inc ebx
+    cmp ebx,N_GPUS
+    jb .batch_ids
+    jmp .positions
+.single:
+%endif
     ; Patch token_id on all ranks
     lea rcx,[g_patch_tok]
     xor ebx,ebx
@@ -1188,11 +1530,20 @@ forward_one_token:
     cmp ebx,N_GPUS
     jl .pt_lp
 
+.positions:
+    mov [g_position],esi
     ; Patch both QK/RoPE and attention arguments for each layer.
     lea rcx,[g_patch_gqa]
     lea r8,[g_patch_rope]
+%ifdef MM_SPX_TP4
+    lea r9,[g_patch_index]
+%endif
     xor ebx,ebx
 .pp_lp:
+%ifdef MM_SPX_TP4
+    mov rax,[r9 + rbx*8]
+    mov [rax],esi
+%endif
     mov rax,[r8 + rbx*8]
     mov [rax],esi
     mov rax,[rcx + rbx*8]
@@ -1205,17 +1556,41 @@ forward_one_token:
     mov edx,esi
     shr edx,5
     inc edx
+    mov r10d,esi
+    shr r10d,7
+    cmp r10d,16
+    jb .dense
+    ; Fifteen complete blocks and 1..4 splits of the causal block.
+    dec edx
+    and edx,3
+    add edx,61
+    jmp .grid
+.dense:
+    mov r10d,1
+.grid:
+    cmp r10d,[g_last_block]
+    jne .update
     cmp edx,[g_last_splits]
     je .grid_ready
+.update:
+    mov [g_last_block],r10d
+    shl r10d,8
     mov [g_last_splits],edx
     imul edi,edx,(MM_Q_PER_GPU * 32)
     lea r8,[g_patch_grid]
+    lea r11,[g_patch_score]
     xor ebx,ebx
 .grid_lp:
     mov rax,[rcx + rbx*8]
     mov [rax + 12],edx          ; splits at kernarg + 0x2c
+    mov rax,[r11 + rbx*8]
+    mov [rax],r10d
+    imul r9d,r10d,MM_ROWS
+    mov [rax + SZ_IB_BUF],r9d
     mov rax,[r8 + rbx*8]
     mov [rax],edi
+    imul r9d,edi,MM_ROWS
+    mov [rax + SZ_IB_BUF],r9d
     inc ebx
     cmp ebx,N_POS_PATCHES
     jb .grid_lp
@@ -1223,6 +1598,17 @@ forward_one_token:
 %endif
     sfence
 
+%ifdef MM_CHECK_ATTENTION
+    ; check_attention verifies all four descriptors on every rank first.
+    mov r12,[g_patch_score]
+    sub r12,[g_ib_va]
+    sub r12,12                  ; grid_size_x -> packet start
+    shr r12,2
+    lea r13d,[r12 + 4*AQL_DWORDS]
+    call replay_range
+    xor eax,eax
+    jmp .return
+%endif
     ; All ranks have identical packet counts. Omit final norm, head and
     ; argmax for intermediate prompt rows. Each AQL packet is 16 dwords.
     xor r12d,r12d
@@ -1286,6 +1672,12 @@ replay_range:
     mov edi,ebx
     lea rcx,[g_ib_va]
     mov rsi,[rcx + rbx*8]
+%ifdef MM_SPX_TP4
+    cmp byte [g_prefill],0
+    je .source
+    add rsi,SZ_IB_BUF
+.source:
+%endif
     lea rsi,[rsi + r12*4]
     mov edx,r13d
     sub edx,r12d
@@ -1293,10 +1685,18 @@ replay_range:
     inc ebx
     cmp ebx,N_GPUS
     jb .rank
-    mov r12d,r13d
     call kfd_mgpu_sync_all
     test rax,rax
     jnz sync_error
+    mov r12d,r13d
+%ifdef MM_SPX_TP4
+    ; Read coherent host memory only after the system completion barrier.
+    mov rdi,[g_replay_errors]
+    mov ecx,N_FLAGS
+    xor eax,eax
+    repe scasd
+    jne replay_status_error
+%endif
     ret
 
 ; Replay the same packets in smaller ranges for optional phase timings
@@ -1310,7 +1710,11 @@ replay_diagnostic:
     mov rax,[g_ib_va]
     mov rax,[rax + r13*4 + 32]  ; kernel_object on rank zero
     sub rax,[g_kcode_va]
+%ifdef MM_GROUPED_MOE
+    cmp eax,KID_GROUP * KSLOT_SIZE
+%else
     cmp eax,KID_MOE_GU_MXFP4 * KSLOT_SIZE
+%endif
     jne .check_ar
     call replay_range
     TIME_MARK 1
@@ -1335,12 +1739,38 @@ replay_diagnostic:
 .dump:
     cmp byte [g_dump_hidden],0
     je .next
-    mov eax,1
-    mov edi,3
+%ifdef MM_SPX_TP4
+    cmp byte [g_prefill],0
+    je .scalar_dump
+    ; Preserve the token-major trace format while visiting layers first.
+    mov eax,r15d
+    shr eax,1
+    dec eax
+    imul eax,eax,SZ_HIDDEN
+    lea rdi,[g_dump_rows]
+    add rdi,rax
+    mov rsi,[g_hidden]
+    mov edx,MM_ROWS
+.copy_row:
+    mov ecx,SZ_HIDDEN/8
+    rep movsq
+    add rdi,(MM_N_LAYER-1)*SZ_HIDDEN
+    dec edx
+    jnz .copy_row
+    cmp r15d,2*MM_N_LAYER
+    jne .next
+    lea rsi,[g_dump_rows]
+    mov edx,MM_ROWS*MM_N_LAYER*SZ_HIDDEN
+    jmp .write_dump
+.scalar_dump:
+%endif
     mov rsi,[g_hidden]
     mov edx,SZ_HIDDEN
+.write_dump:
+    mov eax,1
+    mov edi,3
     syscall
-    cmp rax,SZ_HIDDEN
+    cmp rax,rdx
     jne replay_error
     TIME_MARK 3
     jmp .next
@@ -1359,8 +1789,54 @@ replay_diagnostic:
 replay_error:
     lea rdi,[s_err_replay]
     jmp fatal
+%ifdef MM_SPX_TP4
+replay_status_error:
+    mov eax,N_FLAGS-1
+    sub eax,ecx
+    xor edx,edx
+    cmp eax,N_PEER_FLAGS
+    jb .peer
+    sub eax,N_PEER_FLAGS
+    mov ecx,MM_N_LAYER
+    div ecx
+    lea rdi,[s_err_index]
+    lea r12,[s_layer]
+    jmp .report
+.peer:
+    mov ecx,N_REDUCTIONS
+    div ecx
+    lea rdi,[s_err_peer]
+    lea r12,[s_call]
+.report:
+    mov ebx,eax
+    mov ebp,edx
+    call write_cstr
+    mov edi,ebx
+    call write_u64
+    mov rdi,r12
+    call write_cstr
+    mov edi,ebp
+    call write_u64
+    lea rdi,[s_position]
+    jmp position_error
+%endif
 sync_error:
+    ; Keep the submitted range until sync succeeds. The scalar IB also
+    ; describes the prefill stream (identical packet order and layer IDs).
+    lea rdi,[g_ib_va]
+    lea rsi,[g_kcode_va]
+    mov edx,r12d
+    mov ecx,r13d
+    mov r8d,N_GPUS
+    mov r9d,MM_N_LAYER
+    and rsp,-16                 ; fatal path, no return to caller
+    call report_replay_timeout
     lea rdi,[s_err_sync]
+position_error:
+    call write_cstr
+    mov edi,[g_position]
+    call write_u64
+    lea rdi,[s_nl]
 fatal:
     call write_cstr
     mov edi,2
@@ -1514,17 +1990,36 @@ _start:
     mov edi,1
     jmp .exit
 .kfd_ok:
-
-    ; Upload GPU kernels into shared coherent exec GTT (+4096 B guard pad)
-    mov rdi,KCODE_ALLOC
+%ifdef MM_SPX_TP4
+    mov edi,4096
     call kfd_mgpu_alloc_shared
     test rax,rax
     jz .alloc_err
-    mov [g_kcode_va],rax
+    mov [g_replay_errors],rax
+    mov rdi,rax
+    xor eax,eax
+    mov ecx,N_FLAGS
+    rep stosd
+%endif
+
+%ifdef MM_SPX_TP4
+    ; Assemble the two streams and a zero guard page once in host memory.
+    lea r15,[g_code_image]
+%else
+    ; DPX retains the shared executable GTT allocation.
+    mov edi,KCODE_ALLOC
+    call kfd_mgpu_alloc_shared
+    test rax,rax
+    jz .alloc_err
+    mov r15,rax
+    lea rdi,[g_kcode_va]
+    mov ecx,N_GPUS
+    rep stosq
+%endif
 
     xor ebx,ebx
 .kcp_lp:
-    mov rdi,[g_kcode_va]
+    mov rdi,r15
     mov eax,ebx
     shl eax,12
     add rdi,rax
@@ -1536,6 +2031,39 @@ _start:
     inc ebx
     cmp ebx,N_KERNELS
     jl .kcp_lp
+%ifdef MM_SPX_TP4
+    mov rdi,r15
+    add rdi,KCODE_TOTAL
+    lea rsi,[prefill_code]
+    mov ecx,KCODE_TOTAL / 8
+    rep movsq
+
+    ; Avoid concurrent reads of one GTT descriptor by all four queues.
+    ; Each executable allocation is fresh and immutable after this upload.
+    xor r12d,r12d
+.code_rank:
+    mov edi,r12d
+    mov esi,KCODE_ALLOC
+    mov edx,(KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    lea rcx,[g_kcode_va]
+    mov [rcx + r12*8],rax
+    mov rdi,rax
+    mov rsi,r15
+    mov ecx,KCODE_ALLOC / 8
+    rep movsq
+    mfence
+    mov rdi,rax
+    mov rsi,r15
+    mov ecx,KCODE_ALLOC / 8
+    repe cmpsq
+    jne .code_err
+    inc r12d
+    cmp r12d,N_GPUS
+    jb .code_rank
+%endif
 
     ; Allocate per-GPU scratch and shared buffers
     xor ebx,ebx
@@ -1560,24 +2088,42 @@ _start:
     mov [rcx + rbx*8],rax
     %endmacro
 
-    ALLOC_VRAM g_hidden,        SZ_HIDDEN
-    ALLOC_VRAM g_normed,        SZ_HIDDEN
-    ALLOC_VRAM g_q_buf,         SZ_Q
-    ALLOC_VRAM g_k_buf,         SZ_KV
-    ALLOC_VRAM g_v_buf,         SZ_KV
-    ALLOC_VRAM g_attn_out,      SZ_Q
+    ; Q/K/V, attention and MLP activations share the same padded row
+    ; stride so a grouped projection can select its destination first.
+    %macro ALLOC_ACT 3
 %ifdef MM_SPX_TP4
-    ALLOC_VRAM g_partials,      (528 * MM_Q_PER_GPU * ((MM_MAX_SEQ + 31) / 32))
+        ALLOC_VRAM %1, (MM_ROWS * (%3))
+%else
+        ALLOC_VRAM %1, %2
 %endif
-    ALLOC_VRAM g_act_buf,       SZ_INTER
-    ALLOC_VRAM g_moe_act,       SZ_MOE_ACT
-    ALLOC_VRAM g_router_logits, SZ_ROUTER_LOGITS
-    ALLOC_VRAM g_lm_logits,     SZ_LM_LOGITS
-    ALLOC_VRAM g_p_attn,        SZ_HIDDEN
-    ALLOC_VRAM g_p_ffn,         SZ_HIDDEN
-    ALLOC_VRAM g_local_ids,     64
-    ALLOC_VRAM g_local_w,       64
+    %endmacro
+    ALLOC_ACT g_hidden,        SZ_HIDDEN, MM_RES_BYTES
+    ALLOC_ACT g_normed,        MM_ROW_BYTES, MM_ROW_BYTES
+    ALLOC_ACT g_q_buf,         SZ_Q, MM_ROW_BYTES
+    ALLOC_ACT g_k_buf,         SZ_KV, MM_ROW_BYTES
+    ALLOC_ACT g_v_buf,         SZ_KV, MM_ROW_BYTES
+    ALLOC_ACT g_attn_out,      SZ_Q, MM_ROW_BYTES
+%ifdef MM_SPX_TP4
+%ifdef MM_GROUPED_MOE
+    ALLOC_VRAM g_moe_plan,     4096
+    ALLOC_VRAM g_moe_down,     (MM_ROWS * MM_N_EXPERT_USED * MM_ROW_BYTES)
+%endif
+    ALLOC_VRAM g_iq,           (MM_ROWS * MM_ROW_BYTES)
+    ALLOC_VRAM g_ik,           (MM_ROWS * MM_ROW_BYTES)
+    ALLOC_VRAM g_scores,       (MM_ROWS * MM_SCORE_BYTES)
+    ALLOC_VRAM g_blocks,       (MM_ROWS * MM_ROUTE_BYTES)
+    ALLOC_VRAM g_partials,     (MM_ROWS * MM_PARTIAL_BYTES)
+%endif
+    ALLOC_ACT g_act_buf,       SZ_INTER, MM_ROW_BYTES
+    ALLOC_ACT g_moe_act,       SZ_MOE_ACT, MM_MOE_BYTES
+    ALLOC_ACT g_router_logits, SZ_ROUTER_LOGITS, MM_LOGIT_BYTES
+    ALLOC_VRAM g_lm_logits,    SZ_LM_LOGITS
+    ALLOC_ACT g_p_attn,        MM_ROW_BYTES, MM_ROW_BYTES
+    ALLOC_ACT g_p_ffn,         MM_ROW_BYTES, MM_ROW_BYTES
+    ALLOC_ACT g_local_ids,     64, MM_ROUTE_BYTES
+    ALLOC_ACT g_local_w,       64, MM_ROUTE_BYTES
 
+%ifndef MM_CHECK_ATTENTION
     ; Allocate XGMI P2P VRAM Lamport inbox and pre-fill with SENT = 0x80000000 (-0.0f)
     mov edi,ebx
     mov rsi,SZ_LAMPORT_INBOX
@@ -1591,9 +2137,10 @@ _start:
     mov ecx,(SZ_LAMPORT_INBOX / 4)
     rep stosd
 
+%endif
     ; Allocate per-GPU AQL IB replay buffer
     mov edi,ebx
-    mov rsi,SZ_IB_BUF
+    mov rsi,(SZ_IB_BUF * MM_STREAMS)
     call kfd_mgpu_ib_alloc
     test rax,rax
     jz .alloc_err
@@ -1627,6 +2174,15 @@ _start:
     test rax,rax
     jz .alloc_err
     mov [r15 + MiniMaxLayer.kv_cache_v],rax
+%ifdef MM_SPX_TP4
+    mov edi,ebx
+    mov rsi,SZ_KV_CACHE_LAYER
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    mov [r15 + MiniMaxLayer.index_cache],rax
+%endif
     inc r14d
     cmp r14d,MM_N_LAYER
     jl .kv_lp
@@ -1658,6 +2214,11 @@ _start:
 
 .prep_decode:
     call record_step_ib
+%ifdef MM_CHECK_ATTENTION
+    call check_attention
+    mov edi,eax
+    jmp .exit_fini
+%endif
     mov edi,[g_port]
     test edi,edi
     jz .run_decode
@@ -1674,20 +2235,11 @@ _start:
     xor eax,eax
     mov ecx,5
     rep stosq
-    ; Prefill prompt tokens 0..n_prompt-1
-    xor r14d,r14d               ; pos = 0
-    xor r15d,r15d               ; next_tok
-.pf_lp:
-    cmp r14d,[g_n_prompt]
-    jge .pf_done
-    lea rcx,[g_prompt_ids]
-    mov edi,[rcx + r14*4]
-    mov esi,r14d
-    call forward_one_token
+    lea rdi,[g_prompt_ids]
+    xor esi,esi
+    call forward_prompt
     mov r15d,eax
-    inc r14d
-    jmp .pf_lp
-.pf_done:
+    mov r14d,[g_n_prompt]
 
     ; Time only forward passes after the first token produced by prefill
     mov edi,CLOCK_MONOTONIC
@@ -1807,6 +2359,12 @@ _start:
 .exit:
     mov eax,SYS_exit_group
     syscall
+
+.code_err:
+    lea rdi,[s_err_code]
+    call write_cstr
+    mov edi,1
+    jmp .exit_fini
 
 .alloc_err:
     lea rdi,[s_err_alloc]

@@ -2,19 +2,20 @@
 ; minimax_m31/kernels/k_gemv_bf16.asm - gfx1250 Fast BF16 GEMV (for lm_head)
 ;
 ; Computes y[m] = dot(bf16_to_f32(W[m, :]), x[:]) for m = 0..M-1.
-; 1 Wave32 per row m = tgid_x, 256 K-elements/iter (8 BF16s via B128 + 8 F32s via 2xB128).
+; 1 Wave32 per row m = tgid_x, 256 K-elements/iter (8 BF16s via B128 + 8 activations).
 ; Optional 128-K tail if K & 128.
 ;
 ; Kernarg (32B):
 ;   +0x00: u64 y_out  (f32[M])
 ;   +0x08: u64 W_bf16 (bf16[M, K])
-;   +0x10: u64 x_f32  (f32[K])
+;   +0x10: u64 x      (act[K])
 ;   +0x18: u32 M (25008)
 ;   +0x1C: u32 K (6144, multiple of 128)
 ; Launch: block_x = 32, grid_x = M * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/activation.inc"
 
 GFX1250_KERNEL_DESC 256, 32, 0, 24, 0, 0x80
 times (256 - 64) db 0
@@ -45,16 +46,18 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32         16, R_IMM(0)
     R4_S_MOV_B32_LIT     17, 512                    ; W stride = 256 * 2 B
-    R4_S_MOV_B32_LIT     18, 1024                   ; x stride = 256 * 4 B
+    R4_S_MOV_B32_LIT     18, 256*ACT_BYTES
 
     R4_V_LSHLREV_B32_E32 2, R_IMM(4), 0             ; lane * 16 (W B128 offset)
-    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 0             ; lane * 32 (x 2xB128 offset)
+    R4_V_LSHLREV_B32_E32 3, R_IMM(3+ACT_SHIFT), 0
 
 .k256_lp:
     R4_GLOBAL_LOAD_B128  4,  2, 6, 0                ; v[4:7] = 8 x BF16
-    R4_GLOBAL_LOAD_B128  8,  3, 8, 0                ; v[8:11] = x[0..3]
-    R4_GLOBAL_LOAD_B128  12, 3, 8, 16               ; v[12:15] = x[4..7]
+    ACT_LOAD4 8, 3, 8, 0                ; v[8:11] = x[0..3]
+    ACT_LOAD4 12, 3, 8, 4*ACT_BYTES               ; v[12:15] = x[4..7]
     R4_S_WAIT_LOADCNT    0
+    ACT_WIDEN4 8
+    ACT_WIDEN4 12
 
     R4_V_LSHLREV_B32_E32 16, R_IMM(16), 4
     R4_V_AND_B32_E32     17, 19, 4
@@ -90,10 +93,11 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .reduce
 
     R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; lane * 8 (W B64)
-    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0             ; lane * 16 (x B128)
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2+ACT_SHIFT), 0
     R4_GLOBAL_LOAD_B64   4, 2, 6, 0
-    R4_GLOBAL_LOAD_B128  8, 3, 8, 0
+    ACT_LOAD4 8, 3, 8, 0
     R4_S_WAIT_LOADCNT    0
+    ACT_WIDEN4 8
     R4_V_LSHLREV_B32_E32 16, R_IMM(16), 4
     R4_V_AND_B32_E32     17, 19, 4
     R4_V_LSHLREV_B32_E32 18, R_IMM(16), 5

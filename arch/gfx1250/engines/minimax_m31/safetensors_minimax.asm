@@ -58,6 +58,14 @@ extern kfd_mgpu_alloc_vram
 %define TK_EXP_W2_W             54
 %define TK_EXP_W2_S             55
 
+%ifdef MM_SPX_TP4
+%define TK_IQ_W                    60
+%define TK_IQ_S                    61
+%define TK_IK_W                    62
+%define TK_IK_S                    63
+%define TK_IQ_NORM                 64
+%define TK_IK_NORM                 65
+%endif
 struc StShard
     .base:          resq 1      ; +0x00
     .file_size:     resq 1      ; +0x08
@@ -98,6 +106,14 @@ s_pa_ln:            db '.post_attention_layernorm.weight',0
 s_q_norm:           db '.self_attn.q_norm.weight',0
 s_k_norm:           db '.self_attn.k_norm.weight',0
 
+%ifdef MM_SPX_TP4
+s_iq_w: db '.self_attn.index_q_proj.weight',0
+s_iq_s: db '.self_attn.index_q_proj.weight_scale',0
+s_ik_w: db '.self_attn.index_k_proj.weight',0
+s_ik_s: db '.self_attn.index_k_proj.weight_scale',0
+s_iq_norm: db '.self_attn.index_q_norm.weight',0
+s_ik_norm: db '.self_attn.index_k_norm.weight',0
+%endif
 s_q_w:              db '.self_attn.q_proj.weight',0
 s_q_s:              db '.self_attn.q_proj.weight_scale',0
 s_k_w:              db '.self_attn.k_proj.weight',0
@@ -603,6 +619,14 @@ st_classify_name:
     CHK_SFX s_pa_ln,    TK_POST_ATTN_NORM
     CHK_SFX s_q_norm,   TK_Q_NORM
     CHK_SFX s_k_norm,   TK_K_NORM
+%ifdef MM_SPX_TP4
+    CHK_SFX s_iq_w, TK_IQ_W
+    CHK_SFX s_iq_s, TK_IQ_S
+    CHK_SFX s_ik_w, TK_IK_W
+    CHK_SFX s_ik_s, TK_IK_S
+    CHK_SFX s_iq_norm, TK_IQ_NORM
+    CHK_SFX s_ik_norm, TK_IK_NORM
+%endif
     CHK_SFX s_q_w,      TK_Q_PROJ_W
     CHK_SFX s_q_s,      TK_Q_PROJ_S
     CHK_SFX s_k_w,      TK_K_PROJ_W
@@ -1223,6 +1247,20 @@ st_parse_and_load_shard:
     je .do_in_ln
     cmp eax,TK_POST_ATTN_NORM
     je .do_pa_ln
+%ifdef MM_SPX_TP4
+    cmp eax,TK_IQ_W
+    je .do_iq_w
+    cmp eax,TK_IQ_S
+    je .do_iq_s
+    cmp eax,TK_IK_W
+    je .do_ik_w
+    cmp eax,TK_IK_S
+    je .do_ik_s
+    cmp eax,TK_IQ_NORM
+    je .do_iq_norm
+    cmp eax,TK_IK_NORM
+    je .do_ik_norm
+%endif
     cmp eax,TK_Q_NORM
     je .do_q_norm
     cmp eax,TK_K_NORM
@@ -1332,6 +1370,14 @@ st_parse_and_load_shard:
 
 UP_REP .do_in_ln,  input_layernorm
 UP_REP .do_pa_ln,  post_attn_layernorm
+%ifdef MM_SPX_TP4
+UP_ROW .do_iq_w, iq_w
+UP_ROW .do_iq_s, iq_s
+UP_REP .do_ik_w, ik_w
+UP_REP .do_ik_s, ik_s
+UP_REP .do_iq_norm, iq_norm
+UP_REP .do_ik_norm, ik_norm
+%endif
 UP_REP .do_q_norm, q_norm
 UP_REP .do_k_norm, k_norm
 UP_REP .do_rw,     router_w

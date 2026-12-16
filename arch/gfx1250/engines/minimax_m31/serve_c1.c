@@ -2,7 +2,15 @@
 // all KFD queues and keeps the previous sequence's actual KV entries resident.
 #include "plasm_serve.h"
 
-enum { RX = 65536, MAX_SEQ = 2048, VOCAB = 200064, EOS = 200020 };
+#ifdef MM_SPX_TP4
+#define MAX_SEQ 1048576
+#else
+#define MAX_SEQ 2048
+#endif
+#define STR1(x) #x
+#define STR(x) STR1(x)
+enum { RX = 65536 + 8 * MAX_SEQ, VOCAB = 200064, EOS = 200020 };
+extern unsigned forward_prompt(const unsigned *ids, unsigned start);
 extern unsigned forward_one_token(unsigned token, unsigned position);
 extern unsigned g_n_prompt, g_decode_steps;
 extern uint64_t g_durations[5];
@@ -175,13 +183,10 @@ static void run(int fd, unsigned max, int ignore) {
     for (unsigned i = 0; i < 5; ++i)
         g_durations[i] = 0;
     uint64_t start = now_ns();
-    unsigned next = 0;
-    valid = hit;
-    while (valid < g_n_prompt) {
-        cached[valid] = prompt[valid];
-        next = forward_one_token(cached[valid], valid);
-        valid++;
-    }
+    for (unsigned i = hit; i < g_n_prompt; ++i)
+        cached[i] = prompt[i];
+    unsigned next = forward_prompt(cached, hit);
+    valid = g_n_prompt;
     uint64_t first = now_ns();
     unsigned sent = 0;
     while (sent < max) {
@@ -258,7 +263,7 @@ static int handle(int fd) {
             goto bad;
     char *path = rx;
     if (consume(&path, "GET /health ")) {
-        REPLY(fd, "200 OK", "{\"status\":\"ok\",\"max_seq\":2048}");
+        REPLY(fd, "200 OK", "{\"status\":\"ok\",\"max_seq\":" STR(MAX_SEQ) "}");
     } else if (consume(&path, "POST /flush_cache ")) {
         valid = 0;
         REPLY(fd, "200 OK", "{}");
@@ -283,7 +288,7 @@ bad:
           "{\"error\":\"expected streaming prompt_token_ids and greedy decoding\"}");
     return 0;
 large:
-    REPLY(fd, "413 Content Too Large", "{\"error\":\"prompt and output must fit 2048 positions\"}");
+    REPLY(fd, "413 Content Too Large", "{\"error\":\"prompt and output must fit " STR(MAX_SEQ) " positions\"}");
     return 0;
 }
 

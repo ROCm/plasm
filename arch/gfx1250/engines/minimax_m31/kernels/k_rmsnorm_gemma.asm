@@ -6,7 +6,7 @@
 ; 1 WG = 256 threads (8 Wave32s), LDS = 32 bytes.
 ;
 ; Kernarg (32B):
-;   +0x00: u64 y_out (f32[dim])
+;   +0x00: u64 y_out (act[dim])
 ;   +0x08: u64 x_in  (f32[dim])
 ;   +0x10: u64 w_bf16 (bf16[dim])
 ;   +0x18: u32 dim (6144)
@@ -15,12 +15,16 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
 GFX1250_KERNEL_DESC 256, 32, 32, 24, 0, 0x80
 times (256 - 64) db 0
 
+    MM_ROW
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=x, s[8:9]=w, s10=dim, s11=eps
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROW_BYTES, 4
+    MM_ADVANCE MM_RES_BYTES, 6
 
     ; Pass 1: sum of squares (1024 F32s/iter = 4096 B/iter)
     R4_S_LSHR_B32        14, 10, R_IMM(10)          ; n_iters = dim / 1024
@@ -117,12 +121,13 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     6, R_VSRC(6), 16
     R4_V_MUL_F32_E32     7, R_VSRC(7), 17
 
-    R4_GLOBAL_STORE_B32  1, 4, 4, 0
-    R4_GLOBAL_STORE_B32  1, 5, 4, 4
-    R4_GLOBAL_STORE_B32  1, 6, 4, 8
-    R4_GLOBAL_STORE_B32  1, 7, 4, 12
-
+%ifdef MM_BF16_ACT
+    ACT_STORE4 11, 4, 4
+    R4_S_ADD_CO_U32      4, 4, 17
+%else
+    ACT_STORE4 1, 4, 4
     R4_S_ADD_CO_U32      4, 4, 16
+%endif
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)

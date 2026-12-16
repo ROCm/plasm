@@ -1,27 +1,30 @@
 ; ============================================================================
 ; minimax_m31/kernels/k_gemv_f32.asm - gfx1250 Fast F32 GEMV (for MoE Router Gate)
 ;
-; Computes y[m] = dot(W[m, :], x[:]) for m = 0..M-1 (F32 weights & inputs).
-; 1 Wave32 per row m = tgid_x, 256 K-elements/iter (2x B128 W + 2x B128 x/lane).
+; Computes y[m] = dot(W[m, :], x[:]) for m = 0..M-1 (FP32 weights).
+; 1 Wave32 per row m = tgid_x, 256 K-elements/iter (8 weights and activations per lane).
 ; Optional 128-K tail if K & 128.
 ;
 ; Kernarg (32B):
 ;   +0x00: u64 y_out (f32[M])
 ;   +0x08: u64 W_f32 (f32[M, K])
-;   +0x10: u64 x_f32 (f32[K])
+;   +0x10: u64 x     (act[K])
 ;   +0x18: u32 M (128)
 ;   +0x1C: u32 K (6144, multiple of 128)
 ; Launch: block_x = 32, grid_x = M * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
 GFX1250_KERNEL_DESC 256, 32, 0, 24, 0, 0x80
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row m
+    MM_ROW_ID
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_LOGIT_BYTES, 4
+    MM_ADVANCE MM_ROW_BYTES, 8
 
     R4_S_CMP_LT_U32      2, 10
     R4_S_CBRANCH_SCC1    .row_ok
@@ -44,12 +47,16 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     17, 1024                   ; stride = 256 * 4 B
     R4_V_LSHLREV_B32_E32 2, R_IMM(5), 0             ; lane * 32 (2xB128 offset)
 
+    R4_S_MOV_B32_LIT 18, 256*ACT_BYTES
+    R4_V_LSHLREV_B32_E32 3, R_IMM(3+ACT_SHIFT), 0
 .k256_lp:
     R4_GLOBAL_LOAD_B128  4,  2, 6, 0
     R4_GLOBAL_LOAD_B128  8,  2, 6, 16
-    R4_GLOBAL_LOAD_B128  12, 2, 8, 0
-    R4_GLOBAL_LOAD_B128  16, 2, 8, 16
+    ACT_LOAD4 12, 3, 8, 0
+    ACT_LOAD4 16, 3, 8, 4*ACT_BYTES
     R4_S_WAIT_LOADCNT    0
+    ACT_WIDEN4 12
+    ACT_WIDEN4 16
 
     R4_V_FMAC_F32_E32    1,  R_VSRC(4), 12
     R4_V_FMAC_F32_E32    20, R_VSRC(5), 13
@@ -62,7 +69,7 @@ times (256 - 64) db 0
 
     R4_S_ADD_CO_U32      6, 6, 17
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_ADD_CO_U32      8, 8, 17
+    R4_S_ADD_CO_U32      8, 8, 18
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
     R4_S_ADD_CO_U32      16, 16, R_IMM(1)
     R4_S_CMP_LT_U32      16, 15
@@ -77,8 +84,10 @@ times (256 - 64) db 0
 
     R4_V_LSHLREV_B32_E32 2, R_IMM(4), 0
     R4_GLOBAL_LOAD_B128  4, 2, 6, 0
-    R4_GLOBAL_LOAD_B128  8, 2, 8, 0
-    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 3, R_IMM(2+ACT_SHIFT), 0
+    ACT_LOAD4 8, 3, 8, 0
+    R4_S_WAIT_LOADCNT 0
+    ACT_WIDEN4 8
     R4_V_FMAC_F32_E32    1, R_VSRC(4), 8
     R4_V_FMAC_F32_E32    1, R_VSRC(5), 9
     R4_V_FMAC_F32_E32    1, R_VSRC(6), 10

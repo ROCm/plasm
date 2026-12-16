@@ -11,6 +11,60 @@ Pass the same flag to subsequent make invocations, including `verify`. The build
 
 A single KFD process owns all four queues. The SPX greedy engine assigns 16 query heads, one KV head and 32 whole routed experts to each rank.
 
+## Activation storage
+
+SPX defaults to `BF16_ACT=1`. The RMSNorm outputs, MX projections,
+fused gate/up activations, normalized Q and K, KV history, attention output
+and rank-local partials use packed BF16. The kernels round when storing and
+widen when loading. Fused operations keep FP32 intermediates in registers.
+The bypass, Lamport messages and accumulation, split softmax states, router
+scores and vocabulary logits stay FP32. The rank-zero residual dump is FP32.
+
+Use `BF16_ACT=0` to reproduce the FP32 activation layout. DPX defaults to
+this layout. Pass the same flags on each make invocation. For a short BF16
+trace use `reference.py --bf16-tp 4` to round the projection partials before
+the rank sum. Adding `--isolate-layers` feeds the traced input to each layer.
+It isolates local discrepancies and does not measure accumulated drift.
+Both comparisons retain the original strict residual error check.
+
+Independent CPU residual comparisons can exceed the strict relative L2
+limit with BF16 storage. Small score differences can change the fourth
+expert selection. Compare route IDs on the same inputs when investigating
+a mismatch. Matching output tokens alone does not establish residual parity.
+
+## Grouped routed experts
+
+Build with `SPX_TP4=1 GROUPED_MOE=1` to use the optional W4A16 path.
+It requires BF16 activations. The planner groups up to eight rows per
+local expert. Both decode and prefill unpack MXFP4 weights to BF16, use
+FP32 matrix accumulation and store BF16 gate/up and down results.
+The fold reads the selected routes in slot order, weights them in FP32,
+adds the shared output and rounds to BF16. The residual stays FP32.
+For this build, pass `--bf16-tp 4 --grouped-moe` to `reference.py`.
+
+From this directory, build and check packet replay on the CPU.
+
+```bash
+make SPX_TP4=1 GROUPED_MOE=1 verify check-replay build/check_moe_basis
+```
+
+Run the CPU emulator from the repository root.
+
+```bash
+OPENBLAS_NUM_THREADS=1 mirage run --in-process --profile mi450x \
+    --exec-mode functional --cpu-thread-budget 4 --wait-checking all -- \
+    python -m pytest -q arch/gfx1250/engines/minimax_m31/test_grouped_moe_rocjitsu.py
+```
+
+On four exclusive SPX devices, the optional hardware test checks each input
+coordinate against the expected down-projection value. It covers all FP4
+codes and changes the scale at 32-element boundaries. Run it from this
+directory after the build above.
+
+```bash
+python3 spx_run.py --timeout 60 build/check_moe_basis --run
+```
+
 ## Full-step replay
 
 Both builds record the 60-layer dispatch sequence once per rank. A single
@@ -18,6 +72,14 @@ process patches the token and positions, copies the recorded AQL packets
 into each queue and waits once per model step. Kernel arguments stay in
 rank-local VRAM. Intermediate prompt positions skip the final norm, vocabulary
 projection and argmax.
+
+Each SPX rank receives a private executable VRAM copy of the kernel descriptors
+and instructions. Startup compares each copy with the host image before any
+queue runs. The recorded packets, AQL rings and completion signals stay in
+host memory. DPX retains the shared kernel image. On a timeout, the engine
+reports the queue read and write IDs and the completion signal for each rank.
+It decodes the current and previous packet from the submitted range. The
+read cursor may have advanced beyond a kernel that is still executing.
 
 SPX keeps grouped QKV and updates the attention grid whenever the active
 number of 32-position ranges changes, including when a prefix hit moves the
@@ -31,62 +93,21 @@ Both routed projections unpack weights in registers. Two Lamport reductions
 per layer exchange FP32 partials through peer-mapped VRAM and add the
 residual. The three inbox slots rotate over 120 calls per step.
 
-## Short-context comparison with main
-
-The 27-token question below generated nine IDs, including EOS. These are
-medians over ten repetitions of eight timed decode steps after a separate
-residual trace. Both binaries ran with phase timers disabled.
-
-| Four gfx1250 SPX GPUs | Main at `18515c9` | Full-step replay |
-|---|---:|---:|
-| Decode time per step | 11.397 ms | 8.060 ms |
-| Decode tokens/s | 87.7 | 124.1 |
-| Maximum relative L2 error vs CPU | 3.93e-6 | 2.49e-6 |
-
-All 11 generations in each build matched the unsharded CPU reference. The
-first pass checked rank 0 at 35 positions across 60 layers, crossing the
-first split-KV boundary. The reference routes exercised all 32 local
-expert indices and zero through four active slots per rank.
-
-The first replay port took 17.00 ms/step. Pipelining
-the routed projections and polling four peer messages together brought that
-to 15.54 ms. Moving the kernel arguments from shared host memory to local
-VRAM brought it to 8.07 ms in that experiment.
-
-The checkpoint uses MXFP4 expert weights. The engine still computes with
-FP32 activations. See [C1.md](C1.md) for the separate serving measurements.
-
-## Earlier short-context measurements
-
-The 27-token question about the capital of France produced nine identical IDs across 11 runs. The first comes from prefill. The original port divided elapsed decode time by all generated IDs. The corrected baseline for the eight timed steps is approximately 26.55 ms/step on one run. The optimized port measured **11.480 ms/step** median across ten runs after a trace pass (11.385–11.559 ms, 87.1 tokens/s). This is a 2.31× improvement over the initial local port on that prompt. Short runs vary with machine state.
-
-Changes include grouped QKV and gate/up launches, pipelined matrix-vector products, native FP8 conversion, register lookup for FP4, shorter queue waits and skipping intermediate prompt logits. The median phase times were 3.906 ms for attention, 3.154 ms for the dense or shared MLP and router, 3.906 ms for routed work and 0.502 ms for the head. Host timers include dispatch and waits. Residual reductions can cross phase boundaries. Dispatch profiling timed out twice on this host. The GPUs returned to idle and passed smoke checks after both timeouts.
-
-The CPU reference reads the unsharded checkpoint and evaluates dense short-context GQA with FP32 activations. All nine greedy IDs matched. Rank 0 matched at 35 positions × 60 layers with maximum relative L2 error 2.432e-6. The trace pass adds synchronization. The greedy engine still uses FP32 activations. Checkpoint-compatible dynamic MXFP4 activation quantization remains to be integrated.
-
-## Eight-row routed projection experiment
-
-The standalone WMMA benchmark uses real layer 3 MXFP4 weights, synthetic E2M1 activations and E8M0 scales. It checks 88 shape/count combinations on all four ranks against independent FP64 matrix products rounded to FP32. All matched exactly in the three tiled sweeps. TP4 tests repeat the same first quarter shard on each rank to measure its shape. The benchmark excludes cross-rank recombination. It rotates input buffers, measures 128 queued launches per sample, and takes nine samples per shape. Tiling places each 16×128 weight tile in two contiguous 512-byte loads per wave plus 64 bytes of scales. The measured 512 MiB streaming read rate was **11.716 TB/s per rank**.
-
-For positions 27–34 of the greedy run, 32 routing choices per layer touched 16.211 distinct experts on average. With contiguous placement, a rank averaged 4.053 whole experts. The busiest rank averaged 6.018 and peaked at 10. Each whole expert requires 3 × 6144 × 3072 × (0.5 + 1/32) bytes including scales.
-
-| Layout | Weight reads on the critical path | At measured streaming rate | Gate/up + down from timed shapes |
-| --- | ---: | ---: | ---: |
-| EP4, whole experts | 10.318 GB | 0.881 ms | 0.817 + 0.442 = 1.259 ms |
-| TP4, quarter intermediate width | 6.949 GB | 0.593 ms | 0.610 + 0.355 = 0.965 ms |
-
-These projections sum the median time at each layer's busiest rank over 57 layers. Unpacked row-major weights gave 1.583 ms for EP4 and 1.166 ms for TP4 in an earlier sweep. The sample comes from consecutive greedy tokens. Rejected proposals and longer contexts may change route overlap. The estimates omit packing, activation quantization, SwiGLU, routing, merging, collectives, attention, shared layers, head and drafting. They do not measure AgentX performance.
-
-The optional `semianalysisai/cc-traces-weka-062126` dataset contains 98,827 requests including inner subagent turns. Reported input lengths at p50, p90 and p99 are 142,016, 549,504 and 863,488 tokens. These are prefix-block counts converted to tokens. Only 411 inputs fit the current 512-token prompt limit and 684 fit the 2,048-position dense attention window. Scaling to AgentX requires sparse indexing, long-context KV management and prefix reuse. The trace contains block IDs and lengths, so it cannot supply actual model routing decisions.
+SPX batches eight consecutive prompt rows when they fit in one 32-token
+split, and runs tails and the final prompt token individually. The indexer
+retains a replicated key history from position zero. Beyond 2,048 tokens
+each rank selects 15 completed blocks by maximum index score and appends
+the current causal block. Each block contains 128 tokens. At 1,048,576
+positions the three BF16 histories use 45 GiB per rank across 60 layers.
 
 ## Reproduce on four gfx1250 SPX GPUs
 
-Run from this directory. NASM 3.01, GCC with OpenMP, Python with NumPy and the ROCm LLVM disassembler were used. The checkpoint is `amd/MiniMax-M3.1-Flash-Quark-MXFP4`.
+The following historical benchmarks and emulator fixtures expect FP32 activation buffers. Run from this directory. NASM 3.01, GCC with OpenMP, Python with NumPy and the ROCm LLVM disassembler were used. The checkpoint is `amd/MiniMax-M3.1-Flash-Quark-MXFP4`.
 
 ```bash
 set -eo pipefail
 export MODEL=/path/to/MiniMax-M3.1-Flash-Quark-MXFP4
-make -j4 SPX_TP4=1 verify checks
+make -j4 SPX_TP4=1 BF16_ACT=0 verify checks
 build/minimax_m31_kfd --dry-run --model-dir "$MODEL"
 ```
 
@@ -119,7 +140,7 @@ stream into smaller ranges and synchronizes between phases. Leave it off
 when measuring full-step replay. The first `--dump-hidden` pass also uses
 the diagnostic path.
 
-Both builds passed 26 ISA checks, static ELF checks, loader dry runs and
+The earlier builds passed 26 ISA checks, static ELF checks, loader dry runs and
 12 ROCjitsu tests each. Only the SPX build ran on physical GPUs. To repeat
 the emulator tests, first build the desired partition and then run from the
 repository root with Mirage, NumPy and pytest installed.

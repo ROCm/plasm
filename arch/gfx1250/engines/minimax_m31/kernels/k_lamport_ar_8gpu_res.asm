@@ -3,7 +3,7 @@
 ; Zero-Barrier TP4/TP8 Lamport Push-Memory AllReduce (F32 Wire) + Residual Add
 ; Target: gfx1250, Wave32
 ;
-; Computes: out_f32[i] = res_f32[i] + sum_{rank} in_local_f32_r[i]
+; Computes: out_f32[i] = res_f32[i] + sum_{rank} in_local_r[i]
 ; Exact F32 precision (ZERO BF16 wire rounding loss) using 3-slot Lamport
 ; inbox ring in XGMI P2P VRAM (kfd_mgpu_alloc_vram_p2p), pre-initialized to
 ; SENT = 0x80000000 (-0.0f).
@@ -11,10 +11,10 @@
 ; 1 WG = 64 threads, each thread processes 4 F32s (16B via B128 SYS bypass).
 ; 256 F32/WG -> 6144 = 24 WGs (grid_x = (N / 256) * 64).
 ;
-; Kernarg (104B):
+; Kernarg (112B SPX, 104B DPX):
 ;   +0x00: u64 out_f32        (f32[N], local VRAM)
 ;   +0x08: u64 res_f32        (f32[N], local VRAM; may alias out_f32)
-;   +0x10: u64 in_local_f32   (f32[N], local VRAM)
+;   +0x10: u64 in_local       (act[N], local VRAM)
 ;   +0x18: u64 inbox_p0       (GPU 0 3-slot Lamport inbox base, P2P VRAM)
 ;   +0x20: u64 inbox_p1
 ;   +0x28: u64 inbox_p2
@@ -27,10 +27,12 @@
 ;   +0x5C: u32 my_rank        (0..MM_TP_SIZE-1)
 ;   +0x60: u32 cur_slot_bytes ((call_idx % 3) * MM_TP_SIZE * N * 4)
 ;   +0x64: u32 clr_slot_bytes (((call_idx + 2) % 3) * MM_TP_SIZE * N * 4)
+;   +0x68: u64 timeout record in coherent host memory (SPX only)
 ; Launch: block_x = 64, grid_x = (N / 256) * 64, lds_bytes = 0, vgprs = 32
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 %include "minimax_parallel.inc"
 
 ; GFX1250 coherent system-bypass global_load_b128 / global_store_b128
@@ -47,7 +49,11 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
+%ifdef MM_SPX_TP4
+GFX1250_KERNEL_DESC 256, 112, 0, 32, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 104, 0, 32, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
@@ -62,6 +68,11 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       20, 0, 64                  ; +0x40..+0x5F
     R4_S_LOAD_B64        28, 0, 96                  ; +0x60..+0x67
     R4_S_WAIT_KMCNT      0
+%ifdef MM_PREFILL
+    ; All rows form a single contiguous reduction. Slot sizes on the
+    ; host reserve the full batch for both prefill and decode.
+    R4_S_LSHL_B32 26, 26, R_IMM(MM_ROW_BITS)
+%endif
 
     ; Bounds check: tgid * 256 < N
     R4_S_LSHL_B32        35, 2, R_IMM(8)
@@ -83,7 +94,13 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  1, 38, 1                   ; v1 = f32_byte_off
 
     ; Load 4 local partials -> v[4:7] and 4 residuals -> v[8:11]
-    R4_GLOBAL_LOAD_B128  4, 1, 8, 0                 ; v[4:7] = in_local
+    ; Only the local projection is packed. The residual and peer sums stay FP32.
+%ifdef MM_BF16_ACT
+    R4_V_LSHRREV_B32_E32 2, R_IMM(1), 1
+    ACT_LOAD4 4, 2, 8, 0
+%else
+    ACT_LOAD4 4, 1, 8, 0
+%endif
     R4_GLOBAL_LOAD_B128  8, 1, 6, 0                 ; v[8:11] = res (acc init!)
 
     ; msg_bytes = N * 4; push_off = cur_slot_bytes + my_rank * msg_bytes + f32_byte_off
@@ -94,6 +111,7 @@ times (256 - 64) db 0
 
     R4_S_MOV_B32_LIT     32, 0x80000000             ; s32 = SENT (-0.0f)
     R4_S_WAIT_LOADCNT    0
+    ACT_WIDEN4 4
 
     ; ------------------------------------------------------------------------
     ; Phase 1: Sanitize -0.0f -> +0.0f on v[4:7], push B128 to all peer inboxes
@@ -141,7 +159,17 @@ times (256 - 64) db 0
             %assign j j+1
         %endrep
         %assign batch batch+1
+%ifdef MM_SPX_TP4
+        ; Bound peer skew in poll iterations. A missing peer must report
+        ; an error and release the queue even if no further writes arrive.
+        R4_S_MOV_B32_LIT 39, 98304
+%endif
         .poll %+ batch:
+%ifdef MM_SPX_TP4
+        R4_S_SUB_CO_U32 39, 39, R_IMM(1)
+        R4_S_CMP_EQ_U32 39, R_IMM(0)
+        R4_S_CBRANCH_SCC1 .timed_out
+%endif
         %assign j 0
         %rep 4
             G1250_GLOBAL_LOAD_B128_SYS (12+4*j), (4+j), 30, 0
@@ -166,3 +194,16 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  1, 11, 4, 12
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+%ifdef MM_SPX_TP4
+.timed_out:
+    ; Host rejects this replay before returning any output. Finishing the
+    ; wave lets the remaining dispatches drain and the queue be destroyed.
+    R4_S_LOAD_B64 40, 0, 104
+    R4_V_MOV_B32_E32 2, R_IMM(0)
+    R4_V_MOV_B32_E32 3, R_IMM(1)
+    R4_S_WAIT_KMCNT 0
+    R4_GLOBAL_STORE_B32 2, 3, 40, 0
+    R4_S_WAIT_STORECNT 0
+    R4_S_ENDPGM
+%endif

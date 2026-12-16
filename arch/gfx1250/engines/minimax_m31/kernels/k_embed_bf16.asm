@@ -12,14 +12,29 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
+%ifdef MM_PREFILL
+GFX1250_KERNEL_DESC 256, (24 + 4*MM_ROWS), 0, 16, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 24, 0, 16, 0, 0x80
+%endif
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
+    MM_ROW_ID
     R4_S_LOAD_B128       4, 0, 0                    ; s[4:5]=out, s[6:7]=embed
+%ifdef MM_PREFILL
+    ; The packed prompt IDs follow the scalar embedding arguments.
+    R4_S_LOAD_B32 9, 0, 20
+    R4_S_LSHL_B32 10, 3, R_IMM(2)
+    R4_S_ADD_CO_U32 10, 0, 10
+    R4_S_ADD_CO_CI_U32 11, 1, R_IMM(0)
+    R4_S_LOAD_B32 8, 10, 24
+%else
     R4_S_LOAD_B64        8, 0, 16                   ; s8=token_id, s9=dim
+%endif
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_RES_BYTES, 4
 
     ; 32-bit unsigned byte offset = token_id * (dim * 2) (max 200063 * 12288 = 2.46 GB < 4 GB)
     R4_S_LSHL_B32        10, 9, R_IMM(1)            ; s10 = dim * 2

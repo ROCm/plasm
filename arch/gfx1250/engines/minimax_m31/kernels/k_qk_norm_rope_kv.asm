@@ -11,41 +11,56 @@
 ;        y[d] = x[d] * rsqrt(sum(x^2)/128 + 1e-6) * (1.0f + w_bf16[d])
 ;   2. Partial NeoX RoPE on first 64 dims (rotary_dim = 64, theta = 10,000,000):
 ;        lane i (0..31) owns rotary pair (d0 = i, d1 = i + 32) AND NoPE dims (i + 64, i + 96)!
-;        inv_freq[i] = 10000000^(-2*i/64) = 2^(i * -0.72667397f)
+;        inv_freq[i] = 10000000^(-2*i/64) = 2^(i * -0.72667177f)
 ;        y[i]    = x[i]*cos - x[i+32]*sin
 ;        y[i+32] = x[i]*sin + x[i+32]*cos
 ;        y[i+64], y[i+96] unchanged (NoPE)!
 ;
 ; 1 Wave32 (block_x = 32) per head, ZERO LDS!
 ;
-; Kernarg (72B):
-;   +0x00: u64 q_io        (f32[n_q, 128], in-place)
-;   +0x08: u64 k_in        (f32[n_kv, 128])
-;   +0x10: u64 v_in        (f32[n_kv, 128])
-;   +0x18: u64 kv_cache_k  (f32[max_seq, n_kv, 128])
-;   +0x20: u64 kv_cache_v  (f32[max_seq, n_kv, 128])
+; Kernarg (72B, extended to 208B for SPX RoPE table):
+;   +0x00: u64 q_io        (act[n_q, 128], in-place)
+;   +0x08: u64 k_in        (act[n_kv, 128])
+;   +0x10: u64 v_in        (act[n_kv, 128])
+;   +0x18: u64 kv_cache_k  (act[max_seq, n_kv, 128])
+;   +0x20: u64 kv_cache_v  (act[max_seq, n_kv, 128])
 ;   +0x28: u64 q_norm_w    (bf16[128])
 ;   +0x30: u64 k_norm_w    (bf16[128])
 ;   +0x38: u32 pos         (sequence position)
 ;   +0x3C: u32 n_q         (8 in TP8)
 ;   +0x40: u32 n_kv        (1 in TP8)
-;   +0x44: u32 _pad
+;   +0x44: u32 use_table (SPX)
+;   +0x50: f32 inv_freq[32] if use_table
 ; Launch: block_x = 32, grid_x = (n_q + 2*n_kv) * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
+%ifdef MM_SPX_TP4
+GFX1250_KERNEL_DESC 256, 208, 0, 24, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 72, 0, 24, 0, 0x80
+%endif
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = head_idx
+    MM_ROW_ID
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=q_io, s[6:7]=k_in, s[8:9]=v_in, s[10:11]=kc_k
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=kc_v, s[14:15]=qn_w, s[16:17]=kn_w, s18=pos, s19=n_q
-    R4_S_LOAD_B32        20, 0, 64                  ; s20=n_kv
+    R4_S_LOAD_B64        20, 0, 64                  ; s20=n_kv
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROW_BYTES, 4, 6, 8
+%ifdef MM_PREFILL
+    R4_S_ADD_CO_U32 18, 18, 3       ; absolute KV position
+%endif
 
-    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = i * 4 (0..124)
+    R4_V_LSHLREV_B32_E32 1, R_IMM(ACT_SHIFT), 0
 
+%ifdef MM_SPX_TP4
+    ; The extended SPX arguments include a precomputed frequency table.
+    ; Preserve the original ABI for standalone tests with zero padding.
+    R4_S_MOV_B32 26, 21
+%endif
     ; Check if Q head: tgid < n_q
     R4_S_CMP_LT_U32      2, 19
     R4_S_CBRANCH_SCC1    .do_q
@@ -61,31 +76,32 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .v_ok
     R4_S_ENDPGM
 .v_ok:
-    ; src = v_in + v_h * 512
-    R4_S_LSHL_B32        23, 22, R_IMM(9)
+    ; src = v_in + v_h * head_bytes
+    R4_S_LSHL_B32        23, 22, R_IMM(7+ACT_SHIFT)
     R4_S_ADD_CO_U32      8, 8, 23
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
-    ; dst = kc_v + (pos * n_kv + v_h) * 512
+    ; dst = kc_v + (pos * n_kv + v_h) * head_bytes
     R4_S_MUL_I32         24, 18, 20
     R4_S_ADD_CO_U32      24, 24, 22
-    R4_S_LSHL_B32        24, 24, R_IMM(9)
+    R4_S_LSHL_B32        24, 24, R_IMM(7+ACT_SHIFT)
     R4_S_ADD_CO_U32      12, 12, 24
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
 
-    R4_GLOBAL_LOAD_B32   2, 1, 8, 0
-    R4_GLOBAL_LOAD_B32   3, 1, 8, 128
-    R4_GLOBAL_LOAD_B32   4, 1, 8, 256
-    R4_GLOBAL_LOAD_B32   5, 1, 8, 384
-    R4_S_WAIT_LOADCNT    0
-    R4_GLOBAL_STORE_B32  1, 2, 12, 0
-    R4_GLOBAL_STORE_B32  1, 3, 12, 128
-    R4_GLOBAL_STORE_B32  1, 4, 12, 256
-    R4_GLOBAL_STORE_B32  1, 5, 12, 384
+    ; Preserve V exactly as stored by the projection.
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2+ACT_SHIFT), 0
+    ACT_LOAD4 2, 1, 8, 0
+    R4_S_WAIT_LOADCNT 0
+%ifdef MM_BF16_ACT
+    R4_GLOBAL_STORE_B32 1, 2, 12, 0
+    R4_GLOBAL_STORE_B32 1, 3, 12, 4
+%else
+    ACT_STORE4 1, 2, 12
+%endif
     R4_S_ENDPGM
 
 .do_q:
-    ; src = dst = q_io + tgid * 512, norm_w = q_norm_w
-    R4_S_LSHL_B32        23, 2, R_IMM(9)
+    ; src = dst = q_io + tgid * head_bytes, norm_w = q_norm_w
+    R4_S_LSHL_B32        23, 2, R_IMM(7+ACT_SHIFT)
     R4_S_ADD_CO_U32      4, 4, 23
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_MOV_B32         22, 4                      ; dst_lo
@@ -96,14 +112,14 @@ times (256 - 64) db 0
 .do_k:
     ; k_h = tgid - n_q
     R4_S_SUB_CO_U32      22, 2, 19                  ; s22 = k_h
-    ; src = k_in + k_h * 512 -> put into s[4:5]
-    R4_S_LSHL_B32        23, 22, R_IMM(9)
+    ; src = k_in + k_h * head_bytes -> put into s[4:5]
+    R4_S_LSHL_B32        23, 22, R_IMM(7+ACT_SHIFT)
     R4_S_ADD_CO_U32      4, 6, 23
     R4_S_ADD_CO_CI_U32   5, 7, R_IMM(0)
-    ; dst = kc_k + (pos * n_kv + k_h) * 512 -> put into s[22:23]
+    ; dst = kc_k + (pos * n_kv + k_h) * head_bytes -> put into s[22:23]
     R4_S_MUL_I32         24, 18, 20
     R4_S_ADD_CO_U32      24, 24, 22
-    R4_S_LSHL_B32        24, 24, R_IMM(9)
+    R4_S_LSHL_B32        24, 24, R_IMM(7+ACT_SHIFT)
     R4_S_ADD_CO_U32      22, 10, 24
     R4_S_ADD_CO_CI_U32   23, 11, R_IMM(0)
     ; norm_w = k_norm_w -> put into s[14:15]
@@ -112,10 +128,10 @@ times (256 - 64) db 0
 
 .do_qk_common:
     ; Load 4 head dims: x0=head[i], x1=head[i+32], x2=head[i+64], x3=head[i+96]
-    R4_GLOBAL_LOAD_B32   2, 1, 4, 0
-    R4_GLOBAL_LOAD_B32   3, 1, 4, 128
-    R4_GLOBAL_LOAD_B32   4, 1, 4, 256
-    R4_GLOBAL_LOAD_B32   5, 1, 4, 384
+    ACT_LOAD 2, 1, 4, 0
+    ACT_LOAD 3, 1, 4, 32*ACT_BYTES
+    ACT_LOAD 4, 1, 4, 64*ACT_BYTES
+    ACT_LOAD 5, 1, 4, 96*ACT_BYTES
 
     ; Load 4 BF16 norm weights: w[i], w[i+32], w[i+64], w[i+96]
     R4_V_LSHLREV_B32_E32 6, R_IMM(1), 0             ; v6 = i * 2 (BF16 offset)
@@ -124,6 +140,10 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_U16   14, 6, 14, 128
     R4_GLOBAL_LOAD_U16   15, 6, 14, 192
     R4_S_WAIT_LOADCNT    0
+    ACT_WIDEN 2
+    ACT_WIDEN 3
+    ACT_WIDEN 4
+    ACT_WIDEN 5
 
     ; Per-head sum_sq across all 128 dims
     R4_V_MUL_F32_E32     7, R_VSRC(2), 2
@@ -157,13 +177,31 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     5, R_VSRC(5), 15
 
     ; Partial NeoX RoPE on dims 0..63 (v2=x[i], v3=x[i+32]); dims 64..127 (v4, v5) NoPE!
-    ; inv_freq = 10000000^(-2*i/64) = 2^(i * -0.72667397f)
+    ; inv_freq = 10000000^(-2*i/64) = 2^(i * -0.72667177f)
+%ifdef MM_SPX_TP4
+    R4_S_CMP_EQ_U32 26, R_IMM(0)
+    R4_S_CBRANCH_SCC1 .compute_freq
+    R4_V_LSHLREV_B32_E32 8, R_IMM(2), 0
+    R4_GLOBAL_LOAD_B32 8, 8, 0, 80
+    R4_S_WAIT_LOADCNT 0
+    R4_S_BRANCH .angle
+.compute_freq:
+%endif
     R4_V_CVT_F32_U32_E32 8, R_VSRC(0)
     R4_V_MUL_F32_LIT     8, 0xBF3A0729, 8
     R4_V_EXP_F32_E32     8, R_VSRC(8)               ; v8 = inv_freq
 
+.angle:
     R4_V_CVT_F32_U32_E32 9, 18                      ; v9 = (float)pos
     R4_V_MUL_F32_E32     9, R_VSRC(9), 8
+    ; Reduce the angle in radians before converting to hardware turns.
+    ; Two FMAs retain the low bits of 2*pi even near the 1M position.
+    R4_V_MUL_F32_E32 10, R_INV2PI, 9
+    R4_V_RNDNE_F32_E32 10, R_VSRC(10)
+    R4_S_MOV_B32_LIT 24, 0xc0c90fdb
+    R4_S_MOV_B32_LIT 25, 0x343bbd2e
+    R4_V_FMA_F32 9, R_VSRC(10), 24, R_VSRC(9)
+    R4_V_FMA_F32 9, R_VSRC(10), 25, R_VSRC(9)
     R4_V_MUL_F32_E32     9, R_INV2PI, 9
     R4_V_COS_F32_E32     10, R_VSRC(9)              ; cos
     R4_V_SIN_F32_E32     11, R_VSRC(9)              ; sin
@@ -176,8 +214,8 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    17, R_VSRC(3), 10          ; y1 = x0*sin + x1*cos
 
     ; Store all 4 dims to dst (s[22:23])
-    R4_GLOBAL_STORE_B32  1, 16, 22, 0
-    R4_GLOBAL_STORE_B32  1, 17, 22, 128
-    R4_GLOBAL_STORE_B32  1, 4,  22, 256
-    R4_GLOBAL_STORE_B32  1, 5,  22, 384
+    ACT_STORE 1, 16, 22, 0
+    ACT_STORE 1, 17, 22, 32*ACT_BYTES
+    ACT_STORE 1, 4, 22, 64*ACT_BYTES
+    ACT_STORE 1, 5, 22, 96*ACT_BYTES
     R4_S_ENDPGM

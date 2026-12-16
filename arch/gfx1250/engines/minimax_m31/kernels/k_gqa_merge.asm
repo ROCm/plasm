@@ -2,19 +2,22 @@
 ; One wave per Q head. Each lane tracks four output dimensions.
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80
 times (256-64) db 0
-    R4_S_MOV_B32 2, S_TTMP9
+    MM_ROW_ID
     R4_S_LOAD_B64 4, 0, 0
     R4_S_LOAD_B64 6, 0, 48
     R4_S_LOAD_B128 12, 0, 32
     R4_S_MOV_B32_LIT 16, 528
     R4_S_MUL_I32 17, 2, 16
-    R4_S_LSHL_B32 18, 2, R_IMM(9)
+    R4_S_LSHL_B32 18, 2, R_IMM(7+ACT_SHIFT)
     R4_S_MOV_B32_LIT 19, 0x3FB8AA3B
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0
     R4_V_MOV_B32_E32 26, R_IMM(0)
     R4_S_WAIT_KMCNT 0
+    MM_ADVANCE MM_ROW_BYTES, 4
+    MM_ADVANCE MM_PARTIAL_BYTES, 6
     ; The replay stream includes this packet even when decode wrote directly to out.
     R4_S_CMP_EQ_U32 15, R_IMM(1)
     R4_S_CBRANCH_SCC0 .partials
@@ -58,7 +61,8 @@ times (256-64) db 0
     %assign j 0
     %rep 4
         R4_V_MUL_F32_E32 6+j, R_VSRC(6+j), 11
-        R4_GLOBAL_STORE_B32 1, 6+j, 4, 4*j
         %assign j j+1
     %endrep
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2+ACT_SHIFT), 0
+    ACT_STORE4 1, 6, 4
     R4_S_ENDPGM
