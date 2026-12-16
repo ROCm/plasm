@@ -514,6 +514,12 @@ g_patch_aux:        resq (N_GPUS * 5)
 g_dump_rows:        resb MM_ROWS * MM_N_LAYER * SZ_HIDDEN
 %endif
 g_ib_va:            resq N_GPUS
+%ifdef MM_CHUNK_PREFILL
+g_chunk_ib:         resq N_GPUS
+g_chunk_code:       resq N_GPUS
+g_chunk_score:      resq N_POS_PATCHES
+g_chunk_dw:         resd 2
+%endif
 g_ib_dw:            resd 1
 g_last_splits:      resd 1
 g_patch_tok:        resq N_GPUS
@@ -704,35 +710,20 @@ kdesc_va:
 %%skip:
 %endmacro
 
-; emit_lamport_ar_safe(edi=gpu, rsi=in_local_va, edx=call_idx,
-;                      rcx=norm_w_va [fused], r8d=flags [bit0=fold, bit1=norm])
+; emit_lamport_ar_safe(edi=gpu, rsi=in_local_va, edx=call_idx)
 ; Enqueues k_lamport_ar_8gpu_res: g_hidden[gpu] += sum_r in_local_r
-; Under SPX_TP4 + BF16_ACT, optionally folds routed MoE down projections and
-; computes the next GemmaRMSNorm into g_normed[gpu] in the same packet.
 ; ============================================================================
 emit_lamport_ar_safe:
     push rbx
     push rbp
     push r12
     push r13
-    push r14
-    push r15
     mov ebx,edi                 ; gpu
     mov r12,rsi                 ; in_local_va
     mov r13d,edx                ; call_idx
-    mov r14,rcx                 ; norm_w_va (0 = skip norm)
-    mov r15d,r8d                ; with_moe_fold (0 or 1)
 
     mov edi,ebx
-%ifdef MM_SPX_TP4
-%ifdef MM_BF16_ACT
-    mov esi,192
-%else
     mov esi,128
-%endif
-%else
-    mov esi,128
-%endif
     call karg_alloc
     mov rbp,rax                 ; rbp = kernarg
 
@@ -740,7 +731,7 @@ emit_lamport_ar_safe:
     mov r8,[rcx + rbx*8]
     mov [rbp + 0x00],r8         ; out_f32 = hidden
     mov [rbp + 0x08],r8         ; res_f32 = hidden
-    mov [rbp + 0x10],r12        ; in_local
+    mov [rbp + 0x10],r12        ; in_local_f32
 
     lea rcx,[g_lamport_inbox]
     xor r9d,r9d
@@ -773,42 +764,6 @@ emit_lamport_ar_safe:
     mov rcx,[g_replay_errors]
     lea rcx,[rcx + rax*4]
     mov [rbp + 104],rcx
-%ifdef MM_BF16_ACT
-    ; Fused RMSNorm + optional MoE fold arguments (+0x70..+0xA7)
-    xor eax,eax
-    mov [rbp + 0x70],rax
-    mov [rbp + 0x78],rax
-    test r15d,2
-    jz .ar_no_norm
-    lea rcx,[g_normed]
-    mov r8,[rcx + rbx*8]
-    mov [rbp + 0x70],r8         ; norm_out = g_normed[gpu]
-    mov [rbp + 0x78],r14        ; norm_w
-.ar_no_norm:
-    mov [rbp + 0x80],rax
-    mov [rbp + 0x88],rax
-    mov [rbp + 0x90],rax
-    mov dword [rbp + 0x98],MM_RMS_EPS_F32
-    mov dword [rbp + 0x9C],0
-    mov dword [rbp + 0xA0],0
-    mov dword [rbp + 0xA4],0
-%ifdef MM_GROUPED_MOE
-    test r15d,1
-    jz .ar_no_fold
-    lea rcx,[g_moe_down]
-    mov r8,[rcx + rbx*8]
-    mov [rbp + 0x80],r8
-    lea rcx,[g_moe_plan]
-    mov r8,[rcx + rbx*8]
-    mov [rbp + 0x88],r8
-    lea rcx,[g_local_w]
-    mov r8,[rcx + rbx*8]
-    mov [rbp + 0x90],r8
-    mov dword [rbp + 0x9C],32
-    mov dword [rbp + 0xA0],0x840
-.ar_no_fold:
-%endif
-%endif
 %endif
 
     mov edi,KID_LAMPORT_AR_RES
@@ -816,25 +771,11 @@ emit_lamport_ar_safe:
     mov rsi,rax
     mov rdx,rbp
     mov edi,ebx
-%ifdef MM_SPX_TP4
-%ifdef MM_BF16_ACT
-    mov ecx,256
-    mov r8d,256
-    mov r9d,32
-%else
     mov ecx,((MM_HIDDEN / 256) * 64)
     mov r8d,64
     xor r9d,r9d
-%endif
-%else
-    mov ecx,((MM_HIDDEN / 256) * 64)
-    mov r8d,64
-    xor r9d,r9d
-%endif
     call kfd_mgpu_enqueue_norel
 
-    pop r15
-    pop r14
     pop r13
     pop r12
     pop rbp
@@ -901,14 +842,6 @@ record_step_ib:
     mov r13,rax                 ; MiniMaxLayer*
 
     ; --- 2a. Input GemmaRMSNorm ---
-    ; Under SPX_TP4 + BF16_ACT, layers 1..59 receive g_normed directly from the
-    ; previous layer's fused FFN AllReduce + RMSNorm packet.
-%ifdef MM_SPX_TP4
-%ifdef MM_BF16_ACT
-    test r12d,r12d
-    jnz .skip_input_norm
-%endif
-%endif
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -931,7 +864,6 @@ record_step_ib:
     mov r8d,256
     mov r9d,32
     call kfd_mgpu_enqueue_norel
-.skip_input_norm:
 
     ; Split-K handles up to 16 rows in one workgroup per 16 columns.
     %macro LINEAR_GRID 1
@@ -1251,22 +1183,15 @@ record_step_ib:
     LINEAR_GRID MM_HIDDEN
     call kfd_mgpu_enqueue_norel
 
-    ; --- 2f. Zero-Barrier Lamport AllReduce (Attn) + Residual [+ Post-Attn Norm] ---
+    ; --- 2f. Zero-Barrier Lamport AllReduce (Attn) + Residual ---
     mov edi,ebx
     lea rcx,[g_p_attn]
     mov rsi,[rcx + rbx*8]
     mov edx,r15d
-    mov rcx,[r13 + MiniMaxLayer.post_attn_layernorm]
-    mov r8d,2                   ; bit1 = norm enabled
     call emit_lamport_ar_safe
     inc r15d
 
-    ; --- 2g. Post-Attention GemmaRMSNorm (fused into 2f on SPX_TP4 + BF16_ACT) ---
-%ifdef MM_SPX_TP4
-%ifdef MM_BF16_ACT
-    jmp .post_attn_norm_done
-%endif
-%endif
+    ; --- 2g. Post-Attention GemmaRMSNorm ---
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1289,7 +1214,6 @@ record_step_ib:
     mov r8d,256
     mov r9d,32
     call kfd_mgpu_enqueue_norel
-.post_attn_norm_done:
 
     ; --- 2h. Dense MLP (L0..2) OR Shared Expert + Routed MoE (L3..59) ---
     mov r14d,MM_DENSE_INTER_GPU
@@ -1468,14 +1392,12 @@ record_step_ib:
     RANK_ARG g_moe_plan, 48
     EXPERT_PACKET KID_MOE_DN_MXFP4, (MM_N_EXPERT_USED*MM_HIDDEN/16*128), 128, 2048
 
-%ifndef MM_SPX_TP4
     EXPERT_ARGS
     RANK_ARG g_p_ffn, 0
     RANK_ARG g_moe_down, 8
     RANK_ARG g_moe_plan, 16
     RANK_ARG g_local_w, 24
     EXPERT_PACKET KID_FOLD, (MM_HIDDEN/4), 128, 0
-%endif
 %else
     call kfd_mgpu_enqueue_nobar_norel
 
@@ -1542,24 +1464,10 @@ record_step_ib:
 
 %endif
 .ffn_ar:
-    ; --- 2i. Zero-Barrier Lamport AllReduce (FFN) [+ MoE Fold] + Residual [+ Next Input Norm] ---
-    mov r8d,[r13 + MiniMaxLayer.is_moe]
-    and r8d,1                   ; bit0 = MoE fold enabled
-    xor rcx,rcx
-    lea eax,[r12d + 1]
-    cmp eax,MM_N_LAYER
-    jge .ffn_ar_no_next_norm
-    push r8
+    ; --- 2i. Zero-Barrier Lamport AllReduce (FFN) + Residual ---
     mov edi,ebx
-    mov esi,eax
-    call st_get_layer
-    pop r8
-    mov rcx,[rax + MiniMaxLayer.input_layernorm]
-    or r8d,2                    ; bit1 = next input_layernorm enabled
-.ffn_ar_no_next_norm:
-    mov edi,ebx
-    lea r9,[g_p_ffn]
-    mov rsi,[r9 + rbx*8]
+    lea rcx,[g_p_ffn]
+    mov rsi,[rcx + rbx*8]
     mov edx,r15d
     call emit_lamport_ar_safe
     inc r15d
@@ -1824,9 +1732,28 @@ record_step_ib:
     shr edx,4
     lea r8,[g_row_meta]
     mov r8,[r8 + rbx*8]
+    lea rax,[g_chunk_ib]
+    mov [rax+rbx*8],rdi
+    lea rax,[g_kcode_va]
+    mov rax,[rax+rbx*8]
+    add rax,2*KCODE_TOTAL
+    lea r9,[g_chunk_code]
+    mov [r9+rbx*8],rax
+    imul eax,ebx,MM_N_LAYER
+    lea r9,[g_chunk_score]
+    lea r9,[r9+rax*8]
     call chunk_stream
     test eax,eax
-    jnz replay_error
+    jz replay_error
+    shl eax,4
+    cmp eax,[g_ib_dw]
+    jae replay_error
+    test ebx,ebx
+    jz .chunk_size_ok
+    cmp eax,[g_chunk_dw]
+    jne replay_error
+.chunk_size_ok:
+    mov [g_chunk_dw],eax
 %endif
 %endif
 
@@ -2029,11 +1956,11 @@ forward_one_token:
     mov eax,1
 .tile_sparse:
     imul eax,eax,(256 * (MM_SCRATCH_ROWS / 32))
-    lea r11,[g_patch_score]
+    lea r11,[g_chunk_score]
     xor ebx,ebx
 .tile_grid:
     mov rdi,[r11+rbx*8]
-    mov [rdi+2*SZ_IB_BUF],eax
+    mov [rdi],eax
     inc ebx
     cmp ebx,N_POS_PATCHES
     jb .tile_grid
@@ -2179,6 +2106,11 @@ forward_one_token:
     cmp esi,[g_n_prompt]
     jae .select
     sub r14d,HEAD_DWORDS
+%ifdef MM_CHUNK_PREFILL
+    cmp byte [g_prefill],2
+    jne .select
+    mov r14d,[g_chunk_dw]
+%endif
 .select:
     cmp byte [g_dump_hidden],0
     jne .debug
@@ -2373,8 +2305,16 @@ replay_diagnostic:
     xor r15d,r15d               ; two reductions per layer
 .scan:
     mov rax,[g_ib_va]
+    mov rdx,[g_kcode_va]
+%ifdef MM_CHUNK_PREFILL
+    cmp byte [g_prefill],2
+    jne .packet
+    mov rax,[g_chunk_ib]
+    mov rdx,[g_chunk_code]
+.packet:
+%endif
     mov rax,[rax + r13*4 + 32]  ; kernel_object on rank zero
-    sub rax,[g_kcode_va]
+    sub rax,rdx
 %ifdef MM_GROUPED_MOE
     cmp eax,KID_GROUP * KSLOT_SIZE
 %else
@@ -2486,10 +2426,16 @@ replay_status_error:
     jmp position_error
 %endif
 sync_error:
-    ; Keep the submitted range until sync succeeds. The scalar IB also
-    ; describes the prefill stream (identical packet order and layer IDs).
+    ; The compact chunk stream has its own packet offsets.
     lea rdi,[g_ib_va]
     lea rsi,[g_kcode_va]
+%ifdef MM_CHUNK_PREFILL
+    cmp byte [g_prefill],2
+    jne .report
+    lea rdi,[g_chunk_ib]
+    lea rsi,[g_chunk_code]
+.report:
+%endif
     mov edx,r12d
     mov ecx,r13d
     mov r8d,N_GPUS

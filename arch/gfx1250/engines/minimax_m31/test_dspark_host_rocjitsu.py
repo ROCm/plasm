@@ -697,12 +697,11 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
             if (desc == g_kcode_va[gpu] + g_dspark_prefill_off + 15u * 4096u) {
                 const uint64_t *args = (const uint64_t *)(uintptr_t)ka;
                 g_ar_recorded[gpu]++;
-                if (gx != 8u * 256u || bx != 256u || lds != 32u)
+                if (gx != 8u * 1536u || bx != 64u || lds != 0u)
                     g_ar_invalid = 1;
-                for (unsigned i = 14; i < 22; ++i)
-                    if (args[i] != 0)
-                        g_ar_invalid = 1;
-                g_ar_end[gpu] = ka + 176u;
+                if (args[13] != g_replay_errors)
+                    g_ar_invalid = 1;
+                g_ar_end[gpu] = ka + 112u;
             }
             uint8_t *p = (uint8_t *)(uintptr_t)(g_rec_va[gpu] + (uint64_t)g_rec_dw[gpu] * 4u);
             memset(p, 0, 64u);
@@ -2305,7 +2304,7 @@ def test_qk_index_rope_fused_bit_exact_1_8_batch_rocjitsu():
 
 
 def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
-    """Verify fused [optional MoE Fold] + Lamport AllReduce + Residual +
+    """Verify shape-selected [optional MoE Fold] + Lamport AllReduce + Residual +
     [optional GemmaRMSNorm] in k_lamport_ar_8gpu_res.asm is bit-identical across
     M=1, M=8, and M=batch and bit-identical to unfused k_moe_fold + AR + k_rmsnorm_gemma."""
     if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
@@ -2321,9 +2320,10 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
     for p in (p1, p8, p_batch, p_fold, p_rms8):
         assert p.exists(), f"Missing {p}"
 
-    # Verify fused kernel descriptor requests 32 B LDS (for 8-wave RMSNorm reduction)
-    lds8 = struct.unpack_from("<I", p8.read_bytes(), 0)[0]
-    assert lds8 == 32, f"Expected 32 B LDS for fused k_lamport_ar_8gpu_res_prefill, got {lds8}"
+    # Only the 256-row stream combines the fold, reduction and norm.
+    for path, rows in ((p1, 1), (p8, 8), (p_batch, batch_rows)):
+        lds, _, args = struct.unpack_from("<III", path.read_bytes())
+        assert (lds, args) == ((32, 176) if rows == 256 else (0, 112))
 
     rng = np.random.default_rng(2026121607)
     H = 6144
@@ -2377,6 +2377,12 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
         k_batch = kfd.load_kernel(p_batch)
         k_fold = kfd.load_kernel(p_fold)
         k_rms8 = kfd.load_kernel(p_rms8)
+        rms = {
+            1: kfd.load_kernel(build_dir / "k_rmsnorm_gemma.bin"),
+            8: k_rms8,
+            batch_rows: kfd.load_kernel(build_dir / "k_rmsnorm_gemma_batch.bin"),
+        }
+        k_fold_batch = kfd.load_kernel(build_dir / "large/k_moe_fold.bin")
 
         b_nw = kfd.alloc(norm_w_bf.nbytes); b_nw.write_array(norm_w_bf)
         b_down = kfd.alloc(moe_down_bf.nbytes); b_down.write_array(moe_down_bf)
@@ -2408,7 +2414,7 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
         kfd.dispatch(k_rms8, ka_rms8, grid_x=8 * 256, block_x=256, lds_bytes=32)
         ref_norm_moe8 = b_ref_norm.read_array(np.uint16, 8 * H).reshape(8, H)
 
-        def run_fused(k_obj, rows, use_moe, use_norm, plan_buf, pair_limit, plan_off, row_offset=0):
+        def run_reduction(k_obj, rows, use_moe, use_norm, plan_buf, pair_limit, plan_off, row_offset=0):
             slot_bytes = RANKS * rows * H * 4
             cur_slot = 0
             clr_slot = 2 * slot_bytes
@@ -2438,7 +2444,18 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
                 (b_mw.va + (row_offset * 64 if rows == 1 else 0)) if use_moe else 0,
                 pair_limit, plan_off,
             )
-            kfd.dispatch(k_obj, ka, grid_x=rows * 256, block_x=256, lds_bytes=32)
+            if rows == 256:
+                kfd.dispatch(k_obj, ka.ljust(176, b"\0"), grid_x=rows * 256, block_x=256, lds_bytes=32)
+            else:
+                if use_moe:
+                    args = struct.pack("<QQQQ", b_in.va, b_down.va, plan_buf.va + 16 * row_offset,
+                                       b_mw.va + 64 * row_offset)
+                    kfd.dispatch(k_fold if rows <= 8 else k_fold_batch, args,
+                                 grid_x=rows * (H // 4), block_x=128, lds_bytes=0)
+                kfd.dispatch(k_obj, ka[:112], grid_x=rows * (H // 4), block_x=64, lds_bytes=0)
+                if use_norm:
+                    args = struct.pack("<QQQII", b_nout.va, b_hid.va, b_nw.va, H, int(EPS_U32))
+                    kfd.dispatch(rms[rows], args, grid_x=rows * 256, block_x=256, lds_bytes=32)
             assert b_to.read_array(np.uint32, 1)[0] == 0, "Unexpected Lamport timeout"
             # Verify clr_slot was fully cleared to SENT
             ibx0_after = inboxes[0].read_array(np.uint32, 3 * RANKS * rows * H).reshape(3, RANKS, rows, H)
@@ -2452,12 +2469,12 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
         # 1) MoE Fold + Lamport AR + RMSNorm across M=1, M=8, M=batch
         hid1_rows, norm1_rows = [], []
         for r in range(8):
-            h1, n1 = run_fused(k1, 1, True, True, b_plan8, 32, 0x840, row_offset=r)
+            h1, n1 = run_reduction(k1, 1, True, True, b_plan8, 32, 0x840, row_offset=r)
             hid1_rows.append(h1[0]); norm1_rows.append(n1[0])
         hid1 = np.stack(hid1_rows, axis=0)
         norm1 = np.stack(norm1_rows, axis=0)
-        hid8, norm8 = run_fused(k8, 8, True, True, b_plan8, 32, 0x840)
-        hid_batch, norm_batch = run_fused(k_batch, batch_rows, True, True, b_plan_batch, 4096, 0x5000)
+        hid8, norm8 = run_reduction(k8, 8, True, True, b_plan8, 32, 0x840)
+        hid_batch, norm_batch = run_reduction(k_batch, batch_rows, True, True, b_plan_batch, 4096, 0x5000)
 
         assert np.array_equal(hid8.view(np.uint32), ref_hid_moe8.view(np.uint32)), "Fused MoE+AR hidden != unfused reference"
         assert np.array_equal(norm8, ref_norm_moe8), "Fused MoE+AR+RMSNorm != unfused k_rmsnorm_gemma"
@@ -2467,16 +2484,16 @@ def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_batch_rocjitsu():
         assert np.array_equal(norm8, norm_batch[:8]), "Normed M=8 != M=batch"
 
         # 2) Attn AR + RMSNorm (no MoE fold) across M=1, M=8, M=batch
-        ah1, an1 = run_fused(k1, 1, False, True, b_plan8, 0, 0, row_offset=0)
-        ah8, an8 = run_fused(k8, 8, False, True, b_plan8, 0, 0)
-        ah_batch, an_batch = run_fused(k_batch, batch_rows, False, True, b_plan_batch, 0, 0)
+        ah1, an1 = run_reduction(k1, 1, False, True, b_plan8, 0, 0, row_offset=0)
+        ah8, an8 = run_reduction(k8, 8, False, True, b_plan8, 0, 0)
+        ah_batch, an_batch = run_reduction(k_batch, batch_rows, False, True, b_plan_batch, 0, 0)
         assert np.array_equal(ah1[0].view(np.uint32), ah8[0].view(np.uint32)), "Attn hidden M=1 != M=8"
         assert np.array_equal(ah8.view(np.uint32), ah_batch[:8].view(np.uint32)), "Attn hidden M=8 != M=batch"
         assert np.array_equal(an1[0], an8[0]), "Attn normed M=1 != M=8"
         assert np.array_equal(an8, an_batch[:8]), "Attn normed M=8 != M=batch"
 
         # 3) Last-layer FFN AR (with MoE fold, no RMSNorm) leaves norm_out untouched
-        lh8, ln8 = run_fused(k8, 8, True, False, b_plan8, 32, 0x840)
+        lh8, ln8 = run_reduction(k8, 8, True, False, b_plan8, 32, 0x840)
         assert np.array_equal(lh8.view(np.uint32), ref_hid_moe8.view(np.uint32)), "Last-layer hidden mismatch"
         assert np.all(ln8 == 0xBEEF), "norm_out written when norm_w == 0"
 
