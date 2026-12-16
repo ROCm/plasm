@@ -1907,6 +1907,153 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
             assert list(got_st[r]) == exp_blk, f"stress sb={sb}: {list(got_st[r])} != {exp_blk}"
 
 
+def _fp4_e2m1_lut() -> np.ndarray:
+    return np.array(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+         -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=np.float32,
+    )
+
+
+def _unpack_mxfp4_f32(w_u8: np.ndarray, s_u8: np.ndarray) -> np.ndarray:
+    lut = _fp4_e2m1_lut()
+    lo = lut[w_u8 & 0xF]
+    hi = lut[(w_u8 >> 4) & 0xF]
+    vals = np.empty((w_u8.shape[0], w_u8.shape[1] * 2), dtype=np.float32)
+    vals[:, 0::2] = lo
+    vals[:, 1::2] = hi
+    scales = np.repeat(np.ldexp(np.float32(1.0), s_u8.astype(np.int32) - 127), 32, axis=1)
+    return vals * scales
+
+
+def test_moe_w4a16_bit_exact_1_8_64_rocjitsu():
+    """Verify software-pipelined B128 k_moe_w4a16 (Gate+Up and Down, M=1, M=8,
+    and MM_CHUNK_MOE M=64) is accurate vs FP32 reference, bit-identical across
+    1/8/64 rows, and uses wide B128 weight loads (no B64 weight loads)."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p_gu8 = build_dir / "k_moe_w4a16.bin"
+    p_dn8 = build_dir / "k_moe_w4a16_dn.bin"
+    p_gu64 = build_dir / "large" / "k_moe_w4a16.bin"
+    p_dn64 = build_dir / "large" / "k_moe_w4a16_dn.bin"
+    for p in (p_gu8, p_dn8, p_gu64, p_dn64):
+        assert p.exists(), f"Missing {p}"
+
+    # Verify k_moe_w4a16.bin uses wide global_load_b128 (zero global_load_b64 in code)
+    code_words = np.frombuffer(p_gu8.read_bytes()[256:], dtype=np.uint32)
+    n_b64 = int(np.sum((code_words & np.uint32(0xFFFFFF80)) == np.uint32(0xEE054000)))
+    assert n_b64 == 0, f"Expected wide B128 weight loads (no global_load_b64), found {n_b64}"
+
+    rng = np.random.default_rng(2026121604)
+    # Test 16 columns (1 WG of entry 0, expert 0) across full K=6144 (GU) and K=3072 (Down)
+    cols = 16
+    M_total = 13
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_gu8 = kfd.load_kernel(p_gu8)
+        k_dn8 = kfd.load_kernel(p_dn8)
+        k_gu64 = kfd.load_kernel(p_gu64)
+        k_dn64 = kfd.load_kernel(p_dn64)
+
+        # --- 1. Gate+Up (K=6144, N=3072, testing columns 0..15) ---
+        K_gu, N_gu = 6144, 3072
+        x_gu_bf = _f32_to_bf16(rng.standard_normal((M_total, K_gu)).astype(np.float32) * 0.15)
+        x_gu_r = _bf16_to_f32(x_gu_bf)
+        wg = rng.integers(0, 256, size=(cols, K_gu // 2), dtype=np.uint8)
+        sg = rng.integers(123, 128, size=(cols, K_gu // 32), dtype=np.uint8)
+        wu = rng.integers(0, 256, size=(cols, K_gu // 2), dtype=np.uint8)
+        su = rng.integers(123, 128, size=(cols, K_gu // 32), dtype=np.uint8)
+        wg_f = _unpack_mxfp4_f32(wg, sg)
+        wu_f = _unpack_mxfp4_f32(wu, su)
+
+        bx_gu = kfd.alloc(x_gu_bf.nbytes); bx_gu.write_array(x_gu_bf)
+        bwg = kfd.alloc(wg.nbytes); bwg.write_array(wg)
+        bsg = kfd.alloc(sg.nbytes); bsg.write_array(sg)
+        bwu = kfd.alloc(wu.nbytes); bwu.write_array(wu)
+        bsu = kfd.alloc(su.nbytes); bsu.write_array(su)
+
+        def run_gu(kernel, rows_list, is_chunk: bool):
+            cnt = len(rows_list)
+            plan = bytearray(128)
+            struct.pack_into("<I", plan, 0, 1)    # n_active = 1
+            struct.pack_into("<II", plan, 64, 0, cnt)  # expert=0, count=cnt
+            struct.pack_into("<I", plan, 64 + 20, 0)   # pair_offset=0
+            if is_chunk:
+                for i, r in enumerate(rows_list):
+                    struct.pack_into("<H", plan, 96 + 2 * i, r)
+            else:
+                padded = list(rows_list) + [rows_list[0]] * (8 - cnt)
+                for i in range(8):
+                    plan[64 + 12 + i] = padded[i]
+            b_plan = kfd.alloc(128); b_plan.write_array(np.frombuffer(plan, dtype=np.uint8))
+            by = kfd.alloc(cnt * N_gu * 2)
+            by.write_array(np.zeros((cnt, N_gu), dtype=np.uint16))
+            ka = struct.pack("<QQQQQQQQ", by.va, bwg.va, bsg.va, bwu.va, bsu.va, bx_gu.va, b_plan.va, 0)
+            lds = 8192 if is_chunk else 4096
+            kfd.dispatch(kernel, ka, grid_x=128, block_x=128, lds_bytes=lds)
+            return by.read_array(np.uint16, cnt * N_gu).reshape(cnt, N_gu)[:, :cols]
+
+        out_gu_1 = run_gu(k_gu8, [2], False)
+        out_gu_8 = run_gu(k_gu8, [0, 2, 4, 5, 7], False)
+        out_gu_64 = run_gu(k_gu64, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], True)
+
+        # Bit-identical across M=1, M=8, and M=64!
+        assert np.array_equal(out_gu_1[0], out_gu_8[1]), "GU M=1 vs M=8 mismatch!"
+        assert np.array_equal(out_gu_1[0], out_gu_64[2]), "GU M=1 vs M=64 mismatch!"
+        for idx8, r in enumerate([0, 2, 4, 5, 7]):
+            assert np.array_equal(out_gu_8[idx8], out_gu_64[r]), f"GU M=8 vs M=64 row {r} mismatch!"
+
+        # Accuracy vs NumPy FP32 SwiGLU-OAI reference
+        g_ref = np.minimum(x_gu_r @ wg_f.T, 7.0)
+        u_ref = np.clip(x_gu_r @ wu_f.T, -7.0, 7.0) + 1.0
+        ref_gu = (g_ref / (1.0 + np.exp(-1.702 * g_ref))) * u_ref
+        got_gu_f = _bf16_to_f32(out_gu_64)
+        cos_gu = float(np.dot(got_gu_f.ravel(), ref_gu.ravel()) / (np.linalg.norm(got_gu_f) * np.linalg.norm(ref_gu)))
+        assert cos_gu > 0.9999, f"GU cos={cos_gu}"
+
+        # --- 2. Down (K=3072, N=6144, testing columns 0..15) ---
+        K_dn, N_dn = 3072, 6144
+        x_dn_bf = _f32_to_bf16(rng.standard_normal((M_total, K_dn)).astype(np.float32) * 0.15)
+        x_dn_r = _bf16_to_f32(x_dn_bf)
+        wd = rng.integers(0, 256, size=(cols, K_dn // 2), dtype=np.uint8)
+        sd = rng.integers(123, 128, size=(cols, K_dn // 32), dtype=np.uint8)
+        wd_f = _unpack_mxfp4_f32(wd, sd)
+
+        bx_dn = kfd.alloc(x_dn_bf.nbytes); bx_dn.write_array(x_dn_bf)
+        bwd = kfd.alloc(wd.nbytes); bwd.write_array(wd)
+        bsd = kfd.alloc(sd.nbytes); bsd.write_array(sd)
+
+        def run_dn(kernel, count: int, pair_off: int, is_chunk: bool):
+            plan = bytearray(128)
+            struct.pack_into("<I", plan, 0, 1)
+            struct.pack_into("<II", plan, 64, 0, count)
+            struct.pack_into("<I", plan, 64 + 20, pair_off)
+            b_plan = kfd.alloc(128); b_plan.write_array(np.frombuffer(plan, dtype=np.uint8))
+            by = kfd.alloc((pair_off + count) * N_dn * 2)
+            by.write_array(np.zeros((pair_off + count, N_dn), dtype=np.uint16))
+            ka = struct.pack("<QQQQQQQQ", by.va, bwd.va, bsd.va, 0, 0, bx_dn.va, b_plan.va, 0)
+            lds = 4096 if is_chunk else 2048
+            kfd.dispatch(kernel, ka, grid_x=128, block_x=128, lds_bytes=lds)
+            return by.read_array(np.uint16, (pair_off + count) * N_dn).reshape(pair_off + count, N_dn)[pair_off:pair_off + count, :cols]
+
+        out_dn_1 = run_dn(k_dn8, 1, 2, False)
+        out_dn_8 = run_dn(k_dn8, 5, 0, False)
+        out_dn_64 = run_dn(k_dn64, 13, 0, True)
+
+        assert np.array_equal(out_dn_1[0], out_dn_8[2]), "Down M=1 vs M=8 mismatch!"
+        assert np.array_equal(out_dn_1[0], out_dn_64[2]), "Down M=1 vs M=64 mismatch!"
+        for r in range(5):
+            assert np.array_equal(out_dn_8[r], out_dn_64[r]), f"Down M=8 vs M=64 row {r} mismatch!"
+
+        ref_dn = x_dn_r @ wd_f.T
+        got_dn_f = _bf16_to_f32(out_dn_64)
+        cos_dn = float(np.dot(got_dn_f.ravel(), ref_dn.ravel()) / (np.linalg.norm(got_dn_f) * np.linalg.norm(ref_dn)))
+        assert cos_dn > 0.9999, f"Down cos={cos_dn}"
+
+
+
 
 
 
