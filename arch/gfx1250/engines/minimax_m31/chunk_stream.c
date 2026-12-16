@@ -95,8 +95,8 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
             x[11] = STRIDE;
             x[12] = 8192 * 4;
             x[13] = 8192;
-            p->grid = p->block = 128;
-            p->lds = 4096;
+            p->grid = p->block = 256;
+            p->lds = 1024;
             break;
         case TOPK:
             put(x, 0, ptr(a, 56));
@@ -104,6 +104,9 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
             put(x, 16, meta);
             x[6] = M;
             x[7] = 8192 * 4;
+            p->grid = M * 32;
+            p->block = 32;
+            p->lds = 0;
             break;
         case PLAN:
             put(x, 0, ptr(a, 0));

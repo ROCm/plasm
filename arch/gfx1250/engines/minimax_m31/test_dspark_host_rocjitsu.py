@@ -1266,8 +1266,8 @@ def test_verify8_split_and_block_crossing_rocjitsu():
                 b_err.va, rows, n_q, n_kv, grid_splits, row_stride_elems * 2, 0,
             )
 
-            kfd.dispatch(k_score, ka_idx, grid_x=rows * score_groups * 256, block_x=256, lds_bytes=32)
-            kfd.dispatch(k_topk, ka_idx, grid_x=rows * 256, block_x=256, lds_bytes=64)
+            kfd.dispatch(k_score, ka_idx, grid_x=score_groups * 256, block_x=256, lds_bytes=512)
+            kfd.dispatch(k_topk, ka_idx, grid_x=rows * 32, block_x=32, lds_bytes=0)
             kfd.dispatch(k_gqa, ka_gqa, grid_x=rows * grid_splits * n_q * 32, block_x=32, lds_bytes=0)
             kfd.dispatch(k_merge, ka_gqa, grid_x=rows * n_q * 32, block_x=32, lds_bytes=0)
 
@@ -1719,6 +1719,193 @@ def test_dspark_synthetic_acceptance_mode(dspark_lib):
         ctypes.byref(st), draft, target, 200, ctypes.byref(seq_v), ctypes.byref(res)
     )
     assert res.accepted == 1 and list(res.emitted_tokens[:2]) == [10, 999]
+
+
+def _ref_topk15(scores_row: np.ndarray, sb: int) -> list[int]:
+    # Exact descending score, ascending blk_id tie-break + mandatory causal block sb
+    order = sorted(range(sb), key=lambda b: (-float(scores_row[b]), b))
+    return order[:15] + [sb]
+
+
+def test_index_score_and_topk_fast_exact_rocjitsu():
+    """Verify zero-serial-barrier 8-wave WMMA k_index_score (M=1, M=8, M=64) and
+    zero-barrier 1-wave/row streaming k_index_topk (M=1, M=8, M=64, B up to 2500
+    with multi-slice merge and deliberate ties) produce exact same selected blocks."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p_sc1 = build_dir / "k_index_score.bin"
+    p_sc8 = build_dir / "k_index_score_prefill.bin"
+    p_sc64 = build_dir / "k_index_score_wmma.bin"
+    p_tk1 = build_dir / "k_index_topk.bin"
+    p_tk8 = build_dir / "k_index_topk_prefill.bin"
+    p_tk64 = build_dir / "k_index_topk_chunk.bin"
+    for p in (p_sc1, p_sc8, p_sc64, p_tk1, p_tk8, p_tk64):
+        assert p.exists(), f"Missing {p}"
+
+    # Verify new zero-LDS topk and low-LDS score kernel descriptors (bytes 0..63)
+    # group_segment_fixed_size sits at offset +0 in AMDGPU HSA kernel descriptor
+    tk8_lds = struct.unpack_from("<I", p_tk8.read_bytes(), 0)[0]
+    tk64_lds = struct.unpack_from("<I", p_tk64.read_bytes(), 0)[0]
+    sc64_lds = struct.unpack_from("<I", p_sc64.read_bytes(), 0)[0]
+    assert tk8_lds == 0, f"Expected 0 LDS for 1-wave/row k_index_topk_prefill, got {tk8_lds}"
+    assert tk64_lds == 0, f"Expected 0 LDS for 1-wave/row k_index_topk_chunk, got {tk64_lds}"
+    assert sc64_lds == 1024, f"Expected 1024 B LDS for 8-wave zero-serial k_index_score_wmma, got {sc64_lds}"
+
+    rng = np.random.default_rng(2026121603)
+    row_stride_elems = 6144   # MM_ROW_BYTES / 2
+    score_stride_elems = 8192 # MM_SCORE_BYTES / 4
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_sc1 = kfd.load_kernel(p_sc1)
+        k_sc8 = kfd.load_kernel(p_sc8)
+        k_sc64 = kfd.load_kernel(p_sc64)
+        k_tk1 = kfd.load_kernel(p_tk1)
+        k_tk8 = kfd.load_kernel(p_tk8)
+        k_tk64 = kfd.load_kernel(p_tk64)
+
+        # 1. End-to-end M=8 (block-crossing at 2044 and 2172) + M=1 exact score -> topk
+        n_blks = 20
+        ik_f32 = rng.standard_normal((n_blks, 128, 128)).astype(np.float32) * 0.25
+        ik_bf = _f32_to_bf16(ik_f32)
+        ik_r = _bf16_to_f32(ik_bf)
+        iq8_buf = np.zeros((8, row_stride_elems), dtype=np.uint16)
+        iq8_bf = _f32_to_bf16(rng.standard_normal((8, 128)).astype(np.float32) * 0.25)
+        iq8_buf[:, :128] = iq8_bf
+        iq8_r = _bf16_to_f32(iq8_bf)
+
+        b_iq = kfd.alloc(iq8_buf.nbytes); b_iq.write_array(iq8_buf)
+        b_ik = kfd.alloc(ik_bf.nbytes); b_ik.write_array(ik_bf)
+        b_sc = kfd.alloc(8 * score_stride_elems * 4)
+        b_blk = kfd.alloc(8 * 16 * 4)
+
+        # Reference FP32 block scores [8, n_blks]
+        ref_sc8 = np.zeros((8, n_blks), dtype=np.float32)
+        for b in range(n_blks):
+            dots = iq8_r @ ik_r[b].T  # [8, 128]
+            ref_sc8[:, b] = np.max(dots, axis=1)
+
+        for start_pos in (2044, 2172, 2432):
+            last_sb = (start_pos + 7) >> 7
+            b_sc.write_array(np.full((8, score_stride_elems), -999.0, dtype=np.float32))
+            b_blk.write_array(np.full((8, 16), 0xDEAD, dtype=np.uint32))
+            # 88-byte GQA kernarg: +32=pos, +56=blocks, +64=iq, +72=ik, +80=scores
+            ka = bytearray(88)
+            struct.pack_into("<I", ka, 32, start_pos)
+            struct.pack_into("<QQQQ", ka, 56, b_blk.va, b_iq.va, b_ik.va, b_sc.va)
+            kfd.dispatch(k_sc8, bytes(ka), grid_x=last_sb * 256, block_x=256, lds_bytes=512)
+            kfd.dispatch(k_tk8, bytes(ka), grid_x=8 * 32, block_x=32, lds_bytes=0)
+
+            got_sc = b_sc.read_array(np.float32, 8 * score_stride_elems).reshape(8, score_stride_elems)
+            got_blk = b_blk.read_array(np.uint32, 8 * 16).reshape(8, 16)
+            for r in range(8):
+                sb = (start_pos + r) >> 7
+                if sb < 16:
+                    assert np.all(got_sc[r, :last_sb] == -999.0), f"M=8 dense row {r} touched scores"
+                    assert np.all(got_blk[r] == 0xDEAD), f"M=8 dense row {r} touched blocks"
+                else:
+                    diff = float(np.max(np.abs(got_sc[r, :sb] - ref_sc8[r, :sb])))
+                    assert diff < 1e-4, f"M=8 start={start_pos} row={r}: score diff={diff}"
+                    if sb < last_sb:
+                        assert got_sc[r, sb] == -999.0, f"M=8 row {r} wrote past sb={sb}"
+                    exp_blk = _ref_topk15(got_sc[r], sb)
+                    assert list(got_blk[r]) == exp_blk, f"M=8 start={start_pos} row={r}: {list(got_blk[r])} != {exp_blk}"
+
+        # M=1 scalar check at pos=2432 (sb=19)
+        b_sc.write_array(np.full((8, score_stride_elems), -999.0, dtype=np.float32))
+        b_blk.write_array(np.full((8, 16), 0xDEAD, dtype=np.uint32))
+        ka1 = bytearray(88)
+        struct.pack_into("<I", ka1, 32, 2432)
+        struct.pack_into("<QQQQ", ka1, 56, b_blk.va, b_iq.va, b_ik.va, b_sc.va)
+        kfd.dispatch(k_sc1, bytes(ka1), grid_x=19 * 256, block_x=256, lds_bytes=512)
+        kfd.dispatch(k_tk1, bytes(ka1), grid_x=32, block_x=32, lds_bytes=0)
+        got_sc1 = b_sc.read_array(np.float32, score_stride_elems)
+        got_blk1 = b_blk.read_array(np.uint32, 16)
+        assert float(np.max(np.abs(got_sc1[:19] - ref_sc8[0, :19]))) < 1e-4
+        assert list(got_blk1) == _ref_topk15(got_sc1, 19)
+
+        # 2. M=64 chunk score (8-wave, 32 Q/WG, mixed dense/sparse + paged block_table) -> topk
+        M64 = 64
+        iq64_buf = np.zeros((M64, row_stride_elems), dtype=np.uint16)
+        iq64_bf = _f32_to_bf16(rng.standard_normal((M64, 128)).astype(np.float32) * 0.25)
+        iq64_buf[:, :128] = iq64_bf
+        iq64_r = _bf16_to_f32(iq64_bf)
+
+        # Paged block_table: permute physical blocks!
+        perm = rng.permutation(n_blks).astype(np.uint32)
+        b_iq64 = kfd.alloc(iq64_buf.nbytes); b_iq64.write_array(iq64_buf)
+        b_sc64 = kfd.alloc(M64 * score_stride_elems * 4)
+        b_blk64 = kfd.alloc(M64 * 16 * 4)
+        b_meta = kfd.alloc(M64 * 16)
+        b_bt = kfd.alloc(n_blks * 4); b_bt.write_array(perm)
+
+        # Rows 0..19 have sb=15 (dense), rows 20..44 have sb=18, rows 45..63 have sb=19
+        meta = np.zeros((M64, 4), dtype=np.uint32)
+        for r in range(M64):
+            sb = 15 if r < 20 else (18 if r < 45 else 19)
+            meta[r] = [sb * 128, 0, sb, 61]
+        b_meta.write_array(meta)
+        b_sc64.write_array(np.full((M64, score_stride_elems), -999.0, dtype=np.float32))
+        b_blk64.write_array(np.full((M64, 16), 0xDEAD, dtype=np.uint32))
+
+        ka_sc64 = struct.pack(
+            "<QQQQQIIIIII",
+            b_iq64.va, b_ik.va, b_sc64.va, b_meta.va, b_bt.va,
+            M64, row_stride_elems * 2, score_stride_elems * 4, 19, n_blks, 0,
+        )
+        # 2 q-tiles of 32 rows * 19 blocks * 256 threads
+        kfd.dispatch(k_sc64, ka_sc64, grid_x=(M64 // 32) * 19 * 256, block_x=256, lds_bytes=1024)
+        ka_tk64 = struct.pack(
+            "<QQQII",
+            b_blk64.va, b_sc64.va, b_meta.va, M64, score_stride_elems * 4,
+        )
+        kfd.dispatch(k_tk64, ka_tk64, grid_x=M64 * 32, block_x=32, lds_bytes=0)
+
+        got_sc64 = b_sc64.read_array(np.float32, M64 * score_stride_elems).reshape(M64, score_stride_elems)
+        got_blk64 = b_blk64.read_array(np.uint32, M64 * 16).reshape(M64, 16)
+        for r in range(M64):
+            sb = int(meta[r, 2])
+            if sb < 16:
+                assert np.all(got_sc64[r, :19] == -999.0)
+                assert np.all(got_blk64[r] == 0xDEAD)
+            else:
+                ref_r = np.array([float(np.max(iq64_r[r] @ ik_r[perm[b]].T)) for b in range(sb)], dtype=np.float32)
+                diff = float(np.max(np.abs(got_sc64[r, :sb] - ref_r)))
+                assert diff < 1e-4, f"M=64 row={r} sb={sb}: score diff={diff}"
+                if sb < 19:
+                    assert got_sc64[r, sb] == -999.0
+                exp_blk = _ref_topk15(got_sc64[r], sb)
+                assert list(got_blk64[r]) == exp_blk, f"M=64 row={r}: {list(got_blk64[r])} != {exp_blk}"
+
+        # 3. Stress k_index_topk_chunk across B={16, 64, 256, 1024, 1025, 2500}
+        #    with deliberate exact ties across lanes, chunks, and 1024-block slice boundaries!
+        sb_cases = [16, 17, 64, 256, 1024, 1025, 2500]
+        M_st = len(sb_cases)
+        sc_st = rng.standard_normal((M_st, score_stride_elems)).astype(np.float32) - 2.0
+        meta_st = np.zeros((M_st, 4), dtype=np.uint32)
+        for r, sb in enumerate(sb_cases):
+            meta_st[r] = [sb * 128, 0, sb, 61]
+            # Inject exact ties (same value 5.0f) at multiple block IDs including > 1024!
+            tie_ids = [b for b in (0, 3, 31, 32, 35, 511, 1023, 1024, 1027, 2048, sb - 1) if b < sb]
+            for b in tie_ids[:8]:
+                sc_st[r, b] = 5.0
+            # Higher unique value near the end (tests multi-slice replacement)
+            sc_st[r, sb - 1] = 9.5
+            # Guard garbage past sb must be ignored!
+            sc_st[r, sb:sb + 64] = 9999.0
+
+        b_sc_st = kfd.alloc(sc_st.nbytes); b_sc_st.write_array(sc_st)
+        b_meta_st = kfd.alloc(meta_st.nbytes); b_meta_st.write_array(meta_st)
+        b_blk_st = kfd.alloc(M_st * 16 * 4)
+        b_blk_st.write_array(np.full((M_st, 16), 0xDEAD, dtype=np.uint32))
+        ka_st = struct.pack("<QQQII", b_blk_st.va, b_sc_st.va, b_meta_st.va, M_st, score_stride_elems * 4)
+        kfd.dispatch(k_tk64, ka_st, grid_x=M_st * 32, block_x=32, lds_bytes=0)
+        got_st = b_blk_st.read_array(np.uint32, M_st * 16).reshape(M_st, 16)
+        for r, sb in enumerate(sb_cases):
+            exp_blk = _ref_topk15(sc_st[r], sb)
+            assert list(got_st[r]) == exp_blk, f"stress sb={sb}: {list(got_st[r])} != {exp_blk}"
+
 
 
 
