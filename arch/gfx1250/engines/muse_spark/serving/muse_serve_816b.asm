@@ -202,6 +202,7 @@ s_http_hdr_end:     db 13,10,13,10,0
 s_http_404:         db 'HTTP/1.1 404 Not Found',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 27',13,10,13,10,'{"error":"route not found"}',0
 s_http_400:         db 'HTTP/1.1 400 Bad Request',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 25',13,10,13,10,'{"error":"bad json body"}',0
 s_http_shutdown_ok: db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 26',13,10,13,10,'{"status":"shutting_down"}',0
+s_http_flush_busy:  db 'HTTP/1.1 409 Conflict',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 28',13,10,13,10,'{"error":"requests pending"}',0
 s_http_flush_ok:    db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 15',13,10,13,10,'{"status":"ok"}',0
 s_http_v1_models:   db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 94',13,10,13,10,'{"object":"list","data":[{"id":"amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4","object":"model"}]}',0
 s_http_model_info:  db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 79',13,10,13,10,'{"model_path":"amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4","is_generation":true}',0
@@ -1649,9 +1650,29 @@ sv_poll_epoll:
     call    sv_startswith
     test    eax, eax
     jz      .chk_shutdown_real
+    ; Polling can also happen inside a running batch or legacy decode.
+    ; A legacy request remains queued throughout its private decode loop.
+    ; A disconnected client can leave a stale scheduler count. Check
+    ; connection ownership, including requests still waiting for pages.
+    cmp     dword [sv_cb_active_cnt], 0
+    jne     .flush_busy
+    lea     rdx, [sv_conns]
+    mov     ecx, SV_MAX_CONNS
+.flush_scan:
+    cmp     dword [rdx + ConnMeta.state], CONN_QUEUED
+    je      .flush_busy
+    cmp     dword [rdx + ConnMeta.state], CONN_CB_ACTIVE
+    je      .flush_busy
+    add     rdx, ConnMeta_size
+    dec     ecx
+    jnz     .flush_scan
     call    sv_reset_cache
-    mov     edi, [rbx + ConnMeta.fd]
     lea     rsi, [s_http_flush_ok]
+    jmp     .flush_reply
+.flush_busy:
+    lea     rsi, [s_http_flush_busy]
+.flush_reply:
+    mov     edi, [rbx + ConnMeta.fd]
     call    sv_write_cstr
     mov     edi, r15d
     call    sv_close_conn
