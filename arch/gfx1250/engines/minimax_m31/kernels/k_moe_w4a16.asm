@@ -1,6 +1,6 @@
 ; SPX routed experts, W4A16. One 128-thread block per plan entry and
-; 16 output columns. Four waves split K. Read the native checkpoint
-; layout with 16-byte global_load_b128 weight loads, software-pipelined
+; 16 output columns. Four waves split K. The loader packs each
+; 16-column panel for contiguous B128 loads, software-pipelined
 ; across K-iterations so the next iteration's weights and scales overlap
 ; with the current iteration's unpack and WMMA.
 ; Kernarg {out, W, S, Wup, Sup, x, plan, reserved}. Down ignores Wup/Sup.
@@ -47,7 +47,7 @@ bits 64
 %endmacro
 
 ; Issue 16-byte weight loads + scale load(s) for one K=128 stage (0 or 1),
-; then advance W and S pointers by STEP/2 and STEP/32.
+; then advance W and S by 16*STEP/2 and 16*STEP/32 bytes.
 ; Stage 0 -> sbuf=v[24:25], wbuf=v[32:47]; Stage 1 -> sbuf=v[26:27], wbuf=v[48:63].
 %macro ISSUE_WS 1
     %assign _ws_sb (24 + 2*(%1))
@@ -57,16 +57,16 @@ bits 64
     R4_GLOBAL_LOAD_B32  _ws_sb+1, 7, 12, 0
 %endif
     R4_GLOBAL_LOAD_B128 _ws_wb,   6, 6, 0
-    R4_GLOBAL_LOAD_B128 _ws_wb+4, 6, 6, 16
+    R4_GLOBAL_LOAD_B128 _ws_wb+4, 6, 6, 512
 %ifndef DOWN
     R4_GLOBAL_LOAD_B128 _ws_wb+8,  6, 10, 0
-    R4_GLOBAL_LOAD_B128 _ws_wb+12, 6, 10, 16
+    R4_GLOBAL_LOAD_B128 _ws_wb+12, 6, 10, 512
 %endif
     ADD_BASE 6, 31
-    ADD_BASE 8, R_IMM(STEP/32)
+    ADD_BASE 8, 44
 %ifndef DOWN
     ADD_BASE 10, 31
-    ADD_BASE 12, R_IMM(STEP/32)
+    ADD_BASE 12, 44
 %endif
 %endmacro
 
@@ -101,36 +101,9 @@ bits 64
         %rep PROJS
             %assign _dst (96 + (_i & 1) * (8 * PROJS) + 8 * _p)
             %assign _pw (_wb + 8 * _p)
-            ; Extract each half-wave's 8 FP4 bytes from the 16-byte B128 weight loads.
-            ; VCC holds (l_half == 0) throughout the K-loop.
-            %if _i == 0
-                R4_DS_BPERMUTE_B32   30, 5, _pw+2
-                R4_DS_BPERMUTE_B32   31, 5, _pw+3
-                R4_S_WAIT_DSCNT      0
-                R4_V_CNDMASK_B32_E32 30, R_VSRC(30), _pw+0
-                R4_V_CNDMASK_B32_E32 31, R_VSRC(31), _pw+1
-            %elif _i == 1
-                R4_DS_BPERMUTE_B32   30, 5, _pw+6
-                R4_DS_BPERMUTE_B32   31, 5, _pw+7
-                R4_S_WAIT_DSCNT      0
-                R4_V_CNDMASK_B32_E32 30, R_VSRC(30), _pw+4
-                R4_V_CNDMASK_B32_E32 31, R_VSRC(31), _pw+5
-            %elif _i == 2
-                R4_DS_BPERMUTE_B32   30, 5, _pw+0
-                R4_DS_BPERMUTE_B32   31, 5, _pw+1
-                R4_S_WAIT_DSCNT      0
-                R4_V_CNDMASK_B32_E32 30, R_VSRC(_pw+2), 30
-                R4_V_CNDMASK_B32_E32 31, R_VSRC(_pw+3), 31
-            %else
-                R4_DS_BPERMUTE_B32   30, 5, _pw+4
-                R4_DS_BPERMUTE_B32   31, 5, _pw+5
-                R4_S_WAIT_DSCNT      0
-                R4_V_CNDMASK_B32_E32 30, R_VSRC(_pw+6), 30
-                R4_V_CNDMASK_B32_E32 31, R_VSRC(_pw+7), 31
-            %endif
             R4_V_PERM_B32 28+_p, R_VSRC(_sb+_p), R_VSRC(_sb+_p), 40+_i
-            UNPACK8 _dst,   30, 28+_p
-            UNPACK8 _dst+4, 31, 28+_p
+            UNPACK8 _dst,   _pw+2*_i, 28+_p
+            UNPACK8 _dst+4, _pw+2*_i+1, 28+_p
             %assign _p _p+1
         %endrep
         R4_S_WAIT_LOADCNT (_tail + (3 - _i) * 2)
@@ -146,7 +119,10 @@ bits 64
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 64, (LDS_PER_PROJ*PROJS), VGPR_COUNT, 0, 0x80
-times (256-64) db 0
+%include "moe_layout.inc"
+times (MM_EXPERT_TAG_OFFSET - ($-$$)) db 0
+dd MM_EXPERT_LAYOUT
+times (256 - ($-$$)) db 0
     R4_S_MOV_B32 2, S_TTMP9
     R4_S_LOAD_B256 4, 0, 0
     R4_S_LOAD_B256 12, 0, 32
@@ -206,13 +182,19 @@ times (256-64) db 0
     R4_S_MOV_B32_LIT 28, N
     R4_S_MUL_I32 28, 20, 28
     R4_V_ADD_NC_U32_E32 5, 28, 2
-    R4_S_MOV_B32_LIT 29, K/2
-    R4_V_MUL_LO_U32 6, R_VSRC(5), 29
-    R4_V_LSHLREV_B32_E32 7, R_IMM(6), 1
-    R4_V_ADD_NC_U32_E32 6, R_VSRC(7), 6
+    ; v6 = panel base + wave * 1024 + lane * 16. v7 indexes the
+    ; corresponding 64-byte scale panel, shared by the half-waves.
+    R4_V_LSHRREV_B32_E32 6, R_IMM(4), 5
+    R4_S_MOV_B32_LIT 29, 16*K/2
+    R4_V_MUL_LO_U32 6, R_VSRC(6), 29
+    R4_V_LSHLREV_B32_E32 5, R_IMM(10), 1
+    R4_V_ADD_NC_U32_E32 6, R_VSRC(5), 6
     R4_V_LSHRREV_B32_E32 7, R_IMM(4), 6
-    ; Wide B128 weight offset: l_half=0 -> +0 (bytes 0..31), l_half=16 -> +32 (bytes 32..63).
-    R4_V_LSHLREV_B32_E32 5, R_IMM(1), 4
+    R4_V_AND_B32_E32 5, R_IMM(15), 0
+    R4_V_LSHLREV_B32_E32 5, R_IMM(2), 5
+    R4_V_ADD_NC_U32_E32 7, R_VSRC(5), 7
+    R4_V_AND_B32_E32 5, R_IMM(31), 0
+    R4_V_LSHLREV_B32_E32 5, R_IMM(4), 5
     R4_V_ADD_NC_U32_E32 6, R_VSRC(5), 6
     R4_S_MOV_B32_LIT 29, K*2
     R4_V_MUL_LO_U32 3, R_VSRC(3), 29
@@ -220,17 +202,13 @@ times (256-64) db 0
     R4_V_ADD_NC_U32_E32 3, R_VSRC(5), 3
     R4_V_LSHLREV_B32_E32 5, R_IMM(1), 4
     R4_V_ADD_NC_U32_E32 3, R_VSRC(5), 3
-    ; v5 = ((lane ^ 16) << 2) for cross-half ds_bpermute; VCC = (l_half == 0).
-    R4_V_AND_B32_E32 5, R_IMM(31), 0
-    R4_V_XOR_B32_E32 5, R_IMM(16), 5
-    R4_V_LSHLREV_B32_E32 5, R_IMM(2), 5
-    R4_V_CMP_EQ_U32_E32 R_IMM(0), 4
     R4_S_MOV_B32 40, R_IMM(0)
     R4_S_MOV_B32_LIT 41, 0x01010101
     R4_S_MOV_B32_LIT 42, 0x02020202
     R4_S_MOV_B32_LIT 43, 0x03030303
     R4_S_MOV_B32 30, R_IMM((K/STEP)/2)
-    R4_S_MOV_B32_LIT 31, STEP/2
+    R4_S_MOV_B32_LIT 44, 16*STEP/32
+    R4_S_MOV_B32_LIT 31, 16*STEP/2
     R4_S_MOV_B32_LIT 32, STEP*2
     %assign i 0
     %rep 8*PROJS

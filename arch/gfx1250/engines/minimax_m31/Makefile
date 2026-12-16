@@ -171,6 +171,10 @@ $(BUILD)/.strict_isa: FORCE | $(BUILD)
 
 $(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.dspark minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
+$(BUILD)/safetensors_minimax.o: $(BUILD)/.grouped_moe moe_pack.inc moe_layout.inc
+$(BUILD)/minimax_main.o $(BUILD)/attention_main.o: moe_layout.inc
+$(BUILD)/k_moe_w4a16.bin $(BUILD)/k_moe_w4a16_dn.bin: moe_layout.inc
+$(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc
 
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
@@ -312,7 +316,7 @@ $(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
 	    --localize-symbol=kfd_mgpu_sync_all $< $@
 
 $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -DMM_GROUPED_MOE=$(GROUPED_MOE) -c $< -o $@
 
 $(BUILD)/check_replay.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -c $< -o $@

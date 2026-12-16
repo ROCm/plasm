@@ -2004,6 +2004,10 @@ def test_moe_w4a16_bit_exact_1_8_64_rocjitsu():
         su = rng.integers(123, 128, size=(cols, K_gu // 32), dtype=np.uint8)
         wg_f = _unpack_mxfp4_f32(wg, sg)
         wu_f = _unpack_mxfp4_f32(wu, su)
+        from test_grouped_moe_rocjitsu import _pack_expert
+
+        wg, sg = _pack_expert(wg, sg)
+        wu, su = _pack_expert(wu, su)
 
         bx_gu = kfd.alloc(x_gu_bf.nbytes); bx_gu.write_array(x_gu_bf)
         bwg = kfd.alloc(wg.nbytes); bwg.write_array(wg)
@@ -2057,6 +2061,7 @@ def test_moe_w4a16_bit_exact_1_8_64_rocjitsu():
         wd = rng.integers(0, 256, size=(cols, K_dn // 2), dtype=np.uint8)
         sd = rng.integers(123, 128, size=(cols, K_dn // 32), dtype=np.uint8)
         wd_f = _unpack_mxfp4_f32(wd, sd)
+        wd, sd = _pack_expert(wd, sd)
 
         bx_dn = kfd.alloc(x_dn_bf.nbytes); bx_dn.write_array(x_dn_bf)
         bwd = kfd.alloc(wd.nbytes); bwd.write_array(wd)

@@ -47,6 +47,8 @@ extern dspark_validate_synth_args
 extern st_load_dspark_shard
 %endif
 extern st_load_model_dir
+extern st_expert_layout
+%include "moe_layout.inc"
 extern st_get_layer
 extern st_print_stats
 extern g_embed_tokens_vram
@@ -434,6 +436,7 @@ s_banner:           db '[minimax-m31] gfx1250 SPX TP4/EP4',10,0
 s_banner:           db '[minimax-m31] gfx1250 DPX TP8/EP8',10,0
 %endif
 s_err_kfd:          db '[minimax-m31] FATAL: kfd_mgpu_init failed',10,0
+s_err_layout:       db '[minimax-m31] FATAL: incompatible expert weight layout',10,0
 s_err_st:           db '[minimax-m31] FATAL: safetensors load failed',10,0
 s_err_code:         db '[minimax-m31] FATAL: kernel image readback mismatch',10,0
 s_err_alloc:        db '[minimax-m31] FATAL: VRAM/GTT alloc failed',10,0
@@ -2474,6 +2477,34 @@ fatal:
     syscall
 
 _start:
+    ; Reject mixed objects before opening any device or loading the model.
+%ifdef MM_GROUPED_MOE
+    mov eax,MM_EXPERT_LAYOUT
+    cmp [kbin_moe_gu + MM_EXPERT_TAG_OFFSET],eax
+    jne .layout_error
+    cmp [kbin_moe_dn + MM_EXPERT_TAG_OFFSET],eax
+    jne .layout_error
+%macro CHECK_EXPERT_STREAM 1
+    cmp [%1 + KID_MOE_GU_MXFP4 * KSLOT_SIZE + MM_EXPERT_TAG_OFFSET],eax
+    jne .layout_error
+    cmp [%1 + KID_MOE_DN_MXFP4 * KSLOT_SIZE + MM_EXPERT_TAG_OFFSET],eax
+    jne .layout_error
+%endmacro
+    CHECK_EXPERT_STREAM prefill_code
+%ifdef MM_CHUNK_PREFILL
+    CHECK_EXPERT_STREAM tile_code
+%endif
+%else
+    xor eax,eax
+%endif
+    cmp [st_expert_layout],eax
+    je .layout_ok
+.layout_error:
+    lea rdi,[s_err_layout]
+    call write_cstr
+    mov edi,1
+    jmp .exit
+.layout_ok:
     mov r12,[rsp]               ; argc
     lea r13,[rsp+8]             ; argv
 

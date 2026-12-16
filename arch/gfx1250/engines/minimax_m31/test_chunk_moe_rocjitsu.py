@@ -10,7 +10,7 @@ import pytest
 
 from tests.rocjitsu.harness import RocjitsuKFD
 
-BUILD = Path(__file__).resolve().parent / "build" / "large"
+BUILD = Path(os.environ.get("MINIMAX_DSPARK_BUILD", Path(__file__).resolve().parent / "build")) / "large"
 
 
 @pytest.fixture(scope="module")
