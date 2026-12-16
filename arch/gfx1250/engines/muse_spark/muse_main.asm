@@ -7827,9 +7827,52 @@ muse_forward_b8:
 ; ============================================================================
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
+%ifdef MS_SPX_TP4
+section .data
+align 4
+global cb_s3_mode
+cb_s3_mode: dd 0
+s3_key: db 'PLASM_S3='
+s3_len equ $-s3_key
+section .text
+s3_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [s3_key]
+    mov ecx, s3_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 2
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [cb_s3_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+%ifdef MS_SPX_TP4
+    lea rdi, [rsp + rbx*8 + 16]
+    call s3_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str

@@ -190,7 +190,17 @@ default rel
 %define CK_XGMI_BARRIER         90
 %define CK_SWIGLU               91
 %define CK_LMHEAD_ARGMAX        92
+%ifdef MS_SPX_TP4
+%define CK_S3                   93
+%define CK_COUNT                94
+; TP4 uses zero-copy block tables. Reserve two 12 KiB slices of that unused
+; space. Each list is at most 576 * 16 bytes. Keep the SWA list intact.
+%define CB_SM_S3_EDGE           0x22000
+%define CB_SM_S3_BODY           0x25000
+extern cb_s3_mode
+%else
 %define CK_COUNT                93
+%endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
 
@@ -436,9 +446,18 @@ cb_kname_tbl:
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
+%ifdef MS_SPX_TP4
+    dq kn_cb_s3
+kn_cb_s3: db 'k_cb_gqa_prefill64_fp8.bin',0
+%endif
 
 section .bss
 alignb 64
+%ifdef MS_SPX_TP4
+cb_s3_plan:         resq 1
+cb_s3_part:         resd 1
+alignb 64
+%endif
 cb_inited:          resd 1
 cb_barrier_step:    resd 1
 cb_barrier_flags:   resq 1          ; 4 KiB coherent GTT
@@ -505,6 +524,119 @@ cb_get_ws:
     ret
 
 ; cb_get_kern(edi = g, esi = kid) -> rax = kern_va
+%ifdef MS_SPX_TP4
+; rdi = source descriptors, rsi = CK64 list, rdx = S3 list,
+; ecx = number of descriptors, r8d = M, r9 = number of decode requests.
+; Return group count in high dword, CK64 tile count in low. Zero uses stock.
+; Lists are invisible to dispatch until the complete partition is valid.
+cb_partition_s3:
+    xor     eax, eax
+    cmp     r8d, 1024
+    jb      .out
+    cmp     r8d, 4096
+    ja      .out
+    cmp     ecx, 576
+    ja      .out
+    mov     ecx, ecx
+    cmp     r9, rcx
+    ja      .out
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    xor     r10d, r10d             ; tiles consumed
+    xor     r11d, r11d             ; rows consumed
+    xor     r12d, r12d             ; number of CK64 tiles
+    xor     r13d, r13d             ; number of S3 groups
+.next:
+    cmp     r10d, ecx
+    jae     .finish
+    cmp     [rdi], r11d
+    jne     .fallback
+    cmp     r10d, r9d
+    jb      .one
+    lea     eax, [r10 + 8]
+    cmp     eax, ecx
+    ja      .one
+    mov     r14d, [rdi + 4]        ; first sequence position
+    cmp     r14d, 16384
+    jb      .one
+    test    r14d, 63
+    jnz     .one
+    cmp     r14d, (1064960 - 64)
+    ja      .fallback
+    mov     r15d, [rdi + 8]
+    cmp     r15d, 64
+    jae     .fallback
+    xor     eax, eax
+.verify:
+    cmp     dword [rdi + rax + 12], 8
+    jne     .one
+    cmp     [rdi + rax + 8], r15d
+    jne     .one
+    push    rdx
+    mov     edx, eax
+    shr     edx, 1                 ; descriptor byte offset / 2 = token delta
+    add     edx, r11d
+    cmp     [rdi + rax], edx
+    jne     .bad_offset
+    sub     edx, r11d
+    add     edx, r14d
+    cmp     [rdi + rax + 4], edx
+    pop     rdx
+    jne     .one
+    add     eax, 16
+    cmp     eax, 128
+    jb      .verify
+    ; Copy all eight original descriptors, without renumbering token offsets.
+    %assign _i 0
+    %rep 8
+        movdqu xmm0, [rdi + _i*16]
+        movdqu [rdx + _i*16], xmm0
+        %assign _i _i+1
+    %endrep
+    add     rdi, 128
+    add     rdx, 128
+    add     r10d, 8
+    add     r11d, 64
+    inc     r13d
+    jmp     .next
+.one:
+    mov     eax, [rdi + 12]
+    test    eax, eax
+    jz      .fallback
+    cmp     eax, 8
+    ja      .fallback
+    movdqu  xmm0, [rdi]
+    movdqu  [rsi], xmm0
+    add     rdi, 16
+    add     rsi, 16
+    inc     r10d
+    add     r11d, eax
+    inc     r12d
+    jmp     .next
+.finish:
+    cmp     r11d, r8d
+    jne     .fallback
+    cmp     r13d, 12
+    jb      .fallback
+    mov     eax, r13d
+    shl     rax, 32
+    or      rax, r12
+    jmp     .restore
+.bad_offset:
+    pop     rdx
+.fallback:
+    xor     eax, eax
+.restore:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+.out:
+    ret
+%endif
+
 cb_get_kern:
     imul    eax, edi, CK_COUNT
     add     eax, esi
@@ -798,8 +930,13 @@ cb_load_kern_one:
     je      .name_ok
     lea     r12, [kn_cb_33_remap]
 .name_ok:
+%ifdef MS_SPX_TP4
+    cmp     edi, CK_S3
+    je      .serving_dir
+%endif
     cmp     edi, CK_SERVING_COUNT
     jge     .try_kern_dir
+.serving_dir:
 
     ; Serving kernel: try serving/build/<name>, fallback build/<name>
     lea     rdi, [cb_path_buf]
@@ -4048,6 +4185,20 @@ muse_cb_forward_816b:
     jmp     .msp_lp
 .msp_done:
     mov     [cb_max_seq_pos], edx
+    mov     qword [cb_s3_plan], 0
+    cmp     dword [cb_s3_mode], 0
+    je      .plan_done
+    cmp     dword [cb_fp8_kv_enabled], 0
+    je      .plan_done
+    mov     rdi, [r12 + CbFwdArgs.attn_tiles]
+    lea     rsi, [r13 + CB_SM_S3_EDGE]
+    lea     rdx, [r13 + CB_SM_S3_BODY]
+    mov     ecx, [rsp + 12]
+    mov     r8d, [rsp + 8]
+    mov     r9, [r12 + CbFwdArgs.n_decode_reqs]
+    call    cb_partition_s3
+    mov     [cb_s3_plan], rax
+.plan_done:
 %endif
 
 %ifdef MS_SPX_TP4
@@ -4689,8 +4840,25 @@ muse_cb_forward_816b:
 .gqa_fp8_sp1:
     mov     r13d, 1
 .gqa_fp8_ns_ok:
-    mov     edi, ebx
+%ifdef MS_SPX_TP4
+    mov     dword [cb_s3_part], 0
+    cmp     dword [cb_s3_plan + 4], 0
+    je      .s3_default
+    mov     rdx, [rsp + 24]
+    cmp     dword [rdx + MuseLayer.is_full_attn], 0
+    je      .s3_default
+    ; Control mode uses CK64 on the unmodified descriptor list, same two splits.
+    mov     r13d, 2
+    cmp     dword [cb_s3_mode], 1
+    jne     .s3_default
+    mov     dword [cb_s3_part], 1
+    mov     esi, CK_S3
+    jmp     .s3_select
+.s3_default:
+%endif
     mov     esi, CK_GQA_MIXED_SPLITKV_FP8
+.s3_select:
+    mov     edi, ebx
     call    cb_get_kern
     mov     r15, rax
 
@@ -4761,14 +4929,45 @@ muse_cb_forward_816b:
     mov     qword [rax + 0x68], 0
 
     mov     ecx, [rsp + 12]
+    mov     r8d, 256
+    mov     r9d, 17408
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_s3_part], 0
+    je      .s3_issue
+    mov     rdx, [rsp + 40]
+    cmp     dword [cb_s3_part], 1
+    jne     .s3_edge
+    mov     ecx, [cb_s3_plan + 4]
+    add     rdx, CB_SM_S3_BODY
+    mov     r8d, 512
+    mov     r9d, 9728
+    jmp     .s3_args
+.s3_edge:
+    mov     ecx, [cb_s3_plan]
+    add     rdx, CB_SM_S3_EDGE
+.s3_args:
+    mov     [rax + 0x2C], ecx
+    mov     [rax + 0x50], rdx
+.s3_issue:
+%endif
     imul    ecx, r13d
-    imul    ecx, ecx, (MS_KV_PER_GPU * 256)
+    imul    ecx, MS_KV_PER_GPU
+    imul    ecx, r8d
     mov     edi, ebx
     mov     rsi, r15
     mov     rdx, rax
-    mov     r8d, 256
-    mov     r9d, 17408
     call    kfd_mgpu_enqueue
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_s3_part], 1
+    jne     .s3_merge
+    cmp     dword [cb_s3_plan], 0
+    je      .s3_merge
+    ; Same Q, KV and partial buffers. Fresh kernargs and a disjoint row list.
+    mov     dword [cb_s3_part], 2
+    mov     esi, CK_GQA_MIXED_SPLITKV_FP8
+    jmp     .s3_select
+.s3_merge:
+%endif
     cmp     r13d, 1
     je      .gqa_done               ; fused single-split already wrote attn_out_bf16!
     jmp     .gqa_splitkv_merge
