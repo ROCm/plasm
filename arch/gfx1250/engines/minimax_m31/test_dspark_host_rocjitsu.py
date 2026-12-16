@@ -2053,6 +2053,407 @@ def test_moe_w4a16_bit_exact_1_8_64_rocjitsu():
         assert cos_dn > 0.9999, f"Down cos={cos_dn}"
 
 
+def test_router_gemv_f32_splitk_bit_exact_1_8_64_rocjitsu():
+    """Verify 8-wave split-K shared-weight k_gemv_f32 (M=1, M=8, M=64) matches
+    FP32 reference and produces bit-identical router logits across 1, 8, and 64 rows."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p_r1 = build_dir / "k_gemv_f32.bin"
+    p_r8 = build_dir / "k_gemv_f32_prefill.bin"
+    p_r64 = build_dir / "k_gemv_f32_batch.bin"
+    for p in (p_r1, p_r8, p_r64):
+        assert p.exists(), f"Missing {p}"
+
+    # Verify new 8-wave split-K kernel descriptor has 256 B LDS
+    r8_lds = struct.unpack_from("<I", p_r8.read_bytes(), 0)[0]
+    r64_lds = struct.unpack_from("<I", p_r64.read_bytes(), 0)[0]
+    assert r8_lds == 256, f"Expected 256 B LDS for 8-wave split-K k_gemv_f32_prefill, got {r8_lds}"
+    assert r64_lds == 256, f"Expected 256 B LDS for 8-wave split-K k_gemv_f32_batch, got {r64_lds}"
+
+    rng = np.random.default_rng(2026121605)
+    M_exp = 16  # test 16 experts (same math as 128)
+    row_stride_elems = 6144
+    logit_stride_elems = 128
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_r1 = kfd.load_kernel(p_r1)
+        k_r8 = kfd.load_kernel(p_r8)
+        k_r64 = kfd.load_kernel(p_r64)
+
+        for K in (2048, 4096, 6144):
+            w_f32 = rng.standard_normal((M_exp, K)).astype(np.float32) * 0.1
+            x64_buf = np.zeros((64, row_stride_elems), dtype=np.uint16)
+            x64_bf = _f32_to_bf16(rng.standard_normal((64, K)).astype(np.float32) * 0.25)
+            x64_buf[:, :K] = x64_bf
+            x64_r = _bf16_to_f32(x64_bf)
+
+            bw = kfd.alloc(w_f32.nbytes); bw.write_array(w_f32)
+            bx = kfd.alloc(x64_buf.nbytes); bx.write_array(x64_buf)
+            by1 = kfd.alloc(logit_stride_elems * 4)
+            by8 = kfd.alloc(8 * logit_stride_elems * 4)
+            by64 = kfd.alloc(64 * logit_stride_elems * 4)
+            by1.write_array(np.zeros(logit_stride_elems, dtype=np.float32))
+            by8.write_array(np.zeros(8 * logit_stride_elems, dtype=np.float32))
+            by64.write_array(np.zeros(64 * logit_stride_elems, dtype=np.float32))
+
+            ka1 = struct.pack("<QQQII", by1.va, bw.va, bx.va, M_exp, K)
+            ka8 = struct.pack("<QQQII", by8.va, bw.va, bx.va, M_exp, K)
+            ka64 = struct.pack("<QQQII", by64.va, bw.va, bx.va, M_exp, K)
+
+            kfd.dispatch(k_r1, ka1, grid_x=M_exp * 256, block_x=256, lds_bytes=256)
+            kfd.dispatch(k_r8, ka8, grid_x=M_exp * 256, block_x=256, lds_bytes=256)
+            # 64 rows / 8 rows per WG = 8 row-tiles per expert
+            kfd.dispatch(k_r64, ka64, grid_x=M_exp * 8 * 256, block_x=256, lds_bytes=256)
+
+            g1 = by1.read_array(np.float32, logit_stride_elems)[:M_exp]
+            g8 = by8.read_array(np.float32, 8 * logit_stride_elems).reshape(8, logit_stride_elems)[:, :M_exp]
+            g64 = by64.read_array(np.float32, 64 * logit_stride_elems).reshape(64, logit_stride_elems)[:, :M_exp]
+
+            # Bit-for-bit identical across M=1, M=8, and M=64!
+            assert np.array_equal(g1.view(np.uint32), g8[0].view(np.uint32)), f"K={K}: M=1 vs M=8 bit mismatch"
+            assert np.array_equal(g8.view(np.uint32), g64[:8].view(np.uint32)), f"K={K}: M=8 vs M=64 bit mismatch"
+
+            ref64 = x64_r @ w_f32.T
+            max_err = float(np.max(np.abs(g64 - ref64)))
+            assert max_err < 1e-4, f"K={K}: max_err={max_err}"
+
+
+def test_qk_index_rope_fused_bit_exact_1_8_64_rocjitsu():
+    """Verify combined Q/K/V + Index IQ/IK QK-Norm + Partial RoPE + KV/Index Store
+    in one packet (20 waves/row) is bit-identical across M=1, M=8, and M=64 and
+    matches unfused separate QK + Index dispatches bit-for-bit."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p1 = build_dir / "k_qk_norm_rope_kv.bin"
+    p8 = build_dir / "k_qk_norm_rope_kv_prefill.bin"
+    p64 = build_dir / "k_qk_norm_rope_kv_batch.bin"
+    for p in (p1, p8, p64):
+        assert p.exists(), f"Missing {p}"
+
+    rng = np.random.default_rng(2026121606)
+    n_q = 16
+    n_kv = 1
+    head_dim = 128
+    row_stride = 6144
+    start_pos = 2044  # crosses 2048 boundary inside 8 rows
+    max_seq = start_pos + 64
+
+    q_init = np.zeros((64, row_stride), dtype=np.uint16)
+    k_init = np.zeros((64, row_stride), dtype=np.uint16)
+    v_init = np.zeros((64, row_stride), dtype=np.uint16)
+    iq_init = np.zeros((64, row_stride), dtype=np.uint16)
+    ik_init = np.zeros((64, row_stride), dtype=np.uint16)
+
+    q_init[:, : n_q * head_dim] = _f32_to_bf16(rng.standard_normal((64, n_q * head_dim)).astype(np.float32) * 0.5)
+    k_init[:, : n_kv * head_dim] = _f32_to_bf16(rng.standard_normal((64, n_kv * head_dim)).astype(np.float32) * 0.5)
+    v_init[:, : n_kv * head_dim] = _f32_to_bf16(rng.standard_normal((64, n_kv * head_dim)).astype(np.float32) * 0.5)
+    iq_init[:, :head_dim] = _f32_to_bf16(rng.standard_normal((64, head_dim)).astype(np.float32) * 0.5)
+    ik_init[:, :head_dim] = _f32_to_bf16(rng.standard_normal((64, head_dim)).astype(np.float32) * 0.5)
+
+    qn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+    kn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+    iqn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+    ikn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+
+    inv_freq = np.array([10000000.0 ** (-2.0 * i / 64.0) for i in range(32)], dtype=np.float32)
+
+    def pack_fused_ka(q_va, k_va, v_va, kck_va, kcv_va, qnw_va, knw_va, pos, iq_va, ik_va, ic_va, iqnw_va, iknw_va):
+        return (
+            struct.pack(
+                "<QQQQQQQIIIIII",
+                q_va, k_va, v_va, kck_va, kcv_va, qnw_va, knw_va,
+                pos, n_q, n_kv, 1, 0, 0,
+            )
+            + inv_freq.tobytes()
+            + struct.pack("<QQQQQ", iq_va, ik_va, ic_va, iqnw_va, iknw_va)
+        )
+
+    def pack_index_only_ka(iq_va, ik_va, ic_va, iqnw_va, iknw_va, pos):
+        return (
+            struct.pack(
+                "<QQQQQQQIIIIII",
+                iq_va, ik_va, 0, ic_va, 0, iqnw_va, iknw_va,
+                pos, 1, 1, 1, 0, 0,
+            )
+            + inv_freq.tobytes()
+            + bytes(40)
+        )
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k1 = kfd.load_kernel(p1)
+        k8 = kfd.load_kernel(p8)
+        k64 = kfd.load_kernel(p64)
+
+        b_qnw = kfd.alloc(qn_w.nbytes); b_qnw.write_array(qn_w)
+        b_knw = kfd.alloc(kn_w.nbytes); b_knw.write_array(kn_w)
+        b_iqnw = kfd.alloc(iqn_w.nbytes); b_iqnw.write_array(iqn_w)
+        b_iknw = kfd.alloc(ikn_w.nbytes); b_iknw.write_array(ikn_w)
+        b_k = kfd.alloc(k_init.nbytes); b_k.write_array(k_init)
+        b_v = kfd.alloc(v_init.nbytes); b_v.write_array(v_init)
+        b_ik = kfd.alloc(ik_init.nbytes); b_ik.write_array(ik_init)
+
+        # Reference unfused index-only pass on M=8 (2 waves/row)
+        b_iq_ref = kfd.alloc(8 * row_stride * 2); b_iq_ref.write_array(iq_init[:8])
+        b_ic_ref = kfd.alloc(max_seq * head_dim * 2)
+        b_ic_ref.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        ka_ref = pack_index_only_ka(b_iq_ref.va, b_ik.va, b_ic_ref.va, b_iqnw.va, b_iknw.va, start_pos)
+        kfd.dispatch(k8, ka_ref, grid_x=8 * 2 * 32, block_x=32, lds_bytes=0)
+        iq_ref8 = b_iq_ref.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, :head_dim]
+        ic_ref8 = b_ic_ref.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        # Fused M=1 (run for rows 0..7)
+        b_q1 = kfd.alloc(8 * row_stride * 2); b_q1.write_array(q_init[:8])
+        b_iq1 = kfd.alloc(8 * row_stride * 2); b_iq1.write_array(iq_init[:8])
+        b_kck1 = kfd.alloc(max_seq * head_dim * 2); b_kck1.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_kcv1 = kfd.alloc(max_seq * head_dim * 2); b_kcv1.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_ic1 = kfd.alloc(max_seq * head_dim * 2); b_ic1.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        for r in range(8):
+            off = r * row_stride * 2
+            ka1 = pack_fused_ka(
+                b_q1.va + off, b_k.va + off, b_v.va + off, b_kck1.va, b_kcv1.va,
+                b_qnw.va, b_knw.va, start_pos + r,
+                b_iq1.va + off, b_ik.va + off, b_ic1.va, b_iqnw.va, b_iknw.va,
+            )
+            kfd.dispatch(k1, ka1, grid_x=20 * 32, block_x=32, lds_bytes=0)
+
+        # Fused M=8
+        b_q8 = kfd.alloc(8 * row_stride * 2); b_q8.write_array(q_init[:8])
+        b_iq8 = kfd.alloc(8 * row_stride * 2); b_iq8.write_array(iq_init[:8])
+        b_kck8 = kfd.alloc(max_seq * head_dim * 2); b_kck8.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_kcv8 = kfd.alloc(max_seq * head_dim * 2); b_kcv8.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_ic8 = kfd.alloc(max_seq * head_dim * 2); b_ic8.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        ka8 = pack_fused_ka(
+            b_q8.va, b_k.va, b_v.va, b_kck8.va, b_kcv8.va,
+            b_qnw.va, b_knw.va, start_pos,
+            b_iq8.va, b_ik.va, b_ic8.va, b_iqnw.va, b_iknw.va,
+        )
+        kfd.dispatch(k8, ka8, grid_x=8 * 20 * 32, block_x=32, lds_bytes=0)
+
+        # Fused M=64
+        b_q64 = kfd.alloc(64 * row_stride * 2); b_q64.write_array(q_init)
+        b_iq64 = kfd.alloc(64 * row_stride * 2); b_iq64.write_array(iq_init)
+        b_kck64 = kfd.alloc(max_seq * head_dim * 2); b_kck64.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_kcv64 = kfd.alloc(max_seq * head_dim * 2); b_kcv64.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_ic64 = kfd.alloc(max_seq * head_dim * 2); b_ic64.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        ka64 = pack_fused_ka(
+            b_q64.va, b_k.va, b_v.va, b_kck64.va, b_kcv64.va,
+            b_qnw.va, b_knw.va, start_pos,
+            b_iq64.va, b_ik.va, b_ic64.va, b_iqnw.va, b_iknw.va,
+        )
+        kfd.dispatch(k64, ka64, grid_x=64 * 20 * 32, block_x=32, lds_bytes=0)
+
+        q1 = b_q1.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, : n_q * head_dim]
+        q8 = b_q8.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, : n_q * head_dim]
+        q64 = b_q64.read_array(np.uint16, 64 * row_stride).reshape(64, row_stride)[:8, : n_q * head_dim]
+
+        k1_o = b_kck1.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        k8_o = b_kck8.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        k64_o = b_kck64.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        v1_o = b_kcv1.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        v8_o = b_kcv8.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        v64_o = b_kcv64.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        iq1 = b_iq1.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, :head_dim]
+        iq8 = b_iq8.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, :head_dim]
+        iq64 = b_iq64.read_array(np.uint16, 64 * row_stride).reshape(64, row_stride)[:8, :head_dim]
+
+        ic1 = b_ic1.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        ic8 = b_ic8.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        ic64 = b_ic64.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        assert np.array_equal(iq8, iq_ref8), "Fused IQ != unfused reference IQ"
+        assert np.array_equal(ic8, ic_ref8), "Fused IK cache != unfused reference IK cache"
+        assert np.array_equal(q1, q8) and np.array_equal(q8, q64), "Q bit mismatch across M=1/8/64"
+        assert np.array_equal(k1_o, k8_o) and np.array_equal(k8_o, k64_o), "K bit mismatch across M=1/8/64"
+        assert np.array_equal(v1_o, v8_o) and np.array_equal(v8_o, v64_o), "V bit mismatch across M=1/8/64"
+        assert np.array_equal(iq1, iq8) and np.array_equal(iq8, iq64), "IQ bit mismatch across M=1/8/64"
+        assert np.array_equal(ic1, ic8) and np.array_equal(ic8, ic64), "IK cache bit mismatch across M=1/8/64"
+
+
+def test_lamport_ar_fused_fold_rmsnorm_bit_exact_1_8_64_rocjitsu():
+    """Verify fused [optional MoE Fold] + Lamport AllReduce + Residual +
+    [optional GemmaRMSNorm] in k_lamport_ar_8gpu_res.asm is bit-identical across
+    M=1, M=8, and M=64 and bit-identical to unfused k_moe_fold + AR + k_rmsnorm_gemma."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p1 = build_dir / "k_lamport_ar_8gpu_res.bin"
+    p8 = build_dir / "k_lamport_ar_8gpu_res_prefill.bin"
+    p64 = build_dir / "k_lamport_ar_8gpu_res_batch.bin"
+    p_fold = build_dir / "k_moe_fold.bin"
+    p_rms8 = build_dir / "k_rmsnorm_gemma_prefill.bin"
+    for p in (p1, p8, p64, p_fold, p_rms8):
+        assert p.exists(), f"Missing {p}"
+
+    # Verify fused kernel descriptor requests 32 B LDS (for 8-wave RMSNorm reduction)
+    lds8 = struct.unpack_from("<I", p8.read_bytes(), 0)[0]
+    assert lds8 == 32, f"Expected 32 B LDS for fused k_lamport_ar_8gpu_res_prefill, got {lds8}"
+
+    rng = np.random.default_rng(2026121607)
+    H = 6144
+    RANKS = 4
+    SENT_U32 = np.uint32(0x80000000)
+    EPS_U32 = np.uint32(0x358637BD)
+
+    res_init = rng.standard_normal((64, H)).astype(np.float32) * 0.5
+    shared_bf = _f32_to_bf16(rng.standard_normal((64, H)).astype(np.float32) * 0.25)
+    # Inject -0.0f in BF16 (0x8000) on row 0 col 0..3 to verify -0.0f sanitization
+    shared_bf[0, 0:4] = np.uint16(0x8000)
+    norm_w_bf = _f32_to_bf16(rng.standard_normal(H).astype(np.float32) * 0.1)
+
+    # Peer contributions for ranks 1, 2, 3 (F32, sanitized)
+    peer_vals = rng.standard_normal((RANKS, 64, H)).astype(np.float32) * 0.2
+
+    # MoE down + plan + local_w for 64 rows (varied active counts: 0, 1, 2, 4 slots)
+    n_pairs = 24
+    moe_down_bf = _f32_to_bf16(rng.standard_normal((n_pairs, H)).astype(np.float32) * 0.3)
+    moe_w = np.zeros((64, 16), dtype=np.float32)  # 64 B/row stride
+    slots_64 = np.full((64, 4), 0xFFFFFFFF, dtype=np.uint32)
+    # Row 0: 0 active (tests all -1 skip + -0.0f sanitize); Row 1: 1 active; Row 2: 2 active; Row 3..7: 4 active
+    slots_64[1, 0] = 0; moe_w[1, 0] = 0.75
+    slots_64[2, :2] = [1, 2]; moe_w[2, :2] = [0.6, 1.4]
+    for r in range(3, 64):
+        for s in range(4):
+            slots_64[r, s] = (r * 3 + s) % n_pairs
+            moe_w[r, s] = float(rng.uniform(0.2, 1.8))
+
+    plan8_bytes = bytearray(0x840 + 64 * 16)
+    plan8_bytes[0x840 : 0x840 + 8 * 16] = slots_64[:8].tobytes()
+    plan64_bytes = bytearray(0x5000 + 64 * 16)
+    plan64_bytes[0x5000 : 0x5000 + 64 * 16] = slots_64.tobytes()
+
+    def make_ka(
+        out_va, res_va, in_va, ibx_vas, my_rank, cur_off, clr_off, to_va,
+        norm_out_va, norm_w_va, down_va, plan_va, mw_va, pair_limit, plan_off,
+    ):
+        return struct.pack(
+            "<QQQQQQQQQQQIIIIQQQQQQIIII",
+            out_va, res_va, in_va,
+            ibx_vas[0], ibx_vas[1], ibx_vas[2], ibx_vas[3], 0, 0, 0, 0,
+            H, my_rank, cur_off, clr_off, to_va,
+            norm_out_va, norm_w_va, down_va, plan_va, mw_va,
+            int(EPS_U32), pair_limit, plan_off, 0,
+        )
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k1 = kfd.load_kernel(p1)
+        k8 = kfd.load_kernel(p8)
+        k64 = kfd.load_kernel(p64)
+        k_fold = kfd.load_kernel(p_fold)
+        k_rms8 = kfd.load_kernel(p_rms8)
+
+        b_nw = kfd.alloc(norm_w_bf.nbytes); b_nw.write_array(norm_w_bf)
+        b_down = kfd.alloc(moe_down_bf.nbytes); b_down.write_array(moe_down_bf)
+        b_mw = kfd.alloc(moe_w.nbytes); b_mw.write_array(moe_w)
+        b_plan8 = kfd.alloc(len(plan8_bytes)); b_plan8.write_array(np.frombuffer(plan8_bytes, dtype=np.uint8))
+        b_plan64 = kfd.alloc(len(plan64_bytes)); b_plan64.write_array(np.frombuffer(plan64_bytes, dtype=np.uint8))
+        b_to = kfd.alloc(64); b_to.write_array(np.zeros(16, dtype=np.uint32))
+
+        # --- Reference unfused k_moe_fold + exact FP32 AR + unfused k_rmsnorm_gemma on M=8 ---
+        b_pffn_ref = kfd.alloc(8 * H * 2); b_pffn_ref.write_array(shared_bf[:8])
+        ka_fold = struct.pack("<QQQQ", b_pffn_ref.va, b_down.va, b_plan8.va, b_mw.va)
+        kfd.dispatch(k_fold, ka_fold, grid_x=8 * (H // 4), block_x=128, lds_bytes=0)
+        folded_bf8 = b_pffn_ref.read_array(np.uint16, 8 * H).reshape(8, H)
+        folded_f32_8 = _bf16_to_f32(folded_bf8)
+        # Sanitize -0.0f -> +0.0f
+        folded_u32 = folded_f32_8.view(np.uint32).copy()
+        folded_u32[folded_u32 == SENT_U32] = 0
+        folded_f32_8 = folded_u32.view(np.float32)
+
+        # Exact peer sum order: (((res + p0) + p1) + p2) + p3
+        ref_hid_moe8 = res_init[:8].copy()
+        ref_hid_moe8 = ref_hid_moe8 + folded_f32_8
+        for pr in range(1, RANKS):
+            ref_hid_moe8 = ref_hid_moe8 + peer_vals[pr, :8]
+
+        b_ref_hid = kfd.alloc(ref_hid_moe8.nbytes); b_ref_hid.write_array(ref_hid_moe8)
+        b_ref_norm = kfd.alloc(8 * H * 2); b_ref_norm.write_array(np.zeros(8 * H, dtype=np.uint16))
+        ka_rms8 = struct.pack("<QQQII", b_ref_norm.va, b_ref_hid.va, b_nw.va, H, int(EPS_U32))
+        kfd.dispatch(k_rms8, ka_rms8, grid_x=8 * 256, block_x=256, lds_bytes=32)
+        ref_norm_moe8 = b_ref_norm.read_array(np.uint16, 8 * H).reshape(8, H)
+
+        def run_fused(k_obj, rows, use_moe, use_norm, plan_buf, pair_limit, plan_off, row_offset=0):
+            slot_bytes = RANKS * rows * H * 4
+            cur_slot = 0
+            clr_slot = 2 * slot_bytes
+            # Allocate 4 peer inboxes (3 slots each)
+            inboxes = [kfd.alloc(3 * slot_bytes) for _ in range(RANKS)]
+            # Initialize rank 0 inbox: slot 0 has SENT for rank 0, peer_vals for ranks 1..3; slot 2 has garbage (to verify clear)
+            ibx0 = np.full((3, RANKS, rows, H), SENT_U32, dtype=np.uint32)
+            for pr in range(1, RANKS):
+                ibx0[0, pr] = peer_vals[pr, row_offset : row_offset + rows].view(np.uint32)
+            ibx0[2] = np.uint32(0x12345678)
+            inboxes[0].write_array(ibx0)
+            for pr in range(1, RANKS):
+                inboxes[pr].write_array(np.full(3 * RANKS * rows * H, SENT_U32, dtype=np.uint32))
+
+            b_hid = kfd.alloc(rows * H * 4); b_hid.write_array(res_init[row_offset : row_offset + rows])
+            b_in = kfd.alloc(rows * H * 2); b_in.write_array(shared_bf[row_offset : row_offset + rows])
+            b_nout = kfd.alloc(rows * H * 2); b_nout.write_array(np.full(rows * H, 0xBEEF, dtype=np.uint16))
+            b_to.write_array(np.zeros(16, dtype=np.uint32))
+
+            ka = make_ka(
+                b_hid.va, b_hid.va, b_in.va, [b.va for b in inboxes],
+                0, cur_slot, clr_slot, b_to.va,
+                b_nout.va if use_norm else 0,
+                b_nw.va if use_norm else 0,
+                b_down.va if use_moe else 0,
+                (plan_buf.va + (row_offset * 16 if rows == 1 else 0)) if use_moe else 0,
+                (b_mw.va + (row_offset * 64 if rows == 1 else 0)) if use_moe else 0,
+                pair_limit, plan_off,
+            )
+            kfd.dispatch(k_obj, ka, grid_x=rows * 256, block_x=256, lds_bytes=32)
+            assert b_to.read_array(np.uint32, 1)[0] == 0, "Unexpected Lamport timeout"
+            # Verify clr_slot was fully cleared to SENT
+            ibx0_after = inboxes[0].read_array(np.uint32, 3 * RANKS * rows * H).reshape(3, RANKS, rows, H)
+            assert np.all(ibx0_after[2] == SENT_U32), "clr_slot not cleared to SENT"
+            # Verify rank 0 push sanitized -0.0f
+            assert not np.any(ibx0_after[0, 0] == SENT_U32), "Unsanitized -0.0f pushed to inbox"
+            hid = b_hid.read_array(np.float32, rows * H).reshape(rows, H)
+            nout = b_nout.read_array(np.uint16, rows * H).reshape(rows, H)
+            return hid, nout
+
+        # 1) MoE Fold + Lamport AR + RMSNorm across M=1, M=8, M=64
+        hid1_rows, norm1_rows = [], []
+        for r in range(8):
+            h1, n1 = run_fused(k1, 1, True, True, b_plan8, 32, 0x840, row_offset=r)
+            hid1_rows.append(h1[0]); norm1_rows.append(n1[0])
+        hid1 = np.stack(hid1_rows, axis=0)
+        norm1 = np.stack(norm1_rows, axis=0)
+        hid8, norm8 = run_fused(k8, 8, True, True, b_plan8, 32, 0x840)
+        hid64, norm64 = run_fused(k64, 64, True, True, b_plan64, 4096, 0x5000)
+
+        assert np.array_equal(hid8.view(np.uint32), ref_hid_moe8.view(np.uint32)), "Fused MoE+AR hidden != unfused reference"
+        assert np.array_equal(norm8, ref_norm_moe8), "Fused MoE+AR+RMSNorm != unfused k_rmsnorm_gemma"
+        assert np.array_equal(hid1.view(np.uint32), hid8.view(np.uint32)), "Hidden M=1 != M=8"
+        assert np.array_equal(hid8.view(np.uint32), hid64[:8].view(np.uint32)), "Hidden M=8 != M=64"
+        assert np.array_equal(norm1, norm8), "Normed M=1 != M=8"
+        assert np.array_equal(norm8, norm64[:8]), "Normed M=8 != M=64"
+
+        # 2) Attn AR + RMSNorm (no MoE fold) across M=1, M=8, M=64
+        ah1, an1 = run_fused(k1, 1, False, True, b_plan8, 0, 0, row_offset=0)
+        ah8, an8 = run_fused(k8, 8, False, True, b_plan8, 0, 0)
+        ah64, an64 = run_fused(k64, 64, False, True, b_plan64, 0, 0)
+        assert np.array_equal(ah1[0].view(np.uint32), ah8[0].view(np.uint32)), "Attn hidden M=1 != M=8"
+        assert np.array_equal(ah8.view(np.uint32), ah64[:8].view(np.uint32)), "Attn hidden M=8 != M=64"
+        assert np.array_equal(an1[0], an8[0]), "Attn normed M=1 != M=8"
+        assert np.array_equal(an8, an64[:8]), "Attn normed M=8 != M=64"
+
+        # 3) Last-layer FFN AR (with MoE fold, no RMSNorm) leaves norm_out untouched
+        lh8, ln8 = run_fused(k8, 8, True, False, b_plan8, 32, 0x840)
+        assert np.array_equal(lh8.view(np.uint32), ref_hid_moe8.view(np.uint32)), "Last-layer hidden mismatch"
+        assert np.all(ln8 == 0xBEEF), "norm_out written when norm_w == 0"
+
+
+
+
+
 
 
 

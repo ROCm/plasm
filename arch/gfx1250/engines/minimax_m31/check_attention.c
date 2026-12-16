@@ -59,11 +59,11 @@ static Args *prepare(unsigned g) {
     }
     Args *a = (Args *)p->args;
     CHECK(a->heads == HEADS && a->kv_heads == 1);
-    CHECK((uintptr_t)a->q == address(p[-2].args, 0));
+    CHECK((uintptr_t)a->q == address(p[-1].args, 0));
     CHECK((uintptr_t)a->k == layers[g][0][26] && (uintptr_t)a->v == layers[g][0][27]);
-    CHECK((uintptr_t)a->iq == address(p[-1].args, 0));
-    CHECK((uintptr_t)a->ik == layers[g][0][38] && (uintptr_t)a->ik == address(p[-1].args, 24));
-    CHECK((uintptr_t)a->ik != address(p[-1].args, 8));
+    CHECK((uintptr_t)a->iq == address(p[-1].args, 208));
+    CHECK((uintptr_t)a->ik == layers[g][0][38] && (uintptr_t)a->ik == address(p[-1].args, 224));
+    CHECK((uintptr_t)a->ik != address(p[-1].args, 216));
 
     // Zero attention logits. Block 0 contributes only to the dense result.
     // Index score equals block ID, so sparse attention drops block 0.

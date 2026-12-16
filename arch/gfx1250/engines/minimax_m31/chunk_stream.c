@@ -10,10 +10,12 @@ enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 21, TILES = 
 #endif
 enum {
     LINEAR = 2,
+    ROUTER_GEMV = 5,
     GQA = 7,
     GATE = 12,
     UP = 13,
     DOWN = 14,
+    REDUCE = 15,
     MERGE = 16,
     SCORE = 17,
     TOPK = 18,
@@ -48,6 +50,10 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
             // Keep the original projection arguments and partition M by 16.
             p->grid = base[i].grid * (M / 16);
             continue;
+        case ROUTER_GEMV:
+            // 8-wave split-K router handles 8 rows per WG, sharing FP32 weights.
+            p->grid = base[i].grid * (M / 8);
+            continue;
         case GQA:
             words = 32;
             break;
@@ -67,6 +73,12 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
             p->grid = TILES * (kid == UP ? 192 : 384) * 128;
             p->lds = kid == UP ? 8192 : 4096;
             continue;
+        case REDUCE:
+            // Patch MoE fold chunk plan offset/limit when fold is fused into FFN AR.
+            if (!(a[34] || a[35]))
+                continue;
+            words = 48;
+            break;
         default:
             continue;
         }
@@ -115,6 +127,12 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
             x[5] = M / 32;
             p->grid = p->block = M;
             p->lds = 4096;
+            break;
+        case REDUCE:
+            for (unsigned j = 0; j < 44; j++)
+                x[j] = a[j];
+            x[39] = 4096;
+            x[40] = 0x5000;
             break;
         }
     }

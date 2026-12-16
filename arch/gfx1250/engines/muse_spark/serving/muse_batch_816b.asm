@@ -211,17 +211,17 @@ struc CbGpuWs
     .moe_pre_q4:        resq 1          ; +0x060 u8[1024, 2048]      ( 2 MiB)
     .moe_pre_sc:        resq 1          ; +0x068 u8[1024, 128]       (128 KiB)
     .moe_pre_bf16:      resq 1          ; +0x070 bf16[1024, 4096]    ( 8 MiB)
-    .tile_local_e:      resq 1          ; +0x078 i32[576]            ( 4 KiB)
-    .tile_tok_ids:      resq 1          ; +0x080 i32[576 * 16]       (40 KiB)
-    .tok_tile_slot:     resq 1          ; +0x088 i32[1024 * 8]       (32 KiB)
+    .tile_local_e:      resq 1          ; +0x078 i32[CB_MAX_TILES]
+    .tile_tok_ids:      resq 1          ; +0x080 i32[CB_MAX_TILES * 16]
+    .tok_tile_slot:     resq 1          ; +0x088 i32[CB_MAX_M * 8]
     .meta:              resq 1          ; +0x090 u32[16]             (64 B)
-    .tile_a_q4:         resq 1          ; +0x098 u8[576*16, 2048]    (18 MiB)
-    .tile_a_sc:         resq 1          ; +0x0A0 u8[576*16, 128]     (1.125 MiB)
-    .tile_mid_q4:       resq 1          ; +0x0A8 u8[576*16, 2048]    (18 MiB)
-    .tile_mid_sc:       resq 1          ; +0x0B0 u8[576*16, 128]     (1.125 MiB)
-    .tile_a_bf16:       resq 1          ; +0x0B8 bf16[576*16, 4096]  (72 MiB)
-    .tile_mid_bf16:     resq 1          ; +0x0C0 bf16[576*16, 4096]  (72 MiB)
-    .tile_dn_f32:       resq 1          ; +0x0C8 f32[576*16, 4096]   (144 MiB)
+    .tile_a_q4:         resq 1          ; +0x098 u8[CB_MAX_TILES*16, 2048]
+    .tile_a_sc:         resq 1          ; +0x0A0 u8[CB_MAX_TILES*16, 128]
+    .tile_mid_q4:       resq 1          ; +0x0A8 u8[CB_MAX_TILES*16, 2048]
+    .tile_mid_sc:       resq 1          ; +0x0B0 u8[CB_MAX_TILES*16, 128]
+    .tile_a_bf16:       resq 1          ; +0x0B8 bf16[CB_MAX_TILES*16, 4096]
+    .tile_mid_bf16:     resq 1          ; +0x0C0 bf16[CB_MAX_TILES*16, 4096]
+    .tile_dn_f32:       resq 1          ; +0x0C8 f32[CB_MAX_TILES*16, 4096]
     .taps_bf16:         resq 1          ; +0x0D0 bf16[1024, 40960]   (80 MiB)
     .logits:            resq 1          ; +0x0D8 f32[1024, 25256]    (104 MiB)
     ; DFlash2 batched scratch (all disjoint from taps_bf16!, sized for M_df=1024)
@@ -3989,16 +3989,17 @@ muse_cb_forward_816b:
     mov     ecx, [r12 + CbFwdArgs.capture_taps]
     mov     [rsp + 32], ecx
 
-    ; num_moe_slots = min(CB_MAX_TILES, ((M * 8 + 15) >> 4) + MS_EXPERTS_PER_GPU)
+%if (((CB_MAX_M * 8 + 15) >> 4) + MS_EXPERTS_PER_GPU) > CB_MAX_TILES
+    %error "CB_MAX_TILES is smaller than worst-case M16 tile count for CB_MAX_M"
+%endif
+    ; num_moe_slots = ((M * 8 + 15) >> 4) + MS_EXPERTS_PER_GPU (reject if > CB_MAX_TILES)
     mov     ecx, eax
     shl     ecx, 3
     add     ecx, 15
     shr     ecx, 4
     add     ecx, MS_EXPERTS_PER_GPU
     cmp     ecx, CB_MAX_TILES
-    jbe     .ns_ok
-    mov     ecx, CB_MAX_TILES
-.ns_ok:
+    ja      .err_inval
     mov     [rsp + 16], ecx
 
     ; Upload tok_ids, tok_meta, attn_tiles, bt_full, bt_swa -> coherent GTT slab

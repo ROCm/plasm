@@ -323,7 +323,7 @@ times (256 - 64) db 0
 %endif
 
     R4_S_MOV_B32_LIT     28, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     29, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     29, 0x3B14F209             ; 1.0f / 440.0f
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 9
     R4_V_MUL_F32_E32     10, 29, 9
     R4_V_MOV_B32_E32     11, R_F1

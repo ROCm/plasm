@@ -499,7 +499,6 @@ g_scores:           resq N_GPUS
 %ifdef MM_CHUNK_GQA
 g_row_meta:         resq N_GPUS
 %endif
-g_patch_index:      resq N_POS_PATCHES
 g_last_block:       resd 1
 alignb 8
 g_partials:         resq N_GPUS
@@ -705,20 +704,35 @@ kdesc_va:
 %%skip:
 %endmacro
 
-; emit_lamport_ar_safe(edi=gpu, rsi=in_local_va, edx=call_idx)
+; emit_lamport_ar_safe(edi=gpu, rsi=in_local_va, edx=call_idx,
+;                      rcx=norm_w_va [fused], r8d=flags [bit0=fold, bit1=norm])
 ; Enqueues k_lamport_ar_8gpu_res: g_hidden[gpu] += sum_r in_local_r
+; Under SPX_TP4 + BF16_ACT, optionally folds routed MoE down projections and
+; computes the next GemmaRMSNorm into g_normed[gpu] in the same packet.
 ; ============================================================================
 emit_lamport_ar_safe:
     push rbx
     push rbp
     push r12
     push r13
+    push r14
+    push r15
     mov ebx,edi                 ; gpu
     mov r12,rsi                 ; in_local_va
     mov r13d,edx                ; call_idx
+    mov r14,rcx                 ; norm_w_va (0 = skip norm)
+    mov r15d,r8d                ; with_moe_fold (0 or 1)
 
     mov edi,ebx
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    mov esi,192
+%else
     mov esi,128
+%endif
+%else
+    mov esi,128
+%endif
     call karg_alloc
     mov rbp,rax                 ; rbp = kernarg
 
@@ -726,7 +740,7 @@ emit_lamport_ar_safe:
     mov r8,[rcx + rbx*8]
     mov [rbp + 0x00],r8         ; out_f32 = hidden
     mov [rbp + 0x08],r8         ; res_f32 = hidden
-    mov [rbp + 0x10],r12        ; in_local_f32
+    mov [rbp + 0x10],r12        ; in_local
 
     lea rcx,[g_lamport_inbox]
     xor r9d,r9d
@@ -759,6 +773,42 @@ emit_lamport_ar_safe:
     mov rcx,[g_replay_errors]
     lea rcx,[rcx + rax*4]
     mov [rbp + 104],rcx
+%ifdef MM_BF16_ACT
+    ; Fused RMSNorm + optional MoE fold arguments (+0x70..+0xA7)
+    xor eax,eax
+    mov [rbp + 0x70],rax
+    mov [rbp + 0x78],rax
+    test r15d,2
+    jz .ar_no_norm
+    lea rcx,[g_normed]
+    mov r8,[rcx + rbx*8]
+    mov [rbp + 0x70],r8         ; norm_out = g_normed[gpu]
+    mov [rbp + 0x78],r14        ; norm_w
+.ar_no_norm:
+    mov [rbp + 0x80],rax
+    mov [rbp + 0x88],rax
+    mov [rbp + 0x90],rax
+    mov dword [rbp + 0x98],MM_RMS_EPS_F32
+    mov dword [rbp + 0x9C],0
+    mov dword [rbp + 0xA0],0
+    mov dword [rbp + 0xA4],0
+%ifdef MM_GROUPED_MOE
+    test r15d,1
+    jz .ar_no_fold
+    lea rcx,[g_moe_down]
+    mov r8,[rcx + rbx*8]
+    mov [rbp + 0x80],r8
+    lea rcx,[g_moe_plan]
+    mov r8,[rcx + rbx*8]
+    mov [rbp + 0x88],r8
+    lea rcx,[g_local_w]
+    mov r8,[rcx + rbx*8]
+    mov [rbp + 0x90],r8
+    mov dword [rbp + 0x9C],32
+    mov dword [rbp + 0xA0],0x840
+.ar_no_fold:
+%endif
+%endif
 %endif
 
     mov edi,KID_LAMPORT_AR_RES
@@ -766,11 +816,25 @@ emit_lamport_ar_safe:
     mov rsi,rax
     mov rdx,rbp
     mov edi,ebx
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    mov ecx,256
+    mov r8d,256
+    mov r9d,32
+%else
     mov ecx,((MM_HIDDEN / 256) * 64)
     mov r8d,64
     xor r9d,r9d
+%endif
+%else
+    mov ecx,((MM_HIDDEN / 256) * 64)
+    mov r8d,64
+    xor r9d,r9d
+%endif
     call kfd_mgpu_enqueue_norel
 
+    pop r15
+    pop r14
     pop r13
     pop r12
     pop rbp
@@ -837,6 +901,14 @@ record_step_ib:
     mov r13,rax                 ; MiniMaxLayer*
 
     ; --- 2a. Input GemmaRMSNorm ---
+    ; Under SPX_TP4 + BF16_ACT, layers 1..59 receive g_normed directly from the
+    ; previous layer's fused FFN AllReduce + RMSNorm packet.
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    test r12d,r12d
+    jnz .skip_input_norm
+%endif
+%endif
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -859,6 +931,7 @@ record_step_ib:
     mov r8d,256
     mov r9d,32
     call kfd_mgpu_enqueue_norel
+.skip_input_norm:
 
     ; Split-K handles up to 16 rows in one workgroup per 16 columns.
     %macro LINEAR_GRID 1
@@ -991,9 +1064,8 @@ record_step_ib:
     call kfd_mgpu_enqueue
 
 %endif
-    ; --- 2c. QK GemmaRMSNorm + partial RoPE + KV store ---
-    ; The indexer uses a separate pair of norms and only the Q and K waves.
-    ; Both key histories start at position zero, even during dense attention.
+    ; --- 2c. Combined QK + Index GemmaRMSNorm + partial RoPE + KV/Index store ---
+    ; On SPX, waves 18..19 process index Q and index K in the same dispatch.
     %macro RANK_ARG 2
         lea rcx,[%1]
         mov r8,[rcx + rbx*8]
@@ -1003,58 +1075,47 @@ record_step_ib:
         mov r8,[r13 + MiniMaxLayer.%1]
         mov [rdx + %2],r8
     %endmacro
-    %macro RECORD_ROPE 1
-        mov edi,ebx
-        mov esi,256
-        call karg_alloc
-        mov rdx,rax
-    %ifidni %1, index
-        RANK_ARG g_iq, 0
-        RANK_ARG g_ik, 8
-        LAYER_ARG index_cache, 24
-        LAYER_ARG iq_norm, 40
-        LAYER_ARG ik_norm, 48
-        mov dword [rdx + 60],1
-        lea rcx,[g_patch_index]
-        %assign waves 2
-    %else
-        RANK_ARG g_q_buf, 0
-        RANK_ARG g_k_buf, 8
-        RANK_ARG g_v_buf, 16
-        LAYER_ARG kv_cache_k, 24
-        LAYER_ARG kv_cache_v, 32
-        LAYER_ARG q_norm, 40
-        LAYER_ARG k_norm, 48
-        mov dword [rdx + 60],MM_Q_PER_GPU
-        lea rcx,[g_patch_rope]
-        %assign waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU
-    %endif
-        mov dword [rdx + 64],MM_KV_PER_GPU
-        lea r8,[rdx + 56]
-        imul eax,ebx,MM_N_LAYER
-        add eax,r12d
-        mov [rcx + rax*8],r8
-    %ifdef MM_SPX_TP4
-        mov dword [rdx + 68],1
-        lea rsi,[rope_freq]
-        lea rdi,[rdx + 80]
-        mov ecx,16
-        rep movsq
-    %endif
-        mov edi,KID_QK_ROPE_KV
-        call kdesc_va
-        mov rsi,rax
-        mov edi,ebx
-        mov ecx,(waves * 32)
-        mov r8d,32
-        xor r9d,r9d
-        call kfd_mgpu_enqueue
-    %endmacro
-
-    RECORD_ROPE attention
+    mov edi,ebx
+    mov esi,256
+    call karg_alloc
+    mov rdx,rax
+    RANK_ARG g_q_buf, 0
+    RANK_ARG g_k_buf, 8
+    RANK_ARG g_v_buf, 16
+    LAYER_ARG kv_cache_k, 24
+    LAYER_ARG kv_cache_v, 32
+    LAYER_ARG q_norm, 40
+    LAYER_ARG k_norm, 48
+    mov dword [rdx + 60],MM_Q_PER_GPU
+    mov dword [rdx + 64],MM_KV_PER_GPU
+    lea rcx,[g_patch_rope]
+    lea r8,[rdx + 56]
+    imul eax,ebx,MM_N_LAYER
+    add eax,r12d
+    mov [rcx + rax*8],r8
 %ifdef MM_SPX_TP4
-    RECORD_ROPE index
+    mov dword [rdx + 68],1
+    lea rsi,[rope_freq]
+    lea rdi,[rdx + 80]
+    mov ecx,16
+    rep movsq
+    RANK_ARG g_iq, 208
+    RANK_ARG g_ik, 216
+    LAYER_ARG index_cache, 224
+    LAYER_ARG iq_norm, 232
+    LAYER_ARG ik_norm, 240
+    %assign rope_waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU + 2
+%else
+    %assign rope_waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU
 %endif
+    mov edi,KID_QK_ROPE_KV
+    call kdesc_va
+    mov rsi,rax
+    mov edi,ebx
+    mov ecx,(rope_waves * 32)
+    mov r8d,32
+    xor r9d,r9d
+    call kfd_mgpu_enqueue
 
     ; --- 2d. GQA Online-Softmax Decode ---
     mov edi,ebx
@@ -1190,15 +1251,22 @@ record_step_ib:
     LINEAR_GRID MM_HIDDEN
     call kfd_mgpu_enqueue_norel
 
-    ; --- 2f. Zero-Barrier Lamport AllReduce (Attn) + Residual ---
+    ; --- 2f. Zero-Barrier Lamport AllReduce (Attn) + Residual [+ Post-Attn Norm] ---
     mov edi,ebx
     lea rcx,[g_p_attn]
     mov rsi,[rcx + rbx*8]
     mov edx,r15d
+    mov rcx,[r13 + MiniMaxLayer.post_attn_layernorm]
+    mov r8d,2                   ; bit1 = norm enabled
     call emit_lamport_ar_safe
     inc r15d
 
-    ; --- 2g. Post-Attention GemmaRMSNorm ---
+    ; --- 2g. Post-Attention GemmaRMSNorm (fused into 2f on SPX_TP4 + BF16_ACT) ---
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    jmp .post_attn_norm_done
+%endif
+%endif
     mov edi,ebx
     mov esi,64
     call karg_alloc
@@ -1221,6 +1289,7 @@ record_step_ib:
     mov r8d,256
     mov r9d,32
     call kfd_mgpu_enqueue_norel
+.post_attn_norm_done:
 
     ; --- 2h. Dense MLP (L0..2) OR Shared Expert + Routed MoE (L3..59) ---
     mov r14d,MM_DENSE_INTER_GPU
@@ -1288,9 +1357,15 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
+%ifdef MM_BF16_ACT
+    mov ecx,(MM_N_EXPERT * 256)
+    mov r8d,256
+    mov r9d,256
+%else
     mov ecx,(MM_N_EXPERT * 32)
     mov r8d,32
     xor r9d,r9d
+%endif
     call kfd_mgpu_enqueue_nobar_norel
 
 .mlp_down:
@@ -1393,12 +1468,14 @@ record_step_ib:
     RANK_ARG g_moe_plan, 48
     EXPERT_PACKET KID_MOE_DN_MXFP4, (MM_N_EXPERT_USED*MM_HIDDEN/16*128), 128, 2048
 
+%ifndef MM_SPX_TP4
     EXPERT_ARGS
     RANK_ARG g_p_ffn, 0
     RANK_ARG g_moe_down, 8
     RANK_ARG g_moe_plan, 16
     RANK_ARG g_local_w, 24
     EXPERT_PACKET KID_FOLD, (MM_HIDDEN/4), 128, 0
+%endif
 %else
     call kfd_mgpu_enqueue_nobar_norel
 
@@ -1465,10 +1542,24 @@ record_step_ib:
 
 %endif
 .ffn_ar:
-    ; --- 2i. Zero-Barrier Lamport AllReduce (FFN) + Residual ---
+    ; --- 2i. Zero-Barrier Lamport AllReduce (FFN) [+ MoE Fold] + Residual [+ Next Input Norm] ---
+    mov r8d,[r13 + MiniMaxLayer.is_moe]
+    and r8d,1                   ; bit0 = MoE fold enabled
+    xor rcx,rcx
+    lea eax,[r12d + 1]
+    cmp eax,MM_N_LAYER
+    jge .ffn_ar_no_next_norm
+    push r8
     mov edi,ebx
-    lea rcx,[g_p_ffn]
-    mov rsi,[rcx + rbx*8]
+    mov esi,eax
+    call st_get_layer
+    pop r8
+    mov rcx,[rax + MiniMaxLayer.input_layernorm]
+    or r8d,2                    ; bit1 = next input_layernorm enabled
+.ffn_ar_no_next_norm:
+    mov edi,ebx
+    lea r9,[g_p_ffn]
+    mov rsi,[r9 + rbx*8]
     mov edx,r15d
     call emit_lamport_ar_safe
     inc r15d
@@ -1670,13 +1761,19 @@ record_step_ib:
     cmp r8,KID_GEMV_MXFP8 * KSLOT_SIZE
     je .split_grid
     cmp r8,KID_MLP_GU_MXFP8 * KSLOT_SIZE
+    je .split_grid
+%endif
+%ifdef MM_BF16_ACT
+    cmp r8,KID_GEMV_F32 * KSLOT_SIZE
     jne .not_split
+%else
+    jmp .not_split
+%endif
 .split_grid:
     mov r10d,[rsi + 12]
     mov [rsi + SZ_IB_BUF + 12],r10d
     jmp .next
 .not_split:
-%endif
 %ifdef MM_GROUPED_MOE
     ; One wave builds the plan for the entire group of rows.
     cmp r8,KID_GROUP * KSLOT_SIZE
@@ -1895,15 +1992,8 @@ forward_one_token:
     ; Patch both QK/RoPE and attention arguments for each layer.
     lea rcx,[g_patch_gqa]
     lea r8,[g_patch_rope]
-%ifdef MM_SPX_TP4
-    lea r9,[g_patch_index]
-%endif
     xor ebx,ebx
 .pp_lp:
-%ifdef MM_SPX_TP4
-    mov rax,[r9 + rbx*8]
-    mov [rax],esi
-%endif
     mov rax,[r8 + rbx*8]
     mov [rax],esi
     mov rax,[rcx + rbx*8]

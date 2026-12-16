@@ -18,7 +18,7 @@
 ;
 ; 1 Wave32 (block_x = 32) per head, ZERO LDS!
 ;
-; Kernarg (72B, extended to 208B for SPX RoPE table):
+; Kernarg (72B, extended to 248B for SPX RoPE table + fused index Q/K):
 ;   +0x00: u64 q_io        (act[n_q, 128], in-place)
 ;   +0x08: u64 k_in        (act[n_kv, 128])
 ;   +0x10: u64 v_in        (act[n_kv, 128])
@@ -27,18 +27,23 @@
 ;   +0x28: u64 q_norm_w    (bf16[128])
 ;   +0x30: u64 k_norm_w    (bf16[128])
 ;   +0x38: u32 pos         (sequence position)
-;   +0x3C: u32 n_q         (8 in TP8)
-;   +0x40: u32 n_kv        (1 in TP8)
-;   +0x44: u32 use_table (SPX)
+;   +0x3C: u32 n_q         (8 in TP8, 16 in TP4)
+;   +0x40: u32 n_kv        (1)
+;   +0x44: u32 use_table   (SPX)
 ;   +0x50: f32 inv_freq[32] if use_table
-; Launch: block_x = 32, grid_x = (n_q + 2*n_kv) * 32, lds_bytes = 0
+;   +0xD0: u64 iq_io       (SPX fused index Q, act[1, 128], in-place)
+;   +0xD8: u64 ik_in       (SPX fused index K, act[1, 128])
+;   +0xE0: u64 index_cache (SPX fused index K cache, act[max_seq, 1, 128])
+;   +0xE8: u64 iq_norm_w   (SPX bf16[128])
+;   +0xF0: u64 ik_norm_w   (SPX bf16[128])
+; Launch: block_x = 32, grid_x = (n_q + 2*n_kv [+ 2 if fused index]) * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
 %include "kernels/prefill.inc"
 
 %ifdef MM_SPX_TP4
-GFX1250_KERNEL_DESC 256, 208, 0, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 248, 0, 24, 0, 0x80
 %else
 GFX1250_KERNEL_DESC 256, 72, 0, 24, 0, 0x80
 %endif
@@ -74,7 +79,35 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      22, 2, 21                  ; s22 = v_h
     R4_S_CMP_LT_U32      22, 20
     R4_S_CBRANCH_SCC1    .v_ok
+%ifdef MM_SPX_TP4
+    ; Fused SPX index Q (v_h == n_kv) and index K (v_h == n_kv + 1)
+    R4_S_SUB_CO_U32      22, 22, 20                 ; s22 = 0 (IQ) or 1 (IK)
+    R4_S_CMP_EQ_U32      22, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .do_iq
+    R4_S_CMP_EQ_U32      22, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .do_ik
+%endif
     R4_S_ENDPGM
+%ifdef MM_SPX_TP4
+.do_iq:
+    R4_S_LOAD_B64        4,  0, 208                 ; s[4:5] = iq_io
+    R4_S_LOAD_B64        14, 0, 232                 ; s[14:15] = iq_norm_w
+    R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROW_BYTES, 4
+    R4_S_MOV_B32         22, 4
+    R4_S_MOV_B32         23, 5
+    R4_S_BRANCH          .do_qk_common
+.do_ik:
+    R4_S_LOAD_B64        4,  0, 216                 ; s[4:5] = ik_in
+    R4_S_LOAD_B64        22, 0, 224                 ; s[22:23] = index_cache
+    R4_S_LOAD_B64        14, 0, 240                 ; s[14:15] = ik_norm_w
+    R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROW_BYTES, 4
+    R4_S_LSHL_B32        24, 18, R_IMM(7+ACT_SHIFT) ; pos * 128 * ACT_BYTES (n_kv=1)
+    R4_S_ADD_CO_U32      22, 22, 24
+    R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
+    R4_S_BRANCH          .do_qk_common
+%endif
 .v_ok:
     ; src = v_in + v_h * head_bytes
     R4_S_LSHL_B32        23, 22, R_IMM(7+ACT_SHIFT)
@@ -139,6 +172,14 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_U16   13, 6, 14, 64
     R4_GLOBAL_LOAD_U16   14, 6, 14, 128
     R4_GLOBAL_LOAD_U16   15, 6, 14, 192
+%ifdef MM_SPX_TP4
+    ; Issue inv_freq table load in the same VMEM batch to avoid a second wait.
+    R4_S_CMP_EQ_U32      26, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .wait_qk_loads
+    R4_V_LSHLREV_B32_E32 18, R_IMM(2), 0
+    R4_GLOBAL_LOAD_B32   18, 18, 0, 80
+.wait_qk_loads:
+%endif
     R4_S_WAIT_LOADCNT    0
     ACT_WIDEN 2
     ACT_WIDEN 3
@@ -181,9 +222,7 @@ times (256 - 64) db 0
 %ifdef MM_SPX_TP4
     R4_S_CMP_EQ_U32 26, R_IMM(0)
     R4_S_CBRANCH_SCC1 .compute_freq
-    R4_V_LSHLREV_B32_E32 8, R_IMM(2), 0
-    R4_GLOBAL_LOAD_B32 8, 8, 0, 80
-    R4_S_WAIT_LOADCNT 0
+    R4_V_MOV_B32_E32 8, R_VSRC(18)
     R4_S_BRANCH .angle
 .compute_freq:
 %endif

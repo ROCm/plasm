@@ -1,6 +1,8 @@
 ; Shared by the SPX host and prefill kernels. Each stride is in bytes.
 %ifdef MM_BATCH
-    %if MM_CHUNK_ROWS = 64
+    %ifndef MM_CHUNK_ROWS
+        %define MM_ROW_BITS 6
+    %elif MM_CHUNK_ROWS = 64
         %define MM_ROW_BITS 6
     %elif MM_CHUNK_ROWS = 256
         %define MM_ROW_BITS 8

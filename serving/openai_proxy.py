@@ -9,19 +9,280 @@ EOS stopping, and OpenAI `/v1/chat/completions` + `/v1/completions` compatibilit
 """
 
 import argparse
+import bisect
 import codecs
+import collections
 import datetime
 import functools
 import http.client
 import json
 import os
 import re
+import socket
+import threading
 import time
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jinja2
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _json_loads(raw: bytes):
+    if _orjson is not None:
+        return _orjson.loads(raw)
+    return json.loads(raw.decode("utf-8"))
+
+
+def _json_dumps_bytes(obj) -> bytes:
+    if _orjson is not None:
+        return _orjson.dumps(obj)
+    return json.dumps(obj, separators=(",", ":")).encode("utf-8")
+
+
+def _fast_lcp(a: str, b: str) -> int:
+    """Return exact longest common prefix length of two strings."""
+    n = min(len(a), len(b))
+    step = 65536
+    i = 0
+    while i + step <= n and a[i : i + step] == b[i : i + step]:
+        i += step
+    lo, hi = i, min(n, i + step)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if a[i:mid] == b[i:mid]:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _is_clean_ascii_boundary(text: str, pos: int) -> bool:
+    """True when pos sits at a safe ASCII boundary (avoids NFC, digit-group, or multi-space drift)."""
+    if pos <= 0 or pos >= len(text):
+        return False
+    prev_ch = text[pos - 1]
+    curr_ch = text[pos]
+    if ord(prev_ch) >= 128 or ord(curr_ch) >= 128:
+        return False
+    if prev_ch.isdigit():
+        return False
+    if prev_ch.isspace() and curr_ch.isspace():
+        return False
+    return True
+
+
+class _PrefixEntry:
+    __slots__ = ("text", "ids", "anchors_c", "anchors_t", "head_sig")
+
+    def __init__(self, text: str, ids: list[int], anchors_c: list[int], anchors_t: list[int]):
+        self.text = text
+        self.ids = ids
+        self.anchors_c = anchors_c
+        self.anchors_t = anchors_t
+        self.head_sig = hash(text[:1024])
+
+
+class IncrementalPrefixCache:
+    """Thread-safe LRU prefix cache for exact incremental BPE tokenization.
+
+    Reuses token IDs from a previously tokenized prompt sharing a long character
+    prefix, tokenizing only a short overlap window plus the new suffix, and
+    verifies exact token-ID and character-offset synchronization across
+    VERIFY_K consecutive tokens strictly before the divergence margin.
+    Falls back to full tokenization if verification fails.
+    """
+
+    VERIFY_K = 8
+    SPARSE_STRIDE = 512
+    DENSE_TAIL_TOKENS = 2048
+    DENSE_STRIDE = 16
+    MIN_CACHE_CHARS = 512
+    WARMUP_CHARS = 128
+
+    def __init__(self, max_added_len: int = 32, max_entries: int = 32, max_total_chars: int = 64_000_000):
+        self.margin_chars = max(64, 2 * max_added_len)
+        self.max_entries = max_entries
+        self.max_total_chars = max_total_chars
+        self._lock = threading.Lock()
+        self._entries: collections.OrderedDict[int, _PrefixEntry] = collections.OrderedDict()
+        self._next_id = 0
+        self._total_chars = 0
+        # Counters for observability / testing
+        self.hits_exact = 0
+        self.hits_incremental = 0
+        self.misses = 0
+        self.fallbacks = 0
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+            self._total_chars = 0
+
+    @classmethod
+    def _sample_anchors(cls, n_tok: int, token_to_chars) -> tuple[list[int], list[int]]:
+        if n_tok <= 0:
+            return [], []
+        dense_start = max(0, n_tok - cls.DENSE_TAIL_TOKENS)
+        idxs = list(range(0, dense_start, cls.SPARSE_STRIDE))
+        idxs.extend(range(dense_start, n_tok, cls.DENSE_STRIDE))
+        ac: list[int] = []
+        at: list[int] = []
+        last_c = -1
+        for ti in idxs:
+            sp = token_to_chars(ti)
+            if sp is not None and sp[0] > last_c:
+                ac.append(sp[0])
+                at.append(ti)
+                last_c = sp[0]
+        return ac, at
+
+    @classmethod
+    def _merge_anchors(
+        cls,
+        prev_ac: list[int],
+        prev_at: list[int],
+        a1_idx: int,
+        tok1: int,
+        c0: int,
+        j_start: int,
+        tail_n_tok: int,
+        tail_token_to_chars,
+        total_tok: int,
+    ) -> tuple[list[int], list[int]]:
+        """Keep prefix anchors before tok1 (thinning old dense ones) and append shifted tail anchors."""
+        dense_start = max(0, total_tok - cls.DENSE_TAIL_TOKENS)
+        ac: list[int] = []
+        at: list[int] = []
+        last_t = -cls.SPARSE_STRIDE
+        for k in range(a1_idx):
+            ti = prev_at[k]
+            if ti < dense_start and ti - last_t < cls.SPARSE_STRIDE:
+                continue
+            ac.append(prev_ac[k])
+            at.append(ti)
+            last_t = ti
+
+        # Add anchors from the spliced tail [j_start .. tail_n_tok)
+        tail_dense_j = max(j_start, total_tok - cls.DENSE_TAIL_TOKENS - (tok1 - j_start))
+        idxs = list(range(j_start, min(tail_n_tok, tail_dense_j), cls.SPARSE_STRIDE))
+        idxs.extend(range(min(tail_n_tok, tail_dense_j), tail_n_tok, cls.DENSE_STRIDE))
+        last_c = ac[-1] if ac else -1
+        for tj in idxs:
+            sp = tail_token_to_chars(tj)
+            if sp is not None:
+                cpos = c0 + sp[0]
+                if cpos > last_c:
+                    ac.append(cpos)
+                    at.append(tok1 + (tj - j_start))
+                    last_c = cpos
+        return ac, at
+
+    def _put(self, entry: _PrefixEntry):
+        if len(entry.text) < self.MIN_CACHE_CHARS or len(entry.text) > self.max_total_chars:
+            return
+        with self._lock:
+            self._next_id += 1
+            self._entries[self._next_id] = entry
+            self._total_chars += len(entry.text)
+            while len(self._entries) > self.max_entries or self._total_chars > self.max_total_chars:
+                _, evicted = self._entries.popitem(last=False)
+                self._total_chars -= len(evicted.text)
+
+    def encode(self, text: str, encode_full_fn) -> list[int]:
+        """Return exact token IDs for text, using verified prefix reuse when possible.
+
+        encode_full_fn(s) must return (ids, token_to_chars_fn, char_to_token_fn).
+        """
+        if len(text) < self.MIN_CACHE_CHARS:
+            ids, _, _ = encode_full_fn(text)
+            return ids
+
+        head_sig = hash(text[:1024])
+        # Snapshot candidate entries matching head_sig (MRU first) under lock
+        with self._lock:
+            candidates = [e for e in reversed(self._entries.values()) if e.head_sig == head_sig][:8]
+
+        best_entry: _PrefixEntry | None = None
+        best_lcp = 0
+        for entry in candidates:
+            lcp = _fast_lcp(entry.text, text)
+            if lcp == len(entry.text) == len(text):
+                with self._lock:
+                    self.hits_exact += 1
+                return list(entry.ids)
+            if lcp > best_lcp:
+                best_lcp = lcp
+                best_entry = entry
+
+        if best_entry is not None and best_lcp >= self.MIN_CACHE_CHARS and best_entry.anchors_c:
+            safe_end = best_lcp - self.margin_chars
+            # Pick a clean splice anchor (c1, tok1) strictly inside safe_end - 64
+            max_c1 = safe_end - 64
+            a1_pos = bisect.bisect_right(best_entry.anchors_c, max_c1) - 1
+            chosen_a1 = -1
+            while a1_pos >= 1:
+                c1 = best_entry.anchors_c[a1_pos]
+                tok1 = best_entry.anchors_t[a1_pos]
+                if tok1 + self.VERIFY_K <= len(best_entry.ids) and _is_clean_ascii_boundary(text, c1):
+                    chosen_a1 = a1_pos
+                    break
+                a1_pos -= 1
+
+            if chosen_a1 >= 1:
+                c1 = best_entry.anchors_c[chosen_a1]
+                tok1 = best_entry.anchors_t[chosen_a1]
+                # Pick warm-up anchor (c0, tok0) at least WARMUP_CHARS before c1
+                a0_pos = bisect.bisect_right(best_entry.anchors_c, c1 - self.WARMUP_CHARS) - 1
+                if a0_pos >= 0:
+                    c0 = best_entry.anchors_c[a0_pos]
+                    # Only take incremental path when tail is meaningfully shorter than full text
+                    if c0 > 0 and (len(text) - c0) < int(0.75 * len(text)):
+                        tail_ids, tail_t2c, tail_c2t = encode_full_fn(text[c0:])
+                        rel_c1 = c1 - c0
+                        j = tail_c2t(rel_c1)
+                        if j is not None and j + self.VERIFY_K <= len(tail_ids):
+                            sp_j = tail_t2c(j)
+                            sp_end = tail_t2c(j + self.VERIFY_K - 1)
+                            if (
+                                sp_j is not None
+                                and sp_end is not None
+                                and sp_j[0] == rel_c1
+                                and c0 + sp_end[1] <= safe_end
+                                and tail_ids[j : j + self.VERIFY_K]
+                                == best_entry.ids[tok1 : tok1 + self.VERIFY_K]
+                            ):
+                                ids = best_entry.ids[:tok1] + tail_ids[j:]
+                                ac, at = self._merge_anchors(
+                                    best_entry.anchors_c,
+                                    best_entry.anchors_t,
+                                    chosen_a1,
+                                    tok1,
+                                    c0,
+                                    j,
+                                    len(tail_ids),
+                                    tail_t2c,
+                                    len(ids),
+                                )
+                                self._put(_PrefixEntry(text, ids, ac, at))
+                                with self._lock:
+                                    self.hits_incremental += 1
+                                return list(ids)
+                        with self._lock:
+                            self.fallbacks += 1
+
+        # Full tokenization fallback / cold miss
+        ids, t2c, _ = encode_full_fn(text)
+        ac, at = self._sample_anchors(len(ids), t2c)
+        self._put(_PrefixEntry(text, ids, ac, at))
+        with self._lock:
+            self.misses += 1
+        return list(ids)
 
 
 def _load_json_opt(path: str):
@@ -249,9 +510,22 @@ class CheckpointTokenizer(BPETokenizer):
 
         super().__init__(model_dir)
         self.hf = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
+        self._rust_tok = getattr(self.hf, "_tokenizer", None)
+        max_added = max((len(k) for k in self.added_special), default=32)
+        self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
+
+    def _encode_rust_with_spans(self, text: str):
+        # The Rust batch binding releases the GIL, even for one prompt.
+        enc = self._rust_tok.encode_batch([text], add_special_tokens=False)[0]
+        return enc.ids, enc.token_to_chars, enc.char_to_token
 
     def encode(self, text, add_bos=False):
-        ids = self.hf.encode(text, add_special_tokens=False)
+        if not text:
+            ids = []
+        elif self._rust_tok is not None:
+            ids = self._prefix_cache.encode(text, self._encode_rust_with_spans)
+        else:
+            ids = self.hf.encode(text, add_special_tokens=False)
         if add_bos and self.bos_id is not None and ids[:1] != [self.bos_id]:
             ids.insert(0, self.bos_id)
         return ids
@@ -259,6 +533,14 @@ class CheckpointTokenizer(BPETokenizer):
     def chat_ids(self, request):
         # A template may put a document marker before BOS. Never add another BOS.
         options = {k: request[k] for k in ("tools", "reasoning_effort") if k in request}
+        if self._rust_tok is not None:
+            rendered = self.hf.apply_chat_template(
+                request.get("messages", []),
+                add_generation_prompt=request.get("add_generation_prompt", True),
+                tokenize=False,
+                **options,
+            )
+            return self.encode(rendered, add_bos=False)
         return self.hf.apply_chat_template(
             request.get("messages", []),
             add_generation_prompt=request.get("add_generation_prompt", True),
@@ -299,7 +581,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         pass
 
     def _send_json(self, code, obj, extra_headers=None):
-        raw = json.dumps(obj).encode("utf-8")
+        raw = _json_dumps_bytes(obj)
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw)))
@@ -355,6 +637,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         is_chat = path == "/v1/chat/completions"
         clen = int(self.headers.get("Content-Length", "0"))
+        # Tool arguments can contain integers beyond the 64-bit range.
+        # Preserve their decimal values when rendering the chat template.
         req_obj = json.loads(self.rfile.read(clen).decode("utf-8"))
 
         tok = self.server.tok
@@ -392,7 +676,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 prompt = prompt[0] if prompt else ""
             prompt_ids = tok.encode(str(prompt), add_bos=True)
 
-        be_body = json.dumps(
+        be_body = _json_dumps_bytes(
             {
                 "model": model,
                 "prompt_token_ids": prompt_ids,
@@ -401,12 +685,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "ignore_eos": ignore_eos,
                 "temperature": temperature,
             }
-        ).encode("utf-8")
+        )
 
         conn = http.client.HTTPConnection(
             self.server.backend_host, self.server.backend_port, timeout=self.server.backend_timeout
         )
         try:
+            conn.connect()
+            if conn.sock is not None:
+                conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             conn.request("POST", "/v1/completions", body=be_body, headers={"Content-Type": "application/json"})
             resp = conn.getresponse()
             if resp.status != 200:
@@ -430,8 +717,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
 
-                def send_sse(payload_str: str):
-                    chunk = f"data: {payload_str}\n\n".encode()
+                def send_sse(payload: bytes | str):
+                    pl_b = payload if isinstance(payload, bytes) else payload.encode("utf-8")
+                    chunk = b"data: " + pl_b + b"\n\n"
                     self.wfile.write(f"{len(chunk):x}\r\n".encode("ascii") + chunk + b"\r\n")
                     self.wfile.flush()
 
@@ -450,7 +738,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     pl = line[6:]
                     if pl == "[DONE]":
                         break
-                    obj = json.loads(pl)
+                    obj = _json_loads(pl.encode("utf-8"))
                     txt = obj.get("choices", [{}])[0].get("text", "").strip()
                     if not txt:
                         continue
@@ -494,7 +782,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                 "model": model,
                                 "choices": [{"index": 0, "text": piece, "finish_reason": None}],
                             }
-                        send_sse(json.dumps(chunk_obj))
+                        send_sse(_json_dumps_bytes(chunk_obj))
                     if hit_eos:
                         break
 
@@ -518,8 +806,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         "prompt_tokens_details": {"cached_tokens": radix_hits},
                     },
                 }
-                send_sse(json.dumps(fin_obj))
-                send_sse("[DONE]")
+                send_sse(_json_dumps_bytes(fin_obj))
+                send_sse(b"[DONE]")
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
             else:
@@ -535,7 +823,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     pl = line[6:]
                     if pl == "[DONE]":
                         break
-                    obj = json.loads(pl)
+                    obj = _json_loads(pl.encode("utf-8"))
                     txt = obj.get("choices", [{}])[0].get("text", "").strip()
                     if not txt:
                         continue
@@ -621,7 +909,7 @@ def main():
         model_name,
         args.backend_host,
         args.backend_port,
-        args.backend_timeout,
+        backend_timeout=args.backend_timeout,
     )
     print(
         f"OpenAI proxy listening on http://{args.host}:{args.port} -> {args.backend_host}:{args.backend_port}",
