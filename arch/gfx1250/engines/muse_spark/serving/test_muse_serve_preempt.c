@@ -160,8 +160,13 @@ typedef struct {
     const uint32_t *ctx_src_idx;
     const uint64_t *ctx_tok_meta;
     const uint32_t *cur_toks;
+#ifdef MS_SPX_TP4
+    const uint64_t *req_slots;
+    const uint64_t *req_base_pos;
+#else
     const uint32_t *req_slots;
     const uint32_t *req_base_pos;
+#endif
     uint32_t       *out_draft_ids;
     uint32_t        n_ctx;
     uint32_t        c_draft;
@@ -183,7 +188,13 @@ extern SchedBatch sv_cb_batch;
 extern SchedReq   sv_cb_sched_reqs[SV_SCHED_MAX_REQS];
 extern CbReqState sv_cb_req_st[SV_SCHED_MAX_REQS];
 extern ConnMeta   sv_conns[SV_MAX_CONNS];
+#ifdef MS_SPX_TP4
+extern uint32_t  *sv_tok_bufs_ptr;
+static inline uint32_t *sv_tok_buf_conn0(void) { return sv_tok_bufs_ptr; }
+#else
 extern uint32_t   sv_tok_bufs[SV_MAX_CONNS * SV_MAX_TOTAL_TOKS];
+static inline uint32_t *sv_tok_buf_conn0(void) { return sv_tok_bufs; }
+#endif
 extern uint64_t   sv_cb_tok_meta[];
 extern uint8_t    sv_cb_attn_tiles[];
 extern int32_t    sv_cb_active_cnt;
@@ -220,7 +231,9 @@ void muse_prefill_chunked_816b(void) {}
 void muse_prefill_set_df_committed_pos(void) {}
 void muse_cb_init(void) {}
 uint64_t kfd_mgpu_alloc_vram(void) { return 0; }
-uint64_t kfd_mgpu_alloc_shared(void) { return 0; }
+uint64_t kfd_mgpu_alloc_shared(uint64_t size) {
+    return (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+}
 void kfd_mgpu_enqueue(void) {}
 void kfd_mgpu_sync_all(void) {}
 int64_t plasm_http_listen_tcp(uint32_t port, uint16_t *out_port) { (void)port; (void)out_port; return -1; }
@@ -407,8 +420,12 @@ int32_t muse_cb_dflash2_step(CbDfArgs *args) {
     if (cb_df_overlap_fn) cb_df_overlap_fn();
 
     for (uint32_t c = 0; c < args->c_draft; c++) {
-        uint32_t slot = args->req_slots[c] & 0xFFu;
+        uint32_t slot = (uint32_t)(args->req_slots[c] & 0xFFu);
+#ifdef MS_SPX_TP4
+        uint32_t base_pos = (uint32_t)(args->req_base_pos[c] & 0xFFFFFFFFu);
+#else
         uint32_t base_pos = args->req_base_pos[c] & 0xFFFFu;
+#endif
         uint32_t cur_tok = args->cur_toks[c];
         SchedReq *r = &sv_cb_sched_reqs[slot];
         uint32_t exp_base = r->prompt_len + r->gen_toks;
@@ -505,11 +522,12 @@ static RunResult run_scenario(
     c->t_start_ns = 1;
     c->ignore_eos = 1;
 
+    uint32_t *tb = sv_tok_buf_conn0();
     for (uint32_t p = 0; p < prompt_len; p++) {
-        sv_tok_bufs[p] = expected_tok(p);
+        tb[p] = expected_tok(p);
     }
     for (uint32_t p = prompt_len; p < prompt_len + max_tokens + 16; p++) {
-        sv_tok_bufs[p] = 0xDEADBEEFu;
+        tb[p] = 0xDEADBEEFu;
     }
 
     sv_cb_run_engine();
@@ -517,7 +535,7 @@ static RunResult run_scenario(
     res.sse_len = g_mock.sse_len;
     memcpy(res.sse, g_mock.sse_buf, g_mock.sse_len + 1);
     res.total_toks = prompt_len + max_tokens;
-    memcpy(res.toks, sv_tok_bufs, res.total_toks * sizeof(uint32_t));
+    memcpy(res.toks, tb, res.total_toks * sizeof(uint32_t));
     res.emitted = sv_cb_req_st[0].emitted;
     res.ttft_ns = sv_cb_req_st[0].ttft_ns;
     res.preempt_done = g_mock.preempt_done;

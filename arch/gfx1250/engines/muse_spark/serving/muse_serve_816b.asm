@@ -443,7 +443,11 @@ global sv_cb_batch
 global sv_cb_sched_reqs
 global sv_cb_req_st
 global sv_conns
+%ifdef MS_SPX_TP4
+global sv_tok_bufs_ptr
+%else
 global sv_tok_bufs
+%endif
 global sv_cb_tok_meta
 global sv_cb_attn_tiles
 global sv_cb_active_cnt

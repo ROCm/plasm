@@ -193,7 +193,7 @@ $(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm | $(BUILD)
 
 test-preempt: top_objs
 	$(NASM) $(NASM_INC) $(NASMFLAGS) -DMUSE_SERVE_TEST_EXPORTS muse_serve_816b.asm -o muse_serve_816b_test.o
-	cc -O2 -no-pie -Wall -Wextra -Werror -std=c11 test_muse_serve_preempt.c muse_serve_816b_test.o $(TOP_SERVE)/scheduler.o $(TOP_SERVE)/radix_tree.o $(TOP_SERVE)/paged_kv.o -o test_muse_serve_preempt
+	cc -O2 -no-pie -Wall -Wextra -Werror -std=c11 $(EXTRA_NASM) test_muse_serve_preempt.c muse_serve_816b_test.o $(TOP_SERVE)/scheduler.o $(TOP_SERVE)/radix_tree.o $(TOP_SERVE)/paged_kv.o -o test_muse_serve_preempt
 	./test_muse_serve_preempt
 
 clean:
