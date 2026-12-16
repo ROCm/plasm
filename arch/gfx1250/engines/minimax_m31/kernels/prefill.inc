@@ -5,7 +5,12 @@
 %macro MM_ROW 0
 %ifdef MM_PREFILL
     R4_S_MOV_B32    2, S_TTMP9
+%if MM_ROW_BITS > 6
+    R4_S_MOV_B32_LIT 48, MM_ROWS-1
+    R4_S_AND_B32    3, 2, 48
+%else
     R4_S_AND_B32    3, 2, R_IMM(MM_ROWS-1)
+%endif
     R4_S_LSHR_B32   2, 2, R_IMM(MM_ROW_BITS)
 %endif
 %endmacro

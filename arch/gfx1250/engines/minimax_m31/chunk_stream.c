@@ -1,12 +1,12 @@
-// Convert a recorded scalar body once per rank. The 64-row stream uses
+// Convert a recorded scalar body once per rank. The chunk stream uses
 // the same weights and KV history. Per-step patches touch only positions,
 // the score grid, token IDs and the shared per-row metadata.
 #include "chunk_packet.h"
 
 #ifdef MM_DSPARK
-enum { M = 64, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 22, TILES = (M * 4 + 32 * 15) / 16 };
+enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 22, TILES = (M * 4 + 32 * 15) / 16 };
 #else
-enum { M = 64, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 21, TILES = (M * 4 + 32 * 15) / 16 };
+enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 21, TILES = (M * 4 + 32 * 15) / 16 };
 #endif
 enum {
     LINEAR = 2,
@@ -27,29 +27,6 @@ static void put(uint32_t *a, unsigned offset, uintptr_t v) {
     a[offset / 4 + 1] = v >> 32;
 }
 
-static unsigned linear(uint32_t *x, const uint32_t *a) {
-    unsigned count = a[8] == 2048 && a[9] == 6144 ? 5 : 1;
-    put(x, 0, (uintptr_t)(x + 16));
-    put(x, 8, ptr(a, 24));
-    x[4] = M;
-    x[5] = a[9];
-    x[6] = STRIDE;
-    x[7] = count;
-    x[8] = 0;
-    for (unsigned i = 0; i < count; i++) {
-        uint32_t *desc = x + 16 + 8 * i;
-        const uint32_t *src = a + (i ? 4 + 8 * i : 0);
-        for (unsigned j = 0; j < 6; j++)
-            desc[j] = src[j];
-        desc[6] = src[i ? 6 : 8];
-        desc[7] = STRIDE;
-        if (!desc[6] || desc[6] % 64)
-            return 0;
-        x[8] += desc[6] / 64;
-    }
-    return x[8] * 128;
-}
-
 // Scratch consists of 128 KiB of aligned kernarg storage per rank.
 // Each layer consumes at most 1216 bytes.
 int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *storage,
@@ -67,9 +44,10 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
         unsigned words = 0;
         switch (kid) {
         case LINEAR:
-            words = 64;
-            break;
         case GATE:
+            // Keep the original projection arguments and partition M by 16.
+            p->grid = base[i].grid * (M / 16);
+            continue;
         case GQA:
             words = 32;
             break;
@@ -100,24 +78,6 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
             x[j] = 0;
         p->args = x;
         switch (kid) {
-        case LINEAR:
-            p->grid = linear(x, a);
-            if (!p->grid)
-                return 1;
-            p->block = 128;
-            p->lds = 6400;
-            break;
-        case GATE:
-            for (unsigned j = 0; j < 12; j++)
-                x[j] = a[j];
-            x[12] = M;
-            x[13] = a[12];
-            x[14] = a[13];
-            x[15] = x[16] = STRIDE;
-            p->grid = (x[13] / 64) * 128;
-            p->block = 128;
-            p->lds = 6400;
-            break;
         case GQA:
             for (unsigned j = 0; j < 24; j++)
                 x[j] = a[j];
