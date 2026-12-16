@@ -613,13 +613,32 @@ def test_loader_packs_expert_panels(tmp_path):
     lib = tmp_path / "pack.so"
     asm = tmp_path / "pack.asm"
     asm.write_text(
-        "bits 64\nsection .text\nglobal pack_expert_weights, pack_expert_scales\n"
+        "bits 64\nsection .text\n%define MM_CHUNK_PREFILL 1\n"
+        "global pack_dense_weights_strided, pack_expert_weights, pack_expert_scales\n"
         'global pack_expert_weights_strided, pack_expert_scales_strided\n%include "moe_pack.inc"\n'
     )
     subprocess.run(["nasm", "-felf64", "-o", obj, asm], cwd=folder, check=True)
     subprocess.run(["ld", "-shared", "-z", "noexecstack", "-o", lib, obj], check=True)
     loader = ctypes.CDLL(str(lib))
     rng = np.random.default_rng(219)
+    # MXFP8 panels preserve both halves of each 32-element tile in order.
+    # Include row shards, column shards with a larger source pitch, and
+    # the replicated index K. Scales use the same packer as the experts.
+    for n, k, axis in [(128, 6144, None), (512, 6144, 0), (64, 8192, 1), (64, 3072, 1)]:
+        for pack, width, block in [(loader.pack_dense_weights_strided, k, 32),
+                                   (loader.pack_expert_scales_strided, k // 32, 4)]:
+            pack.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]
+            pack.restype = None
+            raw = rng.integers(0, 256, size=n * width + 1, dtype=np.uint8)
+            src = raw[1:].reshape(n, width)
+            for shard in [src] if axis is None else np.split(src, 4, axis):
+                rows, cols = shard.shape
+                dst = np.full(shard.size + 128, 0xA5, np.uint8)
+                pack(dst.ctypes.data + 64, shard.ctypes.data, cols, rows, width)
+                ref = shard.reshape(rows // 16, 16, cols // block, block).transpose(0, 2, 1, 3)
+                np.testing.assert_array_equal(dst[64:-64], ref.ravel())
+                assert np.all(dst[:64] == 0xA5) and np.all(dst[-64:] == 0xA5)
+
     for n, k in [(3072, 6144), (6144, 3072)]:
         codes = rng.integers(0, 256, size=(n, k // 2), dtype=np.uint8)
         scales = rng.integers(0, 256, size=(n, k // 32), dtype=np.uint8)

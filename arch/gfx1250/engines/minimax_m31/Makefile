@@ -181,7 +181,7 @@ $(BUILD)/.strict_isa: FORCE | $(BUILD)
 
 $(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.dspark minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
-$(BUILD)/safetensors_minimax.o: $(BUILD)/.grouped_moe moe_pack.inc moe_layout.inc
+$(BUILD)/safetensors_minimax.o: $(BUILD)/.chunk_prefill $(BUILD)/.grouped_moe moe_pack.inc moe_layout.inc
 $(BUILD)/minimax_main.o $(BUILD)/attention_main.o: moe_layout.inc
 $(BUILD)/k_moe_w4a16.bin $(BUILD)/k_moe_w4a16_dn.bin: moe_layout.inc
 $(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc

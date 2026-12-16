@@ -1615,23 +1615,27 @@ def test_dspark_mxfp8_split_generalized_rocjitsu():
                 assert cos > 0.9999, f"batch64 ctx_kv {tag} M={m_b}: cos={cos}"
 
         # 6. Target fixed-stride (MM_ROW_BYTES=12288) ABI compatibility check
-        M_t, K_t, N_t, stride_elems = 8, 1024, 32, 6144
-        x_t = np.zeros((M_t, stride_elems), dtype=np.uint16)
-        x_t_f = rng.standard_normal((M_t, K_t)).astype(np.float32) * 0.25
-        x_t[:, :K_t] = _f32_to_bf16(x_t_f)
-        x_t_r = _bf16_to_f32(x_t[:, :K_t])
-        wt, st, wt_f = _make_mxfp8_weights(rng, N_t, K_t)
-        bx_t = kfd.alloc(x_t.nbytes); bx_t.write_array(x_t)
-        bw_t = kfd.alloc(wt.nbytes); bw_t.write_array(wt)
-        bs_t = kfd.alloc(st.nbytes); bs_t.write_array(st)
-        by_t = kfd.alloc(M_t * stride_elems * 2)
-        by_t.write_array(np.zeros((M_t, stride_elems), dtype=np.uint16))
-        ka_t = struct.pack("<QQQQIIII", by_t.va, bw_t.va, bs_t.va, bx_t.va, N_t, K_t, 0, 0)
-        kfd.dispatch(k_tgt, ka_t, grid_x=(N_t // 16) * 256, block_x=256, lds_bytes=8192)
-        got_t = _bf16_to_f32(by_t.read_array(np.uint16, M_t * stride_elems).reshape(M_t, stride_elems)[:, :N_t])
-        ref_t = x_t_r @ wt_f.T
-        cos_t = float(np.dot(got_t.ravel(), ref_t.ravel()) / (np.linalg.norm(got_t) * np.linalg.norm(ref_t)))
-        assert cos_t > 0.9999, f"target fixed-stride prefill: cos={cos_t}"
+        for K_t in (1024, 768, 2048, 3072, 6144):
+            M_t, N_t, stride_elems = 8, 32, 6144
+            x_t = np.zeros((M_t, stride_elems), dtype=np.uint16)
+            x_t_f = rng.standard_normal((M_t, K_t)).astype(np.float32) * 0.25
+            x_t[:, :K_t] = _f32_to_bf16(x_t_f)
+            x_t_r = _bf16_to_f32(x_t[:, :K_t])
+            wt, st, wt_f = _make_mxfp8_weights(rng, N_t, K_t)
+            # The target uses 16-column panels, the draft uses row-major weights.
+            wt = wt.reshape(-1, 16, K_t // 32, 32).transpose(0, 2, 1, 3).copy()
+            st = st.reshape(-1, 16, K_t // 128, 4).transpose(0, 2, 1, 3).copy()
+            bx_t = kfd.alloc(x_t.nbytes); bx_t.write_array(x_t)
+            bw_t = kfd.alloc(wt.nbytes); bw_t.write_array(wt)
+            bs_t = kfd.alloc(st.nbytes); bs_t.write_array(st)
+            by_t = kfd.alloc(M_t * stride_elems * 2)
+            by_t.write_array(np.zeros((M_t, stride_elems), dtype=np.uint16))
+            ka_t = struct.pack("<QQQQIIII", by_t.va, bw_t.va, bs_t.va, bx_t.va, N_t, K_t, 0, 0)
+            kfd.dispatch(k_tgt, ka_t, grid_x=(N_t // 16) * 256, block_x=256, lds_bytes=8192)
+            got_t = _bf16_to_f32(by_t.read_array(np.uint16, M_t * stride_elems).reshape(M_t, stride_elems)[:, :N_t])
+            ref_t = x_t_r @ wt_f.T
+            cos_t = float(np.dot(got_t.ravel(), ref_t.ravel()) / (np.linalg.norm(got_t) * np.linalg.norm(ref_t)))
+            assert cos_t > 0.9999, f"target fixed-stride prefill: cos={cos_t}"
 
 
 def test_dspark_synthetic_acceptance_mode(dspark_lib):
