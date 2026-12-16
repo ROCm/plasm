@@ -79,8 +79,11 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
         unsigned words = 0;
         switch (kid) {
         case LINEAR:
+            // Chunk linear workgroups cover two adjacent 16-column panels.
+            p->grid = (base[i].grid / 2) * (M / 16);
+            p->lds = 16384;
+            continue;
         case GATE:
-            // Keep the original projection arguments and partition M by 16.
             p->grid = base[i].grid * (M / 16);
             continue;
         case ROUTER_GEMV:
@@ -113,7 +116,7 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
         case UP:
         case DOWN:
 #ifdef MM_TP_EXPERTS
-            p->grid = TILES * (kid == UP ? 48 * 128 : 384 * 32);
+            p->grid = TILES * (kid == UP ? 48 * 128 : 96 * 64);
             p->block = kid == UP ? 128 : 64;
             p->lds = kid == UP ? 8192 : 0;
 #else

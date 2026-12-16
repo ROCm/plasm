@@ -477,8 +477,11 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
         b_yg48 = kfd.alloc(M_pad * 6144 * 2)
         b_yg16 = kfd.alloc(16 * 6144 * 2)
         b_xg.write_bytes(x_g.tobytes())
+        packed = (t4_dir.parent / ".chunk_prefill").read_text().strip() == "1"
+        linear_cols, linear_lds = (32, 16384) if packed else (16, 8192)
+
         def target_bytes(a, block):
-            if (t4_dir.parent / ".chunk_prefill").read_text().strip() == "1":
+            if packed:
                 a = a.reshape(-1, 16, a.shape[1] // block, block).transpose(0, 2, 1, 3)
             return a.tobytes()
 
@@ -488,13 +491,13 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
         b_s2.write_bytes(target_bytes(s2, 4))
 
         ka_l48 = struct.pack("<QQQQIIII", b_yg48.va, b_w1.va, b_s1.va, b_xg.va, N_g, K_g, M_pad, 0)
-        kfd.dispatch(k_lin_t4, ka_l48, grid_x=(N_g // 16) * (M_pad // 16) * 256, block_x=256, lds_bytes=8192)
+        kfd.dispatch(k_lin_t4, ka_l48, grid_x=(N_g // linear_cols) * (M_pad // 16) * 256, block_x=256, lds_bytes=linear_lds)
         got_l48 = np.frombuffer(b_yg48.read_bytes(M_pad * 6144 * 2), dtype=np.uint16).reshape(M_pad, 6144)[:, :N_g]
         for blk in range(3):
             ka_l16 = struct.pack(
                 "<QQQQIIII", b_yg16.va, b_w1.va, b_s1.va, b_xg.va + blk * 16 * 6144 * 2, N_g, K_g, 16, 0
             )
-            kfd.dispatch(k_lin_t4, ka_l16, grid_x=(N_g // 16) * 256, block_x=256, lds_bytes=8192)
+            kfd.dispatch(k_lin_t4, ka_l16, grid_x=(N_g // linear_cols) * 256, block_x=256, lds_bytes=linear_lds)
             ref_l16 = np.frombuffer(b_yg16.read_bytes(16 * 6144 * 2), dtype=np.uint16).reshape(16, 6144)[:, :N_g]
             assert np.array_equal(got_l48[blk * 16 : (blk + 1) * 16], ref_l16), f"linear_t4 M=48 blk {blk} mismatch"
 

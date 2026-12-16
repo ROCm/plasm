@@ -171,8 +171,20 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     } else if (kid == T4K_EMBED) {
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[2]); /* tok_ids_ptr */
         m->vram_meta_checks[g]++;
-    } else if (kid == T4K_GEMM_LIN8) {
-        m->gemm_lin8_seen[g]++;
+    } else if (kid == T4K_GEMM_LIN8 || kid == T4K_GEMM_LIN) {
+        /* Eight waves reduce 16 rows of FP32 partials per output column. */
+        CHECK(bx == 256u && (lds == 8192u || lds == 16384u));
+        uint32_t cols = lds / (8u * 16u * sizeof(float));
+        uint32_t n = u[8], rows = u[10];
+        if (n == MM_Q_PER_GPU * MM_HEAD_DIM) {
+            for (unsigned i = 0; i < 4; i++)
+                n += u[18 + 8 * i];
+        }
+        CHECK(n % cols == 0 && gx == (n / cols) * ((rows + 15u) / 16u) * bx);
+        if (kid == T4K_GEMM_LIN8) {
+            CHECK(rows == 8u && cols == 16u);
+            m->gemm_lin8_seen[g]++;
+        }
     } else if (kid == T4K_GEMM_GATE8) {
         m->gemm_gate8_seen[g]++;
     } else if (kid == T4K_QK_ROPE_KV) {

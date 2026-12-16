@@ -173,6 +173,8 @@ def _ensure_e2e_so() -> ctypes.CDLL:
         str(HERE / "build" / "t4_scheduler.o"),
         "-o", str(so_path),
     ]
+    if (so_path.parent / ".chunk_prefill").read_text().strip() == "1":
+        cmd.append("-DMM_CHUNK_PREFILL")
     subprocess.run(cmd, check=True)
     lib = ctypes.CDLL(str(so_path))
     lib.t4_runtime_arena_bytes.argtypes = [ctypes.POINTER(T4Config)]

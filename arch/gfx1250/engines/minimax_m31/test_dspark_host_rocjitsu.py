@@ -1635,6 +1635,24 @@ def test_dspark_mxfp8_split_generalized_rocjitsu():
             cos_t = float(np.dot(got_t.ravel(), ref_t.ravel()) / (np.linalg.norm(got_t) * np.linalg.norm(ref_t)))
             assert cos_t > 0.9999, f"target fixed-stride prefill: cos={cos_t}"
 
+            # The chunk kernel computes both 16-column panels in one workgroup.
+            # Permute the reference rows so a wrong row tile is visible.
+            chunk_flag = build_dir / ".chunk_prefill"
+            if chunk_flag.exists() and chunk_flag.read_text().strip() == "1":
+                rows = int((build_dir / ".chunk_rows").read_text())
+                order = rng.integers(M_t, size=rows)
+                chunk = kfd.load_kernel(build_dir / "k_gemm_mxfp8_linear_batch.bin")
+                bx_chunk = kfd.alloc(rows * stride_elems * 2)
+                bx_chunk.write_array(x_t[order])
+                guard = np.full((rows + 1, stride_elems), sentinel, dtype=np.uint16)
+                by_chunk = kfd.alloc(guard.nbytes)
+                by_chunk.write_array(guard)
+                args = struct.pack("<4Q4I", by_chunk.va, bw_t.va, bs_t.va, bx_chunk.va, N_t, K_t, 0, 0)
+                kfd.dispatch(chunk, args, grid_x=(rows // 16) * (N_t // 32) * 256, block_x=256, lds_bytes=16384)
+                result = by_chunk.read_array(np.uint16, guard.shape)
+                guard[:rows, :N_t] = by_t.read_array(np.uint16, (M_t, stride_elems))[order, :N_t]
+                np.testing.assert_array_equal(result, guard)
+
 
 def test_dspark_synthetic_acceptance_mode(dspark_lib):
     """Verify opt-in synthetic acceptance mode (K=7, mean 4.04) matches the public

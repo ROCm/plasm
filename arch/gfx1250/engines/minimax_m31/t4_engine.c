@@ -26,7 +26,7 @@ _Static_assert(sizeof(T4Engine) <= 16384u, "T4Engine size limit");
      T4_DS_IB_CACHE_SLOTS * T4_DS_IB_KARG_BYTES)
 #define T4_EXPERT_TAG_OFF  64u
 #ifdef MM_TP_EXPERTS
-#define T4_EXPERT_LAYOUT   0x31543457u /* 'W4T1' */
+#define T4_EXPERT_LAYOUT   0x32543457u /* 'W4T2' */
 #else
 #define T4_EXPERT_LAYOUT   0x31503457u /* 'W4P1' */
 #endif
@@ -1172,6 +1172,14 @@ static int t4_emit_step_gpu(T4Engine *eng, const T4StepPlan *plan, uint32_t g,
     uint32_t gemm_lin_kid = (M_pad == 8u && cfg->kcode_va[g][T4K_GEMM_LIN8])
                                 ? T4K_GEMM_LIN8
                                 : T4K_GEMM_LIN;
+    /* The eight-row and unpacked paths use one weight panel per group. */
+    uint32_t linear_cols = 16u, linear_lds = 8192u;
+#ifdef MM_CHUNK_PREFILL
+    if (gemm_lin_kid == T4K_GEMM_LIN) {
+        linear_cols = 32u;
+        linear_lds = 16384u;
+    }
+#endif
     uint32_t gemm_gate_kid = (M_pad == 8u && H == 6144u && cfg->kcode_va[g][T4K_GEMM_GATE8])
                                  ? T4K_GEMM_GATE8
                                  : T4K_GEMM_GATE;
@@ -1267,7 +1275,7 @@ static int t4_emit_step_gpu(T4Engine *eng, const T4StepPlan *plan, uint32_t g,
             ka->extra[2].out = eng->iq_buf[g]; ka->extra[2].w = lp->iq_w; ka->extra[2].s = lp->iq_s; ka->extra[2].N = T4_HEAD_DIM;
             ka->extra[3].out = eng->ik_buf[g]; ka->extra[3].w = lp->ik_w; ka->extra[3].s = lp->ik_s; ka->extra[3].N = T4_HEAD_DIM;
             rc = step_emit(eng, g, gemm_lin_kid, ka, sizeof(*ka),
-                           (total_qkv_cols / 16u) * n_m_tiles * 256u, 256u, 8192u, 0, pkt_ptr);
+                           (total_qkv_cols / linear_cols) * n_m_tiles * 256u, 256u, linear_lds, 0, pkt_ptr);
             if (rc != 0)
                 return rc;
         }
@@ -1403,7 +1411,7 @@ static int t4_emit_step_gpu(T4Engine *eng, const T4StepPlan *plan, uint32_t g,
             ka->K = q_dim;
             ka->M_pad = M_pad;
             rc = step_emit(eng, g, gemm_lin_kid, ka, sizeof(*ka),
-                           (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0, pkt_ptr);
+                           (H / linear_cols) * n_m_tiles * 256u, 256u, linear_lds, 0, pkt_ptr);
             if (rc != 0)
                 return rc;
         }
@@ -1449,7 +1457,7 @@ static int t4_emit_step_gpu(T4Engine *eng, const T4StepPlan *plan, uint32_t g,
             ka_d->K = cfg->dense_inter_gpu;
             ka_d->M_pad = M_pad;
             rc = step_emit(eng, g, gemm_lin_kid, ka_d, sizeof(*ka_d),
-                           (H / 16u) * n_m_tiles * 256u, 256u, 8192u, 0, pkt_ptr);
+                           (H / linear_cols) * n_m_tiles * 256u, 256u, linear_lds, 0, pkt_ptr);
             if (rc != 0)
                 return rc;
 
@@ -1513,7 +1521,7 @@ static int t4_emit_step_gpu(T4Engine *eng, const T4StepPlan *plan, uint32_t g,
             ka_sd->K = cfg->shared_inter_gpu;
             ka_sd->M_pad = M_pad;
             rc = step_emit(eng, g, gemm_lin_kid, ka_sd, sizeof(*ka_sd),
-                           (H / 16u) * n_m_tiles * 256u, 256u, 8192u, ENG_FENCE_NOREL, pkt_ptr);
+                           (H / linear_cols) * n_m_tiles * 256u, 256u, linear_lds, ENG_FENCE_NOREL, pkt_ptr);
             if (rc != 0)
                 return rc;
 
