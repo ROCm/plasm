@@ -181,7 +181,7 @@ $(BUILD)/.strict_isa: FORCE | $(BUILD)
 
 $(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.dspark minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
-$(BUILD)/safetensors_minimax.o: $(BUILD)/.grouped_moe moe_pack.inc moe_layout.inc
+$(BUILD)/safetensors_minimax.o: $(BUILD)/.chunk_prefill $(BUILD)/.grouped_moe moe_pack.inc moe_layout.inc
 $(BUILD)/minimax_main.o $(BUILD)/attention_main.o: moe_layout.inc
 $(BUILD)/k_moe_w4a16.bin $(BUILD)/k_moe_w4a16_dn.bin: moe_layout.inc
 $(BUILD)/large/k_moe_w4a16.bin $(BUILD)/large/k_moe_w4a16_dn.bin: moe_layout.inc
@@ -468,6 +468,10 @@ $(BUILD)/t4/k_embed_bf16_t4.bin: kernels/k_embed_bf16.asm kernels/chunk_attentio
 $(BUILD)/t4/k_rmsnorm_gemma_t4.bin: kernels/k_rmsnorm_gemma.asm kernels/prefill.inc | $(BUILD)
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -f bin $< -o $@
+# The target kernels must use the same weight layout as the model loader.
+T4_DENSE := $(addprefix $(BUILD)/t4/,k_gemm_mxfp8_linear_t4.bin k_gemm_mxfp8_gate_t4.bin)
+$(T4_DENSE): $(BUILD)/.chunk_prefill
+$(T4_DENSE): private T4_KFLAGS += $(if $(filter 1,$(CHUNK_PREFILL)),-DMM_CHUNK_PREFILL)
 $(BUILD)/t4/k_gemm_mxfp8_linear_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -DMM_BATCH -f bin $< -o $@

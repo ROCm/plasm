@@ -477,10 +477,15 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
         b_yg48 = kfd.alloc(M_pad * 6144 * 2)
         b_yg16 = kfd.alloc(16 * 6144 * 2)
         b_xg.write_bytes(x_g.tobytes())
-        b_w1.write_bytes(w1.tobytes())
-        b_s1.write_bytes(s1.tobytes())
-        b_w2.write_bytes(w2.tobytes())
-        b_s2.write_bytes(s2.tobytes())
+        def target_bytes(a, block):
+            if (t4_dir.parent / ".chunk_prefill").read_text().strip() == "1":
+                a = a.reshape(-1, 16, a.shape[1] // block, block).transpose(0, 2, 1, 3)
+            return a.tobytes()
+
+        b_w1.write_bytes(target_bytes(w1, 32))
+        b_s1.write_bytes(target_bytes(s1, 4))
+        b_w2.write_bytes(target_bytes(w2, 32))
+        b_s2.write_bytes(target_bytes(s2, 4))
 
         ka_l48 = struct.pack("<QQQQIIII", b_yg48.va, b_w1.va, b_s1.va, b_xg.va, N_g, K_g, M_pad, 0)
         kfd.dispatch(k_lin_t4, ka_l48, grid_x=(N_g // 16) * (M_pad // 16) * 256, block_x=256, lds_bytes=8192)
@@ -506,6 +511,15 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
             kfd.dispatch(k_gate_t4, ka_g16, grid_x=(N_g // 16) * 256, block_x=256, lds_bytes=16384)
             ref_g16 = np.frombuffer(b_yg16.read_bytes(16 * 6144 * 2), dtype=np.uint16).reshape(16, 6144)[:, :N_g]
             assert np.array_equal(got_g48[blk * 16 : (blk + 1) * 16], ref_g16), f"gate_t4 M=48 blk {blk} mismatch"
+
+        # Compare all target tiles against the row-major draft projection.
+        b_w1.write_bytes(w1.tobytes())
+        b_s1.write_bytes(s1.tobytes())
+        b_xg.write_bytes(x_g[:, :K_g].tobytes())
+        ka_ref = struct.pack("<QQQQIIII", b_yg48.va, b_w1.va, b_s1.va, b_xg.va, N_g, K_g, M_pad, 0)
+        kfd.dispatch(k_lin_pk, ka_ref, grid_x=(N_g // 16) * (M_pad // 16) * 256, block_x=256, lds_bytes=8192)
+        ref = np.frombuffer(b_yg48.read_bytes(M_pad * N_g * 2), dtype=np.uint16).reshape(M_pad, N_g)
+        np.testing.assert_array_equal(got_l48, ref)
 
         # Non-multiple-of-16 packed M=28 (C4 x 7 DSpark draft) with poisoned guard rows after 28!
         M_pk = 28

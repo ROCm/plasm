@@ -1,11 +1,12 @@
-; Pack a row-major expert directly into the mapped device allocation.
+; Pack a row-major matrix directly into the mapped device allocation.
 ; rdi = dst, rsi = src, edx = bytes per row, ecx = output columns.
 ; Both dimensions are validated before allocation. No temporary tensor.
 ;
 ; One panel spans 16 output columns and 128 K elements. For each pair of
 ; K=32 steps, each half-wave needs the same half of both steps. Interleave
 ; 8-byte halves so one 16-byte load per lane covers those two steps.
-; W: [N/16, K/128, 2 step pairs, 2 halves, 16 columns, 16 bytes]
+; MXFP8: [N/16, K/32, 16 columns, 32 bytes]
+; MXFP4: [N/16, K/128, 2 step pairs, 2 halves, 16 columns, 16 bytes]
 ; S: [N/16, K/128, 16 columns, 4 scale bytes]
 %macro PACK_PANELS 2
 %1:
@@ -35,6 +36,12 @@
     movdqu [rdi+512],xmm2
     movdqu [rdi+768],xmm5
     add rdi,16
+%elif %2 == 32
+    movdqu xmm0,[r10]
+    movdqu xmm1,[r10+16]
+    movdqu [rdi],xmm0
+    movdqu [rdi+16],xmm1
+    add rdi,32
 %else
     mov eax,[r10]
     mov [rdi],eax
@@ -57,3 +64,6 @@
 %endmacro
 PACK_PANELS pack_expert_weights, 64
 PACK_PANELS pack_expert_scales, 4
+%ifdef MM_CHUNK_PREFILL
+PACK_PANELS pack_dense_weights, 32
+%endif

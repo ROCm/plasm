@@ -252,6 +252,9 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
     def _mxfp8(n_out, k_in):
         w = rng.integers(0, 120, size=(n_out, k_in), dtype=np.uint8)
         s = rng.integers(123, 128, size=(n_out, k_in // 32), dtype=np.uint8)
+        if (t4_dir.parent / ".chunk_prefill").read_text().strip() == "1":
+            w = w.reshape(-1, 16, k_in // 32, 32).transpose(0, 2, 1, 3).copy()
+            s = s.reshape(-1, 16, k_in // 128, 4).transpose(0, 2, 1, 3).copy()
         return w, s
 
     # Pre-generate per-layer weights (Layer 0 dense, Layer 1 MoE with 1 local W4A16 expert)
