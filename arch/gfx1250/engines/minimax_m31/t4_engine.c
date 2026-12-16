@@ -517,11 +517,20 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
     uint32_t aux_slots = cfg->aux_ring_slots ? cfg->aux_ring_slots : 4096u;
     eng->aux_ring_stride_b = aux_slots * 5u * T4_ROW_BYTES;
 
-    /* Host-visible coherent GPU-write-only status buffers */
+    /* Host-visible coherent GPU-write-only status buffers + host block-table shadow */
     eng->sh_err_flags = ops->alloc_shared(ops->ctx, 64u);
     eng->sh_timeout_rec = ops->alloc_shared(ops->ctx, 64u);
     if (!eng->sh_err_flags || !eng->sh_timeout_rec)
         return -4;
+    uint64_t bt_words = (uint64_t)cfg->max_reqs * cfg->max_pages_req;
+    if (bt_words > 0u) {
+        uint64_t bt_sh_va = ops->alloc_shared(ops->ctx, bt_words * 4u);
+        if (!bt_sh_va)
+            return -4;
+        eng->bt_shadow = (uint32_t *)(uintptr_t)bt_sh_va;
+        for (uint64_t i = 0; i < bt_words; i++)
+            eng->bt_shadow[i] = 0xFFFFFFFFu;
+    }
 
     /* Compute 64-byte-aligned per-GPU public VRAM metadata slab layout for all
      * host-written, kernel-read tables (zero GPU kernel reads from host GTT). */
@@ -910,13 +919,38 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
         if (plan->n_cow_ops > 0)
             eng_copy_vram(eng->vram_cow_ops[g], plan->cow_ops,
                           (size_t)plan->n_cow_ops * sizeof(T4CowCopyOp));
-        for (uint32_t s = 0; s < cfg->max_reqs && s < T4_MAX_REQS; s++) {
-            if (slot_pages[s] > 0u) {
-                uint64_t row_off = (uint64_t)s * cfg->max_pages_req;
-                eng_copy_vram(eng->vram_block_table[g] + row_off * 4u,
-                              rt->bt_full + row_off,
-                              (size_t)slot_pages[s] * 4u);
+    }
+    /* Publish only changed contiguous block-table runs per active slot to each GPU. */
+    for (uint32_t s = 0; s < cfg->max_reqs && s < T4_MAX_REQS; s++) {
+        uint32_t np = slot_pages[s];
+        if (np == 0u)
+            continue;
+        uint64_t row_off = (uint64_t)s * cfg->max_pages_req;
+        const uint32_t *src = rt->bt_full + row_off;
+        uint32_t *sh = eng->bt_shadow ? (eng->bt_shadow + row_off) : NULL;
+        if (!sh) {
+            for (uint32_t g = 0; g < ng; g++)
+                eng_copy_vram(eng->vram_block_table[g] + row_off * 4u, src, (size_t)np * 4u);
+            eng->stat_bt_writes += np;
+            continue;
+        }
+        uint32_t p = 0u;
+        while (p < np) {
+            if (src[p] == sh[p]) {
+                p++;
+                continue;
             }
+            uint32_t lo = p;
+            while (p < np && src[p] != sh[p]) {
+                sh[p] = src[p];
+                p++;
+            }
+            uint32_t cnt = p - lo;
+            for (uint32_t g = 0; g < ng; g++) {
+                eng_copy_vram(eng->vram_block_table[g] + (row_off + lo) * 4u,
+                              src + lo, (size_t)cnt * 4u);
+            }
+            eng->stat_bt_writes += cnt;
         }
     }
     eng_zero((void *)(uintptr_t)eng->sh_err_flags, 64u);

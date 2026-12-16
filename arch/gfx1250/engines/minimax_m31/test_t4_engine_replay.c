@@ -475,19 +475,38 @@ int main(void) {
     }
 
     /* Verify small-M (M_pad=16 < 32) target path exercises unfused 24-WG/row AR + k_moe_fold + RMSNorm
-     * and passes every packet against its real compiled 64-byte HSA descriptor. */
+     * and passes every packet against its real compiled 64-byte HSA descriptor.
+     * Also verify incremental block-table delta writes: s0's pages are unchanged -> 0 new writes,
+     * then mutating one page writes exactly 1 entry across all 4 GPUs! */
+    uint64_t bt_w_after_step1 = eng.stat_bt_writes;
+    CHECK(bt_w_after_step1 > 0u);
     t4_cancel_request(&rt, (uint32_t)s1);
     t4_cancel_request(&rt, (uint32_t)s2);
     t4_cancel_request(&rt, (uint32_t)s3);
     CHECK(t4_build_step(&rt, &plan) == 0);
     CHECK(plan.m_pad == 16u);
     CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_bt_writes == bt_w_after_step1); /* unchanged pages: 0 VRAM writes! */
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.ar_unfused_seen[g] == 120u); /* 2 ARs x 60 layers */
         CHECK(mock.moe_fold_seen[g] == 57u);    /* 57 MoE layers */
         CHECK(mock.vram_meta_checks[g] > 500u); /* every kernel-read table verified in local VRAM */
         CHECK(((const uint32_t *)(uintptr_t)eng.vram_tok_ids[g])[0] == plan.tok_ids[0]);
+        const uint32_t *vbt = (const uint32_t *)(uintptr_t)eng.vram_block_table[g];
+        CHECK(vbt[(uint64_t)s0 * ecfg.max_pages_req + 0u] == rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u]);
     }
+    /* Force a single page change (CoW / page swap) on s0 -> MUST write exactly 1 block-table entry! */
+    uint32_t orig_s0_p0 = rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u];
+    rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u] = orig_s0_p0 ^ 1u;
+    CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_bt_writes == bt_w_after_step1 + 1u);
+    for (uint32_t g = 0; g < 4u; g++) {
+        const uint32_t *vbt = (const uint32_t *)(uintptr_t)eng.vram_block_table[g];
+        CHECK(vbt[(uint64_t)s0 * ecfg.max_pages_req + 0u] == (orig_s0_p0 ^ 1u));
+    }
+    rt.bt_full[(uint64_t)s0 * ecfg.max_pages_req + 0u] = orig_s0_p0;
+    CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    CHECK(eng.stat_bt_writes == bt_w_after_step1 + 2u);
 
 #if MM_DSPARK
     /* Re-admit 3 more decodes to verify batched draft at C=1, C=2, C=3, C=4 (all 71 pkts + 1 sync!)
@@ -521,7 +540,7 @@ int main(void) {
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
-        CHECK(mock.ar_unfused_seen[g] == 120u + 50u); /* + 5 rounds x 5 draft layers x 2 ARs */
+        CHECK(mock.ar_unfused_seen[g] == 360u + 50u); /* 3 small-M target steps x 120 + 5 draft rounds x 10 */
         CHECK(mock.ds_agent_seen[g] > 0u);            /* draft RoPE/Attn use AGENT fence */
         CHECK(mock.ds_fc_ind_seen[g] == 3u);          /* 3 rounds had unprojected ctx rows */
         CHECK(mock.mk_seen[g] == 5u);

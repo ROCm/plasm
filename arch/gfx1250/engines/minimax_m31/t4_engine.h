@@ -255,6 +255,8 @@ typedef struct {
     uint64_t vram_head_gather[T4_MAX_GPUS];  /* T4HeadGatherEntry[max_rows] */
     uint64_t vram_cow_ops[T4_MAX_GPUS];      /* T4CowCopyOp[T4_MAX_COW_OPS] */
     uint64_t vram_block_table[T4_MAX_GPUS];  /* u32[max_reqs * max_pages_req] */
+    uint32_t *bt_shadow;                     /* host shadow of vram_block_table (init 0xFFFFFFFF) */
+    uint64_t stat_bt_writes;                 /* total block-table u32 entries written per GPU */
 
     /* Host-visible coherent GPU-write-only status & reduction buffers */
     uint64_t sh_err_flags;    /* u32[T4_MAX_GPUS * 4] */
