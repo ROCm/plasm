@@ -52,6 +52,99 @@ def test_collective_timeout(tmp_path):
         subprocess.run([exe, mode], check=True, timeout=3)
 
 
+def test_mirror_cb_fault_latches_sv_gpu_fault(tmp_path):
+    """Verify sv_cb_mirror_c1_prefix sets sv_gpu_fault on negative CB returns, not on no-work."""
+    for tool in ("nasm", "gcc"):
+        if not shutil.which(tool):
+            pytest.skip(f"requires {tool}")
+    source = (SERVING / "muse_serve_816b.asm").read_text()
+    mirror_body = source[source.index(".mir_lp:"):source.index(".mir_ret:")]
+    lines = mirror_body.splitlines()
+
+    def branch_after(marker, prefix):
+        idx = next(i for i, l in enumerate(lines) if marker in l)
+        for l in lines[idx + 1:idx + 5]:
+            if l.strip().startswith(prefix):
+                return l
+        raise AssertionError(f"missing {prefix} after {marker}")
+
+    nowork_br = branch_after("SchedBatch.M_total", "jle")
+    fwd_br = branch_after("call    muse_cb_forward_816b", "js")
+    df_br = branch_after("call    muse_cb_dflash2_step", "js")
+    tail_start = mirror_body.index("jmp     .mir_reap")
+    tail = mirror_body[tail_start:]
+
+    driver = f"""
+bits 64
+default rel
+extern sched_cancel_req, sched_reap_finished
+global run_mirror_case, sv_gpu_fault, sv_cb_sched
+section .bss
+sv_gpu_fault: resd 1
+sv_cb_sched:  resb 64
+section .text
+run_mirror_case:
+    push r14
+    xor r14d, r14d
+    cmp edi, 0
+    jne .chk_fwd
+    xor eax, eax
+    test eax, eax
+{nowork_br}
+    ud2
+.chk_fwd:
+    cmp edi, 1
+    jne .chk_df
+    mov eax, -110
+    test eax, eax
+{fwd_br}
+    ud2
+.chk_df:
+    mov eax, -1
+    test eax, eax
+{df_br}
+    ud2
+{tail}
+.mir_ret:
+    pop r14
+    ret
+section .note.GNU-stack noalloc noexec nowrite progbits
+"""
+    drv_asm = tmp_path / "mir_drv.asm"
+    drv_obj = tmp_path / "mir_drv.o"
+    drv_exe = tmp_path / "mir_drv"
+    drv_asm.write_text(driver)
+    subprocess.run(["nasm", "-felf64", str(drv_asm), "-o", str(drv_obj)], check=True)
+    subprocess.run(
+        ["gcc", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie", str(drv_obj), "-x", "c", "-", "-o", str(drv_exe)],
+        input="""
+#include <assert.h>
+#include <stdint.h>
+extern void run_mirror_case(int mode);
+extern int sv_gpu_fault;
+static int cancels, reaps;
+void sched_cancel_req(void *s, int slot) { (void)s; (void)slot; cancels++; }
+void sched_reap_finished(void *s, int slot) { (void)s; (void)slot; reaps++; }
+int main(void) {
+    sv_gpu_fault = 0; cancels = reaps = 0;
+    run_mirror_case(0); /* ordinary no-work */
+    assert(sv_gpu_fault == 0 && cancels == 1 && reaps == 1);
+
+    sv_gpu_fault = 0; cancels = reaps = 0;
+    run_mirror_case(1); /* muse_cb_forward_816b negative return */
+    assert(sv_gpu_fault == 1 && cancels == 1 && reaps == 1);
+
+    sv_gpu_fault = 0; cancels = reaps = 0;
+    run_mirror_case(2); /* muse_cb_dflash2_step negative return */
+    assert(sv_gpu_fault == 1 && cancels == 1 && reaps == 1);
+    return 0;
+}
+""",
+        text=True, check=True,
+    )
+    subprocess.run([str(drv_exe)], check=True, timeout=3)
+
+
 STUB = """
 #include <assert.h>
 #include <stdint.h>

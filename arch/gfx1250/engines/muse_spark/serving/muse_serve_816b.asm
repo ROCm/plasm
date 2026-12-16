@@ -3566,7 +3566,7 @@ sv_cb_mirror_c1_prefix:
     mov     rdi, r8
     call    muse_cb_forward_816b
     test    eax, eax
-    js      .mir_abort
+    js      .mir_fault
 
     ; Commit prefill tokens into DFlash2 5-layer context KV ring (Phase A only!)
     cmp     qword [g_dflash2_dir], 0
@@ -3598,7 +3598,7 @@ sv_cb_mirror_c1_prefix:
     mov     rdi, r8
     call    muse_cb_dflash2_step
     test    eax, eax
-    js      .mir_abort
+    js      .mir_fault
 
     ; Record DFlash2 donor ring metadata for cb_slot!
     mov     edi, r14d
@@ -3620,6 +3620,8 @@ sv_cb_mirror_c1_prefix:
     jl      .mir_lp
     jmp     .mir_reap
 
+.mir_fault:
+    mov     dword [sv_gpu_fault], 1
 .mir_abort:
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
