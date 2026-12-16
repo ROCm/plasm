@@ -359,11 +359,16 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
 
         # Wire RocjitsuKFD callbacks into T4Engine ONCE and reuse across all scenarios!
         eng_allocs = []
+        vram_ranges = []
+        shared_ranges = []
+        step_disp_count = [0]
+        first_disp_was_sys = []
 
         @CB_ALLOC_VRAM
         def cb_alloc_vram(_ctx, _g, sz, _fl):
             b = kfd.alloc(int(sz))
             eng_allocs.append(b)
+            vram_ranges.append((b.va, b.va + int(sz)))
             return b.va
 
         @CB_ALLOC_P2P
@@ -376,15 +381,27 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         def cb_alloc_sh(_ctx, sz):
             b = kfd.alloc(int(sz))
             eng_allocs.append(b)
+            shared_ranges.append((b.va, b.va + int(sz)))
             return b.va
 
-        @CB_ENQ
-        def cb_enq(_ctx, _g, desc_va, ka_va, gx, bx, lds):
+        def _do_enq(desc_va, ka_va, gx, bx, lds, is_sys):
+            if step_disp_count[0] == 0:
+                first_disp_was_sys.append(is_sys)
+            step_disp_count[0] += 1
             ka_bytes = ctypes.string_at(int(ka_va), 320)
             kfd.dispatch(int(desc_va), ka_bytes, grid_x=int(gx), block_x=int(bx), lds_bytes=int(lds))
 
+        @CB_ENQ
+        def cb_enq(_ctx, _g, desc_va, ka_va, gx, bx, lds):
+            _do_enq(desc_va, ka_va, gx, bx, lds, False)
+
+        @CB_ENQ
+        def cb_enq_sys(_ctx, _g, desc_va, ka_va, gx, bx, lds):
+            _do_enq(desc_va, ka_va, gx, bx, lds, True)
+
         @CB_SYNC
         def cb_sync(_ctx):
+            step_disp_count[0] = 0
             return 0
 
         @CB_LAYER
@@ -395,7 +412,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         def cb_dlayer(_ctx, _g, _dl):
             return 0
 
-        ops = T4BackendOps(None, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh, cb_enq, cb_enq, cb_enq, cb_sync, cb_layer, cb_dlayer)
+        ops = T4BackendOps(None, cb_alloc_vram, cb_alloc_p2p, cb_alloc_sh, cb_enq, cb_enq, cb_enq_sys, cb_sync, cb_layer, cb_dlayer)
 
         ecfg = T4EngineConfig()
         ecfg.n_gpus = 1
@@ -429,7 +446,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         eng_mem = (ctypes.c_ubyte * 16384)()
         assert lib.t4_engine_init(eng_mem, ctypes.byref(ecfg), ctypes.byref(ops)) == 0
 
-        def run_order(seq_order: list[int], force_cow_seq0: bool = False):
+        def run_order(seq_order: list[int], force_cow_seq0: bool = False, anchor_overrides: dict | None = None):
             # Poison ENTIRE physical KV/IK pool with BF16 NaN (0x7FC0) before every run!
             poison = np.full((n_layers, pool_pages, page_size, head_dim), 0x7FC0, dtype=np.uint16)
             b_kv_k.write_bytes(poison.tobytes())
@@ -447,8 +464,9 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
             cow_orig_page = None
             for orig_s in seq_order:
                 hist_toks = (ctypes.c_uint32 * seq_pos[orig_s])(*[1 + (i % (vocab - 1)) for i in range(seq_pos[orig_s])])
+                anchor = anchor_overrides[orig_s] if (anchor_overrides and orig_s in anchor_overrides) else seq_anchors[orig_s]
                 slot = lib.t4_admit_preloaded_decode(
-                    rt_mem, hist_toks, seq_pos[orig_s], 32, seq_b[orig_s], seq_anchors[orig_s]
+                    rt_mem, hist_toks, seq_pos[orig_s], 32, seq_b[orig_s], anchor
                 )
                 assert slot >= 0
                 slots_map[orig_s] = slot
@@ -536,3 +554,20 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
                 f"Permuted C=4 vs C=1 FP32 logits mismatch on seq {s}!"
             )
             assert np.array_equal(perm_toks[s], s1_toks[s]), f"Permuted C=4 vs C=1 tokens mismatch on seq {s}!"
+
+        # 4. Explicit no-stale-read check on the reused public-VRAM metadata slab:
+        #    overwrite the same engine VRAM tables with a distinct anchor token,
+        #    verify GPU output changes immediately, then restore and match bit-exact.
+        alt_anchor = (seq_anchors[0] + 7) % vocab
+        alt_logits, _ = run_order([0], force_cow_seq0=False, anchor_overrides={0: alt_anchor})
+        assert not np.array_equal(alt_logits[0].view(np.uint32), c4_logits[0].view(np.uint32)), (
+            "Stale metadata read detected: updated VRAM tok_ids did not change GPU logits!"
+        )
+        restored_logits, restored_toks = run_order([0], force_cow_seq0=False)
+        assert np.array_equal(restored_logits[0].view(np.uint32), c4_logits[0].view(np.uint32)), (
+            "Restored VRAM metadata did not reproduce bit-exact logits!"
+        )
+        assert np.array_equal(restored_toks[0], c4_toks[0])
+        assert len(first_disp_was_sys) >= 8 and all(first_disp_was_sys), (
+            f"Every step must start with SYSTEM acquire fence after host VRAM writes: {first_disp_was_sys}"
+        )

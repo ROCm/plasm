@@ -234,13 +234,17 @@ typedef struct {
     uint64_t aux_rings[T4_MAX_GPUS];
     uint32_t aux_ring_stride_b;
 
-    /* Host-visible coherent step buffers */
-    uint64_t sh_tok_ids;      /* u32[max_rows] */
-    uint64_t sh_row_meta;     /* T4RowMeta[max_rows] */
-    uint64_t sh_score_tiles;  /* T4ScoreTileDesc[T4_MAX_SCORE_TILES] */
-    uint64_t sh_head_gather;  /* T4HeadGatherEntry[max_rows] */
-    uint64_t sh_cow_ops;      /* T4CowCopyOp[T4_MAX_COW_OPS] */
-    uint64_t sh_block_table;  /* u32[max_reqs * max_pages_req] */
+    /* Per-GPU host-writable public VRAM metadata slabs (all kernel-read host tables) */
+    uint64_t vram_meta[T4_MAX_GPUS];
+    uint64_t vram_meta_bytes;
+    uint64_t vram_tok_ids[T4_MAX_GPUS];      /* u32[max_rows] */
+    uint64_t vram_row_meta[T4_MAX_GPUS];     /* T4RowMeta[max_rows] */
+    uint64_t vram_score_tiles[T4_MAX_GPUS];  /* T4ScoreTileDesc[T4_MAX_SCORE_TILES] */
+    uint64_t vram_head_gather[T4_MAX_GPUS];  /* T4HeadGatherEntry[max_rows] */
+    uint64_t vram_cow_ops[T4_MAX_GPUS];      /* T4CowCopyOp[T4_MAX_COW_OPS] */
+    uint64_t vram_block_table[T4_MAX_GPUS];  /* u32[max_reqs * max_pages_req] */
+
+    /* Host-visible coherent GPU-write-only status & reduction buffers */
     uint64_t sh_err_flags;    /* u32[T4_MAX_GPUS * 4] */
     uint64_t sh_timeout_rec;  /* u32[T4_MAX_GPUS * 4] */
     uint64_t sh_argmax_val[T4_MAX_GPUS]; /* f32[max_rows] */
@@ -263,11 +267,11 @@ typedef struct {
     uint64_t ds_mk_wgsync[T4_MAX_GPUS];
     uint64_t ds_conf_b_f32[T4_MAX_GPUS]; /* dedicated 64 B FP32 VRAM buffer widened from BF16 */
     uint64_t ds_out_rank_stride_b;       /* cacheline-aligned per-rank output slice stride */
-    uint64_t sh_ds_seq_descs[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* T4DsparkSeqDesc[max_reqs] */
-    uint64_t sh_ds_ring_ktab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
-    uint64_t sh_ds_ring_vtab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
-    uint64_t sh_ds_pos;       /* u32[max_rows] */
-    uint64_t sh_ds_slots;     /* u32[max_rows] */
+    uint64_t vram_ds_seq_descs[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* T4DsparkSeqDesc[max_reqs] */
+    uint64_t vram_ds_ring_ktab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
+    uint64_t vram_ds_ring_vtab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
+    uint64_t vram_ds_pos[T4_MAX_GPUS];       /* u32[max_rows] */
+    uint64_t vram_ds_slots[T4_MAX_GPUS];     /* u32[max_rows] */
     uint64_t sh_ds_out_toks;  /* u32[n_gpus][ds_out_rank_stride_b/4] rank-private */
     uint64_t sh_ds_out_conf;  /* f32[n_gpus][ds_out_rank_stride_b/4] rank-private */
     uint64_t sh_ds_mk_to;     /* u32[T4_MAX_GPUS * 4] */

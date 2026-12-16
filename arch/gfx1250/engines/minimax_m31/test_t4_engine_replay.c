@@ -56,6 +56,8 @@ typedef struct {
     uint32_t aux_seen[4];
     uint32_t lm_head_seen[4];
     uint32_t lm_head_n_head[4];
+    uint32_t batch_disps[4];
+    uint32_t vram_meta_checks[4];
     T4LayerPtrs layers[4][60];
     T4DraftLayerPtrs dlayers[4][5];
     void *allocs[4096];
@@ -91,6 +93,17 @@ static uint64_t cb_alloc_sh(void *ctx, uint64_t sz) {
     return mock_alloc((MockCtx *)ctx, sz);
 }
 
+static void check_in_gpu_vram_meta(const T4Engine *e, uint32_t g, uint64_t ptr) {
+    CHECK(e != NULL);
+    CHECK(e->vram_meta[g] != 0u && e->vram_meta_bytes > 0u);
+    CHECK(ptr >= e->vram_meta[g] && ptr < e->vram_meta[g] + e->vram_meta_bytes);
+    for (uint32_t o = 0; o < e->cfg.n_gpus; o++) {
+        if (o == g)
+            continue;
+        CHECK(ptr < e->vram_meta[o] || ptr >= e->vram_meta[o] + e->vram_meta_bytes);
+    }
+}
+
 static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t ka_va,
                             uint32_t gx, uint32_t bx, uint32_t lds, int is_sys) {
     CHECK(g < 4u);
@@ -100,6 +113,9 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     CHECK(((desc_va - m->code_base[g]) % T4_KSLOT_BYTES) == 0);
     uint32_t kid = (uint32_t)((desc_va - m->code_base[g]) / T4_KSLOT_BYTES);
     CHECK(kid < T4K_COUNT);
+    if (m->batch_disps[g] == 0u)
+        CHECK(is_sys == 1); /* First dispatch after host VRAM writes MUST have SYSTEM acquire scope */
+    m->batch_disps[g]++;
     T4KernelDescInfo dinfo;
     CHECK(t4_parse_kernel_desc(desc_va, &dinfo) == 0);
     CHECK(t4_validate_packet_desc(desc_va, ka_va, dinfo.kernarg_size,
@@ -110,8 +126,33 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     m->per_gpu[g]++;
 
     const uint32_t *u = (const uint32_t *)(uintptr_t)ka_va;
+    const uint64_t *u64 = (const uint64_t *)(uintptr_t)ka_va;
     if (kid == T4K_KV_COW_COPY) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[3]); /* cow_ops */
+        m->vram_meta_checks[g]++;
         m->cow_seen[g]++;
+    } else if (kid == T4K_EMBED) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[2]); /* tok_ids_ptr */
+        m->vram_meta_checks[g]++;
+    } else if (kid == T4K_QK_ROPE_KV) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[248 / 8]); /* row_meta */
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[256 / 8]); /* block_table */
+        m->vram_meta_checks[g] += 2u;
+    } else if (kid == T4K_INDEX_SCORE) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[3]); /* row_meta */
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[4]); /* block_table */
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[8]); /* tile_descs */
+        m->vram_meta_checks[g] += 3u;
+    } else if (kid == T4K_INDEX_TOPK) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[2]); /* row_meta */
+        m->vram_meta_checks[g]++;
+    } else if (kid == T4K_GQA_HEADS) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[6]); /* row_meta */
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[7]); /* block_table */
+        m->vram_meta_checks[g] += 2u;
+    } else if (kid == T4K_ROUTER_TOPK) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[48 / 8]); /* row_meta */
+        m->vram_meta_checks[g]++;
     } else if (kid == T4K_MOE_FOLD) {
         m->moe_fold_seen[g]++;
     } else if (kid == T4K_LAMPORT_AR_UNFUSED) {
@@ -127,18 +168,36 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->ar_clr_slots[g][idx] = u[0x64 / 4] / slot_stride;
         m->ar_m_pad[g][idx] = M_pad;
     } else if (kid == T4K_AUX_CAPTURE) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[32 / 8]); /* row_meta */
+        m->vram_meta_checks[g]++;
         m->aux_seen[g]++;
     } else if (kid == T4K_LM_HEAD) {
+        check_in_gpu_vram_meta(m->eng_ptr, g, u64[32 / 8]); /* head_gather */
+        m->vram_meta_checks[g]++;
         m->lm_head_seen[g]++;
         m->lm_head_n_head[g] = u[0x28 / 4];
-    } else if (kid == T4K_DS_ATTN || kid == T4K_DS_ROPE_RING) {
+    } else if (kid == T4K_DS_ROPE_RING) {
+        const DsparkRopeRingKernarg *kr = (const DsparkRopeRingKernarg *)(uintptr_t)ka_va;
+        check_in_gpu_vram_meta(m->eng_ptr, g, kr->pos_ptr);
+        m->vram_meta_checks[g]++;
+        if (kr->flags == 0u) { /* flags == 0: Mode 0 context ring scatter */
+            check_in_gpu_vram_meta(m->eng_ptr, g, kr->q_out_ptr); /* ds_slots */
+            check_in_gpu_vram_meta(m->eng_ptr, g, kr->k_out_ptr); /* ds_ring_ktab */
+            check_in_gpu_vram_meta(m->eng_ptr, g, kr->v_out_ptr); /* ds_ring_vtab */
+            m->vram_meta_checks[g] += 3u;
+        }
+        if (is_sys == 2)
+            m->ds_agent_seen[g]++;
+    } else if (kid == T4K_DS_ATTN) {
+        const DsparkAttnKernarg *ka = (const DsparkAttnKernarg *)(uintptr_t)ka_va;
+        check_in_gpu_vram_meta(m->eng_ptr, g, ka->reserved3); /* ds_seq_descs */
+        m->vram_meta_checks[g]++;
         if (is_sys == 2)
             m->ds_agent_seen[g]++;
     } else if (kid == T4K_DS_MARKOV) {
         uint32_t idx = m->mk_seen[g]++;
         CHECK(idx < 32u);
         CHECK(is_sys == 1);
-        const uint64_t *u64 = (const uint64_t *)(uintptr_t)ka_va;
         m->mk_tok_ptrs[g][idx] = u64[0];
         m->mk_conf_ptrs[g][idx] = u64[1];
         m->mk_conf_b_ptrs[g][idx] = u64[7];
@@ -160,6 +219,8 @@ static void cb_enq_sys(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t g
 static int64_t cb_sync(void *ctx) {
     MockCtx *m = (MockCtx *)ctx;
     T4Engine *e = m->eng_ptr;
+    for (uint32_t g = 0; g < 4u; g++)
+        m->batch_disps[g] = 0u;
     /* Populate deterministic cross-rank argmax outputs including an exact tie! */
     for (uint32_t g = 0; g < 4u; g++) {
         float *vals = (float *)(uintptr_t)e->sh_argmax_val[g];
@@ -394,6 +455,8 @@ int main(void) {
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.ar_unfused_seen[g] == 120u); /* 2 ARs x 60 layers */
         CHECK(mock.moe_fold_seen[g] == 57u);    /* 57 MoE layers */
+        CHECK(mock.vram_meta_checks[g] > 500u); /* every kernel-read table verified in local VRAM */
+        CHECK(((const uint32_t *)(uintptr_t)eng.vram_tok_ids[g])[0] == plan.tok_ids[0]);
     }
 
 #if MM_DSPARK

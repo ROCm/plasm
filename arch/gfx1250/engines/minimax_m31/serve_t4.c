@@ -197,20 +197,36 @@ static char *hex64_append(char *p, uint64_t x) {
     return p;
 }
 
-static void kfd_mem_event_init(void) {
+static int kfd_mem_event_init(void) {
+    char buf[256];
     int fd = kfd_mgpu_get_fd();
-    if (fd < 0)
-        return;
-    KfdCreateEventArgs ca;
-    for (size_t i = 0; i < sizeof(ca); i++)
-        ((uint8_t *)&ca)[i] = 0;
-    ca.event_type = KFD_EVENT_TYPE_MEM;
-    ca.auto_reset = 1u;
-    ca.node_id = 0u;
-    if (sys_ioctl(fd, KFD_IOC_CREATE_EVENT_NR, &ca) == 0) {
-        g_kfd_mem_ev_id = ca.event_id;
-        g_kfd_mem_ev_valid = 1;
+    long rc = -9;
+    g_kfd_mem_ev_valid = 0;
+    g_kfd_mem_ev_id = 0u;
+    if (fd >= 0) {
+        KfdCreateEventArgs ca;
+        for (size_t i = 0; i < sizeof(ca); i++)
+            ((uint8_t *)&ca)[i] = 0;
+        ca.event_type = KFD_EVENT_TYPE_MEM;
+        ca.auto_reset = 1u;
+        ca.node_id = 0u;
+        rc = sys_ioctl(fd, KFD_IOC_CREATE_EVENT_NR, &ca);
+        if (rc == 0) {
+            g_kfd_mem_ev_id = ca.event_id;
+            g_kfd_mem_ev_valid = 1;
+        }
     }
+    char *p = str_append(buf, "[serve-phase] kfd_mem_event_init fd=");
+    p = i64_append(p, fd);
+    p = str_append(p, " rc=");
+    p = i64_append(p, rc);
+    p = str_append(p, " valid=");
+    p = u64_append(p, (uint64_t)g_kfd_mem_ev_valid);
+    p = str_append(p, " event_id=");
+    p = u64_append(p, g_kfd_mem_ev_id);
+    p = str_append(p, "\n");
+    plasm_http_write_all(2, buf, (uint64_t)(p - buf));
+    return g_kfd_mem_ev_valid ? 0 : -6;
 }
 
 static void kfd_mem_event_fini(void) {
@@ -609,7 +625,8 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     };
     if (t4_engine_init(&g_t4_eng, &ecfg, &ops) != 0)
         return -4;
-    kfd_mem_event_init();
+    if (kfd_mem_event_init() != 0)
+        return -6;
     t4_engine_set_phase_logger(&g_t4_eng, kfd_cb_phase_log, &g_t4_eng);
 
     g_parse_prompt = (uint32_t *)sys_mmap_anon((size_t)max_seq * 4u);
