@@ -61,6 +61,7 @@ static void scenario(U n,U take,U by_eos,U broken,U pre){
     U *r=req[slot],*draft=r+20;
     assert(sched_step_complete(sched,slot,n,0)==3);
     inspect(expected,n,r);
+    U retained=0;
     if(pre){
         // First full width step before an explicit preemption. Match the final prefill restart.
         assert(sched_build_batch(sched,batch)==8);
@@ -72,27 +73,32 @@ static void scenario(U n,U take,U by_eos,U broken,U pre){
         assert(sched_step_complete(sched,slot,8,0)==3);
         inspect(expected,n+8,r);
         assert(sched_preempt_req(sched,slot)==0 && r[6]==0 && r[2]==1);
+        // This fixture covers decode and the scheduler boundary. The
+        // replay fixture exercises the server's actual prefill handler.
+        retained=r[8];
+        assert(retained==0 || retained==8);
         U m=sched_build_batch(sched,batch);
-        assert(m && r[5]+m==n && r[4]==n);
+        assert(m && r[5]+m==n+retained && r[4]==n);
+        n+=retained;
         assert(sched_step_complete(sched,slot,m,0)==3);
         inspect(expected,n,r);
         assert(st[1]==9);
-        // .pf_chk_final overwrites st.emitted and re-emits output zero.
-        st[1]=1;preempt++;
-        if(!by_eos)conn[8]=1+take;
+        if(retained)assert(tok[n]==st[3] && tok[n]==25);
+        st[1]=1+retained;
+        preempt++;
     }
     assert(sched_build_batch(sched,batch)==8);
-    conn[8]=by_eos?20:1+take;conn[6]=1;
+    conn[8]=by_eos?20:1+retained+take;conn[6]=1;
     writes=0;fail=broken;
     for(U i=0;i<8;i++){
-        draft[i]=17+i;
-        pred[i]=by_eos&&i+1==take?stop_id:18+i;
+        draft[i]=17+retained+i;
+        pred[i]=by_eos&&i+1==take?stop_id:18+retained+i;
     }
     if(by_eos&&take<8)draft[take]=stop_id;
     tok[n]=draft[0];
     for(U i=0;i<take;i++)expected[n+i]=draft[i];
     U got=perform(r,conn,st,pred,0,8);
-    assert(got==256+take && st[1]==1+take && st[2]==by_eos && writes==1);
+    assert(got==256+take && st[1]==1+retained+take && st[2]==by_eos && writes==1);
     assert(queued==take && st[3]==pred[take-1]);
     for(U i=0;i<take;i++){
         assert(tok[n+1+i]==pred[i] && streamed[i]==pred[i]);
@@ -114,7 +120,7 @@ static void run_suite(void){
     printf("PASS %u cases, %u exact page ends, %u EPIPE, %u radix page comparisons\n",count,edges,failed,pages_checked);
     for(U n=24;n<=39;n++)for(U t=1;t<=8;t++)
         scenario(n,t,1,0,1);
-    printf("PASS %u forced preemptions and restarts, %u cumulative page comparisons. Restart repeats first output.\n",preempt,pages_checked);
+    printf("PASS %u forced preemptions and restarts, %u cumulative page comparisons.\n",preempt,pages_checked);
     for(U k=0;k<8;k++)for(U lim=1;lim<=9;lim++)for(U eos=1;eos<=8;eos++)
     for(U cnt=1;cnt<=8;cnt++)for(U stream=0;stream<=1;stream++)for(U ign=0;ign<=1;ign++)
         test(13,lim,eos,0,k,cnt,stream,ign,63);
