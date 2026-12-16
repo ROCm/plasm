@@ -27,10 +27,15 @@ def unpack(x):
 
 
 @pytest.mark.parametrize("rows", [1, 8])
-def test_sparse_transition(emulator, rows):
+@pytest.mark.parametrize("chunk_gqa", [False, True])
+def test_sparse_transition(emulator, rows, chunk_gqa):
     """Compare cold, forward and backward transitions with a direct NumPy oracle."""
     kfd = emulator
     bf16 = (BUILD / ".bf16_act").read_text().strip() == "1"
+    if chunk_gqa and not (
+        bf16 and (BUILD / ".chunk_gqa").exists() and (BUILD / ".chunk_gqa").read_text().strip() == "1"
+    ):
+        pytest.skip("Build with SPX_TP4=1 CHUNK_GQA=1")
     dtype = np.dtype(np.uint16 if bf16 else np.float32)
     rng = np.random.default_rng(42)
 
@@ -58,6 +63,10 @@ def test_sparse_transition(emulator, rows):
         kfd.load_kernel(BUILD / f"k_{name}{suffix}.bin")
         for name in ("index_score", "index_topk", "gqa_decode", "gqa_merge")
     ]
+    if chunk_gqa:
+        decode = kfd.load_kernel(BUILD / "k_gqa_chunk.bin")
+        merge = kfd.load_kernel(BUILD / "k_gqa_merge_chunk.bin")
+        meta = kfd.alloc(rows * 16)
     # Reuse the same argument storage and partials on both sides of position 2048.
     for pos in [2048 - rows, 2048, 2080, 2176 - rows, 2048 - rows]:
         completed = pos // 128
@@ -82,6 +91,26 @@ def test_sparse_transition(emulator, rows):
         groups = completed if completed >= 16 else 1
         kfd.dispatch(score, args, grid_x=rows * groups * 256, block_x=256, lds_bytes=32)
         kfd.dispatch(select, args, grid_x=rows * 256, block_x=256, lds_bytes=64)
+        if chunk_gqa:
+            meta.write_array(np.array([[pos + r, 0, completed, splits] for r in range(rows)], dtype=np.uint32))
+            args = struct.pack(
+                "<9Q6I",
+                out.va,
+                q.va,
+                k.va,
+                v.va,
+                partial.va,
+                ids.va,
+                meta.va,
+                0,
+                status.va,
+                8,
+                16,
+                1,
+                splits,
+                6144 * 2,
+                0,
+            )
         kfd.dispatch(decode, args, grid_x=rows * splits * 16 * 32, block_x=32)
         kfd.dispatch(merge, args, grid_x=rows * 16 * 32, block_x=32)
         assert status.read_array(np.uint32, 1)[0] == 0

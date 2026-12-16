@@ -53,7 +53,8 @@ static Args *prepare(unsigned g) {
         Packet *packets = p + stream * 2048;
         for (unsigned i = 0; i < 4; i++) {
             CHECK(packets[i].code == g_kcode_va[g] + (stream * KERNELS + ids[i]) * SLOT);
-            CHECK(packets[i].args == p->args && packets[i].header == 0x0b02);
+            CHECK(packets[i].args == p->args + (MM_CHUNK_GQA && i >= 2 ? 32 : 0));
+            CHECK(packets[i].header == 0x0b02);
         }
     }
     Args *a = (Args *)p->args;

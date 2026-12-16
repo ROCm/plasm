@@ -82,7 +82,12 @@ static unsigned check_rank(unsigned g) {
         if (id == SCORE || id == TOPK || id == GQA || id == MERGE) {
             if (id == SCORE)
                 attention = a;
-            CHECK(a == attention && a[8] == position && a[11] == splits);
+            if (id == GQA || id == MERGE)
+                check_gqa_args(a, attention, rows);
+            else
+                CHECK(a == attention);
+            a = attention;
+            CHECK(a && a[8] == position && a[11] == splits);
             CHECK(a[9] == 16 && a[10] == 1);
             CHECK(p->header == 0x0b02);
             for (unsigned j = 12; j < 24; j += 2)
@@ -111,7 +116,7 @@ static unsigned check_rank(unsigned g) {
             CHECK(address(a, 64) == address(index, 0));
             CHECK(address(a, 72) == address(index, 24));
             CHECK(address(a, 72) == layers[g][score][38] && address(a, 72) != address(index, 8));
-            // All four packets share a. Each scratch region is distinct.
+            // Each scratch region is distinct.
             const unsigned buffers[] = {0, 8, 16, 24, 48, 56, 64, 72, 80, 88};
             for (unsigned u = 0; u < sizeof buffers / sizeof *buffers; u++)
                 for (unsigned v = 0; v < u; v++)
@@ -226,8 +231,11 @@ int kfd_mgpu_sync_all(void) {
                 CHECK(p->header == 0x0b02);
                 extern unsigned char g_prefill;
                 unsigned rows = g_prefill ? ROWS : 1;
-                unsigned sparse = p->args[8] >= 2048;
-                unsigned groups = sparse ? p->args[8] / 128 : 1;
+                uint32_t *index = ctx->ring[(ctx->write - 4) % RING].args;
+                if (i >= 2)
+                    check_gqa_args(p->args, index, rows);
+                unsigned sparse = index[8] >= 2048;
+                unsigned groups = sparse ? index[8] / 128 : 1;
                 unsigned grids[] = {groups * 256, 256, (sparse ? 61 : 64) * 512, 512};
                 CHECK(p->code == g_kcode_va[g] + (g_prefill * KERNELS + ids[i]) * SLOT);
                 CHECK(p->grid == rows * grids[i]);

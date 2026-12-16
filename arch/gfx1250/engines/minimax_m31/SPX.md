@@ -150,3 +150,17 @@ MM_ARCH=gfx1250 OPENBLAS_NUM_THREADS=1 mirage run --in-process --profile mi450x 
     --exec-mode functional --cpu-thread-budget 4 --wait-checking all -- \
     python -m pytest -q arch/gfx950/engines/minimax_m31/test_minimax_m31_rocjitsu.py
 ```
+
+## Pipelined attention
+
+Use `make SPX_TP4=1 GROUPED_MOE=1 CHUNK_GQA=1 verify check-replay` to select
+the optional BF16 attention and merge kernels. Keep these build flags
+together when rebuilding. They share a 96-byte argument record. Each active
+row has a 16-byte record with its position, sequence slot, completed block
+count and split count. This stream uses contiguous KV storage with sequence
+slot zero. A scalar call dispatches only row zero. The recorded eight-row
+grid stays within one 32-position split.
+
+The CPU replay test checks all argument links and the metadata for each
+active row. Run the sparse ROCjitsu test described in C1.md with this
+build to compare both attention paths to the same NumPy calculation.

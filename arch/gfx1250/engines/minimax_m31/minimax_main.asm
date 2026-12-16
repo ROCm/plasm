@@ -124,6 +124,20 @@ extern check_attention
 %define MAX_PROMPT              (MM_MAX_SEQ - MAX_GEN)
 %define MAX_GEN                 256
 
+; The same pipelined kernels serve both streams. Their argument records
+; contain the row capacity. The grid selects the active rows for each call.
+%ifdef MM_CHUNK_GQA
+%define GQA_BIN "k_gqa_chunk.bin"
+%define MERGE_BIN "k_gqa_merge_chunk.bin"
+%define GQA_PREFILL_BIN GQA_BIN
+%define MERGE_PREFILL_BIN MERGE_BIN
+%else
+%define GQA_BIN "k_gqa_decode.bin"
+%define MERGE_BIN "k_gqa_merge.bin"
+%define GQA_PREFILL_BIN "k_gqa_decode_prefill.bin"
+%define MERGE_PREFILL_BIN "k_gqa_merge_prefill.bin"
+%endif
+
 section .rodata
 %ifdef MM_SPX_TP4
 ; The prefill descriptors have the same slot IDs as the decode kernels.
@@ -150,7 +164,7 @@ prefill_code:
     PREFILL_BIN KID_GEMV_MXFP8,      "k_gemv_mxfp8_prefill.bin"
     PREFILL_BIN KID_GEMV_F32,        "k_gemv_f32_prefill.bin"
     PREFILL_BIN KID_QK_ROPE_KV,      "k_qk_norm_rope_kv_prefill.bin"
-    PREFILL_BIN KID_GQA_DECODE,      "k_gqa_decode_prefill.bin"
+    PREFILL_BIN KID_GQA_DECODE,      GQA_PREFILL_BIN
     PREFILL_BIN KID_ROUTER_TOPK4,    "k_router_topk4_prefill.bin"
     PREFILL_BIN KID_MLP_GU_MXFP8,    "k_mlp_gu_swigluoai_mxfp8_prefill.bin"
 %ifdef MM_GROUPED_MOE
@@ -161,7 +175,7 @@ prefill_code:
     PREFILL_BIN KID_MOE_DN_MXFP4,    "k_moe_dn_accum_mxfp4_prefill.bin"
 %endif
     PREFILL_BIN KID_LAMPORT_AR_RES,  "k_lamport_ar_8gpu_res_prefill.bin"
-    PREFILL_BIN KID_GQA_MERGE,       "k_gqa_merge_prefill.bin"
+    PREFILL_BIN KID_GQA_MERGE,       MERGE_PREFILL_BIN
     PREFILL_BIN KID_INDEX_SCORE,     "k_index_score_prefill.bin"
     PREFILL_BIN KID_INDEX_TOPK,      "k_index_topk_prefill.bin"
 %ifdef MM_GROUPED_MOE
@@ -192,7 +206,7 @@ align 64
 kbin_qkrope:        incbin "k_qk_norm_rope_kv.bin"
 kbin_qkrope_end:
 align 64
-kbin_gqa:           incbin "k_gqa_decode.bin"
+kbin_gqa:           incbin GQA_BIN
 kbin_gqa_end:
 align 64
 kbin_swiglu:        incbin "k_swigluoai.bin"
@@ -242,7 +256,7 @@ kbin_topk: incbin "k_index_topk.bin"
 kbin_topk_end:
 align 64
 %endif
-kbin_merge:         incbin "k_gqa_merge.bin"
+kbin_merge:         incbin MERGE_BIN
 kbin_merge_end:
 
 align 8
@@ -364,6 +378,9 @@ g_iq:               resq N_GPUS
 g_ik:               resq N_GPUS
 g_blocks:           resq N_GPUS
 g_scores:           resq N_GPUS
+%ifdef MM_CHUNK_GQA
+g_row_meta:         resq N_GPUS
+%endif
 g_patch_index:      resq N_POS_PATCHES
 g_last_block:       resd 1
 alignb 8
@@ -907,7 +924,11 @@ record_step_ib:
 
     ; --- 2d. GQA Online-Softmax Decode ---
     mov edi,ebx
+%ifdef MM_CHUNK_GQA
+    mov esi,256                 ; index and GQA records, separately aligned
+%else
     mov esi,128
+%endif
     call karg_alloc
     mov rdx,rax
     RANK_ARG g_attn_out, 0
@@ -931,7 +952,7 @@ record_step_ib:
     lea rcx,[rcx + N_PEER_FLAGS*4 + rax*4]
     mov [rdx + 88],rcx
     mov rbp,rdx
-    ; All four attention dispatches share one patched argument record.
+    ; The index packets share the patched position and the key history.
     %macro INDEX_DISPATCH 2
         mov edi,%1
         call kdesc_va
@@ -954,6 +975,29 @@ record_step_ib:
     add eax,r12d
     lea rcx,[g_patch_gqa]
     mov [rcx + rax*8],r8
+%ifdef MM_CHUNK_GQA
+    ; Build the independent GQA record immediately after the index record.
+    ; Logical and physical KV blocks are identical with a null page table.
+    add rdx,128
+    mov rbp,rdx
+    RANK_ARG g_attn_out, 0
+    RANK_ARG g_q_buf, 8
+    LAYER_ARG kv_cache_k, 16
+    LAYER_ARG kv_cache_v, 24
+    RANK_ARG g_partials, 32
+    RANK_ARG g_blocks, 40
+    RANK_ARG g_row_meta, 48
+    mov qword [rdx + 56],0
+    mov rcx,[g_replay_errors]
+    lea rcx,[rcx + N_PEER_FLAGS*4 + rax*4]
+    mov [rdx + 64],rcx
+    mov dword [rdx + 72],MM_ROWS
+    mov dword [rdx + 76],MM_Q_PER_GPU
+    mov dword [rdx + 80],MM_KV_PER_GPU
+    mov dword [rdx + 84],1
+    mov dword [rdx + 88],MM_ROW_BYTES
+    mov dword [rdx + 92],0
+%endif
     mov edi,KID_GQA_DECODE
     call kdesc_va
     mov rsi,rax
@@ -1583,6 +1627,9 @@ forward_one_token:
 .grid_lp:
     mov rax,[rcx + rbx*8]
     mov [rax + 12],edx          ; splits at kernarg + 0x2c
+%ifdef MM_CHUNK_GQA
+    mov [rax + 128 + 84 - 32],edx
+%endif
     mov rax,[r11 + rbx*8]
     mov [rax],r10d
     imul r9d,r10d,MM_ROWS
@@ -1595,6 +1642,33 @@ forward_one_token:
     cmp ebx,N_POS_PATCHES
     jb .grid_lp
 .grid_ready:
+%ifdef MM_CHUNK_GQA
+    ; RowMeta = {position, sequence slot, full blocks, active splits}.
+    ; Every row in this stream lies in the same 32-token split.
+    mov r8d,1
+    cmp byte [g_prefill],0
+    je .fill_meta
+    mov r8d,MM_ROWS
+.fill_meta:
+    lea r11,[g_row_meta]
+    xor ebx,ebx
+.meta_rank:
+    mov rdi,[r11 + rbx*8]
+    xor ecx,ecx
+.meta_row:
+    lea eax,[rsi + rcx]
+    mov [rdi],rax
+    shr eax,7
+    mov [rdi+8],eax
+    mov [rdi+12],edx
+    add rdi,16
+    inc ecx
+    cmp ecx,r8d
+    jb .meta_row
+    inc ebx
+    cmp ebx,N_GPUS
+    jb .meta_rank
+%endif
 %endif
     sfence
 
@@ -2111,6 +2185,9 @@ _start:
     ALLOC_VRAM g_iq,           (MM_ROWS * MM_ROW_BYTES)
     ALLOC_VRAM g_ik,           (MM_ROWS * MM_ROW_BYTES)
     ALLOC_VRAM g_scores,       (MM_ROWS * MM_SCORE_BYTES)
+%ifdef MM_CHUNK_GQA
+    ALLOC_VRAM g_row_meta,     (MM_ROWS * 16)
+%endif
     ALLOC_VRAM g_blocks,       (MM_ROWS * MM_ROUTE_BYTES)
     ALLOC_VRAM g_partials,     (MM_ROWS * MM_PARTIAL_BYTES)
 %endif

@@ -7,7 +7,16 @@ NASM_INC += -I$(BUILD)/
 SPX_TP4 ?= 0
 BF16_ACT ?= $(SPX_TP4)
 GROUPED_MOE ?= 0
+CHUNK_GQA ?= 0
 EXTRA_NASM_FLAGS :=
+ifeq ($(CHUNK_GQA),1)
+ifneq ($(SPX_TP4)$(BF16_ACT),11)
+$(error CHUNK_GQA=1 requires SPX_TP4=1 and BF16_ACT=1)
+endif
+EXTRA_NASM_FLAGS += -DMM_CHUNK_GQA
+else ifneq ($(CHUNK_GQA),0)
+$(error CHUNK_GQA must be 0 or 1)
+endif
 ifeq ($(GROUPED_MOE),1)
 ifneq ($(SPX_TP4)$(BF16_ACT),11)
 $(error GROUPED_MOE=1 requires SPX_TP4=1 and BF16_ACT=1)
@@ -64,6 +73,11 @@ PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce
 PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(PREFILL_KERNELS))
 ifeq ($(SPX_TP4),1)
 KERNEL_BINS += $(PREFILL_BINS)
+ifeq ($(CHUNK_GQA),1)
+GQA_BINS := $(BUILD)/k_gqa_chunk.bin $(BUILD)/k_gqa_merge_chunk.bin
+$(GQA_BINS): kernels/chunk_attention.inc
+KERNEL_BINS += $(GQA_BINS)
+endif
 ifeq ($(GROUPED_MOE),1)
 $(BUILD)/check_moe_basis: check_moe_basis.c $(BUILD)/kfd_mgpu.o $(BUILD)/k_moe_w4a16_dn.bin
 	$(CC) -O2 -Wall -Wextra -Werror -DDOWN_BINARY='"$(BUILD)/k_moe_w4a16_dn.bin"' -no-pie -Wl,-z,noexecstack -o $@ $< $(BUILD)/kfd_mgpu.o
@@ -99,6 +113,10 @@ $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
 
 $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/attention_transport.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: $(BUILD)/.grouped_moe
+$(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/attention_transport.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: $(BUILD)/.chunk_gqa
+$(BUILD)/.chunk_gqa: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(CHUNK_GQA)" ]; then echo "$(CHUNK_GQA)" > $@; fi
+
 $(BUILD)/.grouped_moe: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(GROUPED_MOE)" ]; then echo "$(GROUPED_MOE)" > $@; fi
 
@@ -191,7 +209,7 @@ $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
 
 $(BUILD)/check_replay.o: check_replay.c replay_fixture.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -c $< -o $@
 
 $(BUILD)/check_replay: $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
@@ -205,7 +223,7 @@ $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: check_attention.c rep
 	$(CC) $(REPLAY_CFLAGS) $(EXTRA_NASM_FLAGS) $(if $(findstring _cpu,$@),-DMM_CPU_ONLY) -c $< -o $@
 
 $(BUILD)/attention_transport.o: check_replay.c replay_fixture.h | $(BUILD)
-	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHECK_ATTENTION -c $< -o $@
+	$(CC) $(REPLAY_CFLAGS) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHECK_ATTENTION -c $< -o $@
 
 $(BUILD)/check_attention: $(ATTENTION_DEPS) $(BUILD)/check_attention.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
