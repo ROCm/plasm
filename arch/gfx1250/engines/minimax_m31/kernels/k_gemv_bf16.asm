@@ -14,16 +14,54 @@
 ; Launch: block_x = 32, grid_x = M * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
+%ifdef MM_T4_PAGED
+%include "kernels/chunk_attention.inc"
+%else
 %include "gfx1250_strict.inc"
+%endif
 %include "kernels/prefill.inc"
 
-%ifdef MM_PREFILL
+%ifdef MM_T4_PAGED
+; T4 compacted LM-head gather extension (48 B):
+;   +0x20: u64 head_gather (T4HeadGatherEntry[n_head], 16 B/entry; batch_row at +0)
+;   +0x28: u32 n_head
+;   +0x2C: u32 _pad
+; Launch: block_x = 32, grid_x = M * n_head * 32 (tgid = m * n_head + h_idx)
+GFX1250_KERNEL_DESC 256, 48, 0, 24, 0, 0x80
+%elifdef MM_PREFILL
 GFX1250_KERNEL_DESC 256, 32, 0, 56, 0, 0x80
 %else
 GFX1250_KERNEL_DESC 256, 32, 0, 24, 0, 0x80
 %endif
 times (256 - 64) db 0
 
+%ifdef MM_T4_PAGED
+    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K
+    R4_S_LOAD_B128       22, 0, 32                  ; s[22:23]=head_gather, s24=n_head
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      24, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .t4_has_head
+    R4_S_ENDPGM
+.t4_has_head:
+    CHUNK_UDIV_MOD       2, 24, 26, 3, 27, 2, 3     ; s26 = m, s3 = h_idx
+    R4_S_MOV_B32         2, 26
+    R4_S_CMP_LT_U32      2, 10
+    R4_S_CBRANCH_SCC1    .t4_row_ok
+    R4_S_ENDPGM
+.t4_row_ok:
+    ; Load src_row = head_gather[h_idx].batch_row
+    R4_S_LSHL_B32        26, 3, R_IMM(4)
+    R4_S_ADD_CO_U32      26, 22, 26
+    R4_S_ADD_CO_CI_U32   27, 23, R_IMM(0)
+    R4_S_LOAD_B32        28, 26, 0
+    R4_S_WAIT_KMCNT      0
+    ; Advance x += src_row * MM_ROW_BYTES, y_out += h_idx * (M * 4)
+    R4_S_MOV_B32_LIT     29, MM_ROW_BYTES
+    CHUNK_ADD_MUL_U64    8, 28, 29, 26, 27
+    R4_S_LSHL_B32        29, 10, R_IMM(2)
+    CHUNK_ADD_MUL_U64    4, 3, 29, 26, 27
+%else
     MM_ROW_ID
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M, s11=K
     R4_S_WAIT_KMCNT      0
@@ -39,6 +77,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .row_ok
     R4_S_ENDPGM
 .row_ok:
+%endif
 
     ; Advance W by m * K * 2 (max 25008 * 12288 = 307 MB < 4 GB)
     R4_S_LSHL_B32        12, 11, R_IMM(1)           ; K * 2

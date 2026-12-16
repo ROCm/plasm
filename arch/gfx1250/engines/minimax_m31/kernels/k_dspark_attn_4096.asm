@@ -91,20 +91,58 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       20, 0, 64
     R4_S_WAIT_KMCNT      0
 
+%ifdef MM_T4_PAGED
+    ; T4 batched C-sequence DSpark draft attention (reuses 96 B kernarg):
+    ;   +0x30 (s16): u32 M_per_seq (e.g. 7)
+    ;   +0x3C (s19): u32 n_seqs    (C, e.g. 4)
+    ;   +0x58 (s[26:27]): u64 seq_descs (T4DsparkSeqDesc[C], 32 B each):
+    ;       +0x00: u64 k_ring_ptr
+    ;       +0x08: u64 v_ring_ptr
+    ;       +0x10: u32 valid_ctx_start
+    ;       +0x14: u32 ctx_len
+    ;       +0x18: u32 query_start_pos
+    ;       +0x1C: u32 seq_active (0 = padded/inactive -> early exit)
+    R4_S_MOV_B32         42, 26
+    R4_S_MOV_B32         43, 27
+%endif
+
     ; Normalize n_splits == 0 -> 1
     R4_S_CMP_EQ_U32      23, R_IMM(0)
     R4_S_CBRANCH_SCC0    .splits_ok
     R4_S_MOV_B32         23, R_IMM(1)
 .splits_ok:
 
-    ; tgid -> s28 = linear_head (row * n_q + q_head), s29 = split (0..n_splits-1)
+    ; tgid -> s28 = linear_head (global_row * n_q + q_head), s29 = split (0..n_splits-1)
     B17_UDIV_MOD         2, 23, 28, 29, 36, 2, 3
-    ; linear_head -> s26 = row (0..M-1), s27 = q_head (0..n_q-1)
+    ; linear_head -> s26 = global_row, s27 = q_head (0..n_q-1)
     B17_UDIV_MOD         28, 17, 26, 27, 36, 2, 3
+%ifdef MM_T4_PAGED
+    ; global_row -> s44 = seq_idx (0..n_seqs-1), s45 = local_row (0..M_per_seq-1)
+    B17_UDIV_MOD         26, 16, 44, 45, 36, 2, 3
+    R4_S_CMP_LT_U32      44, 19
+    R4_S_CBRANCH_SCC1    .seq_ok
+    R4_S_ENDPGM
+.seq_ok:
+    ; Load T4DsparkSeqDesc[seq_idx] (32 B)
+    R4_S_LSHL_B32        36, 44, R_IMM(5)
+    R4_S_ADD_CO_U32      42, 42, 36
+    R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
+    R4_S_LOAD_B128       8,  42, 0                  ; s[8:9]=k_ring, s[10:11]=v_ring
+    R4_S_LOAD_B128       46, 42, 16                 ; s46=valid_ctx_start, s47=ctx_len, s48=q_start, s49=active
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      49, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .row_ok
+    R4_S_ENDPGM
+.row_ok:
+    R4_S_MOV_B32         19, 47                     ; s19 = ctx_len
+    R4_S_MOV_B32         20, 48                     ; s20 = query_start_pos
+    R4_S_MOV_B32         26, 45                     ; s26 = local_row (0..M_per_seq-1)
+%else
     R4_S_CMP_LT_U32      26, 16
     R4_S_CBRANCH_SCC1    .row_ok
     R4_S_ENDPGM
 .row_ok:
+%endif
 
     ; kv_head (s30) = (q_head * n_kv) / n_q
     R4_S_MUL_I32         36, 27, 18
@@ -130,6 +168,12 @@ times (256 - 64) db 0
 
     ; Token stride in bytes: s31 = n_kv * 256
     R4_S_LSHL_B32        31, 18, R_IMM(8)
+%ifdef MM_T4_PAGED
+    ; Advance k_q, v_q to this sequence's M_per_seq query KV slice
+    R4_S_MUL_I32         36, 44, 16                 ; seq_idx * M_per_seq
+    B17_ADD_MUL_U64      12, 36, 31, 37, 38
+    B17_ADD_MUL_U64      14, 36, 31, 37, 38
+%endif
 
     ; Online softmax state init: O=0 (v[6:9]), m=-1e30 (v10), l=0 (v11)
     R4_V_MOV_B32_E32     6, R_IMM(0)
@@ -151,6 +195,13 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      32, 33, 21
     R4_S_ADD_CO_U32      32, 32, R_IMM(1)           ; q_pos - window + 1
 .ctx_start_ok:
+%ifdef MM_T4_PAGED
+    ; Never read ring slots before valid_ctx_start (s46) — protects unretained/poisoned prefix history
+    R4_S_CMP_LT_U32      32, 46
+    R4_S_CBRANCH_SCC0    .valid_ctx_ok
+    R4_S_MOV_B32         32, 46
+.valid_ctx_ok:
+%endif
     R4_S_MOV_B32         39, 19                     ; s39 = split_hi = ctx_len
 
     ; Partition [ctx_start, ctx_len) across n_splits when n_splits > 1

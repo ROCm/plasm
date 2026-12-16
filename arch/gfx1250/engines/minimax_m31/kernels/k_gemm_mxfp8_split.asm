@@ -19,9 +19,14 @@ bits 64
 %else
     %define ROWS 1
 %endif
+%ifdef MM_PACKED_STRIDE
+    %define MM_HAS_M_ARG 1
+%elifdef MM_T4_PAGED
+    %define MM_HAS_M_ARG 1
+%endif
 %ifdef SWIGLU
     %define PROJS 2
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     %define ARG_BYTES 64
 %else
     %define ARG_BYTES 56
@@ -49,12 +54,13 @@ times (256-64) db 0
     R4_S_LOAD_B256 4, 0, 0
     R4_S_LOAD_B128 12, 0, 32
 %ifdef SWIGLU
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     R4_S_LOAD_B128 16, 0, 48
 %else
     R4_S_LOAD_B64 16, 0, 48
 %endif
 %endif
+%ifndef MM_T4_PAGED
 %ifdef MM_BATCH
     ; Consecutive workgroups reuse the same 16 weight rows.
     R4_S_AND_B32 25, 2, R_IMM(TILE_ROWS/16-1)
@@ -64,10 +70,22 @@ times (256-64) db 0
     R4_S_MOV_B32 25, R_IMM(0)
 %endif
     R4_S_LSHL_B32 2, 2, R_IMM(4)
+%endif
     R4_S_WAIT_KMCNT 0
 %ifdef SWIGLU
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     R4_S_MOV_B32 24, 18
+%endif
+%ifdef MM_T4_PAGED
+    R4_S_CMP_EQ_U32 24, R_IMM(0)
+    R4_S_CBRANCH_SCC1 .end
+    R4_S_ADD_CO_U32 26, 24, R_IMM(15)
+    R4_S_LSHR_B32 26, 26, R_IMM(4)
+    CHUNK_UDIV_MOD 2, 26, 27, 25, 28, 2, 3
+    R4_S_LSHL_B32 25, 25, R_IMM(4)
+    R4_S_LSHL_B32 2, 27, R_IMM(4)
+    R4_S_CMP_LT_U32 2, 16
+    R4_S_CBRANCH_SCC0 .end
 %endif
     R4_S_MOV_B32 18, 17
 %ifdef MM_PACKED_STRIDE
@@ -79,8 +97,17 @@ times (256-64) db 0
 %else
     ; {out, W, S, x, N, K, flags/M, pad}, with up to four additional
     ; {out, W, S, N, pad} records for grouped Q/K/V/index Q/index K.
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     R4_S_MOV_B32 24, 14
+%endif
+%ifdef MM_T4_PAGED
+    R4_S_CMP_EQ_U32 24, R_IMM(0)
+    R4_S_CBRANCH_SCC1 .end
+    R4_S_ADD_CO_U32 26, 24, R_IMM(15)
+    R4_S_LSHR_B32 26, 26, R_IMM(4)
+    CHUNK_UDIV_MOD 2, 26, 27, 25, 28, 2, 3
+    R4_S_LSHL_B32 25, 25, R_IMM(4)
+    R4_S_LSHL_B32 2, 27, R_IMM(4)
 %endif
     R4_S_MOV_B32 14, 10
     R4_S_MOV_B32 15, 11
@@ -93,7 +120,7 @@ times (256-64) db 0
     R4_S_MOV_B32_LIT 19, MM_ROW_BYTES
 %endif
 %endif
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     R4_S_CMP_EQ_U32 24, R_IMM(0)
     R4_S_CBRANCH_SCC0 .have_m
 %ifdef MM_BATCH
@@ -115,7 +142,7 @@ times (256-64) db 0
     R4_V_AND_B32_E32 3, R_IMM(ROWS-1), 0
     R4_V_AND_B32_E32 4, R_IMM(16), 0
     R4_V_ADD_NC_U32_E32 3, 25, 3
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     R4_V_CMP_GT_U32_E32 24, 3
     R4_V_CNDMASK_B32_E32 3, 21, 3
 %endif
@@ -221,7 +248,7 @@ times (256-64) db 0
 
     ; One thread per output element. Discard duplicated/out-of-range rows.
     R4_V_LSHRREV_B32_E32 3, R_IMM(4), 0
-%ifdef MM_PACKED_STRIDE
+%ifdef MM_HAS_M_ARG
     R4_V_ADD_NC_U32_E32 3, 25, 3
     R4_V_CMP_GT_U32_E32 24, 3
     R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO
@@ -239,6 +266,8 @@ times (256-64) db 0
     %endrep
 %ifdef MM_PACKED_STRIDE
     R4_V_MUL_LO_U32 3, R_VSRC(3), 20
+%elifdef MM_T4_PAGED
+    R4_V_MUL_LO_U32 3, R_VSRC(3), 19
 %else
     R4_V_ADD_NC_U32_E32 3, 25, 3
     R4_V_MUL_LO_U32 3, R_VSRC(3), 19

@@ -77,6 +77,13 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   2, 1, 24, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_READFIRSTLANE_B32 35, 2                    ; s35 = pos
+%ifdef MM_T4_PAGED
+    ; Skip padded/inactive rows (pos == 0xFFFFFFFF) before reading cos/sin or writing rings
+    R4_S_CMP_EQ_U32      35, R_NEG(1)
+    R4_S_CBRANCH_SCC0    .t4_pos_ok
+    R4_S_ENDPGM
+.t4_pos_ok:
+%endif
 
     ; Load cos (v20) and sin (v21) for lane L in 0..31 at cos_tab[pos, L]
     ; Offset = (u64)pos * 128 + L * 4
@@ -96,6 +103,29 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .mode_query
 
     ; --- Mode 0: Context KV ring update ---
+%ifdef MM_T4_PAGED
+    ; T4 multi-sequence ring scatter:
+    ;   s[4:5] (q_out_ptr) = u32 *row_seq_slot (0xFFFFFFFF -> skip)
+    ;   s[6:7] (k_out_ptr) = u64 *k_ring_table (k_ring_table[seq_slot])
+    ;   s[8:9] (v_out_ptr) = u64 *v_ring_table (v_ring_table[seq_slot])
+    R4_S_LSHL_B32        36, 33, R_IMM(2)
+    R4_S_ADD_CO_U32      36, 4, 36
+    R4_S_ADD_CO_CI_U32   37, 5, R_IMM(0)
+    R4_S_LOAD_B32        38, 36, 0                  ; s38 = seq_slot
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      38, R_NEG(1)
+    R4_S_CBRANCH_SCC0    .t4_slot_ok
+    R4_S_ENDPGM
+.t4_slot_ok:
+    R4_S_LSHL_B32        38, 38, R_IMM(3)           ; seq_slot * 8
+    R4_S_ADD_CO_U32      36, 6, 38
+    R4_S_ADD_CO_CI_U32   37, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      40, 8, 38
+    R4_S_ADD_CO_CI_U32   41, 9, R_IMM(0)
+    R4_S_LOAD_B64        6, 36, 0                   ; s[6:7] = k_ring_table[seq_slot]
+    R4_S_LOAD_B64        8, 40, 0                   ; s[8:9] = v_ring_table[seq_slot]
+    R4_S_WAIT_KMCNT      0
+%else
     ; Guard against multi-writer race on the same ring slot when M > ring_size (ring_mask + 1):
     ; only the newest ring_size rows (row >= M - ring_size) write to the ring buffer.
     R4_S_ADD_CO_U32      36, 29, R_IMM(1)           ; s36 = ring_size = ring_mask + 1
@@ -106,6 +136,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .ring_writer_ok
     R4_S_ENDPGM
 .ring_writer_ok:
+%endif
     ; src_idx = row * n_kv + head_idx; dst_slot = (pos & ring_mask) * n_kv + head_idx
     R4_S_MUL_I32         36, 33, 28
     R4_S_ADD_CO_U32      36, 36, 34                 ; s36 = src head linear idx

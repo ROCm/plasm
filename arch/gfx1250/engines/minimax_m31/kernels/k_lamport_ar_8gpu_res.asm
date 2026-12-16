@@ -103,12 +103,33 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        40, 0, 144                 ; s[40:41]=moe_w
     R4_S_LOAD_B64        42, 0, 152                 ; s42=norm_eps, s43=pair_limit
     R4_S_LOAD_B32        44, 0, 160                 ; s44=plan_off
+%ifdef MM_T4_PAGED
+    R4_S_LOAD_B32        58, 0, 164                 ; s58=M_pad (runtime row count)
+%endif
     R4_S_WAIT_KMCNT      0
 
     ; Check optional RMSNorm BEFORE advancing norm_out by row offset!
     R4_S_OR_B32          46, 18, 19
 
-%ifdef MM_PREFILL
+%ifdef MM_T4_PAGED
+    R4_S_CMP_LT_U32      2, 58
+    R4_S_CBRANCH_SCC1    .row_ok
+    R4_S_ENDPGM
+.row_ok:
+    R4_S_MUL_I32         26, 26, 58                 ; N_total = 6144 * M_pad
+    R4_S_MOV_B32_LIT     35, MM_RES_BYTES           ; 24576
+    R4_S_MUL_I32         45, 2, 35                  ; s45 = row * 24576 (F32 row offset)
+    R4_S_ADD_CO_U32      4, 4, 45
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 45
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_MOV_B32_LIT     47, MM_ROW_BYTES           ; 12288
+    R4_S_MUL_I32         35, 2, 47                  ; row * 12288 (BF16 row offset)
+    R4_S_ADD_CO_U32      8, 8, 35
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    R4_S_ADD_CO_U32      18, 18, 35
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+%elifdef MM_PREFILL
     R4_S_MOV_B32_LIT     35, MM_ROWS
     R4_S_CMP_LT_U32      2, 35
     R4_S_CBRANCH_SCC1    .row_ok

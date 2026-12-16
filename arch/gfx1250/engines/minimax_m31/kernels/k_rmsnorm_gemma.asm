@@ -17,14 +17,41 @@ bits 64
 %include "gfx1250_strict.inc"
 %include "kernels/prefill.inc"
 
+%ifdef MM_T4_PAGED
+; T4 variable-M extension (40 B):
+;   +0x20: u32 M_pad
+;   +0x24: u32 _pad
+; Launch: block_x = 256, grid_x = M_pad * 256
+GFX1250_KERNEL_DESC 256, 40, 32, 24, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 32, 32, 24, 0, 0x80
+%endif
 times (256 - 64) db 0
 
+%ifdef MM_T4_PAGED
+    R4_S_MOV_B32         3, S_TTMP9                 ; s3 = row
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=x, s[8:9]=w, s10=dim, s11=eps
+    R4_S_LOAD_B32        12, 0, 32                  ; s12 = M_pad
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_LT_U32      3, 12
+    R4_S_CBRANCH_SCC1    .t4_norm_row_ok
+    R4_S_ENDPGM
+.t4_norm_row_ok:
+    R4_S_MOV_B32_LIT     13, MM_ROW_BYTES
+    R4_S_MUL_I32         13, 3, 13
+    R4_S_ADD_CO_U32      4, 4, 13
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_MOV_B32_LIT     13, MM_RES_BYTES
+    R4_S_MUL_I32         13, 3, 13
+    R4_S_ADD_CO_U32      6, 6, 13
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+%else
     MM_ROW
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=x, s[8:9]=w, s10=dim, s11=eps
     R4_S_WAIT_KMCNT      0
     MM_ADVANCE MM_ROW_BYTES, 4
     MM_ADVANCE MM_RES_BYTES, 6
+%endif
 
     ; Pass 1: sum of squares (1024 F32s/iter = 4096 B/iter)
     R4_S_LSHR_B32        14, 10, R_IMM(10)          ; n_iters = dim / 1024

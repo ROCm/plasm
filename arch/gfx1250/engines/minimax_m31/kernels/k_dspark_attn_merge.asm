@@ -49,16 +49,35 @@ times (256 - 64) db 0
     ;   +0x30 (B64)  -> s12 = M, s13 = n_q
     ;   +0x40 (B256) -> s16=qstart, s17=win, s18=rmask, s19=n_splits, s[20:21]=partials_ptr
     R4_S_LOAD_B64        4,  0, 0
+%ifdef MM_T4_PAGED
+    R4_S_LOAD_B128       12, 0, 48                  ; s12=M_per_seq, s13=n_q, s14=n_kv, s15=n_seqs
+%else
     R4_S_LOAD_B64        12, 0, 48
-    R4_S_LOAD_B256       16, 0, 64
+%endif
+    R4_S_LOAD_B256       16, 0, 64                  ; s19=n_splits, s[20:21]=partials, s[22:23]=seq_descs (T4)
     R4_S_WAIT_KMCNT      0
 
-    ; Exit early if n_splits < 2 or linear_head >= M * n_q
+    ; Exit early if n_splits < 2 or linear_head out of range (or inactive seq in T4)
     R4_S_CMP_LT_U32      19, R_IMM(2)
     R4_S_CBRANCH_SCC1    .exit_early
-    R4_S_MUL_I32         14, 12, 13
+    R4_S_MUL_I32         14, 12, 13                 ; heads_per_seq = M_per_seq * n_q
+%ifdef MM_T4_PAGED
+    R4_S_MUL_I32         24, 14, 15                 ; total_heads = heads_per_seq * n_seqs
+    R4_S_CMP_LT_U32      2, 24
+    R4_S_CBRANCH_SCC0    .exit_early
+    B17_UDIV_MOD         2, 14, 25, 26, 28, 2, 3    ; s25 = seq_idx
+    R4_S_LSHL_B32        28, 25, R_IMM(5)
+    R4_S_ADD_CO_U32      28, 28, R_IMM(28)          ; +0x1C = seq_active
+    R4_S_ADD_CO_U32      28, 22, 28
+    R4_S_ADD_CO_CI_U32   29, 23, R_IMM(0)
+    R4_S_LOAD_B32        28, 28, 0
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_EQ_U32      28, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .head_ok
+%else
     R4_S_CMP_LT_U32      2, 14
     R4_S_CBRANCH_SCC1    .head_ok
+%endif
 .exit_early:
     R4_S_ENDPGM
 

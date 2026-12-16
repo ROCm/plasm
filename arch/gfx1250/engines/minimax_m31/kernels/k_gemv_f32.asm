@@ -19,7 +19,11 @@
 ;   grid_x = M_exp * 256 (M=1, M=8) or M_exp * (MM_ROWS/8) * 256 (MM_BATCH).
 ; ============================================================================
 bits 64
+%ifdef MM_T4_PAGED
+%include "kernels/chunk_attention.inc"
+%else
 %include "gfx1250_strict.inc"
+%endif
 %include "kernels/prefill.inc"
 
 %ifdef MM_BF16_ACT
@@ -98,14 +102,30 @@ bits 64
 %endif
 %endmacro
 
+%ifdef MM_T4_PAGED
+GFX1250_KERNEL_DESC 256, 40, 256, VGPR_COUNT, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 32, 256, VGPR_COUNT, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x, s10=M_exp, s11=K
+%ifdef MM_T4_PAGED
+    R4_S_LOAD_B32        26, 0, 32                  ; s26 = M_pad (multiple of 8)
+%endif
     R4_S_WAIT_KMCNT      0
 
-%ifdef MM_BATCH
+%ifdef MM_T4_PAGED
+    R4_S_LSHR_B32        26, 26, R_IMM(3)           ; s26 = n_r_tiles = M_pad / 8
+    R4_S_CMP_EQ_U32      26, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .have_rtiles
+    R4_S_ENDPGM
+.have_rtiles:
+    CHUNK_UDIV_MOD       2, 26, 27, 3, 28, 2, 3     ; s27 = expert, s3 = r_tile
+    R4_S_MOV_B32         2, 27
+    R4_S_LSHL_B32        3, 3, R_IMM(3)             ; s3 = row_base = r_tile * 8
+%elifdef MM_BATCH
     R4_S_MOV_B32_LIT     24, (1 << R_TILE_BITS) - 1
     R4_S_AND_B32         3, 2, 24                   ; r_tile
     R4_S_LSHL_B32        3, 3, R_IMM(3)             ; s3 = row_base = r_tile * 8
