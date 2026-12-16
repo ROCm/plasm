@@ -279,7 +279,10 @@ extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
 
 section .rodata
-m_cb_init_ok:       db 'PLASM-CB-816B: continuous batching engine READY (c=1..128, 40960 KV pages, 79 kernels)',10,0
+%defstr CB_REQS_TEXT CB_MAX_REQS
+%defstr CB_PAGES_TEXT CB_KV_POOL_PAGES
+%defstr CB_COUNT_TEXT CK_COUNT
+m_cb_init_ok:       db 'PLASM-CB-816B: continuous batching engine READY (c=1..', CB_REQS_TEXT, ', ', CB_PAGES_TEXT, ' KV pages, ', CB_COUNT_TEXT, ' kernels)',10,0
 m_cb_init_err:      db 'PLASM-CB-816B FATAL: init failed err=',0
 m_cb_kern_err:      db 'PLASM-CB-816B FATAL: missing kernel: ',0
 m_cb_nl:            db 10,0
@@ -393,7 +396,7 @@ kn_cb_83l:          db 'k_cb_router_bucket_fused_tp4.bin',0
 s_proc_environ:     db '/proc/self/environ',0
 s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
-m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (32768 pages, 7936+496 MiB/GPU)',10
+m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 ; Shared kernels from g_kern_dir (69..77)
 kn_cb_30:           db 'k_rmsnorm_muse.bin',0

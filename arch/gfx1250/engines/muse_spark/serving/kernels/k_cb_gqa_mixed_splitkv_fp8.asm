@@ -102,6 +102,7 @@ bits 64
 
     R4_S_WAIT_DSCNT      0
     G1250_V_WMMA_F32_16X16X64_FP8 72, 64, 80, 72
+    dd 0x7e000000       ; v_nop. Separate the FP8 WMMA result from its first VALU read.
 %endmacro
 
 %macro PV_ACC 1 ; o_vbase (32, 40, 48, or 56)
