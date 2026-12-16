@@ -631,7 +631,7 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
                 uint64_t loff = (uint64_t)l * g_kv_layer_stride_b;
                 uint64_t ek = g_kv_k_pool[g] + soff + loff;
                 uint64_t ev = g_kv_v_pool[g] + soff + loff;
-                uint64_t eik = g_kv_ik_pool[g] + soff + loff;
+                uint64_t eik = g_kv_ik_pool[g] + (MM_FP8_INDEX_K ? ((soff + loff) >> 1) : (soff + loff));
                 uintptr_t pr = (uintptr_t)g_patch_rope[g * 60u + l];
                 uintptr_t pg = (uintptr_t)g_patch_gqa[g * 60u + l];
                 CHECK(*(const uint64_t *)(pr - 32u) == ek);

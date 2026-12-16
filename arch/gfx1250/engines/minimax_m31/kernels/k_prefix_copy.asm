@@ -111,18 +111,39 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC1    .loop_2p
 
-    ; Plane 2 addresses: s[12:13] = src2 + total_off, s[14:15] = dst2 + total_off
+    ; Plane 2 addresses: s[12:13] = src2 + ik_off, s[14:15] = dst2 + ik_off
+%ifdef MM_FP8_INDEX_K
+    ; FP8 index-K plane uses half layer stride and 128 B/row: ik_off = total_off >> 1
+    R4_S_LSHR_B32        40, 32, R_IMM(1)
+    R4_S_LSHL_B32        42, 33, R_IMM(31)
+    R4_S_OR_B32          40, 40, 42
+    R4_S_LSHR_B32        41, 33, R_IMM(1)
+    PCOPY_ADD64          12, 12, 40
+    PCOPY_ADD64          14, 14, 40
+    R4_V_LSHLREV_B32_E32 8, R_IMM(2), 0             ; v8 = lane * 4 B (32 lanes = 128 B/row)
+    R4_S_MOV_B32_LIT     42, 128                    ; FP8 row stride = 128 B
+%else
     PCOPY_ADD64          12, 12, 32
     PCOPY_ADD64          14, 14, 32
+%endif
 
 .loop_3p:
     R4_GLOBAL_LOAD_B64   2, 1, 4, 0                 ; plane 0 (K)
     R4_GLOBAL_LOAD_B64   4, 1, 8, 0                 ; plane 1 (V)
+%ifdef MM_FP8_INDEX_K
+    R4_GLOBAL_LOAD_B32   6, 8, 12, 0                ; plane 2 (FP8 IK, 128 B/row)
+%else
     R4_GLOBAL_LOAD_B64   6, 1, 12, 0                ; plane 2 (IK)
+%endif
     R4_S_WAIT_LOADCNT    0
     PCOPY_STORE_B64      1, 2, 6
     PCOPY_STORE_B64      1, 4, 10
+%ifdef MM_FP8_INDEX_K
+    R4_GLOBAL_STORE_B32  8, 6, 14, 0
+    R4_V_ADD_NC_U32_E32  8, 42, 8                   ; v8 += 128
+%else
     PCOPY_STORE_B64      1, 6, 14
+%endif
     R4_V_ADD_NC_U32_E32  1, 37, 1                   ; v1 += 256
     R4_S_ADD_CO_U32      36, 36, R_IMM(1)
     R4_S_CMP_LT_U32      36, 27

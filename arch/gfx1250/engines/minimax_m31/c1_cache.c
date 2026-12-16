@@ -425,17 +425,25 @@ int c1_kv_select_slot(uint32_t slot) {
         return -2;
 
     uint64_t slot_off = (uint64_t)slot * C1_SLOT_KV_BYTES;
+#ifdef MM_FP8_INDEX_K
+    uint64_t ik_slot_off = slot_off >> 1;
+    uint64_t ik_layer_stride = g_kv_layer_stride_b >> 1;
+#else
+    uint64_t ik_slot_off = slot_off;
+    uint64_t ik_layer_stride = g_kv_layer_stride_b;
+#endif
 
     for (uint32_t g = 0u; g < C1_N_GPUS; g++) {
         uint64_t k_pool = g_kv_k_pool[g] + slot_off;
         uint64_t v_pool = g_kv_v_pool[g] + slot_off;
-        uint64_t ik_pool = g_kv_ik_pool[g] + slot_off;
+        uint64_t ik_pool = g_kv_ik_pool[g] + ik_slot_off;
 
         for (uint32_t l = 0u; l < C1_N_LAYERS; l++) {
             uint64_t loff = (uint64_t)l * g_kv_layer_stride_b;
+            uint64_t ik_loff = (uint64_t)l * ik_layer_stride;
             uint64_t k_va = k_pool + loff;
             uint64_t v_va = v_pool + loff;
-            uint64_t ik_va = ik_pool + loff;
+            uint64_t ik_va = ik_pool + ik_loff;
             uint32_t idx = g * C1_N_LAYERS + l;
 
             /* 0. Keep MiniMaxLayer metadata in sync (offsets 0xD0, 0xD8, 0x130). */
@@ -489,9 +497,9 @@ int c1_kv_select_slot(uint32_t slot) {
                     ka64[3] = v_pool + loff; /* +24: kv_cache_v */
                     l_gqa++;
                 } else if (kid == C1_KID_SCORE && l_score < C1_N_LAYERS) {
-                    uint64_t loff = (uint64_t)l_score * g_kv_layer_stride_b;
+                    uint64_t ik_loff = (uint64_t)l_score * ik_layer_stride;
                     volatile uint64_t *ka64 = (volatile uint64_t *)(uintptr_t)pkts[i].args;
-                    ka64[1] = ik_pool + loff; /* +8: index_cache */
+                    ka64[1] = ik_pool + ik_loff; /* +8: index_cache */
                     l_score++;
                 }
             }
@@ -585,6 +593,13 @@ int c1_kv_copy_prefix_gpu(const C1CachePlan *plan) {
 
     uint64_t src_off = (uint64_t)src_slot * C1_SLOT_KV_BYTES;
     uint64_t dst_off = (uint64_t)dst_slot * C1_SLOT_KV_BYTES;
+#ifdef MM_FP8_INDEX_K
+    uint64_t ik_src_off = src_off >> 1;
+    uint64_t ik_dst_off = dst_off >> 1;
+#else
+    uint64_t ik_src_off = src_off;
+    uint64_t ik_dst_off = dst_off;
+#endif
 
     typedef struct {
         uint64_t ka_va;
@@ -604,8 +619,8 @@ int c1_kv_copy_prefix_gpu(const C1CachePlan *plan) {
             g_kv_k_pool[g] + dst_off,
             g_kv_v_pool[g] + src_off,
             g_kv_v_pool[g] + dst_off,
-            g_kv_ik_pool[g] + src_off,
-            g_kv_ik_pool[g] + dst_off,
+            g_kv_ik_pool[g] + ik_src_off,
+            g_kv_ik_pool[g] + ik_dst_off,
             g_kv_layer_stride_b,
             kv_chunks,
             C1_N_LAYERS,

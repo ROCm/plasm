@@ -43,6 +43,17 @@ typedef struct {
 } Args;
 _Static_assert(sizeof(Args) == 96 && offsetof(Args, ik) == 72, "attention ABI");
 
+#ifdef MM_FP8_INDEX_K
+static uint8_t pack_e4m3_small_int(unsigned n) {
+    /* Exact OCP FP8 E4M3FN encoding for integers 0..16 */
+    static const uint8_t lut[17] = {
+        0x00, 0x38, 0x40, 0x44, 0x48, 0x4a, 0x4c, 0x4e,
+        0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58
+    };
+    return n <= 16u ? lut[n] : 0x58u;
+}
+#endif
+
 static Args *prepare(unsigned g) {
     const unsigned ids[] = {SCORE, TOPK, GQA, MERGE};
     uintptr_t offset = g_patch_score[g] - (uintptr_t)g_ib_va[g] - offsetof(Packet, grid);
@@ -70,16 +81,31 @@ static Args *prepare(unsigned g) {
     for (unsigned row = 0; row < ROWS; row++) {
         for (unsigned i = 0; i < HEADS * DIM; i++)
             a->q[row * STRIDE + i] = 0;
+#ifdef MM_FP8_INDEX_K
+        uint8_t *iq_row = (uint8_t *)(a->iq + row * STRIDE);
+        for (unsigned d = 0; d < DIM; d++)
+            iq_row[d] = pack_e4m3_small_int(d < 4u ? 1u : 0u);
+#else
         for (unsigned d = 0; d < DIM; d++)
             a->iq[row * STRIDE + d] = pack(d == 0);
+#endif
     }
-    for (unsigned t = 0; t < TOKENS; t++)
+    for (unsigned t = 0; t < TOKENS; t++) {
+#ifdef MM_FP8_INDEX_K
+        unsigned b = t / 128u;
+        uint8_t *ik_tok = ((uint8_t *)a->ik) + t * DIM;
+#endif
         for (unsigned d = 0; d < DIM; d++) {
             unsigned i = t * DIM + d;
             a->k[i] = 0;
             a->v[i] = pack((g + 1) * (t < 128 ? 2 : 1));
+#ifdef MM_FP8_INDEX_K
+            ik_tok[d] = (d < 4u) ? pack_e4m3_small_int(b / 4u + (d < (b % 4u) ? 1u : 0u)) : 0u;
+#else
             a->ik[i] = pack(d == 0 ? t / 128 : 0);
+#endif
         }
+    }
     return a;
 }
 

@@ -36,19 +36,42 @@ bits 64
 %define ARG_BYTES 64
 %endif
 
+%ifdef MM_FP8_INDEX_K
+%define K_STEPS          2
+%define Q_VGPRS_PER_TILE 16
+%else
+%define K_STEPS          4
+%define Q_VGPRS_PER_TILE 32
+%endif
+
 %if Q_TILES_PER_WG == 1
 %define LDS_WAVE_STRIDE 64
 %define LDS_BYTES       512
+%ifdef MM_FP8_INDEX_K
+%define VGPR_COUNT      56
+%define A_BASE          32
+%define C0_BASE         48
+%else
 %define VGPR_COUNT      88
 %define A_BASE          48
 %define C0_BASE         80
+%endif
 %elif Q_TILES_PER_WG == 2
 %define LDS_WAVE_STRIDE 128
 %define LDS_BYTES       1024
+%ifdef MM_FP8_INDEX_K
+%define VGPR_COUNT      80
+%define Q1_BASE         32
+%define A_BASE          48
+%define C0_BASE         64
+%define C1_BASE         72
+%else
 %define VGPR_COUNT      128
+%define Q1_BASE         48
 %define A_BASE          80
 %define C0_BASE         112
 %define C1_BASE         120
+%endif
 %else
 %error "Q_TILES_PER_WG must be 1 or 2"
 %endif
@@ -159,6 +182,15 @@ times (256 - 64) db 0
     CHUNK_RESOLVE_BLK    29, 21, 28, 12, 18, 32, 34, 10, 11
 %endif
 
+%ifdef MM_FP8_INDEX_K
+    ; Advance index_cache base (s[6:7]) += (u64)phys_blk * 16384 + wave * 2048 (FP8 E4M3)
+    R4_S_LSHL_B32        32, 29, R_IMM(14)
+    R4_S_LSHR_B32        33, 29, R_IMM(18)
+    R4_S_ADD_CO_U32      6, 6, 32
+    R4_S_ADD_CO_CI_U32   7, 7, 33
+    R4_S_LSHL_B32        32, 24, R_IMM(11)          ; wave * 2048 (16 keys x 128 B)
+    CHUNK_ADD_U64_U32    6, 32
+%else
     ; Advance index_cache base (s[6:7]) += (u64)phys_blk * 32768 + wave * 4096
     R4_S_LSHL_B32        32, 29, R_IMM(15)
     R4_S_LSHR_B32        33, 29, R_IMM(17)
@@ -166,13 +198,14 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   7, 7, 33
     R4_S_LSHL_B32        32, 24, R_IMM(12)          ; wave * 4096 (16 keys x 256 B)
     CHUNK_ADD_U64_U32    6, 32
+%endif
 
     ; Advance iq base (s[4:5]) += (u64)q_base * iq_stride
     CHUNK_ADD_MUL_U64    4, 25, 15, 32, 33
 
-    ; Load Q0 (v[16:47], rows q_base + 0..15) and optionally Q1 (v[48:79], rows q_base + 16..31)
+    ; Load Q0 and optionally Q1
     %assign i 0
-    %rep 32 * Q_TILES_PER_WG
+    %rep Q_VGPRS_PER_TILE * Q_TILES_PER_WG
         R4_V_MOV_B32_E32 16+i, R_IMM(0)
         %assign i i+1
     %endrep
@@ -186,7 +219,7 @@ times (256 - 64) db 0
     R4_V_CMP_GT_U32_E32  14, 5
     R4_S_AND_SAVEEXEC_B32 34, S_VCC_LO
     %assign ks 0
-    %rep 4
+    %rep K_STEPS
         R4_GLOBAL_LOAD_B128 (16 + 8*ks),     13, 4, (64*ks)
         R4_GLOBAL_LOAD_B128 (16 + 8*ks + 4), 13, 4, (64*ks + 16)
         %assign ks ks+1
@@ -201,21 +234,26 @@ times (256 - 64) db 0
     R4_V_CMP_GT_U32_E32  14, 5
     R4_S_AND_SAVEEXEC_B32 34, S_VCC_LO
     %assign ks 0
-    %rep 4
-        R4_GLOBAL_LOAD_B128 (48 + 8*ks),     13, 4, (64*ks)
-        R4_GLOBAL_LOAD_B128 (48 + 8*ks + 4), 13, 4, (64*ks + 16)
+    %rep K_STEPS
+        R4_GLOBAL_LOAD_B128 (Q1_BASE + 8*ks),     13, 4, (64*ks)
+        R4_GLOBAL_LOAD_B128 (Q1_BASE + 8*ks + 4), 13, 4, (64*ks + 16)
         %assign ks ks+1
     %endrep
     R4_S_MOV_B32         S_EXEC_LO, 34
 %endif
     R4_S_WAIT_LOADCNT    0
 
-    ; Direct global-to-VGPR load of this wave's 16 keys (4096 B) into v[A_BASE .. A_BASE+31]
-    ; v12 = l_col * 256 + l_half * 32
+    ; Direct global-to-VGPR load of this wave's 16 keys into v[A_BASE .. A_BASE + 8*K_STEPS - 1]
+%ifdef MM_FP8_INDEX_K
+    ; v12 = l_col * 128 + l_half * 32 (2048 B / wave)
+    R4_V_LSHLREV_B32_E32 12, R_IMM(7), 3
+%else
+    ; v12 = l_col * 256 + l_half * 32 (4096 B / wave)
     R4_V_LSHLREV_B32_E32 12, R_IMM(8), 3
+%endif
     R4_V_ADD_NC_U32_E32  12, R_VSRC(11), 12
     %assign ks 0
-    %rep 4
+    %rep K_STEPS
         R4_GLOBAL_LOAD_B128 (A_BASE + 8*ks),     12, 6, (64*ks)
         R4_GLOBAL_LOAD_B128 (A_BASE + 8*ks + 4), 12, 6, (64*ks + 16)
         %assign ks ks+1
@@ -231,17 +269,28 @@ times (256 - 64) db 0
         %assign i i+1
     %endrep
 
-    ; Pipelined 4x WMMA (K = 128 = 4 x 32): wait only for the current ks's 2 loads!
+    ; Pipelined WMMA across K=128: wait only for the current ks's 2 loads!
     %assign ks 0
-    %rep 4
-        R4_S_WAIT_LOADCNT (6 - 2*ks)
+    %rep K_STEPS
+        R4_S_WAIT_LOADCNT (2 * (K_STEPS - 1 - ks))
+%ifdef MM_FP8_INDEX_K
+        G1250_V_WMMA_F32_16X16X64_FP8 C0_BASE, (A_BASE + 8*ks), (16 + 8*ks), C0_BASE
+%if Q_TILES_PER_WG == 2
+        G1250_V_WMMA_F32_16X16X64_FP8 C1_BASE, (A_BASE + 8*ks), (Q1_BASE + 8*ks), C1_BASE
+%endif
+%else
         G1250_V_WMMA_F32_16X16X32_BF16 C0_BASE, (A_BASE + 8*ks), (16 + 8*ks), C0_BASE
 %if Q_TILES_PER_WG == 2
-        G1250_V_WMMA_F32_16X16X32_BF16 C1_BASE, (A_BASE + 8*ks), (48 + 8*ks), C1_BASE
+        G1250_V_WMMA_F32_16X16X32_BF16 C1_BASE, (A_BASE + 8*ks), (Q1_BASE + 8*ks), C1_BASE
+%endif
 %endif
         %assign ks ks+1
     %endrep
+%ifdef MM_FP8_INDEX_K
+    G1250_WMMA_WAIT_VALU_FP8_64
+%else
     G1250_WMMA_WAIT_VALU_BF16
+%endif
 
     ; Per-lane max over 8 keys (half-wave), then combine l_half=0 and l_half=1 via ds_bpermute
     R4_V_MOV_B32_E32     14, R_VSRC(C0_BASE)

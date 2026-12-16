@@ -458,9 +458,17 @@ s_synth_banner2:    db ')',10,0
 s_def_model:        db '/mnt/model/MiniMax-M3.1-Flash-Quark-MXFP4',0
 
 %ifdef MM_TP_EXPERTS
+%ifdef MM_FP8_INDEX_K
+s_banner:           db '[minimax-m31] gfx1250 SPX TP4, tensor-parallel experts, fp8 index-K',10,0
+%else
 s_banner:           db '[minimax-m31] gfx1250 SPX TP4, tensor-parallel experts',10,0
+%endif
 %elifdef MM_SPX_TP4
+%ifdef MM_FP8_INDEX_K
+s_banner:           db '[minimax-m31] gfx1250 SPX TP4/EP4, fp8 index-K',10,0
+%else
 s_banner:           db '[minimax-m31] gfx1250 SPX TP4/EP4',10,0
+%endif
 %else
 s_banner:           db '[minimax-m31] gfx1250 DPX TP8/EP8',10,0
 %endif
@@ -3100,6 +3108,9 @@ _start:
 .kv_mik_lp:
     mov edi,ebx
     mov rsi,r12
+%ifdef MM_FP8_INDEX_K
+    shr rsi,1
+%endif
     mov edx,KFD_ALLOC_VRAM
     call kfd_mgpu_alloc_vram
     test rax,rax
@@ -3143,7 +3154,11 @@ _start:
     mov [r15 + MiniMaxLayer.kv_cache_v],rax
 %ifdef MM_SPX_TP4
     mov edi,ebx
+%ifdef MM_FP8_INDEX_K
+    mov rsi,(SZ_KV_CACHE_LAYER >> 1)
+%else
     mov rsi,SZ_KV_CACHE_LAYER
+%endif
     mov edx,KFD_ALLOC_VRAM_PUBLIC
     call kfd_mgpu_alloc_vram
     test rax,rax
