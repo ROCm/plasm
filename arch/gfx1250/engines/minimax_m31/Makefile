@@ -98,7 +98,8 @@ KERNELS += k_aux_capture_bf16
 endif
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 ifeq ($(DSPARK),1)
-DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin k_rmsnorm_gemma_tile64.bin)
+DSPARK_SPLIT_BINS := $(addprefix $(BUILD)/k_gemm_mxfp8_dspark_,linear.bin gate.bin batch.bin)
+DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_attn_merge.bin k_dspark_markov_conf.bin k_rmsnorm_gemma_tile64.bin) $(DSPARK_SPLIT_BINS)
 KERNEL_BINS += $(DSPARK_DRAFT_BINS)
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_swigluoai k_allreduce_8gpu_res,$(KERNELS))
 else
@@ -191,6 +192,9 @@ $(BUILD)/minimax_main.o $(KERNEL_BINS): prefill_layout.inc
 $(KERNEL_BINS): kernels/prefill.inc kernels/activation.inc
 $(PREFILL_BINS): $(BUILD)/%_prefill.bin: kernels/%.asm minimax_parallel.inc kernels/mx_dot.inc kernels/prefill.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -Wall -Werror -f bin $< -o $@
+
+$(DSPARK_SPLIT_BINS): kernels/k_gemm_mxfp8_split.asm kernels/mx_dot.inc kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PACKED_STRIDE $(if $(findstring gate,$@),-DSWIGLU) $(if $(findstring batch,$@),-DMM_BATCH -DMM_TILE_BITS=6,-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
 
 $(BUILD)/k_gemm_mxfp8_swiglu.bin: kernels/k_gemm_mxfp8_bf16.asm kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Ikernels/ $(STRICT_NASM_FLAGS) -DSWIGLU -Wall -Werror -f bin $< -o $@

@@ -41,7 +41,9 @@ global forward_verify_8, rollback_kv_cache
 global g_kcode_va, g_dspark_kcode_base, g_dspark_prefill_off
 global g_hidden, g_normed, g_q_buf, g_k_buf, g_v_buf, g_attn_out
 global g_p_attn, g_p_ffn, g_act_buf, g_lm_logits, g_dspark_aux, g_replay_errors
+global g_dspark_synth_al_str, g_dspark_synth_seed_str
 extern forward_dspark_draft_7
+extern dspark_validate_synth_args
 extern st_load_dspark_shard
 %endif
 extern st_load_model_dir
@@ -348,11 +350,14 @@ dspark_draft_code:
     DS_BIN 1, "k_dspark_rope_ring.bin"
     DS_BIN 2, "k_dspark_attn_4096.bin"
     DS_BIN 3, "k_dspark_markov_conf.bin"
-    DS_BIN 4, "k_gemm_mxfp8_bf16.bin"
-    DS_BIN 5, "k_gemm_mxfp8_swiglu.bin"
+    DS_BIN 4, "k_gemm_mxfp8_dspark_linear.bin"
+    DS_BIN 5, "k_gemm_mxfp8_dspark_gate.bin"
     DS_BIN 6, "k_rmsnorm_gemma_tile64.bin"
-    times (7*KSLOT_SIZE - ($-dspark_draft_code)) db 0
-%define DSPARK_CODE_ALLOC (7*KSLOT_SIZE + 4096)
+    DS_BIN 7, "k_dspark_attn_merge.bin"
+    DS_BIN 8, "k_gemm_mxfp8_dspark_batch.bin"
+%define DSPARK_N_SLOTS 9
+    times (DSPARK_N_SLOTS*KSLOT_SIZE - ($-dspark_draft_code)) db 0
+%define DSPARK_CODE_ALLOC (DSPARK_N_SLOTS*KSLOT_SIZE + 4096)
 g_dspark_prefill_off: dq KCODE_TOTAL
 %endif
 
@@ -409,6 +414,12 @@ s_arg_time:         db '--timings',0
 s_times:            db '[minimax-m31] phase_ns attention shared_router routed debug_residual head',0
 s_arg_dump:         db '--dump-hidden',0
 s_arg_dry:          db '--dry-run',0
+%ifdef MM_DSPARK
+s_arg_synth_al:     db '--synthetic-acceptance',0
+s_arg_synth_seed:   db '--synthetic-seed',0
+s_synth_banner1:    db '[minimax-m31] SYNTHETIC ACCEPTANCE enabled (K=7, target_al=',0
+s_synth_banner2:    db ')',10,0
+%endif
 s_def_model:        db '/mnt/model/MiniMax-M3.1-Flash-Quark-MXFP4',0
 
 %ifdef MM_SPX_TP4
@@ -440,6 +451,10 @@ alignb 8
 g_port:             resq 1
 g_decode_steps:     resq 1
 g_repeat:           resq 1
+%ifdef MM_DSPARK
+g_dspark_synth_al_str:   resq 1
+g_dspark_synth_seed_str: resq 1
+%endif
 g_timing:           resq 1
 g_time_start:       resq 1
 g_time_now:         resq 2
@@ -2463,7 +2478,7 @@ _start:
     lea rsi,[s_arg_repeat]
     call str_eq
     test eax,eax
-    jz .bad_args
+    jz .chk_synth
     inc rbx
     cmp rbx,r12
     jae .bad_args
@@ -2474,6 +2489,35 @@ _start:
     test eax,eax
     jz .bad_args
     mov [g_repeat],eax
+    jmp .arg_nxt
+.chk_synth:
+%ifdef MM_DSPARK
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_synth_al]
+    call str_eq
+    test eax,eax
+    jz .chk_synth_seed
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rax,[r13 + rbx*8]
+    mov [g_dspark_synth_al_str],rax
+    jmp .arg_nxt
+.chk_synth_seed:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_synth_seed]
+    call str_eq
+    test eax,eax
+    jz .bad_args
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rax,[r13 + rbx*8]
+    mov [g_dspark_synth_seed_str],rax
+    jmp .arg_nxt
+%else
+    jmp .bad_args
+%endif
 .arg_nxt:
     inc rbx
     jmp .arg_lp
@@ -2488,9 +2532,27 @@ _start:
     cmp dword [g_repeat],1
     jne .bad_args
 .args_ok:
+%ifdef MM_DSPARK
+    mov rdi,[g_dspark_synth_al_str]
+    mov rsi,[g_dspark_synth_seed_str]
+    call dspark_validate_synth_args
+    test eax,eax
+    jnz .bad_args
+%endif
 
     lea rdi,[s_banner]
     call write_cstr
+%ifdef MM_DSPARK
+    cmp qword [g_dspark_synth_al_str],0
+    je .no_synth_banner
+    lea rdi,[s_synth_banner1]
+    call write_cstr
+    mov rdi,[g_dspark_synth_al_str]
+    call write_cstr
+    lea rdi,[s_synth_banner2]
+    call write_cstr
+.no_synth_banner:
+%endif
 
     cmp dword [g_st_dry_run],0
     jne .load_weights
@@ -2579,7 +2641,7 @@ _start:
     cmp r12d,N_GPUS
     jb .code_rank
 %ifdef MM_DSPARK
-    ; Upload the 7 DSpark draft kernels (B20 + B18 + 64-row RMSNorm) + guard page to each GPU.
+    ; Upload the DSpark draft kernels + guard page to each GPU.
     xor r12d,r12d
 .ds_code_rank:
     mov edi,r12d
@@ -2592,7 +2654,7 @@ _start:
     mov [rcx + r12*8],rax
     mov rdi,rax
     lea rsi,[dspark_draft_code]
-    mov ecx,(7 * KSLOT_SIZE) / 8
+    mov ecx,(DSPARK_N_SLOTS * KSLOT_SIZE) / 8
     rep movsq
     xor eax,eax
     mov ecx,4096 / 8
@@ -2601,7 +2663,7 @@ _start:
     lea rcx,[g_dspark_kcode_base]
     mov rdi,[rcx + r12*8]
     lea rsi,[dspark_draft_code]
-    mov ecx,(7 * KSLOT_SIZE) / 8
+    mov ecx,(DSPARK_N_SLOTS * KSLOT_SIZE) / 8
     repe cmpsq
     jne .code_err
     inc r12d

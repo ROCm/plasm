@@ -10,6 +10,10 @@ bits 64
 %endif
 %ifdef MM_BATCH
     %define ROWS 16
+    %ifndef MM_TILE_BITS
+        %define MM_TILE_BITS MM_ROW_BITS
+    %endif
+    %define TILE_ROWS (1 << MM_TILE_BITS)
 %elifdef MM_PREFILL
     %define ROWS MM_ROWS
 %else
@@ -17,7 +21,11 @@ bits 64
 %endif
 %ifdef SWIGLU
     %define PROJS 2
+%ifdef MM_PACKED_STRIDE
+    %define ARG_BYTES 64
+%else
     %define ARG_BYTES 56
+%endif
 %else
     %define PROJS 1
     %define ARG_BYTES 48
@@ -41,29 +49,65 @@ times (256-64) db 0
     R4_S_LOAD_B256 4, 0, 0
     R4_S_LOAD_B128 12, 0, 32
 %ifdef SWIGLU
+%ifdef MM_PACKED_STRIDE
+    R4_S_LOAD_B128 16, 0, 48
+%else
     R4_S_LOAD_B64 16, 0, 48
+%endif
 %endif
 %ifdef MM_BATCH
     ; Consecutive workgroups reuse the same 16 weight rows.
-    R4_S_AND_B32 25, 2, R_IMM(MM_ROWS/16-1)
+    R4_S_AND_B32 25, 2, R_IMM(TILE_ROWS/16-1)
     R4_S_LSHL_B32 25, 25, R_IMM(4)
-    R4_S_LSHR_B32 2, 2, R_IMM(MM_ROW_BITS-4)
+    R4_S_LSHR_B32 2, 2, R_IMM(MM_TILE_BITS-4)
 %else
     R4_S_MOV_B32 25, R_IMM(0)
 %endif
     R4_S_LSHL_B32 2, 2, R_IMM(4)
     R4_S_WAIT_KMCNT 0
 %ifdef SWIGLU
+%ifdef MM_PACKED_STRIDE
+    R4_S_MOV_B32 24, 18
+%endif
     R4_S_MOV_B32 18, 17
+%ifdef MM_PACKED_STRIDE
+    R4_S_LSHL_B32 19, 18, R_IMM(1)
+    R4_S_LSHL_B32 20, 16, R_IMM(1)
 %else
-    ; {out, W, S, x, N, K, flags=0, pad}, with four additional
+    R4_S_MOV_B32_LIT 19, MM_ROW_BYTES
+%endif
+%else
+    ; {out, W, S, x, N, K, flags/M, pad}, with up to four additional
     ; {out, W, S, N, pad} records for grouped Q/K/V/index Q/index K.
+%ifdef MM_PACKED_STRIDE
+    R4_S_MOV_B32 24, 14
+%endif
     R4_S_MOV_B32 14, 10
     R4_S_MOV_B32 15, 11
     R4_S_MOV_B32 18, 13
     MX_GROUP_ROW
-%endif
+%ifdef MM_PACKED_STRIDE
+    R4_S_LSHL_B32 19, 18, R_IMM(1)
+    R4_S_LSHL_B32 20, 12, R_IMM(1)
+%else
     R4_S_MOV_B32_LIT 19, MM_ROW_BYTES
+%endif
+%endif
+%ifdef MM_PACKED_STRIDE
+    R4_S_CMP_EQ_U32 24, R_IMM(0)
+    R4_S_CBRANCH_SCC0 .have_m
+%ifdef MM_BATCH
+    R4_S_MOV_B32_LIT 24, TILE_ROWS
+%else
+    R4_S_MOV_B32 24, R_IMM(ROWS)
+%endif
+.have_m:
+%ifdef MM_BATCH
+    R4_S_CMP_GE_U32 25, 24
+    R4_S_CBRANCH_SCC1 .end
+%endif
+    R4_S_SUB_CO_U32 21, 24, R_IMM(1)
+%endif
     ; v1 wave, v2 column, v3 source row, v4 lane half (0 or 16).
     R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
     R4_V_AND_B32_E32 2, R_IMM(15), 0
@@ -71,6 +115,10 @@ times (256-64) db 0
     R4_V_AND_B32_E32 3, R_IMM(ROWS-1), 0
     R4_V_AND_B32_E32 4, R_IMM(16), 0
     R4_V_ADD_NC_U32_E32 3, 25, 3
+%ifdef MM_PACKED_STRIDE
+    R4_V_CMP_GT_U32_E32 24, 3
+    R4_V_CNDMASK_B32_E32 3, 21, 3
+%endif
     R4_V_MUL_LO_U32 6, R_VSRC(2), 18
     R4_V_LSHLREV_B32_E32 7, R_IMM(7), 1
     R4_V_ADD_NC_U32_E32 6, R_VSRC(7), 6
@@ -95,11 +143,13 @@ times (256-64) db 0
     %endrep
 %ifndef SWIGLU
     ; O, dense down and QKV have K=2048, 3072 and 6144. Shared
-    ; down has K=768, so two waves contribute zero and issue no loads.
+    ; down has K=768 (or any K<1024 multiple of 128), so unused waves
+    ; contribute zero and issue no loads.
     R4_S_CMP_EQ_U32 30, R_IMM(0)
     R4_S_CBRANCH_SCC0 .loop
     R4_S_MOV_B32 30, R_IMM(1)
-    R4_V_CMP_GT_U32_E32 R_IMM(6), 1
+    R4_S_LSHR_B32 22, 18, R_IMM(7)
+    R4_V_CMP_GT_U32_E32 22, 1
     R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO
     R4_S_CBRANCH_EXECZ .reduce
 %endif
@@ -169,9 +219,14 @@ times (256-64) db 0
     R4_S_WAIT_DSCNT 0
     R4_S_BARRIER
 
-    ; One thread per output element. Discard duplicated input rows.
+    ; One thread per output element. Discard duplicated/out-of-range rows.
     R4_V_LSHRREV_B32_E32 3, R_IMM(4), 0
-%if ROWS < 16
+%ifdef MM_PACKED_STRIDE
+    R4_V_ADD_NC_U32_E32 3, 25, 3
+    R4_V_CMP_GT_U32_E32 24, 3
+    R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO
+    R4_S_CBRANCH_EXECZ .end
+%elif ROWS < 16
     R4_V_CMP_GT_U32_E32 R_IMM(ROWS), 3
     R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO
     R4_S_CBRANCH_EXECZ .end
@@ -182,8 +237,12 @@ times (256-64) db 0
         R4_DS_LOAD_B32 8+i, 5, i*SPLIT_BYTES
         %assign i i+1
     %endrep
+%ifdef MM_PACKED_STRIDE
+    R4_V_MUL_LO_U32 3, R_VSRC(3), 20
+%else
     R4_V_ADD_NC_U32_E32 3, 25, 3
     R4_V_MUL_LO_U32 3, R_VSRC(3), 19
+%endif
     R4_V_LSHLREV_B32_E32 5, R_IMM(1), 2
     R4_V_ADD_NC_U32_E32 3, R_VSRC(5), 3
     R4_S_WAIT_DSCNT 0
