@@ -198,6 +198,18 @@ typedef struct {
     uint64_t ds_markov_w2[T4_MAX_GPUS];
 } T4EngineConfig;
 
+/* Parsed 64-byte HSA kernel descriptor metadata cached at engine init. */
+typedef struct {
+    uint32_t lds_bytes;
+    uint32_t priv_bytes;
+    uint32_t kernarg_size;
+    uint32_t rsrc2;
+    uint64_t entry_offset;
+    uint16_t properties;
+    uint8_t valid;
+    uint8_t _pad;
+} T4KernelDescInfo;
+
 typedef struct {
     T4EngineConfig cfg;
     T4BackendOps ops;
@@ -205,6 +217,7 @@ typedef struct {
     uint32_t ar_call_idx;
     uint32_t last_ar_m_pad;
     uint32_t ds_ar_call_idx;
+    T4KernelDescInfo kdesc[T4_MAX_GPUS][T4K_COUNT];
 
     /* Per-GPU scratch & dynamic metadata buffers */
     uint64_t hidden[T4_MAX_GPUS];
@@ -274,6 +287,16 @@ typedef struct {
     /* Cached RoPE inverse frequencies (32 FP32s) */
     float inv_freq[32];
 } T4Engine;
+
+/* Parse a 64-byte HSA kernel descriptor at desc_va. Returns 0 if valid. */
+int t4_parse_kernel_desc(uint64_t desc_va, T4KernelDescInfo *out);
+
+/* Validate an AQL dispatch packet against the 64-byte HSA kernel descriptor at desc_va:
+ * checks alignment, kernarg size/bounds, exact LDS match, wave32 block_x, and grid_x.
+ * Returns 0 if valid, negative error code on mismatch. */
+int t4_validate_packet_desc(uint64_t desc_va, uint64_t ka_va, uint32_t ka_bytes,
+                            uint64_t ka_base, uint64_t ka_limit,
+                            uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
 
 /* Initialize engine buffers and RoPE tables. Returns 0 on success. */
 int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps *ops);

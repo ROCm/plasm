@@ -402,8 +402,8 @@ $(BUILD)/t4_batch.o: t4_batch.c t4_batch.h | $(BUILD)
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 $(BUILD)/test_t4_serving_cpu: test_t4_serving_cpu.c $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o
 	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
-$(BUILD)/test_t4_engine_replay: test_t4_engine_replay.c $(BUILD)/t4_engine.o $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o
-	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
+$(BUILD)/test_t4_engine_replay: test_t4_engine_replay.c $(BUILD)/t4_engine.o $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o $(BUILD)/t4_kblobs.o $(BUILD)/.dspark
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -DMM_DSPARK=$(DSPARK) -no-pie $(filter %.c %.o,$^) -o $@
 .PHONY: check-t4
 check-t4: $(BUILD)/test_t4_serving_cpu $(BUILD)/test_t4_engine_replay
 	@for obj in $(BUILD)/t4_batch.o $(BUILD)/t4_engine.o; do \

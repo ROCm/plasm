@@ -63,6 +63,36 @@ int kfd_mgpu_init(unsigned n) {
 }
 void kfd_mgpu_fini(void) {}
 enum { SCRATCH_ROWS = MM_CHUNK_PREFILL ? MM_CHUNK_ROWS : ROWS };
+
+// General check comparing every dispatched packet against its 64-byte HSA kernel descriptor:
+// validates entry offset (256), private_bytes (0), wave32+kernarg properties (0x0408),
+// exact LDS bytes match, wave32 block/grid divisibility, kernarg alignment, and
+// non-overlapping kernarg stride when consecutive packets bump the same kernarg slab.
+static uint32_t check_packet_desc(const Packet *p, const uint32_t *prev_args, uint32_t prev_ksz) {
+    CHECK(p->code && !(p->code & 63u));
+    const uint8_t *d = (const uint8_t *)(uintptr_t)p->code;
+    uint32_t d_lds = *(const uint32_t *)(d + 0x00);
+    uint32_t d_priv = *(const uint32_t *)(d + 0x04);
+    uint32_t d_ksz = *(const uint32_t *)(d + 0x08);
+    uint64_t d_entry = *(const uint64_t *)(d + 0x10);
+    uint32_t d_rsrc2 = *(const uint32_t *)(d + 0x34);
+    uint16_t d_props = *(const uint16_t *)(d + 0x38);
+    CHECK(d_entry == 256ull && d_priv == 0u && d_props == 0x0408u && d_ksz > 0u);
+    CHECK(p->lds == d_lds);
+    CHECK(p->block >= 32u && p->block <= 1024u && !(p->block & 31u));
+    CHECK(p->grid >= p->block && !(p->grid % p->block));
+    if (!(d_rsrc2 & 0x80u))
+        CHECK(p->grid == p->block);
+    CHECK(p->args && !((uintptr_t)p->args & 63u) && !p->private_bytes);
+    if (prev_args && prev_args != p->args) {
+        uintptr_t cur_a = (uintptr_t)p->args;
+        uintptr_t prv_a = (uintptr_t)prev_args;
+        if (cur_a > prv_a && cur_a - prv_a < 4096u)
+            CHECK(cur_a - prv_a >= prev_ksz);
+    }
+    return d_ksz;
+}
+
 static void check_split(const Packet *p, unsigned kid, unsigned rows) {
     const uint32_t *a = p->args;
     unsigned n = kid == 2 ? a[8] : a[12];
@@ -92,6 +122,8 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
     const uint32_t *attention = NULL, *score = NULL, *plan = NULL, *qkv = NULL, *qk = NULL,
                    *router = NULL;
     unsigned layers_seen = 0, ar = 0, plans = 0, rope = 0, linear = 0, gate = 0, aux_taps = 0;
+    const uint32_t *prev_args = NULL;
+    uint32_t prev_ksz = 0;
     for (unsigned i = 0; i < count; i++) {
         const Packet *p = &ctx->ring[(start + i) % RING];
         unsigned kid = (p->code - first->code) / SLOT;
@@ -99,6 +131,8 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         CHECK(kid < KERNELS && p->code == first->code + kid * SLOT);
         CHECK(a && !((uintptr_t)a % 64) && !p->completion && !p->private_bytes);
         CHECK(p->block && p->grid && !(p->grid % p->block));
+        prev_ksz = check_packet_desc(p, prev_args, prev_ksz);
+        prev_args = a;
         switch (kid) {
         case 0:
             CHECK(!i && p->grid == M * 1536 && p->block == 64);
@@ -256,6 +290,8 @@ static unsigned check_rank(unsigned g) {
     unsigned plans = 0;
     unsigned score = 0, topk = 0, gqa = 0, ar = 0, rope = 0, aux_taps = 0;
     uint32_t *attention = NULL, *qk = NULL;
+    const uint32_t *prev_args = NULL;
+    uint32_t prev_ksz = 0;
     for (unsigned i = 0; i < count; i++) {
         Packet *p = &ctx->ring[(start + i) % RING];
         unsigned id = (p->code - first->code) / SLOT;
@@ -264,6 +300,8 @@ static unsigned check_rank(unsigned g) {
         CHECK(p->setup == 1 && p->gy == 1 && p->gz == 1 && p->by == 1 && p->bz == 1);
         CHECK(p->grid && p->block && p->grid % p->block == 0);
         CHECK(p->args && !((uintptr_t)p->args % 64) && !p->private_bytes && !p->completion);
+        prev_ksz = check_packet_desc(p, prev_args, prev_ksz);
+        prev_args = a;
         if (id == SCORE || id == TOPK || id == GQA || id == MERGE) {
             if (id == SCORE)
                 attention = a;
@@ -444,6 +482,7 @@ int kfd_mgpu_sync_all(void) {
             for (unsigned i = 0; i < 4; i++) {
                 Packet *p = &ctx->ring[(ctx->write - 4 + i) % RING];
                 CHECK(p->header == 0x0b02);
+                check_packet_desc(p, NULL, 0);
                 extern unsigned char g_prefill;
                 unsigned rows = g_prefill ? ROWS : 1;
                 uint32_t *index = ctx->ring[(ctx->write - 4) % RING].args;

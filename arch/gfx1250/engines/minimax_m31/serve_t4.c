@@ -20,7 +20,7 @@
 #define T4S_RX_CAP         (65536u + 8u * T4S_MAX_SEQ)
 #define T4S_RADIX_NODES    16384u
 #define T4S_RADIX_HASH     32768u
-#define T4S_KFD_VRAM_PUB   0xB0000001u
+#define T4S_KFD_VRAM_EXEC  0xF0000001u
 #define T4S_SOCK_NONBLOCK  2048
 
 /* Globals exported by minimax_main.asm / safetensors_minimax.asm / kfd_mgpu.asm */
@@ -362,14 +362,25 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
 #endif
 
     for (uint32_t g = 0; g < 4u; g++) {
-        uint64_t code_va = kfd_mgpu_alloc_vram(g, g_t4_kcode_bytes + 4096u, T4S_KFD_VRAM_PUB);
+        uint64_t code_va = kfd_mgpu_alloc_vram(g, g_t4_kcode_bytes + 4096u, T4S_KFD_VRAM_EXEC);
         if (!code_va)
             return -3;
-        uint8_t *dst = (uint8_t *)(uintptr_t)code_va;
+        volatile uint8_t *dst = (volatile uint8_t *)(uintptr_t)code_va;
         for (uint64_t b = 0; b < g_t4_kcode_bytes; b++)
             dst[b] = g_t4_kcode_blob[b];
+        for (uint64_t b = 0; b < 4096u; b++)
+            dst[g_t4_kcode_bytes + b] = 0;
+        __asm__ volatile("mfence" ::: "memory");
+        for (uint64_t b = 0; b < g_t4_kcode_bytes; b++) {
+            if (dst[b] != g_t4_kcode_blob[b])
+                return -31;
+        }
         for (uint32_t k = 0; k < T4K_COUNT; k++)
             ecfg.kcode_va[g][k] = code_va + (uint64_t)k * T4_KSLOT_BYTES;
+#ifndef MM_DSPARK
+        ecfg.kcode_va[g][T4K_DS_FC] = 0;
+        ecfg.kcode_va[g][T4K_DS_MARKOV] = 0;
+#endif
         ecfg.embed_vram[g] = g_embed_tokens_vram[g];
         ecfg.final_norm_vram[g] = g_final_norm[g];
         ecfg.lm_head_vram[g] = g_lm_head[g];

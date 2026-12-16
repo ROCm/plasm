@@ -29,10 +29,14 @@ typedef struct {
     int is_sys;
 } RecDisp;
 
+extern const uint8_t g_t4_kcode_blob[];
+extern const uint64_t g_t4_kcode_bytes;
+
 typedef struct {
     RecDisp *log;
     uint32_t count;
     uint32_t cap;
+    uint64_t code_base[4];
     uint32_t per_gpu[4];
     uint32_t cow_seen[4];
     uint32_t ar_seen[4];
@@ -53,6 +57,8 @@ typedef struct {
     uint32_t n_allocs;
     T4Engine *eng_ptr;
     uint32_t sim_step;
+    int inject_ar_timeout_rank;
+    int inject_mk_timeout_rank;
 } MockCtx;
 
 static uint64_t mock_alloc(MockCtx *m, uint64_t sz) {
@@ -83,8 +89,15 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     CHECK(g < 4u);
     CHECK((ka_va & 63ull) == 0);
     CHECK(bx > 0 && gx > 0 && (gx % bx) == 0);
-    uint32_t kid = (uint32_t)((desc_va - (0x10000000ull + (uint64_t)g * 0x1000000ull)) / T4_KSLOT_BYTES);
+    CHECK(desc_va >= m->code_base[g]);
+    CHECK(((desc_va - m->code_base[g]) % T4_KSLOT_BYTES) == 0);
+    uint32_t kid = (uint32_t)((desc_va - m->code_base[g]) / T4_KSLOT_BYTES);
     CHECK(kid < T4K_COUNT);
+    T4KernelDescInfo dinfo;
+    CHECK(t4_parse_kernel_desc(desc_va, &dinfo) == 0);
+    CHECK(t4_validate_packet_desc(desc_va, ka_va, dinfo.kernarg_size,
+                                  m->eng_ptr->karg_base[g], m->eng_ptr->karg_limit[g],
+                                  gx, bx, lds) == 0);
     CHECK(m->count < m->cap);
     m->log[m->count++] = (RecDisp){g, kid, ka_va, gx, bx, lds, is_sys};
     m->per_gpu[g]++;
@@ -153,6 +166,14 @@ static int64_t cb_sync(void *ctx) {
         for (uint32_t i = 0; i < 4u * 7u; i++)
             dt[i] = 4000u + i;
     }
+    if (m->inject_ar_timeout_rank >= 0) {
+        uint32_t *tos = (uint32_t *)(uintptr_t)e->sh_timeout_rec;
+        tos[(uint32_t)m->inject_ar_timeout_rank * 4u] = 1u;
+    }
+    if (m->inject_mk_timeout_rank >= 0 && e->sh_ds_mk_to) {
+        uint32_t *mk_to = (uint32_t *)(uintptr_t)e->sh_ds_mk_to;
+        mk_to[(uint32_t)m->inject_mk_timeout_rank * 4u] = 1u;
+    }
     return 0;
 }
 
@@ -166,7 +187,9 @@ static const T4DraftLayerPtrs *cb_dlayer(void *ctx, uint32_t g, uint32_t dl) {
 int main(void) {
     MockCtx mock;
     memset(&mock, 0, sizeof(mock));
-    mock.cap = 16384u;
+    mock.inject_ar_timeout_rank = -1;
+    mock.inject_mk_timeout_rank = -1;
+    mock.cap = 32768u;
     mock.log = (RecDisp *)calloc(mock.cap, sizeof(RecDisp));
     CHECK(mock.log != NULL);
 
@@ -238,7 +261,11 @@ int main(void) {
     ecfg.max_pages_req = 64u;
     ecfg.kv_pool_pages = 256u;
     ecfg.aux_ring_slots = 64u;
+#if MM_DSPARK
     ecfg.enable_dspark = 1u;
+#else
+    ecfg.enable_dspark = 0u;
+#endif
     ecfg.n_draft_leases = rt.n_leases;
     ecfg.draft_ring_slots = 4096u;
     ecfg.draft_cos_max_pos = 4096u;
@@ -246,8 +273,15 @@ int main(void) {
     ecfg.tap_layers[3] = 45u; ecfg.tap_layers[4] = 59u;
     ecfg.kv_layer_stride_b = 256ull * 32768ull;
     for (uint32_t g = 0; g < 4u; g++) {
+        uint64_t code_va = mock_alloc(&mock, g_t4_kcode_bytes + 4096u);
+        memcpy((void *)(uintptr_t)code_va, g_t4_kcode_blob, (size_t)g_t4_kcode_bytes);
+        mock.code_base[g] = code_va;
         for (uint32_t k = 0; k < T4K_COUNT; k++)
-            ecfg.kcode_va[g][k] = 0x10000000ull + (uint64_t)g * 0x1000000ull + (uint64_t)k * T4_KSLOT_BYTES;
+            ecfg.kcode_va[g][k] = code_va + (uint64_t)k * T4_KSLOT_BYTES;
+#if !MM_DSPARK
+        ecfg.kcode_va[g][T4K_DS_FC] = 0;
+        ecfg.kcode_va[g][T4K_DS_MARKOV] = 0;
+#endif
         ecfg.embed_vram[g] = 0x30000000ull + g * 0x1000u;
         ecfg.final_norm_vram[g] = 0x31000000ull + g * 0x1000u;
         ecfg.lm_head_vram[g] = 0x32000000ull + g * 0x1000u;
@@ -297,11 +331,11 @@ int main(void) {
     /* Verify exact tie-break at head 0 (rank 1 vs rank 3 -> rank 1 wins!) */
     CHECK(head_toks[0] == 1u * 50016u + 77u);
 
-    /* Verify ALL 4 ranks received IDENTICAL dispatch counts, 1 CoW, 5 aux taps, 120 ARs, 1 LM-head! */
+    /* Verify ALL 4 ranks received IDENTICAL dispatch counts, 1 CoW, aux taps, 120 ARs, 1 LM-head! */
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.per_gpu[g] == mock.per_gpu[0]);
         CHECK(mock.cow_seen[g] == 1u);
-        CHECK(mock.aux_seen[g] == 5u);
+        CHECK(mock.aux_seen[g] == (ecfg.enable_dspark ? 5u : 0u));
         CHECK(mock.lm_head_seen[g] == 1u);
         CHECK(mock.lm_head_n_head[g] == 25u);
         CHECK(mock.ar_seen[g] == 120u); /* 2 ARs x 60 layers */
@@ -312,6 +346,24 @@ int main(void) {
         }
     }
 
+    /* Verify small-M (M_pad=16 < 32) target path exercises unfused 24-WG/row AR + k_moe_fold + RMSNorm
+     * and passes every packet against its real compiled 64-byte HSA descriptor. */
+    t4_cancel_request(&rt, (uint32_t)s1);
+    t4_cancel_request(&rt, (uint32_t)s2);
+    t4_cancel_request(&rt, (uint32_t)s3);
+    CHECK(t4_build_step(&rt, &plan) == 0);
+    CHECK(plan.m_pad == 16u);
+    CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
+    for (uint32_t g = 0; g < 4u; g++) {
+        CHECK(mock.ar_unfused_seen[g] == 120u); /* 2 ARs x 60 layers */
+        CHECK(mock.moe_fold_seen[g] == 57u);    /* 57 MoE layers */
+    }
+
+#if MM_DSPARK
+    /* Re-admit 2 more decodes for C=3 batched draft verification */
+    s1 = t4_admit_preloaded_decode(&rt, tok_a, 127u, 32u, 8u, 7002u);
+    s2 = t4_admit_preloaded_decode(&rt, tok_a, 2300u, 32u, 8u, 7003u);
+    CHECK(s1 >= 0 && s2 >= 0);
     /* Verify batched C=3 DSpark draft (M_draft=21 < 32 uses unfused 24-WG/row AR!)
      * with global monotonic Markov Lamport slot rotation! */
     uint32_t dslots[3] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2};
@@ -319,7 +371,7 @@ int main(void) {
     /* Run a second draft round to prove monotonic phase continues (0,1,2 -> 0,1,2, NEVER resets!) */
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
-        CHECK(mock.ar_unfused_seen[g] == 20u); /* 2 rounds x 5 draft layers x 2 ARs (M_draft=21 < 32) */
+        CHECK(mock.ar_unfused_seen[g] == 120u + 20u); /* + 2 rounds x 5 draft layers x 2 ARs */
         CHECK(mock.mk_seen[g] == 6u);
         for (uint32_t i = 0; i < 6u; i++) {
             CHECK(mock.mk_cur_slots[g][i] == (i % 3u));
@@ -328,10 +380,40 @@ int main(void) {
     }
     CHECK(rt.markov_call_idx == 6u);
 
+    /* Verify draft fail-closed on rank-2 AR timeout (-22) and rank-3 Markov timeout (-23) */
+    mock.inject_ar_timeout_rank = 2;
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -22);
+    mock.inject_ar_timeout_rank = -1;
+    mock.inject_mk_timeout_rank = 3;
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == -23);
+    mock.inject_mk_timeout_rank = -1;
+    /* Clean draft round after timeout zeros prior timeout records and succeeds */
+    CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
+#endif
+
+    /* Negative descriptor validation tests: undersized kernargs, wrong LDS, bad alignment/bounds/grid/header */
+    {
+        uint64_t ar_desc = ecfg.kcode_va[0][T4K_LAMPORT_AR];
+        uint64_t gqa_desc = ecfg.kcode_va[0][T4K_GQA_HEADS];
+        uint64_t ka_base = eng.karg_base[0];
+        uint64_t ka_lim = eng.karg_limit[0];
+        CHECK(t4_validate_packet_desc(ar_desc, ka_base, 176u, ka_base, ka_lim, 256u, 256u, 32u) == 0);
+        CHECK(t4_validate_packet_desc(ar_desc, ka_base, 128u, ka_base, ka_lim, 256u, 256u, 32u) == -32);
+        CHECK(t4_validate_packet_desc(ar_desc, ka_base, 176u, ka_base, ka_lim, 256u, 256u, 0u) == -34);
+        CHECK(t4_validate_packet_desc(gqa_desc, ka_base, 96u, ka_base, ka_lim, 32u, 32u, 0u) == -34);
+        CHECK(t4_validate_packet_desc(ar_desc, ka_base + 8u, 176u, ka_base, ka_lim, 256u, 256u, 32u) == -31);
+        CHECK(t4_validate_packet_desc(ar_desc, ka_lim - 64u, 176u, ka_base, ka_lim, 256u, 256u, 32u) == -33);
+        CHECK(t4_validate_packet_desc(ar_desc, ka_base, 176u, ka_base, ka_lim, 256u, 48u, 32u) == -35);
+        CHECK(t4_validate_packet_desc(ar_desc, ka_base, 176u, ka_base, ka_lim, 300u, 256u, 32u) == -36);
+        uint8_t bad_desc[64] __attribute__((aligned(64)));
+        memset(bad_desc, 0, sizeof(bad_desc));
+        CHECK(t4_validate_packet_desc((uint64_t)(uintptr_t)bad_desc, ka_base, 176u, ka_base, ka_lim, 256u, 256u, 32u) == -30);
+    }
+
     for (uint32_t i = 0; i < mock.n_allocs; i++)
         free(mock.allocs[i]);
     free(mock.log);
     free(arena);
-    printf("PASS: test_t4_engine_replay (60-layer 4-rank TP4, M_pad=48, CoW, 120 ARs, C3 batched draft + monotonic Markov)\n");
+    printf("PASS: test_t4_engine_replay (60-layer 4-rank TP4, real HSA descriptors, M_pad=48+16, CoW, draft+timeout+negative checks)\n");
     return 0;
 }
