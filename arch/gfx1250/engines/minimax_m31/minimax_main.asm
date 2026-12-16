@@ -1746,8 +1746,8 @@ record_step_ib:
     ret
 
 ; forward_prompt(rdi=prompt IDs, esi=first uncached position) -> next ID.
-; Every query in a batch must have the same split count. Never pad input
-; or cross a 32-position boundary, and retain the final row for logits.
+; Keep the last row for logits. A stream with per-row metadata may span
+; attention splits. Every row, including any overlap, uses a real prompt ID.
 forward_prompt:
     push rbx
     push r12
@@ -1761,11 +1761,26 @@ forward_prompt:
 %ifdef MM_CHUNK_PREFILL
     ; Keep the scalar final row for logits. The larger stream has its own
     ; per-row metadata and may cross a split or a sparse block boundary.
+    cmp byte [g_dump_hidden],0
+    jne .small
+%if MM_SCRATCH_ROWS = 256
+    ; For a tail of at least five eight-row batches, finish with one
+    ; end-aligned tile. Recompute only IDs from the matched prefix or
+    ; this prompt. Never pad or write past the end of its KV or aux data.
+    cmp r13d,MM_SCRATCH_ROWS
+    jbe .small
+    lea eax,[rbx + 5*MM_ROWS]
+    cmp eax,r13d
+    jae .small
+    lea eax,[r13 - MM_SCRATCH_ROWS - 1]
+    cmp ebx,eax
+    cmova ebx,eax
+    mov esi,ebx
+%else
     lea eax,[rbx + MM_SCRATCH_ROWS]
     cmp eax,r13d
     jae .small
-    cmp byte [g_dump_hidden],0
-    jne .small
+%endif
     mov byte [g_prefill],2
     lea rdi,[r12 + rbx*4]
     call forward_one_token
@@ -1773,15 +1788,31 @@ forward_prompt:
     add ebx,MM_SCRATCH_ROWS
     jmp .loop
 .small:
+    ; Two or more remaining rows justify one eight-row pass. As with
+    ; verify, the grid covers the split counts of both endpoints.
+    cmp byte [g_dump_hidden],0
+    jne .aligned_only
+    cmp r13d,MM_ROWS
+    jbe .scalar
+    lea eax,[rbx + 2]
+    cmp eax,r13d
+    jae .scalar
+    lea eax,[r13 - MM_ROWS - 1]
+    cmp ebx,eax
+    cmova ebx,eax
+    mov esi,ebx
+    jmp .batch
+.aligned_only:
 %endif
     lea eax,[rbx + MM_ROWS]
     cmp eax,r13d
     jae .scalar
-    ; The last row must still be in the starting split.
+    ; Without per-row metadata the batch cannot cross a split.
     mov eax,ebx
     and eax,31
     cmp eax,32-MM_ROWS
     ja .scalar
+.batch:
     mov byte [g_prefill],1
     lea rdi,[r12 + rbx*4]
     call forward_one_token
@@ -1999,7 +2030,7 @@ forward_one_token:
 .grid_ready:
 %ifdef MM_CHUNK_GQA
     ; RowMeta = {position, sequence slot, full blocks, active splits}.
-    ; The scalar and eight-row streams stay within one split.
+    ; Each query uses its own causal boundary even when the stream spans splits.
     mov r8d,1
     cmp byte [g_prefill],0
     je .fill_meta

@@ -227,8 +227,7 @@ static unsigned check_rank(unsigned g) {
         return rows;
     }
     CHECK(rows == 1 || rows == ROWS);
-    // A cached prefix can end anywhere. Each prefill packet must use
-    // one split count and leave the final prompt row for the scalar head.
+    // A matched prefix can end anywhere. Leave the last row for logits.
 #if MM_DSPARK
     if (in_verify_8) {
         if (MM_CHUNK_GQA)
@@ -238,9 +237,16 @@ static unsigned check_rank(unsigned g) {
     } else
 #endif
     {
-        unsigned expected = position + ROWS < g_n_prompt && position % 32 <= 32 - ROWS ? ROWS : 1;
-        CHECK(rows == expected);
-        CHECK(position / 32 == (position + rows - 1) / 32);
+        int can_batch = position + ROWS < g_n_prompt &&
+                        (MM_CHUNK_PREFILL || position % 32 <= 32 - ROWS);
+        CHECK(rows == (can_batch ? ROWS : 1));
+        if (!MM_CHUNK_PREFILL)
+            CHECK(position / 32 == (position + rows - 1) / 32);
+        if (MM_CHUNK_PREFILL && rows == ROWS) {
+            const uint32_t *ids = first->args;
+            for (unsigned j = 0; j < rows; ++j)
+                CHECK(ids[6 + j] == position + j);
+        }
     }
     unsigned last_pos = position + rows - 1;
     unsigned completed = last_pos / 128;
@@ -457,6 +463,22 @@ int kfd_mgpu_sync_all(void) {
             timeout_snapshot(g);
         return -1;
     }
+#if MM_CHUNK_PREFILL
+    // For a partial final tile check its exact start, token IDs, and KV
+    // positions on all ranks. Verify and decode never move backwards.
+    if (position < g_n_prompt
+#if MM_DSPARK
+        && !in_verify_8
+#endif
+    ) {
+        unsigned body = g_n_prompt - 1;
+        unsigned left = body - position;
+        if (SCRATCH_ROWS == 256 && body >= SCRATCH_ROWS && left >= 5 * ROWS && left < SCRATCH_ROWS)
+            position = body - SCRATCH_ROWS;
+        else if (body >= ROWS && left >= 2 && left < ROWS)
+            position = body - ROWS;
+    }
+#endif
     unsigned rows = check_rank(0);
     for (unsigned g = 1; g < RANKS; g++)
         CHECK(check_rank(g) == rows);
@@ -488,6 +510,18 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
             g_n_prompt = position + SCRATCH_ROWS + 1;
             forward_prompt(prompt, position);
             CHECK(position == g_n_prompt);
+        }
+    }
+    if (MM_CHUNK_PREFILL) {
+        const unsigned tails[] = {0, 1, 2, 7, 8, 9, 39, 40, 41, 127, 255, 256, 257, 296};
+        const unsigned starts[] = {0, 31, 2044, 4095, 1048278};
+        for (unsigned i = 0; i < sizeof starts / sizeof *starts; i++) {
+            for (unsigned j = 0; j < sizeof tails / sizeof *tails; j++) {
+                position = starts[i];
+                g_n_prompt = position + tails[j] + 1;
+                forward_prompt(prompt, position);
+                CHECK(position == g_n_prompt);
+            }
         }
     }
     const unsigned spans[][2] = {
