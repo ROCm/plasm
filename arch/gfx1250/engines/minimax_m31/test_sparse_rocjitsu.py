@@ -9,7 +9,7 @@ import pytest
 
 from tests.rocjitsu.harness import RocjitsuKFD
 
-BUILD = Path(__file__).resolve().parent / "build"
+BUILD = Path(os.environ.get("MINIMAX_VERIFY8_BUILD", Path(__file__).resolve().parent / "build"))
 
 
 @pytest.fixture(scope="module")
@@ -223,3 +223,38 @@ def test_gqa_heads_causal_tails(emulator):
         assert np.all(states[row, 2, :, :128] == 0)
         assert np.all(states[row, 2, :, 128] < -1e28)
         assert np.all(states[row, 2, :, 129] == 0)
+
+
+def test_chunk_merge_split_counts(emulator):
+    """Exercise every refill and tail length, with NaNs beyond the active splits."""
+    if not (BUILD / ".chunk_gqa").exists() or (BUILD / ".chunk_gqa").read_text().strip() != "1":
+        pytest.skip("Build with CHUNK_GQA=1")
+    if (BUILD / ".bf16_act").read_text().strip() != "1":
+        pytest.skip("Chunk merge uses BF16 outputs")
+    rows = splits = 64
+    meta = np.zeros((rows, 4), dtype=np.uint32)
+    meta[:, 3] = np.arange(1, splits + 1)
+    rng = np.random.default_rng(34)
+    states = rng.standard_normal((rows, splits, 132)).astype(np.float32)
+    states[:, :, 129] = 1 + np.abs(states[:, :, 129])
+    expected = np.empty((rows, 128), dtype=np.float32)
+    for row, n in enumerate(meta[:, 3]):
+        states[row, n:] = np.nan
+        active = states[row, :n]
+        weights = np.exp(active[:, 128] - active[:, 128].max())
+        expected[row] = (weights @ active[:, :128]) / (weights @ active[:, 129])
+
+    partial = emulator.alloc(states.nbytes)
+    partial.write_array(states)
+    metadata = emulator.alloc(meta.nbytes)
+    metadata.write_array(meta)
+    sentinel = np.full((rows, 128), 0xA5A5, dtype=np.uint16)
+    out = emulator.alloc(sentinel.nbytes)
+    out.write_array(sentinel)
+    kernel = emulator.load_kernel(BUILD / "k_gqa_merge_chunk.bin")
+    args = struct.pack("<9Q6I", out.va, 0, 0, 0, partial.va, 0, metadata.va, 0, 0, rows, 1, 1, splits, 256, 0)
+    emulator.dispatch(kernel, args, grid_x=rows * 32, block_x=32, lds_bytes=0)
+    actual = out.read_array(np.uint16, rows * 128).reshape(rows, 128)
+    # With one split, attention has already written the final output.
+    np.testing.assert_array_equal(actual[0], sentinel[0])
+    np.testing.assert_allclose(unpack(actual[1:]), expected[1:], rtol=0.004, atol=2e-6)

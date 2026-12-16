@@ -1,15 +1,18 @@
 ; ============================================================================
 ; k_gqa_merge_chunk.asm - Pipelined Split-KV Merge Kernel
 ;
-; Stage up to eight split states at a time and merge them in order.
-; The four-split batch and scalar tail handle partial groups.
+; Pipeline eight split states. Compute four rescale pairs together,
+; then apply the updates in the same FP32 order as a scalar merge.
 ;
 ; Launch: block_x = 32, lds = 0, grid_x = M * n_q * 32
 ; ============================================================================
 bits 64
 %include "kernels/chunk_attention.inc"
 
-; Merge one split partial (o_s in %1..%1+3, m_s in %2, l_s in %2+1) into (v[6:9], v10, v11).
+%define DEPTH 8
+%define WIDTH 4
+
+; Short rows and the tail update v[6:9] (output), v10 (max) and v11 (sum).
 %macro MERGE_STEP_ML 1 ; v_m_s (m_s = %1, l_s = %1+1)
     R4_V_MAX_NUM_F32_E32 21, R_VSRC(10), (%1)
     R4_V_SUB_F32_E32     22, R_VSRC(10), 21
@@ -32,7 +35,73 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 96, 0, 84, 0, 0x80
+; Each entry has two loads in flight. Keep the next eight splits
+; queued across loop iterations without changing the order of the FMAs.
+%macro ISSUE_SPLIT 1
+    CHUNK_ADD_U64_U32 6, 26
+    R4_GLOBAL_LOAD_B64  (32+6*(%1)+4), 26, 6, 512
+    R4_GLOBAL_LOAD_B128 (32+6*(%1)), 1, 6, 0
+%endmacro
+
+%macro REDUCE_BLOCK 2
+    ; %1 is the first FIFO slot. %2 is one for a full refill.
+    ; With a partial refill, count only old loads in the wait threshold.
+    %assign pending DEPTH
+    %if !%2
+        %assign pending DEPTH-%1
+    %endif
+    ; Alternate v10/v12 for the running maximum. v14:21 hold
+    ; exp(old_max - new_max) and exp(split_max - new_max).
+    %assign i 0
+    %rep WIDTH
+        %assign b %1+i
+        %assign old (10+2*(i&1))
+        %assign new (12-2*(i&1))
+        R4_S_WAIT_LOADCNT (2*(pending-1-i)+1)
+        R4_V_MAX_NUM_F32_E32 new, R_VSRC(old), (36+6*b)
+        R4_V_SUB_F32_E32 14+2*i, R_VSRC(old), new
+        R4_V_SUB_F32_E32 15+2*i, R_VSRC(36+6*b), new
+        %assign i i+1
+    %endrep
+    %assign i 0
+    %rep WIDTH*2
+        R4_V_MUL_F32_E32 14+i, 27, 14+i
+        %assign i i+1
+    %endrep
+    %assign i 0
+    %rep WIDTH*2
+        R4_V_EXP_F32_E32 14+i, R_VSRC(14+i)
+        %assign i i+1
+    %endrep
+    R4_S_WAIT_LOADCNT (2*(pending-WIDTH))
+    %assign i 0
+    %rep WIDTH
+        %assign b %1+i
+        R4_V_MUL_F32_E32 11, R_VSRC(11), 14+2*i
+        %assign j 0
+        %rep 4
+            R4_V_MUL_F32_E32 6+j, R_VSRC(6+j), 14+2*i
+            %assign j j+1
+        %endrep
+        R4_V_FMAC_F32_E32 11, R_VSRC(37+6*b), 15+2*i
+        %assign j 0
+        %rep 4
+            R4_V_FMAC_F32_E32 6+j, R_VSRC(32+6*b+j), 15+2*i
+            %assign j j+1
+        %endrep
+        %if %2
+            ISSUE_SPLIT b
+        %elif b < DEPTH-1
+            R4_S_CMP_LT_U32 23, R_IMM(b+1)
+            R4_S_CBRANCH_SCC1 .skip_%[b]
+            ISSUE_SPLIT b
+            .skip_%[b]:
+        %endif
+        %assign i i+1
+    %endrep
+%endmacro
+
+GFX1250_KERNEL_DESC 256, 96, 0, (32+6*DEPTH), 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9
@@ -79,83 +148,60 @@ times (256 - 64) db 0
     ; Load split 0 directly into running state (v[6:9], v[10:11])
     R4_GLOBAL_LOAD_B128  6, 1, 6, 0
     R4_GLOBAL_LOAD_B64   10, 26, 6, 512
-    R4_S_WAIT_LOADCNT    0
-    R4_S_SUB_CO_U32      23, 23, R_IMM(1)           ; s23 = remaining splits (>= 1)
-
-    ; --- Fast pipelined 8-split batch loop (while rem >= 8) ---
-.batch8_chk:
-    R4_S_CMP_LT_U32      23, R_IMM(8)
-    R4_S_CBRANCH_SCC1    .batch4_chk
-
-    ; Issue 8 splits x 2 loads = 16 loads in flight into v[32:79]
-    %assign b 0
-    %rep 8
-        CHUNK_ADD_U64_U32  6, 26
-        R4_GLOBAL_LOAD_B64  (32 + 6*b + 4), 26, 6, 512
-        R4_GLOBAL_LOAD_B128 (32 + 6*b + 0), 1,  6, 0
-        %assign b b+1
-    %endrep
-
-    ; Reduce in exact ascending order 0..7 with progressive FIFO waits
-    %assign b 0
-    %rep 8
-        R4_S_WAIT_LOADCNT (2 * (7 - b) + 1)
-        MERGE_STEP_ML    (32 + 6*b + 4)
-        R4_S_WAIT_LOADCNT (2 * (7 - b))
-        MERGE_STEP_O     (32 + 6*b + 0)
-        %assign b b+1
-    %endrep
-
-    R4_S_SUB_CO_U32      23, 23, R_IMM(8)
-    R4_S_BRANCH          .batch8_chk
-
-    ; --- 4-split batch (if rem >= 4) ---
-.batch4_chk:
-    R4_S_CMP_LT_U32      23, R_IMM(4)
-    R4_S_CBRANCH_SCC1    .tail_chk
-
-    %assign b 0
-    %rep 4
-        CHUNK_ADD_U64_U32  6, 26
-        R4_GLOBAL_LOAD_B64  (32 + 6*b + 4), 26, 6, 512
-        R4_GLOBAL_LOAD_B128 (32 + 6*b + 0), 1,  6, 0
-        %assign b b+1
-    %endrep
-
-    %assign b 0
-    %rep 4
-        R4_S_WAIT_LOADCNT (2 * (3 - b) + 1)
-        MERGE_STEP_ML    (32 + 6*b + 4)
-        R4_S_WAIT_LOADCNT (2 * (3 - b))
-        MERGE_STEP_O     (32 + 6*b + 0)
-        %assign b b+1
-    %endrep
-
-    R4_S_SUB_CO_U32      23, 23, R_IMM(4)
-
-    ; --- Tail loop for remaining 0..3 splits ---
-.tail_chk:
-    R4_S_CMP_EQ_U32      23, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .merge_done
-.merge_tail:
-    CHUNK_ADD_U64_U32      6, 26
-    R4_GLOBAL_LOAD_B64   12, 26, 6, 512
-    R4_GLOBAL_LOAD_B128  2, 1, 6, 0
-    R4_S_WAIT_LOADCNT    1
-    MERGE_STEP_ML        12
-    R4_S_WAIT_LOADCNT    0
-    MERGE_STEP_O         2
     R4_S_SUB_CO_U32      23, 23, R_IMM(1)
-    R4_S_CMP_EQ_U32      23, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .merge_tail
 
+    R4_S_CMP_LT_U32 23, R_IMM(DEPTH)
+    R4_S_CBRANCH_SCC1 .short
+%assign b 0
+%rep DEPTH
+    ISSUE_SPLIT b
+    %assign b b+1
+%endrep
+    R4_S_WAIT_LOADCNT (DEPTH*2)
+.batch:
+    R4_S_CMP_LT_U32 23, R_IMM(2*DEPTH)
+    R4_S_CBRANCH_SCC1 .last
+%assign f 0
+%rep DEPTH/WIDTH
+    REDUCE_BLOCK f, 1
+    %assign f f+WIDTH
+%endrep
+    R4_S_SUB_CO_U32 23, 23, R_IMM(DEPTH)
+    R4_S_BRANCH .batch
+
+.last:
+    R4_S_SUB_CO_U32 23, 23, R_IMM(DEPTH)
+%assign f 0
+%rep DEPTH/WIDTH
+    REDUCE_BLOCK f, 0
+    %assign f f+WIDTH
+%endrep
+    R4_S_BRANCH .tail
+.short:
+%assign b 0
+%rep DEPTH-1
+    R4_S_CMP_LT_U32 23, R_IMM(b+1)
+    R4_S_CBRANCH_SCC1 .tail
+    ISSUE_SPLIT b
+    %assign b b+1
+%endrep
+.tail:
+    R4_S_WAIT_LOADCNT 0
+%assign b 0
+%rep DEPTH-1
+    R4_S_CMP_LT_U32 23, R_IMM(b+1)
+    R4_S_CBRANCH_SCC1 .merge_done
+    MERGE_STEP_ML (32+6*b+4)
+    MERGE_STEP_O (32+6*b)
+    %assign b b+1
+%endrep
 .merge_done:
     R4_V_RCP_F32_E32     11, R_VSRC(11)
-    %assign j 0
-    %rep 4
-        R4_V_MUL_F32_E32 6+j, R_VSRC(6+j), 11
-        %assign j j+1
-    %endrep
+%assign j 0
+%rep 4
+    R4_V_MUL_F32_E32 6+j, R_VSRC(6+j), 11
+    %assign j j+1
+%endrep
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0
     BF16_STORE4          1, 6, 4
     R4_S_WAIT_STORECNT   0
