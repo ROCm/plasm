@@ -273,7 +273,16 @@ times (256 - 64) db 0
         %assign st st / 2
     %endrep
 
-    ; Reload WG winner from LDS[1024]/LDS[1536] in all 4 waves -> s60=wg_val, s61=wg_idx
+    ; ------------------------------------------------------------------------
+    ; 4. Cross-WG reduction & TP4 Lamport argmax (Wave 0 only, uniform barrier!)
+    ;    Only Wave 0 reloads LDS[1024]/LDS[1536] and runs cross-WG/peer polls,
+    ;    then publishes (status, winner_tok) to LDS[1536..1543] across
+    ;    .sync_status_barrier so all 4 waves branch uniformly on timeout.
+    ; ------------------------------------------------------------------------
+    R4_S_CMP_EQ_U32      73, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .sync_status_barrier
+
+    ; Reload WG winner from LDS[1024]/LDS[1536] in Wave 0 -> s60=wg_val, s61=wg_idx
     R4_V_MOV_B32_E32     20, R_IMM(0)
     R4_DS_LOAD_B32       10, 20, 1024
     R4_DS_LOAD_B32       11, 20, 1536
@@ -285,15 +294,6 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .wg_val_clean
     R4_S_MOV_B32         60, R_IMM(0)
 .wg_val_clean:
-
-    ; ------------------------------------------------------------------------
-    ; 4. Cross-WG reduction & TP4 Lamport argmax (Wave 0 only, uniform barrier!)
-    ;    Only Wave 0 pushes/polls so sibling waves never race ahead of XGMI stores
-    ;    or diverge across R4_S_BARRIER on a poll timeout.
-    ; ------------------------------------------------------------------------
-    R4_S_BARRIER                                    ; all 4 waves done reading LDS[1536]
-    R4_S_CMP_EQ_U32      73, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .sync_status_barrier
 
     R4_S_CMP_EQ_U32      27, R_IMM(1)
     R4_S_CBRANCH_SCC1    .rank_argmax_ready         ; n_wgs == 1 -> WG 0 already has rank argmax!
@@ -341,9 +341,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     20, 65
     R4_S_MOV_B32         67, 30                     ; s67 = poll_limit
 .wg0_spin_g:
-    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
     R4_S_CMP_EQ_U32      67, R_IMM(0)
     R4_S_CBRANCH_SCC1    .timed_out_wg
+    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
     G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_READFIRSTLANE_B32 68, 24
@@ -437,9 +437,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     20, 67
     R4_S_MOV_B32         68, 30                     ; s68 = poll_limit
 .spin_peer:
-    R4_S_SUB_CO_U32      68, 68, R_IMM(1)
     R4_S_CMP_EQ_U32      68, R_IMM(0)
     R4_S_CBRANCH_SCC1    .timed_out_peer
+    R4_S_SUB_CO_U32      68, 68, R_IMM(1)
     G1250_GLOBAL_LOAD_B128_SYS 24, 20, 32, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_READFIRSTLANE_B32 69, 24
@@ -511,9 +511,9 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     20, 65
     R4_S_MOV_B32         67, 30                     ; poll_limit
 .spin_bcast:
-    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
     R4_S_CMP_EQ_U32      67, R_IMM(0)
     R4_S_CBRANCH_SCC1    .timed_out_bcast
+    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
     G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_READFIRSTLANE_B32 61, 24                   ; winner_tok

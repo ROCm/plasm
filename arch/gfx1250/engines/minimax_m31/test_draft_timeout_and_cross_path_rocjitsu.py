@@ -201,6 +201,25 @@ def test_missing_rank_timeout_and_nan_guard_markov_rocjitsu():
         to_rec = struct.unpack("<4I", b_to.read_bytes(16))
         assert to_rec[0] == 1 and to_rec[1] == 0 and to_rec[2] == 0 and to_rec[3] in (2, 3), f"bad timeout: {to_rec}"
 
+        # (a2) Single-WG TP4 missing peer rank 3: must report exact stage == 2 (no non-WG0 stage 3 race)
+        _reset_sync()
+        b_inboxes[0].write_bytes(in0.tobytes())
+        kfd.dispatch(k_mk.va, _pack_mk(poll_limit=64, n_wgs_arg=1), grid_x=128, block_x=128, lds_bytes=2048)
+        to_rec = struct.unpack("<4I", b_to.read_bytes(16))
+        assert to_rec == (1, 0, 0, 2), f"expected exact stage=2, got {to_rec}"
+
+        # (a3) poll_limit == 0 must exit immediately without 4B-spin wraparound (exact stage == 2 and multi-WG)
+        _reset_sync()
+        b_inboxes[0].write_bytes(in0.tobytes())
+        kfd.dispatch(k_mk.va, _pack_mk(poll_limit=0, n_wgs_arg=1), grid_x=128, block_x=128, lds_bytes=2048)
+        to_rec = struct.unpack("<4I", b_to.read_bytes(16))
+        assert to_rec == (1, 0, 0, 2), f"expected zero-limit exact stage=2, got {to_rec}"
+
+        _reset_sync()
+        kfd.dispatch(k_mk.va, _pack_mk(poll_limit=0, n_wgs_arg=4), grid_x=3 * 128, block_x=128, lds_bytes=2048)
+        to_rec = struct.unpack("<4I", b_to.read_bytes(16))
+        assert to_rec[0] == 1 and to_rec[3] in (1, 3), f"expected zero-limit stage 1/3, got {to_rec}"
+
         # (b) Missing WG (claim n_wgs=4 but launch only 3 WGs -> WG 3 never arrives): stage 1 / 3!
         _reset_sync()
         kfd.dispatch(k_mk.va, _pack_mk(poll_limit=64, n_wgs_arg=4), grid_x=3 * 128, block_x=128, lds_bytes=2048)
