@@ -247,6 +247,57 @@ def test_rope_ring_ctx_and_query_wraparound(kfd, kernels):
     assert np.linalg.norm(kq_got - kq_ref) / np.linalg.norm(kq_ref) < 3e-3
 
 
+def test_rope_ring_single_writer_over_ring_size(kfd, kernels):
+    """Regression matching PR #38: when M > ring_size (e.g. long prefill > 4096 rows),
+    k_dspark_rope_ring Mode 0 keeps only the newest ring_size rows so every ring slot has
+    at most one writer (tested for both aligned and unaligned start positions).
+    """
+    kern = kernels["k_dspark_rope_ring"]
+    rng = np.random.default_rng(202606)
+    ring_size, ring_mask = 64, 63
+    n_q, n_kv, D = 16, 1, 128
+    k_nw = _f32_to_bf16(np.zeros((D,), dtype=np.float32))
+    cos_tab, sin_tab = _build_cos_sin(300)
+    buf_knw = kfd.alloc(k_nw.nbytes); buf_knw.write_array(k_nw)
+    buf_cos = kfd.alloc(cos_tab.nbytes); buf_cos.write_array(cos_tab)
+    buf_sin = kfd.alloc(sin_tab.nbytes); buf_sin.write_array(sin_tab)
+
+    for start_pos, M_ctx in ((0, 150), (37, 135)):
+        ctx_pos = np.arange(start_pos, start_pos + M_ctx, dtype=np.uint32)
+        k_in = _f32_to_bf16(rng.normal(0.0, 0.5, size=(M_ctx, n_kv, D)).astype(np.float32))
+        v_in = np.zeros((M_ctx, n_kv, D), dtype=np.uint16)
+        # Distinct tag per row so any stale early writer overwriting a slot fails immediately!
+        for r in range(M_ctx):
+            v_in[r, 0, :] = np.uint16(0x3F80 + r)
+
+        buf_kr = kfd.alloc(ring_size * n_kv * D * 2, zero=True)
+        buf_vr = kfd.alloc(ring_size * n_kv * D * 2, zero=True)
+        buf_ki = kfd.alloc(k_in.nbytes); buf_ki.write_array(k_in)
+        buf_vi = kfd.alloc(v_in.nbytes); buf_vi.write_array(v_in)
+        buf_cp = kfd.alloc(ctx_pos.nbytes); buf_cp.write_array(ctx_pos)
+
+        ka = struct.pack(
+            "<QQQQQQQQQQQIIIIII",
+            0, buf_kr.va, buf_vr.va, 0, buf_ki.va, buf_vi.va,
+            0, buf_knw.va, buf_cos.va, buf_sin.va, buf_cp.va,
+            M_ctx, n_q, n_kv, ring_mask, 0, 0,
+        )
+        kfd.dispatch(kern, ka, grid_x=M_ctx * n_kv * 32, block_x=32, lds_bytes=0)
+
+        kr_got = buf_kr.read_array(np.uint16, ring_size * n_kv * D).reshape(ring_size, n_kv, D)
+        vr_got = buf_vr.read_array(np.uint16, ring_size * n_kv * D).reshape(ring_size, n_kv, D)
+        first_keep = M_ctx - ring_size
+        k_ref = apply_partial_neox_rope(
+            gemma_rms_norm(_bf16_to_f32(k_in[first_keep:]), _bf16_to_f32(k_nw), 1e-6),
+            ctx_pos[first_keep:].astype(np.int64), 64, 10_000_000.0,
+        )
+        for idx, r in enumerate(range(first_keep, M_ctx)):
+            slot = int(ctx_pos[r]) & ring_mask
+            assert np.array_equal(vr_got[slot], v_in[r]), f"Stale writer hit slot {slot} (start={start_pos})!"
+            rel = np.linalg.norm(_bf16_to_f32(kr_got[slot]) - k_ref[idx]) / np.linalg.norm(k_ref[idx])
+            assert rel < 3e-3, f"K ring slot {slot} rel_L2={rel}"
+
+
 def test_attn_4096_onehot_and_window_wraparound(kfd, kernels):
     """Test k_dspark_attn_4096: one-hot key recovery, non-causal query block, and sliding window wraparound."""
     kern = kernels["k_dspark_attn_4096"]

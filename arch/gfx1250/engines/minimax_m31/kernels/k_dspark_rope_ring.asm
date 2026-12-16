@@ -96,6 +96,16 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .mode_query
 
     ; --- Mode 0: Context KV ring update ---
+    ; Guard against multi-writer race on the same ring slot when M > ring_size (ring_mask + 1):
+    ; only the newest ring_size rows (row >= M - ring_size) write to the ring buffer.
+    R4_S_ADD_CO_U32      36, 29, R_IMM(1)           ; s36 = ring_size = ring_mask + 1
+    R4_S_CMP_LT_U32      36, 26                     ; ring_size < M?
+    R4_S_CBRANCH_SCC0    .ring_writer_ok
+    R4_S_SUB_CO_U32      36, 26, 36                 ; s36 = first_keep_row = M - ring_size
+    R4_S_CMP_GE_U32      33, 36                     ; row >= first_keep_row?
+    R4_S_CBRANCH_SCC1    .ring_writer_ok
+    R4_S_ENDPGM
+.ring_writer_ok:
     ; src_idx = row * n_kv + head_idx; dst_slot = (pos & ring_mask) * n_kv + head_idx
     R4_S_MUL_I32         36, 33, 28
     R4_S_ADD_CO_U32      36, 36, 34                 ; s36 = src head linear idx
