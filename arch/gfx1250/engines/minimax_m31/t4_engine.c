@@ -20,7 +20,7 @@ _Static_assert(sizeof(T4Engine) <= 16384u, "T4Engine size limit");
 #define T4_KARG_TRANSIENT_BYTES (T4_KARG_RING_BYTES - T4_IB_CACHE_SLOTS * T4_IB_KARG_BYTES)
 #define T4_EXPERT_TAG_OFF  64u
 #ifdef MM_TP_EXPERTS
-#define T4_EXPERT_LAYOUT   0x31543457u /* 'W4T1' */
+#define T4_EXPERT_LAYOUT   0x32543457u /* 'W4T2' */
 #else
 #define T4_EXPERT_LAYOUT   0x31503457u /* 'W4P1' */
 #endif

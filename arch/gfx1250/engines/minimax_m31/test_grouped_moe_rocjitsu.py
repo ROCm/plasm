@@ -744,7 +744,7 @@ def test_tensor_expert_pipeline(kfd):
         )
         ag = a.read_array("u2", (257, J))
         assert np.all(ag[m * 4 :] == 65535)
-        run("w4a16_dn", struct.pack("<8Q", y.va, down.va, sd.va, 0, 0, a.va, plan.va, 0), num * 192 + 3, 64)
+        run("w4a16_dn", struct.pack("<8Q", y.va, down.va, sd.va, 0, 0, a.va, plan.va, 0), num * 96 + 3, 64)
         yg = y.read_array("u2", (257, H))
         assert np.all(yg[m * 4 :] == 65535)
         run("fold", struct.pack("<4Q", out.va, y.va, plan.va, wt.va), m * 12, 128)

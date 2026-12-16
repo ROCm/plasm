@@ -223,7 +223,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         case DOWN:
             CHECK(plan && address(a, 48) == address(plan, 0));
 #ifdef MM_TP_EXPERTS
-            CHECK(p->grid == TILES * (kid == GATE_UP ? 48 * 128 : 384 * 32) && p->block == (kid == GATE_UP ? 128 : 64));
+            CHECK(p->grid == TILES * (kid == GATE_UP ? 48 * 128 : 96 * 64) && p->block == (kid == GATE_UP ? 128 : 64));
             CHECK(p->lds == (kid == GATE_UP ? 8192 : 0));
 #else
             CHECK(p->grid == TILES * (kid == GATE_UP ? 192 : 384) * 128 && p->block == 128);
@@ -450,7 +450,7 @@ static unsigned check_rank(unsigned g) {
             CHECK(gu->header == 0x0b02 && dn->header == 0x0b02 && fold->header == 0x0b02);
 #ifdef MM_TP_EXPERTS
             CHECK(gu->grid == rows * 4 * 48 * 128 && gu->block == 128 && gu->lds == 4096);
-            CHECK(dn->grid == rows * 4 * 384 * 32 && dn->block == 64 && dn->lds == 0);
+            CHECK(dn->grid == rows * 4 * 96 * 64 && dn->block == 64 && dn->lds == 0);
 #else
             CHECK(gu->grid == rows * 4 * 192 * 128 && gu->block == 128 && gu->lds == 4096);
             CHECK(dn->grid == rows * 4 * 384 * 128 && dn->block == 128 && dn->lds == 2048);

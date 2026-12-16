@@ -30,7 +30,7 @@ enum {
     MM_MOE_PLAN_OFFSET  = 0x6000u,
     MM_MOE_GROUP_LDS    = 17408u,
     MM_MOE_DN_BLOCK     = 64u,
-    MM_MOE_DN_THREADS   = 384u * 32u,
+    MM_MOE_DN_THREADS   = (MM_HIDDEN / 64u) * MM_MOE_DN_BLOCK,
     MM_MOE_DN_LDS       = 0u,
 #else
     MM_EXPERTS_PER_GPU  = 32u,

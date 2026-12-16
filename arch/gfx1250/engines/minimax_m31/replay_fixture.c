@@ -10,7 +10,7 @@ int st_load_dspark_shard(void) { return 0; }
 #endif
 
 #ifdef MM_TP_EXPERTS
-const char st_expert_layout[] = "W4T1";
+const char st_expert_layout[] = "W4T2";
 #elif MM_GROUPED_MOE
 const char st_expert_layout[] = "W4P1";
 #else
