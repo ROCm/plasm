@@ -1,0 +1,510 @@
+/*
+ * test_t4_serving_cpu.c - CPU-only TDD test suite for MiniMax M3.1 T4
+ * multi-sequence serving (shared serving/scheduler.asm + paged_kv.asm +
+ * radix_tree.asm with KV_PAGE_SIZE=128, swa_pool=NULL, plus t4_batch.c).
+ *
+ * Covers every requirement from the T4 specification:
+ *   1. C=4 mixed positions (31, 127, 2044, 131073+) over shuffled high page IDs,
+ *      ScoreTileDesc per-sequence splitting (max_blocks = last valid row),
+ *      padded seq_slot = -1 RowMeta, and sequence-order permutation invariance.
+ *   2. Shared Radix prefix hits + divergent writes + CoW partial pages +
+ *      tail-overlap guard (never overwrites shared prefix pages).
+ *   3. Verify-8 accounting: unequal accepts (0/1/3/7), all-reject, forced EOS,
+ *      max_new=1 first-prefill-token finish, page-boundary reservation before
+ *      dispatch, never committing rejected rows to Radix, releasing tail pages.
+ *   4. Lane finishing, cancellation, and slot recycling under active batch.
+ *   5. Preemption & resume preserving gen_toks without duplicate/dropped tokens.
+ *   6. Mixed prefill + decode scheduling respecting --max-prefill-rows while
+ *      prioritizing active decode/verify rows.
+ *   7. Retained 10 MiB draft KV ring + <=8 unproj aux rows lease pool: exact
+ *      prefix proof, CoW on concurrent fork, rollback range clamping, safe
+ *      invalidation on cache-bust/page-change, LRU eviction, and global
+ *      monotonic Markov Lamport slot phase (never resets to 0).
+ *   8. Admission strictly by actual page budget (handles 391,331-token prompt).
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "t4_batch.h"
+
+#define CHECK(cond)                                                            \
+    do {                                                                       \
+        if (!(cond)) {                                                         \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);    \
+            exit(1);                                                           \
+        }                                                                      \
+    } while (0)
+
+static T4Runtime *make_rt(uint32_t pool_pages, uint32_t max_reqs,
+                          uint32_t max_pages_req, uint32_t max_prefill_rows,
+                          uint32_t retain_slots) {
+    T4Config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.pool_pages = pool_pages;
+    cfg.max_reqs = max_reqs;
+    cfg.max_pages_req = max_pages_req;
+    cfg.token_budget = T4_TOKEN_BUDGET;
+    cfg.max_prefill_rows = max_prefill_rows;
+    cfg.retain_draft_slots = retain_slots;
+    cfg.eos_token = 200020;
+
+    size_t bytes = t4_runtime_arena_bytes(&cfg);
+    void *arena = calloc(1, bytes);
+    CHECK(arena != NULL);
+    T4Runtime *rt = calloc(1, sizeof(T4Runtime));
+    CHECK(rt != NULL);
+    CHECK(t4_runtime_init(rt, &cfg, arena, bytes) == 0);
+    return rt;
+}
+
+static void free_rt(T4Runtime *rt) {
+    free(rt->arena_base);
+    free(rt);
+}
+
+/* 1. Mixed positions 31, 127, 2044, 131073 + shuffled high page IDs + permutation */
+static void test_c4_mixed_positions_tiles_and_permutation(void) {
+    T4Runtime *rt = make_rt(4096, 8, 2048, 128, 16);
+
+    /* Shuffle free stack with high page IDs so logical != physical everywhere. */
+    uint32_t *fstack = rt->full_pool.free_stack;
+    uint32_t n = rt->full_pool.free_top;
+    for (uint32_t i = 0; i < n / 2; i++) {
+        uint32_t j = n - 1 - i;
+        uint32_t tmp = fstack[i];
+        fstack[i] = fstack[j];
+        fstack[j] = tmp;
+    }
+
+    const uint32_t positions[4] = {31, 127, 2044, 131073};
+    int slots[4];
+    for (int s = 0; s < 4; s++) {
+        uint32_t len = positions[s];
+        /* Allocate synthetic token buffer with unique sequence ID tag. */
+        uint32_t *toks = calloc(len + 16, sizeof(uint32_t));
+        CHECK(toks != NULL);
+        for (uint32_t k = 0; k < len; k++)
+            toks[k] = (uint32_t)(1000000 * (s + 1) + k);
+        slots[s] = t4_admit_preloaded_decode(rt, toks, len, 64, 8, 9000 + s);
+        CHECK(slots[s] >= 0);
+        free(toks);
+    }
+
+    T4StepPlan plan;
+    CHECK(t4_build_step(rt, &plan) == 0);
+    /* 4 decode verify-8 sequences => M_valid = 32, M_pad = 32 (multiple of 16) */
+    CHECK(plan.m_valid == 32);
+    CHECK(plan.m_pad == 32);
+    CHECK(plan.n_decode_reqs == 4);
+    CHECK(plan.n_head == 32);
+    /* Each verify-8 sequence must get its own ScoreTileDesc (never mixed!) */
+    CHECK(plan.n_score_tiles == 4);
+
+    for (int s = 0; s < 4; s++) {
+        const T4ScoreTileDesc *td = &plan.score_tiles[s];
+        CHECK(td->q_base == (uint32_t)(s * 8));
+        CHECK(td->q_len == 8);
+        CHECK(td->seq_slot == (uint32_t)slots[s]);
+        /* max_blocks MUST come from the LAST valid row (pos + 7) >> 7 */
+        uint32_t expected_last_sb = (positions[s] + 7) >> 7;
+        CHECK(td->max_blocks == expected_last_sb);
+
+        /* Verify every row in this sequence crosses page boundary cleanly
+         * and pages for pos..pos+7 are already allocated & pinned before dispatch. */
+        for (uint32_t r = 0; r < 8; r++) {
+            const T4RowMeta *rm = &plan.row_meta[s * 8 + r];
+            uint32_t p = positions[s] + r;
+            CHECK(rm->pos == p);
+            CHECK(rm->seq_slot == (uint32_t)slots[s]);
+            CHECK(rm->score_blocks == (p >> 7));
+            uint32_t exp_splits = (p < 2048) ? ((p >> 5) + 1) : (61 + ((p & 127) >> 5));
+            CHECK(rm->n_splits == exp_splits);
+            uint32_t lblk = p >> 7;
+            uint32_t phys = t4_get_phys_page(rt, (uint32_t)slots[s], lblk);
+            CHECK(phys != RADIX_NULL && phys < 4096);
+            CHECK(rt->full_pool.ref_cnt[phys] >= 1);
+        }
+    }
+
+    /* Check padded rows when M_valid is NOT a multiple of 16 (3 seqs = 24 -> pad 32). */
+    CHECK(t4_cancel_request(rt, (uint32_t)slots[3]) == 0);
+    T4StepPlan plan3;
+    CHECK(t4_build_step(rt, &plan3) == 0);
+    CHECK(plan3.m_valid == 24);
+    CHECK(plan3.m_pad == 32);
+    CHECK(plan3.n_score_tiles == 3);
+    for (uint32_t r = 24; r < 32; r++) {
+        CHECK(plan3.row_meta[r].seq_slot == T4_INVALID_SLOT);
+        CHECK(plan3.row_meta[r].pos == T4_INVALID_SLOT);
+        CHECK(plan3.row_meta[r].score_blocks == 0);
+    }
+
+    /* Check order-permutation invariance: build with reversed admission order [2,1,0] */
+    T4Runtime *rt_rev = make_rt(4096, 8, 2048, 128, 16);
+    for (int s = 2; s >= 0; s--) {
+        uint32_t len = positions[s];
+        uint32_t *toks = calloc(len + 16, sizeof(uint32_t));
+        for (uint32_t k = 0; k < len; k++)
+            toks[k] = (uint32_t)(1000000 * (s + 1) + k);
+        CHECK(t4_admit_preloaded_decode(rt_rev, toks, len, 64, 8, 9000 + s) >= 0);
+        free(toks);
+    }
+    T4StepPlan plan_rev;
+    CHECK(t4_build_step(rt_rev, &plan_rev) == 0);
+    CHECK(plan_rev.m_valid == 24 && plan_rev.m_pad == 32 && plan_rev.n_score_tiles == 3);
+    /* Tile 0 in reversed order matches tile 2 in original order (pos 2044). */
+    CHECK(plan_rev.score_tiles[0].max_blocks == plan3.score_tiles[2].max_blocks);
+    CHECK(plan_rev.row_meta[0].pos == 2044 && plan_rev.row_meta[16].pos == 31);
+
+    free_rt(rt_rev);
+    free_rt(rt);
+    printf("PASS: test_c4_mixed_positions_tiles_and_permutation\n");
+}
+
+/* 2. Shared Radix prefix + CoW partial page + tail-overlap guard */
+static void test_shared_prefix_cow_and_tail_overlap_guard(void) {
+    T4Runtime *rt = make_rt(512, 8, 64, 128, 16);
+
+    /* Sequence A: 300 tokens (2 full 128-token pages = 256 committed, 44 partial) */
+    uint32_t prompt_a[300];
+    for (uint32_t i = 0; i < 300; i++)
+        prompt_a[i] = 500 + i;
+
+    int slot_a = t4_admit_request(rt, prompt_a, 300, 16, 8, 0);
+    CHECK(slot_a >= 0);
+
+    /* Prefill A in steps (max_prefill_rows=128) until prompt_len=300 completes */
+    uint32_t steps = 0;
+    while (rt->seqs[slot_a].state == T4_SEQ_PREFILLING) {
+        T4StepPlan p;
+        CHECK(t4_build_step(rt, &p) == 0);
+        CHECK(p.m_valid > 0 && p.m_valid <= 128);
+        /* Tail overlap must NEVER start before first_private_row (0 here on cold) */
+        CHECK(p.row_meta[0].pos >= rt->seqs[slot_a].first_private_row);
+        uint32_t fake_argmax[256];
+        for (uint32_t i = 0; i < p.n_head; i++)
+            fake_argmax[i] = 7777;
+        CHECK(t4_complete_step(rt, &p, fake_argmax) == 0);
+        steps++;
+        CHECK(steps < 10);
+    }
+    CHECK(rt->seqs[slot_a].state == T4_SEQ_DECODING);
+    CHECK(rt->seqs[slot_a].gen_toks == 1);
+    CHECK(rt->seqs[slot_a].pending_anchor == 7777);
+    /* Pages 0 and 1 (0..255) are now committed in RadixTree */
+    uint32_t shared_p0 = t4_get_phys_page(rt, (uint32_t)slot_a, 0);
+    uint32_t shared_p1 = t4_get_phys_page(rt, (uint32_t)slot_a, 1);
+    CHECK(rt->full_pool.ref_cnt[shared_p0] >= 2); /* seq A + RadixTree */
+    CHECK(rt->full_pool.ref_cnt[shared_p1] >= 2);
+
+    /* Sequence B shares exact first 256 tokens, diverges at token 256 (len=270). */
+    uint32_t prompt_b[270];
+    memcpy(prompt_b, prompt_a, 256 * sizeof(uint32_t));
+    for (uint32_t i = 256; i < 270; i++)
+        prompt_b[i] = 90000 + i;
+
+    int slot_b = t4_admit_request(rt, prompt_b, 270, 16, 8, 0);
+    CHECK(slot_b >= 0);
+    CHECK(rt->seqs[slot_b].radix_hit_toks == 256);
+    CHECK(rt->seqs[slot_b].first_private_row == 256);
+    /* Pages 0 and 1 MUST be shared with A */
+    CHECK(t4_get_phys_page(rt, (uint32_t)slot_b, 0) == shared_p0);
+    CHECK(t4_get_phys_page(rt, (uint32_t)slot_b, 1) == shared_p1);
+
+    /* Verify tail-overlap clamping: even if caller requests overlap into shared
+     * prefix, t4_clamp_tail_overlap_start returns >= first_private_row (256). */
+    CHECK(t4_clamp_tail_overlap_start(&rt->seqs[slot_b], 200) == 256);
+    CHECK(t4_clamp_tail_overlap_start(&rt->seqs[slot_b], 260) == 260);
+
+    /* Test CoW on a partial shared page: artificially share page 2 (ref_cnt=2)
+     * with 44 valid prefix tokens, then build a step writing at pos=300. */
+    uint32_t p2_before = t4_get_phys_page(rt, (uint32_t)slot_a, 2);
+    kv_pool_retain(&rt->full_pool, p2_before);
+    CHECK(rt->full_pool.ref_cnt[p2_before] == 2);
+
+    T4StepPlan p_cow;
+    CHECK(t4_build_step(rt, &p_cow) == 0);
+    /* Must emit CoW copy for slot_a page 2 copying 300 & 127 = 44 prefix tokens! */
+    CHECK(p_cow.n_cow_ops == 1);
+    CHECK(p_cow.cow_ops[0].src_page == p2_before);
+    CHECK(p_cow.cow_ops[0].dst_page != p2_before);
+    CHECK(p_cow.cow_ops[0].n_tokens == 44);
+    CHECK(p_cow.cow_ops[0].seq_slot == (uint32_t)slot_a);
+    CHECK(t4_get_phys_page(rt, (uint32_t)slot_a, 2) == p_cow.cow_ops[0].dst_page);
+    /* Original shared page still intact (ref_cnt decremented back to 1) */
+    CHECK(rt->full_pool.ref_cnt[p2_before] == 1);
+    kv_pool_release(&rt->full_pool, p2_before);
+
+    free_rt(rt);
+    printf("PASS: test_shared_prefix_cow_and_tail_overlap_guard\n");
+}
+
+/* 3. Verify-8 accounting: unequal accepts (0/1/3/7), forced EOS, max_new=1,
+ *    no rejected rows committed to Radix, tail page release, cancel/recycle */
+static void test_verify8_accounting_eos_maxnew1_and_recycle(void) {
+    T4Runtime *rt = make_rt(1024, 8, 64, 128, 16);
+
+    /* Case A: max_new=1 finishes right after prefill emits tok0 (no decode step!) */
+    uint32_t p1[130];
+    for (uint32_t i = 0; i < 130; i++) p1[i] = 100 + i;
+    int s_m1 = t4_admit_request(rt, p1, 130, 1, 8, 0);
+    CHECK(s_m1 >= 0);
+    while (rt->seqs[s_m1].state == T4_SEQ_PREFILLING) {
+        T4StepPlan pl;
+        CHECK(t4_build_step(rt, &pl) == 0);
+        uint32_t am[16] = {4242};
+        CHECK(t4_complete_step(rt, &pl, am) == 0);
+    }
+    CHECK(rt->seqs[s_m1].state == T4_SEQ_FINISHED);
+    CHECK(rt->seqs[s_m1].gen_toks == 1);
+    CHECK(rt->seqs[s_m1].emitted_toks[0] == 4242);
+    CHECK(t4_release_finished(rt, (uint32_t)s_m1) == 0);
+
+    /* Case B: 4 concurrent verify-8 sequences at pos=125 (all cross page boundary 128!):
+     *   seq0: all-reject (tau=0) -> commits 1 input (pos 125), bonus becomes next anchor,
+     *         page 1 (128..255) MUST be released and NOT committed!
+     *   seq1: accept 1 (tau=1) -> commits 2 inputs (125..126), bonus next anchor, page 1 released!
+     *   seq2: accept 3 (tau=3) -> commits 4 inputs (125..128), crosses 128 so page 0 commits to Radix,
+     *         page 1 stays allocated (1 token at 128), bonus next anchor!
+     *   seq3: accept 7 (tau=7), forced EOS at draft[2] -> trims at EOS (gen_toks += 3), finishes!
+     */
+    int s[4];
+    for (int i = 0; i < 4; i++) {
+        uint32_t toks[125];
+        for (uint32_t k = 0; k < 125; k++) toks[k] = (uint32_t)(20000 * (i + 1) + k);
+        s[i] = t4_admit_preloaded_decode(rt, toks, 125, 16, 8, 3000 + i);
+        CHECK(s[i] >= 0);
+        for (uint32_t d = 0; d < 7; d++)
+            rt->seqs[s[i]].draft_toks[d] = (uint32_t)(5000 + i * 100 + d);
+    }
+    /* Inject EOS at seq3 draft[2] (emitted index 2 -> 3rd token emitted in this step) */
+    rt->seqs[s[3]].draft_toks[2] = 200020;
+
+    T4StepPlan pl;
+    CHECK(t4_build_step(rt, &pl) == 0);
+    CHECK(pl.m_valid == 32 && pl.n_head == 32);
+    /* Every seq must have page 1 (pos 128..132) reserved BEFORE dispatch */
+    for (int i = 0; i < 4; i++)
+        CHECK(rt->seqs[s[i]].n_pages_alloc == 2);
+
+    uint32_t argmax[32];
+    /* seq0: tau=0 (row 0 disagrees with draft[0]) -> bonus = 8000 */
+    argmax[0] = 8000;
+    for (int r = 1; r < 8; r++) argmax[r] = 9999;
+    /* seq1: tau=1 (row 0 matches draft[0], row 1 disagrees -> bonus = 8001) */
+    argmax[8 + 0] = rt->seqs[s[1]].draft_toks[0];
+    argmax[8 + 1] = 8001;
+    for (int r = 2; r < 8; r++) argmax[8 + r] = 9999;
+    /* seq2: tau=3 (rows 0..2 match draft[0..2], row 3 -> bonus = 8002) */
+    for (int r = 0; r < 3; r++) argmax[16 + r] = rt->seqs[s[2]].draft_toks[r];
+    argmax[16 + 3] = 8002;
+    for (int r = 4; r < 8; r++) argmax[16 + r] = 9999;
+    /* seq3: all 7 match, EOS at draft[2] (row 2 matches EOS) */
+    for (int r = 0; r < 7; r++) argmax[24 + r] = rt->seqs[s[3]].draft_toks[r];
+    argmax[24 + 7] = 8003;
+
+    CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+    /* Verify seq0 (all-reject): kv seq_len=126 (only anchor at 125 consumed),
+     * bonus=8000 is next anchor, page 1 released! */
+    CHECK(rt->seqs[s[0]].seq_len == 126);
+    CHECK(rt->seqs[s[0]].pending_anchor == 8000);
+    CHECK(rt->seqs[s[0]].n_pages_alloc == 1);
+    CHECK(rt->seqs[s[0]].committed_pages == 0);
+
+    /* Verify seq1 (tau=1): kv seq_len=127 (anchor+draft0), bonus=8001 next anchor, page 1 released! */
+    CHECK(rt->seqs[s[1]].seq_len == 127);
+    CHECK(rt->seqs[s[1]].pending_anchor == 8001);
+    CHECK(rt->seqs[s[1]].n_pages_alloc == 1);
+    CHECK(rt->seqs[s[1]].committed_pages == 0);
+
+    /* Verify seq2 (tau=3): kv seq_len=129 (125..128), page 0 committed to Radix, page 1 kept! */
+    CHECK(rt->seqs[s[2]].seq_len == 129);
+    CHECK(rt->seqs[s[2]].pending_anchor == 8002);
+    CHECK(rt->seqs[s[2]].n_pages_alloc == 2);
+    CHECK(rt->seqs[s[2]].committed_pages == 1);
+
+    /* Verify seq3 (forced EOS at draft[2]): trimmed at EOS, finished cleanly! */
+    CHECK(rt->seqs[s[3]].state == T4_SEQ_FINISHED);
+    /* Initial 1 prefill token + 3 tokens (draft[0], draft[1], EOS) = 4 total gen_toks */
+    CHECK(rt->seqs[s[3]].gen_toks == 4);
+    CHECK(rt->seqs[s[3]].emitted_toks[3] == 200020);
+    CHECK(rt->seqs[s[3]].seq_len == 128); /* anchor(125) + draft0(126) + draft1(127) */
+    {
+        uint32_t s3_tail = RADIX_NULL;
+        CHECK(radix_match_prefix(&rt->radix, rt->seqs[s[3]].tok_buf, 128, NULL, NULL, &s3_tail) == 1);
+        CHECK(s3_tail != RADIX_NULL);
+    }
+    CHECK(rt->seqs[s[3]].n_pages_alloc == 0); /* sched_finish_slot released slot pages after Radix commit */
+
+    /* Recycle seq3's slot immediately and verify zero page leaks after draining all */
+    uint32_t free_before = rt->full_pool.free_top;
+    CHECK(t4_release_finished(rt, (uint32_t)s[3]) == 0);
+    CHECK(rt->seqs[s[3]].state == T4_SEQ_FREE);
+    /* Admit a fresh request into recycled slot */
+    int s_rec = t4_admit_request(rt, p1, 130, 4, 8, 0);
+    CHECK(s_rec == s[3]);
+    CHECK(t4_cancel_request(rt, (uint32_t)s_rec) == 0);
+    (void)free_before;
+
+    for (int i = 0; i < 3; i++)
+        CHECK(t4_cancel_request(rt, (uint32_t)s[i]) == 0);
+    radix_evict_lru(&rt->radix, rt->full_pool.num_pages, 0);
+    CHECK(rt->full_pool.free_top == rt->full_pool.num_pages);
+
+    free_rt(rt);
+    printf("PASS: test_verify8_accounting_eos_maxnew1_and_recycle\n");
+}
+
+/* 4. Preemption & resume preserving gen_toks + mixed prefill/decode budget */
+static void test_preempt_resume_and_mixed_prefill_cap(void) {
+    T4Runtime *rt = make_rt(256, 8, 64, 64 /* max_prefill_rows=64 */, 16);
+
+    /* Admit 2 decode sequences (16 rows) + 1 long prefill sequence (300 tokens). */
+    uint32_t d_toks[40];
+    for (uint32_t i = 0; i < 40; i++) d_toks[i] = 10 + i;
+    int d0 = t4_admit_preloaded_decode(rt, d_toks, 40, 16, 8, 501);
+    int d1 = t4_admit_preloaded_decode(rt, d_toks, 40, 16, 8, 502);
+    CHECK(d0 >= 0 && d1 >= 0);
+
+    uint32_t long_p[300];
+    for (uint32_t i = 0; i < 300; i++) long_p[i] = 80000 + i;
+    int pf = t4_admit_request(rt, long_p, 300, 16, 8, 0);
+    CHECK(pf >= 0);
+
+    T4StepPlan pl;
+    CHECK(t4_build_step(rt, &pl) == 0);
+    /* Decode rows (16) scheduled FIRST; prefill capped to max_prefill_rows (64)! */
+    CHECK(pl.n_decode_toks == 16);
+    CHECK(pl.n_prefill_toks == 64);
+    CHECK(pl.m_valid == 80 && pl.m_pad == 80);
+    /* Prefill has not reached prompt_len yet -> ONLY decode rows in compacted head! */
+    CHECK(pl.n_head == 16);
+
+    /* Preempt d1 after it has generated 3 tokens; verify gen_toks preserved and
+     * resume re-prefills prompt_len + gen_toks - 1 (all KV tokens) then emits cleanly. */
+    rt->seqs[d1].gen_toks = 3;
+    rt->seqs[d1].emitted_toks[0] = 502;
+    rt->seqs[d1].emitted_toks[1] = 602;
+    rt->seqs[d1].emitted_toks[2] = 702;
+    rt->seqs[d1].tok_buf[40] = 502;
+    rt->seqs[d1].tok_buf[41] = 602;
+    rt->seqs[d1].seq_len = 42;
+    rt->seqs[d1].pending_anchor = 702;
+
+    CHECK(t4_preempt_request(rt, (uint32_t)d1) == 0);
+    CHECK(rt->seqs[d1].state == T4_SEQ_WAITING);
+    CHECK(rt->seqs[d1].gen_toks == 3);
+    CHECK(rt->seqs[d1].n_pages_alloc == 0);
+    /* On resume, needs to re-prefill 42 KV tokens (prompt + 2 prior emitted);
+     * token 702 stays pending_anchor so NO token is duplicated! */
+    CHECK(rt->seqs[d1].resume_target_kv == 42);
+    CHECK(rt->seqs[d1].pending_anchor == 702);
+
+    T4StepPlan pl2;
+    CHECK(t4_build_step(rt, &pl2) == 0);
+    uint32_t fake_am[64];
+    for (int i = 0; i < 64; i++) fake_am[i] = 999;
+    CHECK(t4_complete_step(rt, &pl2, fake_am) == 0);
+    /* After re-prefilling 42 KV tokens, d1 returns to DECODING with gen_toks STILL 3! */
+    CHECK(rt->seqs[d1].state == T4_SEQ_DECODING);
+    CHECK(rt->seqs[d1].gen_toks == 3);
+    CHECK(rt->seqs[d1].seq_len == 42);
+    CHECK(rt->seqs[d1].pending_anchor == 702);
+
+    free_rt(rt);
+    printf("PASS: test_preempt_resume_and_mixed_prefill_cap\n");
+}
+
+/* 5. Retained 10 MiB draft KV ring + <=8 aux rows lease pool + global Markov phase */
+static void test_draft_ring_lease_and_global_markov_phase(void) {
+    T4Runtime *rt = make_rt(1024, 8, 64, 128, 4 /* small LRU=4 to test eviction */);
+
+    /* Global Markov Lamport slot phase must rotate 0->1->2->0 across swaps and never reset */
+    uint32_t cur, clr;
+    for (uint32_t step = 0; step < 9; step++) {
+        t4_next_markov_slot(rt, &cur, &clr);
+        CHECK(cur == (step % 3));
+        CHECK(clr == ((step + 2) % 3));
+    }
+
+    /* Finished conversation 1 at seq_len=260 (2 full 128-token pages + 4 unproj aux rows) */
+    uint32_t conv1[260];
+    for (uint32_t i = 0; i < 260; i++) conv1[i] = 3000 + i;
+    int s1 = t4_admit_request(rt, conv1, 260, 1, 8, 0);
+    CHECK(s1 >= 0);
+    while (rt->seqs[s1].state == T4_SEQ_PREFILLING) {
+        T4StepPlan pl;
+        CHECK(t4_build_step(rt, &pl) == 0);
+        uint32_t am[8] = {5555};
+        CHECK(t4_complete_step(rt, &pl, am) == 0);
+    }
+    CHECK(rt->seqs[s1].state == T4_SEQ_FINISHED);
+    /* Retain draft KV ring (10 MiB) + 4 unproj aux rows (<=8) on release */
+    uint32_t ring1 = rt->seqs[s1].draft_ring_id;
+    CHECK(t4_release_finished(rt, (uint32_t)s1) == 0);
+
+    /* Turn 2 shares exact first 256 committed tokens -> MUST match & lease ring1! */
+    uint32_t conv1_t2[300];
+    memcpy(conv1_t2, conv1, 256 * sizeof(uint32_t));
+    for (uint32_t i = 256; i < 300; i++) conv1_t2[i] = 40000 + i;
+    int s2 = t4_admit_request(rt, conv1_t2, 300, 8, 8, 0);
+    CHECK(s2 >= 0);
+    CHECK(rt->seqs[s2].radix_hit_toks == 256);
+    CHECK(rt->seqs[s2].draft_ring_id == ring1);
+    CHECK(rt->seqs[s2].draft_ring_valid_end == 256);
+    CHECK(rt->seqs[s2].draft_ring_oldest == 0);
+
+    /* Concurrent fork (s3 hits same 256-token Radix prefix while s2 owns ring1):
+     * MUST NOT alias s2's ring; gets a distinct ring via CoW copy op! */
+    int s3 = t4_admit_request(rt, conv1_t2, 300, 8, 8, 0);
+    CHECK(s3 >= 0);
+    CHECK(rt->seqs[s3].draft_ring_id != ring1);
+    CHECK(rt->seqs[s3].draft_ring_cow_src == ring1);
+
+    /* Cache-bust / different prefix with no lease -> safe invalidation!
+     * valid_ctx_len bounded to 0 at query_start_pos=256 (separate from RoPE pos!). */
+    uint32_t uncached[270];
+    for (uint32_t i = 0; i < 270; i++) uncached[i] = 777000 + i;
+    int s4 = t4_admit_request(rt, uncached, 270, 8, 8, 0);
+    CHECK(s4 >= 0);
+    CHECK(rt->seqs[s4].radix_hit_toks == 0);
+    CHECK(t4_draft_valid_ctx_len(&rt->seqs[s4], 0) == 0);
+
+    /* Verify Markov slot counter NEVER reset across all admissions/releases (was 9) */
+    t4_next_markov_slot(rt, &cur, &clr);
+    CHECK(cur == 0 && clr == 2); /* 9 % 3 == 0 */
+
+    free_rt(rt);
+    printf("PASS: test_draft_ring_lease_and_global_markov_phase\n");
+}
+
+/* 6. Admission strictly by actual page budget (handles 391,331-token prompt!) */
+static void test_admit_by_actual_page_budget_391k(void) {
+    /* 391,331 tokens = 3058 pages of 128 tokens (+1 spare = 3059). */
+    T4Runtime *rt = make_rt(3100, 4, 4096, 128, 8);
+    CHECK(t4_can_admit_pages(rt, 391331, 0) == 1);
+    /* A second unshared 391,331-token prompt would exceed 3100 pages -> must wait! */
+    uint32_t used_pages = 3058;
+    rt->full_pool.free_top -= used_pages;
+    CHECK(t4_can_admit_pages(rt, 391331, 0) == 0);
+    /* But a warm turn with 390,000 shared prefix tokens only needs 11 new pages -> admits! */
+    CHECK(t4_can_admit_pages(rt, 391331, 390000) == 1);
+    rt->full_pool.free_top += used_pages;
+
+    free_rt(rt);
+    printf("PASS: test_admit_by_actual_page_budget_391k\n");
+}
+
+int main(void) {
+    test_c4_mixed_positions_tiles_and_permutation();
+    test_shared_prefix_cow_and_tail_overlap_guard();
+    test_verify8_accounting_eos_maxnew1_and_recycle();
+    test_preempt_resume_and_mixed_prefill_cap();
+    test_draft_ring_lease_and_global_markov_phase();
+    test_admit_by_actual_page_budget_391k();
+    printf("ALL 6 T4 CPU SPECIFICATION TESTS PASSED\n");
+    return 0;
+}

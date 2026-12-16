@@ -382,3 +382,21 @@ dspark-kernels: $(DSPARK_WIP_BINS)
 $(DSPARK_WIP_BINS): $(BUILD)/dspark_wip/%.bin: kernels/%.asm kernels/b17_common.inc kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(BUILD)/.strict_isa
 	mkdir -p $(@D)
 	nasm $(NASM_INC) -Ikernels/ $(STRICT_NASM_FLAGS) -Wall -Werror -f bin $< -o $@
+
+# T4 multi-sequence serving CPU tests (shared serving/ scheduler with KV_PAGE_SIZE=128)
+T4_SERV_NASM := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/ -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DKV_PAGE_SIZE=128 -DKV_PAGE_SHIFT=7
+$(BUILD)/t4_paged_kv.o: $(ROOT)/serving/paged_kv.asm $(ROOT)/serving/serving_consts.inc | $(BUILD)
+	nasm $(T4_SERV_NASM) $< -o $@
+$(BUILD)/t4_radix_tree.o: $(ROOT)/serving/radix_tree.asm $(ROOT)/serving/serving_consts.inc | $(BUILD)
+	nasm $(T4_SERV_NASM) $< -o $@
+$(BUILD)/t4_scheduler.o: $(ROOT)/serving/scheduler.asm $(ROOT)/serving/scheduler_consts.inc $(ROOT)/serving/serving_consts.inc | $(BUILD)
+	nasm $(T4_SERV_NASM) $< -o $@
+$(BUILD)/t4_batch.o: t4_batch.c t4_batch.h | $(BUILD)
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+$(BUILD)/test_t4_serving_cpu: test_t4_serving_cpu.c $(BUILD)/t4_batch.o $(BUILD)/t4_paged_kv.o $(BUILD)/t4_radix_tree.o $(BUILD)/t4_scheduler.o
+	$(CC) -std=c11 -O2 -Wall -Wextra -Werror -no-pie $^ -o $@
+.PHONY: check-t4
+check-t4: $(BUILD)/test_t4_serving_cpu
+	@ext=$$(nm -u $(BUILD)/t4_batch.o | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_)' || true); \
+	if [ -n "$$ext" ]; then echo "ERROR: t4_batch.o has libc symbols: $$ext"; exit 1; fi
+	$<
