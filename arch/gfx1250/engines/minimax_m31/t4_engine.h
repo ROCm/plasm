@@ -34,7 +34,7 @@ enum {
     T4_SCORE_STRIDE_ELEMS = 8192,
     T4_SCORE_STRIDE_BYTES = T4_SCORE_STRIDE_ELEMS * 4,
     T4_KSLOT_BYTES = MM_KSLOT_BYTES,
-    T4_AR_MAX_SHAPES = T4_TOKEN_BUDGET / 16u,          /* M_pad = 16, 32, ..., 256 */
+    T4_AR_MAX_SHAPES = 1u + (T4_TOKEN_BUDGET / 16u),    /* M_pad = 8, 16, 32, ..., 256 (17 shapes) */
     T4_DS_AR_MAX_SHAPES = T4_TOKEN_BUDGET / T4_DRAFT_K, /* M_draft = 7, 14, ..., 252 */
 };
 
@@ -72,7 +72,9 @@ enum T4KernelSlot {
     T4K_MOE_W4A16_GU8 = 29,
     T4K_MOE_W4A16_DN8 = 30,
     T4K_MOE_FOLD8 = 31,
-    T4K_COUNT = 32,
+    T4K_GEMM_LIN8 = 32,
+    T4K_GEMM_GATE8 = 33,
+    T4K_COUNT = 34,
 };
 
 /* Matches MiniMaxLayer in minimax_consts.inc for SPX TP4 */
@@ -275,6 +277,9 @@ typedef struct {
     void *ib_cache;                          /* optional fixed-M_pad AQL command replay cache */
     uint64_t stat_ib_hits;                   /* total forward steps replayed from cached IB */
     uint64_t stat_ib_misses;                 /* total forward steps recorded into cached IB */
+    void *ds_ib_cache;                       /* optional per-n_seqs draft Phase 1+2 IB replay cache */
+    uint64_t stat_ds_ib_hits;                /* total draft rounds replayed from cached IB */
+    uint64_t stat_ds_ib_misses;              /* total draft rounds recorded into cached IB */
 
     /* Host-visible coherent GPU-write-only status & reduction buffers */
     uint64_t sh_err_flags;    /* u32[T4_MAX_GPUS * 4] */

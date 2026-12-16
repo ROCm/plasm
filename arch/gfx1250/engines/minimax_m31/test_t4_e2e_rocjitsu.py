@@ -106,7 +106,7 @@ class T4EngineConfig(ctypes.Structure):
         ("draft_ring_slots", ctypes.c_uint32),
         ("draft_cos_max_pos", ctypes.c_uint32),
         ("tap_layers", ctypes.c_uint32 * 5),
-        ("kcode_va", (ctypes.c_uint64 * 32) * 4),
+        ("kcode_va", (ctypes.c_uint64 * 34) * 4),
         ("embed_vram", ctypes.c_uint64 * 4),
         ("final_norm_vram", ctypes.c_uint64 * 4),
         ("lm_head_vram", ctypes.c_uint64 * 4),
@@ -325,6 +325,8 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
             20: kfd.load_kernel(t4_dir / "k_kv_cow_copy.bin"),
             26: kfd.load_kernel(lg_dir / "k_moe_fold.bin"),
             27: kfd.load_kernel(t4_dir / "k_lamport_ar_8gpu_res_unfused_t4.bin"),
+            32: kfd.load_kernel(t4_dir / "k_gemm_mxfp8_linear8_t4.bin"),
+            33: kfd.load_kernel(t4_dir / "k_gemm_mxfp8_gate8_t4.bin"),
         }
 
         def _up(arr: np.ndarray):
@@ -376,6 +378,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         shared_ranges = []
         step_disp_count = [0]
         first_disp_was_sys = []
+        dispatched_descs = []
         ib_bufs = []
         ib_state = {"rec": False, "va": 0, "dw": 0, "max_dw": 0, "replays": 0}
 
@@ -416,6 +419,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
             if step_disp_count[0] == 0:
                 first_disp_was_sys.append(is_sys)
             step_disp_count[0] += 1
+            dispatched_descs.append(int(desc_va))
             ka_bytes = ctypes.string_at(int(ka_va), 320)
             kfd.dispatch(int(desc_va), ka_bytes, grid_x=int(gx), block_x=int(bx), lds_bytes=int(lds))
 
@@ -496,7 +500,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
         ecfg.kv_pool_pages = pool_pages
         ecfg.aux_ring_slots = 64
         ecfg.enable_dspark = 0
-        ecfg.fused_ar_min_rows = 32  # M_pad=16 (C=1) uses unfused 24-WG/row AR; M_pad=32 (C=4) uses fused AR!
+        ecfg.fused_ar_min_rows = 32  # M_pad=8 (C=1) uses unfused 24-WG/row AR + GEMM8; M_pad=32 (C=4) uses fused AR!
         ecfg.tap_layers[0] = 1
         ecfg.embed_vram[0] = b_embed.va
         ecfg.final_norm_vram[0] = b_fnw.va
@@ -566,6 +570,10 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
             ).from_buffer_copy(bytes(plan_mem[:36]))
             if force_cow_seq0:
                 assert n_cow == 1, f"Expected 1 CoW op for seq 0 partial page, got {n_cow}"
+            if len(seq_order) == 1:
+                assert m_pad == 8, f"Expected exact M_pad=8 for single-sequence verify, got {m_pad}"
+            else:
+                assert m_pad == 32, f"Expected M_pad=32 for C=4 verify, got {m_pad}"
             assert n_head == sum(seq_b[s] for s in seq_order)
 
             out_toks = (ctypes.c_uint32 * n_head)()
@@ -619,6 +627,8 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
                 f"Permuted C=4 vs C=1 FP32 logits mismatch on seq {s}!"
             )
             assert np.array_equal(perm_toks[s], s1_toks[s]), f"Permuted C=4 vs C=1 tokens mismatch on seq {s}!"
+        assert k_slots[32].va in dispatched_descs, "Expected M_pad=8 linear8 (PIPE_QKV) kernel to be dispatched!"
+        assert k_slots[33].va in dispatched_descs, "Expected M_pad=8 gate8 (UNROLL=2) kernel to be dispatched!"
 
         # 4. Explicit no-stale-read check on the reused public-VRAM metadata slab:
         #    overwrite the same engine VRAM tables with a distinct anchor token,

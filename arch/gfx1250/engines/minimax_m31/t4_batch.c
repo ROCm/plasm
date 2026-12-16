@@ -694,7 +694,9 @@ int t4_build_step(T4Runtime *rt, T4StepPlan *plan) {
     if (m_valid == 0)
         return 0;
 
-    uint32_t m_pad = (m_valid + 15u) & ~15u;
+    /* Use exact 8-row shape for small steps (m_valid <= 8, e.g. C=1 verify-8 or decode-1)
+     * so norm, QK-RoPE, GQA, router, dense GEMM, MoE, and AllReduce never waste a second 8-row tile. */
+    uint32_t m_pad = (m_valid <= 8u) ? 8u : ((m_valid + 15u) & ~15u);
     plan->m_valid = m_valid;
     plan->m_pad = m_pad;
     plan->n_decode_reqs = rt->sbatch.n_decode_reqs;

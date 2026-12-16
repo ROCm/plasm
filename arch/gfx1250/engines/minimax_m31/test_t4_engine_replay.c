@@ -49,6 +49,8 @@ typedef struct {
     uint32_t moe_dn8_seen[4];
     uint32_t moe_fold8_seen[4];
     uint32_t moe_group16_seen[4];
+    uint32_t gemm_lin8_seen[4];
+    uint32_t gemm_gate8_seen[4];
     uint32_t ar_cur_slots[4][4096];
     uint32_t ar_clr_slots[4][4096];
     uint32_t ar_m_pad[4][4096];
@@ -59,12 +61,14 @@ typedef struct {
     uint32_t ar_all_clr_sb[4][4096];
     uint32_t ar_all_m_rows[4][4096];
     uint32_t mk_seen[4];
-    uint32_t mk_cur_slots[4][32];
-    uint32_t mk_clr_slots[4][32];
-    uint32_t mk_n_seqs[4][32];
-    uint64_t mk_tok_ptrs[4][32];
-    uint64_t mk_conf_ptrs[4][32];
-    uint64_t mk_conf_b_ptrs[4][32];
+    uint32_t mk_cur_slots[4][64];
+    uint32_t mk_clr_slots[4][64];
+    uint32_t mk_n_seqs[4][64];
+    uint32_t mk_base_last_tok[4][64];
+    uint32_t mk_last_tokens[4][64][4];
+    uint64_t mk_tok_ptrs[4][64];
+    uint64_t mk_conf_ptrs[4][64];
+    uint64_t mk_conf_b_ptrs[4][64];
     uint32_t ds_fc_ind_seen[4];
     uint32_t sync_calls;
     uint32_t ds_agent_seen[4];
@@ -167,6 +171,10 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
     } else if (kid == T4K_EMBED) {
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[2]); /* tok_ids_ptr */
         m->vram_meta_checks[g]++;
+    } else if (kid == T4K_GEMM_LIN8) {
+        m->gemm_lin8_seen[g]++;
+    } else if (kid == T4K_GEMM_GATE8) {
+        m->gemm_gate8_seen[g]++;
     } else if (kid == T4K_QK_ROPE_KV) {
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[248 / 8]); /* row_meta */
         check_in_gpu_vram_meta(m->eng_ptr, g, u64[256 / 8]); /* block_table */
@@ -296,8 +304,9 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         if (is_sys == 2)
             m->ds_agent_seen[g]++;
     } else if (kid == T4K_DS_MARKOV) {
+        const T4DsparkMarkovKernarg *km = (const T4DsparkMarkovKernarg *)(uintptr_t)ka_va;
         uint32_t idx = m->mk_seen[g]++;
-        CHECK(idx < 32u);
+        CHECK(idx < 64u);
         CHECK(is_sys == 1);
         m->mk_tok_ptrs[g][idx] = u64[0];
         m->mk_conf_ptrs[g][idx] = u64[1];
@@ -305,6 +314,9 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->mk_cur_slots[g][idx] = u[0x90 / 4];
         m->mk_clr_slots[g][idx] = u[0x94 / 4];
         m->mk_n_seqs[g][idx] = u[0x9C / 4];
+        m->mk_base_last_tok[g][idx] = km->base.last_token;
+        for (uint32_t b = 0u; b < 4u; b++)
+            m->mk_last_tokens[g][idx][b] = km->last_tokens[b];
     }
 }
 
@@ -739,9 +751,9 @@ int main(void) {
         }
     }
 
-    /* Verify small-M (M_pad=16 < 32) target path exercises unfused 24-WG/row AR + k_moe_fold + RMSNorm,
-     * fixed-M_pad IB record + in-place patch + replay, and passes every replayed packet against its
-     * real compiled 64-byte HSA descriptor.
+    /* Verify exact small-M (M_pad=8 < 32) target path exercises T4K_GEMM_LIN8/GATE8 (PIPE_QKV/UNROLL=2),
+     * unfused 24-WG/row AR + k_moe_fold + RMSNorm, fixed-M_pad IB record + in-place patch + replay,
+     * and passes every replayed packet against its real compiled 64-byte HSA descriptor.
      * Also verify incremental block-table delta writes: s0's pages are unchanged -> 0 new writes,
      * then mutating one page writes exactly 1 entry across all 4 GPUs! */
     CHECK(eng.stat_ib_misses == 0u && eng.stat_ib_hits == 0u); /* CoW step bypassed IB cache */
@@ -751,15 +763,17 @@ int main(void) {
     t4_cancel_request(&rt, (uint32_t)s2);
     t4_cancel_request(&rt, (uint32_t)s3);
     CHECK(t4_build_step(&rt, &plan) == 0);
-    CHECK(plan.m_pad == 16u);
+    CHECK(plan.m_valid == 8u && plan.m_pad == 8u);
     CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
     CHECK(eng.stat_ib_misses == 1u && eng.stat_ib_hits == 0u);
     CHECK(eng.stat_bt_writes == bt_w_after_step1); /* unchanged pages: 0 VRAM writes! */
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.ib_replay_calls[g] == 1u);
+        CHECK(mock.gemm_lin8_seen[g] == 180u);  /* QKV + O + Down across 60 layers */
+        CHECK(mock.gemm_gate8_seen[g] == 60u);  /* Dense/Shared Gate+Up across 60 layers */
         CHECK(mock.ar_unfused_seen[g] == 120u); /* 2 ARs x 60 layers */
 #ifdef MM_TP_EXPERTS
-        CHECK(mock.moe_group8_seen[g] == 57u);  /* m_valid=8, M_pad=16 -> 8-row TP4 fast path! */
+        CHECK(mock.moe_group8_seen[g] == 57u);  /* m_valid=8, M_pad=8 -> 8-row TP4 fast path! */
         CHECK(mock.moe_gu8_seen[g] == 57u);
         CHECK(mock.moe_dn8_seen[g] == 57u);
         CHECK(mock.moe_fold8_seen[g] == 57u);
@@ -794,7 +808,7 @@ int main(void) {
     for (uint32_t g = 0; g < 4u; g++) {
         CHECK(mock.ib_replay_calls[g] == 3u);
         CHECK(mock.last_gqa_splits[g] == 4u);
-        CHECK(mock.last_gqa_gx[g] == 16u * 4u * 32u);
+        CHECK(mock.last_gqa_gx[g] == 8u * 4u * 32u);
         CHECK(mock.lm_head_n_head[g] == 3u);
         CHECK(mock.last_am_gx[g] == 3u * 512u);
     }
@@ -844,13 +858,23 @@ int main(void) {
             CHECK(mock.ib_replay_calls[g] == 9u);
     }
 #ifdef MM_TP_EXPERTS
-    /* Verify IB cache separates (M_pad=16, m_valid=8 -> moe_mode=1) from (M_pad=16, m_valid=16 -> moe_mode=0)
-     * so an 8-row IB can never underdispatch a 16-row step! */
+    /* Verify IB cache separates (M_pad=8, m_valid=8 -> moe_mode=1) from (M_pad=8, m_valid=4 -> moe_mode=0)
+     * and (M_pad=16, m_valid=16 -> moe_mode=0) so k_moe_group8 never sees padded seq_slot=-1 rows! */
     {
         uint32_t g16_before = mock.moe_group16_seen[0];
         uint32_t g8_before = mock.moe_group8_seen[0];
         uint64_t misses_before = eng.stat_ib_misses;
         uint64_t hits_before = eng.stat_ib_hits;
+        T4StepPlan partial8 = plan;
+        partial8.m_valid = 4u;
+        partial8.m_pad = 8u;
+        for (uint32_t r = 4u; r < 8u; r++)
+            partial8.row_meta[r].seq_slot = T4_INVALID_SLOT;
+        CHECK(t4_engine_exec_step(&eng, &rt, &partial8, head_toks, NULL) == 0);
+        CHECK(eng.stat_ib_misses == misses_before + 1u); /* distinct moe_mode=0 IB slot! */
+        CHECK(mock.moe_group16_seen[0] == g16_before + 57u);
+        CHECK(mock.moe_group8_seen[0] == g8_before);
+
         T4StepPlan full16 = plan;
         full16.m_valid = 16u;
         full16.m_pad = 16u;
@@ -859,10 +883,10 @@ int main(void) {
             full16.row_meta[r] = plan.row_meta[0];
         }
         CHECK(t4_engine_exec_step(&eng, &rt, &full16, head_toks, NULL) == 0);
-        CHECK(eng.stat_ib_misses == misses_before + 1u); /* distinct moe_mode=0 IB slot! */
-        CHECK(mock.moe_group16_seen[0] == g16_before + 57u);
+        CHECK(eng.stat_ib_misses == misses_before + 2u); /* distinct M_pad=16 IB slot! */
+        CHECK(mock.moe_group16_seen[0] == g16_before + 114u);
         CHECK(mock.moe_group8_seen[0] == g8_before);
-        /* Re-running m_valid=8, M_pad=16 MUST hit the cached moe_mode=1 IB slot! */
+        /* Re-running m_valid=8, M_pad=8 MUST hit the cached moe_mode=1 IB slot! */
         CHECK(t4_engine_exec_step(&eng, &rt, &plan, head_toks, NULL) == 0);
         CHECK(eng.stat_ib_hits == hits_before + 1u);
         CHECK(mock.moe_group8_seen[0] == g8_before + 57u);
@@ -897,18 +921,28 @@ int main(void) {
         CHECK(mock.mk_n_seqs[0][mk_before] == nc);
     }
 
-    /* Run 2 more rounds at C=3 (M_draft=21 < 32 uses unfused 24-WG/row AR) to verify monotonic slots */
+    /* Run 2 more rounds at C=3 (M_draft=21 < 32 uses unfused 24-WG/row AR) to verify
+     * monotonic slots, draft IB cache hit, and in-place Markov anchor patching on hit! */
+    CHECK(eng.stat_ds_ib_misses == 3u && eng.stat_ds_ib_hits == 0u);
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
+    CHECK(eng.stat_ds_ib_misses == 4u && eng.stat_ds_ib_hits == 0u);
+    uint32_t orig_s0_anchor = rt.seqs[s0].pending_anchor;
+    rt.seqs[s0].pending_anchor = 7777u;
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
+    CHECK(eng.stat_ds_ib_misses == 4u && eng.stat_ds_ib_hits == 1u);
+    rt.seqs[s0].pending_anchor = orig_s0_anchor;
     for (uint32_t g = 0; g < 4u; g++) {
 #ifdef MM_TP_EXPERTS
-        CHECK(mock.ar_unfused_seen[g] == 840u + 50u); /* 7 small-M target steps x 120 + 5 draft rounds x 10 */
+        CHECK(mock.ar_unfused_seen[g] == 960u + 50u); /* 8 small-M target steps x 120 + 5 draft rounds x 10 */
 #else
         CHECK(mock.ar_unfused_seen[g] == 600u + 50u); /* 5 small-M target steps x 120 + 5 draft rounds x 10 */
 #endif
         CHECK(mock.ds_agent_seen[g] > 0u);            /* draft RoPE/Attn use AGENT fence */
         CHECK(mock.ds_fc_ind_seen[g] == 3u);          /* 3 rounds had unprojected ctx rows */
         CHECK(mock.mk_seen[g] == 5u);
+        CHECK(mock.mk_base_last_tok[g][3] == orig_s0_anchor);
+        CHECK(mock.mk_base_last_tok[g][4] == 7777u);  /* patched in-place on draft IB hit! */
+        CHECK(mock.mk_last_tokens[g][4][0] == 7777u);
         for (uint32_t i = 0; i < 5u; i++) {
             CHECK(mock.mk_cur_slots[g][i] == (i % 3u));
             CHECK(mock.mk_clr_slots[g][i] == ((i + 2u) % 3u));
@@ -1039,12 +1073,12 @@ int main(void) {
     }
 
     /* Explicit shape-transition stale-data check across 8 -> 1 -> 8 -> 4 (and back):
-     *   - Verify (M_pad = 64 -> 16 -> 64 -> 32 -> 64 -> 16 -> 32) on 60-layer engine
+     *   - Verify (M_pad = 64 -> 8 -> 64 -> 32 -> 64 -> 8 -> 32) on 60-layer engine
      *   - Draft (n_seqs = 8 -> 1 -> 8 -> 4 -> 8 -> 1 -> 4, 10 calls/step where 10 % 3 == 1!)
      *   - Non-multiple-of-3 verify engine (n_layers = 1, 2 calls/step) with IB cache on 8 -> 1 -> 8 -> 4
      * All run while ar_inbox/ds_ar_inbox remain mprotect(PROT_READ) (zero hot-path CPU fills!). */
     {
-        uint32_t seq_m[7] = {64u, 16u, 64u, 32u, 64u, 16u, 32u};
+        uint32_t seq_m[7] = {64u, 8u, 64u, 32u, 64u, 8u, 32u};
         uint32_t ar_start = mock.ar_all_seen[0];
         for (uint32_t si = 0u; si < 7u; si++) {
             T4StepPlan sp = plan;
@@ -1059,19 +1093,20 @@ int main(void) {
         uint32_t ar_end = mock.ar_all_seen[0];
         CHECK(ar_end - ar_start == 7u * 120u);
         verify_lamport_wire_seq(&mock, eng.ar_inbox, eng.ar_inbox_bytes, ar_start, ar_end, ecfg.hidden);
-        /* Confirm disjoint shape base VAs for 64, 16, 32 */
+        /* Confirm disjoint shape base VAs for 8, 32, 64 */
         uint64_t va64 = mock.ar_all_inbox[0][ar_start + 0u * 120u][0];
-        uint64_t va16 = mock.ar_all_inbox[0][ar_start + 1u * 120u][0];
+        uint64_t va8  = mock.ar_all_inbox[0][ar_start + 1u * 120u][0];
         uint64_t va32 = mock.ar_all_inbox[0][ar_start + 3u * 120u][0];
-        CHECK(va64 == eng.ar_inbox[0] + eng.ar_shape_off[3]);
-        CHECK(va16 == eng.ar_inbox[0] + eng.ar_shape_off[0]);
-        CHECK(va32 == eng.ar_inbox[0] + eng.ar_shape_off[1]);
-        CHECK(va16 < va32 && va32 < va64);
+        CHECK(va64 == eng.ar_inbox[0] + eng.ar_shape_off[4]);
+        CHECK(va8  == eng.ar_inbox[0] + eng.ar_shape_off[0]);
+        CHECK(va32 == eng.ar_inbox[0] + eng.ar_shape_off[2]);
+        CHECK(va8 < va32 && va32 < va64);
     }
 #if MM_DSPARK
     {
         uint32_t seq_c[7] = {8u, 1u, 8u, 4u, 8u, 1u, 4u};
         uint32_t ds_start = mock.ar_all_seen[0];
+        uint64_t ds_hits_before = eng.stat_ds_ib_hits;
         uint32_t c8_before = eng.ds_ar_call_idx[7];
         uint32_t c1_before = eng.ds_ar_call_idx[0];
         uint32_t c4_before = eng.ds_ar_call_idx[3];
@@ -1083,6 +1118,7 @@ int main(void) {
         }
         uint32_t ds_end = mock.ar_all_seen[0];
         CHECK(ds_end - ds_start == 7u * 10u);
+        CHECK(eng.stat_ds_ib_hits >= ds_hits_before + 4u); /* 8, 1, 4 all hit cached draft IBs! */
         CHECK(eng.ds_ar_call_idx[7] == c8_before + 30u);
         CHECK(eng.ds_ar_call_idx[0] == c1_before + 20u);
         CHECK(eng.ds_ar_call_idx[3] == c4_before + 20u);
@@ -1105,7 +1141,7 @@ int main(void) {
             CHECK(mprotect((void *)(uintptr_t)eng1.ar_inbox[g], (size_t)eng1.ar_inbox_bytes, PROT_READ) == 0);
         T4Engine *saved_eng = mock.eng_ptr;
         mock.eng_ptr = &eng1;
-        uint32_t seq1[7] = {64u, 16u, 64u, 32u, 64u, 16u, 64u};
+        uint32_t seq1[7] = {64u, 8u, 64u, 32u, 64u, 8u, 64u};
         uint32_t s1_start = mock.ar_all_seen[0];
         for (uint32_t si = 0u; si < 7u; si++) {
             T4StepPlan sp = plan;
@@ -1119,9 +1155,9 @@ int main(void) {
         }
         uint32_t s1_end = mock.ar_all_seen[0];
         CHECK(s1_end - s1_start == 7u * 2u);
-        CHECK(eng1.ar_call_idx[3] == 8u); /* 64 ran 4 times x 2 ARs */
-        CHECK(eng1.ar_call_idx[0] == 4u); /* 16 ran 2 times x 2 ARs */
-        CHECK(eng1.ar_call_idx[1] == 2u); /* 32 ran 1 time  x 2 ARs */
+        CHECK(eng1.ar_call_idx[4] == 8u); /* 64 ran 4 times x 2 ARs */
+        CHECK(eng1.ar_call_idx[0] == 4u); /*  8 ran 2 times x 2 ARs */
+        CHECK(eng1.ar_call_idx[2] == 2u); /* 32 ran 1 time  x 2 ARs */
         CHECK(eng1.stat_ib_misses == 3u && eng1.stat_ib_hits == 4u);
         verify_lamport_wire_seq(&mock, eng1.ar_inbox, eng1.ar_inbox_bytes,
                                 s1_start, s1_end, cfg1.hidden);

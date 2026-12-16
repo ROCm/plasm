@@ -285,6 +285,7 @@ $(BUILD)/chunk_stream.o: chunk_stream.c chunk_packet.h $(BUILD)/.dspark | $(BUIL
 T4_BINS := $(addprefix $(BUILD)/t4/, \
 	k_embed_bf16_t4.bin k_rmsnorm_gemma_t4.bin \
 	k_gemm_mxfp8_linear_t4.bin k_gemm_mxfp8_gate_t4.bin \
+	k_gemm_mxfp8_linear8_t4.bin k_gemm_mxfp8_gate8_t4.bin \
 	k_gemm_mxfp8_linear_packed_t4.bin k_gemm_mxfp8_gate_packed_t4.bin \
 	k_gemv_f32_t4.bin k_router_topk4_t4.bin k_lamport_ar_8gpu_res_t4.bin k_lamport_ar_8gpu_res_unfused_t4.bin \
 	k_head_bf16_t4.bin \
@@ -469,7 +470,7 @@ $(BUILD)/t4/k_rmsnorm_gemma_t4.bin: kernels/k_rmsnorm_gemma.asm kernels/prefill.
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -f bin $< -o $@
 # The target kernels must use the same weight layout as the model loader.
-T4_DENSE := $(addprefix $(BUILD)/t4/,k_gemm_mxfp8_linear_t4.bin k_gemm_mxfp8_gate_t4.bin)
+T4_DENSE := $(addprefix $(BUILD)/t4/,k_gemm_mxfp8_linear_t4.bin k_gemm_mxfp8_gate_t4.bin k_gemm_mxfp8_linear8_t4.bin k_gemm_mxfp8_gate8_t4.bin)
 $(T4_DENSE): $(BUILD)/.chunk_prefill
 $(T4_DENSE): private T4_KFLAGS += $(if $(filter 1,$(CHUNK_PREFILL)),-DMM_CHUNK_PREFILL)
 $(BUILD)/t4/k_gemm_mxfp8_linear_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
@@ -478,6 +479,12 @@ $(BUILD)/t4/k_gemm_mxfp8_linear_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/c
 $(BUILD)/t4/k_gemm_mxfp8_gate_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -DMM_BATCH -DSWIGLU -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_linear8_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_gate8_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_KFLAGS) -DMM_PREFILL -DSWIGLU -f bin $< -o $@
 $(BUILD)/t4/k_gemm_mxfp8_linear_packed_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
 	mkdir -p $(@D)
 	nasm $(T4_KFLAGS) -DMM_BATCH -DMM_PACKED_STRIDE -f bin $< -o $@

@@ -1,10 +1,10 @@
-; Embedded 4096-byte-aligned multi-sequence paged kernel table (32 slots = 128 KiB).
+; Embedded 4096-byte-aligned multi-sequence paged kernel table (34 slots = 136 KiB).
 ; Uploaded into VRAM per GPU only when --max-concurrency > 1.
 bits 64
 default rel
 
 %define T4_KSLOT_SIZE 4096
-%define T4_KSLOT_COUNT 32
+%define T4_KSLOT_COUNT 34
 
 global g_t4_kcode_blob
 global g_t4_kcode_bytes
@@ -54,6 +54,8 @@ g_t4_kcode_blob:
     T4_BIN 30, "k_moe_w4a16_dn.bin"
     T4_BIN 31, "k_moe_fold.bin"
 %endif
+    T4_BIN 32, "t4/k_gemm_mxfp8_linear8_t4.bin"
+    T4_BIN 33, "t4/k_gemm_mxfp8_gate8_t4.bin"
     times (T4_KSLOT_COUNT*T4_KSLOT_SIZE - ($-g_t4_kcode_blob)) db 0
 
 align 8
