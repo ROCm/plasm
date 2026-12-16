@@ -165,9 +165,9 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
             put(x, 16, meta);
             x[6] = M;
             x[7] = 8192 * 4;
-            p->grid = M * 32;
-            p->block = 32;
-            p->lds = 0;
+            p->grid = M * 512;
+            p->block = 512;
+            p->lds = 29696;
             break;
         case PLAN:
             put(x, 0, ptr(a, 0));

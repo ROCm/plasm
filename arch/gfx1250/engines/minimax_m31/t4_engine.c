@@ -1067,7 +1067,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
                 ka_tk->row_meta = eng->vram_row_meta[g];
                 ka_tk->M_pad = M_pad;
                 ka_tk->score_stride_b = T4_SCORE_STRIDE_BYTES;
-                rc = eng_emit(eng, g, T4K_INDEX_TOPK, ka_tk, sizeof(*ka_tk), M_pad * 32u, 32u, 0u, 0);
+                rc = eng_emit(eng, g, T4K_INDEX_TOPK, ka_tk, sizeof(*ka_tk), M_pad * 512u, 512u, 29696u, 0);
                 if (rc != 0)
                     return rc;
             }
