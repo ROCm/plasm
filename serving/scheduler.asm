@@ -758,7 +758,20 @@ sched_build_batch:
     add     edx, 15
     shr     edx, KV_PAGE_SHIFT
     cmp     edx, [r12 + Scheduler.max_pages_req]
+%ifdef MS_SPX_TP4
+    jbe     .dec_width_ok
+    ; The remaining logical context can fit a real token but not B=8.
+    ; Emit the ordinary B=1 path only for this step. Leave draft_b unchanged.
+    mov     r14d, 1
+    mov     edx, [rbp + SchedReq.seq_len]
+    shr     edx, KV_PAGE_SHIFT
+    inc     edx
+    cmp     edx, [r12 + Scheduler.max_pages_req]
     ja      .dec_next
+.dec_width_ok:
+%else
+    ja      .dec_next
+%endif
 
     ; Ensure pages (allow_preempt = 1)
     mov     rdi, r12

@@ -18,7 +18,7 @@
 ; Request JSON fields supported:
 ; - "prompt_token_ids": [u32, ...] (exact 816B token IDs, up to 4096)
 ; - "prompt": "..." / "content": "..." (ASCII fallback tokenization)
-; - "max_tokens": N (default 16, clamped 1..1024)
+; - "max_tokens": N (default 16, TP4 limits below)
 ; - "stream": true|false (SSE streaming vs JSON response)
 ; - "response_format": {"type": "json_object"} (in-kernel GPU FSM bitmasking
 ; via k_lmhead_reduce_softcap_argmax_fsm.bin!)
@@ -53,12 +53,13 @@ default rel
 %define EINTR                   4
 
 ; --- Server Capacity Constants ---
+%define SV_EOT_ID              200008          ; <|eot|>, second EOS in generation_config.json
 %define SV_MAX_CONNS            256
 %ifdef MS_SPX_TP4
 %define SV_RX_BUF_SZ            8388608         ; 8 MiB per HTTP connection (covers 1M prompt_token_ids)
 %define SV_MAX_PROMPT_TOKS      1048576         ; up to 1,048,576 prompt tokens (1M AgentX contexts!)
-%define SV_MAX_GEN_TOKS         16384           ; up to 16,384 generated tokens
-%define SV_MAX_TOTAL_TOKS       (SV_MAX_PROMPT_TOKS + SV_MAX_GEN_TOKS)
+%define SV_MAX_GEN_TOKS         65536           ; generation bound, also subject to total below
+%define SV_MAX_TOTAL_TOKS       (CB_MAX_PAGES_REQ * 16) ; cap prompt + output at table capacity
 %define SV_KV_POOL_PAGES        2048            ; unused c=1 legacy pool
 %define SV_RADIX_MAX_NODES      4096
 %define SV_RADIX_HASH_CAP       8192
@@ -68,7 +69,7 @@ default rel
 %define SV_CB_ADMIT_HEADROOM    512             ; reserve 512 pages for shared Radix & rounding headroom
 %define SV_SCHED_MAX_REQS       64
 %define SV_SCHED_MAX_PAGES_REQ  CB_MAX_PAGES_REQ ; 66,560 * 16 = 1,064,960 tokens/req
-%define SV_TX_BUF_SZ            524288          ; 512 KiB response/SSE formatting buffer
+%define SV_TX_BUF_SZ            1048576         ; two copies of 65,536 decimal IDs plus JSON
 %else
 %define SV_RX_BUF_SZ            131072          ; 128 KiB per HTTP connection (covers 8k prompt_token_ids)
 %define SV_MAX_PROMPT_TOKS      10240           ; up to 10240 prompt tokens (8k+)
@@ -203,6 +204,12 @@ s_fsm_path2:        db 'build/k_lmhead_reduce_softcap_argmax_fsm.bin',0
 s_http_200_json:    db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: ',0
 s_http_hdr_end:     db 13,10,13,10,0
 s_http_404:         db 'HTTP/1.1 404 Not Found',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 27',13,10,13,10,'{"error":"route not found"}',0
+%ifdef MS_SPX_TP4
+s_err_rx_too_large: db 'HTTP/1.1 413 Payload Too Large',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 64',13,10,13,10,'{"error":"HTTP request including headers exceeds 8388607 bytes"}',0
+s_err_output_limit: db 'HTTP/1.1 400 Bad Request',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 62',13,10,13,10,'{"error":"max_tokens must be an integer from 1 through 65536"}',0
+s_err_prompt_limit: db 'HTTP/1.1 413 Payload Too Large',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 41',13,10,13,10,'{"error":"prompt exceeds 1048576 tokens"}',0
+s_err_total_limit: db 'HTTP/1.1 413 Payload Too Large',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 57',13,10,13,10,'{"error":"prompt plus max_tokens exceeds 1064960 tokens"}',0
+%endif
 s_http_400:         db 'HTTP/1.1 400 Bad Request',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 25',13,10,13,10,'{"error":"bad json body"}',0
 s_http_shutdown_ok: db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 26',13,10,13,10,'{"status":"shutting_down"}',0
 s_http_flush_ok:    db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 15',13,10,13,10,'{"status":"ok"}',0
@@ -309,8 +316,8 @@ alignb 64
 sv_conns:           resb (SV_MAX_CONNS * ConnMeta_size)
 %ifdef MS_SPX_TP4
 sv_arenas_inited:   resd 1
-sv_rx_bufs_ptr:     resq 1          ; mmap 64 * 8 MiB (demand-paged)
-sv_tok_bufs_ptr:    resq 1          ; mmap 64 * 1064960 * 4B (demand-paged)
+sv_rx_bufs_ptr:     resq 1          ; mmap 256 * 8 MiB (demand-paged)
+sv_tok_bufs_ptr:    resq 1          ; mmap 256 * 1064960 * 4B (demand-paged)
 sv_cb_full_arena_p: resq 1          ; mmap SV_CB_KV_POOL_PAGES * 6 + 64
 sv_cb_swa_arena_p:  resq 1          ; mmap SV_CB_KV_POOL_PAGES * 6 + 64
 sv_cb_radix_arena_p:resq 1          ; mmap RadixTree arena (82 MiB)
@@ -635,6 +642,10 @@ sv_parse_content_length:
     ja      .done
     imul    eax, eax, 10
     add     eax, edx
+%ifdef MS_SPX_TP4
+    cmp     eax, SV_RX_BUF_SZ
+    jae     .done
+%endif
     inc     rbx
     jmp     .dig_lp
 .next:
@@ -685,6 +696,10 @@ sv_parse_u32_after_colon:
     ja      .chk
     imul    eax, eax, 10
     add     eax, edx
+%ifdef MS_SPX_TP4
+    cmp     eax, SV_MAX_GEN_TOKS
+    ja      .fail
+%endif
     mov     r8d, 1
     inc     rcx
     jmp     .dlp
@@ -1275,12 +1290,19 @@ sv_parse_request_json:
     mov     rdi, rax
     mov     rsi, r15
     call    sv_parse_u32_after_colon
+%ifdef MS_SPX_TP4
+    test    eax, eax
+    jle     .err_output_limit
+    cmp     eax, SV_MAX_GEN_TOKS
+    ja      .err_output_limit
+%else
     test    eax, eax
     jle     .chk_stream
     cmp     eax, SV_MAX_GEN_TOKS
     jle     .mt_ok
     mov     eax, SV_MAX_GEN_TOKS
 .mt_ok:
+%endif
     mov     [rbx + ConnMeta.max_tokens], eax
 
 .chk_stream:
@@ -1407,8 +1429,13 @@ sv_parse_request_json:
     inc     rcx
     jmp     .arr_dig
 .arr_st:
+%ifdef MS_SPX_TP4
+    cmp     r8d, SV_MAX_PROMPT_TOKS
+    jae     .err_prompt_limit
+%else
     cmp     r8d, SV_MAX_PROMPT_TOKS
     jae     .arr_lp
+%endif
     cmp     edx, MS_VOCAB
     jae     .arr_lp
     mov     [rbp + r8*4], edx
@@ -1472,8 +1499,13 @@ sv_parse_request_json:
     jae     .a_done
     movzx   eax, byte [rcx]
 .a_emit:
+%ifdef MS_SPX_TP4
+    cmp     r8d, SV_MAX_PROMPT_TOKS
+    jae     .err_prompt_limit
+%else
     cmp     r8d, SV_MAX_PROMPT_TOKS
     jae     .a_done
+%endif
     ; Map printable ASCII 33..126 -> Tiktoken ID (c - 33), space -> 220
     cmp     eax, ' '
     je      .a_sp
@@ -1502,6 +1534,20 @@ sv_parse_request_json:
     xor     eax, eax
 
 .ret:
+%ifdef MS_SPX_TP4
+    mov     edx, [rbx + ConnMeta.prompt_len]
+    add     edx, [rbx + ConnMeta.max_tokens]
+    cmp     edx, SV_MAX_TOTAL_TOKS
+    jbe     .parse_return
+    mov     eax, -4
+    jmp     .parse_return
+.err_output_limit:
+    mov     eax, -2
+    jmp     .parse_return
+.err_prompt_limit:
+    mov     eax, -3
+.parse_return:
+%endif
     pop     r15
     pop     r14
     pop     r13
@@ -1591,8 +1637,17 @@ sv_poll_epoll:
     mov     rdi, rbp
     mov     esi, ecx
     call    sv_find_crlfcrlf
+%ifdef MS_SPX_TP4
+    test    eax, eax
+    jnz     .headers_complete
+    cmp     dword [rbx + ConnMeta.rx_len], SV_RX_BUF_SZ - 1
+    jae     .err_rx_too_large
+    jmp     .ev_next
+.headers_complete:
+%else
     test    eax, eax
     jz      .ev_next                ; wait for more headers
+%endif
     mov     [rbx + ConnMeta.body_off], eax
     mov     rdi, rbp
     mov     esi, eax
@@ -1602,6 +1657,10 @@ sv_poll_epoll:
 .chk_body_done:
     mov     eax, [rbx + ConnMeta.body_off]
     add     eax, [rbx + ConnMeta.content_len]
+%ifdef MS_SPX_TP4
+    cmp     eax, SV_RX_BUF_SZ - 1
+    ja      .err_rx_too_large
+%endif
     cmp     [rbx + ConnMeta.rx_len], eax
     jb      .ev_next                ; wait for rest of body
 
@@ -1696,6 +1755,14 @@ sv_poll_epoll:
 .queue_req:
     mov     edi, r15d
     call    sv_parse_request_json
+%ifdef MS_SPX_TP4
+    cmp     eax, -2
+    je      .err_output_limit
+    cmp     eax, -3
+    je      .err_prompt_limit
+    cmp     eax, -4
+    je      .err_total_limit
+%endif
     test    eax, eax
     js      .send_400
 
@@ -1718,6 +1785,26 @@ sv_poll_epoll:
     call    plasm_sys_epoll_ctl
     jmp     .ev_next
 
+%ifdef MS_SPX_TP4
+.err_rx_too_large:
+    lea     rsi, [s_err_rx_too_large]
+    jmp     .err_send
+.err_output_limit:
+    lea     rsi, [s_err_output_limit]
+    jmp     .err_send
+.err_prompt_limit:
+    lea     rsi, [s_err_prompt_limit]
+    jmp     .err_send
+.err_total_limit:
+    lea     rsi, [s_err_total_limit]
+    jmp     .err_send
+.err_send:
+    mov     edi, [rbx + ConnMeta.fd]
+    call    sv_write_cstr
+    mov     edi, r15d
+    call    sv_close_conn
+    jmp     .ev_next
+%endif
 .send_400:
     mov     edi, [rbx + ConnMeta.fd]
     lea     rsi, [s_http_400]
@@ -2018,7 +2105,10 @@ sv_execute_request:
     cmp     dword [rbx + ConnMeta.ignore_eos], 0
     jne     .t0_emit
     cmp     r13d, MS_EOS_ID
+    je      .t0_stop
+    cmp     r13d, SV_EOT_ID
     jne     .t0_emit
+.t0_stop:
     mov     dword [rsp + 8], 1
 .t0_emit:
     cmp     dword [rbx + ConnMeta.is_stream], 0
@@ -2155,7 +2245,10 @@ sv_execute_request:
     cmp     dword [rbx + ConnMeta.ignore_eos], 0
     jne     .emit_next
     cmp     eax, MS_EOS_ID
+    je      .emit_stop
+    cmp     eax, SV_EOT_ID
     jne     .emit_next
+.emit_stop:
     mov     dword [rsp + 8], 1
     jmp     .emit_done
 .emit_next:
@@ -2225,7 +2318,10 @@ sv_execute_request:
     cmp     dword [rbx + ConnMeta.ignore_eos], 0
     jne     .b1_decode_lp
     cmp     r13d, MS_EOS_ID
+    je      .b1_stop
+    cmp     r13d, SV_EOT_ID
     jne     .b1_decode_lp
+.b1_stop:
     mov     dword [rsp + 8], 1
 
 .gen_done:
@@ -3878,7 +3974,10 @@ sv_cb_run_engine:
     cmp     dword [r14 + ConnMeta.ignore_eos], 0
     jne     .pf_chk_max
     cmp     r15d, MS_EOS_ID
+    je      .pf_stop
+    cmp     r15d, SV_EOT_ID
     jne     .pf_chk_max
+.pf_stop:
     mov     dword [rbx + CbReqState.eos_hit], 1
     mov     dword [rsp + 28], 1
 .pf_chk_max:
@@ -3956,34 +4055,8 @@ sv_cb_run_engine:
     jmp     .dec_ver_lp
 
 .dec_ver_done:
-    ; Queue (accepted + 1) accepted tokens into DFlash2 context KV ring!
-    cmp     qword [g_dflash2_dir], 0
-    je      .dec_emit_init
-    mov     ecx, [rsp + 8]          ; n_ctx
-    xor     edx, edx                ; k = 0..accepted
-    mov     r10d, [rsp + 20]        ; t0
-    mov     r11d, [rbp + SchedReq.seq_len]
-.dec_ctx_lp:
-    cmp     edx, r15d
-    jg      .dec_ctx_done
-    lea     eax, [r10d + edx]
-    mov     [sv_cb_df_ctx_idx + rcx*4], eax
-    lea     eax, [r11d + edx]       ; seq_pos
-    mov     rdi, r13
-    shl     rdi, 32
-    or      rdi, rax
-    mov     [sv_cb_df_ctx_meta + rcx*8], rdi
-    inc     ecx
-    inc     edx
-    jmp     .dec_ctx_lp
-.dec_ctx_done:
-    mov     [rsp + 8], ecx
-    mov     edi, r13d
-    mov     esi, [rbp + SchedReq.seq_len]
-    lea     edx, [esi + r15d + 1]
-    call    sv_df_ring_on_write
-
-.dec_emit_init:
+    mov     eax, [rbx + CbReqState.emitted]
+    mov     [rsp + 44], eax         ; emitted before this step, inside the 56-byte frame
     mov     dword [rsp + 28], 0     ; is_done = 0
     ; Format into the defer buffer (written while the GPU runs the draft); fall back to sv_tx_buf when full.
     lea     rax, [sv_tx_buf]
@@ -4035,7 +4108,10 @@ sv_cb_run_engine:
     cmp     dword [r14 + ConnMeta.ignore_eos], 0
     jne     .dec_chk_m2
     cmp     eax, MS_EOS_ID
+    je      .dec_stop
+    cmp     eax, SV_EOT_ID
     jne     .dec_chk_m2
+.dec_stop:
     mov     dword [rbx + CbReqState.eos_hit], 1
     mov     dword [rsp + 28], 1
     jmp     .dec_emit_done
@@ -4080,16 +4156,51 @@ sv_cb_run_engine:
     mov     edi, [r14 + ConnMeta.fd]
     call    plasm_http_write_all
 .dec_flushed:
-    ; cur_tok = preds[pred_base + accepted]
-    mov     eax, [rsp + 20]
-    sub     eax, [rsp + 4]
-    add     eax, r15d
-    mov     eax, [sv_cb_preds + rax*4]
+    ; The output limit or EOS can end a verify step early.
+    ; The KV prefix ends immediately before the last token emitted.
+    mov     r15d, [rbx + CbReqState.emitted]
+    sub     r15d, [rsp + 44]
+    ; k starts at zero, so even zero accepted drafts emit the target token.
+    ; Only an exhausted limit can emit none. That ends the request with
+    ; count zero and done set, without reading cur_tok or queuing a draft.
+    jz      .dec_schedule
+    mov     rdi, [rbp + SchedReq.tok_buf_ptr]
+    mov     ecx, [rbp + SchedReq.prompt_len]
+    add     ecx, [rbx + CbReqState.emitted]
+    mov     eax, [rdi + rcx*4 - 4]
     mov     [rbx + CbReqState.cur_tok], eax
 
+    ; Queue only input rows for outputs actually sent into DFlash2 context KV ring!
+    cmp     qword [g_dflash2_dir], 0
+    je      .dec_schedule
+    mov     ecx, [rsp + 8]          ; n_ctx
+    xor     edx, edx                ; k = 0..sent-1
+    mov     r10d, [rsp + 20]        ; t0
+    mov     r11d, [rbp + SchedReq.seq_len]
+.dec_ctx_lp:
+    cmp     edx, r15d
+    jge     .dec_ctx_done
+    lea     eax, [r10d + edx]
+    mov     [sv_cb_df_ctx_idx + rcx*4], eax
+    lea     eax, [r11d + edx]       ; seq_pos
+    mov     rdi, r13
+    shl     rdi, 32
+    or      rdi, rax
+    mov     [sv_cb_df_ctx_meta + rcx*8], rdi
+    inc     ecx
+    inc     edx
+    jmp     .dec_ctx_lp
+.dec_ctx_done:
+    mov     [rsp + 8], ecx
+    mov     edi, r13d
+    mov     esi, [rbp + SchedReq.seq_len]
+    lea     edx, [esi + r15d]
+    call    sv_df_ring_on_write
+
+.dec_schedule:
     lea     rdi, [sv_cb_sched]
     mov     esi, r13d
-    lea     edx, [r15d + 1]         ; accepted + 1
+    mov     edx, r15d               ; number emitted in this step
     mov     ecx, [rsp + 28]
     call    sched_step_complete
 
