@@ -556,6 +556,37 @@ int main(void) {
         CHECK(mock.mk_n_seqs[0][mk_b + 1u] == 1u);
     }
 
+    /* Exercise a second Markov group of two, three and four sequences.
+     * Output ranges must not overlap. Both launches advance the slot ring. */
+    uint32_t slots[8];
+    for (uint32_t i = 0; i < 5u; ++i)
+        slots[i] = dslots5[i];
+    for (uint32_t n = 6u; n <= 8u; ++n) {
+        int added = t4_admit_preloaded_decode(&rt, tok_a, 32u * n, 32u, 8u, 7000u + n);
+        CHECK(added >= 0);
+        slots[n - 1u] = (uint32_t)added;
+        for (uint32_t i = 0; i < n; ++i) {
+            T4SeqState *seq = &rt.seqs[slots[i]];
+            seq->draft_projected_end = seq->seq_len - 4u;
+        }
+        uint32_t start = mock.mk_seen[0];
+        uint32_t syncs = mock.sync_calls;
+        CHECK(t4_engine_exec_batched_draft(&eng, &rt, slots, n) == 0);
+        CHECK(mock.sync_calls == syncs + 1u);
+        for (uint32_t g = 0; g < 4u; ++g) {
+            CHECK(mock.mk_seen[g] == start + 2u);
+            CHECK(mock.mk_n_seqs[g][start] == 4u);
+            CHECK(mock.mk_n_seqs[g][start + 1u] == n - 4u);
+            uint32_t stride = 4u * T4_DRAFT_K * sizeof(uint32_t);
+            CHECK(mock.mk_tok_ptrs[g][start + 1u] == mock.mk_tok_ptrs[g][start] + stride);
+            CHECK(mock.mk_conf_ptrs[g][start + 1u] == mock.mk_conf_ptrs[g][start] + stride);
+            for (uint32_t i = start; i < start + 2u; ++i) {
+                CHECK(mock.mk_cur_slots[g][i] == i % 3u);
+                CHECK(mock.mk_clr_slots[g][i] == (i + 2u) % 3u);
+            }
+        }
+    }
+
     /* Verify draft fail-closed on rank-2 AR timeout (-22), rank-3 Markov timeout (-23),
      * and cross-rank draft token disagreement (-24). */
     mock.inject_ar_timeout_rank = 2;
