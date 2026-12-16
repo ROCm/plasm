@@ -16,6 +16,9 @@ CB_PROFILE ?= 0
 EXTRA_NASM :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM += -DMS_SPX_TP4
+ifeq ($(CB_S4),1)
+EXTRA_NASM += -DCB_S4
+endif
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
@@ -135,6 +138,9 @@ CB_BINS   := \
 	$(BUILD)/k_cb_lamp_ar1hop_8k_f32_fused_tp4.bin \
 	$(BUILD)/k_cb_split_ag_preexp_norm_q4_tp4.bin \
 	$(BUILD)/k_cb_router_bucket_fused_tp4.bin
+ifeq ($(SPX_TP4):$(CB_S4),1:1)
+CB_BINS += $(BUILD)/k_cb_gqa_s4_fp8.bin
+endif
 
 .PHONY: all objs top_objs kernels clean
 

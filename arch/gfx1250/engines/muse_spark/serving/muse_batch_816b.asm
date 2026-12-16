@@ -190,7 +190,13 @@ default rel
 %define CK_XGMI_BARRIER         90
 %define CK_SWIGLU               91
 %define CK_LMHEAD_ARGMAX        92
+%ifdef CB_S4
+%define CK_S4                   93
+%define CK_COUNT                94
+extern cb_s4_mode
+%else
 %define CK_COUNT                93
+%endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
 
@@ -436,6 +442,10 @@ cb_kname_tbl:
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
+%ifdef CB_S4
+    dq kn_cb_s4
+kn_cb_s4: db 'k_cb_gqa_s4_fp8.bin',0
+%endif
 
 section .bss
 alignb 64
@@ -463,6 +473,10 @@ cb_4wg_enabled:     resd 1           ; 1 (default on TP4) = fused 1-hop AR/AG co
 cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 MiB)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
+%ifdef CB_S4
+cb_s4_plan:         resd 1
+cb_s4_active:       resd 1
+%endif
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles (MS_SPX_TP4)
 cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 
@@ -505,6 +519,71 @@ cb_get_ws:
     ret
 
 ; cb_get_kern(edi = g, esi = kid) -> rax = kern_va
+%ifdef CB_S4
+; Validate the complete row range once per forward before choosing a kernel.
+; rdi original descriptors, edx count, ecx range rows, r8 request count.
+cb_plan_s4:
+    mov     dword [cb_s4_plan], 0
+    cmp     dword [cb_s4_mode], 0
+    je      .done
+    cmp     dword [g_n_gpus], 4
+    jne     .done
+    cmp     dword [cb_fp8_kv_enabled], 1
+    jne     .done
+    cmp     r8, rdx
+    jne     .done
+    lea     eax, [rdx - 1]
+    cmp     eax, CB_MAX_REQS - 1
+    ja      .done
+    test    rdi, rdi
+    jz      .done
+    xor     r9d, r9d
+    xor     r10d, r10d
+.tile:
+    cmp     [rdi], r9d
+    jne     .done
+    cmp     dword [rdi + 12], 8
+    jne     .done
+    cmp     dword [rdi + 8], CB_MAX_REQS
+    jae     .done
+    cmp     dword [rdi + 4], CB_MAX_PAGES_REQ * 16 - 8
+    ja      .done
+    add     r9d, 8
+    mov     eax, [rdi + 4]
+    cmp     eax, r10d
+    cmova   r10d, eax
+    add     rdi, 16
+    dec     edx
+    jnz     .tile
+    cmp     r9d, ecx
+    jne     .done
+    cmp     r10d, 8192
+    jb      .done
+    mov     dword [cb_s4_plan], 1
+.done:
+    ret
+
+; r13d is the final split count after the split policy.
+; Return the ID in esi. Mode 2 keeps CK64 with exactly the same splits.
+; Neither S4 nor this control changes the one-split direct BF16 path.
+cb_select_s4:
+    mov     esi, CK_GQA_MIXED_SPLITKV_FP8
+    cmp     dword [cb_s4_plan], 1
+    jne     .done
+    lea     eax, [r13 - 2]
+    cmp     eax, 62
+    ja      .done
+    lea     eax, [r13 - 1]
+    test    eax, r13d
+    jnz     .done
+    cmp     dword [cb_s4_mode], 1
+    jne     .done
+    mov     dword [cb_s4_active], 1
+    mov     esi, CK_S4
+.done:
+    ret
+%endif
+
 cb_get_kern:
     imul    eax, edi, CK_COUNT
     add     eax, esi
@@ -798,8 +877,15 @@ cb_load_kern_one:
     je      .name_ok
     lea     r12, [kn_cb_33_remap]
 .name_ok:
+%ifdef CB_S4
+    cmp     edi, CK_S4
+    je      .s4_dir
+%endif
     cmp     edi, CK_SERVING_COUNT
     jge     .try_kern_dir
+%ifdef CB_S4
+.s4_dir:
+%endif
 
     ; Serving kernel: try serving/build/<name>, fallback build/<name>
     lea     rdi, [cb_path_buf]
@@ -4048,6 +4134,13 @@ muse_cb_forward_816b:
     jmp     .msp_lp
 .msp_done:
     mov     [cb_max_seq_pos], edx
+%ifdef CB_S4
+    mov     rdi, [r12 + CbFwdArgs.attn_tiles]
+    mov     edx, [rsp + 12]
+    mov     ecx, [rsp + 8]
+    mov     r8, [r12 + CbFwdArgs.n_decode_reqs]
+    call    cb_plan_s4
+%endif
 %endif
 
 %ifdef MS_SPX_TP4
@@ -4691,6 +4784,14 @@ muse_cb_forward_816b:
 .gqa_fp8_ns_ok:
     mov     edi, ebx
     mov     esi, CK_GQA_MIXED_SPLITKV_FP8
+%ifdef CB_S4
+    mov     dword [cb_s4_active], 0
+    mov     rdx, [rsp + 24]
+    cmp     dword [rdx + MuseLayer.is_full_attn], 1
+    jne     .s4_selected
+    call    cb_select_s4
+.s4_selected:
+%endif
     call    cb_get_kern
     mov     r15, rax
 
@@ -4768,6 +4869,12 @@ muse_cb_forward_816b:
     mov     rdx, rax
     mov     r8d, 256
     mov     r9d, 17408
+%ifdef CB_S4
+    cmp     dword [cb_s4_active], 0
+    je      .s4_lds_ready
+    mov     r9d, 33792
+.s4_lds_ready:
+%endif
     call    kfd_mgpu_enqueue
     cmp     r13d, 1
     je      .gqa_done               ; fused single-split already wrote attn_out_bf16!

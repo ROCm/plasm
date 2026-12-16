@@ -7825,11 +7825,54 @@ muse_forward_b8:
     ret
 
 ; ============================================================================
+%ifdef CB_S4
+section .rodata
+s4_key: db 'PLASM_S4='
+s4_len equ $-s4_key
+section .data
+global cb_s4_mode
+cb_s4_mode: dd 0
+section .text
+s4_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [s4_key]
+    mov ecx, s4_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 2
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [cb_s4_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+%ifdef CB_S4
+    lea rdi, [rsp + rbx*8 + 16]
+    call s4_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str
