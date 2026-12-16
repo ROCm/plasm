@@ -848,9 +848,10 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
     uint32_t total_qkv_cols = q_dim + 2u * kv_dim + 2u * T4_HEAD_DIM;
     uint32_t max_moe_tiles = (M_pad * 4u + cfg->experts_per_gpu * 15u) / 16u;
 #ifdef MM_TP_EXPERTS
-    /* Each active row routes four pairs. Padded rows have no winners. */
-    if (max_moe_tiles > plan->m_valid * 4u)
-        max_moe_tiles = plan->m_valid * 4u;
+    /* A tile contains at least one of four routes per row. Bound by the
+     * padded shape so dispatches can be reused for any valid row count. */
+    if (max_moe_tiles > M_pad * 4u)
+        max_moe_tiles = M_pad * 4u;
 #endif
     if (max_moe_tiles == 0)
         max_moe_tiles = 1;
