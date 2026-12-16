@@ -11,6 +11,11 @@ import pytest
 from tests.rocjitsu.harness import RocjitsuKFD
 
 BUILD = Path(os.environ.get("MINIMAX_DSPARK_BUILD", Path(__file__).resolve().parent / "build")) / "large"
+_tp_flag = BUILD.parent / ".tp_experts"
+TP_EXPERTS = _tp_flag.exists() and _tp_flag.read_text().strip() == "1"
+EXPERTS = 128 if TP_EXPERTS else 32
+INTER = 768 if TP_EXPERTS else 3072
+REVERSE = (0x6000 if TP_EXPERTS else 0x5000) // 4
 
 
 @pytest.fixture(scope="module")
@@ -32,7 +37,7 @@ def make_routes(rows, case):
         x = np.stack([rng.choice(128, 4, replace=False) for _ in range(rows)])
         ids[:, :4] = np.where(x >= 32, -1, x)
     elif case == "dense":
-        ids[:, :4] = np.stack([rng.choice(32, 4, replace=False) for _ in range(rows)])
+        ids[:, :4] = np.stack([rng.choice(EXPERTS, 4, replace=False) for _ in range(rows)])
     return ids
 
 
@@ -46,12 +51,16 @@ def check_plan(kfd, ids):
     out = kfd.alloc(40960)
     out.write_array(np.full(10240, sentinel, dtype=np.uint32))
     kfd.dispatch(
-        k, struct.pack("<2Q2IQ", out.va, xb.va, rows, waves, 0), grid_x=waves * 32, block_x=waves * 32, lds_bytes=4096
+        k,
+        struct.pack("<2Q2IQ", out.va, xb.va, rows, waves, 0),
+        grid_x=waves * 32,
+        block_x=waves * 32,
+        lds_bytes=17408 if TP_EXPERTS else 4096,
     )
     result = out.read_array(np.uint32, 10240)
     rev = np.full((rows, 4), -1, np.int32)
     pairs = tiles = 0
-    for e in range(32):
+    for e in range(EXPERTS):
         r, s = np.where(ids[:, :4] == e)
         for first in range(0, len(r), 16):
             idx = r[first : first + 16]
@@ -63,10 +72,10 @@ def check_plan(kfd, ids):
             pairs += len(idx)
             tiles += 1
     assert tuple(result[:2]) == (tiles, pairs)
-    assert tiles <= (4 * rows + 32 * 15) // 16
-    np.testing.assert_array_equal(result[5120 : 5120 + 4 * rows].view(np.int32).reshape(rows, 4), rev)
-    assert np.all(result[5120 + 4 * rows :] == sentinel)
-    assert np.all(result[16 * (tiles + 1) : 5120] == sentinel)
+    assert tiles <= (4 * rows + EXPERTS * 15) // 16
+    np.testing.assert_array_equal(result[REVERSE : REVERSE + 4 * rows].view(np.int32).reshape(rows, 4), rev)
+    assert np.all(result[REVERSE + 4 * rows :] == sentinel)
+    assert np.all(result[16 * (tiles + 1) : REVERSE] == sentinel)
     return out, rev
 
 
@@ -104,25 +113,31 @@ def test_chunk_expert_chain(kfd):
     x = np.zeros((rows, 6144), np.uint16)
     x[sel] = _f32_to_bf16(rng.normal(0, 0.3, (len(sel), 6144)))
     xb = upload(x)
-    gate, sg, wg = _make_mxfp4_expert(rng, 3072, 6144, 113, 121)
-    up, su, wu = _make_mxfp4_expert(rng, 3072, 6144, 113, 121)
-    down, sd, wd = _make_mxfp4_expert(rng, 6144, 3072, 113, 121)
+    gate, sg, wg = _make_mxfp4_expert(rng, INTER, 6144, 113, 121)
+    up, su, wu = _make_mxfp4_expert(rng, INTER, 6144, 113, 121)
+    down, sd, wd = _make_mxfp4_expert(rng, 6144, INTER, 113, 121)
     g, gs, u, us, d, ds = map(upload, (gate, sg, up, su, down, sd))
     guard = np.uint16(0xA5A5)
-    gub = upload(np.full((len(sel) + 1, 3072), guard, np.uint16))
+    gub = upload(np.full((len(sel) + 1, INTER), guard, np.uint16))
     db = upload(np.full((len(sel) + 1, 6144), guard, np.uint16))
-    for name, cols, lds, ptrs in [
-        ("k_moe_w4a16", 3072, 8192, (gub.va, g.va, gs.va, u.va, us.va, xb.va)),
-        ("k_moe_w4a16_dn", 6144, 4096, (db.va, d.va, ds.va, 0, 0, gub.va)),
+    for name, cols, block, lds, ptrs in [
+        ("k_moe_w4a16", INTER, 128, 8192, (gub.va, g.va, gs.va, u.va, us.va, xb.va)),
+        (
+            "k_moe_w4a16_dn",
+            6144,
+            64 if TP_EXPERTS else 128,
+            0 if TP_EXPERTS else 4096,
+            (db.va, d.va, ds.va, 0, 0, gub.va),
+        ),
     ]:
         kfd.dispatch(
             kfd.load_kernel(BUILD / (name + ".bin")),
             struct.pack("<8Q", *ptrs, plan.va, 0),
-            grid_x=4 * (cols // 16) * 128,
-            block_x=128,
+            grid_x=4 * (cols // 16) * (32 if lds == 0 else 128),
+            block_x=block,
             lds_bytes=lds,
         )
-    gu = gub.read_array(np.uint16, (len(sel) + 1, 3072))
+    gu = gub.read_array(np.uint16, (len(sel) + 1, INTER))
     partial = db.read_array(np.uint16, (len(sel) + 1, 6144))
     assert np.all(gu[-1] == guard) and np.all(partial[-1] == guard)
     xf = _bf16_to_f32(x[sel])
@@ -145,9 +160,12 @@ def test_chunk_expert_chain(kfd):
 def test_chunk_saturated_plan(kfd):
     """Every expert wastes 15 slots. Check the last reverse index and the entire fold grid."""
     ids = make_routes(1024, "empty")
-    ids[:, :4] = np.concatenate((np.tile(np.arange(32), 113), np.tile(np.arange(30), 16))).reshape(-1, 4)
+    # Give each expert 1 mod 16 pairs while keeping each row's winners distinct.
+    repeats, extra = divmod((4096 - EXPERTS) // 16, EXPERTS)
+    slots = np.concatenate((np.tile(np.arange(EXPERTS), 16 * repeats + 1), np.tile(np.arange(extra), 16)))
+    ids[:, :4] = slots.reshape(-1, 4)
     plan, rev = check_plan(kfd, ids)
-    assert tuple(plan.read_array(np.uint32, 2)) == (286, 4096)
+    assert tuple(plan.read_array(np.uint32, 2)) == ((4096 + 15 * EXPERTS) // 16, 4096)
     assert rev.max() == 4095
     # Each local pair contributes two random values. Check both ends of each row.
     partial = kfd.alloc(4096 * 6144 * 2, zero=True)

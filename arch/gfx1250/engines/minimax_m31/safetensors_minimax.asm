@@ -1116,6 +1116,73 @@ st_upload_ep_expert:
     jne .err
 %endif
 
+%ifdef MM_TP_EXPERTS
+    ; Keep the global expert ID. Each GPU owns one quarter of the
+    ; intermediate channels of every expert, including its scale groups.
+    cmp edx,4
+    jne .err
+    mov ebx,ecx
+    shr r13,2
+    xor ebp,ebp
+.rank:
+    mov edi,ebp
+    mov esi,r14d
+    call st_get_layer
+    mov r8,rax
+    mov rax,[r8+r15]
+    test rax,rax
+    jnz .shard
+    imul rsi,r13,MM_N_EXPERT
+    cmp dword [g_st_dry_run],0
+    mov eax,1
+    jne .account
+    push r8
+    push rsi
+    mov edi,ebp
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    sub rsp,8
+    call kfd_mgpu_alloc_vram
+    add rsp,8
+    pop rsi
+    pop r8
+    test rax,rax
+    jz .err
+.account:
+    mov [r8+r15],rax
+    add [g_st_vram_bytes],rsi
+.shard:
+    cmp dword [g_st_dry_run],0
+    jne .next_rank
+    mov rdi,rbx
+    imul rdi,r13
+    add rdi,rax
+    mov ecx,[g_cur_entry+StEntry.shape0]
+    mov edx,[g_cur_entry+StEntry.shape1]
+    mov r8d,edx
+    mov esi,ebp
+    cmp r15d,MiniMaxLayer.exp_w2_w
+    jae .columns
+    ; Gate and up are split along N, selecting complete source rows.
+    imul rsi,r13
+    shr ecx,2
+    jmp .pack
+.columns:
+    ; Down is split along K, packing a subrange of every source row.
+    shr edx,2
+    imul rsi,rdx
+.pack:
+    add rsi,r12
+    test r15d,8
+    jnz .pack_scales
+    call pack_expert_weights_strided
+    jmp .next_rank
+.pack_scales:
+    call pack_expert_scales_strided
+.next_rank:
+    inc ebp
+    cmp ebp,4
+    jb .rank
+%else
     ; epg = MM_N_EXPERT / n_gpus (16 for 8 GPUs)
     mov eax,MM_N_EXPERT
     xor r8d,r8d
@@ -1183,6 +1250,7 @@ st_upload_ep_expert:
 %else
     mov rcx,r13
     rep movsb
+%endif
 %endif
 .ok:
     xor eax,eax

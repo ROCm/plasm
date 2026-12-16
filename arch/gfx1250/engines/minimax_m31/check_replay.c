@@ -92,8 +92,21 @@ static void check_split(const Packet *p, unsigned kid, unsigned rows) {
     CHECK(p->grid == n / 16 * ((rows + 15) / 16) * 256);
 }
 
+static void check_expert_range(const uint32_t *args, unsigned rank) {
+#ifdef MM_TP_EXPERTS
+    (void)rank;
+    CHECK(args[8] == 0 && args[9] == 128);
+#else
+    CHECK(args[8] == rank && args[9] == 32);
+#endif
+}
+
 static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g) {
+#ifdef MM_TP_EXPERTS
+    enum { M = MM_CHUNK_ROWS, TILES = M / 4 + 120 };
+#else
     enum { M = MM_CHUNK_ROWS, TILES = M / 4 + 30 };
+#endif
     const Packet *first = &ctx->ring[start];
     const uint32_t *attention = NULL, *score = NULL, *plan = NULL, *qkv = NULL, *qk = NULL,
                    *router = NULL;
@@ -163,12 +176,17 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             layers_seen++;
             break;
         case ROUTER:
+            check_expert_range(a, g);
             router = a;
             break;
 #if MM_GROUPED_MOE
         case GROUP:
             CHECK(router && address(a, 8) == address(router, 0));
+#ifdef MM_TP_EXPERTS
+            CHECK(p->grid == M && p->block == M && p->lds == 17408 && a[4] == M && a[5] == M / 32);
+#else
             CHECK(p->grid == M && p->block == M && p->lds == 4096 && a[4] == M && a[5] == M / 32);
+#endif
             plan = a;
             plans++;
             break;
@@ -176,8 +194,13 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         case GATE_UP:
         case DOWN:
             CHECK(plan && address(a, 48) == address(plan, 0));
+#ifdef MM_TP_EXPERTS
+            CHECK(p->grid == TILES * (kid == GATE_UP ? 48 * 128 : 384 * 32) && p->block == (kid == GATE_UP ? 128 : 64));
+            CHECK(p->lds == (kid == GATE_UP ? 8192 : 0));
+#else
             CHECK(p->grid == TILES * (kid == GATE_UP ? 192 : 384) * 128 && p->block == 128);
             CHECK(p->lds == (kid == GATE_UP ? 8192 : 4096));
+#endif
             break;
         case FOLD:
             CHECK(M != 256);
@@ -194,7 +217,11 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
                 CHECK(!!address(a, 136) == !!plan);
                 if (plan) {
                     CHECK(address(a, 136) == address(plan, 0) && address(a, 144) == address(router, 8));
+#ifdef MM_TP_EXPERTS
+                    CHECK(a[39] == 4096 && a[40] == 0x6000);
+#else
                     CHECK(a[39] == 4096 && a[40] == 0x5000);
+#endif
                     plan = router = NULL;
                 }
             } else {
@@ -384,12 +411,18 @@ static unsigned check_rank(unsigned g) {
             const Packet *dn = &ctx->ring[(start + i + 2) % RING];
             const Packet *fold = &ctx->ring[(start + i + 3) % RING];
             const Packet *reduce = &ctx->ring[(start + i + 4) % RING];
+            check_expert_range(router->args, g);
             CHECK(router->code == first->code + ROUTER * SLOT && router->header == 0x0802);
             CHECK(address(router->args, 0) == address(a, 8) && address(router->args, 8) == address(a, 16));
             CHECK(gu->code == first->code + GATE_UP * SLOT && dn->code == first->code + DOWN * SLOT);
             CHECK(gu->header == 0x0b02 && dn->header == 0x0b02 && fold->header == 0x0b02);
+#ifdef MM_TP_EXPERTS
+            CHECK(gu->grid == rows * 4 * 48 * 128 && gu->block == 128 && gu->lds == 4096);
+            CHECK(dn->grid == rows * 4 * 384 * 32 && dn->block == 64 && dn->lds == 0);
+#else
             CHECK(gu->grid == rows * 4 * 192 * 128 && gu->block == 128 && gu->lds == 4096);
             CHECK(dn->grid == rows * 4 * 384 * 128 && dn->block == 128 && dn->lds == 2048);
+#endif
             CHECK(address(gu->args, 0) == address(dn->args, 40));
             CHECK(address(gu->args, 48) == address(a, 0) && address(dn->args, 48) == address(a, 0));
             for (unsigned w = 0; w < 6; w++)
