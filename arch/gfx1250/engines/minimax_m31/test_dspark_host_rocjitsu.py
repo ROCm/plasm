@@ -856,11 +856,11 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         ib_stats = (ctypes.c_uint32 * 12)()
         rc = lib.run_mock_test(counts, conf_b, sc, to, ar, attn_ctx, attn_qs, ib_stats)
         assert rc == 0, f"run_mock_test failed with {rc}"
-        # Call 1 (ctx=3): 66 packets via 2 IB replays (ctx_ib + bb_ib), 0 direct enqueues
-        assert list(counts[:4]) == [66, 66, 66, 66]
+        # Call 1 (ctx=3): 71 packets via 2 IB replays (12 ctx_ib + 59 bb_ib incl. 5 split-KV merges), 0 direct enqueues
+        assert list(counts[:4]) == [71, 71, 71, 71]
         assert ib_stats[0] == 2 and ib_stats[1] == 0 and ib_stats[2] == 3 * 32
-        # Call 2 (ctx==0): 54 packets via 1 IB replay (bb_ib), 0 direct enqueues
-        assert list(counts[4:]) == [54, 54, 54, 54]
+        # Call 2 (ctx==0): 59 packets via 1 IB replay (bb_ib), 0 direct enqueues
+        assert list(counts[4:]) == [59, 59, 59, 59]
         assert ib_stats[3] == 1 and ib_stats[4] == 0
         # IBs recorded once during init (ctx_ib + bb_ib = 2), patched across calls
         assert ib_stats[5] == 2 and ib_stats[6] == 1 * 32
@@ -1294,6 +1294,103 @@ def test_verify8_split_and_block_crossing_rocjitsu():
                 assert max_err < expected * 0.005, (
                     f"start_pos={start_pos} row={r} (p={p}, comp={comp}): max_err={max_err} vs exp={expected}"
                 )
+
+
+def test_dspark_attn_4096_split_kv_rocjitsu():
+    """Verify split-KV k_dspark_attn_4096 + k_dspark_attn_merge in Mirage ROCjitsu across
+    n_splits={1, 16, 32} and ctx_len={0, 1, 128, 4097, 8191, 131072} against NumPy FP32."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p_attn = build_dir / "k_dspark_attn_4096.bin"
+    p_merge = build_dir / "k_dspark_attn_merge.bin"
+    if not p_attn.exists() or not p_merge.exists():
+        pytest.skip("Missing compiled k_dspark_attn_4096.bin or k_dspark_attn_merge.bin")
+
+    rng = np.random.default_rng(20261216)
+    M, n_q, n_kv, D, W, ring_mask = 7, 16, 1, 128, 4096, 4095
+    scale = 1.0 / math.sqrt(D)
+
+    q_f32 = rng.standard_normal((M, n_q, D)).astype(np.float32) * 0.5
+    kr_f32 = rng.standard_normal((W, n_kv, D)).astype(np.float32) * 0.5
+    vr_f32 = rng.standard_normal((W, n_kv, D)).astype(np.float32) * 0.5
+    kq_f32 = rng.standard_normal((M, n_kv, D)).astype(np.float32) * 0.5
+    vq_f32 = rng.standard_normal((M, n_kv, D)).astype(np.float32) * 0.5
+
+    q_bf = _f32_to_bf16(q_f32)
+    kr_bf = _f32_to_bf16(kr_f32)
+    vr_bf = _f32_to_bf16(vr_f32)
+    kq_bf = _f32_to_bf16(kq_f32)
+    vq_bf = _f32_to_bf16(vq_f32)
+
+    q_r = _bf16_to_f32(q_bf)
+    kr_r = _bf16_to_f32(kr_bf)[:, 0, :]
+    vr_r = _bf16_to_f32(vr_bf)[:, 0, :]
+    kq_r = _bf16_to_f32(kq_bf)[:, 0, :]
+    vq_r = _bf16_to_f32(vq_bf)[:, 0, :]
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_attn = kfd.load_kernel(p_attn)
+        k_merge = kfd.load_kernel(p_merge)
+
+        b_out = kfd.alloc(M * n_q * D * 2)
+        b_q = kfd.alloc(q_bf.nbytes); b_q.write_array(q_bf)
+        b_kr = kfd.alloc(kr_bf.nbytes); b_kr.write_array(kr_bf)
+        b_vr = kfd.alloc(vr_bf.nbytes); b_vr.write_array(vr_bf)
+        b_kq = kfd.alloc(kq_bf.nbytes); b_kq.write_array(kq_bf)
+        b_vq = kfd.alloc(vq_bf.nbytes); b_vq.write_array(vq_bf)
+        b_part = kfd.alloc(M * n_q * 32 * 528)
+
+        # Test edge cases (0, 1, 128) and long-context ring wrap (4097, 8191, 131072)
+        cases = [
+            (0, 32),
+            (1, 32),
+            (128, 16),
+            (128, 32),
+            (4097, 32),
+            (8191, 16),
+            (131072, 32),
+            (128, 1),  # single-pass backwards-compatibility check
+        ]
+        for ctx_len, n_splits in cases:
+            q_start = ctx_len
+            b_out.write_array(np.zeros(M * n_q * D, dtype=np.uint16))
+            ka = struct.pack(
+                "<QQQQQQIIIIIIIIQQ",
+                b_out.va, b_q.va, b_kr.va, b_vr.va, b_kq.va, b_vq.va,
+                M, n_q, n_kv, ctx_len, q_start, W, ring_mask, n_splits,
+                b_part.va if n_splits > 1 else 0, 0,
+            )
+            kfd.dispatch(k_attn, ka, grid_x=M * n_q * n_splits * 32, block_x=32, lds_bytes=0)
+            if n_splits > 1:
+                kfd.dispatch(k_merge, ka, grid_x=M * n_q * 32, block_x=32, lds_bytes=0)
+            got = _bf16_to_f32(b_out.read_array(np.uint16, M * n_q * D).reshape(M, n_q, D))
+
+            # Reference FP32 non-causal 4096-window attention
+            ref = np.zeros((M, n_q, D), dtype=np.float32)
+            for r in range(M):
+                q_pos = q_start + r
+                c_lo = max(0, q_pos - W + 1)
+                if c_lo < ctx_len:
+                    slots = np.arange(c_lo, ctx_len, dtype=np.int64) & ring_mask
+                    k_all = np.concatenate([kr_r[slots], kq_r], axis=0)
+                    v_all = np.concatenate([vr_r[slots], vq_r], axis=0)
+                else:
+                    k_all = kq_r
+                    v_all = vq_r
+                scores = (q_r[r] @ k_all.T) * scale  # [n_q, T]
+                scores -= np.max(scores, axis=-1, keepdims=True)
+                probs = np.exp(scores)
+                probs /= np.sum(probs, axis=-1, keepdims=True)
+                ref[r] = probs @ v_all
+
+            max_err = float(np.max(np.abs(got - ref)))
+            assert max_err < 1e-2, f"ctx_len={ctx_len} n_splits={n_splits}: max_err={max_err}"
+            # Cosine similarity across all M*n_q*D elements > 0.99995
+            cos = float(np.dot(got.ravel(), ref.ravel()) / (np.linalg.norm(got) * np.linalg.norm(ref)))
+            assert cos > 0.99995, f"ctx_len={ctx_len} n_splits={n_splits}: cos={cos}"
+
 
 
 

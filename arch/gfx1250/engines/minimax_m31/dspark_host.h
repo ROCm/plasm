@@ -91,8 +91,8 @@ typedef struct __attribute__((packed)) {
     uint32_t query_start_pos;
     uint32_t window;
     uint32_t ring_mask;
-    uint32_t reserved;
-    uint64_t reserved2;
+    uint32_t n_splits;
+    uint64_t partials_ptr;
     uint64_t reserved3;
 } DsparkAttnKernarg;
 

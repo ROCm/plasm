@@ -48,7 +48,9 @@
 #define DS_CTX_IB_BYTES     4096u
 #define DS_BB_IB_BYTES      8192u
 #define DS_CTX_IB_PKTS      12u
-#define DS_BB_IB_PKTS       54u
+#define DS_BB_IB_PKTS       59u
+#define DS_ATTN_SPLITS      32u
+#define DS_ATTN_PART_BYTES  ((uint64_t)DSPARK_K * DS_Q_PER_GPU * DS_ATTN_SPLITS * 528u)
 
 /* Base kernel slot IDs (must match minimax_main.asm) */
 #define DS_KID_EMBED        0u
@@ -135,6 +137,7 @@ typedef struct {
     uint64_t ctx_norm[DS_N_GPUS];
     uint64_t ctx_k[DS_N_GPUS];
     uint64_t ctx_v[DS_N_GPUS];
+    uint64_t attn_partials[DS_N_GPUS];
     uint64_t cos_tab[DS_N_GPUS];
     uint64_t sin_tab[DS_N_GPUS];
     uint64_t pos_buf[DS_N_GPUS];
@@ -485,16 +488,17 @@ static int ds_record_ibs(void) {
             if (!ds_emit_packed(g, 1u, &disp, 0))
                 return -1;
 
-            /* Non-causal 4096-window GQA over [ring_ctx, query_kv] */
+            /* Non-causal 4096-window split-KV GQA (32 splits) + pipelined merge */
             DsparkAttnKernarg aka = {
                 g_attn_out[g], g_q_buf[g], g_ds_rt.ring_k[g][l], g_ds_rt.ring_v[g][l],
                 g_k_buf[g], g_v_buf[g], DSPARK_K, DS_Q_PER_GPU, DS_KV_PER_GPU,
-                0u, 0u, DSPARK_WINDOW, DSPARK_RING_MASK, 0u, 0u, 0u
+                0u, 0u, DSPARK_WINDOW, DSPARK_RING_MASK, DS_ATTN_SPLITS, g_ds_rt.attn_partials[g], 0u
             };
             dspark_pack_attn_dispatch(&disp, &aka);
             uint64_t aka_va = ds_emit_packed(g, 2u, &disp, 0);
             if (!aka_va)
                 return -1;
+            kfd_mgpu_enqueue(g, ds_kdesc(g, 7u), aka_va, DSPARK_K * DS_Q_PER_GPU * 32u, 32u, 0u);
             g_ds_rt.p_bb_attn_ctx[g][l] = (volatile uint32_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, ctx_len));
             g_ds_rt.p_bb_attn_qpos[g][l] = (volatile uint32_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, query_start_pos));
 
@@ -625,6 +629,7 @@ static int ds_ensure_init(void) {
         g_ds_rt.ctx_norm[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_ROW_BYTES, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.ctx_k[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_KV_ROW_BYTES, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.ctx_v[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_KV_ROW_BYTES, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.attn_partials[g] = kfd_mgpu_alloc_vram(g, DS_ATTN_PART_BYTES, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.cos_tab[g] = kfd_mgpu_alloc_vram(g, tab_sz, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.sin_tab[g] = kfd_mgpu_alloc_vram(g, tab_sz, DS_KFD_VRAM_PUBLIC);
         g_ds_rt.pos_buf[g] = kfd_mgpu_alloc_vram(g, DS_POS_BUF_BYTES, DS_KFD_VRAM_PUBLIC);
@@ -636,7 +641,7 @@ static int ds_ensure_init(void) {
         g_ds_rt.ctx_ib[g] = kfd_mgpu_ib_alloc(g, DS_CTX_IB_BYTES);
         g_ds_rt.bb_ib[g] = kfd_mgpu_ib_alloc(g, DS_BB_IB_BYTES);
         if (!g_ds_rt.ctx_fc[g] || !g_ds_rt.ctx_norm[g] || !g_ds_rt.ctx_k[g] || !g_ds_rt.ctx_v[g] ||
-            !g_ds_rt.cos_tab[g] || !g_ds_rt.sin_tab[g] || !g_ds_rt.pos_buf[g] ||
+            !g_ds_rt.attn_partials[g] || !g_ds_rt.cos_tab[g] || !g_ds_rt.sin_tab[g] || !g_ds_rt.pos_buf[g] ||
             !g_ds_rt.karg_base[g] || !g_ds_rt.conf_b_f32[g] || !g_ds_rt.ar_inbox[g] ||
             !g_ds_rt.mk_inbox[g] || !g_ds_rt.mk_wgsync[g] || !g_ds_rt.ctx_ib[g] || !g_ds_rt.bb_ib[g])
             return -1;

@@ -92,7 +92,7 @@ KERNELS += k_aux_capture_bf16
 endif
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 ifeq ($(DSPARK),1)
-DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin k_rmsnorm_gemma_tile64.bin)
+DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_attn_merge.bin k_dspark_markov_conf.bin k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin k_rmsnorm_gemma_tile64.bin)
 KERNEL_BINS += $(DSPARK_DRAFT_BINS)
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_swigluoai k_allreduce_8gpu_res,$(KERNELS))
 else

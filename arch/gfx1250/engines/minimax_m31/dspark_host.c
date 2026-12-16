@@ -77,8 +77,9 @@ void dspark_pack_rope_ring_dispatch(DsparkDispatch *out, const DsparkRopeRingKer
 
 void dspark_pack_attn_dispatch(DsparkDispatch *out, const DsparkAttnKernarg *ka) {
     dspark_zero_bytes(out, (uint32_t)sizeof(*out));
+    uint32_t splits = ka->n_splits ? ka->n_splits : 1u;
     out->kind = DSPARK_KERN_ATTN_4096;
-    out->grid_x = ka->M * ka->n_q * 32u;
+    out->grid_x = ka->M * ka->n_q * splits * 32u;
     out->block_x = 32u;
     out->lds_bytes = 0u;
     out->ka_size = (uint32_t)sizeof(*ka);

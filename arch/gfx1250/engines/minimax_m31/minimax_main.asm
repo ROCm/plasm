@@ -335,8 +335,9 @@ dspark_draft_code:
     DS_BIN 4, "k_gemm_mxfp8_bf16.bin"
     DS_BIN 5, "k_gemm_mxfp8_swiglu.bin"
     DS_BIN 6, "k_rmsnorm_gemma_tile64.bin"
-    times (7*KSLOT_SIZE - ($-dspark_draft_code)) db 0
-%define DSPARK_CODE_ALLOC (7*KSLOT_SIZE + 4096)
+    DS_BIN 7, "k_dspark_attn_merge.bin"
+    times (8*KSLOT_SIZE - ($-dspark_draft_code)) db 0
+%define DSPARK_CODE_ALLOC (8*KSLOT_SIZE + 4096)
 g_dspark_prefill_off: dq KCODE_TOTAL
 %endif
 
@@ -2529,7 +2530,7 @@ _start:
     cmp r12d,N_GPUS
     jb .code_rank
 %ifdef MM_DSPARK
-    ; Upload the 7 DSpark draft kernels (B20 + B18 + 64-row RMSNorm) + guard page to each GPU.
+    ; Upload the 8 DSpark draft kernels (B20 + split-KV merge + B18 + 64-row RMSNorm) + guard page to each GPU.
     xor r12d,r12d
 .ds_code_rank:
     mov edi,r12d
@@ -2542,7 +2543,7 @@ _start:
     mov [rcx + r12*8],rax
     mov rdi,rax
     lea rsi,[dspark_draft_code]
-    mov ecx,(7 * KSLOT_SIZE) / 8
+    mov ecx,(8 * KSLOT_SIZE) / 8
     rep movsq
     xor eax,eax
     mov ecx,4096 / 8
@@ -2551,7 +2552,7 @@ _start:
     lea rcx,[g_dspark_kcode_base]
     mov rdi,[rcx + r12*8]
     lea rsi,[dspark_draft_code]
-    mov ecx,(7 * KSLOT_SIZE) / 8
+    mov ecx,(8 * KSLOT_SIZE) / 8
     repe cmpsq
     jne .code_err
     inc r12d
