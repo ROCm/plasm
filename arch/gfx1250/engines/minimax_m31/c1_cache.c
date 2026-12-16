@@ -511,10 +511,20 @@ static int c1_copy_ensure_init(void) {
 }
 
 static void c1_write_ka(uint64_t ka_va, const C1KaPrefixCopy *src) {
-    volatile uint64_t *d = (volatile uint64_t *)(uintptr_t)ka_va;
-    const uint64_t *s = (const uint64_t *)src;
-    for (uint32_t i = 0u; i < sizeof(C1KaPrefixCopy) / 8u; i++)
-        d[i] = s[i];
+    volatile C1KaPrefixCopy *d = (volatile C1KaPrefixCopy *)(uintptr_t)ka_va;
+    d->src_base0 = src->src_base0;
+    d->dst_base0 = src->dst_base0;
+    d->src_base1 = src->src_base1;
+    d->dst_base1 = src->dst_base1;
+    d->src_base2 = src->src_base2;
+    d->dst_base2 = src->dst_base2;
+    d->layer_stride_b = src->layer_stride_b;
+    d->n_chunks = src->n_chunks;
+    d->n_layers = src->n_layers;
+    d->start_row = src->start_row;
+    d->total_rows = src->total_rows;
+    d->chunk_rows = src->chunk_rows;
+    d->reserved = src->reserved;
 }
 
 int c1_kv_copy_prefix_gpu(const C1CachePlan *plan) {
