@@ -517,7 +517,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      20, 56, 30
     R4_S_ADD_CO_U32      47, 57, 30
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     27, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
     R4_S_MOV_B32_LIT     28, 0x05040100             ; perm sel: combine two u16 pairs
     R4_S_MOV_B32_LIT     29, 0xFF800000             ; -inf
     R4_S_MOV_B32_LIT     63, 0x7FFFFFFF             ; abs mask
