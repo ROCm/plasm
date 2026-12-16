@@ -640,6 +640,8 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
     static uint32_t g_ib_rec_calls[4];
     static uint32_t g_sys_count[4];
     static uint32_t g_ar_cur_slots[32];
+    static uint32_t g_ar_recorded[4], g_ar_invalid;
+    static uint64_t g_ar_end[4];
     static uint32_t g_ar_n;
     static uint32_t g_attn_ctx_lens[64];
     static uint32_t g_attn_qstarts[64];
@@ -689,6 +691,19 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
 
     static void mock_emit(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds, int is_sys) {
         if (g_rec_on[gpu]) {
+            if (g_ar_end[gpu] && ka < g_ar_end[gpu])
+                g_ar_invalid = 1;
+            g_ar_end[gpu] = 0;
+            if (desc == g_kcode_va[gpu] + g_dspark_prefill_off + 15u * 4096u) {
+                const uint64_t *args = (const uint64_t *)(uintptr_t)ka;
+                g_ar_recorded[gpu]++;
+                if (gx != 8u * 256u || bx != 256u || lds != 32u)
+                    g_ar_invalid = 1;
+                for (unsigned i = 14; i < 22; ++i)
+                    if (args[i] != 0)
+                        g_ar_invalid = 1;
+                g_ar_end[gpu] = ka + 176u;
+            }
             uint8_t *p = (uint8_t *)(uintptr_t)(g_rec_va[gpu] + (uint64_t)g_rec_dw[gpu] * 4u);
             memset(p, 0, 64u);
             *(uint16_t *)(p + 0x00) = is_sys ? 0x1502u : 0x0B02u;
@@ -789,7 +804,11 @@ def test_dspark_draft_c_dispatch_plan_and_sincos():
         /* Call 1: ctx_count = 3, query_start_pos = 131072 -> 66 packets/rank via 2 IB replays */
         if (forward_dspark_draft_7(42u, 131069u, 3u, 131072u, 0u, 2u, 98304u, dt, cf, to) != 0)
             return -1;
-        for (uint32_t g = 0; g < 4u; ++g) out_counts[g] = g_pkt_count[g];
+        for (uint32_t g = 0; g < 4u; ++g) {
+            if (g_ar_invalid || g_ar_recorded[g] != 10u)
+                return -6;
+            out_counts[g] = g_pkt_count[g];
+        }
         out_ib_stats[0] = g_ib_calls[0];
         out_ib_stats[1] = g_live_direct[0];
         out_ib_stats[2] = g_ctx_rope_gx[0];
