@@ -13,6 +13,10 @@ _Static_assert(sizeof(Context) == 256 && offsetof(Context, write) == 0x48, "GpuC
 extern Context g_gpus[];
 extern unsigned g_n_gpus, g_n_prompt;
 extern unsigned forward_prompt(const unsigned *, unsigned);
+#if MM_DSPARK
+extern int forward_verify_8(const unsigned *, unsigned, unsigned *);
+static unsigned in_verify_8;
+#endif
 
 static Packet rings[RANKS][RING];
 static uint64_t queues[RANKS][17], signals[RANKS][2];
@@ -186,7 +190,11 @@ static unsigned check_rank(unsigned g) {
         CHECK(first->code != other->code);
     }
     unsigned rows = first->grid / 1536;
+#if MM_DSPARK
+    if(MM_CHUNK_PREFILL && !in_verify_8 && position+64<g_n_prompt) {
+#else
     if(MM_CHUNK_PREFILL && position+64<g_n_prompt) {
+#endif
         CHECK(rows==64);
         check_tile(ctx,start,count,g);
         ctx->queued=0;
@@ -196,11 +204,24 @@ static unsigned check_rank(unsigned g) {
     CHECK(rows == 1 || rows == ROWS);
     // A cached prefix can end anywhere. Each prefill packet must use
     // one split count and leave the final prompt row for the scalar head.
-    unsigned expected = position + ROWS < g_n_prompt && position % 32 <= 32 - ROWS ? ROWS : 1;
-    CHECK(rows == expected);
-    CHECK(position / 32 == (position + rows - 1) / 32);
-    unsigned completed = position / 128;
-    unsigned splits = completed < 16 ? position / 32 + 1 : 61 + (position % 128) / 32;
+#if MM_DSPARK
+    if (in_verify_8) {
+        if (MM_CHUNK_GQA)
+            CHECK(rows == ROWS);
+        else
+            CHECK(rows == 1 || rows == ROWS);
+    } else
+#endif
+    {
+        unsigned expected = position + ROWS < g_n_prompt && position % 32 <= 32 - ROWS ? ROWS : 1;
+        CHECK(rows == expected);
+        CHECK(position / 32 == (position + rows - 1) / 32);
+    }
+    unsigned last_pos = position + rows - 1;
+    unsigned completed = last_pos / 128;
+    unsigned splits_lo = position < 2048 ? position / 32 + 1 : 61 + (position % 128) / 32;
+    unsigned splits_hi = last_pos < 2048 ? last_pos / 32 + 1 : 61 + (last_pos % 128) / 32;
+    unsigned splits = splits_lo > splits_hi ? splits_lo : splits_hi;
     unsigned plans = 0;
     unsigned score = 0, topk = 0, gqa = 0, ar = 0, rope = 0, aux_taps = 0;
     uint32_t *attention = NULL, *qk = NULL, *index = NULL;
@@ -449,5 +470,22 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
         }
     }
     CHECK(steps > (MM_CHUNK_PREFILL ? 250u : 800u) && wraps > RANKS);
+#if MM_DSPARK
+    // Verify forward_verify_8 handles 32-token split, 128-token block, and 2048
+    // dense->sparse crossings in ONE 8-row replay when MM_CHUNK_GQA is enabled.
+    const unsigned v_pos[] = {0, 28, 31, 124, 2044, 2047, 2048, 2076, 8188, 8191, 8192, 32764};
+    unsigned v_toks[ROWS] = {10, 20, 30, 40, 50, 60, 70, 80};
+    unsigned v_out[ROWS] = {0};
+    in_verify_8 = 1;
+    for (unsigned i = 0; i < sizeof(v_pos) / sizeof(*v_pos); i++) {
+        position = v_pos[i];
+        unsigned before = steps;
+        CHECK(forward_verify_8(v_toks, position, v_out) == 0);
+        CHECK(position == v_pos[i] + ROWS);
+        if (MM_CHUNK_GQA)
+            CHECK(steps == before + 1);
+    }
+    in_verify_8 = 0;
+#endif
     return 0;
 }

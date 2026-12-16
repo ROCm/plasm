@@ -1019,5 +1019,136 @@ def test_dspark_draft_c_prompt_tail_multi_chunk_wrap():
         assert out_n[1] == 64 and out_sum[1] == 4096
 
 
+def test_verify8_split_and_block_crossing_rocjitsu():
+    """Run compiled k_index_score_prefill, k_index_topk_prefill, k_gqa_chunk, and
+    k_gqa_merge_chunk in Mirage ROCjitsu across 32-split, 128-block, and 2048
+    dense->sparse transitions in a single 8-row pass."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_VERIFY8_BUILD", str(HERE / "build")))
+    req = [
+        build_dir / f
+        for f in (
+            "k_index_score_prefill.bin",
+            "k_index_topk_prefill.bin",
+            "k_gqa_chunk.bin",
+            "k_gqa_merge_chunk.bin",
+        )
+    ]
+    if not all(p.exists() for p in req):
+        pytest.skip("Missing compiled 8-row chunk GQA / indexer binaries (build with CHUNK_GQA=1 DSPARK=1)")
+
+    rows = 8
+    n_q = 16
+    n_kv = 1
+    head_dim = 128
+    row_stride_elems = 6144
+    max_tokens = 2304  # covers up to pos 2179 (18 blocks)
+
+    # Zero Q and K -> uniform attention weights over attended tokens.
+    # Block 0 has V = 2.0, all other blocks have V = 1.0.
+    # Index Q has d0 = 1.0, Index K has d0 = block_id -> block score == float(block_id),
+    # so sparse attention (complete >= 16) selects the top 15 blocks (dropping block 0 -> out == 1.0)
+    # whereas dense attention (complete < 16) includes block 0 (-> out == 1.0 + 128/(pos + 1)).
+    q_arr = np.zeros((rows, row_stride_elems), dtype=np.uint16)
+    iq_arr = np.zeros((rows, row_stride_elems), dtype=np.uint16)
+    iq_arr[:, 0] = _f32_to_bf16(np.ones(rows, dtype=np.float32))
+
+    k_arr = np.zeros((max_tokens, head_dim), dtype=np.uint16)
+    v_f32 = np.ones((max_tokens, head_dim), dtype=np.float32)
+    v_f32[:128, :] = 2.0
+    v_arr = _f32_to_bf16(v_f32)
+
+    ik_f32 = np.zeros((max_tokens, head_dim), dtype=np.float32)
+    ik_f32[:, 0] = (np.arange(max_tokens) // 128).astype(np.float32)
+    ik_arr = _f32_to_bf16(ik_f32)
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_score = kfd.load_kernel(build_dir / "k_index_score_prefill.bin")
+        k_topk = kfd.load_kernel(build_dir / "k_index_topk_prefill.bin")
+        k_gqa = kfd.load_kernel(build_dir / "k_gqa_chunk.bin")
+        k_merge = kfd.load_kernel(build_dir / "k_gqa_merge_chunk.bin")
+
+        b_out = kfd.alloc(rows * row_stride_elems * 2)
+        b_q = kfd.alloc(q_arr.nbytes); b_q.write_array(q_arr)
+        b_k = kfd.alloc(k_arr.nbytes); b_k.write_array(k_arr)
+        b_v = kfd.alloc(v_arr.nbytes); b_v.write_array(v_arr)
+        b_iq = kfd.alloc(iq_arr.nbytes); b_iq.write_array(iq_arr)
+        b_ik = kfd.alloc(ik_arr.nbytes); b_ik.write_array(ik_arr)
+        b_partials = kfd.alloc(rows * 64 * n_q * 528)
+        b_blocks = kfd.alloc(rows * 64)
+        b_scores = kfd.alloc(rows * 8192 * 4)
+        b_meta = kfd.alloc(rows * 16)
+        b_err = kfd.alloc(64)
+
+        def splits_for(p: int) -> int:
+            return (p // 32 + 1) if p < 2048 else (61 + (p % 128) // 32)
+
+        for start_pos in (28, 2044, 2076, 2172):
+            last_pos = start_pos + rows - 1
+            grid_splits = max(splits_for(start_pos), splits_for(last_pos))
+            max_blocks = last_pos // 128
+            score_groups = max_blocks if max_blocks >= 16 else 1
+
+            meta = np.zeros((rows, 4), dtype=np.uint32)
+            for r in range(rows):
+                p = start_pos + r
+                meta[r] = (p, 0, p // 128, splits_for(p))
+            b_meta.write_array(meta)
+            b_err.write_array(np.zeros(16, dtype=np.uint32))
+            b_out.write_array(np.full(rows * row_stride_elems, 0xBF80, dtype=np.uint16))
+            b_blocks.write_array(np.full(rows * 16, 0xFFFFFFFF, dtype=np.uint32))
+            b_scores.write_array(np.full(rows * 8192, -1.0, dtype=np.float32))
+
+            ka_idx = struct.pack(
+                "<QQQQIIIIQQQQQQ",
+                b_out.va, b_q.va, b_k.va, b_v.va,
+                start_pos, n_q, n_kv, grid_splits,
+                b_partials.va, b_blocks.va, b_iq.va, b_ik.va, b_scores.va, b_err.va,
+            )
+            ka_gqa = struct.pack(
+                "<QQQQQQQQQIIIIII",
+                b_out.va, b_q.va, b_k.va, b_v.va,
+                b_partials.va, b_blocks.va, b_meta.va, 0,
+                b_err.va, rows, n_q, n_kv, grid_splits, row_stride_elems * 2, 0,
+            )
+
+            kfd.dispatch(k_score, ka_idx, grid_x=rows * score_groups * 256, block_x=256, lds_bytes=32)
+            kfd.dispatch(k_topk, ka_idx, grid_x=rows * 256, block_x=256, lds_bytes=64)
+            kfd.dispatch(k_gqa, ka_gqa, grid_x=rows * grid_splits * n_q * 32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_merge, ka_gqa, grid_x=rows * n_q * 32, block_x=32, lds_bytes=0)
+
+            err_val = int(b_err.read_array(np.uint32, 1)[0])
+            assert err_val == 0, f"start_pos={start_pos}: GQA reported invalid block error!"
+
+            got_scores = b_scores.read_array(np.float32, rows * 8192).reshape(rows, 8192)
+            got_blocks = b_blocks.read_array(np.uint32, rows * 16).reshape(rows, 16)
+            got_out = _bf16_to_f32(
+                b_out.read_array(np.uint16, rows * row_stride_elems).reshape(rows, row_stride_elems)
+            )
+            for r in range(rows):
+                p = start_pos + r
+                comp = p // 128
+                if comp >= 16:
+                    exp_sc = np.arange(comp, dtype=np.float32)
+                    assert np.array_equal(got_scores[r, :comp], exp_sc), (
+                        f"start_pos={start_pos} row={r} scores mismatch"
+                    )
+                    exp_blks = [comp - 1 - i for i in range(15)] + [comp]
+                    assert got_blocks[r].tolist() == exp_blks, (
+                        f"start_pos={start_pos} row={r} blocks {got_blocks[r].tolist()} != {exp_blks}"
+                    )
+                    expected = 1.0
+                else:
+                    expected = 1.0 + min(128, p + 1) / float(p + 1)
+                row_vals = got_out[r, : n_q * head_dim]
+                max_err = float(np.max(np.abs(row_vals - expected)))
+                assert max_err < expected * 0.005, (
+                    f"start_pos={start_pos} row={r} (p={p}, comp={comp}): max_err={max_err} vs exp={expected}"
+                )
+
+
+
 
 

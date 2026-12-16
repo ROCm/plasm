@@ -57,8 +57,10 @@ static inline void check_gqa_args(const uint32_t *a, const uint32_t *index, unsi
     const uint32_t *meta = (const uint32_t *)address(a, 48);
     CHECK(meta);
     for (unsigned r = 0; r < rows; ++r, meta += 4) {
-        CHECK(meta[0] == index[8] + r && meta[1] == 0);
-        CHECK(meta[2] == meta[0] / 128 && meta[3] == a[21]);
+        unsigned p = index[8] + r;
+        unsigned exp_splits = p < 2048 ? (p / 32 + 1) : (61 + (p % 128) / 32);
+        CHECK(meta[0] == p && meta[1] == 0);
+        CHECK(meta[2] == p / 128 && meta[3] == exp_splits);
     }
 }
 

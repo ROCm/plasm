@@ -12,9 +12,16 @@ times (256 - 64) db 0
     R4_S_LOAD_B128 8, 0, 64
     R4_S_LOAD_B64 12, 0, 80
     R4_S_WAIT_KMCNT 0
+%ifdef MM_PREFILL
+    R4_S_ADD_CO_U32 4, 4, 3
+%endif
     R4_S_LSHR_B32 4, 4, R_IMM(7)
     R4_S_CMP_LT_U32 4, R_IMM(16)
     R4_S_CBRANCH_SCC1 .done
+%ifdef MM_PREFILL
+    R4_S_CMP_LT_U32 2, 4
+    R4_S_CBRANCH_SCC0 .done
+%endif
     MM_ADVANCE MM_ROW_BYTES, 8
     MM_ADVANCE MM_SCORE_BYTES, 12
     R4_S_LSHL_B32 5, 2, R_IMM(14+ACT_SHIFT)

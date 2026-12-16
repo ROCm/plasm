@@ -1850,19 +1850,42 @@ forward_one_token:
 .short_grid:
 %endif
     ; Update the recorded grid only at 32-position boundaries or cache jumps.
+    ; When MM_CHUNK_GQA is active on the 8-row stream, a row group may cross a
+    ; 32-token split, 128-token block, or 2048 dense->sparse transition: size
+    ; the grid to max(splits(start), splits(last)) and full_blocks(last).
     mov edx,esi
     shr edx,5
     inc edx
-    mov r10d,esi
-    shr r10d,7
-    cmp r10d,16
-    jb .dense
-    ; Fifteen complete blocks and 1..4 splits of the causal block.
+    mov eax,esi
+    shr eax,7
+    cmp eax,16
+    jb .lo_done
     dec edx
     and edx,3
     add edx,61
-    jmp .grid
-.dense:
+.lo_done:
+    mov r10d,eax
+%ifdef MM_CHUNK_GQA
+    cmp byte [g_prefill],0
+    je .hi_done
+    lea eax,[esi + MM_ROWS - 1]
+    mov r8d,eax
+    shr r8d,5
+    inc r8d
+    shr eax,7
+    mov r10d,eax
+    cmp eax,16
+    jb .hi_cmp
+    dec r8d
+    and r8d,3
+    add r8d,61
+.hi_cmp:
+    cmp r8d,edx
+    cmova edx,r8d
+.hi_done:
+%endif
+    cmp r10d,16
+    jae .grid
     mov r10d,1
 .grid:
     cmp r10d,[g_last_block]
@@ -1913,7 +1936,6 @@ forward_one_token:
     mov [rdi],rax
     shr eax,7
     mov [rdi+8],eax
-%ifdef MM_CHUNK_PREFILL
     lea edx,[rsi+rcx]
     shr edx,5
     cmp eax,16
@@ -1922,7 +1944,6 @@ forward_one_token:
     add edx,60
 .meta_dense:
     inc edx
-%endif
     mov [rdi+12],edx
     add rdi,16
     inc ecx
@@ -2023,10 +2044,12 @@ forward_verify_8:
     mov r13d,esi                ; start_pos
     mov r14,rdx                 ; out_argmax[8]
 
+%ifndef MM_CHUNK_GQA
     mov eax,r13d
     and eax,31
     cmp eax,32 - MM_ROWS
     ja .split_cross
+%endif
 
     ; Fast path: single 8-row IB replay (body + aux capture + 8-row head + argmax).
     mov byte [g_prefill],1
