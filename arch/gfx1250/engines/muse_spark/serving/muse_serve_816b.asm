@@ -150,6 +150,9 @@ extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_sync_all
+%ifdef CB_WTRACE
+extern wtrace_asm_step_boundary
+%endif
 
 ; --- Externs from http_epoll.o ---
 extern plasm_http_listen_tcp
@@ -3690,6 +3693,9 @@ sv_cb_run_engine:
     call    sv_defer_flush          ; no-op unless SSE writes were deferred and no draft ran
     cmp     dword [sv_stop_flag], 0
     jne     .cb_done
+%ifdef CB_WTRACE
+    call    wtrace_asm_step_boundary
+%endif
 
     ; 1. Non-blocking epoll poll + admit any newly arrived CONN_QUEUED requests!
     PROF_HOST prof_host_begin, kps_http

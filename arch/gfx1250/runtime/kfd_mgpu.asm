@@ -209,12 +209,34 @@ global kfd_mgpu_enqueue_csbar
 global kfd_mgpu_set_csbar_mode
 global kfd_mgpu_kick_all
 global kfd_mgpu_sync_all
+global kfd_mgpu_now_ns
+global kfd_mgpu_sync_all_ts
 global kfd_mgpu_ib_alloc
 global kfd_mgpu_ib_begin
 global kfd_mgpu_ib_end
 global kfd_mgpu_enqueue_ib
 global kfd_mgpu_enqueue_ib_all_split
 global kfd_mgpu_fini
+global kp_clock
+%ifdef CB_WTRACE
+global wtrace_asm_prof_host_begin
+global wtrace_asm_prof_host_end
+global wtrace_asm_prof_host_mark
+global wtrace_asm_register_kernel
+global wtrace_asm_register_ka_range
+global wtrace_asm_step_boundary
+extern g_wtrace_on
+extern wtrace_init
+extern wtrace_on_enqueue
+extern wtrace_host_begin
+extern wtrace_host_end
+extern wtrace_host_mark
+extern wtrace_register_kernel
+extern wtrace_register_ka_range
+extern wtrace_step_boundary
+extern wtrace_fini
+extern wtrace_fault_hold
+%endif
 
 m_parse_u32:
     xor eax,eax
@@ -400,7 +422,11 @@ kfd_mgpu_init:
     cmp edi,MGPU_MAX_GPUS
     jg .bad_n
     mov [g_n_gpus],edi
+%ifdef CB_WTRACE
+    xor eax,eax                 ; hard-disable PLASM_KPROF in CB_WTRACE builds
+%else
     call prof_init              ; eax = 1 if PLASM_KPROF asks for profiling
+%endif
     mov [kp_want],eax
     mov [kp_qprop],eax
     test eax,eax
@@ -796,6 +822,18 @@ kfd_mgpu_init:
     je .ok_noprof
     call kp_setup
 .ok_noprof:
+%ifdef CB_WTRACE
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    mov edi,[g_n_gpus]
+    call wtrace_init
+    mov rsp,rbp
+    pop rbp
+    movsxd rax,eax
+    test rax,rax
+    js .ret                     ; fail-closed if wtrace_init returned negative error
+%endif
     xor eax,eax
     jmp .ret
 .bad_n: mov rax,-100
@@ -1187,6 +1225,11 @@ kfd_mgpu_enqueue:
     cmp dword [g_prof_on],0
     jne .prof_hook
 .prof_back:
+%ifdef CB_WTRACE
+    cmp dword [g_wtrace_on],0
+    jne .wtrace_hook
+.wtrace_back:
+%endif
     ; Release-store header LAST (x86-64 TSO guarantees prior stores are visible)
     mov word  [rbx + 0x00],r11w
 
@@ -1196,6 +1239,48 @@ kfd_mgpu_enqueue:
     pop rbp
     pop rbx
     ret
+
+%ifdef CB_WTRACE
+.wtrace_hook:
+    cmp dword [rbp + GpuCtx.ib_rec_mode],0
+    jne .wtrace_back
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    sub rsp,16
+    mov eax,[g_prof_tag]
+    mov [rsp + 0],rax               ; arg7: tag
+    mov eax,[g_prof_step]
+    mov [rsp + 8],rax               ; arg8: step
+    movzx r9d,r11w
+    shr r9d,8
+    and r9d,PROF_F_BARRIER          ; arg6: flags
+    ; edi=gpu, rsi=code_va, rdx=ka_va, ecx=grid_x, r8d=block_x already in place!
+    call wtrace_on_enqueue
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    jmp .wtrace_back
+%endif
 
 .prof_hook:
     ; Profiling on. IB recording: park the current tag in reserved2 (+0x30) so
@@ -1638,9 +1723,171 @@ kfd_mgpu_sync_all:
     jmp .ok_ret
 
 ; ----------------------------------------------------------------------------
+; kfd_mgpu_now_ns() -> rax = CLOCK_MONOTONIC_RAW nanoseconds
+; ----------------------------------------------------------------------------
+kfd_mgpu_now_ns:
+    sub rsp,24
+    mov edi,4                   ; CLOCK_MONOTONIC_RAW
+    mov rsi,rsp
+    mov eax,228                 ; SYS_clock_gettime
+    syscall
+    mov rax,[rsp]
+    imul rax,rax,1000000000
+    add rax,[rsp + 8]
+    add rsp,24
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_mgpu_sync_all_ts(rdi = uint64_t *out_ns) -> rax (0 ok, -1 timeout, -22 inval)
+; Emits BARRIER_AND_SYS on all GPUs, kicks all together, then polls all GPUs
+; concurrently so out_ns[g] records each GPU's true monotonic completion time.
+; ----------------------------------------------------------------------------
+kfd_mgpu_sync_all_ts:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,8
+
+    test rdi,rdi
+    jz .ts_inval
+    mov ecx,[g_n_gpus]
+    cmp ecx,1
+    jb .ts_inval
+    cmp ecx,MGPU_MAX_GPUS
+    ja .ts_inval
+    mov r12,rdi                 ; out_ns
+
+    xor ebx,ebx
+.ts_emit_lp:
+    cmp ebx,[g_n_gpus]
+    jge .ts_kick
+    mov qword [r12 + rbx*8],0
+    mov eax,ebx
+    shl eax,8
+    lea rbp,[g_gpus]
+    add rbp,rax
+
+    mov rdx,[rbp + GpuCtx.va_sig]
+    mov qword [rdx + AMD_SIG_VALUE],1
+
+    mov r10,[rbp + GpuCtx.wptr_val]
+    mov eax,r10d
+    and eax,MGPU_AQL_RING_MASK
+    shl rax,6
+    mov r8,[rbp + GpuCtx.va_ring]
+    add r8,rax
+
+    mov word  [r8 + 0x02],0
+    mov dword [r8 + 0x04],0
+    mov qword [r8 + 0x08],0
+    mov qword [r8 + 0x10],0
+    mov qword [r8 + 0x18],0
+    mov qword [r8 + 0x20],0
+    mov qword [r8 + 0x28],0
+    mov qword [r8 + 0x30],0
+    mov qword [r8 + 0x38],rdx
+    mov word  [r8 + 0x00],AQL_HDR_BARRIER_AND_SYS
+
+    inc r10
+    mov [rbp + GpuCtx.wptr_val],r10
+    inc ebx
+    jmp .ts_emit_lp
+
+.ts_kick:
+    call kfd_mgpu_kick_all
+%ifdef CB_WTRACE
+    PROF_HOST prof_host_begin, kp_n_wait
+%endif
+    call kfd_mgpu_now_ns
+    mov r14,rax                 ; t_start_ns
+
+    mov ecx,[g_n_gpus]
+    mov r13d,1
+    shl r13d,cl
+    dec r13d                    ; rem_mask = (1 << n_gpus) - 1
+    xor r15d,r15d               ; poll_ctr
+
+.ts_poll:
+    xor ebx,ebx
+.ts_gpu_lp:
+    cmp ebx,[g_n_gpus]
+    jge .ts_chk_done
+    bt r13d,ebx
+    jnc .ts_next_g
+    mov eax,ebx
+    shl eax,8
+    lea rbp,[g_gpus]
+    add rbp,rax
+    mov rdx,[rbp + GpuCtx.va_sig]
+    cmp qword [rdx + AMD_SIG_VALUE],0
+    jne .ts_next_g
+    call kfd_mgpu_now_ns
+    mov [r12 + rbx*8],rax
+    mov dword [rbp + GpuCtx.queued_disps],0
+    btr r13d,ebx
+.ts_next_g:
+    inc ebx
+    jmp .ts_gpu_lp
+
+.ts_chk_done:
+    test r13d,r13d
+    jz .ts_ok
+    pause
+    inc r15d
+    test r15d,1023
+    jnz .ts_poll
+    call kfd_mgpu_now_ns
+    sub rax,r14
+    mov rcx,30000000000         ; 30s wall timeout
+    cmp rax,rcx
+    jb .ts_poll
+    mov rax,-1
+%ifdef CB_WTRACE
+    PROF_HOST prof_host_end, kp_n_wait
+%endif
+    jmp .ts_ret
+
+.ts_inval:
+    mov rax,-22
+    jmp .ts_ret
+
+.ts_ok:
+    lfence
+    xor eax,eax
+%ifdef CB_WTRACE
+    PROF_HOST prof_host_end, kp_n_wait
+%endif
+.ts_ret:
+    add rsp,8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_fini -> destroys all queues and closes fds
 ; ----------------------------------------------------------------------------
 kfd_mgpu_fini:
+%ifdef CB_WTRACE
+    cmp dword [g_wtrace_on],0
+    je .wt_fini_skip
+    call kfd_mgpu_sync_all      ; ensure all GPU wave stores are host-visible before harvest
+    test rax,rax
+    jnz .wt_fini_fault_hold     ; idle hold after a GPU wait timeout: NO harvest, NO teardown, NO exit!
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_fini
+    mov rsp,rbp
+    pop rbp
+.wt_fini_skip:
+%endif
     call prof_fini              ; no-op unless profiling is on
     push rbx
     push r12
@@ -1671,6 +1918,16 @@ kfd_mgpu_fini:
     pop r12
     pop rbx
     ret
+%ifdef CB_WTRACE
+.wt_fini_fault_hold:
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_fault_hold
+    mov rsp,rbp
+    pop rbp
+    ret
+%endif
 
 ; ----------------------------------------------------------------------------
 ; Profiler backend (gfx1250 KFD AQL). Only reached when PLASM_KPROF is set.
@@ -1810,3 +2067,180 @@ kp_clock:
 
 ; Portable profiler core (hardware independent)
 %include "plasm_prof.asm"
+
+%ifdef CB_WTRACE
+; Align-safe, register-preserving trampolines for C wtrace hooks
+wtrace_asm_prof_host_begin:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_host_begin
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+
+wtrace_asm_prof_host_end:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_host_end
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+
+wtrace_asm_prof_host_mark:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_host_mark
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+
+wtrace_asm_register_kernel:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_register_kernel
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+
+wtrace_asm_register_ka_range:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_register_ka_range
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+
+wtrace_asm_step_boundary:
+    pushfq
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rbp,rsp
+    and rsp,-16
+    call wtrace_step_boundary
+    mov rsp,rbp
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    popfq
+    ret
+%endif

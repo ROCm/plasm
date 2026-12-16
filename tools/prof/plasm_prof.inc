@@ -117,6 +117,12 @@ extern prof_host_end
 extern prof_host_mark
 extern prof_flush
 extern prof_getenv
+%ifdef CB_WTRACE
+extern g_wtrace_on
+extern wtrace_asm_prof_host_begin
+extern wtrace_asm_prof_host_end
+extern wtrace_asm_prof_host_mark
+%endif
 %endif
 
 ; --- Engine hook macros -------------------------------------------------------
@@ -135,6 +141,15 @@ extern prof_getenv
 %endmacro
 ; Host ranges: one not-taken branch when profiling is off; all registers kept.
 %macro PROF_HOST 2              ; PROF_HOST prof_host_begin|prof_host_end|prof_host_mark, name_label
+%ifdef CB_WTRACE
+    cmp     dword [g_wtrace_on], 0
+    je      %%wt_skip
+    push    rdi
+    lea     rdi, [%2]
+    call    wtrace_asm_%1
+    pop     rdi
+%%wt_skip:
+%endif
     cmp     dword [g_prof_on], 0
     je      %%skip
     push    rdi

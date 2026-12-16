@@ -18,11 +18,16 @@ class TestEpRemap(unittest.TestCase):
         main = (ENGINE / 'muse_main.asm').read_text()
         # Keep only the parser, its data and string routines. Replace everything
         # from the first shard calculation onward with a distinct success marker.
-        src = main[:main.index('section .text')].replace('extern g_st_dry_run', '')
+        src = (main[:main.index('section .text')]
+               .replace('extern g_st_dry_run', '')
+               .replace('extern muse_step_bench_validate_spec', ''))
         src += """
 g_st_dry_run: resd 1
 section .text
 global _start
+muse_step_bench_validate_spec:
+    xor eax,eax
+    ret
 """
         src += main[main.index('muse_print_str:'):main.index('muse_print_hex64:')]
         src += main[main.index('m_parse_u32:'):main.index('m_verify_loaded_weights:')]

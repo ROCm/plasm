@@ -190,7 +190,12 @@ default rel
 %define CK_XGMI_BARRIER         90
 %define CK_SWIGLU               91
 %define CK_LMHEAD_ARGMAX        92
+%ifdef CB_WTRACE
+%define CK_DF_QUANT_FP8         93
+%define CK_COUNT                94
+%else
 %define CK_COUNT                93
+%endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
 
@@ -269,6 +274,9 @@ extern df_get_l_fp8
 extern df_get_l_sc
 
 extern kfd_mgpu_alloc_vram
+%ifdef CB_WTRACE
+extern wtrace_asm_register_ka_range
+%endif
 extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
@@ -277,6 +285,11 @@ extern kfd_mgpu_enqueue_nobar
 extern kfd_mgpu_enqueue_norel
 extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
+extern kfd_mgpu_now_ns
+extern kfd_mgpu_sync_all_ts
+extern g_bench_n_layers
+extern g_step_bench_active
+extern cb_bench_ts_mode
 
 section .rodata
 %defstr CB_REQS_TEXT CB_MAX_REQS
@@ -307,6 +320,10 @@ m_prof_sub_tags:
 
 s_cb_dir1:          db 'serving/build/',0
 s_cb_dir2:          db 'build/',0
+%ifdef CB_WTRACE
+s_cb_dir_trace:     db 'serving/build/trace/',0
+kn_cb_df_quant:     db 'k_df_quant_act_bf16_to_fp8.bin',0
+%endif
 
 ; Serving CB + Prefill kernels (0..18)
 kn_cb_0:            db 'k_cb_embed_lookup.bin',0
@@ -436,6 +453,12 @@ cb_kname_tbl:
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
+%ifdef CB_WTRACE
+    dq kn_cb_df_quant
+%endif
+%if ($-cb_kname_tbl) != CK_COUNT*8
+    %error kernel table length mismatch
+%endif
 
 section .bss
 alignb 64
@@ -443,6 +466,24 @@ cb_inited:          resd 1
 cb_barrier_step:    resd 1
 cb_barrier_flags:   resq 1          ; 4 KiB coherent GTT
 cb_shared_meta:     resq 1          ; 512 KiB coherent GTT
+global cb_shared_meta
+global cb_fwd_entry_ns, cb_step_t0_ns, cb_step_gpu_ns, cb_emb_gpu_ns
+global cb_layer_t0_ns, cb_attn_gpu_ns, cb_attn_done_ns, cb_layer_gpu_ns
+global cb_df_emb_gpu_ns, cb_df_grp_t0_ns, cb_df_grp_gpu_ns, cb_df_lm_t0_ns, cb_df_lm_gpu_ns
+alignb 64
+cb_fwd_entry_ns:    resq 1
+cb_step_t0_ns:      resq 1
+cb_step_gpu_ns:     resq CB_MAX_GPUS
+cb_emb_gpu_ns:      resq CB_MAX_GPUS
+cb_layer_t0_ns:     resq MS_N_LAYER
+cb_attn_gpu_ns:     resq (MS_N_LAYER * CB_MAX_GPUS)
+cb_attn_done_ns:    resq MS_N_LAYER
+cb_layer_gpu_ns:    resq (MS_N_LAYER * CB_MAX_GPUS)
+cb_df_emb_gpu_ns:   resq CB_MAX_GPUS
+cb_df_grp_t0_ns:    resq (DF_N_LAYER * 8)
+cb_df_grp_gpu_ns:   resq (DF_N_LAYER * 8 * CB_MAX_GPUS)
+cb_df_lm_t0_ns:     resq 1
+cb_df_lm_gpu_ns:    resq CB_MAX_GPUS
 cb_argmax_vals:     resq 1          ; 32 KiB coherent GTT (8 * 1024 * 4)
 cb_argmax_ids:      resq 1          ; 32 KiB coherent GTT (8 * 1024 * 4)
 cb_ep_remap_gpu:    resq 1          ; 16 KiB coherent GTT (62 * 256)
@@ -521,6 +562,9 @@ cb_alloc_ka:
     mov     edx, esi
     add     edx, 63
     and     edx, ~63
+%ifdef CB_WTRACE
+    add     edx, 64
+%endif
     lea     r9, [rcx + rdx]
     cmp     r9, CB_KA_POOL_SZ
     jbe     .ok
@@ -530,6 +574,11 @@ cb_alloc_ka:
     mov     [r8 + CbGpuWs.ka_cursor], r9
     mov     rax, [r8 + CbGpuWs.kernargs]
     add     rax, rcx
+%ifdef CB_WTRACE
+    mov     qword [rax + 48], 0
+    mov     qword [rax + 56], 0
+    add     rax, 64
+%endif
     ret
 
 ; cb_reset_ka
@@ -798,6 +847,23 @@ cb_load_kern_one:
     je      .name_ok
     lea     r12, [kn_cb_33_remap]
 .name_ok:
+%ifdef CB_WTRACE
+    ; Trace build: load ALL cb_kname_tbl entries strictly from serving/build/trace/, NO fallback.
+    lea     rdi, [cb_path_buf]
+    lea     rsi, [s_cb_dir_trace]
+    call    cb_strcat
+    mov     rdi, rax
+    mov     rsi, r12
+    call    cb_strcat
+    lea     rdi, [cb_path_buf]
+    xor     esi, esi
+    xor     edx, edx
+    mov     eax, SYS_open
+    syscall
+    test    rax, rax
+    jns     .opened
+    jmp     .err_open
+%else
     cmp     edi, CK_SERVING_COUNT
     jge     .try_kern_dir
 
@@ -871,6 +937,7 @@ cb_load_kern_one:
     test    rax, rax
     jns     .opened
 
+%endif
 .err_open:
     lea     rdi, [m_cb_kern_err]
     call    muse_print_str
@@ -1397,6 +1464,12 @@ muse_cb_init:
     jz      .fail_oom
     mov     [rbp + CbGpuWs.kernargs], rax
     mov     qword [rbp + CbGpuWs.ka_cursor], 0
+%ifdef CB_WTRACE
+    mov     edi, ebx
+    mov     rsi, rax
+    lea     rdx, [rax + CB_KA_POOL_SZ]
+    call    wtrace_asm_register_ka_range
+%endif
 
     inc     ebx
     jmp     .gpu_lp
@@ -2160,7 +2233,12 @@ cb_disp_quant_bf16_to_fp8:
     mov     [rsp + 4], r9d
 
     mov     edi, ebx
+%ifdef CB_WTRACE
+    mov     esi, CK_DF_QUANT_FP8
+    call    cb_get_kern
+%else
     call    df_get_fp8_quant_kern
+%endif
     mov     r15, rax
 
     mov     edi, ebx
@@ -3357,10 +3435,10 @@ cb_ag_postffn_tail_bf16:
     call    st_get_layer
     mov     r15, rax
 
-    ; Next layer's input_layernorm (or 0 if il == MS_N_LAYER - 1)
+    ; Next layer's input_layernorm (or 0 if il == g_bench_n_layers - 1)
     mov     qword [rsp + 0], 0
     lea     esi, [r13d + 1]
-    cmp     esi, MS_N_LAYER
+    cmp     esi, [g_bench_n_layers]
     jge     .no_next
     mov     edi, ebx
     call    st_get_layer
@@ -3449,7 +3527,7 @@ cb_ag_postffn_tail_bf16_nopush:
 
     mov     qword [rsp + 0], 0
     lea     esi, [r13d + 1]
-    cmp     esi, MS_N_LAYER
+    cmp     esi, [g_bench_n_layers]
     jge     .no_next
     mov     edi, ebx
     call    st_get_layer
@@ -3640,7 +3718,7 @@ cb_ag_postffn_tail_4wg_tp4:
 
     mov     qword [rsp + 0], 0
     lea     esi, [r13d + 1]
-    cmp     esi, MS_N_LAYER
+    cmp     esi, [g_bench_n_layers]
     jge     .ag4w_no_next
     mov     edi, ebx
     call    st_get_layer
@@ -3959,6 +4037,11 @@ muse_cb_forward_816b:
     ; [rsp+40] = sm_base (cb_shared_meta)
     mov     [rsp + 0], rdi
 
+    cmp     dword [g_step_bench_active], 0
+    je      .sb_no_entry_ts
+    call    kfd_mgpu_now_ns
+    mov     [cb_fwd_entry_ns], rax
+.sb_no_entry_ts:
     call    muse_cb_init
     test    eax, eax
     js      .ret
@@ -4074,6 +4157,11 @@ muse_cb_forward_816b:
 
     call    cb_reset_ka
 
+    cmp     dword [g_step_bench_active], 0
+    je      .sb_no_t0
+    call    kfd_mgpu_now_ns
+    mov     [cb_step_t0_ns], rax
+.sb_no_t0:
     ; --- Stage 0: Embed Lookup + Weightless Embed RMSNorm ---
 %ifdef CB_PROFILE
     cmp     dword [rsp + 8], 6
@@ -4149,14 +4237,28 @@ muse_cb_forward_816b:
     inc     ebx
     jmp     .emb_g
 
-    ; --- Stage 1: 62 Transformer Layers (ZERO host syncs!) ---
+    ; --- Stage 1: Transformer Layers (g_bench_n_layers, default 62) ---
 .layers_start:
+    cmp     dword [cb_bench_ts_mode], 0
+    je      .sb_emb_kick
+    lea     rdi, [cb_emb_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    jmp     .sb_emb_done
+.sb_emb_kick:
     ; Kick embedding + initial RMSNorm immediately so GPUs start executing while CPU dispatches L0..L7
     call    kfd_mgpu_kick_all
-    xor     r14d, r14d              ; il = 0..61
+.sb_emb_done:
+    xor     r14d, r14d              ; il = 0..g_bench_n_layers-1
 .layer_lp:
-    cmp     r14d, MS_N_LAYER
+    cmp     r14d, [g_bench_n_layers]
     jge     .final_stage
+    cmp     dword [cb_bench_ts_mode], 0
+    je      .sb_no_lt0
+    call    kfd_mgpu_now_ns
+    mov     [cb_layer_t0_ns + r14*8], rax
+.sb_no_lt0:
     PROF_LAYER r14b
 %ifdef CB_PROFILE
     cmp     r14d, 2
@@ -4999,6 +5101,18 @@ muse_cb_forward_816b:
     jmp     .attn_g
 
 .attn_ar:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .sb_no_attn_ts
+    mov     rax, r14
+    shl     rax, 6                  ; layer * 8 qwords * 8B
+    lea     rdi, [cb_attn_gpu_ns]
+    add     rdi, rax
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     [cb_attn_done_ns + r14*8], rax
+.sb_no_attn_ts:
     CB_PROF_MARK 0
     ; A6. Fused 8K BF16 RS+AG + post_attn_norm + res_gate_attn + pre_ffn_norm -> x_bf16!
     ; When M >= 48, push_rs ALREADY fused into o_proj (flags=2 B128_SYS)!
@@ -6201,6 +6315,17 @@ muse_cb_forward_816b:
     jmp     .ffn_end_g
 
 .layer_next:
+    cmp     dword [cb_bench_ts_mode], 1
+    jb      .sb_no_layer_ts
+    mov     rax, r14
+    shl     rax, 6                  ; layer * 8 qwords * 8B
+    lea     rdi, [cb_layer_gpu_ns]
+    add     rdi, rax
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    jmp     .no_kick
+.sb_no_layer_ts:
     CB_PROF_MARK 8
 %ifdef CB_PROFILE
     cmp     r14d, 2
@@ -6320,7 +6445,12 @@ muse_cb_forward_816b:
     jz      .lm_bf16_fb
     mov     [rsp + 24], rax         ; [rsp+24] = lm_head_sc[g]
     mov     edi, ebx
+%ifdef CB_WTRACE
+    mov     esi, CK_DF_QUANT_FP8
+    call    cb_get_kern
+%else
     call    df_get_fp8_quant_kern
+%endif
     test    rax, rax
     jz      .lm_bf16_fb
     mov     r15, rax                ; r15 = bf16_to_fp8 quant kern
@@ -6480,7 +6610,14 @@ muse_cb_forward_816b:
     jmp     .lm_g
 
 .lm_sync:
+    cmp     dword [g_step_bench_active], 0
+    je      .lm_sync_std
+    lea     rdi, [cb_step_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    jmp     .lm_sync_chk
+.lm_sync_std:
     call    kfd_mgpu_sync_all
+.lm_sync_chk:
     test    rax, rax
     js      .ret
 %ifdef CB_PROFILE
@@ -6526,6 +6663,12 @@ muse_cb_forward_816b:
     jmp     .ret
 
 .sync_only:
+    cmp     dword [g_step_bench_active], 0
+    je      .sync_only_std
+    lea     rdi, [cb_step_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    jmp     .ret
+.sync_only_std:
     call    kfd_mgpu_sync_all
     jmp     .ret
 
@@ -6563,6 +6706,11 @@ muse_cb_dflash2_step:
     ; [rsp+32] = sm_base (cb_shared_meta)
     mov     [rsp + 0], rdi
 
+    cmp     dword [g_step_bench_active], 0
+    je      .sb_no_entry_ts
+    call    kfd_mgpu_now_ns
+    mov     [cb_fwd_entry_ns], rax
+.sb_no_entry_ts:
     call    muse_cb_init
     test    eax, eax
     js      .ret
@@ -6664,6 +6812,11 @@ muse_cb_dflash2_step:
 .up_fence:
     sfence
     call    cb_reset_ka
+    cmp     dword [g_step_bench_active], 0
+    je      .df_no_t0_ts
+    call    kfd_mgpu_now_ns
+    mov     [cb_step_t0_ns], rax
+.df_no_t0_ts:
 %ifdef CB_PROFILE
     cmp     dword [rsp + 16], 6
     jb      .pdf_no0
@@ -6736,7 +6889,12 @@ muse_cb_dflash2_step:
     jz      .fc_bf16_fb
     mov     r15, rax
     mov     edi, ebx
+%ifdef CB_WTRACE
+    mov     esi, CK_DF_QUANT_FP8
+    call    cb_get_kern
+%else
     call    df_get_fp8_quant_kern
+%endif
     test    rax, rax
     jz      .fc_bf16_fb
 
@@ -7067,19 +7225,35 @@ muse_cb_dflash2_step:
     inc     ebx
     jmp     .df_emb_g
 
-    ; B1. 5 DFlash2 Layers (ZERO host syncs!)
+    ; B1. 5 DFlash2 Layers (ZERO host syncs in ts=0; per-group ts in ts=2!)
 .df_layers:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_emb_kick
+    lea     rdi, [cb_df_emb_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    jmp     .df_emb_ts_done
+.df_emb_kick:
     call    kfd_mgpu_kick_all       ; early doorbell (also covers n_ctx == 0, where phase A is skipped)
+.df_emb_ts_done:
     xor     r14d, r14d              ; il = 0..4
 .df_l_lp:
     cmp     r14d, DF_N_LAYER
     jge     .df_final
 
-    ; --- Attention Sub-Block ---
+    ; --- Group 0 (conv_a): il==0 input_ln + attn_conv_proj ---
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_g0_start
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8], rax
+.df_g0_start:
     xor     ebx, ebx
 .df_att_g:
     cmp     ebx, [g_n_gpus]
-    jge     .df_att_ar
+    jge     .df_g0_done
 
     mov     edi, ebx
     call    cb_get_ws
@@ -7211,6 +7385,35 @@ muse_cb_dflash2_step:
     call    cb_disp_gemm_bf16_opt
     add     rsp, 16
 .df_ac_done:
+    inc     ebx
+    jmp     .df_att_g
+
+.df_g0_done:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_g1_start
+    mov     rcx, r14
+    shl     rcx, 6                  ; layer * 8 grps * 8 gpus
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 1*8], rax
+.df_g1_start:
+    ; --- Group 1 (qkv_rope): attn_conv(s0) + qkv_proj + qkv_norm_rope ---
+    xor     ebx, ebx
+.df_g1_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .df_g1_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r14d
+    call    df_st_get_layer
+    mov     [rsp + 24], rax
 
     ; qkv_proj (idx 1): Fused attn_conv(side=0) -> direct FP8 + FP8 M64 TDM!
     mov     edi, ebx
@@ -7366,6 +7569,32 @@ muse_cb_dflash2_step:
     mov     r8d, 32
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
+
+    inc     ebx
+    jmp     .df_g1_g
+
+.df_g1_done:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_g2_start
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 1*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 2*8], rax
+.df_g2_start:
+    ; --- Group 2 (df_attn): Split-KV WMMA DFlash2 GQA + Fused Merge->FP8 ---
+    xor     ebx, ebx
+.df_g2_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .df_g2_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
 
     ; Split-KV WMMA DFlash2 GQA + Fused Merge->FP8!
 %ifdef MS_SPX_TP4
@@ -7570,6 +7799,50 @@ muse_cb_dflash2_step:
     mov     r9d, DF_Q_DIM_PER_GPU
     call    cb_disp_quant_bf16_to_fp8
 
+.df_g2_next:
+    inc     ebx
+    jmp     .df_g2_g
+
+.df_g2_done:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_g3_start
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 2*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 3*8], rax
+.df_g3_start:
+    ; --- Group 3 (oproj): o_proj GEMM ---
+    xor     ebx, ebx
+.df_g3_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .df_g3_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r14d
+    call    df_st_get_layer
+    mov     [rsp + 24], rax
+
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 2
+    call    df_get_l_fp8
+    test    rax, rax
+    jz      .df_o_bf16
+    mov     r12, rax
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 2
+    call    df_get_l_sc
+    mov     r15, rax
+
 .df_o_fp8_gemm:
     sub     rsp, 32
     mov     dword [rsp + 0], DF_Q_DIM_PER_GPU
@@ -7604,18 +7877,46 @@ muse_cb_dflash2_step:
 .df_o_done:
 
     inc     ebx
-    jmp     .df_att_g
+    jmp     .df_g3_g
+
+.df_g3_done:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_att_ar
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 3*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 4*8], rax
 
 .df_att_ar:
+    ; --- Group 4 (att_ar): Attn AllReduce ---
     mov     edi, [rsp + 16]
     mov     esi, CbGpuWs.x_norm
     call    cb_ar_8k_bf16_to_f32
 
-    ; --- MLP Sub-Block ---
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_g5_start
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 4*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 5*8], rax
+.df_g5_start:
+    ; --- Group 5 (conv_m): attn_conv(s1)+res+post_attn_ln + mlp_conv_proj ---
     xor     ebx, ebx
 .df_mlp_g:
     cmp     ebx, [g_n_gpus]
-    jge     .df_mlp_ar
+    jge     .df_g5_done
 
     mov     edi, ebx
     call    cb_get_ws
@@ -7773,6 +8074,35 @@ muse_cb_dflash2_step:
     call    cb_disp_gemm_bf16_opt
     add     rsp, 16
 .df_mc_done:
+    inc     ebx
+    jmp     .df_mlp_g
+
+.df_g5_done:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_g6_start
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 5*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 6*8], rax
+.df_g6_start:
+    ; --- Group 6 (mlp): mlp_conv(s0) + gate_up_proj + SwiGLU_FP8 + down_proj ---
+    xor     ebx, ebx
+.df_g6_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .df_g6_done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, r14d
+    call    df_st_get_layer
+    mov     [rsp + 24], rax
 
     ; Fused Mode 0: mlp_conv(side=0) -> direct FP8 + gate_up_proj + SwiGLU_FP8 + down_proj!
     mov     edi, ebx
@@ -8039,9 +8369,24 @@ muse_cb_dflash2_step:
 .df_mlp_done:
 
     inc     ebx
-    jmp     .df_mlp_g
+    jmp     .df_g6_g
+
+.df_g6_done:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_mlp_ar
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 6*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    call    kfd_mgpu_now_ns
+    mov     rcx, r14
+    shl     rcx, 3
+    mov     [cb_df_grp_t0_ns + rcx*8 + 7*8], rax
 
 .df_mlp_ar:
+    ; --- Group 7 (mlp_ar_res): MLP AllReduce + mlp_conv(s1)+res+next_input_ln ---
     mov     edi, [rsp + 16]
     mov     esi, CbGpuWs.x_norm
     call    cb_ar_8k_bf16_to_f32
@@ -8153,11 +8498,25 @@ muse_cb_dflash2_step:
     jmp     .df_res_g
 
 .df_l_next:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_l_inc
+    mov     rcx, r14
+    shl     rcx, 6
+    lea     rdi, [cb_df_grp_gpu_ns + rcx*8 + 7*64]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+.df_l_inc:
     inc     r14d
     jmp     .df_l_lp
 
     ; B2. Final Norm + Shared LM Head + Softcap Argmax
 .df_final:
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_final_no_ts
+    call    kfd_mgpu_now_ns
+    mov     [cb_df_lm_t0_ns], rax
+.df_final_no_ts:
 %ifdef CB_PROFILE
     cmp     dword [rsp + 16], 6
     jb      .pdf_na2
@@ -8221,7 +8580,12 @@ muse_cb_dflash2_step:
     jz      .df_lm_bf16_fb
     mov     [rsp + 24], rax
     mov     edi, ebx
+%ifdef CB_WTRACE
+    mov     esi, CK_DF_QUANT_FP8
+    call    cb_get_kern
+%else
     call    df_get_fp8_quant_kern
+%endif
     test    rax, rax
     jz      .df_lm_bf16_fb
     mov     r15, rax
@@ -8352,9 +8716,26 @@ muse_cb_dflash2_step:
     call    kfd_mgpu_kick_all
     call    [cb_df_overlap_fn]
 .df_sync_now:
+    cmp     dword [g_step_bench_active], 0
+    je      .df_sync_std
+    cmp     dword [cb_bench_ts_mode], 2
+    jb      .df_sync_ts0
+    lea     rdi, [cb_df_lm_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    jmp     .df_sync_done
+.df_sync_ts0:
+    lea     rdi, [cb_step_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    test    rax, rax
+    js      .ret
+    jmp     .df_sync_done
+.df_sync_std:
     call    kfd_mgpu_sync_all
     test    rax, rax
     js      .ret
+.df_sync_done:
 %ifdef CB_PROFILE
     cmp     dword [rsp + 16], 6
     jb      .pdf_no1
@@ -8431,6 +8812,12 @@ muse_cb_dflash2_step:
     jmp     .fix_s0
 
 .sync_only:
+    cmp     dword [g_step_bench_active], 0
+    je      .sync_only_std
+    lea     rdi, [cb_step_gpu_ns]
+    call    kfd_mgpu_sync_all_ts
+    jmp     .ret
+.sync_only_std:
     call    kfd_mgpu_sync_all
     jmp     .ret
 

@@ -51,6 +51,7 @@ default rel
 %include "muse_consts.inc"
 
 extern kfd_mgpu_alloc_vram
+extern g_bench_n_layers
 
 ; --- Extra Linux x86-64 syscall & stat constants ---
 %define SYS_fstat               5
@@ -851,7 +852,15 @@ st_classify_tensor:
     jae .done
     cmp byte [rax],'.'
     jne .done
-    cmp rdx,MS_N_LAYER
+    mov eax,[g_bench_n_layers]
+    cmp eax,1
+    jb .ly_def_cap
+    cmp eax,MS_N_LAYER
+    jbe .ly_cap_ok
+.ly_def_cap:
+    mov eax,MS_N_LAYER
+.ly_cap_ok:
+    cmp rdx,rax
     jae .done
     mov [rbx + StEntry.layer_idx],edx
 

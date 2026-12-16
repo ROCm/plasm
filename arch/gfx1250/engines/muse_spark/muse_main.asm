@@ -85,6 +85,8 @@ extern df_get_fp8_quant_kern
 extern df_get_fp8_gemm_kern
 extern g_df_dry_run
 extern muse_serve_loop
+extern muse_step_bench_run
+extern muse_step_bench_validate_spec
 
 ; --- Constants ---
 %define SYS_fstat               5
@@ -324,6 +326,8 @@ s_flag_moe_mega:    db '--moe-mega',0
 s_flag_dense_mega:  db '--dense-mega',0
 s_flag_ep_remap:    db '--ep-remap',0
 s_flag_serve:       db '--serve',0
+s_flag_step_bench:  db '--step-bench',0
+s_flag_bench_layers:db '--bench-layers',0
 m_ib_replay_on:     db 'MUSE-SPARK-KFD: 3-slot PM4 IB replay ENABLED',10,0
 m_draft_len_b16:    db 'MUSE-SPARK-KFD: DFlash2 verify draft_len=16 (B=16 mode)',10,0
 m_tdm3_on:          db 'MUSE-SPARK-KFD: MoE N64 3-stage TDM ENABLED',10,0
@@ -618,6 +622,13 @@ k_name_tbl:
     dq kn_lxe_moe_dn_v3_pipe
     dq kn_lmhead_screen_rescore_argmax
 
+section .data
+align 4
+global g_bench_n_layers, g_step_bench_active, cb_bench_ts_mode
+g_bench_n_layers:    dd MS_N_LAYER
+g_step_bench_active: dd 0
+cb_bench_ts_mode:    dd 0
+
 section .bss
 alignb 64
 g_n_gpus:           resd 1
@@ -637,6 +648,10 @@ g_df_kern_dir:      resq 1
 g_prompt_ids_path:  resq 1
 g_prompt_len:       resd 1
 g_serve_port:       resd 1
+g_step_bench_spec:  resq 1
+g_bench_layers_seen:resd 1
+g_serve_seen:       resd 1
+g_load_only_seen:   resd 1
 
 alignb 64
 g_kern_va:          resq (MUSE_MAX_GPUS * KID_COUNT)    ; [gpu * KID_COUNT + kid]
@@ -1034,6 +1049,8 @@ m_verify_loaded_weights:
     inc ebx
 
 .v_l1:
+    cmp dword [g_bench_n_layers],2
+    jb .v_done
     ; Layer 1 (MXFP4 experts: weights + scales + post_expert_norm)
     xor edi,edi
     mov esi,1
@@ -1068,6 +1085,9 @@ m_verify_loaded_weights:
     inc ebx
 
 .v_l61:
+    ; Skip L61 check when --bench-layers < MS_N_LAYER
+    cmp dword [g_bench_n_layers],MS_N_LAYER
+    jb .v_done
     ; Layer 61 (BF16 experts + post_expert_norm)
     xor edi,edi
     mov esi,(MS_N_LAYER - 1)
@@ -7866,6 +7886,12 @@ _start:
     mov qword [g_prompt_ids_path],0
     mov dword [g_prompt_len],0
     mov dword [g_serve_port],0
+    mov qword [g_step_bench_spec],0
+    mov dword [g_bench_n_layers],MS_N_LAYER
+    mov dword [g_step_bench_active],0
+    mov dword [g_bench_layers_seen],0
+    mov dword [g_serve_seen],0
+    mov dword [g_load_only_seen],0
     lea rax,[s_default_kdir]
     mov [g_kern_dir],rax
     lea rax,[s_default_dfkdir]
@@ -7885,6 +7911,7 @@ _start:
     test eax,eax
     jz .chk_dry_flag
     mov dword [g_max_tokens],0
+    mov dword [g_load_only_seen],1
     jmp .arg_next
 
 .chk_dry_flag:
@@ -8092,7 +8119,8 @@ _start:
     lea rsi,[s_flag_serve]
     call m_streq
     test eax,eax
-    jz .pos_arg
+    jz .chk_step_bench_flag
+    mov dword [g_serve_seen],1
     inc r13
     cmp r13,rbx
     jae .args_done
@@ -8100,6 +8128,65 @@ _start:
     call m_parse_u32
     mov [g_serve_port],eax
     jmp .arg_next
+
+.chk_step_bench_flag:
+    mov rdi,r15
+    lea rsi,[s_flag_step_bench]
+    call m_streq
+    test eax,eax
+    jz .chk_bench_layers_flag
+    cmp qword [g_step_bench_spec],0
+    jne .bad_bench_arg
+    inc r13
+    cmp r13,rbx
+    jae .bad_bench_arg
+    mov rax,[r12 + r13*8]
+    cmp byte [rax],0
+    je .bad_bench_arg
+    mov [g_step_bench_spec],rax
+    jmp .arg_next
+
+.chk_bench_layers_flag:
+    mov rdi,r15
+    lea rsi,[s_flag_bench_layers]
+    call m_streq
+    test eax,eax
+    jz .pos_arg
+    cmp dword [g_bench_layers_seen],0
+    jne .bad_bench_arg
+    mov dword [g_bench_layers_seen],1
+    inc r13
+    cmp r13,rbx
+    jae .bad_bench_arg
+    mov rsi,[r12 + r13*8]
+    xor eax,eax
+    movzx ecx,byte [rsi]
+    sub ecx,'0'
+    cmp ecx,9
+    ja .bad_bench_arg
+.bl_dig:
+    imul eax,eax,10
+    add eax,ecx
+    cmp eax,MS_N_LAYER
+    ja .bad_bench_arg
+    inc rsi
+    movzx ecx,byte [rsi]
+    test ecx,ecx
+    jz .bl_done
+    sub ecx,'0'
+    cmp ecx,9
+    ja .bad_bench_arg
+    jmp .bl_dig
+.bl_done:
+    cmp eax,1
+    jb .bad_bench_arg
+    mov [g_bench_n_layers],eax
+    jmp .arg_next
+
+.bad_bench_arg:
+    mov edi,64
+    mov eax,SYS_exit
+    syscall
 
 .pos_arg:
     cmp r14d,0
@@ -8143,6 +8230,28 @@ _start:
     jmp .arg_lp
 
 .args_done:
+    cmp dword [g_bench_layers_seen],0
+    je .chk_sb_serve_compat
+    cmp qword [g_step_bench_spec],0
+    je .bad_bench_arg
+.chk_sb_serve_compat:
+    cmp qword [g_step_bench_spec],0
+    je .bench_args_ok
+    cmp dword [g_serve_seen],0
+    jne .bad_bench_arg
+    cmp dword [g_load_only_seen],0
+    jne .bad_bench_arg
+    cmp dword [g_st_dry_run],0
+    jne .bad_bench_arg
+    cmp qword [g_prompt_ids_path],0
+    jne .bad_bench_arg
+    cmp dword [g_dump_l01],0
+    jne .bad_bench_arg
+    mov rdi,[g_step_bench_spec]
+    call muse_step_bench_validate_spec
+    test eax,eax
+    jnz .bad_bench_arg
+.bench_args_ok:
     cmp qword [g_model_dir],0
     jne .init_kfd
     lea rdi,[m_usage]
@@ -8486,7 +8595,27 @@ _start:
     je .serve_init_err
     ; Status 2 (GPU wait/sync failure): do NOT call kfd_mgpu_fini; hold idle for user inspection.
 .serve_fault_hold:
+%ifdef MS_SPX_TP4
+    sub rsp,32
+    mov qword [rsp],1
+    mov qword [rsp+8],0
+    mov qword [rsp+16],0
+    mov qword [rsp+24],0
+    mov rsi,rsp
+    xor edx,edx
+    mov r10d,8
+    mov edi,1
+    mov eax,13
+    syscall
+    mov edi,2
+    mov eax,13
+    syscall
+    mov edi,15
+    mov eax,13
+    syscall
+%else
     sub rsp,16
+%endif
 .sfh_lp:
     mov qword [rsp + 0],1           ; tv_sec = 1
     mov qword [rsp + 8],0           ; tv_nsec = 0
@@ -8511,6 +8640,18 @@ _start:
     call muse_print_str
     jmp .exit_ok
 .chk_smoke_max_orig:
+    ; --step-bench <spec> -> synthetic-KV decode step benchmark (returns 0=ok, 1=init err, 2=GPU wait fault)
+    cmp qword [g_step_bench_spec],0
+    je .chk_smoke_max_tokens
+    mov rdi,[g_step_bench_spec]
+    call muse_step_bench_run
+    test eax,eax
+    jz .serve_drain_ok
+    cmp eax,1
+    je .serve_init_err
+    jmp .serve_fault_hold
+
+.chk_smoke_max_tokens:
     ; max_tokens == 0 (or --load-only / --dry-run) -> clean smoke-test exit
     cmp dword [g_max_tokens],0
     jne .start_decode

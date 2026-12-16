@@ -13,12 +13,17 @@ endif
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 SPX_TP4 ?= 0
 CB_PROFILE ?= 0
+CB_WTRACE ?= 0
 EXTRA_NASM_FLAGS :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM_FLAGS += -DMS_SPX_TP4
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM_FLAGS += -DCB_PROFILE
+endif
+WTRACE_NASM_FLAGS :=
+ifeq ($(CB_WTRACE),1)
+WTRACE_NASM_FLAGS := -DCB_WTRACE=1
 endif
 
 KERNELS := \
@@ -151,7 +156,7 @@ KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 DFLASH2_OBJS := dflash2/build/dflash2_runner.o dflash2/build/safetensors_dflash2.o
 TOP_SERVE_DIR := $(ROOT)/serving
 TOP_SERVE_OBJS := $(TOP_SERVE_DIR)/http_epoll.o $(TOP_SERVE_DIR)/paged_kv.o $(TOP_SERVE_DIR)/radix_tree.o $(TOP_SERVE_DIR)/scheduler.o
-MUSE_SERVE_OBJS := serving/muse_serve_816b.o serving/muse_prefill_chunked.o serving/muse_batch_816b.o
+MUSE_SERVE_OBJS := serving/muse_serve_816b.o serving/muse_prefill_chunked.o serving/muse_batch_816b.o serving/muse_step_bench.o
 SERVE_OBJS := $(TOP_SERVE_OBJS) $(MUSE_SERVE_OBJS)
 
 .PHONY: all dflash2_objs top_serving_objs serving_objs verify clean
@@ -198,9 +203,32 @@ $(MUSE_SERVE_OBJS): serving_objs
 	@:
 
 serving_objs:
-	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
+	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o muse_step_bench.o kernels
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# per-wave timestamp trace build (isolated obj dirs so default build/muse_spark_kfd is untouched)
+WTRACE_BUILD := $(BUILD)/wtrace
+WTRACE_MUSE_SERVE_OBJS := serving/wtrace/muse_serve_816b.o serving/wtrace/muse_prefill_chunked.o serving/wtrace/muse_batch_816b.o serving/wtrace/muse_step_bench.o serving/wtrace/muse_wtrace.o
+
+$(WTRACE_BUILD):
+	mkdir -p $@
+
+$(WTRACE_BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(WTRACE_BUILD)
+	nasm $(NASM_INC) -DCB_WTRACE=1 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
+
+$(WTRACE_BUILD)/muse_main.o: muse_main.asm muse_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.inc | $(WTRACE_BUILD)
+	nasm $(NASM_INC) -DCB_WTRACE=1 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1250/runtime -I. $(EXTRA_NASM_FLAGS) -f elf64 $< -o $@
+
+.PHONY: wtrace_serving_objs
+$(WTRACE_MUSE_SERVE_OBJS): wtrace_serving_objs
+	@:
+
+wtrace_serving_objs:
+	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) CB_WTRACE=1 wtrace_objs
+
+$(BUILD)/muse_spark_kfd_wtrace: $(WTRACE_BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(WTRACE_BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(TOP_SERVE_OBJS) $(WTRACE_MUSE_SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(BUILD)/muse_spark_kfd

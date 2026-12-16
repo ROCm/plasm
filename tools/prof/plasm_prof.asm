@@ -652,6 +652,12 @@ pp_calibrate:
 ; prof_register_kernel(rdi = code_va, rsi = name cstr) -> void
 ; ---------------------------------------------------------------------------
 prof_register_kernel:
+%ifdef CB_WTRACE
+    cmp     dword [g_wtrace_on], 0
+    je      .wt_kreg_skip
+    call    wtrace_asm_register_kernel
+.wt_kreg_skip:
+%endif
     cmp     dword [pp_enabled], 0
     jne     .on
     ret

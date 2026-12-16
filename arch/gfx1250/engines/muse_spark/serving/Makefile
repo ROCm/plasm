@@ -13,17 +13,22 @@ STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
 endif
 SPX_TP4   ?= 0
 CB_PROFILE ?= 0
+CB_WTRACE ?= 0
 EXTRA_NASM :=
+EXTRA_CFLAGS :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM += -DMS_SPX_TP4
+EXTRA_CFLAGS += -DMS_SPX_TP4
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
 endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
 KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I. -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
+CC        ?= gcc
+SB_CFLAGS := -O2 -ffreestanding -fno-stack-protector -fno-builtin -fno-tree-loop-distribute-patterns -fno-asynchronous-unwind-tables -no-pie -Wall -Wextra -Werror -std=c11 $(EXTRA_CFLAGS)
 
-MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
+MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o muse_step_bench.o
 BUILD     := build
 
 P2_BINS   := \
@@ -158,6 +163,34 @@ muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/servin
 
 muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
+
+muse_step_bench.o: muse_step_bench.c
+	$(CC) $(SB_CFLAGS) -c $< -o $@
+
+# Isolated per-wave timestamp trace objects (serving/wtrace/*.o)
+WTRACE_DIR := wtrace
+WTRACE_OBJS := $(WTRACE_DIR)/muse_serve_816b.o $(WTRACE_DIR)/muse_batch_816b.o $(WTRACE_DIR)/muse_prefill_chunked.o $(WTRACE_DIR)/muse_step_bench.o $(WTRACE_DIR)/muse_wtrace.o
+
+.PHONY: wtrace_objs
+wtrace_objs: $(WTRACE_OBJS)
+
+$(WTRACE_DIR):
+	mkdir -p $@
+
+$(WTRACE_DIR)/muse_serve_816b.o: muse_serve_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.inc | $(WTRACE_DIR)
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DCB_WTRACE=1 $< -o $@
+
+$(WTRACE_DIR)/muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.inc | $(WTRACE_DIR)
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DCB_WTRACE=1 $< -o $@
+
+$(WTRACE_DIR)/muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(WTRACE_DIR)
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DCB_WTRACE=1 $< -o $@
+
+$(WTRACE_DIR)/muse_step_bench.o: muse_step_bench.c | $(WTRACE_DIR)
+	$(CC) $(SB_CFLAGS) -DCB_WTRACE=1 -c $< -o $@
+
+$(WTRACE_DIR)/muse_wtrace.o: muse_wtrace.c | $(WTRACE_DIR)
+	$(CC) $(SB_CFLAGS) -DCB_WTRACE=1 -c $< -o $@
 
 $(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
