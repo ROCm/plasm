@@ -1390,4 +1390,42 @@ sched_step_complete:
     mov     eax, -1
     ret
 
+; Cancel an owned request when no batch is in flight. Never commit a
+; pending chunk. Leave a finished slot for the usual response and reap.
+; rdi = scheduler, esi = slot. A second call has no effect.
+global sched_cancel_req
+sched_cancel_req:
+    cmp     esi, [rdi + Scheduler.max_reqs]
+    jae     .done
+    mov     eax, esi
+    shl     rax, 7
+    add     rax, [rdi + Scheduler.reqs]
+    mov     edx, [rax + SchedReq.state]
+    cmp     edx, REQ_STATE_WAITING
+    je      .waiting
+    cmp     edx, REQ_STATE_PREFILLING
+    je      .active
+    cmp     edx, REQ_STATE_DECODING
+    jne     .done
+.active:
+    push    rdi
+    push    rax
+    sub     rsp, 8
+    call    sched_release_slot_pages
+    add     rsp, 8
+    pop     rax
+    pop     rdi
+    dec     dword [rdi + Scheduler.n_active]
+    jmp     .finish
+.waiting:
+    ; Initial waiting slots have no pages. Preemption releases all pages
+    ; and unpins the prefix before it makes a slot wait again.
+    dec     dword [rdi + Scheduler.n_waiting]
+.finish:
+    mov     dword [rax + SchedReq.pending_toks], 0
+    mov     dword [rax + SchedReq.state], REQ_STATE_FINISHED
+    inc     dword [rdi + Scheduler.n_finished_total]
+.done:
+    ret
+
 section .note.GNU-stack noalloc noexec nowrite progbits

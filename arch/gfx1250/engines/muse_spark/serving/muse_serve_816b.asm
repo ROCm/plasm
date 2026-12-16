@@ -170,6 +170,7 @@ extern sched_submit_req
 extern sched_build_batch
 extern sched_step_complete
 extern sched_reap_finished
+extern sched_cancel_req
 extern cb_df_overlap_fn
 
 section .rodata
@@ -3387,7 +3388,7 @@ sv_cb_mirror_c1_prefix:
     call    sched_build_batch
     mov     r15d, [sv_cb_batch + SchedBatch.M_total]
     test    r15d, r15d
-    jle     .mir_reap
+    jle     .mir_abort
 
     imul    rax, r14, SchedReq_size
     lea     rbp, [sv_cb_sched_reqs + rax]
@@ -3492,9 +3493,7 @@ sv_cb_mirror_c1_prefix:
 .mir_abort:
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
-    xor     edx, edx
-    mov     ecx, 1
-    call    sched_step_complete
+    call    sched_cancel_req
 .mir_reap:
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
@@ -3596,9 +3595,7 @@ sv_cb_run_engine:
     jl      .wd_abort_next
     lea     rdi, [sv_cb_sched]
     mov     esi, r12d
-    xor     edx, edx
-    mov     ecx, 1
-    call    sched_step_complete
+    call    sched_cancel_req
     mov     edi, r12d
     call    sv_cb_finish_slot
 .wd_abort_next:
