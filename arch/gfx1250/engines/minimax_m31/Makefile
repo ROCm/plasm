@@ -133,13 +133,16 @@ $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
 
-$(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/attention_transport.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: $(BUILD)/.grouped_moe
-$(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/attention_transport.o $(BUILD)/check_attention.o $(BUILD)/check_attention_cpu.o: $(BUILD)/.chunk_gqa
+REPLAY_OBJS := $(addprefix $(BUILD)/,minimax_main.o check_replay.o attention_transport.o check_attention.o check_attention_cpu.o)
+$(REPLAY_OBJS): $(BUILD)/.grouped_moe $(BUILD)/.chunk_gqa $(BUILD)/.chunk_prefill
 ifeq ($(CHUNK_PREFILL),1)
 $(BUILD)/minimax_main.o: $(CHUNK_MOE_BINS)
 endif
 $(BUILD)/.chunk_gqa: FORCE | $(BUILD)
-	@if [ "$$(cat $@ 2>/dev/null)" != "$(CHUNK_GQA) $(CHUNK_PREFILL)" ]; then echo "$(CHUNK_GQA) $(CHUNK_PREFILL)" > $@; fi
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(CHUNK_GQA)" ]; then echo "$(CHUNK_GQA)" > $@; fi
+
+$(BUILD)/.chunk_prefill: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(CHUNK_PREFILL)" ]; then echo "$(CHUNK_PREFILL)" > $@; fi
 
 $(BUILD)/.grouped_moe: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(GROUPED_MOE)" ]; then echo "$(GROUPED_MOE)" > $@; fi
