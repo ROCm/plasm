@@ -1,6 +1,6 @@
 ; Routed W4A16 experts. Four waves split K for a 16-column panel,
 ; except in the TP down projection where each of two waves computes
-; its own 16 columns with no reduction. The loader packs each
+; two adjacent panels with no reduction. The loader packs each
 ; 16-column panel for contiguous B128 loads, software-pipelined
 ; across K-iterations so the next iteration's weights and scales overlap
 ; with the current iteration's unpack and WMMA.
@@ -15,14 +15,17 @@ bits 64
 %endif
 %ifdef DOWN
     %define N 6144
+%ifdef MM_TP_EXPERTS
+    ; Use both accumulators for down. One wave covers 32 columns.
+    %define PROJS 2
+    %define VGPR_COUNT 128
+    %define K 768
+    %define DIV_SHIFT 22
+    %define SPLIT 1
+    %define COL_SHIFT 6
+%else
     %define PROJS 1
     %define VGPR_COUNT 112
-%ifdef MM_TP_EXPERTS
-    %define K 768
-    %define DIV_SHIFT 23
-    %define SPLIT 1
-    %define COL_SHIFT 5
-%else
     %define K 3072
     %define DIV_SHIFT 24
 %endif
@@ -69,12 +72,17 @@ bits 64
     %assign _ws_sb (24 + 2*(%1))
     %assign _ws_wb (32 + 16*(%1))
     R4_GLOBAL_LOAD_B32  _ws_sb,   7, 8, 0
-%ifndef DOWN
+%if SPLIT == 1
+    R4_GLOBAL_LOAD_B32  _ws_sb+1, 7, 8, 16*K/32
+%elifndef DOWN
     R4_GLOBAL_LOAD_B32  _ws_sb+1, 7, 12, 0
 %endif
     R4_GLOBAL_LOAD_B128 _ws_wb,   6, 6, 0
     R4_GLOBAL_LOAD_B128 _ws_wb+4, 6, 6, 512
-%ifndef DOWN
+%if SPLIT == 1
+    R4_GLOBAL_LOAD_B128 _ws_wb+8,  6, 6, 16*K/2
+    R4_GLOBAL_LOAD_B128 _ws_wb+12, 6, 6, 16*K/2+512
+%elifndef DOWN
     R4_GLOBAL_LOAD_B128 _ws_wb+8,  6, 10, 0
     R4_GLOBAL_LOAD_B128 _ws_wb+12, 6, 10, 512
 %endif
@@ -97,19 +105,20 @@ bits 64
     ADD_BASE 14, 32
 %endmacro
 
-; Compute one K=128 stage (%1 = 0 or 1), optionally prefetching stage (1-%1)
-; weights + scales BEFORE WMMA starts and next activations AFTER WMMA (%2 = 0 or 1).
-; Entry FIFO invariant: [cur W+S (N_W_LOADS)], [cur Act (8)].
-; Exit FIFO invariant (when %2==1): [nxt W+S (N_W_LOADS)], [nxt Act (8)].
+; Compute stage %1. When %2 is set, keep the next weights and scales
+; outstanding behind this stage's eight activation loads. TP down issues
+; these loads before the first wait. The split-K path issues them after it.
 %macro COMPUTE_STAGE 2
     %assign _sb (24 + 2*(%1))
     %assign _wb (32 + 16*(%1))
     %assign _tail ((%2) * N_W_LOADS)
-    ; Wait only for current stage weights+scales (8 activation loads remain in flight).
+%if SPLIT == 1
+    R4_S_WAIT_LOADCNT (8 + _tail)
+%else
     R4_S_WAIT_LOADCNT 8
 %if %2
-    ; Launch next stage's weights+scales into the alternate buffer before math begins!
     ISSUE_WS (1 - (%1))
+%endif
 %endif
     %assign _i 0
     %rep 4
@@ -124,12 +133,12 @@ bits 64
         %endrep
         R4_S_WAIT_LOADCNT (_tail + (3 - _i) * 2)
         G1250_V_WMMA_F32_16X16X32_BF16 8, 64+8*_i, 96+(_i&1)*(8*PROJS), 8
-%ifndef DOWN
+%if PROJS == 2
         G1250_V_WMMA_F32_16X16X32_BF16 16, 64+8*_i, 96+(_i&1)*(8*PROJS)+8, 16
 %endif
         %assign _i _i+1
     %endrep
-%if %2
+%if %2 && SPLIT > 1
     ISSUE_ACT
 %endif
 %endmacro
@@ -177,7 +186,7 @@ times (256 - ($-$$)) db 0
     ; v1 wave, v2 column, v3 source row, v4 lane half (0 or 16).
     R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
 %if SPLIT == 1
-    R4_V_LSHLREV_B32_E32 5, R_IMM(4), 1
+    R4_V_LSHLREV_B32_E32 5, R_IMM(5), 1
     R4_V_AND_B32_E32 2, R_IMM(15), 0
     R4_V_ADD_NC_U32_E32 2, R_VSRC(5), 2
 %else
@@ -251,6 +260,20 @@ times (256 - ($-$$)) db 0
         %assign i i+1
     %endrep
 
+%if SPLIT == 1
+    ; Three pairs of K=128 stages. Queue W0, A0, W1 together and
+    ; reuse the activation registers for A1 after the last WMMA of A0.
+.loop:
+    ISSUE_WS 0
+    ISSUE_ACT
+    ISSUE_WS 1
+    COMPUTE_STAGE 0, 1
+    ISSUE_ACT
+    COMPUTE_STAGE 1, 0
+    R4_S_SUB_CO_U32 30, 30, R_IMM(1)
+    R4_S_CMP_EQ_U32 30, R_IMM(0)
+    R4_S_CBRANCH_SCC0 .loop
+%else
     ; Prologue: launch iteration 0 weights+scales and activations.
     ISSUE_WS 0
     ISSUE_ACT
@@ -263,6 +286,7 @@ times (256 - ($-$$)) db 0
     R4_S_BRANCH .loop
 .final:
     COMPUTE_STAGE 1, 0
+%endif
 
 %if SPLIT == 1
     ; Each half-wave holds one vector of 8 rows from the same column.
@@ -278,6 +302,7 @@ times (256 - ($-$$)) db 0
         R4_S_AND_SAVEEXEC_B32 33, S_VCC_LO
         R4_S_CBRANCH_EXECZ .done
         ACT_STORE 3, 8+i, 4, 0
+        ACT_STORE 3, 16+i, 4, 32
         R4_S_MOV_B32 S_EXEC_LO, 33
         %if i < 7
             R4_V_ADD_NC_U32_E32 5, R_IMM(1), 5

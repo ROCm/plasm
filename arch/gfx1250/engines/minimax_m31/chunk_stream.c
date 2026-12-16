@@ -113,7 +113,7 @@ unsigned chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t 
         case UP:
         case DOWN:
 #ifdef MM_TP_EXPERTS
-            p->grid = TILES * (kid == UP ? 48 * 128 : 384 * 32);
+            p->grid = TILES * (kid == UP ? 48 * 128 : 96 * 64);
             p->block = kid == UP ? 128 : 64;
             p->lds = kid == UP ? 8192 : 0;
 #else
