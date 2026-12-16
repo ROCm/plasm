@@ -1304,7 +1304,7 @@ def test_verify8_split_and_block_crossing_rocjitsu():
             )
 
             kfd.dispatch(k_score, ka_idx, grid_x=score_groups * 256, block_x=256, lds_bytes=512)
-            kfd.dispatch(k_topk, ka_idx, grid_x=rows * 32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_topk, ka_idx, grid_x=rows * 512, block_x=512, lds_bytes=29696)
             kfd.dispatch(k_gqa, ka_gqa, grid_x=rows * grid_splits * 32, block_x=32, lds_bytes=8192)
             kfd.dispatch(k_merge, ka_gqa, grid_x=rows * n_q * 32, block_x=32, lds_bytes=0)
 
@@ -1765,9 +1765,7 @@ def _ref_topk15(scores_row: np.ndarray, sb: int) -> list[int]:
 
 
 def test_index_score_and_topk_fast_exact_rocjitsu():
-    """Verify zero-serial-barrier 8-wave WMMA k_index_score (M=1, M=8, M=64) and
-    zero-barrier 1-wave/row streaming k_index_topk (M=1, M=8, M=64, B up to 2500
-    with multi-slice merge and deliberate ties) produce exact same selected blocks."""
+    """Check score and parallel top-15 against a stable reference, including ties."""
     if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
         pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
 
@@ -1781,13 +1779,13 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
     for p in (p_sc1, p_sc8, p_sc64, p_tk1, p_tk8, p_tk64):
         assert p.exists(), f"Missing {p}"
 
-    # Verify new zero-LDS topk and low-LDS score kernel descriptors (bytes 0..63)
+    # Verify topk and score kernel descriptors (bytes 0..63)
     # group_segment_fixed_size sits at offset +0 in AMDGPU HSA kernel descriptor
     tk8_lds = struct.unpack_from("<I", p_tk8.read_bytes(), 0)[0]
     tk64_lds = struct.unpack_from("<I", p_tk64.read_bytes(), 0)[0]
     sc64_lds = struct.unpack_from("<I", p_sc64.read_bytes(), 0)[0]
-    assert tk8_lds == 0, f"Expected 0 LDS for 1-wave/row k_index_topk_prefill, got {tk8_lds}"
-    assert tk64_lds == 0, f"Expected 0 LDS for 1-wave/row k_index_topk_chunk, got {tk64_lds}"
+    assert tk8_lds == 29696
+    assert tk64_lds == 29696
     assert sc64_lds == 1024, f"Expected 1024 B LDS for 8-wave zero-serial k_index_score_wmma, got {sc64_lds}"
 
     rng = np.random.default_rng(2026121603)
@@ -1832,7 +1830,7 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
             struct.pack_into("<I", ka, 32, start_pos)
             struct.pack_into("<QQQQ", ka, 56, b_blk.va, b_iq.va, b_ik.va, b_sc.va)
             kfd.dispatch(k_sc8, bytes(ka), grid_x=last_sb * 256, block_x=256, lds_bytes=512)
-            kfd.dispatch(k_tk8, bytes(ka), grid_x=8 * 32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_tk8, bytes(ka), grid_x=8 * 512, block_x=512, lds_bytes=29696)
 
             got_sc = b_sc.read_array(np.float32, 8 * score_stride_elems).reshape(8, score_stride_elems)
             got_blk = b_blk.read_array(np.uint32, 8 * 16).reshape(8, 16)
@@ -1856,7 +1854,7 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
         struct.pack_into("<I", ka1, 32, 2432)
         struct.pack_into("<QQQQ", ka1, 56, b_blk.va, b_iq.va, b_ik.va, b_sc.va)
         kfd.dispatch(k_sc1, bytes(ka1), grid_x=19 * 256, block_x=256, lds_bytes=512)
-        kfd.dispatch(k_tk1, bytes(ka1), grid_x=32, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_tk1, bytes(ka1), grid_x=512, block_x=512, lds_bytes=29696)
         got_sc1 = b_sc.read_array(np.float32, score_stride_elems)
         got_blk1 = b_blk.read_array(np.uint32, 16)
         assert float(np.max(np.abs(got_sc1[:19] - ref_sc8[0, :19]))) < 1e-4
@@ -1897,7 +1895,7 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
             "<QQQII",
             b_blk64.va, b_sc64.va, b_meta.va, M64, score_stride_elems * 4,
         )
-        kfd.dispatch(k_tk64, ka_tk64, grid_x=M64 * 32, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_tk64, ka_tk64, grid_x=M64 * 512, block_x=512, lds_bytes=29696)
 
         got_sc64 = b_sc64.read_array(np.float32, M64 * score_stride_elems).reshape(M64, score_stride_elems)
         got_blk64 = b_blk64.read_array(np.uint32, M64 * 16).reshape(M64, 16)
@@ -1915,9 +1913,9 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
                 exp_blk = _ref_topk15(got_sc64[r], sb)
                 assert list(got_blk64[r]) == exp_blk, f"M=64 row={r}: {list(got_blk64[r])} != {exp_blk}"
 
-        # 3. Stress k_index_topk_chunk across B={16, 64, 256, 1024, 1025, 2500}
+        # 3. Stress k_index_topk_chunk through the full score stride
         #    with deliberate exact ties across lanes, chunks, and 1024-block slice boundaries!
-        sb_cases = [16, 17, 64, 256, 1024, 1025, 2500]
+        sb_cases = [16, 17, 64, 256, 511, 512, 513, 1024, 1025, 2500, 8191, 8192]
         M_st = len(sb_cases)
         sc_st = rng.standard_normal((M_st, score_stride_elems)).astype(np.float32) - 2.0
         meta_st = np.zeros((M_st, 4), dtype=np.uint32)
@@ -1927,8 +1925,13 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
             tie_ids = [b for b in (0, 3, 31, 32, 35, 511, 1023, 1024, 1027, 2048, sb - 1) if b < sb]
             for b in tie_ids[:8]:
                 sc_st[r, b] = 5.0
-            # Higher unique value near the end (tests multi-slice replacement)
+            # Higher unique value near the end (tests the last active slot)
             sc_st[r, sb - 1] = 9.5
+            if sb == 8191:
+                sc_st[r, :sb] = 1.0
+            if sb == 8192:
+                # All keys from 14 partitions and the cutoff itself survive.
+                sc_st[r] = (np.arange(sb) % 512 < 224).astype(np.float32)
             # Guard garbage past sb must be ignored!
             sc_st[r, sb:sb + 64] = 9999.0
 
@@ -1937,7 +1940,7 @@ def test_index_score_and_topk_fast_exact_rocjitsu():
         b_blk_st = kfd.alloc(M_st * 16 * 4)
         b_blk_st.write_array(np.full((M_st, 16), 0xDEAD, dtype=np.uint32))
         ka_st = struct.pack("<QQQII", b_blk_st.va, b_sc_st.va, b_meta_st.va, M_st, score_stride_elems * 4)
-        kfd.dispatch(k_tk64, ka_st, grid_x=M_st * 32, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_tk64, ka_st, grid_x=M_st * 512, block_x=512, lds_bytes=29696)
         got_st = b_blk_st.read_array(np.uint32, M_st * 16).reshape(M_st, 16)
         for r, sb in enumerate(sb_cases):
             exp_blk = _ref_topk15(sc_st[r], sb)
