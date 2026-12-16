@@ -38,6 +38,19 @@ extern radix_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
 
+%ifdef CB_H1
+%ifndef MS_SPX_TP4
+%error "CB_H1 requires MS_SPX_TP4"
+%endif
+; TP4 CB uses at most 64 slots. Inactive for larger generic schedulers.
+; First dword of the existing 12 padding bytes. No ABI size change.
+%define H1_MISSES SchedReq._pad
+%define H1_LIMIT 4
+section .data
+global sched_h1, sched_mixed_cap
+sched_h1:        dd 0
+sched_mixed_cap: dd 1024
+%endif
 section .text
 
 global sched_init
@@ -971,6 +984,10 @@ sched_build_batch:
     mov     [rbp + SchedReq.seq_len], eax
     mov     rcx, [r12 + Scheduler.step_counter]
     mov     [rbp + SchedReq.admit_step], rcx
+%ifdef CB_H1
+    ; New admission, including re-prefill after preemption.
+    mov     dword [rbp + H1_MISSES], 0
+%endif
     mov     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
 
     dec     dword [r12 + Scheduler.n_waiting]
@@ -985,23 +1002,83 @@ sched_build_batch:
     ; ========================================================================
     ; PASS 3: Schedule chunked PREFILLING requests with remaining token_budget
     ; Under MS_SPX_TP4: use full token_budget (4096) for pure prefill,
-    ; and cap total batch to 2048 when decoding requests are active.
+    ; and cap total batch to 1024 by default when decoding requests are active.
     ; ========================================================================
 .pass3_prefill:
+%ifdef CB_H1
+    ; Reuse the dead admission locals. Bit k is set before attempting
+    ; slot k, even when its page allocation fails or the chunk shrinks.
+    mov     qword [rsp + 0x10], 0
+    mov     dword [rsp + 0x08], 0
+    cmp     dword [sched_h1], 1
+    jne     .h1_ready
+    cmp     dword [r12 + Scheduler.max_reqs], 64
+    ja      .h1_ready
+    mov     dword [rsp + 0x08], 1
+.h1_ready:
+%endif
     xor     ebx, ebx                        ; slot r = 0
 .pref_loop:
     mov     ecx, [r12 + Scheduler.token_budget]
 %ifdef MS_SPX_TP4
     cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
     je      .p3_bud_ok
+%ifdef CB_H1
+    cmp     ecx, [sched_mixed_cap]
+    cmova   ecx, [sched_mixed_cap]
+%else
     cmp     ecx, 1024
     jbe     .p3_bud_ok
     mov     ecx, 1024
+%endif
 .p3_bud_ok:
 %endif
     mov     eax, [rsp + 0x00]               ; M_total
     cmp     eax, ecx
     jae     .finalize
+%ifdef CB_H1
+    cmp     dword [rsp + 0x08], 0
+    je      .h1_selected
+    ; Key is (-overdue_misses, remaining, slot). Miss counts below
+    ; H1_LIMIT compare as zero. Keep the first equal slot in scan order.
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    xor     r10d, r10d
+    mov     r11d, -1
+    mov     ebx, -1
+.h1_scan:
+    bt      qword [rsp + 0x10], r9
+    jc      .h1_skip
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .h1_skip
+    mov     r14d, [r8 + SchedReq.prompt_len]
+    add     r14d, [r8 + SchedReq.gen_toks]
+    sub     r14d, [r8 + SchedReq.prefill_done]
+    jbe     .h1_skip
+    mov     r15d, [r8 + H1_MISSES]
+    cmp     r15d, H1_LIMIT
+    jae     .h1_age
+    xor     r15d, r15d
+.h1_age:
+    cmp     r15d, r10d
+    jb      .h1_skip
+    ja      .h1_better
+    cmp     r14d, r11d
+    jae     .h1_skip
+.h1_better:
+    mov     ebx, r9d
+    mov     r10d, r15d
+    mov     r11d, r14d
+.h1_skip:
+    add     r8, SchedReq_size
+    inc     r9d
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jb      .h1_scan
+    cmp     ebx, -1
+    je      .finalize
+    bts     qword [rsp + 0x10], rbx
+.h1_selected:
+%endif
     cmp     ebx, [r12 + Scheduler.max_reqs]
     jae     .finalize
 
@@ -1168,6 +1245,28 @@ sched_build_batch:
     ; FINALIZE BATCH
     ; ========================================================================
 .finalize:
+%ifdef CB_H1
+    cmp     dword [rsp + 0x08], 0
+    je      .h1_counted
+    mov     r8, [r12 + Scheduler.reqs]
+    mov     ecx, [r12 + Scheduler.max_reqs]
+.h1_count:
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .h1_continue
+    cmp     dword [r8 + SchedReq.pending_toks], 0
+    jne     .h1_served
+    cmp     dword [r8 + H1_MISSES], -1
+    je      .h1_continue
+    inc     dword [r8 + H1_MISSES]
+    jmp     .h1_continue
+.h1_served:
+    mov     dword [r8 + H1_MISSES], 0
+.h1_continue:
+    add     r8, SchedReq_size
+    dec     ecx
+    jnz     .h1_count
+.h1_counted:
+%endif
     mov     eax, [rsp + 0x00]               ; M_total
     mov     [r13 + SchedBatch.M_total], eax
     mov     edx, eax

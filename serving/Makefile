@@ -6,6 +6,9 @@ SPX_TP4   ?= 0
 EXTRA_NASM :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM += -DMS_SPX_TP4
+ifeq ($(CB_H1),1)
+EXTRA_NASM += -DCB_H1
+endif
 endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. $(EXTRA_NASM)
 CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11

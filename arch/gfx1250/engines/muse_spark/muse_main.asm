@@ -7825,11 +7825,86 @@ muse_forward_b8:
     ret
 
 ; ============================================================================
+%ifdef CB_H1
+section .rodata
+extern sched_h1, sched_mixed_cap
+h1_key: db 'PLASM_H1='
+h1_len equ $ - h1_key
+mixed_key: db 'PLASM_MIXED_CAP='
+mixed_len equ $ - mixed_key
+%endif
+%ifdef CB_H1
+section .text
+; Both knobs are independent. Reject duplicate keys and malformed values.
+h1_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [h1_key]
+    mov ecx, h1_len
+    repe cmpsb
+    jne .cap
+    bts r9d, 0
+    jc .bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 1
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [sched_h1], eax
+    jmp .next
+.cap:
+    mov rdi, [r8-8]
+    lea rsi, [mixed_key]
+    mov ecx, mixed_len
+    repe cmpsb
+    jne .next
+    bts r9d, 1
+    jc .bad
+    xor eax, eax
+.digit:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    imul eax, 10
+    add eax, edx
+    jz .bad
+    cmp eax, 1024
+    ja .bad
+    inc rdi
+    cmp byte [rdi], 0
+    jne .digit
+    cmp eax, 256
+    je .set
+    cmp eax, 512
+    je .set
+    cmp eax, 1024
+    jne .bad
+.set:
+    mov [sched_mixed_cap], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+%ifdef CB_H1
+    lea rdi, [rsp + rbx*8 + 16]
+    call h1_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str
