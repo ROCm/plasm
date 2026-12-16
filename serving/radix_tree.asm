@@ -25,6 +25,19 @@ default rel
 
 %include "serving_consts.inc"
 
+%if (1 << KV_PAGE_SHIFT) != KV_PAGE_SIZE
+    %error "KV_PAGE_SIZE must equal (1 << KV_PAGE_SHIFT)"
+%endif
+%if KV_PAGE_SIZE < 2 || (KV_PAGE_SIZE & 1) != 0
+    %error "KV_PAGE_SIZE must be an even power of two >= 2"
+%endif
+%define KV_PAGE_BYTES       (KV_PAGE_SIZE * 4)
+%define KV_PAGE_BYTE_SHIFT  (KV_PAGE_SHIFT + 2)
+%define KV_PAGE_QWORDS      (KV_PAGE_SIZE / 2)
+%if KV_PAGE_SIZE != 16
+%define PLASM_SERVING_EXT 1
+%endif
+
 extern kv_pool_retain
 extern kv_pool_release
 
@@ -33,6 +46,9 @@ section .text
 global radix_init
 global radix_match_prefix
 global radix_insert
+%ifdef PLASM_SERVING_EXT
+global radix_insert_from
+%endif
 global radix_pin_path
 global radix_unpin_path
 global radix_evict_lru
@@ -94,7 +110,7 @@ radix_tok_eq64:
     cmp     rdx, [rsi + rcx*8]
     jne     .ne
     inc     ecx
-    cmp     ecx, 8
+    cmp     ecx, KV_PAGE_QWORDS
     jb      .cmp_loop
     mov     eax, 1
     ret
@@ -237,10 +253,10 @@ radix_hash_find:
     cmp     [r8 + rax + RadixHashSlot.parent_idx], r13d
     jne     .next_slot
 
-    ; Candidate match -> verify exact 16 tokens (64 bytes)
+    ; Candidate match -> verify exact KV_PAGE_SIZE tokens (KV_PAGE_BYTES)
     mov     r11d, [r8 + rax + RadixHashSlot.node_idx]
     mov     rdi, r11
-    shl     rdi, 6                          ; node_idx * 64
+    shl     rdi, KV_PAGE_BYTE_SHIFT         ; node_idx * KV_PAGE_BYTES
     add     rdi, [r12 + RadixTree.tok_arena]
     mov     rsi, r15
     ; Save r8/r9/r10/r11 across call? radix_tok_eq64 only clobbers rax, rcx, rdx!
@@ -424,6 +440,11 @@ radix_init:
     lea     rcx, [r11 + rax]                ; tok_arena
     mov     [rdi + RadixTree.tok_arena], rcx
 
+%if KV_PAGE_BYTE_SHIFT > 6
+    shl     r10, (KV_PAGE_BYTE_SHIFT - 6)   ; max_nodes * KV_PAGE_BYTES
+%elif KV_PAGE_BYTE_SHIFT < 6
+    shr     r10, (6 - KV_PAGE_BYTE_SHIFT)   ; max_nodes * KV_PAGE_BYTES
+%endif
     lea     rcx, [rcx + r10]                ; node_free_stack
     mov     [rdi + RadixTree.node_free_stack], rcx
 
@@ -536,9 +557,9 @@ radix_match_prefix:
     cmp     ebx, [rsp + 0x20]
     jae     .done
 
-    ; tok_ptr = tokens + p * 64
+    ; tok_ptr = tokens + p * KV_PAGE_BYTES
     mov     rbp, rbx
-    shl     rbp, 6
+    shl     rbp, KV_PAGE_BYTE_SHIFT
     add     rbp, r13
 
     ; h = radix_hash_block(parent_hash, tok_ptr)
@@ -651,9 +672,9 @@ radix_insert:
     cmp     ebx, [rsp + 0x18]
     jae     .done
 
-    ; tok_ptr = tokens + p * 64
+    ; tok_ptr = tokens + p * KV_PAGE_BYTES
     mov     rbp, rbx
-    shl     rbp, 6
+    shl     rbp, KV_PAGE_BYTE_SHIFT
     add     rbp, r13
     mov     [rsp + 0x20], rbp
 
@@ -760,9 +781,9 @@ radix_insert:
     mov     [rbp + RadixNode.flags], ecx
     mov     dword [rbp + RadixNode._pad], 0
 
-    ; Copy 16 tokens (64 bytes) into tok_arena[new_node_idx]
+    ; Copy KV_PAGE_SIZE tokens (KV_PAGE_BYTES) into tok_arena[new_node_idx]
     mov     rdi, rdx
-    shl     rdi, 6
+    shl     rdi, KV_PAGE_BYTE_SHIFT
     add     rdi, [r12 + RadixTree.tok_arena]
     mov     rsi, [rsp + 0x20]
     xor     ecx, ecx
@@ -770,7 +791,7 @@ radix_insert:
     mov     rax, [rsi + rcx*8]
     mov     [rdi + rcx*8], rax
     inc     ecx
-    cmp     ecx, 8
+    cmp     ecx, KV_PAGE_QWORDS
     jb      .copy_tok
 
     ; Retain pid_full in full_pool
@@ -1075,5 +1096,72 @@ radix_evict_lru:
     pop     rbp
     pop     rbx
     ret
+
+%ifdef PLASM_SERVING_EXT
+; ----------------------------------------------------------------------------
+; i32 radix_insert_from(RadixTree *tree [rdi], u32 parent_idx [esi],
+; const u32 *tokens [rdx], u32 n_tokens [ecx],
+; const u32 *full_pages [r8], const u32 *swa_pages [r9])
+; Incrementally inserts (n_tokens >> KV_PAGE_SHIFT) suffix blocks starting from
+; parent_idx (RADIX_NULL for root, or an existing valid RadixNode index) in
+; O(new_blocks) time without rescanning from root.
+; Returns eax = leaf_node_id (>= 0), or -1 on invalid parent_idx / pool full
+; (or n_tokens < KV_PAGE_SIZE when parent_idx == RADIX_NULL).
+; ----------------------------------------------------------------------------
+radix_insert_from:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 56                         ; matches radix_insert frame layout exactly
+    ; Stack locals (shared with radix_insert.ins_loop / .done / .fail):
+    ; [rsp + 0x00] = full_pages
+    ; [rsp + 0x08] = swa_pages
+    ; [rsp + 0x10] = step
+    ; [rsp + 0x18] = n_pages (u32)
+    ; [rsp + 0x1C] = new_node_idx (u32)
+    ; [rsp + 0x20] = tok_ptr (u64)
+
+    mov     [rsp + 0x00], r8
+    mov     [rsp + 0x08], r9
+
+    mov     r12, rdi                        ; tree
+    mov     r13, rdx                        ; tokens
+    shr     ecx, KV_PAGE_SHIFT              ; n_pages = n_tokens / KV_PAGE_SIZE
+    mov     [rsp + 0x18], ecx
+
+    cmp     esi, RADIX_NULL
+    je      .from_root
+
+    ; Validate parent_idx < max_nodes && (flags & RADIX_NODE_VALID)
+    cmp     esi, [r12 + RadixTree.max_nodes]
+    jae     radix_insert.fail
+    mov     r14d, esi                       ; zero-extended parent_idx
+    mov     rax, r14
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    test    dword [rax + RadixNode.flags], RADIX_NODE_VALID
+    jz      radix_insert.fail
+    mov     r15, [rax + RadixNode.block_hash] ; parent_hash = nodes[parent_idx].block_hash
+    test    ecx, ecx
+    jz      radix_insert.done               ; valid no-op -> return parent_idx
+    jmp     .start_ins
+
+.from_root:
+    test    ecx, ecx
+    jz      radix_insert.fail
+    mov     r14d, RADIX_NULL
+    mov     r15, RADIX_FNV_OFFSET
+
+.start_ins:
+    mov     rax, [r12 + RadixTree.access_step]
+    inc     rax
+    mov     [r12 + RadixTree.access_step], rax
+    mov     [rsp + 0x10], rax
+    xor     ebx, ebx                        ; p = 0
+    jmp     radix_insert.ins_loop
+%endif
 
 section .note.GNU-stack noalloc noexec nowrite progbits
