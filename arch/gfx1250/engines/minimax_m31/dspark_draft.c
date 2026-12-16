@@ -1,0 +1,594 @@
+/*
+ * dspark_draft.c - Freestanding GPU dispatcher for forward_dspark_draft_7.
+ *
+ * Orchestrates the 5-layer DSpark draft model + persistent TP4 Markov/confidence
+ * head using the GPU-verified B20 and B18 kernels, plus the base engine's
+ * 8-row embed, GemmaRMSNorm, and Lamport AllReduce kernels.
+ *
+ * Compiled into minimax_m31_kfd only when DSPARK=1 (-DMM_DSPARK).
+ */
+#include "dspark_host.h"
+
+#define DS_N_GPUS           4u
+#define DS_HIDDEN           6144u
+#define DS_ROW_BYTES        (DS_HIDDEN * 2u)            /* 12288 B BF16 */
+#define DS_RES_BYTES        (DS_HIDDEN * 4u)            /* 24576 B FP32 */
+#define DS_AUX_ROW_BYTES    (5u * DS_ROW_BYTES)         /* 61440 B BF16 */
+#define DS_Q_PER_GPU        16u
+#define DS_KV_PER_GPU       1u
+#define DS_HEAD_DIM         128u
+#define DS_Q_ROW_BYTES      (DS_Q_PER_GPU * DS_HEAD_DIM * 2u)  /* 4096 B */
+#define DS_KV_ROW_BYTES     (DS_KV_PER_GPU * DS_HEAD_DIM * 2u) /* 256 B */
+#define DS_MLP_INTER_GPU    3072u
+#define DS_MLP_ROW_BYTES    (DS_MLP_INTER_GPU * 2u)     /* 6144 B */
+#define DS_VOCAB_PER_GPU    50016u
+#define DS_NOISE_TOKEN_ID   200058u
+#define DS_RMS_EPS_BITS     0x358637BDu                 /* 1e-6f */
+#define DS_MAX_SEQ          1048576u
+#define DS_N_DRAFT_LAYERS   5u
+#define DS_BASE_N_LAYERS    60u
+#define DS_KSLOT_SIZE       4096u
+#define DS_LAMPORT_SENT     0x80000000u
+#define DS_AR_SLOT_BYTES    (DS_N_GPUS * DS_RES_BYTES * 8u)
+#define DS_KFD_VRAM_PUBLIC  0xB0000001u
+#define DS_KARG_BYTES       (256u * 1024u)
+#define DS_MK_NWGS          16u
+#define DS_MK_INBOX_BYTES   4096u
+#define DS_MK_WGSYNC_BYTES  8192u
+
+/* Base kernel slot IDs (must match minimax_main.asm) */
+#define DS_KID_EMBED        0u
+#define DS_KID_RMSNORM      1u
+#define DS_KID_LAMPORT_AR   15u
+
+/* Exported from minimax_main.asm when MM_DSPARK is enabled */
+extern uint64_t g_kcode_va[DS_N_GPUS];
+extern uint64_t g_dspark_kcode_base[DS_N_GPUS]; /* 6 slots: fc, rope, attn, markov, mxfp8, swiglu */
+extern uint64_t g_dspark_prefill_off;           /* byte offset from g_kcode_va to prefill_code */
+extern uint64_t g_hidden[DS_N_GPUS];
+extern uint64_t g_normed[DS_N_GPUS];
+extern uint64_t g_q_buf[DS_N_GPUS];
+extern uint64_t g_k_buf[DS_N_GPUS];
+extern uint64_t g_v_buf[DS_N_GPUS];
+extern uint64_t g_attn_out[DS_N_GPUS];
+extern uint64_t g_p_attn[DS_N_GPUS];
+extern uint64_t g_p_ffn[DS_N_GPUS];
+extern uint64_t g_act_buf[DS_N_GPUS];
+extern uint64_t g_lm_logits[DS_N_GPUS];
+extern uint64_t g_dspark_aux[DS_N_GPUS];
+extern uint64_t g_replay_errors;
+
+/* Exported from safetensors_minimax.asm */
+extern uint64_t g_embed_tokens_vram[DS_N_GPUS];
+extern uint64_t g_lm_head[DS_N_GPUS];
+extern uint64_t g_dspark_fc[DS_N_GPUS];
+extern uint64_t g_dspark_hidden_norm[DS_N_GPUS];
+extern uint64_t g_dspark_final_norm[DS_N_GPUS];
+extern uint64_t g_dspark_conf_w[DS_N_GPUS];
+extern uint64_t g_dspark_conf_b[DS_N_GPUS];
+extern uint64_t g_dspark_markov_w1[DS_N_GPUS];
+extern uint64_t g_dspark_markov_w2[DS_N_GPUS];
+
+typedef struct {
+    uint64_t input_layernorm;
+    uint64_t post_attn_layernorm;
+    uint64_t q_norm;
+    uint64_t k_norm;
+    uint64_t q_proj_w;
+    uint64_t q_proj_s;
+    uint64_t k_proj_w;
+    uint64_t k_proj_s;
+    uint64_t v_proj_w;
+    uint64_t v_proj_s;
+    uint64_t o_proj_w;
+    uint64_t o_proj_s;
+    uint64_t mlp_gate_w;
+    uint64_t mlp_gate_s;
+    uint64_t mlp_up_w;
+    uint64_t mlp_up_s;
+    uint64_t mlp_down_w;
+    uint64_t mlp_down_s;
+} DsparkLayerPtrs;
+
+extern const DsparkLayerPtrs *st_get_layer(uint32_t gpu, uint32_t layer_idx);
+
+/* Exported from kfd_mgpu.asm */
+extern uint64_t kfd_mgpu_alloc_vram(uint32_t gpu, uint64_t size, uint32_t flags);
+extern uint64_t kfd_mgpu_alloc_vram_p2p(uint32_t owner_gpu, uint64_t size);
+extern uint64_t kfd_mgpu_alloc_shared(uint64_t size);
+extern void kfd_mgpu_enqueue(
+    uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+    uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern void kfd_mgpu_enqueue_sys(
+    uint32_t gpu, uint64_t desc_va, uint64_t kernarg_va,
+    uint32_t grid_x, uint32_t block_x, uint32_t lds_bytes);
+extern int64_t kfd_mgpu_sync_all(void);
+
+/* Dedicated DSpark runtime buffers (lazily allocated on first draft call) */
+typedef struct {
+    int ready;
+    uint32_t ar_call_idx;
+    uint64_t ring_k[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    uint64_t ring_v[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    uint64_t cos_tab[DS_N_GPUS];
+    uint64_t sin_tab[DS_N_GPUS];
+    uint64_t pos_buf[DS_N_GPUS];
+    uint64_t ar_inbox[DS_N_GPUS];
+    uint64_t mk_inbox[DS_N_GPUS];
+    uint64_t mk_wgsync[DS_N_GPUS];
+    uint64_t conf_b_f32[DS_N_GPUS];
+    uint64_t karg_base[DS_N_GPUS];
+    uint64_t karg_cur[DS_N_GPUS];
+    uint64_t sh_io; /* coherent host page: [0..27] draft, [32..59] conf, [64..79] timeout */
+} DsparkDraftRuntime;
+
+static DsparkDraftRuntime g_ds_rt;
+
+/* Exact inverse frequencies for rope_theta = 1e7, rotary_dim = 64 */
+static const uint32_t g_rope_inv_freq_bits[32] = {
+    0x3f800000u, 0x3f1ab32bu, 0x3ebaf81au, 0x3e61f836u,
+    0x3e088d77u, 0x3da50957u, 0x3d47763fu, 0x3cf11176u,
+    0x3c91ad39u, 0x3c301052u, 0x3bd4ca14u, 0x3b80967du,
+    0x3b1b690du, 0x3abbd3ecu, 0x3a6301e2u, 0x3a092e02u,
+    0x39a5cb5fu, 0x394860c1u, 0x38f22ce3u, 0x3892587fu,
+    0x3830df51u, 0x37d5c442u, 0x37812dacu, 0x371c1fc4u,
+    0x36bcb0c1u, 0x36640cc6u, 0x3609cf4bu, 0x35a68e4cu,
+    0x35494c56u, 0x34f3499cu, 0x3493048eu, 0x3431af44u,
+};
+
+static float ds_u32_to_f32(uint32_t u) {
+    union { uint32_t u; float f; } v;
+    v.u = u;
+    return v.f;
+}
+
+/* Freestanding double-precision range reduction + degree-11 minimax sin/cos (<1e-7 f32 error) */
+static void ds_sincos_f32(double x, float *out_sin, float *out_cos) {
+    const double inv_pi2 = 0.63661977236758134308;     /* 2 / pi */
+    const double pi2_hi  = 1.57079632673412561417;     /* pi/2 hi */
+    const double pi2_lo  = 6.07710050650619224932e-11; /* pi/2 lo */
+    double kd = x * inv_pi2;
+    int64_t k = (kd >= 0.0) ? (int64_t)(kd + 0.5) : (int64_t)(kd - 0.5);
+    double r = (x - (double)k * pi2_hi) - (double)k * pi2_lo;
+    double r2 = r * r;
+    double s = r * (1.0 + r2 * (-1.66666666666666324348e-1
+                  + r2 * ( 8.33333333332248946124e-3
+                  + r2 * (-1.98412698298579493134e-4
+                  + r2 * ( 2.75573137070700676789e-6
+                  + r2 * (-2.50507602534068634195e-8))))));
+    double c = 1.0 + r2 * (-0.5
+                  + r2 * ( 4.16666666666666019037e-2
+                  + r2 * (-1.38888888888741095749e-3
+                  + r2 * ( 2.48015872894767294178e-5
+                  + r2 * (-2.75573143513906633035e-7
+                  + r2 * ( 2.08757232129817482790e-9))))));
+    switch ((uint32_t)k & 3u) {
+        case 0u: *out_sin = (float)s;  *out_cos = (float)c;  break;
+        case 1u: *out_sin = (float)c;  *out_cos = (float)-s; break;
+        case 2u: *out_sin = (float)-s; *out_cos = (float)-c; break;
+        default: *out_sin = (float)-c; *out_cos = (float)s;  break;
+    }
+}
+
+static void ds_fill_u32(uint64_t va, uint32_t count, uint32_t val) {
+    volatile uint32_t *p = (volatile uint32_t *)(uintptr_t)va;
+    for (uint32_t i = 0u; i < count; ++i)
+        p[i] = val;
+}
+
+static void ds_copy_bytes(void *dst, const void *src, uint32_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (uint32_t i = 0u; i < n; ++i)
+        d[i] = s[i];
+}
+
+static uint64_t ds_karg_alloc(uint32_t gpu, uint32_t bytes) {
+    uint32_t aligned = (bytes + 63u) & ~63u;
+    uint64_t cur = g_ds_rt.karg_cur[gpu];
+    if (cur + aligned > g_ds_rt.karg_base[gpu] + DS_KARG_BYTES)
+        return 0u;
+    g_ds_rt.karg_cur[gpu] = cur + aligned;
+    return cur;
+}
+
+static void ds_fill_rope_rows(uint32_t start_pos, uint32_t count) {
+    float c_row[32];
+    float s_row[32];
+    for (uint32_t r = 0u; r < count; ++r) {
+        uint32_t p = start_pos + r;
+        if (p >= DS_MAX_SEQ)
+            continue;
+        for (uint32_t j = 0u; j < 32u; ++j) {
+            double ang = (double)p * (double)ds_u32_to_f32(g_rope_inv_freq_bits[j]);
+            ds_sincos_f32(ang, &s_row[j], &c_row[j]);
+        }
+        uint64_t off = (uint64_t)p * 32u * 4u;
+        for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+            ds_copy_bytes((void *)(uintptr_t)(g_ds_rt.cos_tab[g] + off), c_row, 128u);
+            ds_copy_bytes((void *)(uintptr_t)(g_ds_rt.sin_tab[g] + off), s_row, 128u);
+        }
+    }
+}
+
+static int ds_ensure_init(void) {
+    if (g_ds_rt.ready)
+        return 0;
+    g_ds_rt.sh_io = kfd_mgpu_alloc_shared(4096u);
+    if (!g_ds_rt.sh_io)
+        return -1;
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
+            uint64_t sz = (uint64_t)DSPARK_WINDOW * DS_KV_ROW_BYTES;
+            g_ds_rt.ring_k[g][l] = kfd_mgpu_alloc_vram(g, sz, DS_KFD_VRAM_PUBLIC);
+            g_ds_rt.ring_v[g][l] = kfd_mgpu_alloc_vram(g, sz, DS_KFD_VRAM_PUBLIC);
+            if (!g_ds_rt.ring_k[g][l] || !g_ds_rt.ring_v[g][l])
+                return -1;
+        }
+        uint64_t tab_sz = (uint64_t)DS_MAX_SEQ * 32u * 4u;
+        g_ds_rt.cos_tab[g] = kfd_mgpu_alloc_vram(g, tab_sz, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.sin_tab[g] = kfd_mgpu_alloc_vram(g, tab_sz, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.pos_buf[g] = kfd_mgpu_alloc_vram(g, 4096u, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.karg_base[g] = kfd_mgpu_alloc_vram(g, DS_KARG_BYTES, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.conf_b_f32[g] = kfd_mgpu_alloc_vram(g, 64u, DS_KFD_VRAM_PUBLIC);
+        g_ds_rt.ar_inbox[g] = kfd_mgpu_alloc_vram_p2p(g, 3u * DS_AR_SLOT_BYTES);
+        g_ds_rt.mk_inbox[g] = kfd_mgpu_alloc_vram_p2p(g, DS_MK_INBOX_BYTES);
+        g_ds_rt.mk_wgsync[g] = kfd_mgpu_alloc_vram(g, DS_MK_WGSYNC_BYTES, DS_KFD_VRAM_PUBLIC);
+        if (!g_ds_rt.cos_tab[g] || !g_ds_rt.sin_tab[g] || !g_ds_rt.pos_buf[g] ||
+            !g_ds_rt.karg_base[g] || !g_ds_rt.conf_b_f32[g] || !g_ds_rt.ar_inbox[g] ||
+            !g_ds_rt.mk_inbox[g] || !g_ds_rt.mk_wgsync[g])
+            return -1;
+
+        ds_fill_u32(g_ds_rt.ar_inbox[g], (3u * DS_AR_SLOT_BYTES) / 4u, DS_LAMPORT_SENT);
+        ds_fill_u32(g_ds_rt.mk_inbox[g], DS_MK_INBOX_BYTES / 4u, DS_LAMPORT_SENT);
+        ds_fill_u32(g_ds_rt.mk_wgsync[g], DS_MK_WGSYNC_BYTES / 4u, DS_LAMPORT_SENT);
+
+        /* Convert 1-element BF16 confidence bias from safetensors -> FP32 scalar */
+        uint16_t bf = 0u;
+        if (g_dspark_conf_b[g])
+            bf = *(const volatile uint16_t *)(uintptr_t)g_dspark_conf_b[g];
+        uint32_t f32_bits = (uint32_t)bf << 16;
+        *(volatile uint32_t *)(uintptr_t)g_ds_rt.conf_b_f32[g] = f32_bits;
+    }
+    g_ds_rt.ar_call_idx = 0u;
+    g_ds_rt.ready = 1;
+    return 0;
+}
+
+static uint64_t ds_kdesc(uint32_t gpu, uint32_t slot) {
+    return g_dspark_kcode_base[gpu] + (uint64_t)slot * DS_KSLOT_SIZE;
+}
+
+static uint64_t ds_prefill_kdesc(uint32_t gpu, uint32_t kid) {
+    return g_kcode_va[gpu] + g_dspark_prefill_off + (uint64_t)kid * DS_KSLOT_SIZE;
+}
+
+static int ds_emit_packed(uint32_t gpu, uint32_t slot, const DsparkDispatch *d, int is_sys) {
+    uint64_t ka = ds_karg_alloc(gpu, d->ka_size);
+    if (!ka)
+        return -1;
+    ds_copy_bytes((void *)(uintptr_t)ka, d->ka, d->ka_size);
+    if (is_sys)
+        kfd_mgpu_enqueue_sys(gpu, ds_kdesc(gpu, slot), ka, d->grid_x, d->block_x, d->lds_bytes);
+    else
+        kfd_mgpu_enqueue(gpu, ds_kdesc(gpu, slot), ka, d->grid_x, d->block_x, d->lds_bytes);
+    return 0;
+}
+
+static int ds_emit_rmsnorm8(uint32_t gpu, uint64_t y_va, uint64_t x_va, uint64_t w_va) {
+    uint64_t ka = ds_karg_alloc(gpu, 64u);
+    if (!ka)
+        return -1;
+    volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)ka;
+    volatile uint32_t *p32 = (volatile uint32_t *)(uintptr_t)ka;
+    p64[0] = y_va;
+    p64[1] = x_va;
+    p64[2] = w_va;
+    p32[6] = DS_HIDDEN;
+    p32[7] = DS_RMS_EPS_BITS;
+    kfd_mgpu_enqueue(gpu, ds_prefill_kdesc(gpu, DS_KID_RMSNORM), ka, 256u * 8u, 256u, 32u);
+    return 0;
+}
+
+static int ds_emit_lamport_ar8(uint32_t gpu, uint64_t in_local_va, uint32_t call_idx) {
+    uint64_t ka = ds_karg_alloc(gpu, 128u);
+    if (!ka)
+        return -1;
+    volatile uint64_t *p64 = (volatile uint64_t *)(uintptr_t)ka;
+    volatile uint32_t *p32 = (volatile uint32_t *)(uintptr_t)ka;
+    p64[0] = g_hidden[gpu];
+    p64[1] = g_hidden[gpu];
+    p64[2] = in_local_va;
+    for (uint32_t r = 0u; r < DS_N_GPUS; ++r)
+        p64[3u + r] = g_ds_rt.ar_inbox[r];
+    p32[22] = DS_HIDDEN;
+    p32[23] = gpu;
+    uint32_t cur = call_idx % 3u;
+    uint32_t clr = (cur + 2u) % 3u;
+    p32[24] = cur * DS_AR_SLOT_BYTES;
+    p32[25] = clr * DS_AR_SLOT_BYTES;
+    p64[13] = g_replay_errors;
+    kfd_mgpu_enqueue(gpu, ds_prefill_kdesc(gpu, DS_KID_LAMPORT_AR), ka, (DS_HIDDEN / 256u) * 64u * 8u, 64u, 0u);
+    return 0;
+}
+
+int forward_dspark_draft_7(
+    uint32_t last_token,
+    uint32_t ctx_start,
+    uint32_t ctx_count,
+    uint32_t query_start_pos,
+    uint32_t cur_slot_idx,
+    uint32_t clr_slot_idx,
+    uint32_t poll_limit,
+    uint32_t out_draft[DSPARK_K],
+    float out_conf[DSPARK_K],
+    uint32_t out_timeout[4]) {
+
+    if (ds_ensure_init() != 0)
+        return -1;
+
+    /* Reset per-step kernarg rings and per-rank coherent timeout flags */
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        g_ds_rt.karg_cur[g] = g_ds_rt.karg_base[g];
+        volatile uint32_t *r_to = (volatile uint32_t *)(uintptr_t)(g_ds_rt.sh_io + (uint64_t)g * 128u + 64u);
+        for (uint32_t i = 0u; i < 4u; ++i)
+            r_to[i] = 0u;
+    }
+
+    /* Clamp aux projection rows to the 8-row g_dspark_aux buffer */
+    uint32_t ctx_m = ctx_count;
+    uint32_t ctx_pos0 = ctx_start;
+    if (ctx_m > DSPARK_VERIFY_ROWS) {
+        ctx_pos0 += (ctx_m - DSPARK_VERIFY_ROWS);
+        ctx_m = DSPARK_VERIFY_ROWS;
+    }
+
+    if (ctx_m > 0u) {
+        ds_fill_rope_rows(ctx_pos0, ctx_m);
+        for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+            volatile uint32_t *pos = (volatile uint32_t *)(uintptr_t)g_ds_rt.pos_buf[g];
+            for (uint32_t r = 0u; r < ctx_m; ++r)
+                pos[r] = ctx_pos0 + r;
+        }
+    }
+    ds_fill_rope_rows(query_start_pos, DSPARK_K);
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        volatile uint32_t *qpos = (volatile uint32_t *)(uintptr_t)(g_ds_rt.pos_buf[g] + 64u);
+        for (uint32_t r = 0u; r < DSPARK_K; ++r)
+            qpos[r] = query_start_pos + r;
+    }
+
+    uint32_t ctx_len = (query_start_pos > DSPARK_WINDOW) ? DSPARK_WINDOW : query_start_pos;
+    uint32_t base_ar = g_ds_rt.ar_call_idx;
+
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        /* --- Phase 1: Project accepted target aux rows -> 5-layer ring KV --- */
+        if (ctx_m > 0u) {
+            DsparkFcKernarg fka;
+            fka.y_ptr = g_hidden[g];
+            fka.w_ptr = g_dspark_fc[g];
+            fka.x_ptr = g_dspark_aux[g];
+            fka.M = ctx_m;
+            fka.N = DS_HIDDEN;
+            fka.K = 5u * DS_HIDDEN;
+            fka.y_stride_b = DS_RES_BYTES; /* flags=1 -> FP32 output for GemmaRMSNorm */
+            fka.w_stride_b = 5u * DS_ROW_BYTES;
+            fka.x_stride_b = DS_AUX_ROW_BYTES;
+            fka.flags = 1u;
+            fka.reserved = 0u;
+            fka.reserved2 = 0u;
+            DsparkDispatch disp;
+            dspark_pack_fc_dispatch(&disp, &fka);
+            if (ds_emit_packed(g, 0u, &disp, 0) != 0)
+                return -1;
+            if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], g_dspark_hidden_norm[g]) != 0)
+                return -1;
+
+            for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
+                const DsparkLayerPtrs *lp = st_get_layer(g, DS_BASE_N_LAYERS + l);
+                uint64_t pd_va = ds_karg_alloc(g, 2u * (uint32_t)sizeof(DsparkMxfp8ProjDesc));
+                if (!pd_va)
+                    return -1;
+                DsparkMxfp8ProjDesc pds[2];
+                pds[0].y_ptr = g_k_buf[g]; pds[0].w_ptr = lp->k_proj_w; pds[0].s_ptr = lp->k_proj_s;
+                pds[0].N = 128u; pds[0].y_stride_b = DS_KV_ROW_BYTES;
+                pds[1].y_ptr = g_v_buf[g]; pds[1].w_ptr = lp->v_proj_w; pds[1].s_ptr = lp->v_proj_s;
+                pds[1].N = 128u; pds[1].y_stride_b = DS_KV_ROW_BYTES;
+                ds_copy_bytes((void *)(uintptr_t)pd_va, pds, (uint32_t)sizeof(pds));
+
+                DsparkMxfp8LinearKernarg lka = {
+                    pd_va, g_normed[g], ctx_m, DS_HIDDEN, DS_ROW_BYTES, 2u, 4u, 0u, 0u
+                };
+                dspark_pack_mxfp8_linear_dispatch(&disp, &lka);
+                if (ds_emit_packed(g, 4u, &disp, 0) != 0)
+                    return -1;
+
+                DsparkRopeRingKernarg rka = {
+                    0u, g_ds_rt.ring_k[g][l], g_ds_rt.ring_v[g][l],
+                    0u, g_k_buf[g], g_v_buf[g],
+                    0u, lp->k_norm, g_ds_rt.cos_tab[g], g_ds_rt.sin_tab[g],
+                    g_ds_rt.pos_buf[g], ctx_m, DS_Q_PER_GPU, DS_KV_PER_GPU,
+                    DSPARK_RING_MASK, 0u, 0u
+                };
+                dspark_pack_rope_ring_dispatch(&disp, &rka);
+                if (ds_emit_packed(g, 1u, &disp, 0) != 0)
+                    return -1;
+            }
+        }
+
+        /* --- Phase 2: 5-layer non-causal 4096-window backbone on 7 query tokens --- */
+        uint64_t eka = ds_karg_alloc(g, 64u);
+        if (!eka)
+            return -1;
+        volatile uint64_t *ep64 = (volatile uint64_t *)(uintptr_t)eka;
+        volatile uint32_t *ep32 = (volatile uint32_t *)(uintptr_t)eka;
+        ep64[0] = g_hidden[g];
+        ep64[1] = g_embed_tokens_vram[g];
+        ep32[4] = last_token;
+        ep32[5] = DS_HIDDEN;
+        ep32[6] = last_token;
+        for (uint32_t i = 1u; i < 8u; ++i)
+            ep32[6u + i] = DS_NOISE_TOKEN_ID;
+        kfd_mgpu_enqueue(g, ds_prefill_kdesc(g, DS_KID_EMBED), eka, (DS_HIDDEN / 4u) * 8u, 64u, 0u);
+
+        uint32_t ar_idx = base_ar;
+        for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
+            const DsparkLayerPtrs *lp = st_get_layer(g, DS_BASE_N_LAYERS + l);
+            DsparkDispatch disp;
+
+            if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], lp->input_layernorm) != 0)
+                return -1;
+
+            /* Grouped Q (2048) + K (128) + V (128) = 36 N-tiles */
+            uint64_t pd_va = ds_karg_alloc(g, 3u * (uint32_t)sizeof(DsparkMxfp8ProjDesc));
+            if (!pd_va)
+                return -1;
+            DsparkMxfp8ProjDesc pds[3];
+            pds[0].y_ptr = g_q_buf[g]; pds[0].w_ptr = lp->q_proj_w; pds[0].s_ptr = lp->q_proj_s;
+            pds[0].N = 2048u; pds[0].y_stride_b = DS_Q_ROW_BYTES;
+            pds[1].y_ptr = g_k_buf[g]; pds[1].w_ptr = lp->k_proj_w; pds[1].s_ptr = lp->k_proj_s;
+            pds[1].N = 128u;  pds[1].y_stride_b = DS_KV_ROW_BYTES;
+            pds[2].y_ptr = g_v_buf[g]; pds[2].w_ptr = lp->v_proj_w; pds[2].s_ptr = lp->v_proj_s;
+            pds[2].N = 128u;  pds[2].y_stride_b = DS_KV_ROW_BYTES;
+            ds_copy_bytes((void *)(uintptr_t)pd_va, pds, (uint32_t)sizeof(pds));
+            DsparkMxfp8LinearKernarg qkv_ka = {
+                pd_va, g_normed[g], DSPARK_K, DS_HIDDEN, DS_ROW_BYTES, 3u, 36u, 0u, 0u
+            };
+            dspark_pack_mxfp8_linear_dispatch(&disp, &qkv_ka);
+            if (ds_emit_packed(g, 4u, &disp, 0) != 0)
+                return -1;
+
+            /* Query QK-Norm + partial NeoX RoPE (in-place) */
+            DsparkRopeRingKernarg qr_ka = {
+                g_q_buf[g], g_k_buf[g], 0u, g_q_buf[g], g_k_buf[g], 0u,
+                lp->q_norm, lp->k_norm, g_ds_rt.cos_tab[g], g_ds_rt.sin_tab[g],
+                g_ds_rt.pos_buf[g] + 64u, DSPARK_K, DS_Q_PER_GPU, DS_KV_PER_GPU,
+                DSPARK_RING_MASK, 1u, 0u
+            };
+            dspark_pack_rope_ring_dispatch(&disp, &qr_ka);
+            if (ds_emit_packed(g, 1u, &disp, 0) != 0)
+                return -1;
+
+            /* Non-causal 4096-window GQA over [ring_ctx, query_kv] */
+            DsparkAttnKernarg aka = {
+                g_attn_out[g], g_q_buf[g], g_ds_rt.ring_k[g][l], g_ds_rt.ring_v[g][l],
+                g_k_buf[g], g_v_buf[g], DSPARK_K, DS_Q_PER_GPU, DS_KV_PER_GPU,
+                ctx_len, query_start_pos, DSPARK_WINDOW, DSPARK_RING_MASK, 0u, 0u, 0u
+            };
+            dspark_pack_attn_dispatch(&disp, &aka);
+            if (ds_emit_packed(g, 2u, &disp, 0) != 0)
+                return -1;
+
+            /* O projection [7, 2048] -> [7, 6144] + TP4 Lamport AR + residual */
+            uint64_t opd_va = ds_karg_alloc(g, (uint32_t)sizeof(DsparkMxfp8ProjDesc));
+            if (!opd_va)
+                return -1;
+            DsparkMxfp8ProjDesc opd = { g_p_attn[g], lp->o_proj_w, lp->o_proj_s, DS_HIDDEN, DS_ROW_BYTES };
+            ds_copy_bytes((void *)(uintptr_t)opd_va, &opd, (uint32_t)sizeof(opd));
+            DsparkMxfp8LinearKernarg oka = {
+                opd_va, g_attn_out[g], DSPARK_K, 2048u, DS_Q_ROW_BYTES, 1u, DS_HIDDEN / 64u, 0u, 0u
+            };
+            dspark_pack_mxfp8_linear_dispatch(&disp, &oka);
+            if (ds_emit_packed(g, 4u, &disp, 0) != 0)
+                return -1;
+            if (ds_emit_lamport_ar8(g, g_p_attn[g], ar_idx++) != 0)
+                return -1;
+
+            /* Post-attention norm + Fused Gate/Up SwiGLU-OAI + Down + TP4 Lamport AR */
+            if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], lp->post_attn_layernorm) != 0)
+                return -1;
+
+            DsparkMxfp8SwigluKernarg ska = {
+                g_act_buf[g], lp->mlp_gate_w, lp->mlp_gate_s, lp->mlp_up_w, lp->mlp_up_s,
+                g_normed[g], DSPARK_K, DS_MLP_INTER_GPU, DS_HIDDEN, DS_MLP_ROW_BYTES, DS_ROW_BYTES, 0u
+            };
+            dspark_pack_mxfp8_swiglu_dispatch(&disp, &ska);
+            if (ds_emit_packed(g, 5u, &disp, 0) != 0)
+                return -1;
+
+            uint64_t dpd_va = ds_karg_alloc(g, (uint32_t)sizeof(DsparkMxfp8ProjDesc));
+            if (!dpd_va)
+                return -1;
+            DsparkMxfp8ProjDesc dpd = { g_p_ffn[g], lp->mlp_down_w, lp->mlp_down_s, DS_HIDDEN, DS_ROW_BYTES };
+            ds_copy_bytes((void *)(uintptr_t)dpd_va, &dpd, (uint32_t)sizeof(dpd));
+            DsparkMxfp8LinearKernarg dka = {
+                dpd_va, g_act_buf[g], DSPARK_K, DS_MLP_INTER_GPU, DS_MLP_ROW_BYTES, 1u, DS_HIDDEN / 64u, 0u, 0u
+            };
+            dspark_pack_mxfp8_linear_dispatch(&disp, &dka);
+            if (ds_emit_packed(g, 4u, &disp, 0) != 0)
+                return -1;
+            if (ds_emit_lamport_ar8(g, g_p_ffn[g], ar_idx++) != 0)
+                return -1;
+        }
+
+        /* --- Phase 3: Final norm + shared lm_head + persistent TP4 Markov/conf --- */
+        if (ds_emit_rmsnorm8(g, g_normed[g], g_hidden[g], g_dspark_final_norm[g]) != 0)
+            return -1;
+
+        DsparkDispatch disp;
+        DsparkFcKernarg lm_ka = {
+            g_lm_logits[g], g_lm_head[g], g_normed[g],
+            DSPARK_K, DS_VOCAB_PER_GPU, DS_HIDDEN,
+            DS_VOCAB_PER_GPU * 4u, DS_ROW_BYTES, DS_ROW_BYTES,
+            1u, 0u, 0u
+        };
+        dspark_pack_fc_dispatch(&disp, &lm_ka);
+        if (ds_emit_packed(g, 0u, &disp, 0) != 0)
+            return -1;
+
+        uint64_t r_sh = g_ds_rt.sh_io + (uint64_t)g * 128u;
+        DsparkMarkovKernarg mka = {
+            r_sh,
+            r_sh + 32u,
+            g_lm_logits[g],
+            g_dspark_markov_w1[g],
+            g_dspark_markov_w2[g],
+            g_normed[g],
+            g_dspark_conf_w[g],
+            g_ds_rt.conf_b_f32[g],
+            g_ds_rt.mk_inbox[0],
+            g_ds_rt.mk_inbox[1],
+            g_ds_rt.mk_inbox[2],
+            g_ds_rt.mk_inbox[3],
+            g_ds_rt.mk_wgsync[g],
+            r_sh + 64u,
+            DSPARK_K,
+            DS_VOCAB_PER_GPU,
+            g * DS_VOCAB_PER_GPU,
+            DS_HIDDEN,
+            last_token,
+            g,
+            DS_N_GPUS,
+            DS_MK_NWGS,
+            cur_slot_idx,
+            clr_slot_idx,
+            poll_limit,
+            0u
+        };
+        dspark_pack_markov_dispatch(&disp, (const DsparkState *)0, &mka);
+        if (ds_emit_packed(g, 3u, &disp, 1) != 0)
+            return -1;
+    }
+
+    g_ds_rt.ar_call_idx = base_ar + (DS_N_DRAFT_LAYERS * 2u);
+    if (kfd_mgpu_sync_all() != 0)
+        return -1;
+
+    volatile uint32_t *sh_u32 = (volatile uint32_t *)(uintptr_t)g_ds_rt.sh_io;
+    volatile float *sh_f32 = (volatile float *)(uintptr_t)(g_ds_rt.sh_io + 32u);
+    for (uint32_t i = 0u; i < DSPARK_K; ++i) {
+        out_draft[i] = sh_u32[i];
+        out_conf[i] = sh_f32[i];
+    }
+    for (uint32_t i = 0u; i < 4u; ++i)
+        out_timeout[i] = 0u;
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        volatile uint32_t *r_to = (volatile uint32_t *)(uintptr_t)(g_ds_rt.sh_io + (uint64_t)g * 128u + 64u);
+        if (r_to[0] != 0u) {
+            for (uint32_t i = 0u; i < 4u; ++i)
+                out_timeout[i] = r_to[i];
+            break;
+        }
+    }
+    return 0;
+}

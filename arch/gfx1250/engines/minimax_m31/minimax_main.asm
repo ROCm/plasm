@@ -37,7 +37,11 @@ extern kfd_mgpu_fini
 extern serve_c1
 global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
 %ifdef MM_DSPARK
-global forward_verify_8, forward_dspark_draft_7, rollback_kv_cache, g_dspark_aux
+global forward_verify_8, rollback_kv_cache
+global g_kcode_va, g_dspark_kcode_base, g_dspark_prefill_off
+global g_hidden, g_normed, g_q_buf, g_k_buf, g_v_buf, g_attn_out
+global g_p_attn, g_p_ffn, g_act_buf, g_lm_logits, g_dspark_aux, g_replay_errors
+extern forward_dspark_draft_7
 extern st_load_dspark_shard
 %endif
 extern st_load_model_dir
@@ -285,6 +289,21 @@ kbin_merge_end:
 align 64
 kbin_aux_cap:       incbin "k_aux_capture_bf16.bin"
 kbin_aux_cap_end:
+align 64
+dspark_draft_code:
+%macro DS_BIN 2
+    times ((%1)*KSLOT_SIZE - ($-dspark_draft_code)) db 0
+    incbin %2
+%endmacro
+    DS_BIN 0, "k_dspark_fc_bf16.bin"
+    DS_BIN 1, "k_dspark_rope_ring.bin"
+    DS_BIN 2, "k_dspark_attn_4096.bin"
+    DS_BIN 3, "k_dspark_markov_conf.bin"
+    DS_BIN 4, "k_gemm_mxfp8_bf16.bin"
+    DS_BIN 5, "k_gemm_mxfp8_swiglu.bin"
+    times (6*KSLOT_SIZE - ($-dspark_draft_code)) db 0
+%define DSPARK_CODE_ALLOC (6*KSLOT_SIZE + 4096)
+g_dspark_prefill_off: dq KCODE_TOTAL
 %endif
 
 align 8
@@ -424,6 +443,7 @@ g_patch_score:      resq N_POS_PATCHES
 g_prefill:          resq 1
 %ifdef MM_DSPARK
 g_verify_head:      resq 1
+g_dspark_kcode_base: resq N_GPUS
 g_dspark_aux:       resq N_GPUS
 g_dspark_aux_save:  resb (N_GPUS * 5 * MM_HIDDEN * 2)
 %endif
@@ -1970,11 +1990,6 @@ rollback_kv_cache:
     mov dword [g_last_block],-1
     mov dword [g_last_splits],-1
     ret
-
-; Placeholder until draft IB dispatch is wired; dspark_host.c falls back cleanly.
-forward_dspark_draft_7:
-    mov eax,-1
-    ret
 %endif
 
 ; Replay [r12d, r13d) in dwords on all ranks. sync_all appends a system
@@ -2376,6 +2391,35 @@ _start:
     inc r12d
     cmp r12d,N_GPUS
     jb .code_rank
+%ifdef MM_DSPARK
+    ; Upload the 6 DSpark draft kernels (B20 + B18) + guard page to each GPU.
+    xor r12d,r12d
+.ds_code_rank:
+    mov edi,r12d
+    mov esi,DSPARK_CODE_ALLOC
+    mov edx,(KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    lea rcx,[g_dspark_kcode_base]
+    mov [rcx + r12*8],rax
+    mov rdi,rax
+    lea rsi,[dspark_draft_code]
+    mov ecx,(6 * KSLOT_SIZE) / 8
+    rep movsq
+    xor eax,eax
+    mov ecx,4096 / 8
+    rep stosq
+    mfence
+    mov rdi,[rcx + r12*8]
+    lea rsi,[dspark_draft_code]
+    mov ecx,(6 * KSLOT_SIZE) / 8
+    repe cmpsq
+    jne .code_err
+    inc r12d
+    cmp r12d,N_GPUS
+    jb .ds_code_rank
+%endif
 %endif
 
     ; Allocate per-GPU scratch and shared buffers

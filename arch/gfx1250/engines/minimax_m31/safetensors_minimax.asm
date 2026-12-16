@@ -1547,7 +1547,7 @@ UP_DS_REP .do_ds_hnorm, g_dspark_hidden_norm
 UP_DS_REP .do_ds_fnorm, g_dspark_final_norm
 UP_DS_REP .do_ds_cw,    g_dspark_conf_w
 UP_DS_REP .do_ds_cb,    g_dspark_conf_b
-UP_DS_ROW .do_ds_mw1,   g_dspark_markov_w1
+UP_DS_REP .do_ds_mw1,   g_dspark_markov_w1
 UP_DS_ROW .do_ds_mw2,   g_dspark_markov_w2
 %endif
 

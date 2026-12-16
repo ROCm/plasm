@@ -82,6 +82,8 @@ KERNELS += k_aux_capture_bf16
 endif
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 ifeq ($(DSPARK),1)
+DSPARK_DRAFT_BINS := $(addprefix $(BUILD)/,k_dspark_fc_bf16.bin k_dspark_rope_ring.bin k_dspark_attn_4096.bin k_dspark_markov_conf.bin k_gemm_mxfp8_bf16.bin k_gemm_mxfp8_swiglu.bin)
+KERNEL_BINS += $(DSPARK_DRAFT_BINS)
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_swigluoai k_allreduce_8gpu_res,$(KERNELS))
 else
 PREFILL_KERNELS := $(filter-out k_gemv_mxfp4 k_gemv_bf16 k_swigluoai k_allreduce_8gpu_res k_argmax_f32,$(KERNELS))
@@ -147,8 +149,11 @@ $(KERNEL_BINS): kernels/prefill.inc kernels/activation.inc
 $(PREFILL_BINS): $(BUILD)/%_prefill.bin: kernels/%.asm minimax_parallel.inc kernels/mx_dot.inc kernels/prefill.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_PREFILL -Wall -Werror -f bin $< -o $@
 
+$(BUILD)/k_gemm_mxfp8_swiglu.bin: kernels/k_gemm_mxfp8_bf16.asm kernels/b17_common.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Ikernels/ $(STRICT_NASM_FLAGS) -DSWIGLU -Wall -Werror -f bin $< -o $@
+
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) -Ikernels/ $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -w-unknown-warning -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
@@ -174,6 +179,9 @@ $(BUILD)/serve_c1.o: serve_c1.c dspark_host.h $(ROOT)/serving/plasm_serve.h $(BU
 $(BUILD)/dspark_host.o: dspark_host.c dspark_host.h | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 
+$(BUILD)/dspark_draft.o: dspark_draft.c dspark_host.h | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+
 $(BUILD)/.dspark: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(DSPARK)" ]; then echo "$(DSPARK)" > $@; fi
 
@@ -181,7 +189,7 @@ REPLAY_CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-pr
 $(BUILD)/replay_timeout.o: replay_timeout.c | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -c $< -o $@
 
-DSPARK_OBJS := $(if $(filter 1,$(DSPARK)),$(BUILD)/dspark_host.o)
+DSPARK_OBJS := $(if $(filter 1,$(DSPARK)),$(BUILD)/dspark_host.o $(BUILD)/dspark_draft.o)
 $(BUILD)/minimax_m31_kfd: $(BUILD)/serve_c1.o $(DSPARK_OBJS) $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 

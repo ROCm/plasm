@@ -86,10 +86,12 @@ void dspark_pack_attn_dispatch(DsparkDispatch *out, const DsparkAttnKernarg *ka)
 
 void dspark_pack_markov_dispatch(DsparkDispatch *out, const DsparkState *st, DsparkMarkovKernarg *ka) {
     dspark_zero_bytes(out, (uint32_t)sizeof(*out));
-    ka->cur_slot_idx = st->call_idx % DSPARK_LAMPORT_SLOTS;
-    ka->clr_slot_idx = (st->call_idx + DSPARK_LAMPORT_SLOTS - 1u) % DSPARK_LAMPORT_SLOTS;
-    if (ka->poll_limit == 0u)
-        ka->poll_limit = st->poll_limit;
+    if (st) {
+        ka->cur_slot_idx = st->call_idx % DSPARK_LAMPORT_SLOTS;
+        ka->clr_slot_idx = (st->call_idx + DSPARK_LAMPORT_SLOTS - 1u) % DSPARK_LAMPORT_SLOTS;
+        if (ka->poll_limit == 0u)
+            ka->poll_limit = st->poll_limit;
+    }
     uint32_t n_wgs = ka->n_wgs ? ka->n_wgs : 1u;
     ka->n_wgs = n_wgs;
     out->kind = DSPARK_KERN_MARKOV_CONF;
@@ -103,9 +105,8 @@ void dspark_pack_markov_dispatch(DsparkDispatch *out, const DsparkState *st, Dsp
 void dspark_pack_mxfp8_linear_dispatch(DsparkDispatch *out, const DsparkMxfp8LinearKernarg *ka) {
     dspark_zero_bytes(out, (uint32_t)sizeof(*out));
     uint32_t m_tiles = (ka->M + 63u) >> 6;
-    uint32_t n_tiles = (ka->N + 63u) >> 6;
     out->kind = DSPARK_KERN_MXFP8_LINEAR;
-    out->grid_x = m_tiles * n_tiles * 128u;
+    out->grid_x = m_tiles * ka->total_n_tiles * 128u;
     out->block_x = 128u;
     out->lds_bytes = 6400u;
     out->ka_size = (uint32_t)sizeof(*ka);

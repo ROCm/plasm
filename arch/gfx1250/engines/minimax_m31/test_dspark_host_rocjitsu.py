@@ -590,3 +590,159 @@ def test_verify8_aux_capture_and_batched_head_in_rocjitsu():
         assert np.array_equal(got_idx, ref_idx), f"8-row argmax idx {got_idx} != {ref_idx}"
         assert np.array_equal(got_val, ref_val), "8-row argmax val mismatch!"
 
+
+def test_dspark_draft_c_dispatch_plan_and_sincos():
+    """Compile dspark_draft.c against a mock KFD harness and verify packet plan,
+    kernargs, Lamport AR slot rotation, BF16->F32 conf_b, timeout aggregation, and RoPE sin/cos."""
+    harness_c = r"""
+    #include <stdint.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include "dspark_host.h"
+
+    typedef struct {
+        uint64_t f[18];
+    } MockLayer;
+
+    uint64_t g_kcode_va[4] = {0x10000000ULL, 0x20000000ULL, 0x30000000ULL, 0x40000000ULL};
+    uint64_t g_dspark_kcode_base[4] = {0x11000000ULL, 0x21000000ULL, 0x31000000ULL, 0x41000000ULL};
+    uint64_t g_dspark_prefill_off = 0x20000ULL;
+    uint64_t g_hidden[4], g_normed[4], g_q_buf[4], g_k_buf[4], g_v_buf[4], g_attn_out[4];
+    uint64_t g_p_attn[4], g_p_ffn[4], g_act_buf[4], g_lm_logits[4], g_dspark_aux[4];
+    uint64_t g_replay_errors = 0x55000000ULL;
+    uint64_t g_embed_tokens_vram[4], g_lm_head[4], g_dspark_fc[4], g_dspark_hidden_norm[4];
+    uint64_t g_dspark_final_norm[4], g_dspark_conf_w[4], g_dspark_conf_b[4];
+    uint64_t g_dspark_markov_w1[4], g_dspark_markov_w2[4];
+
+    static MockLayer g_mock_layers[4][65];
+    static uint16_t g_mock_conf_b_bf16[4] = {0x3FC0u, 0x3FC0u, 0x3FC0u, 0x3FC0u}; /* +1.5f */
+    static uint32_t g_pkt_count[4];
+    static uint32_t g_sys_count[4];
+    static uint32_t g_ar_cur_slots[32];
+    static uint32_t g_ar_n;
+    static uint64_t g_last_sh_io;
+    static uint64_t g_cos_va0, g_sin_va0;
+    static uint64_t g_conf_b_f32_va0;
+    static int g_inject_timeout_rank2;
+
+    const void *st_get_layer(uint32_t gpu, uint32_t layer_idx) {
+        return &g_mock_layers[gpu][layer_idx];
+    }
+    uint64_t kfd_mgpu_alloc_vram(uint32_t gpu, uint64_t size, uint32_t flags) {
+        (void)flags;
+        /* Keep cos/sin mock allocations tiny (only used for test positions < 16384 in mock? No: real malloc) */
+        void *p = calloc(1, (size_t)size);
+        if (gpu == 0 && size == (uint64_t)1048576u * 32u * 4u) {
+            if (!g_cos_va0) g_cos_va0 = (uint64_t)(uintptr_t)p;
+            else if (!g_sin_va0) g_sin_va0 = (uint64_t)(uintptr_t)p;
+        }
+        if (gpu == 0 && size == 64u) g_conf_b_f32_va0 = (uint64_t)(uintptr_t)p;
+        return (uint64_t)(uintptr_t)p;
+    }
+    uint64_t kfd_mgpu_alloc_vram_p2p(uint32_t owner_gpu, uint64_t size) {
+        (void)owner_gpu;
+        return (uint64_t)(uintptr_t)calloc(1, (size_t)size);
+    }
+    uint64_t kfd_mgpu_alloc_shared(uint64_t size) {
+        void *p = calloc(1, (size_t)size);
+        g_last_sh_io = (uint64_t)(uintptr_t)p;
+        return g_last_sh_io;
+    }
+    void kfd_mgpu_enqueue(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        (void)gx; (void)bx; (void)lds;
+        g_pkt_count[gpu]++;
+        if (gpu == 0 && desc == g_kcode_va[0] + g_dspark_prefill_off + 15u * 4096u && g_ar_n < 32u) {
+            const uint32_t *p32 = (const uint32_t *)(uintptr_t)ka;
+            g_ar_cur_slots[g_ar_n++] = p32[24] / (4u * 6144u * 4u * 8u);
+        }
+    }
+    void kfd_mgpu_enqueue_sys(uint32_t gpu, uint64_t desc, uint64_t ka, uint32_t gx, uint32_t bx, uint32_t lds) {
+        (void)desc; (void)ka; (void)gx; (void)bx; (void)lds;
+        g_pkt_count[gpu]++;
+        g_sys_count[gpu]++;
+    }
+    int64_t kfd_mgpu_sync_all(void) {
+        uint32_t *sh = (uint32_t *)(uintptr_t)g_last_sh_io;
+        float *cf = (float *)(uintptr_t)(g_last_sh_io + 32u);
+        for (uint32_t i = 0; i < 7u; ++i) { sh[i] = 100u + i; cf[i] = 0.5f + 0.05f * (float)i; }
+        if (g_inject_timeout_rank2) {
+            uint32_t *r2 = (uint32_t *)(uintptr_t)(g_last_sh_io + 2u * 128u + 64u);
+            r2[0] = 1u; r2[1] = 2u; r2[2] = 4u; r2[3] = 2u;
+        }
+        return 0;
+    }
+
+    extern int forward_dspark_draft_7(
+        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+        uint32_t[7], float[7], uint32_t[4]);
+
+    int run_mock_test(uint32_t out_counts[8], float out_conf_b[1], float out_sc[4], uint32_t out_to[4], uint32_t out_ar[20]) {
+        for (uint32_t g = 0; g < 4u; ++g) {
+            g_dspark_conf_b[g] = (uint64_t)(uintptr_t)&g_mock_conf_b_bf16[g];
+            g_pkt_count[g] = 0; g_sys_count[g] = 0;
+        }
+        g_ar_n = 0; g_inject_timeout_rank2 = 0;
+        uint32_t dt[7], to[4]; float cf[7];
+        /* Call 1: ctx_count = 3, query_start_pos = 131072 -> 61 packets/rank */
+        if (forward_dspark_draft_7(42u, 131069u, 3u, 131072u, 0u, 2u, 98304u, dt, cf, to) != 0)
+            return -1;
+        for (uint32_t g = 0; g < 4u; ++g) out_counts[g] = g_pkt_count[g];
+        if (dt[0] != 100u || dt[6] != 106u || to[0] != 0u) return -2;
+
+        /* Call 2: ctx_count = 0, query_start_pos = 131080, inject rank-2 timeout -> 49 packets/rank */
+        for (uint32_t g = 0; g < 4u; ++g) g_pkt_count[g] = 0;
+        g_inject_timeout_rank2 = 1;
+        if (forward_dspark_draft_7(77u, 131080u, 0u, 131080u, 1u, 0u, 98304u, dt, cf, to) != 0)
+            return -3;
+        for (uint32_t g = 0; g < 4u; ++g) out_counts[4u + g] = g_pkt_count[g];
+        for (uint32_t i = 0; i < 4u; ++i) out_to[i] = to[i];
+        out_conf_b[0] = *(const float *)(uintptr_t)g_conf_b_f32_va0;
+        const float *ct = (const float *)(uintptr_t)g_cos_va0;
+        const float *st = (const float *)(uintptr_t)g_sin_va0;
+        out_sc[0] = st[131072u * 32u + 0u];
+        out_sc[1] = ct[131072u * 32u + 0u];
+        out_sc[2] = st[131072u * 32u + 15u];
+        out_sc[3] = ct[131072u * 32u + 15u];
+        for (uint32_t i = 0; i < 20u; ++i) out_ar[i] = g_ar_cur_slots[i];
+        return 0;
+    }
+    """
+    with tempfile.TemporaryDirectory() as td:
+        hc = Path(td) / "mock_harness.c"
+        so = Path(td) / "libdspark_draft_mock.so"
+        hc.write_text(harness_c)
+        subprocess.run(
+            [
+                "gcc", "-O2", "-shared", "-fPIC", "-Wall", "-Wextra", "-Werror",
+                f"-I{HERE}", str(HERE / "dspark_host.c"), str(HERE / "dspark_draft.c"),
+                str(hc), "-o", str(so),
+            ],
+            check=True,
+        )
+        lib = ctypes.CDLL(str(so))
+        counts = (ctypes.c_uint32 * 8)()
+        conf_b = (ctypes.c_float * 1)()
+        sc = (ctypes.c_float * 4)()
+        to = (ctypes.c_uint32 * 4)()
+        ar = (ctypes.c_uint32 * 20)()
+        rc = lib.run_mock_test(counts, conf_b, sc, to, ar)
+        assert rc == 0, f"run_mock_test failed with {rc}"
+        # Call 1 (ctx>0): 2 (fc+hnorm) + 5*2 (kv+rope) + 1 (embed) + 5*10 (layers) + 3 (fnorm+lm+markov) = 66
+        assert list(counts[:4]) == [66, 66, 66, 66]
+        # Call 2 (ctx==0): 1 + 50 + 3 = 54
+        assert list(counts[4:]) == [54, 54, 54, 54]
+        # BF16 0x3FC0 -> +1.5f exact
+        assert conf_b[0] == 1.5
+        # Rank-2 timeout aggregated cleanly
+        assert list(to) == [1, 2, 4, 2]
+        # Dedicated Lamport AR 3-slot rotation wraps cleanly across 2 calls (10 ARs each)
+        assert list(ar) == [i % 3 for i in range(20)]
+        # Freestanding sin/cos accuracy at pos=131072 (< 2e-6)
+        inv0 = np.float32(1.0)
+        inv15 = np.frombuffer(struct.pack("<I", 0x3a092e02), dtype=np.float32)[0]
+        assert abs(sc[0] - math.sin(131072.0 * float(inv0))) < 2e-6
+        assert abs(sc[1] - math.cos(131072.0 * float(inv0))) < 2e-6
+        assert abs(sc[2] - math.sin(131072.0 * float(inv15))) < 2e-6
+        assert abs(sc[3] - math.cos(131072.0 * float(inv15))) < 2e-6
+
+

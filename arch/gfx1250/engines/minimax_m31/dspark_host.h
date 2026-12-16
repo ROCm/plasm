@@ -129,12 +129,23 @@ typedef struct __attribute__((packed)) {
     uint64_t y_ptr;
     uint64_t w_ptr;
     uint64_t s_ptr;
+    uint32_t N;
+    uint32_t y_stride_b;
+} DsparkMxfp8ProjDesc;
+
+typedef struct __attribute__((packed)) {
+    uint64_t projs_ptr;
     uint64_t x_ptr;
     uint32_t M;
-    uint32_t N;
     uint32_t K;
-    uint32_t y_stride_b;
+    uint32_t x_stride_b;
+    uint32_t n_projs;
+    uint32_t total_n_tiles;
+    uint32_t flags;
+    uint64_t reserved;
 } DsparkMxfp8LinearKernarg;
+
+_Static_assert(sizeof(DsparkMxfp8ProjDesc) == 32, "DsparkMxfp8ProjDesc size mismatch");
 
 typedef struct __attribute__((packed)) {
     uint64_t out_ptr;
