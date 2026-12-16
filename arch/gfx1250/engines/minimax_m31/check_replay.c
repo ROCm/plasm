@@ -180,7 +180,16 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             plan = router = NULL;
             break;
         case REDUCE:
+#if MM_BF16_ACT
+            CHECK(a[23] == g && a[22] == 6144 && p->grid == M * 256 && p->block == 256 && p->lds == 32);
+            if (plan && (ar % 2)) {
+                CHECK(address(a, 136) == address(plan, 0) && address(a, 144) == address(router, 8));
+                CHECK(a[39] == 4096 && a[40] == 0x5000);
+                plan = router = NULL;
+            }
+#else
             CHECK(a[23] == g && a[22] == 6144 && p->grid == M * 1536);
+#endif
             CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * M &&
                   a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * M);
             ar++;
@@ -280,7 +289,21 @@ static unsigned check_rank(unsigned g) {
             const Packet *norm = &ctx->ring[(start + i - 3) % RING];
             const Packet *out = &ctx->ring[(start + i + 4) % RING];
             CHECK(proj->code == first->code + 2 * SLOT && out->code == proj->code);
+#if MM_BF16_ACT
+            if (score == 0) {
+                CHECK(address(proj->args, 24) == address(norm->args, 0));
+            } else {
+                const Packet *prev_ar = norm;
+#if MM_DSPARK
+                if (prev_ar->code == first->code + AUX * SLOT)
+                    prev_ar = &ctx->ring[(start + i - 4) % RING];
+#endif
+                CHECK(prev_ar->code == first->code + REDUCE * SLOT);
+                CHECK(address(proj->args, 24) == address(prev_ar->args, 112));
+            }
+#else
             CHECK(address(proj->args, 24) == address(norm->args, 0));
+#endif
             CHECK(address(qk, 0) == address(proj->args, 0));
             CHECK(address(qk, 8) == address(proj->args, 48));
             CHECK(address(qk, 16) == address(proj->args, 80));
@@ -339,32 +362,28 @@ static unsigned check_rank(unsigned g) {
             break;
 #if MM_GROUPED_MOE
         case GROUP: {
-            CHECK(MM_GROUPED_MOE && i && i + 4 < count);
+            CHECK(MM_GROUPED_MOE && i && i + 3 < count);
             CHECK(score == plans + 4 && p->header == 0x0b02);
             CHECK(p->grid == 32 && p->block == 32 && p->lds == 0);
             const Packet *router = &ctx->ring[(start + i - 1) % RING];
             const Packet *gu = &ctx->ring[(start + i + 1) % RING];
             const Packet *dn = &ctx->ring[(start + i + 2) % RING];
-            const Packet *fold = &ctx->ring[(start + i + 3) % RING];
-            const Packet *reduce = &ctx->ring[(start + i + 4) % RING];
+            const Packet *reduce = &ctx->ring[(start + i + 3) % RING];
             CHECK(router->code == first->code + ROUTER * SLOT && router->header == 0x0802);
             CHECK(address(router->args, 0) == address(a, 8) && address(router->args, 8) == address(a, 16));
             CHECK(gu->code == first->code + GATE_UP * SLOT && dn->code == first->code + DOWN * SLOT);
-            CHECK(gu->header == 0x0b02 && dn->header == 0x0b02 && fold->header == 0x0b02);
+            CHECK(gu->header == 0x0b02 && dn->header == 0x0b02);
             CHECK(gu->grid == rows * 4 * 192 * 128 && gu->block == 128 && gu->lds == 4096);
             CHECK(dn->grid == rows * 4 * 384 * 128 && dn->block == 128 && dn->lds == 2048);
             CHECK(address(gu->args, 0) == address(dn->args, 40));
             CHECK(address(gu->args, 48) == address(a, 0) && address(dn->args, 48) == address(a, 0));
             for (unsigned w = 0; w < 6; w++)
                 CHECK(address(w < 4 ? gu->args : dn->args, 8 * (1 + w % 4)) == layers[g][score - 1][20 + w]);
-            CHECK(fold->code == first->code + FOLD * SLOT);
-            CHECK(fold->grid == rows * 6144 / 4 && fold->block == 128 && fold->lds == 0);
-            CHECK(address(fold->args, 8) == address(dn->args, 0));
-            CHECK(address(fold->args, 16) == address(a, 0) && address(fold->args, 24) == address(a, 16));
             CHECK(reduce->code == first->code + REDUCE * SLOT);
-            CHECK(address(fold->args, 0) == address(reduce->args, 16));
+            CHECK(address(reduce->args, 128) == address(dn->args, 0));
+            CHECK(address(reduce->args, 136) == address(a, 0) && address(reduce->args, 144) == address(a, 16));
             uintptr_t buffers[] = {address(a, 0), address(a, 8), address(a, 16), address(gu->args, 0),
-                                   address(dn->args, 0), address(fold->args, 0), address(gu->args, 40)};
+                                   address(dn->args, 0), address(reduce->args, 16), address(gu->args, 40)};
             for (unsigned j = 0; j < 7; j++) {
                 CHECK(buffers[j]);
                 for (unsigned k = 0; k < j; k++)
@@ -375,7 +394,11 @@ static unsigned check_rank(unsigned g) {
         }
 #endif
         case REDUCE:
+#if MM_BF16_ACT
+            CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 256 && p->block == 256 && p->lds == 32);
+#else
             CHECK(a[23] == g && a[22] == 6144 && p->grid == rows * 1536);
+#endif
             CHECK(a[24] == (ar % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS &&
                   a[25] == ((ar + 2) % 3) * RANKS * 6144 * 4 * SCRATCH_ROWS);
             ar++;
