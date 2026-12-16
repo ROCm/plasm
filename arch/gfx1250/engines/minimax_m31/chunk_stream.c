@@ -10,6 +10,7 @@ enum { M = MM_CHUNK_ROWS, STRIDE = 6144 * 2, SLOT = 4096, KERNELS = 21, TILES = 
 #endif
 enum {
     LINEAR = 2,
+    ROUTER_GEMV = 5,
     GQA = 7,
     GATE = 12,
     UP = 13,
@@ -47,6 +48,10 @@ int chunk_stream(Packet *out, const Packet *base, unsigned count, uint32_t *stor
         case GATE:
             // Keep the original projection arguments and partition M by 16.
             p->grid = base[i].grid * (M / 16);
+            continue;
+        case ROUTER_GEMV:
+            // 8-wave split-K router handles 8 rows per WG, sharing FP32 weights.
+            p->grid = base[i].grid * (M / 8);
             continue;
         case GQA:
             words = 32;

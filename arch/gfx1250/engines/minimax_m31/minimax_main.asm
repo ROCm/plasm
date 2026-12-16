@@ -1282,9 +1282,15 @@ record_step_ib:
     call kdesc_va
     mov rsi,rax
     mov edi,ebx
+%ifdef MM_BF16_ACT
+    mov ecx,(MM_N_EXPERT * 256)
+    mov r8d,256
+    mov r9d,256
+%else
     mov ecx,(MM_N_EXPERT * 32)
     mov r8d,32
     xor r9d,r9d
+%endif
     call kfd_mgpu_enqueue_nobar_norel
 
 .mlp_down:
@@ -1664,13 +1670,19 @@ record_step_ib:
     cmp r8,KID_GEMV_MXFP8 * KSLOT_SIZE
     je .split_grid
     cmp r8,KID_MLP_GU_MXFP8 * KSLOT_SIZE
+    je .split_grid
+%endif
+%ifdef MM_BF16_ACT
+    cmp r8,KID_GEMV_F32 * KSLOT_SIZE
     jne .not_split
+%else
+    jmp .not_split
+%endif
 .split_grid:
     mov r10d,[rsi + 12]
     mov [rsi + SZ_IB_BUF + 12],r10d
     jmp .next
 .not_split:
-%endif
 %ifdef MM_GROUPED_MOE
     ; One wave builds the plan for the entire group of rows.
     cmp r8,KID_GROUP * KSLOT_SIZE

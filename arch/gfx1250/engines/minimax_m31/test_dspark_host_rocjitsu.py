@@ -2053,6 +2053,74 @@ def test_moe_w4a16_bit_exact_1_8_64_rocjitsu():
         assert cos_dn > 0.9999, f"Down cos={cos_dn}"
 
 
+def test_router_gemv_f32_splitk_bit_exact_1_8_64_rocjitsu():
+    """Verify 8-wave split-K shared-weight k_gemv_f32 (M=1, M=8, M=64) matches
+    FP32 reference and produces bit-identical router logits across 1, 8, and 64 rows."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p_r1 = build_dir / "k_gemv_f32.bin"
+    p_r8 = build_dir / "k_gemv_f32_prefill.bin"
+    p_r64 = build_dir / "k_gemv_f32_batch.bin"
+    for p in (p_r1, p_r8, p_r64):
+        assert p.exists(), f"Missing {p}"
+
+    # Verify new 8-wave split-K kernel descriptor has 256 B LDS
+    r8_lds = struct.unpack_from("<I", p_r8.read_bytes(), 0)[0]
+    r64_lds = struct.unpack_from("<I", p_r64.read_bytes(), 0)[0]
+    assert r8_lds == 256, f"Expected 256 B LDS for 8-wave split-K k_gemv_f32_prefill, got {r8_lds}"
+    assert r64_lds == 256, f"Expected 256 B LDS for 8-wave split-K k_gemv_f32_batch, got {r64_lds}"
+
+    rng = np.random.default_rng(2026121605)
+    M_exp = 16  # test 16 experts (same math as 128)
+    row_stride_elems = 6144
+    logit_stride_elems = 128
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k_r1 = kfd.load_kernel(p_r1)
+        k_r8 = kfd.load_kernel(p_r8)
+        k_r64 = kfd.load_kernel(p_r64)
+
+        for K in (2048, 4096, 6144):
+            w_f32 = rng.standard_normal((M_exp, K)).astype(np.float32) * 0.1
+            x64_buf = np.zeros((64, row_stride_elems), dtype=np.uint16)
+            x64_bf = _f32_to_bf16(rng.standard_normal((64, K)).astype(np.float32) * 0.25)
+            x64_buf[:, :K] = x64_bf
+            x64_r = _bf16_to_f32(x64_bf)
+
+            bw = kfd.alloc(w_f32.nbytes); bw.write_array(w_f32)
+            bx = kfd.alloc(x64_buf.nbytes); bx.write_array(x64_buf)
+            by1 = kfd.alloc(logit_stride_elems * 4)
+            by8 = kfd.alloc(8 * logit_stride_elems * 4)
+            by64 = kfd.alloc(64 * logit_stride_elems * 4)
+            by1.write_array(np.zeros(logit_stride_elems, dtype=np.float32))
+            by8.write_array(np.zeros(8 * logit_stride_elems, dtype=np.float32))
+            by64.write_array(np.zeros(64 * logit_stride_elems, dtype=np.float32))
+
+            ka1 = struct.pack("<QQQII", by1.va, bw.va, bx.va, M_exp, K)
+            ka8 = struct.pack("<QQQII", by8.va, bw.va, bx.va, M_exp, K)
+            ka64 = struct.pack("<QQQII", by64.va, bw.va, bx.va, M_exp, K)
+
+            kfd.dispatch(k_r1, ka1, grid_x=M_exp * 256, block_x=256, lds_bytes=256)
+            kfd.dispatch(k_r8, ka8, grid_x=M_exp * 256, block_x=256, lds_bytes=256)
+            # 64 rows / 8 rows per WG = 8 row-tiles per expert
+            kfd.dispatch(k_r64, ka64, grid_x=M_exp * 8 * 256, block_x=256, lds_bytes=256)
+
+            g1 = by1.read_array(np.float32, logit_stride_elems)[:M_exp]
+            g8 = by8.read_array(np.float32, 8 * logit_stride_elems).reshape(8, logit_stride_elems)[:, :M_exp]
+            g64 = by64.read_array(np.float32, 64 * logit_stride_elems).reshape(64, logit_stride_elems)[:, :M_exp]
+
+            # Bit-for-bit identical across M=1, M=8, and M=64!
+            assert np.array_equal(g1.view(np.uint32), g8[0].view(np.uint32)), f"K={K}: M=1 vs M=8 bit mismatch"
+            assert np.array_equal(g8.view(np.uint32), g64[:8].view(np.uint32)), f"K={K}: M=8 vs M=64 bit mismatch"
+
+            ref64 = x64_r @ w_f32.T
+            max_err = float(np.max(np.abs(g64 - ref64)))
+            assert max_err < 1e-4, f"K={K}: max_err={max_err}"
+
+
+
 
 
 
