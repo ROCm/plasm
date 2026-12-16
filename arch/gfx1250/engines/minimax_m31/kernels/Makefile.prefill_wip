@@ -1,0 +1,42 @@
+NASM ?= nasm
+PYTHON ?= python3
+OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
+ROOT := ../../../../..
+ISA_DIR := $(ROOT)/toolchain/isa
+VERIFY := $(ROOT)/toolchain/verify/amdgpu.py
+WMMA_CHECK := $(ROOT)/toolchain/verify/wmma_hazards.py
+BUILD ?= ../build/prefill_wip
+KSLOT_MAX ?= 4096
+
+B17_KERNELS := k_rope_kv_chunk k_index_score_wmma k_index_topk_chunk \
+               k_gqa_chunk k_gqa_merge_chunk k_gqa_chunk_v2 k_gqa_merge_chunk_v2
+BINS := $(patsubst %,$(BUILD)/%.bin,$(B17_KERNELS)) \
+        $(BUILD)/k_gemm_mxfp8_bf16.bin $(BUILD)/k_gemm_mxfp8_swiglu.bin
+
+.PHONY: all clean check-hazards
+
+all: $(BINS) check-hazards
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD)/%.bin: %.asm b17_common.inc $(ISA_DIR)/gfx1250_strict.inc | $(BUILD)
+	$(NASM) -f bin -I $(ISA_DIR)/ -I ./ $< -o $@
+	@sz=$$(stat -c%s $@); if [ "$$sz" -gt $(KSLOT_MAX) ]; then echo "ERROR: $@ is $$sz B > $(KSLOT_MAX) B"; rm -f $@; exit 1; fi
+	$(PYTHON) $(VERIFY) --arch gfx1250 --objdump $(OBJDUMP) --skip-desc 256 $@ > $(BUILD)/$*.verify
+
+$(BUILD)/k_gemm_mxfp8_bf16.bin: k_gemm_mxfp8_bf16.asm b17_common.inc $(ISA_DIR)/gfx1250_strict.inc | $(BUILD)
+	$(NASM) -f bin -I $(ISA_DIR)/ -I ./ $< -o $@
+	@sz=$$(stat -c%s $@); if [ "$$sz" -gt $(KSLOT_MAX) ]; then echo "ERROR: $@ is $$sz B > $(KSLOT_MAX) B"; rm -f $@; exit 1; fi
+	$(PYTHON) $(VERIFY) --arch gfx1250 --objdump $(OBJDUMP) --skip-desc 256 $@ > $(BUILD)/k_gemm_mxfp8_bf16.verify
+
+$(BUILD)/k_gemm_mxfp8_swiglu.bin: k_gemm_mxfp8_bf16.asm b17_common.inc $(ISA_DIR)/gfx1250_strict.inc | $(BUILD)
+	$(NASM) -f bin -DSWIGLU -I $(ISA_DIR)/ -I ./ $< -o $@
+	@sz=$$(stat -c%s $@); if [ "$$sz" -gt $(KSLOT_MAX) ]; then echo "ERROR: $@ is $$sz B > $(KSLOT_MAX) B"; rm -f $@; exit 1; fi
+	$(PYTHON) $(VERIFY) --arch gfx1250 --objdump $(OBJDUMP) --skip-desc 256 $@ > $(BUILD)/k_gemm_mxfp8_swiglu.verify
+
+check-hazards: $(BINS)
+	$(PYTHON) $(WMMA_CHECK) $(BINS)
+
+clean:
+	rm -rf $(BUILD)
