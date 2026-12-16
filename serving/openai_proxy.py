@@ -515,7 +515,8 @@ class CheckpointTokenizer(BPETokenizer):
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
 
     def _encode_rust_with_spans(self, text: str):
-        enc = self._rust_tok.encode(text, add_special_tokens=False)
+        # The Rust batch binding releases the GIL, even for one prompt.
+        enc = self._rust_tok.encode_batch([text], add_special_tokens=False)[0]
         return enc.ids, enc.token_to_chars, enc.char_to_token
 
     def encode(self, text, add_bos=False):
@@ -636,7 +637,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         is_chat = path == "/v1/chat/completions"
         clen = int(self.headers.get("Content-Length", "0"))
-        req_obj = _json_loads(self.rfile.read(clen))
+        # Tool arguments can contain integers beyond the 64-bit range.
+        # Preserve their decimal values when rendering the chat template.
+        req_obj = json.loads(self.rfile.read(clen).decode("utf-8"))
 
         tok = self.server.tok
         model = req_obj.get("model", self.server.model_name)

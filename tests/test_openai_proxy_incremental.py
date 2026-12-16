@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import concurrent.futures
+import io
 import json
 import sys
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "serving"))
@@ -115,3 +118,50 @@ def test_json_helpers_roundtrip():
     assert isinstance(raw, bytes)
     assert op._json_loads(raw) == obj
     assert json.loads(raw.decode("utf-8")) == obj
+
+
+def test_request_preserves_large_tool_integers(monkeypatch):
+    values = [2**64 + 1, -(2**63) - 1]
+    call = {"function": {"name": "lookup", "arguments": {"keys": values}}}
+    body = json.dumps({"messages": [{"role": "assistant", "tool_calls": [call]}]}).encode()
+    if op._orjson is None:
+        # Model the optional decoder's conversion of out-of-range integers.
+        decoder = SimpleNamespace(loads=lambda raw: json.loads(raw, parse_int=float))
+        monkeypatch.setattr(op, "_orjson", decoder)
+
+    observed = []
+
+    def capture(req):
+        observed.extend(req["messages"][0]["tool_calls"][0]["function"]["arguments"]["keys"])
+        raise ValueError("stop before backend connection")
+
+    tok = object.__new__(op.CheckpointTokenizer)
+    tok.chat_ids = capture
+    handler = object.__new__(op.ProxyHandler)
+    handler.server = SimpleNamespace(tok=tok, model_name="test")
+    handler.path = "/v1/chat/completions"
+    handler.headers = {"Content-Length": str(len(body))}
+    handler.rfile = io.BytesIO(body)
+    handler._send_json = lambda *args: None
+    handler.do_POST()
+    assert observed == values
+    assert all(type(value) is int for value in observed)
+
+
+def test_concurrent_cold_prompts_use_batch_binding():
+    ready = threading.Barrier(2)
+
+    def encode_batch(texts, *, add_special_tokens):
+        assert len(texts) == 1 and add_special_tokens is False
+        ready.wait(timeout=5)
+        ids, t2c, c2t = _make_word_encoder()(texts[0])
+        return [SimpleNamespace(ids=ids, token_to_chars=t2c, char_to_token=c2t)]
+
+    tok = object.__new__(op.CheckpointTokenizer)
+    tok._rust_tok = SimpleNamespace(encode_batch=encode_batch)
+    tok._prefix_cache = op.IncrementalPrefixCache()
+    inputs = ["first prompt " * 128, "second prompt " * 128]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        outputs = list(pool.map(tok.encode, inputs))
+    assert outputs == [_make_word_encoder()(text)[0] for text in inputs]
+    assert tok._prefix_cache.misses == 2
