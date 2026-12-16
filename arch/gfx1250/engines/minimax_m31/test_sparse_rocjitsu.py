@@ -89,8 +89,12 @@ def test_sparse_transition(emulator, rows, chunk_gqa):
             status.va,
         )
         groups = completed if completed >= 16 else 1
-        kfd.dispatch(score, args, grid_x=rows * groups * 256, block_x=256, lds_bytes=32)
-        kfd.dispatch(select, args, grid_x=rows * 256, block_x=256, lds_bytes=64)
+        if bf16:
+            kfd.dispatch(score, args, grid_x=groups * 256, block_x=256, lds_bytes=512)
+            kfd.dispatch(select, args, grid_x=rows * 512, block_x=512, lds_bytes=29696)
+        else:
+            kfd.dispatch(score, args, grid_x=rows * groups * 256, block_x=256, lds_bytes=32)
+            kfd.dispatch(select, args, grid_x=rows * 256, block_x=256, lds_bytes=64)
         if chunk_gqa:
             meta.write_array(np.array([[pos + r, 0, completed, splits] for r in range(rows)], dtype=np.uint32))
             args = struct.pack(
