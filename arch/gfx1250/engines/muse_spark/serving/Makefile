@@ -20,6 +20,10 @@ endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
 endif
+CB_META_VRAM ?= 0
+ifeq ($(SPX_TP4):$(CB_META_VRAM),1:1)
+EXTRA_NASM += -DCB_META_VRAM
+endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
 KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I. -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
 

@@ -20,6 +20,10 @@ endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM_FLAGS += -DCB_PROFILE
 endif
+CB_META_VRAM ?= 0
+ifeq ($(SPX_TP4):$(CB_META_VRAM),1:1)
+EXTRA_NASM_FLAGS += -DCB_META_VRAM
+endif
 
 KERNELS := \
 	k_rmsnorm_muse \
@@ -198,7 +202,7 @@ $(MUSE_SERVE_OBJS): serving_objs
 	@:
 
 serving_objs:
-	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
+	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) CB_META_VRAM=$(CB_META_VRAM) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^

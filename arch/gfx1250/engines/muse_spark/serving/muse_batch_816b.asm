@@ -504,6 +504,362 @@ cb_get_ws:
     add     rax, rdx
     ret
 
+%ifdef CB_META_VRAM
+%ifndef MS_SPX_TP4
+    %error "CB_META_VRAM requires MS_SPX_TP4"
+%endif
+; TP4-only per-GPU VRAM mirror of step metadata and block tables.
+; Reserve 0x28000..0x2A400 for future S7 descriptors; place EP remap at 0x2C000.
+%define META_S7_RESV 0x28000
+%define META_EP      0x2C000
+%define META_FULL    0x30000
+%define META_PLANE   (4 * CB_MAX_REQS * CB_MAX_PAGES_REQ)
+%define META_SWA     (META_FULL + META_PLANE)
+%define META_BYTES   (META_SWA + META_PLANE)
+%if CB_SM_LM_ROWS + 4 * CB_MAX_M > META_S7_RESV || META_S7_RESV + 16 * CB_MAX_ATTN_TILES > META_EP || META_EP + MS_N_LAYER * 256 > META_FULL
+    %error "metadata layout overlap"
+%endif
+section .bss
+alignb 64
+cb_meta_mem:       resq 4
+cb_meta_sm:        resq 4
+cb_meta_full:      resq 4
+cb_meta_swa:       resq 4
+cb_meta_ep:        resq 4
+cb_meta_lo:        resd CB_MAX_REQS
+cb_meta_hi:        resd CB_MAX_REQS
+cb_meta_valid:     resq 1
+cb_meta_stride:    resd 1
+cb_meta_nomem:     resd 1
+cb_meta_ep_synced: resq 1
+alignb 64
+cb_meta_shadow:    resb 2 * META_PLANE
+section .data
+align 4
+global cb_meta_vram
+cb_meta_vram: dd 0
+meta_key: db 'PLASM_META_VRAM='
+meta_len equ $-meta_key
+section .text
+global cb_meta_env
+cb_meta_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [meta_key]
+    mov ecx, meta_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 1
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [cb_meta_vram], eax
+    jmp .next
+.ok:
+    ret
+.bad:
+    mov edi, 64
+    mov eax, 60
+    syscall
+
+; eax = slot, edx = first position, r8d = last inclusive position.
+; Merge every query span per slot. Keep SWA conservative for the first query.
+%macro META_BOUNDS 0
+    shr r8d, 4
+    cmp r8d, [r12+CbFwdArgs.max_pages_req]
+    jae .bad
+    inc r8d
+    cmp r8d, [cb_meta_hi+rax*4]
+    cmovb r8d, [cb_meta_hi+rax*4]
+    mov [cb_meta_hi+rax*4], r8d
+    shr edx, 4
+    xor r9d, r9d
+    sub edx, 128
+    cmovb edx, r9d
+    cmp edx, [cb_meta_lo+rax*4]
+    cmova edx, [cb_meta_lo+rax*4]
+    mov [cb_meta_lo+rax*4], edx
+%endmacro
+
+; rdi = CbFwdArgs. No packets may consume the previous snapshot at this point.
+; Return 0 if ready or a negative error before the first enqueue.
+global cb_meta_publish
+cb_meta_publish:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 8
+    mov r12, rdi
+    mov r13, [cb_shared_meta]
+    cmp dword [g_n_gpus], 4
+    jne .bad
+    cmp dword [cb_meta_vram], 0
+    jne .mirror
+    xor ebx, ebx
+.gtt:
+    mov [cb_meta_sm + rbx*8], r13
+    mov rax, [r12+CbFwdArgs.bt_full]
+    mov [cb_meta_full + rbx*8], rax
+    mov rax, [r12+CbFwdArgs.bt_swa]
+    mov [cb_meta_swa + rbx*8], rax
+    mov rax, [cb_ep_remap_gpu]
+    mov [cb_meta_ep + rbx*8], rax
+    inc ebx
+    cmp ebx, 4
+    jb .gtt
+    jmp .ok
+.mirror:
+    cmp dword [cb_meta_vram], 1
+    jne .bad
+    cmp dword [cb_meta_nomem], 0
+    jne .nomem
+    mov ecx, [r12+CbFwdArgs.max_reqs]
+    dec ecx
+    cmp ecx, CB_MAX_REQS
+    jae .bad
+    mov ecx, [r12+CbFwdArgs.max_pages_req]
+    dec ecx
+    cmp ecx, CB_MAX_PAGES_REQ
+    jae .bad
+    cmp qword [r12+CbFwdArgs.bt_full], 0
+    je .bad
+    cmp qword [r12+CbFwdArgs.bt_swa], 0
+    je .bad
+    mov ecx, [r12+CbFwdArgs.M]
+    dec ecx
+    cmp ecx, CB_MAX_M
+    jae .bad
+    mov ecx, [r12+CbFwdArgs.n_tiles]
+    dec ecx
+    cmp ecx, CB_MAX_ATTN_TILES
+    jae .bad
+    cmp qword [r12+CbFwdArgs.lm_row_idx], 0
+    je .lm_ok
+    mov ecx, [r12+CbFwdArgs.n_lm]
+    cmp ecx, CB_MAX_M
+    ja .bad
+.lm_ok:
+    lea rdi, [cb_meta_lo]
+    mov eax, -1
+    mov ecx, CB_MAX_REQS
+    rep stosd
+    lea rdi, [cb_meta_hi]
+    xor eax, eax
+    mov ecx, CB_MAX_REQS
+    rep stosd
+    xor r14d, r14d
+    lea rsi, [r13+CB_SM_TOK_META]
+    mov ecx, [r12+CbFwdArgs.M]
+.tokens:
+    mov eax, [rsi+4]
+    cmp eax, [r12+CbFwdArgs.max_reqs]
+    jae .bad
+    bts r14, rax
+    mov edx, [rsi]
+    mov r8d, edx
+    META_BOUNDS
+    add rsi, 8
+    dec ecx
+    jnz .tokens
+    lea rsi, [r13+CB_SM_ATTN_TILES]
+    mov ecx, [r12+CbFwdArgs.n_tiles]
+.tiles:
+    mov eax, [rsi+8]
+    cmp eax, [r12+CbFwdArgs.max_reqs]
+    jae .bad
+    bts r14, rax
+    mov edx, [rsi+4]
+    mov r8d, [rsi+12]
+    dec r8d
+    cmp r8d, 7
+    ja .bad
+    add r8d, edx
+    jc .bad
+    META_BOUNDS
+    add rsi, 16
+    dec ecx
+    jnz .tiles
+
+    xor ebx, ebx
+.rank:
+    mov rbp, [cb_meta_mem+rbx*8]
+    test rbp, rbp
+    jnz .allocated
+    mov edi, ebx
+    mov esi, META_BYTES
+    mov edx, KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    test rax, rax
+    jz .nomem
+    mov rbp, rax
+    mov [cb_meta_mem+rbx*8], rbp
+.allocated:
+    mov [cb_meta_sm+rbx*8], rbp
+    lea rax, [rbp+META_FULL]
+    mov [cb_meta_full+rbx*8], rax
+    lea rax, [rbp+META_SWA]
+    mov [cb_meta_swa+rbx*8], rax
+    mov rsi, [cb_ep_remap_gpu]
+    xor eax, eax
+    test rsi, rsi
+    jz .no_map
+    lea rax, [rbp+META_EP]
+    cmp rsi, [cb_meta_ep_synced]
+    je .no_map
+    mov rdi, rax
+    mov ecx, MS_N_LAYER * 256 / 8
+    rep movsq
+.no_map:
+    mov [cb_meta_ep+rbx*8], rax
+
+    lea rdi, [rbp+CB_SM_TOK_IDS]
+    lea rsi, [r13+CB_SM_TOK_IDS]
+    mov ecx, [r12+CbFwdArgs.M]
+    rep movsd
+    lea rdi, [rbp+CB_SM_TOK_META]
+    lea rsi, [r13+CB_SM_TOK_META]
+    mov ecx, [r12+CbFwdArgs.M]
+    rep movsq
+    lea rdi, [rbp+CB_SM_ATTN_TILES]
+    lea rsi, [r13+CB_SM_ATTN_TILES]
+    mov ecx, [r12+CbFwdArgs.n_tiles]
+    shl ecx, 1
+    rep movsq
+    cmp qword [r12+CbFwdArgs.lm_row_idx], 0
+    je .no_lm
+    mov ecx, [r12+CbFwdArgs.n_lm]
+    test ecx, ecx
+    jz .no_lm
+    lea rdi, [rbp+CB_SM_LM_ROWS]
+    lea rsi, [r13+CB_SM_LM_ROWS]
+    rep movsd
+.no_lm:
+    inc ebx
+    cmp ebx, 4
+    jb .rank
+    mov rax, [cb_ep_remap_gpu]
+    mov [cb_meta_ep_synced], rax
+    mov r15d, [r12+CbFwdArgs.max_pages_req]
+    cmp r15d, [cb_meta_stride]
+    je .slot
+    mov [cb_meta_stride], r15d
+    mov qword [cb_meta_valid], 0
+.slot:
+    bsf rbx, r14
+    btr r14, rbx
+    mov ebp, r15d
+    imul ebp, ebx
+    shl ebp, 2
+    mov rsi, [r12+CbFwdArgs.bt_full]
+    lea rdx, [cb_meta_full]
+    lea rdi, [cb_meta_shadow]
+    xor ecx, ecx
+    call .row
+    mov rsi, [r12+CbFwdArgs.bt_swa]
+    lea rdx, [cb_meta_swa]
+    lea rdi, [cb_meta_shadow+META_PLANE]
+    mov ecx, [cb_meta_lo+rbx*4]
+    call .row
+    bts [cb_meta_valid], rbx
+    test r14, r14
+    jnz .slot
+.ok:
+    xor eax, eax
+    jmp .ret
+.nomem:
+    mov dword [cb_meta_nomem], 1
+    mov eax, -12
+    jmp .ret
+.bad:
+    mov eax, -22
+.ret:
+    add rsp, 8
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+.row:
+    add rsi, rbp
+    add rdi, rbp
+    bt [cb_meta_valid], rbx
+    jc .warm
+    mov r8, rsi
+    mov ecx, r15d
+    rep movsd
+    xor r9d, r9d
+.first:
+    mov rdi, [rdx+r9*8]
+    add rdi, rbp
+    mov rsi, r8
+    mov ecx, r15d
+    rep movsd
+    inc r9d
+    cmp r9d, 4
+    jb .first
+    ret
+.warm:
+    mov r8, [rdx]
+    mov r9, [rdx+8]
+    mov r10, [rdx+16]
+    mov r11, [rdx+24]
+    add r8, rbp
+    add r9, rbp
+    add r10, rbp
+    add r11, rbp
+    mov edx, [cb_meta_hi+rbx*4]
+    cmp dword [cb_fp8_kv_enabled], 1
+    je .block
+    mov edx, r15d
+    xor ecx, ecx
+.block:
+    mov eax, edx
+    sub eax, ecx
+    cmp eax, 4
+    jb .tail
+    movdqu xmm0, [rsi+rcx*4]
+    movdqu xmm1, [rdi+rcx*4]
+    pcmpeqd xmm0, xmm1
+    pmovmskb eax, xmm0
+    cmp eax, 65535
+    jne .word
+    add ecx, 4
+    jmp .block
+.tail:
+    test eax, eax
+    jz .done
+.word:
+    mov eax, [rsi+rcx*4]
+    cmp eax, [rdi+rcx*4]
+    je .next
+    mov [rdi+rcx*4], eax
+    mov [r8+rcx*4], eax
+    mov [r9+rcx*4], eax
+    mov [r10+rcx*4], eax
+    mov [r11+rcx*4], eax
+.next:
+    inc ecx
+    jmp .block
+.done:
+    ret
+%endif
+
 ; cb_get_kern(edi = g, esi = kid) -> rax = kern_va
 cb_get_kern:
     imul    eax, edi, CK_COUNT
@@ -4027,8 +4383,15 @@ muse_cb_forward_816b:
     test    rsi, rsi
     jz      .lm_rows_done
     mov     ecx, [r12 + CbFwdArgs.n_lm]
+%ifdef CB_META_VRAM
+    cmp     ecx, CB_MAX_M
+    ja      .err_inval
+    test    ecx, ecx
+    jz      .lm_rows_done
+%else
     test    ecx, ecx
     jle     .lm_rows_done
+%endif
     lea     rdi, [r13 + CB_SM_LM_ROWS]
     rep     movsd
 .lm_rows_done:
@@ -4051,7 +4414,12 @@ muse_cb_forward_816b:
     mov     [cb_max_seq_pos], edx
 %endif
 
-%ifdef MS_SPX_TP4
+%ifdef CB_META_VRAM
+    mov     rdi, r12
+    call    cb_meta_publish
+    test    eax, eax
+    js      .ret
+%elifdef MS_SPX_TP4
     ; Zero-copy: bt_full & bt_swa are allocated directly in coherent GTT (kfd_mgpu_alloc_shared)!
     mov     rax, [r12 + CbFwdArgs.bt_full]
     mov     [cb_cur_bt_full], rax
@@ -4104,7 +4472,11 @@ muse_cb_forward_816b:
     mov     [rax + 0x00], rdx
     mov     rdx, [g_embed_tokens_vram + rbx*8]
     mov     [rax + 0x08], rdx
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     add     rdx, CB_SM_TOK_IDS
     mov     [rax + 0x10], rdx
     mov     dword [rax + 0x18], MS_HIDDEN
@@ -4272,11 +4644,20 @@ muse_cb_forward_816b:
     mov     r10, CB_KV_FP8_PLANE_B
     add     r9, r10
     mov     [rax + 0x20], r9
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     lea     r10, [rdx + CB_SM_TOK_META]
     mov     [rax + 0x28], r10
     mov     ecx, [r8 + MuseLayer.is_full_attn]
-%ifdef MS_SPX_TP4
+%ifdef CB_META_VRAM
+    mov     r10, [cb_meta_swa + rbx*8]
+    test    ecx, ecx
+    jz      .qkv_fp8_bt_ok
+    mov     r10, [cb_meta_full + rbx*8]
+%elifdef MS_SPX_TP4
     mov     r10, [cb_cur_bt_swa]
     test    ecx, ecx
     jz      .qkv_fp8_bt_ok
@@ -4343,12 +4724,21 @@ muse_cb_forward_816b:
     mov     r10, CB_KV_BF16_PLANE_B
     add     r9, r10
     mov     [rax + 0x20], r9
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     lea     r10, [rdx + CB_SM_TOK_META]
     mov     [rax + 0x28], r10
     ; Select bt_full vs bt_swa based on MuseLayer.is_full_attn
     mov     ecx, [r8 + MuseLayer.is_full_attn]
-%ifdef MS_SPX_TP4
+%ifdef CB_META_VRAM
+    mov     r10, [cb_meta_swa + rbx*8]
+    test    ecx, ecx
+    jz      .qkv_bt_ok
+    mov     r10, [cb_meta_full + rbx*8]
+%elifdef MS_SPX_TP4
     mov     r10, [cb_cur_bt_swa]
     test    ecx, ecx
     jz      .qkv_bt_ok
@@ -4419,10 +4809,19 @@ muse_cb_forward_816b:
     mov     dword [rax + 0x38], MS_KV_PER_GPU
     mov     dword [rax + 0x3C], 0xFFFFFFFF ; linear block_table
     mov     qword [rax + 0x40], 0   ; out_f32 = NULL
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     lea     r10, [rdx + CB_SM_TOK_META]
     mov     [rax + 0x48], r10       ; tok_meta_ptr
-%ifdef MS_SPX_TP4
+%ifdef CB_META_VRAM
+    mov     r10, [cb_meta_swa + rbx*8]
+    test    ecx, ecx
+    jz      .gqap_bt_ok
+    mov     r10, [cb_meta_full + rbx*8]
+%elifdef MS_SPX_TP4
     mov     r10, [cb_cur_bt_swa]
     test    ecx, ecx
     jz      .gqap_bt_ok
@@ -4520,13 +4919,20 @@ muse_cb_forward_816b:
     mov     edx, [rsp + 8]
     mov     [rax + 0x40], edx       ; M_total
     mov     [rax + 0x44], r13d      ; n_splits
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+    mov     r10, [cb_meta_swa + rbx*8]
+    test    ecx, ecx
+    jz      .gqa_bt_ok
+    mov     r10, [cb_meta_full + rbx*8]
+%elifdef MS_SPX_TP4
     mov     rdx, [rsp + 40]
-%ifdef MS_SPX_TP4
     mov     r10, [cb_cur_bt_swa]
     test    ecx, ecx
     jz      .gqa_bt_ok
     mov     r10, [cb_cur_bt_full]
 %else
+    mov     rdx, [rsp + 40]
     lea     r10, [rdx + CB_SM_BT_SWA]
     test    ecx, ecx
     jz      .gqa_bt_ok
@@ -4735,13 +5141,20 @@ muse_cb_forward_816b:
     mov     dword [rax + 0x3C], 0xFFFFFFFF
     mov     edx, [rsp + 8]
     mov     [rax + 0x40], edx       ; M_total
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+    mov     r10, [cb_meta_swa + rbx*8]
+    test    ecx, ecx
+    jz      .gqa_fp8_bt_ok
+    mov     r10, [cb_meta_full + rbx*8]
+%elifdef MS_SPX_TP4
     mov     rdx, [rsp + 40]
-%ifdef MS_SPX_TP4
     mov     r10, [cb_cur_bt_swa]
     test    ecx, ecx
     jz      .gqa_fp8_bt_ok
     mov     r10, [cb_cur_bt_full]
 %else
+    mov     rdx, [rsp + 40]
     lea     r10, [rdx + CB_SM_BT_SWA]
     test    ecx, ecx
     jz      .gqa_fp8_bt_ok
@@ -4808,13 +5221,20 @@ muse_cb_forward_816b:
     mov     dword [rax + 0x38], MS_KV_PER_GPU
     mov     dword [rax + 0x3C], 0xFFFFFFFF
     mov     qword [rax + 0x40], 0
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+    mov     r10, [cb_meta_swa + rbx*8]
+    test    ecx, ecx
+    jz      .gqa_ns_bt_ok
+    mov     r10, [cb_meta_full + rbx*8]
+%elifdef MS_SPX_TP4
     mov     rdx, [rsp + 40]
-%ifdef MS_SPX_TP4
     mov     r10, [cb_cur_bt_swa]
     test    ecx, ecx
     jz      .gqa_ns_bt_ok
     mov     r10, [cb_cur_bt_full]
 %else
+    mov     rdx, [rsp + 40]
     lea     r10, [rdx + CB_SM_BT_SWA]
     test    ecx, ecx
     jz      .gqa_ns_bt_ok
@@ -5098,7 +5518,11 @@ muse_cb_forward_816b:
     mov     [rax + 0x58], rdx       ; local_w_out
     mov     rdx, [r8 + MuseLayer.router_bias]
     mov     [rax + 0x60], rdx       ; router_bias
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_ep + rbx*8]
+%else
     mov     rdx, [cb_ep_remap_gpu]
+%endif
     test    rdx, rdx
     jz      .b5_nrm
     mov     ecx, r14d
@@ -5230,7 +5654,11 @@ muse_cb_forward_816b:
     mov     [rax + 0x10], rdx
     mov     rdx, [r8 + MuseLayer.router_bias]
     mov     [rax + 0x18], rdx
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_ep + rbx*8]
+%else
     mov     rdx, [cb_ep_remap_gpu]
+%endif
     test    rdx, rdx
     jz      .sbf_nrm
     mov     ecx, r14d
@@ -6277,7 +6705,11 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 0]
     cmp     qword [r8 + CbFwdArgs.lm_row_idx], 0
     je      .lm_norm_contig
+%ifdef CB_META_VRAM
+    mov     rdx, [cb_meta_sm + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     add     rdx, CB_SM_LM_ROWS
     mov     [rax + 0x08], rdx       ; y_f32 slot = src_row_idx ptr (flags & 8)
     mov     rdx, [rbp + CbGpuWs.x_hidden]

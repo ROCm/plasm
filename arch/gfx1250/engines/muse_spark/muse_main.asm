@@ -7829,9 +7829,17 @@ muse_forward_b8:
 ; ============================================================================
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
+%ifdef CB_META_VRAM
+extern cb_meta_env
+%endif
+
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+%ifdef CB_META_VRAM
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
+    call cb_meta_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str
