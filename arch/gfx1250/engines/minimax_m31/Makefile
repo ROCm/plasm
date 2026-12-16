@@ -108,7 +108,7 @@ endif
 ifeq ($(SPX_BF16),1)
 INDEX_FAST_BINS := $(addprefix $(BUILD)/,k_index_score.bin k_index_score_prefill.bin k_index_topk.bin k_index_topk_prefill.bin)
 PREFILL_BINS := $(patsubst %,$(BUILD)/%_prefill.bin,$(filter-out k_index_score k_index_topk k_gemv_bf16 k_argmax_f32,$(PREFILL_KERNELS)))
-KERNEL_BINS += $(PREFILL_BINS) $(BUILD)/k_index_score_prefill.bin $(BUILD)/k_index_topk_prefill.bin
+KERNEL_BINS += $(PREFILL_BINS) $(BUILD)/k_index_score_prefill.bin $(BUILD)/k_index_topk_prefill.bin $(BUILD)/k_prefix_copy.bin
 ifeq ($(DSPARK),1)
 KERNEL_BINS += $(BUILD)/k_gemv_bf16_prefill.bin
 endif
@@ -220,6 +220,9 @@ $(BUILD)/k_index_score.bin $(BUILD)/k_index_score_prefill.bin: kernels/k_index_s
 
 $(BUILD)/k_index_topk.bin $(BUILD)/k_index_topk_prefill.bin: kernels/k_index_topk_chunk.asm kernels/chunk_attention.inc prefill_layout.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_TOPK_GQA_ABI $(if $(findstring _prefill,$@),-DMM_PREFILL) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/k_prefix_copy.bin: kernels/k_prefix_copy.asm kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -f bin $< -o $@
 endif
 
 $(DSPARK_SPLIT_BINS): kernels/k_gemm_mxfp8_split.asm kernels/mx_dot.inc kernels/chunk_attention.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
@@ -249,8 +252,11 @@ $(BUILD)/minimax_main.o: minimax_main.asm minimax_consts.inc $(ROOT)/arch/gfx125
 $(BUILD)/http_epoll.o: $(ROOT)/serving/http_epoll.asm | $(BUILD)
 	nasm -Wall -Werror -f elf64 $< -o $@
 
-$(BUILD)/serve_c1.o: serve_c1.c dspark_host.h $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 $(BUILD)/.dspark | $(BUILD)
+$(BUILD)/serve_c1.o: serve_c1.c c1_cache.h dspark_host.h $(ROOT)/serving/plasm_serve.h $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.dspark | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I$(ROOT)/serving -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
+
+$(BUILD)/c1_cache.o: c1_cache.c c1_cache.h chunk_packet.h $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.chunk_gqa $(BUILD)/.chunk_prefill $(BUILD)/.dspark | $(BUILD)
+	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
 
 $(BUILD)/dspark_host.o: dspark_host.c dspark_host.h | $(BUILD)
 	$(CC) $(EXTRA_NASM_FLAGS) -I. -std=c11 -O2 -Wall -Wextra -Werror -ffreestanding -fno-stack-protector -fno-pie -c $< -o $@
@@ -269,7 +275,7 @@ $(BUILD)/chunk_stream.o: chunk_stream.c chunk_packet.h $(BUILD)/.dspark | $(BUIL
 	$(CC) $(EXTRA_NASM_FLAGS) $(REPLAY_CFLAGS) -c $< -o $@
 
 DSPARK_OBJS := $(if $(filter 1,$(DSPARK)),$(BUILD)/dspark_host.o $(BUILD)/dspark_draft.o)
-$(BUILD)/minimax_m31_kfd: $(CHUNK_HOST) $(BUILD)/serve_c1.o $(DSPARK_OBJS) $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
+$(BUILD)/minimax_m31_kfd: $(CHUNK_HOST) $(BUILD)/serve_c1.o $(BUILD)/c1_cache.o $(DSPARK_OBJS) $(BUILD)/replay_timeout.o $(BUILD)/http_epoll.o $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/kfd_mgpu.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(KERNEL_BINS) $(CHECK_BINS) $(BUILD)/minimax_m31_kfd
@@ -318,10 +324,17 @@ $(BUILD)/packet_writer.o: $(BUILD)/kfd_mgpu.o
 $(BUILD)/replay_fixture.o: replay_fixture.c replay_fixture.h | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -DMM_DSPARK=$(DSPARK) -DMM_GROUPED_MOE=$(GROUPED_MOE) -c $< -o $@
 
-$(BUILD)/check_replay.o: check_replay.c replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
+$(BUILD)/check_replay.o: check_replay.c c1_cache.h replay_fixture.h chunk_packet.h $(BUILD)/.bf16_act | $(BUILD)
 	$(CC) $(REPLAY_CFLAGS) -DMM_BF16_ACT=$(BF16_ACT) -DMM_GROUPED_MOE=$(GROUPED_MOE) -DMM_CHUNK_GQA=$(CHUNK_GQA) -DMM_CHUNK_PREFILL=$(CHUNK_PREFILL) -DMM_CHUNK_ROWS=$(CHUNK_ROWS) -DMM_DSPARK=$(DSPARK) -c $< -o $@
 
-$(BUILD)/check_replay: $(CHUNK_HOST) $(DSPARK_OBJS) $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
+.PHONY: check-c1-cache
+$(BUILD)/test_c1_cache_cpu: test_c1_cache_cpu.c c1_cache.c dspark_host.c c1_cache.h dspark_host.h | $(BUILD)
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -DC1_CACHE_CPU_ONLY -I. -o $@ test_c1_cache_cpu.c c1_cache.c dspark_host.c
+
+check-c1-cache: $(BUILD)/test_c1_cache_cpu
+	$(BUILD)/test_c1_cache_cpu
+
+$(BUILD)/check_replay: $(CHUNK_HOST) $(BUILD)/c1_cache.o $(DSPARK_OBJS) $(BUILD)/minimax_main.o $(BUILD)/check_replay.o $(BUILD)/replay_fixture.o $(BUILD)/replay_timeout.o $(BUILD)/packet_writer.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 # Build the hardware test explicitly. Only the CPU transport runs in check-replay.

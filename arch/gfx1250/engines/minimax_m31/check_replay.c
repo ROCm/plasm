@@ -1,6 +1,7 @@
 // CPU-only SPX replay test. Run the engine's record, patch and copy paths
 // against host memory, with no device initialization, doorbells or GPU waits.
 #include "replay_fixture.h"
+#include "c1_cache.h"
 
 // Only the fields used by the runtime's packet writer are populated.
 typedef struct {
@@ -11,7 +12,12 @@ typedef struct {
 } Context;
 _Static_assert(sizeof(Context) == 256 && offsetof(Context, write) == 0x48, "GpuCtx layout");
 extern Context g_gpus[];
-extern unsigned g_n_gpus, g_n_prompt;
+extern unsigned g_n_gpus, g_n_prompt, g_cache_slots;
+extern uint64_t g_kv_k_pool[], g_kv_v_pool[], g_kv_ik_pool[], g_kv_layer_stride_b;
+extern uint64_t g_patch_rope[], g_patch_gqa[];
+#if MM_DSPARK
+extern uint64_t g_dspark_aux[], g_c1_aux_slots[], g_patch_aux[];
+#endif
 extern unsigned forward_prompt(const unsigned *, unsigned);
 #if MM_DSPARK
 extern int forward_verify_8(const unsigned *, unsigned, unsigned *);
@@ -579,6 +585,50 @@ int serve_c1(unsigned port, unsigned max, unsigned vocab, unsigned eos) {
             CHECK(steps == before + 1);
     }
     in_verify_8 = 0;
+#endif
+#if MM_BF16_ACT
+    // Verify multi-slot KV/index/aux switching across all 4 slots and all 3 replay streams.
+    CHECK(g_cache_slots == 4u && g_kv_layer_stride_b == 4ULL * 1048576ULL * 256ULL);
+    for (unsigned slot = 1; slot <= 4; slot++) {
+        unsigned s = slot & 3u;
+        CHECK(c1_kv_select_slot(s) == 0);
+        uint64_t soff = (uint64_t)s * 1048576ULL * 256ULL;
+        for (unsigned g = 0; g < RANKS; g++) {
+            for (unsigned l = 0; l < 60u; l++) {
+                uint64_t loff = (uint64_t)l * g_kv_layer_stride_b;
+                uint64_t ek = g_kv_k_pool[g] + soff + loff;
+                uint64_t ev = g_kv_v_pool[g] + soff + loff;
+                uint64_t eik = g_kv_ik_pool[g] + soff + loff;
+                uintptr_t pr = (uintptr_t)g_patch_rope[g * 60u + l];
+                uintptr_t pg = (uintptr_t)g_patch_gqa[g * 60u + l];
+                CHECK(*(const uint64_t *)(pr - 32u) == ek);
+                CHECK(*(const uint64_t *)(pr - 24u) == ev);
+                CHECK(*(const uint64_t *)(pr + 168u) == eik);
+                CHECK(*(const uint64_t *)(pg - 16u) == ek);
+                CHECK(*(const uint64_t *)(pg - 8u) == ev);
+                CHECK(*(const uint64_t *)(pg + 40u) == eik);
+#if MM_CHUNK_GQA
+                CHECK(*(const uint64_t *)(pg + 112u) == ek);
+                CHECK(*(const uint64_t *)(pg + 120u) == ev);
+#endif
+            }
+#if MM_DSPARK
+            uint64_t eaux = g_c1_aux_slots[g * C1_MAX_CACHE_SLOTS + s];
+            CHECK(eaux && g_dspark_aux[g] == eaux);
+            for (unsigned tap = 0; tap < 5u; tap++) {
+                uintptr_t pa = (uintptr_t)g_patch_aux[g * 5u + tap];
+                CHECK(*(const uint64_t *)(pa - 24u) == eaux + (uint64_t)tap * 6144ULL * 2ULL);
+            }
+#endif
+        }
+        // Re-verify chunk + 8-row + scalar packet stream consistency on the switched slot!
+        position = 2053;
+        g_n_prompt = position + SCRATCH_ROWS + 9;
+        forward_prompt(prompt, position);
+        CHECK(position == g_n_prompt);
+        forward_one_token(0, position);
+        CHECK(position == g_n_prompt + 1);
+    }
 #endif
     return 0;
 }

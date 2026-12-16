@@ -35,12 +35,27 @@ global write_cstr, write_u64
 extern kfd_mgpu_fini
 
 extern serve_c1
+%ifndef MM_CHECK_ATTENTION
+extern c1_fd_cancelled
+%endif
 global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
+global g_cache_slots, g_c1_cancel_fd
+global g_kv_k_pool, g_kv_v_pool, g_kv_ik_pool, g_kv_layer_stride_b
+global g_karg_base, g_patch_rope, g_patch_gqa, g_last_splits
+%ifdef MM_SPX_TP4
+global g_last_block
+%ifdef MM_BF16_ACT
+global g_prefix_copy_bin, g_prefix_copy_len
+%endif
+%ifdef MM_CHUNK_PREFILL
+global g_chunk_ib, g_chunk_code, g_chunk_dw
+%endif
+%endif
 %ifdef MM_DSPARK
 global forward_verify_8, rollback_kv_cache
 global g_kcode_va, g_dspark_kcode_base, g_dspark_prefill_off
 global g_hidden, g_normed, g_q_buf, g_k_buf, g_v_buf, g_attn_out
-global g_p_attn, g_p_ffn, g_act_buf, g_lm_logits, g_dspark_aux, g_replay_errors
+global g_p_attn, g_p_ffn, g_act_buf, g_lm_logits, g_dspark_aux, g_c1_aux_slots, g_patch_aux, g_replay_errors
 global g_dspark_synth_al_str, g_dspark_synth_seed_str
 extern forward_dspark_draft_7
 extern dspark_validate_synth_args
@@ -368,6 +383,17 @@ dspark_draft_code:
 %define DSPARK_CODE_ALLOC (DSPARK_N_SLOTS*KSLOT_SIZE + 4096)
 g_dspark_prefill_off: dq KCODE_TOTAL
 %endif
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+align 64
+g_prefix_copy_bin:
+    incbin "k_prefix_copy.bin"
+g_prefix_copy_end:
+align 8
+g_prefix_copy_len:
+    dq g_prefix_copy_end - g_prefix_copy_bin
+%endif
+%endif
 
 align 8
 kbin_ptrs:
@@ -418,6 +444,7 @@ s_arg_prompt:       db '--prompt-ids',0
 s_arg_maxtok:       db '--max-tokens',0
 s_arg_repeat:       db '--repeat',0
 s_arg_serve:        db '--serve',0
+s_arg_cache_slots:  db '--cache-slots',0
 s_arg_time:         db '--timings',0
 s_times:            db '[minimax-m31] phase_ns attention shared_router routed debug_residual head',0
 s_arg_dump:         db '--dump-hidden',0
@@ -458,6 +485,12 @@ s_dry_ok:           db '[minimax-m31] dry-run complete',10,0
 section .bss
 alignb 8
 g_port:             resq 1
+g_cache_slots:      resd 1
+g_c1_cancel_fd:     resd 1
+g_kv_k_pool:        resq N_GPUS
+g_kv_v_pool:        resq N_GPUS
+g_kv_ik_pool:       resq N_GPUS
+g_kv_layer_stride_b: resq 1
 g_decode_steps:     resq 1
 g_repeat:           resq 1
 %ifdef MM_DSPARK
@@ -518,6 +551,7 @@ g_prefill:          resq 1
 g_verify_head:      resq 1
 g_dspark_kcode_base: resq N_GPUS
 g_dspark_aux:       resq N_GPUS
+g_c1_aux_slots:     resq (N_GPUS * 8)
 g_patch_aux:        resq (N_GPUS * 5)
 %endif
 g_dump_rows:        resb MM_ROWS * MM_N_LAYER * SZ_HIDDEN
@@ -1802,6 +1836,20 @@ forward_prompt:
     mov ebx,esi
     mov r13d,[g_n_prompt]
 .loop:
+%ifndef MM_CHECK_ATTENTION
+    mov edi,[g_c1_cancel_fd]
+    test edi,edi
+    js .no_cancel
+    call c1_fd_cancelled
+    test eax,eax
+    jz .no_cancel
+    mov eax,0xFFFFFFFF
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.no_cancel:
+%endif
     mov esi,ebx
 %ifdef MM_SPX_TP4
 %ifdef MM_CHUNK_PREFILL
@@ -2514,6 +2562,8 @@ _start:
     mov dword [g_max_tokens],32
     mov dword [g_n_prompt],1
     mov dword [g_prompt_ids],MM_BOS_ID
+    mov dword [g_cache_slots],0
+    mov dword [g_c1_cancel_fd],-1
 
     mov ebx,1
 .arg_lp:
@@ -2622,6 +2672,25 @@ _start:
     mov [g_repeat],eax
     jmp .arg_nxt
 .chk_synth:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_cache_slots]
+    call str_eq
+    test eax,eax
+    jz .chk_synth_al
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    test eax,eax
+    jz .bad_args
+    cmp eax,8
+    ja .bad_args
+    mov [g_cache_slots],eax
+    jmp .arg_nxt
+.chk_synth_al:
 %ifdef MM_DSPARK
     mov rdi,[r13 + rbx*8]
     lea rsi,[s_arg_synth_al]
@@ -2663,6 +2732,21 @@ _start:
     cmp dword [g_repeat],1
     jne .bad_args
 .args_ok:
+    cmp dword [g_cache_slots],0
+    jne .slots_set
+    mov dword [g_cache_slots],1
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    cmp dword [g_port],0
+    je .slots_set
+    mov dword [g_cache_slots],4
+%endif
+%endif
+.slots_set:
+    cmp dword [g_port],0
+    jne .slots_ready
+    mov dword [g_cache_slots],1
+.slots_ready:
 %ifdef MM_DSPARK
     mov rdi,[g_dspark_synth_al_str]
     mov rsi,[g_dspark_synth_seed_str]
@@ -2864,7 +2948,43 @@ _start:
     ALLOC_ACT g_router_logits, SZ_ROUTER_LOGITS, MM_LOGIT_BYTES
 %ifdef MM_DSPARK
     ALLOC_VRAM g_lm_logits,    (MM_ROWS * SZ_LM_LOGITS)
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    cmp dword [g_cache_slots],2
+    jb .aux_single
+    xor r14d,r14d
+.aux_slot_lp:
+    mov edi,ebx
+    mov rsi,(4096 * 5 * MM_HIDDEN * 2)
+    mov edx,KFD_ALLOC_VRAM
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    mov ecx,ebx
+    shl ecx,3
+    add ecx,r14d
+    lea rdx,[g_c1_aux_slots]
+    mov [rdx + rcx*8],rax
+    test r14d,r14d
+    jnz .aux_slot_nxt
+    lea rdx,[g_dspark_aux]
+    mov [rdx + rbx*8],rax
+.aux_slot_nxt:
+    inc r14d
+    cmp r14d,[g_cache_slots]
+    jb .aux_slot_lp
+    jmp .aux_alloc_done
+.aux_single:
+%endif
+%endif
     ALLOC_VRAM g_dspark_aux,   (4096 * 5 * MM_HIDDEN * 2)
+    lea rdx,[g_dspark_aux]
+    mov rax,[rdx + rbx*8]
+    mov ecx,ebx
+    shl ecx,3
+    lea rdx,[g_c1_aux_slots]
+    mov [rdx + rcx*8],rax
+.aux_alloc_done:
 %else
     ALLOC_VRAM g_lm_logits,    SZ_LM_LOGITS
 %endif
@@ -2904,6 +3024,87 @@ _start:
     ALLOC_SH   g_argmax_idx,    64
 
     ; Allocate 60-layer KV caches on GPU ebx
+%ifdef MM_SPX_TP4
+%ifdef MM_BF16_ACT
+    cmp dword [g_cache_slots],2
+    jb .kv_single
+    ; Multi-slot full-KV pool: allocate 60 contiguous per-layer BOs for K, then V,
+    ; then IK (each BO = g_cache_slots * SZ_KV_CACHE_LAYER = 1 GiB for 4 slots).
+    ; Consecutive kfd_mgpu_alloc_vram calls bump va_cursor linearly by layer_stride_b.
+    mov eax,[g_cache_slots]
+    mov r12,SZ_KV_CACHE_LAYER
+    imul r12,rax
+    mov [g_kv_layer_stride_b],r12
+
+    xor r14d,r14d
+.kv_mk_lp:
+    mov edi,ebx
+    mov rsi,r12
+    mov edx,KFD_ALLOC_VRAM
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    test r14d,r14d
+    jnz .kv_mk_bind
+    lea rcx,[g_kv_k_pool]
+    mov [rcx + rbx*8],rax
+.kv_mk_bind:
+    mov r15,rax
+    mov edi,ebx
+    mov esi,r14d
+    call st_get_layer
+    mov [rax + MiniMaxLayer.kv_cache_k],r15
+    inc r14d
+    cmp r14d,MM_N_LAYER
+    jl .kv_mk_lp
+
+    xor r14d,r14d
+.kv_mv_lp:
+    mov edi,ebx
+    mov rsi,r12
+    mov edx,KFD_ALLOC_VRAM
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    test r14d,r14d
+    jnz .kv_mv_bind
+    lea rcx,[g_kv_v_pool]
+    mov [rcx + rbx*8],rax
+.kv_mv_bind:
+    mov r15,rax
+    mov edi,ebx
+    mov esi,r14d
+    call st_get_layer
+    mov [rax + MiniMaxLayer.kv_cache_v],r15
+    inc r14d
+    cmp r14d,MM_N_LAYER
+    jl .kv_mv_lp
+
+    xor r14d,r14d
+.kv_mik_lp:
+    mov edi,ebx
+    mov rsi,r12
+    mov edx,KFD_ALLOC_VRAM
+    call kfd_mgpu_alloc_vram
+    test rax,rax
+    jz .alloc_err
+    test r14d,r14d
+    jnz .kv_mik_bind
+    lea rcx,[g_kv_ik_pool]
+    mov [rcx + rbx*8],rax
+.kv_mik_bind:
+    mov r15,rax
+    mov edi,ebx
+    mov esi,r14d
+    call st_get_layer
+    mov [rax + MiniMaxLayer.index_cache],r15
+    inc r14d
+    cmp r14d,MM_N_LAYER
+    jl .kv_mik_lp
+    jmp .kv_alloc_done
+.kv_single:
+%endif
+%endif
     xor r14d,r14d
 .kv_lp:
     mov edi,ebx
@@ -2936,6 +3137,7 @@ _start:
     inc r14d
     cmp r14d,MM_N_LAYER
     jl .kv_lp
+.kv_alloc_done:
 
     inc ebx
     cmp ebx,N_GPUS

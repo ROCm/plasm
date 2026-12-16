@@ -36,7 +36,11 @@
 #define DS_KSLOT_SIZE       4096u
 #define DS_LAMPORT_SENT     0x80000000u
 #define DS_AR_SLOT_BYTES    (DS_N_GPUS * DS_RES_BYTES * 8u)
+#define DS_KFD_VRAM         0x90000001u
 #define DS_KFD_VRAM_PUBLIC  0xB0000001u
+#define DS_MAX_CACHE_SLOTS  8u
+#define DS_RING_LAYER_BYTES ((uint64_t)DSPARK_WINDOW * DS_KV_ROW_BYTES) /* 1 MiB */
+#define DS_RING_POOL_BYTES  ((uint64_t)DS_N_DRAFT_LAYERS * DS_RING_LAYER_BYTES) /* 5 MiB */
 #define DS_KARG_BYTES       (512u * 1024u)
 #define DS_KARG_PERM_BYTES  (128u * 1024u)
 #define DS_CTX_CHUNK_MAX    64u
@@ -73,6 +77,7 @@ extern uint64_t g_act_buf[DS_N_GPUS];
 extern uint64_t g_lm_logits[DS_N_GPUS];
 extern uint64_t g_dspark_aux[DS_N_GPUS];
 extern uint64_t g_replay_errors;
+extern uint32_t g_cache_slots;
 
 /* Exported from safetensors_minimax.asm */
 extern uint64_t g_embed_tokens_vram[DS_N_GPUS];
@@ -131,6 +136,10 @@ extern int64_t kfd_mgpu_sync_all(void);
 typedef struct {
     int ready;
     uint32_t ar_call_idx;
+    uint32_t n_slots;
+    uint32_t active_slot;
+    uint64_t ring_k_pool[DS_MAX_CACHE_SLOTS][DS_N_GPUS];
+    uint64_t ring_v_pool[DS_MAX_CACHE_SLOTS][DS_N_GPUS];
     uint64_t ring_k[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     uint64_t ring_v[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     uint64_t ctx_fc[DS_N_GPUS];
@@ -162,11 +171,15 @@ typedef struct {
     volatile uint32_t *p_ctx_kv_m[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     volatile uint32_t *p_ctx_rope_m[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     volatile uint32_t *p_ctx_rope_gx[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    volatile uint64_t *p_ctx_rope_k[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    volatile uint64_t *p_ctx_rope_v[DS_N_GPUS][DS_N_DRAFT_LAYERS];
 
     volatile uint32_t *p_bb_embed_tok0[DS_N_GPUS];
     volatile uint32_t *p_bb_embed_tok1[DS_N_GPUS];
     volatile uint32_t *p_bb_attn_ctx[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     volatile uint32_t *p_bb_attn_qpos[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    volatile uint64_t *p_bb_attn_k[DS_N_GPUS][DS_N_DRAFT_LAYERS];
+    volatile uint64_t *p_bb_attn_v[DS_N_GPUS][DS_N_DRAFT_LAYERS];
     volatile uint32_t *p_bb_ar_cur[DS_N_GPUS][DS_N_DRAFT_LAYERS * 2u];
     volatile uint32_t *p_bb_ar_clr[DS_N_GPUS][DS_N_DRAFT_LAYERS * 2u];
     volatile uint32_t *p_bb_mk_tok[DS_N_GPUS];
@@ -496,6 +509,8 @@ static int ds_record_ibs(void) {
             if (!rka_va)
                 return -1;
             g_ds_rt.p_ctx_rope_m[g][l] = (volatile uint32_t *)(uintptr_t)(rka_va + __builtin_offsetof(DsparkRopeRingKernarg, M));
+            g_ds_rt.p_ctx_rope_k[g][l] = (volatile uint64_t *)(uintptr_t)(rka_va + __builtin_offsetof(DsparkRopeRingKernarg, k_out_ptr));
+            g_ds_rt.p_ctx_rope_v[g][l] = (volatile uint64_t *)(uintptr_t)(rka_va + __builtin_offsetof(DsparkRopeRingKernarg, v_out_ptr));
             /* AQL grid_size_x sits at byte +12 of packet (3 + 2*l) */
             uint32_t pkt_idx = 3u + 2u * l;
             g_ds_rt.p_ctx_rope_gx[g][l] = (volatile uint32_t *)(uintptr_t)(g_ds_rt.ctx_ib[g] + (uint64_t)pkt_idx * 64u + 12u);
@@ -563,6 +578,8 @@ static int ds_record_ibs(void) {
             kfd_mgpu_enqueue(g, ds_kdesc(g, 7u), aka_va, DSPARK_K * DS_Q_PER_GPU * 32u, 32u, 0u);
             g_ds_rt.p_bb_attn_ctx[g][l] = (volatile uint32_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, ctx_len));
             g_ds_rt.p_bb_attn_qpos[g][l] = (volatile uint32_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, query_start_pos));
+            g_ds_rt.p_bb_attn_k[g][l] = (volatile uint64_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, k_ring_ptr));
+            g_ds_rt.p_bb_attn_v[g][l] = (volatile uint64_t *)(uintptr_t)(aka_va + __builtin_offsetof(DsparkAttnKernarg, v_ring_ptr));
 
             /* O projection [7, 2048] -> [7, 6144] + TP4 Lamport AR + residual */
             DsSplitProj o_proj = { g_p_attn[g], lp->o_proj_w, lp->o_proj_s, DS_HIDDEN };
@@ -657,16 +674,28 @@ static int ds_record_ibs(void) {
 static int ds_ensure_init(void) {
     if (g_ds_rt.ready)
         return 0;
+    uint32_t ns = g_cache_slots;
+    if (ns == 0u)
+        ns = 1u;
+    if (ns > DS_MAX_CACHE_SLOTS)
+        ns = DS_MAX_CACHE_SLOTS;
+    g_ds_rt.n_slots = ns;
+    if (g_ds_rt.active_slot >= ns)
+        g_ds_rt.active_slot = 0u;
     g_ds_rt.sh_io = kfd_mgpu_alloc_shared(4096u);
     if (!g_ds_rt.sh_io)
         return -1;
     for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
-        for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
-            uint64_t sz = (uint64_t)DSPARK_WINDOW * DS_KV_ROW_BYTES;
-            g_ds_rt.ring_k[g][l] = kfd_mgpu_alloc_vram(g, sz, DS_KFD_VRAM_PUBLIC);
-            g_ds_rt.ring_v[g][l] = kfd_mgpu_alloc_vram(g, sz, DS_KFD_VRAM_PUBLIC);
-            if (!g_ds_rt.ring_k[g][l] || !g_ds_rt.ring_v[g][l])
+        for (uint32_t s = 0u; s < ns; ++s) {
+            g_ds_rt.ring_k_pool[s][g] = kfd_mgpu_alloc_vram(g, DS_RING_POOL_BYTES, DS_KFD_VRAM);
+            g_ds_rt.ring_v_pool[s][g] = kfd_mgpu_alloc_vram(g, DS_RING_POOL_BYTES, DS_KFD_VRAM);
+            if (!g_ds_rt.ring_k_pool[s][g] || !g_ds_rt.ring_v_pool[s][g])
                 return -1;
+        }
+        uint32_t cur_s = g_ds_rt.active_slot;
+        for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
+            g_ds_rt.ring_k[g][l] = g_ds_rt.ring_k_pool[cur_s][g] + (uint64_t)l * DS_RING_LAYER_BYTES;
+            g_ds_rt.ring_v[g][l] = g_ds_rt.ring_v_pool[cur_s][g] + (uint64_t)l * DS_RING_LAYER_BYTES;
         }
         uint64_t tab_sz = (uint64_t)DS_MAX_SEQ * 32u * 4u;
         g_ds_rt.ctx_fc[g] = kfd_mgpu_alloc_vram(g, (uint64_t)DS_CTX_CHUNK_MAX * DS_RES_BYTES, DS_KFD_VRAM_PUBLIC);
@@ -705,6 +734,48 @@ static int ds_ensure_init(void) {
         return -1;
     g_ds_rt.ar_call_idx = 0u;
     g_ds_rt.ready = 1;
+    return 0;
+}
+
+int dspark_select_slot(uint32_t slot) {
+    uint32_t ns = g_ds_rt.ready ? g_ds_rt.n_slots : (g_cache_slots ? g_cache_slots : 1u);
+    if (ns > DS_MAX_CACHE_SLOTS)
+        ns = DS_MAX_CACHE_SLOTS;
+    if (slot >= ns)
+        return -1;
+    g_ds_rt.active_slot = slot;
+    if (!g_ds_rt.ready)
+        return 0;
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        for (uint32_t l = 0u; l < DS_N_DRAFT_LAYERS; ++l) {
+            uint64_t rk = g_ds_rt.ring_k_pool[slot][g] + (uint64_t)l * DS_RING_LAYER_BYTES;
+            uint64_t rv = g_ds_rt.ring_v_pool[slot][g] + (uint64_t)l * DS_RING_LAYER_BYTES;
+            g_ds_rt.ring_k[g][l] = rk;
+            g_ds_rt.ring_v[g][l] = rv;
+            *g_ds_rt.p_ctx_rope_k[g][l] = rk;
+            *g_ds_rt.p_ctx_rope_v[g][l] = rv;
+            *g_ds_rt.p_bb_attn_k[g][l] = rk;
+            *g_ds_rt.p_bb_attn_v[g][l] = rv;
+        }
+    }
+    __asm__ volatile("sfence" ::: "memory");
+    uint32_t sink = 0u;
+    for (uint32_t g = 0u; g < DS_N_GPUS; ++g) {
+        if (g_ds_rt.karg_base[g])
+            sink ^= *(const volatile uint32_t *)(uintptr_t)g_ds_rt.karg_base[g];
+    }
+    (void)sink;
+    __asm__ volatile("lfence" ::: "memory");
+    return 0;
+}
+
+int dspark_get_ring_pools(uint32_t slot, uint32_t gpu, uint64_t *k_pool, uint64_t *v_pool) {
+    if (!g_ds_rt.ready || slot >= g_ds_rt.n_slots || gpu >= DS_N_GPUS)
+        return -1;
+    if (k_pool)
+        *k_pool = g_ds_rt.ring_k_pool[slot][gpu];
+    if (v_pool)
+        *v_pool = g_ds_rt.ring_v_pool[slot][gpu];
     return 0;
 }
 

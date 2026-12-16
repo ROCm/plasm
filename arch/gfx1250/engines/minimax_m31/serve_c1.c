@@ -1,6 +1,7 @@
 // Single-request loopback backend for serving/openai_proxy.py. The engine owns
-// all KFD queues and keeps the previous sequence's actual KV entries resident.
+// all KFD queues and keeps multiple full-length KV slots resident.
 #include "plasm_serve.h"
+#include "c1_cache.h"
 #ifdef MM_DSPARK
 #include "dspark_host.h"
 #endif
@@ -89,9 +90,26 @@ static const DsparkBackendOps g_dspark_ops = {
 #endif
 extern unsigned g_n_prompt, g_decode_steps;
 extern uint64_t g_durations[5];
+extern uint32_t g_cache_slots;
+extern int32_t g_c1_cancel_fd;
 
 static char rx[RX + 1];
-static unsigned prompt[MAX_SEQ], cached[MAX_SEQ], valid;
+static unsigned prompt[MAX_SEQ];
+static C1Cache g_cache;
+
+static void *c1_mmap_anon(uint64_t bytes) {
+    register long r10 __asm__("r10") = 0x22; /* MAP_PRIVATE | MAP_ANONYMOUS */
+    register long r8 __asm__("r8") = -1;
+    register long r9 __asm__("r9") = 0;
+    long r;
+    __asm__ volatile("syscall"
+                     : "=a"(r)
+                     : "a"(9), "D"(0UL), "S"(bytes), "d"(3UL), "r"(r10), "r"(r8), "r"(r9)
+                     : "rcx", "r11", "memory");
+    if (r < 0 && r > -4096)
+        return (void *)0;
+    return (void *)(uintptr_t)r;
+}
 
 static uint64_t now_ns(void) {
     long ts[2];
@@ -243,25 +261,86 @@ static int parse(char *p, unsigned *max, int *ignore) {
     return 0;
 }
 
+static void serve_log_abort(uint32_t slot, uint32_t prompt_len, uint32_t reused,
+                            uint32_t copied, const char *reason) {
+    char buf[256];
+    char *p = str(buf, "[serve_c1] prefill_aborted reason=");
+    p = str(p, reason);
+    p = str(p, " slot=");
+    p = num(p, slot);
+    p = str(p, " prompt=");
+    p = num(p, prompt_len);
+    p = str(p, " reused=");
+    p = num(p, reused);
+    p = str(p, " copied=");
+    p = num(p, copied);
+    p = str(p, "\n");
+    plasm_http_write_all(1, buf, (unsigned)(p - buf));
+}
+
 static void run(int fd, unsigned max, int ignore) {
-    char buf[512];
-    unsigned hit = 0;
-    // Recompute the last prompt token for logits even on a complete cache hit.
-    while (hit < valid && hit + 1 < g_n_prompt && prompt[hit] == cached[hit])
-        hit++;
+    char buf[640];
+    C1CachePlan plan;
+#ifdef MM_DSPARK
+    const int has_dspark = 1;
+#else
+    const int has_dspark = 0;
+#endif
+#if defined(MM_SPX_TP4) && defined(MM_BF16_ACT)
+    const int allow_copy = (g_cache.n_slots > 1u) ? 1 : 0;
+#else
+    const int allow_copy = 0;
+#endif
+    if (c1_cache_plan(&g_cache, prompt, g_n_prompt, has_dspark, allow_copy, &plan) != 0)
+        return;
+
     char *p = str(buf, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: "
                        "text/event-stream\r\nX-Plasm-Radix-Hit-Tokens: ");
-    p = str(num(p, hit), "\r\n\r\n");
-    if (!send_bytes(fd, buf, p - buf))
+    p = str(num(p, plan.hit), "\r\n\r\n");
+    if (!send_bytes(fd, buf, (unsigned)(p - buf)))
         return;
+
     g_decode_steps = 0;
     for (unsigned i = 0; i < 5; ++i)
         g_durations[i] = 0;
     uint64_t start = now_ns();
-    for (unsigned i = hit; i < g_n_prompt; ++i)
-        cached[i] = prompt[i];
-    unsigned next = forward_prompt(cached, hit);
-    valid = g_n_prompt;
+
+    /* Mark target slot in-prefill (valid = 0) before any GPU copy or prefill writes. */
+    c1_cache_begin_prefill(&g_cache, &plan);
+    if (plan.copy_from_slot != C1_NO_COPY) {
+        if (c1_kv_copy_prefix_gpu(&plan) != 0) {
+            c1_cache_abort_prefill(&g_cache, plan.slot);
+            serve_log_abort(plan.slot, g_n_prompt, plan.hit, plan.copy_kv_tokens, "copy_failed");
+            return;
+        }
+    }
+    if (plan.switched) {
+        if (c1_kv_select_slot(plan.slot) != 0) {
+            c1_cache_abort_prefill(&g_cache, plan.slot);
+            serve_log_abort(plan.slot, g_n_prompt, plan.hit, plan.copy_kv_tokens, "select_failed");
+            return;
+        }
+        g_cache.active_slot = plan.slot;
+    }
+
+    g_c1_cancel_fd = fd;
+    unsigned next = forward_prompt(prompt, plan.hit);
+    g_c1_cancel_fd = -1;
+    if (next == C1_PREFILL_CANCELLED || next >= VOCAB) {
+        c1_cache_abort_prefill(&g_cache, plan.slot);
+#ifdef MM_DSPARK
+        if (g_dspark_ready)
+            dspark_state_reset(&g_dspark);
+#endif
+        serve_log_abort(plan.slot, g_n_prompt, plan.hit, plan.copy_kv_tokens, "cancelled");
+        return;
+    }
+
+    c1_cache_commit_prefill(&g_cache, &plan, prompt, g_n_prompt);
+    C1CacheSlot *slot = &g_cache.slots[plan.slot];
+    unsigned *cached = slot->tokens;
+    unsigned valid = slot->valid;
+
 #ifdef MM_DSPARK
     serve_dspark_ensure_init();
     if (g_dspark.synthetic_enabled)
@@ -269,7 +348,10 @@ static void run(int fd, unsigned max, int ignore) {
     uint64_t ds_rounds0 = g_dspark.draft_rounds;
     uint64_t ds_acc0 = g_dspark.total_accepted;
     uint64_t ds_emit0 = g_dspark.total_emitted;
-    dspark_on_prefill_done(&g_dspark, hit, g_n_prompt);
+    g_dspark.ring_valid = plan.keep_ds_ring_valid;
+    g_dspark.pending_ctx_start = 0u;
+    g_dspark.pending_ctx_count = 0u;
+    dspark_on_prefill_done(&g_dspark, plan.hit, g_n_prompt);
 #endif
     uint64_t first = now_ns();
     unsigned sent = 0;
@@ -278,13 +360,16 @@ static void run(int fd, unsigned max, int ignore) {
     if (max > 0) {
         p = str(buf, "data: {\"choices\":[{\"text\":\"");
         p = str(num(p, next), "\"}]}\n\n");
-        if (send_bytes(fd, buf, p - buf)) {
+        if (send_bytes(fd, buf, (unsigned)(p - buf))) {
             sent++;
             while (sent < max && !(next == EOS && !ignore)) {
                 uint32_t base_pos = valid;
                 DsparkVerifyResult vr;
                 dspark_decode_step(&g_dspark, &g_dspark_ops, 0, next, &valid, max - sent, &vr);
                 ++g_decode_steps;
+                uint32_t written_end = vr.used_fallback ? (base_pos + 1u) : (base_pos + DSPARK_VERIFY_ROWS);
+                if (written_end > slot->aux_max_pos)
+                    slot->aux_max_pos = written_end;
                 cached[base_pos] = next;
                 for (uint32_t i = 0; i + 1u < vr.emitted_count; ++i)
                     cached[base_pos + 1u + i] = vr.emitted_tokens[i];
@@ -294,7 +379,7 @@ static void run(int fd, unsigned max, int ignore) {
                     next = vr.emitted_tokens[i];
                     p = str(buf, "data: {\"choices\":[{\"text\":\"");
                     p = str(num(p, next), "\"}]}\n\n");
-                    if (!send_bytes(fd, buf, p - buf)) {
+                    if (!send_bytes(fd, buf, (unsigned)(p - buf))) {
                         stop = 1;
                         break;
                     }
@@ -322,11 +407,15 @@ static void run(int fd, unsigned max, int ignore) {
             }
         }
     }
+    slot->valid = valid;
+    slot->ds_ring_valid = g_dspark.ring_valid;
+    slot->ds_pending_ctx_start = g_dspark.pending_ctx_start;
+    slot->ds_pending_ctx_count = g_dspark.pending_ctx_count;
 #else
     while (sent < max) {
         p = str(buf, "data: {\"choices\":[{\"text\":\"");
         p = str(num(p, next), "\"}]}\n\n");
-        if (!send_bytes(fd, buf, p - buf))
+        if (!send_bytes(fd, buf, (unsigned)(p - buf)))
             break;
         sent++;
         if (sent == max || (next == EOS && !ignore))
@@ -336,12 +425,19 @@ static void run(int fd, unsigned max, int ignore) {
         next = forward_one_token(next, valid);
         valid++;
     }
+    slot->valid = valid;
+    if (valid > slot->aux_max_pos)
+        slot->aux_max_pos = valid;
 #endif
     uint64_t end = now_ns();
     SEND(fd, "data: [DONE]\n\n");
     p = str(buf, "{\"prompt\":");
     p = str(num(p, g_n_prompt), ",\"cached\":");
-    p = str(num(p, hit), ",\"sent\":");
+    p = str(num(p, plan.hit), ",\"slot\":");
+    p = str(num(p, plan.slot), ",\"reused\":");
+    p = str(num(p, plan.hit), ",\"copied\":");
+    p = str(num(p, plan.copy_kv_tokens), ",\"computed\":");
+    p = str(num(p, plan.computed), ",\"sent\":");
     p = str(num(p, sent), ",\"prefill_ns\":");
     p = str(num(p, first - start), ",\"decode_ns\":");
     p = str(num(p, end - first), ",\"decode_steps\":");
@@ -423,7 +519,8 @@ static int handle(int fd) {
         REPLY(fd, "200 OK", "{\"status\":\"ok\",\"max_seq\":" STR(MAX_SEQ) "}");
 #endif
     } else if (consume(&path, "POST /flush_cache ")) {
-        valid = 0;
+        c1_cache_flush(&g_cache);
+        c1_kv_select_slot(0u);
 #ifdef MM_DSPARK
         if (g_dspark_ready)
             dspark_state_reset(&g_dspark);
@@ -456,6 +553,14 @@ large:
 
 int serve_c1(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
     if (max_seq != MAX_SEQ || vocab != VOCAB || eos != EOS)
+        return 1;
+    uint32_t n_slots = g_cache_slots;
+    if (n_slots == 0u)
+        n_slots = 1u;
+    if (n_slots > C1_MAX_CACHE_SLOTS)
+        n_slots = C1_MAX_CACHE_SLOTS;
+    uint32_t *tok_buf = (uint32_t *)c1_mmap_anon((uint64_t)n_slots * (uint64_t)MAX_SEQ * sizeof(uint32_t));
+    if (!tok_buf || c1_cache_init(&g_cache, tok_buf, n_slots, MAX_SEQ) != 0)
         return 1;
 #ifdef MM_DSPARK
     serve_dspark_ensure_init();
