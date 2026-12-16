@@ -12,6 +12,8 @@
 #define T4_ROUTED_SCALE    MM_ROUTED_SCALE_BITS
 #define T4_LAMPORT_SENT    MM_LAMPORT_SENTINEL
 #define T4_KARG_RING_BYTES (4u * 1024u * 1024u)
+#define T4_EXPERT_TAG_OFF  64u
+#define T4_EXPERT_LAYOUT   0x31503457u /* 'W4P1' */
 
 enum {
     ENG_FENCE_NOREL = 0,
@@ -275,7 +277,7 @@ typedef struct __attribute__((packed)) {
     uint32_t K;
     uint64_t head_gather;
     uint32_t n_head;
-    uint32_t _pad;
+    uint32_t h_tile_shift;
 } T4KaLmHead;
 _Static_assert(sizeof(T4KaLmHead) == 48, "T4KaLmHead size");
 
@@ -285,10 +287,8 @@ typedef struct __attribute__((packed)) {
     uint64_t logits_in;
     uint32_t vocab_local;
     uint32_t vocab_offset;
-    uint32_t n_head;
-    uint32_t _pad;
 } T4KaArgmax;
-_Static_assert(sizeof(T4KaArgmax) == 40, "T4KaArgmax size");
+_Static_assert(sizeof(T4KaArgmax) == 32, "T4KaArgmax size");
 
 /* --- Freestanding Helpers --- */
 
@@ -678,7 +678,8 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
         eng_ensure_ds_rope_pos(eng, 4096u);
     }
 
-    /* Parse and cache every populated 64-byte HSA kernel descriptor for dispatch validation. */
+    /* Parse and cache every populated 64-byte HSA kernel descriptor for dispatch validation,
+     * and confirm packed expert kernels carry the matching W4P1 in-memory layout tag. */
     for (uint32_t g = 0; g < ng; g++) {
         for (uint32_t k = 0; k < T4K_COUNT; k++) {
             uint64_t dva = cfg->kcode_va[g][k];
@@ -686,6 +687,11 @@ int t4_engine_init(T4Engine *eng, const T4EngineConfig *cfg, const T4BackendOps 
                 continue;
             if (t4_parse_kernel_desc(dva, &eng->kdesc[g][k]) != 0)
                 return -11;
+            if (k == T4K_MOE_W4A16_GU || k == T4K_MOE_W4A16_DN) {
+                uint32_t tag = *(const volatile uint32_t *)(uintptr_t)(dva + T4_EXPERT_TAG_OFF);
+                if (tag != T4_EXPERT_LAYOUT)
+                    return -12;
+            }
         }
     }
 
@@ -1296,6 +1302,9 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
             if (rc != 0)
                 return rc;
 
+            uint32_t h_shift = 0u;
+            while ((16u << h_shift) < plan->n_head && h_shift < 8u)
+                h_shift++;
             T4KaLmHead *ka_lm = (T4KaLmHead *)karg_alloc(eng, g, sizeof(T4KaLmHead));
             ka_lm->y_out = eng->lm_logits[g];
             ka_lm->w_bf16 = cfg->lm_head_vram[g];
@@ -1304,8 +1313,9 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
             ka_lm->K = H;
             ka_lm->head_gather = eng->vram_head_gather[g];
             ka_lm->n_head = plan->n_head;
+            ka_lm->h_tile_shift = h_shift;
             rc = eng_emit(eng, g, T4K_LM_HEAD, ka_lm, sizeof(*ka_lm),
-                          cfg->vocab_local * plan->n_head * 32u, 32u, 0u, 0);
+                          (cfg->vocab_local / 16u) * (1u << h_shift) * 32u, 32u, 0u, 0);
             if (rc != 0)
                 return rc;
 
@@ -1315,8 +1325,7 @@ int t4_engine_exec_step(T4Engine *eng, const T4Runtime *rt, const T4StepPlan *pl
             ka_am->logits_in = eng->lm_logits[g];
             ka_am->vocab_local = cfg->vocab_local;
             ka_am->vocab_offset = g * cfg->vocab_local;
-            ka_am->n_head = plan->n_head;
-            rc = eng_emit(eng, g, T4K_ARGMAX, ka_am, sizeof(*ka_am), plan->n_head * 32u, 32u, 0u, 1);
+            rc = eng_emit(eng, g, T4K_ARGMAX, ka_am, sizeof(*ka_am), plan->n_head * 512u, 512u, 4096u, 1);
             if (rc != 0)
                 return rc;
         }

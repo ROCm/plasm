@@ -655,7 +655,8 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
         got_ar_out = np.frombuffer(b_out_ar.read_bytes(M_pad * N_ar * 4), dtype=np.float32).reshape(M_pad, N_ar)
         got_ar_norm = np.frombuffer(b_nout_ar.read_bytes(M_pad * N_ar * 2), dtype=np.uint16).reshape(M_pad, N_ar)
 
-        # Compare spot rows (0, 15, 31, 47) against single-row k_lamport_ar_8gpu_res.bin
+        # Compare spot rows (0, 15, 31, 47) against unfused C1 k_lamport_ar_8gpu_res.bin + k_rmsnorm_gemma.bin
+        k_rn_1 = kfd.load_kernel(b_dir / "k_rmsnorm_gemma.bin")
         b_out_1 = kfd.alloc(N_ar * 4)
         b_nout_1 = kfd.alloc(N_ar * 2)
         b_inb_1 = kfd.alloc(3 * 4 * msg_bytes_1)
@@ -664,17 +665,17 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
             inb1 = np.full((3, 4, N_ar), 0x80000000, dtype=np.uint32)
             inb1[0, 1:4] = peers[:, r, :].view(np.uint32)
             b_inb_1.write_bytes(inb1.tobytes())
+            b_to.write_bytes(bytes(64))
             ka_ar1 = struct.pack(
-                "<QQQQQQQQQQQIIIIQQQQQQIIIIQ",
+                "<QQQQQQQQQQQIIIIQ",
                 b_out_1.va, b_res_ar.va + r * N_ar * 4, b_in_ar.va + r * N_ar * 2,
                 b_inb_1.va, b_snk_1.va, b_snk_1.va, b_snk_1.va, 0, 0, 0, 0,
                 N_ar, 0, 0, 2 * 4 * msg_bytes_1,
                 b_to.va,
-                b_nout_1.va, b_nw_ar.va,
-                0, 0, 0,
-                0x358637BD, 0, 0, 0, 0,
             )
-            kfd.dispatch(k_ar_1, ka_ar1, grid_x=256, block_x=256, lds_bytes=32)
+            kfd.dispatch(k_ar_1, ka_ar1, grid_x=(N_ar // 256) * 64, block_x=64, lds_bytes=0)
+            ka_rn1 = struct.pack("<QQQII", b_nout_1.va, b_out_1.va, b_nw_ar.va, N_ar, 0x358637BD)
+            kfd.dispatch(k_rn_1, ka_rn1, grid_x=256, block_x=256, lds_bytes=32)
             ref_out = np.frombuffer(b_out_1.read_bytes(N_ar * 4), dtype=np.float32)
             ref_norm = np.frombuffer(b_nout_1.read_bytes(N_ar * 2), dtype=np.uint16)
             assert np.array_equal(got_ar_out[r].view(np.uint32), ref_out.view(np.uint32)), f"AR_t4 out row {r} mismatch"
@@ -682,8 +683,8 @@ def test_t4_variable_m_compute_and_reductions_bit_exact_rocjitsu():
 
 
 def test_t4_compacted_lm_head_and_cow_copy_bit_exact_rocjitsu():
-    """Verify compacted LM-head gather (k_gemv_bf16_t4 + k_argmax_f32_t4) skips poisoned
-    prefill/padded rows bit-identically to scalar, and k_kv_cow_copy copies partial pages."""
+    """Verify compacted LM-head gather (k_head_bf16_t4 + shared k_argmax_f32) skips poisoned
+    prefill/padded rows bit-identically to C1 k_head_bf16, and k_kv_cow_copy copies partial pages."""
     if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
         pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
 
@@ -692,11 +693,10 @@ def test_t4_compacted_lm_head_and_cow_copy_bit_exact_rocjitsu():
     rng = np.random.default_rng(2026121621)
 
     with RocjitsuKFD() as kfd:
-        # 1. Compacted LM-head gather + argmax over mixed batch M_pad=48 with poisoned non-head rows!
-        k_lm_t4 = kfd.load_kernel(t4_dir / "k_gemv_bf16_t4.bin")
+        # 1. Compacted LM-head gather + parallel argmax over mixed batch M_pad=48 with poisoned non-head rows!
+        k_lm_t4 = kfd.load_kernel(t4_dir / "k_head_bf16_t4.bin")
         k_lm_1 = kfd.load_kernel(b_dir / "k_gemv_bf16.bin")
-        k_am_t4 = kfd.load_kernel(t4_dir / "k_argmax_f32_t4.bin")
-        k_am_1 = kfd.load_kernel(b_dir / "k_argmax_f32.bin")
+        k_am = kfd.load_kernel(b_dir / "k_argmax_f32.bin")
 
         M_pad = 48
         M_vocab = 64
@@ -705,6 +705,9 @@ def test_t4_compacted_lm_head_and_cow_copy_bit_exact_rocjitsu():
         # Selected head rows: seq0 verify-8 [0..7], seq1 prefill final [8], seq2 verify-8 [16..23] => n_head = 17
         head_rows = list(range(0, 8)) + [8] + list(range(16, 24))
         n_head = len(head_rows)
+        h_shift = 0
+        while (16 << h_shift) < n_head:
+            h_shift += 1
 
         # Poison ENTIRE x buffer with BF16 NaN (0x7FC0), then populate ONLY head_rows!
         x_lm = np.full((M_pad, 6144), 0x7FC0, dtype=np.uint16)
@@ -724,14 +727,14 @@ def test_t4_compacted_lm_head_and_cow_copy_bit_exact_rocjitsu():
         b_gath.write_bytes(gather_bytes)
 
         ka_lm_t4 = struct.pack(
-            "<QQQIIQII", b_y_t4.va, b_w_lm.va, b_x_lm.va, M_vocab, K_lm, b_gath.va, n_head, 0
+            "<QQQIIQII", b_y_t4.va, b_w_lm.va, b_x_lm.va, M_vocab, K_lm, b_gath.va, n_head, h_shift
         )
-        kfd.dispatch(k_lm_t4, ka_lm_t4, grid_x=M_vocab * n_head * 32, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_lm_t4, ka_lm_t4, grid_x=(M_vocab // 16) * (1 << h_shift) * 32, block_x=32, lds_bytes=0)
 
         ka_am_t4 = struct.pack(
-            "<QQQIIII", b_av_t4.va, b_ai_t4.va, b_y_t4.va, M_vocab, vocab_off, n_head, 0
+            "<QQQII", b_av_t4.va, b_ai_t4.va, b_y_t4.va, M_vocab, vocab_off
         )
-        kfd.dispatch(k_am_t4, ka_am_t4, grid_x=n_head * 32, block_x=32, lds_bytes=0)
+        kfd.dispatch(k_am, ka_am_t4, grid_x=n_head * 512, block_x=512, lds_bytes=4096)
 
         got_logits = np.frombuffer(b_y_t4.read_bytes(n_head * M_vocab * 4), dtype=np.float32).reshape(n_head, M_vocab)
         got_vals = np.frombuffer(b_av_t4.read_bytes(n_head * 4), dtype=np.float32)
@@ -743,9 +746,9 @@ def test_t4_compacted_lm_head_and_cow_copy_bit_exact_rocjitsu():
         b_ai_1 = kfd.alloc(4)
         for h_idx, src_row in enumerate(head_rows):
             ka_lm1 = struct.pack("<QQQII", b_y_1.va, b_w_lm.va, b_x_lm.va + src_row * 6144 * 2, M_vocab, K_lm)
-            kfd.dispatch(k_lm_1, ka_lm1, grid_x=M_vocab * 32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_lm_1, ka_lm1, grid_x=(M_vocab // 16) * 32, block_x=32, lds_bytes=0)
             ka_am1 = struct.pack("<QQQII", b_av_1.va, b_ai_1.va, b_y_1.va, M_vocab, vocab_off)
-            kfd.dispatch(k_am_1, ka_am1, grid_x=32, block_x=32, lds_bytes=0)
+            kfd.dispatch(k_am, ka_am1, grid_x=512, block_x=512, lds_bytes=4096)
             ref_l = np.frombuffer(b_y_1.read_bytes(M_vocab * 4), dtype=np.float32)
             ref_v = np.frombuffer(b_av_1.read_bytes(4), dtype=np.float32)[0]
             ref_i = np.frombuffer(b_ai_1.read_bytes(4), dtype=np.uint32)[0]

@@ -534,6 +534,22 @@ int main(void) {
         uint8_t bad_desc[64] __attribute__((aligned(64)));
         memset(bad_desc, 0, sizeof(bad_desc));
         CHECK(t4_validate_packet_desc((uint64_t)(uintptr_t)bad_desc, ka_base, 176u, ka_base, ka_lim, 256u, 256u, 32u) == -30);
+
+        /* Negative W4P1 expert layout tag check: corrupted tag in GU or DN must fail closed with -12 */
+        uint8_t *bad_blob = NULL;
+        CHECK(posix_memalign((void **)&bad_blob, 4096, (size_t)g_t4_kcode_bytes) == 0);
+        memcpy(bad_blob, g_t4_kcode_blob, (size_t)g_t4_kcode_bytes);
+        bad_blob[(size_t)T4K_MOE_W4A16_GU * T4_KSLOT_BYTES + 64u] ^= 0xFFu;
+        T4EngineConfig bad_cfg = ecfg;
+        bad_cfg.kcode_va[0][T4K_MOE_W4A16_GU] = (uint64_t)(uintptr_t)(bad_blob + (size_t)T4K_MOE_W4A16_GU * T4_KSLOT_BYTES);
+        T4Engine bad_eng;
+        CHECK(t4_engine_init(&bad_eng, &bad_cfg, &ops) == -12);
+        memcpy(bad_blob, g_t4_kcode_blob, (size_t)g_t4_kcode_bytes);
+        bad_blob[(size_t)T4K_MOE_W4A16_DN * T4_KSLOT_BYTES + 64u] ^= 0xFFu;
+        bad_cfg = ecfg;
+        bad_cfg.kcode_va[0][T4K_MOE_W4A16_DN] = (uint64_t)(uintptr_t)(bad_blob + (size_t)T4K_MOE_W4A16_DN * T4_KSLOT_BYTES);
+        CHECK(t4_engine_init(&bad_eng, &bad_cfg, &ops) == -12);
+        free(bad_blob);
     }
 
     for (uint32_t i = 0; i < mock.n_allocs; i++)

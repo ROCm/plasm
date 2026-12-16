@@ -46,6 +46,7 @@ extern uint64_t g_dspark_markov_w2[4];
 #endif
 extern const uint8_t g_t4_kcode_blob[];
 extern const uint64_t g_t4_kcode_bytes;
+extern const uint32_t st_expert_layout;
 
 extern const T4LayerPtrs *st_get_layer(uint32_t gpu, uint32_t layer_idx);
 extern uint64_t kfd_mgpu_alloc_vram(uint32_t gpu, uint64_t size, uint32_t flags);
@@ -573,6 +574,22 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
 #else
     ecfg.enable_dspark = 0u;
 #endif
+
+    /* Reject mismatched expert weight layout before uploading any multi-sequence kernel code. */
+    {
+        uint32_t gu_tag = 0u, dn_tag = 0u;
+        const uint8_t *gu_p = g_t4_kcode_blob + (uint64_t)T4K_MOE_W4A16_GU * T4_KSLOT_BYTES + 64u;
+        const uint8_t *dn_p = g_t4_kcode_blob + (uint64_t)T4K_MOE_W4A16_DN * T4_KSLOT_BYTES + 64u;
+        for (uint32_t i = 0; i < 4u; i++) {
+            gu_tag |= (uint32_t)gu_p[i] << (8u * i);
+            dn_tag |= (uint32_t)dn_p[i] << (8u * i);
+        }
+        if (gu_tag != st_expert_layout || dn_tag != st_expert_layout) {
+            static const char msg[] = "[serve-phase] expert layout mismatch in embedded multi-sequence kernels\n";
+            plasm_http_write_all(2, msg, sizeof(msg) - 1u);
+            return -7;
+        }
+    }
 
     for (uint32_t g = 0; g < 4u; g++) {
         uint64_t code_va = kfd_mgpu_alloc_vram(g, g_t4_kcode_bytes + 4096u, T4S_KFD_VRAM_EXEC);

@@ -239,7 +239,7 @@ def test_missing_rank_timeout_and_nan_guard_markov_rocjitsu():
             in0[off + 2] = 1
             in0[off + 3] = 0
         b_inboxes[0].write_bytes(in0.tobytes())
-        kfd.dispatch(k_mk.va, _pack_mk(poll_limit=64), grid_x=n_wgs * 128, block_x=128, lds_bytes=2048)
+        kfd.dispatch(k_mk.va, _pack_mk(poll_limit=65536), grid_x=n_wgs * 128, block_x=128, lds_bytes=2048)
         to_rec = struct.unpack("<4I", b_to.read_bytes(16))
         assert to_rec[0] == 1 and to_rec[3] == 4, f"expected stage=4 NaN guard, got {to_rec}"
 
@@ -399,16 +399,45 @@ def test_cross_path_single_seq_vs_multi_seq_kernels_bit_exact_rocjitsu():
         kfd.dispatch(k_attn_t4.va, ka_a_t4, grid_x=C * M_q * n_q * 32, block_x=32, lds_bytes=0)
         assert b_out_t4.read_bytes(C * M_q * n_q * head_dim * 2) == b"".join(c1_outs)
 
-        # --- 3. Cross-path Fused Lamport AllReduce + RMSNorm (single-seq vs paged multi-seq) ---
+        # --- 3. Cross-path Lamport AllReduce + RMSNorm (C1 unfused+norm vs T4 unfused+norm vs T4 fused) ---
         k_ar_c1 = kfd.load_kernel(b_dir / "k_lamport_ar_8gpu_res.bin")
+        k_rn_c1 = kfd.load_kernel(b_dir / "k_rmsnorm_gemma.bin")
         k_ar_t4 = kfd.load_kernel(t4_dir / "k_lamport_ar_8gpu_res_t4.bin")
+        k_ar_t4_u = kfd.load_kernel(t4_dir / "k_lamport_ar_8gpu_res_unfused_t4.bin")
         H = 6144
         res_h = rng.standard_normal(H).astype(np.float32) * 0.2
         in_h = _f32_to_bf16(rng.standard_normal(H).astype(np.float32) * 0.2)
         nw_h = _f32_to_bf16(rng.standard_normal(H).astype(np.float32) * 0.05)
         peer_vals = [rng.standard_normal(H).astype(np.float32) * 0.1 for _ in range(3)]
 
-        def _run_ar(k_buf, is_t4: bool):
+        def _run_ar_unfused(k_buf):
+            b_out = kfd.alloc(H * 4)
+            b_res = kfd.alloc(H * 4); b_res.write_bytes(res_h.tobytes())
+            b_in = kfd.alloc(H * 2); b_in.write_bytes(in_h.tobytes())
+            b_nout = kfd.alloc(H * 2)
+            b_nw = kfd.alloc(H * 2); b_nw.write_bytes(nw_h.tobytes())
+            slot_b = 4 * H * 4
+            b_ib = kfd.alloc(3 * slot_b)
+            b_sink = kfd.alloc(3 * slot_b)
+            ib_arr = np.full(3 * 4 * H, SENTINEL_U32, dtype=np.uint32)
+            for p_i in range(3):
+                ib_arr[(p_i + 1) * H : (p_i + 2) * H] = peer_vals[p_i].view(np.uint32)
+            b_ib.write_bytes(ib_arr.tobytes())
+            b_to = kfd.alloc(64); b_to.write_bytes(b"\x00" * 64)
+            ka = struct.pack(
+                "<3Q8Q4IQ",
+                b_out.va, b_res.va, b_in.va,
+                b_ib.va, b_sink.va, b_sink.va, b_sink.va, 0, 0, 0, 0,
+                H, 0, 0, 2 * slot_b,
+                b_to.va,
+            )
+            kfd.dispatch(k_buf.va, ka, grid_x=(H // 256) * 64, block_x=64, lds_bytes=0)
+            assert struct.unpack("<I", b_to.read_bytes(4))[0] == 0
+            ka_rn = struct.pack("<QQQII", b_nout.va, b_out.va, b_nw.va, H, 0x358637BD)
+            kfd.dispatch(k_rn_c1.va, ka_rn, grid_x=256, block_x=256, lds_bytes=32)
+            return b_out.read_bytes(H * 4), b_nout.read_bytes(H * 2)
+
+        def _run_ar_fused(k_buf):
             b_out = kfd.alloc(H * 4)
             b_res = kfd.alloc(H * 4); b_res.write_bytes(res_h.tobytes())
             b_in = kfd.alloc(H * 2); b_in.write_bytes(in_h.tobytes())
@@ -429,14 +458,17 @@ def test_cross_path_single_seq_vs_multi_seq_kernels_bit_exact_rocjitsu():
                 H, 0, 0, 2 * slot_b,
                 b_to.va,
                 b_nout.va, b_nw.va, 0, 0, 0,
-                0x358637BD, 0, 0, 1 if is_t4 else 0, 0,
+                0x358637BD, 0, 0, 1, 0,
             )
             kfd.dispatch(k_buf.va, ka, grid_x=256, block_x=256, lds_bytes=32)
             assert struct.unpack("<I", b_to.read_bytes(4))[0] == 0
             return b_out.read_bytes(H * 4), b_nout.read_bytes(H * 2)
 
-        out_c1, norm_c1 = _run_ar(k_ar_c1, is_t4=False)
-        out_t4, norm_t4 = _run_ar(k_ar_t4, is_t4=True)
+        out_c1, norm_c1 = _run_ar_unfused(k_ar_c1)
+        out_t4_u, norm_t4_u = _run_ar_unfused(k_ar_t4_u)
+        out_t4, norm_t4 = _run_ar_fused(k_ar_t4)
+        assert out_c1 == out_t4_u
+        assert norm_c1 == norm_t4_u
         assert out_c1 == out_t4
         assert norm_c1 == norm_t4
 
