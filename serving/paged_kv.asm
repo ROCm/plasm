@@ -18,6 +18,13 @@ default rel
 
 %include "serving_consts.inc"
 
+%if (1 << KV_PAGE_SHIFT) != KV_PAGE_SIZE
+    %error "KV_PAGE_SIZE must equal (1 << KV_PAGE_SHIFT)"
+%endif
+%if KV_PAGE_SIZE != 16
+%define PLASM_SERVING_EXT 1
+%endif
+
 section .text
 
 global kv_pool_init
@@ -25,6 +32,9 @@ global kv_pool_alloc
 global kv_pool_retain
 global kv_pool_release
 global kv_pool_free_count
+%ifdef PLASM_SERVING_EXT
+global kv_pool_refcount
+%endif
 global kv_hybrid_evict_swa_window
 global kv_hybrid_evict_swa_window_ex
 
@@ -212,5 +222,22 @@ kv_hybrid_evict_swa_window_ex:
 .none:
     xor     eax, eax
     ret
+
+%ifdef PLASM_SERVING_EXT
+; ----------------------------------------------------------------------------
+; u32 kv_pool_refcount(const KvPool *pool [rdi], u32 page_id [esi])
+; Returns eax = ref_cnt[page_id] (0 if page_id >= num_pages or unallocated).
+; ----------------------------------------------------------------------------
+kv_pool_refcount:
+    cmp     esi, [rdi + KvPool.num_pages]
+    jae     .oob
+    mov     esi, esi                        ; zero-extend u32 page_id per SysV ABI
+    mov     rax, [rdi + KvPool.ref_cnt]
+    movzx   eax, word [rax + rsi*2]
+    ret
+.oob:
+    xor     eax, eax
+    ret
+%endif
 
 section .note.GNU-stack noalloc noexec nowrite progbits
