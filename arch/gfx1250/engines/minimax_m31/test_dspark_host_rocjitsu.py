@@ -2120,6 +2120,162 @@ def test_router_gemv_f32_splitk_bit_exact_1_8_64_rocjitsu():
             assert max_err < 1e-4, f"K={K}: max_err={max_err}"
 
 
+def test_qk_index_rope_fused_bit_exact_1_8_64_rocjitsu():
+    """Verify combined Q/K/V + Index IQ/IK QK-Norm + Partial RoPE + KV/Index Store
+    in one packet (20 waves/row) is bit-identical across M=1, M=8, and M=64 and
+    matches unfused separate QK + Index dispatches bit-for-bit."""
+    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
+        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+
+    build_dir = Path(os.environ.get("MINIMAX_DSPARK_BUILD", str(HERE / "build")))
+    p1 = build_dir / "k_qk_norm_rope_kv.bin"
+    p8 = build_dir / "k_qk_norm_rope_kv_prefill.bin"
+    p64 = build_dir / "k_qk_norm_rope_kv_batch.bin"
+    for p in (p1, p8, p64):
+        assert p.exists(), f"Missing {p}"
+
+    rng = np.random.default_rng(2026121606)
+    n_q = 16
+    n_kv = 1
+    head_dim = 128
+    row_stride = 6144
+    start_pos = 2044  # crosses 2048 boundary inside 8 rows
+    max_seq = start_pos + 64
+
+    q_init = np.zeros((64, row_stride), dtype=np.uint16)
+    k_init = np.zeros((64, row_stride), dtype=np.uint16)
+    v_init = np.zeros((64, row_stride), dtype=np.uint16)
+    iq_init = np.zeros((64, row_stride), dtype=np.uint16)
+    ik_init = np.zeros((64, row_stride), dtype=np.uint16)
+
+    q_init[:, : n_q * head_dim] = _f32_to_bf16(rng.standard_normal((64, n_q * head_dim)).astype(np.float32) * 0.5)
+    k_init[:, : n_kv * head_dim] = _f32_to_bf16(rng.standard_normal((64, n_kv * head_dim)).astype(np.float32) * 0.5)
+    v_init[:, : n_kv * head_dim] = _f32_to_bf16(rng.standard_normal((64, n_kv * head_dim)).astype(np.float32) * 0.5)
+    iq_init[:, :head_dim] = _f32_to_bf16(rng.standard_normal((64, head_dim)).astype(np.float32) * 0.5)
+    ik_init[:, :head_dim] = _f32_to_bf16(rng.standard_normal((64, head_dim)).astype(np.float32) * 0.5)
+
+    qn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+    kn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+    iqn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+    ikn_w = _f32_to_bf16(rng.standard_normal(head_dim).astype(np.float32) * 0.1)
+
+    inv_freq = np.array([10000000.0 ** (-2.0 * i / 64.0) for i in range(32)], dtype=np.float32)
+
+    def pack_fused_ka(q_va, k_va, v_va, kck_va, kcv_va, qnw_va, knw_va, pos, iq_va, ik_va, ic_va, iqnw_va, iknw_va):
+        return (
+            struct.pack(
+                "<QQQQQQQIIIIII",
+                q_va, k_va, v_va, kck_va, kcv_va, qnw_va, knw_va,
+                pos, n_q, n_kv, 1, 0, 0,
+            )
+            + inv_freq.tobytes()
+            + struct.pack("<QQQQQ", iq_va, ik_va, ic_va, iqnw_va, iknw_va)
+        )
+
+    def pack_index_only_ka(iq_va, ik_va, ic_va, iqnw_va, iknw_va, pos):
+        return (
+            struct.pack(
+                "<QQQQQQQIIIIII",
+                iq_va, ik_va, 0, ic_va, 0, iqnw_va, iknw_va,
+                pos, 1, 1, 1, 0, 0,
+            )
+            + inv_freq.tobytes()
+            + bytes(40)
+        )
+
+    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+        k1 = kfd.load_kernel(p1)
+        k8 = kfd.load_kernel(p8)
+        k64 = kfd.load_kernel(p64)
+
+        b_qnw = kfd.alloc(qn_w.nbytes); b_qnw.write_array(qn_w)
+        b_knw = kfd.alloc(kn_w.nbytes); b_knw.write_array(kn_w)
+        b_iqnw = kfd.alloc(iqn_w.nbytes); b_iqnw.write_array(iqn_w)
+        b_iknw = kfd.alloc(ikn_w.nbytes); b_iknw.write_array(ikn_w)
+        b_k = kfd.alloc(k_init.nbytes); b_k.write_array(k_init)
+        b_v = kfd.alloc(v_init.nbytes); b_v.write_array(v_init)
+        b_ik = kfd.alloc(ik_init.nbytes); b_ik.write_array(ik_init)
+
+        # Reference unfused index-only pass on M=8 (2 waves/row)
+        b_iq_ref = kfd.alloc(8 * row_stride * 2); b_iq_ref.write_array(iq_init[:8])
+        b_ic_ref = kfd.alloc(max_seq * head_dim * 2)
+        b_ic_ref.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        ka_ref = pack_index_only_ka(b_iq_ref.va, b_ik.va, b_ic_ref.va, b_iqnw.va, b_iknw.va, start_pos)
+        kfd.dispatch(k8, ka_ref, grid_x=8 * 2 * 32, block_x=32, lds_bytes=0)
+        iq_ref8 = b_iq_ref.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, :head_dim]
+        ic_ref8 = b_ic_ref.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        # Fused M=1 (run for rows 0..7)
+        b_q1 = kfd.alloc(8 * row_stride * 2); b_q1.write_array(q_init[:8])
+        b_iq1 = kfd.alloc(8 * row_stride * 2); b_iq1.write_array(iq_init[:8])
+        b_kck1 = kfd.alloc(max_seq * head_dim * 2); b_kck1.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_kcv1 = kfd.alloc(max_seq * head_dim * 2); b_kcv1.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_ic1 = kfd.alloc(max_seq * head_dim * 2); b_ic1.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        for r in range(8):
+            off = r * row_stride * 2
+            ka1 = pack_fused_ka(
+                b_q1.va + off, b_k.va + off, b_v.va + off, b_kck1.va, b_kcv1.va,
+                b_qnw.va, b_knw.va, start_pos + r,
+                b_iq1.va + off, b_ik.va + off, b_ic1.va, b_iqnw.va, b_iknw.va,
+            )
+            kfd.dispatch(k1, ka1, grid_x=20 * 32, block_x=32, lds_bytes=0)
+
+        # Fused M=8
+        b_q8 = kfd.alloc(8 * row_stride * 2); b_q8.write_array(q_init[:8])
+        b_iq8 = kfd.alloc(8 * row_stride * 2); b_iq8.write_array(iq_init[:8])
+        b_kck8 = kfd.alloc(max_seq * head_dim * 2); b_kck8.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_kcv8 = kfd.alloc(max_seq * head_dim * 2); b_kcv8.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_ic8 = kfd.alloc(max_seq * head_dim * 2); b_ic8.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        ka8 = pack_fused_ka(
+            b_q8.va, b_k.va, b_v.va, b_kck8.va, b_kcv8.va,
+            b_qnw.va, b_knw.va, start_pos,
+            b_iq8.va, b_ik.va, b_ic8.va, b_iqnw.va, b_iknw.va,
+        )
+        kfd.dispatch(k8, ka8, grid_x=8 * 20 * 32, block_x=32, lds_bytes=0)
+
+        # Fused M=64
+        b_q64 = kfd.alloc(64 * row_stride * 2); b_q64.write_array(q_init)
+        b_iq64 = kfd.alloc(64 * row_stride * 2); b_iq64.write_array(iq_init)
+        b_kck64 = kfd.alloc(max_seq * head_dim * 2); b_kck64.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_kcv64 = kfd.alloc(max_seq * head_dim * 2); b_kcv64.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        b_ic64 = kfd.alloc(max_seq * head_dim * 2); b_ic64.write_array(np.zeros(max_seq * head_dim, dtype=np.uint16))
+        ka64 = pack_fused_ka(
+            b_q64.va, b_k.va, b_v.va, b_kck64.va, b_kcv64.va,
+            b_qnw.va, b_knw.va, start_pos,
+            b_iq64.va, b_ik.va, b_ic64.va, b_iqnw.va, b_iknw.va,
+        )
+        kfd.dispatch(k64, ka64, grid_x=64 * 20 * 32, block_x=32, lds_bytes=0)
+
+        q1 = b_q1.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, : n_q * head_dim]
+        q8 = b_q8.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, : n_q * head_dim]
+        q64 = b_q64.read_array(np.uint16, 64 * row_stride).reshape(64, row_stride)[:8, : n_q * head_dim]
+
+        k1_o = b_kck1.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        k8_o = b_kck8.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        k64_o = b_kck64.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        v1_o = b_kcv1.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        v8_o = b_kcv8.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        v64_o = b_kcv64.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        iq1 = b_iq1.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, :head_dim]
+        iq8 = b_iq8.read_array(np.uint16, 8 * row_stride).reshape(8, row_stride)[:, :head_dim]
+        iq64 = b_iq64.read_array(np.uint16, 64 * row_stride).reshape(64, row_stride)[:8, :head_dim]
+
+        ic1 = b_ic1.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        ic8 = b_ic8.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+        ic64 = b_ic64.read_array(np.uint16, max_seq * head_dim).reshape(max_seq, head_dim)[start_pos : start_pos + 8]
+
+        assert np.array_equal(iq8, iq_ref8), "Fused IQ != unfused reference IQ"
+        assert np.array_equal(ic8, ic_ref8), "Fused IK cache != unfused reference IK cache"
+        assert np.array_equal(q1, q8) and np.array_equal(q8, q64), "Q bit mismatch across M=1/8/64"
+        assert np.array_equal(k1_o, k8_o) and np.array_equal(k8_o, k64_o), "K bit mismatch across M=1/8/64"
+        assert np.array_equal(v1_o, v8_o) and np.array_equal(v8_o, v64_o), "V bit mismatch across M=1/8/64"
+        assert np.array_equal(iq1, iq8) and np.array_equal(iq8, iq64), "IQ bit mismatch across M=1/8/64"
+        assert np.array_equal(ic1, ic8) and np.array_equal(ic8, ic64), "IK cache bit mismatch across M=1/8/64"
+
+
+
 
 
 

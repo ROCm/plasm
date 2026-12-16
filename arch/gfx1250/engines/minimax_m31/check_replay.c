@@ -90,7 +90,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
     enum { M = MM_CHUNK_ROWS, TILES = M / 4 + 30 };
     const Packet *first = &ctx->ring[start];
     const uint32_t *attention = NULL, *score = NULL, *plan = NULL, *qkv = NULL, *qk = NULL,
-                   *index = NULL, *router = NULL;
+                   *router = NULL;
     unsigned layers_seen = 0, ar = 0, plans = 0, rope = 0, linear = 0, gate = 0, aux_taps = 0;
     for (unsigned i = 0; i < count; i++) {
         const Packet *p = &ctx->ring[(start + i) % RING];
@@ -119,20 +119,17 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
             break;
         case QK:
             CHECK(qkv && a[14] == position);
-            if (rope % 2)
-                index = a;
-            else
-                qk = a;
-            CHECK(p->grid == M * 32 * (rope % 2 ? 2 : 18));
+            qk = a;
+            CHECK(p->grid == M * 32 * 20);
             rope++;
             break;
         case SCORE: {
             unsigned blocks = (position + M - 1) / 128;
             CHECK(p->block == 256 && p->lds == 1024 && p->grid == 256 * (M / 32) * (blocks < 16 ? 1 : blocks));
-            CHECK(qk && index && qkv && address(qkv, 0) == address(qk, 0));
+            CHECK(qk && qkv && address(qkv, 0) == address(qk, 0));
             CHECK(address(qkv, 48) == address(qk, 8) && address(qkv, 80) == address(qk, 16));
-            CHECK(address(qkv, 112) == address(index, 0) && address(qkv, 144) == address(index, 8));
-            CHECK(address(a, 0) == address(index, 0) && address(a, 8) == address(index, 24));
+            CHECK(address(qkv, 112) == address(qk, 208) && address(qkv, 144) == address(qk, 216));
+            CHECK(address(a, 0) == address(qk, 208) && address(a, 8) == address(qk, 224));
             CHECK(a[10] == M && a[11] == 12288 && a[12] == 32768 && a[13] == 8192);
             score = a;
             break;
@@ -198,7 +195,7 @@ static void check_tile(Context *ctx, unsigned start, unsigned count, unsigned g)
         }
     }
     CHECK(layers_seen == LAYERS && gate == LAYERS && linear == LAYERS * 3 && ar == 2 * LAYERS);
-    CHECK(rope == 2 * LAYERS && plans == LAYERS - 3 && aux_taps == (MM_DSPARK ? 5u : 0u));
+    CHECK(rope == LAYERS && plans == LAYERS - 3 && aux_taps == (MM_DSPARK ? 5u : 0u));
 }
 
 static unsigned check_rank(unsigned g) {
@@ -249,7 +246,7 @@ static unsigned check_rank(unsigned g) {
     unsigned splits = splits_lo > splits_hi ? splits_lo : splits_hi;
     unsigned plans = 0;
     unsigned score = 0, topk = 0, gqa = 0, ar = 0, rope = 0, aux_taps = 0;
-    uint32_t *attention = NULL, *qk = NULL, *index = NULL;
+    uint32_t *attention = NULL, *qk = NULL;
     for (unsigned i = 0; i < count; i++) {
         Packet *p = &ctx->ring[(start + i) % RING];
         unsigned id = (p->code - first->code) / SLOT;
@@ -276,27 +273,26 @@ static unsigned check_rank(unsigned g) {
             check_split(p, id, rows);
         switch (id) {
         case SCORE:
-            // Link each consumer to the RoPE output, including the index key
-            // history. The temporary projected key holds only the current rows.
-            CHECK(score < LAYERS && rope == 2 * (score + 1) && qk && index);
-            CHECK(i >= 4 && i + 4 < count);
-            const Packet *proj = &ctx->ring[(start + i - 3) % RING];
-            const Packet *norm = &ctx->ring[(start + i - 4) % RING];
+            // Link each consumer to the combined QK + index RoPE output.
+            CHECK(score < LAYERS && rope == score + 1 && qk);
+            CHECK(i >= 3 && i + 4 < count);
+            const Packet *proj = &ctx->ring[(start + i - 2) % RING];
+            const Packet *norm = &ctx->ring[(start + i - 3) % RING];
             const Packet *out = &ctx->ring[(start + i + 4) % RING];
             CHECK(proj->code == first->code + 2 * SLOT && out->code == proj->code);
             CHECK(address(proj->args, 24) == address(norm->args, 0));
             CHECK(address(qk, 0) == address(proj->args, 0));
             CHECK(address(qk, 8) == address(proj->args, 48));
             CHECK(address(qk, 16) == address(proj->args, 80));
-            CHECK(address(index, 0) == address(proj->args, 112));
-            CHECK(address(index, 8) == address(proj->args, 144));
+            CHECK(address(qk, 208) == address(proj->args, 112));
+            CHECK(address(qk, 216) == address(proj->args, 144));
             CHECK(address(a, 0) == address(out->args, 24));
             CHECK(address(a, 8) == address(qk, 0));
             CHECK(address(a, 16) == address(qk, 24) && address(a, 16) == layers[g][score][26]);
             CHECK(address(a, 24) == address(qk, 32) && address(a, 24) == layers[g][score][27]);
-            CHECK(address(a, 64) == address(index, 0));
-            CHECK(address(a, 72) == address(index, 24));
-            CHECK(address(a, 72) == layers[g][score][38] && address(a, 72) != address(index, 8));
+            CHECK(address(a, 64) == address(qk, 208));
+            CHECK(address(a, 72) == address(qk, 224));
+            CHECK(address(a, 72) == layers[g][score][38] && address(a, 72) != address(qk, 216));
             // Each scratch region is distinct.
             const unsigned buffers[] = {0, 8, 16, 24, 48, 56, 64, 72, 80, 88};
             for (unsigned u = 0; u < sizeof buffers / sizeof *buffers; u++)
@@ -335,13 +331,10 @@ static unsigned check_rank(unsigned g) {
             attention = NULL;
             break;
         case QK:
-            if (rope % 2)
-                index = a;
-            else
-                qk = a;
+            qk = a;
             CHECK(a[14] == position && a[17] == 1 && a[20] == 0x3f800000);
-            CHECK(a[15] == (rope % 2 ? 1u : 16u) && a[16] == 1);
-            CHECK(p->grid == rows * 32 * (rope % 2 ? 2u : 18u));
+            CHECK(a[15] == 16u && a[16] == 1);
+            CHECK(p->grid == rows * 32 * 20u);
             rope++;
             break;
 #if MM_GROUPED_MOE
@@ -391,7 +384,7 @@ static unsigned check_rank(unsigned g) {
     }
     CHECK(plans == (MM_GROUPED_MOE ? LAYERS - 3 : 0));
     CHECK(score == LAYERS && topk == LAYERS && gqa == LAYERS && !attention);
-    CHECK(ar == 2 * LAYERS && rope == 2 * LAYERS && aux_taps == (MM_DSPARK ? 5u : 0u));
+    CHECK(ar == 2 * LAYERS && rope == LAYERS && aux_taps == (MM_DSPARK ? 5u : 0u));
     ctx->queued = 0;
     ctx->write++; // Reserve the system completion barrier slot.
     return rows;

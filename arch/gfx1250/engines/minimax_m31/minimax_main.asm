@@ -499,7 +499,6 @@ g_scores:           resq N_GPUS
 %ifdef MM_CHUNK_GQA
 g_row_meta:         resq N_GPUS
 %endif
-g_patch_index:      resq N_POS_PATCHES
 g_last_block:       resd 1
 alignb 8
 g_partials:         resq N_GPUS
@@ -991,9 +990,8 @@ record_step_ib:
     call kfd_mgpu_enqueue
 
 %endif
-    ; --- 2c. QK GemmaRMSNorm + partial RoPE + KV store ---
-    ; The indexer uses a separate pair of norms and only the Q and K waves.
-    ; Both key histories start at position zero, even during dense attention.
+    ; --- 2c. Combined QK + Index GemmaRMSNorm + partial RoPE + KV/Index store ---
+    ; On SPX, waves 18..19 process index Q and index K in the same dispatch.
     %macro RANK_ARG 2
         lea rcx,[%1]
         mov r8,[rcx + rbx*8]
@@ -1003,58 +1001,47 @@ record_step_ib:
         mov r8,[r13 + MiniMaxLayer.%1]
         mov [rdx + %2],r8
     %endmacro
-    %macro RECORD_ROPE 1
-        mov edi,ebx
-        mov esi,256
-        call karg_alloc
-        mov rdx,rax
-    %ifidni %1, index
-        RANK_ARG g_iq, 0
-        RANK_ARG g_ik, 8
-        LAYER_ARG index_cache, 24
-        LAYER_ARG iq_norm, 40
-        LAYER_ARG ik_norm, 48
-        mov dword [rdx + 60],1
-        lea rcx,[g_patch_index]
-        %assign waves 2
-    %else
-        RANK_ARG g_q_buf, 0
-        RANK_ARG g_k_buf, 8
-        RANK_ARG g_v_buf, 16
-        LAYER_ARG kv_cache_k, 24
-        LAYER_ARG kv_cache_v, 32
-        LAYER_ARG q_norm, 40
-        LAYER_ARG k_norm, 48
-        mov dword [rdx + 60],MM_Q_PER_GPU
-        lea rcx,[g_patch_rope]
-        %assign waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU
-    %endif
-        mov dword [rdx + 64],MM_KV_PER_GPU
-        lea r8,[rdx + 56]
-        imul eax,ebx,MM_N_LAYER
-        add eax,r12d
-        mov [rcx + rax*8],r8
-    %ifdef MM_SPX_TP4
-        mov dword [rdx + 68],1
-        lea rsi,[rope_freq]
-        lea rdi,[rdx + 80]
-        mov ecx,16
-        rep movsq
-    %endif
-        mov edi,KID_QK_ROPE_KV
-        call kdesc_va
-        mov rsi,rax
-        mov edi,ebx
-        mov ecx,(waves * 32)
-        mov r8d,32
-        xor r9d,r9d
-        call kfd_mgpu_enqueue
-    %endmacro
-
-    RECORD_ROPE attention
+    mov edi,ebx
+    mov esi,256
+    call karg_alloc
+    mov rdx,rax
+    RANK_ARG g_q_buf, 0
+    RANK_ARG g_k_buf, 8
+    RANK_ARG g_v_buf, 16
+    LAYER_ARG kv_cache_k, 24
+    LAYER_ARG kv_cache_v, 32
+    LAYER_ARG q_norm, 40
+    LAYER_ARG k_norm, 48
+    mov dword [rdx + 60],MM_Q_PER_GPU
+    mov dword [rdx + 64],MM_KV_PER_GPU
+    lea rcx,[g_patch_rope]
+    lea r8,[rdx + 56]
+    imul eax,ebx,MM_N_LAYER
+    add eax,r12d
+    mov [rcx + rax*8],r8
 %ifdef MM_SPX_TP4
-    RECORD_ROPE index
+    mov dword [rdx + 68],1
+    lea rsi,[rope_freq]
+    lea rdi,[rdx + 80]
+    mov ecx,16
+    rep movsq
+    RANK_ARG g_iq, 208
+    RANK_ARG g_ik, 216
+    LAYER_ARG index_cache, 224
+    LAYER_ARG iq_norm, 232
+    LAYER_ARG ik_norm, 240
+    %assign rope_waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU + 2
+%else
+    %assign rope_waves MM_Q_PER_GPU + 2*MM_KV_PER_GPU
 %endif
+    mov edi,KID_QK_ROPE_KV
+    call kdesc_va
+    mov rsi,rax
+    mov edi,ebx
+    mov ecx,(rope_waves * 32)
+    mov r8d,32
+    xor r9d,r9d
+    call kfd_mgpu_enqueue
 
     ; --- 2d. GQA Online-Softmax Decode ---
     mov edi,ebx
@@ -1870,15 +1857,8 @@ forward_one_token:
     ; Patch both QK/RoPE and attention arguments for each layer.
     lea rcx,[g_patch_gqa]
     lea r8,[g_patch_rope]
-%ifdef MM_SPX_TP4
-    lea r9,[g_patch_index]
-%endif
     xor ebx,ebx
 .pp_lp:
-%ifdef MM_SPX_TP4
-    mov rax,[r9 + rbx*8]
-    mov [rax],esi
-%endif
     mov rax,[r8 + rbx*8]
     mov [rax],esi
     mov rax,[rcx + rbx*8]
