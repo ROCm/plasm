@@ -49,9 +49,12 @@ typedef struct {
     uint32_t mk_seen[4];
     uint32_t mk_cur_slots[4][32];
     uint32_t mk_clr_slots[4][32];
+    uint32_t mk_n_seqs[4][32];
     uint64_t mk_tok_ptrs[4][32];
     uint64_t mk_conf_ptrs[4][32];
     uint64_t mk_conf_b_ptrs[4][32];
+    uint32_t ds_fc_ind_seen[4];
+    uint32_t sync_calls;
     uint32_t ds_agent_seen[4];
     uint32_t aux_seen[4];
     uint32_t lm_head_seen[4];
@@ -176,15 +179,25 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->vram_meta_checks[g]++;
         m->lm_head_seen[g]++;
         m->lm_head_n_head[g] = u[0x28 / 4];
+    } else if (kid == T4K_DS_FC) {
+        const DsparkFcKernarg *kf = (const DsparkFcKernarg *)(uintptr_t)ka_va;
+        if ((kf->flags & 2u) != 0u) {
+            check_in_gpu_vram_meta(m->eng_ptr, g, kf->x_ptr); /* vram_ds_aux_ptrs */
+            m->vram_meta_checks[g]++;
+            m->ds_fc_ind_seen[g]++;
+        }
     } else if (kid == T4K_DS_ROPE_RING) {
         const DsparkRopeRingKernarg *kr = (const DsparkRopeRingKernarg *)(uintptr_t)ka_va;
         check_in_gpu_vram_meta(m->eng_ptr, g, kr->pos_ptr);
         m->vram_meta_checks[g]++;
         if (kr->flags == 0u) { /* flags == 0: Mode 0 context ring scatter */
+            CHECK(kr->pos_ptr == m->eng_ptr->vram_ds_ctx_pos[g]);
             check_in_gpu_vram_meta(m->eng_ptr, g, kr->q_out_ptr); /* ds_slots */
             check_in_gpu_vram_meta(m->eng_ptr, g, kr->k_out_ptr); /* ds_ring_ktab */
             check_in_gpu_vram_meta(m->eng_ptr, g, kr->v_out_ptr); /* ds_ring_vtab */
             m->vram_meta_checks[g] += 3u;
+        } else {
+            CHECK(kr->pos_ptr == m->eng_ptr->vram_ds_pos[g]);
         }
         if (is_sys == 2)
             m->ds_agent_seen[g]++;
@@ -203,6 +216,7 @@ static void record_dispatch(MockCtx *m, uint32_t g, uint64_t desc_va, uint64_t k
         m->mk_conf_b_ptrs[g][idx] = u64[7];
         m->mk_cur_slots[g][idx] = u[0x90 / 4];
         m->mk_clr_slots[g][idx] = u[0x94 / 4];
+        m->mk_n_seqs[g][idx] = u[0x9C / 4];
     }
 }
 
@@ -218,6 +232,7 @@ static void cb_enq_sys(void *ctx, uint32_t g, uint64_t d, uint64_t k, uint32_t g
 
 static int64_t cb_sync(void *ctx) {
     MockCtx *m = (MockCtx *)ctx;
+    m->sync_calls++;
     T4Engine *e = m->eng_ptr;
     for (uint32_t g = 0; g < 4u; g++)
         m->batch_disps[g] = 0u;
@@ -460,21 +475,42 @@ int main(void) {
     }
 
 #if MM_DSPARK
-    /* Re-admit 2 more decodes for C=3 batched draft verification */
+    /* Re-admit 3 more decodes to verify batched draft at C=1, C=2, C=3, C=4 (all 71 pkts + 1 sync!)
+     * and monotonic global Markov Lamport slot rotation! */
     s1 = t4_admit_preloaded_decode(&rt, tok_a, 127u, 32u, 8u, 7002u);
     s2 = t4_admit_preloaded_decode(&rt, tok_a, 2300u, 32u, 8u, 7003u);
-    CHECK(s1 >= 0 && s2 >= 0);
-    /* Verify batched C=3 DSpark draft (M_draft=21 < 32 uses unfused 24-WG/row AR!)
-     * with global monotonic Markov Lamport slot rotation! */
-    uint32_t dslots[3] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2};
+    s3 = t4_admit_preloaded_decode(&rt, tok_a, 512u, 32u, 8u, 7004u);
+    CHECK(s1 >= 0 && s2 >= 0 && s3 >= 0);
+    uint32_t dslots[4] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2, (uint32_t)s3};
+
+    /* Verify steady-state single-launch packet count (71 pkts/GPU, 1 sync_all) at C=1, C=2, C=4! */
+    uint32_t test_cs[3] = {1u, 2u, 4u};
+    for (uint32_t ci = 0; ci < 3u; ci++) {
+        uint32_t nc = test_cs[ci];
+        for (uint32_t i = 0; i < nc; i++) {
+            T4SeqState *sq = &rt.seqs[dslots[i]];
+            sq->draft_projected_end = (sq->seq_len >= 5u) ? (sq->seq_len - 5u) : 0u;
+        }
+        uint32_t pkts_before = mock.per_gpu[0];
+        uint32_t syncs_before = mock.sync_calls;
+        uint32_t mk_before = mock.mk_seen[0];
+        CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, nc) == 0);
+        /* 17 (Phase 0 batched) + 68 (Phase 1, M_draft<32 unfused AR+norm + 5 split-KV merges) + 1 (Phase 2 batched) = 86 pkts, 1 sync_all! */
+        CHECK(mock.per_gpu[0] - pkts_before == 86u);
+        CHECK(mock.sync_calls - syncs_before == 1u);
+        CHECK(mock.mk_seen[0] - mk_before == 1u);
+        CHECK(mock.mk_n_seqs[0][mk_before] == nc);
+    }
+
+    /* Run 2 more rounds at C=3 (M_draft=21 < 32 uses unfused 24-WG/row AR) to verify monotonic slots */
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
-    /* Run a second draft round to prove monotonic phase continues (0,1,2 -> 0,1,2, NEVER resets!) */
     CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots, 3u) == 0);
     for (uint32_t g = 0; g < 4u; g++) {
-        CHECK(mock.ar_unfused_seen[g] == 120u + 20u); /* + 2 rounds x 5 draft layers x 2 ARs */
+        CHECK(mock.ar_unfused_seen[g] == 120u + 50u); /* + 5 rounds x 5 draft layers x 2 ARs */
         CHECK(mock.ds_agent_seen[g] > 0u);            /* draft RoPE/Attn use AGENT fence */
-        CHECK(mock.mk_seen[g] == 6u);
-        for (uint32_t i = 0; i < 6u; i++) {
+        CHECK(mock.ds_fc_ind_seen[g] == 3u);          /* 3 rounds had unprojected ctx rows */
+        CHECK(mock.mk_seen[g] == 5u);
+        for (uint32_t i = 0; i < 5u; i++) {
             CHECK(mock.mk_cur_slots[g][i] == (i % 3u));
             CHECK(mock.mk_clr_slots[g][i] == ((i + 2u) % 3u));
             CHECK(mock.mk_conf_b_ptrs[g][i] == eng.ds_conf_b_f32[g]);
@@ -484,7 +520,27 @@ int main(void) {
             }
         }
     }
-    CHECK(rt.markov_call_idx == 6u);
+    CHECK(rt.markov_call_idx == 5u);
+
+    /* Verify C=5 splits cleanly into 2 batched Markov launches (4 + 1) with 0 Phase-0 syncs */
+    int s4 = t4_admit_preloaded_decode(&rt, tok_a, 256u, 32u, 8u, 7005u);
+    CHECK(s4 >= 0);
+    uint32_t dslots5[5] = {(uint32_t)s0, (uint32_t)s1, (uint32_t)s2, (uint32_t)s3, (uint32_t)s4};
+    for (uint32_t i = 0; i < 5u; i++) {
+        T4SeqState *sq = &rt.seqs[dslots5[i]];
+        sq->draft_projected_end = (sq->seq_len >= 4u) ? (sq->seq_len - 4u) : 0u;
+    }
+    {
+        uint32_t pkts_b = mock.per_gpu[0];
+        uint32_t syncs_b = mock.sync_calls;
+        uint32_t mk_b = mock.mk_seen[0];
+        CHECK(t4_engine_exec_batched_draft(&eng, &rt, dslots5, 5u) == 0);
+        CHECK(mock.per_gpu[0] - pkts_b == 82u); /* 17 + 63 (fused AR M_draft=35 + 5 split-KV merges) + 2 Markov launches */
+        CHECK(mock.sync_calls - syncs_b == 1u);
+        CHECK(mock.mk_seen[0] - mk_b == 2u);
+        CHECK(mock.mk_n_seqs[0][mk_b] == 4u);
+        CHECK(mock.mk_n_seqs[0][mk_b + 1u] == 1u);
+    }
 
     /* Verify draft fail-closed on rank-2 AR timeout (-22), rank-3 Markov timeout (-23),
      * and cross-rank draft token disagreement (-24). */

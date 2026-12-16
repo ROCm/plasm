@@ -86,6 +86,837 @@ bits 64
     R4_V_CNDMASK_B32_E32 %2, R_VSRC(%2), %4
 %endmacro
 
+%ifdef MM_T4_PAGED
+; ============================================================================
+; Batched multi-sequence Markov + Confidence head (-DMM_T4_PAGED, n_seqs=1..4)
+;
+; Shares a single markov_w2 HBM stream (double-buffered 16 B loads) and ONE
+; inter-WG + TP4 Lamport argmax barrier per step across up to 4 sequences
+; (7 shared barriers total instead of 7 * n_seqs).
+;
+; Kernarg (192 B):
+;   +0x00..+0x9B: identical to DsparkMarkovKernarg (base pointers cover [n_seqs, K, ...])
+;   +0x9C: u32 n_seqs           (1..4; 0 treated as 1 using last_token at +0x80)
+;   +0xA0: u32 last_tokens[4]   (initial prev token per sequence 0..n_seqs-1)
+;
+; LDS (8192 B):
+;   [0..4095]:    m_emb[0..3]      FP32[256] (1024 B/seq)
+;   [4096..6143]: wg_red_val[0..3] FP32[128] (512 B/seq; [4096..4115] reused for status+winners)
+;   [6144..8191]: wg_red_idx[0..3] u32[128]  (512 B/seq)
+;
+; wg_sync layout:  3 * K * (n_wgs * 4 + 1) * 16 B (init 0x80000000)
+; mk_inbox layout: 3 * K * (tp_size * 4)   * 16 B (init 0x80000000)
+; ============================================================================
+%macro BF16_WIDEN4_INTO 2 ; dst_base (4 FP32), src_base (2 packed BF16)
+    %assign %%i 3
+    %rep 4
+        dd 0x7e00e500 | (((%1)+%%i) << 17) | ((%%i & 1) << 7) | ((%2)+%%i/2)
+        %assign %%i %%i-1
+    %endrep
+%endmacro
+
+%macro T4_DOT8_SEQ 2 ; v_acc, lds_seq_base
+    R4_DS_LOAD_B128      36, 14, (%2)
+    R4_DS_LOAD_B128      40, 14, ((%2) + 16)
+    R4_S_WAIT_DSCNT      0
+    R4_V_FMAC_F32_E32    %1, R_VSRC(28), 36
+    R4_V_FMAC_F32_E32    %1, R_VSRC(29), 37
+    R4_V_FMAC_F32_E32    %1, R_VSRC(30), 38
+    R4_V_FMAC_F32_E32    %1, R_VSRC(31), 39
+    R4_V_FMAC_F32_E32    %1, R_VSRC(32), 40
+    R4_V_FMAC_F32_E32    %1, R_VSRC(33), 41
+    R4_V_FMAC_F32_E32    %1, R_VSRC(34), 42
+    R4_V_FMAC_F32_E32    %1, R_VSRC(35), 43
+%endmacro
+
+GFX1250_KERNEL_DESC 256, 192, 8192, 44, 0, 0x80
+times (256 - 64) db 0
+
+    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0..n_wgs-1)
+
+    ; Load scalar params (+0x70..+0x9F) -> s[20..31], primary ptrs -> s[4..19], anchors -> s[76..79]
+    R4_S_LOAD_B256       20, 0, 112                 ; s20=K, s21=V_local, s22=vocab_base, s23=H, s24=last_tok, s25=my_rank, s26=tp_size, s27=n_wgs
+    R4_S_LOAD_B128       28, 0, 144                 ; s28=cur_slot, s29=clr_slot, s30=poll_limit, s31=n_seqs
+    R4_S_LOAD_B128       76, 0, 160                 ; s[76..79] = last_tokens[0..3]
+    R4_S_LOAD_B256       4,  0, 0
+    R4_S_LOAD_B256       12, 0, 32
+    R4_S_WAIT_KMCNT      0
+
+    R4_S_CMP_LT_U32      2, 27
+    R4_S_CBRANCH_SCC1    .wg_ok
+    R4_S_ENDPGM
+.wg_ok:
+    ; Normalize n_seqs == 0 -> 1 using legacy last_token (s24); clamp > 4 -> 4
+    R4_S_CMP_EQ_U32      31, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .nseqs_nonzero
+    R4_S_MOV_B32         31, R_IMM(1)
+    R4_S_MOV_B32         76, 24
+.nseqs_nonzero:
+    R4_S_CMP_LT_U32      31, R_IMM(5)
+    R4_S_CBRANCH_SCC1    .nseqs_ok
+    R4_S_MOV_B32         31, R_IMM(4)
+.nseqs_ok:
+
+    ; Load my_inbox (s[32:33]), wg_sync (s[34:35]), timeout_rec (s[36:37])
+    R4_S_LSHL_B32        70, 25, R_IMM(3)
+    R4_S_ADD_CO_U32      70, 70, R_IMM(64)
+    R4_S_ADD_CO_U32      70, 0, 70
+    R4_S_ADD_CO_CI_U32   71, 1, R_IMM(0)
+    R4_S_LOAD_B64        32, 70, 0
+    R4_S_LOAD_B64        34, 0, 96
+    R4_S_LOAD_B64        36, 0, 104
+    R4_S_WAIT_KMCNT      0
+
+    ; Constants:
+    ;   s38 = SENTINEL (0x80000000), s39 = 512, s85 = 1024, s86 = 0xFFFF0000
+    ;   s40 = step_wg_stride = (n_wgs * 4 + 1) * 16 B
+    ;   s41 = step_inbox_stride = tp_size * 4 * 16 B
+    R4_S_MOV_B32_LIT     38, 0x80000000
+    R4_S_MOV_B32_LIT     39, 512
+    R4_S_MOV_B32_LIT     85, 1024
+    R4_S_MOV_B32_LIT     86, 0xFFFF0000
+    R4_S_LSHL_B32        40, 27, R_IMM(2)           ; n_wgs * 4
+    R4_S_ADD_CO_U32      40, 40, R_IMM(1)           ; n_wgs * 4 + 1
+    R4_S_LSHL_B32        40, 40, R_IMM(4)           ; * 16 B
+    R4_S_LSHL_B32        41, 26, R_IMM(6)           ; tp_size * 64 B
+    R4_S_MUL_I32         46, 20, 40
+    R4_S_MUL_I32         42, 28, 46                 ; cur_wg_base
+    R4_S_MUL_I32         43, 29, 46                 ; clr_wg_base
+    R4_S_MUL_I32         46, 20, 41
+    R4_S_MUL_I32         44, 28, 46                 ; cur_inbox_base
+    R4_S_MUL_I32         45, 29, 46                 ; clr_inbox_base
+
+    R4_V_LSHRREV_B32_E32 20, R_IMM(5), 0
+    R4_V_READFIRSTLANE_B32 73, 20                   ; s73 = wave_id (0..3)
+    R4_S_MUL_I32         74, 26, 21                 ; s74 = V_total
+    R4_S_LSHL_B32        54, 21, R_IMM(2)           ; V_local * 4
+    R4_S_MUL_I32         75, 20, 54                 ; s75 = seq_logit_stride = K * V_local * 4
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
+    R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; v2 = tid * 8
+    R4_S_LSHL_B32        47, 27, R_IMM(7)           ; s47 = n_wgs * 128
+    R4_S_LSHL_B32        48, 2, R_IMM(7)
+    R4_V_ADD_NC_U32_E32  3, 48, 0                   ; v3 = row_init
+    R4_S_MOV_B32         49, R_IMM(0)               ; s49 = step (0..K-1)
+
+.step_lp:
+    R4_S_CMP_LT_U32      49, 20
+    R4_S_CBRANCH_SCC1    .do_step
+    R4_S_ENDPGM
+.do_step:
+    ; 1. Load m_emb[0..n_seqs-1] = markov_w1[prev_tok[s], :] -> LDS[s*1024]
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_V_MOV_B32_E32     24, 76
+    R4_V_MOV_B32_E32     25, 77
+    R4_V_MOV_B32_E32     26, 78
+    R4_V_MOV_B32_E32     27, 79
+    R4_DS_STORE_B32      20, 24, 4096
+    R4_DS_STORE_B32      20, 25, 4100
+    R4_DS_STORE_B32      20, 26, 4104
+    R4_DS_STORE_B32      20, 27, 4108
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BARRIER
+
+    R4_S_MOV_B32         84, R_IMM(0)
+.memb_lp:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .memb_done
+    R4_S_LSHL_B32        56, 84, R_IMM(2)
+    R4_V_MOV_B32_E32     20, 56
+    R4_DS_LOAD_B32       24, 20, 4096
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 58, 24                   ; s58 = prev_tok[s]
+    R4_S_CMP_LT_U32      58, 74
+    R4_S_CBRANCH_SCC1    .memb_prev_ok
+    R4_S_MOV_B32         72, R_IMM(4)
+    R4_S_BRANCH          .write_timeout
+.memb_prev_ok:
+    R4_S_MOV_B32         50, 10
+    R4_S_MOV_B32         51, 11
+    B17_ADD_MUL_U64      50, 58, 39, 52, 53
+    R4_GLOBAL_LOAD_B32   36, 1, 50, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 37, R_IMM(16), 36
+    R4_V_AND_B32_E32     38, 86, 36
+    R4_S_LSHL_B32        56, 84, R_IMM(10)          ; s * 1024 B
+    R4_V_ADD_NC_U32_E32  20, 56, 2                  ; s * 1024 + tid * 8
+    R4_DS_STORE_B32      20, 37, 0
+    R4_DS_STORE_B32      20, 38, 4
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .memb_lp
+.memb_done:
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; 2. Stream markov_w2 ONCE across all n_seqs sequences (double-buffered 16 B loads)
+    R4_S_MOV_B32         50, 8
+    R4_S_MOV_B32         51, 9
+    R4_S_LSHL_B32        54, 21, R_IMM(2)           ; V_local * 4
+    B17_ADD_MUL_U64      50, 49, 54, 52, 53         ; s[50:51] = base_logits[0, step, 0]
+
+    %assign s 0
+    %rep 4
+        R4_V_MOV_B32_LIT (4+s), 0xFF800000          ; best_val[s] = -inf
+        R4_V_MOV_B32_LIT (8+s), 0xFFFFFFFF          ; best_idx[s] = 0xFFFFFFFF
+        %assign s s+1
+    %endrep
+    R4_V_MOV_B32_E32     12, R_VSRC(3)              ; v12 = cur_row
+
+.row_lp:
+    R4_V_CMP_GT_U32_E32  21, 12
+    R4_S_CBRANCH_VCCZ    .rows_done
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+
+    ; Issue parallel base_logits[s, step, cur_row] loads + first 16 B of markov_w2[cur_row]
+    R4_V_LSHLREV_B32_E32 36, R_IMM(2), 12           ; cur_row * 4 B
+    R4_GLOBAL_LOAD_B32   16, 36, 50, 0
+    R4_S_CMP_LT_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .bl_done
+    R4_V_ADD_NC_U32_E32  36, 75, 36
+    R4_GLOBAL_LOAD_B32   17, 36, 50, 0
+    R4_S_CMP_LT_U32      31, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .bl_done
+    R4_V_ADD_NC_U32_E32  36, 75, 36
+    R4_GLOBAL_LOAD_B32   18, 36, 50, 0
+    R4_S_CMP_LT_U32      31, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .bl_done
+    R4_V_ADD_NC_U32_E32  36, 75, 36
+    R4_GLOBAL_LOAD_B32   19, 36, 50, 0
+.bl_done:
+    R4_V_LSHLREV_B32_E32 13, R_IMM(9), 12           ; v13 = cur_row * 512 B
+    R4_GLOBAL_LOAD_B128  20, 13, 12, 0              ; prefetch dims 0..7 (8 BF16 = 16 B)
+    R4_V_ADD_NC_U32_E32  13, R_IMM(16), 13
+    R4_S_WAIT_LOADCNT    0
+
+    R4_S_MOV_B32         56, R_IMM(0)               ; lds_off scalar (0..1024 step 32)
+    R4_V_MOV_B32_E32     14, R_IMM(0)               ; v14 = lds_off
+.dot_lp:
+    R4_S_ADD_CO_U32      56, 56, R_IMM(32)
+    R4_S_CMP_LT_U32      56, 85                     ; s85 = 1024
+    R4_S_CBRANCH_SCC0    .no_prefetch
+    R4_GLOBAL_LOAD_B128  24, 13, 12, 0              ; prefetch next 8 BF16 into v[24:27]
+    R4_V_ADD_NC_U32_E32  13, R_IMM(16), 13
+.no_prefetch:
+    BF16_WIDEN4_INTO     28, 20                     ; v[28:31] = dims 0..3 FP32
+    BF16_WIDEN4_INTO     32, 22                     ; v[32:35] = dims 4..7 FP32
+    T4_DOT8_SEQ          16, 0
+    R4_S_CMP_LT_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .dot_seqs_done
+    T4_DOT8_SEQ          17, 1024
+    R4_S_CMP_LT_U32      31, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .dot_seqs_done
+    T4_DOT8_SEQ          18, 2048
+    R4_S_CMP_LT_U32      31, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .dot_seqs_done
+    T4_DOT8_SEQ          19, 3072
+.dot_seqs_done:
+    R4_V_ADD_NC_U32_E32  14, R_IMM(32), 14
+    R4_S_CMP_LT_U32      56, 85
+    R4_S_CBRANCH_SCC0    .dot_done
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MOV_B32_E32     20, R_VSRC(24)
+    R4_V_MOV_B32_E32     21, R_VSRC(25)
+    R4_V_MOV_B32_E32     22, R_VSRC(26)
+    R4_V_MOV_B32_E32     23, R_VSRC(27)
+    R4_S_BRANCH          .dot_lp
+.dot_done:
+    R4_V_ADD_NC_U32_E32  15, 22, 12                 ; v15 = global_idx
+    ARGMAX_UPDATE        4, 8,  16, 15, 58, 59
+    R4_S_CMP_LT_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .upd_done
+    ARGMAX_UPDATE        5, 9,  17, 15, 58, 59
+    R4_S_CMP_LT_U32      31, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .upd_done
+    ARGMAX_UPDATE        6, 10, 18, 15, 58, 59
+    R4_S_CMP_LT_U32      31, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .upd_done
+    ARGMAX_UPDATE        7, 11, 19, 15, 58, 59
+.upd_done:
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_V_ADD_NC_U32_E32  12, 47, 12
+    R4_S_BRANCH          .row_lp
+
+.rows_done:
+    ; 3. Store all n_seqs per-thread winners into LDS[4096 + s*512], LDS[6144 + s*512]
+    R4_DS_STORE_B32      1, 4,  4096
+    R4_DS_STORE_B32      1, 8,  6144
+    R4_S_CMP_LT_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .lds_st_done
+    R4_DS_STORE_B32      1, 5,  (4096 + 512)
+    R4_DS_STORE_B32      1, 9,  (6144 + 512)
+    R4_S_CMP_LT_U32      31, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .lds_st_done
+    R4_DS_STORE_B32      1, 6,  (4096 + 1024)
+    R4_DS_STORE_B32      1, 10, (6144 + 1024)
+    R4_S_CMP_LT_U32      31, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .lds_st_done
+    R4_DS_STORE_B32      1, 7,  (4096 + 1536)
+    R4_DS_STORE_B32      1, 11, (6144 + 1536)
+.lds_st_done:
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+
+    ; Compact 128-thread intra-WG tree reduction loop over s = 0..n_seqs-1
+    R4_S_MOV_B32         84, R_IMM(0)               ; s84 = s_idx
+.wg_red_seq_lp:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .wg_red_all_done
+    R4_S_LSHL_B32        56, 84, R_IMM(9)           ; s_idx * 512
+    R4_V_ADD_NC_U32_E32  14, 56, 1                  ; v14 = s_idx * 512 + tid * 4
+    R4_DS_LOAD_B32       16, 14, 4096
+    R4_DS_LOAD_B32       17, 14, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         57, R_IMM(64)              ; stride = 64, 32, 16, 8, 4, 2, 1
+.wg_red_st_lp:
+    R4_V_CMP_GT_U32_E32  57, 0                      ; tid < stride
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_S_LSHL_B32        58, 57, R_IMM(2)           ; stride * 4
+    R4_V_ADD_NC_U32_E32  15, 58, 14
+    R4_DS_LOAD_B32       18, 15, 4096
+    R4_DS_LOAD_B32       19, 15, 6144
+    R4_S_WAIT_DSCNT      0
+    ARGMAX_UPDATE        16, 17, 18, 19, 58, 59
+    R4_DS_STORE_B32      14, 16, 4096
+    R4_DS_STORE_B32      14, 17, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BARRIER
+    R4_S_LSHR_B32        57, 57, R_IMM(1)
+    R4_S_CMP_EQ_U32      57, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .wg_red_st_lp
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .wg_red_seq_lp
+.wg_red_all_done:
+
+    ; 4. Cross-WG reduction & TP4 Lamport argmax (Wave 0 only, ONE barrier per step!)
+    R4_S_CMP_EQ_U32      73, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .sync_status_barrier
+
+    R4_S_CMP_EQ_U32      27, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .rank_argmax_ready
+
+    ; Compute wg_sync step offsets: s62 = cur_wg_base + step * step_wg_stride
+    R4_S_MUL_I32         62, 49, 40
+    R4_S_ADD_CO_U32      63, 43, 62                 ; clr_wg_step_off
+    R4_S_ADD_CO_U32      62, 42, 62                 ; cur_wg_step_off
+
+    ; Lane 0 of every WG pushes all n_seqs records to wg_sync[cur][step][tgid*4 + s] and clears clr
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     39, R_IMM(0)               ; +0.0f for -0.0f sanitization
+    R4_S_MOV_B32         84, R_IMM(0)
+.wg_push_lp:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .wg_push_done
+    R4_S_LSHL_B32        56, 84, R_IMM(9)
+    R4_V_MOV_B32_E32     20, 56
+    R4_DS_LOAD_B32       24, 20, 4096
+    R4_DS_LOAD_B32       25, 20, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_EQ_U32_E32  38, 24
+    R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 39
+    R4_S_LSHL_B32        64, 2, R_IMM(2)            ; tgid * 4
+    R4_S_ADD_CO_U32      64, 64, 84                 ; tgid * 4 + s
+    R4_S_LSHL_B32        64, 64, R_IMM(4)           ; * 16 B
+    R4_S_ADD_CO_U32      65, 62, 64
+    R4_V_MOV_B32_E32     20, 65
+    R4_S_ADD_CO_U32      66, 49, R_IMM(1)
+    R4_V_MOV_B32_E32     26, 66
+    R4_V_MOV_B32_E32     27, 84
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 34, 0
+    R4_S_ADD_CO_U32      65, 63, 64
+    R4_V_MOV_B32_E32     20, 65
+    R4_V_MOV_B32_E32     24, 38
+    R4_V_MOV_B32_E32     25, 38
+    R4_V_MOV_B32_E32     26, 38
+    R4_V_MOV_B32_E32     27, 38
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 34, 0
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .wg_push_lp
+.wg_push_done:
+    R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+
+    R4_S_CMP_EQ_U32      2, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .non_wg0_wait_bcast
+
+    ; WG 0 Wave 0 polls all n_wgs WGs in parallel (32 lanes/iter) for each s = 0..n_seqs-1
+    R4_S_MOV_B32         84, R_IMM(0)
+.wg0_poll_seq:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .rank_argmax_ready
+    R4_V_MOV_B32_LIT     16, 0xFF800000
+    R4_V_MOV_B32_LIT     17, 0xFFFFFFFF
+    R4_V_MOV_B32_E32     12, R_VSRC(0)              ; g = lane (0..31)
+.wg0_poll_g:
+    R4_V_CMP_GT_U32_E32  27, 12                     ; g < n_wgs
+    R4_S_CBRANCH_VCCZ    .wg0_poll_g_done
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_LSHLREV_B32_E32 20, R_IMM(2), 12           ; g * 4
+    R4_V_ADD_NC_U32_E32  20, 84, 20                 ; g * 4 + s
+    R4_V_LSHLREV_B32_E32 20, R_IMM(4), 20           ; * 16 B
+    R4_V_ADD_NC_U32_E32  20, 62, 20                 ; + cur_wg_step_off
+    R4_S_MOV_B32         67, 30                     ; poll_limit
+.wg0_spin_g:
+    R4_S_CMP_EQ_U32      67, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .timed_out_wg_restore
+    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
+    G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_CMP_EQ_U32_E32  38, 24                     ; val == SENT?
+    R4_S_MOV_B32         68, S_VCC_LO
+    R4_V_CMP_EQ_U32_E32  38, 26                     ; tag == SENT?
+    R4_S_OR_B32          68, 68, S_VCC_LO
+    R4_S_AND_B32         68, 68, S_EXEC_LO          ; any active lane still SENT?
+    R4_S_CMP_EQ_U32      68, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .wg0_spin_g
+    ARGMAX_UPDATE        16, 17, 24, 25, 58, 59
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_V_ADD_NC_U32_E32  12, R_IMM(32), 12
+    R4_S_BRANCH          .wg0_poll_g
+.timed_out_wg_restore:
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BRANCH          .timed_out_wg
+.wg0_poll_g_done:
+    ; Reduce Wave 0's 32 lanes via LDS[4096 + s*512] / LDS[6144 + s*512] (single wave -> no barrier!)
+    R4_S_LSHL_B32        56, 84, R_IMM(9)
+    R4_V_ADD_NC_U32_E32  14, 56, 1
+    R4_DS_STORE_B32      14, 16, 4096
+    R4_DS_STORE_B32      14, 17, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         57, R_IMM(16)              ; stride = 16, 8, 4, 2, 1
+.w0_red_lp:
+    R4_V_CMP_GT_U32_E32  57, 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_S_LSHL_B32        58, 57, R_IMM(2)
+    R4_V_ADD_NC_U32_E32  15, 58, 14
+    R4_DS_LOAD_B32       18, 15, 4096
+    R4_DS_LOAD_B32       19, 15, 6144
+    R4_S_WAIT_DSCNT      0
+    ARGMAX_UPDATE        16, 17, 18, 19, 58, 59
+    R4_DS_STORE_B32      14, 16, 4096
+    R4_DS_STORE_B32      14, 17, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_LSHR_B32        57, 57, R_IMM(1)
+    R4_S_CMP_EQ_U32      57, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .w0_red_lp
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .wg0_poll_seq
+
+.rank_argmax_ready:
+    ; 5. WG 0 Wave 0 TP4 Lamport argmax across tp_size ranks (ONE round-trip for ALL n_seqs!)
+    R4_S_CMP_EQ_U32      26, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .global_winner_ready
+
+    R4_S_MUL_I32         64, 49, 41
+    R4_S_ADD_CO_U32      62, 44, 64                 ; cur_inbox_step_off
+    R4_S_ADD_CO_U32      63, 45, 64                 ; clr_inbox_step_off
+
+    ; Lane 0 pushes all n_seqs records to all tp_size peers, then clears clr_slot
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     39, R_IMM(0)               ; +0.0f for -0.0f sanitization
+    R4_S_MOV_B32         84, R_IMM(0)
+.push_seq_lp:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .push_seq_done
+    R4_S_LSHL_B32        56, 84, R_IMM(9)
+    R4_V_MOV_B32_E32     20, 56
+    R4_DS_LOAD_B32       24, 20, 4096
+    R4_DS_LOAD_B32       25, 20, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_V_CMP_EQ_U32_E32  38, 24
+    R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 39
+    R4_S_LSHL_B32        65, 25, R_IMM(2)           ; my_rank * 4
+    R4_S_ADD_CO_U32      65, 65, 84                 ; my_rank * 4 + s
+    R4_S_LSHL_B32        65, 65, R_IMM(4)           ; * 16 B
+    R4_S_ADD_CO_U32      65, 62, 65
+    R4_V_MOV_B32_E32     20, 65
+    R4_S_ADD_CO_U32      66, 49, R_IMM(1)
+    R4_V_MOV_B32_E32     26, 66
+    R4_V_MOV_B32_E32     27, 84
+    R4_S_MOV_B32         64, R_IMM(0)
+.push_peer:
+    R4_S_CMP_LT_U32      64, 26
+    R4_S_CBRANCH_SCC0    .push_peer_done
+    R4_S_LSHL_B32        67, 64, R_IMM(3)
+    R4_S_ADD_CO_U32      67, 67, R_IMM(64)
+    R4_S_ADD_CO_U32      68, 0, 67
+    R4_S_ADD_CO_CI_U32   69, 1, R_IMM(0)
+    R4_S_LOAD_B64        70, 68, 0
+    R4_S_WAIT_KMCNT      0
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 70, 0
+    R4_S_ADD_CO_U32      64, 64, R_IMM(1)
+    R4_S_BRANCH          .push_peer
+.push_peer_done:
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .push_seq_lp
+.push_seq_done:
+    ; Clear own clr_slot for all r = 0..tp_size-1, s = 0..n_seqs-1
+    R4_V_MOV_B32_E32     24, 38
+    R4_V_MOV_B32_E32     25, 38
+    R4_V_MOV_B32_E32     26, 38
+    R4_V_MOV_B32_E32     27, 38
+    R4_S_MOV_B32         64, R_IMM(0)
+.clr_r:
+    R4_S_CMP_LT_U32      64, 26
+    R4_S_CBRANCH_SCC0    .clr_done
+    R4_S_MOV_B32         84, R_IMM(0)
+.clr_s:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .clr_r_next
+    R4_S_LSHL_B32        67, 64, R_IMM(2)
+    R4_S_ADD_CO_U32      67, 67, 84
+    R4_S_LSHL_B32        67, 67, R_IMM(4)
+    R4_S_ADD_CO_U32      67, 63, 67
+    R4_V_MOV_B32_E32     20, 67
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 32, 0
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .clr_s
+.clr_r_next:
+    R4_S_ADD_CO_U32      64, 64, R_IMM(1)
+    R4_S_BRANCH          .clr_r
+.clr_done:
+    R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+
+    ; Poll own inbox for all s = 0..n_seqs-1, r = 0..tp_size-1
+    R4_S_MOV_B32         84, R_IMM(0)
+.poll_seq:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .global_winner_ready
+    R4_V_MOV_B32_LIT     16, 0xFF800000
+    R4_V_MOV_B32_LIT     17, 0xFFFFFFFF
+    R4_S_MOV_B32         64, R_IMM(0)
+.poll_peer:
+    R4_S_CMP_LT_U32      64, 26
+    R4_S_CBRANCH_SCC0    .poll_seq_store
+    R4_S_LSHL_B32        67, 64, R_IMM(2)
+    R4_S_ADD_CO_U32      67, 67, 84
+    R4_S_LSHL_B32        67, 67, R_IMM(4)
+    R4_S_ADD_CO_U32      67, 62, 67
+    R4_V_MOV_B32_E32     20, 67
+    R4_S_MOV_B32         68, 30
+.spin_peer:
+    R4_S_CMP_EQ_U32      68, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .timed_out_peer
+    R4_S_SUB_CO_U32      68, 68, R_IMM(1)
+    G1250_GLOBAL_LOAD_B128_SYS 24, 20, 32, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_READFIRSTLANE_B32 69, 24
+    R4_V_READFIRSTLANE_B32 70, 26
+    R4_S_CMP_EQ_U32      69, 38
+    R4_S_CBRANCH_SCC1    .spin_peer
+    R4_S_CMP_EQ_U32      70, 38
+    R4_S_CBRANCH_SCC1    .spin_peer
+    ARGMAX_UPDATE        16, 17, 24, 25, 58, 59
+    R4_S_ADD_CO_U32      64, 64, R_IMM(1)
+    R4_S_BRANCH          .poll_peer
+.poll_seq_store:
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_S_LSHL_B32        56, 84, R_IMM(9)
+    R4_V_MOV_B32_E32     20, 56
+    R4_DS_STORE_B32      20, 17, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .poll_seq
+
+.global_winner_ready:
+    ; Load global winners into s[80..83] (unused slots filled with step+1 != SENTINEL)
+    R4_S_ADD_CO_U32      66, 49, R_IMM(1)
+    R4_S_MOV_B32         80, 66
+    R4_S_MOV_B32         81, 66
+    R4_S_MOV_B32         82, 66
+    R4_S_MOV_B32         83, 66
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_DS_LOAD_B32       24, 20, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 80, 24
+    R4_S_CMP_LT_U32      80, 74
+    R4_S_CBRANCH_SCC0    .wg0_invalid_winner
+    R4_S_CMP_LT_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .wg0_store_toks
+    R4_DS_LOAD_B32       24, 20, (6144 + 512)
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 81, 24
+    R4_S_CMP_LT_U32      81, 74
+    R4_S_CBRANCH_SCC0    .wg0_invalid_winner
+    R4_S_CMP_LT_U32      31, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .wg0_store_toks
+    R4_DS_LOAD_B32       24, 20, (6144 + 1024)
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 82, 24
+    R4_S_CMP_LT_U32      82, 74
+    R4_S_CBRANCH_SCC0    .wg0_invalid_winner
+    R4_S_CMP_LT_U32      31, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .wg0_store_toks
+    R4_DS_LOAD_B32       24, 20, (6144 + 1536)
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 83, 24
+    R4_S_CMP_LT_U32      83, 74
+    R4_S_CBRANCH_SCC0    .wg0_invalid_winner
+
+.wg0_store_toks:
+    ; Lane 0 stores draft_tokens[s * K + step] for s = 0..n_seqs-1
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_S_MOV_B32         84, R_IMM(0)
+.st_tok_lp:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .st_tok_done
+    R4_S_LSHL_B32        56, 84, R_IMM(9)
+    R4_V_MOV_B32_E32     20, 56
+    R4_DS_LOAD_B32       21, 20, 6144
+    R4_S_WAIT_DSCNT      0
+    R4_S_MUL_I32         64, 84, 20                 ; s * K
+    R4_S_ADD_CO_U32      64, 64, 49                 ; s * K + step
+    R4_S_LSHL_B32        64, 64, R_IMM(2)           ; * 4 B
+    R4_V_MOV_B32_E32     20, 64
+    R4_GLOBAL_STORE_B32  20, 21, 4, 0
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .st_tok_lp
+.st_tok_done:
+    R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_MOV_B32         72, R_IMM(0)
+    R4_S_BRANCH          .wg0_maybe_bcast
+
+.wg0_invalid_winner:
+    R4_S_MOV_B32         80, R_NEG(1)
+    R4_S_MOV_B32         81, R_NEG(1)
+    R4_S_MOV_B32         82, R_NEG(1)
+    R4_S_MOV_B32         83, R_NEG(1)
+    R4_S_MOV_B32         72, R_IMM(4)
+
+.wg0_maybe_bcast:
+    R4_S_CMP_EQ_U32      27, R_IMM(1)
+    R4_S_CBRANCH_SCC1    .w0_publish_status
+    R4_S_MUL_I32         62, 49, 40
+    R4_S_ADD_CO_U32      63, 43, 62
+    R4_S_ADD_CO_U32      62, 42, 62
+    R4_S_LSHL_B32        64, 27, R_IMM(6)           ; n_wgs * 4 * 16 B
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_S_ADD_CO_U32      65, 62, 64
+    R4_V_MOV_B32_E32     20, 65
+    R4_V_MOV_B32_E32     24, 80
+    R4_V_MOV_B32_E32     25, 81
+    R4_V_MOV_B32_E32     26, 82
+    R4_V_MOV_B32_E32     27, 83
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 34, 0
+    R4_S_ADD_CO_U32      65, 63, 64
+    R4_V_MOV_B32_E32     20, 65
+    R4_V_MOV_B32_E32     24, 38
+    R4_V_MOV_B32_E32     25, 38
+    R4_V_MOV_B32_E32     26, 38
+    R4_V_MOV_B32_E32     27, 38
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 34, 0
+    R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BRANCH          .w0_publish_status
+
+.non_wg0_wait_bcast:
+    ; Non-WG0 Wave 0 polls ONE B128 broadcast containing {w0, w1, w2, w3}
+    R4_S_LSHL_B32        64, 27, R_IMM(6)
+    R4_S_ADD_CO_U32      65, 62, 64
+    R4_V_MOV_B32_E32     20, 65
+    R4_S_MOV_B32         67, 30
+.spin_bcast:
+    R4_S_CMP_EQ_U32      67, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .timed_out_bcast
+    R4_S_SUB_CO_U32      67, 67, R_IMM(1)
+    G1250_GLOBAL_LOAD_B128_SYS 24, 20, 34, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_READFIRSTLANE_B32 80, 24
+    R4_V_READFIRSTLANE_B32 81, 25
+    R4_V_READFIRSTLANE_B32 82, 26
+    R4_V_READFIRSTLANE_B32 83, 27
+    R4_S_CMP_EQ_U32      80, 38
+    R4_S_CBRANCH_SCC1    .spin_bcast
+    R4_S_CMP_EQ_U32      81, 38
+    R4_S_CBRANCH_SCC1    .spin_bcast
+    R4_S_CMP_EQ_U32      82, 38
+    R4_S_CBRANCH_SCC1    .spin_bcast
+    R4_S_CMP_EQ_U32      83, 38
+    R4_S_CBRANCH_SCC1    .spin_bcast
+    R4_S_CMP_LT_U32      80, 74
+    R4_S_CBRANCH_SCC0    .timed_out_invalid
+    R4_S_CMP_LT_U32      31, R_IMM(2)
+    R4_S_CBRANCH_SCC1    .w0_ok
+    R4_S_CMP_LT_U32      81, 74
+    R4_S_CBRANCH_SCC0    .timed_out_invalid
+    R4_S_CMP_LT_U32      31, R_IMM(3)
+    R4_S_CBRANCH_SCC1    .w0_ok
+    R4_S_CMP_LT_U32      82, 74
+    R4_S_CBRANCH_SCC0    .timed_out_invalid
+    R4_S_CMP_LT_U32      31, R_IMM(4)
+    R4_S_CBRANCH_SCC1    .w0_ok
+    R4_S_CMP_LT_U32      83, 74
+    R4_S_CBRANCH_SCC0    .timed_out_invalid
+
+.w0_ok:
+    R4_S_MOV_B32         72, R_IMM(0)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_wg:
+    R4_S_MOV_B32         72, R_IMM(1)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_peer:
+    R4_S_MOV_B32         72, R_IMM(2)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_bcast:
+    R4_S_MOV_B32         72, R_IMM(3)
+    R4_S_BRANCH          .w0_publish_status
+.timed_out_invalid:
+    R4_S_MOV_B32         72, R_IMM(4)
+.w0_publish_status:
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_V_MOV_B32_E32     24, 72
+    R4_V_MOV_B32_E32     25, 80
+    R4_V_MOV_B32_E32     26, 81
+    R4_V_MOV_B32_E32     27, 82
+    R4_V_MOV_B32_E32     28, 83
+    R4_DS_STORE_B32      20, 24, 4096
+    R4_DS_STORE_B32      20, 25, 4100
+    R4_DS_STORE_B32      20, 26, 4104
+    R4_DS_STORE_B32      20, 27, 4108
+    R4_DS_STORE_B32      20, 28, 4112
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+
+.sync_status_barrier:
+    R4_S_BARRIER
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_DS_LOAD_B32       24, 20, 4096
+    R4_DS_LOAD_B32       25, 20, 4100
+    R4_DS_LOAD_B32       26, 20, 4104
+    R4_DS_LOAD_B32       27, 20, 4108
+    R4_DS_LOAD_B32       28, 20, 4112
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 72, 24
+    R4_V_READFIRSTLANE_B32 80, 25
+    R4_V_READFIRSTLANE_B32 81, 26
+    R4_V_READFIRSTLANE_B32 82, 27
+    R4_V_READFIRSTLANE_B32 83, 28
+    R4_S_CMP_EQ_U32      72, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .write_timeout
+    R4_S_CMP_EQ_U32      2, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .next_step
+
+    ; 6. WG 0 computes confidence_prob[s * K + step] for s = 0..n_seqs-1
+    R4_S_MOV_B32         84, R_IMM(0)
+.conf_seq_lp:
+    R4_S_CMP_LT_U32      84, 31
+    R4_S_CBRANCH_SCC0    .next_step
+    R4_S_MUL_I32         64, 84, 20                 ; s * K
+    R4_S_ADD_CO_U32      64, 64, 49                 ; linear_row = s * K + step
+    R4_S_MOV_B32         50, 14
+    R4_S_MOV_B32         51, 15
+    R4_S_LSHL_B32        54, 23, R_IMM(1)           ; H * 2 B
+    B17_ADD_MUL_U64      50, 64, 54, 52, 53         ; s[50:51] = head_hidden[s, step]
+
+    R4_V_MOV_B32_E32     28, R_IMM(0)
+    R4_V_LSHLREV_B32_E32 29, R_IMM(1), 0
+    R4_S_MOV_B32         56, R_IMM(0)
+    R4_S_MOV_B32_LIT     57, 256
+    R4_S_MOV_B32_LIT     58, 128
+.conf_h_lp:
+    R4_S_CMP_LT_U32      56, 23
+    R4_S_CBRANCH_SCC0    .conf_m_part
+    BF16_LOAD1           30, 29, 50, 0
+    BF16_LOAD1           31, 29, 16, 0
+    R4_S_WAIT_LOADCNT    0
+    BF16_WIDEN1          30
+    BF16_WIDEN1          31
+    R4_V_FMAC_F32_E32    28, R_VSRC(30), 31
+    R4_V_ADD_NC_U32_E32  29, 57, 29
+    R4_S_ADD_CO_U32      56, 56, 58
+    R4_S_BRANCH          .conf_h_lp
+.conf_m_part:
+    R4_S_MOV_B32         50, 16
+    R4_S_MOV_B32         51, 17
+    B17_ADD_U64_U32      50, 54                     ; conf_w + H * 2
+    R4_S_LSHL_B32        56, 84, R_IMM(10)          ; s * 1024 B
+    R4_V_ADD_NC_U32_E32  14, 56, 2                  ; s * 1024 + tid * 8
+    R4_DS_LOAD_B32       30, 14, 0
+    R4_DS_LOAD_B32       31, 14, 4
+    R4_GLOBAL_LOAD_B32   32, 1, 50, 0
+    R4_S_WAIT_DSCNT      0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 33, R_IMM(16), 32
+    R4_V_AND_B32_E32     34, 86, 32
+    R4_V_FMAC_F32_E32    28, R_VSRC(30), 33
+    R4_V_FMAC_F32_E32    28, R_VSRC(31), 34
+
+    ; Compact 128-thread tree sum in LDS[4096..4607]
+    R4_DS_STORE_B32      1, 28, 4096
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+    R4_S_MOV_B32         57, R_IMM(64)
+.conf_red_lp:
+    R4_V_CMP_GT_U32_E32  57, 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_S_LSHL_B32        58, 57, R_IMM(2)
+    R4_V_ADD_NC_U32_E32  15, 58, 1
+    R4_DS_LOAD_B32       30, 15, 4096
+    R4_S_WAIT_DSCNT      0
+    R4_V_ADD_F32_E32     28, R_VSRC(28), 30
+    R4_DS_STORE_B32      1, 28, 4096
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BARRIER
+    R4_S_LSHR_B32        57, 57, R_IMM(1)
+    R4_S_CMP_EQ_U32      57, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .conf_red_lp
+
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_GLOBAL_LOAD_B32   30, 20, 18, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     28, R_VSRC(28), 30
+    R4_V_MUL_F32_LIT     28, 0xBFB8AA3B, 28
+    R4_V_EXP_F32_E32     28, R_VSRC(28)
+    R4_V_ADD_F32_E32     28, R_F1, 28
+    R4_V_RCP_F32_E32     28, R_VSRC(28)
+    R4_S_LSHL_B32        65, 64, R_IMM(2)           ; (s * K + step) * 4 B
+    R4_V_MOV_B32_E32     20, 65
+    R4_GLOBAL_STORE_B32  20, 28, 6, 0
+    R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_BARRIER
+    R4_S_ADD_CO_U32      84, 84, R_IMM(1)
+    R4_S_BRANCH          .conf_seq_lp
+
+.next_step:
+    R4_S_MOV_B32         76, 80
+    R4_S_MOV_B32         77, 81
+    R4_S_MOV_B32         78, 82
+    R4_S_MOV_B32         79, 83
+    R4_S_ADD_CO_U32      49, 49, R_IMM(1)
+    R4_S_BARRIER
+    R4_S_BRANCH          .step_lp
+
+.write_timeout:
+    R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
+    R4_S_AND_SAVEEXEC_B32 55, S_VCC_LO
+    R4_V_MOV_B32_E32     20, R_IMM(0)
+    R4_V_MOV_B32_E32     24, R_IMM(1)
+    R4_V_MOV_B32_E32     25, 25
+    R4_V_MOV_B32_E32     26, 49
+    R4_V_MOV_B32_E32     27, 72
+    G1250_GLOBAL_STORE_B128_SYS 20, 24, 36, 0
+    R4_S_WAIT_STORECNT   0
+    R4_S_MOV_B32         S_EXEC_LO, 55
+    R4_S_ENDPGM
+
+%else
 GFX1250_KERNEL_DESC 256, 160, 2048, 44, 0, 0x80
 times (256 - 64) db 0
 
@@ -666,3 +1497,4 @@ times (256 - 64) db 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32         S_EXEC_LO, 55
     R4_S_ENDPGM
+%endif

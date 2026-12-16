@@ -123,6 +123,14 @@ typedef struct __attribute__((packed)) {
 } T4DsparkSeqDesc;
 _Static_assert(sizeof(T4DsparkSeqDesc) == 32, "T4DsparkSeqDesc ABI mismatch");
 
+/* 192-byte kernarg for batched multi-sequence Markov + Confidence head (-DMM_T4_PAGED). */
+typedef struct __attribute__((packed)) {
+    DsparkMarkovKernarg base;     /* +0x00..+0x9F (base.reserved = n_seqs in 1..4) */
+    uint32_t last_tokens[4];      /* +0xA0..+0xAF: initial prev token per sequence */
+    uint32_t _pad[4];             /* +0xB0..+0xBF */
+} T4DsparkMarkovKernarg;
+_Static_assert(sizeof(T4DsparkMarkovKernarg) == 192, "T4DsparkMarkovKernarg ABI mismatch");
+
 /* Backend callbacks for KFD hardware, CPU replay, or Mirage ROCjitsu. */
 typedef struct {
     void *ctx;
@@ -270,8 +278,10 @@ typedef struct {
     uint64_t vram_ds_seq_descs[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* T4DsparkSeqDesc[max_reqs] */
     uint64_t vram_ds_ring_ktab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
     uint64_t vram_ds_ring_vtab[T4_MAX_GPUS][T4_DRAFT_LAYERS]; /* u64[max_reqs] */
-    uint64_t vram_ds_pos[T4_MAX_GPUS];       /* u32[max_rows] */
-    uint64_t vram_ds_slots[T4_MAX_GPUS];     /* u32[max_rows] */
+    uint64_t vram_ds_pos[T4_MAX_GPUS];       /* u32[max_rows] (Phase 1 query positions) */
+    uint64_t vram_ds_ctx_pos[T4_MAX_GPUS];   /* u32[max_rows] (Phase 0 context positions) */
+    uint64_t vram_ds_slots[T4_MAX_GPUS];     /* u32[max_rows] (Phase 0 sequence slots) */
+    uint64_t vram_ds_aux_ptrs[T4_MAX_GPUS];  /* u64[max_rows] (Phase 0 indirect aux row ptrs) */
     uint64_t sh_ds_out_toks;  /* u32[n_gpus][ds_out_rank_stride_b/4] rank-private */
     uint64_t sh_ds_out_conf;  /* f32[n_gpus][ds_out_rank_stride_b/4] rank-private */
     uint64_t sh_ds_mk_to;     /* u32[T4_MAX_GPUS * 4] */

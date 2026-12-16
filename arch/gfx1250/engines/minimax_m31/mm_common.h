@@ -37,6 +37,11 @@ enum {
     MM_MK_NWGS          = 16u,
     MM_MK_INBOX_BYTES   = 4096u,
     MM_MK_WGSYNC_BYTES  = 8192u,
+    MM_T4_MK_MAX_SEQS   = 4u,
+    MM_T4_MK_NWGS       = 64u,
+    MM_T4_MK_INBOX_BYTES  = 8192u,
+    MM_T4_MK_WGSYNC_BYTES = 131072u,
+    MM_DS_ATTN_SPLITS   = 32u,
 };
 
 #define MM_RMS_EPS_BITS      0x358637BDu /* 1e-6f */

@@ -22,7 +22,8 @@
 ;   +0x24: u32 y_stride_b     (bytes between Y rows)
 ;   +0x28: u32 w_stride_b     (bytes between W rows, usually K * 2)
 ;   +0x2C: u32 x_stride_b     (bytes between X rows, usually K * 2)
-;   +0x30: u32 flags          (bit 0: 0 = BF16 output, 1 = FP32 output)
+;   +0x30: u32 flags          (bit 0: 0 = BF16 output, 1 = FP32 output;
+;                              bit 1 [-DMM_T4_PAGED]: 1 = x_ptr is u64 x_row_ptrs[M])
 ;   +0x34: u32 reserved
 ;   +0x38: u64 reserved2
 ;
@@ -83,21 +84,16 @@ times (256 - 64) db 0
 .wave_active:
 
     ; Advance global base pointers to tile origin (full 64-bit math, safe past 4 GiB):
-    ;   x (s[8:9]) += (u64)m_base * x_stride_b
     ;   w (s[6:7]) += (u64)wave_n_base * w_stride_b
     ;   y (s[4:5]) += (u64)m_base * y_stride_b
-    B17_ADD_MUL_U64      8, 24, 15, 28, 29
     B17_ADD_MUL_U64      6, 27, 14, 28, 29
     B17_ADD_MUL_U64      4, 24, 13, 28, 29
 
     ; Per-lane byte offsets within the 16x32 A and 16x32 B tiles:
-    ;   v4 = l_col * x_stride_b + l_half * 32   (A byte offset, 16 BF16 = 32 B)
     ;   v5 = l_col * w_stride_b + l_half * 32   (B byte offset, 16 BF16 = 32 B)
     ;   v6 = m_base + l_col                     (global row for A bounds check)
     ;   v7 = wave_n_base + l_col                (global col for B bounds check)
     R4_V_LSHLREV_B32_E32 8, R_IMM(5), 3             ; v8 = l_half * 32
-    R4_V_MUL_LO_U32      4, R_VSRC(2), 15
-    R4_V_ADD_NC_U32_E32  4, R_VSRC(8), 4
     R4_V_MUL_LO_U32      5, R_VSRC(2), 14
     R4_V_ADD_NC_U32_E32  5, R_VSRC(8), 5
     R4_V_ADD_NC_U32_E32  6, 24, 2
@@ -127,6 +123,19 @@ times (256 - 64) db 0
     ; Loop count: s32 = K >> 5 (number of K=32 tiles, >= 1)
     R4_S_LSHR_B32        32, 12, R_IMM(5)
     R4_S_MOV_B32         33, R_IMM(0)               ; s33 = parity (0 -> buf0 v[48:63], 1 -> buf1 v[64:79])
+
+%ifdef MM_T4_PAGED
+    R4_S_AND_B32         35, 16, R_IMM(2)
+    R4_S_CMP_EQ_U32      35, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .init_indirect
+%endif
+
+    ; Contiguous A base and per-lane byte offset:
+    ;   x (s[8:9]) += (u64)m_base * x_stride_b
+    ;   v4 = l_col * x_stride_b + l_half * 32
+    B17_ADD_MUL_U64      8, 24, 15, 28, 29
+    R4_V_MUL_LO_U32      4, R_VSRC(2), 15
+    R4_V_ADD_NC_U32_E32  4, R_VSRC(8), 4
 
 .k_lp:
     R4_S_CMP_EQ_U32      33, R_IMM(0)
@@ -166,6 +175,65 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      32, 32, R_IMM(1)
     R4_S_CMP_EQ_U32      32, R_IMM(0)
     R4_S_CBRANCH_SCC0    .k_lp
+%ifdef MM_T4_PAGED
+    R4_S_BRANCH          .k_done
+
+.init_indirect:
+    ; Indirect per-row 64-bit input pointers: v[14:15] = x_row_ptrs[v6] + l_half * 32
+    R4_V_MOV_B32_E32     14, R_IMM(0)
+    R4_V_MOV_B32_E32     15, R_IMM(0)
+    R4_S_AND_SAVEEXEC_B32 34, 30
+    R4_V_LSHLREV_B32_E32 16, R_IMM(3), 6            ; v16 = global_row * 8
+    R4_GLOBAL_LOAD_B64   14, 16, 8, 0               ; v[14:15] = x_row_ptrs[global_row]
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_NC_U32_E32  14, R_VSRC(8), 14
+    R4_V_ADD_NC_U32_E32  16, R_IMM(1), 15
+    B17_V_CMP_LT_U32_E32 R_VSRC(14), 8              ; carry iff lo_new < l_half*32
+    R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 16
+    R4_S_MOV_B32         S_EXEC_LO, 34
+
+.k_lp_ind:
+    R4_S_CMP_EQ_U32      33, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .k_odd_ind
+
+    R4_S_AND_SAVEEXEC_B32 34, 30
+    R4_GLOBAL_LOAD_B128  48, 14, S_NULL, 0
+    R4_GLOBAL_LOAD_B128  52, 14, S_NULL, 16
+    R4_S_MOV_B32         S_EXEC_LO, 34
+    R4_S_AND_SAVEEXEC_B32 34, 31
+    R4_GLOBAL_LOAD_B128  56, 5, 6, 0
+    R4_GLOBAL_LOAD_B128  60, 5, 6, 16
+    R4_S_MOV_B32         S_EXEC_LO, 34
+    R4_S_WAIT_LOADCNT    0
+    G1250_V_WMMA_F32_16X16X32_BF16 32, 48, 56, 32
+    R4_S_MOV_B32         33, R_IMM(1)
+    R4_S_BRANCH          .k_next_ind
+
+.k_odd_ind:
+    R4_S_AND_SAVEEXEC_B32 34, 30
+    R4_GLOBAL_LOAD_B128  64, 14, S_NULL, 0
+    R4_GLOBAL_LOAD_B128  68, 14, S_NULL, 16
+    R4_S_MOV_B32         S_EXEC_LO, 34
+    R4_S_AND_SAVEEXEC_B32 34, 31
+    R4_GLOBAL_LOAD_B128  72, 5, 6, 0
+    R4_GLOBAL_LOAD_B128  76, 5, 6, 16
+    R4_S_MOV_B32         S_EXEC_LO, 34
+    R4_S_WAIT_LOADCNT    0
+    G1250_V_WMMA_F32_16X16X32_BF16 32, 64, 72, 32
+    R4_S_MOV_B32         33, R_IMM(0)
+
+.k_next_ind:
+    R4_V_ADD_NC_U32_E32  14, R_IMM(64), 14          ; 64-bit v[14:15] += 64 B
+    R4_V_ADD_NC_U32_E32  16, R_IMM(1), 15
+    R4_V_CMP_GT_U32_E32  R_IMM(64), 14              ; carry iff lo_new < 64
+    R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 16
+    B17_ADD_U64_U32      6, R_IMM(64)               ; w += 32 BF16 = 64 B
+    R4_S_SUB_CO_U32      32, 32, R_IMM(1)
+    R4_S_CMP_EQ_U32      32, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .k_lp_ind
+
+.k_done:
+%endif
 
     ; Explicit BF16 WMMA -> dependent VALU hazard wait (4x v_nop)
     G1250_WMMA_WAIT_VALU_BF16

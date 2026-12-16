@@ -38,13 +38,13 @@ g_t4_kcode_blob:
     T4_BIN 19, "t4/k_aux_capture_t4.bin"
     T4_BIN 20, "t4/k_kv_cow_copy.bin"
 %ifdef MM_DSPARK
-    T4_BIN 21, "k_dspark_fc_bf16.bin"
+    T4_BIN 21, "t4/k_dspark_fc_bf16_t4.bin"
 %endif
     T4_BIN 22, "t4/k_dspark_rope_ring_t4.bin"
     T4_BIN 23, "t4/k_dspark_attn_4096_t4.bin"
     T4_BIN 24, "t4/k_dspark_attn_merge_t4.bin"
 %ifdef MM_DSPARK
-    T4_BIN 25, "k_dspark_markov_conf.bin"
+    T4_BIN 25, "t4/k_dspark_markov_conf_t4.bin"
 %endif
     T4_BIN 26, "large/k_moe_fold.bin"
     T4_BIN 27, "t4/k_lamport_ar_8gpu_res_unfused_t4.bin"
