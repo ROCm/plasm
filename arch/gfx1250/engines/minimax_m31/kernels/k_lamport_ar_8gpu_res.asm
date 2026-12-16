@@ -93,15 +93,15 @@ times (256 - 64) db 0
 
     ; Load kernargs (all naturally aligned)
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=out, s[6:7]=res, s[8:9]=in_local, s[10:11]=p0
-    R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=p1, s[14:15]=p2, s[16:17]=p3, s[18:19]=p4(scratch)
+    R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=p1, s[14:15]=p2
+    R4_S_LOAD_B64        16, 0, 48                  ; s[16:17]=p3 (s[18:19] holds norm_out)
     R4_S_LOAD_B64        26, 0, 88                  ; s26=N (6144), s27=my_rank
     R4_S_LOAD_B64        28, 0, 96                  ; s28=cur_slot_bytes, s29=clr_slot_bytes
     R4_S_LOAD_B64        18, 0, 112                 ; s[18:19]=norm_out
     R4_S_LOAD_B64        20, 0, 120                 ; s[20:21]=norm_w
     R4_S_LOAD_B64        22, 0, 128                 ; s[22:23]=moe_down
     R4_S_LOAD_B64        24, 0, 136                 ; s[24:25]=moe_plan
-    R4_S_LOAD_B64        40, 0, 144                 ; s[40:41]=moe_w
-    R4_S_LOAD_B64        42, 0, 152                 ; s42=norm_eps, s43=pair_limit
+    R4_S_LOAD_B128       40, 0, 144                 ; s[40:41]=moe_w, s42=norm_eps, s43=pair_limit
     R4_S_LOAD_B32        44, 0, 160                 ; s44=plan_off
     R4_S_WAIT_KMCNT      0
 
@@ -147,16 +147,17 @@ times (256 - 64) db 0
     R4_S_OR_B32          34, 24, 25
     R4_S_CMP_EQ_U32      34, R_IMM(0)
     R4_S_CBRANCH_SCC1    .fold_init_done
+    ; Keep the three scalar load bases distinct until the wait for replay safety.
     ; Load 4 plan pair IDs -> s[48:51] and 4 local weights -> s[52:55] for this row
     R4_S_LSHL_B32        35, 2, R_IMM(4)            ; row * 16
     R4_S_ADD_CO_U32      35, 35, 44                 ; + plan_off
-    R4_S_ADD_CO_U32      36, 24, 35
-    R4_S_ADD_CO_CI_U32   37, 25, R_IMM(0)
-    R4_S_LOAD_B128       48, 36, 0
+    R4_S_ADD_CO_U32      24, 24, 35
+    R4_S_ADD_CO_CI_U32   25, 25, R_IMM(0)
+    R4_S_LOAD_B128       48, 24, 0
     R4_S_LSHL_B32        35, 2, R_IMM(6)            ; row * 64
-    R4_S_ADD_CO_U32      36, 40, 35
-    R4_S_ADD_CO_CI_U32   37, 41, R_IMM(0)
-    R4_S_LOAD_B128       52, 36, 0
+    R4_S_ADD_CO_U32      40, 40, 35
+    R4_S_ADD_CO_CI_U32   41, 41, R_IMM(0)
+    R4_S_LOAD_B128       52, 40, 0
 .fold_init_done:
 
     R4_S_LSHL_B32        33, 26, R_IMM(2)           ; s33 = msg_bytes = N_total * 4
