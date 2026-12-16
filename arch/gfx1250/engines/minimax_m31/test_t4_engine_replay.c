@@ -8,6 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "t4_batch.h"
 #include "t4_engine.h"
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -303,6 +304,8 @@ int main(void) {
     };
     T4Engine eng;
     CHECK(t4_engine_init(&eng, &ecfg, &ops) == 0);
+    for (unsigned i = 0; i < 32; ++i)
+        CHECK(eng.inv_freq[i] == (float)pow(10000000.0, -(double)i / 32.0));
     mock.eng_ptr = &eng;
 
     /* Admit C=4 mixed workload: 3 verify-8 decodes (pos 31, 127, 2300) + 1 prefill (18 toks) => M_valid=42, M_pad=48!
