@@ -331,7 +331,7 @@ static void log_kfd_fault_and_queues(const T4Engine *eng, const char *phase, int
 }
 
 static void kfd_cb_phase_log(void *ctx, const char *phase, uint32_t a, uint32_t b, int rc) {
-    if (rc >= 0)
+    if (rc >= 0 && !(phase[0] == 'd' && phase[1] == 'e'))
         return;
     const T4Engine *eng = (const T4Engine *)ctx;
     char buf[256];
