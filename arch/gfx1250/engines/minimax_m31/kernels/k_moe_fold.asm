@@ -1,6 +1,6 @@
 ; Fold rank-local down projections in route-slot order, adding the shared
 ; expert once. All intermediate arithmetic is FP32. One thread owns
-; four contiguous BF16 channels. 8 rows * 12 blocks * 128 threads.
+; four contiguous BF16 channels. 12 blocks of 128 threads per row.
 ; Args {shared_inout, down, plan, local_weights}.
 bits 64
 %include "gfx1250_strict.inc"
@@ -12,7 +12,7 @@ GFX1250_KERNEL_DESC 256, 32, 0, 32, 0, 0x80
 times (256-64) db 0
     R4_S_LOAD_B256 4, 0, 0
     R4_S_MOV_B32 2, S_TTMP9
-    ; 12 workgroups per row, 0 <= group < 96.
+    ; 12 workgroups per row, 0 <= group < 12288.
     R4_S_MOV_B32_LIT 3, 43691
     R4_S_MUL_I32 3, 2, 3
     R4_S_LSHR_B32 3, 3, R_IMM(19)
@@ -23,7 +23,14 @@ times (256-64) db 0
     R4_S_ADD_CO_CI_U32 9, 9, R_IMM(0)
     R4_S_ADD_CO_U32 10, 10, 13
     R4_S_ADD_CO_CI_U32 11, 11, R_IMM(0)
+%ifdef MM_CHUNK_MOE
+    R4_S_LOAD_B128 16, 8, 0x5000
+    R4_S_MOV_B32_LIT 25, 4096
+    %define PAIR_LIMIT 25
+%else
     R4_S_LOAD_B128 16, 8, 0x840
+    %define PAIR_LIMIT R_IMM(32)
+%endif
     R4_S_LOAD_B128 20, 10, 0
     R4_S_MUL_I32 13, 3, R_IMM(12)
     R4_S_SUB_CO_U32 13, 2, 13
@@ -42,7 +49,7 @@ times (256-64) db 0
     ACT_LOAD4 4, 1, 4, 0
     %assign slot 0
     %rep 4
-        R4_S_CMP_LT_U32 16+slot, R_IMM(32)
+        R4_S_CMP_LT_U32 16+slot, PAIR_LIMIT
         R4_S_CBRANCH_SCC0 .skip_load_%[slot]
         R4_S_MUL_I32 24, 16+slot, 14
         R4_V_ADD_NC_U32_E32 3, 24, 2
@@ -59,7 +66,7 @@ times (256-64) db 0
     ACT_WIDEN4 4
     %assign slot 0
     %rep 4
-        R4_S_CMP_LT_U32 16+slot, R_IMM(32)
+        R4_S_CMP_LT_U32 16+slot, PAIR_LIMIT
         R4_S_CBRANCH_SCC0 .skip_fma_%[slot]
         ACT_WIDEN4 8+4*slot
         %assign i 0

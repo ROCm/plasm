@@ -164,3 +164,23 @@ grid stays within one 32-position split.
 The CPU replay test checks all argument links and the metadata for each
 active row. Run the sparse ROCjitsu test described in C1.md with this
 build to compare both attention paths to the same NumPy calculation.
+
+## Variable-row expert kernels
+
+Run `make chunk-kernels` to build and verify the standalone BF16 kernels
+in `build/large`. The serving engine still uses the one-row and eight-row
+plans. To test the standalone kernels, use the ROCjitsu command above with
+`arch/gfx1250/engines/minimax_m31/test_chunk_moe_rocjitsu.py`.
+
+The planner accepts 1 to 1024 rows. Each row has four distinct routed
+experts in the first four columns of a 16-element int32 row. Use IDs
+0 through 31 for local experts and -1 for remote slots. Launch one group
+of `ceil(rows/32)` waves with 4096 bytes of LDS. Reserve 40960 bytes for
+the plan and up to `4 * rows` unpadded BF16 vectors per projection.
+
+Each projection block reads one expert tile with up to 16 rows. To avoid a
+host readback, dispatch up to `floor((4 * rows + 32 * 15) / 16)` tiles.
+Each expert can waste at most 15 slots. Inactive blocks exit on the tile
+count. Use 192 blocks per tile and 8192 bytes of LDS for gate and up, then
+384 blocks and 4096 bytes for down. Fold uses 12 blocks per input row.
+All three dispatches use 128 threads per block.

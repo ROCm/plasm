@@ -22,7 +22,15 @@ bits 64
 %endif
 %define SPLIT 4
 %define STEP (128*SPLIT)
-%define LDS_PER_PROJ (512*SPLIT)
+%ifdef MM_CHUNK_MOE
+    %define TILE_ROWS 16
+    %define SPLIT_SHIFT 10
+%else
+    %define TILE_ROWS 8
+    %define SPLIT_SHIFT 9
+%endif
+%define SPLIT_BYTES (1 << SPLIT_SHIFT)
+%define LDS_PER_PROJ (SPLIT_BYTES*SPLIT)
 %macro ADD_BASE 2
     R4_S_ADD_CO_U32    %1, %1, %2
     R4_S_ADD_CO_CI_U32 %1+1, %1+1, R_IMM(0)
@@ -36,10 +44,18 @@ times (256-64) db 0
     R4_S_MOV_B32 2, S_TTMP9
     R4_S_LOAD_B256 4, 0, 0
     R4_S_LOAD_B256 12, 0, 32
-    ; floor(block / (N/16)) over 32 entries
+    ; floor(block / (N/16)). Factor out powers of two first for the
+    ; large grid so the multiply cannot overflow at 286 * 384 blocks.
+%ifdef MM_CHUNK_MOE
+    R4_S_LSHR_B32 3, 2, R_IMM(DIV_SHIFT-17)
+    R4_S_MOV_B32_LIT 28, 43691
+    R4_S_MUL_I32 3, 3, 28
+    R4_S_LSHR_B32 3, 3, R_IMM(17)
+%else
     R4_S_MOV_B32_LIT 3, 43691
     R4_S_MUL_I32 3, 2, 3
     R4_S_LSHR_B32 3, 3, R_IMM(DIV_SHIFT)
+%endif
     R4_S_WAIT_KMCNT 0
     R4_S_LOAD_B32 18, 16, 0
     R4_S_LSHL_B32 19, 3, R_IMM(6)
@@ -60,12 +76,19 @@ times (256-64) db 0
     R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
     R4_V_AND_B32_E32 2, R_IMM(15), 0
     R4_V_ADD_NC_U32_E32 2, 2, 2
-    R4_V_AND_B32_E32 3, R_IMM(7), 0
+    R4_V_AND_B32_E32 3, R_IMM(TILE_ROWS-1), 0
     R4_V_AND_B32_E32 4, R_IMM(16), 0
 %ifdef DOWN
     R4_V_CMP_GT_U32_E32 21, 3
     R4_V_CNDMASK_B32_E32 3, R_IMM(0), 3
     R4_V_ADD_NC_U32_E32 3, 25, 3
+%elifdef MM_CHUNK_MOE
+    ; Duplicate the first valid row for the unused lanes of a partial tile.
+    R4_V_CMP_GT_U32_E32 21, 3
+    R4_V_CNDMASK_B32_E32 3, R_IMM(0), 3
+    R4_V_LSHLREV_B32_E32 3, R_IMM(1), 3
+    R4_GLOBAL_LOAD_U16 3, 3, 38, 96
+    R4_S_WAIT_LOADCNT 0
 %else
     R4_V_MOV_B32_E32 5, 24
     R4_V_CMP_LE_U32_E32 R_IMM(4), 3
@@ -149,30 +172,42 @@ times (256-64) db 0
     R4_S_SUB_CO_U32 30, 30, R_IMM(1)
     R4_S_CMP_EQ_U32 30, R_IMM(0)
     R4_S_CBRANCH_SCC0 .loop
-    ; Low half-wave holds the eight valid output rows. Transpose
-    ; through LDS so each thread owns one element across four splits.
-    R4_V_LSHLREV_B32_E32 5, R_IMM(9), 1
+    ; Transpose to [projection, split, row, column] in LDS.
+    R4_V_LSHLREV_B32_E32 5, R_IMM(SPLIT_SHIFT), 1
     R4_V_AND_B32_E32 3, R_IMM(15), 0
     R4_V_LSHLREV_B32_E32 3, R_IMM(2), 3
     R4_V_ADD_NC_U32_E32 5, R_VSRC(3), 5
+%ifdef MM_CHUNK_MOE
+    ; The upper half-wave owns rows 8..15, 512 bytes after rows 0..7.
+    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 4
+    R4_V_ADD_NC_U32_E32 5, R_VSRC(3), 5
+%else
     R4_V_CMP_EQ_U32_E32 R_IMM(0), 4
     R4_S_AND_SAVEEXEC_B32 33, S_VCC_LO
+%endif
     %assign i 0
     %rep 8*PROJS
         R4_DS_STORE_B32 5, 8+i, (i/8)*LDS_PER_PROJ + 64*(i&7)
         %assign i i+1
     %endrep
+%ifndef MM_CHUNK_MOE
     R4_S_MOV_B32 S_EXEC_LO, 33
+%endif
     R4_S_WAIT_DSCNT 0
     R4_S_BARRIER
+
+%macro REDUCE_ROWS 1
     R4_V_LSHRREV_B32_E32 3, R_IMM(4), 0
+%if %1
+    R4_V_ADD_NC_U32_E32 3, R_IMM(%1), 3
+%endif
     R4_V_CMP_GT_U32_E32 21, 3
     R4_S_AND_SAVEEXEC_B32 33, S_VCC_LO
     R4_S_CBRANCH_EXECZ .end
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 0
     %assign i 0
     %rep SPLIT*PROJS
-        R4_DS_LOAD_B32 8+i, 5, i*512
+        R4_DS_LOAD_B32 8+i, 5, i*SPLIT_BYTES+%1*64
         %assign i i+1
     %endrep
     R4_S_MOV_B32_LIT 34, N
@@ -206,5 +241,11 @@ times (256-64) db 0
     R4_V_MUL_F32_E32 8, R_VSRC(8), 12
 %endif
     ACT_STORE 3, 8, 4, 0
+%endmacro
+    REDUCE_ROWS 0
+%ifdef MM_CHUNK_MOE
+    R4_S_MOV_B32 S_EXEC_LO, 33
+    REDUCE_ROWS 8
+%endif
 .end:
     R4_S_ENDPGM

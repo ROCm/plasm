@@ -251,3 +251,20 @@ else
 check-replay:
 	@echo "check-replay requires SPX_TP4=1"; exit 1
 endif
+
+# Standalone variable-row expert kernels for emulator and basis checks.
+CHUNK_MOE_BINS := $(addprefix $(BUILD)/large/,k_moe_group_chunk.bin k_moe_fold.bin k_moe_w4a16.bin k_moe_w4a16_dn.bin)
+.PHONY: chunk-kernels
+chunk-kernels: $(CHUNK_MOE_BINS)
+	@for k in $^; do \
+		test "$$(wc -c < $$k)" -le 4096 || exit 1; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+
+$(BUILD)/large/k_moe_w4a16_dn.bin: private PROJ_FLAGS := -DDOWN
+$(BUILD)/large/k_moe_w4a16_dn.bin: kernels/k_moe_w4a16.asm
+$(filter-out $(BUILD)/large/k_moe_w4a16_dn.bin,$(CHUNK_MOE_BINS)): $(BUILD)/large/%.bin: kernels/%.asm
+$(CHUNK_MOE_BINS): kernels/activation.inc $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(BUILD)/.strict_isa
+	mkdir -p $(@D)
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -DMM_CHUNK_MOE $(PROJ_FLAGS) -Wall -Werror -f bin $(filter %.asm,$^) -o $@
