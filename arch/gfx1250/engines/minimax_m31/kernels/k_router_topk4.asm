@@ -27,13 +27,61 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
+%ifdef MM_T4_PAGED
+; T4 multi-sequence paged extension (64 B):
+;   +0x30: u64 row_meta (T4RowMeta[M_pad], 16 B/row; seq_slot at +4)
+;   +0x38: u32 M_pad
+;   +0x3C: u32 _pad2
+; Padded rows (seq_slot == 0xFFFFFFFF) skip logit/bias loads and write
+; local_ids = [-1, -1, -1, -1], local_w = [0.0f, 0.0f, 0.0f, 0.0f].
+GFX1250_KERNEL_DESC 256, 64, 0, 28, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 48, 0, 28, 0, 0x80
+%endif
 times (256 - 64) db 0
 
+%ifdef MM_T4_PAGED
+    R4_S_MOV_B32         3, S_TTMP9                 ; s3 = row
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=ids, s[6:7]=w, s[8:9]=logits, s[10:11]=bias
+    R4_S_LOAD_B96        12, 0, 32                  ; s12=ep_rank, s13=epg, s14=routed_scale
+    R4_S_LOAD_B128       24, 0, 48                  ; s[24:25]=row_meta, s26=M_pad
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_LT_U32      3, 26
+    R4_S_CBRANCH_SCC1    .t4_row_ok
+    R4_S_ENDPGM
+.t4_row_ok:
+    R4_S_LSHL_B32        48, 3, R_IMM(6)            ; row * 64 (MM_ROUTE_BYTES)
+    R4_S_ADD_CO_U32      4, 4, 48
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 48
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_LSHL_B32        48, 3, R_IMM(9)            ; row * 512 (MM_LOGIT_BYTES)
+    R4_S_ADD_CO_U32      8, 8, 48
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    ; Check row_meta[row].seq_slot (+4): neutralize padded rows before any logit read!
+    R4_S_LSHL_B32        28, 3, R_IMM(4)
+    R4_S_ADD_CO_U32      28, 28, R_IMM(4)
+    R4_S_ADD_CO_U32      28, 24, 28
+    R4_S_ADD_CO_CI_U32   29, 25, R_IMM(0)
+    R4_S_LOAD_B32        28, 28, 0
+    R4_S_WAIT_KMCNT      0
+    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = lane * 4
+    R4_S_CMP_EQ_U32      28, R_NEG(1)
+    R4_S_CBRANCH_SCC0    .t4_row_active
+    R4_V_MOV_B32_LIT     20, 0xFFFFFFFF             ; local_ids = -1
+    R4_V_MOV_B32_E32     21, R_IMM(0)               ; local_w = 0.0f
+    R4_S_BRANCH          .store_out
+.t4_row_active:
+%else
+    MM_ROW
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=ids, s[6:7]=w, s[8:9]=logits, s[10:11]=bias
     R4_S_LOAD_B96        12, 0, 32                  ; s12=ep_rank, s13=epg, s14=routed_scale
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROUTE_BYTES, 4, 6
+    MM_ADVANCE MM_LOGIT_BYTES, 8
+%endif
 
     R4_S_MUL_I32         15, 12, 13                 ; s15 = lo = ep_rank * epg
     R4_S_ADD_CO_U32      16, 15, 13                 ; s16 = hi = lo + epg
@@ -103,32 +151,39 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    ; Accumulate global sum4 += best_score
-    R4_V_ADD_F32_E32     22, R_VSRC(22), 6
+    ; Broadcast canonical lane-0 winner (win_id, win_score) before sum4 and masking.
+    ; Under exact score ties, different lanes can hold different winning IDs after
+    ; strict-GT XOR reductions; broadcasting prevents masking multiple tied slots
+    ; or accumulating mismatched per-lane unbiased scores.
+    R4_V_READFIRSTLANE_B32 20, 5                    ; s20 = win_id
+    R4_V_READFIRSTLANE_B32 21, 6                    ; s21 = win_score
 
-    ; Mask winning slot in v[12:15]
+    ; Accumulate global sum4 += win_score
+    R4_V_ADD_F32_E32     22, 21, 22
+
+    ; Mask only the canonical winning slot (s20) in v[12:15]
     R4_V_MOV_B32_E32     16, R_VSRC(0)
     %assign _j 0
     %rep 4
     %if _j > 0
     R4_V_ADD_NC_U32_E32  16, R_IMM(32), 16
     %endif
-    R4_V_CMP_EQ_U32_E32  R_VSRC(5), 16
+    R4_V_CMP_EQ_U32_E32  20, 16
     R4_V_CNDMASK_B32_E32 (12 + _j), R_VSRC(12 + _j), 19
     %assign _j _j + 1
     %endrep
 
-    ; Record winner in lane k (if local to this EP rank)
-    R4_V_READFIRSTLANE_B32 20, 5                    ; s20 = win_id
+    ; Record canonical winner in lane k (if local to this EP rank)
     R4_S_CMP_GE_U32      20, 15
     R4_S_CBRANCH_SCC0    .not_local
     R4_S_CMP_LT_U32      20, 16
     R4_S_CBRANCH_SCC0    .not_local
-    R4_S_SUB_CO_U32      21, 20, 15                 ; s21 = local_id = win_id - lo
-    R4_V_MOV_B32_E32     23, 21                     ; v23 = local_id
+    R4_S_SUB_CO_U32      22, 20, 15                 ; s22 = local_id = win_id - lo
+    R4_V_MOV_B32_E32     23, 22                     ; v23 = local_id
+    R4_V_MOV_B32_E32     16, 21                     ; v16 = win_score
     R4_V_CMP_EQ_U32_E32  18, 0                      ; lane == k?
     R4_V_CNDMASK_B32_E32 20, R_VSRC(20), 23
-    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 6
+    R4_V_CNDMASK_B32_E32 21, R_VSRC(21), 16
 .not_local:
     R4_S_ADD_CO_U32      18, 18, R_IMM(1)
     R4_S_CMP_LT_U32      18, 19
@@ -141,6 +196,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     21, R_VSRC(21), 22
 
     ; Lanes 0..3 store local_ids[0..3] and local_w[0..3]
+.store_out:
     R4_V_CMP_GT_U32_E32  R_IMM(4), 0
     R4_S_AND_SAVEEXEC_B32 22, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .done

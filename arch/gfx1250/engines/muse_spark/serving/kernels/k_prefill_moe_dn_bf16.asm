@@ -34,6 +34,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "muse_batch_consts.inc"
 
 %ifndef TDM_FLAGS
 %define TDM_FLAGS       TDM_FLAG_TH_NT
@@ -158,8 +159,8 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        19, 2, R_IMM(5)
     R4_S_AND_B32         20, 2, R_IMM(31)
 
-    ; Guard slot < 32
-    R4_S_MOV_B32_LIT     21, 576
+    ; Guard slot < CB_MAX_TILES
+    R4_S_MOV_B32_LIT     21, CB_MAX_TILES
     R4_S_CMP_LT_U32      19, 21
     R4_S_CBRANCH_SCC1    .slot_ok
     R4_S_ENDPGM

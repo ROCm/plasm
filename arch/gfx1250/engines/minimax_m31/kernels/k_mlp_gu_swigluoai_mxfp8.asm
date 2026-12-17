@@ -14,18 +14,19 @@
 ;   - 32-byte LDS epilogue reduction across the 4 waves (ZERO barrier in K-loop)
 ;
 ; Kernarg (56B):
-;   +0x00: u64 out_f32  (f32[M])
+;   +0x00: u64 out      (act[M])
 ;   +0x08: u64 W_gate   (u8[M, K])
 ;   +0x10: u64 S_gate   (u8[M, K/32])
 ;   +0x18: u64 W_up     (u8[M, K])
 ;   +0x20: u64 S_up     (u8[M, K/32])
-;   +0x28: u64 x_f32    (f32[K])
+;   +0x28: u64 x        (act[K])
 ;   +0x30: u32 M        (1536 or 384)
 ;   +0x34: u32 K        (6144, multiple of 1024)
 ; Launch: block_x = 128, grid_x = M * 128, lds_bytes = 32
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 
 %macro G1250_V_CVT_PK_F32_FP8_LO 2
     dd (0x7E00DC00 | (((%1) & 0xFF) << 17) | ((256 + (%2)) & 0x1FF))
@@ -39,11 +40,12 @@ bits 64
 GFX1250_KERNEL_DESC 256, 56, 32, 28, 0, 0x80
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row m
+    MM_ROW_ID
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=out, s[6:7]=Wg, s[8:9]=Sg, s[10:11]=Wu
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=Su, s[14:15]=x
     R4_S_LOAD_B64        16, 0, 48                  ; s16=M, s17=K
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROW_BYTES, 4, 14
 
     R4_S_CMP_LT_U32      2, 16
     R4_S_CBRANCH_SCC1    .row_ok
@@ -70,12 +72,12 @@ times (256 - 64) db 0
     R4_S_MOV_B32         20, R_IMM(0)               ; iter = 0
     R4_S_MOV_B32_LIT     21, 1024                   ; W stride = 1024 B
     R4_S_MOV_B32_LIT     22, 32                     ; S stride = 32 B
-    R4_S_MOV_B32_LIT     23, 4096                   ; x stride = 4096 B
+    R4_S_MOV_B32_LIT     23, 1024*ACT_BYTES
 
     R4_V_MOV_B32_E32     1,  R_IMM(0)               ; v1 = acc_gate
     R4_V_MOV_B32_E32     24, R_IMM(0)               ; v24 = acc_up
     R4_V_LSHLREV_B32_E32 2,  R_IMM(3), 0            ; v2 = tid * 8 (W B64)
-    R4_V_LSHLREV_B32_E32 3,  R_IMM(5), 0            ; v3 = tid * 32 (x 2xB128)
+    R4_V_LSHLREV_B32_E32 3,  R_IMM(3+ACT_SHIFT), 0
     R4_V_LSHRREV_B32_E32 4,  R_IMM(2), 0            ; v4 = tid >> 2 (S u8: 0..31)
 
 .k1024_lp:
@@ -83,9 +85,11 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_U8    5,  4, 8,  0               ; v5 = Sg
     R4_GLOBAL_LOAD_B64   16, 2, 10, 0               ; v[16:17] = Wu (8x FP8)
     R4_GLOBAL_LOAD_U8    22, 4, 12, 0               ; v22 = Su
-    R4_GLOBAL_LOAD_B128  8,  3, 14, 0               ; v[8:11] = x[0..3]
-    R4_GLOBAL_LOAD_B128  12, 3, 14, 16              ; v[12:15] = x[4..7]
+    ACT_LOAD4 8, 3, 14, 0               ; v[8:11] = x[0..3]
+    ACT_LOAD4 12, 3, 14, 4*ACT_BYTES              ; v[12:15] = x[4..7]
     R4_S_WAIT_LOADCNT    0
+    ACT_WIDEN4 8
+    ACT_WIDEN4 12
 
     R4_V_LSHLREV_B32_E32 5,  R_IMM(23), 5           ; scale_g
     R4_V_LSHLREV_B32_E32 22, R_IMM(23), 22          ; scale_u
@@ -193,9 +197,9 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     1,  R_VSRC(1), 5
     R4_V_MUL_F32_E32     1,  R_VSRC(1), 24
 
-    R4_S_LSHL_B32        19, 2, R_IMM(2)
+    R4_S_LSHL_B32        19, 2, R_IMM(ACT_SHIFT)
     R4_S_ADD_CO_U32      4, 4, 19
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_GLOBAL_STORE_B32  2, 1, 4, 0
+    ACT_STORE 2, 1, 4, 0
 .done:
     R4_S_ENDPGM
