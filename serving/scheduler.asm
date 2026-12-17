@@ -38,6 +38,11 @@ extern radix_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
 
+section .data
+align 4
+global sched_max_run
+sched_max_run:   dd 0
+
 section .text
 
 global sched_init
@@ -266,17 +271,17 @@ sched_ensure_pages:
     mov     rdi, [r12 + Scheduler.radix]
     test    rdi, rdi
     jz      .try_preempt
+    ; radix_evict_lru stops when pool->free_top >= target, so pass total
+    ; required free pages (r15d) rather than the deficit (r15d - free).
     xor     esi, esi
     cmp     ebx, r15d
     jae     .ev_calc_swa
-    mov     esi, r15d
-    sub     esi, ebx                        ; need_full
+    mov     esi, r15d                       ; target free_full >= need_pages
 .ev_calc_swa:
     xor     edx, edx
     cmp     eax, r15d
     jae     .ev_call
-    mov     edx, r15d
-    sub     edx, eax                        ; need_swa
+    mov     edx, r15d                       ; target free_swa >= need_pages
 .ev_call:
     call    radix_evict_lru
 
@@ -634,9 +639,10 @@ sched_preempt_req:
     mov     esi, r13d
     call    sched_release_slot_pages
 
+    ; Preserve gen_toks and keep prompt_len immutable so re-admission re-prefills
+    ; prompt_len + gen_toks from tok_buf_ptr and honors the remaining max_new_toks budget.
     mov     dword [rbp + SchedReq.prefill_done], 0
     mov     dword [rbp + SchedReq.seq_len], 0
-    mov     dword [rbp + SchedReq.gen_toks], 0
     mov     dword [rbp + SchedReq.pending_toks], 0
     or      dword [rbp + SchedReq.flags], REQ_FLAG_PREEMPTED
     mov     dword [rbp + SchedReq.state], REQ_STATE_WAITING
@@ -862,6 +868,41 @@ sched_build_batch:
     cmp     dword [r12 + Scheduler.n_waiting], 0
     je      .pass3_prefill
 
+    cmp     dword [sched_max_run], 0
+    je      .admit_uncapped
+.admit_capped_loop:
+    mov     eax, [r12 + Scheduler.n_active]
+    cmp     eax, [sched_max_run]
+    jae     .pass3_prefill
+    cmp     dword [r12 + Scheduler.n_waiting], 0
+    je      .pass3_prefill
+    ; Pick WAITING request with minimum req_id (strict FIFO, avoids slot starvation)
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    mov     ebx, -1
+    mov     r10, -1
+.mr_scan:
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jae     .mr_done
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_WAITING
+    jne     .mr_next
+    mov     r11, [r8 + SchedReq.req_id]
+    cmp     r11, r10
+    jae     .mr_next
+    mov     r10, r11
+    mov     ebx, r9d
+.mr_next:
+    add     r8, SchedReq_size
+    inc     r9d
+    jmp     .mr_scan
+.mr_done:
+    cmp     ebx, -1
+    je      .pass3_prefill
+    mov     rbp, rbx
+    shl     rbp, 7
+    add     rbp, [r12 + Scheduler.reqs]
+    jmp     .admit_have_slot
+.admit_uncapped:
     xor     ebx, ebx                        ; slot r = 0
 .admit_loop:
     cmp     ebx, [r12 + Scheduler.max_reqs]
@@ -872,6 +913,7 @@ sched_build_batch:
     add     rbp, [r12 + Scheduler.reqs]
     cmp     dword [rbp + SchedReq.state], REQ_STATE_WAITING
     jne     .admit_next
+.admit_have_slot:
 
     ; Ensure at least 1 free page in both pools before admitting (backpressure!)
     mov     rdi, [r12 + Scheduler.full_pool]
@@ -918,9 +960,10 @@ sched_build_batch:
     test    rsi, rsi
     jz      .admit_done_match
     mov     edx, [rbp + SchedReq.prompt_len]
+    add     edx, [rbp + SchedReq.gen_toks]
     cmp     edx, KV_PAGE_SIZE
     jbe     .admit_done_match               ; need > 16 tokens to leave >= 1 uncached token
-    dec     edx                             ; match up to prompt_len - 1 so final token runs!
+    dec     edx                             ; match up to (prompt_len + gen_toks) - 1 so final token runs!
     mov     rcx, [rsp + 0x10]               ; out_full_pages
     mov     r8,  [rsp + 0x18]               ; out_swa_pages
     lea     r9,  [rsp + 0x08]               ; &last_node
@@ -979,6 +1022,8 @@ sched_build_batch:
     add     [r12 + Scheduler.stat_radix_hits], rax
 
 .admit_next:
+    cmp     dword [sched_max_run], 0
+    jne     .admit_capped_loop
     inc     ebx
     jmp     .admit_loop
 
@@ -1011,8 +1056,9 @@ sched_build_batch:
     cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
     jne     .pref_next
 
-    ; rem = prompt_len - prefill_done
+    ; rem = (prompt_len + gen_toks) - prefill_done
     mov     r14d, [rbp + SchedReq.prompt_len]
+    add     r14d, [rbp + SchedReq.gen_toks]
     sub     r14d, [rbp + SchedReq.prefill_done]
     jbe     .pref_next
 
@@ -1153,10 +1199,12 @@ sched_build_batch:
     inc     dword [r13 + SchedBatch.n_prefill_reqs]
     add     [r13 + SchedBatch.n_prefill_toks], r14d
 
-    ; Selective LM head: only if this chunk completes the prompt!
+    ; Selective LM head: only if this chunk completes prompt_len + gen_toks!
     mov     edx, [rbp + SchedReq.prefill_done]
     add     edx, r14d
-    cmp     edx, [rbp + SchedReq.prompt_len]
+    mov     ecx, [rbp + SchedReq.prompt_len]
+    add     ecx, [rbp + SchedReq.gen_toks]
+    cmp     edx, ecx
     jb      .pref_next
     inc     dword [r13 + SchedBatch.n_lmhead_toks]
 
@@ -1286,14 +1334,17 @@ sched_step_complete:
 
 .pref_check_done:
     mov     eax, [rbp + SchedReq.prefill_done]
-    cmp     eax, [rbp + SchedReq.prompt_len]
+    mov     edx, [rbp + SchedReq.prompt_len]
+    add     edx, [rbp + SchedReq.gen_toks]
+    cmp     eax, edx
     jb      .ret_state
 
-    ; Prefill completed! Check if max_new_toks == 0 or EOS
+    ; Prefill (or re-prefill after preemption) completed!
     test    r15d, r15d
     jnz     .do_finish
-    cmp     dword [rbp + SchedReq.max_new_toks], 0
-    je      .do_finish
+    mov     eax, [rbp + SchedReq.gen_toks]
+    cmp     eax, [rbp + SchedReq.max_new_toks]
+    jae     .do_finish
     mov     dword [rbp + SchedReq.state], REQ_STATE_DECODING
     jmp     .ret_state
 

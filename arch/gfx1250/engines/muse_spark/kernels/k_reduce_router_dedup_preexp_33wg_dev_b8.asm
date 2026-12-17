@@ -1011,16 +1011,8 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    R4_V_MOV_B32_E32     16, R_VSRC(1)
-    %assign _j 0
-    %rep 8
-    R4_V_CMP_EQ_U32_E32  R_VSRC(16), 5
-    R4_V_CNDMASK_B32_E32 (24 + _j), R_VSRC(24 + _j), 19
-    %if _j < 7
-    R4_V_ADD_NC_U32_E32  16, R_IMM(32), 16
-    %endif
-    %assign _j _j + 1
-    %endrep
+    ; Broadcast canonical lane-0 winner (s30=win_id, s31=win_score) and mask only that slot
+    R4_ROUTER_BROADCAST_MASK_WINNER 5, 6, 30, 31, 1, 16, 24, 8, 19
 
     R4_V_ADD_F32_E32     22, R_VSRC(22), 6
     R4_V_CMP_EQ_U32_E32  26, 1                      ; lane k records (win_id, win_score)
