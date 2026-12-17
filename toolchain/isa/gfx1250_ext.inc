@@ -16,7 +16,8 @@
 ;   ergo_moe_dn_m32_n256_k512_b2, ergo_moe_up_m16_n128_k512_b2, ergo_moe_up_m16_n128_k512_b3
 ;   ergo_moe_up_m16_n256_k256_b3, ergo_moe_up_m16_n256_k512_b2, ergo_moe_up_m32_n128_k512_b2
 ;   ergo_moe_up_m32_n128_k512_b3, ergo_moe_up_m32_n256_k256_b3, ergo_moe_up_m32_n256_k512_b2
-;   ergo_route_bucket_m16, ergo_route_bucket_m32, ergo_route_topk
+;   ergo_qkv_global_fp8kv_p128, ergo_qkv_swa_bf16kv_p64, ergo_route_bucket_m16
+;   ergo_route_bucket_m32, ergo_route_topk
 ; Layered on plasm's base gfx1250 include, gfx1250_strict.inc (and through it
 ; rdna4_gfx12.inc): reuses R_VSRC/R_IMM/S_* operand names and
 ; G1250_TENSOR_LOAD_TO_LDS[_D4]; adds G1250_ENC_<format> encoders and one
@@ -363,6 +364,9 @@
 %macro G1250_S_SEXT_I32_I16 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0xf)
     G1250_ENC_SOP1 0xf, %1, %2, %3
 %endmacro
+%macro G1250_S_SEXT_I32_I8 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0xe)
+    G1250_ENC_SOP1 0xe, %1, %2, %3
+%endmacro
 %macro G1250_S_ADD_CO_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x2)
     G1250_ENC_SOP2 0x2, %1, %2, %3, %4
 %endmacro
@@ -377,6 +381,9 @@
 %endmacro
 %macro G1250_S_ASHR_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0xc)
     G1250_ENC_SOP2 0xc, %1, %2, %3, %4
+%endmacro
+%macro G1250_S_BFE_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x27)
+    G1250_ENC_SOP2 0x27, %1, %2, %3, %4
 %endmacro
 %macro G1250_S_BFE_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x26)
     G1250_ENC_SOP2 0x26, %1, %2, %3, %4
@@ -619,11 +626,23 @@
 %macro G1250_GLOBAL_STORE_B128 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x1d)
     G1250_ENC_VGLOBAL 0x1d, 0, %1, %2, %3, %4, %5
 %endmacro
+%macro G1250_GLOBAL_STORE_B16 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x19)
+    G1250_ENC_VGLOBAL 0x19, 0, %1, %2, %3, %4, %5
+%endmacro
 %macro G1250_GLOBAL_STORE_B32 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x1a)
     G1250_ENC_VGLOBAL 0x1a, 0, %1, %2, %3, %4, %5
 %endmacro
 %macro G1250_GLOBAL_STORE_B64 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x1b)
     G1250_ENC_VGLOBAL 0x1b, 0, %1, %2, %3, %4, %5
+%endmacro
+%macro G1250_GLOBAL_STORE_B8 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x18)
+    G1250_ENC_VGLOBAL 0x18, 0, %1, %2, %3, %4, %5
+%endmacro
+%macro G1250_GLOBAL_STORE_D16_HI_B16 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x25)
+    G1250_ENC_VGLOBAL 0x25, 0, %1, %2, %3, %4, %5
+%endmacro
+%macro G1250_GLOBAL_STORE_D16_HI_B8 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x24)
+    G1250_ENC_VGLOBAL 0x24, 0, %1, %2, %3, %4, %5
 %endmacro
 %macro G1250_GLOBAL_WB 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x2c)
     G1250_ENC_VGLOBAL 0x2c, %1, %2, 0, %3, %4, %5
@@ -855,6 +874,9 @@
 %endmacro
 %macro G1250_V_MBCNT_LO_U32_B32 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x31f)
     G1250_ENC_VOP3 0x31f, %1, %2, %3, %4, %5, %6
+%endmacro
+%macro G1250_V_MED3_NUM_F32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x231)
+    G1250_ENC_VOP3 0x231, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_MIN3_U32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x21b)
     G1250_ENC_VOP3 0x21b, %1, %2, %3, %4, %5, %6

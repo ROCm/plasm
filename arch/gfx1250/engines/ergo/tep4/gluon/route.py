@@ -11,8 +11,8 @@ the tile tables of `moe_gemm.py` (muse_spark's format):
   Meta[0]                    tile count
 
 Routing (DeepSeek-V3 style sigmoid top-k with a selection bias, no expert groups):
-  s = sigmoid(logits); pick the TOPK largest s + bias (ties: lowest id); w = s / sum(s over picks) * scale.
-  ASSUMPTION to check against the vLLM Ergo reference: bias only selects, weights renormalized, fp32 logits.
+  s = sigmoid(logits); pick the TOPK largest s + bias (ties: lowest id); w = bf16(s / sum(s over picks) * scale),
+  as HF transformers modeling_ergo.py ErgoTopKRouter (bias = e_score_correction_bias selects only; fp32 logits).
 
 A tile row's order is (token, k) ascending within each expert, so the tables equal hwtest's make_routing.
 """
@@ -66,7 +66,8 @@ def _ergo_topk(
         sel = gl.where(one, float("-inf"), sel)
         ids = gl.where(kk[None, :] == k, gl.convert_layout(idx, gl.SliceLayout(1, LK))[:, None], ids)
         ws = gl.where(kk[None, :] == k, gl.convert_layout(wk, gl.SliceLayout(1, LK))[:, None], ws)
-    ws = ws / gl.sum(ws, axis=1)[:, None] * scale
+    # HF modeling_ergo: w / (sum + 1e-20) * scale, returned as bf16 (.to(hidden dtype).float())
+    ws = (ws / (gl.sum(ws, axis=1)[:, None] + 1e-20) * scale).to(gl.bfloat16).to(gl.float32)
     rk = w * RB + gl.arange(0, RB, layout=gl.SliceLayout(1, LK))
     off = rk[:, None] * TOPK + kk[None, :]
     km = (rk < S)[:, None] & (kk[None, :] < TOPK)

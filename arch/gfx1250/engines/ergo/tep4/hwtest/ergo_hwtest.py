@@ -941,7 +941,7 @@ def route_ref(logits, bias, scale, rank, block_m, n_local=64):
     sel = s + bias[None, :]
     ids = np.argsort(-sel, axis=1, kind="stable")[:, :TOPK].astype(np.int32)
     w = np.take_along_axis(s, ids, 1)
-    w = w / w.sum(1, keepdims=True) * scale
+    w = bf16_round(w / (w.sum(1, keepdims=True) + 1e-20) * scale)
     local = np.where((ids >= rank * n_local) & (ids < (rank + 1) * n_local), ids - rank * n_local, -1)
     tile_e, tile_tok, tok_slot = [], [], np.full(ids.shape, -1, np.int32)
     for e in range(n_local):
@@ -1023,14 +1023,104 @@ def test_router(a, rng, block_m=32, S=448, rank=1):
     return bool(ok and ok_ids and ok_tab)
 
 
+QKV = {  # kernel -> (page, rope, fp8 KV)
+    "ergo_qkv_global_fp8kv_p128": (128, False, True),
+    "ergo_qkv_swa_bf16kv_p64": (64, True, False),
+}
+
+
+def test_qkv(a, kname, rng, M=448, nb=64):
+    """QKV projection + q/k RMSNorm (+ GPT-J RoPE) + paged KV write, against numpy (HF modeling_ergo math):
+    the Q output, every written K/V element of the shuffled cache, and untouched cache rows."""
+    page, rope, fp8 = QKV[kname]
+    HQ, HK, D, K_ = 16, 2, 128, 8192
+    N = (HQ + 2 * HK) * D
+    bm, bn, split = dense_geom(kname)
+    x = bf16_encode(rng.standard_normal((M, K_)) * 0.5)
+    w = bf16_encode(rng.standard_normal((N, K_)) / math.sqrt(K_))
+    qn = (1 + 0.2 * rng.standard_normal(D)).astype(np.float32)
+    kn = (1 + 0.2 * rng.standard_normal(D)).astype(np.float32)
+    pos = rng.integers(0, 200_000, M)
+    inv = 1e6 ** (-np.arange(0, D, 2) / D)
+    ang = pos[:, None].astype(np.float64) * inv[None, :]
+    cos, sin = np.cos(ang).astype(np.float32), np.sin(ang).astype(np.float32)
+    slot = rng.permutation(nb * page)[:M].astype(np.int32)
+    slot[5] = -1  # a padding row: no KV write
+    kinv, vinv = 1.0 / 0.25, 1.0 / 0.5
+    edt, esz = (np.uint8, 1) if fp8 else (np.uint16, 2)
+    csz = nb * HK * D * page * esz
+    sp = Spec(a.work, kname)
+    for n_, arr in (("x", x), ("w", w), ("qn", qn), ("kn", kn), ("cos", cos), ("sin", sin), ("slot", slot)):
+        sp.buf(n_, arr)
+    sp.buf("q", nbytes=M * HQ * D * 2, u16=0x7FC0)
+    sp.buf("kc", nbytes=csz, fill=0x5A)
+    sp.buf("vc", nbytes=csz, fill=0x5A)
+    tiles = -(-M // bm) * (N // bn)
+    sp.buf("part", nbytes=tiles * split * bm * bn * 4)
+    sp.buf("cnt", nbytes=tiles * 4)
+    args = {"QOut": "q", "KCache": "kc", "VCache": "vc", "X": "x", "W": "w", "QNormW": "qn", "KNormW": "kn"}
+    args.update({"Cos": "cos", "Sin": "sin", "Slot": "slot", "Part": "part", "Cnt": "cnt", "M": M})
+    args.update({"k_inv_scale": kinv, "v_inv_scale": vinv})
+    sp.dispatch(kname, a.build, [tiles * split], args)
+    sp.dump("q", np.uint16, (M, HQ, D))
+    sp.dump("kc", edt, (nb, HK, D * page))
+    sp.dump("vc", edt, (nb, HK, D * page))
+    if a.time:
+        copies = 8
+        for c in range(1, copies):
+            sp.buf(f"w{c}", nbytes=N * K_ * 2, u16=0x3C00)
+        sp.dispatch(
+            kname, a.build, [tiles * split], args, (copies + 5, 50), {"W": ["w"] + [f"w{c}" for c in range(1, copies)]}
+        )
+    out = sp.run(a.krun, a.dry_run)
+    if out is None:
+        return True
+    y = bf16_round(bf16_decode(x) @ bf16_decode(w).T).reshape(M, HQ + 2 * HK, D)
+
+    def norm(v, wt):
+        return bf16_round(v / np.sqrt((v * v).mean(-1, keepdims=True) + 1e-12) * wt)
+
+    def rot(v):
+        if not rope:
+            return v
+        e, o = v[..., 0::2], v[..., 1::2]
+        c, s_ = cos.astype(np.float64)[:, None, :], sin.astype(np.float64)[:, None, :]
+        r = np.empty_like(v)
+        r[..., 0::2], r[..., 1::2] = e * c - o * s_, o * c + e * s_
+        return bf16_round(r)
+
+    q_ref = rot(norm(y[:, :HQ], qn))
+    k_ref = rot(norm(y[:, HQ : HQ + HK], kn))
+    v_ref = y[:, HQ + HK :]
+    ok = check(f"{kname} q", bf16_decode(out["q"]), q_ref, 2e-2, 2e-2)
+    X_ = 16 if fp8 else 8
+    dec = (lambda c: e4m3_decode(c)) if fp8 else bf16_decode
+    kc = out["kc"].reshape(nb, HK, D // X_, page, X_)
+    vc = out["vc"].reshape(nb, HK, page // X_, D, X_)
+    live = slot >= 0
+    b_, r_ = slot[live] // page, slot[live] % page
+    got_k = dec(kc[b_, :, :, r_, :].reshape(-1, HK, D))
+    got_v = dec(vc[b_, :, r_ // X_, :, r_ % X_].reshape(-1, HK, D))
+    ks, vs = (1 / kinv, 1 / vinv) if fp8 else (1.0, 1.0)
+    tol = (0.07, 0.07) if fp8 else (2e-2, 2e-2)
+    ok &= check(f"{kname} K cache", got_k * ks, k_ref[live], tol[0] * 4 * ks, tol[1])
+    ok &= check(f"{kname} V cache", got_v * vs, v_ref[live], tol[0] * 4 * vs, tol[1])
+    untouched = np.ones(nb * page, bool)
+    untouched[slot[live]] = False
+    ub, ur = np.nonzero(untouched.reshape(nb, page))
+    keep = np.array_equal(kc[ub, :, :, ur, :], np.full_like(kc[ub, :, :, ur, :], 0x5A if fp8 else 0x5A5A))
+    print(f"  {'PASS' if keep else 'FAIL'} untouched cache rows unchanged ({len(ub)} rows)")
+    return bool(ok and keep)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default=str(TEP4 / "build"), help="directory with <kernel>.bin and krun")
     ap.add_argument("--krun", help="runner (default: <build>/krun)")
     ap.add_argument(
         "--only",
-        default="moe,boundary,attn,swa,dense,router",
-        help="comma list of moe, boundary, attn, swa, dense, router (checks) and perf_moe, perf_attn, perf_dense (timing only)",
+        default="moe,boundary,attn,swa,dense,router,qkv",
+        help="comma list of moe, boundary, attn, swa, dense, router, qkv (checks) and perf_moe, perf_attn, perf_dense (timing only)",
     )
     ap.add_argument("--rows", type=int, default=448, help="perf_moe: verify rows a step (c x 7)")
     ap.add_argument("--seqs", type=int, default=64, help="perf_attn: sequences (a multiple of 16)")
@@ -1066,6 +1156,10 @@ def main():
         for bmr in (16, 32):
             print(f"[router + route m{bmr}]")
             results[f"router_m{bmr}"] = test_router(a, rng, bmr)
+    if "qkv" in want:
+        for kname in QKV:
+            print(f"[{kname}]")
+            results[kname] = test_qkv(a, kname, rng)
     if "swa" in want:
         print("[sliding-window attention page 64]")
         results["swa_p64"] = test_swa(a, rng)

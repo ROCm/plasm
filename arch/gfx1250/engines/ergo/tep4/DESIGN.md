@@ -34,13 +34,13 @@ started.
 
 | # | Kernel | Source | Status |
 | - | ------ | ------ | ------ |
-| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | `dense_gemm.py` (`ergo_dense_qkv`, bf16 out); epilogue (one 128-column tile = one head) not written: needs the vLLM Ergo reference for norm/RoPE details | GEMM C, T; epilogue todo |
+| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | `qkv_gemm.py`: `ergo_qkv_global_fp8kv_p128` (NoPE, FP8 KV) and `ergo_qkv_swa_bf16kv_p64` (GPT-J RoPE, BF16 KV); one 128-column tile = one head; math from HF `modeling_ergo.py`; cos/sin per row from the host (float64) | C, T (32.2 / 32.5 us) |
 | 2a | Verify attention, global layers: BF16 Q x FP8 KV (A16W8), split-KV | `attn_verify.py` = aiter `unified_attention_3d` + host work list | C, T |
 | 2b | Split-KV merge (one a page size: it sizes segments from the page) | aiter `reduce_segments_split_rebalance_gluon` | C, T |
 | 2c | Verify attention, SWA layers (window 512, BF16 KV) | `attn_swa.py` = aiter `unified_attention_2d` without the hidden grid-size kernarg (`make_attn2d_fork.py`); 2-D grid (KV head, q block) | C, T |
 | 3 | wo GEMM BF16 -> bf16 partial -> owner inbox | `dense_gemm.py` EPI 3 (`ergo_dense_wo`) | C, T (local inboxes) |
 | 4 | Attention boundary (poll RS, post-attn norm, residual mix, ffn_norm, AG push) | `boundary.py::_ergo_boundary` (HAS_SHARED=False) | C, T |
-| 5 | AG consume + MXFP8 quant of x + router logits + sigmoid/bias top-8 + tile bucketing | logits: `dense_gemm.py` (`ergo_dense_router`, fp32); `route.py`: `ergo_route_topk` (16 rows a workgroup: top-8, weights, ranks, histograms) + `ergo_route_bucket_m16/m32` (one workgroup: `moe_gemm.py` tile tables). Routing math (bias selects only, weights renormalized x 2.828) to confirm against the vLLM reference. AG consume + MXFP8 quant of x: todo | logits/top-k/bucket C, T (9 + 7.4 + 7.3 us at S = 448) |
+| 5 | AG consume + MXFP8 quant of x + router logits + sigmoid/bias top-8 + tile bucketing | logits: `dense_gemm.py` (`ergo_dense_router`, fp32); `route.py`: `ergo_route_topk` (16 rows a workgroup: top-8, weights, ranks, histograms) + `ergo_route_bucket_m16/m32` (one workgroup: `moe_gemm.py` tile tables). Routing math = HF `ErgoTopKRouter` (bias selects only, weights renormalized x 2.828, rounded to bf16). AG consume + MXFP8 quant of x: todo | logits/top-k/bucket C, T (9 + 7.4 + 7.3 us at S = 448) |
 | 6 | Shared expert up/relu^2/down, BF16 (the checkpoint's dtype) | `dense_gemm.py` EPI 1 / EPI 3 (`ergo_dense_shup`, `ergo_dense_shdn`; down pushes to the owner inbox) | C, T |
 | 7 | Expert up: gather MXFP8 x, MXFP4 W_up, relu^2, MXFP8 out | `moe_gemm.py` (GATHER, RELU2_MX_OUT) | C (8 configs), T |
 | 8 | Expert down: MXFP8 inter, MXFP4 W_dn, bf16 tile rows | `moe_gemm.py` | C (8 configs), T |
@@ -67,7 +67,13 @@ Once a step: embedding, layer 0 dense ReLU^2 FFN (BF16, TP4), final norm, LM
 head (vocab parallel, full fp32 logits for temperature 1.0 / top-p 0.99), and
 the 5-layer BF16 DSpark drafter (TP4).
 
-### Numerics (match vLLM's Ergo reference)
+### Numerics (match the Ergo reference: HF transformers `models/ergo/modeling_ergo.py`, SGLang `models/ergo.py`)
+
+* RMSNorm: `x / sqrt(mean(x^2) + 1e-12) * w`, fp32, weight used as is (not 1 + w).
+* Layers 3, 7, ..., 63 (0-based) are global (NoPE, FP8 KV); the rest sliding window: 512 keys including the
+  current one, GPT-J interleaved RoPE, theta 1e6. No extra global attention scale (config null).
+* Residual mix `sigmoid(s) * norm(branch) + sqrt(1 - sigmoid(s)^2) * residual` (`BranchC`, `ResidC` of the
+  boundary kernel, precomputed from `post_*_residual.scale`). Embedding held fp32, no scaling; no logit softcap.
 
 * Expert activations: MXFP8, scale = ceil_pow2(amax / 448), code >= 1 (the
   mono `e8m0` rule), e4m3 RNE.
