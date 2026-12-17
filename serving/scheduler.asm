@@ -34,6 +34,7 @@ extern kv_hybrid_evict_swa_window
 
 extern radix_match_prefix
 extern radix_insert
+extern radix_insert_resume
 extern radix_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
@@ -148,6 +149,7 @@ sched_release_slot_pages:
     mov     dword [rbp + SchedReq.n_pages_alloc], 0
     mov     dword [rbp + SchedReq.radix_hit_pages], 0
     mov     dword [rbp + SchedReq.committed_pages], 0
+    mov     qword [rbp + SchedReq.radix_cursor_tail], 0
 
     add     rsp, 8
     pop     r15
@@ -408,7 +410,7 @@ sched_finish_slot:
     mov     rdi, [r12 + Scheduler.radix]
     mov     rsi, [rbp + SchedReq.tok_buf_ptr]
     mov     edx, [rbp + SchedReq.seq_len]
-    call    radix_insert
+    call    sched_radix_append
     cmp     eax, 0
     jl      .do_release
     or      dword [rbp + SchedReq.flags], REQ_FLAG_RADIX_COMMIT
@@ -601,6 +603,7 @@ sched_submit_req:
     mov     [r10 + SchedReq.tok_buf_ptr], rdx
     mov     qword [r10 + SchedReq.admit_step], 0
     mov     dword [r10 + SchedReq.committed_pages], 0
+    mov     qword [r10 + SchedReq.radix_cursor_tail], 0
 
     inc     dword [rdi + Scheduler.n_waiting]
     pop     rax                             ; return slot_idx
@@ -1007,6 +1010,7 @@ sched_build_batch:
     mov     [rbp + SchedReq.radix_tail_node], eax
     mov     [rbp + SchedReq.n_pages_alloc], r14d
     mov     [rbp + SchedReq.committed_pages], r14d
+    mov     qword [rbp + SchedReq.radix_cursor_tail], 0
 
     mov     eax, r14d
     shl     eax, KV_PAGE_SHIFT              ; hit_toks = hit_pages * 16
@@ -1305,7 +1309,7 @@ sched_step_complete:
     jz      .pref_commit
     mov     rsi, [rsp + 0x08]
     mov     edx, [rbp + SchedReq.seq_len]
-    call    kv_hybrid_evict_swa_window
+    call    sched_swa_advance
     mov     eax, eax
     add     [r12 + Scheduler.stat_swa_evicted], rax
 
@@ -1324,7 +1328,7 @@ sched_step_complete:
     mov     edx, [rbp + SchedReq.seq_len]
     mov     rcx, [rsp + 0x00]
     mov     r8,  [rsp + 0x08]
-    call    radix_insert
+    call    sched_radix_append
     cmp     eax, 0
     jl      .pref_check_done
     mov     eax, [rbp + SchedReq.seq_len]
@@ -1400,7 +1404,7 @@ sched_step_complete:
     jz      .dec_commit
     mov     rsi, [rsp + 0x08]
     mov     edx, [rbp + SchedReq.seq_len]
-    call    kv_hybrid_evict_swa_window
+    call    sched_swa_advance
     mov     eax, eax
     add     [r12 + Scheduler.stat_swa_evicted], rax
 
@@ -1419,7 +1423,7 @@ sched_step_complete:
     mov     edx, [rbp + SchedReq.seq_len]
     mov     rcx, [rsp + 0x00]
     mov     r8,  [rsp + 0x08]
-    call    radix_insert
+    call    sched_radix_append
     cmp     eax, 0
     jl      .dec_check_done
     mov     eax, [rbp + SchedReq.seq_len]
@@ -1491,5 +1495,53 @@ sched_cancel_req:
     inc     dword [rdi + Scheduler.n_finished_total]
 .done:
     ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: same ABI as radix_insert, plus rbp = current SchedReq*.
+; Resumes from the request's cached leaf cursor when no tree eviction has
+; occurred since the last commit. Cached admissions start with an empty cursor
+; so the first commit performs a full walk (handling any SWA refill).
+; ----------------------------------------------------------------------------
+sched_radix_append:
+    xor     r9d, r9d
+    mov     eax, [rbp + SchedReq.radix_cursor_tail]
+    test    eax, eax
+    jz      .insert
+    mov     r10d, [rbp + SchedReq.radix_cursor_epoch]
+    ; Full 64-bit compare invalidates reuse on any eviction and safely
+    ; disables cursor reuse after 2^32 lifetime evictions.
+    cmp     r10, [rdi + RadixTree.stat_evictions]
+    jne     .insert
+    mov     r9d, [rbp + SchedReq.committed_pages]
+    shl     r9, 32
+    or      r9, rax
+.insert:
+    push    rdi
+    call    radix_insert_resume
+    pop     rdi
+    ; Failure (-1) stores 0, clearing the cursor even after partial insertion.
+    lea     ecx, [rax + 1]
+    mov     [rbp + SchedReq.radix_cursor_tail], ecx
+    mov     ecx, [rdi + RadixTree.stat_evictions]
+    mov     [rbp + SchedReq.radix_cursor_epoch], ecx
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal helper: same ABI as kv_hybrid_evict_swa_window, plus rbp = SchedReq*.
+; Once a commit cursor is active, all pages strictly below
+; committed_pages - ceil(KV_SWA_WINDOW_DEFAULT / KV_PAGE_SIZE) are already null.
+; Shift both the block-table pointer and seq_len by the same number of pages to
+; preserve exact release order and partial-tail handling.
+; ----------------------------------------------------------------------------
+sched_swa_advance:
+    cmp     dword [rbp + SchedReq.radix_cursor_tail], 0
+    je      kv_hybrid_evict_swa_window
+    mov     eax, [rbp + SchedReq.committed_pages]
+    sub     eax, ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) >> KV_PAGE_SHIFT)
+    jbe     kv_hybrid_evict_swa_window
+    lea     rsi, [rsi + rax*4]
+    shl     eax, KV_PAGE_SHIFT
+    sub     edx, eax
+    jmp     kv_hybrid_evict_swa_window
 
 section .note.GNU-stack noalloc noexec nowrite progbits

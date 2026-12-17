@@ -613,6 +613,12 @@ radix_match_prefix:
 ; Returns eax = leaf_node_id (>= 0), or -1 if n_tokens < 16 or node pool full.
 ; ----------------------------------------------------------------------------
 radix_insert:
+    xor     r9d, r9d
+; Internal scheduler entry. The immutable prefix has already been inserted
+; and there has been no eviction since. r9 = (page_count << 32) | (id + 1).
+; A zero cursor uses the standard root walk. No new pin or allocation.
+global radix_insert_resume
+radix_insert_resume:
     push    rbx
     push    rbp
     push    r12
@@ -646,6 +652,22 @@ radix_insert:
     mov     r14d, RADIX_NULL                ; parent_idx
     mov     r15, RADIX_FNV_OFFSET           ; parent_hash
     xor     ebx, ebx                        ; p = 0
+    test    r9d, r9d
+    jz      .ins_loop
+    lea     r14d, [r9 - 1]
+    shr     r9, 32
+    mov     ebx, r9d
+    mov     rax, r14
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    mov     r15, [rax + RadixNode.block_hash]
+    ; Skipped ancestors have children and cannot be on the leaf LRU.
+    ; Touch the cursor node even when insertion fails or no suffix remains.
+    mov     rcx, [rsp + 0x10]
+    mov     [rax + RadixNode.last_access_step], rcx
+    mov     rdi, r12
+    mov     esi, r14d
+    call    radix_lru_touch
 
 .ins_loop:
     cmp     ebx, [rsp + 0x18]
@@ -1052,6 +1074,14 @@ radix_evict_lru:
     mov     rax, rcx
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
+    ; Internal-node timestamps are lazy (logical value = subtree maximum).
+    ; Propagate the maximum before removing a child so a parent returning
+    ; to leaf status carries its exact logical timestamp.
+    mov     rdx, [rbp + RadixNode.last_access_step]
+    cmp     [rax + RadixNode.last_access_step], rdx
+    jae     .stamp_ok
+    mov     [rax + RadixNode.last_access_step], rdx
+.stamp_ok:
     dec     dword [rax + RadixNode.child_cnt]
     jnz     .evict_loop                     ; parent still has other children
 
