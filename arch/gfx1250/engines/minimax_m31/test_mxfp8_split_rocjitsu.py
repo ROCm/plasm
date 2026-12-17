@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.rocjitsu.harness import RocjitsuKFD
+from tests.rocjitsu.harness import RocjitsuKFD, in_mirage_session
 
 HERE = Path(__file__).resolve().parent
 BUILD = HERE / "build"
@@ -86,11 +86,18 @@ def test_loader_mxfp8_panel_packer_layout():
             np.testing.assert_array_equal(s_out, s_ref)
 
 
+def test_rocjitsu_test_skips_without_mirage(monkeypatch):
+    """Ensure the ROCjitsu test skips outside a Mirage session without opening /dev/kfd."""
+    monkeypatch.delenv("MIRAGE_SESSION", raising=False)
+    with pytest.raises(pytest.skip.Exception):
+        test_mxfp8_split_packed_wide_and_guards_rocjitsu()
+
+
 def test_mxfp8_split_packed_wide_and_guards_rocjitsu():
     """Verify loader-packed 32-col wide linear, 16-col M=8 verify, SwiGLU gate+up,
     UNROLL=2 K=6144 guard + parity, and row-major non-multiple-of-16 M=28 tail guard."""
-    if os.environ.get("MIRAGE_SESSION_ID") is None and not Path("/dev/kfd").exists():
-        pytest.skip("Run inside Mirage with the in-process ROCjitsu emulator")
+    if not in_mirage_session():
+        pytest.skip("Requires a Mirage ROCjitsu session")
 
     rng = np.random.default_rng(202602)
     M_pad, N_g, K_g = 48, 64, 2048
