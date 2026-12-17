@@ -1097,7 +1097,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride!)
     R4_S_LSHL_B32        41, 18, R_IMM(10)          ; s41 = page_bytes = 16 * kv_stride (2048B for TP8)
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     27, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
     R4_S_MOV_B32_LIT     28, 0x05040100             ; perm sel: combine two u16 pairs
     R4_S_MOV_B32_LIT     29, 0xFF800000             ; -inf
     R4_S_MOV_B32_LIT     63, 0x7FFFFFFF             ; abs mask
@@ -3554,7 +3554,6 @@ times (256 - 64) db 0
 %else
     R4_V_ADD_NC_U32_E32  4, 102, 2                  ; K read base
     R4_V_ADD_NC_U32_E32  117, 102, 3                  ; scales read base (v117: v1 stays the bpermute addr)
-    R4_V_ADD_NC_U32_E32  6, 102, 29                 ; V operand base
 %ifdef P7X_PK
     ; ZC: QK WMMAs with C = inline 0 instead of 16 v_mov zeroes (+0 either way: bit-exact)
     R4_DS_LOAD_B128      72, 4, 0
@@ -3579,6 +3578,7 @@ times (256 - 64) db 0
     G1250_V_WMMA_F32_16X16X64_FP8 64, 72, 16, 64
     G1250_V_WMMA_F32_16X16X64_FP8 88, 80, 16, 88
 %endif
+    R4_V_ADD_NC_U32_E32  6, 102, 29                 ; V operand base (also 1-VALU WMMA WAR gap)
     ; k_scale keys 8h..8h+7 -> S0 (HEAD: bpermute of k_scale[lane]; same values)
     R4_DS_LOAD_B128      80, 117, 0
     R4_DS_LOAD_B128      84, 117, 16
