@@ -3,7 +3,7 @@
 import sys
 
 import paths  # sets sys.path for compile_util
-from boundary import _ergo_boundary, _ergo_moe_combine
+from boundary import _ergo_boundary, _ergo_embed, _ergo_moe_combine
 from compile_util import F32, Ptr, compile_kernel, print_summary
 
 BUILD = paths.BUILD
@@ -31,6 +31,23 @@ def combine_args(block_m):
 
 
 CASES = {
+    # embedding gather (table bf16, replicated on every rank) + layer-0 attention_norm + all-gather push
+    "ergo_embed": (
+        _ergo_embed,
+        dict(
+            Tok=Ptr("i32"),
+            Emb=Ptr("bf16", big=True),
+            Residual=Ptr("fp32"),
+            NextW=Ptr("fp32"),
+            **{f"XG{i}": Ptr("i16", big=True) for i in range(4)},
+            rows_per_rank=112,
+            my_rank=0,
+            eps=F32(1e-12),
+            H=H,
+            num_warps=8,
+        ),
+        8,
+    ),
     # one combine a tile height: the slot -> tile map divides by BLOCK_M (pair with the expert GEMMs)
     # 16 warps: MI455X 2026-12-17, S = 448: 8 warps 17.9 us, 16 warps 12.4 us, 32 warps 23.6 us
     "ergo_moe_combine_m16": (_ergo_moe_combine, combine_args(16), 16),

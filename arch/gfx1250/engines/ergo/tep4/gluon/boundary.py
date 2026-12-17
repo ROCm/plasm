@@ -172,3 +172,37 @@ def _ergo_boundary(
     gl.store(XG1 + t * H + col, x, cache_modifier=".wt")
     gl.store(XG2 + t * H + col, x, cache_modifier=".wt")
     gl.store(XG3 + t * H + col, x, cache_modifier=".wt")
+
+
+@gluon.jit(do_not_specialize=["rows_per_rank", "my_rank"])
+def _ergo_embed(
+    Tok,
+    Emb,
+    Residual,
+    NextW,
+    XG0,
+    XG1,
+    XG2,
+    XG3,
+    rows_per_rank,
+    my_rank,
+    eps,
+    H: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """One program an owned row (rank o owns rows [o R, (o + 1) R)): residual = fp32 embedding row (HF/SGLang
+    hold the table in fp32, no scaling), x = bf16(rmsnorm(residual) * attention_norm of layer 0) -> row t
+    of every rank's x inbox (the all-gather, Lamport -0.0 sanitized), as _ergo_boundary's tail."""
+    r = gl.program_id(0)
+    t = (my_rank * rows_per_rank + r).to(gl.int64)
+    L: gl.constexpr = gl.BlockedLayout([H // (32 * num_warps)], [32], [num_warps], [0])
+    col = gl.arange(0, H, layout=L)
+    tok = gl.load(Tok + t).to(gl.int64)
+    residual = gl.load(Emb + tok * H + col).to(gl.float32)
+    gl.store(Residual + r.to(gl.int64) * H + col, residual)
+    rstd = gl.rsqrt(gl.sum(residual * residual, axis=0) / H + eps)
+    x = _sanitize((residual * rstd * gl.load(NextW + col)).to(gl.bfloat16))
+    gl.store(XG0 + t * H + col, x, cache_modifier=".wt")
+    gl.store(XG1 + t * H + col, x, cache_modifier=".wt")
+    gl.store(XG2 + t * H + col, x, cache_modifier=".wt")
+    gl.store(XG3 + t * H + col, x, cache_modifier=".wt")

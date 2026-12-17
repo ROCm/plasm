@@ -1113,14 +1113,82 @@ def test_qkv(a, kname, rng, M=448, nb=64):
     return bool(ok and keep)
 
 
+def test_ag(a, rng, mx, S=448):
+    """All-gather consume: an inbox whose rows have all arrived (no -0.0) -> clean bf16 rows (+ MXFP8 with
+    e8m0 block scales), and the inbox reset to -0.0. Single GPU, so the poll finds every row on its first
+    read; the cross-GPU path is the 4-GPU transport test's job."""
+    kname = "ergo_ag_consume_mx" if mx else "ergo_ag_consume"
+    xb = bf16_sanitize(bf16_encode(rng.standard_normal((S, H)) * np.exp(rng.standard_normal((S, 1)))))
+    sp = Spec(a.work, kname)
+    sp.buf("xg", xb)
+    sp.buf("xo", nbytes=S * H * 2, fill=0x7F)
+    args = {"XG": "xg", "XOut": "xo", "S": S}
+    if mx:
+        sp.buf("xq", nbytes=S * H, fill=0x7F)
+        sp.buf("xs", nbytes=S * H // 32, fill=0x7F)
+        args.update({"XQ": "xq", "XS": "xs"})
+    sp.dispatch(kname, a.build, [S * (H // 2048)], args)
+    for n_, dt, sh in (("xg", np.uint16, (S, H)), ("xo", np.uint16, (S, H))) + (
+        (("xq", np.uint8, (S, H)), ("xs", np.uint8, (S, H // 32))) if mx else ()
+    ):
+        sp.dump(n_, dt, sh)
+    out = sp.run(a.krun, a.dry_run)
+    if out is None:
+        return True
+    ok = bool(np.array_equal(out["xo"], xb)) and bool((out["xg"] == SENT).all())
+    print(f"  {'PASS' if ok else 'FAIL'} {kname}: bf16 rows copied bit-exact, inbox reset to -0.0")
+    if mx:
+        q, e = mxfp8_quant(bf16_decode(xb))
+        okq = bool(np.array_equal(out["xs"], e)) and bool(np.array_equal(out["xq"], q))
+        if not okq:
+            print(f"    scales equal {np.mean(out['xs'] == e):.6f}, codes equal {np.mean(out['xq'] == q):.6f}")
+        print(f"  {'PASS' if okq else 'FAIL'} {kname}: MXFP8 codes and scales equal numpy's")
+        ok &= okq
+    return ok
+
+
+def test_embed(a, rng, my_rank=2, R=112, vocab=4096):
+    """Embedding gather of this rank's owned rows + layer-0 attention_norm + push to the 4 x inboxes (local
+    here): residual = fp32 row, x = bf16(rmsnorm(residual) * w), -0.0 sanitized. A small table (the kernel
+    does not depend on the vocabulary size)."""
+    S = 4 * R
+    tok = rng.integers(0, vocab, S).astype(np.int32)
+    emb = bf16_encode(rng.standard_normal((vocab, H)) * 0.02)
+    w = (1 + 0.1 * rng.standard_normal(H)).astype(np.float32)
+    sp = Spec(a.work, "embed")
+    sp.buf("tok", tok)
+    sp.buf("emb", emb)
+    sp.buf("w", w)
+    sp.buf("res", nbytes=R * H * 4, fill=0xFF)
+    for i in range(4):
+        sp.buf(f"xg{i}", nbytes=S * H * 2, u16=SENT)
+    args = {"Tok": "tok", "Emb": "emb", "Residual": "res", "NextW": "w", "rows_per_rank": R, "my_rank": my_rank}
+    args.update({"eps": 1e-12, **{f"XG{i}": f"xg{i}" for i in range(4)}})
+    sp.dispatch("ergo_embed", a.build, [R], args)
+    sp.dump("res", np.float32, (R, H))
+    for i in range(4):
+        sp.dump(f"xg{i}", np.uint16, (S, H))
+    out = sp.run(a.krun, a.dry_run)
+    if out is None:
+        return True
+    rows = slice(my_rank * R, (my_rank + 1) * R)
+    res_ref = bf16_decode(emb[tok[rows]])
+    ok = check("embed residual (fp32)", out["res"].astype(np.float64), res_ref, 0, 0)
+    x_ref = bf16_round(res_ref / np.sqrt((res_ref**2).mean(1, keepdims=True) + 1e-12) * w)
+    for i in range(4):
+        ok &= check(f"embed x push to inbox {i}", bf16_decode(out[f"xg{i}"][rows]), x_ref, 1e-2, 1e-2)
+        ok &= bool((np.delete(out[f"xg{i}"], np.r_[rows], 0) == SENT).all())
+    return bool(ok)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default=str(TEP4 / "build"), help="directory with <kernel>.bin and krun")
     ap.add_argument("--krun", help="runner (default: <build>/krun)")
     ap.add_argument(
         "--only",
-        default="moe,boundary,attn,swa,dense,router,qkv",
-        help="comma list of moe, boundary, attn, swa, dense, router, qkv (checks) and perf_moe, perf_attn, perf_dense (timing only)",
+        default="moe,boundary,attn,swa,dense,router,qkv,ag,embed",
+        help="comma list of moe, boundary, attn, swa, dense, router, qkv, ag, embed (checks) and perf_moe, perf_attn, perf_dense (timing only)",
     )
     ap.add_argument("--rows", type=int, default=448, help="perf_moe: verify rows a step (c x 7)")
     ap.add_argument("--seqs", type=int, default=64, help="perf_attn: sequences (a multiple of 16)")
@@ -1156,6 +1224,13 @@ def main():
         for bmr in (16, 32):
             print(f"[router + route m{bmr}]")
             results[f"router_m{bmr}"] = test_router(a, rng, bmr)
+    if "embed" in want:
+        print("[embedding + attention_norm + all-gather push]")
+        results["embed"] = test_embed(a, rng)
+    if "ag" in want:
+        for mx in (False, True):
+            print(f"[all-gather consume{' + MXFP8' if mx else ''}]")
+            results[f"ag{'_mx' if mx else ''}"] = test_ag(a, rng, mx)
     if "qkv" in want:
         for kname in QKV:
             print(f"[{kname}]")

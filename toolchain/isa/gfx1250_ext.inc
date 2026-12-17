@@ -5,11 +5,12 @@
 ; Field layouts were read off `llvm-mc -mcpu=gfx1250 -show-encoding` (AMD LLVM 24);
 ; every macro is exercised by these kernels, which reassemble byte-identical to the
 ; Gluon/Triton gfx1250 compiler output:
-;   ergo_attn_reduce_s64_p128, ergo_attn_reduce_s64_p64, ergo_attn_swa_bf16kv_p64
-;   ergo_attn_verify_fp8kv_p128, ergo_attn_verify_fp8kv_p64, ergo_boundary_attn
-;   ergo_boundary_moe, ergo_dense_l0dn, ergo_dense_l0up
-;   ergo_dense_lmhead, ergo_dense_qkv, ergo_dense_router
-;   ergo_dense_shdn, ergo_dense_shup, ergo_dense_wo
+;   ergo_ag_consume, ergo_ag_consume_mx, ergo_attn_reduce_s64_p128
+;   ergo_attn_reduce_s64_p64, ergo_attn_swa_bf16kv_p64, ergo_attn_verify_fp8kv_p128
+;   ergo_attn_verify_fp8kv_p64, ergo_boundary_attn, ergo_boundary_moe
+;   ergo_dense_l0dn, ergo_dense_l0up, ergo_dense_lmhead
+;   ergo_dense_qkv, ergo_dense_router, ergo_dense_shdn
+;   ergo_dense_shup, ergo_dense_wo, ergo_embed
 ;   ergo_moe_combine_m16, ergo_moe_combine_m32, ergo_moe_dn_m16_n128_k512_b2
 ;   ergo_moe_dn_m16_n128_k512_b3, ergo_moe_dn_m16_n256_k256_b3, ergo_moe_dn_m16_n256_k512_b2
 ;   ergo_moe_dn_m32_n128_k512_b2, ergo_moe_dn_m32_n128_k512_b3, ergo_moe_dn_m32_n256_k256_b3
@@ -865,6 +866,9 @@
 %endmacro
 %macro G1250_V_MAX3_NUM_F32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x22a)
     G1250_ENC_VOP3 0x22a, %1, %2, %3, %4, %5, %6
+%endmacro
+%macro G1250_V_MAX_NUM_F32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x116)
+    G1250_ENC_VOP3 0x116, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_MAXIMUM3_F32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x22e)
     G1250_ENC_VOP3 0x22e, %1, %2, %3, %4, %5, %6
