@@ -212,6 +212,12 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_GQA_EXTEND_FP8       CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_STATIC_GATE_INIT     CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_LAMP_AR1HOP_ATTN_4WG_SG_TP4 CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_LAMP_AG_POSTFFN_4WG_SG_PK_TP4 CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -420,6 +426,9 @@ s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
 s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
 s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
+%ifdef MS_SPX_TP4
+s_env_static_gate:  db 'PLASM_STATIC_GATE=',0
+%endif
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -443,6 +452,9 @@ kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
 kn_gqa_decode_shkv_fp8: db 'k_cb_gqa_decode_shkv_fp8.bin',0
 kn_gqa_merge_par_bf16:  db 'k_cb_gqa_splitkv_merge_par_bf16.bin',0
 kn_gqa_extend_fp8:      db 'k_cb_gqa_extend_fp8.bin',0
+kn_sg_init:         db 'k_cb_static_gate_init.bin',0
+kn_ck78_4wg_sg:     db 'k_cb_lamp_ar1hop_attn_tail_4wg_sg_tp4.bin',0
+kn_ck79_4wg_sg_pk:  db 'k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tp4.bin',0
 %endif
 
 cb_kname_tbl:
@@ -474,6 +486,7 @@ cb_kname_tbl:
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
     dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16, kn_gqa_extend_fp8
+    dq kn_sg_init, kn_ck78_4wg_sg, kn_ck79_4wg_sg_pk
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -502,6 +515,12 @@ cb_kv_scale_base:   resq CB_MAX_GPUS ; 248 MiB/GPU FP8 KV scale pool (62L x 2 x 
 cb_fp8_kv_enabled:  resd 1           ; 1 = OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV
 cb_ssq_slot:        resd 1           ; 3-slot ring (0..2) for 4-WG L2 Lamport sum_sq exchange
 cb_4wg_enabled:     resd 1           ; 1 (default on TP4) = fused 1-hop AR/AG collectives (PLASM_CB_4WG=0 to disable)
+%ifdef MS_SPX_TP4
+cb_sg_enabled:      resd 1           ; 1 (default on TP4) = precomputed 64KiB static gate tables (PLASM_STATIC_GATE=0 to disable)
+cb_sg_ready:        resd 1           ; 1 once 62L x 2 x 65536B static gate tables precomputed on all 4 GPUs
+alignb 8
+cb_sg_tbl:          resq CB_MAX_GPUS ; 64KiB-aligned per-GPU VRAM base (62 * 2 * 65536 B = 8,126,464 B/GPU)
+%endif
 cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 MiB)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
@@ -1054,6 +1073,7 @@ cb_parse_fp8_kv_env:
 %ifdef MS_SPX_TP4
     mov     dword [cb_desc_vram_on], 1          ; default ON on TP4 (PLASM_CB_DESC_VRAM=0 to disable)
     mov     dword [cb_p7s_swa_on], 0            ; opt-in on TP4 (PLASM_CB_P7S_SWA=1 to enable; L2-resident SWA prefers 16-split zero-barrier)
+    mov     dword [cb_sg_enabled], 1            ; default ON on TP4 (PLASM_STATIC_GATE=0 to disable)
 %else
     mov     dword [cb_desc_vram_on], 0
     mov     dword [cb_p7s_swa_on], 0
@@ -1155,7 +1175,7 @@ cb_parse_fp8_kv_env:
     je      .env_p7s_swa_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_sg
     inc     r8d
     jmp     .env_p7s_swa_cmp
 .env_p7s_swa_match:
@@ -1165,6 +1185,33 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_p7s_swa_set:
     mov     [cb_p7s_swa_on], eax
+    jmp     .env_next
+.env_chk_sg:
+%ifdef MS_SPX_TP4
+    lea     rdx, [s_env_static_gate]
+    xor     r8d, r8d
+.env_sg_cmp:
+    cmp     r8d, 18
+    je      .env_sg_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_sg_cmp
+.env_sg_match:
+    cmp     byte [rsi + 18], '0'
+    jne     .env_sg_chk1
+    cmp     byte [rsi + 19], 0
+    jne     .env_next
+    mov     dword [cb_sg_enabled], 0
+    jmp     .env_next
+.env_sg_chk1:
+    cmp     byte [rsi + 18], '1'
+    jne     .env_next
+    cmp     byte [rsi + 19], 0
+    jne     .env_next
+    mov     dword [cb_sg_enabled], 1
+%endif
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -1526,6 +1573,19 @@ muse_cb_init:
     jmp     .gpu_lp
 
 .init_ok:
+%ifdef MS_SPX_TP4
+    mov     dword [cb_sg_ready], 0
+    cmp     dword [cb_sg_enabled], 0
+    je      .sg_init_skip
+    cmp     dword [cb_4wg_enabled], 0
+    je      .sg_init_skip
+    cmp     dword [g_n_gpus], 4
+    jne     .sg_init_skip
+    call    cb_sg_ensure_tables
+    test    eax, eax
+    js      .fail
+.sg_init_skip:
+%endif
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
     call    muse_print_str
@@ -1554,6 +1614,140 @@ muse_cb_init:
     pop     rbp
     pop     rbx
     ret
+
+%ifdef MS_SPX_TP4
+; ============================================================================
+; cb_sg_ensure_tables() -> eax = 0 or < 0
+; Allocates 64KiB-aligned 8,126,464 B (62L x 2 gates x 65,536 B = 7.75 MiB) per
+; GPU on TP4 and dispatches k_cb_static_gate_init.bin (496 dispatches total =
+; 4 GPUs x 62L x 2 gates, inv_temp = MS_INV_RES_TEMP_F32 = 0x40555555) followed
+; by a single kfd_mgpu_sync_all(). Idempotent once cb_sg_ready == 1.
+; ============================================================================
+cb_sg_ensure_tables:
+    cmp     dword [cb_sg_ready], 0
+    je      .do_sg
+    xor     eax, eax
+    ret
+.do_sg:
+    cmp     dword [g_n_gpus], 4
+    je      .sg_tp4
+    xor     eax, eax
+    ret
+.sg_tp4:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+
+    ; 1. Allocate 62 * 2 * 65536 + 65536 = 8,192,000 B VRAM per GPU and 64KiB-align base
+    xor     ebx, ebx
+.sg_alloc_lp:
+    cmp     ebx, 4
+    jge     .sg_enq_start
+    mov     edi, ebx
+    mov     rsi, (MS_N_LAYER * 2 * 65536 + 65536)
+    mov     edx, KFD_ALLOC_VRAM
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .sg_oom
+    add     rax, 65535
+    and     rax, ~65535
+    mov     [cb_sg_tbl + rbx*8], rax
+    inc     ebx
+    jmp     .sg_alloc_lp
+
+.sg_enq_start:
+    call    cb_reset_ka
+    xor     ebx, ebx
+.sg_g_lp:
+    cmp     ebx, 4
+    jge     .sg_sync
+    mov     edi, ebx
+    mov     esi, CK_STATIC_GATE_INIT
+    call    cb_get_kern
+    mov     r14, rax                ; r14 = k_cb_static_gate_init code VA
+    mov     r12, [cb_sg_tbl + rbx*8] ; r12 = 64KiB-aligned table base for GPU g
+    xor     r13d, r13d              ; il = 0..61
+.sg_l_lp:
+    cmp     r13d, MS_N_LAYER
+    jge     .sg_next_g
+    mov     edi, ebx
+    mov     esi, r13d
+    call    st_get_layer
+    mov     r15, rax                ; r15 = MuseLayer*
+
+    ; Gate 0: attn res_gate_attn -> table[il * 2 + 0]
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     rdx, r13
+    shl     rdx, 17                 ; il * 2 * 65536
+    add     rdx, r12
+    mov     [rax + 0x00], rdx       ; table_out
+    mov     rdx, [r15 + MuseLayer.res_gate_attn]
+    mov     [rax + 0x08], rdx       ; gate_w_bf16
+    mov     dword [rax + 0x10], MS_INV_RES_TEMP_F32
+    mov     dword [rax + 0x14], 0
+    mov     qword [rax + 0x18], 0
+    mov     edi, ebx
+    mov     rsi, r14
+    mov     rdx, rax
+    mov     ecx, (4 * 256)          ; 4 WGs x 256 threads
+    mov     r8d, 256
+    xor     r9d, r9d                ; LDS = 0
+    call    kfd_mgpu_enqueue
+
+    ; Gate 1: ffn res_gate_ffn -> table[il * 2 + 1]
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     rdx, r13
+    shl     rdx, 17                 ; il * 2 * 65536
+    add     rdx, 65536              ; + 65536 (FFN gate slot)
+    add     rdx, r12
+    mov     [rax + 0x00], rdx       ; table_out
+    mov     rdx, [r15 + MuseLayer.res_gate_ffn]
+    mov     [rax + 0x08], rdx       ; gate_w_bf16
+    mov     dword [rax + 0x10], MS_INV_RES_TEMP_F32
+    mov     dword [rax + 0x14], 0
+    mov     qword [rax + 0x18], 0
+    mov     edi, ebx
+    mov     rsi, r14
+    mov     rdx, rax
+    mov     ecx, (4 * 256)          ; 4 WGs x 256 threads
+    mov     r8d, 256
+    xor     r9d, r9d                ; LDS = 0
+    call    kfd_mgpu_enqueue
+
+    inc     r13d
+    jmp     .sg_l_lp
+.sg_next_g:
+    inc     ebx
+    jmp     .sg_g_lp
+
+.sg_sync:
+    call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .sg_done
+    call    cb_reset_ka
+    mov     dword [cb_sg_ready], 1
+    xor     eax, eax
+    jmp     .sg_done
+.sg_oom:
+    mov     eax, -12
+.sg_done:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif
 
 ; ============================================================================
 ; 8-GPU XGMI Barrier & Collectives (Reduce-Scatter + AllGather)
@@ -3718,6 +3912,12 @@ cb_ar_attn_tail_4wg_tp4:
 
     mov     edi, ebx
     mov     esi, CK_LAMP_AR1HOP_ATTN_4WG_TP4
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_sg_ready], 0
+    je      .ar4w_k_ok
+    mov     esi, CK_LAMP_AR1HOP_ATTN_4WG_SG_TP4
+.ar4w_k_ok:
+%endif
     call    cb_get_kern
     mov     r14, rax
 
@@ -3740,6 +3940,14 @@ cb_ar_attn_tail_4wg_tp4:
     mov     rdx, [rbp + CbGpuWs.x_bf16]
     mov     [rax + 0x38], rdx
     mov     rdx, [r15 + MuseLayer.res_gate_attn]
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_sg_ready], 0
+    je      .ar4w_rg_ok
+    mov     rdx, r13
+    shl     rdx, 17                 ; il * 2 * 65536 (attn gate table)
+    add     rdx, [cb_sg_tbl + rbx*8]
+.ar4w_rg_ok:
+%endif
     mov     [rax + 0x40], rdx
     mov     rdx, [r15 + MuseLayer.pre_ffn_norm]
     mov     [rax + 0x48], rdx
@@ -3821,6 +4029,12 @@ cb_ag_postffn_tail_4wg_tp4:
 
     mov     edi, ebx
     mov     esi, CK_LAMP_AG_POSTFFN_4WG_TP4
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_sg_ready], 0
+    je      .ag4w_k_ok
+    mov     esi, CK_LAMP_AG_POSTFFN_4WG_SG_PK_TP4
+.ag4w_k_ok:
+%endif
     call    cb_get_kern
     mov     r14, rax
 
@@ -3845,6 +4059,15 @@ cb_ag_postffn_tail_4wg_tp4:
     mov     rdx, [r15 + MuseLayer.post_ffn_norm]
     mov     [rax + 0x40], rdx
     mov     rdx, [r15 + MuseLayer.res_gate_ffn]
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_sg_ready], 0
+    je      .ag4w_rg_ok
+    mov     rdx, r13
+    shl     rdx, 17                 ; il * 2 * 65536
+    add     rdx, 65536              ; + 65536 (FFN gate table)
+    add     rdx, [cb_sg_tbl + rbx*8]
+.ag4w_rg_ok:
+%endif
     mov     [rax + 0x48], rdx
     mov     rdx, [rsp + 0]
     mov     [rax + 0x50], rdx

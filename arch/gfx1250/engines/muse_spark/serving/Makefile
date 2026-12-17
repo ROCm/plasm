@@ -148,7 +148,10 @@ CB_BINS   := \
 ifeq ($(SPX_TP4),1)
 CB_BINS += \
 	$(BUILD)/k_cb_moe_gu_mxfp4_persist_tk512.bin \
-	$(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin
+	$(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin \
+	$(BUILD)/k_cb_static_gate_init.bin \
+	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_sg_tp4.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tp4.bin
 endif
 
 .PHONY: all objs top_objs kernels clean
