@@ -4,11 +4,17 @@ BUILD := build
 NASM_INC += -I$(BUILD)/
 # Same build switch and executable path in both modes, as in muse_spark.
 SPX_TP4 ?= 0
+BF16_ACT ?= 0
 EXTRA_NASM_FLAGS :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM_FLAGS += -DMM_SPX_TP4
 else ifneq ($(SPX_TP4),0)
 $(error SPX_TP4 must be 0 or 1)
+endif
+ifeq ($(BF16_ACT),1)
+EXTRA_NASM_FLAGS += -DMM_BF16_ACT
+else ifneq ($(BF16_ACT),0)
+$(error BF16_ACT must be 0 or 1)
 endif
 TARGET ?=
 ifneq ($(TARGET),)
@@ -56,12 +62,14 @@ $(BUILD):
 MODE_DEPS := $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/k_allreduce_8gpu_res.bin
 MODE_DEPS += $(BUILD)/k_lamport_ar_8gpu_res.bin $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin \
              $(BUILD)/k_moe_dn_accum_mxfp4.bin
-$(MODE_DEPS): $(BUILD)/.spx_tp4 minimax_parallel.inc
+$(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 
 .PHONY: FORCE
 $(BUILD)/.spx_tp4: FORCE | $(BUILD)
 	@if [ "$$(cat $@ 2>/dev/null)" != "$(SPX_TP4)" ]; then echo "$(SPX_TP4)" > $@; fi
+$(BUILD)/.bf16_act: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(BF16_ACT)" ]; then echo "$(BF16_ACT)" > $@; fi
 
 $(BUILD)/k_gemv_mxfp4.bin $(BUILD)/k_gemv_mxfp8.bin \
 $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin $(BUILD)/k_moe_dn_accum_mxfp4.bin: kernels/mx_dot.inc
@@ -227,3 +235,29 @@ head-norm-kernels: $(HEAD_NORM_BINS)
 		tail -n 1 $$k.verify; \
 	done
 	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(HEAD_NORM_WMMA_BINS)
+
+# Standalone SPX TP4 Lamport all-reduce kernels (fused residual+RMSNorm, unfused, variable-M).
+LAMPORT_BINS := \
+	$(BUILD)/k_lamport_ar_8gpu_res_prefill.bin \
+	$(BUILD)/k_lamport_ar_8gpu_res_batch.bin \
+	$(BUILD)/t4/k_lamport_ar_8gpu_res_t4.bin \
+	$(BUILD)/t4/k_lamport_ar_8gpu_res_unfused_t4.bin
+
+$(BUILD)/k_lamport_ar_8gpu_res_prefill.bin: kernels/k_lamport_ar_8gpu_res.asm kernels/prefill.inc minimax_parallel.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_lamport_ar_8gpu_res_batch.bin: kernels/k_lamport_ar_8gpu_res.asm kernels/prefill.inc minimax_parallel.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -DMM_BATCH -DMM_CHUNK_ROWS=256 -f bin $< -o $@
+$(BUILD)/t4/k_lamport_ar_8gpu_res_t4.bin: kernels/k_lamport_ar_8gpu_res.asm kernels/prefill.inc minimax_parallel.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_lamport_ar_8gpu_res_unfused_t4.bin: kernels/k_lamport_ar_8gpu_res.asm kernels/prefill.inc minimax_parallel.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_T4_UNFUSED_AR -f bin $< -o $@
+
+.PHONY: lamport-kernels
+lamport-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/k_lamport_ar_8gpu_res.bin $(LAMPORT_BINS)
+	@for k in $(BUILD)/k_lamport_ar_8gpu_res.bin $(LAMPORT_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
