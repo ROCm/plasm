@@ -19,11 +19,12 @@ from compile_util import Ptr, compile_kernel, print_summary
 
 WPE = int(__import__("os").environ.get("ERGO_ATTN_WPE", "1"))
 NW = int(__import__("os").environ.get("ERGO_ATTN_WARPS", "4"))
+BM = int(__import__("os").environ.get("ERGO_ATTN_BLOCK_M", "64"))
 
 if __name__ == "__main__":
     page = int(sys.argv[1])
     for dist in map(int, sys.argv[2:]):
-        a, w = attn_args(page, page, NW, NSEG)
+        a, w = attn_args(page, page, NW, NSEG, block_m=BM)
         a["WORK_LIST"] = Ptr("i32")
         a["L2_PF_DIST"] = dist
         _, s = compile_kernel(
@@ -33,7 +34,8 @@ if __name__ == "__main__":
             out_dir=paths.BUILD,
             tag=f"ergo_attn_verify_fp8kv_p{page}_pf{dist}"
             + (f"_w{WPE}" if WPE != 1 else "")
-            + (f"_nw{NW}" if NW != 4 else ""),
+            + (f"_nw{NW}" if NW != 4 else "")
+            + (f"_bm{BM}" if BM != 64 else ""),
             waves_per_eu=WPE,
         )
         print_summary(s)

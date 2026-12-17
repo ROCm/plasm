@@ -779,14 +779,169 @@ MOE_CFGS = (
 )
 
 
+DENSE = {  # kernel -> (N, K, epilogue): 0 bf16, 1 relu^2 bf16, 2 fp32, 3 reduce-scatter push to the owner inboxes
+    "ergo_dense_qkv": (2560, 8192, 0),
+    "ergo_dense_wo": (8192, 2048, 3),
+    "ergo_dense_shup": (2048, 8192, 1),
+    "ergo_dense_shdn": (8192, 2048, 3),
+    "ergo_dense_l0up": (8192, 8192, 1),
+    "ergo_dense_l0dn": (8192, 8192, 3),
+    "ergo_dense_lmhead": (65536, 8192, 2),
+}
+
+
+def dense_geom(kname):
+    """BLOCK_M, BLOCK_N, SPLIT_K of a dense GEMM image, from its source kernel name in the .asm header."""
+    txt = (TEP4 / "kernels" / f"{kname}.asm").read_text(errors="replace")[:4000]
+    g = {k: int(re.search(rf"\b{k}=(\d+)", txt).group(1)) for k in ("BLOCK_M", "BLOCK_N", "SPLIT_K")}
+    return g["BLOCK_M"], g["BLOCK_N"], g["SPLIT_K"]
+
+
+def test_dense(a, kname, rng, M=448, check_out=True):
+    """Dense BF16 GEMM Y = X W^T (fp32 accumulate) with its epilogue; split-K images also test the
+    fixup (fp32 partials + arrival counters the last workgroup resets). --time rotates the weights over
+    enough copies to beat the 256 MB MALL and warms every copy first (a first touch costs ~15 us)."""
+    N, K, epi = DENSE[kname]
+    bm, bn, split = dense_geom(kname)
+    R = M // 4
+    x = bf16_encode(rng.standard_normal((M, K)) * 0.5)
+    sp = Spec(a.work, kname)
+    sp.buf("x", x)
+    if check_out:
+        w = bf16_encode(rng.standard_normal((N, K)) / math.sqrt(K))
+        sp.buf("w", w)
+    else:
+        sp.buf("w", nbytes=N * K * 2, u16=0x3C00)
+    osz = M * N * (4 if epi == 2 else 2)
+    sp.buf("y", nbytes=osz, u16=SENT)
+    for i in range(4):
+        sp.buf(f"ib{i}", nbytes=R * N * 2, u16=SENT)
+    tiles = -(-M // bm) * (N // bn)
+    sp.buf("part", nbytes=tiles * split * bm * bn * 4)
+    sp.buf("cnt", nbytes=tiles * 4)
+    args = {"Y": "y", "X": "x", "W": "w", "Part": "part", "Cnt": "cnt", "M": M, "rows_per_rank": R}
+    args.update({f"Inbox{i}": f"ib{i}" for i in range(4)})
+    sp.dispatch(kname, a.build, [tiles * split], args)
+    if epi == 3:
+        for i in range(4):
+            sp.dump(f"ib{i}", np.uint16, (R, N))
+    else:
+        sp.dump("y", np.float32 if epi == 2 else np.uint16, (M, N))
+    if a.time:
+        copies = max(2, -(-300_000_000 // (N * K * 2)))
+        for c in range(1, copies):
+            sp.buf(f"w{c}", nbytes=N * K * 2, u16=0x3C00)
+        sp.dispatch(
+            kname, a.build, [tiles * split], args, (copies + 5, 50), {"W": ["w"] + [f"w{c}" for c in range(1, copies)]}
+        )
+    out = sp.run(a.krun, a.dry_run)
+    fl = 2 * M * N * K
+    print(
+        f"  floor at 3000 TF BF16 / 18 TB/s: {max(fl / 3e15, (N * K * 2 + M * K * 2 + osz) / 18e12) * 1e6 + 1.5:.1f} us"
+    )
+    if out is None or not check_out:
+        return True
+    ref = bf16_decode(x) @ bf16_decode(w).T
+    if epi == 1:
+        ref = np.maximum(ref, 0) ** 2
+    if epi == 3:
+        got = np.concatenate([bf16_decode(out[f"ib{i}"]) for i in range(4)])
+    elif epi == 2:
+        got = out["y"].astype(np.float64)
+    else:
+        got = bf16_decode(out["y"])
+    return check(f"{kname} (M={M})", got, ref, 2e-2, 2e-2)
+
+
+def test_swa(a, rng, page=64, nseq=64, ctx=(300, 5000), window=512):
+    """Sliding-window verify attention (window 512, BF16 Q and BF16 shuffled KV, 7 causal rows a
+    request) against float64 softmax attention over the window. Only the pages under the window are
+    mapped. --time rotates the KV over 12 copies (cold HBM)."""
+    kname = f"ergo_attn_swa_bf16kv_p{page}"
+    HQ, HK, D, Q = 16, 2, 128, 7
+    txt = (TEP4 / "kernels" / f"{kname}.asm").read_text(errors="replace")[:4000]
+    bq = int(re.search(r"\bBLOCK_Q=(\d+)", txt).group(1))
+    lens = rng.integers(ctx[0], ctx[1], nseq).astype(np.int32)  # context + the 7 new tokens
+    nblk = -(-lens // page)
+    first = np.maximum(0, lens - Q - window + 1) // page
+    live = nblk - first
+    mnb = -(-int(nblk.max()) // 16) * 16
+    nb = int(live.sum())
+    kc = bf16_encode(rng.standard_normal((nb, page, HK, D)) * 0.5)
+    vc = bf16_encode(rng.standard_normal((nb, page, HK, D)) * 0.5)
+    # shuffled caches: K [nb, HK, D/8, page, 8], V [nb, HK, page/8, D, 8]
+    k_sh = np.ascontiguousarray(kc.reshape(nb, page, HK, D // 8, 8).transpose(0, 2, 3, 1, 4))
+    v_sh = np.ascontiguousarray(vc.reshape(nb, page // 8, 8, HK, D).transpose(0, 3, 1, 4, 2))
+    bt = np.zeros((nseq, mnb), np.int32)
+    perm, o = rng.permutation(nb), 0
+    for b in range(nseq):
+        bt[b, first[b] : nblk[b]] = perm[o : o + live[b]]
+        o += live[b]
+    q = bf16_encode(rng.standard_normal((nseq * Q, HQ, D)))
+    ntok = nseq * Q
+    sp = Spec(a.work, kname)
+    sp.buf("q", q)
+    sp.buf("kc", k_sh)
+    sp.buf("vc", v_sh)
+    sp.buf("bt", bt)
+    sp.buf("lens", lens)
+    sp.buf("cu", (np.arange(nseq + 1) * Q).astype(np.int32))
+    sp.buf("out", nbytes=ntok * HQ * D * 2, u16=0x7FC0)
+    args = {
+        "query_ptr": "q",
+        "key_cache_ptr": "kc",
+        "value_cache_ptr": "vc",
+        "output_ptr": "out",
+        "block_tables_ptr": "bt",
+        "seq_lens_ptr": "lens",
+        "query_start_len_ptr": "cu",
+        "query_stride_0": HQ * D,
+        "output_stride_0": HQ * D,
+        "block_table_stride": ("i64", mnb),
+        "num_seqs": nseq,
+        "query_scales_stride_0": 0,
+        "query_scales_stride_1": 0,
+    }
+    grid = [HK, nseq * -(-Q // bq)]
+    sp.dispatch(kname, a.build, grid, args)
+    sp.dump("out", np.uint16, (ntok, HQ, D))
+    if a.time:
+        for c in range(1, 12):
+            sp.buf(f"kc{c}", nbytes=k_sh.nbytes, u16=0x3C00)
+            sp.buf(f"vc{c}", nbytes=v_sh.nbytes, u16=0x3C00)
+        rot = {
+            n: [b] + [f"{b}{c}" for c in range(1, 12)] for n, b in (("key_cache_ptr", "kc"), ("value_cache_ptr", "vc"))
+        }
+        sp.dispatch(kname, a.build, grid, args, (17, 50), rot)
+    out = sp.run(a.krun, a.dry_run)
+    kvb = int(np.minimum(lens, window + Q - 1).sum()) * HK * D * 4
+    print(f"  {nseq} requests, KV under the windows {kvb / 1e6:.1f} MB: floor {kvb / 18e12 * 1e6 + 1.5:.1f} us")
+    if out is None:
+        return True
+    kf, vf, qf = bf16_decode(kc), bf16_decode(vc), bf16_decode(q)
+    ref = np.zeros((ntok, HQ, D))
+    for b in range(nseq):
+        for i in range(Q):
+            t, p = b * Q + i, int(lens[b]) - Q + i  # absolute position of query row i
+            pos = np.arange(max(0, p - window + 1), p + 1)
+            blk, off = bt[b, pos // page], pos % page
+            kk, vv = kf[blk, off], vf[blk, off]
+            for h in range(HQ):
+                kv = h // (HQ // HK)
+                s = kk[:, kv] @ qf[t, h] / math.sqrt(D)
+                pr = np.exp(s - s.max())
+                ref[t, h] = pr @ vv[:, kv] / pr.sum()
+    return check(f"swa attention p{page} (window {window})", bf16_decode(out["out"]), ref, 1e-2, 0.02)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default=str(TEP4 / "build"), help="directory with <kernel>.bin and krun")
     ap.add_argument("--krun", help="runner (default: <build>/krun)")
     ap.add_argument(
         "--only",
-        default="moe,boundary,attn",
-        help="comma list of moe, boundary, attn (checks) and perf_moe, perf_attn (timing only)",
+        default="moe,boundary,attn,swa,dense",
+        help="comma list of moe, boundary, attn, swa, dense (checks) and perf_moe, perf_attn, perf_dense (timing only)",
     )
     ap.add_argument("--rows", type=int, default=448, help="perf_moe: verify rows a step (c x 7)")
     ap.add_argument("--seqs", type=int, default=64, help="perf_attn: sequences (a multiple of 16)")
@@ -818,6 +973,15 @@ def main():
         for page in (64, 128):
             print(f"[attention page {page}]")
             results[f"attn_p{page}"] = test_attn(a, rng, page)
+    if "swa" in want:
+        print("[sliding-window attention page 64]")
+        results["swa_p64"] = test_swa(a, rng)
+    if "dense" in want or "perf_dense" in want:
+        for kname in DENSE:
+            if kname == "ergo_dense_lmhead" and "perf_dense" not in want:
+                continue  # 0.5 TFLOP float64 reference: timing only
+            print(f"[{kname}]")
+            results[kname] = test_dense(a, kname, rng, check_out="dense" in want and kname != "ergo_dense_lmhead")
     if "perf_moe" in want:
         for cfg in a.moe.split(","):
             print(f"[perf moe {cfg}]")

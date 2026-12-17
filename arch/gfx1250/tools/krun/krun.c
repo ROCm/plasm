@@ -85,7 +85,7 @@ static void *cur_kern;
 static uint32_t block_x, grid[3] = {1, 1, 1}, lds, kargs;
 static uint8_t ka_tmpl[KA_MAX];
 #define MAX_ROT 4
-#define MAX_ROT_BUFS 12
+#define MAX_ROT_BUFS 64
 struct rot { uint32_t off, n; uint64_t va[MAX_ROT_BUFS]; };
 static struct rot rots[MAX_ROT];
 static int n_rots;
@@ -288,9 +288,9 @@ int main(int argc, char **argv) {
         line_no++;
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
-        char *tok[16];
+        char *tok[72];
         int nt = 0;
-        for (char *t = strtok(line, " \t\r\n"); t && nt < 16; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+        for (char *t = strtok(line, " \t\r\n"); t && nt < 72; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
         if (!nt) continue;
         const char *d = tok[0];
         if (!strcmp(d, "gpu")) {

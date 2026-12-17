@@ -29,23 +29,39 @@ muse's `B128_SYS` macros. No float atomics (plasm rule).
 Status: **C** compiled for gfx1250 and imported into plasm macro assembly
 (`kernels/`; NASM output byte-identical to the compiler's code object;
 `amdgpu.py --arch gfx1250` passes), **T** has
-an on-device check in `hwtest/ergo_hwtest.py` (not yet run), **todo** not
+an on-device check in `hwtest/ergo_hwtest.py` that passes on MI455X, **todo** not
 started.
 
 | # | Kernel | Source | Status |
 | - | ------ | ------ | ------ |
-| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | aiter gluon `gemm_a16w16`, `fused_qk_norm_rope_group_quant`, `fused_kv_cache` | todo |
+| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | `dense_gemm.py` (`ergo_dense_qkv`, bf16 out); epilogue (one 128-column tile = one head) not written: needs the vLLM Ergo reference for norm/RoPE details | GEMM C, T; epilogue todo |
 | 2a | Verify attention, global layers: BF16 Q x FP8 KV (A16W8), split-KV | `attn_verify.py` = aiter `unified_attention_3d` + host work list | C, T |
 | 2b | Split-KV merge (one a page size: it sizes segments from the page) | aiter `reduce_segments_split_rebalance_gluon` | C, T |
-| 2c | Verify attention, SWA layers (window 512, BF16 KV) | aiter `unified_attention_2d` | todo (2-D grid) |
-| 3 | wo GEMM BF16 -> bf16 partial -> owner inbox | aiter `gemm_a16w16` + push epilogue | todo |
+| 2c | Verify attention, SWA layers (window 512, BF16 KV) | `attn_swa.py` = aiter `unified_attention_2d` without the hidden grid-size kernarg (`make_attn2d_fork.py`); 2-D grid (KV head, q block) | C, T |
+| 3 | wo GEMM BF16 -> bf16 partial -> owner inbox | `dense_gemm.py` EPI 3 (`ergo_dense_wo`) | C, T (local inboxes) |
 | 4 | Attention boundary (poll RS, post-attn norm, residual mix, ffn_norm, AG push) | `boundary.py::_ergo_boundary` (HAS_SHARED=False) | C, T |
 | 5 | AG consume + MXFP8 quant of x + router logits + sigmoid/bias top-8 + tile bucketing | port of muse `k_cb_router_bucket_fused_tp4` structure to Gluon | todo |
-| 6 | Shared expert up/relu^2/down, MXFP8 (or BF16) | aiter gluon `gemm_mxfp8` | todo |
+| 6 | Shared expert up/relu^2/down, BF16 (the checkpoint's dtype) | `dense_gemm.py` EPI 1 / EPI 3 (`ergo_dense_shup`, `ergo_dense_shdn`; down pushes to the owner inbox) | C, T |
 | 7 | Expert up: gather MXFP8 x, MXFP4 W_up, relu^2, MXFP8 out | `moe_gemm.py` (GATHER, RELU2_MX_OUT) | C (8 configs), T |
 | 8 | Expert down: MXFP8 inter, MXFP4 W_dn, bf16 tile rows | `moe_gemm.py` | C (8 configs), T |
 | 9 | Combine: per-expert norm, route weights, top-k sum, push routed + shared partials | `boundary.py::_ergo_moe_combine` (m16, m32) | C, T |
 | 10 | FFN boundary (poll, shared norm, post-ffn norm, residual mix, next attention_norm, AG push) | `boundary.py::_ergo_boundary` | C, T |
+
+Once a step, compiled and checked on MI455X (`dense_gemm.py`): layer-0 up (EPI 1) and down (EPI 3),
+LM head (EPI 2, fp32 logits). Measured 2026-12-17 at S = 448, weights cold in HBM (rotated, warmed copies):
+
+| Image | Time | Floor (3000 TF BF16, 18 TB/s, 1.5 us launch) |
+| ----- | ---- | -------------------------------------------- |
+| `ergo_dense_qkv` (split-K 3) | 23.3 us | 7.8 us |
+| `ergo_dense_wo` | 18.4 us | 6.5 us |
+| `ergo_dense_shup` (split-K 3) / `shdn` | 21.2 / 18.2 us | 6.5 us |
+| `ergo_dense_l0up` / `l0dn` | 44.6 / 47.2 us | 21.5 us |
+| `ergo_dense_lmhead` | 265 us | 162 us |
+| `ergo_attn_swa_bf16kv_p64` | 10.8 us | 3.3 us |
+
+The dense GEMMs are latency-bound on the weight stream: a 128x128 tile costs ~0.30 us a 64-wide K step from
+HBM against ~0.19 us with the weights warm, plus ~5 us fixed a launch. See `build_dense.py` for what did not
+help.
 
 Once a step: embedding, layer 0 dense ReLU^2 FFN (BF16, TP4), final norm, LM
 head (vocab parallel, full fp32 logits for temperature 1.0 / top-p 0.99), and

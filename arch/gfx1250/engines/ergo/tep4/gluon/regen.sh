@@ -9,7 +9,7 @@
 #           toolchain/isa/gfx1250_ext.inc, ../kernels/<name>.inc (launch geometry, kernarg
 #           offsets) and ../kernels/SHA256SUMS (the compiler's images, for `make parity`)
 #
-# Needs Triton with Gluon gfx1250 (tested: vllm/vllm-openai-rocm:nightly, Triton 3.8.0), an aiter
+# Needs Triton with Gluon gfx1250 (tested: rocm/vllm-dev:nightly_455_wip, Triton 3.9.0), an aiter
 # checkout for the attention kernels (tested at a57ca35), nasm and an llvm-objdump that knows
 # gfx1250 (tested: AMD LLVM 24 from the ROCm SDK wheel). Re-importing overwrites hand edits in
 # ../kernels/*.asm.
@@ -28,9 +28,12 @@ if [[ " $steps " == *" compile "* ]]; then
   mkdir -p "$BUILD"
   cd "$HERE"
   python3 make_attn_fork.py
+  python3 make_attn2d_fork.py
   python3 build_moe.py
   python3 build_boundary.py
   python3 build_attn.py
+  python3 build_attn_swa.py
+  python3 build_dense.py
 fi
 
 if [[ " $steps " == *" import "* ]]; then
