@@ -87,22 +87,14 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    ; Record winner in lane k (s15), add to sum8, and mask out winning sel
+    ; Broadcast canonical lane-0 winner (id, score) and mask only that slot
+    C4_ROUTER_BROADCAST_MASK_WINNER 13, 14, 16, 17, 0, 15, 8, 4, 19
+
+    ; Record canonical winner in lane k (s15) and add canonical score to sum8
     C4_V_ADD_F32         22, R_VSRC(22), 14         ; sum8 += win_score
     C4_V_CMP_EQ_U32      15, 0                      ; vcc = (lane == k)
     C4_V_CNDMASK_B32     20, R_VSRC(20), 13
     C4_V_CNDMASK_B32     21, R_VSRC(21), 14
-
-    C4_V_MOV_B32         15, R_VSRC(0)
-    %assign _j 0
-    %rep 4
-    %if _j > 0
-    C4_V_ADD_U32         15, R_IMM(64), 15
-    %endif
-    C4_V_CMP_EQ_U32      R_VSRC(15), 13
-    C4_V_CNDMASK_B32     (8 + _j), R_VSRC(8 + _j), 19
-    %assign _j _j + 1
-    %endrep
 
     C4_S_ADD_U32         15, 15, R_IMM(1)
     C4_S_CMP_LT_U32      15, R_IMM(8)
