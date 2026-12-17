@@ -40,3 +40,7 @@ Thumbs.db
 
 # ktest job files (generated)
 **/jobs/
+
+# Personal agent notes (root AGENTS.md, "Editing agent files")
+AGENTS.local.md
+CLAUDE.local.md

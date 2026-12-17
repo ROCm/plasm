@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Build a tiny UEFI ESP image for BOOTX64.EFI and boot it in QEMU OVMF with
-VFIO passthrough of an AMD GPU (default: 0000:13:00.0 on shark-a).
+VFIO passthrough of an AMD GPU (default: 0000:13:00.0; set AMD_PCI_DEV to the GPU to use).
 
 Always restores the GPU back to amdgpu on exit (even on error or timeout).
 """

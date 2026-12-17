@@ -61,7 +61,7 @@ Links as a static library (`libdflash2_cpu.a -pthread -lm`) or can be compiled i
 
 ---
 
-## Measured Numerical Parity (`shark-a`, `L_ctx = 16, B = 8`)
+## Measured Numerical Parity (Threadripper PRO 9995WX + R9700, `L_ctx = 16, B = 8`)
 
 | Comparison | `x_final` Cosine | `hp` Cosine | Notes |
 | --- | ---: | ---: | --- |
@@ -72,7 +72,7 @@ Links as a static library (`libdflash2_cpu.a -pthread -lm`) or can be compiled i
 
 ---
 
-## Measured Wall-Clock Latency (`shark-a`, 9995WX vs R9700 GPU, 100-iter median)
+## Measured Wall-Clock Latency (9995WX vs R9700 GPU, 100-iter median)
 
 | Operation | CPU 32T | CPU 48T | **CPU 64T (Sweet Spot)** | CPU 96T | GPU R9700 (`bench_dflash2`) | Speedup (CPU 64T vs GPU) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

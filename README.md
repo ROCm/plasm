@@ -1,8 +1,8 @@
 # Plasm (`pl.asm`) — Phase-Locked ASM
 
-**Self-Evolving Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (RDNA4 `gfx1201` + Zen 5)**
+**Self-Evolving Bare-Metal & `/dev/kfd` AI Inference Engine for AMD Silicon (CDNA4 `gfx950`, CDNA3 `gfx942`, CDNA2 `gfx90a`, MI455X `gfx1250`, RDNA4 `gfx1201`, RDNA 3.5 `gfx1151`, RDNA3 `gfx1100`, RDNA2 `gfx1030` + Zen 5)**
 
-Plasm executes directly on AMD RDNA4 GPUs (Radeon AI PRO R9700 / RX 9070 XT) and Zen 5 CPUs using native x86-64 and `gfx1201` assembly — both over Linux `/dev/kfd` Direct PM4 queues (`KFD_QUEUE_TYPE_COMPUTE = 0`) and directly from bare-metal UEFI. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
+Plasm executes directly on AMD Instinct GPUs (MI355X `gfx950`, MI300X `gfx942`, MI250/MI210 `gfx90a`, MI455X `gfx1250`), Radeon and Ryzen AI GPUs (Radeon AI PRO R9700 `gfx1201`, Strix Halo `gfx1151`, RX 7900 XTX `gfx1100`, Navi 21 `gfx1030`) and Zen 5 CPUs using native x86-64 and GPU assembly — over Linux `/dev/kfd` queues on every arch, and directly from bare-metal UEFI on `gfx1201`. Its **`PLL` (Phase-Locked Loop)** continual compiler closes the hardware feedback loop, profiling live traffic to synthesize, fuse, verify, and hot-swap faster CPU and GPU kernels in `< 1 ms`.
 
 ![Plasm R9700 Performance](docs/plasm_r9700_perf.svg)
 
@@ -83,7 +83,6 @@ plasm/
 │   └── tests/                  # Offline GPUVM unit test & QEMU/VFIO boot harness
 ├── tests/                      # rocjitsu CPU-emulator kernel tests (gfx950, gfx1250) and model harnesses
 ├── tools/prof/                 # PLASM_KPROF kernel profiler (plasm_prof.asm) and its report scripts
-├── ci/migrate_layout.py        # Moves a branch from the old kernels/<arch>/ layout to arch/<arch>/
 └── docs/                       # Architecture, performance charts & Self-Evolution RFC
 ```
 

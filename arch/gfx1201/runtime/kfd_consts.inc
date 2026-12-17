@@ -1,7 +1,10 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/runtime/kfd_consts.inc - Linux 7.0 AMDKFD ioctl ABI & HSA AQL Layout
 ;
-; Verified directly against /usr/include/linux/kfd_ioctl.h on shark-a.
+; Verified directly against /usr/include/linux/kfd_ioctl.h.
 ; ============================================================================
 
 ; --- Linux x86-64 syscall numbers ---
