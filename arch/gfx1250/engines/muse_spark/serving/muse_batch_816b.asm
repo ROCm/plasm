@@ -77,8 +77,12 @@ default rel
 %define CB_SM_DF_SLOTS          0x1D000         ; u64[64]   (512 B, full 32-bit prefix_len)
 %define CB_SM_DF_BASEPOS        0x1D400         ; u64[64]   (512 B, full 32-bit ring_end/begin)
 %define CB_SM_LM_ROWS           0x1E000         ; u32[4096] (16 KiB, selective LM row map)
-%define CB_SM_BT_FULL           0x22000         ; unused in TP4 (zero-copy GTT)
-%define CB_SM_BT_SWA            0x4A000         ; unused in TP4 (zero-copy GTT)
+%define CB_SM_BT_FULL           0x22000         ; unused in TP4 GTT fallback
+%define CB_SM_BT_SWA            0x4A000         ; unused in TP4 GTT fallback
+%define CB_DESC_VRAM_SIZE       1048576         ; 1 MiB per-GPU BAR VRAM descriptor + block-table slab
+%define CB_DESC_BT_FULL_OFF     0x22000         ; 448 KiB BT_FULL (up to 114,688 u32 entries)
+%define CB_DESC_BT_SWA_OFF      0x90000         ; 448 KiB BT_SWA  (up to 114,688 u32 entries)
+%define CB_DESC_BT_MAX_B        458752          ; 448 KiB max per table in local VRAM
 %else
 %define CB_SM_SIZE              1048576         ; 1 MiB (covers 128 reqs * 640 pages * 2 tables + DF)
 %define CB_SM_TOK_IDS           0x00000         ; u32[2048]        (  8 KiB)
@@ -412,8 +416,11 @@ kn_cb_83l:          db 'k_cb_router_bucket_fused_tp4.bin',0
 s_proc_environ:     db '/proc/self/environ',0
 s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
+s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
+m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
+m_desc_vram_on_end:
 ; Shared kernels from g_kern_dir (69..77)
 kn_cb_30:           db 'k_rmsnorm_muse.bin',0
 kn_cb_31:           db 'k_rmsnorm_bf16_fused.bin',0
@@ -494,6 +501,12 @@ cb_4wg_enabled:     resd 1           ; 1 (default on TP4) = fused 1-hop AR/AG co
 cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 MiB)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
+cb_desc_vram_on:    resd 1           ; 1 (default on TP4) = per-GPU local VRAM descriptors (PLASM_CB_DESC_VRAM=0 to disable)
+alignb 8
+cb_desc_vram:       resq CB_MAX_GPUS ; 1 MiB/GPU KFD_ALLOC_VRAM_PUBLIC descriptor + block-table slab
+cb_cur_desc_ptr:    resq CB_MAX_GPUS ; active per-GPU descriptor base (VRAM or GTT fallback)
+cb_cur_bt_full_gpu: resq CB_MAX_GPUS ; active per-GPU bt_full base (VRAM or GTT fallback)
+cb_cur_bt_swa_gpu:  resq CB_MAX_GPUS ; active per-GPU bt_swa base (VRAM or GTT fallback)
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles (MS_SPX_TP4)
 cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 
@@ -1029,6 +1042,11 @@ cb_parse_fp8_kv_env:
     push    r12
     mov     dword [cb_fp8_kv_enabled], 0        ; default OFF until verified; flip after A/B
     mov     dword [cb_4wg_enabled], 1           ; default ON on TP4 (PLASM_CB_4WG=0 to disable)
+%ifdef MS_SPX_TP4
+    mov     dword [cb_desc_vram_on], 1          ; default ON on TP4 (PLASM_CB_DESC_VRAM=0 to disable)
+%else
+    mov     dword [cb_desc_vram_on], 0
+%endif
     mov     dword [cb_ssq_slot], 0
     lea     rdi, [s_proc_environ]
     xor     esi, esi                            ; O_RDONLY
@@ -1086,7 +1104,7 @@ cb_parse_fp8_kv_env:
     je      .env_4wg_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_desc
     inc     r8d
     jmp     .env_4wg_cmp
 .env_4wg_match:
@@ -1096,6 +1114,26 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_4wg_set:
     mov     [cb_4wg_enabled], eax
+    jmp     .env_next
+.env_chk_desc:
+    ; Compare prefix "PLASM_CB_DESC_VRAM=" (19 bytes)
+    lea     rdx, [s_env_desc_vram]
+    xor     r8d, r8d
+.env_desc_cmp:
+    cmp     r8d, 19
+    je      .env_desc_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_desc_cmp
+.env_desc_match:
+    xor     eax, eax
+    cmp     byte [rsi + 19], '0'
+    je      .env_desc_set
+    mov     eax, 1
+.env_desc_set:
+    mov     [cb_desc_vram_on], eax
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -1108,12 +1146,22 @@ cb_parse_fp8_kv_env:
     jmp     .env_scan
 .env_print:
     cmp     dword [cb_fp8_kv_enabled], 0
-    je      .env_done
+    je      .env_print_desc
     mov     edi, 2
     lea     rsi, [m_fp8_kv_on]
     mov     edx, (m_fp8_kv_on_end - m_fp8_kv_on)
     mov     eax, SYS_write
     syscall
+.env_print_desc:
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_desc_vram_on], 0
+    je      .env_done
+    mov     edi, 2
+    lea     rsi, [m_desc_vram_on]
+    mov     edx, (m_desc_vram_on_end - m_desc_vram_on)
+    mov     eax, SYS_write
+    syscall
+%endif
 .env_done:
     pop     r12
     pop     rbx
@@ -1431,6 +1479,17 @@ muse_cb_init:
     jz      .fail_oom
     mov     [rbp + CbGpuWs.kernargs], rax
     mov     qword [rbp + CbGpuWs.ka_cursor], 0
+
+%ifdef MS_SPX_TP4
+    mov     edi, ebx
+    mov     rsi, CB_DESC_VRAM_SIZE
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .fail_oom
+    lea     rdx, [cb_desc_vram]
+    mov     [rdx + rbx*8], rax
+%endif
 
     inc     ebx
     jmp     .gpu_lp
@@ -4116,11 +4175,77 @@ muse_cb_forward_816b:
 %endif
 
 %ifdef MS_SPX_TP4
-    ; Zero-copy: bt_full & bt_swa are allocated directly in coherent GTT (kfd_mgpu_alloc_shared)!
+    ; Default fallback pointers = host GTT
     mov     rax, [r12 + CbFwdArgs.bt_full]
     mov     [cb_cur_bt_full], rax
+    mov     r8,  rax
     mov     rax, [r12 + CbFwdArgs.bt_swa]
     mov     [cb_cur_bt_swa], rax
+    mov     r9,  rax
+
+    ; Populate per-GPU descriptor & block-table pointers (local BAR VRAM when PLASM_CB_DESC_VRAM=1)
+    xor     ebx, ebx
+.desc_fwd_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .desc_fwd_done
+    cmp     dword [cb_desc_vram_on], 0
+    je      .desc_fwd_gtt
+    mov     r14, [cb_desc_vram + rbx*8]
+    mov     [cb_cur_desc_ptr + rbx*8], r14
+
+    lea     rdi, [r14 + CB_SM_TOK_IDS]
+    mov     rsi, [r12 + CbFwdArgs.tok_ids]
+    mov     ecx, [rsp + 8]
+    rep     movsd
+
+    lea     rdi, [r14 + CB_SM_TOK_META]
+    mov     rsi, [r12 + CbFwdArgs.tok_meta]
+    mov     ecx, [rsp + 8]
+    rep     movsq
+
+    lea     rdi, [r14 + CB_SM_ATTN_TILES]
+    mov     rsi, [r12 + CbFwdArgs.attn_tiles]
+    mov     ecx, [rsp + 12]
+    shl     ecx, 1
+    rep     movsq
+
+    mov     rsi, [r12 + CbFwdArgs.lm_row_idx]
+    test    rsi, rsi
+    jz      .desc_fwd_bt
+    mov     ecx, [r12 + CbFwdArgs.n_lm]
+    test    ecx, ecx
+    jle     .desc_fwd_bt
+    lea     rdi, [r14 + CB_SM_LM_ROWS]
+    rep     movsd
+.desc_fwd_bt:
+    mov     eax, [r12 + CbFwdArgs.max_reqs]
+    imul    eax, [rsp + 20]         ; total u32 entries in block_table
+    lea     edx, [eax * 4]
+    cmp     edx, CB_DESC_BT_MAX_B
+    ja      .desc_fwd_bt_gtt
+    lea     rdi, [r14 + CB_DESC_BT_FULL_OFF]
+    mov     [cb_cur_bt_full_gpu + rbx*8], rdi
+    mov     rsi, r8
+    mov     ecx, eax
+    rep     movsd
+    lea     rdi, [r14 + CB_DESC_BT_SWA_OFF]
+    mov     [cb_cur_bt_swa_gpu + rbx*8], rdi
+    mov     rsi, r9
+    mov     ecx, eax
+    rep     movsd
+    jmp     .desc_fwd_next
+.desc_fwd_bt_gtt:
+    mov     [cb_cur_bt_full_gpu + rbx*8], r8
+    mov     [cb_cur_bt_swa_gpu + rbx*8], r9
+    jmp     .desc_fwd_next
+.desc_fwd_gtt:
+    mov     [cb_cur_desc_ptr + rbx*8], r13
+    mov     [cb_cur_bt_full_gpu + rbx*8], r8
+    mov     [cb_cur_bt_swa_gpu + rbx*8], r9
+.desc_fwd_next:
+    inc     ebx
+    jmp     .desc_fwd_g
+.desc_fwd_done:
 %else
     mov     eax, [r12 + CbFwdArgs.max_reqs]
     imul    eax, [rsp + 20]         ; total u32 entries in block_table
@@ -4168,7 +4293,11 @@ muse_cb_forward_816b:
     mov     [rax + 0x00], rdx
     mov     rdx, [g_embed_tokens_vram + rbx*8]
     mov     [rax + 0x08], rdx
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     add     rdx, CB_SM_TOK_IDS
     mov     [rax + 0x10], rdx
     mov     dword [rax + 0x18], MS_HIDDEN
@@ -4336,15 +4465,19 @@ muse_cb_forward_816b:
     mov     r10, CB_KV_FP8_PLANE_B
     add     r9, r10
     mov     [rax + 0x20], r9
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     lea     r10, [rdx + CB_SM_TOK_META]
     mov     [rax + 0x28], r10
     mov     ecx, [r8 + MuseLayer.is_full_attn]
 %ifdef MS_SPX_TP4
-    mov     r10, [cb_cur_bt_swa]
+    mov     r10, [cb_cur_bt_swa_gpu + rbx*8]
     test    ecx, ecx
     jz      .qkv_fp8_bt_ok
-    mov     r10, [cb_cur_bt_full]
+    mov     r10, [cb_cur_bt_full_gpu + rbx*8]
 %else
     lea     r10, [rdx + CB_SM_BT_SWA]
     test    ecx, ecx
@@ -4833,13 +4966,14 @@ muse_cb_forward_816b:
     mov     dword [rax + 0x3C], 0xFFFFFFFF
     mov     edx, [rsp + 8]
     mov     [rax + 0x40], edx       ; M_total
-    mov     rdx, [rsp + 40]
 %ifdef MS_SPX_TP4
-    mov     r10, [cb_cur_bt_swa]
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+    mov     r10, [cb_cur_bt_swa_gpu + rbx*8]
     test    ecx, ecx
     jz      .gqa_fp8_bt_ok
-    mov     r10, [cb_cur_bt_full]
+    mov     r10, [cb_cur_bt_full_gpu + rbx*8]
 %else
+    mov     rdx, [rsp + 40]
     lea     r10, [rdx + CB_SM_BT_SWA]
     test    ecx, ecx
     jz      .gqa_fp8_bt_ok
@@ -6470,7 +6604,11 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 0]
     cmp     qword [r8 + CbFwdArgs.lm_row_idx], 0
     je      .lm_norm_contig
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 40]
+%endif
     add     rdx, CB_SM_LM_ROWS
     mov     [rax + 0x08], rdx       ; y_f32 slot = src_row_idx ptr (flags & 8)
     mov     rdx, [rbp + CbGpuWs.x_hidden]
@@ -6855,6 +6993,53 @@ muse_cb_dflash2_step:
     jmp     .mk_ids
 
 .up_fence:
+%ifdef MS_SPX_TP4
+    ; Mirror active DFlash2 descriptors to per-GPU local BAR VRAM when PLASM_CB_DESC_VRAM=1
+    xor     ebx, ebx
+.desc_df_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .desc_df_done
+    cmp     dword [cb_desc_vram_on], 0
+    je      .desc_df_gtt
+    mov     r14, [cb_desc_vram + rbx*8]
+    mov     [cb_cur_desc_ptr + rbx*8], r14
+    cmp     dword [rsp + 8], 0
+    jle     .desc_df_b
+    lea     rdi, [r14 + CB_SM_DF_CTX_IDX]
+    lea     rsi, [r13 + CB_SM_DF_CTX_IDX]
+    mov     ecx, [rsp + 8]
+    rep     movsd
+    lea     rdi, [r14 + CB_SM_DF_CTX_META]
+    lea     rsi, [r13 + CB_SM_DF_CTX_META]
+    mov     ecx, [rsp + 8]
+    rep     movsq
+.desc_df_b:
+    cmp     dword [rsp + 12], 0
+    jle     .desc_df_next
+    lea     rdi, [r14 + CB_SM_DF_SLOTS]
+    lea     rsi, [r13 + CB_SM_DF_SLOTS]
+    mov     ecx, [rsp + 12]
+    rep     movsq
+    lea     rdi, [r14 + CB_SM_DF_BASEPOS]
+    lea     rsi, [r13 + CB_SM_DF_BASEPOS]
+    mov     ecx, [rsp + 12]
+    rep     movsq
+    lea     rdi, [r14 + CB_SM_DF_TOK_IDS]
+    lea     rsi, [r13 + CB_SM_DF_TOK_IDS]
+    mov     ecx, [rsp + 16]
+    rep     movsd
+    lea     rdi, [r14 + CB_SM_LM_ROWS]
+    lea     rsi, [r13 + CB_SM_LM_ROWS]
+    imul    ecx, [rsp + 12], 7
+    rep     movsd
+    jmp     .desc_df_next
+.desc_df_gtt:
+    mov     [cb_cur_desc_ptr + rbx*8], r13
+.desc_df_next:
+    inc     ebx
+    jmp     .desc_df_g
+.desc_df_done:
+%endif
     sfence
     call    cb_reset_ka
 %ifdef CB_PROFILE
@@ -6896,7 +7081,11 @@ muse_cb_dflash2_step:
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.taps_bf16]
     mov     [rax + 0x08], rdx
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     add     rdx, CB_SM_DF_CTX_IDX
     mov     [rax + 0x10], rdx
     mov     ecx, [rsp + 8]
@@ -7175,7 +7364,11 @@ muse_cb_dflash2_step:
     mov     qword [rax + 0x20], 0   ; q_norm = NULL
     mov     rdx, [r8 + DFlashLayer.k_norm]
     mov     [rax + 0x28], rdx
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     add     rdx, CB_SM_DF_CTX_META
     mov     [rax + 0x30], rdx
     mov     ecx, [rsp + 8]
@@ -7242,7 +7435,11 @@ muse_cb_dflash2_step:
     mov     rdx, [g_embed_tokens_vram + rbx*8]
 .df_emb_ok:
     mov     [rax + 0x08], rdx
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     add     rdx, CB_SM_DF_TOK_IDS
     mov     [rax + 0x10], rdx
     mov     dword [rax + 0x18], DF_HIDDEN
@@ -7542,7 +7739,11 @@ muse_cb_dflash2_step:
     mov     [rax + 0x20], rdx
     mov     rdx, [r8 + DFlashLayer.k_norm]
     mov     [rax + 0x28], rdx
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     add     rdx, CB_SM_DF_BASEPOS
     mov     [rax + 0x30], rdx
     mov     ecx, [rsp + 16]
@@ -7604,7 +7805,11 @@ muse_cb_dflash2_step:
     mov     [rax + 0x20], r9
     add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x28], r9
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     lea     r10, [rdx + CB_SM_DF_SLOTS]
     mov     [rax + 0x30], r10
     lea     r10, [rdx + CB_SM_DF_BASEPOS]
@@ -7724,7 +7929,11 @@ muse_cb_dflash2_step:
     mov     [rax + 0x20], r9
     add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x28], r9
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     lea     r10, [rdx + CB_SM_DF_SLOTS]
     mov     [rax + 0x30], r10
     lea     r10, [rdx + CB_SM_DF_BASEPOS]
@@ -8387,7 +8596,11 @@ muse_cb_dflash2_step:
     call    cb_alloc_ka
     mov     rdx, [rbp + CbGpuWs.x_bf16]
     mov     [rax + 0x00], rdx
+%ifdef MS_SPX_TP4
+    mov     rdx, [cb_cur_desc_ptr + rbx*8]
+%else
     mov     rdx, [rsp + 32]
+%endif
     add     rdx, CB_SM_LM_ROWS
     mov     [rax + 0x08], rdx       ; src_row_idx ptr (flags & 8)
     mov     rdx, [rbp + CbGpuWs.x_hidden]
