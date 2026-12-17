@@ -41,9 +41,11 @@ def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int):
     assert w[1] == 0, f"private_segment_fixed_size != 0: {w[1]}"
     assert w[2] == exp_ka, f"kernarg_size mismatch: {w[2]} != {exp_ka}"
     assert w[4] == 256 and w[5] == 0, f"entry offset mismatch: {w[4]}, {w[5]}"
+    exp_pref = (((len(data) - 256) + 127) // 128) << 4
+    assert w[11] == exp_pref, f"inst_pref_size mismatch: 0x{w[11]:x} != 0x{exp_pref:x}"
     assert w[13] == 0x84 and (w[14] & 0xFFFF) == 0x0408
     gran = w[12] & 0x3F
-    assert (gran + 1) * 8 == exp_vgprs, f"VGPR gran mismatch: {(gran + 1) * 8} != {exp_vgprs}"
+    assert (gran + 1) * 16 == exp_vgprs, f"VGPR gran=16 mismatch: {(gran + 1) * 16} != {exp_vgprs}"
 
 
 def disassemble_instructions(llvm_mc: str, body: bytes):
@@ -69,8 +71,8 @@ def disassemble_instructions(llvm_mc: str, body: bytes):
 
 # (filename, expected_lds, expected_ka, expected_vgprs, n_tile, persist_wgs)
 CASES = [
-    ("k_cb_moe_gu_mxfp4_persist_tk512.asm", 34816, 112, 96, 32, 2560),
-    ("k_cb_moe_dn_mxfp4_persist_tk512.asm", 43008, 96, 64, 64, 1024),
+    ("k_cb_moe_gu_mxfp4_persist_tk512.asm", 34816, 112, 112, 32, 2560),
+    ("k_cb_moe_dn_mxfp4_persist_tk512.asm", 43008, 96, 80, 64, 1024),
 ]
 
 
