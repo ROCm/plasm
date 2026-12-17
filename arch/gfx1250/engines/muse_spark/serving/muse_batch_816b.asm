@@ -210,6 +210,8 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_GQA_SPLITKV_MERGE_PAR CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_GQA_EXTEND_FP8       CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -439,6 +441,7 @@ kn_gemm_bf16_big_ab:    db 'k_cb_gemm_bf16_big_ab.bin',0
 kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
 kn_gqa_decode_shkv_fp8: db 'k_cb_gqa_decode_shkv_fp8.bin',0
 kn_gqa_merge_par_bf16:  db 'k_cb_gqa_splitkv_merge_par_bf16.bin',0
+kn_gqa_extend_fp8:      db 'k_cb_gqa_extend_fp8.bin',0
 %endif
 
 cb_kname_tbl:
@@ -469,7 +472,7 @@ cb_kname_tbl:
     dq kn_cb_36, kn_cb_37, kn_cb_38
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
-    dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16
+    dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16, kn_gqa_extend_fp8
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -502,6 +505,8 @@ cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 Mi
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
 cb_desc_vram_on:    resd 1           ; 1 (default on TP4) = per-GPU local VRAM descriptors (PLASM_CB_DESC_VRAM=0 to disable)
+cb_all_same_req:    resd 1           ; 1 if all AttnTileDesc in current step belong to one request (enables K64 extend)
+cb_gqa_kid:         resd 1           ; chosen FP8 GQA kernel ID for current layer/GPU
 alignb 8
 cb_desc_vram:       resq CB_MAX_GPUS ; 1 MiB/GPU KFD_ALLOC_VRAM_PUBLIC descriptor + block-table slab
 cb_cur_desc_ptr:    resq CB_MAX_GPUS ; active per-GPU descriptor base (VRAM or GTT fallback)
@@ -4157,21 +4162,30 @@ muse_cb_forward_816b:
 .lm_rows_done:
 
 %ifdef MS_SPX_TP4
-    ; Compute max seq_pos across all active AttnTileDesc entries for 256-CU Split-KV sizing
+    ; Compute max seq_pos & single-request flag across all active AttnTileDesc entries
     mov     rsi, [r12 + CbFwdArgs.attn_tiles]
     mov     ecx, [rsp + 12]
     xor     edx, edx
+    mov     r8d, 1                  ; all_same_req = 1
+    test    ecx, ecx
+    jz      .msp_done
+    mov     r9d, [rsi + 8]          ; tile0.req_slot
 .msp_lp:
     test    ecx, ecx
     jz      .msp_done
     mov     eax, [rsi + 4]          ; tile.seq_pos
     cmp     eax, edx
     cmova   edx, eax
+    cmp     [rsi + 8], r9d          ; tile.req_slot == tile0.req_slot?
+    je      .msp_sr_ok
+    xor     r8d, r8d
+.msp_sr_ok:
     add     rsi, 16
     dec     ecx
     jmp     .msp_lp
 .msp_done:
     mov     [cb_max_seq_pos], edx
+    mov     [cb_all_same_req], r8d
 %endif
 
 %ifdef MS_SPX_TP4
@@ -4817,7 +4831,7 @@ muse_cb_forward_816b:
     mov     r9d, 256
     cmp     dword [rsp + 12], 1
     jne     .sp4_cap_def
-    cmp     eax, 1536
+    cmp     eax, 768
     jb      .sp4_cap_def
     test    ecx, ecx
     jnz     .sp4_swa_knob_skip
@@ -4910,18 +4924,29 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     esi, CK_GQA_MIXED_SPLITKV_FP8
 %ifdef MS_SPX_TP4
+    ; K64 LS2 extend (T=4 tiles/WG, block 256, LDS 135296) for single-request full-attn prefill chunks (M>=256, n_tiles>=4)
+    mov     r8, [rsp + 24]
+    cmp     dword [r8 + MuseLayer.is_full_attn], 0
+    je      .gqa_fp8_kid_ok
+    cmp     dword [cb_all_same_req], 0
+    je      .gqa_fp8_chk_p7s
+    cmp     dword [rsp + 8], 256
+    jb      .gqa_fp8_chk_p7s
+    cmp     dword [rsp + 12], 4
+    jb      .gqa_fp8_chk_p7s
+    mov     esi, CK_GQA_EXTEND_FP8
+    jmp     .gqa_fp8_kid_ok
+.gqa_fp8_chk_p7s:
     ; P7S-BAL shared-LDS K/V wins when full-attn KV spills L2 (seq_pos >= 4096, n_splits >= 2);
     ; at short context (<= 4K) zero-barrier mixed_splitkv_fp8 stays L2-resident and faster.
     cmp     r13d, 1
-    je      .gqa_fp8_kid_ok
-    mov     r8, [rsp + 24]
-    cmp     dword [r8 + MuseLayer.is_full_attn], 0
     je      .gqa_fp8_kid_ok
     mov     rdx, [rsp + 40]
     cmp     dword [rdx + CB_SM_ATTN_TILES + 4], 4096
     jb      .gqa_fp8_kid_ok
     mov     esi, CK_GQA_DECODE_SHKV_FP8
 .gqa_fp8_kid_ok:
+    mov     [cb_gqa_kid], esi       ; save chosen GQA kernel ID
 %endif
     call    cb_get_kern
     mov     r15, rax
@@ -4930,8 +4955,13 @@ muse_cb_forward_816b:
     mov     esi, 112
     call    cb_alloc_ka
     mov     r8, [rsp + 24]
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_gqa_kid], CK_GQA_EXTEND_FP8
+    je      .gqa_fp8_ka_split       ; K64 extend always writes O_part + ml_part (n_splits >= 1)
+%endif
     cmp     r13d, 1
     je      .gqa_fp8_ka_fused
+.gqa_fp8_ka_split:
     mov     rdx, [rbp + CbGpuWs.sk_partials]
     mov     [rax + 0x00], rdx       ; O_part (+0)
     add     rdx, CB_SK_ML_OFF
@@ -4994,16 +5024,25 @@ muse_cb_forward_816b:
     mov     qword [rax + 0x68], 0
 
     mov     ecx, [rsp + 12]
-    imul    ecx, r13d
 %ifdef MS_SPX_TP4
-    cmp     r13d, 1
-    je      .gqa_fp8_enq_mixed
-    mov     r8, [rsp + 24]
-    cmp     dword [r8 + MuseLayer.is_full_attn], 0
-    je      .gqa_fp8_enq_mixed
-    mov     rdx, [rsp + 40]
-    cmp     dword [rdx + CB_SM_ATTN_TILES + 4], 4096
-    jb      .gqa_fp8_enq_mixed
+    cmp     dword [cb_gqa_kid], CK_GQA_EXTEND_FP8
+    jne     .gqa_fp8_chk_enq_p7s
+    ; K64 LS2 extend: ceil(n_tiles / 4) * MS_KV_PER_GPU * n_splits * 256, LDS = 135296
+    add     ecx, 3
+    shr     ecx, 2
+    imul    ecx, r13d
+    imul    ecx, ecx, (MS_KV_PER_GPU * 256)
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 256
+    mov     r9d, 135296
+    call    kfd_mgpu_enqueue
+    jmp     .gqa_splitkv_merge
+.gqa_fp8_chk_enq_p7s:
+    cmp     dword [cb_gqa_kid], CK_GQA_DECODE_SHKV_FP8
+    jne     .gqa_fp8_enq_mixed
+    imul    ecx, r13d
     ; P7S-BAL: block_x = 128 (4 waves/WG), LDS = 27680
     imul    ecx, ecx, (MS_KV_PER_GPU * 128)
     mov     edi, ebx
@@ -5014,6 +5053,9 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
     jmp     .gqa_splitkv_merge
 .gqa_fp8_enq_mixed:
+    imul    ecx, r13d
+%else
+    imul    ecx, r13d
 %endif
     imul    ecx, ecx, (MS_KV_PER_GPU * 256)
     mov     edi, ebx
