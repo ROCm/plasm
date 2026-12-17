@@ -157,6 +157,7 @@ def _ergo_boundary(
     H: gl.constexpr,
     HAS_SHARED: gl.constexpr,
     num_warps: gl.constexpr,
+    Capture=None,  # DSpark: bf16(residual) of the owned rows after this layer (layers 1, 16, 31, 46, 61)
 ):
     r = gl.program_id(0)
     t = (my_rank * rows_per_rank + r).to(gl.int64)
@@ -174,6 +175,8 @@ def _ergo_boundary(
     res_ptrs = Residual + r.to(gl.int64) * H + col
     residual = gl.load(BranchC + col) * branch + gl.load(ResidC + col) * gl.load(res_ptrs)
     gl.store(res_ptrs, residual)
+    if Capture is not None:  # SGLang ergo.py: aux.append(res.to(compute_dtype)) after the layer
+        gl.store(Capture + r.to(gl.int64) * H + col, residual.to(gl.bfloat16))
     rstd = gl.rsqrt(gl.sum(residual * residual, axis=0) / H + eps)
     x = _sanitize((residual * rstd * gl.load(NextW + col)).to(gl.bfloat16))
     gl.store(XG0 + t * H + col, x)

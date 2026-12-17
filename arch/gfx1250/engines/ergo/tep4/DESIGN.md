@@ -47,6 +47,9 @@ started.
 | 9 | Combine: per-expert norm, route weights, top-k sum, push routed + shared partials | `boundary.py::_ergo_moe_combine` (m16, m32) | C, T |
 | 10 | FFN boundary (poll, shared norm, post-ffn norm, residual mix, next attention_norm, AG push) | `boundary.py::_ergo_boundary` | C, T |
 
+DSpark capture: `ergo_boundary_moe_cap` (the MoE boundary that also stores bf16(residual) of its owned rows;
+use it for layers 1, 16, 31, 46, 61, as SGLang's ergo.py `aux.append(res)`; C, T).
+
 Once a step: `ergo_embed` (`boundary.py`: embedding row gather, fp32 residual, layer-0 attention_norm,
 all-gather push; C, T). Compiled and checked on MI455X (`dense_gemm.py`): layer-0 up (EPI 1) and down (EPI 3),
 LM head (EPI 2, fp32 logits). Measured 2026-12-17 at S = 448, weights cold in HBM (rotated, warmed copies):

@@ -76,6 +76,28 @@ CASES = {
         ),
         16,
     ),
+    "ergo_boundary_moe_cap": (
+        _ergo_boundary,
+        dict(
+            Inbox=Ptr("i16"),
+            SInbox=Ptr("i16"),
+            Residual=Ptr("fp32"),
+            SharedScale=Ptr("fp32"),
+            PostW=Ptr("fp32"),
+            BranchC=Ptr("fp32"),
+            ResidC=Ptr("fp32"),
+            NextW=Ptr("fp32"),
+            **{f"XG{i}": Ptr("i16", big=True) for i in range(4)},
+            rows_per_rank=112,
+            my_rank=0,
+            eps=F32(1e-12),
+            H=H,
+            HAS_SHARED=True,
+            num_warps=16,
+            Capture=Ptr("bf16"),
+        ),
+        16,
+    ),
     "ergo_boundary_attn": (
         _ergo_boundary,
         dict(

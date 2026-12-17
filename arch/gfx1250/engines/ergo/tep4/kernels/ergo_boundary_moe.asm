@@ -6,7 +6,7 @@
 ; selects the bank (the comment shows the real register).
 ; Source kernel : _ergo_boundary
 ; Compiled from : Gluon/Triton for gfx1250 wave32 (tag ergo_boundary_moe)
-; Constexprs    : H=8192, HAS_SHARED=True, num_warps=16
+; Constexprs    : H=8192, HAS_SHARED=True, num_warps=16, Capture=None
 ; Launch        : block_x=512, grid_x=num_programs*512, lds_bytes=256, kernarg=128 B
 ; Registers     : vgpr=148 sgpr=103 sgpr_spills_to_vgpr_lanes=0
 ; Kernargs:

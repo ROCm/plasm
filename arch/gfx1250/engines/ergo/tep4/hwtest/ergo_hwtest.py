@@ -381,10 +381,11 @@ def test_moe(a, cfg, rng, S=128, n_local=8):
     return ok
 
 
-def test_boundary(a, rng, has_shared, my_rank, R=112):
-    """Poll 4 partials (+4 shared), residual norm mix, push the next input to 4 x buffers."""
+def test_boundary(a, rng, has_shared, my_rank, R=112, capture=False):
+    """Poll 4 partials (+4 shared), residual norm mix, push the next input to 4 x buffers (+ the DSpark
+    capture of bf16(residual) with ergo_boundary_moe_cap)."""
     eps = 1e-12
-    name = "ergo_boundary_moe" if has_shared else "ergo_boundary_attn"
+    name = ("ergo_boundary_moe_cap" if capture else "ergo_boundary_moe") if has_shared else "ergo_boundary_attn"
     parts = bf16_sanitize(bf16_encode(rng.standard_normal((4, R, H))))
     sparts = bf16_sanitize(bf16_encode(rng.standard_normal((4, R, H))))
     res = rng.standard_normal((R, H)).astype(np.float32)
@@ -411,7 +412,12 @@ def test_boundary(a, rng, has_shared, my_rank, R=112):
     for i in range(4):
         sp.buf(f"xg{i}", nbytes=4 * R * H * 2, u16=SENT)
         args[f"xg{i}"] = f"xg{i}"
+    if capture:
+        sp.buf("cap", nbytes=R * H * 2, fill=0x7F)
+        args["capture"] = "cap"
     sp.dispatch(name, a.build, [R], args, None)
+    if capture:
+        sp.dump("cap", np.uint16, (R, H))
     sp.dump("inbox", np.uint16, (4, R, H))
     sp.dump("res", np.float32, (R, H))
     for i in range(4):
@@ -437,6 +443,8 @@ def test_boundary(a, rng, has_shared, my_rank, R=112):
         ok &= check(f"{tag} next input -> x buffer {i}", bf16_decode(out[f"xg{i}"][rows]), xr, 1e-2, 0.01)
         other = np.delete(out[f"xg{i}"], np.arange(my_rank * R, (my_rank + 1) * R), axis=0)
         ok &= bool((other == SENT).all())
+    if capture:
+        ok &= check(f"{tag} capture bf16(residual)", bf16_decode(out["cap"]), bf16_round(rr), 1e-2, 1e-2)
     reset = (out["inbox"] == SENT).all() and (not has_shared or (out["sinbox"] == SENT).all())
     print(f"  {'PASS' if reset else 'FAIL'} {tag} inboxes reset to -0.0, other rows untouched")
     return ok and bool(reset)
@@ -1216,6 +1224,8 @@ def main():
         for has_shared, rank in ((False, 0), (True, 0), (True, 3)):
             print(f"[boundary {'moe' if has_shared else 'attn'} rank {rank}]")
             results[f"boundary_{'moe' if has_shared else 'attn'}_r{rank}"] = test_boundary(a, rng, has_shared, rank)
+        print("[boundary moe rank 1 + DSpark capture]")
+        results["boundary_moe_cap_r1"] = test_boundary(a, rng, True, 1, capture=True)
     if "attn" in want:
         for page in (64, 128):
             print(f"[attention page {page}]")
