@@ -500,3 +500,22 @@ dspark-backbone-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(DSPARK_BACKBONE_
 		tail -n 1 $$k.verify; \
 	done
 	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(DSPARK_BACKBONE_WMMA_BINS)
+
+# Standalone DSpark persistent TP4 Markov + confidence head kernels.
+DSPARK_MARKOV_BINS := \
+	$(BUILD)/k_dspark_markov_conf.bin \
+	$(BUILD)/t4/k_dspark_markov_conf_t4.bin
+
+$(BUILD)/k_dspark_markov_conf.bin: kernels/k_dspark_markov_conf.asm kernels/dspark_common.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/t4/k_dspark_markov_conf_t4.bin: kernels/k_dspark_markov_conf.asm kernels/dspark_common.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+
+.PHONY: dspark-markov-kernels
+dspark-markov-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(DSPARK_MARKOV_BINS)
+	@for k in $(DSPARK_MARKOV_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
