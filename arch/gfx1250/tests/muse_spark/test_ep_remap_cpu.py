@@ -23,6 +23,8 @@ class TestEpRemap(unittest.TestCase):
 g_st_dry_run: resd 1
 section .text
 global _start
+maxrun_env:
+    ret
 """
         src += main[main.index('muse_print_str:'):main.index('muse_print_hex64:')]
         src += main[main.index('m_parse_u32:'):main.index('m_verify_loaded_weights:')]
