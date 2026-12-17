@@ -114,6 +114,23 @@ step would be about 48 x 350 + 16 x 830 = 30 ms against the ~15 ms floor. Bigges
 (474 vs 298 us), the dense BF16 GEMMs (~4 x 20 us a layer vs ~6 us each), the expert GEMMs (160 vs 130 us),
 the routing chain (3 launches, ~25 us).
 
+## hipBLASLt comparison and fusion (2026-12-17)
+
+hipBLASLt (rocprofv3 trace + disassembly of TensileLibrary_BB_BB_..._gfx1250.co) on the same shapes: LM head
+231 us (MT 448x128x128: one tile covers all 448 rows, 4 waves with 128x112 accumulators each, ~320 KB LDS,
+one TDM load and one barrier a 128-deep K step, matrix_a_reuse on almost every WMMA, partial ds waits),
+layer-0 up 47 + 10 us (split-K 4 + reduce kernel), QKV 17 + 7 us, shared up 25 + 6.5 us, wo 17.6 us. Ours is
+faster on all but the LM head (265 us) and wo (18.4). Tried from it: whole-M tiles 512x128 (265 us, no gain);
+setting WMMA reuse hints after compile: our compiler's WMMA order shares B, and matrix_b_reuse raised shader
+errors on MI455X (hang); A reuse would need the WMMAs reordered. 8192^3: hipBLASLt 2351 TF, aiter Gluon
+1851 TF (the practical BF16 ceiling here is ~78% of 3000 TF).
+
+Fusion: a one-launch router (route_fused.py: logits GEMM + top-k + bucketing chained by last-arriver
+counters) is correct but slower, 54 / 132 us against 24 us for three launches: last-arriver handoffs
+serialize the latency-bound tails onto a few workgroups. Per GPU a layer is ~15 launches (~1.6 us each,
+~1.5 ms a step); the glue kernels (all-gather consumes, boundaries, routing, combine) are ~58 us a layer.
+Fusing them pays only with all workgroups kept busy across phases (persistent kernel, grid barriers).
+
 ## Expert GEMM design
 
 Fork of aiter's gfx1250 `_moe_gemm_a8w4_decode`: TDM loads of the

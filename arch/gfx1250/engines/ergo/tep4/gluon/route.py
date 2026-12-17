@@ -43,15 +43,38 @@ def _ergo_topk(
     RB: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    """Rows [RB w, RB (w + 1)) of the logits: top-k (one warp a row: the TOPK max passes stay in a warp), the
-    route weights, each pick's rank among the block's earlier picks of its local expert ((token, k) order)
-    and the block's histogram over the N_LOCAL local experts."""
+    """Rows [RB w, RB (w + 1)) of the logits: see _topk_block."""
     w = gl.program_id(0)
     LA: gl.constexpr = gl.BlockedLayout([1, E // 32], [1, 32], [num_warps, 1], [1, 0])
     cols = gl.arange(0, E, layout=gl.SliceLayout(0, LA))
     rows = w * RB + gl.arange(0, RB, layout=gl.SliceLayout(1, LA))
-    rmask = rows < S
-    lg = gl.load(Logits + rows[:, None] * E + cols[None, :], mask=rmask[:, None], other=0.0)
+    lg = gl.load(Logits + rows[:, None] * E + cols[None, :], mask=(rows < S)[:, None], other=0.0)
+    _topk_block(lg, w, Bias, TopkId, TopkW, Rank, Hist, S, my_rank, scale, E, TOPK, N_LOCAL, RB, num_warps)
+
+
+@gluon.jit
+def _topk_block(
+    lg,
+    w,
+    Bias,
+    TopkId,
+    TopkW,
+    Rank,
+    Hist,
+    S,
+    my_rank,
+    scale,
+    E: gl.constexpr,
+    TOPK: gl.constexpr,
+    N_LOCAL: gl.constexpr,
+    RB: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """Logits lg [RB, E] (layout LA) of rows [RB w, RB (w + 1)): top-k (one warp a row: the TOPK max passes stay
+    in a warp), the route weights, each pick's rank among the block's earlier picks of its local expert
+    ((token, k) order) and the block's histogram over the N_LOCAL local experts."""
+    LA: gl.constexpr = gl.BlockedLayout([1, E // 32], [1, 32], [num_warps, 1], [1, 0])
+    cols = gl.arange(0, E, layout=gl.SliceLayout(0, LA))
     s = 1.0 / (1.0 + gl.exp(-lg))
     sel = s + gl.load(Bias + cols)[None, :]
     LK: gl.constexpr = gl.BlockedLayout([1, TOPK], [32, 1], [num_warps, 1], [1, 0])
@@ -113,8 +136,50 @@ def _ergo_bucket(
     MAX_BLOCKS: gl.constexpr,
     num_warps: gl.constexpr,
 ):
-    """One workgroup: per-(block, expert) first slots (Off) from the _ergo_topk histograms, tile bases,
-    TileE, Meta, then every pick's slot = Off[block, expert] + rank, in parallel."""
+    """One workgroup: see _bucket_body."""
+    _bucket_body(
+        TopkId,
+        Rank,
+        Hist,
+        Off,
+        TokSlot,
+        TileE,
+        TileTok,
+        Meta,
+        S,
+        my_rank,
+        TOPK,
+        N_LOCAL,
+        RB,
+        BLOCK_M,
+        MAX_TILES,
+        MAX_BLOCKS,
+        num_warps,
+    )
+
+
+@gluon.jit
+def _bucket_body(
+    TopkId,
+    Rank,
+    Hist,
+    Off,
+    TokSlot,
+    TileE,
+    TileTok,
+    Meta,
+    S,
+    my_rank,
+    TOPK: gl.constexpr,
+    N_LOCAL: gl.constexpr,
+    RB: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    MAX_TILES: gl.constexpr,
+    MAX_BLOCKS: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """Per-(block, expert) first slots (Off) from the _topk_block histograms, tile bases, TileE, Meta, then every
+    pick's slot = Off[block, expert] + rank, in parallel."""
     LH: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
     ex = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LH))
     bi = gl.arange(0, MAX_BLOCKS, layout=gl.SliceLayout(1, LH))

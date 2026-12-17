@@ -973,7 +973,7 @@ def route_ref(logits, bias, scale, rank, block_m, n_local=64):
     return ids, w, tok_slot, np.array(tile_e, np.int32), np.array(tile_tok, np.int32)
 
 
-def test_router(a, rng, block_m=32, S=448, rank=1):
+def test_router(a, rng, block_m=32, S=448, rank=1, fused=False):
     """Router logits (dense GEMM, fp32) -> top-8 (ergo_route_topk) -> this rank's expert-tile tables
     (ergo_route_bucket_m*), chained on the GPU; ids and tables must equal the numpy routing exactly."""
     gk = "ergo_dense_router"
@@ -1000,16 +1000,24 @@ def test_router(a, rng, block_m=32, S=448, rank=1):
     sp.buf("rank", nbytes=S * TOPK * 4)
     sp.buf("hist", nbytes=MAXB * 64 * 4)
     sp.buf("off", nbytes=MAXB * 64 * 4)
-    gargs = {"Y": "logits", "X": "x", "W": "g", "Part": "part", "Cnt": "cnt", "M": S, "rows_per_rank": S // 4}
-    gargs.update({f"Inbox{i}": "nul" for i in range(4)})
     tm = (5, 50) if a.time else None
-    sp.dispatch(gk, a.build, [tiles * split], gargs, tm)
-    targs = {"Logits": "logits", "Bias": "bias", "TopkId": "tid", "TopkW": "tw", "Rank": "rank", "Hist": "hist"}
-    targs.update({"S": S, "my_rank": rank, "scale": scale})
-    sp.dispatch("ergo_route_topk", a.build, [-(-S // RB)], targs, tm)
-    bargs = {"TopkId": "tid", "Rank": "rank", "Hist": "hist", "Off": "off", "TokSlot": "slot", "TileE": "te"}
-    bargs.update({"TileTok": "tt", "Meta": "meta", "S": S, "my_rank": rank})
-    sp.dispatch(f"ergo_route_bucket_m{block_m}", a.build, [1], bargs, tm)
+    if fused:  # one launch: logits GEMM (64 x 64 tiles, split-K 8) + top-k + bucketing
+        sp.buf("fpart", nbytes=-(-S // 64) * (E // 64) * 8 * 64 * 64 * 4)
+        sp.buf("fcnt", nbytes=4097 * 4)
+        fargs = {"X": "x", "W": "g", "Bias": "bias", "TopkId": "tid", "TopkW": "tw", "Rank": "rank", "Hist": "hist"}
+        fargs.update({"Off": "off", "TokSlot": "slot", "TileE": "te", "TileTok": "tt", "Meta": "meta", "Part": "fpart"})
+        fargs.update({"Cnt": "fcnt", "Logits": "logits", "M": S, "my_rank": rank, "scale": scale})
+        sp.dispatch(f"ergo_router_fused_m{block_m}", a.build, [-(-S // 64) * (E // 64) * 8], fargs, tm)
+    else:
+        gargs = {"Y": "logits", "X": "x", "W": "g", "Part": "part", "Cnt": "cnt", "M": S, "rows_per_rank": S // 4}
+        gargs.update({f"Inbox{i}": "nul" for i in range(4)})
+        sp.dispatch(gk, a.build, [tiles * split], gargs, tm)
+        targs = {"Logits": "logits", "Bias": "bias", "TopkId": "tid", "TopkW": "tw", "Rank": "rank", "Hist": "hist"}
+        targs.update({"S": S, "my_rank": rank, "scale": scale})
+        sp.dispatch("ergo_route_topk", a.build, [-(-S // RB)], targs, tm)
+        bargs = {"TopkId": "tid", "Rank": "rank", "Hist": "hist", "Off": "off", "TokSlot": "slot", "TileE": "te"}
+        bargs.update({"TileTok": "tt", "Meta": "meta", "S": S, "my_rank": rank})
+        sp.dispatch(f"ergo_route_bucket_m{block_m}", a.build, [1], bargs, tm)
     for n_, dt, sh in (
         ("logits", np.float32, (S, E)),
         ("tid", np.int32, (S, TOPK)),
@@ -1023,8 +1031,13 @@ def test_router(a, rng, block_m=32, S=448, rank=1):
     out = sp.run(a.krun, a.dry_run)
     if out is None:
         return True
-    ok = check("router logits (fp32)", out["logits"], bf16_decode(x) @ bf16_decode(g).T, 1e-3, 1e-3)
-    ids, w, slot, te, tt = route_ref(out["logits"], bias.astype(np.float64), scale, rank, block_m)
+    lref = bf16_decode(x) @ bf16_decode(g).T
+    if fused:
+        ok = True
+        ids, w, slot, te, tt = route_ref(lref.astype(np.float32), bias.astype(np.float64), scale, rank, block_m)
+    else:
+        ok = check("router logits (fp32)", out["logits"], lref, 1e-3, 1e-3)
+        ids, w, slot, te, tt = route_ref(out["logits"], bias.astype(np.float64), scale, rank, block_m)
     nt = len(te)
     ok_ids = np.array_equal(out["tid"], ids)
     ok_tab = (

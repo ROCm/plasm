@@ -52,8 +52,50 @@ def bucket_args(block_m, warps=16):
     }, warps
 
 
+def fused_args(tile_m, warps=4, split=8, nb=4):
+    return {
+        "X": Ptr("bf16"),
+        "W": Ptr("bf16"),
+        "Bias": Ptr("fp32"),
+        "TopkId": Ptr("i32"),
+        "TopkW": Ptr("fp32"),
+        "Rank": Ptr("i32"),
+        "Hist": Ptr("i32"),
+        "Off": Ptr("i32"),
+        "TokSlot": Ptr("i32"),
+        "TileE": Ptr("i32"),
+        "TileTok": Ptr("i32"),
+        "Meta": Ptr("i32"),
+        "Logits": Ptr("fp32"),
+        "Part": Ptr("fp32"),
+        "Cnt": Ptr("i32"),
+        "M": 448,
+        "my_rank": 0,
+        "scale": F32(2.8284271247461903),
+        "N": 256,
+        "K": 8192,
+        "TOPK": 8,
+        "N_LOCAL": 64,
+        "TILE_M": tile_m,
+        "MAX_TILES": MAX_TILES,
+        "MAX_BLOCKS": MAX_BLOCKS,
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 64,
+        "NUM_BUFFERS": nb,
+        "SPLIT_K": split,
+        "GROUP_XCD": 1,
+        "num_warps": warps,
+        "WARP_N_BITS": 1,
+    }, warps
+
+
 if __name__ == "__main__":
     jobs = {"ergo_route_topk": (_ergo_topk, *topk_args())}
+    # ergo_router_fused (route_fused.py, one launch for logits + top-k + bucketing) is correct but slower: the
+    # last-arriver handoffs serialize the top-k (7 units of 4 warps instead of 28) and the bucketing (1 unit of 4
+    # warps instead of 16): MI455X 2026-12-17, S = 448: 54 us (16 x 256 tiles) / 132 us (64 x 64 tiles) against
+    # 24 us for the three launches. Kept out of the build; see DESIGN.md (fusion).
     for bm in (16, 32):
         jobs[f"ergo_route_bucket_m{bm}"] = (_ergo_bucket, *bucket_args(bm))
     for tag, (fn, a, w) in jobs.items():
