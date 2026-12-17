@@ -25,6 +25,7 @@ SHAPES = {
     # probes (experiments only): QKV N at shorter K
     "pk1536": (2560, 1536, 0),
     "pk3072": (2560, 3072, 0),
+    "pwo512": (8192, 512, 3),
 }
 
 

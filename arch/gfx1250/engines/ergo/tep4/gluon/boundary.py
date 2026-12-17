@@ -8,6 +8,10 @@ next projection input to every rank's x buffer (all-gather).
 Transport is Lamport-style, as in muse_spark's k_cb_lamp_* kernels: every
 inbox element starts as bf16 -0.0 (0x8000), producers turn -0.0 into +0.0,
 and the reader polls until no element is -0.0, then writes -0.0 back.
+Pushes are plain stores: Triton follows each cache_modifier=".wt" store
+(NT, system scope) with s_wait_storecnt 0, one xGMI round trip a store
+(MI455X 2026-12-17: wo's push +53 us, plain stores +6 us); Lamport needs no
+order between stores, and the producer's end-of-kernel release publishes them.
 
 _ergo_moe_combine (one program a row t, every rank):
     acc = sum over t's local picks k in top-k order of
@@ -105,12 +109,12 @@ def _ergo_moe_combine(
         w = gl.load(wrow + c * CH, mask=m2, other=0.0)
         y = (x * rstd[:, None] * w).to(gl.bfloat16).to(gl.float32)
         acc = gl.sum(y * tw[:, None], axis=0)
-        gl.store(dst + r * H + c * CH + offs, _sanitize(acc.to(gl.bfloat16)), cache_modifier=".wt")
+        gl.store(dst + r * H + c * CH + offs, _sanitize(acc.to(gl.bfloat16)))
     if HAS_SHARED:
         sdst = _pick_ptr(o, SInbox0, SInbox1, SInbox2, SInbox3)
         for c in gl.static_range(H // CH):
             sh = gl.load(SharedPart + t.to(gl.int64) * H + c * CH + offs)
-            gl.store(sdst + r * H + c * CH + offs, _sanitize(sh), cache_modifier=".wt")
+            gl.store(sdst + r * H + c * CH + offs, _sanitize(sh))
 
 
 @gluon.jit
@@ -168,10 +172,10 @@ def _ergo_boundary(
     gl.store(res_ptrs, residual)
     rstd = gl.rsqrt(gl.sum(residual * residual, axis=0) / H + eps)
     x = _sanitize((residual * rstd * gl.load(NextW + col)).to(gl.bfloat16))
-    gl.store(XG0 + t * H + col, x, cache_modifier=".wt")
-    gl.store(XG1 + t * H + col, x, cache_modifier=".wt")
-    gl.store(XG2 + t * H + col, x, cache_modifier=".wt")
-    gl.store(XG3 + t * H + col, x, cache_modifier=".wt")
+    gl.store(XG0 + t * H + col, x)
+    gl.store(XG1 + t * H + col, x)
+    gl.store(XG2 + t * H + col, x)
+    gl.store(XG3 + t * H + col, x)
 
 
 @gluon.jit(do_not_specialize=["rows_per_rank", "my_rank"])
@@ -202,7 +206,7 @@ def _ergo_embed(
     gl.store(Residual + r.to(gl.int64) * H + col, residual)
     rstd = gl.rsqrt(gl.sum(residual * residual, axis=0) / H + eps)
     x = _sanitize((residual * rstd * gl.load(NextW + col)).to(gl.bfloat16))
-    gl.store(XG0 + t * H + col, x, cache_modifier=".wt")
-    gl.store(XG1 + t * H + col, x, cache_modifier=".wt")
-    gl.store(XG2 + t * H + col, x, cache_modifier=".wt")
-    gl.store(XG3 + t * H + col, x, cache_modifier=".wt")
+    gl.store(XG0 + t * H + col, x)
+    gl.store(XG1 + t * H + col, x)
+    gl.store(XG2 + t * H + col, x)
+    gl.store(XG3 + t * H + col, x)

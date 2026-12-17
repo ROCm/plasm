@@ -25,7 +25,7 @@
 ;   +0x058 8 profile_scratch
 %include "gfx1250_ext.inc"
 
-    G1250_KERNEL_DESC_FULL 32, 0, 96, 0xc00f0004, 0x00000384, 0x00000150, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
+    G1250_KERNEL_DESC_FULL 32, 0, 96, 0xc00f0004, 0x00000384, 0x00000140, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
 
 code_start:
     G1250_S_SETREG_IMM32_B32 HWREG(1, 25, 1), 0x1                              ; 00000: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1
@@ -328,55 +328,25 @@ code_start:
     G1250_S_ADD_NC_U64 6, 20, 0                                                ; 0091c: s_add_nc_u64 s[6:7], s[20:21], s[0:1]
     G1250_S_ADD_NC_U64 0, 22, 0                                                ; 00920: s_add_nc_u64 s[0:1], s[22:23], s[0:1]
     G1250_S_WAIT_ALU 0xcf9f                                                    ; 00924: s_wait_alu depctr_va_vdst(12)
-    G1250_GLOBAL_STORE_B128 64, 0, 2, 0, M_SCOPE_SYS|M_TH(1)                   ; 00928: global_store_b128 v64, v[0:3], s[2:3] th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00934: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00938: s_wait_xcnt 0x0
-    G1250_S_WAIT_ALU 0x8f9f                                                    ; 0093c: s_wait_alu depctr_va_vdst(8)
-    G1250_GLOBAL_STORE_B128 64, 4, 2, 16, M_SCOPE_SYS|M_TH(1)                  ; 00940: global_store_b128 v64, v[4:7], s[2:3] offset:16 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 0094c: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00950: s_wait_xcnt 0x0
-    G1250_S_WAIT_ALU 0x4f9f                                                    ; 00954: s_wait_alu depctr_va_vdst(4)
-    G1250_GLOBAL_STORE_B128 64, 8, 2, 32, M_SCOPE_SYS|M_TH(1)                  ; 00958: global_store_b128 v64, v[8:11], s[2:3] offset:32 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00964: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00968: s_wait_xcnt 0x0
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 0096c: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 64, 12, 2, 48, M_SCOPE_SYS|M_TH(1)                 ; 00970: global_store_b128 v64, v[12:15], s[2:3] offset:48 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 0097c: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00980: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 0, 4, 0, M_SCOPE_SYS|M_TH(1)                   ; 00984: global_store_b128 v64, v[0:3], s[4:5] th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00990: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00994: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 4, 4, 16, M_SCOPE_SYS|M_TH(1)                  ; 00998: global_store_b128 v64, v[4:7], s[4:5] offset:16 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 009a4: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 009a8: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 8, 4, 32, M_SCOPE_SYS|M_TH(1)                  ; 009ac: global_store_b128 v64, v[8:11], s[4:5] offset:32 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 009b8: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 009bc: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 12, 4, 48, M_SCOPE_SYS|M_TH(1)                 ; 009c0: global_store_b128 v64, v[12:15], s[4:5] offset:48 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 009cc: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 009d0: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 0, 6, 0, M_SCOPE_SYS|M_TH(1)                   ; 009d4: global_store_b128 v64, v[0:3], s[6:7] th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 009e0: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 009e4: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 4, 6, 16, M_SCOPE_SYS|M_TH(1)                  ; 009e8: global_store_b128 v64, v[4:7], s[6:7] offset:16 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 009f4: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 009f8: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 8, 6, 32, M_SCOPE_SYS|M_TH(1)                  ; 009fc: global_store_b128 v64, v[8:11], s[6:7] offset:32 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00a08: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00a0c: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 12, 6, 48, M_SCOPE_SYS|M_TH(1)                 ; 00a10: global_store_b128 v64, v[12:15], s[6:7] offset:48 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00a1c: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00a20: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 0, 0, 0, M_SCOPE_SYS|M_TH(1)                   ; 00a24: global_store_b128 v64, v[0:3], s[0:1] th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00a30: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00a34: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 4, 0, 16, M_SCOPE_SYS|M_TH(1)                  ; 00a38: global_store_b128 v64, v[4:7], s[0:1] offset:16 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00a44: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00a48: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 8, 0, 32, M_SCOPE_SYS|M_TH(1)                  ; 00a4c: global_store_b128 v64, v[8:11], s[0:1] offset:32 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00a58: s_wait_storecnt 0x0
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00a5c: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 64, 12, 0, 48, M_SCOPE_SYS|M_TH(1)                 ; 00a60: global_store_b128 v64, v[12:15], s[0:1] offset:48 th:TH_STORE_NT scope:SCOPE_SYS
-    G1250_S_WAIT_STORECNT 0x0                                                  ; 00a6c: s_wait_storecnt 0x0
-    G1250_S_SENDMSG 0x3                                                        ; 00a70: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
-    G1250_S_ENDPGM                                                             ; 00a74: s_endpgm
+    G1250_GLOBAL_STORE_B128 64, 0, 2                                           ; 00928: global_store_b128 v64, v[0:3], s[2:3]
+    G1250_S_WAIT_ALU 0x8f9f                                                    ; 00934: s_wait_alu depctr_va_vdst(8)
+    G1250_GLOBAL_STORE_B128 64, 4, 2, 16                                       ; 00938: global_store_b128 v64, v[4:7], s[2:3] offset:16
+    G1250_S_WAIT_ALU 0x4f9f                                                    ; 00944: s_wait_alu depctr_va_vdst(4)
+    G1250_GLOBAL_STORE_B128 64, 8, 2, 32                                       ; 00948: global_store_b128 v64, v[8:11], s[2:3] offset:32
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 00954: s_wait_alu depctr_va_vdst(0)
+    G1250_S_CLAUSE 0xc                                                         ; 00958: s_clause 0xc
+    G1250_GLOBAL_STORE_B128 64, 12, 2, 48                                      ; 0095c: global_store_b128 v64, v[12:15], s[2:3] offset:48
+    G1250_GLOBAL_STORE_B128 64, 0, 4                                           ; 00968: global_store_b128 v64, v[0:3], s[4:5]
+    G1250_GLOBAL_STORE_B128 64, 4, 4, 16                                       ; 00974: global_store_b128 v64, v[4:7], s[4:5] offset:16
+    G1250_GLOBAL_STORE_B128 64, 8, 4, 32                                       ; 00980: global_store_b128 v64, v[8:11], s[4:5] offset:32
+    G1250_GLOBAL_STORE_B128 64, 12, 4, 48                                      ; 0098c: global_store_b128 v64, v[12:15], s[4:5] offset:48
+    G1250_GLOBAL_STORE_B128 64, 0, 6                                           ; 00998: global_store_b128 v64, v[0:3], s[6:7]
+    G1250_GLOBAL_STORE_B128 64, 4, 6, 16                                       ; 009a4: global_store_b128 v64, v[4:7], s[6:7] offset:16
+    G1250_GLOBAL_STORE_B128 64, 8, 6, 32                                       ; 009b0: global_store_b128 v64, v[8:11], s[6:7] offset:32
+    G1250_GLOBAL_STORE_B128 64, 12, 6, 48                                      ; 009bc: global_store_b128 v64, v[12:15], s[6:7] offset:48
+    G1250_GLOBAL_STORE_B128 64, 0, 0                                           ; 009c8: global_store_b128 v64, v[0:3], s[0:1]
+    G1250_GLOBAL_STORE_B128 64, 4, 0, 16                                       ; 009d4: global_store_b128 v64, v[4:7], s[0:1] offset:16
+    G1250_GLOBAL_STORE_B128 64, 8, 0, 32                                       ; 009e0: global_store_b128 v64, v[8:11], s[0:1] offset:32
+    G1250_GLOBAL_STORE_B128 64, 12, 0, 48                                      ; 009ec: global_store_b128 v64, v[12:15], s[0:1] offset:48
+    G1250_S_SENDMSG 0x3                                                        ; 009f8: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
+    G1250_S_ENDPGM                                                             ; 009fc: s_endpgm

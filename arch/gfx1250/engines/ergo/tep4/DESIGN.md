@@ -19,8 +19,8 @@ Each sublayer ends in a reduce-scatter of bf16 partials to the row owner
 (fp32 accumulate), the owner applies the boundary math, and an all-gather of
 the next projection input (bf16). Transport is Lamport, as in muse_spark: inbox
 elements start as bf16 -0.0, producers turn -0.0 into +0.0, and readers poll
-with system-scope loads, then write -0.0 back. Remote stores are
-`th:TH_STORE_NT scope:SCOPE_SYS` b128 (Gluon `cache_modifier=".wt"`), and
+with system-scope loads, then write -0.0 back. Remote stores are plain
+b128 stores (not Gluon `.wt`, see the transport item below), and
 polls are `th:TH_LOAD_NT scope:SCOPE_SYS` (Gluon `".cv"`): the same bits as
 muse's `B128_SYS` macros. No float atomics (plasm rule).
 
@@ -137,9 +137,11 @@ tile j + 2 to L2 in the loop.
 
 1. **Run it.** `make hwtest` (correctness, one GPU) and `--only perf_moe,perf_attn`
    (timing at S = 448 / 162K context) are the first things to do on hardware.
-2. **Four-GPU transport**: the combine and boundary kernels are tested with local
-   inboxes only. Wire P2P inboxes (`kfd_mgpu_alloc_vram_p2p`) and test the Lamport
-   round trip across ranks.
+2. **Four-GPU transport**: `hwtest/ergo_xgpu_test.py` runs wo (RS push) -> attention boundary (poll, AG
+   push) -> AG consume across GPUs over P2P inboxes (`--gpus 3`: ranks 0 and 3 share a GPU) and passes
+   on MI455X: 93 us an attention-sublayer tail (wall time, two ranks on one GPU). Pushes are plain stores:
+   Triton's `.wt` adds `s_wait_storecnt 0` after each store (an xGMI round trip each; wo's push cost
+   +53 us). Steady-state slot alternation (no reuse race between rounds) is still the host's job.
 3. **Weight converter**: expert weights to the gfx1250 16x16 preshuffle and scales
    to the n32k4 swizzle (`shuffle_w`, `shuffle_ws` in `hwtest/ergo_hwtest.py`).
 4. **Collective bytes at c=64**: each RS/AG moves 5.5 MB out of each GPU; 4 a

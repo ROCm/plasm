@@ -14,7 +14,7 @@ Changes:
       1  relu(y)^2 -> bf16 store to Y          (shared-expert up, layer-0 up)
       2  fp32 store to Y                       (LM head logits)
       3  reduce-scatter push: row t goes to its owner o = t // R as row t - o R of
-         Inbox_o (bf16, -0.0 turned into +0.0, NT system-scope stores), the Lamport
+         Inbox_o (bf16, -0.0 turned into +0.0, plain stores: see boundary.py), the Lamport
          transport of boundary.py                (wo, shared-expert down, layer-0 down)
 """
 
@@ -196,10 +196,10 @@ def _ergo_dense_gemm(
         o = rows // rows_per_rank
         r = (rows - o * rows_per_rank).to(gl.int64)
         off = r[:, None] * N + cols[None, :]
-        gl.store(Inbox0 + off, v, mask=mask & (o[:, None] == 0), cache_modifier=".wt")
-        gl.store(Inbox1 + off, v, mask=mask & (o[:, None] == 1), cache_modifier=".wt")
-        gl.store(Inbox2 + off, v, mask=mask & (o[:, None] == 2), cache_modifier=".wt")
-        gl.store(Inbox3 + off, v, mask=mask & (o[:, None] == 3), cache_modifier=".wt")
+        gl.store(Inbox0 + off, v, mask=mask & (o[:, None] == 0))
+        gl.store(Inbox1 + off, v, mask=mask & (o[:, None] == 1))
+        gl.store(Inbox2 + off, v, mask=mask & (o[:, None] == 2))
+        gl.store(Inbox3 + off, v, mask=mask & (o[:, None] == 3))
     else:
         v = gl.convert_layout(acc.to(gl.bfloat16), ST)
         gl.store(Y + rows.to(gl.int64)[:, None] * N + cols[None, :], v, mask=mask)
