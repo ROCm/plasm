@@ -5,10 +5,10 @@
 ; If (flags & 1): y[m] += dot * scale_out.
 ;
 ; Kernarg (48B):
-;   +0x00: u64 y_out   (f32[M])
+;   +0x00: u64 y_out   (act[M])
 ;   +0x08: u64 W_fp4   (u8[M, K/2])
 ;   +0x10: u64 S_e8m0  (u8[M, K/32])
-;   +0x18: u64 x_f32   (f32[K])
+;   +0x18: u64 x       (act[K])
 ;   +0x20: u32 M
 ;   +0x24: u32 K (multiple of 128: 6144 or 3072)
 ;   +0x28: f32 scale_out (1.0f or router weight)
@@ -17,6 +17,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/activation.inc"
 
 %define MX_BITS 4
 %include "kernels/mx_dot.inc"
@@ -47,17 +48,18 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 16, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .done
     R4_V_MUL_F32_E32     1, 14, 1                   ; acc *= scale_out
-    R4_S_LSHL_B32        17, 2, R_IMM(2)
+    R4_S_LSHL_B32        17, 2, R_IMM(ACT_SHIFT)
     R4_S_ADD_CO_U32      4, 4, 17
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_V_MOV_B32_E32     2, R_IMM(0)
     R4_S_AND_B32         18, 15, R_IMM(1)
     R4_S_CMP_EQ_U32      18, R_IMM(0)
     R4_S_CBRANCH_SCC1    .store_only
-    R4_GLOBAL_LOAD_B32   3, 2, 4, 0
-    R4_S_WAIT_LOADCNT    0
+    ACT_LOAD 3, 2, 4, 0
+    R4_S_WAIT_LOADCNT 0
+    ACT_WIDEN 3
     R4_V_ADD_F32_E32     1, R_VSRC(1), 3
 .store_only:
-    R4_GLOBAL_STORE_B32  2, 1, 4, 0
+    ACT_STORE 2, 1, 4, 0
 .done:
     R4_S_ENDPGM

@@ -171,6 +171,7 @@ extern sched_submit_req
 extern sched_build_batch
 extern sched_step_complete
 extern sched_reap_finished
+extern sched_cancel_req
 extern cb_df_overlap_fn
 
 section .rodata
@@ -212,6 +213,7 @@ s_err_total_limit: db 'HTTP/1.1 413 Payload Too Large',13,10,'Content-Type: appl
 %endif
 s_http_400:         db 'HTTP/1.1 400 Bad Request',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 25',13,10,13,10,'{"error":"bad json body"}',0
 s_http_shutdown_ok: db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 26',13,10,13,10,'{"status":"shutting_down"}',0
+s_http_flush_busy:  db 'HTTP/1.1 409 Conflict',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 28',13,10,13,10,'{"error":"requests pending"}',0
 s_http_flush_ok:    db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 15',13,10,13,10,'{"status":"ok"}',0
 s_http_v1_models:   db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 94',13,10,13,10,'{"object":"list","data":[{"id":"amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4","object":"model"}]}',0
 s_http_model_info:  db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 79',13,10,13,10,'{"model_path":"amd/Muse-Spark-Open-816B-A42B-Quark-MXFP4","is_generation":true}',0
@@ -434,6 +436,26 @@ sv_ts1:             resq 2
 
 section .text
 global muse_serve_loop
+%ifdef MUSE_SERVE_TEST_EXPORTS
+global sv_reset_cache
+global sv_cb_run_engine
+global sv_cb_sched
+global sv_cb_radix
+global sv_cb_batch
+global sv_cb_sched_reqs
+global sv_cb_req_st
+global sv_conns
+%ifdef MS_SPX_TP4
+global sv_tok_bufs_ptr
+%else
+global sv_tok_bufs
+%endif
+global sv_cb_tok_meta
+global sv_cb_attn_tiles
+global sv_cb_active_cnt
+global sv_cb_reserved_pages
+global sv_stop_flag
+%endif
 
 ; ============================================================================
 ; String & Formatting Helpers (zero-libc)
@@ -1712,9 +1734,29 @@ sv_poll_epoll:
     call    sv_startswith
     test    eax, eax
     jz      .chk_shutdown_real
+    ; Polling can also happen inside a running batch or legacy decode.
+    ; A legacy request remains queued throughout its private decode loop.
+    ; A disconnected client can leave a stale scheduler count. Check
+    ; connection ownership, including requests still waiting for pages.
+    cmp     dword [sv_cb_active_cnt], 0
+    jne     .flush_busy
+    lea     rdx, [sv_conns]
+    mov     ecx, SV_MAX_CONNS
+.flush_scan:
+    cmp     dword [rdx + ConnMeta.state], CONN_QUEUED
+    je      .flush_busy
+    cmp     dword [rdx + ConnMeta.state], CONN_CB_ACTIVE
+    je      .flush_busy
+    add     rdx, ConnMeta_size
+    dec     ecx
+    jnz     .flush_scan
     call    sv_reset_cache
-    mov     edi, [rbx + ConnMeta.fd]
     lea     rsi, [s_http_flush_ok]
+    jmp     .flush_reply
+.flush_busy:
+    lea     rsi, [s_http_flush_busy]
+.flush_reply:
+    mov     edi, [rbx + ConnMeta.fd]
     call    sv_write_cstr
     mov     edi, r15d
     call    sv_close_conn
@@ -3496,7 +3538,7 @@ sv_cb_mirror_c1_prefix:
     call    sched_build_batch
     mov     r15d, [sv_cb_batch + SchedBatch.M_total]
     test    r15d, r15d
-    jle     .mir_reap
+    jle     .mir_abort
 
     imul    rax, r14, SchedReq_size
     lea     rbp, [sv_cb_sched_reqs + rax]
@@ -3601,9 +3643,7 @@ sv_cb_mirror_c1_prefix:
 .mir_abort:
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
-    xor     edx, edx
-    mov     ecx, 1
-    call    sched_step_complete
+    call    sched_cancel_req
 .mir_reap:
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
@@ -3712,9 +3752,7 @@ sv_cb_run_engine:
     jl      .wd_abort_next
     lea     rdi, [sv_cb_sched]
     mov     esi, r12d
-    xor     edx, edx
-    mov     ecx, 1
-    call    sched_step_complete
+    call    sched_cancel_req
     mov     edi, r12d
     call    sv_cb_finish_slot
 .wd_abort_next:
@@ -3750,10 +3788,15 @@ sv_cb_run_engine:
     mov     eax, [rbx + CbReqState.conn_idx]
     imul    rax, rax, ConnMeta_size
     lea     rdi, [sv_conns + rax]
+    ; Keep the response counters from the original prefill. Draft context
+    ; lookup uses the latest scheduler prefix, which may include output.
+    test    dword [rbp + SchedReq.flags], REQ_FLAG_PREEMPTED
+    jnz     .ids_header
     mov     ecx, [rbp + SchedReq.radix_hit_pages]
     shl     ecx, KV_PAGE_SHIFT
     mov     [rdi + ConnMeta.radix_hit_toks], ecx
     mov     [rbx + CbReqState.skip_toks], ecx
+.ids_header:
     mov     rsi, rbx
     call    sv_cb_send_sse_hdr
 
@@ -3801,9 +3844,15 @@ sv_cb_run_engine:
     lea     rbp, [sv_cb_sched_reqs + rax]
     cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
     jne     .sel_lm_dec
+    ; Resumed re-prefill after preemption already emitted cur_tok -> skip LM head
+    imul    rax, r13, CbReqState_size
+    cmp     dword [sv_cb_req_st + rax + CbReqState.emitted], 0
+    jne     .sel_lm_next
     mov     eax, [rbp + SchedReq.prefill_done]
     add     eax, r15d
-    cmp     eax, [rbp + SchedReq.prompt_len]
+    mov     edx, [rbp + SchedReq.prompt_len]
+    add     edx, [rbp + SchedReq.gen_toks]
+    cmp     eax, edx
     jb      .sel_lm_next
     ; Final prefill chunk: append only last token (t0 + cnt - 1)
     lea     eax, [r14d + r15d - 1]
@@ -3911,11 +3960,18 @@ sv_cb_run_engine:
     jne     .proc_decode
 
     ; --- 5a. Prefill request ---
-    ; Queue all `cnt` prefill tokens for DFlash2 context KV ring commit!
+    ; Only the newest 2048 positions fit in a slot's DFlash2 ring.
+    ; Keep the original source rows and the full logical write range.
     cmp     qword [g_dflash2_dir], 0
     je      .pf_chk_final
     mov     ecx, [rsp + 8]          ; n_ctx
-    xor     edx, edx                ; k = 0..cnt-1
+    xor     edx, edx
+%ifdef MS_SPX_TP4
+    ; k = max(cnt - 2048, 0). Avoid two workgroups writing p & 2047.
+    mov     eax, [rsp + 24]
+    sub     eax, 2048
+    cmova   edx, eax
+%endif
     mov     r8d, [rsp + 20]         ; t0
     mov     r9d, [rbp + SchedReq.prefill_done]
 .pf_ctx_lp:
@@ -3942,10 +3998,18 @@ sv_cb_run_engine:
 .pf_chk_final:
     mov     eax, [rbp + SchedReq.prefill_done]
     add     eax, [rsp + 24]
-    cmp     eax, [rbp + SchedReq.prompt_len]
+    mov     edx, [rbp + SchedReq.prompt_len]
+    add     edx, [rbp + SchedReq.gen_toks]
+    cmp     eax, edx
     jb      .pf_interm
 
-    ; Final prefill chunk -> emit tok[0]!
+    ; Resumed prefill after preemption: cur_tok is already emitted and stored in
+    ; tok_buf[prompt_len + gen_toks]. Preserve ttft_ns, tok_buf, emitted, and SSE
+    ; stream, then transition back to DECODING and re-queue draft at seq_len.
+    cmp     dword [rbx + CbReqState.emitted], 0
+    jne     .pf_resume_done
+
+    ; Final initial prefill chunk -> emit tok[0]!
     mov     eax, [rsp + 20]
     add     eax, [rsp + 24]
     dec     eax
@@ -3984,6 +4048,11 @@ sv_cb_run_engine:
     cmp     dword [r14 + ConnMeta.max_tokens], 1
     jg      .pf_step_comp
     mov     dword [rsp + 28], 1
+    jmp     .pf_step_comp
+
+.pf_resume_done:
+    mov     r15d, [rbx + CbReqState.cur_tok]
+    mov     dword [rsp + 28], 0     ; is_done = 0 (resume decoding pending cur_tok)
 
 .pf_step_comp:
     lea     rdi, [sv_cb_sched]
@@ -3999,24 +4068,25 @@ sv_cb_run_engine:
     jmp     .proc_next
 
 .pf_q_draft:
-    ; Queue initial DFlash2 B=8 draft with shared donor prefix (ring_begin=0 on hit!)
+    ; Queue initial or resumed DFlash2 B=8 draft at base_pos = seq_len (prompt_len + gen_toks)
     cmp     qword [g_dflash2_dir], 0
     je      .proc_next
     mov     edi, r13d
-    mov     esi, [rbx + CbReqState.skip_toks]
+    mov     esi, [rbp + SchedReq.radix_hit_pages]
+    shl     esi, KV_PAGE_SHIFT
     call    sv_df_find_donor        ; rax = packed_slot, edx = req_ring_begin
     mov     ecx, [rsp + 12]
     mov     [sv_cb_df_cur_toks + rcx*4], r15d
 %ifdef MS_SPX_TP4
     mov     [sv_cb_df_slots + rcx*8], rax
     shl     rdx, 32
-    mov     eax, [rbp + SchedReq.prompt_len]
+    mov     eax, [rbp + SchedReq.seq_len]
     or      rax, rdx
     mov     [sv_cb_df_base_pos + rcx*8], rax
 %else
     mov     [sv_cb_df_slots + rcx*4], eax
     shl     edx, 16
-    mov     eax, [rbp + SchedReq.prompt_len]
+    mov     eax, [rbp + SchedReq.seq_len]
     or      eax, edx
     mov     [sv_cb_df_base_pos + rcx*4], eax
 %endif
@@ -4214,7 +4284,8 @@ sv_cb_run_engine:
     cmp     qword [g_dflash2_dir], 0
     je      .proc_next
     mov     edi, r13d
-    mov     esi, [rbx + CbReqState.skip_toks]
+    mov     esi, [rbp + SchedReq.radix_hit_pages]
+    shl     esi, KV_PAGE_SHIFT
     call    sv_df_find_donor        ; rax = packed_slot, edx = req_ring_begin
     mov     ecx, [rsp + 12]
 %ifdef MS_SPX_TP4

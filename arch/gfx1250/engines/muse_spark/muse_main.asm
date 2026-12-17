@@ -335,7 +335,9 @@ m_coll_32wg_on:     db 'MUSE-SPARK-KFD: 32-WG single-kernel fused collectives EN
 m_gu_highbw_on:     db 'MUSE-SPARK-KFD: MoE Gate+Up High-BW (38 KiB LDS, 8 WGs/CU) ENABLED',10,0
 m_pipe_on:          db 'MUSE-SPARK-KFD: bar=0 Atomic-Flag Pipelines (MoE #10->#11 + Dense->Lamport) ENABLED',10,0
 m_moe_mega_on:      db 'MUSE-SPARK-KFD: Single-Kernel Persistent MoE gu+dn Mega-Kernel (288 WGs, 38 KiB LDS) ENABLED',10,0
-m_dense_mega_on:    db 'MUSE-SPARK-KFD: Single-Kernel Dense+Lamport Mega-Kernels (#5+#6 AR, #13+#14 AG) ENABLED',10,0
+m_dense_mega_on:    db 'MUSE-SPARK-KFD: Fused output projection and attention reduction (#5+#6 AR) ENABLED',10,0
+m_ep_remap_err:     db 'MUSE-SPARK-KFD FATAL --ep-remap requires exactly 8 GPUs',10,0
+m_ep_remap_arg_err: db 'MUSE-SPARK-KFD FATAL --ep-remap requires a map file path',10,0
 m_ep_remap_on:      db 'MUSE-SPARK-KFD: Profile-Guided EP8 Expert Remap (62x256) ENABLED',10,0
 m_prefill_pfx:      db 'MUSE-SPARK-KFD: prefilling prompt_len=',0
 m_prefill_sfx:      db ' tokens...',10,0
@@ -688,7 +690,7 @@ g_use_coll_32wg:       resd 1                                        ; 1 if --co
 g_use_gu_highbw:       resd 1                                        ; 2=static HighBW (default), 1=persist (--gu-highbw), 0=N128
 g_use_pipe:            resd 1                                        ; 1 if --pipe enabled (bar=0 atomic-flag pipelines)
 g_use_moe_mega:        resd 1                                        ; 1 if --moe-mega enabled (single-kernel gu+dn!)
-g_use_dense_mega:      resd 1                                        ; 1 if --dense-mega enabled (#5+#6, #13+#14 mega!)
+g_use_dense_mega:      resd 1                                        ; 1 if --dense-mega enabled (fuses #5 and #6)
 g_dense_mega_gen:      resd 1                                        ; monotonic step_gen for --dense-mega (0 PCIe BAR writes!)
 g_b8_ib_dm_cnt:        resd MUSE_IB_SLOTS                            ; count of dense-mega target_cnt patches per IB slot
 g_b8_ib_dm_ptrs:       resq (MUSE_IB_SLOTS * 1024)                   ; pointers to target_cnt dwords in WB GTT kernargs
@@ -7385,9 +7387,7 @@ muse_forward_b8:
     mov edi,r14d
     call m_dispatch_lamport_moe_finalize_all
 
-    ; If --dense-mega enabled, #13 post_exp is fused directly into #14 k_postexp_lamport_ag_mega_b8!
-    cmp dword [g_use_dense_mega],0
-    jne .b8_post_exp_ag
+    ; Both post-FFN tails consume the split-K partials, including with --dense-mega.
     xor ebx,ebx
 .b8_post_exp_g:
     cmp ebx,[g_n_gpus]
@@ -7824,6 +7824,165 @@ muse_forward_b8:
     pop rbx
     ret
 
+%ifdef MS_SPX_TP4
+; ============================================================================
+; split_knobs_env - Parse PLASM_DF_SPLITS and PLASM_SWA_SPLITS from envp
+; ============================================================================
+section .rodata
+df_sp_key:  db 'PLASM_DF_SPLITS='
+df_sp_len   equ $-df_sp_key
+swa_sp_key: db 'PLASM_SWA_SPLITS='
+swa_sp_len  equ $-swa_sp_key
+section .data
+align 4
+global cb_df_splits, cb_swa_splits
+cb_df_splits:  dd 0
+cb_swa_splits: dd 0
+section .text
+global split_knobs_env
+split_knobs_env:
+    mov dword [cb_df_splits], 0
+    mov dword [cb_swa_splits], 0
+    mov r8, rdi
+    xor r9d, r9d                ; bit0=df_splits, bit1=swa_splits
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [df_sp_key]
+    mov ecx, df_sp_len
+    repe cmpsb
+    jne .chk_swa
+    bts r9d, 0
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_df
+    cmp eax, 8
+    je .set_df
+    cmp eax, 16
+    je .set_df
+    cmp eax, 32
+    jne .bad
+.set_df:
+    mov [cb_df_splits], eax
+    jmp .next
+.chk_swa:
+    mov rdi, [r8-8]
+    lea rsi, [swa_sp_key]
+    mov ecx, swa_sp_len
+    repe cmpsb
+    jne .next
+    bts r9d, 1
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_swa
+    cmp eax, 16
+    je .set_swa
+    cmp eax, 22
+    je .set_swa
+    cmp eax, 32
+    je .set_swa
+    cmp eax, 33
+    jne .bad
+.set_swa:
+    mov [cb_swa_splits], eax
+    jmp .next
+.parse_u32:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .p_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    xor eax, eax
+    ret
+.p_nonzero:
+    xor eax, eax
+.p_loop:
+    imul eax, 10
+    add eax, edx
+    cmp eax, 4096
+    ja .bad
+    inc rdi
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .p_ret
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    jmp .p_loop
+.p_ret:
+    ret
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+; ============================================================================
+; maxrun_env - Parse PLASM_MAX_RUN=0..64 from envp (exit 64 on malformed/dup)
+; ============================================================================
+extern sched_max_run
+section .rodata
+maxrun_key: db 'PLASM_MAX_RUN='
+maxrun_len  equ $ - maxrun_key
+section .text
+global maxrun_env
+maxrun_env:
+    mov dword [sched_max_run], 0
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [maxrun_key]
+    mov ecx, maxrun_len
+    repe cmpsb
+    jne .next
+    bts r9d, 0
+    jc .bad
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .mr_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov dword [sched_max_run], 0
+    jmp .next
+.mr_nonzero:
+    xor eax, eax
+.mr_digit:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    imul eax, 10
+    add eax, edx
+    cmp eax, 64
+    ja .bad
+    inc rdi
+    cmp byte [rdi], 0
+    jne .mr_digit
+    mov [sched_max_run], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+
 ; ============================================================================
 %ifdef CB_S4
 section .rodata
@@ -7869,8 +8028,14 @@ s4_env:
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
+    call maxrun_env
+%ifdef MS_SPX_TP4
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
+    call split_knobs_env
+%endif
 %ifdef CB_S4
-    lea rdi, [rsp + rbx*8 + 16]
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
     call s4_env
 %endif
 
@@ -8105,7 +8270,7 @@ _start:
     jz .chk_draft_len_flag
     inc r13
     cmp r13,rbx
-    jae .args_done
+    jae .missing_ep_remap_arg
     mov rax,[r12 + r13*8]
     mov [g_ep_remap_path],rax
     jmp .arg_next
@@ -8192,7 +8357,24 @@ _start:
     mov eax,SYS_exit
     syscall
 
+.missing_ep_remap_arg:
+    lea rdi,[m_ep_remap_arg_err]
+    jmp .ep_remap_error
+
 .init_kfd:
+    ; The loader and router encode an EP8 owner and a 5-bit local expert.
+    ; Check after parsing so a positional GPU count can follow the option.
+    cmp qword [g_ep_remap_path],0
+    je .ep_remap_ok
+    cmp dword [g_n_gpus],8
+    je .ep_remap_ok
+    lea rdi,[m_ep_remap_err]
+.ep_remap_error:
+    call muse_print_str
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+.ep_remap_ok:
     ; Compute derived TP/EP shard sizes
     mov eax,MS_N_EXPERT
     xor edx,edx

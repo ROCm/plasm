@@ -333,6 +333,77 @@ def test_router_topk4_and_argmax(kfd):
     np.testing.assert_allclose(float(ov_b.read_array(np.float32, 1)[0]), 42.5, atol=1e-6)
 
 
+def test_router_topk4_ties(kfd):
+    """Regression test: tied selection scores across lanes must not drop tied experts or diverge sum4."""
+    kr = kfd.load_kernel(BIN_DIR / "k_router_topk4.bin")
+    ids_b = kfd.alloc(16)
+    w_b = kfd.alloc(16)
+    l_b = kfd.alloc(128 * 4)
+    b_b = kfd.alloc(128 * 4)
+
+    def run_router(logits, bias, ep_rank=0, epg=128, routed_scale=2.0):
+        l_b.write_array(logits.astype(np.float32))
+        b_b.write_array(bias.astype(np.float32))
+        ka = struct.pack("<QQQQIIfI", ids_b.va, w_b.va, l_b.va, b_b.va, ep_rank, epg, routed_scale, 0)
+        kfd.dispatch(kr, ka, grid_x=WAVE, block_x=WAVE, lds_bytes=0)
+        return ids_b.read_array(np.int32, 4).copy(), w_b.read_array(np.float32, 4).astype(np.float64)
+
+    # Case 1: 2-way cross-lane tie at top (experts 0 and 1 equal max sel, distinct 3rd/4th)
+    logits = np.full(128, -5.0, dtype=np.float32)
+    bias = np.zeros(128, dtype=np.float32)
+    logits[0] = logits[1] = 2.0
+    logits[5] = 1.5
+    logits[9] = 1.0
+    logits[32] = 0.5
+    scores = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    got_ids, got_w = run_router(logits, bias)
+    assert len(set(got_ids.tolist())) == 4, f"Duplicate experts in top-4: {got_ids}"
+    assert set(got_ids.tolist()) == {0, 1, 5, 9}, f"Dropped tied expert: got {got_ids}"
+    ref_w = (scores[got_ids] / (np.sum(scores[got_ids]) + 1e-15)) * 2.0
+    np.testing.assert_allclose(got_w, ref_w, atol=1e-5, rtol=1e-5)
+
+    # Case 2: 4-way cross-lane tie (experts 0, 1, 2, 3 equal max sel)
+    logits = np.full(128, -5.0, dtype=np.float32)
+    logits[0:4] = 2.5
+    scores = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    got_ids, got_w = run_router(logits, bias)
+    assert set(got_ids.tolist()) == {0, 1, 2, 3}, f"4-way tie failed: got {got_ids}"
+    np.testing.assert_allclose(got_w, np.full(4, 0.5), atol=1e-5, rtol=1e-5)
+
+    # Case 3: Tied sel = score + bias with distinct unbiased scores (verifies canonical sum4 & local_w)
+    logits = np.full(128, -6.0, dtype=np.float32)
+    bias = np.zeros(128, dtype=np.float32)
+    # Match exact FP32 sel = 1.5f for experts 0 and 1 using distinct logits/biases
+    logits[0] = 0.0  # sigmoid(0) = 0.5
+    bias[0] = np.float32(1.0)
+    logits[1] = np.float32(math.log(3.0))  # sigmoid = 0.75
+    s1 = np.float32(1.0 / (1.0 + math.exp(-float(logits[1]))))
+    bias[1] = np.float32(np.float32(1.5) - s1)
+    logits[7] = 1.0
+    logits[11] = 0.5
+    scores = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    got_ids, got_w = run_router(logits, bias)
+    assert set(got_ids.tolist()) == {0, 1, 7, 11}, f"Distinct-score tie failed: got {got_ids}"
+    ref_w = (scores[got_ids] / (np.sum(scores[got_ids]) + 1e-15)) * 2.0
+    np.testing.assert_allclose(got_w, ref_w, atol=2e-5, rtol=2e-5)
+
+    # Case 4: EP4 rank-sharded view of cross-rank tie (experts 0, 33, 66, 99 tied across ranks 0..3)
+    logits = np.full(128, -5.0, dtype=np.float32)
+    bias = np.zeros(128, dtype=np.float32)
+    for e in (0, 33, 66, 99):
+        logits[e] = 2.0
+    recovered = []
+    weight_sum = 0.0
+    for ep_rank in range(4):
+        l_ids, l_w = run_router(logits, bias, ep_rank=ep_rank, epg=32)
+        for lid, lw in zip(l_ids.tolist(), l_w.tolist()):
+            if lid >= 0:
+                recovered.append(ep_rank * 32 + lid)
+                weight_sum += lw
+    assert set(recovered) == {0, 33, 66, 99}, f"EP4 cross-rank tie failed: {recovered}"
+    np.testing.assert_allclose(weight_sum, 2.0, atol=1e-5)
+
+
 @pytest.mark.skipif(ARCH != "gfx1250", reason="TP4/TP8 allreduce is gfx1250-only")
 def test_allreduce_8gpu_res(kfd):
     rng = np.random.default_rng(9)

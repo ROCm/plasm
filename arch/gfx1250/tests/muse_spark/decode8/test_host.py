@@ -48,7 +48,7 @@ WRAPPER = """
 section .rodata
 global sizes
 sizes: dd CbGpuWs_size, CbGpuWs.kernargs, CK_COUNT
-       dd MuseLayer_size, MuseLayer.quant_type, MuseLayer.is_full_attn
+       dd MuseLayer_size, MuseLayer.quant_type, MuseLayer.is_full_attn, CK_S4
 global cb_inited, cb_ws, cb_kern_va, cb_shared_meta, cb_fp8_kv_enabled
 global cb_4wg_enabled, cb_ep_remap_gpu, cb_lamp_ag_slot, cb_lamp_rs_slot
 global cb_ssq_slot, cb_kv_base, cb_kv_scale_base, cb_lamp_ag, cb_lamp_rs

@@ -95,7 +95,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     20, 0xBFB8AA3B             ; -log2(e)
     R4_S_MOV_B32_LIT     21, 0x7FFFFFFF             ; abs mask
     R4_S_MOV_B32_LIT     22, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     23, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     23, 0x3B14F209             ; 1.0f / 440.0f
 
     ; Per-thread offsets
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = tid * 16 (F32 B128 off)

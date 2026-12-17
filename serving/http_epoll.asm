@@ -178,7 +178,7 @@ plasm_http_listen_tcp:
     mov     qword [rsp + 8], rax
     mov     word  [rsp + 0], AF_INET
     mov     eax, r12d
-    xchg    al, ah                  ; htons(port)
+    ror     ax, 8                   ; htons(port) (NASM 2.16 == 3.01)
     mov     word  [rsp + 2], ax
     mov     dword [rsp + 4], 0x0100007F ; htonl(127.0.0.1)
 
@@ -211,7 +211,7 @@ plasm_http_listen_tcp:
     test    rax, rax
     js      .fail_close
     movzx   eax, word [rsp + 2]
-    xchg    al, ah                  ; ntohs(sin_port)
+    ror     ax, 8                   ; ntohs(sin_port) (NASM 2.16 == 3.01)
     mov     word [r13], ax
 
 .done_ok:

@@ -301,6 +301,32 @@ times (256 - 64) db 0
 .do_sk_reduce:
     ; slice_stride = M * 8192 * 4 = M << 15 -> s55
     R4_S_LSHL_B32        55, 42, R_IMM(15)
+    ; split_k=4. Keep the same stride and ordered FP32 adds.
+    ; v20:51 are free until packing and the later peer reads.
+    R4_S_CMP_EQ_U32      43, R_IMM(4)
+    R4_S_CBRANCH_SCC0    .sk_generic
+    %assign _slice 0
+    %rep 4
+    %if _slice > 0
+    R4_S_ADD_CO_U32      4,  4,  55
+    R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
+    %endif
+    R4_GLOBAL_LOAD_B128  (20 + 8*_slice), 11, 4, 0
+    R4_GLOBAL_LOAD_B128  (24 + 8*_slice), 11, 4, 16
+    %assign _slice _slice + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _slice 1
+    %rep 3
+    %assign _i 0
+    %rep 8
+    R4_V_ADD_F32_E32     (20 + _i), R_VSRC(20 + _i), (20 + 8*_slice + _i)
+    %assign _i _i + 1
+    %endrep
+    %assign _slice _slice + 1
+    %endrep
+    R4_S_BRANCH          .sk_done
+.sk_generic:
     ; Load slice 0 directly into v[20:27]
     R4_GLOBAL_LOAD_B128  20, 11, 4, 0
     R4_GLOBAL_LOAD_B128  24, 11, 4, 16
@@ -412,25 +438,44 @@ times (256 - 64) db 0
     %endrep
     R4_S_WAIT_LOADCNT    0
 
-    R4_S_MOV_B32         38, R_IMM(0)
-    %assign _p 0
-    %rep 4
-    R4_S_CMP_EQ_U32      23, R_IMM(_p)
-    R4_S_CBRANCH_SCC1    .chk_sk_%[_p]
-    %assign _d 0
-    %rep 4
-    R4_V_LSHLREV_B32_E32 56, R_IMM(16), (40 + _p * 4 + _d)
+    ; Reduce only the received BF16 words. Signed minimum -32768 is the sentinel.
+    R4_V_MOV_B32_E32 56, R_IMM(0)
+    R4_V_MOV_B32_E32 57, R_IMM(0)
+    R4_S_CMP_EQ_U32 23, R_IMM(0)
+    R4_S_CBRANCH_SCC1 .skip_min0_0
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((40) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((41) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((42) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((43) << 9)  ; v_pk_min_i16
+.skip_min0_0:
+    R4_S_CMP_EQ_U32 23, R_IMM(1)
+    R4_S_CBRANCH_SCC1 .skip_min0_1
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((44) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((45) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((46) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((47) << 9)  ; v_pk_min_i16
+.skip_min0_1:
+    R4_S_CMP_EQ_U32 23, R_IMM(2)
+    R4_S_CBRANCH_SCC1 .skip_min0_2
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((48) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((49) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((50) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((51) << 9)  ; v_pk_min_i16
+.skip_min0_2:
+    R4_S_CMP_EQ_U32 23, R_IMM(3)
+    R4_S_CBRANCH_SCC1 .skip_min0_3
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((52) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((53) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (56), 0x1a020100 | (56) | ((54) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (57), 0x1a020100 | (57) | ((55) << 9)  ; v_pk_min_i16
+.skip_min0_3:
+    dd 0xcc084000 | (56), 0x1a020100 | (57) | ((56) << 9)  ; v_pk_min_i16
+    R4_V_LSHLREV_B32_E32 57, R_IMM(16), 56
+    R4_V_AND_B32_E32     56, 31, 56
+    R4_V_CMP_EQ_U32_E32  35, 57
+    R4_S_MOV_B32         38, S_VCC_LO
     R4_V_CMP_EQ_U32_E32  35, 56
     R4_S_OR_B32          38, 38, S_VCC_LO
-    R4_V_AND_B32_E32     56, 31, (40 + _p * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  35, 56
-    R4_S_OR_B32          38, 38, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
-.chk_sk_%[_p]:
-    %assign _p _p + 1
-    %endrep
-
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC1    .clr_all
     R4_S_NOP             15

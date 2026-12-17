@@ -190,12 +190,19 @@ default rel
 %define CK_XGMI_BARRIER         90
 %define CK_SWIGLU               91
 %define CK_LMHEAD_ARGMAX        92
+%define CK_BASE_COUNT           93
+%assign CK_COUNT                CK_BASE_COUNT
+%ifdef MS_SPX_TP4
+extern cb_df_splits, cb_swa_splits
+%assign CK_MOE_GU_PERSIST_TK512 CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_MOE_DN_PERSIST_TK512 CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%endif
 %ifdef CB_S4
-%define CK_S4                   93
-%define CK_COUNT                94
 extern cb_s4_mode
-%else
-%define CK_COUNT                93
+%assign CK_S4                   CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -217,17 +224,17 @@ struc CbGpuWs
     .moe_pre_q4:        resq 1          ; +0x060 u8[1024, 2048]      ( 2 MiB)
     .moe_pre_sc:        resq 1          ; +0x068 u8[1024, 128]       (128 KiB)
     .moe_pre_bf16:      resq 1          ; +0x070 bf16[1024, 4096]    ( 8 MiB)
-    .tile_local_e:      resq 1          ; +0x078 i32[576]            ( 4 KiB)
-    .tile_tok_ids:      resq 1          ; +0x080 i32[576 * 16]       (40 KiB)
-    .tok_tile_slot:     resq 1          ; +0x088 i32[1024 * 8]       (32 KiB)
+    .tile_local_e:      resq 1          ; +0x078 i32[CB_MAX_TILES]
+    .tile_tok_ids:      resq 1          ; +0x080 i32[CB_MAX_TILES * 16]
+    .tok_tile_slot:     resq 1          ; +0x088 i32[CB_MAX_M * 8]
     .meta:              resq 1          ; +0x090 u32[16]             (64 B)
-    .tile_a_q4:         resq 1          ; +0x098 u8[576*16, 2048]    (18 MiB)
-    .tile_a_sc:         resq 1          ; +0x0A0 u8[576*16, 128]     (1.125 MiB)
-    .tile_mid_q4:       resq 1          ; +0x0A8 u8[576*16, 2048]    (18 MiB)
-    .tile_mid_sc:       resq 1          ; +0x0B0 u8[576*16, 128]     (1.125 MiB)
-    .tile_a_bf16:       resq 1          ; +0x0B8 bf16[576*16, 4096]  (72 MiB)
-    .tile_mid_bf16:     resq 1          ; +0x0C0 bf16[576*16, 4096]  (72 MiB)
-    .tile_dn_f32:       resq 1          ; +0x0C8 f32[576*16, 4096]   (144 MiB)
+    .tile_a_q4:         resq 1          ; +0x098 u8[CB_MAX_TILES*16, 2048]
+    .tile_a_sc:         resq 1          ; +0x0A0 u8[CB_MAX_TILES*16, 128]
+    .tile_mid_q4:       resq 1          ; +0x0A8 u8[CB_MAX_TILES*16, 2048]
+    .tile_mid_sc:       resq 1          ; +0x0B0 u8[CB_MAX_TILES*16, 128]
+    .tile_a_bf16:       resq 1          ; +0x0B8 bf16[CB_MAX_TILES*16, 4096]
+    .tile_mid_bf16:     resq 1          ; +0x0C0 bf16[CB_MAX_TILES*16, 4096]
+    .tile_dn_f32:       resq 1          ; +0x0C8 f32[CB_MAX_TILES*16, 4096]
     .taps_bf16:         resq 1          ; +0x0D0 bf16[1024, 40960]   (80 MiB)
     .logits:            resq 1          ; +0x0D8 f32[1024, 25256]    (104 MiB)
     ; DFlash2 batched scratch (all disjoint from taps_bf16!, sized for M_df=1024)
@@ -415,6 +422,13 @@ kn_cb_35:           db 'k_f32_to_bf16.bin',0
 kn_cb_36:           db 'k_xgmi_barrier_8gpu.bin',0
 kn_cb_37:           db 'k_swiglu_muse.bin',0
 kn_cb_38:           db 'k_lmhead_softcap_argmax.bin',0
+%ifdef MS_SPX_TP4
+kn_moe_gu_tk512:    db 'k_cb_moe_gu_mxfp4_persist_tk512.bin',0
+kn_moe_dn_tk512:    db 'k_cb_moe_dn_mxfp4_persist_tk512.bin',0
+%endif
+%ifdef CB_S4
+kn_cb_s4:           db 'k_cb_gqa_s4_fp8.bin',0
+%endif
 
 cb_kname_tbl:
     dq kn_cb_0,  kn_cb_1,  kn_cb_2,  kn_cb_3
@@ -442,9 +456,14 @@ cb_kname_tbl:
     dq kn_cb_30, kn_cb_31
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
+%ifdef MS_SPX_TP4
+    dq kn_moe_gu_tk512, kn_moe_dn_tk512
+%endif
 %ifdef CB_S4
     dq kn_cb_s4
-kn_cb_s4: db 'k_cb_gqa_s4_fp8.bin',0
+%endif
+%if ($ - cb_kname_tbl) != (CK_COUNT * 8)
+    %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
 
 section .bss
@@ -877,16 +896,12 @@ cb_load_kern_one:
     je      .name_ok
     lea     r12, [kn_cb_33_remap]
 .name_ok:
-%ifdef CB_S4
-    cmp     edi, CK_S4
-    je      .s4_dir
-%endif
+    cmp     edi, CK_BASE_COUNT
+    jae     .serving_kern
     cmp     edi, CK_SERVING_COUNT
     jge     .try_kern_dir
-%ifdef CB_S4
-.s4_dir:
-%endif
 
+.serving_kern:
     ; Serving kernel: try serving/build/<name>, fallback build/<name>
     lea     rdi, [cb_path_buf]
     lea     rsi, [s_cb_dir1]
@@ -4075,16 +4090,17 @@ muse_cb_forward_816b:
     mov     ecx, [r12 + CbFwdArgs.capture_taps]
     mov     [rsp + 32], ecx
 
-    ; num_moe_slots = min(CB_MAX_TILES, ((M * 8 + 15) >> 4) + MS_EXPERTS_PER_GPU)
+%if (((CB_MAX_M * 8 + 15) >> 4) + MS_EXPERTS_PER_GPU) > CB_MAX_TILES
+    %error "CB_MAX_TILES is smaller than worst-case M16 tile count for CB_MAX_M"
+%endif
+    ; num_moe_slots = ((M * 8 + 15) >> 4) + MS_EXPERTS_PER_GPU (reject if > CB_MAX_TILES)
     mov     ecx, eax
     shl     ecx, 3
     add     ecx, 15
     shr     ecx, 4
     add     ecx, MS_EXPERTS_PER_GPU
     cmp     ecx, CB_MAX_TILES
-    jbe     .ns_ok
-    mov     ecx, CB_MAX_TILES
-.ns_ok:
+    ja      .err_inval
     mov     [rsp + 16], ecx
 
     ; Upload tok_ids, tok_meta, attn_tiles, bt_full, bt_swa -> coherent GTT slab
@@ -4708,6 +4724,20 @@ muse_cb_forward_816b:
     jne     .sp4_cap_def
     cmp     eax, 1536
     jb      .sp4_cap_def
+    test    ecx, ecx
+    jnz     .sp4_swa_knob_skip
+    mov     r13d, [cb_swa_splits]
+    test    r13d, r13d
+    jz      .sp4_swa_knob_skip
+    mov     eax, 12288
+    xor     edx, edx
+    mov     ecx, [rsp + 8]
+    div     ecx
+    cmp     r13d, eax
+    jbe     .gqa_fp8_ns_ok
+    mov     r13d, eax
+    jmp     .gqa_fp8_ns_ok
+.sp4_swa_knob_skip:
     mov     r11d, 16
     lea     r10d, [eax + 63]
     shr     r10d, 6
@@ -5596,7 +5626,11 @@ muse_cb_forward_816b:
 .moe_gu_start:
     ; k_cb_moe_gu_mxfp4_{m32_,}persist (M_TILE=32 when M>=128, else M_TILE=16!)
     mov     edi, ebx
+%ifdef MS_SPX_TP4
+    mov     esi, CK_MOE_GU_PERSIST_TK512
+%else
     mov     esi, CK_MOE_GU_PERSIST
+%endif
     cmp     dword [rsp + 48], 0
     je      .gu_kid_ok
     mov     esi, CK_MOE_GU_M32_PERSIST
@@ -5659,9 +5693,9 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
     cmp     dword [rsp + 48], 0
     jne     .gu_tp4_m32
-    mov     ecx, (1024 * 32)
+    mov     ecx, (2560 * 32)
     mov     r8d, 32
-    mov     r9d, 26624
+    mov     r9d, 34816
     jmp     .gu_enq
 .gu_tp4_m32:
     mov     ecx, (1536 * 64)
@@ -5681,7 +5715,11 @@ muse_cb_forward_816b:
 
     ; k_cb_moe_dn_mxfp4_{m32_,}persist (M_TILE=32 when M>=128, else M_TILE=16!)
     mov     edi, ebx
+%ifdef MS_SPX_TP4
+    mov     esi, CK_MOE_DN_PERSIST_TK512
+%else
     mov     esi, CK_MOE_DN_PERSIST
+%endif
     cmp     dword [rsp + 48], 0
     je      .dn_kid_ok
     mov     esi, CK_MOE_DN_M32_PERSIST
@@ -5730,7 +5768,7 @@ muse_cb_forward_816b:
     jne     .dn_tp4_m32
     mov     ecx, (1024 * 64)
     mov     r8d, 64
-    mov     r9d, 45056
+    mov     r9d, 43008
     jmp     .dn_enq
 .dn_tp4_m32:
     mov     ecx, (1024 * 128)
@@ -7480,6 +7518,12 @@ muse_cb_dflash2_step:
     cmp     dword [rsp + 12], 16
     ja      .df_sp_ok
     mov     r12d, 8
+    cmp     dword [rsp + 12], 4
+    ja      .df_sp_ok
+    mov     eax, [cb_df_splits]
+    test    eax, eax
+    jz      .df_sp_ok
+    mov     r12d, eax
 %else
     cmp     dword [rsp + 12], 4
     jb      .df_gqa_small

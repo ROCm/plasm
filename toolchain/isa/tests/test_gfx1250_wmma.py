@@ -168,6 +168,34 @@ def test_spacing():
                                      (256, 280, 0, 1, 'WAW', [24])]
 
 
+def test_wmma_wait_macros(tmp_path=None):
+    import struct
+    import tempfile
+
+    isa_dir = Path(__file__).resolve().parent.parent
+    src = """\
+bits 64
+%include "gfx1250_strict.inc"
+G1250_WMMA_WAIT_VALU_BF16
+G1250_WMMA_WAIT_WMMA_BF16
+G1250_WMMA_WAIT_VALU_FP4
+G1250_WMMA_WAIT_WMMA_FP4
+G1250_WMMA_WAIT_VALU_FP8_64
+G1250_WMMA_WAIT_WMMA_FP8_64
+"""
+    with tempfile.TemporaryDirectory() as td:
+        asm = Path(td) / 'wait_macros.asm'
+        out = Path(td) / 'wait_macros.bin'
+        asm.write_text(src)
+        subprocess.run(['nasm', f'-I{isa_dir}/', '-Wall', '-Werror', '-f', 'bin',
+                        str(asm), '-o', str(out)], check=True)
+        raw = out.read_bytes()
+    expected_nops = 4 + 5 + 1 + 2 + 1 + 2
+    assert len(raw) == expected_nops * 4
+    words = struct.unpack(f'<{expected_nops}I', raw)
+    assert all(w == 0x7E000000 for w in words)
+
+
 def main():
     import argparse
     import csv
