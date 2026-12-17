@@ -40,6 +40,34 @@ bits 64
 %define V_ROW_STRIDE    68                          ; 64B FP8 + 4B bank-pad
 %define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue!)
 %define LDS_BYTES       (8 * V_WAVE_STRIDE)         ; 17408 B total (zero barriers!)
+%macro WMMA_ZERO 3
+    dd (0xCC6A0000 | (%1))
+    dd (0x1A000000 | ((256+(%2))) | ((256+(%3))<<9))
+%endmacro
+%macro X16 2
+    dd 0xd65c0000 | (%1)
+    dd (256+(%2)) | (76<<9) | (77<<18)
+%endmacro
+%macro PK_MUL 3
+    dd 0xcc284000 | (%1)
+    dd 0x1a000000 | (256+(%2)) | ((256+(%3))<<9)
+%endmacro
+%macro PK_BCAST_MUL 3
+    dd 0xcc284000 | (%1)
+    dd 0x12000000 | (256+(%2)) | ((256+(%3))<<9)
+%endmacro
+%macro PK_SUB11 2
+    dd 0xcc295200 | (%1)
+    dd 0x5a000000 | (256+(%2)) | (266<<9)
+%endmacro
+%macro PK_FMA10 2
+    dd 0xcc1f4000 | (%1)
+    dd 0x10000000 | 266 | ((256+(%2))<<9) | ((256+(%1))<<18)
+%endmacro
+%macro MAX3 4
+    dd 0xd62a0000 | (%1)
+    dd (256+(%2)) | ((256+(%3))<<9) | ((256+(%4))<<18)
+%endmacro
 
 %macro G1250_V_READLANE_B32_IMM 3 ; sdst, vsrc, lane_imm (0..31)
     dd (0xD7600000 | ((%1) & 0x7F))
@@ -56,53 +84,9 @@ bits 64
     dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
-%macro PV_LOAD_DT 1 ; d_off (0, 16, 32, or 48)
-    %assign _k 0
-    %rep 8
-    R4_DS_LOAD_B32       (88 + _k), 6, ((%1) + _k * V_ROW_STRIDE)
-    %assign _k _k + 1
-    %endrep
-    %assign _k 0
-    %rep 8
-    R4_DS_LOAD_B32       (96 + _k), 6, ((%1) + (8 + _k) * V_ROW_STRIDE)
-    %assign _k _k + 1
-    %endrep
-%endmacro
-
-%macro PV_PERM_WMMA 0
-    ; Pack 16 keys (v[88..103]) -> 4 FP8 dwords (v[80..83]) using v7 & s28=0x05040100
-    R4_V_PERM_B32        14, R_VSRC(89), R_VSRC(88), R_VSRC(7)
-    R4_V_PERM_B32        15, R_VSRC(91), R_VSRC(90), R_VSRC(7)
-    R4_V_PERM_B32        80, R_VSRC(15), R_VSRC(14), 28
-
-    R4_V_PERM_B32        14, R_VSRC(93), R_VSRC(92), R_VSRC(7)
-    R4_V_PERM_B32        15, R_VSRC(95), R_VSRC(94), R_VSRC(7)
-    R4_V_PERM_B32        81, R_VSRC(15), R_VSRC(14), 28
-
-    R4_V_PERM_B32        14, R_VSRC(97), R_VSRC(96), R_VSRC(7)
-    R4_V_PERM_B32        15, R_VSRC(99), R_VSRC(98), R_VSRC(7)
-    R4_V_PERM_B32        82, R_VSRC(15), R_VSRC(14), 28
-
-    R4_V_PERM_B32        14, R_VSRC(101), R_VSRC(100), R_VSRC(7)
-    R4_V_PERM_B32        15, R_VSRC(103), R_VSRC(102), R_VSRC(7)
-    R4_V_PERM_B32        83, R_VSRC(15),  R_VSRC(14),  28
-
-    ; Pull k=16..31 from lane_half=1 into v[84:87] of lane_half=0
-    R4_DS_BPERMUTE_B32   84, 1, 80
-    R4_DS_BPERMUTE_B32   85, 1, 81
-    R4_DS_BPERMUTE_B32   86, 1, 82
-    R4_DS_BPERMUTE_B32   87, 1, 83
-
-    ; Zero temporary O_tile (v[72:79]) while bpermute is in flight
-    %assign _r 72
-    %rep 8
-    R4_V_MOV_B32_E32     _r, R_IMM(0)
-    %assign _r _r + 1
-    %endrep
-
-    R4_S_WAIT_DSCNT      0
-    G1250_V_WMMA_F32_16X16X64_FP8 72, 64, 80, 72
-    dd 0x7e000000       ; v_nop. Separate the FP8 WMMA result from its first VALU read.
+%macro S4_TRANSPOSE 3
+    dd 0xdbf40000 | (%3)                      ; ds_load_tr8_b64
+    dd ((%1)<<24) | (%2)
 %endmacro
 
 %macro PV_ACC 1 ; o_vbase (32, 40, 48, or 56)
@@ -219,8 +203,8 @@ bits 64
 .off_done_%1:
 %endmacro
 
-; 104 VGPRs, 17408 B LDS (zero barriers!)
-GFX1250_KERNEL_DESC 256, 112, LDS_BYTES, 104, 0, 0x80
+; 112 VGPRs, 17408 B LDS (zero barriers!)
+GFX1250_KERNEL_DESC 256, 112, LDS_BYTES, 112, 0, 0x80
 times (256 - 64) db 0
 
     ; s2 = tgid, s3 = wave_id (0..7 = qh_local), v0 = lane_id (0..31)
@@ -343,15 +327,15 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride!)
     R4_S_LSHL_B32        41, 18, R_IMM(10)          ; s41 = page_bytes = 16 * kv_stride (2048B for TP8)
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     27, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
     R4_S_MOV_B32_LIT     28, 0x05040100             ; perm sel: combine two u16 pairs
     R4_S_MOV_B32_LIT     29, 0xFF800000             ; -inf
     R4_S_MOV_B32_LIT     63, 0x7FFFFFFF             ; abs mask
 
     R4_V_AND_B32_E32     12, R_IMM(15), 0           ; v12 = lane_row (0..15)
     R4_V_LSHRREV_B32_E32 13, R_IMM(4), 0            ; v13 = lane_half (0..1)
-    R4_V_XOR_B32_E32     1,  R_IMM(16), 0
-    R4_V_LSHLREV_B32_E32 1,  R_IMM(2), 1            ; v1 = (lane ^ 16) * 4
+    R4_S_MOV_B32_LIT 76,0x76543210
+    R4_S_MOV_B32_LIT 77,0xfedcba98
     R4_V_LSHLREV_B32_E32 28, R_IMM(5), 13           ; v28 = lane_half * 32 (bperm base for k/v scales)
 
     ; SWA window=2048 lower bounds
@@ -481,12 +465,12 @@ times (256 - 64) db 0
 
     R4_GLOBAL_LOAD_B128  64, 14, 6, 0
     R4_GLOBAL_LOAD_B128  68, 14, 6, 16
-    R4_GLOBAL_LOAD_B128  72, 14, 6, 32
-    R4_GLOBAL_LOAD_B128  76, 14, 6, 48
-    R4_GLOBAL_LOAD_B128  80, 14, 6, 64
-    R4_GLOBAL_LOAD_B128  84, 14, 6, 80
-    R4_GLOBAL_LOAD_B128  88, 14, 6, 96
-    R4_GLOBAL_LOAD_B128  92, 14, 6, 112
+    R4_GLOBAL_LOAD_B128  88, 14, 6, 32
+    R4_GLOBAL_LOAD_B128  92, 14, 6, 48
+    R4_GLOBAL_LOAD_B128  96, 14, 6, 64
+    R4_GLOBAL_LOAD_B128  100, 14, 6, 80
+    R4_GLOBAL_LOAD_B128  104, 14, 6, 96
+    R4_GLOBAL_LOAD_B128  108, 14, 6, 112
 
     ; Advance k_pool, v_pool, k_scale_pool, v_scale_pool once by kv_h * 64
     R4_S_LSHL_B32        30, 21, R_IMM(6)
@@ -499,28 +483,34 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      66, 66, 30
     R4_S_ADD_CO_CI_U32   67, 67, R_IMM(0)
 
-    ; Precompute per-wave LDS V-transpose addresses (2176 B/wave, zero bank conflicts!)
-    R4_S_MOV_B32_LIT     30, V_WAVE_STRIDE
-    R4_S_MUL_I32         30, 3, 30                  ; s30 = wave_base
-    R4_S_MOV_B32_LIT     31, V_ROW_STRIDE
-    R4_V_MUL_LO_U32      5, R_VSRC(0), 31
-    R4_V_ADD_NC_U32_E32  5, 30, 5                   ; v5 = lds_wr = wave_base + lane * 68
-
-    R4_S_MOV_B32_LIT     31, (16 * V_ROW_STRIDE)
-    R4_V_MUL_LO_U32      6, R_VSRC(13), 31
-    R4_V_ADD_NC_U32_E32  6, 30, 6
-    R4_V_AND_B32_E32     15, R_IMM(12), 12          ; (lane_row & 12) = dword byte offset (0,4,8,12)
-    R4_V_ADD_NC_U32_E32  6, R_VSRC(6), 15           ; v6 = lds_rd
-
-    ; v7 = perm_sel_lo = 0x00000400 + (lane_row & 3) * 0x00000101
-    R4_V_AND_B32_E32     7, R_IMM(3), 12
-    R4_S_MOV_B32_LIT     31, 0x00000101
-    R4_V_MUL_LO_U32      7, R_VSRC(7), 31
-    R4_S_MOV_B32_LIT     31, 0x00000400
-    R4_V_ADD_NC_U32_E32  7, 31, 7
+    ; 32 rows of 64 bytes in the existing 2176 bytes per wave.
+    R4_S_MOV_B32_LIT 30,V_WAVE_STRIDE
+    R4_S_MUL_I32 30,3,30
+    R4_V_LSHLREV_B32_E32 5,R_IMM(6),0
+    R4_V_ADD_NC_U32_E32 5,30,5
+    R4_V_AND_B32_E32 6,R_IMM(3),0
+    R4_V_LSHLREV_B32_E32 6,R_IMM(6),6
+    R4_V_AND_B32_E32 14,R_IMM(8),0
+    R4_V_LSHLREV_B32_E32 14,R_IMM(5),14
+    R4_V_ADD_NC_U32_E32 6,R_VSRC(14),6
+    R4_V_AND_B32_E32 14,R_IMM(4),0
+    R4_V_LSHLREV_B32_E32 14,R_IMM(1),14
+    R4_V_ADD_NC_U32_E32 6,R_VSRC(14),6
+    R4_V_ADD_NC_U32_E32 6,30,6
 
     R4_S_MOV_B32_LIT     40, 0x3E38AA3B             ; (1/sqrt(64)) * log2(e)
+    ; Overlap block table with Q. Wait all Q loads before quantizing.
+    LOOKUP_PAGED_TILE    pro
     R4_S_WAIT_LOADCNT    0
+    ; K occupies v72:87, scales v26:27. Q uses v64:71 and v88:111.
+    R4_GLOBAL_LOAD_B128  72, 2, 8, 0
+    R4_GLOBAL_LOAD_B128  76, 2, 8, 16
+
+    ; Issue K1 (2 loads) + k_scale (1 load) + v_scale (1 load)
+    R4_GLOBAL_LOAD_B128  80, 3, 8, 0
+    R4_GLOBAL_LOAD_B128  84, 3, 8, 16
+    R4_GLOBAL_LOAD_B32   26, 25, 64, 0              ; v26 = k_scale[0..31]
+    R4_GLOBAL_LOAD_B32   27, 25, 66, 0              ; v27 = v_scale[0..31]
 
     ; Scale Q by log2(e)/sqrt(64) and compute per-row amax across all 64 dims
     R4_V_MOV_B32_E32     14, R_IMM(0)
@@ -530,10 +520,12 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     15, 63, _qi
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
     %assign _qi _qi + 1
+    %if _qi = 72
+    %assign _qi 88
+    %endif
     %endrep
 
-    R4_DS_BPERMUTE_B32   15, 1, 14
-    R4_S_WAIT_DSCNT      0
+    X16 15,14
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15         ; v14 = q_amax
 
     ; v24 = q_scale = (q_amax == 0) ? 1.0f : q_amax / 440.0f
@@ -545,50 +537,28 @@ times (256 - 64) db 0
     R4_V_RCP_F32_E32     15, R_VSRC(14)
     R4_V_MUL_F32_E32     15, 26, 15
     R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 11         ; v15 = inv_q_scale
-
+    R4_V_MOV_B32_E32 14,R_VSRC(15)
     ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs!)
     %assign _p 0
     %rep 8
-    R4_V_MUL_F32_E32     (64 + 4*_p + 0), R_VSRC(64 + 4*_p + 0), 15
-    R4_V_MUL_F32_E32     (64 + 4*_p + 1), R_VSRC(64 + 4*_p + 1), 15
-    R4_V_MUL_F32_E32     (64 + 4*_p + 2), R_VSRC(64 + 4*_p + 2), 15
-    R4_V_MUL_F32_E32     (64 + 4*_p + 3), R_VSRC(64 + 4*_p + 3), 15
-    G1250_V_CVT_PK_FP8_F32_LO (16 + _p), (64 + 4*_p + 0), (64 + 4*_p + 1)
-    G1250_V_CVT_PK_FP8_F32_HI (16 + _p), (64 + 4*_p + 2), (64 + 4*_p + 3)
+    %assign _qreg 64 + 4*_p
+    %if _p >= 2
+    %assign _qreg _qreg + 16
+    %endif
+    PK_BCAST_MUL _qreg,14,_qreg
+    PK_BCAST_MUL (_qreg+2),14,(_qreg+2)
+    G1250_V_CVT_PK_FP8_F32_LO (16 + _p), (_qreg + 0), (_qreg + 1)
+    G1250_V_CVT_PK_FP8_F32_HI (16 + _p), (_qreg + 2), (_qreg + 3)
     %assign _p _p + 1
     %endrep
 
     ; ========================================================================
     ; Main Software-Pipelined 32-Token Paged FP8 WMMA FlashAttention Loop
     ; ========================================================================
-    LOOKUP_PAGED_TILE    pro
-
-    ; Prefetch K0 (only 2 GLOBAL_LOAD_B128s = 2x less bandwidth than BF16!)
-    R4_GLOBAL_LOAD_B128  72, 2, 8, 0
-    R4_GLOBAL_LOAD_B128  76, 2, 8, 16
-
 .tile_lp:
-    ; Issue K1 (2 loads) + k_scale (1 load) + v_scale (1 load)
-    R4_GLOBAL_LOAD_B128  80, 3, 8, 0
-    R4_GLOBAL_LOAD_B128  84, 3, 8, 16
-    R4_GLOBAL_LOAD_B32   26, 25, 64, 0              ; v26 = k_scale[0..31]
-    R4_GLOBAL_LOAD_B32   27, 25, 66, 0              ; v27 = v_scale[0..31]
-
-    ; Zero S0 (v[64:71]) & S1 (v[88:95])
-    %assign _r 64
-    %rep 8
-    R4_V_MOV_B32_E32     _r, R_IMM(0)
-    %assign _r _r + 1
-    %endrep
-    %assign _r 88
-    %rep 8
-    R4_V_MOV_B32_E32     _r, R_IMM(0)
-    %assign _r _r + 1
-    %endrep
-
     ; Wait for K0 (4 loads remain: K1*2 + k_scale + v_scale)
     R4_S_WAIT_LOADCNT    4
-    G1250_V_WMMA_F32_16X16X64_FP8 64, 72, 16, 64
+    WMMA_ZERO 64,72,16
 
     ; Issue ALL 4 V loads (64 FP8 dims = 4 GLOBAL_LOAD_B128s -> 2x less than BF16!)
     R4_GLOBAL_LOAD_B128  96,  4, 10, 0
@@ -598,7 +568,7 @@ times (256 - 64) db 0
 
     ; Wait for K1 + k_scale + v_scale (4 V loads remain)
     R4_S_WAIT_LOADCNT    4
-    G1250_V_WMMA_F32_16X16X64_FP8 88, 80, 16, 88
+    WMMA_ZERO 88,80,16
 
     ; Multiply S0 (v[64..71]) by q_scale (v24) * k_scale[8*lane_half + 0..7]
     R4_V_MOV_B32_E32     14, R_VSRC(28)
@@ -611,12 +581,14 @@ times (256 - 64) db 0
     %assign _r _r + 1
     %endrep
     R4_S_WAIT_DSCNT      0
-    %assign _r 0
-    %rep 8
-    R4_V_MUL_F32_E32     (80 + _r), R_VSRC(24), (80 + _r)
-    R4_V_MUL_F32_E32     (64 + _r), R_VSRC(64 + _r), (80 + _r)
-    %assign _r _r + 1
-    %endrep
+    PK_BCAST_MUL 80,24,80
+    PK_MUL 64,64,80
+    PK_BCAST_MUL 82,24,82
+    PK_MUL 66,66,82
+    PK_BCAST_MUL 84,24,84
+    PK_MUL 68,68,84
+    PK_BCAST_MUL 86,24,86
+    PK_MUL 70,70,86
 
     ; Multiply S1 (v[88..95]) by q_scale (v24) * k_scale[16 + 8*lane_half + 0..7]
     R4_V_ADD_NC_U32_E32  14, R_IMM(64), 28
@@ -629,12 +601,14 @@ times (256 - 64) db 0
     %assign _r _r + 1
     %endrep
     R4_S_WAIT_DSCNT      0
-    %assign _r 0
-    %rep 8
-    R4_V_MUL_F32_E32     (80 + _r), R_VSRC(24), (80 + _r)
-    R4_V_MUL_F32_E32     (88 + _r), R_VSRC(88 + _r), (80 + _r)
-    %assign _r _r + 1
-    %endrep
+    PK_BCAST_MUL 80,24,80
+    PK_MUL 88,88,80
+    PK_BCAST_MUL 82,24,82
+    PK_MUL 90,90,82
+    PK_BCAST_MUL 84,24,84
+    PK_MUL 92,92,84
+    PK_BCAST_MUL 86,24,86
+    PK_MUL 94,94,86
 
     ; Fast interior tile check: skip mask iff t_cur >= t_max_start_true AND t_cur + 32 <= q_pos_min + 1
     R4_S_CMP_LT_U32      24, 51
@@ -685,25 +659,15 @@ times (256 - 64) db 0
 .no_mask:
 
     ; Online Softmax across all 32 keys (S0 in v[64..71], S1 in v[88..95])
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(64), 65
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(66), 67
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(68), 69
-    R4_V_MAX_NUM_F32_E32 10, R_VSRC(70), 71
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 10
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 15
-
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(88), 89
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(90), 91
-    R4_V_MAX_NUM_F32_E32 10, R_VSRC(92), 93
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(94), 95
-    R4_V_MAX_NUM_F32_E32 10, R_VSRC(10), 15
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 10
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
-
-    R4_DS_BPERMUTE_B32   14, 1, 11
-    R4_S_WAIT_DSCNT      0
+    MAX3 11,64,65,66
+    MAX3 14,67,68,69
+    MAX3 15,70,71,88
+    MAX3 10,89,90,91
+    MAX3 11,11,14,15
+    MAX3 14,93,94,95
+    R4_V_MAX_NUM_F32_E32 10,R_VSRC(10),92
+    MAX3 11,11,10,14
+    X16 14,11
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(8), 11          ; v11 = m_new
 
@@ -711,12 +675,14 @@ times (256 - 64) db 0
     R4_V_EXP_F32_E32     10, R_VSRC(10)             ; v10 = alpha
     R4_V_MOV_B32_E32     8,  R_VSRC(11)             ; m = m_new
 
-    %assign _j 0
-    %rep 8
-    R4_V_SUB_F32_E32     (64 + _j), R_VSRC(64 + _j), 11
-    R4_V_SUB_F32_E32     (88 + _j), R_VSRC(88 + _j), 11
-    %assign _j _j + 1
-    %endrep
+    PK_SUB11 64,64
+    PK_SUB11 88,88
+    PK_SUB11 66,66
+    PK_SUB11 90,90
+    PK_SUB11 68,68
+    PK_SUB11 92,92
+    PK_SUB11 70,70
+    PK_SUB11 94,94
 
     ; Read alpha[0..7] -> s[32:39] and rescale O_acc interleaved with exp2
     %assign _q 0
@@ -754,8 +720,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     15, R_VSRC(15), 11
     R4_V_ADD_F32_E32     11, R_VSRC(14), 15
 
-    R4_DS_BPERMUTE_B32   15, 1, 11
-    R4_S_WAIT_DSCNT      0
+    X16 15,11
     R4_V_ADD_F32_E32     11, R_VSRC(11), 15
     R4_V_FMA_F32         9,  R_VSRC(9), R_VSRC(10), R_VSRC(11)
 
@@ -770,11 +735,10 @@ times (256 - 64) db 0
     %assign _r _r + 1
     %endrep
     R4_S_WAIT_DSCNT      0
-    %assign _r 0
-    %rep 8
-    R4_V_MUL_F32_E32     (64 + _r), R_VSRC(64 + _r), (80 + _r)
-    %assign _r _r + 1
-    %endrep
+    PK_MUL 64,64,80
+    PK_MUL 66,66,82
+    PK_MUL 68,68,84
+    PK_MUL 70,70,86
 
     R4_V_ADD_NC_U32_E32  14, R_IMM(64), 28
     %assign _r 0
@@ -786,32 +750,21 @@ times (256 - 64) db 0
     %assign _r _r + 1
     %endrep
     R4_S_WAIT_DSCNT      0
-    %assign _r 0
-    %rep 8
-    R4_V_MUL_F32_E32     (88 + _r), R_VSRC(88 + _r), (80 + _r)
-    %assign _r _r + 1
-    %endrep
+    PK_MUL 88,88,80
+    PK_MUL 90,90,82
+    PK_MUL 92,92,84
+    PK_MUL 94,94,86
 
     ; Compute per-row pv_max across all 32 keys (Pv >= 0 always!) -> p_scale[0..7] in s[32:39]
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(64), 65
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(66), 67
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(68), 69
-    R4_V_MAX_NUM_F32_E32 10, R_VSRC(70), 71
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 10
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 15
-
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(88), 89
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(90), 91
-    R4_V_MAX_NUM_F32_E32 10, R_VSRC(92), 93
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
-    R4_V_MAX_NUM_F32_E32 15, R_VSRC(94), 95
-    R4_V_MAX_NUM_F32_E32 10, R_VSRC(10), 15
-    R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 10
-    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
-
-    R4_DS_BPERMUTE_B32   14, 1, 11
-    R4_S_WAIT_DSCNT      0
+    MAX3 11,64,65,66
+    MAX3 14,67,68,69
+    MAX3 15,70,71,88
+    MAX3 10,89,90,91
+    MAX3 11,11,14,15
+    MAX3 14,93,94,95
+    R4_V_MAX_NUM_F32_E32 10,R_VSRC(10),92
+    MAX3 11,11,10,14
+    X16 14,11
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14         ; v11 = pv_max
 
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 11
@@ -821,6 +774,15 @@ times (256 - 64) db 0
     R4_V_RCP_F32_E32     14, R_VSRC(11)
     R4_V_MUL_F32_E32     14, 26, 14
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15         ; v14 = inv_p_scale
+    ; A positive, tiny pv_max can make 440 * rcp(pv_max) overflow.
+    ; Only for +inf, choose reciprocal normal powers of two. The largest
+    ; scaled input is then about 110. Keep the existing zero case intact.
+    R4_V_CMP_NE_U32_E32  255, 14
+    dd 0x7F800000                                   ; +inf
+    R4_V_CNDMASK_B32_E32 14, 255, 14
+    dd 0x7E800000                                   ; 2^126
+    R4_V_CNDMASK_B32_E32 10, 255, 10
+    dd 0x00800000                                   ; 2^-126
 
     %assign _q 0
     %rep 8
@@ -829,12 +791,14 @@ times (256 - 64) db 0
     %endrep
 
     ; Quantize Pv -> FP8 E4M3 in v[64:71] (lane_half=0 holds all 32 keys, lane_half=1 zeroed!)
-    %assign _r 0
-    %rep 8
-    R4_V_MUL_F32_E32     (64 + _r), R_VSRC(64 + _r), 14
-    R4_V_MUL_F32_E32     (88 + _r), R_VSRC(88 + _r), 14
-    %assign _r _r + 1
-    %endrep
+    PK_BCAST_MUL 64,14,64
+    PK_BCAST_MUL 88,14,88
+    PK_BCAST_MUL 66,14,66
+    PK_BCAST_MUL 90,14,90
+    PK_BCAST_MUL 68,14,68
+    PK_BCAST_MUL 92,14,92
+    PK_BCAST_MUL 70,14,70
+    PK_BCAST_MUL 94,14,94
 
     G1250_V_CVT_PK_FP8_F32_LO 64, 64, 65
     G1250_V_CVT_PK_FP8_F32_HI 64, 66, 67
@@ -846,11 +810,10 @@ times (256 - 64) db 0
     G1250_V_CVT_PK_FP8_F32_LO 69, 92, 93
     G1250_V_CVT_PK_FP8_F32_HI 69, 94, 95
 
-    R4_DS_BPERMUTE_B32   66, 1, 64                  ; k=8..11 into lane_half=0
-    R4_DS_BPERMUTE_B32   67, 1, 65                  ; k=12..15
-    R4_DS_BPERMUTE_B32   70, 1, 68                  ; k=24..27
-    R4_DS_BPERMUTE_B32   71, 1, 69                  ; k=28..31
-    R4_S_WAIT_DSCNT      0
+    X16 66,64
+    X16 67,65
+    X16 70,68
+    X16 71,69
 
     ; Zero v[64:71] in lane_half=1 (K=32..63 of 16x16x64 FP8 WMMA = 0)
     R4_V_CMP_LT_U32_E32  R_IMM(15), 0               ; vcc = (lane >= 16)
@@ -869,25 +832,34 @@ times (256 - 64) db 0
     R4_DS_STORE_B128     5, 76,  48
     R4_S_WAIT_DSCNT      0
 
-    ; Pipelined 4 d-tiles: overlap next PV_LOAD_DT between WMMA and FMAC (hides WMMA RAW + LDS latency!)
-    PV_LOAD_DT           0
-    R4_S_WAIT_DSCNT      0
-    PV_PERM_WMMA
-    PV_LOAD_DT           16
-    PV_ACC               32
-
-    R4_S_WAIT_DSCNT      0
-    PV_PERM_WMMA
-    PV_LOAD_DT           32
-    PV_ACC               40
-
-    R4_S_WAIT_DSCNT      0
-    PV_PERM_WMMA
-    PV_LOAD_DT           48
-    PV_ACC               48
-
-    R4_S_WAIT_DSCNT      0
-    PV_PERM_WMMA
+    S4_TRANSPOSE 80,6,0
+    S4_TRANSPOSE 82,6,512
+    S4_TRANSPOSE 84,6,1024
+    S4_TRANSPOSE 86,6,1536
+    S4_TRANSPOSE 88,6,16
+    S4_TRANSPOSE 90,6,528
+    S4_TRANSPOSE 92,6,1040
+    S4_TRANSPOSE 94,6,1552
+    S4_TRANSPOSE 96,6,32
+    S4_TRANSPOSE 98,6,544
+    S4_TRANSPOSE 100,6,1056
+    S4_TRANSPOSE 102,6,1568
+    S4_TRANSPOSE 104,6,48
+    S4_TRANSPOSE 106,6,560
+    S4_TRANSPOSE 108,6,1072
+    S4_TRANSPOSE 110,6,1584
+    R4_S_WAIT_DSCNT 0
+    WMMA_ZERO 72,64,80
+    dd 0x7e000000
+    PV_ACC 32
+    WMMA_ZERO 72,64,88
+    dd 0x7e000000
+    PV_ACC 40
+    WMMA_ZERO 72,64,96
+    dd 0x7e000000
+    PV_ACC 48
+    WMMA_ZERO 72,64,104
+    dd 0x7e000000
     ; Advance t_cur += 32; overlap LOOKUP_PAGED_TILE with dt=3 WMMA before PV_ACC 56!
     R4_S_ADD_CO_U32      24, 24, R_IMM(32)
     R4_S_CMP_LT_U32      24, 49
@@ -897,6 +869,12 @@ times (256 - 64) db 0
     PV_ACC               56
     R4_GLOBAL_LOAD_B128  72, 2, 8, 0
     R4_GLOBAL_LOAD_B128  76, 2, 8, 16
+    ; Issue K1 (2 loads) + k_scale (1 load) + v_scale (1 load)
+    R4_GLOBAL_LOAD_B128  80, 3, 8, 0
+    R4_GLOBAL_LOAD_B128  84, 3, 8, 16
+    R4_GLOBAL_LOAD_B32   26, 25, 64, 0              ; v26 = k_scale[0..31]
+    R4_GLOBAL_LOAD_B32   27, 25, 66, 0              ; v27 = v_scale[0..31]
+
     R4_S_BRANCH          .tile_lp
 
 .last_od3:
@@ -905,6 +883,44 @@ times (256 - 64) db 0
 
 .loop_done:
     ; ========================================================================
+    ; Non-fused complete tile only. Each of lanes 0..15 already owns
+    ; O[q][lane + 16*d] in v[32 + 8*d + q]. Lanes 0..7 own m and l.
+    R4_S_CMP_EQ_U32      68, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .generic_ep
+    R4_S_CMP_EQ_U32      23, R_IMM(8)
+    R4_S_CBRANCH_SCC0    .generic_ep
+    R4_S_MUL_I32         34, 62, 60
+    R4_S_ADD_CO_U32      34, 34, 20
+    R4_S_MUL_I32         34, 34, 17
+    R4_S_ADD_CO_U32      34, 34, 22
+    R4_S_LSHL_B32        30, 34, R_IMM(8)
+    R4_S_ADD_CO_U32      4,  4,  30
+    R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
+    R4_S_LSHL_B32        33, 34, R_IMM(3)
+    R4_S_ADD_CO_U32      12, 12, 33
+    R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
+    R4_S_LSHL_B32        35, 17, R_IMM(8)
+    R4_S_LSHL_B32        36, 17, R_IMM(3)
+    R4_V_MUL_LO_U32      2, R_VSRC(0), 36
+    R4_V_LSHLREV_B32_E32 16, R_IMM(2), 0
+    R4_S_MOV_B32_LIT     S_EXEC_LO, 0x0000ffff
+    %assign _q 0
+    %rep 8
+    R4_GLOBAL_STORE_B32  (16 + _q), (32 + _q), 4, 0
+    R4_GLOBAL_STORE_B32  (16 + _q), (40 + _q), 4, 64
+    R4_GLOBAL_STORE_B32  (16 + _q), (48 + _q), 4, 128
+    R4_GLOBAL_STORE_B32  (16 + _q), (56 + _q), 4, 192
+    %if _q < 7
+    R4_V_ADD_NC_U32_E32  (17 + _q), 35, (16 + _q)
+    %endif
+    %assign _q _q + 1
+    %endrep
+    R4_S_MOV_B32_LIT     S_EXEC_LO, 0x000000ff
+    R4_GLOBAL_STORE_B32  2, 8, 12, 0
+    R4_GLOBAL_STORE_B32  2, 9, 12, 4
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+.generic_ep:
     ; Zero-Barrier Intra-Wave Epilogue using Wave's Private 2176 B LDS
     ; (lanes 0..15 ALREADY hold full O_acc[q=0..7, d=0..63] — no lane^16 sum!)
     ; ========================================================================

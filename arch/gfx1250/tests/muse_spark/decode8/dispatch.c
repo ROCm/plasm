@@ -25,7 +25,7 @@ extern Q cb_kern_va[], cb_kv_base[], cb_kv_scale_base[], cb_lamp_ag[], cb_lamp_r
 extern B cb_ws[], *cb_shared_meta, *cb_ep_remap_gpu;
 extern int muse_cb_forward_816b(Args *);
 extern void s4_env(char **);
-U g_n_gpus = 4;
+U g_n_gpus = 4, cb_df_splits = 0, cb_swa_splits = 0;
 Q g_df_embed_tokens[8], g_df_fc[8], g_df_final_norm[8], g_df_hidden_norm[8];
 Q g_df_lm_head[8], g_dflash2_dir, g_embed_tokens_vram[8], g_ep_remap_host;
 Q g_final_norm[8], g_kern_dir, g_lm_head[8], g_prof_step, g_prof_tag, g_vocab_per_gpu;
@@ -96,13 +96,14 @@ static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
     assert(g < 4 && n[g] < 8192);
     U k = key - 1000 - g*256, i = n[g]++;
     assert(k < sizes[2] && grid && block);
-    if (k == 64 || k == 93) {
+    U ck_s4 = sizes[6];
+    if (k == 64 || k == ck_s4) {
         assert(block == 256 && kind == 0 && u(p, 44) == args.n);
         assert(q(p, 72) == (Q)(u(p, 48) ? full : swa) && q(p, 80) == (Q)sm + 0xc000);
         assert(grid == args.n*4*block*(u(p, 68) ? u(p, 68) : 1));
     }
     if (!cb_s4_mode) {
-        assert(k != 93);
+        assert(k != ck_s4);
         ref[g][i].kind = kind;
         ref[g][i].k = k;
         ref[g][i].grid = grid;
@@ -111,7 +112,7 @@ static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
         if (k == 50 || k == 64) memcpy(ref[g][i].bytes, p, k == 50 ? 48 : 112);
         return;
     }
-    if (k == 93) {
+    if (k == ck_s4) {
         U splits = u(p, 68);
         assert(cb_s4_mode == 1 && u(p, 48) == 1);
         assert(splits >= 2 && splits <= 64 && !(splits & (splits-1)));
