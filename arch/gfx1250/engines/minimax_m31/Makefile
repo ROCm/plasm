@@ -261,3 +261,63 @@ lamport-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/k_lamport_ar_8gpu
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
 		tail -n 1 $$k.verify; \
 	done
+
+# Standalone SPX QK-norm/RoPE/KV, KV CoW copy, and sparse index score + top-k kernels.
+SPARSE_INDEX_WMMA_BINS := \
+	$(BUILD)/k_index_score.bin \
+	$(BUILD)/k_index_score_prefill.bin \
+	$(BUILD)/k_index_score_wmma.bin \
+	$(BUILD)/t4/k_index_score_t4.bin
+
+SPARSE_INDEX_BINS := \
+	$(BUILD)/k_qk_norm_rope_kv_spx.bin \
+	$(BUILD)/k_qk_norm_rope_kv_prefill.bin \
+	$(BUILD)/k_qk_norm_rope_kv_batch.bin \
+	$(BUILD)/t4/k_qk_norm_rope_kv_t4.bin \
+	$(BUILD)/k_kv_cow_copy.bin \
+	$(SPARSE_INDEX_WMMA_BINS) \
+	$(BUILD)/k_index_score_f32.bin \
+	$(BUILD)/k_index_topk.bin \
+	$(BUILD)/k_index_topk_prefill.bin \
+	$(BUILD)/k_index_topk_chunk.bin \
+	$(BUILD)/k_index_topk_f32.bin
+
+$(BUILD)/k_qk_norm_rope_kv_spx.bin: kernels/k_qk_norm_rope_kv.asm kernels/prefill.inc kernels/activation.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_qk_norm_rope_kv_prefill.bin: kernels/k_qk_norm_rope_kv.asm kernels/prefill.inc kernels/activation.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_qk_norm_rope_kv_batch.bin: kernels/k_qk_norm_rope_kv.asm kernels/prefill.inc kernels/activation.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -DMM_BATCH -DMM_CHUNK_ROWS=256 -f bin $< -o $@
+$(BUILD)/t4/k_qk_norm_rope_kv_t4.bin: kernels/k_qk_norm_rope_kv.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_kv_cow_copy.bin: kernels/k_kv_cow_copy.asm kernels/chunk_attention.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_index_score.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_SCORE_GQA_ABI -f bin $< -o $@
+$(BUILD)/k_index_score_prefill.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_SCORE_GQA_ABI -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_index_score_wmma.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_index_score_t4.bin: kernels/k_index_score_wmma.asm kernels/chunk_attention.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_index_score_f32.bin: kernels/k_index_score.asm kernels/prefill.inc prefill_layout.inc | $(BUILD)
+	nasm $(NASM_INC) -DMM_SPX_TP4 -Wall -Werror -f bin $< -o $@
+$(BUILD)/k_index_topk.bin: kernels/k_index_topk_chunk.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_TOPK_GQA_ABI -f bin $< -o $@
+$(BUILD)/k_index_topk_prefill.bin: kernels/k_index_topk_chunk.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_TOPK_GQA_ABI -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_index_topk_chunk.bin: kernels/k_index_topk_chunk.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_index_topk_f32.bin: kernels/k_index_topk.asm kernels/prefill.inc prefill_layout.inc | $(BUILD)
+	nasm $(NASM_INC) -DMM_SPX_TP4 -Wall -Werror -f bin $< -o $@
+
+.PHONY: sparse-index-kernels
+sparse-index-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(SPARSE_INDEX_BINS)
+	@for k in $(SPARSE_INDEX_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(SPARSE_INDEX_WMMA_BINS)
