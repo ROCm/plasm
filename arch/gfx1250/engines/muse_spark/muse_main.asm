@@ -7824,6 +7824,108 @@ muse_forward_b8:
     pop rbx
     ret
 
+%ifdef MS_SPX_TP4
+; ============================================================================
+; split_knobs_env - Parse PLASM_DF_SPLITS and PLASM_SWA_SPLITS from envp
+; ============================================================================
+section .rodata
+df_sp_key:  db 'PLASM_DF_SPLITS='
+df_sp_len   equ $-df_sp_key
+swa_sp_key: db 'PLASM_SWA_SPLITS='
+swa_sp_len  equ $-swa_sp_key
+section .data
+align 4
+global cb_df_splits, cb_swa_splits
+cb_df_splits:  dd 0
+cb_swa_splits: dd 0
+section .text
+global split_knobs_env
+split_knobs_env:
+    mov dword [cb_df_splits], 0
+    mov dword [cb_swa_splits], 0
+    mov r8, rdi
+    xor r9d, r9d                ; bit0=df_splits, bit1=swa_splits
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [df_sp_key]
+    mov ecx, df_sp_len
+    repe cmpsb
+    jne .chk_swa
+    bts r9d, 0
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_df
+    cmp eax, 8
+    je .set_df
+    cmp eax, 16
+    je .set_df
+    cmp eax, 32
+    jne .bad
+.set_df:
+    mov [cb_df_splits], eax
+    jmp .next
+.chk_swa:
+    mov rdi, [r8-8]
+    lea rsi, [swa_sp_key]
+    mov ecx, swa_sp_len
+    repe cmpsb
+    jne .next
+    bts r9d, 1
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_swa
+    cmp eax, 16
+    je .set_swa
+    cmp eax, 22
+    je .set_swa
+    cmp eax, 32
+    je .set_swa
+    cmp eax, 33
+    jne .bad
+.set_swa:
+    mov [cb_swa_splits], eax
+    jmp .next
+.parse_u32:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .p_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    xor eax, eax
+    ret
+.p_nonzero:
+    xor eax, eax
+.p_loop:
+    imul eax, 10
+    add eax, edx
+    cmp eax, 4096
+    ja .bad
+    inc rdi
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .p_ret
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    jmp .p_loop
+.p_ret:
+    ret
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
 ; ============================================================================
 ; maxrun_env - Parse PLASM_MAX_RUN=0..64 from envp (exit 64 on malformed/dup)
 ; ============================================================================
@@ -7889,6 +7991,10 @@ _start:
     lea r12,[rsp + 8]           ; argv
     lea rdi,[rsp + rbx*8 + 16]  ; envp
     call maxrun_env
+%ifdef MS_SPX_TP4
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
+    call split_knobs_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str
