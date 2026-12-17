@@ -434,7 +434,7 @@ kn_moe_dn_tk512:    db 'k_cb_moe_dn_mxfp4_persist_tk512.bin',0
 %endif
 %ifdef CB_D3
 kn_d3_pre:          db 'k_cb_d3_pre.bin',0
-kn_d3_qkv:          db 'k_cb_d3_qkv.bin',0
+kn_d3_qkv:          db 'k_cb_d3_qkv_wide.bin',0
 kn_d3_o:            db 'k_cb_d3_o.bin',0
 kn_d3_post:         db 'k_cb_d3_post.bin',0
 %endif
@@ -2050,7 +2050,7 @@ cb_disp_gemm_bf16_opt:
     jne     .d3_keep
     cmp     dword [rsp + 16], 8
     jne     .d3_keep
-    D3_SET  CK_D3_QKV, 4608, 8, 59392
+    D3_SET  CK_D3_QKV, 4608, 8, 108544
 .d3_keep:
 %endif
     call    kfd_mgpu_enqueue

@@ -99,6 +99,7 @@ static U count[4], hits[4][4];
 static const U ncol[] = {1280, 4608, 8192, 2048};
 static const U inner[] = {8192, 8192, 2048, 4096};
 static const U splits[] = {16, 8, 4, 8};
+static const U row_stride[] = {144, 272, 144, 144};
 
 static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
     U k = key - 1000 - g*256;
@@ -121,7 +122,7 @@ static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
                 u(p,24) >= 1 && u(p,24) <= 8 && u(p,28) == ncol[j] &&
                 u(p,32) == inner[j] && u(p,36) == splits[j] && !u(p,40)) {
                 assert(k == j+sizes[6] && block == splits[j]*32 && grid == ncol[j]/16*block);
-                assert(lds == splits[j]*(3*16*144 + (j < 2 ? 512 : 0)));
+                assert(lds == splits[j]*(3*16*row_stride[j] + (j < 2 ? 512 : 0)));
                 ++hits[g][j];
                 return;
             }

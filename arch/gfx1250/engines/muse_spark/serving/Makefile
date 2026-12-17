@@ -155,11 +155,11 @@ CB_BINS += \
 endif
 
 ifeq ($(SPX_TP4)$(CB_D3),11)
-CB_BINS += $(BUILD)/k_cb_d3_pre.bin $(BUILD)/k_cb_d3_qkv.bin $(BUILD)/k_cb_d3_o.bin $(BUILD)/k_cb_d3_post.bin
+CB_BINS += $(BUILD)/k_cb_d3_pre.bin $(BUILD)/k_cb_d3_qkv_wide.bin $(BUILD)/k_cb_d3_o.bin $(BUILD)/k_cb_d3_post.bin
 $(BUILD)/k_cb_d3_pre.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=0 $< -o $@
-$(BUILD)/k_cb_d3_qkv.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
-	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=1 $< -o $@
+$(BUILD)/k_cb_d3_qkv_wide.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=1 -DD3_WIDE=1 $< -o $@
 $(BUILD)/k_cb_d3_o.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -Ikernels/ -DD3_MODE=2 $< -o $@
 $(BUILD)/k_cb_d3_post.bin: kernels/d3.asm kernels/d3_out.inc | $(BUILD)
