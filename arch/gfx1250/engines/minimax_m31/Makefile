@@ -175,3 +175,55 @@ mxfp8-kernels: $(MXFP8_BINS) $(BUILD)/safetensors_minimax_packed.o
 		tail -n 1 $$k.verify; \
 	done
 	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(MXFP8_BINS)
+
+# Standalone SPX BF16 head, parallel argmax, GemmaRMSNorm, embed, and F32 GEMV kernels.
+HEAD_NORM_BINS := \
+	$(BUILD)/k_head_bf16.bin \
+	$(BUILD)/k_head_bf16_prefill.bin \
+	$(BUILD)/k_argmax_parallel.bin \
+	$(BUILD)/k_rmsnorm_gemma_bf16.bin \
+	$(BUILD)/k_rmsnorm_gemma_batch.bin \
+	$(BUILD)/k_gemv_f32_bf16.bin \
+	$(BUILD)/t4/k_head_bf16_t4.bin \
+	$(BUILD)/t4/k_rmsnorm_gemma_t4.bin \
+	$(BUILD)/t4/k_embed_bf16_t4.bin \
+	$(BUILD)/t4/k_gemv_f32_t4.bin
+
+HEAD_NORM_WMMA_BINS := \
+	$(BUILD)/k_head_bf16.bin \
+	$(BUILD)/k_head_bf16_prefill.bin \
+	$(BUILD)/t4/k_head_bf16_t4.bin
+
+$(BUILD)/k_head_bf16.bin: kernels/k_head_bf16.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_head_bf16_prefill.bin: kernels/k_head_bf16.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_argmax_parallel.bin: kernels/k_argmax_parallel.asm | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_rmsnorm_gemma_bf16.bin: kernels/k_rmsnorm_gemma.asm kernels/prefill.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_rmsnorm_gemma_batch.bin: kernels/k_rmsnorm_gemma.asm kernels/prefill.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -DMM_BATCH -DMM_CHUNK_ROWS=256 -f bin $< -o $@
+$(BUILD)/k_gemv_f32_bf16.bin: kernels/k_gemv_f32.asm kernels/chunk_attention.inc kernels/prefill.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_head_bf16_t4.bin: kernels/k_head_bf16.asm kernels/chunk_attention.inc prefill_layout.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_rmsnorm_gemma_t4.bin: kernels/k_rmsnorm_gemma.asm kernels/prefill.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_embed_bf16_t4.bin: kernels/k_embed_bf16.asm kernels/chunk_attention.inc kernels/prefill.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/t4/k_gemv_f32_t4.bin: kernels/k_gemv_f32.asm kernels/chunk_attention.inc kernels/prefill.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_BATCH -f bin $< -o $@
+
+.PHONY: head-norm-kernels
+head-norm-kernels: $(HEAD_NORM_BINS)
+	@for k in $(HEAD_NORM_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(HEAD_NORM_WMMA_BINS)
