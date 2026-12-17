@@ -11,14 +11,15 @@
 ;   ergo_dense_l0dn, ergo_dense_l0up, ergo_dense_lmhead
 ;   ergo_dense_qkv, ergo_dense_router, ergo_dense_shdn
 ;   ergo_dense_shup, ergo_dense_wo, ergo_embed
-;   ergo_moe_combine_m16, ergo_moe_combine_m32, ergo_moe_dn_m16_n128_k512_b2
-;   ergo_moe_dn_m16_n128_k512_b3, ergo_moe_dn_m16_n256_k256_b3, ergo_moe_dn_m16_n256_k512_b2
-;   ergo_moe_dn_m32_n128_k512_b2, ergo_moe_dn_m32_n128_k512_b3, ergo_moe_dn_m32_n256_k256_b3
-;   ergo_moe_dn_m32_n256_k512_b2, ergo_moe_up_m16_n128_k512_b2, ergo_moe_up_m16_n128_k512_b3
-;   ergo_moe_up_m16_n256_k256_b3, ergo_moe_up_m16_n256_k512_b2, ergo_moe_up_m32_n128_k512_b2
-;   ergo_moe_up_m32_n128_k512_b3, ergo_moe_up_m32_n256_k256_b3, ergo_moe_up_m32_n256_k512_b2
-;   ergo_qkv_global_fp8kv_p128, ergo_qkv_swa_bf16kv_p64, ergo_route_bucket_m16
-;   ergo_route_bucket_m32, ergo_route_topk
+;   ergo_moe_combine_m16, ergo_moe_combine_m16_ns, ergo_moe_combine_m32
+;   ergo_moe_combine_m32_ns, ergo_moe_dn_m16_n128_k512_b2, ergo_moe_dn_m16_n128_k512_b3
+;   ergo_moe_dn_m16_n256_k256_b3, ergo_moe_dn_m16_n256_k512_b2, ergo_moe_dn_m32_n128_k512_b2
+;   ergo_moe_dn_m32_n128_k512_b3, ergo_moe_dn_m32_n256_k256_b3, ergo_moe_dn_m32_n256_k512_b2
+;   ergo_moe_up_m16_n128_k512_b2, ergo_moe_up_m16_n128_k512_b3, ergo_moe_up_m16_n256_k256_b3
+;   ergo_moe_up_m16_n256_k512_b2, ergo_moe_up_m32_n128_k512_b2, ergo_moe_up_m32_n128_k512_b3
+;   ergo_moe_up_m32_n256_k256_b3, ergo_moe_up_m32_n256_k512_b2, ergo_qkv_global_fp8kv_p128
+;   ergo_qkv_swa_bf16kv_p64, ergo_route_bucket_m16, ergo_route_bucket_m32
+;   ergo_route_topk
 ; Layered on plasm's base gfx1250 include, gfx1250_strict.inc (and through it
 ; rdna4_gfx12.inc): reuses R_VSRC/R_IMM/S_* operand names and
 ; G1250_TENSOR_LOAD_TO_LDS[_D4]; adds G1250_ENC_<format> encoders and one

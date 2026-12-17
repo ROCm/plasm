@@ -10,7 +10,7 @@ BUILD = paths.BUILD
 H = 8192
 
 
-def combine_args(block_m):
+def combine_args(block_m, has_shared=True):
     return dict(
         Y=Ptr("bf16"),
         TileE=Ptr("i32"),
@@ -25,7 +25,7 @@ def combine_args(block_m):
         H=H,
         BLOCK_M=block_m,
         TOPK=8,
-        HAS_SHARED=True,
+        HAS_SHARED=has_shared,
         num_warps=16,
     )
 
@@ -52,6 +52,9 @@ CASES = {
     # 16 warps: MI455X 2026-12-17, S = 448: 8 warps 17.9 us, 16 warps 12.4 us, 32 warps 23.6 us
     "ergo_moe_combine_m16": (_ergo_moe_combine, combine_args(16), 16),
     "ergo_moe_combine_m32": (_ergo_moe_combine, combine_args(32), 16),
+    # without the shared-expert push: ergo_dense_shdn pushes its partials to the shared inboxes itself
+    "ergo_moe_combine_m16_ns": (_ergo_moe_combine, combine_args(16, False), 16),
+    "ergo_moe_combine_m32_ns": (_ergo_moe_combine, combine_args(32, False), 16),
     "ergo_boundary_moe": (
         _ergo_boundary,
         dict(

@@ -59,8 +59,8 @@ extern void kfd_mgpu_fini(void);
 
 #define KFD_ALLOC_VRAM_PUBLIC 0xB0000001u
 #define KFD_ALLOC_VRAM_EXEC 0xF0000001u
-#define MAX_BUFS 128
-#define MAX_KERNELS 64
+#define MAX_BUFS 512
+#define MAX_KERNELS 256
 #define KA_ARENA (16u << 20) /* MAX_ITERS dispatches of KA_MAX bytes */
 #define KA_MAX 4096
 #define MAX_ITERS 4000
@@ -73,7 +73,7 @@ static int n_bufs;
 static struct kern kerns[MAX_KERNELS];
 static int n_kerns;
 #define MAX_GPUS 8
-#define MAX_STAGED 32
+#define MAX_STAGED 256
 static int gpu = -1, line_no, n_open;
 static uint8_t *ka_arenas[MAX_GPUS];
 static uint8_t *ka_arena;

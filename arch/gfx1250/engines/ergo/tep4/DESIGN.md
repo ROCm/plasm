@@ -85,6 +85,16 @@ the 5-layer BF16 DSpark drafter (TP4).
 * Boundary = `_residual_norm_kernel` (shared term only in MoE layers), after
   the 4 bf16 partials are summed in fp32 and rounded to bf16 (the all-reduce).
 
+## Whole layer on hardware
+
+`hwtest/ergo_layer_test.py` chains every kernel of one MoE decoder layer on 4 ranks over xGMI (60 dispatches
+a sliding-window layer, 64 a global one) and repeats it. MI455X 2026-12-17, 3 GPUs (ranks 0 and 3 share
+GPU 0, so its queue runs two ranks' kernels: about twice one rank's time), S = 448, wall time a layer:
+sliding-window 706 us, global (162K context) 1654 us. Per rank that is about 350 / 830 us, so a 64-layer
+step would be about 48 x 350 + 16 x 830 = 30 ms against the ~15 ms floor. Biggest gaps: verify attention
+(474 vs 298 us), the dense BF16 GEMMs (~4 x 20 us a layer vs ~6 us each), the expert GEMMs (160 vs 130 us),
+the routing chain (3 launches, ~25 us).
+
 ## Expert GEMM design
 
 Fork of aiter's gfx1250 `_moe_gemm_a8w4_decode`: TDM loads of the
