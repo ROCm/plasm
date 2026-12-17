@@ -26,14 +26,15 @@ def combine_args(block_m):
         BLOCK_M=block_m,
         TOPK=8,
         HAS_SHARED=True,
-        num_warps=8,
+        num_warps=16,
     )
 
 
 CASES = {
     # one combine a tile height: the slot -> tile map divides by BLOCK_M (pair with the expert GEMMs)
-    "ergo_moe_combine_m16": (_ergo_moe_combine, combine_args(16), 8),
-    "ergo_moe_combine_m32": (_ergo_moe_combine, combine_args(32), 8),
+    # 16 warps: MI455X 2026-12-17, S = 448: 8 warps 17.9 us, 16 warps 12.4 us, 32 warps 23.6 us
+    "ergo_moe_combine_m16": (_ergo_moe_combine, combine_args(16), 16),
+    "ergo_moe_combine_m32": (_ergo_moe_combine, combine_args(32), 16),
     "ergo_boundary_moe": (
         _ergo_boundary,
         dict(

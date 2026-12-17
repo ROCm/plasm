@@ -567,6 +567,9 @@
 %macro G1250_GLOBAL_LOAD_B32 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x14)
     G1250_ENC_VGLOBAL 0x14, %1, %2, 0, %3, %4, %5
 %endmacro
+%macro G1250_GLOBAL_LOAD_B64 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x15)
+    G1250_ENC_VGLOBAL 0x15, %1, %2, 0, %3, %4, %5
+%endmacro
 %macro G1250_GLOBAL_PREFETCH_B8 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x5d)
     G1250_ENC_VGLOBAL 0x5d, %1, %2, 0, %3, %4, %5
 %endmacro
@@ -575,6 +578,9 @@
 %endmacro
 %macro G1250_GLOBAL_STORE_B32 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x1a)
     G1250_ENC_VGLOBAL 0x1a, 0, %1, %2, %3, %4, %5
+%endmacro
+%macro G1250_GLOBAL_STORE_B64 3-5 0, 0 ; vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x1b)
+    G1250_ENC_VGLOBAL 0x1b, 0, %1, %2, %3, %4, %5
 %endmacro
 %macro G1250_V_EXP_F32_E32 2-3 0 ; vdst, src0, [lit]  (VOP1 op 0x25)
     G1250_ENC_VOP1 0x25, %1, %2, %3

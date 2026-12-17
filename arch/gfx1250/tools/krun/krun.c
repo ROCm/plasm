@@ -6,6 +6,12 @@
  * persist across kernels, so one spec can chain dispatches (expert up -> down -> combine).
  *
  *   gpu <index>                          GPU to use (default 0; the first index + 1 GPUs are opened)
+ *   gpus <n>                             open n GPUs (first directive); select one with 'on'
+ *   on <g>                               later buffers, kernels and dispatches go to GPU g
+ *   bufp2p <name> <bytes> zero|fill <b>  VRAM owned by the current GPU, mapped into every open GPU (xGMI)
+ *   stage                                record the current dispatch (GPU, kernel, grid, args) for timestaged
+ *   timestaged <warmup> <iters>          every iteration enqueues all staged dispatches (each on its GPU),
+ *                                        then one wait: wall time an iteration; 'stage clear' empties the list
  *   buf <name> <bytes> zero              VRAM buffer, zero-filled
  *   buf <name> <bytes> fill <byte>       ... filled with a byte
  *   buf <name> <bytes> u16 <value>       ... filled with a 16-bit pattern (bf16 -0.0 = 0x8000)
@@ -44,6 +50,7 @@
 extern int64_t kfd_mgpu_init(int n_gpus);
 extern void kfd_mgpu_set_gpu_base(uint32_t base);
 extern void *kfd_mgpu_alloc_vram(int gpu, uint64_t size, uint32_t flags);
+extern void *kfd_mgpu_alloc_vram_p2p(int owner_gpu, uint64_t size);
 extern int64_t kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
                                 uint32_t lds_bytes);
 extern void kfd_mgpu_set_grid_yz(uint32_t groups_y, uint32_t groups_z);
@@ -59,15 +66,21 @@ extern void kfd_mgpu_fini(void);
 #define MAX_ITERS 4000
 
 struct buf { char name[64]; uint8_t *va; uint64_t size; };
-struct kern { char path[512]; void *va; };
+struct kern { char path[512]; void *va; int gpu; };
 
 static struct buf bufs[MAX_BUFS];
 static int n_bufs;
 static struct kern kerns[MAX_KERNELS];
 static int n_kerns;
-static int gpu = -1, line_no;
+#define MAX_GPUS 8
+#define MAX_STAGED 32
+static int gpu = -1, line_no, n_open;
+static uint8_t *ka_arenas[MAX_GPUS];
 static uint8_t *ka_arena;
 static uint32_t ka_off;
+struct staged { int gpu; void *kern; uint32_t block_x, grid[3], lds, kargs; uint8_t ka[KA_MAX]; };
+static struct staged stg[MAX_STAGED];
+static int n_stg;
 static void *cur_kern;
 static uint32_t block_x, grid[3] = {1, 1, 1}, lds, kargs;
 static uint8_t ka_tmpl[KA_MAX];
@@ -93,7 +106,9 @@ static void open_gpu(void) {
     gpu = 0;
     apply_gpu_base();
     if (kfd_mgpu_init(1) < 0) die("kfd_mgpu_init failed", NULL);
+    n_open = 1;
 }
+
 
 static uint64_t parse_u64(const char *s) {
     if (!s) die("missing number", NULL);
@@ -136,6 +151,23 @@ static void read_file(const char *path, uint8_t *dst, uint64_t cap) {
     free(tmp);
 }
 
+static void init_buf(struct buf *b, char **tok, int nt, int first) {
+    const char *how = tok[first];
+    if (!strcmp(how, "zero")) {
+        memset(b->va, 0, b->size);
+    } else if (!strcmp(how, "fill") && nt > first + 1) {
+        memset(b->va, (int)parse_u64(tok[first + 1]), b->size);
+    } else if (!strcmp(how, "u16") && nt > first + 1) {
+        uint16_t v = (uint16_t)parse_u64(tok[first + 1]);
+        uint16_t *p = (uint16_t *)b->va;
+        for (uint64_t i = 0; i < b->size / 2; i++) p[i] = v;
+    } else if (!strcmp(how, "file") && nt > first + 1) {
+        read_file(tok[first + 1], b->va, b->size);
+    } else {
+        die("bad buffer init", how);
+    }
+}
+
 static void write_file(const char *path, const uint8_t *src, uint64_t n) {
     uint8_t *tmp = malloc(n ? n : 1);
     if (!tmp) die("out of host memory", path);
@@ -153,7 +185,7 @@ static void write_file(const char *path, const uint8_t *src, uint64_t n) {
 
 static void *load_kernel(const char *path) {
     for (int i = 0; i < n_kerns; i++)
-        if (!strcmp(kerns[i].path, path)) return kerns[i].va;
+        if (!strcmp(kerns[i].path, path) && kerns[i].gpu == gpu) return kerns[i].va;
     if (n_kerns == MAX_KERNELS) die("too many kernels", path);
     uint64_t n = file_size(path);
     if (n <= 256) die("kernel image too small", path);
@@ -163,6 +195,7 @@ static void *load_kernel(const char *path) {
     __sync_synchronize();
     snprintf(kerns[n_kerns].path, sizeof(kerns[n_kerns].path), "%s", path);
     kerns[n_kerns].va = va;
+    kerns[n_kerns].gpu = gpu;
     n_kerns++;
     return va;
 }
@@ -183,6 +216,20 @@ static void enqueue_one(uint64_t iter) {
     ka_off += sz;
     __sync_synchronize();
     kfd_mgpu_enqueue(gpu, cur_kern, ka, grid[0] * block_x, block_x, lds);
+}
+
+static void enqueue_staged(void) {
+    for (int i = 0; i < n_stg; i++) {
+        struct staged *st = &stg[i];
+        uint32_t sz = (st->kargs + 63) & ~63u;
+        if (ka_off + sz > KA_ARENA) die("timestaged: kernarg arena full, lower iterations", NULL);
+        uint8_t *ka = ka_arenas[st->gpu] + ka_off;
+        memcpy(ka, st->ka, st->kargs);
+        ka_off += sz;
+        __sync_synchronize();
+        kfd_mgpu_set_grid_yz(st->grid[1], st->grid[2]);
+        kfd_mgpu_enqueue(st->gpu, st->kern, ka, st->grid[0] * st->block_x, st->block_x, st->lds);
+    }
 }
 
 static void wait_all(const char *what) {
@@ -251,13 +298,24 @@ int main(int argc, char **argv) {
             gpu = (int)parse_u64(nt > 1 ? tok[1] : NULL);
             apply_gpu_base();
             if (kfd_mgpu_init(gpu + 1) < 0) die("kfd_mgpu_init failed", NULL);
+            n_open = gpu + 1;
+            continue;
+        }
+        if (!strcmp(d, "gpus")) {
+            if (gpu >= 0) die("gpus must come first", NULL);
+            n_open = (int)parse_u64(nt > 1 ? tok[1] : NULL);
+            if (n_open < 1 || n_open > MAX_GPUS) die("gpus: 1..8", NULL);
+            apply_gpu_base();
+            if (kfd_mgpu_init(n_open) < 0) die("kfd_mgpu_init failed", NULL);
+            gpu = 0;
             continue;
         }
         open_gpu();
-        if (!ka_arena) {
-            ka_arena = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_VRAM_PUBLIC);
-            if (!ka_arena) die("out of VRAM for kernargs", NULL);
+        if (!ka_arenas[gpu]) {
+            ka_arenas[gpu] = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_VRAM_PUBLIC);
+            if (!ka_arenas[gpu]) die("out of VRAM for kernargs", NULL);
         }
+        ka_arena = ka_arenas[gpu];
         if (!strcmp(d, "buf")) {
             if (nt < 4) die("buf needs <name> <bytes> <init>", NULL);
             if (n_bufs == MAX_BUFS) die("too many buffers", tok[1]);
@@ -266,20 +324,55 @@ int main(int argc, char **argv) {
             b->size = parse_u64(tok[2]);
             b->va = kfd_mgpu_alloc_vram(gpu, (b->size + 4095) & ~4095ull, KFD_ALLOC_VRAM_PUBLIC);
             if (!b->va) die("out of VRAM", tok[1]);
-            if (!strcmp(tok[3], "zero")) {
-                memset(b->va, 0, b->size);
-            } else if (!strcmp(tok[3], "fill") && nt > 4) {
-                memset(b->va, (int)parse_u64(tok[4]), b->size);
-            } else if (!strcmp(tok[3], "u16") && nt > 4) {
-                uint16_t v = (uint16_t)parse_u64(tok[4]);
-                uint16_t *p = (uint16_t *)b->va;
-                for (uint64_t i = 0; i < b->size / 2; i++) p[i] = v;
-            } else if (!strcmp(tok[3], "file") && nt > 4) {
-                read_file(tok[4], b->va, b->size);
-            } else {
-                die("bad buffer init", tok[3]);
-            }
+            init_buf(b, tok, nt, 3);
             n_bufs++;
+        } else if (!strcmp(d, "bufp2p")) {
+            if (nt < 4) die("bufp2p needs <name> <bytes> <init>", NULL);
+            if (n_bufs == MAX_BUFS) die("too many buffers", tok[1]);
+            struct buf *b = &bufs[n_bufs];
+            snprintf(b->name, sizeof(b->name), "%s", tok[1]);
+            b->size = parse_u64(tok[2]);
+            b->va = kfd_mgpu_alloc_vram_p2p(gpu, (b->size + 4095) & ~4095ull);
+            if (!b->va) die("out of P2P VRAM", tok[1]);
+            init_buf(b, tok, nt, 3);
+            n_bufs++;
+        } else if (!strcmp(d, "on")) {
+            int g = (int)parse_u64(nt > 1 ? tok[1] : NULL);
+            if (g < 0 || g >= n_open) die("on: GPU not open", nt > 1 ? tok[1] : NULL);
+            gpu = g;
+            cur_kern = NULL; /* kernels are loaded per GPU: give 'kernel' again */
+            if (!ka_arenas[gpu]) {
+                ka_arenas[gpu] = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_VRAM_PUBLIC);
+                if (!ka_arenas[gpu]) die("out of VRAM for kernargs", NULL);
+            }
+            ka_arena = ka_arenas[gpu];
+        } else if (!strcmp(d, "stage")) {
+            if (nt > 1 && !strcmp(tok[1], "clear")) {
+                n_stg = 0;
+            } else {
+                if (!cur_kern || !block_x) die("stage before kernel/block", NULL);
+                if (n_stg == MAX_STAGED) die("too many staged dispatches", NULL);
+                struct staged *st = &stg[n_stg++];
+                st->gpu = gpu;
+                st->kern = cur_kern;
+                st->block_x = block_x;
+                memcpy(st->grid, grid, sizeof(grid));
+                st->lds = lds;
+                st->kargs = kargs;
+                memcpy(st->ka, ka_tmpl, kargs);
+            }
+        } else if (!strcmp(d, "timestaged")) {
+            uint64_t warm = parse_u64(nt > 1 ? tok[1] : NULL), iters = parse_u64(nt > 2 ? tok[2] : NULL);
+            if (!n_stg || !iters || warm > MAX_ITERS || iters > MAX_ITERS) die("timestaged: nothing staged or bad count", NULL);
+            for (uint64_t i = 0; i < warm; i++) enqueue_staged();
+            wait_all("warmup");
+            double t0 = now_us();
+            for (uint64_t i = 0; i < iters; i++) enqueue_staged();
+            wait_all("timestaged");
+            double dt = now_us() - t0;
+            kfd_mgpu_set_grid_yz(1, 1);
+            printf("timestaged line %d: %.2f us an iteration of %d dispatches over %llu iterations\n", line_no,
+                   dt / (double)iters, n_stg, (unsigned long long)iters);
         } else if (!strcmp(d, "load")) {
             if (nt < 3) die("load needs <name> <path>", NULL);
             struct buf *b = find_buf(tok[1]);

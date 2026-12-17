@@ -74,26 +74,43 @@ def _ergo_moe_combine(
     num_warps: gl.constexpr,
 ):
     t = gl.program_id(0)
-    L: gl.constexpr = gl.BlockedLayout([H // (32 * num_warps)], [32], [num_warps], [0])
-    offs = gl.arange(0, H, layout=L)
-    acc = gl.zeros([H], gl.float32, L)
-    for k in gl.static_range(TOPK):
-        slot = gl.load(TokSlot + t * TOPK + k)
-        if slot >= 0:
-            e = gl.load(TileE + slot // BLOCK_M).to(gl.int64)
-            x = gl.load(Y + slot.to(gl.int64) * H + offs).to(gl.float32)
-            w = gl.load(EScale + e * H + offs)
-            rstd = gl.rsqrt(gl.sum(x * x, axis=0) / H + eps)
-            y = (x * rstd * w).to(gl.bfloat16).to(gl.float32)
-            acc += y * gl.load(TopkW + t * TOPK + k)
+    # Branch-free over the TOPK picks: one load of the slots, masked [TOPK, CH] loads of the local picks'
+    # rows (remote picks are masked off: no traffic), one reduction for all TOPK norms, in two passes over
+    # H in CH-column chunks (pass 2 rereads x from L2) to stay in registers. A per-pick loop with
+    # `if slot >= 0` serialized TOPK chains of dependent loads and a block reduction each (MI455X
+    # 2026-12-17: 16-17 us at S = 448). Each thread holds all TOPK picks of its columns.
+    CH: gl.constexpr = 2048
+    L2: gl.constexpr = gl.BlockedLayout([TOPK, CH // (32 * num_warps)], [1, 32], [1, num_warps], [1, 0])
+    LK: gl.constexpr = gl.SliceLayout(1, L2)
+    L: gl.constexpr = gl.SliceLayout(0, L2)
+    offs = gl.arange(0, CH, layout=L)
+    offs_k = gl.arange(0, TOPK, layout=LK)
+    slot = gl.load(TokSlot + t * TOPK + offs_k)
+    valid = slot >= 0
+    e = gl.load(TileE + gl.where(valid, slot // BLOCK_M, 0), mask=valid, other=0).to(gl.int64)
+    tw = gl.where(valid, gl.load(TopkW + t * TOPK + offs_k), 0.0)
+    xrow = Y + gl.where(valid, slot, 0).to(gl.int64)[:, None] * H + offs[None, :]
+    wrow = EScale + e[:, None] * H + offs[None, :]
+    m2 = valid[:, None] & (offs[None, :] < CH)
+    sq = gl.zeros([TOPK, CH], gl.float32, L2)
+    for c in gl.static_range(H // CH):
+        x = gl.load(xrow + c * CH, mask=m2, other=0.0).to(gl.float32)
+        sq += x * x
+    rstd = gl.rsqrt(gl.sum(sq, axis=1) / H + eps)
     o = t // rows_per_rank
     r = (t - o * rows_per_rank).to(gl.int64)
     dst = _pick_ptr(o, Inbox0, Inbox1, Inbox2, Inbox3)
-    gl.store(dst + r * H + offs, _sanitize(acc.to(gl.bfloat16)), cache_modifier=".wt")
+    for c in gl.static_range(H // CH):
+        x = gl.load(xrow + c * CH, mask=m2, other=0.0).to(gl.float32)
+        w = gl.load(wrow + c * CH, mask=m2, other=0.0)
+        y = (x * rstd[:, None] * w).to(gl.bfloat16).to(gl.float32)
+        acc = gl.sum(y * tw[:, None], axis=0)
+        gl.store(dst + r * H + c * CH + offs, _sanitize(acc.to(gl.bfloat16)), cache_modifier=".wt")
     if HAS_SHARED:
-        s = gl.load(SharedPart + t.to(gl.int64) * H + offs)
         sdst = _pick_ptr(o, SInbox0, SInbox1, SInbox2, SInbox3)
-        gl.store(sdst + r * H + offs, _sanitize(s), cache_modifier=".wt")
+        for c in gl.static_range(H // CH):
+            sh = gl.load(SharedPart + t.to(gl.int64) * H + c * CH + offs)
+            gl.store(sdst + r * H + c * CH + offs, _sanitize(sh), cache_modifier=".wt")
 
 
 @gluon.jit
