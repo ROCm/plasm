@@ -254,8 +254,10 @@ times (256 - 64) db 0
     R4_S_MUL_I32         30, 3, 31
     R4_S_ADD_CO_U32      24, 24, 30                 ; s24 = wave_start
 
-    ; Initialize per-wave softmax & O accumulators
-    R4_V_MOV_B32_E32     8, 29                      ; m = -inf
+    ; Initialize per-wave softmax & O accumulators.
+    ; m starts at -1e30f instead of -inf so splits with no visible keys for a row
+    ; keep m = -1e30, l = 0 instead of producing exp2(-inf - -inf) = NaN.
+    R4_V_MOV_B32_LIT     8, 0xF149F2CA              ; m = -1e30f
     R4_V_MOV_B32_E32     9, R_IMM(0)                ; l = 0.0f
     %assign _r 32
     %rep 32

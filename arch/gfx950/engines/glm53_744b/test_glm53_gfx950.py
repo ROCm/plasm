@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from tests.rocjitsu.harness import RocjitsuKFD
+from tests.rocjitsu.harness import RocjitsuKFD, assemble_nasm, verify_objdump
 
 BUILD = Path(__file__).resolve().parent / "build"
 
@@ -250,3 +250,58 @@ def test_gfx950_router_swiglu_resadd_argmax(kfd):
     kfd.dispatch(k_am, struct.pack("<QQQII", vb.va, ib.va, lb.va, vloc, 1000), grid_x=64, block_x=64, lds_bytes=0)
     assert int(ib.read_array(np.uint32, 1)[0]) == 1000 + 7777
     assert abs(float(vb.read_array(np.float32, 1)[0]) - 55.0) < 1e-5
+
+
+def test_gfx950_router_ties(kfd, tmp_path):
+    """Exact tie-handling regression test for k_glm_router.asm across Wave64 lanes."""
+    asm = Path(__file__).resolve().parent / "kernels" / "k_glm_router.asm"
+    bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_glm_router.bin")
+    verify_objdump(bin_path, arch="gfx950", skip_desc=256)
+    k_rtr = kfd.load_kernel(bin_path)
+    idb, wb, lgb, bib = kfd.alloc(32), kfd.alloc(32), kfd.alloc(1024), kfd.alloc(1024)
+    routed_scale = 2.5
+
+    def run_case(logits: np.ndarray, bias: np.ndarray):
+        lgb.write_array(logits.astype(np.float32))
+        bib.write_array(bias.astype(np.float32))
+        kfd.dispatch(
+            k_rtr,
+            struct.pack("<QQQQfI", idb.va, wb.va, lgb.va, bib.va, routed_scale, 0),
+            grid_x=64,
+            block_x=64,
+            lds_bytes=0,
+        )
+        return idb.read_array(np.int32, 8).tolist(), wb.read_array(np.float32, 8).astype(np.float64)
+
+    # Case 1: 8-way exact tie across distinct Wave64 lanes
+    tied8 = [0, 1, 2, 5, 9, 17, 33, 65]
+    logits = np.full(256, -4.0, dtype=np.float32)
+    bias = np.zeros(256, dtype=np.float32)
+    logits[tied8] = 4.0
+    got_ids, got_w = run_case(logits, bias)
+    assert sorted(got_ids) == sorted(tied8), f"Dropped/duplicated tied experts: got {got_ids}"
+    np.testing.assert_allclose(got_w, np.full(8, routed_scale / 8.0), atol=1e-5, rtol=1e-5)
+
+    # Case 2: Equal selection score (score + bias) across lanes with distinct unbiased scores
+    logits = np.full(256, -6.0, dtype=np.float32)
+    bias = np.zeros(256, dtype=np.float32)
+    logits[0] = 0.0   # sigmoid = 0.5
+    logits[1] = 2.0   # sigmoid ~ 0.880797
+    logits[2] = -2.0  # sigmoid ~ 0.119203
+    s0 = np.float32(1.0 / (1.0 + np.exp(-0.0)))
+    s1 = np.float32(1.0 / (1.0 + np.exp(-2.0)))
+    s2 = np.float32(1.0 / (1.0 + np.exp(2.0)))
+    target_sel = np.float32(1.5)
+    bias[0] = np.float32(target_sel - s0)
+    bias[1] = np.float32(target_sel - s1)
+    bias[2] = np.float32(target_sel - s2)
+    others = [10, 20, 30, 40, 50]
+    for rank, e in enumerate(others):
+        logits[e] = np.float32(1.0 - 0.1 * rank)
+    got_ids, got_w = run_case(logits, bias)
+    expected = [0, 1, 2] + others
+    assert sorted(got_ids) == sorted(expected), f"Distinct-score tie corrupted top-8: got {got_ids}"
+    scores64 = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    ref_w = scores64[got_ids]
+    ref_w = (ref_w / (ref_w.sum() + 1e-20)) * routed_scale
+    np.testing.assert_allclose(got_w, ref_w, atol=2e-5, rtol=2e-5)
