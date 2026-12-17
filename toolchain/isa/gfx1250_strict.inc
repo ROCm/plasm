@@ -65,6 +65,51 @@
 %endmacro
 
 ; ============================================================================
+; GFX1250 WMMA Co-Execution Hazard Spacing Macros
+;
+; Source: llvm/lib/Target/AMDGPU/GCNHazardRecognizer.cpp (commit 110ee549001e,
+; L1208-1238 & L2734-2953), verified with ROCm 10.3 clang (ROCm/llvm-project
+; commit 2792f8ceeb5aa6e188c1ce2b735923b2406a8e59).
+;
+; ONLY VALU instructions (v_*, including v_nop = 0x7E000000) count as wait
+; states. SALU, s_nop, SMEM, VMEM, DS, TDM, and barriers count as 0.
+;   - Category 0 (latency 8): bf16, f16, 16x16x128 fp8/bf8, mixed f8f6f4
+;       WMMA -> dependent VALU (RAW D0, or WAR/WAW A0/B0/C0/D0): 4
+;       WMMA -> dependent WMMA (D0 -> A1/B1):                     5
+;   - Category 6 (latency 4): 16x16x64 fp8/bf8, FP4xFP4 scale f8f6f4
+;       WMMA -> dependent VALU:                                   1
+;       WMMA -> dependent WMMA (D0 -> A1/B1):                     2
+;   - Same-accumulator chain (WMMA D0 -> C1 with D0 == C1):       0
+; ============================================================================
+%ifndef G1250_WMMA_WAIT_VNOP_DEFINED
+%define G1250_WMMA_WAIT_VNOP_DEFINED 1
+%macro R4_V_NOP 0
+    dd 0x7E000000
+%endmacro
+%macro G1250_WMMA_WAIT_VNOP 1 ; count
+    times (%1) dd 0x7E000000
+%endmacro
+%macro G1250_WMMA_WAIT_VALU_BF16 0
+    G1250_WMMA_WAIT_VNOP 4
+%endmacro
+%macro G1250_WMMA_WAIT_WMMA_BF16 0
+    G1250_WMMA_WAIT_VNOP 5
+%endmacro
+%macro G1250_WMMA_WAIT_VALU_FP4 0
+    G1250_WMMA_WAIT_VNOP 1
+%endmacro
+%macro G1250_WMMA_WAIT_WMMA_FP4 0
+    G1250_WMMA_WAIT_VNOP 2
+%endmacro
+%macro G1250_WMMA_WAIT_VALU_FP8_64 0
+    G1250_WMMA_WAIT_VNOP 1
+%endmacro
+%macro G1250_WMMA_WAIT_WMMA_FP8_64 0
+    G1250_WMMA_WAIT_VNOP 2
+%endmacro
+%endif
+
+; ============================================================================
 ; Native GFX1250 TDM (Tensor Data Mover) Async Global->LDS DMA & Wide DS Ops
 ; Verified via ROCm llvm-mc --triple=amdgcn-amd-amdhsa --mcpu=gfx1250 --show-encoding
 ; and opus_gemm_gfx1250_4wave_*.co disassembly on gfx1250.

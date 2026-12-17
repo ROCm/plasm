@@ -193,6 +193,7 @@ default rel
 %define CK_BASE_COUNT           93
 %assign CK_COUNT                CK_BASE_COUNT
 %ifdef MS_SPX_TP4
+extern cb_df_splits, cb_swa_splits
 %assign CK_MOE_GU_PERSIST_TK512 CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_MOE_DN_PERSIST_TK512 CK_COUNT
@@ -4636,6 +4637,20 @@ muse_cb_forward_816b:
     jne     .sp4_cap_def
     cmp     eax, 1536
     jb      .sp4_cap_def
+    test    ecx, ecx
+    jnz     .sp4_swa_knob_skip
+    mov     r13d, [cb_swa_splits]
+    test    r13d, r13d
+    jz      .sp4_swa_knob_skip
+    mov     eax, 12288
+    xor     edx, edx
+    mov     ecx, [rsp + 8]
+    div     ecx
+    cmp     r13d, eax
+    jbe     .gqa_fp8_ns_ok
+    mov     r13d, eax
+    jmp     .gqa_fp8_ns_ok
+.sp4_swa_knob_skip:
     mov     r11d, 16
     lea     r10d, [eax + 63]
     shr     r10d, 6
@@ -7402,6 +7417,12 @@ muse_cb_dflash2_step:
     cmp     dword [rsp + 12], 16
     ja      .df_sp_ok
     mov     r12d, 8
+    cmp     dword [rsp + 12], 4
+    ja      .df_sp_ok
+    mov     eax, [cb_df_splits]
+    test    eax, eax
+    jz      .df_sp_ok
+    mov     r12d, eax
 %else
     cmp     dword [rsp + 12], 4
     jb      .df_gqa_small
