@@ -2275,6 +2275,7 @@ cb_disp_gemm_bf16_opt:
     mov     r8d, 64
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
+    mov     eax, 1                  ; reduced into C_out
 
 .opt_done:
     add     rsp, 32
@@ -6304,7 +6305,7 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
     cmp     dword [rsp + 8], 64
     jbe     .d2_tp4_m16
-    cmp     dword [rsp + 8], 896
+    cmp     dword [rsp + 8], 512
     jae     .d2_tp4_big
     ; M = 65..511: Triple-buffered TDM A+B M64_N64_AB (n_tiles=32) + sk=8 (M=65..256) / sk=1 (M>=257)
     mov     r13d, 1
@@ -6349,7 +6350,10 @@ muse_cb_forward_816b:
     jmp     .d2_reduce_push_ag
 
 .d2_tp4_big:
-    ; M >= 896: 128x128 4-wave BIG_AB (n_tiles=16, sk=2 at M=1024 -> 256 WGs saturating all 256 CUs!)
+    ; M >= 512: 128x128 4-wave BIG_AB (n_tiles=16: sk=4 at M=512 -> 256 WGs, sk=2 at M=1024 -> 256 WGs, sk=1 at M>=1920!)
+    mov     r13d, 4
+    cmp     dword [rsp + 8], 768
+    jb      .d2_tp4_big_sk_ok
     mov     r13d, 2
     cmp     dword [rsp + 8], 1920
     jb      .d2_tp4_big_sk_ok
