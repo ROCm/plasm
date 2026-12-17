@@ -37,6 +37,7 @@ if [[ " $steps " == *" compile "* ]]; then
   python3 build_route.py
   python3 build_qkv.py
   python3 build_ag.py
+  python3 build_spec.py
 fi
 
 if [[ " $steps " == *" import "* ]]; then

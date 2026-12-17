@@ -177,8 +177,10 @@ class Spec:
                 self.lines.append(f"arg {off} ptr {v}")
             elif isinstance(v, float):
                 self.lines.append(f"arg {off} f32 {v!r}")
-            elif isinstance(v, tuple):  # ("i64", value)
+            elif isinstance(v, tuple) and v[0] in ("i32", "u32", "i64", "u64", "f32"):  # ("i64", value)
                 self.lines.append(f"arg {off} {v[0]} {v[1]}")
+            elif isinstance(v, tuple):  # (buffer, byte offset)
+                self.lines.append(f"arg {off} ptr {v[0]} {v[1]}")
             else:
                 self.lines.append(f"arg {off} i32 {int(v)}")
         for key in k:
@@ -437,7 +439,9 @@ def test_boundary(a, rng, has_shared, my_rank, R=112, capture=False):
     if out is None:
         return True
     tag = f"{name} rank {my_rank}"
-    ok = check(f"{tag} residual", out["res"], rr, 1e-4, 1e-4, flips=(16, 1e-2) if has_shared else None)
+    ok = check(
+        f"{tag} residual", out["res"], rr, 1e-4, 1e-4, flips=(16, 2e-2) if has_shared else None
+    )  # bf16 ties: one bf16 step at |x| ~ 3
     rows = slice(my_rank * R, (my_rank + 1) * R)
     for i in range(4):
         ok &= check(f"{tag} next input -> x buffer {i}", bf16_decode(out[f"xg{i}"][rows]), xr, 1e-2, 0.01)
@@ -1189,14 +1193,133 @@ def test_embed(a, rng, my_rank=2, R=112, vocab=4096):
     return bool(ok)
 
 
+def _hash_u01_np(seed, row, tok):
+    m = 0xFFFFFFFF
+    h = (
+        np.int64(seed) * 0x27D4EB2F + np.asarray(row, np.int64) * 0x165667B1 + np.asarray(tok, np.int64) * 0x9E3779B1
+    ) & m
+    h = h ^ (h >> 16)
+    h = (h * 0x85EBCA6B) & m
+    h = h ^ (h >> 13)
+    h = (h * 0xC2B2AE35) & m
+    h = h ^ (h >> 16)
+    return ((h >> 8).astype(np.float32) + np.float32(0.5)) * np.float32(1.0 / 16777216.0)
+
+
+def test_spec(a, rng, n_req=16, gamma=8, seed=4242):
+    """DSpark verify sampling over 4 vocab shards, all 4 ranks simulated on one GPU: stats of every shard ->
+    every rank's inbox, accept + Gumbel-max candidate on each rank, final pick on each rank. Accept lengths
+    and tokens must equal numpy's (same hash) and be identical on every rank."""
+    V, NR = 65536, 4
+    nt, nd = n_req * (gamma + 1), n_req * gamma
+    n_rows = nt + nd
+    tl = rng.standard_normal((nt, NR * V)).astype(np.float32) * 3
+    dl = np.empty((nd, NR * V), np.float32)
+    for b in range(n_req):  # draft rows near the target's: realistic acceptance
+        dl[b * gamma : (b + 1) * gamma] = (
+            tl[b * (gamma + 1) : b * (gamma + 1) + gamma]
+            + rng.standard_normal((gamma, NR * V)).astype(np.float32) * 0.7
+        )
+    dt = np.argmax(dl.reshape(n_req, gamma, -1), -1).astype(np.int32)
+    sp = Spec(a.work, "spec")
+    for r in range(NR):
+        sp.buf(f"tl{r}", np.ascontiguousarray(tl[:, r * V : (r + 1) * V]))
+        sp.buf(f"dl{r}", np.ascontiguousarray(dl[:, r * V : (r + 1) * V]))
+        sp.buf(f"st{r}", nbytes=NR * n_rows * 16, u16=SENT)  # rank r's stats inbox [src][row][4] int32 bits
+        sp.buf(f"cd{r}", nbytes=NR * n_req * 8, u16=SENT)
+        for n_ in ("acc", "olen"):
+            sp.buf(f"{n_}{r}", nbytes=n_req * 4, fill=0x7F)
+        sp.buf(f"out{r}", nbytes=n_req * (gamma + 1) * 4, fill=0x7F)
+    sp.buf("dt", dt)
+    for s_ in range(NR):  # rank s_'s stats push into slot s_ of every rank's inbox
+        args = {
+            "TL": f"tl{s_}",
+            "DL": f"dl{s_}",
+            "DT": "dt",
+            "n_req": n_req,
+            "gamma": gamma,
+            "v0": s_ * V,
+            "inv_t": 1.0,
+        }
+        args.update({f"Stats{o}": (f"st{o}", s_ * n_rows * 16) for o in range(NR)})
+        sp.dispatch("ergo_spec_stats", a.build, [n_rows], args)
+    for r in range(NR):
+        args = {"TL": f"tl{r}", "DL": f"dl{r}", "Stats": f"st{r}", "AccLen": f"acc{r}", "n_req": n_req, "gamma": gamma}
+        args.update(
+            {"v0": r * V, "seed": seed, "inv_t": 1.0, **{f"Cand{o}": (f"cd{o}", r * n_req * 8) for o in range(NR)}}
+        )
+        sp.dispatch("ergo_spec_accept", a.build, [n_req], args)
+    for r in range(NR):
+        args = {
+            "Cand": f"cd{r}",
+            "DT": "dt",
+            "AccLen": f"acc{r}",
+            "Out": f"out{r}",
+            "OutLen": f"olen{r}",
+            "n_req": n_req,
+            "gamma": gamma,
+        }
+        sp.dispatch("ergo_spec_final", a.build, [n_req], args)
+    for r in range(NR):
+        sp.dump(f"out{r}", np.int32, (n_req, gamma + 1))
+        sp.dump(f"olen{r}", np.int32, (n_req,))
+        sp.dump(f"st{r}", np.int32, (NR * n_rows * 4,))
+        sp.dump(f"cd{r}", np.int32, (NR * n_req * 2,))
+    out = sp.run(a.krun, a.dry_run)
+    if out is None:
+        return True
+
+    # numpy reference with the kernels' hash
+    def lsm(x):
+        m = x.max(-1, keepdims=True)
+        return x - m - np.log(np.exp(x - m).sum(-1, keepdims=True))
+
+    ok = True
+    ref_tok, ref_len = np.zeros((n_req, gamma + 1), np.int32), np.zeros(n_req, np.int32)
+    for b in range(n_req):
+        acc = 0
+        for i in range(gamma):
+            rt, rd = b * (gamma + 1) + i, b * gamma + i
+            x = dt[b, i]
+            p = np.exp(lsm(tl[rt].astype(np.float64))[x])
+            q = np.exp(lsm(dl[rd].astype(np.float64))[x])
+            u = _hash_u01_np(seed, rt, -1)
+            if u * q < p:
+                acc += 1
+            else:
+                break
+        rt = b * (gamma + 1) + acc
+        pv = np.exp(lsm(tl[rt].astype(np.float64)))
+        qv = np.exp(lsm(dl[b * gamma + min(acc, gamma - 1)].astype(np.float64))) if acc < gamma else 0.0
+        w = np.maximum(pv - qv, 0)
+        g = -np.log(-np.log(_hash_u01_np(seed, rt, np.arange(NR * V)).astype(np.float64)))
+        sc = np.where(w > 0, np.log(np.maximum(w, 1e-300)) + g, -np.inf)
+        ref_tok[b, :acc] = dt[b, :acc]
+        ref_tok[b, acc] = int(np.argmax(sc))
+        ref_len[b] = acc + 1
+    for r in range(NR):
+        lens = out[f"olen{r}"]
+        toks = out[f"out{r}"]
+        same_len = np.array_equal(lens, ref_len)
+        same_tok = all(np.array_equal(toks[b, : ref_len[b]], ref_tok[b, : ref_len[b]]) for b in range(n_req))
+        rearmed = bool((out[f"st{r}"] == -2147483648).all() and (out[f"cd{r}"] == -2147483648).all())
+        print(
+            f"  {'PASS' if same_len and same_tok else 'FAIL'} rank {r}: accepted lengths {lens.tolist()} "
+            f"{'= numpy' if same_len else '!= numpy ' + str(ref_len.tolist())}; tokens {'equal' if same_tok else 'differ'}; "
+            f"{'inboxes re-armed' if rearmed else 'inboxes NOT re-armed'}"
+        )
+        ok &= same_len and same_tok and rearmed
+    return bool(ok)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default=str(TEP4 / "build"), help="directory with <kernel>.bin and krun")
     ap.add_argument("--krun", help="runner (default: <build>/krun)")
     ap.add_argument(
         "--only",
-        default="moe,boundary,attn,swa,dense,router,qkv,ag,embed",
-        help="comma list of moe, boundary, attn, swa, dense, router, qkv, ag, embed (checks) and perf_moe, perf_attn, perf_dense (timing only)",
+        default="moe,boundary,attn,swa,dense,router,qkv,ag,embed,spec",
+        help="comma list of moe, boundary, attn, swa, dense, router, qkv, ag, embed, spec (checks) and perf_moe, perf_attn, perf_dense (timing only)",
     )
     ap.add_argument("--rows", type=int, default=448, help="perf_moe: verify rows a step (c x 7)")
     ap.add_argument("--seqs", type=int, default=64, help="perf_attn: sequences (a multiple of 16)")
@@ -1234,6 +1357,9 @@ def main():
         for bmr in (16, 32):
             print(f"[router + route m{bmr}]")
             results[f"router_m{bmr}"] = test_router(a, rng, bmr)
+    if "spec" in want:
+        print("[DSpark verify sampling, 4 vocab shards]")
+        results["spec"] = test_spec(a, rng)
     if "embed" in want:
         print("[embedding + attention_norm + all-gather push]")
         results["embed"] = test_embed(a, rng)

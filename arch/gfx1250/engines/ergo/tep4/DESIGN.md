@@ -47,6 +47,13 @@ started.
 | 9 | Combine: per-expert norm, route weights, top-k sum, push routed + shared partials | `boundary.py::_ergo_moe_combine` (m16, m32) | C, T |
 | 10 | FFN boundary (poll, shared norm, post-ffn norm, residual mix, next attention_norm, AG push) | `boundary.py::_ergo_boundary` | C, T |
 
+DSpark verify sampling (`spec_sample.py`, C, T with 4 simulated ranks): `ergo_spec_stats` (per row and vocab
+shard: max, sum-exp, draft-token logit -> every rank), `ergo_spec_accept` (identical accept decisions u q(x) < p(x),
+then this shard's Gumbel-max candidate from max(p - q, 0) or p), `ergo_spec_final` (max over the ranks). Rule
+from SGLang `sharded_accept_hip.py`; random numbers from a hash of (seed, row, token), so draws are a max over
+ranks. Not yet: top-p on the target; fusing the stats into the LM head epilogue (the stats pass re-reads the
+fp32 logits, ~150 MB a rank at c = 64).
+
 DSpark capture: `ergo_boundary_moe_cap` (the MoE boundary that also stores bf16(residual) of its owned rows;
 use it for layers 1, 16, 31, 46, 61, as SGLang's ergo.py `aux.append(res)`; C, T).
 
