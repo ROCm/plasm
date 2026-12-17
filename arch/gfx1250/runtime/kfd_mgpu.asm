@@ -37,6 +37,12 @@
 ; attaches an amd_signal_t ring per GPU to the portable core and gives every
 ; profiled AQL packet its own completion signal, whose start_ts/end_ts the CP
 ; fills in. Off: no allocation, no queue property, one branch per enqueue.
+;
+; Large-page VRAM mapping controls (default ON; set to 0 to disable):
+; - PLASM_VA_2M=0: disable 2 MiB VA alignment for VRAM allocations >= 2 MiB
+;   (falls back to 64 KiB cursor stride).
+; - PLASM_VRAM_CONTIG=0: disable KFD_MEM_CONTIGUOUS hint for VRAM allocations
+;   in [2 MiB, 512 MiB] (automatically retries without the flag on failure).
 ; ============================================================================
 
 bits 64
@@ -89,6 +95,9 @@ default rel
 %define AMD_SIG_START_TS        0x20                    ; u64 dispatch start (profiling queues)
 %define AMD_SIG_END_TS          0x28                    ; u64 dispatch end
 %define AMDKFD_IOC_GET_CLOCK_COUNTERS 0xc0284b05        ; _IOWR('K', 0x05, 40 B)
+%define VRAM_VA_ALIGN_2M        0x00200000              ; 2 MiB GPUVM large-page boundary
+%define VRAM_CONTIG_MIN         0x00200000              ; 2 MiB minimum for contiguous VRAM
+%define VRAM_CONTIG_MAX         0x20000000              ; 512 MiB cap (excludes multi-GiB KV/workspace pools)
 
 ; Per-GPU state record (256 bytes per GPU)
 struc GpuCtx
@@ -175,6 +184,8 @@ alignb 64
 g_desc_cache:       resq (MGPU_MAX_GPUS * 1024 * 2)     ; Host cache: {desc_va, (priv<<32)|group} to avoid VRAM MMIO reads
 kp_want:            resd 1              ; prof_init said profiling is requested
 kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (default 1)
+g_va_2m:            resd 1              ; 1 by default (0 if PLASM_VA_2M=0)
+g_vram_contig:      resd 1              ; 1 by default (0 if PLASM_VRAM_CONTIG=0)
 kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
 alignb 8
 kp_clk_args:        resq 5              ; kfd_ioctl_get_clock_counters_args
@@ -191,6 +202,8 @@ kp_backend:                             ; ProfBackend (plasm_prof.inc)
 kp_backend_name:    db 'gfx1250-kfd-aql',0
 kp_env_sig:         db 'PLASM_KPROF_SIG=',0
 kp_env_qprop:       db 'PLASM_KPROF_QPROP=',0
+env_va_2m:          db 'PLASM_VA_2M=',0
+env_vram_contig:    db 'PLASM_VRAM_CONTIG=',0
 kp_n_ib_copy:       db 'ib_copy',0
 kp_n_kick:          db 'doorbell',0
 kp_n_wait:          db 'sync_wait',0
@@ -314,6 +327,7 @@ m_alloc_one:
     mov r15,r8                  ; &handle
     mov ebx,r9d                 ; do_mmap (0=no, 1=size, 2=size/2)
 
+.retry_alloc:
     lea rdi,[m_ioc_buf]
     xor eax,eax
     mov ecx,16
@@ -331,7 +345,12 @@ m_alloc_one:
     mov eax,SYS_ioctl
     syscall
     test rax,rax
-    js .err
+    jns .alloc_ok
+    test r14d,KFD_MEM_CONTIGUOUS
+    jz .err
+    and r14d,~KFD_MEM_CONTIGUOUS
+    jmp .retry_alloc
+.alloc_ok:
 
     lea rdx,[m_ioc_buf]
     mov rax,[rdx+16]
@@ -413,6 +432,7 @@ kfd_mgpu_init:
     jne .kp_opts_done
     mov dword [kp_qprop],0
 .kp_opts_done:
+    call m_init_vram_opts
 
     ; Zero host-side kernel descriptor cache
     lea rdi,[g_desc_cache]
@@ -829,6 +849,81 @@ kfd_mgpu_init:
     ret
 
 ; ----------------------------------------------------------------------------
+; m_init_vram_opts() -> initializes g_va_2m and g_vram_contig from pp_env
+; Both default to 1; exact "0" value disables the corresponding option.
+; Clobbers rax, rcx, rdx, rsi, rdi.
+; ----------------------------------------------------------------------------
+m_init_vram_opts:
+    mov dword [g_va_2m],1
+    lea rsi,[env_va_2m]
+    call pp_env_find
+    test rax,rax
+    jz .va2m_done
+    cmp byte [rax],'0'
+    jne .va2m_done
+    cmp byte [rax+1],0
+    jne .va2m_done
+    mov dword [g_va_2m],0
+.va2m_done:
+    mov dword [g_vram_contig],1
+    lea rsi,[env_vram_contig]
+    call pp_env_find
+    test rax,rax
+    jz .vram_contig_done
+    cmp byte [rax],'0'
+    jne .vram_contig_done
+    cmp byte [rax+1],0
+    jne .vram_contig_done
+    mov dword [g_vram_contig],0
+.vram_contig_done:
+    ret
+
+; ----------------------------------------------------------------------------
+; m_va_alloc_step(rbp = GpuCtx*, r12 = size_4k_aligned) -> rbx = va (clobbers rax)
+; When g_va_2m != 0 and size >= 2 MiB: start VA at a 2 MiB boundary and advance
+; va_cursor by a 2 MiB multiple. Otherwise preserve 64 KiB cursor stride.
+; ----------------------------------------------------------------------------
+m_va_alloc_step:
+    mov rbx,[rbp + GpuCtx.va_cursor]
+    cmp dword [g_va_2m],0
+    je .s64k
+    cmp r12,VRAM_VA_ALIGN_2M
+    jb .s64k
+    add rbx,(VRAM_VA_ALIGN_2M - 1)
+    and rbx,-VRAM_VA_ALIGN_2M
+    mov rax,r12
+    add rax,(VRAM_VA_ALIGN_2M - 1)
+    and rax,-VRAM_VA_ALIGN_2M
+    add rax,rbx
+    mov [rbp + GpuCtx.va_cursor],rax
+    ret
+.s64k:
+    mov rax,r12
+    add rax,0xFFFF
+    and rax,-0x10000
+    add rax,rbx
+    mov [rbp + GpuCtx.va_cursor],rax
+    ret
+
+; ----------------------------------------------------------------------------
+; m_vram_contig_flags(eax = flags, r12 = size_4k_aligned) -> eax = flags
+; Sets KFD_MEM_CONTIGUOUS when g_vram_contig != 0, KFD_MEM_VRAM is set, and
+; size is in [VRAM_CONTIG_MIN, VRAM_CONTIG_MAX] (2 MiB .. 512 MiB).
+; ----------------------------------------------------------------------------
+m_vram_contig_flags:
+    cmp dword [g_vram_contig],0
+    je .done
+    test eax,KFD_MEM_VRAM
+    jz .done
+    cmp r12,VRAM_CONTIG_MIN
+    jb .done
+    cmp r12,VRAM_CONTIG_MAX
+    ja .done
+    or eax,KFD_MEM_CONTIGUOUS
+.done:
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_alloc_vram(edi = gpu, rsi = size, edx = flags) -> rax = va (0 fail)
 ; ----------------------------------------------------------------------------
 kfd_mgpu_alloc_vram:
@@ -845,12 +940,11 @@ kfd_mgpu_alloc_vram:
     and rsi,-4096
     mov r12,rsi
 
-    mov rbx,[rbp + GpuCtx.va_cursor]
-    mov rax,r12
-    add rax,0xFFFF
-    and rax,-0x10000
-    add rax,rbx
-    mov [rbp + GpuCtx.va_cursor],rax
+    call m_va_alloc_step
+
+    mov eax,edx
+    call m_vram_contig_flags
+    mov edx,eax
 
     xor r9d,r9d
     test edx,KFD_MEM_PUBLIC
@@ -899,13 +993,13 @@ kfd_mgpu_alloc_vram_p2p:
     and rsi,-4096
     mov r12,rsi
 
-    mov rbx,[rbp + GpuCtx.va_cursor]
-    mov rax,r12
-    add rax,0xFFFF
-    and rax,-0x10000
-    add rax,rbx
-    mov [rbp + GpuCtx.va_cursor],rax
+    call m_va_alloc_step
 
+    mov eax,KFD_ALLOC_VRAM_PUBLIC
+    call m_vram_contig_flags
+    mov [rsp+8],eax
+
+.p2p_retry_alloc:
     lea rdi,[m_ioc_buf]
     xor eax,eax
     mov ecx,16
@@ -915,14 +1009,20 @@ kfd_mgpu_alloc_vram_p2p:
     mov [rdx+8],r12
     mov eax,[rbp + GpuCtx.gpu_id]
     mov [rdx+32],eax
-    mov dword [rdx+36],KFD_ALLOC_VRAM_PUBLIC
+    mov eax,[rsp+8]
+    mov [rdx+36],eax
 
     mov edi,[g_fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
     mov eax,SYS_ioctl
     syscall
     test rax,rax
-    js .fail
+    jns .p2p_alloc_ok
+    test dword [rsp+8],KFD_MEM_CONTIGUOUS
+    jz .fail
+    and dword [rsp+8],~KFD_MEM_CONTIGUOUS
+    jmp .p2p_retry_alloc
+.p2p_alloc_ok:
 
     lea rdx,[m_ioc_buf]
     mov rax,[rdx+16]
