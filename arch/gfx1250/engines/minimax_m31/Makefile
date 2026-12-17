@@ -118,3 +118,60 @@ $(BUILD)/check_gqa: check_gqa.c $(BUILD)/kfd_mgpu.o | $(BUILD)
 
 $(BUILD)/k_math_rate_%.bin: kernels/k_math_rate.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -DWIDTH=$* -f bin $< -o $@
+
+# Standalone SPX MXFP8 split-K GEMM kernels with packed panels and loader packing.
+MXFP8_FLAGS := $(NASM_INC) $(STRICT_NASM_FLAGS) -DMM_SPX_TP4 -DMM_BF16_ACT -Wall -Werror
+T4_MXFP8_FLAGS := $(MXFP8_FLAGS) -DMM_T4_PAGED
+
+MXFP8_BINS := \
+	$(BUILD)/k_gemm_mxfp8_linear_batch.bin \
+	$(BUILD)/k_gemm_mxfp8_gate_batch.bin \
+	$(BUILD)/k_gemm_mxfp8_linear_prefill.bin \
+	$(BUILD)/k_gemm_mxfp8_gate_prefill.bin \
+	$(BUILD)/k_gemm_mxfp8_bf16.bin \
+	$(BUILD)/t4/k_gemm_mxfp8_linear_t4.bin \
+	$(BUILD)/t4/k_gemm_mxfp8_gate_t4.bin \
+	$(BUILD)/t4/k_gemm_mxfp8_linear8_t4.bin \
+	$(BUILD)/t4/k_gemm_mxfp8_gate8_t4.bin \
+	$(BUILD)/t4/k_gemm_mxfp8_linear_packed_t4.bin \
+	$(BUILD)/t4/k_gemm_mxfp8_gate_packed_t4.bin
+
+$(BUILD)/k_gemm_mxfp8_linear_batch.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_BATCH -DMM_CHUNK_ROWS=256 -f bin $< -o $@
+$(BUILD)/k_gemm_mxfp8_gate_batch.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_BATCH -DSWIGLU -DMM_CHUNK_ROWS=256 -f bin $< -o $@
+$(BUILD)/k_gemm_mxfp8_linear_prefill.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_gemm_mxfp8_gate_prefill.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_PREFILL -DSWIGLU -f bin $< -o $@
+$(BUILD)/k_gemm_mxfp8_bf16.bin: kernels/k_gemm_mxfp8_bf16.asm kernels/chunk_attention.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -Ikernels/ -DSWIGLU -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_linear_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_BATCH -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_gate_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_BATCH -DSWIGLU -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_linear8_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_gate8_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_PREFILL -DSWIGLU -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_linear_packed_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/mx_dot.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_BATCH -DMM_PACKED_STRIDE -f bin $< -o $@
+$(BUILD)/t4/k_gemm_mxfp8_gate_packed_t4.bin: kernels/k_gemm_mxfp8_split.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -DMM_BATCH -DSWIGLU -DMM_PACKED_STRIDE -f bin $< -o $@
+$(BUILD)/safetensors_minimax_packed.o: safetensors_minimax.asm minimax_consts.inc moe_pack.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -w-reloc-rel -w-reloc-abs -w-unknown-warning -I. -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
+
+.PHONY: mxfp8-kernels
+mxfp8-kernels: $(MXFP8_BINS) $(BUILD)/safetensors_minimax_packed.o
+	@for k in $(MXFP8_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(MXFP8_BINS)

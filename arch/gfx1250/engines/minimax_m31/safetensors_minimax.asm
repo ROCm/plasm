@@ -939,6 +939,119 @@ st_upload_tp_col_split:
     pop rbx
     ret
 
+%ifdef MM_CHUNK_PREFILL
+%include "moe_pack.inc"
+
+; Target MXFP8 weights and E8M0 scales share the same 16-column panel
+; order for scalar, verify and chunk dispatches. Pack the shard directly
+; into its final allocation.
+; rdi=src, rsi=bytes, edx=ranks, r8d=layer, r9d=field, ecx=N, r10d=K.
+st_upload_dense:
+    cmp edx,MM_TP_SIZE
+    jne .bad
+    test r9d,8                  ; scale pointer follows weight pointer
+    jz .shape
+    shr r10d,5
+.shape:
+    cmp dword [g_cur_entry + StEntry.ndim],2
+    jne .bad
+    cmp [g_cur_entry + StEntry.shape0],rcx
+    jne .bad
+    cmp [g_cur_entry + StEntry.shape1],r10
+    jne .bad
+    mov rax,rcx
+    imul rax,r10
+    cmp rax,rsi
+    jne .bad
+
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,16
+    mov r12,rdi
+    mov r14d,r8d
+    mov r15d,r9d
+    mov [rsp+8],r10d            ; full source row pitch
+    and r9d,~8
+    xor ebp,ebp                 ; replicated index K has zero rank stride
+%ifdef MM_SPX_TP4
+    cmp r9d,MiniMaxLayer.ik_w
+    je .shard
+%endif
+    cmp r9d,MiniMaxLayer.o_proj_w
+    je .columns
+    cmp r9d,MiniMaxLayer.mlp_down_w
+    je .columns
+    shr ecx,2                   ; TP4 splits output columns (weight rows)
+    mov rbp,rsi
+    shr rbp,2
+    jmp .shard
+.columns:
+    shr r10d,2                  ; TP4 splits input channels (weight columns)
+    mov ebp,r10d
+.shard:
+    mov [rsp],ecx
+    mov [rsp+4],r10d
+    mov r13d,r10d
+    imul r13,rcx
+    xor ebx,ebx
+.rank:
+    mov edi,ebx
+    mov esi,r14d
+    call st_get_layer
+    add rax,r15
+    cmp dword [g_st_dry_run],0
+    je .upload
+    mov qword [rax],1
+    jmp .next
+.upload:
+    mov rdi,rbx
+    mov rsi,r13
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    push rax
+    call kfd_mgpu_alloc_vram
+    pop rdx
+    test rax,rax
+    jz .err
+    mov [rdx],rax
+    mov rdi,rax
+    mov rsi,r12
+    mov edx,[rsp+4]
+    mov ecx,[rsp]
+    mov r8d,[rsp+8]
+    test r15d,8
+    jnz .scales
+    call pack_dense_weights_strided
+    jmp .next
+.scales:
+    call pack_expert_scales_strided
+.next:
+    add [g_st_vram_bytes],r13
+    add r12,rbp
+    inc ebx
+    cmp ebx,MM_TP_SIZE
+    jb .rank
+    xor eax,eax
+    jmp .ret
+.err:
+    mov rax,-12
+.ret:
+    add rsp,16
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+.bad:
+    mov rax,-1
+    ret
+%endif
+
 ; st_upload_ep_expert(rdi=src, rsi=exp_bytes, edx=n_gpus, ecx=exp_idx, r8d=layer, r9d=off)
 st_upload_ep_expert:
     push rbx
@@ -1295,10 +1408,60 @@ st_parse_and_load_shard:
     call st_upload_tp_row_split
     jmp .after_up
 
+; Intercept only target split-K projections. Other builds and global tensors
+; use the original upload routines.
+%macro TARGET_MX 1
+%ifdef MM_CHUNK_PREFILL
+    %assign %%field (MiniMaxLayer.%1 & ~8)
+%ifdef MM_SPX_TP4
+    %if (%%field >= MiniMaxLayer.q_proj_w && %%field <= MiniMaxLayer.mlp_down_w) || %%field == MiniMaxLayer.iq_w || %%field == MiniMaxLayer.ik_w
+        %define %%IS_TARGET_MX 1
+    %endif
+%else
+    %if (%%field >= MiniMaxLayer.q_proj_w && %%field <= MiniMaxLayer.mlp_down_w)
+        %define %%IS_TARGET_MX 1
+    %endif
+%endif
+    %ifdef %%IS_TARGET_MX
+        %undef %%IS_TARGET_MX
+        cmp r8d,MM_N_LAYER
+        jae %%normal
+        mov r10d,MM_HIDDEN
+        %if %%field == MiniMaxLayer.q_proj_w
+            mov ecx,MM_N_HEAD * MM_HEAD_DIM
+        %elif %%field == MiniMaxLayer.k_proj_w || %%field == MiniMaxLayer.v_proj_w
+            mov ecx,MM_HEAD_DIM * MM_TP_SIZE
+%ifdef MM_SPX_TP4
+        %elif %%field == MiniMaxLayer.iq_w
+            mov ecx,MM_HEAD_DIM * MM_TP_SIZE
+        %elif %%field == MiniMaxLayer.ik_w
+            mov ecx,MM_HEAD_DIM
+%endif
+        %elif %%field == MiniMaxLayer.o_proj_w
+            mov ecx,MM_HIDDEN
+            mov r10d,MM_N_HEAD * MM_HEAD_DIM
+        %elif %%field == MiniMaxLayer.mlp_gate_w || %%field == MiniMaxLayer.mlp_up_w || %%field == MiniMaxLayer.mlp_down_w
+            mov ecx,MM_DENSE_INTER
+            cmp r8d,MM_N_DENSE_LAYERS
+            jb %%width
+            mov ecx,MM_SHARED_INTER
+%%width:
+            %if %%field == MiniMaxLayer.mlp_down_w
+                xchg ecx,r10d
+            %endif
+        %endif
+        call st_upload_dense
+        jmp .after_up
+%%normal:
+    %endif
+%endif
+%endmacro
+
 %macro UP_REP 2
 %1:
     xor ecx,ecx
     mov r9d,MiniMaxLayer.%2
+    TARGET_MX %2
     call st_upload_replicated
     jmp .after_up
 %endmacro
@@ -1306,12 +1469,14 @@ st_parse_and_load_shard:
 %1:
     xor ecx,ecx
     mov r9d,MiniMaxLayer.%2
+    TARGET_MX %2
     call st_upload_tp_row_split
     jmp .after_up
 %endmacro
 %macro UP_KV 2
 %1:
     mov r9d,MiniMaxLayer.%2
+    TARGET_MX %2
     call st_upload_tp_kv_pair
     jmp .after_up
 %endmacro
@@ -1319,6 +1484,7 @@ st_parse_and_load_shard:
 %1:
     mov rcx,[g_cur_entry + StEntry.shape0]
     mov r9d,MiniMaxLayer.%2
+    TARGET_MX %2
     call st_upload_tp_col_split
     jmp .after_up
 %endmacro
