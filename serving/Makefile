@@ -15,11 +15,12 @@ LIB_OBJS  := $(CORE_OBJS) plasm_serve.o
 TEST_OBJS := paged_kv.o radix_tree.o
 SCHED_TEST_OBJS := paged_kv.o radix_tree.o scheduler.o
 TARGET    := test_serving_phase1
+EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
 
 .PHONY: all objs test verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(PREEMPT_TEST)
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
 
 objs: $(LIB_OBJS)
 
@@ -41,11 +42,15 @@ plasm_serve.o: plasm_serve.c plasm_serve.h
 $(TARGET): test_serving_phase1.c $(TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(TEST_OBJS) -o $@
 
+$(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
+
 $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
-test: $(TARGET) $(PREEMPT_TEST)
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
 	./$(TARGET)
+	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
 
 verify-zero-libc: $(CORE_OBJS)
@@ -59,4 +64,4 @@ verify-zero-libc: $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(PREEMPT_TEST)
+	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
