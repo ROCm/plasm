@@ -135,7 +135,11 @@ split by grid barriers, every phase spread over all workgroups) is correct but a
 barriers 8.3 / 29.7 / 115 us), against ~1.6 us for a kernel boundary, whatever the barrier's shape (flat or per
 XCD, relaxed spins). So on this machine: fuse epilogues (done: QKV norm/RoPE/KV, RS push, SwiGLU), merge
 independent kernels into one launch without a barrier (router GEMM with shared up; top-k with shared down),
-and use dataflow flags per item instead of grid barriers in any persistent kernel.
+and use dataflow flags per item instead of grid barriers in any persistent kernel. Tried too: router GEMM +
+shared-expert up as one launch (two GEMMs on disjoint workgroups, no barrier; LDS aliased to the larger):
+correct but 31.7 us against 31.1 us back to back. Both are bound by per-CU operand feed, not latency, so
+sharing the GPU only splits that feed. Net: on MI455X fusion pays when it removes a memory pass (epilogue
+fusion); otherwise the kernels themselves must get faster.
 
 ## Expert GEMM design
 
