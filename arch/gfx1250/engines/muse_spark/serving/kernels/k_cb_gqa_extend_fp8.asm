@@ -27,7 +27,7 @@
 ; distance 2, split barrier; V row-major in LDS, V^T WMMA operand via ds_load_tr8_b64) + P7X_AS_HP (rows of keys 32-63 at +128 B)
 ; + P7X_RC (single-compare own-chunk / interior checks) + P7X_LS (lean per-step loader SALU): bit-exact vs step 1 and step 2;
 ; T0 @2048-row chunks a further -10% (8K) .. -11% (160K) vs step 2.
-; Launch: block 256, grid ceil(n/4) * kv_heads_pg * n_splits * 256, LDS 113792 (step 2 with -DP7X_NO_AS: LDS 91264).
+; Launch: block 256, grid ceil(n/4) * kv_heads_pg * n_splits * 256, LDS 113792 (step 2 with -DP7X_NO_AS: LDS 91264; step 4 LS2: 135296; -DP7X_FOLD opt-in experimental, NOT default).
 ; -DP7X_NO_M2 builds the step-1 kernel (block 512, LDS 89216) for A/B.
 %ifndef P7X_NO_M2
 %define P7X_M2
@@ -39,7 +39,16 @@
 %define P7X_AS_HP
 %define P7X_RC
 %define P7X_LS
+; Agent T (extend 2x, step 4) P7X_LS2 (fewer loader SALU per wave-step: ring offsets by add+and with KVBUF padded to 16384, issue chunk
+; kept in s103, u64 adds via s[54:55]): BIT-EXACT vs step 3, T0 -0.9..-1.6%; LDS 135296. -DP7X_NO_LS2 builds step 3 (LDS 113792).
+%ifndef P7X_NO_LS2
+%define P7X_LS2
 %endif
+%endif
+; Agent T (extend 2x, step 4) P7X_FOLD (EQUIV-class, NOT bit-exact): q_scale moves from the per-key S*(ks*qs) multiplies into the exp
+; argument (S*ks fused with qs and -m_new in one v_pk_fma), m_chunk = qs*max(S*ks): -32 v_pk_mul +2 v_mul per wave-step. EQUIV gate:
+; FP64 REF p99/max/relL2 ratio 1.00000 vs LS2 over 36 cells, BUT e2e CB-path NLL (nlx4, 840 cuts / 20 docs) +0.57 % [CI95 -0.35, +1.83] with 360/840
+; per-cut logprobs changed (max |dlp| 1.59): EQUIV item 4 FAIL (|delta| > 0.2 %). OPT-IN ONLY (-DP7X_FOLD), not a default.
 %endif
 %endif
 %endif
@@ -327,6 +336,12 @@ bits 64
     dd (0x58000000 | (128 << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 ; PK_FMA dst, a, b, c: dst = a * b + c (fused, both lanes)
+; PK_FMA_QM dst, a, q, mpair (P7X_FOLD): dst = a * v[q] - v[mpair+1] (fused, both lanes; v_pk_fma_f32 op_sel:[0,0,1]
+; op_sel_hi:[1,0,1] neg_lo/hi:[0,0,1]; llvm-mc gfx1250: v[64:65], v[64:65], v[24:25], v[10:11] = cc1f6440 8c2a3140)
+%macro PK_FMA_QM 4
+    dd (0xCC1F6400 | ((%1) & 0xFF))
+    dd (0x88000000 | (((256 + (%4)) & 0x1FF) << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
+%endmacro
 %macro PK_FMA 4
     dd (0xCC1F4000 | ((%1) & 0xFF))
     dd (0x18000000 | (((256 + (%4)) & 0x1FF) << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
@@ -381,11 +396,16 @@ bits 64
 %define VOFF       (5120 + AS_HP)                   ; K 64x80 | V 64x80 row-major (key rows) | KS 64x4 | VS 64x4 (P7X_AS)
 %define KSOFF      (2 * VOFF)
 %define VSOFF      (2 * VOFF + 256)
+%ifdef P7X_LS2
+%define KVBUF      16384                            ; padded: ring offsets by add + and, issue buffer by xor
+%else
 %define KVBUF      (2 * VOFF + 512)
+%endif
 %define VTS        80
 %define VRS        80                               ; V row stride (64 d + 16 B pad)
 %define AS_NB      4                                ; LDS ring buffers (prefetch distance 2)
 %define AS_HPK     AS_HP
+%define AS_TC      24                               ; chunk SGPR of AS_ISSUE_SLOW / AS_PF64 (P7X_LS2 loop: 103)
 %define AS_W(o, n) (n)
 %elifdef P7X_VP
 %ifndef P7X_M2
@@ -798,7 +818,18 @@ bits 64
     dd (0xA9800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
 %endmacro
 %macro AS_LOADS 2                                   ; K / V voff, scale voff (VGPRs); page id s72, buffer s73
-%ifdef P7X_LS
+%ifdef P7X_LS2
+    R4_S_MUL_I32         54, 72, 41                 ; page byte offset (s55 = 0)
+    R4_V_ADD_NC_U32_E32  158, 73, 5                 ; K / V row slot in buffer s73
+    R4_V_ADD_NC_U32_E32  159, 73, 153               ; scale slot
+    AS_S_ADD_NC_U64      76, 8, 54
+    AS_S_ADD_NC_U64      78, 74, 54                 ; s[74:75] = V pool - VOFF
+    R4_S_MUL_I32         54, 72, 25                 ; scale page offset
+    AS_S_ADD_NC_U64      52, 64, 54
+    AS_LD_B128           158, %1, 76, 0
+    AS_LD_B128           158, %1, 78, VOFF
+    AS_LD_B32            159, %2, 52, 0             ; lanes 16-31 repeat lanes 0-15 (same address, same data)
+%elifdef P7X_LS
     R4_S_MUL_I32         30, 72, 41                 ; page byte offset
     R4_S_MOV_B32         31, R_IMM(0)
     R4_V_ADD_NC_U32_E32  158, 73, 5                 ; K / V row slot in buffer s73
@@ -837,15 +868,23 @@ bits 64
 %endif
 %endmacro
 %macro AS_PF64 1                                    ; label: prefetch the slot's page id of chunk s24 + 64 (P7X_LS)
-    R4_S_CMP_LT_U32      24, 46                     ; t + 128 <= U_end  <=>  t < max(U_end - 127, 0)
+    R4_S_CMP_LT_U32      AS_TC, 46                  ; t + 128 <= U_end  <=>  t < max(U_end - 127, 0)
     AS_S_CSELECT_B32     71, R_IMM(1), R_IMM(0)
     R4_S_CBRANCH_SCC0    .apf_no_%1
-    R4_S_LSHR_B32        30, 24, R_IMM(4)
+%ifdef P7X_LS2
+    R4_S_LSHR_B32        54, AS_TC, R_IMM(4)
+    R4_S_ADD_CO_U32      54, 54, 50                 ; + slot + 4
+    R4_S_AND_B32         54, 54, 19
+    R4_S_LSHL_B32        54, 54, R_IMM(2)
+    AS_S_ADD_NC_U64      44, 42, 54
+%else
+    R4_S_LSHR_B32        30, AS_TC, R_IMM(4)
     R4_S_ADD_CO_U32      30, 30, 50                 ; + slot + 4
     R4_S_AND_B32         30, 30, 19
     R4_S_LSHL_B32        30, 30, R_IMM(2)
     R4_S_MOV_B32         31, R_IMM(0)
     AS_S_ADD_NC_U64      44, 42, 30
+%endif
     R4_S_LOAD_B32        72, 44, 0
 .apf_no_%1:
 %endmacro
@@ -874,7 +913,7 @@ bits 64
     ; t'h = t + 32h (h = w >> 2), clamped like COOP_ISSUE (K64): t'h > U_end - 1 -> (U_end - 1) & ~15
     R4_S_LSHR_B32        30, 3, R_IMM(2)
     R4_S_LSHL_B32        30, 30, R_IMM(5)
-    R4_S_ADD_CO_U32      30, 24, 30
+    R4_S_ADD_CO_U32      30, AS_TC, 30
     R4_S_CMP_LT_U32      100, 30
     R4_S_CBRANCH_SCC0    .ai_th_%1
     R4_S_MOV_B32_LIT     31, 0xFFFFFFF0
@@ -1528,6 +1567,12 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      46, 91, 30
     AS_S_CSELECT_B32     46, R_IMM(0), 46            ; borrow (U_end < 127) -> 0: never a fast prefetch
     R4_S_ADD_CO_U32      50, 88, R_IMM(4)
+%ifdef P7X_LS2
+    R4_S_MOV_B32         55, R_IMM(0)
+    R4_S_MOV_B32_LIT     70, KVBUF
+    R4_S_MOV_B32_LIT     101, 0xFFFF
+    R4_S_MOV_B32_LIT     104, 0x8000
+%endif
 %endif
     R4_S_MOV_B32         73, R_IMM(0)
     BAL_PF               pro0, 0
@@ -1541,6 +1586,10 @@ times (256 - 64) db 0
     AS_PF                pro3
 .as_pro_one:
     R4_S_MOV_B32         24, 90
+%ifdef P7X_LS2
+    R4_S_ADD_CO_U32      103, 90, R_IMM(CHK)        ; issue chunk - 64 (the step top adds 64 first)
+%define AS_TC      103
+%endif
 %elifdef P7X_BAL
     BAL_PF               pro0, 0
     BAL_ISSUE            pro
@@ -1999,6 +2048,15 @@ times (256 - 64) db 0
     dd 0xBF94FFFF                                   ; s_barrier_wait -1 (phase p)
     dd 0xBFCA0000                                   ; s_wait_asynccnt 0: own share of chunk p + 1 landed
     dd 0xBE804EC1                                   ; s_barrier_signal -1 (phase p + 1)
+%ifdef P7X_LS2
+    R4_S_ADD_CO_U32      103, 103, R_IMM(CHK)       ; issue chunk p + 2
+    R4_S_CMP_LT_U32      103, 91
+    R4_S_CBRANCH_SCC0    .no_pf
+    R4_S_XOR_B32         73, 102, 104               ; buffer of chunk p + 2 = buffer of chunk p - 2
+    AS_ISSUE_O           nxt
+    AS_PF                nxt
+.no_pf:
+%else
     R4_S_MOV_B32         103, 24                    ; chunk to compute
     R4_S_ADD_CO_U32      104, 24, R_IMM(CHK)        ; next chunk
     R4_S_MOV_B32_LIT     30, (2 * CHK)
@@ -2013,6 +2071,7 @@ times (256 - 64) db 0
     AS_PF                nxt
 .no_pf:
     R4_S_MOV_B32         24, 103                    ; s24 = t_cur for the compute body
+%endif ; P7X_LS2
 %else
     R4_S_WAIT_LOADCNT    0
 %ifdef P7X_BAL
@@ -2185,6 +2244,16 @@ times (256 - 64) db 0
     R4_DS_LOAD_B128      232, 117, 320
     R4_DS_LOAD_B128      236, 117, 336
     R4_S_WAIT_DSCNT      10
+%ifdef P7X_FOLD
+    PK_MUL               64, 64, 200, 3
+    PK_MUL               66, 66, 202, 3
+    PK_MUL               68, 68, 204, 3
+    PK_MUL               70, 70, 206, 3
+    PK_MUL               192, 192, 200, 3
+    PK_MUL               194, 194, 202, 3
+    PK_MUL               196, 196, 204, 3
+    PK_MUL               198, 198, 206, 3
+%else
     PK_MUL               10, 24, 200, 2
     PK_MUL               14, 24, 202, 2
     PK_MUL               138, 24, 204, 2
@@ -2201,7 +2270,18 @@ times (256 - 64) db 0
     PK_MUL               194, 194, 202, 3
     PK_MUL               196, 196, 204, 3
     PK_MUL               198, 198, 206, 3
+%endif
     R4_S_WAIT_DSCNT      8
+%ifdef P7X_FOLD
+    PK_MUL               88, 88, 208, 3
+    PK_MUL               90, 90, 210, 3
+    PK_MUL               92, 92, 212, 3
+    PK_MUL               94, 94, 214, 3
+    PK_MUL               216, 216, 208, 3
+    PK_MUL               218, 218, 210, 3
+    PK_MUL               220, 220, 212, 3
+    PK_MUL               222, 222, 214, 3
+%else
     PK_MUL               10, 24, 208, 2
     PK_MUL               14, 24, 210, 2
     PK_MUL               138, 24, 212, 2
@@ -2218,7 +2298,18 @@ times (256 - 64) db 0
     PK_MUL               218, 218, 210, 3
     PK_MUL               220, 220, 212, 3
     PK_MUL               222, 222, 214, 3
+%endif
     R4_S_WAIT_DSCNT      6
+%ifdef P7X_FOLD
+    PK_MUL               120, 120, 240, 3
+    PK_MUL               122, 122, 242, 3
+    PK_MUL               124, 124, 244, 3
+    PK_MUL               126, 126, 246, 3
+    PK_MUL               248, 248, 240, 3
+    PK_MUL               250, 250, 242, 3
+    PK_MUL               252, 252, 244, 3
+    PK_MUL               254, 254, 246, 3
+%else
     PK_MUL               10, 24, 240, 2
     PK_MUL               14, 24, 242, 2
     PK_MUL               138, 24, 244, 2
@@ -2235,9 +2326,20 @@ times (256 - 64) db 0
     PK_MUL               250, 250, 242, 3
     PK_MUL               252, 252, 244, 3
     PK_MUL               254, 254, 246, 3
+%endif
     R4_DS_LOAD_B128      240, 117, 384
     R4_DS_LOAD_B128      244, 117, 400
     R4_S_WAIT_DSCNT      6
+%ifdef P7X_FOLD
+    PK_MUL               96, 96, 128, 3
+    PK_MUL               98, 98, 130, 3
+    PK_MUL               100, 100, 132, 3
+    PK_MUL               102, 102, 134, 3
+    PK_MUL               224, 224, 128, 3
+    PK_MUL               226, 226, 130, 3
+    PK_MUL               228, 228, 132, 3
+    PK_MUL               230, 230, 134, 3
+%else
     PK_MUL               10, 24, 128, 2
     PK_MUL               14, 24, 130, 2
     PK_MUL               138, 24, 132, 2
@@ -2254,6 +2356,7 @@ times (256 - 64) db 0
     PK_MUL               226, 226, 130, 3
     PK_MUL               228, 228, 132, 3
     PK_MUL               230, 230, 134, 3
+%endif
     R4_DS_LOAD_B128      128, 117, 448
     R4_DS_LOAD_B128      132, 117, 464
 %ifdef P7X_M2_MID
@@ -2686,6 +2789,12 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
     P7_DA2 2
     R4_V_MAX_NUM_F32_E32 139, R_VSRC(139), 142
+%ifdef P7X_FOLD
+    P7_DA2 2
+    R4_V_MUL_F32_E32     11, R_VSRC(24), 11         ; m_chunk (tile 0) = qs * max(S * ks)
+    P7_DA2 2
+    R4_V_MUL_F32_E32     139, R_VSRC(152), 139      ; tile 1
+%endif
     P7_DA2 2
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(8), 11
     P7_DA2 2
@@ -2694,38 +2803,166 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     14, R_VSRC(8), 11
     P7_DA2 2
     R4_V_SUB_F32_E32     142, R_VSRC(136), 139
+%ifdef P7X_FOLD
+    PK_FMA_QM            64, 64, 24, 10
+%else
     PK_SUBB              64, 64, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            192, 192, 152, 138
+%else
     PK_SUBB              192, 192, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            88, 88, 24, 10
+%else
     PK_SUBB              88, 88, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            216, 216, 152, 138
+%else
     PK_SUBB              216, 216, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            120, 120, 24, 10
+%else
     PK_SUBB              120, 120, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            248, 248, 152, 138
+%else
     PK_SUBB              248, 248, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            96, 96, 24, 10
+%else
     PK_SUBB              96, 96, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            224, 224, 152, 138
+%else
     PK_SUBB              224, 224, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            66, 66, 24, 10
+%else
     PK_SUBB              66, 66, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            194, 194, 152, 138
+%else
     PK_SUBB              194, 194, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            90, 90, 24, 10
+%else
     PK_SUBB              90, 90, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            218, 218, 152, 138
+%else
     PK_SUBB              218, 218, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            122, 122, 24, 10
+%else
     PK_SUBB              122, 122, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            250, 250, 152, 138
+%else
     PK_SUBB              250, 250, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            98, 98, 24, 10
+%else
     PK_SUBB              98, 98, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            226, 226, 152, 138
+%else
     PK_SUBB              226, 226, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            68, 68, 24, 10
+%else
     PK_SUBB              68, 68, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            196, 196, 152, 138
+%else
     PK_SUBB              196, 196, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            92, 92, 24, 10
+%else
     PK_SUBB              92, 92, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            220, 220, 152, 138
+%else
     PK_SUBB              220, 220, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            124, 124, 24, 10
+%else
     PK_SUBB              124, 124, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            252, 252, 152, 138
+%else
     PK_SUBB              252, 252, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            100, 100, 24, 10
+%else
     PK_SUBB              100, 100, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            228, 228, 152, 138
+%else
     PK_SUBB              228, 228, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            70, 70, 24, 10
+%else
     PK_SUBB              70, 70, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            198, 198, 152, 138
+%else
     PK_SUBB              198, 198, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            94, 94, 24, 10
+%else
     PK_SUBB              94, 94, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            222, 222, 152, 138
+%else
     PK_SUBB              222, 222, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            126, 126, 24, 10
+%else
     PK_SUBB              126, 126, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            254, 254, 152, 138
+%else
     PK_SUBB              254, 254, 138
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            102, 102, 24, 10
+%else
     PK_SUBB              102, 102, 10
+%endif
+%ifdef P7X_FOLD
+    PK_FMA_QM            230, 230, 152, 138
+%else
     PK_SUBB              230, 230, 138
+%endif
     R4_V_EXP_F32_E32     10, R_VSRC(14)
     R4_V_EXP_F32_E32     138, R_VSRC(142)
     R4_V_MOV_B32_E32     8,  R_VSRC(11)
@@ -3577,6 +3814,7 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     G1250_V_WMMA_F32_16X16X64_FP8 64, 72, 16, 64
     G1250_V_WMMA_F32_16X16X64_FP8 88, 80, 16, 88
+    R4_V_ADD_NC_U32_E32  6, 102, 29                 ; V operand base (also 1-VALU WMMA WAR gap)
 %endif
     R4_V_ADD_NC_U32_E32  6, 102, 29                 ; V operand base (also 1-VALU WMMA WAR gap)
     ; k_scale keys 8h..8h+7 -> S0 (HEAD: bpermute of k_scale[lane]; same values)
@@ -4023,7 +4261,11 @@ times (256 - 64) db 0
 
 %endif ; P7X_K64
 .skip_chunk:
+%ifdef P7X_LS2
+    R4_S_ADD_CO_U32      24, 24, R_IMM(CHK)
+%else
     R4_S_MOV_B32         24, 104
+%endif
 %ifdef P7X_M2_MID
     R4_S_CMP_EQ_U32      39, R_IMM(0)
     R4_S_CBRANCH_SCC1    .sk_mid_done
@@ -4034,7 +4276,10 @@ times (256 - 64) db 0
 %endif
 .sk_mid_done:
 %endif
-%ifdef P7X_AS
+%ifdef P7X_LS2
+    R4_S_ADD_CO_U32      102, 102, 70
+    R4_S_AND_B32         102, 102, 101              ; 4 x 16384 ring
+%elifdef P7X_AS
     R4_S_MOV_B32_LIT     30, KVBUF
     R4_S_ADD_CO_U32      102, 102, 30
     R4_S_MOV_B32_LIT     30, (AS_NB * KVBUF)

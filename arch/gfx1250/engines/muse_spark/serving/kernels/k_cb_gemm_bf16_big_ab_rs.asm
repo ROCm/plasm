@@ -111,6 +111,12 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=C, s[6:7]=A, s[8:9]=B, s10=M, s11=N
     R4_S_LOAD_B128       12, 0, 32                  ; s12=K, s13=split_k, s14=flags, s15=_pad
+%ifndef BIG_RS_ORDER
+%define BIG_RS_ORDER 2                 ; [P1] o_proj RS push order: 0 = M-fastest (incast), 1 = rotate, 2 = spread
+%endif
+%if BIG_RS_ORDER != 0
+    R4_S_LOAD_B64        56, 0, 112                 ; [P1] s56 = my_rank (s56/s57 are free until the DOT bases)
+%endif
     R4_V_LSHRREV_B32_E32 3, R_IMM(5), 0
     R4_V_READFIRSTLANE_B32 29, 3                    ; s29 = wave id
     R4_S_WAIT_KMCNT      0
@@ -140,6 +146,30 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      15, 15, R_IMM(1)
     R4_S_BRANCH          .div_lp
 .div_done:
+%if BIG_RS_ORDER != 0
+    ; RS push order for flags == 2 (o_proj, N = 8192 -> 64 big N-tiles, 8 per peer).
+    ; Only the WG -> tile mapping changes; every tile's WMMA, K order, epilogue and pushed bytes are identical.
+    ;   1 = rotate: GPU r starts at peer (r+1)'s 1024 columns (no incast, but each GPU feeds 1-2 links at a time)
+    ;   2 = spread: consecutive N-tiles go to peers (n + r + 1) & 7, so the resident WGs push to all 7 peers at once
+    R4_S_CMP_EQ_U32      54, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .no_rot
+    R4_S_LSHR_B32        57, 11, R_IMM(7)           ; n_tiles = N / 128
+    R4_S_CMP_EQ_U32      57, R_IMM(64)              ; o_proj only (N = 8192)
+    R4_S_CBRANCH_SCC0    .no_rot
+    R4_S_ADD_CO_U32      56, 56, R_IMM(1)           ; my_rank + 1
+  %if BIG_RS_ORDER == 1
+    R4_S_LSHL_B32        56, 56, R_IMM(3)
+    R4_S_ADD_CO_U32      15, 15, 56
+    R4_S_AND_B32         15, 15, R_IMM(63)
+  %else
+    R4_S_ADD_CO_U32      57, 15, 56
+    R4_S_AND_B32         57, 57, R_IMM(7)           ; peer = (n + r + 1) & 7
+    R4_S_LSHL_B32        57, 57, R_IMM(3)
+    R4_S_LSHR_B32        15, 15, R_IMM(3)           ; j = n >> 3
+    R4_S_OR_B32          15, 15, 57                 ; n' = peer * 8 + j (bijective on 0..63)
+  %endif
+.no_rot:
+%endif
     R4_S_LSHL_B32        17, 16, R_IMM(TILE_M_SHIFT) ; s17 = big m_base
     R4_S_LSHL_B32        18, 15, R_IMM(7)           ; s18 = big n_base
     ; wm = w % BIG_WM -> s30, wn = w / BIG_WM -> s31
