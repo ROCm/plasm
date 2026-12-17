@@ -347,6 +347,7 @@ m_prefill_tgt_err:  db 'MUSE-SPARK-KFD FATAL: prefill muse_forward_token failed 
 m_prefill_df_err:   db 'MUSE-SPARK-KFD FATAL: prefill df_draft_b8 failed at pos=',0
 m_df_init_ok:       db 'MUSE-SPARK-DFLASH2: drafter initialized (B=8 speculative decode)',10,0
 m_df_init_err:      db 'MUSE-SPARK-DFLASH2 FATAL: df_init failed err=0x',0
+m_df_init_wait_hold: db 'MUSE-SPARK-DFLASH2 FATAL: GPU wait failed during init; holding process idle without teardown.',10,0
 m_df_done:          db 'MUSE-SPARK-DFLASH2: steps=',0
 m_df_tokens:        db ' tokens=',0
 m_df_al:            db ' avg_AL=',0
@@ -763,6 +764,59 @@ muse_print_str:
     mov rsi,rbx
     mov eax,SYS_write
     syscall
+    pop rbx
+    ret
+
+muse_print_stderr:
+    push rbx
+    mov rbx,rdi
+    xor edx,edx
+.len:
+    cmp byte [rbx + rdx],0
+    je .wr
+    inc rdx
+    jmp .len
+.wr:
+    mov edi,2                   ; stderr
+    mov rsi,rbx
+    mov eax,SYS_write
+    syscall
+    pop rbx
+    ret
+
+; muse_handle_df_init_ret(rdi = signed 64-bit return from df_init) -> eax:
+;   0 = ok (rdi >= 0)
+;   1 = ordinary init error (logged; kfd_mgpu_fini called if not dry-run)
+;   2 = GPU wait timeout (contextual stderr logged; NO fini -> caller holds idle)
+global muse_handle_df_init_ret
+muse_handle_df_init_ret:
+    push rbx                    ; keep SysV 16-byte rsp alignment for all nested calls
+    test rdi,rdi
+    jns .ok
+    cmp rdi,KFD_ERR_WAIT_TIMEOUT
+    je .wait_hold
+    mov rbx,rdi
+    lea rdi,[m_df_init_err]
+    call muse_print_str
+    mov rdi,rbx
+    call muse_print_hex64
+    lea rdi,[m_nl]
+    call muse_print_str
+    cmp dword [g_st_dry_run],0
+    jne .err_done
+    call kfd_mgpu_fini
+.err_done:
+    mov eax,1
+    pop rbx
+    ret
+.wait_hold:
+    lea rdi,[m_df_init_wait_hold]
+    call muse_print_stderr
+    mov eax,2
+    pop rbx
+    ret
+.ok:
+    xor eax,eax
     pop rbx
     ret
 
@@ -8615,19 +8669,12 @@ _start:
     mov rdx,[g_kern_dir]
     mov rcx,[g_df_kern_dir]
     call df_init
-    test rax,rax
-    jns .df_init_ok
-    push rax
-    lea rdi,[m_df_init_err]
-    call muse_print_str
-    pop rdi
-    call muse_print_hex64
-    lea rdi,[m_nl]
-    call muse_print_str
-    cmp dword [g_st_dry_run],0
-    jne .df_err_exit
-    call kfd_mgpu_fini
-.df_err_exit:
+    mov rdi,rax
+    call muse_handle_df_init_ret
+    test eax,eax
+    jz .df_init_ok
+    cmp eax,2
+    je .serve_fault_hold
     mov edi,5
     mov eax,SYS_exit
     syscall
@@ -8795,6 +8842,8 @@ _start:
     call muse_print_str
     jmp .shutdown
 .prefill_df_fail:
+    cmp rax,KFD_ERR_WAIT_TIMEOUT
+    je .df_wait_hold
     lea rdi,[m_prefill_df_err]
     call muse_print_str
     mov edi,r12d
@@ -8802,6 +8851,10 @@ _start:
     lea rdi,[m_nl]
     call muse_print_str
     jmp .shutdown
+.df_wait_hold:
+    lea rdi,[m_df_init_wait_hold]
+    call muse_print_stderr
+    jmp .serve_fault_hold
 
 .prefill_done:
     ; Print first generated token tok[0] = last_pred (produced by prompt prefill)
@@ -9012,6 +9065,8 @@ _start:
     pop rax
     test rax,rax
     jns .df_draft_ok
+    cmp rax,KFD_ERR_WAIT_TIMEOUT
+    je .df_wait_hold
     neg rax
     push rax
     lea rdi,[m_df_err_draft]

@@ -2394,6 +2394,8 @@ sv_execute_request:
     mov     rdi, rbp                ; tok_buf
     mov     esi, [rbx + ConnMeta.prompt_len]
     call    sv_cb_mirror_c1_prefix
+    cmp     dword [sv_gpu_fault], 0
+    jne     .req_abort
 
     ; 8. Finish HTTP response (SSE final chunk + [DONE], OR full JSON body)
     cmp     dword [rbx + ConnMeta.is_stream], 0
@@ -3641,6 +3643,13 @@ sv_cb_mirror_c1_prefix:
     jmp     .mir_reap
 
 .mir_abort:
+    cmp     eax, KFD_ERR_WAIT_TIMEOUT
+    je      .mir_gpu_fault
+    cmp     eax, -1
+    jne     .mir_cancel
+.mir_gpu_fault:
+    mov     dword [sv_gpu_fault], 1
+.mir_cancel:
     lea     rdi, [sv_cb_sched]
     mov     esi, r14d
     call    sched_cancel_req
@@ -4655,6 +4664,8 @@ muse_serve_loop:
 %ifdef MS_SPX_TP4
     ; Eagerly initialize CB engine (allocates 131.75 GiB/GPU FP8 KV pool once at startup!)
     call    muse_cb_init
+    cmp     eax, KFD_ERR_WAIT_TIMEOUT
+    je      .gpu_fault_hold
     test    eax, eax
     js      .cb_init_err
 %endif

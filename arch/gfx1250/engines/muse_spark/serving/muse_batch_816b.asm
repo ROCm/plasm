@@ -1430,14 +1430,14 @@ muse_cb_init:
     jmp     .ret
 
 .fail_oom:
-    mov     eax, -12
+    mov     rax, -12
 .fail:
     push    rax
     lea     rdi, [m_cb_init_err]
     call    muse_print_str
     pop     rax
     push    rax
-    mov     rdi, rax
+    movsxd  rdi, eax
     neg     rdi
     call    muse_print_dec
     lea     rdi, [m_cb_nl]

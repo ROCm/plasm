@@ -47,6 +47,7 @@ s_kfd_ok:       db 'DFLASH2-BENCH: kfd_mgpu_init OK, n_gpus=',0
 s_kfd_err:      db 'DFLASH2-BENCH FATAL: kfd_mgpu_init failed err=0x',0
 s_init_ok:      db 'DFLASH2-BENCH: df_init OK (weights + kernels + workspaces ready)',10,0
 s_init_err:     db 'DFLASH2-BENCH FATAL: df_init failed err=0x',0
+s_wait_hold:    db 'DFLASH2-BENCH FATAL: GPU wait failed during init; holding process idle without teardown.',10,0
 s_dry_done:     db 'DFLASH2-BENCH: --dry-run complete. ',0
 s_warm_start:   db 'DFLASH2-BENCH: running warmup & timed B=8 drafts, iters=',0
 s_draft_err:    db 'DFLASH2-BENCH FATAL: df_draft_b8 failed err=0x',0
@@ -99,6 +100,22 @@ b_print_str:
 .wr:
     pop rsi
     mov edi,1
+    mov eax,SYS_write
+    syscall
+    ret
+
+; b_print_stderr(rdi = cstr)
+b_print_stderr:
+    push rdi
+    xor edx,edx
+.len:
+    cmp byte [rdi + rdx],0
+    je .wr
+    inc rdx
+    jmp .len
+.wr:
+    pop rsi
+    mov edi,2
     mov eax,SYS_write
     syscall
     ret
@@ -366,6 +383,8 @@ _start:
     call df_init
     test rax,rax
     jns .init_ok
+    cmp rax,KFD_ERR_WAIT_TIMEOUT
+    je .wait_hold
 
     push rax
     lea rdi,[s_init_err]
@@ -615,6 +634,8 @@ _start:
     syscall
 
 .draft_fail:
+    cmp rax,KFD_ERR_WAIT_TIMEOUT
+    je .wait_hold
     push rax
     lea rdi,[s_draft_err]
     call b_print_str
@@ -626,3 +647,16 @@ _start:
     mov edi,1
     mov eax,SYS_exit
     syscall
+
+.wait_hold:
+    lea rdi,[s_wait_hold]
+    call b_print_stderr
+    sub rsp,16
+.wh_lp:
+    mov qword [rsp + 0],1           ; tv_sec = 1
+    mov qword [rsp + 8],0           ; tv_nsec = 0
+    mov rdi,rsp
+    xor esi,esi
+    mov eax,35                      ; SYS_nanosleep
+    syscall
+    jmp .wh_lp
