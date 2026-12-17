@@ -7825,11 +7825,70 @@ muse_forward_b8:
     ret
 
 ; ============================================================================
+; maxrun_env - Parse PLASM_MAX_RUN=0..64 from envp (exit 64 on malformed/dup)
+; ============================================================================
+extern sched_max_run
+section .rodata
+maxrun_key: db 'PLASM_MAX_RUN='
+maxrun_len  equ $ - maxrun_key
+section .text
+global maxrun_env
+maxrun_env:
+    mov dword [sched_max_run], 0
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [maxrun_key]
+    mov ecx, maxrun_len
+    repe cmpsb
+    jne .next
+    bts r9d, 0
+    jc .bad
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .mr_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov dword [sched_max_run], 0
+    jmp .next
+.mr_nonzero:
+    xor eax, eax
+.mr_digit:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    imul eax, 10
+    add eax, edx
+    cmp eax, 64
+    ja .bad
+    inc rdi
+    cmp byte [rdi], 0
+    jne .mr_digit
+    mov [sched_max_run], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+
+; ============================================================================
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
+    call maxrun_env
 
     lea rdi,[m_banner]
     call muse_print_str
