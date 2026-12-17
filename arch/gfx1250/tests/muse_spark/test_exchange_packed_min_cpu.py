@@ -32,7 +32,7 @@ def find_llvm_mc():
     return None
 
 
-def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int):
+def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int, vgpr_gran: int = 8):
     assert len(data) > 256
     assert (len(data) - 256) % 4 == 0
     w = struct.unpack("<16I", data[:64])
@@ -42,20 +42,22 @@ def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int):
     assert w[4] == 256 and w[5] == 0, f"entry offset mismatch: {w[4]}, {w[5]}"
     assert w[13] == 0x84 and (w[14] & 0xFFFF) == 0x0408
     gran = w[12] & 0x3F
-    assert (gran + 1) * 8 == exp_vgprs, f"VGPR gran mismatch: {(gran + 1) * 8} != {exp_vgprs}"
+    assert (gran + 1) * vgpr_gran == exp_vgprs, (
+        f"VGPR gran mismatch: {(gran + 1) * vgpr_gran} != {exp_vgprs}"
+    )
 
 
-# (filename, expected_lds, expected_ka, expected_vgprs, min_pk_min_i16_count)
+# (filename, expected_lds, expected_ka, expected_vgprs, min_pk_min_i16_count, vgpr_gran)
 CASES = [
-    ("k_cb_lamp_ar1hop_attn_tail_4wg_tp4.asm", 32, 160, 64, 17),
-    ("k_cb_lamp_ag_postffn_tail_4wg_tp4.asm", 32, 176, 80, 3),
-    ("k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm", 256, 128, 192, 34),
-    ("k_cb_split_ag_preexp_norm_q4_tp4.asm", 32, 128, 64, 7),
+    ("k_cb_lamp_ar1hop_attn_tail_4wg_tp4.asm", 32, 160, 64, 17, 8),
+    ("k_cb_lamp_ag_postffn_tail_4wg_tp4.asm", 32, 176, 80, 3, 8),
+    ("k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm", 256, 128, 192, 34, 16),
+    ("k_cb_split_ag_preexp_norm_q4_tp4.asm", 32, 128, 64, 7, 8),
 ]
 
 
-@pytest.mark.parametrize("name,exp_lds,exp_ka,exp_vgprs,min_pk_min", CASES)
-def test_exchange_packed_min_kernel(tmp_path, name, exp_lds, exp_ka, exp_vgprs, min_pk_min):
+@pytest.mark.parametrize("name,exp_lds,exp_ka,exp_vgprs,min_pk_min,vgpr_gran", CASES)
+def test_exchange_packed_min_kernel(tmp_path, name, exp_lds, exp_ka, exp_vgprs, min_pk_min, vgpr_gran):
     nasm = shutil.which("nasm")
     if not nasm:
         pytest.skip("requires nasm")
@@ -83,7 +85,7 @@ def test_exchange_packed_min_kernel(tmp_path, name, exp_lds, exp_ka, exp_vgprs, 
     assert not res.stderr.strip(), f"NASM emitted warnings: {res.stderr}"
 
     data = out.read_bytes()
-    check_kdesc(data, exp_lds, exp_ka, exp_vgprs)
+    check_kdesc(data, exp_lds, exp_ka, exp_vgprs, vgpr_gran)
 
     llvm_mc = find_llvm_mc()
     if not llvm_mc:

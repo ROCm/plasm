@@ -69,8 +69,19 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 15
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 128, 256, 192, 0, 0x80
+    dd 256                                          ; +0x00: group_segment_fixed_size (LDS)
+    dd 0                                            ; +0x04: private_segment_fixed_size
+    dd 128                                          ; +0x08: kernarg_size
+    dd 0                                            ; +0x0C: reserved
+    dq 256                                          ; +0x10: kernel_code_entry_byte_offset
+    times 20 db 0                                   ; +0x18..+0x2B: reserved
+    dd ((((_code_end - _code_start) + 127) / 128) << 4) ; +0x2C: compute_pgm_rsrc3 (inst_pref_size)
+    dd (0xE00F0000 | ((192 - 1) / 16))              ; +0x30: compute_pgm_rsrc1 (gfx1250 gran=16)
+    dd (0x00000004 | 0x80)                          ; +0x34: compute_pgm_rsrc2
+    dw 0x0408                                       ; +0x38: kernel_code_properties (kernarg+wave32)
+    times 6 db 0                                    ; +0x3A..+0x3F: reserved
 times (256 - 64) db 0
+_code_start:
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
     R4_S_LOAD_B256       48, 0, 0                   ; s[48:55] = rs_inbox[0..3]
@@ -99,7 +110,6 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
     R4_S_LOAD_B256       16, 8,  0
     R4_S_LOAD_B256       24, 10, 0
-    R4_S_WAIT_KMCNT      0
 
     R4_S_LSHL_B32        32, 2,  R_IMM(13)
     R4_S_LSHL_B32        33, 46, R_IMM(10)
@@ -129,24 +139,18 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     _a, R_IMM(0)
     %assign _a _a + 1
     %endrep
+    R4_S_WAIT_KMCNT      0
 
-    ; Build 2-bit half-activity mask in s33: bit0 = any k in 0..3, bit1 = any k in 4..7
-    R4_S_MOV_B32         33, R_IMM(0)
-    %assign _k 0
-    %rep 8
-    R4_S_LSHR_B32        35, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      35, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .chk_next_%+_k
-    %if _k < 4
-    R4_S_OR_B32          33, 33, R_IMM(1)
-    %else
-    R4_S_OR_B32          33, 33, R_IMM(2)
-    %endif
-.chk_next_%+_k:
-    %assign _k _k + 1
-    %endrep
-    R4_S_CMP_EQ_U32      33, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .do_ar
+    ; A half has no local slot iff the sign bit survives an AND (s45 == 0x80000000).
+    R4_S_AND_B32         32, 16, 17
+    R4_S_AND_B32         33, 20, 21
+    R4_S_AND_B32         34, 18, 19
+    R4_S_AND_B32         35, 22, 23
+    R4_S_AND_B32         32, 32, 34
+    R4_S_AND_B32         33, 33, 35
+    R4_S_AND_B32         34, 32, 33
+    R4_S_CMP_LT_U32      34, 45
+    R4_S_CBRANCH_SCC0    .do_ar
 
     ; Phase 1: Issue w_bf16 AND ALL active local routes' 4x B128 loads IN FLIGHT TOGETHER!
     R4_GLOBAL_LOAD_B128  16, 2, 12, 0               ; half 0 (8 BF16s)
@@ -154,8 +158,7 @@ times (256 - 64) db 0
 
     %assign _k 0
     %rep 8
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .ld_skip_%+_k
     R4_S_LSHL_B32        35, (16 + _k), R_IMM(14)   ; slot * 16384
     R4_S_ADD_CO_U32      36, 6, 35
@@ -186,8 +189,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     14, R_IMM(64)
     %assign _k 0
     %rep 8
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .sq_skip_%+_k
     R4_V_MOV_B32_E32     (4 + _k), R_IMM(0)
     %assign _i 0
@@ -208,25 +210,15 @@ times (256 - 64) db 0
     ; ONE SINGLE DS WAIT for ALL active routes' bpermutes!
     R4_S_WAIT_DSCNT      0
 
-    %assign _k 0
-    %rep 8
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .bp_skip_%+_k
-    R4_V_ADD_F32_E32     (4 + _k), R_VSRC(4 + _k), (16 + _k)
-.bp_skip_%+_k:
-    %assign _k _k + 1
-    %endrep
-
-    ; ONE SINGLE lane==0 mask to DS_STORE ALL active routes' wave sums!
+    ; ONE SINGLE lane==0 mask to add cross-half subtotals and DS_STORE ALL active routes' wave sums!
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 3
     R4_S_AND_SAVEEXEC_B32 41, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .sk_st_all
     %assign _k 0
     %rep 8
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .st_skip_%+_k
+    R4_V_ADD_F32_E32     (4 + _k), R_VSRC(4 + _k), (16 + _k)
     R4_DS_STORE_B32      12, (4 + _k), (_k * 32)
 .st_skip_%+_k:
     %assign _k _k + 1
@@ -240,14 +232,12 @@ times (256 - 64) db 0
 
     ; Phase 3: Batched DS_LOAD of wave sums in two halves (k=0..3, then k=4..7) into v[16..47]
     ; (eff_w in v[32..47] is dead!). Strict ascending k=0..7 fmac order -> 100% bit-exact!
-    R4_S_AND_B32         34, 33, R_IMM(1)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .p3_hi
+    R4_S_CMP_LT_U32      32, 45
+    R4_S_CBRANCH_SCC0    .p3_hi
 
     %assign _k 0
     %rep 4
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .ldlo_skip_%+_k
     R4_DS_LOAD_B128      (16 + _k*8 + 0), 13, (_k * 32)
     R4_DS_LOAD_B128      (16 + _k*8 + 4), 13, (_k * 32 + 16)
@@ -258,8 +248,7 @@ times (256 - 64) db 0
 
     %assign _k 0
     %rep 4
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .acclo_skip_%+_k
     %assign _b (16 + _k*8)
     R4_V_ADD_F32_E32     (_b+0), R_VSRC(_b+0), (_b+1)
@@ -283,14 +272,12 @@ times (256 - 64) db 0
     %endrep
 
 .p3_hi:
-    R4_S_AND_B32         34, 33, R_IMM(2)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .do_ar
+    R4_S_CMP_LT_U32      33, 45
+    R4_S_CBRANCH_SCC0    .do_ar
 
     %assign _k 4
     %rep 4
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .ldhi_skip_%+_k
     R4_DS_LOAD_B128      (16 + (_k-4)*8 + 0), 13, (_k * 32)
     R4_DS_LOAD_B128      (16 + (_k-4)*8 + 4), 13, (_k * 32 + 16)
@@ -301,8 +288,7 @@ times (256 - 64) db 0
 
     %assign _k 4
     %rep 4
-    R4_S_LSHR_B32        34, (16 + _k), R_IMM(31)
-    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CMP_LT_U32      (16 + _k), 45
     R4_S_CBRANCH_SCC0    .acchi_skip_%+_k
     %assign _b (16 + (_k-4)*8)
     R4_V_ADD_F32_E32     (_b+0), R_VSRC(_b+0), (_b+1)
@@ -599,3 +585,4 @@ times (256 - 64) db 0
 .timeout_exit:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+_code_end:

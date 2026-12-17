@@ -14,21 +14,21 @@ LLVM_MC = shutil.which("llvm-mc") or (
     "/opt/rocm/lib/llvm/bin/llvm-mc" if Path("/opt/rocm/lib/llvm/bin/llvm-mc").exists() else None
 )
 
-# (filename, extra_defines, expected_lds, expected_ka, expected_max_vgprs_g8)
+# (filename, extra_defines, expected_lds, expected_ka, expected_vgprs, vgpr_gran)
 CASES = [
-    ("k_cb_qkvg_rope_paged_kv_fp8.asm", ["-DMS_SPX_TP4"], 0, 96, 48),
-    ("k_cb_lamp_ag_postffn_tail_4wg_tp4.asm", ["-DMS_SPX_TP4"], 32, 176, 80),
-    ("k_cb_gqa_splitkv_merge_bf16.asm", ["-DMS_SPX_TP4"], 0, 48, 80),
-    ("k_cb_df_gqa_splitkv_merge_fp8.asm", ["-DMS_SPX_TP4"], 64, 48, 64),
-    ("k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm", ["-DMS_SPX_TP4"], 256, 128, 192),
-    ("k_cb_qkvg_rope_paged_kv_fp8.asm", [], 0, 96, 48),
-    ("k_cb_gqa_splitkv_merge_bf16.asm", [], 0, 48, 80),
-    ("k_cb_df_gqa_splitkv_merge_fp8.asm", [], 32, 48, 64),
+    ("k_cb_qkvg_rope_paged_kv_fp8.asm", ["-DMS_SPX_TP4"], 0, 96, 48, 8),
+    ("k_cb_lamp_ag_postffn_tail_4wg_tp4.asm", ["-DMS_SPX_TP4"], 32, 176, 80, 8),
+    ("k_cb_gqa_splitkv_merge_bf16.asm", ["-DMS_SPX_TP4"], 0, 48, 80, 8),
+    ("k_cb_df_gqa_splitkv_merge_fp8.asm", ["-DMS_SPX_TP4"], 64, 48, 64, 8),
+    ("k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm", ["-DMS_SPX_TP4"], 256, 128, 192, 16),
+    ("k_cb_qkvg_rope_paged_kv_fp8.asm", [], 0, 96, 48, 8),
+    ("k_cb_gqa_splitkv_merge_bf16.asm", [], 0, 48, 80, 8),
+    ("k_cb_df_gqa_splitkv_merge_fp8.asm", [], 32, 48, 64, 8),
 ]
 
 
-@pytest.mark.parametrize("name,defs,exp_lds,exp_ka,exp_vgprs", CASES)
-def test_serial_load_batch_kernel_desc(tmp_path, name, defs, exp_lds, exp_ka, exp_vgprs):
+@pytest.mark.parametrize("name,defs,exp_lds,exp_ka,exp_vgprs,vgpr_gran", CASES)
+def test_serial_load_batch_kernel_desc(tmp_path, name, defs, exp_lds, exp_ka, exp_vgprs, vgpr_gran):
     nasm = shutil.which("nasm")
     if not nasm:
         pytest.skip("requires nasm")
@@ -47,7 +47,7 @@ def test_serial_load_batch_kernel_desc(tmp_path, name, defs, exp_lds, exp_ka, ex
     assert w[4] == 256 and w[5] == 0
     assert w[13] == 0x84 and (w[14] & 0xFFFF) == 0x0408
     gran = w[12] & 0x3F
-    assert (gran + 1) * 8 == exp_vgprs
+    assert (gran + 1) * vgpr_gran == exp_vgprs
 
     if LLVM_MC:
         hex_in = " ".join(f"0x{b:02x}" for b in data[256:])
