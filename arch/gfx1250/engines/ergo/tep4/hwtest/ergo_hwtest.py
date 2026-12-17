@@ -787,6 +787,7 @@ DENSE = {  # kernel -> (N, K, epilogue): 0 bf16, 1 relu^2 bf16, 2 fp32, 3 reduce
     "ergo_dense_l0up": (8192, 8192, 1),
     "ergo_dense_l0dn": (8192, 8192, 3),
     "ergo_dense_lmhead": (65536, 8192, 2),
+    "ergo_dense_router": (256, 8192, 2),
 }
 
 
@@ -934,14 +935,102 @@ def test_swa(a, rng, page=64, nseq=64, ctx=(300, 5000), window=512):
     return check(f"swa attention p{page} (window {window})", bf16_decode(out["out"]), ref, 1e-2, 0.02)
 
 
+def route_ref(logits, bias, scale, rank, block_m, n_local=64):
+    """Sigmoid top-k with a selection bias (ties: lowest id), renormalized weights, and this rank's tiles."""
+    s = 1.0 / (1.0 + np.exp(-logits.astype(np.float64)))
+    sel = s + bias[None, :]
+    ids = np.argsort(-sel, axis=1, kind="stable")[:, :TOPK].astype(np.int32)
+    w = np.take_along_axis(s, ids, 1)
+    w = w / w.sum(1, keepdims=True) * scale
+    local = np.where((ids >= rank * n_local) & (ids < (rank + 1) * n_local), ids - rank * n_local, -1)
+    tile_e, tile_tok, tok_slot = [], [], np.full(ids.shape, -1, np.int32)
+    for e in range(n_local):
+        rows = [(t, k) for t in range(ids.shape[0]) for k in range(TOPK) if local[t, k] == e]
+        for i in range(0, len(rows), block_m):
+            chunk = rows[i : i + block_m]
+            tile = len(tile_e)
+            tile_e.append(e)
+            tile_tok += [t for t, _ in chunk] + [-1] * (block_m - len(chunk))
+            for r, (t, k) in enumerate(chunk):
+                tok_slot[t, k] = tile * block_m + r
+    return ids, w, tok_slot, np.array(tile_e, np.int32), np.array(tile_tok, np.int32)
+
+
+def test_router(a, rng, block_m=32, S=448, rank=1):
+    """Router logits (dense GEMM, fp32) -> top-8 (ergo_route_topk) -> this rank's expert-tile tables
+    (ergo_route_bucket_m*), chained on the GPU; ids and tables must equal the numpy routing exactly."""
+    gk = "ergo_dense_router"
+    RB, MAXB = 16, 64
+    H_, E, MAXT = 8192, 256, 256
+    bm, bn, split = dense_geom(gk)
+    x = bf16_encode(rng.standard_normal((S, H_)) * 0.5)
+    g = bf16_encode(rng.standard_normal((E, H_)) / math.sqrt(H_) * 2)
+    bias = (rng.standard_normal(E) * 0.1).astype(np.float32)
+    scale = 2.8284271247461903
+    sp = Spec(a.work, f"router_m{block_m}")
+    sp.buf("x", x)
+    sp.buf("g", g)
+    sp.buf("bias", bias)
+    sp.buf("logits", nbytes=S * E * 4, fill=0xFF)
+    tiles = -(-S // bm) * (E // bn)
+    sp.buf("part", nbytes=tiles * split * bm * bn * 4)
+    sp.buf("cnt", nbytes=tiles * 4)
+    sp.buf("nul", nbytes=256)
+    for n_, sz in (("tid", S * TOPK * 4), ("tw", S * TOPK * 4), ("slot", S * TOPK * 4), ("te", MAXT * 4)):
+        sp.buf(n_, nbytes=sz, fill=0x7F)
+    sp.buf("tt", nbytes=MAXT * block_m * 4, fill=0x7F)
+    sp.buf("meta", nbytes=4)
+    sp.buf("rank", nbytes=S * TOPK * 4)
+    sp.buf("hist", nbytes=MAXB * 64 * 4)
+    sp.buf("off", nbytes=MAXB * 64 * 4)
+    gargs = {"Y": "logits", "X": "x", "W": "g", "Part": "part", "Cnt": "cnt", "M": S, "rows_per_rank": S // 4}
+    gargs.update({f"Inbox{i}": "nul" for i in range(4)})
+    tm = (5, 50) if a.time else None
+    sp.dispatch(gk, a.build, [tiles * split], gargs, tm)
+    targs = {"Logits": "logits", "Bias": "bias", "TopkId": "tid", "TopkW": "tw", "Rank": "rank", "Hist": "hist"}
+    targs.update({"S": S, "my_rank": rank, "scale": scale})
+    sp.dispatch("ergo_route_topk", a.build, [-(-S // RB)], targs, tm)
+    bargs = {"TopkId": "tid", "Rank": "rank", "Hist": "hist", "Off": "off", "TokSlot": "slot", "TileE": "te"}
+    bargs.update({"TileTok": "tt", "Meta": "meta", "S": S, "my_rank": rank})
+    sp.dispatch(f"ergo_route_bucket_m{block_m}", a.build, [1], bargs, tm)
+    for n_, dt, sh in (
+        ("logits", np.float32, (S, E)),
+        ("tid", np.int32, (S, TOPK)),
+        ("tw", np.float32, (S, TOPK)),
+        ("slot", np.int32, (S, TOPK)),
+        ("te", np.int32, (MAXT,)),
+        ("tt", np.int32, (MAXT * block_m,)),
+        ("meta", np.int32, (1,)),
+    ):
+        sp.dump(n_, dt, sh)
+    out = sp.run(a.krun, a.dry_run)
+    if out is None:
+        return True
+    ok = check("router logits (fp32)", out["logits"], bf16_decode(x) @ bf16_decode(g).T, 1e-3, 1e-3)
+    ids, w, slot, te, tt = route_ref(out["logits"], bias.astype(np.float64), scale, rank, block_m)
+    nt = len(te)
+    ok_ids = np.array_equal(out["tid"], ids)
+    ok_tab = (
+        int(out["meta"][0]) == nt
+        and np.array_equal(out["slot"], slot)
+        and np.array_equal(out["te"][:nt], te)
+        and np.array_equal(out["tt"][: nt * block_m], tt)
+    )
+    print(
+        f"  {'PASS' if ok_ids else 'FAIL'} top-8 ids; {'PASS' if ok_tab else 'FAIL'} tile tables ({nt} tiles of {block_m})"
+    )
+    ok &= check("route weights", out["tw"].astype(np.float64), w, 1e-5, 1e-5)
+    return bool(ok and ok_ids and ok_tab)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default=str(TEP4 / "build"), help="directory with <kernel>.bin and krun")
     ap.add_argument("--krun", help="runner (default: <build>/krun)")
     ap.add_argument(
         "--only",
-        default="moe,boundary,attn,swa,dense",
-        help="comma list of moe, boundary, attn, swa, dense (checks) and perf_moe, perf_attn, perf_dense (timing only)",
+        default="moe,boundary,attn,swa,dense,router",
+        help="comma list of moe, boundary, attn, swa, dense, router (checks) and perf_moe, perf_attn, perf_dense (timing only)",
     )
     ap.add_argument("--rows", type=int, default=448, help="perf_moe: verify rows a step (c x 7)")
     ap.add_argument("--seqs", type=int, default=64, help="perf_attn: sequences (a multiple of 16)")
@@ -973,12 +1062,16 @@ def main():
         for page in (64, 128):
             print(f"[attention page {page}]")
             results[f"attn_p{page}"] = test_attn(a, rng, page)
+    if "router" in want:
+        for bmr in (16, 32):
+            print(f"[router + route m{bmr}]")
+            results[f"router_m{bmr}"] = test_router(a, rng, bmr)
     if "swa" in want:
         print("[sliding-window attention page 64]")
         results["swa_p64"] = test_swa(a, rng)
     if "dense" in want or "perf_dense" in want:
         for kname in DENSE:
-            if kname == "ergo_dense_lmhead" and "perf_dense" not in want:
+            if kname == "ergo_dense_router" or (kname == "ergo_dense_lmhead" and "perf_dense" not in want):
                 continue  # 0.5 TFLOP float64 reference: timing only
             print(f"[{kname}]")
             results[kname] = test_dense(a, kname, rng, check_out="dense" in want and kname != "ergo_dense_lmhead")

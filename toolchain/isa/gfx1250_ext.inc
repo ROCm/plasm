@@ -8,14 +8,15 @@
 ;   ergo_attn_reduce_s64_p128, ergo_attn_reduce_s64_p64, ergo_attn_swa_bf16kv_p64
 ;   ergo_attn_verify_fp8kv_p128, ergo_attn_verify_fp8kv_p64, ergo_boundary_attn
 ;   ergo_boundary_moe, ergo_dense_l0dn, ergo_dense_l0up
-;   ergo_dense_lmhead, ergo_dense_qkv, ergo_dense_shdn
-;   ergo_dense_shup, ergo_dense_wo, ergo_moe_combine_m16
-;   ergo_moe_combine_m32, ergo_moe_dn_m16_n128_k512_b2, ergo_moe_dn_m16_n128_k512_b3
-;   ergo_moe_dn_m16_n256_k256_b3, ergo_moe_dn_m16_n256_k512_b2, ergo_moe_dn_m32_n128_k512_b2
-;   ergo_moe_dn_m32_n128_k512_b3, ergo_moe_dn_m32_n256_k256_b3, ergo_moe_dn_m32_n256_k512_b2
-;   ergo_moe_up_m16_n128_k512_b2, ergo_moe_up_m16_n128_k512_b3, ergo_moe_up_m16_n256_k256_b3
-;   ergo_moe_up_m16_n256_k512_b2, ergo_moe_up_m32_n128_k512_b2, ergo_moe_up_m32_n128_k512_b3
-;   ergo_moe_up_m32_n256_k256_b3, ergo_moe_up_m32_n256_k512_b2
+;   ergo_dense_lmhead, ergo_dense_qkv, ergo_dense_router
+;   ergo_dense_shdn, ergo_dense_shup, ergo_dense_wo
+;   ergo_moe_combine_m16, ergo_moe_combine_m32, ergo_moe_dn_m16_n128_k512_b2
+;   ergo_moe_dn_m16_n128_k512_b3, ergo_moe_dn_m16_n256_k256_b3, ergo_moe_dn_m16_n256_k512_b2
+;   ergo_moe_dn_m32_n128_k512_b2, ergo_moe_dn_m32_n128_k512_b3, ergo_moe_dn_m32_n256_k256_b3
+;   ergo_moe_dn_m32_n256_k512_b2, ergo_moe_up_m16_n128_k512_b2, ergo_moe_up_m16_n128_k512_b3
+;   ergo_moe_up_m16_n256_k256_b3, ergo_moe_up_m16_n256_k512_b2, ergo_moe_up_m32_n128_k512_b2
+;   ergo_moe_up_m32_n128_k512_b3, ergo_moe_up_m32_n256_k256_b3, ergo_moe_up_m32_n256_k512_b2
+;   ergo_route_bucket_m16, ergo_route_bucket_m32, ergo_route_topk
 ; Layered on plasm's base gfx1250 include, gfx1250_strict.inc (and through it
 ; rdna4_gfx12.inc): reuses R_VSRC/R_IMM/S_* operand names and
 ; G1250_TENSOR_LOAD_TO_LDS[_D4]; adds G1250_ENC_<format> encoders and one
@@ -104,6 +105,7 @@
 %define VOPD3_LSHRREV_B32            21
 %define VOPD3_MAX_I32                23
 %define VOPD3_MAX_NUM_F32            10
+%define VOPD3_MIN_I32                24
 %define VOPD3_MOV_B32                8
 %define VOPD3_MUL_F32                3
 %define VOPD3_SUB_NC_U32             20
@@ -385,6 +387,9 @@
 %macro G1250_S_LSHL1_ADD_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0xe)
     G1250_ENC_SOP2 0xe, %1, %2, %3, %4
 %endmacro
+%macro G1250_S_LSHL2_ADD_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0xf)
+    G1250_ENC_SOP2 0xf, %1, %2, %3, %4
+%endmacro
 %macro G1250_S_LSHL3_ADD_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x10)
     G1250_ENC_SOP2 0x10, %1, %2, %3, %4
 %endmacro
@@ -497,6 +502,9 @@
 %macro G1250_S_CBRANCH_SCC1 1 ; target  (SOPP op 0x22)
     G1250_ENC_SOPP 0x22, ((((%1) - ($ + 4)) >> 2) & 0xFFFF)
 %endmacro
+%macro G1250_S_CBRANCH_VCCNZ 1 ; target  (SOPP op 0x24)
+    G1250_ENC_SOPP 0x24, ((((%1) - ($ + 4)) >> 2) & 0xFFFF)
+%endmacro
 %macro G1250_S_CBRANCH_VCCZ 1 ; target  (SOPP op 0x23)
     G1250_ENC_SOPP 0x23, ((((%1) - ($ + 4)) >> 2) & 0xFFFF)
 %endmacro
@@ -551,8 +559,14 @@
 %macro G1250_BUFFER_STORE_B8 4-6 0, 0 ; vdata, vaddr, rsrc, soffset, [offset], [flags]  (VBUFFER op 0x18)
     G1250_ENC_VBUFFER 0x18, %1, %2, %3, %4, %5, %6
 %endmacro
+%macro G1250_DS_BPERMUTE_B32 3-4 0 ; vdst, addr, data0, [offset]  (VDS op 0xb3)
+    G1250_ENC_VDS 0xb3, %1, %2, %3, 0, ((%4) & 0xFF), (((%4) >> 8) & 0xFF)
+%endmacro
 %macro G1250_DS_LOAD_2ADDR_B32 4 ; vdst, addr, offset0, offset1  (VDS op 0x37)
     G1250_ENC_VDS 0x37, %1, %2, 0, 0, %3, %4
+%endmacro
+%macro G1250_DS_LOAD_2ADDR_B64 4 ; vdst, addr, offset0, offset1  (VDS op 0x77)
+    G1250_ENC_VDS 0x77, %1, %2, 0, 0, %3, %4
 %endmacro
 %macro G1250_DS_LOAD_2ADDR_STRIDE64_B64 4 ; vdst, addr, offset0, offset1  (VDS op 0x78)
     G1250_ENC_VDS 0x78, %1, %2, 0, 0, %3, %4
@@ -566,6 +580,9 @@
 %macro G1250_DS_LOAD_B64 2-3 0 ; vdst, addr, [offset]  (VDS op 0x76)
     G1250_ENC_VDS 0x76, %1, %2, 0, 0, ((%3) & 0xFF), (((%3) >> 8) & 0xFF)
 %endmacro
+%macro G1250_DS_STORE_2ADDR_B32 5 ; addr, data0, data1, offset0, offset1  (VDS op 0xe)
+    G1250_ENC_VDS 0xe, 0, %1, %2, %3, %4, %5
+%endmacro
 %macro G1250_DS_STORE_B128 2-3 0 ; addr, data0, [offset]  (VDS op 0xdf)
     G1250_ENC_VDS 0xdf, 0, %1, %2, 0, ((%3) & 0xFF), (((%3) >> 8) & 0xFF)
 %endmacro
@@ -575,8 +592,8 @@
 %macro G1250_DS_STORE_B64 2-3 0 ; addr, data0, [offset]  (VDS op 0x4d)
     G1250_ENC_VDS 0x4d, 0, %1, %2, 0, ((%3) & 0xFF), (((%3) >> 8) & 0xFF)
 %endmacro
-%macro G1250_GLOBAL_ATOMIC_ADD_U32 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x35)
-    G1250_ENC_VGLOBAL 0x35, %1, %2, 2, %3, %4, %5
+%macro G1250_GLOBAL_ATOMIC_ADD_U32 4-6 0, 0 ; vdst, vaddr, vdata, saddr, [offset], [flags]  (VGLOBAL op 0x35)
+    G1250_ENC_VGLOBAL 0x35, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_GLOBAL_INV 3-5 0, 0 ; vdst, vaddr, saddr, [offset], [flags]  (VGLOBAL op 0x2b)
     G1250_ENC_VGLOBAL 0x2b, %1, %2, 0, %3, %4, %5
@@ -683,6 +700,12 @@
 %macro G1250_V_MAX_U32_E32 3-4 0 ; vdst, src0, vsrc1, [lit]  (VOP2 op 0x14)
     G1250_ENC_VOP2 0x14, %1, %2, %3, %4
 %endmacro
+%macro G1250_V_MIN_I32_E32 3-4 0 ; vdst, src0, vsrc1, [lit]  (VOP2 op 0x11)
+    G1250_ENC_VOP2 0x11, %1, %2, %3, %4
+%endmacro
+%macro G1250_V_MIN_U32_E32 3-4 0 ; vdst, src0, vsrc1, [lit]  (VOP2 op 0x13)
+    G1250_ENC_VOP2 0x13, %1, %2, %3, %4
+%endmacro
 %macro G1250_V_MUL_F32_E32 3-4 0 ; vdst, src0, vsrc1, [lit]  (VOP2 op 0x8)
     G1250_ENC_VOP2 0x8, %1, %2, %3, %4
 %endmacro
@@ -704,8 +727,14 @@
 %macro G1250_V_ADD_F32_DPP 5 ; vdst, vsrc0, vsrc1, ctrl, dflags  (VOP2_DPP op 0x3)
     G1250_ENC_VOP2_DPP 0x3, %1, %2, %3, %4, %5
 %endmacro
+%macro G1250_V_ADD_NC_U32_DPP 5 ; vdst, vsrc0, vsrc1, ctrl, dflags  (VOP2_DPP op 0x25)
+    G1250_ENC_VOP2_DPP 0x25, %1, %2, %3, %4, %5
+%endmacro
 %macro G1250_V_MAX_I32_DPP 5 ; vdst, vsrc0, vsrc1, ctrl, dflags  (VOP2_DPP op 0x12)
     G1250_ENC_VOP2_DPP 0x12, %1, %2, %3, %4, %5
+%endmacro
+%macro G1250_V_MIN_I32_DPP 5 ; vdst, vsrc0, vsrc1, ctrl, dflags  (VOP2_DPP op 0x11)
+    G1250_ENC_VOP2_DPP 0x11, %1, %2, %3, %4, %5
 %endmacro
 %macro G1250_V_ADD3_U32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x255)
     G1250_ENC_VOP3 0x255, %1, %2, %3, %4, %5, %6
@@ -716,17 +745,29 @@
 %macro G1250_V_AND_OR_B32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x257)
     G1250_ENC_VOP3 0x257, %1, %2, %3, %4, %5, %6
 %endmacro
+%macro G1250_V_BFE_I32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x211)
+    G1250_ENC_VOP3 0x211, %1, %2, %3, %4, %5, %6
+%endmacro
 %macro G1250_V_BFE_U32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x210)
     G1250_ENC_VOP3 0x210, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_BITOP3_B32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x234)
     G1250_ENC_VOP3 0x234, %1, %2, %3, %4, %5, %6
 %endmacro
+%macro G1250_V_CMP_EQ_F32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x12)
+    G1250_ENC_VOP3 0x12, %1, %2, %3, %4, %5, %6
+%endmacro
 %macro G1250_V_CMP_EQ_U16_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x3a)
     G1250_ENC_VOP3 0x3a, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_CMP_EQ_U32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x4a)
     G1250_ENC_VOP3 0x4a, %1, %2, %3, %4, %5, %6
+%endmacro
+%macro G1250_V_CMP_GE_I32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x46)
+    G1250_ENC_VOP3 0x46, %1, %2, %3, %4, %5, %6
+%endmacro
+%macro G1250_V_CMP_GT_F32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x14)
+    G1250_ENC_VOP3 0x14, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_CMP_GT_I32_E64 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x44)
     G1250_ENC_VOP3 0x44, %1, %2, %3, %4, %5, %6
@@ -776,6 +817,9 @@
 %macro G1250_V_FMA_F32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x213)
     G1250_ENC_VOP3 0x213, %1, %2, %3, %4, %5, %6
 %endmacro
+%macro G1250_V_LDEXP_F32 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x31c)
+    G1250_ENC_VOP3 0x31c, %1, %2, %3, %4, %5, %6
+%endmacro
 %macro G1250_V_LSHL_ADD_U32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x246)
     G1250_ENC_VOP3 0x246, %1, %2, %3, %4, %5, %6
 %endmacro
@@ -811,6 +855,9 @@
 %endmacro
 %macro G1250_V_MBCNT_LO_U32_B32 3-6 0, 0, 0 ; vdst, src0, src1, [src2], [mods], [lit]  (VOP3 op 0x31f)
     G1250_ENC_VOP3 0x31f, %1, %2, %3, %4, %5, %6
+%endmacro
+%macro G1250_V_MIN3_U32 4-6 0, 0 ; vdst, src0, src1, src2, [mods], [lit]  (VOP3 op 0x21b)
+    G1250_ENC_VOP3 0x21b, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro G1250_V_MOV_B16_E64 2-6 0, 0, 0, 0 ; vdst, src0, [src1], [src2], [mods], [lit]  (VOP3 op 0x19c)
     G1250_ENC_VOP3 0x19c, %1, %2, %3, %4, %5, %6
@@ -866,11 +913,20 @@
 %macro G1250_V_MAX3_I32_E64_DPP 6-7 0 ; vdst, vsrc0, src1, src2, ctrl, dflags, [mods]  (VOP3_DPP op 0x21d)
     G1250_ENC_VOP3_DPP 0x21d, %1, %2, %3, %4, %7, %5, %6
 %endmacro
+%macro G1250_V_CMP_EQ_F32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x12)
+    G1250_ENC_VOPC 0x12, %1, %2, %3
+%endmacro
 %macro G1250_V_CMP_EQ_U16_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x3a)
     G1250_ENC_VOPC 0x3a, %1, %2, %3
 %endmacro
 %macro G1250_V_CMP_EQ_U32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x4a)
     G1250_ENC_VOPC 0x4a, %1, %2, %3
+%endmacro
+%macro G1250_V_CMP_GE_I32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x46)
+    G1250_ENC_VOPC 0x46, %1, %2, %3
+%endmacro
+%macro G1250_V_CMP_GT_F32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x14)
+    G1250_ENC_VOPC 0x14, %1, %2, %3
 %endmacro
 %macro G1250_V_CMP_GT_I32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x44)
     G1250_ENC_VOPC 0x44, %1, %2, %3
@@ -886,6 +942,9 @@
 %endmacro
 %macro G1250_V_CMP_NE_U16_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x3d)
     G1250_ENC_VOPC 0x3d, %1, %2, %3
+%endmacro
+%macro G1250_V_CMP_NE_U32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0x4d)
+    G1250_ENC_VOPC 0x4d, %1, %2, %3
 %endmacro
 %macro G1250_V_CMPX_EQ_U32_E32 2-3 0 ; src0, vsrc1, [lit]  (VOPC op 0xca)
     G1250_ENC_VOPC 0xca, %1, %2, %3

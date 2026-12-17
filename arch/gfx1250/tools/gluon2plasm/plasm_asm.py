@@ -392,6 +392,9 @@ def make_form(mn, fm, args, nlit, txt):
         params, nreq, enc = ident(["sdata", "sbase", "ioffset", "soffset", "flags"], 3, {"soffset": "S_NULL"})
         return Form(mn, fm, op, params, nreq, enc)
     if F == "VGLOBAL":
+        if "atomic" in mn:  # vdst (returned value), vaddr, vdata: all operands
+            params, nreq, enc = ident(["vdst", "vaddr", "vdata", "saddr", "offset", "flags"], 4)
+            return Form(mn, fm, op, params, nreq, enc)
         if "store" in mn:
             names, hidden = ["vaddr", "vdata", "saddr", "offset", "flags"], {"vdst": args["vdst"]}
         else:
@@ -406,6 +409,9 @@ def make_form(mn, fm, args, nlit, txt):
         if mn.startswith("ds_load"):
             names = ["vdst", "addr"]
             hidden = {"data0": args["data0"], "data1": args["data1"]}
+        elif mn in ("ds_bpermute_b32", "ds_permute_b32"):  # vdst, lane byte address, data
+            names = ["vdst", "addr", "data0"]
+            hidden = {"data1": args["data1"]}
         elif mn.startswith("ds_store"):
             names = ["addr", "data0"] + (["data1"] if two else [])
             hidden = {"vdst": args["vdst"]} | ({} if two else {"data1": args["data1"]})

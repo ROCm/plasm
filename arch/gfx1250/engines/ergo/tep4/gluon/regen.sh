@@ -34,6 +34,7 @@ if [[ " $steps " == *" compile "* ]]; then
   python3 build_attn.py
   python3 build_attn_swa.py
   python3 build_dense.py
+  python3 build_route.py
 fi
 
 if [[ " $steps " == *" import "* ]]; then

@@ -21,6 +21,7 @@ SHAPES = {
     "l0up": (8192, 8192, 1),
     "l0dn": (8192, 8192, 3),
     "lmhead": (65536, 8192, 2),
+    "router": (256, 8192, 2),
     # probes (experiments only): QKV N at shorter K
     "pk1536": (2560, 1536, 0),
     "pk3072": (2560, 3072, 0),
@@ -93,6 +94,7 @@ CASES = {
     "ergo_dense_l0up": ("l0up", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_l0dn": ("l0dn", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_lmhead": ("lmhead", 128, 128, 64, 4, 4, 1, 1, 0),
+    "ergo_dense_router": ("router", 64, 64, 64, 4, 4, 8, 1, 0),  # 10.4 us (64x128 s16: 15.7)
 }
 
 if __name__ == "__main__":

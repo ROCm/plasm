@@ -1,0 +1,68 @@
+"""Compile the Ergo router top-k (a workgroup a block of RB rows) and the expert-tile bucketing (one
+workgroup) for gfx1250."""
+
+import paths  # sets sys.path for compile_util
+from compile_util import F32, Ptr, compile_kernel, print_summary
+from route import _ergo_bucket, _ergo_topk
+
+BUILD = paths.BUILD
+RB = 16  # rows a top-k workgroup (4 warps: 4 rows a warp)
+MAX_TILES = 256
+MAX_BLOCKS = 64  # S <= 1024
+
+
+def topk_args(warps=4):
+    return {
+        "Logits": Ptr("fp32"),
+        "Bias": Ptr("fp32"),
+        "TopkId": Ptr("i32"),
+        "TopkW": Ptr("fp32"),
+        "Rank": Ptr("i32"),
+        "Hist": Ptr("i32"),
+        "S": 448,
+        "my_rank": 0,
+        "scale": F32(2.8284271247461903),
+        "E": 256,
+        "TOPK": 8,
+        "N_LOCAL": 64,
+        "RB": RB,
+        "num_warps": warps,
+    }, warps
+
+
+def bucket_args(block_m, warps=16):
+    return {
+        "TopkId": Ptr("i32"),
+        "Rank": Ptr("i32"),
+        "Hist": Ptr("i32"),
+        "Off": Ptr("i32"),
+        "TokSlot": Ptr("i32"),
+        "TileE": Ptr("i32"),
+        "TileTok": Ptr("i32"),
+        "Meta": Ptr("i32"),
+        "S": 448,
+        "my_rank": 0,
+        "TOPK": 8,
+        "N_LOCAL": 64,
+        "RB": RB,
+        "BLOCK_M": block_m,
+        "MAX_TILES": MAX_TILES,
+        "MAX_BLOCKS": MAX_BLOCKS,
+        "num_warps": warps,
+    }, warps
+
+
+if __name__ == "__main__":
+    jobs = {"ergo_route_topk": (_ergo_topk, *topk_args())}
+    for bm in (16, 32):
+        jobs[f"ergo_route_bucket_m{bm}"] = (_ergo_bucket, *bucket_args(bm))
+    for tag, (fn, a, w) in jobs.items():
+        try:
+            _, s = compile_kernel(fn, a, num_warps=w, out_dir=BUILD, tag=tag)
+            print_summary(s)
+            print(f"    shared={s['shared']}")
+        except Exception as ex:  # noqa: BLE001
+            e = ex
+            while e.__cause__ is not None or e.__context__ is not None:
+                e = e.__cause__ or e.__context__
+            print(f"== {tag}: FAILED {type(ex).__name__}: {str(ex)[:1500]} || root: {str(e)[:800]}")

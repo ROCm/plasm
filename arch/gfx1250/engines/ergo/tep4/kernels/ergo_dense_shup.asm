@@ -1274,7 +1274,7 @@ L_00d80:
     G1250_GLOBAL_WB 0, 0, S_NULL, 0, M_SCOPE_DEV                               ; 01e10: global_wb scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 01e1c: s_wait_storecnt 0x0
     G1250_S_WAIT_ALU 0xf9f                                                     ; 01e20: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_ATOMIC_ADD_U32 1, 1, 6, 0, M_SCOPE_DEV|M_TH(1)                ; 01e24: global_atomic_add_u32 v1, v1, v2, s[6:7] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
+    G1250_GLOBAL_ATOMIC_ADD_U32 1, 1, 2, 6, 0, M_SCOPE_DEV|M_TH(1)             ; 01e24: global_atomic_add_u32 v1, v1, v2, s[6:7] th:TH_ATOMIC_RETURN scope:SCOPE_DEV
     G1250_S_WAIT_LOADCNT 0x0                                                   ; 01e30: s_wait_loadcnt 0x0
     G1250_GLOBAL_INV 0, 0, S_NULL, 0, M_SCOPE_DEV                              ; 01e34: global_inv scope:SCOPE_DEV
     G1250_S_WAIT_LOADCNT 0x0                                                   ; 01e40: s_wait_loadcnt 0x0

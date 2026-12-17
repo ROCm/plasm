@@ -40,7 +40,7 @@ started.
 | 2c | Verify attention, SWA layers (window 512, BF16 KV) | `attn_swa.py` = aiter `unified_attention_2d` without the hidden grid-size kernarg (`make_attn2d_fork.py`); 2-D grid (KV head, q block) | C, T |
 | 3 | wo GEMM BF16 -> bf16 partial -> owner inbox | `dense_gemm.py` EPI 3 (`ergo_dense_wo`) | C, T (local inboxes) |
 | 4 | Attention boundary (poll RS, post-attn norm, residual mix, ffn_norm, AG push) | `boundary.py::_ergo_boundary` (HAS_SHARED=False) | C, T |
-| 5 | AG consume + MXFP8 quant of x + router logits + sigmoid/bias top-8 + tile bucketing | port of muse `k_cb_router_bucket_fused_tp4` structure to Gluon | todo |
+| 5 | AG consume + MXFP8 quant of x + router logits + sigmoid/bias top-8 + tile bucketing | logits: `dense_gemm.py` (`ergo_dense_router`, fp32); `route.py`: `ergo_route_topk` (16 rows a workgroup: top-8, weights, ranks, histograms) + `ergo_route_bucket_m16/m32` (one workgroup: `moe_gemm.py` tile tables). Routing math (bias selects only, weights renormalized x 2.828) to confirm against the vLLM reference. AG consume + MXFP8 quant of x: todo | logits/top-k/bucket C, T (9 + 7.4 + 7.3 us at S = 448) |
 | 6 | Shared expert up/relu^2/down, BF16 (the checkpoint's dtype) | `dense_gemm.py` EPI 1 / EPI 3 (`ergo_dense_shup`, `ergo_dense_shdn`; down pushes to the owner inbox) | C, T |
 | 7 | Expert up: gather MXFP8 x, MXFP4 W_up, relu^2, MXFP8 out | `moe_gemm.py` (GATHER, RELU2_MX_OUT) | C (8 configs), T |
 | 8 | Expert down: MXFP8 inter, MXFP4 W_dn, bf16 tile rows | `moe_gemm.py` | C (8 configs), T |

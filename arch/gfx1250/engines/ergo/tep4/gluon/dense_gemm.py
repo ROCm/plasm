@@ -162,9 +162,20 @@ def _ergo_dense_gemm(
         old = gl.atomic_add(Cnt + tile, 1, sem="acq_rel", scope="gpu")
         if old != SPLIT_K - 1:
             return
-        acc = gl.load(pbase + poff, cache_modifier=".cg")
-        for s2 in range(1, SPLIT_K):  # one partial at a time (unrolled, the loads spill)
-            acc += gl.load(pbase + s2 * TS + poff, cache_modifier=".cg")
+        # partials in unit order, loaded 4 at a time (one at a time serializes the load latency; all at once
+        # spills from SPLIT_K 6 up)
+        if SPLIT_K % 4 == 0:
+            acc = gl.zeros((BLOCK_M, BLOCK_N), dtype=gl.float32, layout=WMMA)
+            for g in range(0, SPLIT_K, 4):
+                p0 = gl.load(pbase + g * TS + poff, cache_modifier=".cg")
+                p1 = gl.load(pbase + (g + 1) * TS + poff, cache_modifier=".cg")
+                p2 = gl.load(pbase + (g + 2) * TS + poff, cache_modifier=".cg")
+                p3 = gl.load(pbase + (g + 3) * TS + poff, cache_modifier=".cg")
+                acc = (((acc + p0) + p1) + p2) + p3
+        else:
+            acc = gl.load(pbase + poff, cache_modifier=".cg")
+            for s2 in range(1, SPLIT_K):
+                acc += gl.load(pbase + s2 * TS + poff, cache_modifier=".cg")
         gl.store(Cnt + tile, 0)
 
     # epilogue: coalesced register stores (16-byte vectors along N)
