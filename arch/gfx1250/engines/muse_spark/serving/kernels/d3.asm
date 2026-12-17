@@ -1,9 +1,13 @@
-; D3 TP4 BF16 projection for 1..8 rows. One N16 tile per workgroup.
+; D3 TP4 BF16 projection for 1..8 rows. One N16 tile per K-group.
 ; D3_MODE: pre+router=0, QKVG=1, O=2, post=3. FP32 output only.
+; D3_KG:   workgroups per N16 tile (1, 2, 4, or 8; >1 requires REDUCE=0).
 ; Same C,A,B,M,N,K,SK,flags fields as CK76 or CK73. C is a split plane
 ; array for O/post, or the full reduced matrix for pre/QKVG.
 bits 64
 %include "gfx1250_strict.inc"
+%ifndef D3_KG
+    %define D3_KG 1
+%endif
 %if D3_MODE == 0
     %define SPLITS 16
     %define INNER 8192
@@ -24,10 +28,46 @@ bits 64
     %error Unknown D3_MODE
 %endif
 
+%if D3_KG == 1
+    %define LOG2_KG 0
+%elif D3_KG == 2
+    %define LOG2_KG 1
+%elif D3_KG == 4
+    %define LOG2_KG 2
+%elif D3_KG == 8
+    %define LOG2_KG 3
+%else
+    %error Unsupported D3_KG (must be 1, 2, 4, or 8)
+%endif
+
+%if (SPLITS % D3_KG) != 0
+    %error D3_KG must divide SPLITS
+%endif
+
+%if D3_KG > 1 && REDUCE != 0
+    %error Multi-WG D3_KG requires REDUCE=0
+%endif
+
+%define WG_SPLITS (SPLITS / D3_KG)
+
+%if WG_SPLITS == 1
+    %define LOG2_WGS 0
+%elif WG_SPLITS == 2
+    %define LOG2_WGS 1
+%elif WG_SPLITS == 4
+    %define LOG2_WGS 2
+%elif WG_SPLITS == 8
+    %define LOG2_WGS 3
+%elif WG_SPLITS == 16
+    %define LOG2_WGS 4
+%else
+    %error Unsupported WG_SPLITS
+%endif
+
 %define KSTEPS (INNER / SPLITS / 64)
 %define PANEL (16 * 144)
 %define RING (3 * PANEL)
-%define SCRATCH (SPLITS * RING)
+%define SCRATCH (WG_SPLITS * RING)
 %define LDS_BYTES (SCRATCH + REDUCE * SPLITS * 512)
 %define ACC 80
 %define NREG 96
@@ -80,8 +120,25 @@ times (256 - 64) db 0
     R4_S_MOV_B32 2, S_TTMP9
     R4_S_LOAD_B256 4,0,0
     R4_S_LOAD_B128 12,0,32
+%if D3_KG == 1
     R4_V_LSHRREV_B32_E32 1,R_IMM(5),0
     R4_V_READFIRSTLANE_B32 3,1
+%else
+  %if WG_SPLITS > 1
+    R4_V_LSHRREV_B32_E32 1,R_IMM(5),0
+    R4_V_READFIRSTLANE_B32 27,1
+  %else
+    R4_S_MOV_B32 27,R_IMM(0)
+  %endif
+    R4_S_AND_B32 26,2,R_IMM(D3_KG - 1)
+    R4_S_LSHR_B32 2,2,R_IMM(LOG2_KG)
+  %if WG_SPLITS > 1
+    R4_S_LSHL_B32 3,26,R_IMM(LOG2_WGS)
+    R4_S_ADD_CO_U32 3,3,27
+  %else
+    R4_S_MOV_B32 3,26
+  %endif
+%endif
     R4_V_AND_B32_E32 0,R_IMM(31),0
     R4_V_AND_B32_E32 2,R_IMM(15),0
     R4_V_AND_B32_E32 3,R_IMM(16),0
@@ -124,8 +181,15 @@ times (256 - 64) db 0
     R4_S_MOV_B32 45,19
     R4_S_MOV_B32 46,R_IMM(0)
     R4_S_MOV_B32 47,R_IMM(0)
+%if D3_KG == 1
     R4_S_MOV_B32_LIT 50,RING
     R4_S_MUL_I32 56,3,50
+%elif WG_SPLITS > 1
+    R4_S_MOV_B32_LIT 50,RING
+    R4_S_MUL_I32 56,27,50
+%else
+    R4_S_MOV_B32 56,R_IMM(0)
+%endif
     R4_S_MOV_B32_LIT 50,PANEL
     R4_S_ADD_CO_U32 57,56,50
     R4_S_ADD_CO_U32 58,57,50

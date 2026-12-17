@@ -14,13 +14,17 @@ TP4 projections with 1 through 8 rows use the new path.
 | 1 | Pre-expert and router | 1280 | 8192 | 16 | Reduced FP32 |
 | 2 | QKVG | 4608 | 8192 | 8 | Reduced FP32 |
 | 4 | Attention output | 8192 | 2048 | 4 | FP32 split planes |
-| 8 | Post-expert | 2048 | 4096 | 8 | FP32 split planes |
+| 8 | Post-expert (`k_cb_d3_post_kg8`) | 2048 | 4096 | 8 (8 K-groups, 1 wave/WG) | FP32 split planes |
 
-One workgroup computes 16 columns with one wave per split. Each wave keeps
-three padded weight panels in LDS and three corresponding activation strips
-in registers. The first two projections sum the split results in LDS in
-increasing split order. The other two retain the existing downstream reduction.
-The argument layout and output buffers match the original launches.
+For pre-expert, QKVG, and attention output, one workgroup computes 16 columns
+with one wave per split. For post-expert (`D3_KG=8`), each of the 8 splits
+runs in its own single-wave workgroup (1,024 workgroups total, 6,912 B LDS),
+writing the exact same 8 FP32 split planes to C for downstream reduction.
+Each wave keeps three padded weight panels in LDS and three corresponding
+activation strips in registers. The first two projections sum the split
+results in LDS in increasing split order. The other two retain the existing
+downstream reduction. The argument layout and output buffers match the
+original launches.
 
 Run `python3 -m pytest arch/gfx1250/tests/muse_spark/dense8` for the CPU
 tests. These compare launch metadata and dense arguments for all masks,

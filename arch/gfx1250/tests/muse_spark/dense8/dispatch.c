@@ -99,6 +99,7 @@ static U count[4], hits[4][4];
 static const U ncol[] = {1280, 4608, 8192, 2048};
 static const U inner[] = {8192, 8192, 2048, 4096};
 static const U splits[] = {16, 8, 4, 8};
+static const U kgs[] = {1, 1, 1, 8};
 
 static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
     U k = key - 1000 - g*256;
@@ -120,8 +121,8 @@ static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
             if ((cb_d3_mode & (1U<<j)) && t->id == (j < 2 ? 76U : 73U) &&
                 u(p,24) >= 1 && u(p,24) <= 8 && u(p,28) == ncol[j] &&
                 u(p,32) == inner[j] && u(p,36) == splits[j] && !u(p,40)) {
-                assert(k == j+93 && block == splits[j]*32 && grid == ncol[j]/16*block);
-                assert(lds == splits[j]*(3*16*144 + (j < 2 ? 512 : 0)));
+                assert(k == j+93 && block == (splits[j]/kgs[j])*32 && grid == (ncol[j]/16)*splits[j]*32);
+                assert(lds == (splits[j]/kgs[j])*(3*16*144) + (j < 2 ? splits[j]*512 : 0));
                 ++hits[g][j];
                 return;
             }

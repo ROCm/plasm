@@ -450,7 +450,7 @@ cb_kname_tbl:
 kn_d3_pre: db 'k_cb_d3_pre.bin',0
 kn_d3_qkv: db 'k_cb_d3_qkv.bin',0
 kn_d3_o: db 'k_cb_d3_o.bin',0
-kn_d3_post: db 'k_cb_d3_post.bin',0
+kn_d3_post: db 'k_cb_d3_post_kg8.bin',0
 %endif
 
 section .bss
@@ -1686,13 +1686,16 @@ cb_allgather_col:
 %ifdef CB_D3
 ; Override only the launch image and geometry. Input argument bytes and
 ; stock destinations stay unchanged. Read shape from CPU state, never VRAM.
-%macro D3_SET 4 ; CK, N, SK, LDS
+%macro D3_SET_KG 5 ; CK, N, SK, KG, LDS
     imul    eax, edi, CK_COUNT
     lea     r11, [cb_kern_va]
     mov     rsi, [r11 + rax*8 + %1*8]
     mov     ecx, ((%2/16)*%3*32)
-    mov     r8d, (%3*32)
-    mov     r9d, %4
+    mov     r8d, ((%3/%4)*32)
+    mov     r9d, %5
+%endmacro
+%macro D3_SET 4 ; CK, N, SK, LDS
+    D3_SET_KG %1, %2, %3, 1, %4
 %endmacro
 %endif
 
@@ -6070,7 +6073,7 @@ muse_cb_forward_816b:
     ja      .d3_skip_POST
     cmp     r13d, 8
     jne     .d3_skip_POST
-    D3_SET  CK_D3_POST, 2048, 8, 55296
+    D3_SET_KG CK_D3_POST, 2048, 8, 8, 6912
 .d3_skip_POST:
 %endif
     call    kfd_mgpu_enqueue
