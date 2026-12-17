@@ -16,8 +16,14 @@ NAMES = (
     "k_cb_df_dyn_conv_res_rmsnorm_fp8",
     "k_cb_df_gqa_splitkv_merge_fp8",
     "k_cb_df_swiglu_fp8",
+    "k_cb_gqa_decode_shkv_fp8",
+    "k_cb_gqa_extend_fp8",
     "k_cb_gqa_mixed_splitkv_fp8",
     "k_cb_qkvg_rope_paged_kv_fp8",
+)
+IMAGE_VARIANTS = (
+    *((name, ()) for name in NAMES),
+    ("k_cb_gqa_extend_fp8", ("-DP7X_NO_K64",)),
 )
 
 
@@ -54,12 +60,12 @@ def test_fp8_scale_roundtrip(name):
 def test_fp8_scale_images(tmp_path, tp4):
     if not shutil.which("nasm"):
         pytest.skip("requires nasm")
-    for name in NAMES:
-        out = tmp_path / f"{name}.bin"
-        flags = ["-DMS_SPX_TP4"] if tp4 else []
+    for idx, (name, extra) in enumerate(IMAGE_VARIANTS):
+        out = tmp_path / f"{name}_{idx}.bin"
+        flags = [*extra, *(["-DMS_SPX_TP4"] if tp4 else [])]
         subprocess.run(["nasm", "-f", "bin", "-Wall", "-Werror", "-DGFX1250_STRICT=1",
                         f"-I{ROOT}/toolchain/isa/", *flags, KERNELS / f"{name}.asm",
                         "-o", out], check=True)
         image = out.read_bytes()[256:]
-        assert struct.pack("<I", OLD) not in image, name
-        assert EXPECTED in image, name
+        assert struct.pack("<I", OLD) not in image, (name, extra)
+        assert EXPECTED in image, (name, extra)

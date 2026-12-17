@@ -161,23 +161,14 @@ times (256 - 64) db 0
     %assign _xor _xor >> 1
     %endrep
 
-    ; Mask winning expert selection slot to -FLT_MAX so it is excluded from subsequent rounds
-    R4_V_MOV_B32_E32     16, R_VSRC(0)
-    %assign _j 0
-    %rep 8
-    R4_V_CMP_EQ_U32_E32  R_VSRC(16), 5              ; vcc = (slot_id == win_id)
-    R4_V_CNDMASK_B32_E32 (24 + _j), R_VSRC(24 + _j), 19
-    %if _j < 7
-    R4_V_ADD_NC_U32_E32  16, R_IMM(32), 16
-    %endif
-    %assign _j _j + 1
-    %endrep
+    ; Broadcast canonical lane-0 winner (s20=win_id, s21=win_score) and mask only that slot
+    R4_ROUTER_BROADCAST_MASK_WINNER 5, 6, 20, 21, 0, 16, 24, 8, 19
 
-    ; Accumulate global sum8 += win_score (v6 is uniform across all 32 lanes)
+    ; Accumulate global sum8 += win_score (v6 is now canonical across all 32 lanes)
     R4_V_ADD_F32_E32     22, R_VSRC(22), 6
 
     ; Contiguous EP local-expert filter: lo <= win_id < hi -> local_id = win_id - lo
-    R4_V_READFIRSTLANE_B32 20, 5                    ; s20 = win_global_id
+    ; (s20 already holds canonical win_global_id from R4_ROUTER_BROADCAST_MASK_WINNER)
     R4_S_MOV_B32_LIT     21, 0xFFFFFFFF             ; s21 = -1 (remote default)
     R4_V_MOV_B32_E32     7, R_IMM(0)                ; v7 = 0.0f (remote default)
 
