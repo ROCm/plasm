@@ -31,9 +31,12 @@ def find_llvm_mc():
                 capture_output=True,
                 text=True,
             )
-            if "gfx1250" in info.stderr + info.stdout:
-                return cand
-    return None
+            help_text = info.stderr + info.stdout
+            if "gfx1250-strict" in help_text:
+                return cand, "gfx1250-strict"
+            if "gfx1250" in help_text:
+                return cand, "gfx1250"
+    return None, None
 
 
 def check_kdesc(data: bytes):
@@ -78,7 +81,7 @@ def test_s4_late_kernel(tmp_path):
     data = out.read_bytes()
     check_kdesc(data)
 
-    llvm_mc = find_llvm_mc()
+    llvm_mc, mcpu = find_llvm_mc()
     if not llvm_mc:
         pytest.skip("requires llvm-mc with gfx1250 support")
 
@@ -88,7 +91,7 @@ def test_s4_late_kernel(tmp_path):
         [
             llvm_mc,
             "--triple=amdgcn",
-            "--mcpu=gfx1250",
+            f"--mcpu={mcpu}",
             "--disassemble",
             "--show-encoding",
         ],
@@ -105,17 +108,24 @@ def test_s4_late_kernel(tmp_path):
 
     required = [
         (r"\bds_load_tr8_b64\b", 32),
-        (r"\bv_max3_num_f32\b", 28),
-        (r"\bv_permlanex16_b32\b", 12),
-        (r"\bv_pk_mul_f32\b", 48),
+        (r"\bv_max3_num_f32\b", 60),
+        (r"\bv_permlanex16_b32\b", 28),
+        (r"\bv_pk_mul_f32\b", 192),
         (r"\bv_pk_fma_f32\b", 64),
         (r"\bv_wmma_f32_16x16x64_fp8_fp8\b", 24),
+        (r"\bv_cvt_scalef32_pk8_fp8_f32\b", 8),
+        (r"\bv_dual_add_f32\b", 48),
+        (r"\bv_dual_add_nc_u32\b", 24),
+        (r"\bv_dual_sub_f32\b", 4),
+        (r"\bv_dual_mul_f32\b", 4),
+        (r"\bv_dual_cndmask_b32\b", 8),
     ]
     for pattern, min_count in required:
         hits = len(re.findall(pattern, proc.stdout))
         assert hits >= min_count, (
             f"expected >= {min_count} matches for {pattern}, got {hits}"
         )
+    assert not re.search(r"\bv_nop\b", proc.stdout), "unexpected v_nop in S4 kernel"
 
     vs = [int(x) for x in re.findall(r"\bv(\d+)\b", proc.stdout)]
     for lo, hi in re.findall(r"\bv\[(\d+):(\d+)\]", proc.stdout):

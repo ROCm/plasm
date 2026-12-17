@@ -18,11 +18,12 @@ def regs(operand):
 
 def operands(op):
     if '::' in op:
-        raise ValueError('Unsupported dual instruction: ' + op)
+        parts = [operands(p.strip()) for p in op.split('::')]
+        return set().union(*(r for r, _ in parts)), set().union(*(w for _, w in parts))
     dst, _, src = op.partition(',')
     writes = regs(dst)
     reads = regs(src)
-    if op.startswith(('v_fmac_', 'v_mac_', 'v_cvt_pk_fp8_f32')):
+    if op.startswith(('v_fmac_', 'v_dual_fmac_', 'v_mac_', 'v_cvt_pk_fp8_f32')):
         reads.update(writes)
     return reads, writes
 
@@ -132,6 +133,18 @@ def test_taken_path():
     assert not list(violations(code))
 
 
+def test_dual():
+    producer = 'v_wmma_f32_16x16x64_fp8_fp8 v[72:79], v[64:71], v[80:87], 0'
+    code = {256: producer,
+            264: 'v_dual_add_f32 v10, v1, v2 :: v_dual_add_f32 v11, v72, v3'}
+    assert list(violations(code)) == [(256, 264, 0, 1, 'RAW', [72])]
+    code[264] = 'v_dual_add_f32 v10, v1, v2 :: v_dual_mov_b32 v64, v3'
+    assert list(violations(code)) == [(256, 264, 0, 1, 'WAR', [64])]
+    code[264] = 'v_dual_add_f32 v10, v1, v2 :: v_dual_add_f32 v11, v3, v4'
+    code[272] = 'v_dual_add_f32 v12, v72, v3 :: v_dual_add_f32 v13, v4, v5'
+    assert not list(violations(code))
+
+
 def test_loop():
     code = {256: 'v_mov_b32_e32 v10, 0',
             260: 'v_wmma_f32_16x16x32_bf16 v[32:39], v[8:15], v[16:23], v[32:39]',
@@ -164,6 +177,7 @@ def main():
     parser.add_argument('--llvm-mc', default='/opt/rocm/llvm/bin/llvm-mc')
     args = parser.parse_args()
     test_taken_path()
+    test_dual()
     test_loop()
     test_spacing()
     out = csv.writer(sys.stdout)
