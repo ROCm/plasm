@@ -322,7 +322,9 @@ typedef struct {
     uint32_t max_prefill_rows;
     uint32_t retain_draft_slots;
     uint32_t eos_token;
+    uint32_t max_mixed_prefill_rows; /* 0 = default to max_prefill_rows */
 } T4Config;
+_Static_assert(sizeof(T4Config) == 32, "T4Config size mismatch");
 
 typedef struct {
     T4Config cfg;

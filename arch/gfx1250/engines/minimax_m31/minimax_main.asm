@@ -36,7 +36,7 @@ extern kfd_mgpu_fini
 
 extern serve_c1
 global forward_prompt, forward_one_token, g_n_prompt, g_decode_steps, g_durations
-global g_max_concurrency, g_max_prefill_rows, g_kv_pages, g_fused_ar_min_rows
+global g_max_concurrency, g_max_prefill_rows, g_max_mixed_prefill_rows, g_kv_pages, g_fused_ar_min_rows
 global g_kv_pool_pages_alloc, g_kv_layer_stride_b
 global g_kv_k_pool, g_kv_v_pool, g_kv_ik_pool
 %ifdef MM_DSPARK
@@ -423,6 +423,7 @@ s_arg_repeat:       db '--repeat',0
 s_arg_serve:        db '--serve',0
 s_arg_max_conc:     db '--max-concurrency',0
 s_arg_max_prefill:  db '--max-prefill-rows',0
+s_arg_max_mixed_prefill: db '--max-mixed-prefill-rows',0
 s_arg_kv_pages:     db '--kv-pages',0
 s_arg_fused_ar_min: db '--fused-ar-min-rows',0
 s_arg_time:         db '--timings',0
@@ -469,6 +470,7 @@ alignb 8
 g_port:             resq 1
 g_max_concurrency:  resd 1
 g_max_prefill_rows: resd 1
+g_max_mixed_prefill_rows: resd 1
 g_kv_pages:         resd 1
 g_fused_ar_min_rows: resd 1
 g_kv_pool_pages_alloc: resd 1
@@ -2545,6 +2547,7 @@ _start:
     mov dword [g_repeat],1
     mov dword [g_max_concurrency],1
     mov dword [g_max_prefill_rows],128
+    mov dword [g_max_mixed_prefill_rows],0
     mov dword [g_kv_pages],0
     mov dword [g_fused_ar_min_rows],32
     mov dword [g_max_tokens],32
@@ -2681,7 +2684,7 @@ _start:
     lea rsi,[s_arg_max_prefill]
     call str_eq
     test eax,eax
-    jz .chk_kv_pages
+    jz .chk_max_mixed_prefill
     inc rbx
     cmp rbx,r12
     jae .bad_args
@@ -2696,6 +2699,27 @@ _start:
     test eax,15
     jnz .bad_args
     mov [g_max_prefill_rows],eax
+    jmp .arg_nxt
+.chk_max_mixed_prefill:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[s_arg_max_mixed_prefill]
+    call str_eq
+    test eax,eax
+    jz .chk_kv_pages
+    inc rbx
+    cmp rbx,r12
+    jae .bad_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32
+    cmp byte [rdi],0
+    jne .bad_args
+    cmp eax,32
+    jb .bad_args
+    cmp eax,1024
+    ja .bad_args
+    test eax,15
+    jnz .bad_args
+    mov [g_max_mixed_prefill_rows],eax
     jmp .arg_nxt
 .chk_kv_pages:
     mov rdi,[r13 + rbx*8]

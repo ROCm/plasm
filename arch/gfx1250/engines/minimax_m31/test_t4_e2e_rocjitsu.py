@@ -38,6 +38,7 @@ class T4Config(ctypes.Structure):
         ("max_prefill_rows", ctypes.c_uint32),
         ("retain_draft_slots", ctypes.c_uint32),
         ("eos_token", ctypes.c_uint32),
+        ("max_mixed_prefill_rows", ctypes.c_uint32),
     ]
 
 
@@ -557,7 +558,7 @@ def test_t4_e2e_multilayer_c4_vs_single_seq_bit_exact_rocjitsu():
                 if force_cow_seq0 and orig_s == 0:
                     # Retain page 0 (ref_cnt=2) so t4_build_step triggers CoW partial-page copy via k_kv_cow_copy!
                     cow_orig_page = lib.t4_get_phys_page(rt_mem, slot, 0)
-                    # full_pool is at offset 40 inside T4Runtime (T4Config 28B + 4B pad + void* arena_base 8B)
+                    # full_pool is at offset 40 inside T4Runtime (T4Config 32B + void* arena_base 8B)
                     full_pool_ptr = ctypes.c_void_p(ctypes.addressof(rt_mem) + 40)
                     lib.kv_pool_retain(full_pool_ptr, cow_orig_page)
 

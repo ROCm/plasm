@@ -93,6 +93,8 @@ int t4_runtime_init(T4Runtime *rt, const T4Config *cfg, void *arena, size_t aren
         rt->cfg.max_prefill_rows = T4_DEFAULT_MAX_PREFILL_ROWS;
     if (rt->cfg.max_prefill_rows > rt->cfg.token_budget)
         rt->cfg.max_prefill_rows = rt->cfg.token_budget;
+    if (rt->cfg.max_mixed_prefill_rows > rt->cfg.token_budget)
+        rt->cfg.max_mixed_prefill_rows = rt->cfg.token_budget;
     rt->arena_base = arena;
 
     uint8_t *cur = (uint8_t *)arena;
@@ -624,7 +626,9 @@ int t4_build_step(T4Runtime *rt, T4StepPlan *plan) {
         return -1;
     t4_zero(plan, sizeof(*plan));
 
-    /* Compute decode reservation FIRST, then cap prefill by min(max_prefill_rows, budget - decode). */
+    /* Compute decode reservation FIRST, then cap prefill by min(prefill_cap, budget - decode).
+     * Mixed steps (reserved_decode > 0) use max_mixed_prefill_rows when set;
+     * prefill-only steps (or default max_mixed_prefill_rows == 0) use max_prefill_rows. */
     uint32_t reserved_decode = 0;
     for (uint32_t s = 0; s < rt->cfg.max_reqs; s++) {
         if (rt->sched_reqs[s].state == T4_SEQ_DECODING) {
@@ -638,7 +642,9 @@ int t4_build_step(T4Runtime *rt, T4StepPlan *plan) {
     uint32_t rem_budget = (rt->cfg.token_budget > reserved_decode)
                               ? (rt->cfg.token_budget - reserved_decode)
                               : 0u;
-    uint32_t prefill_cap = rt->cfg.max_prefill_rows;
+    uint32_t prefill_cap = (reserved_decode > 0u && rt->cfg.max_mixed_prefill_rows != 0u)
+                               ? rt->cfg.max_mixed_prefill_rows
+                               : rt->cfg.max_prefill_rows;
     if (prefill_cap > rem_budget)
         prefill_cap = rem_budget;
     rt->sched.token_budget = reserved_decode + prefill_cap;

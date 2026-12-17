@@ -26,6 +26,7 @@
 /* Globals exported by minimax_main.asm / safetensors_minimax.asm / kfd_mgpu.asm */
 extern uint32_t g_max_concurrency;
 extern uint32_t g_max_prefill_rows;
+extern uint32_t g_max_mixed_prefill_rows;
 extern uint32_t g_fused_ar_min_rows;
 extern uint32_t g_kv_pool_pages_alloc;
 extern uint64_t g_kv_layer_stride_b;
@@ -559,7 +560,8 @@ static void close_conn(int ep, T4Conn *c) {
     c->content_len = 0;
 }
 
-static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, uint32_t max_seq, uint32_t eos) {
+static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill,
+                                      uint32_t max_mixed_prefill, uint32_t max_seq, uint32_t eos) {
     uint32_t kv_pages = g_kv_pool_pages_alloc ? g_kv_pool_pages_alloc : 8192u;
     uint32_t max_pages_req = (max_seq + T4_PAGE_SIZE - 1u) >> T4_PAGE_SHIFT;
     if (max_pages_req > kv_pages)
@@ -576,6 +578,7 @@ static int init_t4_runtime_and_engine(uint32_t max_conc, uint32_t max_prefill, u
     rcfg.max_prefill_rows = max_prefill;
     rcfg.retain_draft_slots = (max_reqs * 2u > 64u) ? 64u : (max_reqs * 2u);
     rcfg.eos_token = eos;
+    rcfg.max_mixed_prefill_rows = max_mixed_prefill;
 
     size_t arena_sz = t4_runtime_arena_bytes(&rcfg);
     void *arena = sys_mmap_anon(arena_sz);
@@ -836,8 +839,11 @@ int serve_t4(unsigned port, unsigned max_seq, unsigned vocab, unsigned eos) {
     uint32_t max_prefill = g_max_prefill_rows ? g_max_prefill_rows : T4_DEFAULT_MAX_PREFILL_ROWS;
     if (max_prefill < 32u) max_prefill = 32u;
     if (max_prefill > T4_TOKEN_BUDGET) max_prefill = T4_TOKEN_BUDGET;
+    uint32_t max_mixed_prefill = g_max_mixed_prefill_rows ? g_max_mixed_prefill_rows : max_prefill;
+    if (max_mixed_prefill < 32u) max_mixed_prefill = 32u;
+    if (max_mixed_prefill > T4_TOKEN_BUDGET) max_mixed_prefill = T4_TOKEN_BUDGET;
 
-    if (init_t4_runtime_and_engine(max_conc, max_prefill, max_seq, eos) != 0)
+    if (init_t4_runtime_and_engine(max_conc, max_prefill, max_mixed_prefill, max_seq, eos) != 0)
         return 1;
 
     int listener = (int)plasm_http_listen_tcp((uint16_t)port, NULL);

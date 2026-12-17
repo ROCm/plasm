@@ -37,16 +37,19 @@
         }                                                                      \
     } while (0)
 
-static T4Runtime *make_rt(uint32_t pool_pages, uint32_t max_reqs,
-                          uint32_t max_pages_req, uint32_t max_prefill_rows,
-                          uint32_t retain_slots) {
+static T4Runtime *make_rt_full(uint32_t pool_pages, uint32_t max_reqs,
+                               uint32_t max_pages_req, uint32_t token_budget,
+                               uint32_t max_prefill_rows,
+                               uint32_t max_mixed_prefill_rows,
+                               uint32_t retain_slots) {
     T4Config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.pool_pages = pool_pages;
     cfg.max_reqs = max_reqs;
     cfg.max_pages_req = max_pages_req;
-    cfg.token_budget = T4_TOKEN_BUDGET;
+    cfg.token_budget = token_budget;
     cfg.max_prefill_rows = max_prefill_rows;
+    cfg.max_mixed_prefill_rows = max_mixed_prefill_rows;
     cfg.retain_draft_slots = retain_slots;
     cfg.eos_token = 200020;
 
@@ -57,6 +60,13 @@ static T4Runtime *make_rt(uint32_t pool_pages, uint32_t max_reqs,
     CHECK(rt != NULL);
     CHECK(t4_runtime_init(rt, &cfg, arena, bytes) == 0);
     return rt;
+}
+
+static T4Runtime *make_rt(uint32_t pool_pages, uint32_t max_reqs,
+                          uint32_t max_pages_req, uint32_t max_prefill_rows,
+                          uint32_t retain_slots) {
+    return make_rt_full(pool_pages, max_reqs, max_pages_req, T4_TOKEN_BUDGET,
+                        max_prefill_rows, 0u, retain_slots);
 }
 
 static void free_rt(T4Runtime *rt) {
@@ -909,6 +919,200 @@ static void test_c16_and_c32_mixed_positions_join_leave(void) {
     printf("PASS: test_c16_and_c32_mixed_positions_join_leave\n");
 }
 
+static void test_separate_mixed_prefill_limit_late_arrival_and_budget(void) {
+    uint32_t prompt[1400];
+    uint32_t argmax[T4_TOKEN_BUDGET];
+    for (uint32_t i = 0; i < T4_TOKEN_BUDGET; i++)
+        argmax[i] = 400u + (i % 500u);
+
+    /* Part 1: Default (max_mixed_prefill_rows == 0) inherits max_prefill_rows identically. */
+    {
+        T4Runtime *rt = make_rt_full(2048u, 16u, 64u, T4_TOKEN_BUDGET, 256u, 0u, 16u);
+        CHECK(rt->cfg.max_prefill_rows == 256u && rt->cfg.max_mixed_prefill_rows == 0u);
+        for (uint32_t i = 0; i < 600u; i++) prompt[i] = 1000u + i;
+        int d0 = t4_admit_preloaded_decode(rt, prompt, 64u, 8u, 8u, 777u);
+        int p0 = t4_admit_request(rt, prompt, 600u, 4u, 8u, 0u);
+        CHECK(d0 >= 0 && p0 >= 0);
+        T4StepPlan pl;
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 1u && pl.n_decode_toks == 8u);
+        CHECK(pl.n_prefill_reqs == 1u && pl.n_prefill_toks == 256u);
+        CHECK(pl.m_valid == 264u && pl.m_pad == 320u); /* 264 rounds up to step-64 = 320 */
+        free_rt(rt);
+    }
+
+    /* Part 2: Separate limits (max_prefill_rows=512, max_mixed_prefill_rows=64):
+     *   - Cold prefill-only runs 512 / 512 / 176 exact rows.
+     *   - Late arrival while 1 decoder is active caps prefill to 64 (8+64=72, m_pad=80).
+     *   - Late arrival while 8 decoders are active caps prefill to 64 (64+64=128, m_pad=128).
+     *   - Once all decoders finish (EOS + release), remaining prefill widens back to 512! */
+    {
+        T4Runtime *rt = make_rt_full(4096u, 16u, 64u, T4_TOKEN_BUDGET, 512u, 64u, 16u);
+        T4StepPlan pl;
+        for (uint32_t i = 0; i < 1200u; i++) prompt[i] = 20000u + i;
+        int s0 = t4_admit_request(rt, prompt, 1200u, 8u, 8u, 0u);
+        CHECK(s0 >= 0);
+
+        /* Prefill-only chunks: 512, 512, 176 */
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_toks == 0u && pl.n_prefill_toks == 512u);
+        CHECK(pl.m_valid == 512u && pl.m_pad == 512u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_toks == 0u && pl.n_prefill_toks == 512u);
+        CHECK(pl.m_valid == 512u && pl.m_pad == 512u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_toks == 0u && pl.n_prefill_toks == 176u);
+        CHECK(pl.m_valid == 176u && pl.m_pad == 176u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+        CHECK(rt->seqs[s0].state == T4_SEQ_DECODING);
+
+        /* Late arrival while 1 sequence is decoding -> capped to max_mixed_prefill_rows=64! */
+        for (uint32_t i = 0; i < 700u; i++) prompt[i] = 30000u + i;
+        int late = t4_admit_request(rt, prompt, 700u, 4u, 8u, 0u);
+        CHECK(late >= 0);
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 1u && pl.n_decode_toks == 8u);
+        CHECK(pl.n_prefill_reqs == 1u && pl.n_prefill_toks == 64u);
+        CHECK(pl.m_valid == 72u && pl.m_pad == 80u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        /* Add 7 more decoding sequences (8 total = 64 decode rows) -> still 64 prefill rows! */
+        int decs[8];
+        decs[0] = s0;
+        for (uint32_t i = 1u; i < 8u; i++) {
+            for (uint32_t k = 0; k < 16u; k++) prompt[k] = 40000u + i * 100u + k;
+            decs[i] = t4_admit_preloaded_decode(rt, prompt, 32u + i * 16u, 8u, 8u, 500u + i);
+            CHECK(decs[i] >= 0);
+        }
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 8u && pl.n_decode_toks == 64u);
+        CHECK(pl.n_prefill_reqs == 1u && pl.n_prefill_toks == 64u);
+        CHECK(pl.m_valid == 128u && pl.m_pad == 128u);
+        /* Force EOS on all 8 decoders so next step returns to prefill-only mode. */
+        for (uint32_t h = 0; h < pl.n_head; h++)
+            argmax[h] = rt->cfg.eos_token;
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+        for (uint32_t i = 0; i < 8u; i++) {
+            CHECK(rt->seqs[decs[i]].state == T4_SEQ_FINISHED);
+            CHECK(t4_release_finished(rt, (uint32_t)decs[i]) == 0);
+        }
+        for (uint32_t i = 0; i < T4_TOKEN_BUDGET; i++)
+            argmax[i] = 400u + (i % 500u);
+
+        /* Remaining 700 - 128 = 572 tokens immediately widen back up to max_prefill_rows=512! */
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 0u && pl.n_decode_toks == 0u);
+        CHECK(pl.n_prefill_reqs == 1u && pl.n_prefill_toks == 512u);
+        CHECK(pl.m_valid == 512u && pl.m_pad == 512u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 0u && pl.n_prefill_toks == 60u);
+        CHECK(pl.m_valid == 60u && pl.m_pad == 64u);
+        argmax[0] = rt->cfg.eos_token;
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+        CHECK(rt->seqs[late].state == T4_SEQ_FINISHED);
+        CHECK(t4_release_finished(rt, (uint32_t)late) == 0);
+        CHECK(rt->full_pool.alloc_count == rt->radix.live_nodes);
+        free_rt(rt);
+    }
+
+    /* Part 3: Budget clamps (tight token_budget=256 and full token_budget=1024) + mixed > prefill_only. */
+    argmax[0] = 400u;
+    {
+        /* Tight token_budget=256, max_prefill_rows=256, max_mixed_prefill_rows=128:
+         * 24 decoders (192 rows) + late arrival -> prefill clamped to 256 - 192 = 64!
+         * 32 decoders (256 rows) + late arrival -> rem_budget=0 -> prefill=0! */
+        T4Runtime *rt = make_rt_full(4096u, 36u, 32u, 256u, 256u, 128u, 36u);
+        T4StepPlan pl;
+        int decs[32];
+        for (uint32_t i = 0; i < 24u; i++) {
+            for (uint32_t k = 0; k < 16u; k++) prompt[k] = 50000u + i * 100u + k;
+            decs[i] = t4_admit_preloaded_decode(rt, prompt, 32u + i * 8u, 8u, 8u, 600u + i);
+            CHECK(decs[i] >= 0);
+        }
+        for (uint32_t i = 0; i < 300u; i++) prompt[i] = 60000u + i;
+        int pf = t4_admit_request(rt, prompt, 300u, 4u, 8u, 0u);
+        CHECK(pf >= 0);
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 24u && pl.n_decode_toks == 192u);
+        CHECK(pl.n_prefill_reqs == 1u && pl.n_prefill_toks == 64u);
+        CHECK(pl.m_valid == 256u && pl.m_pad == 256u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        for (uint32_t i = 24u; i < 32u; i++) {
+            for (uint32_t k = 0; k < 16u; k++) prompt[k] = 50000u + i * 100u + k;
+            decs[i] = t4_admit_preloaded_decode(rt, prompt, 32u + i * 8u, 8u, 8u, 600u + i);
+            CHECK(decs[i] >= 0);
+        }
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 32u && pl.n_decode_toks == 256u);
+        CHECK(pl.n_prefill_reqs == 0u && pl.n_prefill_toks == 0u);
+        CHECK(pl.m_valid == 256u && pl.m_pad == 256u);
+        free_rt(rt);
+    }
+
+    {
+        /* Full token_budget=1024, max_prefill_rows=1024, max_mixed_prefill_rows=256:
+         * 16 decoders (128 rows) + 2 late prefills (600 toks each) -> 128 + 256 = 384 exact rows.
+         * Then raise max_mixed_prefill_rows=1024 -> clamped to 1024 - 128 = 896 exact rows! */
+        T4Runtime *rt = make_rt_full(8192u, 32u, 64u, T4_TOKEN_BUDGET, 1024u, 256u, 32u);
+        T4StepPlan pl;
+        for (uint32_t i = 0; i < 16u; i++) {
+            for (uint32_t k = 0; k < 16u; k++) prompt[k] = 70000u + i * 100u + k;
+            int ds = t4_admit_preloaded_decode(rt, prompt, 64u + i * 16u, 8u, 8u, 700u + i);
+            CHECK(ds >= 0);
+        }
+        for (uint32_t k = 0; k < 600u; k++) prompt[k] = 80000u + k;
+        int pf0 = t4_admit_request(rt, prompt, 600u, 4u, 8u, 0u);
+        for (uint32_t k = 0; k < 600u; k++) prompt[k] = 90000u + k;
+        int pf1 = t4_admit_request(rt, prompt, 600u, 4u, 8u, 0u);
+        CHECK(pf0 >= 0 && pf1 >= 0);
+
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 16u && pl.n_decode_toks == 128u);
+        CHECK(pl.n_prefill_toks == 256u);
+        CHECK(pl.m_valid == 384u && pl.m_pad == 384u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        /* Remaining prefill: 344 + 600 = 944 > rem_budget(896). With mixed cap=1024 -> exact 896! */
+        rt->cfg.max_mixed_prefill_rows = 1024u;
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_reqs == 16u && pl.n_decode_toks == 128u);
+        CHECK(pl.n_prefill_toks == 896u);
+        CHECK(pl.m_valid == 1024u && pl.m_pad == 1024u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+        free_rt(rt);
+    }
+
+    {
+        /* max_mixed_prefill_rows > max_prefill_rows (256 pf_only, 512 mixed):
+         * prefill-only takes exact 256, mixed with 1 decoder takes exact 8 + 512 = 520 (m_pad=576). */
+        T4Runtime *rt = make_rt_full(4096u, 16u, 64u, T4_TOKEN_BUDGET, 256u, 512u, 16u);
+        T4StepPlan pl;
+        for (uint32_t k = 0; k < 1000u; k++) prompt[k] = 95000u + k;
+        int pf = t4_admit_request(rt, prompt, 1000u, 4u, 8u, 0u);
+        CHECK(pf >= 0);
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_toks == 0u && pl.n_prefill_toks == 256u);
+        CHECK(pl.m_valid == 256u && pl.m_pad == 256u);
+        CHECK(t4_complete_step(rt, &pl, argmax) == 0);
+
+        int d0 = t4_admit_preloaded_decode(rt, prompt, 64u, 8u, 8u, 888u);
+        CHECK(d0 >= 0);
+        CHECK(t4_build_step(rt, &pl) == 0);
+        CHECK(pl.n_decode_toks == 8u && pl.n_prefill_toks == 512u);
+        CHECK(pl.m_valid == 520u && pl.m_pad == 576u);
+        free_rt(rt);
+    }
+
+    printf("PASS: test_separate_mixed_prefill_limit_late_arrival_and_budget\n");
+}
+
 int main(void) {
     test_c4_mixed_positions_tiles_and_permutation();
     test_shared_prefix_cow_and_tail_overlap_guard();
@@ -920,6 +1124,7 @@ int main(void) {
     test_same_step_preempt_readmit_and_repeat_preemption();
     test_synthetic_acceptance_and_radix_branch_preserve();
     test_c16_and_c32_mixed_positions_join_leave();
-    printf("ALL 10 T4 CPU SPECIFICATION TESTS PASSED\n");
+    test_separate_mixed_prefill_limit_late_arrival_and_budget();
+    printf("ALL 11 T4 CPU SPECIFICATION TESTS PASSED\n");
     return 0;
 }

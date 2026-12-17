@@ -606,7 +606,7 @@ int main(void) {
     }
 
     /* Init T4Runtime (pool=256 pages, max_reqs=8, max_pages_req=64) */
-    T4Config rcfg = {256u, 8u, 64u, 256u, 128u, 16u, 200020u};
+    T4Config rcfg = {256u, 8u, 64u, 256u, 128u, 16u, 200020u, 0u};
     size_t arena_sz = t4_runtime_arena_bytes(&rcfg);
     void *arena = calloc(1, arena_sz);
     CHECK(arena != NULL);
@@ -1194,7 +1194,7 @@ int main(void) {
      * 32->16->1->32->8->16 join/leave transitions, and 16/32-seq batched draft (4 and 8 Markov launches)
      * with ds_ib_cache replay under mprotect(PROT_READ)! */
     {
-        T4Config rcfg32 = {49152u, 32u, 1200u, 1024u, 512u, 64u, 200020u};
+        T4Config rcfg32 = {49152u, 32u, 1200u, 1024u, 512u, 64u, 200020u, 0u};
         size_t arena32_sz = t4_runtime_arena_bytes(&rcfg32);
         void *arena32 = calloc(1, arena32_sz);
         CHECK(arena32 != NULL);
