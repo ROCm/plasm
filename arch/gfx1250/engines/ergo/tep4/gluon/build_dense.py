@@ -22,6 +22,9 @@ SHAPES = {
     "l0dn": (8192, 8192, 3),
     "lmhead": (65536, 8192, 2),
     "router": (256, 8192, 2),
+    # DSpark drafter (TP4): SwiGLU gate/up interleaved (2 x 4096 a rank), down with the RS push
+    "dgu": (8192, 8192, 4),
+    "ddn": (8192, 4096, 3),
     # probes (experiments only): QKV N at shorter K
     "pk1536": (2560, 1536, 0),
     "pk3072": (2560, 3072, 0),
@@ -32,7 +35,7 @@ SHAPES = {
 def dense_args(shape, bm, bn, bk, nb, warps, split=1, wn=1, pf=0, epi=None, group_xcd=1):
     N, K, e = SHAPES[shape]
     e = e if epi is None else epi
-    out = {2: "fp32"}.get(e, "bf16")
+    out = {2: "fp32"}.get(e, "bf16")  # EPI 4 writes N / 2 bf16 columns
     return {
         "Y": Ptr(out),
         "X": Ptr("bf16"),
@@ -95,7 +98,9 @@ CASES = {
     "ergo_dense_l0up": ("l0up", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_l0dn": ("l0dn", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_lmhead": ("lmhead", 128, 128, 64, 4, 4, 1, 1, 0),
-    "ergo_dense_router": ("router", 64, 64, 64, 4, 4, 8, 1, 0),  # 10.4 us (64x128 s16: 15.7)
+    "ergo_dense_router": ("router", 64, 64, 64, 4, 4, 8, 1, 0),
+    "ergo_dense_draft_gateup": ("dgu", 64, 128, 128, 3, 4, 1, 1, 0),
+    "ergo_dense_draft_down": ("ddn", 128, 128, 64, 6, 4, 1, 1, 0),  # 10.4 us (64x128 s16: 15.7)
 }
 
 if __name__ == "__main__":

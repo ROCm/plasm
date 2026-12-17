@@ -13,6 +13,8 @@ Changes:
       0  bf16 store to Y                       (QKV until its fused epilogue exists)
       1  relu(y)^2 -> bf16 store to Y          (shared-expert up, layer-0 up)
       2  fp32 store to Y                       (LM head logits)
+      4  SwiGLU: W rows interleave gate and up (row 2j = gate j, row 2j + 1 = up j), so a tile's column
+         pairs are in-thread: Y[:, j] = bf16(silu(gate_j) * up_j), Y is [M, N / 2]  (DSpark gate/up)
       3  reduce-scatter push: row t goes to its owner o = t // R as row t - o R of
          Inbox_o (bf16, -0.0 turned into +0.0, plain stores: see boundary.py), the Lamport
          transport of boundary.py                (wo, shared-expert down, layer-0 down)
@@ -188,7 +190,22 @@ def _ergo_dense_gemm(
     if EPI == 1:
         acc = gl.maximum(acc, 0.0)
         acc = acc * acc
-    if EPI == 2:
+    if EPI == 4:
+        g, u = gl.split(gl.reshape(acc, [BLOCK_M, BLOCK_N // 2, 2]))
+        h = g / (1.0 + gl.exp(-g)) * u
+        HL: gl.constexpr = gl.BlockedLayout(
+            [1, 4],
+            [32 // (BLOCK_N // 8) if BLOCK_N // 8 < 32 else 1, min(32, BLOCK_N // 8)],
+            [num_warps, 1],
+            [1, 0],
+        )
+        hv = gl.convert_layout(h.to(gl.bfloat16), HL)
+        hr = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, HL))
+        hc = pid_n * (BLOCK_N // 2) + gl.arange(0, BLOCK_N // 2, layout=gl.SliceLayout(0, HL))
+        gl.store(
+            Y + hr.to(gl.int64)[:, None] * (N // 2) + hc[None, :], hv, mask=(hr < M)[:, None] & (hc < N // 2)[None, :]
+        )
+    elif EPI == 2:
         v = gl.convert_layout(acc, ST)
         gl.store(Y + rows.to(gl.int64)[:, None] * N + cols[None, :], v, mask=mask)
     elif EPI == 3:

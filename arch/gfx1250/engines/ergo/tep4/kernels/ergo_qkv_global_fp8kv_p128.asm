@@ -6,7 +6,7 @@
 ; selects the bank (the comment shows the real register).
 ; Source kernel : _ergo_qkv_gemm
 ; Compiled from : Gluon/Triton for gfx1250 wave32 (tag ergo_qkv_global_fp8kv_p128)
-; Constexprs    : N=2560, K=8192, HQ=16, HK=2, PAGE=128, ROPE=False, KV_FP8=True, BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, NUM_BUFFERS=6, SPLIT_K=3, GROUP_XCD=1, num_warps=4, WARP_N_BITS=1, PF_DIST=0
+; Constexprs    : N=2560, K=8192, HQ=16, HK=2, PAGE=128, ROPE=False, KV_FP8=True, NEOX=False, BLOCK_M=128, BLOCK_N=128, BLOCK_K=64, NUM_BUFFERS=6, SPLIT_K=3, GROUP_XCD=1, num_warps=4, WARP_N_BITS=1, PF_DIST=0
 ; Launch        : block_x=128, grid_x=num_programs*128, lds_bytes=221152, kernarg=128 B
 ; Registers     : vgpr=440 sgpr=107 sgpr_spills_to_vgpr_lanes=147
 ; Kernargs:

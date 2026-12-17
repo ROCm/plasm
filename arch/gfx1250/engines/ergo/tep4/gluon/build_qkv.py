@@ -7,7 +7,7 @@ from qkv_gemm import _ergo_qkv_gemm
 BUILD = paths.BUILD
 
 
-def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3):
+def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3, neox=False):
     kv = "fp8e4nv" if fp8 else "bf16"
     return {
         "QOut": Ptr("bf16"),
@@ -32,6 +32,7 @@ def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3):
         "PAGE": page,
         "ROPE": rope,
         "KV_FP8": fp8,
+        "NEOX": neox,
         "BLOCK_M": bm,
         "BLOCK_N": 128,
         "BLOCK_K": bk,
@@ -47,11 +48,12 @@ def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3):
 CASES = {
     "ergo_qkv_global_fp8kv_p128": (128, False, True),
     "ergo_qkv_swa_bf16kv_p64": (64, True, False),
+    "ergo_qkv_draft_bf16kv_p64": (64, True, False, True),  # DSpark drafter: neox RoPE, BF16 KV
 }
 
 if __name__ == "__main__":
-    for tag, (page, rope, fp8) in CASES.items():
-        a, w = qkv_args(page, rope, fp8)
+    for tag, (page, rope, fp8, *neox) in CASES.items():
+        a, w = qkv_args(page, rope, fp8, neox=bool(neox and neox[0]))
         try:
             _, s = compile_kernel(_ergo_qkv_gemm, a, num_warps=w, out_dir=BUILD, tag=tag)
             print_summary(s)

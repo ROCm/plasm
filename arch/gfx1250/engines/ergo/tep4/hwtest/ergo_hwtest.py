@@ -791,7 +791,7 @@ MOE_CFGS = (
 )
 
 
-DENSE = {  # kernel -> (N, K, epilogue): 0 bf16, 1 relu^2 bf16, 2 fp32, 3 reduce-scatter push to the owner inboxes
+DENSE = {  # kernel -> (N, K, epilogue): 0 bf16, 1 relu^2 bf16, 2 fp32, 3 reduce-scatter push, 4 SwiGLU (N / 2 out)
     "ergo_dense_qkv": (2560, 8192, 0),
     "ergo_dense_wo": (8192, 2048, 3),
     "ergo_dense_shup": (2048, 8192, 1),
@@ -800,6 +800,8 @@ DENSE = {  # kernel -> (N, K, epilogue): 0 bf16, 1 relu^2 bf16, 2 fp32, 3 reduce
     "ergo_dense_l0dn": (8192, 8192, 3),
     "ergo_dense_lmhead": (65536, 8192, 2),
     "ergo_dense_router": (256, 8192, 2),
+    "ergo_dense_draft_gateup": (8192, 8192, 4),
+    "ergo_dense_draft_down": (8192, 4096, 3),
 }
 
 
@@ -825,7 +827,7 @@ def test_dense(a, kname, rng, M=448, check_out=True):
         sp.buf("w", w)
     else:
         sp.buf("w", nbytes=N * K * 2, u16=0x3C00)
-    osz = M * N * (4 if epi == 2 else 2)
+    osz = M * N * (4 if epi == 2 else 2) // (2 if epi == 4 else 1)
     sp.buf("y", nbytes=osz, u16=SENT)
     for i in range(4):
         sp.buf(f"ib{i}", nbytes=R * N * 2, u16=SENT)
@@ -839,7 +841,7 @@ def test_dense(a, kname, rng, M=448, check_out=True):
         for i in range(4):
             sp.dump(f"ib{i}", np.uint16, (R, N))
     else:
-        sp.dump("y", np.float32 if epi == 2 else np.uint16, (M, N))
+        sp.dump("y", np.float32 if epi == 2 else np.uint16, (M, N // 2 if epi == 4 else N))
     if a.time:
         copies = max(2, -(-300_000_000 // (N * K * 2)))
         for c in range(1, copies):
@@ -857,6 +859,9 @@ def test_dense(a, kname, rng, M=448, check_out=True):
     ref = bf16_decode(x) @ bf16_decode(w).T
     if epi == 1:
         ref = np.maximum(ref, 0) ** 2
+    if epi == 4:  # interleaved gate (even rows of W) / up (odd rows)
+        g, u = ref[:, 0::2], ref[:, 1::2]
+        ref = g / (1 + np.exp(-g)) * u
     if epi == 3:
         got = np.concatenate([bf16_decode(out[f"ib{i}"]) for i in range(4)])
     elif epi == 2:
@@ -1035,16 +1040,18 @@ def test_router(a, rng, block_m=32, S=448, rank=1):
     return bool(ok and ok_ids and ok_tab)
 
 
-QKV = {  # kernel -> (page, rope, fp8 KV)
+QKV = {  # kernel -> (page, rope, fp8 KV[, neox RoPE])
     "ergo_qkv_global_fp8kv_p128": (128, False, True),
     "ergo_qkv_swa_bf16kv_p64": (64, True, False),
+    "ergo_qkv_draft_bf16kv_p64": (64, True, False, True),
 }
 
 
 def test_qkv(a, kname, rng, M=448, nb=64):
     """QKV projection + q/k RMSNorm (+ GPT-J RoPE) + paged KV write, against numpy (HF modeling_ergo math):
     the Q output, every written K/V element of the shuffled cache, and untouched cache rows."""
-    page, rope, fp8 = QKV[kname]
+    page, rope, fp8, *nx = QKV[kname]
+    neox = bool(nx and nx[0])
     HQ, HK, D, K_ = 16, 2, 128, 8192
     N = (HQ + 2 * HK) * D
     bm, bn, split = dense_geom(kname)
@@ -1095,10 +1102,14 @@ def test_qkv(a, kname, rng, M=448, nb=64):
     def rot(v):
         if not rope:
             return v
-        e, o = v[..., 0::2], v[..., 1::2]
         c, s_ = cos.astype(np.float64)[:, None, :], sin.astype(np.float64)[:, None, :]
         r = np.empty_like(v)
-        r[..., 0::2], r[..., 1::2] = e * c - o * s_, o * c + e * s_
+        if neox:  # pairs (i, i + D/2)
+            e, o = v[..., : D // 2], v[..., D // 2 :]
+            r[..., : D // 2], r[..., D // 2 :] = e * c - o * s_, o * c + e * s_
+        else:  # GPT-J pairs (2i, 2i + 1)
+            e, o = v[..., 0::2], v[..., 1::2]
+            r[..., 0::2], r[..., 1::2] = e * c - o * s_, o * c + e * s_
         return bf16_round(r)
 
     q_ref = rot(norm(y[:, :HQ], qn))

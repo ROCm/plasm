@@ -54,6 +54,12 @@ from SGLang `sharded_accept_hip.py`; random numbers from a hash of (seed, row, t
 ranks. Not yet: top-p on the target; fusing the stats into the LM head epilogue (the stats pass re-reads the
 fp32 logits, ~150 MB a rank at c = 64).
 
+DSpark drafter pieces (C, T): `ergo_qkv_draft_bf16kv_p64` (drafter QKV: q/k norm, neox RoPE, BF16 KV; the
+drafter's per-GPU shapes equal the target's), `ergo_dense_draft_gateup` (EPI 4 SwiGLU, gate/up rows
+interleaved, 45 us at S = 448), `ergo_dense_draft_down` (RS push, 23 us); o_proj = `ergo_dense_wo`. Missing:
+fc + hidden_norm + context K/V injection, drafter attention (window 32768), draft head (Markov + confidence +
+sequential sampling).
+
 DSpark capture: `ergo_boundary_moe_cap` (the MoE boundary that also stores bf16(residual) of its owned rows;
 use it for layers 1, 16, 31, 46, 61, as SGLang's ergo.py `aux.append(res)`; C, T).
 

@@ -5,7 +5,8 @@ attention prologue math fused into its epilogue. One 128-column tile is one head
 Epilogue (HF transformers modeling_ergo.py / SGLang ergo.py):
   y = bf16(x W^T)                                  (nn.Linear output)
   q, k heads: y = bf16(rmsnorm(y) * w)             (per head over 128, fp32 weight used as is, eps 1e-12)
-              ROPE (sliding-window layers): GPT-J interleaved pairs (2i, 2i+1),
+              ROPE (sliding-window layers): GPT-J interleaved pairs (2i, 2i+1) (NEOX: pairs (i, i + 64), the
+              DSpark drafter's style),
               y' = (y_2i c_i - y_2i+1 s_i, y_2i+1 c_i + y_2i s_i), cos/sin of position x theta^(-2i/128)
               given per row (Cos, Sin [S, 64] fp32, computed in float64: fp32 angles drift ~0.06 rad at
               1M tokens); global layers are NoPE with no extra scale (global_attention_scale is null)
@@ -49,6 +50,7 @@ def _ergo_qkv_gemm(
     PAGE: gl.constexpr,
     ROPE: gl.constexpr,
     KV_FP8: gl.constexpr,
+    NEOX: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
@@ -191,15 +193,24 @@ def _ergo_qkv_gemm(
         nw = gl.where(hd < HQ, gl.load(QNormW + cols), gl.load(KNormW + cols))
         y = (y * gl.rsqrt(gl.sum(y * y, axis=1) / D + EPS)[:, None] * nw[None, :]).to(gl.bfloat16).to(gl.float32)
         if ROPE:
-            # pairs (2i, 2i+1) are in one thread (4 contiguous columns a lane): split, rotate, join
-            ye, yo = gl.split(gl.reshape(y, [BLOCK_M, D // 2, 2]))
+            # GPT-J pairs (2i, 2i+1) are in one thread (4 contiguous columns a lane): split, rotate, join.
+            # NEOX (DSpark drafter): pairs (i, i + 64), the halves of the head
+            if NEOX:
+                L3: gl.constexpr = gl.BlockedLayout([1, 2, 2], [1, 32, 1], [num_warps, 1, 1], [2, 1, 0])
+                y3 = gl.convert_layout(gl.permute(gl.reshape(y, [BLOCK_M, 2, D // 2]), [0, 2, 1]), L3)
+                ye, yo = gl.split(y3)
+            else:
+                ye, yo = gl.split(gl.reshape(y, [BLOCK_M, D // 2, 2]))
             LH: gl.constexpr = gl.BlockedLayout([1, 2], [1, 32], [num_warps, 1], [1, 0])
             hr = pid_m * BLOCK_M + gl.arange(0, BLOCK_M, layout=gl.SliceLayout(1, LH))
             hc = gl.arange(0, D // 2, layout=gl.SliceLayout(0, LH))
             cs = hr[:, None] * (D // 2) + hc[None, :]
             c = gl.convert_layout(gl.load(Cos + cs, mask=(hr < M)[:, None], other=1.0), ye.type.layout)
             s = gl.convert_layout(gl.load(Sin + cs, mask=(hr < M)[:, None], other=0.0), ye.type.layout)
-            y = gl.reshape(gl.join(ye * c - yo * s, yo * c + ye * s), [BLOCK_M, D])
+            if NEOX:
+                y = gl.reshape(gl.permute(gl.join(ye * c - yo * s, yo * c + ye * s), [0, 2, 1]), [BLOCK_M, D])
+            else:
+                y = gl.reshape(gl.join(ye * c - yo * s, yo * c + ye * s), [BLOCK_M, D])
             y = gl.convert_layout(y, LE).to(gl.bfloat16).to(gl.float32)
     mask = rmask[:, None] & (cols[None, :] < D)
     if hd < HQ:
