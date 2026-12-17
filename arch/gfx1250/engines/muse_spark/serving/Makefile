@@ -101,12 +101,17 @@ CB_BINS   := \
 	$(BUILD)/k_cb_gqa_splitkv_merge_bf16.bin \
 	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_bf16_m64_n64_ab_rs.bin \
+	$(BUILD)/k_cb_gemm_bf16_big_ab.bin \
+	$(BUILD)/k_cb_gemm_bf16_big_ab_rs.bin \
 	$(BUILD)/k_cb_gemm_bf16_m64_n64_tdm.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_tdm.bin \
 	$(BUILD)/k_cb_moe_bucket_m32.bin \
 	$(BUILD)/k_cb_moe_gu_mxfp4_m32_persist.bin \
 	$(BUILD)/k_cb_moe_dn_mxfp4_m32_persist.bin \
+	$(BUILD)/k_cb_moe_bucket_m64.bin \
+	$(BUILD)/k_cb_moe_gu_mxfp4_m64_persist.bin \
+	$(BUILD)/k_cb_moe_dn_mxfp4_h64_persist.bin \
 	$(BUILD)/k_cb_df_dyn_conv_res_rmsnorm_fp8.bin \
 	$(BUILD)/k_cb_df_gqa_128_wmma_splitkv.bin \
 	$(BUILD)/k_cb_df_gqa_splitkv_merge_fp8.bin \
@@ -116,6 +121,10 @@ CB_BINS   := \
 	$(BUILD)/k_cb_split_rtr_router_push_ag_bf16.bin \
 	$(BUILD)/k_cb_qkvg_rope_paged_kv_fp8.bin \
 	$(BUILD)/k_cb_gqa_mixed_splitkv_fp8.bin \
+	$(BUILD)/k_cb_gqa_extend_fp8.bin \
+	$(BUILD)/k_cb_gqa_extend_pk4_fp8.bin \
+	$(BUILD)/k_cb_gqa_splitkv_merge_par_bf16.bin \
+	$(BUILD)/k_cb_gqa_decode_shkv_fp8.bin \
 	$(BUILD)/k_cb_lamp_bcast8k_bf16.bin \
 	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_bf16.bin \
 	$(BUILD)/k_cb_lamp_ar1hop_8k_f32.bin \
@@ -179,6 +188,10 @@ $(BUILD)/k_gqa_mixed_batch_wmma_bf16.bin: kernels/k_gqa_mixed_batch_wmma_bf16.as
 
 $(BUILD)/k_lmhead_reduce_softcap_argmax_fsm.bin: kernels/k_lmhead_reduce_softcap_argmax_fsm.asm | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
+
+# Bit-exact PK4 extend kernel (32-key steps)
+$(BUILD)/k_cb_gqa_extend_pk4_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
+	$(NASM) $(KFLAGS) -DP7X_NO_K64 $< -o $@
 
 $(BUILD)/k_cb_df_top1_fp8.bin: kernels/k_cb_gemm_fp8_m64_n128_tdm.asm kernels/df_top1_epilogue.inc kernels/df_top1.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) -DDF_TOP1 $< -o $@
