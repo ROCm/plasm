@@ -3788,10 +3788,15 @@ sv_cb_run_engine:
     mov     eax, [rbx + CbReqState.conn_idx]
     imul    rax, rax, ConnMeta_size
     lea     rdi, [sv_conns + rax]
+    ; Keep the response counters from the original prefill. Draft context
+    ; lookup uses the latest scheduler prefix, which may include output.
+    test    dword [rbp + SchedReq.flags], REQ_FLAG_PREEMPTED
+    jnz     .ids_header
     mov     ecx, [rbp + SchedReq.radix_hit_pages]
     shl     ecx, KV_PAGE_SHIFT
     mov     [rdi + ConnMeta.radix_hit_toks], ecx
     mov     [rbx + CbReqState.skip_toks], ecx
+.ids_header:
     mov     rsi, rbx
     call    sv_cb_send_sse_hdr
 
@@ -4067,7 +4072,8 @@ sv_cb_run_engine:
     cmp     qword [g_dflash2_dir], 0
     je      .proc_next
     mov     edi, r13d
-    mov     esi, [rbx + CbReqState.skip_toks]
+    mov     esi, [rbp + SchedReq.radix_hit_pages]
+    shl     esi, KV_PAGE_SHIFT
     call    sv_df_find_donor        ; rax = packed_slot, edx = req_ring_begin
     mov     ecx, [rsp + 12]
     mov     [sv_cb_df_cur_toks + rcx*4], r15d
@@ -4278,7 +4284,8 @@ sv_cb_run_engine:
     cmp     qword [g_dflash2_dir], 0
     je      .proc_next
     mov     edi, r13d
-    mov     esi, [rbx + CbReqState.skip_toks]
+    mov     esi, [rbp + SchedReq.radix_hit_pages]
+    shl     esi, KV_PAGE_SHIFT
     call    sv_df_find_donor        ; rax = packed_slot, edx = req_ring_begin
     mov     ecx, [rsp + 12]
 %ifdef MS_SPX_TP4
