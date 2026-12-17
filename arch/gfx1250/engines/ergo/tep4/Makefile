@@ -3,7 +3,7 @@
 #
 #   make [all]    assemble kernels/*.asm -> build/<name>.bin
 #   make verify   plasm's static verifier on every image, for gfx1250
-#   make parity   every image is byte-identical to the compiler's (kernels/SHA256SUMS); fails by
+#   make parity   every image matches kernels/SHA256SUMS (compiler output + regen.sh xcnt fixes); fails by
 #                 design once a kernel is hand-edited
 #   make krun     build/krun, the spec-driven kernel runner (arch/gfx1250/tools/krun)
 #   make hwtest   on-device tests against numpy references (gfx1250 host with /dev/kfd)
@@ -40,7 +40,7 @@ verify: $(BINS)
 
 parity: $(BINS)
 	@cd $(BUILD) && sha256sum -c --quiet $(CURDIR)/kernels/SHA256SUMS && \
-	  echo "parity OK: $(words $(BINS)) images byte-identical to the compiler's"
+	  echo "parity OK: $(words $(BINS)) images match kernels/SHA256SUMS (compiler output + xcnt fixes)"
 
 $(BUILD)/kfd_mgpu.o: $(RT)/kfd_mgpu.asm $(RT)/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@

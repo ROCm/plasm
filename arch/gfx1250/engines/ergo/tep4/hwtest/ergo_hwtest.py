@@ -160,7 +160,7 @@ class Spec:
         else:
             self.lines.append(f"buf {name} {nbytes} zero")
 
-    def dispatch(self, kname, bins, grid, args, time=None):
+    def dispatch(self, kname, bins, grid, args, time=None, rotate=None):
         k = kernel_iface(kname)
         self.lines += [
             f"kernel {Path(bins) / (kname + '.bin')}",
@@ -186,6 +186,8 @@ class Spec:
                 if key[3:] not in ("GLOBAL_SCRATCH", "PROFILE_SCRATCH"):
                     raise KeyError(f"{kname}: no value for kernarg {key[3:]}")
                 self.lines.append(f"arg {k[key]} null")
+        for a, names in (rotate or {}).items():  # ptr arg cycles through buffers, one per timed dispatch
+            self.lines.append(f"rotate {k[f'KA_{a.upper()}']} " + " ".join(names))
         self.lines.append("run")
         if time:
             self.lines.append(f"time {time[0]} {time[1]}")
@@ -216,13 +218,20 @@ class Spec:
         return out
 
 
-def check(name, got, ref, atol, rtol):
+def check(name, got, ref, atol, rtol, flips=None):
+    """flips = (n, atol2): also pass when at most n elements miss atol but stay within atol2 (bf16 rounding-tie
+    flips of an intermediate: the GPU's approximate sqrt/rcp moves a value across a bf16 rounding boundary)."""
     got = np.asarray(got, np.float64)
     ref = np.asarray(ref, np.float64)
     err = np.abs(got - ref)
     bad = ~(err <= atol + rtol * np.abs(ref))  # NaN counts as bad
     ok = not bad.any()
-    print(f"  {'PASS' if ok else 'FAIL'} {name}: max_abs={np.nanmax(err):.4g} bad={int(bad.sum())}/{bad.size}")
+    note = ""
+    if not ok and flips is not None:
+        far = ~(err <= flips[1] + rtol * np.abs(ref))
+        if int(bad.sum()) <= flips[0] and not far.any():
+            ok, note = True, f" ({int(bad.sum())} bf16 rounding-tie flips within {flips[1]:g})"
+    print(f"  {'PASS' if ok else 'FAIL'} {name}: max_abs={np.nanmax(err):.4g} bad={int(bad.sum())}/{bad.size}{note}")
     return ok
 
 
@@ -422,7 +431,7 @@ def test_boundary(a, rng, has_shared, my_rank, R=112):
     if out is None:
         return True
     tag = f"{name} rank {my_rank}"
-    ok = check(f"{tag} residual", out["res"], rr, 1e-4, 1e-4)
+    ok = check(f"{tag} residual", out["res"], rr, 1e-4, 1e-4, flips=(16, 1e-2) if has_shared else None)
     rows = slice(my_rank * R, (my_rank + 1) * R)
     for i in range(4):
         ok &= check(f"{tag} next input -> x buffer {i}", bf16_decode(out[f"xg{i}"][rows]), xr, 1e-2, 0.01)
@@ -578,8 +587,27 @@ def perf_moe(a, cfg, rng, S, n_local=64):
     sp.buf("x", nbytes=S * H, fill=0x38)  # e4m3 1.0
     sp.buf("xs", nbytes=S * H // 32, fill=0x7F)
     for n, nn, kk in (("wu", I_DIM, H), ("wd", H, I_DIM)):
-        sp.buf(n, nbytes=n_local * nn * kk // 2, fill=0x22)  # e2m1 1.0, 1.0
-        sp.buf(n + "s", nbytes=n_local * nn * kk // 32, fill=0x7A)
+        if a.rand_weights:  # random bits: constant fills may be compressed by the memory system
+            sp.buf(n, rng.integers(0, 256, n_local * nn * kk // 2, dtype=np.uint8))
+            sp.buf(n + "s", rng.integers(0x76, 0x7F, n_local * nn * kk // 32, dtype=np.uint8))
+            for c in range(1, a.wcopies):  # same bytes at other addresses (MALL is address-tagged)
+                for nm, nb in ((n, n_local * nn * kk // 2), (n + "s", n_local * nn * kk // 32)):
+                    sp.lines.append(f"buf {nm}{c} {nb} file {sp.dir / (nm + '.in')}")
+        else:
+            for c in range(a.wcopies):
+                sfx = str(c) if c else ""
+                sp.buf(n + sfx, nbytes=n_local * nn * kk // 2, fill=0x22)  # e2m1 1.0, 1.0
+                sp.buf(n + "s" + sfx, nbytes=n_local * nn * kk // 32, fill=0x7A)
+    rot = (
+        (
+            lambda n: {
+                "w": [n] + [f"{n}{c}" for c in range(1, a.wcopies)],
+                "ws": [n + "s"] + [f"{n}s{c}" for c in range(1, a.wcopies)],
+            }
+        )
+        if a.wcopies > 1
+        else (lambda n: None)
+    )
     sp.buf("tile_e", np.array(tile_e + [-1] * (max_tiles - n_tiles), np.int32))
     sp.buf("tile_tok", np.array(tile_tok + [-1] * ((max_tiles - n_tiles) * bm), np.int32))
     sp.buf("meta", np.array([n_tiles, 0, 0, 0], np.int32))
@@ -598,6 +626,7 @@ def perf_moe(a, cfg, rng, S, n_local=64):
         [max_tiles * (I_DIM // bn)],
         dict(y="inter", ys="inter_s", x="x", xs="xs", w="wu", ws="wus", **common),
         (5, 100),
+        rot("wu"),
     )
     sp.dispatch(
         f"ergo_moe_dn_{cfg}",
@@ -605,6 +634,7 @@ def perf_moe(a, cfg, rng, S, n_local=64):
         [max_tiles * (H // bn)],
         dict(y="y", x="inter", xs="inter_s", w="wd", ws="wds", **common),
         (5, 100),
+        rot("wd"),
     )
     inb = {f"inbox{i}": "inbox" for i in range(4)} | {f"sinbox{i}": "inbox" for i in range(4)}
     sp.dispatch(
@@ -766,6 +796,10 @@ def main():
     ap.add_argument("--keep", help="work directory to keep (default: a temporary one, removed)")
     ap.add_argument("--dry-run", action="store_true", help="inputs, references and specs only")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--wcopies", type=int, default=1, help="perf_moe: weight copies rotated per dispatch (4 beats the 256 MB MALL)"
+    )
+    ap.add_argument("--rand-weights", action="store_true", help="perf_moe: random weight bytes, not fills")
     a = ap.parse_args()
     a.krun = Path(a.krun or Path(a.build) / "krun")
     a.work = Path(a.keep) if a.keep else Path(tempfile.mkdtemp(prefix="ergo_hwtest_"))

@@ -50,6 +50,10 @@ if [[ " $steps " == *" import "* ]]; then
     n=$(basename "$d" .dd.asm)
     cp "$P/$n.asm" "$P/$n.inc" "$TEP4/kernels/"
   done
-  (cd "$P" && sha256sum ergo_*.bin) > "$TEP4/kernels/SHA256SUMS"
+  # the compiler omits s_wait_xcnt after async-to-LDS loads (hangs on MI455X): fix before hashing, so
+  # SHA256SUMS is compiler output + these waits and `make parity` still means "no hand edits since regen"
+  python3 "$TOOLS/xcnt_fix.py" --fix "$TEP4"/kernels/ergo_*.asm
+  make -C "$TEP4" -s all
+  (cd "$TEP4/build" && sha256sum ergo_*.bin) > "$TEP4/kernels/SHA256SUMS"
   make -C "$TEP4" -s parity verify OBJDUMP="$LLVM/llvm-objdump"
 fi

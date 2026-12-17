@@ -24,6 +24,9 @@
  *   time <warmup> <iters>                back-to-back dispatches (iters <= 4000), then wait;
  *                                        prints wall time a dispatch (includes dispatch overhead)
  *   dump <name> <path>                   write a buffer to a file
+ *   rotate <off> <buf> <buf> ...         ptr arg at <off> cycles through the buffers, one per
+ *                                        dispatch of 'time' (defeats the MALL for weight streams);
+ *                                        cleared by 'kargs'
  *
  * Exit status: 0 ok, 1 spec or I/O error, 2 GPU timeout.
  */
@@ -39,6 +42,7 @@
 #include <unistd.h>
 
 extern int64_t kfd_mgpu_init(int n_gpus);
+extern void kfd_mgpu_set_gpu_base(uint32_t base);
 extern void *kfd_mgpu_alloc_vram(int gpu, uint64_t size, uint32_t flags);
 extern int64_t kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
                                 uint32_t lds_bytes);
@@ -67,15 +71,27 @@ static uint32_t ka_off;
 static void *cur_kern;
 static uint32_t block_x, grid[3] = {1, 1, 1}, lds, kargs;
 static uint8_t ka_tmpl[KA_MAX];
+#define MAX_ROT 4
+#define MAX_ROT_BUFS 12
+struct rot { uint32_t off, n; uint64_t va[MAX_ROT_BUFS]; };
+static struct rot rots[MAX_ROT];
+static int n_rots;
 
 static void die(const char *msg, const char *arg) {
     fprintf(stderr, "krun: line %d: %s%s%s\n", line_no, msg, arg ? ": " : "", arg ? arg : "");
     exit(1);
 }
 
+/* PLASM_GPU_BASE=k: logical GPU 0 is physical GPU k (skips GPUs below k, e.g. a wedged GPU 0). */
+static void apply_gpu_base(void) {
+    const char *b = getenv("PLASM_GPU_BASE");
+    if (b && *b) kfd_mgpu_set_gpu_base((uint32_t)strtoul(b, NULL, 0));
+}
+
 static void open_gpu(void) {
     if (gpu >= 0) return;
     gpu = 0;
+    apply_gpu_base();
     if (kfd_mgpu_init(1) < 0) die("kfd_mgpu_init failed", NULL);
 }
 
@@ -157,12 +173,13 @@ static double now_us(void) {
     return ts.tv_sec * 1e6 + ts.tv_nsec * 1e-3;
 }
 
-static void enqueue_one(void) {
+static void enqueue_one(uint64_t iter) {
     if (!cur_kern || !block_x) die("run before kernel/block", NULL);
     uint32_t sz = (kargs + 63) & ~63u;
     if (ka_off + sz > KA_ARENA) ka_off = 0; /* every earlier dispatch has been waited for */
     uint8_t *ka = ka_arena + ka_off;
     memcpy(ka, ka_tmpl, kargs);
+    for (int r = 0; r < n_rots; r++) memcpy(ka + rots[r].off, &rots[r].va[iter % rots[r].n], 8);
     ka_off += sz;
     __sync_synchronize();
     kfd_mgpu_enqueue(gpu, cur_kern, ka, grid[0] * block_x, block_x, lds);
@@ -224,14 +241,15 @@ int main(int argc, char **argv) {
         line_no++;
         char *hash = strchr(line, '#');
         if (hash) *hash = 0;
-        char *tok[8];
+        char *tok[16];
         int nt = 0;
-        for (char *t = strtok(line, " \t\r\n"); t && nt < 8; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
+        for (char *t = strtok(line, " \t\r\n"); t && nt < 16; t = strtok(NULL, " \t\r\n")) tok[nt++] = t;
         if (!nt) continue;
         const char *d = tok[0];
         if (!strcmp(d, "gpu")) {
             if (gpu >= 0) die("gpu must come first", NULL);
             gpu = (int)parse_u64(nt > 1 ? tok[1] : NULL);
+            apply_gpu_base();
             if (kfd_mgpu_init(gpu + 1) < 0) die("kfd_mgpu_init failed", NULL);
             continue;
         }
@@ -281,12 +299,13 @@ int main(int argc, char **argv) {
             kargs = (uint32_t)parse_u64(nt > 1 ? tok[1] : NULL);
             if (kargs > KA_MAX) die("kargs too large", tok[1]);
             memset(ka_tmpl, 0, sizeof(ka_tmpl));
+            n_rots = 0;
         } else if (!strcmp(d, "arg")) {
             set_arg(tok, nt);
         } else if (!strcmp(d, "run")) {
             kfd_mgpu_set_grid_yz(grid[1], grid[2]);
             double t0 = now_us();
-            enqueue_one();
+            enqueue_one(0);
             wait_all("run");
             kfd_mgpu_set_grid_yz(1, 1);
             printf("run line %d: grid %u x %u x %u, block %u: %.1f us (incl. dispatch + sync)\n", line_no,
@@ -295,15 +314,24 @@ int main(int argc, char **argv) {
             uint64_t warm = parse_u64(nt > 1 ? tok[1] : NULL), iters = parse_u64(nt > 2 ? tok[2] : NULL);
             if (!iters || warm > MAX_ITERS || iters > MAX_ITERS) die("time iterations out of range", NULL);
             kfd_mgpu_set_grid_yz(grid[1], grid[2]);
-            for (uint64_t i = 0; i < warm; i++) enqueue_one();
+            for (uint64_t i = 0; i < warm; i++) enqueue_one(i);
             wait_all("warmup");
             double t0 = now_us();
-            for (uint64_t i = 0; i < iters; i++) enqueue_one();
+            for (uint64_t i = 0; i < iters; i++) enqueue_one(warm + i);
             wait_all("time");
             double dt = now_us() - t0;
             kfd_mgpu_set_grid_yz(1, 1);
             printf("time line %d: %.2f us a dispatch over %llu back-to-back dispatches\n", line_no,
                    dt / (double)iters, (unsigned long long)iters);
+        } else if (!strcmp(d, "rotate")) {
+            if (nt < 4) die("rotate needs <off> and at least 2 buffers", NULL);
+            if (n_rots == MAX_ROT) die("too many rotate directives", NULL);
+            if (nt - 2 > MAX_ROT_BUFS) die("too many rotate buffers", NULL);
+            struct rot *r = &rots[n_rots++];
+            r->off = (uint32_t)parse_u64(tok[1]);
+            if (r->off + 8 > kargs) die("rotate argument past kargs", tok[1]);
+            r->n = (uint32_t)(nt - 2);
+            for (uint32_t i = 0; i < r->n; i++) r->va[i] = (uint64_t)(uintptr_t)find_buf(tok[2 + i])->va;
         } else if (!strcmp(d, "dump")) {
             if (nt < 3) die("dump needs <name> <path>", NULL);
             struct buf *b = find_buf(tok[1]);

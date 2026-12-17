@@ -50,7 +50,10 @@ def red_args(S=NSEG, tile=128):
 
 if __name__ == "__main__":
     for page in (64, 128):
-        a, w = attn_args(page, page, 4, NSEG)
+        # one wave a workgroup: aiter splits BLOCK_M = 64 rows over the warps, and every warp reads the whole K and
+        # V tile from LDS, so 4 warps read each tile 4 times. MI455X 2026-12-17, 64 x 162K, page 128: 4 warps
+        # 829 us (781 us with KV cache-resident: issue/LDS-bound), 2 warps 644 us, 1 warp 474 us, same output bits.
+        a, w = attn_args(page, page, 1, NSEG)
         a["WORK_LIST"] = Ptr("i32")
         tag = f"ergo_attn_verify_fp8kv_p{page}"
         _, s = compile_kernel(K3W, a, num_warps=w, out_dir=BUILD, tag=tag, waves_per_eu=1)

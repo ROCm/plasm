@@ -155,6 +155,7 @@ section .bss
 alignb 64
 g_fd_kfd:           resd 1
 g_n_gpus:           resd 1
+g_gpu_base:         resd 1      ; kfd_mgpu_set_gpu_base: first physical GPU (default 0)
 g_csbar_default:    resd 1
 g_shared_cursor:    resq 1              ; Shared coherent GTT VA cursor (0x0000_0040_0000_0000+)
 g_all_gpu_ids:      resd MGPU_MAX_GPUS
@@ -213,6 +214,7 @@ global kfd_mgpu_enqueue_nobar_norel
 global kfd_mgpu_enqueue_csbar
 global kfd_mgpu_set_csbar_mode
 global kfd_mgpu_set_grid_yz
+global kfd_mgpu_set_gpu_base
 global kfd_mgpu_kick_all
 global kfd_mgpu_sync_all
 global kfd_mgpu_ib_alloc
@@ -454,7 +456,9 @@ kfd_mgpu_init:
 
     ; 1. Read gpu_id from sysfs
     lea rbx,[p_gpu_id_tbl]
-    mov rsi,[rbx + r12*8]
+    mov eax,r12d
+    add eax,[g_gpu_base]        ; logical GPU g -> KFD node 2 + base + g
+    mov rsi,[rbx + rax*8]
     mov edi,AT_FDCWD
     mov edx,O_RDONLY
     xor r10d,r10d
@@ -491,7 +495,9 @@ kfd_mgpu_init:
     mov dword [m_simd_pcu],4
 
     lea rbx,[p_props_tbl]
-    mov rsi,[rbx + r12*8]
+    mov eax,r12d
+    add eax,[g_gpu_base]
+    mov rsi,[rbx + rax*8]
     mov edi,AT_FDCWD
     mov edx,O_RDONLY
     xor r10d,r10d
@@ -1079,6 +1085,12 @@ kfd_mgpu_alloc_shared:
 ; ----------------------------------------------------------------------------
 kfd_mgpu_set_csbar_mode:
     mov [g_csbar_default],edi
+    ret
+
+; kfd_mgpu_set_gpu_base(edi = k): call before kfd_mgpu_init; logical GPU g opens KFD node 2 + k + g.
+; Lets a process skip physical GPUs (e.g. a wedged GPU 0). k + n_gpus must not exceed 8.
+kfd_mgpu_set_gpu_base:
+    mov [g_gpu_base],edi
     ret
 
 kfd_mgpu_set_grid_yz:

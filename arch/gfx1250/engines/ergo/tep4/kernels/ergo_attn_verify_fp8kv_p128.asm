@@ -4,11 +4,11 @@
 ; Operands follow plasm convention: register numbers plain, 9-bit sources as R_VSRC(v),
 ; R_IMM(n), S_* names. Above v255 the field holds the low 8 bits and s_set_vgpr_msb
 ; selects the bank (the comment shows the real register).
-; Source kernel : _unified_attention_gluon_kernel_3d_NUM_QUERY_HEADS_16_NUM_KV_HEADS_2_BLOCK_SIZE_128_TILE_SIZE_128_HEAD_SIZE_128_NUM_BLOCKS_GATHER_PER_TILE_1_NUM_SEGMENTS_PER_SEQ_64_num_warps_4_waves_per_eu_1_num_stages_2_ALL_DECODE_0_SPEC_DECODE_1_SEQLEN_Q_7_SHUFFLED_KV_CACHE_1_QUERY_DTYPE_BF16_KV_CACHE_DTYPE_FP8_FP8_PV_0_V_CACHE_DTYPE_NONE_HEAD_SIZE_SPLIT_1_USE_STORE_TDM_0
+; Source kernel : _unified_attention_gluon_kernel_3d_NUM_QUERY_HEADS_16_NUM_KV_HEADS_2_BLOCK_SIZE_128_TILE_SIZE_128_HEAD_SIZE_128_NUM_BLOCKS_GATHER_PER_TILE_1_NUM_SEGMENTS_PER_SEQ_64_num_warps_1_waves_per_eu_1_num_stages_2_ALL_DECODE_0_SPEC_DECODE_1_SEQLEN_Q_7_SHUFFLED_KV_CACHE_1_QUERY_DTYPE_BF16_KV_CACHE_DTYPE_FP8_FP8_PV_0_V_CACHE_DTYPE_NONE_HEAD_SIZE_SPLIT_1_USE_STORE_TDM_0
 ; Compiled from : Gluon/Triton for gfx1250 wave32 (tag ergo_attn_verify_fp8kv_p128)
-; Constexprs    : query_scales_ptr=None, sink_ptr=None, alibi_slopes_ptr=None, qq_bias_ptr=None, q_scale_ptr=None, out_scale_ptr=None, USE_ALIBI_SLOPES=False, USE_QQ_BIAS=False, USE_SOFTCAP=False, USE_SINKS=False, SLIDING_WINDOW=0, SCALE=0.08838834764831843, NUM_QUERY_HEADS=16, NUM_KV_HEADS=2, BLOCK_SIZE=128, TILE_SIZE=128, HEAD_SIZE=128, BLOCK_Q=8, BLOCK_M=64, NUM_SEGMENTS_PER_SEQ=64, WARP_SIZE=32, num_warps=4, waves_per_eu=1, num_stages=2, num_ctas=1, NUM_BLOCKS_GATHER_PER_TILE=1, ALL_DECODE=False, SPEC_DECODE=True, SEQLEN_Q=7, SHUFFLED_KV_CACHE=True, K_WIDTH=16, SCALE_K_WIDTH=4, USE_LOAD_BUFFER_OP=False, USE_STORE_BUFFER_OP=False, USE_STORE_TDM=False, QUERY_DTYPE='bf16', KV_CACHE_DTYPE='fp8', BLOCK_SCALES_SIZE=4, FP8_PV=False, HEAD_SIZE_SPLIT=1, V_CACHE_DTYPE='', FP8_MIN=-448.0, FP8_MAX=448.0
-; Launch        : block_x=128, grid_x=num_programs*128, lds_bytes=69632, kernarg=200 B
-; Registers     : vgpr=356 sgpr=107 sgpr_spills_to_vgpr_lanes=3
+; Constexprs    : query_scales_ptr=None, sink_ptr=None, alibi_slopes_ptr=None, qq_bias_ptr=None, q_scale_ptr=None, out_scale_ptr=None, USE_ALIBI_SLOPES=False, USE_QQ_BIAS=False, USE_SOFTCAP=False, USE_SINKS=False, SLIDING_WINDOW=0, SCALE=0.08838834764831843, NUM_QUERY_HEADS=16, NUM_KV_HEADS=2, BLOCK_SIZE=128, TILE_SIZE=128, HEAD_SIZE=128, BLOCK_Q=8, BLOCK_M=64, NUM_SEGMENTS_PER_SEQ=64, WARP_SIZE=32, num_warps=1, waves_per_eu=1, num_stages=2, num_ctas=1, NUM_BLOCKS_GATHER_PER_TILE=1, ALL_DECODE=False, SPEC_DECODE=True, SEQLEN_Q=7, SHUFFLED_KV_CACHE=True, K_WIDTH=16, SCALE_K_WIDTH=4, USE_LOAD_BUFFER_OP=False, USE_STORE_BUFFER_OP=False, USE_STORE_TDM=False, QUERY_DTYPE='bf16', KV_CACHE_DTYPE='fp8', BLOCK_SCALES_SIZE=4, FP8_PV=False, HEAD_SIZE_SPLIT=1, V_CACHE_DTYPE='', FP8_MIN=-448.0, FP8_MAX=448.0, L2_PF_DIST=0
+; Launch        : block_x=32, grid_x=num_programs*32, lds_bytes=65536, kernarg=200 B
+; Registers     : vgpr=924 sgpr=107 sgpr_spills_to_vgpr_lanes=5
 ; Kernargs:
 ;   +0x000 8 segm_output_ptr
 ;   +0x008 8 segm_max_ptr
@@ -45,1455 +45,4408 @@
 ;   +0x0c0 8 profile_scratch
 %include "gfx1250_ext.inc"
 
-    G1250_KERNEL_DESC_FULL 69632, 0, 200, 0xc00f0020, 0x00000384, 0x00000500, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
+    G1250_KERNEL_DESC_FULL 65536, 0, 200, 0xc00f0039, 0x00000384, 0x00000ef0, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
 
 code_start:
-    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2                              ; 00000: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 0, 2), 2
-    G1250_S_SETREG_IMM32_B32 HWREG(1, 25, 1), 0x1                              ; 00008: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1
-    G1250_S_CLAUSE 0x1                                                         ; 00010: s_clause 0x1
-    G1250_S_LOAD_B64 4, 0, 80, S_NULL, M_NV                                    ; 00014: s_load_b64 s[4:5], s[0:1], 0x50 nv
-    G1250_S_LOAD_B64 6, 0, 176, S_NULL, M_NV                                   ; 0001c: s_load_b64 s[6:7], s[0:1], 0xb0 nv
+    G1250_S_SETREG_IMM32_B32 HWREG(1, 25, 1), 0x1                              ; 00000: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1
+    G1250_S_MOV_B64 64, R_IMM(0)                                               ; 00008: s_mov_b64 s[64:65], 0
+    G1250_V_NOP                                                                ; 0000c: v_nop
+    G1250_GLOBAL_PREFETCH_B8 0, 0, 64, 0, M_SCOPE_SE                           ; 00010: global_prefetch_b8 v0, s[64:65] scope:SCOPE_SE
+    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2                              ; 0001c: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_SCHED_MODE, 0, 2), 2
     G1250_S_MOV_B32 2, S_TTMP(9)                                               ; 00024: s_mov_b32 s2, ttmp9
-    G1250_S_ASHR_I32 3, S_TTMP(9), R_IMM(31)                                   ; 00028: s_ashr_i32 s3, ttmp9, 31
+    G1250_S_CLAUSE 0x2                                                         ; 00028: s_clause 0x2
     G1250_S_LOAD_B512 68, 0, 0, S_NULL, M_NV                                   ; 0002c: s_load_b512 s[68:83], s[0:1], 0x0 nv
-    G1250_S_LSHL_B64 2, 2, R_IMM(2)                                            ; 00034: s_lshl_b64 s[2:3], s[2:3], 2
-    G1250_S_WAIT_KMCNT 0x0                                                     ; 00038: s_wait_kmcnt 0x0
-    G1250_S_LOAD_B32 13, 4, 0                                                  ; 0003c: s_load_b32 s13, s[4:5], 0x0
-    G1250_S_ADD_NC_U64 2, 6, 2                                                 ; 00044: s_add_nc_u64 s[2:3], s[6:7], s[2:3]
-    G1250_S_LOAD_B32 3, 2, 0                                                   ; 00048: s_load_b32 s3, s[2:3], 0x0
-    G1250_S_WAIT_KMCNT 0x0                                                     ; 00050: s_wait_kmcnt 0x0
-    G1250_S_AND_B32 2, 3, S_LIT32, 0xffff                                      ; 00054: s_and_b32 s2, s3, 0xffff
-    G1250_S_ASHR_I32 65, 3, R_IMM(20)                                          ; 0005c: s_ashr_i32 s65, s3, 20
-    G1250_S_LOAD_B32 20, 82, 0, 2, M_SCALE_OFFSET                              ; 00060: s_load_b32 s20, s[82:83], s2 offset:0x0 scale_offset
-    G1250_S_WAIT_XCNT 0x0                                                      ; 00068: s_wait_xcnt 0x0
-    G1250_S_MUL_I32 82, 13, 65                                                 ; 0006c: s_mul_i32 s82, s13, s65
-    G1250_S_LSHL_B32 11, 82, R_IMM(7)                                          ; 00070: s_lshl_b32 s11, s82, 7
-    G1250_S_WAIT_KMCNT 0x0                                                     ; 00074: s_wait_kmcnt 0x0
-    G1250_S_CMP_LT_I32 11, 20                                                  ; 00078: s_cmp_lt_i32 s11, s20
-    G1250_S_CBRANCH_SCC0 L_027dc                                               ; 0007c: s_cbranch_scc0 2519
-    G1250_V_DUAL3 VOPD3_MOV_B32, 7, R_IMM(0), 0, 0, VOPD3_BITOP2_B32, 2, R_IMM(31), 0, 64 ; 00080: v_dual_mov_b32 v7, 0 :: v_dual_bitop2_b32 v2, 31, v0 bitop3:0x40
-    G1250_V_AND_B32_E32 1, R_IMM(15), 0                                        ; 0008c: v_and_b32_e32 v1, 15, v0
-    G1250_S_CLAUSE 0x1                                                         ; 00090: s_clause 0x1
-    G1250_S_LOAD_B128 16, 0, 64, S_NULL, M_NV                                  ; 00094: s_load_b128 s[16:19], s[0:1], 0x40 nv
-    G1250_S_LOAD_B96 8, 0, 96, S_NULL, M_NV                                    ; 0009c: s_load_b96 s[8:10], s[0:1], 0x60 nv
-    G1250_S_BFE_U32 12, S_TTMP(8), S_LIT32, 0x50019                            ; 000a4: s_bfe_u32 s12, ttmp8, 0x50019
-    G1250_V_AND_B32_E32 168, R_IMM(16), 0                                      ; 000ac: v_and_b32_e32 v168, 16, v0
-    G1250_S_LSHL_B32 15, 12, R_IMM(5)                                          ; 000b0: s_lshl_b32 s15, s12, 5
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 4, R_IMM(3), 1, 0, VOPD3_LSHLREV_B32, 5, R_IMM(8), 1, 0 ; 000b4: v_dual_lshlrev_b32 v4, 3, v1 :: v_dual_lshlrev_b32 v5, 8, v1
-    G1250_V_LSHLREV_B32_E32 172, R_IMM(4), 1                                   ; 000c0: v_lshlrev_b32_e32 v172, 4, v1
-    G1250_V_LSHL_ADD_U32 36, R_VSRC(1), R_IMM(2), R_IMM(0)                     ; 000c4: v_lshl_add_u32 v36, v1, 2, 0
-    G1250_V_OR_B32_E32 1, 15, 2                                                ; 000cc: v_or_b32_e32 v1, s15, v2
-    G1250_S_CLAUSE 0x2                                                         ; 000d0: s_clause 0x2
-    G1250_S_LOAD_B32 89, 0, 124, S_NULL, M_NV                                  ; 000d4: s_load_b32 s89, s[0:1], 0x7c nv
-    G1250_S_LOAD_B32 96, 0, 140, S_NULL, M_NV                                  ; 000dc: s_load_b32 s96, s[0:1], 0x8c nv
-    G1250_S_LOAD_B64 4, 0, 152, S_NULL, M_NV                                   ; 000e4: s_load_b64 s[4:5], s[0:1], 0x98 nv
-    G1250_V_BITOP3_B32 171, R_VSRC(2), S_LIT32, 15, BITOP3(0xc8), 0x70         ; 000ec: v_bitop3_b32 v171, v2, 0x70, s15 bitop3:0xc8
-    G1250_V_ADD_NC_U32_E32 37, R_IMM(0), 172                                   ; 000f8: v_add_nc_u32_e32 v37, 0, v172
-    G1250_S_BFE_U32 67, 3, S_LIT32, 0x40010                                    ; 000fc: s_bfe_u32 s67, s3, 0x40010
-    G1250_V_LSHRREV_B32_E32 2, R_IMM(4), 1                                     ; 00104: v_lshrrev_b32_e32 v2, 4, v1
-    G1250_S_LSHL_B32 3, 67, R_IMM(3)                                           ; 00108: s_lshl_b32 s3, s67, 3
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 6, R_IMM(4), 1, 0, VOPD3_MOV_B32, 8, R_VSRC(7), 0, 0 ; 0010c: v_dual_lshlrev_b32 v6, 4, v1 :: v_dual_mov_b32 v8, v7
-    G1250_S_MUL_I32 14, 2, R_IMM(7)                                            ; 00118: s_mul_i32 s14, s2, 7
-    G1250_V_AND_OR_B32 2, R_VSRC(2), R_IMM(7), 3                               ; 0011c: v_and_or_b32 v2, v2, 7, s3
-    G1250_S_MOV_B32 84, R_IMM(0)                                               ; 00124: s_mov_b32 s84, 0
-    G1250_V_AND_B32_E32 6, S_LIT32, 6, 0x7f0                                   ; 00128: v_and_b32_e32 v6, 0x7f0, v6
-    G1250_S_WAIT_KMCNT 0x0                                                     ; 00130: s_wait_kmcnt 0x0
-    G1250_S_MUL_I32 0, 14, 9                                                   ; 00134: s_mul_i32 s0, s14, s9
-    G1250_V_AND_OR_B32 169, R_VSRC(0), R_IMM(7), 3                             ; 00138: v_and_or_b32 v169, v0, 7, s3
-    G1250_V_MAD_U32 2, R_VSRC(2), 10, R_VSRC(4)                                ; 00140: v_mad_u32 v2, v2, s10, v4
-    G1250_S_MOV_B32 3, 84                                                      ; 00148: s_mov_b32 s3, s84
-    G1250_S_ADD_CO_I32 10, 0, 9                                                ; 0014c: s_add_co_i32 s10, s0, s9
-    G1250_V_ADD3_U32 38, R_IMM(0), R_VSRC(6), R_VSRC(171)                      ; 00150: v_add3_u32 v38, 0, v6, v171
-    G1250_V_DUAL3 VOPD3_MOV_B32, 6, R_VSRC(7), 0, 0, VOPD3_LSHLREV_B32, 10, R_IMM(1), 168, 0 ; 00158: v_dual_mov_b32 v6, v7 :: v_dual_lshlrev_b32 v10, 1, v168
-    G1250_S_MUL_U64 2, 4, 2                                                    ; 00164: s_mul_u64 s[2:3], s[4:5], s[2:3]
-    G1250_S_ADD_CO_I32 4, 10, 9                                                ; 00168: s_add_co_i32 s4, s10, s9
-    G1250_V_ADD_LSHL_U32 4, R_VSRC(2), 0, R_IMM(1)                             ; 0016c: v_add_lshl_u32 v4, v2, s0, 1
-    G1250_V_MOV_B32_E32 9, R_VSRC(7)                                           ; 00174: v_mov_b32_e32 v9, v7
-    G1250_S_ADD_CO_I32 0, 4, 9                                                 ; 00178: s_add_co_i32 s0, s4, s9
-    G1250_S_LSHL_B64 2, 2, R_IMM(2)                                            ; 0017c: s_lshl_b64 s[2:3], s[2:3], 2
-    G1250_V_BFE_U32 3, R_VSRC(0), R_IMM(3), R_IMM(1)                           ; 00180: v_bfe_u32 v3, v0, 3, 1
-    G1250_S_MOV_B32 6, S_LIT32, 0xffffff                                       ; 00188: s_mov_b32 s6, 0xffffff
-    G1250_S_WAIT_ALU 0x1f9f                                                    ; 00190: s_wait_alu depctr_va_vdst(1)
-    G1250_DS_STORE_B128 38, 6, 15232                                           ; 00194: ds_store_b128 v38, v[6:9] offset:15232
-    G1250_S_WAIT_ALU 0xff83                                                    ; 0019c: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_ADD_LSHL_U32 9, R_VSRC(2), 0, R_IMM(1)                             ; 001a0: v_add_lshl_u32 v9, v2, s0, 1
-    G1250_S_ADD_CO_I32 0, 0, 9                                                 ; 001a8: s_add_co_i32 s0, s0, s9
-    G1250_V_ADD_LSHL_U32 6, R_VSRC(2), 10, R_IMM(1)                            ; 001ac: v_add_lshl_u32 v6, v2, s10, 1
-    G1250_V_ADD_LSHL_U32 11, R_VSRC(2), 0, R_IMM(1)                            ; 001b4: v_add_lshl_u32 v11, v2, s0, 1
-    G1250_S_ADD_CO_I32 0, 0, 9                                                 ; 001bc: s_add_co_i32 s0, s0, s9
-    G1250_V_ADD_LSHL_U32 8, R_VSRC(2), 4, R_IMM(1)                             ; 001c0: v_add_lshl_u32 v8, v2, s4, 1
-    G1250_V_ADD_LSHL_U32 12, R_VSRC(2), 0, R_IMM(1)                            ; 001c8: v_add_lshl_u32 v12, v2, s0, 1
-    G1250_S_ADD_CO_I32 0, 0, 9                                                 ; 001d0: s_add_co_i32 s0, s0, s9
-    G1250_S_CMP_LT_U32 67, R_IMM(2)                                            ; 001d4: s_cmp_lt_u32 s67, 2
-    G1250_V_ADD_LSHL_U32 2, R_VSRC(2), 0, R_IMM(1)                             ; 001d8: v_add_lshl_u32 v2, v2, s0, 1
-    G1250_S_CSELECT_B32 S_VCC_LO, R_NEG(1), R_IMM(0)                           ; 001e0: s_cselect_b32 vcc_lo, -1, 0
-    G1250_S_AND_B32 9, 15, S_LIT32, 0x60                                       ; 001e4: s_and_b32 s9, s15, 0x60
-    G1250_S_AND_B32 0, 12, R_IMM(3)                                            ; 001ec: s_and_b32 s0, s12, 3
-    G1250_S_LSHL_B32 102, 8, R_IMM(1)                                          ; 001f0: s_lshl_b32 s102, s8, 1
-    G1250_S_LSHR_B32 8, 9, R_IMM(4)                                            ; 001f4: s_lshr_b32 s8, s9, 4
-    G1250_V_ADD_NC_U32_E32 39, 0, 36                                           ; 001f8: v_add_nc_u32_e32 v39, s0, v36
-    G1250_S_LSHL_B32 0, 9, R_IMM(7)                                            ; 001fc: s_lshl_b32 s0, s9, 7
-    G1250_V_CNDMASK_B32_E32 4, S_LIT32, 4, 0x80000000                          ; 00200: v_cndmask_b32_e32 v4, 0x80000000, v4, vcc_lo
-    G1250_V_OR3_B32 5, R_VSRC(5), R_VSRC(10), 0                                ; 00208: v_or3_b32 v5, v5, v10, s0
-    G1250_V_CNDMASK_B32_E32 6, S_LIT32, 6, 0x80000000                          ; 00210: v_cndmask_b32_e32 v6, 0x80000000, v6, vcc_lo
-    G1250_S_MOV_B32 7, 84                                                      ; 00218: s_mov_b32 s7, s84
-    G1250_S_OR_B64 4, 74, S_LIT64, 0xfc00000000000000                          ; 0021c: s_or_b64 s[4:5], s[74:75], 0xfc00000000000000
-    G1250_V_DUAL VOPD_CNDMASK_B32, 16, S_LIT32, 8, VOPD_CNDMASK_B32, 33, S_LIT32, 2, 0x80000000 ; 00228: v_dual_cndmask_b32 v16, 0x80000000, v8 :: v_dual_cndmask_b32 v33, 0x80000000, v2
-    G1250_V_CNDMASK_B32_E32 20, S_LIT32, 9, 0x80000000                         ; 00234: v_cndmask_b32_e32 v20, 0x80000000, v9, vcc_lo
-    G1250_V_CNDMASK_B32_E32 24, S_LIT32, 11, 0x80000000                        ; 0023c: v_cndmask_b32_e32 v24, 0x80000000, v11, vcc_lo
-    G1250_V_CNDMASK_B32_E32 28, S_LIT32, 12, 0x80000000                        ; 00244: v_cndmask_b32_e32 v28, 0x80000000, v12, vcc_lo
-    G1250_V_DUAL3 VOPD3_LSHRREV_B32, 3, R_IMM(4), 5, 0, VOPD3_BITOP2_B32, 2, 8, 3, 84 ; 0024c: v_dual_lshrrev_b32 v3, 4, v5 :: v_dual_bitop2_b32 v2, s8, v3 bitop3:0x54
-    G1250_S_WAIT_ALU 0x7f9f                                                    ; 00258: s_wait_alu depctr_va_vdst(7)
-    G1250_BUFFER_LOAD_B128 8, 4, 4, S_NULL, 0, M_OFFEN|M_FMT(1)                ; 0025c: buffer_load_b128 v[8:11], v4, s[4:7], null offen
-    G1250_S_WAIT_ALU 0x5f9f                                                    ; 00268: s_wait_alu depctr_va_vdst(5)
-    G1250_BUFFER_LOAD_B128 12, 6, 4, S_NULL, 0, M_OFFEN|M_FMT(1)               ; 0026c: buffer_load_b128 v[12:15], v6, s[4:7], null offen
-    G1250_V_CNDMASK_B32_E64 32, R_IMM(0), R_IMM(1), S_VCC_LO                   ; 00278: v_cndmask_b32_e64 v32, 0, 1, vcc_lo
-    G1250_S_LOAD_B32 1, 16, 0                                                  ; 00280: s_load_b32 s1, s[16:17], 0x0
-    G1250_V_AND_B32_E32 3, S_LIT32, 3, 0x3f0                                   ; 00288: v_and_b32_e32 v3, 0x3f0, v3
-    G1250_S_LOAD_B32 66, 18, 0                                                 ; 00290: s_load_b32 s66, s[18:19], 0x0
-    G1250_S_WAIT_ALU 0x6f9f                                                    ; 00298: s_wait_alu depctr_va_vdst(6)
-    G1250_BUFFER_LOAD_B128 16, 16, 4, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 0029c: buffer_load_b128 v[16:19], v16, s[4:7], null offen
-    G1250_S_LSHR_B32 0, 9, R_IMM(3)                                            ; 002a8: s_lshr_b32 s0, s9, 3
-    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 170, 14, 2, 0, VOPD3_BITOP2_B32, 173, 0, 172, 84 ; 002ac: v_dual_add_nc_u32 v170, s14, v2 :: v_dual_bitop2_b32 v173, s0, v172 bitop3:0x54
-    G1250_V_ADD3_U32 5, R_IMM(0), R_VSRC(5), R_VSRC(3)                         ; 002b8: v_add3_u32 v5, 0, v5, v3
-    G1250_V_MOV_B16_E32 3, R_VSRC(32)                                          ; 002c0: v_mov_b16_e32 v3.l, v32.l
-    G1250_S_WAIT_ALU 0x4f9f                                                    ; 002c4: s_wait_alu depctr_va_vdst(4)
-    G1250_BUFFER_LOAD_B128 32, 33, 4, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 002c8: buffer_load_b128 v[32:35], v33, s[4:7], null offen
-    G1250_V_CMP_NE_U32_E64 0, R_IMM(7), R_VSRC(2), R_IMM(0)                    ; 002d4: v_cmp_ne_u32_e64 s0, 7, v2
-    G1250_V_ADD_NC_U32_E32 48, R_IMM(0), 173                                   ; 002dc: v_add_nc_u32_e32 v48, 0, v173
-    G1250_S_ADD_CO_I32 10, 20, R_IMM(1)                                        ; 002e0: s_add_co_i32 s10, s20, 1
-    G1250_S_ASHR_I32 15, 89, R_IMM(31)                                         ; 002e4: s_ashr_i32 s15, s89, 31
-    G1250_S_ASHR_I32 83, 82, R_IMM(31)                                         ; 002e8: s_ashr_i32 s83, s82, 31
-    G1250_V_CNDMASK_B32_E64 40, R_IMM(0), R_IMM(1), 0                          ; 002ec: v_cndmask_b32_e64 v40, 0, 1, s0
-    G1250_S_MIN_I32 8, 10, 20                                                  ; 002f4: s_min_i32 s8, s10, s20
-    G1250_S_ADD_NC_U64 2, 80, 2                                                ; 002f8: s_add_nc_u64 s[2:3], s[80:81], s[2:3]
-    G1250_S_AND_B32 90, 15, S_LIT32, 0xffff                                    ; 002fc: s_and_b32 s90, s15, 0xffff
-    G1250_S_LSHL_B64 14, 82, R_IMM(2)                                          ; 00304: s_lshl_b64 s[14:15], s[82:83], 2
-    G1250_S_WAIT_ALU 0xff8f                                                    ; 00308: s_wait_alu depctr_vm_vsrc(3)
-    G1250_V_MOV_B16_E32 4, R_VSRC(40)                                          ; 0030c: v_mov_b16_e32 v4.l, v40.l
-    G1250_S_ADDK_CO_I32 8, 0x7f                                                ; 00310: s_addk_co_i32 s8, 0x7f
-    G1250_S_ADD_NC_U64 74, 2, 14                                               ; 00314: s_add_nc_u64 s[74:75], s[2:3], s[14:15]
-    G1250_S_ASHR_I32 2, 8, R_IMM(31)                                           ; 00318: s_ashr_i32 s2, s8, 31
-    G1250_S_ADD_CO_I32 13, 82, 13                                              ; 0031c: s_add_co_i32 s13, s82, s13
-    G1250_S_LSHR_B32 2, 2, R_IMM(25)                                           ; 00320: s_lshr_b32 s2, s2, 25
-    G1250_S_NOT_B32 17, 82                                                     ; 00324: s_not_b32 s17, s82
-    G1250_S_ADD_CO_I32 8, 8, 2                                                 ; 00328: s_add_co_i32 s8, s8, s2
-    G1250_S_ASHR_I32 16, 96, R_IMM(31)                                         ; 0032c: s_ashr_i32 s16, s96, 31
-    G1250_S_ASHR_I32 2, 8, R_IMM(7)                                            ; 00330: s_ashr_i32 s2, s8, 7
-    G1250_S_AND_B32 97, 16, S_LIT32, 0xffff                                    ; 00334: s_and_b32 s97, s16, 0xffff
-    G1250_S_MIN_I32 83, 13, 2                                                  ; 0033c: s_min_i32 s83, s13, s2
-    G1250_S_MOV_B32 80, 89                                                     ; 00340: s_mov_b32 s80, s89
-    G1250_S_ADD_CO_I32 103, 83, 17                                             ; 00344: s_add_co_i32 s103, s83, s17
-    G1250_S_MOV_B32 81, 90                                                     ; 00348: s_mov_b32 s81, s90
-    G1250_S_MIN_I32 2, 103, R_IMM(1)                                           ; 0034c: s_min_i32 s2, s103, 1
-    G1250_S_BITSET1_B32 77, R_IMM(31)                                          ; 00350: s_bitset1_b32 s77, 31
-    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 00354: s_ashr_i32 s3, s2, 31
-    G1250_S_MOV_B32 92, R_IMM(1)                                               ; 00358: s_mov_b32 s92, 1
-    G1250_S_LSHL_B64 2, 2, R_IMM(2)                                            ; 0035c: s_lshl_b64 s[2:3], s[2:3], 2
-    G1250_S_MOV_B32 99, 84                                                     ; 00360: s_mov_b32 s99, s84
-    G1250_S_ADD_NC_U64 2, 74, 2                                                ; 00364: s_add_nc_u64 s[2:3], s[74:75], s[2:3]
-    G1250_S_MOV_B32 88, 92                                                     ; 00368: s_mov_b32 s88, s92
-    G1250_S_MOV_B32 91, 84                                                     ; 0036c: s_mov_b32 s91, s84
-    G1250_S_BITSET1_B32 79, R_IMM(31)                                          ; 00370: s_bitset1_b32 s79, 31
-    G1250_S_WAIT_LOADCNT 0x3                                                   ; 00374: s_wait_loadcnt 0x3
-    G1250_V_CNDMASK_B32_E32 11, R_IMM(0), 11                                   ; 00378: v_cndmask_b32_e32 v11, 0, v11, vcc_lo
-    G1250_BUFFER_LOAD_B128 20, 20, 4, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 0037c: buffer_load_b128 v[20:23], v20, s[4:7], null offen
-    G1250_V_CNDMASK_B32_E32 9, R_IMM(0), 9                                     ; 00388: v_cndmask_b32_e32 v9, 0, v9, vcc_lo
-    G1250_BUFFER_LOAD_B128 24, 24, 4, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 0038c: buffer_load_b128 v[24:27], v24, s[4:7], null offen
-    G1250_S_WAIT_LOADCNT 0x4                                                   ; 00398: s_wait_loadcnt 0x4
-    G1250_V_CNDMASK_B32_E32 15, R_IMM(0), 15                                   ; 0039c: v_cndmask_b32_e32 v15, 0, v15, vcc_lo
-    G1250_BUFFER_LOAD_B128 28, 28, 4, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003a0: buffer_load_b128 v[28:31], v28, s[4:7], null offen
-    G1250_V_DUAL3 VOPD3_CNDMASK_B32, 10, R_IMM(0), 10, 106, VOPD3_CNDMASK_B32, 8, R_IMM(0), 8, 106 ; 003ac: v_dual_cndmask_b32 v10, 0, v10, vcc_lo :: v_dual_cndmask_b32 v8, 0, v8, vcc_lo
-    G1250_S_WAIT_LOADCNT 0x4                                                   ; 003b8: s_wait_loadcnt 0x4
-    G1250_V_DUAL VOPD_CNDMASK_B32, 14, R_IMM(0), 14, VOPD_CNDMASK_B32, 19, R_IMM(0), 19 ; 003bc: v_dual_cndmask_b32 v14, 0, v14 :: v_dual_cndmask_b32 v19, 0, v19
-    G1250_V_DUAL VOPD_CNDMASK_B32, 18, R_IMM(0), 18, VOPD_CNDMASK_B32, 17, R_IMM(0), 17 ; 003c4: v_dual_cndmask_b32 v18, 0, v18 :: v_dual_cndmask_b32 v17, 0, v17
-    G1250_S_WAIT_ALU 0xff93                                                    ; 003cc: s_wait_alu depctr_vm_vsrc(4)
-    G1250_V_DUAL VOPD_CNDMASK_B32, 16, R_IMM(0), 16, VOPD_CNDMASK_B32, 13, R_IMM(0), 13 ; 003d0: v_dual_cndmask_b32 v16, 0, v16 :: v_dual_cndmask_b32 v13, 0, v13
-    G1250_V_CNDMASK_B32_E32 12, R_IMM(0), 12                                   ; 003d8: v_cndmask_b32_e32 v12, 0, v12, vcc_lo
-    G1250_S_WAIT_ALU 0x4f9f                                                    ; 003dc: s_wait_alu depctr_va_vdst(4)
-    G1250_DS_STORE_B128 38, 8                                                  ; 003e0: ds_store_b128 v38, v[8:11]
-    G1250_S_WAIT_LOADCNT 0x2                                                   ; 003e8: s_wait_loadcnt 0x2
-    G1250_V_DUAL VOPD_CNDMASK_B32, 23, R_IMM(0), 23, VOPD_CNDMASK_B32, 22, R_IMM(0), 22 ; 003ec: v_dual_cndmask_b32 v23, 0, v23 :: v_dual_cndmask_b32 v22, 0, v22
-    G1250_S_WAIT_ALU 0xff83                                                    ; 003f4: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_DUAL VOPD_CNDMASK_B32, 21, R_IMM(0), 21, VOPD_CNDMASK_B32, 20, R_IMM(0), 20 ; 003f8: v_dual_cndmask_b32 v21, 0, v21 :: v_dual_cndmask_b32 v20, 0, v20
-    G1250_S_WAIT_LOADCNT 0x1                                                   ; 00400: s_wait_loadcnt 0x1
-    G1250_V_DUAL VOPD_CNDMASK_B32, 27, R_IMM(0), 27, VOPD_CNDMASK_B32, 26, R_IMM(0), 26 ; 00404: v_dual_cndmask_b32 v27, 0, v27 :: v_dual_cndmask_b32 v26, 0, v26
-    G1250_V_DUAL VOPD_CNDMASK_B32, 25, R_IMM(0), 25, VOPD_CNDMASK_B32, 24, R_IMM(0), 24 ; 0040c: v_dual_cndmask_b32 v25, 0, v25 :: v_dual_cndmask_b32 v24, 0, v24
-    G1250_S_WAIT_LOADCNT 0x0                                                   ; 00414: s_wait_loadcnt 0x0
-    G1250_V_DUAL VOPD_CNDMASK_B32, 31, R_IMM(0), 31, VOPD_CNDMASK_B32, 30, R_IMM(0), 30 ; 00418: v_dual_cndmask_b32 v31, 0, v31 :: v_dual_cndmask_b32 v30, 0, v30
-    G1250_V_DUAL VOPD_CNDMASK_B32, 29, R_IMM(0), 29, VOPD_CNDMASK_B32, 28, R_IMM(0), 28 ; 00420: v_dual_cndmask_b32 v29, 0, v29 :: v_dual_cndmask_b32 v28, 0, v28
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 00428: s_wait_alu depctr_va_vdst(2)
-    G1250_DS_STORE_B128 38, 24, 8704                                           ; 0042c: ds_store_b128 v38, v[24:27] offset:8704
-    G1250_S_WAIT_ALU 0xff83                                                    ; 00434: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_DUAL VOPD_CNDMASK_B32, 25, R_IMM(0), 35, VOPD_CNDMASK_B32, 24, R_IMM(0), 34 ; 00438: v_dual_cndmask_b32 v25, 0, v35 :: v_dual_cndmask_b32 v24, 0, v34
-    G1250_DS_STORE_B128 38, 20, 6528                                           ; 00440: ds_store_b128 v38, v[20:23] offset:6528
-    G1250_S_WAIT_ALU 0xff83                                                    ; 00448: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_DUAL VOPD_CNDMASK_B32, 23, R_IMM(0), 33, VOPD_CNDMASK_B32, 22, R_IMM(0), 32 ; 0044c: v_dual_cndmask_b32 v23, 0, v33 :: v_dual_cndmask_b32 v22, 0, v32
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 00454: s_wait_alu depctr_va_vdst(2)
-    G1250_DS_STORE_B128 38, 28, 10880                                          ; 00458: ds_store_b128 v38, v[28:31] offset:10880
-    G1250_DS_STORE_B128 38, 16, 4352                                           ; 00460: ds_store_b128 v38, v[16:19] offset:4352
-    G1250_DS_STORE_B128 38, 12, 2176                                           ; 00468: ds_store_b128 v38, v[12:15] offset:2176
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 00470: s_wait_alu depctr_va_vdst(0)
-    G1250_DS_STORE_B128 38, 22, 13056                                          ; 00474: ds_store_b128 v38, v[22:25] offset:13056
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 0047c: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00480: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00484: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 40, 5, 192                                              ; 00488: ds_load_b128 v[40:43], v5 offset:192
-    G1250_DS_LOAD_B128 56, 5                                                   ; 00490: ds_load_b128 v[56:59], v5
-    G1250_DS_LOAD_B128 60, 5, 16                                               ; 00498: ds_load_b128 v[60:63], v5 offset:16
-    G1250_DS_LOAD_B128 68, 5, 80                                               ; 004a0: ds_load_b128 v[68:71], v5 offset:80
-    G1250_DS_LOAD_B128 64, 5, 64                                               ; 004a8: ds_load_b128 v[64:67], v5 offset:64
-    G1250_DS_LOAD_B128 76, 5, 144                                              ; 004b0: ds_load_b128 v[76:79], v5 offset:144
-    G1250_DS_LOAD_B128 72, 5, 128                                              ; 004b8: ds_load_b128 v[72:75], v5 offset:128
-    G1250_DS_LOAD_B128 44, 5, 208                                              ; 004c0: ds_load_b128 v[44:47], v5 offset:208
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 004c8: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 004cc: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 004d0: s_barrier_wait 0xffff
-    G1250_DS_STORE_B32 48, 170                                                 ; 004d4: ds_store_b32 v48, v170
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 004dc: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 004e0: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 004e4: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 160, 37                                                 ; 004e8: ds_load_b128 v[160:163], v37
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 004f0: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 004f4: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 004f8: s_barrier_wait 0xffff
-    G1250_DS_STORE_B32 48, 169                                                 ; 004fc: ds_store_b32 v48, v169
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00504: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00508: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 0050c: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 164, 37                                                 ; 00510: ds_load_b128 v[164:167], v37
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00518: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 0051c: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00520: s_barrier_wait 0xffff
-    G1250_DS_STORE_B8 39, 4                                                    ; 00524: ds_store_b8 v39, v4
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 0052c: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00530: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00534: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B32 4, 36                                                    ; 00538: ds_load_b32 v4, v36
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00540: s_wait_dscnt 0x0
-    G1250_V_AND_B32_E32 8, S_LIT32, 4, 0x10000                                 ; 00544: v_and_b32_e32 v8, 0x10000, v4
-    G1250_V_AND_B32_E32 6, S_LIT32, 4, 0x1000000                               ; 0054c: v_and_b32_e32 v6, 0x1000000, v4
-    G1250_V_AND_B32_E32 9, R_IMM(1), 4                                         ; 00554: v_and_b32_e32 v9, 1, v4
-    G1250_V_CMP_NE_U32_E64 21, R_IMM(0), R_VSRC(6), R_IMM(0)                   ; 00558: v_cmp_ne_u32_e64 s21, 0, v6
-    G1250_V_CMP_EQ_U32_E64 7, R_IMM(1), R_VSRC(9), R_IMM(0)                    ; 00560: v_cmp_eq_u32_e64 s7, 1, v9
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00568: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 0056c: s_barrier_wait 0xffff
-    G1250_DS_STORE_B8 39, 3                                                    ; 00570: ds_store_b8 v39, v3
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00578: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 0057c: s_barrier_signal -1
-    G1250_S_WAIT_ALU 0xff83                                                    ; 00580: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_LSHRREV_B16 3, R_IMM(8), R_VSRC(4), R_IMM(0)                       ; 00584: v_lshrrev_b16 v3.l, 8, v4.l
-    G1250_V_AND_B16 3, R_IMM(1), R_VSRC(3), R_IMM(0)                           ; 0058c: v_and_b16 v3.l, 1, v3.l
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00594: s_barrier_wait 0xffff
-    G1250_S_CLAUSE 0x1                                                         ; 00598: s_clause 0x1
-    G1250_S_LOAD_B32 4, 74, 0                                                  ; 0059c: s_load_b32 s4, s[74:75], 0x0
-    G1250_S_LOAD_B32 10, 2, 0                                                  ; 005a4: s_load_b32 s10, s[2:3], 0x0
-    G1250_DS_LOAD_B32 5, 36                                                    ; 005ac: ds_load_b32 v5, v36
-    G1250_S_WAIT_XCNT 0x0                                                      ; 005b4: s_wait_xcnt 0x0
-    G1250_V_CMP_NE_U32_E64 2, R_IMM(0), R_VSRC(8), R_IMM(0)                    ; 005b8: v_cmp_ne_u32_e64 s2, 0, v8
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 005c0: s_set_vgpr_msb 64
-    G1250_V_WRITELANE_B32 0, 2, R_IMM(0), R_IMM(0)                             ; 005c4: v_writelane_b32 v0 /*v256*/, s2, 0
-    G1250_S_WAIT_KMCNT 0x0                                                     ; 005cc: s_wait_kmcnt 0x0
-    G1250_S_LSHL1_ADD_U32 2, 4, 67                                             ; 005d0: s_lshl1_add_u32 s2, s4, s67
-    G1250_S_SUB_CO_I32 6, 102, 2                                               ; 005d4: s_sub_co_i32 s6, s102, s2
-    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 005d8: s_ashr_i32 s3, s2, 31
-    G1250_S_MAX_I32 6, 6, R_IMM(0)                                             ; 005dc: s_max_i32 s6, s6, 0
-    G1250_S_CMP_GT_I32 2, R_NEG(1)                                             ; 005e0: s_cmp_gt_i32 s2, -1
-    G1250_S_MUL_U64 4, 80, 2                                                   ; 005e4: s_mul_u64 s[4:5], s[80:81], s[2:3]
-    G1250_S_MUL_U64 14, 96, 2                                                  ; 005e8: s_mul_u64 s[14:15], s[96:97], s[2:3]
-    G1250_S_CSELECT_B32 2, 6, R_IMM(0)                                         ; 005ec: s_cselect_b32 s2, s6, 0
-    G1250_S_LSHL_B32 3, 12, R_IMM(12)                                          ; 005f0: s_lshl_b32 s3, s12, 12
-    G1250_S_ADD_NC_U64 94, 4, 76                                               ; 005f4: s_add_nc_u64 s[94:95], s[4:5], s[76:77]
-    G1250_S_AND_B32 98, 3, S_LIT32, 0x3000                                     ; 005f8: s_and_b32 s98, s3, 0x3000
-    G1250_S_LSHL_B32 86, 2, R_IMM(16)                                          ; 00600: s_lshl_b32 s86, s2, 16
-    G1250_S_LSHR_B32 2, 2, R_IMM(16)                                           ; 00604: s_lshr_b32 s2, s2, 16
-    G1250_S_LSHL_B32 3, 98, R_IMM(16)                                          ; 00608: s_lshl_b32 s3, s98, 16
-    G1250_S_ADD_NC_U64 94, 94, 98                                              ; 0060c: s_add_nc_u64 s[94:95], s[94:95], s[98:99]
-    G1250_S_OR_B32 87, 2, S_LIT32, 0x10000000                                  ; 00610: s_or_b32 s87, s2, 0x10000000
-    G1250_S_SUB_CO_I32 85, R_F2, 3                                             ; 00618: s_sub_co_i32 s85, 2.0, s3
-    G1250_S_MOV_B32 93, 98                                                     ; 0061c: s_mov_b32 s93, s98
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 00620: s_set_vgpr_msb 0x4000
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00624: s_wait_dscnt 0x0
-    G1250_V_AND_B32_E32 4, S_LIT32, 5, 0x1000000                               ; 00628: v_and_b32_e32 v4, 0x1000000, v5
-    G1250_V_LSHRREV_B16 3, R_IMM(8), R_VSRC(5), R_IMM(0), V3_OPSEL(8)          ; 00630: v_lshrrev_b16 v3.h, 8, v5.l op_sel:[0,0,1]
-    G1250_V_AND_B32_E32 6, S_LIT32, 5, 0x10000                                 ; 00638: v_and_b32_e32 v6, 0x10000, v5
-    G1250_V_AND_B32_E32 8, R_IMM(1), 5                                         ; 00640: v_and_b32_e32 v8, 1, v5
-    G1250_V_CMP_EQ_U16_E64 5, R_IMM(1), R_VSRC(3), R_IMM(0)                    ; 00644: v_cmp_eq_u16_e64 s5, 1, v3.l
-    G1250_V_CMP_NE_U32_E64 4, R_IMM(0), R_VSRC(4), R_IMM(0)                    ; 0064c: v_cmp_ne_u32_e64 s4, 0, v4
-    G1250_V_AND_B16 3, R_IMM(1), R_VSRC(3), R_IMM(0), V3_OPSEL(10)             ; 00654: v_and_b16 v3.h, 1, v3.h op_sel:[0,1,1]
-    G1250_V_CMP_EQ_U32_E64 8, R_IMM(1), R_VSRC(8), R_IMM(0)                    ; 0065c: v_cmp_eq_u32_e64 s8, 1, v8
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00664: s_set_vgpr_msb 64
-    G1250_V_WRITELANE_B32 0, 4, R_IMM(1), R_IMM(0)                             ; 00668: v_writelane_b32 v0 /*v256*/, s4, 1
-    G1250_V_CMP_NE_U32_E64 4, R_IMM(0), R_VSRC(6), R_IMM(0)                    ; 00670: v_cmp_ne_u32_e64 s4, 0, v6
-    G1250_V_CMP_EQ_U16_E64 6, R_IMM(1), R_VSRC(3), R_IMM(0), V3_OPSEL(2)       ; 00678: v_cmp_eq_u16_e64 s6, 1, v3.h op_sel:[0,1,0]
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00680: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00684: s_barrier_wait 0xffff
-    G1250_TENSOR_LOAD_TO_LDS 92, 84                                            ; 00688: tensor_load_to_lds s[92:95], s[84:91]
-    G1250_S_ADD_NC_U64 94, 14, 78                                              ; 00694: s_add_nc_u64 s[94:95], s[14:15], s[78:79]
-    G1250_S_MOV_B64 12, 84                                                     ; 00698: s_mov_b64 s[12:13], s[84:85]
-    G1250_S_MOV_B64 16, 88                                                     ; 0069c: s_mov_b64 s[16:17], s[88:89]
-    G1250_S_MOV_B64 18, 90                                                     ; 006a0: s_mov_b64 s[18:19], s[90:91]
-    G1250_S_ADD_CO_I32 93, 98, S_LIT32, 0x8000                                 ; 006a4: s_add_co_i32 s93, s98, 0x8000
-    G1250_S_MOV_B64 14, 86                                                     ; 006ac: s_mov_b64 s[14:15], s[86:87]
-    G1250_S_MOV_B32 17, 96                                                     ; 006b0: s_mov_b32 s17, s96
-    G1250_S_ADD_NC_U64 94, 94, 98                                              ; 006b4: s_add_nc_u64 s[94:95], s[94:95], s[98:99]
-    G1250_S_MOV_B32 18, 97                                                     ; 006b8: s_mov_b32 s18, s97
-    G1250_S_CMP_GE_I32 82, 83                                                  ; 006bc: s_cmp_ge_i32 s82, s83
-    G1250_TENSOR_LOAD_TO_LDS 92, 12                                            ; 006c0: tensor_load_to_lds s[92:95], s[12:19]
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 006cc: s_set_vgpr_msb 0x4000
-    G1250_S_CBRANCH_SCC1 L_02308                                               ; 006d0: s_cbranch_scc1 1805
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 3, R_IMM(7), 168, 0, VOPD3_LSHRREV_B32, 4, R_IMM(1), 168, 0 ; 006d4: v_dual_lshlrev_b32 v3, 7, v168 :: v_dual_lshrrev_b32 v4, 1, v168
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 5, R_IMM(4), 0, 0, VOPD3_LSHLREV_B32, 1, R_IMM(3), 1, 0 ; 006e0: v_dual_lshlrev_b32 v5, 4, v0 :: v_dual_lshlrev_b32 v1, 3, v1
-    G1250_V_BFE_I32 6, R_VSRC(0), R_IMM(2), R_IMM(1)                           ; 006ec: v_bfe_i32 v6, v0, 2, 1
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 7, R_IMM(6), 168, 0, VOPD3_MOV_B32, 181, R_F1, 0, 0 ; 006f4: v_dual_lshlrev_b32 v7, 6, v168 :: v_dual_mov_b32 v181, 1.0
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 96, R_IMM(3), 0, 0, VOPD3_MOV_B32, 80, R_IMM(0), 0, 0 ; 00700: v_dual_lshlrev_b32 v96, 3, v0 :: v_dual_mov_b32 v80, 0
-    G1250_V_ADD3_U32 174, R_IMM(0), R_VSRC(3), R_VSRC(172)                     ; 0070c: v_add3_u32 v174, 0, v3, v172
-    G1250_V_AND_B32_E32 0, S_LIT32, 1, 0x340                                   ; 00714: v_and_b32_e32 v0, 0x340, v1
-    G1250_V_AND_B32_E32 3, S_LIT32, 6, 0x880                                   ; 0071c: v_and_b32_e32 v3, 0x880, v6
-    G1250_S_ADD_CO_I32 2, 20, R_NEG(6)                                         ; 00724: s_add_co_i32 s2, s20, -6
-    G1250_V_DUAL3 VOPD3_MOV_B32, 82, R_VSRC(80), 0, 0, VOPD3_BITOP2_B32, 5, R_IMM(48), 5, 64 ; 00728: v_dual_mov_b32 v82, v80 :: v_dual_bitop2_b32 v5, 48, v5 bitop3:0x40
-    G1250_V_DUAL VOPD_MOV_B32, 15, R_VSRC(80), 0, VOPD_ADD_NC_U32, 176, 2, 2   ; 00734: v_dual_mov_b32 v15, v80 :: v_dual_add_nc_u32 v176, s2, v2
-    G1250_V_OR3_B32 6, R_VSRC(0), R_VSRC(7), R_VSRC(3)                         ; 0073c: v_or3_b32 v6, v0, v7, v3
-    G1250_V_AND_B32_E32 2, S_LIT32, 96, 0xc0                                   ; 00744: v_and_b32_e32 v2, 0xc0, v96
-    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 0074c: s_ashr_i32 s3, s2, 31
-    G1250_S_MUL_F32 100, 1, S_LIT32, 0x3e0293ee                                ; 00750: s_mul_f32 s100, s1, 0x3e0293ee
-    G1250_S_LSHR_B32 3, 3, R_IMM(25)                                           ; 00758: s_lshr_b32 s3, s3, 25
-    G1250_V_OR_B32_E32 96, R_VSRC(6), 5                                        ; 0075c: v_or_b32_e32 v96, v6, v5
-    G1250_V_BITOP3_B32 7, R_VSRC(5), R_VSRC(3), R_VSRC(2), BITOP3(0x36)        ; 00760: v_bitop3_b32 v7, v5, v3, v2 bitop3:0x36
-    G1250_V_MOV_B32_E32 2, R_VSRC(80)                                          ; 00768: v_mov_b32_e32 v2, v80
-    G1250_V_BITOP3_B32 97, R_VSRC(6), S_LIT32, R_VSRC(5), BITOP3(0x36), 0x80   ; 0076c: v_bitop3_b32 v97, v6, 0x80, v5 bitop3:0x36
-    G1250_S_ADD_CO_I32 2, 2, 3                                                 ; 00778: s_add_co_i32 s2, s2, s3
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 0077c: s_set_vgpr_msb 64
-    G1250_V_WRITELANE_B32 0, 21, R_IMM(2), R_IMM(0)                            ; 00780: v_writelane_b32 v0 /*v256*/, s21, 2
-    G1250_S_ASHR_I32 2, 2, R_IMM(7)                                            ; 00788: s_ashr_i32 s2, s2, 7
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 0078c: s_set_vgpr_msb 0x4000
-    G1250_V_DUAL VOPD_MOV_B32, 182, S_LIT32, 0, VOPD_MOV_B32, 81, R_VSRC(80), 0, 0xff800000 ; 00790: v_dual_mov_b32 v182, 0xff800000 :: v_dual_mov_b32 v81, v80
-    G1250_V_DUAL VOPD_MOV_B32, 83, R_VSRC(80), 0, VOPD_MOV_B32, 84, R_VSRC(80), 0 ; 0079c: v_dual_mov_b32 v83, v80 :: v_dual_mov_b32 v84, v80
-    G1250_V_DUAL VOPD_MOV_B32, 85, R_VSRC(80), 0, VOPD_MOV_B32, 86, R_VSRC(80), 0 ; 007a4: v_dual_mov_b32 v85, v80 :: v_dual_mov_b32 v86, v80
-    G1250_V_DUAL VOPD_MOV_B32, 87, R_VSRC(80), 0, VOPD_MOV_B32, 88, R_VSRC(80), 0 ; 007ac: v_dual_mov_b32 v87, v80 :: v_dual_mov_b32 v88, v80
-    G1250_V_DUAL VOPD_MOV_B32, 89, R_VSRC(80), 0, VOPD_MOV_B32, 90, R_VSRC(80), 0 ; 007b4: v_dual_mov_b32 v89, v80 :: v_dual_mov_b32 v90, v80
-    G1250_V_DUAL VOPD_MOV_B32, 91, R_VSRC(80), 0, VOPD_MOV_B32, 92, R_VSRC(80), 0 ; 007bc: v_dual_mov_b32 v91, v80 :: v_dual_mov_b32 v92, v80
-    G1250_V_DUAL VOPD_MOV_B32, 93, R_VSRC(80), 0, VOPD_MOV_B32, 94, R_VSRC(80), 0 ; 007c4: v_dual_mov_b32 v93, v80 :: v_dual_mov_b32 v94, v80
-    G1250_V_DUAL VOPD_MOV_B32, 95, R_VSRC(80), 0, VOPD_MOV_B32, 48, R_VSRC(80), 0 ; 007cc: v_dual_mov_b32 v95, v80 :: v_dual_mov_b32 v48, v80
-    G1250_V_DUAL VOPD_MOV_B32, 49, R_VSRC(80), 0, VOPD_MOV_B32, 50, R_VSRC(80), 0 ; 007d4: v_dual_mov_b32 v49, v80 :: v_dual_mov_b32 v50, v80
-    G1250_V_DUAL VOPD_MOV_B32, 51, R_VSRC(80), 0, VOPD_MOV_B32, 52, R_VSRC(80), 0 ; 007dc: v_dual_mov_b32 v51, v80 :: v_dual_mov_b32 v52, v80
-    G1250_V_DUAL VOPD_MOV_B32, 53, R_VSRC(80), 0, VOPD_MOV_B32, 54, R_VSRC(80), 0 ; 007e4: v_dual_mov_b32 v53, v80 :: v_dual_mov_b32 v54, v80
-    G1250_V_DUAL VOPD_MOV_B32, 55, R_VSRC(80), 0, VOPD_MOV_B32, 32, R_VSRC(80), 0 ; 007ec: v_dual_mov_b32 v55, v80 :: v_dual_mov_b32 v32, v80
-    G1250_V_DUAL VOPD_MOV_B32, 33, R_VSRC(80), 0, VOPD_MOV_B32, 34, R_VSRC(80), 0 ; 007f4: v_dual_mov_b32 v33, v80 :: v_dual_mov_b32 v34, v80
+    G1250_S_LOAD_B64 4, 0, 80, S_NULL, M_NV                                    ; 00034: s_load_b64 s[4:5], s[0:1], 0x50 nv
+    G1250_S_LOAD_B64 8, 0, 176, S_NULL, M_NV                                   ; 0003c: s_load_b64 s[8:9], s[0:1], 0xb0 nv
+    G1250_S_ASHR_I32 3, S_TTMP(9), R_IMM(31)                                   ; 00044: s_ashr_i32 s3, ttmp9, 31
+    G1250_S_LSHL_B64 2, 2, R_IMM(2)                                            ; 00048: s_lshl_b64 s[2:3], s[2:3], 2
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 0004c: s_wait_kmcnt 0x0
+    G1250_S_LOAD_B32 6, 4, 0                                                   ; 00050: s_load_b32 s6, s[4:5], 0x0
+    G1250_S_ADD_NC_U64 2, 8, 2                                                 ; 00058: s_add_nc_u64 s[2:3], s[8:9], s[2:3]
+    G1250_S_LOAD_B32 3, 2, 0                                                   ; 0005c: s_load_b32 s3, s[2:3], 0x0
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 00064: s_wait_kmcnt 0x0
+    G1250_S_AND_B32 2, 3, S_LIT32, 0xffff                                      ; 00068: s_and_b32 s2, s3, 0xffff
+    G1250_S_ASHR_I32 22, 3, R_IMM(20)                                          ; 00070: s_ashr_i32 s22, s3, 20
+    G1250_S_LOAD_B32 11, 82, 0, 2, M_SCALE_OFFSET                              ; 00074: s_load_b32 s11, s[82:83], s2 offset:0x0 scale_offset
+    G1250_S_MUL_I32 94, 6, 22                                                  ; 0007c: s_mul_i32 s94, s6, s22
+    G1250_S_LSHL_B32 4, 94, R_IMM(7)                                           ; 00080: s_lshl_b32 s4, s94, 7
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 00084: s_wait_kmcnt 0x0
+    G1250_S_CMP_LT_I32 4, 11                                                   ; 00088: s_cmp_lt_i32 s4, s11
+    G1250_S_CBRANCH_SCC0 L_07674                                               ; 0008c: s_cbranch_scc0 7545
+    G1250_V_DUAL3 VOPD3_LSHRREV_B32, 3, R_IMM(4), 0, 0, VOPD3_BITOP2_B32, 2, R_IMM(15), 0, 64 ; 00090: v_dual_lshrrev_b32 v3, 4, v0 :: v_dual_bitop2_b32 v2, 15, v0 bitop3:0x40
+    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 4, R_IMM(4), 0, 0, VOPD3_BITOP2_B32, 1, R_IMM(16), 0, 64 ; 0009c: v_dual_lshlrev_b32 v4, 4, v0 :: v_dual_bitop2_b32 v1, 16, v0 bitop3:0x40
+    G1250_S_BFE_U32 104, 3, S_LIT32, 0x40010                                   ; 000a8: s_bfe_u32 s104, s3, 0x40010
+    G1250_S_MOV_B32 3, R_IMM(0)                                                ; 000b0: s_mov_b32 s3, 0
+    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 8, R_IMM(3), 2, 0, VOPD3_LSHLREV_B32, 5, R_IMM(8), 2, 0 ; 000b4: v_dual_lshlrev_b32 v8, 3, v2 :: v_dual_lshlrev_b32 v5, 8, v2
+    G1250_V_ADD3_U32 116, R_IMM(0), R_VSRC(4), R_VSRC(1)                       ; 000c0: v_add3_u32 v116, 0, v4, v1
+    G1250_V_LSHLREV_B32_E32 2, R_IMM(4), 2                                     ; 000c8: v_lshlrev_b32_e32 v2, 4, v2
+    G1250_V_LSHL_ADD_U32 4, R_VSRC(1), R_IMM(1), R_IMM(0)                      ; 000cc: v_lshl_add_u32 v4, v1, 1, 0
+    G1250_S_SET_VGPR_MSB 0x80                                                  ; 000d4: s_set_vgpr_msb 0x80
+    G1250_V_LSHRREV_B32_E32 155, R_IMM(1), 1                                   ; 000d8: v_lshrrev_b32_e32 v155 /*v667*/, 1, v1
+    G1250_S_LSHL_B32 23, 104, R_IMM(3)                                         ; 000dc: s_lshl_b32 s23, s104, 3
+    G1250_S_MOV_B32 12, 3                                                      ; 000e0: s_mov_b32 s12, s3
+    G1250_S_SET_VGPR_MSB 0x8000                                                ; 000e4: s_set_vgpr_msb 0x8000
+    G1250_V_OR_B32_E32 3, 23, 3                                                ; 000e8: v_or_b32_e32 v3, s23, v3
+    G1250_V_ADD3_U32 117, R_VSRC(4), R_VSRC(5), R_VSRC(2)                      ; 000ec: v_add3_u32 v117, v4, v5, v2
+    G1250_S_CLAUSE 0x2                                                         ; 000f4: s_clause 0x2
+    G1250_S_LOAD_B96 8, 0, 96, S_NULL, M_NV                                    ; 000f8: s_load_b96 s[8:10], s[0:1], 0x60 nv
+    G1250_S_LOAD_B64 20, 0, 152, S_NULL, M_NV                                  ; 00100: s_load_b64 s[20:21], s[0:1], 0x98 nv
+    G1250_S_LOAD_B128 16, 0, 64, S_NULL, M_NV                                  ; 00108: s_load_b128 s[16:19], s[0:1], 0x40 nv
+    G1250_V_OR_B32_E32 9, R_IMM(2), 3                                          ; 00110: v_or_b32_e32 v9, 2, v3
+    G1250_V_OR_B32_E32 10, R_IMM(4), 3                                         ; 00114: v_or_b32_e32 v10, 4, v3
+    G1250_V_OR_B32_E32 11, R_IMM(6), 3                                         ; 00118: v_or_b32_e32 v11, 6, v3
+    G1250_S_LOAD_B32 89, 0, 124, S_NULL, M_NV                                  ; 0011c: s_load_b32 s89, s[0:1], 0x7c nv
+    G1250_S_MOV_B32 13, 3                                                      ; 00124: s_mov_b32 s13, s3
+    G1250_S_MOV_B32 14, 3                                                      ; 00128: s_mov_b32 s14, s3
+    G1250_S_MOV_B32 15, 3                                                      ; 0012c: s_mov_b32 s15, s3
+    G1250_S_MUL_I32 25, 2, R_IMM(7)                                            ; 00130: s_mul_i32 s25, s2, 7
+    G1250_V_MOV_B64_E32 4, 12                                                  ; 00134: v_mov_b64_e32 v[4:5], s[12:13]
+    G1250_V_MOV_B64_E32 6, 14                                                  ; 00138: v_mov_b64_e32 v[6:7], s[14:15]
+    G1250_S_MOV_B32 4, R_IMM(1)                                                ; 0013c: s_mov_b32 s4, 1
+    G1250_S_MOV_B32 85, R_F2                                                   ; 00140: s_mov_b32 s85, 2.0
+    G1250_S_MOV_B32 5, 3                                                       ; 00144: s_mov_b32 s5, s3
+    G1250_S_MOV_B32 84, 3                                                      ; 00148: s_mov_b32 s84, s3
+    G1250_S_MOV_B32 88, 4                                                      ; 0014c: s_mov_b32 s88, s4
+    G1250_S_MOV_B32 91, 3                                                      ; 00150: s_mov_b32 s91, s3
+    G1250_S_MOV_B32 13, R_NEG(1)                                               ; 00154: s_mov_b32 s13, -1
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 00158: s_wait_kmcnt 0x0
+    G1250_V_MAD_U32 3, R_VSRC(3), 10, R_VSRC(8)                                ; 0015c: v_mad_u32 v3, v3, s10, v8
+    G1250_S_LOAD_B32 65, 0, 140, S_NULL, M_NV                                  ; 00164: s_load_b32 s65, s[0:1], 0x8c nv
+    G1250_S_LOAD_B32 12, 16, 0                                                 ; 0016c: s_load_b32 s12, s[16:17], 0x0
+    G1250_S_LOAD_B32 24, 18, 0                                                 ; 00174: s_load_b32 s24, s[18:19], 0x0
+    G1250_V_MAD_U32 118, 10, R_VSRC(9), R_VSRC(8)                              ; 0017c: v_mad_u32 v118, s10, v9, v8
+    G1250_S_WAIT_ALU 0x2f9f                                                    ; 00184: s_wait_alu depctr_va_vdst(2)
+    G1250_DS_STORE_B128 116, 4, 15232                                          ; 00188: ds_store_b128 v116, v[4:7] offset:15232
+    G1250_DS_STORE_B128 116, 4, 15776                                          ; 00190: ds_store_b128 v116, v[4:7] offset:15776
+    G1250_DS_STORE_B128 116, 4, 16320                                          ; 00198: ds_store_b128 v116, v[4:7] offset:16320
+    G1250_V_MAD_U32 119, 10, R_VSRC(10), R_VSRC(8)                             ; 001a0: v_mad_u32 v119, s10, v10, v8
+    G1250_DS_STORE_B128 116, 4, 16864                                          ; 001a8: ds_store_b128 v116, v[4:7] offset:16864
+    G1250_V_MAD_U32 120, 10, R_VSRC(11), R_VSRC(8)                             ; 001b0: v_mad_u32 v120, s10, v11, v8
+    G1250_S_MUL_I32 7, 25, 9                                                   ; 001b8: s_mul_i32 s7, s25, s9
+    G1250_S_WAIT_XCNT 0x0                                                      ; 001bc: s_wait_xcnt 0x0
+    G1250_S_MUL_U64 0, 20, 2                                                   ; 001c0: s_mul_u64 s[0:1], s[20:21], s[2:3]
+    G1250_V_ADD_LSHL_U32 121, R_VSRC(3), 7, R_IMM(1)                           ; 001c4: v_add_lshl_u32 v121, v3, s7, 1
+    G1250_V_ADD_LSHL_U32 122, R_VSRC(118), 7, R_IMM(1)                         ; 001cc: v_add_lshl_u32 v122, v118, s7, 1
+    G1250_V_ADD_LSHL_U32 123, R_VSRC(119), 7, R_IMM(1)                         ; 001d4: v_add_lshl_u32 v123, v119, s7, 1
+    G1250_V_ADD_LSHL_U32 124, R_VSRC(120), 7, R_IMM(1)                         ; 001dc: v_add_lshl_u32 v124, v120, s7, 1
+    G1250_S_ADD_CO_I32 2, 7, 9                                                 ; 001e4: s_add_co_i32 s2, s7, s9
+    G1250_S_LSHL_B64 0, 0, R_IMM(2)                                            ; 001e8: s_lshl_b64 s[0:1], s[0:1], 2
+    G1250_V_ADD_LSHL_U32 125, R_VSRC(3), 2, R_IMM(1)                           ; 001ec: v_add_lshl_u32 v125, v3, s2, 1
+    G1250_V_ADD_LSHL_U32 126, R_VSRC(118), 2, R_IMM(1)                         ; 001f4: v_add_lshl_u32 v126, v118, s2, 1
+    G1250_V_ADD_LSHL_U32 127, R_VSRC(119), 2, R_IMM(1)                         ; 001fc: v_add_lshl_u32 v127, v119, s2, 1
+    G1250_V_ADD_LSHL_U32 128, R_VSRC(120), 2, R_IMM(1)                         ; 00204: v_add_lshl_u32 v128, v120, s2, 1
+    G1250_S_ADD_CO_I32 7, 2, 9                                                 ; 0020c: s_add_co_i32 s7, s2, s9
+    G1250_S_MOV_B32 2, S_LIT32, 0xffffff                                       ; 00210: s_mov_b32 s2, 0xffffff
+    G1250_V_ADD_LSHL_U32 129, R_VSRC(3), 7, R_IMM(1)                           ; 00218: v_add_lshl_u32 v129, v3, s7, 1
+    G1250_V_ADD_LSHL_U32 130, R_VSRC(118), 7, R_IMM(1)                         ; 00220: v_add_lshl_u32 v130, v118, s7, 1
+    G1250_V_ADD_LSHL_U32 131, R_VSRC(119), 7, R_IMM(1)                         ; 00228: v_add_lshl_u32 v131, v119, s7, 1
+    G1250_V_ADD_LSHL_U32 132, R_VSRC(120), 7, R_IMM(1)                         ; 00230: v_add_lshl_u32 v132, v120, s7, 1
+    G1250_S_ADD_CO_I32 7, 7, 9                                                 ; 00238: s_add_co_i32 s7, s7, s9
+    G1250_S_ADD_NC_U64 14, 80, 0                                               ; 0023c: s_add_nc_u64 s[14:15], s[80:81], s[0:1]
+    G1250_V_ADD_LSHL_U32 133, R_VSRC(3), 7, R_IMM(1)                           ; 00240: v_add_lshl_u32 v133, v3, s7, 1
+    G1250_V_ADD_LSHL_U32 134, R_VSRC(118), 7, R_IMM(1)                         ; 00248: v_add_lshl_u32 v134, v118, s7, 1
+    G1250_V_ADD_LSHL_U32 135, R_VSRC(119), 7, R_IMM(1)                         ; 00250: v_add_lshl_u32 v135, v119, s7, 1
+    G1250_V_ADD_LSHL_U32 136, R_VSRC(120), 7, R_IMM(1)                         ; 00258: v_add_lshl_u32 v136, v120, s7, 1
+    G1250_S_ADD_CO_I32 0, 7, 9                                                 ; 00260: s_add_co_i32 s0, s7, s9
+    G1250_S_MOV_B32 96, 89                                                     ; 00264: s_mov_b32 s96, s89
+    G1250_V_ADD_LSHL_U32 137, R_VSRC(3), 0, R_IMM(1)                           ; 00268: v_add_lshl_u32 v137, v3, s0, 1
+    G1250_V_ADD_LSHL_U32 138, R_VSRC(118), 0, R_IMM(1)                         ; 00270: v_add_lshl_u32 v138, v118, s0, 1
+    G1250_V_ADD_LSHL_U32 139, R_VSRC(119), 0, R_IMM(1)                         ; 00278: v_add_lshl_u32 v139, v119, s0, 1
+    G1250_V_ADD_LSHL_U32 140, R_VSRC(120), 0, R_IMM(1)                         ; 00280: v_add_lshl_u32 v140, v120, s0, 1
+    G1250_S_ADD_CO_I32 0, 0, 9                                                 ; 00288: s_add_co_i32 s0, s0, s9
+    G1250_S_MOV_B32 60, 3                                                      ; 0028c: s_mov_b32 s60, s3
+    G1250_V_ADD_LSHL_U32 141, R_VSRC(3), 0, R_IMM(1)                           ; 00290: v_add_lshl_u32 v141, v3, s0, 1
+    G1250_V_ADD_LSHL_U32 142, R_VSRC(118), 0, R_IMM(1)                         ; 00298: v_add_lshl_u32 v142, v118, s0, 1
+    G1250_V_ADD_LSHL_U32 143, R_VSRC(119), 0, R_IMM(1)                         ; 002a0: v_add_lshl_u32 v143, v119, s0, 1
+    G1250_V_ADD_LSHL_U32 144, R_VSRC(120), 0, R_IMM(1)                         ; 002a8: v_add_lshl_u32 v144, v120, s0, 1
+    G1250_S_ADD_CO_I32 0, 0, 9                                                 ; 002b0: s_add_co_i32 s0, s0, s9
+    G1250_S_CMP_LT_U32 104, R_IMM(2)                                           ; 002b4: s_cmp_lt_u32 s104, 2
+    G1250_V_ADD_LSHL_U32 3, R_VSRC(3), 0, R_IMM(1)                             ; 002b8: v_add_lshl_u32 v3, v3, s0, 1
+    G1250_V_ADD_LSHL_U32 118, R_VSRC(118), 0, R_IMM(1)                         ; 002c0: v_add_lshl_u32 v118, v118, s0, 1
+    G1250_V_ADD_LSHL_U32 119, R_VSRC(119), 0, R_IMM(1)                         ; 002c8: v_add_lshl_u32 v119, v119, s0, 1
+    G1250_V_ADD_LSHL_U32 120, R_VSRC(120), 0, R_IMM(1)                         ; 002d0: v_add_lshl_u32 v120, v120, s0, 1
+    G1250_S_CSELECT_B32 S_VCC_LO, R_NEG(1), R_IMM(0)                           ; 002d8: s_cselect_b32 vcc_lo, -1, 0
+    G1250_S_OR_B64 0, 74, S_LIT64, 0xfc00000000000000                          ; 002dc: s_or_b64 s[0:1], s[74:75], 0xfc00000000000000
+    G1250_V_DUAL VOPD_CNDMASK_B32, 36, S_LIT32, 121, VOPD_CNDMASK_B32, 37, S_LIT32, 122, 0x80000000 ; 002e8: v_dual_cndmask_b32 v36, 0x80000000, v121 :: v_dual_cndmask_b32 v37, 0x80000000, v122
+    G1250_V_DUAL VOPD_CNDMASK_B32, 38, S_LIT32, 123, VOPD_CNDMASK_B32, 39, S_LIT32, 124, 0x80000000 ; 002f4: v_dual_cndmask_b32 v38, 0x80000000, v123 :: v_dual_cndmask_b32 v39, 0x80000000, v124
+    G1250_V_DUAL VOPD_CNDMASK_B32, 40, S_LIT32, 125, VOPD_CNDMASK_B32, 41, S_LIT32, 126, 0x80000000 ; 00300: v_dual_cndmask_b32 v40, 0x80000000, v125 :: v_dual_cndmask_b32 v41, 0x80000000, v126
+    G1250_V_DUAL VOPD_CNDMASK_B32, 42, S_LIT32, 127, VOPD_CNDMASK_B32, 43, S_LIT32, 128, 0x80000000 ; 0030c: v_dual_cndmask_b32 v42, 0x80000000, v127 :: v_dual_cndmask_b32 v43, 0x80000000, v128
+    G1250_V_DUAL VOPD_CNDMASK_B32, 44, S_LIT32, 129, VOPD_CNDMASK_B32, 45, S_LIT32, 130, 0x80000000 ; 00318: v_dual_cndmask_b32 v44, 0x80000000, v129 :: v_dual_cndmask_b32 v45, 0x80000000, v130
+    G1250_V_CNDMASK_B32_E32 46, S_LIT32, 131, 0x80000000                       ; 00324: v_cndmask_b32_e32 v46, 0x80000000, v131, vcc_lo
+    G1250_V_CNDMASK_B32_E32 48, S_LIT32, 132, 0x80000000                       ; 0032c: v_cndmask_b32_e32 v48, 0x80000000, v132, vcc_lo
+    G1250_V_CNDMASK_B32_E32 52, S_LIT32, 133, 0x80000000                       ; 00334: v_cndmask_b32_e32 v52, 0x80000000, v133, vcc_lo
+    G1250_V_CNDMASK_B32_E32 56, S_LIT32, 134, 0x80000000                       ; 0033c: v_cndmask_b32_e32 v56, 0x80000000, v134, vcc_lo
+    G1250_V_CNDMASK_B32_E32 60, S_LIT32, 135, 0x80000000                       ; 00344: v_cndmask_b32_e32 v60, 0x80000000, v135, vcc_lo
+    G1250_V_CNDMASK_B32_E32 64, S_LIT32, 136, 0x80000000                       ; 0034c: v_cndmask_b32_e32 v64, 0x80000000, v136, vcc_lo
+    G1250_V_CNDMASK_B32_E32 68, S_LIT32, 137, 0x80000000                       ; 00354: v_cndmask_b32_e32 v68, 0x80000000, v137, vcc_lo
+    G1250_V_DUAL VOPD_CNDMASK_B32, 72, S_LIT32, 138, VOPD_CNDMASK_B32, 121, S_LIT32, 139, 0x80000000 ; 0035c: v_dual_cndmask_b32 v72, 0x80000000, v138 :: v_dual_cndmask_b32 v121, 0x80000000, v139
+    G1250_V_DUAL VOPD_CNDMASK_B32, 122, S_LIT32, 140, VOPD_CNDMASK_B32, 123, S_LIT32, 141, 0x80000000 ; 00368: v_dual_cndmask_b32 v122, 0x80000000, v140 :: v_dual_cndmask_b32 v123, 0x80000000, v141
+    G1250_V_DUAL VOPD_CNDMASK_B32, 124, S_LIT32, 142, VOPD_CNDMASK_B32, 125, S_LIT32, 143, 0x80000000 ; 00374: v_dual_cndmask_b32 v124, 0x80000000, v142 :: v_dual_cndmask_b32 v125, 0x80000000, v143
+    G1250_V_DUAL VOPD_CNDMASK_B32, 126, S_LIT32, 144, VOPD_CNDMASK_B32, 3, S_LIT32, 3, 0x80000000 ; 00380: v_dual_cndmask_b32 v126, 0x80000000, v144 :: v_dual_cndmask_b32 v3, 0x80000000, v3
+    G1250_V_DUAL VOPD_CNDMASK_B32, 118, S_LIT32, 118, VOPD_CNDMASK_B32, 119, S_LIT32, 119, 0x80000000 ; 0038c: v_dual_cndmask_b32 v118, 0x80000000, v118 :: v_dual_cndmask_b32 v119, 0x80000000, v119
+    G1250_V_CNDMASK_B32_E32 120, S_LIT32, 120, 0x80000000                      ; 00398: v_cndmask_b32_e32 v120, 0x80000000, v120, vcc_lo
+    G1250_S_WAIT_ALU 0xef83                                                    ; 003a0: s_wait_alu depctr_va_vdst(14) depctr_vm_vsrc(0)
+    G1250_S_CLAUSE 0x7                                                         ; 003a4: s_clause 0x7
+    G1250_BUFFER_LOAD_B128 4, 36, 0, S_NULL, 0, M_OFFEN|M_FMT(1)               ; 003a8: buffer_load_b128 v[4:7], v36, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 8, 37, 0, S_NULL, 0, M_OFFEN|M_FMT(1)               ; 003b4: buffer_load_b128 v[8:11], v37, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 12, 38, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003c0: buffer_load_b128 v[12:15], v38, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 16, 39, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003cc: buffer_load_b128 v[16:19], v39, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 20, 40, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003d8: buffer_load_b128 v[20:23], v40, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 24, 41, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003e4: buffer_load_b128 v[24:27], v41, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 28, 42, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003f0: buffer_load_b128 v[28:31], v42, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 32, 43, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 003fc: buffer_load_b128 v[32:35], v43, s[0:3], null offen
+    G1250_S_ASHR_I32 95, 94, R_IMM(31)                                         ; 00408: s_ashr_i32 s95, s94, 31
+    G1250_S_ADD_CO_I32 7, 11, R_IMM(1)                                         ; 0040c: s_add_co_i32 s7, s11, 1
+    G1250_S_LSHL_B64 16, 94, R_IMM(2)                                          ; 00410: s_lshl_b64 s[16:17], s[94:95], 2
+    G1250_S_MIN_I32 7, 7, 11                                                   ; 00414: s_min_i32 s7, s7, s11
+    G1250_S_ADD_NC_U64 74, 14, 16                                              ; 00418: s_add_nc_u64 s[74:75], s[14:15], s[16:17]
+    G1250_S_ASHR_I32 9, 89, R_IMM(31)                                          ; 0041c: s_ashr_i32 s9, s89, 31
+    G1250_S_BITSET1_B32 77, R_IMM(31)                                          ; 00420: s_bitset1_b32 s77, 31
+    G1250_S_AND_B32 90, 9, S_LIT32, 0xffff                                     ; 00424: s_and_b32 s90, s9, 0xffff
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 0042c: s_wait_kmcnt 0x0
+    G1250_S_ASHR_I32 9, 65, R_IMM(31)                                          ; 00430: s_ashr_i32 s9, s65, 31
+    G1250_S_BITSET1_B32 79, R_IMM(31)                                          ; 00434: s_bitset1_b32 s79, 31
+    G1250_S_AND_B32 66, 9, S_LIT32, 0xffff                                     ; 00438: s_and_b32 s66, s9, 0xffff
+    G1250_S_ADDK_CO_I32 7, 0x7f                                                ; 00440: s_addk_co_i32 s7, 0x7f
+    G1250_S_ADD_CO_I32 6, 94, 6                                                ; 00444: s_add_co_i32 s6, s94, s6
+    G1250_S_ASHR_I32 9, 7, R_IMM(31)                                           ; 00448: s_ashr_i32 s9, s7, 31
+    G1250_S_NOT_B32 10, 94                                                     ; 0044c: s_not_b32 s10, s94
+    G1250_S_LSHR_B32 9, 9, R_IMM(25)                                           ; 00450: s_lshr_b32 s9, s9, 25
+    G1250_S_MOV_B32 97, 90                                                     ; 00454: s_mov_b32 s97, s90
+    G1250_S_ADD_CO_I32 7, 7, 9                                                 ; 00458: s_add_co_i32 s7, s7, s9
+    G1250_S_LSHL_B32 95, 8, R_IMM(1)                                           ; 0045c: s_lshl_b32 s95, s8, 1
+    G1250_S_ASHR_I32 7, 7, R_IMM(7)                                            ; 00460: s_ashr_i32 s7, s7, 7
+    G1250_S_MOV_B32 61, 85                                                     ; 00464: s_mov_b32 s61, s85
+    G1250_S_WAIT_ALU 0xdf93                                                    ; 00468: s_wait_alu depctr_va_vdst(13) depctr_vm_vsrc(4)
+    G1250_BUFFER_LOAD_B128 36, 44, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 0046c: buffer_load_b128 v[36:39], v44, s[0:3], null offen
+    G1250_S_MIN_I32 8, 6, 7                                                    ; 00478: s_min_i32 s8, s6, s7
+    G1250_S_WAIT_ALU 0xff87                                                    ; 0047c: s_wait_alu depctr_vm_vsrc(1)
+    G1250_BUFFER_LOAD_B128 40, 45, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 00480: buffer_load_b128 v[40:43], v45, s[0:3], null offen
+    G1250_S_ADD_CO_I32 S_VCC_HI, 8, 10                                         ; 0048c: s_add_co_i32 vcc_hi, s8, s10
+    G1250_S_WAIT_ALU 0xcf83                                                    ; 00490: s_wait_alu depctr_va_vdst(12) depctr_vm_vsrc(0)
+    G1250_BUFFER_LOAD_B128 44, 46, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 00494: buffer_load_b128 v[44:47], v46, s[0:3], null offen
+    G1250_S_MIN_I32 6, S_VCC_HI, R_IMM(1)                                      ; 004a0: s_min_i32 s6, vcc_hi, 1
+    G1250_S_WAIT_ALU 0xbf9f                                                    ; 004a4: s_wait_alu depctr_va_vdst(11)
+    G1250_BUFFER_LOAD_B128 48, 48, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 004a8: buffer_load_b128 v[48:51], v48, s[0:3], null offen
+    G1250_S_ASHR_I32 7, 6, R_IMM(31)                                           ; 004b4: s_ashr_i32 s7, s6, 31
+    G1250_S_WAIT_ALU 0xaf9f                                                    ; 004b8: s_wait_alu depctr_va_vdst(10)
+    G1250_BUFFER_LOAD_B128 52, 52, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 004bc: buffer_load_b128 v[52:55], v52, s[0:3], null offen
+    G1250_S_LSHL_B64 6, 6, R_IMM(2)                                            ; 004c8: s_lshl_b64 s[6:7], s[6:7], 2
+    G1250_S_WAIT_ALU 0x9f9f                                                    ; 004cc: s_wait_alu depctr_va_vdst(9)
+    G1250_BUFFER_LOAD_B128 56, 56, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 004d0: buffer_load_b128 v[56:59], v56, s[0:3], null offen
+    G1250_S_ADD_NC_U64 6, 74, 6                                                ; 004dc: s_add_nc_u64 s[6:7], s[74:75], s[6:7]
+    G1250_S_WAIT_ALU 0x8f9f                                                    ; 004e0: s_wait_alu depctr_va_vdst(8)
+    G1250_BUFFER_LOAD_B128 60, 60, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 004e4: buffer_load_b128 v[60:63], v60, s[0:3], null offen
+    G1250_S_MOV_B32 64, 4                                                      ; 004f0: s_mov_b32 s64, s4
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 004f4: s_wait_alu depctr_va_vdst(7)
+    G1250_BUFFER_LOAD_B128 64, 64, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 004f8: buffer_load_b128 v[64:67], v64, s[0:3], null offen
+    G1250_S_MOV_B32 67, 3                                                      ; 00504: s_mov_b32 s67, s3
+    G1250_S_WAIT_ALU 0x6f9f                                                    ; 00508: s_wait_alu depctr_va_vdst(6)
+    G1250_BUFFER_LOAD_B128 68, 68, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 0050c: buffer_load_b128 v[68:71], v68, s[0:3], null offen
+    G1250_S_MOV_B32 98, 65                                                     ; 00518: s_mov_b32 s98, s65
+    G1250_S_WAIT_ALU 0x5f9f                                                    ; 0051c: s_wait_alu depctr_va_vdst(5)
+    G1250_BUFFER_LOAD_B128 72, 72, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 00520: buffer_load_b128 v[72:75], v72, s[0:3], null offen
+    G1250_S_MOV_B32 99, 66                                                     ; 0052c: s_mov_b32 s99, s66
+    G1250_BUFFER_LOAD_B128 76, 121, 0, S_NULL, 0, M_OFFEN|M_FMT(1)             ; 00530: buffer_load_b128 v[76:79], v121, s[0:3], null offen
+    G1250_S_WAIT_ALU 0x4f9f                                                    ; 0053c: s_wait_alu depctr_va_vdst(4)
+    G1250_S_CLAUSE 0x1                                                         ; 00540: s_clause 0x1
+    G1250_BUFFER_LOAD_B128 80, 122, 0, S_NULL, 0, M_OFFEN|M_FMT(1)             ; 00544: buffer_load_b128 v[80:83], v122, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 84, 123, 0, S_NULL, 0, M_OFFEN|M_FMT(1)             ; 00550: buffer_load_b128 v[84:87], v123, s[0:3], null offen
+    G1250_S_WAIT_ALU 0x3f9f                                                    ; 0055c: s_wait_alu depctr_va_vdst(3)
+    G1250_S_CLAUSE 0x1                                                         ; 00560: s_clause 0x1
+    G1250_BUFFER_LOAD_B128 88, 124, 0, S_NULL, 0, M_OFFEN|M_FMT(1)             ; 00564: buffer_load_b128 v[88:91], v124, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 92, 125, 0, S_NULL, 0, M_OFFEN|M_FMT(1)             ; 00570: buffer_load_b128 v[92:95], v125, s[0:3], null offen
+    G1250_S_WAIT_ALU 0x2f9f                                                    ; 0057c: s_wait_alu depctr_va_vdst(2)
+    G1250_S_CLAUSE 0x1                                                         ; 00580: s_clause 0x1
+    G1250_BUFFER_LOAD_B128 96, 126, 0, S_NULL, 0, M_OFFEN|M_FMT(1)             ; 00584: buffer_load_b128 v[96:99], v126, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 100, 3, 0, S_NULL, 0, M_OFFEN|M_FMT(1)              ; 00590: buffer_load_b128 v[100:103], v3, s[0:3], null offen
+    G1250_S_WAIT_ALU 0x1f9f                                                    ; 0059c: s_wait_alu depctr_va_vdst(1)
+    G1250_S_CLAUSE 0x1                                                         ; 005a0: s_clause 0x1
+    G1250_BUFFER_LOAD_B128 104, 118, 0, S_NULL, 0, M_OFFEN|M_FMT(1)            ; 005a4: buffer_load_b128 v[104:107], v118, s[0:3], null offen
+    G1250_BUFFER_LOAD_B128 108, 119, 0, S_NULL, 0, M_OFFEN|M_FMT(1)            ; 005b0: buffer_load_b128 v[108:111], v119, s[0:3], null offen
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 005bc: s_wait_alu depctr_va_vdst(0)
+    G1250_BUFFER_LOAD_B128 112, 120, 0, S_NULL, 0, M_OFFEN|M_FMT(1)            ; 005c0: buffer_load_b128 v[112:115], v120, s[0:3], null offen
+    G1250_S_WAIT_LOADCNT 0x1b                                                  ; 005cc: s_wait_loadcnt 0x1b
+    G1250_V_DUAL VOPD_CNDMASK_B32, 7, R_IMM(0), 7, VOPD_CNDMASK_B32, 6, R_IMM(0), 6 ; 005d0: v_dual_cndmask_b32 v7, 0, v7 :: v_dual_cndmask_b32 v6, 0, v6
+    G1250_V_DUAL VOPD_CNDMASK_B32, 5, R_IMM(0), 5, VOPD_CNDMASK_B32, 4, R_IMM(0), 4 ; 005d8: v_dual_cndmask_b32 v5, 0, v5 :: v_dual_cndmask_b32 v4, 0, v4
+    G1250_S_WAIT_LOADCNT 0x1a                                                  ; 005e0: s_wait_loadcnt 0x1a
+    G1250_V_DUAL VOPD_CNDMASK_B32, 11, R_IMM(0), 11, VOPD_CNDMASK_B32, 10, R_IMM(0), 10 ; 005e4: v_dual_cndmask_b32 v11, 0, v11 :: v_dual_cndmask_b32 v10, 0, v10
+    G1250_V_DUAL VOPD_CNDMASK_B32, 9, R_IMM(0), 9, VOPD_CNDMASK_B32, 8, R_IMM(0), 8 ; 005ec: v_dual_cndmask_b32 v9, 0, v9 :: v_dual_cndmask_b32 v8, 0, v8
+    G1250_S_WAIT_LOADCNT 0x19                                                  ; 005f4: s_wait_loadcnt 0x19
+    G1250_V_DUAL VOPD_CNDMASK_B32, 15, R_IMM(0), 15, VOPD_CNDMASK_B32, 14, R_IMM(0), 14 ; 005f8: v_dual_cndmask_b32 v15, 0, v15 :: v_dual_cndmask_b32 v14, 0, v14
+    G1250_V_DUAL VOPD_CNDMASK_B32, 13, R_IMM(0), 13, VOPD_CNDMASK_B32, 12, R_IMM(0), 12 ; 00600: v_dual_cndmask_b32 v13, 0, v13 :: v_dual_cndmask_b32 v12, 0, v12
+    G1250_S_WAIT_LOADCNT 0x18                                                  ; 00608: s_wait_loadcnt 0x18
+    G1250_V_DUAL VOPD_CNDMASK_B32, 19, R_IMM(0), 19, VOPD_CNDMASK_B32, 18, R_IMM(0), 18 ; 0060c: v_dual_cndmask_b32 v19, 0, v19 :: v_dual_cndmask_b32 v18, 0, v18
+    G1250_V_DUAL VOPD_CNDMASK_B32, 17, R_IMM(0), 17, VOPD_CNDMASK_B32, 16, R_IMM(0), 16 ; 00614: v_dual_cndmask_b32 v17, 0, v17 :: v_dual_cndmask_b32 v16, 0, v16
+    G1250_S_WAIT_LOADCNT 0x17                                                  ; 0061c: s_wait_loadcnt 0x17
+    G1250_V_DUAL VOPD_CNDMASK_B32, 23, R_IMM(0), 23, VOPD_CNDMASK_B32, 22, R_IMM(0), 22 ; 00620: v_dual_cndmask_b32 v23, 0, v23 :: v_dual_cndmask_b32 v22, 0, v22
+    G1250_V_DUAL VOPD_CNDMASK_B32, 21, R_IMM(0), 21, VOPD_CNDMASK_B32, 20, R_IMM(0), 20 ; 00628: v_dual_cndmask_b32 v21, 0, v21 :: v_dual_cndmask_b32 v20, 0, v20
+    G1250_S_WAIT_LOADCNT 0x16                                                  ; 00630: s_wait_loadcnt 0x16
+    G1250_V_DUAL VOPD_CNDMASK_B32, 27, R_IMM(0), 27, VOPD_CNDMASK_B32, 26, R_IMM(0), 26 ; 00634: v_dual_cndmask_b32 v27, 0, v27 :: v_dual_cndmask_b32 v26, 0, v26
+    G1250_V_DUAL VOPD_CNDMASK_B32, 25, R_IMM(0), 25, VOPD_CNDMASK_B32, 24, R_IMM(0), 24 ; 0063c: v_dual_cndmask_b32 v25, 0, v25 :: v_dual_cndmask_b32 v24, 0, v24
+    G1250_S_WAIT_LOADCNT 0x15                                                  ; 00644: s_wait_loadcnt 0x15
+    G1250_V_DUAL VOPD_CNDMASK_B32, 31, R_IMM(0), 31, VOPD_CNDMASK_B32, 30, R_IMM(0), 30 ; 00648: v_dual_cndmask_b32 v31, 0, v31 :: v_dual_cndmask_b32 v30, 0, v30
+    G1250_V_DUAL VOPD_CNDMASK_B32, 29, R_IMM(0), 29, VOPD_CNDMASK_B32, 28, R_IMM(0), 28 ; 00650: v_dual_cndmask_b32 v29, 0, v29 :: v_dual_cndmask_b32 v28, 0, v28
+    G1250_S_WAIT_LOADCNT 0x14                                                  ; 00658: s_wait_loadcnt 0x14
+    G1250_V_DUAL VOPD_CNDMASK_B32, 35, R_IMM(0), 35, VOPD_CNDMASK_B32, 34, R_IMM(0), 34 ; 0065c: v_dual_cndmask_b32 v35, 0, v35 :: v_dual_cndmask_b32 v34, 0, v34
+    G1250_V_DUAL VOPD_CNDMASK_B32, 33, R_IMM(0), 33, VOPD_CNDMASK_B32, 32, R_IMM(0), 32 ; 00664: v_dual_cndmask_b32 v33, 0, v33 :: v_dual_cndmask_b32 v32, 0, v32
+    G1250_S_WAIT_LOADCNT 0x13                                                  ; 0066c: s_wait_loadcnt 0x13
+    G1250_V_DUAL VOPD_CNDMASK_B32, 39, R_IMM(0), 39, VOPD_CNDMASK_B32, 38, R_IMM(0), 38 ; 00670: v_dual_cndmask_b32 v39, 0, v39 :: v_dual_cndmask_b32 v38, 0, v38
+    G1250_V_DUAL VOPD_CNDMASK_B32, 37, R_IMM(0), 37, VOPD_CNDMASK_B32, 36, R_IMM(0), 36 ; 00678: v_dual_cndmask_b32 v37, 0, v37 :: v_dual_cndmask_b32 v36, 0, v36
+    G1250_S_WAIT_LOADCNT 0x12                                                  ; 00680: s_wait_loadcnt 0x12
+    G1250_V_DUAL VOPD_CNDMASK_B32, 43, R_IMM(0), 43, VOPD_CNDMASK_B32, 42, R_IMM(0), 42 ; 00684: v_dual_cndmask_b32 v43, 0, v43 :: v_dual_cndmask_b32 v42, 0, v42
+    G1250_V_DUAL VOPD_CNDMASK_B32, 41, R_IMM(0), 41, VOPD_CNDMASK_B32, 40, R_IMM(0), 40 ; 0068c: v_dual_cndmask_b32 v41, 0, v41 :: v_dual_cndmask_b32 v40, 0, v40
+    G1250_S_WAIT_LOADCNT 0x11                                                  ; 00694: s_wait_loadcnt 0x11
+    G1250_S_WAIT_ALU 0xff9b                                                    ; 00698: s_wait_alu depctr_vm_vsrc(6)
+    G1250_V_DUAL VOPD_CNDMASK_B32, 47, R_IMM(0), 47, VOPD_CNDMASK_B32, 46, R_IMM(0), 46 ; 0069c: v_dual_cndmask_b32 v47, 0, v47 :: v_dual_cndmask_b32 v46, 0, v46
+    G1250_V_DUAL VOPD_CNDMASK_B32, 45, R_IMM(0), 45, VOPD_CNDMASK_B32, 44, R_IMM(0), 44 ; 006a4: v_dual_cndmask_b32 v45, 0, v45 :: v_dual_cndmask_b32 v44, 0, v44
+    G1250_S_WAIT_LOADCNT 0x10                                                  ; 006ac: s_wait_loadcnt 0x10
+    G1250_V_DUAL VOPD_CNDMASK_B32, 51, R_IMM(0), 51, VOPD_CNDMASK_B32, 50, R_IMM(0), 50 ; 006b0: v_dual_cndmask_b32 v51, 0, v51 :: v_dual_cndmask_b32 v50, 0, v50
+    G1250_V_CNDMASK_B32_E32 49, R_IMM(0), 49                                   ; 006b8: v_cndmask_b32_e32 v49, 0, v49, vcc_lo
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 006bc: s_wait_alu depctr_va_vdst(14)
+    G1250_DS_STORE_B128 116, 4                                                 ; 006c0: ds_store_b128 v116, v[4:7]
+    G1250_V_CNDMASK_B32_E32 48, R_IMM(0), 48                                   ; 006c8: v_cndmask_b32_e32 v48, 0, v48, vcc_lo
+    G1250_DS_STORE_B128 116, 8, 544                                            ; 006cc: ds_store_b128 v116, v[8:11] offset:544
+    G1250_S_WAIT_LOADCNT 0xf                                                   ; 006d4: s_wait_loadcnt 0xf
+    G1250_S_WAIT_ALU 0xff83                                                    ; 006d8: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_CNDMASK_B32_E32 7, R_IMM(0), 55                                    ; 006dc: v_cndmask_b32_e32 v7, 0, v55, vcc_lo
+    G1250_DS_STORE_B128 116, 12, 1088                                          ; 006e0: ds_store_b128 v116, v[12:15] offset:1088
+    G1250_V_CNDMASK_B32_E32 6, R_IMM(0), 54                                    ; 006e8: v_cndmask_b32_e32 v6, 0, v54, vcc_lo
+    G1250_DS_STORE_B128 116, 16, 1632                                          ; 006ec: ds_store_b128 v116, v[16:19] offset:1632
+    G1250_V_CNDMASK_B32_E32 5, R_IMM(0), 53                                    ; 006f4: v_cndmask_b32_e32 v5, 0, v53, vcc_lo
+    G1250_DS_STORE_B128 116, 20, 2176                                          ; 006f8: ds_store_b128 v116, v[20:23] offset:2176
+    G1250_V_CNDMASK_B32_E32 4, R_IMM(0), 52                                    ; 00700: v_cndmask_b32_e32 v4, 0, v52, vcc_lo
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 00704: s_wait_alu depctr_va_vdst(14)
+    G1250_DS_STORE_B128 116, 24, 2720                                          ; 00708: ds_store_b128 v116, v[24:27] offset:2720
+    G1250_S_WAIT_LOADCNT 0xe                                                   ; 00710: s_wait_loadcnt 0xe
+    G1250_V_CNDMASK_B32_E32 11, R_IMM(0), 59                                   ; 00714: v_cndmask_b32_e32 v11, 0, v59, vcc_lo
+    G1250_DS_STORE_B128 116, 28, 3264                                          ; 00718: ds_store_b128 v116, v[28:31] offset:3264
+    G1250_V_CNDMASK_B32_E32 10, R_IMM(0), 58                                   ; 00720: v_cndmask_b32_e32 v10, 0, v58, vcc_lo
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 00724: s_wait_alu depctr_va_vdst(14)
+    G1250_DS_STORE_B128 116, 32, 3808                                          ; 00728: ds_store_b128 v116, v[32:35] offset:3808
+    G1250_V_CNDMASK_B32_E32 9, R_IMM(0), 57                                    ; 00730: v_cndmask_b32_e32 v9, 0, v57, vcc_lo
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 00734: s_wait_alu depctr_va_vdst(14)
+    G1250_DS_STORE_B128 116, 36, 4352                                          ; 00738: ds_store_b128 v116, v[36:39] offset:4352
+    G1250_V_CNDMASK_B32_E32 8, R_IMM(0), 56                                    ; 00740: v_cndmask_b32_e32 v8, 0, v56, vcc_lo
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 00744: s_wait_alu depctr_va_vdst(13)
+    G1250_DS_STORE_B128 116, 40, 4896                                          ; 00748: ds_store_b128 v116, v[40:43] offset:4896
+    G1250_S_WAIT_LOADCNT 0xd                                                   ; 00750: s_wait_loadcnt 0xd
+    G1250_S_WAIT_ALU 0xff9b                                                    ; 00754: s_wait_alu depctr_vm_vsrc(6)
+    G1250_V_CNDMASK_B32_E32 15, R_IMM(0), 63                                   ; 00758: v_cndmask_b32_e32 v15, 0, v63, vcc_lo
+    G1250_S_WAIT_ALU 0xcf9f                                                    ; 0075c: s_wait_alu depctr_va_vdst(12)
+    G1250_DS_STORE_B128 116, 44, 5440                                          ; 00760: ds_store_b128 v116, v[44:47] offset:5440
+    G1250_V_CNDMASK_B32_E32 14, R_IMM(0), 62                                   ; 00768: v_cndmask_b32_e32 v14, 0, v62, vcc_lo
+    G1250_S_WAIT_ALU 0xaf9f                                                    ; 0076c: s_wait_alu depctr_va_vdst(10)
+    G1250_DS_STORE_B128 116, 48, 5984                                          ; 00770: ds_store_b128 v116, v[48:51] offset:5984
+    G1250_V_DUAL VOPD_CNDMASK_B32, 13, R_IMM(0), 61, VOPD_CNDMASK_B32, 12, R_IMM(0), 60 ; 00778: v_dual_cndmask_b32 v13, 0, v61 :: v_dual_cndmask_b32 v12, 0, v60
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 00780: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 4, 6528                                           ; 00784: ds_store_b128 v116, v[4:7] offset:6528
+    G1250_S_WAIT_LOADCNT 0xc                                                   ; 0078c: s_wait_loadcnt 0xc
+    G1250_S_WAIT_ALU 0xff83                                                    ; 00790: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_DUAL VOPD_CNDMASK_B32, 7, R_IMM(0), 67, VOPD_CNDMASK_B32, 6, R_IMM(0), 66 ; 00794: v_dual_cndmask_b32 v7, 0, v67 :: v_dual_cndmask_b32 v6, 0, v66
+    G1250_V_DUAL VOPD_CNDMASK_B32, 5, R_IMM(0), 65, VOPD_CNDMASK_B32, 4, R_IMM(0), 64 ; 0079c: v_dual_cndmask_b32 v5, 0, v65 :: v_dual_cndmask_b32 v4, 0, v64
+    G1250_S_WAIT_LOADCNT 0xb                                                   ; 007a4: s_wait_loadcnt 0xb
+    G1250_V_DUAL VOPD_CNDMASK_B32, 19, R_IMM(0), 71, VOPD_CNDMASK_B32, 18, R_IMM(0), 70 ; 007a8: v_dual_cndmask_b32 v19, 0, v71 :: v_dual_cndmask_b32 v18, 0, v70
+    G1250_V_CNDMASK_B32_E32 17, R_IMM(0), 69                                   ; 007b0: v_cndmask_b32_e32 v17, 0, v69, vcc_lo
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 007b4: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 8, 7072                                           ; 007b8: ds_store_b128 v116, v[8:11] offset:7072
+    G1250_S_WAIT_LOADCNT 0xa                                                   ; 007c0: s_wait_loadcnt 0xa
+    G1250_S_WAIT_ALU 0xff83                                                    ; 007c4: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_DUAL VOPD_CNDMASK_B32, 16, R_IMM(0), 68, VOPD_CNDMASK_B32, 11, R_IMM(0), 75 ; 007c8: v_dual_cndmask_b32 v16, 0, v68 :: v_dual_cndmask_b32 v11, 0, v75
+    G1250_V_DUAL VOPD_CNDMASK_B32, 10, R_IMM(0), 74, VOPD_CNDMASK_B32, 9, R_IMM(0), 73 ; 007d0: v_dual_cndmask_b32 v10, 0, v74 :: v_dual_cndmask_b32 v9, 0, v73
+    G1250_S_WAIT_LOADCNT 0x9                                                   ; 007d8: s_wait_loadcnt 0x9
+    G1250_V_DUAL VOPD_CNDMASK_B32, 8, R_IMM(0), 72, VOPD_CNDMASK_B32, 23, R_IMM(0), 79 ; 007dc: v_dual_cndmask_b32 v8, 0, v72 :: v_dual_cndmask_b32 v23, 0, v79
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 007e4: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 12, 7616                                          ; 007e8: ds_store_b128 v116, v[12:15] offset:7616
+    G1250_V_DUAL VOPD_CNDMASK_B32, 22, R_IMM(0), 78, VOPD_CNDMASK_B32, 21, R_IMM(0), 77 ; 007f0: v_dual_cndmask_b32 v22, 0, v78 :: v_dual_cndmask_b32 v21, 0, v77
+    G1250_S_WAIT_LOADCNT 0x8                                                   ; 007f8: s_wait_loadcnt 0x8
     G1250_S_WAIT_ALU 0xff83                                                    ; 007fc: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_DUAL VOPD_MOV_B32, 35, R_VSRC(80), 0, VOPD_MOV_B32, 36, R_VSRC(80), 0 ; 00800: v_dual_mov_b32 v35, v80 :: v_dual_mov_b32 v36, v80
-    G1250_V_DUAL VOPD_MOV_B32, 37, R_VSRC(80), 0, VOPD_MOV_B32, 38, R_VSRC(80), 0 ; 00808: v_dual_mov_b32 v37, v80 :: v_dual_mov_b32 v38, v80
-    G1250_V_DUAL VOPD_MOV_B32, 39, R_VSRC(80), 0, VOPD_MOV_B32, 24, R_VSRC(80), 0 ; 00810: v_dual_mov_b32 v39, v80 :: v_dual_mov_b32 v24, v80
-    G1250_V_DUAL VOPD_MOV_B32, 25, R_VSRC(80), 0, VOPD_MOV_B32, 26, R_VSRC(80), 0 ; 00818: v_dual_mov_b32 v25, v80 :: v_dual_mov_b32 v26, v80
-    G1250_V_DUAL VOPD_MOV_B32, 27, R_VSRC(80), 0, VOPD_MOV_B32, 28, R_VSRC(80), 0 ; 00820: v_dual_mov_b32 v27, v80 :: v_dual_mov_b32 v28, v80
-    G1250_V_DUAL VOPD_MOV_B32, 29, R_VSRC(80), 0, VOPD_MOV_B32, 30, R_VSRC(80), 0 ; 00828: v_dual_mov_b32 v29, v80 :: v_dual_mov_b32 v30, v80
-    G1250_V_DUAL VOPD_MOV_B32, 31, R_VSRC(80), 0, VOPD_MOV_B32, 16, R_VSRC(80), 0 ; 00830: v_dual_mov_b32 v31, v80 :: v_dual_mov_b32 v16, v80
-    G1250_V_DUAL VOPD_MOV_B32, 17, R_VSRC(80), 0, VOPD_MOV_B32, 18, R_VSRC(80), 0 ; 00838: v_dual_mov_b32 v17, v80 :: v_dual_mov_b32 v18, v80
-    G1250_V_DUAL VOPD_MOV_B32, 19, R_VSRC(80), 0, VOPD_MOV_B32, 20, R_VSRC(80), 0 ; 00840: v_dual_mov_b32 v19, v80 :: v_dual_mov_b32 v20, v80
-    G1250_V_DUAL VOPD_MOV_B32, 21, R_VSRC(80), 0, VOPD_MOV_B32, 22, R_VSRC(80), 0 ; 00848: v_dual_mov_b32 v21, v80 :: v_dual_mov_b32 v22, v80
-    G1250_V_DUAL VOPD_MOV_B32, 23, R_VSRC(80), 0, VOPD_MOV_B32, 8, R_VSRC(80), 0 ; 00850: v_dual_mov_b32 v23, v80 :: v_dual_mov_b32 v8, v80
-    G1250_V_DUAL VOPD_MOV_B32, 9, R_VSRC(80), 0, VOPD_MOV_B32, 10, R_VSRC(80), 0 ; 00858: v_dual_mov_b32 v9, v80 :: v_dual_mov_b32 v10, v80
-    G1250_V_DUAL VOPD_MOV_B32, 11, R_VSRC(80), 0, VOPD_MOV_B32, 12, R_VSRC(80), 0 ; 00860: v_dual_mov_b32 v11, v80 :: v_dual_mov_b32 v12, v80
-    G1250_V_DUAL VOPD_MOV_B32, 13, R_VSRC(80), 0, VOPD_MOV_B32, 14, R_VSRC(80), 0 ; 00868: v_dual_mov_b32 v13, v80 :: v_dual_mov_b32 v14, v80
-    G1250_V_LSHL_ADD_U32 175, 9, R_IMM(3), R_VSRC(174)                         ; 00870: v_lshl_add_u32 v175, s9, 3, v174
-    G1250_V_DUAL VOPD_MOV_B32, 0, R_VSRC(80), 0, VOPD_MOV_B32, 1, R_VSRC(80), 0 ; 00878: v_dual_mov_b32 v0, v80 :: v_dual_mov_b32 v1, v80
-    G1250_V_ADD3_U32 177, 11, R_VSRC(4), S_LIT32, 0, 0x77                      ; 00880: v_add3_u32 v177, s11, v4, 0x77
-    G1250_V_DUAL VOPD_MOV_B32, 3, R_VSRC(80), 0, VOPD_MOV_B32, 4, R_VSRC(80), 0 ; 0088c: v_dual_mov_b32 v3, v80 :: v_dual_mov_b32 v4, v80
-    G1250_V_DUAL VOPD_MOV_B32, 5, R_VSRC(80), 0, VOPD_ADD_NC_U32, 178, S_LIT32, 7, 0x10000 ; 00894: v_dual_mov_b32 v5, v80 :: v_dual_add_nc_u32 v178, 0x10000, v7
-    G1250_V_DUAL VOPD_MOV_B32, 6, R_VSRC(80), 0, VOPD_ADD_NC_U32, 179, S_LIT32, 96, 0x10000 ; 008a0: v_dual_mov_b32 v6, v80 :: v_dual_add_nc_u32 v179, 0x10000, v96
-    G1250_V_DUAL VOPD_MOV_B32, 7, R_VSRC(80), 0, VOPD_ADD_NC_U32, 180, S_LIT32, 97, 0x10000 ; 008ac: v_dual_mov_b32 v7, v80 :: v_dual_add_nc_u32 v180, 0x10000, v97
-    G1250_S_MIN_I32 2, 2, 83                                                   ; 008b8: s_min_i32 s2, s2, s83
-    G1250_S_MOV_B32 104, 84                                                    ; 008bc: s_mov_b32 s104, s84
-    G1250_S_MOV_B32 S_VCC_HI, R_IMM(2)                                         ; 008c0: s_mov_b32 vcc_hi, 2
-    G1250_S_MOV_B32 101, 100                                                   ; 008c4: s_mov_b32 s101, s100
-    G1250_S_MOV_B32 1, S_LIT32, 0x76543210                                     ; 008c8: s_mov_b32 s1, 0x76543210
-    G1250_S_MAX_I32 2, 2, 82                                                   ; 008d0: s_max_i32 s2, s2, s82
-    G1250_S_BRANCH L_015ac                                                     ; 008d4: s_branch 821
-L_008d8:
-    G1250_V_MOV_B64_E32 184, 100                                               ; 008d8: v_mov_b64_e32 v[184:185], s[100:101]
-    G1250_V_ADD_NC_U32_E32 252, S_LIT32, 173, 0x10000                          ; 008dc: v_add_nc_u32_e32 v252, 0x10000, v173
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 008e4: s_set_vgpr_msb 64
-    G1250_V_ADD_NC_U32_E32 1, 3, 175                                           ; 008e8: v_add_nc_u32_e32 v1 /*v257*/, s3, v175
-    G1250_S_ADD_CO_I32 82, 82, R_IMM(1)                                        ; 008ec: s_add_co_i32 s82, s82, 1
-    G1250_S_ADD_CO_I32 S_VCC_HI, S_VCC_HI, R_IMM(1)                            ; 008f0: s_add_co_i32 vcc_hi, vcc_hi, 1
-    G1250_S_MOV_B32 10, 86                                                     ; 008f4: s_mov_b32 s10, s86
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 008f8: s_set_vgpr_msb 0x4000
-    G1250_V_PK_MUL_F32 186, R_VSRC(184), R_VSRC(128), R_IMM(0), P_OPSEL_HI(7)  ; 008fc: v_pk_mul_f32 v[186:187], v[184:185], v[128:129]
-    G1250_V_PK_MUL_F32 188, R_VSRC(184), R_VSRC(130), R_IMM(0), P_OPSEL_HI(7)  ; 00904: v_pk_mul_f32 v[188:189], v[184:185], v[130:131]
-    G1250_V_PK_MUL_F32 190, R_VSRC(184), R_VSRC(132), R_IMM(0), P_OPSEL_HI(7)  ; 0090c: v_pk_mul_f32 v[190:191], v[184:185], v[132:133]
-    G1250_V_PK_MUL_F32 192, R_VSRC(184), R_VSRC(134), R_IMM(0), P_OPSEL_HI(7)  ; 00914: v_pk_mul_f32 v[192:193], v[184:185], v[134:135]
-    G1250_V_PK_MUL_F32 194, R_VSRC(184), R_VSRC(136), R_IMM(0), P_OPSEL_HI(7)  ; 0091c: v_pk_mul_f32 v[194:195], v[184:185], v[136:137]
-    G1250_V_PK_MUL_F32 196, R_VSRC(184), R_VSRC(138), R_IMM(0), P_OPSEL_HI(7)  ; 00924: v_pk_mul_f32 v[196:197], v[184:185], v[138:139]
-    G1250_V_PK_MUL_F32 198, R_VSRC(184), R_VSRC(140), R_IMM(0), P_OPSEL_HI(7)  ; 0092c: v_pk_mul_f32 v[198:199], v[184:185], v[140:141]
-    G1250_V_PK_MUL_F32 200, R_VSRC(184), R_VSRC(142), R_IMM(0), P_OPSEL_HI(7)  ; 00934: v_pk_mul_f32 v[200:201], v[184:185], v[142:143]
-    G1250_V_PK_MUL_F32 202, R_VSRC(184), R_VSRC(112), R_IMM(0), P_OPSEL_HI(7)  ; 0093c: v_pk_mul_f32 v[202:203], v[184:185], v[112:113]
-    G1250_V_PK_MUL_F32 204, R_VSRC(184), R_VSRC(114), R_IMM(0), P_OPSEL_HI(7)  ; 00944: v_pk_mul_f32 v[204:205], v[184:185], v[114:115]
-    G1250_V_PK_MUL_F32 206, R_VSRC(184), R_VSRC(116), R_IMM(0), P_OPSEL_HI(7)  ; 0094c: v_pk_mul_f32 v[206:207], v[184:185], v[116:117]
-    G1250_V_PK_MUL_F32 208, R_VSRC(184), R_VSRC(118), R_IMM(0), P_OPSEL_HI(7)  ; 00954: v_pk_mul_f32 v[208:209], v[184:185], v[118:119]
-    G1250_V_PK_MUL_F32 210, R_VSRC(184), R_VSRC(96), R_IMM(0), P_OPSEL_HI(7)   ; 0095c: v_pk_mul_f32 v[210:211], v[184:185], v[96:97]
-    G1250_V_PK_MUL_F32 212, R_VSRC(184), R_VSRC(98), R_IMM(0), P_OPSEL_HI(7)   ; 00964: v_pk_mul_f32 v[212:213], v[184:185], v[98:99]
-    G1250_V_PK_MUL_F32 214, R_VSRC(184), R_VSRC(100), R_IMM(0), P_OPSEL_HI(7)  ; 0096c: v_pk_mul_f32 v[214:215], v[184:185], v[100:101]
-    G1250_V_PK_MUL_F32 216, R_VSRC(184), R_VSRC(102), R_IMM(0), P_OPSEL_HI(7)  ; 00974: v_pk_mul_f32 v[216:217], v[184:185], v[102:103]
-    G1250_V_PK_MUL_F32 218, R_VSRC(184), R_VSRC(104), R_IMM(0), P_OPSEL_HI(7)  ; 0097c: v_pk_mul_f32 v[218:219], v[184:185], v[104:105]
-    G1250_V_PK_MUL_F32 220, R_VSRC(184), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)  ; 00984: v_pk_mul_f32 v[220:221], v[184:185], v[106:107]
-    G1250_V_PK_MUL_F32 222, R_VSRC(184), R_VSRC(108), R_IMM(0), P_OPSEL_HI(7)  ; 0098c: v_pk_mul_f32 v[222:223], v[184:185], v[108:109]
-    G1250_V_PK_MUL_F32 224, R_VSRC(184), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)  ; 00994: v_pk_mul_f32 v[224:225], v[184:185], v[110:111]
-    G1250_V_PK_MUL_F32 226, R_VSRC(184), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 0099c: v_pk_mul_f32 v[226:227], v[184:185], v[152:153]
-    G1250_V_PK_MUL_F32 228, R_VSRC(184), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 009a4: v_pk_mul_f32 v[228:229], v[184:185], v[154:155]
-    G1250_V_PK_MUL_F32 230, R_VSRC(184), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 009ac: v_pk_mul_f32 v[230:231], v[184:185], v[156:157]
-    G1250_V_PK_MUL_F32 232, R_VSRC(184), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 009b4: v_pk_mul_f32 v[232:233], v[184:185], v[158:159]
-    G1250_V_PK_MUL_F32 234, R_VSRC(184), R_VSRC(144), R_IMM(0), P_OPSEL_HI(7)  ; 009bc: v_pk_mul_f32 v[234:235], v[184:185], v[144:145]
-    G1250_V_PK_MUL_F32 236, R_VSRC(184), R_VSRC(146), R_IMM(0), P_OPSEL_HI(7)  ; 009c4: v_pk_mul_f32 v[236:237], v[184:185], v[146:147]
-    G1250_V_PK_MUL_F32 238, R_VSRC(184), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 009cc: v_pk_mul_f32 v[238:239], v[184:185], v[148:149]
-    G1250_V_PK_MUL_F32 240, R_VSRC(184), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 009d4: v_pk_mul_f32 v[240:241], v[184:185], v[150:151]
-    G1250_V_PK_MUL_F32 242, R_VSRC(184), R_VSRC(120), R_IMM(0), P_OPSEL_HI(7)  ; 009dc: v_pk_mul_f32 v[242:243], v[184:185], v[120:121]
-    G1250_V_PK_MUL_F32 244, R_VSRC(184), R_VSRC(122), R_IMM(0), P_OPSEL_HI(7)  ; 009e4: v_pk_mul_f32 v[244:245], v[184:185], v[122:123]
-    G1250_V_PK_MUL_F32 246, R_VSRC(184), R_VSRC(124), R_IMM(0), P_OPSEL_HI(7)  ; 009ec: v_pk_mul_f32 v[246:247], v[184:185], v[124:125]
-    G1250_V_PK_MUL_F32 248, R_VSRC(184), R_VSRC(126), R_IMM(0), P_OPSEL_HI(7)  ; 009f4: v_pk_mul_f32 v[248:249], v[184:185], v[126:127]
-    G1250_S_WAIT_ALU 0xff83                                                    ; 009fc: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_MAX3_NUM_F32 183, R_VSRC(186), R_VSRC(187), R_VSRC(188)            ; 00a00: v_max3_num_f32 v183, v186, v187, v188
-    G1250_V_MAX3_NUM_F32 186, R_VSRC(189), R_VSRC(190), R_VSRC(191)            ; 00a08: v_max3_num_f32 v186, v189, v190, v191
-    G1250_V_MAX3_NUM_F32 187, R_VSRC(192), R_VSRC(193), R_VSRC(194)            ; 00a10: v_max3_num_f32 v187, v192, v193, v194
-    G1250_V_MAX3_NUM_F32 188, R_VSRC(195), R_VSRC(196), R_VSRC(197)            ; 00a18: v_max3_num_f32 v188, v195, v196, v197
-    G1250_V_MAX3_NUM_F32 189, R_VSRC(198), R_VSRC(199), R_VSRC(200)            ; 00a20: v_max3_num_f32 v189, v198, v199, v200
-    G1250_V_MAX3_NUM_F32 190, R_VSRC(201), R_VSRC(202), R_VSRC(203)            ; 00a28: v_max3_num_f32 v190, v201, v202, v203
-    G1250_V_MAX3_NUM_F32 191, R_VSRC(204), R_VSRC(205), R_VSRC(206)            ; 00a30: v_max3_num_f32 v191, v204, v205, v206
-    G1250_V_MAX3_NUM_F32 192, R_VSRC(207), R_VSRC(208), R_VSRC(209)            ; 00a38: v_max3_num_f32 v192, v207, v208, v209
-    G1250_V_MAX3_NUM_F32 193, R_VSRC(210), R_VSRC(211), R_VSRC(212)            ; 00a40: v_max3_num_f32 v193, v210, v211, v212
-    G1250_V_MAX3_NUM_F32 194, R_VSRC(213), R_VSRC(214), R_VSRC(215)            ; 00a48: v_max3_num_f32 v194, v213, v214, v215
-    G1250_V_MAX3_NUM_F32 195, R_VSRC(216), R_VSRC(217), R_VSRC(218)            ; 00a50: v_max3_num_f32 v195, v216, v217, v218
-    G1250_V_MAX3_NUM_F32 196, R_VSRC(219), R_VSRC(220), R_VSRC(221)            ; 00a58: v_max3_num_f32 v196, v219, v220, v221
-    G1250_V_MAX3_NUM_F32 197, R_VSRC(222), R_VSRC(223), R_VSRC(224)            ; 00a60: v_max3_num_f32 v197, v222, v223, v224
-    G1250_V_MAX3_NUM_F32 198, R_VSRC(225), R_VSRC(226), R_VSRC(227)            ; 00a68: v_max3_num_f32 v198, v225, v226, v227
-    G1250_V_MAX3_NUM_F32 199, R_VSRC(228), R_VSRC(229), R_VSRC(230)            ; 00a70: v_max3_num_f32 v199, v228, v229, v230
-    G1250_V_MAX3_NUM_F32 200, R_VSRC(231), R_VSRC(232), R_VSRC(233)            ; 00a78: v_max3_num_f32 v200, v231, v232, v233
-    G1250_V_MAX3_NUM_F32 201, R_VSRC(234), R_VSRC(235), R_VSRC(236)            ; 00a80: v_max3_num_f32 v201, v234, v235, v236
-    G1250_V_MAX3_NUM_F32 202, R_VSRC(237), R_VSRC(238), R_VSRC(239)            ; 00a88: v_max3_num_f32 v202, v237, v238, v239
-    G1250_V_MAX_NUM_F32_E32 203, R_VSRC(240), 241                              ; 00a90: v_max_num_f32_e32 v203, v240, v241
-    G1250_V_MAX3_NUM_F32 204, R_VSRC(243), R_VSRC(244), R_VSRC(245)            ; 00a94: v_max3_num_f32 v204, v243, v244, v245
-    G1250_V_MAX3_NUM_F32 205, R_VSRC(246), R_VSRC(247), R_VSRC(248)            ; 00a9c: v_max3_num_f32 v205, v246, v247, v248
-    G1250_V_MAX3_NUM_F32 183, R_VSRC(183), R_VSRC(186), R_VSRC(187)            ; 00aa4: v_max3_num_f32 v183, v183, v186, v187
-    G1250_V_MAX3_NUM_F32 186, R_VSRC(188), R_VSRC(189), R_VSRC(190)            ; 00aac: v_max3_num_f32 v186, v188, v189, v190
-    G1250_V_MAX3_NUM_F32 187, R_VSRC(191), R_VSRC(192), R_VSRC(193)            ; 00ab4: v_max3_num_f32 v187, v191, v192, v193
-    G1250_V_MAX3_NUM_F32 188, R_VSRC(194), R_VSRC(195), R_VSRC(196)            ; 00abc: v_max3_num_f32 v188, v194, v195, v196
-    G1250_V_MAX3_NUM_F32 189, R_VSRC(197), R_VSRC(198), R_VSRC(199)            ; 00ac4: v_max3_num_f32 v189, v197, v198, v199
-    G1250_V_MAX3_NUM_F32 190, R_VSRC(200), R_VSRC(201), R_VSRC(202)            ; 00acc: v_max3_num_f32 v190, v200, v201, v202
-    G1250_V_MAX3_NUM_F32 191, R_VSRC(203), R_VSRC(242), R_VSRC(204)            ; 00ad4: v_max3_num_f32 v191, v203, v242, v204
-    G1250_V_MAX3_NUM_F32 183, R_VSRC(183), R_VSRC(186), R_VSRC(187)            ; 00adc: v_max3_num_f32 v183, v183, v186, v187
-    G1250_S_CMP_LG_U32 83, 82                                                  ; 00ae4: s_cmp_lg_u32 s83, s82
-    G1250_V_MAX3_NUM_F32 186, R_VSRC(188), R_VSRC(189), R_VSRC(190)            ; 00ae8: v_max3_num_f32 v186, v188, v189, v190
-    G1250_V_MAX3_NUM_F32 187, R_VSRC(191), R_VSRC(205), R_VSRC(249)            ; 00af0: v_max3_num_f32 v187, v191, v205, v249
-    G1250_V_MAX3_NUM_F32 183, R_VSRC(183), R_VSRC(186), R_VSRC(187)            ; 00af8: v_max3_num_f32 v183, v183, v186, v187
-    G1250_V_PERMLANEX16_B32 186, R_VSRC(183), 1, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 00b00: v_permlanex16_b32 v186, v183, s1, 0xfedcba98 op_sel:[1,0]
-    G1250_V_MAX3_NUM_F32 183, R_VSRC(182), R_VSRC(183), R_VSRC(186)            ; 00b0c: v_max3_num_f32 v183, v182, v183, v186
-    G1250_V_CMP_LG_F32_E64 9, S_LIT32, R_VSRC(183), R_IMM(0), 0, 0xff800000    ; 00b14: v_cmp_lg_f32_e64 s9, 0xff800000, v183
-    G1250_V_CNDMASK_B32_E64 186, R_IMM(0), R_VSRC(183), 9                      ; 00b20: v_cndmask_b32_e64 v186, 0, v183, s9
-    G1250_V_ADD_NC_U32_E32 253, S_LIT32, 172, 0x10000                          ; 00b28: v_add_nc_u32_e32 v253, 0x10000, v172
-    G1250_V_PK_FMA_F32 100, R_VSRC(184), R_VSRC(100), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b30: v_pk_fma_f32 v[100:101], v[184:185], v[100:101], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 98, R_VSRC(184), R_VSRC(98), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b38: v_pk_fma_f32 v[98:99], v[184:185], v[98:99], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 96, R_VSRC(184), R_VSRC(96), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b40: v_pk_fma_f32 v[96:97], v[184:185], v[96:97], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 128, R_VSRC(184), R_VSRC(128), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b48: v_pk_fma_f32 v[128:129], v[184:185], v[128:129], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 130, R_VSRC(184), R_VSRC(130), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b50: v_pk_fma_f32 v[130:131], v[184:185], v[130:131], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 192, R_VSRC(100)                                       ; 00b58: v_exp_f32_e32 v192, v100
-    G1250_V_EXP_F32_E32 193, R_VSRC(101)                                       ; 00b5c: v_exp_f32_e32 v193, v101
-    G1250_V_NOP                                                                ; 00b60: v_nop
-    G1250_V_PK_FMA_F32 100, R_VSRC(184), R_VSRC(106), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b64: v_pk_fma_f32 v[100:101], v[184:185], v[106:107], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 190, R_VSRC(98)                                        ; 00b6c: v_exp_f32_e32 v190, v98
-    G1250_V_EXP_F32_E32 191, R_VSRC(99)                                        ; 00b70: v_exp_f32_e32 v191, v99
-    G1250_V_NOP                                                                ; 00b74: v_nop
-    G1250_V_PK_FMA_F32 98, R_VSRC(184), R_VSRC(104), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b78: v_pk_fma_f32 v[98:99], v[184:185], v[104:105], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 104, R_VSRC(184), R_VSRC(110), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b80: v_pk_fma_f32 v[104:105], v[184:185], v[110:111], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 110, R_VSRC(100)                                       ; 00b88: v_exp_f32_e32 v110, v100
-    G1250_V_EXP_F32_E32 111, R_VSRC(101)                                       ; 00b8c: v_exp_f32_e32 v111, v101
-    G1250_V_NOP                                                                ; 00b90: v_nop
-    G1250_V_PK_FMA_F32 100, R_VSRC(184), R_VSRC(156), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00b94: v_pk_fma_f32 v[100:101], v[184:185], v[156:157], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 188, R_VSRC(96)                                        ; 00b9c: v_exp_f32_e32 v188, v96
-    G1250_V_EXP_F32_E32 189, R_VSRC(97)                                        ; 00ba0: v_exp_f32_e32 v189, v97
-    G1250_V_NOP                                                                ; 00ba4: v_nop
-    G1250_V_PK_FMA_F32 96, R_VSRC(184), R_VSRC(102), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00ba8: v_pk_fma_f32 v[96:97], v[184:185], v[102:103], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 102, R_VSRC(184), R_VSRC(108), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00bb0: v_pk_fma_f32 v[102:103], v[184:185], v[108:109], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 108, R_VSRC(98)                                        ; 00bb8: v_exp_f32_e32 v108, v98
-    G1250_V_EXP_F32_E32 109, R_VSRC(99)                                        ; 00bbc: v_exp_f32_e32 v109, v99
-    G1250_V_NOP                                                                ; 00bc0: v_nop
-    G1250_V_PK_FMA_F32 98, R_VSRC(184), R_VSRC(154), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00bc4: v_pk_fma_f32 v[98:99], v[184:185], v[154:155], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 198, R_VSRC(100)                                       ; 00bcc: v_exp_f32_e32 v198, v100
-    G1250_V_EXP_F32_E32 199, R_VSRC(101)                                       ; 00bd0: v_exp_f32_e32 v199, v101
-    G1250_V_NOP                                                                ; 00bd4: v_nop
-    G1250_V_PK_FMA_F32 100, R_VSRC(184), R_VSRC(150), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00bd8: v_pk_fma_f32 v[100:101], v[184:185], v[150:151], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 106, R_VSRC(96)                                        ; 00be0: v_exp_f32_e32 v106, v96
-    G1250_V_EXP_F32_E32 196, R_VSRC(98)                                        ; 00be4: v_exp_f32_e32 v196, v98
-    G1250_V_EXP_F32_E32 197, R_VSRC(99)                                        ; 00be8: v_exp_f32_e32 v197, v99
-    G1250_V_NOP                                                                ; 00bec: v_nop
-    G1250_V_PK_FMA_F32 98, R_VSRC(184), R_VSRC(148), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00bf0: v_pk_fma_f32 v[98:99], v[184:185], v[148:149], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 148, R_VSRC(100)                                       ; 00bf8: v_exp_f32_e32 v148, v100
-    G1250_V_NOP                                                                ; 00bfc: v_nop
-    G1250_V_SUB_F32_E32 100, R_VSRC(182), 186                                  ; 00c00: v_sub_f32_e32 v100, v182, v186
-    G1250_V_EXP_F32_E32 107, R_VSRC(97)                                        ; 00c04: v_exp_f32_e32 v107, v97
-    G1250_V_NOP                                                                ; 00c08: v_nop
-    G1250_V_PK_FMA_F32 96, R_VSRC(184), R_VSRC(152), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c0c: v_pk_fma_f32 v[96:97], v[184:185], v[152:153], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 194, R_VSRC(102)                                       ; 00c14: v_exp_f32_e32 v194, v102
-    G1250_V_EXP_F32_E32 195, R_VSRC(103)                                       ; 00c18: v_exp_f32_e32 v195, v103
-    G1250_V_EXP_F32_E32 182, R_VSRC(100)                                       ; 00c1c: v_exp_f32_e32 v182, v100
-    G1250_V_PK_FMA_F32 102, R_VSRC(184), R_VSRC(158), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c20: v_pk_fma_f32 v[102:103], v[184:185], v[158:159], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 158, R_VSRC(96)                                        ; 00c28: v_exp_f32_e32 v158, v96
-    G1250_V_EXP_F32_E32 159, R_VSRC(97)                                        ; 00c2c: v_exp_f32_e32 v159, v97
-    G1250_V_NOP                                                                ; 00c30: v_nop
-    G1250_V_PK_FMA_F32 96, R_VSRC(184), R_VSRC(146), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c34: v_pk_fma_f32 v[96:97], v[184:185], v[146:147], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 146, R_VSRC(98)                                        ; 00c3c: v_exp_f32_e32 v146, v98
-    G1250_V_EXP_F32_E32 200, R_VSRC(102)                                       ; 00c40: v_exp_f32_e32 v200, v102
-    G1250_V_EXP_F32_E32 201, R_VSRC(103)                                       ; 00c44: v_exp_f32_e32 v201, v103
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 00c48: s_wait_alu depctr_va_vdst(0)
-    G1250_DS_STORE_B32 252, 182                                                ; 00c4c: ds_store_b32 v252, v182
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00c54: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00c58: s_barrier_signal -1
-    G1250_V_NOP                                                                ; 00c5c: v_nop
-    G1250_V_PK_FMA_F32 102, R_VSRC(184), R_VSRC(120), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c60: v_pk_fma_f32 v[102:103], v[184:185], v[120:121], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 120, R_VSRC(184), R_VSRC(122), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c68: v_pk_fma_f32 v[120:121], v[184:185], v[122:123], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 122, R_VSRC(96)                                        ; 00c70: v_exp_f32_e32 v122, v96
-    G1250_V_EXP_F32_E32 123, R_VSRC(97)                                        ; 00c74: v_exp_f32_e32 v123, v97
-    G1250_V_EXP_F32_E32 147, R_VSRC(99)                                        ; 00c78: v_exp_f32_e32 v147, v99
-    G1250_V_PK_FMA_F32 96, R_VSRC(184), R_VSRC(124), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c7c: v_pk_fma_f32 v[96:97], v[184:185], v[124:125], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 98, R_VSRC(184), R_VSRC(126), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c84: v_pk_fma_f32 v[98:99], v[184:185], v[126:127], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 132, R_VSRC(184), R_VSRC(132), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c8c: v_pk_fma_f32 v[132:133], v[184:185], v[132:133], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 134, R_VSRC(184), R_VSRC(134), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c94: v_pk_fma_f32 v[134:135], v[184:185], v[134:135], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 136, R_VSRC(184), R_VSRC(136), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00c9c: v_pk_fma_f32 v[136:137], v[184:185], v[136:137], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 138, R_VSRC(184), R_VSRC(138), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00ca4: v_pk_fma_f32 v[138:139], v[184:185], v[138:139], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 140, R_VSRC(184), R_VSRC(140), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cac: v_pk_fma_f32 v[140:141], v[184:185], v[140:141], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 142, R_VSRC(184), R_VSRC(142), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cb4: v_pk_fma_f32 v[142:143], v[184:185], v[142:143], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 112, R_VSRC(184), R_VSRC(112), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cbc: v_pk_fma_f32 v[112:113], v[184:185], v[112:113], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 114, R_VSRC(184), R_VSRC(114), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cc4: v_pk_fma_f32 v[114:115], v[184:185], v[114:115], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00ccc: s_set_vgpr_msb 64
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00cd0: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 18, 253                                                 ; 00cd4: ds_load_b128 v[18:21] /*v[274:277]*/, v253
-    G1250_S_WAIT_TENSORCNT 0x2                                                 ; 00cdc: s_wait_tensorcnt 0x2
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 00ce0: s_set_vgpr_msb 0x4000
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 00ce4: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 00ce8: s_barrier_signal -1
-    G1250_V_PK_FMA_F32 116, R_VSRC(184), R_VSRC(116), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cec: v_pk_fma_f32 v[116:117], v[184:185], v[116:117], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 118, R_VSRC(184), R_VSRC(118), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cf4: v_pk_fma_f32 v[118:119], v[184:185], v[118:119], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_PK_FMA_F32 144, R_VSRC(184), R_VSRC(144), R_VSRC(186), P_OPSEL_HI(3)|P_NEG_LO(4)|P_NEG_HI(4) ; 00cfc: v_pk_fma_f32 v[144:145], v[184:185], v[144:145], v[186:187] op_sel_hi:[1,1,0] neg_lo:[0,0,1] neg_hi:[0,0,1]
-    G1250_V_EXP_F32_E32 202, R_VSRC(102)                                       ; 00d04: v_exp_f32_e32 v202, v102
-    G1250_V_EXP_F32_E32 203, R_VSRC(103)                                       ; 00d08: v_exp_f32_e32 v203, v103
-    G1250_V_EXP_F32_E32 120, R_VSRC(120)                                       ; 00d0c: v_exp_f32_e32 v120, v120
-    G1250_V_EXP_F32_E32 121, R_VSRC(121)                                       ; 00d10: v_exp_f32_e32 v121, v121
-    G1250_V_EXP_F32_E32 184, R_VSRC(96)                                        ; 00d14: v_exp_f32_e32 v184, v96
-    G1250_V_EXP_F32_E32 185, R_VSRC(97)                                        ; 00d18: v_exp_f32_e32 v185, v97
-    G1250_V_EXP_F32_E32 186, R_VSRC(98)                                        ; 00d1c: v_exp_f32_e32 v186, v98
-    G1250_V_EXP_F32_E32 187, R_VSRC(99)                                        ; 00d20: v_exp_f32_e32 v187, v99
-    G1250_V_EXP_F32_E32 136, R_VSRC(136)                                       ; 00d24: v_exp_f32_e32 v136, v136
-    G1250_V_EXP_F32_E32 137, R_VSRC(137)                                       ; 00d28: v_exp_f32_e32 v137, v137
-    G1250_V_EXP_F32_E32 138, R_VSRC(138)                                       ; 00d2c: v_exp_f32_e32 v138, v138
-    G1250_V_EXP_F32_E32 139, R_VSRC(139)                                       ; 00d30: v_exp_f32_e32 v139, v139
-    G1250_V_EXP_F32_E32 116, R_VSRC(116)                                       ; 00d34: v_exp_f32_e32 v116, v116
-    G1250_V_EXP_F32_E32 117, R_VSRC(117)                                       ; 00d38: v_exp_f32_e32 v117, v117
-    G1250_V_EXP_F32_E32 118, R_VSRC(118)                                       ; 00d3c: v_exp_f32_e32 v118, v118
-    G1250_V_EXP_F32_E32 119, R_VSRC(119)                                       ; 00d40: v_exp_f32_e32 v119, v119
-    G1250_V_EXP_F32_E32 144, R_VSRC(144)                                       ; 00d44: v_exp_f32_e32 v144, v144
-    G1250_V_EXP_F32_E32 145, R_VSRC(145)                                       ; 00d48: v_exp_f32_e32 v145, v145
-    G1250_V_EXP_F32_E32 149, R_VSRC(101)                                       ; 00d4c: v_exp_f32_e32 v149, v101
-    G1250_V_PK_ADD_F32 228, R_VSRC(202), R_VSRC(120), R_IMM(0), P_OPSEL_HI(7)  ; 00d50: v_pk_add_f32 v[228:229], v[202:203], v[120:121]
-    G1250_V_PK_ADD_F32 230, R_VSRC(184), R_VSRC(186), R_IMM(0), P_OPSEL_HI(7)  ; 00d58: v_pk_add_f32 v[230:231], v[184:185], v[186:187]
-    G1250_V_PK_ADD_F32 204, R_VSRC(136), R_VSRC(138), R_IMM(0), P_OPSEL_HI(7)  ; 00d60: v_pk_add_f32 v[204:205], v[136:137], v[138:139]
-    G1250_V_PK_ADD_F32 212, R_VSRC(188), R_VSRC(190), R_IMM(0), P_OPSEL_HI(7)  ; 00d68: v_pk_add_f32 v[212:213], v[188:189], v[190:191]
-    G1250_V_PK_ADD_F32 210, R_VSRC(116), R_VSRC(118), R_IMM(0), P_OPSEL_HI(7)  ; 00d70: v_pk_add_f32 v[210:211], v[116:117], v[118:119]
-    G1250_V_PK_ADD_F32 214, R_VSRC(192), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)  ; 00d78: v_pk_add_f32 v[214:215], v[192:193], v[106:107]
-    G1250_V_PK_ADD_F32 224, R_VSRC(144), R_VSRC(122), R_IMM(0), P_OPSEL_HI(7)  ; 00d80: v_pk_add_f32 v[224:225], v[144:145], v[122:123]
-    G1250_V_PK_ADD_F32 226, R_VSRC(146), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 00d88: v_pk_add_f32 v[226:227], v[146:147], v[148:149]
-    G1250_V_PERM_B32 100, R_VSRC(137), R_VSRC(136), S_LIT32, 0, 0x7060302      ; 00d90: v_perm_b32 v100, v137, v136, 0x7060302
-    G1250_V_PERM_B32 101, R_VSRC(139), R_VSRC(138), S_LIT32, 0, 0x7060302      ; 00d9c: v_perm_b32 v101, v139, v138, 0x7060302
-    G1250_V_PERM_B32 153, R_VSRC(119), R_VSRC(118), S_LIT32, 0, 0x7060302      ; 00da8: v_perm_b32 v153, v119, v118, 0x7060302
-    G1250_V_PERM_B32 155, R_VSRC(191), R_VSRC(190), S_LIT32, 0, 0x7060302      ; 00db4: v_perm_b32 v155, v191, v190, 0x7060302
-    G1250_V_PERM_B32 156, R_VSRC(193), R_VSRC(192), S_LIT32, 0, 0x7060302      ; 00dc0: v_perm_b32 v156, v193, v192, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00dcc: s_set_vgpr_msb 64
-    G1250_V_PERM_B32 10, R_VSRC(145), R_VSRC(144), S_LIT32, 0, 0x7060302       ; 00dd0: v_perm_b32 v10 /*v266*/, v145, v144, 0x7060302
-    G1250_V_PERM_B32 12, R_VSRC(147), R_VSRC(146), S_LIT32, 0, 0x7060302       ; 00ddc: v_perm_b32 v12 /*v268*/, v147, v146, 0x7060302
-    G1250_V_PERM_B32 16, R_VSRC(185), R_VSRC(184), S_LIT32, 0, 0x7060302       ; 00de8: v_perm_b32 v16 /*v272*/, v185, v184, 0x7060302
-    G1250_V_PERM_B32 17, R_VSRC(187), R_VSRC(186), S_LIT32, 0, 0x7060302       ; 00df4: v_perm_b32 v17 /*v273*/, v187, v186, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 00e00: s_set_vgpr_msb 0x4000
-    G1250_V_PK_ADD_F32 118, R_VSRC(228), R_VSRC(230), R_IMM(0), P_OPSEL_HI(7)  ; 00e04: v_pk_add_f32 v[118:119], v[228:229], v[230:231]
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 00e0c: s_barrier_wait 0xffff
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 00e10: s_wait_alu depctr_va_vdst(0)
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 00e14: s_set_vgpr_msb 1
-    G1250_DS_LOAD_B128 230, 1, 33792                                           ; 00e18: ds_load_b128 v[230:233], v1 /*v257*/ offset:33792
-    G1250_DS_LOAD_B128 136, 1, 32768                                           ; 00e20: ds_load_b128 v[136:139], v1 /*v257*/ offset:32768
-    G1250_S_WAIT_ALU 0xff8b                                                    ; 00e28: s_wait_alu depctr_vm_vsrc(2)
-    G1250_DS_LOAD_B128 252, 1, 46080                                           ; 00e2c: ds_load_b128 v[252:255], v1 /*v257*/ offset:46080
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 00e34: s_set_vgpr_msb 0x141
-    G1250_DS_LOAD_B128 2, 1, 41984                                             ; 00e38: ds_load_b128 v[2:5] /*v[258:261]*/, v1 /*v257*/ offset:41984
-    G1250_S_SET_VGPR_MSB 0x4101                                                ; 00e40: s_set_vgpr_msb 0x4101
-    G1250_DS_LOAD_B128 238, 1, 37888                                           ; 00e44: ds_load_b128 v[238:241], v1 /*v257*/ offset:37888
-    G1250_DS_LOAD_B128 190, 1, 45056                                           ; 00e4c: ds_load_b128 v[190:193], v1 /*v257*/ offset:45056
-    G1250_DS_LOAD_B128 184, 1, 40960                                           ; 00e54: ds_load_b128 v[184:187], v1 /*v257*/ offset:40960
-    G1250_DS_LOAD_B128 144, 1, 36864                                           ; 00e5c: ds_load_b128 v[144:147], v1 /*v257*/ offset:36864
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 00e64: s_set_vgpr_msb 0x100
-    G1250_V_EXP_F32_E32 128, R_VSRC(128)                                       ; 00e68: v_exp_f32_e32 v128, v128
-    G1250_V_EXP_F32_E32 129, R_VSRC(129)                                       ; 00e6c: v_exp_f32_e32 v129, v129
-    G1250_V_EXP_F32_E32 130, R_VSRC(130)                                       ; 00e70: v_exp_f32_e32 v130, v130
-    G1250_V_EXP_F32_E32 131, R_VSRC(131)                                       ; 00e74: v_exp_f32_e32 v131, v131
-    G1250_V_EXP_F32_E32 132, R_VSRC(132)                                       ; 00e78: v_exp_f32_e32 v132, v132
-    G1250_V_EXP_F32_E32 133, R_VSRC(133)                                       ; 00e7c: v_exp_f32_e32 v133, v133
-    G1250_V_EXP_F32_E32 134, R_VSRC(134)                                       ; 00e80: v_exp_f32_e32 v134, v134
-    G1250_V_EXP_F32_E32 135, R_VSRC(135)                                       ; 00e84: v_exp_f32_e32 v135, v135
-    G1250_V_EXP_F32_E32 140, R_VSRC(140)                                       ; 00e88: v_exp_f32_e32 v140, v140
-    G1250_V_EXP_F32_E32 141, R_VSRC(141)                                       ; 00e8c: v_exp_f32_e32 v141, v141
-    G1250_V_EXP_F32_E32 142, R_VSRC(142)                                       ; 00e90: v_exp_f32_e32 v142, v142
-    G1250_V_EXP_F32_E32 143, R_VSRC(143)                                       ; 00e94: v_exp_f32_e32 v143, v143
-    G1250_V_EXP_F32_E32 112, R_VSRC(112)                                       ; 00e98: v_exp_f32_e32 v112, v112
-    G1250_V_EXP_F32_E32 113, R_VSRC(113)                                       ; 00e9c: v_exp_f32_e32 v113, v113
-    G1250_V_EXP_F32_E32 114, R_VSRC(114)                                       ; 00ea0: v_exp_f32_e32 v114, v114
-    G1250_V_EXP_F32_E32 115, R_VSRC(115)                                       ; 00ea4: v_exp_f32_e32 v115, v115
-    G1250_V_EXP_F32_E32 104, R_VSRC(104)                                       ; 00ea8: v_exp_f32_e32 v104, v104
-    G1250_V_EXP_F32_E32 105, R_VSRC(105)                                       ; 00eac: v_exp_f32_e32 v105, v105
-    G1250_V_PERM_B32 96, R_VSRC(129), R_VSRC(128), S_LIT32, 0, 0x7060302       ; 00eb0: v_perm_b32 v96, v129, v128, 0x7060302
-    G1250_V_PERM_B32 97, R_VSRC(131), R_VSRC(130), S_LIT32, 0, 0x7060302       ; 00ebc: v_perm_b32 v97, v131, v130, 0x7060302
-    G1250_V_PERM_B32 98, R_VSRC(133), R_VSRC(132), S_LIT32, 0, 0x7060302       ; 00ec8: v_perm_b32 v98, v133, v132, 0x7060302
-    G1250_V_PERM_B32 99, R_VSRC(135), R_VSRC(134), S_LIT32, 0, 0x7060302       ; 00ed4: v_perm_b32 v99, v135, v134, 0x7060302
-    G1250_V_PERM_B32 102, R_VSRC(141), R_VSRC(140), S_LIT32, 0, 0x7060302      ; 00ee0: v_perm_b32 v102, v141, v140, 0x7060302
-    G1250_V_PERM_B32 103, R_VSRC(143), R_VSRC(142), S_LIT32, 0, 0x7060302      ; 00eec: v_perm_b32 v103, v143, v142, 0x7060302
-    G1250_V_PK_ADD_F32 124, R_VSRC(128), R_VSRC(130), R_IMM(0), P_OPSEL_HI(7)  ; 00ef8: v_pk_add_f32 v[124:125], v[128:129], v[130:131]
-    G1250_V_PK_ADD_F32 126, R_VSRC(132), R_VSRC(134), R_IMM(0), P_OPSEL_HI(7)  ; 00f00: v_pk_add_f32 v[126:127], v[132:133], v[134:135]
-    G1250_V_PK_ADD_F32 206, R_VSRC(140), R_VSRC(142), R_IMM(0), P_OPSEL_HI(7)  ; 00f08: v_pk_add_f32 v[206:207], v[140:141], v[142:143]
-    G1250_V_PK_ADD_F32 208, R_VSRC(112), R_VSRC(114), R_IMM(0), P_OPSEL_HI(7)  ; 00f10: v_pk_add_f32 v[208:209], v[112:113], v[114:115]
-    G1250_V_PK_ADD_F32 216, R_VSRC(108), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)  ; 00f18: v_pk_add_f32 v[216:217], v[108:109], v[110:111]
-    G1250_V_PK_ADD_F32 218, R_VSRC(194), R_VSRC(104), R_IMM(0), P_OPSEL_HI(7)  ; 00f20: v_pk_add_f32 v[218:219], v[194:195], v[104:105]
-    G1250_V_PK_ADD_F32 220, R_VSRC(158), R_VSRC(196), R_IMM(0), P_OPSEL_HI(7)  ; 00f28: v_pk_add_f32 v[220:221], v[158:159], v[196:197]
-    G1250_V_PK_ADD_F32 222, R_VSRC(198), R_VSRC(200), R_IMM(0), P_OPSEL_HI(7)  ; 00f30: v_pk_add_f32 v[222:223], v[198:199], v[200:201]
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 00f38: s_wait_alu depctr_va_vdst(0)
-    G1250_DS_STORE_B128 179, 96                                                ; 00f3c: ds_store_b128 v179, v[96:99]
-    G1250_DS_STORE_B128 180, 100                                               ; 00f44: ds_store_b128 v180, v[100:103]
-    G1250_V_PERM_B32 150, R_VSRC(113), R_VSRC(112), S_LIT32, 0, 0x7060302      ; 00f4c: v_perm_b32 v150, v113, v112, 0x7060302
-    G1250_V_PERM_B32 151, R_VSRC(115), R_VSRC(114), S_LIT32, 0, 0x7060302      ; 00f58: v_perm_b32 v151, v115, v114, 0x7060302
-    G1250_V_PERM_B32 152, R_VSRC(117), R_VSRC(116), S_LIT32, 0, 0x7060302      ; 00f64: v_perm_b32 v152, v117, v116, 0x7060302
-    G1250_V_PERM_B32 157, R_VSRC(107), R_VSRC(106), S_LIT32, 0, 0x7060302      ; 00f70: v_perm_b32 v157, v107, v106, 0x7060302
-    G1250_V_PERM_B32 244, R_VSRC(109), R_VSRC(108), S_LIT32, 0, 0x7060302      ; 00f7c: v_perm_b32 v244, v109, v108, 0x7060302
-    G1250_V_PERM_B32 245, R_VSRC(111), R_VSRC(110), S_LIT32, 0, 0x7060302      ; 00f88: v_perm_b32 v245, v111, v110, 0x7060302
-    G1250_V_PERM_B32 247, R_VSRC(105), R_VSRC(104), S_LIT32, 0, 0x7060302      ; 00f94: v_perm_b32 v247, v105, v104, 0x7060302
-    G1250_V_PK_ADD_F32 104, R_VSRC(124), R_VSRC(126), R_IMM(0), P_OPSEL_HI(7)  ; 00fa0: v_pk_add_f32 v[104:105], v[124:125], v[126:127]
-    G1250_V_PK_ADD_F32 106, R_VSRC(204), R_VSRC(206), R_IMM(0), P_OPSEL_HI(7)  ; 00fa8: v_pk_add_f32 v[106:107], v[204:205], v[206:207]
-    G1250_V_PK_ADD_F32 108, R_VSRC(208), R_VSRC(210), R_IMM(0), P_OPSEL_HI(7)  ; 00fb0: v_pk_add_f32 v[108:109], v[208:209], v[210:211]
-    G1250_V_PK_ADD_F32 110, R_VSRC(212), R_VSRC(214), R_IMM(0), P_OPSEL_HI(7)  ; 00fb8: v_pk_add_f32 v[110:111], v[212:213], v[214:215]
-    G1250_V_PK_ADD_F32 112, R_VSRC(216), R_VSRC(218), R_IMM(0), P_OPSEL_HI(7)  ; 00fc0: v_pk_add_f32 v[112:113], v[216:217], v[218:219]
-    G1250_V_PK_ADD_F32 114, R_VSRC(220), R_VSRC(222), R_IMM(0), P_OPSEL_HI(7)  ; 00fc8: v_pk_add_f32 v[114:115], v[220:221], v[222:223]
-    G1250_V_PK_ADD_F32 116, R_VSRC(224), R_VSRC(226), R_IMM(0), P_OPSEL_HI(7)  ; 00fd0: v_pk_add_f32 v[116:117], v[224:225], v[226:227]
-    G1250_V_PK_ADD_F32 104, R_VSRC(104), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)  ; 00fd8: v_pk_add_f32 v[104:105], v[104:105], v[106:107]
-    G1250_V_PK_ADD_F32 106, R_VSRC(108), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)  ; 00fe0: v_pk_add_f32 v[106:107], v[108:109], v[110:111]
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00fe8: s_set_vgpr_msb 64
-    G1250_V_PERM_B32 11, R_VSRC(123), R_VSRC(122), S_LIT32, 0, 0x7060302       ; 00fec: v_perm_b32 v11 /*v267*/, v123, v122, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 00ff8: s_set_vgpr_msb 0x4000
-    G1250_V_PK_ADD_F32 108, R_VSRC(112), R_VSRC(114), R_IMM(0), P_OPSEL_HI(7)  ; 00ffc: v_pk_add_f32 v[108:109], v[112:113], v[114:115]
-    G1250_V_PK_ADD_F32 110, R_VSRC(116), R_VSRC(118), R_IMM(0), P_OPSEL_HI(7)  ; 01004: v_pk_add_f32 v[110:111], v[116:117], v[118:119]
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 0100c: s_set_vgpr_msb 64
-    G1250_V_PERM_B32 15, R_VSRC(121), R_VSRC(120), S_LIT32, 0, 0x7060302       ; 01010: v_perm_b32 v15 /*v271*/, v121, v120, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 0101c: s_set_vgpr_msb 0x4000
-    G1250_V_PK_ADD_F32 104, R_VSRC(104), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)  ; 01020: v_pk_add_f32 v[104:105], v[104:105], v[106:107]
-    G1250_S_WAIT_DSCNT 0x8                                                     ; 01028: s_wait_dscnt 0x8
-    G1250_S_WAIT_ALU 0xff83                                                    ; 0102c: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 98, R_VSRC(136), S_LIT32, R_IMM(0), 0, 0x7f ; 01030: v_cvt_scale_pk8_bf16_fp8 v[98:101], v[136:137], 0x7f
-    G1250_V_PERM_B32 154, R_VSRC(189), R_VSRC(188), S_LIT32, 0, 0x7060302      ; 0103c: v_perm_b32 v154, v189, v188, 0x7060302
-    G1250_V_PK_ADD_F32 106, R_VSRC(108), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)  ; 01048: v_pk_add_f32 v[106:107], v[108:109], v[110:111]
-    G1250_V_PERM_B32 246, R_VSRC(195), R_VSRC(194), S_LIT32, 0, 0x7060302      ; 01050: v_perm_b32 v246, v195, v194, 0x7060302
-    G1250_V_PERM_B32 251, R_VSRC(201), R_VSRC(200), S_LIT32, 0, 0x7060302      ; 0105c: v_perm_b32 v251, v201, v200, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 01068: s_set_vgpr_msb 64
-    G1250_V_PERM_B32 13, R_VSRC(149), R_VSRC(148), S_LIT32, 0, 0x7060302       ; 0106c: v_perm_b32 v13 /*v269*/, v149, v148, 0x7060302
-    G1250_V_PERM_B32 14, R_VSRC(203), R_VSRC(202), S_LIT32, 0, 0x7060302       ; 01078: v_perm_b32 v14 /*v270*/, v203, v202, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 01084: s_set_vgpr_msb 0x4000
-    G1250_V_PK_ADD_F32 104, R_VSRC(104), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)  ; 01088: v_pk_add_f32 v[104:105], v[104:105], v[106:107]
-    G1250_V_PERM_B32 248, R_VSRC(159), R_VSRC(158), S_LIT32, 0, 0x7060302      ; 01090: v_perm_b32 v248, v159, v158, 0x7060302
-    G1250_V_PERM_B32 249, R_VSRC(197), R_VSRC(196), S_LIT32, 0, 0x7060302      ; 0109c: v_perm_b32 v249, v197, v196, 0x7060302
-    G1250_V_PERM_B32 250, R_VSRC(199), R_VSRC(198), S_LIT32, 0, 0x7060302      ; 010a8: v_perm_b32 v250, v199, v198, 0x7060302
-    G1250_S_SET_VGPR_MSB 0x4                                                   ; 010b4: s_set_vgpr_msb 4
-    G1250_V_PK_MUL_F32 80, R_VSRC(80), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 010b8: v_pk_mul_f32 v[80:81], v[80:81], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_S_SET_VGPR_MSB 0x400                                                 ; 010c0: s_set_vgpr_msb 0x400
-    G1250_V_ADD_F32_E32 104, R_VSRC(104), 105                                  ; 010c4: v_add_f32_e32 v104, v104, v105
-    G1250_S_SET_VGPR_MSB 0x4                                                   ; 010c8: s_set_vgpr_msb 4
-    G1250_V_PK_MUL_F32 82, R_VSRC(82), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 010cc: v_pk_mul_f32 v[82:83], v[82:83], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 84, R_VSRC(84), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 010d4: v_pk_mul_f32 v[84:85], v[84:85], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 86, R_VSRC(86), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 010dc: v_pk_mul_f32 v[86:87], v[86:87], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 88, R_VSRC(88), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 010e4: v_pk_mul_f32 v[88:89], v[88:89], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PERMLANEX16_B32 105, R_VSRC(104), 1, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 010ec: v_permlanex16_b32 v105, v104, s1, 0xfedcba98 op_sel:[1,0]
-    G1250_V_PK_MUL_F32 90, R_VSRC(90), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 010f8: v_pk_mul_f32 v[90:91], v[90:91], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 92, R_VSRC(92), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 01100: v_pk_mul_f32 v[92:93], v[92:93], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 94, R_VSRC(94), R_VSRC(18), R_IMM(0), P_OPSEL_HI(5)     ; 01108: v_pk_mul_f32 v[94:95], v[94:95], v[18:19] /*v[274:275]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 48, R_VSRC(48), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01110: v_pk_mul_f32 v[48:49], v[48:49], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_S_SET_VGPR_MSB 0x400                                                 ; 01118: s_set_vgpr_msb 0x400
-    G1250_V_ADD_F32_E32 96, R_VSRC(104), 105                                   ; 0111c: v_add_f32_e32 v96, v104, v105
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 102, R_VSRC(138), S_LIT32, R_IMM(0), 0, 0x7f ; 01120: v_cvt_scale_pk8_bf16_fp8 v[102:105], v[138:139], 0x7f
-    G1250_S_WAIT_DSCNT 0x2                                                     ; 0112c: s_wait_dscnt 0x2
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 138, R_VSRC(144), S_LIT32, R_IMM(0), 0, 0x7f ; 01130: v_cvt_scale_pk8_bf16_fp8 v[138:141], v[144:145], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 142, R_VSRC(146), S_LIT32, R_IMM(0), 0, 0x7f ; 0113c: v_cvt_scale_pk8_bf16_fp8 v[142:145], v[146:147], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 146, R_VSRC(184), S_LIT32, R_IMM(0), 0, 0x7f ; 01148: v_cvt_scale_pk8_bf16_fp8 v[146:149], v[184:185], 0x7f
-    G1250_S_SET_VGPR_MSB 0x4                                                   ; 01154: s_set_vgpr_msb 4
-    G1250_V_PK_MUL_F32 50, R_VSRC(50), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01158: v_pk_mul_f32 v[50:51], v[50:51], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 52, R_VSRC(52), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01160: v_pk_mul_f32 v[52:53], v[52:53], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 54, R_VSRC(54), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01168: v_pk_mul_f32 v[54:55], v[54:55], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 32, R_VSRC(32), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01170: v_pk_mul_f32 v[32:33], v[32:33], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 34, R_VSRC(34), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01178: v_pk_mul_f32 v[34:35], v[34:35], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 36, R_VSRC(36), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01180: v_pk_mul_f32 v[36:37], v[36:37], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 38, R_VSRC(38), R_VSRC(18), R_IMM(0), P_OPSEL(2)|P_OPSEL_HI(7) ; 01188: v_pk_mul_f32 v[38:39], v[38:39], v[18:19] /*v[274:275]*/ op_sel:[0,1]
-    G1250_V_PK_MUL_F32 24, R_VSRC(24), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 01190: v_pk_mul_f32 v[24:25], v[24:25], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 26, R_VSRC(26), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 01198: v_pk_mul_f32 v[26:27], v[26:27], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 28, R_VSRC(28), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 011a0: v_pk_mul_f32 v[28:29], v[28:29], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 30, R_VSRC(30), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 011a8: v_pk_mul_f32 v[30:31], v[30:31], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 16, R_VSRC(16), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 011b0: v_pk_mul_f32 v[16:17], v[16:17], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 18, R_VSRC(18), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 011b8: v_pk_mul_f32 v[18:19], v[18:19], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 20, R_VSRC(20), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 011c0: v_pk_mul_f32 v[20:21], v[20:21], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 22, R_VSRC(22), R_VSRC(20), R_IMM(0), P_OPSEL_HI(5)     ; 011c8: v_pk_mul_f32 v[22:23], v[22:23], v[20:21] /*v[276:277]*/ op_sel_hi:[1,0]
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 196, R_VSRC(232), S_LIT32, R_IMM(0), 0, 0x7f ; 011d0: v_cvt_scale_pk8_bf16_fp8 v[196:199], v[232:233], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 232, R_VSRC(238), S_LIT32, R_IMM(0), 0, 0x7f ; 011dc: v_cvt_scale_pk8_bf16_fp8 v[232:235], v[238:239], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 236, R_VSRC(240), S_LIT32, R_IMM(0), 0, 0x7f ; 011e8: v_cvt_scale_pk8_bf16_fp8 v[236:239], v[240:241], 0x7f
-    G1250_S_SET_VGPR_MSB 0x401                                                 ; 011f4: s_set_vgpr_msb 0x401
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 240, R_VSRC(2), S_LIT32, R_IMM(0), 0, 0x7f  ; 011f8: v_cvt_scale_pk8_bf16_fp8 v[240:243], v[2:3] /*v[258:259]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 01204: s_set_vgpr_msb 0x100
-    G1250_V_DUAL VOPD_FMAC_F32, 96, R_VSRC(181), 182, VOPD_ADD_NC_U32, 177, S_LIT32, 177, 0x80 ; 01208: v_dual_fmac_f32 v96, v181, v182 :: v_dual_add_nc_u32 v177, 0x80, v177
-    G1250_V_DUAL VOPD_MOV_B32, 182, R_VSRC(183), 0, VOPD_MOV_B32, 181, R_VSRC(96), 0 ; 01214: v_dual_mov_b32 v182, v183 :: v_dual_mov_b32 v181, v96
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 0121c: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01220: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01224: s_barrier_wait 0xffff
-    G1250_S_WAIT_ALU 0xef9f                                                    ; 01228: s_wait_alu depctr_va_vdst(14)
-    G1250_DS_LOAD_B128 110, 178, 1024                                          ; 0122c: ds_load_b128 v[110:113], v178 offset:1024
-    G1250_DS_LOAD_B128 106, 178                                                ; 01234: ds_load_b128 v[106:109], v178
-    G1250_DS_LOAD_B128 118, 178, 1792                                          ; 0123c: ds_load_b128 v[118:121], v178 offset:1792
-    G1250_DS_LOAD_B128 122, 178, 256                                           ; 01244: ds_load_b128 v[122:125], v178 offset:256
-    G1250_DS_LOAD_B128 126, 178, 1280                                          ; 0124c: ds_load_b128 v[126:129], v178 offset:1280
-    G1250_DS_LOAD_B128 130, 178, 512                                           ; 01254: ds_load_b128 v[130:133], v178 offset:512
-    G1250_DS_LOAD_B128 134, 178, 1536                                          ; 0125c: ds_load_b128 v[134:137], v178 offset:1536
-    G1250_DS_LOAD_B128 114, 178, 768                                           ; 01264: ds_load_b128 v[114:117], v178 offset:768
-    G1250_S_WAIT_DSCNT 0x6                                                     ; 0126c: s_wait_dscnt 0x6
-    G1250_V_WMMA_F32_16X16X32_BF16 80, 98, 106, 80                             ; 01270: v_wmma_f32_16x16x32_bf16 v[80:87], v[98:105], v[106:113], v[80:87]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01278: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 0127c: s_barrier_signal -1
-    G1250_V_WMMA_F32_16X16X32_BF16 48, 98, 122, 48                             ; 01280: v_wmma_f32_16x16x32_bf16 v[48:55], v[98:105], v[122:129], v[48:55]
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01288: s_barrier_wait 0xffff
-    G1250_DS_STORE_B128 179, 150                                               ; 0128c: ds_store_b128 v179, v[150:153]
-    G1250_DS_STORE_B128 180, 154                                               ; 01294: ds_store_b128 v180, v[154:157]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 0129c: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 012a0: s_barrier_signal -1
-    G1250_S_WAIT_ALU 0xff87                                                    ; 012a4: s_wait_alu depctr_vm_vsrc(1)
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 150, R_VSRC(186), S_LIT32, R_IMM(0), 0, 0x7f ; 012a8: v_cvt_scale_pk8_bf16_fp8 v[150:153], v[186:187], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 184, R_VSRC(190), S_LIT32, R_IMM(0), 0, 0x7f ; 012b4: v_cvt_scale_pk8_bf16_fp8 v[184:187], v[190:191], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 188, R_VSRC(192), S_LIT32, R_IMM(0), 0, 0x7f ; 012c0: v_cvt_scale_pk8_bf16_fp8 v[188:191], v[192:193], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 192, R_VSRC(230), S_LIT32, R_IMM(0), 0, 0x7f ; 012cc: v_cvt_scale_pk8_bf16_fp8 v[192:195], v[230:231], 0x7f
-    G1250_V_WMMA_F32_16X16X32_BF16 24, 98, 130, 24                             ; 012d8: v_wmma_f32_16x16x32_bf16 v[24:31], v[98:105], v[130:137], v[24:31]
-    G1250_S_WAIT_ALU 0xff83                                                    ; 012e0: s_wait_alu depctr_vm_vsrc(0)
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 012e4: s_set_vgpr_msb 1
-    G1250_V_MOV_B32_E32 154, R_VSRC(21)                                        ; 012e8: v_mov_b32_e32 v154, v21 /*v277*/
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 012ec: s_set_vgpr_msb 0x100
-    G1250_V_PK_MUL_F32 8, R_VSRC(8), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)      ; 012f0: v_pk_mul_f32 v[8:9], v[8:9], v[154:155] op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 10, R_VSRC(10), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)    ; 012f8: v_pk_mul_f32 v[10:11], v[10:11], v[154:155] op_sel_hi:[1,0]
-    G1250_V_WMMA_F32_16X16X32_BF16 88, 192, 106, 88                            ; 01300: v_wmma_f32_16x16x32_bf16 v[88:95], v[192:199], v[106:113], v[88:95]
-    G1250_V_PK_MUL_F32 12, R_VSRC(12), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)    ; 01308: v_pk_mul_f32 v[12:13], v[12:13], v[154:155] op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 14, R_VSRC(14), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)    ; 01310: v_pk_mul_f32 v[14:15], v[14:15], v[154:155] op_sel_hi:[1,0]
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01318: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 204, 178, 1792                                          ; 0131c: ds_load_b128 v[204:207], v178 offset:1792
-    G1250_DS_LOAD_B128 208, 178                                                ; 01324: ds_load_b128 v[208:211], v178
-    G1250_DS_LOAD_B128 212, 178, 1024                                          ; 0132c: ds_load_b128 v[212:215], v178 offset:1024
-    G1250_DS_LOAD_B128 216, 178, 256                                           ; 01334: ds_load_b128 v[216:219], v178 offset:256
-    G1250_DS_LOAD_B128 220, 178, 1280                                          ; 0133c: ds_load_b128 v[220:223], v178 offset:1280
-    G1250_DS_LOAD_B128 224, 178, 512                                           ; 01344: ds_load_b128 v[224:227], v178 offset:512
-    G1250_DS_LOAD_B128 228, 178, 1536                                          ; 0134c: ds_load_b128 v[228:231], v178 offset:1536
-    G1250_DS_LOAD_B128 200, 178, 768                                           ; 01354: ds_load_b128 v[200:203], v178 offset:768
-    G1250_V_NOP                                                                ; 0135c: v_nop
-    G1250_V_NOP                                                                ; 01360: v_nop
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 106, R_VSRC(252), S_LIT32, R_IMM(0), 0, 0x7f ; 01364: v_cvt_scale_pk8_bf16_fp8 v[106:109], v[252:253], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 110, R_VSRC(254), S_LIT32, R_IMM(0), 0, 0x7f ; 01370: v_cvt_scale_pk8_bf16_fp8 v[110:113], v[254:255], 0x7f
-    G1250_V_WMMA_F32_16X16X32_BF16 32, 192, 122, 32                            ; 0137c: v_wmma_f32_16x16x32_bf16 v[32:39], v[192:199], v[122:129], v[32:39]
-    G1250_V_PK_MUL_F32 0, R_VSRC(0), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)      ; 01384: v_pk_mul_f32 v[0:1], v[0:1], v[154:155] op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 2, R_VSRC(2), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)      ; 0138c: v_pk_mul_f32 v[2:3], v[2:3], v[154:155] op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 4, R_VSRC(4), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)      ; 01394: v_pk_mul_f32 v[4:5], v[4:5], v[154:155] op_sel_hi:[1,0]
-    G1250_V_PK_MUL_F32 6, R_VSRC(6), R_VSRC(154), R_IMM(0), P_OPSEL_HI(5)      ; 0139c: v_pk_mul_f32 v[6:7], v[6:7], v[154:155] op_sel_hi:[1,0]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 013a4: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 013a8: s_barrier_signal -1
-    G1250_V_WMMA_F32_16X16X32_BF16 16, 192, 130, 16                            ; 013ac: v_wmma_f32_16x16x32_bf16 v[16:23], v[192:199], v[130:137], v[16:23]
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 013b4: s_barrier_wait 0xffff
-    G1250_DS_STORE_B128 179, 244                                               ; 013b8: ds_store_b128 v179, v[244:247]
-    G1250_DS_STORE_B128 180, 248                                               ; 013c0: ds_store_b128 v180, v[248:251]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 013c8: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 013cc: s_barrier_signal -1
-    G1250_S_WAIT_ALU 0xff87                                                    ; 013d0: s_wait_alu depctr_vm_vsrc(1)
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 013d4: s_set_vgpr_msb 1
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 244, R_VSRC(4), S_LIT32, R_IMM(0), 0, 0x7f  ; 013d8: v_cvt_scale_pk8_bf16_fp8 v[244:247], v[4:5] /*v[260:261]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 013e4: s_set_vgpr_msb 0x100
-    G1250_V_WMMA_F32_16X16X32_BF16 8, 98, 114, 8                               ; 013e8: v_wmma_f32_16x16x32_bf16 v[8:15], v[98:105], v[114:121], v[8:15]
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 013f0: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 126, 178, 1792                                          ; 013f4: ds_load_b128 v[126:129], v178 offset:1792
-    G1250_S_WAIT_ALU 0xff87                                                    ; 013fc: s_wait_alu depctr_vm_vsrc(1)
-    G1250_DS_LOAD_B128 248, 178                                                ; 01400: ds_load_b128 v[248:251], v178
-    G1250_DS_LOAD_B128 252, 178, 1024                                          ; 01408: ds_load_b128 v[252:255], v178 offset:1024
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 01410: s_set_vgpr_msb 64
-    G1250_DS_LOAD_B128 2, 178, 256                                             ; 01414: ds_load_b128 v[2:5] /*v[258:261]*/, v178 offset:256
-    G1250_DS_LOAD_B128 6, 178, 1280                                            ; 0141c: ds_load_b128 v[6:9] /*v[262:265]*/, v178 offset:1280
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 01424: s_set_vgpr_msb 0x4000
-    G1250_DS_LOAD_B128 130, 178, 512                                           ; 01428: ds_load_b128 v[130:133], v178 offset:512
-    G1250_DS_LOAD_B128 134, 178, 1536                                          ; 01430: ds_load_b128 v[134:137], v178 offset:1536
-    G1250_DS_LOAD_B128 122, 178, 768                                           ; 01438: ds_load_b128 v[122:125], v178 offset:768
-    G1250_V_WMMA_F32_16X16X32_BF16 0, 192, 114, 0                              ; 01440: v_wmma_f32_16x16x32_bf16 v[0:7], v[192:199], v[114:121], v[0:7]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01448: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 0144c: s_barrier_signal -1
-    G1250_V_WMMA_F32_16X16X32_BF16 80, 138, 208, 80                            ; 01450: v_wmma_f32_16x16x32_bf16 v[80:87], v[138:145], v[208:215], v[80:87]
-    G1250_S_SET_VGPR_MSB 0x4                                                   ; 01458: s_set_vgpr_msb 4
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 0145c: s_barrier_wait 0xffff
-    G1250_DS_STORE_B128 179, 10                                                ; 01460: ds_store_b128 v179, v[10:13] /*v[266:269]*/
-    G1250_DS_STORE_B128 180, 14                                                ; 01468: ds_store_b128 v180, v[14:17] /*v[270:273]*/
-    G1250_S_SET_VGPR_MSB 0x400                                                 ; 01470: s_set_vgpr_msb 0x400
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01474: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01478: s_barrier_signal -1
-    G1250_V_WMMA_F32_16X16X32_BF16 88, 232, 208, 88                            ; 0147c: v_wmma_f32_16x16x32_bf16 v[88:95], v[232:239], v[208:215], v[88:95]
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01484: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 208, 178                                                ; 01488: ds_load_b128 v[208:211], v178
-    G1250_DS_LOAD_B128 212, 178, 1024                                          ; 01490: ds_load_b128 v[212:215], v178 offset:1024
-    G1250_S_WAIT_ALU 0xff8f                                                    ; 01498: s_wait_alu depctr_vm_vsrc(3)
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 0149c: s_set_vgpr_msb 64
-    G1250_DS_LOAD_B128 10, 178, 256                                            ; 014a0: ds_load_b128 v[10:13] /*v[266:269]*/, v178 offset:256
-    G1250_S_WAIT_ALU 0xff8f                                                    ; 014a8: s_wait_alu depctr_vm_vsrc(3)
-    G1250_DS_LOAD_B128 14, 178, 1280                                           ; 014ac: ds_load_b128 v[14:17] /*v[270:273]*/, v178 offset:1280
-    G1250_DS_LOAD_B128 22, 178, 1536                                           ; 014b4: ds_load_b128 v[22:25] /*v[278:281]*/, v178 offset:1536
-    G1250_DS_LOAD_B128 18, 178, 512                                            ; 014bc: ds_load_b128 v[18:21] /*v[274:277]*/, v178 offset:512
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 014c4: s_set_vgpr_msb 0x4000
-    G1250_DS_LOAD_B128 98, 178, 768                                            ; 014c8: ds_load_b128 v[98:101], v178 offset:768
-    G1250_DS_LOAD_B128 102, 178, 1792                                          ; 014d0: ds_load_b128 v[102:105], v178 offset:1792
-    G1250_V_WMMA_F32_16X16X32_BF16 48, 138, 216, 48                            ; 014d8: v_wmma_f32_16x16x32_bf16 v[48:55], v[138:145], v[216:223], v[48:55]
-    G1250_V_WMMA_F32_16X16X32_BF16 32, 232, 216, 32                            ; 014e0: v_wmma_f32_16x16x32_bf16 v[32:39], v[232:239], v[216:223], v[32:39]
-    G1250_V_WMMA_F32_16X16X32_BF16 24, 138, 224, 24                            ; 014e8: v_wmma_f32_16x16x32_bf16 v[24:31], v[138:145], v[224:231], v[24:31]
-    G1250_V_WMMA_F32_16X16X32_BF16 16, 232, 224, 16                            ; 014f0: v_wmma_f32_16x16x32_bf16 v[16:23], v[232:239], v[224:231], v[16:23]
-    G1250_V_WMMA_F32_16X16X32_BF16 8, 138, 200, 8                              ; 014f8: v_wmma_f32_16x16x32_bf16 v[8:15], v[138:145], v[200:207], v[8:15]
-    G1250_V_WMMA_F32_16X16X32_BF16 0, 232, 200, 0                              ; 01500: v_wmma_f32_16x16x32_bf16 v[0:7], v[232:239], v[200:207], v[0:7]
-    G1250_V_WMMA_F32_16X16X32_BF16 80, 146, 248, 80                            ; 01508: v_wmma_f32_16x16x32_bf16 v[80:87], v[146:153], v[248:255], v[80:87]
-    G1250_V_WMMA_F32_16X16X32_BF16 88, 240, 248, 88                            ; 01510: v_wmma_f32_16x16x32_bf16 v[88:95], v[240:247], v[248:255], v[88:95]
-    G1250_S_SET_VGPR_MSB 0x4                                                   ; 01518: s_set_vgpr_msb 4
-    G1250_V_WMMA_F32_16X16X32_BF16 48, 146, 2, 48                              ; 0151c: v_wmma_f32_16x16x32_bf16 v[48:55], v[146:153], v[2:9] /*v[258:265]*/, v[48:55]
-    G1250_V_WMMA_F32_16X16X32_BF16 32, 240, 2, 32                              ; 01524: v_wmma_f32_16x16x32_bf16 v[32:39], v[240:247], v[2:9] /*v[258:265]*/, v[32:39]
-    G1250_S_SET_VGPR_MSB 0x400                                                 ; 0152c: s_set_vgpr_msb 0x400
-    G1250_V_WMMA_F32_16X16X32_BF16 24, 146, 130, 24                            ; 01530: v_wmma_f32_16x16x32_bf16 v[24:31], v[146:153], v[130:137], v[24:31]
-    G1250_V_WMMA_F32_16X16X32_BF16 16, 240, 130, 16                            ; 01538: v_wmma_f32_16x16x32_bf16 v[16:23], v[240:247], v[130:137], v[16:23]
-    G1250_V_WMMA_F32_16X16X32_BF16 8, 146, 122, 8                              ; 01540: v_wmma_f32_16x16x32_bf16 v[8:15], v[146:153], v[122:129], v[8:15]
-    G1250_V_WMMA_F32_16X16X32_BF16 0, 240, 122, 0                              ; 01548: v_wmma_f32_16x16x32_bf16 v[0:7], v[240:247], v[122:129], v[0:7]
-    G1250_S_WAIT_DSCNT 0x6                                                     ; 01550: s_wait_dscnt 0x6
-    G1250_V_WMMA_F32_16X16X32_BF16 80, 184, 208, 80                            ; 01554: v_wmma_f32_16x16x32_bf16 v[80:87], v[184:191], v[208:215], v[80:87]
-    G1250_V_WMMA_F32_16X16X32_BF16 88, 106, 208, 88                            ; 0155c: v_wmma_f32_16x16x32_bf16 v[88:95], v[106:113], v[208:215], v[88:95]
-    G1250_S_SET_VGPR_MSB 0x4                                                   ; 01564: s_set_vgpr_msb 4
-    G1250_S_WAIT_DSCNT 0x4                                                     ; 01568: s_wait_dscnt 0x4
-    G1250_V_WMMA_F32_16X16X32_BF16 48, 184, 10, 48                             ; 0156c: v_wmma_f32_16x16x32_bf16 v[48:55], v[184:191], v[10:17] /*v[266:273]*/, v[48:55]
-    G1250_V_WMMA_F32_16X16X32_BF16 32, 106, 10, 32                             ; 01574: v_wmma_f32_16x16x32_bf16 v[32:39], v[106:113], v[10:17] /*v[266:273]*/, v[32:39]
-    G1250_S_WAIT_DSCNT 0x2                                                     ; 0157c: s_wait_dscnt 0x2
-    G1250_V_WMMA_F32_16X16X32_BF16 24, 184, 18, 24                             ; 01580: v_wmma_f32_16x16x32_bf16 v[24:31], v[184:191], v[18:25] /*v[274:281]*/, v[24:31]
-    G1250_V_WMMA_F32_16X16X32_BF16 16, 106, 18, 16                             ; 01588: v_wmma_f32_16x16x32_bf16 v[16:23], v[106:113], v[18:25] /*v[274:281]*/, v[16:23]
-    G1250_S_SET_VGPR_MSB 0x400                                                 ; 01590: s_set_vgpr_msb 0x400
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01594: s_wait_dscnt 0x0
-    G1250_V_WMMA_F32_16X16X32_BF16 8, 184, 98, 8                               ; 01598: v_wmma_f32_16x16x32_bf16 v[8:15], v[184:191], v[98:105], v[8:15]
-    G1250_V_WMMA_F32_16X16X32_BF16 0, 106, 98, 0                               ; 015a0: v_wmma_f32_16x16x32_bf16 v[0:7], v[106:113], v[98:105], v[0:7]
-    G1250_S_CBRANCH_SCC0 L_02418                                               ; 015a8: s_cbranch_scc0 923
-L_015ac:
-    G1250_S_MIN_I32 9, S_VCC_HI, 103                                           ; 015ac: s_min_i32 s9, vcc_hi, s103
-    G1250_S_LSHL_B32 3, 104, R_IMM(14)                                         ; 015b0: s_lshl_b32 s3, s104, 14
-    G1250_V_DUAL VOPD_MOV_B32, 96, 9, 0, VOPD_ADD_NC_U32, 183, 3, 174          ; 015b4: v_dual_mov_b32 v96, s9 :: v_dual_add_nc_u32 v183, s3, v174
-    G1250_S_LSHL1_ADD_U32 12, 10, 67                                           ; 015bc: s_lshl1_add_u32 s12, s10, s67
-    G1250_S_XOR_B32 104, 104, R_IMM(1)                                         ; 015c0: s_xor_b32 s104, s104, 1
-    G1250_S_SUB_CO_I32 10, 102, 12                                             ; 015c4: s_sub_co_i32 s10, s102, s12
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 015c8: s_wait_alu depctr_va_vdst(0)
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 015cc: s_set_vgpr_msb 64
-    G1250_GLOBAL_LOAD_B32 1, 96, 74, 0, M_SCALE_OFFSET                         ; 015d0: global_load_b32 v1 /*v257*/, v96, s[74:75] scale_offset
-    G1250_S_WAIT_TENSORCNT 0x1                                                 ; 015dc: s_wait_tensorcnt 0x1
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 015e0: s_barrier_signal -1
-    G1250_S_LSHL_B32 16, 104, R_IMM(14)                                        ; 015e4: s_lshl_b32 s16, s104, 14
-    G1250_S_ASHR_I32 13, 12, R_IMM(31)                                         ; 015e8: s_ashr_i32 s13, s12, 31
-    G1250_S_MAX_I32 17, 10, R_IMM(0)                                           ; 015ec: s_max_i32 s17, s10, 0
-    G1250_S_CMP_GT_I32 12, R_NEG(1)                                            ; 015f0: s_cmp_gt_i32 s12, -1
-    G1250_S_MUL_U64 14, 80, 12                                                 ; 015f4: s_mul_u64 s[14:15], s[80:81], s[12:13]
-    G1250_S_MUL_U64 10, 96, 12                                                 ; 015f8: s_mul_u64 s[10:11], s[96:97], s[12:13]
-    G1250_S_CSELECT_B32 12, 17, R_IMM(0)                                       ; 015fc: s_cselect_b32 s12, s17, 0
-    G1250_S_ADD_NC_U64 94, 14, 76                                              ; 01600: s_add_nc_u64 s[94:95], s[14:15], s[76:77]
-    G1250_S_LSHL_B32 86, 12, R_IMM(16)                                         ; 01604: s_lshl_b32 s86, s12, 16
-    G1250_S_LSHR_B32 12, 12, R_IMM(16)                                         ; 01608: s_lshr_b32 s12, s12, 16
-    G1250_S_ADD_CO_I32 93, 98, 16                                              ; 0160c: s_add_co_i32 s93, s98, s16
-    G1250_S_ADD_NC_U64 94, 94, 98                                              ; 01610: s_add_nc_u64 s[94:95], s[94:95], s[98:99]
-    G1250_S_MOV_B32 88, 92                                                     ; 01614: s_mov_b32 s88, s92
-    G1250_S_OR_B32 87, 12, S_LIT32, 0x10000000                                 ; 01618: s_or_b32 s87, s12, 0x10000000
-    G1250_S_MOV_B32 91, 84                                                     ; 01620: s_mov_b32 s91, s84
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 01624: s_set_vgpr_msb 0x4000
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01628: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 102, 183                                                ; 0162c: ds_load_b128 v[102:105], v183
-    G1250_DS_LOAD_B128 110, 183, 4096                                          ; 01634: ds_load_b128 v[110:113], v183 offset:4096
-    G1250_DS_LOAD_B128 114, 183, 8192                                          ; 0163c: ds_load_b128 v[114:117], v183 offset:8192
-    G1250_DS_LOAD_B128 136, 183, 12288                                         ; 01644: ds_load_b128 v[136:139], v183 offset:12288
-    G1250_DS_LOAD_B128 140, 183, 256                                           ; 0164c: ds_load_b128 v[140:143], v183 offset:256
-    G1250_DS_LOAD_B128 184, 183, 4352                                          ; 01654: ds_load_b128 v[184:187], v183 offset:4352
-    G1250_DS_LOAD_B128 190, 183, 8448                                          ; 0165c: ds_load_b128 v[190:193], v183 offset:8448
-    G1250_DS_LOAD_B128 198, 183, 12544                                         ; 01664: ds_load_b128 v[198:201], v183 offset:12544
-    G1250_DS_LOAD_B128 202, 183, 512                                           ; 0166c: ds_load_b128 v[202:205], v183 offset:512
-    G1250_DS_LOAD_B128 206, 183, 4608                                          ; 01674: ds_load_b128 v[206:209], v183 offset:4608
-    G1250_DS_LOAD_B128 214, 183, 8704                                          ; 0167c: ds_load_b128 v[214:217], v183 offset:8704
-    G1250_DS_LOAD_B128 222, 183, 12800                                         ; 01684: ds_load_b128 v[222:225], v183 offset:12800
-    G1250_DS_LOAD_B128 230, 183, 768                                           ; 0168c: ds_load_b128 v[230:233], v183 offset:768
-    G1250_DS_LOAD_B128 238, 183, 4864                                          ; 01694: ds_load_b128 v[238:241], v183 offset:4864
-    G1250_DS_LOAD_B128 246, 183, 8960                                          ; 0169c: ds_load_b128 v[246:249], v183 offset:8960
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 016a4: s_set_vgpr_msb 64
-    G1250_DS_LOAD_B128 2, 183, 13056                                           ; 016a8: ds_load_b128 v[2:5] /*v[258:261]*/, v183 offset:13056
-    G1250_DS_LOAD_B128 8, 183, 1024                                            ; 016b0: ds_load_b128 v[8:11] /*v[264:267]*/, v183 offset:1024
-    G1250_DS_LOAD_B128 12, 183, 5120                                           ; 016b8: ds_load_b128 v[12:15] /*v[268:271]*/, v183 offset:5120
-    G1250_DS_LOAD_B128 16, 183, 9216                                           ; 016c0: ds_load_b128 v[16:19] /*v[272:275]*/, v183 offset:9216
-    G1250_DS_LOAD_B128 24, 183, 13312                                          ; 016c8: ds_load_b128 v[24:27] /*v[280:283]*/, v183 offset:13312
-    G1250_S_WAIT_DSCNT 0x13                                                    ; 016d0: s_wait_dscnt 0x13
-    G1250_S_WAIT_ALU 0xff83                                                    ; 016d4: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_NOP                                                                ; 016d8: v_nop
-    G1250_V_NOP                                                                ; 016dc: v_nop
-    G1250_V_NOP                                                                ; 016e0: v_nop
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 016e4: s_set_vgpr_msb 0x4000
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 96, R_VSRC(102), S_LIT32, R_IMM(0), 0, 0x7f ; 016e8: v_cvt_scale_pk8_bf16_fp8 v[96:99], v[102:103], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 100, R_VSRC(104), S_LIT32, R_IMM(0), 0, 0x7f ; 016f4: v_cvt_scale_pk8_bf16_fp8 v[100:103], v[104:105], 0x7f
-    G1250_V_WMMA_F32_16X16X32_BF16_M 128, R_VSRC(96), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 01700: v_wmma_f32_16x16x32_bf16 v[128:135], v[96:103], v[56:63], 0
-    G1250_S_WAIT_DSCNT 0x12                                                    ; 01708: s_wait_dscnt 0x12
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 104, R_VSRC(110), S_LIT32, R_IMM(0), 0, 0x7f ; 0170c: v_cvt_scale_pk8_bf16_fp8 v[104:107], v[110:111], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 108, R_VSRC(112), S_LIT32, R_IMM(0), 0, 0x7f ; 01718: v_cvt_scale_pk8_bf16_fp8 v[108:111], v[112:113], 0x7f
-    G1250_S_WAIT_DSCNT 0xe                                                     ; 01724: s_wait_dscnt 0xe
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 152, R_VSRC(184), S_LIT32, R_IMM(0), 0, 0x7f ; 01728: v_cvt_scale_pk8_bf16_fp8 v[152:155], v[184:185], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 156, R_VSRC(186), S_LIT32, R_IMM(0), 0, 0x7f ; 01734: v_cvt_scale_pk8_bf16_fp8 v[156:159], v[186:187], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 96, R_VSRC(140), S_LIT32, R_IMM(0), 0, 0x7f ; 01740: v_cvt_scale_pk8_bf16_fp8 v[96:99], v[140:141], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 100, R_VSRC(142), S_LIT32, R_IMM(0), 0, 0x7f ; 0174c: v_cvt_scale_pk8_bf16_fp8 v[100:103], v[142:143], 0x7f
-    G1250_S_WAIT_DSCNT 0xd                                                     ; 01758: s_wait_dscnt 0xd
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 184, R_VSRC(190), S_LIT32, R_IMM(0), 0, 0x7f ; 0175c: v_cvt_scale_pk8_bf16_fp8 v[184:187], v[190:191], 0x7f
-    G1250_V_WMMA_F32_16X16X32_BF16 128, 104, 64, 128                           ; 01768: v_wmma_f32_16x16x32_bf16 v[128:135], v[104:111], v[64:71], v[128:135]
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 188, R_VSRC(192), S_LIT32, R_IMM(0), 0, 0x7f ; 01770: v_cvt_scale_pk8_bf16_fp8 v[188:191], v[192:193], 0x7f
-    G1250_S_WAIT_DSCNT 0xc                                                     ; 0177c: s_wait_dscnt 0xc
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 192, R_VSRC(198), S_LIT32, R_IMM(0), 0, 0x7f ; 01780: v_cvt_scale_pk8_bf16_fp8 v[192:195], v[198:199], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 196, R_VSRC(200), S_LIT32, R_IMM(0), 0, 0x7f ; 0178c: v_cvt_scale_pk8_bf16_fp8 v[196:199], v[200:201], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 144, R_VSRC(136), S_LIT32, R_IMM(0), 0, 0x7f ; 01798: v_cvt_scale_pk8_bf16_fp8 v[144:147], v[136:137], 0x7f
-    G1250_S_WAIT_DSCNT 0xb                                                     ; 017a4: s_wait_dscnt 0xb
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 104, R_VSRC(202), S_LIT32, R_IMM(0), 0, 0x7f ; 017a8: v_cvt_scale_pk8_bf16_fp8 v[104:107], v[202:203], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 108, R_VSRC(204), S_LIT32, R_IMM(0), 0, 0x7f ; 017b4: v_cvt_scale_pk8_bf16_fp8 v[108:111], v[204:205], 0x7f
-    G1250_S_WAIT_DSCNT 0xa                                                     ; 017c0: s_wait_dscnt 0xa
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 200, R_VSRC(206), S_LIT32, R_IMM(0), 0, 0x7f ; 017c4: v_cvt_scale_pk8_bf16_fp8 v[200:203], v[206:207], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 204, R_VSRC(208), S_LIT32, R_IMM(0), 0, 0x7f ; 017d0: v_cvt_scale_pk8_bf16_fp8 v[204:207], v[208:209], 0x7f
-    G1250_S_WAIT_DSCNT 0x9                                                     ; 017dc: s_wait_dscnt 0x9
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 208, R_VSRC(214), S_LIT32, R_IMM(0), 0, 0x7f ; 017e0: v_cvt_scale_pk8_bf16_fp8 v[208:211], v[214:215], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 212, R_VSRC(216), S_LIT32, R_IMM(0), 0, 0x7f ; 017ec: v_cvt_scale_pk8_bf16_fp8 v[212:215], v[216:217], 0x7f
-    G1250_S_WAIT_DSCNT 0x8                                                     ; 017f8: s_wait_dscnt 0x8
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 216, R_VSRC(222), S_LIT32, R_IMM(0), 0, 0x7f ; 017fc: v_cvt_scale_pk8_bf16_fp8 v[216:219], v[222:223], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 220, R_VSRC(224), S_LIT32, R_IMM(0), 0, 0x7f ; 01808: v_cvt_scale_pk8_bf16_fp8 v[220:223], v[224:225], 0x7f
-    G1250_S_WAIT_DSCNT 0x7                                                     ; 01814: s_wait_dscnt 0x7
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 224, R_VSRC(230), S_LIT32, R_IMM(0), 0, 0x7f ; 01818: v_cvt_scale_pk8_bf16_fp8 v[224:227], v[230:231], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 228, R_VSRC(232), S_LIT32, R_IMM(0), 0, 0x7f ; 01824: v_cvt_scale_pk8_bf16_fp8 v[228:231], v[232:233], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 148, R_VSRC(138), S_LIT32, R_IMM(0), 0, 0x7f ; 01830: v_cvt_scale_pk8_bf16_fp8 v[148:151], v[138:139], 0x7f
-    G1250_V_WMMA_F32_16X16X32_BF16_M 136, R_VSRC(96), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 0183c: v_wmma_f32_16x16x32_bf16 v[136:143], v[96:103], v[56:63], 0
-    G1250_S_WAIT_DSCNT 0x6                                                     ; 01844: s_wait_dscnt 0x6
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 232, R_VSRC(238), S_LIT32, R_IMM(0), 0, 0x7f ; 01848: v_cvt_scale_pk8_bf16_fp8 v[232:235], v[238:239], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 236, R_VSRC(240), S_LIT32, R_IMM(0), 0, 0x7f ; 01854: v_cvt_scale_pk8_bf16_fp8 v[236:239], v[240:241], 0x7f
-    G1250_S_WAIT_DSCNT 0x5                                                     ; 01860: s_wait_dscnt 0x5
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 240, R_VSRC(246), S_LIT32, R_IMM(0), 0, 0x7f ; 01864: v_cvt_scale_pk8_bf16_fp8 v[240:243], v[246:247], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 244, R_VSRC(248), S_LIT32, R_IMM(0), 0, 0x7f ; 01870: v_cvt_scale_pk8_bf16_fp8 v[244:247], v[248:249], 0x7f
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 0187c: s_set_vgpr_msb 1
-    G1250_S_WAIT_DSCNT 0x4                                                     ; 01880: s_wait_dscnt 0x4
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 248, R_VSRC(2), S_LIT32, R_IMM(0), 0, 0x7f  ; 01884: v_cvt_scale_pk8_bf16_fp8 v[248:251], v[2:3] /*v[258:259]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 252, R_VSRC(4), S_LIT32, R_IMM(0), 0, 0x7f  ; 01890: v_cvt_scale_pk8_bf16_fp8 v[252:255], v[4:5] /*v[260:261]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 0189c: s_set_vgpr_msb 0x141
-    G1250_S_WAIT_DSCNT 0x3                                                     ; 018a0: s_wait_dscnt 0x3
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 2, R_VSRC(8), S_LIT32, R_IMM(0), 0, 0x7f    ; 018a4: v_cvt_scale_pk8_bf16_fp8 v[2:5] /*v[258:261]*/, v[8:9] /*v[264:265]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 6, R_VSRC(10), S_LIT32, R_IMM(0), 0, 0x7f   ; 018b0: v_cvt_scale_pk8_bf16_fp8 v[6:9] /*v[262:265]*/, v[10:11] /*v[266:267]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x4100                                                ; 018bc: s_set_vgpr_msb 0x4100
-    G1250_V_WMMA_F32_16X16X32_BF16_M 96, R_VSRC(224), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 018c0: v_wmma_f32_16x16x32_bf16 v[96:103], v[224:231], v[56:63], 0
-    G1250_S_SET_VGPR_MSB 0x40                                                  ; 018c8: s_set_vgpr_msb 64
-    G1250_DS_LOAD_B128 30, 183, 5376                                           ; 018cc: ds_load_b128 v[30:33] /*v[286:289]*/, v183 offset:5376
-    G1250_DS_LOAD_B128 34, 183, 9472                                           ; 018d4: ds_load_b128 v[34:37] /*v[290:293]*/, v183 offset:9472
-    G1250_DS_LOAD_B128 40, 183, 13568                                          ; 018dc: ds_load_b128 v[40:43] /*v[296:299]*/, v183 offset:13568
-    G1250_DS_LOAD_B128 48, 183, 1536                                           ; 018e4: ds_load_b128 v[48:51] /*v[304:307]*/, v183 offset:1536
-    G1250_DS_LOAD_B128 56, 183, 5632                                           ; 018ec: ds_load_b128 v[56:59] /*v[312:315]*/, v183 offset:5632
-    G1250_DS_LOAD_B128 64, 183, 9728                                           ; 018f4: ds_load_b128 v[64:67] /*v[320:323]*/, v183 offset:9728
-    G1250_DS_LOAD_B128 72, 183, 13824                                          ; 018fc: ds_load_b128 v[72:75] /*v[328:331]*/, v183 offset:13824
-    G1250_S_WAIT_DSCNT 0x9                                                     ; 01904: s_wait_dscnt 0x9
-    G1250_V_NOP                                                                ; 01908: v_nop
-    G1250_V_NOP                                                                ; 0190c: v_nop
-    G1250_V_NOP                                                                ; 01910: v_nop
-    G1250_V_NOP                                                                ; 01914: v_nop
-    G1250_S_SET_VGPR_MSB 0x4001                                                ; 01918: s_set_vgpr_msb 0x4001
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 224, R_VSRC(12), S_LIT32, R_IMM(0), 0, 0x7f ; 0191c: v_cvt_scale_pk8_bf16_fp8 v[224:227], v[12:13] /*v[268:269]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 228, R_VSRC(14), S_LIT32, R_IMM(0), 0, 0x7f ; 01928: v_cvt_scale_pk8_bf16_fp8 v[228:231], v[14:15] /*v[270:271]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 01934: s_set_vgpr_msb 0x141
-    G1250_S_WAIT_DSCNT 0x8                                                     ; 01938: s_wait_dscnt 0x8
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 10, R_VSRC(16), S_LIT32, R_IMM(0), 0, 0x7f  ; 0193c: v_cvt_scale_pk8_bf16_fp8 v[10:13] /*v[266:269]*/, v[16:17] /*v[272:273]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 14, R_VSRC(18), S_LIT32, R_IMM(0), 0, 0x7f  ; 01948: v_cvt_scale_pk8_bf16_fp8 v[14:17] /*v[270:273]*/, v[18:19] /*v[274:275]*/, 0x7f
-    G1250_S_WAIT_DSCNT 0x7                                                     ; 01954: s_wait_dscnt 0x7
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 18, R_VSRC(24), S_LIT32, R_IMM(0), 0, 0x7f  ; 01958: v_cvt_scale_pk8_bf16_fp8 v[18:21] /*v[274:277]*/, v[24:25] /*v[280:281]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 22, R_VSRC(26), S_LIT32, R_IMM(0), 0, 0x7f  ; 01964: v_cvt_scale_pk8_bf16_fp8 v[22:25] /*v[278:281]*/, v[26:27] /*v[282:283]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x4140                                                ; 01970: s_set_vgpr_msb 0x4140
-    G1250_DS_LOAD_B128 26, 183, 1280                                           ; 01974: ds_load_b128 v[26:29] /*v[282:285]*/, v183 offset:1280
-    G1250_DS_LOAD_B128 80, 183, 1792                                           ; 0197c: ds_load_b128 v[80:83] /*v[336:339]*/, v183 offset:1792
-    G1250_DS_LOAD_B128 84, 183, 5888                                           ; 01984: ds_load_b128 v[84:87] /*v[340:343]*/, v183 offset:5888
-    G1250_DS_LOAD_B128 88, 183, 9984                                           ; 0198c: ds_load_b128 v[88:91] /*v[344:347]*/, v183 offset:9984
-    G1250_DS_LOAD_B128 96, 183, 14080                                          ; 01994: ds_load_b128 v[96:99] /*v[352:355]*/, v183 offset:14080
-    G1250_S_MOV_B64 12, 84                                                     ; 0199c: s_mov_b64 s[12:13], s[84:85]
-    G1250_S_MOV_B64 16, 88                                                     ; 019a0: s_mov_b64 s[16:17], s[88:89]
-    G1250_S_MOV_B64 18, 90                                                     ; 019a4: s_mov_b64 s[18:19], s[90:91]
-    G1250_S_MOV_B64 14, 86                                                     ; 019a8: s_mov_b64 s[14:15], s[86:87]
-    G1250_S_MOV_B32 17, 96                                                     ; 019ac: s_mov_b32 s17, s96
-    G1250_S_MOV_B32 18, 97                                                     ; 019b0: s_mov_b32 s18, s97
-    G1250_S_SET_VGPR_MSB 0x4000                                                ; 019b4: s_set_vgpr_msb 0x4000
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 120, R_VSRC(114), S_LIT32, R_IMM(0), 0, 0x7f ; 019b8: v_cvt_scale_pk8_bf16_fp8 v[120:123], v[114:115], 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 124, R_VSRC(116), S_LIT32, R_IMM(0), 0, 0x7f ; 019c4: v_cvt_scale_pk8_bf16_fp8 v[124:127], v[116:117], 0x7f
-    G1250_V_WMMA_F32_16X16X32_BF16 128, 120, 72, 128                           ; 019d0: v_wmma_f32_16x16x32_bf16 v[128:135], v[120:127], v[72:79], v[128:135]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 019d8: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 019dc: s_barrier_signal -1
-    G1250_V_WMMA_F32_16X16X32_BF16_M 112, R_VSRC(104), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 019e0: v_wmma_f32_16x16x32_bf16 v[112:119], v[104:111], v[56:63], 0
-    G1250_V_NOP                                                                ; 019e8: v_nop
-    G1250_V_NOP                                                                ; 019ec: v_nop
-    G1250_V_NOP                                                                ; 019f0: v_nop
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 019f4: s_set_vgpr_msb 1
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 120, R_VSRC(26), S_LIT32, R_IMM(0), 0, 0x7f ; 019f8: v_cvt_scale_pk8_bf16_fp8 v[120:123], v[26:27] /*v[282:283]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 124, R_VSRC(28), S_LIT32, R_IMM(0), 0, 0x7f ; 01a04: v_cvt_scale_pk8_bf16_fp8 v[124:127], v[28:29] /*v[284:285]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 01a10: s_set_vgpr_msb 0x141
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 26, R_VSRC(34), S_LIT32, R_IMM(0), 0, 0x7f  ; 01a14: v_cvt_scale_pk8_bf16_fp8 v[26:29] /*v[282:285]*/, v[34:35] /*v[290:291]*/, 0x7f
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01a20: s_barrier_wait 0xffff
-    G1250_TENSOR_LOAD_TO_LDS 92, 84                                            ; 01a24: tensor_load_to_lds s[92:95], s[84:91]
-    G1250_S_ADD_NC_U64 94, 10, 78                                              ; 01a30: s_add_nc_u64 s[94:95], s[10:11], s[78:79]
-    G1250_S_ADD_CO_I32 93, 93, S_LIT32, 0x8000                                 ; 01a34: s_add_co_i32 s93, s93, 0x8000
-    G1250_S_ADD_NC_U64 94, 94, 98                                              ; 01a3c: s_add_nc_u64 s[94:95], s[94:95], s[98:99]
-    G1250_S_SET_VGPR_MSB 0x4101                                                ; 01a40: s_set_vgpr_msb 0x4101
-    G1250_V_WMMA_F32_16X16X32_BF16_M 104, R_VSRC(2), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 01a44: v_wmma_f32_16x16x32_bf16 v[104:111], v[2:9] /*v[258:265]*/, v[56:63], 0
-    G1250_S_WAIT_LOADCNT 0x0                                                   ; 01a4c: s_wait_loadcnt 0x0
-    G1250_V_READFIRSTLANE_B32 86, R_VSRC(1)                                    ; 01a50: v_readfirstlane_b32 s86, v1 /*v257*/
-    G1250_S_CMP_LT_I32 82, 2                                                   ; 01a54: s_cmp_lt_i32 s82, s2
-    G1250_TENSOR_LOAD_TO_LDS 92, 12                                            ; 01a58: tensor_load_to_lds s[92:95], s[12:19]
-    G1250_V_NOP                                                                ; 01a64: v_nop
-    G1250_V_NOP                                                                ; 01a68: v_nop
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 01a6c: s_set_vgpr_msb 0x141
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 2, R_VSRC(30), S_LIT32, R_IMM(0), 0, 0x7f   ; 01a70: v_cvt_scale_pk8_bf16_fp8 v[2:5] /*v[258:261]*/, v[30:31] /*v[286:287]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 6, R_VSRC(32), S_LIT32, R_IMM(0), 0, 0x7f   ; 01a7c: v_cvt_scale_pk8_bf16_fp8 v[6:9] /*v[262:265]*/, v[32:33] /*v[288:289]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 30, R_VSRC(36), S_LIT32, R_IMM(0), 0, 0x7f  ; 01a88: v_cvt_scale_pk8_bf16_fp8 v[30:33] /*v[286:289]*/, v[36:37] /*v[292:293]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 34, R_VSRC(40), S_LIT32, R_IMM(0), 0, 0x7f  ; 01a94: v_cvt_scale_pk8_bf16_fp8 v[34:37] /*v[290:293]*/, v[40:41] /*v[296:297]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 38, R_VSRC(42), S_LIT32, R_IMM(0), 0, 0x7f  ; 01aa0: v_cvt_scale_pk8_bf16_fp8 v[38:41] /*v[294:297]*/, v[42:43] /*v[298:299]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 42, R_VSRC(48), S_LIT32, R_IMM(0), 0, 0x7f  ; 01aac: v_cvt_scale_pk8_bf16_fp8 v[42:45] /*v[298:301]*/, v[48:49] /*v[304:305]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 46, R_VSRC(50), S_LIT32, R_IMM(0), 0, 0x7f  ; 01ab8: v_cvt_scale_pk8_bf16_fp8 v[46:49] /*v[302:305]*/, v[50:51] /*v[306:307]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 50, R_VSRC(56), S_LIT32, R_IMM(0), 0, 0x7f  ; 01ac4: v_cvt_scale_pk8_bf16_fp8 v[50:53] /*v[306:309]*/, v[56:57] /*v[312:313]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 54, R_VSRC(58), S_LIT32, R_IMM(0), 0, 0x7f  ; 01ad0: v_cvt_scale_pk8_bf16_fp8 v[54:57] /*v[310:313]*/, v[58:59] /*v[314:315]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 58, R_VSRC(64), S_LIT32, R_IMM(0), 0, 0x7f  ; 01adc: v_cvt_scale_pk8_bf16_fp8 v[58:61] /*v[314:317]*/, v[64:65] /*v[320:321]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 62, R_VSRC(66), S_LIT32, R_IMM(0), 0, 0x7f  ; 01ae8: v_cvt_scale_pk8_bf16_fp8 v[62:65] /*v[318:321]*/, v[66:67] /*v[322:323]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 66, R_VSRC(72), S_LIT32, R_IMM(0), 0, 0x7f  ; 01af4: v_cvt_scale_pk8_bf16_fp8 v[66:69] /*v[322:325]*/, v[72:73] /*v[328:329]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 70, R_VSRC(74), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b00: v_cvt_scale_pk8_bf16_fp8 v[70:73] /*v[326:329]*/, v[74:75] /*v[330:331]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 74, R_VSRC(80), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b0c: v_cvt_scale_pk8_bf16_fp8 v[74:77] /*v[330:333]*/, v[80:81] /*v[336:337]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 78, R_VSRC(82), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b18: v_cvt_scale_pk8_bf16_fp8 v[78:81] /*v[334:337]*/, v[82:83] /*v[338:339]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x4100                                                ; 01b24: s_set_vgpr_msb 0x4100
-    G1250_V_WMMA_F32_16X16X32_BF16 128, 144, 40, 128                           ; 01b28: v_wmma_f32_16x16x32_bf16 v[128:135], v[144:151], v[40:47], v[128:135]
-    G1250_V_WMMA_F32_16X16X32_BF16 136, 152, 64, 136                           ; 01b30: v_wmma_f32_16x16x32_bf16 v[136:143], v[152:159], v[64:71], v[136:143]
-    G1250_V_WMMA_F32_16X16X32_BF16_M 152, R_VSRC(120), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 01b38: v_wmma_f32_16x16x32_bf16 v[152:159], v[120:127], v[56:63], 0
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 01b40: s_set_vgpr_msb 1
-    G1250_V_WMMA_F32_16X16X32_BF16_M 144, R_VSRC(42), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 01b44: v_wmma_f32_16x16x32_bf16 v[144:151], v[42:49] /*v[298:305]*/, v[56:63], 0
-    G1250_V_NOP                                                                ; 01b4c: v_nop
-    G1250_V_NOP                                                                ; 01b50: v_nop
-    G1250_V_NOP                                                                ; 01b54: v_nop
-    G1250_V_NOP                                                                ; 01b58: v_nop
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 01b5c: s_set_vgpr_msb 0x141
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 42, R_VSRC(84), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b60: v_cvt_scale_pk8_bf16_fp8 v[42:45] /*v[298:301]*/, v[84:85] /*v[340:341]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 46, R_VSRC(86), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b6c: v_cvt_scale_pk8_bf16_fp8 v[46:49] /*v[302:305]*/, v[86:87] /*v[342:343]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 82, R_VSRC(88), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b78: v_cvt_scale_pk8_bf16_fp8 v[82:85] /*v[338:341]*/, v[88:89] /*v[344:345]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x4101                                                ; 01b84: s_set_vgpr_msb 0x4101
-    G1250_V_WMMA_F32_16X16X32_BF16_M 120, R_VSRC(74), R_VSRC(56), R_IMM(0), P_OPSEL_HI(3) ; 01b88: v_wmma_f32_16x16x32_bf16 v[120:127], v[74:81] /*v[330:337]*/, v[56:63], 0
-    G1250_S_SET_VGPR_MSB 0x141                                                 ; 01b90: s_set_vgpr_msb 0x141
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 86, R_VSRC(90), S_LIT32, R_IMM(0), 0, 0x7f  ; 01b94: v_cvt_scale_pk8_bf16_fp8 v[86:89] /*v[342:345]*/, v[90:91] /*v[346:347]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 90, R_VSRC(96), S_LIT32, R_IMM(0), 0, 0x7f  ; 01ba0: v_cvt_scale_pk8_bf16_fp8 v[90:93] /*v[346:349]*/, v[96:97] /*v[352:353]*/, 0x7f
-    G1250_V_CVT_SCALE_PK8_BF16_FP8 94, R_VSRC(98), S_LIT32, R_IMM(0), 0, 0x7f  ; 01bac: v_cvt_scale_pk8_bf16_fp8 v[94:97] /*v[350:353]*/, v[98:99] /*v[354:355]*/, 0x7f
-    G1250_S_SET_VGPR_MSB 0x4100                                                ; 01bb8: s_set_vgpr_msb 0x4100
-    G1250_V_WMMA_F32_16X16X32_BF16 112, 200, 64, 112                           ; 01bbc: v_wmma_f32_16x16x32_bf16 v[112:119], v[200:207], v[64:71], v[112:119]
-    G1250_V_WMMA_F32_16X16X32_BF16 96, 232, 64, 96                             ; 01bc4: v_wmma_f32_16x16x32_bf16 v[96:103], v[232:239], v[64:71], v[96:103]
-    G1250_V_WMMA_F32_16X16X32_BF16 104, 224, 64, 104                           ; 01bcc: v_wmma_f32_16x16x32_bf16 v[104:111], v[224:231], v[64:71], v[104:111]
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 01bd4: s_set_vgpr_msb 1
-    G1250_V_WMMA_F32_16X16X32_BF16 152, 2, 64, 152                             ; 01bd8: v_wmma_f32_16x16x32_bf16 v[152:159], v[2:9] /*v[258:265]*/, v[64:71], v[152:159]
-    G1250_V_WMMA_F32_16X16X32_BF16 144, 50, 64, 144                            ; 01be0: v_wmma_f32_16x16x32_bf16 v[144:151], v[50:57] /*v[306:313]*/, v[64:71], v[144:151]
-    G1250_V_WMMA_F32_16X16X32_BF16 120, 42, 64, 120                            ; 01be8: v_wmma_f32_16x16x32_bf16 v[120:127], v[42:49] /*v[298:305]*/, v[64:71], v[120:127]
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 01bf0: s_set_vgpr_msb 0x100
-    G1250_V_WMMA_F32_16X16X32_BF16 136, 184, 72, 136                           ; 01bf4: v_wmma_f32_16x16x32_bf16 v[136:143], v[184:191], v[72:79], v[136:143]
-    G1250_V_WMMA_F32_16X16X32_BF16 112, 208, 72, 112                           ; 01bfc: v_wmma_f32_16x16x32_bf16 v[112:119], v[208:215], v[72:79], v[112:119]
-    G1250_V_WMMA_F32_16X16X32_BF16 96, 240, 72, 96                             ; 01c04: v_wmma_f32_16x16x32_bf16 v[96:103], v[240:247], v[72:79], v[96:103]
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 01c0c: s_set_vgpr_msb 1
-    G1250_V_WMMA_F32_16X16X32_BF16 104, 10, 72, 104                            ; 01c10: v_wmma_f32_16x16x32_bf16 v[104:111], v[10:17] /*v[266:273]*/, v[72:79], v[104:111]
-    G1250_V_WMMA_F32_16X16X32_BF16 152, 26, 72, 152                            ; 01c18: v_wmma_f32_16x16x32_bf16 v[152:159], v[26:33] /*v[282:289]*/, v[72:79], v[152:159]
-    G1250_V_WMMA_F32_16X16X32_BF16 144, 58, 72, 144                            ; 01c20: v_wmma_f32_16x16x32_bf16 v[144:151], v[58:65] /*v[314:321]*/, v[72:79], v[144:151]
-    G1250_V_WMMA_F32_16X16X32_BF16 120, 82, 72, 120                            ; 01c28: v_wmma_f32_16x16x32_bf16 v[120:127], v[82:89] /*v[338:345]*/, v[72:79], v[120:127]
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 01c30: s_set_vgpr_msb 0x100
-    G1250_V_WMMA_F32_16X16X32_BF16 136, 192, 40, 136                           ; 01c34: v_wmma_f32_16x16x32_bf16 v[136:143], v[192:199], v[40:47], v[136:143]
-    G1250_V_WMMA_F32_16X16X32_BF16 112, 216, 40, 112                           ; 01c3c: v_wmma_f32_16x16x32_bf16 v[112:119], v[216:223], v[40:47], v[112:119]
-    G1250_V_WMMA_F32_16X16X32_BF16 96, 248, 40, 96                             ; 01c44: v_wmma_f32_16x16x32_bf16 v[96:103], v[248:255], v[40:47], v[96:103]
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 01c4c: s_set_vgpr_msb 1
-    G1250_V_WMMA_F32_16X16X32_BF16 104, 18, 40, 104                            ; 01c50: v_wmma_f32_16x16x32_bf16 v[104:111], v[18:25] /*v[274:281]*/, v[40:47], v[104:111]
-    G1250_V_WMMA_F32_16X16X32_BF16 152, 34, 40, 152                            ; 01c58: v_wmma_f32_16x16x32_bf16 v[152:159], v[34:41] /*v[290:297]*/, v[40:47], v[152:159]
-    G1250_V_WMMA_F32_16X16X32_BF16 144, 66, 40, 144                            ; 01c60: v_wmma_f32_16x16x32_bf16 v[144:151], v[66:73] /*v[322:329]*/, v[40:47], v[144:151]
-    G1250_V_WMMA_F32_16X16X32_BF16 120, 90, 40, 120                            ; 01c68: v_wmma_f32_16x16x32_bf16 v[120:127], v[90:97] /*v[346:353]*/, v[40:47], v[120:127]
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 01c70: s_set_vgpr_msb 0x100
-    G1250_S_CBRANCH_SCC1 L_008d8                                               ; 01c74: s_cbranch_scc1 64280
-    G1250_S_WAIT_ALU 0xff83                                                    ; 01c78: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_ADD_NC_U32_E32 183, S_LIT32, 177, 0xffffff89                       ; 01c7c: v_add_nc_u32_e32 v183, 0xffffff89, v177
-    G1250_V_ADD_NC_U32_E32 184, S_LIT32, 177, 0xffffff8a                       ; 01c84: v_add_nc_u32_e32 v184, 0xffffff8a, v177
-    G1250_V_ADD_NC_U32_E32 185, S_LIT32, 177, 0xffffff8b                       ; 01c8c: v_add_nc_u32_e32 v185, 0xffffff8b, v177
-    G1250_V_ADD_NC_U32_E32 186, S_LIT32, 177, 0xffffff8c                       ; 01c94: v_add_nc_u32_e32 v186, 0xffffff8c, v177
-    G1250_V_ADD_NC_U32_E32 187, S_LIT32, 177, 0xffffff8d                       ; 01c9c: v_add_nc_u32_e32 v187, 0xffffff8d, v177
-    G1250_V_ADD_NC_U32_E32 188, S_LIT32, 177, 0xffffff8e                       ; 01ca4: v_add_nc_u32_e32 v188, 0xffffff8e, v177
-    G1250_V_ADD_NC_U32_E32 189, S_LIT32, 177, 0xffffff8f                       ; 01cac: v_add_nc_u32_e32 v189, 0xffffff8f, v177
-    G1250_V_ADD_NC_U32_E32 190, S_LIT32, 177, 0xffffff90                       ; 01cb4: v_add_nc_u32_e32 v190, 0xffffff90, v177
-    G1250_V_ADD_NC_U32_E32 191, S_LIT32, 177, 0xffffff99                       ; 01cbc: v_add_nc_u32_e32 v191, 0xffffff99, v177
-    G1250_V_ADD_NC_U32_E32 192, S_LIT32, 177, 0xffffff9a                       ; 01cc4: v_add_nc_u32_e32 v192, 0xffffff9a, v177
-    G1250_V_ADD_NC_U32_E32 193, S_LIT32, 177, 0xffffff9b                       ; 01ccc: v_add_nc_u32_e32 v193, 0xffffff9b, v177
-    G1250_V_ADD_NC_U32_E32 194, S_LIT32, 177, 0xffffff9c                       ; 01cd4: v_add_nc_u32_e32 v194, 0xffffff9c, v177
-    G1250_V_ADD_NC_U32_E32 195, S_LIT32, 177, 0xffffff9d                       ; 01cdc: v_add_nc_u32_e32 v195, 0xffffff9d, v177
-    G1250_V_ADD_NC_U32_E32 196, S_LIT32, 177, 0xffffff9e                       ; 01ce4: v_add_nc_u32_e32 v196, 0xffffff9e, v177
-    G1250_V_ADD_NC_U32_E32 197, S_LIT32, 177, 0xffffff9f                       ; 01cec: v_add_nc_u32_e32 v197, 0xffffff9f, v177
-    G1250_V_ADD_NC_U32_E32 198, S_LIT32, 177, 0xffffffa0                       ; 01cf4: v_add_nc_u32_e32 v198, 0xffffffa0, v177
-    G1250_V_ADD_NC_U32_E32 199, S_LIT32, 177, 0xffffffa9                       ; 01cfc: v_add_nc_u32_e32 v199, 0xffffffa9, v177
-    G1250_V_ADD_NC_U32_E32 200, S_LIT32, 177, 0xffffffaa                       ; 01d04: v_add_nc_u32_e32 v200, 0xffffffaa, v177
-    G1250_V_ADD_NC_U32_E32 201, S_LIT32, 177, 0xffffffab                       ; 01d0c: v_add_nc_u32_e32 v201, 0xffffffab, v177
-    G1250_V_ADD_NC_U32_E32 202, S_LIT32, 177, 0xffffffac                       ; 01d14: v_add_nc_u32_e32 v202, 0xffffffac, v177
-    G1250_V_ADD_NC_U32_E32 203, S_LIT32, 177, 0xffffffad                       ; 01d1c: v_add_nc_u32_e32 v203, 0xffffffad, v177
-    G1250_V_ADD_NC_U32_E32 204, S_LIT32, 177, 0xffffffae                       ; 01d24: v_add_nc_u32_e32 v204, 0xffffffae, v177
-    G1250_V_ADD_NC_U32_E32 205, S_LIT32, 177, 0xffffffaf                       ; 01d2c: v_add_nc_u32_e32 v205, 0xffffffaf, v177
-    G1250_V_ADD_NC_U32_E32 206, S_LIT32, 177, 0xffffffb0                       ; 01d34: v_add_nc_u32_e32 v206, 0xffffffb0, v177
-    G1250_V_ADD_NC_U32_E32 207, S_LIT32, 177, 0xffffffb9                       ; 01d3c: v_add_nc_u32_e32 v207, 0xffffffb9, v177
-    G1250_V_ADD_NC_U32_E32 208, S_LIT32, 177, 0xffffffba                       ; 01d44: v_add_nc_u32_e32 v208, 0xffffffba, v177
-    G1250_V_ADD_NC_U32_E32 209, S_LIT32, 177, 0xffffffbb                       ; 01d4c: v_add_nc_u32_e32 v209, 0xffffffbb, v177
-    G1250_V_ADD_NC_U32_E32 210, S_LIT32, 177, 0xffffffbc                       ; 01d54: v_add_nc_u32_e32 v210, 0xffffffbc, v177
-    G1250_V_ADD_NC_U32_E32 211, S_LIT32, 177, 0xffffffbd                       ; 01d5c: v_add_nc_u32_e32 v211, 0xffffffbd, v177
-    G1250_V_ADD_NC_U32_E32 212, S_LIT32, 177, 0xffffffbe                       ; 01d64: v_add_nc_u32_e32 v212, 0xffffffbe, v177
-    G1250_V_ADD_NC_U32_E32 213, S_LIT32, 177, 0xffffffbf                       ; 01d6c: v_add_nc_u32_e32 v213, 0xffffffbf, v177
-    G1250_V_SUBREV_NC_U32_E32 214, R_IMM(64), 177                              ; 01d74: v_subrev_nc_u32_e32 v214, 64, v177
-    G1250_V_SUBREV_NC_U32_E32 215, R_IMM(55), 177                              ; 01d78: v_subrev_nc_u32_e32 v215, 55, v177
-    G1250_V_SUBREV_NC_U32_E32 216, R_IMM(54), 177                              ; 01d7c: v_subrev_nc_u32_e32 v216, 54, v177
-    G1250_V_SUBREV_NC_U32_E32 217, R_IMM(53), 177                              ; 01d80: v_subrev_nc_u32_e32 v217, 53, v177
-    G1250_V_SUBREV_NC_U32_E32 218, R_IMM(52), 177                              ; 01d84: v_subrev_nc_u32_e32 v218, 52, v177
-    G1250_V_SUBREV_NC_U32_E32 219, R_IMM(51), 177                              ; 01d88: v_subrev_nc_u32_e32 v219, 51, v177
-    G1250_V_SUBREV_NC_U32_E32 220, R_IMM(50), 177                              ; 01d8c: v_subrev_nc_u32_e32 v220, 50, v177
-    G1250_V_SUBREV_NC_U32_E32 221, R_IMM(49), 177                              ; 01d90: v_subrev_nc_u32_e32 v221, 49, v177
-    G1250_V_SUBREV_NC_U32_E32 222, R_IMM(48), 177                              ; 01d94: v_subrev_nc_u32_e32 v222, 48, v177
-    G1250_V_SUBREV_NC_U32_E32 223, R_IMM(39), 177                              ; 01d98: v_subrev_nc_u32_e32 v223, 39, v177
-    G1250_V_SUBREV_NC_U32_E32 224, R_IMM(38), 177                              ; 01d9c: v_subrev_nc_u32_e32 v224, 38, v177
-    G1250_V_SUBREV_NC_U32_E32 225, R_IMM(37), 177                              ; 01da0: v_subrev_nc_u32_e32 v225, 37, v177
-    G1250_V_SUBREV_NC_U32_E32 226, R_IMM(36), 177                              ; 01da4: v_subrev_nc_u32_e32 v226, 36, v177
-    G1250_V_SUBREV_NC_U32_E32 227, R_IMM(35), 177                              ; 01da8: v_subrev_nc_u32_e32 v227, 35, v177
-    G1250_V_SUBREV_NC_U32_E32 228, R_IMM(34), 177                              ; 01dac: v_subrev_nc_u32_e32 v228, 34, v177
-    G1250_V_SUBREV_NC_U32_E32 229, R_IMM(33), 177                              ; 01db0: v_subrev_nc_u32_e32 v229, 33, v177
-    G1250_V_SUBREV_NC_U32_E32 230, R_IMM(32), 177                              ; 01db4: v_subrev_nc_u32_e32 v230, 32, v177
-    G1250_V_SUBREV_NC_U32_E32 231, R_IMM(23), 177                              ; 01db8: v_subrev_nc_u32_e32 v231, 23, v177
-    G1250_V_SUBREV_NC_U32_E32 232, R_IMM(22), 177                              ; 01dbc: v_subrev_nc_u32_e32 v232, 22, v177
-    G1250_V_SUBREV_NC_U32_E32 233, R_IMM(21), 177                              ; 01dc0: v_subrev_nc_u32_e32 v233, 21, v177
-    G1250_V_SUBREV_NC_U32_E32 234, R_IMM(20), 177                              ; 01dc4: v_subrev_nc_u32_e32 v234, 20, v177
-    G1250_V_SUBREV_NC_U32_E32 235, R_IMM(19), 177                              ; 01dc8: v_subrev_nc_u32_e32 v235, 19, v177
-    G1250_V_SUBREV_NC_U32_E32 236, R_IMM(18), 177                              ; 01dcc: v_subrev_nc_u32_e32 v236, 18, v177
-    G1250_V_SUBREV_NC_U32_E32 237, R_IMM(17), 177                              ; 01dd0: v_subrev_nc_u32_e32 v237, 17, v177
-    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 238, R_NEG(16), 177, 0, VOPD3_ADD_NC_U32, 239, R_NEG(7), 177, 0 ; 01dd4: v_dual_add_nc_u32 v238, -16, v177 :: v_dual_add_nc_u32 v239, -7, v177
-    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 240, R_NEG(6), 177, 0, VOPD3_ADD_NC_U32, 241, R_NEG(5), 177, 0 ; 01de0: v_dual_add_nc_u32 v240, -6, v177 :: v_dual_add_nc_u32 v241, -5, v177
-    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 242, R_NEG(4), 177, 0, VOPD3_ADD_NC_U32, 243, R_NEG(3), 177, 0 ; 01dec: v_dual_add_nc_u32 v242, -4, v177 :: v_dual_add_nc_u32 v243, -3, v177
-    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 244, R_NEG(2), 177, 0, VOPD3_ADD_NC_U32, 245, R_NEG(1), 177, 0 ; 01df8: v_dual_add_nc_u32 v244, -2, v177 :: v_dual_add_nc_u32 v245, -1, v177
-    G1250_V_CMP_LT_I32_E64 9, R_VSRC(177), R_VSRC(176), R_IMM(0)               ; 01e04: v_cmp_lt_i32_e64 s9, v177, v176
-    G1250_V_CMP_LT_I32_E64 10, R_VSRC(183), R_VSRC(176), R_IMM(0)              ; 01e0c: v_cmp_lt_i32_e64 s10, v183, v176
-    G1250_V_CMP_LT_I32_E64 11, R_VSRC(184), R_VSRC(176), R_IMM(0)              ; 01e14: v_cmp_lt_i32_e64 s11, v184, v176
-    G1250_V_CMP_LT_I32_E64 12, R_VSRC(185), R_VSRC(176), R_IMM(0)              ; 01e1c: v_cmp_lt_i32_e64 s12, v185, v176
-    G1250_V_CMP_LT_I32_E64 13, R_VSRC(186), R_VSRC(176), R_IMM(0)              ; 01e24: v_cmp_lt_i32_e64 s13, v186, v176
-    G1250_V_CMP_LT_I32_E64 14, R_VSRC(187), R_VSRC(176), R_IMM(0)              ; 01e2c: v_cmp_lt_i32_e64 s14, v187, v176
-    G1250_V_CMP_LT_I32_E64 15, R_VSRC(188), R_VSRC(176), R_IMM(0)              ; 01e34: v_cmp_lt_i32_e64 s15, v188, v176
-    G1250_V_CMP_LT_I32_E64 16, R_VSRC(189), R_VSRC(176), R_IMM(0)              ; 01e3c: v_cmp_lt_i32_e64 s16, v189, v176
-    G1250_V_CMP_LT_I32_E64 17, R_VSRC(190), R_VSRC(176), R_IMM(0)              ; 01e44: v_cmp_lt_i32_e64 s17, v190, v176
-    G1250_V_CMP_LT_I32_E64 18, R_VSRC(191), R_VSRC(176), R_IMM(0)              ; 01e4c: v_cmp_lt_i32_e64 s18, v191, v176
-    G1250_V_CMP_LT_I32_E64 19, R_VSRC(192), R_VSRC(176), R_IMM(0)              ; 01e54: v_cmp_lt_i32_e64 s19, v192, v176
-    G1250_V_CMP_LT_I32_E64 20, R_VSRC(193), R_VSRC(176), R_IMM(0)              ; 01e5c: v_cmp_lt_i32_e64 s20, v193, v176
-    G1250_V_CMP_LT_I32_E64 21, R_VSRC(194), R_VSRC(176), R_IMM(0)              ; 01e64: v_cmp_lt_i32_e64 s21, v194, v176
-    G1250_V_CMP_LT_I32_E64 22, R_VSRC(195), R_VSRC(176), R_IMM(0)              ; 01e6c: v_cmp_lt_i32_e64 s22, v195, v176
-    G1250_V_CMP_LT_I32_E64 23, R_VSRC(196), R_VSRC(176), R_IMM(0)              ; 01e74: v_cmp_lt_i32_e64 s23, v196, v176
-    G1250_V_CMP_LT_I32_E64 24, R_VSRC(197), R_VSRC(176), R_IMM(0)              ; 01e7c: v_cmp_lt_i32_e64 s24, v197, v176
-    G1250_V_CMP_LT_I32_E64 25, R_VSRC(198), R_VSRC(176), R_IMM(0)              ; 01e84: v_cmp_lt_i32_e64 s25, v198, v176
-    G1250_V_CMP_LT_I32_E64 26, R_VSRC(199), R_VSRC(176), R_IMM(0)              ; 01e8c: v_cmp_lt_i32_e64 s26, v199, v176
-    G1250_V_CMP_LT_I32_E64 27, R_VSRC(200), R_VSRC(176), R_IMM(0)              ; 01e94: v_cmp_lt_i32_e64 s27, v200, v176
-    G1250_V_CMP_LT_I32_E64 28, R_VSRC(201), R_VSRC(176), R_IMM(0)              ; 01e9c: v_cmp_lt_i32_e64 s28, v201, v176
-    G1250_V_CMP_LT_I32_E64 29, R_VSRC(202), R_VSRC(176), R_IMM(0)              ; 01ea4: v_cmp_lt_i32_e64 s29, v202, v176
-    G1250_V_CMP_LT_I32_E64 30, R_VSRC(203), R_VSRC(176), R_IMM(0)              ; 01eac: v_cmp_lt_i32_e64 s30, v203, v176
-    G1250_V_CMP_LT_I32_E64 31, R_VSRC(204), R_VSRC(176), R_IMM(0)              ; 01eb4: v_cmp_lt_i32_e64 s31, v204, v176
-    G1250_V_CMP_LT_I32_E64 33, R_VSRC(205), R_VSRC(176), R_IMM(0)              ; 01ebc: v_cmp_lt_i32_e64 s33, v205, v176
-    G1250_V_CMP_LT_I32_E64 34, R_VSRC(206), R_VSRC(176), R_IMM(0)              ; 01ec4: v_cmp_lt_i32_e64 s34, v206, v176
-    G1250_V_CMP_LT_I32_E64 35, R_VSRC(207), R_VSRC(176), R_IMM(0)              ; 01ecc: v_cmp_lt_i32_e64 s35, v207, v176
-    G1250_V_CMP_LT_I32_E64 36, R_VSRC(208), R_VSRC(176), R_IMM(0)              ; 01ed4: v_cmp_lt_i32_e64 s36, v208, v176
-    G1250_V_CMP_LT_I32_E64 37, R_VSRC(209), R_VSRC(176), R_IMM(0)              ; 01edc: v_cmp_lt_i32_e64 s37, v209, v176
-    G1250_V_CMP_LT_I32_E64 38, R_VSRC(210), R_VSRC(176), R_IMM(0)              ; 01ee4: v_cmp_lt_i32_e64 s38, v210, v176
-    G1250_V_CMP_LT_I32_E64 39, R_VSRC(211), R_VSRC(176), R_IMM(0)              ; 01eec: v_cmp_lt_i32_e64 s39, v211, v176
-    G1250_V_CMP_LT_I32_E64 40, R_VSRC(212), R_VSRC(176), R_IMM(0)              ; 01ef4: v_cmp_lt_i32_e64 s40, v212, v176
-    G1250_V_CMP_LT_I32_E64 41, R_VSRC(213), R_VSRC(176), R_IMM(0)              ; 01efc: v_cmp_lt_i32_e64 s41, v213, v176
-    G1250_V_CMP_LT_I32_E64 42, R_VSRC(214), R_VSRC(176), R_IMM(0)              ; 01f04: v_cmp_lt_i32_e64 s42, v214, v176
-    G1250_V_CMP_LT_I32_E64 43, R_VSRC(215), R_VSRC(176), R_IMM(0)              ; 01f0c: v_cmp_lt_i32_e64 s43, v215, v176
-    G1250_V_CMP_LT_I32_E64 44, R_VSRC(216), R_VSRC(176), R_IMM(0)              ; 01f14: v_cmp_lt_i32_e64 s44, v216, v176
-    G1250_V_CMP_LT_I32_E64 45, R_VSRC(217), R_VSRC(176), R_IMM(0)              ; 01f1c: v_cmp_lt_i32_e64 s45, v217, v176
-    G1250_V_CMP_LT_I32_E64 46, R_VSRC(218), R_VSRC(176), R_IMM(0)              ; 01f24: v_cmp_lt_i32_e64 s46, v218, v176
-    G1250_V_CMP_LT_I32_E64 47, R_VSRC(219), R_VSRC(176), R_IMM(0)              ; 01f2c: v_cmp_lt_i32_e64 s47, v219, v176
-    G1250_V_CMP_LT_I32_E64 48, R_VSRC(220), R_VSRC(176), R_IMM(0)              ; 01f34: v_cmp_lt_i32_e64 s48, v220, v176
-    G1250_V_CMP_LT_I32_E64 49, R_VSRC(221), R_VSRC(176), R_IMM(0)              ; 01f3c: v_cmp_lt_i32_e64 s49, v221, v176
-    G1250_V_CMP_LT_I32_E64 50, R_VSRC(222), R_VSRC(176), R_IMM(0)              ; 01f44: v_cmp_lt_i32_e64 s50, v222, v176
-    G1250_V_CMP_LT_I32_E64 51, R_VSRC(223), R_VSRC(176), R_IMM(0)              ; 01f4c: v_cmp_lt_i32_e64 s51, v223, v176
-    G1250_V_CMP_LT_I32_E64 52, R_VSRC(224), R_VSRC(176), R_IMM(0)              ; 01f54: v_cmp_lt_i32_e64 s52, v224, v176
-    G1250_V_CMP_LT_I32_E64 53, R_VSRC(225), R_VSRC(176), R_IMM(0)              ; 01f5c: v_cmp_lt_i32_e64 s53, v225, v176
-    G1250_V_CMP_LT_I32_E64 54, R_VSRC(226), R_VSRC(176), R_IMM(0)              ; 01f64: v_cmp_lt_i32_e64 s54, v226, v176
-    G1250_V_CMP_LT_I32_E64 55, R_VSRC(227), R_VSRC(176), R_IMM(0)              ; 01f6c: v_cmp_lt_i32_e64 s55, v227, v176
-    G1250_V_CMP_LT_I32_E64 56, R_VSRC(228), R_VSRC(176), R_IMM(0)              ; 01f74: v_cmp_lt_i32_e64 s56, v228, v176
-    G1250_V_CMP_LT_I32_E64 57, R_VSRC(229), R_VSRC(176), R_IMM(0)              ; 01f7c: v_cmp_lt_i32_e64 s57, v229, v176
-    G1250_V_CMP_LT_I32_E64 58, R_VSRC(230), R_VSRC(176), R_IMM(0)              ; 01f84: v_cmp_lt_i32_e64 s58, v230, v176
-    G1250_V_CMP_LT_I32_E64 59, R_VSRC(231), R_VSRC(176), R_IMM(0)              ; 01f8c: v_cmp_lt_i32_e64 s59, v231, v176
-    G1250_V_CMP_LT_I32_E64 60, R_VSRC(232), R_VSRC(176), R_IMM(0)              ; 01f94: v_cmp_lt_i32_e64 s60, v232, v176
-    G1250_V_CMP_LT_I32_E64 61, R_VSRC(233), R_VSRC(176), R_IMM(0)              ; 01f9c: v_cmp_lt_i32_e64 s61, v233, v176
-    G1250_V_CMP_LT_I32_E64 62, R_VSRC(234), R_VSRC(176), R_IMM(0)              ; 01fa4: v_cmp_lt_i32_e64 s62, v234, v176
-    G1250_V_CMP_LT_I32_E64 63, R_VSRC(235), R_VSRC(176), R_IMM(0)              ; 01fac: v_cmp_lt_i32_e64 s63, v235, v176
-    G1250_V_CMP_LT_I32_E64 64, R_VSRC(236), R_VSRC(176), R_IMM(0)              ; 01fb4: v_cmp_lt_i32_e64 s64, v236, v176
-    G1250_V_CNDMASK_B32_E64 127, S_LIT32, R_VSRC(127), 9, 0, 0xff800000        ; 01fbc: v_cndmask_b32_e64 v127, 0xff800000, v127, s9
-    G1250_V_CMP_LT_I32_E64 9, R_VSRC(237), R_VSRC(176), R_IMM(0)               ; 01fc8: v_cmp_lt_i32_e64 s9, v237, v176
-    G1250_V_CNDMASK_B32_E64 128, S_LIT32, R_VSRC(128), 10, 0, 0xff800000       ; 01fd0: v_cndmask_b32_e64 v128, 0xff800000, v128, s10
-    G1250_V_CMP_LT_I32_E64 10, R_VSRC(238), R_VSRC(176), R_IMM(0)              ; 01fdc: v_cmp_lt_i32_e64 s10, v238, v176
-    G1250_V_CNDMASK_B32_E64 129, S_LIT32, R_VSRC(129), 11, 0, 0xff800000       ; 01fe4: v_cndmask_b32_e64 v129, 0xff800000, v129, s11
-    G1250_V_CMP_LT_I32_E64 11, R_VSRC(239), R_VSRC(176), R_IMM(0)              ; 01ff0: v_cmp_lt_i32_e64 s11, v239, v176
-    G1250_V_CNDMASK_B32_E64 130, S_LIT32, R_VSRC(130), 12, 0, 0xff800000       ; 01ff8: v_cndmask_b32_e64 v130, 0xff800000, v130, s12
-    G1250_V_CMP_LT_I32_E64 12, R_VSRC(240), R_VSRC(176), R_IMM(0)              ; 02004: v_cmp_lt_i32_e64 s12, v240, v176
-    G1250_V_CNDMASK_B32_E64 131, S_LIT32, R_VSRC(131), 13, 0, 0xff800000       ; 0200c: v_cndmask_b32_e64 v131, 0xff800000, v131, s13
-    G1250_V_CMP_LT_I32_E64 13, R_VSRC(241), R_VSRC(176), R_IMM(0)              ; 02018: v_cmp_lt_i32_e64 s13, v241, v176
-    G1250_V_CNDMASK_B32_E64 132, S_LIT32, R_VSRC(132), 14, 0, 0xff800000       ; 02020: v_cndmask_b32_e64 v132, 0xff800000, v132, s14
-    G1250_V_CMP_LT_I32_E64 14, R_VSRC(242), R_VSRC(176), R_IMM(0)              ; 0202c: v_cmp_lt_i32_e64 s14, v242, v176
-    G1250_V_CNDMASK_B32_E64 133, S_LIT32, R_VSRC(133), 15, 0, 0xff800000       ; 02034: v_cndmask_b32_e64 v133, 0xff800000, v133, s15
-    G1250_V_CMP_LT_I32_E64 15, R_VSRC(243), R_VSRC(176), R_IMM(0)              ; 02040: v_cmp_lt_i32_e64 s15, v243, v176
-    G1250_V_CNDMASK_B32_E64 134, S_LIT32, R_VSRC(134), 16, 0, 0xff800000       ; 02048: v_cndmask_b32_e64 v134, 0xff800000, v134, s16
-    G1250_V_CMP_LT_I32_E64 16, R_VSRC(244), R_VSRC(176), R_IMM(0)              ; 02054: v_cmp_lt_i32_e64 s16, v244, v176
-    G1250_V_CNDMASK_B32_E64 135, S_LIT32, R_VSRC(135), 17, 0, 0xff800000       ; 0205c: v_cndmask_b32_e64 v135, 0xff800000, v135, s17
-    G1250_V_CMP_LT_I32_E64 17, R_VSRC(245), R_VSRC(176), R_IMM(0)              ; 02068: v_cmp_lt_i32_e64 s17, v245, v176
-    G1250_V_CNDMASK_B32_E64 136, S_LIT32, R_VSRC(136), 18, 0, 0xff800000       ; 02070: v_cndmask_b32_e64 v136, 0xff800000, v136, s18
-    G1250_V_CNDMASK_B32_E64 137, S_LIT32, R_VSRC(137), 19, 0, 0xff800000       ; 0207c: v_cndmask_b32_e64 v137, 0xff800000, v137, s19
-    G1250_V_CNDMASK_B32_E64 138, S_LIT32, R_VSRC(138), 20, 0, 0xff800000       ; 02088: v_cndmask_b32_e64 v138, 0xff800000, v138, s20
-    G1250_V_CNDMASK_B32_E64 139, S_LIT32, R_VSRC(139), 21, 0, 0xff800000       ; 02094: v_cndmask_b32_e64 v139, 0xff800000, v139, s21
-    G1250_V_CNDMASK_B32_E64 140, S_LIT32, R_VSRC(140), 22, 0, 0xff800000       ; 020a0: v_cndmask_b32_e64 v140, 0xff800000, v140, s22
-    G1250_V_CNDMASK_B32_E64 141, S_LIT32, R_VSRC(141), 23, 0, 0xff800000       ; 020ac: v_cndmask_b32_e64 v141, 0xff800000, v141, s23
-    G1250_V_CNDMASK_B32_E64 142, S_LIT32, R_VSRC(142), 24, 0, 0xff800000       ; 020b8: v_cndmask_b32_e64 v142, 0xff800000, v142, s24
-    G1250_V_CNDMASK_B32_E64 143, S_LIT32, R_VSRC(143), 25, 0, 0xff800000       ; 020c4: v_cndmask_b32_e64 v143, 0xff800000, v143, s25
-    G1250_V_CNDMASK_B32_E64 112, S_LIT32, R_VSRC(112), 26, 0, 0xff800000       ; 020d0: v_cndmask_b32_e64 v112, 0xff800000, v112, s26
-    G1250_V_CNDMASK_B32_E64 113, S_LIT32, R_VSRC(113), 27, 0, 0xff800000       ; 020dc: v_cndmask_b32_e64 v113, 0xff800000, v113, s27
-    G1250_V_CNDMASK_B32_E64 114, S_LIT32, R_VSRC(114), 28, 0, 0xff800000       ; 020e8: v_cndmask_b32_e64 v114, 0xff800000, v114, s28
-    G1250_V_CNDMASK_B32_E64 115, S_LIT32, R_VSRC(115), 29, 0, 0xff800000       ; 020f4: v_cndmask_b32_e64 v115, 0xff800000, v115, s29
-    G1250_V_CNDMASK_B32_E64 116, S_LIT32, R_VSRC(116), 30, 0, 0xff800000       ; 02100: v_cndmask_b32_e64 v116, 0xff800000, v116, s30
-    G1250_V_CNDMASK_B32_E64 117, S_LIT32, R_VSRC(117), 31, 0, 0xff800000       ; 0210c: v_cndmask_b32_e64 v117, 0xff800000, v117, s31
-    G1250_V_CNDMASK_B32_E64 118, S_LIT32, R_VSRC(118), 33, 0, 0xff800000       ; 02118: v_cndmask_b32_e64 v118, 0xff800000, v118, s33
-    G1250_V_CNDMASK_B32_E64 119, S_LIT32, R_VSRC(119), 34, 0, 0xff800000       ; 02124: v_cndmask_b32_e64 v119, 0xff800000, v119, s34
-    G1250_V_CNDMASK_B32_E64 96, S_LIT32, R_VSRC(96), 35, 0, 0xff800000         ; 02130: v_cndmask_b32_e64 v96, 0xff800000, v96, s35
-    G1250_V_CNDMASK_B32_E64 97, S_LIT32, R_VSRC(97), 36, 0, 0xff800000         ; 0213c: v_cndmask_b32_e64 v97, 0xff800000, v97, s36
-    G1250_V_CNDMASK_B32_E64 98, S_LIT32, R_VSRC(98), 37, 0, 0xff800000         ; 02148: v_cndmask_b32_e64 v98, 0xff800000, v98, s37
-    G1250_V_CNDMASK_B32_E64 99, S_LIT32, R_VSRC(99), 38, 0, 0xff800000         ; 02154: v_cndmask_b32_e64 v99, 0xff800000, v99, s38
-    G1250_V_CNDMASK_B32_E64 100, S_LIT32, R_VSRC(100), 39, 0, 0xff800000       ; 02160: v_cndmask_b32_e64 v100, 0xff800000, v100, s39
-    G1250_V_CNDMASK_B32_E64 101, S_LIT32, R_VSRC(101), 40, 0, 0xff800000       ; 0216c: v_cndmask_b32_e64 v101, 0xff800000, v101, s40
-    G1250_V_CNDMASK_B32_E64 102, S_LIT32, R_VSRC(102), 41, 0, 0xff800000       ; 02178: v_cndmask_b32_e64 v102, 0xff800000, v102, s41
-    G1250_V_CNDMASK_B32_E64 103, S_LIT32, R_VSRC(103), 42, 0, 0xff800000       ; 02184: v_cndmask_b32_e64 v103, 0xff800000, v103, s42
-    G1250_V_CNDMASK_B32_E64 104, S_LIT32, R_VSRC(104), 43, 0, 0xff800000       ; 02190: v_cndmask_b32_e64 v104, 0xff800000, v104, s43
-    G1250_V_CNDMASK_B32_E64 105, S_LIT32, R_VSRC(105), 44, 0, 0xff800000       ; 0219c: v_cndmask_b32_e64 v105, 0xff800000, v105, s44
-    G1250_V_CNDMASK_B32_E64 106, S_LIT32, R_VSRC(106), 45, 0, 0xff800000       ; 021a8: v_cndmask_b32_e64 v106, 0xff800000, v106, s45
-    G1250_V_CNDMASK_B32_E64 107, S_LIT32, R_VSRC(107), 46, 0, 0xff800000       ; 021b4: v_cndmask_b32_e64 v107, 0xff800000, v107, s46
-    G1250_V_CNDMASK_B32_E64 108, S_LIT32, R_VSRC(108), 47, 0, 0xff800000       ; 021c0: v_cndmask_b32_e64 v108, 0xff800000, v108, s47
-    G1250_V_CNDMASK_B32_E64 109, S_LIT32, R_VSRC(109), 48, 0, 0xff800000       ; 021cc: v_cndmask_b32_e64 v109, 0xff800000, v109, s48
-    G1250_V_CNDMASK_B32_E64 110, S_LIT32, R_VSRC(110), 49, 0, 0xff800000       ; 021d8: v_cndmask_b32_e64 v110, 0xff800000, v110, s49
-    G1250_V_CNDMASK_B32_E64 111, S_LIT32, R_VSRC(111), 50, 0, 0xff800000       ; 021e4: v_cndmask_b32_e64 v111, 0xff800000, v111, s50
-    G1250_V_CNDMASK_B32_E64 152, S_LIT32, R_VSRC(152), 51, 0, 0xff800000       ; 021f0: v_cndmask_b32_e64 v152, 0xff800000, v152, s51
-    G1250_V_CNDMASK_B32_E64 153, S_LIT32, R_VSRC(153), 52, 0, 0xff800000       ; 021fc: v_cndmask_b32_e64 v153, 0xff800000, v153, s52
-    G1250_V_CNDMASK_B32_E64 154, S_LIT32, R_VSRC(154), 53, 0, 0xff800000       ; 02208: v_cndmask_b32_e64 v154, 0xff800000, v154, s53
-    G1250_V_CNDMASK_B32_E64 155, S_LIT32, R_VSRC(155), 54, 0, 0xff800000       ; 02214: v_cndmask_b32_e64 v155, 0xff800000, v155, s54
-    G1250_V_CNDMASK_B32_E64 156, S_LIT32, R_VSRC(156), 55, 0, 0xff800000       ; 02220: v_cndmask_b32_e64 v156, 0xff800000, v156, s55
-    G1250_V_CNDMASK_B32_E64 157, S_LIT32, R_VSRC(157), 56, 0, 0xff800000       ; 0222c: v_cndmask_b32_e64 v157, 0xff800000, v157, s56
-    G1250_V_CNDMASK_B32_E64 158, S_LIT32, R_VSRC(158), 57, 0, 0xff800000       ; 02238: v_cndmask_b32_e64 v158, 0xff800000, v158, s57
-    G1250_V_CNDMASK_B32_E64 159, S_LIT32, R_VSRC(159), 58, 0, 0xff800000       ; 02244: v_cndmask_b32_e64 v159, 0xff800000, v159, s58
-    G1250_V_CNDMASK_B32_E64 144, S_LIT32, R_VSRC(144), 59, 0, 0xff800000       ; 02250: v_cndmask_b32_e64 v144, 0xff800000, v144, s59
-    G1250_V_CNDMASK_B32_E64 145, S_LIT32, R_VSRC(145), 60, 0, 0xff800000       ; 0225c: v_cndmask_b32_e64 v145, 0xff800000, v145, s60
-    G1250_V_CNDMASK_B32_E64 146, S_LIT32, R_VSRC(146), 61, 0, 0xff800000       ; 02268: v_cndmask_b32_e64 v146, 0xff800000, v146, s61
-    G1250_V_CNDMASK_B32_E64 147, S_LIT32, R_VSRC(147), 62, 0, 0xff800000       ; 02274: v_cndmask_b32_e64 v147, 0xff800000, v147, s62
-    G1250_V_CNDMASK_B32_E64 148, S_LIT32, R_VSRC(148), 63, 0, 0xff800000       ; 02280: v_cndmask_b32_e64 v148, 0xff800000, v148, s63
-    G1250_V_CNDMASK_B32_E64 149, S_LIT32, R_VSRC(149), 64, 0, 0xff800000       ; 0228c: v_cndmask_b32_e64 v149, 0xff800000, v149, s64
-    G1250_V_CNDMASK_B32_E64 150, S_LIT32, R_VSRC(150), 9, 0, 0xff800000        ; 02298: v_cndmask_b32_e64 v150, 0xff800000, v150, s9
-    G1250_V_CNDMASK_B32_E64 151, S_LIT32, R_VSRC(151), 10, 0, 0xff800000       ; 022a4: v_cndmask_b32_e64 v151, 0xff800000, v151, s10
-    G1250_V_CNDMASK_B32_E64 120, S_LIT32, R_VSRC(120), 11, 0, 0xff800000       ; 022b0: v_cndmask_b32_e64 v120, 0xff800000, v120, s11
-    G1250_V_CNDMASK_B32_E64 121, S_LIT32, R_VSRC(121), 12, 0, 0xff800000       ; 022bc: v_cndmask_b32_e64 v121, 0xff800000, v121, s12
-    G1250_V_CNDMASK_B32_E64 122, S_LIT32, R_VSRC(122), 13, 0, 0xff800000       ; 022c8: v_cndmask_b32_e64 v122, 0xff800000, v122, s13
-    G1250_V_CNDMASK_B32_E64 123, S_LIT32, R_VSRC(123), 14, 0, 0xff800000       ; 022d4: v_cndmask_b32_e64 v123, 0xff800000, v123, s14
-    G1250_V_CNDMASK_B32_E64 124, S_LIT32, R_VSRC(124), 15, 0, 0xff800000       ; 022e0: v_cndmask_b32_e64 v124, 0xff800000, v124, s15
-    G1250_V_CNDMASK_B32_E64 125, S_LIT32, R_VSRC(125), 16, 0, 0xff800000       ; 022ec: v_cndmask_b32_e64 v125, 0xff800000, v125, s16
-    G1250_V_CNDMASK_B32_E64 126, S_LIT32, R_VSRC(126), 17, 0, 0xff800000       ; 022f8: v_cndmask_b32_e64 v126, 0xff800000, v126, s17
-    G1250_S_BRANCH L_008d8                                                     ; 02304: s_branch 63860
-L_02308:
-    G1250_V_DUAL VOPD_MOV_B32, 96, R_F1, 0, VOPD_MOV_B32, 183, S_LIT32, 0, 0xff800000 ; 02308: v_dual_mov_b32 v96, 1.0 :: v_dual_mov_b32 v183, 0xff800000
-    G1250_V_DUAL VOPD_MOV_B32, 6, R_IMM(0), 0, VOPD_MOV_B32, 5, R_IMM(0), 0    ; 02314: v_dual_mov_b32 v6, 0 :: v_dual_mov_b32 v5, 0
-    G1250_V_DUAL VOPD_MOV_B32, 4, R_IMM(0), 0, VOPD_MOV_B32, 3, R_IMM(0), 0    ; 0231c: v_dual_mov_b32 v4, 0 :: v_dual_mov_b32 v3, 0
-    G1250_V_DUAL VOPD_MOV_B32, 2, R_IMM(0), 0, VOPD_MOV_B32, 1, R_IMM(0), 0    ; 02324: v_dual_mov_b32 v2, 0 :: v_dual_mov_b32 v1, 0
-    G1250_V_DUAL VOPD_MOV_B32, 0, R_IMM(0), 0, VOPD_MOV_B32, 15, R_IMM(0), 0   ; 0232c: v_dual_mov_b32 v0, 0 :: v_dual_mov_b32 v15, 0
-    G1250_V_DUAL VOPD_MOV_B32, 14, R_IMM(0), 0, VOPD_MOV_B32, 13, R_IMM(0), 0  ; 02334: v_dual_mov_b32 v14, 0 :: v_dual_mov_b32 v13, 0
-    G1250_V_DUAL VOPD_MOV_B32, 12, R_IMM(0), 0, VOPD_MOV_B32, 11, R_IMM(0), 0  ; 0233c: v_dual_mov_b32 v12, 0 :: v_dual_mov_b32 v11, 0
-    G1250_V_DUAL VOPD_MOV_B32, 10, R_IMM(0), 0, VOPD_MOV_B32, 9, R_IMM(0), 0   ; 02344: v_dual_mov_b32 v10, 0 :: v_dual_mov_b32 v9, 0
-    G1250_V_DUAL VOPD_MOV_B32, 8, R_IMM(0), 0, VOPD_MOV_B32, 23, R_IMM(0), 0   ; 0234c: v_dual_mov_b32 v8, 0 :: v_dual_mov_b32 v23, 0
-    G1250_V_DUAL VOPD_MOV_B32, 22, R_IMM(0), 0, VOPD_MOV_B32, 21, R_IMM(0), 0  ; 02354: v_dual_mov_b32 v22, 0 :: v_dual_mov_b32 v21, 0
-    G1250_V_DUAL VOPD_MOV_B32, 20, R_IMM(0), 0, VOPD_MOV_B32, 19, R_IMM(0), 0  ; 0235c: v_dual_mov_b32 v20, 0 :: v_dual_mov_b32 v19, 0
-    G1250_V_DUAL VOPD_MOV_B32, 18, R_IMM(0), 0, VOPD_MOV_B32, 17, R_IMM(0), 0  ; 02364: v_dual_mov_b32 v18, 0 :: v_dual_mov_b32 v17, 0
-    G1250_V_DUAL VOPD_MOV_B32, 16, R_IMM(0), 0, VOPD_MOV_B32, 31, R_IMM(0), 0  ; 0236c: v_dual_mov_b32 v16, 0 :: v_dual_mov_b32 v31, 0
-    G1250_V_DUAL VOPD_MOV_B32, 30, R_IMM(0), 0, VOPD_MOV_B32, 29, R_IMM(0), 0  ; 02374: v_dual_mov_b32 v30, 0 :: v_dual_mov_b32 v29, 0
-    G1250_V_DUAL VOPD_MOV_B32, 28, R_IMM(0), 0, VOPD_MOV_B32, 27, R_IMM(0), 0  ; 0237c: v_dual_mov_b32 v28, 0 :: v_dual_mov_b32 v27, 0
-    G1250_V_DUAL VOPD_MOV_B32, 26, R_IMM(0), 0, VOPD_MOV_B32, 25, R_IMM(0), 0  ; 02384: v_dual_mov_b32 v26, 0 :: v_dual_mov_b32 v25, 0
-    G1250_V_DUAL VOPD_MOV_B32, 24, R_IMM(0), 0, VOPD_MOV_B32, 39, R_IMM(0), 0  ; 0238c: v_dual_mov_b32 v24, 0 :: v_dual_mov_b32 v39, 0
-    G1250_V_DUAL VOPD_MOV_B32, 38, R_IMM(0), 0, VOPD_MOV_B32, 37, R_IMM(0), 0  ; 02394: v_dual_mov_b32 v38, 0 :: v_dual_mov_b32 v37, 0
-    G1250_S_WAIT_ALU 0xff83                                                    ; 0239c: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_DUAL VOPD_MOV_B32, 36, R_IMM(0), 0, VOPD_MOV_B32, 35, R_IMM(0), 0  ; 023a0: v_dual_mov_b32 v36, 0 :: v_dual_mov_b32 v35, 0
-    G1250_V_DUAL VOPD_MOV_B32, 34, R_IMM(0), 0, VOPD_MOV_B32, 33, R_IMM(0), 0  ; 023a8: v_dual_mov_b32 v34, 0 :: v_dual_mov_b32 v33, 0
-    G1250_V_DUAL VOPD_MOV_B32, 32, R_IMM(0), 0, VOPD_MOV_B32, 55, R_IMM(0), 0  ; 023b0: v_dual_mov_b32 v32, 0 :: v_dual_mov_b32 v55, 0
-    G1250_V_DUAL VOPD_MOV_B32, 54, R_IMM(0), 0, VOPD_MOV_B32, 53, R_IMM(0), 0  ; 023b8: v_dual_mov_b32 v54, 0 :: v_dual_mov_b32 v53, 0
-    G1250_V_DUAL VOPD_MOV_B32, 52, R_IMM(0), 0, VOPD_MOV_B32, 51, R_IMM(0), 0  ; 023c0: v_dual_mov_b32 v52, 0 :: v_dual_mov_b32 v51, 0
-    G1250_V_DUAL VOPD_MOV_B32, 50, R_IMM(0), 0, VOPD_MOV_B32, 49, R_IMM(0), 0  ; 023c8: v_dual_mov_b32 v50, 0 :: v_dual_mov_b32 v49, 0
-    G1250_V_DUAL VOPD_MOV_B32, 48, R_IMM(0), 0, VOPD_MOV_B32, 95, R_IMM(0), 0  ; 023d0: v_dual_mov_b32 v48, 0 :: v_dual_mov_b32 v95, 0
-    G1250_V_DUAL VOPD_MOV_B32, 94, R_IMM(0), 0, VOPD_MOV_B32, 93, R_IMM(0), 0  ; 023d8: v_dual_mov_b32 v94, 0 :: v_dual_mov_b32 v93, 0
-    G1250_V_DUAL VOPD_MOV_B32, 92, R_IMM(0), 0, VOPD_MOV_B32, 91, R_IMM(0), 0  ; 023e0: v_dual_mov_b32 v92, 0 :: v_dual_mov_b32 v91, 0
-    G1250_V_DUAL VOPD_MOV_B32, 90, R_IMM(0), 0, VOPD_MOV_B32, 89, R_IMM(0), 0  ; 023e8: v_dual_mov_b32 v90, 0 :: v_dual_mov_b32 v89, 0
-    G1250_V_DUAL VOPD_MOV_B32, 88, R_IMM(0), 0, VOPD_MOV_B32, 87, R_IMM(0), 0  ; 023f0: v_dual_mov_b32 v88, 0 :: v_dual_mov_b32 v87, 0
-    G1250_V_DUAL VOPD_MOV_B32, 86, R_IMM(0), 0, VOPD_MOV_B32, 85, R_IMM(0), 0  ; 023f8: v_dual_mov_b32 v86, 0 :: v_dual_mov_b32 v85, 0
-    G1250_V_DUAL VOPD_MOV_B32, 84, R_IMM(0), 0, VOPD_MOV_B32, 83, R_IMM(0), 0  ; 02400: v_dual_mov_b32 v84, 0 :: v_dual_mov_b32 v83, 0
-    G1250_V_DUAL VOPD_MOV_B32, 82, R_IMM(0), 0, VOPD_MOV_B32, 81, R_IMM(0), 0  ; 02408: v_dual_mov_b32 v82, 0 :: v_dual_mov_b32 v81, 0
-    G1250_V_MOV_B32_E32 80, R_IMM(0)                                           ; 02410: v_mov_b32_e32 v80, 0
-    G1250_S_BRANCH L_02428                                                     ; 02414: s_branch 4
-L_02418:
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 02418: s_set_vgpr_msb 1
-    G1250_V_READLANE_B32 21, R_VSRC(0), R_IMM(2), R_IMM(0)                     ; 0241c: v_readlane_b32 s21, v0 /*v256*/, 2
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 02424: s_set_vgpr_msb 0x100
-L_02428:
-    G1250_S_WAIT_TENSORCNT 0x0                                                 ; 02428: s_wait_tensorcnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 0242c: s_barrier_signal -1
-    G1250_V_DUAL VOPD_MOV_B32, 41, R_IMM(0), 0, VOPD_LSHRREV_B32, 40, R_IMM(1), 171 ; 02430: v_dual_mov_b32 v41, 0 :: v_dual_lshrrev_b32 v40, 1, v171
-    G1250_S_AND_B32 3, 7, 8                                                    ; 02438: s_and_b32 s3, s7, s8
-    G1250_S_LSHL_B32 1, 65, R_IMM(7)                                           ; 0243c: s_lshl_b32 s1, s65, 7
-    G1250_S_MOV_B32 67, 66                                                     ; 02440: s_mov_b32 s67, s66
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 02444: s_barrier_wait 0xffff
-    G1250_S_AND_SAVEEXEC_B32 2, 3                                              ; 02448: s_and_saveexec_b32 s2, s3
-    G1250_S_CBRANCH_EXECZ L_024fc                                              ; 0244c: s_cbranch_execz 43
-    G1250_V_LSHLREV_B32_E32 42, R_IMM(17), 160                                 ; 02450: v_lshlrev_b32_e32 v42, 17, v160
-    G1250_V_LSHLREV_B32_E32 43, R_IMM(13), 164                                 ; 02454: v_lshlrev_b32_e32 v43, 13, v164
-    G1250_V_MOV_B64_E32 46, 66                                                 ; 02458: v_mov_b64_e32 v[46:47], s[66:67]
-    G1250_V_ADD3_U32 68, R_VSRC(42), 1, R_VSRC(43)                             ; 0245c: v_add3_u32 v68, v42, s1, v43
-    G1250_V_PK_MUL_F32 44, R_VSRC(46), R_VSRC(94), R_IMM(0), P_OPSEL_HI(7)     ; 02464: v_pk_mul_f32 v[44:45], v[46:47], v[94:95]
-    G1250_V_PK_MUL_F32 42, R_VSRC(46), R_VSRC(92), R_IMM(0), P_OPSEL_HI(7)     ; 0246c: v_pk_mul_f32 v[42:43], v[46:47], v[92:93]
-    G1250_V_PK_MUL_F32 58, R_VSRC(46), R_VSRC(90), R_IMM(0), P_OPSEL_HI(7)     ; 02474: v_pk_mul_f32 v[58:59], v[46:47], v[90:91]
-    G1250_V_PK_MUL_F32 56, R_VSRC(46), R_VSRC(88), R_IMM(0), P_OPSEL_HI(7)     ; 0247c: v_pk_mul_f32 v[56:57], v[46:47], v[88:89]
-    G1250_V_PK_MUL_F32 62, R_VSRC(46), R_VSRC(82), R_IMM(0), P_OPSEL_HI(7)     ; 02484: v_pk_mul_f32 v[62:63], v[46:47], v[82:83]
-    G1250_V_PK_MUL_F32 60, R_VSRC(46), R_VSRC(80), R_IMM(0), P_OPSEL_HI(7)     ; 0248c: v_pk_mul_f32 v[60:61], v[46:47], v[80:81]
-    G1250_V_PK_MUL_F32 66, R_VSRC(46), R_VSRC(86), R_IMM(0), P_OPSEL_HI(7)     ; 02494: v_pk_mul_f32 v[66:67], v[46:47], v[86:87]
-    G1250_V_PK_MUL_F32 64, R_VSRC(46), R_VSRC(84), R_IMM(0), P_OPSEL_HI(7)     ; 0249c: v_pk_mul_f32 v[64:65], v[46:47], v[84:85]
-    G1250_V_ASHRREV_I32_E32 69, R_IMM(31), 68                                  ; 024a4: v_ashrrev_i32_e32 v69, 31, v68
-    G1250_V_OR_B32_E32 46, R_VSRC(68), 40                                      ; 024a8: v_or_b32_e32 v46, v68, v40
-    G1250_V_ADD_NC_U64_E32 68, R_VSRC(68), 40                                  ; 024ac: v_add_nc_u64_e32 v[68:69], v[68:69], v[40:41]
-    G1250_V_ASHRREV_I32_E32 47, R_IMM(31), 46                                  ; 024b0: v_ashrrev_i32_e32 v47, 31, v46
-    G1250_V_LSHL_ADD_U64 46, R_VSRC(46), R_IMM(2), 68                          ; 024b4: v_lshl_add_u64 v[46:47], v[46:47], 2, s[68:69]
-    G1250_V_LSHL_ADD_U64 68, R_VSRC(68), R_IMM(2), 68                          ; 024bc: v_lshl_add_u64 v[68:69], v[68:69], 2, s[68:69]
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 024c4: s_wait_alu depctr_va_vdst(0)
-    G1250_S_CLAUSE 0x3                                                         ; 024c8: s_clause 0x3
-    G1250_GLOBAL_STORE_B128 46, 60, S_NULL                                     ; 024cc: global_store_b128 v[46:47], v[60:63], off
-    G1250_GLOBAL_STORE_B128 68, 64, S_NULL, 16                                 ; 024d8: global_store_b128 v[68:69], v[64:67], off offset:16
-    G1250_GLOBAL_STORE_B128 68, 56, S_NULL, 256                                ; 024e4: global_store_b128 v[68:69], v[56:59], off offset:256
-    G1250_GLOBAL_STORE_B128 68, 42, S_NULL, 272                                ; 024f0: global_store_b128 v[68:69], v[42:45], off offset:272
-L_024fc:
-    G1250_S_WAIT_XCNT 0x0                                                      ; 024fc: s_wait_xcnt 0x0
-    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 2                                     ; 02500: s_or_b32 exec_lo, exec_lo, s2
-    G1250_S_AND_B32 3, 5, 6                                                    ; 02504: s_and_b32 s3, s5, s6
-    G1250_S_AND_SAVEEXEC_B32 2, 3                                              ; 02508: s_and_saveexec_b32 s2, s3
-    G1250_S_CBRANCH_EXECZ L_025c4                                              ; 0250c: s_cbranch_execz 45
-    G1250_S_WAIT_ALU 0xff83                                                    ; 02510: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_LSHLREV_B32_E32 42, R_IMM(17), 161                                 ; 02514: v_lshlrev_b32_e32 v42, 17, v161
-    G1250_V_LSHLREV_B32_E32 43, R_IMM(13), 165                                 ; 02518: v_lshlrev_b32_e32 v43, 13, v165
-    G1250_V_MOV_B64_E32 56, 66                                                 ; 0251c: v_mov_b64_e32 v[56:57], s[66:67]
-    G1250_V_ADD3_U32 58, R_VSRC(42), 1, R_VSRC(43)                             ; 02520: v_add3_u32 v58, v42, s1, v43
-    G1250_V_PK_MUL_F32 44, R_VSRC(56), R_VSRC(50), R_IMM(0), P_OPSEL_HI(7)     ; 02528: v_pk_mul_f32 v[44:45], v[56:57], v[50:51]
-    G1250_V_PK_MUL_F32 46, R_VSRC(56), R_VSRC(52), R_IMM(0), P_OPSEL_HI(7)     ; 02530: v_pk_mul_f32 v[46:47], v[56:57], v[52:53]
-    G1250_V_PK_MUL_F32 42, R_VSRC(56), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)     ; 02538: v_pk_mul_f32 v[42:43], v[56:57], v[48:49]
-    G1250_V_DUAL3 VOPD3_ASHRREV_I32, 59, R_IMM(31), 58, 0, VOPD3_BITOP2_B32, 50, R_VSRC(58), 40, 84 ; 02540: v_dual_ashrrev_i32 v59, 31, v58 :: v_dual_bitop2_b32 v50, v58, v40 bitop3:0x54
-    G1250_V_PK_MUL_F32 48, R_VSRC(56), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)     ; 0254c: v_pk_mul_f32 v[48:49], v[56:57], v[54:55]
-    G1250_V_PK_MUL_F32 32, R_VSRC(56), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)     ; 02554: v_pk_mul_f32 v[32:33], v[56:57], v[32:33]
-    G1250_V_PK_MUL_F32 34, R_VSRC(56), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)     ; 0255c: v_pk_mul_f32 v[34:35], v[56:57], v[34:35]
-    G1250_V_ASHRREV_I32_E32 51, R_IMM(31), 50                                  ; 02564: v_ashrrev_i32_e32 v51, 31, v50
-    G1250_V_ADD_NC_U64_E32 52, R_VSRC(58), 40                                  ; 02568: v_add_nc_u64_e32 v[52:53], v[58:59], v[40:41]
-    G1250_V_PK_MUL_F32 36, R_VSRC(56), R_VSRC(36), R_IMM(0), P_OPSEL_HI(7)     ; 0256c: v_pk_mul_f32 v[36:37], v[56:57], v[36:37]
-    G1250_V_PK_MUL_F32 38, R_VSRC(56), R_VSRC(38), R_IMM(0), P_OPSEL_HI(7)     ; 02574: v_pk_mul_f32 v[38:39], v[56:57], v[38:39]
-    G1250_V_LSHL_ADD_U64 50, R_VSRC(50), R_IMM(2), 68                          ; 0257c: v_lshl_add_u64 v[50:51], v[50:51], 2, s[68:69]
-    G1250_V_LSHL_ADD_U64 52, R_VSRC(52), R_IMM(2), 68                          ; 02584: v_lshl_add_u64 v[52:53], v[52:53], 2, s[68:69]
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 0258c: s_wait_alu depctr_va_vdst(0)
-    G1250_S_CLAUSE 0x3                                                         ; 02590: s_clause 0x3
-    G1250_GLOBAL_STORE_B128 50, 42, S_NULL                                     ; 02594: global_store_b128 v[50:51], v[42:45], off
-    G1250_GLOBAL_STORE_B128 52, 46, S_NULL, 16                                 ; 025a0: global_store_b128 v[52:53], v[46:49], off offset:16
-    G1250_GLOBAL_STORE_B128 52, 32, S_NULL, 256                                ; 025ac: global_store_b128 v[52:53], v[32:35], off offset:256
-    G1250_GLOBAL_STORE_B128 52, 36, S_NULL, 272                                ; 025b8: global_store_b128 v[52:53], v[36:39], off offset:272
-L_025c4:
-    G1250_S_WAIT_XCNT 0x0                                                      ; 025c4: s_wait_xcnt 0x0
-    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 2                                     ; 025c8: s_or_b32 exec_lo, exec_lo, s2
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 025cc: s_set_vgpr_msb 1
-    G1250_V_READLANE_B32 2, R_VSRC(0), R_IMM(0), R_IMM(0)                      ; 025d0: v_readlane_b32 s2, v0 /*v256*/, 0
-    G1250_S_AND_B32 3, 2, 4                                                    ; 025d8: s_and_b32 s3, s2, s4
-    G1250_S_AND_SAVEEXEC_B32 2, 3                                              ; 025dc: s_and_saveexec_b32 s2, s3
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 025e0: s_set_vgpr_msb 0x100
-    G1250_S_CBRANCH_EXECZ L_0269c                                              ; 025e4: s_cbranch_execz 45
-    G1250_S_WAIT_ALU 0xff83                                                    ; 025e8: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_LSHLREV_B32_E32 34, R_IMM(17), 162                                 ; 025ec: v_lshlrev_b32_e32 v34, 17, v162
-    G1250_V_LSHLREV_B32_E32 35, R_IMM(13), 166                                 ; 025f0: v_lshlrev_b32_e32 v35, 13, v166
-    G1250_V_MOV_B64_E32 32, 66                                                 ; 025f4: v_mov_b64_e32 v[32:33], s[66:67]
-    G1250_V_ADD3_U32 34, R_VSRC(34), 1, R_VSRC(35)                             ; 025f8: v_add3_u32 v34, v34, s1, v35
-    G1250_V_PK_MUL_F32 24, R_VSRC(32), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)     ; 02600: v_pk_mul_f32 v[24:25], v[32:33], v[24:25]
-    G1250_V_PK_MUL_F32 26, R_VSRC(32), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)     ; 02608: v_pk_mul_f32 v[26:27], v[32:33], v[26:27]
-    G1250_V_PK_MUL_F32 28, R_VSRC(32), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)     ; 02610: v_pk_mul_f32 v[28:29], v[32:33], v[28:29]
-    G1250_V_PK_MUL_F32 30, R_VSRC(32), R_VSRC(30), R_IMM(0), P_OPSEL_HI(7)     ; 02618: v_pk_mul_f32 v[30:31], v[32:33], v[30:31]
-    G1250_V_PK_MUL_F32 16, R_VSRC(32), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)     ; 02620: v_pk_mul_f32 v[16:17], v[32:33], v[16:17]
-    G1250_V_PK_MUL_F32 18, R_VSRC(32), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)     ; 02628: v_pk_mul_f32 v[18:19], v[32:33], v[18:19]
-    G1250_V_PK_MUL_F32 20, R_VSRC(32), R_VSRC(20), R_IMM(0), P_OPSEL_HI(7)     ; 02630: v_pk_mul_f32 v[20:21], v[32:33], v[20:21]
-    G1250_V_PK_MUL_F32 22, R_VSRC(32), R_VSRC(22), R_IMM(0), P_OPSEL_HI(7)     ; 02638: v_pk_mul_f32 v[22:23], v[32:33], v[22:23]
-    G1250_V_DUAL3 VOPD3_ASHRREV_I32, 35, R_IMM(31), 34, 0, VOPD3_BITOP2_B32, 32, R_VSRC(34), 40, 84 ; 02640: v_dual_ashrrev_i32 v35, 31, v34 :: v_dual_bitop2_b32 v32, v34, v40 bitop3:0x54
-    G1250_V_ASHRREV_I32_E32 33, R_IMM(31), 32                                  ; 0264c: v_ashrrev_i32_e32 v33, 31, v32
-    G1250_V_ADD_NC_U64_E32 34, R_VSRC(34), 40                                  ; 02650: v_add_nc_u64_e32 v[34:35], v[34:35], v[40:41]
-    G1250_V_LSHL_ADD_U64 32, R_VSRC(32), R_IMM(2), 68                          ; 02654: v_lshl_add_u64 v[32:33], v[32:33], 2, s[68:69]
-    G1250_V_LSHL_ADD_U64 34, R_VSRC(34), R_IMM(2), 68                          ; 0265c: v_lshl_add_u64 v[34:35], v[34:35], 2, s[68:69]
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 02664: s_wait_alu depctr_va_vdst(0)
-    G1250_S_CLAUSE 0x3                                                         ; 02668: s_clause 0x3
-    G1250_GLOBAL_STORE_B128 32, 24, S_NULL                                     ; 0266c: global_store_b128 v[32:33], v[24:27], off
-    G1250_GLOBAL_STORE_B128 34, 28, S_NULL, 16                                 ; 02678: global_store_b128 v[34:35], v[28:31], off offset:16
-    G1250_GLOBAL_STORE_B128 34, 16, S_NULL, 256                                ; 02684: global_store_b128 v[34:35], v[16:19], off offset:256
-    G1250_GLOBAL_STORE_B128 34, 20, S_NULL, 272                                ; 02690: global_store_b128 v[34:35], v[20:23], off offset:272
-L_0269c:
-    G1250_S_WAIT_XCNT 0x0                                                      ; 0269c: s_wait_xcnt 0x0
-    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 2                                     ; 026a0: s_or_b32 exec_lo, exec_lo, s2
-    G1250_S_SET_VGPR_MSB 0x1                                                   ; 026a4: s_set_vgpr_msb 1
-    G1250_V_READLANE_B32 2, R_VSRC(0), R_IMM(1), R_IMM(0)                      ; 026a8: v_readlane_b32 s2, v0 /*v256*/, 1
-    G1250_S_AND_B32 3, 21, 2                                                   ; 026b0: s_and_b32 s3, s21, s2
-    G1250_S_AND_SAVEEXEC_B32 2, 3                                              ; 026b4: s_and_saveexec_b32 s2, s3
-    G1250_S_SET_VGPR_MSB 0x100                                                 ; 026b8: s_set_vgpr_msb 0x100
-    G1250_S_CBRANCH_EXECZ L_02774                                              ; 026bc: s_cbranch_execz 45
-    G1250_S_WAIT_ALU 0xff83                                                    ; 026c0: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_LSHLREV_B32_E32 18, R_IMM(17), 163                                 ; 026c4: v_lshlrev_b32_e32 v18, 17, v163
-    G1250_V_LSHLREV_B32_E32 19, R_IMM(13), 167                                 ; 026c8: v_lshlrev_b32_e32 v19, 13, v167
-    G1250_V_MOV_B64_E32 16, 66                                                 ; 026cc: v_mov_b64_e32 v[16:17], s[66:67]
-    G1250_V_ADD3_U32 18, R_VSRC(18), 1, R_VSRC(19)                             ; 026d0: v_add3_u32 v18, v18, s1, v19
-    G1250_V_PK_MUL_F32 8, R_VSRC(16), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)       ; 026d8: v_pk_mul_f32 v[8:9], v[16:17], v[8:9]
-    G1250_V_PK_MUL_F32 10, R_VSRC(16), R_VSRC(10), R_IMM(0), P_OPSEL_HI(7)     ; 026e0: v_pk_mul_f32 v[10:11], v[16:17], v[10:11]
-    G1250_V_PK_MUL_F32 12, R_VSRC(16), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)     ; 026e8: v_pk_mul_f32 v[12:13], v[16:17], v[12:13]
-    G1250_V_PK_MUL_F32 14, R_VSRC(16), R_VSRC(14), R_IMM(0), P_OPSEL_HI(7)     ; 026f0: v_pk_mul_f32 v[14:15], v[16:17], v[14:15]
-    G1250_V_PK_MUL_F32 0, R_VSRC(16), R_VSRC(0), R_IMM(0), P_OPSEL_HI(7)       ; 026f8: v_pk_mul_f32 v[0:1], v[16:17], v[0:1]
-    G1250_V_PK_MUL_F32 2, R_VSRC(16), R_VSRC(2), R_IMM(0), P_OPSEL_HI(7)       ; 02700: v_pk_mul_f32 v[2:3], v[16:17], v[2:3]
-    G1250_V_PK_MUL_F32 4, R_VSRC(16), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)       ; 02708: v_pk_mul_f32 v[4:5], v[16:17], v[4:5]
-    G1250_V_PK_MUL_F32 6, R_VSRC(16), R_VSRC(6), R_IMM(0), P_OPSEL_HI(7)       ; 02710: v_pk_mul_f32 v[6:7], v[16:17], v[6:7]
-    G1250_V_DUAL3 VOPD3_ASHRREV_I32, 19, R_IMM(31), 18, 0, VOPD3_BITOP2_B32, 16, R_VSRC(18), 40, 84 ; 02718: v_dual_ashrrev_i32 v19, 31, v18 :: v_dual_bitop2_b32 v16, v18, v40 bitop3:0x54
-    G1250_V_ASHRREV_I32_E32 17, R_IMM(31), 16                                  ; 02724: v_ashrrev_i32_e32 v17, 31, v16
-    G1250_V_ADD_NC_U64_E32 18, R_VSRC(18), 40                                  ; 02728: v_add_nc_u64_e32 v[18:19], v[18:19], v[40:41]
-    G1250_V_LSHL_ADD_U64 16, R_VSRC(16), R_IMM(2), 68                          ; 0272c: v_lshl_add_u64 v[16:17], v[16:17], 2, s[68:69]
-    G1250_V_LSHL_ADD_U64 18, R_VSRC(18), R_IMM(2), 68                          ; 02734: v_lshl_add_u64 v[18:19], v[18:19], 2, s[68:69]
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 0273c: s_wait_alu depctr_va_vdst(0)
-    G1250_S_CLAUSE 0x3                                                         ; 02740: s_clause 0x3
-    G1250_GLOBAL_STORE_B128 16, 8, S_NULL                                      ; 02744: global_store_b128 v[16:17], v[8:11], off
-    G1250_GLOBAL_STORE_B128 18, 12, S_NULL, 16                                 ; 02750: global_store_b128 v[18:19], v[12:15], off offset:16
-    G1250_GLOBAL_STORE_B128 18, 0, S_NULL, 256                                 ; 0275c: global_store_b128 v[18:19], v[0:3], off offset:256
-    G1250_GLOBAL_STORE_B128 18, 4, S_NULL, 272                                 ; 02768: global_store_b128 v[18:19], v[4:7], off offset:272
-L_02774:
-    G1250_S_WAIT_XCNT 0x0                                                      ; 02774: s_wait_xcnt 0x0
-    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 2                                     ; 02778: s_or_b32 exec_lo, exec_lo, s2
-    G1250_V_CMP_EQ_U32_E64 1, R_IMM(0), R_VSRC(168), R_IMM(0)                  ; 0277c: v_cmp_eq_u32_e64 s1, 0, v168
-    G1250_S_AND_B32 1, 1, S_VCC_LO                                             ; 02784: s_and_b32 s1, s1, vcc_lo
-    G1250_S_AND_B32 0, 0, 1                                                    ; 02788: s_and_b32 s0, s0, s1
-    G1250_S_AND_SAVEEXEC_B32 1, 0                                              ; 0278c: s_and_saveexec_b32 s1, s0
-    G1250_S_XOR_B32 1, S_EXEC_LO, 1                                            ; 02790: s_xor_b32 s1, exec_lo, s1
-    G1250_S_CBRANCH_EXECZ L_027dc                                              ; 02794: s_cbranch_execz 17
-    G1250_S_WAIT_ALU 0xff83                                                    ; 02798: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 0, R_IMM(10), 170, 0, VOPD3_LSHLREV_B32, 1, R_IMM(6), 169, 0 ; 0279c: v_dual_lshlrev_b32 v0, 10, v170 :: v_dual_lshlrev_b32 v1, 6, v169
-    G1250_V_CMP_LG_F32_E32 S_LIT32, 183, 0xff800000                            ; 027a8: v_cmp_lg_f32_e32 vcc_lo, 0xff800000, v183
-    G1250_V_ADD3_U32 0, R_VSRC(0), 65, R_VSRC(1)                               ; 027b0: v_add3_u32 v0, v0, s65, v1
-    G1250_V_CNDMASK_B32_E32 2, R_IMM(0), 96                                    ; 027b8: v_cndmask_b32_e32 v2, 0, v96, vcc_lo
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 027bc: s_wait_alu depctr_va_vdst(0)
-    G1250_S_CLAUSE 0x1                                                         ; 027c0: s_clause 0x1
-    G1250_GLOBAL_STORE_B32 0, 183, 70, 0, M_SCALE_OFFSET                       ; 027c4: global_store_b32 v0, v183, s[70:71] scale_offset
-    G1250_GLOBAL_STORE_B32 0, 2, 72, 0, M_SCALE_OFFSET                         ; 027d0: global_store_b32 v0, v2, s[72:73] scale_offset
-L_027dc:
-    G1250_S_SENDMSG 0x3                                                        ; 027dc: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
-    G1250_S_ENDPGM                                                             ; 027e0: s_endpgm
+    G1250_V_DUAL VOPD_CNDMASK_B32, 20, R_IMM(0), 76, VOPD_CNDMASK_B32, 15, R_IMM(0), 83 ; 00800: v_dual_cndmask_b32 v20, 0, v76 :: v_dual_cndmask_b32 v15, 0, v83
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 00808: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 4, 8160                                           ; 0080c: ds_store_b128 v116, v[4:7] offset:8160
+    G1250_V_DUAL VOPD_CNDMASK_B32, 14, R_IMM(0), 82, VOPD_CNDMASK_B32, 13, R_IMM(0), 81 ; 00814: v_dual_cndmask_b32 v14, 0, v82 :: v_dual_cndmask_b32 v13, 0, v81
+    G1250_S_WAIT_LOADCNT 0x7                                                   ; 0081c: s_wait_loadcnt 0x7
+    G1250_S_WAIT_ALU 0xff83                                                    ; 00820: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_DUAL VOPD_CNDMASK_B32, 12, R_IMM(0), 80, VOPD_CNDMASK_B32, 7, R_IMM(0), 87 ; 00824: v_dual_cndmask_b32 v12, 0, v80 :: v_dual_cndmask_b32 v7, 0, v87
+    G1250_V_DUAL VOPD_CNDMASK_B32, 6, R_IMM(0), 86, VOPD_CNDMASK_B32, 5, R_IMM(0), 85 ; 0082c: v_dual_cndmask_b32 v6, 0, v86 :: v_dual_cndmask_b32 v5, 0, v85
+    G1250_S_WAIT_LOADCNT 0x6                                                   ; 00834: s_wait_loadcnt 0x6
+    G1250_V_DUAL VOPD_CNDMASK_B32, 4, R_IMM(0), 84, VOPD_CNDMASK_B32, 27, R_IMM(0), 91 ; 00838: v_dual_cndmask_b32 v4, 0, v84 :: v_dual_cndmask_b32 v27, 0, v91
+    G1250_V_DUAL VOPD_CNDMASK_B32, 26, R_IMM(0), 90, VOPD_CNDMASK_B32, 25, R_IMM(0), 89 ; 00840: v_dual_cndmask_b32 v26, 0, v90 :: v_dual_cndmask_b32 v25, 0, v89
+    G1250_S_WAIT_LOADCNT 0x5                                                   ; 00848: s_wait_loadcnt 0x5
+    G1250_V_DUAL VOPD_CNDMASK_B32, 24, R_IMM(0), 88, VOPD_CNDMASK_B32, 31, R_IMM(0), 95 ; 0084c: v_dual_cndmask_b32 v24, 0, v88 :: v_dual_cndmask_b32 v31, 0, v95
+    G1250_V_DUAL VOPD_CNDMASK_B32, 30, R_IMM(0), 94, VOPD_CNDMASK_B32, 29, R_IMM(0), 93 ; 00854: v_dual_cndmask_b32 v30, 0, v94 :: v_dual_cndmask_b32 v29, 0, v93
+    G1250_S_WAIT_ALU 0xbf9f                                                    ; 0085c: s_wait_alu depctr_va_vdst(11)
+    G1250_DS_STORE_B128 116, 16, 8704                                          ; 00860: ds_store_b128 v116, v[16:19] offset:8704
+    G1250_V_CNDMASK_B32_E32 28, R_IMM(0), 92                                   ; 00868: v_cndmask_b32_e32 v28, 0, v92, vcc_lo
+    G1250_S_WAIT_ALU 0xaf9f                                                    ; 0086c: s_wait_alu depctr_va_vdst(10)
+    G1250_DS_STORE_B128 116, 8, 9248                                           ; 00870: ds_store_b128 v116, v[8:11] offset:9248
+    G1250_S_WAIT_LOADCNT 0x4                                                   ; 00878: s_wait_loadcnt 0x4
+    G1250_S_WAIT_ALU 0xff83                                                    ; 0087c: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_CNDMASK_B32_E32 11, R_IMM(0), 99                                   ; 00880: v_cndmask_b32_e32 v11, 0, v99, vcc_lo
+    G1250_S_WAIT_ALU 0x9f9f                                                    ; 00884: s_wait_alu depctr_va_vdst(9)
+    G1250_DS_STORE_B128 116, 20, 9792                                          ; 00888: ds_store_b128 v116, v[20:23] offset:9792
+    G1250_V_CNDMASK_B32_E32 10, R_IMM(0), 98                                   ; 00890: v_cndmask_b32_e32 v10, 0, v98, vcc_lo
+    G1250_S_WAIT_ALU 0x8f9f                                                    ; 00894: s_wait_alu depctr_va_vdst(8)
+    G1250_DS_STORE_B128 116, 12, 10336                                         ; 00898: ds_store_b128 v116, v[12:15] offset:10336
+    G1250_V_CNDMASK_B32_E32 9, R_IMM(0), 97                                    ; 008a0: v_cndmask_b32_e32 v9, 0, v97, vcc_lo
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 008a4: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 4, 10880                                          ; 008a8: ds_store_b128 v116, v[4:7] offset:10880
+    G1250_S_WAIT_LOADCNT 0x3                                                   ; 008b0: s_wait_loadcnt 0x3
+    G1250_S_WAIT_ALU 0xff83                                                    ; 008b4: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_DUAL VOPD_CNDMASK_B32, 8, R_IMM(0), 96, VOPD_CNDMASK_B32, 7, R_IMM(0), 103 ; 008b8: v_dual_cndmask_b32 v8, 0, v96 :: v_dual_cndmask_b32 v7, 0, v103
+    G1250_V_CNDMASK_B32_E32 6, R_IMM(0), 102                                   ; 008c0: v_cndmask_b32_e32 v6, 0, v102, vcc_lo
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 008c4: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 24, 11424                                         ; 008c8: ds_store_b128 v116, v[24:27] offset:11424
+    G1250_V_DUAL VOPD_CNDMASK_B32, 5, R_IMM(0), 101, VOPD_CNDMASK_B32, 4, R_IMM(0), 100 ; 008d0: v_dual_cndmask_b32 v5, 0, v101 :: v_dual_cndmask_b32 v4, 0, v100
+    G1250_S_WAIT_LOADCNT 0x2                                                   ; 008d8: s_wait_loadcnt 0x2
+    G1250_V_DUAL VOPD_CNDMASK_B32, 15, R_IMM(0), 107, VOPD_CNDMASK_B32, 14, R_IMM(0), 106 ; 008dc: v_dual_cndmask_b32 v15, 0, v107 :: v_dual_cndmask_b32 v14, 0, v106
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 008e4: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 28, 11968                                         ; 008e8: ds_store_b128 v116, v[28:31] offset:11968
+    G1250_V_DUAL VOPD_CNDMASK_B32, 13, R_IMM(0), 105, VOPD_CNDMASK_B32, 12, R_IMM(0), 104 ; 008f0: v_dual_cndmask_b32 v13, 0, v105 :: v_dual_cndmask_b32 v12, 0, v104
+    G1250_S_WAIT_LOADCNT 0x1                                                   ; 008f8: s_wait_loadcnt 0x1
+    G1250_V_DUAL VOPD_CNDMASK_B32, 19, R_IMM(0), 111, VOPD_CNDMASK_B32, 18, R_IMM(0), 110 ; 008fc: v_dual_cndmask_b32 v19, 0, v111 :: v_dual_cndmask_b32 v18, 0, v110
+    G1250_V_DUAL VOPD_CNDMASK_B32, 17, R_IMM(0), 109, VOPD_CNDMASK_B32, 16, R_IMM(0), 108 ; 00904: v_dual_cndmask_b32 v17, 0, v109 :: v_dual_cndmask_b32 v16, 0, v108
+    G1250_S_WAIT_LOADCNT 0x0                                                   ; 0090c: s_wait_loadcnt 0x0
+    G1250_V_CNDMASK_B32_E32 23, R_IMM(0), 115                                  ; 00910: v_cndmask_b32_e32 v23, 0, v115, vcc_lo
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 00914: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 8, 12512                                          ; 00918: ds_store_b128 v116, v[8:11] offset:12512
+    G1250_V_DUAL VOPD_CNDMASK_B32, 22, R_IMM(0), 114, VOPD_CNDMASK_B32, 21, R_IMM(0), 113 ; 00920: v_dual_cndmask_b32 v22, 0, v114 :: v_dual_cndmask_b32 v21, 0, v113
+    G1250_V_CNDMASK_B32_E32 20, R_IMM(0), 112                                  ; 00928: v_cndmask_b32_e32 v20, 0, v112, vcc_lo
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 0092c: s_wait_alu depctr_va_vdst(7)
+    G1250_DS_STORE_B128 116, 4, 13056                                          ; 00930: ds_store_b128 v116, v[4:7] offset:13056
+    G1250_S_WAIT_ALU 0x5f9f                                                    ; 00938: s_wait_alu depctr_va_vdst(5)
+    G1250_DS_STORE_B128 116, 12, 13600                                         ; 0093c: ds_store_b128 v116, v[12:15] offset:13600
+    G1250_S_WAIT_ALU 0x3f9f                                                    ; 00944: s_wait_alu depctr_va_vdst(3)
+    G1250_DS_STORE_B128 116, 16, 14144                                         ; 00948: ds_store_b128 v116, v[16:19] offset:14144
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 00950: s_wait_alu depctr_va_vdst(0)
+    G1250_DS_STORE_B128 116, 20, 14688                                         ; 00954: ds_store_b128 v116, v[20:23] offset:14688
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 0095c: s_wait_dscnt 0x0
+    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00960: s_set_vgpr_msb 64
+    G1250_DS_LOAD_B128 10, 117                                                 ; 00964: ds_load_b128 v[10:13] /*v[266:269]*/, v117
+    G1250_DS_LOAD_B128 14, 117, 16                                             ; 0096c: ds_load_b128 v[14:17] /*v[270:273]*/, v117 offset:16
+    G1250_DS_LOAD_B128 22, 117, 80                                             ; 00974: ds_load_b128 v[22:25] /*v[278:281]*/, v117 offset:80
+    G1250_DS_LOAD_B128 18, 117, 64                                             ; 0097c: ds_load_b128 v[18:21] /*v[274:277]*/, v117 offset:64
+    G1250_S_CLAUSE 0x1                                                         ; 00984: s_clause 0x1
+    G1250_S_LOAD_B32 1, 74, 0                                                  ; 00988: s_load_b32 s1, s[74:75], 0x0
+    G1250_S_LOAD_B32 92, 6, 0                                                  ; 00990: s_load_b32 s92, s[6:7], 0x0
+    G1250_DS_LOAD_B128 30, 117, 144                                            ; 00998: ds_load_b128 v[30:33] /*v[286:289]*/, v117 offset:144
+    G1250_DS_LOAD_B128 26, 117, 128                                            ; 009a0: ds_load_b128 v[26:29] /*v[282:285]*/, v117 offset:128
+    G1250_DS_LOAD_B128 38, 117, 208                                            ; 009a8: ds_load_b128 v[38:41] /*v[294:297]*/, v117 offset:208
+    G1250_DS_LOAD_B128 34, 117, 192                                            ; 009b0: ds_load_b128 v[34:37] /*v[290:293]*/, v117 offset:192
+    G1250_DS_LOAD_B128 46, 117, 4368                                           ; 009b8: ds_load_b128 v[46:49] /*v[302:305]*/, v117 offset:4368
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 009c0: s_wait_kmcnt 0x0
+    G1250_S_LSHL1_ADD_U32 2, 1, 104                                            ; 009c4: s_lshl1_add_u32 s2, s1, s104
+    G1250_DS_LOAD_B128 42, 117, 4352                                           ; 009c8: ds_load_b128 v[42:45] /*v[298:301]*/, v117 offset:4352
+    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 009d0: s_ashr_i32 s3, s2, 31
+    G1250_S_SUB_CO_I32 1, 95, 2                                                ; 009d4: s_sub_co_i32 s1, s95, s2
+    G1250_S_MUL_U64 6, 96, 2                                                   ; 009d8: s_mul_u64 s[6:7], s[96:97], s[2:3]
+    G1250_S_MAX_I32 1, 1, R_IMM(0)                                             ; 009dc: s_max_i32 s1, s1, 0
+    G1250_DS_LOAD_B128 54, 117, 4432                                           ; 009e0: ds_load_b128 v[54:57] /*v[310:313]*/, v117 offset:4432
+    G1250_S_ADD_NC_U64 6, 6, 76                                                ; 009e8: s_add_nc_u64 s[6:7], s[6:7], s[76:77]
+    G1250_S_CMP_GT_I32 2, R_NEG(1)                                             ; 009ec: s_cmp_gt_i32 s2, -1
+    G1250_S_MUL_U64 2, 98, 2                                                   ; 009f0: s_mul_u64 s[2:3], s[98:99], s[2:3]
+    G1250_S_CSELECT_B32 1, 1, R_IMM(0)                                         ; 009f4: s_cselect_b32 s1, s1, 0
+    G1250_S_LSHL_B32 86, 1, R_IMM(16)                                          ; 009f8: s_lshl_b32 s86, s1, 16
+    G1250_S_LSHR_B32 1, 1, R_IMM(16)                                           ; 009fc: s_lshr_b32 s1, s1, 16
+    G1250_DS_LOAD_B128 50, 117, 4416                                           ; 00a00: ds_load_b128 v[50:53] /*v[306:309]*/, v117 offset:4416
+    G1250_S_OR_B32 87, 1, R_F2                                                 ; 00a08: s_or_b32 s87, s1, 2.0
+    G1250_S_MOV_B32 62, 86                                                     ; 00a0c: s_mov_b32 s62, s86
+    G1250_S_CMP_LT_I32 94, 8                                                   ; 00a10: s_cmp_lt_i32 s94, s8
+    G1250_S_MOV_B32 63, 87                                                     ; 00a14: s_mov_b32 s63, s87
+    G1250_DS_LOAD_B128 62, 117, 4496                                           ; 00a18: ds_load_b128 v[62:65] /*v[318:321]*/, v117 offset:4496
+    G1250_DS_LOAD_B128 58, 117, 4480                                           ; 00a20: ds_load_b128 v[58:61] /*v[314:317]*/, v117 offset:4480
+    G1250_DS_LOAD_B128 70, 117, 4560                                           ; 00a28: ds_load_b128 v[70:73] /*v[326:329]*/, v117 offset:4560
+    G1250_DS_LOAD_B128 66, 117, 4544                                           ; 00a30: ds_load_b128 v[66:69] /*v[322:325]*/, v117 offset:4544
+    G1250_DS_LOAD_B128 78, 117, 8720                                           ; 00a38: ds_load_b128 v[78:81] /*v[334:337]*/, v117 offset:8720
+    G1250_DS_LOAD_B128 74, 117, 8704                                           ; 00a40: ds_load_b128 v[74:77] /*v[330:333]*/, v117 offset:8704
+    G1250_DS_LOAD_B128 86, 117, 8784                                           ; 00a48: ds_load_b128 v[86:89] /*v[342:345]*/, v117 offset:8784
+    G1250_DS_LOAD_B128 82, 117, 8768                                           ; 00a50: ds_load_b128 v[82:85] /*v[338:341]*/, v117 offset:8768
+    G1250_DS_LOAD_B128 94, 117, 8848                                           ; 00a58: ds_load_b128 v[94:97] /*v[350:353]*/, v117 offset:8848
+    G1250_DS_LOAD_B128 90, 117, 8832                                           ; 00a60: ds_load_b128 v[90:93] /*v[346:349]*/, v117 offset:8832
+    G1250_DS_LOAD_B128 102, 117, 8912                                          ; 00a68: ds_load_b128 v[102:105] /*v[358:361]*/, v117 offset:8912
+    G1250_DS_LOAD_B128 98, 117, 8896                                           ; 00a70: ds_load_b128 v[98:101] /*v[354:357]*/, v117 offset:8896
+    G1250_DS_LOAD_B128 110, 117, 13072                                         ; 00a78: ds_load_b128 v[110:113] /*v[366:369]*/, v117 offset:13072
+    G1250_DS_LOAD_B128 106, 117, 13056                                         ; 00a80: ds_load_b128 v[106:109] /*v[362:365]*/, v117 offset:13056
+    G1250_DS_LOAD_B128 118, 117, 13136                                         ; 00a88: ds_load_b128 v[118:121] /*v[374:377]*/, v117 offset:13136
+    G1250_DS_LOAD_B128 114, 117, 13120                                         ; 00a90: ds_load_b128 v[114:117] /*v[370:373]*/, v117 offset:13120
+    G1250_DS_LOAD_B128 126, 117, 13200                                         ; 00a98: ds_load_b128 v[126:129] /*v[382:385]*/, v117 offset:13200
+    G1250_DS_LOAD_B128 122, 117, 13184                                         ; 00aa0: ds_load_b128 v[122:125] /*v[378:381]*/, v117 offset:13184
+    G1250_DS_LOAD_B128 134, 117, 13264                                         ; 00aa8: ds_load_b128 v[134:137] /*v[390:393]*/, v117 offset:13264
+    G1250_DS_LOAD_B128 130, 117, 13248                                         ; 00ab0: ds_load_b128 v[130:133] /*v[386:389]*/, v117 offset:13248
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 00ab8: s_wait_dscnt 0x0
+    G1250_TENSOR_LOAD_TO_LDS 4, 84                                             ; 00abc: tensor_load_to_lds s[4:7], s[84:91]
+    G1250_S_ADD_NC_U64 6, 2, 78                                                ; 00ac8: s_add_nc_u64 s[6:7], s[2:3], s[78:79]
+    G1250_S_MOV_B32 5, S_LIT32, 0x8000                                         ; 00acc: s_mov_b32 s5, 0x8000
+    G1250_S_WAIT_TENSORCNT 0xa                                                 ; 00ad4: s_wait_tensorcnt 0xa
+    G1250_TENSOR_LOAD_TO_LDS 4, 60                                             ; 00ad8: tensor_load_to_lds s[4:7], s[60:67]
+    G1250_S_SET_VGPR_MSB 0x4000                                                ; 00ae4: s_set_vgpr_msb 0x4000
+    G1250_S_CBRANCH_SCC1 L_00b64                                               ; 00ae8: s_cbranch_scc1 30
+    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00aec: s_set_vgpr_msb 64
+    G1250_V_LSHRREV_B32_E32 138, R_IMM(1), 1                                   ; 00af0: v_lshrrev_b32_e32 v138 /*v394*/, 1, v1
+    G1250_S_MOV_B32 13, R_IMM(0)                                               ; 00af4: s_mov_b32 s13, 0
+    G1250_S_SET_VGPR_MSB 0x4084                                                ; 00af8: s_set_vgpr_msb 0x4084
+    G1250_V_OR_B32_E32 149, R_IMM(4), 138                                      ; 00afc: v_or_b32_e32 v149 /*v661*/, 4, v138 /*v394*/
+    G1250_V_OR_B32_E32 148, R_IMM(16), 138                                     ; 00b00: v_or_b32_e32 v148 /*v660*/, 16, v138 /*v394*/
+    G1250_V_OR_B32_E32 147, R_IMM(20), 138                                     ; 00b04: v_or_b32_e32 v147 /*v659*/, 20, v138 /*v394*/
+    G1250_V_OR_B32_E32 146, R_IMM(32), 138                                     ; 00b08: v_or_b32_e32 v146 /*v658*/, 32, v138 /*v394*/
+    G1250_V_OR_B32_E32 145, R_IMM(36), 138                                     ; 00b0c: v_or_b32_e32 v145 /*v657*/, 36, v138 /*v394*/
+    G1250_V_OR_B32_E32 144, R_IMM(48), 138                                     ; 00b10: v_or_b32_e32 v144 /*v656*/, 48, v138 /*v394*/
+    G1250_V_OR_B32_E32 143, R_IMM(52), 138                                     ; 00b14: v_or_b32_e32 v143 /*v655*/, 52, v138 /*v394*/
+    G1250_V_OR_B32_E32 142, R_IMM(64), 138                                     ; 00b18: v_or_b32_e32 v142 /*v654*/, 64, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x8404                                                ; 00b1c: s_set_vgpr_msb 0x8404
+    G1250_V_OR_B32_E32 254, S_LIT32, 138, 0x44                                 ; 00b20: v_or_b32_e32 v254, 0x44, v138 /*v394*/
+    G1250_V_OR_B32_E32 255, S_LIT32, 138, 0x50                                 ; 00b28: v_or_b32_e32 v255, 0x50, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x444                                                 ; 00b30: s_set_vgpr_msb 0x444
+    G1250_V_OR_B32_E32 1, S_LIT32, 138, 0x54                                   ; 00b34: v_or_b32_e32 v1 /*v257*/, 0x54, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x4484                                                ; 00b3c: s_set_vgpr_msb 0x4484
+    G1250_V_OR_B32_E32 140, S_LIT32, 138, 0x60                                 ; 00b40: v_or_b32_e32 v140 /*v652*/, 0x60, v138 /*v394*/
+    G1250_V_OR_B32_E32 139, S_LIT32, 138, 0x64                                 ; 00b48: v_or_b32_e32 v139 /*v651*/, 0x64, v138 /*v394*/
+    G1250_V_OR_B32_E32 138, S_LIT32, 138, 0x70                                 ; 00b50: v_or_b32_e32 v138 /*v650*/, 0x70, v138 /*v394*/
+    G1250_V_OR_B32_E32 141, S_LIT32, 138, 0x74                                 ; 00b58: v_or_b32_e32 v141 /*v653*/, 0x74, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x8400                                                ; 00b60: s_set_vgpr_msb 0x8400
+L_00b64:
+    G1250_S_AND_B32 1, 13, S_EXEC_LO                                           ; 00b64: s_and_b32 s1, s13, exec_lo
+    G1250_S_CSELECT_B32 1, R_IMM(1), R_IMM(0)                                  ; 00b68: s_cselect_b32 s1, 1, 0
+    G1250_S_SET_VGPR_MSB 0x80                                                  ; 00b6c: s_set_vgpr_msb 0x80
+    G1250_V_BFE_U32 154, R_VSRC(0), R_IMM(3), R_IMM(1)                         ; 00b70: v_bfe_u32 v154 /*v666*/, v0, 3, 1
+    G1250_S_CMP_LG_U32 1, R_IMM(1)                                             ; 00b78: s_cmp_lg_u32 s1, 1
+    G1250_S_SET_VGPR_MSB 0x8000                                                ; 00b7c: s_set_vgpr_msb 0x8000
+    G1250_S_CBRANCH_SCC1 L_060f0                                               ; 00b80: s_cbranch_scc1 5467
+    G1250_S_SET_VGPR_MSB 0x40                                                  ; 00b84: s_set_vgpr_msb 64
+    G1250_V_WRITELANE_B32 0, 25, R_IMM(0), R_IMM(0)                            ; 00b88: v_writelane_b32 v0 /*v256*/, s25, 0
+    G1250_V_WRITELANE_B32 0, 23, R_IMM(1), R_IMM(0)                            ; 00b90: v_writelane_b32 v0 /*v256*/, s23, 1
+    G1250_V_WRITELANE_B32 0, 24, R_IMM(2), R_IMM(0)                            ; 00b98: v_writelane_b32 v0 /*v256*/, s24, 2
+    G1250_V_WRITELANE_B32 0, 25, R_IMM(3), R_IMM(0)                            ; 00ba0: v_writelane_b32 v0 /*v256*/, s25, 3
+    G1250_V_WRITELANE_B32 0, 22, R_IMM(4), R_IMM(0)                            ; 00ba8: v_writelane_b32 v0 /*v256*/, s22, 4
+    G1250_S_SET_VGPR_MSB 0x4000                                                ; 00bb0: s_set_vgpr_msb 0x4000
+    G1250_V_LSHL_OR_B32 2, R_VSRC(1), R_IMM(7), R_VSRC(2)                      ; 00bb4: v_lshl_or_b32 v2, v1, 7, v2
+    G1250_S_SET_VGPR_MSB 0x88                                                  ; 00bbc: s_set_vgpr_msb 0x88
+    G1250_V_OR_B32_E32 156, R_IMM(2), 155                                      ; 00bc0: v_or_b32_e32 v156 /*v668*/, 2, v155 /*v667*/
+    G1250_V_OR_B32_E32 157, R_IMM(3), 155                                      ; 00bc4: v_or_b32_e32 v157 /*v669*/, 3, v155 /*v667*/
+    G1250_V_OR_B32_E32 149, R_IMM(4), 155                                      ; 00bc8: v_or_b32_e32 v149 /*v661*/, 4, v155 /*v667*/
+    G1250_V_OR_B32_E32 158, R_IMM(5), 155                                      ; 00bcc: v_or_b32_e32 v158 /*v670*/, 5, v155 /*v667*/
+    G1250_V_OR_B32_E32 159, R_IMM(6), 155                                      ; 00bd0: v_or_b32_e32 v159 /*v671*/, 6, v155 /*v667*/
+    G1250_V_OR_B32_E32 160, R_IMM(7), 155                                      ; 00bd4: v_or_b32_e32 v160 /*v672*/, 7, v155 /*v667*/
+    G1250_V_OR_B32_E32 148, R_IMM(16), 155                                     ; 00bd8: v_or_b32_e32 v148 /*v660*/, 16, v155 /*v667*/
+    G1250_V_OR_B32_E32 161, R_IMM(17), 155                                     ; 00bdc: v_or_b32_e32 v161 /*v673*/, 17, v155 /*v667*/
+    G1250_V_OR_B32_E32 162, R_IMM(18), 155                                     ; 00be0: v_or_b32_e32 v162 /*v674*/, 18, v155 /*v667*/
+    G1250_V_OR_B32_E32 163, R_IMM(19), 155                                     ; 00be4: v_or_b32_e32 v163 /*v675*/, 19, v155 /*v667*/
+    G1250_V_OR_B32_E32 147, R_IMM(20), 155                                     ; 00be8: v_or_b32_e32 v147 /*v659*/, 20, v155 /*v667*/
+    G1250_V_OR_B32_E32 164, R_IMM(21), 155                                     ; 00bec: v_or_b32_e32 v164 /*v676*/, 21, v155 /*v667*/
+    G1250_V_OR_B32_E32 165, R_IMM(22), 155                                     ; 00bf0: v_or_b32_e32 v165 /*v677*/, 22, v155 /*v667*/
+    G1250_V_OR_B32_E32 166, R_IMM(23), 155                                     ; 00bf4: v_or_b32_e32 v166 /*v678*/, 23, v155 /*v667*/
+    G1250_V_OR_B32_E32 146, R_IMM(32), 155                                     ; 00bf8: v_or_b32_e32 v146 /*v658*/, 32, v155 /*v667*/
+    G1250_V_OR_B32_E32 167, R_IMM(33), 155                                     ; 00bfc: v_or_b32_e32 v167 /*v679*/, 33, v155 /*v667*/
+    G1250_V_OR_B32_E32 168, R_IMM(34), 155                                     ; 00c00: v_or_b32_e32 v168 /*v680*/, 34, v155 /*v667*/
+    G1250_V_OR_B32_E32 169, R_IMM(35), 155                                     ; 00c04: v_or_b32_e32 v169 /*v681*/, 35, v155 /*v667*/
+    G1250_V_OR_B32_E32 145, R_IMM(36), 155                                     ; 00c08: v_or_b32_e32 v145 /*v657*/, 36, v155 /*v667*/
+    G1250_V_OR_B32_E32 170, R_IMM(37), 155                                     ; 00c0c: v_or_b32_e32 v170 /*v682*/, 37, v155 /*v667*/
+    G1250_V_OR_B32_E32 171, R_IMM(38), 155                                     ; 00c10: v_or_b32_e32 v171 /*v683*/, 38, v155 /*v667*/
+    G1250_V_OR_B32_E32 172, R_IMM(39), 155                                     ; 00c14: v_or_b32_e32 v172 /*v684*/, 39, v155 /*v667*/
+    G1250_V_OR_B32_E32 144, R_IMM(48), 155                                     ; 00c18: v_or_b32_e32 v144 /*v656*/, 48, v155 /*v667*/
+    G1250_V_OR_B32_E32 173, R_IMM(49), 155                                     ; 00c1c: v_or_b32_e32 v173 /*v685*/, 49, v155 /*v667*/
+    G1250_V_OR_B32_E32 174, R_IMM(50), 155                                     ; 00c20: v_or_b32_e32 v174 /*v686*/, 50, v155 /*v667*/
+    G1250_V_OR_B32_E32 175, R_IMM(51), 155                                     ; 00c24: v_or_b32_e32 v175 /*v687*/, 51, v155 /*v667*/
+    G1250_V_OR_B32_E32 143, R_IMM(52), 155                                     ; 00c28: v_or_b32_e32 v143 /*v655*/, 52, v155 /*v667*/
+    G1250_V_OR_B32_E32 176, R_IMM(53), 155                                     ; 00c2c: v_or_b32_e32 v176 /*v688*/, 53, v155 /*v667*/
+    G1250_V_OR_B32_E32 177, R_IMM(54), 155                                     ; 00c30: v_or_b32_e32 v177 /*v689*/, 54, v155 /*v667*/
+    G1250_V_OR_B32_E32 178, R_IMM(55), 155                                     ; 00c34: v_or_b32_e32 v178 /*v690*/, 55, v155 /*v667*/
+    G1250_V_OR_B32_E32 142, R_IMM(64), 155                                     ; 00c38: v_or_b32_e32 v142 /*v654*/, 64, v155 /*v667*/
+    G1250_V_OR_B32_E32 179, S_LIT32, 155, 0x41                                 ; 00c3c: v_or_b32_e32 v179 /*v691*/, 0x41, v155 /*v667*/
+    G1250_V_OR_B32_E32 180, S_LIT32, 155, 0x42                                 ; 00c44: v_or_b32_e32 v180 /*v692*/, 0x42, v155 /*v667*/
+    G1250_V_OR_B32_E32 181, S_LIT32, 155, 0x43                                 ; 00c4c: v_or_b32_e32 v181 /*v693*/, 0x43, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x8808                                                ; 00c54: s_set_vgpr_msb 0x8808
+    G1250_V_OR_B32_E32 254, S_LIT32, 155, 0x44                                 ; 00c58: v_or_b32_e32 v254, 0x44, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x888                                                 ; 00c60: s_set_vgpr_msb 0x888
+    G1250_V_OR_B32_E32 182, S_LIT32, 155, 0x45                                 ; 00c64: v_or_b32_e32 v182 /*v694*/, 0x45, v155 /*v667*/
+    G1250_V_OR_B32_E32 183, S_LIT32, 155, 0x46                                 ; 00c6c: v_or_b32_e32 v183 /*v695*/, 0x46, v155 /*v667*/
+    G1250_V_OR_B32_E32 184, S_LIT32, 155, 0x47                                 ; 00c74: v_or_b32_e32 v184 /*v696*/, 0x47, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x8808                                                ; 00c7c: s_set_vgpr_msb 0x8808
+    G1250_V_OR_B32_E32 255, S_LIT32, 155, 0x50                                 ; 00c80: v_or_b32_e32 v255, 0x50, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x888                                                 ; 00c88: s_set_vgpr_msb 0x888
+    G1250_V_OR_B32_E32 185, S_LIT32, 155, 0x51                                 ; 00c8c: v_or_b32_e32 v185 /*v697*/, 0x51, v155 /*v667*/
+    G1250_V_OR_B32_E32 186, S_LIT32, 155, 0x52                                 ; 00c94: v_or_b32_e32 v186 /*v698*/, 0x52, v155 /*v667*/
+    G1250_V_OR_B32_E32 187, S_LIT32, 155, 0x53                                 ; 00c9c: v_or_b32_e32 v187 /*v699*/, 0x53, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x8848                                                ; 00ca4: s_set_vgpr_msb 0x8848
+    G1250_V_OR_B32_E32 1, S_LIT32, 155, 0x54                                   ; 00ca8: v_or_b32_e32 v1 /*v257*/, 0x54, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x4888                                                ; 00cb0: s_set_vgpr_msb 0x4888
+    G1250_V_OR_B32_E32 188, S_LIT32, 155, 0x55                                 ; 00cb4: v_or_b32_e32 v188 /*v700*/, 0x55, v155 /*v667*/
+    G1250_V_OR_B32_E32 189, S_LIT32, 155, 0x56                                 ; 00cbc: v_or_b32_e32 v189 /*v701*/, 0x56, v155 /*v667*/
+    G1250_V_OR_B32_E32 190, S_LIT32, 155, 0x57                                 ; 00cc4: v_or_b32_e32 v190 /*v702*/, 0x57, v155 /*v667*/
+    G1250_V_OR_B32_E32 140, S_LIT32, 155, 0x60                                 ; 00ccc: v_or_b32_e32 v140 /*v652*/, 0x60, v155 /*v667*/
+    G1250_V_OR_B32_E32 191, S_LIT32, 155, 0x61                                 ; 00cd4: v_or_b32_e32 v191 /*v703*/, 0x61, v155 /*v667*/
+    G1250_V_OR_B32_E32 192, S_LIT32, 155, 0x62                                 ; 00cdc: v_or_b32_e32 v192 /*v704*/, 0x62, v155 /*v667*/
+    G1250_V_OR_B32_E32 193, S_LIT32, 155, 0x63                                 ; 00ce4: v_or_b32_e32 v193 /*v705*/, 0x63, v155 /*v667*/
+    G1250_V_OR_B32_E32 139, S_LIT32, 155, 0x64                                 ; 00cec: v_or_b32_e32 v139 /*v651*/, 0x64, v155 /*v667*/
+    G1250_V_OR_B32_E32 194, S_LIT32, 155, 0x65                                 ; 00cf4: v_or_b32_e32 v194 /*v706*/, 0x65, v155 /*v667*/
+    G1250_V_OR_B32_E32 195, S_LIT32, 155, 0x66                                 ; 00cfc: v_or_b32_e32 v195 /*v707*/, 0x66, v155 /*v667*/
+    G1250_V_OR_B32_E32 196, S_LIT32, 155, 0x67                                 ; 00d04: v_or_b32_e32 v196 /*v708*/, 0x67, v155 /*v667*/
+    G1250_V_OR_B32_E32 138, S_LIT32, 155, 0x70                                 ; 00d0c: v_or_b32_e32 v138 /*v650*/, 0x70, v155 /*v667*/
+    G1250_V_OR_B32_E32 197, S_LIT32, 155, 0x71                                 ; 00d14: v_or_b32_e32 v197 /*v709*/, 0x71, v155 /*v667*/
+    G1250_V_OR_B32_E32 198, S_LIT32, 155, 0x72                                 ; 00d1c: v_or_b32_e32 v198 /*v710*/, 0x72, v155 /*v667*/
+    G1250_V_OR_B32_E32 199, S_LIT32, 155, 0x73                                 ; 00d24: v_or_b32_e32 v199 /*v711*/, 0x73, v155 /*v667*/
+    G1250_V_OR_B32_E32 141, S_LIT32, 155, 0x74                                 ; 00d2c: v_or_b32_e32 v141 /*v653*/, 0x74, v155 /*v667*/
+    G1250_V_OR_B32_E32 200, S_LIT32, 155, 0x75                                 ; 00d34: v_or_b32_e32 v200 /*v712*/, 0x75, v155 /*v667*/
+    G1250_V_OR_B32_E32 201, S_LIT32, 155, 0x76                                 ; 00d3c: v_or_b32_e32 v201 /*v713*/, 0x76, v155 /*v667*/
+    G1250_V_OR_B32_E32 202, S_LIT32, 155, 0x77                                 ; 00d44: v_or_b32_e32 v202 /*v714*/, 0x77, v155 /*v667*/
+    G1250_V_MOV_B32_E32 151, S_LIT32, 0xff800000                               ; 00d4c: v_mov_b32_e32 v151 /*v663*/, 0xff800000
+    G1250_S_SET_VGPR_MSB 0x8800                                                ; 00d54: s_set_vgpr_msb 0x8800
+    G1250_V_DUAL3 VOPD3_MOV_B32, 252, R_F1, 0, 0, VOPD3_MOV_B32, 242, R_IMM(0), 0, 0 ; 00d58: v_dual_mov_b32 v252, 1.0 :: v_dual_mov_b32 v242, 0
+    G1250_S_ADD_CO_I32 1, 11, R_NEG(6)                                         ; 00d64: s_add_co_i32 s1, s11, -6
+    G1250_S_MUL_F32 100, 12, S_LIT32, 0x3e0293ee                               ; 00d68: s_mul_f32 s100, s12, 0x3e0293ee
+    G1250_S_MOV_B32 80, R_IMM(1)                                               ; 00d70: s_mov_b32 s80, 1
+    G1250_S_MOV_B32 93, R_IMM(2)                                               ; 00d74: s_mov_b32 s93, 2
+    G1250_S_SUB_CO_I32 2, 8, 94                                                ; 00d78: s_sub_co_i32 s2, s8, s94
+    G1250_S_MOV_B32 84, R_IMM(0)                                               ; 00d7c: s_mov_b32 s84, 0
+    G1250_S_MOV_B32 103, S_LIT32, 0x76543210                                   ; 00d80: s_mov_b32 s103, 0x76543210
+    G1250_S_ASHR_I32 3, 1, R_IMM(31)                                           ; 00d88: s_ashr_i32 s3, s1, 31
+    G1250_S_ADD_CO_I32 7, 2, R_IMM(2)                                          ; 00d8c: s_add_co_i32 s7, s2, 2
+    G1250_S_MOV_B32 102, 84                                                    ; 00d90: s_mov_b32 s102, s84
+    G1250_S_LSHR_B32 2, 3, R_IMM(25)                                           ; 00d94: s_lshr_b32 s2, s3, 25
+    G1250_S_SET_VGPR_MSB 0x88                                                  ; 00d98: s_set_vgpr_msb 0x88
+    G1250_V_DUAL VOPD_MOV_B32, 150, S_LIT32, 0, VOPD_MOV_B32, 153, S_LIT32, 0, 0xff800000 ; 00d9c: v_dual_mov_b32 v150 /*v662*/, 0xff800000 :: v_dual_mov_b32 v153 /*v665*/, 0xff800000
+    G1250_V_DUAL VOPD_MOV_B32, 152, S_LIT32, 0, VOPD_ADD_NC_U32, 203, 1, 154, 0xff800000 ; 00da8: v_dual_mov_b32 v152 /*v664*/, 0xff800000 :: v_dual_add_nc_u32 v203 /*v715*/, s1, v154 /*v666*/
+    G1250_S_SET_VGPR_MSB 0x8880                                                ; 00db4: s_set_vgpr_msb 0x8880
+    G1250_V_ADD_NC_U32_E32 204, R_IMM(0), 2                                    ; 00db8: v_add_nc_u32_e32 v204 /*v716*/, 0, v2
+    G1250_S_SET_VGPR_MSB 0x8000                                                ; 00dbc: s_set_vgpr_msb 0x8000
+    G1250_V_DUAL VOPD_MOV_B32, 243, R_VSRC(242), 0, VOPD_MOV_B32, 244, R_VSRC(242), 0 ; 00dc0: v_dual_mov_b32 v243, v242 :: v_dual_mov_b32 v244, v242
+    G1250_V_DUAL VOPD_MOV_B32, 245, R_VSRC(242), 0, VOPD_MOV_B32, 246, R_VSRC(242), 0 ; 00dc8: v_dual_mov_b32 v245, v242 :: v_dual_mov_b32 v246, v242
+    G1250_V_DUAL VOPD_MOV_B32, 247, R_VSRC(242), 0, VOPD_MOV_B32, 248, R_VSRC(242), 0 ; 00dd0: v_dual_mov_b32 v247, v242 :: v_dual_mov_b32 v248, v242
+    G1250_V_MOV_B32_E32 249, R_VSRC(242)                                       ; 00dd8: v_mov_b32_e32 v249, v242
+    G1250_S_MOV_B32 101, 100                                                   ; 00ddc: s_mov_b32 s101, s100
+    G1250_S_ADD_CO_I32 1, 1, 2                                                 ; 00de0: s_add_co_i32 s1, s1, s2
+    G1250_V_MOV_B32_E32 226, R_VSRC(242)                                       ; 00de4: v_mov_b32_e32 v226, v242
+    G1250_S_ASHR_I32 1, 1, R_IMM(7)                                            ; 00de8: s_ashr_i32 s1, s1, 7
+    G1250_V_MOV_B32_E32 227, R_VSRC(242)                                       ; 00dec: v_mov_b32_e32 v227, v242
+    G1250_S_MIN_I32 1, 1, 8                                                    ; 00df0: s_min_i32 s1, s1, s8
+    G1250_V_DUAL VOPD_MOV_B32, 228, R_VSRC(242), 0, VOPD_MOV_B32, 229, R_VSRC(242), 0 ; 00df4: v_dual_mov_b32 v228, v242 :: v_dual_mov_b32 v229, v242
+    G1250_V_DUAL VOPD_MOV_B32, 230, R_VSRC(242), 0, VOPD_MOV_B32, 231, R_VSRC(242), 0 ; 00dfc: v_dual_mov_b32 v230, v242 :: v_dual_mov_b32 v231, v242
+    G1250_V_DUAL VOPD_MOV_B32, 232, R_VSRC(242), 0, VOPD_MOV_B32, 233, R_VSRC(242), 0 ; 00e04: v_dual_mov_b32 v232, v242 :: v_dual_mov_b32 v233, v242
+    G1250_V_DUAL VOPD_MOV_B32, 210, R_VSRC(242), 0, VOPD_MOV_B32, 211, R_VSRC(242), 0 ; 00e0c: v_dual_mov_b32 v210, v242 :: v_dual_mov_b32 v211, v242
+    G1250_V_DUAL VOPD_MOV_B32, 212, R_VSRC(242), 0, VOPD_MOV_B32, 213, R_VSRC(242), 0 ; 00e14: v_dual_mov_b32 v212, v242 :: v_dual_mov_b32 v213, v242
+    G1250_V_DUAL VOPD_MOV_B32, 214, R_VSRC(242), 0, VOPD_MOV_B32, 215, R_VSRC(242), 0 ; 00e1c: v_dual_mov_b32 v214, v242 :: v_dual_mov_b32 v215, v242
+    G1250_V_DUAL VOPD_MOV_B32, 216, R_VSRC(242), 0, VOPD_MOV_B32, 217, R_VSRC(242), 0 ; 00e24: v_dual_mov_b32 v216, v242 :: v_dual_mov_b32 v217, v242
+    G1250_V_DUAL VOPD_MOV_B32, 194, R_VSRC(242), 0, VOPD_MOV_B32, 195, R_VSRC(242), 0 ; 00e2c: v_dual_mov_b32 v194, v242 :: v_dual_mov_b32 v195, v242
+    G1250_V_DUAL VOPD_MOV_B32, 196, R_VSRC(242), 0, VOPD_MOV_B32, 197, R_VSRC(242), 0 ; 00e34: v_dual_mov_b32 v196, v242 :: v_dual_mov_b32 v197, v242
+    G1250_V_DUAL VOPD_MOV_B32, 198, R_VSRC(242), 0, VOPD_MOV_B32, 199, R_VSRC(242), 0 ; 00e3c: v_dual_mov_b32 v198, v242 :: v_dual_mov_b32 v199, v242
+    G1250_V_DUAL VOPD_MOV_B32, 200, R_VSRC(242), 0, VOPD_MOV_B32, 201, R_VSRC(242), 0 ; 00e44: v_dual_mov_b32 v200, v242 :: v_dual_mov_b32 v201, v242
+    G1250_V_DUAL VOPD_MOV_B32, 178, R_VSRC(242), 0, VOPD_MOV_B32, 179, R_VSRC(242), 0 ; 00e4c: v_dual_mov_b32 v178, v242 :: v_dual_mov_b32 v179, v242
+    G1250_V_DUAL VOPD_MOV_B32, 180, R_VSRC(242), 0, VOPD_MOV_B32, 181, R_VSRC(242), 0 ; 00e54: v_dual_mov_b32 v180, v242 :: v_dual_mov_b32 v181, v242
+    G1250_V_DUAL VOPD_MOV_B32, 182, R_VSRC(242), 0, VOPD_MOV_B32, 183, R_VSRC(242), 0 ; 00e5c: v_dual_mov_b32 v182, v242 :: v_dual_mov_b32 v183, v242
+    G1250_V_DUAL VOPD_MOV_B32, 184, R_VSRC(242), 0, VOPD_MOV_B32, 185, R_VSRC(242), 0 ; 00e64: v_dual_mov_b32 v184, v242 :: v_dual_mov_b32 v185, v242
+    G1250_V_DUAL VOPD_MOV_B32, 162, R_VSRC(242), 0, VOPD_MOV_B32, 163, R_VSRC(242), 0 ; 00e6c: v_dual_mov_b32 v162, v242 :: v_dual_mov_b32 v163, v242
+    G1250_V_DUAL VOPD_MOV_B32, 164, R_VSRC(242), 0, VOPD_MOV_B32, 165, R_VSRC(242), 0 ; 00e74: v_dual_mov_b32 v164, v242 :: v_dual_mov_b32 v165, v242
+    G1250_V_DUAL VOPD_MOV_B32, 166, R_VSRC(242), 0, VOPD_MOV_B32, 167, R_VSRC(242), 0 ; 00e7c: v_dual_mov_b32 v166, v242 :: v_dual_mov_b32 v167, v242
+    G1250_V_DUAL VOPD_MOV_B32, 168, R_VSRC(242), 0, VOPD_MOV_B32, 169, R_VSRC(242), 0 ; 00e84: v_dual_mov_b32 v168, v242 :: v_dual_mov_b32 v169, v242
+    G1250_V_DUAL VOPD_MOV_B32, 146, R_VSRC(242), 0, VOPD_MOV_B32, 147, R_VSRC(242), 0 ; 00e8c: v_dual_mov_b32 v146, v242 :: v_dual_mov_b32 v147, v242
+    G1250_V_DUAL VOPD_MOV_B32, 148, R_VSRC(242), 0, VOPD_MOV_B32, 149, R_VSRC(242), 0 ; 00e94: v_dual_mov_b32 v148, v242 :: v_dual_mov_b32 v149, v242
+    G1250_V_DUAL VOPD_MOV_B32, 150, R_VSRC(242), 0, VOPD_MOV_B32, 151, R_VSRC(242), 0 ; 00e9c: v_dual_mov_b32 v150, v242 :: v_dual_mov_b32 v151, v242
+    G1250_V_DUAL VOPD_MOV_B32, 152, R_VSRC(242), 0, VOPD_MOV_B32, 153, R_VSRC(242), 0 ; 00ea4: v_dual_mov_b32 v152, v242 :: v_dual_mov_b32 v153, v242
+    G1250_V_DUAL VOPD_MOV_B32, 130, R_VSRC(242), 0, VOPD_MOV_B32, 131, R_VSRC(242), 0 ; 00eac: v_dual_mov_b32 v130, v242 :: v_dual_mov_b32 v131, v242
+    G1250_V_DUAL VOPD_MOV_B32, 132, R_VSRC(242), 0, VOPD_MOV_B32, 133, R_VSRC(242), 0 ; 00eb4: v_dual_mov_b32 v132, v242 :: v_dual_mov_b32 v133, v242
+    G1250_V_DUAL VOPD_MOV_B32, 134, R_VSRC(242), 0, VOPD_MOV_B32, 135, R_VSRC(242), 0 ; 00ebc: v_dual_mov_b32 v134, v242 :: v_dual_mov_b32 v135, v242
+    G1250_V_DUAL VOPD_MOV_B32, 136, R_VSRC(242), 0, VOPD_MOV_B32, 137, R_VSRC(242), 0 ; 00ec4: v_dual_mov_b32 v136, v242 :: v_dual_mov_b32 v137, v242
+    G1250_V_DUAL VOPD_MOV_B32, 66, R_VSRC(242), 0, VOPD_MOV_B32, 67, R_VSRC(242), 0 ; 00ecc: v_dual_mov_b32 v66, v242 :: v_dual_mov_b32 v67, v242
+    G1250_V_DUAL VOPD_MOV_B32, 68, R_VSRC(242), 0, VOPD_MOV_B32, 69, R_VSRC(242), 0 ; 00ed4: v_dual_mov_b32 v68, v242 :: v_dual_mov_b32 v69, v242
+    G1250_V_DUAL VOPD_MOV_B32, 70, R_VSRC(242), 0, VOPD_MOV_B32, 71, R_VSRC(242), 0 ; 00edc: v_dual_mov_b32 v70, v242 :: v_dual_mov_b32 v71, v242
+    G1250_V_DUAL VOPD_MOV_B32, 72, R_VSRC(242), 0, VOPD_MOV_B32, 73, R_VSRC(242), 0 ; 00ee4: v_dual_mov_b32 v72, v242 :: v_dual_mov_b32 v73, v242
+    G1250_V_DUAL VOPD_MOV_B32, 74, R_VSRC(242), 0, VOPD_MOV_B32, 75, R_VSRC(242), 0 ; 00eec: v_dual_mov_b32 v74, v242 :: v_dual_mov_b32 v75, v242
+    G1250_V_DUAL VOPD_MOV_B32, 76, R_VSRC(242), 0, VOPD_MOV_B32, 77, R_VSRC(242), 0 ; 00ef4: v_dual_mov_b32 v76, v242 :: v_dual_mov_b32 v77, v242
+    G1250_V_DUAL VOPD_MOV_B32, 78, R_VSRC(242), 0, VOPD_MOV_B32, 79, R_VSRC(242), 0 ; 00efc: v_dual_mov_b32 v78, v242 :: v_dual_mov_b32 v79, v242
+    G1250_V_DUAL VOPD_MOV_B32, 80, R_VSRC(242), 0, VOPD_MOV_B32, 81, R_VSRC(242), 0 ; 00f04: v_dual_mov_b32 v80, v242 :: v_dual_mov_b32 v81, v242
+    G1250_V_DUAL VOPD_MOV_B32, 82, R_VSRC(242), 0, VOPD_MOV_B32, 83, R_VSRC(242), 0 ; 00f0c: v_dual_mov_b32 v82, v242 :: v_dual_mov_b32 v83, v242
+    G1250_V_DUAL VOPD_MOV_B32, 84, R_VSRC(242), 0, VOPD_MOV_B32, 85, R_VSRC(242), 0 ; 00f14: v_dual_mov_b32 v84, v242 :: v_dual_mov_b32 v85, v242
+    G1250_V_DUAL VOPD_MOV_B32, 86, R_VSRC(242), 0, VOPD_MOV_B32, 87, R_VSRC(242), 0 ; 00f1c: v_dual_mov_b32 v86, v242 :: v_dual_mov_b32 v87, v242
+    G1250_V_DUAL VOPD_MOV_B32, 88, R_VSRC(242), 0, VOPD_MOV_B32, 89, R_VSRC(242), 0 ; 00f24: v_dual_mov_b32 v88, v242 :: v_dual_mov_b32 v89, v242
+    G1250_V_DUAL VOPD_MOV_B32, 90, R_VSRC(242), 0, VOPD_MOV_B32, 91, R_VSRC(242), 0 ; 00f2c: v_dual_mov_b32 v90, v242 :: v_dual_mov_b32 v91, v242
+    G1250_V_DUAL VOPD_MOV_B32, 92, R_VSRC(242), 0, VOPD_MOV_B32, 93, R_VSRC(242), 0 ; 00f34: v_dual_mov_b32 v92, v242 :: v_dual_mov_b32 v93, v242
+    G1250_V_DUAL VOPD_MOV_B32, 94, R_VSRC(242), 0, VOPD_MOV_B32, 95, R_VSRC(242), 0 ; 00f3c: v_dual_mov_b32 v94, v242 :: v_dual_mov_b32 v95, v242
+    G1250_V_DUAL VOPD_MOV_B32, 96, R_VSRC(242), 0, VOPD_MOV_B32, 97, R_VSRC(242), 0 ; 00f44: v_dual_mov_b32 v96, v242 :: v_dual_mov_b32 v97, v242
+    G1250_V_DUAL VOPD_MOV_B32, 98, R_VSRC(242), 0, VOPD_MOV_B32, 99, R_VSRC(242), 0 ; 00f4c: v_dual_mov_b32 v98, v242 :: v_dual_mov_b32 v99, v242
+    G1250_V_DUAL VOPD_MOV_B32, 100, R_VSRC(242), 0, VOPD_MOV_B32, 101, R_VSRC(242), 0 ; 00f54: v_dual_mov_b32 v100, v242 :: v_dual_mov_b32 v101, v242
+    G1250_V_DUAL VOPD_MOV_B32, 102, R_VSRC(242), 0, VOPD_MOV_B32, 103, R_VSRC(242), 0 ; 00f5c: v_dual_mov_b32 v102, v242 :: v_dual_mov_b32 v103, v242
+    G1250_V_DUAL VOPD_MOV_B32, 104, R_VSRC(242), 0, VOPD_MOV_B32, 105, R_VSRC(242), 0 ; 00f64: v_dual_mov_b32 v104, v242 :: v_dual_mov_b32 v105, v242
+    G1250_V_DUAL VOPD_MOV_B32, 106, R_VSRC(242), 0, VOPD_MOV_B32, 107, R_VSRC(242), 0 ; 00f6c: v_dual_mov_b32 v106, v242 :: v_dual_mov_b32 v107, v242
+    G1250_V_DUAL VOPD_MOV_B32, 108, R_VSRC(242), 0, VOPD_MOV_B32, 109, R_VSRC(242), 0 ; 00f74: v_dual_mov_b32 v108, v242 :: v_dual_mov_b32 v109, v242
+    G1250_V_DUAL VOPD_MOV_B32, 110, R_VSRC(242), 0, VOPD_MOV_B32, 111, R_VSRC(242), 0 ; 00f7c: v_dual_mov_b32 v110, v242 :: v_dual_mov_b32 v111, v242
+    G1250_V_DUAL VOPD_MOV_B32, 112, R_VSRC(242), 0, VOPD_MOV_B32, 113, R_VSRC(242), 0 ; 00f84: v_dual_mov_b32 v112, v242 :: v_dual_mov_b32 v113, v242
+    G1250_V_DUAL VOPD_MOV_B32, 114, R_VSRC(242), 0, VOPD_MOV_B32, 115, R_VSRC(242), 0 ; 00f8c: v_dual_mov_b32 v114, v242 :: v_dual_mov_b32 v115, v242
+    G1250_S_WAIT_ALU 0xff83                                                    ; 00f94: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_DUAL VOPD_MOV_B32, 116, R_VSRC(242), 0, VOPD_MOV_B32, 117, R_VSRC(242), 0 ; 00f98: v_dual_mov_b32 v116, v242 :: v_dual_mov_b32 v117, v242
+    G1250_V_DUAL VOPD_MOV_B32, 118, R_VSRC(242), 0, VOPD_MOV_B32, 119, R_VSRC(242), 0 ; 00fa0: v_dual_mov_b32 v118, v242 :: v_dual_mov_b32 v119, v242
+    G1250_V_DUAL VOPD_MOV_B32, 120, R_VSRC(242), 0, VOPD_MOV_B32, 121, R_VSRC(242), 0 ; 00fa8: v_dual_mov_b32 v120, v242 :: v_dual_mov_b32 v121, v242
+    G1250_V_DUAL VOPD_MOV_B32, 122, R_VSRC(242), 0, VOPD_MOV_B32, 123, R_VSRC(242), 0 ; 00fb0: v_dual_mov_b32 v122, v242 :: v_dual_mov_b32 v123, v242
+    G1250_V_DUAL VOPD_MOV_B32, 124, R_VSRC(242), 0, VOPD_MOV_B32, 125, R_VSRC(242), 0 ; 00fb8: v_dual_mov_b32 v124, v242 :: v_dual_mov_b32 v125, v242
+    G1250_V_DUAL VOPD_MOV_B32, 126, R_VSRC(242), 0, VOPD_MOV_B32, 127, R_VSRC(242), 0 ; 00fc0: v_dual_mov_b32 v126, v242 :: v_dual_mov_b32 v127, v242
+    G1250_V_DUAL VOPD_MOV_B32, 128, R_VSRC(242), 0, VOPD_MOV_B32, 129, R_VSRC(242), 0 ; 00fc8: v_dual_mov_b32 v128, v242 :: v_dual_mov_b32 v129, v242
+    G1250_V_DUAL VOPD_MOV_B32, 138, R_VSRC(242), 0, VOPD_MOV_B32, 139, R_VSRC(242), 0 ; 00fd0: v_dual_mov_b32 v138, v242 :: v_dual_mov_b32 v139, v242
+    G1250_V_DUAL VOPD_MOV_B32, 140, R_VSRC(242), 0, VOPD_MOV_B32, 141, R_VSRC(242), 0 ; 00fd8: v_dual_mov_b32 v140, v242 :: v_dual_mov_b32 v141, v242
+    G1250_V_DUAL VOPD_MOV_B32, 142, R_VSRC(242), 0, VOPD_MOV_B32, 143, R_VSRC(242), 0 ; 00fe0: v_dual_mov_b32 v142, v242 :: v_dual_mov_b32 v143, v242
+    G1250_V_DUAL VOPD_MOV_B32, 144, R_VSRC(242), 0, VOPD_MOV_B32, 145, R_VSRC(242), 0 ; 00fe8: v_dual_mov_b32 v144, v242 :: v_dual_mov_b32 v145, v242
+    G1250_V_DUAL VOPD_MOV_B32, 154, R_VSRC(242), 0, VOPD_MOV_B32, 155, R_VSRC(242), 0 ; 00ff0: v_dual_mov_b32 v154, v242 :: v_dual_mov_b32 v155, v242
+    G1250_V_DUAL VOPD_MOV_B32, 156, R_VSRC(242), 0, VOPD_MOV_B32, 157, R_VSRC(242), 0 ; 00ff8: v_dual_mov_b32 v156, v242 :: v_dual_mov_b32 v157, v242
+    G1250_V_DUAL VOPD_MOV_B32, 158, R_VSRC(242), 0, VOPD_MOV_B32, 159, R_VSRC(242), 0 ; 01000: v_dual_mov_b32 v158, v242 :: v_dual_mov_b32 v159, v242
+    G1250_V_DUAL VOPD_MOV_B32, 160, R_VSRC(242), 0, VOPD_MOV_B32, 161, R_VSRC(242), 0 ; 01008: v_dual_mov_b32 v160, v242 :: v_dual_mov_b32 v161, v242
+    G1250_V_DUAL VOPD_MOV_B32, 170, R_VSRC(242), 0, VOPD_MOV_B32, 171, R_VSRC(242), 0 ; 01010: v_dual_mov_b32 v170, v242 :: v_dual_mov_b32 v171, v242
+    G1250_V_DUAL VOPD_MOV_B32, 172, R_VSRC(242), 0, VOPD_MOV_B32, 173, R_VSRC(242), 0 ; 01018: v_dual_mov_b32 v172, v242 :: v_dual_mov_b32 v173, v242
+    G1250_V_DUAL VOPD_MOV_B32, 174, R_VSRC(242), 0, VOPD_MOV_B32, 175, R_VSRC(242), 0 ; 01020: v_dual_mov_b32 v174, v242 :: v_dual_mov_b32 v175, v242
+    G1250_V_DUAL VOPD_MOV_B32, 176, R_VSRC(242), 0, VOPD_MOV_B32, 177, R_VSRC(242), 0 ; 01028: v_dual_mov_b32 v176, v242 :: v_dual_mov_b32 v177, v242
+    G1250_V_DUAL VOPD_MOV_B32, 186, R_VSRC(242), 0, VOPD_MOV_B32, 187, R_VSRC(242), 0 ; 01030: v_dual_mov_b32 v186, v242 :: v_dual_mov_b32 v187, v242
+    G1250_V_DUAL VOPD_MOV_B32, 188, R_VSRC(242), 0, VOPD_MOV_B32, 189, R_VSRC(242), 0 ; 01038: v_dual_mov_b32 v188, v242 :: v_dual_mov_b32 v189, v242
+    G1250_V_DUAL VOPD_MOV_B32, 190, R_VSRC(242), 0, VOPD_MOV_B32, 191, R_VSRC(242), 0 ; 01040: v_dual_mov_b32 v190, v242 :: v_dual_mov_b32 v191, v242
+    G1250_V_DUAL VOPD_MOV_B32, 192, R_VSRC(242), 0, VOPD_MOV_B32, 193, R_VSRC(242), 0 ; 01048: v_dual_mov_b32 v192, v242 :: v_dual_mov_b32 v193, v242
+    G1250_V_DUAL VOPD_MOV_B32, 202, R_VSRC(242), 0, VOPD_MOV_B32, 203, R_VSRC(242), 0 ; 01050: v_dual_mov_b32 v202, v242 :: v_dual_mov_b32 v203, v242
+    G1250_V_DUAL VOPD_MOV_B32, 204, R_VSRC(242), 0, VOPD_MOV_B32, 205, R_VSRC(242), 0 ; 01058: v_dual_mov_b32 v204, v242 :: v_dual_mov_b32 v205, v242
+    G1250_V_DUAL VOPD_MOV_B32, 206, R_VSRC(242), 0, VOPD_MOV_B32, 207, R_VSRC(242), 0 ; 01060: v_dual_mov_b32 v206, v242 :: v_dual_mov_b32 v207, v242
+    G1250_V_DUAL VOPD_MOV_B32, 208, R_VSRC(242), 0, VOPD_MOV_B32, 209, R_VSRC(242), 0 ; 01068: v_dual_mov_b32 v208, v242 :: v_dual_mov_b32 v209, v242
+    G1250_V_DUAL VOPD_MOV_B32, 218, R_VSRC(242), 0, VOPD_MOV_B32, 219, R_VSRC(242), 0 ; 01070: v_dual_mov_b32 v218, v242 :: v_dual_mov_b32 v219, v242
+    G1250_V_DUAL VOPD_MOV_B32, 220, R_VSRC(242), 0, VOPD_MOV_B32, 221, R_VSRC(242), 0 ; 01078: v_dual_mov_b32 v220, v242 :: v_dual_mov_b32 v221, v242
+    G1250_V_DUAL VOPD_MOV_B32, 222, R_VSRC(242), 0, VOPD_MOV_B32, 223, R_VSRC(242), 0 ; 01080: v_dual_mov_b32 v222, v242 :: v_dual_mov_b32 v223, v242
+    G1250_V_DUAL VOPD_MOV_B32, 224, R_VSRC(242), 0, VOPD_MOV_B32, 225, R_VSRC(242), 0 ; 01088: v_dual_mov_b32 v224, v242 :: v_dual_mov_b32 v225, v242
+    G1250_V_DUAL VOPD_MOV_B32, 234, R_VSRC(242), 0, VOPD_MOV_B32, 235, R_VSRC(242), 0 ; 01090: v_dual_mov_b32 v234, v242 :: v_dual_mov_b32 v235, v242
+    G1250_V_DUAL VOPD_MOV_B32, 236, R_VSRC(242), 0, VOPD_MOV_B32, 237, R_VSRC(242), 0 ; 01098: v_dual_mov_b32 v236, v242 :: v_dual_mov_b32 v237, v242
+    G1250_V_DUAL VOPD_MOV_B32, 238, R_VSRC(242), 0, VOPD_MOV_B32, 239, R_VSRC(242), 0 ; 010a0: v_dual_mov_b32 v238, v242 :: v_dual_mov_b32 v239, v242
+    G1250_V_DUAL VOPD_MOV_B32, 240, R_VSRC(242), 0, VOPD_MOV_B32, 241, R_VSRC(242), 0 ; 010a8: v_dual_mov_b32 v240, v242 :: v_dual_mov_b32 v241, v242
+    G1250_S_SET_VGPR_MSB 0x40                                                  ; 010b0: s_set_vgpr_msb 64
+    G1250_V_DUAL VOPD_MOV_B32, 2, R_VSRC(242), 0, VOPD_MOV_B32, 3, R_VSRC(242), 0 ; 010b4: v_dual_mov_b32 v2 /*v258*/, v242 :: v_dual_mov_b32 v3 /*v259*/, v242
+    G1250_V_DUAL VOPD_MOV_B32, 4, R_VSRC(242), 0, VOPD_MOV_B32, 5, R_VSRC(242), 0 ; 010bc: v_dual_mov_b32 v4 /*v260*/, v242 :: v_dual_mov_b32 v5 /*v261*/, v242
+    G1250_V_DUAL VOPD_MOV_B32, 6, R_VSRC(242), 0, VOPD_MOV_B32, 7, R_VSRC(242), 0 ; 010c4: v_dual_mov_b32 v6 /*v262*/, v242 :: v_dual_mov_b32 v7 /*v263*/, v242
+    G1250_V_DUAL VOPD_MOV_B32, 8, R_VSRC(242), 0, VOPD_MOV_B32, 9, R_VSRC(242), 0 ; 010cc: v_dual_mov_b32 v8 /*v264*/, v242 :: v_dual_mov_b32 v9 /*v265*/, v242
+    G1250_S_SET_VGPR_MSB 0x4000                                                ; 010d4: s_set_vgpr_msb 0x4000
+    G1250_V_DUAL VOPD_MOV_B32, 58, R_VSRC(242), 0, VOPD_MOV_B32, 59, R_VSRC(242), 0 ; 010d8: v_dual_mov_b32 v58, v242 :: v_dual_mov_b32 v59, v242
+    G1250_V_DUAL VOPD_MOV_B32, 60, R_VSRC(242), 0, VOPD_MOV_B32, 61, R_VSRC(242), 0 ; 010e0: v_dual_mov_b32 v60, v242 :: v_dual_mov_b32 v61, v242
+    G1250_V_DUAL VOPD_MOV_B32, 62, R_VSRC(242), 0, VOPD_MOV_B32, 63, R_VSRC(242), 0 ; 010e8: v_dual_mov_b32 v62, v242 :: v_dual_mov_b32 v63, v242
+    G1250_V_DUAL VOPD_MOV_B32, 64, R_VSRC(242), 0, VOPD_MOV_B32, 65, R_VSRC(242), 0 ; 010f0: v_dual_mov_b32 v64, v242 :: v_dual_mov_b32 v65, v242
+    G1250_V_DUAL VOPD_MOV_B32, 50, R_VSRC(242), 0, VOPD_MOV_B32, 51, R_VSRC(242), 0 ; 010f8: v_dual_mov_b32 v50, v242 :: v_dual_mov_b32 v51, v242
+    G1250_V_DUAL VOPD_MOV_B32, 52, R_VSRC(242), 0, VOPD_MOV_B32, 53, R_VSRC(242), 0 ; 01100: v_dual_mov_b32 v52, v242 :: v_dual_mov_b32 v53, v242
+    G1250_V_DUAL VOPD_MOV_B32, 54, R_VSRC(242), 0, VOPD_MOV_B32, 55, R_VSRC(242), 0 ; 01108: v_dual_mov_b32 v54, v242 :: v_dual_mov_b32 v55, v242
+    G1250_V_DUAL VOPD_MOV_B32, 56, R_VSRC(242), 0, VOPD_MOV_B32, 57, R_VSRC(242), 0 ; 01110: v_dual_mov_b32 v56, v242 :: v_dual_mov_b32 v57, v242
+    G1250_V_DUAL VOPD_MOV_B32, 42, R_VSRC(242), 0, VOPD_MOV_B32, 43, R_VSRC(242), 0 ; 01118: v_dual_mov_b32 v42, v242 :: v_dual_mov_b32 v43, v242
+    G1250_V_DUAL VOPD_MOV_B32, 44, R_VSRC(242), 0, VOPD_MOV_B32, 45, R_VSRC(242), 0 ; 01120: v_dual_mov_b32 v44, v242 :: v_dual_mov_b32 v45, v242
+    G1250_V_DUAL VOPD_MOV_B32, 46, R_VSRC(242), 0, VOPD_MOV_B32, 47, R_VSRC(242), 0 ; 01128: v_dual_mov_b32 v46, v242 :: v_dual_mov_b32 v47, v242
+    G1250_V_DUAL VOPD_MOV_B32, 48, R_VSRC(242), 0, VOPD_MOV_B32, 49, R_VSRC(242), 0 ; 01130: v_dual_mov_b32 v48, v242 :: v_dual_mov_b32 v49, v242
+    G1250_V_DUAL VOPD_MOV_B32, 34, R_VSRC(242), 0, VOPD_MOV_B32, 35, R_VSRC(242), 0 ; 01138: v_dual_mov_b32 v34, v242 :: v_dual_mov_b32 v35, v242
+    G1250_V_DUAL VOPD_MOV_B32, 36, R_VSRC(242), 0, VOPD_MOV_B32, 37, R_VSRC(242), 0 ; 01140: v_dual_mov_b32 v36, v242 :: v_dual_mov_b32 v37, v242
+    G1250_V_DUAL VOPD_MOV_B32, 38, R_VSRC(242), 0, VOPD_MOV_B32, 39, R_VSRC(242), 0 ; 01148: v_dual_mov_b32 v38, v242 :: v_dual_mov_b32 v39, v242
+    G1250_V_DUAL VOPD_MOV_B32, 40, R_VSRC(242), 0, VOPD_MOV_B32, 41, R_VSRC(242), 0 ; 01150: v_dual_mov_b32 v40, v242 :: v_dual_mov_b32 v41, v242
+    G1250_V_DUAL VOPD_MOV_B32, 26, R_VSRC(242), 0, VOPD_MOV_B32, 27, R_VSRC(242), 0 ; 01158: v_dual_mov_b32 v26, v242 :: v_dual_mov_b32 v27, v242
+    G1250_V_DUAL VOPD_MOV_B32, 28, R_VSRC(242), 0, VOPD_MOV_B32, 29, R_VSRC(242), 0 ; 01160: v_dual_mov_b32 v28, v242 :: v_dual_mov_b32 v29, v242
+    G1250_V_DUAL VOPD_MOV_B32, 30, R_VSRC(242), 0, VOPD_MOV_B32, 31, R_VSRC(242), 0 ; 01168: v_dual_mov_b32 v30, v242 :: v_dual_mov_b32 v31, v242
+    G1250_V_DUAL VOPD_MOV_B32, 32, R_VSRC(242), 0, VOPD_MOV_B32, 33, R_VSRC(242), 0 ; 01170: v_dual_mov_b32 v32, v242 :: v_dual_mov_b32 v33, v242
+    G1250_V_DUAL VOPD_MOV_B32, 18, R_VSRC(242), 0, VOPD_MOV_B32, 19, R_VSRC(242), 0 ; 01178: v_dual_mov_b32 v18, v242 :: v_dual_mov_b32 v19, v242
+    G1250_V_DUAL VOPD_MOV_B32, 20, R_VSRC(242), 0, VOPD_MOV_B32, 21, R_VSRC(242), 0 ; 01180: v_dual_mov_b32 v20, v242 :: v_dual_mov_b32 v21, v242
+    G1250_V_DUAL VOPD_MOV_B32, 22, R_VSRC(242), 0, VOPD_MOV_B32, 23, R_VSRC(242), 0 ; 01188: v_dual_mov_b32 v22, v242 :: v_dual_mov_b32 v23, v242
+    G1250_V_DUAL VOPD_MOV_B32, 24, R_VSRC(242), 0, VOPD_MOV_B32, 25, R_VSRC(242), 0 ; 01190: v_dual_mov_b32 v24, v242 :: v_dual_mov_b32 v25, v242
+    G1250_V_DUAL VOPD_MOV_B32, 10, R_VSRC(242), 0, VOPD_MOV_B32, 11, R_VSRC(242), 0 ; 01198: v_dual_mov_b32 v10, v242 :: v_dual_mov_b32 v11, v242
+    G1250_V_DUAL VOPD_MOV_B32, 12, R_VSRC(242), 0, VOPD_MOV_B32, 13, R_VSRC(242), 0 ; 011a0: v_dual_mov_b32 v12, v242 :: v_dual_mov_b32 v13, v242
+    G1250_V_DUAL VOPD_MOV_B32, 14, R_VSRC(242), 0, VOPD_MOV_B32, 15, R_VSRC(242), 0 ; 011a8: v_dual_mov_b32 v14, v242 :: v_dual_mov_b32 v15, v242
+    G1250_V_DUAL VOPD_MOV_B32, 16, R_VSRC(242), 0, VOPD_MOV_B32, 17, R_VSRC(242), 0 ; 011b0: v_dual_mov_b32 v16, v242 :: v_dual_mov_b32 v17, v242
+    G1250_V_DUAL VOPD_MOV_B32, 2, R_VSRC(242), 0, VOPD_MOV_B32, 3, R_VSRC(242), 0 ; 011b8: v_dual_mov_b32 v2, v242 :: v_dual_mov_b32 v3, v242
+    G1250_V_DUAL VOPD_MOV_B32, 4, R_VSRC(242), 0, VOPD_MOV_B32, 5, R_VSRC(242), 0 ; 011c0: v_dual_mov_b32 v4, v242 :: v_dual_mov_b32 v5, v242
+    G1250_V_DUAL VOPD_MOV_B32, 6, R_VSRC(242), 0, VOPD_MOV_B32, 7, R_VSRC(242), 0 ; 011c8: v_dual_mov_b32 v6, v242 :: v_dual_mov_b32 v7, v242
+    G1250_V_DUAL VOPD_MOV_B32, 8, R_VSRC(242), 0, VOPD_MOV_B32, 9, R_VSRC(242), 0 ; 011d0: v_dual_mov_b32 v8, v242 :: v_dual_mov_b32 v9, v242
+    G1250_V_DUAL VOPD_MOV_B32, 253, R_VSRC(252), 0, VOPD_MOV_B32, 250, R_VSRC(252), 0 ; 011d8: v_dual_mov_b32 v253, v252 :: v_dual_mov_b32 v250, v252
+    G1250_V_MOV_B32_E32 251, R_VSRC(252)                                       ; 011e0: v_mov_b32_e32 v251, v252
+    G1250_S_SET_VGPR_MSB 0x88                                                  ; 011e4: s_set_vgpr_msb 0x88
+    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 205, R_IMM(2), 203, 0, VOPD3_ADD_NC_U32, 206, R_IMM(4), 203, 0 ; 011e8: v_dual_add_nc_u32 v205 /*v717*/, 2, v203 /*v715*/ :: v_dual_add_nc_u32 v206 /*v718*/, 4, v203 /*v715*/
+    G1250_V_ADD_NC_U32_E32 207, R_IMM(6), 203                                  ; 011f4: v_add_nc_u32_e32 v207 /*v719*/, 6, v203 /*v715*/
+    G1250_S_MAX_I32 8, 1, 94                                                   ; 011f8: s_max_i32 s8, s1, s94
+    G1250_S_SET_VGPR_MSB 0x8800                                                ; 011fc: s_set_vgpr_msb 0x8800
+    G1250_S_BRANCH L_03d6c                                                     ; 01200: s_branch 2778
+L_01204:
+    G1250_S_SET_VGPR_MSB 0x82                                                  ; 01204: s_set_vgpr_msb 0x82
+    G1250_V_DUAL VOPD_MOV_B32, 210, R_VSRC(153), 0, VOPD_MOV_B32, 211, R_VSRC(152), 0 ; 01208: v_dual_mov_b32 v210 /*v722*/, v153 /*v665*/ :: v_dual_mov_b32 v211 /*v723*/, v152 /*v664*/
+    G1250_V_DUAL VOPD_MOV_B32, 212, R_VSRC(151), 0, VOPD_MOV_B32, 213, R_VSRC(150), 0 ; 01210: v_dual_mov_b32 v212 /*v724*/, v151 /*v663*/ :: v_dual_mov_b32 v213 /*v725*/, v150 /*v662*/
+    G1250_S_ADD_CO_I32 93, 93, R_IMM(1)                                        ; 01218: s_add_co_i32 s93, s93, 1
+    G1250_V_MOV_B64_E32 214, 100                                               ; 0121c: v_mov_b64_e32 v[214:215] /*v[726:727]*/, s[100:101]
+    G1250_S_SET_VGPR_MSB 0x8246                                                ; 01220: s_set_vgpr_msb 0x8246
+    G1250_V_PK_MUL_F32 178, R_VSRC(214), R_VSRC(178), R_IMM(0), P_OPSEL_HI(7)  ; 01224: v_pk_mul_f32 v[178:179] /*v[434:435]*/, v[214:215] /*v[726:727]*/, v[178:179] /*v[434:435]*/
+    G1250_V_PK_MUL_F32 180, R_VSRC(214), R_VSRC(180), R_IMM(0), P_OPSEL_HI(7)  ; 0122c: v_pk_mul_f32 v[180:181] /*v[436:437]*/, v[214:215] /*v[726:727]*/, v[180:181] /*v[436:437]*/
+    G1250_V_PK_MUL_F32 182, R_VSRC(214), R_VSRC(182), R_IMM(0), P_OPSEL_HI(7)  ; 01234: v_pk_mul_f32 v[182:183] /*v[438:439]*/, v[214:215] /*v[726:727]*/, v[182:183] /*v[438:439]*/
+    G1250_V_PK_MUL_F32 184, R_VSRC(214), R_VSRC(184), R_IMM(0), P_OPSEL_HI(7)  ; 0123c: v_pk_mul_f32 v[184:185] /*v[440:441]*/, v[214:215] /*v[726:727]*/, v[184:185] /*v[440:441]*/
+    G1250_V_PK_MUL_F32 170, R_VSRC(214), R_VSRC(170), R_IMM(0), P_OPSEL_HI(7)  ; 01244: v_pk_mul_f32 v[170:171] /*v[426:427]*/, v[214:215] /*v[726:727]*/, v[170:171] /*v[426:427]*/
+    G1250_V_PK_MUL_F32 172, R_VSRC(214), R_VSRC(172), R_IMM(0), P_OPSEL_HI(7)  ; 0124c: v_pk_mul_f32 v[172:173] /*v[428:429]*/, v[214:215] /*v[726:727]*/, v[172:173] /*v[428:429]*/
+    G1250_V_PK_MUL_F32 174, R_VSRC(214), R_VSRC(174), R_IMM(0), P_OPSEL_HI(7)  ; 01254: v_pk_mul_f32 v[174:175] /*v[430:431]*/, v[214:215] /*v[726:727]*/, v[174:175] /*v[430:431]*/
+    G1250_V_PK_MUL_F32 176, R_VSRC(214), R_VSRC(176), R_IMM(0), P_OPSEL_HI(7)  ; 0125c: v_pk_mul_f32 v[176:177] /*v[432:433]*/, v[214:215] /*v[726:727]*/, v[176:177] /*v[432:433]*/
+    G1250_V_PK_MUL_F32 162, R_VSRC(214), R_VSRC(162), R_IMM(0), P_OPSEL_HI(7)  ; 01264: v_pk_mul_f32 v[162:163] /*v[418:419]*/, v[214:215] /*v[726:727]*/, v[162:163] /*v[418:419]*/
+    G1250_V_PK_MUL_F32 164, R_VSRC(214), R_VSRC(164), R_IMM(0), P_OPSEL_HI(7)  ; 0126c: v_pk_mul_f32 v[164:165] /*v[420:421]*/, v[214:215] /*v[726:727]*/, v[164:165] /*v[420:421]*/
+    G1250_V_PK_MUL_F32 166, R_VSRC(214), R_VSRC(166), R_IMM(0), P_OPSEL_HI(7)  ; 01274: v_pk_mul_f32 v[166:167] /*v[422:423]*/, v[214:215] /*v[726:727]*/, v[166:167] /*v[422:423]*/
+    G1250_V_PK_MUL_F32 168, R_VSRC(214), R_VSRC(168), R_IMM(0), P_OPSEL_HI(7)  ; 0127c: v_pk_mul_f32 v[168:169] /*v[424:425]*/, v[214:215] /*v[726:727]*/, v[168:169] /*v[424:425]*/
+    G1250_V_PK_MUL_F32 186, R_VSRC(214), R_VSRC(186), R_IMM(0), P_OPSEL_HI(7)  ; 01284: v_pk_mul_f32 v[186:187] /*v[442:443]*/, v[214:215] /*v[726:727]*/, v[186:187] /*v[442:443]*/
+    G1250_V_PK_MUL_F32 188, R_VSRC(214), R_VSRC(188), R_IMM(0), P_OPSEL_HI(7)  ; 0128c: v_pk_mul_f32 v[188:189] /*v[444:445]*/, v[214:215] /*v[726:727]*/, v[188:189] /*v[444:445]*/
+    G1250_V_PK_MUL_F32 190, R_VSRC(214), R_VSRC(190), R_IMM(0), P_OPSEL_HI(7)  ; 01294: v_pk_mul_f32 v[190:191] /*v[446:447]*/, v[214:215] /*v[726:727]*/, v[190:191] /*v[446:447]*/
+    G1250_V_PK_MUL_F32 192, R_VSRC(214), R_VSRC(192), R_IMM(0), P_OPSEL_HI(7)  ; 0129c: v_pk_mul_f32 v[192:193] /*v[448:449]*/, v[214:215] /*v[726:727]*/, v[192:193] /*v[448:449]*/
+    G1250_V_PK_MUL_F32 194, R_VSRC(214), R_VSRC(194), R_IMM(0), P_OPSEL_HI(7)  ; 012a4: v_pk_mul_f32 v[194:195] /*v[450:451]*/, v[214:215] /*v[726:727]*/, v[194:195] /*v[450:451]*/
+    G1250_V_PK_MUL_F32 196, R_VSRC(214), R_VSRC(196), R_IMM(0), P_OPSEL_HI(7)  ; 012ac: v_pk_mul_f32 v[196:197] /*v[452:453]*/, v[214:215] /*v[726:727]*/, v[196:197] /*v[452:453]*/
+    G1250_V_PK_MUL_F32 198, R_VSRC(214), R_VSRC(198), R_IMM(0), P_OPSEL_HI(7)  ; 012b4: v_pk_mul_f32 v[198:199] /*v[454:455]*/, v[214:215] /*v[726:727]*/, v[198:199] /*v[454:455]*/
+    G1250_V_PK_MUL_F32 200, R_VSRC(214), R_VSRC(200), R_IMM(0), P_OPSEL_HI(7)  ; 012bc: v_pk_mul_f32 v[200:201] /*v[456:457]*/, v[214:215] /*v[726:727]*/, v[200:201] /*v[456:457]*/
+    G1250_V_PK_MUL_F32 210, R_VSRC(214), R_VSRC(210), R_IMM(0), P_OPSEL_HI(7)  ; 012c4: v_pk_mul_f32 v[210:211] /*v[466:467]*/, v[214:215] /*v[726:727]*/, v[210:211] /*v[466:467]*/
+    G1250_V_PK_MUL_F32 212, R_VSRC(214), R_VSRC(212), R_IMM(0), P_OPSEL_HI(7)  ; 012cc: v_pk_mul_f32 v[212:213] /*v[468:469]*/, v[214:215] /*v[726:727]*/, v[212:213] /*v[468:469]*/
+    G1250_V_PK_MUL_F32 214, R_VSRC(214), R_VSRC(214), R_IMM(0), P_OPSEL_HI(7)  ; 012d4: v_pk_mul_f32 v[214:215] /*v[470:471]*/, v[214:215] /*v[726:727]*/, v[214:215] /*v[470:471]*/
+    G1250_V_PK_MUL_F32 216, R_VSRC(214), R_VSRC(216), R_IMM(0), P_OPSEL_HI(7)  ; 012dc: v_pk_mul_f32 v[216:217] /*v[472:473]*/, v[214:215] /*v[726:727]*/, v[216:217] /*v[472:473]*/
+    G1250_V_PK_MUL_F32 218, R_VSRC(214), R_VSRC(218), R_IMM(0), P_OPSEL_HI(7)  ; 012e4: v_pk_mul_f32 v[218:219] /*v[474:475]*/, v[214:215] /*v[726:727]*/, v[218:219] /*v[474:475]*/
+    G1250_V_PK_MUL_F32 220, R_VSRC(214), R_VSRC(220), R_IMM(0), P_OPSEL_HI(7)  ; 012ec: v_pk_mul_f32 v[220:221] /*v[476:477]*/, v[214:215] /*v[726:727]*/, v[220:221] /*v[476:477]*/
+    G1250_V_PK_MUL_F32 222, R_VSRC(214), R_VSRC(222), R_IMM(0), P_OPSEL_HI(7)  ; 012f4: v_pk_mul_f32 v[222:223] /*v[478:479]*/, v[214:215] /*v[726:727]*/, v[222:223] /*v[478:479]*/
+    G1250_V_PK_MUL_F32 224, R_VSRC(214), R_VSRC(224), R_IMM(0), P_OPSEL_HI(7)  ; 012fc: v_pk_mul_f32 v[224:225] /*v[480:481]*/, v[214:215] /*v[726:727]*/, v[224:225] /*v[480:481]*/
+    G1250_V_PK_MUL_F32 226, R_VSRC(214), R_VSRC(226), R_IMM(0), P_OPSEL_HI(7)  ; 01304: v_pk_mul_f32 v[226:227] /*v[482:483]*/, v[214:215] /*v[726:727]*/, v[226:227] /*v[482:483]*/
+    G1250_V_PK_MUL_F32 228, R_VSRC(214), R_VSRC(228), R_IMM(0), P_OPSEL_HI(7)  ; 0130c: v_pk_mul_f32 v[228:229] /*v[484:485]*/, v[214:215] /*v[726:727]*/, v[228:229] /*v[484:485]*/
+    G1250_V_PK_MUL_F32 230, R_VSRC(214), R_VSRC(230), R_IMM(0), P_OPSEL_HI(7)  ; 01314: v_pk_mul_f32 v[230:231] /*v[486:487]*/, v[214:215] /*v[726:727]*/, v[230:231] /*v[486:487]*/
+    G1250_V_PK_MUL_F32 232, R_VSRC(214), R_VSRC(232), R_IMM(0), P_OPSEL_HI(7)  ; 0131c: v_pk_mul_f32 v[232:233] /*v[488:489]*/, v[214:215] /*v[726:727]*/, v[232:233] /*v[488:489]*/
+    G1250_V_PK_MUL_F32 154, R_VSRC(214), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 01324: v_pk_mul_f32 v[154:155] /*v[410:411]*/, v[214:215] /*v[726:727]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_MUL_F32 156, R_VSRC(214), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 0132c: v_pk_mul_f32 v[156:157] /*v[412:413]*/, v[214:215] /*v[726:727]*/, v[156:157] /*v[412:413]*/
+    G1250_V_PK_MUL_F32 158, R_VSRC(214), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 01334: v_pk_mul_f32 v[158:159] /*v[414:415]*/, v[214:215] /*v[726:727]*/, v[158:159] /*v[414:415]*/
+    G1250_V_PK_MUL_F32 160, R_VSRC(214), R_VSRC(160), R_IMM(0), P_OPSEL_HI(7)  ; 0133c: v_pk_mul_f32 v[160:161] /*v[416:417]*/, v[214:215] /*v[726:727]*/, v[160:161] /*v[416:417]*/
+    G1250_V_PK_MUL_F32 146, R_VSRC(214), R_VSRC(146), R_IMM(0), P_OPSEL_HI(7)  ; 01344: v_pk_mul_f32 v[146:147] /*v[402:403]*/, v[214:215] /*v[726:727]*/, v[146:147] /*v[402:403]*/
+    G1250_V_PK_MUL_F32 148, R_VSRC(214), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 0134c: v_pk_mul_f32 v[148:149] /*v[404:405]*/, v[214:215] /*v[726:727]*/, v[148:149] /*v[404:405]*/
+    G1250_V_PK_MUL_F32 150, R_VSRC(214), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 01354: v_pk_mul_f32 v[150:151] /*v[406:407]*/, v[214:215] /*v[726:727]*/, v[150:151] /*v[406:407]*/
+    G1250_V_PK_MUL_F32 152, R_VSRC(214), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 0135c: v_pk_mul_f32 v[152:153] /*v[408:409]*/, v[214:215] /*v[726:727]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_MUL_F32 138, R_VSRC(214), R_VSRC(138), R_IMM(0), P_OPSEL_HI(7)  ; 01364: v_pk_mul_f32 v[138:139] /*v[394:395]*/, v[214:215] /*v[726:727]*/, v[138:139] /*v[394:395]*/
+    G1250_V_PK_MUL_F32 140, R_VSRC(214), R_VSRC(140), R_IMM(0), P_OPSEL_HI(7)  ; 0136c: v_pk_mul_f32 v[140:141] /*v[396:397]*/, v[214:215] /*v[726:727]*/, v[140:141] /*v[396:397]*/
+    G1250_V_PK_MUL_F32 142, R_VSRC(214), R_VSRC(142), R_IMM(0), P_OPSEL_HI(7)  ; 01374: v_pk_mul_f32 v[142:143] /*v[398:399]*/, v[214:215] /*v[726:727]*/, v[142:143] /*v[398:399]*/
+    G1250_V_PK_MUL_F32 144, R_VSRC(214), R_VSRC(144), R_IMM(0), P_OPSEL_HI(7)  ; 0137c: v_pk_mul_f32 v[144:145] /*v[400:401]*/, v[214:215] /*v[726:727]*/, v[144:145] /*v[400:401]*/
+    G1250_V_PK_MUL_F32 202, R_VSRC(214), R_VSRC(202), R_IMM(0), P_OPSEL_HI(7)  ; 01384: v_pk_mul_f32 v[202:203] /*v[458:459]*/, v[214:215] /*v[726:727]*/, v[202:203] /*v[458:459]*/
+    G1250_V_PK_MUL_F32 204, R_VSRC(214), R_VSRC(204), R_IMM(0), P_OPSEL_HI(7)  ; 0138c: v_pk_mul_f32 v[204:205] /*v[460:461]*/, v[214:215] /*v[726:727]*/, v[204:205] /*v[460:461]*/
+    G1250_V_PK_MUL_F32 206, R_VSRC(214), R_VSRC(206), R_IMM(0), P_OPSEL_HI(7)  ; 01394: v_pk_mul_f32 v[206:207] /*v[462:463]*/, v[214:215] /*v[726:727]*/, v[206:207] /*v[462:463]*/
+    G1250_V_PK_MUL_F32 208, R_VSRC(214), R_VSRC(208), R_IMM(0), P_OPSEL_HI(7)  ; 0139c: v_pk_mul_f32 v[208:209] /*v[464:465]*/, v[214:215] /*v[726:727]*/, v[208:209] /*v[464:465]*/
+    G1250_V_PK_MUL_F32 234, R_VSRC(214), R_VSRC(234), R_IMM(0), P_OPSEL_HI(7)  ; 013a4: v_pk_mul_f32 v[234:235] /*v[490:491]*/, v[214:215] /*v[726:727]*/, v[234:235] /*v[490:491]*/
+    G1250_V_PK_MUL_F32 236, R_VSRC(214), R_VSRC(236), R_IMM(0), P_OPSEL_HI(7)  ; 013ac: v_pk_mul_f32 v[236:237] /*v[492:493]*/, v[214:215] /*v[726:727]*/, v[236:237] /*v[492:493]*/
+    G1250_V_PK_MUL_F32 238, R_VSRC(214), R_VSRC(238), R_IMM(0), P_OPSEL_HI(7)  ; 013b4: v_pk_mul_f32 v[238:239] /*v[494:495]*/, v[214:215] /*v[726:727]*/, v[238:239] /*v[494:495]*/
+    G1250_V_PK_MUL_F32 240, R_VSRC(214), R_VSRC(240), R_IMM(0), P_OPSEL_HI(7)  ; 013bc: v_pk_mul_f32 v[240:241] /*v[496:497]*/, v[214:215] /*v[726:727]*/, v[240:241] /*v[496:497]*/
+    G1250_V_PK_MUL_F32 242, R_VSRC(214), R_VSRC(242), R_IMM(0), P_OPSEL_HI(7)  ; 013c4: v_pk_mul_f32 v[242:243] /*v[498:499]*/, v[214:215] /*v[726:727]*/, v[242:243] /*v[498:499]*/
+    G1250_V_PK_MUL_F32 244, R_VSRC(214), R_VSRC(244), R_IMM(0), P_OPSEL_HI(7)  ; 013cc: v_pk_mul_f32 v[244:245] /*v[500:501]*/, v[214:215] /*v[726:727]*/, v[244:245] /*v[500:501]*/
+    G1250_V_PK_MUL_F32 246, R_VSRC(214), R_VSRC(246), R_IMM(0), P_OPSEL_HI(7)  ; 013d4: v_pk_mul_f32 v[246:247] /*v[502:503]*/, v[214:215] /*v[726:727]*/, v[246:247] /*v[502:503]*/
+    G1250_V_PK_MUL_F32 248, R_VSRC(214), R_VSRC(248), R_IMM(0), P_OPSEL_HI(7)  ; 013dc: v_pk_mul_f32 v[248:249] /*v[504:505]*/, v[214:215] /*v[726:727]*/, v[248:249] /*v[504:505]*/
+    G1250_V_PK_MUL_F32 250, R_VSRC(214), R_VSRC(250), R_IMM(0), P_OPSEL_HI(7)  ; 013e4: v_pk_mul_f32 v[250:251] /*v[506:507]*/, v[214:215] /*v[726:727]*/, v[250:251] /*v[506:507]*/
+    G1250_V_PK_MUL_F32 252, R_VSRC(214), R_VSRC(252), R_IMM(0), P_OPSEL_HI(7)  ; 013ec: v_pk_mul_f32 v[252:253] /*v[508:509]*/, v[214:215] /*v[726:727]*/, v[252:253] /*v[508:509]*/
+    G1250_V_PK_MUL_F32 254, R_VSRC(214), R_VSRC(254), R_IMM(0), P_OPSEL_HI(7)  ; 013f4: v_pk_mul_f32 v[254:255] /*v[510:511]*/, v[214:215] /*v[726:727]*/, v[254:255] /*v[510:511]*/
+    G1250_S_SET_VGPR_MSB 0x468a                                                ; 013fc: s_set_vgpr_msb 0x468a
+    G1250_V_PK_MUL_F32 0, R_VSRC(214), R_VSRC(0), R_IMM(0), P_OPSEL_HI(7)      ; 01400: v_pk_mul_f32 v[0:1] /*v[512:513]*/, v[214:215] /*v[726:727]*/, v[0:1] /*v[512:513]*/
+    G1250_V_PK_MUL_F32 2, R_VSRC(214), R_VSRC(2), R_IMM(0), P_OPSEL_HI(7)      ; 01408: v_pk_mul_f32 v[2:3] /*v[514:515]*/, v[214:215] /*v[726:727]*/, v[2:3] /*v[514:515]*/
+    G1250_V_PK_MUL_F32 4, R_VSRC(214), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)      ; 01410: v_pk_mul_f32 v[4:5] /*v[516:517]*/, v[214:215] /*v[726:727]*/, v[4:5] /*v[516:517]*/
+    G1250_V_PK_MUL_F32 6, R_VSRC(214), R_VSRC(6), R_IMM(0), P_OPSEL_HI(7)      ; 01418: v_pk_mul_f32 v[6:7] /*v[518:519]*/, v[214:215] /*v[726:727]*/, v[6:7] /*v[518:519]*/
+    G1250_V_PK_MUL_F32 8, R_VSRC(214), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)      ; 01420: v_pk_mul_f32 v[8:9] /*v[520:521]*/, v[214:215] /*v[726:727]*/, v[8:9] /*v[520:521]*/
+    G1250_V_PK_MUL_F32 10, R_VSRC(214), R_VSRC(10), R_IMM(0), P_OPSEL_HI(7)    ; 01428: v_pk_mul_f32 v[10:11] /*v[522:523]*/, v[214:215] /*v[726:727]*/, v[10:11] /*v[522:523]*/
+    G1250_V_PK_MUL_F32 12, R_VSRC(214), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)    ; 01430: v_pk_mul_f32 v[12:13] /*v[524:525]*/, v[214:215] /*v[726:727]*/, v[12:13] /*v[524:525]*/
+    G1250_V_PK_MUL_F32 14, R_VSRC(214), R_VSRC(14), R_IMM(0), P_OPSEL_HI(7)    ; 01438: v_pk_mul_f32 v[14:15] /*v[526:527]*/, v[214:215] /*v[726:727]*/, v[14:15] /*v[526:527]*/
+    G1250_V_PK_MUL_F32 16, R_VSRC(214), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)    ; 01440: v_pk_mul_f32 v[16:17] /*v[528:529]*/, v[214:215] /*v[726:727]*/, v[16:17] /*v[528:529]*/
+    G1250_V_PK_MUL_F32 18, R_VSRC(214), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)    ; 01448: v_pk_mul_f32 v[18:19] /*v[530:531]*/, v[214:215] /*v[726:727]*/, v[18:19] /*v[530:531]*/
+    G1250_V_PK_MUL_F32 20, R_VSRC(214), R_VSRC(20), R_IMM(0), P_OPSEL_HI(7)    ; 01450: v_pk_mul_f32 v[20:21] /*v[532:533]*/, v[214:215] /*v[726:727]*/, v[20:21] /*v[532:533]*/
+    G1250_V_PK_MUL_F32 22, R_VSRC(214), R_VSRC(22), R_IMM(0), P_OPSEL_HI(7)    ; 01458: v_pk_mul_f32 v[22:23] /*v[534:535]*/, v[214:215] /*v[726:727]*/, v[22:23] /*v[534:535]*/
+    G1250_V_PK_MUL_F32 24, R_VSRC(214), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)    ; 01460: v_pk_mul_f32 v[24:25] /*v[536:537]*/, v[214:215] /*v[726:727]*/, v[24:25] /*v[536:537]*/
+    G1250_V_PK_MUL_F32 26, R_VSRC(214), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)    ; 01468: v_pk_mul_f32 v[26:27] /*v[538:539]*/, v[214:215] /*v[726:727]*/, v[26:27] /*v[538:539]*/
+    G1250_V_PK_MUL_F32 28, R_VSRC(214), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)    ; 01470: v_pk_mul_f32 v[28:29] /*v[540:541]*/, v[214:215] /*v[726:727]*/, v[28:29] /*v[540:541]*/
+    G1250_V_PK_MUL_F32 30, R_VSRC(214), R_VSRC(30), R_IMM(0), P_OPSEL_HI(7)    ; 01478: v_pk_mul_f32 v[30:31] /*v[542:543]*/, v[214:215] /*v[726:727]*/, v[30:31] /*v[542:543]*/
+    G1250_V_PK_MUL_F32 32, R_VSRC(214), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)    ; 01480: v_pk_mul_f32 v[32:33] /*v[544:545]*/, v[214:215] /*v[726:727]*/, v[32:33] /*v[544:545]*/
+    G1250_V_PK_MUL_F32 34, R_VSRC(214), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)    ; 01488: v_pk_mul_f32 v[34:35] /*v[546:547]*/, v[214:215] /*v[726:727]*/, v[34:35] /*v[546:547]*/
+    G1250_V_PK_MUL_F32 36, R_VSRC(214), R_VSRC(36), R_IMM(0), P_OPSEL_HI(7)    ; 01490: v_pk_mul_f32 v[36:37] /*v[548:549]*/, v[214:215] /*v[726:727]*/, v[36:37] /*v[548:549]*/
+    G1250_V_PK_MUL_F32 38, R_VSRC(214), R_VSRC(38), R_IMM(0), P_OPSEL_HI(7)    ; 01498: v_pk_mul_f32 v[38:39] /*v[550:551]*/, v[214:215] /*v[726:727]*/, v[38:39] /*v[550:551]*/
+    G1250_V_PK_MUL_F32 40, R_VSRC(214), R_VSRC(40), R_IMM(0), P_OPSEL_HI(7)    ; 014a0: v_pk_mul_f32 v[40:41] /*v[552:553]*/, v[214:215] /*v[726:727]*/, v[40:41] /*v[552:553]*/
+    G1250_V_PK_MUL_F32 42, R_VSRC(214), R_VSRC(42), R_IMM(0), P_OPSEL_HI(7)    ; 014a8: v_pk_mul_f32 v[42:43] /*v[554:555]*/, v[214:215] /*v[726:727]*/, v[42:43] /*v[554:555]*/
+    G1250_V_PK_MUL_F32 44, R_VSRC(214), R_VSRC(44), R_IMM(0), P_OPSEL_HI(7)    ; 014b0: v_pk_mul_f32 v[44:45] /*v[556:557]*/, v[214:215] /*v[726:727]*/, v[44:45] /*v[556:557]*/
+    G1250_V_PK_MUL_F32 46, R_VSRC(214), R_VSRC(46), R_IMM(0), P_OPSEL_HI(7)    ; 014b8: v_pk_mul_f32 v[46:47] /*v[558:559]*/, v[214:215] /*v[726:727]*/, v[46:47] /*v[558:559]*/
+    G1250_V_PK_MUL_F32 48, R_VSRC(214), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)    ; 014c0: v_pk_mul_f32 v[48:49] /*v[560:561]*/, v[214:215] /*v[726:727]*/, v[48:49] /*v[560:561]*/
+    G1250_V_PK_MUL_F32 50, R_VSRC(214), R_VSRC(50), R_IMM(0), P_OPSEL_HI(7)    ; 014c8: v_pk_mul_f32 v[50:51] /*v[562:563]*/, v[214:215] /*v[726:727]*/, v[50:51] /*v[562:563]*/
+    G1250_V_PK_MUL_F32 52, R_VSRC(214), R_VSRC(52), R_IMM(0), P_OPSEL_HI(7)    ; 014d0: v_pk_mul_f32 v[52:53] /*v[564:565]*/, v[214:215] /*v[726:727]*/, v[52:53] /*v[564:565]*/
+    G1250_V_PK_MUL_F32 54, R_VSRC(214), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)    ; 014d8: v_pk_mul_f32 v[54:55] /*v[566:567]*/, v[214:215] /*v[726:727]*/, v[54:55] /*v[566:567]*/
+    G1250_V_PK_MUL_F32 56, R_VSRC(214), R_VSRC(56), R_IMM(0), P_OPSEL_HI(7)    ; 014e0: v_pk_mul_f32 v[56:57] /*v[568:569]*/, v[214:215] /*v[726:727]*/, v[56:57] /*v[568:569]*/
+    G1250_V_PK_MUL_F32 58, R_VSRC(214), R_VSRC(58), R_IMM(0), P_OPSEL_HI(7)    ; 014e8: v_pk_mul_f32 v[58:59] /*v[570:571]*/, v[214:215] /*v[726:727]*/, v[58:59] /*v[570:571]*/
+    G1250_V_PK_MUL_F32 60, R_VSRC(214), R_VSRC(60), R_IMM(0), P_OPSEL_HI(7)    ; 014f0: v_pk_mul_f32 v[60:61] /*v[572:573]*/, v[214:215] /*v[726:727]*/, v[60:61] /*v[572:573]*/
+    G1250_V_PK_MUL_F32 62, R_VSRC(214), R_VSRC(62), R_IMM(0), P_OPSEL_HI(7)    ; 014f8: v_pk_mul_f32 v[62:63] /*v[574:575]*/, v[214:215] /*v[726:727]*/, v[62:63] /*v[574:575]*/
+    G1250_V_PK_MUL_F32 64, R_VSRC(214), R_VSRC(64), R_IMM(0), P_OPSEL_HI(7)    ; 01500: v_pk_mul_f32 v[64:65] /*v[576:577]*/, v[214:215] /*v[726:727]*/, v[64:65] /*v[576:577]*/
+    G1250_V_PK_MUL_F32 66, R_VSRC(214), R_VSRC(66), R_IMM(0), P_OPSEL_HI(7)    ; 01508: v_pk_mul_f32 v[66:67] /*v[578:579]*/, v[214:215] /*v[726:727]*/, v[66:67] /*v[578:579]*/
+    G1250_V_PK_MUL_F32 68, R_VSRC(214), R_VSRC(68), R_IMM(0), P_OPSEL_HI(7)    ; 01510: v_pk_mul_f32 v[68:69] /*v[580:581]*/, v[214:215] /*v[726:727]*/, v[68:69] /*v[580:581]*/
+    G1250_V_PK_MUL_F32 70, R_VSRC(214), R_VSRC(70), R_IMM(0), P_OPSEL_HI(7)    ; 01518: v_pk_mul_f32 v[70:71] /*v[582:583]*/, v[214:215] /*v[726:727]*/, v[70:71] /*v[582:583]*/
+    G1250_V_PK_MUL_F32 72, R_VSRC(214), R_VSRC(72), R_IMM(0), P_OPSEL_HI(7)    ; 01520: v_pk_mul_f32 v[72:73] /*v[584:585]*/, v[214:215] /*v[726:727]*/, v[72:73] /*v[584:585]*/
+    G1250_V_PK_MUL_F32 74, R_VSRC(214), R_VSRC(74), R_IMM(0), P_OPSEL_HI(7)    ; 01528: v_pk_mul_f32 v[74:75] /*v[586:587]*/, v[214:215] /*v[726:727]*/, v[74:75] /*v[586:587]*/
+    G1250_V_PK_MUL_F32 76, R_VSRC(214), R_VSRC(76), R_IMM(0), P_OPSEL_HI(7)    ; 01530: v_pk_mul_f32 v[76:77] /*v[588:589]*/, v[214:215] /*v[726:727]*/, v[76:77] /*v[588:589]*/
+    G1250_V_PK_MUL_F32 78, R_VSRC(214), R_VSRC(78), R_IMM(0), P_OPSEL_HI(7)    ; 01538: v_pk_mul_f32 v[78:79] /*v[590:591]*/, v[214:215] /*v[726:727]*/, v[78:79] /*v[590:591]*/
+    G1250_V_PK_MUL_F32 80, R_VSRC(214), R_VSRC(80), R_IMM(0), P_OPSEL_HI(7)    ; 01540: v_pk_mul_f32 v[80:81] /*v[592:593]*/, v[214:215] /*v[726:727]*/, v[80:81] /*v[592:593]*/
+    G1250_V_PK_MUL_F32 82, R_VSRC(214), R_VSRC(82), R_IMM(0), P_OPSEL_HI(7)    ; 01548: v_pk_mul_f32 v[82:83] /*v[594:595]*/, v[214:215] /*v[726:727]*/, v[82:83] /*v[594:595]*/
+    G1250_V_PK_MUL_F32 84, R_VSRC(214), R_VSRC(84), R_IMM(0), P_OPSEL_HI(7)    ; 01550: v_pk_mul_f32 v[84:85] /*v[596:597]*/, v[214:215] /*v[726:727]*/, v[84:85] /*v[596:597]*/
+    G1250_V_PK_MUL_F32 86, R_VSRC(214), R_VSRC(86), R_IMM(0), P_OPSEL_HI(7)    ; 01558: v_pk_mul_f32 v[86:87] /*v[598:599]*/, v[214:215] /*v[726:727]*/, v[86:87] /*v[598:599]*/
+    G1250_V_PK_MUL_F32 88, R_VSRC(214), R_VSRC(88), R_IMM(0), P_OPSEL_HI(7)    ; 01560: v_pk_mul_f32 v[88:89] /*v[600:601]*/, v[214:215] /*v[726:727]*/, v[88:89] /*v[600:601]*/
+    G1250_V_PK_MUL_F32 90, R_VSRC(214), R_VSRC(90), R_IMM(0), P_OPSEL_HI(7)    ; 01568: v_pk_mul_f32 v[90:91] /*v[602:603]*/, v[214:215] /*v[726:727]*/, v[90:91] /*v[602:603]*/
+    G1250_V_PK_MUL_F32 92, R_VSRC(214), R_VSRC(92), R_IMM(0), P_OPSEL_HI(7)    ; 01570: v_pk_mul_f32 v[92:93] /*v[604:605]*/, v[214:215] /*v[726:727]*/, v[92:93] /*v[604:605]*/
+    G1250_V_PK_MUL_F32 94, R_VSRC(214), R_VSRC(94), R_IMM(0), P_OPSEL_HI(7)    ; 01578: v_pk_mul_f32 v[94:95] /*v[606:607]*/, v[214:215] /*v[726:727]*/, v[94:95] /*v[606:607]*/
+    G1250_V_PK_MUL_F32 96, R_VSRC(214), R_VSRC(96), R_IMM(0), P_OPSEL_HI(7)    ; 01580: v_pk_mul_f32 v[96:97] /*v[608:609]*/, v[214:215] /*v[726:727]*/, v[96:97] /*v[608:609]*/
+    G1250_V_PK_MUL_F32 98, R_VSRC(214), R_VSRC(98), R_IMM(0), P_OPSEL_HI(7)    ; 01588: v_pk_mul_f32 v[98:99] /*v[610:611]*/, v[214:215] /*v[726:727]*/, v[98:99] /*v[610:611]*/
+    G1250_V_PK_MUL_F32 100, R_VSRC(214), R_VSRC(100), R_IMM(0), P_OPSEL_HI(7)  ; 01590: v_pk_mul_f32 v[100:101] /*v[612:613]*/, v[214:215] /*v[726:727]*/, v[100:101] /*v[612:613]*/
+    G1250_V_PK_MUL_F32 102, R_VSRC(214), R_VSRC(102), R_IMM(0), P_OPSEL_HI(7)  ; 01598: v_pk_mul_f32 v[102:103] /*v[614:615]*/, v[214:215] /*v[726:727]*/, v[102:103] /*v[614:615]*/
+    G1250_V_PK_MUL_F32 104, R_VSRC(214), R_VSRC(104), R_IMM(0), P_OPSEL_HI(7)  ; 015a0: v_pk_mul_f32 v[104:105] /*v[616:617]*/, v[214:215] /*v[726:727]*/, v[104:105] /*v[616:617]*/
+    G1250_V_PK_MUL_F32 106, R_VSRC(214), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)  ; 015a8: v_pk_mul_f32 v[106:107] /*v[618:619]*/, v[214:215] /*v[726:727]*/, v[106:107] /*v[618:619]*/
+    G1250_V_PK_MUL_F32 108, R_VSRC(214), R_VSRC(108), R_IMM(0), P_OPSEL_HI(7)  ; 015b0: v_pk_mul_f32 v[108:109] /*v[620:621]*/, v[214:215] /*v[726:727]*/, v[108:109] /*v[620:621]*/
+    G1250_V_PK_MUL_F32 110, R_VSRC(214), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)  ; 015b8: v_pk_mul_f32 v[110:111] /*v[622:623]*/, v[214:215] /*v[726:727]*/, v[110:111] /*v[622:623]*/
+    G1250_V_PK_MUL_F32 112, R_VSRC(214), R_VSRC(112), R_IMM(0), P_OPSEL_HI(7)  ; 015c0: v_pk_mul_f32 v[112:113] /*v[624:625]*/, v[214:215] /*v[726:727]*/, v[112:113] /*v[624:625]*/
+    G1250_V_PK_MUL_F32 114, R_VSRC(214), R_VSRC(114), R_IMM(0), P_OPSEL_HI(7)  ; 015c8: v_pk_mul_f32 v[114:115] /*v[626:627]*/, v[214:215] /*v[726:727]*/, v[114:115] /*v[626:627]*/
+    G1250_V_PK_MUL_F32 116, R_VSRC(214), R_VSRC(116), R_IMM(0), P_OPSEL_HI(7)  ; 015d0: v_pk_mul_f32 v[116:117] /*v[628:629]*/, v[214:215] /*v[726:727]*/, v[116:117] /*v[628:629]*/
+    G1250_V_PK_MUL_F32 118, R_VSRC(214), R_VSRC(118), R_IMM(0), P_OPSEL_HI(7)  ; 015d8: v_pk_mul_f32 v[118:119] /*v[630:631]*/, v[214:215] /*v[726:727]*/, v[118:119] /*v[630:631]*/
+    G1250_V_PK_MUL_F32 120, R_VSRC(214), R_VSRC(120), R_IMM(0), P_OPSEL_HI(7)  ; 015e0: v_pk_mul_f32 v[120:121] /*v[632:633]*/, v[214:215] /*v[726:727]*/, v[120:121] /*v[632:633]*/
+    G1250_V_PK_MUL_F32 122, R_VSRC(214), R_VSRC(122), R_IMM(0), P_OPSEL_HI(7)  ; 015e8: v_pk_mul_f32 v[122:123] /*v[634:635]*/, v[214:215] /*v[726:727]*/, v[122:123] /*v[634:635]*/
+    G1250_V_PK_MUL_F32 124, R_VSRC(214), R_VSRC(124), R_IMM(0), P_OPSEL_HI(7)  ; 015f0: v_pk_mul_f32 v[124:125] /*v[636:637]*/, v[214:215] /*v[726:727]*/, v[124:125] /*v[636:637]*/
+    G1250_V_PK_MUL_F32 126, R_VSRC(214), R_VSRC(126), R_IMM(0), P_OPSEL_HI(7)  ; 015f8: v_pk_mul_f32 v[126:127] /*v[638:639]*/, v[214:215] /*v[726:727]*/, v[126:127] /*v[638:639]*/
+    G1250_V_PK_MUL_F32 128, R_VSRC(214), R_VSRC(128), R_IMM(0), P_OPSEL_HI(7)  ; 01600: v_pk_mul_f32 v[128:129] /*v[640:641]*/, v[214:215] /*v[726:727]*/, v[128:129] /*v[640:641]*/
+    G1250_V_PK_MUL_F32 130, R_VSRC(214), R_VSRC(130), R_IMM(0), P_OPSEL_HI(7)  ; 01608: v_pk_mul_f32 v[130:131] /*v[642:643]*/, v[214:215] /*v[726:727]*/, v[130:131] /*v[642:643]*/
+    G1250_V_PK_MUL_F32 132, R_VSRC(214), R_VSRC(132), R_IMM(0), P_OPSEL_HI(7)  ; 01610: v_pk_mul_f32 v[132:133] /*v[644:645]*/, v[214:215] /*v[726:727]*/, v[132:133] /*v[644:645]*/
+    G1250_V_PK_MUL_F32 134, R_VSRC(214), R_VSRC(134), R_IMM(0), P_OPSEL_HI(7)  ; 01618: v_pk_mul_f32 v[134:135] /*v[646:647]*/, v[214:215] /*v[726:727]*/, v[134:135] /*v[646:647]*/
+    G1250_V_PK_MUL_F32 136, R_VSRC(214), R_VSRC(136), R_IMM(0), P_OPSEL_HI(7)  ; 01620: v_pk_mul_f32 v[136:137] /*v[648:649]*/, v[214:215] /*v[726:727]*/, v[136:137] /*v[648:649]*/
+    G1250_S_SET_VGPR_MSB 0x8a95                                                ; 01628: s_set_vgpr_msb 0x8a95
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(178), R_VSRC(179), R_VSRC(180)            ; 0162c: v_max3_num_f32 v209 /*v721*/, v178 /*v434*/, v179 /*v435*/, v180 /*v436*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(154), R_VSRC(155), R_VSRC(156)            ; 01634: v_max3_num_f32 v214 /*v726*/, v154 /*v410*/, v155 /*v411*/, v156 /*v412*/
+    G1250_V_MAX3_NUM_F32 215, R_VSRC(181), R_VSRC(182), R_VSRC(183)            ; 0163c: v_max3_num_f32 v215 /*v727*/, v181 /*v437*/, v182 /*v438*/, v183 /*v439*/
+    G1250_V_MAX3_NUM_F32 216, R_VSRC(157), R_VSRC(158), R_VSRC(159)            ; 01644: v_max3_num_f32 v216 /*v728*/, v157 /*v413*/, v158 /*v414*/, v159 /*v415*/
+    G1250_V_MAX3_NUM_F32 217, R_VSRC(184), R_VSRC(185), R_VSRC(170)            ; 0164c: v_max3_num_f32 v217 /*v729*/, v184 /*v440*/, v185 /*v441*/, v170 /*v426*/
+    G1250_V_MAX3_NUM_F32 218, R_VSRC(160), R_VSRC(161), R_VSRC(146)            ; 01654: v_max3_num_f32 v218 /*v730*/, v160 /*v416*/, v161 /*v417*/, v146 /*v402*/
+    G1250_V_MAX3_NUM_F32 219, R_VSRC(171), R_VSRC(172), R_VSRC(173)            ; 0165c: v_max3_num_f32 v219 /*v731*/, v171 /*v427*/, v172 /*v428*/, v173 /*v429*/
+    G1250_V_MAX3_NUM_F32 220, R_VSRC(147), R_VSRC(148), R_VSRC(149)            ; 01664: v_max3_num_f32 v220 /*v732*/, v147 /*v403*/, v148 /*v404*/, v149 /*v405*/
+    G1250_V_MAX3_NUM_F32 221, R_VSRC(174), R_VSRC(175), R_VSRC(176)            ; 0166c: v_max3_num_f32 v221 /*v733*/, v174 /*v430*/, v175 /*v431*/, v176 /*v432*/
+    G1250_V_MAX3_NUM_F32 222, R_VSRC(150), R_VSRC(151), R_VSRC(152)            ; 01674: v_max3_num_f32 v222 /*v734*/, v150 /*v406*/, v151 /*v407*/, v152 /*v408*/
+    G1250_V_MAX3_NUM_F32 223, R_VSRC(177), R_VSRC(162), R_VSRC(163)            ; 0167c: v_max3_num_f32 v223 /*v735*/, v177 /*v433*/, v162 /*v418*/, v163 /*v419*/
+    G1250_V_MAX3_NUM_F32 224, R_VSRC(153), R_VSRC(138), R_VSRC(139)            ; 01684: v_max3_num_f32 v224 /*v736*/, v153 /*v409*/, v138 /*v394*/, v139 /*v395*/
+    G1250_V_MAX3_NUM_F32 225, R_VSRC(164), R_VSRC(165), R_VSRC(166)            ; 0168c: v_max3_num_f32 v225 /*v737*/, v164 /*v420*/, v165 /*v421*/, v166 /*v422*/
+    G1250_V_MAX3_NUM_F32 226, R_VSRC(140), R_VSRC(141), R_VSRC(142)            ; 01694: v_max3_num_f32 v226 /*v738*/, v140 /*v396*/, v141 /*v397*/, v142 /*v398*/
+    G1250_V_MAX3_NUM_F32 227, R_VSRC(167), R_VSRC(168), R_VSRC(169)            ; 0169c: v_max3_num_f32 v227 /*v739*/, v167 /*v423*/, v168 /*v424*/, v169 /*v425*/
+    G1250_V_MAX3_NUM_F32 228, R_VSRC(143), R_VSRC(144), R_VSRC(145)            ; 016a4: v_max3_num_f32 v228 /*v740*/, v143 /*v399*/, v144 /*v400*/, v145 /*v401*/
+    G1250_V_MAX3_NUM_F32 229, R_VSRC(186), R_VSRC(187), R_VSRC(188)            ; 016ac: v_max3_num_f32 v229 /*v741*/, v186 /*v442*/, v187 /*v443*/, v188 /*v444*/
+    G1250_V_MAX3_NUM_F32 230, R_VSRC(202), R_VSRC(203), R_VSRC(204)            ; 016b4: v_max3_num_f32 v230 /*v742*/, v202 /*v458*/, v203 /*v459*/, v204 /*v460*/
+    G1250_V_MAX3_NUM_F32 231, R_VSRC(189), R_VSRC(190), R_VSRC(191)            ; 016bc: v_max3_num_f32 v231 /*v743*/, v189 /*v445*/, v190 /*v446*/, v191 /*v447*/
+    G1250_V_MAX3_NUM_F32 232, R_VSRC(205), R_VSRC(206), R_VSRC(207)            ; 016c4: v_max3_num_f32 v232 /*v744*/, v205 /*v461*/, v206 /*v462*/, v207 /*v463*/
+    G1250_V_MAX3_NUM_F32 233, R_VSRC(192), R_VSRC(193), R_VSRC(194)            ; 016cc: v_max3_num_f32 v233 /*v745*/, v192 /*v448*/, v193 /*v449*/, v194 /*v450*/
+    G1250_V_MAX3_NUM_F32 234, R_VSRC(208), R_VSRC(209), R_VSRC(234)            ; 016d4: v_max3_num_f32 v234 /*v746*/, v208 /*v464*/, v209 /*v465*/, v234 /*v490*/
+    G1250_V_MAX3_NUM_F32 235, R_VSRC(195), R_VSRC(196), R_VSRC(197)            ; 016dc: v_max3_num_f32 v235 /*v747*/, v195 /*v451*/, v196 /*v452*/, v197 /*v453*/
+    G1250_V_MAX3_NUM_F32 236, R_VSRC(235), R_VSRC(236), R_VSRC(237)            ; 016e4: v_max3_num_f32 v236 /*v748*/, v235 /*v491*/, v236 /*v492*/, v237 /*v493*/
+    G1250_V_MAX3_NUM_F32 237, R_VSRC(198), R_VSRC(199), R_VSRC(200)            ; 016ec: v_max3_num_f32 v237 /*v749*/, v198 /*v454*/, v199 /*v455*/, v200 /*v456*/
+    G1250_V_MAX3_NUM_F32 238, R_VSRC(238), R_VSRC(239), R_VSRC(240)            ; 016f4: v_max3_num_f32 v238 /*v750*/, v238 /*v494*/, v239 /*v495*/, v240 /*v496*/
+    G1250_V_MAX3_NUM_F32 239, R_VSRC(201), R_VSRC(210), R_VSRC(211)            ; 016fc: v_max3_num_f32 v239 /*v751*/, v201 /*v457*/, v210 /*v466*/, v211 /*v467*/
+    G1250_V_MAX3_NUM_F32 240, R_VSRC(241), R_VSRC(242), R_VSRC(243)            ; 01704: v_max3_num_f32 v240 /*v752*/, v241 /*v497*/, v242 /*v498*/, v243 /*v499*/
+    G1250_V_MAX3_NUM_F32 241, R_VSRC(212), R_VSRC(213), R_VSRC(214)            ; 0170c: v_max3_num_f32 v241 /*v753*/, v212 /*v468*/, v213 /*v469*/, v214 /*v470*/
+    G1250_V_MAX3_NUM_F32 242, R_VSRC(244), R_VSRC(245), R_VSRC(246)            ; 01714: v_max3_num_f32 v242 /*v754*/, v244 /*v500*/, v245 /*v501*/, v246 /*v502*/
+    G1250_V_MAX3_NUM_F32 243, R_VSRC(215), R_VSRC(216), R_VSRC(217)            ; 0171c: v_max3_num_f32 v243 /*v755*/, v215 /*v471*/, v216 /*v472*/, v217 /*v473*/
+    G1250_V_MAX3_NUM_F32 244, R_VSRC(247), R_VSRC(248), R_VSRC(249)            ; 01724: v_max3_num_f32 v244 /*v756*/, v247 /*v503*/, v248 /*v504*/, v249 /*v505*/
+    G1250_V_MAX3_NUM_F32 245, R_VSRC(218), R_VSRC(219), R_VSRC(220)            ; 0172c: v_max3_num_f32 v245 /*v757*/, v218 /*v474*/, v219 /*v475*/, v220 /*v476*/
+    G1250_V_MAX3_NUM_F32 246, R_VSRC(250), R_VSRC(251), R_VSRC(252)            ; 01734: v_max3_num_f32 v246 /*v758*/, v250 /*v506*/, v251 /*v507*/, v252 /*v508*/
+    G1250_V_MAX3_NUM_F32 247, R_VSRC(221), R_VSRC(222), R_VSRC(223)            ; 0173c: v_max3_num_f32 v247 /*v759*/, v221 /*v477*/, v222 /*v478*/, v223 /*v479*/
+    G1250_V_MAX3_NUM_F32 248, R_VSRC(253), R_VSRC(254), R_VSRC(255)            ; 01744: v_max3_num_f32 v248 /*v760*/, v253 /*v509*/, v254 /*v510*/, v255 /*v511*/
+    G1250_V_MAX_NUM_F32_E32 249, R_VSRC(224), 225                              ; 0174c: v_max_num_f32_e32 v249 /*v761*/, v224 /*v480*/, v225 /*v481*/
+    G1250_S_SET_VGPR_MSB 0x958a                                                ; 01750: s_set_vgpr_msb 0x958a
+    G1250_V_MAX_NUM_F32_E32 250, R_VSRC(0), 1                                  ; 01754: v_max_num_f32_e32 v250 /*v762*/, v0 /*v512*/, v1 /*v513*/
+    G1250_S_SET_VGPR_MSB 0x8a95                                                ; 01758: s_set_vgpr_msb 0x8a95
+    G1250_V_MAX3_NUM_F32 251, R_VSRC(227), R_VSRC(228), R_VSRC(229)            ; 0175c: v_max3_num_f32 v251 /*v763*/, v227 /*v483*/, v228 /*v484*/, v229 /*v485*/
+    G1250_S_SET_VGPR_MSB 0x95aa                                                ; 01764: s_set_vgpr_msb 0x95aa
+    G1250_V_MAX3_NUM_F32 252, R_VSRC(3), R_VSRC(4), R_VSRC(5)                  ; 01768: v_max3_num_f32 v252 /*v764*/, v3 /*v515*/, v4 /*v516*/, v5 /*v517*/
+    G1250_V_MAX3_NUM_F32 253, R_VSRC(6), R_VSRC(7), R_VSRC(8)                  ; 01770: v_max3_num_f32 v253 /*v765*/, v6 /*v518*/, v7 /*v519*/, v8 /*v520*/
+    G1250_S_SET_VGPR_MSB 0xaa95                                                ; 01778: s_set_vgpr_msb 0xaa95
+    G1250_V_MAX3_NUM_F32 254, R_VSRC(230), R_VSRC(231), R_VSRC(232)            ; 0177c: v_max3_num_f32 v254 /*v766*/, v230 /*v486*/, v231 /*v487*/, v232 /*v488*/
+    G1250_S_SET_VGPR_MSB 0x95aa                                                ; 01784: s_set_vgpr_msb 0x95aa
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(214), R_VSRC(216), R_VSRC(218)            ; 01788: v_max3_num_f32 v214 /*v726*/, v214 /*v726*/, v216 /*v728*/, v218 /*v730*/
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(209), R_VSRC(215), R_VSRC(217)            ; 01790: v_max3_num_f32 v209 /*v721*/, v209 /*v721*/, v215 /*v727*/, v217 /*v729*/
+    G1250_V_MAX3_NUM_F32 215, R_VSRC(220), R_VSRC(222), R_VSRC(224)            ; 01798: v_max3_num_f32 v215 /*v727*/, v220 /*v732*/, v222 /*v734*/, v224 /*v736*/
+    G1250_V_MAX3_NUM_F32 216, R_VSRC(219), R_VSRC(221), R_VSRC(223)            ; 017a0: v_max3_num_f32 v216 /*v728*/, v219 /*v731*/, v221 /*v733*/, v223 /*v735*/
+    G1250_V_MAX3_NUM_F32 217, R_VSRC(226), R_VSRC(228), R_VSRC(230)            ; 017a8: v_max3_num_f32 v217 /*v729*/, v226 /*v738*/, v228 /*v740*/, v230 /*v742*/
+    G1250_V_MAX3_NUM_F32 218, R_VSRC(225), R_VSRC(227), R_VSRC(229)            ; 017b0: v_max3_num_f32 v218 /*v730*/, v225 /*v737*/, v227 /*v739*/, v229 /*v741*/
+    G1250_V_MAX3_NUM_F32 219, R_VSRC(232), R_VSRC(234), R_VSRC(236)            ; 017b8: v_max3_num_f32 v219 /*v731*/, v232 /*v744*/, v234 /*v746*/, v236 /*v748*/
+    G1250_V_MAX3_NUM_F32 220, R_VSRC(231), R_VSRC(233), R_VSRC(235)            ; 017c0: v_max3_num_f32 v220 /*v732*/, v231 /*v743*/, v233 /*v745*/, v235 /*v747*/
+    G1250_V_MAX3_NUM_F32 221, R_VSRC(238), R_VSRC(240), R_VSRC(242)            ; 017c8: v_max3_num_f32 v221 /*v733*/, v238 /*v750*/, v240 /*v752*/, v242 /*v754*/
+    G1250_V_MAX3_NUM_F32 222, R_VSRC(237), R_VSRC(239), R_VSRC(241)            ; 017d0: v_max3_num_f32 v222 /*v734*/, v237 /*v749*/, v239 /*v751*/, v241 /*v753*/
+    G1250_V_MAX3_NUM_F32 223, R_VSRC(244), R_VSRC(246), R_VSRC(248)            ; 017d8: v_max3_num_f32 v223 /*v735*/, v244 /*v756*/, v246 /*v758*/, v248 /*v760*/
+    G1250_V_MAX3_NUM_F32 224, R_VSRC(243), R_VSRC(245), R_VSRC(247)            ; 017e0: v_max3_num_f32 v224 /*v736*/, v243 /*v755*/, v245 /*v757*/, v247 /*v759*/
+    G1250_V_MAX3_NUM_F32 225, R_VSRC(250), R_VSRC(2), R_VSRC(252)              ; 017e8: v_max3_num_f32 v225 /*v737*/, v250 /*v762*/, v2 /*v514*/, v252 /*v764*/
+    G1250_S_SET_VGPR_MSB 0xaaa6                                                ; 017f0: s_set_vgpr_msb 0xaaa6
+    G1250_V_MAX3_NUM_F32 226, R_VSRC(249), R_VSRC(226), R_VSRC(251)            ; 017f4: v_max3_num_f32 v226 /*v738*/, v249 /*v761*/, v226 /*v482*/, v251 /*v763*/
+    G1250_S_SET_VGPR_MSB 0xa6aa                                                ; 017fc: s_set_vgpr_msb 0xa6aa
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(209), R_VSRC(216), R_VSRC(218)            ; 01800: v_max3_num_f32 v209 /*v721*/, v209 /*v721*/, v216 /*v728*/, v218 /*v730*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(214), R_VSRC(215), R_VSRC(217)            ; 01808: v_max3_num_f32 v214 /*v726*/, v214 /*v726*/, v215 /*v727*/, v217 /*v729*/
+    G1250_V_MAX3_NUM_F32 215, R_VSRC(220), R_VSRC(222), R_VSRC(224)            ; 01810: v_max3_num_f32 v215 /*v727*/, v220 /*v732*/, v222 /*v734*/, v224 /*v736*/
+    G1250_V_MAX3_NUM_F32 216, R_VSRC(219), R_VSRC(221), R_VSRC(223)            ; 01818: v_max3_num_f32 v216 /*v728*/, v219 /*v731*/, v221 /*v733*/, v223 /*v735*/
+    G1250_S_SET_VGPR_MSB 0xaa9a                                                ; 01820: s_set_vgpr_msb 0xaa9a
+    G1250_V_MAX3_NUM_F32 217, R_VSRC(226), R_VSRC(254), R_VSRC(233)            ; 01824: v_max3_num_f32 v217 /*v729*/, v226 /*v738*/, v254 /*v766*/, v233 /*v489*/
+    G1250_S_SET_VGPR_MSB 0x9aaa                                                ; 0182c: s_set_vgpr_msb 0x9aaa
+    G1250_V_MAX3_NUM_F32 218, R_VSRC(225), R_VSRC(253), R_VSRC(9)              ; 01830: v_max3_num_f32 v218 /*v730*/, v225 /*v737*/, v253 /*v765*/, v9 /*v521*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(214), R_VSRC(216), R_VSRC(218)            ; 01838: v_max3_num_f32 v214 /*v726*/, v214 /*v726*/, v216 /*v728*/, v218 /*v730*/
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(209), R_VSRC(215), R_VSRC(217)            ; 01840: v_max3_num_f32 v209 /*v721*/, v209 /*v721*/, v215 /*v727*/, v217 /*v729*/
+    G1250_V_PERMLANEX16_B32 215, R_VSRC(209), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 01848: v_permlanex16_b32 v215 /*v727*/, v209 /*v721*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_PERMLANEX16_B32 216, R_VSRC(214), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 01854: v_permlanex16_b32 v216 /*v728*/, v214 /*v726*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_MAX3_NUM_F32 152, R_VSRC(152), R_VSRC(214), R_VSRC(216)            ; 01860: v_max3_num_f32 v152 /*v664*/, v152 /*v664*/, v214 /*v726*/, v216 /*v728*/
+    G1250_V_MAX3_NUM_F32 153, R_VSRC(153), R_VSRC(209), R_VSRC(215)            ; 01868: v_max3_num_f32 v153 /*v665*/, v153 /*v665*/, v209 /*v721*/, v215 /*v727*/
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(10), R_VSRC(11), R_VSRC(12)               ; 01870: v_max3_num_f32 v209 /*v721*/, v10 /*v522*/, v11 /*v523*/, v12 /*v524*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(74), R_VSRC(75), R_VSRC(76)               ; 01878: v_max3_num_f32 v214 /*v726*/, v74 /*v586*/, v75 /*v587*/, v76 /*v588*/
+    G1250_V_MAX3_NUM_F32 215, R_VSRC(13), R_VSRC(14), R_VSRC(15)               ; 01880: v_max3_num_f32 v215 /*v727*/, v13 /*v525*/, v14 /*v526*/, v15 /*v527*/
+    G1250_V_MAX3_NUM_F32 216, R_VSRC(77), R_VSRC(78), R_VSRC(79)               ; 01888: v_max3_num_f32 v216 /*v728*/, v77 /*v589*/, v78 /*v590*/, v79 /*v591*/
+    G1250_V_MAX3_NUM_F32 217, R_VSRC(16), R_VSRC(17), R_VSRC(18)               ; 01890: v_max3_num_f32 v217 /*v729*/, v16 /*v528*/, v17 /*v529*/, v18 /*v530*/
+    G1250_V_MAX3_NUM_F32 218, R_VSRC(80), R_VSRC(81), R_VSRC(82)               ; 01898: v_max3_num_f32 v218 /*v730*/, v80 /*v592*/, v81 /*v593*/, v82 /*v594*/
+    G1250_V_MAX3_NUM_F32 219, R_VSRC(19), R_VSRC(20), R_VSRC(21)               ; 018a0: v_max3_num_f32 v219 /*v731*/, v19 /*v531*/, v20 /*v532*/, v21 /*v533*/
+    G1250_V_MAX3_NUM_F32 220, R_VSRC(83), R_VSRC(84), R_VSRC(85)               ; 018a8: v_max3_num_f32 v220 /*v732*/, v83 /*v595*/, v84 /*v596*/, v85 /*v597*/
+    G1250_V_MAX3_NUM_F32 221, R_VSRC(22), R_VSRC(23), R_VSRC(24)               ; 018b0: v_max3_num_f32 v221 /*v733*/, v22 /*v534*/, v23 /*v535*/, v24 /*v536*/
+    G1250_V_MAX3_NUM_F32 222, R_VSRC(86), R_VSRC(87), R_VSRC(88)               ; 018b8: v_max3_num_f32 v222 /*v734*/, v86 /*v598*/, v87 /*v599*/, v88 /*v600*/
+    G1250_V_MAX3_NUM_F32 223, R_VSRC(25), R_VSRC(26), R_VSRC(27)               ; 018c0: v_max3_num_f32 v223 /*v735*/, v25 /*v537*/, v26 /*v538*/, v27 /*v539*/
+    G1250_V_MAX3_NUM_F32 224, R_VSRC(89), R_VSRC(90), R_VSRC(91)               ; 018c8: v_max3_num_f32 v224 /*v736*/, v89 /*v601*/, v90 /*v602*/, v91 /*v603*/
+    G1250_V_MAX3_NUM_F32 225, R_VSRC(28), R_VSRC(29), R_VSRC(30)               ; 018d0: v_max3_num_f32 v225 /*v737*/, v28 /*v540*/, v29 /*v541*/, v30 /*v542*/
+    G1250_V_MAX3_NUM_F32 226, R_VSRC(92), R_VSRC(93), R_VSRC(94)               ; 018d8: v_max3_num_f32 v226 /*v738*/, v92 /*v604*/, v93 /*v605*/, v94 /*v606*/
+    G1250_V_MAX3_NUM_F32 227, R_VSRC(31), R_VSRC(32), R_VSRC(33)               ; 018e0: v_max3_num_f32 v227 /*v739*/, v31 /*v543*/, v32 /*v544*/, v33 /*v545*/
+    G1250_V_MAX3_NUM_F32 228, R_VSRC(95), R_VSRC(96), R_VSRC(97)               ; 018e8: v_max3_num_f32 v228 /*v740*/, v95 /*v607*/, v96 /*v608*/, v97 /*v609*/
+    G1250_V_MAX3_NUM_F32 229, R_VSRC(34), R_VSRC(35), R_VSRC(36)               ; 018f0: v_max3_num_f32 v229 /*v741*/, v34 /*v546*/, v35 /*v547*/, v36 /*v548*/
+    G1250_V_MAX3_NUM_F32 230, R_VSRC(98), R_VSRC(99), R_VSRC(100)              ; 018f8: v_max3_num_f32 v230 /*v742*/, v98 /*v610*/, v99 /*v611*/, v100 /*v612*/
+    G1250_V_MAX3_NUM_F32 231, R_VSRC(37), R_VSRC(38), R_VSRC(39)               ; 01900: v_max3_num_f32 v231 /*v743*/, v37 /*v549*/, v38 /*v550*/, v39 /*v551*/
+    G1250_V_MAX3_NUM_F32 232, R_VSRC(101), R_VSRC(102), R_VSRC(103)            ; 01908: v_max3_num_f32 v232 /*v744*/, v101 /*v613*/, v102 /*v614*/, v103 /*v615*/
+    G1250_V_MAX3_NUM_F32 233, R_VSRC(40), R_VSRC(41), R_VSRC(42)               ; 01910: v_max3_num_f32 v233 /*v745*/, v40 /*v552*/, v41 /*v553*/, v42 /*v554*/
+    G1250_V_MAX3_NUM_F32 234, R_VSRC(104), R_VSRC(105), R_VSRC(106)            ; 01918: v_max3_num_f32 v234 /*v746*/, v104 /*v616*/, v105 /*v617*/, v106 /*v618*/
+    G1250_V_MAX3_NUM_F32 235, R_VSRC(43), R_VSRC(44), R_VSRC(45)               ; 01920: v_max3_num_f32 v235 /*v747*/, v43 /*v555*/, v44 /*v556*/, v45 /*v557*/
+    G1250_V_MAX3_NUM_F32 236, R_VSRC(107), R_VSRC(108), R_VSRC(109)            ; 01928: v_max3_num_f32 v236 /*v748*/, v107 /*v619*/, v108 /*v620*/, v109 /*v621*/
+    G1250_V_MAX3_NUM_F32 237, R_VSRC(46), R_VSRC(47), R_VSRC(48)               ; 01930: v_max3_num_f32 v237 /*v749*/, v46 /*v558*/, v47 /*v559*/, v48 /*v560*/
+    G1250_V_MAX3_NUM_F32 238, R_VSRC(110), R_VSRC(111), R_VSRC(112)            ; 01938: v_max3_num_f32 v238 /*v750*/, v110 /*v622*/, v111 /*v623*/, v112 /*v624*/
+    G1250_V_MAX3_NUM_F32 239, R_VSRC(49), R_VSRC(50), R_VSRC(51)               ; 01940: v_max3_num_f32 v239 /*v751*/, v49 /*v561*/, v50 /*v562*/, v51 /*v563*/
+    G1250_V_MAX3_NUM_F32 240, R_VSRC(113), R_VSRC(114), R_VSRC(115)            ; 01948: v_max3_num_f32 v240 /*v752*/, v113 /*v625*/, v114 /*v626*/, v115 /*v627*/
+    G1250_V_MAX3_NUM_F32 241, R_VSRC(52), R_VSRC(53), R_VSRC(54)               ; 01950: v_max3_num_f32 v241 /*v753*/, v52 /*v564*/, v53 /*v565*/, v54 /*v566*/
+    G1250_V_MAX3_NUM_F32 242, R_VSRC(116), R_VSRC(117), R_VSRC(118)            ; 01958: v_max3_num_f32 v242 /*v754*/, v116 /*v628*/, v117 /*v629*/, v118 /*v630*/
+    G1250_V_MAX3_NUM_F32 243, R_VSRC(55), R_VSRC(56), R_VSRC(57)               ; 01960: v_max3_num_f32 v243 /*v755*/, v55 /*v567*/, v56 /*v568*/, v57 /*v569*/
+    G1250_V_MAX3_NUM_F32 244, R_VSRC(119), R_VSRC(120), R_VSRC(121)            ; 01968: v_max3_num_f32 v244 /*v756*/, v119 /*v631*/, v120 /*v632*/, v121 /*v633*/
+    G1250_V_MAX3_NUM_F32 245, R_VSRC(58), R_VSRC(59), R_VSRC(60)               ; 01970: v_max3_num_f32 v245 /*v757*/, v58 /*v570*/, v59 /*v571*/, v60 /*v572*/
+    G1250_V_MAX3_NUM_F32 246, R_VSRC(122), R_VSRC(123), R_VSRC(124)            ; 01978: v_max3_num_f32 v246 /*v758*/, v122 /*v634*/, v123 /*v635*/, v124 /*v636*/
+    G1250_V_MAX3_NUM_F32 247, R_VSRC(61), R_VSRC(62), R_VSRC(63)               ; 01980: v_max3_num_f32 v247 /*v759*/, v61 /*v573*/, v62 /*v574*/, v63 /*v575*/
+    G1250_V_MAX3_NUM_F32 248, R_VSRC(125), R_VSRC(126), R_VSRC(127)            ; 01988: v_max3_num_f32 v248 /*v760*/, v125 /*v637*/, v126 /*v638*/, v127 /*v639*/
+    G1250_V_MAX_NUM_F32_E32 249, R_VSRC(64), 65                                ; 01990: v_max_num_f32_e32 v249 /*v761*/, v64 /*v576*/, v65 /*v577*/
+    G1250_V_MAX_NUM_F32_E32 250, R_VSRC(128), 129                              ; 01994: v_max_num_f32_e32 v250 /*v762*/, v128 /*v640*/, v129 /*v641*/
+    G1250_V_MAX3_NUM_F32 251, R_VSRC(67), R_VSRC(68), R_VSRC(69)               ; 01998: v_max3_num_f32 v251 /*v763*/, v67 /*v579*/, v68 /*v580*/, v69 /*v581*/
+    G1250_V_MAX3_NUM_F32 252, R_VSRC(131), R_VSRC(132), R_VSRC(133)            ; 019a0: v_max3_num_f32 v252 /*v764*/, v131 /*v643*/, v132 /*v644*/, v133 /*v645*/
+    G1250_V_MAX3_NUM_F32 253, R_VSRC(134), R_VSRC(135), R_VSRC(136)            ; 019a8: v_max3_num_f32 v253 /*v765*/, v134 /*v646*/, v135 /*v647*/, v136 /*v648*/
+    G1250_V_MAX3_NUM_F32 254, R_VSRC(70), R_VSRC(71), R_VSRC(72)               ; 019b0: v_max3_num_f32 v254 /*v766*/, v70 /*v582*/, v71 /*v583*/, v72 /*v584*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(214), R_VSRC(216), R_VSRC(218)            ; 019b8: v_max3_num_f32 v214 /*v726*/, v214 /*v726*/, v216 /*v728*/, v218 /*v730*/
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(209), R_VSRC(215), R_VSRC(217)            ; 019c0: v_max3_num_f32 v209 /*v721*/, v209 /*v721*/, v215 /*v727*/, v217 /*v729*/
+    G1250_V_MAX3_NUM_F32 215, R_VSRC(220), R_VSRC(222), R_VSRC(224)            ; 019c8: v_max3_num_f32 v215 /*v727*/, v220 /*v732*/, v222 /*v734*/, v224 /*v736*/
+    G1250_V_MAX3_NUM_F32 216, R_VSRC(219), R_VSRC(221), R_VSRC(223)            ; 019d0: v_max3_num_f32 v216 /*v728*/, v219 /*v731*/, v221 /*v733*/, v223 /*v735*/
+    G1250_V_MAX3_NUM_F32 217, R_VSRC(226), R_VSRC(228), R_VSRC(230)            ; 019d8: v_max3_num_f32 v217 /*v729*/, v226 /*v738*/, v228 /*v740*/, v230 /*v742*/
+    G1250_V_MAX3_NUM_F32 218, R_VSRC(225), R_VSRC(227), R_VSRC(229)            ; 019e0: v_max3_num_f32 v218 /*v730*/, v225 /*v737*/, v227 /*v739*/, v229 /*v741*/
+    G1250_V_MAX3_NUM_F32 219, R_VSRC(232), R_VSRC(234), R_VSRC(236)            ; 019e8: v_max3_num_f32 v219 /*v731*/, v232 /*v744*/, v234 /*v746*/, v236 /*v748*/
+    G1250_V_MAX3_NUM_F32 220, R_VSRC(231), R_VSRC(233), R_VSRC(235)            ; 019f0: v_max3_num_f32 v220 /*v732*/, v231 /*v743*/, v233 /*v745*/, v235 /*v747*/
+    G1250_V_MAX3_NUM_F32 221, R_VSRC(238), R_VSRC(240), R_VSRC(242)            ; 019f8: v_max3_num_f32 v221 /*v733*/, v238 /*v750*/, v240 /*v752*/, v242 /*v754*/
+    G1250_V_MAX3_NUM_F32 222, R_VSRC(237), R_VSRC(239), R_VSRC(241)            ; 01a00: v_max3_num_f32 v222 /*v734*/, v237 /*v749*/, v239 /*v751*/, v241 /*v753*/
+    G1250_V_MAX3_NUM_F32 223, R_VSRC(244), R_VSRC(246), R_VSRC(248)            ; 01a08: v_max3_num_f32 v223 /*v735*/, v244 /*v756*/, v246 /*v758*/, v248 /*v760*/
+    G1250_V_MAX3_NUM_F32 224, R_VSRC(243), R_VSRC(245), R_VSRC(247)            ; 01a10: v_max3_num_f32 v224 /*v736*/, v243 /*v755*/, v245 /*v757*/, v247 /*v759*/
+    G1250_V_MAX3_NUM_F32 225, R_VSRC(250), R_VSRC(130), R_VSRC(252)            ; 01a18: v_max3_num_f32 v225 /*v737*/, v250 /*v762*/, v130 /*v642*/, v252 /*v764*/
+    G1250_V_MAX3_NUM_F32 226, R_VSRC(249), R_VSRC(66), R_VSRC(251)             ; 01a20: v_max3_num_f32 v226 /*v738*/, v249 /*v761*/, v66 /*v578*/, v251 /*v763*/
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(209), R_VSRC(216), R_VSRC(218)            ; 01a28: v_max3_num_f32 v209 /*v721*/, v209 /*v721*/, v216 /*v728*/, v218 /*v730*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(214), R_VSRC(215), R_VSRC(217)            ; 01a30: v_max3_num_f32 v214 /*v726*/, v214 /*v726*/, v215 /*v727*/, v217 /*v729*/
+    G1250_V_MAX3_NUM_F32 215, R_VSRC(220), R_VSRC(222), R_VSRC(224)            ; 01a38: v_max3_num_f32 v215 /*v727*/, v220 /*v732*/, v222 /*v734*/, v224 /*v736*/
+    G1250_V_MAX3_NUM_F32 216, R_VSRC(219), R_VSRC(221), R_VSRC(223)            ; 01a40: v_max3_num_f32 v216 /*v728*/, v219 /*v731*/, v221 /*v733*/, v223 /*v735*/
+    G1250_V_MAX3_NUM_F32 217, R_VSRC(226), R_VSRC(254), R_VSRC(73)             ; 01a48: v_max3_num_f32 v217 /*v729*/, v226 /*v738*/, v254 /*v766*/, v73 /*v585*/
+    G1250_V_MAX3_NUM_F32 218, R_VSRC(225), R_VSRC(253), R_VSRC(137)            ; 01a50: v_max3_num_f32 v218 /*v730*/, v225 /*v737*/, v253 /*v765*/, v137 /*v649*/
+    G1250_V_MAX3_NUM_F32 214, R_VSRC(214), R_VSRC(216), R_VSRC(218)            ; 01a58: v_max3_num_f32 v214 /*v726*/, v214 /*v726*/, v216 /*v728*/, v218 /*v730*/
+    G1250_V_MAX3_NUM_F32 209, R_VSRC(209), R_VSRC(215), R_VSRC(217)            ; 01a60: v_max3_num_f32 v209 /*v721*/, v209 /*v721*/, v215 /*v727*/, v217 /*v729*/
+    G1250_V_PERMLANEX16_B32 215, R_VSRC(209), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 01a68: v_permlanex16_b32 v215 /*v727*/, v209 /*v721*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_PERMLANEX16_B32 216, R_VSRC(214), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 01a74: v_permlanex16_b32 v216 /*v728*/, v214 /*v726*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_MAX3_NUM_F32 150, R_VSRC(150), R_VSRC(214), R_VSRC(216)            ; 01a80: v_max3_num_f32 v150 /*v662*/, v150 /*v662*/, v214 /*v726*/, v216 /*v728*/
+    G1250_V_MAX3_NUM_F32 151, R_VSRC(151), R_VSRC(209), R_VSRC(215)            ; 01a88: v_max3_num_f32 v151 /*v663*/, v151 /*v663*/, v209 /*v721*/, v215 /*v727*/
+    G1250_V_CMP_LG_F32_E64 0, S_LIT32, R_VSRC(153), R_IMM(0), 0, 0xff800000    ; 01a90: v_cmp_lg_f32_e64 s0, 0xff800000, v153 /*v665*/
+    G1250_V_CMP_LG_F32_E64 1, S_LIT32, R_VSRC(152), R_IMM(0), 0, 0xff800000    ; 01a9c: v_cmp_lg_f32_e64 s1, 0xff800000, v152 /*v664*/
+    G1250_V_CMP_LG_F32_E64 2, S_LIT32, R_VSRC(151), R_IMM(0), 0, 0xff800000    ; 01aa8: v_cmp_lg_f32_e64 s2, 0xff800000, v151 /*v663*/
+    G1250_V_CMP_LG_F32_E64 3, S_LIT32, R_VSRC(150), R_IMM(0), 0, 0xff800000    ; 01ab4: v_cmp_lg_f32_e64 s3, 0xff800000, v150 /*v662*/
+    G1250_V_DUAL3 VOPD3_CNDMASK_B32, 214, R_IMM(0), 153, 0, VOPD3_CNDMASK_B32, 216, R_IMM(0), 152, 1 ; 01ac0: v_dual_cndmask_b32 v214 /*v726*/, 0, v153 /*v665*/, s0 :: v_dual_cndmask_b32 v216 /*v728*/, 0, v152 /*v664*/, s1
+    G1250_V_DUAL3 VOPD3_CNDMASK_B32, 218, R_IMM(0), 151, 2, VOPD3_CNDMASK_B32, 220, R_IMM(0), 150, 3 ; 01acc: v_dual_cndmask_b32 v218 /*v730*/, 0, v151 /*v663*/, s2 :: v_dual_cndmask_b32 v220 /*v732*/, 0, v150 /*v662*/, s3
+    G1250_S_SET_VGPR_MSB 0xaa49                                                ; 01ad8: s_set_vgpr_msb 0xaa49
+    G1250_V_PK_ADD_F32 178, R_VSRC(178), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01adc: v_pk_add_f32 v[178:179] /*v[434:435]*/, v[178:179] /*v[434:435]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 180, R_VSRC(180), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ae4: v_pk_add_f32 v[180:181] /*v[436:437]*/, v[180:181] /*v[436:437]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 182, R_VSRC(182), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01aec: v_pk_add_f32 v[182:183] /*v[438:439]*/, v[182:183] /*v[438:439]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 184, R_VSRC(184), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01af4: v_pk_add_f32 v[184:185] /*v[440:441]*/, v[184:185] /*v[440:441]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 170, R_VSRC(170), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01afc: v_pk_add_f32 v[170:171] /*v[426:427]*/, v[170:171] /*v[426:427]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 172, R_VSRC(172), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b04: v_pk_add_f32 v[172:173] /*v[428:429]*/, v[172:173] /*v[428:429]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 174, R_VSRC(174), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b0c: v_pk_add_f32 v[174:175] /*v[430:431]*/, v[174:175] /*v[430:431]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 176, R_VSRC(176), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b14: v_pk_add_f32 v[176:177] /*v[432:433]*/, v[176:177] /*v[432:433]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 162, R_VSRC(162), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b1c: v_pk_add_f32 v[162:163] /*v[418:419]*/, v[162:163] /*v[418:419]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 164, R_VSRC(164), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b24: v_pk_add_f32 v[164:165] /*v[420:421]*/, v[164:165] /*v[420:421]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 166, R_VSRC(166), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b2c: v_pk_add_f32 v[166:167] /*v[422:423]*/, v[166:167] /*v[422:423]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 168, R_VSRC(168), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b34: v_pk_add_f32 v[168:169] /*v[424:425]*/, v[168:169] /*v[424:425]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 186, R_VSRC(186), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b3c: v_pk_add_f32 v[186:187] /*v[442:443]*/, v[186:187] /*v[442:443]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 188, R_VSRC(188), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b44: v_pk_add_f32 v[188:189] /*v[444:445]*/, v[188:189] /*v[444:445]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 190, R_VSRC(190), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b4c: v_pk_add_f32 v[190:191] /*v[446:447]*/, v[190:191] /*v[446:447]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 192, R_VSRC(192), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b54: v_pk_add_f32 v[192:193] /*v[448:449]*/, v[192:193] /*v[448:449]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 194, R_VSRC(194), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b5c: v_pk_add_f32 v[194:195] /*v[450:451]*/, v[194:195] /*v[450:451]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 196, R_VSRC(196), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b64: v_pk_add_f32 v[196:197] /*v[452:453]*/, v[196:197] /*v[452:453]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 198, R_VSRC(198), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b6c: v_pk_add_f32 v[198:199] /*v[454:455]*/, v[198:199] /*v[454:455]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 200, R_VSRC(200), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b74: v_pk_add_f32 v[200:201] /*v[456:457]*/, v[200:201] /*v[456:457]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 210, R_VSRC(210), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b7c: v_pk_add_f32 v[210:211] /*v[466:467]*/, v[210:211] /*v[466:467]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 212, R_VSRC(212), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b84: v_pk_add_f32 v[212:213] /*v[468:469]*/, v[212:213] /*v[468:469]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 214, R_VSRC(214), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b8c: v_pk_add_f32 v[214:215] /*v[470:471]*/, v[214:215] /*v[470:471]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 216, R_VSRC(216), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b94: v_pk_add_f32 v[216:217] /*v[472:473]*/, v[216:217] /*v[472:473]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 218, R_VSRC(218), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01b9c: v_pk_add_f32 v[218:219] /*v[474:475]*/, v[218:219] /*v[474:475]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 220, R_VSRC(220), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ba4: v_pk_add_f32 v[220:221] /*v[476:477]*/, v[220:221] /*v[476:477]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 222, R_VSRC(222), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bac: v_pk_add_f32 v[222:223] /*v[478:479]*/, v[222:223] /*v[478:479]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 224, R_VSRC(224), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bb4: v_pk_add_f32 v[224:225] /*v[480:481]*/, v[224:225] /*v[480:481]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 226, R_VSRC(226), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bbc: v_pk_add_f32 v[226:227] /*v[482:483]*/, v[226:227] /*v[482:483]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 228, R_VSRC(228), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bc4: v_pk_add_f32 v[228:229] /*v[484:485]*/, v[228:229] /*v[484:485]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 230, R_VSRC(230), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bcc: v_pk_add_f32 v[230:231] /*v[486:487]*/, v[230:231] /*v[486:487]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 232, R_VSRC(232), R_VSRC(214), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bd4: v_pk_add_f32 v[232:233] /*v[488:489]*/, v[232:233] /*v[488:489]*/, v[214:215] /*v[726:727]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 154, R_VSRC(154), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bdc: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[154:155] /*v[410:411]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 156, R_VSRC(156), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01be4: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[156:157] /*v[412:413]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 158, R_VSRC(158), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bec: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[158:159] /*v[414:415]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 160, R_VSRC(160), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bf4: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[160:161] /*v[416:417]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 146, R_VSRC(146), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01bfc: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[146:147] /*v[402:403]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c04: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 150, R_VSRC(150), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c0c: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[150:151] /*v[406:407]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 152, R_VSRC(152), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c14: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[152:153] /*v[408:409]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 138, R_VSRC(138), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c1c: v_pk_add_f32 v[138:139] /*v[394:395]*/, v[138:139] /*v[394:395]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 140, R_VSRC(140), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c24: v_pk_add_f32 v[140:141] /*v[396:397]*/, v[140:141] /*v[396:397]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 142, R_VSRC(142), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c2c: v_pk_add_f32 v[142:143] /*v[398:399]*/, v[142:143] /*v[398:399]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 144, R_VSRC(144), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c34: v_pk_add_f32 v[144:145] /*v[400:401]*/, v[144:145] /*v[400:401]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 202, R_VSRC(202), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c3c: v_pk_add_f32 v[202:203] /*v[458:459]*/, v[202:203] /*v[458:459]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 204, R_VSRC(204), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c44: v_pk_add_f32 v[204:205] /*v[460:461]*/, v[204:205] /*v[460:461]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 206, R_VSRC(206), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c4c: v_pk_add_f32 v[206:207] /*v[462:463]*/, v[206:207] /*v[462:463]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 208, R_VSRC(208), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c54: v_pk_add_f32 v[208:209] /*v[464:465]*/, v[208:209] /*v[464:465]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 234, R_VSRC(234), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c5c: v_pk_add_f32 v[234:235] /*v[490:491]*/, v[234:235] /*v[490:491]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 236, R_VSRC(236), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c64: v_pk_add_f32 v[236:237] /*v[492:493]*/, v[236:237] /*v[492:493]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 238, R_VSRC(238), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c6c: v_pk_add_f32 v[238:239] /*v[494:495]*/, v[238:239] /*v[494:495]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 240, R_VSRC(240), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c74: v_pk_add_f32 v[240:241] /*v[496:497]*/, v[240:241] /*v[496:497]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 242, R_VSRC(242), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c7c: v_pk_add_f32 v[242:243] /*v[498:499]*/, v[242:243] /*v[498:499]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 244, R_VSRC(244), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c84: v_pk_add_f32 v[244:245] /*v[500:501]*/, v[244:245] /*v[500:501]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 246, R_VSRC(246), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c8c: v_pk_add_f32 v[246:247] /*v[502:503]*/, v[246:247] /*v[502:503]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 248, R_VSRC(248), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c94: v_pk_add_f32 v[248:249] /*v[504:505]*/, v[248:249] /*v[504:505]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 250, R_VSRC(250), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01c9c: v_pk_add_f32 v[250:251] /*v[506:507]*/, v[250:251] /*v[506:507]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 252, R_VSRC(252), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ca4: v_pk_add_f32 v[252:253] /*v[508:509]*/, v[252:253] /*v[508:509]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 254, R_VSRC(254), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cac: v_pk_add_f32 v[254:255] /*v[510:511]*/, v[254:255] /*v[510:511]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_S_SET_VGPR_MSB 0x498a                                                ; 01cb4: s_set_vgpr_msb 0x498a
+    G1250_V_PK_ADD_F32 0, R_VSRC(0), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cb8: v_pk_add_f32 v[0:1] /*v[512:513]*/, v[0:1] /*v[512:513]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 2, R_VSRC(2), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cc0: v_pk_add_f32 v[2:3] /*v[514:515]*/, v[2:3] /*v[514:515]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 4, R_VSRC(4), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cc8: v_pk_add_f32 v[4:5] /*v[516:517]*/, v[4:5] /*v[516:517]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 6, R_VSRC(6), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cd0: v_pk_add_f32 v[6:7] /*v[518:519]*/, v[6:7] /*v[518:519]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 8, R_VSRC(8), R_VSRC(216), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cd8: v_pk_add_f32 v[8:9] /*v[520:521]*/, v[8:9] /*v[520:521]*/, v[216:217] /*v[728:729]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 10, R_VSRC(10), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ce0: v_pk_add_f32 v[10:11] /*v[522:523]*/, v[10:11] /*v[522:523]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 12, R_VSRC(12), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ce8: v_pk_add_f32 v[12:13] /*v[524:525]*/, v[12:13] /*v[524:525]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 14, R_VSRC(14), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cf0: v_pk_add_f32 v[14:15] /*v[526:527]*/, v[14:15] /*v[526:527]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 16, R_VSRC(16), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01cf8: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[16:17] /*v[528:529]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 18, R_VSRC(18), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d00: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[18:19] /*v[530:531]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 20, R_VSRC(20), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d08: v_pk_add_f32 v[20:21] /*v[532:533]*/, v[20:21] /*v[532:533]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 22, R_VSRC(22), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d10: v_pk_add_f32 v[22:23] /*v[534:535]*/, v[22:23] /*v[534:535]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 24, R_VSRC(24), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d18: v_pk_add_f32 v[24:25] /*v[536:537]*/, v[24:25] /*v[536:537]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 26, R_VSRC(26), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d20: v_pk_add_f32 v[26:27] /*v[538:539]*/, v[26:27] /*v[538:539]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 28, R_VSRC(28), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d28: v_pk_add_f32 v[28:29] /*v[540:541]*/, v[28:29] /*v[540:541]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 30, R_VSRC(30), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d30: v_pk_add_f32 v[30:31] /*v[542:543]*/, v[30:31] /*v[542:543]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 32, R_VSRC(32), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d38: v_pk_add_f32 v[32:33] /*v[544:545]*/, v[32:33] /*v[544:545]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 34, R_VSRC(34), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d40: v_pk_add_f32 v[34:35] /*v[546:547]*/, v[34:35] /*v[546:547]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 36, R_VSRC(36), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d48: v_pk_add_f32 v[36:37] /*v[548:549]*/, v[36:37] /*v[548:549]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 38, R_VSRC(38), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d50: v_pk_add_f32 v[38:39] /*v[550:551]*/, v[38:39] /*v[550:551]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 40, R_VSRC(40), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d58: v_pk_add_f32 v[40:41] /*v[552:553]*/, v[40:41] /*v[552:553]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 42, R_VSRC(42), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d60: v_pk_add_f32 v[42:43] /*v[554:555]*/, v[42:43] /*v[554:555]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 44, R_VSRC(44), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d68: v_pk_add_f32 v[44:45] /*v[556:557]*/, v[44:45] /*v[556:557]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 46, R_VSRC(46), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d70: v_pk_add_f32 v[46:47] /*v[558:559]*/, v[46:47] /*v[558:559]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 48, R_VSRC(48), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d78: v_pk_add_f32 v[48:49] /*v[560:561]*/, v[48:49] /*v[560:561]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 50, R_VSRC(50), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d80: v_pk_add_f32 v[50:51] /*v[562:563]*/, v[50:51] /*v[562:563]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 52, R_VSRC(52), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d88: v_pk_add_f32 v[52:53] /*v[564:565]*/, v[52:53] /*v[564:565]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 54, R_VSRC(54), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d90: v_pk_add_f32 v[54:55] /*v[566:567]*/, v[54:55] /*v[566:567]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 56, R_VSRC(56), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01d98: v_pk_add_f32 v[56:57] /*v[568:569]*/, v[56:57] /*v[568:569]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 58, R_VSRC(58), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01da0: v_pk_add_f32 v[58:59] /*v[570:571]*/, v[58:59] /*v[570:571]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 60, R_VSRC(60), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01da8: v_pk_add_f32 v[60:61] /*v[572:573]*/, v[60:61] /*v[572:573]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 62, R_VSRC(62), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01db0: v_pk_add_f32 v[62:63] /*v[574:575]*/, v[62:63] /*v[574:575]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 64, R_VSRC(64), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01db8: v_pk_add_f32 v[64:65] /*v[576:577]*/, v[64:65] /*v[576:577]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 66, R_VSRC(66), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01dc0: v_pk_add_f32 v[66:67] /*v[578:579]*/, v[66:67] /*v[578:579]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 68, R_VSRC(68), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01dc8: v_pk_add_f32 v[68:69] /*v[580:581]*/, v[68:69] /*v[580:581]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 70, R_VSRC(70), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01dd0: v_pk_add_f32 v[70:71] /*v[582:583]*/, v[70:71] /*v[582:583]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 72, R_VSRC(72), R_VSRC(218), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01dd8: v_pk_add_f32 v[72:73] /*v[584:585]*/, v[72:73] /*v[584:585]*/, v[218:219] /*v[730:731]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 74, R_VSRC(74), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01de0: v_pk_add_f32 v[74:75] /*v[586:587]*/, v[74:75] /*v[586:587]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 76, R_VSRC(76), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01de8: v_pk_add_f32 v[76:77] /*v[588:589]*/, v[76:77] /*v[588:589]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 78, R_VSRC(78), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01df0: v_pk_add_f32 v[78:79] /*v[590:591]*/, v[78:79] /*v[590:591]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 80, R_VSRC(80), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01df8: v_pk_add_f32 v[80:81] /*v[592:593]*/, v[80:81] /*v[592:593]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 82, R_VSRC(82), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e00: v_pk_add_f32 v[82:83] /*v[594:595]*/, v[82:83] /*v[594:595]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 84, R_VSRC(84), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e08: v_pk_add_f32 v[84:85] /*v[596:597]*/, v[84:85] /*v[596:597]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 86, R_VSRC(86), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e10: v_pk_add_f32 v[86:87] /*v[598:599]*/, v[86:87] /*v[598:599]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 88, R_VSRC(88), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e18: v_pk_add_f32 v[88:89] /*v[600:601]*/, v[88:89] /*v[600:601]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 90, R_VSRC(90), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e20: v_pk_add_f32 v[90:91] /*v[602:603]*/, v[90:91] /*v[602:603]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 92, R_VSRC(92), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e28: v_pk_add_f32 v[92:93] /*v[604:605]*/, v[92:93] /*v[604:605]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 94, R_VSRC(94), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e30: v_pk_add_f32 v[94:95] /*v[606:607]*/, v[94:95] /*v[606:607]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 96, R_VSRC(96), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e38: v_pk_add_f32 v[96:97] /*v[608:609]*/, v[96:97] /*v[608:609]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 98, R_VSRC(98), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e40: v_pk_add_f32 v[98:99] /*v[610:611]*/, v[98:99] /*v[610:611]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 100, R_VSRC(100), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e48: v_pk_add_f32 v[100:101] /*v[612:613]*/, v[100:101] /*v[612:613]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 102, R_VSRC(102), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e50: v_pk_add_f32 v[102:103] /*v[614:615]*/, v[102:103] /*v[614:615]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 104, R_VSRC(104), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e58: v_pk_add_f32 v[104:105] /*v[616:617]*/, v[104:105] /*v[616:617]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 106, R_VSRC(106), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e60: v_pk_add_f32 v[106:107] /*v[618:619]*/, v[106:107] /*v[618:619]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 108, R_VSRC(108), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e68: v_pk_add_f32 v[108:109] /*v[620:621]*/, v[108:109] /*v[620:621]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 110, R_VSRC(110), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e70: v_pk_add_f32 v[110:111] /*v[622:623]*/, v[110:111] /*v[622:623]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 112, R_VSRC(112), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e78: v_pk_add_f32 v[112:113] /*v[624:625]*/, v[112:113] /*v[624:625]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 114, R_VSRC(114), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e80: v_pk_add_f32 v[114:115] /*v[626:627]*/, v[114:115] /*v[626:627]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 116, R_VSRC(116), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e88: v_pk_add_f32 v[116:117] /*v[628:629]*/, v[116:117] /*v[628:629]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 118, R_VSRC(118), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e90: v_pk_add_f32 v[118:119] /*v[630:631]*/, v[118:119] /*v[630:631]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 120, R_VSRC(120), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01e98: v_pk_add_f32 v[120:121] /*v[632:633]*/, v[120:121] /*v[632:633]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 122, R_VSRC(122), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ea0: v_pk_add_f32 v[122:123] /*v[634:635]*/, v[122:123] /*v[634:635]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 124, R_VSRC(124), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ea8: v_pk_add_f32 v[124:125] /*v[636:637]*/, v[124:125] /*v[636:637]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 126, R_VSRC(126), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01eb0: v_pk_add_f32 v[126:127] /*v[638:639]*/, v[126:127] /*v[638:639]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 128, R_VSRC(128), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01eb8: v_pk_add_f32 v[128:129] /*v[640:641]*/, v[128:129] /*v[640:641]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 130, R_VSRC(130), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ec0: v_pk_add_f32 v[130:131] /*v[642:643]*/, v[130:131] /*v[642:643]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 132, R_VSRC(132), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ec8: v_pk_add_f32 v[132:133] /*v[644:645]*/, v[132:133] /*v[644:645]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 134, R_VSRC(134), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ed0: v_pk_add_f32 v[134:135] /*v[646:647]*/, v[134:135] /*v[646:647]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_V_PK_ADD_F32 136, R_VSRC(136), R_VSRC(220), R_IMM(0), P_OPSEL_HI(5)|P_NEG_LO(2)|P_NEG_HI(2) ; 01ed8: v_pk_add_f32 v[136:137] /*v[648:649]*/, v[136:137] /*v[648:649]*/, v[220:221] /*v[732:733]*/ op_sel_hi:[1,0] neg_lo:[0,1] neg_hi:[0,1]
+    G1250_S_SET_VGPR_MSB 0x8a41                                                ; 01ee0: s_set_vgpr_msb 0x8a41
+    G1250_V_EXP_F32_E32 178, R_VSRC(178)                                       ; 01ee4: v_exp_f32_e32 v178 /*v434*/, v178 /*v434*/
+    G1250_V_EXP_F32_E32 179, R_VSRC(179)                                       ; 01ee8: v_exp_f32_e32 v179 /*v435*/, v179 /*v435*/
+    G1250_V_EXP_F32_E32 180, R_VSRC(180)                                       ; 01eec: v_exp_f32_e32 v180 /*v436*/, v180 /*v436*/
+    G1250_V_EXP_F32_E32 181, R_VSRC(181)                                       ; 01ef0: v_exp_f32_e32 v181 /*v437*/, v181 /*v437*/
+    G1250_V_EXP_F32_E32 182, R_VSRC(182)                                       ; 01ef4: v_exp_f32_e32 v182 /*v438*/, v182 /*v438*/
+    G1250_V_EXP_F32_E32 183, R_VSRC(183)                                       ; 01ef8: v_exp_f32_e32 v183 /*v439*/, v183 /*v439*/
+    G1250_V_EXP_F32_E32 184, R_VSRC(184)                                       ; 01efc: v_exp_f32_e32 v184 /*v440*/, v184 /*v440*/
+    G1250_V_EXP_F32_E32 185, R_VSRC(185)                                       ; 01f00: v_exp_f32_e32 v185 /*v441*/, v185 /*v441*/
+    G1250_V_EXP_F32_E32 170, R_VSRC(170)                                       ; 01f04: v_exp_f32_e32 v170 /*v426*/, v170 /*v426*/
+    G1250_V_EXP_F32_E32 171, R_VSRC(171)                                       ; 01f08: v_exp_f32_e32 v171 /*v427*/, v171 /*v427*/
+    G1250_V_EXP_F32_E32 172, R_VSRC(172)                                       ; 01f0c: v_exp_f32_e32 v172 /*v428*/, v172 /*v428*/
+    G1250_V_EXP_F32_E32 173, R_VSRC(173)                                       ; 01f10: v_exp_f32_e32 v173 /*v429*/, v173 /*v429*/
+    G1250_V_EXP_F32_E32 174, R_VSRC(174)                                       ; 01f14: v_exp_f32_e32 v174 /*v430*/, v174 /*v430*/
+    G1250_V_EXP_F32_E32 175, R_VSRC(175)                                       ; 01f18: v_exp_f32_e32 v175 /*v431*/, v175 /*v431*/
+    G1250_V_EXP_F32_E32 176, R_VSRC(176)                                       ; 01f1c: v_exp_f32_e32 v176 /*v432*/, v176 /*v432*/
+    G1250_V_EXP_F32_E32 177, R_VSRC(177)                                       ; 01f20: v_exp_f32_e32 v177 /*v433*/, v177 /*v433*/
+    G1250_V_EXP_F32_E32 162, R_VSRC(162)                                       ; 01f24: v_exp_f32_e32 v162 /*v418*/, v162 /*v418*/
+    G1250_V_EXP_F32_E32 163, R_VSRC(163)                                       ; 01f28: v_exp_f32_e32 v163 /*v419*/, v163 /*v419*/
+    G1250_V_EXP_F32_E32 164, R_VSRC(164)                                       ; 01f2c: v_exp_f32_e32 v164 /*v420*/, v164 /*v420*/
+    G1250_V_EXP_F32_E32 165, R_VSRC(165)                                       ; 01f30: v_exp_f32_e32 v165 /*v421*/, v165 /*v421*/
+    G1250_V_EXP_F32_E32 166, R_VSRC(166)                                       ; 01f34: v_exp_f32_e32 v166 /*v422*/, v166 /*v422*/
+    G1250_V_EXP_F32_E32 167, R_VSRC(167)                                       ; 01f38: v_exp_f32_e32 v167 /*v423*/, v167 /*v423*/
+    G1250_V_EXP_F32_E32 168, R_VSRC(168)                                       ; 01f3c: v_exp_f32_e32 v168 /*v424*/, v168 /*v424*/
+    G1250_V_EXP_F32_E32 169, R_VSRC(169)                                       ; 01f40: v_exp_f32_e32 v169 /*v425*/, v169 /*v425*/
+    G1250_V_EXP_F32_E32 186, R_VSRC(186)                                       ; 01f44: v_exp_f32_e32 v186 /*v442*/, v186 /*v442*/
+    G1250_V_EXP_F32_E32 187, R_VSRC(187)                                       ; 01f48: v_exp_f32_e32 v187 /*v443*/, v187 /*v443*/
+    G1250_V_EXP_F32_E32 188, R_VSRC(188)                                       ; 01f4c: v_exp_f32_e32 v188 /*v444*/, v188 /*v444*/
+    G1250_V_EXP_F32_E32 189, R_VSRC(189)                                       ; 01f50: v_exp_f32_e32 v189 /*v445*/, v189 /*v445*/
+    G1250_V_EXP_F32_E32 190, R_VSRC(190)                                       ; 01f54: v_exp_f32_e32 v190 /*v446*/, v190 /*v446*/
+    G1250_V_EXP_F32_E32 191, R_VSRC(191)                                       ; 01f58: v_exp_f32_e32 v191 /*v447*/, v191 /*v447*/
+    G1250_V_EXP_F32_E32 192, R_VSRC(192)                                       ; 01f5c: v_exp_f32_e32 v192 /*v448*/, v192 /*v448*/
+    G1250_V_EXP_F32_E32 193, R_VSRC(193)                                       ; 01f60: v_exp_f32_e32 v193 /*v449*/, v193 /*v449*/
+    G1250_V_EXP_F32_E32 194, R_VSRC(194)                                       ; 01f64: v_exp_f32_e32 v194 /*v450*/, v194 /*v450*/
+    G1250_V_EXP_F32_E32 195, R_VSRC(195)                                       ; 01f68: v_exp_f32_e32 v195 /*v451*/, v195 /*v451*/
+    G1250_V_EXP_F32_E32 196, R_VSRC(196)                                       ; 01f6c: v_exp_f32_e32 v196 /*v452*/, v196 /*v452*/
+    G1250_V_EXP_F32_E32 197, R_VSRC(197)                                       ; 01f70: v_exp_f32_e32 v197 /*v453*/, v197 /*v453*/
+    G1250_V_EXP_F32_E32 198, R_VSRC(198)                                       ; 01f74: v_exp_f32_e32 v198 /*v454*/, v198 /*v454*/
+    G1250_V_EXP_F32_E32 199, R_VSRC(199)                                       ; 01f78: v_exp_f32_e32 v199 /*v455*/, v199 /*v455*/
+    G1250_V_EXP_F32_E32 200, R_VSRC(200)                                       ; 01f7c: v_exp_f32_e32 v200 /*v456*/, v200 /*v456*/
+    G1250_V_EXP_F32_E32 201, R_VSRC(201)                                       ; 01f80: v_exp_f32_e32 v201 /*v457*/, v201 /*v457*/
+    G1250_V_EXP_F32_E32 210, R_VSRC(210)                                       ; 01f84: v_exp_f32_e32 v210 /*v466*/, v210 /*v466*/
+    G1250_V_EXP_F32_E32 211, R_VSRC(211)                                       ; 01f88: v_exp_f32_e32 v211 /*v467*/, v211 /*v467*/
+    G1250_V_EXP_F32_E32 212, R_VSRC(212)                                       ; 01f8c: v_exp_f32_e32 v212 /*v468*/, v212 /*v468*/
+    G1250_V_EXP_F32_E32 213, R_VSRC(213)                                       ; 01f90: v_exp_f32_e32 v213 /*v469*/, v213 /*v469*/
+    G1250_V_EXP_F32_E32 214, R_VSRC(214)                                       ; 01f94: v_exp_f32_e32 v214 /*v470*/, v214 /*v470*/
+    G1250_V_EXP_F32_E32 215, R_VSRC(215)                                       ; 01f98: v_exp_f32_e32 v215 /*v471*/, v215 /*v471*/
+    G1250_V_EXP_F32_E32 216, R_VSRC(216)                                       ; 01f9c: v_exp_f32_e32 v216 /*v472*/, v216 /*v472*/
+    G1250_V_EXP_F32_E32 217, R_VSRC(217)                                       ; 01fa0: v_exp_f32_e32 v217 /*v473*/, v217 /*v473*/
+    G1250_V_EXP_F32_E32 218, R_VSRC(218)                                       ; 01fa4: v_exp_f32_e32 v218 /*v474*/, v218 /*v474*/
+    G1250_V_EXP_F32_E32 219, R_VSRC(219)                                       ; 01fa8: v_exp_f32_e32 v219 /*v475*/, v219 /*v475*/
+    G1250_V_EXP_F32_E32 220, R_VSRC(220)                                       ; 01fac: v_exp_f32_e32 v220 /*v476*/, v220 /*v476*/
+    G1250_V_EXP_F32_E32 221, R_VSRC(221)                                       ; 01fb0: v_exp_f32_e32 v221 /*v477*/, v221 /*v477*/
+    G1250_V_EXP_F32_E32 222, R_VSRC(222)                                       ; 01fb4: v_exp_f32_e32 v222 /*v478*/, v222 /*v478*/
+    G1250_V_EXP_F32_E32 223, R_VSRC(223)                                       ; 01fb8: v_exp_f32_e32 v223 /*v479*/, v223 /*v479*/
+    G1250_V_EXP_F32_E32 224, R_VSRC(224)                                       ; 01fbc: v_exp_f32_e32 v224 /*v480*/, v224 /*v480*/
+    G1250_V_EXP_F32_E32 225, R_VSRC(225)                                       ; 01fc0: v_exp_f32_e32 v225 /*v481*/, v225 /*v481*/
+    G1250_V_EXP_F32_E32 226, R_VSRC(226)                                       ; 01fc4: v_exp_f32_e32 v226 /*v482*/, v226 /*v482*/
+    G1250_V_EXP_F32_E32 227, R_VSRC(227)                                       ; 01fc8: v_exp_f32_e32 v227 /*v483*/, v227 /*v483*/
+    G1250_V_EXP_F32_E32 228, R_VSRC(228)                                       ; 01fcc: v_exp_f32_e32 v228 /*v484*/, v228 /*v484*/
+    G1250_V_EXP_F32_E32 229, R_VSRC(229)                                       ; 01fd0: v_exp_f32_e32 v229 /*v485*/, v229 /*v485*/
+    G1250_V_EXP_F32_E32 230, R_VSRC(230)                                       ; 01fd4: v_exp_f32_e32 v230 /*v486*/, v230 /*v486*/
+    G1250_V_EXP_F32_E32 231, R_VSRC(231)                                       ; 01fd8: v_exp_f32_e32 v231 /*v487*/, v231 /*v487*/
+    G1250_V_EXP_F32_E32 232, R_VSRC(232)                                       ; 01fdc: v_exp_f32_e32 v232 /*v488*/, v232 /*v488*/
+    G1250_V_EXP_F32_E32 233, R_VSRC(233)                                       ; 01fe0: v_exp_f32_e32 v233 /*v489*/, v233 /*v489*/
+    G1250_S_SET_VGPR_MSB 0x4181                                                ; 01fe4: s_set_vgpr_msb 0x4181
+    G1250_V_EXP_F32_E32 226, R_VSRC(154)                                       ; 01fe8: v_exp_f32_e32 v226 /*v738*/, v154 /*v410*/
+    G1250_V_EXP_F32_E32 227, R_VSRC(155)                                       ; 01fec: v_exp_f32_e32 v227 /*v739*/, v155 /*v411*/
+    G1250_V_EXP_F32_E32 228, R_VSRC(156)                                       ; 01ff0: v_exp_f32_e32 v228 /*v740*/, v156 /*v412*/
+    G1250_V_EXP_F32_E32 229, R_VSRC(157)                                       ; 01ff4: v_exp_f32_e32 v229 /*v741*/, v157 /*v413*/
+    G1250_V_EXP_F32_E32 234, R_VSRC(158)                                       ; 01ff8: v_exp_f32_e32 v234 /*v746*/, v158 /*v414*/
+    G1250_V_EXP_F32_E32 235, R_VSRC(159)                                       ; 01ffc: v_exp_f32_e32 v235 /*v747*/, v159 /*v415*/
+    G1250_V_EXP_F32_E32 236, R_VSRC(160)                                       ; 02000: v_exp_f32_e32 v236 /*v748*/, v160 /*v416*/
+    G1250_V_EXP_F32_E32 237, R_VSRC(161)                                       ; 02004: v_exp_f32_e32 v237 /*v749*/, v161 /*v417*/
+    G1250_V_EXP_F32_E32 242, R_VSRC(146)                                       ; 02008: v_exp_f32_e32 v242 /*v754*/, v146 /*v402*/
+    G1250_V_EXP_F32_E32 243, R_VSRC(147)                                       ; 0200c: v_exp_f32_e32 v243 /*v755*/, v147 /*v403*/
+    G1250_V_EXP_F32_E32 244, R_VSRC(148)                                       ; 02010: v_exp_f32_e32 v244 /*v756*/, v148 /*v404*/
+    G1250_V_EXP_F32_E32 245, R_VSRC(149)                                       ; 02014: v_exp_f32_e32 v245 /*v757*/, v149 /*v405*/
+    G1250_V_EXP_F32_E32 250, R_VSRC(150)                                       ; 02018: v_exp_f32_e32 v250 /*v762*/, v150 /*v406*/
+    G1250_V_EXP_F32_E32 251, R_VSRC(151)                                       ; 0201c: v_exp_f32_e32 v251 /*v763*/, v151 /*v407*/
+    G1250_V_EXP_F32_E32 252, R_VSRC(152)                                       ; 02020: v_exp_f32_e32 v252 /*v764*/, v152 /*v408*/
+    G1250_V_EXP_F32_E32 253, R_VSRC(153)                                       ; 02024: v_exp_f32_e32 v253 /*v765*/, v153 /*v409*/
+    G1250_S_SET_VGPR_MSB 0x81c1                                                ; 02028: s_set_vgpr_msb 0x81c1
+    G1250_V_EXP_F32_E32 2, R_VSRC(138)                                         ; 0202c: v_exp_f32_e32 v2 /*v770*/, v138 /*v394*/
+    G1250_V_EXP_F32_E32 3, R_VSRC(139)                                         ; 02030: v_exp_f32_e32 v3 /*v771*/, v139 /*v395*/
+    G1250_V_EXP_F32_E32 4, R_VSRC(140)                                         ; 02034: v_exp_f32_e32 v4 /*v772*/, v140 /*v396*/
+    G1250_V_EXP_F32_E32 5, R_VSRC(141)                                         ; 02038: v_exp_f32_e32 v5 /*v773*/, v141 /*v397*/
+    G1250_V_EXP_F32_E32 10, R_VSRC(142)                                        ; 0203c: v_exp_f32_e32 v10 /*v778*/, v142 /*v398*/
+    G1250_V_EXP_F32_E32 11, R_VSRC(143)                                        ; 02040: v_exp_f32_e32 v11 /*v779*/, v143 /*v399*/
+    G1250_V_EXP_F32_E32 12, R_VSRC(144)                                        ; 02044: v_exp_f32_e32 v12 /*v780*/, v144 /*v400*/
+    G1250_V_EXP_F32_E32 13, R_VSRC(145)                                        ; 02048: v_exp_f32_e32 v13 /*v781*/, v145 /*v401*/
+    G1250_S_SET_VGPR_MSB 0xc141                                                ; 0204c: s_set_vgpr_msb 0xc141
+    G1250_V_EXP_F32_E32 202, R_VSRC(202)                                       ; 02050: v_exp_f32_e32 v202 /*v458*/, v202 /*v458*/
+    G1250_V_EXP_F32_E32 203, R_VSRC(203)                                       ; 02054: v_exp_f32_e32 v203 /*v459*/, v203 /*v459*/
+    G1250_V_EXP_F32_E32 204, R_VSRC(204)                                       ; 02058: v_exp_f32_e32 v204 /*v460*/, v204 /*v460*/
+    G1250_V_EXP_F32_E32 205, R_VSRC(205)                                       ; 0205c: v_exp_f32_e32 v205 /*v461*/, v205 /*v461*/
+    G1250_V_EXP_F32_E32 206, R_VSRC(206)                                       ; 02060: v_exp_f32_e32 v206 /*v462*/, v206 /*v462*/
+    G1250_V_EXP_F32_E32 207, R_VSRC(207)                                       ; 02064: v_exp_f32_e32 v207 /*v463*/, v207 /*v463*/
+    G1250_V_EXP_F32_E32 208, R_VSRC(208)                                       ; 02068: v_exp_f32_e32 v208 /*v464*/, v208 /*v464*/
+    G1250_V_EXP_F32_E32 209, R_VSRC(209)                                       ; 0206c: v_exp_f32_e32 v209 /*v465*/, v209 /*v465*/
+    G1250_V_EXP_F32_E32 234, R_VSRC(234)                                       ; 02070: v_exp_f32_e32 v234 /*v490*/, v234 /*v490*/
+    G1250_V_EXP_F32_E32 235, R_VSRC(235)                                       ; 02074: v_exp_f32_e32 v235 /*v491*/, v235 /*v491*/
+    G1250_V_EXP_F32_E32 236, R_VSRC(236)                                       ; 02078: v_exp_f32_e32 v236 /*v492*/, v236 /*v492*/
+    G1250_V_EXP_F32_E32 237, R_VSRC(237)                                       ; 0207c: v_exp_f32_e32 v237 /*v493*/, v237 /*v493*/
+    G1250_V_EXP_F32_E32 238, R_VSRC(238)                                       ; 02080: v_exp_f32_e32 v238 /*v494*/, v238 /*v494*/
+    G1250_V_EXP_F32_E32 239, R_VSRC(239)                                       ; 02084: v_exp_f32_e32 v239 /*v495*/, v239 /*v495*/
+    G1250_V_EXP_F32_E32 240, R_VSRC(240)                                       ; 02088: v_exp_f32_e32 v240 /*v496*/, v240 /*v496*/
+    G1250_V_EXP_F32_E32 241, R_VSRC(241)                                       ; 0208c: v_exp_f32_e32 v241 /*v497*/, v241 /*v497*/
+    G1250_V_EXP_F32_E32 242, R_VSRC(242)                                       ; 02090: v_exp_f32_e32 v242 /*v498*/, v242 /*v498*/
+    G1250_V_EXP_F32_E32 243, R_VSRC(243)                                       ; 02094: v_exp_f32_e32 v243 /*v499*/, v243 /*v499*/
+    G1250_V_EXP_F32_E32 244, R_VSRC(244)                                       ; 02098: v_exp_f32_e32 v244 /*v500*/, v244 /*v500*/
+    G1250_V_EXP_F32_E32 245, R_VSRC(245)                                       ; 0209c: v_exp_f32_e32 v245 /*v501*/, v245 /*v501*/
+    G1250_V_EXP_F32_E32 246, R_VSRC(246)                                       ; 020a0: v_exp_f32_e32 v246 /*v502*/, v246 /*v502*/
+    G1250_V_EXP_F32_E32 247, R_VSRC(247)                                       ; 020a4: v_exp_f32_e32 v247 /*v503*/, v247 /*v503*/
+    G1250_V_EXP_F32_E32 248, R_VSRC(248)                                       ; 020a8: v_exp_f32_e32 v248 /*v504*/, v248 /*v504*/
+    G1250_V_EXP_F32_E32 249, R_VSRC(249)                                       ; 020ac: v_exp_f32_e32 v249 /*v505*/, v249 /*v505*/
+    G1250_V_EXP_F32_E32 250, R_VSRC(250)                                       ; 020b0: v_exp_f32_e32 v250 /*v506*/, v250 /*v506*/
+    G1250_V_EXP_F32_E32 251, R_VSRC(251)                                       ; 020b4: v_exp_f32_e32 v251 /*v507*/, v251 /*v507*/
+    G1250_V_EXP_F32_E32 252, R_VSRC(252)                                       ; 020b8: v_exp_f32_e32 v252 /*v508*/, v252 /*v508*/
+    G1250_V_EXP_F32_E32 253, R_VSRC(253)                                       ; 020bc: v_exp_f32_e32 v253 /*v509*/, v253 /*v509*/
+    G1250_V_EXP_F32_E32 254, R_VSRC(254)                                       ; 020c0: v_exp_f32_e32 v254 /*v510*/, v254 /*v510*/
+    G1250_V_EXP_F32_E32 255, R_VSRC(255)                                       ; 020c4: v_exp_f32_e32 v255 /*v511*/, v255 /*v511*/
+    G1250_S_SET_VGPR_MSB 0x4182                                                ; 020c8: s_set_vgpr_msb 0x4182
+    G1250_V_EXP_F32_E32 0, R_VSRC(0)                                           ; 020cc: v_exp_f32_e32 v0 /*v512*/, v0 /*v512*/
+    G1250_V_EXP_F32_E32 1, R_VSRC(1)                                           ; 020d0: v_exp_f32_e32 v1 /*v513*/, v1 /*v513*/
+    G1250_V_EXP_F32_E32 2, R_VSRC(2)                                           ; 020d4: v_exp_f32_e32 v2 /*v514*/, v2 /*v514*/
+    G1250_V_EXP_F32_E32 3, R_VSRC(3)                                           ; 020d8: v_exp_f32_e32 v3 /*v515*/, v3 /*v515*/
+    G1250_V_EXP_F32_E32 4, R_VSRC(4)                                           ; 020dc: v_exp_f32_e32 v4 /*v516*/, v4 /*v516*/
+    G1250_V_EXP_F32_E32 5, R_VSRC(5)                                           ; 020e0: v_exp_f32_e32 v5 /*v517*/, v5 /*v517*/
+    G1250_V_EXP_F32_E32 6, R_VSRC(6)                                           ; 020e4: v_exp_f32_e32 v6 /*v518*/, v6 /*v518*/
+    G1250_V_EXP_F32_E32 7, R_VSRC(7)                                           ; 020e8: v_exp_f32_e32 v7 /*v519*/, v7 /*v519*/
+    G1250_V_EXP_F32_E32 8, R_VSRC(8)                                           ; 020ec: v_exp_f32_e32 v8 /*v520*/, v8 /*v520*/
+    G1250_V_EXP_F32_E32 9, R_VSRC(9)                                           ; 020f0: v_exp_f32_e32 v9 /*v521*/, v9 /*v521*/
+    G1250_V_EXP_F32_E32 10, R_VSRC(10)                                         ; 020f4: v_exp_f32_e32 v10 /*v522*/, v10 /*v522*/
+    G1250_V_EXP_F32_E32 11, R_VSRC(11)                                         ; 020f8: v_exp_f32_e32 v11 /*v523*/, v11 /*v523*/
+    G1250_V_EXP_F32_E32 12, R_VSRC(12)                                         ; 020fc: v_exp_f32_e32 v12 /*v524*/, v12 /*v524*/
+    G1250_V_EXP_F32_E32 13, R_VSRC(13)                                         ; 02100: v_exp_f32_e32 v13 /*v525*/, v13 /*v525*/
+    G1250_V_EXP_F32_E32 14, R_VSRC(14)                                         ; 02104: v_exp_f32_e32 v14 /*v526*/, v14 /*v526*/
+    G1250_V_EXP_F32_E32 15, R_VSRC(15)                                         ; 02108: v_exp_f32_e32 v15 /*v527*/, v15 /*v527*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 0210c: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 18, R_VSRC(16)                                         ; 02110: v_exp_f32_e32 v18 /*v786*/, v16 /*v528*/
+    G1250_V_EXP_F32_E32 19, R_VSRC(17)                                         ; 02114: v_exp_f32_e32 v19 /*v787*/, v17 /*v529*/
+    G1250_V_EXP_F32_E32 20, R_VSRC(18)                                         ; 02118: v_exp_f32_e32 v20 /*v788*/, v18 /*v530*/
+    G1250_V_EXP_F32_E32 21, R_VSRC(19)                                         ; 0211c: v_exp_f32_e32 v21 /*v789*/, v19 /*v531*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02120: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 20, R_VSRC(20)                                         ; 02124: v_exp_f32_e32 v20 /*v532*/, v20 /*v532*/
+    G1250_V_EXP_F32_E32 21, R_VSRC(21)                                         ; 02128: v_exp_f32_e32 v21 /*v533*/, v21 /*v533*/
+    G1250_V_EXP_F32_E32 22, R_VSRC(22)                                         ; 0212c: v_exp_f32_e32 v22 /*v534*/, v22 /*v534*/
+    G1250_V_EXP_F32_E32 23, R_VSRC(23)                                         ; 02130: v_exp_f32_e32 v23 /*v535*/, v23 /*v535*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 02134: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 26, R_VSRC(24)                                         ; 02138: v_exp_f32_e32 v26 /*v794*/, v24 /*v536*/
+    G1250_V_EXP_F32_E32 27, R_VSRC(25)                                         ; 0213c: v_exp_f32_e32 v27 /*v795*/, v25 /*v537*/
+    G1250_V_EXP_F32_E32 28, R_VSRC(26)                                         ; 02140: v_exp_f32_e32 v28 /*v796*/, v26 /*v538*/
+    G1250_V_EXP_F32_E32 29, R_VSRC(27)                                         ; 02144: v_exp_f32_e32 v29 /*v797*/, v27 /*v539*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02148: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 28, R_VSRC(28)                                         ; 0214c: v_exp_f32_e32 v28 /*v540*/, v28 /*v540*/
+    G1250_V_EXP_F32_E32 29, R_VSRC(29)                                         ; 02150: v_exp_f32_e32 v29 /*v541*/, v29 /*v541*/
+    G1250_V_EXP_F32_E32 30, R_VSRC(30)                                         ; 02154: v_exp_f32_e32 v30 /*v542*/, v30 /*v542*/
+    G1250_V_EXP_F32_E32 31, R_VSRC(31)                                         ; 02158: v_exp_f32_e32 v31 /*v543*/, v31 /*v543*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 0215c: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 34, R_VSRC(32)                                         ; 02160: v_exp_f32_e32 v34 /*v802*/, v32 /*v544*/
+    G1250_V_EXP_F32_E32 35, R_VSRC(33)                                         ; 02164: v_exp_f32_e32 v35 /*v803*/, v33 /*v545*/
+    G1250_V_EXP_F32_E32 36, R_VSRC(34)                                         ; 02168: v_exp_f32_e32 v36 /*v804*/, v34 /*v546*/
+    G1250_V_EXP_F32_E32 37, R_VSRC(35)                                         ; 0216c: v_exp_f32_e32 v37 /*v805*/, v35 /*v547*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02170: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 36, R_VSRC(36)                                         ; 02174: v_exp_f32_e32 v36 /*v548*/, v36 /*v548*/
+    G1250_V_EXP_F32_E32 37, R_VSRC(37)                                         ; 02178: v_exp_f32_e32 v37 /*v549*/, v37 /*v549*/
+    G1250_V_EXP_F32_E32 38, R_VSRC(38)                                         ; 0217c: v_exp_f32_e32 v38 /*v550*/, v38 /*v550*/
+    G1250_V_EXP_F32_E32 39, R_VSRC(39)                                         ; 02180: v_exp_f32_e32 v39 /*v551*/, v39 /*v551*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 02184: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 42, R_VSRC(40)                                         ; 02188: v_exp_f32_e32 v42 /*v810*/, v40 /*v552*/
+    G1250_V_EXP_F32_E32 43, R_VSRC(41)                                         ; 0218c: v_exp_f32_e32 v43 /*v811*/, v41 /*v553*/
+    G1250_V_EXP_F32_E32 44, R_VSRC(42)                                         ; 02190: v_exp_f32_e32 v44 /*v812*/, v42 /*v554*/
+    G1250_V_EXP_F32_E32 45, R_VSRC(43)                                         ; 02194: v_exp_f32_e32 v45 /*v813*/, v43 /*v555*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02198: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 44, R_VSRC(44)                                         ; 0219c: v_exp_f32_e32 v44 /*v556*/, v44 /*v556*/
+    G1250_V_EXP_F32_E32 45, R_VSRC(45)                                         ; 021a0: v_exp_f32_e32 v45 /*v557*/, v45 /*v557*/
+    G1250_V_EXP_F32_E32 46, R_VSRC(46)                                         ; 021a4: v_exp_f32_e32 v46 /*v558*/, v46 /*v558*/
+    G1250_V_EXP_F32_E32 47, R_VSRC(47)                                         ; 021a8: v_exp_f32_e32 v47 /*v559*/, v47 /*v559*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 021ac: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 50, R_VSRC(48)                                         ; 021b0: v_exp_f32_e32 v50 /*v818*/, v48 /*v560*/
+    G1250_V_EXP_F32_E32 51, R_VSRC(49)                                         ; 021b4: v_exp_f32_e32 v51 /*v819*/, v49 /*v561*/
+    G1250_V_EXP_F32_E32 52, R_VSRC(50)                                         ; 021b8: v_exp_f32_e32 v52 /*v820*/, v50 /*v562*/
+    G1250_V_EXP_F32_E32 53, R_VSRC(51)                                         ; 021bc: v_exp_f32_e32 v53 /*v821*/, v51 /*v563*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 021c0: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 52, R_VSRC(52)                                         ; 021c4: v_exp_f32_e32 v52 /*v564*/, v52 /*v564*/
+    G1250_V_EXP_F32_E32 53, R_VSRC(53)                                         ; 021c8: v_exp_f32_e32 v53 /*v565*/, v53 /*v565*/
+    G1250_V_EXP_F32_E32 54, R_VSRC(54)                                         ; 021cc: v_exp_f32_e32 v54 /*v566*/, v54 /*v566*/
+    G1250_V_EXP_F32_E32 55, R_VSRC(55)                                         ; 021d0: v_exp_f32_e32 v55 /*v567*/, v55 /*v567*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 021d4: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 58, R_VSRC(56)                                         ; 021d8: v_exp_f32_e32 v58 /*v826*/, v56 /*v568*/
+    G1250_V_EXP_F32_E32 59, R_VSRC(57)                                         ; 021dc: v_exp_f32_e32 v59 /*v827*/, v57 /*v569*/
+    G1250_V_EXP_F32_E32 60, R_VSRC(58)                                         ; 021e0: v_exp_f32_e32 v60 /*v828*/, v58 /*v570*/
+    G1250_V_EXP_F32_E32 61, R_VSRC(59)                                         ; 021e4: v_exp_f32_e32 v61 /*v829*/, v59 /*v571*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 021e8: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 60, R_VSRC(60)                                         ; 021ec: v_exp_f32_e32 v60 /*v572*/, v60 /*v572*/
+    G1250_V_EXP_F32_E32 61, R_VSRC(61)                                         ; 021f0: v_exp_f32_e32 v61 /*v573*/, v61 /*v573*/
+    G1250_V_EXP_F32_E32 62, R_VSRC(62)                                         ; 021f4: v_exp_f32_e32 v62 /*v574*/, v62 /*v574*/
+    G1250_V_EXP_F32_E32 63, R_VSRC(63)                                         ; 021f8: v_exp_f32_e32 v63 /*v575*/, v63 /*v575*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 021fc: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 66, R_VSRC(64)                                         ; 02200: v_exp_f32_e32 v66 /*v834*/, v64 /*v576*/
+    G1250_V_EXP_F32_E32 67, R_VSRC(65)                                         ; 02204: v_exp_f32_e32 v67 /*v835*/, v65 /*v577*/
+    G1250_V_EXP_F32_E32 68, R_VSRC(66)                                         ; 02208: v_exp_f32_e32 v68 /*v836*/, v66 /*v578*/
+    G1250_V_EXP_F32_E32 69, R_VSRC(67)                                         ; 0220c: v_exp_f32_e32 v69 /*v837*/, v67 /*v579*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02210: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 68, R_VSRC(68)                                         ; 02214: v_exp_f32_e32 v68 /*v580*/, v68 /*v580*/
+    G1250_V_EXP_F32_E32 69, R_VSRC(69)                                         ; 02218: v_exp_f32_e32 v69 /*v581*/, v69 /*v581*/
+    G1250_V_EXP_F32_E32 70, R_VSRC(70)                                         ; 0221c: v_exp_f32_e32 v70 /*v582*/, v70 /*v582*/
+    G1250_V_EXP_F32_E32 71, R_VSRC(71)                                         ; 02220: v_exp_f32_e32 v71 /*v583*/, v71 /*v583*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 02224: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 74, R_VSRC(72)                                         ; 02228: v_exp_f32_e32 v74 /*v842*/, v72 /*v584*/
+    G1250_V_EXP_F32_E32 75, R_VSRC(73)                                         ; 0222c: v_exp_f32_e32 v75 /*v843*/, v73 /*v585*/
+    G1250_V_EXP_F32_E32 76, R_VSRC(74)                                         ; 02230: v_exp_f32_e32 v76 /*v844*/, v74 /*v586*/
+    G1250_V_EXP_F32_E32 77, R_VSRC(75)                                         ; 02234: v_exp_f32_e32 v77 /*v845*/, v75 /*v587*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02238: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 76, R_VSRC(76)                                         ; 0223c: v_exp_f32_e32 v76 /*v588*/, v76 /*v588*/
+    G1250_V_EXP_F32_E32 77, R_VSRC(77)                                         ; 02240: v_exp_f32_e32 v77 /*v589*/, v77 /*v589*/
+    G1250_V_EXP_F32_E32 78, R_VSRC(78)                                         ; 02244: v_exp_f32_e32 v78 /*v590*/, v78 /*v590*/
+    G1250_V_EXP_F32_E32 79, R_VSRC(79)                                         ; 02248: v_exp_f32_e32 v79 /*v591*/, v79 /*v591*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 0224c: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 82, R_VSRC(80)                                         ; 02250: v_exp_f32_e32 v82 /*v850*/, v80 /*v592*/
+    G1250_V_EXP_F32_E32 83, R_VSRC(81)                                         ; 02254: v_exp_f32_e32 v83 /*v851*/, v81 /*v593*/
+    G1250_V_EXP_F32_E32 84, R_VSRC(82)                                         ; 02258: v_exp_f32_e32 v84 /*v852*/, v82 /*v594*/
+    G1250_V_EXP_F32_E32 85, R_VSRC(83)                                         ; 0225c: v_exp_f32_e32 v85 /*v853*/, v83 /*v595*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02260: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 84, R_VSRC(84)                                         ; 02264: v_exp_f32_e32 v84 /*v596*/, v84 /*v596*/
+    G1250_V_EXP_F32_E32 85, R_VSRC(85)                                         ; 02268: v_exp_f32_e32 v85 /*v597*/, v85 /*v597*/
+    G1250_V_EXP_F32_E32 86, R_VSRC(86)                                         ; 0226c: v_exp_f32_e32 v86 /*v598*/, v86 /*v598*/
+    G1250_V_EXP_F32_E32 87, R_VSRC(87)                                         ; 02270: v_exp_f32_e32 v87 /*v599*/, v87 /*v599*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 02274: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 86, R_VSRC(88)                                         ; 02278: v_exp_f32_e32 v86 /*v854*/, v88 /*v600*/
+    G1250_V_EXP_F32_E32 87, R_VSRC(89)                                         ; 0227c: v_exp_f32_e32 v87 /*v855*/, v89 /*v601*/
+    G1250_V_EXP_F32_E32 88, R_VSRC(90)                                         ; 02280: v_exp_f32_e32 v88 /*v856*/, v90 /*v602*/
+    G1250_V_EXP_F32_E32 89, R_VSRC(91)                                         ; 02284: v_exp_f32_e32 v89 /*v857*/, v91 /*v603*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02288: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 92, R_VSRC(92)                                         ; 0228c: v_exp_f32_e32 v92 /*v604*/, v92 /*v604*/
+    G1250_V_EXP_F32_E32 93, R_VSRC(93)                                         ; 02290: v_exp_f32_e32 v93 /*v605*/, v93 /*v605*/
+    G1250_V_EXP_F32_E32 94, R_VSRC(94)                                         ; 02294: v_exp_f32_e32 v94 /*v606*/, v94 /*v606*/
+    G1250_V_EXP_F32_E32 95, R_VSRC(95)                                         ; 02298: v_exp_f32_e32 v95 /*v607*/, v95 /*v607*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 0229c: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 90, R_VSRC(96)                                         ; 022a0: v_exp_f32_e32 v90 /*v858*/, v96 /*v608*/
+    G1250_V_EXP_F32_E32 91, R_VSRC(97)                                         ; 022a4: v_exp_f32_e32 v91 /*v859*/, v97 /*v609*/
+    G1250_V_EXP_F32_E32 92, R_VSRC(98)                                         ; 022a8: v_exp_f32_e32 v92 /*v860*/, v98 /*v610*/
+    G1250_V_EXP_F32_E32 93, R_VSRC(99)                                         ; 022ac: v_exp_f32_e32 v93 /*v861*/, v99 /*v611*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 022b0: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 100, R_VSRC(100)                                       ; 022b4: v_exp_f32_e32 v100 /*v612*/, v100 /*v612*/
+    G1250_V_EXP_F32_E32 101, R_VSRC(101)                                       ; 022b8: v_exp_f32_e32 v101 /*v613*/, v101 /*v613*/
+    G1250_V_EXP_F32_E32 102, R_VSRC(102)                                       ; 022bc: v_exp_f32_e32 v102 /*v614*/, v102 /*v614*/
+    G1250_V_EXP_F32_E32 103, R_VSRC(103)                                       ; 022c0: v_exp_f32_e32 v103 /*v615*/, v103 /*v615*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 022c4: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 94, R_VSRC(104)                                        ; 022c8: v_exp_f32_e32 v94 /*v862*/, v104 /*v616*/
+    G1250_V_EXP_F32_E32 95, R_VSRC(105)                                        ; 022cc: v_exp_f32_e32 v95 /*v863*/, v105 /*v617*/
+    G1250_V_EXP_F32_E32 96, R_VSRC(106)                                        ; 022d0: v_exp_f32_e32 v96 /*v864*/, v106 /*v618*/
+    G1250_V_EXP_F32_E32 97, R_VSRC(107)                                        ; 022d4: v_exp_f32_e32 v97 /*v865*/, v107 /*v619*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 022d8: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 108, R_VSRC(108)                                       ; 022dc: v_exp_f32_e32 v108 /*v620*/, v108 /*v620*/
+    G1250_V_EXP_F32_E32 109, R_VSRC(109)                                       ; 022e0: v_exp_f32_e32 v109 /*v621*/, v109 /*v621*/
+    G1250_V_EXP_F32_E32 110, R_VSRC(110)                                       ; 022e4: v_exp_f32_e32 v110 /*v622*/, v110 /*v622*/
+    G1250_V_EXP_F32_E32 111, R_VSRC(111)                                       ; 022e8: v_exp_f32_e32 v111 /*v623*/, v111 /*v623*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 022ec: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 98, R_VSRC(112)                                        ; 022f0: v_exp_f32_e32 v98 /*v866*/, v112 /*v624*/
+    G1250_V_EXP_F32_E32 99, R_VSRC(113)                                        ; 022f4: v_exp_f32_e32 v99 /*v867*/, v113 /*v625*/
+    G1250_V_EXP_F32_E32 100, R_VSRC(114)                                       ; 022f8: v_exp_f32_e32 v100 /*v868*/, v114 /*v626*/
+    G1250_V_EXP_F32_E32 101, R_VSRC(115)                                       ; 022fc: v_exp_f32_e32 v101 /*v869*/, v115 /*v627*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02300: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 116, R_VSRC(116)                                       ; 02304: v_exp_f32_e32 v116 /*v628*/, v116 /*v628*/
+    G1250_V_EXP_F32_E32 117, R_VSRC(117)                                       ; 02308: v_exp_f32_e32 v117 /*v629*/, v117 /*v629*/
+    G1250_V_EXP_F32_E32 118, R_VSRC(118)                                       ; 0230c: v_exp_f32_e32 v118 /*v630*/, v118 /*v630*/
+    G1250_V_EXP_F32_E32 119, R_VSRC(119)                                       ; 02310: v_exp_f32_e32 v119 /*v631*/, v119 /*v631*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 02314: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 102, R_VSRC(120)                                       ; 02318: v_exp_f32_e32 v102 /*v870*/, v120 /*v632*/
+    G1250_V_EXP_F32_E32 103, R_VSRC(121)                                       ; 0231c: v_exp_f32_e32 v103 /*v871*/, v121 /*v633*/
+    G1250_V_EXP_F32_E32 104, R_VSRC(122)                                       ; 02320: v_exp_f32_e32 v104 /*v872*/, v122 /*v634*/
+    G1250_V_EXP_F32_E32 105, R_VSRC(123)                                       ; 02324: v_exp_f32_e32 v105 /*v873*/, v123 /*v635*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02328: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 124, R_VSRC(124)                                       ; 0232c: v_exp_f32_e32 v124 /*v636*/, v124 /*v636*/
+    G1250_V_EXP_F32_E32 125, R_VSRC(125)                                       ; 02330: v_exp_f32_e32 v125 /*v637*/, v125 /*v637*/
+    G1250_V_EXP_F32_E32 126, R_VSRC(126)                                       ; 02334: v_exp_f32_e32 v126 /*v638*/, v126 /*v638*/
+    G1250_V_EXP_F32_E32 127, R_VSRC(127)                                       ; 02338: v_exp_f32_e32 v127 /*v639*/, v127 /*v639*/
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 0233c: s_set_vgpr_msb 0x82c2
+    G1250_V_EXP_F32_E32 106, R_VSRC(128)                                       ; 02340: v_exp_f32_e32 v106 /*v874*/, v128 /*v640*/
+    G1250_V_EXP_F32_E32 107, R_VSRC(129)                                       ; 02344: v_exp_f32_e32 v107 /*v875*/, v129 /*v641*/
+    G1250_V_EXP_F32_E32 108, R_VSRC(130)                                       ; 02348: v_exp_f32_e32 v108 /*v876*/, v130 /*v642*/
+    G1250_V_EXP_F32_E32 109, R_VSRC(131)                                       ; 0234c: v_exp_f32_e32 v109 /*v877*/, v131 /*v643*/
+    G1250_S_SET_VGPR_MSB 0xc282                                                ; 02350: s_set_vgpr_msb 0xc282
+    G1250_V_EXP_F32_E32 132, R_VSRC(132)                                       ; 02354: v_exp_f32_e32 v132 /*v644*/, v132 /*v644*/
+    G1250_V_EXP_F32_E32 133, R_VSRC(133)                                       ; 02358: v_exp_f32_e32 v133 /*v645*/, v133 /*v645*/
+    G1250_V_EXP_F32_E32 134, R_VSRC(134)                                       ; 0235c: v_exp_f32_e32 v134 /*v646*/, v134 /*v646*/
+    G1250_V_EXP_F32_E32 135, R_VSRC(135)                                       ; 02360: v_exp_f32_e32 v135 /*v647*/, v135 /*v647*/
+    G1250_V_EXP_F32_E32 136, R_VSRC(136)                                       ; 02364: v_exp_f32_e32 v136 /*v648*/, v136 /*v648*/
+    G1250_V_EXP_F32_E32 137, R_VSRC(137)                                       ; 02368: v_exp_f32_e32 v137 /*v649*/, v137 /*v649*/
+    G1250_V_MOV_B32_E32 215, R_VSRC(216)                                       ; 0236c: v_mov_b32_e32 v215 /*v727*/, v216 /*v728*/
+    G1250_S_SET_VGPR_MSB 0x824a                                                ; 02370: s_set_vgpr_msb 0x824a
+    G1250_V_PK_ADD_F32 138, R_VSRC(210), R_VSRC(214), R_IMM(0), P_OPSEL_HI(7)|P_NEG_LO(2)|P_NEG_HI(2) ; 02374: v_pk_add_f32 v[138:139] /*v[394:395]*/, v[210:211] /*v[722:723]*/, v[214:215] /*v[726:727]*/ neg_lo:[0,1] neg_hi:[0,1]
+    G1250_S_SET_VGPR_MSB 0x4a82                                                ; 0237c: s_set_vgpr_msb 0x4a82
+    G1250_V_MOV_B32_E32 219, R_VSRC(220)                                       ; 02380: v_mov_b32_e32 v219 /*v731*/, v220 /*v732*/
+    G1250_S_SET_VGPR_MSB 0x824a                                                ; 02384: s_set_vgpr_msb 0x824a
+    G1250_V_PK_ADD_F32 140, R_VSRC(212), R_VSRC(218), R_IMM(0), P_OPSEL_HI(7)|P_NEG_LO(2)|P_NEG_HI(2) ; 02388: v_pk_add_f32 v[140:141] /*v[396:397]*/, v[212:213] /*v[724:725]*/, v[218:219] /*v[730:731]*/ neg_lo:[0,1] neg_hi:[0,1]
+    G1250_S_SET_VGPR_MSB 0x4a45                                                ; 02390: s_set_vgpr_msb 0x4a45
+    G1250_V_EXP_F32_E32 138, R_VSRC(138)                                       ; 02394: v_exp_f32_e32 v138 /*v394*/, v138 /*v394*/
+    G1250_V_EXP_F32_E32 142, R_VSRC(139)                                       ; 02398: v_exp_f32_e32 v142 /*v398*/, v139 /*v395*/
+    G1250_V_EXP_F32_E32 140, R_VSRC(140)                                       ; 0239c: v_exp_f32_e32 v140 /*v396*/, v140 /*v396*/
+    G1250_V_EXP_F32_E32 144, R_VSRC(141)                                       ; 023a0: v_exp_f32_e32 v144 /*v400*/, v141 /*v397*/
+    G1250_V_PK_ADD_F32 146, R_VSRC(178), R_VSRC(180), R_IMM(0), P_OPSEL_HI(7)  ; 023a4: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[178:179] /*v[434:435]*/, v[180:181] /*v[436:437]*/
+    G1250_V_PK_ADD_F32 148, R_VSRC(182), R_VSRC(184), R_IMM(0), P_OPSEL_HI(7)  ; 023ac: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[182:183] /*v[438:439]*/, v[184:185] /*v[440:441]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(170), R_VSRC(172), R_IMM(0), P_OPSEL_HI(7)  ; 023b4: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[170:171] /*v[426:427]*/, v[172:173] /*v[428:429]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(174), R_VSRC(176), R_IMM(0), P_OPSEL_HI(7)  ; 023bc: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[174:175] /*v[430:431]*/, v[176:177] /*v[432:433]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(162), R_VSRC(164), R_IMM(0), P_OPSEL_HI(7)  ; 023c4: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[162:163] /*v[418:419]*/, v[164:165] /*v[420:421]*/
+    G1250_V_PK_ADD_F32 156, R_VSRC(166), R_VSRC(168), R_IMM(0), P_OPSEL_HI(7)  ; 023cc: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[166:167] /*v[422:423]*/, v[168:169] /*v[424:425]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(186), R_VSRC(188), R_IMM(0), P_OPSEL_HI(7)  ; 023d4: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[186:187] /*v[442:443]*/, v[188:189] /*v[444:445]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(190), R_VSRC(192), R_IMM(0), P_OPSEL_HI(7)  ; 023dc: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[190:191] /*v[446:447]*/, v[192:193] /*v[448:449]*/
+    G1250_S_SET_VGPR_MSB 0x4585                                                ; 023e4: s_set_vgpr_msb 0x4585
+    G1250_V_PK_ADD_F32 16, R_VSRC(194), R_VSRC(196), R_IMM(0), P_OPSEL_HI(7)   ; 023e8: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[194:195] /*v[450:451]*/, v[196:197] /*v[452:453]*/
+    G1250_V_PK_ADD_F32 18, R_VSRC(198), R_VSRC(200), R_IMM(0), P_OPSEL_HI(7)   ; 023f0: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[198:199] /*v[454:455]*/, v[200:201] /*v[456:457]*/
+    G1250_V_PK_ADD_F32 24, R_VSRC(210), R_VSRC(212), R_IMM(0), P_OPSEL_HI(7)   ; 023f8: v_pk_add_f32 v[24:25] /*v[536:537]*/, v[210:211] /*v[466:467]*/, v[212:213] /*v[468:469]*/
+    G1250_V_PK_ADD_F32 26, R_VSRC(214), R_VSRC(216), R_IMM(0), P_OPSEL_HI(7)   ; 02400: v_pk_add_f32 v[26:27] /*v[538:539]*/, v[214:215] /*v[470:471]*/, v[216:217] /*v[472:473]*/
+    G1250_V_PK_ADD_F32 32, R_VSRC(218), R_VSRC(220), R_IMM(0), P_OPSEL_HI(7)   ; 02408: v_pk_add_f32 v[32:33] /*v[544:545]*/, v[218:219] /*v[474:475]*/, v[220:221] /*v[476:477]*/
+    G1250_V_PK_ADD_F32 34, R_VSRC(222), R_VSRC(224), R_IMM(0), P_OPSEL_HI(7)   ; 02410: v_pk_add_f32 v[34:35] /*v[546:547]*/, v[222:223] /*v[478:479]*/, v[224:225] /*v[480:481]*/
+    G1250_V_PK_ADD_F32 40, R_VSRC(226), R_VSRC(228), R_IMM(0), P_OPSEL_HI(7)   ; 02418: v_pk_add_f32 v[40:41] /*v[552:553]*/, v[226:227] /*v[482:483]*/, v[228:229] /*v[484:485]*/
+    G1250_V_PK_ADD_F32 42, R_VSRC(230), R_VSRC(232), R_IMM(0), P_OPSEL_HI(7)   ; 02420: v_pk_add_f32 v[42:43] /*v[554:555]*/, v[230:231] /*v[486:487]*/, v[232:233] /*v[488:489]*/
+    G1250_S_SET_VGPR_MSB 0x8545                                                ; 02428: s_set_vgpr_msb 0x8545
+    G1250_V_PK_ADD_F32 146, R_VSRC(146), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 0242c: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[146:147] /*v[402:403]*/, v[148:149] /*v[404:405]*/
+    G1250_V_PK_ADD_F32 148, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 02434: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(154), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 0243c: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(158), R_VSRC(160), R_IMM(0), P_OPSEL_HI(7)  ; 02444: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[158:159] /*v[414:415]*/, v[160:161] /*v[416:417]*/
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 0244c: s_set_vgpr_msb 0x454a
+    G1250_V_PK_ADD_F32 154, R_VSRC(16), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)    ; 02450: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[16:17] /*v[528:529]*/, v[18:19] /*v[530:531]*/
+    G1250_V_PK_ADD_F32 156, R_VSRC(24), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)    ; 02458: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[24:25] /*v[536:537]*/, v[26:27] /*v[538:539]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(32), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)    ; 02460: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[32:33] /*v[544:545]*/, v[34:35] /*v[546:547]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(40), R_VSRC(42), R_IMM(0), P_OPSEL_HI(7)    ; 02468: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[40:41] /*v[552:553]*/, v[42:43] /*v[554:555]*/
+    G1250_S_SET_VGPR_MSB 0x4a45                                                ; 02470: s_set_vgpr_msb 0x4a45
+    G1250_V_PK_ADD_F32 146, R_VSRC(146), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 02474: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[146:147] /*v[402:403]*/, v[148:149] /*v[404:405]*/
+    G1250_V_PK_ADD_F32 148, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 0247c: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(154), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 02484: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(158), R_VSRC(160), R_IMM(0), P_OPSEL_HI(7)  ; 0248c: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[158:159] /*v[414:415]*/, v[160:161] /*v[416:417]*/
+    G1250_V_PK_ADD_F32 146, R_VSRC(146), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 02494: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[146:147] /*v[402:403]*/, v[148:149] /*v[404:405]*/
+    G1250_V_PK_ADD_F32 148, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 0249c: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_ADD_F32 146, R_VSRC(146), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 024a4: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[146:147] /*v[402:403]*/, v[148:149] /*v[404:405]*/
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 024ac: s_set_vgpr_msb 0x454a
+    G1250_V_PK_ADD_F32 148, R_VSRC(226), R_VSRC(228), R_IMM(0), P_OPSEL_HI(7)  ; 024b0: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[226:227] /*v[738:739]*/, v[228:229] /*v[740:741]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(234), R_VSRC(236), R_IMM(0), P_OPSEL_HI(7)  ; 024b8: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[234:235] /*v[746:747]*/, v[236:237] /*v[748:749]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(242), R_VSRC(244), R_IMM(0), P_OPSEL_HI(7)  ; 024c0: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[242:243] /*v[754:755]*/, v[244:245] /*v[756:757]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(250), R_VSRC(252), R_IMM(0), P_OPSEL_HI(7)  ; 024c8: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[250:251] /*v[762:763]*/, v[252:253] /*v[764:765]*/
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 024d0: s_set_vgpr_msb 0x4a4f
+    G1250_V_PK_ADD_F32 156, R_VSRC(2), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)      ; 024d4: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[2:3] /*v[770:771]*/, v[4:5] /*v[772:773]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(10), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)    ; 024dc: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[10:11] /*v[778:779]*/, v[12:13] /*v[780:781]*/
+    G1250_S_SET_VGPR_MSB 0x4f45                                                ; 024e4: s_set_vgpr_msb 0x4f45
+    G1250_V_PK_ADD_F32 160, R_VSRC(202), R_VSRC(204), R_IMM(0), P_OPSEL_HI(7)  ; 024e8: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[202:203] /*v[458:459]*/, v[204:205] /*v[460:461]*/
+    G1250_S_SET_VGPR_MSB 0x4585                                                ; 024f0: s_set_vgpr_msb 0x4585
+    G1250_V_PK_ADD_F32 16, R_VSRC(206), R_VSRC(208), R_IMM(0), P_OPSEL_HI(7)   ; 024f4: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[206:207] /*v[462:463]*/, v[208:209] /*v[464:465]*/
+    G1250_V_PK_ADD_F32 18, R_VSRC(234), R_VSRC(236), R_IMM(0), P_OPSEL_HI(7)   ; 024fc: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[234:235] /*v[490:491]*/, v[236:237] /*v[492:493]*/
+    G1250_V_PK_ADD_F32 24, R_VSRC(238), R_VSRC(240), R_IMM(0), P_OPSEL_HI(7)   ; 02504: v_pk_add_f32 v[24:25] /*v[536:537]*/, v[238:239] /*v[494:495]*/, v[240:241] /*v[496:497]*/
+    G1250_V_PK_ADD_F32 26, R_VSRC(242), R_VSRC(244), R_IMM(0), P_OPSEL_HI(7)   ; 0250c: v_pk_add_f32 v[26:27] /*v[538:539]*/, v[242:243] /*v[498:499]*/, v[244:245] /*v[500:501]*/
+    G1250_V_PK_ADD_F32 32, R_VSRC(246), R_VSRC(248), R_IMM(0), P_OPSEL_HI(7)   ; 02514: v_pk_add_f32 v[32:33] /*v[544:545]*/, v[246:247] /*v[502:503]*/, v[248:249] /*v[504:505]*/
+    G1250_V_PK_ADD_F32 34, R_VSRC(250), R_VSRC(252), R_IMM(0), P_OPSEL_HI(7)   ; 0251c: v_pk_add_f32 v[34:35] /*v[546:547]*/, v[250:251] /*v[506:507]*/, v[252:253] /*v[508:509]*/
+    G1250_S_SET_VGPR_MSB 0x8589                                                ; 02524: s_set_vgpr_msb 0x8589
+    G1250_V_PK_ADD_F32 40, R_VSRC(254), R_VSRC(0), R_IMM(0), P_OPSEL_HI(7)     ; 02528: v_pk_add_f32 v[40:41] /*v[552:553]*/, v[254:255] /*v[510:511]*/, v[0:1] /*v[512:513]*/
+    G1250_S_SET_VGPR_MSB 0x898a                                                ; 02530: s_set_vgpr_msb 0x898a
+    G1250_V_PK_ADD_F32 42, R_VSRC(2), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)       ; 02534: v_pk_add_f32 v[42:43] /*v[554:555]*/, v[2:3] /*v[514:515]*/, v[4:5] /*v[516:517]*/
+    G1250_V_PK_ADD_F32 48, R_VSRC(6), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)       ; 0253c: v_pk_add_f32 v[48:49] /*v[560:561]*/, v[6:7] /*v[518:519]*/, v[8:9] /*v[520:521]*/
+    G1250_S_SET_VGPR_MSB 0x8a45                                                ; 02544: s_set_vgpr_msb 0x8a45
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 02548: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 02550: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(156), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 02558: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[156:157] /*v[412:413]*/, v[158:159] /*v[414:415]*/
+    G1250_S_SET_VGPR_MSB 0x4549                                                ; 02560: s_set_vgpr_msb 0x4549
+    G1250_V_PK_ADD_F32 154, R_VSRC(160), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)   ; 02564: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[160:161] /*v[416:417]*/, v[16:17] /*v[528:529]*/
+    G1250_S_SET_VGPR_MSB 0x494a                                                ; 0256c: s_set_vgpr_msb 0x494a
+    G1250_V_PK_ADD_F32 156, R_VSRC(18), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)    ; 02570: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[18:19] /*v[530:531]*/, v[24:25] /*v[536:537]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(26), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)    ; 02578: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[26:27] /*v[538:539]*/, v[32:33] /*v[544:545]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(34), R_VSRC(40), R_IMM(0), P_OPSEL_HI(7)    ; 02580: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[34:35] /*v[546:547]*/, v[40:41] /*v[552:553]*/
+    G1250_S_SET_VGPR_MSB 0x4a8a                                                ; 02588: s_set_vgpr_msb 0x4a8a
+    G1250_V_PK_ADD_F32 16, R_VSRC(42), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)     ; 0258c: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[42:43] /*v[554:555]*/, v[48:49] /*v[560:561]*/
+    G1250_S_SET_VGPR_MSB 0x8a45                                                ; 02594: s_set_vgpr_msb 0x8a45
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 02598: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 025a0: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(156), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 025a8: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[156:157] /*v[412:413]*/, v[158:159] /*v[414:415]*/
+    G1250_S_SET_VGPR_MSB 0x4549                                                ; 025b0: s_set_vgpr_msb 0x4549
+    G1250_V_PK_ADD_F32 154, R_VSRC(160), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)   ; 025b4: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[160:161] /*v[416:417]*/, v[16:17] /*v[528:529]*/
+    G1250_S_SET_VGPR_MSB 0x4945                                                ; 025bc: s_set_vgpr_msb 0x4945
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 025c0: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 025c8: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 025d0: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 025d8: s_set_vgpr_msb 0x454a
+    G1250_V_PK_ADD_F32 150, R_VSRC(10), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)    ; 025dc: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[10:11] /*v[522:523]*/, v[12:13] /*v[524:525]*/
+    G1250_S_SET_VGPR_MSB 0x4a4e                                                ; 025e4: s_set_vgpr_msb 0x4a4e
+    G1250_V_PK_ADD_F32 152, R_VSRC(14), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)    ; 025e8: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[14:15] /*v[526:527]*/, v[18:19] /*v[786:787]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(20), R_VSRC(20), R_IMM(0), P_OPSEL_HI(7)    ; 025f0: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[20:21] /*v[532:533]*/, v[20:21] /*v[788:789]*/
+    G1250_V_PK_ADD_F32 156, R_VSRC(22), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)    ; 025f8: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[22:23] /*v[534:535]*/, v[26:27] /*v[794:795]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(28), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)    ; 02600: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[28:29] /*v[540:541]*/, v[28:29] /*v[796:797]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(30), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)    ; 02608: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[30:31] /*v[542:543]*/, v[34:35] /*v[802:803]*/
+    G1250_S_SET_VGPR_MSB 0x4e8b                                                ; 02610: s_set_vgpr_msb 0x4e8b
+    G1250_V_PK_ADD_F32 16, R_VSRC(36), R_VSRC(36), R_IMM(0), P_OPSEL_HI(7)     ; 02614: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[36:37] /*v[804:805]*/, v[36:37] /*v[548:549]*/
+    G1250_V_PK_ADD_F32 18, R_VSRC(42), R_VSRC(38), R_IMM(0), P_OPSEL_HI(7)     ; 0261c: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[42:43] /*v[810:811]*/, v[38:39] /*v[550:551]*/
+    G1250_V_PK_ADD_F32 24, R_VSRC(44), R_VSRC(44), R_IMM(0), P_OPSEL_HI(7)     ; 02624: v_pk_add_f32 v[24:25] /*v[536:537]*/, v[44:45] /*v[812:813]*/, v[44:45] /*v[556:557]*/
+    G1250_V_PK_ADD_F32 26, R_VSRC(50), R_VSRC(46), R_IMM(0), P_OPSEL_HI(7)     ; 0262c: v_pk_add_f32 v[26:27] /*v[538:539]*/, v[50:51] /*v[818:819]*/, v[46:47] /*v[558:559]*/
+    G1250_V_PK_ADD_F32 32, R_VSRC(52), R_VSRC(52), R_IMM(0), P_OPSEL_HI(7)     ; 02634: v_pk_add_f32 v[32:33] /*v[544:545]*/, v[52:53] /*v[820:821]*/, v[52:53] /*v[564:565]*/
+    G1250_V_PK_ADD_F32 34, R_VSRC(58), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)     ; 0263c: v_pk_add_f32 v[34:35] /*v[546:547]*/, v[58:59] /*v[826:827]*/, v[54:55] /*v[566:567]*/
+    G1250_V_PK_ADD_F32 40, R_VSRC(60), R_VSRC(60), R_IMM(0), P_OPSEL_HI(7)     ; 02644: v_pk_add_f32 v[40:41] /*v[552:553]*/, v[60:61] /*v[828:829]*/, v[60:61] /*v[572:573]*/
+    G1250_V_PK_ADD_F32 42, R_VSRC(66), R_VSRC(62), R_IMM(0), P_OPSEL_HI(7)     ; 0264c: v_pk_add_f32 v[42:43] /*v[554:555]*/, v[66:67] /*v[834:835]*/, v[62:63] /*v[574:575]*/
+    G1250_V_PK_ADD_F32 48, R_VSRC(68), R_VSRC(68), R_IMM(0), P_OPSEL_HI(7)     ; 02654: v_pk_add_f32 v[48:49] /*v[560:561]*/, v[68:69] /*v[836:837]*/, v[68:69] /*v[580:581]*/
+    G1250_V_PK_ADD_F32 50, R_VSRC(74), R_VSRC(70), R_IMM(0), P_OPSEL_HI(7)     ; 0265c: v_pk_add_f32 v[50:51] /*v[562:563]*/, v[74:75] /*v[842:843]*/, v[70:71] /*v[582:583]*/
+    G1250_S_SET_VGPR_MSB 0x8b45                                                ; 02664: s_set_vgpr_msb 0x8b45
+    G1250_V_PK_ADD_F32 150, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 02668: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(154), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 02670: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(158), R_VSRC(160), R_IMM(0), P_OPSEL_HI(7)  ; 02678: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[158:159] /*v[414:415]*/, v[160:161] /*v[416:417]*/
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 02680: s_set_vgpr_msb 0x454a
+    G1250_V_PK_ADD_F32 156, R_VSRC(16), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)    ; 02684: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[16:17] /*v[528:529]*/, v[18:19] /*v[530:531]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(24), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)    ; 0268c: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[24:25] /*v[536:537]*/, v[26:27] /*v[538:539]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(32), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)    ; 02694: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[32:33] /*v[544:545]*/, v[34:35] /*v[546:547]*/
+    G1250_S_SET_VGPR_MSB 0x4a8a                                                ; 0269c: s_set_vgpr_msb 0x4a8a
+    G1250_V_PK_ADD_F32 16, R_VSRC(40), R_VSRC(42), R_IMM(0), P_OPSEL_HI(7)     ; 026a0: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[40:41] /*v[552:553]*/, v[42:43] /*v[554:555]*/
+    G1250_V_PK_ADD_F32 18, R_VSRC(48), R_VSRC(50), R_IMM(0), P_OPSEL_HI(7)     ; 026a8: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[48:49] /*v[560:561]*/, v[50:51] /*v[562:563]*/
+    G1250_S_SET_VGPR_MSB 0x8a45                                                ; 026b0: s_set_vgpr_msb 0x8a45
+    G1250_V_PK_ADD_F32 150, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 026b4: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(154), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 026bc: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(158), R_VSRC(160), R_IMM(0), P_OPSEL_HI(7)  ; 026c4: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[158:159] /*v[414:415]*/, v[160:161] /*v[416:417]*/
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 026cc: s_set_vgpr_msb 0x454a
+    G1250_V_PK_ADD_F32 156, R_VSRC(16), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)    ; 026d0: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[16:17] /*v[528:529]*/, v[18:19] /*v[530:531]*/
+    G1250_S_SET_VGPR_MSB 0x4a45                                                ; 026d8: s_set_vgpr_msb 0x4a45
+    G1250_V_PK_ADD_F32 150, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 026dc: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(154), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)  ; 026e4: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/
+    G1250_V_PK_ADD_F32 150, R_VSRC(150), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 026ec: v_pk_add_f32 v[150:151] /*v[406:407]*/, v[150:151] /*v[406:407]*/, v[152:153] /*v[408:409]*/
+    G1250_S_SET_VGPR_MSB 0x454b                                                ; 026f4: s_set_vgpr_msb 0x454b
+    G1250_V_PK_ADD_F32 152, R_VSRC(76), R_VSRC(76), R_IMM(0), P_OPSEL_HI(7)    ; 026f8: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[76:77] /*v[844:845]*/, v[76:77] /*v[588:589]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(82), R_VSRC(78), R_IMM(0), P_OPSEL_HI(7)    ; 02700: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[82:83] /*v[850:851]*/, v[78:79] /*v[590:591]*/
+    G1250_V_PK_ADD_F32 156, R_VSRC(84), R_VSRC(84), R_IMM(0), P_OPSEL_HI(7)    ; 02708: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[84:85] /*v[852:853]*/, v[84:85] /*v[596:597]*/
+    G1250_V_PK_ADD_F32 158, R_VSRC(86), R_VSRC(86), R_IMM(0), P_OPSEL_HI(7)    ; 02710: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[86:87] /*v[854:855]*/, v[86:87] /*v[598:599]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(88), R_VSRC(92), R_IMM(0), P_OPSEL_HI(7)    ; 02718: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[88:89] /*v[856:857]*/, v[92:93] /*v[604:605]*/
+    G1250_S_SET_VGPR_MSB 0x4b8e                                                ; 02720: s_set_vgpr_msb 0x4b8e
+    G1250_V_PK_ADD_F32 16, R_VSRC(94), R_VSRC(90), R_IMM(0), P_OPSEL_HI(7)     ; 02724: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[94:95] /*v[606:607]*/, v[90:91] /*v[858:859]*/
+    G1250_V_PK_ADD_F32 18, R_VSRC(100), R_VSRC(92), R_IMM(0), P_OPSEL_HI(7)    ; 0272c: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[100:101] /*v[612:613]*/, v[92:93] /*v[860:861]*/
+    G1250_V_PK_ADD_F32 24, R_VSRC(102), R_VSRC(94), R_IMM(0), P_OPSEL_HI(7)    ; 02734: v_pk_add_f32 v[24:25] /*v[536:537]*/, v[102:103] /*v[614:615]*/, v[94:95] /*v[862:863]*/
+    G1250_V_PK_ADD_F32 26, R_VSRC(108), R_VSRC(96), R_IMM(0), P_OPSEL_HI(7)    ; 0273c: v_pk_add_f32 v[26:27] /*v[538:539]*/, v[108:109] /*v[620:621]*/, v[96:97] /*v[864:865]*/
+    G1250_V_PK_ADD_F32 32, R_VSRC(110), R_VSRC(98), R_IMM(0), P_OPSEL_HI(7)    ; 02744: v_pk_add_f32 v[32:33] /*v[544:545]*/, v[110:111] /*v[622:623]*/, v[98:99] /*v[866:867]*/
+    G1250_V_PK_ADD_F32 34, R_VSRC(116), R_VSRC(100), R_IMM(0), P_OPSEL_HI(7)   ; 0274c: v_pk_add_f32 v[34:35] /*v[546:547]*/, v[116:117] /*v[628:629]*/, v[100:101] /*v[868:869]*/
+    G1250_V_PK_ADD_F32 40, R_VSRC(118), R_VSRC(102), R_IMM(0), P_OPSEL_HI(7)   ; 02754: v_pk_add_f32 v[40:41] /*v[552:553]*/, v[118:119] /*v[630:631]*/, v[102:103] /*v[870:871]*/
+    G1250_V_PK_ADD_F32 42, R_VSRC(124), R_VSRC(104), R_IMM(0), P_OPSEL_HI(7)   ; 0275c: v_pk_add_f32 v[42:43] /*v[554:555]*/, v[124:125] /*v[636:637]*/, v[104:105] /*v[872:873]*/
+    G1250_V_PK_ADD_F32 48, R_VSRC(126), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)   ; 02764: v_pk_add_f32 v[48:49] /*v[560:561]*/, v[126:127] /*v[638:639]*/, v[106:107] /*v[874:875]*/
+    G1250_V_PK_ADD_F32 50, R_VSRC(132), R_VSRC(108), R_IMM(0), P_OPSEL_HI(7)   ; 0276c: v_pk_add_f32 v[50:51] /*v[562:563]*/, v[132:133] /*v[644:645]*/, v[108:109] /*v[876:877]*/
+    G1250_S_SET_VGPR_MSB 0x8e8a                                                ; 02774: s_set_vgpr_msb 0x8e8a
+    G1250_V_PK_ADD_F32 56, R_VSRC(134), R_VSRC(136), R_IMM(0), P_OPSEL_HI(7)   ; 02778: v_pk_add_f32 v[56:57] /*v[568:569]*/, v[134:135] /*v[646:647]*/, v[136:137] /*v[648:649]*/
+    G1250_S_SET_VGPR_MSB 0x8a45                                                ; 02780: s_set_vgpr_msb 0x8a45
+    G1250_V_PK_ADD_F32 152, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 02784: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(156), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 0278c: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/, v[158:159] /*v[414:415]*/
+    G1250_S_SET_VGPR_MSB 0x4549                                                ; 02794: s_set_vgpr_msb 0x4549
+    G1250_V_PK_ADD_F32 156, R_VSRC(160), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)   ; 02798: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[160:161] /*v[416:417]*/, v[16:17] /*v[528:529]*/
+    G1250_S_SET_VGPR_MSB 0x494a                                                ; 027a0: s_set_vgpr_msb 0x494a
+    G1250_V_PK_ADD_F32 158, R_VSRC(18), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)    ; 027a4: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[18:19] /*v[530:531]*/, v[24:25] /*v[536:537]*/
+    G1250_V_PK_ADD_F32 160, R_VSRC(26), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)    ; 027ac: v_pk_add_f32 v[160:161] /*v[416:417]*/, v[26:27] /*v[538:539]*/, v[32:33] /*v[544:545]*/
+    G1250_S_SET_VGPR_MSB 0x4a8a                                                ; 027b4: s_set_vgpr_msb 0x4a8a
+    G1250_V_PK_ADD_F32 16, R_VSRC(34), R_VSRC(40), R_IMM(0), P_OPSEL_HI(7)     ; 027b8: v_pk_add_f32 v[16:17] /*v[528:529]*/, v[34:35] /*v[546:547]*/, v[40:41] /*v[552:553]*/
+    G1250_V_PK_ADD_F32 18, R_VSRC(42), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)     ; 027c0: v_pk_add_f32 v[18:19] /*v[530:531]*/, v[42:43] /*v[554:555]*/, v[48:49] /*v[560:561]*/
+    G1250_V_PK_ADD_F32 24, R_VSRC(50), R_VSRC(56), R_IMM(0), P_OPSEL_HI(7)     ; 027c8: v_pk_add_f32 v[24:25] /*v[536:537]*/, v[50:51] /*v[562:563]*/, v[56:57] /*v[568:569]*/
+    G1250_S_SET_VGPR_MSB 0x8a45                                                ; 027d0: s_set_vgpr_msb 0x8a45
+    G1250_V_PK_ADD_F32 152, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 027d4: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(156), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 027dc: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/, v[158:159] /*v[414:415]*/
+    G1250_S_SET_VGPR_MSB 0x4549                                                ; 027e4: s_set_vgpr_msb 0x4549
+    G1250_V_PK_ADD_F32 156, R_VSRC(160), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)   ; 027e8: v_pk_add_f32 v[156:157] /*v[412:413]*/, v[160:161] /*v[416:417]*/, v[16:17] /*v[528:529]*/
+    G1250_S_SET_VGPR_MSB 0x494a                                                ; 027f0: s_set_vgpr_msb 0x494a
+    G1250_V_PK_ADD_F32 158, R_VSRC(18), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)    ; 027f4: v_pk_add_f32 v[158:159] /*v[414:415]*/, v[18:19] /*v[530:531]*/, v[24:25] /*v[536:537]*/
+    G1250_S_SET_VGPR_MSB 0x4a45                                                ; 027fc: s_set_vgpr_msb 0x4a45
+    G1250_V_PK_ADD_F32 152, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 02800: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_PK_ADD_F32 154, R_VSRC(156), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)  ; 02808: v_pk_add_f32 v[154:155] /*v[410:411]*/, v[156:157] /*v[412:413]*/, v[158:159] /*v[414:415]*/
+    G1250_V_PK_ADD_F32 152, R_VSRC(152), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)  ; 02810: v_pk_add_f32 v[152:153] /*v[408:409]*/, v[152:153] /*v[408:409]*/, v[154:155] /*v[410:411]*/
+    G1250_V_DUAL VOPD_MOV_B32, 154, R_VSRC(146), 0, VOPD_MOV_B32, 155, R_VSRC(148), 0 ; 02818: v_dual_mov_b32 v154 /*v410*/, v146 /*v402*/ :: v_dual_mov_b32 v155 /*v411*/, v148 /*v404*/
+    G1250_V_MOV_B32_E32 148, R_VSRC(147)                                       ; 02820: v_mov_b32_e32 v148 /*v404*/, v147 /*v403*/
+    G1250_V_PK_ADD_F32 146, R_VSRC(154), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 02824: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[154:155] /*v[410:411]*/, v[148:149] /*v[404:405]*/
+    G1250_V_PERMLANEX16_B32 148, R_VSRC(146), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 0282c: v_permlanex16_b32 v148 /*v404*/, v146 /*v402*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_PERMLANEX16_B32 149, R_VSRC(147), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 02838: v_permlanex16_b32 v149 /*v405*/, v147 /*v403*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_PK_ADD_F32 146, R_VSRC(146), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 02844: v_pk_add_f32 v[146:147] /*v[402:403]*/, v[146:147] /*v[402:403]*/, v[148:149] /*v[404:405]*/
+    G1250_V_DUAL VOPD_MOV_B32, 148, R_VSRC(150), 0, VOPD_MOV_B32, 149, R_VSRC(152), 0 ; 0284c: v_dual_mov_b32 v148 /*v404*/, v150 /*v406*/ :: v_dual_mov_b32 v149 /*v405*/, v152 /*v408*/
+    G1250_V_MOV_B32_E32 152, R_VSRC(151)                                       ; 02854: v_mov_b32_e32 v152 /*v408*/, v151 /*v407*/
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)  ; 02858: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[152:153] /*v[408:409]*/
+    G1250_V_PERMLANEX16_B32 150, R_VSRC(148), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 02860: v_permlanex16_b32 v150 /*v406*/, v148 /*v404*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_PERMLANEX16_B32 151, R_VSRC(149), 103, S_LIT32, V3_OPSEL(1), 0xfedcba98 ; 0286c: v_permlanex16_b32 v151 /*v407*/, v149 /*v405*/, s103, 0xfedcba98 op_sel:[1,0]
+    G1250_V_PK_ADD_F32 148, R_VSRC(148), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)  ; 02878: v_pk_add_f32 v[148:149] /*v[404:405]*/, v[148:149] /*v[404:405]*/, v[150:151] /*v[406:407]*/
+    G1250_S_SET_VGPR_MSB 0x4504                                                ; 02880: s_set_vgpr_msb 0x4504
+    G1250_V_PK_MUL_F32 242, R_VSRC(242), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02884: v_pk_mul_f32 v[242:243], v[242:243], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 244, R_VSRC(244), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0288c: v_pk_mul_f32 v[244:245], v[244:245], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 246, R_VSRC(246), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02894: v_pk_mul_f32 v[246:247], v[246:247], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 248, R_VSRC(248), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0289c: v_pk_mul_f32 v[248:249], v[248:249], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 226, R_VSRC(226), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028a4: v_pk_mul_f32 v[226:227], v[226:227], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 228, R_VSRC(228), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028ac: v_pk_mul_f32 v[228:229], v[228:229], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 230, R_VSRC(230), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028b4: v_pk_mul_f32 v[230:231], v[230:231], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 232, R_VSRC(232), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028bc: v_pk_mul_f32 v[232:233], v[232:233], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 210, R_VSRC(210), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028c4: v_pk_mul_f32 v[210:211], v[210:211], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 212, R_VSRC(212), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028cc: v_pk_mul_f32 v[212:213], v[212:213], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 214, R_VSRC(214), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028d4: v_pk_mul_f32 v[214:215], v[214:215], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 216, R_VSRC(216), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028dc: v_pk_mul_f32 v[216:217], v[216:217], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 194, R_VSRC(194), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028e4: v_pk_mul_f32 v[194:195], v[194:195], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 196, R_VSRC(196), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028ec: v_pk_mul_f32 v[196:197], v[196:197], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 198, R_VSRC(198), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028f4: v_pk_mul_f32 v[198:199], v[198:199], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 200, R_VSRC(200), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 028fc: v_pk_mul_f32 v[200:201], v[200:201], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 178, R_VSRC(178), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02904: v_pk_mul_f32 v[178:179], v[178:179], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 180, R_VSRC(180), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0290c: v_pk_mul_f32 v[180:181], v[180:181], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 182, R_VSRC(182), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02914: v_pk_mul_f32 v[182:183], v[182:183], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 184, R_VSRC(184), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0291c: v_pk_mul_f32 v[184:185], v[184:185], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 162, R_VSRC(162), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02924: v_pk_mul_f32 v[162:163], v[162:163], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 164, R_VSRC(164), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0292c: v_pk_mul_f32 v[164:165], v[164:165], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 166, R_VSRC(166), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02934: v_pk_mul_f32 v[166:167], v[166:167], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 168, R_VSRC(168), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0293c: v_pk_mul_f32 v[168:169], v[168:169], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 146, R_VSRC(146), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02944: v_pk_mul_f32 v[146:147], v[146:147], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 148, R_VSRC(148), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0294c: v_pk_mul_f32 v[148:149], v[148:149], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 150, R_VSRC(150), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02954: v_pk_mul_f32 v[150:151], v[150:151], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 152, R_VSRC(152), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0295c: v_pk_mul_f32 v[152:153], v[152:153], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 130, R_VSRC(130), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02964: v_pk_mul_f32 v[130:131], v[130:131], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 132, R_VSRC(132), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0296c: v_pk_mul_f32 v[132:133], v[132:133], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 134, R_VSRC(134), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 02974: v_pk_mul_f32 v[134:135], v[134:135], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 136, R_VSRC(136), R_VSRC(138), R_IMM(0), P_OPSEL_HI(5)  ; 0297c: v_pk_mul_f32 v[136:137], v[136:137], v[138:139] /*v[394:395]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 66, R_VSRC(66), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 02984: v_pk_mul_f32 v[66:67], v[66:67], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 68, R_VSRC(68), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 0298c: v_pk_mul_f32 v[68:69], v[68:69], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 70, R_VSRC(70), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 02994: v_pk_mul_f32 v[70:71], v[70:71], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 72, R_VSRC(72), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 0299c: v_pk_mul_f32 v[72:73], v[72:73], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 74, R_VSRC(74), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029a4: v_pk_mul_f32 v[74:75], v[74:75], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 76, R_VSRC(76), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029ac: v_pk_mul_f32 v[76:77], v[76:77], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 78, R_VSRC(78), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029b4: v_pk_mul_f32 v[78:79], v[78:79], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 80, R_VSRC(80), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029bc: v_pk_mul_f32 v[80:81], v[80:81], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 82, R_VSRC(82), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029c4: v_pk_mul_f32 v[82:83], v[82:83], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 84, R_VSRC(84), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029cc: v_pk_mul_f32 v[84:85], v[84:85], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 86, R_VSRC(86), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029d4: v_pk_mul_f32 v[86:87], v[86:87], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 88, R_VSRC(88), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029dc: v_pk_mul_f32 v[88:89], v[88:89], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 90, R_VSRC(90), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029e4: v_pk_mul_f32 v[90:91], v[90:91], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 92, R_VSRC(92), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029ec: v_pk_mul_f32 v[92:93], v[92:93], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 94, R_VSRC(94), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029f4: v_pk_mul_f32 v[94:95], v[94:95], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 96, R_VSRC(96), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 029fc: v_pk_mul_f32 v[96:97], v[96:97], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 98, R_VSRC(98), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)    ; 02a04: v_pk_mul_f32 v[98:99], v[98:99], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 100, R_VSRC(100), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a0c: v_pk_mul_f32 v[100:101], v[100:101], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 102, R_VSRC(102), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a14: v_pk_mul_f32 v[102:103], v[102:103], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 104, R_VSRC(104), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a1c: v_pk_mul_f32 v[104:105], v[104:105], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 106, R_VSRC(106), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a24: v_pk_mul_f32 v[106:107], v[106:107], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 108, R_VSRC(108), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a2c: v_pk_mul_f32 v[108:109], v[108:109], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 110, R_VSRC(110), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a34: v_pk_mul_f32 v[110:111], v[110:111], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 112, R_VSRC(112), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a3c: v_pk_mul_f32 v[112:113], v[112:113], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 114, R_VSRC(114), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a44: v_pk_mul_f32 v[114:115], v[114:115], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 116, R_VSRC(116), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a4c: v_pk_mul_f32 v[116:117], v[116:117], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 118, R_VSRC(118), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a54: v_pk_mul_f32 v[118:119], v[118:119], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 120, R_VSRC(120), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a5c: v_pk_mul_f32 v[120:121], v[120:121], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 122, R_VSRC(122), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a64: v_pk_mul_f32 v[122:123], v[122:123], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 124, R_VSRC(124), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a6c: v_pk_mul_f32 v[124:125], v[124:125], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 126, R_VSRC(126), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a74: v_pk_mul_f32 v[126:127], v[126:127], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 128, R_VSRC(128), R_VSRC(142), R_IMM(0), P_OPSEL_HI(5)  ; 02a7c: v_pk_mul_f32 v[128:129], v[128:129], v[142:143] /*v[398:399]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 138, R_VSRC(138), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02a84: v_pk_mul_f32 v[138:139], v[138:139], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 140, R_VSRC(140), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02a8c: v_pk_mul_f32 v[140:141], v[140:141], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 142, R_VSRC(142), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02a94: v_pk_mul_f32 v[142:143], v[142:143], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 144, R_VSRC(144), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02a9c: v_pk_mul_f32 v[144:145], v[144:145], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 154, R_VSRC(154), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02aa4: v_pk_mul_f32 v[154:155], v[154:155], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 156, R_VSRC(156), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02aac: v_pk_mul_f32 v[156:157], v[156:157], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 158, R_VSRC(158), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02ab4: v_pk_mul_f32 v[158:159], v[158:159], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 160, R_VSRC(160), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02abc: v_pk_mul_f32 v[160:161], v[160:161], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 170, R_VSRC(170), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02ac4: v_pk_mul_f32 v[170:171], v[170:171], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 172, R_VSRC(172), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02acc: v_pk_mul_f32 v[172:173], v[172:173], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 174, R_VSRC(174), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02ad4: v_pk_mul_f32 v[174:175], v[174:175], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 176, R_VSRC(176), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02adc: v_pk_mul_f32 v[176:177], v[176:177], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 186, R_VSRC(186), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02ae4: v_pk_mul_f32 v[186:187], v[186:187], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 188, R_VSRC(188), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02aec: v_pk_mul_f32 v[188:189], v[188:189], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 190, R_VSRC(190), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02af4: v_pk_mul_f32 v[190:191], v[190:191], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 192, R_VSRC(192), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02afc: v_pk_mul_f32 v[192:193], v[192:193], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 202, R_VSRC(202), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b04: v_pk_mul_f32 v[202:203], v[202:203], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 204, R_VSRC(204), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b0c: v_pk_mul_f32 v[204:205], v[204:205], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 206, R_VSRC(206), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b14: v_pk_mul_f32 v[206:207], v[206:207], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 208, R_VSRC(208), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b1c: v_pk_mul_f32 v[208:209], v[208:209], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 218, R_VSRC(218), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b24: v_pk_mul_f32 v[218:219], v[218:219], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 220, R_VSRC(220), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b2c: v_pk_mul_f32 v[220:221], v[220:221], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 222, R_VSRC(222), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b34: v_pk_mul_f32 v[222:223], v[222:223], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 224, R_VSRC(224), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b3c: v_pk_mul_f32 v[224:225], v[224:225], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 234, R_VSRC(234), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b44: v_pk_mul_f32 v[234:235], v[234:235], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 236, R_VSRC(236), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b4c: v_pk_mul_f32 v[236:237], v[236:237], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 238, R_VSRC(238), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b54: v_pk_mul_f32 v[238:239], v[238:239], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 240, R_VSRC(240), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)  ; 02b5c: v_pk_mul_f32 v[240:241], v[240:241], v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_S_SET_VGPR_MSB 0x445                                                 ; 02b64: s_set_vgpr_msb 0x445
+    G1250_V_PK_MUL_F32 2, R_VSRC(2), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)      ; 02b68: v_pk_mul_f32 v[2:3] /*v[258:259]*/, v[2:3] /*v[258:259]*/, v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 4, R_VSRC(4), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)      ; 02b70: v_pk_mul_f32 v[4:5] /*v[260:261]*/, v[4:5] /*v[260:261]*/, v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 6, R_VSRC(6), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)      ; 02b78: v_pk_mul_f32 v[6:7] /*v[262:263]*/, v[6:7] /*v[262:263]*/, v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 8, R_VSRC(8), R_VSRC(140), R_IMM(0), P_OPSEL_HI(5)      ; 02b80: v_pk_mul_f32 v[8:9] /*v[264:265]*/, v[8:9] /*v[264:265]*/, v[140:141] /*v[396:397]*/ op_sel_hi:[1,0]
+    G1250_S_SET_VGPR_MSB 0x4504                                                ; 02b88: s_set_vgpr_msb 0x4504
+    G1250_V_PK_MUL_F32 58, R_VSRC(58), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02b8c: v_pk_mul_f32 v[58:59], v[58:59], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 60, R_VSRC(60), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02b94: v_pk_mul_f32 v[60:61], v[60:61], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 62, R_VSRC(62), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02b9c: v_pk_mul_f32 v[62:63], v[62:63], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 64, R_VSRC(64), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02ba4: v_pk_mul_f32 v[64:65], v[64:65], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 50, R_VSRC(50), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bac: v_pk_mul_f32 v[50:51], v[50:51], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 52, R_VSRC(52), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bb4: v_pk_mul_f32 v[52:53], v[52:53], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 54, R_VSRC(54), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bbc: v_pk_mul_f32 v[54:55], v[54:55], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 56, R_VSRC(56), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bc4: v_pk_mul_f32 v[56:57], v[56:57], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 42, R_VSRC(42), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bcc: v_pk_mul_f32 v[42:43], v[42:43], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 44, R_VSRC(44), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bd4: v_pk_mul_f32 v[44:45], v[44:45], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 46, R_VSRC(46), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bdc: v_pk_mul_f32 v[46:47], v[46:47], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 48, R_VSRC(48), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02be4: v_pk_mul_f32 v[48:49], v[48:49], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 34, R_VSRC(34), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bec: v_pk_mul_f32 v[34:35], v[34:35], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 36, R_VSRC(36), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bf4: v_pk_mul_f32 v[36:37], v[36:37], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 38, R_VSRC(38), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02bfc: v_pk_mul_f32 v[38:39], v[38:39], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 40, R_VSRC(40), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c04: v_pk_mul_f32 v[40:41], v[40:41], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 26, R_VSRC(26), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c0c: v_pk_mul_f32 v[26:27], v[26:27], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 28, R_VSRC(28), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c14: v_pk_mul_f32 v[28:29], v[28:29], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 30, R_VSRC(30), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c1c: v_pk_mul_f32 v[30:31], v[30:31], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 32, R_VSRC(32), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c24: v_pk_mul_f32 v[32:33], v[32:33], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 18, R_VSRC(18), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c2c: v_pk_mul_f32 v[18:19], v[18:19], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 20, R_VSRC(20), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c34: v_pk_mul_f32 v[20:21], v[20:21], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 22, R_VSRC(22), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c3c: v_pk_mul_f32 v[22:23], v[22:23], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 24, R_VSRC(24), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c44: v_pk_mul_f32 v[24:25], v[24:25], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 10, R_VSRC(10), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c4c: v_pk_mul_f32 v[10:11], v[10:11], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 12, R_VSRC(12), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c54: v_pk_mul_f32 v[12:13], v[12:13], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 14, R_VSRC(14), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c5c: v_pk_mul_f32 v[14:15], v[14:15], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 16, R_VSRC(16), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)    ; 02c64: v_pk_mul_f32 v[16:17], v[16:17], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 2, R_VSRC(2), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)      ; 02c6c: v_pk_mul_f32 v[2:3], v[2:3], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 4, R_VSRC(4), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)      ; 02c74: v_pk_mul_f32 v[4:5], v[4:5], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 6, R_VSRC(6), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)      ; 02c7c: v_pk_mul_f32 v[6:7], v[6:7], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_V_PK_MUL_F32 8, R_VSRC(8), R_VSRC(144), R_IMM(0), P_OPSEL_HI(5)      ; 02c84: v_pk_mul_f32 v[8:9], v[8:9], v[144:145] /*v[400:401]*/ op_sel_hi:[1,0]
+    G1250_S_SET_VGPR_MSB 0x441                                                 ; 02c8c: s_set_vgpr_msb 0x441
+    G1250_V_MOV_B32_E32 139, R_VSRC(142)                                       ; 02c90: v_mov_b32_e32 v139 /*v395*/, v142 /*v398*/
+    G1250_S_SET_VGPR_MSB 0x4104                                                ; 02c94: s_set_vgpr_msb 0x4104
+    G1250_V_PK_MUL_F32 252, R_VSRC(252), R_VSRC(138), R_IMM(0), P_OPSEL_HI(7)  ; 02c98: v_pk_mul_f32 v[252:253], v[252:253], v[138:139] /*v[394:395]*/
+    G1250_S_SET_VGPR_MSB 0x441                                                 ; 02ca0: s_set_vgpr_msb 0x441
+    G1250_V_MOV_B32_E32 141, R_VSRC(144)                                       ; 02ca4: v_mov_b32_e32 v141 /*v397*/, v144 /*v400*/
+    G1250_S_SET_VGPR_MSB 0x4104                                                ; 02ca8: s_set_vgpr_msb 0x4104
+    G1250_V_PK_MUL_F32 250, R_VSRC(250), R_VSRC(140), R_IMM(0), P_OPSEL_HI(7)  ; 02cac: v_pk_mul_f32 v[250:251], v[250:251], v[140:141] /*v[396:397]*/
+    G1250_V_PK_ADD_F32 252, R_VSRC(252), R_VSRC(146), R_IMM(0), P_OPSEL_HI(7)  ; 02cb4: v_pk_add_f32 v[252:253], v[252:253], v[146:147] /*v[402:403]*/
+    G1250_V_PK_ADD_F32 250, R_VSRC(250), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)  ; 02cbc: v_pk_add_f32 v[250:251], v[250:251], v[148:149] /*v[404:405]*/
+    G1250_S_WAIT_TENSORCNT 0x2                                                 ; 02cc4: s_wait_tensorcnt 0x2
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 02cc8: s_wait_alu depctr_va_vdst(0)
+    G1250_S_SET_VGPR_MSB 0x482                                                 ; 02ccc: s_set_vgpr_msb 0x482
+    G1250_DS_LOAD_B128 16, 208, 32768                                          ; 02cd0: ds_load_b128 v[16:19] /*v[528:531]*/, v208 /*v720*/ offset:32768
+    G1250_DS_LOAD_B128 24, 208, 36864                                          ; 02cd8: ds_load_b128 v[24:27] /*v[536:539]*/, v208 /*v720*/ offset:36864
+    G1250_DS_LOAD_B128 32, 208, 40960                                          ; 02ce0: ds_load_b128 v[32:35] /*v[544:547]*/, v208 /*v720*/ offset:40960
+    G1250_DS_LOAD_B128 40, 208, 45056                                          ; 02ce8: ds_load_b128 v[40:43] /*v[552:555]*/, v208 /*v720*/ offset:45056
+    G1250_DS_LOAD_B128 48, 208, 33024                                          ; 02cf0: ds_load_b128 v[48:51] /*v[560:563]*/, v208 /*v720*/ offset:33024
+    G1250_DS_LOAD_B128 56, 208, 37120                                          ; 02cf8: ds_load_b128 v[56:59] /*v[568:571]*/, v208 /*v720*/ offset:37120
+    G1250_DS_LOAD_B128 64, 208, 41216                                          ; 02d00: ds_load_b128 v[64:67] /*v[576:579]*/, v208 /*v720*/ offset:41216
+    G1250_DS_LOAD_B128 72, 208, 45312                                          ; 02d08: ds_load_b128 v[72:75] /*v[584:587]*/, v208 /*v720*/ offset:45312
+    G1250_DS_LOAD_B128 80, 208, 33280                                          ; 02d10: ds_load_b128 v[80:83] /*v[592:595]*/, v208 /*v720*/ offset:33280
+    G1250_DS_LOAD_B128 88, 208, 37376                                          ; 02d18: ds_load_b128 v[88:91] /*v[600:603]*/, v208 /*v720*/ offset:37376
+    G1250_DS_LOAD_B128 96, 208, 41472                                          ; 02d20: ds_load_b128 v[96:99] /*v[608:611]*/, v208 /*v720*/ offset:41472
+    G1250_DS_LOAD_B128 104, 208, 45568                                         ; 02d28: ds_load_b128 v[104:107] /*v[616:619]*/, v208 /*v720*/ offset:45568
+    G1250_DS_LOAD_B128 112, 208, 33536                                         ; 02d30: ds_load_b128 v[112:115] /*v[624:627]*/, v208 /*v720*/ offset:33536
+    G1250_DS_LOAD_B128 120, 208, 37632                                         ; 02d38: ds_load_b128 v[120:123] /*v[632:635]*/, v208 /*v720*/ offset:37632
+    G1250_DS_LOAD_B128 128, 208, 41728                                         ; 02d40: ds_load_b128 v[128:131] /*v[640:643]*/, v208 /*v720*/ offset:41728
+    G1250_DS_LOAD_B128 210, 208, 45824                                         ; 02d48: ds_load_b128 v[210:213] /*v[722:725]*/, v208 /*v720*/ offset:45824
+    G1250_DS_LOAD_B128 214, 208, 33792                                         ; 02d50: ds_load_b128 v[214:217] /*v[726:729]*/, v208 /*v720*/ offset:33792
+    G1250_DS_LOAD_B128 222, 208, 37888                                         ; 02d58: ds_load_b128 v[222:225] /*v[734:737]*/, v208 /*v720*/ offset:37888
+    G1250_DS_LOAD_B128 230, 208, 41984                                         ; 02d60: ds_load_b128 v[230:233] /*v[742:745]*/, v208 /*v720*/ offset:41984
+    G1250_DS_LOAD_B128 238, 208, 46080                                         ; 02d68: ds_load_b128 v[238:241] /*v[750:753]*/, v208 /*v720*/ offset:46080
+    G1250_DS_LOAD_B128 246, 208, 34048                                         ; 02d70: ds_load_b128 v[246:249] /*v[758:761]*/, v208 /*v720*/ offset:34048
+    G1250_DS_LOAD_B128 254, 208, 38144                                         ; 02d78: ds_load_b128 v[254:257] /*v[766:769]*/, v208 /*v720*/ offset:38144
+    G1250_S_SET_VGPR_MSB 0x82c2                                                ; 02d80: s_set_vgpr_msb 0x82c2
+    G1250_DS_LOAD_B128 6, 208, 42240                                           ; 02d84: ds_load_b128 v[6:9] /*v[774:777]*/, v208 /*v720*/ offset:42240
+    G1250_DS_LOAD_B128 14, 208, 46336                                          ; 02d8c: ds_load_b128 v[14:17] /*v[782:785]*/, v208 /*v720*/ offset:46336
+    G1250_DS_LOAD_B128 22, 208, 34304                                          ; 02d94: ds_load_b128 v[22:25] /*v[790:793]*/, v208 /*v720*/ offset:34304
+    G1250_DS_LOAD_B128 30, 208, 38400                                          ; 02d9c: ds_load_b128 v[30:33] /*v[798:801]*/, v208 /*v720*/ offset:38400
+    G1250_DS_LOAD_B128 38, 208, 42496                                          ; 02da4: ds_load_b128 v[38:41] /*v[806:809]*/, v208 /*v720*/ offset:42496
+    G1250_DS_LOAD_B128 46, 208, 46592                                          ; 02dac: ds_load_b128 v[46:49] /*v[814:817]*/, v208 /*v720*/ offset:46592
+    G1250_DS_LOAD_B128 54, 208, 34560                                          ; 02db4: ds_load_b128 v[54:57] /*v[822:825]*/, v208 /*v720*/ offset:34560
+    G1250_DS_LOAD_B128 62, 208, 38656                                          ; 02dbc: ds_load_b128 v[62:65] /*v[830:833]*/, v208 /*v720*/ offset:38656
+    G1250_DS_LOAD_B128 70, 208, 42752                                          ; 02dc4: ds_load_b128 v[70:73] /*v[838:841]*/, v208 /*v720*/ offset:42752
+    G1250_DS_LOAD_B128 78, 208, 46848                                          ; 02dcc: ds_load_b128 v[78:81] /*v[846:849]*/, v208 /*v720*/ offset:46848
+    G1250_S_SET_VGPR_MSB 0xc245                                                ; 02dd4: s_set_vgpr_msb 0xc245
+    G1250_V_PERM_B32 138, R_VSRC(179), R_VSRC(178), S_LIT32, 0, 0x7060302      ; 02dd8: v_perm_b32 v138 /*v394*/, v179 /*v435*/, v178 /*v434*/, 0x7060302
+    G1250_V_PERM_B32 139, R_VSRC(181), R_VSRC(180), S_LIT32, 0, 0x7060302      ; 02de4: v_perm_b32 v139 /*v395*/, v181 /*v437*/, v180 /*v436*/, 0x7060302
+    G1250_V_PERM_B32 140, R_VSRC(183), R_VSRC(182), S_LIT32, 0, 0x7060302      ; 02df0: v_perm_b32 v140 /*v396*/, v183 /*v439*/, v182 /*v438*/, 0x7060302
+    G1250_V_PERM_B32 141, R_VSRC(185), R_VSRC(184), S_LIT32, 0, 0x7060302      ; 02dfc: v_perm_b32 v141 /*v397*/, v185 /*v441*/, v184 /*v440*/, 0x7060302
+    G1250_V_PERM_B32 142, R_VSRC(171), R_VSRC(170), S_LIT32, 0, 0x7060302      ; 02e08: v_perm_b32 v142 /*v398*/, v171 /*v427*/, v170 /*v426*/, 0x7060302
+    G1250_V_PERM_B32 143, R_VSRC(173), R_VSRC(172), S_LIT32, 0, 0x7060302      ; 02e14: v_perm_b32 v143 /*v399*/, v173 /*v429*/, v172 /*v428*/, 0x7060302
+    G1250_V_PERM_B32 144, R_VSRC(175), R_VSRC(174), S_LIT32, 0, 0x7060302      ; 02e20: v_perm_b32 v144 /*v400*/, v175 /*v431*/, v174 /*v430*/, 0x7060302
+    G1250_V_PERM_B32 145, R_VSRC(177), R_VSRC(176), S_LIT32, 0, 0x7060302      ; 02e2c: v_perm_b32 v145 /*v401*/, v177 /*v433*/, v176 /*v432*/, 0x7060302
+    G1250_V_PERM_B32 146, R_VSRC(163), R_VSRC(162), S_LIT32, 0, 0x7060302      ; 02e38: v_perm_b32 v146 /*v402*/, v163 /*v419*/, v162 /*v418*/, 0x7060302
+    G1250_V_PERM_B32 147, R_VSRC(165), R_VSRC(164), S_LIT32, 0, 0x7060302      ; 02e44: v_perm_b32 v147 /*v403*/, v165 /*v421*/, v164 /*v420*/, 0x7060302
+    G1250_V_PERM_B32 148, R_VSRC(167), R_VSRC(166), S_LIT32, 0, 0x7060302      ; 02e50: v_perm_b32 v148 /*v404*/, v167 /*v423*/, v166 /*v422*/, 0x7060302
+    G1250_V_PERM_B32 149, R_VSRC(169), R_VSRC(168), S_LIT32, 0, 0x7060302      ; 02e5c: v_perm_b32 v149 /*v405*/, v169 /*v425*/, v168 /*v424*/, 0x7060302
+    G1250_V_PERM_B32 150, R_VSRC(187), R_VSRC(186), S_LIT32, 0, 0x7060302      ; 02e68: v_perm_b32 v150 /*v406*/, v187 /*v443*/, v186 /*v442*/, 0x7060302
+    G1250_V_PERM_B32 151, R_VSRC(189), R_VSRC(188), S_LIT32, 0, 0x7060302      ; 02e74: v_perm_b32 v151 /*v407*/, v189 /*v445*/, v188 /*v444*/, 0x7060302
+    G1250_V_PERM_B32 152, R_VSRC(191), R_VSRC(190), S_LIT32, 0, 0x7060302      ; 02e80: v_perm_b32 v152 /*v408*/, v191 /*v447*/, v190 /*v446*/, 0x7060302
+    G1250_V_PERM_B32 153, R_VSRC(193), R_VSRC(192), S_LIT32, 0, 0x7060302      ; 02e8c: v_perm_b32 v153 /*v409*/, v193 /*v449*/, v192 /*v448*/, 0x7060302
+    G1250_V_PERM_B32 154, R_VSRC(195), R_VSRC(194), S_LIT32, 0, 0x7060302      ; 02e98: v_perm_b32 v154 /*v410*/, v195 /*v451*/, v194 /*v450*/, 0x7060302
+    G1250_V_PERM_B32 155, R_VSRC(197), R_VSRC(196), S_LIT32, 0, 0x7060302      ; 02ea4: v_perm_b32 v155 /*v411*/, v197 /*v453*/, v196 /*v452*/, 0x7060302
+    G1250_V_PERM_B32 156, R_VSRC(199), R_VSRC(198), S_LIT32, 0, 0x7060302      ; 02eb0: v_perm_b32 v156 /*v412*/, v199 /*v455*/, v198 /*v454*/, 0x7060302
+    G1250_V_PERM_B32 157, R_VSRC(201), R_VSRC(200), S_LIT32, 0, 0x7060302      ; 02ebc: v_perm_b32 v157 /*v413*/, v201 /*v457*/, v200 /*v456*/, 0x7060302
+    G1250_V_PERM_B32 158, R_VSRC(211), R_VSRC(210), S_LIT32, 0, 0x7060302      ; 02ec8: v_perm_b32 v158 /*v414*/, v211 /*v467*/, v210 /*v466*/, 0x7060302
+    G1250_V_PERM_B32 159, R_VSRC(213), R_VSRC(212), S_LIT32, 0, 0x7060302      ; 02ed4: v_perm_b32 v159 /*v415*/, v213 /*v469*/, v212 /*v468*/, 0x7060302
+    G1250_V_PERM_B32 160, R_VSRC(215), R_VSRC(214), S_LIT32, 0, 0x7060302      ; 02ee0: v_perm_b32 v160 /*v416*/, v215 /*v471*/, v214 /*v470*/, 0x7060302
+    G1250_V_PERM_B32 161, R_VSRC(217), R_VSRC(216), S_LIT32, 0, 0x7060302      ; 02eec: v_perm_b32 v161 /*v417*/, v217 /*v473*/, v216 /*v472*/, 0x7060302
+    G1250_V_PERM_B32 162, R_VSRC(219), R_VSRC(218), S_LIT32, 0, 0x7060302      ; 02ef8: v_perm_b32 v162 /*v418*/, v219 /*v475*/, v218 /*v474*/, 0x7060302
+    G1250_V_PERM_B32 163, R_VSRC(221), R_VSRC(220), S_LIT32, 0, 0x7060302      ; 02f04: v_perm_b32 v163 /*v419*/, v221 /*v477*/, v220 /*v476*/, 0x7060302
+    G1250_V_PERM_B32 164, R_VSRC(223), R_VSRC(222), S_LIT32, 0, 0x7060302      ; 02f10: v_perm_b32 v164 /*v420*/, v223 /*v479*/, v222 /*v478*/, 0x7060302
+    G1250_V_PERM_B32 165, R_VSRC(225), R_VSRC(224), S_LIT32, 0, 0x7060302      ; 02f1c: v_perm_b32 v165 /*v421*/, v225 /*v481*/, v224 /*v480*/, 0x7060302
+    G1250_V_PERM_B32 166, R_VSRC(227), R_VSRC(226), S_LIT32, 0, 0x7060302      ; 02f28: v_perm_b32 v166 /*v422*/, v227 /*v483*/, v226 /*v482*/, 0x7060302
+    G1250_V_PERM_B32 167, R_VSRC(229), R_VSRC(228), S_LIT32, 0, 0x7060302      ; 02f34: v_perm_b32 v167 /*v423*/, v229 /*v485*/, v228 /*v484*/, 0x7060302
+    G1250_V_PERM_B32 168, R_VSRC(231), R_VSRC(230), S_LIT32, 0, 0x7060302      ; 02f40: v_perm_b32 v168 /*v424*/, v231 /*v487*/, v230 /*v486*/, 0x7060302
+    G1250_V_PERM_B32 169, R_VSRC(233), R_VSRC(232), S_LIT32, 0, 0x7060302      ; 02f4c: v_perm_b32 v169 /*v425*/, v233 /*v489*/, v232 /*v488*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 02f58: s_set_vgpr_msb 0x454a
+    G1250_V_PERM_B32 170, R_VSRC(227), R_VSRC(226), S_LIT32, 0, 0x7060302      ; 02f5c: v_perm_b32 v170 /*v426*/, v227 /*v739*/, v226 /*v738*/, 0x7060302
+    G1250_V_PERM_B32 171, R_VSRC(229), R_VSRC(228), S_LIT32, 0, 0x7060302      ; 02f68: v_perm_b32 v171 /*v427*/, v229 /*v741*/, v228 /*v740*/, 0x7060302
+    G1250_V_PERM_B32 172, R_VSRC(235), R_VSRC(234), S_LIT32, 0, 0x7060302      ; 02f74: v_perm_b32 v172 /*v428*/, v235 /*v747*/, v234 /*v746*/, 0x7060302
+    G1250_V_PERM_B32 173, R_VSRC(237), R_VSRC(236), S_LIT32, 0, 0x7060302      ; 02f80: v_perm_b32 v173 /*v429*/, v237 /*v749*/, v236 /*v748*/, 0x7060302
+    G1250_V_PERM_B32 174, R_VSRC(243), R_VSRC(242), S_LIT32, 0, 0x7060302      ; 02f8c: v_perm_b32 v174 /*v430*/, v243 /*v755*/, v242 /*v754*/, 0x7060302
+    G1250_V_PERM_B32 175, R_VSRC(245), R_VSRC(244), S_LIT32, 0, 0x7060302      ; 02f98: v_perm_b32 v175 /*v431*/, v245 /*v757*/, v244 /*v756*/, 0x7060302
+    G1250_V_PERM_B32 176, R_VSRC(251), R_VSRC(250), S_LIT32, 0, 0x7060302      ; 02fa4: v_perm_b32 v176 /*v432*/, v251 /*v763*/, v250 /*v762*/, 0x7060302
+    G1250_V_PERM_B32 177, R_VSRC(253), R_VSRC(252), S_LIT32, 0, 0x7060302      ; 02fb0: v_perm_b32 v177 /*v433*/, v253 /*v765*/, v252 /*v764*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 02fbc: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 178, R_VSRC(3), R_VSRC(2), S_LIT32, 0, 0x7060302          ; 02fc0: v_perm_b32 v178 /*v434*/, v3 /*v771*/, v2 /*v770*/, 0x7060302
+    G1250_V_PERM_B32 179, R_VSRC(5), R_VSRC(4), S_LIT32, 0, 0x7060302          ; 02fcc: v_perm_b32 v179 /*v435*/, v5 /*v773*/, v4 /*v772*/, 0x7060302
+    G1250_V_PERM_B32 180, R_VSRC(11), R_VSRC(10), S_LIT32, 0, 0x7060302        ; 02fd8: v_perm_b32 v180 /*v436*/, v11 /*v779*/, v10 /*v778*/, 0x7060302
+    G1250_V_PERM_B32 181, R_VSRC(13), R_VSRC(12), S_LIT32, 0, 0x7060302        ; 02fe4: v_perm_b32 v181 /*v437*/, v13 /*v781*/, v12 /*v780*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f45                                                ; 02ff0: s_set_vgpr_msb 0x4f45
+    G1250_V_PERM_B32 182, R_VSRC(203), R_VSRC(202), S_LIT32, 0, 0x7060302      ; 02ff4: v_perm_b32 v182 /*v438*/, v203 /*v459*/, v202 /*v458*/, 0x7060302
+    G1250_V_PERM_B32 183, R_VSRC(205), R_VSRC(204), S_LIT32, 0, 0x7060302      ; 03000: v_perm_b32 v183 /*v439*/, v205 /*v461*/, v204 /*v460*/, 0x7060302
+    G1250_V_PERM_B32 184, R_VSRC(207), R_VSRC(206), S_LIT32, 0, 0x7060302      ; 0300c: v_perm_b32 v184 /*v440*/, v207 /*v463*/, v206 /*v462*/, 0x7060302
+    G1250_V_PERM_B32 185, R_VSRC(209), R_VSRC(208), S_LIT32, 0, 0x7060302      ; 03018: v_perm_b32 v185 /*v441*/, v209 /*v465*/, v208 /*v464*/, 0x7060302
+    G1250_V_PERM_B32 186, R_VSRC(235), R_VSRC(234), S_LIT32, 0, 0x7060302      ; 03024: v_perm_b32 v186 /*v442*/, v235 /*v491*/, v234 /*v490*/, 0x7060302
+    G1250_V_PERM_B32 187, R_VSRC(237), R_VSRC(236), S_LIT32, 0, 0x7060302      ; 03030: v_perm_b32 v187 /*v443*/, v237 /*v493*/, v236 /*v492*/, 0x7060302
+    G1250_V_PERM_B32 188, R_VSRC(239), R_VSRC(238), S_LIT32, 0, 0x7060302      ; 0303c: v_perm_b32 v188 /*v444*/, v239 /*v495*/, v238 /*v494*/, 0x7060302
+    G1250_V_PERM_B32 189, R_VSRC(241), R_VSRC(240), S_LIT32, 0, 0x7060302      ; 03048: v_perm_b32 v189 /*v445*/, v241 /*v497*/, v240 /*v496*/, 0x7060302
+    G1250_V_PERM_B32 190, R_VSRC(243), R_VSRC(242), S_LIT32, 0, 0x7060302      ; 03054: v_perm_b32 v190 /*v446*/, v243 /*v499*/, v242 /*v498*/, 0x7060302
+    G1250_V_PERM_B32 191, R_VSRC(245), R_VSRC(244), S_LIT32, 0, 0x7060302      ; 03060: v_perm_b32 v191 /*v447*/, v245 /*v501*/, v244 /*v500*/, 0x7060302
+    G1250_V_PERM_B32 192, R_VSRC(247), R_VSRC(246), S_LIT32, 0, 0x7060302      ; 0306c: v_perm_b32 v192 /*v448*/, v247 /*v503*/, v246 /*v502*/, 0x7060302
+    G1250_V_PERM_B32 193, R_VSRC(249), R_VSRC(248), S_LIT32, 0, 0x7060302      ; 03078: v_perm_b32 v193 /*v449*/, v249 /*v505*/, v248 /*v504*/, 0x7060302
+    G1250_V_PERM_B32 194, R_VSRC(251), R_VSRC(250), S_LIT32, 0, 0x7060302      ; 03084: v_perm_b32 v194 /*v450*/, v251 /*v507*/, v250 /*v506*/, 0x7060302
+    G1250_V_PERM_B32 195, R_VSRC(253), R_VSRC(252), S_LIT32, 0, 0x7060302      ; 03090: v_perm_b32 v195 /*v451*/, v253 /*v509*/, v252 /*v508*/, 0x7060302
+    G1250_V_PERM_B32 196, R_VSRC(255), R_VSRC(254), S_LIT32, 0, 0x7060302      ; 0309c: v_perm_b32 v196 /*v452*/, v255 /*v511*/, v254 /*v510*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x454a                                                ; 030a8: s_set_vgpr_msb 0x454a
+    G1250_V_PERM_B32 197, R_VSRC(1), R_VSRC(0), S_LIT32, 0, 0x7060302          ; 030ac: v_perm_b32 v197 /*v453*/, v1 /*v513*/, v0 /*v512*/, 0x7060302
+    G1250_V_PERM_B32 198, R_VSRC(3), R_VSRC(2), S_LIT32, 0, 0x7060302          ; 030b8: v_perm_b32 v198 /*v454*/, v3 /*v515*/, v2 /*v514*/, 0x7060302
+    G1250_V_PERM_B32 199, R_VSRC(5), R_VSRC(4), S_LIT32, 0, 0x7060302          ; 030c4: v_perm_b32 v199 /*v455*/, v5 /*v517*/, v4 /*v516*/, 0x7060302
+    G1250_V_PERM_B32 200, R_VSRC(7), R_VSRC(6), S_LIT32, 0, 0x7060302          ; 030d0: v_perm_b32 v200 /*v456*/, v7 /*v519*/, v6 /*v518*/, 0x7060302
+    G1250_V_PERM_B32 201, R_VSRC(9), R_VSRC(8), S_LIT32, 0, 0x7060302          ; 030dc: v_perm_b32 v201 /*v457*/, v9 /*v521*/, v8 /*v520*/, 0x7060302
+    G1250_V_PERM_B32 202, R_VSRC(11), R_VSRC(10), S_LIT32, 0, 0x7060302        ; 030e8: v_perm_b32 v202 /*v458*/, v11 /*v523*/, v10 /*v522*/, 0x7060302
+    G1250_V_PERM_B32 203, R_VSRC(13), R_VSRC(12), S_LIT32, 0, 0x7060302        ; 030f4: v_perm_b32 v203 /*v459*/, v13 /*v525*/, v12 /*v524*/, 0x7060302
+    G1250_V_PERM_B32 204, R_VSRC(15), R_VSRC(14), S_LIT32, 0, 0x7060302        ; 03100: v_perm_b32 v204 /*v460*/, v15 /*v527*/, v14 /*v526*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 0310c: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 205, R_VSRC(19), R_VSRC(18), S_LIT32, 0, 0x7060302        ; 03110: v_perm_b32 v205 /*v461*/, v19 /*v787*/, v18 /*v786*/, 0x7060302
+    G1250_V_PERM_B32 206, R_VSRC(21), R_VSRC(20), S_LIT32, 0, 0x7060302        ; 0311c: v_perm_b32 v206 /*v462*/, v21 /*v789*/, v20 /*v788*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03128: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 207, R_VSRC(21), R_VSRC(20), S_LIT32, 0, 0x7060302        ; 0312c: v_perm_b32 v207 /*v463*/, v21 /*v533*/, v20 /*v532*/, 0x7060302
+    G1250_V_PERM_B32 208, R_VSRC(23), R_VSRC(22), S_LIT32, 0, 0x7060302        ; 03138: v_perm_b32 v208 /*v464*/, v23 /*v535*/, v22 /*v534*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 03144: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 209, R_VSRC(27), R_VSRC(26), S_LIT32, 0, 0x7060302        ; 03148: v_perm_b32 v209 /*v465*/, v27 /*v795*/, v26 /*v794*/, 0x7060302
+    G1250_V_PERM_B32 210, R_VSRC(29), R_VSRC(28), S_LIT32, 0, 0x7060302        ; 03154: v_perm_b32 v210 /*v466*/, v29 /*v797*/, v28 /*v796*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03160: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 211, R_VSRC(29), R_VSRC(28), S_LIT32, 0, 0x7060302        ; 03164: v_perm_b32 v211 /*v467*/, v29 /*v541*/, v28 /*v540*/, 0x7060302
+    G1250_V_PERM_B32 212, R_VSRC(31), R_VSRC(30), S_LIT32, 0, 0x7060302        ; 03170: v_perm_b32 v212 /*v468*/, v31 /*v543*/, v30 /*v542*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 0317c: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 213, R_VSRC(35), R_VSRC(34), S_LIT32, 0, 0x7060302        ; 03180: v_perm_b32 v213 /*v469*/, v35 /*v803*/, v34 /*v802*/, 0x7060302
+    G1250_V_PERM_B32 214, R_VSRC(37), R_VSRC(36), S_LIT32, 0, 0x7060302        ; 0318c: v_perm_b32 v214 /*v470*/, v37 /*v805*/, v36 /*v804*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03198: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 215, R_VSRC(37), R_VSRC(36), S_LIT32, 0, 0x7060302        ; 0319c: v_perm_b32 v215 /*v471*/, v37 /*v549*/, v36 /*v548*/, 0x7060302
+    G1250_V_PERM_B32 216, R_VSRC(39), R_VSRC(38), S_LIT32, 0, 0x7060302        ; 031a8: v_perm_b32 v216 /*v472*/, v39 /*v551*/, v38 /*v550*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 031b4: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 217, R_VSRC(43), R_VSRC(42), S_LIT32, 0, 0x7060302        ; 031b8: v_perm_b32 v217 /*v473*/, v43 /*v811*/, v42 /*v810*/, 0x7060302
+    G1250_V_PERM_B32 218, R_VSRC(45), R_VSRC(44), S_LIT32, 0, 0x7060302        ; 031c4: v_perm_b32 v218 /*v474*/, v45 /*v813*/, v44 /*v812*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 031d0: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 219, R_VSRC(45), R_VSRC(44), S_LIT32, 0, 0x7060302        ; 031d4: v_perm_b32 v219 /*v475*/, v45 /*v557*/, v44 /*v556*/, 0x7060302
+    G1250_V_PERM_B32 220, R_VSRC(47), R_VSRC(46), S_LIT32, 0, 0x7060302        ; 031e0: v_perm_b32 v220 /*v476*/, v47 /*v559*/, v46 /*v558*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 031ec: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 221, R_VSRC(51), R_VSRC(50), S_LIT32, 0, 0x7060302        ; 031f0: v_perm_b32 v221 /*v477*/, v51 /*v819*/, v50 /*v818*/, 0x7060302
+    G1250_V_PERM_B32 222, R_VSRC(53), R_VSRC(52), S_LIT32, 0, 0x7060302        ; 031fc: v_perm_b32 v222 /*v478*/, v53 /*v821*/, v52 /*v820*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03208: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 223, R_VSRC(53), R_VSRC(52), S_LIT32, 0, 0x7060302        ; 0320c: v_perm_b32 v223 /*v479*/, v53 /*v565*/, v52 /*v564*/, 0x7060302
+    G1250_V_PERM_B32 224, R_VSRC(55), R_VSRC(54), S_LIT32, 0, 0x7060302        ; 03218: v_perm_b32 v224 /*v480*/, v55 /*v567*/, v54 /*v566*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 03224: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 225, R_VSRC(59), R_VSRC(58), S_LIT32, 0, 0x7060302        ; 03228: v_perm_b32 v225 /*v481*/, v59 /*v827*/, v58 /*v826*/, 0x7060302
+    G1250_V_PERM_B32 226, R_VSRC(61), R_VSRC(60), S_LIT32, 0, 0x7060302        ; 03234: v_perm_b32 v226 /*v482*/, v61 /*v829*/, v60 /*v828*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03240: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 227, R_VSRC(61), R_VSRC(60), S_LIT32, 0, 0x7060302        ; 03244: v_perm_b32 v227 /*v483*/, v61 /*v573*/, v60 /*v572*/, 0x7060302
+    G1250_V_PERM_B32 228, R_VSRC(63), R_VSRC(62), S_LIT32, 0, 0x7060302        ; 03250: v_perm_b32 v228 /*v484*/, v63 /*v575*/, v62 /*v574*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 0325c: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 229, R_VSRC(67), R_VSRC(66), S_LIT32, 0, 0x7060302        ; 03260: v_perm_b32 v229 /*v485*/, v67 /*v835*/, v66 /*v834*/, 0x7060302
+    G1250_V_PERM_B32 230, R_VSRC(69), R_VSRC(68), S_LIT32, 0, 0x7060302        ; 0326c: v_perm_b32 v230 /*v486*/, v69 /*v837*/, v68 /*v836*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03278: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 231, R_VSRC(69), R_VSRC(68), S_LIT32, 0, 0x7060302        ; 0327c: v_perm_b32 v231 /*v487*/, v69 /*v581*/, v68 /*v580*/, 0x7060302
+    G1250_V_PERM_B32 232, R_VSRC(71), R_VSRC(70), S_LIT32, 0, 0x7060302        ; 03288: v_perm_b32 v232 /*v488*/, v71 /*v583*/, v70 /*v582*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 03294: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 233, R_VSRC(75), R_VSRC(74), S_LIT32, 0, 0x7060302        ; 03298: v_perm_b32 v233 /*v489*/, v75 /*v843*/, v74 /*v842*/, 0x7060302
+    G1250_V_PERM_B32 234, R_VSRC(77), R_VSRC(76), S_LIT32, 0, 0x7060302        ; 032a4: v_perm_b32 v234 /*v490*/, v77 /*v845*/, v76 /*v844*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 032b0: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 235, R_VSRC(77), R_VSRC(76), S_LIT32, 0, 0x7060302        ; 032b4: v_perm_b32 v235 /*v491*/, v77 /*v589*/, v76 /*v588*/, 0x7060302
+    G1250_V_PERM_B32 236, R_VSRC(79), R_VSRC(78), S_LIT32, 0, 0x7060302        ; 032c0: v_perm_b32 v236 /*v492*/, v79 /*v591*/, v78 /*v590*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 032cc: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 237, R_VSRC(83), R_VSRC(82), S_LIT32, 0, 0x7060302        ; 032d0: v_perm_b32 v237 /*v493*/, v83 /*v851*/, v82 /*v850*/, 0x7060302
+    G1250_V_PERM_B32 238, R_VSRC(85), R_VSRC(84), S_LIT32, 0, 0x7060302        ; 032dc: v_perm_b32 v238 /*v494*/, v85 /*v853*/, v84 /*v852*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 032e8: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 239, R_VSRC(85), R_VSRC(84), S_LIT32, 0, 0x7060302        ; 032ec: v_perm_b32 v239 /*v495*/, v85 /*v597*/, v84 /*v596*/, 0x7060302
+    G1250_V_PERM_B32 240, R_VSRC(87), R_VSRC(86), S_LIT32, 0, 0x7060302        ; 032f8: v_perm_b32 v240 /*v496*/, v87 /*v599*/, v86 /*v598*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 03304: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 241, R_VSRC(87), R_VSRC(86), S_LIT32, 0, 0x7060302        ; 03308: v_perm_b32 v241 /*v497*/, v87 /*v855*/, v86 /*v854*/, 0x7060302
+    G1250_V_PERM_B32 242, R_VSRC(89), R_VSRC(88), S_LIT32, 0, 0x7060302        ; 03314: v_perm_b32 v242 /*v498*/, v89 /*v857*/, v88 /*v856*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03320: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 243, R_VSRC(93), R_VSRC(92), S_LIT32, 0, 0x7060302        ; 03324: v_perm_b32 v243 /*v499*/, v93 /*v605*/, v92 /*v604*/, 0x7060302
+    G1250_V_PERM_B32 244, R_VSRC(95), R_VSRC(94), S_LIT32, 0, 0x7060302        ; 03330: v_perm_b32 v244 /*v500*/, v95 /*v607*/, v94 /*v606*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 0333c: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 245, R_VSRC(91), R_VSRC(90), S_LIT32, 0, 0x7060302        ; 03340: v_perm_b32 v245 /*v501*/, v91 /*v859*/, v90 /*v858*/, 0x7060302
+    G1250_V_PERM_B32 246, R_VSRC(93), R_VSRC(92), S_LIT32, 0, 0x7060302        ; 0334c: v_perm_b32 v246 /*v502*/, v93 /*v861*/, v92 /*v860*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03358: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 247, R_VSRC(101), R_VSRC(100), S_LIT32, 0, 0x7060302      ; 0335c: v_perm_b32 v247 /*v503*/, v101 /*v613*/, v100 /*v612*/, 0x7060302
+    G1250_V_PERM_B32 248, R_VSRC(103), R_VSRC(102), S_LIT32, 0, 0x7060302      ; 03368: v_perm_b32 v248 /*v504*/, v103 /*v615*/, v102 /*v614*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 03374: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 249, R_VSRC(95), R_VSRC(94), S_LIT32, 0, 0x7060302        ; 03378: v_perm_b32 v249 /*v505*/, v95 /*v863*/, v94 /*v862*/, 0x7060302
+    G1250_V_PERM_B32 250, R_VSRC(97), R_VSRC(96), S_LIT32, 0, 0x7060302        ; 03384: v_perm_b32 v250 /*v506*/, v97 /*v865*/, v96 /*v864*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 03390: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 251, R_VSRC(109), R_VSRC(108), S_LIT32, 0, 0x7060302      ; 03394: v_perm_b32 v251 /*v507*/, v109 /*v621*/, v108 /*v620*/, 0x7060302
+    G1250_V_PERM_B32 252, R_VSRC(111), R_VSRC(110), S_LIT32, 0, 0x7060302      ; 033a0: v_perm_b32 v252 /*v508*/, v111 /*v623*/, v110 /*v622*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a4f                                                ; 033ac: s_set_vgpr_msb 0x4a4f
+    G1250_V_PERM_B32 253, R_VSRC(99), R_VSRC(98), S_LIT32, 0, 0x7060302        ; 033b0: v_perm_b32 v253 /*v509*/, v99 /*v867*/, v98 /*v866*/, 0x7060302
+    G1250_V_PERM_B32 254, R_VSRC(101), R_VSRC(100), S_LIT32, 0, 0x7060302      ; 033bc: v_perm_b32 v254 /*v510*/, v101 /*v869*/, v100 /*v868*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4f4a                                                ; 033c8: s_set_vgpr_msb 0x4f4a
+    G1250_V_PERM_B32 255, R_VSRC(117), R_VSRC(116), S_LIT32, 0, 0x7060302      ; 033cc: v_perm_b32 v255 /*v511*/, v117 /*v629*/, v116 /*v628*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x4a8a                                                ; 033d8: s_set_vgpr_msb 0x4a8a
+    G1250_V_PERM_B32 0, R_VSRC(119), R_VSRC(118), S_LIT32, 0, 0x7060302        ; 033dc: v_perm_b32 v0 /*v512*/, v119 /*v631*/, v118 /*v630*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x8a8f                                                ; 033e8: s_set_vgpr_msb 0x8a8f
+    G1250_V_PERM_B32 1, R_VSRC(103), R_VSRC(102), S_LIT32, 0, 0x7060302        ; 033ec: v_perm_b32 v1 /*v513*/, v103 /*v871*/, v102 /*v870*/, 0x7060302
+    G1250_V_PERM_B32 2, R_VSRC(105), R_VSRC(104), S_LIT32, 0, 0x7060302        ; 033f8: v_perm_b32 v2 /*v514*/, v105 /*v873*/, v104 /*v872*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x8f8a                                                ; 03404: s_set_vgpr_msb 0x8f8a
+    G1250_V_PERM_B32 3, R_VSRC(125), R_VSRC(124), S_LIT32, 0, 0x7060302        ; 03408: v_perm_b32 v3 /*v515*/, v125 /*v637*/, v124 /*v636*/, 0x7060302
+    G1250_V_PERM_B32 4, R_VSRC(127), R_VSRC(126), S_LIT32, 0, 0x7060302        ; 03414: v_perm_b32 v4 /*v516*/, v127 /*v639*/, v126 /*v638*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x8a8f                                                ; 03420: s_set_vgpr_msb 0x8a8f
+    G1250_V_PERM_B32 5, R_VSRC(107), R_VSRC(106), S_LIT32, 0, 0x7060302        ; 03424: v_perm_b32 v5 /*v517*/, v107 /*v875*/, v106 /*v874*/, 0x7060302
+    G1250_V_PERM_B32 6, R_VSRC(109), R_VSRC(108), S_LIT32, 0, 0x7060302        ; 03430: v_perm_b32 v6 /*v518*/, v109 /*v877*/, v108 /*v876*/, 0x7060302
+    G1250_S_SET_VGPR_MSB 0x8f8a                                                ; 0343c: s_set_vgpr_msb 0x8f8a
+    G1250_V_PERM_B32 7, R_VSRC(133), R_VSRC(132), S_LIT32, 0, 0x7060302        ; 03440: v_perm_b32 v7 /*v519*/, v133 /*v645*/, v132 /*v644*/, 0x7060302
+    G1250_V_PERM_B32 8, R_VSRC(135), R_VSRC(134), S_LIT32, 0, 0x7060302        ; 0344c: v_perm_b32 v8 /*v520*/, v135 /*v647*/, v134 /*v646*/, 0x7060302
+    G1250_V_PERM_B32 9, R_VSRC(137), R_VSRC(136), S_LIT32, 0, 0x7060302        ; 03458: v_perm_b32 v9 /*v521*/, v137 /*v649*/, v136 /*v648*/, 0x7060302
+    G1250_S_WAIT_DSCNT 0x1f                                                    ; 03464: s_wait_dscnt 0x1f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 10, R_VSRC(16), S_LIT32, R_IMM(0), 0, 0x7f  ; 03468: v_cvt_scale_pk8_bf16_fp8 v[10:13] /*v[522:525]*/, v[16:17] /*v[528:529]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 14, R_VSRC(18), S_LIT32, R_IMM(0), 0, 0x7f  ; 03474: v_cvt_scale_pk8_bf16_fp8 v[14:17] /*v[526:529]*/, v[18:19] /*v[530:531]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x1e                                                    ; 03480: s_wait_dscnt 0x1e
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 18, R_VSRC(24), S_LIT32, R_IMM(0), 0, 0x7f  ; 03484: v_cvt_scale_pk8_bf16_fp8 v[18:21] /*v[530:533]*/, v[24:25] /*v[536:537]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 22, R_VSRC(26), S_LIT32, R_IMM(0), 0, 0x7f  ; 03490: v_cvt_scale_pk8_bf16_fp8 v[22:25] /*v[534:537]*/, v[26:27] /*v[538:539]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x1d                                                    ; 0349c: s_wait_dscnt 0x1d
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 26, R_VSRC(32), S_LIT32, R_IMM(0), 0, 0x7f  ; 034a0: v_cvt_scale_pk8_bf16_fp8 v[26:29] /*v[538:541]*/, v[32:33] /*v[544:545]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 30, R_VSRC(34), S_LIT32, R_IMM(0), 0, 0x7f  ; 034ac: v_cvt_scale_pk8_bf16_fp8 v[30:33] /*v[542:545]*/, v[34:35] /*v[546:547]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x1c                                                    ; 034b8: s_wait_dscnt 0x1c
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 34, R_VSRC(40), S_LIT32, R_IMM(0), 0, 0x7f  ; 034bc: v_cvt_scale_pk8_bf16_fp8 v[34:37] /*v[546:549]*/, v[40:41] /*v[552:553]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 38, R_VSRC(42), S_LIT32, R_IMM(0), 0, 0x7f  ; 034c8: v_cvt_scale_pk8_bf16_fp8 v[38:41] /*v[550:553]*/, v[42:43] /*v[554:555]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x1b                                                    ; 034d4: s_wait_dscnt 0x1b
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 42, R_VSRC(48), S_LIT32, R_IMM(0), 0, 0x7f  ; 034d8: v_cvt_scale_pk8_bf16_fp8 v[42:45] /*v[554:557]*/, v[48:49] /*v[560:561]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 46, R_VSRC(50), S_LIT32, R_IMM(0), 0, 0x7f  ; 034e4: v_cvt_scale_pk8_bf16_fp8 v[46:49] /*v[558:561]*/, v[50:51] /*v[562:563]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x1a                                                    ; 034f0: s_wait_dscnt 0x1a
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 50, R_VSRC(56), S_LIT32, R_IMM(0), 0, 0x7f  ; 034f4: v_cvt_scale_pk8_bf16_fp8 v[50:53] /*v[562:565]*/, v[56:57] /*v[568:569]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 54, R_VSRC(58), S_LIT32, R_IMM(0), 0, 0x7f  ; 03500: v_cvt_scale_pk8_bf16_fp8 v[54:57] /*v[566:569]*/, v[58:59] /*v[570:571]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x19                                                    ; 0350c: s_wait_dscnt 0x19
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 58, R_VSRC(64), S_LIT32, R_IMM(0), 0, 0x7f  ; 03510: v_cvt_scale_pk8_bf16_fp8 v[58:61] /*v[570:573]*/, v[64:65] /*v[576:577]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 62, R_VSRC(66), S_LIT32, R_IMM(0), 0, 0x7f  ; 0351c: v_cvt_scale_pk8_bf16_fp8 v[62:65] /*v[574:577]*/, v[66:67] /*v[578:579]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x18                                                    ; 03528: s_wait_dscnt 0x18
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 66, R_VSRC(72), S_LIT32, R_IMM(0), 0, 0x7f  ; 0352c: v_cvt_scale_pk8_bf16_fp8 v[66:69] /*v[578:581]*/, v[72:73] /*v[584:585]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 70, R_VSRC(74), S_LIT32, R_IMM(0), 0, 0x7f  ; 03538: v_cvt_scale_pk8_bf16_fp8 v[70:73] /*v[582:585]*/, v[74:75] /*v[586:587]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x17                                                    ; 03544: s_wait_dscnt 0x17
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 74, R_VSRC(80), S_LIT32, R_IMM(0), 0, 0x7f  ; 03548: v_cvt_scale_pk8_bf16_fp8 v[74:77] /*v[586:589]*/, v[80:81] /*v[592:593]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 78, R_VSRC(82), S_LIT32, R_IMM(0), 0, 0x7f  ; 03554: v_cvt_scale_pk8_bf16_fp8 v[78:81] /*v[590:593]*/, v[82:83] /*v[594:595]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x16                                                    ; 03560: s_wait_dscnt 0x16
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 82, R_VSRC(88), S_LIT32, R_IMM(0), 0, 0x7f  ; 03564: v_cvt_scale_pk8_bf16_fp8 v[82:85] /*v[594:597]*/, v[88:89] /*v[600:601]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 86, R_VSRC(90), S_LIT32, R_IMM(0), 0, 0x7f  ; 03570: v_cvt_scale_pk8_bf16_fp8 v[86:89] /*v[598:601]*/, v[90:91] /*v[602:603]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x15                                                    ; 0357c: s_wait_dscnt 0x15
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 90, R_VSRC(96), S_LIT32, R_IMM(0), 0, 0x7f  ; 03580: v_cvt_scale_pk8_bf16_fp8 v[90:93] /*v[602:605]*/, v[96:97] /*v[608:609]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 94, R_VSRC(98), S_LIT32, R_IMM(0), 0, 0x7f  ; 0358c: v_cvt_scale_pk8_bf16_fp8 v[94:97] /*v[606:609]*/, v[98:99] /*v[610:611]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x14                                                    ; 03598: s_wait_dscnt 0x14
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 98, R_VSRC(104), S_LIT32, R_IMM(0), 0, 0x7f ; 0359c: v_cvt_scale_pk8_bf16_fp8 v[98:101] /*v[610:613]*/, v[104:105] /*v[616:617]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 102, R_VSRC(106), S_LIT32, R_IMM(0), 0, 0x7f ; 035a8: v_cvt_scale_pk8_bf16_fp8 v[102:105] /*v[614:617]*/, v[106:107] /*v[618:619]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x13                                                    ; 035b4: s_wait_dscnt 0x13
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 106, R_VSRC(112), S_LIT32, R_IMM(0), 0, 0x7f ; 035b8: v_cvt_scale_pk8_bf16_fp8 v[106:109] /*v[618:621]*/, v[112:113] /*v[624:625]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 110, R_VSRC(114), S_LIT32, R_IMM(0), 0, 0x7f ; 035c4: v_cvt_scale_pk8_bf16_fp8 v[110:113] /*v[622:625]*/, v[114:115] /*v[626:627]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x12                                                    ; 035d0: s_wait_dscnt 0x12
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 114, R_VSRC(120), S_LIT32, R_IMM(0), 0, 0x7f ; 035d4: v_cvt_scale_pk8_bf16_fp8 v[114:117] /*v[626:629]*/, v[120:121] /*v[632:633]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 118, R_VSRC(122), S_LIT32, R_IMM(0), 0, 0x7f ; 035e0: v_cvt_scale_pk8_bf16_fp8 v[118:121] /*v[630:633]*/, v[122:123] /*v[634:635]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x11                                                    ; 035ec: s_wait_dscnt 0x11
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 122, R_VSRC(128), S_LIT32, R_IMM(0), 0, 0x7f ; 035f0: v_cvt_scale_pk8_bf16_fp8 v[122:125] /*v[634:637]*/, v[128:129] /*v[640:641]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 126, R_VSRC(130), S_LIT32, R_IMM(0), 0, 0x7f ; 035fc: v_cvt_scale_pk8_bf16_fp8 v[126:129] /*v[638:641]*/, v[130:131] /*v[642:643]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x10                                                    ; 03608: s_wait_dscnt 0x10
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 130, R_VSRC(210), S_LIT32, R_IMM(0), 0, 0x7f ; 0360c: v_cvt_scale_pk8_bf16_fp8 v[130:133] /*v[642:645]*/, v[210:211] /*v[722:723]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 134, R_VSRC(212), S_LIT32, R_IMM(0), 0, 0x7f ; 03618: v_cvt_scale_pk8_bf16_fp8 v[134:137] /*v[646:649]*/, v[212:213] /*v[724:725]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0xf                                                     ; 03624: s_wait_dscnt 0xf
+    G1250_S_WAIT_ALU 0xff83                                                    ; 03628: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 208, R_VSRC(214), S_LIT32, R_IMM(0), 0, 0x7f ; 0362c: v_cvt_scale_pk8_bf16_fp8 v[208:211] /*v[720:723]*/, v[214:215] /*v[726:727]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 212, R_VSRC(216), S_LIT32, R_IMM(0), 0, 0x7f ; 03638: v_cvt_scale_pk8_bf16_fp8 v[212:215] /*v[724:727]*/, v[216:217] /*v[728:729]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0xe                                                     ; 03644: s_wait_dscnt 0xe
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 216, R_VSRC(222), S_LIT32, R_IMM(0), 0, 0x7f ; 03648: v_cvt_scale_pk8_bf16_fp8 v[216:219] /*v[728:731]*/, v[222:223] /*v[734:735]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 220, R_VSRC(224), S_LIT32, R_IMM(0), 0, 0x7f ; 03654: v_cvt_scale_pk8_bf16_fp8 v[220:223] /*v[732:735]*/, v[224:225] /*v[736:737]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0xd                                                     ; 03660: s_wait_dscnt 0xd
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 224, R_VSRC(230), S_LIT32, R_IMM(0), 0, 0x7f ; 03664: v_cvt_scale_pk8_bf16_fp8 v[224:227] /*v[736:739]*/, v[230:231] /*v[742:743]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 228, R_VSRC(232), S_LIT32, R_IMM(0), 0, 0x7f ; 03670: v_cvt_scale_pk8_bf16_fp8 v[228:231] /*v[740:743]*/, v[232:233] /*v[744:745]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0xc                                                     ; 0367c: s_wait_dscnt 0xc
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 232, R_VSRC(238), S_LIT32, R_IMM(0), 0, 0x7f ; 03680: v_cvt_scale_pk8_bf16_fp8 v[232:235] /*v[744:747]*/, v[238:239] /*v[750:751]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 236, R_VSRC(240), S_LIT32, R_IMM(0), 0, 0x7f ; 0368c: v_cvt_scale_pk8_bf16_fp8 v[236:239] /*v[748:751]*/, v[240:241] /*v[752:753]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0xb                                                     ; 03698: s_wait_dscnt 0xb
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 240, R_VSRC(246), S_LIT32, R_IMM(0), 0, 0x7f ; 0369c: v_cvt_scale_pk8_bf16_fp8 v[240:243] /*v[752:755]*/, v[246:247] /*v[758:759]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 244, R_VSRC(248), S_LIT32, R_IMM(0), 0, 0x7f ; 036a8: v_cvt_scale_pk8_bf16_fp8 v[244:247] /*v[756:759]*/, v[248:249] /*v[760:761]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0xa                                                     ; 036b4: s_wait_dscnt 0xa
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 248, R_VSRC(254), S_LIT32, R_IMM(0), 0, 0x7f ; 036b8: v_cvt_scale_pk8_bf16_fp8 v[248:251] /*v[760:763]*/, v[254:255] /*v[766:767]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8a83                                                ; 036c4: s_set_vgpr_msb 0x8a83
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 252, R_VSRC(0), S_LIT32, R_IMM(0), 0, 0x7f  ; 036c8: v_cvt_scale_pk8_bf16_fp8 v[252:255] /*v[764:767]*/, v[0:1] /*v[768:769]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x83c3                                                ; 036d4: s_set_vgpr_msb 0x83c3
+    G1250_S_WAIT_DSCNT 0x9                                                     ; 036d8: s_wait_dscnt 0x9
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 0, R_VSRC(6), S_LIT32, R_IMM(0), 0, 0x7f    ; 036dc: v_cvt_scale_pk8_bf16_fp8 v[0:3] /*v[768:771]*/, v[6:7] /*v[774:775]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 4, R_VSRC(8), S_LIT32, R_IMM(0), 0, 0x7f    ; 036e8: v_cvt_scale_pk8_bf16_fp8 v[4:7] /*v[772:775]*/, v[8:9] /*v[776:777]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x8                                                     ; 036f4: s_wait_dscnt 0x8
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 8, R_VSRC(14), S_LIT32, R_IMM(0), 0, 0x7f   ; 036f8: v_cvt_scale_pk8_bf16_fp8 v[8:11] /*v[776:779]*/, v[14:15] /*v[782:783]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 12, R_VSRC(16), S_LIT32, R_IMM(0), 0, 0x7f  ; 03704: v_cvt_scale_pk8_bf16_fp8 v[12:15] /*v[780:783]*/, v[16:17] /*v[784:785]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x7                                                     ; 03710: s_wait_dscnt 0x7
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 16, R_VSRC(22), S_LIT32, R_IMM(0), 0, 0x7f  ; 03714: v_cvt_scale_pk8_bf16_fp8 v[16:19] /*v[784:787]*/, v[22:23] /*v[790:791]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 20, R_VSRC(24), S_LIT32, R_IMM(0), 0, 0x7f  ; 03720: v_cvt_scale_pk8_bf16_fp8 v[20:23] /*v[788:791]*/, v[24:25] /*v[792:793]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x6                                                     ; 0372c: s_wait_dscnt 0x6
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 24, R_VSRC(30), S_LIT32, R_IMM(0), 0, 0x7f  ; 03730: v_cvt_scale_pk8_bf16_fp8 v[24:27] /*v[792:795]*/, v[30:31] /*v[798:799]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 28, R_VSRC(32), S_LIT32, R_IMM(0), 0, 0x7f  ; 0373c: v_cvt_scale_pk8_bf16_fp8 v[28:31] /*v[796:799]*/, v[32:33] /*v[800:801]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x5                                                     ; 03748: s_wait_dscnt 0x5
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 32, R_VSRC(38), S_LIT32, R_IMM(0), 0, 0x7f  ; 0374c: v_cvt_scale_pk8_bf16_fp8 v[32:35] /*v[800:803]*/, v[38:39] /*v[806:807]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 36, R_VSRC(40), S_LIT32, R_IMM(0), 0, 0x7f  ; 03758: v_cvt_scale_pk8_bf16_fp8 v[36:39] /*v[804:807]*/, v[40:41] /*v[808:809]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x4                                                     ; 03764: s_wait_dscnt 0x4
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 40, R_VSRC(46), S_LIT32, R_IMM(0), 0, 0x7f  ; 03768: v_cvt_scale_pk8_bf16_fp8 v[40:43] /*v[808:811]*/, v[46:47] /*v[814:815]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 44, R_VSRC(48), S_LIT32, R_IMM(0), 0, 0x7f  ; 03774: v_cvt_scale_pk8_bf16_fp8 v[44:47] /*v[812:815]*/, v[48:49] /*v[816:817]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x3                                                     ; 03780: s_wait_dscnt 0x3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 48, R_VSRC(54), S_LIT32, R_IMM(0), 0, 0x7f  ; 03784: v_cvt_scale_pk8_bf16_fp8 v[48:51] /*v[816:819]*/, v[54:55] /*v[822:823]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 52, R_VSRC(56), S_LIT32, R_IMM(0), 0, 0x7f  ; 03790: v_cvt_scale_pk8_bf16_fp8 v[52:55] /*v[820:823]*/, v[56:57] /*v[824:825]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x2                                                     ; 0379c: s_wait_dscnt 0x2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 56, R_VSRC(62), S_LIT32, R_IMM(0), 0, 0x7f  ; 037a0: v_cvt_scale_pk8_bf16_fp8 v[56:59] /*v[824:827]*/, v[62:63] /*v[830:831]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 60, R_VSRC(64), S_LIT32, R_IMM(0), 0, 0x7f  ; 037ac: v_cvt_scale_pk8_bf16_fp8 v[60:63] /*v[828:831]*/, v[64:65] /*v[832:833]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x1                                                     ; 037b8: s_wait_dscnt 0x1
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 64, R_VSRC(70), S_LIT32, R_IMM(0), 0, 0x7f  ; 037bc: v_cvt_scale_pk8_bf16_fp8 v[64:67] /*v[832:835]*/, v[70:71] /*v[838:839]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 68, R_VSRC(72), S_LIT32, R_IMM(0), 0, 0x7f  ; 037c8: v_cvt_scale_pk8_bf16_fp8 v[68:71] /*v[836:839]*/, v[72:73] /*v[840:841]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 037d4: s_wait_dscnt 0x0
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 72, R_VSRC(78), S_LIT32, R_IMM(0), 0, 0x7f  ; 037d8: v_cvt_scale_pk8_bf16_fp8 v[72:75] /*v[840:843]*/, v[78:79] /*v[846:847]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 76, R_VSRC(80), S_LIT32, R_IMM(0), 0, 0x7f  ; 037e4: v_cvt_scale_pk8_bf16_fp8 v[76:79] /*v[844:847]*/, v[80:81] /*v[848:849]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc341                                                ; 037f0: s_set_vgpr_msb 0xc341
+    G1250_V_PERMLANE16_SWAP_B32_E32 138, R_VSRC(142)                           ; 037f4: v_permlane16_swap_b32_e32 v138 /*v394*/, v142 /*v398*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 139, R_VSRC(143)                           ; 037f8: v_permlane16_swap_b32_e32 v139 /*v395*/, v143 /*v399*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 140, R_VSRC(144)                           ; 037fc: v_permlane16_swap_b32_e32 v140 /*v396*/, v144 /*v400*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 141, R_VSRC(145)                           ; 03800: v_permlane16_swap_b32_e32 v141 /*v397*/, v145 /*v401*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 146, R_VSRC(150)                           ; 03804: v_permlane16_swap_b32_e32 v146 /*v402*/, v150 /*v406*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 147, R_VSRC(151)                           ; 03808: v_permlane16_swap_b32_e32 v147 /*v403*/, v151 /*v407*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 148, R_VSRC(152)                           ; 0380c: v_permlane16_swap_b32_e32 v148 /*v404*/, v152 /*v408*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 149, R_VSRC(153)                           ; 03810: v_permlane16_swap_b32_e32 v149 /*v405*/, v153 /*v409*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 154, R_VSRC(158)                           ; 03814: v_permlane16_swap_b32_e32 v154 /*v410*/, v158 /*v414*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 155, R_VSRC(159)                           ; 03818: v_permlane16_swap_b32_e32 v155 /*v411*/, v159 /*v415*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 156, R_VSRC(160)                           ; 0381c: v_permlane16_swap_b32_e32 v156 /*v412*/, v160 /*v416*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 157, R_VSRC(161)                           ; 03820: v_permlane16_swap_b32_e32 v157 /*v413*/, v161 /*v417*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 162, R_VSRC(166)                           ; 03824: v_permlane16_swap_b32_e32 v162 /*v418*/, v166 /*v422*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 163, R_VSRC(167)                           ; 03828: v_permlane16_swap_b32_e32 v163 /*v419*/, v167 /*v423*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 164, R_VSRC(168)                           ; 0382c: v_permlane16_swap_b32_e32 v164 /*v420*/, v168 /*v424*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 165, R_VSRC(169)                           ; 03830: v_permlane16_swap_b32_e32 v165 /*v421*/, v169 /*v425*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 170, R_VSRC(174)                           ; 03834: v_permlane16_swap_b32_e32 v170 /*v426*/, v174 /*v430*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 171, R_VSRC(175)                           ; 03838: v_permlane16_swap_b32_e32 v171 /*v427*/, v175 /*v431*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 172, R_VSRC(176)                           ; 0383c: v_permlane16_swap_b32_e32 v172 /*v428*/, v176 /*v432*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 173, R_VSRC(177)                           ; 03840: v_permlane16_swap_b32_e32 v173 /*v429*/, v177 /*v433*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 178, R_VSRC(182)                           ; 03844: v_permlane16_swap_b32_e32 v178 /*v434*/, v182 /*v438*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 179, R_VSRC(183)                           ; 03848: v_permlane16_swap_b32_e32 v179 /*v435*/, v183 /*v439*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 180, R_VSRC(184)                           ; 0384c: v_permlane16_swap_b32_e32 v180 /*v436*/, v184 /*v440*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 181, R_VSRC(185)                           ; 03850: v_permlane16_swap_b32_e32 v181 /*v437*/, v185 /*v441*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 186, R_VSRC(190)                           ; 03854: v_permlane16_swap_b32_e32 v186 /*v442*/, v190 /*v446*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 187, R_VSRC(191)                           ; 03858: v_permlane16_swap_b32_e32 v187 /*v443*/, v191 /*v447*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 188, R_VSRC(192)                           ; 0385c: v_permlane16_swap_b32_e32 v188 /*v444*/, v192 /*v448*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 189, R_VSRC(193)                           ; 03860: v_permlane16_swap_b32_e32 v189 /*v445*/, v193 /*v449*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 194, R_VSRC(198)                           ; 03864: v_permlane16_swap_b32_e32 v194 /*v450*/, v198 /*v454*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 195, R_VSRC(199)                           ; 03868: v_permlane16_swap_b32_e32 v195 /*v451*/, v199 /*v455*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 196, R_VSRC(200)                           ; 0386c: v_permlane16_swap_b32_e32 v196 /*v452*/, v200 /*v456*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 197, R_VSRC(201)                           ; 03870: v_permlane16_swap_b32_e32 v197 /*v453*/, v201 /*v457*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 202, R_VSRC(206)                           ; 03874: v_permlane16_swap_b32_e32 v202 /*v458*/, v206 /*v462*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 203, R_VSRC(207)                           ; 03878: v_permlane16_swap_b32_e32 v203 /*v459*/, v207 /*v463*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 204, R_VSRC(208)                           ; 0387c: v_permlane16_swap_b32_e32 v204 /*v460*/, v208 /*v464*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 205, R_VSRC(209)                           ; 03880: v_permlane16_swap_b32_e32 v205 /*v461*/, v209 /*v465*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 210, R_VSRC(214)                           ; 03884: v_permlane16_swap_b32_e32 v210 /*v466*/, v214 /*v470*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 211, R_VSRC(215)                           ; 03888: v_permlane16_swap_b32_e32 v211 /*v467*/, v215 /*v471*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 212, R_VSRC(216)                           ; 0388c: v_permlane16_swap_b32_e32 v212 /*v468*/, v216 /*v472*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 213, R_VSRC(217)                           ; 03890: v_permlane16_swap_b32_e32 v213 /*v469*/, v217 /*v473*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 218, R_VSRC(222)                           ; 03894: v_permlane16_swap_b32_e32 v218 /*v474*/, v222 /*v478*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 219, R_VSRC(223)                           ; 03898: v_permlane16_swap_b32_e32 v219 /*v475*/, v223 /*v479*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 220, R_VSRC(224)                           ; 0389c: v_permlane16_swap_b32_e32 v220 /*v476*/, v224 /*v480*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 221, R_VSRC(225)                           ; 038a0: v_permlane16_swap_b32_e32 v221 /*v477*/, v225 /*v481*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 226, R_VSRC(230)                           ; 038a4: v_permlane16_swap_b32_e32 v226 /*v482*/, v230 /*v486*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 227, R_VSRC(231)                           ; 038a8: v_permlane16_swap_b32_e32 v227 /*v483*/, v231 /*v487*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 228, R_VSRC(232)                           ; 038ac: v_permlane16_swap_b32_e32 v228 /*v484*/, v232 /*v488*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 229, R_VSRC(233)                           ; 038b0: v_permlane16_swap_b32_e32 v229 /*v485*/, v233 /*v489*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 234, R_VSRC(238)                           ; 038b4: v_permlane16_swap_b32_e32 v234 /*v490*/, v238 /*v494*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 235, R_VSRC(239)                           ; 038b8: v_permlane16_swap_b32_e32 v235 /*v491*/, v239 /*v495*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 236, R_VSRC(240)                           ; 038bc: v_permlane16_swap_b32_e32 v236 /*v492*/, v240 /*v496*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 237, R_VSRC(241)                           ; 038c0: v_permlane16_swap_b32_e32 v237 /*v493*/, v241 /*v497*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 242, R_VSRC(246)                           ; 038c4: v_permlane16_swap_b32_e32 v242 /*v498*/, v246 /*v502*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 243, R_VSRC(247)                           ; 038c8: v_permlane16_swap_b32_e32 v243 /*v499*/, v247 /*v503*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 244, R_VSRC(248)                           ; 038cc: v_permlane16_swap_b32_e32 v244 /*v500*/, v248 /*v504*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 245, R_VSRC(249)                           ; 038d0: v_permlane16_swap_b32_e32 v245 /*v501*/, v249 /*v505*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 250, R_VSRC(254)                           ; 038d4: v_permlane16_swap_b32_e32 v250 /*v506*/, v254 /*v510*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 251, R_VSRC(255)                           ; 038d8: v_permlane16_swap_b32_e32 v251 /*v507*/, v255 /*v511*/
+    G1250_S_SET_VGPR_MSB 0x4142                                                ; 038dc: s_set_vgpr_msb 0x4142
+    G1250_V_PERMLANE16_SWAP_B32_E32 252, R_VSRC(0)                             ; 038e0: v_permlane16_swap_b32_e32 v252 /*v508*/, v0 /*v512*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 253, R_VSRC(1)                             ; 038e4: v_permlane16_swap_b32_e32 v253 /*v509*/, v1 /*v513*/
+    G1250_S_SET_VGPR_MSB 0x4282                                                ; 038e8: s_set_vgpr_msb 0x4282
+    G1250_V_PERMLANE16_SWAP_B32_E32 2, R_VSRC(6)                               ; 038ec: v_permlane16_swap_b32_e32 v2 /*v514*/, v6 /*v518*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 3, R_VSRC(7)                               ; 038f0: v_permlane16_swap_b32_e32 v3 /*v515*/, v7 /*v519*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 4, R_VSRC(8)                               ; 038f4: v_permlane16_swap_b32_e32 v4 /*v516*/, v8 /*v520*/
+    G1250_V_PERMLANE16_SWAP_B32_E32 5, R_VSRC(9)                               ; 038f8: v_permlane16_swap_b32_e32 v5 /*v517*/, v9 /*v521*/
+    G1250_S_SET_VGPR_MSB 0x8206                                                ; 038fc: s_set_vgpr_msb 0x8206
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 10, 138, 242                           ; 03900: v_wmma_f32_16x16x32_bf16 v[242:249], v[10:17] /*v[522:529]*/, v[138:145] /*v[394:401]*/, v[242:249]
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 18, 146, 242                           ; 03908: v_wmma_f32_16x16x32_bf16 v[242:249], v[18:25] /*v[530:537]*/, v[146:153] /*v[402:409]*/, v[242:249]
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 26, 154, 242                           ; 03910: v_wmma_f32_16x16x32_bf16 v[242:249], v[26:33] /*v[538:545]*/, v[154:161] /*v[410:417]*/, v[242:249]
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 34, 162, 242                           ; 03918: v_wmma_f32_16x16x32_bf16 v[242:249], v[34:41] /*v[546:553]*/, v[162:169] /*v[418:425]*/, v[242:249]
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 42, 138, 226                           ; 03920: v_wmma_f32_16x16x32_bf16 v[226:233], v[42:49] /*v[554:561]*/, v[138:145] /*v[394:401]*/, v[226:233]
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 50, 146, 226                           ; 03928: v_wmma_f32_16x16x32_bf16 v[226:233], v[50:57] /*v[562:569]*/, v[146:153] /*v[402:409]*/, v[226:233]
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 58, 154, 226                           ; 03930: v_wmma_f32_16x16x32_bf16 v[226:233], v[58:65] /*v[570:577]*/, v[154:161] /*v[410:417]*/, v[226:233]
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 66, 162, 226                           ; 03938: v_wmma_f32_16x16x32_bf16 v[226:233], v[66:73] /*v[578:585]*/, v[162:169] /*v[418:425]*/, v[226:233]
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 74, 138, 210                           ; 03940: v_wmma_f32_16x16x32_bf16 v[210:217], v[74:81] /*v[586:593]*/, v[138:145] /*v[394:401]*/, v[210:217]
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 82, 146, 210                           ; 03948: v_wmma_f32_16x16x32_bf16 v[210:217], v[82:89] /*v[594:601]*/, v[146:153] /*v[402:409]*/, v[210:217]
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 90, 154, 210                           ; 03950: v_wmma_f32_16x16x32_bf16 v[210:217], v[90:97] /*v[602:609]*/, v[154:161] /*v[410:417]*/, v[210:217]
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 98, 162, 210                           ; 03958: v_wmma_f32_16x16x32_bf16 v[210:217], v[98:105] /*v[610:617]*/, v[162:169] /*v[418:425]*/, v[210:217]
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 106, 138, 194                          ; 03960: v_wmma_f32_16x16x32_bf16 v[194:201], v[106:113] /*v[618:625]*/, v[138:145] /*v[394:401]*/, v[194:201]
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 114, 146, 194                          ; 03968: v_wmma_f32_16x16x32_bf16 v[194:201], v[114:121] /*v[626:633]*/, v[146:153] /*v[402:409]*/, v[194:201]
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 122, 154, 194                          ; 03970: v_wmma_f32_16x16x32_bf16 v[194:201], v[122:129] /*v[634:641]*/, v[154:161] /*v[410:417]*/, v[194:201]
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 130, 162, 194                          ; 03978: v_wmma_f32_16x16x32_bf16 v[194:201], v[130:137] /*v[642:649]*/, v[162:169] /*v[418:425]*/, v[194:201]
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 208, 138, 178                          ; 03980: v_wmma_f32_16x16x32_bf16 v[178:185], v[208:215] /*v[720:727]*/, v[138:145] /*v[394:401]*/, v[178:185]
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 216, 146, 178                          ; 03988: v_wmma_f32_16x16x32_bf16 v[178:185], v[216:223] /*v[728:735]*/, v[146:153] /*v[402:409]*/, v[178:185]
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 224, 154, 178                          ; 03990: v_wmma_f32_16x16x32_bf16 v[178:185], v[224:231] /*v[736:743]*/, v[154:161] /*v[410:417]*/, v[178:185]
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 232, 162, 178                          ; 03998: v_wmma_f32_16x16x32_bf16 v[178:185], v[232:239] /*v[744:751]*/, v[162:169] /*v[418:425]*/, v[178:185]
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 240, 138, 162                          ; 039a0: v_wmma_f32_16x16x32_bf16 v[162:169], v[240:247] /*v[752:759]*/, v[138:145] /*v[394:401]*/, v[162:169]
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 248, 146, 162                          ; 039a8: v_wmma_f32_16x16x32_bf16 v[162:169], v[248:255] /*v[760:767]*/, v[146:153] /*v[402:409]*/, v[162:169]
+    G1250_S_SET_VGPR_MSB 0x607                                                 ; 039b0: s_set_vgpr_msb 0x607
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 0, 154, 162                            ; 039b4: v_wmma_f32_16x16x32_bf16 v[162:169], v[0:7] /*v[768:775]*/, v[154:161] /*v[410:417]*/, v[162:169]
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 8, 162, 162                            ; 039bc: v_wmma_f32_16x16x32_bf16 v[162:169], v[8:15] /*v[776:783]*/, v[162:169] /*v[418:425]*/, v[162:169]
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 16, 138, 146                           ; 039c4: v_wmma_f32_16x16x32_bf16 v[146:153], v[16:23] /*v[784:791]*/, v[138:145] /*v[394:401]*/, v[146:153]
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 24, 146, 146                           ; 039cc: v_wmma_f32_16x16x32_bf16 v[146:153], v[24:31] /*v[792:799]*/, v[146:153] /*v[402:409]*/, v[146:153]
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 32, 154, 146                           ; 039d4: v_wmma_f32_16x16x32_bf16 v[146:153], v[32:39] /*v[800:807]*/, v[154:161] /*v[410:417]*/, v[146:153]
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 40, 162, 146                           ; 039dc: v_wmma_f32_16x16x32_bf16 v[146:153], v[40:47] /*v[808:815]*/, v[162:169] /*v[418:425]*/, v[146:153]
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 48, 138, 130                           ; 039e4: v_wmma_f32_16x16x32_bf16 v[130:137], v[48:55] /*v[816:823]*/, v[138:145] /*v[394:401]*/, v[130:137]
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 56, 146, 130                           ; 039ec: v_wmma_f32_16x16x32_bf16 v[130:137], v[56:63] /*v[824:831]*/, v[146:153] /*v[402:409]*/, v[130:137]
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 64, 154, 130                           ; 039f4: v_wmma_f32_16x16x32_bf16 v[130:137], v[64:71] /*v[832:839]*/, v[154:161] /*v[410:417]*/, v[130:137]
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 72, 162, 130                           ; 039fc: v_wmma_f32_16x16x32_bf16 v[130:137], v[72:79] /*v[840:847]*/, v[162:169] /*v[418:425]*/, v[130:137]
+    G1250_S_SET_VGPR_MSB 0x706                                                 ; 03a04: s_set_vgpr_msb 0x706
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 10, 170, 66                             ; 03a08: v_wmma_f32_16x16x32_bf16 v[66:73], v[10:17] /*v[522:529]*/, v[170:177] /*v[426:433]*/, v[66:73]
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 18, 178, 66                             ; 03a10: v_wmma_f32_16x16x32_bf16 v[66:73], v[18:25] /*v[530:537]*/, v[178:185] /*v[434:441]*/, v[66:73]
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 26, 186, 66                             ; 03a18: v_wmma_f32_16x16x32_bf16 v[66:73], v[26:33] /*v[538:545]*/, v[186:193] /*v[442:449]*/, v[66:73]
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 34, 194, 66                             ; 03a20: v_wmma_f32_16x16x32_bf16 v[66:73], v[34:41] /*v[546:553]*/, v[194:201] /*v[450:457]*/, v[66:73]
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 42, 170, 74                             ; 03a28: v_wmma_f32_16x16x32_bf16 v[74:81], v[42:49] /*v[554:561]*/, v[170:177] /*v[426:433]*/, v[74:81]
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 50, 178, 74                             ; 03a30: v_wmma_f32_16x16x32_bf16 v[74:81], v[50:57] /*v[562:569]*/, v[178:185] /*v[434:441]*/, v[74:81]
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 58, 186, 74                             ; 03a38: v_wmma_f32_16x16x32_bf16 v[74:81], v[58:65] /*v[570:577]*/, v[186:193] /*v[442:449]*/, v[74:81]
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 66, 194, 74                             ; 03a40: v_wmma_f32_16x16x32_bf16 v[74:81], v[66:73] /*v[578:585]*/, v[194:201] /*v[450:457]*/, v[74:81]
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 74, 170, 82                             ; 03a48: v_wmma_f32_16x16x32_bf16 v[82:89], v[74:81] /*v[586:593]*/, v[170:177] /*v[426:433]*/, v[82:89]
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 82, 178, 82                             ; 03a50: v_wmma_f32_16x16x32_bf16 v[82:89], v[82:89] /*v[594:601]*/, v[178:185] /*v[434:441]*/, v[82:89]
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 90, 186, 82                             ; 03a58: v_wmma_f32_16x16x32_bf16 v[82:89], v[90:97] /*v[602:609]*/, v[186:193] /*v[442:449]*/, v[82:89]
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 98, 194, 82                             ; 03a60: v_wmma_f32_16x16x32_bf16 v[82:89], v[98:105] /*v[610:617]*/, v[194:201] /*v[450:457]*/, v[82:89]
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 106, 170, 90                            ; 03a68: v_wmma_f32_16x16x32_bf16 v[90:97], v[106:113] /*v[618:625]*/, v[170:177] /*v[426:433]*/, v[90:97]
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 114, 178, 90                            ; 03a70: v_wmma_f32_16x16x32_bf16 v[90:97], v[114:121] /*v[626:633]*/, v[178:185] /*v[434:441]*/, v[90:97]
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 122, 186, 90                            ; 03a78: v_wmma_f32_16x16x32_bf16 v[90:97], v[122:129] /*v[634:641]*/, v[186:193] /*v[442:449]*/, v[90:97]
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 130, 194, 90                            ; 03a80: v_wmma_f32_16x16x32_bf16 v[90:97], v[130:137] /*v[642:649]*/, v[194:201] /*v[450:457]*/, v[90:97]
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 208, 170, 98                            ; 03a88: v_wmma_f32_16x16x32_bf16 v[98:105], v[208:215] /*v[720:727]*/, v[170:177] /*v[426:433]*/, v[98:105]
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 216, 178, 98                            ; 03a90: v_wmma_f32_16x16x32_bf16 v[98:105], v[216:223] /*v[728:735]*/, v[178:185] /*v[434:441]*/, v[98:105]
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 224, 186, 98                            ; 03a98: v_wmma_f32_16x16x32_bf16 v[98:105], v[224:231] /*v[736:743]*/, v[186:193] /*v[442:449]*/, v[98:105]
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 232, 194, 98                            ; 03aa0: v_wmma_f32_16x16x32_bf16 v[98:105], v[232:239] /*v[744:751]*/, v[194:201] /*v[450:457]*/, v[98:105]
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 240, 170, 106                          ; 03aa8: v_wmma_f32_16x16x32_bf16 v[106:113], v[240:247] /*v[752:759]*/, v[170:177] /*v[426:433]*/, v[106:113]
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 248, 178, 106                          ; 03ab0: v_wmma_f32_16x16x32_bf16 v[106:113], v[248:255] /*v[760:767]*/, v[178:185] /*v[434:441]*/, v[106:113]
+    G1250_S_SET_VGPR_MSB 0x607                                                 ; 03ab8: s_set_vgpr_msb 0x607
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 0, 186, 106                            ; 03abc: v_wmma_f32_16x16x32_bf16 v[106:113], v[0:7] /*v[768:775]*/, v[186:193] /*v[442:449]*/, v[106:113]
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 8, 194, 106                            ; 03ac4: v_wmma_f32_16x16x32_bf16 v[106:113], v[8:15] /*v[776:783]*/, v[194:201] /*v[450:457]*/, v[106:113]
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 16, 170, 114                           ; 03acc: v_wmma_f32_16x16x32_bf16 v[114:121], v[16:23] /*v[784:791]*/, v[170:177] /*v[426:433]*/, v[114:121]
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 24, 178, 114                           ; 03ad4: v_wmma_f32_16x16x32_bf16 v[114:121], v[24:31] /*v[792:799]*/, v[178:185] /*v[434:441]*/, v[114:121]
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 32, 186, 114                           ; 03adc: v_wmma_f32_16x16x32_bf16 v[114:121], v[32:39] /*v[800:807]*/, v[186:193] /*v[442:449]*/, v[114:121]
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 40, 194, 114                           ; 03ae4: v_wmma_f32_16x16x32_bf16 v[114:121], v[40:47] /*v[808:815]*/, v[194:201] /*v[450:457]*/, v[114:121]
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 48, 170, 122                           ; 03aec: v_wmma_f32_16x16x32_bf16 v[122:129], v[48:55] /*v[816:823]*/, v[170:177] /*v[426:433]*/, v[122:129]
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 56, 178, 122                           ; 03af4: v_wmma_f32_16x16x32_bf16 v[122:129], v[56:63] /*v[824:831]*/, v[178:185] /*v[434:441]*/, v[122:129]
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 64, 186, 122                           ; 03afc: v_wmma_f32_16x16x32_bf16 v[122:129], v[64:71] /*v[832:839]*/, v[186:193] /*v[442:449]*/, v[122:129]
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 72, 194, 122                           ; 03b04: v_wmma_f32_16x16x32_bf16 v[122:129], v[72:79] /*v[840:847]*/, v[194:201] /*v[450:457]*/, v[122:129]
+    G1250_S_SET_VGPR_MSB 0x706                                                 ; 03b0c: s_set_vgpr_msb 0x706
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 10, 202, 138                           ; 03b10: v_wmma_f32_16x16x32_bf16 v[138:145], v[10:17] /*v[522:529]*/, v[202:209] /*v[458:465]*/, v[138:145]
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 18, 210, 138                           ; 03b18: v_wmma_f32_16x16x32_bf16 v[138:145], v[18:25] /*v[530:537]*/, v[210:217] /*v[466:473]*/, v[138:145]
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 26, 218, 138                           ; 03b20: v_wmma_f32_16x16x32_bf16 v[138:145], v[26:33] /*v[538:545]*/, v[218:225] /*v[474:481]*/, v[138:145]
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 34, 226, 138                           ; 03b28: v_wmma_f32_16x16x32_bf16 v[138:145], v[34:41] /*v[546:553]*/, v[226:233] /*v[482:489]*/, v[138:145]
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 42, 202, 154                           ; 03b30: v_wmma_f32_16x16x32_bf16 v[154:161], v[42:49] /*v[554:561]*/, v[202:209] /*v[458:465]*/, v[154:161]
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 50, 210, 154                           ; 03b38: v_wmma_f32_16x16x32_bf16 v[154:161], v[50:57] /*v[562:569]*/, v[210:217] /*v[466:473]*/, v[154:161]
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 58, 218, 154                           ; 03b40: v_wmma_f32_16x16x32_bf16 v[154:161], v[58:65] /*v[570:577]*/, v[218:225] /*v[474:481]*/, v[154:161]
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 66, 226, 154                           ; 03b48: v_wmma_f32_16x16x32_bf16 v[154:161], v[66:73] /*v[578:585]*/, v[226:233] /*v[482:489]*/, v[154:161]
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 74, 202, 170                           ; 03b50: v_wmma_f32_16x16x32_bf16 v[170:177], v[74:81] /*v[586:593]*/, v[202:209] /*v[458:465]*/, v[170:177]
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 82, 210, 170                           ; 03b58: v_wmma_f32_16x16x32_bf16 v[170:177], v[82:89] /*v[594:601]*/, v[210:217] /*v[466:473]*/, v[170:177]
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 90, 218, 170                           ; 03b60: v_wmma_f32_16x16x32_bf16 v[170:177], v[90:97] /*v[602:609]*/, v[218:225] /*v[474:481]*/, v[170:177]
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 98, 226, 170                           ; 03b68: v_wmma_f32_16x16x32_bf16 v[170:177], v[98:105] /*v[610:617]*/, v[226:233] /*v[482:489]*/, v[170:177]
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 106, 202, 186                          ; 03b70: v_wmma_f32_16x16x32_bf16 v[186:193], v[106:113] /*v[618:625]*/, v[202:209] /*v[458:465]*/, v[186:193]
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 114, 210, 186                          ; 03b78: v_wmma_f32_16x16x32_bf16 v[186:193], v[114:121] /*v[626:633]*/, v[210:217] /*v[466:473]*/, v[186:193]
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 122, 218, 186                          ; 03b80: v_wmma_f32_16x16x32_bf16 v[186:193], v[122:129] /*v[634:641]*/, v[218:225] /*v[474:481]*/, v[186:193]
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 130, 226, 186                          ; 03b88: v_wmma_f32_16x16x32_bf16 v[186:193], v[130:137] /*v[642:649]*/, v[226:233] /*v[482:489]*/, v[186:193]
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 208, 202, 202                          ; 03b90: v_wmma_f32_16x16x32_bf16 v[202:209], v[208:215] /*v[720:727]*/, v[202:209] /*v[458:465]*/, v[202:209]
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 216, 210, 202                          ; 03b98: v_wmma_f32_16x16x32_bf16 v[202:209], v[216:223] /*v[728:735]*/, v[210:217] /*v[466:473]*/, v[202:209]
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 224, 218, 202                          ; 03ba0: v_wmma_f32_16x16x32_bf16 v[202:209], v[224:231] /*v[736:743]*/, v[218:225] /*v[474:481]*/, v[202:209]
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 232, 226, 202                          ; 03ba8: v_wmma_f32_16x16x32_bf16 v[202:209], v[232:239] /*v[744:751]*/, v[226:233] /*v[482:489]*/, v[202:209]
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 240, 202, 218                          ; 03bb0: v_wmma_f32_16x16x32_bf16 v[218:225], v[240:247] /*v[752:759]*/, v[202:209] /*v[458:465]*/, v[218:225]
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 248, 210, 218                          ; 03bb8: v_wmma_f32_16x16x32_bf16 v[218:225], v[248:255] /*v[760:767]*/, v[210:217] /*v[466:473]*/, v[218:225]
+    G1250_S_SET_VGPR_MSB 0x607                                                 ; 03bc0: s_set_vgpr_msb 0x607
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 0, 218, 218                            ; 03bc4: v_wmma_f32_16x16x32_bf16 v[218:225], v[0:7] /*v[768:775]*/, v[218:225] /*v[474:481]*/, v[218:225]
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 8, 226, 218                            ; 03bcc: v_wmma_f32_16x16x32_bf16 v[218:225], v[8:15] /*v[776:783]*/, v[226:233] /*v[482:489]*/, v[218:225]
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 16, 202, 234                           ; 03bd4: v_wmma_f32_16x16x32_bf16 v[234:241], v[16:23] /*v[784:791]*/, v[202:209] /*v[458:465]*/, v[234:241]
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 24, 210, 234                           ; 03bdc: v_wmma_f32_16x16x32_bf16 v[234:241], v[24:31] /*v[792:799]*/, v[210:217] /*v[466:473]*/, v[234:241]
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 32, 218, 234                           ; 03be4: v_wmma_f32_16x16x32_bf16 v[234:241], v[32:39] /*v[800:807]*/, v[218:225] /*v[474:481]*/, v[234:241]
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 40, 226, 234                           ; 03bec: v_wmma_f32_16x16x32_bf16 v[234:241], v[40:47] /*v[808:815]*/, v[226:233] /*v[482:489]*/, v[234:241]
+    G1250_S_SET_VGPR_MSB 0x757                                                 ; 03bf4: s_set_vgpr_msb 0x757
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 48, 202, 2                               ; 03bf8: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[258:265]*/, v[48:55] /*v[816:823]*/, v[202:209] /*v[458:465]*/, v[2:9] /*v[258:265]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 56, 210, 2                               ; 03c00: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[258:265]*/, v[56:63] /*v[824:831]*/, v[210:217] /*v[466:473]*/, v[2:9] /*v[258:265]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 64, 218, 2                               ; 03c08: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[258:265]*/, v[64:71] /*v[832:839]*/, v[218:225] /*v[474:481]*/, v[2:9] /*v[258:265]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 72, 226, 2                               ; 03c10: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[258:265]*/, v[72:79] /*v[840:847]*/, v[226:233] /*v[482:489]*/, v[2:9] /*v[258:265]*/
+    G1250_S_SET_VGPR_MSB 0x5706                                                ; 03c18: s_set_vgpr_msb 0x5706
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 10, 234, 58                             ; 03c1c: v_wmma_f32_16x16x32_bf16 v[58:65], v[10:17] /*v[522:529]*/, v[234:241] /*v[490:497]*/, v[58:65]
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 18, 242, 58                             ; 03c24: v_wmma_f32_16x16x32_bf16 v[58:65], v[18:25] /*v[530:537]*/, v[242:249] /*v[498:505]*/, v[58:65]
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 26, 250, 58                             ; 03c2c: v_wmma_f32_16x16x32_bf16 v[58:65], v[26:33] /*v[538:545]*/, v[250:257] /*v[506:513]*/, v[58:65]
+    G1250_S_SET_VGPR_MSB 0x60a                                                 ; 03c34: s_set_vgpr_msb 0x60a
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 34, 2, 58                               ; 03c38: v_wmma_f32_16x16x32_bf16 v[58:65], v[34:41] /*v[546:553]*/, v[2:9] /*v[514:521]*/, v[58:65]
+    G1250_S_SET_VGPR_MSB 0xa06                                                 ; 03c40: s_set_vgpr_msb 0xa06
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 42, 234, 50                             ; 03c44: v_wmma_f32_16x16x32_bf16 v[50:57], v[42:49] /*v[554:561]*/, v[234:241] /*v[490:497]*/, v[50:57]
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 50, 242, 50                             ; 03c4c: v_wmma_f32_16x16x32_bf16 v[50:57], v[50:57] /*v[562:569]*/, v[242:249] /*v[498:505]*/, v[50:57]
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 58, 250, 50                             ; 03c54: v_wmma_f32_16x16x32_bf16 v[50:57], v[58:65] /*v[570:577]*/, v[250:257] /*v[506:513]*/, v[50:57]
+    G1250_S_SET_VGPR_MSB 0x60a                                                 ; 03c5c: s_set_vgpr_msb 0x60a
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 66, 2, 50                               ; 03c60: v_wmma_f32_16x16x32_bf16 v[50:57], v[66:73] /*v[578:585]*/, v[2:9] /*v[514:521]*/, v[50:57]
+    G1250_S_SET_VGPR_MSB 0xa06                                                 ; 03c68: s_set_vgpr_msb 0xa06
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 74, 234, 42                             ; 03c6c: v_wmma_f32_16x16x32_bf16 v[42:49], v[74:81] /*v[586:593]*/, v[234:241] /*v[490:497]*/, v[42:49]
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 82, 242, 42                             ; 03c74: v_wmma_f32_16x16x32_bf16 v[42:49], v[82:89] /*v[594:601]*/, v[242:249] /*v[498:505]*/, v[42:49]
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 90, 250, 42                             ; 03c7c: v_wmma_f32_16x16x32_bf16 v[42:49], v[90:97] /*v[602:609]*/, v[250:257] /*v[506:513]*/, v[42:49]
+    G1250_S_SET_VGPR_MSB 0x60a                                                 ; 03c84: s_set_vgpr_msb 0x60a
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 98, 2, 42                               ; 03c88: v_wmma_f32_16x16x32_bf16 v[42:49], v[98:105] /*v[610:617]*/, v[2:9] /*v[514:521]*/, v[42:49]
+    G1250_S_SET_VGPR_MSB 0xa06                                                 ; 03c90: s_set_vgpr_msb 0xa06
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 106, 234, 34                            ; 03c94: v_wmma_f32_16x16x32_bf16 v[34:41], v[106:113] /*v[618:625]*/, v[234:241] /*v[490:497]*/, v[34:41]
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 114, 242, 34                            ; 03c9c: v_wmma_f32_16x16x32_bf16 v[34:41], v[114:121] /*v[626:633]*/, v[242:249] /*v[498:505]*/, v[34:41]
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 122, 250, 34                            ; 03ca4: v_wmma_f32_16x16x32_bf16 v[34:41], v[122:129] /*v[634:641]*/, v[250:257] /*v[506:513]*/, v[34:41]
+    G1250_S_SET_VGPR_MSB 0x60a                                                 ; 03cac: s_set_vgpr_msb 0x60a
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 130, 2, 34                              ; 03cb0: v_wmma_f32_16x16x32_bf16 v[34:41], v[130:137] /*v[642:649]*/, v[2:9] /*v[514:521]*/, v[34:41]
+    G1250_S_SET_VGPR_MSB 0xa06                                                 ; 03cb8: s_set_vgpr_msb 0xa06
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 208, 234, 26                            ; 03cbc: v_wmma_f32_16x16x32_bf16 v[26:33], v[208:215] /*v[720:727]*/, v[234:241] /*v[490:497]*/, v[26:33]
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 216, 242, 26                            ; 03cc4: v_wmma_f32_16x16x32_bf16 v[26:33], v[216:223] /*v[728:735]*/, v[242:249] /*v[498:505]*/, v[26:33]
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 224, 250, 26                            ; 03ccc: v_wmma_f32_16x16x32_bf16 v[26:33], v[224:231] /*v[736:743]*/, v[250:257] /*v[506:513]*/, v[26:33]
+    G1250_S_SET_VGPR_MSB 0x60a                                                 ; 03cd4: s_set_vgpr_msb 0x60a
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 232, 2, 26                              ; 03cd8: v_wmma_f32_16x16x32_bf16 v[26:33], v[232:239] /*v[744:751]*/, v[2:9] /*v[514:521]*/, v[26:33]
+    G1250_S_SET_VGPR_MSB 0xa06                                                 ; 03ce0: s_set_vgpr_msb 0xa06
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 240, 234, 18                            ; 03ce4: v_wmma_f32_16x16x32_bf16 v[18:25], v[240:247] /*v[752:759]*/, v[234:241] /*v[490:497]*/, v[18:25]
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 248, 242, 18                            ; 03cec: v_wmma_f32_16x16x32_bf16 v[18:25], v[248:255] /*v[760:767]*/, v[242:249] /*v[498:505]*/, v[18:25]
+    G1250_S_SET_VGPR_MSB 0x607                                                 ; 03cf4: s_set_vgpr_msb 0x607
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 0, 250, 18                              ; 03cf8: v_wmma_f32_16x16x32_bf16 v[18:25], v[0:7] /*v[768:775]*/, v[250:257] /*v[506:513]*/, v[18:25]
+    G1250_S_SET_VGPR_MSB 0x70b                                                 ; 03d00: s_set_vgpr_msb 0x70b
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 8, 2, 18                                ; 03d04: v_wmma_f32_16x16x32_bf16 v[18:25], v[8:15] /*v[776:783]*/, v[2:9] /*v[514:521]*/, v[18:25]
+    G1250_S_SET_VGPR_MSB 0xb07                                                 ; 03d0c: s_set_vgpr_msb 0xb07
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 16, 234, 10                             ; 03d10: v_wmma_f32_16x16x32_bf16 v[10:17], v[16:23] /*v[784:791]*/, v[234:241] /*v[490:497]*/, v[10:17]
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 24, 242, 10                             ; 03d18: v_wmma_f32_16x16x32_bf16 v[10:17], v[24:31] /*v[792:799]*/, v[242:249] /*v[498:505]*/, v[10:17]
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 32, 250, 10                             ; 03d20: v_wmma_f32_16x16x32_bf16 v[10:17], v[32:39] /*v[800:807]*/, v[250:257] /*v[506:513]*/, v[10:17]
+    G1250_S_SET_VGPR_MSB 0x70b                                                 ; 03d28: s_set_vgpr_msb 0x70b
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 40, 2, 10                               ; 03d2c: v_wmma_f32_16x16x32_bf16 v[10:17], v[40:47] /*v[808:815]*/, v[2:9] /*v[514:521]*/, v[10:17]
+    G1250_S_SET_VGPR_MSB 0xb07                                                 ; 03d34: s_set_vgpr_msb 0xb07
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 48, 234, 2                               ; 03d38: v_wmma_f32_16x16x32_bf16 v[2:9], v[48:55] /*v[816:823]*/, v[234:241] /*v[490:497]*/, v[2:9]
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 56, 242, 2                               ; 03d40: v_wmma_f32_16x16x32_bf16 v[2:9], v[56:63] /*v[824:831]*/, v[242:249] /*v[498:505]*/, v[2:9]
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 64, 250, 2                               ; 03d48: v_wmma_f32_16x16x32_bf16 v[2:9], v[64:71] /*v[832:839]*/, v[250:257] /*v[506:513]*/, v[2:9]
+    G1250_S_SET_VGPR_MSB 0x70b                                                 ; 03d50: s_set_vgpr_msb 0x70b
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 72, 2, 2                                 ; 03d54: v_wmma_f32_16x16x32_bf16 v[2:9], v[72:79] /*v[840:847]*/, v[2:9] /*v[514:521]*/, v[2:9]
+    G1250_S_ADD_CO_I32 94, 94, R_IMM(1)                                        ; 03d5c: s_add_co_i32 s94, s94, 1
+    G1250_S_CMP_LG_U32 93, 7                                                   ; 03d60: s_cmp_lg_u32 s93, s7
+    G1250_S_SET_VGPR_MSB 0xb00                                                 ; 03d64: s_set_vgpr_msb 0xb00
+    G1250_S_CBRANCH_SCC0 L_06538                                               ; 03d68: s_cbranch_scc0 2547
+L_03d6c:
+    G1250_S_MIN_I32 2, 93, S_VCC_HI                                            ; 03d6c: s_min_i32 s2, s93, vcc_hi
+    G1250_S_WAIT_KMCNT 0x0                                                     ; 03d70: s_wait_kmcnt 0x0
+    G1250_S_LSHL1_ADD_U32 4, 92, 104                                           ; 03d74: s_lshl1_add_u32 s4, s92, s104
+    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 03d78: s_ashr_i32 s3, s2, 31
+    G1250_S_MOV_B32 88, 80                                                     ; 03d7c: s_mov_b32 s88, s80
+    G1250_S_LSHL_B64 0, 2, R_IMM(2)                                            ; 03d80: s_lshl_b64 s[0:1], s[2:3], 2
+    G1250_S_MOV_B32 91, 84                                                     ; 03d84: s_mov_b32 s91, s84
+    G1250_S_ADD_NC_U64 2, 74, 0                                                ; 03d88: s_add_nc_u64 s[2:3], s[74:75], s[0:1]
+    G1250_S_ASHR_I32 5, 4, R_IMM(31)                                           ; 03d8c: s_ashr_i32 s5, s4, 31
+    G1250_S_SUB_CO_I32 6, 95, 4                                                ; 03d90: s_sub_co_i32 s6, s95, s4
+    G1250_S_MUL_U64 0, 96, 4                                                   ; 03d94: s_mul_u64 s[0:1], s[96:97], s[4:5]
+    G1250_S_MAX_I32 6, 6, R_IMM(0)                                             ; 03d98: s_max_i32 s6, s6, 0
+    G1250_S_ADD_NC_U64 82, 0, 76                                               ; 03d9c: s_add_nc_u64 s[82:83], s[0:1], s[76:77]
+    G1250_S_MOV_B32 60, 84                                                     ; 03da0: s_mov_b32 s60, s84
+    G1250_S_MOV_B32 61, 85                                                     ; 03da4: s_mov_b32 s61, s85
+    G1250_S_MOV_B32 64, 80                                                     ; 03da8: s_mov_b32 s64, s80
+    G1250_S_MOV_B32 67, 84                                                     ; 03dac: s_mov_b32 s67, s84
+    G1250_S_MUL_U64 0, 98, 4                                                   ; 03db0: s_mul_u64 s[0:1], s[98:99], s[4:5]
+    G1250_S_LOAD_B32 92, 2, 0                                                  ; 03db4: s_load_b32 s92, s[2:3], 0x0
+    G1250_S_WAIT_TENSORCNT 0x1                                                 ; 03dbc: s_wait_tensorcnt 0x1
+    G1250_S_SET_VGPR_MSB 0xa0                                                  ; 03dc0: s_set_vgpr_msb 0xa0
+    G1250_V_LSHL_ADD_U32 208, 102, R_IMM(14), R_VSRC(204)                      ; 03dc4: v_lshl_add_u32 v208 /*v720*/, s102, 14, v204 /*v716*/
+    G1250_S_XOR_B32 102, 102, R_IMM(1)                                         ; 03dcc: s_xor_b32 s102, s102, 1
+    G1250_S_LSHL_B32 81, 102, R_IMM(14)                                        ; 03dd0: s_lshl_b32 s81, s102, 14
+    G1250_S_CMP_GT_I32 4, R_NEG(1)                                             ; 03dd4: s_cmp_gt_i32 s4, -1
+    G1250_S_CSELECT_B32 2, 6, R_IMM(0)                                         ; 03dd8: s_cselect_b32 s2, s6, 0
+    G1250_S_LSHL_B32 86, 2, R_IMM(16)                                          ; 03ddc: s_lshl_b32 s86, s2, 16
+    G1250_S_LSHR_B32 2, 2, R_IMM(16)                                           ; 03de0: s_lshr_b32 s2, s2, 16
+    G1250_S_MOV_B32 62, 86                                                     ; 03de4: s_mov_b32 s62, s86
+    G1250_S_OR_B32 87, 2, R_F2                                                 ; 03de8: s_or_b32 s87, s2, 2.0
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 03dec: s_wait_alu depctr_va_vdst(0)
+    G1250_S_SET_VGPR_MSB 0xa042                                                ; 03df0: s_set_vgpr_msb 0xa042
+    G1250_DS_LOAD_B128 138, 208                                                ; 03df4: ds_load_b128 v[138:141] /*v[394:397]*/, v208 /*v720*/
+    G1250_S_MOV_B32 63, 87                                                     ; 03dfc: s_mov_b32 s63, s87
+    G1250_DS_LOAD_B128 142, 208, 256                                           ; 03e00: ds_load_b128 v[142:145] /*v[398:401]*/, v208 /*v720*/ offset:256
+    G1250_DS_LOAD_B128 146, 208, 512                                           ; 03e08: ds_load_b128 v[146:149] /*v[402:405]*/, v208 /*v720*/ offset:512
+    G1250_DS_LOAD_B128 150, 208, 768                                           ; 03e10: ds_load_b128 v[150:153] /*v[406:409]*/, v208 /*v720*/ offset:768
+    G1250_DS_LOAD_B128 200, 208, 4096                                          ; 03e18: ds_load_b128 v[200:203] /*v[456:459]*/, v208 /*v720*/ offset:4096
+    G1250_DS_LOAD_B128 204, 208, 8192                                          ; 03e20: ds_load_b128 v[204:207] /*v[460:463]*/, v208 /*v720*/ offset:8192
+    G1250_DS_LOAD_B128 224, 208, 12288                                         ; 03e28: ds_load_b128 v[224:227] /*v[480:483]*/, v208 /*v720*/ offset:12288
+    G1250_DS_LOAD_B128 154, 208, 1024                                          ; 03e30: ds_load_b128 v[154:157] /*v[410:413]*/, v208 /*v720*/ offset:1024
+    G1250_DS_LOAD_B128 194, 208, 1280                                          ; 03e38: ds_load_b128 v[194:197] /*v[450:453]*/, v208 /*v720*/ offset:1280
+    G1250_DS_LOAD_B128 208, 208, 1536                                          ; 03e40: ds_load_b128 v[208:211] /*v[464:467]*/, v208 /*v720*/ offset:1536
+    G1250_DS_LOAD_B128 228, 208, 4352                                          ; 03e48: ds_load_b128 v[228:231] /*v[484:487]*/, v208 /*v720*/ offset:4352
+    G1250_DS_LOAD_B128 212, 208, 1792                                          ; 03e50: ds_load_b128 v[212:215] /*v[468:471]*/, v208 /*v720*/ offset:1792
+    G1250_DS_LOAD_B128 234, 208, 8448                                          ; 03e58: ds_load_b128 v[234:237] /*v[490:493]*/, v208 /*v720*/ offset:8448
+    G1250_DS_LOAD_B128 242, 208, 12544                                         ; 03e60: ds_load_b128 v[242:245] /*v[498:501]*/, v208 /*v720*/ offset:12544
+    G1250_DS_LOAD_B128 250, 208, 4608                                          ; 03e68: ds_load_b128 v[250:253] /*v[506:509]*/, v208 /*v720*/ offset:4608
+    G1250_S_SET_VGPR_MSB 0x4282                                                ; 03e70: s_set_vgpr_msb 0x4282
+    G1250_DS_LOAD_B128 2, 208, 8704                                            ; 03e74: ds_load_b128 v[2:5] /*v[514:517]*/, v208 /*v720*/ offset:8704
+    G1250_S_SET_VGPR_MSB 0x8281                                                ; 03e7c: s_set_vgpr_msb 0x8281
+    G1250_S_WAIT_DSCNT 0xf                                                     ; 03e80: s_wait_dscnt 0xf
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 82, R_VSRC(138), S_LIT32, R_IMM(0), 0, 0x7f ; 03e84: v_cvt_scale_pk8_bf16_fp8 v[82:85] /*v[594:597]*/, v[138:139] /*v[394:395]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8182                                                ; 03e90: s_set_vgpr_msb 0x8182
+    G1250_DS_LOAD_B128 10, 208, 12800                                          ; 03e94: ds_load_b128 v[10:13] /*v[522:525]*/, v208 /*v720*/ offset:12800
+    G1250_DS_LOAD_B128 18, 208, 4864                                           ; 03e9c: ds_load_b128 v[18:21] /*v[530:533]*/, v208 /*v720*/ offset:4864
+    G1250_DS_LOAD_B128 26, 208, 8960                                           ; 03ea4: ds_load_b128 v[26:29] /*v[538:541]*/, v208 /*v720*/ offset:8960
+    G1250_S_SET_VGPR_MSB 0x8281                                                ; 03eac: s_set_vgpr_msb 0x8281
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 86, R_VSRC(140), S_LIT32, R_IMM(0), 0, 0x7f ; 03eb0: v_cvt_scale_pk8_bf16_fp8 v[86:89] /*v[598:601]*/, v[140:141] /*v[396:397]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8182                                                ; 03ebc: s_set_vgpr_msb 0x8182
+    G1250_DS_LOAD_B128 34, 208, 13056                                          ; 03ec0: ds_load_b128 v[34:37] /*v[546:549]*/, v208 /*v720*/ offset:13056
+    G1250_DS_LOAD_B128 42, 208, 5120                                           ; 03ec8: ds_load_b128 v[42:45] /*v[554:557]*/, v208 /*v720*/ offset:5120
+    G1250_DS_LOAD_B128 50, 208, 9216                                           ; 03ed0: ds_load_b128 v[50:53] /*v[562:565]*/, v208 /*v720*/ offset:9216
+    G1250_S_SET_VGPR_MSB 0x8281                                                ; 03ed8: s_set_vgpr_msb 0x8281
+    G1250_S_WAIT_DSCNT 0x14                                                    ; 03edc: s_wait_dscnt 0x14
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 90, R_VSRC(142), S_LIT32, R_IMM(0), 0, 0x7f ; 03ee0: v_cvt_scale_pk8_bf16_fp8 v[90:93] /*v[602:605]*/, v[142:143] /*v[398:399]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8182                                                ; 03eec: s_set_vgpr_msb 0x8182
+    G1250_DS_LOAD_B128 58, 208, 13312                                          ; 03ef0: ds_load_b128 v[58:61] /*v[570:573]*/, v208 /*v720*/ offset:13312
+    G1250_DS_LOAD_B128 66, 208, 5376                                           ; 03ef8: ds_load_b128 v[66:69] /*v[578:581]*/, v208 /*v720*/ offset:5376
+    G1250_DS_LOAD_B128 74, 208, 9472                                           ; 03f00: ds_load_b128 v[74:77] /*v[586:589]*/, v208 /*v720*/ offset:9472
+    G1250_S_SET_VGPR_MSB 0x8246                                                ; 03f08: s_set_vgpr_msb 0x8246
+    G1250_V_WMMA_F32_16X16X32_BF16_M 178, R_VSRC(82), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 03f0c: v_wmma_f32_16x16x32_bf16 v[178:185] /*v[434:441]*/, v[82:89] /*v[594:601]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 03f14: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 94, R_VSRC(144), S_LIT32, R_IMM(0), 0, 0x7f ; 03f18: v_cvt_scale_pk8_bf16_fp8 v[94:97] /*v[606:609]*/, v[144:145] /*v[400:401]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x16                                                    ; 03f24: s_wait_dscnt 0x16
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 98, R_VSRC(146), S_LIT32, R_IMM(0), 0, 0x7f ; 03f28: v_cvt_scale_pk8_bf16_fp8 v[98:101] /*v[610:613]*/, v[146:147] /*v[402:403]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 03f34: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 170, R_VSRC(90), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 03f38: v_wmma_f32_16x16x32_bf16 v[170:177] /*v[426:433]*/, v[90:97] /*v[602:609]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 03f40: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 102, R_VSRC(148), S_LIT32, R_IMM(0), 0, 0x7f ; 03f44: v_cvt_scale_pk8_bf16_fp8 v[102:105] /*v[614:617]*/, v[148:149] /*v[404:405]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x15                                                    ; 03f50: s_wait_dscnt 0x15
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 106, R_VSRC(150), S_LIT32, R_IMM(0), 0, 0x7f ; 03f54: v_cvt_scale_pk8_bf16_fp8 v[106:109] /*v[618:621]*/, v[150:151] /*v[406:407]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 03f60: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 162, R_VSRC(98), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 03f64: v_wmma_f32_16x16x32_bf16 v[162:169] /*v[418:425]*/, v[98:105] /*v[610:617]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 03f6c: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 110, R_VSRC(152), S_LIT32, R_IMM(0), 0, 0x7f ; 03f70: v_cvt_scale_pk8_bf16_fp8 v[110:113] /*v[622:625]*/, v[152:153] /*v[408:409]*/, 0x7f
+    G1250_S_WAIT_ALU 0x7f9f                                                    ; 03f7c: s_wait_alu depctr_va_vdst(7)
+    G1250_S_SET_VGPR_MSB 0x81c2                                                ; 03f80: s_set_vgpr_msb 0x81c2
+    G1250_DS_LOAD_B128 104, 208, 13568                                         ; 03f84: ds_load_b128 v[104:107] /*v[872:875]*/, v208 /*v720*/ offset:13568
+    G1250_DS_LOAD_B128 112, 208, 5632                                          ; 03f8c: ds_load_b128 v[112:115] /*v[880:883]*/, v208 /*v720*/ offset:5632
+    G1250_S_SET_VGPR_MSB 0xc281                                                ; 03f94: s_set_vgpr_msb 0xc281
+    G1250_S_WAIT_DSCNT 0x13                                                    ; 03f98: s_wait_dscnt 0x13
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 114, R_VSRC(154), S_LIT32, R_IMM(0), 0, 0x7f ; 03f9c: v_cvt_scale_pk8_bf16_fp8 v[114:117] /*v[626:629]*/, v[154:155] /*v[410:411]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x81c2                                                ; 03fa8: s_set_vgpr_msb 0x81c2
+    G1250_DS_LOAD_B128 120, 208, 9728                                          ; 03fac: ds_load_b128 v[120:123] /*v[888:891]*/, v208 /*v720*/ offset:9728
+    G1250_DS_LOAD_B128 128, 208, 13824                                         ; 03fb4: ds_load_b128 v[128:131] /*v[896:899]*/, v208 /*v720*/ offset:13824
+    G1250_DS_LOAD_B128 136, 208, 5888                                          ; 03fbc: ds_load_b128 v[136:139] /*v[904:907]*/, v208 /*v720*/ offset:5888
+    G1250_S_SET_VGPR_MSB 0xc246                                                ; 03fc4: s_set_vgpr_msb 0xc246
+    G1250_V_WMMA_F32_16X16X32_BF16_M 186, R_VSRC(106), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 03fc8: v_wmma_f32_16x16x32_bf16 v[186:193] /*v[442:449]*/, v[106:113] /*v[618:625]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 03fd0: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 118, R_VSRC(156), S_LIT32, R_IMM(0), 0, 0x7f ; 03fd4: v_cvt_scale_pk8_bf16_fp8 v[118:121] /*v[630:633]*/, v[156:157] /*v[412:413]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x81c2                                                ; 03fe0: s_set_vgpr_msb 0x81c2
+    G1250_DS_LOAD_B128 144, 208, 9984                                          ; 03fe4: ds_load_b128 v[144:147] /*v[912:915]*/, v208 /*v720*/ offset:9984
+    G1250_DS_LOAD_B128 152, 208, 14080                                         ; 03fec: ds_load_b128 v[152:155] /*v[920:923]*/, v208 /*v720*/ offset:14080
+    G1250_S_SET_VGPR_MSB 0xc281                                                ; 03ff4: s_set_vgpr_msb 0xc281
+    G1250_S_WAIT_DSCNT 0x17                                                    ; 03ff8: s_wait_dscnt 0x17
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 122, R_VSRC(194), S_LIT32, R_IMM(0), 0, 0x7f ; 03ffc: v_cvt_scale_pk8_bf16_fp8 v[122:125] /*v[634:637]*/, v[194:195] /*v[450:451]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 04008: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 154, R_VSRC(82), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 0400c: v_wmma_f32_16x16x32_bf16 v[154:161] /*v[410:417]*/, v[82:89] /*v[594:601]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 04014: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 126, R_VSRC(196), S_LIT32, R_IMM(0), 0, 0x7f ; 04018: v_cvt_scale_pk8_bf16_fp8 v[126:129] /*v[638:641]*/, v[196:197] /*v[452:453]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x16                                                    ; 04024: s_wait_dscnt 0x16
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 130, R_VSRC(208), S_LIT32, R_IMM(0), 0, 0x7f ; 04028: v_cvt_scale_pk8_bf16_fp8 v[130:133] /*v[642:645]*/, v[208:209] /*v[464:465]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 04034: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 146, R_VSRC(90), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 04038: v_wmma_f32_16x16x32_bf16 v[146:153] /*v[402:409]*/, v[90:97] /*v[602:609]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 04040: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 134, R_VSRC(210), S_LIT32, R_IMM(0), 0, 0x7f ; 04044: v_cvt_scale_pk8_bf16_fp8 v[134:137] /*v[646:649]*/, v[210:211] /*v[466:467]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x14                                                    ; 04050: s_wait_dscnt 0x14
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 210, R_VSRC(212), S_LIT32, R_IMM(0), 0, 0x7f ; 04054: v_cvt_scale_pk8_bf16_fp8 v[210:213] /*v[722:725]*/, v[212:213] /*v[468:469]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 04060: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 138, R_VSRC(98), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 04064: v_wmma_f32_16x16x32_bf16 v[138:145] /*v[394:401]*/, v[98:105] /*v[610:617]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 0406c: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 214, R_VSRC(214), S_LIT32, R_IMM(0), 0, 0x7f ; 04070: v_cvt_scale_pk8_bf16_fp8 v[214:217] /*v[726:729]*/, v[214:215] /*v[470:471]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 218, R_VSRC(200), S_LIT32, R_IMM(0), 0, 0x7f ; 0407c: v_cvt_scale_pk8_bf16_fp8 v[218:221] /*v[730:733]*/, v[200:201] /*v[456:457]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 04088: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 194, R_VSRC(114), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 0408c: v_wmma_f32_16x16x32_bf16 v[194:201] /*v[450:457]*/, v[114:121] /*v[626:633]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 04094: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 222, R_VSRC(202), S_LIT32, R_IMM(0), 0, 0x7f ; 04098: v_cvt_scale_pk8_bf16_fp8 v[222:225] /*v[734:737]*/, v[202:203] /*v[458:459]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 226, R_VSRC(204), S_LIT32, R_IMM(0), 0, 0x7f ; 040a4: v_cvt_scale_pk8_bf16_fp8 v[226:229] /*v[738:741]*/, v[204:205] /*v[460:461]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 040b0: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 210, R_VSRC(122), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 040b4: v_wmma_f32_16x16x32_bf16 v[210:217] /*v[466:473]*/, v[122:129] /*v[634:641]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 040bc: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 230, R_VSRC(206), S_LIT32, R_IMM(0), 0, 0x7f ; 040c0: v_cvt_scale_pk8_bf16_fp8 v[230:233] /*v[742:745]*/, v[206:207] /*v[462:463]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 234, R_VSRC(224), S_LIT32, R_IMM(0), 0, 0x7f ; 040cc: v_cvt_scale_pk8_bf16_fp8 v[234:237] /*v[746:749]*/, v[224:225] /*v[480:481]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 040d8: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 218, R_VSRC(130), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 040dc: v_wmma_f32_16x16x32_bf16 v[218:225] /*v[474:481]*/, v[130:137] /*v[642:649]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 040e4: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 238, R_VSRC(226), S_LIT32, R_IMM(0), 0, 0x7f ; 040e8: v_cvt_scale_pk8_bf16_fp8 v[238:241] /*v[750:753]*/, v[226:227] /*v[482:483]*/, 0x7f
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 040f4: s_wait_dscnt 0x0
+    G1250_TENSOR_LOAD_TO_LDS 80, 84                                            ; 040f8: tensor_load_to_lds s[80:83], s[84:91]
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 04104: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 202, R_VSRC(106), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 04108: v_wmma_f32_16x16x32_bf16 v[202:209] /*v[458:465]*/, v[106:113] /*v[618:625]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 04110: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 242, R_VSRC(228), S_LIT32, R_IMM(0), 0, 0x7f ; 04114: v_cvt_scale_pk8_bf16_fp8 v[242:245] /*v[754:757]*/, v[228:229] /*v[484:485]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 246, R_VSRC(230), S_LIT32, R_IMM(0), 0, 0x7f ; 04120: v_cvt_scale_pk8_bf16_fp8 v[246:249] /*v[758:761]*/, v[230:231] /*v[486:487]*/, 0x7f
+    G1250_S_ADD_CO_I32 81, 81, S_LIT32, 0x8000                                 ; 0412c: s_add_co_i32 s81, s81, 0x8000
+    G1250_S_ADD_NC_U64 82, 0, 78                                               ; 04134: s_add_nc_u64 s[82:83], s[0:1], s[78:79]
+    G1250_S_CMP_LT_I32 94, 8                                                   ; 04138: s_cmp_lt_i32 s94, s8
+    G1250_S_WAIT_TENSORCNT 0xa                                                 ; 0413c: s_wait_tensorcnt 0xa
+    G1250_TENSOR_LOAD_TO_LDS 80, 60                                            ; 04140: tensor_load_to_lds s[80:83], s[60:67]
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 0414c: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 226, R_VSRC(210), R_VSRC(10), R_IMM(0), P_OPSEL_HI(3) ; 04150: v_wmma_f32_16x16x32_bf16 v[226:233] /*v[482:489]*/, v[210:217] /*v[722:729]*/, v[10:17] /*v[266:273]*/, 0
+    G1250_S_SET_VGPR_MSB 0x4681                                                ; 04158: s_set_vgpr_msb 0x4681
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 250, R_VSRC(234), S_LIT32, R_IMM(0), 0, 0x7f ; 0415c: v_cvt_scale_pk8_bf16_fp8 v[250:253] /*v[762:765]*/, v[234:235] /*v[490:491]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 254, R_VSRC(236), S_LIT32, R_IMM(0), 0, 0x7f ; 04168: v_cvt_scale_pk8_bf16_fp8 v[254:257] /*v[766:769]*/, v[236:237] /*v[492:493]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0x8146                                                ; 04174: s_set_vgpr_msb 0x8146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 234, R_VSRC(114), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 04178: v_wmma_f32_16x16x32_bf16 v[234:241] /*v[490:497]*/, v[114:121] /*v[626:633]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x46c1                                                ; 04180: s_set_vgpr_msb 0x46c1
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 2, R_VSRC(242), S_LIT32, R_IMM(0), 0, 0x7f  ; 04184: v_cvt_scale_pk8_bf16_fp8 v[2:5] /*v[770:773]*/, v[242:243] /*v[498:499]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 6, R_VSRC(244), S_LIT32, R_IMM(0), 0, 0x7f  ; 04190: v_cvt_scale_pk8_bf16_fp8 v[6:9] /*v[774:777]*/, v[244:245] /*v[500:501]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc146                                                ; 0419c: s_set_vgpr_msb 0xc146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 242, R_VSRC(122), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 041a0: v_wmma_f32_16x16x32_bf16 v[242:249] /*v[498:505]*/, v[122:129] /*v[634:641]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x46c1                                                ; 041a8: s_set_vgpr_msb 0x46c1
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 10, R_VSRC(250), S_LIT32, R_IMM(0), 0, 0x7f ; 041ac: v_cvt_scale_pk8_bf16_fp8 v[10:13] /*v[778:781]*/, v[250:251] /*v[506:507]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 14, R_VSRC(252), S_LIT32, R_IMM(0), 0, 0x7f ; 041b8: v_cvt_scale_pk8_bf16_fp8 v[14:17] /*v[782:785]*/, v[252:253] /*v[508:509]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc146                                                ; 041c4: s_set_vgpr_msb 0xc146
+    G1250_V_WMMA_F32_16X16X32_BF16_M 250, R_VSRC(130), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 041c8: v_wmma_f32_16x16x32_bf16 v[250:257] /*v[506:513]*/, v[130:137] /*v[642:649]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x46c2                                                ; 041d0: s_set_vgpr_msb 0x46c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 18, R_VSRC(2), S_LIT32, R_IMM(0), 0, 0x7f   ; 041d4: v_cvt_scale_pk8_bf16_fp8 v[18:21] /*v[786:789]*/, v[2:3] /*v[514:515]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 22, R_VSRC(4), S_LIT32, R_IMM(0), 0, 0x7f   ; 041e0: v_cvt_scale_pk8_bf16_fp8 v[22:25] /*v[790:793]*/, v[4:5] /*v[516:517]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 041ec: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 2, R_VSRC(210), R_VSRC(42), R_IMM(0), P_OPSEL_HI(3) ; 041f0: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[514:521]*/, v[210:217] /*v[722:729]*/, v[42:49] /*v[298:305]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 041f8: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 26, R_VSRC(10), S_LIT32, R_IMM(0), 0, 0x7f  ; 041fc: v_cvt_scale_pk8_bf16_fp8 v[26:29] /*v[794:797]*/, v[10:11] /*v[522:523]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 30, R_VSRC(12), S_LIT32, R_IMM(0), 0, 0x7f  ; 04208: v_cvt_scale_pk8_bf16_fp8 v[30:33] /*v[798:801]*/, v[12:13] /*v[524:525]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 04214: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 10, R_VSRC(82), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 04218: v_wmma_f32_16x16x32_bf16 v[10:17] /*v[522:529]*/, v[82:89] /*v[594:601]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 04220: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 34, R_VSRC(18), S_LIT32, R_IMM(0), 0, 0x7f  ; 04224: v_cvt_scale_pk8_bf16_fp8 v[34:37] /*v[802:805]*/, v[18:19] /*v[530:531]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 38, R_VSRC(20), S_LIT32, R_IMM(0), 0, 0x7f  ; 04230: v_cvt_scale_pk8_bf16_fp8 v[38:41] /*v[806:809]*/, v[20:21] /*v[532:533]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 0423c: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 18, R_VSRC(90), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 04240: v_wmma_f32_16x16x32_bf16 v[18:25] /*v[530:537]*/, v[90:97] /*v[602:609]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 04248: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 42, R_VSRC(26), S_LIT32, R_IMM(0), 0, 0x7f  ; 0424c: v_cvt_scale_pk8_bf16_fp8 v[42:45] /*v[810:813]*/, v[26:27] /*v[538:539]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 46, R_VSRC(28), S_LIT32, R_IMM(0), 0, 0x7f  ; 04258: v_cvt_scale_pk8_bf16_fp8 v[46:49] /*v[814:817]*/, v[28:29] /*v[540:541]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 04264: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 26, R_VSRC(98), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 04268: v_wmma_f32_16x16x32_bf16 v[26:33] /*v[538:545]*/, v[98:105] /*v[610:617]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 04270: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 50, R_VSRC(34), S_LIT32, R_IMM(0), 0, 0x7f  ; 04274: v_cvt_scale_pk8_bf16_fp8 v[50:53] /*v[818:821]*/, v[34:35] /*v[546:547]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 54, R_VSRC(36), S_LIT32, R_IMM(0), 0, 0x7f  ; 04280: v_cvt_scale_pk8_bf16_fp8 v[54:57] /*v[822:825]*/, v[36:37] /*v[548:549]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 0428c: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 34, R_VSRC(106), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 04290: v_wmma_f32_16x16x32_bf16 v[34:41] /*v[546:553]*/, v[106:113] /*v[618:625]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 04298: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 58, R_VSRC(42), S_LIT32, R_IMM(0), 0, 0x7f  ; 0429c: v_cvt_scale_pk8_bf16_fp8 v[58:61] /*v[826:829]*/, v[42:43] /*v[554:555]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 62, R_VSRC(44), S_LIT32, R_IMM(0), 0, 0x7f  ; 042a8: v_cvt_scale_pk8_bf16_fp8 v[62:65] /*v[830:833]*/, v[44:45] /*v[556:557]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 042b4: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 42, R_VSRC(114), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 042b8: v_wmma_f32_16x16x32_bf16 v[42:49] /*v[554:561]*/, v[114:121] /*v[626:633]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 042c0: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 66, R_VSRC(50), S_LIT32, R_IMM(0), 0, 0x7f  ; 042c4: v_cvt_scale_pk8_bf16_fp8 v[66:69] /*v[834:837]*/, v[50:51] /*v[562:563]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 70, R_VSRC(52), S_LIT32, R_IMM(0), 0, 0x7f  ; 042d0: v_cvt_scale_pk8_bf16_fp8 v[70:73] /*v[838:841]*/, v[52:53] /*v[564:565]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 042dc: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 50, R_VSRC(122), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 042e0: v_wmma_f32_16x16x32_bf16 v[50:57] /*v[562:569]*/, v[122:129] /*v[634:641]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 042e8: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 74, R_VSRC(58), S_LIT32, R_IMM(0), 0, 0x7f  ; 042ec: v_cvt_scale_pk8_bf16_fp8 v[74:77] /*v[842:845]*/, v[58:59] /*v[570:571]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 78, R_VSRC(60), S_LIT32, R_IMM(0), 0, 0x7f  ; 042f8: v_cvt_scale_pk8_bf16_fp8 v[78:81] /*v[846:849]*/, v[60:61] /*v[572:573]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 04304: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 58, R_VSRC(130), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 04308: v_wmma_f32_16x16x32_bf16 v[58:65] /*v[570:577]*/, v[130:137] /*v[642:649]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 04310: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 82, R_VSRC(66), S_LIT32, R_IMM(0), 0, 0x7f  ; 04314: v_cvt_scale_pk8_bf16_fp8 v[82:85] /*v[850:853]*/, v[66:67] /*v[578:579]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 86, R_VSRC(68), S_LIT32, R_IMM(0), 0, 0x7f  ; 04320: v_cvt_scale_pk8_bf16_fp8 v[86:89] /*v[854:857]*/, v[68:69] /*v[580:581]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 0432c: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 66, R_VSRC(210), R_VSRC(74), R_IMM(0), P_OPSEL_HI(3) ; 04330: v_wmma_f32_16x16x32_bf16 v[66:73] /*v[578:585]*/, v[210:217] /*v[722:729]*/, v[74:81] /*v[330:337]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c2                                                ; 04338: s_set_vgpr_msb 0x86c2
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 90, R_VSRC(74), S_LIT32, R_IMM(0), 0, 0x7f  ; 0433c: v_cvt_scale_pk8_bf16_fp8 v[90:93] /*v[858:861]*/, v[74:75] /*v[586:587]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 94, R_VSRC(76), S_LIT32, R_IMM(0), 0, 0x7f  ; 04348: v_cvt_scale_pk8_bf16_fp8 v[94:97] /*v[862:865]*/, v[76:77] /*v[588:589]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc286                                                ; 04354: s_set_vgpr_msb 0xc286
+    G1250_V_WMMA_F32_16X16X32_BF16_M 74, R_VSRC(82), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 04358: v_wmma_f32_16x16x32_bf16 v[74:81] /*v[586:593]*/, v[82:89] /*v[594:601]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 04360: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 98, R_VSRC(104), S_LIT32, R_IMM(0), 0, 0x7f ; 04364: v_cvt_scale_pk8_bf16_fp8 v[98:101] /*v[866:869]*/, v[104:105] /*v[872:873]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 102, R_VSRC(106), S_LIT32, R_IMM(0), 0, 0x7f ; 04370: v_cvt_scale_pk8_bf16_fp8 v[102:105] /*v[870:873]*/, v[106:107] /*v[874:875]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 0437c: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 82, R_VSRC(90), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 04380: v_wmma_f32_16x16x32_bf16 v[82:89] /*v[594:601]*/, v[90:97] /*v[602:609]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 04388: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 106, R_VSRC(112), S_LIT32, R_IMM(0), 0, 0x7f ; 0438c: v_cvt_scale_pk8_bf16_fp8 v[106:109] /*v[874:877]*/, v[112:113] /*v[880:881]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 110, R_VSRC(114), S_LIT32, R_IMM(0), 0, 0x7f ; 04398: v_cvt_scale_pk8_bf16_fp8 v[110:113] /*v[878:881]*/, v[114:115] /*v[882:883]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 043a4: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 90, R_VSRC(98), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 043a8: v_wmma_f32_16x16x32_bf16 v[90:97] /*v[602:609]*/, v[98:105] /*v[610:617]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 043b0: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 114, R_VSRC(120), S_LIT32, R_IMM(0), 0, 0x7f ; 043b4: v_cvt_scale_pk8_bf16_fp8 v[114:117] /*v[882:885]*/, v[120:121] /*v[888:889]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 118, R_VSRC(122), S_LIT32, R_IMM(0), 0, 0x7f ; 043c0: v_cvt_scale_pk8_bf16_fp8 v[118:121] /*v[886:889]*/, v[122:123] /*v[890:891]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 043cc: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 98, R_VSRC(106), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 043d0: v_wmma_f32_16x16x32_bf16 v[98:105] /*v[610:617]*/, v[106:113] /*v[618:625]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 043d8: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 122, R_VSRC(128), S_LIT32, R_IMM(0), 0, 0x7f ; 043dc: v_cvt_scale_pk8_bf16_fp8 v[122:125] /*v[890:893]*/, v[128:129] /*v[896:897]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 126, R_VSRC(130), S_LIT32, R_IMM(0), 0, 0x7f ; 043e8: v_cvt_scale_pk8_bf16_fp8 v[126:129] /*v[894:897]*/, v[130:131] /*v[898:899]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 043f4: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 106, R_VSRC(114), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 043f8: v_wmma_f32_16x16x32_bf16 v[106:113] /*v[618:625]*/, v[114:121] /*v[626:633]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 04400: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 130, R_VSRC(136), S_LIT32, R_IMM(0), 0, 0x7f ; 04404: v_cvt_scale_pk8_bf16_fp8 v[130:133] /*v[898:901]*/, v[136:137] /*v[904:905]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 134, R_VSRC(138), S_LIT32, R_IMM(0), 0, 0x7f ; 04410: v_cvt_scale_pk8_bf16_fp8 v[134:137] /*v[902:905]*/, v[138:139] /*v[906:907]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 0441c: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 114, R_VSRC(122), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 04420: v_wmma_f32_16x16x32_bf16 v[114:121] /*v[626:633]*/, v[122:129] /*v[634:641]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 04428: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 138, R_VSRC(144), S_LIT32, R_IMM(0), 0, 0x7f ; 0442c: v_cvt_scale_pk8_bf16_fp8 v[138:141] /*v[906:909]*/, v[144:145] /*v[912:913]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 142, R_VSRC(146), S_LIT32, R_IMM(0), 0, 0x7f ; 04438: v_cvt_scale_pk8_bf16_fp8 v[142:145] /*v[910:913]*/, v[146:147] /*v[914:915]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 04444: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 122, R_VSRC(130), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 04448: v_wmma_f32_16x16x32_bf16 v[122:129] /*v[634:641]*/, v[130:137] /*v[642:649]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x86c3                                                ; 04450: s_set_vgpr_msb 0x86c3
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 146, R_VSRC(152), S_LIT32, R_IMM(0), 0, 0x7f ; 04454: v_cvt_scale_pk8_bf16_fp8 v[146:149] /*v[914:917]*/, v[152:153] /*v[920:921]*/, 0x7f
+    G1250_V_CVT_SCALE_PK8_BF16_FP8 150, R_VSRC(154), S_LIT32, R_IMM(0), 0, 0x7f ; 04460: v_cvt_scale_pk8_bf16_fp8 v[150:153] /*v[918:921]*/, v[154:155] /*v[922:923]*/, 0x7f
+    G1250_S_SET_VGPR_MSB 0xc386                                                ; 0446c: s_set_vgpr_msb 0xc386
+    G1250_V_WMMA_F32_16X16X32_BF16_M 130, R_VSRC(210), R_VSRC(106), R_IMM(0), P_OPSEL_HI(3) ; 04470: v_wmma_f32_16x16x32_bf16 v[130:137] /*v[642:649]*/, v[210:217] /*v[722:729]*/, v[106:113] /*v[362:369]*/, 0
+    G1250_S_SET_VGPR_MSB 0x8656                                                ; 04478: s_set_vgpr_msb 0x8656
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 218, 18, 178                           ; 0447c: v_wmma_f32_16x16x32_bf16 v[178:185] /*v[434:441]*/, v[218:225] /*v[730:737]*/, v[18:25] /*v[274:281]*/, v[178:185] /*v[434:441]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 242, 18, 170                           ; 04484: v_wmma_f32_16x16x32_bf16 v[170:177] /*v[426:433]*/, v[242:249] /*v[754:761]*/, v[18:25] /*v[274:281]*/, v[170:177] /*v[426:433]*/
+    G1250_S_SET_VGPR_MSB 0x5657                                                ; 0448c: s_set_vgpr_msb 0x5657
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 10, 18, 162                            ; 04490: v_wmma_f32_16x16x32_bf16 v[162:169] /*v[418:425]*/, v[10:17] /*v[778:785]*/, v[18:25] /*v[274:281]*/, v[162:169] /*v[418:425]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 34, 18, 186                            ; 04498: v_wmma_f32_16x16x32_bf16 v[186:193] /*v[442:449]*/, v[34:41] /*v[802:809]*/, v[18:25] /*v[274:281]*/, v[186:193] /*v[442:449]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 58, 18, 194                            ; 044a0: v_wmma_f32_16x16x32_bf16 v[194:201] /*v[450:457]*/, v[58:65] /*v[826:833]*/, v[18:25] /*v[274:281]*/, v[194:201] /*v[450:457]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 82, 18, 210                            ; 044a8: v_wmma_f32_16x16x32_bf16 v[210:217] /*v[466:473]*/, v[82:89] /*v[850:857]*/, v[18:25] /*v[274:281]*/, v[210:217] /*v[466:473]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 106, 18, 218                           ; 044b0: v_wmma_f32_16x16x32_bf16 v[218:225] /*v[474:481]*/, v[106:113] /*v[874:881]*/, v[18:25] /*v[274:281]*/, v[218:225] /*v[474:481]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 130, 18, 226                           ; 044b8: v_wmma_f32_16x16x32_bf16 v[226:233] /*v[482:489]*/, v[130:137] /*v[898:905]*/, v[18:25] /*v[274:281]*/, v[226:233] /*v[482:489]*/
+    G1250_S_SET_VGPR_MSB 0x5756                                                ; 044c0: s_set_vgpr_msb 0x5756
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 218, 50, 154                           ; 044c4: v_wmma_f32_16x16x32_bf16 v[154:161] /*v[410:417]*/, v[218:225] /*v[730:737]*/, v[50:57] /*v[306:313]*/, v[154:161] /*v[410:417]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 242, 50, 146                           ; 044cc: v_wmma_f32_16x16x32_bf16 v[146:153] /*v[402:409]*/, v[242:249] /*v[754:761]*/, v[50:57] /*v[306:313]*/, v[146:153] /*v[402:409]*/
+    G1250_S_SET_VGPR_MSB 0x5657                                                ; 044d4: s_set_vgpr_msb 0x5657
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 10, 50, 138                            ; 044d8: v_wmma_f32_16x16x32_bf16 v[138:145] /*v[394:401]*/, v[10:17] /*v[778:785]*/, v[50:57] /*v[306:313]*/, v[138:145] /*v[394:401]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 34, 50, 202                            ; 044e0: v_wmma_f32_16x16x32_bf16 v[202:209] /*v[458:465]*/, v[34:41] /*v[802:809]*/, v[50:57] /*v[306:313]*/, v[202:209] /*v[458:465]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 58, 50, 234                            ; 044e8: v_wmma_f32_16x16x32_bf16 v[234:241] /*v[490:497]*/, v[58:65] /*v[826:833]*/, v[50:57] /*v[306:313]*/, v[234:241] /*v[490:497]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 82, 50, 242                            ; 044f0: v_wmma_f32_16x16x32_bf16 v[242:249] /*v[498:505]*/, v[82:89] /*v[850:857]*/, v[50:57] /*v[306:313]*/, v[242:249] /*v[498:505]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 250, 106, 50, 250                           ; 044f8: v_wmma_f32_16x16x32_bf16 v[250:257] /*v[506:513]*/, v[106:113] /*v[874:881]*/, v[50:57] /*v[306:313]*/, v[250:257] /*v[506:513]*/
+    G1250_S_SET_VGPR_MSB 0x57a7                                                ; 04500: s_set_vgpr_msb 0x57a7
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 130, 50, 2                               ; 04504: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[514:521]*/, v[130:137] /*v[898:905]*/, v[50:57] /*v[306:313]*/, v[2:9] /*v[514:521]*/
+    G1250_S_SET_VGPR_MSB 0xa7a6                                                ; 0450c: s_set_vgpr_msb 0xa7a6
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 218, 82, 10                             ; 04510: v_wmma_f32_16x16x32_bf16 v[10:17] /*v[522:529]*/, v[218:225] /*v[730:737]*/, v[82:89] /*v[338:345]*/, v[10:17] /*v[522:529]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 242, 82, 18                             ; 04518: v_wmma_f32_16x16x32_bf16 v[18:25] /*v[530:537]*/, v[242:249] /*v[754:761]*/, v[82:89] /*v[338:345]*/, v[18:25] /*v[530:537]*/
+    G1250_S_SET_VGPR_MSB 0xa6a7                                                ; 04520: s_set_vgpr_msb 0xa6a7
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 10, 82, 26                              ; 04524: v_wmma_f32_16x16x32_bf16 v[26:33] /*v[538:545]*/, v[10:17] /*v[778:785]*/, v[82:89] /*v[338:345]*/, v[26:33] /*v[538:545]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 34, 82, 34                              ; 0452c: v_wmma_f32_16x16x32_bf16 v[34:41] /*v[546:553]*/, v[34:41] /*v[802:809]*/, v[82:89] /*v[338:345]*/, v[34:41] /*v[546:553]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 58, 82, 42                              ; 04534: v_wmma_f32_16x16x32_bf16 v[42:49] /*v[554:561]*/, v[58:65] /*v[826:833]*/, v[82:89] /*v[338:345]*/, v[42:49] /*v[554:561]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 82, 82, 50                              ; 0453c: v_wmma_f32_16x16x32_bf16 v[50:57] /*v[562:569]*/, v[82:89] /*v[850:857]*/, v[82:89] /*v[338:345]*/, v[50:57] /*v[562:569]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 106, 82, 58                             ; 04544: v_wmma_f32_16x16x32_bf16 v[58:65] /*v[570:577]*/, v[106:113] /*v[874:881]*/, v[82:89] /*v[338:345]*/, v[58:65] /*v[570:577]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 130, 82, 66                             ; 0454c: v_wmma_f32_16x16x32_bf16 v[66:73] /*v[578:585]*/, v[130:137] /*v[898:905]*/, v[82:89] /*v[338:345]*/, v[66:73] /*v[578:585]*/
+    G1250_S_SET_VGPR_MSB 0xa7a6                                                ; 04554: s_set_vgpr_msb 0xa7a6
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 218, 114, 74                            ; 04558: v_wmma_f32_16x16x32_bf16 v[74:81] /*v[586:593]*/, v[218:225] /*v[730:737]*/, v[114:121] /*v[370:377]*/, v[74:81] /*v[586:593]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 242, 114, 82                            ; 04560: v_wmma_f32_16x16x32_bf16 v[82:89] /*v[594:601]*/, v[242:249] /*v[754:761]*/, v[114:121] /*v[370:377]*/, v[82:89] /*v[594:601]*/
+    G1250_S_SET_VGPR_MSB 0xa6a7                                                ; 04568: s_set_vgpr_msb 0xa6a7
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 10, 114, 90                             ; 0456c: v_wmma_f32_16x16x32_bf16 v[90:97] /*v[602:609]*/, v[10:17] /*v[778:785]*/, v[114:121] /*v[370:377]*/, v[90:97] /*v[602:609]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 34, 114, 98                             ; 04574: v_wmma_f32_16x16x32_bf16 v[98:105] /*v[610:617]*/, v[34:41] /*v[802:809]*/, v[114:121] /*v[370:377]*/, v[98:105] /*v[610:617]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 58, 114, 106                           ; 0457c: v_wmma_f32_16x16x32_bf16 v[106:113] /*v[618:625]*/, v[58:65] /*v[826:833]*/, v[114:121] /*v[370:377]*/, v[106:113] /*v[618:625]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 82, 114, 114                           ; 04584: v_wmma_f32_16x16x32_bf16 v[114:121] /*v[626:633]*/, v[82:89] /*v[850:857]*/, v[114:121] /*v[370:377]*/, v[114:121] /*v[626:633]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 106, 114, 122                          ; 0458c: v_wmma_f32_16x16x32_bf16 v[122:129] /*v[634:641]*/, v[106:113] /*v[874:881]*/, v[114:121] /*v[370:377]*/, v[122:129] /*v[634:641]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 130, 114, 130                          ; 04594: v_wmma_f32_16x16x32_bf16 v[130:137] /*v[642:649]*/, v[130:137] /*v[898:905]*/, v[114:121] /*v[370:377]*/, v[130:137] /*v[642:649]*/
+    G1250_S_SET_VGPR_MSB 0xa756                                                ; 0459c: s_set_vgpr_msb 0xa756
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 226, 26, 178                           ; 045a0: v_wmma_f32_16x16x32_bf16 v[178:185] /*v[434:441]*/, v[226:233] /*v[738:745]*/, v[26:33] /*v[282:289]*/, v[178:185] /*v[434:441]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 250, 26, 170                           ; 045a8: v_wmma_f32_16x16x32_bf16 v[170:177] /*v[426:433]*/, v[250:257] /*v[762:769]*/, v[26:33] /*v[282:289]*/, v[170:177] /*v[426:433]*/
+    G1250_S_SET_VGPR_MSB 0x5657                                                ; 045b0: s_set_vgpr_msb 0x5657
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 18, 26, 162                            ; 045b4: v_wmma_f32_16x16x32_bf16 v[162:169] /*v[418:425]*/, v[18:25] /*v[786:793]*/, v[26:33] /*v[282:289]*/, v[162:169] /*v[418:425]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 42, 26, 186                            ; 045bc: v_wmma_f32_16x16x32_bf16 v[186:193] /*v[442:449]*/, v[42:49] /*v[810:817]*/, v[26:33] /*v[282:289]*/, v[186:193] /*v[442:449]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 66, 26, 194                            ; 045c4: v_wmma_f32_16x16x32_bf16 v[194:201] /*v[450:457]*/, v[66:73] /*v[834:841]*/, v[26:33] /*v[282:289]*/, v[194:201] /*v[450:457]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 90, 26, 210                            ; 045cc: v_wmma_f32_16x16x32_bf16 v[210:217] /*v[466:473]*/, v[90:97] /*v[858:865]*/, v[26:33] /*v[282:289]*/, v[210:217] /*v[466:473]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 114, 26, 218                           ; 045d4: v_wmma_f32_16x16x32_bf16 v[218:225] /*v[474:481]*/, v[114:121] /*v[882:889]*/, v[26:33] /*v[282:289]*/, v[218:225] /*v[474:481]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 138, 26, 226                           ; 045dc: v_wmma_f32_16x16x32_bf16 v[226:233] /*v[482:489]*/, v[138:145] /*v[906:913]*/, v[26:33] /*v[282:289]*/, v[226:233] /*v[482:489]*/
+    G1250_S_SET_VGPR_MSB 0x5756                                                ; 045e4: s_set_vgpr_msb 0x5756
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 226, 58, 154                           ; 045e8: v_wmma_f32_16x16x32_bf16 v[154:161] /*v[410:417]*/, v[226:233] /*v[738:745]*/, v[58:65] /*v[314:321]*/, v[154:161] /*v[410:417]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 250, 58, 146                           ; 045f0: v_wmma_f32_16x16x32_bf16 v[146:153] /*v[402:409]*/, v[250:257] /*v[762:769]*/, v[58:65] /*v[314:321]*/, v[146:153] /*v[402:409]*/
+    G1250_S_SET_VGPR_MSB 0x5657                                                ; 045f8: s_set_vgpr_msb 0x5657
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 18, 58, 138                            ; 045fc: v_wmma_f32_16x16x32_bf16 v[138:145] /*v[394:401]*/, v[18:25] /*v[786:793]*/, v[58:65] /*v[314:321]*/, v[138:145] /*v[394:401]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 42, 58, 202                            ; 04604: v_wmma_f32_16x16x32_bf16 v[202:209] /*v[458:465]*/, v[42:49] /*v[810:817]*/, v[58:65] /*v[314:321]*/, v[202:209] /*v[458:465]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 66, 58, 234                            ; 0460c: v_wmma_f32_16x16x32_bf16 v[234:241] /*v[490:497]*/, v[66:73] /*v[834:841]*/, v[58:65] /*v[314:321]*/, v[234:241] /*v[490:497]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 90, 58, 242                            ; 04614: v_wmma_f32_16x16x32_bf16 v[242:249] /*v[498:505]*/, v[90:97] /*v[858:865]*/, v[58:65] /*v[314:321]*/, v[242:249] /*v[498:505]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 250, 114, 58, 250                           ; 0461c: v_wmma_f32_16x16x32_bf16 v[250:257] /*v[506:513]*/, v[114:121] /*v[882:889]*/, v[58:65] /*v[314:321]*/, v[250:257] /*v[506:513]*/
+    G1250_S_SET_VGPR_MSB 0x57a7                                                ; 04624: s_set_vgpr_msb 0x57a7
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 138, 58, 2                               ; 04628: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[514:521]*/, v[138:145] /*v[906:913]*/, v[58:65] /*v[314:321]*/, v[2:9] /*v[514:521]*/
+    G1250_S_SET_VGPR_MSB 0xa7a6                                                ; 04630: s_set_vgpr_msb 0xa7a6
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 226, 90, 10                             ; 04634: v_wmma_f32_16x16x32_bf16 v[10:17] /*v[522:529]*/, v[226:233] /*v[738:745]*/, v[90:97] /*v[346:353]*/, v[10:17] /*v[522:529]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 250, 90, 18                             ; 0463c: v_wmma_f32_16x16x32_bf16 v[18:25] /*v[530:537]*/, v[250:257] /*v[762:769]*/, v[90:97] /*v[346:353]*/, v[18:25] /*v[530:537]*/
+    G1250_S_SET_VGPR_MSB 0xa6a7                                                ; 04644: s_set_vgpr_msb 0xa6a7
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 18, 90, 26                              ; 04648: v_wmma_f32_16x16x32_bf16 v[26:33] /*v[538:545]*/, v[18:25] /*v[786:793]*/, v[90:97] /*v[346:353]*/, v[26:33] /*v[538:545]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 42, 90, 34                              ; 04650: v_wmma_f32_16x16x32_bf16 v[34:41] /*v[546:553]*/, v[42:49] /*v[810:817]*/, v[90:97] /*v[346:353]*/, v[34:41] /*v[546:553]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 66, 90, 42                              ; 04658: v_wmma_f32_16x16x32_bf16 v[42:49] /*v[554:561]*/, v[66:73] /*v[834:841]*/, v[90:97] /*v[346:353]*/, v[42:49] /*v[554:561]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 90, 90, 50                              ; 04660: v_wmma_f32_16x16x32_bf16 v[50:57] /*v[562:569]*/, v[90:97] /*v[858:865]*/, v[90:97] /*v[346:353]*/, v[50:57] /*v[562:569]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 114, 90, 58                             ; 04668: v_wmma_f32_16x16x32_bf16 v[58:65] /*v[570:577]*/, v[114:121] /*v[882:889]*/, v[90:97] /*v[346:353]*/, v[58:65] /*v[570:577]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 138, 90, 66                             ; 04670: v_wmma_f32_16x16x32_bf16 v[66:73] /*v[578:585]*/, v[138:145] /*v[906:913]*/, v[90:97] /*v[346:353]*/, v[66:73] /*v[578:585]*/
+    G1250_S_SET_VGPR_MSB 0xa7a6                                                ; 04678: s_set_vgpr_msb 0xa7a6
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 226, 122, 74                            ; 0467c: v_wmma_f32_16x16x32_bf16 v[74:81] /*v[586:593]*/, v[226:233] /*v[738:745]*/, v[122:129] /*v[378:385]*/, v[74:81] /*v[586:593]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 250, 122, 82                            ; 04684: v_wmma_f32_16x16x32_bf16 v[82:89] /*v[594:601]*/, v[250:257] /*v[762:769]*/, v[122:129] /*v[378:385]*/, v[82:89] /*v[594:601]*/
+    G1250_S_SET_VGPR_MSB 0xa6a7                                                ; 0468c: s_set_vgpr_msb 0xa6a7
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 18, 122, 90                             ; 04690: v_wmma_f32_16x16x32_bf16 v[90:97] /*v[602:609]*/, v[18:25] /*v[786:793]*/, v[122:129] /*v[378:385]*/, v[90:97] /*v[602:609]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 42, 122, 98                             ; 04698: v_wmma_f32_16x16x32_bf16 v[98:105] /*v[610:617]*/, v[42:49] /*v[810:817]*/, v[122:129] /*v[378:385]*/, v[98:105] /*v[610:617]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 66, 122, 106                           ; 046a0: v_wmma_f32_16x16x32_bf16 v[106:113] /*v[618:625]*/, v[66:73] /*v[834:841]*/, v[122:129] /*v[378:385]*/, v[106:113] /*v[618:625]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 90, 122, 114                           ; 046a8: v_wmma_f32_16x16x32_bf16 v[114:121] /*v[626:633]*/, v[90:97] /*v[858:865]*/, v[122:129] /*v[378:385]*/, v[114:121] /*v[626:633]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 114, 122, 122                          ; 046b0: v_wmma_f32_16x16x32_bf16 v[122:129] /*v[634:641]*/, v[114:121] /*v[882:889]*/, v[122:129] /*v[378:385]*/, v[122:129] /*v[634:641]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 138, 122, 130                          ; 046b8: v_wmma_f32_16x16x32_bf16 v[130:137] /*v[642:649]*/, v[138:145] /*v[906:913]*/, v[122:129] /*v[378:385]*/, v[130:137] /*v[642:649]*/
+    G1250_S_SET_VGPR_MSB 0xa756                                                ; 046c0: s_set_vgpr_msb 0xa756
+    G1250_V_WMMA_F32_16X16X32_BF16 178, 234, 34, 178                           ; 046c4: v_wmma_f32_16x16x32_bf16 v[178:185] /*v[434:441]*/, v[234:241] /*v[746:753]*/, v[34:41] /*v[290:297]*/, v[178:185] /*v[434:441]*/
+    G1250_S_SET_VGPR_MSB 0x5657                                                ; 046cc: s_set_vgpr_msb 0x5657
+    G1250_V_WMMA_F32_16X16X32_BF16 170, 2, 34, 170                             ; 046d0: v_wmma_f32_16x16x32_bf16 v[170:177] /*v[426:433]*/, v[2:9] /*v[770:777]*/, v[34:41] /*v[290:297]*/, v[170:177] /*v[426:433]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 162, 26, 34, 162                            ; 046d8: v_wmma_f32_16x16x32_bf16 v[162:169] /*v[418:425]*/, v[26:33] /*v[794:801]*/, v[34:41] /*v[290:297]*/, v[162:169] /*v[418:425]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 186, 50, 34, 186                            ; 046e0: v_wmma_f32_16x16x32_bf16 v[186:193] /*v[442:449]*/, v[50:57] /*v[818:825]*/, v[34:41] /*v[290:297]*/, v[186:193] /*v[442:449]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 194, 74, 34, 194                            ; 046e8: v_wmma_f32_16x16x32_bf16 v[194:201] /*v[450:457]*/, v[74:81] /*v[842:849]*/, v[34:41] /*v[290:297]*/, v[194:201] /*v[450:457]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 210, 98, 34, 210                            ; 046f0: v_wmma_f32_16x16x32_bf16 v[210:217] /*v[466:473]*/, v[98:105] /*v[866:873]*/, v[34:41] /*v[290:297]*/, v[210:217] /*v[466:473]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 218, 122, 34, 218                           ; 046f8: v_wmma_f32_16x16x32_bf16 v[218:225] /*v[474:481]*/, v[122:129] /*v[890:897]*/, v[34:41] /*v[290:297]*/, v[218:225] /*v[474:481]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 226, 146, 34, 226                           ; 04700: v_wmma_f32_16x16x32_bf16 v[226:233] /*v[482:489]*/, v[146:153] /*v[914:921]*/, v[34:41] /*v[290:297]*/, v[226:233] /*v[482:489]*/
+    G1250_S_SET_VGPR_MSB 0x5756                                                ; 04708: s_set_vgpr_msb 0x5756
+    G1250_V_WMMA_F32_16X16X32_BF16 154, 234, 66, 154                           ; 0470c: v_wmma_f32_16x16x32_bf16 v[154:161] /*v[410:417]*/, v[234:241] /*v[746:753]*/, v[66:73] /*v[322:329]*/, v[154:161] /*v[410:417]*/
+    G1250_S_SET_VGPR_MSB 0x5657                                                ; 04714: s_set_vgpr_msb 0x5657
+    G1250_V_WMMA_F32_16X16X32_BF16 146, 2, 66, 146                             ; 04718: v_wmma_f32_16x16x32_bf16 v[146:153] /*v[402:409]*/, v[2:9] /*v[770:777]*/, v[66:73] /*v[322:329]*/, v[146:153] /*v[402:409]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 138, 26, 66, 138                            ; 04720: v_wmma_f32_16x16x32_bf16 v[138:145] /*v[394:401]*/, v[26:33] /*v[794:801]*/, v[66:73] /*v[322:329]*/, v[138:145] /*v[394:401]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 202, 50, 66, 202                            ; 04728: v_wmma_f32_16x16x32_bf16 v[202:209] /*v[458:465]*/, v[50:57] /*v[818:825]*/, v[66:73] /*v[322:329]*/, v[202:209] /*v[458:465]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 234, 74, 66, 234                            ; 04730: v_wmma_f32_16x16x32_bf16 v[234:241] /*v[490:497]*/, v[74:81] /*v[842:849]*/, v[66:73] /*v[322:329]*/, v[234:241] /*v[490:497]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 242, 98, 66, 242                            ; 04738: v_wmma_f32_16x16x32_bf16 v[242:249] /*v[498:505]*/, v[98:105] /*v[866:873]*/, v[66:73] /*v[322:329]*/, v[242:249] /*v[498:505]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 250, 122, 66, 250                           ; 04740: v_wmma_f32_16x16x32_bf16 v[250:257] /*v[506:513]*/, v[122:129] /*v[890:897]*/, v[66:73] /*v[322:329]*/, v[250:257] /*v[506:513]*/
+    G1250_S_SET_VGPR_MSB 0x57a7                                                ; 04748: s_set_vgpr_msb 0x57a7
+    G1250_V_WMMA_F32_16X16X32_BF16 2, 146, 66, 2                               ; 0474c: v_wmma_f32_16x16x32_bf16 v[2:9] /*v[514:521]*/, v[146:153] /*v[914:921]*/, v[66:73] /*v[322:329]*/, v[2:9] /*v[514:521]*/
+    G1250_S_SET_VGPR_MSB 0xa7a6                                                ; 04754: s_set_vgpr_msb 0xa7a6
+    G1250_V_WMMA_F32_16X16X32_BF16 10, 234, 98, 10                             ; 04758: v_wmma_f32_16x16x32_bf16 v[10:17] /*v[522:529]*/, v[234:241] /*v[746:753]*/, v[98:105] /*v[354:361]*/, v[10:17] /*v[522:529]*/
+    G1250_S_SET_VGPR_MSB 0xa6a7                                                ; 04760: s_set_vgpr_msb 0xa6a7
+    G1250_V_WMMA_F32_16X16X32_BF16 18, 2, 98, 18                               ; 04764: v_wmma_f32_16x16x32_bf16 v[18:25] /*v[530:537]*/, v[2:9] /*v[770:777]*/, v[98:105] /*v[354:361]*/, v[18:25] /*v[530:537]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 26, 26, 98, 26                              ; 0476c: v_wmma_f32_16x16x32_bf16 v[26:33] /*v[538:545]*/, v[26:33] /*v[794:801]*/, v[98:105] /*v[354:361]*/, v[26:33] /*v[538:545]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 34, 50, 98, 34                              ; 04774: v_wmma_f32_16x16x32_bf16 v[34:41] /*v[546:553]*/, v[50:57] /*v[818:825]*/, v[98:105] /*v[354:361]*/, v[34:41] /*v[546:553]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 42, 74, 98, 42                              ; 0477c: v_wmma_f32_16x16x32_bf16 v[42:49] /*v[554:561]*/, v[74:81] /*v[842:849]*/, v[98:105] /*v[354:361]*/, v[42:49] /*v[554:561]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 50, 98, 98, 50                              ; 04784: v_wmma_f32_16x16x32_bf16 v[50:57] /*v[562:569]*/, v[98:105] /*v[866:873]*/, v[98:105] /*v[354:361]*/, v[50:57] /*v[562:569]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 58, 122, 98, 58                             ; 0478c: v_wmma_f32_16x16x32_bf16 v[58:65] /*v[570:577]*/, v[122:129] /*v[890:897]*/, v[98:105] /*v[354:361]*/, v[58:65] /*v[570:577]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 66, 146, 98, 66                             ; 04794: v_wmma_f32_16x16x32_bf16 v[66:73] /*v[578:585]*/, v[146:153] /*v[914:921]*/, v[98:105] /*v[354:361]*/, v[66:73] /*v[578:585]*/
+    G1250_S_SET_VGPR_MSB 0xa7a6                                                ; 0479c: s_set_vgpr_msb 0xa7a6
+    G1250_V_WMMA_F32_16X16X32_BF16 74, 234, 130, 74                            ; 047a0: v_wmma_f32_16x16x32_bf16 v[74:81] /*v[586:593]*/, v[234:241] /*v[746:753]*/, v[130:137] /*v[386:393]*/, v[74:81] /*v[586:593]*/
+    G1250_S_SET_VGPR_MSB 0xa6a7                                                ; 047a8: s_set_vgpr_msb 0xa6a7
+    G1250_V_WMMA_F32_16X16X32_BF16 82, 2, 130, 82                              ; 047ac: v_wmma_f32_16x16x32_bf16 v[82:89] /*v[594:601]*/, v[2:9] /*v[770:777]*/, v[130:137] /*v[386:393]*/, v[82:89] /*v[594:601]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 90, 26, 130, 90                             ; 047b4: v_wmma_f32_16x16x32_bf16 v[90:97] /*v[602:609]*/, v[26:33] /*v[794:801]*/, v[130:137] /*v[386:393]*/, v[90:97] /*v[602:609]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 98, 50, 130, 98                             ; 047bc: v_wmma_f32_16x16x32_bf16 v[98:105] /*v[610:617]*/, v[50:57] /*v[818:825]*/, v[130:137] /*v[386:393]*/, v[98:105] /*v[610:617]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 106, 74, 130, 106                           ; 047c4: v_wmma_f32_16x16x32_bf16 v[106:113] /*v[618:625]*/, v[74:81] /*v[842:849]*/, v[130:137] /*v[386:393]*/, v[106:113] /*v[618:625]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 114, 98, 130, 114                           ; 047cc: v_wmma_f32_16x16x32_bf16 v[114:121] /*v[626:633]*/, v[98:105] /*v[866:873]*/, v[130:137] /*v[386:393]*/, v[114:121] /*v[626:633]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 122, 122, 130, 122                          ; 047d4: v_wmma_f32_16x16x32_bf16 v[122:129] /*v[634:641]*/, v[122:129] /*v[890:897]*/, v[130:137] /*v[386:393]*/, v[122:129] /*v[634:641]*/
+    G1250_V_WMMA_F32_16X16X32_BF16 130, 146, 130, 130                          ; 047dc: v_wmma_f32_16x16x32_bf16 v[130:137] /*v[642:649]*/, v[146:153] /*v[914:921]*/, v[130:137] /*v[386:393]*/, v[130:137] /*v[642:649]*/
+    G1250_S_SET_VGPR_MSB 0xa700                                                ; 047e4: s_set_vgpr_msb 0xa700
+    G1250_S_CBRANCH_SCC1 L_01204                                               ; 047e8: s_cbranch_scc1 62086
+    G1250_S_SET_VGPR_MSB 0x88                                                  ; 047ec: s_set_vgpr_msb 0x88
+    G1250_V_OR_B32_E32 209, R_IMM(1), 155                                      ; 047f0: v_or_b32_e32 v209 /*v721*/, 1, v155 /*v667*/
+    G1250_S_LSHL_B32 0, 94, R_IMM(7)                                           ; 047f4: s_lshl_b32 s0, s94, 7
+    G1250_V_OR_B32_E32 210, 0, 155                                             ; 047f8: v_or_b32_e32 v210 /*v722*/, s0, v155 /*v667*/
+    G1250_V_OR_B32_E32 211, 0, 156                                             ; 047fc: v_or_b32_e32 v211 /*v723*/, s0, v156 /*v668*/
+    G1250_V_OR_B32_E32 212, 0, 157                                             ; 04800: v_or_b32_e32 v212 /*v724*/, s0, v157 /*v669*/
+    G1250_V_OR_B32_E32 213, 0, 149                                             ; 04804: v_or_b32_e32 v213 /*v725*/, s0, v149 /*v661*/
+    G1250_V_OR_B32_E32 214, 0, 158                                             ; 04808: v_or_b32_e32 v214 /*v726*/, s0, v158 /*v670*/
+    G1250_V_OR_B32_E32 215, 0, 159                                             ; 0480c: v_or_b32_e32 v215 /*v727*/, s0, v159 /*v671*/
+    G1250_V_OR_B32_E32 216, 0, 160                                             ; 04810: v_or_b32_e32 v216 /*v728*/, s0, v160 /*v672*/
+    G1250_V_OR_B32_E32 217, 0, 148                                             ; 04814: v_or_b32_e32 v217 /*v729*/, s0, v148 /*v660*/
+    G1250_V_OR_B32_E32 218, 0, 161                                             ; 04818: v_or_b32_e32 v218 /*v730*/, s0, v161 /*v673*/
+    G1250_V_OR_B32_E32 219, 0, 162                                             ; 0481c: v_or_b32_e32 v219 /*v731*/, s0, v162 /*v674*/
+    G1250_V_OR_B32_E32 220, 0, 163                                             ; 04820: v_or_b32_e32 v220 /*v732*/, s0, v163 /*v675*/
+    G1250_V_OR_B32_E32 221, 0, 147                                             ; 04824: v_or_b32_e32 v221 /*v733*/, s0, v147 /*v659*/
+    G1250_V_OR_B32_E32 222, 0, 164                                             ; 04828: v_or_b32_e32 v222 /*v734*/, s0, v164 /*v676*/
+    G1250_V_OR_B32_E32 223, 0, 165                                             ; 0482c: v_or_b32_e32 v223 /*v735*/, s0, v165 /*v677*/
+    G1250_V_OR_B32_E32 224, 0, 166                                             ; 04830: v_or_b32_e32 v224 /*v736*/, s0, v166 /*v678*/
+    G1250_V_OR_B32_E32 225, 0, 146                                             ; 04834: v_or_b32_e32 v225 /*v737*/, s0, v146 /*v658*/
+    G1250_V_OR_B32_E32 226, 0, 167                                             ; 04838: v_or_b32_e32 v226 /*v738*/, s0, v167 /*v679*/
+    G1250_V_OR_B32_E32 227, 0, 168                                             ; 0483c: v_or_b32_e32 v227 /*v739*/, s0, v168 /*v680*/
+    G1250_V_OR_B32_E32 228, 0, 169                                             ; 04840: v_or_b32_e32 v228 /*v740*/, s0, v169 /*v681*/
+    G1250_V_OR_B32_E32 229, 0, 145                                             ; 04844: v_or_b32_e32 v229 /*v741*/, s0, v145 /*v657*/
+    G1250_V_OR_B32_E32 230, 0, 170                                             ; 04848: v_or_b32_e32 v230 /*v742*/, s0, v170 /*v682*/
+    G1250_V_OR_B32_E32 231, 0, 171                                             ; 0484c: v_or_b32_e32 v231 /*v743*/, s0, v171 /*v683*/
+    G1250_V_OR_B32_E32 232, 0, 172                                             ; 04850: v_or_b32_e32 v232 /*v744*/, s0, v172 /*v684*/
+    G1250_V_OR_B32_E32 233, 0, 144                                             ; 04854: v_or_b32_e32 v233 /*v745*/, s0, v144 /*v656*/
+    G1250_V_OR_B32_E32 234, 0, 173                                             ; 04858: v_or_b32_e32 v234 /*v746*/, s0, v173 /*v685*/
+    G1250_V_OR_B32_E32 235, 0, 174                                             ; 0485c: v_or_b32_e32 v235 /*v747*/, s0, v174 /*v686*/
+    G1250_V_OR_B32_E32 236, 0, 175                                             ; 04860: v_or_b32_e32 v236 /*v748*/, s0, v175 /*v687*/
+    G1250_V_OR_B32_E32 237, 0, 143                                             ; 04864: v_or_b32_e32 v237 /*v749*/, s0, v143 /*v655*/
+    G1250_V_OR_B32_E32 238, 0, 176                                             ; 04868: v_or_b32_e32 v238 /*v750*/, s0, v176 /*v688*/
+    G1250_V_OR_B32_E32 239, 0, 177                                             ; 0486c: v_or_b32_e32 v239 /*v751*/, s0, v177 /*v689*/
+    G1250_V_OR_B32_E32 240, 0, 178                                             ; 04870: v_or_b32_e32 v240 /*v752*/, s0, v178 /*v690*/
+    G1250_V_OR_B32_E32 241, 0, 142                                             ; 04874: v_or_b32_e32 v241 /*v753*/, s0, v142 /*v654*/
+    G1250_V_OR_B32_E32 242, 0, 179                                             ; 04878: v_or_b32_e32 v242 /*v754*/, s0, v179 /*v691*/
+    G1250_V_OR_B32_E32 243, 0, 180                                             ; 0487c: v_or_b32_e32 v243 /*v755*/, s0, v180 /*v692*/
+    G1250_V_OR_B32_E32 244, 0, 181                                             ; 04880: v_or_b32_e32 v244 /*v756*/, s0, v181 /*v693*/
+    G1250_S_SET_VGPR_MSB 0x8880                                                ; 04884: s_set_vgpr_msb 0x8880
+    G1250_V_OR_B32_E32 245, 0, 254                                             ; 04888: v_or_b32_e32 v245 /*v757*/, s0, v254
+    G1250_S_SET_VGPR_MSB 0x8088                                                ; 0488c: s_set_vgpr_msb 0x8088
+    G1250_V_OR_B32_E32 246, 0, 182                                             ; 04890: v_or_b32_e32 v246 /*v758*/, s0, v182 /*v694*/
+    G1250_V_OR_B32_E32 247, 0, 183                                             ; 04894: v_or_b32_e32 v247 /*v759*/, s0, v183 /*v695*/
+    G1250_V_OR_B32_E32 248, 0, 184                                             ; 04898: v_or_b32_e32 v248 /*v760*/, s0, v184 /*v696*/
+    G1250_S_SET_VGPR_MSB 0x8880                                                ; 0489c: s_set_vgpr_msb 0x8880
+    G1250_V_OR_B32_E32 249, 0, 255                                             ; 048a0: v_or_b32_e32 v249 /*v761*/, s0, v255
+    G1250_S_SET_VGPR_MSB 0x8088                                                ; 048a4: s_set_vgpr_msb 0x8088
+    G1250_V_OR_B32_E32 250, 0, 185                                             ; 048a8: v_or_b32_e32 v250 /*v762*/, s0, v185 /*v697*/
+    G1250_V_OR_B32_E32 251, 0, 186                                             ; 048ac: v_or_b32_e32 v251 /*v763*/, s0, v186 /*v698*/
+    G1250_V_OR_B32_E32 252, 0, 187                                             ; 048b0: v_or_b32_e32 v252 /*v764*/, s0, v187 /*v699*/
+    G1250_S_SET_VGPR_MSB 0x8884                                                ; 048b4: s_set_vgpr_msb 0x8884
+    G1250_V_OR_B32_E32 253, 0, 1                                               ; 048b8: v_or_b32_e32 v253 /*v765*/, s0, v1 /*v257*/
+    G1250_S_SET_VGPR_MSB 0x8488                                                ; 048bc: s_set_vgpr_msb 0x8488
+    G1250_V_OR_B32_E32 254, 0, 188                                             ; 048c0: v_or_b32_e32 v254 /*v766*/, s0, v188 /*v700*/
+    G1250_V_OR_B32_E32 255, 0, 189                                             ; 048c4: v_or_b32_e32 v255 /*v767*/, s0, v189 /*v701*/
+    G1250_S_SET_VGPR_MSB 0x88c8                                                ; 048c8: s_set_vgpr_msb 0x88c8
+    G1250_V_OR_B32_E32 0, 0, 190                                               ; 048cc: v_or_b32_e32 v0 /*v768*/, s0, v190 /*v702*/
+    G1250_V_OR_B32_E32 1, 0, 140                                               ; 048d0: v_or_b32_e32 v1 /*v769*/, s0, v140 /*v652*/
+    G1250_V_OR_B32_E32 2, 0, 191                                               ; 048d4: v_or_b32_e32 v2 /*v770*/, s0, v191 /*v703*/
+    G1250_V_OR_B32_E32 3, 0, 192                                               ; 048d8: v_or_b32_e32 v3 /*v771*/, s0, v192 /*v704*/
+    G1250_V_OR_B32_E32 4, 0, 193                                               ; 048dc: v_or_b32_e32 v4 /*v772*/, s0, v193 /*v705*/
+    G1250_V_OR_B32_E32 5, 0, 139                                               ; 048e0: v_or_b32_e32 v5 /*v773*/, s0, v139 /*v651*/
+    G1250_V_OR_B32_E32 6, 0, 194                                               ; 048e4: v_or_b32_e32 v6 /*v774*/, s0, v194 /*v706*/
+    G1250_V_OR_B32_E32 7, 0, 195                                               ; 048e8: v_or_b32_e32 v7 /*v775*/, s0, v195 /*v707*/
+    G1250_V_OR_B32_E32 8, 0, 196                                               ; 048ec: v_or_b32_e32 v8 /*v776*/, s0, v196 /*v708*/
+    G1250_V_OR_B32_E32 9, 0, 138                                               ; 048f0: v_or_b32_e32 v9 /*v777*/, s0, v138 /*v650*/
+    G1250_V_OR_B32_E32 10, 0, 197                                              ; 048f4: v_or_b32_e32 v10 /*v778*/, s0, v197 /*v709*/
+    G1250_V_OR_B32_E32 11, 0, 198                                              ; 048f8: v_or_b32_e32 v11 /*v779*/, s0, v198 /*v710*/
+    G1250_V_OR_B32_E32 12, 0, 199                                              ; 048fc: v_or_b32_e32 v12 /*v780*/, s0, v199 /*v711*/
+    G1250_V_OR_B32_E32 13, 0, 141                                              ; 04900: v_or_b32_e32 v13 /*v781*/, s0, v141 /*v653*/
+    G1250_V_OR_B32_E32 14, 0, 200                                              ; 04904: v_or_b32_e32 v14 /*v782*/, s0, v200 /*v712*/
+    G1250_V_OR_B32_E32 15, 0, 201                                              ; 04908: v_or_b32_e32 v15 /*v783*/, s0, v201 /*v713*/
+    G1250_V_OR_B32_E32 16, 0, 202                                              ; 0490c: v_or_b32_e32 v16 /*v784*/, s0, v202 /*v714*/
+    G1250_S_SET_VGPR_MSB 0xc88a                                                ; 04910: s_set_vgpr_msb 0xc88a
+    G1250_V_OR_B32_E32 209, 0, 209                                             ; 04914: v_or_b32_e32 v209 /*v721*/, s0, v209 /*v721*/
+    G1250_V_CMP_LT_I32_E64 0, R_VSRC(210), R_VSRC(203), R_IMM(0)               ; 04918: v_cmp_lt_i32_e64 s0, v210 /*v722*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 1, R_VSRC(211), R_VSRC(203), R_IMM(0)               ; 04920: v_cmp_lt_i32_e64 s1, v211 /*v723*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 2, R_VSRC(212), R_VSRC(203), R_IMM(0)               ; 04928: v_cmp_lt_i32_e64 s2, v212 /*v724*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 3, R_VSRC(213), R_VSRC(203), R_IMM(0)               ; 04930: v_cmp_lt_i32_e64 s3, v213 /*v725*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 4, R_VSRC(214), R_VSRC(203), R_IMM(0)               ; 04938: v_cmp_lt_i32_e64 s4, v214 /*v726*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 5, R_VSRC(215), R_VSRC(203), R_IMM(0)               ; 04940: v_cmp_lt_i32_e64 s5, v215 /*v727*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 6, R_VSRC(216), R_VSRC(203), R_IMM(0)               ; 04948: v_cmp_lt_i32_e64 s6, v216 /*v728*/, v203 /*v715*/
+    G1250_S_MOV_B32 67, 7                                                      ; 04950: s_mov_b32 s67, s7
+    G1250_V_CMP_LT_I32_E64 7, R_VSRC(217), R_VSRC(203), R_IMM(0)               ; 04954: v_cmp_lt_i32_e64 s7, v217 /*v729*/, v203 /*v715*/
+    G1250_S_MOV_B32 81, 8                                                      ; 0495c: s_mov_b32 s81, s8
+    G1250_V_CMP_LT_I32_E64 8, R_VSRC(218), R_VSRC(203), R_IMM(0)               ; 04960: v_cmp_lt_i32_e64 s8, v218 /*v730*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 9, R_VSRC(219), R_VSRC(203), R_IMM(0)               ; 04968: v_cmp_lt_i32_e64 s9, v219 /*v731*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 10, R_VSRC(220), R_VSRC(203), R_IMM(0)              ; 04970: v_cmp_lt_i32_e64 s10, v220 /*v732*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 11, R_VSRC(221), R_VSRC(203), R_IMM(0)              ; 04978: v_cmp_lt_i32_e64 s11, v221 /*v733*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 12, R_VSRC(222), R_VSRC(203), R_IMM(0)              ; 04980: v_cmp_lt_i32_e64 s12, v222 /*v734*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 13, R_VSRC(223), R_VSRC(203), R_IMM(0)              ; 04988: v_cmp_lt_i32_e64 s13, v223 /*v735*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 14, R_VSRC(224), R_VSRC(203), R_IMM(0)              ; 04990: v_cmp_lt_i32_e64 s14, v224 /*v736*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 15, R_VSRC(225), R_VSRC(203), R_IMM(0)              ; 04998: v_cmp_lt_i32_e64 s15, v225 /*v737*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 16, R_VSRC(226), R_VSRC(203), R_IMM(0)              ; 049a0: v_cmp_lt_i32_e64 s16, v226 /*v738*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 17, R_VSRC(227), R_VSRC(203), R_IMM(0)              ; 049a8: v_cmp_lt_i32_e64 s17, v227 /*v739*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 18, R_VSRC(228), R_VSRC(203), R_IMM(0)              ; 049b0: v_cmp_lt_i32_e64 s18, v228 /*v740*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 19, R_VSRC(229), R_VSRC(203), R_IMM(0)              ; 049b8: v_cmp_lt_i32_e64 s19, v229 /*v741*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 20, R_VSRC(230), R_VSRC(203), R_IMM(0)              ; 049c0: v_cmp_lt_i32_e64 s20, v230 /*v742*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 21, R_VSRC(231), R_VSRC(203), R_IMM(0)              ; 049c8: v_cmp_lt_i32_e64 s21, v231 /*v743*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 22, R_VSRC(232), R_VSRC(203), R_IMM(0)              ; 049d0: v_cmp_lt_i32_e64 s22, v232 /*v744*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 23, R_VSRC(233), R_VSRC(203), R_IMM(0)              ; 049d8: v_cmp_lt_i32_e64 s23, v233 /*v745*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 24, R_VSRC(234), R_VSRC(203), R_IMM(0)              ; 049e0: v_cmp_lt_i32_e64 s24, v234 /*v746*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 25, R_VSRC(235), R_VSRC(203), R_IMM(0)              ; 049e8: v_cmp_lt_i32_e64 s25, v235 /*v747*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 26, R_VSRC(236), R_VSRC(203), R_IMM(0)              ; 049f0: v_cmp_lt_i32_e64 s26, v236 /*v748*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 27, R_VSRC(237), R_VSRC(203), R_IMM(0)              ; 049f8: v_cmp_lt_i32_e64 s27, v237 /*v749*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 28, R_VSRC(238), R_VSRC(203), R_IMM(0)              ; 04a00: v_cmp_lt_i32_e64 s28, v238 /*v750*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 29, R_VSRC(239), R_VSRC(203), R_IMM(0)              ; 04a08: v_cmp_lt_i32_e64 s29, v239 /*v751*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 30, R_VSRC(240), R_VSRC(203), R_IMM(0)              ; 04a10: v_cmp_lt_i32_e64 s30, v240 /*v752*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 31, R_VSRC(241), R_VSRC(203), R_IMM(0)              ; 04a18: v_cmp_lt_i32_e64 s31, v241 /*v753*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 33, R_VSRC(242), R_VSRC(203), R_IMM(0)              ; 04a20: v_cmp_lt_i32_e64 s33, v242 /*v754*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 34, R_VSRC(243), R_VSRC(203), R_IMM(0)              ; 04a28: v_cmp_lt_i32_e64 s34, v243 /*v755*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 35, R_VSRC(244), R_VSRC(203), R_IMM(0)              ; 04a30: v_cmp_lt_i32_e64 s35, v244 /*v756*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 36, R_VSRC(245), R_VSRC(203), R_IMM(0)              ; 04a38: v_cmp_lt_i32_e64 s36, v245 /*v757*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 37, R_VSRC(246), R_VSRC(203), R_IMM(0)              ; 04a40: v_cmp_lt_i32_e64 s37, v246 /*v758*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 38, R_VSRC(247), R_VSRC(203), R_IMM(0)              ; 04a48: v_cmp_lt_i32_e64 s38, v247 /*v759*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 39, R_VSRC(248), R_VSRC(203), R_IMM(0)              ; 04a50: v_cmp_lt_i32_e64 s39, v248 /*v760*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 40, R_VSRC(249), R_VSRC(203), R_IMM(0)              ; 04a58: v_cmp_lt_i32_e64 s40, v249 /*v761*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 41, R_VSRC(250), R_VSRC(203), R_IMM(0)              ; 04a60: v_cmp_lt_i32_e64 s41, v250 /*v762*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 42, R_VSRC(251), R_VSRC(203), R_IMM(0)              ; 04a68: v_cmp_lt_i32_e64 s42, v251 /*v763*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 43, R_VSRC(252), R_VSRC(203), R_IMM(0)              ; 04a70: v_cmp_lt_i32_e64 s43, v252 /*v764*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 44, R_VSRC(253), R_VSRC(203), R_IMM(0)              ; 04a78: v_cmp_lt_i32_e64 s44, v253 /*v765*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 45, R_VSRC(254), R_VSRC(203), R_IMM(0)              ; 04a80: v_cmp_lt_i32_e64 s45, v254 /*v766*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 46, R_VSRC(255), R_VSRC(203), R_IMM(0)              ; 04a88: v_cmp_lt_i32_e64 s46, v255 /*v767*/, v203 /*v715*/
+    G1250_S_SET_VGPR_MSB 0x8a0b                                                ; 04a90: s_set_vgpr_msb 0x8a0b
+    G1250_V_CMP_LT_I32_E64 47, R_VSRC(0), R_VSRC(203), R_IMM(0)                ; 04a94: v_cmp_lt_i32_e64 s47, v0 /*v768*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 48, R_VSRC(1), R_VSRC(203), R_IMM(0)                ; 04a9c: v_cmp_lt_i32_e64 s48, v1 /*v769*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 49, R_VSRC(2), R_VSRC(203), R_IMM(0)                ; 04aa4: v_cmp_lt_i32_e64 s49, v2 /*v770*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 50, R_VSRC(3), R_VSRC(203), R_IMM(0)                ; 04aac: v_cmp_lt_i32_e64 s50, v3 /*v771*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 51, R_VSRC(4), R_VSRC(203), R_IMM(0)                ; 04ab4: v_cmp_lt_i32_e64 s51, v4 /*v772*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 52, R_VSRC(5), R_VSRC(203), R_IMM(0)                ; 04abc: v_cmp_lt_i32_e64 s52, v5 /*v773*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 53, R_VSRC(6), R_VSRC(203), R_IMM(0)                ; 04ac4: v_cmp_lt_i32_e64 s53, v6 /*v774*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 54, R_VSRC(7), R_VSRC(203), R_IMM(0)                ; 04acc: v_cmp_lt_i32_e64 s54, v7 /*v775*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 55, R_VSRC(8), R_VSRC(203), R_IMM(0)                ; 04ad4: v_cmp_lt_i32_e64 s55, v8 /*v776*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 56, R_VSRC(9), R_VSRC(203), R_IMM(0)                ; 04adc: v_cmp_lt_i32_e64 s56, v9 /*v777*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 57, R_VSRC(10), R_VSRC(203), R_IMM(0)               ; 04ae4: v_cmp_lt_i32_e64 s57, v10 /*v778*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 58, R_VSRC(11), R_VSRC(203), R_IMM(0)               ; 04aec: v_cmp_lt_i32_e64 s58, v11 /*v779*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 59, R_VSRC(12), R_VSRC(203), R_IMM(0)               ; 04af4: v_cmp_lt_i32_e64 s59, v12 /*v780*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 60, R_VSRC(13), R_VSRC(203), R_IMM(0)               ; 04afc: v_cmp_lt_i32_e64 s60, v13 /*v781*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 61, R_VSRC(14), R_VSRC(203), R_IMM(0)               ; 04b04: v_cmp_lt_i32_e64 s61, v14 /*v782*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 62, R_VSRC(15), R_VSRC(203), R_IMM(0)               ; 04b0c: v_cmp_lt_i32_e64 s62, v15 /*v783*/, v203 /*v715*/
+    G1250_V_CMP_LT_I32_E64 63, R_VSRC(16), R_VSRC(203), R_IMM(0)               ; 04b14: v_cmp_lt_i32_e64 s63, v16 /*v784*/, v203 /*v715*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 04b1c: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 178, S_LIT32, R_VSRC(178), 0, 0, 0xff800000        ; 04b20: v_cndmask_b32_e64 v178 /*v434*/, 0xff800000, v178 /*v434*/, s0
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04b2c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 0, R_VSRC(210), R_VSRC(205), R_IMM(0)               ; 04b30: v_cmp_lt_i32_e64 s0, v210 /*v722*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04b38: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 180, S_LIT32, R_VSRC(180), 1, 0, 0xff800000        ; 04b3c: v_cndmask_b32_e64 v180 /*v436*/, 0xff800000, v180 /*v436*/, s1
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04b48: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 1, R_VSRC(211), R_VSRC(205), R_IMM(0)               ; 04b4c: v_cmp_lt_i32_e64 s1, v211 /*v723*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04b54: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 181, S_LIT32, R_VSRC(181), 2, 0, 0xff800000        ; 04b58: v_cndmask_b32_e64 v181 /*v437*/, 0xff800000, v181 /*v437*/, s2
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04b64: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 2, R_VSRC(212), R_VSRC(205), R_IMM(0)               ; 04b68: v_cmp_lt_i32_e64 s2, v212 /*v724*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04b70: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 182, S_LIT32, R_VSRC(182), 3, 0, 0xff800000        ; 04b74: v_cndmask_b32_e64 v182 /*v438*/, 0xff800000, v182 /*v438*/, s3
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04b80: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 3, R_VSRC(213), R_VSRC(205), R_IMM(0)               ; 04b84: v_cmp_lt_i32_e64 s3, v213 /*v725*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04b8c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 183, S_LIT32, R_VSRC(183), 4, 0, 0xff800000        ; 04b90: v_cndmask_b32_e64 v183 /*v439*/, 0xff800000, v183 /*v439*/, s4
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04b9c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 4, R_VSRC(214), R_VSRC(205), R_IMM(0)               ; 04ba0: v_cmp_lt_i32_e64 s4, v214 /*v726*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04ba8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 184, S_LIT32, R_VSRC(184), 5, 0, 0xff800000        ; 04bac: v_cndmask_b32_e64 v184 /*v440*/, 0xff800000, v184 /*v440*/, s5
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04bb8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 5, R_VSRC(215), R_VSRC(205), R_IMM(0)               ; 04bbc: v_cmp_lt_i32_e64 s5, v215 /*v727*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04bc4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 185, S_LIT32, R_VSRC(185), 6, 0, 0xff800000        ; 04bc8: v_cndmask_b32_e64 v185 /*v441*/, 0xff800000, v185 /*v441*/, s6
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04bd4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 6, R_VSRC(216), R_VSRC(205), R_IMM(0)               ; 04bd8: v_cmp_lt_i32_e64 s6, v216 /*v728*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04be0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 170, S_LIT32, R_VSRC(170), 7, 0, 0xff800000        ; 04be4: v_cndmask_b32_e64 v170 /*v426*/, 0xff800000, v170 /*v426*/, s7
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04bf0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 7, R_VSRC(217), R_VSRC(205), R_IMM(0)               ; 04bf4: v_cmp_lt_i32_e64 s7, v217 /*v729*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04bfc: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 171, S_LIT32, R_VSRC(171), 8, 0, 0xff800000        ; 04c00: v_cndmask_b32_e64 v171 /*v427*/, 0xff800000, v171 /*v427*/, s8
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04c0c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 8, R_VSRC(218), R_VSRC(205), R_IMM(0)               ; 04c10: v_cmp_lt_i32_e64 s8, v218 /*v730*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04c18: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 172, S_LIT32, R_VSRC(172), 9, 0, 0xff800000        ; 04c1c: v_cndmask_b32_e64 v172 /*v428*/, 0xff800000, v172 /*v428*/, s9
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04c28: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 9, R_VSRC(219), R_VSRC(205), R_IMM(0)               ; 04c2c: v_cmp_lt_i32_e64 s9, v219 /*v731*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04c34: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 173, S_LIT32, R_VSRC(173), 10, 0, 0xff800000       ; 04c38: v_cndmask_b32_e64 v173 /*v429*/, 0xff800000, v173 /*v429*/, s10
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04c44: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 10, R_VSRC(220), R_VSRC(205), R_IMM(0)              ; 04c48: v_cmp_lt_i32_e64 s10, v220 /*v732*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04c50: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 174, S_LIT32, R_VSRC(174), 11, 0, 0xff800000       ; 04c54: v_cndmask_b32_e64 v174 /*v430*/, 0xff800000, v174 /*v430*/, s11
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04c60: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 11, R_VSRC(221), R_VSRC(205), R_IMM(0)              ; 04c64: v_cmp_lt_i32_e64 s11, v221 /*v733*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04c6c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 175, S_LIT32, R_VSRC(175), 12, 0, 0xff800000       ; 04c70: v_cndmask_b32_e64 v175 /*v431*/, 0xff800000, v175 /*v431*/, s12
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04c7c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 12, R_VSRC(222), R_VSRC(205), R_IMM(0)              ; 04c80: v_cmp_lt_i32_e64 s12, v222 /*v734*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04c88: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 176, S_LIT32, R_VSRC(176), 13, 0, 0xff800000       ; 04c8c: v_cndmask_b32_e64 v176 /*v432*/, 0xff800000, v176 /*v432*/, s13
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04c98: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 13, R_VSRC(223), R_VSRC(205), R_IMM(0)              ; 04c9c: v_cmp_lt_i32_e64 s13, v223 /*v735*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04ca4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 177, S_LIT32, R_VSRC(177), 14, 0, 0xff800000       ; 04ca8: v_cndmask_b32_e64 v177 /*v433*/, 0xff800000, v177 /*v433*/, s14
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04cb4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 14, R_VSRC(224), R_VSRC(205), R_IMM(0)              ; 04cb8: v_cmp_lt_i32_e64 s14, v224 /*v736*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04cc0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 162, S_LIT32, R_VSRC(162), 15, 0, 0xff800000       ; 04cc4: v_cndmask_b32_e64 v162 /*v418*/, 0xff800000, v162 /*v418*/, s15
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04cd0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 15, R_VSRC(225), R_VSRC(205), R_IMM(0)              ; 04cd4: v_cmp_lt_i32_e64 s15, v225 /*v737*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04cdc: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 163, S_LIT32, R_VSRC(163), 16, 0, 0xff800000       ; 04ce0: v_cndmask_b32_e64 v163 /*v419*/, 0xff800000, v163 /*v419*/, s16
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04cec: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 16, R_VSRC(226), R_VSRC(205), R_IMM(0)              ; 04cf0: v_cmp_lt_i32_e64 s16, v226 /*v738*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04cf8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 164, S_LIT32, R_VSRC(164), 17, 0, 0xff800000       ; 04cfc: v_cndmask_b32_e64 v164 /*v420*/, 0xff800000, v164 /*v420*/, s17
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04d08: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 17, R_VSRC(227), R_VSRC(205), R_IMM(0)              ; 04d0c: v_cmp_lt_i32_e64 s17, v227 /*v739*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04d14: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 165, S_LIT32, R_VSRC(165), 18, 0, 0xff800000       ; 04d18: v_cndmask_b32_e64 v165 /*v421*/, 0xff800000, v165 /*v421*/, s18
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04d24: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 18, R_VSRC(228), R_VSRC(205), R_IMM(0)              ; 04d28: v_cmp_lt_i32_e64 s18, v228 /*v740*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04d30: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 166, S_LIT32, R_VSRC(166), 19, 0, 0xff800000       ; 04d34: v_cndmask_b32_e64 v166 /*v422*/, 0xff800000, v166 /*v422*/, s19
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04d40: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 19, R_VSRC(229), R_VSRC(205), R_IMM(0)              ; 04d44: v_cmp_lt_i32_e64 s19, v229 /*v741*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04d4c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 167, S_LIT32, R_VSRC(167), 20, 0, 0xff800000       ; 04d50: v_cndmask_b32_e64 v167 /*v423*/, 0xff800000, v167 /*v423*/, s20
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04d5c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 20, R_VSRC(230), R_VSRC(205), R_IMM(0)              ; 04d60: v_cmp_lt_i32_e64 s20, v230 /*v742*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04d68: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 168, S_LIT32, R_VSRC(168), 21, 0, 0xff800000       ; 04d6c: v_cndmask_b32_e64 v168 /*v424*/, 0xff800000, v168 /*v424*/, s21
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04d78: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 21, R_VSRC(231), R_VSRC(205), R_IMM(0)              ; 04d7c: v_cmp_lt_i32_e64 s21, v231 /*v743*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04d84: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 169, S_LIT32, R_VSRC(169), 22, 0, 0xff800000       ; 04d88: v_cndmask_b32_e64 v169 /*v425*/, 0xff800000, v169 /*v425*/, s22
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04d94: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 22, R_VSRC(232), R_VSRC(205), R_IMM(0)              ; 04d98: v_cmp_lt_i32_e64 s22, v232 /*v744*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04da0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 186, S_LIT32, R_VSRC(186), 23, 0, 0xff800000       ; 04da4: v_cndmask_b32_e64 v186 /*v442*/, 0xff800000, v186 /*v442*/, s23
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04db0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 23, R_VSRC(233), R_VSRC(205), R_IMM(0)              ; 04db4: v_cmp_lt_i32_e64 s23, v233 /*v745*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04dbc: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 187, S_LIT32, R_VSRC(187), 24, 0, 0xff800000       ; 04dc0: v_cndmask_b32_e64 v187 /*v443*/, 0xff800000, v187 /*v443*/, s24
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04dcc: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 24, R_VSRC(234), R_VSRC(205), R_IMM(0)              ; 04dd0: v_cmp_lt_i32_e64 s24, v234 /*v746*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04dd8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 188, S_LIT32, R_VSRC(188), 25, 0, 0xff800000       ; 04ddc: v_cndmask_b32_e64 v188 /*v444*/, 0xff800000, v188 /*v444*/, s25
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04de8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 25, R_VSRC(235), R_VSRC(205), R_IMM(0)              ; 04dec: v_cmp_lt_i32_e64 s25, v235 /*v747*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04df4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 189, S_LIT32, R_VSRC(189), 26, 0, 0xff800000       ; 04df8: v_cndmask_b32_e64 v189 /*v445*/, 0xff800000, v189 /*v445*/, s26
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04e04: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 26, R_VSRC(236), R_VSRC(205), R_IMM(0)              ; 04e08: v_cmp_lt_i32_e64 s26, v236 /*v748*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04e10: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 190, S_LIT32, R_VSRC(190), 27, 0, 0xff800000       ; 04e14: v_cndmask_b32_e64 v190 /*v446*/, 0xff800000, v190 /*v446*/, s27
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04e20: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 27, R_VSRC(237), R_VSRC(205), R_IMM(0)              ; 04e24: v_cmp_lt_i32_e64 s27, v237 /*v749*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04e2c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 191, S_LIT32, R_VSRC(191), 28, 0, 0xff800000       ; 04e30: v_cndmask_b32_e64 v191 /*v447*/, 0xff800000, v191 /*v447*/, s28
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04e3c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 28, R_VSRC(238), R_VSRC(205), R_IMM(0)              ; 04e40: v_cmp_lt_i32_e64 s28, v238 /*v750*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04e48: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 192, S_LIT32, R_VSRC(192), 29, 0, 0xff800000       ; 04e4c: v_cndmask_b32_e64 v192 /*v448*/, 0xff800000, v192 /*v448*/, s29
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04e58: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 29, R_VSRC(239), R_VSRC(205), R_IMM(0)              ; 04e5c: v_cmp_lt_i32_e64 s29, v239 /*v751*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04e64: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 193, S_LIT32, R_VSRC(193), 30, 0, 0xff800000       ; 04e68: v_cndmask_b32_e64 v193 /*v449*/, 0xff800000, v193 /*v449*/, s30
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04e74: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 30, R_VSRC(240), R_VSRC(205), R_IMM(0)              ; 04e78: v_cmp_lt_i32_e64 s30, v240 /*v752*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04e80: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 194, S_LIT32, R_VSRC(194), 31, 0, 0xff800000       ; 04e84: v_cndmask_b32_e64 v194 /*v450*/, 0xff800000, v194 /*v450*/, s31
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04e90: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 31, R_VSRC(241), R_VSRC(205), R_IMM(0)              ; 04e94: v_cmp_lt_i32_e64 s31, v241 /*v753*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04e9c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 195, S_LIT32, R_VSRC(195), 33, 0, 0xff800000       ; 04ea0: v_cndmask_b32_e64 v195 /*v451*/, 0xff800000, v195 /*v451*/, s33
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04eac: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 33, R_VSRC(242), R_VSRC(205), R_IMM(0)              ; 04eb0: v_cmp_lt_i32_e64 s33, v242 /*v754*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04eb8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 196, S_LIT32, R_VSRC(196), 34, 0, 0xff800000       ; 04ebc: v_cndmask_b32_e64 v196 /*v452*/, 0xff800000, v196 /*v452*/, s34
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04ec8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 34, R_VSRC(243), R_VSRC(205), R_IMM(0)              ; 04ecc: v_cmp_lt_i32_e64 s34, v243 /*v755*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04ed4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 197, S_LIT32, R_VSRC(197), 35, 0, 0xff800000       ; 04ed8: v_cndmask_b32_e64 v197 /*v453*/, 0xff800000, v197 /*v453*/, s35
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04ee4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 35, R_VSRC(244), R_VSRC(205), R_IMM(0)              ; 04ee8: v_cmp_lt_i32_e64 s35, v244 /*v756*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04ef0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 198, S_LIT32, R_VSRC(198), 36, 0, 0xff800000       ; 04ef4: v_cndmask_b32_e64 v198 /*v454*/, 0xff800000, v198 /*v454*/, s36
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04f00: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 36, R_VSRC(245), R_VSRC(205), R_IMM(0)              ; 04f04: v_cmp_lt_i32_e64 s36, v245 /*v757*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04f0c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 199, S_LIT32, R_VSRC(199), 37, 0, 0xff800000       ; 04f10: v_cndmask_b32_e64 v199 /*v455*/, 0xff800000, v199 /*v455*/, s37
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04f1c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 37, R_VSRC(246), R_VSRC(205), R_IMM(0)              ; 04f20: v_cmp_lt_i32_e64 s37, v246 /*v758*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04f28: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 200, S_LIT32, R_VSRC(200), 38, 0, 0xff800000       ; 04f2c: v_cndmask_b32_e64 v200 /*v456*/, 0xff800000, v200 /*v456*/, s38
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04f38: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 38, R_VSRC(247), R_VSRC(205), R_IMM(0)              ; 04f3c: v_cmp_lt_i32_e64 s38, v247 /*v759*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04f44: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 201, S_LIT32, R_VSRC(201), 39, 0, 0xff800000       ; 04f48: v_cndmask_b32_e64 v201 /*v457*/, 0xff800000, v201 /*v457*/, s39
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04f54: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 39, R_VSRC(248), R_VSRC(205), R_IMM(0)              ; 04f58: v_cmp_lt_i32_e64 s39, v248 /*v760*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04f60: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 210, S_LIT32, R_VSRC(210), 40, 0, 0xff800000       ; 04f64: v_cndmask_b32_e64 v210 /*v466*/, 0xff800000, v210 /*v466*/, s40
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04f70: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 40, R_VSRC(249), R_VSRC(205), R_IMM(0)              ; 04f74: v_cmp_lt_i32_e64 s40, v249 /*v761*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04f7c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 211, S_LIT32, R_VSRC(211), 41, 0, 0xff800000       ; 04f80: v_cndmask_b32_e64 v211 /*v467*/, 0xff800000, v211 /*v467*/, s41
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04f8c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 41, R_VSRC(250), R_VSRC(205), R_IMM(0)              ; 04f90: v_cmp_lt_i32_e64 s41, v250 /*v762*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04f98: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 212, S_LIT32, R_VSRC(212), 42, 0, 0xff800000       ; 04f9c: v_cndmask_b32_e64 v212 /*v468*/, 0xff800000, v212 /*v468*/, s42
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04fa8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 42, R_VSRC(251), R_VSRC(205), R_IMM(0)              ; 04fac: v_cmp_lt_i32_e64 s42, v251 /*v763*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04fb4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 213, S_LIT32, R_VSRC(213), 43, 0, 0xff800000       ; 04fb8: v_cndmask_b32_e64 v213 /*v469*/, 0xff800000, v213 /*v469*/, s43
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04fc4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 43, R_VSRC(252), R_VSRC(205), R_IMM(0)              ; 04fc8: v_cmp_lt_i32_e64 s43, v252 /*v764*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04fd0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 214, S_LIT32, R_VSRC(214), 44, 0, 0xff800000       ; 04fd4: v_cndmask_b32_e64 v214 /*v470*/, 0xff800000, v214 /*v470*/, s44
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04fe0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 44, R_VSRC(253), R_VSRC(205), R_IMM(0)              ; 04fe4: v_cmp_lt_i32_e64 s44, v253 /*v765*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 04fec: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 215, S_LIT32, R_VSRC(215), 45, 0, 0xff800000       ; 04ff0: v_cndmask_b32_e64 v215 /*v471*/, 0xff800000, v215 /*v471*/, s45
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 04ffc: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 45, R_VSRC(254), R_VSRC(205), R_IMM(0)              ; 05000: v_cmp_lt_i32_e64 s45, v254 /*v766*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05008: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 216, S_LIT32, R_VSRC(216), 46, 0, 0xff800000       ; 0500c: v_cndmask_b32_e64 v216 /*v472*/, 0xff800000, v216 /*v472*/, s46
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05018: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 46, R_VSRC(255), R_VSRC(205), R_IMM(0)              ; 0501c: v_cmp_lt_i32_e64 s46, v255 /*v767*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05024: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 217, S_LIT32, R_VSRC(217), 47, 0, 0xff800000       ; 05028: v_cndmask_b32_e64 v217 /*v473*/, 0xff800000, v217 /*v473*/, s47
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05034: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 47, R_VSRC(0), R_VSRC(205), R_IMM(0)                ; 05038: v_cmp_lt_i32_e64 s47, v0 /*v768*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05040: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 218, S_LIT32, R_VSRC(218), 48, 0, 0xff800000       ; 05044: v_cndmask_b32_e64 v218 /*v474*/, 0xff800000, v218 /*v474*/, s48
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05050: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 48, R_VSRC(1), R_VSRC(205), R_IMM(0)                ; 05054: v_cmp_lt_i32_e64 s48, v1 /*v769*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 0505c: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 219, S_LIT32, R_VSRC(219), 49, 0, 0xff800000       ; 05060: v_cndmask_b32_e64 v219 /*v475*/, 0xff800000, v219 /*v475*/, s49
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 0506c: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 49, R_VSRC(2), R_VSRC(205), R_IMM(0)                ; 05070: v_cmp_lt_i32_e64 s49, v2 /*v770*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05078: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 220, S_LIT32, R_VSRC(220), 50, 0, 0xff800000       ; 0507c: v_cndmask_b32_e64 v220 /*v476*/, 0xff800000, v220 /*v476*/, s50
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05088: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 50, R_VSRC(3), R_VSRC(205), R_IMM(0)                ; 0508c: v_cmp_lt_i32_e64 s50, v3 /*v771*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05094: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 221, S_LIT32, R_VSRC(221), 51, 0, 0xff800000       ; 05098: v_cndmask_b32_e64 v221 /*v477*/, 0xff800000, v221 /*v477*/, s51
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 050a4: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 51, R_VSRC(4), R_VSRC(205), R_IMM(0)                ; 050a8: v_cmp_lt_i32_e64 s51, v4 /*v772*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 050b0: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 222, S_LIT32, R_VSRC(222), 52, 0, 0xff800000       ; 050b4: v_cndmask_b32_e64 v222 /*v478*/, 0xff800000, v222 /*v478*/, s52
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 050c0: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 52, R_VSRC(5), R_VSRC(205), R_IMM(0)                ; 050c4: v_cmp_lt_i32_e64 s52, v5 /*v773*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 050cc: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 223, S_LIT32, R_VSRC(223), 53, 0, 0xff800000       ; 050d0: v_cndmask_b32_e64 v223 /*v479*/, 0xff800000, v223 /*v479*/, s53
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 050dc: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 53, R_VSRC(6), R_VSRC(205), R_IMM(0)                ; 050e0: v_cmp_lt_i32_e64 s53, v6 /*v774*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 050e8: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 224, S_LIT32, R_VSRC(224), 54, 0, 0xff800000       ; 050ec: v_cndmask_b32_e64 v224 /*v480*/, 0xff800000, v224 /*v480*/, s54
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 050f8: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 54, R_VSRC(7), R_VSRC(205), R_IMM(0)                ; 050fc: v_cmp_lt_i32_e64 s54, v7 /*v775*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05104: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 225, S_LIT32, R_VSRC(225), 55, 0, 0xff800000       ; 05108: v_cndmask_b32_e64 v225 /*v481*/, 0xff800000, v225 /*v481*/, s55
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05114: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 55, R_VSRC(8), R_VSRC(205), R_IMM(0)                ; 05118: v_cmp_lt_i32_e64 s55, v8 /*v776*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05120: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 226, S_LIT32, R_VSRC(226), 56, 0, 0xff800000       ; 05124: v_cndmask_b32_e64 v226 /*v482*/, 0xff800000, v226 /*v482*/, s56
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05130: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 56, R_VSRC(9), R_VSRC(205), R_IMM(0)                ; 05134: v_cmp_lt_i32_e64 s56, v9 /*v777*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 0513c: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 227, S_LIT32, R_VSRC(227), 57, 0, 0xff800000       ; 05140: v_cndmask_b32_e64 v227 /*v483*/, 0xff800000, v227 /*v483*/, s57
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 0514c: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 57, R_VSRC(10), R_VSRC(205), R_IMM(0)               ; 05150: v_cmp_lt_i32_e64 s57, v10 /*v778*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05158: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 228, S_LIT32, R_VSRC(228), 58, 0, 0xff800000       ; 0515c: v_cndmask_b32_e64 v228 /*v484*/, 0xff800000, v228 /*v484*/, s58
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05168: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 58, R_VSRC(11), R_VSRC(205), R_IMM(0)               ; 0516c: v_cmp_lt_i32_e64 s58, v11 /*v779*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05174: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 229, S_LIT32, R_VSRC(229), 59, 0, 0xff800000       ; 05178: v_cndmask_b32_e64 v229 /*v485*/, 0xff800000, v229 /*v485*/, s59
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05184: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 59, R_VSRC(12), R_VSRC(205), R_IMM(0)               ; 05188: v_cmp_lt_i32_e64 s59, v12 /*v780*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05190: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 230, S_LIT32, R_VSRC(230), 60, 0, 0xff800000       ; 05194: v_cndmask_b32_e64 v230 /*v486*/, 0xff800000, v230 /*v486*/, s60
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 051a0: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 60, R_VSRC(13), R_VSRC(205), R_IMM(0)               ; 051a4: v_cmp_lt_i32_e64 s60, v13 /*v781*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 051ac: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 231, S_LIT32, R_VSRC(231), 61, 0, 0xff800000       ; 051b0: v_cndmask_b32_e64 v231 /*v487*/, 0xff800000, v231 /*v487*/, s61
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 051bc: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 61, R_VSRC(14), R_VSRC(205), R_IMM(0)               ; 051c0: v_cmp_lt_i32_e64 s61, v14 /*v782*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 051c8: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 232, S_LIT32, R_VSRC(232), 62, 0, 0xff800000       ; 051cc: v_cndmask_b32_e64 v232 /*v488*/, 0xff800000, v232 /*v488*/, s62
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 051d8: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 62, R_VSRC(15), R_VSRC(205), R_IMM(0)               ; 051dc: v_cmp_lt_i32_e64 s62, v15 /*v783*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 051e4: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 233, S_LIT32, R_VSRC(233), 63, 0, 0xff800000       ; 051e8: v_cndmask_b32_e64 v233 /*v489*/, 0xff800000, v233 /*v489*/, s63
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 051f4: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 63, R_VSRC(16), R_VSRC(205), R_IMM(0)               ; 051f8: v_cmp_lt_i32_e64 s63, v16 /*v784*/, v205 /*v717*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05200: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 154, S_LIT32, R_VSRC(154), 0, 0, 0xff800000        ; 05204: v_cndmask_b32_e64 v154 /*v410*/, 0xff800000, v154 /*v410*/, s0
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05210: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 0, R_VSRC(210), R_VSRC(206), R_IMM(0)               ; 05214: v_cmp_lt_i32_e64 s0, v210 /*v722*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0521c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 156, S_LIT32, R_VSRC(156), 1, 0, 0xff800000        ; 05220: v_cndmask_b32_e64 v156 /*v412*/, 0xff800000, v156 /*v412*/, s1
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0522c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 1, R_VSRC(211), R_VSRC(206), R_IMM(0)               ; 05230: v_cmp_lt_i32_e64 s1, v211 /*v723*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05238: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 157, S_LIT32, R_VSRC(157), 2, 0, 0xff800000        ; 0523c: v_cndmask_b32_e64 v157 /*v413*/, 0xff800000, v157 /*v413*/, s2
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05248: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 2, R_VSRC(212), R_VSRC(206), R_IMM(0)               ; 0524c: v_cmp_lt_i32_e64 s2, v212 /*v724*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05254: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 158, S_LIT32, R_VSRC(158), 3, 0, 0xff800000        ; 05258: v_cndmask_b32_e64 v158 /*v414*/, 0xff800000, v158 /*v414*/, s3
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05264: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 3, R_VSRC(213), R_VSRC(206), R_IMM(0)               ; 05268: v_cmp_lt_i32_e64 s3, v213 /*v725*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05270: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 159, S_LIT32, R_VSRC(159), 4, 0, 0xff800000        ; 05274: v_cndmask_b32_e64 v159 /*v415*/, 0xff800000, v159 /*v415*/, s4
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05280: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 4, R_VSRC(214), R_VSRC(206), R_IMM(0)               ; 05284: v_cmp_lt_i32_e64 s4, v214 /*v726*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0528c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 160, S_LIT32, R_VSRC(160), 5, 0, 0xff800000        ; 05290: v_cndmask_b32_e64 v160 /*v416*/, 0xff800000, v160 /*v416*/, s5
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0529c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 5, R_VSRC(215), R_VSRC(206), R_IMM(0)               ; 052a0: v_cmp_lt_i32_e64 s5, v215 /*v727*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 052a8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 161, S_LIT32, R_VSRC(161), 6, 0, 0xff800000        ; 052ac: v_cndmask_b32_e64 v161 /*v417*/, 0xff800000, v161 /*v417*/, s6
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 052b8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 6, R_VSRC(216), R_VSRC(206), R_IMM(0)               ; 052bc: v_cmp_lt_i32_e64 s6, v216 /*v728*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 052c4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 146, S_LIT32, R_VSRC(146), 7, 0, 0xff800000        ; 052c8: v_cndmask_b32_e64 v146 /*v402*/, 0xff800000, v146 /*v402*/, s7
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 052d4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 7, R_VSRC(217), R_VSRC(206), R_IMM(0)               ; 052d8: v_cmp_lt_i32_e64 s7, v217 /*v729*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 052e0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 147, S_LIT32, R_VSRC(147), 8, 0, 0xff800000        ; 052e4: v_cndmask_b32_e64 v147 /*v403*/, 0xff800000, v147 /*v403*/, s8
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 052f0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 8, R_VSRC(218), R_VSRC(206), R_IMM(0)               ; 052f4: v_cmp_lt_i32_e64 s8, v218 /*v730*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 052fc: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 148, S_LIT32, R_VSRC(148), 9, 0, 0xff800000        ; 05300: v_cndmask_b32_e64 v148 /*v404*/, 0xff800000, v148 /*v404*/, s9
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0530c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 9, R_VSRC(219), R_VSRC(206), R_IMM(0)               ; 05310: v_cmp_lt_i32_e64 s9, v219 /*v731*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05318: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 149, S_LIT32, R_VSRC(149), 10, 0, 0xff800000       ; 0531c: v_cndmask_b32_e64 v149 /*v405*/, 0xff800000, v149 /*v405*/, s10
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05328: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 10, R_VSRC(220), R_VSRC(206), R_IMM(0)              ; 0532c: v_cmp_lt_i32_e64 s10, v220 /*v732*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05334: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 150, S_LIT32, R_VSRC(150), 11, 0, 0xff800000       ; 05338: v_cndmask_b32_e64 v150 /*v406*/, 0xff800000, v150 /*v406*/, s11
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05344: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 11, R_VSRC(221), R_VSRC(206), R_IMM(0)              ; 05348: v_cmp_lt_i32_e64 s11, v221 /*v733*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05350: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 151, S_LIT32, R_VSRC(151), 12, 0, 0xff800000       ; 05354: v_cndmask_b32_e64 v151 /*v407*/, 0xff800000, v151 /*v407*/, s12
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05360: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 12, R_VSRC(222), R_VSRC(206), R_IMM(0)              ; 05364: v_cmp_lt_i32_e64 s12, v222 /*v734*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0536c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 152, S_LIT32, R_VSRC(152), 13, 0, 0xff800000       ; 05370: v_cndmask_b32_e64 v152 /*v408*/, 0xff800000, v152 /*v408*/, s13
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0537c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 13, R_VSRC(223), R_VSRC(206), R_IMM(0)              ; 05380: v_cmp_lt_i32_e64 s13, v223 /*v735*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05388: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 153, S_LIT32, R_VSRC(153), 14, 0, 0xff800000       ; 0538c: v_cndmask_b32_e64 v153 /*v409*/, 0xff800000, v153 /*v409*/, s14
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05398: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 14, R_VSRC(224), R_VSRC(206), R_IMM(0)              ; 0539c: v_cmp_lt_i32_e64 s14, v224 /*v736*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 053a4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 138, S_LIT32, R_VSRC(138), 15, 0, 0xff800000       ; 053a8: v_cndmask_b32_e64 v138 /*v394*/, 0xff800000, v138 /*v394*/, s15
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 053b4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 15, R_VSRC(225), R_VSRC(206), R_IMM(0)              ; 053b8: v_cmp_lt_i32_e64 s15, v225 /*v737*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 053c0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 139, S_LIT32, R_VSRC(139), 16, 0, 0xff800000       ; 053c4: v_cndmask_b32_e64 v139 /*v395*/, 0xff800000, v139 /*v395*/, s16
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 053d0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 16, R_VSRC(226), R_VSRC(206), R_IMM(0)              ; 053d4: v_cmp_lt_i32_e64 s16, v226 /*v738*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 053dc: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 140, S_LIT32, R_VSRC(140), 17, 0, 0xff800000       ; 053e0: v_cndmask_b32_e64 v140 /*v396*/, 0xff800000, v140 /*v396*/, s17
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 053ec: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 17, R_VSRC(227), R_VSRC(206), R_IMM(0)              ; 053f0: v_cmp_lt_i32_e64 s17, v227 /*v739*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 053f8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 141, S_LIT32, R_VSRC(141), 18, 0, 0xff800000       ; 053fc: v_cndmask_b32_e64 v141 /*v397*/, 0xff800000, v141 /*v397*/, s18
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05408: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 18, R_VSRC(228), R_VSRC(206), R_IMM(0)              ; 0540c: v_cmp_lt_i32_e64 s18, v228 /*v740*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05414: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 142, S_LIT32, R_VSRC(142), 19, 0, 0xff800000       ; 05418: v_cndmask_b32_e64 v142 /*v398*/, 0xff800000, v142 /*v398*/, s19
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05424: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 19, R_VSRC(229), R_VSRC(206), R_IMM(0)              ; 05428: v_cmp_lt_i32_e64 s19, v229 /*v741*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05430: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 143, S_LIT32, R_VSRC(143), 20, 0, 0xff800000       ; 05434: v_cndmask_b32_e64 v143 /*v399*/, 0xff800000, v143 /*v399*/, s20
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05440: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 20, R_VSRC(230), R_VSRC(206), R_IMM(0)              ; 05444: v_cmp_lt_i32_e64 s20, v230 /*v742*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0544c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 144, S_LIT32, R_VSRC(144), 21, 0, 0xff800000       ; 05450: v_cndmask_b32_e64 v144 /*v400*/, 0xff800000, v144 /*v400*/, s21
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0545c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 21, R_VSRC(231), R_VSRC(206), R_IMM(0)              ; 05460: v_cmp_lt_i32_e64 s21, v231 /*v743*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05468: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 145, S_LIT32, R_VSRC(145), 22, 0, 0xff800000       ; 0546c: v_cndmask_b32_e64 v145 /*v401*/, 0xff800000, v145 /*v401*/, s22
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05478: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 22, R_VSRC(232), R_VSRC(206), R_IMM(0)              ; 0547c: v_cmp_lt_i32_e64 s22, v232 /*v744*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05484: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 202, S_LIT32, R_VSRC(202), 23, 0, 0xff800000       ; 05488: v_cndmask_b32_e64 v202 /*v458*/, 0xff800000, v202 /*v458*/, s23
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05494: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 23, R_VSRC(233), R_VSRC(206), R_IMM(0)              ; 05498: v_cmp_lt_i32_e64 s23, v233 /*v745*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 054a0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 203, S_LIT32, R_VSRC(203), 24, 0, 0xff800000       ; 054a4: v_cndmask_b32_e64 v203 /*v459*/, 0xff800000, v203 /*v459*/, s24
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 054b0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 24, R_VSRC(234), R_VSRC(206), R_IMM(0)              ; 054b4: v_cmp_lt_i32_e64 s24, v234 /*v746*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 054bc: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 204, S_LIT32, R_VSRC(204), 25, 0, 0xff800000       ; 054c0: v_cndmask_b32_e64 v204 /*v460*/, 0xff800000, v204 /*v460*/, s25
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 054cc: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 25, R_VSRC(235), R_VSRC(206), R_IMM(0)              ; 054d0: v_cmp_lt_i32_e64 s25, v235 /*v747*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 054d8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 205, S_LIT32, R_VSRC(205), 26, 0, 0xff800000       ; 054dc: v_cndmask_b32_e64 v205 /*v461*/, 0xff800000, v205 /*v461*/, s26
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 054e8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 26, R_VSRC(236), R_VSRC(206), R_IMM(0)              ; 054ec: v_cmp_lt_i32_e64 s26, v236 /*v748*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 054f4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 206, S_LIT32, R_VSRC(206), 27, 0, 0xff800000       ; 054f8: v_cndmask_b32_e64 v206 /*v462*/, 0xff800000, v206 /*v462*/, s27
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05504: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 27, R_VSRC(237), R_VSRC(206), R_IMM(0)              ; 05508: v_cmp_lt_i32_e64 s27, v237 /*v749*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05510: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 207, S_LIT32, R_VSRC(207), 28, 0, 0xff800000       ; 05514: v_cndmask_b32_e64 v207 /*v463*/, 0xff800000, v207 /*v463*/, s28
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05520: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 28, R_VSRC(238), R_VSRC(206), R_IMM(0)              ; 05524: v_cmp_lt_i32_e64 s28, v238 /*v750*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0552c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 208, S_LIT32, R_VSRC(208), 29, 0, 0xff800000       ; 05530: v_cndmask_b32_e64 v208 /*v464*/, 0xff800000, v208 /*v464*/, s29
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0553c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 29, R_VSRC(239), R_VSRC(206), R_IMM(0)              ; 05540: v_cmp_lt_i32_e64 s29, v239 /*v751*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05548: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 209, S_LIT32, R_VSRC(209), 30, 0, 0xff800000       ; 0554c: v_cndmask_b32_e64 v209 /*v465*/, 0xff800000, v209 /*v465*/, s30
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05558: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 30, R_VSRC(240), R_VSRC(206), R_IMM(0)              ; 0555c: v_cmp_lt_i32_e64 s30, v240 /*v752*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05564: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 234, S_LIT32, R_VSRC(234), 31, 0, 0xff800000       ; 05568: v_cndmask_b32_e64 v234 /*v490*/, 0xff800000, v234 /*v490*/, s31
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05574: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 31, R_VSRC(241), R_VSRC(206), R_IMM(0)              ; 05578: v_cmp_lt_i32_e64 s31, v241 /*v753*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05580: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 235, S_LIT32, R_VSRC(235), 33, 0, 0xff800000       ; 05584: v_cndmask_b32_e64 v235 /*v491*/, 0xff800000, v235 /*v491*/, s33
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05590: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 33, R_VSRC(242), R_VSRC(206), R_IMM(0)              ; 05594: v_cmp_lt_i32_e64 s33, v242 /*v754*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0559c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 236, S_LIT32, R_VSRC(236), 34, 0, 0xff800000       ; 055a0: v_cndmask_b32_e64 v236 /*v492*/, 0xff800000, v236 /*v492*/, s34
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 055ac: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 34, R_VSRC(243), R_VSRC(206), R_IMM(0)              ; 055b0: v_cmp_lt_i32_e64 s34, v243 /*v755*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 055b8: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 237, S_LIT32, R_VSRC(237), 35, 0, 0xff800000       ; 055bc: v_cndmask_b32_e64 v237 /*v493*/, 0xff800000, v237 /*v493*/, s35
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 055c8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 35, R_VSRC(244), R_VSRC(206), R_IMM(0)              ; 055cc: v_cmp_lt_i32_e64 s35, v244 /*v756*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 055d4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 238, S_LIT32, R_VSRC(238), 36, 0, 0xff800000       ; 055d8: v_cndmask_b32_e64 v238 /*v494*/, 0xff800000, v238 /*v494*/, s36
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 055e4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 36, R_VSRC(245), R_VSRC(206), R_IMM(0)              ; 055e8: v_cmp_lt_i32_e64 s36, v245 /*v757*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 055f0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 239, S_LIT32, R_VSRC(239), 37, 0, 0xff800000       ; 055f4: v_cndmask_b32_e64 v239 /*v495*/, 0xff800000, v239 /*v495*/, s37
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05600: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 37, R_VSRC(246), R_VSRC(206), R_IMM(0)              ; 05604: v_cmp_lt_i32_e64 s37, v246 /*v758*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0560c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 240, S_LIT32, R_VSRC(240), 38, 0, 0xff800000       ; 05610: v_cndmask_b32_e64 v240 /*v496*/, 0xff800000, v240 /*v496*/, s38
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0561c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 38, R_VSRC(247), R_VSRC(206), R_IMM(0)              ; 05620: v_cmp_lt_i32_e64 s38, v247 /*v759*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05628: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 241, S_LIT32, R_VSRC(241), 39, 0, 0xff800000       ; 0562c: v_cndmask_b32_e64 v241 /*v497*/, 0xff800000, v241 /*v497*/, s39
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05638: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 39, R_VSRC(248), R_VSRC(206), R_IMM(0)              ; 0563c: v_cmp_lt_i32_e64 s39, v248 /*v760*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05644: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 242, S_LIT32, R_VSRC(242), 40, 0, 0xff800000       ; 05648: v_cndmask_b32_e64 v242 /*v498*/, 0xff800000, v242 /*v498*/, s40
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05654: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 40, R_VSRC(249), R_VSRC(206), R_IMM(0)              ; 05658: v_cmp_lt_i32_e64 s40, v249 /*v761*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05660: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 243, S_LIT32, R_VSRC(243), 41, 0, 0xff800000       ; 05664: v_cndmask_b32_e64 v243 /*v499*/, 0xff800000, v243 /*v499*/, s41
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 05670: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 41, R_VSRC(250), R_VSRC(206), R_IMM(0)              ; 05674: v_cmp_lt_i32_e64 s41, v250 /*v762*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 0567c: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 244, S_LIT32, R_VSRC(244), 42, 0, 0xff800000       ; 05680: v_cndmask_b32_e64 v244 /*v500*/, 0xff800000, v244 /*v500*/, s42
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 0568c: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 42, R_VSRC(251), R_VSRC(206), R_IMM(0)              ; 05690: v_cmp_lt_i32_e64 s42, v251 /*v763*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05698: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 245, S_LIT32, R_VSRC(245), 43, 0, 0xff800000       ; 0569c: v_cndmask_b32_e64 v245 /*v501*/, 0xff800000, v245 /*v501*/, s43
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 056a8: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 43, R_VSRC(252), R_VSRC(206), R_IMM(0)              ; 056ac: v_cmp_lt_i32_e64 s43, v252 /*v764*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 056b4: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 246, S_LIT32, R_VSRC(246), 44, 0, 0xff800000       ; 056b8: v_cndmask_b32_e64 v246 /*v502*/, 0xff800000, v246 /*v502*/, s44
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 056c4: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 44, R_VSRC(253), R_VSRC(206), R_IMM(0)              ; 056c8: v_cmp_lt_i32_e64 s44, v253 /*v765*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 056d0: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 247, S_LIT32, R_VSRC(247), 45, 0, 0xff800000       ; 056d4: v_cndmask_b32_e64 v247 /*v503*/, 0xff800000, v247 /*v503*/, s45
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 056e0: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 45, R_VSRC(254), R_VSRC(206), R_IMM(0)              ; 056e4: v_cmp_lt_i32_e64 s45, v254 /*v766*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 056ec: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 248, S_LIT32, R_VSRC(248), 46, 0, 0xff800000       ; 056f0: v_cndmask_b32_e64 v248 /*v504*/, 0xff800000, v248 /*v504*/, s46
+    G1250_S_SET_VGPR_MSB 0x440a                                                ; 056fc: s_set_vgpr_msb 0x440a
+    G1250_V_CMP_LT_I32_E64 46, R_VSRC(255), R_VSRC(206), R_IMM(0)              ; 05700: v_cmp_lt_i32_e64 s46, v255 /*v767*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xa44                                                 ; 05708: s_set_vgpr_msb 0xa44
+    G1250_V_CNDMASK_B32_E64 249, S_LIT32, R_VSRC(249), 47, 0, 0xff800000       ; 0570c: v_cndmask_b32_e64 v249 /*v505*/, 0xff800000, v249 /*v505*/, s47
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05718: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 47, R_VSRC(0), R_VSRC(206), R_IMM(0)                ; 0571c: v_cmp_lt_i32_e64 s47, v0 /*v768*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05724: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 250, S_LIT32, R_VSRC(250), 48, 0, 0xff800000       ; 05728: v_cndmask_b32_e64 v250 /*v506*/, 0xff800000, v250 /*v506*/, s48
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05734: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 48, R_VSRC(1), R_VSRC(206), R_IMM(0)                ; 05738: v_cmp_lt_i32_e64 s48, v1 /*v769*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05740: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 251, S_LIT32, R_VSRC(251), 49, 0, 0xff800000       ; 05744: v_cndmask_b32_e64 v251 /*v507*/, 0xff800000, v251 /*v507*/, s49
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05750: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 49, R_VSRC(2), R_VSRC(206), R_IMM(0)                ; 05754: v_cmp_lt_i32_e64 s49, v2 /*v770*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 0575c: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 252, S_LIT32, R_VSRC(252), 50, 0, 0xff800000       ; 05760: v_cndmask_b32_e64 v252 /*v508*/, 0xff800000, v252 /*v508*/, s50
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 0576c: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 50, R_VSRC(3), R_VSRC(206), R_IMM(0)                ; 05770: v_cmp_lt_i32_e64 s50, v3 /*v771*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05778: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 253, S_LIT32, R_VSRC(253), 51, 0, 0xff800000       ; 0577c: v_cndmask_b32_e64 v253 /*v509*/, 0xff800000, v253 /*v509*/, s51
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 05788: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 51, R_VSRC(4), R_VSRC(206), R_IMM(0)                ; 0578c: v_cmp_lt_i32_e64 s51, v4 /*v772*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 05794: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 254, S_LIT32, R_VSRC(254), 52, 0, 0xff800000       ; 05798: v_cndmask_b32_e64 v254 /*v510*/, 0xff800000, v254 /*v510*/, s52
+    G1250_S_SET_VGPR_MSB 0x440b                                                ; 057a4: s_set_vgpr_msb 0x440b
+    G1250_V_CMP_LT_I32_E64 52, R_VSRC(5), R_VSRC(206), R_IMM(0)                ; 057a8: v_cmp_lt_i32_e64 s52, v5 /*v773*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0xb44                                                 ; 057b0: s_set_vgpr_msb 0xb44
+    G1250_V_CNDMASK_B32_E64 255, S_LIT32, R_VSRC(255), 53, 0, 0xff800000       ; 057b4: v_cndmask_b32_e64 v255 /*v511*/, 0xff800000, v255 /*v511*/, s53
+    G1250_S_SET_VGPR_MSB 0x448b                                                ; 057c0: s_set_vgpr_msb 0x448b
+    G1250_V_CMP_LT_I32_E64 53, R_VSRC(6), R_VSRC(206), R_IMM(0)                ; 057c4: v_cmp_lt_i32_e64 s53, v6 /*v774*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 0, S_LIT32, R_VSRC(0), 54, 0, 0xff800000           ; 057cc: v_cndmask_b32_e64 v0 /*v512*/, 0xff800000, v0 /*v512*/, s54
+    G1250_V_CMP_LT_I32_E64 54, R_VSRC(7), R_VSRC(206), R_IMM(0)                ; 057d8: v_cmp_lt_i32_e64 s54, v7 /*v775*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 1, S_LIT32, R_VSRC(1), 55, 0, 0xff800000           ; 057e0: v_cndmask_b32_e64 v1 /*v513*/, 0xff800000, v1 /*v513*/, s55
+    G1250_V_CMP_LT_I32_E64 55, R_VSRC(8), R_VSRC(206), R_IMM(0)                ; 057ec: v_cmp_lt_i32_e64 s55, v8 /*v776*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 2, S_LIT32, R_VSRC(2), 56, 0, 0xff800000           ; 057f4: v_cndmask_b32_e64 v2 /*v514*/, 0xff800000, v2 /*v514*/, s56
+    G1250_V_CMP_LT_I32_E64 56, R_VSRC(9), R_VSRC(206), R_IMM(0)                ; 05800: v_cmp_lt_i32_e64 s56, v9 /*v777*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 3, S_LIT32, R_VSRC(3), 57, 0, 0xff800000           ; 05808: v_cndmask_b32_e64 v3 /*v515*/, 0xff800000, v3 /*v515*/, s57
+    G1250_V_CMP_LT_I32_E64 57, R_VSRC(10), R_VSRC(206), R_IMM(0)               ; 05814: v_cmp_lt_i32_e64 s57, v10 /*v778*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 4, S_LIT32, R_VSRC(4), 58, 0, 0xff800000           ; 0581c: v_cndmask_b32_e64 v4 /*v516*/, 0xff800000, v4 /*v516*/, s58
+    G1250_V_CMP_LT_I32_E64 58, R_VSRC(11), R_VSRC(206), R_IMM(0)               ; 05828: v_cmp_lt_i32_e64 s58, v11 /*v779*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 5, S_LIT32, R_VSRC(5), 59, 0, 0xff800000           ; 05830: v_cndmask_b32_e64 v5 /*v517*/, 0xff800000, v5 /*v517*/, s59
+    G1250_V_CMP_LT_I32_E64 59, R_VSRC(12), R_VSRC(206), R_IMM(0)               ; 0583c: v_cmp_lt_i32_e64 s59, v12 /*v780*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 6, S_LIT32, R_VSRC(6), 60, 0, 0xff800000           ; 05844: v_cndmask_b32_e64 v6 /*v518*/, 0xff800000, v6 /*v518*/, s60
+    G1250_V_CMP_LT_I32_E64 60, R_VSRC(13), R_VSRC(206), R_IMM(0)               ; 05850: v_cmp_lt_i32_e64 s60, v13 /*v781*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 7, S_LIT32, R_VSRC(7), 61, 0, 0xff800000           ; 05858: v_cndmask_b32_e64 v7 /*v519*/, 0xff800000, v7 /*v519*/, s61
+    G1250_V_CMP_LT_I32_E64 61, R_VSRC(14), R_VSRC(206), R_IMM(0)               ; 05864: v_cmp_lt_i32_e64 s61, v14 /*v782*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 8, S_LIT32, R_VSRC(8), 62, 0, 0xff800000           ; 0586c: v_cndmask_b32_e64 v8 /*v520*/, 0xff800000, v8 /*v520*/, s62
+    G1250_V_CMP_LT_I32_E64 62, R_VSRC(15), R_VSRC(206), R_IMM(0)               ; 05878: v_cmp_lt_i32_e64 s62, v15 /*v783*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 9, S_LIT32, R_VSRC(9), 63, 0, 0xff800000           ; 05880: v_cndmask_b32_e64 v9 /*v521*/, 0xff800000, v9 /*v521*/, s63
+    G1250_V_CMP_LT_I32_E64 63, R_VSRC(16), R_VSRC(206), R_IMM(0)               ; 0588c: v_cmp_lt_i32_e64 s63, v16 /*v784*/, v206 /*v718*/
+    G1250_V_CNDMASK_B32_E64 10, S_LIT32, R_VSRC(10), 0, 0, 0xff800000          ; 05894: v_cndmask_b32_e64 v10 /*v522*/, 0xff800000, v10 /*v522*/, s0
+    G1250_S_SET_VGPR_MSB 0x8b8a                                                ; 058a0: s_set_vgpr_msb 0x8b8a
+    G1250_V_CMP_LT_I32_E64 0, R_VSRC(210), R_VSRC(207), R_IMM(0)               ; 058a4: v_cmp_lt_i32_e64 s0, v210 /*v722*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 12, S_LIT32, R_VSRC(12), 1, 0, 0xff800000          ; 058ac: v_cndmask_b32_e64 v12 /*v524*/, 0xff800000, v12 /*v524*/, s1
+    G1250_V_CMP_LT_I32_E64 1, R_VSRC(211), R_VSRC(207), R_IMM(0)               ; 058b8: v_cmp_lt_i32_e64 s1, v211 /*v723*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 13, S_LIT32, R_VSRC(13), 2, 0, 0xff800000          ; 058c0: v_cndmask_b32_e64 v13 /*v525*/, 0xff800000, v13 /*v525*/, s2
+    G1250_V_CMP_LT_I32_E64 64, R_VSRC(212), R_VSRC(207), R_IMM(0)              ; 058cc: v_cmp_lt_i32_e64 s64, v212 /*v724*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 14, S_LIT32, R_VSRC(14), 3, 0, 0xff800000          ; 058d4: v_cndmask_b32_e64 v14 /*v526*/, 0xff800000, v14 /*v526*/, s3
+    G1250_V_CMP_LT_I32_E64 3, R_VSRC(213), R_VSRC(207), R_IMM(0)               ; 058e0: v_cmp_lt_i32_e64 s3, v213 /*v725*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 15, S_LIT32, R_VSRC(15), 4, 0, 0xff800000          ; 058e8: v_cndmask_b32_e64 v15 /*v527*/, 0xff800000, v15 /*v527*/, s4
+    G1250_V_CMP_LT_I32_E64 4, R_VSRC(214), R_VSRC(207), R_IMM(0)               ; 058f4: v_cmp_lt_i32_e64 s4, v214 /*v726*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 16, S_LIT32, R_VSRC(16), 5, 0, 0xff800000          ; 058fc: v_cndmask_b32_e64 v16 /*v528*/, 0xff800000, v16 /*v528*/, s5
+    G1250_V_CMP_LT_I32_E64 5, R_VSRC(215), R_VSRC(207), R_IMM(0)               ; 05908: v_cmp_lt_i32_e64 s5, v215 /*v727*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 17, S_LIT32, R_VSRC(17), 6, 0, 0xff800000          ; 05910: v_cndmask_b32_e64 v17 /*v529*/, 0xff800000, v17 /*v529*/, s6
+    G1250_V_CMP_LT_I32_E64 6, R_VSRC(216), R_VSRC(207), R_IMM(0)               ; 0591c: v_cmp_lt_i32_e64 s6, v216 /*v728*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 18, S_LIT32, R_VSRC(18), 7, 0, 0xff800000          ; 05924: v_cndmask_b32_e64 v18 /*v530*/, 0xff800000, v18 /*v530*/, s7
+    G1250_V_CMP_LT_I32_E64 7, R_VSRC(217), R_VSRC(207), R_IMM(0)               ; 05930: v_cmp_lt_i32_e64 s7, v217 /*v729*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 19, S_LIT32, R_VSRC(19), 8, 0, 0xff800000          ; 05938: v_cndmask_b32_e64 v19 /*v531*/, 0xff800000, v19 /*v531*/, s8
+    G1250_V_CMP_LT_I32_E64 8, R_VSRC(218), R_VSRC(207), R_IMM(0)               ; 05944: v_cmp_lt_i32_e64 s8, v218 /*v730*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 20, S_LIT32, R_VSRC(20), 9, 0, 0xff800000          ; 0594c: v_cndmask_b32_e64 v20 /*v532*/, 0xff800000, v20 /*v532*/, s9
+    G1250_V_CMP_LT_I32_E64 9, R_VSRC(219), R_VSRC(207), R_IMM(0)               ; 05958: v_cmp_lt_i32_e64 s9, v219 /*v731*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 21, S_LIT32, R_VSRC(21), 10, 0, 0xff800000         ; 05960: v_cndmask_b32_e64 v21 /*v533*/, 0xff800000, v21 /*v533*/, s10
+    G1250_V_CMP_LT_I32_E64 10, R_VSRC(220), R_VSRC(207), R_IMM(0)              ; 0596c: v_cmp_lt_i32_e64 s10, v220 /*v732*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 22, S_LIT32, R_VSRC(22), 11, 0, 0xff800000         ; 05974: v_cndmask_b32_e64 v22 /*v534*/, 0xff800000, v22 /*v534*/, s11
+    G1250_V_CMP_LT_I32_E64 11, R_VSRC(221), R_VSRC(207), R_IMM(0)              ; 05980: v_cmp_lt_i32_e64 s11, v221 /*v733*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 23, S_LIT32, R_VSRC(23), 12, 0, 0xff800000         ; 05988: v_cndmask_b32_e64 v23 /*v535*/, 0xff800000, v23 /*v535*/, s12
+    G1250_V_CMP_LT_I32_E64 12, R_VSRC(222), R_VSRC(207), R_IMM(0)              ; 05994: v_cmp_lt_i32_e64 s12, v222 /*v734*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 24, S_LIT32, R_VSRC(24), 13, 0, 0xff800000         ; 0599c: v_cndmask_b32_e64 v24 /*v536*/, 0xff800000, v24 /*v536*/, s13
+    G1250_V_CMP_LT_I32_E64 13, R_VSRC(223), R_VSRC(207), R_IMM(0)              ; 059a8: v_cmp_lt_i32_e64 s13, v223 /*v735*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 25, S_LIT32, R_VSRC(25), 14, 0, 0xff800000         ; 059b0: v_cndmask_b32_e64 v25 /*v537*/, 0xff800000, v25 /*v537*/, s14
+    G1250_V_CMP_LT_I32_E64 14, R_VSRC(224), R_VSRC(207), R_IMM(0)              ; 059bc: v_cmp_lt_i32_e64 s14, v224 /*v736*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 26, S_LIT32, R_VSRC(26), 15, 0, 0xff800000         ; 059c4: v_cndmask_b32_e64 v26 /*v538*/, 0xff800000, v26 /*v538*/, s15
+    G1250_V_CMP_LT_I32_E64 15, R_VSRC(225), R_VSRC(207), R_IMM(0)              ; 059d0: v_cmp_lt_i32_e64 s15, v225 /*v737*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 27, S_LIT32, R_VSRC(27), 16, 0, 0xff800000         ; 059d8: v_cndmask_b32_e64 v27 /*v539*/, 0xff800000, v27 /*v539*/, s16
+    G1250_V_CMP_LT_I32_E64 16, R_VSRC(226), R_VSRC(207), R_IMM(0)              ; 059e4: v_cmp_lt_i32_e64 s16, v226 /*v738*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 28, S_LIT32, R_VSRC(28), 17, 0, 0xff800000         ; 059ec: v_cndmask_b32_e64 v28 /*v540*/, 0xff800000, v28 /*v540*/, s17
+    G1250_V_CMP_LT_I32_E64 17, R_VSRC(227), R_VSRC(207), R_IMM(0)              ; 059f8: v_cmp_lt_i32_e64 s17, v227 /*v739*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 29, S_LIT32, R_VSRC(29), 18, 0, 0xff800000         ; 05a00: v_cndmask_b32_e64 v29 /*v541*/, 0xff800000, v29 /*v541*/, s18
+    G1250_V_CMP_LT_I32_E64 18, R_VSRC(228), R_VSRC(207), R_IMM(0)              ; 05a0c: v_cmp_lt_i32_e64 s18, v228 /*v740*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 30, S_LIT32, R_VSRC(30), 19, 0, 0xff800000         ; 05a14: v_cndmask_b32_e64 v30 /*v542*/, 0xff800000, v30 /*v542*/, s19
+    G1250_V_CMP_LT_I32_E64 19, R_VSRC(229), R_VSRC(207), R_IMM(0)              ; 05a20: v_cmp_lt_i32_e64 s19, v229 /*v741*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 31, S_LIT32, R_VSRC(31), 20, 0, 0xff800000         ; 05a28: v_cndmask_b32_e64 v31 /*v543*/, 0xff800000, v31 /*v543*/, s20
+    G1250_V_CMP_LT_I32_E64 20, R_VSRC(230), R_VSRC(207), R_IMM(0)              ; 05a34: v_cmp_lt_i32_e64 s20, v230 /*v742*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 32, S_LIT32, R_VSRC(32), 21, 0, 0xff800000         ; 05a3c: v_cndmask_b32_e64 v32 /*v544*/, 0xff800000, v32 /*v544*/, s21
+    G1250_V_CMP_LT_I32_E64 21, R_VSRC(231), R_VSRC(207), R_IMM(0)              ; 05a48: v_cmp_lt_i32_e64 s21, v231 /*v743*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 33, S_LIT32, R_VSRC(33), 22, 0, 0xff800000         ; 05a50: v_cndmask_b32_e64 v33 /*v545*/, 0xff800000, v33 /*v545*/, s22
+    G1250_V_CMP_LT_I32_E64 22, R_VSRC(232), R_VSRC(207), R_IMM(0)              ; 05a5c: v_cmp_lt_i32_e64 s22, v232 /*v744*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 34, S_LIT32, R_VSRC(34), 23, 0, 0xff800000         ; 05a64: v_cndmask_b32_e64 v34 /*v546*/, 0xff800000, v34 /*v546*/, s23
+    G1250_V_CMP_LT_I32_E64 23, R_VSRC(233), R_VSRC(207), R_IMM(0)              ; 05a70: v_cmp_lt_i32_e64 s23, v233 /*v745*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 35, S_LIT32, R_VSRC(35), 24, 0, 0xff800000         ; 05a78: v_cndmask_b32_e64 v35 /*v547*/, 0xff800000, v35 /*v547*/, s24
+    G1250_V_CMP_LT_I32_E64 24, R_VSRC(234), R_VSRC(207), R_IMM(0)              ; 05a84: v_cmp_lt_i32_e64 s24, v234 /*v746*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 36, S_LIT32, R_VSRC(36), 25, 0, 0xff800000         ; 05a8c: v_cndmask_b32_e64 v36 /*v548*/, 0xff800000, v36 /*v548*/, s25
+    G1250_V_CMP_LT_I32_E64 25, R_VSRC(235), R_VSRC(207), R_IMM(0)              ; 05a98: v_cmp_lt_i32_e64 s25, v235 /*v747*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 37, S_LIT32, R_VSRC(37), 26, 0, 0xff800000         ; 05aa0: v_cndmask_b32_e64 v37 /*v549*/, 0xff800000, v37 /*v549*/, s26
+    G1250_V_CMP_LT_I32_E64 26, R_VSRC(236), R_VSRC(207), R_IMM(0)              ; 05aac: v_cmp_lt_i32_e64 s26, v236 /*v748*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 38, S_LIT32, R_VSRC(38), 27, 0, 0xff800000         ; 05ab4: v_cndmask_b32_e64 v38 /*v550*/, 0xff800000, v38 /*v550*/, s27
+    G1250_V_CMP_LT_I32_E64 27, R_VSRC(237), R_VSRC(207), R_IMM(0)              ; 05ac0: v_cmp_lt_i32_e64 s27, v237 /*v749*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 39, S_LIT32, R_VSRC(39), 28, 0, 0xff800000         ; 05ac8: v_cndmask_b32_e64 v39 /*v551*/, 0xff800000, v39 /*v551*/, s28
+    G1250_V_CMP_LT_I32_E64 28, R_VSRC(238), R_VSRC(207), R_IMM(0)              ; 05ad4: v_cmp_lt_i32_e64 s28, v238 /*v750*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 40, S_LIT32, R_VSRC(40), 29, 0, 0xff800000         ; 05adc: v_cndmask_b32_e64 v40 /*v552*/, 0xff800000, v40 /*v552*/, s29
+    G1250_V_CMP_LT_I32_E64 29, R_VSRC(239), R_VSRC(207), R_IMM(0)              ; 05ae8: v_cmp_lt_i32_e64 s29, v239 /*v751*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 41, S_LIT32, R_VSRC(41), 30, 0, 0xff800000         ; 05af0: v_cndmask_b32_e64 v41 /*v553*/, 0xff800000, v41 /*v553*/, s30
+    G1250_V_CMP_LT_I32_E64 30, R_VSRC(240), R_VSRC(207), R_IMM(0)              ; 05afc: v_cmp_lt_i32_e64 s30, v240 /*v752*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 42, S_LIT32, R_VSRC(42), 31, 0, 0xff800000         ; 05b04: v_cndmask_b32_e64 v42 /*v554*/, 0xff800000, v42 /*v554*/, s31
+    G1250_V_CMP_LT_I32_E64 31, R_VSRC(241), R_VSRC(207), R_IMM(0)              ; 05b10: v_cmp_lt_i32_e64 s31, v241 /*v753*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 43, S_LIT32, R_VSRC(43), 33, 0, 0xff800000         ; 05b18: v_cndmask_b32_e64 v43 /*v555*/, 0xff800000, v43 /*v555*/, s33
+    G1250_V_CMP_LT_I32_E64 33, R_VSRC(242), R_VSRC(207), R_IMM(0)              ; 05b24: v_cmp_lt_i32_e64 s33, v242 /*v754*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 44, S_LIT32, R_VSRC(44), 34, 0, 0xff800000         ; 05b2c: v_cndmask_b32_e64 v44 /*v556*/, 0xff800000, v44 /*v556*/, s34
+    G1250_V_CMP_LT_I32_E64 34, R_VSRC(243), R_VSRC(207), R_IMM(0)              ; 05b38: v_cmp_lt_i32_e64 s34, v243 /*v755*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 45, S_LIT32, R_VSRC(45), 35, 0, 0xff800000         ; 05b40: v_cndmask_b32_e64 v45 /*v557*/, 0xff800000, v45 /*v557*/, s35
+    G1250_V_CMP_LT_I32_E64 35, R_VSRC(244), R_VSRC(207), R_IMM(0)              ; 05b4c: v_cmp_lt_i32_e64 s35, v244 /*v756*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 46, S_LIT32, R_VSRC(46), 36, 0, 0xff800000         ; 05b54: v_cndmask_b32_e64 v46 /*v558*/, 0xff800000, v46 /*v558*/, s36
+    G1250_V_CMP_LT_I32_E64 36, R_VSRC(245), R_VSRC(207), R_IMM(0)              ; 05b60: v_cmp_lt_i32_e64 s36, v245 /*v757*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 47, S_LIT32, R_VSRC(47), 37, 0, 0xff800000         ; 05b68: v_cndmask_b32_e64 v47 /*v559*/, 0xff800000, v47 /*v559*/, s37
+    G1250_V_CMP_LT_I32_E64 37, R_VSRC(246), R_VSRC(207), R_IMM(0)              ; 05b74: v_cmp_lt_i32_e64 s37, v246 /*v758*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 48, S_LIT32, R_VSRC(48), 38, 0, 0xff800000         ; 05b7c: v_cndmask_b32_e64 v48 /*v560*/, 0xff800000, v48 /*v560*/, s38
+    G1250_V_CMP_LT_I32_E64 38, R_VSRC(247), R_VSRC(207), R_IMM(0)              ; 05b88: v_cmp_lt_i32_e64 s38, v247 /*v759*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 49, S_LIT32, R_VSRC(49), 39, 0, 0xff800000         ; 05b90: v_cndmask_b32_e64 v49 /*v561*/, 0xff800000, v49 /*v561*/, s39
+    G1250_V_CMP_LT_I32_E64 39, R_VSRC(248), R_VSRC(207), R_IMM(0)              ; 05b9c: v_cmp_lt_i32_e64 s39, v248 /*v760*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 50, S_LIT32, R_VSRC(50), 40, 0, 0xff800000         ; 05ba4: v_cndmask_b32_e64 v50 /*v562*/, 0xff800000, v50 /*v562*/, s40
+    G1250_V_CMP_LT_I32_E64 40, R_VSRC(249), R_VSRC(207), R_IMM(0)              ; 05bb0: v_cmp_lt_i32_e64 s40, v249 /*v761*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 51, S_LIT32, R_VSRC(51), 41, 0, 0xff800000         ; 05bb8: v_cndmask_b32_e64 v51 /*v563*/, 0xff800000, v51 /*v563*/, s41
+    G1250_V_CMP_LT_I32_E64 41, R_VSRC(250), R_VSRC(207), R_IMM(0)              ; 05bc4: v_cmp_lt_i32_e64 s41, v250 /*v762*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 52, S_LIT32, R_VSRC(52), 42, 0, 0xff800000         ; 05bcc: v_cndmask_b32_e64 v52 /*v564*/, 0xff800000, v52 /*v564*/, s42
+    G1250_V_CMP_LT_I32_E64 42, R_VSRC(251), R_VSRC(207), R_IMM(0)              ; 05bd8: v_cmp_lt_i32_e64 s42, v251 /*v763*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 53, S_LIT32, R_VSRC(53), 43, 0, 0xff800000         ; 05be0: v_cndmask_b32_e64 v53 /*v565*/, 0xff800000, v53 /*v565*/, s43
+    G1250_V_CMP_LT_I32_E64 43, R_VSRC(252), R_VSRC(207), R_IMM(0)              ; 05bec: v_cmp_lt_i32_e64 s43, v252 /*v764*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 54, S_LIT32, R_VSRC(54), 44, 0, 0xff800000         ; 05bf4: v_cndmask_b32_e64 v54 /*v566*/, 0xff800000, v54 /*v566*/, s44
+    G1250_V_CMP_LT_I32_E64 44, R_VSRC(253), R_VSRC(207), R_IMM(0)              ; 05c00: v_cmp_lt_i32_e64 s44, v253 /*v765*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 55, S_LIT32, R_VSRC(55), 45, 0, 0xff800000         ; 05c08: v_cndmask_b32_e64 v55 /*v567*/, 0xff800000, v55 /*v567*/, s45
+    G1250_V_CMP_LT_I32_E64 45, R_VSRC(254), R_VSRC(207), R_IMM(0)              ; 05c14: v_cmp_lt_i32_e64 s45, v254 /*v766*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 56, S_LIT32, R_VSRC(56), 46, 0, 0xff800000         ; 05c1c: v_cndmask_b32_e64 v56 /*v568*/, 0xff800000, v56 /*v568*/, s46
+    G1250_V_CMP_LT_I32_E64 46, R_VSRC(255), R_VSRC(207), R_IMM(0)              ; 05c28: v_cmp_lt_i32_e64 s46, v255 /*v767*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 57, S_LIT32, R_VSRC(57), 47, 0, 0xff800000         ; 05c30: v_cndmask_b32_e64 v57 /*v569*/, 0xff800000, v57 /*v569*/, s47
+    G1250_S_SET_VGPR_MSB 0x8a8b                                                ; 05c3c: s_set_vgpr_msb 0x8a8b
+    G1250_V_CMP_LT_I32_E64 47, R_VSRC(0), R_VSRC(207), R_IMM(0)                ; 05c40: v_cmp_lt_i32_e64 s47, v0 /*v768*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 58, S_LIT32, R_VSRC(58), 48, 0, 0xff800000         ; 05c48: v_cndmask_b32_e64 v58 /*v570*/, 0xff800000, v58 /*v570*/, s48
+    G1250_V_CMP_LT_I32_E64 48, R_VSRC(1), R_VSRC(207), R_IMM(0)                ; 05c54: v_cmp_lt_i32_e64 s48, v1 /*v769*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 59, S_LIT32, R_VSRC(59), 49, 0, 0xff800000         ; 05c5c: v_cndmask_b32_e64 v59 /*v571*/, 0xff800000, v59 /*v571*/, s49
+    G1250_V_CMP_LT_I32_E64 49, R_VSRC(2), R_VSRC(207), R_IMM(0)                ; 05c68: v_cmp_lt_i32_e64 s49, v2 /*v770*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 60, S_LIT32, R_VSRC(60), 50, 0, 0xff800000         ; 05c70: v_cndmask_b32_e64 v60 /*v572*/, 0xff800000, v60 /*v572*/, s50
+    G1250_V_CMP_LT_I32_E64 50, R_VSRC(3), R_VSRC(207), R_IMM(0)                ; 05c7c: v_cmp_lt_i32_e64 s50, v3 /*v771*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 61, S_LIT32, R_VSRC(61), 51, 0, 0xff800000         ; 05c84: v_cndmask_b32_e64 v61 /*v573*/, 0xff800000, v61 /*v573*/, s51
+    G1250_V_CMP_LT_I32_E64 51, R_VSRC(4), R_VSRC(207), R_IMM(0)                ; 05c90: v_cmp_lt_i32_e64 s51, v4 /*v772*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 62, S_LIT32, R_VSRC(62), 52, 0, 0xff800000         ; 05c98: v_cndmask_b32_e64 v62 /*v574*/, 0xff800000, v62 /*v574*/, s52
+    G1250_V_CMP_LT_I32_E64 52, R_VSRC(5), R_VSRC(207), R_IMM(0)                ; 05ca4: v_cmp_lt_i32_e64 s52, v5 /*v773*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 63, S_LIT32, R_VSRC(63), 53, 0, 0xff800000         ; 05cac: v_cndmask_b32_e64 v63 /*v575*/, 0xff800000, v63 /*v575*/, s53
+    G1250_V_CMP_LT_I32_E64 53, R_VSRC(6), R_VSRC(207), R_IMM(0)                ; 05cb8: v_cmp_lt_i32_e64 s53, v6 /*v774*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 64, S_LIT32, R_VSRC(64), 54, 0, 0xff800000         ; 05cc0: v_cndmask_b32_e64 v64 /*v576*/, 0xff800000, v64 /*v576*/, s54
+    G1250_V_CMP_LT_I32_E64 54, R_VSRC(7), R_VSRC(207), R_IMM(0)                ; 05ccc: v_cmp_lt_i32_e64 s54, v7 /*v775*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 65, S_LIT32, R_VSRC(65), 55, 0, 0xff800000         ; 05cd4: v_cndmask_b32_e64 v65 /*v577*/, 0xff800000, v65 /*v577*/, s55
+    G1250_V_CMP_LT_I32_E64 55, R_VSRC(8), R_VSRC(207), R_IMM(0)                ; 05ce0: v_cmp_lt_i32_e64 s55, v8 /*v776*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 66, S_LIT32, R_VSRC(66), 56, 0, 0xff800000         ; 05ce8: v_cndmask_b32_e64 v66 /*v578*/, 0xff800000, v66 /*v578*/, s56
+    G1250_V_CMP_LT_I32_E64 56, R_VSRC(9), R_VSRC(207), R_IMM(0)                ; 05cf4: v_cmp_lt_i32_e64 s56, v9 /*v777*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 67, S_LIT32, R_VSRC(67), 57, 0, 0xff800000         ; 05cfc: v_cndmask_b32_e64 v67 /*v579*/, 0xff800000, v67 /*v579*/, s57
+    G1250_V_CMP_LT_I32_E64 57, R_VSRC(10), R_VSRC(207), R_IMM(0)               ; 05d08: v_cmp_lt_i32_e64 s57, v10 /*v778*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 68, S_LIT32, R_VSRC(68), 58, 0, 0xff800000         ; 05d10: v_cndmask_b32_e64 v68 /*v580*/, 0xff800000, v68 /*v580*/, s58
+    G1250_V_CMP_LT_I32_E64 58, R_VSRC(11), R_VSRC(207), R_IMM(0)               ; 05d1c: v_cmp_lt_i32_e64 s58, v11 /*v779*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 69, S_LIT32, R_VSRC(69), 59, 0, 0xff800000         ; 05d24: v_cndmask_b32_e64 v69 /*v581*/, 0xff800000, v69 /*v581*/, s59
+    G1250_V_CMP_LT_I32_E64 59, R_VSRC(12), R_VSRC(207), R_IMM(0)               ; 05d30: v_cmp_lt_i32_e64 s59, v12 /*v780*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 70, S_LIT32, R_VSRC(70), 60, 0, 0xff800000         ; 05d38: v_cndmask_b32_e64 v70 /*v582*/, 0xff800000, v70 /*v582*/, s60
+    G1250_V_CMP_LT_I32_E64 60, R_VSRC(13), R_VSRC(207), R_IMM(0)               ; 05d44: v_cmp_lt_i32_e64 s60, v13 /*v781*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 71, S_LIT32, R_VSRC(71), 61, 0, 0xff800000         ; 05d4c: v_cndmask_b32_e64 v71 /*v583*/, 0xff800000, v71 /*v583*/, s61
+    G1250_V_CMP_LT_I32_E64 61, R_VSRC(14), R_VSRC(207), R_IMM(0)               ; 05d58: v_cmp_lt_i32_e64 s61, v14 /*v782*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 72, S_LIT32, R_VSRC(72), 62, 0, 0xff800000         ; 05d60: v_cndmask_b32_e64 v72 /*v584*/, 0xff800000, v72 /*v584*/, s62
+    G1250_V_CMP_LT_I32_E64 62, R_VSRC(15), R_VSRC(207), R_IMM(0)               ; 05d6c: v_cmp_lt_i32_e64 s62, v15 /*v783*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 73, S_LIT32, R_VSRC(73), 63, 0, 0xff800000         ; 05d74: v_cndmask_b32_e64 v73 /*v585*/, 0xff800000, v73 /*v585*/, s63
+    G1250_V_CMP_LT_I32_E64 63, R_VSRC(16), R_VSRC(207), R_IMM(0)               ; 05d80: v_cmp_lt_i32_e64 s63, v16 /*v784*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 74, S_LIT32, R_VSRC(74), 0, 0, 0xff800000          ; 05d88: v_cndmask_b32_e64 v74 /*v586*/, 0xff800000, v74 /*v586*/, s0
+    G1250_S_SET_VGPR_MSB 0x8b8a                                                ; 05d94: s_set_vgpr_msb 0x8b8a
+    G1250_V_CMP_LT_I32_E64 0, R_VSRC(209), R_VSRC(203), R_IMM(0)               ; 05d98: v_cmp_lt_i32_e64 s0, v209 /*v721*/, v203 /*v715*/
+    G1250_V_CNDMASK_B32_E64 76, S_LIT32, R_VSRC(76), 1, 0, 0xff800000          ; 05da0: v_cndmask_b32_e64 v76 /*v588*/, 0xff800000, v76 /*v588*/, s1
+    G1250_V_CMP_LT_I32_E64 2, R_VSRC(209), R_VSRC(205), R_IMM(0)               ; 05dac: v_cmp_lt_i32_e64 s2, v209 /*v721*/, v205 /*v717*/
+    G1250_V_CNDMASK_B32_E64 77, S_LIT32, R_VSRC(77), 64, 0, 0xff800000         ; 05db4: v_cndmask_b32_e64 v77 /*v589*/, 0xff800000, v77 /*v589*/, s64
+    G1250_V_CMP_LT_I32_E64 1, R_VSRC(209), R_VSRC(206), R_IMM(0)               ; 05dc0: v_cmp_lt_i32_e64 s1, v209 /*v721*/, v206 /*v718*/
+    G1250_S_SET_VGPR_MSB 0x8a44                                                ; 05dc8: s_set_vgpr_msb 0x8a44
+    G1250_V_CNDMASK_B32_E64 179, S_LIT32, R_VSRC(179), 0, 0, 0xff800000        ; 05dcc: v_cndmask_b32_e64 v179 /*v435*/, 0xff800000, v179 /*v435*/, s0
+    G1250_S_SET_VGPR_MSB 0x448a                                                ; 05dd8: s_set_vgpr_msb 0x448a
+    G1250_V_CMP_LT_I32_E64 0, R_VSRC(209), R_VSRC(207), R_IMM(0)               ; 05ddc: v_cmp_lt_i32_e64 s0, v209 /*v721*/, v207 /*v719*/
+    G1250_V_CNDMASK_B32_E64 78, S_LIT32, R_VSRC(78), 3, 0, 0xff800000          ; 05de4: v_cndmask_b32_e64 v78 /*v590*/, 0xff800000, v78 /*v590*/, s3
+    G1250_V_CNDMASK_B32_E64 79, S_LIT32, R_VSRC(79), 4, 0, 0xff800000          ; 05df0: v_cndmask_b32_e64 v79 /*v591*/, 0xff800000, v79 /*v591*/, s4
+    G1250_V_CNDMASK_B32_E64 80, S_LIT32, R_VSRC(80), 5, 0, 0xff800000          ; 05dfc: v_cndmask_b32_e64 v80 /*v592*/, 0xff800000, v80 /*v592*/, s5
+    G1250_V_CNDMASK_B32_E64 81, S_LIT32, R_VSRC(81), 6, 0, 0xff800000          ; 05e08: v_cndmask_b32_e64 v81 /*v593*/, 0xff800000, v81 /*v593*/, s6
+    G1250_V_CNDMASK_B32_E64 82, S_LIT32, R_VSRC(82), 7, 0, 0xff800000          ; 05e14: v_cndmask_b32_e64 v82 /*v594*/, 0xff800000, v82 /*v594*/, s7
+    G1250_S_MOV_B32 7, 67                                                      ; 05e20: s_mov_b32 s7, s67
+    G1250_V_CNDMASK_B32_E64 83, S_LIT32, R_VSRC(83), 8, 0, 0xff800000          ; 05e24: v_cndmask_b32_e64 v83 /*v595*/, 0xff800000, v83 /*v595*/, s8
+    G1250_S_MOV_B32 8, 81                                                      ; 05e30: s_mov_b32 s8, s81
+    G1250_V_CNDMASK_B32_E64 84, S_LIT32, R_VSRC(84), 9, 0, 0xff800000          ; 05e34: v_cndmask_b32_e64 v84 /*v596*/, 0xff800000, v84 /*v596*/, s9
+    G1250_V_CNDMASK_B32_E64 85, S_LIT32, R_VSRC(85), 10, 0, 0xff800000         ; 05e40: v_cndmask_b32_e64 v85 /*v597*/, 0xff800000, v85 /*v597*/, s10
+    G1250_V_CNDMASK_B32_E64 86, S_LIT32, R_VSRC(86), 11, 0, 0xff800000         ; 05e4c: v_cndmask_b32_e64 v86 /*v598*/, 0xff800000, v86 /*v598*/, s11
+    G1250_V_CNDMASK_B32_E64 87, S_LIT32, R_VSRC(87), 12, 0, 0xff800000         ; 05e58: v_cndmask_b32_e64 v87 /*v599*/, 0xff800000, v87 /*v599*/, s12
+    G1250_V_CNDMASK_B32_E64 88, S_LIT32, R_VSRC(88), 13, 0, 0xff800000         ; 05e64: v_cndmask_b32_e64 v88 /*v600*/, 0xff800000, v88 /*v600*/, s13
+    G1250_V_CNDMASK_B32_E64 89, S_LIT32, R_VSRC(89), 14, 0, 0xff800000         ; 05e70: v_cndmask_b32_e64 v89 /*v601*/, 0xff800000, v89 /*v601*/, s14
+    G1250_V_CNDMASK_B32_E64 90, S_LIT32, R_VSRC(90), 15, 0, 0xff800000         ; 05e7c: v_cndmask_b32_e64 v90 /*v602*/, 0xff800000, v90 /*v602*/, s15
+    G1250_V_CNDMASK_B32_E64 91, S_LIT32, R_VSRC(91), 16, 0, 0xff800000         ; 05e88: v_cndmask_b32_e64 v91 /*v603*/, 0xff800000, v91 /*v603*/, s16
+    G1250_V_CNDMASK_B32_E64 92, S_LIT32, R_VSRC(92), 17, 0, 0xff800000         ; 05e94: v_cndmask_b32_e64 v92 /*v604*/, 0xff800000, v92 /*v604*/, s17
+    G1250_V_CNDMASK_B32_E64 93, S_LIT32, R_VSRC(93), 18, 0, 0xff800000         ; 05ea0: v_cndmask_b32_e64 v93 /*v605*/, 0xff800000, v93 /*v605*/, s18
+    G1250_V_CNDMASK_B32_E64 94, S_LIT32, R_VSRC(94), 19, 0, 0xff800000         ; 05eac: v_cndmask_b32_e64 v94 /*v606*/, 0xff800000, v94 /*v606*/, s19
+    G1250_V_CNDMASK_B32_E64 95, S_LIT32, R_VSRC(95), 20, 0, 0xff800000         ; 05eb8: v_cndmask_b32_e64 v95 /*v607*/, 0xff800000, v95 /*v607*/, s20
+    G1250_V_CNDMASK_B32_E64 96, S_LIT32, R_VSRC(96), 21, 0, 0xff800000         ; 05ec4: v_cndmask_b32_e64 v96 /*v608*/, 0xff800000, v96 /*v608*/, s21
+    G1250_V_CNDMASK_B32_E64 97, S_LIT32, R_VSRC(97), 22, 0, 0xff800000         ; 05ed0: v_cndmask_b32_e64 v97 /*v609*/, 0xff800000, v97 /*v609*/, s22
+    G1250_V_CNDMASK_B32_E64 98, S_LIT32, R_VSRC(98), 23, 0, 0xff800000         ; 05edc: v_cndmask_b32_e64 v98 /*v610*/, 0xff800000, v98 /*v610*/, s23
+    G1250_V_CNDMASK_B32_E64 99, S_LIT32, R_VSRC(99), 24, 0, 0xff800000         ; 05ee8: v_cndmask_b32_e64 v99 /*v611*/, 0xff800000, v99 /*v611*/, s24
+    G1250_V_CNDMASK_B32_E64 100, S_LIT32, R_VSRC(100), 25, 0, 0xff800000       ; 05ef4: v_cndmask_b32_e64 v100 /*v612*/, 0xff800000, v100 /*v612*/, s25
+    G1250_V_CNDMASK_B32_E64 101, S_LIT32, R_VSRC(101), 26, 0, 0xff800000       ; 05f00: v_cndmask_b32_e64 v101 /*v613*/, 0xff800000, v101 /*v613*/, s26
+    G1250_V_CNDMASK_B32_E64 102, S_LIT32, R_VSRC(102), 27, 0, 0xff800000       ; 05f0c: v_cndmask_b32_e64 v102 /*v614*/, 0xff800000, v102 /*v614*/, s27
+    G1250_V_CNDMASK_B32_E64 103, S_LIT32, R_VSRC(103), 28, 0, 0xff800000       ; 05f18: v_cndmask_b32_e64 v103 /*v615*/, 0xff800000, v103 /*v615*/, s28
+    G1250_V_CNDMASK_B32_E64 104, S_LIT32, R_VSRC(104), 29, 0, 0xff800000       ; 05f24: v_cndmask_b32_e64 v104 /*v616*/, 0xff800000, v104 /*v616*/, s29
+    G1250_V_CNDMASK_B32_E64 105, S_LIT32, R_VSRC(105), 30, 0, 0xff800000       ; 05f30: v_cndmask_b32_e64 v105 /*v617*/, 0xff800000, v105 /*v617*/, s30
+    G1250_V_CNDMASK_B32_E64 106, S_LIT32, R_VSRC(106), 31, 0, 0xff800000       ; 05f3c: v_cndmask_b32_e64 v106 /*v618*/, 0xff800000, v106 /*v618*/, s31
+    G1250_V_CNDMASK_B32_E64 107, S_LIT32, R_VSRC(107), 33, 0, 0xff800000       ; 05f48: v_cndmask_b32_e64 v107 /*v619*/, 0xff800000, v107 /*v619*/, s33
+    G1250_V_CNDMASK_B32_E64 108, S_LIT32, R_VSRC(108), 34, 0, 0xff800000       ; 05f54: v_cndmask_b32_e64 v108 /*v620*/, 0xff800000, v108 /*v620*/, s34
+    G1250_V_CNDMASK_B32_E64 109, S_LIT32, R_VSRC(109), 35, 0, 0xff800000       ; 05f60: v_cndmask_b32_e64 v109 /*v621*/, 0xff800000, v109 /*v621*/, s35
+    G1250_V_CNDMASK_B32_E64 110, S_LIT32, R_VSRC(110), 36, 0, 0xff800000       ; 05f6c: v_cndmask_b32_e64 v110 /*v622*/, 0xff800000, v110 /*v622*/, s36
+    G1250_V_CNDMASK_B32_E64 111, S_LIT32, R_VSRC(111), 37, 0, 0xff800000       ; 05f78: v_cndmask_b32_e64 v111 /*v623*/, 0xff800000, v111 /*v623*/, s37
+    G1250_V_CNDMASK_B32_E64 112, S_LIT32, R_VSRC(112), 38, 0, 0xff800000       ; 05f84: v_cndmask_b32_e64 v112 /*v624*/, 0xff800000, v112 /*v624*/, s38
+    G1250_V_CNDMASK_B32_E64 113, S_LIT32, R_VSRC(113), 39, 0, 0xff800000       ; 05f90: v_cndmask_b32_e64 v113 /*v625*/, 0xff800000, v113 /*v625*/, s39
+    G1250_V_CNDMASK_B32_E64 114, S_LIT32, R_VSRC(114), 40, 0, 0xff800000       ; 05f9c: v_cndmask_b32_e64 v114 /*v626*/, 0xff800000, v114 /*v626*/, s40
+    G1250_V_CNDMASK_B32_E64 115, S_LIT32, R_VSRC(115), 41, 0, 0xff800000       ; 05fa8: v_cndmask_b32_e64 v115 /*v627*/, 0xff800000, v115 /*v627*/, s41
+    G1250_V_CNDMASK_B32_E64 116, S_LIT32, R_VSRC(116), 42, 0, 0xff800000       ; 05fb4: v_cndmask_b32_e64 v116 /*v628*/, 0xff800000, v116 /*v628*/, s42
+    G1250_V_CNDMASK_B32_E64 117, S_LIT32, R_VSRC(117), 43, 0, 0xff800000       ; 05fc0: v_cndmask_b32_e64 v117 /*v629*/, 0xff800000, v117 /*v629*/, s43
+    G1250_V_CNDMASK_B32_E64 118, S_LIT32, R_VSRC(118), 44, 0, 0xff800000       ; 05fcc: v_cndmask_b32_e64 v118 /*v630*/, 0xff800000, v118 /*v630*/, s44
+    G1250_V_CNDMASK_B32_E64 119, S_LIT32, R_VSRC(119), 45, 0, 0xff800000       ; 05fd8: v_cndmask_b32_e64 v119 /*v631*/, 0xff800000, v119 /*v631*/, s45
+    G1250_V_CNDMASK_B32_E64 120, S_LIT32, R_VSRC(120), 46, 0, 0xff800000       ; 05fe4: v_cndmask_b32_e64 v120 /*v632*/, 0xff800000, v120 /*v632*/, s46
+    G1250_V_CNDMASK_B32_E64 121, S_LIT32, R_VSRC(121), 47, 0, 0xff800000       ; 05ff0: v_cndmask_b32_e64 v121 /*v633*/, 0xff800000, v121 /*v633*/, s47
+    G1250_V_CNDMASK_B32_E64 122, S_LIT32, R_VSRC(122), 48, 0, 0xff800000       ; 05ffc: v_cndmask_b32_e64 v122 /*v634*/, 0xff800000, v122 /*v634*/, s48
+    G1250_V_CNDMASK_B32_E64 123, S_LIT32, R_VSRC(123), 49, 0, 0xff800000       ; 06008: v_cndmask_b32_e64 v123 /*v635*/, 0xff800000, v123 /*v635*/, s49
+    G1250_V_CNDMASK_B32_E64 124, S_LIT32, R_VSRC(124), 50, 0, 0xff800000       ; 06014: v_cndmask_b32_e64 v124 /*v636*/, 0xff800000, v124 /*v636*/, s50
+    G1250_V_CNDMASK_B32_E64 125, S_LIT32, R_VSRC(125), 51, 0, 0xff800000       ; 06020: v_cndmask_b32_e64 v125 /*v637*/, 0xff800000, v125 /*v637*/, s51
+    G1250_V_CNDMASK_B32_E64 126, S_LIT32, R_VSRC(126), 52, 0, 0xff800000       ; 0602c: v_cndmask_b32_e64 v126 /*v638*/, 0xff800000, v126 /*v638*/, s52
+    G1250_V_CNDMASK_B32_E64 127, S_LIT32, R_VSRC(127), 53, 0, 0xff800000       ; 06038: v_cndmask_b32_e64 v127 /*v639*/, 0xff800000, v127 /*v639*/, s53
+    G1250_V_CNDMASK_B32_E64 128, S_LIT32, R_VSRC(128), 54, 0, 0xff800000       ; 06044: v_cndmask_b32_e64 v128 /*v640*/, 0xff800000, v128 /*v640*/, s54
+    G1250_V_CNDMASK_B32_E64 129, S_LIT32, R_VSRC(129), 55, 0, 0xff800000       ; 06050: v_cndmask_b32_e64 v129 /*v641*/, 0xff800000, v129 /*v641*/, s55
+    G1250_V_CNDMASK_B32_E64 130, S_LIT32, R_VSRC(130), 56, 0, 0xff800000       ; 0605c: v_cndmask_b32_e64 v130 /*v642*/, 0xff800000, v130 /*v642*/, s56
+    G1250_V_CNDMASK_B32_E64 131, S_LIT32, R_VSRC(131), 57, 0, 0xff800000       ; 06068: v_cndmask_b32_e64 v131 /*v643*/, 0xff800000, v131 /*v643*/, s57
+    G1250_V_CNDMASK_B32_E64 132, S_LIT32, R_VSRC(132), 58, 0, 0xff800000       ; 06074: v_cndmask_b32_e64 v132 /*v644*/, 0xff800000, v132 /*v644*/, s58
+    G1250_V_CNDMASK_B32_E64 133, S_LIT32, R_VSRC(133), 59, 0, 0xff800000       ; 06080: v_cndmask_b32_e64 v133 /*v645*/, 0xff800000, v133 /*v645*/, s59
+    G1250_V_CNDMASK_B32_E64 134, S_LIT32, R_VSRC(134), 60, 0, 0xff800000       ; 0608c: v_cndmask_b32_e64 v134 /*v646*/, 0xff800000, v134 /*v646*/, s60
+    G1250_V_CNDMASK_B32_E64 135, S_LIT32, R_VSRC(135), 61, 0, 0xff800000       ; 06098: v_cndmask_b32_e64 v135 /*v647*/, 0xff800000, v135 /*v647*/, s61
+    G1250_V_CNDMASK_B32_E64 136, S_LIT32, R_VSRC(136), 62, 0, 0xff800000       ; 060a4: v_cndmask_b32_e64 v136 /*v648*/, 0xff800000, v136 /*v648*/, s62
+    G1250_V_CNDMASK_B32_E64 137, S_LIT32, R_VSRC(137), 63, 0, 0xff800000       ; 060b0: v_cndmask_b32_e64 v137 /*v649*/, 0xff800000, v137 /*v649*/, s63
+    G1250_S_SET_VGPR_MSB 0x8a44                                                ; 060bc: s_set_vgpr_msb 0x8a44
+    G1250_V_CNDMASK_B32_E64 155, S_LIT32, R_VSRC(155), 2, 0, 0xff800000        ; 060c0: v_cndmask_b32_e64 v155 /*v411*/, 0xff800000, v155 /*v411*/, s2
+    G1250_S_SET_VGPR_MSB 0x4488                                                ; 060cc: s_set_vgpr_msb 0x4488
+    G1250_V_CNDMASK_B32_E64 11, S_LIT32, R_VSRC(11), 1, 0, 0xff800000          ; 060d0: v_cndmask_b32_e64 v11 /*v523*/, 0xff800000, v11 /*v523*/, s1
+    G1250_V_CNDMASK_B32_E64 75, S_LIT32, R_VSRC(75), 0, 0, 0xff800000          ; 060dc: v_cndmask_b32_e64 v75 /*v587*/, 0xff800000, v75 /*v587*/, s0
+    G1250_S_SET_VGPR_MSB 0x8800                                                ; 060e8: s_set_vgpr_msb 0x8800
+    G1250_S_BRANCH L_01204                                                     ; 060ec: s_branch 60485
+L_060f0:
+    G1250_S_WAIT_ALU 0xff9b                                                    ; 060f0: s_wait_alu depctr_vm_vsrc(6)
+    G1250_V_DUAL3 VOPD3_MOV_B32, 251, R_F1, 0, 0, VOPD3_MOV_B32, 9, R_IMM(0), 0, 0 ; 060f4: v_dual_mov_b32 v251, 1.0 :: v_dual_mov_b32 v9, 0
+    G1250_S_SET_VGPR_MSB 0x80                                                  ; 06100: s_set_vgpr_msb 0x80
+    G1250_V_DUAL VOPD_MOV_B32, 152, S_LIT32, 0, VOPD_MOV_B32, 153, S_LIT32, 0, 0xff800000 ; 06104: v_dual_mov_b32 v152 /*v664*/, 0xff800000 :: v_dual_mov_b32 v153 /*v665*/, 0xff800000
+    G1250_V_DUAL VOPD_MOV_B32, 150, S_LIT32, 0, VOPD_MOV_B32, 151, S_LIT32, 0, 0xff800000 ; 06110: v_dual_mov_b32 v150 /*v662*/, 0xff800000 :: v_dual_mov_b32 v151 /*v663*/, 0xff800000
+    G1250_S_SET_VGPR_MSB 0x8000                                                ; 0611c: s_set_vgpr_msb 0x8000
+    G1250_V_DUAL VOPD_MOV_B32, 8, R_VSRC(9), 0, VOPD_MOV_B32, 7, R_VSRC(9), 0  ; 06120: v_dual_mov_b32 v8, v9 :: v_dual_mov_b32 v7, v9
+    G1250_V_DUAL VOPD_MOV_B32, 6, R_VSRC(9), 0, VOPD_MOV_B32, 5, R_VSRC(9), 0  ; 06128: v_dual_mov_b32 v6, v9 :: v_dual_mov_b32 v5, v9
+    G1250_V_DUAL VOPD_MOV_B32, 4, R_VSRC(9), 0, VOPD_MOV_B32, 3, R_VSRC(9), 0  ; 06130: v_dual_mov_b32 v4, v9 :: v_dual_mov_b32 v3, v9
+    G1250_V_DUAL VOPD_MOV_B32, 2, R_VSRC(9), 0, VOPD_MOV_B32, 17, R_VSRC(9), 0 ; 06138: v_dual_mov_b32 v2, v9 :: v_dual_mov_b32 v17, v9
+    G1250_V_DUAL VOPD_MOV_B32, 16, R_VSRC(9), 0, VOPD_MOV_B32, 15, R_VSRC(9), 0 ; 06140: v_dual_mov_b32 v16, v9 :: v_dual_mov_b32 v15, v9
+    G1250_V_DUAL VOPD_MOV_B32, 14, R_VSRC(9), 0, VOPD_MOV_B32, 13, R_VSRC(9), 0 ; 06148: v_dual_mov_b32 v14, v9 :: v_dual_mov_b32 v13, v9
+    G1250_V_DUAL VOPD_MOV_B32, 12, R_VSRC(9), 0, VOPD_MOV_B32, 11, R_VSRC(9), 0 ; 06150: v_dual_mov_b32 v12, v9 :: v_dual_mov_b32 v11, v9
+    G1250_V_DUAL VOPD_MOV_B32, 10, R_VSRC(9), 0, VOPD_MOV_B32, 25, R_VSRC(9), 0 ; 06158: v_dual_mov_b32 v10, v9 :: v_dual_mov_b32 v25, v9
+    G1250_V_DUAL VOPD_MOV_B32, 24, R_VSRC(9), 0, VOPD_MOV_B32, 23, R_VSRC(9), 0 ; 06160: v_dual_mov_b32 v24, v9 :: v_dual_mov_b32 v23, v9
+    G1250_V_DUAL VOPD_MOV_B32, 22, R_VSRC(9), 0, VOPD_MOV_B32, 21, R_VSRC(9), 0 ; 06168: v_dual_mov_b32 v22, v9 :: v_dual_mov_b32 v21, v9
+    G1250_V_DUAL VOPD_MOV_B32, 20, R_VSRC(9), 0, VOPD_MOV_B32, 19, R_VSRC(9), 0 ; 06170: v_dual_mov_b32 v20, v9 :: v_dual_mov_b32 v19, v9
+    G1250_V_DUAL VOPD_MOV_B32, 18, R_VSRC(9), 0, VOPD_MOV_B32, 33, R_VSRC(9), 0 ; 06178: v_dual_mov_b32 v18, v9 :: v_dual_mov_b32 v33, v9
+    G1250_V_DUAL VOPD_MOV_B32, 32, R_VSRC(9), 0, VOPD_MOV_B32, 31, R_VSRC(9), 0 ; 06180: v_dual_mov_b32 v32, v9 :: v_dual_mov_b32 v31, v9
+    G1250_V_DUAL VOPD_MOV_B32, 30, R_VSRC(9), 0, VOPD_MOV_B32, 29, R_VSRC(9), 0 ; 06188: v_dual_mov_b32 v30, v9 :: v_dual_mov_b32 v29, v9
+    G1250_V_DUAL VOPD_MOV_B32, 28, R_VSRC(9), 0, VOPD_MOV_B32, 27, R_VSRC(9), 0 ; 06190: v_dual_mov_b32 v28, v9 :: v_dual_mov_b32 v27, v9
+    G1250_V_DUAL VOPD_MOV_B32, 26, R_VSRC(9), 0, VOPD_MOV_B32, 41, R_VSRC(9), 0 ; 06198: v_dual_mov_b32 v26, v9 :: v_dual_mov_b32 v41, v9
+    G1250_V_DUAL VOPD_MOV_B32, 40, R_VSRC(9), 0, VOPD_MOV_B32, 39, R_VSRC(9), 0 ; 061a0: v_dual_mov_b32 v40, v9 :: v_dual_mov_b32 v39, v9
+    G1250_V_DUAL VOPD_MOV_B32, 38, R_VSRC(9), 0, VOPD_MOV_B32, 37, R_VSRC(9), 0 ; 061a8: v_dual_mov_b32 v38, v9 :: v_dual_mov_b32 v37, v9
+    G1250_V_DUAL VOPD_MOV_B32, 36, R_VSRC(9), 0, VOPD_MOV_B32, 35, R_VSRC(9), 0 ; 061b0: v_dual_mov_b32 v36, v9 :: v_dual_mov_b32 v35, v9
+    G1250_V_DUAL VOPD_MOV_B32, 34, R_VSRC(9), 0, VOPD_MOV_B32, 49, R_VSRC(9), 0 ; 061b8: v_dual_mov_b32 v34, v9 :: v_dual_mov_b32 v49, v9
+    G1250_V_DUAL VOPD_MOV_B32, 48, R_VSRC(9), 0, VOPD_MOV_B32, 47, R_VSRC(9), 0 ; 061c0: v_dual_mov_b32 v48, v9 :: v_dual_mov_b32 v47, v9
+    G1250_V_DUAL VOPD_MOV_B32, 46, R_VSRC(9), 0, VOPD_MOV_B32, 45, R_VSRC(9), 0 ; 061c8: v_dual_mov_b32 v46, v9 :: v_dual_mov_b32 v45, v9
+    G1250_V_DUAL VOPD_MOV_B32, 44, R_VSRC(9), 0, VOPD_MOV_B32, 43, R_VSRC(9), 0 ; 061d0: v_dual_mov_b32 v44, v9 :: v_dual_mov_b32 v43, v9
+    G1250_V_DUAL VOPD_MOV_B32, 42, R_VSRC(9), 0, VOPD_MOV_B32, 57, R_VSRC(9), 0 ; 061d8: v_dual_mov_b32 v42, v9 :: v_dual_mov_b32 v57, v9
+    G1250_V_DUAL VOPD_MOV_B32, 56, R_VSRC(9), 0, VOPD_MOV_B32, 55, R_VSRC(9), 0 ; 061e0: v_dual_mov_b32 v56, v9 :: v_dual_mov_b32 v55, v9
+    G1250_V_DUAL VOPD_MOV_B32, 54, R_VSRC(9), 0, VOPD_MOV_B32, 53, R_VSRC(9), 0 ; 061e8: v_dual_mov_b32 v54, v9 :: v_dual_mov_b32 v53, v9
+    G1250_V_DUAL VOPD_MOV_B32, 52, R_VSRC(9), 0, VOPD_MOV_B32, 51, R_VSRC(9), 0 ; 061f0: v_dual_mov_b32 v52, v9 :: v_dual_mov_b32 v51, v9
+    G1250_V_DUAL VOPD_MOV_B32, 50, R_VSRC(9), 0, VOPD_MOV_B32, 65, R_VSRC(9), 0 ; 061f8: v_dual_mov_b32 v50, v9 :: v_dual_mov_b32 v65, v9
+    G1250_V_DUAL VOPD_MOV_B32, 64, R_VSRC(9), 0, VOPD_MOV_B32, 63, R_VSRC(9), 0 ; 06200: v_dual_mov_b32 v64, v9 :: v_dual_mov_b32 v63, v9
+    G1250_V_DUAL VOPD_MOV_B32, 62, R_VSRC(9), 0, VOPD_MOV_B32, 61, R_VSRC(9), 0 ; 06208: v_dual_mov_b32 v62, v9 :: v_dual_mov_b32 v61, v9
+    G1250_V_DUAL VOPD_MOV_B32, 60, R_VSRC(9), 0, VOPD_MOV_B32, 59, R_VSRC(9), 0 ; 06210: v_dual_mov_b32 v60, v9 :: v_dual_mov_b32 v59, v9
+    G1250_V_MOV_B32_E32 58, R_VSRC(9)                                          ; 06218: v_mov_b32_e32 v58, v9
+    G1250_S_SET_VGPR_MSB 0x40                                                  ; 0621c: s_set_vgpr_msb 64
+    G1250_V_DUAL VOPD_MOV_B32, 9, R_VSRC(9), 0, VOPD_MOV_B32, 8, R_VSRC(9), 0  ; 06220: v_dual_mov_b32 v9 /*v265*/, v9 :: v_dual_mov_b32 v8 /*v264*/, v9
+    G1250_V_DUAL VOPD_MOV_B32, 7, R_VSRC(9), 0, VOPD_MOV_B32, 6, R_VSRC(9), 0  ; 06228: v_dual_mov_b32 v7 /*v263*/, v9 :: v_dual_mov_b32 v6 /*v262*/, v9
+    G1250_V_DUAL VOPD_MOV_B32, 5, R_VSRC(9), 0, VOPD_MOV_B32, 4, R_VSRC(9), 0  ; 06230: v_dual_mov_b32 v5 /*v261*/, v9 :: v_dual_mov_b32 v4 /*v260*/, v9
+    G1250_V_DUAL VOPD_MOV_B32, 3, R_VSRC(9), 0, VOPD_MOV_B32, 2, R_VSRC(9), 0  ; 06238: v_dual_mov_b32 v3 /*v259*/, v9 :: v_dual_mov_b32 v2 /*v258*/, v9
+    G1250_S_SET_VGPR_MSB 0x4000                                                ; 06240: s_set_vgpr_msb 0x4000
+    G1250_V_DUAL VOPD_MOV_B32, 241, R_VSRC(9), 0, VOPD_MOV_B32, 240, R_VSRC(9), 0 ; 06244: v_dual_mov_b32 v241, v9 :: v_dual_mov_b32 v240, v9
+    G1250_V_DUAL VOPD_MOV_B32, 239, R_VSRC(9), 0, VOPD_MOV_B32, 238, R_VSRC(9), 0 ; 0624c: v_dual_mov_b32 v239, v9 :: v_dual_mov_b32 v238, v9
+    G1250_V_DUAL VOPD_MOV_B32, 237, R_VSRC(9), 0, VOPD_MOV_B32, 236, R_VSRC(9), 0 ; 06254: v_dual_mov_b32 v237, v9 :: v_dual_mov_b32 v236, v9
+    G1250_V_DUAL VOPD_MOV_B32, 235, R_VSRC(9), 0, VOPD_MOV_B32, 234, R_VSRC(9), 0 ; 0625c: v_dual_mov_b32 v235, v9 :: v_dual_mov_b32 v234, v9
+    G1250_V_DUAL VOPD_MOV_B32, 225, R_VSRC(9), 0, VOPD_MOV_B32, 224, R_VSRC(9), 0 ; 06264: v_dual_mov_b32 v225, v9 :: v_dual_mov_b32 v224, v9
+    G1250_V_DUAL VOPD_MOV_B32, 223, R_VSRC(9), 0, VOPD_MOV_B32, 222, R_VSRC(9), 0 ; 0626c: v_dual_mov_b32 v223, v9 :: v_dual_mov_b32 v222, v9
+    G1250_V_DUAL VOPD_MOV_B32, 221, R_VSRC(9), 0, VOPD_MOV_B32, 220, R_VSRC(9), 0 ; 06274: v_dual_mov_b32 v221, v9 :: v_dual_mov_b32 v220, v9
+    G1250_V_DUAL VOPD_MOV_B32, 219, R_VSRC(9), 0, VOPD_MOV_B32, 218, R_VSRC(9), 0 ; 0627c: v_dual_mov_b32 v219, v9 :: v_dual_mov_b32 v218, v9
+    G1250_V_DUAL VOPD_MOV_B32, 209, R_VSRC(9), 0, VOPD_MOV_B32, 208, R_VSRC(9), 0 ; 06284: v_dual_mov_b32 v209, v9 :: v_dual_mov_b32 v208, v9
+    G1250_V_DUAL VOPD_MOV_B32, 207, R_VSRC(9), 0, VOPD_MOV_B32, 206, R_VSRC(9), 0 ; 0628c: v_dual_mov_b32 v207, v9 :: v_dual_mov_b32 v206, v9
+    G1250_V_DUAL VOPD_MOV_B32, 205, R_VSRC(9), 0, VOPD_MOV_B32, 204, R_VSRC(9), 0 ; 06294: v_dual_mov_b32 v205, v9 :: v_dual_mov_b32 v204, v9
+    G1250_V_DUAL VOPD_MOV_B32, 203, R_VSRC(9), 0, VOPD_MOV_B32, 202, R_VSRC(9), 0 ; 0629c: v_dual_mov_b32 v203, v9 :: v_dual_mov_b32 v202, v9
+    G1250_V_DUAL VOPD_MOV_B32, 193, R_VSRC(9), 0, VOPD_MOV_B32, 192, R_VSRC(9), 0 ; 062a4: v_dual_mov_b32 v193, v9 :: v_dual_mov_b32 v192, v9
+    G1250_V_DUAL VOPD_MOV_B32, 191, R_VSRC(9), 0, VOPD_MOV_B32, 190, R_VSRC(9), 0 ; 062ac: v_dual_mov_b32 v191, v9 :: v_dual_mov_b32 v190, v9
+    G1250_V_DUAL VOPD_MOV_B32, 189, R_VSRC(9), 0, VOPD_MOV_B32, 188, R_VSRC(9), 0 ; 062b4: v_dual_mov_b32 v189, v9 :: v_dual_mov_b32 v188, v9
+    G1250_V_DUAL VOPD_MOV_B32, 187, R_VSRC(9), 0, VOPD_MOV_B32, 186, R_VSRC(9), 0 ; 062bc: v_dual_mov_b32 v187, v9 :: v_dual_mov_b32 v186, v9
+    G1250_V_DUAL VOPD_MOV_B32, 177, R_VSRC(9), 0, VOPD_MOV_B32, 176, R_VSRC(9), 0 ; 062c4: v_dual_mov_b32 v177, v9 :: v_dual_mov_b32 v176, v9
+    G1250_V_DUAL VOPD_MOV_B32, 175, R_VSRC(9), 0, VOPD_MOV_B32, 174, R_VSRC(9), 0 ; 062cc: v_dual_mov_b32 v175, v9 :: v_dual_mov_b32 v174, v9
+    G1250_V_DUAL VOPD_MOV_B32, 173, R_VSRC(9), 0, VOPD_MOV_B32, 172, R_VSRC(9), 0 ; 062d4: v_dual_mov_b32 v173, v9 :: v_dual_mov_b32 v172, v9
+    G1250_V_DUAL VOPD_MOV_B32, 171, R_VSRC(9), 0, VOPD_MOV_B32, 170, R_VSRC(9), 0 ; 062dc: v_dual_mov_b32 v171, v9 :: v_dual_mov_b32 v170, v9
+    G1250_V_DUAL VOPD_MOV_B32, 161, R_VSRC(9), 0, VOPD_MOV_B32, 160, R_VSRC(9), 0 ; 062e4: v_dual_mov_b32 v161, v9 :: v_dual_mov_b32 v160, v9
+    G1250_V_DUAL VOPD_MOV_B32, 159, R_VSRC(9), 0, VOPD_MOV_B32, 158, R_VSRC(9), 0 ; 062ec: v_dual_mov_b32 v159, v9 :: v_dual_mov_b32 v158, v9
+    G1250_V_DUAL VOPD_MOV_B32, 157, R_VSRC(9), 0, VOPD_MOV_B32, 156, R_VSRC(9), 0 ; 062f4: v_dual_mov_b32 v157, v9 :: v_dual_mov_b32 v156, v9
+    G1250_V_DUAL VOPD_MOV_B32, 155, R_VSRC(9), 0, VOPD_MOV_B32, 154, R_VSRC(9), 0 ; 062fc: v_dual_mov_b32 v155, v9 :: v_dual_mov_b32 v154, v9
+    G1250_V_DUAL VOPD_MOV_B32, 145, R_VSRC(9), 0, VOPD_MOV_B32, 144, R_VSRC(9), 0 ; 06304: v_dual_mov_b32 v145, v9 :: v_dual_mov_b32 v144, v9
+    G1250_V_DUAL VOPD_MOV_B32, 143, R_VSRC(9), 0, VOPD_MOV_B32, 142, R_VSRC(9), 0 ; 0630c: v_dual_mov_b32 v143, v9 :: v_dual_mov_b32 v142, v9
+    G1250_V_DUAL VOPD_MOV_B32, 141, R_VSRC(9), 0, VOPD_MOV_B32, 140, R_VSRC(9), 0 ; 06314: v_dual_mov_b32 v141, v9 :: v_dual_mov_b32 v140, v9
+    G1250_V_DUAL VOPD_MOV_B32, 139, R_VSRC(9), 0, VOPD_MOV_B32, 138, R_VSRC(9), 0 ; 0631c: v_dual_mov_b32 v139, v9 :: v_dual_mov_b32 v138, v9
+    G1250_V_DUAL VOPD_MOV_B32, 129, R_VSRC(9), 0, VOPD_MOV_B32, 128, R_VSRC(9), 0 ; 06324: v_dual_mov_b32 v129, v9 :: v_dual_mov_b32 v128, v9
+    G1250_V_DUAL VOPD_MOV_B32, 127, R_VSRC(9), 0, VOPD_MOV_B32, 126, R_VSRC(9), 0 ; 0632c: v_dual_mov_b32 v127, v9 :: v_dual_mov_b32 v126, v9
+    G1250_V_DUAL VOPD_MOV_B32, 125, R_VSRC(9), 0, VOPD_MOV_B32, 124, R_VSRC(9), 0 ; 06334: v_dual_mov_b32 v125, v9 :: v_dual_mov_b32 v124, v9
+    G1250_V_DUAL VOPD_MOV_B32, 123, R_VSRC(9), 0, VOPD_MOV_B32, 122, R_VSRC(9), 0 ; 0633c: v_dual_mov_b32 v123, v9 :: v_dual_mov_b32 v122, v9
+    G1250_V_DUAL VOPD_MOV_B32, 121, R_VSRC(9), 0, VOPD_MOV_B32, 120, R_VSRC(9), 0 ; 06344: v_dual_mov_b32 v121, v9 :: v_dual_mov_b32 v120, v9
+    G1250_V_DUAL VOPD_MOV_B32, 119, R_VSRC(9), 0, VOPD_MOV_B32, 118, R_VSRC(9), 0 ; 0634c: v_dual_mov_b32 v119, v9 :: v_dual_mov_b32 v118, v9
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06354: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_DUAL VOPD_MOV_B32, 117, R_VSRC(9), 0, VOPD_MOV_B32, 116, R_VSRC(9), 0 ; 06358: v_dual_mov_b32 v117, v9 :: v_dual_mov_b32 v116, v9
+    G1250_V_DUAL VOPD_MOV_B32, 115, R_VSRC(9), 0, VOPD_MOV_B32, 114, R_VSRC(9), 0 ; 06360: v_dual_mov_b32 v115, v9 :: v_dual_mov_b32 v114, v9
+    G1250_V_DUAL VOPD_MOV_B32, 113, R_VSRC(9), 0, VOPD_MOV_B32, 112, R_VSRC(9), 0 ; 06368: v_dual_mov_b32 v113, v9 :: v_dual_mov_b32 v112, v9
+    G1250_V_DUAL VOPD_MOV_B32, 111, R_VSRC(9), 0, VOPD_MOV_B32, 110, R_VSRC(9), 0 ; 06370: v_dual_mov_b32 v111, v9 :: v_dual_mov_b32 v110, v9
+    G1250_V_DUAL VOPD_MOV_B32, 109, R_VSRC(9), 0, VOPD_MOV_B32, 108, R_VSRC(9), 0 ; 06378: v_dual_mov_b32 v109, v9 :: v_dual_mov_b32 v108, v9
+    G1250_V_DUAL VOPD_MOV_B32, 107, R_VSRC(9), 0, VOPD_MOV_B32, 106, R_VSRC(9), 0 ; 06380: v_dual_mov_b32 v107, v9 :: v_dual_mov_b32 v106, v9
+    G1250_V_DUAL VOPD_MOV_B32, 105, R_VSRC(9), 0, VOPD_MOV_B32, 104, R_VSRC(9), 0 ; 06388: v_dual_mov_b32 v105, v9 :: v_dual_mov_b32 v104, v9
+    G1250_V_DUAL VOPD_MOV_B32, 103, R_VSRC(9), 0, VOPD_MOV_B32, 102, R_VSRC(9), 0 ; 06390: v_dual_mov_b32 v103, v9 :: v_dual_mov_b32 v102, v9
+    G1250_V_DUAL VOPD_MOV_B32, 101, R_VSRC(9), 0, VOPD_MOV_B32, 100, R_VSRC(9), 0 ; 06398: v_dual_mov_b32 v101, v9 :: v_dual_mov_b32 v100, v9
+    G1250_V_DUAL VOPD_MOV_B32, 99, R_VSRC(9), 0, VOPD_MOV_B32, 98, R_VSRC(9), 0 ; 063a0: v_dual_mov_b32 v99, v9 :: v_dual_mov_b32 v98, v9
+    G1250_V_DUAL VOPD_MOV_B32, 97, R_VSRC(9), 0, VOPD_MOV_B32, 96, R_VSRC(9), 0 ; 063a8: v_dual_mov_b32 v97, v9 :: v_dual_mov_b32 v96, v9
+    G1250_V_DUAL VOPD_MOV_B32, 95, R_VSRC(9), 0, VOPD_MOV_B32, 94, R_VSRC(9), 0 ; 063b0: v_dual_mov_b32 v95, v9 :: v_dual_mov_b32 v94, v9
+    G1250_V_DUAL VOPD_MOV_B32, 93, R_VSRC(9), 0, VOPD_MOV_B32, 92, R_VSRC(9), 0 ; 063b8: v_dual_mov_b32 v93, v9 :: v_dual_mov_b32 v92, v9
+    G1250_V_DUAL VOPD_MOV_B32, 91, R_VSRC(9), 0, VOPD_MOV_B32, 90, R_VSRC(9), 0 ; 063c0: v_dual_mov_b32 v91, v9 :: v_dual_mov_b32 v90, v9
+    G1250_V_DUAL VOPD_MOV_B32, 89, R_VSRC(9), 0, VOPD_MOV_B32, 88, R_VSRC(9), 0 ; 063c8: v_dual_mov_b32 v89, v9 :: v_dual_mov_b32 v88, v9
+    G1250_V_DUAL VOPD_MOV_B32, 87, R_VSRC(9), 0, VOPD_MOV_B32, 86, R_VSRC(9), 0 ; 063d0: v_dual_mov_b32 v87, v9 :: v_dual_mov_b32 v86, v9
+    G1250_V_DUAL VOPD_MOV_B32, 85, R_VSRC(9), 0, VOPD_MOV_B32, 84, R_VSRC(9), 0 ; 063d8: v_dual_mov_b32 v85, v9 :: v_dual_mov_b32 v84, v9
+    G1250_V_DUAL VOPD_MOV_B32, 83, R_VSRC(9), 0, VOPD_MOV_B32, 82, R_VSRC(9), 0 ; 063e0: v_dual_mov_b32 v83, v9 :: v_dual_mov_b32 v82, v9
+    G1250_V_DUAL VOPD_MOV_B32, 81, R_VSRC(9), 0, VOPD_MOV_B32, 80, R_VSRC(9), 0 ; 063e8: v_dual_mov_b32 v81, v9 :: v_dual_mov_b32 v80, v9
+    G1250_V_DUAL VOPD_MOV_B32, 79, R_VSRC(9), 0, VOPD_MOV_B32, 78, R_VSRC(9), 0 ; 063f0: v_dual_mov_b32 v79, v9 :: v_dual_mov_b32 v78, v9
+    G1250_V_DUAL VOPD_MOV_B32, 77, R_VSRC(9), 0, VOPD_MOV_B32, 76, R_VSRC(9), 0 ; 063f8: v_dual_mov_b32 v77, v9 :: v_dual_mov_b32 v76, v9
+    G1250_V_DUAL VOPD_MOV_B32, 75, R_VSRC(9), 0, VOPD_MOV_B32, 74, R_VSRC(9), 0 ; 06400: v_dual_mov_b32 v75, v9 :: v_dual_mov_b32 v74, v9
+    G1250_V_DUAL VOPD_MOV_B32, 73, R_VSRC(9), 0, VOPD_MOV_B32, 72, R_VSRC(9), 0 ; 06408: v_dual_mov_b32 v73, v9 :: v_dual_mov_b32 v72, v9
+    G1250_V_DUAL VOPD_MOV_B32, 71, R_VSRC(9), 0, VOPD_MOV_B32, 70, R_VSRC(9), 0 ; 06410: v_dual_mov_b32 v71, v9 :: v_dual_mov_b32 v70, v9
+    G1250_V_DUAL VOPD_MOV_B32, 69, R_VSRC(9), 0, VOPD_MOV_B32, 68, R_VSRC(9), 0 ; 06418: v_dual_mov_b32 v69, v9 :: v_dual_mov_b32 v68, v9
+    G1250_V_DUAL VOPD_MOV_B32, 67, R_VSRC(9), 0, VOPD_MOV_B32, 66, R_VSRC(9), 0 ; 06420: v_dual_mov_b32 v67, v9 :: v_dual_mov_b32 v66, v9
+    G1250_V_DUAL VOPD_MOV_B32, 137, R_VSRC(9), 0, VOPD_MOV_B32, 136, R_VSRC(9), 0 ; 06428: v_dual_mov_b32 v137, v9 :: v_dual_mov_b32 v136, v9
+    G1250_V_DUAL VOPD_MOV_B32, 135, R_VSRC(9), 0, VOPD_MOV_B32, 134, R_VSRC(9), 0 ; 06430: v_dual_mov_b32 v135, v9 :: v_dual_mov_b32 v134, v9
+    G1250_V_DUAL VOPD_MOV_B32, 133, R_VSRC(9), 0, VOPD_MOV_B32, 132, R_VSRC(9), 0 ; 06438: v_dual_mov_b32 v133, v9 :: v_dual_mov_b32 v132, v9
+    G1250_V_DUAL VOPD_MOV_B32, 131, R_VSRC(9), 0, VOPD_MOV_B32, 130, R_VSRC(9), 0 ; 06440: v_dual_mov_b32 v131, v9 :: v_dual_mov_b32 v130, v9
+    G1250_V_DUAL VOPD_MOV_B32, 153, R_VSRC(9), 0, VOPD_MOV_B32, 152, R_VSRC(9), 0 ; 06448: v_dual_mov_b32 v153, v9 :: v_dual_mov_b32 v152, v9
+    G1250_V_DUAL VOPD_MOV_B32, 151, R_VSRC(9), 0, VOPD_MOV_B32, 150, R_VSRC(9), 0 ; 06450: v_dual_mov_b32 v151, v9 :: v_dual_mov_b32 v150, v9
+    G1250_V_DUAL VOPD_MOV_B32, 149, R_VSRC(9), 0, VOPD_MOV_B32, 148, R_VSRC(9), 0 ; 06458: v_dual_mov_b32 v149, v9 :: v_dual_mov_b32 v148, v9
+    G1250_V_DUAL VOPD_MOV_B32, 147, R_VSRC(9), 0, VOPD_MOV_B32, 146, R_VSRC(9), 0 ; 06460: v_dual_mov_b32 v147, v9 :: v_dual_mov_b32 v146, v9
+    G1250_V_DUAL VOPD_MOV_B32, 169, R_VSRC(9), 0, VOPD_MOV_B32, 168, R_VSRC(9), 0 ; 06468: v_dual_mov_b32 v169, v9 :: v_dual_mov_b32 v168, v9
+    G1250_V_DUAL VOPD_MOV_B32, 167, R_VSRC(9), 0, VOPD_MOV_B32, 166, R_VSRC(9), 0 ; 06470: v_dual_mov_b32 v167, v9 :: v_dual_mov_b32 v166, v9
+    G1250_V_DUAL VOPD_MOV_B32, 165, R_VSRC(9), 0, VOPD_MOV_B32, 164, R_VSRC(9), 0 ; 06478: v_dual_mov_b32 v165, v9 :: v_dual_mov_b32 v164, v9
+    G1250_V_DUAL VOPD_MOV_B32, 163, R_VSRC(9), 0, VOPD_MOV_B32, 162, R_VSRC(9), 0 ; 06480: v_dual_mov_b32 v163, v9 :: v_dual_mov_b32 v162, v9
+    G1250_V_DUAL VOPD_MOV_B32, 185, R_VSRC(9), 0, VOPD_MOV_B32, 184, R_VSRC(9), 0 ; 06488: v_dual_mov_b32 v185, v9 :: v_dual_mov_b32 v184, v9
+    G1250_V_DUAL VOPD_MOV_B32, 183, R_VSRC(9), 0, VOPD_MOV_B32, 182, R_VSRC(9), 0 ; 06490: v_dual_mov_b32 v183, v9 :: v_dual_mov_b32 v182, v9
+    G1250_V_DUAL VOPD_MOV_B32, 181, R_VSRC(9), 0, VOPD_MOV_B32, 180, R_VSRC(9), 0 ; 06498: v_dual_mov_b32 v181, v9 :: v_dual_mov_b32 v180, v9
+    G1250_V_DUAL VOPD_MOV_B32, 179, R_VSRC(9), 0, VOPD_MOV_B32, 178, R_VSRC(9), 0 ; 064a0: v_dual_mov_b32 v179, v9 :: v_dual_mov_b32 v178, v9
+    G1250_V_DUAL VOPD_MOV_B32, 201, R_VSRC(9), 0, VOPD_MOV_B32, 200, R_VSRC(9), 0 ; 064a8: v_dual_mov_b32 v201, v9 :: v_dual_mov_b32 v200, v9
+    G1250_V_DUAL VOPD_MOV_B32, 199, R_VSRC(9), 0, VOPD_MOV_B32, 198, R_VSRC(9), 0 ; 064b0: v_dual_mov_b32 v199, v9 :: v_dual_mov_b32 v198, v9
+    G1250_V_DUAL VOPD_MOV_B32, 197, R_VSRC(9), 0, VOPD_MOV_B32, 196, R_VSRC(9), 0 ; 064b8: v_dual_mov_b32 v197, v9 :: v_dual_mov_b32 v196, v9
+    G1250_V_DUAL VOPD_MOV_B32, 195, R_VSRC(9), 0, VOPD_MOV_B32, 194, R_VSRC(9), 0 ; 064c0: v_dual_mov_b32 v195, v9 :: v_dual_mov_b32 v194, v9
+    G1250_V_DUAL VOPD_MOV_B32, 217, R_VSRC(9), 0, VOPD_MOV_B32, 216, R_VSRC(9), 0 ; 064c8: v_dual_mov_b32 v217, v9 :: v_dual_mov_b32 v216, v9
+    G1250_V_DUAL VOPD_MOV_B32, 215, R_VSRC(9), 0, VOPD_MOV_B32, 214, R_VSRC(9), 0 ; 064d0: v_dual_mov_b32 v215, v9 :: v_dual_mov_b32 v214, v9
+    G1250_V_DUAL VOPD_MOV_B32, 213, R_VSRC(9), 0, VOPD_MOV_B32, 212, R_VSRC(9), 0 ; 064d8: v_dual_mov_b32 v213, v9 :: v_dual_mov_b32 v212, v9
+    G1250_V_DUAL VOPD_MOV_B32, 211, R_VSRC(9), 0, VOPD_MOV_B32, 210, R_VSRC(9), 0 ; 064e0: v_dual_mov_b32 v211, v9 :: v_dual_mov_b32 v210, v9
+    G1250_V_DUAL VOPD_MOV_B32, 233, R_VSRC(9), 0, VOPD_MOV_B32, 232, R_VSRC(9), 0 ; 064e8: v_dual_mov_b32 v233, v9 :: v_dual_mov_b32 v232, v9
+    G1250_V_DUAL VOPD_MOV_B32, 231, R_VSRC(9), 0, VOPD_MOV_B32, 230, R_VSRC(9), 0 ; 064f0: v_dual_mov_b32 v231, v9 :: v_dual_mov_b32 v230, v9
+    G1250_V_DUAL VOPD_MOV_B32, 229, R_VSRC(9), 0, VOPD_MOV_B32, 228, R_VSRC(9), 0 ; 064f8: v_dual_mov_b32 v229, v9 :: v_dual_mov_b32 v228, v9
+    G1250_V_DUAL VOPD_MOV_B32, 227, R_VSRC(9), 0, VOPD_MOV_B32, 226, R_VSRC(9), 0 ; 06500: v_dual_mov_b32 v227, v9 :: v_dual_mov_b32 v226, v9
+    G1250_V_DUAL VOPD_MOV_B32, 249, R_VSRC(9), 0, VOPD_MOV_B32, 248, R_VSRC(9), 0 ; 06508: v_dual_mov_b32 v249, v9 :: v_dual_mov_b32 v248, v9
+    G1250_V_DUAL VOPD_MOV_B32, 247, R_VSRC(9), 0, VOPD_MOV_B32, 246, R_VSRC(9), 0 ; 06510: v_dual_mov_b32 v247, v9 :: v_dual_mov_b32 v246, v9
+    G1250_V_DUAL VOPD_MOV_B32, 245, R_VSRC(9), 0, VOPD_MOV_B32, 244, R_VSRC(9), 0 ; 06518: v_dual_mov_b32 v245, v9 :: v_dual_mov_b32 v244, v9
+    G1250_V_DUAL VOPD_MOV_B32, 243, R_VSRC(9), 0, VOPD_MOV_B32, 242, R_VSRC(9), 0 ; 06520: v_dual_mov_b32 v243, v9 :: v_dual_mov_b32 v242, v9
+    G1250_V_DUAL VOPD_MOV_B32, 250, R_VSRC(251), 0, VOPD_MOV_B32, 253, R_VSRC(251), 0 ; 06528: v_dual_mov_b32 v250, v251 :: v_dual_mov_b32 v253, v251
+    G1250_V_MOV_B32_E32 252, R_VSRC(251)                                       ; 06530: v_mov_b32_e32 v252, v251
+    G1250_S_BRANCH L_06570                                                     ; 06534: s_branch 14
+L_06538:
+    G1250_S_SET_VGPR_MSB 0x42                                                  ; 06538: s_set_vgpr_msb 0x42
+    G1250_V_MOV_B32_E32 138, R_VSRC(155)                                       ; 0653c: v_mov_b32_e32 v138 /*v394*/, v155 /*v667*/
+    G1250_S_SET_VGPR_MSB 0x4201                                                ; 06540: s_set_vgpr_msb 0x4201
+    G1250_V_READLANE_B32 22, R_VSRC(0), R_IMM(4), R_IMM(0)                     ; 06544: v_readlane_b32 s22, v0 /*v256*/, 4
+    G1250_V_READLANE_B32 24, R_VSRC(0), R_IMM(2), R_IMM(0)                     ; 0654c: v_readlane_b32 s24, v0 /*v256*/, 2
+    G1250_V_READLANE_B32 25, R_VSRC(0), R_IMM(3), R_IMM(0)                     ; 06554: v_readlane_b32 s25, v0 /*v256*/, 3
+    G1250_V_READLANE_B32 23, R_VSRC(0), R_IMM(1), R_IMM(0)                     ; 0655c: v_readlane_b32 s23, v0 /*v256*/, 1
+    G1250_V_READLANE_B32 25, R_VSRC(0), R_IMM(0), R_IMM(0)                     ; 06564: v_readlane_b32 s25, v0 /*v256*/, 0
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 0656c: s_set_vgpr_msb 0x100
+L_06570:
+    G1250_S_WAIT_TENSORCNT 0x0                                                 ; 06570: s_wait_tensorcnt 0x0
+    G1250_S_SET_VGPR_MSB 0x48                                                  ; 06574: s_set_vgpr_msb 0x48
+    G1250_V_ADD_NC_U32_E32 10, 25, 154                                         ; 06578: v_add_nc_u32_e32 v10 /*v266*/, s25, v154 /*v666*/
+    G1250_V_AND_OR_B32 12, R_VSRC(0), R_IMM(7), 23                             ; 0657c: v_and_or_b32 v12 /*v268*/, v0, 7, s23
+    G1250_S_SET_VGPR_MSB 0x4804                                                ; 06584: s_set_vgpr_msb 0x4804
+    G1250_V_ADD_NC_U32_E32 0, R_IMM(2), 10                                     ; 06588: v_add_nc_u32_e32 v0, 2, v10 /*v266*/
+    G1250_S_SET_VGPR_MSB 0x444                                                 ; 0658c: s_set_vgpr_msb 0x444
+    G1250_V_DUAL3 VOPD3_ADD_NC_U32, 11, R_IMM(4), 10, 0, VOPD3_LSHLREV_B32, 13, R_IMM(13), 12, 0 ; 06590: v_dual_add_nc_u32 v11 /*v267*/, 4, v10 /*v266*/ :: v_dual_lshlrev_b32 v13 /*v269*/, 13, v12 /*v268*/
+    G1250_S_MOV_B32 25, 24                                                     ; 0659c: s_mov_b32 s25, s24
+    G1250_S_LSHL_B32 1, 22, R_IMM(7)                                           ; 065a0: s_lshl_b32 s1, s22, 7
+    G1250_S_AND_B32 0, S_VCC_LO, S_EXEC_LO                                     ; 065a4: s_and_b32 s0, vcc_lo, exec_lo
+    G1250_S_CSELECT_B32 0, R_IMM(1), R_IMM(0)                                  ; 065a8: s_cselect_b32 s0, 1, 0
+    G1250_S_CMP_LG_U32 0, R_IMM(1)                                             ; 065ac: s_cmp_lg_u32 s0, 1
+    G1250_S_SET_VGPR_MSB 0x4400                                                ; 065b0: s_set_vgpr_msb 0x4400
+    G1250_S_CBRANCH_SCC1 L_0715c                                               ; 065b4: s_cbranch_scc1 745
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 065b8: s_set_vgpr_msb 0x44
+    G1250_V_DUAL3 VOPD3_LSHLREV_B32, 16, R_IMM(17), 11, 0, VOPD3_LSHLREV_B32, 17, R_IMM(17), 10, 0 ; 065bc: v_dual_lshlrev_b32 v16 /*v272*/, 17, v11 /*v267*/ :: v_dual_lshlrev_b32 v17 /*v273*/, 17, v10 /*v266*/
+    G1250_V_MOV_B64_E32 14, 24                                                 ; 065c8: v_mov_b64_e32 v[14:15] /*v[270:271]*/, s[24:25]
+    G1250_S_SET_VGPR_MSB 0x4451                                                ; 065cc: s_set_vgpr_msb 0x4451
+    G1250_V_LSHLREV_B32_E32 18, R_IMM(17), 0                                   ; 065d0: v_lshlrev_b32_e32 v18 /*v274*/, 17, v0
+    G1250_V_ADD3_U32 38, R_VSRC(16), 1, R_VSRC(13)                             ; 065d4: v_add3_u32 v38 /*v294*/, v16 /*v272*/, s1, v13 /*v269*/
+    G1250_V_ADD3_U32 54, R_VSRC(17), 1, R_VSRC(13)                             ; 065dc: v_add3_u32 v54 /*v310*/, v17 /*v273*/, s1, v13 /*v269*/
+    G1250_S_SET_VGPR_MSB 0x5101                                                ; 065e4: s_set_vgpr_msb 0x5101
+    G1250_V_PK_MUL_F32 244, R_VSRC(14), R_VSRC(244), R_IMM(0), P_OPSEL_HI(7)   ; 065e8: v_pk_mul_f32 v[244:245], v[14:15] /*v[270:271]*/, v[244:245]
+    G1250_V_PK_MUL_F32 242, R_VSRC(14), R_VSRC(242), R_IMM(0), P_OPSEL_HI(7)   ; 065f0: v_pk_mul_f32 v[242:243], v[14:15] /*v[270:271]*/, v[242:243]
+    G1250_S_SET_VGPR_MSB 0x159                                                 ; 065f8: s_set_vgpr_msb 0x159
+    G1250_V_ADD3_U32 55, R_VSRC(18), 1, R_VSRC(13)                             ; 065fc: v_add3_u32 v55 /*v311*/, v18 /*v274*/, s1, v13 /*v269*/
+    G1250_V_OR_B32_E32 16, R_VSRC(38), 141                                     ; 06604: v_or_b32_e32 v16 /*v272*/, v38 /*v294*/, v141 /*v653*/
+    G1250_S_SET_VGPR_MSB 0x5945                                                ; 06608: s_set_vgpr_msb 0x5945
+    G1250_V_OR_B32_E32 18, R_VSRC(54), 138                                     ; 0660c: v_or_b32_e32 v18 /*v274*/, v54 /*v310*/, v138 /*v394*/
+    G1250_V_PK_MUL_F32 8, R_VSRC(14), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)       ; 06610: v_pk_mul_f32 v[8:9] /*v[264:265]*/, v[14:15] /*v[270:271]*/, v[8:9] /*v[264:265]*/
+    G1250_V_PK_MUL_F32 6, R_VSRC(14), R_VSRC(6), R_IMM(0), P_OPSEL_HI(7)       ; 06618: v_pk_mul_f32 v[6:7] /*v[262:263]*/, v[14:15] /*v[270:271]*/, v[6:7] /*v[262:263]*/
+    G1250_V_PK_MUL_F32 4, R_VSRC(14), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)       ; 06620: v_pk_mul_f32 v[4:5] /*v[260:261]*/, v[14:15] /*v[270:271]*/, v[4:5] /*v[260:261]*/
+    G1250_V_ASHRREV_I32_E32 17, R_IMM(31), 16                                  ; 06628: v_ashrrev_i32_e32 v17 /*v273*/, 31, v16 /*v272*/
+    G1250_S_SET_VGPR_MSB 0x4549                                                ; 0662c: s_set_vgpr_msb 0x4549
+    G1250_V_OR_B32_E32 20, R_VSRC(38), 138                                     ; 06630: v_or_b32_e32 v20 /*v276*/, v38 /*v294*/, v138 /*v650*/
+    G1250_S_SET_VGPR_MSB 0x4945                                                ; 06634: s_set_vgpr_msb 0x4945
+    G1250_V_ASHRREV_I32_E32 19, R_IMM(31), 18                                  ; 06638: v_ashrrev_i32_e32 v19 /*v275*/, 31, v18 /*v274*/
+    G1250_V_PK_MUL_F32 2, R_VSRC(14), R_VSRC(2), R_IMM(0), P_OPSEL_HI(7)       ; 0663c: v_pk_mul_f32 v[2:3] /*v[258:259]*/, v[14:15] /*v[270:271]*/, v[2:3] /*v[258:259]*/
+    G1250_S_SET_VGPR_MSB 0x4501                                                ; 06644: s_set_vgpr_msb 0x4501
+    G1250_V_PK_MUL_F32 240, R_VSRC(14), R_VSRC(240), R_IMM(0), P_OPSEL_HI(7)   ; 06648: v_pk_mul_f32 v[240:241], v[14:15] /*v[270:271]*/, v[240:241]
+    G1250_S_SET_VGPR_MSB 0x145                                                 ; 06650: s_set_vgpr_msb 0x145
+    G1250_V_LSHL_ADD_U64 16, R_VSRC(16), R_IMM(2), 68                          ; 06654: v_lshl_add_u64 v[16:17] /*v[272:273]*/, v[16:17] /*v[272:273]*/, 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 18, R_VSRC(18), R_IMM(2), 68                          ; 0665c: v_lshl_add_u64 v[18:19] /*v[274:275]*/, v[18:19] /*v[274:275]*/, 2, s[68:69]
+    G1250_V_ASHRREV_I32_E32 21, R_IMM(31), 20                                  ; 06664: v_ashrrev_i32_e32 v21 /*v277*/, 31, v20 /*v276*/
+    G1250_S_SET_VGPR_MSB 0x4549                                                ; 06668: s_set_vgpr_msb 0x4549
+    G1250_V_OR_B32_E32 22, R_VSRC(38), 139                                     ; 0666c: v_or_b32_e32 v22 /*v278*/, v38 /*v294*/, v139 /*v651*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06670: s_set_vgpr_msb 0x4901
+    G1250_V_PK_MUL_F32 248, R_VSRC(14), R_VSRC(248), R_IMM(0), P_OPSEL_HI(7)   ; 06674: v_pk_mul_f32 v[248:249], v[14:15] /*v[270:271]*/, v[248:249]
+    G1250_V_PK_MUL_F32 246, R_VSRC(14), R_VSRC(246), R_IMM(0), P_OPSEL_HI(7)   ; 0667c: v_pk_mul_f32 v[246:247], v[14:15] /*v[270:271]*/, v[246:247]
+    G1250_S_SET_VGPR_MSB 0x149                                                 ; 06684: s_set_vgpr_msb 0x149
+    G1250_V_OR_B32_E32 24, R_VSRC(54), 149                                     ; 06688: v_or_b32_e32 v24 /*v280*/, v54 /*v310*/, v149 /*v661*/
+    G1250_V_LSHL_ADD_U64 20, R_VSRC(20), R_IMM(2), 68                          ; 0668c: v_lshl_add_u64 v[20:21] /*v[276:277]*/, v[20:21] /*v[276:277]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4944                                                ; 06694: s_set_vgpr_msb 0x4944
+    G1250_V_ASHRREV_I32_E32 23, R_IMM(31), 22                                  ; 06698: v_ashrrev_i32_e32 v23 /*v279*/, 31, v22 /*v278*/
+    G1250_S_SET_VGPR_MSB 0x4449                                                ; 0669c: s_set_vgpr_msb 0x4449
+    G1250_V_OR_B32_E32 26, R_VSRC(38), 140                                     ; 066a0: v_or_b32_e32 v26 /*v282*/, v38 /*v294*/, v140 /*v652*/
+    G1250_S_SET_VGPR_MSB 0x4944                                                ; 066a4: s_set_vgpr_msb 0x4944
+    G1250_V_ASHRREV_I32_E32 25, R_IMM(31), 24                                  ; 066a8: v_ashrrev_i32_e32 v25 /*v281*/, 31, v24 /*v280*/
+    G1250_S_SET_VGPR_MSB 0x4401                                                ; 066ac: s_set_vgpr_msb 0x4401
+    G1250_V_PK_MUL_F32 238, R_VSRC(14), R_VSRC(238), R_IMM(0), P_OPSEL_HI(7)   ; 066b0: v_pk_mul_f32 v[238:239], v[14:15] /*v[270:271]*/, v[238:239]
+    G1250_V_PK_MUL_F32 236, R_VSRC(14), R_VSRC(236), R_IMM(0), P_OPSEL_HI(7)   ; 066b8: v_pk_mul_f32 v[236:237], v[14:15] /*v[270:271]*/, v[236:237]
+    G1250_S_SET_VGPR_MSB 0x141                                                 ; 066c0: s_set_vgpr_msb 0x141
+    G1250_V_LSHL_ADD_U64 22, R_VSRC(22), R_IMM(2), 68                          ; 066c4: v_lshl_add_u64 v[22:23] /*v[278:279]*/, v[22:23] /*v[278:279]*/, 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 24, R_VSRC(24), R_IMM(2), 68                          ; 066cc: v_lshl_add_u64 v[24:25] /*v[280:281]*/, v[24:25] /*v[280:281]*/, 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 066d4: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 18, 242, S_NULL                                    ; 066d8: global_store_b128 v[18:19] /*v[274:275]*/, v[242:245], off
+    G1250_S_SET_VGPR_MSB 0x4144                                                ; 066e4: s_set_vgpr_msb 0x4144
+    G1250_V_ASHRREV_I32_E32 27, R_IMM(31), 26                                  ; 066e8: v_ashrrev_i32_e32 v27 /*v283*/, 31, v26 /*v282*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 066ec: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4405                                                ; 066f0: s_set_vgpr_msb 0x4405
+    G1250_V_OR_B32_E32 242, R_VSRC(38), 1                                      ; 066f4: v_or_b32_e32 v242, v38 /*v294*/, v1 /*v257*/
+    G1250_S_SET_VGPR_MSB 0x501                                                 ; 066f8: s_set_vgpr_msb 0x501
+    G1250_V_PK_MUL_F32 228, R_VSRC(14), R_VSRC(228), R_IMM(0), P_OPSEL_HI(7)   ; 066fc: v_pk_mul_f32 v[228:229], v[14:15] /*v[270:271]*/, v[228:229]
+    G1250_V_PK_MUL_F32 226, R_VSRC(14), R_VSRC(226), R_IMM(0), P_OPSEL_HI(7)   ; 06704: v_pk_mul_f32 v[226:227], v[14:15] /*v[270:271]*/, v[226:227]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 0670c: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 244, R_VSRC(54), 148                                    ; 06710: v_or_b32_e32 v244, v54 /*v310*/, v148 /*v660*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06714: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 26, R_VSRC(26), R_IMM(2), 68                          ; 06718: v_lshl_add_u64 v[26:27] /*v[282:283]*/, v[26:27] /*v[282:283]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06720: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 243, R_IMM(31), 242                                ; 06724: v_ashrrev_i32_e32 v243, 31, v242
+    G1250_S_SET_VGPR_MSB 0x41                                                  ; 06728: s_set_vgpr_msb 0x41
+    G1250_V_OR_B32_E32 28, R_VSRC(38), 255                                     ; 0672c: v_or_b32_e32 v28 /*v284*/, v38 /*v294*/, v255
+    G1250_S_SET_VGPR_MSB 0x4101                                                ; 06730: s_set_vgpr_msb 0x4101
+    G1250_V_ASHRREV_I32_E32 245, R_IMM(31), 244                                ; 06734: v_ashrrev_i32_e32 v245, 31, v244
+    G1250_V_PK_MUL_F32 234, R_VSRC(14), R_VSRC(234), R_IMM(0), P_OPSEL_HI(7)   ; 06738: v_pk_mul_f32 v[234:235], v[14:15] /*v[270:271]*/, v[234:235]
+    G1250_V_PK_MUL_F32 224, R_VSRC(14), R_VSRC(224), R_IMM(0), P_OPSEL_HI(7)   ; 06740: v_pk_mul_f32 v[224:225], v[14:15] /*v[270:271]*/, v[224:225]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06748: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 242, R_VSRC(242), R_IMM(2), 68                        ; 0674c: v_lshl_add_u64 v[242:243], v[242:243], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 244, R_VSRC(244), R_IMM(2), 68                        ; 06754: v_lshl_add_u64 v[244:245], v[244:245], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 0675c: s_wait_alu depctr_va_vdst(13)
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 06760: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 24, 246, S_NULL                                    ; 06764: global_store_b128 v[24:25] /*v[280:281]*/, v[246:249], off
+    G1250_S_SET_VGPR_MSB 0x144                                                 ; 06770: s_set_vgpr_msb 0x144
+    G1250_V_ASHRREV_I32_E32 29, R_IMM(31), 28                                  ; 06774: v_ashrrev_i32_e32 v29 /*v285*/, 31, v28 /*v284*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06778: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4401                                                ; 0677c: s_set_vgpr_msb 0x4401
+    G1250_V_OR_B32_E32 246, R_VSRC(38), 254                                    ; 06780: v_or_b32_e32 v246, v38 /*v294*/, v254
+    G1250_V_PK_MUL_F32 232, R_VSRC(14), R_VSRC(232), R_IMM(0), P_OPSEL_HI(7)   ; 06784: v_pk_mul_f32 v[232:233], v[14:15] /*v[270:271]*/, v[232:233]
+    G1250_V_PK_MUL_F32 230, R_VSRC(14), R_VSRC(230), R_IMM(0), P_OPSEL_HI(7)   ; 0678c: v_pk_mul_f32 v[230:231], v[14:15] /*v[270:271]*/, v[230:231]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 06794: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 248, R_VSRC(54), 147                                    ; 06798: v_or_b32_e32 v248, v54 /*v310*/, v147 /*v659*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 0679c: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 28, R_VSRC(28), R_IMM(2), 68                          ; 067a0: v_lshl_add_u64 v[28:29] /*v[284:285]*/, v[28:29] /*v[284:285]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 067a8: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 247, R_IMM(31), 246                                ; 067ac: v_ashrrev_i32_e32 v247, 31, v246
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 067b0: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 30, R_VSRC(38), 142                                     ; 067b4: v_or_b32_e32 v30 /*v286*/, v38 /*v294*/, v142 /*v654*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 067b8: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 249, R_IMM(31), 248                                ; 067bc: v_ashrrev_i32_e32 v249, 31, v248
+    G1250_V_PK_MUL_F32 222, R_VSRC(14), R_VSRC(222), R_IMM(0), P_OPSEL_HI(7)   ; 067c0: v_pk_mul_f32 v[222:223], v[14:15] /*v[270:271]*/, v[222:223]
+    G1250_V_PK_MUL_F32 220, R_VSRC(14), R_VSRC(220), R_IMM(0), P_OPSEL_HI(7)   ; 067c8: v_pk_mul_f32 v[220:221], v[14:15] /*v[270:271]*/, v[220:221]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 067d0: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 246, R_VSRC(246), R_IMM(2), 68                        ; 067d4: v_lshl_add_u64 v[246:247], v[246:247], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 248, R_VSRC(248), R_IMM(2), 68                        ; 067dc: v_lshl_add_u64 v[248:249], v[248:249], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 067e4: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 244, 226, S_NULL                                   ; 067e8: global_store_b128 v[244:245], v[226:229], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 067f4: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 31, R_IMM(31), 30                                  ; 067f8: v_ashrrev_i32_e32 v31 /*v287*/, 31, v30 /*v286*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 067fc: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06800: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 226, R_VSRC(38), 143                                    ; 06804: v_or_b32_e32 v226, v38 /*v294*/, v143 /*v655*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06808: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 212, R_VSRC(14), R_VSRC(212), R_IMM(0), P_OPSEL_HI(7)   ; 0680c: v_pk_mul_f32 v[212:213], v[14:15] /*v[270:271]*/, v[212:213]
+    G1250_V_PK_MUL_F32 210, R_VSRC(14), R_VSRC(210), R_IMM(0), P_OPSEL_HI(7)   ; 06814: v_pk_mul_f32 v[210:211], v[14:15] /*v[270:271]*/, v[210:211]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 0681c: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 228, R_VSRC(54), 146                                    ; 06820: v_or_b32_e32 v228, v54 /*v310*/, v146 /*v658*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06824: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 30, R_VSRC(30), R_IMM(2), 68                          ; 06828: v_lshl_add_u64 v[30:31] /*v[286:287]*/, v[30:31] /*v[286:287]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06830: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 227, R_IMM(31), 226                                ; 06834: v_ashrrev_i32_e32 v227, 31, v226
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06838: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 32, R_VSRC(38), 144                                     ; 0683c: v_or_b32_e32 v32 /*v288*/, v38 /*v294*/, v144 /*v656*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06840: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 229, R_IMM(31), 228                                ; 06844: v_ashrrev_i32_e32 v229, 31, v228
+    G1250_V_PK_MUL_F32 218, R_VSRC(14), R_VSRC(218), R_IMM(0), P_OPSEL_HI(7)   ; 06848: v_pk_mul_f32 v[218:219], v[14:15] /*v[270:271]*/, v[218:219]
+    G1250_V_PK_MUL_F32 208, R_VSRC(14), R_VSRC(208), R_IMM(0), P_OPSEL_HI(7)   ; 06850: v_pk_mul_f32 v[208:209], v[14:15] /*v[270:271]*/, v[208:209]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06858: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 226, R_VSRC(226), R_IMM(2), 68                        ; 0685c: v_lshl_add_u64 v[226:227], v[226:227], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 228, R_VSRC(228), R_IMM(2), 68                        ; 06864: v_lshl_add_u64 v[228:229], v[228:229], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 0686c: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 248, 230, S_NULL                                   ; 06870: global_store_b128 v[248:249], v[230:233], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 0687c: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 33, R_IMM(31), 32                                  ; 06880: v_ashrrev_i32_e32 v33 /*v289*/, 31, v32 /*v288*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06884: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06888: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 230, R_VSRC(38), 145                                    ; 0688c: v_or_b32_e32 v230, v38 /*v294*/, v145 /*v657*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06890: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 216, R_VSRC(14), R_VSRC(216), R_IMM(0), P_OPSEL_HI(7)   ; 06894: v_pk_mul_f32 v[216:217], v[14:15] /*v[270:271]*/, v[216:217]
+    G1250_V_PK_MUL_F32 214, R_VSRC(14), R_VSRC(214), R_IMM(0), P_OPSEL_HI(7)   ; 0689c: v_pk_mul_f32 v[214:215], v[14:15] /*v[270:271]*/, v[214:215]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 068a4: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 232, R_VSRC(54), 145                                    ; 068a8: v_or_b32_e32 v232, v54 /*v310*/, v145 /*v657*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 068ac: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 32, R_VSRC(32), R_IMM(2), 68                          ; 068b0: v_lshl_add_u64 v[32:33] /*v[288:289]*/, v[32:33] /*v[288:289]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 068b8: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 231, R_IMM(31), 230                                ; 068bc: v_ashrrev_i32_e32 v231, 31, v230
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 068c0: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 34, R_VSRC(38), 146                                     ; 068c4: v_or_b32_e32 v34 /*v290*/, v38 /*v294*/, v146 /*v658*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 068c8: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 233, R_IMM(31), 232                                ; 068cc: v_ashrrev_i32_e32 v233, 31, v232
+    G1250_V_PK_MUL_F32 206, R_VSRC(14), R_VSRC(206), R_IMM(0), P_OPSEL_HI(7)   ; 068d0: v_pk_mul_f32 v[206:207], v[14:15] /*v[270:271]*/, v[206:207]
+    G1250_V_PK_MUL_F32 204, R_VSRC(14), R_VSRC(204), R_IMM(0), P_OPSEL_HI(7)   ; 068d8: v_pk_mul_f32 v[204:205], v[14:15] /*v[270:271]*/, v[204:205]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 068e0: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 230, R_VSRC(230), R_IMM(2), 68                        ; 068e4: v_lshl_add_u64 v[230:231], v[230:231], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 232, R_VSRC(232), R_IMM(2), 68                        ; 068ec: v_lshl_add_u64 v[232:233], v[232:233], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 068f4: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 228, 210, S_NULL                                   ; 068f8: global_store_b128 v[228:229], v[210:213], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06904: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 35, R_IMM(31), 34                                  ; 06908: v_ashrrev_i32_e32 v35 /*v291*/, 31, v34 /*v290*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 0690c: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06910: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 210, R_VSRC(38), 147                                    ; 06914: v_or_b32_e32 v210, v38 /*v294*/, v147 /*v659*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06918: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 196, R_VSRC(14), R_VSRC(196), R_IMM(0), P_OPSEL_HI(7)   ; 0691c: v_pk_mul_f32 v[196:197], v[14:15] /*v[270:271]*/, v[196:197]
+    G1250_V_PK_MUL_F32 194, R_VSRC(14), R_VSRC(194), R_IMM(0), P_OPSEL_HI(7)   ; 06924: v_pk_mul_f32 v[194:195], v[14:15] /*v[270:271]*/, v[194:195]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 0692c: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 212, R_VSRC(54), 144                                    ; 06930: v_or_b32_e32 v212, v54 /*v310*/, v144 /*v656*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06934: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 34, R_VSRC(34), R_IMM(2), 68                          ; 06938: v_lshl_add_u64 v[34:35] /*v[290:291]*/, v[34:35] /*v[290:291]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06940: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 211, R_IMM(31), 210                                ; 06944: v_ashrrev_i32_e32 v211, 31, v210
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06948: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 36, R_VSRC(38), 148                                     ; 0694c: v_or_b32_e32 v36 /*v292*/, v38 /*v294*/, v148 /*v660*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06950: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 213, R_IMM(31), 212                                ; 06954: v_ashrrev_i32_e32 v213, 31, v212
+    G1250_V_PK_MUL_F32 202, R_VSRC(14), R_VSRC(202), R_IMM(0), P_OPSEL_HI(7)   ; 06958: v_pk_mul_f32 v[202:203], v[14:15] /*v[270:271]*/, v[202:203]
+    G1250_V_PK_MUL_F32 192, R_VSRC(14), R_VSRC(192), R_IMM(0), P_OPSEL_HI(7)   ; 06960: v_pk_mul_f32 v[192:193], v[14:15] /*v[270:271]*/, v[192:193]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06968: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 210, R_VSRC(210), R_IMM(2), 68                        ; 0696c: v_lshl_add_u64 v[210:211], v[210:211], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 212, R_VSRC(212), R_IMM(2), 68                        ; 06974: v_lshl_add_u64 v[212:213], v[212:213], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 0697c: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 232, 214, S_NULL                                   ; 06980: global_store_b128 v[232:233], v[214:217], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 0698c: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 37, R_IMM(31), 36                                  ; 06990: v_ashrrev_i32_e32 v37 /*v293*/, 31, v36 /*v292*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06994: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06998: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 214, R_VSRC(38), 149                                    ; 0699c: v_or_b32_e32 v214, v38 /*v294*/, v149 /*v661*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 069a0: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 200, R_VSRC(14), R_VSRC(200), R_IMM(0), P_OPSEL_HI(7)   ; 069a4: v_pk_mul_f32 v[200:201], v[14:15] /*v[270:271]*/, v[200:201]
+    G1250_V_PK_MUL_F32 198, R_VSRC(14), R_VSRC(198), R_IMM(0), P_OPSEL_HI(7)   ; 069ac: v_pk_mul_f32 v[198:199], v[14:15] /*v[270:271]*/, v[198:199]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 069b4: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 216, R_VSRC(54), 143                                    ; 069b8: v_or_b32_e32 v216, v54 /*v310*/, v143 /*v655*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 069bc: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 36, R_VSRC(36), R_IMM(2), 68                          ; 069c0: v_lshl_add_u64 v[36:37] /*v[292:293]*/, v[36:37] /*v[292:293]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 069c8: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 215, R_IMM(31), 214                                ; 069cc: v_ashrrev_i32_e32 v215, 31, v214
+    G1250_S_SET_VGPR_MSB 0x45                                                  ; 069d0: s_set_vgpr_msb 0x45
+    G1250_V_OR_B32_E32 38, R_VSRC(38), 138                                     ; 069d4: v_or_b32_e32 v38 /*v294*/, v38 /*v294*/, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x4501                                                ; 069d8: s_set_vgpr_msb 0x4501
+    G1250_V_ASHRREV_I32_E32 217, R_IMM(31), 216                                ; 069dc: v_ashrrev_i32_e32 v217, 31, v216
+    G1250_V_PK_MUL_F32 190, R_VSRC(14), R_VSRC(190), R_IMM(0), P_OPSEL_HI(7)   ; 069e0: v_pk_mul_f32 v[190:191], v[14:15] /*v[270:271]*/, v[190:191]
+    G1250_V_PK_MUL_F32 188, R_VSRC(14), R_VSRC(188), R_IMM(0), P_OPSEL_HI(7)   ; 069e8: v_pk_mul_f32 v[188:189], v[14:15] /*v[270:271]*/, v[188:189]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 069f0: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 214, R_VSRC(214), R_IMM(2), 68                        ; 069f4: v_lshl_add_u64 v[214:215], v[214:215], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 216, R_VSRC(216), R_IMM(2), 68                        ; 069fc: v_lshl_add_u64 v[216:217], v[216:217], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06a04: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 212, 194, S_NULL                                   ; 06a08: global_store_b128 v[212:213], v[194:197], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06a14: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 39, R_IMM(31), 38                                  ; 06a18: v_ashrrev_i32_e32 v39 /*v295*/, 31, v38 /*v294*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06a1c: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06a20: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 194, R_VSRC(55), 141                                    ; 06a24: v_or_b32_e32 v194, v55 /*v311*/, v141 /*v653*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06a28: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 180, R_VSRC(14), R_VSRC(180), R_IMM(0), P_OPSEL_HI(7)   ; 06a2c: v_pk_mul_f32 v[180:181], v[14:15] /*v[270:271]*/, v[180:181]
+    G1250_V_PK_MUL_F32 178, R_VSRC(14), R_VSRC(178), R_IMM(0), P_OPSEL_HI(7)   ; 06a34: v_pk_mul_f32 v[178:179], v[14:15] /*v[270:271]*/, v[178:179]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 06a3c: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 196, R_VSRC(54), 142                                    ; 06a40: v_or_b32_e32 v196, v54 /*v310*/, v142 /*v654*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06a44: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 38, R_VSRC(38), R_IMM(2), 68                          ; 06a48: v_lshl_add_u64 v[38:39] /*v[294:295]*/, v[38:39] /*v[294:295]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06a50: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 195, R_IMM(31), 194                                ; 06a54: v_ashrrev_i32_e32 v195, 31, v194
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06a58: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 40, R_VSRC(55), 138                                     ; 06a5c: v_or_b32_e32 v40 /*v296*/, v55 /*v311*/, v138 /*v650*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06a60: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 197, R_IMM(31), 196                                ; 06a64: v_ashrrev_i32_e32 v197, 31, v196
+    G1250_V_PK_MUL_F32 186, R_VSRC(14), R_VSRC(186), R_IMM(0), P_OPSEL_HI(7)   ; 06a68: v_pk_mul_f32 v[186:187], v[14:15] /*v[270:271]*/, v[186:187]
+    G1250_V_PK_MUL_F32 176, R_VSRC(14), R_VSRC(176), R_IMM(0), P_OPSEL_HI(7)   ; 06a70: v_pk_mul_f32 v[176:177], v[14:15] /*v[270:271]*/, v[176:177]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06a78: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 194, R_VSRC(194), R_IMM(2), 68                        ; 06a7c: v_lshl_add_u64 v[194:195], v[194:195], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 196, R_VSRC(196), R_IMM(2), 68                        ; 06a84: v_lshl_add_u64 v[196:197], v[196:197], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06a8c: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 216, 198, S_NULL                                   ; 06a90: global_store_b128 v[216:217], v[198:201], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06a9c: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 41, R_IMM(31), 40                                  ; 06aa0: v_ashrrev_i32_e32 v41 /*v297*/, 31, v40 /*v296*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06aa4: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06aa8: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 198, R_VSRC(55), 139                                    ; 06aac: v_or_b32_e32 v198, v55 /*v311*/, v139 /*v651*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06ab0: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 184, R_VSRC(14), R_VSRC(184), R_IMM(0), P_OPSEL_HI(7)   ; 06ab4: v_pk_mul_f32 v[184:185], v[14:15] /*v[270:271]*/, v[184:185]
+    G1250_V_PK_MUL_F32 182, R_VSRC(14), R_VSRC(182), R_IMM(0), P_OPSEL_HI(7)   ; 06abc: v_pk_mul_f32 v[182:183], v[14:15] /*v[270:271]*/, v[182:183]
+    G1250_V_OR_B32_E32 200, R_VSRC(54), 254                                    ; 06ac4: v_or_b32_e32 v200, v54 /*v310*/, v254
+    G1250_S_SET_VGPR_MSB 0x141                                                 ; 06ac8: s_set_vgpr_msb 0x141
+    G1250_V_LSHL_ADD_U64 40, R_VSRC(40), R_IMM(2), 68                          ; 06acc: v_lshl_add_u64 v[40:41] /*v[296:297]*/, v[40:41] /*v[296:297]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06ad4: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 199, R_IMM(31), 198                                ; 06ad8: v_ashrrev_i32_e32 v199, 31, v198
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06adc: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 42, R_VSRC(55), 140                                     ; 06ae0: v_or_b32_e32 v42 /*v298*/, v55 /*v311*/, v140 /*v652*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06ae4: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 201, R_IMM(31), 200                                ; 06ae8: v_ashrrev_i32_e32 v201, 31, v200
+    G1250_V_PK_MUL_F32 174, R_VSRC(14), R_VSRC(174), R_IMM(0), P_OPSEL_HI(7)   ; 06aec: v_pk_mul_f32 v[174:175], v[14:15] /*v[270:271]*/, v[174:175]
+    G1250_V_PK_MUL_F32 172, R_VSRC(14), R_VSRC(172), R_IMM(0), P_OPSEL_HI(7)   ; 06af4: v_pk_mul_f32 v[172:173], v[14:15] /*v[270:271]*/, v[172:173]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06afc: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 198, R_VSRC(198), R_IMM(2), 68                        ; 06b00: v_lshl_add_u64 v[198:199], v[198:199], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 200, R_VSRC(200), R_IMM(2), 68                        ; 06b08: v_lshl_add_u64 v[200:201], v[200:201], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06b10: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 196, 178, S_NULL                                   ; 06b14: global_store_b128 v[196:197], v[178:181], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06b20: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 43, R_IMM(31), 42                                  ; 06b24: v_ashrrev_i32_e32 v43 /*v299*/, 31, v42 /*v298*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06b28: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4405                                                ; 06b2c: s_set_vgpr_msb 0x4405
+    G1250_V_OR_B32_E32 178, R_VSRC(55), 1                                      ; 06b30: v_or_b32_e32 v178, v55 /*v311*/, v1 /*v257*/
+    G1250_S_SET_VGPR_MSB 0x501                                                 ; 06b34: s_set_vgpr_msb 0x501
+    G1250_V_PK_MUL_F32 164, R_VSRC(14), R_VSRC(164), R_IMM(0), P_OPSEL_HI(7)   ; 06b38: v_pk_mul_f32 v[164:165], v[14:15] /*v[270:271]*/, v[164:165]
+    G1250_V_PK_MUL_F32 162, R_VSRC(14), R_VSRC(162), R_IMM(0), P_OPSEL_HI(7)   ; 06b40: v_pk_mul_f32 v[162:163], v[14:15] /*v[270:271]*/, v[162:163]
+    G1250_V_OR_B32_E32 180, R_VSRC(54), 255                                    ; 06b48: v_or_b32_e32 v180, v54 /*v310*/, v255
+    G1250_S_SET_VGPR_MSB 0x141                                                 ; 06b4c: s_set_vgpr_msb 0x141
+    G1250_V_LSHL_ADD_U64 42, R_VSRC(42), R_IMM(2), 68                          ; 06b50: v_lshl_add_u64 v[42:43] /*v[298:299]*/, v[42:43] /*v[298:299]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06b58: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 179, R_IMM(31), 178                                ; 06b5c: v_ashrrev_i32_e32 v179, 31, v178
+    G1250_S_SET_VGPR_MSB 0x41                                                  ; 06b60: s_set_vgpr_msb 0x41
+    G1250_V_OR_B32_E32 44, R_VSRC(55), 255                                     ; 06b64: v_or_b32_e32 v44 /*v300*/, v55 /*v311*/, v255
+    G1250_S_SET_VGPR_MSB 0x4101                                                ; 06b68: s_set_vgpr_msb 0x4101
+    G1250_V_ASHRREV_I32_E32 181, R_IMM(31), 180                                ; 06b6c: v_ashrrev_i32_e32 v181, 31, v180
+    G1250_V_PK_MUL_F32 170, R_VSRC(14), R_VSRC(170), R_IMM(0), P_OPSEL_HI(7)   ; 06b70: v_pk_mul_f32 v[170:171], v[14:15] /*v[270:271]*/, v[170:171]
+    G1250_V_PK_MUL_F32 160, R_VSRC(14), R_VSRC(160), R_IMM(0), P_OPSEL_HI(7)   ; 06b78: v_pk_mul_f32 v[160:161], v[14:15] /*v[270:271]*/, v[160:161]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06b80: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 178, R_VSRC(178), R_IMM(2), 68                        ; 06b84: v_lshl_add_u64 v[178:179], v[178:179], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 180, R_VSRC(180), R_IMM(2), 68                        ; 06b8c: v_lshl_add_u64 v[180:181], v[180:181], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06b94: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 200, 182, S_NULL                                   ; 06b98: global_store_b128 v[200:201], v[182:185], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06ba4: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 45, R_IMM(31), 44                                  ; 06ba8: v_ashrrev_i32_e32 v45 /*v301*/, 31, v44 /*v300*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06bac: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4401                                                ; 06bb0: s_set_vgpr_msb 0x4401
+    G1250_V_OR_B32_E32 182, R_VSRC(55), 254                                    ; 06bb4: v_or_b32_e32 v182, v55 /*v311*/, v254
+    G1250_V_PK_MUL_F32 168, R_VSRC(14), R_VSRC(168), R_IMM(0), P_OPSEL_HI(7)   ; 06bb8: v_pk_mul_f32 v[168:169], v[14:15] /*v[270:271]*/, v[168:169]
+    G1250_V_PK_MUL_F32 166, R_VSRC(14), R_VSRC(166), R_IMM(0), P_OPSEL_HI(7)   ; 06bc0: v_pk_mul_f32 v[166:167], v[14:15] /*v[270:271]*/, v[166:167]
+    G1250_S_SET_VGPR_MSB 0x105                                                 ; 06bc8: s_set_vgpr_msb 0x105
+    G1250_V_OR_B32_E32 184, R_VSRC(54), 1                                      ; 06bcc: v_or_b32_e32 v184, v54 /*v310*/, v1 /*v257*/
+    G1250_S_SET_VGPR_MSB 0x541                                                 ; 06bd0: s_set_vgpr_msb 0x541
+    G1250_V_LSHL_ADD_U64 44, R_VSRC(44), R_IMM(2), 68                          ; 06bd4: v_lshl_add_u64 v[44:45] /*v[300:301]*/, v[44:45] /*v[300:301]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06bdc: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 183, R_IMM(31), 182                                ; 06be0: v_ashrrev_i32_e32 v183, 31, v182
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06be4: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 46, R_VSRC(55), 142                                     ; 06be8: v_or_b32_e32 v46 /*v302*/, v55 /*v311*/, v142 /*v654*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06bec: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 185, R_IMM(31), 184                                ; 06bf0: v_ashrrev_i32_e32 v185, 31, v184
+    G1250_V_PK_MUL_F32 158, R_VSRC(14), R_VSRC(158), R_IMM(0), P_OPSEL_HI(7)   ; 06bf4: v_pk_mul_f32 v[158:159], v[14:15] /*v[270:271]*/, v[158:159]
+    G1250_V_PK_MUL_F32 156, R_VSRC(14), R_VSRC(156), R_IMM(0), P_OPSEL_HI(7)   ; 06bfc: v_pk_mul_f32 v[156:157], v[14:15] /*v[270:271]*/, v[156:157]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06c04: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 182, R_VSRC(182), R_IMM(2), 68                        ; 06c08: v_lshl_add_u64 v[182:183], v[182:183], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 184, R_VSRC(184), R_IMM(2), 68                        ; 06c10: v_lshl_add_u64 v[184:185], v[184:185], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06c18: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 180, 162, S_NULL                                   ; 06c1c: global_store_b128 v[180:181], v[162:165], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06c28: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 47, R_IMM(31), 46                                  ; 06c2c: v_ashrrev_i32_e32 v47 /*v303*/, 31, v46 /*v302*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06c30: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06c34: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 162, R_VSRC(55), 143                                    ; 06c38: v_or_b32_e32 v162, v55 /*v311*/, v143 /*v655*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06c3c: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 148, R_VSRC(14), R_VSRC(148), R_IMM(0), P_OPSEL_HI(7)   ; 06c40: v_pk_mul_f32 v[148:149], v[14:15] /*v[270:271]*/, v[148:149]
+    G1250_V_PK_MUL_F32 146, R_VSRC(14), R_VSRC(146), R_IMM(0), P_OPSEL_HI(7)   ; 06c48: v_pk_mul_f32 v[146:147], v[14:15] /*v[270:271]*/, v[146:147]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 06c50: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 164, R_VSRC(54), 140                                    ; 06c54: v_or_b32_e32 v164, v54 /*v310*/, v140 /*v652*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06c58: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 46, R_VSRC(46), R_IMM(2), 68                          ; 06c5c: v_lshl_add_u64 v[46:47] /*v[302:303]*/, v[46:47] /*v[302:303]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06c64: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 163, R_IMM(31), 162                                ; 06c68: v_ashrrev_i32_e32 v163, 31, v162
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06c6c: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 48, R_VSRC(55), 144                                     ; 06c70: v_or_b32_e32 v48 /*v304*/, v55 /*v311*/, v144 /*v656*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06c74: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 165, R_IMM(31), 164                                ; 06c78: v_ashrrev_i32_e32 v165, 31, v164
+    G1250_V_PK_MUL_F32 154, R_VSRC(14), R_VSRC(154), R_IMM(0), P_OPSEL_HI(7)   ; 06c7c: v_pk_mul_f32 v[154:155], v[14:15] /*v[270:271]*/, v[154:155]
+    G1250_V_PK_MUL_F32 144, R_VSRC(14), R_VSRC(144), R_IMM(0), P_OPSEL_HI(7)   ; 06c84: v_pk_mul_f32 v[144:145], v[14:15] /*v[270:271]*/, v[144:145]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06c8c: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 162, R_VSRC(162), R_IMM(2), 68                        ; 06c90: v_lshl_add_u64 v[162:163], v[162:163], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 164, R_VSRC(164), R_IMM(2), 68                        ; 06c98: v_lshl_add_u64 v[164:165], v[164:165], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06ca0: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 184, 166, S_NULL                                   ; 06ca4: global_store_b128 v[184:185], v[166:169], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06cb0: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 49, R_IMM(31), 48                                  ; 06cb4: v_ashrrev_i32_e32 v49 /*v305*/, 31, v48 /*v304*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06cb8: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06cbc: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 166, R_VSRC(55), 145                                    ; 06cc0: v_or_b32_e32 v166, v55 /*v311*/, v145 /*v657*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06cc4: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 152, R_VSRC(14), R_VSRC(152), R_IMM(0), P_OPSEL_HI(7)   ; 06cc8: v_pk_mul_f32 v[152:153], v[14:15] /*v[270:271]*/, v[152:153]
+    G1250_V_PK_MUL_F32 150, R_VSRC(14), R_VSRC(150), R_IMM(0), P_OPSEL_HI(7)   ; 06cd0: v_pk_mul_f32 v[150:151], v[14:15] /*v[270:271]*/, v[150:151]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 06cd8: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 168, R_VSRC(54), 139                                    ; 06cdc: v_or_b32_e32 v168, v54 /*v310*/, v139 /*v651*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06ce0: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 48, R_VSRC(48), R_IMM(2), 68                          ; 06ce4: v_lshl_add_u64 v[48:49] /*v[304:305]*/, v[48:49] /*v[304:305]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06cec: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 167, R_IMM(31), 166                                ; 06cf0: v_ashrrev_i32_e32 v167, 31, v166
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06cf4: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 50, R_VSRC(55), 146                                     ; 06cf8: v_or_b32_e32 v50 /*v306*/, v55 /*v311*/, v146 /*v658*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06cfc: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 169, R_IMM(31), 168                                ; 06d00: v_ashrrev_i32_e32 v169, 31, v168
+    G1250_V_PK_MUL_F32 142, R_VSRC(14), R_VSRC(142), R_IMM(0), P_OPSEL_HI(7)   ; 06d04: v_pk_mul_f32 v[142:143], v[14:15] /*v[270:271]*/, v[142:143]
+    G1250_V_PK_MUL_F32 140, R_VSRC(14), R_VSRC(140), R_IMM(0), P_OPSEL_HI(7)   ; 06d0c: v_pk_mul_f32 v[140:141], v[14:15] /*v[270:271]*/, v[140:141]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06d14: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 166, R_VSRC(166), R_IMM(2), 68                        ; 06d18: v_lshl_add_u64 v[166:167], v[166:167], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 168, R_VSRC(168), R_IMM(2), 68                        ; 06d20: v_lshl_add_u64 v[168:169], v[168:169], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06d28: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 164, 146, S_NULL                                   ; 06d2c: global_store_b128 v[164:165], v[146:149], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06d38: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 51, R_IMM(31), 50                                  ; 06d3c: v_ashrrev_i32_e32 v51 /*v307*/, 31, v50 /*v306*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06d40: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06d44: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 146, R_VSRC(55), 147                                    ; 06d48: v_or_b32_e32 v146, v55 /*v311*/, v147 /*v659*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06d4c: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 132, R_VSRC(14), R_VSRC(132), R_IMM(0), P_OPSEL_HI(7)   ; 06d50: v_pk_mul_f32 v[132:133], v[14:15] /*v[270:271]*/, v[132:133]
+    G1250_V_PK_MUL_F32 130, R_VSRC(14), R_VSRC(130), R_IMM(0), P_OPSEL_HI(7)   ; 06d58: v_pk_mul_f32 v[130:131], v[14:15] /*v[270:271]*/, v[130:131]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 06d60: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 148, R_VSRC(54), 138                                    ; 06d64: v_or_b32_e32 v148, v54 /*v310*/, v138 /*v650*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06d68: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 50, R_VSRC(50), R_IMM(2), 68                          ; 06d6c: v_lshl_add_u64 v[50:51] /*v[306:307]*/, v[50:51] /*v[306:307]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06d74: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 147, R_IMM(31), 146                                ; 06d78: v_ashrrev_i32_e32 v147, 31, v146
+    G1250_S_SET_VGPR_MSB 0x49                                                  ; 06d7c: s_set_vgpr_msb 0x49
+    G1250_V_OR_B32_E32 52, R_VSRC(55), 148                                     ; 06d80: v_or_b32_e32 v52 /*v308*/, v55 /*v311*/, v148 /*v660*/
+    G1250_S_SET_VGPR_MSB 0x4901                                                ; 06d84: s_set_vgpr_msb 0x4901
+    G1250_V_ASHRREV_I32_E32 149, R_IMM(31), 148                                ; 06d88: v_ashrrev_i32_e32 v149, 31, v148
+    G1250_V_PK_MUL_F32 138, R_VSRC(14), R_VSRC(138), R_IMM(0), P_OPSEL_HI(7)   ; 06d8c: v_pk_mul_f32 v[138:139], v[14:15] /*v[270:271]*/, v[138:139]
+    G1250_V_PK_MUL_F32 128, R_VSRC(14), R_VSRC(128), R_IMM(0), P_OPSEL_HI(7)   ; 06d94: v_pk_mul_f32 v[128:129], v[14:15] /*v[270:271]*/, v[128:129]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06d9c: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 146, R_VSRC(146), R_IMM(2), 68                        ; 06da0: v_lshl_add_u64 v[146:147], v[146:147], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 148, R_VSRC(148), R_IMM(2), 68                        ; 06da8: v_lshl_add_u64 v[148:149], v[148:149], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06db0: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 168, 150, S_NULL                                   ; 06db4: global_store_b128 v[168:169], v[150:153], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06dc0: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 53, R_IMM(31), 52                                  ; 06dc4: v_ashrrev_i32_e32 v53 /*v309*/, 31, v52 /*v308*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06dc8: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x4409                                                ; 06dcc: s_set_vgpr_msb 0x4409
+    G1250_V_OR_B32_E32 150, R_VSRC(55), 149                                    ; 06dd0: v_or_b32_e32 v150, v55 /*v311*/, v149 /*v661*/
+    G1250_S_SET_VGPR_MSB 0x901                                                 ; 06dd4: s_set_vgpr_msb 0x901
+    G1250_V_PK_MUL_F32 136, R_VSRC(14), R_VSRC(136), R_IMM(0), P_OPSEL_HI(7)   ; 06dd8: v_pk_mul_f32 v[136:137], v[14:15] /*v[270:271]*/, v[136:137]
+    G1250_V_PK_MUL_F32 134, R_VSRC(14), R_VSRC(134), R_IMM(0), P_OPSEL_HI(7)   ; 06de0: v_pk_mul_f32 v[134:135], v[14:15] /*v[270:271]*/, v[134:135]
+    G1250_S_SET_VGPR_MSB 0x109                                                 ; 06de8: s_set_vgpr_msb 0x109
+    G1250_V_OR_B32_E32 152, R_VSRC(54), 141                                    ; 06dec: v_or_b32_e32 v152, v54 /*v310*/, v141 /*v653*/
+    G1250_S_SET_VGPR_MSB 0x941                                                 ; 06df0: s_set_vgpr_msb 0x941
+    G1250_V_LSHL_ADD_U64 52, R_VSRC(52), R_IMM(2), 68                          ; 06df4: v_lshl_add_u64 v[52:53] /*v[308:309]*/, v[52:53] /*v[308:309]*/, 2, s[68:69]
+    G1250_S_SET_VGPR_MSB 0x4100                                                ; 06dfc: s_set_vgpr_msb 0x4100
+    G1250_V_ASHRREV_I32_E32 151, R_IMM(31), 150                                ; 06e00: v_ashrrev_i32_e32 v151, 31, v150
+    G1250_S_SET_VGPR_MSB 0x45                                                  ; 06e04: s_set_vgpr_msb 0x45
+    G1250_V_OR_B32_E32 54, R_VSRC(55), 138                                     ; 06e08: v_or_b32_e32 v54 /*v310*/, v55 /*v311*/, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x4501                                                ; 06e0c: s_set_vgpr_msb 0x4501
+    G1250_V_ASHRREV_I32_E32 153, R_IMM(31), 152                                ; 06e10: v_ashrrev_i32_e32 v153, 31, v152
+    G1250_V_PK_MUL_F32 126, R_VSRC(14), R_VSRC(126), R_IMM(0), P_OPSEL_HI(7)   ; 06e14: v_pk_mul_f32 v[126:127], v[14:15] /*v[270:271]*/, v[126:127]
+    G1250_V_PK_MUL_F32 124, R_VSRC(14), R_VSRC(124), R_IMM(0), P_OPSEL_HI(7)   ; 06e1c: v_pk_mul_f32 v[124:125], v[14:15] /*v[270:271]*/, v[124:125]
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06e24: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U64 150, R_VSRC(150), R_IMM(2), 68                        ; 06e28: v_lshl_add_u64 v[150:151], v[150:151], 2, s[68:69]
+    G1250_V_LSHL_ADD_U64 152, R_VSRC(152), R_IMM(2), 68                        ; 06e30: v_lshl_add_u64 v[152:153], v[152:153], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xdf9f                                                    ; 06e38: s_wait_alu depctr_va_vdst(13)
+    G1250_GLOBAL_STORE_B128 148, 130, S_NULL                                   ; 06e3c: global_store_b128 v[148:149], v[130:133], off
+    G1250_S_SET_VGPR_MSB 0x44                                                  ; 06e48: s_set_vgpr_msb 0x44
+    G1250_V_ASHRREV_I32_E32 55, R_IMM(31), 54                                  ; 06e4c: v_ashrrev_i32_e32 v55 /*v311*/, 31, v54 /*v310*/
+    G1250_S_SET_VGPR_MSB 0x4401                                                ; 06e50: s_set_vgpr_msb 0x4401
+    G1250_V_PK_MUL_F32 68, R_VSRC(14), R_VSRC(68), R_IMM(0), P_OPSEL_HI(7)     ; 06e54: v_pk_mul_f32 v[68:69], v[14:15] /*v[270:271]*/, v[68:69]
+    G1250_V_PK_MUL_F32 66, R_VSRC(14), R_VSRC(66), R_IMM(0), P_OPSEL_HI(7)     ; 06e5c: v_pk_mul_f32 v[66:67], v[14:15] /*v[270:271]*/, v[66:67]
+    G1250_V_PK_MUL_F32 122, R_VSRC(14), R_VSRC(122), R_IMM(0), P_OPSEL_HI(7)   ; 06e64: v_pk_mul_f32 v[122:123], v[14:15] /*v[270:271]*/, v[122:123]
+    G1250_V_PK_MUL_F32 120, R_VSRC(14), R_VSRC(120), R_IMM(0), P_OPSEL_HI(7)   ; 06e6c: v_pk_mul_f32 v[120:121], v[14:15] /*v[270:271]*/, v[120:121]
+    G1250_S_WAIT_ALU 0xff83                                                    ; 06e74: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_LSHL_ADD_U64 130, R_VSRC(54), R_IMM(2), 68                         ; 06e78: v_lshl_add_u64 v[130:131], v[54:55] /*v[310:311]*/, 2, s[68:69]
+    G1250_V_PK_MUL_F32 118, R_VSRC(14), R_VSRC(118), R_IMM(0), P_OPSEL_HI(7)   ; 06e80: v_pk_mul_f32 v[118:119], v[14:15] /*v[270:271]*/, v[118:119]
+    G1250_V_PK_MUL_F32 116, R_VSRC(14), R_VSRC(116), R_IMM(0), P_OPSEL_HI(7)   ; 06e88: v_pk_mul_f32 v[116:117], v[14:15] /*v[270:271]*/, v[116:117]
+    G1250_V_PK_MUL_F32 114, R_VSRC(14), R_VSRC(114), R_IMM(0), P_OPSEL_HI(7)   ; 06e90: v_pk_mul_f32 v[114:115], v[14:15] /*v[270:271]*/, v[114:115]
+    G1250_V_PK_MUL_F32 112, R_VSRC(14), R_VSRC(112), R_IMM(0), P_OPSEL_HI(7)   ; 06e98: v_pk_mul_f32 v[112:113], v[14:15] /*v[270:271]*/, v[112:113]
+    G1250_V_PK_MUL_F32 110, R_VSRC(14), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)   ; 06ea0: v_pk_mul_f32 v[110:111], v[14:15] /*v[270:271]*/, v[110:111]
+    G1250_V_PK_MUL_F32 108, R_VSRC(14), R_VSRC(108), R_IMM(0), P_OPSEL_HI(7)   ; 06ea8: v_pk_mul_f32 v[108:109], v[14:15] /*v[270:271]*/, v[108:109]
+    G1250_V_PK_MUL_F32 106, R_VSRC(14), R_VSRC(106), R_IMM(0), P_OPSEL_HI(7)   ; 06eb0: v_pk_mul_f32 v[106:107], v[14:15] /*v[270:271]*/, v[106:107]
+    G1250_V_PK_MUL_F32 104, R_VSRC(14), R_VSRC(104), R_IMM(0), P_OPSEL_HI(7)   ; 06eb8: v_pk_mul_f32 v[104:105], v[14:15] /*v[270:271]*/, v[104:105]
+    G1250_V_PK_MUL_F32 102, R_VSRC(14), R_VSRC(102), R_IMM(0), P_OPSEL_HI(7)   ; 06ec0: v_pk_mul_f32 v[102:103], v[14:15] /*v[270:271]*/, v[102:103]
+    G1250_V_PK_MUL_F32 100, R_VSRC(14), R_VSRC(100), R_IMM(0), P_OPSEL_HI(7)   ; 06ec8: v_pk_mul_f32 v[100:101], v[14:15] /*v[270:271]*/, v[100:101]
+    G1250_V_PK_MUL_F32 98, R_VSRC(14), R_VSRC(98), R_IMM(0), P_OPSEL_HI(7)     ; 06ed0: v_pk_mul_f32 v[98:99], v[14:15] /*v[270:271]*/, v[98:99]
+    G1250_V_PK_MUL_F32 96, R_VSRC(14), R_VSRC(96), R_IMM(0), P_OPSEL_HI(7)     ; 06ed8: v_pk_mul_f32 v[96:97], v[14:15] /*v[270:271]*/, v[96:97]
+    G1250_V_PK_MUL_F32 94, R_VSRC(14), R_VSRC(94), R_IMM(0), P_OPSEL_HI(7)     ; 06ee0: v_pk_mul_f32 v[94:95], v[14:15] /*v[270:271]*/, v[94:95]
+    G1250_V_PK_MUL_F32 92, R_VSRC(14), R_VSRC(92), R_IMM(0), P_OPSEL_HI(7)     ; 06ee8: v_pk_mul_f32 v[92:93], v[14:15] /*v[270:271]*/, v[92:93]
+    G1250_V_PK_MUL_F32 90, R_VSRC(14), R_VSRC(90), R_IMM(0), P_OPSEL_HI(7)     ; 06ef0: v_pk_mul_f32 v[90:91], v[14:15] /*v[270:271]*/, v[90:91]
+    G1250_V_PK_MUL_F32 88, R_VSRC(14), R_VSRC(88), R_IMM(0), P_OPSEL_HI(7)     ; 06ef8: v_pk_mul_f32 v[88:89], v[14:15] /*v[270:271]*/, v[88:89]
+    G1250_V_PK_MUL_F32 86, R_VSRC(14), R_VSRC(86), R_IMM(0), P_OPSEL_HI(7)     ; 06f00: v_pk_mul_f32 v[86:87], v[14:15] /*v[270:271]*/, v[86:87]
+    G1250_V_PK_MUL_F32 84, R_VSRC(14), R_VSRC(84), R_IMM(0), P_OPSEL_HI(7)     ; 06f08: v_pk_mul_f32 v[84:85], v[14:15] /*v[270:271]*/, v[84:85]
+    G1250_V_PK_MUL_F32 82, R_VSRC(14), R_VSRC(82), R_IMM(0), P_OPSEL_HI(7)     ; 06f10: v_pk_mul_f32 v[82:83], v[14:15] /*v[270:271]*/, v[82:83]
+    G1250_V_PK_MUL_F32 80, R_VSRC(14), R_VSRC(80), R_IMM(0), P_OPSEL_HI(7)     ; 06f18: v_pk_mul_f32 v[80:81], v[14:15] /*v[270:271]*/, v[80:81]
+    G1250_V_PK_MUL_F32 78, R_VSRC(14), R_VSRC(78), R_IMM(0), P_OPSEL_HI(7)     ; 06f20: v_pk_mul_f32 v[78:79], v[14:15] /*v[270:271]*/, v[78:79]
+    G1250_V_PK_MUL_F32 76, R_VSRC(14), R_VSRC(76), R_IMM(0), P_OPSEL_HI(7)     ; 06f28: v_pk_mul_f32 v[76:77], v[14:15] /*v[270:271]*/, v[76:77]
+    G1250_V_PK_MUL_F32 74, R_VSRC(14), R_VSRC(74), R_IMM(0), P_OPSEL_HI(7)     ; 06f30: v_pk_mul_f32 v[74:75], v[14:15] /*v[270:271]*/, v[74:75]
+    G1250_V_PK_MUL_F32 72, R_VSRC(14), R_VSRC(72), R_IMM(0), P_OPSEL_HI(7)     ; 06f38: v_pk_mul_f32 v[72:73], v[14:15] /*v[270:271]*/, v[72:73]
+    G1250_V_PK_MUL_F32 70, R_VSRC(14), R_VSRC(70), R_IMM(0), P_OPSEL_HI(7)     ; 06f40: v_pk_mul_f32 v[70:71], v[14:15] /*v[270:271]*/, v[70:71]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 06f48: s_wait_alu depctr_va_vdst(14)
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06f4c: s_set_vgpr_msb 0x100
+    G1250_S_CLAUSE 0x1                                                         ; 06f50: s_clause 0x1
+    G1250_GLOBAL_STORE_B128 152, 134, S_NULL                                   ; 06f54: global_store_b128 v[152:153], v[134:137], off
+    G1250_GLOBAL_STORE_B128 130, 66, S_NULL                                    ; 06f60: global_store_b128 v[130:131], v[66:69], off
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 06f6c: s_wait_alu depctr_va_vdst(0)
+    G1250_S_CLAUSE 0x3a                                                        ; 06f70: s_clause 0x3a
+    G1250_GLOBAL_STORE_B128 150, 70, S_NULL                                    ; 06f74: global_store_b128 v[150:151], v[70:73], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 06f80: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 52, 74, S_NULL                                     ; 06f84: global_store_b128 v[52:53] /*v[308:309]*/, v[74:77], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06f90: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 146, 78, S_NULL                                    ; 06f94: global_store_b128 v[146:147], v[78:81], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 06fa0: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 50, 82, S_NULL                                     ; 06fa4: global_store_b128 v[50:51] /*v[306:307]*/, v[82:85], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06fb0: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 166, 86, S_NULL                                    ; 06fb4: global_store_b128 v[166:167], v[86:89], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 06fc0: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 48, 90, S_NULL                                     ; 06fc4: global_store_b128 v[48:49] /*v[304:305]*/, v[90:93], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06fd0: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 162, 94, S_NULL                                    ; 06fd4: global_store_b128 v[162:163], v[94:97], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 06fe0: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 46, 98, S_NULL                                     ; 06fe4: global_store_b128 v[46:47] /*v[302:303]*/, v[98:101], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 06ff0: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 182, 102, S_NULL                                   ; 06ff4: global_store_b128 v[182:183], v[102:105], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07000: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 44, 106, S_NULL                                    ; 07004: global_store_b128 v[44:45] /*v[300:301]*/, v[106:109], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07010: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 178, 110, S_NULL                                   ; 07014: global_store_b128 v[178:179], v[110:113], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07020: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 42, 114, S_NULL                                    ; 07024: global_store_b128 v[42:43] /*v[298:299]*/, v[114:117], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07030: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 198, 118, S_NULL                                   ; 07034: global_store_b128 v[198:199], v[118:121], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07040: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 40, 122, S_NULL                                    ; 07044: global_store_b128 v[40:41] /*v[296:297]*/, v[122:125], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07050: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 194, 126, S_NULL                                   ; 07054: global_store_b128 v[194:195], v[126:129], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07060: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 38, 138, S_NULL                                    ; 07064: global_store_b128 v[38:39] /*v[294:295]*/, v[138:141], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07070: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 214, 142, S_NULL                                   ; 07074: global_store_b128 v[214:215], v[142:145], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07080: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 36, 154, S_NULL                                    ; 07084: global_store_b128 v[36:37] /*v[292:293]*/, v[154:157], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07090: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 210, 158, S_NULL                                   ; 07094: global_store_b128 v[210:211], v[158:161], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 070a0: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 34, 170, S_NULL                                    ; 070a4: global_store_b128 v[34:35] /*v[290:291]*/, v[170:173], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 070b0: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 230, 174, S_NULL                                   ; 070b4: global_store_b128 v[230:231], v[174:177], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 070c0: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 32, 186, S_NULL                                    ; 070c4: global_store_b128 v[32:33] /*v[288:289]*/, v[186:189], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 070d0: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 226, 190, S_NULL                                   ; 070d4: global_store_b128 v[226:227], v[190:193], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 070e0: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 30, 202, S_NULL                                    ; 070e4: global_store_b128 v[30:31] /*v[286:287]*/, v[202:205], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 070f0: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 246, 206, S_NULL                                   ; 070f4: global_store_b128 v[246:247], v[206:209], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07100: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 28, 218, S_NULL                                    ; 07104: global_store_b128 v[28:29] /*v[284:285]*/, v[218:221], off
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07110: s_set_vgpr_msb 0x100
+    G1250_GLOBAL_STORE_B128 242, 222, S_NULL                                   ; 07114: global_store_b128 v[242:243], v[222:225], off
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07120: s_set_vgpr_msb 1
+    G1250_GLOBAL_STORE_B128 26, 234, S_NULL                                    ; 07124: global_store_b128 v[26:27] /*v[282:283]*/, v[234:237], off
+    G1250_GLOBAL_STORE_B128 22, 238, S_NULL                                    ; 07130: global_store_b128 v[22:23] /*v[278:279]*/, v[238:241], off
+    G1250_S_SET_VGPR_MSB 0x105                                                 ; 0713c: s_set_vgpr_msb 0x105
+    G1250_GLOBAL_STORE_B128 20, 2, S_NULL                                      ; 07140: global_store_b128 v[20:21] /*v[276:277]*/, v[2:5] /*v[258:261]*/, off
+    G1250_GLOBAL_STORE_B128 16, 6, S_NULL                                      ; 0714c: global_store_b128 v[16:17] /*v[272:273]*/, v[6:9] /*v[262:265]*/, off
+    G1250_S_SET_VGPR_MSB 0x500                                                 ; 07158: s_set_vgpr_msb 0x500
+L_0715c:
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0715c: s_set_vgpr_msb 8
+    G1250_V_CMP_EQ_U32_E64 0, R_IMM(0), R_VSRC(154), R_IMM(0)                  ; 07160: v_cmp_eq_u32_e64 s0, 0, v154 /*v666*/
+    G1250_S_WAIT_ALU 0xff9b                                                    ; 07168: s_wait_alu depctr_vm_vsrc(6)
+    G1250_S_SET_VGPR_MSB 0x804                                                 ; 0716c: s_set_vgpr_msb 0x804
+    G1250_V_ADD_NC_U32_E32 66, R_IMM(6), 10                                    ; 07170: v_add_nc_u32_e32 v66, 6, v10 /*v266*/
+    G1250_S_AND_B32 2, 0, S_VCC_LO                                             ; 07174: s_and_b32 s2, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 0, 2                                              ; 07178: s_and_saveexec_b32 s0, s2
+    G1250_S_SET_VGPR_MSB 0x400                                                 ; 0717c: s_set_vgpr_msb 0x400
+    G1250_S_CBRANCH_EXECZ L_07558                                              ; 07180: s_cbranch_execz 245
+    G1250_V_LSHLREV_B32_E32 67, R_IMM(17), 66                                  ; 07184: v_lshlrev_b32_e32 v67, 17, v66
+    G1250_V_MOV_B64_E32 68, 24                                                 ; 07188: v_mov_b64_e32 v[68:69], s[24:25]
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 0718c: s_set_vgpr_msb 1
+    G1250_V_ADD3_U32 67, R_VSRC(13), 1, R_VSRC(67)                             ; 07190: v_add3_u32 v67, v13 /*v269*/, s1, v67
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07198: s_set_vgpr_msb 0x100
+    G1250_V_PK_MUL_F32 58, R_VSRC(68), R_VSRC(58), R_IMM(0), P_OPSEL_HI(7)     ; 0719c: v_pk_mul_f32 v[58:59], v[68:69], v[58:59]
+    G1250_V_PK_MUL_F32 60, R_VSRC(68), R_VSRC(60), R_IMM(0), P_OPSEL_HI(7)     ; 071a4: v_pk_mul_f32 v[60:61], v[68:69], v[60:61]
+    G1250_V_PK_MUL_F32 62, R_VSRC(68), R_VSRC(62), R_IMM(0), P_OPSEL_HI(7)     ; 071ac: v_pk_mul_f32 v[62:63], v[68:69], v[62:63]
+    G1250_V_PK_MUL_F32 64, R_VSRC(68), R_VSRC(64), R_IMM(0), P_OPSEL_HI(7)     ; 071b4: v_pk_mul_f32 v[64:65], v[68:69], v[64:65]
+    G1250_S_SET_VGPR_MSB 0x4                                                   ; 071bc: s_set_vgpr_msb 4
+    G1250_V_OR_B32_E32 70, R_VSRC(67), 138                                     ; 071c0: v_or_b32_e32 v70, v67, v138 /*v394*/
+    G1250_S_SET_VGPR_MSB 0x400                                                 ; 071c4: s_set_vgpr_msb 0x400
+    G1250_V_PK_MUL_F32 50, R_VSRC(68), R_VSRC(50), R_IMM(0), P_OPSEL_HI(7)     ; 071c8: v_pk_mul_f32 v[50:51], v[68:69], v[50:51]
+    G1250_V_PK_MUL_F32 52, R_VSRC(68), R_VSRC(52), R_IMM(0), P_OPSEL_HI(7)     ; 071d0: v_pk_mul_f32 v[52:53], v[68:69], v[52:53]
+    G1250_V_PK_MUL_F32 54, R_VSRC(68), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)     ; 071d8: v_pk_mul_f32 v[54:55], v[68:69], v[54:55]
+    G1250_V_PK_MUL_F32 56, R_VSRC(68), R_VSRC(56), R_IMM(0), P_OPSEL_HI(7)     ; 071e0: v_pk_mul_f32 v[56:57], v[68:69], v[56:57]
+    G1250_V_ASHRREV_I32_E32 71, R_IMM(31), 70                                  ; 071e8: v_ashrrev_i32_e32 v71, 31, v70
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 071ec: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 72, R_VSRC(67), 149                                     ; 071f0: v_or_b32_e32 v72, v67, v149 /*v661*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 071f4: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 42, R_VSRC(68), R_VSRC(42), R_IMM(0), P_OPSEL_HI(7)     ; 071f8: v_pk_mul_f32 v[42:43], v[68:69], v[42:43]
+    G1250_V_PK_MUL_F32 44, R_VSRC(68), R_VSRC(44), R_IMM(0), P_OPSEL_HI(7)     ; 07200: v_pk_mul_f32 v[44:45], v[68:69], v[44:45]
+    G1250_V_PK_MUL_F32 46, R_VSRC(68), R_VSRC(46), R_IMM(0), P_OPSEL_HI(7)     ; 07208: v_pk_mul_f32 v[46:47], v[68:69], v[46:47]
+    G1250_V_LSHL_ADD_U64 70, R_VSRC(70), R_IMM(2), 68                          ; 07210: v_lshl_add_u64 v[70:71], v[70:71], 2, s[68:69]
+    G1250_V_ASHRREV_I32_E32 73, R_IMM(31), 72                                  ; 07218: v_ashrrev_i32_e32 v73, 31, v72
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0721c: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 74, R_VSRC(67), 148                                     ; 07220: v_or_b32_e32 v74, v67, v148 /*v660*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 07224: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 48, R_VSRC(68), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)     ; 07228: v_pk_mul_f32 v[48:49], v[68:69], v[48:49]
+    G1250_V_PK_MUL_F32 34, R_VSRC(68), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)     ; 07230: v_pk_mul_f32 v[34:35], v[68:69], v[34:35]
+    G1250_V_PK_MUL_F32 36, R_VSRC(68), R_VSRC(36), R_IMM(0), P_OPSEL_HI(7)     ; 07238: v_pk_mul_f32 v[36:37], v[68:69], v[36:37]
+    G1250_V_LSHL_ADD_U64 72, R_VSRC(72), R_IMM(2), 68                          ; 07240: v_lshl_add_u64 v[72:73], v[72:73], 2, s[68:69]
+    G1250_V_ASHRREV_I32_E32 75, R_IMM(31), 74                                  ; 07248: v_ashrrev_i32_e32 v75, 31, v74
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0724c: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 76, R_VSRC(67), 147                                     ; 07250: v_or_b32_e32 v76, v67, v147 /*v659*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 07254: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 38, R_VSRC(68), R_VSRC(38), R_IMM(0), P_OPSEL_HI(7)     ; 07258: v_pk_mul_f32 v[38:39], v[68:69], v[38:39]
+    G1250_V_PK_MUL_F32 40, R_VSRC(68), R_VSRC(40), R_IMM(0), P_OPSEL_HI(7)     ; 07260: v_pk_mul_f32 v[40:41], v[68:69], v[40:41]
+    G1250_V_PK_MUL_F32 26, R_VSRC(68), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)     ; 07268: v_pk_mul_f32 v[26:27], v[68:69], v[26:27]
+    G1250_V_LSHL_ADD_U64 74, R_VSRC(74), R_IMM(2), 68                          ; 07270: v_lshl_add_u64 v[74:75], v[74:75], 2, s[68:69]
+    G1250_V_ASHRREV_I32_E32 77, R_IMM(31), 76                                  ; 07278: v_ashrrev_i32_e32 v77, 31, v76
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0727c: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 78, R_VSRC(67), 146                                     ; 07280: v_or_b32_e32 v78, v67, v146 /*v658*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 07284: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 28, R_VSRC(68), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)     ; 07288: v_pk_mul_f32 v[28:29], v[68:69], v[28:29]
+    G1250_V_PK_MUL_F32 30, R_VSRC(68), R_VSRC(30), R_IMM(0), P_OPSEL_HI(7)     ; 07290: v_pk_mul_f32 v[30:31], v[68:69], v[30:31]
+    G1250_V_PK_MUL_F32 32, R_VSRC(68), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)     ; 07298: v_pk_mul_f32 v[32:33], v[68:69], v[32:33]
+    G1250_V_LSHL_ADD_U64 76, R_VSRC(76), R_IMM(2), 68                          ; 072a0: v_lshl_add_u64 v[76:77], v[76:77], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 072a8: s_wait_alu depctr_va_vdst(14)
+    G1250_GLOBAL_STORE_B128 70, 58, S_NULL                                     ; 072ac: global_store_b128 v[70:71], v[58:61], off
+    G1250_V_ASHRREV_I32_E32 79, R_IMM(31), 78                                  ; 072b8: v_ashrrev_i32_e32 v79, 31, v78
+    G1250_S_WAIT_XCNT 0x0                                                      ; 072bc: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 072c0: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 072c4: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 58, R_VSRC(67), 145                                     ; 072c8: v_or_b32_e32 v58, v67, v145 /*v657*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 072cc: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 18, R_VSRC(68), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)     ; 072d0: v_pk_mul_f32 v[18:19], v[68:69], v[18:19]
+    G1250_V_PK_MUL_F32 20, R_VSRC(68), R_VSRC(20), R_IMM(0), P_OPSEL_HI(7)     ; 072d8: v_pk_mul_f32 v[20:21], v[68:69], v[20:21]
+    G1250_V_PK_MUL_F32 22, R_VSRC(68), R_VSRC(22), R_IMM(0), P_OPSEL_HI(7)     ; 072e0: v_pk_mul_f32 v[22:23], v[68:69], v[22:23]
+    G1250_V_LSHL_ADD_U64 60, R_VSRC(78), R_IMM(2), 68                          ; 072e8: v_lshl_add_u64 v[60:61], v[78:79], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 072f0: s_wait_alu depctr_va_vdst(14)
+    G1250_GLOBAL_STORE_B128 72, 62, S_NULL                                     ; 072f4: global_store_b128 v[72:73], v[62:65], off
+    G1250_V_ASHRREV_I32_E32 59, R_IMM(31), 58                                  ; 07300: v_ashrrev_i32_e32 v59, 31, v58
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07304: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07308: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0730c: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 62, R_VSRC(67), 144                                     ; 07310: v_or_b32_e32 v62, v67, v144 /*v656*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 07314: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 24, R_VSRC(68), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)     ; 07318: v_pk_mul_f32 v[24:25], v[68:69], v[24:25]
+    G1250_V_PK_MUL_F32 10, R_VSRC(68), R_VSRC(10), R_IMM(0), P_OPSEL_HI(7)     ; 07320: v_pk_mul_f32 v[10:11], v[68:69], v[10:11]
+    G1250_V_PK_MUL_F32 12, R_VSRC(68), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)     ; 07328: v_pk_mul_f32 v[12:13], v[68:69], v[12:13]
+    G1250_V_LSHL_ADD_U64 58, R_VSRC(58), R_IMM(2), 68                          ; 07330: v_lshl_add_u64 v[58:59], v[58:59], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 07338: s_wait_alu depctr_va_vdst(14)
+    G1250_GLOBAL_STORE_B128 74, 50, S_NULL                                     ; 0733c: global_store_b128 v[74:75], v[50:53], off
+    G1250_V_ASHRREV_I32_E32 63, R_IMM(31), 62                                  ; 07348: v_ashrrev_i32_e32 v63, 31, v62
+    G1250_S_WAIT_XCNT 0x0                                                      ; 0734c: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07350: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 07354: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 50, R_VSRC(67), 143                                     ; 07358: v_or_b32_e32 v50, v67, v143 /*v655*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 0735c: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 14, R_VSRC(68), R_VSRC(14), R_IMM(0), P_OPSEL_HI(7)     ; 07360: v_pk_mul_f32 v[14:15], v[68:69], v[14:15]
+    G1250_V_PK_MUL_F32 16, R_VSRC(68), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)     ; 07368: v_pk_mul_f32 v[16:17], v[68:69], v[16:17]
+    G1250_V_PK_MUL_F32 2, R_VSRC(68), R_VSRC(2), R_IMM(0), P_OPSEL_HI(7)       ; 07370: v_pk_mul_f32 v[2:3], v[68:69], v[2:3]
+    G1250_V_LSHL_ADD_U64 52, R_VSRC(62), R_IMM(2), 68                          ; 07378: v_lshl_add_u64 v[52:53], v[62:63], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 07380: s_wait_alu depctr_va_vdst(14)
+    G1250_GLOBAL_STORE_B128 76, 54, S_NULL                                     ; 07384: global_store_b128 v[76:77], v[54:57], off
+    G1250_V_ASHRREV_I32_E32 51, R_IMM(31), 50                                  ; 07390: v_ashrrev_i32_e32 v51, 31, v50
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07394: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07398: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0739c: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 54, R_VSRC(67), 142                                     ; 073a0: v_or_b32_e32 v54, v67, v142 /*v654*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 073a4: s_set_vgpr_msb 0x800
+    G1250_V_PK_MUL_F32 4, R_VSRC(68), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)       ; 073a8: v_pk_mul_f32 v[4:5], v[68:69], v[4:5]
+    G1250_V_PK_MUL_F32 6, R_VSRC(68), R_VSRC(6), R_IMM(0), P_OPSEL_HI(7)       ; 073b0: v_pk_mul_f32 v[6:7], v[68:69], v[6:7]
+    G1250_V_PK_MUL_F32 8, R_VSRC(68), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)       ; 073b8: v_pk_mul_f32 v[8:9], v[68:69], v[8:9]
+    G1250_V_LSHL_ADD_U64 50, R_VSRC(50), R_IMM(2), 68                          ; 073c0: v_lshl_add_u64 v[50:51], v[50:51], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 073c8: s_wait_alu depctr_va_vdst(14)
+    G1250_GLOBAL_STORE_B128 60, 42, S_NULL                                     ; 073cc: global_store_b128 v[60:61], v[42:45], off
+    G1250_V_ASHRREV_I32_E32 55, R_IMM(31), 54                                  ; 073d8: v_ashrrev_i32_e32 v55, 31, v54
+    G1250_S_WAIT_XCNT 0x0                                                      ; 073dc: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 073e0: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 42, R_VSRC(67), 254                                     ; 073e4: v_or_b32_e32 v42, v67, v254
+    G1250_V_OR_B32_E32 44, R_VSRC(67), 255                                     ; 073e8: v_or_b32_e32 v44, v67, v255
+    G1250_S_SET_VGPR_MSB 0x4                                                   ; 073ec: s_set_vgpr_msb 4
+    G1250_V_OR_B32_E32 56, R_VSRC(67), 1                                       ; 073f0: v_or_b32_e32 v56, v67, v1 /*v257*/
+    G1250_S_SET_VGPR_MSB 0x408                                                 ; 073f4: s_set_vgpr_msb 0x408
+    G1250_V_OR_B32_E32 62, R_VSRC(67), 140                                     ; 073f8: v_or_b32_e32 v62, v67, v140 /*v652*/
+    G1250_V_LSHL_ADD_U64 54, R_VSRC(54), R_IMM(2), 68                          ; 073fc: v_lshl_add_u64 v[54:55], v[54:55], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 07404: s_wait_alu depctr_va_vdst(14)
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 07408: s_set_vgpr_msb 0x800
+    G1250_GLOBAL_STORE_B128 58, 46, S_NULL                                     ; 0740c: global_store_b128 v[58:59], v[46:49], off
+    G1250_V_DUAL3 VOPD3_ASHRREV_I32, 43, R_IMM(31), 42, 0, VOPD3_ASHRREV_I32, 45, R_IMM(31), 44, 0 ; 07418: v_dual_ashrrev_i32 v43, 31, v42 :: v_dual_ashrrev_i32 v45, 31, v44
+    G1250_V_DUAL3 VOPD3_ASHRREV_I32, 57, R_IMM(31), 56, 0, VOPD3_ASHRREV_I32, 63, R_IMM(31), 62, 0 ; 07424: v_dual_ashrrev_i32 v57, 31, v56 :: v_dual_ashrrev_i32 v63, 31, v62
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07430: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07434: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 07438: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 46, R_VSRC(67), 139                                     ; 0743c: v_or_b32_e32 v46, v67, v139 /*v651*/
+    G1250_V_LSHL_ADD_U64 42, R_VSRC(42), R_IMM(2), 68                          ; 07440: v_lshl_add_u64 v[42:43], v[42:43], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xef9f                                                    ; 07448: s_wait_alu depctr_va_vdst(14)
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 0744c: s_set_vgpr_msb 0x800
+    G1250_GLOBAL_STORE_B128 52, 34, S_NULL                                     ; 07450: global_store_b128 v[52:53], v[34:37], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; 0745c: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07460: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_LSHL_ADD_U64 34, R_VSRC(44), R_IMM(2), 68                          ; 07464: v_lshl_add_u64 v[34:35], v[44:45], 2, s[68:69]
+    G1250_S_WAIT_ALU 0xbf9f                                                    ; 0746c: s_wait_alu depctr_va_vdst(11)
+    G1250_GLOBAL_STORE_B128 50, 38, S_NULL                                     ; 07470: global_store_b128 v[50:51], v[38:41], off
+    G1250_V_LSHL_ADD_U64 36, R_VSRC(56), R_IMM(2), 68                          ; 0747c: v_lshl_add_u64 v[36:37], v[56:57], 2, s[68:69]
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07484: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07488: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_LSHL_ADD_U64 38, R_VSRC(62), R_IMM(2), 68                          ; 0748c: v_lshl_add_u64 v[38:39], v[62:63], 2, s[68:69]
+    G1250_V_ASHRREV_I32_E32 47, R_IMM(31), 46                                  ; 07494: v_ashrrev_i32_e32 v47, 31, v46
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 07498: s_set_vgpr_msb 8
+    G1250_V_OR_B32_E32 40, R_VSRC(67), 138                                     ; 0749c: v_or_b32_e32 v40, v67, v138 /*v650*/
+    G1250_V_OR_B32_E32 44, R_VSRC(67), 141                                     ; 074a0: v_or_b32_e32 v44, v67, v141 /*v653*/
+    G1250_S_WAIT_ALU 0xaf9f                                                    ; 074a4: s_wait_alu depctr_va_vdst(10)
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 074a8: s_set_vgpr_msb 0x800
+    G1250_GLOBAL_STORE_B128 54, 26, S_NULL                                     ; 074ac: global_store_b128 v[54:55], v[26:29], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; 074b8: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 074bc: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_LSHL_ADD_U64 26, R_VSRC(46), R_IMM(2), 68                          ; 074c0: v_lshl_add_u64 v[26:27], v[46:47], 2, s[68:69]
+    G1250_V_ASHRREV_I32_E32 41, R_IMM(31), 40                                  ; 074c8: v_ashrrev_i32_e32 v41, 31, v40
+    G1250_V_ASHRREV_I32_E32 45, R_IMM(31), 44                                  ; 074cc: v_ashrrev_i32_e32 v45, 31, v44
+    G1250_S_WAIT_ALU 0x9f9f                                                    ; 074d0: s_wait_alu depctr_va_vdst(9)
+    G1250_GLOBAL_STORE_B128 42, 30, S_NULL                                     ; 074d4: global_store_b128 v[42:43], v[30:33], off
+    G1250_S_WAIT_ALU 0x8f9f                                                    ; 074e0: s_wait_alu depctr_va_vdst(8)
+    G1250_GLOBAL_STORE_B128 34, 18, S_NULL                                     ; 074e4: global_store_b128 v[34:35], v[18:21], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; 074f0: s_wait_xcnt 0x0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 074f4: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_LSHL_ADD_U64 18, R_VSRC(40), R_IMM(2), 68                          ; 074f8: v_lshl_add_u64 v[18:19], v[40:41], 2, s[68:69]
+    G1250_S_WAIT_ALU 0x8f9f                                                    ; 07500: s_wait_alu depctr_va_vdst(8)
+    G1250_GLOBAL_STORE_B128 36, 22, S_NULL                                     ; 07504: global_store_b128 v[36:37], v[22:25], off
+    G1250_V_LSHL_ADD_U64 20, R_VSRC(44), R_IMM(2), 68                          ; 07510: v_lshl_add_u64 v[20:21], v[44:45], 2, s[68:69]
+    G1250_S_WAIT_ALU 0x8f9f                                                    ; 07518: s_wait_alu depctr_va_vdst(8)
+    G1250_GLOBAL_STORE_B128 38, 10, S_NULL                                     ; 0751c: global_store_b128 v[38:39], v[10:13], off
+    G1250_S_WAIT_ALU 0x4f9f                                                    ; 07528: s_wait_alu depctr_va_vdst(4)
+    G1250_GLOBAL_STORE_B128 26, 14, S_NULL                                     ; 0752c: global_store_b128 v[26:27], v[14:17], off
+    G1250_S_WAIT_ALU 0x1f9f                                                    ; 07538: s_wait_alu depctr_va_vdst(1)
+    G1250_GLOBAL_STORE_B128 18, 2, S_NULL                                      ; 0753c: global_store_b128 v[18:19], v[2:5], off
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 07548: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 20, 6, S_NULL                                      ; 0754c: global_store_b128 v[20:21], v[6:9], off
+L_07558:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07558: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 0755c: s_or_b32 exec_lo, exec_lo, s0
+    G1250_V_CMP_EQ_U32_E64 0, R_IMM(0), R_VSRC(1), R_IMM(0)                    ; 07560: v_cmp_eq_u32_e64 s0, 0, v1
+    G1250_S_WAIT_ALU 0xff83                                                    ; 07568: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 0756c: s_set_vgpr_msb 1
+    G1250_V_LSHL_ADD_U32 6, R_VSRC(12), R_IMM(6), 22                           ; 07570: v_lshl_add_u32 v6, v12 /*v268*/, 6, s22
+    G1250_V_MOV_B32_E32 1, R_IMM(0)                                            ; 07578: v_mov_b32_e32 v1, 0
+    G1250_V_LSHL_ADD_U32 2, R_VSRC(10), R_IMM(10), R_VSRC(6)                   ; 0757c: v_lshl_add_u32 v2, v10 /*v266*/, 10, v6
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 07584: s_set_vgpr_msb 0x100
+    G1250_V_LSHL_ADD_U32 0, R_VSRC(0), R_IMM(10), R_VSRC(6)                    ; 07588: v_lshl_add_u32 v0, v0, 10, v6
+    G1250_S_SET_VGPR_MSB 0x1                                                   ; 07590: s_set_vgpr_msb 1
+    G1250_V_LSHL_ADD_U32 4, R_VSRC(11), R_IMM(10), R_VSRC(6)                   ; 07594: v_lshl_add_u32 v4, v11 /*v267*/, 10, v6
+    G1250_S_SET_VGPR_MSB 0x100                                                 ; 0759c: s_set_vgpr_msb 0x100
+    G1250_V_DUAL3 VOPD3_MOV_B32, 5, R_VSRC(1), 0, 0, VOPD3_ASHRREV_I32, 3, R_IMM(31), 2, 0 ; 075a0: v_dual_mov_b32 v5, v1 :: v_dual_ashrrev_i32 v3, 31, v2
+    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 075ac: s_and_b32 s1, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 3, 1                                              ; 075b0: s_and_saveexec_b32 s3, s1
+    G1250_S_CBRANCH_EXECZ L_07608                                              ; 075b4: s_cbranch_execz 20
+    G1250_V_LSHL_ADD_U64 8, R_VSRC(2), R_IMM(2), 70                            ; 075b8: v_lshl_add_u64 v[8:9], v[2:3], 2, s[70:71]
+    G1250_V_LSHL_ADD_U64 10, R_VSRC(0), R_IMM(2), 70                           ; 075c0: v_lshl_add_u64 v[10:11], v[0:1], 2, s[70:71]
+    G1250_V_LSHL_ADD_U64 12, R_VSRC(4), R_IMM(2), 70                           ; 075c8: v_lshl_add_u64 v[12:13], v[4:5], 2, s[70:71]
+    G1250_S_WAIT_ALU 0x2f9f                                                    ; 075d0: s_wait_alu depctr_va_vdst(2)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 075d4: s_set_vgpr_msb 8
+    G1250_GLOBAL_STORE_B32 8, 153, S_NULL                                      ; 075d8: global_store_b32 v[8:9], v153 /*v665*/, off
+    G1250_S_WAIT_ALU 0x1f9f                                                    ; 075e4: s_wait_alu depctr_va_vdst(1)
+    G1250_GLOBAL_STORE_B32 10, 152, S_NULL                                     ; 075e8: global_store_b32 v[10:11], v152 /*v664*/, off
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 075f4: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B32 12, 151, S_NULL                                     ; 075f8: global_store_b32 v[12:13], v151 /*v663*/, off
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 07604: s_set_vgpr_msb 0x800
+L_07608:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07608: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 3                                     ; 0760c: s_or_b32 exec_lo, exec_lo, s3
+    G1250_V_LSHL_ADD_U32 6, R_VSRC(66), R_IMM(10), R_VSRC(6)                   ; 07610: v_lshl_add_u32 v6, v66, 10, v6
+    G1250_V_MOV_B32_E32 7, R_VSRC(1)                                           ; 07618: v_mov_b32_e32 v7, v1
+    G1250_S_AND_B32 2, 0, 2                                                    ; 0761c: s_and_b32 s2, s0, s2
+    G1250_S_AND_SAVEEXEC_B32 0, 2                                              ; 07620: s_and_saveexec_b32 s0, s2
+    G1250_S_CBRANCH_EXECNZ L_0767c                                             ; 07624: s_cbranch_execnz 21
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 07628: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_AND_SAVEEXEC_B32 3, 1                                              ; 0762c: s_and_saveexec_b32 s3, s1
+    G1250_S_CBRANCH_EXECNZ L_076b0                                             ; 07630: s_cbranch_execnz 31
+L_07634:
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 3                                     ; 07634: s_or_b32 exec_lo, exec_lo, s3
+    G1250_S_AND_SAVEEXEC_B32 0, 2                                              ; 07638: s_and_saveexec_b32 s0, s2
+    G1250_S_XOR_B32 0, S_EXEC_LO, 0                                            ; 0763c: s_xor_b32 s0, exec_lo, s0
+    G1250_S_CBRANCH_EXECZ L_07674                                              ; 07640: s_cbranch_execz 12
+L_07644:
+    G1250_S_WAIT_ALU 0xff87                                                    ; 07644: s_wait_alu depctr_vm_vsrc(1)
+    G1250_V_LSHL_ADD_U64 0, R_VSRC(6), R_IMM(2), 72                            ; 07648: v_lshl_add_u64 v[0:1], v[6:7], 2, s[72:73]
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 07650: s_set_vgpr_msb 8
+    G1250_V_CMP_LG_F32_E32 S_LIT32, 150, 0xff800000                            ; 07654: v_cmp_lg_f32_e32 vcc_lo, 0xff800000, v150 /*v662*/
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 0765c: s_set_vgpr_msb 0x800
+    G1250_V_CNDMASK_B32_E32 2, R_IMM(0), 251                                   ; 07660: v_cndmask_b32_e32 v2, 0, v251, vcc_lo
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 07664: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B32 0, 2, S_NULL                                        ; 07668: global_store_b32 v[0:1], v2, off
+L_07674:
+    G1250_S_SENDMSG 0x3                                                        ; 07674: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
+    G1250_S_ENDPGM                                                             ; 07678: s_endpgm
+L_0767c:
+    G1250_S_WAIT_ALU 0xff8b                                                    ; 0767c: s_wait_alu depctr_vm_vsrc(2)
+    G1250_V_LSHL_ADD_U64 8, R_VSRC(6), R_IMM(2), 70                            ; 07680: v_lshl_add_u64 v[8:9], v[6:7], 2, s[70:71]
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 07688: s_wait_alu depctr_va_vdst(0)
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 0768c: s_set_vgpr_msb 8
+    G1250_GLOBAL_STORE_B32 8, 150, S_NULL                                      ; 07690: global_store_b32 v[8:9], v150 /*v662*/, off
+    G1250_S_WAIT_XCNT 0x0                                                      ; 0769c: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 076a0: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_AND_SAVEEXEC_B32 3, 1                                              ; 076a4: s_and_saveexec_b32 s3, s1
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 076a8: s_set_vgpr_msb 0x800
+    G1250_S_CBRANCH_EXECZ L_07634                                              ; 076ac: s_cbranch_execz 65505
+L_076b0:
+    G1250_V_LSHL_ADD_U64 2, R_VSRC(2), R_IMM(2), 72                            ; 076b0: v_lshl_add_u64 v[2:3], v[2:3], 2, s[72:73]
+    G1250_V_LSHL_ADD_U64 4, R_VSRC(4), R_IMM(2), 72                            ; 076b8: v_lshl_add_u64 v[4:5], v[4:5], 2, s[72:73]
+    G1250_V_LSHL_ADD_U64 0, R_VSRC(0), R_IMM(2), 72                            ; 076c0: v_lshl_add_u64 v[0:1], v[0:1], 2, s[72:73]
+    G1250_S_SET_VGPR_MSB 0x8                                                   ; 076c8: s_set_vgpr_msb 8
+    G1250_V_CMP_LG_F32_E32 S_LIT32, 153, 0xff800000                            ; 076cc: v_cmp_lg_f32_e32 vcc_lo, 0xff800000, v153 /*v665*/
+    G1250_V_CMP_LG_F32_E64 0, S_LIT32, R_VSRC(152), R_IMM(0), 0, 0xff800000    ; 076d4: v_cmp_lg_f32_e64 s0, 0xff800000, v152 /*v664*/
+    G1250_V_CMP_LG_F32_E64 1, S_LIT32, R_VSRC(151), R_IMM(0), 0, 0xff800000    ; 076e0: v_cmp_lg_f32_e64 s1, 0xff800000, v151 /*v663*/
+    G1250_S_WAIT_ALU 0xff83                                                    ; 076ec: s_wait_alu depctr_vm_vsrc(0)
+    G1250_S_SET_VGPR_MSB 0x800                                                 ; 076f0: s_set_vgpr_msb 0x800
+    G1250_V_DUAL3 VOPD3_CNDMASK_B32, 8, R_IMM(0), 252, 106, VOPD3_CNDMASK_B32, 9, R_IMM(0), 253, 0 ; 076f4: v_dual_cndmask_b32 v8, 0, v252, vcc_lo :: v_dual_cndmask_b32 v9, 0, v253, s0
+    G1250_V_CNDMASK_B32_E64 10, R_IMM(0), R_VSRC(250), 1                       ; 07700: v_cndmask_b32_e64 v10, 0, v250, s1
+    G1250_S_WAIT_ALU 0x1f9f                                                    ; 07708: s_wait_alu depctr_va_vdst(1)
+    G1250_S_CLAUSE 0x1                                                         ; 0770c: s_clause 0x1
+    G1250_GLOBAL_STORE_B32 2, 8, S_NULL                                        ; 07710: global_store_b32 v[2:3], v8, off
+    G1250_GLOBAL_STORE_B32 0, 9, S_NULL                                        ; 0771c: global_store_b32 v[0:1], v9, off
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 07728: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B32 4, 10, S_NULL                                       ; 0772c: global_store_b32 v[4:5], v10, off
+    G1250_S_WAIT_XCNT 0x0                                                      ; 07738: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 3                                     ; 0773c: s_or_b32 exec_lo, exec_lo, s3
+    G1250_S_AND_SAVEEXEC_B32 0, 2                                              ; 07740: s_and_saveexec_b32 s0, s2
+    G1250_S_XOR_B32 0, S_EXEC_LO, 0                                            ; 07744: s_xor_b32 s0, exec_lo, s0
+    G1250_S_CBRANCH_EXECNZ L_07644                                             ; 07748: s_cbranch_execnz 65470
+    G1250_S_BRANCH L_07674                                                     ; 0774c: s_branch 65481
