@@ -145,6 +145,12 @@ CB_BINS   := \
 	$(BUILD)/k_cb_split_ag_preexp_norm_q4_tp4.bin \
 	$(BUILD)/k_cb_router_bucket_fused_tp4.bin
 
+ifeq ($(SPX_TP4),1)
+CB_BINS += \
+	$(BUILD)/k_cb_moe_gu_mxfp4_persist_tk512.bin \
+	$(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin
+endif
+
 .PHONY: all objs top_objs kernels clean
 
 all: objs kernels
