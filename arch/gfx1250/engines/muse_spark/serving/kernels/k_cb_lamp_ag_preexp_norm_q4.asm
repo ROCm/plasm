@@ -148,17 +148,20 @@ times (256 - 64) db 0
     G1250_GLOBAL_LOAD_B128_SYS 20, 2, 4, 512
     R4_S_WAIT_LOADCNT    0
 
-    R4_S_MOV_B32         38, R_IMM(0)
-    %assign _d 0
-    %rep 8
-    R4_V_LSHLREV_B32_E32 44, R_IMM(16), (16 + _d)
+    ; Packed v_pk_min_i16 sentinel check over v[16..23] (0x8000 = -32768)
+    dd 0xcc084000 | (44), 0x1a020100 | (16) | ((17) << 9)
+    dd 0xcc084000 | (45), 0x1a020100 | (18) | ((19) << 9)
+    dd 0xcc084000 | (44), 0x1a020100 | (44) | ((20) << 9)
+    dd 0xcc084000 | (45), 0x1a020100 | (45) | ((21) << 9)
+    dd 0xcc084000 | (44), 0x1a020100 | (44) | ((22) << 9)
+    dd 0xcc084000 | (45), 0x1a020100 | (45) | ((23) << 9)
+    dd 0xcc084000 | (44), 0x1a020100 | (44) | ((45) << 9)
+    R4_V_LSHLREV_B32_E32 45, R_IMM(16), 44
+    R4_V_AND_B32_E32     44, 31, 44
+    R4_V_CMP_EQ_U32_E32  35, 45
+    R4_S_MOV_B32         38, S_VCC_LO
     R4_V_CMP_EQ_U32_E32  35, 44
     R4_S_OR_B32          38, 38, S_VCC_LO
-    R4_V_AND_B32_E32     44, 31, (16 + _d)
-    R4_V_CMP_EQ_U32_E32  35, 44
-    R4_S_OR_B32          38, 38, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC0    .delay
 
