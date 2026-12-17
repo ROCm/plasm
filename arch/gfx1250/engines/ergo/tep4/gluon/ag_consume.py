@@ -14,7 +14,7 @@ from triton.experimental.gluon import language as gl
 SENT = gl.constexpr(-32768)  # bf16 -0.0 as int16
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["S"])
 def _ergo_ag_consume(
     XG,
     XOut,
@@ -43,7 +43,7 @@ def _ergo_ag_consume(
     while pending != 0:
         bits = gl.load(XG + off, cache_modifier=".cv", volatile=True)
         pending = gl.max(gl.max((bits == SENT).to(gl.int32), axis=1), axis=0)
-    gl.store(XG + off, gl.full([NB, 32], SENT, gl.int16, L2))
+    gl.store(XG + off, gl.full([NB, 32], SENT, gl.int16, L2), cache_modifier=".wt")  # write-through: see boundary.py
     x = bits.to(gl.bfloat16, bitcast=True)
     gl.store(XOut + off, x)
     if MX:

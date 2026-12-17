@@ -25,7 +25,7 @@ from triton.experimental import gluon
 from triton.experimental.gluon import language as gl
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["M"])  # any S = 7 c
 def _ergo_qkv_gemm(
     QOut,
     KCache,

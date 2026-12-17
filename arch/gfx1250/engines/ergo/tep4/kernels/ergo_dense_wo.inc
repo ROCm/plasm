@@ -2,7 +2,7 @@
 %define ERGO_DENSE_WO_BLOCK_X 128
 %define ERGO_DENSE_WO_LDS 221152
 %define ERGO_DENSE_WO_KARG_SIZE 96
-%define ERGO_DENSE_WO_VGPRS 468
+%define ERGO_DENSE_WO_VGPRS 442
 %define ERGO_DENSE_WO_KA_Y 0     ; 8 B global_buffer *bf16
 %define ERGO_DENSE_WO_KA_X 8     ; 8 B global_buffer *bf16
 %define ERGO_DENSE_WO_KA_W 16    ; 8 B global_buffer *bf16

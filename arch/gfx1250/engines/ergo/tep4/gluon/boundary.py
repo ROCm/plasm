@@ -12,6 +12,10 @@ Pushes are plain stores: Triton follows each cache_modifier=".wt" store
 (NT, system scope) with s_wait_storecnt 0, one xGMI round trip a store
 (MI455X 2026-12-17: wo's push +53 us, plain stores +6 us); Lamport needs no
 order between stores, and the producer's end-of-kernel release publishes them.
+The reader's reset to -0.0 is the opposite case: a plain store can stay dirty in the
+reader's L2 while the next round's remote push lands in HBM over xGMI, and the later
+eviction overwrites the new data with -0.0 (a poller then waits forever: seen as a hang
+at S = 224, 2026-12-17). Resets are write-through system-scope stores (".wt").
 
 _ergo_moe_combine (one program a row t, every rank):
     acc = sum over t's local picks k in top-k order of
@@ -128,7 +132,7 @@ def _poll_sum4(Inbox, r, rows_per_rank, H: gl.constexpr, L2: gl.constexpr):
     while pending != 0:
         bits = gl.load(ptrs, cache_modifier=".cv", volatile=True)
         pending = gl.max(gl.max((bits == SENT).to(gl.int32), axis=1), axis=0)
-    gl.store(ptrs, gl.full([4, H], SENT, gl.int16, L2))
+    gl.store(ptrs, gl.full([4, H], SENT, gl.int16, L2), cache_modifier=".wt")  # see the module docstring
     v = gl.sum(bits.to(gl.bfloat16, bitcast=True).to(gl.float32), axis=0)
     return v.to(gl.bfloat16).to(gl.float32)
 

@@ -37,7 +37,7 @@ def _warp_bases(num_warps, n_bits):
     return [[0, 1 << i] for i in range(n_bits)] + [[1 << i, 0] for i in range(bits - n_bits)]
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["M", "rows_per_rank"])  # any S = 7 c; R = S / 4
 def _ergo_dense_gemm(
     Y,
     X,

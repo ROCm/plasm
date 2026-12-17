@@ -25,7 +25,7 @@
 ;   +0x058 8 profile_scratch
 %include "gfx1250_ext.inc"
 
-    G1250_KERNEL_DESC_FULL 73696, 0, 96, 0xc00f0010, 0x00000384, 0x000002e0, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
+    G1250_KERNEL_DESC_FULL 73696, 0, 96, 0xc00f0010, 0x00000384, 0x000002f0, 0x0408, 0x0000  ; lds, private, kernarg, rsrc1, rsrc2, rsrc3, code_props, preload
 
 code_start:
     G1250_S_SETREG_IMM32_B32 HWREG(1, 25, 1), 0x1                              ; 00000: s_setreg_imm32_b32 hwreg(HW_REG_WAVE_MODE, 25, 1), 1
@@ -556,7 +556,7 @@ L_00b7c:
     G1250_DS_LOAD_B32 0, 0                                                     ; 00ba0: ds_load_b32 v0, v0
     G1250_S_WAIT_DSCNT 0x0                                                     ; 00ba8: s_wait_dscnt 0x0
     G1250_V_CMP_NE_U32_E32 R_IMM(7), 0                                         ; 00bac: v_cmp_ne_u32_e32 vcc_lo, 7, v0
-    G1250_S_CBRANCH_VCCNZ L_016ac                                              ; 00bb0: s_cbranch_vccnz 702
+    G1250_S_CBRANCH_VCCNZ L_01754                                              ; 00bb0: s_cbranch_vccnz 744
     G1250_S_SET_VGPR_MSB 0x1                                                   ; 00bb4: s_set_vgpr_msb 1
     G1250_S_CLAUSE 0x25                                                        ; 00bb8: s_clause 0x25
     G1250_GLOBAL_LOAD_B128 196, 2, 4, 16, M_TH(1)                              ; 00bbc: global_load_b128 v[196:199], v2 /*v258*/, s[4:5] offset:16 th:TH_LOAD_NT
@@ -727,17 +727,17 @@ L_00efc:
     G1250_V_PK_ADD_F32 118, R_VSRC(118), R_VSRC(202), R_IMM(0), P_OPSEL_HI(7)  ; 01154: v_pk_add_f32 v[118:119], v[118:119], v[202:203]
     G1250_V_PK_ADD_F32 120, R_VSRC(120), R_VSRC(208), R_IMM(0), P_OPSEL_HI(7)  ; 0115c: v_pk_add_f32 v[120:121], v[120:121], v[208:209]
     G1250_V_PK_ADD_F32 122, R_VSRC(122), R_VSRC(210), R_IMM(0), P_OPSEL_HI(7)  ; 01164: v_pk_add_f32 v[122:123], v[122:123], v[210:211]
-    G1250_V_PK_ADD_F32 124, R_VSRC(112), R_VSRC(204), R_IMM(0), P_OPSEL_HI(7)  ; 0116c: v_pk_add_f32 v[124:125], v[112:113], v[204:205]
-    G1250_V_PK_ADD_F32 126, R_VSRC(114), R_VSRC(206), R_IMM(0), P_OPSEL_HI(7)  ; 01174: v_pk_add_f32 v[126:127], v[114:115], v[206:207]
-    G1250_V_PK_ADD_F32 112, R_VSRC(116), R_VSRC(216), R_IMM(0), P_OPSEL_HI(7)  ; 0117c: v_pk_add_f32 v[112:113], v[116:117], v[216:217]
-    G1250_V_PK_ADD_F32 114, R_VSRC(118), R_VSRC(218), R_IMM(0), P_OPSEL_HI(7)  ; 01184: v_pk_add_f32 v[114:115], v[118:119], v[218:219]
+    G1250_V_PK_ADD_F32 112, R_VSRC(112), R_VSRC(204), R_IMM(0), P_OPSEL_HI(7)  ; 0116c: v_pk_add_f32 v[112:113], v[112:113], v[204:205]
+    G1250_V_PK_ADD_F32 124, R_VSRC(114), R_VSRC(206), R_IMM(0), P_OPSEL_HI(7)  ; 01174: v_pk_add_f32 v[124:125], v[114:115], v[206:207]
+    G1250_V_PK_ADD_F32 114, R_VSRC(116), R_VSRC(216), R_IMM(0), P_OPSEL_HI(7)  ; 0117c: v_pk_add_f32 v[114:115], v[116:117], v[216:217]
+    G1250_V_PK_ADD_F32 116, R_VSRC(118), R_VSRC(218), R_IMM(0), P_OPSEL_HI(7)  ; 01184: v_pk_add_f32 v[116:117], v[118:119], v[218:219]
     G1250_S_WAIT_LOADCNT 0x4                                                   ; 0118c: s_wait_loadcnt 0x4
-    G1250_V_PK_ADD_F32 116, R_VSRC(120), R_VSRC(224), R_IMM(0), P_OPSEL_HI(7)  ; 01190: v_pk_add_f32 v[116:117], v[120:121], v[224:225]
-    G1250_V_PK_ADD_F32 118, R_VSRC(122), R_VSRC(226), R_IMM(0), P_OPSEL_HI(7)  ; 01198: v_pk_add_f32 v[118:119], v[122:123], v[226:227]
-    G1250_V_PK_ADD_F32 120, R_VSRC(124), R_VSRC(220), R_IMM(0), P_OPSEL_HI(7)  ; 011a0: v_pk_add_f32 v[120:121], v[124:125], v[220:221]
-    G1250_V_PK_ADD_F32 122, R_VSRC(126), R_VSRC(222), R_IMM(0), P_OPSEL_HI(7)  ; 011a8: v_pk_add_f32 v[122:123], v[126:127], v[222:223]
+    G1250_V_PK_ADD_F32 118, R_VSRC(120), R_VSRC(224), R_IMM(0), P_OPSEL_HI(7)  ; 01190: v_pk_add_f32 v[118:119], v[120:121], v[224:225]
+    G1250_V_PK_ADD_F32 120, R_VSRC(122), R_VSRC(226), R_IMM(0), P_OPSEL_HI(7)  ; 01198: v_pk_add_f32 v[120:121], v[122:123], v[226:227]
+    G1250_V_PK_ADD_F32 122, R_VSRC(112), R_VSRC(220), R_IMM(0), P_OPSEL_HI(7)  ; 011a0: v_pk_add_f32 v[122:123], v[112:113], v[220:221]
+    G1250_V_PK_ADD_F32 124, R_VSRC(124), R_VSRC(222), R_IMM(0), P_OPSEL_HI(7)  ; 011a8: v_pk_add_f32 v[124:125], v[124:125], v[222:223]
     G1250_S_SET_VGPR_MSB 0x1                                                   ; 011b0: s_set_vgpr_msb 1
-    G1250_V_LSHL_OR_B32 124, R_VSRC(0), R_IMM(2), 22                           ; 011b4: v_lshl_or_b32 v124, v0 /*v256*/, 2, s22
+    G1250_V_LSHL_OR_B32 112, R_VSRC(0), R_IMM(2), 22                           ; 011b4: v_lshl_or_b32 v112, v0 /*v256*/, 2, s22
     G1250_S_SET_VGPR_MSB 0x110                                                 ; 011bc: s_set_vgpr_msb 0x110
     G1250_V_PK_ADD_F32 108, R_VSRC(176), R_VSRC(108), R_IMM(0), P_OPSEL_HI(7)  ; 011c0: v_pk_add_f32 v[108:109], v[176:177], v[108:109]
     G1250_V_PK_ADD_F32 110, R_VSRC(178), R_VSRC(110), R_IMM(0), P_OPSEL_HI(7)  ; 011c8: v_pk_add_f32 v[110:111], v[178:179], v[110:111]
@@ -748,210 +748,246 @@ L_00efc:
     G1250_V_PK_ADD_F32 126, R_VSRC(228), R_VSRC(96), R_IMM(0), P_OPSEL_HI(7)   ; 011f0: v_pk_add_f32 v[126:127], v[228:229], v[96:97]
     G1250_V_PK_ADD_F32 98, R_VSRC(230), R_VSRC(98), R_IMM(0), P_OPSEL_HI(7)    ; 011f8: v_pk_add_f32 v[98:99], v[230:231], v[98:99]
     G1250_V_AND_OR_B32 96, R_VSRC(213), R_IMM(7), 2                            ; 01200: v_and_or_b32 v96, v213, 7, s2
-    G1250_V_CMP_GT_I32_E32 S_LIT32, 124, 0x100                                 ; 01208: v_cmp_gt_i32_e32 vcc_lo, 0x100, v124
+    G1250_V_CMP_GT_I32_E32 S_LIT32, 112, 0x100                                 ; 01208: v_cmp_gt_i32_e32 vcc_lo, 0x100, v112
     G1250_V_LSHLREV_B32_E32 97, R_IMM(5), 212                                  ; 01210: v_lshlrev_b32_e32 v97, 5, v212
-    G1250_V_ASHRREV_I32_E32 125, R_IMM(31), 124                                ; 01214: v_ashrrev_i32_e32 v125, 31, v124
+    G1250_V_ASHRREV_I32_E32 113, R_IMM(31), 112                                ; 01214: v_ashrrev_i32_e32 v113, 31, v112
     G1250_V_PK_ADD_F32 92, R_VSRC(108), R_VSRC(92), R_IMM(0), P_OPSEL_HI(7)    ; 01218: v_pk_add_f32 v[92:93], v[108:109], v[92:93]
     G1250_V_PK_ADD_F32 94, R_VSRC(110), R_VSRC(94), R_IMM(0), P_OPSEL_HI(7)    ; 01220: v_pk_add_f32 v[94:95], v[110:111], v[94:95]
     G1250_V_PK_ADD_F32 84, R_VSRC(100), R_VSRC(84), R_IMM(0), P_OPSEL_HI(7)    ; 01228: v_pk_add_f32 v[84:85], v[100:101], v[84:85]
     G1250_V_PK_ADD_F32 86, R_VSRC(102), R_VSRC(86), R_IMM(0), P_OPSEL_HI(7)    ; 01230: v_pk_add_f32 v[86:87], v[102:103], v[86:87]
     G1250_V_PK_ADD_F32 88, R_VSRC(104), R_VSRC(88), R_IMM(0), P_OPSEL_HI(7)    ; 01238: v_pk_add_f32 v[88:89], v[104:105], v[88:89]
     G1250_V_PK_ADD_F32 90, R_VSRC(106), R_VSRC(90), R_IMM(0), P_OPSEL_HI(7)    ; 01240: v_pk_add_f32 v[90:91], v[106:107], v[90:91]
-    G1250_V_PK_ADD_F32 100, R_VSRC(126), R_VSRC(80), R_IMM(0), P_OPSEL_HI(7)   ; 01248: v_pk_add_f32 v[100:101], v[126:127], v[80:81]
+    G1250_V_PK_ADD_F32 80, R_VSRC(126), R_VSRC(80), R_IMM(0), P_OPSEL_HI(7)    ; 01248: v_pk_add_f32 v[80:81], v[126:127], v[80:81]
     G1250_V_PK_ADD_F32 82, R_VSRC(98), R_VSRC(82), R_IMM(0), P_OPSEL_HI(7)     ; 01250: v_pk_add_f32 v[82:83], v[98:99], v[82:83]
     G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(96), R_IMM(0)                         ; 01258: v_cmp_gt_i32_e64 s0, s33, v96
     G1250_V_BITOP3_B32 97, R_VSRC(97), R_VSRC(212), R_VSRC(4), BITOP3(0x36)    ; 01260: v_bitop3_b32 v97, v97, v212, v4 /*v260*/ bitop3:0x36
-    G1250_V_LSHLREV_B64_E32 80, R_IMM(2), 124                                  ; 01268: v_lshlrev_b64_e32 v[80:81], 2, v[124:125]
-    G1250_V_PK_ADD_F32 76, R_VSRC(92), R_VSRC(76), R_IMM(0), P_OPSEL_HI(7)     ; 0126c: v_pk_add_f32 v[76:77], v[92:93], v[76:77]
-    G1250_V_PK_ADD_F32 78, R_VSRC(94), R_VSRC(78), R_IMM(0), P_OPSEL_HI(7)     ; 01274: v_pk_add_f32 v[78:79], v[94:95], v[78:79]
-    G1250_V_PK_ADD_F32 68, R_VSRC(84), R_VSRC(68), R_IMM(0), P_OPSEL_HI(7)     ; 0127c: v_pk_add_f32 v[68:69], v[84:85], v[68:69]
-    G1250_V_PK_ADD_F32 70, R_VSRC(86), R_VSRC(70), R_IMM(0), P_OPSEL_HI(7)     ; 01284: v_pk_add_f32 v[70:71], v[86:87], v[70:71]
-    G1250_V_PK_ADD_F32 72, R_VSRC(88), R_VSRC(72), R_IMM(0), P_OPSEL_HI(7)     ; 0128c: v_pk_add_f32 v[72:73], v[88:89], v[72:73]
-    G1250_V_PK_ADD_F32 74, R_VSRC(90), R_VSRC(74), R_IMM(0), P_OPSEL_HI(7)     ; 01294: v_pk_add_f32 v[74:75], v[90:91], v[74:75]
-    G1250_V_PK_ADD_F32 64, R_VSRC(100), R_VSRC(64), R_IMM(0), P_OPSEL_HI(7)    ; 0129c: v_pk_add_f32 v[64:65], v[100:101], v[64:65]
-    G1250_V_PK_ADD_F32 66, R_VSRC(82), R_VSRC(66), R_IMM(0), P_OPSEL_HI(7)     ; 012a4: v_pk_add_f32 v[66:67], v[82:83], v[66:67]
-    G1250_V_PK_ADD_F32 60, R_VSRC(76), R_VSRC(60), R_IMM(0), P_OPSEL_HI(7)     ; 012ac: v_pk_add_f32 v[60:61], v[76:77], v[60:61]
-    G1250_V_PK_ADD_F32 62, R_VSRC(78), R_VSRC(62), R_IMM(0), P_OPSEL_HI(7)     ; 012b4: v_pk_add_f32 v[62:63], v[78:79], v[62:63]
-    G1250_V_PK_ADD_F32 52, R_VSRC(68), R_VSRC(52), R_IMM(0), P_OPSEL_HI(7)     ; 012bc: v_pk_add_f32 v[52:53], v[68:69], v[52:53]
-    G1250_V_PK_ADD_F32 54, R_VSRC(70), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)     ; 012c4: v_pk_add_f32 v[54:55], v[70:71], v[54:55]
-    G1250_V_PK_ADD_F32 56, R_VSRC(72), R_VSRC(56), R_IMM(0), P_OPSEL_HI(7)     ; 012cc: v_pk_add_f32 v[56:57], v[72:73], v[56:57]
-    G1250_V_PK_ADD_F32 58, R_VSRC(74), R_VSRC(58), R_IMM(0), P_OPSEL_HI(7)     ; 012d4: v_pk_add_f32 v[58:59], v[74:75], v[58:59]
-    G1250_V_PK_ADD_F32 48, R_VSRC(64), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)     ; 012dc: v_pk_add_f32 v[48:49], v[64:65], v[48:49]
-    G1250_V_PK_ADD_F32 50, R_VSRC(66), R_VSRC(50), R_IMM(0), P_OPSEL_HI(7)     ; 012e4: v_pk_add_f32 v[50:51], v[66:67], v[50:51]
-    G1250_V_PK_ADD_F32 44, R_VSRC(60), R_VSRC(44), R_IMM(0), P_OPSEL_HI(7)     ; 012ec: v_pk_add_f32 v[44:45], v[60:61], v[44:45]
-    G1250_V_PK_ADD_F32 46, R_VSRC(62), R_VSRC(46), R_IMM(0), P_OPSEL_HI(7)     ; 012f4: v_pk_add_f32 v[46:47], v[62:63], v[46:47]
-    G1250_V_PK_ADD_F32 52, R_VSRC(52), R_VSRC(36), R_IMM(0), P_OPSEL_HI(7)     ; 012fc: v_pk_add_f32 v[52:53], v[52:53], v[36:37]
-    G1250_V_PK_ADD_F32 54, R_VSRC(54), R_VSRC(38), R_IMM(0), P_OPSEL_HI(7)     ; 01304: v_pk_add_f32 v[54:55], v[54:55], v[38:39]
-    G1250_V_PK_ADD_F32 56, R_VSRC(56), R_VSRC(40), R_IMM(0), P_OPSEL_HI(7)     ; 0130c: v_pk_add_f32 v[56:57], v[56:57], v[40:41]
-    G1250_V_PK_ADD_F32 58, R_VSRC(58), R_VSRC(42), R_IMM(0), P_OPSEL_HI(7)     ; 01314: v_pk_add_f32 v[58:59], v[58:59], v[42:43]
-    G1250_V_PK_ADD_F32 32, R_VSRC(48), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)     ; 0131c: v_pk_add_f32 v[32:33], v[48:49], v[32:33]
-    G1250_V_PK_ADD_F32 34, R_VSRC(50), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)     ; 01324: v_pk_add_f32 v[34:35], v[50:51], v[34:35]
-    G1250_V_PK_ADD_F32 28, R_VSRC(44), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)     ; 0132c: v_pk_add_f32 v[28:29], v[44:45], v[28:29]
-    G1250_V_PK_ADD_F32 30, R_VSRC(46), R_VSRC(30), R_IMM(0), P_OPSEL_HI(7)     ; 01334: v_pk_add_f32 v[30:31], v[46:47], v[30:31]
-    G1250_V_PK_ADD_F32 44, R_VSRC(52), R_VSRC(20), R_IMM(0), P_OPSEL_HI(7)     ; 0133c: v_pk_add_f32 v[44:45], v[52:53], v[20:21]
-    G1250_V_PK_ADD_F32 46, R_VSRC(54), R_VSRC(22), R_IMM(0), P_OPSEL_HI(7)     ; 01344: v_pk_add_f32 v[46:47], v[54:55], v[22:23]
-    G1250_V_PK_ADD_F32 48, R_VSRC(56), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)     ; 0134c: v_pk_add_f32 v[48:49], v[56:57], v[24:25]
-    G1250_V_PK_ADD_F32 50, R_VSRC(58), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)     ; 01354: v_pk_add_f32 v[50:51], v[58:59], v[26:27]
-    G1250_V_PK_ADD_F32 32, R_VSRC(32), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)     ; 0135c: v_pk_add_f32 v[32:33], v[32:33], v[16:17]
-    G1250_V_PK_ADD_F32 34, R_VSRC(34), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)     ; 01364: v_pk_add_f32 v[34:35], v[34:35], v[18:19]
-    G1250_S_WAIT_LOADCNT 0x2                                                   ; 0136c: s_wait_loadcnt 0x2
-    G1250_V_PK_ADD_F32 12, R_VSRC(28), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)     ; 01370: v_pk_add_f32 v[12:13], v[28:29], v[12:13]
-    G1250_V_PK_ADD_F32 14, R_VSRC(30), R_VSRC(14), R_IMM(0), P_OPSEL_HI(7)     ; 01378: v_pk_add_f32 v[14:15], v[30:31], v[14:15]
-    G1250_V_PK_ADD_F32 24, R_VSRC(44), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)      ; 01380: v_pk_add_f32 v[24:25], v[44:45], v[4:5]
-    G1250_V_PK_ADD_F32 26, R_VSRC(46), R_VSRC(6), R_IMM(0), P_OPSEL_HI(7)      ; 01388: v_pk_add_f32 v[26:27], v[46:47], v[6:7]
-    G1250_S_WAIT_LOADCNT 0x0                                                   ; 01390: s_wait_loadcnt 0x0
-    G1250_V_PK_ADD_F32 8, R_VSRC(48), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)       ; 01394: v_pk_add_f32 v[8:9], v[48:49], v[8:9]
-    G1250_V_PK_ADD_F32 10, R_VSRC(50), R_VSRC(10), R_IMM(0), P_OPSEL_HI(7)     ; 0139c: v_pk_add_f32 v[10:11], v[50:51], v[10:11]
-    G1250_V_PK_ADD_F32 28, R_VSRC(32), R_VSRC(0), R_IMM(0), P_OPSEL_HI(7)      ; 013a4: v_pk_add_f32 v[28:29], v[32:33], v[0:1]
-    G1250_V_PK_ADD_F32 30, R_VSRC(34), R_VSRC(2), R_IMM(0), P_OPSEL_HI(7)      ; 013ac: v_pk_add_f32 v[30:31], v[34:35], v[2:3]
-    G1250_V_ADD_NC_U32_E32 32, R_IMM(0), 97                                    ; 013b4: v_add_nc_u32_e32 v32, 0, v97
-    G1250_V_XAD_U32 33, S_LIT32, R_VSRC(97), R_IMM(0), 0, 0x80                 ; 013b8: v_xad_u32 v33, 0x80, v97, 0
-    G1250_S_LSHL_B32 1, 3, R_IMM(2)                                            ; 013c4: s_lshl_b32 s1, s3, 2
-    G1250_S_AND_B32 2, 0, S_VCC_LO                                             ; 013c8: s_and_b32 s2, s0, vcc_lo
-    G1250_S_SET_VGPR_MSB 0x1014                                                ; 013cc: s_set_vgpr_msb 0x1014
-    G1250_V_OR3_B32 34, 1, R_VSRC(2), R_VSRC(1)                                ; 013d0: v_or3_b32 v34, s1, v2 /*v258*/, v1 /*v257*/
-    G1250_S_SET_VGPR_MSB 0x1400                                                ; 013d8: s_set_vgpr_msb 0x1400
-    G1250_S_DELAY_ALU 0x1                                                      ; 013dc: s_delay_alu instid0(VALU_DEP_1)
-    G1250_V_ADD_NC_U32_E32 35, R_IMM(0), 34                                    ; 013e0: v_add_nc_u32_e32 v35, 0, v34
-    G1250_V_XAD_U32 36, R_VSRC(34), R_IMM(16), R_IMM(0)                        ; 013e4: v_xad_u32 v36, v34, 16, 0
-    G1250_V_XAD_U32 37, S_LIT32, R_VSRC(34), R_IMM(0), 0, 0x80                 ; 013ec: v_xad_u32 v37, 0x80, v34, 0
-    G1250_V_XAD_U32 34, S_LIT32, R_VSRC(34), R_IMM(0), 0, 0x90                 ; 013f8: v_xad_u32 v34, 0x90, v34, 0
-    G1250_S_WAIT_ALU 0x3f9f                                                    ; 01404: s_wait_alu depctr_va_vdst(3)
-    G1250_DS_STORE_B128 35, 136                                                ; 01408: ds_store_b128 v35, v[136:139]
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 01410: s_wait_alu depctr_va_vdst(2)
-    G1250_DS_STORE_B128 36, 112                                                ; 01414: ds_store_b128 v36, v[112:115]
-    G1250_S_WAIT_ALU 0x1f9f                                                    ; 0141c: s_wait_alu depctr_va_vdst(1)
-    G1250_DS_STORE_B128 37, 116                                                ; 01420: ds_store_b128 v37, v[116:119]
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 01428: s_wait_alu depctr_va_vdst(0)
-    G1250_DS_STORE_B128 34, 120                                                ; 0142c: ds_store_b128 v34, v[120:123]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01434: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01438: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 0143c: s_barrier_wait 0xffff
-    G1250_DS_LOAD_B128 16, 32                                                  ; 01440: ds_load_b128 v[16:19], v32
-    G1250_DS_LOAD_B128 0, 32, 256                                              ; 01448: ds_load_b128 v[0:3], v32 offset:256
-    G1250_DS_LOAD_B128 20, 33, 4096                                            ; 01450: ds_load_b128 v[20:23], v33 offset:4096
-    G1250_DS_LOAD_B128 4, 33, 4352                                             ; 01458: ds_load_b128 v[4:7], v33 offset:4352
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01460: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01464: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01468: s_barrier_wait 0xffff
-    G1250_DS_STORE_B128 35, 12                                                 ; 0146c: ds_store_b128 v35, v[12:15]
-    G1250_DS_STORE_B128 36, 24                                                 ; 01474: ds_store_b128 v36, v[24:27]
-    G1250_DS_STORE_B128 37, 8                                                  ; 0147c: ds_store_b128 v37, v[8:11]
-    G1250_DS_STORE_B128 34, 28                                                 ; 01484: ds_store_b128 v34, v[28:31]
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 0148c: s_wait_dscnt 0x0
-    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01490: s_barrier_signal -1
-    G1250_S_BARRIER_WAIT 0xffff                                                ; 01494: s_barrier_wait 0xffff
-    G1250_S_WAIT_ALU 0xff87                                                    ; 01498: s_wait_alu depctr_vm_vsrc(1)
-    G1250_DS_LOAD_B128 8, 32                                                   ; 0149c: ds_load_b128 v[8:11], v32
-    G1250_DS_LOAD_B128 36, 32, 256                                             ; 014a4: ds_load_b128 v[36:39], v32 offset:256
-    G1250_DS_LOAD_B128 12, 33, 4096                                            ; 014ac: ds_load_b128 v[12:15], v33 offset:4096
-    G1250_DS_LOAD_B128 40, 33, 4352                                            ; 014b4: ds_load_b128 v[40:43], v33 offset:4352
+    G1250_V_PK_ADD_F32 76, R_VSRC(92), R_VSRC(76), R_IMM(0), P_OPSEL_HI(7)     ; 01268: v_pk_add_f32 v[76:77], v[92:93], v[76:77]
+    G1250_V_PK_ADD_F32 78, R_VSRC(94), R_VSRC(78), R_IMM(0), P_OPSEL_HI(7)     ; 01270: v_pk_add_f32 v[78:79], v[94:95], v[78:79]
+    G1250_V_PK_ADD_F32 68, R_VSRC(84), R_VSRC(68), R_IMM(0), P_OPSEL_HI(7)     ; 01278: v_pk_add_f32 v[68:69], v[84:85], v[68:69]
+    G1250_V_PK_ADD_F32 70, R_VSRC(86), R_VSRC(70), R_IMM(0), P_OPSEL_HI(7)     ; 01280: v_pk_add_f32 v[70:71], v[86:87], v[70:71]
+    G1250_V_PK_ADD_F32 72, R_VSRC(88), R_VSRC(72), R_IMM(0), P_OPSEL_HI(7)     ; 01288: v_pk_add_f32 v[72:73], v[88:89], v[72:73]
+    G1250_V_PK_ADD_F32 74, R_VSRC(90), R_VSRC(74), R_IMM(0), P_OPSEL_HI(7)     ; 01290: v_pk_add_f32 v[74:75], v[90:91], v[74:75]
+    G1250_V_PK_ADD_F32 64, R_VSRC(80), R_VSRC(64), R_IMM(0), P_OPSEL_HI(7)     ; 01298: v_pk_add_f32 v[64:65], v[80:81], v[64:65]
+    G1250_V_PK_ADD_F32 66, R_VSRC(82), R_VSRC(66), R_IMM(0), P_OPSEL_HI(7)     ; 012a0: v_pk_add_f32 v[66:67], v[82:83], v[66:67]
+    G1250_V_PK_ADD_F32 60, R_VSRC(76), R_VSRC(60), R_IMM(0), P_OPSEL_HI(7)     ; 012a8: v_pk_add_f32 v[60:61], v[76:77], v[60:61]
+    G1250_V_PK_ADD_F32 62, R_VSRC(78), R_VSRC(62), R_IMM(0), P_OPSEL_HI(7)     ; 012b0: v_pk_add_f32 v[62:63], v[78:79], v[62:63]
+    G1250_V_PK_ADD_F32 52, R_VSRC(68), R_VSRC(52), R_IMM(0), P_OPSEL_HI(7)     ; 012b8: v_pk_add_f32 v[52:53], v[68:69], v[52:53]
+    G1250_V_PK_ADD_F32 54, R_VSRC(70), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)     ; 012c0: v_pk_add_f32 v[54:55], v[70:71], v[54:55]
+    G1250_V_PK_ADD_F32 56, R_VSRC(72), R_VSRC(56), R_IMM(0), P_OPSEL_HI(7)     ; 012c8: v_pk_add_f32 v[56:57], v[72:73], v[56:57]
+    G1250_V_PK_ADD_F32 58, R_VSRC(74), R_VSRC(58), R_IMM(0), P_OPSEL_HI(7)     ; 012d0: v_pk_add_f32 v[58:59], v[74:75], v[58:59]
+    G1250_V_PK_ADD_F32 48, R_VSRC(64), R_VSRC(48), R_IMM(0), P_OPSEL_HI(7)     ; 012d8: v_pk_add_f32 v[48:49], v[64:65], v[48:49]
+    G1250_V_PK_ADD_F32 50, R_VSRC(66), R_VSRC(50), R_IMM(0), P_OPSEL_HI(7)     ; 012e0: v_pk_add_f32 v[50:51], v[66:67], v[50:51]
+    G1250_V_PK_ADD_F32 44, R_VSRC(60), R_VSRC(44), R_IMM(0), P_OPSEL_HI(7)     ; 012e8: v_pk_add_f32 v[44:45], v[60:61], v[44:45]
+    G1250_V_PK_ADD_F32 46, R_VSRC(62), R_VSRC(46), R_IMM(0), P_OPSEL_HI(7)     ; 012f0: v_pk_add_f32 v[46:47], v[62:63], v[46:47]
+    G1250_V_PK_ADD_F32 52, R_VSRC(52), R_VSRC(36), R_IMM(0), P_OPSEL_HI(7)     ; 012f8: v_pk_add_f32 v[52:53], v[52:53], v[36:37]
+    G1250_V_PK_ADD_F32 54, R_VSRC(54), R_VSRC(38), R_IMM(0), P_OPSEL_HI(7)     ; 01300: v_pk_add_f32 v[54:55], v[54:55], v[38:39]
+    G1250_V_PK_ADD_F32 56, R_VSRC(56), R_VSRC(40), R_IMM(0), P_OPSEL_HI(7)     ; 01308: v_pk_add_f32 v[56:57], v[56:57], v[40:41]
+    G1250_V_PK_ADD_F32 58, R_VSRC(58), R_VSRC(42), R_IMM(0), P_OPSEL_HI(7)     ; 01310: v_pk_add_f32 v[58:59], v[58:59], v[42:43]
+    G1250_V_PK_ADD_F32 32, R_VSRC(48), R_VSRC(32), R_IMM(0), P_OPSEL_HI(7)     ; 01318: v_pk_add_f32 v[32:33], v[48:49], v[32:33]
+    G1250_V_PK_ADD_F32 34, R_VSRC(50), R_VSRC(34), R_IMM(0), P_OPSEL_HI(7)     ; 01320: v_pk_add_f32 v[34:35], v[50:51], v[34:35]
+    G1250_V_PK_ADD_F32 28, R_VSRC(44), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)     ; 01328: v_pk_add_f32 v[28:29], v[44:45], v[28:29]
+    G1250_V_PK_ADD_F32 30, R_VSRC(46), R_VSRC(30), R_IMM(0), P_OPSEL_HI(7)     ; 01330: v_pk_add_f32 v[30:31], v[46:47], v[30:31]
+    G1250_V_PK_ADD_F32 44, R_VSRC(52), R_VSRC(20), R_IMM(0), P_OPSEL_HI(7)     ; 01338: v_pk_add_f32 v[44:45], v[52:53], v[20:21]
+    G1250_V_PK_ADD_F32 46, R_VSRC(54), R_VSRC(22), R_IMM(0), P_OPSEL_HI(7)     ; 01340: v_pk_add_f32 v[46:47], v[54:55], v[22:23]
+    G1250_V_PK_ADD_F32 48, R_VSRC(56), R_VSRC(24), R_IMM(0), P_OPSEL_HI(7)     ; 01348: v_pk_add_f32 v[48:49], v[56:57], v[24:25]
+    G1250_V_PK_ADD_F32 50, R_VSRC(58), R_VSRC(26), R_IMM(0), P_OPSEL_HI(7)     ; 01350: v_pk_add_f32 v[50:51], v[58:59], v[26:27]
+    G1250_V_PK_ADD_F32 32, R_VSRC(32), R_VSRC(16), R_IMM(0), P_OPSEL_HI(7)     ; 01358: v_pk_add_f32 v[32:33], v[32:33], v[16:17]
+    G1250_V_PK_ADD_F32 34, R_VSRC(34), R_VSRC(18), R_IMM(0), P_OPSEL_HI(7)     ; 01360: v_pk_add_f32 v[34:35], v[34:35], v[18:19]
+    G1250_S_WAIT_LOADCNT 0x2                                                   ; 01368: s_wait_loadcnt 0x2
+    G1250_V_PK_ADD_F32 24, R_VSRC(28), R_VSRC(12), R_IMM(0), P_OPSEL_HI(7)     ; 0136c: v_pk_add_f32 v[24:25], v[28:29], v[12:13]
+    G1250_V_PK_ADD_F32 26, R_VSRC(30), R_VSRC(14), R_IMM(0), P_OPSEL_HI(7)     ; 01374: v_pk_add_f32 v[26:27], v[30:31], v[14:15]
+    G1250_V_PK_ADD_F32 28, R_VSRC(44), R_VSRC(4), R_IMM(0), P_OPSEL_HI(7)      ; 0137c: v_pk_add_f32 v[28:29], v[44:45], v[4:5]
+    G1250_V_PK_ADD_F32 30, R_VSRC(46), R_VSRC(6), R_IMM(0), P_OPSEL_HI(7)      ; 01384: v_pk_add_f32 v[30:31], v[46:47], v[6:7]
+    G1250_S_WAIT_LOADCNT 0x0                                                   ; 0138c: s_wait_loadcnt 0x0
+    G1250_V_PK_ADD_F32 8, R_VSRC(48), R_VSRC(8), R_IMM(0), P_OPSEL_HI(7)       ; 01390: v_pk_add_f32 v[8:9], v[48:49], v[8:9]
+    G1250_V_PK_ADD_F32 10, R_VSRC(50), R_VSRC(10), R_IMM(0), P_OPSEL_HI(7)     ; 01398: v_pk_add_f32 v[10:11], v[50:51], v[10:11]
+    G1250_V_PK_ADD_F32 0, R_VSRC(32), R_VSRC(0), R_IMM(0), P_OPSEL_HI(7)       ; 013a0: v_pk_add_f32 v[0:1], v[32:33], v[0:1]
+    G1250_V_PK_ADD_F32 2, R_VSRC(34), R_VSRC(2), R_IMM(0), P_OPSEL_HI(7)       ; 013a8: v_pk_add_f32 v[2:3], v[34:35], v[2:3]
+    G1250_V_ADD_NC_U32_E32 32, R_IMM(0), 97                                    ; 013b0: v_add_nc_u32_e32 v32, 0, v97
+    G1250_V_XAD_U32 33, S_LIT32, R_VSRC(97), R_IMM(0), 0, 0x80                 ; 013b4: v_xad_u32 v33, 0x80, v97, 0
+    G1250_S_LSHL_B32 1, 3, R_IMM(2)                                            ; 013c0: s_lshl_b32 s1, s3, 2
+    G1250_S_AND_B32 2, 0, S_VCC_LO                                             ; 013c4: s_and_b32 s2, s0, vcc_lo
+    G1250_S_SET_VGPR_MSB 0x1014                                                ; 013c8: s_set_vgpr_msb 0x1014
+    G1250_V_OR3_B32 34, 1, R_VSRC(2), R_VSRC(1)                                ; 013cc: v_or3_b32 v34, s1, v2 /*v258*/, v1 /*v257*/
+    G1250_S_SET_VGPR_MSB 0x1400                                                ; 013d4: s_set_vgpr_msb 0x1400
+    G1250_S_DELAY_ALU 0x1                                                      ; 013d8: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_ADD_NC_U32_E32 35, R_IMM(0), 34                                    ; 013dc: v_add_nc_u32_e32 v35, 0, v34
+    G1250_V_XAD_U32 36, R_VSRC(34), R_IMM(16), R_IMM(0)                        ; 013e0: v_xad_u32 v36, v34, 16, 0
+    G1250_V_XAD_U32 37, S_LIT32, R_VSRC(34), R_IMM(0), 0, 0x80                 ; 013e8: v_xad_u32 v37, 0x80, v34, 0
+    G1250_V_XAD_U32 34, S_LIT32, R_VSRC(34), R_IMM(0), 0, 0x90                 ; 013f4: v_xad_u32 v34, 0x90, v34, 0
+    G1250_S_WAIT_ALU 0x3f9f                                                    ; 01400: s_wait_alu depctr_va_vdst(3)
+    G1250_DS_STORE_B128 35, 136                                                ; 01404: ds_store_b128 v35, v[136:139]
+    G1250_S_WAIT_ALU 0x2f9f                                                    ; 0140c: s_wait_alu depctr_va_vdst(2)
+    G1250_DS_STORE_B128 36, 114                                                ; 01410: ds_store_b128 v36, v[114:117]
+    G1250_S_WAIT_ALU 0x1f9f                                                    ; 01418: s_wait_alu depctr_va_vdst(1)
+    G1250_DS_STORE_B128 37, 118                                                ; 0141c: ds_store_b128 v37, v[118:121]
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 01424: s_wait_alu depctr_va_vdst(0)
+    G1250_DS_STORE_B128 34, 122                                                ; 01428: ds_store_b128 v34, v[122:125]
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 01430: s_wait_dscnt 0x0
+    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01434: s_barrier_signal -1
+    G1250_S_BARRIER_WAIT 0xffff                                                ; 01438: s_barrier_wait 0xffff
+    G1250_DS_LOAD_B128 20, 32                                                  ; 0143c: ds_load_b128 v[20:23], v32
+    G1250_DS_LOAD_B128 12, 32, 256                                             ; 01444: ds_load_b128 v[12:15], v32 offset:256
+    G1250_DS_LOAD_B128 16, 33, 4096                                            ; 0144c: ds_load_b128 v[16:19], v33 offset:4096
+    G1250_DS_LOAD_B128 4, 33, 4352                                             ; 01454: ds_load_b128 v[4:7], v33 offset:4352
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 0145c: s_wait_dscnt 0x0
+    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 01460: s_barrier_signal -1
+    G1250_S_BARRIER_WAIT 0xffff                                                ; 01464: s_barrier_wait 0xffff
+    G1250_DS_STORE_B128 35, 24                                                 ; 01468: ds_store_b128 v35, v[24:27]
+    G1250_DS_STORE_B128 36, 28                                                 ; 01470: ds_store_b128 v36, v[28:31]
+    G1250_DS_STORE_B128 37, 8                                                  ; 01478: ds_store_b128 v37, v[8:11]
+    G1250_DS_STORE_B128 34, 0                                                  ; 01480: ds_store_b128 v34, v[0:3]
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 01488: s_wait_dscnt 0x0
+    G1250_S_BARRIER_SIGNAL R_NEG(1)                                            ; 0148c: s_barrier_signal -1
+    G1250_S_BARRIER_WAIT 0xffff                                                ; 01490: s_barrier_wait 0xffff
+    G1250_S_WAIT_ALU 0xff87                                                    ; 01494: s_wait_alu depctr_vm_vsrc(1)
+    G1250_DS_LOAD_B128 8, 32                                                   ; 01498: ds_load_b128 v[8:11], v32
+    G1250_DS_LOAD_B128 40, 32, 256                                             ; 014a0: ds_load_b128 v[40:43], v32 offset:256
+    G1250_S_WAIT_ALU 0xff8b                                                    ; 014a8: s_wait_alu depctr_vm_vsrc(2)
+    G1250_DS_LOAD_B128 0, 33, 4096                                             ; 014ac: ds_load_b128 v[0:3], v33 offset:4096
+    G1250_DS_LOAD_B128 36, 33, 4352                                            ; 014b4: ds_load_b128 v[36:39], v33 offset:4352
     G1250_S_AND_SAVEEXEC_B32 0, 2                                              ; 014bc: s_and_saveexec_b32 s0, s2
-    G1250_S_CBRANCH_EXECZ L_0151c                                              ; 014c0: s_cbranch_execz 22
-    G1250_V_DUAL3 VOPD3_ASHRREV_I32, 97, R_IMM(31), 96, 0, VOPD3_BITOP2_B32, 24, R_IMM(8), 96, 84 ; 014c4: v_dual_ashrrev_i32 v97, 31, v96 :: v_dual_bitop2_b32 v24, 8, v96 bitop3:0x54
-    G1250_S_DELAY_ALU 0x111                                                    ; 014d0: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_LSHLREV_B64_E32 26, R_IMM(10), 96                                  ; 014d4: v_lshlrev_b64_e32 v[26:27], 10, v[96:97]
-    G1250_V_ASHRREV_I32_E32 25, R_IMM(31), 24                                  ; 014d8: v_ashrrev_i32_e32 v25, 31, v24
-    G1250_S_DELAY_ALU 0x112                                                    ; 014dc: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 26, 20, 26                                          ; 014e0: v_add_nc_u64_e32 v[26:27], s[20:21], v[26:27]
-    G1250_V_LSHLREV_B64_E32 24, R_IMM(10), 24                                  ; 014e4: v_lshlrev_b64_e32 v[24:25], 10, v[24:25]
-    G1250_S_DELAY_ALU 0x112                                                    ; 014e8: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 26, R_VSRC(26), 80                                  ; 014ec: v_add_nc_u64_e32 v[26:27], v[26:27], v[80:81]
-    G1250_V_ADD_NC_U64_E32 24, 20, 24                                          ; 014f0: v_add_nc_u64_e32 v[24:25], s[20:21], v[24:25]
-    G1250_S_DELAY_ALU 0x1                                                      ; 014f4: s_delay_alu instid0(VALU_DEP_1)
-    G1250_V_ADD_NC_U64_E32 24, R_VSRC(24), 80                                  ; 014f8: v_add_nc_u64_e32 v[24:25], v[24:25], v[80:81]
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 014fc: s_wait_alu depctr_va_vdst(2)
-    G1250_GLOBAL_STORE_B128 26, 16, S_NULL                                     ; 01500: global_store_b128 v[26:27], v[16:19], off
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 0150c: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 24, 20, S_NULL                                     ; 01510: global_store_b128 v[24:25], v[20:23], off
-L_0151c:
-    G1250_S_WAIT_XCNT 0x0                                                      ; 0151c: s_wait_xcnt 0x0
-    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 01520: s_or_b32 exec_lo, exec_lo, s0
-    G1250_S_WAIT_ALU 0xff83                                                    ; 01524: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_OR_B32_E32 16, R_IMM(16), 96                                       ; 01528: v_or_b32_e32 v16, 16, v96
-    G1250_S_DELAY_ALU 0x4a1                                                    ; 0152c: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(16), R_IMM(0)                         ; 01530: v_cmp_gt_i32_e64 s0, s33, v16
-    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 01538: s_and_b32 s1, s0, vcc_lo
-    G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 0153c: s_and_saveexec_b32 s0, s1
-    G1250_S_CBRANCH_EXECZ L_01598                                              ; 01540: s_cbranch_execz 21
-    G1250_V_ASHRREV_I32_E32 17, R_IMM(31), 16                                  ; 01544: v_ashrrev_i32_e32 v17, 31, v16
-    G1250_V_OR_B32_E32 18, R_IMM(24), 96                                       ; 01548: v_or_b32_e32 v18, 24, v96
-    G1250_S_DELAY_ALU 0x112                                                    ; 0154c: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_LSHLREV_B64_E32 16, R_IMM(10), 16                                  ; 01550: v_lshlrev_b64_e32 v[16:17], 10, v[16:17]
-    G1250_V_ASHRREV_I32_E32 19, R_IMM(31), 18                                  ; 01554: v_ashrrev_i32_e32 v19, 31, v18
-    G1250_S_DELAY_ALU 0x112                                                    ; 01558: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 16, 20, 16                                          ; 0155c: v_add_nc_u64_e32 v[16:17], s[20:21], v[16:17]
-    G1250_V_LSHLREV_B64_E32 18, R_IMM(10), 18                                  ; 01560: v_lshlrev_b64_e32 v[18:19], 10, v[18:19]
-    G1250_S_DELAY_ALU 0x112                                                    ; 01564: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 16, R_VSRC(16), 80                                  ; 01568: v_add_nc_u64_e32 v[16:17], v[16:17], v[80:81]
-    G1250_V_ADD_NC_U64_E32 18, 20, 18                                          ; 0156c: v_add_nc_u64_e32 v[18:19], s[20:21], v[18:19]
-    G1250_S_DELAY_ALU 0x1                                                      ; 01570: s_delay_alu instid0(VALU_DEP_1)
-    G1250_V_ADD_NC_U64_E32 18, R_VSRC(18), 80                                  ; 01574: v_add_nc_u64_e32 v[18:19], v[18:19], v[80:81]
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 01578: s_wait_alu depctr_va_vdst(2)
-    G1250_GLOBAL_STORE_B128 16, 0, S_NULL                                      ; 0157c: global_store_b128 v[16:17], v[0:3], off
+    G1250_S_CBRANCH_EXECZ L_014f0                                              ; 014c0: s_cbranch_execz 11
+    G1250_V_ASHRREV_I32_E32 97, R_IMM(31), 96                                  ; 014c4: v_ashrrev_i32_e32 v97, 31, v96
+    G1250_S_DELAY_ALU 0x91                                                     ; 014c8: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 24, R_IMM(10), 96                                  ; 014cc: v_lshlrev_b64_e32 v[24:25], 10, v[96:97]
+    G1250_V_ADD_NC_U64_E32 24, 20, 24                                          ; 014d0: v_add_nc_u64_e32 v[24:25], s[20:21], v[24:25]
+    G1250_S_DELAY_ALU 0x1                                                      ; 014d4: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 24, R_VSRC(112), R_IMM(2), R_VSRC(24)                 ; 014d8: v_lshl_add_u64 v[24:25], v[112:113], 2, v[24:25]
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 014e0: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 24, 20, S_NULL                                     ; 014e4: global_store_b128 v[24:25], v[20:23], off
+L_014f0:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 014f0: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 014f4: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 014f8: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 20, R_IMM(8), 96                                        ; 014fc: v_or_b32_e32 v20, 8, v96
+    G1250_S_DELAY_ALU 0x4a1                                                    ; 01500: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(20), R_IMM(0)                         ; 01504: v_cmp_gt_i32_e64 s0, s33, v20
+    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 0150c: s_and_b32 s1, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 01510: s_and_saveexec_b32 s0, s1
+    G1250_S_CBRANCH_EXECZ L_01544                                              ; 01514: s_cbranch_execz 11
+    G1250_V_ASHRREV_I32_E32 21, R_IMM(31), 20                                  ; 01518: v_ashrrev_i32_e32 v21, 31, v20
+    G1250_S_DELAY_ALU 0x91                                                     ; 0151c: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 20, R_IMM(10), 20                                  ; 01520: v_lshlrev_b64_e32 v[20:21], 10, v[20:21]
+    G1250_V_ADD_NC_U64_E32 20, 20, 20                                          ; 01524: v_add_nc_u64_e32 v[20:21], s[20:21], v[20:21]
+    G1250_S_DELAY_ALU 0x1                                                      ; 01528: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 20, R_VSRC(112), R_IMM(2), R_VSRC(20)                 ; 0152c: v_lshl_add_u64 v[20:21], v[112:113], 2, v[20:21]
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 01534: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 20, 16, S_NULL                                     ; 01538: global_store_b128 v[20:21], v[16:19], off
+L_01544:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 01544: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 01548: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 0154c: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 16, R_IMM(16), 96                                       ; 01550: v_or_b32_e32 v16, 16, v96
+    G1250_S_DELAY_ALU 0x4a1                                                    ; 01554: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(16), R_IMM(0)                         ; 01558: v_cmp_gt_i32_e64 s0, s33, v16
+    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 01560: s_and_b32 s1, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 01564: s_and_saveexec_b32 s0, s1
+    G1250_S_CBRANCH_EXECZ L_01598                                              ; 01568: s_cbranch_execz 11
+    G1250_V_ASHRREV_I32_E32 17, R_IMM(31), 16                                  ; 0156c: v_ashrrev_i32_e32 v17, 31, v16
+    G1250_S_DELAY_ALU 0x91                                                     ; 01570: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 16, R_IMM(10), 16                                  ; 01574: v_lshlrev_b64_e32 v[16:17], 10, v[16:17]
+    G1250_V_ADD_NC_U64_E32 16, 20, 16                                          ; 01578: v_add_nc_u64_e32 v[16:17], s[20:21], v[16:17]
+    G1250_S_DELAY_ALU 0x1                                                      ; 0157c: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 16, R_VSRC(112), R_IMM(2), R_VSRC(16)                 ; 01580: v_lshl_add_u64 v[16:17], v[112:113], 2, v[16:17]
     G1250_S_WAIT_ALU 0xf9f                                                     ; 01588: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 18, 4, S_NULL                                      ; 0158c: global_store_b128 v[18:19], v[4:7], off
+    G1250_GLOBAL_STORE_B128 16, 12, S_NULL                                     ; 0158c: global_store_b128 v[16:17], v[12:15], off
 L_01598:
     G1250_S_WAIT_XCNT 0x0                                                      ; 01598: s_wait_xcnt 0x0
     G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 0159c: s_or_b32 exec_lo, exec_lo, s0
-    G1250_S_WAIT_ALU 0xff87                                                    ; 015a0: s_wait_alu depctr_vm_vsrc(1)
-    G1250_V_OR_B32_E32 0, R_IMM(32), 96                                        ; 015a4: v_or_b32_e32 v0, 32, v96
+    G1250_S_WAIT_ALU 0xff83                                                    ; 015a0: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 12, R_IMM(24), 96                                       ; 015a4: v_or_b32_e32 v12, 24, v96
     G1250_S_DELAY_ALU 0x4a1                                                    ; 015a8: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(0), R_IMM(0)                          ; 015ac: v_cmp_gt_i32_e64 s0, s33, v0
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(12), R_IMM(0)                         ; 015ac: v_cmp_gt_i32_e64 s0, s33, v12
     G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 015b4: s_and_b32 s1, s0, vcc_lo
     G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 015b8: s_and_saveexec_b32 s0, s1
-    G1250_S_CBRANCH_EXECZ L_0161c                                              ; 015bc: s_cbranch_execz 23
-    G1250_V_ASHRREV_I32_E32 1, R_IMM(31), 0                                    ; 015c0: v_ashrrev_i32_e32 v1, 31, v0
-    G1250_V_OR_B32_E32 2, R_IMM(40), 96                                        ; 015c4: v_or_b32_e32 v2, 40, v96
-    G1250_S_DELAY_ALU 0x112                                                    ; 015c8: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_LSHLREV_B64_E32 0, R_IMM(10), 0                                    ; 015cc: v_lshlrev_b64_e32 v[0:1], 10, v[0:1]
-    G1250_V_ASHRREV_I32_E32 3, R_IMM(31), 2                                    ; 015d0: v_ashrrev_i32_e32 v3, 31, v2
-    G1250_S_DELAY_ALU 0x112                                                    ; 015d4: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 0, 20, 0                                            ; 015d8: v_add_nc_u64_e32 v[0:1], s[20:21], v[0:1]
-    G1250_V_LSHLREV_B64_E32 2, R_IMM(10), 2                                    ; 015dc: v_lshlrev_b64_e32 v[2:3], 10, v[2:3]
-    G1250_S_DELAY_ALU 0x112                                                    ; 015e0: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 0, R_VSRC(0), 80                                    ; 015e4: v_add_nc_u64_e32 v[0:1], v[0:1], v[80:81]
-    G1250_V_ADD_NC_U64_E32 2, 20, 2                                            ; 015e8: v_add_nc_u64_e32 v[2:3], s[20:21], v[2:3]
-    G1250_S_DELAY_ALU 0x1                                                      ; 015ec: s_delay_alu instid0(VALU_DEP_1)
-    G1250_V_ADD_NC_U64_E32 2, R_VSRC(2), 80                                    ; 015f0: v_add_nc_u64_e32 v[2:3], v[2:3], v[80:81]
-    G1250_S_WAIT_DSCNT 0x3                                                     ; 015f4: s_wait_dscnt 0x3
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 015f8: s_wait_alu depctr_va_vdst(2)
-    G1250_GLOBAL_STORE_B128 0, 8, S_NULL                                       ; 015fc: global_store_b128 v[0:1], v[8:11], off
-    G1250_S_WAIT_DSCNT 0x1                                                     ; 01608: s_wait_dscnt 0x1
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 0160c: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 2, 12, S_NULL                                      ; 01610: global_store_b128 v[2:3], v[12:15], off
-L_0161c:
-    G1250_S_WAIT_XCNT 0x0                                                      ; 0161c: s_wait_xcnt 0x0
-    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 01620: s_or_b32 exec_lo, exec_lo, s0
-    G1250_S_WAIT_ALU 0xff87                                                    ; 01624: s_wait_alu depctr_vm_vsrc(1)
-    G1250_V_OR_B32_E32 0, R_IMM(48), 96                                        ; 01628: v_or_b32_e32 v0, 48, v96
-    G1250_S_DELAY_ALU 0x4a1                                                    ; 0162c: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
-    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(0), R_IMM(0)                          ; 01630: v_cmp_gt_i32_e64 s0, s33, v0
-    G1250_S_AND_B32 0, 0, S_VCC_LO                                             ; 01638: s_and_b32 s0, s0, vcc_lo
-    G1250_S_AND_SAVEEXEC_B32 1, 0                                              ; 0163c: s_and_saveexec_b32 s1, s0
-    G1250_S_DELAY_ALU 0x9                                                      ; 01640: s_delay_alu instid0(SALU_CYCLE_1)
-    G1250_S_XOR_B32 1, S_EXEC_LO, 1                                            ; 01644: s_xor_b32 s1, exec_lo, s1
-    G1250_S_CBRANCH_EXECZ L_016ac                                              ; 01648: s_cbranch_execz 24
-    G1250_V_ASHRREV_I32_E32 1, R_IMM(31), 0                                    ; 0164c: v_ashrrev_i32_e32 v1, 31, v0
-    G1250_S_WAIT_ALU 0xff83                                                    ; 01650: s_wait_alu depctr_vm_vsrc(0)
-    G1250_V_OR_B32_E32 2, R_IMM(56), 96                                        ; 01654: v_or_b32_e32 v2, 56, v96
-    G1250_S_DELAY_ALU 0x112                                                    ; 01658: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_LSHLREV_B64_E32 0, R_IMM(10), 0                                    ; 0165c: v_lshlrev_b64_e32 v[0:1], 10, v[0:1]
-    G1250_V_ASHRREV_I32_E32 3, R_IMM(31), 2                                    ; 01660: v_ashrrev_i32_e32 v3, 31, v2
-    G1250_S_DELAY_ALU 0x112                                                    ; 01664: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 0, 20, 0                                            ; 01668: v_add_nc_u64_e32 v[0:1], s[20:21], v[0:1]
-    G1250_V_LSHLREV_B64_E32 2, R_IMM(10), 2                                    ; 0166c: v_lshlrev_b64_e32 v[2:3], 10, v[2:3]
-    G1250_S_DELAY_ALU 0x112                                                    ; 01670: s_delay_alu instid0(VALU_DEP_2) | instskip(NEXT) | instid1(VALU_DEP_2)
-    G1250_V_ADD_NC_U64_E32 0, R_VSRC(0), 80                                    ; 01674: v_add_nc_u64_e32 v[0:1], v[0:1], v[80:81]
-    G1250_V_ADD_NC_U64_E32 2, 20, 2                                            ; 01678: v_add_nc_u64_e32 v[2:3], s[20:21], v[2:3]
+    G1250_S_CBRANCH_EXECZ L_015ec                                              ; 015bc: s_cbranch_execz 11
+    G1250_V_ASHRREV_I32_E32 13, R_IMM(31), 12                                  ; 015c0: v_ashrrev_i32_e32 v13, 31, v12
+    G1250_S_DELAY_ALU 0x91                                                     ; 015c4: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 12, R_IMM(10), 12                                  ; 015c8: v_lshlrev_b64_e32 v[12:13], 10, v[12:13]
+    G1250_V_ADD_NC_U64_E32 12, 20, 12                                          ; 015cc: v_add_nc_u64_e32 v[12:13], s[20:21], v[12:13]
+    G1250_S_DELAY_ALU 0x1                                                      ; 015d0: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 12, R_VSRC(112), R_IMM(2), R_VSRC(12)                 ; 015d4: v_lshl_add_u64 v[12:13], v[112:113], 2, v[12:13]
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 015dc: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 12, 4, S_NULL                                      ; 015e0: global_store_b128 v[12:13], v[4:7], off
+L_015ec:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 015ec: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 015f0: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 015f4: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 4, R_IMM(32), 96                                        ; 015f8: v_or_b32_e32 v4, 32, v96
+    G1250_S_DELAY_ALU 0x4a1                                                    ; 015fc: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(4), R_IMM(0)                          ; 01600: v_cmp_gt_i32_e64 s0, s33, v4
+    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 01608: s_and_b32 s1, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 0160c: s_and_saveexec_b32 s0, s1
+    G1250_S_CBRANCH_EXECZ L_01644                                              ; 01610: s_cbranch_execz 12
+    G1250_V_ASHRREV_I32_E32 5, R_IMM(31), 4                                    ; 01614: v_ashrrev_i32_e32 v5, 31, v4
+    G1250_S_DELAY_ALU 0x91                                                     ; 01618: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 4, R_IMM(10), 4                                    ; 0161c: v_lshlrev_b64_e32 v[4:5], 10, v[4:5]
+    G1250_V_ADD_NC_U64_E32 4, 20, 4                                            ; 01620: v_add_nc_u64_e32 v[4:5], s[20:21], v[4:5]
+    G1250_S_DELAY_ALU 0x1                                                      ; 01624: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 4, R_VSRC(112), R_IMM(2), R_VSRC(4)                   ; 01628: v_lshl_add_u64 v[4:5], v[112:113], 2, v[4:5]
+    G1250_S_WAIT_DSCNT 0x3                                                     ; 01630: s_wait_dscnt 0x3
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 01634: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 4, 8, S_NULL                                       ; 01638: global_store_b128 v[4:5], v[8:11], off
+L_01644:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 01644: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 01648: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 0164c: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 4, R_IMM(40), 96                                        ; 01650: v_or_b32_e32 v4, 40, v96
+    G1250_S_DELAY_ALU 0x4a1                                                    ; 01654: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(4), R_IMM(0)                          ; 01658: v_cmp_gt_i32_e64 s0, s33, v4
+    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 01660: s_and_b32 s1, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 01664: s_and_saveexec_b32 s0, s1
+    G1250_S_CBRANCH_EXECZ L_0169c                                              ; 01668: s_cbranch_execz 12
+    G1250_V_ASHRREV_I32_E32 5, R_IMM(31), 4                                    ; 0166c: v_ashrrev_i32_e32 v5, 31, v4
+    G1250_S_DELAY_ALU 0x91                                                     ; 01670: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 4, R_IMM(10), 4                                    ; 01674: v_lshlrev_b64_e32 v[4:5], 10, v[4:5]
+    G1250_V_ADD_NC_U64_E32 4, 20, 4                                            ; 01678: v_add_nc_u64_e32 v[4:5], s[20:21], v[4:5]
     G1250_S_DELAY_ALU 0x1                                                      ; 0167c: s_delay_alu instid0(VALU_DEP_1)
-    G1250_V_ADD_NC_U64_E32 2, R_VSRC(2), 80                                    ; 01680: v_add_nc_u64_e32 v[2:3], v[2:3], v[80:81]
-    G1250_S_WAIT_DSCNT 0x2                                                     ; 01684: s_wait_dscnt 0x2
-    G1250_S_WAIT_ALU 0x2f9f                                                    ; 01688: s_wait_alu depctr_va_vdst(2)
-    G1250_GLOBAL_STORE_B128 0, 36, S_NULL                                      ; 0168c: global_store_b128 v[0:1], v[36:39], off
-    G1250_S_WAIT_DSCNT 0x0                                                     ; 01698: s_wait_dscnt 0x0
-    G1250_S_WAIT_ALU 0xf9f                                                     ; 0169c: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 2, 40, S_NULL                                      ; 016a0: global_store_b128 v[2:3], v[40:43], off
-L_016ac:
-    G1250_S_SENDMSG 0x3                                                        ; 016ac: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
-    G1250_S_ENDPGM                                                             ; 016b0: s_endpgm
+    G1250_V_LSHL_ADD_U64 4, R_VSRC(112), R_IMM(2), R_VSRC(4)                   ; 01680: v_lshl_add_u64 v[4:5], v[112:113], 2, v[4:5]
+    G1250_S_WAIT_DSCNT 0x1                                                     ; 01688: s_wait_dscnt 0x1
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 0168c: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 4, 0, S_NULL                                       ; 01690: global_store_b128 v[4:5], v[0:3], off
+L_0169c:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 0169c: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 016a0: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_WAIT_DSCNT 0x1                                                     ; 016a4: s_wait_dscnt 0x1
+    G1250_S_WAIT_ALU 0xff83                                                    ; 016a8: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 0, R_IMM(48), 96                                        ; 016ac: v_or_b32_e32 v0, 48, v96
+    G1250_S_DELAY_ALU 0x4a1                                                    ; 016b0: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(0), R_IMM(0)                          ; 016b4: v_cmp_gt_i32_e64 s0, s33, v0
+    G1250_S_AND_B32 1, 0, S_VCC_LO                                             ; 016bc: s_and_b32 s1, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 0, 1                                              ; 016c0: s_and_saveexec_b32 s0, s1
+    G1250_S_CBRANCH_EXECZ L_016f4                                              ; 016c4: s_cbranch_execz 11
+    G1250_V_ASHRREV_I32_E32 1, R_IMM(31), 0                                    ; 016c8: v_ashrrev_i32_e32 v1, 31, v0
+    G1250_S_DELAY_ALU 0x91                                                     ; 016cc: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 0, R_IMM(10), 0                                    ; 016d0: v_lshlrev_b64_e32 v[0:1], 10, v[0:1]
+    G1250_V_ADD_NC_U64_E32 0, 20, 0                                            ; 016d4: v_add_nc_u64_e32 v[0:1], s[20:21], v[0:1]
+    G1250_S_DELAY_ALU 0x1                                                      ; 016d8: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 0, R_VSRC(112), R_IMM(2), R_VSRC(0)                   ; 016dc: v_lshl_add_u64 v[0:1], v[112:113], 2, v[0:1]
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 016e4: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 0, 40, S_NULL                                      ; 016e8: global_store_b128 v[0:1], v[40:43], off
+L_016f4:
+    G1250_S_WAIT_XCNT 0x0                                                      ; 016f4: s_wait_xcnt 0x0
+    G1250_S_OR_B32 S_EXEC_LO, S_EXEC_LO, 0                                     ; 016f8: s_or_b32 exec_lo, exec_lo, s0
+    G1250_S_WAIT_ALU 0xff83                                                    ; 016fc: s_wait_alu depctr_vm_vsrc(0)
+    G1250_V_OR_B32_E32 0, R_IMM(56), 96                                        ; 01700: v_or_b32_e32 v0, 56, v96
+    G1250_S_DELAY_ALU 0x4a1                                                    ; 01704: s_delay_alu instid0(VALU_DEP_1) | instskip(SKIP_1) | instid1(SALU_CYCLE_1)
+    G1250_V_CMP_GT_I32_E64 0, 33, R_VSRC(0), R_IMM(0)                          ; 01708: v_cmp_gt_i32_e64 s0, s33, v0
+    G1250_S_AND_B32 0, 0, S_VCC_LO                                             ; 01710: s_and_b32 s0, s0, vcc_lo
+    G1250_S_AND_SAVEEXEC_B32 1, 0                                              ; 01714: s_and_saveexec_b32 s1, s0
+    G1250_S_DELAY_ALU 0x9                                                      ; 01718: s_delay_alu instid0(SALU_CYCLE_1)
+    G1250_S_XOR_B32 1, S_EXEC_LO, 1                                            ; 0171c: s_xor_b32 s1, exec_lo, s1
+    G1250_S_CBRANCH_EXECZ L_01754                                              ; 01720: s_cbranch_execz 12
+    G1250_V_ASHRREV_I32_E32 1, R_IMM(31), 0                                    ; 01724: v_ashrrev_i32_e32 v1, 31, v0
+    G1250_S_DELAY_ALU 0x91                                                     ; 01728: s_delay_alu instid0(VALU_DEP_1) | instskip(NEXT) | instid1(VALU_DEP_1)
+    G1250_V_LSHLREV_B64_E32 0, R_IMM(10), 0                                    ; 0172c: v_lshlrev_b64_e32 v[0:1], 10, v[0:1]
+    G1250_V_ADD_NC_U64_E32 0, 20, 0                                            ; 01730: v_add_nc_u64_e32 v[0:1], s[20:21], v[0:1]
+    G1250_S_DELAY_ALU 0x1                                                      ; 01734: s_delay_alu instid0(VALU_DEP_1)
+    G1250_V_LSHL_ADD_U64 0, R_VSRC(112), R_IMM(2), R_VSRC(0)                   ; 01738: v_lshl_add_u64 v[0:1], v[112:113], 2, v[0:1]
+    G1250_S_WAIT_DSCNT 0x0                                                     ; 01740: s_wait_dscnt 0x0
+    G1250_S_WAIT_ALU 0xf9f                                                     ; 01744: s_wait_alu depctr_va_vdst(0)
+    G1250_GLOBAL_STORE_B128 0, 36, S_NULL                                      ; 01748: global_store_b128 v[0:1], v[36:39], off
+L_01754:
+    G1250_S_SENDMSG 0x3                                                        ; 01754: s_sendmsg sendmsg(MSG_DEALLOC_VGPRS)
+    G1250_S_ENDPGM                                                             ; 01758: s_endpgm

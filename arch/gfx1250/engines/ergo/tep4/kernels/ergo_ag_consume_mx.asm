@@ -219,18 +219,19 @@ L_00368:
     G1250_V_DUAL VOPD_MOV_B32, 21, R_VSRC(20), 0, VOPD_MOV_B32, 22, R_VSRC(20), 0 ; 004b4: v_dual_mov_b32 v21, v20 :: v_dual_mov_b32 v22, v20
     G1250_V_MOV_B32_E32 23, R_VSRC(20)                                         ; 004bc: v_mov_b32_e32 v23, v20
     G1250_S_WAIT_ALU 0xf9f                                                     ; 004c0: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 6, 20, S_NULL                                      ; 004c4: global_store_b128 v[6:7], v[20:23], off
-    G1250_GLOBAL_STORE_B128 24, 2, S_NULL                                      ; 004d0: global_store_b128 v[24:25], v[2:5], off
-    G1250_GLOBAL_STORE_B64 8, 26, S_NULL                                       ; 004dc: global_store_b64 v[8:9], v[26:27], off
-    G1250_S_WAIT_XCNT 0x0                                                      ; 004e8: s_wait_xcnt 0x0
-    G1250_V_CMPX_EQ_U32_E32 R_IMM(0), 0                                        ; 004ec: v_cmpx_eq_u32_e32 0, v0
-    G1250_S_CBRANCH_EXECZ L_00518                                              ; 004f0: s_cbranch_execz 9
-    G1250_S_LSHL_B64 0, 16, R_IMM(8)                                           ; 004f4: s_lshl_b64 s[0:1], s[16:17], 8
-    G1250_S_LSHL_B32 2, 7, R_IMM(6)                                            ; 004f8: s_lshl_b32 s2, s7, 6
-    G1250_S_ADD_NC_U64 0, 14, 0                                                ; 004fc: s_add_nc_u64 s[0:1], s[14:15], s[0:1]
-    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 00500: s_ashr_i32 s3, s2, 31
-    G1250_S_DELAY_ALU 0x9                                                      ; 00504: s_delay_alu instid0(SALU_CYCLE_1)
-    G1250_S_ADD_NC_U64 0, 0, 2                                                 ; 00508: s_add_nc_u64 s[0:1], s[0:1], s[2:3]
-    G1250_GLOBAL_STORE_B8 1, 10, 0                                             ; 0050c: global_store_b8 v1, v10, s[0:1]
-L_00518:
-    G1250_S_ENDPGM                                                             ; 00518: s_endpgm
+    G1250_GLOBAL_STORE_B128 6, 20, S_NULL, 0, M_SCOPE_SYS|M_TH(1)              ; 004c4: global_store_b128 v[6:7], v[20:23], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_S_WAIT_STORECNT 0x0                                                  ; 004d0: s_wait_storecnt 0x0
+    G1250_GLOBAL_STORE_B128 24, 2, S_NULL                                      ; 004d4: global_store_b128 v[24:25], v[2:5], off
+    G1250_GLOBAL_STORE_B64 8, 26, S_NULL                                       ; 004e0: global_store_b64 v[8:9], v[26:27], off
+    G1250_S_WAIT_XCNT 0x0                                                      ; 004ec: s_wait_xcnt 0x0
+    G1250_V_CMPX_EQ_U32_E32 R_IMM(0), 0                                        ; 004f0: v_cmpx_eq_u32_e32 0, v0
+    G1250_S_CBRANCH_EXECZ L_0051c                                              ; 004f4: s_cbranch_execz 9
+    G1250_S_LSHL_B64 0, 16, R_IMM(8)                                           ; 004f8: s_lshl_b64 s[0:1], s[16:17], 8
+    G1250_S_LSHL_B32 2, 7, R_IMM(6)                                            ; 004fc: s_lshl_b32 s2, s7, 6
+    G1250_S_ADD_NC_U64 0, 14, 0                                                ; 00500: s_add_nc_u64 s[0:1], s[14:15], s[0:1]
+    G1250_S_ASHR_I32 3, 2, R_IMM(31)                                           ; 00504: s_ashr_i32 s3, s2, 31
+    G1250_S_DELAY_ALU 0x9                                                      ; 00508: s_delay_alu instid0(SALU_CYCLE_1)
+    G1250_S_ADD_NC_U64 0, 0, 2                                                 ; 0050c: s_add_nc_u64 s[0:1], s[0:1], s[2:3]
+    G1250_GLOBAL_STORE_B8 1, 10, 0                                             ; 00510: global_store_b8 v1, v10, s[0:1]
+L_0051c:
+    G1250_S_ENDPGM                                                             ; 0051c: s_endpgm

@@ -26,7 +26,7 @@ def _add(a, b):
     return a + b
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["S", "my_rank"])
 def _ergo_topk(
     Logits,
     Bias,
@@ -93,7 +93,7 @@ def _ergo_topk(
     gl.store(Hist + w * N_LOCAL + ex, hist)
 
 
-@gluon.jit
+@gluon.jit(do_not_specialize=["S", "my_rank"])
 def _ergo_bucket(
     TopkId,
     Rank,
