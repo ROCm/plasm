@@ -10,16 +10,17 @@
 ;   If zero local experts active on this GPU: exits immediately without touching y_io!
 ;
 ; Kernarg (48B):
-;   +0x00: u64 y_io      (f32[6144], read-modify-write += routed experts)
+;   +0x00: u64 y_io      (act[6144], read-modify-write += routed experts)
 ;   +0x08: u64 W_down    (u8[experts, 6144, 1536])
 ;   +0x10: u64 S_down    (u8[experts, 6144, 96])
-;   +0x18: u64 h_in      (f32[4, 3072])
+;   +0x18: u64 h_in      (act[4, 3072])
 ;   +0x20: u64 local_ids (i32[4])
 ;   +0x28: u64 local_w   (f32[4])
 ; Launch: block_x = 32, grid_x = 6144 * 32, lds_bytes = 0
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/prefill.inc"
 %include "minimax_parallel.inc"
 
 %define MX_BITS 4
@@ -27,10 +28,13 @@ bits 64
 GFX1250_KERNEL_DESC 256, 48, 0, MX_VGPRS, 0, 0x80
 times (256 - 64) db 0
 
-    R4_S_MOV_B32         2, S_TTMP9
+    MM_ROW_ID
     R4_S_LOAD_B256       4,  0, 0
     R4_S_LOAD_B128       12, 0, 32
     R4_S_WAIT_KMCNT      0
+    MM_ADVANCE MM_ROW_BYTES, 4
+    MM_ADVANCE MM_MOE_BYTES, 10
+    MM_ADVANCE MM_ROUTE_BYTES, 12, 14
 
     R4_S_MOV_B32_LIT     16, 6144
     R4_S_CMP_LT_U32      2, 16
@@ -46,7 +50,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         40, R_IMM(0)     ; number of local experts
     R4_S_MOV_B32_LIT     28, 0x900000     ; bytes per expert (packed weights)
     R4_S_MOV_B32_LIT     29, 0x090000     ; bytes per expert (scales)
-    R4_S_MOV_B32_LIT     30, 0x3000       ; bytes per activation slot
+    R4_S_MOV_B32_LIT     30, 3072*ACT_BYTES       ; bytes per activation slot
     R4_S_MOV_B32_LIT     16, 1536
     R4_S_MUL_I32         16, 2, 16
     R4_S_ADD_CO_U32      42, 6, 16
@@ -93,13 +97,14 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
     R4_S_AND_SAVEEXEC_B32 17, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .done
-    R4_S_LSHL_B32        18, 2, R_IMM(2)
+    R4_S_LSHL_B32        18, 2, R_IMM(ACT_SHIFT)
     R4_S_ADD_CO_U32      4, 4, 18
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_V_MOV_B32_E32     2, R_IMM(0)
-    R4_GLOBAL_LOAD_B32   3, 2, 4, 0
-    R4_S_WAIT_LOADCNT    0
+    ACT_LOAD 3, 2, 4, 0
+    R4_S_WAIT_LOADCNT 0
+    ACT_WIDEN 3
     R4_V_ADD_F32_E32     1, R_VSRC(13), 3
-    R4_GLOBAL_STORE_B32  2, 1, 4, 0
+    ACT_STORE 2, 1, 4, 0
 .done:
     R4_S_ENDPGM
