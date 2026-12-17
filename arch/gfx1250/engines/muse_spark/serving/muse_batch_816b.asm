@@ -202,6 +202,10 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_GEMM_BF16_BIG_AB_RS  CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_GQA_DECODE_SHKV_FP8  CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_GQA_SPLITKV_MERGE_PAR CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -426,6 +430,8 @@ kn_moe_gu_tk512:    db 'k_cb_moe_gu_mxfp4_persist_tk512.bin',0
 kn_moe_dn_tk512:    db 'k_cb_moe_dn_mxfp4_persist_tk512.bin',0
 kn_gemm_bf16_big_ab:    db 'k_cb_gemm_bf16_big_ab.bin',0
 kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
+kn_gqa_decode_shkv_fp8: db 'k_cb_gqa_decode_shkv_fp8.bin',0
+kn_gqa_merge_par_bf16:  db 'k_cb_gqa_splitkv_merge_par_bf16.bin',0
 %endif
 
 cb_kname_tbl:
@@ -456,6 +462,7 @@ cb_kname_tbl:
     dq kn_cb_36, kn_cb_37, kn_cb_38
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
+    dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -4610,6 +4617,12 @@ muse_cb_forward_816b:
 .gqa_splitkv_merge:
     mov     edi, ebx
     mov     esi, CK_GQA_SPLITKV_MERGE
+%ifdef MS_SPX_TP4
+    cmp     r13d, 16
+    jb      .gqa_merge_kid_ok
+    mov     esi, CK_GQA_SPLITKV_MERGE_PAR
+.gqa_merge_kid_ok:
+%endif
     call    cb_get_kern
     mov     r15, rax
 
@@ -4763,6 +4776,20 @@ muse_cb_forward_816b:
 .gqa_fp8_ns_ok:
     mov     edi, ebx
     mov     esi, CK_GQA_MIXED_SPLITKV_FP8
+%ifdef MS_SPX_TP4
+    ; P7S-BAL shared-LDS K/V wins when full-attn KV spills L2 (seq_pos >= 4096, n_splits >= 2);
+    ; at short context (<= 4K) zero-barrier mixed_splitkv_fp8 stays L2-resident and faster.
+    cmp     r13d, 1
+    je      .gqa_fp8_kid_ok
+    mov     r8, [rsp + 24]
+    cmp     dword [r8 + MuseLayer.is_full_attn], 0
+    je      .gqa_fp8_kid_ok
+    mov     rdx, [rsp + 40]
+    cmp     dword [rdx + CB_SM_ATTN_TILES + 4], 4096
+    jb      .gqa_fp8_kid_ok
+    mov     esi, CK_GQA_DECODE_SHKV_FP8
+.gqa_fp8_kid_ok:
+%endif
     call    cb_get_kern
     mov     r15, rax
 
@@ -4834,6 +4861,26 @@ muse_cb_forward_816b:
 
     mov     ecx, [rsp + 12]
     imul    ecx, r13d
+%ifdef MS_SPX_TP4
+    cmp     r13d, 1
+    je      .gqa_fp8_enq_mixed
+    mov     r8, [rsp + 24]
+    cmp     dword [r8 + MuseLayer.is_full_attn], 0
+    je      .gqa_fp8_enq_mixed
+    mov     rdx, [rsp + 40]
+    cmp     dword [rdx + CB_SM_ATTN_TILES + 4], 4096
+    jb      .gqa_fp8_enq_mixed
+    ; P7S-BAL: block_x = 128 (4 waves/WG), LDS = 27680
+    imul    ecx, ecx, (MS_KV_PER_GPU * 128)
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 128
+    mov     r9d, 27680
+    call    kfd_mgpu_enqueue
+    jmp     .gqa_splitkv_merge
+.gqa_fp8_enq_mixed:
+%endif
     imul    ecx, ecx, (MS_KV_PER_GPU * 256)
     mov     edi, ebx
     mov     rsi, r15
@@ -5863,8 +5910,8 @@ muse_cb_forward_816b:
 
 .moe_post_exp:
 %ifdef MS_SPX_TP4
-    ; When cb_4wg_enabled!=0 and M<=64, defer fused Norm+Scatter+1Hop AR4K to .moe_ar
-    cmp     dword [rsp + 8], 64
+    ; When cb_4wg_enabled!=0 and M<=256 (1 WG/tok <= 256 CUs), defer fused Norm+Scatter+1Hop AR4K to .moe_ar
+    cmp     dword [rsp + 8], 256
     ja      .c6_run_in_moe_g
     cmp     dword [cb_4wg_enabled], 0
     jne     .moe_g_next
@@ -5920,10 +5967,10 @@ muse_cb_forward_816b:
 
 .moe_ar:
     CB_PROF_MARK 4
-    ; C8. TP4 M<=64 (cb_4wg_enabled!=0): single-dispatch fused Norm+Scatter+1Hop AR4K -> moe_pre_bf16;
+    ; C8. TP4 M<=256 (cb_4wg_enabled!=0): single-dispatch fused Norm+Scatter+1Hop AR4K -> moe_pre_bf16;
     ;     else 2-hop RS+AG!
 %ifdef MS_SPX_TP4
-    cmp     dword [rsp + 8], 64
+    cmp     dword [rsp + 8], 256
     ja      .moe_ar_2hop
     cmp     dword [cb_4wg_enabled], 0
     je      .moe_ar_2hop
