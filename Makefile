@@ -67,6 +67,7 @@ verify-gfx1250: verify-serving
 	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(LLVM)/llvm-objdump
 	$(MAKE) -C $(G1250)/engines/muse_spark/serving all ARCH=$(G1250_ARCH)
 	$(MAKE) -C $(G1250)/engines/ergo all ARCH=$(G1250_ARCH)
+	$(MAKE) -C $(G1250)/engines/ergo/tep4 all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/glm53_744b all verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/glm53_flash all bins verify-isa ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G1250)/engines/kimi_k3 all kernels verify ARCH=$(G1250_ARCH) OBJDUMP=$(OBJDUMP)

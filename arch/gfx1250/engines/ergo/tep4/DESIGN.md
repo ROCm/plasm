@@ -1,0 +1,148 @@
+# Ergo on 4x MI455X (gfx1250): TEP4 high-concurrency verify step
+
+Scope: c = 32-64 concurrent requests, DSpark verify (7 rows a request), so
+S = 224-448 rows a step. Four GPUs. Attention TP4, experts EP4 ("TEP4").
+
+## Sharding
+
+| Part | Split | Per GPU |
+| ---- | ----- | ------- |
+| Attention QKV / O (BF16) | TP4 by head | 16 Q heads, 2 KV heads; QKV N = 2560, wo K = 2048 |
+| KV cache | TP4 by KV head | global: FP8 (2 heads x 256 B a token); SWA: BF16 |
+| Routed experts (MXFP4) | EP4 | 64 of 256 experts, 2.28 GB a layer |
+| Shared expert | TP4 by intermediate | 2048 of 8192 |
+| Router (BF16 gate, fp32 bias) | replicated | every GPU routes every row (identical results) |
+| Residual stream (fp32) | sequence parallel | rank o owns rows [o R, (o + 1) R), R = S / 4 |
+| LM head (BF16) | vocab parallel | 65536 rows |
+
+Each sublayer ends in a reduce-scatter of bf16 partials to the row owner
+(fp32 accumulate), the owner applies the boundary math, and an all-gather of
+the next projection input (bf16). Transport is Lamport, as in muse_spark: inbox
+elements start as bf16 -0.0, producers turn -0.0 into +0.0, and readers poll
+with system-scope loads, then write -0.0 back. Remote stores are
+`th:TH_STORE_NT scope:SCOPE_SYS` b128 (Gluon `cache_modifier=".wt"`), and
+polls are `th:TH_LOAD_NT scope:SCOPE_SYS` (Gluon `".cv"`): the same bits as
+muse's `B128_SYS` macros. No float atomics (plasm rule).
+
+## Kernels of one MoE layer
+
+Status: **C** compiled for gfx1250 and imported into plasm macro assembly
+(`kernels/`; NASM output byte-identical to the compiler's code object;
+`amdgpu.py` passes for `--arch gfx1250` and `--arch gfx1250-strict`), **T** has
+an on-device check in `hwtest/ergo_hwtest.py` (not yet run), **todo** not
+started.
+
+| # | Kernel | Source | Status |
+| - | ------ | ------ | ------ |
+| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | aiter gluon `gemm_a16w16`, `fused_qk_norm_rope_group_quant`, `fused_kv_cache` | todo |
+| 2a | Verify attention, global layers: BF16 Q x FP8 KV (A16W8), split-KV | `attn_verify.py` = aiter `unified_attention_3d` + host work list | C, T |
+| 2b | Split-KV merge (one a page size: it sizes segments from the page) | aiter `reduce_segments_split_rebalance_gluon` | C, T |
+| 2c | Verify attention, SWA layers (window 512, BF16 KV) | aiter `unified_attention_2d` | todo (2-D grid) |
+| 3 | wo GEMM BF16 -> bf16 partial -> owner inbox | aiter `gemm_a16w16` + push epilogue | todo |
+| 4 | Attention boundary (poll RS, post-attn norm, residual mix, ffn_norm, AG push) | `boundary.py::_ergo_boundary` (HAS_SHARED=False) | C, T |
+| 5 | AG consume + MXFP8 quant of x + router logits + sigmoid/bias top-8 + tile bucketing | port of muse `k_cb_router_bucket_fused_tp4` structure to Gluon | todo |
+| 6 | Shared expert up/relu^2/down, MXFP8 (or BF16) | aiter gluon `gemm_mxfp8` | todo |
+| 7 | Expert up: gather MXFP8 x, MXFP4 W_up, relu^2, MXFP8 out | `moe_gemm.py` (GATHER, RELU2_MX_OUT) | C (8 configs), T |
+| 8 | Expert down: MXFP8 inter, MXFP4 W_dn, bf16 tile rows | `moe_gemm.py` | C (8 configs), T |
+| 9 | Combine: per-expert norm, route weights, top-k sum, push routed + shared partials | `boundary.py::_ergo_moe_combine` (m16, m32) | C, T |
+| 10 | FFN boundary (poll, shared norm, post-ffn norm, residual mix, next attention_norm, AG push) | `boundary.py::_ergo_boundary` | C, T |
+
+Once a step: embedding, layer 0 dense ReLU^2 FFN (BF16, TP4), final norm, LM
+head (vocab parallel, full fp32 logits for temperature 1.0 / top-p 0.99), and
+the 5-layer BF16 DSpark drafter (TP4).
+
+### Numerics (match vLLM's Ergo reference)
+
+* Expert activations: MXFP8, scale = ceil_pow2(amax / 448), code >= 1 (the
+  mono `e8m0` rule), e4m3 RNE.
+* Combine = `_post_expert_finalize_loop_kernel` with `round_routes=True`:
+  `bf16(y * rsqrt(mean(y^2) + eps) * scale_e)` times the route weight, fp32 sum
+  over this rank's picks in top-k order, bf16 partial. Weights are already
+  renormalized and scaled by `moe_routed_scaling_factor`.
+* Boundary = `_residual_norm_kernel` (shared term only in MoE layers), after
+  the 4 bf16 partials are summed in fp32 and rounded to bf16 (the all-reduce).
+
+## Expert GEMM design
+
+Fork of aiter's gfx1250 `_moe_gemm_a8w4_decode`: TDM loads of the
+preshuffled MXFP4 weight tile, the gathered MXFP8 x rows and the swizzled
+weight scales; x scales by `async_copy`; `v_wmma_scale_f32_16x16x128_f8f6f4`
+(weights as A in FP4, x as B in FP8, `MATRIX_SCALE_ROW1` shares scale VGPRs);
+output stored from registers (aiter found LDS->TDM stores can read stale data).
+
+Routing is muse_spark's tile format: `TileE[t]`, `TileTok[t * BLOCK_M + r]`
+(-1 pad), `Meta[0]` = tiles, `TokSlot[s, k]` = tile row of a pick (-1 when the
+expert is remote). Grid = max_tiles x N / BLOCK_N, tile index fastest, so the
+tiles of one expert run together and a second tile of the same weights hits L2.
+
+Static model (uniform routing; LDS limits CTAs a CU; "in flight" = weight
+bytes queued a CU):
+
+| Variant | LDS/CTA | CTA/CU | In flight/CU | Tiles c=32 | Tiles c=64 |
+| ------- | ------- | ------ | ------------ | ---------- | ---------- |
+| m16 n128 k512 b2 | 85 KB | 3 | 96 KB | 64 | 79 |
+| m16 n256 k256 b3 | 115 KB | 2 | 128 KB | 64 | 79 |
+| m32 n128 k512 b2 | 102 KB | 3 | 96 KB | 64 | 64 |
+| m32 n256 k256 b3 | 129 KB | 2 | 128 KB | 64 | 64 |
+| m32 n256 k512 b2 | 170 KB | 1 | 64 KB | 64 | 64 |
+
+Per CU, HBM share = 11.73 TB/s / 256 = 46 GB/s; at 1.5-2 us loaded latency a CU
+needs 70-92 KB in flight. Start with m16 n128 k512 b2 at c <= 40 and
+m32 n128 k512 b2 above; measure m*_n256_k256_b3. Floor: 2.28 GB a layer =
+195 us; 12.3 ms a step over 63 layers.
+
+## Verify attention design
+
+aiter's A16W8 path is the policy-compliant one: BF16 Q (Q must stay BF16),
+FP8 K and V upcast to BF16 in registers, BF16 WMMA for QK and PV. BLOCK_M = 64
+= 8 query rows (7 + 1 pad) x 8 heads a KV head, 4 warps, page = tile = 64 or
+128, `SPEC_DECODE`, `SEQLEN_Q = 7`, shuffled KV cache
+(`K [nb, HK, D/16, page, 16]`, `V [nb, HK, page/16, D, 16]`).
+
+Change for plasm: the host knows every context length, so it sizes segments
+(`segm_tiles` = max(16, ceil(longest tiles / 64))) and writes a work list of
+live (q_block, kv_head, segment) items. Grid = list length, 1-D, no early-exit
+programs (aiter's grid at ctx 162K has about 16K programs of which about 2K are
+live). At c=64 / ctx 162K: about 2250 items of 2.4 MB each, 5.3 GB a global
+layer a GPU = 452 us floor; 16 global layers = 7.2 ms a step.
+
+Static risk: about 64 KB of KV in flight a CU (page 128: 70 KB LDS, 356 VGPRs,
+2 CTAs/CU, one tile of prefetch). Cheap fix to try first: `tdm.prefetch` of
+tile j + 2 to L2 in the loop.
+
+## Open items
+
+1. **Run it.** `make hwtest` (correctness, one GPU) and `--only perf_moe,perf_attn`
+   (timing at S = 448 / 162K context) are the first things to do on hardware.
+2. **Four-GPU transport**: the combine and boundary kernels are tested with local
+   inboxes only. Wire P2P inboxes (`kfd_mgpu_alloc_vram_p2p`) and test the Lamport
+   round trip across ranks.
+3. **Weight converter**: expert weights to the gfx1250 16x16 preshuffle and scales
+   to the n32k4 swizzle (`shuffle_w`, `shuffle_ws` in `hwtest/ergo_hwtest.py`).
+4. **Collective bytes at c=64**: each RS/AG moves 5.5 MB out of each GPU; 4 a
+   layer. At an assumed 400 GB/s that is 14 us each, 3.5 ms a step. Measure
+   xGMI on MI455X; overlap the AG with router/shared work; fuse the RS push into
+   the wo / shared-down / combine epilogues.
+5. **Assembly form**: edit `kernels/<k>.asm` for instruction-level tuning; make
+   structural changes in Gluon and rerun `gluon/regen.sh` (it overwrites hand edits).
+6. **gfx1250 vs gfx1250-strict**: plasm builds gfx1250 by default; `TARGET=gfx1250-strict`
+   adds `-DGFX1250_STRICT=1` (nothing branches on it yet) and stricter verifier checks.
+   In AMD LLVM 24 both CPUs produce the same code for all of these kernels and decode
+   them identically; what strict mode changes on hardware is not known here.
+7. Launch count: about 10 kernels a layer, 640 a step. Fuse once measured
+   (combine into down epilogue; boundary into the next GEMM prologue).
+8. Static risks to check first on hardware: attention page 128 has 3 SGPR spills (to
+   VGPR lanes) and 356 VGPRs (2 CTAs/CU); the m32 b3 expert GEMMs use 374-377 VGPRs.
+
+## Files
+
+* `kernels/`: `<k>.asm` (macro assembly), `<k>.inc` (launch geometry, kernarg offsets),
+  `SHA256SUMS` (the compiler's images, for `make parity`).
+* `gluon/`: `moe_gemm.py`, `boundary.py`, `make_attn_fork.py` (writes `attn_verify.py`
+  from aiter), `build_*.py` (compile), `regen.sh` (compile + import + convert + checks),
+  `test_ergo_kernels.py` (Triton-launched checks), `paths.py`.
+* `hwtest/ergo_hwtest.py`: on-device checks and timing through `arch/gfx1250/tools/krun`.
+* `arch/gfx1250/tools/gluon2plasm/`: `compile_util.py` (offline gfx1250 compile),
+  `hsaco2plasm.py` (code object -> flat image + word listing + `.inc`), `g1250_isa.py`
+  (encoding table; decode refuses unknown bits), `plasm_asm.py` (macro-assembly emitter and
+  `gfx1250_ext.inc` generator), `probe/` (the llvm-mc probes the bit layouts came from).
