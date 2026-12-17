@@ -5,7 +5,7 @@ One table drives both directions:
   * nasm_family_macro(family) -> the NASM macro that packs those arguments back into words.
 
 Bit layouts were read off `llvm-mc -mcpu=gfx1250 -show-encoding` (AMD LLVM 24, see
-asmgen/probe/*.s). gfx1250 and gfx1250-strict encode identically in that LLVM.
+probe/*.s).
 """
 
 from dataclasses import dataclass

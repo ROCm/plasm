@@ -51,6 +51,5 @@ if [[ " $steps " == *" import "* ]]; then
     cp "$P/$n.asm" "$P/$n.inc" "$TEP4/kernels/"
   done
   (cd "$P" && sha256sum ergo_*.bin) > "$TEP4/kernels/SHA256SUMS"
-  make -C "$TEP4" -s parity verify ARCH=gfx1250 OBJDUMP="$LLVM/llvm-objdump"
-  make -C "$TEP4" -s verify ARCH=gfx1250-strict OBJDUMP="$LLVM/llvm-objdump"
+  make -C "$TEP4" -s parity verify OBJDUMP="$LLVM/llvm-objdump"
 fi

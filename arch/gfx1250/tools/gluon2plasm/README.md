@@ -15,8 +15,9 @@ to the compiler's code object, so compiler output can be the starting point for 
 3. `plasm_asm.py --inc toolchain/isa/gfx1250_ext.inc <name>.dd.asm...`: decodes every word with
    `g1250_isa.py` (which raises on any bit it cannot account for), writes `<name>.asm` as one
    `G1250_*` macro call an instruction with branch targets as labels, and regenerates the include
-   with exactly the macros those kernels use (reusing `gfx1250_strict.inc` macros where the
-   encoding is identical). Check byte parity with `nasm -f bin` + `cmp` afterwards.
+   with exactly the macros those kernels use (reusing macros from plasm's base gfx1250 include,
+   `gfx1250_strict.inc`, where the encoding is identical). Check byte parity with `nasm -f bin` +
+   `cmp` afterwards.
 
 `gfx1250_ext.inc` is generated over every kernel that includes it: when adding kernels, run
 `plasm_asm.py` over all of them together (today: `arch/gfx1250/engines/ergo/tep4`, whose

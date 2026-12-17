@@ -2,7 +2,7 @@
 # plasm macro assembly (see README.md). Only `hwtest` needs a GPU.
 #
 #   make [all]    assemble kernels/*.asm -> build/<name>.bin
-#   make verify   plasm's static verifier on every image (ARCH=gfx1250 default, or gfx1250-strict)
+#   make verify   plasm's static verifier on every image, for gfx1250
 #   make parity   every image is byte-identical to the compiler's (kernels/SHA256SUMS); fails by
 #                 design once a kernel is hand-edited
 #   make krun     build/krun, the spec-driven kernel runner (arch/gfx1250/tools/krun)
@@ -12,20 +12,14 @@ ISA := $(ROOT)/toolchain/isa
 RT := $(ROOT)/arch/gfx1250/runtime
 NASM_INC := -I$(ISA)/ -I$(RT)/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
-TARGET ?=
-ifneq ($(TARGET),)
-ARCH := $(TARGET)
-endif
-ARCH ?= gfx1250
-STRICT_NASM_FLAGS :=
-ifeq ($(ARCH),gfx1250-strict)
-STRICT_NASM_FLAGS := -DGFX1250_STRICT=1
-endif
+# These kernels target gfx1250 only: ARCH/TARGET from the command line or a parent make are ignored.
+GFX := gfx1250
 OBJDUMP ?= /opt/rocm/llvm/bin/llvm-objdump
 PYTHON ?= python3
 
 KERNELS := $(basename $(notdir $(wildcard kernels/ergo_*.asm)))
 BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
+# gfx1250_strict.inc is the file name of plasm's base gfx1250 include (every gfx1250 engine uses it)
 ISA_INCS := $(ISA)/gfx1250_ext.inc $(ISA)/gfx1250_strict.inc $(ISA)/rdna4_gfx12.inc
 
 .PHONY: all verify parity krun hwtest clean
@@ -36,13 +30,13 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/%.bin: kernels/%.asm $(ISA_INCS) | $(BUILD)
-	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -f bin $< -o $@
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
 
 verify: $(BINS)
 	@for b in $(BINS); do \
-	  $(PYTHON) $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b \
+	  $(PYTHON) $(ROOT)/toolchain/verify/amdgpu.py --arch $(GFX) --objdump $(OBJDUMP) --skip-desc 256 $$b \
 	    > $$b.verify.txt 2>&1 || { cat $$b.verify.txt; exit 1; }; \
-	done; echo "verify OK: $(words $(BINS)) kernels on $(ARCH)"
+	done; echo "verify OK: $(words $(BINS)) kernels on $(GFX)"
 
 parity: $(BINS)
 	@cd $(BUILD) && sha256sum -c --quiet $(CURDIR)/kernels/SHA256SUMS && \

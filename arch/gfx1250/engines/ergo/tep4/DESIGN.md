@@ -28,7 +28,7 @@ muse's `B128_SYS` macros. No float atomics (plasm rule).
 
 Status: **C** compiled for gfx1250 and imported into plasm macro assembly
 (`kernels/`; NASM output byte-identical to the compiler's code object;
-`amdgpu.py` passes for `--arch gfx1250` and `--arch gfx1250-strict`), **T** has
+`amdgpu.py --arch gfx1250` passes), **T** has
 an on-device check in `hwtest/ergo_hwtest.py` (not yet run), **todo** not
 started.
 
@@ -125,13 +125,9 @@ tile j + 2 to L2 in the loop.
    the wo / shared-down / combine epilogues.
 5. **Assembly form**: edit `kernels/<k>.asm` for instruction-level tuning; make
    structural changes in Gluon and rerun `gluon/regen.sh` (it overwrites hand edits).
-6. **gfx1250 vs gfx1250-strict**: plasm builds gfx1250 by default; `TARGET=gfx1250-strict`
-   adds `-DGFX1250_STRICT=1` (nothing branches on it yet) and stricter verifier checks.
-   In AMD LLVM 24 both CPUs produce the same code for all of these kernels and decode
-   them identically; what strict mode changes on hardware is not known here.
-7. Launch count: about 10 kernels a layer, 640 a step. Fuse once measured
+6. Launch count: about 10 kernels a layer, 640 a step. Fuse once measured
    (combine into down epilogue; boundary into the next GEMM prologue).
-8. Static risks to check first on hardware: attention page 128 has 3 SGPR spills (to
+7. Static risks to check first on hardware: attention page 128 has 3 SGPR spills (to
    VGPR lanes) and 356 VGPRs (2 CTAs/CU); the m32 b3 expert GEMMs use 374-377 VGPRs.
 
 ## Files

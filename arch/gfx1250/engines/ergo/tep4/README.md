@@ -7,9 +7,9 @@ instruction, branches as labels, over `toolchain/isa/gfx1250_ext.inc`). The desi
 static performance model are in [DESIGN.md](DESIGN.md).
 
 **Status: assembled and statically checked, never run.** Every image is byte-identical to the
-compiler's code object (`make parity`) and passes `toolchain/verify/amdgpu.py` for `gfx1250` and
-`gfx1250-strict`. No kernel has executed on hardware or a simulator yet; `hwtest/` is written for
-the first hardware session.
+compiler's code object (`make parity`) and passes `toolchain/verify/amdgpu.py` for `gfx1250`, the
+only target these kernels are built for. No kernel has executed on hardware or a simulator yet;
+`hwtest/` is written for the first hardware session.
 
 ## Run on a gfx1250 host
 
@@ -89,12 +89,11 @@ Data layouts (weights preshuffled, KV cache shuffled, routing tiles) are documen
 
 ## Edit, rebuild, regenerate
 
-* Tune instructions in `kernels/<kernel>.asm`, then `make && make verify`
-  (`make verify ARCH=gfx1250-strict` for the strict target). `make parity` fails once a kernel is
-  edited; that is expected.
+* Tune instructions in `kernels/<kernel>.asm`, then `make && make verify`. `make parity` fails
+  once a kernel is edited; that is expected.
 * Structural changes go in the Gluon source (`gluon/`), then `gluon/regen.sh`, which recompiles,
   re-imports, regenerates `toolchain/isa/gfx1250_ext.inc`, rewrites `kernels/*.asm`, `*.inc` and
-  `SHA256SUMS`, and runs parity and both verifiers. **It overwrites hand edits.**
+  `SHA256SUMS`, and runs the parity and verifier checks. **It overwrites hand edits.**
   It needs Triton with Gluon gfx1250 (tested: `vllm/vllm-openai-rocm:nightly`, Triton 3.8.0),
   `AITER_DIR` (an aiter checkout, tested at `a57ca35`) for the attention kernels, and `LLVM`
   pointing at an LLVM with gfx1250 (tested: AMD LLVM 24 from the ROCm SDK wheel).
@@ -111,5 +110,3 @@ Data layouts (weights preshuffled, KV cache shuffled, routing tiles) are documen
   layer-0 dense FFN, LM head, drafter (DESIGN.md has the list).
 * Single GPU only so far: the tests point every inbox and x-buffer at local memory. The
   four-GPU Lamport transport (P2P VRAM, `kfd_mgpu_alloc_vram_p2p`) is untested.
-* What `gfx1250-strict` changes on hardware is unknown; AMD LLVM 24 produces identical code and
-  encodings for both targets for all of these kernels.
