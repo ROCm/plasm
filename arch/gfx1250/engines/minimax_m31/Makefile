@@ -443,3 +443,60 @@ moe-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.grouped_moe $(BUILD)
 		tail -n 1 $$k.verify; \
 	done
 	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(MOE_WMMA_BINS)
+
+# Standalone DSpark draft backbone kernels (aux capture, FC, RoPE ring, 4096-window GQA + merge).
+DSPARK_BACKBONE_WMMA_BINS := \
+	$(BUILD)/k_dspark_fc_bf16.bin \
+	$(BUILD)/t4/k_dspark_fc_bf16_t4.bin
+
+DSPARK_BACKBONE_BINS := \
+	$(BUILD)/k_aux_capture_bf16.bin \
+	$(BUILD)/k_aux_capture_bf16_prefill.bin \
+	$(BUILD)/k_aux_capture_bf16_batch.bin \
+	$(BUILD)/t4/k_aux_capture_t4.bin \
+	$(DSPARK_BACKBONE_WMMA_BINS) \
+	$(BUILD)/k_dspark_rope_ring.bin \
+	$(BUILD)/t4/k_dspark_rope_ring_t4.bin \
+	$(BUILD)/k_dspark_attn_4096.bin \
+	$(BUILD)/t4/k_dspark_attn_4096_t4.bin \
+	$(BUILD)/k_dspark_attn_merge.bin \
+	$(BUILD)/t4/k_dspark_attn_merge_t4.bin
+
+$(BUILD)/k_aux_capture_bf16.bin: kernels/k_aux_capture_bf16.asm kernels/prefill.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_aux_capture_bf16_prefill.bin: kernels/k_aux_capture_bf16.asm kernels/prefill.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_aux_capture_bf16_batch.bin: kernels/k_aux_capture_bf16.asm kernels/prefill.inc kernels/activation.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -DMM_BATCH -DMM_CHUNK_ROWS=256 -f bin $< -o $@
+$(BUILD)/t4/k_aux_capture_t4.bin: kernels/k_aux_capture_bf16.asm kernels/chunk_attention.inc kernels/activation.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_dspark_fc_bf16.bin: kernels/k_dspark_fc_bf16.asm kernels/dspark_common.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/t4/k_dspark_fc_bf16_t4.bin: kernels/k_dspark_fc_bf16.asm kernels/dspark_common.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/k_dspark_rope_ring.bin: kernels/k_dspark_rope_ring.asm kernels/dspark_common.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/t4/k_dspark_rope_ring_t4.bin: kernels/k_dspark_rope_ring.asm kernels/dspark_common.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/k_dspark_attn_4096.bin: kernels/k_dspark_attn_4096.asm kernels/dspark_common.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/t4/k_dspark_attn_4096_t4.bin: kernels/k_dspark_attn_4096.asm kernels/dspark_common.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/k_dspark_attn_merge.bin: kernels/k_dspark_attn_merge.asm kernels/dspark_common.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+$(BUILD)/t4/k_dspark_attn_merge_t4.bin: kernels/k_dspark_attn_merge.asm kernels/dspark_common.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -Ikernels/ -f bin $< -o $@
+
+.PHONY: dspark-backbone-kernels
+dspark-backbone-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(DSPARK_BACKBONE_BINS)
+	@for k in $(DSPARK_BACKBONE_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(DSPARK_BACKBONE_WMMA_BINS)
