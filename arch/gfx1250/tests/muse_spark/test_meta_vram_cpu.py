@@ -1,12 +1,16 @@
 """CPU unit tests for TP4 per-GPU VRAM metadata mirroring (CB_META_VRAM).
 
-Extracts the live CB_META_VRAM implementation from muse_batch_816b.asm,
-assembles it with NASM, and verifies:
-  - Env parser (PLASM_META_VRAM=0|1, malformed/duplicate exit 64).
+Extracts the live CB_META_VRAM implementation and draft metadata upload/base
+selection from muse_batch_816b.asm, assembles them with NASM, and verifies:
+  - Env parser (PLASM_META_VRAM, PLASM_DF_META_VRAM, PLASM_DF_META_FULL;
+    malformed/duplicate exit 64).
   - Clean write-skip protection via mprotect(PROT_READ) on mirrored page tables.
   - Same-slot equal-length reuse mutations and 3,600 randomized multi-slot steps
     covering evictions, sliding prefix releases, rewinds, shared pages, and
     asymmetric active readers across boundary strides (1..66560).
+  - Draft Phase A/B VRAM metadata mirroring (PLASM_DF_META_VRAM and
+    PLASM_DF_META_FULL), base-pointer selection, GTT preservation, equal-length
+    refresh, and fallback when target mirrors are inactive.
   - OOM fallback on every rank (0..3) and invalid argument bounds rejection.
 """
 import re
@@ -30,10 +34,17 @@ default rel
 %define CB_SM_TOK_IDS 0
 %define CB_SM_TOK_META 0x4000
 %define CB_SM_ATTN_TILES 0xC000
+%define CB_SM_DF_CTX_IDX 0x10000
+%define CB_SM_DF_CTX_META 0x14000
+%define CB_SM_DF_TOK_IDS 0x1C000
+%define CB_SM_DF_SLOTS 0x1D000
+%define CB_SM_DF_BASEPOS 0x1D400
 %define CB_SM_LM_ROWS 0x1E000
+%define DF_MASK_TOKEN_ID 200002
 extern cb_fp8_kv_enabled
 extern kfd_mgpu_alloc_vram, cb_shared_meta, g_n_gpus, cb_ep_remap_gpu
 global cb_meta_publish, cb_meta_sm, cb_meta_full, cb_meta_swa, cb_meta_ep
+global cb_meta_nomem, cb_df_meta_full_act
 """
 
 HARNESS_C = r"""
@@ -72,6 +83,19 @@ typedef struct {
 
 _Static_assert(sizeof(Args) == 96 && offsetof(Args, width) == 60, "CbBatchArgs ABI");
 
+typedef struct {
+    U *ctx_src_idx;
+    Q *ctx_tok_meta;
+    U *cur_toks;
+    Q *req_slots;
+    Q *req_base_pos;
+    U *out_draft_ids;
+    U n_ctx;
+    U c_draft;
+} DfArgs;
+
+_Static_assert(sizeof(DfArgs) == 56 && offsetof(DfArgs, c_draft) == 52, "CbDfArgs ABI");
+
 static B sm[524288], map[2][16384], *mem[4];
 static U f[MAX], w[MAX], lms[4096];
 
@@ -80,9 +104,10 @@ B *cb_ep_remap_gpu = NULL;
 int g_n_gpus = 4;
 U cb_fp8_kv_enabled = 1;
 
-extern U cb_meta_vram;
+extern U cb_meta_vram, cb_df_meta_vram, cb_df_meta_full, cb_meta_nomem, cb_df_meta_full_act;
 extern int cb_meta_publish(Args *);
 extern void cb_meta_env(char **);
+extern U cb_df_meta_upload_test(const DfArgs *args, B **out_pb, B **out_full);
 extern B *cb_meta_sm[4], *cb_meta_full[4], *cb_meta_swa[4], *cb_meta_ep[4];
 
 static int fail_rank = -1;
@@ -176,7 +201,142 @@ int main(int argc, char **argv) {
     if (argc > 1) {
         if (strcmp(argv[1], "env") == 0) {
             cb_meta_env(argv + 2);
+            printf("ENV %u %u %u\n", cb_meta_vram, cb_df_meta_vram, cb_df_meta_full);
             return (int)cb_meta_vram;
+        }
+        if (strcmp(argv[1], "df") == 0) {
+            static U ctx_idx[128], cur_toks[64], exp_tok_ids[64 * 8], exp_lm_rows[64 * 7];
+            static Q ctx_meta[128], req_slots[64], req_base[64];
+            memset(f, 0xFF, sizeof(f));
+            memset(w, 0xFF, sizeof(w));
+            cb_meta_vram = 1;
+            cover(2);
+            verify();
+            assert(allocations == 4);
+
+            for (U mode = 0; mode < 4; mode++) {
+                U want_pb = mode & 1u;
+                U want_full = (mode >> 1) & 1u;
+                cb_df_meta_vram = want_pb;
+                cb_df_meta_full = want_full;
+
+                for (U rep = 0; rep < 2; rep++) {
+                    U n_ctx = 17;
+                    U c_draft = 5;
+                    for (U i = 0; i < n_ctx; i++) {
+                        ctx_idx[i] = 1000u + rep * 100u + mode * 10u + i;
+                        ctx_meta[i] = ((Q)(i % 64) << 32) | (Q)(4096u + rep * 64u + i);
+                    }
+                    for (U r = 0; r < c_draft; r++) {
+                        cur_toks[r] = 50000u + rep * 1000u + mode * 100u + r;
+                        req_slots[r] = ((Q)(0x12340000u + rep * 16u + r) << 32) | (Q)(r * 3u + 1u);
+                        req_base[r] = ((Q)(0x56780000u + rep * 16u + r) << 32) | (Q)(2048u + r * 32u);
+                        exp_tok_ids[r * 8 + 0] = cur_toks[r];
+                        for (U k = 1; k < 8; k++) {
+                            exp_tok_ids[r * 8 + k] = 200002u;
+                            exp_lm_rows[r * 7 + (k - 1)] = r * 8u + k;
+                        }
+                    }
+
+                    /* Poison mirrors in draft metadata region before upload. */
+                    for (int g = 0; g < 4; g++) {
+                        memset(mem[g] + 0x10000, 0xA5, 0x18000);
+                    }
+
+                    DfArgs da = {
+                        .ctx_src_idx = ctx_idx,
+                        .ctx_tok_meta = ctx_meta,
+                        .cur_toks = cur_toks,
+                        .req_slots = req_slots,
+                        .req_base_pos = req_base,
+                        .out_draft_ids = NULL,
+                        .n_ctx = n_ctx,
+                        .c_draft = c_draft,
+                    };
+                    B *pb_base[4] = {0}, *full_base[4] = {0};
+                    U pb_act = cb_df_meta_upload_test(&da, pb_base, full_base);
+                    assert(pb_act == want_pb);
+                    assert(cb_df_meta_full_act == want_full);
+
+                    /* Host GTT copy is always populated in all modes. */
+                    assert(memcmp(sm + 0x10000, ctx_idx, n_ctx * 4) == 0);
+                    assert(memcmp(sm + 0x14000, ctx_meta, n_ctx * 8) == 0);
+                    assert(memcmp(sm + 0x1C000, exp_tok_ids, c_draft * 32) == 0);
+                    assert(memcmp(sm + 0x1D000, req_slots, c_draft * 8) == 0);
+                    assert(memcmp(sm + 0x1D400, req_base, c_draft * 8) == 0);
+                    assert(memcmp(sm + 0x1E000, exp_lm_rows, c_draft * 28) == 0);
+
+                    for (int g = 0; g < 4; g++) {
+                        assert(pb_base[g] == (want_pb ? mem[g] : sm));
+                        assert(full_base[g] == (want_full ? mem[g] : sm));
+                        if (want_pb) {
+                            assert(memcmp(mem[g] + 0x1D000, req_slots, c_draft * 8) == 0);
+                            assert(memcmp(mem[g] + 0x1D400, req_base, c_draft * 8) == 0);
+                        } else {
+                            assert(mem[g][0x1D000] == 0xA5);
+                            assert(mem[g][0x1D400] == 0xA5);
+                        }
+                        if (want_full) {
+                            assert(memcmp(mem[g] + 0x10000, ctx_idx, n_ctx * 4) == 0);
+                            assert(memcmp(mem[g] + 0x14000, ctx_meta, n_ctx * 8) == 0);
+                            assert(memcmp(mem[g] + 0x1C000, exp_tok_ids, c_draft * 32) == 0);
+                            assert(memcmp(mem[g] + 0x1E000, exp_lm_rows, c_draft * 28) == 0);
+                        } else {
+                            assert(mem[g][0x10000] == 0xA5);
+                            assert(mem[g][0x14000] == 0xA5);
+                            assert(mem[g][0x1C000] == 0xA5);
+                            assert(mem[g][0x1E000] == 0xA5);
+                        }
+                    }
+                }
+            }
+
+            /* Phase A only (c_draft == 0): phase_b inactive, full active when enabled. */
+            cb_df_meta_vram = 1;
+            cb_df_meta_full = 1;
+            DfArgs a_only = {
+                .ctx_src_idx = ctx_idx,
+                .ctx_tok_meta = ctx_meta,
+                .n_ctx = 9,
+                .c_draft = 0,
+            };
+            B *pb_base[4] = {0}, *full_base[4] = {0};
+            assert(cb_df_meta_upload_test(&a_only, pb_base, full_base) == 0);
+            assert(cb_df_meta_full_act == 1);
+            for (int g = 0; g < 4; g++) {
+                assert(pb_base[g] == sm && full_base[g] == mem[g]);
+                assert(memcmp(mem[g] + 0x10000, ctx_idx, 9 * 4) == 0);
+                assert(memcmp(mem[g] + 0x14000, ctx_meta, 9 * 8) == 0);
+            }
+
+            /* Target VRAM mirror disabled -> both draft mirrors fall back to GTT. */
+            cb_meta_vram = 0;
+            DfArgs fb = {
+                .ctx_src_idx = ctx_idx,
+                .ctx_tok_meta = ctx_meta,
+                .cur_toks = cur_toks,
+                .req_slots = req_slots,
+                .req_base_pos = req_base,
+                .n_ctx = 4,
+                .c_draft = 2,
+            };
+            assert(cb_df_meta_upload_test(&fb, pb_base, full_base) == 0);
+            assert(cb_df_meta_full_act == 0);
+            for (int g = 0; g < 4; g++) {
+                assert(pb_base[g] == sm && full_base[g] == sm);
+            }
+
+            /* nomem fallback -> both draft mirrors fall back to GTT. */
+            cb_meta_vram = 1;
+            cb_meta_nomem = 1;
+            assert(cb_df_meta_upload_test(&fb, pb_base, full_base) == 0);
+            assert(cb_df_meta_full_act == 0);
+            for (int g = 0; g < 4; g++) {
+                assert(pb_base[g] == sm && full_base[g] == sm);
+            }
+
+            printf("DF_META_PASS\n");
+            return 0;
         }
         fail_rank = atoi(argv[1]);
         cb_meta_vram = 1;
@@ -343,6 +503,61 @@ def _extract_meta_block() -> str:
     return "".join(out)
 
 
+def _extract_df_upload_block() -> str:
+    text = BATCH_ASM.read_text()
+    m_start = text.index("%macro CB_DF_PHASE_B_BASE 0\n")
+    m_end = text.index("muse_cb_dflash2_step:\n", m_start)
+    macros = text[m_start:m_end]
+
+    u_start = text.index("%ifdef CB_META_VRAM\n%if CB_SM_DF_CTX_IDX", m_end)
+    u_end = text.index("\n.up_fence:\n", u_start)
+    upload = text[u_start:u_end]
+
+    return f"""
+{macros}
+global cb_df_meta_upload_test
+cb_df_meta_upload_test:
+    ; rdi = const CbDfArgs*, rsi = B **out_pb[4], rdx = B **out_full[4]
+    ; returns eax = [rsp + 20] (phase B mirror active flag)
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 48
+    mov r12, rdi
+    mov r14, rsi
+    mov r15, rdx
+    mov eax, [r12 + CbDfArgs.n_ctx]
+    mov [rsp + 8], eax
+    mov ecx, [r12 + CbDfArgs.c_draft]
+    mov [rsp + 12], ecx
+    shl ecx, 3
+    mov [rsp + 16], ecx
+    mov r13, [cb_shared_meta]
+    mov [rsp + 32], r13
+{upload}
+.up_fence:
+    xor ebx, ebx
+.probe_lp:
+    CB_DF_PHASE_B_BASE
+    mov [r14 + rbx*8], rdx
+    CB_DF_FULL_BASE
+    mov [r15 + rbx*8], rdx
+    inc ebx
+    cmp ebx, 4
+    jb .probe_lp
+    mov eax, [rsp + 20]
+    add rsp, 48
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+"""
+
+
 @pytest.fixture(scope="module")
 def meta_harness_bin():
     nasm = shutil.which("nasm")
@@ -360,6 +575,8 @@ def meta_harness_bin():
         asm_src = (
             HARNESS_ASM_HEADER
             + _extract_meta_block()
+            + "\nsection .text\n"
+            + _extract_df_upload_block()
             + "\nsection .note.GNU-stack noalloc noexec nowrite progbits\n"
         )
         asm_path.write_text(asm_src)
@@ -400,19 +617,39 @@ def test_meta_vram_oom_fallback(meta_harness_bin, fail_rank):
 
 
 @pytest.mark.parametrize(
-    "args,expected_rc",
+    "args,expected_rc,expected_triplet",
     [
-        ([], 0),
-        (["PLASM_META_VRAM=0"], 0),
-        (["PLASM_META_VRAM=1"], 1),
-        (["OTHER=1", "PLASM_META_VRAM=1"], 1),
-        (["PLASM_META_VRAM="], 64),
-        (["PLASM_META_VRAM=2"], 64),
-        (["PLASM_META_VRAM=01"], 64),
-        (["PLASM_META_VRAM=1", "PLASM_META_VRAM=1"], 64),
-        (["PLASM_META_VRAM=0", "PLASM_META_VRAM=1"], 64),
+        ([], 0, (0, 0, 0)),
+        (["PLASM_META_VRAM=0"], 0, (0, 0, 0)),
+        (["PLASM_META_VRAM=1"], 1, (1, 0, 0)),
+        (["OTHER=1", "PLASM_META_VRAM=1"], 1, (1, 0, 0)),
+        (["PLASM_DF_META_VRAM=1"], 0, (0, 1, 0)),
+        (["PLASM_DF_META_FULL=1"], 0, (0, 0, 1)),
+        (["PLASM_META_VRAM=1", "PLASM_DF_META_VRAM=1", "PLASM_DF_META_FULL=1"], 1, (1, 1, 1)),
+        (["PLASM_META_VRAM=1", "PLASM_DF_META_VRAM=0", "PLASM_DF_META_FULL=1"], 1, (1, 0, 1)),
+        (["PLASM_META_VRAM="], 64, None),
+        (["PLASM_META_VRAM=2"], 64, None),
+        (["PLASM_META_VRAM=01"], 64, None),
+        (["PLASM_META_VRAM=1", "PLASM_META_VRAM=1"], 64, None),
+        (["PLASM_META_VRAM=0", "PLASM_META_VRAM=1"], 64, None),
+        (["PLASM_DF_META_VRAM="], 64, None),
+        (["PLASM_DF_META_VRAM=2"], 64, None),
+        (["PLASM_DF_META_VRAM=01"], 64, None),
+        (["PLASM_DF_META_VRAM=1", "PLASM_DF_META_VRAM=0"], 64, None),
+        (["PLASM_DF_META_FULL="], 64, None),
+        (["PLASM_DF_META_FULL=2"], 64, None),
+        (["PLASM_DF_META_FULL=01"], 64, None),
+        (["PLASM_DF_META_FULL=1", "PLASM_DF_META_FULL=1"], 64, None),
     ],
 )
-def test_meta_vram_env_parser(meta_harness_bin, args, expected_rc):
+def test_meta_vram_env_parser(meta_harness_bin, args, expected_rc, expected_triplet):
     res = subprocess.run([str(meta_harness_bin), "env", *args], capture_output=True, text=True)
     assert res.returncode == expected_rc
+    if expected_triplet is not None:
+        assert res.stdout.strip() == f"ENV {expected_triplet[0]} {expected_triplet[1]} {expected_triplet[2]}"
+
+
+def test_df_meta_vram_upload_and_base_selection(meta_harness_bin):
+    res = subprocess.run([str(meta_harness_bin), "df"], capture_output=True, text=True)
+    assert res.returncode == 0, f"rc={res.returncode}\nstdout={res.stdout}\nstderr={res.stderr}"
+    assert "DF_META_PASS" in res.stdout

@@ -532,14 +532,27 @@ cb_meta_valid:     resq 1
 cb_meta_stride:    resd 1
 cb_meta_nomem:     resd 1
 cb_meta_ep_synced: resq 1
+cb_df_meta_full_act: resd 1
 alignb 64
 cb_meta_shadow:    resb 2 * META_PLANE
+alignb 64
+cb_df_tok_ids_buf: resd CB_MAX_REQS * 8
+alignb 64
+cb_df_lm_rows_buf: resd CB_MAX_REQS * 7
 section .data
 align 4
 global cb_meta_vram
 cb_meta_vram: dd 0
+global cb_df_meta_vram
+cb_df_meta_vram: dd 0
+global cb_df_meta_full
+cb_df_meta_full: dd 0
+df_meta_key: db 'PLASM_DF_META_VRAM='
+df_meta_len equ $-df_meta_key
 meta_key: db 'PLASM_META_VRAM='
 meta_len equ $-meta_key
+df_meta_full_key: db 'PLASM_DF_META_FULL='
+df_meta_full_len equ $-df_meta_full_key
 section .text
 global cb_meta_env
 cb_meta_env:
@@ -553,17 +566,38 @@ cb_meta_env:
     lea rsi, [meta_key]
     mov ecx, meta_len
     repe cmpsb
+    jne .df_check
+    bts r9d, 0
+    jc .bad
+    lea r10, [cb_meta_vram]
+    jmp .parse
+.df_check:
+    mov rdi, [r8-8]
+    lea rsi, [df_meta_key]
+    mov ecx, df_meta_len
+    repe cmpsb
+    jne .df_full_check
+    bts r9d, 1
+    jc .bad
+    lea r10, [cb_df_meta_vram]
+    jmp .parse
+.df_full_check:
+    mov rdi, [r8-8]
+    lea rsi, [df_meta_full_key]
+    mov ecx, df_meta_full_len
+    repe cmpsb
     jne .next
-    test r9d, r9d
-    jnz .bad
-    inc r9d
+    bts r9d, 2
+    jc .bad
+    lea r10, [cb_df_meta_full]
+.parse:
     movzx eax, byte [rdi]
     sub eax, '0'
     cmp eax, 1
     ja .bad
     cmp byte [rdi+1], 0
     jne .bad
-    mov [cb_meta_vram], eax
+    mov [r10], eax
     jmp .next
 .ok:
     ret
@@ -6978,6 +7012,24 @@ muse_cb_forward_816b:
 ; Phase A (n_ctx > 0): Batched Context KV Commit into per-request K/V rings
 ; Phase B (c_draft > 0): Batched 5-Layer DFlash2 Draft for c_draft * 8 tokens
 ; ============================================================================
+%macro CB_DF_PHASE_B_BASE 0
+    mov     rdx, [rsp + 32]
+%ifdef CB_META_VRAM
+    cmp     dword [rsp + 20], 1
+    jne     %%gtt
+    mov     rdx, [cb_meta_mem + rbx*8]
+%%gtt:
+%endif
+%endmacro
+%macro CB_DF_FULL_BASE 0
+    mov     rdx, [rsp + 32]
+%ifdef CB_META_VRAM
+    cmp     dword [cb_df_meta_full_act], 1
+    jne     %%gtt
+    mov     rdx, [cb_meta_mem + rbx*8]
+%%gtt:
+%endif
+%endmacro
 muse_cb_dflash2_step:
     push    rbx
     push    rbp
@@ -6993,6 +7045,7 @@ muse_cb_dflash2_step:
     ; [rsp+16] = M_df (c_draft * 8)
     ; [rsp+24] = DFlashLayer*
     ; [rsp+32] = sm_base (cb_shared_meta)
+    ; [rsp+20] = phase B mirrors ready for THIS call (dword, CB_META_VRAM)
     mov     [rsp + 0], rdi
 
     call    muse_cb_init
@@ -7020,6 +7073,42 @@ muse_cb_dflash2_step:
     or      eax, [rsp + 12]
     jz      .ok_ret
 
+%ifdef CB_META_VRAM
+%if CB_SM_DF_CTX_IDX + CB_MAX_M * 4 > CB_SM_DF_CTX_META || CB_SM_DF_CTX_META + CB_MAX_M * 8 > CB_SM_DF_TOK_IDS || CB_SM_DF_TOK_IDS + CB_MAX_REQS * 32 > CB_SM_DF_SLOTS || CB_SM_DF_SLOTS + CB_MAX_REQS * 8 > CB_SM_DF_BASEPOS || CB_SM_DF_BASEPOS + CB_MAX_REQS * 8 > CB_SM_LM_ROWS || CB_SM_LM_ROWS + CB_MAX_REQS * 28 > META_S7_RESV
+    %error "draft full metadata overlap"
+%endif
+    ; Preserve the GTT copy and do not allocate here.
+    ; Use only the four mirrors already selected by the target forward pass.
+    mov     dword [rsp + 20], 0
+    mov     dword [cb_df_meta_full_act], 0
+    cmp     dword [cb_meta_vram], 1
+    jne     .df_mirrors_done
+    cmp     dword [cb_meta_nomem], 0
+    jne     .df_mirrors_done
+    cmp     dword [g_n_gpus], 4
+    jne     .df_mirrors_done
+    xor     r8d, r8d
+.df_meta_check:
+    mov     r9, [cb_meta_mem + r8*8]
+    test    r9, r9
+    jz      .df_mirrors_done
+    cmp     r9, [cb_meta_sm + r8*8]
+    jne     .df_mirrors_done
+    inc     r8d
+    cmp     r8d, 4
+    jb      .df_meta_check
+    cmp     dword [cb_df_meta_vram], 1
+    jne     .df_chk_full
+    cmp     dword [rsp + 12], 0
+    je      .df_chk_full
+    mov     dword [rsp + 20], 1
+.df_chk_full:
+    cmp     dword [cb_df_meta_full], 1
+    jne     .df_mirrors_done
+    mov     dword [cb_df_meta_full_act], 1
+.df_mirrors_done:
+%endif
+
     ; Upload Phase A metadata if n_ctx > 0
     cmp     dword [rsp + 8], 0
     jle     .up_b
@@ -7032,6 +7121,25 @@ muse_cb_dflash2_step:
     mov     rsi, [r12 + CbDfArgs.ctx_tok_meta]
     mov     ecx, [rsp + 8]
     rep     movsq
+
+%ifdef CB_META_VRAM
+    cmp     dword [cb_df_meta_full_act], 1
+    jne     .up_b
+    xor     r8d, r8d
+.df_a_vram_lp:
+    mov     r9, [cb_meta_mem + r8*8]
+    lea     rdi, [r9 + CB_SM_DF_CTX_IDX]
+    mov     rsi, [r12 + CbDfArgs.ctx_src_idx]
+    mov     ecx, [rsp + 8]
+    rep     movsd
+    lea     rdi, [r9 + CB_SM_DF_CTX_META]
+    mov     rsi, [r12 + CbDfArgs.ctx_tok_meta]
+    mov     ecx, [rsp + 8]
+    rep     movsq
+    inc     r8d
+    cmp     r8d, 4
+    jb      .df_a_vram_lp
+%endif
 
 .up_b:
     ; Upload Phase B metadata if c_draft > 0
@@ -7057,13 +7165,18 @@ muse_cb_dflash2_step:
 %endif
 
     ; Build df_tok_ids[c_draft * 8] + CB_SM_LM_ROWS[c_draft * 7] (skip row 0 of each 8-tok draft!)
+%ifdef CB_META_VRAM
+    lea     rdi, [cb_df_tok_ids_buf]
+    lea     r8,  [cb_df_lm_rows_buf]
+%else
     lea     rdi, [r13 + CB_SM_DF_TOK_IDS]
     lea     r8,  [r13 + CB_SM_LM_ROWS]
+%endif
     mov     rsi, [r12 + CbDfArgs.cur_toks]
     xor     ecx, ecx
 .mk_ids:
     cmp     ecx, [rsp + 12]
-    jge     .up_fence
+    jge     .mk_ids_done
     mov     eax, [rsi + rcx*4]
     mov     [rdi + 0], eax
     mov     dword [rdi + 4],  DF_MASK_TOKEN_ID
@@ -7092,6 +7205,52 @@ muse_cb_dflash2_step:
     add     r8,  28
     inc     ecx
     jmp     .mk_ids
+.mk_ids_done:
+%ifdef CB_META_VRAM
+    lea     rdi, [r13 + CB_SM_DF_TOK_IDS]
+    lea     rsi, [cb_df_tok_ids_buf]
+    mov     ecx, [rsp + 16]
+    rep     movsd
+    lea     rdi, [r13 + CB_SM_LM_ROWS]
+    lea     rsi, [cb_df_lm_rows_buf]
+    imul    ecx, [rsp + 12], 7
+    rep     movsd
+    cmp     dword [rsp + 20], 1
+    jne     .df_b_full_chk
+    ; Copy the original host inputs, including the upper 32 bits of each.
+    ; Refresh on every draft step, including equal-length slot reuse.
+    xor     r8d, r8d
+.df_meta_copy:
+    mov     r9, [cb_meta_mem + r8*8]
+    lea     rdi, [r9 + CB_SM_DF_SLOTS]
+    mov     rsi, [r12 + CbDfArgs.req_slots]
+    mov     ecx, [rsp + 12]
+    rep     movsq
+    lea     rdi, [r9 + CB_SM_DF_BASEPOS]
+    mov     rsi, [r12 + CbDfArgs.req_base_pos]
+    mov     ecx, [rsp + 12]
+    rep     movsq
+    inc     r8d
+    cmp     r8d, 4
+    jb      .df_meta_copy
+.df_b_full_chk:
+    cmp     dword [cb_df_meta_full_act], 1
+    jne     .up_fence
+    xor     r8d, r8d
+.df_ids_vram_lp:
+    mov     r9, [cb_meta_mem + r8*8]
+    lea     rdi, [r9 + CB_SM_DF_TOK_IDS]
+    lea     rsi, [cb_df_tok_ids_buf]
+    mov     ecx, [rsp + 16]
+    rep     movsd
+    lea     rdi, [r9 + CB_SM_LM_ROWS]
+    lea     rsi, [cb_df_lm_rows_buf]
+    imul    ecx, [rsp + 12], 7
+    rep     movsd
+    inc     r8d
+    cmp     r8d, 4
+    jb      .df_ids_vram_lp
+%endif
 
 .up_fence:
     sfence
@@ -7135,7 +7294,7 @@ muse_cb_dflash2_step:
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.taps_bf16]
     mov     [rax + 0x08], rdx
-    mov     rdx, [rsp + 32]
+    CB_DF_FULL_BASE
     add     rdx, CB_SM_DF_CTX_IDX
     mov     [rax + 0x10], rdx
     mov     ecx, [rsp + 8]
@@ -7414,7 +7573,7 @@ muse_cb_dflash2_step:
     mov     qword [rax + 0x20], 0   ; q_norm = NULL
     mov     rdx, [r8 + DFlashLayer.k_norm]
     mov     [rax + 0x28], rdx
-    mov     rdx, [rsp + 32]
+    CB_DF_FULL_BASE
     add     rdx, CB_SM_DF_CTX_META
     mov     [rax + 0x30], rdx
     mov     ecx, [rsp + 8]
@@ -7481,7 +7640,7 @@ muse_cb_dflash2_step:
     mov     rdx, [g_embed_tokens_vram + rbx*8]
 .df_emb_ok:
     mov     [rax + 0x08], rdx
-    mov     rdx, [rsp + 32]
+    CB_DF_FULL_BASE
     add     rdx, CB_SM_DF_TOK_IDS
     mov     [rax + 0x10], rdx
     mov     dword [rax + 0x18], DF_HIDDEN
@@ -7781,7 +7940,7 @@ muse_cb_dflash2_step:
     mov     [rax + 0x20], rdx
     mov     rdx, [r8 + DFlashLayer.k_norm]
     mov     [rax + 0x28], rdx
-    mov     rdx, [rsp + 32]
+    CB_DF_PHASE_B_BASE
     add     rdx, CB_SM_DF_BASEPOS
     mov     [rax + 0x30], rdx
     mov     ecx, [rsp + 16]
@@ -7837,7 +7996,7 @@ muse_cb_dflash2_step:
     mov     [rax + 0x20], r9
     add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x28], r9
-    mov     rdx, [rsp + 32]
+    CB_DF_PHASE_B_BASE
     lea     r10, [rdx + CB_SM_DF_SLOTS]
     mov     [rax + 0x30], r10
     lea     r10, [rdx + CB_SM_DF_BASEPOS]
@@ -7957,7 +8116,7 @@ muse_cb_dflash2_step:
     mov     [rax + 0x20], r9
     add     r9, CB_DF_HALF_BYTES
     mov     [rax + 0x28], r9
-    mov     rdx, [rsp + 32]
+    CB_DF_PHASE_B_BASE
     lea     r10, [rdx + CB_SM_DF_SLOTS]
     mov     [rax + 0x30], r10
     lea     r10, [rdx + CB_SM_DF_BASEPOS]
@@ -8620,7 +8779,7 @@ muse_cb_dflash2_step:
     call    cb_alloc_ka
     mov     rdx, [rbp + CbGpuWs.x_bf16]
     mov     [rax + 0x00], rdx
-    mov     rdx, [rsp + 32]
+    CB_DF_FULL_BASE
     add     rdx, CB_SM_LM_ROWS
     mov     [rax + 0x08], rdx       ; src_row_idx ptr (flags & 8)
     mov     rdx, [rbp + CbGpuWs.x_hidden]
