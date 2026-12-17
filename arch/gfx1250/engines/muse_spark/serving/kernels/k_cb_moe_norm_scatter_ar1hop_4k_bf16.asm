@@ -1,5 +1,5 @@
 ; ============================================================================
-; serving/kernels/k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm (CK80 batched routes)
+; serving/kernels/k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm
 ; Fused Post-Expert ZC_INSCALED RMSNorm + Deterministic Weighted MoE Scatter
 ; + 1-Hop Direct 4-GPU 4K Broadcast Push + Poll + Self-Clear + AllReduce!
 ;
@@ -326,7 +326,7 @@ times (256 - 64) db 0
     %endrep
 
 .do_ar:
-    ; Identical 1-hop 4-GPU Lamport AllReduce (untouched from stock CK80)
+    ; 1-hop 4-GPU Lamport AllReduce with packed-min sentinel polling
     PACK_2F32_BF16_SAN 16, 48, 49
     PACK_2F32_BF16_SAN 17, 50, 51
     PACK_2F32_BF16_SAN 18, 52, 53
@@ -410,25 +410,44 @@ times (256 - 64) db 0
     %endrep
     R4_S_WAIT_LOADCNT    0
 
-    R4_S_MOV_B32         36, R_IMM(0)
-    %assign _p 0
-    %rep 4
-    R4_S_CMP_EQ_U32      42, R_IMM(_p)
-    R4_S_CBRANCH_SCC1    .chk0_sk_%[_p]
-    %assign _d 0
-    %rep 4
-    R4_V_LSHLREV_B32_E32 14, R_IMM(16), (32 + _p * 4 + _d)
+    ; Reduce only the received BF16 words. Signed minimum -32768 is the sentinel.
+    R4_V_MOV_B32_E32 14, R_IMM(0)
+    R4_V_MOV_B32_E32 15, R_IMM(0)
+    R4_S_CMP_EQ_U32 42, R_IMM(0)
+    R4_S_CBRANCH_SCC1 .skip_min0_0
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((32) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((33) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((34) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((35) << 9)  ; v_pk_min_i16
+.skip_min0_0:
+    R4_S_CMP_EQ_U32 42, R_IMM(1)
+    R4_S_CBRANCH_SCC1 .skip_min0_1
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((36) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((37) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((38) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((39) << 9)  ; v_pk_min_i16
+.skip_min0_1:
+    R4_S_CMP_EQ_U32 42, R_IMM(2)
+    R4_S_CBRANCH_SCC1 .skip_min0_2
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((40) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((41) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((42) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((43) << 9)  ; v_pk_min_i16
+.skip_min0_2:
+    R4_S_CMP_EQ_U32 42, R_IMM(3)
+    R4_S_CBRANCH_SCC1 .skip_min0_3
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((44) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((45) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((46) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((47) << 9)  ; v_pk_min_i16
+.skip_min0_3:
+    dd 0xcc084000 | (14), 0x1a020100 | (15) | ((14) << 9)  ; v_pk_min_i16
+    R4_V_LSHLREV_B32_E32 15, R_IMM(16), 14
+    R4_V_AND_B32_E32     14, 39, 14
+    R4_V_CMP_EQ_U32_E32  45, 15
+    R4_S_MOV_B32         36, S_VCC_LO
     R4_V_CMP_EQ_U32_E32  45, 14
     R4_S_OR_B32          36, 36, S_VCC_LO
-    R4_V_AND_B32_E32     14, 39, (32 + _p * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  45, 14
-    R4_S_OR_B32          36, 36, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
-.chk0_sk_%[_p]:
-    %assign _p _p + 1
-    %endrep
-
     R4_S_CMP_EQ_U32      36, R_IMM(0)
     R4_S_CBRANCH_SCC1    .clr_h0
     R4_S_NOP             15
@@ -490,25 +509,44 @@ times (256 - 64) db 0
     %endrep
     R4_S_WAIT_LOADCNT    0
 
-    R4_S_MOV_B32         36, R_IMM(0)
-    %assign _p 0
-    %rep 4
-    R4_S_CMP_EQ_U32      42, R_IMM(_p)
-    R4_S_CBRANCH_SCC1    .chk1_sk_%[_p]
-    %assign _d 0
-    %rep 4
-    R4_V_LSHLREV_B32_E32 14, R_IMM(16), (32 + _p * 4 + _d)
+    ; Reduce only the received BF16 words. Signed minimum -32768 is the sentinel.
+    R4_V_MOV_B32_E32 14, R_IMM(0)
+    R4_V_MOV_B32_E32 15, R_IMM(0)
+    R4_S_CMP_EQ_U32 42, R_IMM(0)
+    R4_S_CBRANCH_SCC1 .skip_min1_0
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((32) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((33) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((34) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((35) << 9)  ; v_pk_min_i16
+.skip_min1_0:
+    R4_S_CMP_EQ_U32 42, R_IMM(1)
+    R4_S_CBRANCH_SCC1 .skip_min1_1
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((36) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((37) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((38) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((39) << 9)  ; v_pk_min_i16
+.skip_min1_1:
+    R4_S_CMP_EQ_U32 42, R_IMM(2)
+    R4_S_CBRANCH_SCC1 .skip_min1_2
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((40) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((41) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((42) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((43) << 9)  ; v_pk_min_i16
+.skip_min1_2:
+    R4_S_CMP_EQ_U32 42, R_IMM(3)
+    R4_S_CBRANCH_SCC1 .skip_min1_3
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((44) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((45) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (14), 0x1a020100 | (14) | ((46) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (15), 0x1a020100 | (15) | ((47) << 9)  ; v_pk_min_i16
+.skip_min1_3:
+    dd 0xcc084000 | (14), 0x1a020100 | (15) | ((14) << 9)  ; v_pk_min_i16
+    R4_V_LSHLREV_B32_E32 15, R_IMM(16), 14
+    R4_V_AND_B32_E32     14, 39, 14
+    R4_V_CMP_EQ_U32_E32  45, 15
+    R4_S_MOV_B32         36, S_VCC_LO
     R4_V_CMP_EQ_U32_E32  45, 14
     R4_S_OR_B32          36, 36, S_VCC_LO
-    R4_V_AND_B32_E32     14, 39, (32 + _p * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  45, 14
-    R4_S_OR_B32          36, 36, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
-.chk1_sk_%[_p]:
-    %assign _p _p + 1
-    %endrep
-
     R4_S_CMP_EQ_U32      36, R_IMM(0)
     R4_S_CBRANCH_SCC1    .clr_h1
     R4_S_NOP             15
