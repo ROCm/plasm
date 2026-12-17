@@ -61,7 +61,8 @@ $(BUILD):
 # and embedded reduction kernel in sync when switching modes without clean.
 MODE_DEPS := $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/k_allreduce_8gpu_res.bin
 MODE_DEPS += $(BUILD)/k_lamport_ar_8gpu_res.bin $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin \
-             $(BUILD)/k_moe_dn_accum_mxfp4.bin
+             $(BUILD)/k_moe_dn_accum_mxfp4.bin $(BUILD)/k_gqa_decode.bin \
+             $(BUILD)/k_gqa_merge.bin
 $(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 
@@ -321,3 +322,35 @@ sparse-index-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(SPARSE_INDEX_BINS)
 		tail -n 1 $$k.verify; \
 	done
 	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(SPARSE_INDEX_WMMA_BINS)
+
+# Standalone SPX sparse & paged GQA decode/chunk/heads/merge kernels.
+SPARSE_GQA_BINS := \
+	$(BUILD)/k_gqa_decode.bin \
+	$(BUILD)/k_gqa_decode_prefill.bin \
+	$(BUILD)/k_gqa_merge.bin \
+	$(BUILD)/k_gqa_merge_prefill.bin \
+	$(BUILD)/k_gqa_chunk.bin \
+	$(BUILD)/k_gqa_heads.bin \
+	$(BUILD)/k_gqa_merge_chunk.bin
+
+$(BUILD)/.chunk_gqa: FORCE | $(BUILD)
+	@printf '%s\n' 1 > $@.tmp; cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
+$(BUILD)/k_gqa_decode_prefill.bin: kernels/k_gqa_decode.asm kernels/prefill.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_gqa_merge_prefill.bin: kernels/k_gqa_merge.asm kernels/prefill.inc prefill_layout.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/k_gqa_chunk.bin: kernels/k_gqa_chunk.asm kernels/chunk_attention.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_gqa_heads.bin: kernels/k_gqa_heads.asm kernels/chunk_attention.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_gqa_merge_chunk.bin: kernels/k_gqa_merge_chunk.asm kernels/chunk_attention.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -f bin $< -o $@
+
+.PHONY: sparse-gqa-kernels
+sparse-gqa-kernels: sparse-index-kernels $(BUILD)/.chunk_gqa $(SPARSE_GQA_BINS)
+	@for k in $(SPARSE_GQA_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+	@python3 -c 'import struct, sys; b=open(sys.argv[1],"rb").read(); rsrc1=struct.unpack_from("<I",b,48)[0]; vgprs=((rsrc1&0x3F)+1)*16; assert 192<=vgprs<=256, f"{sys.argv[1]}: RSRC1 allocates {vgprs} VGPRs (expected 192..256; update GFX1250_KERNEL_DESC VGPR count for 16-VGPR granule)"' $(BUILD)/k_gqa_heads.bin
