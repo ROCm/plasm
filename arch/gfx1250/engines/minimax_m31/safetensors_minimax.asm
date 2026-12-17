@@ -82,6 +82,12 @@ struc StEntry
 endstruc
 
 section .rodata
+%ifdef MM_GROUPED_MOE
+%include "moe_layout.inc"
+global st_expert_layout
+st_expert_layout:
+    dd MM_EXPERT_LAYOUT
+%endif
 k_metadata:         db '__metadata__',0
 k_shape:            db 'shape',0
 k_data_offsets:     db 'data_offsets',0
@@ -941,6 +947,11 @@ st_upload_tp_col_split:
 
 %ifdef MM_CHUNK_PREFILL
 %include "moe_pack.inc"
+%elifdef MM_GROUPED_MOE
+%include "moe_pack.inc"
+%endif
+
+%ifdef MM_CHUNK_PREFILL
 
 ; Target MXFP8 weights and E8M0 scales share the same 16-column panel
 ; order for scalar, verify and chunk dispatches. Pack the shard directly
@@ -1065,6 +1076,99 @@ st_upload_ep_expert:
     mov r14d,r8d                ; layer
     mov r15d,r9d                ; field_off
 
+%ifdef MM_GROUPED_MOE
+    ; Check the source shape and size before allocating or reading a panel.
+    cmp ecx,MM_N_EXPERT
+    jae .err
+    mov eax,MM_MOE_INTER
+    mov r8d,MM_HIDDEN/2
+    cmp r15d,MiniMaxLayer.exp_w2_w
+    jb .check_shape
+    mov eax,MM_HIDDEN
+    mov r8d,MM_MOE_INTER/2
+.check_shape:
+    test r15d,8                     ; each weight pointer is followed by its scale pointer
+    jz .check_bytes
+    shr r8d,4
+.check_bytes:
+    cmp dword [g_cur_entry + StEntry.ndim],2
+    jne .err
+    cmp [g_cur_entry + StEntry.shape0],rax
+    jne .err
+    cmp [g_cur_entry + StEntry.shape1],r8
+    jne .err
+    imul rax,r8
+    cmp rax,r13
+    jne .err
+%endif
+
+%ifdef MM_TP_EXPERTS
+    ; Keep the global expert ID. Each GPU owns one quarter of the
+    ; intermediate channels of every expert, including its scale groups.
+    cmp edx,4
+    jne .err
+    mov ebx,ecx
+    shr r13,2
+    xor ebp,ebp
+.rank:
+    mov edi,ebp
+    mov esi,r14d
+    call st_get_layer
+    mov r8,rax
+    mov rax,[r8+r15]
+    test rax,rax
+    jnz .shard
+    imul rsi,r13,MM_N_EXPERT
+    cmp dword [g_st_dry_run],0
+    mov eax,1
+    jne .account
+    push r8
+    push rsi
+    mov edi,ebp
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    sub rsp,8
+    call kfd_mgpu_alloc_vram
+    add rsp,8
+    pop rsi
+    pop r8
+    test rax,rax
+    jz .err
+.account:
+    mov [r8+r15],rax
+    add [g_st_vram_bytes],rsi
+.shard:
+    cmp dword [g_st_dry_run],0
+    jne .next_rank
+    mov rdi,rbx
+    imul rdi,r13
+    add rdi,rax
+    mov ecx,[g_cur_entry+StEntry.shape0]
+    mov edx,[g_cur_entry+StEntry.shape1]
+    mov r8d,edx
+    mov esi,ebp
+    cmp r15d,MiniMaxLayer.exp_w2_w
+    jae .columns
+    ; Gate and up are split along N, selecting complete source rows.
+    imul rsi,r13
+    shr ecx,2
+    jmp .pack
+.columns:
+    ; Down is split along K, packing a subrange of every source row.
+    shr edx,2
+    imul rsi,rdx
+.pack:
+    add rsi,r12
+    test r15d,8
+    jnz .pack_scales
+    call pack_expert_weights_strided
+    jmp .next_rank
+.pack_scales:
+    call pack_expert_scales_strided
+.next_rank:
+    inc ebp
+    cmp ebp,4
+    jb .rank
+%else
     ; epg = MM_N_EXPERT / n_gpus (16 for 8 GPUs)
     mov eax,MM_N_EXPERT
     xor r8d,r8d
@@ -1120,8 +1224,20 @@ st_upload_ep_expert:
     imul rdx,r13
     lea rdi,[rax + rdx]
     mov rsi,r12
+%ifdef MM_GROUPED_MOE
+    mov ecx,[g_cur_entry + StEntry.shape0]
+    mov edx,[g_cur_entry + StEntry.shape1]
+    test r15d,8
+    jnz .scales
+    call pack_expert_weights
+    jmp .ok
+.scales:
+    call pack_expert_scales
+%else
     mov rcx,r13
     rep movsb
+%endif
+%endif
 .ok:
     xor eax,eax
     jmp .ret
