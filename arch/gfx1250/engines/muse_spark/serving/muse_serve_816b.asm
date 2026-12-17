@@ -144,6 +144,13 @@ extern muse_prefill_set_df_committed_pos
 extern muse_cb_init
 extern muse_cb_forward_816b
 extern muse_cb_dflash2_step
+extern muse_cb_print_v16_stats
+%ifdef MS_SPX_TP4
+extern muse_cb_atom_reap_slots
+extern muse_cb_atom_swa_sync_and_repack
+extern muse_cb_atom_release_slot
+extern muse_cb_atom_reset_pool
+%endif
 
 ; --- Externs from kfd_mgpu.o ---
 extern kfd_mgpu_alloc_vram
@@ -2906,6 +2913,10 @@ sv_cb_finish_slot:
     lea     rdi, [sv_cb_sched]
     mov     esi, r15d
     call    sched_reap_finished
+%ifdef MS_SPX_TP4
+    mov     edi, r15d
+    call    muse_cb_atom_release_slot
+%endif
 
     cmp     dword [rbx + ConnMeta.is_stream], 0
     je      .non_stream
@@ -3769,6 +3780,13 @@ sv_cb_run_engine:
     add     eax, [sv_cb_batch + SchedBatch.n_prefill_reqs]
     mov     [rsp + 0], eax
 
+%ifdef MS_SPX_TP4
+    ; ATOM SWA: reclaim any preempted/waiting/finished/replaced slots BEFORE active sync
+    lea     rdi, [sv_cb_sched_reqs]
+    mov     esi, SV_SCHED_MAX_REQS
+    call    muse_cb_atom_reap_slots
+%endif
+
     ; 3. Populate sv_cb_tok_ids[0..M_total-1] + send SSE headers for newly admitted reqs
     xor     r12d, r12d              ; i = 0..n_active-1
 .build_ids:
@@ -3799,6 +3817,27 @@ sv_cb_run_engine:
 .ids_header:
     mov     rsi, rbx
     call    sv_cb_send_sse_hdr
+
+%ifdef MS_SPX_TP4
+    ; ATOM SWA: sync 16-page/slot SWA ring & repack [max(0, H-128), H) from sv_cb_bt_swa_p on fresh Radix hit
+    mov     ecx, [rbp + SchedReq.seq_len]
+    cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .v16_swa_tgt_ok
+    mov     ecx, [rbp + SchedReq.prefill_done]
+.v16_swa_tgt_ok:
+    add     ecx, r15d               ; target_toks = (PREFILL ? prefill_done : seq_len) + cnt
+    mov     r9, [sv_cb_bt_swa_p]
+    mov     rax, r13
+    imul    rax, rax, (SV_SCHED_MAX_PAGES_REQ * 4)
+    add     r9, rax                 ; bt_swa_row_va for req_slot r13
+    mov     edi, r13d               ; req_slot
+    mov     rsi, [rbp + SchedReq.req_id]
+    mov     rdx, [rbp + SchedReq.admit_step]
+    mov     r8d, [rbp + SchedReq.radix_hit_pages]
+    call    muse_cb_atom_swa_sync_and_repack
+    test    eax, eax
+    js      .cb_gpu_fault
+%endif
 
     cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
     jne     .ids_decode
@@ -4442,6 +4481,7 @@ sv_ensure_arenas:
 sv_reset_cache:
 %ifdef MS_SPX_TP4
     call    sv_ensure_arenas
+    call    muse_cb_atom_reset_pool
 %endif
     mov     dword [sv_live_kv_len], 0
     mov     dword [sv_cb_active_cnt], 0
@@ -4867,6 +4907,7 @@ muse_serve_loop:
     mov     edi, [sv_listen_fd]
     call    plasm_sys_close
     mov     dword [sv_listen_fd], -1
+    call    muse_cb_print_v16_stats
     xor     eax, eax                ; SV_RET_OK = 0 (clean drain)
     jmp     .ret
 
@@ -4876,6 +4917,7 @@ muse_serve_loop:
     call    kfd_mgpu_sync_all
     test    rax, rax
     js      .gpu_fault_hold
+    call    muse_cb_print_v16_stats
     xor     eax, eax                ; SV_RET_OK = 0 (clean drain before listen)
     jmp     .ret
 

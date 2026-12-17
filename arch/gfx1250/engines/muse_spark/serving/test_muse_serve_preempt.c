@@ -230,6 +230,21 @@ void muse_prefill_init(void) {}
 void muse_prefill_chunked_816b(void) {}
 void muse_prefill_set_df_committed_pos(void) {}
 void muse_cb_init(void) {}
+void muse_cb_print_v16_stats(void) {}
+#ifdef MS_SPX_TP4
+void muse_cb_atom_reap_slots(const void *reqs, uint32_t max_reqs) {
+    (void)reqs; (void)max_reqs;
+}
+void muse_cb_atom_release_slot(uint32_t slot) { (void)slot; }
+void muse_cb_atom_reset_pool(void) {}
+int32_t muse_cb_atom_swa_sync_and_repack(uint32_t slot, uint64_t req_id, uint64_t admit_step,
+                                         uint32_t target_toks, uint32_t radix_hit_pages,
+                                         const void *bt_swa_row) {
+    (void)slot; (void)req_id; (void)admit_step;
+    (void)target_toks; (void)radix_hit_pages; (void)bt_swa_row;
+    return 0;
+}
+#endif
 uint64_t kfd_mgpu_alloc_vram(void) { return 0; }
 uint64_t kfd_mgpu_alloc_shared(uint64_t size) {
     return (uint64_t)(uintptr_t)calloc(1, (size_t)size);

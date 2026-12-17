@@ -23,7 +23,7 @@ endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. -I$(TOP_SERVE) $(EXTRA_NASM)
 KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I. -I $(ROOT)/toolchain/isa $(STRICT_NASM_FLAGS) $(EXTRA_NASM)
 
-MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o
+MUSE_OBJS := muse_serve_816b.o muse_batch_816b.o muse_prefill_chunked.o atom_v16_bridge.o
 BUILD     := build
 
 P2_BINS   := \
@@ -148,7 +148,10 @@ CB_BINS   := \
 ifeq ($(SPX_TP4),1)
 CB_BINS += \
 	$(BUILD)/k_cb_moe_gu_mxfp4_persist_tk512.bin \
-	$(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin
+	$(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin \
+	$(BUILD)/k_v16_qkvg_rope_paged_kv_fp8_atom.bin \
+	$(BUILD)/k_v16_plasm16_to_atom256_swa_repack.bin \
+	$(BUILD)/pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa.co
 endif
 
 .PHONY: all objs top_objs kernels clean
@@ -173,6 +176,9 @@ muse_batch_816b.o: muse_batch_816b.asm muse_batch_consts.inc $(TOP_SERVE)/servin
 
 muse_prefill_chunked.o: muse_prefill_chunked.asm ../muse_consts.inc ../dflash2/dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
+
+atom_v16_bridge.o: atom_v16_bridge.c atom_v16_bridge.h
+	$(CC) -O2 -std=c11 -ffreestanding -fno-builtin -fno-strict-aliasing -fno-tree-loop-distribute-patterns -fno-tree-vectorize -fno-tree-slp-vectorize -mstackrealign -mincoming-stack-boundary=3 -fno-stack-protector -mno-red-zone -fno-pic -fno-pie -Wall -Wextra -Werror -c $< -o $@
 
 $(BUILD)/k_prefill_%.bin: kernels/k_prefill_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
@@ -207,6 +213,15 @@ $(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top
 
 $(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_v16_qkvg_rope_paged_kv_fp8_atom.bin: kernels/k_v16_qkvg_rope_paged_kv_fp8_atom.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_v16_plasm16_to_atom256_swa_repack.bin: kernels/k_v16_plasm16_to_atom256_swa_repack.asm muse_batch_consts.inc | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
+
+$(BUILD)/pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa.co: kernels/aiter/k_pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa.asm | $(BUILD)
+	$(NASM) -f bin -Wall -Werror -w-unknown-warning $< -o $@
 
 .PHONY: all objs top_objs kernels test-preempt clean
 

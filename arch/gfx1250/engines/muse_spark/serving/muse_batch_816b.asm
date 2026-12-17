@@ -212,6 +212,24 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_GQA_EXTEND_FP8       CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_V16_QKVG_ROPE_PKV_FP8_ATOM CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_V16_PLASM16_TO_ATOM256_SWA_REPACK CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+
+; ATOM SWA 2tg no-preload per-GPU working slab (1,601,536 B = 1.527 MiB/GPU, KFD_ALLOC_VRAM_PUBLIC)
+; 0 B allocated when PLASM_V16_ATOM_SWA=0!
+%define CB_V16_ATOM_CO_MAX_SZ   262144      ; 256 KiB staging buffer for .co ELF64
+%define CB_V16_SWA_WS_Q_FP8     0x000000    ; 256 KiB: fp8[M, 32, 64]
+%define CB_V16_SWA_WS_GATE_BF16 0x040000    ; 256 KiB: bf16[M, 32, 64]
+%define CB_V16_SWA_WS_CTX_LENS  0x080000    ; 4 KiB:   i32[8]
+%define CB_V16_SWA_WS_KV_INDPTR 0x081000    ; 4 KiB:   i32[8]
+%define CB_V16_SWA_WS_REPACK_KA 0x082000    ; 4 KiB:   dedicated 64 B SWA repack kernarg slot
+%define CB_V16_SWA_WS_KV_INDICES 0x083000   ; 1,064,960 B (0x104000): static u32[64, 4160] = 16*slot+(j&15)
+%define CB_V16_SWA_WS_SZ        0x187000    ; 1,601,536 B (~1.53 MiB/GPU)
+%define CB_V16_SWA_KV_BYTES     (46 * 1024 * 131072) ; 6,174,015,488 B = 5.75 GiB/GPU (64 slots x 16 pages x 46L)
+%define CB_V16_SWA_LDS_BYTES    196608      ; exact dynamic LDS for ATOM SWA 2tg (3 slots/wave)
+%define CB_V16_SWA_BLOCK_X      256         ; 8 Wave32 waves/WG
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -299,6 +317,18 @@ extern kfd_mgpu_enqueue_nobar
 extern kfd_mgpu_enqueue_norel
 extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
+%ifdef MS_SPX_TP4
+extern atom_v16_co_map
+extern atom_v16_swa_co_parse
+extern atom_v16_swa_init_bt
+extern atom_v16_swa_reset
+extern atom_v16_swa_release_slot
+extern atom_v16_swa_reap_slots
+extern atom_v16_swa_sync_slot
+extern atom_v16_swa_any_slot_active_in_tiles
+extern atom_v16_swa_plan_step
+extern atom_v16_swa_fill_ka
+%endif
 
 section .rodata
 %defstr CB_REQS_TEXT CB_MAX_REQS
@@ -421,6 +451,15 @@ s_env_4wg:          db 'PLASM_CB_4WG=',0
 s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
 s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
 s_env_df_top1_raw:  db 'PLASM_CB_DF_TOP1_RAW=',0
+s_env_v16_atom_swa: db 'PLASM_V16_ATOM_SWA=',0
+s_env_v16_swa_maxb: db 'PLASM_V16_ATOM_SWA_MAX_BATCH=',0
+m_v16_cfg_hdr:      db '[V16_CFG] atom_swa=',0
+m_v16_swa_max_b:    db ' swa_max_batch=',0
+m_v16_swa_rdy:      db ' swa_ready=',0
+m_v16_st_hdr:       db '[V16_STATS] atom_swa_dispatches=',0
+m_v16_st_swa_s:     db ' atom_swa_seeds=',0
+m_v16_st_swa_fb:    db ' atom_swa_fallbacks=',0
+m_v16_sync_swa_flt: db '[V16_KFD_FAULT] ATOM SWA repack KFD sync failed (HOLD; preserving in-flight buffers)',10,0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -444,6 +483,9 @@ kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
 kn_gqa_decode_shkv_fp8: db 'k_cb_gqa_decode_shkv_fp8.bin',0
 kn_gqa_merge_par_bf16:  db 'k_cb_gqa_splitkv_merge_par_bf16.bin',0
 kn_gqa_extend_fp8:      db 'k_cb_gqa_extend_fp8.bin',0
+kn_v16_qkvg_atom:   db 'k_v16_qkvg_rope_paged_kv_fp8_atom.bin',0
+kn_v16_swa_repack:  db 'k_v16_plasm16_to_atom256_swa_repack.bin',0
+kn_v16_atom_swa_co: db 'pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa.co',0
 %endif
 
 cb_kname_tbl:
@@ -475,6 +517,7 @@ cb_kname_tbl:
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
     dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16, kn_gqa_extend_fp8
+    dq kn_v16_qkvg_atom, kn_v16_swa_repack
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -524,7 +567,28 @@ cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 alignb 64
 cb_path_buf:        resb 512
 cb_stat_buf:        resb STAT_BUF_SIZE
-cb_env_buf:         resb 16384
+cb_env_buf:         resb 65536
+%ifdef MS_SPX_TP4
+alignb 64
+cb_v16_co_buf:                resb CB_V16_ATOM_CO_MAX_SZ ; 256 KiB ELF64 staging buffer
+cb_v16_co_info:               resb 512                   ; AtomV16CoInfo scratch
+; ATOM SWA 2tg runtime state (0 B VRAM allocated when PLASM_V16_ATOM_SWA=0!)
+cb_v16_atom_swa_ready:        resd 1     ; 1 once 2tg .co mapped + 5.75 GiB ring & WS allocated on 4 GPUs
+cb_v16_atom_swa_act:          resd 1     ; per-fwd: 1 iff ATOM SWA 2tg active for the 46 SWA layers
+cb_v16_atom_swa_any_slot_act: resd 1     ; per-fwd: 1 iff >=1 tile in batch has active SWA slot
+cb_v16_atom_swa_sticky_off:   resd 1     ; latched 1 on SWA repack KFD sync fault
+alignb 8
+cb_v16_atom_swa_desc_va:      resq CB_MAX_GPUS ; per-GPU VRAM VA of 2tg .rodata KD (base + 0x580)
+cb_v16_atom_swa_kv_base:      resq CB_MAX_GPUS ; per-GPU 46L x 1024 pages x 128 KiB VRAM (5.75 GiB)
+cb_v16_atom_swa_ws:           resq CB_MAX_GPUS ; per-GPU 1.53 MiB KFD_ALLOC_VRAM_PUBLIC working slab
+cb_v16_stat_swa_disps:        resq 1     ; per-layer rank-0 ATOM SWA 2tg dispatches (46 per active step)
+cb_v16_stat_swa_seeds:        resq 1     ; Radix hit 46L SWA GPU repack dispatches
+cb_v16_stat_swa_fallbacks:    resq 1     ; decode steps with ATOM_SWA=1 that fell back to Plasm SWA
+alignb 16
+cb_v16_swa_ctx_stage:         resd 8     ; host staging for SWA context_lens[8]
+cb_v16_swa_indptr_stage:      resd 8     ; host staging for SWA kv_indptr[8]
+cb_v16_swa_plan_out:          resb 128   ; AtomV16SwaPlanOut scratch (72 B)
+%endif
 %ifdef CB_PROFILE
 cb_prof_t0:         resq 1
 cb_prof_ts:         resq 2
@@ -546,6 +610,26 @@ section .text
 global muse_cb_init
 global muse_cb_forward_816b
 global muse_cb_dflash2_step
+global cb_v16_atom_swa_en
+global cb_v16_atom_swa_max_batch
+global muse_cb_print_v16_stats
+%ifdef MS_SPX_TP4
+global muse_cb_atom_reap_slots
+global muse_cb_atom_release_slot
+global muse_cb_atom_reset_pool
+global muse_cb_atom_swa_sync_and_repack
+global cb_v16_plan_swa_step
+global cb_v16_atom_swa_ready
+global cb_v16_atom_swa_act
+global cb_v16_atom_swa_any_slot_act
+global cb_v16_atom_swa_sticky_off
+global cb_v16_atom_swa_desc_va
+global cb_v16_atom_swa_kv_base
+global cb_v16_atom_swa_ws
+global cb_v16_stat_swa_disps
+global cb_v16_stat_swa_seeds
+global cb_v16_stat_swa_fallbacks
+%endif
 
 ; ============================================================================
 ; Internal Helpers
@@ -1047,7 +1131,85 @@ cb_load_kern_one:
     pop     rbx
     ret
 
-; Check /proc/self/environ for PLASM_CB_FP8_KV=1 / PLASM_CB_FP8_KV=0 (zero-libc)
+; Prefix match helper: rsi = env entry ("KEY=VAL"), rdx = NUL-terminated "KEY="
+; Returns rax = pointer to VAL on match, or 0 on mismatch.
+cb_env_match:
+    xor     r8d, r8d
+.lp:
+    mov     al, [rdx + r8]
+    test    al, al
+    jz      .hit
+    cmp     al, [rsi + r8]
+    jne     .miss
+    inc     r8d
+    jmp     .lp
+.hit:
+    lea     rax, [rsi + r8]
+    ret
+.miss:
+    xor     eax, eax
+    ret
+
+; Strict unsigned decimal parser: rdi = NUL-terminated ASCII string
+; Returns eax = value, edx = 1 if valid non-empty digits (<= 0x7FFFFFFF), else edx = 0.
+cb_parse_u32:
+    xor     eax, eax
+    xor     edx, edx
+    movzx   ecx, byte [rdi]
+    test    ecx, ecx
+    jz      .bad
+.lp:
+    movzx   ecx, byte [rdi]
+    test    ecx, ecx
+    jz      .ok
+    sub     ecx, '0'
+    cmp     ecx, 9
+    ja      .bad
+    cmp     eax, 214748364
+    ja      .bad
+    imul    eax, eax, 10
+    add     eax, ecx
+    inc     rdi
+    jmp     .lp
+.ok:
+    mov     edx, 1
+    ret
+.bad:
+    xor     eax, eax
+    xor     edx, edx
+    ret
+
+; Print ATOM SWA dispatch coverage & fallback counters (called on clean shutdown)
+muse_cb_print_v16_stats:
+    lea     rdi, [m_v16_st_hdr]
+    call    muse_print_str
+%ifdef MS_SPX_TP4
+    mov     rdi, [cb_v16_stat_swa_disps]
+%else
+    xor     edi, edi
+%endif
+    call    muse_print_dec
+    lea     rdi, [m_v16_st_swa_s]
+    call    muse_print_str
+%ifdef MS_SPX_TP4
+    mov     rdi, [cb_v16_stat_swa_seeds]
+%else
+    xor     edi, edi
+%endif
+    call    muse_print_dec
+    lea     rdi, [m_v16_st_swa_fb]
+    call    muse_print_str
+%ifdef MS_SPX_TP4
+    mov     rdi, [cb_v16_stat_swa_fallbacks]
+%else
+    xor     edi, edi
+%endif
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+    ret
+
+; Check /proc/self/environ for PLASM_CB_FP8_KV, PLASM_CB_4WG, PLASM_V16_ATOM_SWA* (zero-libc)
 cb_parse_fp8_kv_env:
     push    rbx
     push    r12
@@ -1061,6 +1223,8 @@ cb_parse_fp8_kv_env:
     mov     dword [cb_desc_vram_on], 0
     mov     dword [cb_p7s_swa_on], 0
 %endif
+    mov     dword [cb_v16_atom_swa_en], 0       ; default OFF (0=Plasm SWA, 1=ATOM SWA 2tg no-preload)
+    mov     dword [cb_v16_atom_swa_max_batch], 1 ; default 1 (1..8)
     mov     dword [cb_ssq_slot], 0
     lea     rdi, [s_proc_environ]
     xor     esi, esi                            ; O_RDONLY
@@ -1070,12 +1234,21 @@ cb_parse_fp8_kv_env:
     test    eax, eax
     js      .env_done
     mov     ebx, eax
+    xor     r12d, r12d
+.env_rd_lp:
+    cmp     r12, 65534
+    jae     .env_rd_done
     mov     edi, ebx
-    lea     rsi, [cb_env_buf]
-    mov     edx, 16383
+    lea     rsi, [cb_env_buf + r12]
+    mov     edx, 65534
+    sub     edx, r12d
     mov     eax, SYS_read
     syscall
-    mov     r12, rax
+    test    rax, rax
+    jle     .env_rd_done
+    add     r12, rax
+    jmp     .env_rd_lp
+.env_rd_done:
     mov     edi, ebx
     mov     eax, SYS_close
     syscall
@@ -1083,24 +1256,17 @@ cb_parse_fp8_kv_env:
     jle     .env_done
     lea     rdi, [cb_env_buf]
     mov     byte [rdi + r12], 0
+    mov     byte [rdi + r12 + 1], 0
     xor     ecx, ecx
 .env_scan:
     cmp     rcx, r12
     jge     .env_print
     lea     rsi, [rdi + rcx]
-    ; Compare prefix "PLASM_CB_FP8_KV=" (16 bytes)
     lea     rdx, [s_env_fp8_kv]
-    xor     r8d, r8d
-.env_cmp:
-    cmp     r8d, 16
-    je      .env_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_chk_4wg
-    inc     r8d
-    jmp     .env_cmp
-.env_match:
-    mov     al, [rsi + 16]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_4wg
+    mov     al, [rax]
     cmp     al, '1'
     jne     .env_chk0
     mov     dword [cb_fp8_kv_enabled], 1
@@ -1112,22 +1278,15 @@ cb_parse_fp8_kv_env:
     jmp     .env_next
 .env_chk_4wg:
     lea     rdx, [s_env_4wg]
-    xor     r8d, r8d
-.env_4wg_cmp:
-    cmp     r8d, 13
-    je      .env_4wg_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_chk_desc
-    inc     r8d
-    jmp     .env_4wg_cmp
-.env_4wg_match:
-    xor     eax, eax
-    cmp     byte [rsi + 13], '0'
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_desc
+    xor     edx, edx
+    cmp     byte [rax], '0'
     je      .env_4wg_set
-    mov     eax, 1
+    mov     edx, 1
 .env_4wg_set:
-    mov     [cb_4wg_enabled], eax
+    mov     [cb_4wg_enabled], edx
     jmp     .env_next
 .env_chk_desc:
     ; Compare prefix "PLASM_CB_DESC_VRAM=" (19 bytes)
@@ -1178,7 +1337,7 @@ cb_parse_fp8_kv_env:
     je      .env_df_raw_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_v16_atom_swa
     inc     r8d
     jmp     .env_df_raw_cmp
 .env_df_raw_match:
@@ -1188,6 +1347,40 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_df_raw_set:
     mov     [cb_df_top1_raw], eax
+    jmp     .env_next
+.env_chk_v16_atom_swa:
+    lea     rdx, [s_env_v16_atom_swa]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_v16_swa_maxb
+    cmp     byte [rax], 0
+    je      .env_next
+    cmp     byte [rax + 1], 0
+    jne     .env_next
+    movzx   edx, byte [rax]
+    sub     edx, '0'
+    cmp     edx, 1
+    ja      .env_next
+    mov     [cb_v16_atom_swa_en], edx
+    jmp     .env_next
+.env_chk_v16_swa_maxb:
+    lea     rdx, [s_env_v16_swa_maxb]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_next
+    push    rdi
+    push    rcx
+    mov     rdi, rax
+    call    cb_parse_u32
+    pop     rcx
+    pop     rdi
+    test    edx, edx
+    jz      .env_next
+    cmp     eax, 1
+    jb      .env_next
+    cmp     eax, 8
+    ja      .env_next
+    mov     [cb_v16_atom_swa_max_batch], eax
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -1549,6 +1742,39 @@ muse_cb_init:
     jmp     .gpu_lp
 
 .init_ok:
+%ifdef MS_SPX_TP4
+    mov     dword [cb_v16_atom_swa_ready], 0
+    mov     dword [cb_v16_atom_swa_act], 0
+    mov     dword [cb_v16_atom_swa_any_slot_act], 0
+    mov     dword [cb_v16_atom_swa_sticky_off], 0
+    mov     qword [cb_v16_stat_swa_disps], 0
+    mov     qword [cb_v16_stat_swa_seeds], 0
+    mov     qword [cb_v16_stat_swa_fallbacks], 0
+    cmp     dword [cb_v16_atom_swa_en], 0
+    je      .v16_swa_skip
+    cmp     dword [cb_fp8_kv_enabled], 0
+    je      .v16_swa_skip
+    cmp     dword [g_n_gpus], 4
+    jne     .v16_swa_skip
+    call    cb_v16_atom_swa_init
+    test    eax, eax
+    js      .fail
+.v16_swa_skip:
+    lea     rdi, [m_v16_cfg_hdr]
+    call    muse_print_str
+    mov     edi, [cb_v16_atom_swa_en]
+    call    muse_print_dec
+    lea     rdi, [m_v16_swa_max_b]
+    call    muse_print_str
+    mov     edi, [cb_v16_atom_swa_max_batch]
+    call    muse_print_dec
+    lea     rdi, [m_v16_swa_rdy]
+    call    muse_print_str
+    mov     edi, [cb_v16_atom_swa_ready]
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+%endif
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
     call    muse_print_str
@@ -1556,14 +1782,14 @@ muse_cb_init:
     jmp     .ret
 
 .fail_oom:
-    mov     eax, -12
+    mov     rax, -12
 .fail:
     push    rax
     lea     rdi, [m_cb_init_err]
     call    muse_print_str
     pop     rax
     push    rax
-    mov     rdi, rax
+    movsxd  rdi, eax
     neg     rdi
     call    muse_print_dec
     lea     rdi, [m_cb_nl]
@@ -1577,6 +1803,447 @@ muse_cb_init:
     pop     rbp
     pop     rbx
     ret
+
+%ifdef MS_SPX_TP4
+; ============================================================================
+; ATOM SWA 2tg No-Preload Init, Slot Wrappers, Planner, & Radix Repack
+; (Allocated ONLY when PLASM_V16_ATOM_SWA=1 && PLASM_CB_FP8_KV=1 && g_n_gpus==4;
+;  0 B extra VRAM when PLASM_V16_ATOM_SWA=0! All C bridge calls are 16B-aligned!)
+; ============================================================================
+
+; muse_cb_atom_reap_slots(rdi = SchedReq* base, esi = max_reqs) — 16B-aligned wrapper
+muse_cb_atom_reap_slots:
+    cmp     dword [cb_v16_atom_swa_ready], 0
+    je      .noop
+    push    rbp
+    mov     rbp, rsp
+    and     rsp, -16
+    call    atom_v16_swa_reap_slots
+    mov     rsp, rbp
+    pop     rbp
+.noop:
+    ret
+
+; muse_cb_atom_release_slot(edi = req_slot) — 16B-aligned wrapper
+muse_cb_atom_release_slot:
+    cmp     dword [cb_v16_atom_swa_ready], 0
+    je      .noop
+    push    rbp
+    mov     rbp, rsp
+    and     rsp, -16
+    call    atom_v16_swa_release_slot
+    mov     rsp, rbp
+    pop     rbp
+.noop:
+    ret
+
+; muse_cb_atom_reset_pool(void) — 16B-aligned wrapper
+muse_cb_atom_reset_pool:
+    cmp     dword [cb_v16_atom_swa_ready], 0
+    je      .noop
+    push    rbp
+    mov     rbp, rsp
+    and     rsp, -16
+    call    atom_v16_swa_reset
+    mov     rsp, rbp
+    pop     rbp
+.noop:
+    ret
+
+cb_v16_atom_swa_init:
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    and     rsp, -16
+    sub     rsp, 32                 ; [rsp+0]=fd, [rsp+8]=file_sz, [rsp+16]=co_alloc_sz, [rsp+24]=rd_rem
+
+    ; 1. Open pa_fp8_pertensorFp8_gqa8_blk256_hm_2tg_8w_qlen8_msk1_swa.co (serving/build/ -> build/)
+    lea     rdi, [cb_path_buf]
+    lea     rsi, [s_cb_dir1]
+    call    cb_strcat
+    mov     rdi, rax
+    lea     rsi, [kn_v16_atom_swa_co]
+    call    cb_strcat
+    lea     rdi, [cb_path_buf]
+    xor     esi, esi
+    xor     edx, edx
+    mov     eax, SYS_open
+    syscall
+    test    rax, rax
+    jns     .swa_co_opened
+
+    lea     rdi, [cb_path_buf]
+    lea     rsi, [s_cb_dir2]
+    call    cb_strcat
+    mov     rdi, rax
+    lea     rsi, [kn_v16_atom_swa_co]
+    call    cb_strcat
+    lea     rdi, [cb_path_buf]
+    xor     esi, esi
+    xor     edx, edx
+    mov     eax, SYS_open
+    syscall
+    test    rax, rax
+    js      .swa_co_err_open
+
+.swa_co_opened:
+    mov     [rsp + 0], rax
+    mov     rdi, rax
+    lea     rsi, [cb_stat_buf]
+    mov     eax, SYS_fstat
+    syscall
+    test    rax, rax
+    js      .swa_co_err_close
+    mov     r13, [cb_stat_buf + STAT_ST_SIZE_OFF]
+    cmp     r13, 64
+    jb      .swa_co_err_close
+    cmp     r13, CB_V16_ATOM_CO_MAX_SZ
+    ja      .swa_co_err_close
+    mov     [rsp + 8], r13
+
+    lea     rbx, [cb_v16_co_buf]
+    mov     [rsp + 24], r13
+.swa_co_rd_lp:
+    mov     rdx, [rsp + 24]
+    test    rdx, rdx
+    jz      .swa_co_rd_done
+    mov     rdi, [rsp + 0]
+    mov     rsi, rbx
+    mov     eax, SYS_read
+    syscall
+    test    rax, rax
+    jle     .swa_co_err_close
+    add     rbx, rax
+    sub     [rsp + 24], rax
+    jmp     .swa_co_rd_lp
+.swa_co_rd_done:
+    mov     rdi, [rsp + 0]
+    mov     eax, SYS_close
+    syscall
+
+    ; 2. Parse & validate ELF64 + AMDHSA KD + 52 B no-preload prologue
+    lea     rdi, [cb_v16_co_buf]
+    mov     rsi, [rsp + 8]
+    lea     rdx, [cb_v16_co_info]
+    call    atom_v16_swa_co_parse
+    test    eax, eax
+    jz      .swa_co_err_bad
+
+    mov     rax, [cb_v16_co_info + 0x148] ; mem_extent
+    add     rax, 4096 + 4095
+    and     rax, ~4095
+    mov     [rsp + 16], rax
+
+    ; 3. Allocate & map 2tg .co + 5.75 GiB 46L SWA ring + 1.53 MiB WS on all 4 GPUs
+    xor     ebx, ebx
+.swa_gpu_lp:
+    cmp     ebx, 4
+    jge     .swa_init_done
+
+    mov     edi, ebx
+    mov     rsi, [rsp + 16]
+    mov     edx, KFD_ALLOC_VRAM_EXEC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .swa_err_oom
+    mov     r12, rax
+
+    lea     rdi, [cb_v16_co_buf]
+    mov     rsi, [rsp + 8]
+    lea     rdx, [cb_v16_co_info]
+    mov     rcx, r12
+    mov     r8, [rsp + 16]
+    call    atom_v16_co_map
+    test    eax, eax
+    jz      .swa_co_err_bad
+    mov     rax, [cb_v16_co_info + 0x150] ; kd_vaddr = 0x580
+    add     rax, r12
+    mov     [cb_v16_atom_swa_desc_va + rbx*8], rax
+
+    ; 46 SWA layers x 64 slots x 16 pages/slot x 128 KiB = 5.75 GiB/GPU
+    mov     edi, ebx
+    mov     rsi, CB_V16_SWA_KV_BYTES
+    mov     edx, KFD_ALLOC_VRAM
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .swa_err_oom
+    mov     [cb_v16_atom_swa_kv_base + rbx*8], rax
+
+    ; Per-GPU public VRAM SWA working slab (1.53 MiB, includes static 64x4160 kv_indices!)
+    mov     edi, ebx
+    mov     rsi, CB_V16_SWA_WS_SZ
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .swa_err_oom
+    mov     [cb_v16_atom_swa_ws + rbx*8], rax
+
+    ; Initialize static 64 x 4160 ring index table ONCE at startup: 16*slot + (j & 15)
+    lea     rdi, [rax + CB_V16_SWA_WS_KV_INDICES]
+    call    atom_v16_swa_init_bt
+
+    inc     ebx
+    jmp     .swa_gpu_lp
+
+.swa_init_done:
+    call    atom_v16_swa_reset
+    sfence
+    mov     dword [cb_v16_atom_swa_ready], 1
+    xor     eax, eax
+    jmp     .swa_ret
+
+.swa_co_err_close:
+    mov     rdi, [rsp + 0]
+    mov     eax, SYS_close
+    syscall
+.swa_co_err_open:
+    lea     rdi, [m_cb_kern_err]
+    call    muse_print_str
+    lea     rdi, [kn_v16_atom_swa_co]
+    call    muse_print_str
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+    mov     rax, -2
+    jmp     .swa_ret
+.swa_co_err_bad:
+    mov     rax, -22
+    jmp     .swa_ret
+.swa_err_oom:
+    mov     rax, -12
+.swa_ret:
+    lea     rsp, [rbp - 40]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+
+; cb_v16_a3_swa_active(edi = is_full_attn) -> r11d = 1 iff Stage A3 SWA dual-write active, else 0
+; Preserves all registers except r11d (and flags).
+cb_v16_a3_swa_active:
+    test    edi, edi
+    jnz     .a3_off
+    cmp     dword [cb_v16_atom_swa_ready], 0
+    je      .a3_off
+    cmp     dword [cb_v16_atom_swa_sticky_off], 0
+    jne     .a3_off
+    cmp     dword [cb_v16_atom_swa_any_slot_act], 0
+    je      .a3_off
+    mov     r11d, 1
+    ret
+.a3_off:
+    xor     r11d, r11d
+    ret
+
+; cb_v16_plan_swa_step(rdi = CbFwdArgs*, esi = M, edx = n_tiles)
+; Copies only batch dwords (4..32 B) of ctx_lens + kv_indptr to 4 GPUs when active.
+cb_v16_plan_swa_step:
+    mov     dword [cb_v16_atom_swa_act], 0
+    mov     dword [cb_v16_atom_swa_any_slot_act], 0
+    cmp     dword [cb_v16_atom_swa_en], 0
+    je      .swa_fast_off
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    and     rsp, -16
+    sub     rsp, 80                 ; [rsp+0..63]=AtomV16SwaPlanIn (64 B), [rsp+64]=n_decode_reqs
+
+    mov     r12, rdi
+    mov     rax, [r12 + CbFwdArgs.n_decode_reqs]
+    mov     [rsp + 64], rax
+
+    cmp     dword [cb_v16_atom_swa_ready], 0
+    je      .swa_plan_fb
+
+    mov     rax, [r12 + CbFwdArgs.attn_tiles]
+    mov     [rsp + 0x00], rax       ; tiles
+    mov     [rsp + 0x08], esi       ; M
+    mov     [rsp + 0x0C], edx       ; n_tiles
+    mov     rax, [rsp + 64]
+    mov     [rsp + 0x10], rax       ; n_decode_reqs
+    mov     eax, [g_n_gpus]
+    mov     [rsp + 0x18], eax       ; n_gpus
+    mov     eax, [cb_fp8_kv_enabled]
+    mov     [rsp + 0x1C], eax       ; fp8_kv_en
+    mov     eax, [cb_v16_atom_swa_en]
+    mov     [rsp + 0x20], eax       ; atom_swa_en
+    mov     eax, [cb_v16_atom_swa_sticky_off]
+    mov     [rsp + 0x24], eax       ; sticky_off
+    mov     eax, [cb_v16_atom_swa_max_batch]
+    mov     [rsp + 0x28], eax       ; max_batch
+    mov     dword [rsp + 0x2C], 0
+    lea     rax, [cb_v16_swa_ctx_stage]
+    mov     [rsp + 0x30], rax       ; ctx_lens_dst
+    lea     rax, [cb_v16_swa_indptr_stage]
+    mov     [rsp + 0x38], rax       ; kv_indptr_dst
+
+    ; Gate Stage A3 SWA dual-write on >=1 active SWA slot in tiles
+    mov     rdi, [rsp + 0x00]
+    mov     esi, [rsp + 0x0C]
+    call    atom_v16_swa_any_slot_active_in_tiles
+    mov     [cb_v16_atom_swa_any_slot_act], eax
+
+    lea     rdi, [rsp + 0]
+    lea     rsi, [cb_v16_swa_plan_out]
+    call    atom_v16_swa_plan_step
+    test    eax, eax
+    jz      .swa_plan_fb
+
+    ; Active! Copy batch dwords (4..32 B) of ctx_lens & kv_indptr to 4 GPUs
+    mov     r13d, [cb_v16_swa_plan_out + 0x04] ; batch (1..8)
+    xor     ebx, ebx
+.swa_cp_g:
+    cmp     ebx, 4
+    jge     .swa_cp_done
+    mov     r12, [cb_v16_atom_swa_ws + rbx*8]
+
+    lea     rdi, [r12 + CB_V16_SWA_WS_CTX_LENS]
+    lea     rsi, [cb_v16_swa_ctx_stage]
+    mov     ecx, r13d
+    shr     ecx, 1
+    rep     movsq
+    test    r13d, 1
+    jz      .swa_cp_ctx_ok
+    movsd
+.swa_cp_ctx_ok:
+
+    lea     rdi, [r12 + CB_V16_SWA_WS_KV_INDPTR]
+    lea     rsi, [cb_v16_swa_indptr_stage]
+    mov     ecx, r13d
+    shr     ecx, 1
+    rep     movsq
+    test    r13d, 1
+    jz      .swa_cp_ip_ok
+    movsd
+.swa_cp_ip_ok:
+
+    inc     ebx
+    jmp     .swa_cp_g
+.swa_cp_done:
+    sfence
+    mov     dword [cb_v16_atom_swa_act], 1
+    jmp     .swa_plan_ret
+
+.swa_plan_fb:
+    cmp     qword [rsp + 64], 0
+    je      .swa_plan_ret
+    inc     qword [cb_v16_stat_swa_fallbacks]
+.swa_plan_ret:
+    lea     rsp, [rbp - 24]
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+.swa_fast_off:
+    ret
+
+; i32 muse_cb_atom_swa_sync_and_repack(edi = req_slot, rsi = req_id, rdx = admit_step,
+;                                      ecx = target_toks, r8d = radix_hit_pages, r9 = bt_swa_row_va)
+; Returns eax = 0 on clean no-op / opt-out / success, or < 0 on GPU repack sync fault!
+muse_cb_atom_swa_sync_and_repack:
+    cmp     dword [cb_v16_atom_swa_ready], 0
+    je      .swa_noop_fast
+    cmp     dword [cb_v16_atom_swa_sticky_off], 0
+    jne     .swa_noop_fast
+    push    rbp
+    mov     rbp, rsp
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    and     rsp, -16
+    sub     rsp, 48                 ; [rsp+0]=start_p16, [rsp+8]=req_slot, [rsp+16]=bt_swa_row_va
+
+    mov     [rsp + 8], edi
+    mov     [rsp + 16], r9
+    call    atom_v16_swa_sync_slot
+    test    rax, rax
+    jle     .swa_sync_ok            ; <=0: opted out (-1) or active no-repack (0)
+
+    mov     r12d, eax               ; r12d = count_p16 (1..128)
+    shr     rax, 32
+    mov     [rsp + 0], eax          ; start_p16 = max(0, H - 128)
+
+    inc     qword [cb_v16_stat_swa_seeds]
+    mov     eax, [rsp + 8]          ; req_slot
+    imul    rax, rax, (4160 * 4)
+    mov     r13, rax                ; r13 = byte offset of req_slot row in static kv_indices
+    mov     r14, [rsp + 16]         ; r14 = bt_swa_row_va
+
+    xor     ebx, ebx
+.swa_rp_g:
+    cmp     ebx, 4
+    jge     .swa_rp_sync
+    mov     edi, ebx
+    mov     esi, CK_V16_PLASM16_TO_ATOM256_SWA_REPACK
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     r10, [cb_v16_atom_swa_ws + rbx*8]
+    lea     rax, [r10 + CB_V16_SWA_WS_REPACK_KA]
+    mov     rdx, [cb_kv_base + rbx*8]
+    mov     [rax + 0x00], rdx       ; cb_kv_base
+    mov     rdx, [cb_kv_scale_base + rbx*8]
+    mov     [rax + 0x08], rdx       ; cb_kv_scale_base
+    mov     rdx, [cb_v16_atom_swa_kv_base + rbx*8]
+    mov     [rax + 0x10], rdx       ; atom_swa_kv_base
+    mov     [rax + 0x18], r14       ; bt_swa_row
+    lea     rdx, [r10 + CB_V16_SWA_WS_KV_INDICES]
+    add     rdx, r13
+    mov     [rax + 0x20], rdx       ; atom_swa_bt_row for req_slot
+    mov     [rax + 0x28], r12d      ; count_p16 (1..128)
+    mov     dword [rax + 0x2C], 1024 ; swa_pool_pages (64 * 16)
+    mov     edx, [rsp + 0]
+    mov     [rax + 0x30], edx       ; start_p16
+    mov     dword [rax + 0x34], 0
+    mov     qword [rax + 0x38], 0
+
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     ecx, (62 * 128 * 256)   ; 7,936 WGs x 256 threads (il=wg>>7, p_rel=wg&127; skips il%4==1)
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .swa_rp_g
+
+.swa_rp_sync:
+    call    kfd_mgpu_kick_all
+    call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .swa_rp_fault
+.swa_sync_ok:
+    xor     eax, eax
+.swa_sync_done:
+    lea     rsp, [rbp - 40]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    pop     rbp
+    ret
+.swa_rp_fault:
+    mov     r12, rax
+    mov     dword [cb_v16_atom_swa_sticky_off], 1
+    lea     rdi, [m_v16_sync_swa_flt]
+    call    muse_print_str
+    mov     rax, r12
+    jmp     .swa_sync_done
+.swa_noop_fast:
+    xor     eax, eax
+    ret
+%endif
 
 ; ============================================================================
 ; 8-GPU XGMI Barrier & Collectives (Reduce-Scatter + AllGather)
@@ -4252,6 +4919,11 @@ muse_cb_forward_816b:
 .msp_done:
     mov     [cb_max_seq_pos], edx
     mov     [cb_all_same_req], r8d
+    ; ATOM SWA 2tg per-step planner (0-cost no-op when PLASM_V16_ATOM_SWA=0)
+    mov     rdi, r12
+    mov     esi, [rsp + 8]
+    mov     edx, [rsp + 12]
+    call    cb_v16_plan_swa_step
 %endif
 
 %ifdef MS_SPX_TP4
@@ -4512,6 +5184,10 @@ muse_cb_forward_816b:
     je      .a2_ob_ok
     cmp     dword [rsp + 16 + 8], 128
     jb      .a2_ob_ok               ; M<128: parallel k_cb_reduce_splitk beats <128-WG serial reduce
+    mov     edi, [r8 + MuseLayer.is_full_attn]
+    call    cb_v16_a3_swa_active
+    test    r11d, r11d
+    jnz     .a2_ob_ok               ; ATOM SWA A3 kernel does not fuse Split-K; keep reduced qkvg_out
     mov     eax, 2                  ; M>=128: F32 raw partials -> fused Split-K reduction in A3 qkvg_rope_fp8!
 .a2_ob_ok:
     mov     [rsp + 8], eax
@@ -4537,11 +5213,31 @@ muse_cb_forward_816b:
 
     mov     edi, ebx
     mov     esi, CK_QKVG_ROPE_PKV_FP8
+%ifdef MS_SPX_TP4
+    mov     r8, [rsp + 24]
+    mov     edi, [r8 + MuseLayer.is_full_attn]
+    call    cb_v16_a3_swa_active
+    mov     edi, ebx
+    test    r11d, r11d
+    jz      .qkvg_fp8_k_ok
+    mov     esi, CK_V16_QKVG_ROPE_PKV_FP8_ATOM
+.qkvg_fp8_k_ok:
+%endif
     call    cb_get_kern
     mov     r15, rax
 
     mov     edi, ebx
     mov     esi, 112
+%ifdef MS_SPX_TP4
+    mov     r8, [rsp + 24]
+    mov     edi, [r8 + MuseLayer.is_full_attn]
+    call    cb_v16_a3_swa_active
+    mov     edi, ebx
+    test    r11d, r11d
+    jz      .qkvg_fp8_kasz_ok
+    mov     esi, 128
+.qkvg_fp8_kasz_ok:
+%endif
     call    cb_alloc_ka
     mov     r8, [rsp + 24]
     mov     rdx, [rbp + CbGpuWs.qkvg_out]
@@ -4610,6 +5306,34 @@ muse_cb_forward_816b:
     mov     r10, CB_KV_FP8_SC_PLANE_B
     add     r9, r10
     mov     [rax + 0x58], r9
+%ifdef MS_SPX_TP4
+    ; Optional ATOM SWA shadow KV + FP8 Q + BF16 Gate kernargs (+0x60..+0x7F)
+    mov     edi, ecx
+    call    cb_v16_a3_swa_active
+    test    r11d, r11d
+    jz      .qkv_fp8_no_atom
+    ; SWA layer: sl = il - ((il + 2) >> 2) in [0..45], 128 MiB/layer (1024 * 128 KiB)
+    lea     r9d, [r14d + 2]
+    shr     r9d, 2
+    mov     r10d, r14d
+    sub     r10d, r9d               ; r10 = sl (0..45)
+    shl     r10, 27                 ; * 128 MiB
+    add     r10, [cb_v16_atom_swa_kv_base + rbx*8]
+    mov     [rax + 0x60], r10
+    mov     r11, [cb_v16_atom_swa_ws + rbx*8]
+    lea     r9, [r11 + CB_V16_SWA_WS_KV_INDICES]
+    mov     [rax + 0x68], r9
+    xor     r9d, r9d
+    xor     r10d, r10d
+    cmp     dword [cb_v16_atom_swa_act], 0
+    je      .qkv_fp8_atom_qg_set
+    lea     r9, [r11 + CB_V16_SWA_WS_Q_FP8]
+    lea     r10, [r11 + CB_V16_SWA_WS_GATE_BF16]
+.qkv_fp8_atom_qg_set:
+    mov     [rax + 0x70], r9
+    mov     [rax + 0x78], r10
+.qkv_fp8_no_atom:
+%endif
 
     mov     ecx, [rsp + 8]
     shl     ecx, 8
@@ -4893,9 +5617,72 @@ muse_cb_forward_816b:
     jmp     .gqa_done
 
 .gqa_dispatch_fp8:
-    ; Native HW FP8 WMMA Split-KV GQA
+    ; Native HW FP8 WMMA Split-KV GQA (or opt-in ATOM SWA 2tg no-preload)
     mov     r8, [rsp + 24]
 %ifdef MS_SPX_TP4
+    cmp     dword [r8 + MuseLayer.is_full_attn], 0
+    jne     .gqa_fp8_not_atom
+    cmp     dword [cb_v16_atom_swa_act], 0
+    je      .gqa_fp8_not_atom
+
+    ; --- ATOM SWA 2tg No-Preload Head-Major Attention (46 SWA layers) ---
+    mov     edi, ebx
+    mov     esi, 144
+    call    cb_alloc_ka
+    mov     r15, rax                ; r15 = 144 B AtomV16HmSwaKernelArgs*
+
+    push    r13
+    mov     r13, rsp
+    and     rsp, -16
+    sub     rsp, 64                 ; [rsp+0..0x3F] = AtomV16SwaKaParams (64 B)
+    mov     r11, [cb_v16_atom_swa_ws + rbx*8]
+    mov     rdx, [rbp + CbGpuWs.attn_out_bf16]
+    mov     [rsp + 0x00], rdx       ; out_bf16
+    lea     rdx, [r11 + CB_V16_SWA_WS_Q_FP8]
+    mov     [rsp + 0x08], rdx       ; q_fp8
+    lea     rdx, [r11 + CB_V16_SWA_WS_GATE_BF16]
+    mov     [rsp + 0x10], rdx       ; gate_bf16
+    ; kv_layer_base = cb_v16_atom_swa_kv_base[g] + ((u64)sl << 27), sl = il - ((il + 2) >> 2)
+    lea     r9d, [r14d + 2]
+    shr     r9d, 2
+    mov     r10d, r14d
+    sub     r10d, r9d               ; r10 = sl (0..45)
+    shl     r10, 27                 ; * 128 MiB
+    add     r10, [cb_v16_atom_swa_kv_base + rbx*8]
+    mov     [rsp + 0x18], r10       ; kv_layer_base
+    lea     rdx, [r11 + CB_V16_SWA_WS_CTX_LENS]
+    mov     [rsp + 0x20], rdx       ; ctx_lens_va
+    lea     rdx, [r11 + CB_V16_SWA_WS_KV_INDPTR]
+    mov     [rsp + 0x28], rdx       ; kv_indptr_va
+    lea     rdx, [r11 + CB_V16_SWA_WS_KV_INDICES]
+    mov     [rsp + 0x30], rdx       ; kv_indices_va
+    mov     eax, [cb_v16_swa_plan_out + 0x04] ; batch (1..8)
+    mov     [rsp + 0x38], eax       ; batch
+    mov     dword [rsp + 0x3C], 0
+
+    mov     rdi, r15
+    mov     rsi, rsp
+    call    atom_v16_swa_fill_ka
+    mov     rsp, r13
+    pop     r13
+
+    mov     ecx, [cb_v16_swa_plan_out + 0x04]
+    shl     ecx, 11                 ; grid_x = batch * 8 WGs * 256 threads
+    mov     edi, ebx
+    mov     rsi, [cb_v16_atom_swa_desc_va + rbx*8]
+    mov     rdx, r15
+    mov     r8d, CB_V16_SWA_BLOCK_X
+    mov     r9d, CB_V16_SWA_LDS_BYTES
+    call    kfd_mgpu_enqueue
+
+    test    ebx, ebx
+    jnz     .gqa_swa_done
+    inc     qword [cb_v16_stat_swa_disps]
+.gqa_swa_done:
+    jmp     .gqa_done
+
+.gqa_fp8_not_atom:
+    mov     r8, [rsp + 24]
     ; Empirically optimal 256-CU SPX Split-KV sizing + zero-merge fused n_splits==1:
     ; - SWA & short Full-Attn (<8192): cap at r11d=4 (avoids +113us/L merge regression at c=4..16!)
     ;   and target_wgs=256 so base_wgs>=256 uses fused n_splits==1 (-31us/L)
@@ -9046,5 +9833,7 @@ muse_cb_dflash2_step:
 
 section .data
 align 8
-cb_df_overlap_fn:   dq 0                ; void (*)(void), called by muse_cb_dflash2_step after its kick
+cb_df_overlap_fn:           dq 0                ; void (*)(void), called by muse_cb_dflash2_step after its kick
+cb_v16_atom_swa_en:         dd 0                ; default OFF (PLASM_V16_ATOM_SWA=1 to enable)
+cb_v16_atom_swa_max_batch:  dd 1                ; default 1 (PLASM_V16_ATOM_SWA_MAX_BATCH=1..8)
 section .note.GNU-stack noalloc noexec nowrite progbits

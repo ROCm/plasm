@@ -151,7 +151,7 @@ KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 DFLASH2_OBJS := dflash2/build/dflash2_runner.o dflash2/build/safetensors_dflash2.o
 TOP_SERVE_DIR := $(ROOT)/serving
 TOP_SERVE_OBJS := $(TOP_SERVE_DIR)/http_epoll.o $(TOP_SERVE_DIR)/paged_kv.o $(TOP_SERVE_DIR)/radix_tree.o $(TOP_SERVE_DIR)/scheduler.o
-MUSE_SERVE_OBJS := serving/muse_serve_816b.o serving/muse_prefill_chunked.o serving/muse_batch_816b.o
+MUSE_SERVE_OBJS := serving/muse_serve_816b.o serving/muse_prefill_chunked.o serving/muse_batch_816b.o serving/atom_v16_bridge.o
 SERVE_OBJS := $(TOP_SERVE_OBJS) $(MUSE_SERVE_OBJS)
 
 .PHONY: all dflash2_objs top_serving_objs serving_objs verify clean
@@ -198,7 +198,7 @@ $(MUSE_SERVE_OBJS): serving_objs
 	@:
 
 serving_objs:
-	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o kernels
+	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o atom_v16_bridge.o kernels
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
