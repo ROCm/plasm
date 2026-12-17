@@ -218,6 +218,8 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_LAMP_AG_POSTFFN_4WG_SG_PK_TP4 CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_V17_CK79_4WG_SG_PK_TAP CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -429,6 +431,9 @@ s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
 %ifdef MS_SPX_TP4
 s_env_static_gate:  db 'PLASM_STATIC_GATE=',0
 %endif
+s_env_v17_ck79_tap: db 'PLASM_V17_CK79_TAP=',0
+m_v17_cfg_hdr:      db '[V17_CFG] ck79_tap=',0
+m_v17_st_hdr:       db '[V17_STATS] v17_ck79_tap_dispatches=',0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -455,6 +460,7 @@ kn_gqa_extend_fp8:      db 'k_cb_gqa_extend_fp8.bin',0
 kn_sg_init:         db 'k_cb_static_gate_init.bin',0
 kn_ck78_4wg_sg:     db 'k_cb_lamp_ar1hop_attn_tail_4wg_sg_tp4.bin',0
 kn_ck79_4wg_sg_pk:  db 'k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tp4.bin',0
+kn_v17_ck79_tap:    db 'k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tap_tp4.bin',0
 %endif
 
 cb_kname_tbl:
@@ -486,7 +492,7 @@ cb_kname_tbl:
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
     dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16, kn_gqa_extend_fp8
-    dq kn_sg_init, kn_ck78_4wg_sg, kn_ck79_4wg_sg_pk
+    dq kn_sg_init, kn_ck78_4wg_sg, kn_ck79_4wg_sg_pk, kn_v17_ck79_tap
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -541,7 +547,14 @@ cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 alignb 64
 cb_path_buf:        resb 512
 cb_stat_buf:        resb STAT_BUF_SIZE
-cb_env_buf:         resb 16384
+cb_env_buf:         resb 65536
+%ifdef MS_SPX_TP4
+; Fused CK79 SG_PK + DFlash2 tap capture state (5 tap layers {1,16,30,44,59})
+cb_v17_ck79_tap_act:        resd 1      ; per-fwd: 1 iff CK79 SG_PK + tap fusion active on tap layers
+cb_v17_ck79_tap_used:       resd 1      ; per-layer: 1 iff D3 fused CK79+tap ran (Stage D4 skips taps_pack)
+alignb 8
+cb_v17_stat_ck79_tap_disps: resq 1      ; rank-0 fused CK79+tap dispatches
+%endif
 %ifdef CB_PROFILE
 cb_prof_t0:         resq 1
 cb_prof_ts:         resq 2
@@ -563,6 +576,14 @@ section .text
 global muse_cb_init
 global muse_cb_forward_816b
 global muse_cb_dflash2_step
+global cb_v17_ck79_tap_en
+global muse_cb_print_v17_tap_stats
+%ifdef MS_SPX_TP4
+global cb_v17_ck79_tap_act
+global cb_v17_ck79_tap_used
+global cb_v17_stat_ck79_tap_disps
+global cb_ag_postffn_tail_4wg_tp4
+%endif
 
 ; ============================================================================
 ; Internal Helpers
@@ -1064,7 +1085,40 @@ cb_load_kern_one:
     pop     rbx
     ret
 
-; Check /proc/self/environ for PLASM_CB_FP8_KV=1 / PLASM_CB_FP8_KV=0 (zero-libc)
+; Prefix match helper: rsi = env entry ("KEY=VAL"), rdx = NUL-terminated "KEY="
+; Returns rax = pointer to VAL on match, or 0 on mismatch.
+cb_env_match:
+    xor     r8d, r8d
+.lp:
+    mov     al, [rdx + r8]
+    test    al, al
+    jz      .hit
+    cmp     al, [rsi + r8]
+    jne     .miss
+    inc     r8d
+    jmp     .lp
+.hit:
+    lea     rax, [rsi + r8]
+    ret
+.miss:
+    xor     eax, eax
+    ret
+
+; Print fused CK79+tap dispatch counter
+muse_cb_print_v17_tap_stats:
+    lea     rdi, [m_v17_st_hdr]
+    call    muse_print_str
+%ifdef MS_SPX_TP4
+    mov     rdi, [cb_v17_stat_ck79_tap_disps]
+%else
+    xor     edi, edi
+%endif
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+    ret
+
+; Check /proc/self/environ for PLASM_CB_FP8_KV, PLASM_CB_4WG, PLASM_STATIC_GATE, PLASM_V17_CK79_TAP (zero-libc)
 cb_parse_fp8_kv_env:
     push    rbx
     push    r12
@@ -1078,6 +1132,7 @@ cb_parse_fp8_kv_env:
     mov     dword [cb_desc_vram_on], 0
     mov     dword [cb_p7s_swa_on], 0
 %endif
+    mov     dword [cb_v17_ck79_tap_en], 0       ; default OFF (0=off, 1=CK79 SG_PK+tap on 5 tap layers)
     mov     dword [cb_ssq_slot], 0
     lea     rdi, [s_proc_environ]
     xor     esi, esi                            ; O_RDONLY
@@ -1087,12 +1142,21 @@ cb_parse_fp8_kv_env:
     test    eax, eax
     js      .env_done
     mov     ebx, eax
+    xor     r12d, r12d
+.env_rd_lp:
+    cmp     r12, 65534
+    jae     .env_rd_done
     mov     edi, ebx
-    lea     rsi, [cb_env_buf]
-    mov     edx, 16383
+    lea     rsi, [cb_env_buf + r12]
+    mov     edx, 65534
+    sub     edx, r12d
     mov     eax, SYS_read
     syscall
-    mov     r12, rax
+    test    rax, rax
+    jle     .env_rd_done
+    add     r12, rax
+    jmp     .env_rd_lp
+.env_rd_done:
     mov     edi, ebx
     mov     eax, SYS_close
     syscall
@@ -1100,24 +1164,17 @@ cb_parse_fp8_kv_env:
     jle     .env_done
     lea     rdi, [cb_env_buf]
     mov     byte [rdi + r12], 0
+    mov     byte [rdi + r12 + 1], 0
     xor     ecx, ecx
 .env_scan:
     cmp     rcx, r12
     jge     .env_print
     lea     rsi, [rdi + rcx]
-    ; Compare prefix "PLASM_CB_FP8_KV=" (16 bytes)
     lea     rdx, [s_env_fp8_kv]
-    xor     r8d, r8d
-.env_cmp:
-    cmp     r8d, 16
-    je      .env_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_chk_4wg
-    inc     r8d
-    jmp     .env_cmp
-.env_match:
-    mov     al, [rsi + 16]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_4wg
+    mov     al, [rax]
     cmp     al, '1'
     jne     .env_chk0
     mov     dword [cb_fp8_kv_enabled], 1
@@ -1129,22 +1186,15 @@ cb_parse_fp8_kv_env:
     jmp     .env_next
 .env_chk_4wg:
     lea     rdx, [s_env_4wg]
-    xor     r8d, r8d
-.env_4wg_cmp:
-    cmp     r8d, 13
-    je      .env_4wg_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_chk_desc
-    inc     r8d
-    jmp     .env_4wg_cmp
-.env_4wg_match:
-    xor     eax, eax
-    cmp     byte [rsi + 13], '0'
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_desc
+    xor     edx, edx
+    cmp     byte [rax], '0'
     je      .env_4wg_set
-    mov     eax, 1
+    mov     edx, 1
 .env_4wg_set:
-    mov     [cb_4wg_enabled], eax
+    mov     [cb_4wg_enabled], edx
     jmp     .env_next
 .env_chk_desc:
     ; Compare prefix "PLASM_CB_DESC_VRAM=" (19 bytes)
@@ -1189,29 +1239,37 @@ cb_parse_fp8_kv_env:
 .env_chk_sg:
 %ifdef MS_SPX_TP4
     lea     rdx, [s_env_static_gate]
-    xor     r8d, r8d
-.env_sg_cmp:
-    cmp     r8d, 18
-    je      .env_sg_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_next
-    inc     r8d
-    jmp     .env_sg_cmp
-.env_sg_match:
-    cmp     byte [rsi + 18], '0'
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_v17_ck79_tap
+    cmp     byte [rax], '0'
     jne     .env_sg_chk1
-    cmp     byte [rsi + 19], 0
+    cmp     byte [rax + 1], 0
     jne     .env_next
     mov     dword [cb_sg_enabled], 0
     jmp     .env_next
 .env_sg_chk1:
-    cmp     byte [rsi + 18], '1'
+    cmp     byte [rax], '1'
     jne     .env_next
-    cmp     byte [rsi + 19], 0
+    cmp     byte [rax + 1], 0
     jne     .env_next
     mov     dword [cb_sg_enabled], 1
+    jmp     .env_next
 %endif
+.env_chk_v17_ck79_tap:
+    lea     rdx, [s_env_v17_ck79_tap]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_next
+    cmp     byte [rax], 0
+    je      .env_next
+    cmp     byte [rax + 1], 0
+    jne     .env_next
+    movzx   edx, byte [rax]
+    sub     edx, '0'
+    cmp     edx, 1
+    ja      .env_next
+    mov     [cb_v17_ck79_tap_en], edx
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -1585,6 +1643,15 @@ muse_cb_init:
     test    eax, eax
     js      .fail
 .sg_init_skip:
+    mov     dword [cb_v17_ck79_tap_act], 0
+    mov     dword [cb_v17_ck79_tap_used], 0
+    mov     qword [cb_v17_stat_ck79_tap_disps], 0
+    lea     rdi, [m_v17_cfg_hdr]
+    call    muse_print_str
+    mov     edi, [cb_v17_ck79_tap_en]
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
 %endif
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
@@ -3988,8 +4055,9 @@ cb_ar_attn_tail_4wg_tp4:
     pop     rbx
     ret
 
-; cb_ag_postffn_tail_4wg_tp4(edi = M, esi = il, edx = ag_slot_off)
+; cb_ag_postffn_tail_4wg_tp4(edi = M, esi = il, edx = ag_slot_off, ecx = tap_idx)
 ; 4-WG/token Fused Split-K (sk=8) + 1-Hop 8K AG + Post-FFN Tail
+; tap_idx: -1 = no fused tap (or non-tap layer), 0..4 = fused DFlash2 tap capture on tap layers {1,16,30,44,59}
 cb_ag_postffn_tail_4wg_tp4:
     push    rbx
     push    rbp
@@ -3997,10 +4065,11 @@ cb_ag_postffn_tail_4wg_tp4:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 24
+    sub     rsp, 24                 ; [rsp+0]=next_inorm_w, [rsp+8]=ag_slot_off, [rsp+12]=cur_ssq, [rsp+16]=clr_ssq, [rsp+20]=tap_idx
     mov     r12d, edi               ; M
     mov     r13d, esi               ; il
     mov     [rsp + 8], edx          ; ag_slot_off
+    mov     [rsp + 20], ecx         ; tap_idx (-1 or 0..4; spare helper slot!)
     call    cb_next_ssq_slot
     mov     [rsp + 12], eax         ; cur_ssq_off
     mov     [rsp + 16], edx         ; clr_ssq_off
@@ -4033,6 +4102,15 @@ cb_ag_postffn_tail_4wg_tp4:
     cmp     dword [cb_sg_ready], 0
     je      .ag4w_k_ok
     mov     esi, CK_LAMP_AG_POSTFFN_4WG_SG_PK_TP4
+    ; Fused CK79 SG_PK + DFlash2 tap capture on tap layers {1,16,30,44,59} ONLY!
+    cmp     dword [cb_v17_ck79_tap_act], 0
+    je      .ag4w_k_ok
+    cmp     dword [rsp + 20], 4     ; unsigned: tap_idx in 0..4 (rejects -1!)
+    ja      .ag4w_k_ok
+    lea     eax, [r12d - 1]
+    cmp     eax, 7                  ; M in 1..8
+    ja      .ag4w_k_ok
+    mov     esi, CK_V17_CK79_4WG_SG_PK_TAP
 .ag4w_k_ok:
 %endif
     call    cb_get_kern
@@ -4086,6 +4164,31 @@ cb_ag_postffn_tail_4wg_tp4:
     mov     edx, [rsp + 16]
     mov     [rax + 0x80], edx
     mov     dword [rax + 0x84], 0
+    mov     qword [rax + 0x88], 0
+    mov     qword [rax + 0x90], 0
+    mov     qword [rax + 0x98], 0
+    mov     qword [rax + 0xA0], 0
+    mov     qword [rax + 0xA8], 0
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_v17_ck79_tap_act], 0
+    je      .ag4w_tap_ka_done
+    cmp     dword [cb_sg_ready], 0
+    je      .ag4w_tap_ka_done
+    cmp     dword [rsp + 20], 4
+    ja      .ag4w_tap_ka_done
+    lea     edx, [r12d - 1]
+    cmp     edx, 7
+    ja      .ag4w_tap_ka_done
+    mov     edx, [rsp + 20]
+    mov     [rax + 0x84], edx       ; tap_idx (0..4)
+    mov     rdx, [rbp + CbGpuWs.taps_bf16]
+    mov     [rax + 0x88], rdx       ; taps_bf16 (bf16[M, 5, 8192], or 0 to skip store)
+    test    ebx, ebx
+    jnz     .ag4w_tap_ka_done
+    mov     dword [cb_v17_ck79_tap_used], 1
+    inc     qword [cb_v17_stat_ck79_tap_disps]
+.ag4w_tap_ka_done:
+%endif
 
     mov     ecx, r12d
     shl     ecx, 10                 ; (4 * M) * 256
@@ -4452,6 +4555,31 @@ muse_cb_forward_816b:
 .msp_done:
     mov     [cb_max_seq_pos], edx
     mov     [cb_all_same_req], r8d
+    ; Per-step pure-decode eligibility for fused CK79 SG_PK + DFlash2 tap capture
+    ; Matches v17 pure-decode guard: g_n_gpus==4, M<=8, n_decode_reqs>0, n_decode_reqs==n_tiles, n_decode_reqs<=M
+    mov     dword [cb_v17_ck79_tap_act], 0
+    mov     dword [cb_v17_ck79_tap_used], 0
+    cmp     dword [g_n_gpus], 4
+    jne     .v17_tap_skip
+    mov     ecx, [rsp + 8]          ; M (zero-extended into rcx)
+    cmp     ecx, 8
+    ja      .v17_tap_skip
+    mov     rdx, [r12 + CbFwdArgs.n_decode_reqs]
+    test    rdx, rdx
+    jz      .v17_tap_skip
+    mov     r8d, [rsp + 12]         ; n_tiles (zero-extended into r8)
+    cmp     rdx, r8
+    jne     .v17_tap_skip
+    cmp     rdx, rcx
+    ja      .v17_tap_skip
+    cmp     dword [cb_v17_ck79_tap_en], 0
+    je      .v17_tap_skip
+    cmp     dword [cb_4wg_enabled], 0
+    je      .v17_tap_skip
+    cmp     dword [cb_sg_ready], 0
+    je      .v17_tap_skip
+    mov     dword [cb_v17_ck79_tap_act], 1
+.v17_tap_skip:
 %endif
 
 %ifdef MS_SPX_TP4
@@ -6813,6 +6941,9 @@ muse_cb_forward_816b:
     CB_PROF_MARK 6
     ; D3. Fused 8K BF16 AG + post_ffn_norm + ffn_res_gate + next layer input_layernorm!
     ; Under MS_SPX_TP4 push_ag is ALWAYS fused into D2 k_cb_reduce_splitk_push_ag_bf16!
+%ifdef MS_SPX_TP4
+    mov     dword [cb_v17_ck79_tap_used], 0
+%endif
     mov     edi, [rsp + 8]
     mov     esi, r14d
 %ifdef MS_SPX_TP4
@@ -6820,7 +6951,35 @@ muse_cb_forward_816b:
     ja      .d3_tp4_1wg
     cmp     dword [cb_4wg_enabled], 0
     je      .d3_tp4_1wg
-    mov     edx, [rsp + 36]
+    mov     edx, [rsp + 36]         ; preserve caller [rsp+36] ag_slot_off!
+    ; Compute ecx = tap_idx (-1 or 0..4) without clobbering [rsp+36]!
+    mov     ecx, -1
+    cmp     dword [rsp + 32], 0
+    je      .d3_tap_idx_ok
+    cmp     r14d, DF_TAP_0
+    je      .d3_ti0
+    cmp     r14d, DF_TAP_1
+    je      .d3_ti1
+    cmp     r14d, DF_TAP_2
+    je      .d3_ti2
+    cmp     r14d, DF_TAP_3
+    je      .d3_ti3
+    cmp     r14d, DF_TAP_4
+    jne     .d3_tap_idx_ok
+    mov     ecx, 4
+    jmp     .d3_tap_idx_ok
+.d3_ti0:
+    xor     ecx, ecx
+    jmp     .d3_tap_idx_ok
+.d3_ti1:
+    mov     ecx, 1
+    jmp     .d3_tap_idx_ok
+.d3_ti2:
+    mov     ecx, 2
+    jmp     .d3_tap_idx_ok
+.d3_ti3:
+    mov     ecx, 3
+.d3_tap_idx_ok:
     call    cb_ag_postffn_tail_4wg_tp4
     jmp     .d3_done
 .d3_tp4_1wg:
@@ -6837,6 +6996,11 @@ muse_cb_forward_816b:
     CB_PROF_MARK 7
 
     ; D4. Optional DFlash2 tap capture (ONLY on 5 tap layers {1, 16, 30, 44, 59}!)
+    ; Skip CK15 (k_cb_df_taps_pack) ONLY when fused CK79+tap ran in D3!
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_v17_ck79_tap_used], 0
+    jne     .layer_next
+%endif
     mov     dword [rsp + 36], -1
     cmp     dword [rsp + 32], 0
     je      .layer_next
@@ -9243,4 +9407,5 @@ muse_cb_dflash2_step:
 section .data
 align 8
 cb_df_overlap_fn:   dq 0                ; void (*)(void), called by muse_cb_dflash2_step after its kick
+cb_v17_ck79_tap_en: dd 0                ; default OFF (PLASM_V17_CK79_TAP=0|1)
 section .note.GNU-stack noalloc noexec nowrite progbits

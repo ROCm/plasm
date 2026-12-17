@@ -230,6 +230,7 @@ void muse_prefill_init(void) {}
 void muse_prefill_chunked_816b(void) {}
 void muse_prefill_set_df_committed_pos(void) {}
 void muse_cb_init(void) {}
+void muse_cb_print_v17_tap_stats(void) {}
 uint64_t kfd_mgpu_alloc_vram(void) { return 0; }
 uint64_t kfd_mgpu_alloc_shared(uint64_t size) {
     return (uint64_t)(uintptr_t)calloc(1, (size_t)size);

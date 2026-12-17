@@ -151,7 +151,8 @@ CB_BINS += \
 	$(BUILD)/k_cb_moe_dn_mxfp4_persist_tk512.bin \
 	$(BUILD)/k_cb_static_gate_init.bin \
 	$(BUILD)/k_cb_lamp_ar1hop_attn_tail_4wg_sg_tp4.bin \
-	$(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tp4.bin
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tp4.bin \
+	$(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tap_tp4.bin
 endif
 
 .PHONY: all objs top_objs kernels clean
@@ -207,6 +208,10 @@ $(BUILD)/k_cb_df_top1_fp8.bin: kernels/k_cb_gemm_fp8_m64_n128_tdm.asm kernels/df
 
 $(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top1_reduce.inc kernels/df_top1.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tap_tp4.bin: kernels/k_cb_lamp_ag_postffn_tail_4wg_sg_pk_tap_tp4.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DINT_PACK=1 $< -o $@.raw
+	python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(((len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()' $@.raw $@
 
 $(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
