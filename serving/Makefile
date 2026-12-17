@@ -17,10 +17,11 @@ SCHED_TEST_OBJS := paged_kv.o radix_tree.o scheduler.o
 TARGET    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
+SWA_COMMIT_TEST := test_scheduler_swa_commit
 
 .PHONY: all objs test verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
 
 objs: $(LIB_OBJS)
 
@@ -48,10 +49,14 @@ $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
 $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+$(SWA_COMMIT_TEST): test_scheduler_swa_commit.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
+
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
 	./$(TARGET)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
+	./$(SWA_COMMIT_TEST)
 
 verify-zero-libc: $(CORE_OBJS)
 	@for f in $(CORE_OBJS); do \
@@ -64,4 +69,4 @@ verify-zero-libc: $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)

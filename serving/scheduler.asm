@@ -1303,38 +1303,55 @@ sched_step_complete:
     mov     ebx, ebx
     add     [r12 + Scheduler.stat_prefill_toks], rbx
 
-    ; Evict rolled-over SWA pages outside window=2048
-    mov     rdi, [r12 + Scheduler.swa_pool]
-    test    rdi, rdi
-    jz      .pref_commit
-    mov     rsi, [rsp + 0x08]
-    mov     edx, [rbp + SchedReq.seq_len]
-    call    sched_swa_advance
-    mov     eax, eax
-    add     [r12 + Scheduler.stat_swa_evicted], rax
+    ; Capture the previous SWA expiry boundary before either cursor changes.
+    xor     ebx, ebx
+    cmp     dword [rbp + SchedReq.radix_cursor_tail], 0
+    je      .pref_commit
+    mov     eax, [rbp + SchedReq.committed_pages]
+    sub     eax, ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) >> KV_PAGE_SHIFT)
+    cmova   ebx, eax
 
 .pref_commit:
-    ; Incrementally commit newly completed 16-tok pages to RadixTree
+    ; Incrementally commit newly completed 16-tok pages to RadixTree before
+    ; evicting rolled-over SWA pages so cached prefix blocks retain live SWA pids.
     mov     eax, [rbp + SchedReq.seq_len]
     shr     eax, KV_PAGE_SHIFT
     cmp     eax, [rbp + SchedReq.committed_pages]
-    jbe     .pref_check_done
+    jbe     .pref_evict
     mov     rdi, [r12 + Scheduler.radix]
     test    rdi, rdi
-    jz      .pref_check_done
+    jz      .pref_evict
     mov     rsi, [rbp + SchedReq.tok_buf_ptr]
     test    rsi, rsi
-    jz      .pref_check_done
+    jz      .pref_evict
     mov     edx, [rbp + SchedReq.seq_len]
     mov     rcx, [rsp + 0x00]
     mov     r8,  [rsp + 0x08]
     call    sched_radix_append
     cmp     eax, 0
-    jl      .pref_check_done
+    jl      .pref_evict
     mov     eax, [rbp + SchedReq.seq_len]
     shr     eax, KV_PAGE_SHIFT
     mov     [rbp + SchedReq.committed_pages], eax
     inc     qword [r12 + Scheduler.stat_radix_commits]
+
+.pref_evict:
+    ; Evict rolled-over SWA pages outside window=2048 using the pre-commit cutoff.
+    mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .pref_check_done
+    mov     rsi, [rsp + 0x08]
+    mov     edx, [rbp + SchedReq.seq_len]
+    mov     rax, rbx
+    shl     rax, KV_PAGE_SHIFT
+    cmp     rdx, rax
+    jb      .pref_evict_call
+    lea     rsi, [rsi + rbx*4]
+    sub     edx, eax
+.pref_evict_call:
+    call    kv_hybrid_evict_swa_window
+    mov     eax, eax
+    add     [r12 + Scheduler.stat_swa_evicted], rax
 
 .pref_check_done:
     mov     eax, [rbp + SchedReq.prefill_done]
