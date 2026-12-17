@@ -507,6 +507,8 @@ cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS
 cb_desc_vram_on:    resd 1           ; 1 (default on TP4) = per-GPU local VRAM descriptors (PLASM_CB_DESC_VRAM=0 to disable)
 cb_all_same_req:    resd 1           ; 1 if all AttnTileDesc in current step belong to one request (enables K64 extend)
 cb_gqa_kid:         resd 1           ; chosen FP8 GQA kernel ID for current layer/GPU
+cb_qkvg_sk:         resd 1           ; split_k returned by A2 qkvg (fused into A3 qkvg_rope_fp8)
+cb_rtr_sk:          resd 1           ; split_k returned by B4 rtr_preexp (fused into B5 split_rtr_router_ag)
 alignb 8
 cb_desc_vram:       resq CB_MAX_GPUS ; 1 MiB/GPU KFD_ALLOC_VRAM_PUBLIC descriptor + block-table slab
 cb_cur_desc_ptr:    resq CB_MAX_GPUS ; active per-GPU descriptor base (VRAM or GTT fallback)
@@ -1840,6 +1842,12 @@ cb_disp_gemm_bf16_opt:
     mov     eax, [rsp + 88]
     mov     [rsp + 8], eax          ; K
     mov     eax, [rsp + 96]
+    mov     dword [rsp + 28], 0     ; no_reduce = 0
+    cmp     eax, 2
+    jne     .ob_ok
+    mov     dword [rsp + 28], 1     ; out_bf16==2 -> F32 partials only, skip reduce_splitk & return sk!
+    xor     eax, eax
+.ob_ok:
     mov     [rsp + 12], eax         ; out_bf16 (0=F32, 1=BF16)
 
     ; Select M_TILE=64, N_TILE=64 (CK_GEMM_BF16_M64_N64, 27 KiB LDS -> 2 WGs/CU!) for ALL M >= 48!
@@ -1866,8 +1874,9 @@ cb_disp_gemm_bf16_opt:
     jb      .tp4_non_ab
     cmp     dword [rsp + 12], 0
     jne     .tp4_chk_o
-    ; Large-M F32 GEMM (M>=896, N>=4096, N%128==0): 128x128 4-wave BIG_AB (>=256 WGs on 256 CUs, sk=1, bit-exact)
-    cmp     ecx, 896
+    ; Large-M F32 GEMM (M>=512, N>=4096, N%128==0): 128x128 4-wave BIG_AB (>=256 WGs on 256 CUs,
+    ; sk=2 at M=512 fused into qkvg_rope_fp8, sk=1 at M>=896; 2x A+B weight reuse, bit-exact!)
+    cmp     ecx, 512
     jb      .use_m64_ab
     cmp     dword [rsp + 4], 4096
     jb      .use_m64_ab
@@ -1968,11 +1977,11 @@ cb_disp_gemm_bf16_opt:
     mov     ebp, eax                ; ebp = total_elems = M * N
 %ifdef MS_SPX_TP4
     ; Cold HBM4 optimal target on 256-CU gfx1250 SPX: target >= 512 WGs (capped at sk <= 8)
-    ; For 4-wave BIG_AB (mode 6), target >= 128 WGs (= 512 waves = 2 waves/CU -> sk=1 at M>=512!)
+    ; For 4-wave BIG_AB (mode 6), target >= 256 WGs (saturates all 256 CUs: sk=2 at M=512, sk=1 at M>=896!)
     mov     r10d, 512
     cmp     dword [rsp + 24], 6
     jne     .sk_try
-    mov     r10d, 128
+    mov     r10d, 256
 %else
     mov     r10d, 96
     cmp     dword [rsp + 24], 2
@@ -2092,6 +2101,7 @@ cb_disp_gemm_bf16_opt:
     mov     r8d, 32
     mov     r9d, 34560
     call    kfd_mgpu_enqueue
+    mov     eax, 1                  ; M16_AB_SK self-reduced into C_out
     jmp     .opt_done
 %else
     ; A2 and B4 produce F32. The AB kernel uses the same tile and split-K
@@ -2191,9 +2201,10 @@ cb_disp_gemm_bf16_opt:
     mov     rdx, rax
     call    kfd_mgpu_enqueue
 
-    ; If sk > 1: dispatch k_cb_reduce_splitk (ws.sk_partials -> C_out, out_bf16)
+    ; If sk > 1: dispatch k_cb_reduce_splitk unless caller requested raw partials (no_reduce==1)
     cmp     dword [rsp + 16], 1
-    jg      .do_reduce_sk
+    jg      .chk_reduce_sk
+    mov     eax, 1
     ; If use_m32 == 1: BF16 output already written directly by k_cb_gemm_bf16_m32_n128_tdm!
     cmp     dword [rsp + 24], 0
     jne     .opt_done
@@ -2223,6 +2234,13 @@ cb_disp_gemm_bf16_opt:
     mov     r8d, 64
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
+    mov     eax, 1
+    jmp     .opt_done
+
+.chk_reduce_sk:
+    cmp     dword [rsp + 28], 0
+    je      .do_reduce_sk
+    mov     eax, [rsp + 16]         ; return sk to caller for fused Split-K reduction!
     jmp     .opt_done
 
 .do_reduce_sk:
@@ -4440,7 +4458,18 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     sub     rsp, 16
     mov     dword [rsp + 0], MS_HIDDEN
+%ifdef MS_SPX_TP4
+    mov     eax, 0
+    cmp     dword [cb_fp8_kv_enabled], 0
+    je      .a2_ob_ok
+    cmp     dword [rsp + 16 + 8], 128
+    jb      .a2_ob_ok               ; M<128: parallel k_cb_reduce_splitk beats <128-WG serial reduce
+    mov     eax, 2                  ; M>=128: F32 raw partials -> fused Split-K reduction in A3 qkvg_rope_fp8!
+.a2_ob_ok:
+    mov     [rsp + 8], eax
+%else
     mov     dword [rsp + 8], 0      ; out_bf16 = 0 (F32)
+%endif
     mov     edi, ebx
     mov     rsi, [rbp + CbGpuWs.qkvg_out]
     mov     rdx, [rbp + CbGpuWs.x_bf16]
@@ -4449,6 +4478,9 @@ muse_cb_forward_816b:
     mov     r9d, (2 * MS_Q_DIM_PER_GPU + 2 * MS_KV_DIM_PER_GPU)
     call    cb_disp_gemm_bf16_opt
     add     rsp, 16
+%ifdef MS_SPX_TP4
+    mov     [cb_qkvg_sk], eax
+%endif
     CB_PROF_SUB 0
 
     ; A3. k_cb_qkvg_rope_paged_kv[_fp8] -> q_rot, attn_gate, k_pool[il], v_pool[il]
@@ -4461,10 +4493,23 @@ muse_cb_forward_816b:
     mov     r15, rax
 
     mov     edi, ebx
-    mov     esi, 96
+    mov     esi, 112
     call    cb_alloc_ka
     mov     r8, [rsp + 24]
     mov     rdx, [rbp + CbGpuWs.qkvg_out]
+%ifdef MS_SPX_TP4
+    mov     ecx, [cb_qkvg_sk]
+    cmp     ecx, 1
+    jle     .a3_in_ok
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+.a3_in_ok:
+    mov     [rax + 0x60], ecx       ; split_k
+    mov     dword [rax + 0x64], 0
+    mov     qword [rax + 0x68], 0
+%else
+    mov     qword [rax + 0x60], 0
+    mov     qword [rax + 0x68], 0
+%endif
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.q_rot]
     mov     [rax + 0x08], rdx
@@ -5367,7 +5412,17 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     sub     rsp, 16
     mov     dword [rsp + 0], MS_HIDDEN
+%ifdef MS_SPX_TP4
+    ; When M >= 64 (uses B5+B6 split_rtr_router_ag with >=64 WGs), fuse Split-K reduction into B5+B6!
+    mov     eax, 0
+    cmp     dword [rsp + 16 + 8], 64
+    jb      .b4_ob_ok
+    mov     eax, 2
+.b4_ob_ok:
+    mov     [rsp + 8], eax
+%else
     mov     dword [rsp + 8], 0      ; out_bf16 = 0 (F32)
+%endif
     mov     edi, ebx
     mov     rsi, [rbp + CbGpuWs.rtr_preexp_out]
     mov     rdx, [rbp + CbGpuWs.x_bf16]
@@ -5377,6 +5432,7 @@ muse_cb_forward_816b:
     call    cb_disp_gemm_bf16_opt
     add     rsp, 16
 %ifdef MS_SPX_TP4
+    mov     [cb_rtr_sk], eax
     ; When cb_4wg_enabled!=0 and M<=16, skip B5+B6 here and run fused (B5+B8) || (B6+B7) in .preexp_ag
     cmp     dword [rsp + 8], 16
     ja      .b5_run_legacy
@@ -5407,6 +5463,12 @@ muse_cb_forward_816b:
     mov     rdx, [cb_p2p_a + rbx*8]
     mov     [rax + 0x40], rdx       ; preexp_bf16
     mov     rdx, [rbp + CbGpuWs.rtr_preexp_out]
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_rtr_sk], 1
+    jle     .b5_rp_ok
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+.b5_rp_ok:
+%endif
     mov     [rax + 0x48], rdx       ; rp_in
     mov     rdx, [rbp + CbGpuWs.topk_ids]
     mov     [rax + 0x50], rdx       ; local_ids_out
@@ -5429,7 +5491,12 @@ muse_cb_forward_816b:
     mov     [rax + 0x78], edx       ; ag_slot_off
     mov     dword [rax + 0x7C], MS_OUT_MULT_F32
     mov     dword [rax + 0x80], MS_EXPERTS_PER_GPU
+%ifdef MS_SPX_TP4
+    mov     edx, [cb_rtr_sk]
+    mov     [rax + 0x84], edx       ; split_k (fused Split-K reduction!)
+%else
     mov     dword [rax + 0x84], 0
+%endif
     mov     qword [rax + 0x88], 0
 
     imul    ecx, ecx, 96            ; M * 96 (3 Wave32s/WG)
@@ -7812,6 +7879,7 @@ muse_cb_dflash2_step:
     mov     r12d, 8
     cmp     dword [rsp + 12], 4
     ja      .df_sp_ok
+    mov     r12d, 16                ; c_draft<=4: 16 splits = 32..128 WGs across 256 CUs
     mov     eax, [cb_df_splits]
     test    eax, eax
     jz      .df_sp_ok

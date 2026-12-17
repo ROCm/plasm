@@ -33,8 +33,10 @@
 ; +0x4C: f32 qk_scale (0x40AF230E = 5.4730065f)
 ; +0x50: u64 k_scale_pool (f32[N_pages, n_kv, 16])
 ; +0x58: u64 v_scale_pool (f32[N_pages, n_kv, 16])
+; +0x60: u32 split_k (0 or 1 = single-slice; >1 = fused Split-K F32 reduction in TP4 fast path)
+; +0x64..+0x6F: u32 _pad[3]
 ;
-; Launch: block_x = 256, grid_x = M * 256, lds_bytes = 0, vgprs = 48
+; Launch: block_x = 256, grid_x = M * 256, lds_bytes = 0, vgprs = 64
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -51,7 +53,7 @@ bits 64
     dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 96, 0, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 112, 0, 64, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         25, S_TTMP9                ; s25 = tok (0..M-1)
@@ -63,6 +65,7 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=v_pool, s[14:15]=tok_meta, s[16:17]=block_table, s18=M, s19=n_q
     R4_S_LOAD_B128       20, 0, 64                  ; s20=n_kv, s21=is_full, s22=max_pages_req, s23=qk_scale
     R4_S_LOAD_B128       48, 0, 80                  ; s[48:49]=k_scale_pool, s[50:51]=v_scale_pool
+    R4_S_LOAD_B32        52, 0, 96                  ; s52=split_k (0/1=single-slice, >1=fused Split-K)
     R4_S_WAIT_KMCNT      0
 
     R4_S_CMP_LT_U32      25, 18
@@ -168,8 +171,34 @@ times (256 - 64) db 0
     R4_V_SIN_F32_E32     15, R_VSRC(13)             ; v15 = sin
 .tp4_no_rope_pre:
 
-    ; Single vector load wait for ALL 9 heads!
+    ; Single vector load wait for ALL 9 heads (slice 0)!
     R4_S_WAIT_LOADCNT    0
+
+    ; Fused Split-K F32 reduction (bit-exact sequential s = 1..split_k-1)
+    R4_S_CMP_GE_U32      52, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .tp4_sk_done
+    R4_S_MOV_B32_LIT     53, 18432                  ; 72 * 256 bytes/tok
+    R4_S_MUL_I32         53, 18, 53                 ; s53 = M * 18432 (slice stride bytes)
+    R4_S_MOV_B32         54, R_IMM(1)               ; s = 1
+.tp4_sk_lp:
+    R4_S_ADD_CO_U32      40, 40, 53
+    R4_S_ADD_CO_CI_U32   41, 41, R_IMM(0)
+    %assign _hi 0
+    %rep 9
+    R4_GLOBAL_LOAD_B32   (42 + _hi * 2),     1, 40, (_hi * 2048)
+    R4_GLOBAL_LOAD_B32   (42 + _hi * 2 + 1), 1, 40, (_hi * 2048 + 128)
+    %assign _hi _hi + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _hi 0
+    %rep 18
+    R4_V_ADD_F32_E32     (24 + _hi), R_VSRC(24 + _hi), (42 + _hi)
+    %assign _hi _hi + 1
+    %endrep
+    R4_S_ADD_CO_U32      54, 54, R_IMM(1)
+    R4_S_CMP_LT_U32      54, 52
+    R4_S_CBRANCH_SCC1    .tp4_sk_lp
+.tp4_sk_done:
 
     ; Fire all 4 AttnGate stores immediately (h5..h8 -> v[34..41], zero math!)
     R4_GLOBAL_STORE_B32  1, 34, 8, 0
