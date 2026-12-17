@@ -223,17 +223,20 @@ times (256 - 64) db 0
     G1250_GLOBAL_LOAD_B128_SYS 20, 2, 4, 512
     R4_S_WAIT_LOADCNT    0
 
-    R4_S_MOV_B32         38, R_IMM(0)
-    %assign _d 0
-    %rep 8
-    R4_V_LSHLREV_B32_E32 48, R_IMM(16), (16 + _d)
+    ; Reduce only the received BF16 words. Signed minimum -32768 is the sentinel.
+    dd 0xcc084000 | (48), 0x1a020100 | (16) | ((17) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (49), 0x1a020100 | (18) | ((19) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (48), 0x1a020100 | (48) | ((20) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (49), 0x1a020100 | (49) | ((21) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (48), 0x1a020100 | (48) | ((22) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (49), 0x1a020100 | (49) | ((23) << 9)  ; v_pk_min_i16
+    dd 0xcc084000 | (48), 0x1a020100 | (49) | ((48) << 9)  ; v_pk_min_i16
+    R4_V_LSHLREV_B32_E32 49, R_IMM(16), 48
+    R4_V_AND_B32_E32     48, 31, 48
+    R4_V_CMP_EQ_U32_E32  45, 49
+    R4_S_MOV_B32         38, S_VCC_LO
     R4_V_CMP_EQ_U32_E32  45, 48
     R4_S_OR_B32          38, 38, S_VCC_LO
-    R4_V_AND_B32_E32     48, 31, (16 + _d)
-    R4_V_CMP_EQ_U32_E32  45, 48
-    R4_S_OR_B32          38, 38, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC0    .delay
 
