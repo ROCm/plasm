@@ -5,6 +5,7 @@ NASM_INC += -I$(BUILD)/
 # Same build switch and executable path in both modes, as in muse_spark.
 SPX_TP4 ?= 0
 BF16_ACT ?= 0
+TP_EXPERTS ?= 0
 EXTRA_NASM_FLAGS :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM_FLAGS += -DMM_SPX_TP4
@@ -15,6 +16,13 @@ ifeq ($(BF16_ACT),1)
 EXTRA_NASM_FLAGS += -DMM_BF16_ACT
 else ifneq ($(BF16_ACT),0)
 $(error BF16_ACT must be 0 or 1)
+endif
+TP_EXPERT_FLAGS :=
+ifeq ($(TP_EXPERTS),1)
+TP_EXPERT_FLAGS := -DMM_TP_EXPERTS
+EXTRA_NASM_FLAGS += $(TP_EXPERT_FLAGS)
+else ifneq ($(TP_EXPERTS),0)
+$(error TP_EXPERTS must be 0 or 1)
 endif
 TARGET ?=
 ifneq ($(TARGET),)
@@ -62,7 +70,7 @@ $(BUILD):
 MODE_DEPS := $(BUILD)/minimax_main.o $(BUILD)/safetensors_minimax.o $(BUILD)/k_allreduce_8gpu_res.bin
 MODE_DEPS += $(BUILD)/k_lamport_ar_8gpu_res.bin $(BUILD)/k_moe_gu_swigluoai_mxfp4.bin \
              $(BUILD)/k_moe_dn_accum_mxfp4.bin $(BUILD)/k_gqa_decode.bin \
-             $(BUILD)/k_gqa_merge.bin
+             $(BUILD)/k_gqa_merge.bin $(BUILD)/k_router_topk4.bin $(BUILD)/k_gemv_mxfp4.bin
 $(MODE_DEPS): $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act minimax_parallel.inc
 $(MODE_DEPS): private NASM_INC += $(EXTRA_NASM_FLAGS)
 
@@ -354,3 +362,84 @@ sparse-gqa-kernels: sparse-index-kernels $(BUILD)/.chunk_gqa $(SPARSE_GQA_BINS)
 		tail -n 1 $$k.verify; \
 	done
 	@python3 -c 'import struct, sys; b=open(sys.argv[1],"rb").read(); rsrc1=struct.unpack_from("<I",b,48)[0]; vgprs=((rsrc1&0x3F)+1)*16; assert 192<=vgprs<=256, f"{sys.argv[1]}: RSRC1 allocates {vgprs} VGPRs (expected 192..256; update GFX1250_KERNEL_DESC VGPR count for 16-VGPR granule)"' $(BUILD)/k_gqa_heads.bin
+
+# Standalone SPX grouped/chunked/TP4 MoE and router kernels.
+$(BUILD)/.grouped_moe: FORCE | $(BUILD)
+	@printf '%s\n' 1 > $@.tmp; cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@
+$(BUILD)/.tp_experts: FORCE | $(BUILD)
+	@if [ "$$(cat $@ 2>/dev/null)" != "$(TP_EXPERTS)" ]; then echo "$(TP_EXPERTS)" > $@; fi
+
+MOE_GROUPED_BINS := \
+	$(BUILD)/k_router_topk4.bin \
+	$(BUILD)/k_router_topk4_prefill.bin \
+	$(BUILD)/t4/k_router_topk4_t4.bin \
+	$(BUILD)/k_moe_group8.bin \
+	$(BUILD)/k_moe_group1.bin \
+	$(BUILD)/k_moe_w4a16.bin \
+	$(BUILD)/k_moe_w4a16_dn.bin \
+	$(BUILD)/k_moe_fold.bin \
+	$(BUILD)/k_moe_gu_swigluoai_mxfp4.bin \
+	$(BUILD)/k_moe_dn_accum_mxfp4.bin \
+	$(BUILD)/k_gemv_mxfp4.bin
+
+CHUNK_MOE_BINS := \
+	$(BUILD)/large/k_moe_group_chunk.bin \
+	$(BUILD)/large/k_moe_fold.bin \
+	$(BUILD)/large/k_moe_w4a16.bin \
+	$(BUILD)/large/k_moe_w4a16_dn.bin
+
+MOE_WMMA_BINS := \
+	$(BUILD)/k_moe_w4a16.bin \
+	$(BUILD)/k_moe_w4a16_dn.bin \
+	$(BUILD)/large/k_moe_w4a16.bin \
+	$(BUILD)/large/k_moe_w4a16_dn.bin
+
+$(BUILD)/k_router_topk4_prefill.bin: kernels/k_router_topk4.asm kernels/prefill.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_PREFILL -f bin $< -o $@
+$(BUILD)/t4/k_router_topk4_t4.bin: kernels/k_router_topk4.asm kernels/prefill.inc | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(T4_MXFP8_FLAGS) -f bin $< -o $@
+$(BUILD)/k_moe_group8.bin: kernels/k_moe_group8.asm $(BUILD)/.tp_experts | $(BUILD)
+	nasm $(MXFP8_FLAGS) $(TP_EXPERT_FLAGS) -f bin $< -o $@
+$(BUILD)/k_moe_group1.bin: kernels/k_moe_group8.asm $(BUILD)/.tp_experts | $(BUILD)
+	nasm $(MXFP8_FLAGS) $(TP_EXPERT_FLAGS) -DSINGLE_ROW -f bin $< -o $@
+$(BUILD)/k_moe_w4a16.bin: kernels/k_moe_w4a16.asm kernels/activation.inc moe_layout.inc $(BUILD)/.tp_experts | $(BUILD)
+	nasm $(MXFP8_FLAGS) $(TP_EXPERT_FLAGS) -f bin $< -o $@
+$(BUILD)/k_moe_w4a16_dn.bin: kernels/k_moe_w4a16.asm kernels/activation.inc moe_layout.inc $(BUILD)/.tp_experts | $(BUILD)
+	nasm $(MXFP8_FLAGS) $(TP_EXPERT_FLAGS) -DDOWN -f bin $< -o $@
+$(BUILD)/k_moe_fold.bin: kernels/k_moe_fold.asm kernels/activation.inc $(BUILD)/.tp_experts | $(BUILD)
+	nasm $(MXFP8_FLAGS) $(TP_EXPERT_FLAGS) -f bin $< -o $@
+
+$(BUILD)/large/k_moe_group_chunk.bin: kernels/k_moe_group_chunk.asm $(BUILD)/.tp_experts | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_MOE $(TP_EXPERT_FLAGS) -f bin $< -o $@
+$(BUILD)/large/k_moe_fold.bin: kernels/k_moe_fold.asm kernels/activation.inc $(BUILD)/.tp_experts | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_MOE $(TP_EXPERT_FLAGS) -f bin $< -o $@
+$(BUILD)/large/k_moe_w4a16.bin: kernels/k_moe_w4a16.asm kernels/activation.inc moe_layout.inc $(BUILD)/.tp_experts | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_MOE $(TP_EXPERT_FLAGS) -f bin $< -o $@
+$(BUILD)/large/k_moe_w4a16_dn.bin: kernels/k_moe_w4a16.asm kernels/activation.inc moe_layout.inc $(BUILD)/.tp_experts | $(BUILD)
+	mkdir -p $(@D)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_MOE $(TP_EXPERT_FLAGS) -DDOWN -f bin $< -o $@
+
+$(BUILD)/safetensors_minimax_moe.o: safetensors_minimax.asm minimax_consts.inc moe_pack.inc moe_layout.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_GROUPED_MOE -w-reloc-rel -w-reloc-abs -w-unknown-warning -I. -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
+$(BUILD)/safetensors_minimax_moe_tpe.o: safetensors_minimax.asm minimax_consts.inc moe_pack.inc moe_layout.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(MXFP8_FLAGS) -DMM_CHUNK_PREFILL -DMM_GROUPED_MOE -DMM_TP_EXPERTS -w-reloc-rel -w-reloc-abs -w-unknown-warning -I. -I$(ROOT)/arch/gfx1250/runtime -f elf64 $< -o $@
+
+.PHONY: chunk-kernels moe-kernels
+chunk-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.tp_experts $(CHUNK_MOE_BINS)
+	@for k in $(CHUNK_MOE_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+
+moe-kernels: $(BUILD)/.spx_tp4 $(BUILD)/.bf16_act $(BUILD)/.grouped_moe $(BUILD)/.tp_experts $(MOE_GROUPED_BINS) chunk-kernels $(BUILD)/safetensors_minimax_moe.o $(BUILD)/safetensors_minimax_moe_tpe.o
+	@for k in $(MOE_GROUPED_BINS); do \
+		test "$$(wc -c < $$k)" -le 4096 || { echo "OVER 4096B: $$k"; exit 1; }; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$k > $$k.verify || { cat $$k.verify; exit 1; }; \
+		tail -n 1 $$k.verify; \
+	done
+	python3 $(ROOT)/toolchain/isa/tests/test_gfx1250_wmma.py $(MOE_WMMA_BINS)
