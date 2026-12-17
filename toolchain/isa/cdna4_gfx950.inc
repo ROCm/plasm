@@ -751,3 +751,38 @@
 %macro C4_ROW16_SUM_F32 2
     C4_ROW16_RED C4_RED_ADD_F32, %1, %2
 %endmacro
+
+; ============================================================================
+; Shared Wave64 Router Helper: Broadcast Canonical Lane-0 Winner & Mask Slot
+; ============================================================================
+; Under exact selection-score ties across lanes, strict-GT XOR bpermute
+; reductions leave different lanes holding different winning expert IDs and
+; unbiased scores. Broadcast lane 0's canonical (win_id, win_score) across
+; the Wave64 and mask only that single slot to neg_inf.
+;
+; Args: v_win_id, v_win_score, s_win_id, s_win_score, v_lane, v_slot_tmp,
+;       v_sel_base, n_slots, v_neg_inf
+; Effects:
+;   - s_win_id    <- lane-0 v_win_id
+;   - s_win_score <- lane-0 v_win_score
+;   - v_win_id    <- s_win_id (uniform across all 64 lanes)
+;   - v_win_score <- s_win_score (uniform across all 64 lanes)
+;   - v[v_sel_base + j] <- v_neg_inf where (v_lane + 64 * j) == s_win_id
+%macro C4_ROUTER_BROADCAST_MASK_WINNER 9
+    C4_HAZ_READLANE
+    C4_V_READFIRSTLANE_B32  %3, R_VSRC(%1)
+    C4_V_READFIRSTLANE_B32  %4, R_VSRC(%2)
+    C4_HAZ_VALU_SGPR
+    C4_V_MOV_B32            %1, %3
+    C4_V_MOV_B32            %2, %4
+    C4_V_MOV_B32            %6, R_VSRC(%5)
+    %assign _cbmw_j 0
+    %rep %8
+    %if _cbmw_j > 0
+    C4_V_ADD_U32            %6, R_IMM(64), %6
+    %endif
+    C4_V_CMP_EQ_U32         %3, %6
+    C4_V_CNDMASK_B32        (%7 + _cbmw_j), R_VSRC(%7 + _cbmw_j), %9
+    %assign _cbmw_j _cbmw_j + 1
+    %endrep
+%endmacro

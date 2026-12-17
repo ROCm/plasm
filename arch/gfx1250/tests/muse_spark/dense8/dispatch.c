@@ -25,7 +25,7 @@ extern Q cb_kern_va[], cb_kv_base[], cb_kv_scale_base[], cb_lamp_ag[], cb_lamp_r
 extern B cb_ws[], *cb_shared_meta, *cb_ep_remap_gpu;
 extern int muse_cb_forward_816b(Args *);
 extern void d3_env(char **);
-U g_n_gpus = 4;
+U g_n_gpus = 4, cb_df_splits = 0, cb_swa_splits = 0;
 Q g_df_embed_tokens[8], g_df_fc[8], g_df_final_norm[8], g_df_hidden_norm[8];
 Q g_df_lm_head[8], g_dflash2_dir, g_embed_tokens_vram[8], g_ep_remap_host;
 Q g_final_norm[8], g_kern_dir, g_lm_head[8], g_prof_step, g_prof_tag, g_vocab_per_gpu;
@@ -107,7 +107,7 @@ static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
     assert(count[g] < 1800);
     Packet *t = &ref[g][count[g]++];
     if (!cb_d3_mode) {
-        assert(k < 93);
+        assert(k < sizes[6]);
         *t = (Packet){.id=k, .kind=kind, .grid=grid, .block=block, .lds=lds, .address=p};
         memcpy(t->data, p, 64);
         return;
@@ -120,7 +120,7 @@ static void inspect(U kind, U g, Q key, B *p, U grid, U block, U lds) {
             if ((cb_d3_mode & (1U<<j)) && t->id == (j < 2 ? 76U : 73U) &&
                 u(p,24) >= 1 && u(p,24) <= 8 && u(p,28) == ncol[j] &&
                 u(p,32) == inner[j] && u(p,36) == splits[j] && !u(p,40)) {
-                assert(k == j+93 && block == splits[j]*32 && grid == ncol[j]/16*block);
+                assert(k == j+sizes[6] && block == splits[j]*32 && grid == ncol[j]/16*block);
                 assert(lds == splits[j]*(3*16*144 + (j < 2 ? 512 : 0)));
                 ++hits[g][j];
                 return;
@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
     d3_env(argv+1);
     if (argc > 1) return cb_d3_mode;
     prepare();
-    assert(sizes[2] == 97);
+    assert(sizes[2] == sizes[6] + 4);
     for (U m = 1; m <= 32; ++m) {
         if (m > 9 && m != 16 && m != 32) continue;
         args.m = m;
