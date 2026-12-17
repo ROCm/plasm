@@ -189,6 +189,13 @@ $(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top
 $(BUILD)/k_cb_%.bin: kernels/k_cb_%.asm muse_batch_consts.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
 
+.PHONY: all objs top_objs kernels test-preempt clean
+
+test-preempt: top_objs
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DMUSE_SERVE_TEST_EXPORTS muse_serve_816b.asm -o muse_serve_816b_test.o
+	cc -O2 -no-pie -Wall -Wextra -Werror -std=c11 $(EXTRA_NASM) test_muse_serve_preempt.c muse_serve_816b_test.o $(TOP_SERVE)/scheduler.o $(TOP_SERVE)/radix_tree.o $(TOP_SERVE)/paged_kv.o -o test_muse_serve_preempt
+	./test_muse_serve_preempt
+
 clean:
-	rm -f $(MUSE_OBJS)
+	rm -f $(MUSE_OBJS) muse_serve_816b_test.o test_muse_serve_preempt
 	rm -rf $(BUILD)
