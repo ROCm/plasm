@@ -38,6 +38,11 @@ extern radix_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
 
+section .data
+align 4
+global sched_max_run
+sched_max_run:   dd 0
+
 section .text
 
 global sched_init
@@ -862,6 +867,41 @@ sched_build_batch:
     cmp     dword [r12 + Scheduler.n_waiting], 0
     je      .pass3_prefill
 
+    cmp     dword [sched_max_run], 0
+    je      .admit_uncapped
+.admit_capped_loop:
+    mov     eax, [r12 + Scheduler.n_active]
+    cmp     eax, [sched_max_run]
+    jae     .pass3_prefill
+    cmp     dword [r12 + Scheduler.n_waiting], 0
+    je      .pass3_prefill
+    ; Pick WAITING request with minimum req_id (strict FIFO, avoids slot starvation)
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    mov     ebx, -1
+    mov     r10, -1
+.mr_scan:
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jae     .mr_done
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_WAITING
+    jne     .mr_next
+    mov     r11, [r8 + SchedReq.req_id]
+    cmp     r11, r10
+    jae     .mr_next
+    mov     r10, r11
+    mov     ebx, r9d
+.mr_next:
+    add     r8, SchedReq_size
+    inc     r9d
+    jmp     .mr_scan
+.mr_done:
+    cmp     ebx, -1
+    je      .pass3_prefill
+    mov     rbp, rbx
+    shl     rbp, 7
+    add     rbp, [r12 + Scheduler.reqs]
+    jmp     .admit_have_slot
+.admit_uncapped:
     xor     ebx, ebx                        ; slot r = 0
 .admit_loop:
     cmp     ebx, [r12 + Scheduler.max_reqs]
@@ -872,6 +912,7 @@ sched_build_batch:
     add     rbp, [r12 + Scheduler.reqs]
     cmp     dword [rbp + SchedReq.state], REQ_STATE_WAITING
     jne     .admit_next
+.admit_have_slot:
 
     ; Ensure at least 1 free page in both pools before admitting (backpressure!)
     mov     rdi, [r12 + Scheduler.full_pool]
@@ -979,6 +1020,8 @@ sched_build_batch:
     add     [r12 + Scheduler.stat_radix_hits], rax
 
 .admit_next:
+    cmp     dword [sched_max_run], 0
+    jne     .admit_capped_loop
     inc     ebx
     jmp     .admit_loop
 
