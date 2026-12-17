@@ -211,9 +211,30 @@ def _bucket_body(
     tt = gl.arange(0, MAX_TILES * BLOCK_M, layout=L1)
     gl.store(TileTok + tt, gl.full([MAX_TILES * BLOCK_M], -1, gl.int32, L1))
     gl.barrier()
-    for p0 in range(0, S * TOPK, 32 * num_warps):
+    _bucket_picks(TopkId, Rank, Off, TokSlot, TileTok, S, my_rank, 0, S * TOPK, TOPK, N_LOCAL, RB, num_warps)
+
+
+@gluon.jit
+def _bucket_picks(
+    TopkId,
+    Rank,
+    Off,
+    TokSlot,
+    TileTok,
+    S,
+    my_rank,
+    p_lo,
+    p_hi,
+    TOPK: gl.constexpr,
+    N_LOCAL: gl.constexpr,
+    RB: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """Picks [p_lo, p_hi): slot = Off[block, expert] + rank -> TokSlot, TileTok (any workgroup, any range)."""
+    L1: gl.constexpr = gl.BlockedLayout([1], [32], [num_warps], [0])
+    for p0 in range(p_lo, p_hi, 32 * num_warps):
         p = p0 + gl.arange(0, 32 * num_warps, layout=L1)
-        pm = p < S * TOPK
+        pm = (p < p_hi) & (p < S * TOPK)
         e = gl.load(TopkId + p, mask=pm, other=-1) - my_rank * N_LOCAL
         loc = pm & (e >= 0) & (e < N_LOCAL)
         t = p // TOPK
@@ -221,3 +242,113 @@ def _bucket_body(
         slot = gl.where(loc, sb + gl.load(Rank + p, mask=loc, other=0), -1)
         gl.store(TokSlot + p, slot, mask=pm)
         gl.store(TileTok + slot, t, mask=loc)
+
+
+@gluon.jit
+def _bucket_bases(
+    TopkId,
+    Rank,
+    Hist,
+    Off,
+    TokSlot,
+    TileE,
+    TileTok,
+    Meta,
+    S,
+    my_rank,
+    TOPK: gl.constexpr,
+    N_LOCAL: gl.constexpr,
+    RB: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    MAX_TILES: gl.constexpr,
+    MAX_BLOCKS: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """Phase A of _bucket_body: Off, TileE, Meta (one workgroup). Phase B is _bucket_picks."""
+    LH: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+    ex = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LH))
+    bi = gl.arange(0, MAX_BLOCKS, layout=gl.SliceLayout(1, LH))
+    nblk = (S + RB - 1) // RB
+    hist = gl.load(Hist + bi[:, None] * N_LOCAL + ex[None, :], mask=(bi < nblk)[:, None], other=0)
+    cnt = gl.sum(hist, axis=0)
+    tiles = (cnt + BLOCK_M - 1) // BLOCK_M
+    LE: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+    tj = gl.convert_layout(tiles, gl.SliceLayout(0, LE))
+    ei = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(1, LE))
+    ej = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LE))
+    base = gl.convert_layout(gl.sum(gl.where(ej[None, :] < ei[:, None], tj[None, :], 0), axis=1), gl.SliceLayout(0, LH))
+    n_tiles = gl.sum(tiles, axis=0)
+    gl.store(Meta, n_tiles)
+    # first slot of block b's picks of expert e: an exclusive scan over the blocks, each thread holding whole
+    # columns (a scan along a thread's own registers; gfx1250 Gluon has no scan across lanes for this shape)
+    LC: gl.constexpr = gl.BlockedLayout([MAX_BLOCKS, 1], [1, 32], [1, num_warps], [0, 1])
+    hc = gl.convert_layout(hist, LC)
+    excl = gl.associative_scan(hc, 0, _add) - hc
+    bc = gl.arange(0, MAX_BLOCKS, layout=gl.SliceLayout(1, LC))
+    ec = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LC))
+    first = excl + gl.convert_layout(base * BLOCK_M, gl.SliceLayout(0, LC))[None, :]
+    gl.store(Off + bc[:, None] * N_LOCAL + ec[None, :], first, mask=(bc < nblk)[:, None])
+    LT: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+    ti = gl.arange(0, MAX_TILES, layout=gl.SliceLayout(1, LT))
+    be = gl.convert_layout(base + tiles, gl.SliceLayout(0, LT))
+    gl.store(TileE + ti, gl.sum((be[None, :] <= ti[:, None]).to(gl.int32), axis=1), mask=ti < n_tiles)
+
+
+@gluon.jit
+def _bucket_block(
+    TopkId,
+    Rank,
+    Hist,
+    TokSlot,
+    TileE,
+    TileTok,
+    Meta,
+    S,
+    my_rank,
+    b,
+    TOPK: gl.constexpr,
+    N_LOCAL: gl.constexpr,
+    RB: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    MAX_TILES: gl.constexpr,
+    MAX_BLOCKS: gl.constexpr,
+    num_warps: gl.constexpr,
+):
+    """Bucketing of block b's picks without a separate Off pass (a persistent kernel's workgroup a block): the
+    expert tile bases from all the blocks' histograms (recomputed by each workgroup: 16 KB), block b's first
+    slot of each expert = base + its picks in blocks before b, then block b's picks' slots. Block 0 also writes
+    Meta and TileE. TileTok must be pre-filled with -1."""
+    LH: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+    ex = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LH))
+    bi = gl.arange(0, MAX_BLOCKS, layout=gl.SliceLayout(1, LH))
+    nblk = (S + RB - 1) // RB
+    hist = gl.load(Hist + bi[:, None] * N_LOCAL + ex[None, :], mask=(bi < nblk)[:, None], other=0, cache_modifier=".cg")
+    cnt = gl.sum(hist, axis=0)
+    before = gl.sum(gl.where((bi < b)[:, None], hist, 0), axis=0)
+    tiles = (cnt + BLOCK_M - 1) // BLOCK_M
+    LE: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+    tj = gl.convert_layout(tiles, gl.SliceLayout(0, LE))
+    ei = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(1, LE))
+    ej = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LE))
+    base = gl.convert_layout(gl.sum(gl.where(ej[None, :] < ei[:, None], tj[None, :], 0), axis=1), gl.SliceLayout(0, LH))
+    first = base * BLOCK_M + before  # block b's first slot of each expert
+    if b == 0:
+        n_tiles = gl.sum(tiles, axis=0)
+        gl.store(Meta, n_tiles)
+        LT: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+        ti = gl.arange(0, MAX_TILES, layout=gl.SliceLayout(1, LT))
+        be = gl.convert_layout(base + tiles, gl.SliceLayout(0, LT))
+        gl.store(TileE + ti, gl.sum((be[None, :] <= ti[:, None]).to(gl.int32), axis=1), mask=ti < n_tiles)
+    P: gl.constexpr = RB * TOPK
+    LP: gl.constexpr = gl.BlockedLayout([1, N_LOCAL // 32], [1, 32], [num_warps, 1], [1, 0])
+    pp = gl.arange(0, P, layout=gl.SliceLayout(1, LP))
+    epp = gl.arange(0, N_LOCAL, layout=gl.SliceLayout(0, LP))
+    p = b * P + pp
+    pm = p < S * TOPK
+    e = gl.load(TopkId + p, mask=pm, other=-1) - my_rank * N_LOCAL
+    loc = pm & (e >= 0) & (e < N_LOCAL)
+    fe = gl.convert_layout(first, gl.SliceLayout(0, LP))
+    sb = gl.sum(gl.where(e[:, None] == epp[None, :], fe[None, :], 0), axis=1)
+    slot = gl.where(loc, sb + gl.load(Rank + p, mask=loc, other=0), -1)
+    gl.store(TokSlot + p, slot, mask=pm)
+    gl.store(TileTok + slot, p // TOPK, mask=loc)

@@ -28,8 +28,25 @@ def _ergo_ag_consume(
 ):
     pid = gl.program_id(0)
     NC: gl.constexpr = H // CH
-    t = (pid // NC).to(gl.int64)
-    c0 = (pid % NC) * CH
+    _ag_item(XG, XOut, XQ, XS, (pid // NC).to(gl.int64), (pid % NC) * CH, H, CH, MX, num_warps)
+
+
+@gluon.jit
+def _ag_item(
+    XG,
+    XOut,
+    XQ,
+    XS,
+    t,
+    c0,
+    H: gl.constexpr,
+    CH: gl.constexpr,
+    MX: gl.constexpr,
+    num_warps: gl.constexpr,
+    WT_RESET: gl.constexpr = True,
+):
+    """Row t, columns [c0, c0 + CH): poll, re-arm, clean bf16 (+ MXFP8) copy. WT_RESET False: plain re-arm stores,
+    for a caller that issues a device-scope release (writes L2 back) before anyone pushes again."""
     NB: gl.constexpr = CH // 32
     # 8 contiguous columns a lane (16 B), 4 lanes a 32-column scale block, 8 blocks a warp
     L2: gl.constexpr = gl.BlockedLayout([1, 8], [8, 4], [num_warps, 1], [1, 0])
@@ -43,7 +60,12 @@ def _ergo_ag_consume(
     while pending != 0:
         bits = gl.load(XG + off, cache_modifier=".cv", volatile=True)
         pending = gl.max(gl.max((bits == SENT).to(gl.int32), axis=1), axis=0)
-    gl.store(XG + off, gl.full([NB, 32], SENT, gl.int16, L2), cache_modifier=".wt")  # write-through: see boundary.py
+    if WT_RESET:
+        gl.store(
+            XG + off, gl.full([NB, 32], SENT, gl.int16, L2), cache_modifier=".wt"
+        )  # write-through: see boundary.py
+    else:
+        gl.store(XG + off, gl.full([NB, 32], SENT, gl.int16, L2))
     x = bits.to(gl.bfloat16, bitcast=True)
     gl.store(XOut + off, x)
     if MX:

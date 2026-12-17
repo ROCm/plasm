@@ -129,7 +129,13 @@ Fusion: a one-launch router (route_fused.py: logits GEMM + top-k + bucketing cha
 counters) is correct but slower, 54 / 132 us against 24 us for three launches: last-arriver handoffs
 serialize the latency-bound tails onto a few workgroups. Per GPU a layer is ~15 launches (~1.6 us each,
 ~1.5 ms a step); the glue kernels (all-gather consumes, boundaries, routing, combine) are ~58 us a layer.
-Fusing them pays only with all workgroups kept busy across phases (persistent kernel, grid barriers).
+A persistent version (moe_front.py: all-gather consume + router + top-k + bucketing, 256 workgroups, phases
+split by grid barriers, every phase spread over all workgroups) is correct but also slower, ~76 us against
+~36 us: a cross-XCD grid barrier costs ~7 us on MI455X (an empty 256-workgroup kernel 1.6 us, with 1 / 4 / 16
+barriers 8.3 / 29.7 / 115 us), against ~1.6 us for a kernel boundary, whatever the barrier's shape (flat or per
+XCD, relaxed spins). So on this machine: fuse epilogues (done: QKV norm/RoPE/KV, RS push, SwiGLU), merge
+independent kernels into one launch without a barrier (router GEMM with shared up; top-k with shared down),
+and use dataflow flags per item instead of grid barriers in any persistent kernel.
 
 ## Expert GEMM design
 

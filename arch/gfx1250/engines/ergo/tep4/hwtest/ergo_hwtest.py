@@ -1336,6 +1336,83 @@ def test_spec(a, rng, n_req=16, gamma=8, seed=4242):
     return bool(ok)
 
 
+def test_moe_front(a, rng, block_m=32, S=448, rank=2, nwg=256):
+    """MoE sublayer front end in one persistent launch (moe_front.py): all-gather consume + MXFP8, router GEMM,
+    top-k, bucketing, phases separated by grid barriers. Checks every output against numpy (bit-exact x / MXFP8,
+    exact routing tables) and that the inbox is re-armed."""
+    kname = f"ergo_moe_front_m{block_m}"
+    E, MAXT = 256, 256
+    xb = bf16_sanitize(bf16_encode(rng.standard_normal((S, H))))
+    g = bf16_encode(rng.standard_normal((E, H)) / math.sqrt(H) * 2)
+    bias = (rng.standard_normal(E) * 0.1).astype(np.float32)
+    scale = 2.8284271247461903
+    sp = Spec(a.work, kname)
+    sp.buf("xg", xb)
+    sp.buf("xo", nbytes=S * H * 2, fill=0x7F)
+    sp.buf("xq", nbytes=S * H, fill=0x7F)
+    sp.buf("xs", nbytes=S * H // 32, fill=0x7F)
+    sp.buf("g", g)
+    sp.buf("bias", bias)
+    for n_, sz in (
+        ("tid", S * TOPK * 4),
+        ("tw", S * TOPK * 4),
+        ("slot", S * TOPK * 4),
+        ("te", MAXT * 4),
+        ("rank", S * TOPK * 4),
+    ):
+        sp.buf(n_, nbytes=sz, fill=0x7F)
+    sp.buf("tt", nbytes=MAXT * block_m * 4, fill=0x7F)
+    sp.buf("meta", nbytes=4)
+    sp.buf("hist", nbytes=64 * 64 * 4)
+    sp.buf("off", nbytes=64 * 64 * 4)
+    sp.buf("part", nbytes=-(-S // 64) * 4 * 8 * 64 * 64 * 4)
+    sp.buf("bar", nbytes=128)
+    args = {"XG": "xg", "XOut": "xo", "XQ": "xq", "XS": "xs", "W": "g", "Bias": "bias", "TopkId": "tid", "TopkW": "tw"}
+    args.update({"Rank": "rank", "Hist": "hist", "Off": "off", "TokSlot": "slot", "TileE": "te", "TileTok": "tt"})
+    args.update({"Meta": "meta", "Part": "part", "Bar": "bar", "M": S, "my_rank": rank, "scale": scale})
+    sp.dispatch(kname, a.build, [nwg], args)
+    for n_, dt, sh in (
+        ("xg", np.uint16, (S, H)),
+        ("xo", np.uint16, (S, H)),
+        ("xq", np.uint8, (S, H)),
+        ("xs", np.uint8, (S, H // 32)),
+        ("tid", np.int32, (S, TOPK)),
+        ("tw", np.float32, (S, TOPK)),
+        ("slot", np.int32, (S, TOPK)),
+        ("te", np.int32, (MAXT,)),
+        ("tt", np.int32, (MAXT * block_m,)),
+        ("meta", np.int32, (1,)),
+        ("bar", np.int32, (32,)),
+    ):
+        sp.dump(n_, dt, sh)
+    out = sp.run(a.krun, a.dry_run)
+    if out is None:
+        return True
+    q, e = mxfp8_quant(bf16_decode(xb))
+    okx = (
+        np.array_equal(out["xo"], xb)
+        and bool((out["xg"] == SENT).all())
+        and np.array_equal(out["xq"], q)
+        and np.array_equal(out["xs"], e)
+    )
+    print(f"  {'PASS' if okx else 'FAIL'} P0: clean bf16 x, MXFP8 codes and scales bit-exact, inbox re-armed")
+    ids, w, slot, te, tt = route_ref(
+        (bf16_decode(xb) @ bf16_decode(g).T).astype(np.float32), bias.astype(np.float64), scale, rank, block_m
+    )
+    nt = len(te)
+    ok_ids = np.array_equal(out["tid"], ids) and np.array_equal(out["tw"].astype(np.float64), w)
+    ok_tab = (
+        int(out["meta"][0]) == nt
+        and np.array_equal(out["slot"], slot)
+        and np.array_equal(out["te"][:nt], te)
+        and np.array_equal(out["tt"][: nt * block_m], tt)
+    )
+    print(
+        f"  {'PASS' if ok_ids else 'FAIL'} P1-P2: top-8 ids and weights; {'PASS' if ok_tab else 'FAIL'} P3: tile tables ({nt} tiles of {block_m}); barrier generation {out['bar'][0]}, counters left {int(out['bar'][1:10].sum())}"
+    )
+    return bool(okx and ok_ids and ok_tab)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--build", default=str(TEP4 / "build"), help="directory with <kernel>.bin and krun")
@@ -1343,7 +1420,7 @@ def main():
     ap.add_argument(
         "--only",
         default="moe,boundary,attn,swa,dense,router,qkv,ag,embed,spec",
-        help="comma list of moe, boundary, attn, swa, dense, router, qkv, ag, embed, spec (checks) and perf_moe, perf_attn, perf_dense (timing only)",
+        help="comma list of moe, boundary, attn, swa, dense, router, qkv, ag, embed, spec (checks; front: the experimental persistent MoE front end, build_route.py --front) and perf_moe, perf_attn, perf_dense (timing only)",
     )
     ap.add_argument("--rows", type=int, default=448, help="perf_moe: verify rows a step (c x 7)")
     ap.add_argument("--seqs", type=int, default=64, help="perf_attn: sequences (a multiple of 16)")
@@ -1381,6 +1458,10 @@ def main():
         for bmr in (16, 32):
             print(f"[router + route m{bmr}]")
             results[f"router_m{bmr}"] = test_router(a, rng, bmr)
+    if "front" in want:
+        for bmf in (16, 32):
+            print(f"[MoE front end, one persistent launch, m{bmf}]")
+            results[f"front_m{bmf}"] = test_moe_front(a, rng, bmf)
     if "spec" in want:
         print("[DSpark verify sampling, 4 vocab shards]")
         results["spec"] = test_spec(a, rng)
