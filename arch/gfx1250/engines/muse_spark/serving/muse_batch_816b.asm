@@ -212,6 +212,10 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_GQA_EXTEND_FP8       CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_DF_CTX_KV_GEMM_BATCHED CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_DF_QKV_ROPE_RING_BATCHED CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -420,6 +424,9 @@ s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
 s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
 s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
+%ifdef MS_SPX_TP4
+s_env_df_ctx_batch: db 'PLASM_DF_CTX_KV_BATCHED=',0
+%endif
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -443,6 +450,8 @@ kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
 kn_gqa_decode_shkv_fp8: db 'k_cb_gqa_decode_shkv_fp8.bin',0
 kn_gqa_merge_par_bf16:  db 'k_cb_gqa_splitkv_merge_par_bf16.bin',0
 kn_gqa_extend_fp8:      db 'k_cb_gqa_extend_fp8.bin',0
+kn_df_ctx_gemm_b:   db 'k_cb_df_ctx_kv_gemm_fp8_batched.bin',0
+kn_df_rope_ring_b:  db 'k_cb_df_qkv_rope_ring_batched.bin',0
 %endif
 
 cb_kname_tbl:
@@ -474,6 +483,7 @@ cb_kname_tbl:
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
     dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16, kn_gqa_extend_fp8
+    dq kn_df_ctx_gemm_b, kn_df_rope_ring_b
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -502,6 +512,9 @@ cb_kv_scale_base:   resq CB_MAX_GPUS ; 248 MiB/GPU FP8 KV scale pool (62L x 2 x 
 cb_fp8_kv_enabled:  resd 1           ; 1 = OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV
 cb_ssq_slot:        resd 1           ; 3-slot ring (0..2) for 4-WG L2 Lamport sum_sq exchange
 cb_4wg_enabled:     resd 1           ; 1 (default on TP4) = fused 1-hop AR/AG collectives (PLASM_CB_4WG=0 to disable)
+%ifdef MS_SPX_TP4
+cb_df_ctx_batch_en: resd 1           ; 1 (default on TP4) = batched 5L DFlash2 ctx KV (PLASM_DF_CTX_KV_BATCHED=0 to disable)
+%endif
 cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 MiB)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
@@ -1054,6 +1067,7 @@ cb_parse_fp8_kv_env:
 %ifdef MS_SPX_TP4
     mov     dword [cb_desc_vram_on], 1          ; default ON on TP4 (PLASM_CB_DESC_VRAM=0 to disable)
     mov     dword [cb_p7s_swa_on], 0            ; opt-in on TP4 (PLASM_CB_P7S_SWA=1 to enable; L2-resident SWA prefers 16-split zero-barrier)
+    mov     dword [cb_df_ctx_batch_en], 1       ; default ON on TP4 (PLASM_DF_CTX_KV_BATCHED=0 to disable)
 %else
     mov     dword [cb_desc_vram_on], 0
     mov     dword [cb_p7s_swa_on], 0
@@ -1155,7 +1169,7 @@ cb_parse_fp8_kv_env:
     je      .env_p7s_swa_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_df_ctx_b
     inc     r8d
     jmp     .env_p7s_swa_cmp
 .env_p7s_swa_match:
@@ -1165,6 +1179,33 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_p7s_swa_set:
     mov     [cb_p7s_swa_on], eax
+    jmp     .env_next
+.env_chk_df_ctx_b:
+%ifdef MS_SPX_TP4
+    lea     rdx, [s_env_df_ctx_batch]
+    xor     r8d, r8d
+.env_df_ctx_b_cmp:
+    cmp     r8d, 24
+    je      .env_df_ctx_b_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_df_ctx_b_cmp
+.env_df_ctx_b_match:
+    cmp     byte [rsi + 24], '0'
+    jne     .env_df_ctx_b_chk1
+    cmp     byte [rsi + 25], 0
+    jne     .env_next
+    mov     dword [cb_df_ctx_batch_en], 0
+    jmp     .env_next
+.env_df_ctx_b_chk1:
+    cmp     byte [rsi + 24], '1'
+    jne     .env_next
+    cmp     byte [rsi + 25], 0
+    jne     .env_next
+    mov     dword [cb_df_ctx_batch_en], 1
+%endif
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -7430,6 +7471,183 @@ muse_cb_dflash2_step:
     mov     r9d, 32
     call    kfd_mgpu_enqueue
 .ctx_hn_done:
+
+%ifdef MS_SPX_TP4
+%if (DF_N_LAYER != 5) || (DF_KV_PER_GPU != 2) || (DF_KV_DIM_PER_GPU != 256) || (DF_HIDDEN != 8192) || (CB_DF_RING_STRIDE != 0x100000) || (DF_SLIDING_WINDOW != 2048)
+    %error "Batched DFlash2 ctx KV geometry mismatch"
+%endif
+    ; Batched 5-layer DFlash2 context KV (TP4, FP8 weights, 1 <= n_ctx <= 8):
+    ; replaces 5x GEMM + 5x RoPE/KV with 1x batched GEMM + 1x batched RoPE/KV per GPU.
+    cmp     dword [cb_df_ctx_batch_en], 0
+    je      .ctx_l_serial
+    cmp     dword [g_n_gpus], 4
+    jne     .ctx_l_serial
+    test    r13d, r13d
+    jz      .ctx_l_serial
+    mov     eax, [rsp + 8]          ; n_ctx
+    test    eax, eax
+    jle     .ctx_l_serial
+    cmp     eax, 8
+    ja      .ctx_l_serial
+    cmp     qword [cb_df_kv_base + rbx*8], 0
+    je      .ctx_l_serial
+
+    ; Verify all 5 layers have FP8 weight + scale pointers before taking batched path
+    xor     r14d, r14d
+.d1_chk_l:
+    cmp     r14d, DF_N_LAYER
+    jge     .d1_go
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 1
+    call    df_get_l_fp8
+    test    rax, rax
+    jz      .ctx_l_serial
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 1
+    call    df_get_l_sc
+    test    rax, rax
+    jz      .ctx_l_serial
+    inc     r14d
+    jmp     .d1_chk_l
+
+.d1_go:
+    ; 1. Build 640 B (5 x 128 B) table and enqueue k_cb_df_ctx_kv_gemm_fp8_batched (320x32, LDS=34560)
+    mov     edi, ebx
+    mov     esi, 640
+    call    cb_alloc_ka
+    mov     r12, rax
+    mov     rdi, r12
+    xor     eax, eax
+    mov     ecx, 80
+    rep     stosq
+
+    xor     r14d, r14d
+.d1_ck77_fill:
+    cmp     r14d, DF_N_LAYER
+    jge     .d1_ck77_enq
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 1
+    call    df_get_l_fp8
+    lea     r15, [rax + (DF_Q_DIM_PER_GPU * DF_HIDDEN)]
+    mov     edi, ebx
+    mov     esi, r14d
+    mov     edx, 1
+    call    df_get_l_sc
+    lea     rcx, [rax + (DF_Q_DIM_PER_GPU * 4)]
+
+    mov     r8, r14
+    shl     r8, 7                   ; il * 128
+    add     r8, r12
+
+    mov     rdx, r14
+    shl     rdx, 14                 ; il * 16384 (C_PITCH = 8 * 512 * 4)
+    add     rdx, [rbp + CbGpuWs.df_qkv_out]
+    mov     [r8 + 0x00], rdx        ; C_out[il]
+    mov     rdx, [rbp + CbGpuWs.df_ctx_taps]
+    mov     [r8 + 0x08], rdx        ; A
+    mov     [r8 + 0x10], r15        ; B[il]
+    mov     edx, [rsp + 8]
+    mov     [r8 + 0x18], edx        ; M = n_ctx (1..8)
+    mov     dword [r8 + 0x1C], (2 * DF_KV_DIM_PER_GPU) ; N = 512
+    mov     dword [r8 + 0x20], DF_HIDDEN               ; K = 8192
+    mov     dword [r8 + 0x24], 8                       ; split_k = 8
+    ; +0x28 flags = 0 (F32 out), +0x2C pad = 0
+    mov     [r8 + 0x30], rcx        ; scale_B[il]
+    mov     rdx, [rbp + CbGpuWs.df_ctx_taps]
+    add     rdx, CB_DFP8_ACT_SC_OFF
+    mov     [r8 + 0x38], rdx        ; scale_A
+    mov     rdx, r14
+    shl     rdx, 17                 ; il * 131072 (SK_PITCH = 8 * 8 * 512 * 4)
+    add     rdx, [rbp + CbGpuWs.sk_partials]
+    mov     [r8 + 0x40], rdx        ; sk_partials[il]
+    mov     rdx, r14
+    shl     rdx, 6                  ; il * 64 (TD_PITCH = 64 B, 8 u32 self-resetting)
+    add     rdx, [rbp + CbGpuWs.sk_tile_done]
+    mov     [r8 + 0x48], rdx        ; tile_done[il]
+
+    inc     r14d
+    jmp     .d1_ck77_fill
+
+.d1_ck77_enq:
+    mov     edi, ebx
+    mov     esi, CK_DF_CTX_KV_GEMM_BATCHED
+    call    cb_get_kern
+    mov     edi, ebx
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, (320 * 32)         ; 320 WGs x 32 threads
+    mov     r8d, 32
+    mov     r9d, 34560              ; LDS = 34560 B
+    call    kfd_mgpu_enqueue
+
+    ; 2. Build 640 B (5 x 128 B) table and enqueue k_cb_df_qkv_rope_ring_batched (160x32, LDS=0)
+    mov     edi, ebx
+    mov     esi, 640
+    call    cb_alloc_ka
+    mov     r12, rax
+    mov     rdi, r12
+    xor     eax, eax
+    mov     ecx, 80
+    rep     stosq
+
+    xor     r14d, r14d
+.d1_rope_fill:
+    cmp     r14d, DF_N_LAYER
+    jge     .d1_rope_enq
+    mov     edi, ebx
+    mov     esi, r14d
+    call    df_st_get_layer
+    mov     r15, rax
+
+    mov     r8, r14
+    shl     r8, 7                   ; il * 128
+    add     r8, r12
+
+    ; +0x00 out_q = 0
+    mov     r9, [cb_df_kv_base + rbx*8]
+    imul    r10, r14, CB_DF_LAYER_BYTES
+    add     r9, r10
+    mov     [r8 + 0x08], r9         ; out_k[il]
+    add     r9, CB_DF_HALF_BYTES
+    mov     [r8 + 0x10], r9         ; out_v[il]
+    mov     rdx, r14
+    shl     rdx, 14                 ; il * 16384 (matches C_out[il])
+    add     rdx, [rbp + CbGpuWs.df_qkv_out]
+    mov     [r8 + 0x18], rdx        ; qkv_in[il]
+    ; +0x20 q_norm = 0
+    mov     rdx, [r15 + DFlashLayer.k_norm]
+    mov     [r8 + 0x28], rdx        ; k_norm[il]
+    mov     rdx, [rsp + 32]
+    add     rdx, CB_SM_DF_CTX_META
+    mov     [r8 + 0x30], rdx        ; meta_ptr
+    mov     ecx, [rsp + 8]
+    mov     [r8 + 0x38], ecx        ; M = n_ctx
+    ; +0x3C n_q = 0 (mode 0)
+    mov     dword [r8 + 0x40], DF_KV_PER_GPU
+    mov     dword [r8 + 0x44], CB_DF_RING_STRIDE
+    ; +0x48..+0x7F = 0
+
+    inc     r14d
+    jmp     .d1_rope_fill
+
+.d1_rope_enq:
+    mov     edi, ebx
+    mov     esi, CK_DF_QKV_ROPE_RING_BATCHED
+    call    cb_get_kern
+    mov     edi, ebx
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, (160 * 32)         ; 160 WGs x 32 threads
+    mov     r8d, 32
+    xor     r9d, r9d                ; LDS = 0
+    call    kfd_mgpu_enqueue
+    jmp     .ctx_kv_next_g
+
+.ctx_l_serial:
+%endif
 
     ; For each DFlash2 layer il = 0..4: kv_proj + k_cb_df_qkv_rope_ring (mode=0)
     xor     r14d, r14d
