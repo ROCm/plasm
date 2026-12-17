@@ -198,6 +198,10 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_MOE_DN_PERSIST_TK512 CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_GEMM_BF16_BIG_AB     CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_GEMM_BF16_BIG_AB_RS  CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -420,6 +424,8 @@ kn_cb_38:           db 'k_lmhead_softcap_argmax.bin',0
 %ifdef MS_SPX_TP4
 kn_moe_gu_tk512:    db 'k_cb_moe_gu_mxfp4_persist_tk512.bin',0
 kn_moe_dn_tk512:    db 'k_cb_moe_dn_mxfp4_persist_tk512.bin',0
+kn_gemm_bf16_big_ab:    db 'k_cb_gemm_bf16_big_ab.bin',0
+kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
 %endif
 
 cb_kname_tbl:
@@ -449,7 +455,7 @@ cb_kname_tbl:
     dq kn_cb_32, kn_cb_33, kn_cb_34, kn_cb_35
     dq kn_cb_36, kn_cb_37, kn_cb_38
 %ifdef MS_SPX_TP4
-    dq kn_moe_gu_tk512, kn_moe_dn_tk512
+    dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -1788,7 +1794,16 @@ cb_disp_gemm_bf16_opt:
     cmp     dword [rsp + 8], 128
     jb      .tp4_non_ab
     cmp     dword [rsp + 12], 0
-    je      .use_m64_ab
+    jne     .tp4_chk_o
+    ; Large-M F32 GEMM (M>=896, N>=4096, N%128==0): 128x128 4-wave BIG_AB (>=256 WGs on 256 CUs, sk=1, bit-exact)
+    cmp     ecx, 896
+    jb      .use_m64_ab
+    cmp     dword [rsp + 4], 4096
+    jb      .use_m64_ab
+    test    dword [rsp + 4], 127
+    jnz     .use_m64_ab
+    jmp     .use_big_ab
+.tp4_chk_o:
     cmp     ecx, 192
     ja      .tp4_non_ab
     cmp     dword [rsp + 4], 8192
@@ -1803,6 +1818,15 @@ cb_disp_gemm_bf16_opt:
     cmp     ecx, 256
     jae     .use_m64_n128
     jmp     .use_m64_n64
+.use_big_ab:
+    mov     dword [rsp + 24], 6
+    add     ecx, 127
+    shr     ecx, 7                  ; m_tiles = (M + 127) >> 7
+    mov     edx, [rsp + 4]
+    shr     edx, 7                  ; n_tiles = N >> 7 (N % 128 == 0)
+    imul    ecx, edx
+    mov     [rsp + 20], ecx         ; base_wgs
+    jmp     .wgs_ready
 .use_m16_ab:
     mov     dword [rsp + 24], 5
     add     ecx, 15
@@ -1873,9 +1897,11 @@ cb_disp_gemm_bf16_opt:
     mov     ebp, eax                ; ebp = total_elems = M * N
 %ifdef MS_SPX_TP4
     ; Cold HBM4 optimal target on 256-CU gfx1250 SPX: target >= 512 WGs (capped at sk <= 8)
-    ; Saturates all 256 CUs at M=8..256 (4.1x faster cold qkvg, 2.5x o_proj/rtr_pexp!)
-    ; while large-M (M>=512) naturally stays sk=1 with zero reduce overhead!
+    ; For 4-wave BIG_AB (mode 6), target >= 128 WGs (= 512 waves = 2 waves/CU -> sk=1 at M>=512!)
     mov     r10d, 512
+    cmp     dword [rsp + 24], 6
+    jne     .sk_try
+    mov     r10d, 128
 %else
     mov     r10d, 96
     cmp     dword [rsp + 24], 2
@@ -1952,6 +1978,9 @@ cb_disp_gemm_bf16_opt:
     je      .got_kid
     mov     esi, CK_GEMM_BF16_M64_AB
     cmp     dword [rsp + 24], 4
+    je      .got_kid
+    mov     esi, CK_GEMM_BF16_BIG_AB
+    cmp     dword [rsp + 24], 6
     je      .got_kid
     mov     esi, CK_GEMM_BF16_M16_AB
     cmp     dword [rsp + 16], 1
@@ -2053,6 +2082,8 @@ cb_disp_gemm_bf16_opt:
     ; grid_x = base_wgs * sk * block_x (32 for AB, 64 for M64_N64, 128 otherwise)
     mov     ecx, [rsp + 20]
     imul    ecx, [rsp + 16]
+    cmp     dword [rsp + 24], 6
+    je      .enq_big_ab
     cmp     dword [rsp + 24], 5
     je      .enq_m16_ab
     cmp     dword [rsp + 24], 4
@@ -2063,6 +2094,11 @@ cb_disp_gemm_bf16_opt:
     shl     ecx, 7
     mov     r8d, 128
     mov     r9d, 55296
+    jmp     .enq_do
+.enq_big_ab:
+    shl     ecx, 7
+    mov     r8d, 128
+    mov     r9d, 110592
     jmp     .enq_do
 .enq_m16_ab:
     shl     ecx, 5
@@ -4189,7 +4225,7 @@ muse_cb_forward_816b:
 
     ; --- Stage A: Input Norm + QKVG + RoPE/PagedKV + Mixed-Batch GQA + Fused O-Proj+PushRS ---
 %ifdef MS_SPX_TP4
-    cmp     dword [rsp + 8], 193
+    cmp     dword [rsp + 8], 128
     jae     .a_need_rs_slot
     cmp     dword [rsp + 8], 32
     ja      .a_no_rs_slot
@@ -4876,13 +4912,19 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
     cmp     dword [rsp + 8], 32
     jbe     .a5_tp4_m16_bcast
-    cmp     dword [rsp + 8], 193
+    cmp     dword [rsp + 8], 128
 %else
     cmp     dword [rsp + 8], 48
 %endif
     jb      .a5_std
     mov     edi, ebx
+%ifdef MS_SPX_TP4
+    mov     esi, CK_GEMM_BF16_BIG_AB_RS
+    cmp     dword [rsp + 8], 512
+    jae     .a5_rs_got_kid
+%endif
     mov     esi, CK_GEMM_BF16_M64_AB_RS
+.a5_rs_got_kid:
     call    cb_get_kern
     mov     r15, rax
 
@@ -4915,6 +4957,22 @@ muse_cb_forward_816b:
     mov     [rax + 0x74], edx       ; rs_slot_off
     mov     qword [rax + 0x78], 0
 
+%ifdef MS_SPX_TP4
+    cmp     dword [rsp + 8], 512
+    jb      .a5_rs_m64_enq
+    ; BIG_AB_RS: grid_x = ((M + 127) >> 7) * (8192 / 128) * 128 = m_tiles * 64 * 128 = m_tiles << 13
+    add     ecx, 127
+    shr     ecx, 7
+    shl     ecx, 13
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 128
+    mov     r9d, 110592
+    call    kfd_mgpu_enqueue
+    jmp     .a5_done
+.a5_rs_m64_enq:
+%endif
     ; grid_x = ((M + 63) >> 6) * (8192 / 64) * 32 = m_tiles * 128 WGs * 32 threads = m_tiles << 12
     add     ecx, 63
     shr     ecx, 6
@@ -5042,7 +5100,7 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
     cmp     edi, 32
     jbe     .a6_tp4_1hop_nopush
-    cmp     edi, 193
+    cmp     edi, 128
 %else
     cmp     edi, 48
 %endif
@@ -5956,7 +6014,9 @@ muse_cb_forward_816b:
 %ifdef MS_SPX_TP4
     cmp     dword [rsp + 8], 64
     jbe     .d2_tp4_m16
-    ; M >= 65: Triple-buffered TDM A+B M64_N64_AB (n_tiles=32) + sk=8 (M=65..256) / sk=1 (M>=257)
+    cmp     dword [rsp + 8], 896
+    jae     .d2_tp4_big
+    ; M = 65..511: Triple-buffered TDM A+B M64_N64_AB (n_tiles=32) + sk=8 (M=65..256) / sk=1 (M>=257)
     mov     r13d, 1
     cmp     dword [rsp + 8], 256
     ja      .d2_tp4_sk_ok
@@ -5995,6 +6055,49 @@ muse_cb_forward_816b:
     mov     rdx, rax
     mov     r8d, 32
     mov     r9d, 55296
+    call    kfd_mgpu_enqueue
+    jmp     .d2_reduce_push_ag
+
+.d2_tp4_big:
+    ; M >= 896: 128x128 4-wave BIG_AB (n_tiles=16, sk=2 at M=1024 -> 256 WGs saturating all 256 CUs!)
+    mov     r13d, 2
+    cmp     dword [rsp + 8], 1920
+    jb      .d2_tp4_big_sk_ok
+    mov     r13d, 1
+.d2_tp4_big_sk_ok:
+    mov     edi, ebx
+    mov     esi, CK_GEMM_BF16_BIG_AB
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 48
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.sk_partials]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_bf16]
+    mov     [rax + 0x08], rdx
+    mov     rdx, [r8 + MuseLayer.post_expert_proj]
+    mov     [rax + 0x10], rdx
+    mov     edx, [rsp + 8]
+    mov     [rax + 0x18], edx
+    mov     dword [rax + 0x1C], MS_POST_EXP_PER_GPU
+    mov     dword [rax + 0x20], MS_MOE_HIDDEN
+    mov     [rax + 0x24], r13d
+    mov     qword [rax + 0x28], 0
+
+    mov     ecx, [rsp + 8]
+    add     ecx, 127
+    shr     ecx, 7
+    shl     ecx, 4                  ; m_tiles * (2048 / 128) = m_tiles * 16
+    imul    ecx, r13d
+    shl     ecx, 7                  ; base_wgs * sk * 128
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     r8d, 128
+    mov     r9d, 110592
     call    kfd_mgpu_enqueue
     jmp     .d2_reduce_push_ag
 
