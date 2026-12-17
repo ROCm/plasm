@@ -212,6 +212,10 @@ extern cb_df_splits, cb_swa_splits
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_GQA_EXTEND_FP8       CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+%assign CK_MOE_GU_BF16_PERSIST  CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
+%assign CK_MOE_DN_BF16_PERSIST  CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -420,6 +424,9 @@ s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
 s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
 s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
+%ifdef MS_SPX_TP4
+s_env_bf16_persist: db 'PLASM_MOE_BF16_PERSIST=',0
+%endif
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -443,6 +450,8 @@ kn_gemm_bf16_big_ab_rs: db 'k_cb_gemm_bf16_big_ab_rs.bin',0
 kn_gqa_decode_shkv_fp8: db 'k_cb_gqa_decode_shkv_fp8.bin',0
 kn_gqa_merge_par_bf16:  db 'k_cb_gqa_splitkv_merge_par_bf16.bin',0
 kn_gqa_extend_fp8:      db 'k_cb_gqa_extend_fp8.bin',0
+kn_moe_gu_bf16_p:   db 'k_cb_moe_gu_bf16_persist.bin',0
+kn_moe_dn_bf16_p:   db 'k_cb_moe_dn_bf16_persist.bin',0
 %endif
 
 cb_kname_tbl:
@@ -474,6 +483,7 @@ cb_kname_tbl:
 %ifdef MS_SPX_TP4
     dq kn_moe_gu_tk512, kn_moe_dn_tk512, kn_gemm_bf16_big_ab, kn_gemm_bf16_big_ab_rs
     dq kn_gqa_decode_shkv_fp8, kn_gqa_merge_par_bf16, kn_gqa_extend_fp8
+    dq kn_moe_gu_bf16_p, kn_moe_dn_bf16_p
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -502,6 +512,10 @@ cb_kv_scale_base:   resq CB_MAX_GPUS ; 248 MiB/GPU FP8 KV scale pool (62L x 2 x 
 cb_fp8_kv_enabled:  resd 1           ; 1 = OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV
 cb_ssq_slot:        resd 1           ; 3-slot ring (0..2) for 4-WG L2 Lamport sum_sq exchange
 cb_4wg_enabled:     resd 1           ; 1 (default on TP4) = fused 1-hop AR/AG collectives (PLASM_CB_4WG=0 to disable)
+%ifdef MS_SPX_TP4
+cb_bf16_persist_en: resd 1           ; 1 (default on TP4) = persistent BF16 MoE on pure-decode M<=8 (PLASM_MOE_BF16_PERSIST=0 to disable)
+cb_bf16_persist_act: resd 1          ; per-fwd: 1 iff TP4 pure-decode M<=8 & cb_bf16_persist_en!=0
+%endif
 cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 MiB)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
@@ -1054,6 +1068,7 @@ cb_parse_fp8_kv_env:
 %ifdef MS_SPX_TP4
     mov     dword [cb_desc_vram_on], 1          ; default ON on TP4 (PLASM_CB_DESC_VRAM=0 to disable)
     mov     dword [cb_p7s_swa_on], 0            ; opt-in on TP4 (PLASM_CB_P7S_SWA=1 to enable; L2-resident SWA prefers 16-split zero-barrier)
+    mov     dword [cb_bf16_persist_en], 1       ; default ON on TP4 (PLASM_MOE_BF16_PERSIST=0 to disable)
 %else
     mov     dword [cb_desc_vram_on], 0
     mov     dword [cb_p7s_swa_on], 0
@@ -1155,7 +1170,7 @@ cb_parse_fp8_kv_env:
     je      .env_p7s_swa_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_bf16p
     inc     r8d
     jmp     .env_p7s_swa_cmp
 .env_p7s_swa_match:
@@ -1165,6 +1180,33 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_p7s_swa_set:
     mov     [cb_p7s_swa_on], eax
+    jmp     .env_next
+.env_chk_bf16p:
+%ifdef MS_SPX_TP4
+    lea     rdx, [s_env_bf16_persist]
+    xor     r8d, r8d
+.env_bf16p_cmp:
+    cmp     r8d, 23
+    je      .env_bf16p_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_bf16p_cmp
+.env_bf16p_match:
+    cmp     byte [rsi + 23], '0'
+    jne     .env_bf16p_chk1
+    cmp     byte [rsi + 24], 0
+    jne     .env_next
+    mov     dword [cb_bf16_persist_en], 0
+    jmp     .env_next
+.env_bf16p_chk1:
+    cmp     byte [rsi + 23], '1'
+    jne     .env_next
+    cmp     byte [rsi + 24], 0
+    jne     .env_next
+    mov     dword [cb_bf16_persist_en], 1
+%endif
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -4173,6 +4215,30 @@ muse_cb_forward_816b:
     ja      .err_inval
     mov     [rsp + 16], ecx
 
+%ifdef MS_SPX_TP4
+    ; Activate persistent BF16 MoE (L0+L61) iff TP4 pure-decode M<=8:
+    ; g_n_gpus == 4 && cb_bf16_persist_en != 0 && 1 <= M <= 8 &&
+    ; n_decode_reqs > 0 && n_decode_reqs == n_tiles && n_decode_reqs <= M
+    mov     dword [cb_bf16_persist_act], 0
+    cmp     dword [cb_bf16_persist_en], 0
+    je      .bf16p_gate_done
+    cmp     dword [g_n_gpus], 4
+    jne     .bf16p_gate_done
+    mov     ecx, [rsp + 8]          ; M
+    cmp     ecx, 8
+    ja      .bf16p_gate_done
+    mov     rdx, [r12 + CbFwdArgs.n_decode_reqs]
+    test    rdx, rdx
+    jz      .bf16p_gate_done
+    mov     r8d, [rsp + 12]         ; n_tiles (zero-extended into r8)
+    cmp     rdx, r8
+    jne     .bf16p_gate_done
+    cmp     rdx, rcx
+    ja      .bf16p_gate_done
+    mov     dword [cb_bf16_persist_act], 1
+.bf16p_gate_done:
+%endif
+
     ; Upload tok_ids, tok_meta, attn_tiles, bt_full, bt_swa -> coherent GTT slab
     mov     r13, [cb_shared_meta]
     mov     [rsp + 40], r13
@@ -5680,7 +5746,10 @@ muse_cb_forward_816b:
     mov     [rax + 0x58], ecx
     xor     ecx, ecx
     cmp     dword [r8 + MuseLayer.quant_type], MS_QUANT_BF16
+    jne     .sbf_pv_one
+    cmp     dword [cb_bf16_persist_act], 0
     je      .sbf_pv_ok
+.sbf_pv_one:
     mov     ecx, 1
 .sbf_pv_ok:
     mov     [rax + 0x5C], ecx
@@ -5742,13 +5811,19 @@ muse_cb_forward_816b:
     mov     [rax + 0x28], ecx
     mov     ecx, [rsp + 16]
     mov     [rax + 0x2C], ecx
-    ; Pack valid_rows (e | (valid<<8)) for MXFP4 M16 layers only (BF16 L0/L61 require plain e!)
+    ; Pack valid_rows (e | (valid<<8)) for MXFP4 M16 layers, and BF16 L0/L61 when persistent BF16 MoE is active
     xor     ecx, ecx
     cmp     dword [rsp + 48], 0
     jne     .b7_pv_ok
     mov     r8, [rsp + 24]
     cmp     dword [r8 + MuseLayer.quant_type], MS_QUANT_BF16
-    je      .b7_pv_ok
+    jne     .b7_pv_one
+%ifdef MS_SPX_TP4
+    cmp     dword [cb_bf16_persist_act], 0
+    jne     .b7_pv_one
+%endif
+    jmp     .b7_pv_ok
+.b7_pv_one:
     mov     ecx, 1
 .b7_pv_ok:
     mov     [rax + 0x30], ecx
@@ -6078,6 +6153,11 @@ muse_cb_forward_816b:
 
 .moe_bf16:
     ; BF16 Path (L0, L61): pre_expert_norm -> moe_pre_bf16 already fused into B8!
+%ifdef MS_SPX_TP4
+    ; TP4 pure-decode M<=8: skip gather via indirect tile_tok_ids + persistent BF16 GU/DN!
+    cmp     dword [cb_bf16_persist_act], 0
+    jne     .moe_bf16_persist
+%endif
     ; k_cb_moe_gather_persist (mode=1, Active-Only 384 WGs + true B128 stores!)
     mov     edi, ebx
     mov     esi, CK_MOE_GATHER_PERSIST
@@ -6192,6 +6272,84 @@ muse_cb_forward_816b:
     mov     r8d, 128
     mov     r9d, 55296
     call    kfd_mgpu_enqueue
+%ifdef MS_SPX_TP4
+    jmp     .moe_post_exp
+
+.moe_bf16_persist:
+    ; Persistent BF16 MoE (L0 + L61, TP4 pure-decode M<=8):
+    ; Indirect gather from moe_pre_bf16 via tile_tok_ids (pack_valid=1, gather skipped).
+    mov     edi, ebx
+    mov     esi, CK_MOE_GU_BF16_PERSIST
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 80
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.tile_mid_bf16]
+    mov     [rax + 0x00], rdx       ; out_bf16
+    mov     rdx, [rbp + CbGpuWs.moe_pre_bf16]
+    mov     [rax + 0x08], rdx       ; A_base (indirect source)
+    mov     rdx, [r8 + MuseLayer.exp_gate_w]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [r8 + MuseLayer.exp_up_w]
+    mov     [rax + 0x18], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0x20], rdx
+    mov     dword [rax + 0x28], 16
+    mov     dword [rax + 0x2C], MS_MOE_INTER
+    mov     dword [rax + 0x30], MS_MOE_HIDDEN
+    mov     dword [rax + 0x34], (16 * MS_MOE_HIDDEN * 2)
+    mov     dword [rax + 0x38], (MS_MOE_INTER * MS_MOE_HIDDEN * 2)
+    mov     dword [rax + 0x3C], 0   ; w_table_off
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [rax + 0x40], rdx       ; meta_ptr -> meta[0] = active_slots
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [rax + 0x48], rdx       ; tile_tok_ids != 0 (fused indirect gather)
+
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     ecx, (2304 * 32)        ; PERSIST_WGS=2304, block_x=32 (1 Wave32/WG)
+    mov     r8d, 32
+    mov     r9d, 34816
+    call    kfd_mgpu_enqueue
+
+    mov     edi, ebx
+    mov     esi, CK_MOE_DN_BF16_PERSIST
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 64
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + 0x00], rdx       ; C_base
+    mov     rdx, [rbp + CbGpuWs.tile_mid_bf16]
+    mov     [rax + 0x08], rdx       ; A_base
+    mov     rdx, [r8 + MuseLayer.exp_dn_w]
+    mov     [rax + 0x10], rdx       ; W_base
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0x18], rdx       ; local_ids
+    mov     dword [rax + 0x20], 16
+    mov     dword [rax + 0x24], MS_MOE_HIDDEN
+    mov     dword [rax + 0x28], MS_MOE_INTER
+    mov     dword [rax + 0x2C], (16 * MS_MOE_INTER * 2)
+    mov     dword [rax + 0x30], (MS_MOE_HIDDEN * MS_MOE_INTER * 2)
+    mov     dword [rax + 0x34], 0   ; flags_w_off (F32 out, no wtab)
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [rax + 0x38], rdx       ; meta_ptr -> meta[0] = active_slots
+
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     ecx, (2304 * 32)        ; PERSIST_WGS=2304, block_x=32 (1 Wave32/WG)
+    mov     r8d, 32
+    mov     r9d, 26112
+    call    kfd_mgpu_enqueue
+%endif
 
 .moe_post_exp:
 %ifdef MS_SPX_TP4
