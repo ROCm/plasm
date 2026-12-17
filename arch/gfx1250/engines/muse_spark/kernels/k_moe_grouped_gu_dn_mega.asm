@@ -376,7 +376,7 @@ bits 64
 ; ============================================================================
 ; Kernel Descriptor & Entry (144 B kernarg, ZERO R4_S_BARRIER!)
 ; ============================================================================
-GFX1250_KERNEL_DESC 256, 144, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80
+GFX1250_KERNEL_DESC 256, 144, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Save tgid in s73 and num_slots in s74 (survive BOTH Phase 1 and Phase 2)
@@ -1430,3 +1430,4 @@ times (256 - 64) db 0
 
 .mega_exit:
     R4_S_ENDPGM
+kernel_end:

@@ -186,7 +186,7 @@ bits 64
     R4_S_BARRIER
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 160, 32, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 160, 32, 64, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; tgid = m * 4 + q
@@ -547,3 +547,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

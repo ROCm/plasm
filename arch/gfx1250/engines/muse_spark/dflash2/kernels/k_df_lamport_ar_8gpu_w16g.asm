@@ -161,7 +161,7 @@ bits 64
     G1250_GLOBAL_STORE_B128_SYS 12, %2, 16, 0
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 120, 0, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 120, 0, 48, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid (0..15 for B=8)
@@ -490,3 +490,4 @@ times (256 - 64) db 0
     G1250_GLOBAL_ATOMIC_ADD_U32_DEV 0, 1, 50
 .ar_no_sig:
     R4_S_ENDPGM
+kernel_end:

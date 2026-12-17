@@ -19,8 +19,18 @@
 
 ; --- 64-byte HSA kernel_descriptor_t (gfx1250-strict / Wave32) ---
 ; Same layout as RDNA4_KERNEL_DESC (entry_off=256, Wave32, 320 KiB max LDS).
-%macro GFX1250_KERNEL_DESC 6
-    RDNA4_KERNEL_DESC %1, %2, %3, %4, %5, %6
+; The optional seventh argument is the first label past the flat image.
+; INST_PREF_SIZE[11:4] counts 128-byte lines from entry, saturated at 255.
+; See LLVM AMDGPUMCExpr.cpp, instprefsize. Six-argument callers keep one line.
+%macro GFX1250_KERNEL_DESC 6-7
+%if %0 = 7
+    %%lines equ ((%7) - $ - (%1) + 127) / 128
+    %%rsrc3 equ ((%%lines > 255 ? 255 : %%lines) << 4)
+%else
+    %%rsrc3 equ 0x10
+%endif
+    ; GFX1250 Wave32 allocates VGPRs in groups of 16.
+    RDNA4_KERNEL_DESC %1, %2, %3, %4, %5, %6, %%rsrc3, 16
 %endmacro
 
 ; ============================================================================

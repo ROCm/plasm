@@ -21,7 +21,7 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 40, 16, 16, 0, 0x80
+GFX1250_KERNEL_DESC 256, 40, 16, 16, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok
@@ -137,3 +137,4 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      15, 14
     R4_S_CBRANCH_SCC1    .p2_f32_lp
     R4_S_ENDPGM
+kernel_end:

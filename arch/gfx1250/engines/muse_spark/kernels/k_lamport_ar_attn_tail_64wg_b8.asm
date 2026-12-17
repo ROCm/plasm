@@ -381,7 +381,7 @@ bits 64
     R4_V_FMAC_F32_E32    2, R_VSRC(55), 55
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 176, 64, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 176, 64, 64, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Decompose tgid = b * 4 + q: s2 = b (0..B-1), s3 = q (0..3)
@@ -787,3 +787,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

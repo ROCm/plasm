@@ -43,7 +43,7 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 2048, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 2048, 24, 0, 0x80, kernel_end
 %else
 %macro P1_COUNT_TOK 1 ; sbase (32, 40, 48, or 56)
     %assign _k 0
@@ -55,7 +55,7 @@ GFX1250_KERNEL_DESC 256, 64, 2048, 24, 0, 0x80
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 1024, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 1024, 24, 0, 0x80, kernel_end
 %endif
 times (256 - 64) db 0
 
@@ -569,3 +569,4 @@ times (256 - 64) db 0
 .done:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

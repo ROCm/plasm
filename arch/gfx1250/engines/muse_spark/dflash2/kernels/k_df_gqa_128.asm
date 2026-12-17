@@ -72,7 +72,7 @@ bits 64
     R4_GLOBAL_LOAD_B128  (%3), 1, 32, 0
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 0, 56, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 0, 56, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = tok * n_q_heads + h
@@ -360,3 +360,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  23, 6, 4, 0
     R4_GLOBAL_STORE_B32  23, 8, 4, 4
     R4_S_ENDPGM
+kernel_end:

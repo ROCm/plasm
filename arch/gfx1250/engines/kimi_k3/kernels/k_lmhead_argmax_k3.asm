@@ -16,7 +16,7 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 32, 256, 12, 0, 0x80
+GFX1250_KERNEL_DESC 256, 32, 256, 12, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_tok, s[6:7]=out_val, s[8:9]=logits, s10=V, s11=base
@@ -73,3 +73,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  4, 1, 6, 0                 ; out_val[0]
 .done:
     R4_S_ENDPGM
+kernel_end:

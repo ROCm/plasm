@@ -54,7 +54,7 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 15
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, LDS_TOTAL_BYTES, 128, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, LDS_TOTAL_BYTES, 128, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = req_idx (0..c_active-1)
@@ -526,3 +526,4 @@ times (256 - 64) db 0
     R4_S_WAIT_STORECNT   0
 .exit:
     R4_S_ENDPGM
+kernel_end:

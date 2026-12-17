@@ -64,7 +64,7 @@ bits 64
     R4_V_FMAC_F32_E32    9,  R_VSRC(21), (%2)+3
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, 0, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, 0, 32, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = tok * n_q + h (n_q=8 -> tok=tgid>>3, h=tgid&7!)
@@ -313,3 +313,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  1, 11, 4, 4
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

@@ -51,7 +51,7 @@ bits 64
     R4_V_ADD_NC_U32_E32  1, 19, 1                   ; idx += 1024
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 256, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 256, 32, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0..B-1)
@@ -347,3 +347,4 @@ times (256 - 64) db 0
     R4_S_WAIT_STORECNT   0
 .done:
     R4_S_ENDPGM
+kernel_end:

@@ -67,7 +67,7 @@ bits 64
     R4_V_OR_B32_E32      %1, R_VSRC(4), %1          ; %1 = sign | mag (u8)
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 0, 16, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 0, 16, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = b*n_chunks + chunk
@@ -366,3 +366,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  1, 10, 6, 0                ; 64B store (e4m3fn[64])
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

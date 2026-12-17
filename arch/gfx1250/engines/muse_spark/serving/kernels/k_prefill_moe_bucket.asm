@@ -27,7 +27,7 @@ bits 64
     dd (0x02000000 | (((128 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 0, 16, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 0, 16, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=topk_ids, s[6:7]=tile_local_e, s[8:9]=tile_tok_ids, s[10:11]=tok_tile_slot
@@ -202,3 +202,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

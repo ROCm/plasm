@@ -73,7 +73,7 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 48, LDS_BYTES, 96, 0, 0x80
+GFX1250_KERNEL_DESC 256, 48, LDS_BYTES, 96, 0, 0x80, kernel_end
 times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=C, s[6:7]=A, s[8:9]=B, s10=M, s11=N
@@ -286,3 +286,4 @@ times (256 - 64) db 0
     %endrep
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

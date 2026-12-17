@@ -111,7 +111,7 @@ bits 64
     dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 88, 16896, 56, 0, 0x80
+GFX1250_KERNEL_DESC 256, 88, 16896, 56, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Map (tgid, wave_id) -> s2 = head_idx = tgid, s43 = s47 = split_id = wave_id (0..31), v0 = lane_id (0..31)
@@ -557,3 +557,4 @@ times (256 - 64) db 0
     G1250_GLOBAL_ATOMIC_ADD_U32_DEV 0, 1, 4
 .gqa_no_sig:
     R4_S_ENDPGM
+kernel_end:

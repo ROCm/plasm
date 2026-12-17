@@ -282,7 +282,7 @@ bits 64
     R4_V_MOV_B32_E32     (%1)+4, R_VSRC(43)
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, LDS_BYTES, 56, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, LDS_BYTES, 56, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; s2 = tgid (1 WG = 2 Q heads), s3 = wave_id = split_id (0..SPLITS-1), v0 = lane_id
@@ -682,3 +682,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  16, 4, 4, 0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

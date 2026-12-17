@@ -2,7 +2,7 @@
 ; XOR every dword, then store a single 32-bit checksum per block (lane 0).
 bits 64
 %include "gfx1250_strict.inc"
-GFX1250_KERNEL_DESC 256, 16, 0, 72, 0, 0x80
+GFX1250_KERNEL_DESC 256, 16, 0, 72, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_LOAD_B128 4, 0, 0              ; out, src
@@ -35,3 +35,4 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32 1, 8
     R4_GLOBAL_STORE_B32 1, 4, 4, 0
     R4_S_ENDPGM
+kernel_end:

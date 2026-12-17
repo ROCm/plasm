@@ -2,7 +2,7 @@
 ; One wave per Q head. Each lane tracks four output dimensions.
 bits 64
 %include "gfx1250_strict.inc"
-GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80
+GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80, kernel_end
 times (256-64) db 0
     R4_S_MOV_B32 2, S_TTMP9
     R4_S_LOAD_B64 4, 0, 0
@@ -62,3 +62,4 @@ times (256-64) db 0
         %assign j j+1
     %endrep
     R4_S_ENDPGM
+kernel_end:

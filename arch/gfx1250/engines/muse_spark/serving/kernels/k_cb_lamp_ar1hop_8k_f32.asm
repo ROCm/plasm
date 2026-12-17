@@ -37,7 +37,7 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 48, 0, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 48, 0, 48, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = (m << 3) | w
@@ -165,3 +165,4 @@ times (256 - 64) db 0
     G1250_GLOBAL_STORE_B128 2, 8, 8, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

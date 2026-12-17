@@ -53,7 +53,7 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 112, 4096, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 112, 4096, 32, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Save wave_id (s64 = 0..7) and lane (v0 = 0..31; keep original tid in v29? No, rebuild tid = wave*32 + lane!)
@@ -571,3 +571,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

@@ -92,7 +92,7 @@ bits 64
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  10
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, 32, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, 32, 64, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
@@ -336,3 +336,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

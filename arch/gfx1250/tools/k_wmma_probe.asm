@@ -10,10 +10,11 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 8, 0, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 8, 0, 32, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 0, 8, 16, 0, 24, 25
     G1250_V_WMMA_F32_16X16X32_BF16       0, 8, 16, 0
     G1250_V_WMMA_F32_16X16X64_FP8        0, 8, 16, 0
     R4_S_ENDPGM
+kernel_end:

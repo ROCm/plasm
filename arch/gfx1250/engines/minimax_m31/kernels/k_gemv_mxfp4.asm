@@ -20,7 +20,7 @@ bits 64
 
 %define MX_BITS 4
 %include "kernels/mx_dot.inc"
-GFX1250_KERNEL_DESC 256, 48, 0, MX_VGPRS, 0, 0x80
+GFX1250_KERNEL_DESC 256, 48, 0, MX_VGPRS, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row m
@@ -61,3 +61,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  2, 1, 4, 0
 .done:
     R4_S_ENDPGM
+kernel_end:

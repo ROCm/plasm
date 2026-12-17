@@ -21,7 +21,7 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 32, 32, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 32, 32, 24, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=accum, s[6:7]=exp, s[8:9]=scale, s10=w_f32, s11=dim
@@ -141,3 +141,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

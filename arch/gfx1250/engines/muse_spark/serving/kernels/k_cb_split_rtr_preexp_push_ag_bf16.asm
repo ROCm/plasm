@@ -56,7 +56,7 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 21
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 112, 0, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 112, 0, 24, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0..M-1)
@@ -143,3 +143,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

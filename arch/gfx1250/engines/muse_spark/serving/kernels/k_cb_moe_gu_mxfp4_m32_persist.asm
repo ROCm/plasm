@@ -298,7 +298,7 @@ bits 64
 ; ============================================================================
 ; Kernel Descriptor & Entry
 ; ============================================================================
-GFX1250_KERNEL_DESC 256, 112, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80
+GFX1250_KERNEL_DESC 256, 112, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = task_id = tgid
@@ -808,3 +808,4 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      4, S_N_ACT
     R4_S_CBRANCH_SCC1    .persist_reload
     R4_S_ENDPGM
+kernel_end:

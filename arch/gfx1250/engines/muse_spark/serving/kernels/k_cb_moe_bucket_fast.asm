@@ -47,7 +47,7 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 2048, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 2048, 24, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = e_my = tgid (0..63)
@@ -486,7 +486,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      24, 24, R_IMM(1)
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, 1024, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, 1024, 24, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=topk, s[6:7]=tile_e, s[8:9]=tile_tok, s[10:11]=tok_slot
@@ -722,3 +722,4 @@ times (256 - 64) db 0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
 %endif
+kernel_end:

@@ -26,7 +26,7 @@ bits 64
 %if N != 6144 && N != 1536
 %error "Unexpected output width"
 %endif
-GFX1250_KERNEL_DESC 256, 64, (512*WAVES*(WAVES/4)), (16+18*TILES), 0, 0x80
+GFX1250_KERNEL_DESC 256, 64, (512*WAVES*(WAVES/4)), (16+18*TILES), 0, 0x80, kernel_end
 times (256-64) db 0
     R4_S_MOV_B32 2, S_TTMP9
     ; floor(group / (N/16)) for up to 32 experts. 43691 = ceil(2^17 / 3).
@@ -163,3 +163,4 @@ times (256-64) db 0
 %endif
 .end:
     R4_S_ENDPGM
+kernel_end:

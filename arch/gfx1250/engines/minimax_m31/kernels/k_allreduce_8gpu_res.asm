@@ -24,9 +24,9 @@ bits 64
 %include "gfx1250_strict.inc"
 
 %ifdef MM_SPX_TP4
-GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80
+GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80, kernel_end
 %else
-GFX1250_KERNEL_DESC 256, 88, 0, 28, 0, 0x80
+GFX1250_KERNEL_DESC 256, 88, 0, 28, 0, 0x80, kernel_end
 %endif
 times (256 - 64) db 0
 
@@ -121,3 +121,4 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  1, 6, 4, 8
     R4_GLOBAL_STORE_B32  1, 7, 4, 12
     R4_S_ENDPGM
+kernel_end:

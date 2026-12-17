@@ -271,7 +271,7 @@ bits 64
 %endif
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 224, 512, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 224, 512, 64, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Decompose tgid = b * 4 + sub: s2 = b (0..B-1), s3 = sub (0..3)
@@ -1176,3 +1176,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

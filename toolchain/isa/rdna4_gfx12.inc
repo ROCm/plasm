@@ -41,18 +41,19 @@
 ;   entry_off   : byte offset from descriptor to code (256 required for alignment)
 ;   kernarg_sz  : bytes of kernel arguments
 ;   lds_bytes   : group_segment_fixed_size (LDS bytes)
-;   vgprs       : VGPR count (granulated in blocks of 8 on gfx12 wave32 -> (vgprs-1)/8)
+;   vgprs       : VGPR count (defaults to groups of 8)
 ;   sgprs       : SGPR count (ignored on gfx12, always 0 in rsrc1)
 ;   rsrc2_extra : extra bits for COMPUTE_PGM_RSRC2 (TGID_X_EN = 0x80 -> s2 = tgid_x)
-%macro RDNA4_KERNEL_DESC 6
+; Optional RSRC3 word and VGPR allocation granularity. Keep gfx1201 defaults.
+%macro RDNA4_KERNEL_DESC 6-8 0x00000010, 8
     dd (%3)                                 ; +0x00: group_segment_fixed_size (LDS)
     dd 0                                    ; +0x04: private_segment_fixed_size
     dd (%2)                                 ; +0x08: kernarg_size
     dd 0                                    ; +0x0C: reserved
     dq (%1)                                 ; +0x10: kernel_code_entry_byte_offset
     times 20 db 0                           ; +0x18..+0x2B: reserved
-    dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3 (gfx12 default)
-    dd (0xE00F0000 | (((%4) - 1) / 8))      ; +0x30: compute_pgm_rsrc1
+    dd (%7)                                 ; +0x2C: compute_pgm_rsrc3
+    dd (0xE00F0000 | (((%4) - 1) / (%8)))      ; +0x30: compute_pgm_rsrc1
     dd (0x00000004 | (%6))                  ; +0x34: compute_pgm_rsrc2
     dw 0x0408                               ; +0x38: kernel_code_properties (kernarg+wave32)
     times 6 db 0                            ; +0x3A..+0x3F: reserved

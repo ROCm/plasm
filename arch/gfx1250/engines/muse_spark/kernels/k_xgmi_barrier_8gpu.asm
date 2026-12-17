@@ -37,7 +37,7 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 24, 0, 8, 0, 0x80
+GFX1250_KERNEL_DESC 256, 24, 0, 8, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Load kernargs: s[4:5]=flags_va, s6=my_rank, s7=step_id, s8=n_gpus
@@ -76,3 +76,4 @@ times (256 - 64) db 0
 
 .done:
     R4_S_ENDPGM
+kernel_end:

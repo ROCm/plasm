@@ -61,9 +61,9 @@ bits 64
 %endmacro
 
 %ifdef MS_SPX_TP4
-GFX1250_KERNEL_DESC 256, 40, 64, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 40, 64, 48, 0, 0x80, kernel_end
 %else
-GFX1250_KERNEL_DESC 256, 40, 32, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 40, 32, 48, 0, 0x80, kernel_end
 %endif
 times (256 - 64) db 0
 
@@ -264,3 +264,4 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

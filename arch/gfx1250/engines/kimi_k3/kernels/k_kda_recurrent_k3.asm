@@ -43,7 +43,7 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 88, 1568, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 88, 1568, 24, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = head h
@@ -260,3 +260,4 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     17, R_VSRC(17), 3
     R4_GLOBAL_STORE_B32  1, 17, 4, 0
     R4_S_ENDPGM
+kernel_end:

@@ -193,7 +193,7 @@ bits 64
 %endmacro
 
 ; 104 VGPRs, 64 SGPRs, 18432 B LDS (zero barriers!)
-GFX1250_KERNEL_DESC 256, 96, LDS_BYTES, 104, 0, 0x80
+GFX1250_KERNEL_DESC 256, 96, LDS_BYTES, 104, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; s2 = tgid, s3 = wave_id (0..7 = qh_local), v0 = lane_id (0..31)
@@ -769,3 +769,4 @@ times (256 - 64) db 0
 .ep_done:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:

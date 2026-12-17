@@ -38,7 +38,7 @@ bits 64
     dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 96, 0, 24, 0, 0x80
+GFX1250_KERNEL_DESC 256, 96, 0, 24, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         25, S_TTMP9                ; s25 = tok (0..M-1)
@@ -305,3 +305,4 @@ times (256 - 64) db 0
 .head_next:
     R4_S_ADD_CO_U32      26, 26, R_IMM(8)
     R4_S_BRANCH          .head_lp
+kernel_end:

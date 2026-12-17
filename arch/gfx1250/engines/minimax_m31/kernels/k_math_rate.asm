@@ -2,7 +2,7 @@
 ; per iteration on four independent accumulators. All inputs are +1.
 bits 64
 %include "gfx1250_strict.inc"
-GFX1250_KERNEL_DESC 256, 16, 0, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 16, 0, 64, 0, 0x80, kernel_end
 times (256-64) db 0
 %if WIDTH == 4
     %define ONE 0x22222222
@@ -58,3 +58,4 @@ times (256-64) db 0
     R4_V_ADD_F32_E32 32, R_VSRC(32), 48
     R4_GLOBAL_STORE_B32 1, 32, 4, 0
     R4_S_ENDPGM
+kernel_end:

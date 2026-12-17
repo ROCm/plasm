@@ -9,7 +9,7 @@ bits 64
 %include "gfx1250_strict.inc"
 
 ; 64-byte HSA kernel_descriptor_t (entry_off=256 REQUIRED for 256B COMPUTE_PGM alignment!)
-GFX1250_KERNEL_DESC 256, 12, 0, 2, 0, 0x80
+GFX1250_KERNEL_DESC 256, 12, 0, 2, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
 ; Kernel entry (+0x100, 256-byte aligned):
@@ -21,3 +21,4 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 0, R_IMM(2), 0                 ; v0 = v0 << 2 (byte offset)
     R4_GLOBAL_STORE_B32  0, 1, 0, 0                     ; *(u32*)(s[0:1] + v0) = v1
     R4_S_ENDPGM
+kernel_end:

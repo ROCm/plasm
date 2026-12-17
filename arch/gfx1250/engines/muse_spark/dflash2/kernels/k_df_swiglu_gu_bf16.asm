@@ -67,7 +67,7 @@ bits 64
     dd ((%1) & 0xFF)
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 56, 64, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 56, 64, 32, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok = tgid (0..B-1)
@@ -422,3 +422,4 @@ times (256 - 64) db 0
     G1250_GLOBAL_ATOMIC_ADD_U32_DEV 0, 1, 4
 .sw_no_sig:
     R4_S_ENDPGM
+kernel_end:

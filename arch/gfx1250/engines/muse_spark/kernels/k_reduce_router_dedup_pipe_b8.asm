@@ -94,7 +94,7 @@ bits 64
 .pipe_wait_done:
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, 512, 40, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, 512, 40, 0, 0x80, kernel_end
 times (256 - 64) db 0
 
     ; Load all 64B kernargs:
@@ -411,3 +411,4 @@ times (256 - 64) db 0
 .done:
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+kernel_end:
