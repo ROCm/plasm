@@ -201,6 +201,8 @@ extern cb_df_splits, cb_swa_splits
 %endif
 %ifdef CB_D3
 extern cb_d3_mode
+%assign CK_V17_D3_QKVG_WIDE_KVWRITE_ATOM CK_COUNT
+%assign CK_COUNT                CK_COUNT+1
 %assign CK_D3_PRE               CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_D3_QKV               CK_COUNT
@@ -209,6 +211,12 @@ extern cb_d3_mode
 %assign CK_COUNT                CK_COUNT+1
 %assign CK_D3_POST              CK_COUNT
 %assign CK_COUNT                CK_COUNT+1
+
+; Fused D3 QKVG wide + legacy/ATOM KV writer constants
+%define CB_V17_HEAD_DONE_SZ     4096    ; dedicated per-rank 4 KiB (0x1000) VRAM counter buffer (head_done[320] = 1280 B)
+%define CB_V17_QKV_FUSE_GRID_X  73728   ; 288 WGs x 256 threads
+%define CB_V17_QKV_FUSE_BLOCK_X 256
+%define CB_V17_QKV_FUSE_LDS     108544
 %endif
 
 %define CB_DFP8_ACT_SC_OFF      0x02800000  ; +40 MiB inside 80 MiB TP4 df_ctx_taps (covers n_ctx <= 4096)
@@ -415,6 +423,11 @@ kn_cb_83l:          db 'k_cb_router_bucket_fused_tp4.bin',0
 s_proc_environ:     db '/proc/self/environ',0
 s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
+s_env_v17_qkv_fuse: db 'PLASM_V17_QKV_FUSE=',0
+m_v17_cfg_hdr:      db '[V17_CFG] qkv_fuse=',0
+m_v17_hd_rdy:       db ' head_done_ready=',0
+m_v17_st_hdr:       db '[V17_STATS] v17_qkv_fuse_swa_dispatches=',0
+m_v17_st_qkv_full:  db ' v17_qkv_fuse_full_dispatches=',0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 ; Shared kernels from g_kern_dir (69..77)
@@ -437,6 +450,7 @@ kn_d3_pre:          db 'k_cb_d3_pre.bin',0
 kn_d3_qkv:          db 'k_cb_d3_qkv_wide.bin',0
 kn_d3_o:            db 'k_cb_d3_o.bin',0
 kn_d3_post:         db 'k_cb_d3_post.bin',0
+kn_v17_qkvg_fused:  db 'k_v16_d3_qkvg_wide_kvwrite_atom.bin',0
 %endif
 
 cb_kname_tbl:
@@ -469,7 +483,7 @@ cb_kname_tbl:
     dq kn_moe_gu_tk512, kn_moe_dn_tk512
 %endif
 %ifdef CB_D3
-    dq kn_d3_pre, kn_d3_qkv, kn_d3_o, kn_d3_post
+    dq kn_v17_qkvg_fused, kn_d3_pre, kn_d3_qkv, kn_d3_o, kn_d3_post
 %endif
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -507,7 +521,16 @@ cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 alignb 64
 cb_path_buf:        resb 512
 cb_stat_buf:        resb STAT_BUF_SIZE
-cb_env_buf:         resb 16384
+cb_env_buf:         resb 65536
+%ifdef CB_D3
+; Fused D3 QKVG wide + KV writer state (0 B VRAM when PLASM_V17_QKV_FUSE=0!)
+cb_v17_head_done_ready:     resd 1      ; 1 once 4 KiB per-rank head_done buffer alloc & zeroed on 4 GPUs
+cb_v17_qkv_fuse_act:        resd 1      ; per-fwd: 0=off, 1=SWA 46L only, 2=ALL 62L
+alignb 8
+cb_v17_head_done:           resq CB_MAX_GPUS ; per-GPU 4 KiB zeroed VRAM counter buffer
+cb_v17_stat_qkv_swa_disps:  resq 1      ; rank-0 SWA fused QKV+KVwrite dispatches
+cb_v17_stat_qkv_full_disps: resq 1      ; rank-0 Full fused QKV+KVwrite dispatches
+%endif
 %ifdef CB_PROFILE
 cb_prof_t0:         resq 1
 cb_prof_ts:         resq 2
@@ -529,6 +552,16 @@ section .text
 global muse_cb_init
 global muse_cb_forward_816b
 global muse_cb_dflash2_step
+global cb_v17_qkv_fuse_mode
+global muse_cb_print_v17_qkv_stats
+%ifdef CB_D3
+global cb_v17_head_done_ready
+global cb_v17_qkv_fuse_act
+global cb_v17_head_done
+global cb_v17_stat_qkv_swa_disps
+global cb_v17_stat_qkv_full_disps
+global cb_v17_head_done_init
+%endif
 
 ; ============================================================================
 ; Internal Helpers
@@ -1030,12 +1063,54 @@ cb_load_kern_one:
     pop     rbx
     ret
 
-; Check /proc/self/environ for PLASM_CB_FP8_KV=1 / PLASM_CB_FP8_KV=0 (zero-libc)
+; Prefix match helper: rsi = env entry ("KEY=VAL"), rdx = NUL-terminated "KEY="
+; Returns rax = pointer to VAL on match, or 0 on mismatch.
+cb_env_match:
+    xor     r8d, r8d
+.lp:
+    mov     al, [rdx + r8]
+    test    al, al
+    jz      .hit
+    cmp     al, [rsi + r8]
+    jne     .miss
+    inc     r8d
+    jmp     .lp
+.hit:
+    lea     rax, [rsi + r8]
+    ret
+.miss:
+    xor     eax, eax
+    ret
+
+; Print fused QKV+KVwrite dispatch counters
+muse_cb_print_v17_qkv_stats:
+    lea     rdi, [m_v17_st_hdr]
+    call    muse_print_str
+%ifdef CB_D3
+    mov     rdi, [cb_v17_stat_qkv_swa_disps]
+%else
+    xor     edi, edi
+%endif
+    call    muse_print_dec
+    lea     rdi, [m_v17_st_qkv_full]
+    call    muse_print_str
+%ifdef CB_D3
+    mov     rdi, [cb_v17_stat_qkv_full_disps]
+%else
+    xor     edi, edi
+%endif
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+    ret
+
+; Check /proc/self/environ for PLASM_CB_FP8_KV, PLASM_CB_4WG, PLASM_V17_QKV_FUSE (zero-libc)
 cb_parse_fp8_kv_env:
     push    rbx
     push    r12
     mov     dword [cb_fp8_kv_enabled], 0        ; default OFF until verified; flip after A/B
     mov     dword [cb_4wg_enabled], 1           ; default ON on TP4 (PLASM_CB_4WG=0 to disable)
+    mov     dword [cb_v17_qkv_fuse_mode], 0     ; default OFF (0=off, 1=SWA 46L only, 2=ALL 62L)
     mov     dword [cb_ssq_slot], 0
     lea     rdi, [s_proc_environ]
     xor     esi, esi                            ; O_RDONLY
@@ -1045,12 +1120,21 @@ cb_parse_fp8_kv_env:
     test    eax, eax
     js      .env_done
     mov     ebx, eax
+    xor     r12d, r12d
+.env_rd_lp:
+    cmp     r12, 65534
+    jae     .env_rd_done
     mov     edi, ebx
-    lea     rsi, [cb_env_buf]
-    mov     edx, 16383
+    lea     rsi, [cb_env_buf + r12]
+    mov     edx, 65534
+    sub     edx, r12d
     mov     eax, SYS_read
     syscall
-    mov     r12, rax
+    test    rax, rax
+    jle     .env_rd_done
+    add     r12, rax
+    jmp     .env_rd_lp
+.env_rd_done:
     mov     edi, ebx
     mov     eax, SYS_close
     syscall
@@ -1058,24 +1142,17 @@ cb_parse_fp8_kv_env:
     jle     .env_done
     lea     rdi, [cb_env_buf]
     mov     byte [rdi + r12], 0
+    mov     byte [rdi + r12 + 1], 0
     xor     ecx, ecx
 .env_scan:
     cmp     rcx, r12
     jge     .env_print
     lea     rsi, [rdi + rcx]
-    ; Compare prefix "PLASM_CB_FP8_KV=" (16 bytes)
     lea     rdx, [s_env_fp8_kv]
-    xor     r8d, r8d
-.env_cmp:
-    cmp     r8d, 16
-    je      .env_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_chk_4wg
-    inc     r8d
-    jmp     .env_cmp
-.env_match:
-    mov     al, [rsi + 16]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_4wg
+    mov     al, [rax]
     cmp     al, '1'
     jne     .env_chk0
     mov     dword [cb_fp8_kv_enabled], 1
@@ -1087,22 +1164,30 @@ cb_parse_fp8_kv_env:
     jmp     .env_next
 .env_chk_4wg:
     lea     rdx, [s_env_4wg]
-    xor     r8d, r8d
-.env_4wg_cmp:
-    cmp     r8d, 13
-    je      .env_4wg_match
-    mov     al, [rsi + r8]
-    cmp     al, [rdx + r8]
-    jne     .env_next
-    inc     r8d
-    jmp     .env_4wg_cmp
-.env_4wg_match:
-    xor     eax, eax
-    cmp     byte [rsi + 13], '0'
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_chk_v17_qkv_fuse
+    xor     edx, edx
+    cmp     byte [rax], '0'
     je      .env_4wg_set
-    mov     eax, 1
+    mov     edx, 1
 .env_4wg_set:
-    mov     [cb_4wg_enabled], eax
+    mov     [cb_4wg_enabled], edx
+    jmp     .env_next
+.env_chk_v17_qkv_fuse:
+    lea     rdx, [s_env_v17_qkv_fuse]
+    call    cb_env_match
+    test    rax, rax
+    jz      .env_next
+    cmp     byte [rax], 0
+    je      .env_next
+    cmp     byte [rax + 1], 0
+    jne     .env_next
+    movzx   edx, byte [rax]
+    sub     edx, '0'
+    cmp     edx, 2
+    ja      .env_next
+    mov     [cb_v17_qkv_fuse_mode], edx
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -1443,6 +1528,37 @@ muse_cb_init:
     jmp     .gpu_lp
 
 .init_ok:
+%ifdef CB_D3
+    mov     dword [cb_v17_head_done_ready], 0
+    mov     dword [cb_v17_qkv_fuse_act], 0
+    mov     qword [cb_v17_stat_qkv_swa_disps], 0
+    mov     qword [cb_v17_stat_qkv_full_disps], 0
+    xor     eax, eax
+    mov     [cb_v17_head_done + 0], rax
+    mov     [cb_v17_head_done + 8], rax
+    mov     [cb_v17_head_done + 16], rax
+    mov     [cb_v17_head_done + 24], rax
+    cmp     dword [cb_v17_qkv_fuse_mode], 0
+    je      .v17_hd_skip
+    cmp     dword [cb_fp8_kv_enabled], 0
+    je      .v17_hd_skip
+    cmp     dword [g_n_gpus], 4
+    jne     .v17_hd_skip
+    call    cb_v17_head_done_init
+    test    eax, eax
+    js      .fail
+.v17_hd_skip:
+    lea     rdi, [m_v17_cfg_hdr]
+    call    muse_print_str
+    mov     edi, [cb_v17_qkv_fuse_mode]
+    call    muse_print_dec
+    lea     rdi, [m_v17_hd_rdy]
+    call    muse_print_str
+    mov     edi, [cb_v17_head_done_ready]
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+%endif
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
     call    muse_print_str
@@ -1450,14 +1566,14 @@ muse_cb_init:
     jmp     .ret
 
 .fail_oom:
-    mov     eax, -12
+    mov     rax, -12
 .fail:
     push    rax
     lea     rdi, [m_cb_init_err]
     call    muse_print_str
     pop     rax
     push    rax
-    mov     rdi, rax
+    movsxd  rdi, eax
     neg     rdi
     call    muse_print_dec
     lea     rdi, [m_cb_nl]
@@ -1471,6 +1587,42 @@ muse_cb_init:
     pop     rbp
     pop     rbx
     ret
+
+%ifdef CB_D3
+; cb_v17_head_done_init() -> rax = 0 or -12
+; Allocates ONE dedicated 4 KiB (0x1000) per-rank public VRAM buffer for
+; k_v16_d3_qkvg_wide_kvwrite_atom head_done[320] (1280 B) and explicitly zeroes
+; all 4096 bytes on each rank ONCE before sfence. (0 B when PLASM_V17_QKV_FUSE=0!)
+cb_v17_head_done_init:
+    push    rbx                     ; SysV 16B aligned for nested kfd_mgpu_alloc_vram
+    xor     ebx, ebx
+.hd_lp:
+    cmp     ebx, 4
+    jge     .hd_done
+    mov     edi, ebx
+    mov     rsi, CB_V17_HEAD_DONE_SZ
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .hd_oom
+    mov     [cb_v17_head_done + rbx*8], rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, (CB_V17_HEAD_DONE_SZ / 8)
+    rep     stosq
+    inc     ebx
+    jmp     .hd_lp
+.hd_done:
+    sfence
+    mov     dword [cb_v17_head_done_ready], 1
+    xor     eax, eax
+    pop     rbx
+    ret
+.hd_oom:
+    mov     rax, -12
+    pop     rbx
+    ret
+%endif
 
 ; ============================================================================
 ; 8-GPU XGMI Barrier & Collectives (Reduce-Scatter + AllGather)
@@ -4132,6 +4284,33 @@ muse_cb_forward_816b:
     jmp     .msp_lp
 .msp_done:
     mov     [cb_max_seq_pos], edx
+%ifdef CB_D3
+    ; Per-step pure-decode eligibility for fused D3 QKVG wide + legacy FP8 KV writer
+    ; Matches v17 pure-decode guard: g_n_gpus==4, M<=8, n_decode_reqs>0, n_decode_reqs==n_tiles, n_decode_reqs<=M
+    mov     dword [cb_v17_qkv_fuse_act], 0
+    cmp     dword [g_n_gpus], 4
+    jne     .v17_qkv_skip
+    mov     ecx, [rsp + 8]          ; M (zero-extended into rcx)
+    cmp     ecx, 8
+    ja      .v17_qkv_skip
+    mov     rdx, [r12 + CbFwdArgs.n_decode_reqs]
+    test    rdx, rdx
+    jz      .v17_qkv_skip
+    mov     r8d, [rsp + 12]         ; n_tiles (zero-extended into r8)
+    cmp     rdx, r8
+    jne     .v17_qkv_skip
+    cmp     rdx, rcx
+    ja      .v17_qkv_skip
+    test    dword [cb_d3_mode], 2
+    jz      .v17_qkv_skip
+    cmp     dword [cb_fp8_kv_enabled], 0
+    je      .v17_qkv_skip
+    cmp     dword [cb_v17_head_done_ready], 0
+    je      .v17_qkv_skip
+    mov     edx, [cb_v17_qkv_fuse_mode]
+    mov     [cb_v17_qkv_fuse_act], edx
+.v17_qkv_skip:
+%endif
 %endif
 
 %ifdef MS_SPX_TP4
@@ -4313,6 +4492,110 @@ muse_cb_forward_816b:
     CB_PROF_SUB_START
 
     ; A2. qkvg_proj: [M, 8192] x [2304, 8192]^T -> qkvg_out (F32, M32 TDM + dynamic Split-K)
+%ifdef CB_D3
+%if MS_HIDDEN != 8192 || (2 * MS_Q_DIM_PER_GPU + 2 * MS_KV_DIM_PER_GPU) != 4608 || MS_Q_PER_GPU != 32 || MS_KV_PER_GPU != 4
+    %error "fused QKVG+KVwrite geometry mismatch"
+%endif
+    ; Fused D3 QKVG wide + legacy FP8 KV writer (1 launch replacing A2+A3!)
+    ; Mode 1 = SWA 46 layers only (is_full_attn == 0); Mode 2 = ALL 62 layers (46 SWA + 16 Full).
+    mov     eax, [cb_v17_qkv_fuse_act]
+    test    eax, eax
+    jz      .a2_unfused
+    mov     r8, [rsp + 24]
+    mov     ecx, [r8 + MuseLayer.is_full_attn]
+    test    ecx, ecx
+    jz      .a2_v17_fused           ; SWA layer: eligible for mode 1 or 2
+    cmp     eax, 2
+    jne     .a2_unfused             ; Full layer: eligible ONLY for mode 2
+.a2_v17_fused:
+    mov     edi, ebx
+    mov     esi, CK_V17_D3_QKVG_WIDE_KVWRITE_ATOM
+    call    cb_get_kern
+    mov     r15, rax
+
+    mov     edi, ebx
+    mov     esi, 160
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     ecx, [r8 + MuseLayer.is_full_attn]
+    ; +0x00..+0x2F: D3 QKVG wide GEMM args + is_full_attn
+    mov     rdx, [rbp + CbGpuWs.qkvg_out]
+    mov     [rax + 0x00], rdx       ; qkvg_stage (unused downstream after A3)
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [rax + 0x08], rdx       ; A
+    mov     rdx, [r8 + MuseLayer.qkvg_proj]
+    mov     [rax + 0x10], rdx       ; B
+    mov     edx, [rsp + 8]
+    mov     [rax + 0x18], edx       ; M (1..8)
+    mov     dword [rax + 0x1C], 4608 ; N
+    mov     dword [rax + 0x20], 8192 ; K
+    mov     dword [rax + 0x24], 8   ; split_k
+    mov     dword [rax + 0x28], 0   ; flags
+    mov     [rax + 0x2C], ecx       ; is_full_attn (0=SWA+RoPE, 1=Full+NoPE)
+    ; +0x30..+0x3F: head_done, max_pages_req, qk_scale
+    mov     rdx, [cb_v17_head_done + rbx*8]
+    mov     [rax + 0x30], rdx       ; head_done[320] (dedicated 4 KiB per-rank zeroed VRAM)
+    mov     edx, [rsp + 20]
+    mov     [rax + 0x38], edx       ; max_pages_req
+    mov     dword [rax + 0x3C], MS_QK_SCALE_F32 ; 0x40AF230E
+    ; +0x40..+0x7F: Legacy Q/Gate + Plasm 16-tok FP8 KV + tok_meta + bt + scales
+    mov     rdx, [rbp + CbGpuWs.q_rot]
+    mov     [rax + 0x40], rdx       ; q_out
+    mov     rdx, [rbp + CbGpuWs.attn_gate]
+    mov     [rax + 0x48], rdx       ; attn_gate_out
+    mov     r9, [cb_kv_base + rbx*8]
+    mov     r10, CB_KV_FP8_LAYER_B
+    imul    r10, r14
+    add     r9, r10
+    mov     [rax + 0x50], r9        ; k_pool
+    mov     r10, CB_KV_FP8_PLANE_B
+    add     r9, r10
+    mov     [rax + 0x58], r9        ; v_pool
+    mov     rdx, [rsp + 40]
+    lea     r10, [rdx + CB_SM_TOK_META]
+    mov     [rax + 0x60], r10       ; tok_meta_ptr
+    mov     r10, [cb_cur_bt_swa]
+    test    ecx, ecx
+    jz      .v17_f_bt_ok
+    mov     r10, [cb_cur_bt_full]
+.v17_f_bt_ok:
+    mov     [rax + 0x68], r10       ; block_table_ptr
+    mov     r9, [cb_kv_scale_base + rbx*8]
+    mov     r10, CB_KV_FP8_SC_LAYER_B
+    imul    r10, r14
+    add     r9, r10
+    mov     [rax + 0x70], r9        ; k_scale_pool
+    mov     r10, CB_KV_FP8_SC_PLANE_B
+    add     r9, r10
+    mov     [rax + 0x78], r9        ; v_scale_pool
+    ; +0x80..+0x9F: Explicitly ZERO all 4 optional ATOM pointers (legacy FP32 Q/Gate + Plasm KV mode)
+    xor     r9d, r9d
+    mov     [rax + 0x80], r9        ; atom_kv_layer_base = NULL
+    mov     [rax + 0x88], r9        ; atom_bt_ptr        = NULL
+    mov     [rax + 0x90], r9        ; atom_q_fp8_out     = NULL (s65 = 0!)
+    mov     [rax + 0x98], r9        ; atom_gate_bf16_out = NULL (s65 = 0!)
+
+    mov     edi, ebx
+    mov     rsi, r15
+    mov     rdx, rax
+    mov     ecx, CB_V17_QKV_FUSE_GRID_X
+    mov     r8d, CB_V17_QKV_FUSE_BLOCK_X
+    mov     r9d, CB_V17_QKV_FUSE_LDS
+    call    kfd_mgpu_enqueue
+    test    ebx, ebx
+    jnz     .v17_f_stat_done
+    mov     r8, [rsp + 24]
+    cmp     dword [r8 + MuseLayer.is_full_attn], 0
+    jne     .v17_f_stat_full
+    inc     qword [cb_v17_stat_qkv_swa_disps]
+    jmp     .v17_f_stat_done
+.v17_f_stat_full:
+    inc     qword [cb_v17_stat_qkv_full_disps]
+.v17_f_stat_done:
+    CB_PROF_SUB 1
+    jmp     .gqa_dispatch_fp8
+.a2_unfused:
+%endif
     mov     r8, [rsp + 24]
     sub     rsp, 16
     mov     dword [rsp + 0], MS_HIDDEN
@@ -8583,5 +8866,6 @@ muse_cb_dflash2_step:
 
 section .data
 align 8
-cb_df_overlap_fn:   dq 0                ; void (*)(void), called by muse_cb_dflash2_step after its kick
+cb_df_overlap_fn:       dq 0                ; void (*)(void), called by muse_cb_dflash2_step after its kick
+cb_v17_qkv_fuse_mode:   dd 0                ; default OFF (PLASM_V17_QKV_FUSE=0|1|2)
 section .note.GNU-stack noalloc noexec nowrite progbits

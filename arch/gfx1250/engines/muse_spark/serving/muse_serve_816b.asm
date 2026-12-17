@@ -144,6 +144,7 @@ extern muse_prefill_set_df_committed_pos
 extern muse_cb_init
 extern muse_cb_forward_816b
 extern muse_cb_dflash2_step
+extern muse_cb_print_v17_qkv_stats
 
 ; --- Externs from kfd_mgpu.o ---
 extern kfd_mgpu_alloc_vram
@@ -4867,6 +4868,7 @@ muse_serve_loop:
     mov     edi, [sv_listen_fd]
     call    plasm_sys_close
     mov     dword [sv_listen_fd], -1
+    call    muse_cb_print_v17_qkv_stats
     xor     eax, eax                ; SV_RET_OK = 0 (clean drain)
     jmp     .ret
 
@@ -4876,6 +4878,7 @@ muse_serve_loop:
     call    kfd_mgpu_sync_all
     test    rax, rax
     js      .gpu_fault_hold
+    call    muse_cb_print_v17_qkv_stats
     xor     eax, eax                ; SV_RET_OK = 0 (clean drain before listen)
     jmp     .ret
 
