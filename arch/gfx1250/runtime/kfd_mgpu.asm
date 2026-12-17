@@ -172,7 +172,7 @@ m_sysfs_buf:        resb 2048
 m_render_path:      resb 32
 m_ioc_buf:          resb 128
 alignb 64
-g_desc_cache:       resq (1024 * 2)     ; Host cache: {desc_va, (priv<<32)|group} to avoid VRAM MMIO reads
+g_desc_cache:       resq (MGPU_MAX_GPUS * 1024 * 2)     ; Host cache: {desc_va, (priv<<32)|group} to avoid VRAM MMIO reads
 kp_want:            resd 1              ; prof_init said profiling is requested
 kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (default 1)
 kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
@@ -417,7 +417,7 @@ kfd_mgpu_init:
     ; Zero host-side kernel descriptor cache
     lea rdi,[g_desc_cache]
     xor eax,eax
-    mov ecx,(1024 * 2)
+    mov ecx,(MGPU_MAX_GPUS * 1024 * 2)
     rep stosq
 
     ; Open /dev/kfd once
@@ -1162,6 +1162,11 @@ kfd_mgpu_enqueue:
     shr r10,22
     xor rax,r10
     and eax,1023
+    ; The 512 GiB rank stride disappears in the low 32 bits of this hash.
+    ; Give each rank 1024 entries and keep comparing the full descriptor VA.
+    mov r10d,edi
+    shl r10d,10
+    or eax,r10d
     shl rax,4
     lea r10,[g_desc_cache]
     add r10,rax
