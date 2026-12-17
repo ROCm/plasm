@@ -44,11 +44,8 @@
 
 %define MM_N_EXPERT_USED        4
 
-%ifdef MM_SPX_TP4
-%define MM_MAX_SEQ              1048576
-%else
-%define MM_MAX_SEQ              2048
-%endif
+; serve_c1.c accepts only this length; keep both in step (test_serve_c1_consts.py).
+%define MM_MAX_SEQ              2048            ; <= sparse_topk_blocks(16) * block_size(128)
 %define MM_N_SHARDS             48
 
 ; --- Special Token IDs (generation_config.json) ---
