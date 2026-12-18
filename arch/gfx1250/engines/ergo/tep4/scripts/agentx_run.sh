@@ -16,7 +16,7 @@ IMAGE=${IMAGE:-agentx-client:1016}
 ENGINE_PORT=${ERGO_ENGINE_PORT:-18080}
 PROXY_PORT=${PROXY_PORT:-8000}
 CONC=${CONC:-32}
-DURATION=${DURATION:-1800}     # >= 900 or aiperf adds --unsafe-override
+DURATION=${DURATION:-1800}     # < 900 needs EXTRA_AIPERF=--unsafe-override
 DATASET=${DATASET:-semianalysis_cc_traces_weka_062126_256k}
 OUT=${OUT:-/data/agentx/ergo_c${CONC}_$(date -u +%Y%m%dT%H%M%S)}
 mkdir -p "$OUT"
@@ -48,8 +48,8 @@ docker run --rm --network host -v /data:/data -v "$MODEL_DIR:$MODEL_DIR:ro" --en
     --stats-interval 30 --random-seed 42 \
     --failed-request-threshold 0.90 \
     --num-warmup-sessions 1 \
-    --warmup-grace-period 900 \
+    --warmup-grace-period ${WARMUP_GRACE:-900} \
     --use-server-token-count --no-gpu-telemetry \
     --public-dataset $DATASET \
-    --output-artifact-dir $OUT/artifacts
+    --output-artifact-dir $OUT/artifacts ${EXTRA_AIPERF:-}
 " 2>&1 | tee "$OUT/aiperf.log"

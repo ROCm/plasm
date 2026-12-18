@@ -608,6 +608,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.backend_host = backend_host
         self.backend_port = backend_port
         self.backend_timeout = backend_timeout
+        self.gen_defaults = {}
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -683,8 +684,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
         max_tokens = int(req_obj.get("max_tokens") or req_obj.get("max_completion_tokens") or 256)
         stream = bool(req_obj.get("stream", False))
         ignore_eos = bool(req_obj.get("ignore_eos", False))
-        temperature = float(req_obj.get("temperature", 0.0))
-        top_p = float(req_obj.get("top_p", 1.0))
+        # Absent sampling fields default to the model's generation_config.json, as vLLM does (Ergo: 1.0 / 0.99)
+        gen = self.server.gen_defaults
+        temperature = float(
+            req_obj["temperature"] if req_obj.get("temperature") is not None else gen.get("temperature", 1.0)
+        )
+        top_p = float(req_obj["top_p"] if req_obj.get("top_p") is not None else gen.get("top_p", 1.0))
+        seed = req_obj.get("seed")
 
         # Encode prompt -> BPE token IDs
         if req_obj.get("prompt_token_ids"):
@@ -723,6 +729,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "ignore_eos": ignore_eos,
                 "temperature": temperature,
                 "top_p": top_p,
+                **({"seed": int(seed)} if seed is not None else {}),
             }
         )
 
@@ -950,6 +957,12 @@ def main():
         args.backend_port,
         backend_timeout=args.backend_timeout,
     )
+    gc_path = os.path.join(args.model_dir, "generation_config.json")
+    if os.path.isfile(gc_path):
+        with open(gc_path, encoding="utf-8") as f:
+            gc = json.load(f)
+        srv.gen_defaults = {k: gc[k] for k in ("temperature", "top_p") if k in gc}
+    print(f"Sampling defaults for requests that omit them: {srv.gen_defaults or 'greedy'}", flush=True)
     print(
         f"OpenAI proxy listening on http://{args.host}:{args.port} -> {args.backend_host}:{args.backend_port}",
         flush=True,
