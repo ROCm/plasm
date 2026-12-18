@@ -419,6 +419,7 @@ s_proc_environ:     db '/proc/self/environ',0
 s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
 s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
+s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -505,6 +506,7 @@ cb_df_kv_base:      resq CB_MAX_GPUS ; 640 MiB/GPU DFlash2 rings (5L x 2 x 64 Mi
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (MS_SPX_TP4)
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
 cb_desc_vram_on:    resd 1           ; 1 (default on TP4) = per-GPU local VRAM descriptors (PLASM_CB_DESC_VRAM=0 to disable)
+cb_p7s_swa_on:      resd 1           ; 1 (default on TP4) = P7S-BAL on 1-tile SWA decode (PLASM_CB_P7S_SWA=0 to disable)
 cb_all_same_req:    resd 1           ; 1 if all AttnTileDesc in current step belong to one request (enables K64 extend)
 cb_gqa_kid:         resd 1           ; chosen FP8 GQA kernel ID for current layer/GPU
 cb_qkvg_sk:         resd 1           ; split_k returned by A2 qkvg (fused into A3 qkvg_rope_fp8)
@@ -1051,8 +1053,10 @@ cb_parse_fp8_kv_env:
     mov     dword [cb_4wg_enabled], 1           ; default ON on TP4 (PLASM_CB_4WG=0 to disable)
 %ifdef MS_SPX_TP4
     mov     dword [cb_desc_vram_on], 1          ; default ON on TP4 (PLASM_CB_DESC_VRAM=0 to disable)
+    mov     dword [cb_p7s_swa_on], 0            ; opt-in on TP4 (PLASM_CB_P7S_SWA=1 to enable; L2-resident SWA prefers 16-split zero-barrier)
 %else
     mov     dword [cb_desc_vram_on], 0
+    mov     dword [cb_p7s_swa_on], 0
 %endif
     mov     dword [cb_ssq_slot], 0
     lea     rdi, [s_proc_environ]
@@ -1131,7 +1135,7 @@ cb_parse_fp8_kv_env:
     je      .env_desc_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_p7s_swa
     inc     r8d
     jmp     .env_desc_cmp
 .env_desc_match:
@@ -1141,6 +1145,26 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_desc_set:
     mov     [cb_desc_vram_on], eax
+    jmp     .env_next
+.env_chk_p7s_swa:
+    ; Compare prefix "PLASM_CB_P7S_SWA=" (17 bytes)
+    lea     rdx, [s_env_p7s_swa]
+    xor     r8d, r8d
+.env_p7s_swa_cmp:
+    cmp     r8d, 17
+    je      .env_p7s_swa_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_p7s_swa_cmp
+.env_p7s_swa_match:
+    xor     eax, eax
+    cmp     byte [rsi + 17], '0'
+    je      .env_p7s_swa_set
+    mov     eax, 1
+.env_p7s_swa_set:
+    mov     [cb_p7s_swa_on], eax
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -4973,7 +4997,7 @@ muse_cb_forward_816b:
     ; K64 LS2 extend (T=4 tiles/WG, block 256, LDS 135296) for single-request full-attn prefill chunks (M>=256, n_tiles>=4)
     mov     r8, [rsp + 24]
     cmp     dword [r8 + MuseLayer.is_full_attn], 0
-    je      .gqa_fp8_kid_ok
+    je      .gqa_fp8_chk_p7s_swa
     cmp     dword [cb_all_same_req], 0
     je      .gqa_fp8_chk_p7s
     cmp     dword [rsp + 8], 256
@@ -4981,6 +5005,23 @@ muse_cb_forward_816b:
     cmp     dword [rsp + 12], 4
     jb      .gqa_fp8_chk_p7s
     mov     esi, CK_GQA_EXTEND_FP8
+    jmp     .gqa_fp8_kid_ok
+.gqa_fp8_chk_p7s_swa:
+    ; P7S-SWA: shared-LDS P7S-BAL on 1-tile SWA decode steps (eff_len>=1536, cap n_splits<=8, PLASM_CB_P7S_SWA=0 to disable)
+    cmp     dword [cb_p7s_swa_on], 0
+    je      .gqa_fp8_kid_ok
+    cmp     dword [rsp + 12], 1
+    jne     .gqa_fp8_kid_ok
+    cmp     r13d, 2
+    jb      .gqa_fp8_kid_ok
+    mov     rdx, [rsp + 40]
+    cmp     dword [rdx + CB_SM_ATTN_TILES + 4], 1536
+    jb      .gqa_fp8_kid_ok
+    cmp     r13d, 8
+    jbe     .gqa_fp8_p7s_swa_go
+    mov     r13d, 8
+.gqa_fp8_p7s_swa_go:
+    mov     esi, CK_GQA_DECODE_SHKV_FP8
     jmp     .gqa_fp8_kid_ok
 .gqa_fp8_chk_p7s:
     ; P7S-BAL shared-LDS K/V wins when full-attn KV spills L2 (seq_pos >= 4096, n_splits >= 2);

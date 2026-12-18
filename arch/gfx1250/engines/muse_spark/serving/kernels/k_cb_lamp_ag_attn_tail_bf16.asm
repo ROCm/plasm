@@ -92,7 +92,7 @@ bits 64
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  10
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, 32, 112, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, 32, 128, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
@@ -157,12 +157,13 @@ times (256 - 64) db 0
 %else
     R4_S_CMP_EQ_U32      24, 20
 %endif
-    ; Prefetch x_hidden (v[64..95]) + res_gate_w (v[96..111]) overlapped with AG load/poll!
+    ; Prefetch x_hidden (v[64..95]) + res_gate_w (v[96..111]) + pre_ffn_w (v[112..127]) behind AG load/poll!
     %assign _pc 0
     %rep 4
     R4_GLOBAL_LOAD_B128  (64 + _pc * 8 + 0), 3, 8,  (_pc * 1024 + 0)
     R4_GLOBAL_LOAD_B128  (64 + _pc * 8 + 4), 3, 8,  (_pc * 1024 + 16)
     R4_GLOBAL_LOAD_B128  (96 + _pc * 4),     2, 12, (_pc * 512)
+    R4_GLOBAL_LOAD_B128  (112 + _pc * 4),    2, 14, (_pc * 512)
     %assign _pc _pc + 1
     %endrep
 
@@ -307,20 +308,13 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     5, 18, 5
     R4_V_RSQ_F32_E32     5, R_VSRC(5)
 
-    ; --- Phase 3: pre_ffn_norm (ZC) -> RNE BF16 -> out_bf16 (2x batched B128 loads!) ---
-    %assign _b 0
-    %rep 2
-    R4_GLOBAL_LOAD_B128  48, 2, 14, ((_b * 2 + 0) * 512)
-    R4_GLOBAL_LOAD_B128  52, 2, 14, ((_b * 2 + 1) * 512)
-    R4_S_WAIT_LOADCNT    0
-
-    %assign _k 0
-    %rep 2
-    %assign _c (_b * 2 + _k)
+    ; --- Phase 3: pre_ffn_norm (ZC) -> RNE BF16 -> out_bf16 (pre_ffn_w prefetched in v[112..127]!) ---
+    %assign _c 0
+    %rep 4
     %assign _j 0
     %rep 8
     %assign _vx (16 + _c*8 + _j)
-    %assign _vw (48 + _k*4 + (_j / 2))
+    %assign _vw (112 + _c*4 + (_j / 2))
     %if (_j & 1) == 0
     R4_V_LSHLREV_B32_E32 60, R_IMM(16), _vw
     %else
@@ -337,9 +331,7 @@ times (256 - 64) db 0
     PACK_2F32_BF16 58, (16 + _c*8 + 4), (16 + _c*8 + 5)
     PACK_2F32_BF16 59, (16 + _c*8 + 6), (16 + _c*8 + 7)
     G1250_GLOBAL_STORE_B128 2, 56, 10, (_c * 512)
-    %assign _k _k + 1
-    %endrep
-    %assign _b _b + 1
+    %assign _c _c + 1
     %endrep
 
     R4_S_WAIT_STORECNT   0
