@@ -420,6 +420,7 @@ s_env_fp8_kv:       db 'PLASM_CB_FP8_KV=',0
 s_env_4wg:          db 'PLASM_CB_4WG=',0
 s_env_desc_vram:    db 'PLASM_CB_DESC_VRAM=',0
 s_env_p7s_swa:      db 'PLASM_CB_P7S_SWA=',0
+s_env_df_top1_raw:  db 'PLASM_CB_DF_TOP1_RAW=',0
 m_fp8_kv_on:        db '[cb] Per-(Token,Head) OCP FP8 E4M3 KV + HW FP8 WMMA Split-KV ENABLED (', CB_PAGES_TEXT, ' pages)',10
 m_fp8_kv_on_end:
 m_desc_vram_on:     db '[cb] DESC VRAM placement ENABLED (per-GPU BAR descriptors + block tables)',10
@@ -507,6 +508,7 @@ cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer (M
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer (MS_SPX_TP4)
 cb_desc_vram_on:    resd 1           ; 1 (default on TP4) = per-GPU local VRAM descriptors (PLASM_CB_DESC_VRAM=0 to disable)
 cb_p7s_swa_on:      resd 1           ; 1 (default on TP4) = P7S-BAL on 1-tile SWA decode (PLASM_CB_P7S_SWA=0 to disable)
+cb_df_top1_raw:     resd 1           ; 1 (default) = raw un-clamped drafter top-1 (PLASM_CB_DF_TOP1_RAW=0 -> softcapped)
 cb_all_same_req:    resd 1           ; 1 if all AttnTileDesc in current step belong to one request (enables K64 extend)
 cb_gqa_kid:         resd 1           ; chosen FP8 GQA kernel ID for current layer/GPU
 cb_qkvg_sk:         resd 1           ; split_k returned by A2 qkvg (fused into A3 qkvg_rope_fp8)
@@ -1051,6 +1053,7 @@ cb_parse_fp8_kv_env:
     push    r12
     mov     dword [cb_fp8_kv_enabled], 0        ; default OFF until verified; flip after A/B
     mov     dword [cb_4wg_enabled], 1           ; default ON on TP4 (PLASM_CB_4WG=0 to disable)
+    mov     dword [cb_df_top1_raw], 1           ; default ON (PLASM_CB_DF_TOP1_RAW=0 restores softcap compare)
 %ifdef MS_SPX_TP4
     mov     dword [cb_desc_vram_on], 1          ; default ON on TP4 (PLASM_CB_DESC_VRAM=0 to disable)
     mov     dword [cb_p7s_swa_on], 0            ; opt-in on TP4 (PLASM_CB_P7S_SWA=1 to enable; L2-resident SWA prefers 16-split zero-barrier)
@@ -1155,7 +1158,7 @@ cb_parse_fp8_kv_env:
     je      .env_p7s_swa_match
     mov     al, [rsi + r8]
     cmp     al, [rdx + r8]
-    jne     .env_next
+    jne     .env_chk_df_raw
     inc     r8d
     jmp     .env_p7s_swa_cmp
 .env_p7s_swa_match:
@@ -1165,6 +1168,26 @@ cb_parse_fp8_kv_env:
     mov     eax, 1
 .env_p7s_swa_set:
     mov     [cb_p7s_swa_on], eax
+    jmp     .env_next
+.env_chk_df_raw:
+    ; Compare prefix "PLASM_CB_DF_TOP1_RAW=" (21 bytes)
+    lea     rdx, [s_env_df_top1_raw]
+    xor     r8d, r8d
+.env_df_raw_cmp:
+    cmp     r8d, 21
+    je      .env_df_raw_match
+    mov     al, [rsi + r8]
+    cmp     al, [rdx + r8]
+    jne     .env_next
+    inc     r8d
+    jmp     .env_df_raw_cmp
+.env_df_raw_match:
+    xor     eax, eax
+    cmp     byte [rsi + 21], '0'
+    je      .env_df_raw_set
+    mov     eax, 1
+.env_df_raw_set:
+    mov     [cb_df_top1_raw], eax
 .env_next:
     cmp     rcx, r12
     jge     .env_print
@@ -2203,7 +2226,7 @@ cb_disp_gemm_bf16_opt:
 .enq_big_ab:
     shl     ecx, 7
     mov     r8d, 128
-    mov     r9d, 110592
+    mov     r9d, 147456
     jmp     .enq_do
 .enq_m16_ab:
     shl     ecx, 5
@@ -5541,7 +5564,7 @@ muse_cb_forward_816b:
 %endif
     mov     qword [rax + 0x88], 0
 
-    imul    ecx, ecx, 96            ; M * 96 (3 Wave32s/WG)
+    imul    ecx, ecx, 96            ; M * 96 (3 Wave32s/WG, saturates 256 CUs at M>=128)
     mov     edi, ebx
     mov     rsi, r15
     mov     rdx, rax
@@ -6432,7 +6455,7 @@ muse_cb_forward_816b:
     mov     rsi, r15
     mov     rdx, rax
     mov     r8d, 128
-    mov     r9d, 110592
+    mov     r9d, 147456
     call    kfd_mgpu_enqueue
     jmp     .d2_reduce_push_ag
 
@@ -8898,7 +8921,11 @@ muse_cb_dflash2_step:
     mov     [rax + 0x1C], ecx
     imul    ecx, [rsp + 12], 7      ; B = c_draft * 7
     mov     [rax + 0x20], ecx
-    mov     dword [rax + 0x24], 2   ; write_capped=2: raw un-clamped argmax (fixes +-10 clamp tie-to-rank0 bug!)
+    mov     dword [rax + 0x24], 2   ; write_capped=2: raw un-clamped argmax (PLASM_CB_DF_TOP1_RAW=1 default)
+    cmp     dword [cb_df_top1_raw], 0
+    jne     .df_lm_wc_ok
+    mov     dword [rax + 0x24], 0   ; PLASM_CB_DF_TOP1_RAW=0: softcapped score compare
+.df_lm_wc_ok:
 
     shl     ecx, 5
     mov     edi, ebx
