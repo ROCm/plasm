@@ -27,6 +27,7 @@ plasm_http_write_all:
     mov [reply],rsi
     mov [reply_bytes],rdx
     ret
+muse_cb_atom_release_slot:
 sched_reap_finished:
 sv_close_conn:
     ret

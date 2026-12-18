@@ -6,6 +6,9 @@ SPX_TP4   ?= 0
 EXTRA_NASM :=
 ifeq ($(SPX_TP4),1)
 EXTRA_NASM += -DMS_SPX_TP4
+ifeq ($(CB_H1),1)
+EXTRA_NASM += -DCB_H1
+endif
 endif
 NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I. $(EXTRA_NASM)
 CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
@@ -17,10 +20,11 @@ SCHED_TEST_OBJS := paged_kv.o radix_tree.o scheduler.o
 TARGET    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
+SWA_COMMIT_TEST := test_scheduler_swa_commit
 
 .PHONY: all objs test verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
 
 objs: $(LIB_OBJS)
 
@@ -48,10 +52,14 @@ $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
 $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+$(SWA_COMMIT_TEST): test_scheduler_swa_commit.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
+
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
 	./$(TARGET)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
+	./$(SWA_COMMIT_TEST)
 
 verify-zero-libc: $(CORE_OBJS)
 	@for f in $(CORE_OBJS); do \
@@ -64,4 +72,4 @@ verify-zero-libc: $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)

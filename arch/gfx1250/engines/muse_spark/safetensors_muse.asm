@@ -62,6 +62,13 @@ extern kfd_mgpu_alloc_vram
 %define ST_MAX_GPUS             8
 %define ST_MAX_NAME_LEN         256
 %define ST_MAX_PATH_LEN         512
+%define ST_RING_EXP_W_BYTES     (MS_MOE_INTER * (MS_MOE_HIDDEN / 2))   ; 8,388,608 B (8 MiB)
+%define ST_RING_EXP_S_BYTES     (MS_MOE_INTER * (MS_MOE_HIDDEN / 32))  ; 524,288 B (512 KiB)
+%ifdef MS_SPX_TP4
+%define ST_KV_POOL_PAGES        262144
+%else
+%define ST_KV_POOL_PAGES        40960
+%endif
 
 ; --- Safetensors dtype codes ---
 %define ST_DTYPE_UNKNOWN        0
@@ -216,6 +223,13 @@ st_s_vram:          db ' vram_bytes=',0
 st_s_mib:           db ' (',0
 st_s_mib_end:       db ' MiB)',10,0
 st_s_nl:            db 10,0
+st_s_proc_env:      db '/proc/self/environ',0
+st_s_env_ring:      db 'PLASM_V19_EP_RING=',0
+st_s_v19_mem_hdr:   db '[V19_RING_MEM] gpu=',0
+st_s_v19_mem_rl:    db ' ring_layers=',0
+st_s_v19_mem_ab:    db ' added_bytes=',0
+st_s_v19_mem_kv:    db ' kv_pool_pages=',0
+st_s_v19_mem_tv:    db ' total_vram_bytes=',0
 
 section .bss
 alignb 64
@@ -230,6 +244,16 @@ global g_st_stats_skipped
 global g_st_vram_bytes
 global g_st_vram_per_gpu
 global g_ep_remap_host
+global g_st_ep_ring_mode
+global g_st_ep_ring_ready
+global g_st_ep_ring_layers
+global g_st_ep_ring_layer_mask
+global g_st_ep_ring_added_bytes
+global st_ep_ring_prim_cnt
+global st_ep_ring_repl_cnt
+global st_ep_ring_prim_mask
+global st_ep_ring_repl_mask
+global st_ep_ring_exp_bytes
 
 g_layers:               resb (ST_MAX_GPUS * MS_N_LAYER * MuseLayer_size)
 alignb 64
@@ -243,6 +267,24 @@ g_st_stats_skipped:     resq 1
 g_st_vram_bytes:        resq 1
 g_st_vram_per_gpu:      resq ST_MAX_GPUS
 g_ep_remap_host:        resq 1                  ; optional u8[62][256] EP8 remap table (0 = contiguous)
+g_st_ep_ring_mode:      resd 1                  ; 0=OFF (default), 1=EP Ring-1 128-expert loader (PLASM_V19_EP_RING=1)
+g_st_ep_ring_ready:     resd 1                  ; 1 iff all 60 interior MXFP4 layers loaded with 128-expert ring replicas
+g_st_ep_ring_layers:    resd 1                  ; count of complete ring-replicated interior layers (0..60)
+g_st_ep_ring_pad:       resd 1
+g_st_ep_ring_layer_mask: resq 1                 ; bit il set iff L<il> has all 4 GPUs x 6 tensors x (64 prim + 64 repl)
+g_st_ep_ring_added_bytes: resq ST_MAX_GPUS      ; extra replica VRAM bytes per GPU (+95.625 GiB/rank across L1..60)
+alignb 64
+st_ep_ring_prim_cnt:    resw (4 * MS_N_LAYER * 6)
+alignb 64
+st_ep_ring_repl_cnt:    resw (4 * MS_N_LAYER * 6)
+alignb 64
+st_ep_ring_prim_mask:   resq (4 * MS_N_LAYER * 6)
+alignb 64
+st_ep_ring_repl_mask:   resq (4 * MS_N_LAYER * 6)
+alignb 64
+st_ep_ring_exp_bytes:   resq (4 * MS_N_LAYER * 6)
+alignb 64
+st_env_buf:             resb 65536
 
 alignb 64
 st_stat_buf:            resb STAT_BUF_SIZE
@@ -263,6 +305,10 @@ global st_load_model_dir
 global st_get_layer
 global st_print_stats
 global st_set_ep_remap
+global st_parse_v19_ep_ring_env
+global st_set_ep_ring_mode
+global st_reset_ep_ring_state
+global st_finalize_ep_ring
 
 ; ============================================================================
 ; Internal string & parsing helpers
@@ -683,6 +729,291 @@ st_get_layer:
 ; st_set_ep_remap(rdi = ptr to u8[62][256] (15872 B), or 0 for contiguous EP8)
 st_set_ep_remap:
     mov [g_ep_remap_host],rdi
+    ret
+
+; st_set_ep_ring_mode(edi = 0|1|2) -> strict setter (anything > 2 becomes 0)
+st_set_ep_ring_mode:
+    xor eax,eax
+    cmp edi,2
+    ja .zero
+    mov eax,edi
+.zero:
+    mov [g_st_ep_ring_mode],eax
+    ret
+
+; st_reset_ep_ring_state(void) -> clears ring readiness, layer mask, added bytes, and counts
+st_reset_ep_ring_state:
+    mov dword [g_st_ep_ring_ready],0
+    mov dword [g_st_ep_ring_layers],0
+    mov qword [g_st_ep_ring_layer_mask],0
+    lea rdi,[g_st_ep_ring_added_bytes]
+    xor eax,eax
+    mov ecx,ST_MAX_GPUS
+    rep stosq
+    lea rdi,[st_ep_ring_prim_cnt]
+    mov ecx,(4 * MS_N_LAYER * 6 * 2 / 8)
+    rep stosq
+    lea rdi,[st_ep_ring_repl_cnt]
+    mov ecx,(4 * MS_N_LAYER * 6 * 2 / 8)
+    rep stosq
+    lea rdi,[st_ep_ring_prim_mask]
+    mov ecx,(4 * MS_N_LAYER * 6)
+    rep stosq
+    lea rdi,[st_ep_ring_repl_mask]
+    mov ecx,(4 * MS_N_LAYER * 6)
+    rep stosq
+    lea rdi,[st_ep_ring_exp_bytes]
+    mov ecx,(4 * MS_N_LAYER * 6)
+    rep stosq
+    ret
+
+; st_parse_v19_ep_ring_env(void) -> eax (0 or 1); strictly parses PLASM_V19_EP_RING=0|1
+; Invalid values fail closed to 0.
+st_parse_v19_ep_ring_env:
+    push rbx
+    push r12
+    mov dword [g_st_ep_ring_mode],0
+    mov edi,AT_FDCWD
+    lea rsi,[st_s_proc_env]
+    mov edx,O_RDONLY | O_CLOEXEC
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    js .env_ret
+    mov ebx,eax
+    xor r12d,r12d
+.env_rd:
+    cmp r12,65534
+    jae .env_rd_done
+    mov edi,ebx
+    lea rsi,[st_env_buf + r12]
+    mov edx,65534
+    sub rdx,r12
+    mov eax,SYS_read
+    syscall
+    test rax,rax
+    jle .env_rd_done
+    add r12,rax
+    jmp .env_rd
+.env_rd_done:
+    mov edi,ebx
+    mov eax,SYS_close
+    syscall
+    lea rdi,[st_env_buf]
+    mov byte [rdi + r12],0
+    mov byte [rdi + r12 + 1],0
+    xor ecx,ecx
+.env_scan:
+    cmp rcx,r12
+    jae .env_ret
+    cmp byte [rdi + rcx],0
+    je .env_adv
+    ; Compare prefix "PLASM_V19_EP_RING=" (18 bytes)
+    xor edx,edx
+.env_cmp:
+    movzx eax,byte [st_s_env_ring + rdx]
+    test al,al
+    jz .env_matched
+    mov r8,rcx
+    add r8,rdx
+    cmp r8,r12
+    jae .env_next
+    cmp al,byte [rdi + r8]
+    jne .env_next
+    inc edx
+    jmp .env_cmp
+.env_matched:
+    lea rax,[rdi + rcx]
+    add rax,rdx                 ; pointer to value after '='
+    ; Strict single-char '0', '1', or '2' followed by NUL; anything else fails closed to 0
+    cmp byte [rax],0
+    je .env_bad
+    cmp byte [rax + 1],0
+    jne .env_bad
+    movzx edx,byte [rax]
+    sub edx,'0'
+    cmp edx,2
+    ja .env_bad
+    mov [g_st_ep_ring_mode],edx
+    jmp .env_next
+.env_bad:
+    mov dword [g_st_ep_ring_mode],0
+.env_next:
+    cmp rcx,r12
+    jae .env_ret
+    cmp byte [rdi + rcx],0
+    je .env_adv
+    inc rcx
+    jmp .env_next
+.env_adv:
+    inc rcx
+    jmp .env_scan
+.env_ret:
+    mov eax,[g_st_ep_ring_mode]
+    pop r12
+    pop rbx
+    ret
+
+; Internal: st_field_to_ring_idx(edi = MuseLayer field_off) -> eax (0..5 or -1)
+st_field_to_ring_idx:
+    cmp edi,MuseLayer.exp_gate_w
+    je .f0
+    cmp edi,MuseLayer.exp_gate_s
+    je .f1
+    cmp edi,MuseLayer.exp_up_w
+    je .f2
+    cmp edi,MuseLayer.exp_up_s
+    je .f3
+    cmp edi,MuseLayer.exp_dn_w
+    je .f4
+    cmp edi,MuseLayer.exp_dn_s
+    je .f5
+    mov eax,-1
+    ret
+.f0:
+    xor eax,eax
+    ret
+.f1:
+    mov eax,1
+    ret
+.f2:
+    mov eax,2
+    ret
+.f3:
+    mov eax,3
+    ret
+.f4:
+    mov eax,4
+    ret
+.f5:
+    mov eax,5
+    ret
+
+; Internal: st_is_ring1_eligible(edi=layer_idx, esi=n_gpus, edx=quant_hint, ecx=field_off)
+; Returns eax = field_idx (0..5) if EP Ring-1 128-expert loading applies (mode 1 or 2), else -1.
+st_is_ring1_eligible:
+    cmp dword [g_st_ep_ring_mode],0
+    je .no
+    cmp dword [g_st_ep_ring_mode],2
+    ja .no
+    cmp esi,4
+    jne .no
+    cmp qword [g_ep_remap_host],0
+    jne .no
+    cmp edi,1
+    jl .no
+    cmp edi,60
+    jg .no
+    cmp edx,MS_QUANT_MXFP4
+    jne .no
+    mov edi,ecx
+    jmp st_field_to_ring_idx
+.no:
+    mov eax,-1
+    ret
+
+; st_finalize_ep_ring(void) -> eax (g_st_ep_ring_ready: 1 iff all 60 L1..60 layers complete)
+st_finalize_ep_ring:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov dword [g_st_ep_ring_ready],0
+    mov dword [g_st_ep_ring_layers],0
+    mov qword [g_st_ep_ring_layer_mask],0
+
+    cmp dword [g_st_ep_ring_mode],0
+    je .done
+    cmp dword [g_st_ep_ring_mode],2
+    ja .done
+    cmp dword [g_st_n_gpus],4
+    jne .done
+    cmp qword [g_ep_remap_host],0
+    jne .done
+
+    xor r14d,r14d               ; ring_layers count
+    xor r15d,r15d               ; ring_layer_mask (u64)
+    mov r12d,1                  ; il = 1..60
+.layer_lp:
+    cmp r12d,60
+    jg .layers_done
+    xor ebx,ebx                 ; g = 0..3
+.gpu_lp:
+    cmp ebx,4
+    jge .layer_complete
+    mov edi,ebx
+    mov esi,r12d
+    call st_get_layer
+    mov r8,rax                  ; MuseLayer*
+    ; Check all 6 MXFP4 pointers non-zero
+    cmp qword [r8 + MuseLayer.exp_gate_w],0
+    je .layer_next
+    cmp qword [r8 + MuseLayer.exp_gate_s],0
+    je .layer_next
+    cmp qword [r8 + MuseLayer.exp_up_w],0
+    je .layer_next
+    cmp qword [r8 + MuseLayer.exp_up_s],0
+    je .layer_next
+    cmp qword [r8 + MuseLayer.exp_dn_w],0
+    je .layer_next
+    cmp qword [r8 + MuseLayer.exp_dn_s],0
+    je .layer_next
+    ; Check prim_cnt == 64, repl_cnt == 64, prim_mask == all-1s, repl_mask == all-1s,
+    ; AND exact expected MXFP4 per-expert byte lengths (8 MiB weight, 512 KiB scale)
+    imul eax,ebx,MS_N_LAYER
+    add eax,r12d
+    imul eax,eax,6
+    xor r13d,r13d               ; f = 0..5
+.f_lp:
+    cmp r13d,6
+    jge .gpu_next
+    lea rcx,[rax + r13]
+    lea r9,[st_ep_ring_prim_cnt]
+    cmp word [r9 + rcx*2],64
+    jne .layer_next
+    lea r9,[st_ep_ring_repl_cnt]
+    cmp word [r9 + rcx*2],64
+    jne .layer_next
+    lea r9,[st_ep_ring_prim_mask]
+    cmp qword [r9 + rcx*8],-1
+    jne .layer_next
+    lea r9,[st_ep_ring_repl_mask]
+    cmp qword [r9 + rcx*8],-1
+    jne .layer_next
+    mov rdx,ST_RING_EXP_W_BYTES
+    test r13d,1
+    jz .f_sz_ok
+    mov rdx,ST_RING_EXP_S_BYTES
+.f_sz_ok:
+    lea r9,[st_ep_ring_exp_bytes]
+    cmp qword [r9 + rcx*8],rdx
+    jne .layer_next
+    inc r13d
+    jmp .f_lp
+.gpu_next:
+    inc ebx
+    jmp .gpu_lp
+.layer_complete:
+    inc r14d
+    bts r15,r12
+.layer_next:
+    inc r12d
+    jmp .layer_lp
+.layers_done:
+    mov [g_st_ep_ring_layers],r14d
+    mov [g_st_ep_ring_layer_mask],r15
+    cmp r14d,60
+    jne .done
+    mov dword [g_st_ep_ring_ready],1
+.done:
+    mov eax,[g_st_ep_ring_ready]
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; ============================================================================
@@ -1686,10 +2017,19 @@ st_upload_ep_expert:
     push r13
     push r14
     push r15
+    sub rsp,24                  ; [rsp+0]=ring_fidx (d), [rsp+8]=owner_gpu (d), [rsp+12]=local_e (d), [rsp+16]=base_va (q)
     mov r12,rdi                 ; StEntry*
     mov r14d,esi                ; n_gpus
     mov ebp,edx                 ; field_off
     mov r15d,ecx                ; quant_hint (MS_QUANT_*)
+
+    ; Check EP Ring-1 eligibility (TP4, contiguous EP, L1..60, MXFP4, 6 gate/up/dn w/s tensors)
+    mov edi,[r12 + StEntry.layer_idx]
+    mov esi,r14d
+    mov edx,r15d
+    mov ecx,ebp
+    call st_is_ring1_eligible
+    mov [rsp + 0],eax           ; -1 if baseline 64-expert, else 0..5
 
     ; Update quant_type metadata across GPUs (upgrade BF16->MXFP4->NVFP4)
     xor ebx,ebx
@@ -1712,11 +2052,17 @@ st_upload_ep_expert:
     js .fused_all
 
     ; --- Per-expert EP sharding (Profile-Guided EP8 remap if g_ep_remap_host!=0 & n_gpus==8, else Contiguous) ---
+    cmp eax,MS_N_EXPERT
+    jae .err_inval
     mov ecx,MS_N_EXPERT
     mov eax,ecx
     xor edx,edx
     div r14d
     mov r13d,eax                ; exp_per_gpu (32 for EP8, 64 for EP4)
+
+    ; EP Ring-1 128-expert host-read-at-load-time path (TP4, contiguous EP, L1..60 MXFP4)
+    cmp dword [rsp + 0],0
+    jge .per_exp_ring1
 
     mov rax,[g_ep_remap_host]
     test rax,rax
@@ -1786,9 +2132,119 @@ st_upload_ep_expert:
     xor eax,eax
     jmp .ret
 
+.per_exp_ring1:
+    ; Validate non-zero expert tensor byte_len
+    cmp qword [r12 + StEntry.byte_len],0
+    je .err_inval
+    ; owner_gpu = E / 64 (0..3), local_e = E % 64 (0..63)
+    mov eax,[r12 + StEntry.expert_idx]
+    mov ebx,eax
+    shr ebx,6                   ; owner_gpu (0..3)
+    and eax,63                  ; local_e (0..63)
+    mov [rsp + 8],ebx           ; save owner_gpu
+    mov [rsp + 12],eax          ; save local_e
+
+    ; Pass 0: primary dest_gpu = owner_gpu, phys_id = local_e (0..63)
+    ; Pass 1: replica dest_gpu = (owner_gpu + 1) & 3, phys_id = 64 + local_e (64..127)
+    xor r13d,r13d               ; pass = 0 (primary), 1 (replica)
+.ring_per_pass:
+    cmp r13d,2
+    jge .ep_done
+    mov ebx,[rsp + 8]           ; owner_gpu
+    mov r15d,[rsp + 12]         ; local_e
+    test r13d,r13d
+    jz .ring_per_dest_ok
+    inc ebx
+    and ebx,3                   ; next_gpu = (owner_gpu + 1) & 3
+    add r15d,64                 ; phys_id = 64 + local_e (64..127)
+.ring_per_dest_ok:
+    mov edi,ebx
+    mov esi,[r12 + StEntry.layer_idx]
+    call st_get_layer
+    mov r8,rax                  ; MuseLayer*
+    mov rax,[r8 + rbp]          ; existing 128-expert VRAM base?
+    test rax,rax
+    jnz .ring_per_have_buf
+
+    ; Lazy-allocate contiguous [128, byte_len] buffer on dest_gpu (64 primary + 64 replica)
+    mov rsi,[r12 + StEntry.byte_len]
+    shl rsi,7                   ; 128 * byte_len (u64)
+    cmp dword [g_st_dry_run],0
+    jne .ring_per_dry
+    push r8
+    push rsi
+    mov edi,ebx
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    pop rsi
+    pop r8
+    test rax,rax
+    jz .err
+    jmp .ring_per_acct
+.ring_per_dry:
+    mov eax,1
+.ring_per_acct:
+    mov [r8 + rbp],rax
+    add [g_st_vram_bytes],rsi
+    lea r9,[g_st_vram_per_gpu]
+    add [r9 + rbx*8],rsi
+    mov rdx,rsi
+    shr rdx,1                   ; added_bytes = 64 * byte_len
+    lea r9,[g_st_ep_ring_added_bytes]
+    add [r9 + rbx*8],rdx
+    ; Record allocated per-expert byte_len for consistency & finalize verification
+    imul ecx,ebx,MS_N_LAYER
+    add ecx,[r12 + StEntry.layer_idx]
+    imul ecx,ecx,6
+    add ecx,[rsp + 0]
+    mov rdx,[r12 + StEntry.byte_len]
+    lea r9,[st_ep_ring_exp_bytes]
+    mov [r9 + rcx*8],rdx
+
+.ring_per_have_buf:
+    ; Verify per-expert byte_len matches allocated slot stride (prevents OOB on corrupt shards!)
+    imul ecx,ebx,MS_N_LAYER
+    add ecx,[r12 + StEntry.layer_idx]
+    imul ecx,ecx,6
+    add ecx,[rsp + 0]
+    mov rdx,[r12 + StEntry.byte_len]
+    lea r9,[st_ep_ring_exp_bytes]
+    cmp [r9 + rcx*8],rdx
+    jne .err_inval
+    ; Update primary/replica count AND 64-bit slot bitmask bit (local_e = id & 63)
+    mov edx,[rsp + 12]          ; local_e in 0..63 (zero-extended in rdx)
+    test r13d,r13d
+    jnz .ring_per_inc_repl
+    lea r9,[st_ep_ring_prim_cnt]
+    inc word [r9 + rcx*2]
+    lea r9,[st_ep_ring_prim_mask]
+    bts qword [r9 + rcx*8],rdx
+    jmp .ring_per_copy
+.ring_per_inc_repl:
+    lea r9,[st_ep_ring_repl_cnt]
+    inc word [r9 + rcx*2]
+    lea r9,[st_ep_ring_repl_mask]
+    bts qword [r9 + rcx*8],rdx
+.ring_per_copy:
+    cmp dword [g_st_dry_run],0
+    jne .ring_per_next
+    ; Direct host-to-VRAM write: base + phys_id * byte_len (64-bit exact!)
+    mov rcx,[r12 + StEntry.byte_len]
+    mov edx,r15d
+    imul rdx,rcx
+    lea rdi,[rax + rdx]
+    mov rsi,[r12 + StEntry.src_ptr]
+    rep movsb
+.ring_per_next:
+    inc r13d
+    jmp .ring_per_pass
+
 .fused_all:
     ; Fused [256, ...] tensor -> Contiguous EP sharding per GPU:
     ; GPU g gets global experts [g * exp_per_gpu .. (g+1) * exp_per_gpu - 1]
+    cmp dword [rsp + 0],0
+    jge .fused_ring1
+
     mov rax,[r12 + StEntry.byte_len]
     xor edx,edx
     mov ecx,r14d
@@ -1848,6 +2304,97 @@ st_upload_ep_expert:
     inc ebx
     jmp .fused_gpu_lp
 
+.fused_ring1:
+    ; Fused [256, ...] EP Ring-1 host-read-at-load-time (TP4, L1..60 MXFP4):
+    ; GPU g allocates 2*chunk_bytes (128 experts):
+    ;   [0..63]   <- host src_ptr + g * chunk_bytes
+    ;   [64..127] <- host src_ptr + ((g + 3) & 3) * chunk_bytes
+    mov rax,[r12 + StEntry.byte_len]
+    test rax,rax
+    jz .err_inval
+    test rax,255
+    jnz .err_inval
+    shr rax,2
+    mov r15,rax                 ; r15 = chunk_bytes (64 experts)
+
+    xor ebx,ebx                 ; g = 0..3
+.fring_gpu_lp:
+    cmp ebx,4
+    jge .ep_done
+
+    mov edi,ebx
+    mov esi,[r12 + StEntry.layer_idx]
+    call st_get_layer
+    mov r8,rax                  ; MuseLayer*
+
+    lea rsi,[r15 + r15]         ; alloc_bytes = 2 * chunk_bytes (128 experts)
+    cmp dword [g_st_dry_run],0
+    jne .fring_dry
+    push r8
+    push rsi
+    mov edi,ebx
+    mov edx,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_mgpu_alloc_vram
+    pop rsi
+    pop r8
+    test rax,rax
+    jz .err
+    jmp .fring_acct
+.fring_dry:
+    mov eax,1
+.fring_acct:
+    mov [r8 + rbp],rax
+    mov [rsp + 16],rax          ; save base_va
+    add [g_st_vram_bytes],rsi
+    lea r9,[g_st_vram_per_gpu]
+    add [r9 + rbx*8],rsi
+    lea r9,[g_st_ep_ring_added_bytes]
+    add [r9 + rbx*8],r15        ; added_bytes = chunk_bytes (64 replica experts)
+
+    ; Record 64 primary + 64 replica experts, all-ones 64-bit masks, and per-expert byte_len
+    imul ecx,ebx,MS_N_LAYER
+    add ecx,[r12 + StEntry.layer_idx]
+    imul ecx,ecx,6
+    add ecx,[rsp + 0]
+    lea r9,[st_ep_ring_prim_cnt]
+    add word [r9 + rcx*2],64
+    lea r9,[st_ep_ring_repl_cnt]
+    add word [r9 + rcx*2],64
+    lea r9,[st_ep_ring_prim_mask]
+    mov qword [r9 + rcx*8],-1
+    lea r9,[st_ep_ring_repl_mask]
+    mov qword [r9 + rcx*8],-1
+    mov rdx,r15
+    shr rdx,6                   ; exp_bytes = chunk_bytes / 64 = total_bytes / 256
+    lea r9,[st_ep_ring_exp_bytes]
+    mov [r9 + rcx*8],rdx
+
+    cmp dword [g_st_dry_run],0
+    jne .fring_next
+
+    ; 1. Primary half [0..63]: host src_ptr + g * chunk_bytes -> base_va + 0
+    mov rdi,[rsp + 16]
+    mov rsi,rbx
+    imul rsi,r15
+    add rsi,[r12 + StEntry.src_ptr]
+    mov rcx,r15
+    rep movsb
+
+    ; 2. Replica half [64..127]: host src_ptr + prev * chunk_bytes -> base_va + chunk_bytes
+    mov rdi,[rsp + 16]
+    add rdi,r15
+    lea edx,[ebx + 3]
+    and edx,3                   ; prev = (g + 3) & 3
+    mov rsi,rdx
+    imul rsi,r15
+    add rsi,[r12 + StEntry.src_ptr]
+    mov rcx,r15
+    rep movsb
+
+.fring_next:
+    inc ebx
+    jmp .fring_gpu_lp
+
 .fused_gpu_done:
     cmp dword [g_st_dry_run],0
     jne .ep_done
@@ -1887,9 +2434,13 @@ st_upload_ep_expert:
     inc ebx
     jmp .fused_remap_lp
 
+.err_inval:
+    mov rax,-22
+    jmp .ret
 .err:
     mov rax,-12
 .ret:
+    add rsp,24
     pop r15
     pop r14
     pop r13
@@ -2637,7 +3188,7 @@ st_load_model_dir:
     mov r14d,edx                ; n_shards
     xor r15d,r15d               ; total loaded
 
-    ; Reset loader stats
+    ; Reset loader stats & parse PLASM_V19_EP_RING=0|1 from /proc/self/environ
     mov qword [g_st_stats_loaded],0
     mov qword [g_st_stats_skipped],0
     mov qword [g_st_vram_bytes],0
@@ -2645,6 +3196,8 @@ st_load_model_dir:
     xor eax,eax
     mov ecx,ST_MAX_GPUS
     rep stosq
+    call st_reset_ep_ring_state
+    call st_parse_v19_ep_ring_env
 
     mov ebx,1                   ; shard_idx = 1..n_shards
 
@@ -2696,6 +3249,7 @@ st_load_model_dir:
     jmp .shard_lp
 
 .done_ok:
+    call st_finalize_ep_ring
     mov rax,r15
     jmp .ret
 .fail_rbp:
@@ -2816,6 +3370,38 @@ st_print_stats:
     jmp .gpu_lp
 
 .done:
+    ; Emit per-GPU [V19_RING_MEM] startup VRAM accounting
+    xor ebx,ebx
+.ring_mem_lp:
+    cmp ebx,r12d
+    jge .ring_mem_done
+    lea rdi,[st_s_v19_mem_hdr]
+    call st_wr_str
+    mov edi,ebx
+    call st_wr_u64
+    lea rdi,[st_s_v19_mem_rl]
+    call st_wr_str
+    mov edi,[g_st_ep_ring_layers]
+    call st_wr_u64
+    lea rdi,[st_s_v19_mem_ab]
+    call st_wr_str
+    lea r8,[g_st_ep_ring_added_bytes]
+    mov rdi,[r8 + rbx*8]
+    call st_wr_u64
+    lea rdi,[st_s_v19_mem_kv]
+    call st_wr_str
+    mov edi,ST_KV_POOL_PAGES
+    call st_wr_u64
+    lea rdi,[st_s_v19_mem_tv]
+    call st_wr_str
+    mov rdi,[r13 + rbx*8]
+    call st_wr_u64
+    lea rdi,[st_s_nl]
+    call st_wr_str
+    inc ebx
+    jmp .ring_mem_lp
+
+.ring_mem_done:
     pop r13
     pop r12
     pop rbx

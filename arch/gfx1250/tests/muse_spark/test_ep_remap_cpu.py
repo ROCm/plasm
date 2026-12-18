@@ -23,12 +23,14 @@ class TestEpRemap(unittest.TestCase):
 g_st_dry_run: resd 1
 section .text
 global _start
-maxrun_env:
-    ret
 """
-        src += main[main.index('muse_print_str:'):main.index('muse_print_hex64:')]
+        src += main[main.index('muse_print_str:'):main.index('muse_print_stderr:')]
         src += main[main.index('m_parse_u32:'):main.index('m_verify_loaded_weights:')]
-        src += main[main.index('\n_start:'):main.index('    ; Compute derived TP/EP shard sizes')]
+        # Keep argc and argv setup, skipping environment and trace initialization.
+        start = main.index('\n_start:')
+        after_argv = main.index('\n', main.index('lea r12,[rsp + 8]', start))
+        src += main[start:after_argv + 1]
+        src += main[main.index('    lea rdi,[m_banner]', start):main.index('    ; Compute derived TP/EP shard sizes')]
         src += """
     xor edi,edi
     cmp qword [g_ep_remap_path],0

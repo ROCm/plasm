@@ -90,9 +90,7 @@ struc SchedReq
     .admit_step:        resq 1      ; +0x48 scheduler step when admitted (for preemption victim)
     .draft_toks:        resd 8      ; +0x50..+0x6F current B=8 draft block
     .committed_pages:   resd 1      ; +0x70 full 16-token pages committed to RadixTree
-    ._pad:              resd 1      ; +0x74 reserved
-    .radix_cursor_tail: resd 1      ; +0x78 cached leaf_node_id + 1 (0 = empty cursor)
-    .radix_cursor_epoch:resd 1      ; +0x7C low 32 bits of RadixTree.stat_evictions
+    ._pad:              resd 3      ; +0x74..+0x7F exact 128 bytes
 endstruc
 
 ; ============================================================================

@@ -1,6 +1,7 @@
 ; Single-request driver for the real host batch and completion code.
 ; Only the scheduler, radix tree and page allocator are linked.
 section .data
+cb_v16_atom_min_kv: dd 0
 global g_dflash2_dir
 g_dflash2_dir: dq 1
 section .bss
@@ -19,6 +20,13 @@ donor_skip: resd 1
 section .text
 extern sched_step_complete
 
+sv_synth_draw:
+    ud2  ; synthetic acceptance must stay off in replay tests
+muse_cb_atom_reap_slots:
+muse_cb_atom_sync_and_repack:
+muse_cb_atom_swa_sync_and_repack:
+    xor eax, eax
+    ret
 sv_cb_send_sse_hdr:
     cmp dword [rsi + CbReqState.sse_hdr_sent], 0
     jne .done
@@ -85,4 +93,6 @@ serve_step:
     pop rbp
     pop rbx
     ret
+.cb_gpu_fault:
+    ud2  ; mocked repack cannot fail
 section .note.GNU-stack noalloc noexec nowrite progbits

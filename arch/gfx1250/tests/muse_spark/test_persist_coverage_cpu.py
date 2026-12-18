@@ -37,7 +37,7 @@ def disassemble(path):
 
 
 @pytest.mark.parametrize('variant,width,grid', [
-    ('gu_mxfp4', 32, 1024), ('dn_mxfp4', 64, 1024),
+    ('gu_mxfp4', 32, 2560), ('dn_mxfp4', 64, 1024),
     ('gu_mxfp4_m32', 64, 1536), ('dn_mxfp4_m32', 128, 1024),
 ])
 def test_persistent_tasks(tmp_path, variant, width, grid):
@@ -79,3 +79,11 @@ def test_persistent_tasks(tmp_path, variant, width, grid):
                 marks[start + grid:stop:grid] = b'\x01' * count
         missing = marks.count(0)
         assert not missing, f'{live} live tiles: {missing} of {tasks} tasks skipped'
+
+
+def test_gu_mxfp4_host_grid_matches_kernel():
+    batch_asm = (SERVING / 'muse_batch_816b.asm').read_text()
+    assert 'mov     ecx, (2560 * 32)' in batch_asm
+    tp4_test = (SERVING / 'test_tp4_kernels.c').read_text()
+    assert tp4_test.count('kfd_mgpu_enqueue(0, k_gu[0], ka') == 4
+    assert tp4_test.count('2560 * 32, 32, 26624)') == 4

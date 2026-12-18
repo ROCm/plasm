@@ -7,13 +7,17 @@
 %define MUSE_BATCH_CONSTS_INC
 
 %define CB_MAX_GPUS             8
+%define CB_KV_N_FULL_LAYERS     16              ; layers 1, 5, 9, ..., 61 ((il & 3) == 1)
+%define CB_KV_N_SWA_LAYERS      46              ; remaining 46 SWA layers (window 2048)
 %ifdef MS_SPX_TP4
 %define CB_MAX_REQS             64
 %define CB_MAX_DF_M             512             ; max batched DFlash2 tokens (64 * 8)
 %define CB_MAX_M                4096            ; max ragged tokens per step (TP4)
 %define CB_MAX_TILES            2112            ; covers M=4096 (M16 L0/L61: 2048+64, M32 MXFP4: 1024+64)
 %define CB_MAX_ATTN_TILES       576             ; 512 prefill tiles (4096/8) + 64 decode tiles
-%define CB_KV_POOL_PAGES        262144          ; 262,144 * 16 = 4,194,304 tokens (131.75 GiB/GPU FP8 KV)
+%define CB_KV_POOL_PAGES        262144          ; legacy uniform baseline (16*827392 + 46*65536 == 62*262144)
+%define CB_KV_FULL_PAGES        827392          ; 16 full layers * 827,392 pages = 13,238,272 full tokens (3.2x!)
+%define CB_KV_SWA_PAGES         65536           ; 46 SWA layers  *  65,536 pages =  1,048,576 SWA tokens
 %define CB_MAX_PAGES_REQ        66560           ; 66,560 * 16 = 1,064,960 tokens/req
 %define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP4 BF16 rings (2048 * 2 * 128 * 2)
 %else
@@ -23,6 +27,8 @@
 %define CB_MAX_TILES            1152            ; MoE 16-tok expert tiles (covers M=2048)
 %define CB_MAX_ATTN_TILES       512             ; max 8-tok GQA AttnTileDesc entries
 %define CB_KV_POOL_PAGES        40960           ; 40960 * 16 = 655,360 tokens BF16 (20.8 GiB/GPU) / 10.4 GiB FP8
+%define CB_KV_FULL_PAGES        CB_KV_POOL_PAGES
+%define CB_KV_SWA_PAGES         CB_KV_POOL_PAGES
 %define CB_MAX_PAGES_REQ        640             ; 640 * 16 = 10,240 tokens/req
 %define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP8 (2048 * 1 * 128 * 4)
 %endif
