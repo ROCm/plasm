@@ -50,6 +50,7 @@ tokens of sliding-window KV (or a re-prefill of those 512 tokens).
 | OpenAI proxy: HF tokenizer + chat template + usage + SSE | `serving/openai_proxy.py --hf-tokenizer` | exact vs HF on Ergo (chat template, 200 encode and 300 decode round trips; 2026-12-17), forwards top_p |
 | AgentX launcher, mock engine | `scripts/agentx_run.sh`, `scripts/mock_engine.py` | client + proxy + mock pass an aiperf smoke run |
 | Serving core: paged KV (full + SWA), radix prefix cache, scheduler | `serving/*.asm` | used by muse_spark |
+| **Muse Spark TP4 serving engine (the base to fork)** | `engines/muse_spark/` (`make SPX_TP4=1`; `serving/SPX_TP4_NOTES.md`) | 4-GPU TP4/EP4; continuous batching verify + batched DFlash2 drafting (c <= 64); chunked prefill (1024-token chunks); 4.19M-token paged KV pool + 524K-node radix cache; prompts up to 1M tokens; token-id HTTP serve (`muse_serve_816b.asm`) that the proxy fronts; zero-libc multi-shard safetensors loader. Greedy + JSON-FSM decoding only; no host KV offload |
 | C OpenAI server | `serving/plasm_serve.c` | prototype: max_tokens <= 128, <= 128 requests, no sampling params |
 | Tensor manifests of the checkpoints | `docs/ergo_tensors.txt`, `docs/ergo_dspark_tensors.txt` | names, dtypes, shapes, shards |
 
@@ -63,12 +64,28 @@ tokens of sliding-window KV (or a re-prefill of those 512 tokens).
    rows of the rank's experts; shared up/down TP4; `tok_embeddings` is **F32** [262144, 8192] (the embed kernel
    reads BF16 today: add an F32 path, HF uses the F32 table); `output` BF16 vocab shard 65536 a rank; norms and
    residual scales. Drafter: 6.1 GB BF16. Load 584 GB in parallel from /mnt/data (NVMe), pinned staging.
-2. **Engine host loop** (`ergo_serve`, C, linking `kfd_mgpu.o` and serving/{scheduler,paged_kv,radix_tree}.o):
-   4 GPUs, the layer dispatch order of ergo_layer_test.py per step, slot/position/page tables per request, the
-   proxy's backend protocol: `POST /v1/completions` {prompt_token_ids, max_tokens, stream: true, ignore_eos,
+2. **Engine: fork the Muse Spark TP4 engine**, not a new one. Muse matches Ergo's shape closely (hidden 8192, MoE
+   intermediate 4096, 256 experts top-8, per-GPU QKV 2560 = 16 q + 2 k + 2 v heads x 128 at TP4, hybrid SWA+RoPE /
+   full+NoPE attention, MXFP4 experts, a block drafter fed by target taps, Lamport transport). Keep its serve
+   layer, scheduler / radix / paged-KV integration, continuous batching control flow, chunked-prefill driver,
+   batched drafting loop and loader mechanics. Change what is model-specific:
+   - loader tensor map (gap 1): fused wqkv with no attention gate, stacked U8 experts with `up_proj` only (relu^2,
+     no gate), shared expert, layer-0 dense MLP, F32 embedding, router `gate_kernel` [H, E], per-expert output-norm
+     scales, post norms and residual scales; vocab 262144 (Muse 202048);
+   - per-layer dispatch: Ergo has no attention gate, no LM-head softcap, relu^2 experts, a shared expert, the
+     per-expert output RMSNorm in combine, the sigmoid residual mix with post norms, FP8 KV on global layers only,
+     GPT-J RoPE, window 512 -- dispatch the Ergo kernels here (`kernels/`, kernarg layouts in the .inc files)
+     where Muse's differ;
+   - DSpark instead of DFlash2: taps [1, 16, 31, 46, 61], fc 5 x 8192 -> 8192, Markov head, confidence head,
+     window 32768;
+   - sampling (gap 4) and host offload (gap 6), which Muse lacks too; build the offload in serving/ so both use it.
+   The proxy's backend protocol: `POST /v1/completions` {prompt_token_ids, max_tokens, stream: true, ignore_eos,
    temperature, top_p} -> SSE `data: {"choices":[{"text":"<space-separated token ids>"}]}` ... `data: [DONE]`,
-   header `X-Plasm-Radix-Hit-Tokens`. First milestone: greedy decode of one prompt on real weights matching HF.
-3. **Prefill.** AgentX prompts are long (up to 160K). Chunked prefill reuses the dense and MoE GEMMs (M is a
+   header `X-Plasm-Radix-Hit-Tokens` (check muse_serve_816b.asm's SSE format against it). First milestone: greedy
+   decode of one prompt on real weights matching HF.
+3. **Prefill.** AgentX prompts are long (up to 160K). Muse's chunked-prefill driver (`muse_prefill_chunked.asm`,
+   with `k_gqa_chunked_prefill_wmma_bf16`) is the template; Ergo needs FP8-KV global and window-512 SWA variants.
+   Chunked prefill reuses the dense and MoE GEMMs (M is a
    runtime argument), QKV (+ RoPE positions, KV staging/scatter) and the boundary / all-gather kernels (rows a rank
    = chunk / 4). Missing: prefill attention for global layers (FP8 KV, causal, long context) and sliding-window
    layers (window 512); aiter's unified_attention 2-D/3-D Gluon kernels cover general query lengths (the forks
@@ -100,5 +117,6 @@ against HF (needs the loader from the night); (c) full decode forward of one req
 engine for a single chat request; (e) prefill kernels; then (f) a short AgentX point with
 `scripts/agentx_run.sh` before offload and DSpark land, to shake out the protocol.
 
-Night agent (no gfx1250): loader (1) against the manifests, engine skeleton (2) with the protocol above, prefill
+Night agent (no gfx1250): fork muse_spark's TP4 engine into engines/ergo (2), loader map (1) against the
+manifests, prefill
 attention forks (3) compiled offline, top-p + synthetic acceptance (4), offload data structures (6).
