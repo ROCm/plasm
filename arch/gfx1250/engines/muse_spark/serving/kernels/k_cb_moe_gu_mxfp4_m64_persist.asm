@@ -4,8 +4,9 @@
 ;   Gate+Up+SwiGLU + In-Epilogue OCP MXFP4 Quant Kernel
 ;   (2x MXFP4 weight reuse per tile -> ~34% less HBM4 weight traffic at c=32/64!)
 ;   Target: gfx1250 ( Wave32, 2 waves/WG, N_TILE=64, SCALE_MODE=2, STAGES=2)
-;   ZERO Barriers, 100% identical 112B kernarg ABI to k_cb_moe_gu_mxfp4_persist.asm!
-;   Launch: block_x = 64, grid_x = 576 * 64, lds_bytes = 53248, vgprs = 128
+;   100% identical 112B kernarg ABI to k_cb_moe_gu_mxfp4_persist.asm!
+;   [atdm] A via TDM into a WG-shared LDS ring (one s_barrier per K stage + one per item), ds_load A fragments
+;   Launch: block_x = 64, grid_x = 384 * 64, lds_bytes = 79872, vgprs = 256
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -14,7 +15,7 @@ bits 64
 %define TDM_SCALE_FLAGS     TDM_FLAG_DEFAULT
 %define WAVES_PER_WG        2
 %define STAGES              2
-%define PERSIST_WGS         576
+%define PERSIST_WGS         384             ; [atdm] 4 WG/CU at LDS 79872 (was 576)
 
 %define N_TILE              64
 %define N_TILE_SHIFT        6
@@ -33,7 +34,11 @@ bits 64
 %define WS_PRE_SUB_BYTES    (16 * 128)                          ; 2048 B
 %define WS_PRE_MAT_BYTES    (ROWS_PER_WAVE * 128)               ; 4096 B
 %define WAVE_LDS_BYTES      (WS_PRELOAD_OFF + 2 * WS_PRE_MAT_BYTES) ; 26624 B
-%define LDS_TOTAL_BYTES     (WAVES_PER_WG * WAVE_LDS_BYTES)     ; 53248 B
+%define A_LDS_OFF           (WAVES_PER_WG * WAVE_LDS_BYTES)     ; [atdm] 53248: WG-shared A ring, 2 x 64 rows x 144 B
+%define A_BUF_BYTES         (64 * W_LDS_ROW_STRIDE)             ; [atdm] 9216
+%define A_BUF_OFF(b)        ((b) * A_BUF_BYTES)
+%define AS_LDS_OFF          (A_LDS_OFF + 2 * A_BUF_BYTES)       ; [atdm] 71680: A scales, 64 rows x 128 B (K = 4096)
+%define LDS_TOTAL_BYTES     (AS_LDS_OFF + 64 * 128)             ; [atdm] 79872 B
 %define OPS_PER_STAGE       2
 %define OPS_HALF_STAGE      1
 
@@ -149,45 +154,61 @@ bits 64
     R4_S_ADD_CO_CI_U32   59, 59, R_IMM(0)
 %endmacro
 
+; [atdm] A stage -> WG-shared ring buffer %1: this wave's R rows (s96 = R, s99 = R << 16), D0 in s92:95, dest s97/s98.
+;   Reuses the weight D1 (s40..47: 128 B rows, 144 B LDS pitch, row stride K/2 = the A row stride) with rows = R.
+%macro ISSUE_A 1
+    R4_S_MOV_B32         93, (97 + (%1))
+    R4_S_MOV_B32         42, 99
+    R4_S_MOV_B32         44, 96
+    G1250_TENSOR_LOAD_TO_LDS 92, 40, TDM_FLAGS
+    R4_S_MOV_B32_LIT     42, (ROWS_PER_WAVE << 16)
+    R4_S_MOV_B32         44, R_IMM(ROWS_PER_WAVE)
+    R4_S_ADD_CO_U32      94, 94, 67
+    R4_S_ADD_CO_CI_U32   95, 95, R_IMM(0)
+%endmacro
+
+; [atdm] start of every consume: own A stage t complete (<= 2 pending = the next weight stage; 0 at the last stage), barrier
+;   (all waves' rows of A stage t are in LDS and every wave is done with stage t-1: each consume ends with s_wait_dscnt 0),
+;   then A stage t+1 goes into the other buffer.
+%macro A_SYNC 2 ; stage_idx, wu_wait_cnt
+    G1250_S_WAIT_TENSORCNT (((%2) != 0) * 2)
+    R4_S_BARRIER
+%if (%2) != 0
+    ISSUE_A (1 - (%1))
+%endif
+%endmacro
+
 %macro ISSUE_TDM_STAGE 1 ; stage_idx
     ISSUE_TDM_WG %1
     ISSUE_TDM_WU %1
 %endmacro
 
 ; Fast M0-only prefetch (when valid_rows <= 16: only 3 global loads, 2x less A traffic!)
-%macro PREFETCH_A_KH0_M0 0
-    R4_GLOBAL_LOAD_B128  10, 3,  8,  0
-    R4_GLOBAL_LOAD_B128  14, 3,  8,  16
-    R4_GLOBAL_LOAD_B32   9,  4,  10, 0
-    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%macro PREFETCH_A_KH0_M0 0   ; [atdm] A kh0 is ds_loaded inside the consume macro now
 %endmacro
 
 %macro CONSUME_TDM_STAGE_M0 3 ; stage_idx, wu_wait_cnt, reissue_flag
+    A_SYNC               %1, %2
+    R4_DS_LOAD_B128      10, 3, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      14, 3, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       9, 4, 0   ; [atdm] A scales kh0
     R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5
 
     R4_DS_LOAD_B128      18, 7, 0
     R4_DS_LOAD_B128      22, 7, 16
     R4_DS_LOAD_B32       34, 8, 0
 
-    R4_GLOBAL_LOAD_B128  48, 3,  8,  0
-    R4_GLOBAL_LOAD_B128  52, 3,  8,  16
-    R4_GLOBAL_LOAD_B32   46, 4,  10, 0
-    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_DS_LOAD_B128      48, 3, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      52, 3, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       46, 4, 4   ; [atdm] A scales kh1
 
-    G1250_S_WAIT_TENSORCNT (%2)
+    G1250_S_WAIT_TENSORCNT ((%2) + ((%2) != 0))   ; [atdm] +1: A stage t+1 was issued after weight stage t+1
 
     R4_DS_LOAD_B128      26, 7, W_U_OFF
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + 16)
     R4_DS_LOAD_B32       35, 8, WS_PRE_MAT_BYTES
 
-    R4_S_WAIT_LOADCNT    3
-    R4_S_WAIT_DSCNT      3
+    R4_S_WAIT_DSCNT      6   ; [atdm] A kh0 + W(kh0) done; A kh1 (3) + W u (3) may pend
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  28
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 10, 18, 64, 9,  34
@@ -220,7 +241,6 @@ bits 64
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + 80)
     R4_DS_LOAD_B32       35, 8, (WS_PRE_MAT_BYTES + 4)
 
-    R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        46, R_VSRC(46), R_VSRC(46), 28
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
@@ -250,62 +270,55 @@ bits 64
     ISSUE_TDM_WU         %1
 %endif
     R4_V_ADD_NC_U32_E32  8, R_IMM(8), 8
+    R4_V_ADD_NC_U32_E32  4, R_IMM(8), 4   ; [atdm] A-scale LDS address += 8 (2 kh)
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 88, 48, 26, 88, 46, 35
 %endmacro
 
 ; Prefetch kh=0 A for all 4 M-subtiles (12 global loads)
-%macro PREFETCH_A_KH0_4 0
-    R4_GLOBAL_LOAD_B128  10, 3, 8, 0
-    R4_GLOBAL_LOAD_B128  14, 3, 8, 16
-    R4_GLOBAL_LOAD_B32   9, 4, 10, 0
-    R4_GLOBAL_LOAD_B128  36, 6, 8, 0
-    R4_GLOBAL_LOAD_B128  40, 6, 8, 16
-    R4_GLOBAL_LOAD_B32   44, 45, 10, 0
-    R4_GLOBAL_LOAD_B128  64, 100, 8, 0
-    R4_GLOBAL_LOAD_B128  68, 100, 8, 16
-    R4_GLOBAL_LOAD_B32   96, 101, 10, 0
-    R4_GLOBAL_LOAD_B128  72, 102, 8, 0
-    R4_GLOBAL_LOAD_B128  76, 102, 8, 16
-    R4_GLOBAL_LOAD_B32   97, 103, 10, 0
-    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%macro PREFETCH_A_KH0_4 0   ; [atdm] A kh0 is ds_loaded inside the consume macro now
 %endmacro
 
 ; Consume 1 TDM stage across 4 M-subtiles: each LDS weight fragment feeds 4 WMMAs
 %macro CONSUME_TDM_STAGE_4 3 ; stage_idx, wu_wait_cnt, reissue_flag
+    A_SYNC               %1, %2
+    R4_DS_LOAD_B128      10, 3, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      14, 3, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       9, 4, 0   ; [atdm] A scales kh0
+    R4_DS_LOAD_B128      36, 6, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      40, 6, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       44, 45, 0   ; [atdm] A scales kh0
+    R4_DS_LOAD_B128      64, 100, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      68, 100, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       96, 101, 0   ; [atdm] A scales kh0
+    R4_DS_LOAD_B128      72, 102, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      76, 102, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       97, 103, 0   ; [atdm] A scales kh0
     R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5
     R4_DS_LOAD_B128      18, 7, (0 + 0)
     R4_DS_LOAD_B128      22, 7, ((0 + 0) + 16)
     R4_DS_LOAD_B32       34, 8, (0 + 0)
-    R4_GLOBAL_LOAD_B128  48, 3, 8, 0
-    R4_GLOBAL_LOAD_B128  52, 3, 8, 16
-    R4_GLOBAL_LOAD_B32   46, 4, 10, 0
-    R4_GLOBAL_LOAD_B128  56, 6, 8, 0
-    R4_GLOBAL_LOAD_B128  60, 6, 8, 16
-    R4_GLOBAL_LOAD_B32   47, 45, 10, 0
-    R4_GLOBAL_LOAD_B128  80, 100, 8, 0
-    R4_GLOBAL_LOAD_B128  84, 100, 8, 16
-    R4_GLOBAL_LOAD_B32   98, 101, 10, 0
-    R4_GLOBAL_LOAD_B128  88, 102, 8, 0
-    R4_GLOBAL_LOAD_B128  92, 102, 8, 16
-    R4_GLOBAL_LOAD_B32   99, 103, 10, 0
-    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
-    G1250_S_WAIT_TENSORCNT (%2)
+    R4_DS_LOAD_B128      48, 3, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      52, 3, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       46, 4, 4   ; [atdm] A scales kh1
+    R4_DS_LOAD_B128      56, 6, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      60, 6, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       47, 45, 4   ; [atdm] A scales kh1
+    R4_DS_LOAD_B128      80, 100, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      84, 100, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       98, 101, 4   ; [atdm] A scales kh1
+    R4_DS_LOAD_B128      88, 102, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      92, 102, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       99, 103, 4   ; [atdm] A scales kh1
+    G1250_S_WAIT_TENSORCNT ((%2) + ((%2) != 0))   ; [atdm] +1: A stage t+1 was issued after weight stage t+1
     R4_DS_LOAD_B128      26, 7, (W_U_OFF + 0)
     R4_DS_LOAD_B128      30, 7, ((W_U_OFF + 0) + 16)
     R4_DS_LOAD_B32       35, 8, (WS_PRE_MAT_BYTES + 0)
-    R4_S_WAIT_LOADCNT    12
+    R4_S_WAIT_DSCNT      15   ; [atdm] A kh0 + W(kh0) done; A kh1 (12) + W u (3) may pend
     R4_V_PERM_B32        9, R_VSRC(9), R_VSRC(9), 28
     R4_V_PERM_B32        44, R_VSRC(44), R_VSRC(44), 28
     R4_V_PERM_B32        96, R_VSRC(96), R_VSRC(96), 28
     R4_V_PERM_B32        97, R_VSRC(97), R_VSRC(97), 28
-    R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 128, 10, 18, 128, 9, 34
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 160, 36, 18, 160, 44, 34
@@ -341,7 +354,6 @@ bits 64
     R4_DS_LOAD_B128      26, 7, (W_U_OFF + 64)
     R4_DS_LOAD_B128      30, 7, ((W_U_OFF + 64) + 16)
     R4_DS_LOAD_B32       35, 8, (WS_PRE_MAT_BYTES + 4)
-    R4_S_WAIT_LOADCNT    0
     R4_V_PERM_B32        46, R_VSRC(46), R_VSRC(46), 28
     R4_V_PERM_B32        47, R_VSRC(47), R_VSRC(47), 28
     R4_V_PERM_B32        98, R_VSRC(98), R_VSRC(98), 28
@@ -378,6 +390,10 @@ bits 64
     ISSUE_TDM_WU         %1
 %endif
     R4_V_ADD_NC_U32_E32  8, R_IMM(8), 8
+    R4_V_ADD_NC_U32_E32  4, R_IMM(8), 4   ; [atdm] A-scale LDS address += 8 (2 kh)
+    R4_V_ADD_NC_U32_E32  45, R_IMM(8), 45   ; [atdm] A-scale LDS address += 8 (2 kh)
+    R4_V_ADD_NC_U32_E32  101, R_IMM(8), 101   ; [atdm] A-scale LDS address += 8 (2 kh)
+    R4_V_ADD_NC_U32_E32  103, R_IMM(8), 103   ; [atdm] A-scale LDS address += 8 (2 kh)
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 152, 48, 26, 152, 46, 35
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 184, 56, 26, 184, 47, 35
@@ -386,17 +402,7 @@ bits 64
 %endmacro
 
 ; Prefetch M0 (v[10..17], v9) and M1 (v[36..43], v44) for kh=0 (6 global loads)
-%macro PREFETCH_A_KH0 0
-    R4_GLOBAL_LOAD_B128  10, 3,  8,  0
-    R4_GLOBAL_LOAD_B128  14, 3,  8,  16
-    R4_GLOBAL_LOAD_B32   9,  4,  10, 0
-    R4_GLOBAL_LOAD_B128  36, 6,  8,  0
-    R4_GLOBAL_LOAD_B128  40, 6,  8,  16
-    R4_GLOBAL_LOAD_B32   44, 45, 10, 0
-    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%macro PREFETCH_A_KH0 0   ; [atdm] A kh0 is ds_loaded inside the consume macro now
 %endmacro
 
 ; Consume 1 TDM stage (256 K-elements = kh=0 + kh=1) across BOTH M0 and M1!
@@ -404,6 +410,13 @@ bits 64
 ;   M0: g0=v[64..71], u0=v[72..79], g1=v[80..87], u1=v[88..95]
 ;   M1: g0=v[96..103], u0=v[104..111], g1=v[112..119], u1=v[120..127]
 %macro CONSUME_TDM_STAGE 3 ; stage_idx, wu_wait_cnt, reissue_flag
+    A_SYNC               %1, %2
+    R4_DS_LOAD_B128      10, 3, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      14, 3, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       9, 4, 0   ; [atdm] A scales kh0
+    R4_DS_LOAD_B128      36, 6, (A_BUF_OFF(%1) + 0)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B128      40, 6, (A_BUF_OFF(%1) + 16)   ; [atdm] A q4 kh0
+    R4_DS_LOAD_B32       44, 45, 0   ; [atdm] A scales kh0
     R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5          ; v7 = stage_base + v_W_lds_base
 
     ; Load Wg0(kh=0) from LDS
@@ -412,25 +425,20 @@ bits 64
     R4_DS_LOAD_B32       34, 8, 0
 
     ; Prefetch kh=1 A0 (v[48..55], v46) & A1 (v[56..63], v47) (6 global loads)
-    R4_GLOBAL_LOAD_B128  48, 3,  8,  0
-    R4_GLOBAL_LOAD_B128  52, 3,  8,  16
-    R4_GLOBAL_LOAD_B32   46, 4,  10, 0
-    R4_GLOBAL_LOAD_B128  56, 6,  8,  0
-    R4_GLOBAL_LOAD_B128  60, 6,  8,  16
-    R4_GLOBAL_LOAD_B32   47, 45, 10, 0
-    R4_S_ADD_CO_U32      8,  8,  R_IMM(64)
-    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_ADD_CO_U32      10, 10, R_IMM(4)
-    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_DS_LOAD_B128      48, 3, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      52, 3, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       46, 4, 4   ; [atdm] A scales kh1
+    R4_DS_LOAD_B128      56, 6, (A_BUF_OFF(%1) + 64)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B128      60, 6, (A_BUF_OFF(%1) + 80)   ; [atdm] A q4 kh1
+    R4_DS_LOAD_B32       47, 45, 4   ; [atdm] A scales kh1
 
-    G1250_S_WAIT_TENSORCNT (%2)
+    G1250_S_WAIT_TENSORCNT ((%2) + ((%2) != 0))   ; [atdm] +1: A stage t+1 was issued after weight stage t+1
 
     R4_DS_LOAD_B128      26, 7, W_U_OFF
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + 16)
     R4_DS_LOAD_B32       35, 8, WS_PRE_MAT_BYTES
 
-    R4_S_WAIT_LOADCNT    6
-    R4_S_WAIT_DSCNT      3
+    R4_S_WAIT_DSCNT      9   ; [atdm] A kh0 + W(kh0) done; A kh1 (6) + W u (3) may pend
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  28
     R4_V_PERM_B32        44, R_VSRC(44), R_VSRC(44), 28
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 28
@@ -469,7 +477,6 @@ bits 64
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + 80)
     R4_DS_LOAD_B32       35, 8, (WS_PRE_MAT_BYTES + 4)
 
-    R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        46, R_VSRC(46), R_VSRC(46), 28
     R4_V_PERM_B32        47, R_VSRC(47), R_VSRC(47), 28
@@ -503,6 +510,8 @@ bits 64
     ISSUE_TDM_WU         %1
 %endif
     R4_V_ADD_NC_U32_E32  8, R_IMM(8), 8
+    R4_V_ADD_NC_U32_E32  4, R_IMM(8), 4   ; [atdm] A-scale LDS address += 8 (2 kh)
+    R4_V_ADD_NC_U32_E32  45, R_IMM(8), 45   ; [atdm] A-scale LDS address += 8 (2 kh)
     R4_V_PERM_B32        35, R_VSRC(35), R_VSRC(35), 28
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 88,  48, 26, 88,  46, 35
     G1250_V_WMMA_SCALE_F32_16X16X128_FP4 120, 56, 26, 120, 47, 35
@@ -704,37 +713,49 @@ times (256 - 64) db 0
 
     ; Per-lane A0/As0 (v3, v4) and A1/As1 (v6, v45) gmem offsets
     R4_S_SUB_CO_U32      67, 22, R_IMM(1)           ; s67 = M - 1
+    R4_S_MOV_B32_LIT     104, W_LDS_ROW_STRIDE           ; [atdm] A LDS row pitch 144
+    R4_S_MOV_B32_LIT     105, 128                        ; [atdm] A-scale LDS row pitch
+    R4_S_MOV_B32_LIT     100, A_LDS_OFF
+    R4_S_MOV_B32_LIT     101, AS_LDS_OFF
     R4_V_LSHLREV_B32_E32 10, R_IMM(5), 2            ; v10 = lane_half * 32
 
     R4_V_MOV_B32_E32     9, 67
     R4_V_CMP_LT_U32_E32  67, 1
     R4_V_CNDMASK_B32_E32 9, R_VSRC(1), 9
-    R4_V_MUL_LO_U32      3, R_VSRC(9), 30
+    R4_V_MUL_LO_U32      3, R_VSRC(9), 104
     R4_V_ADD_NC_U32_E32  3, R_VSRC(3), 10           ; v3 = A0_off
-    R4_V_MUL_LO_U32      4, R_VSRC(9), 29           ; v4 = As0_off
+    R4_V_ADD_NC_U32_E32  3, 100, 3             ; [atdm] + A_LDS_OFF
+    R4_V_MUL_LO_U32      4, R_VSRC(9), 105           ; v4 = As0_off   ; [atdm] LDS row * 128
+    R4_V_ADD_NC_U32_E32  4, 101, 4             ; [atdm] + AS_LDS_OFF
 
     R4_V_ADD_NC_U32_E32  6, R_IMM(16), 1            ; lane_row + 16
     R4_V_MOV_B32_E32     45, 67
     R4_V_CMP_LT_U32_E32  67, 6
     R4_V_CNDMASK_B32_E32 45, R_VSRC(6), 45
-    R4_V_MUL_LO_U32      6, R_VSRC(45), 30
+    R4_V_MUL_LO_U32      6, R_VSRC(45), 104
     R4_V_ADD_NC_U32_E32  6, R_VSRC(6), 10           ; v6 = A1_off
-    R4_V_MUL_LO_U32      45, R_VSRC(45), 29         ; v45 = As1_off
+    R4_V_ADD_NC_U32_E32  6, 100, 6             ; [atdm] + A_LDS_OFF
+    R4_V_MUL_LO_U32      45, R_VSRC(45), 105         ; v45 = As1_off   ; [atdm] LDS row * 128
+    R4_V_ADD_NC_U32_E32  45, 101, 45             ; [atdm] + AS_LDS_OFF
 
     R4_V_ADD_NC_U32_E32  100, R_IMM(32), 1
     R4_V_MOV_B32_E32     101, 67
     R4_V_CMP_LT_U32_E32  67, 100
     R4_V_CNDMASK_B32_E32 101, R_VSRC(100), 101
-    R4_V_MUL_LO_U32      100, R_VSRC(101), 30
+    R4_V_MUL_LO_U32      100, R_VSRC(101), 104
     R4_V_ADD_NC_U32_E32  100, R_VSRC(100), 10
-    R4_V_MUL_LO_U32      101, R_VSRC(101), 29
+    R4_V_ADD_NC_U32_E32  100, 100, 100             ; [atdm] + A_LDS_OFF
+    R4_V_MUL_LO_U32      101, R_VSRC(101), 105   ; [atdm] LDS row * 128
+    R4_V_ADD_NC_U32_E32  101, 101, 101             ; [atdm] + AS_LDS_OFF
     R4_V_ADD_NC_U32_E32  102, R_IMM(48), 1
     R4_V_MOV_B32_E32     103, 67
     R4_V_CMP_LT_U32_E32  67, 102
     R4_V_CNDMASK_B32_E32 103, R_VSRC(102), 103
-    R4_V_MUL_LO_U32      102, R_VSRC(103), 30
+    R4_V_MUL_LO_U32      102, R_VSRC(103), 104
     R4_V_ADD_NC_U32_E32  102, R_VSRC(102), 10
-    R4_V_MUL_LO_U32      103, R_VSRC(103), 29
+    R4_V_ADD_NC_U32_E32  102, 100, 102             ; [atdm] + A_LDS_OFF
+    R4_V_MUL_LO_U32      103, R_VSRC(103), 105   ; [atdm] LDS row * 128
+    R4_V_ADD_NC_U32_E32  103, 101, 103             ; [atdm] + AS_LDS_OFF
     R4_S_MOV_B32_LIT     67, W_LDS_ROW_STRIDE
     R4_V_MUL_LO_U32      5, R_VSRC(1), 67
     R4_V_LSHLREV_B32_E32 8, R_IMM(7), 1
@@ -751,6 +772,49 @@ times (256 - 64) db 0
     ; ========================================================================
     R4_S_LSHR_B32        27, 24, R_IMM(8)
     ISSUE_TDM_STAGE      0
+    ; [atdm] A rows per wave R by path (m64: 32, m32: 16, M0: 8); wave w TDMs rows w*R .. w*R+R-1 of every A stage
+    R4_V_READFIRSTLANE_B32 100, 0
+    R4_S_LSHR_B32        100, 100, R_IMM(5)         ; s100 = wave
+    R4_S_MOV_B32         96, R_IMM(8)
+    R4_S_CMP_GE_U32      S_WTAB_OFF, R_IMM(17)
+    R4_S_CBRANCH_SCC0    .a_r_ok
+    R4_S_MOV_B32         96, R_IMM(16)
+    R4_S_CMP_GE_U32      S_WTAB_OFF, R_IMM(33)
+    R4_S_CBRANCH_SCC0    .a_r_ok
+    R4_S_MOV_B32         96, R_IMM(32)
+.a_r_ok:
+    R4_S_LSHL_B32        99, 96, R_IMM(16)
+    R4_S_MUL_I32         101, 100, 96               ; s101 = first row of this wave
+    R4_S_MOV_B32_LIT     104, W_LDS_ROW_STRIDE
+    R4_S_MUL_I32         104, 101, 104
+    R4_S_MOV_B32_LIT     105, A_LDS_OFF
+    R4_S_ADD_CO_U32      97, 104, 105               ; s97 = A buf 0 dest
+    R4_S_MOV_B32_LIT     105, A_BUF_BYTES
+    R4_S_ADD_CO_U32      98, 97, 105                ; s98 = A buf 1 dest
+    R4_S_MOV_B32_LIT     104, 0x01FFFFFF
+    R4_S_MOV_B32_LIT     105, 0x80000000
+    R4_S_MUL_I32         102, 101, 30               ; rows * K/2
+    R4_S_ADD_CO_U32      94, 8, 102
+    R4_S_ADD_CO_CI_U32   95, 9, R_IMM(0)
+    R4_S_AND_B32         95, 95, 104
+    R4_S_OR_B32          95, 95, 105
+    R4_S_MOV_B32         92, R_IMM(1)
+    R4_S_MUL_I32         102, 101, 29               ; rows * K/32
+    R4_S_ADD_CO_U32      102, 10, 102
+    R4_S_ADD_CO_CI_U32   103, 11, R_IMM(0)
+    R4_S_AND_B32         103, 103, 104
+    R4_S_OR_B32          103, 103, 105
+    R4_S_LSHL_B32        101, 101, R_IMM(7)         ; rows * 128
+    R4_S_MOV_B32_LIT     105, AS_LDS_OFF
+    R4_S_ADD_CO_U32      101, 101, 105
+    R4_S_MOV_B32         100, R_IMM(1)
+    R4_S_BARRIER                                    ; [atdm] item start: every wave is done with the previous item's A / A scales
+    R4_S_MOV_B32         50, 99
+    R4_S_MOV_B32         52, 96
+    G1250_TENSOR_LOAD_TO_LDS 100, 48, TDM_SCALE_FLAGS
+    R4_S_MOV_B32_LIT     50, (ROWS_PER_WAVE << 16)
+    R4_S_MOV_B32         52, R_IMM(ROWS_PER_WAVE)
+    ISSUE_A              0
     ISSUE_TDM_STAGE      1
     R4_S_SUB_CO_U32      27, 27, R_IMM(2)
 
@@ -770,11 +834,9 @@ times (256 - 64) db 0
     R4_S_CMP_GE_U32      27, R_IMM(2)
     R4_S_CBRANCH_SCC0    .k_tail2_m0
 
-    PREFETCH_A_KH0_M0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_M0 0, OPS_PER_STAGE, 1
 
-    PREFETCH_A_KH0_M0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_M0 1, OPS_PER_STAGE, 1
 
@@ -782,10 +844,8 @@ times (256 - 64) db 0
     R4_S_BRANCH          .k_lp2_m0
 
 .k_tail2_m0:
-    PREFETCH_A_KH0_M0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_M0 0, OPS_PER_STAGE, 0
-    PREFETCH_A_KH0_M0
     G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
     CONSUME_TDM_STAGE_M0 1, 0, 0
     R4_S_BRANCH          .k_done
@@ -802,11 +862,9 @@ times (256 - 64) db 0
     R4_S_CMP_GE_U32      27, R_IMM(2)
     R4_S_CBRANCH_SCC0    .k_tail2
 
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 1
 
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE    1, OPS_PER_STAGE, 1
 
@@ -817,22 +875,17 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC1    .k_tail2_0
 
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 1
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE    1, OPS_PER_STAGE, 0
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
     CONSUME_TDM_STAGE    0, 0, 0
     R4_S_BRANCH          .k_done
 
 .k_tail2_0:
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE    0, OPS_PER_STAGE, 0
-    PREFETCH_A_KH0
     G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
     CONSUME_TDM_STAGE    1, 0, 0
 
@@ -971,10 +1024,8 @@ times (256 - 64) db 0
 .k_lp2_64:
     R4_S_CMP_GE_U32      27, R_IMM(2)
     R4_S_CBRANCH_SCC0    .k_tail2_64
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_4  0, OPS_PER_STAGE, 1
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_4  1, OPS_PER_STAGE, 1
     R4_S_SUB_CO_U32      27, 27, R_IMM(2)
@@ -982,21 +1033,16 @@ times (256 - 64) db 0
 .k_tail2_64:
     R4_S_CMP_EQ_U32      27, R_IMM(0)
     R4_S_CBRANCH_SCC1    .k_tail2_64_0
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_4  0, OPS_PER_STAGE, 1
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_4  1, OPS_PER_STAGE, 0
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
     CONSUME_TDM_STAGE_4  0, 0, 0
     R4_S_BRANCH          .k_done64
 .k_tail2_64_0:
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT (OPS_PER_STAGE + OPS_HALF_STAGE)
     CONSUME_TDM_STAGE_4  0, OPS_PER_STAGE, 0
-    PREFETCH_A_KH0_4
     G1250_S_WAIT_TENSORCNT OPS_HALF_STAGE
     CONSUME_TDM_STAGE_4  1, 0, 0
 .k_done64:

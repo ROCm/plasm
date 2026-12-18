@@ -7,6 +7,20 @@
 ; LDS slot, v125 = 4g, v126 = 4j, v127 V^T address); waves 0 / 1 also load k_scale / v_scale. 128 VGPRs.
 ; Engine (P7S): block 128, grid n_tiles*kv*n_splits*128, LDS 27680, kernarg = P7F/P7X ABI (unchanged from v1).
 %define P7X_NO_K64
+;
+; Loader skeleton trims (bit-exact: identical addresses -> identical loaded bytes):
+;  P7X_FA (default on; -DP7X_NO_FA to disable): fast address path for full 32-key chunks (t + 32 <= U_end: the U_end clamp cannot fire;
+;    t is 16-aligned, so key row = chunk offset & 15 and page select = offset >= 16 are thread-invariant). ~-50 VALU per chunk per wave
+;    (4 of 5 v_mul_lo gone). T0 (pp4): -13..-18% on c16 shapes, 24/24 shapes bit-identical to the previous kernel, 10/10 deterministic.
+;  P7X_PF (default on; -DP7X_NO_PF to disable): prefetch the next chunk's two block-table entries into s78/s79 (NOT s106/s107: those are
+;    VCC_LO/HI) at the end of COOP_ISSUE; the next COOP_ISSUE only waits and moves them. T0 (pp5): PFFA2 -9.7..-19.8% (+1.5..3 points over FA alone),
+;    24/24 shapes bit-identical, 10/10 deterministic, no GPU faults.
+%ifndef P7X_NO_FA
+%define P7X_FA
+%endif
+%ifndef P7X_NO_PF
+%define P7X_PF
+%endif
 %define P7X_T 1
 %ifndef P7X_NO_K64
 %define P7X_K64
@@ -353,6 +367,14 @@ bits 64
 ; Cooperative chunk load (issue). All waves run the scalar page lookup. Waves 0-3: K rows (16 B per thread),
 ; waves 4-7: V rows; waves 0 / 1 additionally load k_scale / v_scale of key (t + lane). -> v112..115, v116
 %macro COOP_ISSUE 1
+%ifdef P7X_PF
+%ifnidn %1, pro
+    R4_S_WAIT_KMCNT      0
+    R4_S_MOV_B32         44, 78                    ; page entries of this chunk, prefetched by the previous COOP_ISSUE
+    R4_S_MOV_B32         45, 79
+    R4_S_BRANCH          .ci_p_%1
+%endif
+%endif
 %ifdef P7X_K64
     R4_S_MOV_B32         69, 24                     ; save t
     R4_S_ADD_CO_U32      24, 24, 68                 ; t' = t + key offset
@@ -390,6 +412,42 @@ bits 64
     R4_S_MUL_I32         44, 44, 41                 ; KV page byte offsets
     R4_S_MUL_I32         45, 45, 41
     R4_S_ADD_CO_U32      30, 24, R_IMM(16)
+%ifdef P7X_FA
+%if P7X_T == 1
+    ; fast path (whole 32-key chunk inside the range: no U_end clamp; t is 16-aligned so key row = (offset in chunk) & 15,
+    ; page = (offset >= 16)): same addresses as the clamped path, per-thread offsets from v27/v28 (K) and v125/v126 (V^T)
+    R4_S_ADD_CO_U32      31, 24, R_IMM(32)
+    R4_S_CMP_LT_U32      91, 31
+    R4_S_CBRANCH_SCC1    .ci_slow_%1
+    R4_V_CMP_LE_U32_E32  R_IMM(16), 27
+    R4_V_AND_B32_E32     26, R_IMM(15), 27
+    R4_V_MUL_LO_U32      26, R_VSRC(26), 25
+    R4_V_MOV_B32_E32     14, 44
+    R4_V_MOV_B32_E32     15, 45
+    R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
+    R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 26
+    R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 28
+    R4_GLOBAL_LOAD_B128  112, 14, 8, 0
+    R4_V_CMP_LE_U32_E32  R_IMM(16), 125
+    R4_V_AND_B32_E32     26, R_IMM(15), 125
+    R4_V_MUL_LO_U32      26, R_VSRC(26), 25
+    R4_V_MOV_B32_E32     127, 44
+    R4_V_MOV_B32_E32     15, 45
+    R4_V_CNDMASK_B32_E32 127, R_VSRC(127), 15
+    R4_V_ADD_NC_U32_E32  127, R_VSRC(127), 26
+    R4_V_ADD_NC_U32_E32  127, R_VSRC(127), 126
+    %assign _i 0
+    %rep 4
+    R4_GLOBAL_LOAD_B32   (120 + _i), 127, 10, 0
+    %if _i < 3
+    R4_V_ADD_NC_U32_E32  127, 25, 127                ; next key row (+ kv_stride)
+    %endif
+    %assign _i _i + 1
+    %endrep
+    R4_S_BRANCH          .ci_kv_done_%1
+.ci_slow_%1:
+%endif
+%endif
 %ifdef P7X_VT
     R4_S_CMP_EQ_U32      101, R_IMM(1)
     R4_S_CBRANCH_SCC1    .ci_vt_%1
@@ -465,6 +523,22 @@ bits 64
 .ci_kv_done_%1:
     R4_S_CMP_LT_U32      RW, R_IMM(2)
     R4_S_CBRANCH_SCC0    .ci_done_%1
+%ifdef P7X_FA
+%if P7X_T == 1
+    R4_S_ADD_CO_U32      31, 24, R_IMM(32)
+    R4_S_CMP_LT_U32      91, 31
+    R4_S_CBRANCH_SCC1    .ci_sslow_%1
+    R4_V_CMP_LE_U32_E32  R_IMM(16), 0
+    R4_V_AND_B32_E32     26, R_IMM(15), 0
+    R4_V_LSHLREV_B32_E32 26, R_IMM(2), 26
+    R4_V_MOV_B32_E32     14, 46
+    R4_V_MOV_B32_E32     15, 50
+    R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
+    R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 26
+    R4_S_BRANCH          .ci_sc_tail_%1
+.ci_sslow_%1:
+%endif
+%endif
     ; scale of key t + lane (clamped)
     R4_V_ADD_NC_U32_E32  26, 24, 0
     R4_V_CMP_LT_U32_E32  100, 26
@@ -477,6 +551,7 @@ bits 64
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
     R4_V_LSHLREV_B32_E32 26, R_IMM(2), 26
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 26
+.ci_sc_tail_%1:
     R4_S_CMP_EQ_U32      RW, R_IMM(1)
     R4_S_CBRANCH_SCC1    .ci_vs_%1
     R4_GLOBAL_LOAD_B32   116, 14, 64, 0
@@ -486,6 +561,22 @@ bits 64
 .ci_done_%1:
 %ifdef P7X_K64
     R4_S_MOV_B32         24, 69                     ; restore t
+%endif
+%ifdef P7X_PF
+    ; prefetch the two page-table entries of the next chunk (t + 32): consumed by the next COOP_ISSUE (hides the s_load latency)
+    R4_S_ADD_CO_U32      30, 24, R_IMM(32)
+    R4_S_LSHR_B32        30, 30, R_IMM(4)
+    R4_S_AND_B32         31, 30, 19
+    R4_S_LSHL_B32        31, 31, R_IMM(2)
+    R4_S_ADD_CO_U32      52, 42, 31
+    R4_S_ADD_CO_CI_U32   53, 43, R_IMM(0)
+    R4_S_LOAD_B32        78, 52, 0
+    R4_S_ADD_CO_U32      31, 30, R_IMM(1)
+    R4_S_AND_B32         31, 31, 19
+    R4_S_LSHL_B32        31, 31, R_IMM(2)
+    R4_S_ADD_CO_U32      54, 42, 31
+    R4_S_ADD_CO_CI_U32   55, 43, R_IMM(0)
+    R4_S_LOAD_B32        79, 54, 0
 %endif
 %endmacro
 
@@ -1316,7 +1407,6 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     G1250_V_WMMA_F32_16X16X64_FP8 64, 72, 16, 64
     G1250_V_WMMA_F32_16X16X64_FP8 88, 80, 16, 88
-    R4_V_ADD_NC_U32_E32  6, 102, 29                 ; V operand base (also 1-VALU WMMA WAR gap)
 %endif
     R4_V_ADD_NC_U32_E32  6, 102, 29                 ; V operand base (also 1-VALU WMMA WAR gap)
     ; k_scale keys 8h..8h+7 -> S0 (HEAD: bpermute of k_scale[lane]; same values)
