@@ -3088,3 +3088,4 @@ bits 64
     R4_S_MOV_B32 S_EXEC_LO, 64
     R4_S_WAIT_STORECNT 0
     R4_S_ENDPGM
+    times 4096 dd 0xBF800000   ; s_nop padding (the verifier rejects s_code_end)

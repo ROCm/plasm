@@ -20,10 +20,12 @@ MI455X 2026-12-17 (GPUs 2, 3; S = 448; fp32 partials out, no reduction yet), exa
   (Gluon now: wo 18.4 with its RS push, qkv 22.5 GEMM only, shup 21.2, l0up 44.6, lmhead 265; the Gluon
   4-warp 256x256 tile runs lmhead in 205). Without TDM (compute + LDS reads only): wo 12.7, lmhead 206.7,
   i.e. ~0.81 us a 64-deep step against 0.63 ideal; the feed costs another ~18% on lmhead.
-Open: the "nowmma" / "nostore" DIAG builds hang (krun GPU timeout) on the dispatch after a `rotate` line,
-reproducibly, while the production build passes the same spec; cause unknown. On GPU 1, after two
-timed-out spinning kernels earlier the same day, the production build left whole (tile, split) blocks
-unwritten on XCDs 6-7 (GPUs 2-3 exact): reset GPU 1 before trusting it.
+Images end in 16 KB of s_nop: without padding, builds whose krun code allocation (image + 4 KB, page rounded)
+ended at code + 20 KB faulted there (permission fault, client TCP) and hung the next dispatch; the
+"nowmma" / "nostore" builds and an early build on GPU 1 hit this. Compiled kernels carry s_code_end
+padding, which hsaco2plasm drops (the plasm verifier rejects s_code_end).
+On GPU 1 (after earlier timeouts) the production build once left whole (tile, split) blocks unwritten on
+XCDs 6-7 while GPUs 2-3 were exact: re-test GPU 1 after a reset.
 Next: split-K reduction + fused epilogues (bf16 / relu^2 / RS push), matrix_a_reuse on runs of WMMAs
 sharing A, per-shape tiles (fewer rows a workgroup at small M, 64/192/256 columns), LM head tuning.
 Kernargs: +0 C (fp32 [split, M, N]), +8 X (bf16 [M, K]), +16 W (bf16 [N, K]), +24 M, +28 N, +32 K,
@@ -372,6 +374,9 @@ for i in range(MI):
 e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SV}")
 e("    R4_S_WAIT_STORECNT 0")
 e("    R4_S_ENDPGM")
+# instruction prefetch reads past the end of the code: a dispatch faulted (permission, client TCP) at
+# code + 20 KB when krun's allocation (image + 4 KB, page rounded) ended there; pad like s_code_end does
+e("    times 4096 dd 0xBF800000   ; s_nop padding (the verifier rejects s_code_end)")
 src = "\n".join(out) + "\n"
 OUT = Path(__file__).resolve().parent
 (OUT / f"{NAME}.asm").write_text(src)
