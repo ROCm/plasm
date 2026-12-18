@@ -67,22 +67,7 @@ default rel
 
 ; Offsets inside coherent GTT metadata slab (cb_shared_meta)
 %ifdef MS_SPX_TP4
-%define CB_SM_SIZE              524288          ; 512 KiB
-%define CB_SM_TOK_IDS           0x00000         ; u32[4096] (16 KiB)
-%define CB_SM_TOK_META          0x04000         ; u64[4096] (32 KiB)
-%define CB_SM_ATTN_TILES        0x0C000         ; AttnTileDesc[576] (9 KiB, 16 KiB slot)
-%define CB_SM_DF_CTX_IDX        0x10000         ; u32[4096] (16 KiB)
-%define CB_SM_DF_CTX_META       0x14000         ; u64[4096] (32 KiB)
-%define CB_SM_DF_TOK_IDS        0x1C000         ; u32[512]  ( 2 KiB)
-%define CB_SM_DF_SLOTS          0x1D000         ; u64[64]   (512 B, full 32-bit prefix_len)
-%define CB_SM_DF_BASEPOS        0x1D400         ; u64[64]   (512 B, full 32-bit ring_end/begin)
-%define CB_SM_LM_ROWS           0x1E000         ; u32[4096] (16 KiB, selective LM row map)
-%define CB_SM_BT_FULL           0x22000         ; unused in TP4 GTT fallback
-%define CB_SM_BT_SWA            0x4A000         ; unused in TP4 GTT fallback
-%define CB_DESC_VRAM_SIZE       1048576         ; 1 MiB per-GPU BAR VRAM descriptor + block-table slab
-%define CB_DESC_BT_FULL_OFF     0x22000         ; 448 KiB BT_FULL (up to 114,688 u32 entries)
-%define CB_DESC_BT_SWA_OFF      0x90000         ; 448 KiB BT_SWA  (up to 114,688 u32 entries)
-%define CB_DESC_BT_MAX_B        458752          ; 448 KiB max per table in local VRAM
+%include "cb_desc_vram_fwd.inc"
 %else
 %define CB_SM_SIZE              1048576         ; 1 MiB (covers 128 reqs * 640 pages * 2 tables + DF)
 %define CB_SM_TOK_IDS           0x00000         ; u32[2048]        (  8 KiB)
@@ -595,6 +580,10 @@ cb_reset_ka:
     jmp     .lp
 .done:
     ret
+
+%ifdef MS_SPX_TP4
+DEFINE_CB_DESC_VRAM_UPLOAD_FWD
+%endif
 
 %ifdef CB_PROFILE
 cb_prof_now_ns:
@@ -4208,77 +4197,9 @@ muse_cb_forward_816b:
 %endif
 
 %ifdef MS_SPX_TP4
-    ; Default fallback pointers = host GTT
-    mov     rax, [r12 + CbFwdArgs.bt_full]
-    mov     [cb_cur_bt_full], rax
-    mov     r8,  rax
-    mov     rax, [r12 + CbFwdArgs.bt_swa]
-    mov     [cb_cur_bt_swa], rax
-    mov     r9,  rax
-
-    ; Populate per-GPU descriptor & block-table pointers (local BAR VRAM when PLASM_CB_DESC_VRAM=1)
-    xor     ebx, ebx
-.desc_fwd_g:
-    cmp     ebx, [g_n_gpus]
-    jge     .desc_fwd_done
-    cmp     dword [cb_desc_vram_on], 0
-    je      .desc_fwd_gtt
-    mov     r14, [cb_desc_vram + rbx*8]
-    mov     [cb_cur_desc_ptr + rbx*8], r14
-
-    lea     rdi, [r14 + CB_SM_TOK_IDS]
-    mov     rsi, [r12 + CbFwdArgs.tok_ids]
-    mov     ecx, [rsp + 8]
-    rep     movsd
-
-    lea     rdi, [r14 + CB_SM_TOK_META]
-    mov     rsi, [r12 + CbFwdArgs.tok_meta]
-    mov     ecx, [rsp + 8]
-    rep     movsq
-
-    lea     rdi, [r14 + CB_SM_ATTN_TILES]
-    mov     rsi, [r12 + CbFwdArgs.attn_tiles]
-    mov     ecx, [rsp + 12]
-    shl     ecx, 1
-    rep     movsq
-
-    mov     rsi, [r12 + CbFwdArgs.lm_row_idx]
-    test    rsi, rsi
-    jz      .desc_fwd_bt
-    mov     ecx, [r12 + CbFwdArgs.n_lm]
-    test    ecx, ecx
-    jle     .desc_fwd_bt
-    lea     rdi, [r14 + CB_SM_LM_ROWS]
-    rep     movsd
-.desc_fwd_bt:
-    mov     eax, [r12 + CbFwdArgs.max_reqs]
-    imul    eax, [rsp + 20]         ; total u32 entries in block_table
-    lea     edx, [eax * 4]
-    cmp     edx, CB_DESC_BT_MAX_B
-    ja      .desc_fwd_bt_gtt
-    lea     rdi, [r14 + CB_DESC_BT_FULL_OFF]
-    mov     [cb_cur_bt_full_gpu + rbx*8], rdi
-    mov     rsi, r8
-    mov     ecx, eax
-    rep     movsd
-    lea     rdi, [r14 + CB_DESC_BT_SWA_OFF]
-    mov     [cb_cur_bt_swa_gpu + rbx*8], rdi
-    mov     rsi, r9
-    mov     ecx, eax
-    rep     movsd
-    jmp     .desc_fwd_next
-.desc_fwd_bt_gtt:
-    mov     [cb_cur_bt_full_gpu + rbx*8], r8
-    mov     [cb_cur_bt_swa_gpu + rbx*8], r9
-    jmp     .desc_fwd_next
-.desc_fwd_gtt:
-    mov     [cb_cur_desc_ptr + rbx*8], r13
-    mov     [cb_cur_bt_full_gpu + rbx*8], r8
-    mov     [cb_cur_bt_swa_gpu + rbx*8], r9
-.desc_fwd_next:
-    inc     ebx
-    jmp     .desc_fwd_g
-.desc_fwd_done:
+    mov     rdi, r12
+    mov     rsi, r13
+    call    cb_desc_vram_upload_fwd
 %else
     mov     eax, [r12 + CbFwdArgs.max_reqs]
     imul    eax, [rsp + 20]         ; total u32 entries in block_table
