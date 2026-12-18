@@ -163,7 +163,7 @@ L_00368:
     G1250_V_DUAL VOPD_MOV_B32, 11, R_VSRC(10), 0, VOPD_MOV_B32, 12, R_VSRC(10), 0 ; 00380: v_dual_mov_b32 v11, v10 :: v_dual_mov_b32 v12, v10
     G1250_V_MOV_B32_E32 13, R_VSRC(10)                                         ; 00388: v_mov_b32_e32 v13, v10
     G1250_S_WAIT_ALU 0xf9f                                                     ; 0038c: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 6, 10, S_NULL, 0, M_SCOPE_SYS|M_TH(1)              ; 00390: global_store_b128 v[6:7], v[10:13], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 6, 10, S_NULL, 0, M_SCOPE_DEV              ; 00390: global_store_b128 v[6:7], v[10:13], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 0039c: s_wait_storecnt 0x0
     G1250_GLOBAL_STORE_B128 0, 2, S_NULL                                       ; 003a0: global_store_b128 v[0:1], v[2:5], off
     G1250_S_ENDPGM                                                             ; 003ac: s_endpgm

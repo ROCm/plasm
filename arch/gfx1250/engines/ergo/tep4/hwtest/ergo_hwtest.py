@@ -160,7 +160,9 @@ class Spec:
         else:
             self.lines.append(f"buf {name} {nbytes} zero")
 
-    def dispatch(self, kname, bins, grid, args, time=None, rotate=None):
+    def dispatch(self, kname, bins, grid, args, time=None, rotate=None, consumes=False):
+        """consumes: the kernel resets the buffers it reads (Lamport inboxes); with time, skip the untimed run
+        so rotation slot 0 is still fresh for the first warmup dispatch."""
         k = kernel_iface(kname)
         self.lines += [
             f"kernel {Path(bins) / (kname + '.bin')}",
@@ -190,7 +192,8 @@ class Spec:
                 self.lines.append(f"arg {k[key]} null")
         for a, names in (rotate or {}).items():  # ptr arg cycles through buffers, one per timed dispatch
             self.lines.append(f"rotate {k[f'KA_{a.upper()}']} " + " ".join(names))
-        self.lines.append("run")
+        if not (time and consumes):
+            self.lines.append("run")
         if time:
             self.lines.append(f"time {time[0]} {time[1]}")
             self.timed[len(self.lines)] = kname
@@ -426,6 +429,16 @@ def test_boundary(a, rng, has_shared, my_rank, R=112, capture=False):
         sp.dump(f"xg{i}", np.uint16, (4 * R, H))
     if has_shared:
         sp.dump("sinbox", np.uint16, (4, R, H))
+    if a.time:  # each dispatch resets the inbox it read: rotate fresh copies (non -0.0 fill: no wait)
+        nc = 24
+        rot = {"inbox": [f"inbox{c}" for c in range(nc)]}
+        for c in range(nc):
+            sp.buf(f"inbox{c}", nbytes=parts.nbytes, u16=0x3C00)
+        if has_shared:
+            rot["sinbox"] = [f"sinbox{c}" for c in range(nc)]
+            for c in range(nc):
+                sp.buf(f"sinbox{c}", nbytes=sparts.nbytes, u16=0x3C00)
+        sp.dispatch(name, a.build, [R], args, (4, nc - 4), rot, consumes=True)
     out = sp.run(a.krun, a.dry_run)
 
     branch = bf16_round(bf16_decode(parts).sum(0))
@@ -1188,6 +1201,13 @@ def test_ag(a, rng, mx, S=448):
         (("xq", np.uint8, (S, H)), ("xs", np.uint8, (S, H // 32))) if mx else ()
     ):
         sp.dump(n_, dt, sh)
+    if a.time:  # each dispatch resets the inbox it read: rotate fresh copies (non -0.0 fill: no wait)
+        nc = 24
+        for c in range(nc):
+            sp.buf(f"xg{c}", nbytes=xb.nbytes, u16=0x3C00)
+        sp.dispatch(
+            kname, a.build, [S * (H // 2048)], args, (4, nc - 4), {"XG": [f"xg{c}" for c in range(nc)]}, consumes=True
+        )
     out = sp.run(a.krun, a.dry_run)
     if out is None:
         return True
@@ -1224,6 +1244,8 @@ def test_embed(a, rng, my_rank=2, R=112, vocab=4096):
     sp.dump("res", np.float32, (R, H))
     for i in range(4):
         sp.dump(f"xg{i}", np.uint16, (S, H))
+    if a.time:  # re-runnable: pushes only
+        sp.dispatch("ergo_embed", a.build, [R], args, (3, 50))
     out = sp.run(a.krun, a.dry_run)
     if out is None:
         return True

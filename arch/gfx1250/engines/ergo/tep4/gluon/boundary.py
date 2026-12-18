@@ -15,7 +15,9 @@ order between stores, and the producer's end-of-kernel release publishes them.
 The reader's reset to -0.0 is the opposite case: a plain store can stay dirty in the
 reader's L2 while the next round's remote push lands in HBM over xGMI, and the later
 eviction overwrites the new data with -0.0 (a poller then waits forever: seen as a hang
-at S = 224, 2026-12-17). Resets are write-through system-scope stores (".wt").
+at S = 224, 2026-12-17). Resets are ".wt" stores here, which Triton emits as NT system-scope stores; regen.sh's
+reset_scope_fix.py then makes them device-scope stores without NT (write-through, no dirty line) -- the NT hint
+cost ~20 us a boundary (MI455X 2026-12-17: ergo_boundary_attn 26 -> 7.2 us warm).
 
 _ergo_moe_combine (one program a row t, every rank):
     acc = sum over t's local picks k in top-k order of

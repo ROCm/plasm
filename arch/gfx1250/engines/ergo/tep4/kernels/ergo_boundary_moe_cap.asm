@@ -576,22 +576,22 @@ L_00f84:
     G1250_S_ADD_NC_U64 88, 66, 84                                              ; 00fb8: s_add_nc_u64 s[88:89], s[66:67], s[84:85]
     G1250_S_LSHL_B64 6, 6, R_IMM(1)                                            ; 00fbc: s_lshl_b64 s[6:7], s[6:7], 1
     G1250_S_WAIT_ALU 0xf9f                                                     ; 00fc0: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 38, 42, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 00fc4: global_store_b128 v[38:39], v[42:45], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 38, 42, S_NULL, 0, M_SCOPE_DEV             ; 00fc4: global_store_b128 v[38:39], v[42:45], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 00fd0: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 00fd4: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 38, 42, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 00fd8: global_store_b128 v[38:39], v[42:45], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 38, 42, S_NULL, 16, M_SCOPE_DEV            ; 00fd8: global_store_b128 v[38:39], v[42:45], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 00fe4: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 00fe8: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 40, 42, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 00fec: global_store_b128 v[40:41], v[42:45], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 40, 42, S_NULL, 0, M_SCOPE_DEV             ; 00fec: global_store_b128 v[40:41], v[42:45], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 00ff8: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 00ffc: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 40, 42, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 01000: global_store_b128 v[40:41], v[42:45], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 40, 42, S_NULL, 16, M_SCOPE_DEV            ; 01000: global_store_b128 v[40:41], v[42:45], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 0100c: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 01010: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 36, 42, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 01014: global_store_b128 v[36:37], v[42:45], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 36, 42, S_NULL, 0, M_SCOPE_DEV             ; 01014: global_store_b128 v[36:37], v[42:45], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 01020: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 01024: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 36, 42, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 01028: global_store_b128 v[36:37], v[42:45], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 36, 42, S_NULL, 16, M_SCOPE_DEV            ; 01028: global_store_b128 v[36:37], v[42:45], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 01034: s_wait_storecnt 0x0
     G1250_S_ADD_NC_U64 90, 66, 6                                               ; 01038: s_add_nc_u64 s[90:91], s[66:67], s[6:7]
     G1250_S_LSHL_B64 4, 4, R_IMM(1)                                            ; 0103c: s_lshl_b64 s[4:5], s[4:5], 1
@@ -601,10 +601,10 @@ L_00f84:
     G1250_S_DELAY_ALU 0x9                                                      ; 0104c: s_delay_alu instid0(SALU_CYCLE_1)
     G1250_S_ADD_NC_U64 66, 66, 2                                               ; 01050: s_add_nc_u64 s[66:67], s[66:67], s[2:3]
     G1250_S_WAIT_XCNT 0x0                                                      ; 01054: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 34, 42, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 01058: global_store_b128 v[34:35], v[42:45], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 34, 42, S_NULL, 0, M_SCOPE_DEV             ; 01058: global_store_b128 v[34:35], v[42:45], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 01064: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 01068: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 34, 42, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 0106c: global_store_b128 v[34:35], v[42:45], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 34, 42, S_NULL, 16, M_SCOPE_DEV            ; 0106c: global_store_b128 v[34:35], v[42:45], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 01078: s_wait_storecnt 0x0
     G1250_GLOBAL_LOAD_B128 34, 66, 88, 0, M_SCOPE_SYS|M_TH(1)                  ; 0107c: global_load_b128 v[34:37], v66, s[88:89] th:TH_LOAD_NT scope:SCOPE_SYS
     G1250_S_WAIT_LOADCNT 0x0                                                   ; 01088: s_wait_loadcnt 0x0
@@ -1300,28 +1300,28 @@ L_01f3c:
     G1250_S_LSHR_B32 3, 83, R_IMM(3)                                           ; 02414: s_lshr_b32 s3, s83, 3
     G1250_V_MOV_B64_E32 34, 4                                                  ; 02418: v_mov_b64_e32 v[34:35], s[4:5]
     G1250_S_WAIT_ALU 0xf9f                                                     ; 0241c: s_wait_alu depctr_va_vdst(0)
-    G1250_GLOBAL_STORE_B128 72, 34, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 02420: global_store_b128 v[72:73], v[34:37], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 72, 34, S_NULL, 0, M_SCOPE_DEV             ; 02420: global_store_b128 v[72:73], v[34:37], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 0242c: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 02430: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 72, 34, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 02434: global_store_b128 v[72:73], v[34:37], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 72, 34, S_NULL, 16, M_SCOPE_DEV            ; 02434: global_store_b128 v[72:73], v[34:37], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 02440: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 02444: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 70, 34, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 02448: global_store_b128 v[70:71], v[34:37], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 70, 34, S_NULL, 0, M_SCOPE_DEV             ; 02448: global_store_b128 v[70:71], v[34:37], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 02454: s_wait_storecnt 0x0
     G1250_V_PK_ADD_F32 54, R_VSRC(54), R_VSRC(56), R_IMM(0), P_OPSEL_HI(7)     ; 02458: v_pk_add_f32 v[54:55], v[54:55], v[56:57]
     G1250_V_MOV_B16_E32 33, R_VSRC(20)                                         ; 02460: v_mov_b16_e32 v33.l, v20.l
     G1250_V_MOV_B16_E32 56, R_VSRC(103)                                        ; 02464: v_mov_b16_e32 v56.l, v103.l
     G1250_S_WAIT_XCNT 0x0                                                      ; 02468: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 70, 34, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 0246c: global_store_b128 v[70:71], v[34:37], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 70, 34, S_NULL, 16, M_SCOPE_DEV            ; 0246c: global_store_b128 v[70:71], v[34:37], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 02478: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 0247c: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 68, 34, S_NULL, 0, M_SCOPE_SYS|M_TH(1)             ; 02480: global_store_b128 v[68:69], v[34:37], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 68, 34, S_NULL, 0, M_SCOPE_DEV             ; 02480: global_store_b128 v[68:69], v[34:37], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 0248c: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 02490: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 68, 34, S_NULL, 16, M_SCOPE_SYS|M_TH(1)            ; 02494: global_store_b128 v[68:69], v[34:37], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 68, 34, S_NULL, 16, M_SCOPE_DEV            ; 02494: global_store_b128 v[68:69], v[34:37], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 024a0: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 024a4: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 0, 34, S_NULL, 0, M_SCOPE_SYS|M_TH(1)              ; 024a8: global_store_b128 v[0:1], v[34:37], off th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 0, 34, S_NULL, 0, M_SCOPE_DEV              ; 024a8: global_store_b128 v[0:1], v[34:37], off scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 024b4: s_wait_storecnt 0x0
     G1250_V_PK_ADD_F32 24, R_VSRC(142), R_VSRC(74), R_IMM(0), P_OPSEL_HI(7)    ; 024b8: v_pk_add_f32 v[24:25], v[142:143], v[74:75]
     G1250_V_PK_ADD_F32 20, R_VSRC(58), R_VSRC(54), R_IMM(0), P_OPSEL_HI(7)     ; 024c0: v_pk_add_f32 v[20:21], v[58:59], v[54:55]
@@ -1329,7 +1329,7 @@ L_01f3c:
     G1250_V_PK_ADD_F32 28, R_VSRC(76), R_VSRC(28), R_IMM(0), P_OPSEL_HI(7)     ; 024d0: v_pk_add_f32 v[28:29], v[76:77], v[28:29]
     G1250_V_LSHLREV_B32_E32 60, R_IMM(16), 18                                  ; 024d8: v_lshlrev_b32_e32 v60, 16, v18
     G1250_S_WAIT_XCNT 0x0                                                      ; 024dc: s_wait_xcnt 0x0
-    G1250_GLOBAL_STORE_B128 0, 34, S_NULL, 16, M_SCOPE_SYS|M_TH(1)             ; 024e0: global_store_b128 v[0:1], v[34:37], off offset:16 th:TH_STORE_NT scope:SCOPE_SYS
+    G1250_GLOBAL_STORE_B128 0, 34, S_NULL, 16, M_SCOPE_DEV             ; 024e0: global_store_b128 v[0:1], v[34:37], off offset:16 scope:SCOPE_DEV
     G1250_S_WAIT_STORECNT 0x0                                                  ; 024ec: s_wait_storecnt 0x0
     G1250_S_WAIT_XCNT 0x0                                                      ; 024f0: s_wait_xcnt 0x0
     G1250_V_DUAL VOPD_ADD_F32, 20, R_VSRC(20), 21, VOPD_LSHLREV_B32, 1, R_IMM(16), 56 ; 024f4: v_dual_add_f32 v20, v20, v21 :: v_dual_lshlrev_b32 v1, 16, v56

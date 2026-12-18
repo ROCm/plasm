@@ -60,6 +60,8 @@ if [[ " $steps " == *" import "* ]]; then
   # the compiler omits s_wait_xcnt after async-to-LDS loads (hangs on MI455X): fix before hashing, so
   # SHA256SUMS is compiler output + these fixes and `make parity` still means "no hand edits since regen"
   python3 "$TOOLS/xcnt_fix.py" --fix "$TEP4"/kernels/ergo_*.asm
+  # inbox resets: ".wt" (NT, system scope) -> device scope without NT (boundary.py docstring)
+  python3 "$TOOLS/reset_scope_fix.py" "$TEP4"/kernels/ergo_boundary_*.asm "$TEP4"/kernels/ergo_ag_consume*.asm
   make -C "$TEP4" -s all
   (cd "$TEP4/build" && sha256sum ergo_*.bin) > "$TEP4/kernels/SHA256SUMS"
   make -C "$TEP4" -s parity verify OBJDUMP="$LLVM/llvm-objdump"
