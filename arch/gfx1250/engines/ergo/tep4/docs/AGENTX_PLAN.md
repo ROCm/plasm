@@ -84,14 +84,18 @@ tokens of sliding-window KV (or a re-prefill of those 512 tokens).
    over 128-token blocks: entries point at GPU pages or host offsets. Offload on session idle and on pool pressure
    (LRU), write-back of global KV blocks plus the sliding-window tail; prefetch when a new turn arrives, before its
    prefill chunk runs. Transfer by a copy kernel reading/writing host memory mapped into the GPU (GTT / userptr),
-   or SDMA. First measure host<->GPU bandwidth per GPU (expected PCIe-class, tens of GB/s): 1.3 GB a 160K
-   session is then tens of ms, versus seconds to re-prefill.
+   or SDMA. Measured 2026-12-17 (one GPU, host GTT memory from `kfd_mgpu_alloc_vram` with KFD_MEM_GTT |
+   WRITABLE | PUBLIC, cached or coherent-uncached alike): a kernel reading host memory ~98 GB/s; writing it ~105
+   GB/s with contiguous 512 B-a-wave stores (ag_consume's copy-out) but only ~17 GB/s with scattered 16 B row
+   pieces (the embed pushes). So offload/restore copy kernels must stream wide contiguous blocks: ~13 ms a
+   direction for a 160K session's 1.3 GB a GPU, versus seconds to re-prefill. Not yet measured: 4 GPUs at once,
+   and SDMA.
 7. **Validation**: greedy and sampled outputs against HF on real weights; GSM8K-style accuracy; the AL gate
    (SPEED-Bench coding prompts at concurrency 64 with real verification against the golden AL for K).
 
 ## Tomorrow (all 4 GPUs after the resets)
 
-Day session, in order: (a) host<->GPU bandwidth test for the offload design; (b) loader + one real-weight layer
+Day session, in order: (a) 4-GPU host<->GPU bandwidth (one GPU done: ~100 GB/s each way); (b) loader + one real-weight layer
 against HF (needs the loader from the night); (c) full decode forward of one request, greedy, vs HF; (d) proxy +
 engine for a single chat request; (e) prefill kernels; then (f) a short AgentX point with
 `scripts/agentx_run.sh` before offload and DSpark land, to shake out the protocol.
