@@ -679,6 +679,12 @@ def perf_moe(a, cfg, rng, S, n_local=64):
         ),
         (5, 100),
     )
+    # production variant: ergo_dense_shdn pushes the shared partials itself
+    ns = f"ergo_moe_combine_m{bm}_ns"
+    nsargs = {"y": "y", "tilee": "tile_e", "tokslot": "tok_slot", "topkw": "topk_w", "escale": "escale"}
+    nsargs |= {"sharedpart": "shared", "rows_per_rank": S // 4, "eps": 1e-12, **inb}
+    ki = kernel_iface(ns)
+    sp.dispatch(ns, a.build, [S], {k: v for k, v in nsargs.items() if f"KA_{k.upper()}" in ki}, (5, 100))
     wbytes = live * I_DIM * H * (1 / 2 + 1 / 32)
     print(
         f"  S={S}, {n_tiles} tiles over {live} live experts: {wbytes / 1e9:.2f} GB of weights a GEMM; "
