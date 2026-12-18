@@ -26,7 +26,11 @@ ended at code + 20 KB faulted there (permission fault, client TCP) and hung the 
 padding, which hsaco2plasm drops (the plasm verifier rejects s_code_end).
 On GPU 1 (after earlier timeouts) the production build once left whole (tile, split) blocks unwritten on
 XCDs 6-7 while GPUs 2-3 were exact: re-test GPU 1 after a reset.
-Next: split-K reduction + fused epilogues (bf16 / relu^2 / RS push), matrix_a_reuse on runs of WMMAs
+COOP (argv[4] = split, argv[5] = 1 for XCD-local units): in-kernel split-K reduction, bf16 Y out, exact.
+  MI455X 2026-12-17: wo s4 21.5 us, shdn s4 21.5, qkv s12 30.1, shup s16 23.8 (XCD-local) -- slower than Gluon
+  (18.4 / 18.2 / 22.5 / 21.2). wo breakdown: main loop + fp32 partial stores 14.7, barrier + device-scope
+  atomics ~4 (arrive; the phase-2 reset add is on the critical path), reduction 2.8, global_wb ~0.6, spin ~0.3.
+Next: fewer bytes (TDM multicast in clusters) or no fp32 partials; reset atomic off the critical path; (bf16 / relu^2 / RS push), matrix_a_reuse on runs of WMMAs
 sharing A, per-shape tiles (fewer rows a workgroup at small M, 64/192/256 columns), LM head tuning.
 Kernargs: +0 C (fp32 [split, M, N]), +8 X (bf16 [M, K]), +16 W (bf16 [N, K]), +24 M, +28 N, +32 K,
 +36 split. Grid = (N / 128) * split workgroups of 128 threads; requires M <= MT_M, N % 128 == 0, K % 64 == 0.
@@ -37,7 +41,12 @@ from pathlib import Path
 
 MT_M = int(sys.argv[1]) if len(sys.argv) > 1 else 448
 NAME = sys.argv[2] if len(sys.argv) > 2 else f"ergo_asm_gemm_m{MT_M}"
-DIAG = sys.argv[3] if len(sys.argv) > 3 else ""  # "nowmma" | "notdm" | "nostore" (timing ablations)
+DIAG = sys.argv[3] if len(sys.argv) > 3 else ""
+COOP = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+XCD_LOCAL = int(sys.argv[5]) if len(sys.argv) > 5 else 0
+CDIAG = (
+    sys.argv[6] if len(sys.argv) > 6 else ""
+)  # coop timing ablations: nowb | nospin | noreduce  # coop: a tile's units on one XCD (tiles % 8 == 0)  # >0: in-kernel split-K reduction with this split, bf16 Y out  # "nowmma" | "notdm" | "nostore" (timing ablations)
 WR = MT_M // 4  # rows a wave
 MI = WR // 16  # m tiles a wave
 NJ = 8  # n tiles (128 columns)
@@ -142,6 +151,182 @@ def tdm_issue(st):
         e(f"    R4_S_ADD_CO_CI_U32 {d0 + 3}, {d0 + 3}, R_IMM(0)")
 
 
+S_T2 = 65
+S_PART, S_YB, S_CNT = 66, 68, 70  # kernargs +40 Y (bf16 [M, N]), +48 Cnt (u32 a tile, zero, self-resetting)
+
+
+def coop_epilogue():
+    """Split-K reduction in the kernel: partials tile-major Part[tile][ks][MT_M][128] fp32 (C kernarg), wave 0 takes
+    the tile counter (device-scope atomic) and spins until all COOP units arrived, then unit ks sums 16-row
+    granules g = ks, ks + COOP, ... over the COOP partials and stores bf16. Needs every unit of a tile resident
+    (grid <= CUs, one workgroup a CU, no other kernel occupying CUs). Counter: 2 COOP adds, the last resets."""
+    SP = COOP
+    e(f"    R4_S_LOAD_B128 {S_YB}, 0, 40")  # s[68:69] Y, s[70:71] Cnt
+    # partial store: row = WR w + 16 i + 8 half + v, col = 16 j + lr; Part + (((tile SP + ks) MT_M + row) 128 + col) 4
+    e(f"    R4_V_LSHLREV_B32_E32 {V_T0}, R_IMM(12), {V_HALF}")  # 8 half rows * 512 B
+    e(f"    R4_V_LSHLREV_B32_E32 {V_ST}, R_IMM(2), {V_LR}")
+    e(f"    R4_V_ADD_NC_U32_E32 {V_ST}, R_VSRC({V_ST}), {V_T0}")
+    e(WAIT_VA_VDST0)
+    e(f"    R4_S_MOV_B32_LIT {S_T0}, {SP}")
+    e(f"    R4_S_MUL_I32 {S_T0}, {S_TILE}, {S_T0}")
+    e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_KS}")
+    e(f"    R4_S_MOV_B32_LIT {S_T1}, {MT_M}")
+    e(f"    R4_S_MUL_I32 {S_T0}, {S_T0}, {S_T1}")  # (tile SP + ks) MT_M
+    e(f"    R4_S_MOV_B32_LIT {S_T1}, {WR}")
+    e(f"    R4_S_MUL_I32 {S_T1}, {S_WAVE}, {S_T1}")
+    e(f"    R4_S_ADD_CO_U32 58, {S_T0}, {S_T1}")  # row index of this wave's row 0
+    e("    R4_S_WAIT_KMCNT 0")
+    for i in range(MI):
+        for v in range(8):
+            e(f"    R4_S_MOV_B32_LIT {S_T0}, {16 * i + v}")
+            e(f"    R4_S_ADD_CO_U32 {S_T0}, 58, {S_T0}")
+            e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(9)")
+            e(f"    R4_S_ADD_CO_U32 60, {S_C}, {S_T0}")
+            e(f"    R4_S_ADD_CO_CI_U32 61, {S_C + 1}, R_IMM(0)")
+            for j in range(NJ):
+                r = acc_reg(i, j) + v
+                msb((r >> 8) << 2)
+                e(f"    R4_GLOBAL_STORE_B32 {V_ST}, {r & 255}, 60, {64 * j}")
+            msb(0)
+    e("    R4_S_WAIT_STORECNT 0")
+    e("    R4_S_BARRIER")
+    # wave 0, one lane: arrive, spin, phase-2 add (the last resets)
+    e(f"    R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)")
+    e("    R4_S_CBRANCH_SCC0 .arrived")
+    e(f"    R4_S_MOV_B32 {S_T2}, S_EXEC_LO")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
+    e(f"    R4_S_LSHL_B32 {S_T0}, {S_TILE}, R_IMM(2)")
+    e(f"    R4_S_ADD_CO_U32 60, {S_CNT}, {S_T0}")
+    e(f"    R4_S_ADD_CO_CI_U32 61, {S_CNT + 1}, R_IMM(0)")
+    e(f"    R4_V_MOV_B32_E32 {V_T0}, R_IMM(0)")
+    e(f"    R4_V_MOV_B32_E32 {V_T0 + 1}, R_IMM(1)")
+    e(WAIT_VA_VDST0)
+    if CDIAG != "nowb":
+        e("    dd 0xee0b007c, 0x00080000, 0x00000000   ; global_wb scope:SCOPE_DEV")
+    e("    R4_S_WAIT_STORECNT 0")
+    e(
+        f"    G1250_GLOBAL_ATOMIC_ADD_U32 {V_T0 + 1}, {V_T0}, {V_T0 + 1}, 60, 0, 12   ; th:TH_ATOMIC_RETURN scope:SCOPE_DEV"
+    )
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {S_T1}, {V_T0 + 1}")
+    e(WAIT_VA_SDST0)
+    e(f"    R4_S_ADD_CO_U32 {S_T1}, {S_T1}, R_IMM(1)")
+    e(".spin:")
+    if CDIAG == "nospin":
+        e("    R4_S_BRANCH .spun")
+    e(f"    R4_S_CMP_GE_U32 {S_T1}, R_IMM({SP})")
+    e("    R4_S_CBRANCH_SCC1 .spun")
+    e(f"    R4_V_MOV_B32_E32 {V_T0 + 1}, R_IMM(0)")
+    e(WAIT_VA_VDST0)
+    e(f"    G1250_GLOBAL_ATOMIC_ADD_U32 {V_T0 + 1}, {V_T0}, {V_T0 + 1}, 60, 0, 12")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {S_T1}, {V_T0 + 1}")
+    e(WAIT_VA_SDST0)
+    e("    R4_S_BRANCH .spin")
+    e(".spun:")
+    e("    dd 0xee0ac07c, 0x00080000, 0x00000000   ; global_inv scope:SCOPE_DEV")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_MOV_B32_E32 {V_T0 + 1}, R_IMM(1)")
+    e(WAIT_VA_VDST0)
+    e(f"    G1250_GLOBAL_ATOMIC_ADD_U32 {V_T0 + 1}, {V_T0}, {V_T0 + 1}, 60, 0, 12")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {S_T1}, {V_T0 + 1}")
+    e(WAIT_VA_SDST0)
+    e(f"    R4_S_CMP_EQ_U32 {S_T1}, R_IMM({2 * SP - 1})")
+    e("    R4_S_CBRANCH_SCC0 .noreset")
+    e(f"    R4_V_MOV_B32_E32 {V_T0 + 1}, R_IMM(0)")
+    e(WAIT_VA_VDST0)
+    e(f"    R4_GLOBAL_STORE_B32 {V_T0}, {V_T0 + 1}, 60, 0")
+    e(".noreset:")
+    e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_T2}")
+    e(".arrived:")
+    e("    R4_S_BARRIER")
+    e("    dd 0xee0ac07c, 0x00080000, 0x00000000   ; global_inv scope:SCOPE_DEV")
+    # reduce: unit ks owns granules g = ks + SP k (g < MT_M / 16); row r of its k-th granule goes to wave
+    # (16 k + r) % 4, so all 4 waves share the work; every load of a wave is in flight at once, one wait
+    NG = MT_M // 16
+    nlist = max((NG - ks + SP - 1) // SP for ks in range(SP))
+    mine = [[(k, r) for k in range(nlist) for r in range(16) if (16 * k + r) % 4 == w] for w in range(4)]
+    assert all(len(m) == len(mine[0]) for m in mine)
+    NR = len(mine[0])  # rows a wave
+    LDB = 16
+    assert LDB + NR * SP * 4 <= 1000, NR * SP * 4
+    e(f"    R4_V_AND_B32_E32 {V_T0}, R_IMM(31), {V_TID}")
+    e(f"    R4_V_LSHLREV_B32_E32 {V_ST}, R_IMM(4), {V_T0}")  # 4 columns a lane: (l % 32) * 16 B
+    e(f"    R4_V_LSHLREV_B32_E32 {V_T0 + 1}, R_IMM(3), {V_T0}")  # bf16 out: (l % 32) * 8 B
+    e(f"    R4_S_LSHL_B32 {S_T0}, {S_TILE}, R_IMM(8)")  # 128 tile * 2 B
+    e(f"    R4_V_ADD_NC_U32_E32 {V_T0 + 1}, {S_T0}, {V_T0 + 1}")
+    e(WAIT_VA_VDST0)
+
+    # partial q base: Part + ((tile SP + q) MT_M) 512 -> s[72 + 2 q'] for q' < 8; for SP > 8 recomputed
+    def part_base(q, sreg):
+        e(f"    R4_S_MOV_B32_LIT {S_T0}, {SP}")
+        e(f"    R4_S_MUL_I32 {S_T0}, {S_TILE}, {S_T0}")
+        e(f"    R4_S_MOV_B32_LIT {S_T1}, {q}")
+        e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_T1}")
+        e(f"    R4_S_MOV_B32_LIT {S_T1}, {MT_M * 512}")
+        e(f"    R4_S_MUL_I32 {S_T0}, {S_T0}, {S_T1}")
+        e(f"    R4_S_ADD_CO_U32 {sreg}, {S_C}, {S_T0}")
+        e(f"    R4_S_ADD_CO_CI_U32 {sreg + 1}, {S_C + 1}, R_IMM(0)")
+
+    if CDIAG == "noreduce":
+        return
+    for w in range(4):
+        e(f".red_w{w}:")
+        e(f"    R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM({w})")
+        e(f"    R4_S_CBRANCH_SCC0 .red_w{w}_end")
+        for q in range(SP):
+            sreg = 72 + 2 * (q % 16)
+            part_base(q, sreg)
+            for n, (k, r) in enumerate(mine[w]):
+                # row offset within the partial: (16 g + r) 512, g = ks + SP k; skip when g >= NG
+                e(f"    R4_S_MOV_B32_LIT {S_T0}, {SP * k}")
+                e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_KS}, {S_T0}")
+                e(f"    R4_S_CMP_LT_U32 {S_T0}, R_IMM({NG})")
+                e(f"    R4_S_CBRANCH_SCC0 .ld_{w}_{q}_{n}")
+                e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(13)")  # 16 rows * 512 B
+                e(f"    R4_S_ADD_CO_U32 104, {sreg}, {S_T0}")
+                e(f"    R4_S_ADD_CO_CI_U32 105, {sreg + 1}, R_IMM(0)")
+                reg = LDB + (n * SP + q) * 4
+                msb((reg >> 8) << 6)
+                e(f"    G1250_GLOBAL_LOAD_B128 {reg & 255}, {V_ST}, 104, {r * 512}, 0x10   ; th:TH_LOAD_NT")
+                msb(0)
+                e(f".ld_{w}_{q}_{n}:")
+        e("    R4_S_WAIT_LOADCNT 0")
+        for n, (k, r) in enumerate(mine[w]):
+            for t in range(4):
+                d = LDB + n * SP * 4 + t
+                for q in range(1, SP):
+                    sr = LDB + (n * SP + q) * 4 + t
+                    msb((d >> 8) | ((sr >> 8) << 2) | ((d >> 8) << 6))
+                    e(f"    R4_V_ADD_F32_E32 {d & 255}, R_VSRC({d & 255}), {sr & 255}")
+            b = LDB + n * SP * 4
+            msb((b >> 8) | ((b >> 8) << 2) | ((b >> 8) << 6))
+            e(f"    G1250_V_CVT_PK_BF16_F32 {b & 255}, R_VSRC({b & 255}), R_VSRC({(b + 1) & 255})")
+            e(f"    G1250_V_CVT_PK_BF16_F32 {(b + 1) & 255}, R_VSRC({(b + 2) & 255}), R_VSRC({(b + 3) & 255})")
+            msb(0)
+        e(WAIT_VA_VDST0)
+        for n, (k, r) in enumerate(mine[w]):
+            b = LDB + n * SP * 4
+            e(f"    R4_S_MOV_B32_LIT {S_T0}, {SP * k}")
+            e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_KS}, {S_T0}")
+            e(f"    R4_S_CMP_LT_U32 {S_T0}, R_IMM({NG})")
+            e(f"    R4_S_CBRANCH_SCC0 .st_{w}_{n}")
+            e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(4)")
+            e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, R_IMM({r})")  # row = 16 g + r
+            e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_M}")
+            e(f"    R4_S_CBRANCH_SCC0 .st_{w}_{n}")
+            e(f"    R4_S_MUL_I32 {S_T0}, {S_T0}, {S_N}")
+            e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(1)")
+            e(f"    R4_S_ADD_CO_U32 60, {S_YB}, {S_T0}")
+            e(f"    R4_S_ADD_CO_CI_U32 61, {S_YB + 1}, R_IMM(0)")
+            msb((b >> 8) << 2)
+            e(f"    G1250_GLOBAL_STORE_B64 {V_T0 + 1}, {b & 255}, 60")
+            msb(0)
+            e(f".st_{w}_{n}:")
+        e(f".red_w{w}_end:")
+
+
 e(f"; {NAME}.asm - generated by exp/asmgemm/gen_gemm.py (hand-written gfx1250 BF16 decode GEMM)")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
@@ -150,7 +335,7 @@ e(f"%define LDS_BYTES {LDS}")
 out.pop()
 out.pop()
 e(f"    dd {LDS}  ; group_segment_fixed_size")
-e("    dd 0, 40, 0")
+e(f"    dd 0, {56 if COOP else 40}, 0")
 e("    dq 256")
 e("    times 20 db 0")
 e("    dd 0x00000a70  ; compute_pgm_rsrc3")
@@ -182,6 +367,22 @@ e(f"    R4_S_SUB_CO_U32 {S_KS}, {S_KS}, {S_SPLIT}")
 e(f"    R4_S_ADD_CO_U32 {S_TILE}, {S_TILE}, R_IMM(1)")
 e("    R4_S_BRANCH .div")
 e(".div_done:")
+if COOP and XCD_LOCAL:
+    # all units of a tile on one XCD (hardware id % 8): tile = p % 8 + 8 (p / (8 SP)), ks = (p / 8) % SP
+    e(f"    R4_S_AND_B32 {S_TILE}, 2, R_IMM(7)")
+    e(f"    R4_S_LSHR_B32 {S_T0}, 2, R_IMM(3)")  # p / 8
+    e(f"    R4_S_MOV_B32 {S_KS}, R_IMM(0)")
+    e(f"    R4_S_MOV_B32 {S_T1}, R_IMM(0)")
+    e(".xd:")
+    e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_SPLIT}")
+    e("    R4_S_CBRANCH_SCC1 .xd_done")
+    e(f"    R4_S_SUB_CO_U32 {S_T0}, {S_T0}, {S_SPLIT}")
+    e(f"    R4_S_ADD_CO_U32 {S_T1}, {S_T1}, R_IMM(1)")
+    e("    R4_S_BRANCH .xd")
+    e(".xd_done:")
+    e(f"    R4_S_MOV_B32 {S_KS}, {S_T0}")  # (p / 8) % SP
+    e(f"    R4_S_LSHL_B32 {S_T1}, {S_T1}, R_IMM(3)")
+    e(f"    R4_S_ADD_CO_U32 {S_TILE}, {S_TILE}, {S_T1}")  # p % 8 + 8 (p / 8 / SP)
 # K slice: kt0 = ks * NKT / split, nk = (ks + 1) * NKT / split - kt0 (integer division by repeated subtraction)
 e(f"    R4_S_LSHR_B32 {S_T0}, {S_K}, R_IMM(6)")  # NKT
 e(f"    R4_S_MUL_I32 {S_T1}, {S_KS}, {S_T0}")
@@ -324,54 +525,57 @@ e("    R4_S_BRANCH .k0")
 e(".last:")
 e("    R4_S_WAIT_DSCNT 0")
 wmma_set(1)
-# ---- epilogue: fp32 partials C[ks, row, col]; row = WR w + 16 i + 8 half + v, col = 128 tile + 16 j + lr
-# addresses and exec masks in SALU (no VALU between the stores)
-e(f"    R4_V_LSHLREV_B32_E32 {V_T0}, R_IMM(3), {V_HALF}")
-e(f"    R4_V_MUL_LO_U32 {V_ST}, R_VSRC({V_T0}), {S_N}")  # 8 half * N
-e(f"    R4_S_LSHL_B32 {S_T1}, {S_TILE}, R_IMM(7)")
-e(f"    R4_V_ADD_NC_U32_E32 {V_ST}, {S_T1}, {V_ST}")
-e(f"    R4_V_ADD_NC_U32_E32 {V_ST}, R_VSRC({V_ST}), {V_LR}")
-e(f"    R4_V_LSHLREV_B32_E32 {V_ST}, R_IMM(2), {V_ST}")
-e(WAIT_VA_VDST0)
-S_ROW, S_LR, S_RV, S_EX, S_SV = 58, 59, 62, 63, 64  # global row of v=0 half=0, local row, rows valid, exec
-e(f"    R4_S_MOV_B32_LIT {S_T0}, {WR}")
-e(f"    R4_S_MUL_I32 {S_LR}, {S_WAVE}, {S_T0}")  # local row0 of this wave
-e(f"    R4_S_MUL_I32 {S_ROW}, {S_KS}, {S_M}")
-e(f"    R4_S_ADD_CO_U32 {S_ROW}, {S_ROW}, {S_LR}")  # ks*M + local row0
-e(f"    R4_S_MOV_B32 {S_SV}, S_EXEC_LO")
-for i in range(MI):
-    for v in range(8):
-        r0 = 16 * i + v
-        # exec: half 0 rows valid if lr0 + r0 < M; half 1 if lr0 + r0 + 8 < M
-        e(
-            f"    R4_S_ADD_CO_U32 {S_T0}, {S_LR}, R_IMM({r0})"
-            if r0 <= 64
-            else f"    R4_S_MOV_B32_LIT {S_T0}, {r0}\n    R4_S_ADD_CO_U32 {S_T0}, {S_LR}, {S_T0}"
-        )
-        e(f"    R4_S_MOV_B32 {S_EX}, R_IMM(0)")
-        e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_M}")
-        e(f"    R4_S_CBRANCH_SCC0 .ex_{i}_{v}")
-        e(f"    R4_S_MOV_B32_LIT {S_EX}, 0xFFFF")
-        e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, R_IMM(8)")
-        e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_M}")
-        e(f"    R4_S_CBRANCH_SCC0 .ex_{i}_{v}")
-        e(f"    R4_S_MOV_B32_LIT {S_EX}, 0xFFFFFFFF")
-        e(f".ex_{i}_{v}:")
-        e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_EX}")
-        # saddr = C + (ROW + r0) * N * 4
-        e(f"    R4_S_MOV_B32_LIT {S_T0}, {r0}")
-        e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_ROW}, {S_T0}")
-        e(f"    R4_S_MUL_I32 {S_T0}, {S_T0}, {S_N}")
-        e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(2)")
-        e(f"    R4_S_ADD_CO_U32 60, {S_C}, {S_T0}")
-        e(f"    R4_S_ADD_CO_CI_U32 61, {S_C + 1}, R_IMM(0)")
-        for j in range(NJ):
-            r = acc_reg(i, j) + v
-            msb((r >> 8) << 2)  # vdata = src1 slot
-            if DIAG != "nostore":
-                e(f"    R4_GLOBAL_STORE_B32 {V_ST}, {r & 255}, 60, {64 * j}")
-        msb(0)
-e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SV}")
+if not COOP:
+    # ---- epilogue: fp32 partials C[ks, row, col]; row = WR w + 16 i + 8 half + v, col = 128 tile + 16 j + lr
+    # addresses and exec masks in SALU (no VALU between the stores)
+    e(f"    R4_V_LSHLREV_B32_E32 {V_T0}, R_IMM(3), {V_HALF}")
+    e(f"    R4_V_MUL_LO_U32 {V_ST}, R_VSRC({V_T0}), {S_N}")  # 8 half * N
+    e(f"    R4_S_LSHL_B32 {S_T1}, {S_TILE}, R_IMM(7)")
+    e(f"    R4_V_ADD_NC_U32_E32 {V_ST}, {S_T1}, {V_ST}")
+    e(f"    R4_V_ADD_NC_U32_E32 {V_ST}, R_VSRC({V_ST}), {V_LR}")
+    e(f"    R4_V_LSHLREV_B32_E32 {V_ST}, R_IMM(2), {V_ST}")
+    e(WAIT_VA_VDST0)
+    S_ROW, S_LR, S_RV, S_EX, S_SV = 58, 59, 62, 63, 64  # global row of v=0 half=0, local row, rows valid, exec
+    e(f"    R4_S_MOV_B32_LIT {S_T0}, {WR}")
+    e(f"    R4_S_MUL_I32 {S_LR}, {S_WAVE}, {S_T0}")  # local row0 of this wave
+    e(f"    R4_S_MUL_I32 {S_ROW}, {S_KS}, {S_M}")
+    e(f"    R4_S_ADD_CO_U32 {S_ROW}, {S_ROW}, {S_LR}")  # ks*M + local row0
+    e(f"    R4_S_MOV_B32 {S_SV}, S_EXEC_LO")
+    for i in range(MI):
+        for v in range(8):
+            r0 = 16 * i + v
+            # exec: half 0 rows valid if lr0 + r0 < M; half 1 if lr0 + r0 + 8 < M
+            e(
+                f"    R4_S_ADD_CO_U32 {S_T0}, {S_LR}, R_IMM({r0})"
+                if r0 <= 64
+                else f"    R4_S_MOV_B32_LIT {S_T0}, {r0}\n    R4_S_ADD_CO_U32 {S_T0}, {S_LR}, {S_T0}"
+            )
+            e(f"    R4_S_MOV_B32 {S_EX}, R_IMM(0)")
+            e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_M}")
+            e(f"    R4_S_CBRANCH_SCC0 .ex_{i}_{v}")
+            e(f"    R4_S_MOV_B32_LIT {S_EX}, 0xFFFF")
+            e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, R_IMM(8)")
+            e(f"    R4_S_CMP_LT_U32 {S_T0}, {S_M}")
+            e(f"    R4_S_CBRANCH_SCC0 .ex_{i}_{v}")
+            e(f"    R4_S_MOV_B32_LIT {S_EX}, 0xFFFFFFFF")
+            e(f".ex_{i}_{v}:")
+            e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_EX}")
+            # saddr = C + (ROW + r0) * N * 4
+            e(f"    R4_S_MOV_B32_LIT {S_T0}, {r0}")
+            e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_ROW}, {S_T0}")
+            e(f"    R4_S_MUL_I32 {S_T0}, {S_T0}, {S_N}")
+            e(f"    R4_S_LSHL_B32 {S_T0}, {S_T0}, R_IMM(2)")
+            e(f"    R4_S_ADD_CO_U32 60, {S_C}, {S_T0}")
+            e(f"    R4_S_ADD_CO_CI_U32 61, {S_C + 1}, R_IMM(0)")
+            for j in range(NJ):
+                r = acc_reg(i, j) + v
+                msb((r >> 8) << 2)  # vdata = src1 slot
+                if DIAG != "nostore":
+                    e(f"    R4_GLOBAL_STORE_B32 {V_ST}, {r & 255}, 60, {64 * j}")
+            msb(0)
+    e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_SV}")
+else:
+    coop_epilogue()
 e("    R4_S_WAIT_STORECNT 0")
 e("    R4_S_ENDPGM")
 # instruction prefetch reads past the end of the code: a dispatch faulted (permission, client TCP) at
@@ -381,9 +585,10 @@ src = "\n".join(out) + "\n"
 OUT = Path(__file__).resolve().parent
 (OUT / f"{NAME}.asm").write_text(src)
 (OUT / f"{NAME}.inc").write_text(
-    f"%define {NAME.upper()}_BLOCK_X 128\n%define {NAME.upper()}_LDS {LDS}\n%define {NAME.upper()}_KARG_SIZE 40\n"
+    f"%define {NAME.upper()}_BLOCK_X 128\n%define {NAME.upper()}_LDS {LDS}\n%define {NAME.upper()}_KARG_SIZE {56 if COOP else 40}\n"
     f"%define {NAME.upper()}_VGPRS 1024\n%define {NAME.upper()}_KA_C 0\n%define {NAME.upper()}_KA_X 8\n"
     f"%define {NAME.upper()}_KA_W 16\n%define {NAME.upper()}_KA_M 24\n%define {NAME.upper()}_KA_N 28\n"
     f"%define {NAME.upper()}_KA_K 32\n%define {NAME.upper()}_KA_SPLIT 36\n"
+    + (f"%define {NAME.upper()}_KA_Y 40\n%define {NAME.upper()}_KA_CNT 48\n" if COOP else "")
 )
 print(f"{NAME}: MT_M={MT_M} waves=4 rows/wave={WR} acc VGPRs={NACC} (v{ACC}..v{VGPRS - 1}) LDS={LDS}")

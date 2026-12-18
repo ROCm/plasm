@@ -379,6 +379,9 @@
 %macro G1250_S_SEXT_I32_I16 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0xf)
     G1250_ENC_SOP1 0xf, %1, %2, %3
 %endmacro
+%macro G1250_S_SEXT_I32_I8 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0xe)
+    G1250_ENC_SOP1 0xe, %1, %2, %3
+%endmacro
 %macro G1250_S_ADD_CO_CI_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x4)
     G1250_ENC_SOP2 0x4, %1, %2, %3, %4
 %endmacro
@@ -399,6 +402,9 @@
 %endmacro
 %macro G1250_S_ASHR_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0xc)
     G1250_ENC_SOP2 0xc, %1, %2, %3, %4
+%endmacro
+%macro G1250_S_BFE_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x27)
+    G1250_ENC_SOP2 0x27, %1, %2, %3, %4
 %endmacro
 %macro G1250_S_BFE_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x26)
     G1250_ENC_SOP2 0x26, %1, %2, %3, %4

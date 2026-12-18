@@ -98,7 +98,7 @@ CASES = {
     "ergo_dense_l0up": ("l0up", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_l0dn": ("l0dn", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_lmhead": ("lmhead", 128, 128, 64, 4, 4, 1, 1, 0),
-    "ergo_dense_router": ("router", 64, 64, 64, 4, 4, 8, 1, 0),
+    "ergo_dense_router": ("router", 64, 64, 128, 4, 4, 4, 1, 0),  # 8.0 us (k64 s8: 8.95, s16: 15.1, s1: 19.1)
     "ergo_dense_draft_gateup": ("dgu", 64, 128, 128, 3, 4, 1, 1, 0),
     "ergo_dense_draft_down": ("ddn", 128, 128, 64, 6, 4, 1, 1, 0),  # 10.4 us (64x128 s16: 15.7)
 }
