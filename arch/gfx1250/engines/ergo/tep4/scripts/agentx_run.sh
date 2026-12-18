@@ -24,7 +24,7 @@ mkdir -p "$OUT"
 curl -sf --max-time 5 "http://127.0.0.1:$ENGINE_PORT/health" > /dev/null || {
   echo "engine not answering on :$ENGINE_PORT (start ergo_serve first)"; exit 1; }
 
-PROXY=ergo-proxy-$$
+PROXY=vgokhale_ergo_proxy_$$
 docker run -d --rm --name "$PROXY" --network host -v "$ROOT/serving:/plasm_serving:ro" -v "$MODEL_DIR:$MODEL_DIR:ro" \
   --entrypoint python3 "$IMAGE" /plasm_serving/openai_proxy.py --model-dir "$MODEL_DIR" --hf-tokenizer \
   --model-name "$SERVED" --host 0.0.0.0 --port "$PROXY_PORT" --backend-port "$ENGINE_PORT" > "$OUT/proxy.id"
@@ -35,7 +35,7 @@ for _ in $(seq 60); do
 done
 curl -sf --max-time 3 "http://127.0.0.1:$PROXY_PORT/v1/models" > /dev/null || { echo "proxy did not come up"; exit 1; }
 
-docker run --rm --network host -v /data:/data -v "$MODEL_DIR:$MODEL_DIR:ro" --entrypoint bash "$IMAGE" -lc "
+docker run --rm --name "vgokhale_aiperf_$$" --network host -v /data:/data -v "$MODEL_DIR:$MODEL_DIR:ro" --entrypoint bash "$IMAGE" -lc "
   aiperf profile --scenario inferencex-agentx-mvp \
     --url http://127.0.0.1:$PROXY_PORT \
     --endpoint /v1/chat/completions --endpoint-type chat --streaming \
