@@ -11,14 +11,19 @@ Epilogue (HF transformers modeling_ergo.py / SGLang ergo.py):
               given per row (Cos, Sin [S, 64] fp32, computed in float64: fp32 angles drift ~0.06 rad at
               1M tokens); global layers are NoPE with no extra scale (global_attention_scale is null)
   q heads -> QOut [S, 16, 128] bf16
+  STAGE_KV (production): k, v heads -> KCache used as the staging buffer KVStage [S, 2 HK, D] bf16, written
+              into the paged caches by ergo_kv_scatter. Else, from here:
   k, v heads -> the paged cache at Slot[t] (block = slot // PAGE, row = slot % PAGE; Slot < 0 skips the
               row): KV_FP8 (global layers) e4m3 of y * k_inv_scale (v_inv_scale), saturating; else bf16.
               Shuffled layouts of the attention kernels, X = 16 (fp8) or 8 (bf16) elements:
               K [nb, HK, D/X, PAGE, X], V [nb, HK, PAGE/X, D, X]
 
 The main loop and split-K fixup are a verbatim copy of _ergo_dense_gemm's (keep them in sync).
-MI455X 2026-12-17: 32.5 us both variants (plain ergo_dense_qkv 23.3); gl.gather for the RoPE partner cost
-13-16 us (now split/join in registers); loading the epilogue operands before the fixup did not help.
+MI455X 2026-12-17 (S = 448): norm and RoPE cost ~0 (no epilogue 22.5 us, without norm/RoPE 33.4, full 33.6);
+the paged KV write from the 16 last-arriving workgroups cost 7.5-9 us. STAGE_KV: 25.2 (global) / 26.3 (swa) /
+27.5 (draft) us + ergo_kv_scatter 3.1-3.3 us. gl.gather for the RoPE partner cost 13-16 us (now split/join in
+registers). Tried: a cooperative split-K fixup (all SPLIT_K units wait for the tile, each finishes 1/3 of the
+rows, paged write kept here): 27.1-27.3 us in one kernel, but it needs the grid co-resident (spin wait).
 """
 
 from dense_gemm import _warp_bases
@@ -51,6 +56,7 @@ def _ergo_qkv_gemm(
     ROPE: gl.constexpr,
     KV_FP8: gl.constexpr,
     NEOX: gl.constexpr,
+    STAGE_KV: gl.constexpr,
     BLOCK_M: gl.constexpr,
     BLOCK_N: gl.constexpr,
     BLOCK_K: gl.constexpr,
@@ -215,6 +221,15 @@ def _ergo_qkv_gemm(
     mask = rmask[:, None] & (cols[None, :] < D)
     if hd < HQ:
         gl.store(QOut + rows.to(gl.int64)[:, None] * (HQ * D) + hd * D + cols[None, :], y.to(gl.bfloat16), mask=mask)
+    elif STAGE_KV:
+        # k, v heads -> the token-major staging rows KVStage [S, 2 * HK, D] (bf16); ergo_kv_scatter (kv_scatter.py)
+        # writes them into the paged caches. Writing the shuffled pages from here cost 7.5-9 us: 192 scattered
+        # 2-8 byte stores a thread on the 16 workgroups that finish last (MI455X 2026-12-17)
+        gl.store(
+            KCache + rows.to(gl.int64)[:, None] * (2 * HK * D) + (hd - HQ) * D + cols[None, :],
+            y.to(gl.bfloat16),
+            mask=mask,
+        )
     else:
         XW: gl.constexpr = 16 if KV_FP8 else 8
         h = (hd - HQ) % HK

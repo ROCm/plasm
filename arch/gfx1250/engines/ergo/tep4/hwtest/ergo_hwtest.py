@@ -1060,9 +1060,12 @@ QKV = {  # kernel -> (page, rope, fp8 KV[, neox RoPE])
 }
 
 
+QKV_STAGED = True  # ergo_qkv_* write staged k/v rows that ergo_kv_scatter puts into the paged caches
+
+
 def test_qkv(a, kname, rng, M=448, nb=64):
-    """QKV projection + q/k RMSNorm (+ GPT-J RoPE) + paged KV write, against numpy (HF modeling_ergo math):
-    the Q output, every written K/V element of the shuffled cache, and untouched cache rows."""
+    """QKV projection + q/k RMSNorm (+ RoPE) -> Q and staged k/v rows, then ergo_kv_scatter into the shuffled
+    paged caches; against numpy (HF modeling_ergo math): Q, every written K/V element, untouched cache rows."""
     page, rope, fp8, *nx = QKV[kname]
     neox = bool(nx and nx[0])
     HQ, HK, D, K_ = 16, 2, 128, 8192
@@ -1090,10 +1093,25 @@ def test_qkv(a, kname, rng, M=448, nb=64):
     tiles = -(-M // bm) * (N // bn)
     sp.buf("part", nbytes=tiles * split * bm * bn * 4)
     sp.buf("cnt", nbytes=tiles * 4)
-    args = {"QOut": "q", "KCache": "kc", "VCache": "vc", "X": "x", "W": "w", "QNormW": "qn", "KNormW": "kn"}
+    sp.buf("kvs", nbytes=M * 2 * HK * D * 2, fill=0x7F)  # staged k, v rows [M, 2 HK, D] bf16
+    args = {"QOut": "q", "KCache": "kvs", "VCache": "vc", "X": "x", "W": "w", "QNormW": "qn", "KNormW": "kn"}
     args.update({"Cos": "cos", "Sin": "sin", "Slot": "slot", "Part": "part", "Cnt": "cnt", "M": M})
     args.update({"k_inv_scale": kinv, "v_inv_scale": vinv})
+    if not QKV_STAGED:
+        args["KCache"] = "kc"
     sp.dispatch(kname, a.build, [tiles * split], args)
+    scat = f"ergo_kv_scatter_{'fp8' if fp8 else 'bf16'}_p{page}"
+    sargs = {
+        "KVStage": "kvs",
+        "KCache": "kc",
+        "VCache": "vc",
+        "Slot": "slot",
+        "S": M,
+        "k_inv_scale": kinv,
+        "v_inv_scale": vinv,
+    }
+    if QKV_STAGED:
+        sp.dispatch(scat, a.build, [M], sargs)
     sp.dump("q", np.uint16, (M, HQ, D))
     sp.dump("kc", edt, (nb, HK, D * page))
     sp.dump("vc", edt, (nb, HK, D * page))
@@ -1104,6 +1122,8 @@ def test_qkv(a, kname, rng, M=448, nb=64):
         sp.dispatch(
             kname, a.build, [tiles * split], args, (copies + 5, 50), {"W": ["w"] + [f"w{c}" for c in range(1, copies)]}
         )
+        if QKV_STAGED:
+            sp.dispatch(scat, a.build, [M], sargs, (5, 50))
     out = sp.run(a.krun, a.dry_run)
     if out is None:
         return True

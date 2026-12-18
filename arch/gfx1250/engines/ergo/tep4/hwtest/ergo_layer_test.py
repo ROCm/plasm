@@ -8,7 +8,8 @@ A rank's kernels, in order (krun stages each step for all ranks before the next 
 hosts two ranks (--gpus 3: ranks 0 and 3) no kernel waits on one queued behind it):
 
   ag_consume      x inbox (pushed by the previous layer's boundary) -> clean bf16 x
-  qkv             QKV GEMM + q/k norm (+ RoPE) + paged KV write          (global: FP8 KV p128, swa: BF16 KV p64)
+  qkv             QKV GEMM + q/k norm (+ RoPE): Q, staged k/v rows; kv_scatter: k/v into the paged caches
+                  (global: FP8 KV p128, swa: BF16 KV p64)
   attention       global: verify attention (work list) + split-KV reduce; swa: window-512 attention
   wo              reduce-scatter push of the bf16 partials to the row owners' inboxes
   boundary_attn   owner: poll + sum, post-attention norm, residual mix, ffn_norm -> push x to every rank
@@ -218,6 +219,7 @@ def main():
             ]
         L += [f"buf kc{r} {kvb} fill 0x30", f"buf vc{r} {kvb} fill 0x30"]
         L += [f"buf xa{r} {S * H * 2} zero", f"buf q{r} {S * HQ * D * 2} zero", f"buf ao{r} {S * HQ * D * 2} zero"]
+        L += [f"buf kvs{r} {S * 2 * HK * D * 2} zero"]
         L += [f"buf res{r} {R * H * 4} fill 0x3c", f"buf xf{r} {S * H * 2} zero", f"buf xq{r} {S * H} zero"]
         L += [f"buf xs{r} {S * H // 32} zero", f"buf lg{r} {S * E * 4} zero"]
         for n_, sz in (("tid", S * TOPK * 4), ("tw", S * TOPK * 4), ("rank", S * TOPK * 4), ("slot8", S * TOPK * 4)):
@@ -239,12 +241,17 @@ def main():
         st.disp(G[r], "ergo_ag_consume", [S * 4], {"XG": f"xga{r}", "XOut": f"xa{r}", "S": S})
     qk = "ergo_qkv_global_fp8kv_p128" if glob else "ergo_qkv_swa_bf16kv_p64"
     for r in range(4):
-        args = {"QOut": f"q{r}", "KCache": f"kc{r}", "VCache": f"vc{r}", "X": f"xa{r}", "W": f"wqkv{r}"}
+        args = {"QOut": f"q{r}", "KCache": f"kvs{r}", "VCache": f"vc{r}", "X": f"xa{r}", "W": f"wqkv{r}"}
         args.update(
             {"QNormW": f"ones128{r}", "KNormW": f"ones128{r}", "Cos": f"cos{r}", "Sin": f"sin{r}", "Slot": f"slot{r}"}
         )
         args.update({"Part": f"part{r}", "Cnt": f"cnt{r}", "M": S, "k_inv_scale": 1.0, "v_inv_scale": 1.0})
         st.disp(G[r], qk, [tiles_of(qk, S, (HQ + 2 * HK) * D)], args)
+    sc = f"ergo_kv_scatter_{'fp8' if glob else 'bf16'}_p{page}"
+    for r in range(4):  # staged k, v rows -> the paged caches
+        args = {"KVStage": f"kvs{r}", "KCache": f"kc{r}", "VCache": f"vc{r}", "Slot": f"slot{r}", "S": S}
+        args.update({"k_inv_scale": 1.0, "v_inv_scale": 1.0})
+        st.disp(G[r], sc, [S], args)
     for r in range(4):
         if glob:
             k_str = (HK * D * page, D * page, page * 16, 16)

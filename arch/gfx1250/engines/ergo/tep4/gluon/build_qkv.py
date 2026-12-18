@@ -2,16 +2,17 @@
 
 import paths  # sets sys.path for compile_util
 from compile_util import F32, Ptr, compile_kernel, print_summary
+from kv_scatter import _ergo_kv_scatter
 from qkv_gemm import _ergo_qkv_gemm
 
 BUILD = paths.BUILD
 
 
-def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3, neox=False):
+def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3, neox=False, stage=True):
     kv = "fp8e4nv" if fp8 else "bf16"
     return {
         "QOut": Ptr("bf16"),
-        "KCache": Ptr(kv, big=True),
+        "KCache": Ptr("bf16" if stage else kv, big=True),
         "VCache": Ptr(kv, big=True),
         "X": Ptr("bf16"),
         "W": Ptr("bf16"),
@@ -33,6 +34,7 @@ def qkv_args(page, rope, fp8, bm=128, bk=64, nb=6, warps=4, split=3, neox=False)
         "ROPE": rope,
         "KV_FP8": fp8,
         "NEOX": neox,
+        "STAGE_KV": stage,
         "BLOCK_M": bm,
         "BLOCK_N": 128,
         "BLOCK_K": bk,
@@ -51,7 +53,32 @@ CASES = {
     "ergo_qkv_draft_bf16kv_p64": (64, True, False, True),  # DSpark drafter: neox RoPE, BF16 KV
 }
 
+
+def scatter_args(page, fp8, warps=4):
+    kv = "fp8e4nv" if fp8 else "bf16"
+    return {
+        "KVStage": Ptr("bf16"),
+        "KCache": Ptr(kv, big=True),
+        "VCache": Ptr(kv, big=True),
+        "Slot": Ptr("i32"),
+        "S": 448,
+        "k_inv_scale": F32(1.0),
+        "v_inv_scale": F32(1.0),
+        "HK": 2,
+        "D": 128,
+        "PAGE": page,
+        "KV_FP8": fp8,
+        "num_warps": warps,
+    }, warps
+
+
+SCATTER = {"ergo_kv_scatter_fp8_p128": (128, True), "ergo_kv_scatter_bf16_p64": (64, False)}
+
 if __name__ == "__main__":
+    for tag, (page, fp8) in SCATTER.items():
+        a, w = scatter_args(page, fp8)
+        _, s = compile_kernel(_ergo_kv_scatter, a, num_warps=w, out_dir=BUILD, tag=tag)
+        print_summary(s)
     for tag, (page, rope, fp8, *neox) in CASES.items():
         a, w = qkv_args(page, rope, fp8, neox=bool(neox and neox[0]))
         try:

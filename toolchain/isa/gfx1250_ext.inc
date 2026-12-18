@@ -12,16 +12,17 @@
 ;   ergo_dense_l0dn, ergo_dense_l0up, ergo_dense_lmhead
 ;   ergo_dense_qkv, ergo_dense_router, ergo_dense_shdn
 ;   ergo_dense_shup, ergo_dense_wo, ergo_embed
-;   ergo_moe_combine_m16, ergo_moe_combine_m16_ns, ergo_moe_combine_m32
-;   ergo_moe_combine_m32_ns, ergo_moe_dn_m16_n128_k512_b2, ergo_moe_dn_m16_n128_k512_b3
-;   ergo_moe_dn_m16_n256_k256_b3, ergo_moe_dn_m16_n256_k512_b2, ergo_moe_dn_m32_n128_k512_b2
-;   ergo_moe_dn_m32_n128_k512_b3, ergo_moe_dn_m32_n256_k256_b3, ergo_moe_dn_m32_n256_k512_b2
-;   ergo_moe_up_m16_n128_k512_b2, ergo_moe_up_m16_n128_k512_b3, ergo_moe_up_m16_n256_k256_b3
-;   ergo_moe_up_m16_n256_k512_b2, ergo_moe_up_m32_n128_k512_b2, ergo_moe_up_m32_n128_k512_b3
-;   ergo_moe_up_m32_n256_k256_b3, ergo_moe_up_m32_n256_k512_b2, ergo_qkv_draft_bf16kv_p64
-;   ergo_qkv_global_fp8kv_p128, ergo_qkv_swa_bf16kv_p64, ergo_route_bucket_m16
-;   ergo_route_bucket_m32, ergo_route_topk, ergo_spec_accept
-;   ergo_spec_final, ergo_spec_stats
+;   ergo_kv_scatter_bf16_p64, ergo_kv_scatter_fp8_p128, ergo_moe_combine_m16
+;   ergo_moe_combine_m16_ns, ergo_moe_combine_m32, ergo_moe_combine_m32_ns
+;   ergo_moe_dn_m16_n128_k512_b2, ergo_moe_dn_m16_n128_k512_b3, ergo_moe_dn_m16_n256_k256_b3
+;   ergo_moe_dn_m16_n256_k512_b2, ergo_moe_dn_m32_n128_k512_b2, ergo_moe_dn_m32_n128_k512_b3
+;   ergo_moe_dn_m32_n256_k256_b3, ergo_moe_dn_m32_n256_k512_b2, ergo_moe_up_m16_n128_k512_b2
+;   ergo_moe_up_m16_n128_k512_b3, ergo_moe_up_m16_n256_k256_b3, ergo_moe_up_m16_n256_k512_b2
+;   ergo_moe_up_m32_n128_k512_b2, ergo_moe_up_m32_n128_k512_b3, ergo_moe_up_m32_n256_k256_b3
+;   ergo_moe_up_m32_n256_k512_b2, ergo_qkv_draft_bf16kv_p64, ergo_qkv_global_fp8kv_p128
+;   ergo_qkv_swa_bf16kv_p64, ergo_route_bucket_m16, ergo_route_bucket_m32
+;   ergo_route_topk, ergo_spec_accept, ergo_spec_final
+;   ergo_spec_stats
 ; Layered on plasm's base gfx1250 include, gfx1250_strict.inc (and through it
 ; rdna4_gfx12.inc): reuses R_VSRC/R_IMM/S_* operand names and
 ; G1250_TENSOR_LOAD_TO_LDS[_D4]; adds G1250_ENC_<format> encoders and one
@@ -339,6 +340,9 @@
 %macro G1250_S_ABS_I32 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0x15)
     G1250_ENC_SOP1 0x15, %1, %2, %3
 %endmacro
+%macro G1250_S_AND_NOT1_SAVEEXEC_B32 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0x30)
+    G1250_ENC_SOP1 0x30, %1, %2, %3
+%endmacro
 %macro G1250_S_AND_SAVEEXEC_B32 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0x20)
     G1250_ENC_SOP1 0x20, %1, %2, %3
 %endmacro
@@ -375,9 +379,6 @@
 %macro G1250_S_SEXT_I32_I16 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0xf)
     G1250_ENC_SOP1 0xf, %1, %2, %3
 %endmacro
-%macro G1250_S_SEXT_I32_I8 2-3 0 ; sdst, ssrc0, [lit]  (SOP1 op 0xe)
-    G1250_ENC_SOP1 0xe, %1, %2, %3
-%endmacro
 %macro G1250_S_ADD_CO_CI_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x4)
     G1250_ENC_SOP2 0x4, %1, %2, %3, %4
 %endmacro
@@ -398,9 +399,6 @@
 %endmacro
 %macro G1250_S_ASHR_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0xc)
     G1250_ENC_SOP2 0xc, %1, %2, %3, %4
-%endmacro
-%macro G1250_S_BFE_I32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x27)
-    G1250_ENC_SOP2 0x27, %1, %2, %3, %4
 %endmacro
 %macro G1250_S_BFE_U32 3-4 0 ; sdst, ssrc0, ssrc1, [lit]  (SOP2 op 0x26)
     G1250_ENC_SOP2 0x26, %1, %2, %3, %4

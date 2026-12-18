@@ -34,7 +34,7 @@ started.
 
 | # | Kernel | Source | Status |
 | - | ------ | ------ | ------ |
-| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | `qkv_gemm.py`: `ergo_qkv_global_fp8kv_p128` (NoPE, FP8 KV) and `ergo_qkv_swa_bf16kv_p64` (GPT-J RoPE, BF16 KV); one 128-column tile = one head; math from HF `modeling_ergo.py`; cos/sin per row from the host (float64) | C, T (32.2 / 32.5 us) |
+| 1 | QKV GEMM BF16 + per-head QK RMSNorm + RoPE (SWA) + KV write (FP8 global / BF16 SWA) | `qkv_gemm.py`: `ergo_qkv_global_fp8kv_p128` (NoPE) and `ergo_qkv_swa_bf16kv_p64` (GPT-J RoPE): GEMM + q/k norm + RoPE, Q out, k/v rows staged token-major; `kv_scatter.py` `ergo_kv_scatter_fp8_p128` / `_bf16_p64` write them into the paged caches. One 128-column tile = one head; math from HF `modeling_ergo.py`; cos/sin per row from the host (float64) | C, T (25.2 / 26.3 us + scatter 3.1-3.3 us; was 32.2 / 32.5 with the paged write in the GEMM tail) |
 | 2a | Verify attention, global layers: BF16 Q x FP8 KV (A16W8), split-KV | `attn_verify.py` = aiter `unified_attention_3d` + host work list | C, T |
 | 2b | Split-KV merge (one a page size: it sizes segments from the page) | aiter `reduce_segments_split_rebalance_gluon` | C, T |
 | 2c | Verify attention, SWA layers (window 512, BF16 KV) | `attn_swa.py` = aiter `unified_attention_2d` without the hidden grid-size kernarg (`make_attn2d_fork.py`); 2-D grid (KV head, q block) | C, T |
