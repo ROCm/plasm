@@ -92,7 +92,7 @@ bits 64
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  10
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, 32, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, 32, 112, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m (0..M-1)
@@ -157,6 +157,15 @@ times (256 - 64) db 0
 %else
     R4_S_CMP_EQ_U32      24, 20
 %endif
+    ; Prefetch x_hidden (v[64..95]) + res_gate_w (v[96..111]) overlapped with AG load/poll!
+    %assign _pc 0
+    %rep 4
+    R4_GLOBAL_LOAD_B128  (64 + _pc * 8 + 0), 3, 8,  (_pc * 1024 + 0)
+    R4_GLOBAL_LOAD_B128  (64 + _pc * 8 + 4), 3, 8,  (_pc * 1024 + 16)
+    R4_GLOBAL_LOAD_B128  (96 + _pc * 4),     2, 12, (_pc * 512)
+    %assign _pc _pc + 1
+    %endrep
+
     R4_S_CBRANCH_SCC0    .poll_remote
 
     R4_GLOBAL_LOAD_B128  16, 2, 6, 0
@@ -254,22 +263,16 @@ times (256 - 64) db 0
     R4_V_RSQ_F32_E32     5, R_VSRC(5)
 
     ; --- Phase 2: post_attn_norm + res_gate_attn + store x_hidden + sum_sq_pre ---
+    ; (x_hidden in v[64..95] and res_gate_w in v[96..111] already prefetched behind AG poll!)
     R4_V_MOV_B32_E32     4, R_IMM(0)
-    ; Drain any in-flight inbox clear stores before reusing v[56:59]
-    R4_S_WAIT_STORECNT   0
 
     %assign _c 0
     %rep 4
-    R4_GLOBAL_LOAD_B128  48, 3, 8,  (_c * 1024 + 0)
-    R4_GLOBAL_LOAD_B128  52, 3, 8,  (_c * 1024 + 16)
-    R4_GLOBAL_LOAD_B128  56, 2, 12, (_c * 512)
-    R4_S_WAIT_LOADCNT    0
-
     %assign _j 0
     %rep 8
     %assign _vy (16 + _c*8 + _j)
-    %assign _vx (48 + _j)
-    %assign _vw (56 + (_j / 2))
+    %assign _vx (64 + _c*8 + _j)
+    %assign _vw (96 + _c*4 + (_j / 2))
     %if (_j & 1) == 0
     R4_V_LSHLREV_B32_E32 60, R_IMM(16), _vw
     %else

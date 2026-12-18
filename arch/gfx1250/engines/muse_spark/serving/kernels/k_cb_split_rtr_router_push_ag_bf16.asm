@@ -64,7 +64,7 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 21
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 144, 0, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 144, 0, 64, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0..M-1)
@@ -147,6 +147,33 @@ times (256 - 64) db 0
     R4_S_MOV_B32         54, 20
     R4_S_MOV_B32         55, 21
     R4_S_MOV_B32         60, R_IMM(1)
+.tp4_h0_sk_b3:
+    ; Burst 3 slices at once (s, s+1, s+2) into v[22..45] behind ONE s_wait_loadcnt 0!
+    R4_S_ADD_CO_U32      61, 60, R_IMM(2)
+    R4_S_CMP_LT_U32      61, 52
+    R4_S_CBRANCH_SCC0    .tp4_h0_sk_lp
+    %assign _bi 0
+    %rep 3
+    R4_S_ADD_CO_U32      54, 54, 53
+    R4_S_ADD_CO_CI_U32   55, 55, R_IMM(0)
+    R4_GLOBAL_LOAD_B128  (22 + _bi * 8),     2, 54, 1024
+    R4_GLOBAL_LOAD_B128  (22 + _bi * 8 + 4), 2, 54, 1040
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _bi 0
+    %rep 3
+    %assign _j 0
+    %rep 8
+    R4_V_ADD_F32_E32     (8 + _j), R_VSRC(8 + _j), (22 + _bi * 8 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_ADD_CO_U32      60, 60, R_IMM(3)
+    R4_S_CMP_LT_U32      60, 52
+    R4_S_CBRANCH_SCC1    .tp4_h0_sk_b3
+    R4_S_BRANCH          .tp4_h0_sk_done
 .tp4_h0_sk_lp:
     R4_S_ADD_CO_U32      54, 54, 53
     R4_S_ADD_CO_CI_U32   55, 55, R_IMM(0)
@@ -186,6 +213,32 @@ times (256 - 64) db 0
     R4_S_MOV_B32         54, 20
     R4_S_MOV_B32         55, 21
     R4_S_MOV_B32         60, R_IMM(1)
+.tp4_h1_sk_b3:
+    R4_S_ADD_CO_U32      61, 60, R_IMM(2)
+    R4_S_CMP_LT_U32      61, 52
+    R4_S_CBRANCH_SCC0    .tp4_h1_sk_lp
+    %assign _bi 0
+    %rep 3
+    R4_S_ADD_CO_U32      54, 54, 53
+    R4_S_ADD_CO_CI_U32   55, 55, R_IMM(0)
+    R4_GLOBAL_LOAD_B128  (22 + _bi * 8),     2, 54, 3072
+    R4_GLOBAL_LOAD_B128  (22 + _bi * 8 + 4), 2, 54, 3088
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _bi 0
+    %rep 3
+    %assign _j 0
+    %rep 8
+    R4_V_ADD_F32_E32     (8 + _j), R_VSRC(8 + _j), (22 + _bi * 8 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_ADD_CO_U32      60, 60, R_IMM(3)
+    R4_S_CMP_LT_U32      60, 52
+    R4_S_CBRANCH_SCC1    .tp4_h1_sk_b3
+    R4_S_BRANCH          .tp4_h1_sk_done
 .tp4_h1_sk_lp:
     R4_S_ADD_CO_U32      54, 54, 53
     R4_S_ADD_CO_CI_U32   55, 55, R_IMM(0)
@@ -343,6 +396,35 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        19, 13, R_IMM(10)
     R4_S_ADD_CO_U32      18, 18, 19                 ; s18 = M * 5120 (slice stride bytes)
     R4_S_MOV_B32         19, R_IMM(1)
+.rtr_sk_b3:
+    R4_S_ADD_CO_U32      20, 19, R_IMM(2)
+    R4_S_CMP_LT_U32      20, 17
+    R4_S_CBRANCH_SCC0    .rtr_sk_lp
+    %assign _bi 0
+    %rep 3
+    R4_S_ADD_CO_U32      8, 8, 18
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+    %assign _j 0
+    %rep 8
+    R4_GLOBAL_LOAD_B32   (16 + _bi * 8 + _j), 1, 8, (_j * 128)
+    %assign _j _j + 1
+    %endrep
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _bi 0
+    %rep 3
+    %assign _j 0
+    %rep 8
+    R4_V_ADD_F32_E32     (8 + _j), R_VSRC(8 + _j), (16 + _bi * 8 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_ADD_CO_U32      19, 19, R_IMM(3)
+    R4_S_CMP_LT_U32      19, 17
+    R4_S_CBRANCH_SCC1    .rtr_sk_b3
+    R4_S_BRANCH          .rtr_sk_done
 .rtr_sk_lp:
     R4_S_ADD_CO_U32      8, 8, 18
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)

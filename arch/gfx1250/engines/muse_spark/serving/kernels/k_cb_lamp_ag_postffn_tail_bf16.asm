@@ -93,7 +93,7 @@ bits 64
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  10
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 96, 32, 64, 0, 0x80
+GFX1250_KERNEL_DESC 256, 96, 32, 128, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = m
@@ -161,6 +161,16 @@ times (256 - 64) db 0
 %else
     R4_S_CMP_EQ_U32      24, 22
 %endif
+    ; Prefetch post_ffn_w (v[64..79]) + x_hidden (v[80..111]) + res_gate_w (v[112..127]) behind AG load/poll!
+    %assign _pc 0
+    %rep 4
+    R4_GLOBAL_LOAD_B128  (64 + _pc * 4),      2, 12, (_pc * 512)
+    R4_GLOBAL_LOAD_B128  (80 + _pc * 8 + 0),  3, 8,  (_pc * 1024 + 0)
+    R4_GLOBAL_LOAD_B128  (80 + _pc * 8 + 4),  3, 8,  (_pc * 1024 + 16)
+    R4_GLOBAL_LOAD_B128  (112 + _pc * 4),     2, 14, (_pc * 512)
+    %assign _pc _pc + 1
+    %endrep
+
     R4_S_CBRANCH_SCC0    .poll_remote
 
     R4_GLOBAL_LOAD_B128  16, 2, 6, 0
@@ -241,21 +251,14 @@ times (256 - 64) db 0
     %assign _d _d - 1
     %endrep
 
-    ; Multiply by (1 + post_ffn_w) and compute sum_sq_post into v4 (2x batched B128 loads!)
+    ; Multiply by (1 + post_ffn_w) and compute sum_sq_post into v4 (post_ffn_w prefetched in v[64..79]!)
     R4_V_MOV_B32_E32     4, R_IMM(0)
-    %assign _b 0
-    %rep 2
-    R4_GLOBAL_LOAD_B128  48, 2, 12, ((_b * 2 + 0) * 512)
-    R4_GLOBAL_LOAD_B128  52, 2, 12, ((_b * 2 + 1) * 512)
-    R4_S_WAIT_LOADCNT    0
-
-    %assign _k 0
-    %rep 2
-    %assign _c (_b * 2 + _k)
+    %assign _c 0
+    %rep 4
     %assign _j 0
     %rep 8
     %assign _vz (16 + _c*8 + _j)
-    %assign _vw (48 + _k*4 + (_j / 2))
+    %assign _vw (64 + _c*4 + (_j / 2))
     %if (_j & 1) == 0
     R4_V_LSHLREV_B32_E32 60, R_IMM(16), _vw
     %else
@@ -266,9 +269,7 @@ times (256 - 64) db 0
     R4_V_FMAC_F32_E32    4, R_VSRC(_vz), _vz
     %assign _j _j + 1
     %endrep
-    %assign _k _k + 1
-    %endrep
-    %assign _b _b + 1
+    %assign _c _c + 1
     %endrep
 
     WG_REDUCE_SUM_V4     post
@@ -277,21 +278,16 @@ times (256 - 64) db 0
     R4_V_RSQ_F32_E32     5, R_VSRC(5)
 
     ; --- Phase 2: ffn_res_gate + store x_hidden + sum_sq_next ---
+    ; (x_hidden in v[80..111] and res_gate_w in v[112..127] already prefetched behind AG poll!)
     R4_V_MOV_B32_E32     4, R_IMM(0)
-    R4_S_WAIT_STORECNT   0
 
     %assign _c 0
     %rep 4
-    R4_GLOBAL_LOAD_B128  48, 3, 8,  (_c * 1024 + 0)
-    R4_GLOBAL_LOAD_B128  52, 3, 8,  (_c * 1024 + 16)
-    R4_GLOBAL_LOAD_B128  56, 2, 14, (_c * 512)
-    R4_S_WAIT_LOADCNT    0
-
     %assign _j 0
     %rep 8
     %assign _vz (16 + _c*8 + _j)
-    %assign _vx (48 + _j)
-    %assign _vw (56 + (_j / 2))
+    %assign _vx (80 + _c*8 + _j)
+    %assign _vw (112 + _c*4 + (_j / 2))
     %if (_j & 1) == 0
     R4_V_LSHLREV_B32_E32 60, R_IMM(16), _vw
     %else
