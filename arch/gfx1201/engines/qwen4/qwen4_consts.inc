@@ -155,7 +155,13 @@ struc CBSlot
     .df_valid:      resd 1      ; +0x60 1 if DFlash2 KV ring is in sync with this solo slot
     .df_steps:      resd 1      ; +0x64 DFlash2 verify steps completed for this request
     .df_accepts:    resd 1      ; +0x68 accepted draft tokens across DFlash2 verify steps
-    .df_pad:        resd 1      ; +0x6C align to 16 bytes
+    .df_pad:        resd 1      ; +0x6C
+    .temp:          resd 1      ; +0x70 f32 sampling temperature (0.0 = greedy fast path)
+    .top_p:         resd 1      ; +0x74 f32 nucleus probability cutoff (0 < top_p <= 1.0)
+    .top_k:         resd 1      ; +0x78 u32 top-k cutoff (0 = full top-512)
+    .min_p:         resd 1      ; +0x7C f32 min-p relative cutoff (0.0 <= min_p < 1.0)
+    .rng_state:     resq 1      ; +0x80 u64 per-request splitmix64 RNG state
+    .samp_pad:      resq 1      ; +0x88 align CBSlot to 16 bytes (0x90 = 144 B)
 endstruc
 
 ; --- GPU Runtime State & Activation Buffer Offsets (inside 640 MiB state BO) ---
@@ -348,6 +354,7 @@ endstruc
 %define DF_KSLOT_TOPK16_S1      0xB4000
 %define DF_KSLOT_TOPK16_S2      0xB6000
 %define KSLOT_HEAD_PICK_4X64    0xB8000     ; 8 KiB (zero-barrier 64x4 top-256 candidate picker)
+%define KSLOT_QSA_SAMP_TOPK     0xBA000     ; 8 KiB (exact Top-512 radix logit+idx collector for sampling)
 %define KSLOT_CODE_SIZE         0xC0000     ; 768 KiB code arena
 ; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
 %define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)
@@ -388,4 +395,5 @@ endstruc
 %define KSLOT_KERNARG           0x20800
 %define KSLOT_KERNARG_BASE      0x21000     ; 7136 * 128B = 892 KiB kernarg ring in g_arena
 %define KSLOT_KERNARG_STRIDE    128
-%define KSLOT_ARENA_SIZE        0x100000    ; 1 MiB
+%define HOST_SAMP_BUF           0x100000    ; 8 * 4096 B = 32 KiB coherent Top-512 (idx[512], val[512])
+%define KSLOT_ARENA_SIZE        0x110000    ; 1 MiB + 64 KiB

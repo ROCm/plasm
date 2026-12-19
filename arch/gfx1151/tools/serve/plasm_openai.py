@@ -29,6 +29,7 @@ import argparse
 import atexit
 import contextlib
 import json
+import math
 import os
 import queue
 import signal
@@ -221,7 +222,7 @@ class Engine:
                             q.put(("tok", tid))
                 elif line.startswith("M:"):
                     parts = line.split(":")
-                    if len(parts) == 4:
+                    if len(parts) in (4, 5):
                         rid = int(parts[1], 16)
                         self.mtp_stats[rid] = ("mtp3", int(parts[2], 16), int(parts[3], 16), 3)
                 elif line.startswith("F:"):
@@ -251,7 +252,7 @@ class Engine:
             for _ in range(max(self.max_slots, 1)):
                 self.slot_sem.release()
 
-    def submit_cb(self, ids, max_new):
+    def submit_cb(self, ids, max_new, sampling=None):
         if not self.ready:
             raise RuntimeError("engine not ready")
         self.slot_sem.acquire()
@@ -263,7 +264,22 @@ class Engine:
             rid = self.next_id
             self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
             self.queues[rid] = q
-        frame = struct.pack("<IIII", 1, rid, len(ids), max_new) + struct.pack("<%dI" % len(ids), *ids)
+        if sampling and sampling["temperature"] > 0.0:
+            hdr = struct.pack(
+                "<IIIIffIfQ",
+                3,
+                rid,
+                len(ids),
+                max_new,
+                sampling["temperature"],
+                sampling["top_p"],
+                sampling["top_k"],
+                sampling["min_p"],
+                sampling["seed"],
+            )
+        else:
+            hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
+        frame = hdr + struct.pack("<%dI" % len(ids), *ids)
         try:
             with self.stdin_lock:
                 self.p.stdin.write(frame)
@@ -283,8 +299,8 @@ class Engine:
                 self.p.stdin.write(struct.pack("<II", 2, rid))
                 self.p.stdin.flush()
 
-    def generate_cb(self, ids, max_new, cancel_box):
-        rid, q = self.submit_cb(ids, max_new)
+    def generate_cb(self, ids, max_new, cancel_box, sampling=None):
+        rid, q = self.submit_cb(ids, max_new, sampling=sampling)
         cancel_box[0] = rid
         while True:
             kind, val = q.get()
@@ -355,17 +371,27 @@ class App:
         self.eng = Engine(a.engine, getattr(a, "model_dir", ""))
 
     def prepare(self, body, chat):
+        ids = None
         if chat:
             text = render_chat(body.get("messages"))
         else:
-            text = body.get("prompt")
-            if isinstance(text, list) and len(text) == 1:
-                text = text[0]
-            if not isinstance(text, str):
-                raise BadRequest("prompt must be a string")
+            raw_p = body.get("prompt")
+            if isinstance(raw_p, list) and raw_p and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_p):
+                n_vocab = len(self.vocab.piece)
+                if any(x < 0 or x >= n_vocab for x in raw_p):
+                    raise BadRequest("prompt token id out of range")
+                ids = list(raw_p)
+                text = None
+            else:
+                text = raw_p
+                if isinstance(text, list) and len(text) == 1:
+                    text = text[0]
+                if not isinstance(text, str):
+                    raise BadRequest("prompt must be a string or list of token IDs")
         if body.get("tools"):
             raise BadRequest("tools are not supported")
-        ids = self.vocab.encode(text)
+        if ids is None:
+            ids = self.vocab.encode(text)
         if not ids:
             raise BadRequest("the prompt has no tokens")
         if len(ids) >= self.eng.max_total:
@@ -384,12 +410,69 @@ class App:
                 "the prompt is %d tokens and max_tokens is %d; this engine holds %d tokens per request "
                 "(prompt + output)" % (len(ids), mt, self.eng.max_total)
             )
+        # Sampling parameters (canonical protocol shared with Muse Glimmer PR #103)
+        temp = body.get("temperature", 0.0)
+        if temp is None:
+            temp = 0.0
+        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp) or temp < 0.0:
+            raise BadRequest("temperature must be a finite number >= 0")
+        temp = float(temp)
+
+        top_p = body.get("top_p", 1.0)
+        if top_p is None:
+            top_p = 1.0
+        if (
+            isinstance(top_p, bool)
+            or not isinstance(top_p, (int, float))
+            or not math.isfinite(top_p)
+            or top_p <= 0.0
+            or top_p > 1.0
+        ):
+            raise BadRequest("top_p must be a finite number in (0, 1]")
+        top_p = float(top_p)
+
+        top_k = body.get("top_k", 0)
+        if top_k is None:
+            top_k = 0
+        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
+            raise BadRequest("top_k must be an integer >= 0")
+
+        min_p = body.get("min_p", 0.0)
+        if min_p is None:
+            min_p = 0.0
+        if (
+            isinstance(min_p, bool)
+            or not isinstance(min_p, (int, float))
+            or not math.isfinite(min_p)
+            or min_p < 0.0
+            or min_p >= 1.0
+        ):
+            raise BadRequest("min_p must be a finite number in [0, 1)")
+        min_p = float(min_p)
+
+        seed = body.get("seed")
+        if seed is not None:
+            if isinstance(seed, bool) or not isinstance(seed, int):
+                raise BadRequest("seed must be an integer")
+            seed = seed & 0xFFFFFFFFFFFFFFFF
+        elif temp > 0.0:
+            seed = int.from_bytes(os.urandom(8), "little")
+        else:
+            seed = 0
+
+        sampling = {
+            "temperature": temp,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "seed": seed,
+        }
         stop = body.get("stop") or []
         if isinstance(stop, str):
             stop = [stop]
-        return ids, mt, [s for s in stop if s]
+        return ids, mt, [s for s in stop if s], sampling
 
-    def run(self, ids, mt, stop):
+    def run(self, ids, mt, stop, sampling=None):
         """Yields text deltas; returns (finish_reason, n_tokens, timings) via StopIteration value."""
         t0 = time.monotonic()
         t_first = None
@@ -402,7 +485,7 @@ class App:
         if self.eng.is_cb:
             cancel_box = [None]
             cancelled = False
-            for kind, v in self.eng.generate_cb(ids, mt, cancel_box):
+            for kind, v in self.eng.generate_cb(ids, mt, cancel_box, sampling=sampling):
                 if kind == "end":
                     stats = v
                     break
@@ -552,14 +635,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n) or b"{}")
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
-            ids, mt, stop = self.app.prepare(body, chat)
+            ids, mt, stop, sampling = self.app.prepare(body, chat)
         except (BadRequest, ValueError) as e:
             return self.err(400, str(e))
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         model = self.app.a.model_id
         obj = "chat.completion" if chat else "text_completion"
-        gen = self.app.run(ids, mt, stop)
+        gen = self.app.run(ids, mt, stop, sampling=sampling)
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

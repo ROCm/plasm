@@ -2221,6 +2221,24 @@ qwen4_verify_b8:
     mov ecx,256
     call df_hc_mix_b8_after_norm
 
+    ; Sampling path (temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
+%ifdef QSA_CTX
+    cmp dword [g_samp_active],0
+    je .b8_lm_greedy
+    lea rdi,[rbx+ACT_LOGITS]
+    mov rsi,[g_output_w]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_VOCAB
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,(Q4_N_VOCAB * 4)
+    mov r10d,2560
+    call df_gemv_q4_0_b8
+    mov edi,[g_v_ntok]
+    call run_samp_topk
+    jmp .b8_lm_done
+.b8_lm_greedy:
+%endif
     ; 2-bit Lloyd-Max exact head_screen (falls back to full R=128 B=8 Q4_0 if g_lm_w2bit==0)
     cmp qword [g_lm_w2bit],0
     je .b8_lm_q4

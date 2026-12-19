@@ -241,6 +241,7 @@ INCBIN_K bk_qsa_attn,    "k_qsa_attn.bin"
 INCBIN_K bk_qsa_combine, "k_qsa_combine.bin"
 INCBIN_K bk_qsa_attn_pf, "k_qsa_attn_pf.bin"
 INCBIN_K bk_qsa_pack_w2bit,"k_qsa_pack_w2bit.bin"
+INCBIN_K bk_qsa_samp_topk,"k_qsa_samp_topk.bin"
 %endif
 
 section .bss
@@ -271,6 +272,9 @@ ts_end:         resq 2
 dec_buf:        resb 32
 g_max_new:      resd 1          ; most tokens to emit (2nd CLI positional, default 80; from the request when SERVE_STDIN)
 srv_hdr:        resd 2          ; SERVE_STDIN request header: n_prompt, max_new (u32 little-endian)
+global g_samp_active
+g_samp_active:  resd 1          ; 1 if current forward pass needs exact Top-512 logit sampling
+cb_bonus_tok:   resd 1          ; verified/sampled bonus token for Pass 1.5 / Pass 2
 %ifdef SERVE_CB
 alignb 16
 cb_slots:       resb (Q4_MAX_SLOTS * CBSlot_size)
@@ -295,7 +299,7 @@ cb_batch_state: resq 8
 cb_batch_ctx:   resq 8
 cb_batch_kv_v:  resq 8
 cb_pollfd:      resb 8
-cb_frame:       resd 4
+cb_frame:       resb 64         ; holds cmd=1 (16 B) or cmd=3 ADD_SAMPLED (40 B) header
 cb_hex_buf:     resb 16
 %endif
 %define PROMPT_FILE_MAX (8 << 20) ; CLI @path prompt text bound (8 MiB)
@@ -1689,7 +1693,19 @@ qwen4_forward_token:
     mov r9d,1
     call run_gemv_q4_0
 
-    ; 6. 2-Stage Vocab Argmax -> KSLOT_HOST_ARGMAX
+    ; 6. Exact Top-512 Sampling Collector (temp > 0) OR 2-Stage Vocab Argmax -> KSLOT_HOST_ARGMAX
+%ifdef QSA_CTX
+    cmp dword [g_samp_active],0
+    je .fwd_greedy_am
+    mov edi,1
+    call run_samp_topk
+    call kfd_sync
+    test rax,rax
+    js .disp_err
+    xor eax,eax
+    jmp .fwd_ret
+.fwd_greedy_am:
+%endif
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -3071,7 +3087,25 @@ qwen4_forward_batch4:
     mov ecx,256
     call run_hc_mix_b4_after_norm
 
-    ; 5. 2-bit Lloyd-Max head_screen (135.1 MB) + exact Q4_0 top-32 chunk verify (4096 rows/tok -> 100% exact!)
+    ; 5. Sampling path (temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
+%ifdef QSA_CTX
+    cmp dword [g_samp_active],0
+    je .b4_lm_greedy
+    lea rdi,[rbx+ACT_LOGITS]
+    mov rsi,[g_output_w]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_VOCAB
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,(Q4_N_VOCAB * 4)
+    mov r10d,2560
+    call run_gemv_q4_0_b4
+    mov edi,B_VERIFY
+    call run_samp_topk
+    jmp .b4_lm_done
+.b4_lm_greedy:
+%endif
+    ; 2-bit Lloyd-Max head_screen (135.1 MB) + exact Q4_0 top-32 chunk verify (4096 rows/tok -> 100% exact!)
     cmp qword [g_lm_w2bit],0
     je .b4_lm_q4_fallback
     mov edi,B_VERIFY
@@ -4699,7 +4733,25 @@ qwen4_forward_cb:
     mov ecx,256
     call run_hc_mix_cb_after_norm
 
-    ; 5. 2-bit Lloyd-Max head_screen + exact Q4_0 top-32 chunk verify (falls back to full R=128 Q4_0)
+    ; 5. Sampling path (any slot temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
+%ifdef QSA_CTX
+    cmp dword [g_samp_active],0
+    je .cb_lm_greedy
+    lea rdi,[rbx+ACT_LOGITS]
+    mov rsi,[g_output_w]
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov ecx,Q4_N_VOCAB
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,(Q4_N_VOCAB * 4)
+    mov r10d,2560
+    call run_gemv_q4_0_cb
+    mov edi,r13d
+    call run_samp_topk
+    jmp .cb_lm_done
+.cb_lm_greedy:
+%endif
+    ; 2-bit Lloyd-Max head_screen + exact Q4_0 top-32 chunk verify (falls back to full R=128 Q4_0)
     cmp qword [g_lm_w2bit],0
     je .cb_lm_q4_fallback
     mov edi,r13d                ; n_active tokens (1..8)
@@ -4931,14 +4983,6 @@ cb_emit_mtp:
     call kfd_print_str
     mov edi,r14d
     call cb_print_hex32
-    lea rdi,[m_colon]
-    call kfd_print_str
-    mov edi,[g_df_b_m1]
-    cmp edi,7
-    jbe .cb_df_k_ok
-    mov edi,7
-.cb_df_k_ok:
-    call cb_print_hex32
     lea rdi,[m_nl]
     call kfd_print_str
     pop r14
@@ -4946,7 +4990,7 @@ cb_emit_mtp:
     pop r12
     ret
 
-; cb_emit_df(edi = req_id, esi = steps, edx = accepts) -> "F:<hex8>:<hex8>:<hex8>\n"
+; cb_emit_df(edi = req_id, esi = steps, edx = accepts) -> "F:<hex8>:<hex8>:<hex8>:<hex8>\n"
 cb_emit_df:
     push r12
     push r13
@@ -5175,6 +5219,8 @@ cb_poll_stdin:
     je .cmd_add
     cmp eax,2
     je .cmd_cancel
+    cmp eax,3
+    je .cmd_add_sampled
     jmp .proto_err
 
 .cmd_add:
@@ -5183,7 +5229,23 @@ cb_poll_stdin:
     call cb_read_exact
     cmp rax,8
     jne .proto_err
+    mov dword [cb_frame+16],0           ; temp = 0.0f (greedy)
+    mov dword [cb_frame+20],0x3F800000  ; top_p = 1.0f
+    mov dword [cb_frame+24],0           ; top_k = 0
+    mov dword [cb_frame+28],0           ; min_p = 0.0f
+    mov qword [cb_frame+32],0           ; seed = 0
+    jmp .cmd_add_common
 
+.cmd_add_sampled:
+    ; cmd=3 ADD_SAMPLED: remaining 32 bytes = n_prompt(u32), max_new(u32),
+    ; temp(f32), top_p(f32), top_k(u32), min_p(f32), seed(u64)
+    lea rsi,[cb_frame+8]
+    mov edx,32
+    call cb_read_exact
+    cmp rax,32
+    jne .proto_err
+
+.cmd_add_common:
     mov r14d,[cb_frame+8]       ; n_prompt
     mov ebx,[cb_frame+12]       ; max_new
     test r14d,r14d
@@ -5247,6 +5309,51 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.df_valid],0
     mov dword [rbp+CBSlot.df_steps],0
     mov dword [rbp+CBSlot.df_accepts],0
+    ; Sanitize & store sampling parameters + deterministic splitmix64 RNG state
+%ifdef QSA_CTX
+    movss xmm0,[cb_frame+16]            ; temp
+    xorps xmm1,xmm1
+    ucomiss xmm0,xmm1
+    ja .samp_temp_pos
+    mov dword [rbp+CBSlot.temp],0
+    jmp .samp_temp_done
+.samp_temp_pos:
+    movss [rbp+CBSlot.temp],xmm0
+.samp_temp_done:
+%else
+    mov dword [rbp+CBSlot.temp],0
+%endif
+    movss xmm0,[cb_frame+20]            ; top_p in (0.0, 1.0]
+    xorps xmm1,xmm1
+    ucomiss xmm0,xmm1
+    jbe .samp_topp_def
+    movss xmm2,[samp_c_f32_one]
+    ucomiss xmm0,xmm2
+    ja .samp_topp_def
+    jp .samp_topp_def
+    movss [rbp+CBSlot.top_p],xmm0
+    jmp .samp_topp_done
+.samp_topp_def:
+    mov dword [rbp+CBSlot.top_p],0x3F800000
+.samp_topp_done:
+    mov eax,[cb_frame+24]               ; top_k (0 = unlimited)
+    mov [rbp+CBSlot.top_k],eax
+    movss xmm0,[cb_frame+28]            ; min_p in [0.0, 1.0)
+    xorps xmm1,xmm1
+    ucomiss xmm0,xmm1
+    jb .samp_minp_def
+    jp .samp_minp_def
+    movss xmm2,[samp_c_f32_one]
+    ucomiss xmm0,xmm2
+    jae .samp_minp_def
+    movss [rbp+CBSlot.min_p],xmm0
+    jmp .samp_minp_done
+.samp_minp_def:
+    mov dword [rbp+CBSlot.min_p],0
+.samp_minp_done:
+    mov rdi,[cb_frame+32]               ; seed_u64
+    call samp_init_rng
+    mov [rbp+CBSlot.rng_state],rax
     mov rax,[rbp+CBSlot.home_state_va]
     mov [rbp+CBSlot.cur_state_va],rax
     inc dword [cb_active]
@@ -5393,6 +5500,10 @@ run_cb_server:
     call cb_zero_slot_state
 .pf_not_first:
     call cb_bind_slot
+    xor eax,eax
+    cmp dword [rbp+CBSlot.temp],0
+    setne al
+    mov [g_samp_active],eax
 
 %ifdef PF_CHUNK
     ; Chunked prefill: 1 chunk of up to PF_C tokens per tick
@@ -5451,7 +5562,13 @@ run_cb_server:
     jb .cb_sched_loop
 %endif
 
-    ; Prefill complete! Save ACT_H_MTP -> slot.h_mtp_va (32 KiB)
+    ; Prefill complete! Sample token 0 if temp > 0, then save ACT_H_MTP -> slot.h_mtp_va
+    cmp dword [rbp+CBSlot.temp],0
+    je .pf_tok0_ready
+    xor edi,edi
+    call samp_sample_row
+    mov r15d,eax
+.pf_tok0_ready:
     mov rdi,[rbp+CBSlot.h_mtp_va]
     mov rsi,[g_state]
     add rsi,ACT_H_MTP
@@ -5570,7 +5687,11 @@ run_cb_server:
 %assign _d (_d + 1)
 %endrep
 
-    ; 2. Verify n_cb = min(g_df_b, 8) tokens in ONE single-read trunk pass (with 2-bit head_screen + 5 taps!)
+    ; 2. Verify n_cb = min(g_df_b, 8) tokens in ONE single-read trunk pass
+    xor eax,eax
+    cmp dword [rbp+CBSlot.temp],0
+    setne al
+    mov [g_samp_active],eax
     mov edx,[g_df_b]
     cmp edx,8
     jbe .cb_df_nb_ok
@@ -5580,24 +5701,50 @@ run_cb_server:
     mov esi,r14d
     call qwen4_verify_b8
 
-    ; 3. Count accepted draft tokens m in 0..(n_cb - 1) in ebx
+    ; 3. Count accepted draft tokens m in 0..(n_cb - 1) in ebx (+ bonus/corrected tok in cb_bonus_tok)
     mov ecx,[g_df_b]
     cmp ecx,8
     jbe .cb_df_lim_ok
     mov ecx,8
 .cb_df_lim_ok:
     dec ecx
+    cmp dword [rbp+CBSlot.temp],0
+    jne .cb_df_samp_verify
     mov r8,[g_arena]
     add r8,KSLOT_HOST_ARGMAX
     xor ebx,ebx
 .cb_df_acc_lp:
     cmp ebx,ecx
-    jae .cb_df_acc_done
+    jae .cb_df_acc_greedy_done
     mov eax,[r8 + rbx*4]
     cmp eax,[df_blk_toks + 4 + rbx*4]
-    jne .cb_df_acc_done
+    jne .cb_df_acc_greedy_done
     inc ebx
     jmp .cb_df_acc_lp
+.cb_df_acc_greedy_done:
+    mov eax,[r8 + rbx*4]
+    mov [cb_bonus_tok],eax
+    jmp .cb_df_acc_done
+
+.cb_df_samp_verify:
+    ; Exact maximal-coupling speculative rejection sampling (1 RNG draw/emitted token!)
+    xor ebx,ebx
+.cb_df_samp_lp:
+    cmp ebx,ecx
+    jae .cb_df_samp_bonus
+    push rcx
+    mov edi,ebx
+    call samp_sample_row
+    pop rcx
+    cmp eax,[df_blk_toks + 4 + rbx*4]
+    jne .cb_df_samp_rej
+    inc ebx
+    jmp .cb_df_samp_lp
+.cb_df_samp_bonus:
+    mov edi,ebx
+    call samp_sample_row
+.cb_df_samp_rej:
+    mov [cb_bonus_tok],eax
 .cb_df_acc_done:
     inc dword [rbp+CBSlot.df_steps]
     add [rbp+CBSlot.df_accepts],ebx
@@ -5635,9 +5782,7 @@ run_cb_server:
     jmp .cb_df_emit_lp
 
 .cb_df_emit_bonus:
-    mov r8,[g_arena]
-    add r8,KSLOT_HOST_ARGMAX
-    mov r15d,[r8 + rbx*4]           ; bonus token
+    mov r15d,[cb_bonus_tok]         ; bonus / corrected token
     cmp r15d,Q4_EOS_ID
     je .solo_finish
     cmp r15d,[g_tok_im_end]
@@ -5772,11 +5917,17 @@ run_cb_server:
 %endrep
 
     ; Verify [t_0, d_1..d_{MTP_K}] in ONE B=4 Trunk Pass!
+    xor eax,eax
+    cmp dword [rbp+CBSlot.temp],0
+    setne al
+    mov [g_samp_active],eax
     lea rdi,[batch_toks]
     mov esi,r14d
     call qwen4_forward_batch4
 
-    ; Count accepted drafts k (0..MTP_K) in ebx
+    ; Count accepted drafts k (0..MTP_K) in ebx (+ bonus/corrected tok in cb_bonus_tok)
+    cmp dword [rbp+CBSlot.temp],0
+    jne .solo_samp_verify
     mov r8,[g_arena]
     add r8,KSLOT_HOST_ARGMAX
     xor ebx,ebx
@@ -5784,10 +5935,31 @@ run_cb_server:
 %rep MTP_K
     mov eax,[r8 + _d*4]
     cmp eax,[batch_toks + (_d + 1)*4]
-    jne .solo_acc_done
+    jne .solo_acc_greedy_done
     inc ebx
 %assign _d (_d + 1)
 %endrep
+.solo_acc_greedy_done:
+    mov eax,[r8 + rbx*4]
+    mov [cb_bonus_tok],eax
+    jmp .solo_acc_done
+
+.solo_samp_verify:
+    xor ebx,ebx
+.solo_samp_lp:
+    cmp ebx,MTP_K
+    jae .solo_samp_bonus
+    mov edi,ebx
+    call samp_sample_row
+    cmp eax,[batch_toks + 4 + rbx*4]
+    jne .solo_samp_rej
+    inc ebx
+    jmp .solo_samp_lp
+.solo_samp_bonus:
+    mov edi,ebx
+    call samp_sample_row
+.solo_samp_rej:
+    mov [cb_bonus_tok],eax
 .solo_acc_done:
     inc dword [rbp+CBSlot.mtp_steps]
     add [rbp+CBSlot.mtp_accepts],ebx
@@ -5823,9 +5995,7 @@ run_cb_server:
     jmp .solo_emit_lp
 
 .solo_emit_bonus:
-    mov r8,[g_arena]
-    add r8,KSLOT_HOST_ARGMAX
-    mov r15d,[r8+rbx*4]         ; bonus token v_{k+1}
+    mov r15d,[cb_bonus_tok]         ; bonus / corrected token v_{k+1}
     cmp r15d,Q4_EOS_ID
     je .solo_finish
     cmp r15d,[g_tok_im_end]
@@ -5898,6 +6068,7 @@ run_cb_server:
     call cb_flush_ring_owner
 
     xor r12d,r12d               ; batch_n = 0..8
+    mov dword [g_samp_active],0
     mov r13d,[cb_dec_rr]        ; starting slot index
     xor r14d,r14d               ; scanned count 0..Q4_MAX_SLOTS-1
 .pick_lp:
@@ -5927,6 +6098,10 @@ run_cb_server:
     mov [cb_batch_state + r12*8],rax
     mov rax,[rbp+CBSlot.kv_or_ctx_va]
     mov [cb_batch_ctx + r12*8],rax
+    cmp dword [rbp+CBSlot.temp],0
+    je .pick_no_samp
+    mov dword [g_samp_active],1
+.pick_no_samp:
 %ifndef QSA_CTX
     mov rax,[rbp+CBSlot.kv_v_va]
     mov [cb_batch_kv_v + r12*8],rax
@@ -5952,8 +6127,23 @@ run_cb_server:
     mov ecx,[cb_batch_slots + r12*4]
     imul rax,rcx,CBSlot_size
     lea rbp,[cb_slots + rax]
+    cmp dword [g_samp_active],0
+    je .cb_tok_greedy
+    cmp dword [rbp+CBSlot.temp],0
+    je .cb_tok_mixed_am
+    mov edi,r12d
+    call samp_sample_row
+    mov r15d,eax
+    jmp .cb_tok_got
+.cb_tok_mixed_am:
+    mov edi,r12d
+    call samp_argmax_row
+    mov r15d,eax
+    jmp .cb_tok_got
+.cb_tok_greedy:
     mov r8,[g_arena]
     mov r15d,[r8 + KSLOT_HOST_ARGMAX + r12*4]
+.cb_tok_got:
 
     inc dword [rbp+CBSlot.pos]
     cmp r15d,Q4_EOS_ID
@@ -6170,6 +6360,7 @@ read_prompt_file:
     jmp fatal
 %include "model_paths.inc"
 %include "dflash2_qwen4.asm"
+%include "sampling_qwen4.asm"
 
 ; ============================================================================
 ; _start
@@ -6400,6 +6591,7 @@ _start:
     LOAD_QSA KSLOT_QSA_COMBINE,    bk_qsa_combine
     LOAD_QSA KSLOT_QSA_ATTN_PF,    bk_qsa_attn_pf
     LOAD_QSA KSLOT_QSA_PACK_W2BIT, bk_qsa_pack_w2bit
+    LOAD_QSA KSLOT_QSA_SAMP_TOPK,  bk_qsa_samp_topk
 %endif
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring

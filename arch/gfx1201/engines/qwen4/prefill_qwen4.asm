@@ -90,6 +90,7 @@ extern g_ctx
 %endif
 extern g_df_enabled
 extern g_pf_df_taps
+extern g_samp_active
 extern df_absorb_from
 
 global qwen4_prefill_chunk
@@ -2225,6 +2226,24 @@ pf_lm_tail:
     mov dword [r9+0x1C],Q4_N_EMBD
     mov edx,(Q4_N_VOCAB*8)
     ENQM KSLOT_GEMV_Q4_0, 32, 0, 1
+%ifdef QSA_CTX
+    cmp dword [g_samp_active],0
+    je .lm_greedy
+    mov rax,[g_arena]
+    PF_KA r9
+    lea rdx,[rbx+ACT_LOGITS]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+HOST_SAMP_BUF]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_N_VOCAB
+    mov dword [r9+0x14],1
+    mov qword [r9+0x18],0
+    mov edx,1024
+    ENQM KSLOT_QSA_SAMP_TOPK, 1024, 17920, 1
+    pop rbx
+    ret
+.lm_greedy:
+%endif
     PF_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
