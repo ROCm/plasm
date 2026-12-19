@@ -572,6 +572,7 @@ qwen4_load_models:
     add r15,0x3FFFFFFF
     shr r15,30                  ; n_chunks (1 GiB each -> 22 chunks)
     xor ebx,ebx                 ; chunk idx
+    xor r12d,r12d               ; expected next contiguous VA
 .alloc_vram:
     mov rdi,0x40000000          ; 1 GiB
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
@@ -579,9 +580,15 @@ qwen4_load_models:
     test rax,rax
     jz .bad_vram
     test ebx,ebx
-    jnz .not_first
+    jnz .check_contig
     mov [g_vram_weights],rax
-.not_first:
+    mov r12,rax
+    jmp .next_chunk
+.check_contig:
+    cmp rax,r12
+    jne .bad_vram
+.next_chunk:
+    add r12,0x40000000
     inc ebx
     cmp rbx,r15
     jb .alloc_vram

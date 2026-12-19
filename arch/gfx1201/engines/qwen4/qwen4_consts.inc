@@ -152,6 +152,10 @@ struc CBSlot
     .kv_v_va:       resq 1      ; +0x50 GPU VA of V_cache base (dense KV only)
     .mtp_steps:     resd 1      ; +0x58 MTP=3 verify steps completed for this request
     .mtp_accepts:   resd 1      ; +0x5C accepted draft tokens across MTP=3 verify steps
+    .df_valid:      resd 1      ; +0x60 1 if DFlash2 KV ring is in sync with this solo slot
+    .df_steps:      resd 1      ; +0x64 DFlash2 verify steps completed for this request
+    .df_accepts:    resd 1      ; +0x68 accepted draft tokens across DFlash2 verify steps
+    .df_pad:        resd 1      ; +0x6C align to 16 bytes
 endstruc
 
 ; --- GPU Runtime State & Activation Buffer Offsets (inside 640 MiB state BO) ---
@@ -219,6 +223,12 @@ endstruc
 %define ACT_ARGMAX_VAL      0x22D00000  ; float[8 * 2048]    (64 KiB: holds 8x1940 R=128 LM head partials!)
 %define ACT_ARGMAX_IDX      0x22D10000  ; u32[8 * 2048]      (64 KiB)
 %define ACT_ARGMAX_OUT      0x22D20000  ; u32[8]
+; 2-bit Lloyd-Max head_screen candidate & verify buffers (inside g_state, up to H=256)
+%define ACT_HEAD_CHUNKS     0x22D30000  ; u32[8 * 256]       (8 KiB)
+%define ACT_HEAD_ROWS       0x22D32000  ; u32[8 * 256]       (8 KiB)
+%define ACT_HEAD_VER_VAL    0x22D34000  ; f32[8 * 64]        (2 KiB)
+%define ACT_HEAD_VER_IDX    0x22D35000  ; u32[8 * 64]        (2 KiB)
+%define LM_W2BIT_SIZE       0x080E0000  ; 1940 * 69632 = 135,086,080 B aligned to 64 KiB
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
@@ -316,7 +326,65 @@ endstruc
 %define KSLOT_SHEXP_GU_Q4_0_B8  0x8A000     ; 8 KiB (fused shared-expert Gate+Up+SwiGLU B=8)
 %define KSLOT_RTR_DEDUP_B8      0x8C000     ; 16 KiB (fused B=1..8 router + sorted 64-elem dedup)
 %define KSLOT_QSA_ATTN_PF       0x90000     ; 8 KiB (non-split-K KV-head-major QSA prefill attention)
-%define KSLOT_CODE_SIZE         0xA0000     ; 640 KiB code arena
+%define KSLOT_QSA_PACK_W2BIT    0x92000     ; 8 KiB (startup Q4_0 -> 2-bit Lloyd-Max head_screen packer)
+; 2-bit Lloyd-Max head_screen + exact Q4_0 verify kernels (0x94000..0x9E000)
+%define KSLOT_HEAD_SCREEN_2BIT  0x94000     ; 8 KiB
+%define KSLOT_HEAD_PICK_TOPH    0x96000     ; 8 KiB
+%define KSLOT_HEAD_VERIFY_Q4    0x98000     ; 8 KiB
+%define KSLOT_HEAD_VERIFY_TOP16 0x9A000     ; 8 KiB (DFlash2 B=7 top-16 exact Q4_0 verify)
+; B=8 sequential verify kernels (0x9C000..0xAE000)
+%define KSLOT_CONV4_SILU_B8     0x9C000     ; 8 KiB
+%define KSLOT_PLE_CONV_ADD_B8   0x9E000     ; 8 KiB
+%define KSLOT_DELTA128_B8_FAST  0xA0000     ; 16 KiB (B=8 sequential GDN + 8 checkpoints)
+; GPU DFlash2 drafter kernels (0xA4000..0xC8000, 8 KiB each)
+%define DF_KSLOT_QUANT_Q8       0xA4000
+%define DF_KSLOT_SWIGLU         0xA6000
+%define DF_KSLOT_RMSNORM        0xA8000
+%define DF_KSLOT_DYN_CONV       0xAA000
+%define DF_KSLOT_QK_ROPE        0xAC000
+%define DF_KSLOT_CAUSAL_GQA     0xAE000
+%define DF_KSLOT_GEMV_Q8_B8     0xB0000
+%define DF_KSLOT_GEMV_Q4_B8     0xB2000
+%define DF_KSLOT_TOPK16_S1      0xB4000
+%define DF_KSLOT_TOPK16_S2      0xB6000
+%define KSLOT_HEAD_PICK_4X64    0xB8000     ; 8 KiB (zero-barrier 64x4 top-256 candidate picker)
+%define KSLOT_CODE_SIZE         0xC0000     ; 768 KiB code arena
+; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
+%define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)
+%define HOST_DF_TOPK_IDX        0x20900     ; u32[15 * 16]   (960 B <= 1 KiB: 0x20900..0x20CFF, clear of 0x20800 & 0x21000)
+%define DF_ST_K_RING            0x0000000   ; 5 * 2 MiB = 10 MiB
+%define DF_ST_V_RING            0x0A00000   ; 5 * 2 MiB = 10 MiB
+%define DF_ST_TAPS_CTX          0x1400000   ; 8 * 10240 * 4 = 320 KiB
+%define DF_ST_TAPS_Q8           0x1480000   ; 8 * 320 * 40  = 100 KiB
+%define DF_ST_H                 0x14A0000   ; 16 * 8192 = 128 KiB
+%define DF_ST_H2                0x14C0000   ; 16 * 8192 = 128 KiB
+%define DF_ST_X                 0x14E0000   ; 16 * 8192 = 128 KiB
+%define DF_ST_X_Q8              0x1500000   ; 16 * 2560 = 40 KiB
+%define DF_ST_XIN_Q8            0x1510000   ; 16 * 2560 = 40 KiB
+%define DF_ST_DYN               0x1520000   ; 16 * 2048 = 32 KiB
+%define DF_ST_Q                 0x1530000   ; 16 * 8192 = 128 KiB
+%define DF_ST_K                 0x1550000   ; 16 * 1024 = 16 KiB
+%define DF_ST_V                 0x1560000   ; 16 * 1024 = 16 KiB
+%define DF_ST_ATT_Q8            0x1570000   ; 16 * 2560 = 40 KiB
+%define DF_ST_ATTN_OUT          0x1580000   ; 16 * 8192 = 128 KiB
+%define DF_ST_GATE              0x15A0000   ; 16 * 24576 = 384 KiB
+%define DF_ST_UP                0x1600000   ; 16 * 24576 = 384 KiB
+%define DF_ST_MLP_Q8            0x1660000   ; 16 * 7680 = 120 KiB
+%define DF_ST_DOWN              0x1680000   ; 16 * 8192 = 128 KiB
+%define DF_ST_HP                0x16A0000   ; 16 * 1024 = 16 KiB
+%define DF_ST_TH                0x16B0000   ; 8 * 8192 = 64 KiB
+%define DF_ST_THN               0x16C0000   ; 8 * 8192 = 64 KiB
+%define DF_ST_THN_Q8            0x16D0000   ; 8 * 2560 = 20 KiB
+%define DF_ST_TOPK_PVAL         0x16E0000   ; 16 * 1024 * 4 = 64 KiB
+%define DF_ST_TOPK_PIDX         0x16F0000   ; 16 * 1024 * 4 = 64 KiB
+%define DF_ST_GQA_PACC          0x1700000   ; 16 * 16 * 8 * 512 = 1 MiB
+%define DF_ST_GQA_PML           0x1800000   ; 16 * 16 * 8 * 8 = 16 KiB
+%define DF_ST_LOGITS            0x1810000   ; 8 * 248320 * 4 = 7.95 MiB (ends 0x1FA4000 < 32 MiB)
+%define DF_ST_TOTAL_SIZE        0x2000000   ; 32 MiB
+%define DF_MASK_TOK_ID          248077
+%define DF_RMS_EPS              0x358637BD  ; 1e-6f
+%define DF_LOG2_THETA           0x41BA0727  ; log2(1e7)
+%define DF_CB_STRIDE_BYTES      127139840   ; 248320 * 256 * 2 (BF16)
 %define KSLOT_KERNARG           0x20800
 %define KSLOT_KERNARG_BASE      0x21000     ; 7136 * 128B = 892 KiB kernarg ring in g_arena
 %define KSLOT_KERNARG_STRIDE    128

@@ -281,6 +281,7 @@ class Dec:
         self.k = k
         self.fmt = fmt
         self.c = c  # Ctx with constants
+        self.g12 = TARGET_ARCH == "gfx1201"
         f = FMT[fmt]
         self.f = f
         self.nsteps = f["bk"] // 32
@@ -290,6 +291,30 @@ class Dec:
         if shared is None:
             shared = {"t": k.va(3)}
         self.shared = shared
+        if self.g12:
+            nraw = {"Q4_0": 3, "Q8_0": 6, "IQ4_XS": 2, "Q6_K": 6}.get(self.fmt, 0)
+            self.raw = k.va(nraw) if nraw else None
+            self.t = shared["t"]
+            self.B = k.va(4)  # half-wave: B0 = B[0:1], B1 = B[2:3]
+            self.dw = k.va(1)
+            self.dw1 = k.va(1) if self.fmt == "Q6_K" else None
+            self.nm = k.va(1) if self.f["mn"] else None
+            if self.fmt in ("Q4_K", "Q5_K"):
+                self.hdr = k.va(4)  # d|dmin, scales0..2
+                self.dF = k.va(1)
+                self.dmF = k.va(1)
+                if self.fmt == "Q5_K":
+                    self.qh = k.va(4)  # half-wave qh: [0:1] for k0..7/8..15, [2:3] for k16..23/24..31
+            if self.fmt == "IQ4_XS":
+                self.hdr = k.va(2)
+                self.dF = k.va(1)
+            if self.fmt == "Q6_K":
+                self.ql0 = k.va(4)
+                self.ql1 = k.va(4)
+                self.qh = k.va(4)
+                self.scw = k.va(5)
+                self.dF = k.va(1)
+            return
         nraw = {"Q4_0": 5, "Q8_0": 9, "IQ4_XS": 4, "Q6_K": 9}.get(self.fmt, 0)
         self.raw = k.va(nraw) if nraw else None  # raw dwords window (per decoder: loads of all tn precede decode)
         self.t = shared["t"]  # VALU temps (shared: decode is sequential)
@@ -314,8 +339,67 @@ class Dec:
             self.dF = k.va(1)
 
     # -- loads for step j; returns nothing (waitcnt done by caller)
-    def loads(self, j, vaddr):
+    def loads(self, j, vaddr, vaddr_h=None):
         k, f = self.k, self.fmt
+        if self.g12:
+            vh_addr = vaddr_h
+            if f == "Q4_0":
+                o = 18 * j
+                k("ds_load_u16 v%d, v%d offset:%d" % (self.dw, vaddr, o))
+                a, ndw, _sh = bytes_window(o + 2, 8)
+                lds_dwords(k, vh_addr, a, ndw, self.raw)
+            elif f == "Q8_0":
+                o = 34 * j
+                k("ds_load_u16 v%d, v%d offset:%d" % (self.dw, vaddr, o))
+                a0, ndw0, sh0 = bytes_window(o + 2, 8)
+                lds_dwords(k, vh_addr, a0, ndw0, self.raw if sh0 else self.B)
+                a1, ndw1, sh1 = bytes_window(o + 18, 8)
+                lds_dwords(k, vh_addr, a1, ndw1, self.raw + 3 if sh1 else self.B + 2)
+            elif f in ("Q4_K", "Q5_K"):
+                base = FMT[f]["bb"] * (j // 8)
+                s = j % 8
+                if s == 0:
+                    k("ds_load_b128 v[%d:%d], v%d offset:%d" % (self.hdr, self.hdr + 3, vaddr, base))
+                    if f == "Q5_K":
+                        k(
+                            "ds_load_2addr_b64 v[%d:%d], v%d offset0:%d offset1:%d"
+                            % (self.qh, self.qh + 3, vh_addr, (base + 16) // 8, (base + 32) // 8)
+                        )
+                qo = base + (16 if f == "Q4_K" else 48) + 32 * (s // 2)
+                k(
+                    "ds_load_2addr_b64 v[%d:%d], v%d offset0:%d offset1:%d"
+                    % (self.B, self.B + 3, vh_addr, qo // 8, (qo + 16) // 8)
+                )
+            elif f == "IQ4_XS":
+                if j == 0:
+                    k("ds_load_b64 v[%d:%d], v%d" % (self.hdr, self.hdr + 1, vaddr))
+                qo = 8 + 16 * j
+                k("ds_load_b64 v[%d:%d], v%d offset:%d" % (self.raw, self.raw + 1, vh_addr, qo))
+            elif f == "Q6_K":
+                sbi, bb = j // 8, j % 8
+                hh, r = bb // 4, bb % 4
+                base = 210 * sbi
+                if bb == 0:
+                    a, ndw, _sh = bytes_window(base + 192, 18)
+                    lds_dwords(k, vaddr, a, ndw, self.scw)
+                if r == 0:
+                    for off, dst in (
+                        (base + 64 * hh, self.ql0),
+                        (base + 64 * hh + 32, self.ql1),
+                        (base + 128 + 32 * hh, self.qh),
+                    ):
+                        a0, ndw0, sh0 = bytes_window(off, 8)
+                        a1, ndw1, _sh1 = bytes_window(off + 16, 8)
+                        if sh0 == 0:
+                            lds_dwords(k, vh_addr, a0, 2, dst)
+                            lds_dwords(k, vh_addr, a1, 2, dst + 2)
+                        else:
+                            lds_dwords(k, vh_addr, a0, ndw0, self.raw)
+                            lds_dwords(k, vh_addr, a1, ndw1, self.raw + 3)
+                            k("s_waitcnt lgkmcnt(0)")
+                            realign(k, self.raw, sh0, 2, dst)
+                            realign(k, self.raw + 3, sh0, 2, dst + 2)
+            return
         if f in ("Q4_0", "Q8_0"):
             bb = FMT[f]["bb"]
             o = bb * j
@@ -364,6 +448,126 @@ class Dec:
     def decode(self, j):
         k, f, c = self.k, self.fmt, self.c
         B, t = self.B, self.t
+        if self.g12:
+            if f == "Q4_0":
+                o = 18 * j
+                k("v_cvt_f32_f16_e64 v%d, v%d" % (self.dw, self.dw))
+                _a, _ndw, qsh = bytes_window(o + 2, 8)
+                q = t + 1
+                for i in range(2):
+                    if qsh:
+                        k("v_alignbyte_b32 v%d, v%d, v%d, %d" % (q, self.raw + i + 1, self.raw + i, qsh))
+                        qi = q
+                    else:
+                        qi = self.raw + i
+                    k("v_and_b32 v%d, s%d, v%d" % (B + i, c.c0F, qi))
+                    k("v_add_nc_u32 v%d, s%d, v%d" % (B + i, c.c78, B + i))
+                    k("v_xor_b32 v%d, s%d, v%d" % (B + i, c.c80, B + i))
+                    k("v_lshrrev_b32 v%d, 4, v%d" % (B + 2 + i, qi))
+                    k("v_and_b32 v%d, s%d, v%d" % (B + 2 + i, c.c0F, B + 2 + i))
+                    k("v_add_nc_u32 v%d, s%d, v%d" % (B + 2 + i, c.c78, B + 2 + i))
+                    k("v_xor_b32 v%d, s%d, v%d" % (B + 2 + i, c.c80, B + 2 + i))
+            elif f == "Q8_0":
+                o = 34 * j
+                k("v_cvt_f32_f16_e64 v%d, v%d" % (self.dw, self.dw))
+                _a, _ndw, qsh = bytes_window(o + 2, 8)
+                if qsh:
+                    realign(k, self.raw, qsh, 2, B)
+                    realign(k, self.raw + 3, qsh, 2, B + 2)
+            elif f in ("Q4_K", "Q5_K"):
+                s = j % 8
+                hd = self.hdr
+                if s == 0:
+                    k("v_cvt_f32_f16_e64 v%d, v%d" % (self.dF, hd))
+                    k("v_lshrrev_b32 v%d, 16, v%d" % (t, hd))
+                    k("v_cvt_f32_f16_e64 v%d, v%d" % (self.dmF, t))
+                S0, S1, S2 = hd + 1, hd + 2, hd + 3
+                if s < 4:
+                    k("v_bfe_u32 v%d, v%d, %d, 6" % (t, S0, 8 * s))
+                    k("v_bfe_u32 v%d, v%d, %d, 6" % (t + 1, S1, 8 * s))
+                else:
+                    b = 8 * (s - 4)
+                    k("v_bfe_u32 v%d, v%d, %d, 4" % (t, S2, b))
+                    k("v_bfe_u32 v%d, v%d, %d, 2" % (t + 2, S0, b + 6))
+                    k("v_lshl_or_b32 v%d, v%d, 4, v%d" % (t, t + 2, t))
+                    k("v_bfe_u32 v%d, v%d, %d, 4" % (t + 1, S2, b + 4))
+                    k("v_bfe_u32 v%d, v%d, %d, 2" % (t + 2, S1, b + 6))
+                    k("v_lshl_or_b32 v%d, v%d, 4, v%d" % (t + 1, t + 2, t + 1))
+                k("v_cvt_f32_u32_e32 v%d, v%d" % (t, t))
+                k("v_cvt_f32_u32_e32 v%d, v%d" % (t + 1, t + 1))
+                k("v_mul_f32_e32 v%d, v%d, v%d" % (self.dw, self.dF, t))
+                k("v_mul_f32_e64 v%d, -v%d, v%d" % (self.nm, self.dmF, t + 1))
+                for i in range(4):
+                    if s % 2 == 0:
+                        k("v_and_b32 v%d, s%d, v%d" % (B + i, c.c0F, B + i))
+                    else:
+                        k("v_lshrrev_b32 v%d, 4, v%d" % (B + i, B + i))
+                        k("v_and_b32 v%d, s%d, v%d" % (B + i, c.c0F, B + i))
+                    if f == "Q5_K":
+                        if s:
+                            k("v_lshrrev_b32 v%d, %d, v%d" % (t + 2, s, self.qh + i))
+                            k("v_and_b32 v%d, s%d, v%d" % (t + 2, c.c01, t + 2))
+                        else:
+                            k("v_and_b32 v%d, s%d, v%d" % (t + 2, c.c01, self.qh + i))
+                        k("v_lshl_or_b32 v%d, v%d, 4, v%d" % (B + i, t + 2, B + i))
+            elif f == "IQ4_XS":
+                ib = j
+                hd = self.hdr
+                if j == 0:
+                    k("v_cvt_f32_f16_e64 v%d, v%d" % (self.dF, hd))
+                k("v_bfe_u32 v%d, v%d, %d, 4" % (t, hd + 1, 8 * (ib // 2) + 4 * (ib % 2)))
+                k("v_bfe_u32 v%d, v%d, %d, 2" % (t + 1, hd, 16 + 2 * ib))
+                k("v_lshl_or_b32 v%d, v%d, 4, v%d" % (t, t + 1, t))
+                k("v_subrev_nc_u32 v%d, 32, v%d" % (t, t))
+                k("v_cvt_f32_i32_e32 v%d, v%d" % (t, t))
+                k("v_mul_f32_e32 v%d, v%d, v%d" % (self.dw, self.dF, t))
+                for i in range(2):
+                    q = self.raw + i
+                    for half in (0, 1):
+                        o = B + 2 * half + i
+                        if half == 0:
+                            k("v_and_b32 v%d, s%d, v%d" % (t, c.c07, q))
+                            k("v_lshrrev_b32 v%d, 3, v%d" % (t + 1, q))
+                        else:
+                            k("v_lshrrev_b32 v%d, 4, v%d" % (t, q))
+                            k("v_and_b32 v%d, s%d, v%d" % (t, c.c07, t))
+                            k("v_lshrrev_b32 v%d, 7, v%d" % (t + 1, q))
+                        k("v_and_b32 v%d, s%d, v%d" % (t + 1, c.c01, t + 1))
+                        k("v_perm_b32 v%d, s%d, s%d, v%d" % (t + 2, c.T1, c.T0, t))
+                        k("v_perm_b32 v%d, s%d, s%d, v%d" % (o, c.T3, c.T2, t))
+                        k("v_lshlrev_b32 v%d, 8, v%d" % (t, t + 1))
+                        k("v_sub_nc_u32 v%d, v%d, v%d" % (t, t, t + 1))
+                        k("v_bfi_b32 v%d, v%d, v%d, v%d" % (o, t, o, t + 2))
+            elif f == "Q6_K":
+                sbi, bb = j // 8, j % 8
+                hh, r = bb // 4, bb % 4
+                base = 210 * sbi
+                a, _ndw, _sh = bytes_window(base + 192, 18)
+                if bb == 0:
+                    db = base + 208 - a
+                    k("v_bfe_u32 v%d, v%d, %d, 16" % (t, self.scw + db // 4, 8 * (db % 4)))
+                    k("v_cvt_f32_f16_e64 v%d, v%d" % (self.dF, t))
+                for e, dst in ((0, self.dw), (1, self.dw1)):
+                    sbyte = base + 192 + 8 * hh + 2 * r + e - a
+                    k("v_bfe_i32 v%d, v%d, %d, 8" % (t, self.scw + sbyte // 4, 8 * (sbyte % 4)))
+                    k("v_cvt_f32_i32_e32 v%d, v%d" % (t, t))
+                    k("v_mul_f32_e32 v%d, v%d, v%d" % (dst, self.dF, t))
+                ql = self.ql0 if r in (0, 2) else self.ql1
+                for i in range(4):
+                    if r < 2:
+                        k("v_and_b32 v%d, s%d, v%d" % (B + i, c.c0F, ql + i))
+                    else:
+                        k("v_lshrrev_b32 v%d, 4, v%d" % (B + i, ql + i))
+                        k("v_and_b32 v%d, s%d, v%d" % (B + i, c.c0F, B + i))
+                    if r:
+                        k("v_lshrrev_b32 v%d, %d, v%d" % (t, 2 * r, self.qh + i))
+                        k("v_and_b32 v%d, s%d, v%d" % (t, c.c03, t))
+                    else:
+                        k("v_and_b32 v%d, s%d, v%d" % (t, c.c03, self.qh + i))
+                    k("v_lshl_or_b32 v%d, v%d, 4, v%d" % (B + i, t, B + i))
+                    k("v_add_nc_u32 v%d, s%d, v%d" % (B + i, c.c60, B + i))
+                    k("v_xor_b32 v%d, s%d, v%d" % (B + i, c.c80, B + i))
+            return
         if f in ("Q4_0", "Q8_0"):
             bb = FMT[f]["bb"]
             o = bb * j
@@ -613,9 +817,7 @@ def build_mm(cfg):
     sW2 = k.sa(2, "W2", align=2)  # second weight group base (swiglu up)
     sY = k.sa(2, "Y", align=2)
     sN0 = k.sa(1, "n0")  # first output column of this WG within its segment
-    sCnt = k.sa(1, "cnt")
     sMg = k.sa(1, "mg")  # M-group start (MoE)
-    sOff = k.sa(1, "off")
 
     if mode == "dense":
         MB = CMAX // BM
@@ -673,28 +875,38 @@ def build_mm(cfg):
     else:
         NTe = (512 if mode == "gu" else 2048) // BNout
         lg = NTe.bit_length() - 1
-        sE_ = k.sa(1)
+        assert BM in (16, 32)
+        max_tiles = ((CMAX * 8 - 256) // BM + 256 + 15) // 16 * 16
+        cnt_off = 0x0800 if BM == 16 else 0x0804
+        list_off = 0x1000 if BM == 16 else 0x3000
+        sTile = k.sa(1)
+        sNtiles = k.sa(1)
         k("s_and_b32 s%d, s2, %d" % (sN0, NTe - 1))
         k("s_mul_i32 s%d, s%d, %d" % (sN0, sN0, BNout))
-        k("s_lshr_b32 s%d, s2, %d" % (sE_, lg))
+        k("s_lshr_b32 s%d, s2, %d" % (sTile, lg))
         k.notes["NT"] = NTe
-        k.notes["grid_wg"] = 256 * NTe
-        ei = k.sa(2, align=2)
-        k("s_lshl_b32 s%d, s%d, 3" % (ei, sE_))
-        k("s_load_b64 s[%d:%d], s[%d:%d], s%d" % (ei, ei + 1, sE, sE + 1, ei))
+        k.notes["max_tiles"] = max_tiles
+        k.notes["grid_wg"] = max_tiles * NTe
+        k("s_load_b32 s%d, s[%d:%d], %d" % (sNtiles, sE, sE + 1, cnt_off))
         k("s_waitcnt lgkmcnt(0)")
-        k("s_mov_b32 s%d, s%d" % (sOff, ei))
-        k("s_mov_b32 s%d, s%d" % (sCnt, ei + 1))
-        k("s_cmp_eq_u32 s%d, 0" % sCnt)
+        k("s_cmp_ge_u32 s%d, s%d" % (sTile, sNtiles))
         k("s_cbranch_scc1 %s" % lend)
+        td = k.sa(4, align=4)
+        k("s_lshl_b32 s%d, s%d, 4" % (sNtiles, sTile))
+        k("s_add_u32 s%d, s%d, %d" % (sNtiles, sNtiles, list_off))
+        k("s_load_b128 s[%d:%d], s[%d:%d], s%d" % (td, td + 3, sE, sE + 1, sNtiles))
+        k("s_waitcnt lgkmcnt(0)")
+        sE_ = td
+        k("s_mov_b32 s%d, s%d" % (sRow0, td + 1))
+        k("s_mov_b32 s%d, s%d" % (sR, td + 2))
         f = fmts[0]
         NE = 512 if mode == "gu" else 2048
         KE = K
         estride = NE * rowbytes(f, KE)
-        k("s_mul_i32 s%d, s%d, %d" % (ei, sE_, estride))
-        s_add64(k, sW, sWk[0], "s%d" % ei)
+        k("s_mul_i32 s%d, s%d, %d" % (sNtiles, sE_, estride))
+        s_add64(k, sW, sWk[0], "s%d" % sNtiles)
         if mode == "gu":
-            s_add64(k, sW2, sWk[1], "s%d" % ei)
+            s_add64(k, sW2, sWk[1], "s%d" % sNtiles)
         k("s_mov_b32 s%d, %d" % (sNseg, NE))
         k("s_mov_b64 s[%d:%d], s[%d:%d]" % (sY, sY + 1, sYk[0], sYk[0] + 1))
         bodies = {f: k.new("fmt")}
@@ -714,6 +926,7 @@ def build_mm(cfg):
     vXa = k.va(1)
     vXd = k.va(1)
     vWr = k.va(TN)
+    vWrH = k.va(TN) if TARGET_ARCH == "gfx1201" else None
     # nK == 1: no load overlaps compute, so the load staging registers share space with the compute set
     union = nK == 1
     ubase = k.vtop
@@ -731,7 +944,8 @@ def build_mm(cfg):
     vacc = k.va(NACC, "acc")
     nT2 = 2 if FMT[fmts[0]]["sub"] == 16 else 1
     vT = k.va(2 * TN * 8 * nT2, "T")
-    vA = k.va(3 * 8, "A")  # 3 buffers: loads for tm+1 never overwrite what tm-1 (epilogue) or tm (WMMA) read
+    a_stride = 4 if TARGET_ARCH == "gfx1201" else 8
+    vA = k.va(3 * a_stride, "A")  # 3 buffers: loads for tm+1 never overwrite what tm-1 (epilogue) or tm (WMMA) read
     vdv = k.va(3 * 2, "dval")  # [buf][dval, sval]
     vtmp = k.va(1)
     decs = {}
@@ -794,6 +1008,8 @@ def build_mm(cfg):
                 k("v_add_nc_u32 v%d, %d, v%d" % (vWr + tn, 16 * tn, vWr + tn))
         k("v_mul_u32_u24 v%d, %d, v%d" % (vWr + tn, sb, vWr + tn))
         k("v_add_nc_u32 v%d, %d, v%d" % (vWr + tn, WOFF, vWr + tn))
+        if vWrH is not None:
+            k("v_lshl_add_u32 v%d, v%d, 3, v%d" % (vWrH + tn, vh, vWr + tn))
 
     def x_offsets():
         """vxg/vxl for the current M-group (sRow0 = first row/slot, sR = rows)."""
@@ -936,18 +1152,7 @@ def build_mm(cfg):
             s_add64(k, sW2, sW2, "s%d" % sTmp)
         nwp, ppr = w_offsets(f)
 
-        # ------------- M-group loop (dense: exactly one group)
-        lmg = k.new("mg")
-        lmg_end = k.new("mgend")
-        if mode == "dense":
-            pass  # sRow0, sR already set
-        else:
-            k("s_mov_b32 s%d, 0" % sMg)
-        k.lab(lmg)
-        if mode != "dense":
-            k("s_sub_u32 s%d, s%d, s%d" % (sR, sCnt, sMg))
-            k("s_min_u32 s%d, s%d, %d" % (sR, sR, BM))
-            k("s_add_u32 s%d, s%d, s%d" % (sRow0, sOff, sMg))
+        # ------------- single M-tile (dense and dynamic MoE both dispatch 1 M-tile per WG)
         # nT = ceil(R/16)
         k("s_add_u32 s%d, s%d, 15" % (sNT, sR))
         k("s_lshr_b32 s%d, s%d, 4" % (sNT, sNT))
@@ -957,23 +1162,12 @@ def build_mm(cfg):
         if epi == "swiglu":
             k("s_mov_b64 s[%d:%d], s[%d:%d]" % (sW2c, sW2c + 1, sW2, sW2 + 1))
         k("s_mov_b64 s[%d:%d], s[%d:%d]" % (sXc, sXc + 1, sX, sX + 1))
-        # prologue: chunk 0 (MoE single-chunk kernels keep the weight tile resident across M-groups)
-        resident = nK == 1 and mode != "dense"
-        lskipw = k.new("wres")
-        lskipw2 = k.new("wres")
-        if resident:
-            k("s_cmp_lg_u32 s%d, 0" % sMg)
-            k("s_cbranch_scc1 %s" % lskipw)
+        # prologue: chunk 0
         issue_w(f, nwp, ppr, sWc, sW2c)
-        k.lab(lskipw)
         issue_x(sXc)
         k("s_waitcnt vmcnt(0)")
         k("s_barrier")
-        if resident:
-            k("s_cmp_lg_u32 s%d, 0" % sMg)
-            k("s_cbranch_scc1 %s" % lskipw2)
         store_w(f, nwp, ppr)
-        k.lab(lskipw2)
         store_x()
         k("s_waitcnt lgkmcnt(0)")
         k("s_barrier")
@@ -1005,7 +1199,7 @@ def build_mm(cfg):
         k("s_branch %s" % vers[TM - 1])
         for nt in range(1, TM + 1):
             k.lab(vers[nt - 1])
-            emit_chunk(k, f, decs[f], nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtmp, fm, TM)
+            emit_chunk(k, f, decs[f], nt, TN, nsteps, vXa, vXd, vWr, vWrH, vA, vdv, vT, vacc, vtmp, fm, TM)
             k("s_branch %s" % lcomp_end)
         k.lab(lcomp_end)
         if nK > 1:
@@ -1056,13 +1250,6 @@ def build_mm(cfg):
             )
         else:
             emit_swiglu_q8(k, mode, TM, vacc, v16, vh, sw, sR, sRow0, sY, sN0, sAct, sTmp, vt2, vtmp, vT, vA, HP, BM, c)
-        if mode != "dense":
-            k("s_add_u32 s%d, s%d, %d" % (sMg, sMg, BM))
-            k("s_cmp_lt_u32 s%d, s%d" % (sMg, sCnt))
-            k("s_cbranch_scc0 %s" % lmg_end)
-            k("s_barrier")  # LDS reuse by the next M-group
-            k("s_branch %s" % lmg)
-        k.lab(lmg_end)
         k("s_branch %s" % lend)
     k.lab(lend)
     k("s_endpgm")
@@ -1087,19 +1274,20 @@ def build_mm(cfg):
     return k
 
 
-def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtmp, fm, TM):
+def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vWrH, vA, vdv, vT, vacc, vtmp, fm, TM):
     """One LDS chunk: nsteps block steps of 32 K, nt active 16-row subtiles."""
     q6 = f == "Q6_K"
     mn = fm["mn"]
     nb = 2 if q6 else 1
     neg = "[1,1,0]" if fm["sb"] else "[1,0,0]"
+    a_stride = 4 if TARGET_ARCH == "gfx1201" else 8
     for j in range(nsteps):
         # LDS loads: weights for every tn, A + dval (+sval) for tm 0
         for tn in range(TN):
-            decs[tn].loads(j, vWr + tn)
+            decs[tn].loads(j, vWr + tn, None if vWrH is None else vWrH + tn)
 
         def a_loads(tm, buf, j=j):
-            a = vA + 8 * buf
+            a = vA + a_stride * buf
             base = tm * 16 * k_XP[0]
             o = base + 40 * j
             if TARGET_ARCH == "gfx1201":
@@ -1117,20 +1305,11 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
         k("s_waitcnt lgkmcnt(0)")
         for tn in range(TN):
             decs[tn].decode(j)
-        if TARGET_ARCH == "gfx1201":
-            # Select half-wave k slice of decoded B: lanes 0..15 take [0:1],[4:5], lanes 16..31 take [2:3],[6:7]
-            k("s_mov_b32 vcc_lo, 0xffff0000")
-            for tn in range(TN):
-                d = decs[tn]
-                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 0, d.B + 0, d.B + 2))
-                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 1, d.B + 1, d.B + 3))
-                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 4, d.B + 4, d.B + 6))
-                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 5, d.B + 5, d.B + 7))
         for tm in range(nt):
             buf = tm % 3
             if tm + 1 < nt:
                 a_loads(tm + 1, (tm + 1) % 3)
-            a = vA + 8 * buf
+            a = vA + a_stride * buf
             if TARGET_ARCH == "gfx1201":
                 for tn in range(TN):
                     d = decs[tn]
@@ -1142,7 +1321,7 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
                         )
                         k(
                             "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
-                            % (T + 8, T + 15, a + 2, a + 3, d.B + 4, d.B + 5, neg)
+                            % (T + 8, T + 15, a + 2, a + 3, d.B + 2, d.B + 3, neg)
                         )
                     else:
                         k(
@@ -1155,7 +1334,7 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
                         T = vT + ((tm % 2) * TN + tn) * 8
                         k(
                             "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d] neg_lo:%s"
-                            % (T, T + 7, a + 2, a + 3, d.B + 4, d.B + 5, T, T + 7, neg)
+                            % (T, T + 7, a + 2, a + 3, d.B + 2, d.B + 3, T, T + 7, neg)
                         )
             else:
                 for tn in range(TN):
@@ -1295,8 +1474,9 @@ def emit_store(
     k("s_cbranch_scc1 %s" % lend)
     if mode == "dense":
         segs = cfg["segs"]
-        # per-segment ldy: N_seg * 4 (each segment's Y is a dense [C][N_seg] matrix)
-        ldys = sorted({n * 4 for _, n in segs})
+        # per-segment ldy: override cfg["ldy"] or N_seg * 4
+        ldy_ovr = cfg.get("ldy", None)
+        ldys = [ldy_ovr] if ldy_ovr is not None else sorted({n * 4 for _, n in segs})
         sYrow = k.sa(2, align=2)
         sColW = k.sa(1)
         k("s_mul_i32 s%d, s%d, %d" % (sColW, sw, 16 * TN))
@@ -1695,23 +1875,30 @@ def build_bf16(cfg):
     sColW = k.sa(1)
     k("s_lshl_b32 s%d, s%d, 4" % (sColW, sw))
     k("s_add_u32 s%d, s%d, s%d" % (sColW, sColW, sN0))
-    ldys = sorted({n * 4 for _, n in segs})
+    ldy_ovr = cfg.get("ldy", None)
+    ldys = [ldy_ovr] if ldy_ovr is not None else sorted({n * 4 for _, n in segs})
     sYrow = k.sa(2, align=2)
     vt2 = k.va(4)
-    for ld in ldys:
-        lnx = k.new("ld")
-        lgo = k.new("ldgo")
-        for _, n in segs:
-            if n * 4 == ld:
-                k("s_cmp_eq_u32 s%d, %d" % (sNseg, n))
-                k("s_cbranch_scc1 %s" % lgo)
-        k("s_branch %s" % lnx)
-        k.lab(lgo)
+    if len(ldys) == 1:
+        ld = ldys[0]
         k("s_mul_i32 s%d, s%d, %d" % (sTmp, sRow0, ld))
         s_add64(k, sYrow, sY, "s%d" % sTmp)
         emit_row_store(k, TM, TN, vacc, v16, vh, sw, sR, sYrow, ld, sColW, sNseg, sTmp, sCm, vt2, vt, 16)
-        k("s_branch %s" % lse)
-        k.lab(lnx)
+    else:
+        for ld in ldys:
+            lnx = k.new("ld")
+            lgo = k.new("ldgo")
+            for _, n in segs:
+                if n * 4 == ld:
+                    k("s_cmp_eq_u32 s%d, %d" % (sNseg, n))
+                    k("s_cbranch_scc1 %s" % lgo)
+            k("s_branch %s" % lnx)
+            k.lab(lgo)
+            k("s_mul_i32 s%d, s%d, %d" % (sTmp, sRow0, ld))
+            s_add64(k, sYrow, sY, "s%d" % sTmp)
+            emit_row_store(k, TM, TN, vacc, v16, vh, sw, sR, sYrow, ld, sColW, sNseg, sTmp, sCm, vt2, vt, 16)
+            k("s_branch %s" % lse)
+            k.lab(lnx)
     k.lab(lse)
     k.lab(lend)
     k("s_endpgm")
@@ -1870,6 +2057,81 @@ def build_group(CMAX):
         k("s_waitcnt vmcnt(0)")
         k("global_store_b32 v%d, v%d, s[%d:%d]" % (v[7], v[6], sSW, sSW + 1))
         k("s_mov_b32 exec_lo, -1")
+    # 7. dynamic MoE M-tile worklists inside einfo BO (0x10000 B):
+    #    +0x0800: u32 n_tiles_16, +0x0804: u32 n_tiles_32
+    #    +0x1000: tiles_16[n]{u32 e, u32 row0, u32 R, u32 0}
+    #    +0x3000: tiles_32[n]{u32 e, u32 row0, u32 R, u32 0}
+    k("s_waitcnt lgkmcnt(0)")
+    k("s_barrier")
+    vdesc = k.va(4)
+    for bm, sh_bm, cnt_off, list_off in ((16, 4, 0x0800, 0x1000), (32, 5, 0x0804, 0x3000)):
+        k("s_mov_b32 exec_lo, s%d" % sM256)
+        k("v_lshlrev_b32 v%d, 2, v0" % v[3])
+        k("ds_load_b32 v%d, v%d offset:%d" % (v[4], v[3], CNT))
+        k("s_waitcnt lgkmcnt(0)")
+        k("v_add_nc_u32 v%d, %d, v%d" % (v[5], bm - 1, v[4]))
+        k("v_lshrrev_b32 v%d, %d, v%d" % (v[5], sh_bm, v[5]))
+        k("ds_store_b32 v%d, v%d offset:0" % (v[3], v[5]))
+        k("ds_store_b32 v%d, v%d offset:1024" % (v[3], v[5]))
+        k("s_mov_b32 exec_lo, -1")
+        k("s_waitcnt lgkmcnt(0)")
+        k("s_barrier")
+        for st in range(8):
+            d = 1 << st
+            k("v_cmp_le_u32_e64 s%d, %d, v0" % (sMd, d))
+            k("s_and_b32 s%d, s%d, s%d" % (sMd, sMd, sM256))
+            k("s_mov_b32 exec_lo, s%d" % sM256)
+            k("v_lshlrev_b32 v%d, 2, v0" % v[3])
+            k("v_mov_b32 v%d, 0" % v[4])
+            k("ds_load_b32 v%d, v%d offset:1024" % (v[5], v[3]))
+            k("s_mov_b32 exec_lo, s%d" % sMd)
+            k("ds_load_b32 v%d, v%d offset:%d" % (v[4], v[3], 1024 - 4 * d))
+            k("s_mov_b32 exec_lo, s%d" % sM256)
+            k("s_waitcnt lgkmcnt(0)")
+            k("v_add_nc_u32 v%d, v%d, v%d" % (v[5], v[5], v[4]))
+            k("s_mov_b32 exec_lo, -1")
+            k("s_barrier")
+            k("s_mov_b32 exec_lo, s%d" % sM256)
+            k("ds_store_b32 v%d, v%d offset:1024" % (v[3], v[5]))
+            k("s_mov_b32 exec_lo, -1")
+            k("s_waitcnt lgkmcnt(0)")
+            k("s_barrier")
+        k("s_mov_b32 exec_lo, s%d" % sM256)
+        k("v_lshlrev_b32 v%d, 2, v0" % v[3])
+        k("ds_load_b32 v%d, v%d offset:%d" % (v[4], v[3], CNT))
+        k("ds_load_b32 v%d, v%d offset:%d" % (v[5], v[3], CNT + 1024))
+        k("ds_load_b32 v%d, v%d offset:0" % (v[6], v[3]))
+        k("ds_load_b32 v%d, v%d offset:1024" % (v[7], v[3]))
+        k("s_waitcnt lgkmcnt(0)")
+        k("v_sub_nc_u32 v%d, v%d, v%d" % (v[5], v[5], v[4]))  # off
+        k("v_sub_nc_u32 v%d, v%d, v%d" % (v[8], v[7], v[6]))  # t0
+        k("v_cmp_eq_u32_e32 vcc_lo, 255, v0")
+        k("s_and_saveexec_b32 s%d, vcc_lo" % sx)
+        k("v_mov_b32 v%d, %d" % (v[9], cnt_off))
+        k("global_store_b32 v%d, v%d, s[%d:%d]" % (v[9], v[7], sE, sE + 1))
+        k("s_mov_b32 exec_lo, s%d" % sx)
+        k("v_mov_b32 v%d, v0" % (vdesc + 0))
+        k("v_mov_b32 v%d, 0" % (vdesc + 3))
+        k("v_mov_b32 v%d, 0" % v[9])
+        lt_loop = k.new("tile_lp")
+        lt_done = k.new("tile_dn")
+        k.lab(lt_loop)
+        k("v_cmp_lt_u32_e32 vcc_lo, v%d, v%d" % (v[9], v[6]))
+        k("s_and_b32 exec_lo, exec_lo, vcc_lo")
+        k("s_cbranch_execz %s" % lt_done)
+        k("v_lshlrev_b32 v%d, %d, v%d" % (v[10], sh_bm, v[9]))
+        k("v_add_nc_u32 v%d, v%d, v%d" % (vdesc + 1, v[5], v[10]))
+        k("v_sub_nc_u32 v%d, v%d, v%d" % (vdesc + 2, v[4], v[10]))
+        k("v_min_u32 v%d, %d, v%d" % (vdesc + 2, bm, vdesc + 2))
+        k("v_add_nc_u32 v%d, v%d, v%d" % (v[11], v[8], v[9]))
+        k("v_lshlrev_b32 v%d, 4, v%d" % (v[11], v[11]))
+        k("v_add_nc_u32 v%d, %d, v%d" % (v[11], list_off, v[11]))
+        k("global_store_b128 v%d, v[%d:%d], s[%d:%d]" % (v[11], vdesc, vdesc + 3, sE, sE + 1))
+        k("v_add_nc_u32 v%d, 1, v%d" % (v[9], v[9]))
+        k("s_branch %s" % lt_loop)
+        k.lab(lt_done)
+        k("s_mov_b32 exec_lo, -1")
+        k("s_barrier")
     k("s_endpgm")
     k.notes.update({"block": 1024, "grid_wg": 1, "LDS": k.lds, "mode": "group", "CMAX": CMAX})
     return k
@@ -1888,19 +2150,32 @@ def build_combine():
     vo = k.va(1)
     k("v_lshlrev_b32 v%d, 5, v0" % vo)  # 8 floats per thread
     acc = k.va(8)
-    x = k.va(8)
+    x0 = k.va(8)
+    x1 = k.va(8)
     vrow = k.va(1)
     k("s_waitcnt lgkmcnt(0)")
-    for j in range(8):
-        k("s_lshl_b32 s%d, s%d, 13" % (st, sl + j))  # slot * 8192
-        k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
-        dst = acc if j == 0 else x
-        k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (dst, dst + 3, vrow, sY, sY + 1))
-        k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (dst + 4, dst + 7, vrow, sY, sY + 1))
-        k("s_waitcnt vmcnt(0)")
-        if j:
-            for i in range(8):
-                k("v_add_f32_e32 v%d, v%d, v%d" % (acc + i, acc + i, x + i))
+    # Pipelined 8-expert gather: keep next expert's 2x global_load_b128 in flight while adding current
+    k("s_lshl_b32 s%d, s%d, 13" % (st, sl + 0))
+    k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (acc, acc + 3, vrow, sY, sY + 1))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (acc + 4, acc + 7, vrow, sY, sY + 1))
+    k("s_lshl_b32 s%d, s%d, 13" % (st, sl + 1))
+    k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (x0, x0 + 3, vrow, sY, sY + 1))
+    k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (x0 + 4, x0 + 7, vrow, sY, sY + 1))
+    for j in range(1, 8):
+        cur = x0 if (j & 1) else x1
+        nxt = x1 if (j & 1) else x0
+        if j + 1 < 8:
+            k("s_lshl_b32 s%d, s%d, 13" % (st, sl + j + 1))
+            k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
+            k("global_load_b128 v[%d:%d], v%d, s[%d:%d]" % (nxt, nxt + 3, vrow, sY, sY + 1))
+            k("global_load_b128 v[%d:%d], v%d, s[%d:%d] offset:16" % (nxt + 4, nxt + 7, vrow, sY, sY + 1))
+            k("s_waitcnt vmcnt(2)")
+        else:
+            k("s_waitcnt vmcnt(0)")
+        for i in range(8):
+            k("v_add_f32_e32 v%d, v%d, v%d" % (acc + i, acc + i, cur + i))
     k("s_lshl_b32 s%d, s2, 13" % st)
     k("v_add_nc_u32 v%d, s%d, v%d" % (vrow, st, vo))
     k("global_store_b128 v%d, v[%d:%d], s[%d:%d]" % (vrow, acc, acc + 3, sO, sO + 1))
@@ -1981,7 +2256,7 @@ def variants(CMAX):
         dict(d, name="pf_gemm_shexp_gu_c%d" % c, K=2048, segs=[("Q4_0", 512), ("Q4_0", 512)], TM=2, TN=2, epi="swiglu")
     )
     V.append(dict(d, name="pf_gemm_shexp_dn_c%d" % c, K=512, segs=[("Q4_0", 2048)], TM=4, TN=1, epi="f32"))
-    V.append(dict(d, name="pf_gemm_hc_dn_c%d" % c, K=8192, segs=[("Q8_0", 260)], TM=2, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_hc_dn_c%d" % c, K=8192, segs=[("Q8_0", 260)], TM=2, TN=1, epi="f32", ldy=2048))
     V.append(dict(d, name="pf_gemm_hc_up_c%d" % c, K=256, segs=[("Q8_0", 8192)], TM=2, TN=1, epi="f32"))
     # MTP layer blk.40 (all Q5_K)
     V.append(dict(d, name="pf_gemm_mtp_eh_c%d" % c, K=4096, segs=[("Q5_K", 2048)], TM=4, TN=1, epi="f32"))
@@ -2009,9 +2284,9 @@ def variants(CMAX):
         )
     )
     V.append(dict(d, name="pf_gemm_mtp_shexp_dn_c%d" % c, K=512, segs=[("Q5_K", 2048)], TM=4, TN=1, epi="f32"))
-    V.append(dict(d, name="pf_gemm_mtp_hc_dn_c%d" % c, K=8192, segs=[("Q5_K", 260)], TM=2, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_mtp_hc_dn_c%d" % c, K=8192, segs=[("Q5_K", 260)], TM=2, TN=1, epi="f32", ldy=2048))
     V.append(dict(d, name="pf_gemm_mtp_hc_up_c%d" % c, K=256, segs=[("Q5_K", 8192)], TM=4, TN=1, epi="f32"))
-    # MoE experts (Q5_K uses TM=1 so LDS stays <= 32 KiB for 2 WG/CU on R9700 + 70% MoE tile eff)
+    # MoE experts (Q5_K uses TM=1 so LDS stays <= 32 KiB for 2 WG/CU; IQ4_XS/Q4_K use TM=2 for 2x weight reuse)
     for f in ("IQ4_XS", "Q4_K", "Q5_K"):
         V.append(
             {
@@ -2044,7 +2319,15 @@ def variants(CMAX):
     B = []
     B.append({"name": "pf_gemm_bf16_router_c%d" % c, "K": 2048, "segs": [("BF16", 256)], "CMAX": c})
     B.append({"name": "pf_gemm_bf16_ple_c%d" % c, "K": 2048, "segs": [("BF16", 8192), ("BF16", 2048)], "CMAX": c})
-    B.append({"name": "pf_gemm_bf16_indexer_c%d" % c, "K": 2048, "segs": [("BF16", 512), ("BF16", 128)], "CMAX": c})
+    B.append(
+        {
+            "name": "pf_gemm_bf16_indexer_c%d" % c,
+            "K": 2048,
+            "segs": [("BF16", 512), ("BF16", 128)],
+            "CMAX": c,
+            "ldy": 2560,
+        }
+    )
     return V, B
 
 

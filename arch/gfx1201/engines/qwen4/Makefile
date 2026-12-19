@@ -30,11 +30,16 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_hc_up_mix_b8 k_gemv_bf16_b8 k_gemv_bf16_b8_fast k_gemv_f32_b8 \
            k_shexp_gu_q4_0_b8 k_router_dedup_b8 \
            k_moe_gu_q4k_b8_sr k_moe_gu_q5k_b8_sr k_moe_gu_iq4xs_b8_sr \
-           k_moe_dn_q5k_b8_pipe k_moe_dn_q6k_b8_pipe k_lmhead_q4_0_b8_r128
+           k_moe_dn_q5k_b8_pipe k_moe_dn_q6k_b8_pipe k_lmhead_q4_0_b8_r128 \
+           k_head_screen_2bit_b8 k_head_pick_toph k_head_pick_top4x64 k_head_verify_q4_0_b8 \
+           k_conv4_silu_b8 k_ple_conv_add_b8 k_delta128_b8_fast \
+           k_df_quant_q8_1 k_df_swiglu k_df_rmsnorm k_df_dyn_conv \
+           k_df_qk_norm_rope k_df_causal_gqa k_df_gemv_q8_b8 k_df_gemv_q4_0_b8 \
+           k_df_topk16_s1 k_df_topk16_s2 k_head_verify_topk16_q4_0_b7
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 ifeq ($(PF),1)
-QSA_KERNELS := k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf
+QSA_KERNELS := k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit
 PF_KERNELS := pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv \
               pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy
 PF_GEMM_BASE := gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer \
@@ -91,6 +96,9 @@ $(PF_GEMM_BINS): $(BUILD)/.pf_gemm_c$(PF_C)_stamp
 
 $(BUILD)/prefill_qwen4.o: prefill_qwen4.asm prefill_qwen4.inc qwen4_consts.inc qwen4_ctx.inc $(EXTRA_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+
+$(BUILD)/prefill_qwen4_cb.o: prefill_qwen4.asm prefill_qwen4.inc qwen4_consts.inc qwen4_ctx.inc $(EXTRA_BINS) | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 endif
 
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
@@ -102,19 +110,19 @@ $(BUILD)/gguf_qwen4.o: gguf_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arc
 $(BUILD)/tokenizer_qwen4.o: tokenizer_qwen4.asm qwen4_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/main.o: main.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) | $(BUILD)
+$(BUILD)/main.o: main.asm dflash2_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(BUILD)/main_cb.o: main.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) | $(BUILD)
+$(BUILD)/main_cb.o: main.asm dflash2_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_CB -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/qwen4_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS)
+$(BUILD)/qwen4_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(patsubst $(BUILD)/prefill_qwen4.o,$(BUILD)/prefill_qwen4_cb.o,$(PF_OBJS))
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-$(BUILD)/main_serve.o: main.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) | $(BUILD)
+$(BUILD)/main_serve.o: main.asm dflash2_qwen4.asm qwen4_consts.inc qwen4_ctx.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(EXTRA_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(COMMON_DEFS) -DKBIN_DIR=$(BUILD) -DMTP_K=$(MTP_K) $(PF_DEFS) -DSERVE_STDIN -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/qwen4_kfd_serve: $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS)

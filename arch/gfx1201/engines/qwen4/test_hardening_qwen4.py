@@ -245,15 +245,27 @@ def run_cli_spec_stats(cli_path, model_dir, prompt_text, max_new):
         )
         if r.returncode != 0:
             raise RuntimeError(f"CLI failed rc={r.returncode}: {r.stdout[-300:]} {r.stderr[-300:]}")
-        decoded = steps = 0
+        decoded = steps = df_steps = df_accepts = 0
+        df_b = 6
         for line in r.stdout.splitlines():
             if "Decoded tokens:" in line:
                 parts = line.split()
                 for i, tok in enumerate(parts):
                     if tok == "tokens:" and i + 1 < len(parts):
                         decoded = int(parts[i + 1])
+                    elif tok == "DF_B:" and i + 1 < len(parts):
+                        df_b = int(parts[i + 1])
                     elif tok == "steps:" and i + 1 < len(parts):
-                        steps = int(parts[i + 1])
+                        if i > 0 and parts[i - 1] == "DFlash2":
+                            df_steps = int(parts[i + 1])
+                        else:
+                            steps = int(parts[i + 1])
+                    elif tok == "accepts:" and i + 1 < len(parts):
+                        df_accepts = int(parts[i + 1])
+        if df_steps > 0:
+            drafted = max(1, df_b - 1) * df_steps
+            hit_pct = (100.0 * df_accepts / drafted) if drafted > 0 else 0.0
+            return hit_pct, decoded, df_steps
         # Each MTP=3 verify step drafts 3 tokens and emits 1 bonus + accepted drafts.
         # First token came from prefill, so verified tokens = max(0, decoded - 1).
         verified = max(0, decoded - 1)
@@ -318,8 +330,8 @@ def run_http_hardening(server_py, cb_path, gguf, udata, model_dir, port, short_p
         assert r.status == 400, f"expected 400 for malformed JSON, got {r.status}"
         conn.close()
 
-        # 7b. Invalid max_tokens -> 400 (0, -5, "abc")
-        for bad_mt in (0, -5, "abc"):
+        # 7b. Invalid max_tokens -> 400 (0, -5, "abc", True)
+        for bad_mt in (0, -5, "abc", True):
             body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": bad_mt}).encode()
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
             conn.request("POST", "/v1/chat/completions", body=body, headers={"Content-Type": "application/json"})

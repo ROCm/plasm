@@ -223,16 +223,22 @@ class Engine:
                     parts = line.split(":")
                     if len(parts) == 4:
                         rid = int(parts[1], 16)
-                        self.mtp_stats[rid] = (int(parts[2], 16), int(parts[3], 16))
+                        self.mtp_stats[rid] = ("mtp3", int(parts[2], 16), int(parts[3], 16), 3)
+                elif line.startswith("F:"):
+                    parts = line.split(":")
+                    if len(parts) in (4, 5):
+                        rid = int(parts[1], 16)
+                        df_k = int(parts[4], 16) if len(parts) == 5 else 5
+                        self.mtp_stats[rid] = ("dflash2", int(parts[2], 16), int(parts[3], 16), df_k)
                 elif line.startswith("D:"):
                     parts = line.split(":")
                     if len(parts) == 3:
                         rid, cnt = int(parts[1], 16), int(parts[2], 16)
-                        ms, ma = self.mtp_stats.pop(rid, (0, 0))
+                        mode, ms, ma, mk = self.mtp_stats.pop(rid, ("mtp3", 0, 0, 3))
                         with self.map_lock:
                             q = self.queues.pop(rid, None)
                         if q is not None:
-                            q.put(("end", {"decoded": cnt, "steps": ms, "accepts": ma}))
+                            q.put(("end", {"decoded": cnt, "mode": mode, "steps": ms, "accepts": ma, "draft_k": mk}))
                         self.slot_sem.release()
                 elif "FAIL" in line:
                     print("engine:", line, file=sys.stderr, flush=True)
@@ -242,11 +248,16 @@ class Engine:
                 for q in self.queues.values():
                     q.put(("err", "engine exited"))
                 self.queues.clear()
+            for _ in range(max(self.max_slots, 1)):
+                self.slot_sem.release()
 
     def submit_cb(self, ids, max_new):
         if not self.ready:
             raise RuntimeError("engine not ready")
         self.slot_sem.acquire()
+        if not self.ready:
+            self.slot_sem.release()
+            raise RuntimeError("engine not ready")
         q = queue.Queue()
         with self.map_lock:
             rid = self.next_id
@@ -300,7 +311,12 @@ class Engine:
                 yield "end", stats
                 return
             else:
-                for key, name in (("Decoded tokens: ", "decoded"), ("MTP steps: ", "steps")):
+                for key, name in (
+                    ("Decoded tokens: ", "decoded"),
+                    ("MTP steps: ", "steps"),
+                    ("DFlash2 steps: ", "df_steps"),
+                    ("DFlash2 accepts: ", "df_accepts"),
+                ):
                     if key in line:
                         stats[name] = int(line.split(key)[1].split()[0])
                 if "Decode time (ms): " in line:
@@ -352,11 +368,16 @@ class App:
         ids = self.vocab.encode(text)
         if not ids:
             raise BadRequest("the prompt has no tokens")
+        if len(ids) >= self.eng.max_total:
+            raise BadRequest(
+                "the prompt is %d tokens; this engine holds %d tokens per request (prompt + output)"
+                % (len(ids), self.eng.max_total)
+            )
         room = self.eng.max_total - len(ids)
         mt = body.get("max_completion_tokens", body.get("max_tokens"))
         if mt is None:
             mt = room
-        if not isinstance(mt, int) or mt < 1:
+        if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
             raise BadRequest("max_tokens must be a positive integer")
         if len(ids) + mt > self.eng.max_total:
             raise BadRequest(
@@ -449,13 +470,19 @@ class App:
                 yield d
         t_end = time.monotonic()
         finish = "stop" if (stopped or n < mt) else "length"
-        steps = stats.get("steps", 0)
+        steps = stats.get("df_steps", 0) or stats.get("steps", 0)
         dec = stats.get("decoded", n)
-        drafted = 3 * steps
-        accepts = stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0)
+        is_df = stats.get("df_steps", 0) > 0 or stats.get("mode") == "dflash2"
+        spec_mode = "dflash2" if is_df else "mtp3"
+        draft_k = stats.get("draft_k", (stats.get("df_b", 6) - 1) if is_df else 3)
+        drafted = max(1, draft_k) * steps
+        if is_df:
+            accepts = stats.get("df_accepts", stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0))
+        else:
+            accepts = stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0)
         if steps > 0:
             print(
-                f"[spec-stats] mode=mtp3 attempts={steps} accepts={accepts} drafted={drafted}",
+                f"[spec-stats] mode={spec_mode} attempts={steps} accepts={accepts} drafted={drafted}",
                 file=sys.stderr,
                 flush=True,
             )
@@ -579,7 +606,9 @@ class Handler(BaseHTTPRequestHandler):
                 ev({"error": {"message": str(e), "type": "server_error"}})
                 ev_done = b"data: [DONE]\n\n"
                 if alive[0]:
-                    self.wfile.write(ev_done)
+                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                        self.wfile.write(ev_done)
+                        self.wfile.flush()
                 return
             ev(chunk({}, finish))
             if (body.get("stream_options") or {}).get("include_usage", True):

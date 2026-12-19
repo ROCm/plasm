@@ -88,6 +88,9 @@ extern g_ple_cur
 %ifdef PF_QSA
 extern g_ctx
 %endif
+extern g_df_enabled
+extern g_pf_df_taps
+extern df_absorb_from
 
 global qwen4_prefill_chunk
 
@@ -180,6 +183,7 @@ pf_pos0:        resd 1
 pf_nprompt:     resd 1
 pf_m:           resd 1          ; MTP rows this chunk
 pf_final:       resd 1          ; 1 if this chunk ends the prompt
+pf_df_active:   resd 1          ; 1 if DFlash2 taps & absorb needed for this chunk
 ; pf_dense arguments
 pfg_y:          resq 1
 pfg_w:          resq 1
@@ -927,28 +931,15 @@ pf_qsa_groups:
 ; parallel with the Q/K/V GEMVs (r15 = layer, r12d rows)
 pf_qsa_index_gemv:
 %ifndef PF_GEMV_FALLBACK
-    ; pf_gemm bf16 indexer: q [rows][512] and k [rows][128], packed into the [rows][640] IQK rows
+    ; pf_gemm bf16 indexer writes directly into [rows][640] PFA_IQK (ldy = 2560 B; q at +0, k at +2048)
     mov rcx,[r15+Q4Layer.idx_qk]
     add rcx,(512 * Q4_N_EMBD * 2)           ; BF16 rows 512..639 = index_k_proj
     lea r8,[rbx+PFA_CUR]
-    lea r10,[rbx+PFA_IQ_Q]
-    lea r11,[rbx+PFA_IQ_K]
+    lea r10,[rbx+PFA_IQK]
+    lea r11,[rbx+PFA_IQK+2048]
     PGSET r8, [r15+Q4Layer.idx_qk], r10, rcx, r11
     PGGO PFK_G_INDEXER, BF16_INDEXER, 0     ; parallel with the q/k/v GEMM
-    lea rdi,[rbx+PFA_IQK]
-    lea rsi,[rbx+PFA_IQ_Q]
-    mov edx,PFS_IQK
-    mov ecx,PFS_IQ_Q
-    mov r8d,(PFS_IQ_Q / 16)
-    mov r10d,1
-    call pf_rowcopy
-    lea rdi,[rbx+PFA_IQK+2048]
-    lea rsi,[rbx+PFA_IQ_K]
-    mov edx,PFS_IQK
-    mov ecx,PFS_IQ_K
-    mov r8d,(PFS_IQ_K / 16)
-    xor r10d,r10d
-    jmp pf_rowcopy
+    ret
 %endif
     lea rax,[rbx+PFA_IQK]
     mov [pfg_y],rax
@@ -1099,8 +1090,8 @@ pf_hc_mix_body:
     mov dword [pfg_bar],1
     call pf_dense
 %else
-    ; pf_gemm hc_dn writes [rows][260]; Plasm's scale-silu and combine read 2048-byte LO_INJ rows
-    lea rcx,[rbx+PFA_LO_PACK]
+    ; pf_gemm hc_dn writes directly into [rows][260] with ldy = 2048 B (PFA_LO_INJ)
+    lea rcx,[rbx+PFA_LO_INJ]
     lea rdx,[rbx+PFA_XN_Q8]
     PGSET rdx, r13, rcx
     cmp r15d,PF_WT_Q8_0
@@ -1110,13 +1101,6 @@ pf_hc_mix_body:
 .dn_mtp:
     PGGO PFK_G_MTP_HC_DN, MTP_HC_DN, 1
 .dn_done:
-    lea rdi,[rbx+PFA_LO_INJ]
-    lea rsi,[rbx+PFA_LO_PACK]
-    mov edx,PFS_LO_INJ
-    mov ecx,PFS_LO_PACK
-    mov r8d,(PFS_LO_PACK / 16)
-    mov r10d,1
-    call pf_rowcopy
 %endif
     PF_KA r9
     lea rdx,[rbx+PFA_LO_Q8]
@@ -1278,6 +1262,20 @@ qwen4_prefill_chunk:
     mov eax,r12d
     sub eax,ecx
     mov [pf_m],eax
+    ; DFlash2 tail window: capture 5 trunk taps if g_df_enabled && pos0 + n > max(0, n_prompt - 2048)
+    mov dword [pf_df_active],0
+    cmp dword [g_df_enabled],0
+    je .df_chk_done
+    mov eax,[pf_nprompt]
+    sub eax,2048
+    jns .df_wstart_ok
+    xor eax,eax
+.df_wstart_ok:
+    lea ecx,[r13d+r12d]
+    cmp ecx,eax
+    jbe .df_chk_done
+    mov dword [pf_df_active],1
+.df_chk_done:
 
     ; 1. Host rows: embeddings (n rows + the next token for the MTP), PLE n-gram lookups
     xor r14d,r14d
@@ -1342,6 +1340,35 @@ qwen4_prefill_chunk:
 .pre_attn_fused:
     call pf_hc_mix_after_norm
 .pre_attn_done:
+    ; DFlash2 trunk tap capture at layers 20, 24, 28, 32, 36 (last <= 2048 prompt tokens only!)
+    cmp dword [pf_df_active],0
+    je .no_df_tap
+    mov eax,r14d
+    sub eax,20
+    cmp eax,16
+    ja .no_df_tap
+    test eax,3
+    jnz .no_df_tap
+    shr eax,2                               ; col = 0..4
+    shl rax,13                              ; col * 8192
+    mov rdi,[g_pf_df_taps]
+    add rdi,rax
+    push rdi
+    lea rsi,[rbx+PFA_CUR]
+    mov edx,40960
+    mov ecx,8192
+    mov r8d,256                             ; first 4096 B (dims 0..1023; pf_rowcopy max n16 = 256)
+    mov r10d,1
+    call pf_rowcopy
+    pop rdi
+    add rdi,4096
+    lea rsi,[rbx+PFA_CUR+4096]
+    mov edx,40960
+    mov ecx,8192
+    mov r8d,256                             ; second 4096 B (dims 1024..2047) in parallel!
+    xor r10d,r10d
+    call pf_rowcopy
+.no_df_tap:
     call pf_maybe_sync
     cmp dword [r15+Q4Layer.is_full_attn],0
     jne .full_attn
@@ -1505,9 +1532,13 @@ qwen4_prefill_chunk:
 %assign _d (_d + 1)
 %endrep
 .no_copy:
-    ; 5. blk.40 MTP KV for the rows that have a next token
+    ; 5. blk.40 MTP KV for the rows that have a next token (skipped in non-CB builds when DFlash2 is active)
     cmp dword [pf_m],0
     je .no_mtp
+%ifndef SERVE_CB
+    cmp dword [g_df_enabled],0
+    jne .no_mtp
+%endif
     call pf_mtp_block
 .no_mtp:
     ; 6. Last chunk: output HC mix + LM head + argmax for the last token (main.asm B=1 tail)
@@ -1517,11 +1548,42 @@ qwen4_prefill_chunk:
     call pf_lm_tail
 .sync:
     call pf_sync
-    xor eax,eax
+    xor r15d,r15d
     cmp dword [pf_final],0
-    je .ret
+    je .no_argmax
     mov rax,[g_arena]
-    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    mov r15d,[rax+KSLOT_HOST_ARGMAX]
+.no_argmax:
+    ; 7. DFlash2 absorb: project & store captured trunk taps for tail window [max(0, n_prompt-2048) .. pos0+n-1]
+    cmp dword [pf_df_active],0
+    je .ret_r15
+    mov eax,[pf_nprompt]
+    sub eax,2048
+    jns .abs_ws_ok
+    xor eax,eax
+.abs_ws_ok:
+    sub eax,r13d                            ; start offset t in chunk
+    jns .abs_t_ok
+    xor eax,eax
+.abs_t_ok:
+    mov r14d,eax                            ; r14d = t (0 .. r12d-1)
+.abs_lp:
+    cmp r14d,r12d
+    jae .ret_r15
+    mov esi,r12d
+    sub esi,r14d
+    cmp esi,8
+    jbe .abs_cnt_ok
+    mov esi,8
+.abs_cnt_ok:
+    lea edi,[r13d+r14d]                     ; pos0 + t
+    imul rdx,r14,40960
+    add rdx,[g_pf_df_taps]                  ; taps VA for row t
+    add r14d,esi
+    call df_absorb_from
+    jmp .abs_lp
+.ret_r15:
+    mov eax,r15d
 .ret:
     pop r15
     pop r14

@@ -115,10 +115,10 @@ def _analyze_lgkm_flow(raw_lines):
                     mn = m_in.group(2)
                     rest = m_in.group(3) or ""
                     if mn in macro_smem or mn.startswith(
-                        ("s_load_", "s_buffer_load_", "s_dcache_", "s_memtime", "s_memrealtime")
+                        ("s_load_", "s_store_", "s_buffer_load_", "s_dcache_", "s_memtime", "s_memrealtime", "flat_")
                     ):
                         s_out = True
-                    if mn in macro_ds or mn.startswith("ds_"):
+                    if mn in macro_ds or mn.startswith(("ds_", "flat_")):
                         d_out = True
                     if mn == "s_waitcnt" and "lgkmcnt(0)" in rest:
                         s_out = False
@@ -152,6 +152,7 @@ def translate_gfx11_to_gfx12(text):
     has_denorm32 = False
     has_denorm16 = False
 
+    in_macro = False
     for line_idx, raw in enumerate(raw_lines):
         if "//" in raw:
             idx = raw.index("//")
@@ -159,6 +160,10 @@ def translate_gfx11_to_gfx12(text):
         else:
             code, comment = raw, ""
         stripped = code.strip()
+        if stripped.startswith(".macro "):
+            in_macro = True
+        elif stripped.startswith(".endm"):
+            in_macro = False
 
         if stripped.startswith(".amdgcn_target"):
             out.append(code.replace("gfx1151", "gfx1201") + comment)
@@ -221,8 +226,8 @@ def translate_gfx11_to_gfx12(text):
                 n = int(lgkm.group(1))
                 need_ds = ds_in[line_idx]
                 need_km = smem_in[line_idx]
-                if not need_ds and not need_km:
-                    # Conservative fallback if inside an unexpanded macro body
+                if in_macro or (not need_ds and not need_km):
+                    # Conservative inside macro definitions (callers may have SMEM or LDS in flight)
                     need_ds = True
                     need_km = True
                 if need_ds:
