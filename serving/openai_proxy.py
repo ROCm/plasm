@@ -254,8 +254,7 @@ class IncrementalPrefixCache:
                                 and sp_end is not None
                                 and sp_j[0] == rel_c1
                                 and c0 + sp_end[1] <= safe_end
-                                and tail_ids[j : j + self.VERIFY_K]
-                                == best_entry.ids[tok1 : tok1 + self.VERIFY_K]
+                                and tail_ids[j : j + self.VERIFY_K] == best_entry.ids[tok1 : tok1 + self.VERIFY_K]
                             ):
                                 ids = best_entry.ids[:tok1] + tail_ids[j:]
                                 ac, at = self._merge_anchors(
@@ -407,6 +406,11 @@ class BPETokenizer:
                 lstrip_blocks=False,
                 extensions=["jinja2.ext.loopcontrols"],
             )
+            # HF transformers' tojson: ensure_ascii False by default, and the separators / indent / sort_keys
+            # keywords chat templates use (Ergo: tojson(separators=(',', ':')))
+            env.filters["tojson"] = lambda x, ensure_ascii=False, indent=None, separators=None, sort_keys=False: (
+                json.dumps(x, ensure_ascii=ensure_ascii, indent=indent, separators=separators, sort_keys=sort_keys)
+            )
             env.globals["raise_exception"] = self._raise_exc
             env.globals["strftime_now"] = lambda fmt: datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
             self.chat_tpl = env.from_string(tpl_src)
@@ -474,6 +478,19 @@ class BPETokenizer:
     def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="medium"):
         if self.chat_tpl is None:
             raise ValueError("Model directory has no chat_template.jinja or tokenizer_config.json chat_template")
+        kw = {
+            "tools": tools,
+            "add_generation_prompt": add_generation_prompt,
+            "reasoning_effort": reasoning_effort,
+            "bos_token": self.bos_token or "",
+            "eos_token": self.eos_token or "",
+        }
+        # Messages as given first, as HF apply_chat_template does (Ergo renders string tool-call arguments
+        # verbatim); templates that need dict arguments raise, and get the parsed form below
+        try:
+            return self.chat_tpl.render(messages=messages, **kw)
+        except (TypeError, AttributeError, jinja2.TemplateError):
+            pass
         # Deserialize JSON string tool_call arguments if needed by chat template
         norm_msgs = []
         for m in messages:
@@ -511,8 +528,28 @@ class CheckpointTokenizer(BPETokenizer):
         super().__init__(model_dir)
         self.hf = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
         self._rust_tok = getattr(self.hf, "_tokenizer", None)
+        self._fix_sentencepiece_bytes(model_dir)
         max_added = max((len(k) for k in self.added_special), default=32)
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
+
+    def _fix_sentencepiece_bytes(self, model_dir):
+        """SentencePiece-style vocabularies (decoder Replace "\u2581" -> " ", ByteFallback, Fuse; e.g. Ergo) are not
+        byte-level BPE: a piece's bytes are its text with \u2581 as a space, and <0xNN> pieces are raw bytes."""
+        try:
+            with open(os.path.join(model_dir, "tokenizer.json"), encoding="utf-8") as f:
+                dec = json.load(f).get("decoder") or {}
+        except (OSError, ValueError):
+            return
+        parts = dec.get("decoders", [dec])
+        if not any(d.get("type") == "ByteFallback" for d in parts):
+            return
+        byte_piece = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+        for tid in list(self.id_to_bytes):
+            piece = self.hf.convert_ids_to_tokens(tid)
+            if piece is None:
+                continue
+            m = byte_piece.fullmatch(piece)
+            self.id_to_bytes[tid] = bytes([int(m.group(1), 16)]) if m else piece.replace("\u2581", " ").encode("utf-8")
 
     def _encode_rust_with_spans(self, text: str):
         # The Rust batch binding releases the GIL, even for one prompt.
@@ -647,6 +684,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         stream = bool(req_obj.get("stream", False))
         ignore_eos = bool(req_obj.get("ignore_eos", False))
         temperature = float(req_obj.get("temperature", 0.0))
+        top_p = float(req_obj.get("top_p", 1.0))
 
         # Encode prompt -> BPE token IDs
         if req_obj.get("prompt_token_ids"):
@@ -684,6 +722,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "stream": True,
                 "ignore_eos": ignore_eos,
                 "temperature": temperature,
+                "top_p": top_p,
             }
         )
 

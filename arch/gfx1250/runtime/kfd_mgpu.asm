@@ -24,6 +24,8 @@
 ; kfd_mgpu_enqueue_csbar(edi = gpu, rsi = desc_va, rdx = kernarg_va,
 ; ecx = grid_x, r8d = block_x, r9d = lds_bytes)
 ; kfd_mgpu_set_csbar_mode(edi = enable) -> void
+; kfd_mgpu_set_grid_yz(edi = groups_y, esi = groups_z) -> void
+; grid y/z (in workgroups) of every later dispatch until set back to (1, 1)
 ; kfd_mgpu_kick_all -> void
 ; kfd_mgpu_sync_all -> rax (0 ok, -1 timeout)
 ; kfd_mgpu_ib_alloc(edi = gpu, rsi = bytes) -> rax = va (GTT coherent AQL packet buffer)
@@ -156,6 +158,7 @@ section .bss
 alignb 64
 g_fd_kfd:           resd 1
 g_n_gpus:           resd 1
+g_gpu_base:         resd 1      ; kfd_mgpu_set_gpu_base: first physical GPU (default 0)
 g_csbar_default:    resd 1
 g_shared_cursor:    resq 1              ; Shared coherent GTT VA cursor (0x0000_0040_0000_0000+)
 g_all_gpu_ids:      resd MGPU_MAX_GPUS
@@ -186,6 +189,9 @@ alignb 8
 kp_clk_args:        resq 5              ; kfd_ioctl_get_clock_counters_args
 
 section .data
+align 4
+g_grid_y:           dd 1                ; kfd_mgpu_set_grid_yz: workgroups in y / z of later
+g_grid_z:           dd 1                ; dispatches (workgroup_size_y = workgroup_size_z = 1)
 align 8
 kp_backend:                             ; ProfBackend (plasm_prof.inc)
     dq kp_backend_name                  ; .name
@@ -217,6 +223,8 @@ global kfd_mgpu_enqueue_norel
 global kfd_mgpu_enqueue_nobar_norel
 global kfd_mgpu_enqueue_csbar
 global kfd_mgpu_set_csbar_mode
+global kfd_mgpu_set_grid_yz
+global kfd_mgpu_set_gpu_base
 global kfd_mgpu_kick_all
 global kfd_mgpu_sync_all
 global kfd_mgpu_ib_alloc
@@ -509,7 +517,9 @@ kfd_mgpu_init:
 
     ; 1. Read gpu_id from sysfs
     lea rbx,[p_gpu_id_tbl]
-    mov rsi,[rbx + r12*8]
+    mov eax,r12d
+    add eax,[g_gpu_base]        ; logical GPU g -> KFD node 2 + base + g
+    mov rsi,[rbx + rax*8]
     mov edi,AT_FDCWD
     mov edx,O_RDONLY
     xor r10d,r10d
@@ -546,7 +556,9 @@ kfd_mgpu_init:
     mov dword [m_simd_pcu],4
 
     lea rbx,[p_props_tbl]
-    mov rsi,[rbx + r12*8]
+    mov eax,r12d
+    add eax,[g_gpu_base]
+    mov rsi,[rbx + rax*8]
     mov edi,AT_FDCWD
     mov edx,O_RDONLY
     xor r10d,r10d
@@ -1311,6 +1323,17 @@ kfd_mgpu_set_csbar_mode:
     mov [g_csbar_default],edi
     ret
 
+; kfd_mgpu_set_gpu_base(edi = k): call before kfd_mgpu_init; logical GPU g opens KFD node 2 + k + g.
+; Lets a process skip physical GPUs (e.g. a wedged GPU 0). k + n_gpus must not exceed 8.
+kfd_mgpu_set_gpu_base:
+    mov [g_gpu_base],edi
+    ret
+
+kfd_mgpu_set_grid_yz:
+    mov [g_grid_y],edi
+    mov [g_grid_z],esi
+    ret
+
 kfd_mgpu_enqueue_sys:
     push rbx
     push rbp
@@ -1383,14 +1406,21 @@ kfd_mgpu_enqueue:
 
 .emit_pkt:
     ; Fill 64-byte aql_dispatch_pkt_t at [rbx]; write header LAST!
-    mov word  [rbx + 0x02],1            ; setup = 1 (1D)
     mov word  [rbx + 0x04],r8w          ; workgroup_size_x = block_x
     mov word  [rbx + 0x06],1            ; workgroup_size_y = 1
     mov word  [rbx + 0x08],1            ; workgroup_size_z = 1
     mov word  [rbx + 0x0A],0            ; reserved0 = 0
     mov dword [rbx + 0x0C],ecx          ; grid_size_x = grid_x (total work-items)
-    mov dword [rbx + 0x10],1            ; grid_size_y = 1
-    mov dword [rbx + 0x14],1            ; grid_size_z = 1
+    mov eax,[g_grid_y]
+    mov r10d,[g_grid_z]
+    mov dword [rbx + 0x10],eax          ; grid_size_y (1 unless kfd_mgpu_set_grid_yz)
+    mov dword [rbx + 0x14],r10d         ; grid_size_z
+    or eax,r10d
+    cmp eax,1
+    mov eax,1                           ; setup = 1 (1D) ...
+    mov r10d,3
+    cmova eax,r10d                      ; ... or 3 when y or z > 1
+    mov word  [rbx + 0x02],ax
     ; Host-cached lookup of desc[0..7] = {group_segment_fixed_size, private_segment_fixed_size}
     mov rax,rsi
     shr rax,12
