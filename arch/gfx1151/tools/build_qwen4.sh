@@ -15,7 +15,7 @@ B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
 KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx1151 kernel blobs from arch/gfx1151/translate/build_kernels.sh
 KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1151/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1151/engines/qwen4ctx/build_qsa.sh
-MAX_SEQ="${MAX_SEQ:-16384}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
+MAX_SEQ="${MAX_SEQ:-32768}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
 PLACEHOLDER="${PLACEHOLDER:-0}"                  # 1: zero-filled blobs for missing kernels (link check only, never run)
 MTP_K="${MTP_K:-3}"
@@ -26,11 +26,13 @@ MAX_SLOTS="${MAX_SLOTS:-8}"                      # Q4_MAX_SLOTS for SERVE_CB=1
 ALLOW_HUGE_CB_CTX="${ALLOW_HUGE_CB_CTX:-0}"      # 1: bypass SERVE_CB MAX_SEQ*MAX_SLOTS memory guard
 if [ "$SERVE_CB" = 1 ] && [ "$ALLOW_HUGE_CB_CTX" != 1 ]; then
   if [ $((MAX_SEQ * MAX_SLOTS)) -gt 524288 ]; then
-    echo "SERVE_CB=1 with MAX_SEQ=$MAX_SEQ and MAX_SLOTS=$MAX_SLOTS exceeds 24 GiB QSA_CTX budget (~48.6 KB/pos x $((MAX_SEQ * MAX_SLOTS))). Lower MAX_SEQ (default 16384) or pass ALLOW_HUGE_CB_CTX=1." >&2
+    echo "SERVE_CB=1 with MAX_SEQ=$MAX_SEQ and MAX_SLOTS=$MAX_SLOTS exceeds 24 GiB QSA_CTX budget (~48.6 KB/pos x $((MAX_SEQ * MAX_SLOTS))). Lower MAX_SEQ (default 32768) or pass ALLOW_HUGE_CB_CTX=1." >&2
     exit 1
   fi
 fi
-PF="${PF:-0}"                                    # 1: chunked prefill (prefill_qwen4.asm, arch/gfx1151/engines/qwen4ctx)
+if [ -z "${PF+x}" ]; then
+  if [ "$PLACEHOLDER" = 1 ]; then PF=0; else PF=1; fi
+fi                                               # 1: chunked prefill (prefill_qwen4.asm, arch/gfx1151/engines/qwen4ctx)
 PF_C="${PF_C:-512}"                              # prefill rows per chunk
 PF_KBIN="${PF_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/build-prefill}"  # pf_*.bin from arch/gfx1151/engines/qwen4ctx/build_prefill.sh
 PF_GEMM_KBIN="${PF_GEMM_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/build/bin}"  # pf_gemm_*.bin (pf_gemm/build_pf.sh)

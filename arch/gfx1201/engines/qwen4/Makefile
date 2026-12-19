@@ -6,7 +6,7 @@ MTP_K ?= 3
 Q4_MAX_SLOTS ?= 8
 PF ?= 1
 PF_C ?= 512
-MAX_SEQ ?= 16384
+MAX_SEQ ?= 32768
 LLVM ?= $(if $(wildcard /opt/rocm/llvm/bin/llvm-mc),/opt/rocm/llvm/bin,$(if $(wildcard /usr/lib/llvm-21/bin/llvm-mc),/usr/lib/llvm-21/bin,))
 OBJDUMP_FLAG := $(if $(LLVM),--objdump $(LLVM)/llvm-objdump,)
 
