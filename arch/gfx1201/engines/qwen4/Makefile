@@ -2,6 +2,7 @@ ROOT := ../../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 MTP_K ?= 3
+Q4_MAX_SLOTS ?= 8
 KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe_q6k k_moe_iq4xs \
            k_hc_norm k_hc_pre_mix k_hc_combine k_ple_gate k_ple_conv_add \
            k_conv4_silu k_delta128 k_qk_norm_rope k_gqa_gate \
@@ -16,12 +17,14 @@ KERNELS := k_gemv_q8 k_gemv_f32 k_gemv_bf16 k_gemv_q5k k_moe_q4k k_moe_q5k k_moe
            k_gemv_q4_0_b4_fast k_gemv_q8_b4_fast \
            k_delta128_b4_fast k_gdn_norm_gate_q8 \
            k_lmhead_q4_0_b4_r128 k_lmhead_q4_0_b1_r128 k_argmax_partials \
-           k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192
+           k_gqa_gate_fast k_gemv_q8_b4_k256 k_gemv_q8_b4_k8192 k_delta128_cb
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-.PHONY: all verify run clean
+.PHONY: all cb verify run clean
 
 all: $(BUILD)/qwen4_kfd
+
+cb: $(BUILD)/qwen4_kfd_cb
 
 $(BUILD):
 	mkdir -p $@
@@ -44,12 +47,20 @@ $(BUILD)/main.o: main.asm qwen4_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_cons
 $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
-verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
+$(BUILD)/main_cb.o: main.asm qwen4_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMTP_K=$(MTP_K) -DSERVE_CB -DQ4_MAX_SLOTS=$(Q4_MAX_SLOTS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+
+$(BUILD)/qwen4_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd $(BUILD)/qwen4_kfd_cb
 	@for k in $(KERNELS); do \
 		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
 	done
 	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
 	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK
+	! readelf -lW $(BUILD)/qwen4_kfd_cb | grep -q INTERP
+	readelf -lW $(BUILD)/qwen4_kfd_cb | grep GNU_STACK
 
 run: $(BUILD)/qwen4_kfd
 	./$(BUILD)/qwen4_kfd

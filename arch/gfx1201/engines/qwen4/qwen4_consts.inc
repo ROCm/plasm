@@ -4,7 +4,9 @@
 
 ; --- Additional Linux x86-64 syscalls ---
 %define SYS_fstat               5
+%define SYS_poll                7
 %define SYS_clock_gettime       228
+%define POLLIN                  1
 %define PROT_NONE               0
 %define MAP_PRIVATE             0x02
 %define MAP_ANONYMOUS           0x20
@@ -120,6 +122,36 @@ endstruc
 %endif
 %define B_VERIFY                (MTP_K + 1) ; 4, 5, or 6
 %define ST_N_SLOTS              7           ; 7-slot checkpoint ring (0ms rollback on k=0..5!)
+
+; --- Continuous Batching (SERVE_CB) Slot Configuration ---
+%ifndef Q4_MAX_SLOTS
+%define Q4_MAX_SLOTS            8           ; override with -DQ4_MAX_SLOTS=N (4..16)
+%endif
+%define SLOT_FREE               0
+%define SLOT_PREFILL            1
+%define SLOT_DECODE             2
+%define CB_KV_SLOT_BYTES        0x05800000  ; 88 MiB per slot (44 MiB K + 44 MiB V, non-QSA dense KV)
+%define CB_KV_HALF_BYTES        0x02C00000  ; 44 MiB (11 layers * 2048 * 2 * 256 * 4)
+
+struc CBSlot
+    .state:         resd 1      ; +0x00 SLOT_FREE / SLOT_PREFILL / SLOT_DECODE
+    .req_id:        resd 1      ; +0x04 client request ID
+    .n_prompt:      resd 1      ; +0x08 prompt token count
+    .max_new:       resd 1      ; +0x0C max completion tokens
+    .pf_pos:        resd 1      ; +0x10 prompt tokens prefilled so far
+    .pos:           resd 1      ; +0x14 current sequence position (where last_tok will be fed)
+    .emitted:       resd 1      ; +0x18 output tokens emitted so far
+    .last_tok:      resd 1      ; +0x1C last emitted token (stored at hist_ptr[pos])
+    .mtp_valid:     resd 1      ; +0x20 1 if blk.40 MTP KV + h_mtp are in sync with pos
+    .mtp_ring_idx:  resd 1      ; +0x24 g_cur_slot index when cur_state_va is inside g_state ring
+    .hist_ptr:      resq 1      ; +0x28 host u32[Q4_MAX_SEQ] token history / prompt buffer
+    .home_state_va: resq 1      ; +0x30 GPU VA of this slot's 64 MiB GDN+Conv+PLE home buffer
+    .cur_state_va:  resq 1      ; +0x38 GPU VA of active 64 MiB GDN+Conv+PLE (home or g_state MTP ring)
+    .h_mtp_va:      resq 1      ; +0x40 GPU VA of this slot's 32 KiB saved post-L39 h_mtp
+    .kv_or_ctx_va:  resq 1      ; +0x48 GPU VA of g_ctx_slots[s] (QSA_CTX) or K_cache base (dense KV)
+    .kv_v_va:       resq 1      ; +0x50 GPU VA of V_cache base (dense KV only)
+    .pad:           resq 1      ; +0x58 pad to 96 bytes
+endstruc
 
 ; --- GPU Runtime State & Activation Buffer Offsets (inside 640 MiB state BO) ---
 ; 7 x 64 MiB state slots (0..6) = 448 MiB for 0.000ms zero-copy MTP rollback on ANY k in 0..5!
@@ -254,6 +286,7 @@ endstruc
 %define KSLOT_GQA_GATE_FAST     0x58000     ; 4 KiB (VGPR-resident b128 GQA + sigmoid gate, 0 B LDS, 36 VGPRs)
 %define KSLOT_GEMV_Q8_B4_K256   0x59000     ; 4 KiB (4-row/Wave32 b128 Q8_0 B=4, K=256 hc_up, 0 B LDS)
 %define KSLOT_GEMV_Q8_B4_K8192  0x5A000     ; 4 KiB (8-wave b128 zero-K-loop Q8_0 B=4, K=8192 hc_dn, 128 B LDS)
+%define KSLOT_DELTA128_CB       0x5B000     ; 8 KiB (Parallel multi-slot GDN step for SERVE_CB, bit-exact w/ b4_fast)
 ; QSA long-context kernels (-DQSA_CTX; gfx1151 LLVM asm, arch/gfx1151/engines/qwen4ctx), 8 KiB slots
 %define KSLOT_QSA_QK_ROPE       0x60000
 %define KSLOT_QSA_IPREP         0x62000
