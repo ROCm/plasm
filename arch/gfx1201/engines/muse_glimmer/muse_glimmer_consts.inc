@@ -159,5 +159,6 @@ endstruc
 %define ARENA_DF_UNARY      0x2800          ; F32 [16, 16] top-k unary logits (1024 B)
 %define ARENA_DF_CAND       0x2C00          ; U32 [16, 16] top-k token ids (1024 B)
 %define ARENA_DF_GATES      0x3000          ; F32 [16, 256] selector gates (16384 B)
+%define ARENA_TOK_IDS       0x7000          ; U32 [512] token ids for GPU k_embed_q4k (2048 B)
 %define ARENA_KA_BASE       0x8000          ; kernarg ring starts at +32 KiB (up to 1 MiB)
 %define ARENA_KA_MASK       0x0F0000        ; reset threshold (960 KiB)

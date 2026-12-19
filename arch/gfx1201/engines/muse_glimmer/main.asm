@@ -42,7 +42,9 @@ default rel
 %define KSLOT_GQA_WMMA_PF       0x40000
 %define KSLOT_GQA_SPLITKV_S1    0x44000
 %define KSLOT_GQA_SPLITKV_S2    0x48000
-%define KSLOT_CODE_SIZE         0x4C000         ; 304 KiB (19 slots x 16 KiB)
+%define KSLOT_Q4K_WMMA_PF_GU    0x4C000
+%define KSLOT_EMBED_Q4K         0x50000
+%define KSLOT_CODE_SIZE         0x54000         ; 336 KiB (21 slots x 16 KiB)
 %define KSLOT_ARENA_SIZE        0x100000        ; 1 MiB
 %define KA_STRIDE               96
 
@@ -82,6 +84,7 @@ extern muse_load_model
 extern muse_embed_tokens
 extern muse_embed_tokens_raw
 extern g_layers
+extern g_tok_embd_gpu
 extern g_output_w
 extern g_output_norm
 
@@ -155,6 +158,8 @@ INCBIN_K bk_q4k_wmma_pf,      "build/k_q4k_wmma_pf.bin"
 INCBIN_K bk_gqa_wmma_pf,      "build/k_gqa_wmma_pf.bin"
 INCBIN_K bk_gqa_splitkv_s1,   "build/k_gqa_splitkv_s1.bin"
 INCBIN_K bk_gqa_splitkv_s2,   "build/k_gqa_splitkv_s2.bin"
+INCBIN_K bk_q4k_wmma_pf_gu,   "build/k_q4k_wmma_pf_gu.bin"
+INCBIN_K bk_embed_q4k,        "build/k_embed_q4k.bin"
 
 section .bss
 align 16
@@ -350,8 +355,15 @@ fail_exit:
 ; dispatch_q4k_mm(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r10d=B)
 ;   B <= 16 (decode & DFlash-2 verify): k_q4k_wmma_b16 (BN=64, BM=16, 5120 B LDS)
 ;   B >  16 (prefill up to PF_C=256)  : k_q4k_wmma_pf  (BN=64, BM=64, 20480 B LDS)
+; dispatch_q4k_mm_nb: identical to dispatch_q4k_mm with AQL barrier=0 (concurrent with prior disjoint Q4_K!)
+dispatch_q4k_mm_nb:
+    push rbx
+    xor ebx,ebx
+    jmp dispatch_q4k_mm_common
 dispatch_q4k_mm:
     push rbx
+    mov ebx,1
+dispatch_q4k_mm_common:
     push r12
     mov r12d,ecx
     ALLOC_KA r9
@@ -381,24 +393,25 @@ dispatch_q4k_mm:
     shl edx,1                   ; (M / 64) * 128 = M * 2
     mov ecx,128
     mov r8d,5120
-    mov r9d,1
+    mov r9d,ebx
     call kfd_enqueue
     pop r12
     pop rbx
     ret
 
 .use_pf:
-    ; B > 16: shape-optimized BM=32 x BN=128 (block_x=128, 1x4 waves, 10240B LDS) WMMA prefill!
-    lea eax,[r10d + 31]
-    shr eax,5                   ; n_btiles = ceil(B / 32)
+    ; B > 16: shape-optimized BM=64 x BN=128 (block_x=256, 2Mx4N waves, 21504B LDS) WMMA prefill!
+    lea eax,[r10d + 63]
+    shr eax,6                   ; n_btiles = ceil(B / 64)
     mov edx,r12d
-    imul edx,eax                ; grid_x = (M / 128) * n_btiles * 128 = M * n_btiles
+    shl edx,1                   ; (M / 128) * 256 = M * 2
+    imul edx,eax                ; grid_x = (M / 128) * n_btiles * 256
     mov rdi,[g_code_vram]
     add rdi,KSLOT_Q4K_WMMA_PF
     mov rsi,r9
-    mov ecx,128
-    mov r8d,10240
-    mov r9d,1
+    mov ecx,256
+    mov r8d,21504
+    mov r9d,ebx
     call kfd_enqueue
     pop r12
     pop rbx
@@ -433,11 +446,25 @@ muse_forward_cb:
     add rax,ARENA_KA_BASE
     mov [g_ka_ptr],rax
 
-    ; 1. Host embed + weightless RMSNorm (eps=1e-5) -> ACT_X
-    lea rdi,[b_tok_ids]
-    mov esi,r12d
-    lea rdx,[r15 + ACT_X]
-    call muse_embed_tokens
+    ; 1. GPU Q4_K embed + weightless RMSNorm (eps=1e-5) -> ACT_X
+    mov rdi,[g_arena]
+    add rdi,ARENA_TOK_IDS
+    lea rsi,[b_tok_ids]
+    mov ecx,r12d
+    rep movsd
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_X]
+    mov [r9+0x00],rax
+    mov rax,[g_tok_embd_gpu]
+    mov [r9+0x08],rax
+    mov rax,[g_arena]
+    add rax,ARENA_TOK_IDS
+    mov [r9+0x10],rax
+    mov dword [r9+0x18],1       ; do_norm = 1
+    mov dword [r9+0x1C],0
+    mov eax,r12d
+    shl eax,8                   ; B * 256
+    ENQ_REG KSLOT_EMBED_Q4K, eax, 256, 26656, 1
 
     ; 2. Initial pre-attention RMSNorm (Layer 0 attn_norm, eps=1e-5) + inline Q8_1
     ALLOC_KA r9
@@ -546,12 +573,9 @@ muse_forward_cb:
     mov eax,[rax + ARENA_ROW_META]  ; pos0
     cmp eax,512
     jb .gqa_use_scalar_dec
-    mov ecx,3                   ; n_splits = 8 (32 WGs) for SWA >= 512 or global 512..1023
+    mov ecx,4                   ; n_splits = 16 (64 WGs -> 100% R9700 CUs!) for SWA >= 512 or global 512..8191
     cmp dword [rbp + MGLayer.is_swa],0
     jne .gqa_do_splitkv
-    cmp eax,1024
-    jb .gqa_do_splitkv
-    mov ecx,4                   ; n_splits = 16 (64 WGs) for global 1024..8191
     cmp eax,8192
     jb .gqa_do_splitkv
     mov ecx,5                   ; n_splits = 32 (128 WGs, 2 WGs/CU!) for global >= 8192
@@ -707,7 +731,9 @@ muse_forward_cb:
     shl eax,8
     ENQ_REG KSLOT_POSTNORM_RES, eax, 256, 32, 1
 
-    ; 3f. FFN Gate + Up (39936 x 6656)
+    ; 3f+3g. FFN Gate + Up (39936 x 6656) + SwiGLU + inline Q8_1
+    cmp r12d,MG_MAX_B
+    ja .ffn_gu_fused_pf
     lea rdi,[r15 + ACT_FFN_GU]
     mov rsi,[rbp + MGLayer.ffn_gu]
     lea rdx,[r15 + ACT_X_Q8]
@@ -716,7 +742,6 @@ muse_forward_cb:
     mov r10d,r12d
     call dispatch_q4k_mm
 
-    ; 3g. Fused SwiGLU + inline Q8_1
     ALLOC_KA r9
     lea rax,[r15 + ACT_FFN_Q8]
     mov [r9+0x00],rax
@@ -725,6 +750,28 @@ muse_forward_cb:
     mov eax,r12d
     imul eax,eax,78 * 256       ; B * 78 * 256 (exact 8-wave SwiGLU, 0% empty WGs!)
     ENQ_REG KSLOT_SWIGLU_Q8, eax, 256, 0, 1
+    jmp .ffn_gu_done
+
+.ffn_gu_fused_pf:
+    ; B > 16: ZERO-EXTRA-LDS Fused FFN Gate+Up + SwiGLU + Q8_1 -> ACT_FFN_Q8 directly!
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_FFN_Q8]
+    mov [r9+0x00],rax           ; out_q8
+    mov rax,[rbp + MGLayer.ffn_gu]
+    mov [r9+0x08],rax           ; W_q4k (Gate[0..19967] then Up[19968..39935])
+    lea rax,[r15 + ACT_X_Q8]
+    mov [r9+0x10],rax           ; x_q8
+    mov dword [r9+0x18],MG_GU_DIM
+    mov dword [r9+0x1C],MG_D_MODEL
+    mov [r9+0x20],r12d          ; B
+    mov dword [r9+0x24],MG_FF_Q8_BYTES
+    mov dword [r9+0x28],MG_D_Q8_BYTES
+    mov dword [r9+0x2C],0
+    lea eax,[r12d + 63]
+    shr eax,6                   ; n_btiles = ceil(B / 64)
+    imul eax,eax,(MG_GU_DIM / 128) * 256 ; 312 * 256 * n_btiles
+    ENQ_REG KSLOT_Q4K_WMMA_PF_GU, eax, 256, 21504, 1
+.ffn_gu_done:
 
     ; 3h. FFN Down (6656 x 19968)
     lea rdi,[r15 + ACT_SUB]
@@ -1033,7 +1080,7 @@ dflash_inject_taps:
     mov ecx,DF_KV_DIM
     mov r8d,MG_D_MODEL
     mov r10d,r12d
-    call dispatch_q4k_mm
+    call dispatch_q4k_mm_nb     ; concurrent with K_ctx!
 
     ALLOC_KA r9
     mov qword [r9+0x00],0
@@ -1109,15 +1156,27 @@ dflash_draft_block:
     jmp .init_b
 .init_b_done:
 
-    ; 2. Raw host embedding (NO weightless RMSNorm!) -> ACT_DF_X
-    lea rdi,[df_inp_ids]
-    mov esi,DF_BLOCK_SIZE
-    lea rdx,[r15 + ACT_DF_X]
-    call muse_embed_tokens_raw
-
+    ; 2. GPU raw Q4_K embedding (NO weightless RMSNorm!) -> ACT_DF_X
     mov rax,[g_arena]
     add rax,ARENA_KA_BASE
     mov [g_ka_ptr],rax
+
+    mov rdi,[g_arena]
+    add rdi,ARENA_TOK_IDS
+    lea rsi,[df_inp_ids]
+    mov ecx,DF_BLOCK_SIZE
+    rep movsd
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_DF_X]
+    mov [r9+0x00],rax
+    mov rax,[g_tok_embd_gpu]
+    mov [r9+0x08],rax
+    mov rax,[g_arena]
+    add rax,ARENA_TOK_IDS
+    mov [r9+0x10],rax
+    mov dword [r9+0x18],0       ; do_norm = 0 (raw!)
+    mov dword [r9+0x1C],0
+    ENQ_REG KSLOT_EMBED_Q4K, (DF_BLOCK_SIZE * 256), 256, 26656, 1
 
     ; 3. 5 DFlash-2 layers (all B = 16)
     xor ebx,ebx
@@ -1185,7 +1244,7 @@ dflash_draft_block:
     mov ecx,DF_KV_DIM
     mov r8d,MG_D_MODEL
     mov r10d,DF_BLOCK_SIZE
-    call dispatch_q4k_mm
+    call dispatch_q4k_mm_nb     ; concurrent with Q_proj!
 
     lea rdi,[r15 + ACT_DF_V]
     mov rsi,[rbp + DFLayer.attn_v]
@@ -1193,7 +1252,7 @@ dflash_draft_block:
     mov ecx,DF_KV_DIM
     mov r8d,MG_D_MODEL
     mov r10d,DF_BLOCK_SIZE
-    call dispatch_q4k_mm
+    call dispatch_q4k_mm_nb     ; concurrent with Q_proj & K_proj!
 
     ; 3e. QK-norm + RoPE in-place (mode = 1)
     ALLOC_KA r9
@@ -1236,8 +1295,8 @@ dflash_draft_block:
     mov [r9+0x34],r14d          ; slot_id
     mov dword [r9+0x38],DF_BLOCK_SIZE
     mov dword [r9+0x3C],0
-    mov eax,DF_BLOCK_SIZE * 32 * 32
-    ENQ_REG KSLOT_DF_GQA_Q8, eax, 32, 0, 1
+    mov eax,((DF_BLOCK_SIZE + 1) >> 1) * 8 * 256  ; 64 WGs x 8 waves (cooperative LDS GQA!)
+    ENQ_REG KSLOT_DF_GQA_Q8, eax, 256, 8192, 1
 
     ; 3g. O_proj (6656 x 4096) -> ACT_SUB
     lea rdi,[r15 + ACT_SUB]
@@ -2035,6 +2094,22 @@ run_cb_server:
     inc ecx
     jmp .add_dec
 .dec_added:
+    ; Skip wasted dflash_inject_taps + extra kfd_sync on N>=4 parallel CB decode!
+    cmp dword [g_is_prefill],0
+    jne .cb_taps_ready
+    cmp r12d,4
+    jb .cb_taps_ready
+    mov dword [g_save_taps],0
+    xor ecx,ecx
+.clr_df_sync:
+    cmp ecx,r12d
+    jae .cb_taps_ready
+    mov eax,[b_row_slot + rcx*4]
+    imul rax,rax,CBSlot_size
+    mov dword [cb_slots + rax + CBSlot.df_synced],0
+    inc ecx
+    jmp .clr_df_sync
+.cb_taps_ready:
 
     ; Execute ONE fused GPU step across all B rows!
     ; (g_save_taps was already gated on last 2048 prompt tokens in .pf_slot_upd, or set for decode!)
@@ -2524,6 +2599,9 @@ _start:
     mov [g_code_vram],rax
 
 %macro COPY_K 2
+%if (%2_SZ) > 0x4000
+    %fatal Kernel %2 exceeds 16 KiB KSLOT (0x4000) limit!
+%endif
     mov rdi,[g_code_vram]
     add rdi,(%1)
     lea rsi,[%2]
@@ -2549,6 +2627,8 @@ _start:
     COPY_K KSLOT_GQA_WMMA_PF,       bk_gqa_wmma_pf
     COPY_K KSLOT_GQA_SPLITKV_S1,    bk_gqa_splitkv_s1
     COPY_K KSLOT_GQA_SPLITKV_S2,    bk_gqa_splitkv_s2
+    COPY_K KSLOT_Q4K_WMMA_PF_GU,    bk_q4k_wmma_pf_gu
+    COPY_K KSLOT_EMBED_Q4K,         bk_embed_q4k
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC

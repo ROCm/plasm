@@ -68,6 +68,7 @@ align 16
 global g_layers
 global g_vram_weights
 global g_tok_embd_host
+global g_tok_embd_gpu
 global g_output_w
 global g_output_norm
 global g_kv_base
@@ -75,6 +76,7 @@ global g_kv_base
 g_layers:           resb MG_N_LAYER * MGLayer_size
 g_vram_weights:     resq 1
 g_tok_embd_host:    resq 1
+g_tok_embd_gpu:     resq 1
 g_output_w:         resq 1
 g_output_norm:      resq 1
 g_kv_base:          resq 1
@@ -387,17 +389,15 @@ muse_load_model:
     add rax,[file_base]
     mov [data_base],rax
 
-    ; Find token_embd.weight -> keep in host mmap
+    ; Find token_embd.weight -> keep host mmap AND include in contiguous GPU VRAM upload!
     lea rdi,[t_tok_embd]
     call gg_find_tensor_req
-    mov rdx,[rax+GGTensor.offset]
+    mov rbx,[rax+GGTensor.offset]
+    mov rdx,rbx
     add rdx,[data_base]
     mov [g_tok_embd_host],rdx
 
-    ; Find output.weight -> start of contiguous GPU weight upload
-    lea rdi,[t_output]
-    call gg_find_tensor_req
-    mov rbx,[rax+GGTensor.offset]
+    ; Start contiguous GPU VRAM upload at token_embd.weight (offset 0 -> +0.705 GiB VRAM)
     mov [vram_off0],rbx
 
     ; upload_bytes = file_end - (data_base + vram_off0)
@@ -443,6 +443,7 @@ muse_load_model:
     ; Resolve global tensors: GPU VA = g_vram_weights + (offset - vram_off0)
     mov r12,[g_vram_weights]
     mov r13,[vram_off0]
+    mov [g_tok_embd_gpu],r12
 
     lea rdi,[t_output]
     call gg_find_tensor_req

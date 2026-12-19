@@ -25,6 +25,7 @@ Endpoints (OpenAI-compatible, no custom routes):
 """
 
 import argparse
+import array
 import atexit
 import contextlib
 import json
@@ -176,6 +177,7 @@ class Engine:
         self.slot_sem = None
         self.next_id = 1
         self.queues = {}
+        self.spec_stats = {}
         self.ready = False
         self.start()
 
@@ -238,10 +240,13 @@ class Engine:
                 elif line.startswith("R:"):
                     parts = line.split(":")
                     if len(parts) == 5:
+                        rid = int(parts[1], 16)
                         att = int(parts[2], 16)
                         acc = int(parts[3], 16)
                         dft = int(parts[4], 16)
                         if att > 0:
+                            with self.map_lock:
+                                self.spec_stats[rid] = (att, acc, dft)
                             print(
                                 "[spec-stats] mode=dflash2 attempts=%d accepts=%d drafted=%d" % (att, acc, dft),
                                 file=sys.stderr,
@@ -253,8 +258,12 @@ class Engine:
                         rid, cnt = int(parts[1], 16), int(parts[2], 16)
                         with self.map_lock:
                             q = self.queues.pop(rid, None)
+                            spec = self.spec_stats.pop(rid, None)
                         if q is not None:
-                            q.put(("end", {"decoded": cnt}))
+                            end_info = {"decoded": cnt}
+                            if spec is not None:
+                                end_info["spec"] = spec
+                            q.put(("end", end_info))
                         self.slot_sem.release()
                 elif "FAIL" in line:
                     print("engine:", line, file=sys.stderr, flush=True)
@@ -264,17 +273,23 @@ class Engine:
                 for q in self.queues.values():
                     q.put(("err", "engine exited"))
                 self.queues.clear()
+                self.spec_stats.clear()
+            for _ in range(self.max_slots):
+                self.slot_sem.release()
 
     def submit_cb(self, ids, max_new):
         if not self.ready:
             raise RuntimeError("engine not ready")
         self.slot_sem.acquire()
+        if not self.ready:
+            self.slot_sem.release()
+            raise RuntimeError("engine not ready")
         q = queue.Queue()
         with self.map_lock:
             rid = self.next_id
             self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
             self.queues[rid] = q
-        frame = struct.pack("<IIII", 1, rid, len(ids), max_new) + struct.pack("<%dI" % len(ids), *ids)
+        frame = struct.pack("<IIII", 1, rid, len(ids), max_new) + array.array("I", ids).tobytes()
         try:
             with self.stdin_lock:
                 self.p.stdin.write(frame)
@@ -308,7 +323,7 @@ class Engine:
     def generate(self, ids, max_new):
         """Yields ('tok', id) per token, then ('end', stats dict). Caller holds self.lock."""
         try:
-            self.p.stdin.write(struct.pack("<II", len(ids), max_new) + struct.pack("<%dI" % len(ids), *ids))
+            self.p.stdin.write(struct.pack("<II", len(ids), max_new) + array.array("I", ids).tobytes())
             self.p.stdin.flush()
         except BrokenPipeError:
             self.restart()
@@ -404,7 +419,11 @@ class App:
             ids = self.vocab.encode(text)
         else:
             prompt = body.get("prompt")
-            if isinstance(prompt, list) and prompt and isinstance(prompt[0], int):
+            if isinstance(prompt, list) and prompt and isinstance(prompt[0], int) and not isinstance(prompt[0], bool):
+                n_vocab = len(self.vocab.tokens)
+                for tok_id in prompt:
+                    if type(tok_id) is not int or tok_id < 0 or tok_id >= n_vocab:
+                        raise BadRequest("prompt token ids must be integers in [0, %d)" % n_vocab)
                 ids = prompt
             else:
                 if isinstance(prompt, list) and len(prompt) == 1:
@@ -412,6 +431,9 @@ class App:
                 if not isinstance(prompt, str):
                     raise BadRequest("prompt must be a string or list of token ids")
                 ids = self.vocab.encode(prompt)
+        stream_opts = body.get("stream_options")
+        if stream_opts is not None and not isinstance(stream_opts, dict):
+            raise BadRequest("stream_options must be an object or null")
         if not ids:
             raise BadRequest("the prompt has no tokens")
         room = self.eng.max_total - len(ids)
@@ -550,15 +572,18 @@ class App:
         finish = "stop" if (stopped or n < mt) else "length"
         steps = stats.get("steps", 0)
         dec = stats.get("decoded", n)
+        spec = stats.get("spec")
         timings = {
             "prompt_n": len(ids),
             "prompt_ms": round(1000 * ((t_first or t_end) - t0), 3),
             "predicted_n": n,
             "predicted_ms": round(1000 * (t_end - (t_first or t_end)), 3),
             "mtp_steps": steps,
-            "draft_n": 3 * steps,
-            "draft_n_accepted": max(0, dec - steps) if steps else 0,
+            "draft_n": spec[2] if spec else 3 * steps,
+            "draft_n_accepted": spec[1] if spec else (max(0, dec - steps) if steps else 0),
         }
+        if spec:
+            timings["spec_attempts"] = spec[0]
         return finish, n, timings
 
 

@@ -21,13 +21,36 @@ bits 64
 RDNA4_KERNEL_DESC 256, 32, 0, 48, 0, 0x80
 times (256 - 64) db 0
 
-%macro BF16_TOK_ACC 1               ; acc_v
-    R4_GLOBAL_LOAD_B64   6, 2, 18, 0                ; v6=x0, v7=x1
-    R4_S_ADD_CO_U32      18, 18, 13                 ; x_cur += 26624
+; Batch 4 token loads per wait (4x fewer load stalls!) + guard b < B (fixes B=15 OOB!)
+%macro BF16_TOK_GRP4 1              ; base_b (0, 4, 8, 12)
+    R4_GLOBAL_LOAD_B64   6, 2, 18, 0
+    R4_S_ADD_CO_U32      18, 18, 13
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    R4_GLOBAL_LOAD_B64   8, 2, 18, 0
+    R4_S_ADD_CO_U32      18, 18, 13
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    R4_GLOBAL_LOAD_B64   10, 2, 18, 0
+    R4_S_ADD_CO_U32      18, 18, 13
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+%if (%1) == 12
+    R4_S_CMP_LT_U32      R_IMM(15), 11              ; only load row 15 when B > 15!
+    R4_S_CBRANCH_SCC0    %%skip_b15
+    R4_GLOBAL_LOAD_B64   12, 2, 18, 0
+%%skip_b15:
+%else
+    R4_GLOBAL_LOAD_B64   12, 2, 18, 0
+    R4_S_ADD_CO_U32      18, 18, 13
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+%endif
     R4_S_WAIT_LOADCNT    0
-    R4_V_FMAC_F32_E32    %1, R_VSRC(4), 6
-    R4_V_FMAC_F32_E32    %1, R_VSRC(5), 7
+    R4_V_FMAC_F32_E32    (24 + (%1) + 0), R_VSRC(4), 6
+    R4_V_FMAC_F32_E32    (24 + (%1) + 0), R_VSRC(5), 7
+    R4_V_FMAC_F32_E32    (24 + (%1) + 1), R_VSRC(4), 8
+    R4_V_FMAC_F32_E32    (24 + (%1) + 1), R_VSRC(5), 9
+    R4_V_FMAC_F32_E32    (24 + (%1) + 2), R_VSRC(4), 10
+    R4_V_FMAC_F32_E32    (24 + (%1) + 2), R_VSRC(5), 11
+    R4_V_FMAC_F32_E32    (24 + (%1) + 3), R_VSRC(4), 12
+    R4_V_FMAC_F32_E32    (24 + (%1) + 3), R_VSRC(5), 13
 %endmacro
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = row (0..M-1)
@@ -73,11 +96,10 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     5, 20, 4                   ; v5 = w1 (high bf16 -> f32)
     R4_V_LSHLREV_B32_E32 4, R_IMM(16), 4            ; v4 = w0 (low bf16 -> f32)
 
-%assign _b 0
-%rep 16
-    BF16_TOK_ACC         (24 + _b)
-%assign _b (_b + 1)
-%endrep
+    BF16_TOK_GRP4        0
+    BF16_TOK_GRP4        4
+    BF16_TOK_GRP4        8
+    BF16_TOK_GRP4        12
 
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)

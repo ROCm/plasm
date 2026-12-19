@@ -20,7 +20,7 @@ cp "$PORT"/arch/gfx1201/engines/muse_glimmer/*.asm "$PORT"/arch/gfx1201/engines/
 cd "$B/muse_glimmer"
 # Assemble native gfx1151 WMMA kernels directly with llvm-mc + mkblob.py
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
-for wk in k_q4k_wmma_b16 k_q4k_wmma_pf k_gqa_wmma_pf k_gqa_splitkv_s1; do
+for wk in k_q4k_wmma_b16 k_q4k_wmma_pf k_q4k_wmma_pf_gu k_gqa_wmma_pf k_gqa_splitkv_s1; do
   "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -filetype=obj \
     "$PORT/arch/gfx1151/engines/muse_glimmer/$wk.s" -o "build/$wk.o"
   "$LLVM/ld.lld" -shared "build/$wk.o" -o "build/$wk.so"
@@ -29,20 +29,23 @@ for wk in k_q4k_wmma_b16 k_q4k_wmma_pf k_gqa_wmma_pf k_gqa_splitkv_s1; do
   python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "build/$wk.so" "$wk" "build/$wk.bin"
 done
 
-KERNELS="k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_splitkv_s2 k_swiglu_q8 k_lmhead_q4k_argmax k_argmax_partials k_df_concat_q8 k_df_bf16_mm k_df_dyn_conv_q8 k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2"
+KERNELS="k_rmsnorm_q8 k_embed_q4k k_postnorm_res_prenorm_q8 k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_splitkv_s2 k_swiglu_q8 k_lmhead_q4k_argmax k_argmax_partials k_df_concat_q8 k_df_bf16_mm k_df_dyn_conv_q8 k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2"
 for k in $KERNELS; do
   [ -f "$KBIN/$k.bin" ] || { echo "missing gfx1151 kernel $KBIN/$k.bin" >&2; exit 1; }
   cp "$KBIN/$k.bin" build/
 done
 
-W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$MAX_SEQ -DMG_MAX_SLOTS=$MAX_SLOTS"
+W_CB="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$MAX_SEQ -DMG_MAX_SLOTS=$MAX_SLOTS"
+W_CLI="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$MAX_SEQ -DMG_MAX_SLOTS=1"
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
-"$NASM" $W -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
-"$NASM" $W -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2.o
-"$NASM" $W -I.. -I. -f elf64 main.asm -o build/main.o
-"$NASM" $W -DSERVE_CB -I.. -I. -f elf64 main.asm -o build/main_cb.o
+"$NASM" $W_CB -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
+"$NASM" $W_CLI -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o
+"$NASM" $W_CB -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2.o
+"$NASM" $W_CLI -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2_cli.o
+"$NASM" $W_CLI -I.. -I. -f elf64 main.asm -o build/main.o
+"$NASM" $W_CB -DSERVE_CB -I.. -I. -f elf64 main.asm -o build/main_cb.o
 
-ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd build/main.o build/gguf_muse.o build/gguf_dflash2.o build/kfd.o
+ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd build/main.o build/gguf_muse_cli.o build/gguf_dflash2_cli.o build/kfd.o
 ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd_cb build/main_cb.o build/gguf_muse.o build/gguf_dflash2.o build/kfd.o
 
 for bin in build/muse_glimmer_kfd build/muse_glimmer_kfd_cb; do

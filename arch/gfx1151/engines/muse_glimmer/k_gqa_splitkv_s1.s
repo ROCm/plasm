@@ -601,7 +601,9 @@ k_gqa_splitkv_s1:
     // BARRIER-FREE FALLBACK PATH (split_id == 0 only, private 2 KiB LDS/wave)
     // =========================================================================
 .Lfallback_path:
-    s_mov_b32 s24, s26
+    // Align t_blk to fixed 16-pos grid (same phase as coop path!)
+    s_lshr_b32 s24, s26, 4
+    s_lshl_b32 s24, s24, 4
     s_lshl_b32 s32, s17, 11
     v_and_b32_e32     v144, 16, v0
     v_lshrrev_b32_e32 v7, 4, v144
@@ -616,8 +618,10 @@ k_gqa_splitkv_s1:
 
 .Lfb_loop:
     v_add_nc_u32_e32 v160, s24, v1
+    v_cmp_le_u32_e32 vcc_lo, s26, v160
+    s_mov_b32 s31, vcc_lo
     v_cmp_ge_u32_e32 vcc_lo, s20, v160
-    s_mov_b32 s28, vcc_lo
+    s_and_b32 s28, vcc_lo, s31
     s_cmp_eq_u32 s14, 0
     s_cbranch_scc1 .Lfb_nowrap
     v_and_b32_e32 v160, s27, v160
@@ -625,9 +629,6 @@ k_gqa_splitkv_s1:
     v_lshlrev_b32_e32 v160, 9, v160
     v_lshlrev_b32_e32 v161, 6, v7
     v_add_nc_u32_e32  v161, v160, v161
-
-    s_sub_u32 s19, s20, s24
-    s_add_u32 s19, s19, 1
 
     .macro FB_K_BLK db, qlo, qhi, is_first
         .irp reg, v144, v145, v146, v147, v148, v149, v150, v151
@@ -653,14 +654,20 @@ k_gqa_splitkv_s1:
     FB_K_BLK 6, 128, 135, 0
     FB_K_BLK 7, 136, 143, 0
 
-    s_cmp_ge_u32 s19, 16
+    s_cmp_ge_u32 s24, s26
+    s_cbranch_scc0 .Lfb_mask
+    s_add_u32 s19, s24, 15
+    s_cmp_ge_u32 s20, s19
     s_cbranch_scc1 .Lfb_softmax
-    v_mov_b32_e32 v158, v7
-    v_mov_b32_e32 v157, s29
+.Lfb_mask:
+    s_sub_u32         s31, s20, s26
+    v_add_nc_u32_e32  v158, s24, v7
+    v_subrev_nc_u32_e32 v158, s26, v158
+    v_mov_b32_e32     v157, s29
     .irp sreg, v72, v73, v74, v75, v76, v77, v78, v79
-        v_cmp_gt_u32_e32 vcc_lo, s19, v158
+        v_cmp_ge_u32_e32  vcc_lo, s31, v158
         v_cndmask_b32_e32 \sreg, v157, \sreg, vcc_lo
-        v_add_nc_u32_e32 v158, 2, v158
+        v_add_nc_u32_e32  v158, 2, v158
     .endr
 
 .Lfb_softmax:

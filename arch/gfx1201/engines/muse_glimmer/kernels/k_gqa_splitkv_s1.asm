@@ -585,7 +585,9 @@ times (256 - 64) db 0
     ; BARRIER-FREE FALLBACK PATH (split_id == 0 only, private 2 KiB LDS/wave)
     ; =========================================================================
 .fallback_path:
-    R4_S_MOV_B32         24, 26
+    ; Align t_blk to fixed 16-pos grid (same phase as coop path!)
+    R4_S_LSHR_B32        24, 26, R_IMM(4)
+    R4_S_LSHL_B32        24, 24, R_IMM(4)
     R4_S_LSHL_B32        32, 17, R_IMM(11)
     R4_V_AND_B32_E32     112, R_IMM(16), 0
     R4_V_LSHRREV_B32_E32 112, R_IMM(4), 112
@@ -603,9 +605,11 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 7, R_IMM(3), 112
 
 .fb_loop:
-    R4_V_ADD_NC_U32_E32  124, 24, 1
-    R4_V_CMP_GE_U32_E32  20, 124
-    R4_S_MOV_B32         28, S_VCC_LO
+    R4_V_ADD_NC_U32_E32  124, 24, 1                 ; t = t_blk + m
+    R4_V_CMP_LE_U32_E32  26, 124                    ; t_start_own <= t?
+    R4_S_MOV_B32         31, S_VCC_LO
+    R4_V_CMP_GE_U32_E32  20, 124                    ; cur_pos >= t?
+    R4_S_AND_B32         28, S_VCC_LO, 31           ; two-sided valid_kv_mask
     R4_S_CMP_EQ_U32      14, R_IMM(0)
     R4_S_CBRANCH_SCC1    .fb_nowrap
     R4_V_AND_B32_E32     124, 27, 124
@@ -613,9 +617,6 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 124, R_IMM(9), 124
     R4_V_LSHLREV_B32_E32 118, R_IMM(1), 7
     R4_V_ADD_NC_U32_E32  124, R_VSRC(124), 118
-
-    R4_S_SUB_CO_U32      19, 20, 24
-    R4_S_ADD_CO_U32      19, 19, R_IMM(1)
 
 %assign _db 0
 %rep 8
@@ -635,13 +636,20 @@ times (256 - 64) db 0
 %assign _db (_db + 1)
 %endrep
 
-    R4_S_CMP_GE_U32      19, R_IMM(16)
+    R4_S_CMP_GE_U32      24, 26
+    R4_S_CBRANCH_SCC0    .fb_mask
+    R4_S_ADD_CO_U32      19, 24, R_IMM(15)
+    R4_S_CMP_GE_U32      20, 19
     R4_S_CBRANCH_SCC1    .fb_softmax
-    R4_V_MOV_B32_E32     118, R_VSRC(7)
+.fb_mask:
+    R4_V_ADD_NC_U32_E32  118, 24, 7                 ; t_blk + half * 8
     R4_V_MOV_B32_E32     117, 29
 %assign _r 0
 %rep 8
-    R4_V_CMP_GT_U32_E32  19, 118
+    R4_V_CMP_LE_U32_E32  26, 118
+    R4_S_MOV_B32         31, S_VCC_LO
+    R4_V_CMP_GE_U32_E32  20, 118
+    R4_S_AND_B32         S_VCC_LO, S_VCC_LO, 31
     R4_V_CNDMASK_B32_E32 (72 + _r), R_VSRC(117), (72 + _r)
 %if _r < 7
     R4_V_ADD_NC_U32_E32  118, R_IMM(1), 118

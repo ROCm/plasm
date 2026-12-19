@@ -6,10 +6,21 @@ Python stdlib only.
 import heapq
 import json
 import os
+import re
 import struct
 import sys
 import time
 import unicodedata
+
+# Compiled ASCII fast-path matching llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O
+_GPT4O_ASCII_RE = re.compile(
+    r"[^\r\nA-Za-z0-9]?(?:[A-Z]*[a-z]+|[A-Z]+)(?:'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL]))?"
+    r"|[0-9]{1,3}"
+    r"| ?[^\sA-Za-z0-9]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
+)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKDIR = os.path.abspath(os.path.join(HERE, "..", "..", "..", "gfx1201", "tests", "tok"))
@@ -107,6 +118,7 @@ class MuseTokenizer:
         self.id_eom = self.tok2id.get(b"<|eom|>", 200007)
         self.id_eot = self.tok2id.get(b"<|eot|>", 200008)
         self.id_eos = self.tok2id.get(b"<|end_of_text|>", 200001)
+        self._bpe_cache = {}
 
     @staticmethod
     def _is_letter_or_mark(ch):
@@ -144,6 +156,8 @@ class MuseTokenizer:
     @classmethod
     def split_gpt4o(cls, text):
         """Exact port of llama.cpp LLAMA_VOCAB_PRE_TYPE_GPT4O pre-tokenizer."""
+        if text.isascii():
+            return [m.group(0).encode("ascii") for m in _GPT4O_ASCII_RE.finditer(text)]
         n = len(text)
         pos = 0
         out = []
@@ -232,10 +246,16 @@ class MuseTokenizer:
         return out
 
     def bpe_word(self, word_bytes):
+        cached = self._bpe_cache.get(word_bytes)
+        if cached is not None:
+            return cached
         enc = b"".join(self.b2u[b] for b in word_bytes)
         tid = self.tok2id.get(enc)
         if tid is not None:
-            return [tid]
+            res = (tid,)
+            if len(self._bpe_cache) < 65536:
+                self._bpe_cache[word_bytes] = res
+            return res
         chars = [self.b2u[b] for b in word_bytes]
         syms = [[ch, i - 1, i + 1 if i + 1 < len(chars) else -1] for i, ch in enumerate(chars)]
         q = []
@@ -267,7 +287,10 @@ class MuseTokenizer:
                 t = self.tok2id.get(s[0])
                 if t is not None:
                     out.append(t)
-        return out
+        res = tuple(out)
+        if len(self._bpe_cache) < 65536:
+            self._bpe_cache[word_bytes] = res
+        return res
 
     def encode(self, text, parse_special=True):
         raw = text.encode("utf-8") if isinstance(text, str) else text
@@ -398,13 +421,18 @@ class AtemStreamParser:
         if not self.utf8_buf:
             return ""
         n = len(self.utf8_buf)
-        for cut in range(n, max(n - 4, -1), -1):
+        for cut in range(n, max(n - 4, 0), -1):
             try:
                 s = bytes(self.utf8_buf[:cut]).decode("utf-8")
                 del self.utf8_buf[:cut]
                 return s
             except UnicodeDecodeError:
                 continue
+        if n >= 4:
+            # Invalid UTF-8 byte sequence: replace leading invalid prefix so streaming never freezes.
+            s = bytes(self.utf8_buf[:-3]).decode("utf-8", errors="replace")
+            del self.utf8_buf[:-3]
+            return s
         return ""
 
     def feed(self, tid):
