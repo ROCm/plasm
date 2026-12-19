@@ -4,6 +4,7 @@ BUILD := build
 MAX_SEQ ?= 32768
 MAX_SLOTS ?= 16
 DF_B ?= 24
+OBJDUMP ?= $(if $(wildcard /opt/rocm/llvm/bin/llvm-objdump),/opt/rocm/llvm/bin/llvm-objdump,$(if $(wildcard /usr/lib/llvm-21/bin/llvm-objdump),/usr/lib/llvm-21/bin/llvm-objdump,$(shell command -v llvm-objdump-21 || command -v llvm-objdump)))
 
 KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_q4k_wmma_pf_gu k_embed_q4k k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_wmma_pf \
@@ -58,7 +59,8 @@ $(BUILD)/muse_glimmer_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_muse.o $(BUILD)/g
 
 verify-kernels: $(KERNEL_BINS)
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$out" | tail -n 1; \
 	done
 
 verify: verify-kernels $(BUILD)/muse_glimmer_kfd $(BUILD)/muse_glimmer_kfd_cb
