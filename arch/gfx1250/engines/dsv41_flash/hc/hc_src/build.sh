@@ -4,6 +4,9 @@
 # Usage: hc_src/build.sh [seam|seam_tg1|seam_tg2|push|router|router_m16|router_big ...]
 #        (default: seam push router router_m16)
 set -e
+# quiet: run a command, print only its last line; on failure print all of it and stop (a "| tail -1"
+# pipeline would hide the failure: sh takes the exit status of tail)
+quiet() { _o=$("$@" 2>&1) || { printf '%s\n' "$_o"; echo "FAILED: $*" >&2; exit 1; }; printf '%s\n' "$_o" | tail -1; }
 cd "$(dirname "$0")/.."
 CLANG=/opt/rocm/llvm/bin/clang++
 NASM=${NASM:-nasm}
@@ -13,8 +16,8 @@ OUT=${HC_OUT:-hc_build}
 mkdir -p "$OUT"
 one() {  # name source symbol header [extra flags]
     $CLANG $FLAGS $5 -o $OUT/$1.co hc_src/$2
-    NASM=$NASM python3 -I ../../../tools/co2plasm.py $OUT/$1.co $3 $OUT/k_$3$6.asm \
-        --blob $OUT/k_$3$6.bin --header hc_build/$4 --verify 2>&1 | tail -1
+    quiet env NASM=$NASM python3 -I ../../../tools/co2plasm.py $OUT/$1.co $3 $OUT/k_$3$6.asm \
+        --blob $OUT/k_$3$6.bin --header hc_build/$4 --verify
 }
 targets=${*:-seam push router router_m16}
 for t in $targets; do
