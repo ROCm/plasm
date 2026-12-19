@@ -1,12 +1,12 @@
 # DFlash2 Runtime Drafter Backend ABI (`--draft gpu` vs `--draft cpu`)
 
-`qwen4_dflash2_kfd` supports switching between the built-in RDNA4 (`gfx1201`) GPU DFlash2 drafter and an external CPU DFlash2 drafter at runtime via CLI flags:
+`qwen4_dflash2_kfd` supports switching between the built-in RDNA2 (`gfx1030`) GPU DFlash2 drafter and an external CPU DFlash2 drafter at runtime via CLI flags:
 
 ```bash
 ./build_e2e/qwen4_dflash2_kfd [--draft gpu|cpu] [prompt] [max_tokens]
 ```
 
-- `--draft gpu` *(default)*: Runs the 5-layer DFlash2 drafter + target LM head + Top-16 on the RDNA4 GPU, with SSE2 CPU CandidateSelector.
+- `--draft gpu` *(default)*: Runs the 5-layer DFlash2 drafter + target LM head + Top-16 on the RDNA2 GPU, with SSE2 CPU CandidateSelector.
 - `--draft cpu`: Delegates tap absorption + 8-token block drafting to the linked `df_cpu_draft_b8` C ABI entry point.
 
 ## System V AMD64 C ABI

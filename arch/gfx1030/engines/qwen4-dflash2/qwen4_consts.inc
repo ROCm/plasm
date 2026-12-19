@@ -198,7 +198,7 @@ endstruc
 %define KSLOT_CONV4_SILU_B4 0x1D000
 %define KSLOT_GEMV_Q4_0     0x1E000
 %define KSLOT_HC_COMB_NORM  0x20000     ; 8 KiB slot (5.6 KiB)
-%define KSLOT_DELTA128_B4   0x22000     ; 12 KiB slot (~9.9 KiB VGPR-resident)
+%define KSLOT_DELTA128_B4   0x44000     ; 16 KiB slot
 %define KSLOT_MOE_GU_Q4K    0x25000     ; 4 KiB
 %define KSLOT_MOE_GU_Q5K    0x26000     ; 4 KiB
 %define KSLOT_MOE_GU_IQ4XS  0x27000     ; 4 KiB

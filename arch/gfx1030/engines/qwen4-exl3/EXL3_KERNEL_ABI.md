@@ -1,6 +1,6 @@
-# EXL3 Pure-NASM `gfx1201` Kernel ABI Contract (`qwen4-exl3`)
+# EXL3 Pure-NASM `gfx1030` Kernel ABI Contract (`qwen4-exl3`)
 
-All kernels are pure hand-assembled `gfx1201` RDNA4 NASM, 256-byte HSA descriptor header, `0 invalid instructions` via `amdgpu.py --skip-desc 256`.
+Each non-WMMA kernel for `gfx1030` (RDNA2) has a 64-byte HSA kernel descriptor and an entry point at byte 256 (`amdgpu.py --arch gfx1030 --skip-desc 256`); the INT8 WMMA kernels do not build on this target.
 
 ## 1. `k_exl3_had128_suh.asm` (Pre-rotation: `x_h[t, k] = fp16(H_128(x[t] * suh)[k])`)
 - **Kernarg (32B):**

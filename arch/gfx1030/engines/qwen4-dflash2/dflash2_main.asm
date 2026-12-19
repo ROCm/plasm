@@ -101,9 +101,9 @@ rel_df_w:       db 'qwen4-dflash2/dflash2_q8_0.bin',0
 rel_df_cb:      db 'qwen4-dflash2/dflash2_codebooks.bin',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
-m_banner:       db '=== QWEN4-35B-A3B + DFLASH2 (B=8 SINGLE-READ VERIFY) PURE-NASM RDNA4 (gfx1201) ENGINE ===',10,0
+m_banner:       db '=== QWEN4-35B-A3B + DFLASH2 (B=8 SINGLE-READ VERIFY) PURE-NASM RDNA2 (gfx1030) ENGINE ===',10,0
 m_df_loaded:    db '[DFlash2] Loaded Q8_0 weights (VRAM) + BF16 codebooks (host mmap).',10,0
-m_draft_gpu:    db '[DFlash2] Drafter backend: GPU (gfx1201)',10,0
+m_draft_gpu:    db '[DFlash2] Drafter backend: GPU (gfx1030)',10,0
 m_draft_cpu:    db '[DFlash2] Drafter backend: CPU (df_cpu_draft_b8 ABI)',10,0
 m_cpu_nolink:   db '[DFlash2] ERROR: --draft cpu selected, but CPU drafter object is not linked.',10
                 db '          Rebuild with: make -f Makefile_e2e CPU_DRAFTER_OBJ=<path.o> (see DRAFTER_ABI.md)',10,0

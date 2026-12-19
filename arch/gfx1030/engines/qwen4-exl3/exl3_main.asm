@@ -97,14 +97,14 @@ rel_df_cb:      db 'qwen4-dflash2/dflash2_codebooks.bin',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
 %ifdef EXL3_INT8_B16
-m_banner:       db '=== QWEN4-35B-A3B-EXL3-INT8-4BPW + 2xDFLASH2 (B=16 FULL-WMMA) PURE-NASM RDNA4 ===',10,0
+m_banner:       db '=== QWEN4-35B-A3B-EXL3-INT8-4BPW + 2xDFLASH2 (B=16) PURE-NASM RDNA2 (gfx1030) ENGINE ===',10,0
 %elifdef EXL3_INT8
-m_banner:       db '=== QWEN4-35B-A3B-EXL3-INT8-4BPW + DFLASH2 (B=8) PURE-NASM RDNA4 (gfx1201) ENGINE ===',10,0
+m_banner:       db '=== QWEN4-35B-A3B-EXL3-INT8-4BPW + DFLASH2 (B=8) PURE-NASM RDNA2 (gfx1030) ENGINE ===',10,0
 %else
-m_banner:       db '=== QWEN4-35B-A3B-EXL3-4.36BPW-V3 + DFLASH2 (B=8) PURE-NASM RDNA4 (gfx1201) ENGINE ===',10,0
+m_banner:       db '=== QWEN4-35B-A3B-EXL3-4.36BPW-V3 + DFLASH2 (B=8) PURE-NASM RDNA2 (gfx1030) ENGINE ===',10,0
 %endif
 m_df_loaded:    db '[DFlash2] Loaded Q8_0 weights (VRAM) + BF16 codebooks (host mmap).',10,0
-m_draft_gpu:    db '[DFlash2] Drafter backend: GPU (gfx1201)',10,0
+m_draft_gpu:    db '[DFlash2] Drafter backend: GPU (gfx1030)',10,0
 m_draft_cpu:    db '[DFlash2] Drafter backend: CPU (9995WX L3 VNNI df_cpu_draft_b8)',10,0
 m_cpu_nolink:   db '[DFlash2] ERROR: --draft cpu selected, but CPU drafter object is not linked.',10
                 db '          Build with: make -f Makefile_exl3 cpu',10,0

@@ -80,7 +80,8 @@ $(BUILD)/qwen4_dflash2_kfd_cpu: $(BUILD)/dflash2_main_crt.o $(BUILD)/gguf_qwen4.
 
 verify: $(ALL_BINS) $(BUILD)/qwen4_dflash2_kfd
 	@for k in $(Q4_KERNELS) $(DF_KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		report=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	! readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep -q INTERP
 	readelf -lW $(BUILD)/qwen4_dflash2_kfd | grep GNU_STACK

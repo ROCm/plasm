@@ -33,7 +33,7 @@ k_ple_mult:     db 'qwen4exp.ple.layer_multipliers',0
 k_ple_off:      db 'qwen4exp.ple.head_offsets',0
 k_ple_voc:      db 'qwen4exp.ple.head_vocab_sizes',0
 
-m_uploading:    db 'QWEN4-EXL3: uploading 18.50 GiB EXL3 weights to Navi 48 VRAM...',10,0
+m_uploading:    db 'QWEN4-EXL3: uploading 18.50 GiB EXL3 weights to gfx1030 VRAM...',10,0
 m_uploaded:     db 'QWEN4-EXL3: VRAM upload complete! Embed (BF16) + Engram (11.5 GiB) mmap-ed in host RAM.',10,0
 m_err_exl3:     db 'QWEN4-EXL3 FATAL: loader error code=0x',0
 m_nl:           db 10,0
