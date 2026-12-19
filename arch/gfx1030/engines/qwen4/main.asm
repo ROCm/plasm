@@ -1545,6 +1545,7 @@ qwen4_forward_token:
 ; ============================================================================
 ; qwen4_mtp_step(edi = tok_id, esi = pos, rdx = h_in_va, ecx = do_lm_head)
 ;   -> eax = predicted draft token id (also writes h_next -> ACT_H_MTP!)
+;   do_lm_head = 0 only stores the K/V rows of pos (no h_next, eax undefined).
 ; Runs 1-layer blk.40 (MTP / NextN) with its own KV cache (state_idx=10).
 ; ============================================================================
 qwen4_mtp_step:
@@ -1709,6 +1710,12 @@ qwen4_mtp_step:
     mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
     ENQ KSLOT_QK_NORM_ROPE, (18*256), 256, 1024, 1
 
+    ; KV only: the K/V rows are stored, and the rest of the layer only feeds h_next and the draft head
+    cmp dword [rsp],0
+    jne .mtp_attn
+    pop rcx
+    jmp .mtp_sync
+.mtp_attn:
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
     mov eax,[r15+Q4Layer.state_idx]
     shl rax,22
