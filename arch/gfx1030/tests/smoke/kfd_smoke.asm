@@ -1,8 +1,8 @@
 ; ============================================================================
 ; arch/gfx1030/tests/smoke/kfd_smoke.asm - Zero-libc, Zero-ROCm /dev/kfd Smoke Test
 ;
-; Uses reusable kfd.asm driver library to dispatch hand-assembled RDNA4
-; k_smoke (`out[tid] = tid * 3 + 0x1000`, 256 threads) on AMD Navi 48.
+; Uses reusable kfd.asm driver library to dispatch hand-assembled RDNA2
+; k_smoke (`out[tid] = tid * 3 + 0x1000`, 256 threads) on AMD Navi 21.
 ; ============================================================================
 
 bits 64
@@ -18,11 +18,11 @@ extern kfd_print_str
 extern kfd_print_hex64
 
 section .rodata
-m_start:        db 'KFD-GFX1201: initializing /dev/kfd + AQL queue...',10,0
-m_pass:         db '*** KFD-GFX1201 SMOKE PASS: 256/256 RDNA4 THREADS VERIFIED (ZERO LIBC / ZERO ROCM) ***',10,0
-m_fail_stage:   db 'KFD-GFX1201 FAIL stage=',0
+m_start:        db 'KFD-GFX1030: initializing /dev/kfd + PM4 queue...',10,0
+m_pass:         db '*** KFD-GFX1030 SMOKE PASS: 256/256 RDNA2 THREADS VERIFIED (ZERO LIBC / ZERO ROCM) ***',10,0
+m_fail_stage:   db 'KFD-GFX1030 FAIL stage=',0
 m_fail_ret:     db ' ret=0x',0
-m_fail_mis:     db 'KFD-GFX1201 MISMATCH tid=',0
+m_fail_mis:     db 'KFD-GFX1030 MISMATCH tid=',0
 m_nl:           db 10,0
 
 align 64

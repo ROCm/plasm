@@ -3,7 +3,7 @@
 ;
 ; Zero ROCm, zero libhsa, zero libc, zero C code.
 ; Talks directly to /dev/kfd + /dev/dri/renderD<minor> via raw Linux syscalls
-; for AMD RDNA4 (gfx1201 / Navi 48) Direct PM4 compute dispatch
+; for AMD RDNA2 (gfx1030 / Navi 21) Direct PM4 compute dispatch
 ; (KFD_QUEUE_TYPE_COMPUTE = 0).
 ;
 ; Exports (exact ABI preserved):
@@ -28,9 +28,12 @@ default rel
 %define KFD_RING_SIZE       0x80000             ; 512 KiB = 131,072 dwords
 %define KFD_RING_DWORDS     (KFD_RING_SIZE / 4) ; 131,072 dwords
 %define KFD_RING_MASK_DW    (KFD_RING_DWORDS - 1)
-%define KFD_CWSR_ALLOC_SZ   0x1d57000
-%define KFD_CWSR_SIZE       0x1d47000
-%define KFD_CTL_STACK_SZ    0x7000
+%define KFD_EOP_SIZE        4096
+%define KFD_DOORBELL_SLICE  8192
+%define KFD_CWSR_WINDOW     0x02000000
+%define KFD_WAVES_PER_CU    32
+%define KFD_WG_BYTES_PER_CU (0x40000 + 0x4000 + 0x10000 + 0x1000)
+%define KFD_DEBUG_PER_WAVE  32
 
 section .rodata
 p_kfd:              db '/dev/kfd',0
@@ -43,6 +46,13 @@ k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
 k_env_render_node:  db 'PLASM_RENDER_NODE=',0
 k_prop_gfx_ver:     db 'gfx_target_version ',0
 k_prop_drm_minor:   db 'drm_render_minor ',0
+k_prop_simd_count:  db 'simd_count ',0
+k_prop_simd_per_cu: db 'simd_per_cu ',0
+k_prop_num_xcc:     db 'num_xcc ',0
+k_prop_cwsr_size:   db 'cwsr_size ',0
+k_prop_ctl_stack:   db 'ctl_stack_size ',0
+m_no_node:          db 'KFD: no accessible gfx1030 GPU found',10,0
+m_vram_fail:        db 'KFD-GFX1030: CPU-visible VRAM allocation failed. Check free VRAM and enable Resizable BAR (large BAR required).',10,0
 
 section .bss
 align 16
@@ -271,8 +281,9 @@ kfd_find_env:
     xor eax,eax
     ret
 
-; kfd_parse_prop_u32(rdi = props_buf, rsi = key_with_space) -> rax (u32 value or -1)
+; kfd_parse_prop_u32(rsi = key_with_space) -> rax (u32 value or -1)
 kfd_parse_prop_u32:
+    lea rdi,[props_buf]
 .line:
     cmp byte [rdi],0
     je .not_found
@@ -400,10 +411,9 @@ kfd_init:
     ; Stack locals:
     ;   [rsp+0]  qword env_len
     ;   [rsp+8]  dword node_end
-    ;   [rsp+12] dword found_gpu_id
-    ;   [rsp+16] dword found_minor
-    ;   [rsp+20] dword fallback_gpu_id
-    ;   [rsp+24] dword fallback_minor
+    ;   [rsp+12] dword cwsr_size per XCC
+    ;   [rsp+16] dword ctl_stack_size per XCC
+    ;   [rsp+24] qword CWSR BO size including debugger storage
 
     ; 1. Read /proc/self/environ for optional PLASM_KFD_NODE / PLASM_RENDER_NODE
     lea rdi,[p_environ]
@@ -415,10 +425,6 @@ kfd_init:
     xor eax,eax
 .env_ok:
     mov [rsp+0],rax
-    mov dword [rsp+12],0
-    mov dword [rsp+16],0
-    mov dword [rsp+20],0
-    mov dword [rsp+24],0
 
     ; Check PLASM_KFD_NODE=<N> override
     lea rdi,[env_buf]
@@ -436,11 +442,8 @@ kfd_init:
     xor r12d,r12d               ; node_cur = 0
     mov dword [rsp+8],15        ; node_end = 15
 
-    ; Dynamic KFD topology scan: prefer gfx_target_version == 120001 (gfx1201)
+    ; Dynamic KFD topology scan: require gfx_target_version == 100300 (gfx1030)
 .node_lp:
-    cmp r12d,[rsp+8]
-    ja .node_done
-
     ; Read /sys/class/kfd/kfd/topology/nodes/<N>/gpu_id
     lea rdi,[path_buf]
     lea rsi,[p_kfd_nodes_pfx]
@@ -482,41 +485,78 @@ kfd_init:
     test rax,rax
     jle .node_next
 
-    lea rdi,[props_buf]
     lea rsi,[k_prop_drm_minor]
     call kfd_parse_prop_u32
     cmp rax,128
     jl .node_next
     mov r14d,eax                ; cur_minor
 
-    lea rdi,[props_buf]
     lea rsi,[k_prop_gfx_ver]
     call kfd_parse_prop_u32
-    cmp rax,120001
-    jne .save_fallback
-    mov [rsp+12],r13d           ; found_gpu_id
-    mov [rsp+16],r14d           ; found_minor
-    jmp .node_done
-.save_fallback:
-    cmp dword [rsp+20],0
-    jne .node_next
-    mov [rsp+20],r13d           ; fallback_gpu_id
-    mov [rsp+24],r14d           ; fallback_minor
+    cmp rax,100300
+    je .have_node
 .node_next:
+    cmp r12d,[rsp+8]
+    jae .e1
     inc r12d
     jmp .node_lp
 
-.node_done:
-    mov eax,[rsp+12]
-    mov r14d,[rsp+16]
-    test eax,eax
-    jnz .have_node
-    mov eax,[rsp+20]
-    mov r14d,[rsp+24]
-    test eax,eax
-    jz .e1
 .have_node:
-    mov [gpu_id],eax
+    mov [gpu_id],r13d
+    lea rsi,[k_prop_num_xcc]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jg .have_xcc
+    mov eax,1
+.have_xcc:
+    mov r15,rax
+    lea rsi,[k_prop_simd_per_cu]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jle .e5
+    mov r12,rax
+    lea rsi,[k_prop_simd_count]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jle .e5
+    xor edx,edx
+    div r12d
+    xor edx,edx
+    div r15d
+    test eax,eax
+    jz .e5
+    mov r12d,eax
+    imul r13,rax,KFD_WAVES_PER_CU
+
+    lea rsi,[k_prop_ctl_stack]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jg .have_ctl
+    imul rax,r13,12
+    add rax,40 + 8 + 4095
+    and rax,-4096
+    mov edx,0x7000
+    cmp rax,rdx
+    cmova rax,rdx
+.have_ctl:
+    mov [rsp+16],eax
+    lea rsi,[k_prop_cwsr_size]
+    call kfd_parse_prop_u32
+    test rax,rax
+    jg .have_cwsr
+    imul rax,r12,KFD_WG_BYTES_PER_CU
+    mov edx,[rsp+16]
+    add rax,rdx
+.have_cwsr:
+    mov [rsp+12],eax
+    imul rdx,r13,KFD_DEBUG_PER_WAVE
+    add rax,rdx
+    imul rax,r15
+    add rax,4095
+    and rax,-4096
+    cmp rax,KFD_CWSR_WINDOW
+    ja .e5
+    mov [rsp+24],rax
 
     ; 2. Open /dev/kfd
     mov edi,AT_FDCWD
@@ -554,6 +594,18 @@ kfd_init:
     js .e3
     mov [fd_drm],eax
 
+.flush_render_vm:
+    mov edi,eax
+    mov eax,SYS_dup
+    syscall
+    test rax,rax
+    js .e3
+    mov edi,eax
+    mov eax,SYS_close
+    syscall
+    test rax,rax
+    js .e3
+
     ; 4. AMDKFD_IOC_ACQUIRE_VM
     lea rdx,[ioc_buf]
     mov eax,[fd_drm]
@@ -562,6 +614,22 @@ kfd_init:
     mov [rdx+4],eax
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_ACQUIRE_VM
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
+    js .e4
+
+.set_memory_policy:
+    lea rdx,[ioc_buf]
+    xor eax,eax
+    mov [rdx+0],rax
+    mov [rdx+8],rax
+    mov [rdx+24],rax
+    mov eax,[gpu_id]
+    mov [rdx+16],eax
+    mov dword [rdx+20],KFD_CACHE_POLICY_NONCOHERENT
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_SET_MEMORY_POLICY
     mov eax,SYS_ioctl
     syscall
     test rax,rax
@@ -578,8 +646,8 @@ kfd_init:
     add rax,0x00100000
     mov [va_sig],rax            ; +0x00300000 : 4 KiB completion signal BO
     add rax,0x00100000
-    mov [va_cwsr],rax           ; +0x00400000 : CWSR buffer (~30 MiB)
-    add rax,0x02000000
+    mov [va_cwsr],rax           ; +0x00400000 : CWSR buffer + debugger storage
+    add rax,KFD_CWSR_WINDOW
     mov [va_cursor],rax         ; +0x02400000 : user bump allocator base
 
     ; 6. Allocate PM4 ring (512 KiB, executable coherent GTT)
@@ -594,7 +662,7 @@ kfd_init:
 
     ; 7. Allocate 4 KiB EOP buffer in VRAM
     mov rdi,[va_eop]
-    mov rsi,4096
+    mov rsi,KFD_EOP_SIZE
     mov edx,KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_EXECUTABLE | KFD_MEM_NO_SUBSTITUTE
     lea rcx,[h_eop]
     xor r8d,r8d
@@ -624,7 +692,7 @@ kfd_init:
 
     ; 9. Allocate CWSR buffer
     mov rdi,[va_cwsr]
-    mov rsi,KFD_CWSR_ALLOC_SZ
+    mov rsi,[rsp+24]
     mov edx,KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT
     lea rcx,[h_cwsr]
     xor r8d,r8d
@@ -671,11 +739,13 @@ kfd_init:
     mov dword [rdx+48],7
     mov rax,[va_eop]
     mov [rdx+56],rax
-    mov qword [rdx+64],4096
+    mov qword [rdx+64],KFD_EOP_SIZE
     mov rax,[va_cwsr]
     mov [rdx+72],rax
-    mov dword [rdx+80],KFD_CWSR_SIZE
-    mov dword [rdx+84],KFD_CTL_STACK_SZ
+    mov eax,[rsp+12]
+    mov [rdx+80],eax
+    mov eax,[rsp+16]
+    mov [rdx+84],eax
 
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_CREATE_QUEUE
@@ -687,14 +757,14 @@ kfd_init:
     mov eax,[ioc_buf+52]
     mov [queue_id],eax
 
-    ; 11. Map BAR2 hardware doorbell page
+    ; 11. Map the 8 KiB BAR2 doorbell slice
     mov r12,[ioc_buf+24]
     mov r9,r12
-    and r9,-4096
-    and r12,4095
+    and r9,-KFD_DOORBELL_SLICE
+    and r12,KFD_DOORBELL_SLICE - 1
 
     xor edi,edi
-    mov rsi,8192
+    mov rsi,KFD_DOORBELL_SLICE
     mov edx,PROT_READ | PROT_WRITE
     mov r10d,MAP_SHARED
     mov r8d,[fd_kfd]
@@ -705,13 +775,13 @@ kfd_init:
     add rax,r12
     mov [doorbell_ptr],rax
 
-    ; 12. Emit invariant GFX12 SH compute registers ONCE at init
-    ;     (SH_COMPUTE_PGM_RSRC3=0x10, TMPRING_SIZE=0, RESTART_X/Y/Z=0,
-    ;      RESOURCE_LIMITS=0, START_X/Y/Z=0, NUM_THREAD_Y/Z=1,1, PARTIAL=0)
+    ; 12. Emit invariant GFX10 SH compute registers ONCE at init
+    ;     (SH_COMPUTE_PGM_RSRC3=0, TMPRING_SIZE=0, RESTART_X/Y/Z=0,
+    ;      RESOURCE_LIMITS=0, START_X/Y/Z=0, NUM_THREAD_Y/Z=1,1, counters off)
     mov rbx,[va_ring]
     mov dword [rbx+ 0*4], 0xC0017602
     mov dword [rbx+ 1*4], SH_COMPUTE_PGM_RSRC3
-    mov dword [rbx+ 2*4], 0x00000010
+    mov dword [rbx+ 2*4], 0
 
     mov dword [rbx+ 3*4], 0xC0017602
     mov dword [rbx+ 4*4], SH_COMPUTE_TMPRING_SIZE
@@ -745,7 +815,7 @@ kfd_init:
     mov dword [rbx+28*4], 0
     mov dword [rbx+29*4], 0
     mov dword [rbx+30*4], 10
-    mov dword [rbx+31*4], PM4_GCR_SYS_GFX12
+    mov dword [rbx+31*4], PM4_GCR_SYS_GFX10
 
     mov qword [wptr_val], 32
     sfence
@@ -753,13 +823,17 @@ kfd_init:
     xor eax,eax
     jmp .ret
 
-.e1:  mov rax,-1
+.e1:  lea rdi,[m_no_node]
+      call kfd_print_str
+      mov rax,-1
       jmp .ret
 .e2:  mov rax,-2
       jmp .ret
 .e3:  mov rax,-3
       jmp .ret
 .e4:  mov rax,-4
+      jmp .ret
+.e5:  mov rax,-5
       jmp .ret
 .e6:  mov rax,-6
       jmp .ret
@@ -825,6 +899,12 @@ kfd_alloc:
     mov rdx,[rsp]               ; return handle
     jmp .out
 .fail:
+    and r13d,KFD_MEM_VRAM | KFD_MEM_PUBLIC
+    cmp r13d,KFD_MEM_VRAM | KFD_MEM_PUBLIC
+    jne .return_null
+    lea rdi,[m_vram_fail]
+    call kfd_print_str
+.return_null:
     xor eax,eax
     xor edx,edx
 .out:
@@ -850,8 +930,8 @@ kfd_dispatch:
 ; Direct PM4 compute dispatch into 512 KiB ring with SH register caching.
 ;   barrier_flag:
 ;     0 = NOBAR (zero flush/acquire)
-;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GLV|GLK|LOWER_WB)
-;     2 = SYS   (ACQUIRE_MEM +GL2_WB|GL2_INV|GLI_INV; also used on queued_disps==0)
+;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GL1|GLV|GLK)
+;     2 = SYS   (ACQUIRE_MEM +GL2|GLM|GLI; also used on queued_disps==0)
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
@@ -893,18 +973,18 @@ kfd_enqueue:
 
     ; barrier_flag == 1: CS_PARTIAL_FLUSH + ACQUIRE_MEM(BAR)
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
-    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH
     add ebp,2
-    mov eax,PM4_GCR_BAR_GFX12
+    mov eax,PM4_GCR_BAR_GFX10
     jmp .emit_acq_common
 
 .emit_sys_bar_acq:
     ; barrier_flag == 2 mid-batch: CS_PARTIAL_FLUSH + ACQUIRE_MEM(SYS)
     mov dword [rbx + rbp*4 + 0], PM4_EVENT_WRITE_CS_FLUSH
-    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    mov dword [rbx + rbp*4 + 4], PM4_CS_PARTIAL_FLUSH
     add ebp,2
 .emit_sys_acq:
-    mov eax,PM4_GCR_SYS_GFX12
+    mov eax,PM4_GCR_SYS_GFX10
 .emit_acq_common:
     mov dword [rbx + rbp*4 +  0], PM4_ACQUIRE_MEM_HDR
     mov dword [rbx + rbp*4 +  4], 0
@@ -1065,11 +1145,11 @@ kfd_sync:
     mov rbx,[va_ring]
     lea rbx,[rbx + rax*4]
 
-    ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (2 dw)
+    ; CS_PARTIAL_FLUSH (2 dw)
     mov dword [rbx + 0*4], PM4_EVENT_WRITE_CS_FLUSH
-    mov dword [rbx + 1*4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    mov dword [rbx + 1*4], PM4_CS_PARTIAL_FLUSH
 
-    ; RELEASE_MEM (8 dw): EOP_TS + GL2_WB|GL2_INV + 64-bit immediate write to va_sig
+    ; RELEASE_MEM (8 dw): EOP_TS + GL2_WB|GLM_WB|GLM_INV + 64-bit immediate write to va_sig
     mov dword [rbx + 2*4], PM4_RELEASE_MEM_HDR
     mov dword [rbx + 3*4], PM4_RELEASE_MEM_DW1
     mov dword [rbx + 4*4], PM4_RELEASE_MEM_DW2

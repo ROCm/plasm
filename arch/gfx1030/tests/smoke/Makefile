@@ -22,6 +22,7 @@ $(BUILD)/kfd_smoke: $(BUILD)/kfd_smoke.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
 verify: $(BUILD)/k_smoke.bin $(BUILD)/kfd_smoke
+	python3 $(ROOT)/toolchain/verify/cdna4_verify.py --mcpu gfx1030
 	python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/k_smoke.bin
 	! readelf -lW $(BUILD)/kfd_smoke | grep -q INTERP
 	readelf -lW $(BUILD)/kfd_smoke | grep GNU_STACK
