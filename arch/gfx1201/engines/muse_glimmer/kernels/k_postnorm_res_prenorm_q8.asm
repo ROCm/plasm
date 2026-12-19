@@ -3,6 +3,12 @@
 ; Fused Post-Norm (eps=1e-8) + Residual Add (+ optional tap save)
 ;     + Next Pre-Norm (eps=1e-5) + inline Q8_1 quantize!
 ;
+; Register-cached V2 (64 VGPRs -> 24 waves/CU on gfx1201 & gfx1151):
+;   - Caches all 26 per-thread elements in v[32..57] (sub_in -> x_new in-place!)
+;   - Eliminates Pass 2 sub_in reload, s_wait_storecnt 0, and Pass 3 x_inout reload!
+;   - 4-wide batched global loads (offsets 0, 1024, 2048, 3072 <= 3072 for gfx1151!)
+;     cut global load waits from 78 -> 21 while keeping 100% bit-exact FP32 math!
+;
 ; For each token tok = 0..B-1 (D = 6656 = 26 * 256):
 ;   1. rstd_post = rsqrt(mean(sub_in[tok]^2) + 1e-8)
 ;   2. x_new[i]  = x_inout[tok, i] + (sub_in[tok, i] * rstd_post) * post_w[i]
@@ -24,7 +30,7 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
 
-RDNA4_KERNEL_DESC 256, 48, 32, 32, 0, 0x80
+RDNA4_KERNEL_DESC 256, 48, 32, 64, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok
@@ -55,22 +61,33 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
     R4_V_LSHRREV_B32_E32 2, R_IMM(5), 0             ; v2 = wave_id
     R4_V_AND_B32_E32     3, R_IMM(31), 0            ; v3 = lane
-    R4_S_MOV_B32_LIT     16, 1024                   ; 256 floats stride
+    R4_S_MOV_B32_LIT     16, 4096                   ; 4 * 256 floats stride
 
-    ; --- Pass 1: sum of squares of sub_in ---
+    ; --- Pass 1: load all 26 sub_in into v[32..57] (4-wide batched!) + accumulate ss1 ---
     R4_V_MOV_B32_E32     4, R_IMM(0)
-    R4_S_MOV_B32         17, R_IMM(0)
-    R4_S_MOV_B32         18, 6
+    R4_S_MOV_B32         18, 6                      ; running sub_in
     R4_S_MOV_B32         19, 7
-.ss1_lp:
-    R4_GLOBAL_LOAD_B32   5, 1, 18, 0
-    R4_S_WAIT_LOADCNT    0
-    R4_V_FMAC_F32_E32    4, R_VSRC(5), 5
+%assign _g 0
+%rep 6
+    %assign _r (32 + _g * 4)
+    R4_GLOBAL_LOAD_B32   (_r + 0), 1, 18, 0
+    R4_GLOBAL_LOAD_B32   (_r + 1), 1, 18, 1024
+    R4_GLOBAL_LOAD_B32   (_r + 2), 1, 18, 2048
+    R4_GLOBAL_LOAD_B32   (_r + 3), 1, 18, 3072
     R4_S_ADD_CO_U32      18, 18, 16
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
-    R4_S_ADD_CO_U32      17, 17, R_IMM(1)
-    R4_S_CMP_LT_U32      17, R_IMM(26)
-    R4_S_CBRANCH_SCC1    .ss1_lp
+    R4_S_WAIT_LOADCNT    0
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 0), (_r + 0)
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 1), (_r + 1)
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 2), (_r + 2)
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 3), (_r + 3)
+%assign _g (_g + 1)
+%endrep
+    R4_GLOBAL_LOAD_B32   56, 1, 18, 0
+    R4_GLOBAL_LOAD_B32   57, 1, 18, 1024
+    R4_S_WAIT_LOADCNT    0
+    R4_V_FMAC_F32_E32    4, R_VSRC(56), 56
+    R4_V_FMAC_F32_E32    4, R_VSRC(57), 57
 
     R4_WAVE32_SUM_F32    4, 5
     R4_V_LSHLREV_B32_E32 5, R_IMM(2), 2
@@ -106,45 +123,84 @@ times (256 - 64) db 0
     R4_V_ADD_F32_LIT     6, 0x322BCC77, 6           ; + 1e-8f
     R4_V_RSQ_F32_E32     6, R_VSRC(6)
 
-    ; --- Pass 2: x_new = x + sub * rstd_post * post_w, store x_new (+ tap_out), accumulate ss2 ---
+    ; --- Pass 2: x_new = x + sub * rstd_post * post_w, cache x_new in v[32..57], store x_inout (+ tap_out), ss2 ---
     R4_V_MOV_B32_E32     4, R_IMM(0)                ; v4 = ss2
-    R4_S_MOV_B32         17, R_IMM(0)
     R4_S_MOV_B32         18, 4                      ; running x_inout
     R4_S_MOV_B32         19, 5
-    R4_S_MOV_B32         20, 6                      ; running sub_in
-    R4_S_MOV_B32         21, 7
-    R4_S_MOV_B32         22, 8                      ; running post_w
-    R4_S_MOV_B32         23, 9
+    R4_S_MOV_B32         20, 8                      ; running post_w
+    R4_S_MOV_B32         21, 9
     R4_S_MOV_B32         24, 14                     ; running tap_out
     R4_S_MOV_B32         25, 15
-.res_lp:
-    R4_GLOBAL_LOAD_B32   7, 1, 18, 0                ; x
-    R4_GLOBAL_LOAD_B32   8, 1, 20, 0                ; sub
-    R4_GLOBAL_LOAD_B32   9, 1, 22, 0                ; post_w
+%assign _g 0
+%rep 6
+    %assign _r (32 + _g * 4)
+    R4_GLOBAL_LOAD_B32   22, 1, 18, 0               ; x[0..3]
+    R4_GLOBAL_LOAD_B32   23, 1, 18, 1024
+    R4_GLOBAL_LOAD_B32   24, 1, 18, 2048
+    R4_GLOBAL_LOAD_B32   25, 1, 18, 3072
+    R4_GLOBAL_LOAD_B32   26, 1, 20, 0               ; post_w[0..3]
+    R4_GLOBAL_LOAD_B32   27, 1, 20, 1024
+    R4_GLOBAL_LOAD_B32   28, 1, 20, 2048
+    R4_GLOBAL_LOAD_B32   29, 1, 20, 3072
     R4_S_WAIT_LOADCNT    0
-    R4_V_MUL_F32_E32     8, R_VSRC(8), 6            ; sub * rstd_post
-    R4_V_FMAC_F32_E32    7, R_VSRC(8), 9            ; x_new = x + (sub * rstd_post) * post_w
-    R4_GLOBAL_STORE_B32  1, 7, 18, 0                ; x_inout = x_new
+    R4_V_MUL_F32_E32     (_r + 0), R_VSRC(_r + 0), 6
+    R4_V_MUL_F32_E32     (_r + 1), R_VSRC(_r + 1), 6
+    R4_V_MUL_F32_E32     (_r + 2), R_VSRC(_r + 2), 6
+    R4_V_MUL_F32_E32     (_r + 3), R_VSRC(_r + 3), 6
+    R4_V_FMAC_F32_E32    22, R_VSRC(_r + 0), 26
+    R4_V_FMAC_F32_E32    23, R_VSRC(_r + 1), 27
+    R4_V_FMAC_F32_E32    24, R_VSRC(_r + 2), 28
+    R4_V_FMAC_F32_E32    25, R_VSRC(_r + 3), 29
+    R4_V_MOV_B32_E32     (_r + 0), R_VSRC(22)       ; cache x_new in v[_r+0..3]!
+    R4_V_MOV_B32_E32     (_r + 1), R_VSRC(23)
+    R4_V_MOV_B32_E32     (_r + 2), R_VSRC(24)
+    R4_V_MOV_B32_E32     (_r + 3), R_VSRC(25)
+    R4_GLOBAL_STORE_B32  1, (_r + 0), 18, 0
+    R4_GLOBAL_STORE_B32  1, (_r + 1), 18, 1024
+    R4_GLOBAL_STORE_B32  1, (_r + 2), 18, 2048
+    R4_GLOBAL_STORE_B32  1, (_r + 3), 18, 3072
     R4_S_CMP_EQ_U32      30, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .no_tap_st
-    R4_GLOBAL_STORE_B32  1, 7, 24, 0
+    R4_S_CBRANCH_SCC1    .no_tap_st_%+_g
+    R4_GLOBAL_STORE_B32  1, (_r + 0), 24, 0
+    R4_GLOBAL_STORE_B32  1, (_r + 1), 24, 1024
+    R4_GLOBAL_STORE_B32  1, (_r + 2), 24, 2048
+    R4_GLOBAL_STORE_B32  1, (_r + 3), 24, 3072
     R4_S_ADD_CO_U32      24, 24, 16
     R4_S_ADD_CO_CI_U32   25, 25, R_IMM(0)
-.no_tap_st:
-    R4_V_FMAC_F32_E32    4, R_VSRC(7), 7            ; ss2 += x_new^2
-
+.no_tap_st_%+_g:
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 0), (_r + 0)
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 1), (_r + 1)
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 2), (_r + 2)
+    R4_V_FMAC_F32_E32    4, R_VSRC(_r + 3), (_r + 3)
     R4_S_ADD_CO_U32      18, 18, 16
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
     R4_S_ADD_CO_U32      20, 20, 16
     R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
-    R4_S_ADD_CO_U32      22, 22, 16
-    R4_S_ADD_CO_CI_U32   23, 23, R_IMM(0)
-    R4_S_ADD_CO_U32      17, 17, R_IMM(1)
-    R4_S_CMP_LT_U32      17, R_IMM(26)
-    R4_S_CBRANCH_SCC1    .res_lp
+%assign _g (_g + 1)
+%endrep
+    ; Tail 2 elements (j = 24, 25)
+    R4_GLOBAL_LOAD_B32   22, 1, 18, 0
+    R4_GLOBAL_LOAD_B32   23, 1, 18, 1024
+    R4_GLOBAL_LOAD_B32   26, 1, 20, 0
+    R4_GLOBAL_LOAD_B32   27, 1, 20, 1024
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MUL_F32_E32     56, R_VSRC(56), 6
+    R4_V_MUL_F32_E32     57, R_VSRC(57), 6
+    R4_V_FMAC_F32_E32    22, R_VSRC(56), 26
+    R4_V_FMAC_F32_E32    23, R_VSRC(57), 27
+    R4_V_MOV_B32_E32     56, R_VSRC(22)
+    R4_V_MOV_B32_E32     57, R_VSRC(23)
+    R4_GLOBAL_STORE_B32  1, 56, 18, 0
+    R4_GLOBAL_STORE_B32  1, 57, 18, 1024
+    R4_S_CMP_EQ_U32      30, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_tap_st_tail
+    R4_GLOBAL_STORE_B32  1, 56, 24, 0
+    R4_GLOBAL_STORE_B32  1, 57, 24, 1024
+.no_tap_st_tail:
+    R4_V_FMAC_F32_E32    4, R_VSRC(56), 56
+    R4_V_FMAC_F32_E32    4, R_VSRC(57), 57
 
-    ; Wait for x_inout stores to complete before Pass 3 reloads x_inout!
-    R4_S_WAIT_STORECNT   0
+    ; ZERO s_wait_storecnt needed: Pass 3 reads x_new directly from v[32..57]!
 
     ; Reduce ss2 across 8 waves
     R4_WAVE32_SUM_F32    4, 5
@@ -180,33 +236,40 @@ times (256 - 64) db 0
     R4_V_ADD_F32_LIT     6, 0x3727C5AC, 6           ; + 1e-5f
     R4_V_RSQ_F32_E32     6, R_VSRC(6)
 
-    ; --- Pass 3: next pre-norm + inline Q8_1 quantize ---
-    R4_S_MOV_B32         17, R_IMM(0)
-    R4_S_MOV_B32         18, 4                      ; running x_inout
-    R4_S_MOV_B32         19, 5
-    R4_S_MOV_B32         20, 10                     ; running pre_w
-    R4_S_MOV_B32         21, 11
+    ; --- Pass 3: load pre_w ONLY (batched 4-wide!) * cached x_new[v32..57] -> Q8_1 ---
+    R4_S_MOV_B32         18, 10                     ; running pre_w
+    R4_S_MOV_B32         19, 11
+    R4_S_MOV_B32_LIT     29, 256                    ; gid stride
     R4_V_MOV_B32_E32     7, R_VSRC(0)               ; gid = tid
-.pre_lp:
-    R4_GLOBAL_LOAD_B32   8, 1, 18, 0                ; x_new (hot in L1!)
-    R4_GLOBAL_LOAD_B32   9, 1, 20, 0                ; pre_w
-    R4_S_WAIT_LOADCNT    0
-    R4_V_MUL_F32_E32     8, R_VSRC(8), 6            ; x_new * rstd_pre
-    R4_V_MUL_F32_E32     8, R_VSRC(8), 9            ; * pre_w
-
-    ; Quantize into out_q8 (s[12:13]); uses v10..v21, s22..s27
-    WAVE32_QUANT_Q8_1    8, 7, 12, 10, 22
-
-    R4_V_ADD_NC_U32_E32  7, R_IMM(64), 7
-    R4_V_ADD_NC_U32_E32  7, R_IMM(64), 7
-    R4_V_ADD_NC_U32_E32  7, R_IMM(64), 7
-    R4_V_ADD_NC_U32_E32  7, R_IMM(64), 7
+%assign _g 0
+%rep 6
+    %assign _r (32 + _g * 4)
+    R4_GLOBAL_LOAD_B32   22, 1, 18, 0
+    R4_GLOBAL_LOAD_B32   23, 1, 18, 1024
+    R4_GLOBAL_LOAD_B32   24, 1, 18, 2048
+    R4_GLOBAL_LOAD_B32   25, 1, 18, 3072
     R4_S_ADD_CO_U32      18, 18, 16
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
-    R4_S_ADD_CO_U32      20, 20, 16
-    R4_S_ADD_CO_CI_U32   21, 21, R_IMM(0)
-    R4_S_ADD_CO_U32      17, 17, R_IMM(1)
-    R4_S_CMP_LT_U32      17, R_IMM(26)
-    R4_S_CBRANCH_SCC1    .pre_lp
+    R4_S_WAIT_LOADCNT    0
+    %assign _k 0
+    %rep 4
+        R4_V_MUL_F32_E32     8, R_VSRC(_r + _k), 6
+        R4_V_MUL_F32_E32     8, R_VSRC(8), (22 + _k)
+        WAVE32_QUANT_Q8_1    8, 7, 12, 10, 22
+        R4_V_ADD_NC_U32_E32  7, 29, 7
+    %assign _k (_k + 1)
+    %endrep
+%assign _g (_g + 1)
+%endrep
+    R4_GLOBAL_LOAD_B32   22, 1, 18, 0
+    R4_GLOBAL_LOAD_B32   23, 1, 18, 1024
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MUL_F32_E32     8, R_VSRC(56), 6
+    R4_V_MUL_F32_E32     8, R_VSRC(8), 22
+    WAVE32_QUANT_Q8_1    8, 7, 12, 10, 22
+    R4_V_ADD_NC_U32_E32  7, 29, 7
+    R4_V_MUL_F32_E32     8, R_VSRC(57), 6
+    R4_V_MUL_F32_E32     8, R_VSRC(8), 23
+    WAVE32_QUANT_Q8_1    8, 7, 12, 10, 22
 
     R4_S_ENDPGM

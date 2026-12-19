@@ -41,8 +41,10 @@
 %define MG_N_SWA_LAYERS     39
 %define MG_N_FULL_LAYERS    13
 
-; Maximum batch rows & concurrent slots for parallel decode (continuous batching)
+; Maximum batch rows for decode/verify & prefill chunk size (WMMA BM=32xBN=128 + BQ=8 Flash-GQA)
 %define MG_MAX_B            16
+%define MG_PF_CHUNK         512
+%define MG_TAP_STRIDE       (MG_PF_CHUNK * MG_D_MODEL * 4)      ; 13,631,488 B (0xD00000)
 %ifndef MG_MAX_SLOTS
 %define MG_MAX_SLOTS        16
 %endif
@@ -94,31 +96,31 @@ struc MGLayer
     ._pad:              resq 3
 endstruc
 
-; Activation buffer offsets inside g_act (32 MiB VRAM_PUBLIC, supports B=16 + DFlash-2)
-; Each buffer is 4096-byte aligned.
-%define ACT_X               0x000000        ; F32 [16, 6656] = 425,984 B
-%define ACT_SUB             0x080000        ; F32 [16, 6656] = 425,984 B
-%define ACT_X_Q8            0x100000        ; Q8_1 [16, 208] = 133,120 B
-%define ACT_QKVG            0x140000        ; F32 [16, 8704] = 557,056 B
-%define ACT_ATTN_Q8         0x200000        ; Q8_1 [16, 128] = 81,920 B
-%define ACT_FFN_GU          0x240000        ; F32 [16, 39936] = 2,555,904 B
-%define ACT_FFN_Q8          0x500000        ; Q8_1 [16, 624] = 399,360 B
-%define ACT_LM_PVAL         0x580000        ; F32 [16, 3157] = 202,048 B
-%define ACT_LM_PID          0x5C0000        ; U32 [16, 3157] = 202,048 B
-%define ACT_ROPE_FREQ       0x600000        ; F32 [64] = 256 B
-%define ACT_TAPS            0x610000        ; F32 [5, 16, 6656] = 2,129,920 B
-; DFlash-2 drafter activation buffers
-%define ACT_DF_FC_Q8        0x900000        ; Q8_1 [16, 1040] = 665,600 B
-%define ACT_DF_X            0x9B0000        ; F32 [16, 6656] = 425,984 B
-%define ACT_DF_NORM         0xA20000        ; F32 [16, 6656] = 425,984 B
-%define ACT_DF_DYN          0xA90000        ; F32 [16, 1664] = 106,496 B
-%define ACT_DF_Q            0xAB0000        ; F32 [16, 4096] = 262,144 B
-%define ACT_DF_K            0xAF0000        ; F32 [16, 1024] = 65,536 B
-%define ACT_DF_V            0xB00000        ; F32 [16, 1024] = 65,536 B
-%define ACT_DF_TOPK_PV      0xB10000        ; F32 [16, 1024] = 65,536 B
-%define ACT_DF_TOPK_PI      0xB20000        ; U32 [16, 1024] = 65,536 B
-%define ACT_DF_LOGITS       0xC00000        ; F32 [16, 202048] = 12,931,072 B
-%define ACT_TOTAL_BYTES     0x2000000       ; 32 MiB total
+; Activation buffer offsets inside g_act (256 MiB VRAM_PUBLIC, supports PF_C=512 + DFlash-2)
+; Each buffer is 64 KiB aligned and non-overlapping.
+%define ACT_X               0x0000000       ; F32 [512, 6656]  = 13,631,488 B (0x0D00000)
+%define ACT_SUB             0x0D00000       ; F32 [512, 6656]  = 13,631,488 B (0x0D00000)
+%define ACT_X_Q8            0x1A00000       ; Q8_1 [512, 208]  =  4,259,840 B (0x0410000)
+%define ACT_QKVG            0x1E10000       ; F32 [512, 8704]  = 17,825,792 B (0x1100000)
+%define ACT_ATTN_Q8         0x2F10000       ; Q8_1 [512, 128]  =  2,621,440 B (0x0280000)
+%define ACT_FFN_GU          0x3190000       ; F32 [512, 39936] = 81,788,928 B (0x4E00000)
+%define ACT_FFN_Q8          0x7F90000       ; Q8_1 [512, 624]  = 12,779,520 B (0x0C30000)
+%define ACT_LM_PVAL         0x8BC0000       ; F32 [16, 3157]   =    202,048 B (0x0040000)
+%define ACT_LM_PID          0x8C00000       ; U32 [16, 3157]   =    202,048 B (0x0040000)
+%define ACT_ROPE_FREQ       0x8C40000       ; F32 [64]         =        256 B (0x0010000)
+%define ACT_TAPS            0x8C50000       ; F32 [5,512,6656] = 68,157,440 B (0x4100000)
+; DFlash-2 drafter & tap-injection activation buffers (inject up to 512, draft=16)
+%define ACT_DF_FC_Q8        0xCD50000       ; Q8_1 [512, 1040] = 21,299,200 B (0x1450000)
+%define ACT_DF_X            0xE1A0000       ; F32 [512, 6656]  = 13,631,488 B (0x0D00000)
+%define ACT_DF_NORM         0xEEA0000       ; F32 [16, 6656]   =    425,984 B (0x0070000)
+%define ACT_DF_DYN          0xEF10000       ; F32 [16, 1664]   =    106,496 B (0x0020000)
+%define ACT_DF_Q            0xEF30000       ; F32 [16, 4096]   =    262,144 B (0x0040000)
+%define ACT_DF_K            0xEF70000       ; F32 [512, 1024]  =  2,097,152 B (0x0200000)
+%define ACT_DF_V            0xF170000       ; F32 [512, 1024]  =  2,097,152 B (0x0200000)
+%define ACT_DF_TOPK_PV      0xF370000       ; F32 [16, 1024]   =     65,536 B (0x0010000)
+%define ACT_DF_TOPK_PI      0xF380000       ; U32 [16, 1024]   =     65,536 B (0x0010000)
+%define ACT_DF_LOGITS       0xF390000       ; F32 [16, 202048] = 12,931,072 B (0x0C60000)
+%define ACT_TOTAL_BYTES     0x10000000      ; 256 MiB total
 
 ; DFlash-2 constants & per-layer descriptor (128 bytes x 5 layers)
 %define DF_N_LAYER          5
@@ -150,12 +152,12 @@ struc DFLayer
 endstruc
 
 ; Host-coherent exchange offsets inside g_arena (1 MiB GTT_COHERENT)
-%define ARENA_OUT_IDS       0x0000          ; U32 [16] argmax token ids (64 B)
-%define ARENA_OUT_VALS      0x0040          ; F32 [16] argmax logit values (64 B)
-%define ARENA_ROW_META      0x0100          ; {u32 pos, u32 slot}[16] (128 B)
-%define ARENA_LM_ROW_IDX    0x0180          ; u32 [16] active row indices (64 B)
-%define ARENA_DF_UNARY      0x0200          ; F32 [16, 16] top-k unary logits (1024 B)
-%define ARENA_DF_CAND       0x0600          ; U32 [16, 16] top-k token ids (1024 B)
-%define ARENA_DF_GATES      0x0A00          ; F32 [16, 256] selector gates (16384 B)
-%define ARENA_KA_BASE       0x5000          ; kernarg ring starts at +20 KiB (up to 1 MiB)
+%define ARENA_OUT_IDS       0x0000          ; U32 [512] argmax token ids (2048 B)
+%define ARENA_OUT_VALS      0x0800          ; F32 [512] argmax logit values (2048 B)
+%define ARENA_ROW_META      0x1000          ; {u32 pos, u32 slot}[512] (4096 B)
+%define ARENA_LM_ROW_IDX    0x2000          ; u32 [512] active row indices (2048 B)
+%define ARENA_DF_UNARY      0x2800          ; F32 [16, 16] top-k unary logits (1024 B)
+%define ARENA_DF_CAND       0x2C00          ; U32 [16, 16] top-k token ids (1024 B)
+%define ARENA_DF_GATES      0x3000          ; F32 [16, 256] selector gates (16384 B)
+%define ARENA_KA_BASE       0x8000          ; kernarg ring starts at +32 KiB (up to 1 MiB)
 %define ARENA_KA_MASK       0x0F0000        ; reset threshold (960 KiB)

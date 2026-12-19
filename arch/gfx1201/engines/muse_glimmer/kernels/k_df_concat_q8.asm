@@ -1,12 +1,12 @@
 ; ============================================================================
 ; muse_glimmer/kernels/k_df_concat_q8.asm
-; Concatenates 5 tapped target layers [5, 16, 6656] F32 -> Q8_1 [B, 33280]
+; Concatenates 5 tapped target layers [5, 256, 6656] F32 -> Q8_1 [B, 33280]
 ; for DFlash-2 fc.weight [6656, 33280] Q4_K injection!
 ;
 ; Kernarg (24B):
 ;   +0x00: u64 out_q8   (Q8_1[B, 1040], stride 41600 B)
-;   +0x08: u64 taps     (float[5, 16, 6656], tap_stride = 425984 B, tok_stride = 26624 B)
-;   +0x10: u32 B        (1..16)
+;   +0x08: u64 taps     (float[5, 256, 6656], tap_stride = 6815744 B, tok_stride = 26624 B)
+;   +0x10: u32 B        (1..256)
 ;   +0x14: u32 pad
 ; Launch: block_x = 32, grid_x = B * 2048 * 32, lds_bytes = 0
 ; ============================================================================
@@ -47,8 +47,8 @@ times (256 - 64) db 0
     R4_S_BRANCH          .div_lp
 .div_done:
 
-    ; taps += tap_idx * 425984 + tok * 26624 + sub_blk * 128
-    R4_S_MOV_B32_LIT     14, 425984
+    ; taps += tap_idx * 13631488 + tok * 26624 + sub_blk * 128
+    R4_S_MOV_B32_LIT     14, 13631488
     R4_S_MUL_I32         14, 12, 14
     R4_S_MOV_B32_LIT     15, 26624
     R4_S_MUL_I32         15, 10, 15

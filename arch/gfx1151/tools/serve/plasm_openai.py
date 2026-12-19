@@ -235,6 +235,18 @@ class Engine:
                             q = self.queues.get(rid)
                         if q is not None:
                             q.put(("tok", tid))
+                elif line.startswith("R:"):
+                    parts = line.split(":")
+                    if len(parts) == 5:
+                        att = int(parts[2], 16)
+                        acc = int(parts[3], 16)
+                        dft = int(parts[4], 16)
+                        if att > 0:
+                            print(
+                                "[spec-stats] mode=dflash2 attempts=%d accepts=%d drafted=%d" % (att, acc, dft),
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 elif line.startswith("D:"):
                     parts = line.split(":")
                     if len(parts) == 3:

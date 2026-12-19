@@ -4,8 +4,9 @@ BUILD := build
 MAX_SEQ ?= 32768
 MAX_SLOTS ?= 16
 
-KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 \
-           k_qk_norm_rope_kv k_gqa_gate_q8 k_swiglu_q8 \
+KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
+           k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_wmma_pf \
+           k_gqa_splitkv_s1 k_gqa_splitkv_s2 k_swiglu_q8 \
            k_lmhead_q4k_argmax k_argmax_partials \
            k_df_concat_q8 k_df_bf16_mm k_df_dyn_conv_q8 \
            k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2

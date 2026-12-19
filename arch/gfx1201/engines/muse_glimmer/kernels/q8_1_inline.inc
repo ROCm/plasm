@@ -9,6 +9,12 @@
 ;   Uses SGPRs: s_tmp_base .. s_tmp_base + 5  (6 temp SGPRs, s_tmp_base even)
 ;   Preserves EXEC_LO (restores saved exec at end!).
 ; ============================================================================
+; VOP2 DPP: v_max_num_f32_dpp vdst, vsrc0, vsrc1, dpp_ctrl16 (op=0x16 -> 0x2C0000FA)
+%macro R4_V_MAX_NUM_F32_DPP 4
+    dd (0x2C0000FA | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
 %macro WAVE32_QUANT_Q8_1 5
     %assign _val  (%1)
     %assign _gid  (%2)
@@ -24,18 +30,18 @@
     R4_S_ADD_CO_U32      (_st+0), (_sbas+0), (_st+2)
     R4_S_ADD_CO_CI_U32   (_st+1), (_sbas+1), R_IMM(0)
 
-    ; amax = max_lane(|val|) -> _vt+1
+    ; amax = max_lane(|val|) -> _vt+1 (4-step DPP + 1 bpermute instead of 5 bpermutes!)
     R4_S_MOV_B32_LIT     (_st+2), 0x7FFFFFFF
     R4_V_AND_B32_E32     (_vt+1), (_st+2), _val
-%assign _qstride 16
-%rep 5
-    R4_V_XOR_B32_E32     (_vt+2), R_IMM(_qstride), (_vt+0)
+    R4_V_MAX_NUM_F32_DPP (_vt+1), (_vt+1), (_vt+1), 0x00B1
+    R4_V_MAX_NUM_F32_DPP (_vt+1), (_vt+1), (_vt+1), 0x004E
+    R4_V_MAX_NUM_F32_DPP (_vt+1), (_vt+1), (_vt+1), 0x0164
+    R4_V_MAX_NUM_F32_DPP (_vt+1), (_vt+1), (_vt+1), 0x0168
+    R4_V_XOR_B32_E32     (_vt+2), R_IMM(16), (_vt+0)
     R4_V_LSHLREV_B32_E32 (_vt+2), R_IMM(2), (_vt+2)
     R4_DS_BPERMUTE_B32   (_vt+3), (_vt+2), (_vt+1)
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 (_vt+1), R_VSRC(_vt+1), (_vt+3)
-%assign _qstride (_qstride >> 1)
-%endrep
 
     ; d = amax / 127.0f -> _vt+4; inv_d = amax > 0 ? 127/amax : 0 -> _vt+2
     R4_V_MUL_F32_LIT     (_vt+4), 0x3C010204, (_vt+1)
@@ -53,17 +59,17 @@
     R4_V_MAX_NUM_F32_E32 (_vt+3), (_st+3), (_vt+3)
     R4_V_CVT_I32_F32_E32 (_vt+5), R_VSRC(_vt+3)
 
-    ; s = d * sum(q_f) -> _vt+6
+    ; s = d * sum(q_f) -> _vt+6 (4-step DPP + 1 bpermute instead of 5 bpermutes!)
     R4_V_MOV_B32_E32     (_vt+6), R_VSRC(_vt+3)
-%assign _qstride 16
-%rep 5
-    R4_V_XOR_B32_E32     (_vt+2), R_IMM(_qstride), (_vt+0)
+    R4_V_ADD_F32_DPP     (_vt+6), (_vt+6), (_vt+6), 0x00B1
+    R4_V_ADD_F32_DPP     (_vt+6), (_vt+6), (_vt+6), 0x004E
+    R4_V_ADD_F32_DPP     (_vt+6), (_vt+6), (_vt+6), 0x0164
+    R4_V_ADD_F32_DPP     (_vt+6), (_vt+6), (_vt+6), 0x0168
+    R4_V_XOR_B32_E32     (_vt+2), R_IMM(16), (_vt+0)
     R4_V_LSHLREV_B32_E32 (_vt+2), R_IMM(2), (_vt+2)
     R4_DS_BPERMUTE_B32   (_vt+7), (_vt+2), (_vt+6)
     R4_S_WAIT_DSCNT      0
     R4_V_ADD_F32_E32     (_vt+6), R_VSRC(_vt+6), (_vt+7)
-%assign _qstride (_qstride >> 1)
-%endrep
     R4_V_MUL_F32_E32     (_vt+6), R_VSRC(_vt+4), (_vt+6)
 
     ; Pack 4 bytes into lanes 0..7 -> _vt+8

@@ -38,7 +38,11 @@ default rel
 %define KSLOT_DF_GQA_Q8         0x30000
 %define KSLOT_DF_TOPK16_S1      0x34000
 %define KSLOT_DF_TOPK16_S2      0x38000
-%define KSLOT_CODE_SIZE         0x40000         ; 256 KiB (16 slots x 16 KiB)
+%define KSLOT_Q4K_WMMA_PF       0x3C000
+%define KSLOT_GQA_WMMA_PF       0x40000
+%define KSLOT_GQA_SPLITKV_S1    0x44000
+%define KSLOT_GQA_SPLITKV_S2    0x48000
+%define KSLOT_CODE_SIZE         0x4C000         ; 304 KiB (19 slots x 16 KiB)
 %define KSLOT_ARENA_SIZE        0x100000        ; 1 MiB
 %define KA_STRIDE               96
 
@@ -59,8 +63,10 @@ struc CBSlot
     .last_tok:      resd 1      ; next token to feed in DECODE
     .prompt_ptr:    resq 1      ; pointer to slot's prompt_ids buffer
     .df_synced:     resd 1      ; 1 iff DFlash-2 KV cache is synced for this slot
-    ._pad0:         resd 1
-    ._pad:          resq 2
+    .df_attempts:   resd 1      ; DFlash-2 verify rounds for this request
+    .df_acc:        resd 1      ; DFlash-2 accepted draft tokens
+    .df_dft:        resd 1      ; DFlash-2 drafted tokens
+    ._pad:          resq 1
 endstruc
 
 extern kfd_init
@@ -101,6 +107,7 @@ m_ctx:          db 'C:',0
 m_slots:        db 'S:',0
 m_ready:        db 'READY',10,0
 m_tok:          db 'T:',0
+m_spec:         db 'R:',0
 m_done:         db 'D:',0
 m_pf_ms:        db 'Prefill time (ms): ',0
 m_dec_tok:      db 'Decoded tokens: ',0
@@ -144,6 +151,10 @@ INCBIN_K bk_df_qk_rope_kv,    "build/k_df_qk_rope_kv.bin"
 INCBIN_K bk_df_gqa_q8,        "build/k_df_noncausal_gqa_q8.bin"
 INCBIN_K bk_df_topk16_s1,     "build/k_df_topk16_s1.bin"
 INCBIN_K bk_df_topk16_s2,     "build/k_df_topk16_s2.bin"
+INCBIN_K bk_q4k_wmma_pf,      "build/k_q4k_wmma_pf.bin"
+INCBIN_K bk_gqa_wmma_pf,      "build/k_gqa_wmma_pf.bin"
+INCBIN_K bk_gqa_splitkv_s1,   "build/k_gqa_splitkv_s1.bin"
+INCBIN_K bk_gqa_splitkv_s2,   "build/k_gqa_splitkv_s2.bin"
 
 section .bss
 align 16
@@ -159,13 +170,15 @@ ts_t0:          resq 2
 ts_t1:          resq 2
 ts_t2:          resq 2
 
-; Batch descriptors for current step (up to MG_MAX_B = 16 rows)
-b_tok_ids:      resd MG_MAX_B   ; token id per row
-b_row_slot:     resd MG_MAX_B   ; slot index per row
-b_row_is_out:   resd MG_MAX_B   ; 1 if row produces an output token
+; Batch descriptors for current step (up to MG_PF_CHUNK = 256 rows)
+b_tok_ids:      resd MG_PF_CHUNK ; token id per row
+b_row_slot:     resd MG_PF_CHUNK ; slot index per row
+b_row_is_out:   resd MG_PF_CHUNK ; 1 if row produces an output token
 
-; DFlash-2 runtime state
+; DFlash-2 & prefill runtime state
 g_save_taps:    resd 1          ; 1 => save target layers [2,14,26,38,50] inputs into ACT_TAPS
+g_is_prefill:   resd 1          ; 1 => pure prefill batch (BQ=8 Flash-GQA / Split-KV)
+g_is_df_verify: resd 1          ; 1 => single-slot B=16 DFlash-2 verify (Split-KV Flash-GQA!)
 cli_no_dflash:  resd 1          ; 1 if --no-dflash passed
 df_inp_ids:     resd DF_BLOCK_SIZE
 df_draft_ids:   resd DF_N_DRAFT
@@ -335,8 +348,8 @@ fail_exit:
 %endmacro
 
 ; dispatch_q4k_mm(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r10d=B)
-; Selects tightest R=4 double-buffered pipelined tier (B=1,2,4,8,16).
-; Grid: (M / 4) * 32 = M * 8 threads (M always multiple of 4).
+;   B <= 16 (decode & DFlash-2 verify): k_q4k_wmma_b16 (BN=64, BM=16, 5120 B LDS)
+;   B >  16 (prefill up to PF_C=256)  : k_q4k_wmma_pf  (BN=64, BM=64, 20480 B LDS)
 dispatch_q4k_mm:
     push rbx
     push r12
@@ -347,7 +360,7 @@ dispatch_q4k_mm:
     mov [r9+0x10],rdx
     mov [r9+0x18],ecx
     mov [r9+0x1C],r8d
-    mov [r9+0x20],r10d          ; B (1..16)
+    mov [r9+0x20],r10d          ; B (1..256)
     mov eax,r12d
     shl eax,2
     mov [r9+0x24],eax           ; y_stride_bytes = M * 4
@@ -357,8 +370,10 @@ dispatch_q4k_mm:
     mov [r9+0x28],eax
     mov dword [r9+0x2C],0
 
-    ; Use hardware WMMA Q4_K kernel for ALL B = 1..16 (100% bit-exact batch invariance
-    ; across all N=1..16, and saturates memory bandwidth for prefill, parallel decode, & DFlash-2!)
+    cmp r10d,MG_MAX_B
+    ja .use_pf
+
+    ; B <= 16: untouched hardware WMMA Q4_K decode/verify kernel (0% decode regression!)
     mov rdi,[g_code_vram]
     add rdi,KSLOT_Q4K_WMMA_B16
     mov rsi,r9
@@ -366,6 +381,23 @@ dispatch_q4k_mm:
     shl edx,1                   ; (M / 64) * 128 = M * 2
     mov ecx,128
     mov r8d,5120
+    mov r9d,1
+    call kfd_enqueue
+    pop r12
+    pop rbx
+    ret
+
+.use_pf:
+    ; B > 16: shape-optimized BM=32 x BN=128 (block_x=128, 1x4 waves, 10240B LDS) WMMA prefill!
+    lea eax,[r10d + 31]
+    shr eax,5                   ; n_btiles = ceil(B / 32)
+    mov edx,r12d
+    imul edx,eax                ; grid_x = (M / 128) * n_btiles * 128 = M * n_btiles
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_Q4K_WMMA_PF
+    mov rsi,r9
+    mov ecx,128
+    mov r8d,10240
     mov r9d,1
     call kfd_enqueue
     pop r12
@@ -469,6 +501,16 @@ muse_forward_cb:
     ENQ_REG KSLOT_QK_NORM_ROPE_KV, eax, 32, 0, 1
 
     ; 3c. Multi-Slot GQA SDPA (F16 KV) + Sigmoid Gate + inline Q8_1
+    ;   - Single-slot B=16 DFlash-2 verify (g_is_df_verify != 0): Split-KV BQ=8 Flash-GQA!
+    ;     (8x KV DRAM reuse + up to 128 WGs across CUs -> ~2x 16K-128K decode!)
+    ;   - Prefill (g_is_prefill != 0): Split-KV (n_splits=4) on global layers >= 4096,
+    ;     else single-pass BQ=8 cooperative k_gqa_wmma_pf!
+    ;   - Multi-slot / B=1 decode (both 0): untouched k_gqa_gate_q8!
+    cmp dword [g_is_df_verify],0
+    jne .gqa_df_verify
+    cmp dword [g_is_prefill],0
+    jne .gqa_pf_dispatch
+
     ALLOC_KA r9
     lea rax,[r15 + ACT_ATTN_Q8]
     mov [r9+0x00],rax
@@ -489,9 +531,155 @@ muse_forward_cb:
     mov edx,MG_SWA_SLOT_BYTES
 .sb_set2:
     mov [r9+0x2C],edx
+    mov [r9+0x30],r12d
+    mov dword [r9+0x34],0
     mov eax,r12d
-    shl eax,10                  ; B * 32 * 32
+    shl eax,10                  ; B * 32 * 32 (decode: untouched k_gqa_gate_q8!)
     ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
+    jmp .gqa_done
+
+.gqa_df_verify:
+    ; Single-slot B=16 contiguous verify:
+    ;   - pos0 < 512: k_gqa_gate_q8 (0 merge overhead + 100% bit-exact CB parity on short prompts!)
+    ;   - pos0 >= 512: WMMA BQ=8 + XOR-swizzle + Split-KV (n_splits = 8/16/32 -> ~2x 16K-128K decode!)
+    mov rax,[g_arena]
+    mov eax,[rax + ARENA_ROW_META]  ; pos0
+    cmp eax,512
+    jb .gqa_use_scalar_dec
+    mov ecx,3                   ; n_splits = 8 (32 WGs) for SWA >= 512 or global 512..1023
+    cmp dword [rbp + MGLayer.is_swa],0
+    jne .gqa_do_splitkv
+    cmp eax,1024
+    jb .gqa_do_splitkv
+    mov ecx,4                   ; n_splits = 16 (64 WGs) for global 1024..8191
+    cmp eax,8192
+    jb .gqa_do_splitkv
+    mov ecx,5                   ; n_splits = 32 (128 WGs, 2 WGs/CU!) for global >= 8192
+    jmp .gqa_do_splitkv
+
+.gqa_use_scalar_dec:
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_ATTN_Q8]
+    mov [r9+0x00],rax
+    lea rax,[r15 + ACT_QKVG]
+    mov [r9+0x08],rax
+    mov rax,[rbp + MGLayer.k_cache]
+    mov [r9+0x10],rax
+    mov rax,[rbp + MGLayer.v_cache]
+    mov [r9+0x18],rax
+    mov rax,[g_arena]
+    add rax,ARENA_ROW_META
+    mov [r9+0x20],rax
+    mov eax,[rbp + MGLayer.is_swa]
+    mov [r9+0x28],eax
+    mov edx,MG_FULL_SLOT_BYTES
+    test eax,eax
+    jz .sb_set_sdec
+    mov edx,MG_SWA_SLOT_BYTES
+.sb_set_sdec:
+    mov [r9+0x2C],edx
+    mov [r9+0x30],r12d
+    mov dword [r9+0x34],0
+    mov eax,r12d
+    shl eax,10
+    ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
+    jmp .gqa_done
+
+.gqa_pf_dispatch:
+    ; Global prefill at max_pos >= 4096 uses Split-KV (n_splits=4) to kill causal stragglers!
+    cmp dword [rbp + MGLayer.is_swa],0
+    jne .gqa_use_wmma_pf
+    mov rax,[g_arena]
+    mov ecx,r12d
+    dec ecx
+    mov eax,[rax + ARENA_ROW_META + rcx*8] ; max_pos in chunk
+    cmp eax,4096
+    jb .gqa_use_wmma_pf
+    mov ecx,2                   ; log2_splits = 2 (n_splits = 4; O_part <= 32 MiB)
+
+.gqa_do_splitkv:
+    ; ecx = log2_splits (1..5), r12d = B; scratch O_part = ACT_FFN_GU, ml_part = ACT_FFN_GU + 64 MiB
+    push rcx                    ; save log2_splits across Stage 1 enqueue
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_FFN_GU]
+    mov [r9+0x00],rax           ; O_part
+    lea rax,[r15 + ACT_QKVG]
+    mov [r9+0x08],rax           ; qkvg
+    mov rax,[rbp + MGLayer.k_cache]
+    mov [r9+0x10],rax
+    mov rax,[rbp + MGLayer.v_cache]
+    mov [r9+0x18],rax
+    mov rax,[g_arena]
+    add rax,ARENA_ROW_META
+    mov [r9+0x20],rax
+    mov eax,[rbp + MGLayer.is_swa]
+    mov [r9+0x28],eax
+    mov edx,MG_FULL_SLOT_BYTES
+    test eax,eax
+    jz .sb_set_skv
+    mov edx,MG_SWA_SLOT_BYTES
+.sb_set_skv:
+    mov [r9+0x2C],edx
+    mov [r9+0x30],r12d          ; B
+    mov [r9+0x34],ecx           ; log2_splits
+    lea rax,[r15 + ACT_FFN_GU + 0x4000000]
+    mov [r9+0x38],rax           ; ml_part
+    mov eax,r12d
+    add eax,7
+    shr eax,3                   ; n_rtiles = ceil(B / 8)
+    shl eax,9                   ; n_rtiles * 2 * 256
+    shl eax,cl                  ; * n_splits
+    ENQ_REG KSLOT_GQA_SPLITKV_S1, eax, 256, 16384, 1
+
+.gqa_do_splitkv_s2:
+    pop rcx
+    mov edx,1
+    shl edx,cl                  ; edx = n_splits
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_ATTN_Q8]
+    mov [r9+0x00],rax           ; out_q8
+    lea rax,[r15 + ACT_QKVG]
+    mov [r9+0x08],rax           ; qkvg
+    lea rax,[r15 + ACT_FFN_GU]
+    mov [r9+0x10],rax           ; O_part
+    lea rax,[r15 + ACT_FFN_GU + 0x4000000]
+    mov [r9+0x18],rax           ; ml_part
+    mov [r9+0x20],r12d          ; B
+    mov [r9+0x24],edx           ; n_splits
+    mov eax,r12d
+    shl eax,12                  ; B * 32 * 128
+    ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    jmp .gqa_done
+
+.gqa_use_wmma_pf:
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_ATTN_Q8]
+    mov [r9+0x00],rax
+    lea rax,[r15 + ACT_QKVG]
+    mov [r9+0x08],rax
+    mov rax,[rbp + MGLayer.k_cache]
+    mov [r9+0x10],rax
+    mov rax,[rbp + MGLayer.v_cache]
+    mov [r9+0x18],rax
+    mov rax,[g_arena]
+    add rax,ARENA_ROW_META
+    mov [r9+0x20],rax
+    mov eax,[rbp + MGLayer.is_swa]
+    mov [r9+0x28],eax
+    mov edx,MG_FULL_SLOT_BYTES
+    test eax,eax
+    jz .sb_set_pf
+    mov edx,MG_SWA_SLOT_BYTES
+.sb_set_pf:
+    mov [r9+0x2C],edx
+    mov [r9+0x30],r12d
+    mov dword [r9+0x34],0
+    mov eax,r12d
+    add eax,7
+    shr eax,3                   ; n_rtiles = ceil(B / 8)
+    shl eax,9                   ; n_rtiles * 2 * 256 (8-wave BQ=8 cooperative Flash-GQA!)
+    ENQ_REG KSLOT_GQA_WMMA_PF, eax, 256, 16384, 1
+.gqa_done:
 
     ; 3d. O_proj (6656 x 4096)
     lea rdi,[r15 + ACT_SUB]
@@ -535,8 +723,8 @@ muse_forward_cb:
     lea rax,[r15 + ACT_FFN_GU]
     mov [r9+0x08],rax
     mov eax,r12d
-    shl eax,15                  ; B * 1024 * 32
-    ENQ_REG KSLOT_SWIGLU_Q8, eax, 32, 0, 1
+    imul eax,eax,78 * 256       ; B * 78 * 256 (exact 8-wave SwiGLU, 0% empty WGs!)
+    ENQ_REG KSLOT_SWIGLU_Q8, eax, 256, 0, 1
 
     ; 3h. FFN Down (6656 x 19968)
     lea rdi,[r15 + ACT_SUB]
@@ -582,19 +770,19 @@ muse_forward_cb:
     je .tap4
     jmp .tap_set
 .tap0:
-    lea rax,[r15 + ACT_TAPS + 0 * 425984]
+    lea rax,[r15 + ACT_TAPS + 0 * MG_TAP_STRIDE]
     jmp .tap_set
 .tap1:
-    lea rax,[r15 + ACT_TAPS + 1 * 425984]
+    lea rax,[r15 + ACT_TAPS + 1 * MG_TAP_STRIDE]
     jmp .tap_set
 .tap2:
-    lea rax,[r15 + ACT_TAPS + 2 * 425984]
+    lea rax,[r15 + ACT_TAPS + 2 * MG_TAP_STRIDE]
     jmp .tap_set
 .tap3:
-    lea rax,[r15 + ACT_TAPS + 3 * 425984]
+    lea rax,[r15 + ACT_TAPS + 3 * MG_TAP_STRIDE]
     jmp .tap_set
 .tap4:
-    lea rax,[r15 + ACT_TAPS + 4 * 425984]
+    lea rax,[r15 + ACT_TAPS + 4 * MG_TAP_STRIDE]
 .tap_set:
     mov [r9+0x28],rax
     mov eax,r12d
@@ -648,7 +836,12 @@ muse_forward_cb:
     jmp .sync_only
 
 .lm_multi:
-    ; Multiple output rows (parallel decode / DFlash-2 verify!):
+    ; If B > MG_MAX_B (prefill batch with >=2 finishing/decode slots), ACT_DF_LOGITS only
+    ; holds 16 rows, so dispatch exact B=1 LM head per active output row (at most 16 slots!).
+    cmp r12d,MG_MAX_B
+    ja .lm_multi_b1
+
+    ; Multiple output rows (B <= 16: parallel decode / DFlash-2 verify!):
     ; Hardware WMMA LM head (202048 x 6656) -> ACT_DF_LOGITS + 2-stage topk16 argmax!
     lea rdi,[r15 + ACT_DF_LOGITS]
     mov rsi,[g_output_w]
@@ -684,6 +877,50 @@ muse_forward_cb:
     mov eax,r12d
     shl eax,8                   ; B * 256
     ENQ_REG KSLOT_DF_TOPK16_S2, eax, 256, 10240, 1
+    jmp .sync_only
+
+.lm_multi_b1:
+    xor ebx,ebx                 ; row r = 0..B-1
+.lm_b1_lp:
+    cmp ebx,r12d
+    jae .sync_only
+    cmp dword [b_row_is_out + rbx*4],0
+    je .lm_b1_next
+    mov eax,ebx
+    imul rax,rax,MG_D_Q8_BYTES
+    lea rdx,[r15 + ACT_X_Q8 + rax]
+
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_LM_PVAL]
+    mov [r9+0x00],rax
+    lea rax,[r15 + ACT_LM_PID]
+    mov [r9+0x08],rax
+    mov rax,[g_output_w]
+    mov [r9+0x10],rax
+    mov [r9+0x18],rdx
+    mov qword [r9+0x20],0
+    mov eax,MG_LMHEAD_WGS * 32
+    ENQ_REG KSLOT_LMHEAD_ARGMAX, eax, 32, 0, 1
+
+    ALLOC_KA r9
+    mov rbp,[g_arena]
+    mov eax,ebx
+    shl eax,2
+    lea rcx,[rbp + ARENA_OUT_IDS + rax]
+    mov [r9+0x00],rcx
+    lea rcx,[rbp + ARENA_OUT_VALS + rax]
+    mov [r9+0x08],rcx
+    lea rax,[r15 + ACT_LM_PVAL]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_LM_PID]
+    mov [r9+0x18],rax
+    mov dword [r9+0x20],MG_LMHEAD_WGS
+    mov dword [r9+0x24],0
+    mov eax,32
+    ENQ_REG KSLOT_ARGMAX_PARTIALS, eax, 32, 0, 1
+.lm_b1_next:
+    inc ebx
+    jmp .lm_b1_lp
 
 .sync_only:
     call kfd_kick
@@ -691,9 +928,11 @@ muse_forward_cb:
     test rax,rax
     js fatal_sync
 
-    ; If multi-row LM head ran, copy top-1 cand[b, 0] -> ARENA_OUT_IDS[b]
+    ; If B<=16 multi-row WMMA LM head ran, copy top-1 cand[b, 0] -> ARENA_OUT_IDS[b]
     cmp r13d,1
     jbe .fwd_ret
+    cmp r12d,MG_MAX_B
+    ja .fwd_ret
     mov rbx,[g_arena]
     xor ecx,ecx
 .cp_top1:
@@ -1086,8 +1325,8 @@ dflash_draft_block:
     mov [r9+0x00],rax
     lea rax,[r15 + ACT_FFN_GU]
     mov [r9+0x08],rax
-    mov eax,DF_BLOCK_SIZE * 1024 * 32
-    ENQ_REG KSLOT_SWIGLU_Q8, eax, 32, 0, 1
+    mov eax,DF_BLOCK_SIZE * 78 * 256
+    ENQ_REG KSLOT_SWIGLU_Q8, eax, 256, 0, 1
 
     ; 3n. FFN Down (6656 x 19968) -> ACT_SUB
     lea rdi,[r15 + ACT_SUB]
@@ -1231,6 +1470,35 @@ cb_emit_tok:
     pop r12
     ret
 
+; emit_spec(rdi = CBSlot* slot) -> "R:<rid>:<att>:<acc>:<dft>\n" iff df_attempts > 0
+cb_emit_spec:
+    mov eax,[rdi+CBSlot.df_attempts]
+    test eax,eax
+    jz .ret_spec
+    push r12
+    mov r12,rdi
+    lea rdi,[m_spec]
+    call kfd_print_str
+    mov edi,[r12+CBSlot.req_id]
+    call print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,[r12+CBSlot.df_attempts]
+    call print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,[r12+CBSlot.df_acc]
+    call print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,[r12+CBSlot.df_dft]
+    call print_hex32
+    lea rdi,[m_nl]
+    call kfd_print_str
+    pop r12
+.ret_spec:
+    ret
+
 ; emit_done(edi = req_id, esi = emitted_count) -> "D:<hex8>:<hex8>\n"
 cb_emit_done:
     push r12
@@ -1357,6 +1625,9 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.pos],0
     mov dword [rbp+CBSlot.emitted],0
     mov dword [rbp+CBSlot.last_tok],0
+    mov dword [rbp+CBSlot.df_attempts],0
+    mov dword [rbp+CBSlot.df_acc],0
+    mov dword [rbp+CBSlot.df_dft],0
     inc dword [cb_active]
     jmp .poll_again
 
@@ -1568,6 +1839,7 @@ run_cb_server:
     jmp .df_fill_v
 .df_fill_done:
     mov dword [g_save_taps],1
+    mov dword [g_is_df_verify],1
     push rcx
     push rbp
     mov edi,DF_BLOCK_SIZE
@@ -1576,6 +1848,7 @@ run_cb_server:
     call muse_forward_cb
     pop rbp
     pop rcx
+    mov dword [g_is_df_verify],0
     mov dword [g_save_taps],0
 
     ; Count n_accept (0..15): consecutive matches out_ids[k] == df_draft_ids[k]
@@ -1591,6 +1864,9 @@ run_cb_server:
     inc r12d
     jmp .df_chk_acc
 .df_acc_done:
+    inc dword [rbp+CBSlot.df_attempts]
+    add [rbp+CBSlot.df_acc],r12d
+    add dword [rbp+CBSlot.df_dft],DF_N_DRAFT
     ; n_emit_max = n_accept + 1 (out_ids[0 .. n_accept] are ALL exact target tokens!)
     ; Inject taps for the accepted positions 0..n_accept into DFlash-2 KV cache!
     ; (ARENA_ROW_META[0..n_accept] still holds exact {pos+k, slot}!)
@@ -1638,6 +1914,8 @@ run_cb_server:
     jmp .df_emit_lp
 
 .df_finish_solo:
+    mov rdi,rbp
+    call cb_emit_spec
     mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
@@ -1656,13 +1934,14 @@ run_cb_server:
     mov r15,[g_arena]
     add r15,ARENA_ROW_META      ; r15 = row_meta ptr
 
-    ; Pass 1: PREFILL slots (chunked up to MG_MAX_B)
+    ; Pass 1: PREFILL slots (chunked up to MG_PF_CHUNK = 256)
+    mov dword [g_save_taps],0
     xor ecx,ecx
     lea rbp,[cb_slots]
 .add_pf:
     cmp ecx,MG_MAX_SLOTS
     jae .pf_added
-    cmp r12d,MG_MAX_B
+    cmp r12d,MG_PF_CHUNK
     jae .pf_added
     cmp dword [rbp+CBSlot.state],SLOT_PREFILL
     jne .next_pf
@@ -1670,7 +1949,7 @@ run_cb_server:
     mov eax,[rbp+CBSlot.n_prompt]
     mov edx,[rbp+CBSlot.pf_pos]
     sub eax,edx                 ; rem prompt tokens
-    mov ebx,MG_MAX_B
+    mov ebx,MG_PF_CHUNK
     sub ebx,r12d                ; free rows in this batch
     cmp eax,ebx
     jbe .pf_take
@@ -1706,13 +1985,31 @@ run_cb_server:
     add edx,eax
     mov [rbp+CBSlot.pf_pos],edx
     mov [rbp+CBSlot.pos],edx
+    ; Only save/inject DFlash-2 taps for prompt chunks within the last 2048 tokens (SWA-2048!)
+    cmp dword [g_df_enabled],0
+    je .next_pf
+    lea r8d,[edx + 2048]
+    cmp r8d,[rbp+CBSlot.n_prompt]
+    jb .next_pf
+    mov dword [g_save_taps],1
 .next_pf:
     add rbp,CBSlot_size
     inc ecx
     jmp .add_pf
 .pf_added:
+    ; Pure Prefill-First batch invariance: if any prefill tokens were packed (r12d > 0),
+    ; run a pure prefill batch with k_gqa_wmma_pf (never mix decode tokens into prefill!).
+    ; Otherwise run a pure decode batch (up to MG_MAX_B = 16) with untouched k_gqa_gate_q8!
+    test r12d,r12d
+    jz .pure_decode
+    mov dword [g_is_prefill],1
+    jmp .dec_added
 
-    ; Pass 2: DECODE slots (parallel decode!)
+.pure_decode:
+    mov dword [g_is_prefill],0
+    mov eax,[g_df_enabled]
+    mov [g_save_taps],eax
+    ; Pass 2: DECODE slots (parallel decode, up to MG_MAX_B = 16!)
     xor ecx,ecx                 ; slot idx
     lea rbp,[cb_slots]
 .add_dec:
@@ -1740,15 +2037,16 @@ run_cb_server:
 .dec_added:
 
     ; Execute ONE fused GPU step across all B rows!
-    mov eax,[g_df_enabled]
-    mov [g_save_taps],eax
+    ; (g_save_taps was already gated on last 2048 prompt tokens in .pf_slot_upd, or set for decode!)
     mov edi,r12d                ; B
     mov esi,r13d                ; n_lm_rows
     mov edx,r14d                ; single_lm_row
     call muse_forward_cb
+    mov eax,[g_save_taps]
     mov dword [g_save_taps],0
-    cmp dword [g_df_enabled],0
-    je .skip_cb_inj
+    mov dword [g_is_prefill],0
+    test eax,eax
+    jz .skip_cb_inj
     mov edi,r12d
     call dflash_inject_taps
 .skip_cb_inj:
@@ -1802,6 +2100,10 @@ run_cb_server:
     jmp .commit_next
 
 .finish_slot:
+    mov rdi,rbp
+    push rbx
+    call cb_emit_spec
+    pop rbx
     mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
@@ -1847,9 +2149,9 @@ run_cli_request:
     mov eax,r12d
     sub eax,ebx
     mov ecx,eax
-    cmp ecx,MG_MAX_B
+    cmp ecx,MG_PF_CHUNK
     jbe .pf_fill
-    mov ecx,MG_MAX_B
+    mov ecx,MG_PF_CHUNK
 .pf_fill:
     ; Fill b_tok_ids[0..ecx-1] and ARENA_ROW_META[0..ecx-1] = {ebx+k, slot=0}
     mov rbp,[g_arena]
@@ -1879,12 +2181,14 @@ run_cli_request:
     cmp edx,r12d
     je .pf_final
     ; Intermediate chunk: want 0 lm rows
+    mov dword [g_is_prefill],1
     mov edi,ecx
     xor esi,esi
     xor edx,edx
     push rcx
     call muse_forward_cb
     pop rcx
+    mov dword [g_is_prefill],0
     cmp dword [g_save_taps],0
     je .pf_next_chk
     push rcx
@@ -1898,6 +2202,7 @@ run_cli_request:
 
 .pf_final:
     ; Final chunk: want 1 lm row at index (ecx - 1)
+    mov dword [g_is_prefill],1
     mov edi,ecx
     mov esi,1
     lea edx,[ecx - 1]
@@ -1906,6 +2211,7 @@ run_cli_request:
     call muse_forward_cb
     pop rdx
     pop rcx
+    mov dword [g_is_prefill],0
     mov rax,[g_arena]
     mov r14d,[rax + ARENA_OUT_IDS + rdx*4]
     cmp dword [g_save_taps],0
@@ -1981,11 +2287,14 @@ run_cli_request:
     jmp .cli_df_fill
 .cli_df_run:
     mov dword [g_save_taps],1
+    mov dword [g_is_df_verify],1
     mov edi,DF_BLOCK_SIZE
     mov esi,DF_BLOCK_SIZE
     xor edx,edx
     call muse_forward_cb
+    mov dword [g_is_df_verify],0
     mov dword [g_save_taps],0
+    mov dword [g_is_prefill],0
 
     ; 3. Count n_accept (0..15)
     mov rbp,[g_arena]
@@ -2236,6 +2545,10 @@ _start:
     COPY_K KSLOT_DF_GQA_Q8,         bk_df_gqa_q8
     COPY_K KSLOT_DF_TOPK16_S1,      bk_df_topk16_s1
     COPY_K KSLOT_DF_TOPK16_S2,      bk_df_topk16_s2
+    COPY_K KSLOT_Q4K_WMMA_PF,       bk_q4k_wmma_pf
+    COPY_K KSLOT_GQA_WMMA_PF,       bk_gqa_wmma_pf
+    COPY_K KSLOT_GQA_SPLITKV_S1,    bk_gqa_splitkv_s1
+    COPY_K KSLOT_GQA_SPLITKV_S2,    bk_gqa_splitkv_s2
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
@@ -2280,14 +2593,25 @@ _start:
     test rax,rax
     js .e_ids
     mov r14,rax
+    xor r12,r12                 ; total bytes read (loop until EOF for >64 KiB pipes/files!)
+    mov r13,MG_MAX_TOTAL * 4
+.cli_read_lp:
+    cmp r12,r13
+    jae .cli_read_done
     mov edi,r14d
-    lea rsi,[prompt_ids]
-    mov edx,MG_MAX_TOTAL * 4
+    lea rsi,[prompt_ids + r12]
+    mov rdx,r13
+    sub rdx,r12
     mov eax,SYS_read
     syscall
     test rax,rax
-    jle .e_ids
-    mov r12,rax
+    js .e_ids
+    jz .cli_read_done
+    add r12,rax
+    jmp .cli_read_lp
+.cli_read_done:
+    test r12,r12
+    jz .e_ids
     shr r12,2
     mov edi,r14d
     mov eax,SYS_close
