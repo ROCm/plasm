@@ -14,7 +14,9 @@
 #define REQ_STATE_DECODING   3u
 #define REQ_STATE_FINISHED   4u
 #define REQ_FLAG_PREEMPTED   1u
+#ifndef SCHED_MAX_REQS
 #define SCHED_MAX_REQS       128u
+#endif
 
 typedef struct {
     uint32_t *free_stack;
@@ -116,12 +118,12 @@ extern int32_t  sched_preempt_req(Scheduler *s, uint32_t slot);
 
 extern uint32_t sched_decode_cap, sched_mixed_budget;
 
-enum { NP = 2048, NODES = 1024, HASH = 2048, MR = 20, MPR = 256 };
+enum { NP = 2048, NODES = 1024, HASH = 2048, MR = 20, SLOTS = SCHED_MAX_REQS == 512 ? 512 : MR, MPR = 256 };
 static KvPool full_pool, swa_pool;
 static uint8_t full_arena[NP * 6], swa_arena[NP * 6], radix_arena[NODES * 132 + HASH * 16];
 static RadixTree radix;
-static SchedReq reqs[MR];
-static uint32_t bt_full[MR * MPR], bt_swa[MR * MPR], toks[MR + 1][4096];
+static SchedReq reqs[SLOTS];
+static uint32_t bt_full[SLOTS * MPR], bt_swa[SLOTS * MPR], toks[SLOTS + 1][4096];
 static uint64_t tok_meta[4096];
 static AttnTileDesc tiles[8192];
 static SchedBatch batch;
@@ -133,11 +135,11 @@ static void setup(void) {
     kv_pool_init(&swa_pool, NP, swa_arena);
     assert(radix_init(&radix, NODES, HASH, radix_arena, &full_pool, &swa_pool) == 0);
     SchedConfig cfg = { .reqs = reqs, .bt_full = bt_full, .bt_swa = bt_swa, .full_pool = &full_pool,
-                        .swa_pool = &swa_pool, .radix = &radix, .max_reqs = MR, .max_pages_req = MPR,
+                        .swa_pool = &swa_pool, .radix = &radix, .max_reqs = SLOTS, .max_pages_req = MPR,
                         .token_budget = 1024, .default_draft_b = 6 };
     assert(sched_init(&sched, &cfg) == 0);
     batch.tok_meta_ptr = tok_meta; batch.attn_tiles_ptr = tiles;
-    for (uint32_t r = 0; r <= MR; ++r) for (uint32_t i = 0; i < 4096; ++i) toks[r][i] = 1000u * (r + 1) + i;
+    for (uint32_t r = 0; r <= SLOTS; ++r) for (uint32_t i = 0; i < 4096; ++i) toks[r][i] = 1000u * (r + 1) + i;
 }
 
 static void complete_all(void) {
@@ -202,12 +204,63 @@ static void test_mixed_budget(uint32_t mixed) {
     printf("PASS: test_mixed_budget(%u) (first chunk %u rows next to 2 decoders)\n", mixed, want - 12);
 }
 
+#if SCHED_MAX_REQS == 512
+extern uint32_t sched_build_batch_rr(Scheduler *, SchedBatch *, uint32_t *, uint32_t);
+
+/* Fill all three batch arrays, then visit all slots twice across the ring boundary. */
+static void test_512_rr(void) {
+    uint32_t offsets[SLOTS + 2], lens[SLOTS + 1], cursor = SLOTS - 3;
+    setup();
+    offsets[SLOTS + 1] = lens[SLOTS] = UINT32_MAX;
+    batch.q_offsets_ptr = offsets;
+    batch.seq_lens_ptr = lens;
+    sched_decode_cap = 96;
+    sched_mixed_budget = 0;
+    for (uint32_t r = 0; r < SLOTS; ++r)
+        assert(sched_submit_req(&sched, r + 1, toks[r], 2, 64, 6) == (int32_t)r);
+    assert(sched_submit_req(&sched, SLOTS + 1, toks[SLOTS], 2, 64, 6) < 0);
+    assert(sched_build_batch(&sched, &batch) == 1024);
+    assert(batch.n_prefill_reqs == SLOTS && !batch.n_decode_reqs);
+    for (uint32_t r = 0; r < SLOTS; ++r) {
+        assert(batch.req_slots[r] == r && batch.req_tok_count[r] == 2);
+        assert(batch.req_tok_start[r] == 2*r && offsets[r] == 2*r && lens[r] == 2);
+    }
+    assert(offsets[SLOTS] == 1024 && offsets[SLOTS+1] == UINT32_MAX && lens[SLOTS] == UINT32_MAX);
+    complete_all();
+    for (uint32_t turn = 0; turn < 2; ++turn) {
+        for (uint32_t i = 0; i < SLOTS/16; ++i) {
+            uint32_t first = cursor;
+            assert(sched_build_batch_rr(&sched, &batch, &cursor, 0) == 96);
+            assert(batch.n_decode_reqs == 16 && !batch.n_prefill_reqs && offsets[16] == 96);
+            for (uint32_t j = 0; j < 16; ++j) {
+                assert(batch.req_slots[j] == (first + j) % SLOTS);
+                assert(batch.req_tok_count[j] == 6 && batch.req_tok_start[j] == 6*j);
+                assert(offsets[j] == 6*j && lens[j] == 8 + turn);
+            }
+            assert(cursor == (first + 16) % SLOTS);
+            complete_all();
+        }
+        assert(cursor == SLOTS - 3);
+    }
+    /* A clipped tail is local to this dispatch. */
+    sched_decode_cap = 94;
+    assert(sched_build_batch_rr(&sched, &batch, &cursor, 4) == 94);
+    assert(batch.n_decode_reqs == 16 && batch.req_tok_count[15] == 4);
+    assert(reqs[batch.req_slots[15]].draft_b == 6 && cursor == 13);
+    complete_all();
+    puts("SCHED_512_RR_OK");
+}
+#endif
+
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
     test_decode_cap(0);
     test_decode_cap(96);
     test_mixed_budget(0);
     test_mixed_budget(256);
+#if SCHED_MAX_REQS == 512
+    test_512_rr();
+#endif
     sched_decode_cap = sched_mixed_budget = 0;
     printf("ALL_TEST_SCHEDULER_BIG_PASS\n");
     return 0;
