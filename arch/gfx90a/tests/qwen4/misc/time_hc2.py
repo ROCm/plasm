@@ -5,9 +5,9 @@
     python3 time_hc2.py build      -> jobs/hc2_time/job.bin
     (host) KTEST_VRAM=1 PLASM_PROF=1 arch/gfx90a/tests/ktest/ktest_remote.sh <dir>/jobs/hc2_time
     python3 ../../../ktest/ktime.py jobs/hc2_time/plasm_prof.bin
-Engine-realistic: NSET (env HC2_NSET, default 64) distinct weight sets (W_down 2.26 MB + W_up 2.2 MB each,
-NSET*4.5 MB > 256 MB MALL), so every chain reads its weights from HBM as the
-engine does (81 distinct layers' weights per step). Activations rotate over
+Engine-realistic: NSET (env HC2_NSET, default 64) distinct weight sets
+(W_down 2.26 MB + W_up 2.2 MB each). The default pool exceeds L2 capacity
+so successive chains stream weights from HBM. Activations rotate over
 8 sets. Each kernel is launched once per chain (outputs feed the next kernel).
 ktime rows in order: comb_norm, k8192, up_mix (old) / dn_b4, up_mix2 (new).
 """

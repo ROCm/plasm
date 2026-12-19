@@ -7,7 +7,7 @@ at engine shapes (M = 512, K = 2048, B = 4, x stride 2560, y stride 2048).
     (host) KTEST_VRAM=1 PLASM_PROF=1 arch/gfx90a/tests/ktest/ktest_remote.sh <...>/jobs/tshexp
     python3 ../../../ktest/ktime.py jobs/tshexp/plasm_prof.bin
 
-One 320 MB weight pool (> 256 MB MALL); every launch takes the next 1.18 MB region
+One 320 MB weight pool (larger than L2); every launch takes the next 1.18 MB region
 (gate + up / K + V of one layer), so weights come from HBM as in the engine.
 Rows in ktime: fast (grid 8192: gate, up, K, V), swiglu (grid 2048), fused (16384, block
 1024), dual (16384, block 64).

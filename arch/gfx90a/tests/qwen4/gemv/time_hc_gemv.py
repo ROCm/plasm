@@ -6,7 +6,7 @@ engine shapes (perf pass, notes/perf_hc.md).
     python3 ../../../ktest/ktime.py jobs/hcg_time/plasm_prof.bin
 
 One 286 MB weight pool (= the 248320 x 2048 Q4_0 LM head; zeros, content does
-not matter for time). The B4 head streams all of it (> 256 MB MALL, so every
+not matter for time). The B4 head streams all of it (larger than L2, so every
 pass is cold); B1 heads and GEMVs rotate over disjoint regions of it.
 what = comma list of lmh4, lmh1, gemv (default all). Rows per binary (old
 first if old_dir): kernel blob offset + grid.

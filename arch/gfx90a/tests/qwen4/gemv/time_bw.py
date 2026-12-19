@@ -11,7 +11,7 @@ grid_mode (launch of that binary):
            'sk'   = grid M*256, block 256, lds 16  (k_gemv_q5k_sk)
       q4f: 'v4'   = grid ceil(M*K/8192)*64, block 64 (k_gemv_q4_0_b4_fast)
            'lx'   = grid ceil(M*K/32768)*256, block 256, lds 20480 (k_gemv_q4_0_b4_lx)
-One 300 MB weight pool (> 256 MB MALL; content zero, it does not change the
+One 300 MB weight pool (larger than L2; content zero, it does not change the
 time). Each launch takes the next disjoint region of the pool, so the weights
 come from HBM as in the engine. Rows of ktime.py: per binary and shape (blob offset), in the shape order above.
 """

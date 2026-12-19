@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""df_pack.py - DFlash2 drafter (RadixArk Qwen4-35B-A3B-Dflash2) for the gfx950 engine.
+"""df_pack.py - DFlash2 drafter (RadixArk Qwen4-35B-A3B-Dflash2) for the gfx90a engine.
 
   python3 df_pack.py pack <model.safetensors> <out.bin>   -> packed blob (Q8_0 g32, as gfx1201)
-  python3 df_pack.py ref  <out.bin> <dir>                  -> fixed inputs + reference outputs
 
 Blob (all offsets from file start, 256-B aligned):
   header 4096 B: +0 magic "DF2G950\\0", +8 u32 version 1, +12 u32 n_off 68,

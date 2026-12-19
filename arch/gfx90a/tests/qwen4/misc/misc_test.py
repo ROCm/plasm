@@ -1,4 +1,4 @@
-"""misc_test.py - GPU tests (ktest) of the gfx950 qwen4 "misc" kernel group.
+"""misc_test.py - GPU tests (ktest) of the gfx90a qwen4 "misc" kernel group.
 
     python3 misc_test.py build [group]   -> jobs/misc_<group>/job.bin
     (host) arch/gfx90a/tests/ktest/ktest_remote.sh jobs/misc_<group>
@@ -601,7 +601,7 @@ def t_moe_dedup_b6(t, rng):
 
 
 def t_router_select_dedup_b4(t, rng):
-    """Fused router + dedup (gfx950): B tokens, B6 dedup layout (4-bit nibbles, 48 entries)."""
+    """Fused router + dedup (gfx90a): B tokens, B6 dedup layout (4-bit nibbles, 48 entries)."""
     name = "k_router_select_dedup_b4"
     base = router_logits(rng, "random")
     for case, extra in [

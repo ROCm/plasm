@@ -1,6 +1,7 @@
-"""k_gqa_gate_fast -DLONG (Q4_MAX_SEQ = 8192 builds): correctness + timing jobs.
+"""k_gqa_gate_fast -DLONG (standalone dense attention): correctness + timing jobs.
 
-    python3 -I gqa_long_test.py build check|time      (in the dev container, after make MAX_SEQ=8192)
+    make -C arch/gfx90a/engines/qwen4 build/k_gqa_gate_fast.bin build/k_gqa_gate_fast_long.bin
+    python3 -I gqa_long_test.py build check|time
     ktest_remote.sh jobs/gqal_<x>                      (host; time: KTEST_VRAM=1 PLASM_PROF=1)
     python3 -I gqa_long_test.py check check
     python3 -I gqa_long_test.py prof jobs/gqal_time/plasm_prof.bin
@@ -21,6 +22,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
+from ktime import read_profile
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 F32 = np.float32
@@ -143,18 +145,14 @@ def build_time():
 
 
 def prof(path):
-    f = Path(path).read_bytes()
-    n = np.frombuffer(f, np.uint32, 1, 4)[0]
-    sig_ = np.frombuffer(f, "<u8", n * 8, 64 + 256 + 16 * n).reshape(n, 8)
-    dur = (sig_[:, 5].astype(np.int64) - sig_[:, 4].astype(np.int64)) / 100.0
-    per = n // len(SHAPES)
+    _, dur = read_profile(path)
+    per = len(dur) // len(SHAPES)
     for i, (B, T) in enumerate(SHAPES):
         d = dur[i * per + 10 : (i + 1) * per]
         kv = T * 2 * 256 * 2 * 2
-        fl = max(4.0, kv / 6.5e6)
         print(
             f"  B={B} T={T:5d}: median {np.median(d):7.2f} us  min {d.min():7.2f}  "
-            f"floor {fl:5.2f} us ({100 * fl / np.median(d):4.1f} % of floor)"
+            f"KV {kv / 2**20:6.1f} MiB"
         )
 
 

@@ -1,4 +1,4 @@
-"""k_gqa_ns (k_gqa_gate_fast.asm -DNS, N_SEQ GQA decode) bit-exact check + timing (gfx950).
+"""k_gqa_ns (k_gqa_gate_fast.asm -DNS, N_SEQ GQA decode) bit-exact check + timing (gfx90a).
 
     python3 gqa_ns_test.py build check|time      (dev container; needs build/k_gqa_ns.bin)
     ktest_remote.sh jobs/gqans_<x>               (host; time: KTEST_VRAM=1 PLASM_PROF=1)
@@ -23,6 +23,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
+from ktime import read_profile
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "build"
 F32 = np.float32
@@ -41,7 +42,7 @@ def cs_nch(L):
 
 
 def g_auto(L, n):
-    """Host rule (ns_host.inc): about 256 WGs (one per CU)."""
+    """Match the host's 256-workgroup target (ns_host.inc)."""
     _, nch = cs_nch(L)
     return max(1, -(-nch * 2 * n // 256))
 
@@ -220,10 +221,7 @@ def build_time():
 
 
 def prof(path, rows):
-    f = Path(path).read_bytes()
-    nn = np.frombuffer(f, np.uint32, 1, 4)[0]
-    sig_ = np.frombuffer(f, "<u8", nn * 8, 64 + 256 + 16 * nn).reshape(nn, 8)
-    dur = (sig_[:, 5].astype(np.int64) - sig_[:, 4].astype(np.int64)) / 100.0
+    _, dur = read_profile(path)
     i = rows[0][4]  # old jobs: zero launches, then the rows in order
     for L, gs, G, idx, n in rows:
         if isinstance(idx, int):
@@ -231,11 +229,10 @@ def prof(path, rows):
             i = idx[-1] + 1
         d = dur[idx]
         d = d[len(d) // 4 :]
-        byt = n * L * 4096
-        floor = max(4.0, byt / 6.5e6)
+        kv = n * L * 2 * 256 * 2 * 2
         print(
             f"  N={n} L={L:5d} {gs:>4s} G={G:2d}: median {np.median(d):8.2f} us  min {d.min():8.2f}"
-            f"  floor {floor:6.2f} us ({byt / 2**20:6.1f} MiB)  {100 * floor / np.median(d):5.1f} % of floor"
+            f"  KV {kv / 2**20:6.1f} MiB"
         )
 
 

@@ -1,4 +1,4 @@
-"""k_gqa_gate_fast (split-K) correctness + timing jobs (gfx950).
+"""k_gqa_gate_fast (split-K) correctness + timing jobs (gfx90a).
 
     python3 gqa_split_test.py build check|time [old_bin]   (in the dev container)
     ktest_remote.sh jobs/gqa_<x>                            (on the host; time: KTEST_VRAM=1 PLASM_PROF=1)
@@ -19,6 +19,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
+from ktime import read_profile
 
 KB = HERE.parents[2] / "engines" / "qwen4" / "kernels" / "build"
 F32 = np.float32
@@ -156,11 +157,8 @@ TIME_SHAPES = tuple(
 
 def prof(path):
     """Per-shape median/min of a 'time' job (launch order = TIME_SHAPES x 6 reps x 10 layers)."""
-    f = Path(path).read_bytes()
-    n = np.frombuffer(f, np.uint32, 1, 4)[0]
-    sig_ = np.frombuffer(f, "<u8", n * 8, 64 + 256 + 16 * n).reshape(n, 8)
-    dur = (sig_[:, 5].astype(np.int64) - sig_[:, 4].astype(np.int64)) / 100.0
-    per = n // len(TIME_SHAPES)
+    _, dur = read_profile(path)
+    per = len(dur) // len(TIME_SHAPES)
     for i, (B, T) in enumerate(TIME_SHAPES):
         d = dur[i * per + 10 : (i + 1) * per]  # drop the first 10 (warm-up)
         print(f"  B={B} T={T:5d}: median {np.median(d):8.2f} us  min {d.min():8.2f}  mean {d.mean():8.2f}")

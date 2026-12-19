@@ -1,4 +1,4 @@
-"""Timing job for the B=4 verify GDN chain kernels (gfx950), engine-like shapes.
+"""Timing job for the B=4 verify GDN chain kernels (gfx90a), engine-like shapes.
 
     python3 time_gdn_b4.py build <name> <kernel.bin> [fused]   (in the dev container)
     KTEST_VRAM=1 PLASM_PROF=1 ktest_remote.sh jobs/tgdn_<name>   (on the host)
@@ -17,6 +17,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "ktest"))
 from ktest import Job, Kernarg
+from ktime import read_profile
 
 F32 = np.float32
 NSET, REPS = 6, 8
@@ -67,10 +68,7 @@ def build(name, kbin, fused):
 
 
 def prof(name):
-    f = (HERE / "jobs" / f"tgdn_{name}" / "plasm_prof.bin").read_bytes()
-    n = int(np.frombuffer(f, np.uint32, 1, 4)[0])
-    sig = np.frombuffer(f, "<u8", n * 8, 64 + 256 + 16 * n).reshape(n, 8)
-    dur = (sig[:, 5].astype(np.int64) - sig[:, 4].astype(np.int64)) / 100.0
+    _, dur = read_profile(HERE / "jobs" / f"tgdn_{name}" / "plasm_prof.bin")
     d = dur[NSET:]
     print(f"  {name}: median {np.median(d):7.2f} us  min {d.min():7.2f}  mean {d.mean():7.2f}  (n={len(d)})")
 
