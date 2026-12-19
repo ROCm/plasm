@@ -1,15 +1,15 @@
 ; ============================================================================
-; arch/gfx1100/tests/p1/p1_smoke.asm - P1 test of the gfx1151 host runtime (zero libc, raw /dev/kfd).
+; arch/gfx1100/tests/p1/p1_smoke.asm - P1 test of the RDNA3 dGPU runtime (zero libc, raw /dev/kfd).
 ;
-; Stage A: the Plasm smoke test on gfx1151: allocate, create the PM4 queue, dispatch one kernel
+; Stage Q: no shader: only the init packets, marker and fence. Isolates the queue from the kernel.
+; Stage A: the Plasm smoke test on gfx11.0: allocate and dispatch one kernel on the PM4 queue
 ;          (out[tid] = tid*3 + 0x1000, 256 threads), wait on the RELEASE_MEM fence, check 256 dwords.
 ; Stage B: engine-style batches: 20,000 dependent dispatches of k_add1 (8 WG x 256) with the BAR
 ;          flag and auto-kicks, in 20 fenced batches of 1,000 (about 2.9 ring wraps).
 ;          Checks 2048 dwords = 20000.
-;          The buffer is KFD_ALLOC_VRAM_PUBLIC (GTT, GL2-cached on the APU), as engine activations.
-; Stage C: four 1 GiB KFD_ALLOC_VRAM_PUBLIC BOs (the engines' weight allocation); CPU writes the
-;          last 8 KiB of the fourth BO, one k_add1 dispatch, CPU checks the result.
-; Stage Q: no shader: only the init packets and the fence. Isolates the queue from the kernel.
+;          The buffer is KFD_ALLOC_VRAM_PUBLIC, like engine activations.
+; Stage C: four 1 GiB KFD_ALLOC_VRAM_PUBLIC BOs (large-BAR VRAM, GTT if the board fills up).
+;          CPU writes the last 8 KiB of the fourth BO, one k_add1 dispatch, CPU checks the result.
 ; Exit code: 0 pass; 19 stage Q fence timeout; 10+stage on a failed call; 20+stage on a wrong value.
 ; ============================================================================
 bits 64
@@ -53,7 +53,7 @@ extern rt_enable_ret
 %define GIB         0x40000000
 
 section .rodata
-m_start:  db 'P1 gfx1151: kfd_init...',10,0
+m_start:  db 'P1 gfx11.0: kfd_init...',10,0
 m_info1:  db 'gpu_id=0x',0
 m_info2:  db ' gfx_target_version=0x',0
 m_info3:  db ' cwsr_size=0x',0
@@ -182,7 +182,7 @@ _start:
     call kfd_clock_probe
 .no_clk:
     ; Mode a: skip stages M and Q, so the first kick carries init + acquire + dispatch + fence,
-    ; exactly as in Plasm's kfd_smoke and in P1 runs 1-2.
+    ; as in Plasm's kfd_smoke.
     cmp qword [mode],'a'
     je .stageA
 

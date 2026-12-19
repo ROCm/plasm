@@ -1,4 +1,4 @@
-// arch/gfx1100/tests/p1/k_smoke.s - P1 trivial kernel for gfx1151 (wave32), the gfx11.5 form of Plasm's k_smoke.
+// arch/gfx1100/tests/p1/k_smoke.s - P1 trivial kernel for gfx11.0 (wave32), Plasm's k_smoke.
 // out[tid] = tid * 3 + base, one work-group of 256 threads.
 // Kernarg (12 B): { u64 out, u32 base }. gfx11 has no s_load_b96 (added in gfx12), so b64 + b32.
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1100"

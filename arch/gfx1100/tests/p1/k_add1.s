@@ -1,6 +1,6 @@
-// arch/gfx1100/tests/p1/k_add1.s - P1 coherence kernel for gfx1151 (wave32).
-// buf[wg*256 + tid] += 1. Kernarg (8 B): { u64 buf }. Workgroup id X arrives in s2
-// (COMPUTE_PGM_RSRC2.TGID_X_EN, after the two kernarg user SGPRs).
+// arch/gfx1100/tests/p1/k_add1.s - P1 coherence kernel for gfx11.0 (wave32).
+// buf[wg*256 + tid] += 1. Kernarg (8 B): { u64 buf }. The build reserves user SGPRs
+// and inserts s_mov_b32 s2, s15 to put workgroup id X where this body expects it.
 // Each dispatch reads what the previous dispatch wrote, possibly on another CU or shader array,
 // so a missing GL0/GL1 invalidate between dispatches shows as a wrong count.
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1100"

@@ -1,14 +1,12 @@
 ; ============================================================================
-; arch/gfx1100/runtime/kfd_consts.inc - AMDKFD ioctl ABI and PM4 values for gfx1151 (RDNA 3.5 APU)
+; arch/gfx1100/runtime/kfd_consts.inc - AMDKFD ioctl ABI and PM4 values for RDNA3 dGPUs
 ;
-; Host runtime of the gfx1151 port. Same symbol names as Plasm's arch/gfx1201/runtime/kfd_consts.inc,
-; so the engines build unchanged. Sources for every value (Linux a05103f5, 2026-12-09):
-;   ioctl numbers, structs, flags : include/uapi/linux/kfd_ioctl.h:414-428, 1596-1668
-;   PM4 opcodes and GCR fields    : drivers/gpu/drm/amd/amdgpu/nvd.h:48-61, 326-389, 447-526
-;   SH register offsets           : include/asic_reg/gc/gc_11_5_0_offset.h (same dword offsets
-;                                   and BASE_IDX as gc_12_0_0_offset.h, so unchanged from gfx12)
-;   gfx11 cache flush masks       : drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c gfx_v11_0_emit_mem_sync,
-;                                   gfx_v11_0_ring_emit_fence
+; gfx1100/gfx1101/gfx1102. Keep Plasm's gfx1201 symbol names for the shared engine sources.
+; Linux a05103f5 (driver paths relative to drivers/gpu/drm/amd/):
+;   ioctl numbers, structs, flags : include/uapi/linux/kfd_ioctl.h:57-98,408-482,1596-1670
+;   PM4 opcodes and GCR fields    : amdgpu/nvd.h:48-61,106-121,326-389,447-531
+;   SH register offsets           : include/asic_reg/gc/gc_11_0_0_offset.h:3938-4043
+;   gfx11 fence and cache sync    : amdgpu/gfx_v11_0.c:6134-6165,6927-6948
 ; ============================================================================
 
 ; --- Linux x86-64 syscall numbers ---
@@ -68,8 +66,8 @@
 %define KFD_QUEUE_TYPE_COMPUTE      0
 %define KFD_QUEUE_TYPE_COMPUTE_AQL  2
 
-; --- PM4 SH_REG offsets (relative to SET_SH_REG_START 0x2C00), identical on gfx11.5 and gfx12:
-;     regCOMPUTE_PGM_LO 0x1bac + GC base 0x1260 = 0x2e0c -> 0x20c, etc. ---
+; --- PM4 SH_REG offsets relative to SET_SH_REG_START 0x2C00 (nvd.h:525-526).
+;     GC segment 0 (navi10_ip_offset.h:351): regCOMPUTE_PGM_LO 0x1bac + 0x1260 = 0x2e0c -> 0x20c. ---
 %define SH_COMPUTE_START_X          0x0204
 %define SH_COMPUTE_NUM_THREAD_X     0x0207
 %define SH_COMPUTE_PGM_LO           0x020C
@@ -81,17 +79,14 @@
 %define SH_COMPUTE_USER_DATA_0      0x0240
 
 ; --- PM4 packet headers (nvd.h PACKET3(op,n) = 3<<30 | n<<16 | op<<8; +2 = SHADER_TYPE compute) ---
-%define PM4_NOP_1DW                 0xFFFF1000  ; type-3 NOP, count 0x3FFF form used as 1-dword filler
+%define PM4_NOP_1DW                 0xFFFF1000  ; type-3 NOP, count 0x3FFF (gfx_v11_0.c:7208)
 %define PM4_EVENT_WRITE_CS_FLUSH    0xC0004600  ; PACKET3(EVENT_WRITE 0x46, 0)
-; Plasm's gfx12 value is 0x80000407 (bit 31 set). nvd.h:326-343 defines no bit 31 field in the gfx11
-; EVENT_WRITE dword (bits 30:29 are SAMP_PLST_CNTR_MODE), so the shim uses the plain form.
+; Plain EVENT_WRITE (nvd.h:326-343); event types here and in RELEASE_MEM: navi10_enum.h:14163,14176.
 %define PM4_CS_PARTIAL_FLUSH_OFFLD  0x00000407  ; EVENT_TYPE CS_PARTIAL_FLUSH(7) | EVENT_INDEX(4)
 %define PM4_ACQUIRE_MEM_HDR         0xC0065800  ; PACKET3(ACQUIRE_MEM 0x58, 6)
 ; GCR_CNTL (nvd.h:458-489): GLI_INV b0, GLM_WB b4, GLM_INV b5, GLK_WB b6, GLK_INV b7, GLV_INV b8,
 ; GL1_INV b9, GL2_INV b14, GL2_WB b15, SEQ b17:16.
-; gfx11.5 has a GL1 cache per shader array, so every acquire adds GL1_INV, as the kernel
-; (gfx_v11_0_emit_mem_sync) and ROCr (amd_gpu_agent.cpp:3966-3971, gfx10+ invalidate) both do.
-; BAR (between dependent dispatches): Plasm's gfx12 0x101C0 + GL1_INV.
+; BAR (between dependent dispatches): invalidate the shader arrays' GL1 as well as GLV/GLK.
 %define PM4_GCR_BAR_GFX12           0x000103C0  ; SEQ(1)|GL1_INV|GLV_INV|GLK_INV|GLK_WB
 ; SYS (start of a batch, after CPU writes): the full gfx_v11_0_emit_mem_sync mask + GLK_WB + SEQ(1).
 %define PM4_GCR_SYS_GFX12           0x0001C3F1  ; SEQ(1)|GL2_WB|GL2_INV|GL1_INV|GLV_INV|GLK_INV|GLK_WB|GLM_INV|GLM_WB|GLI_INV
@@ -101,7 +96,7 @@
 %define PM4_RELEASE_MEM_DW1         0x06603514
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; DATA_SEL(2) = 64-bit data, INT_SEL(0), DST_SEL(0) memory
 %define PM4_DISPATCH_DIRECT_SC      0xC0031502  ; PACKET3_COMPUTE(DISPATCH_DIRECT 0x15, 3)
-%define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN b0 | FORCE_START_AT_000 b2 | CS_W32_EN b15 (gc_11_5_0_sh_mask.h)
+%define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN | FORCE_START_AT_000 | CS_W32_EN (gc_11_0_0_sh_mask.h:14585-14597)
 
 ; --- Legacy HSA AQL constants (kept for source compatibility) ---
 %define AQL_HDR_KERNEL_DISPATCH         0x0B02

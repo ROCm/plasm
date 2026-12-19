@@ -1,18 +1,13 @@
 #!/bin/bash
-# arch/gfx1100/tests/p1/build.sh - build the P1 test (CPU only; run it with run.sh on a Strix Halo).
+# arch/gfx1100/tests/p1/build.sh - build the P1 test (CPU only; run it with run.sh on gfx11.0).
 # Needs: AMD LLVM (llvm-mc, ld.lld, llvm-objdump; /opt/rocm/llvm/bin), nasm 2.16, GNU ld, python3.
 # The caller holds the lock: flock /tmp/qwen4-gpu.lock ./build.sh
 set -euo pipefail
 NASM=${NASM:-nasm}
-LLVM=${LLVM:-/opt/rocm/llvm/bin}
 cd "$(dirname "$0")"
 mkdir -p build
 for k in k_smoke k_add1; do
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1100 -filetype=obj "$k.s" -o "build/$k.o"
-  "$LLVM/ld.lld" -shared "build/$k.o" -o "build/$k.so"
-  "$LLVM/llvm-objdump" -d --mcpu=gfx1100 "build/$k.so" > "build/$k.dis"
-  if grep -qiE 'invalid|<unknown>' "build/$k.dis"; then echo "BAD DECODE in $k" >&2; exit 1; fi
-  python3 -I ../../tools/mkblob.py "build/$k.so" "$k" "build/$k.bin"
+  bash ../../translate/build_kernels.sh --native "$k" "$k.s" "build/$k" "build/$k.bin"
 done
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I ../../runtime/ -f elf64 ../../runtime/kfd.asm -o build/kfd.o
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I ../../runtime/ -f elf64 p1_smoke.asm -o build/p1_smoke.o

@@ -8,7 +8,8 @@ as desc_va + [desc_va + 0x10] and writes it >> 8 to COMPUTE_PGM_LO, so the code 
 256-byte aligned relative to a 256-byte aligned descriptor.
 
 Usage: mkblob.py <linked.so> <kernel_name> <out.bin>
-The descriptor comes unchanged from the assembler (.amdhsa_kernel), except the entry offset.
+The input object must already have passed build_kernels.sh's native gfx11.0 stage.
+Keep the assembler's descriptor (.amdhsa_kernel), except for the entry offset.
 """
 
 import struct
@@ -54,8 +55,10 @@ def main():
     kd = bytearray(elf[kd_off : kd_off + 64])
     struct.pack_into("<q", kd, 0x10, ENTRY_OFF)
     blob = bytes(kd) + b"\0" * (ENTRY_OFF - 64) + elf[code_off : code_off + code_size]
-    Path(dst).write_bytes(blob)
     rsrc1, rsrc2 = struct.unpack_from("<II", kd, 0x30)
+    if ((rsrc2 >> 1) & 31) + ((rsrc2 >> 7) & 15).bit_count() != 16:
+        sys.exit(f"{name}: unpadded SGPR inputs; use build_kernels.sh --native")
+    Path(dst).write_bytes(blob)
     print(
         f"{name}: code {code_size} B, rsrc1 0x{rsrc1:08x} rsrc2 0x{rsrc2:08x} "
         f"rsrc3 0x{struct.unpack_from('<I', kd, 0x2C)[0]:08x} props 0x{struct.unpack_from('<H', kd, 0x38)[0]:04x}"

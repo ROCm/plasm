@@ -1,22 +1,11 @@
 ; ============================================================================
-; arch/gfx1100/runtime/kfd.asm - host runtime of the gfx1151 (RDNA 3.5 APU) port of Plasm.
+; arch/gfx1100/runtime/kfd.asm - Plasm host runtime for RDNA3 dGPUs (gfx1100, gfx1101, gfx1102).
 ;
-; Derived from Plasm arch/gfx1201/runtime/kfd.asm (45713d5). Same exported ABI, so the engines link
-; unchanged. Changes for gfx1151 (Strix Halo APU, MES-scheduled, KFD ioctl 1.23):
-;   1. The GPU node, render node, CWSR size and control-stack size come from KFD topology
-;      (/sys/class/kfd/kfd/topology/nodes/N/{gpu_id,properties}), not from gfx1201 constants.
-;      KFD rejects a queue whose ctl_stack_size differs from the node value or whose CWSR BO
-;      size differs from align(cwsr_size + debug_memory_size, 4K) (kfd_queue.c:304-331).
-;   2. The CWSR BO is host GTT, coherent, writable, executable, CPU-mapped, and carries the
-;      HsaUserContextSaveAreaHeader that ROCr writes (libhsakmt queues.c fill_cwsr_header).
-;   3. PM4 cache-control values are the gfx11 ones (kfd_consts.inc of the runtime): GL1_INV in
-;      every acquire, GLM_WB|GLM_INV in RELEASE_MEM, plain CS_PARTIAL_FLUSH event dword.
-;   4. VRAM allocations need no change: on an APU whose carve-out is smaller than GTT
-;      (adev->apu_prefer_gtt, amdgpu_ttm.c:2246-2249) KFD places VRAM BOs in GTT
-;      (amdgpu_amdkfd_gpuvm.c:1759-1766) and treats the device as large-BAR, so PUBLIC is
-;      allowed (kfd_chardev.c:1088-1097, amdgpu_amdkfd.c:537-539).
-;   The PM4 SH register offsets, packet headers and the dispatch path are unchanged: they are
-;   the same on gfx11.5 and gfx12 (gc_11_5_0_offset.h vs gc_12_0_0_offset.h, nvd.h).
+; Same engine ABI as arch/gfx1201. Select the first accessible gfx11.0 node, or restrict the
+; scan to PLASM_KFD_NODE=<topology index>. PLASM_RENDER_NODE=<path> overrides its render path.
+; Read the queue sizes from KFD topology, or derive them as KFD does on drivers that don't
+; export them. PUBLIC VRAM is CPU-visible through the large BAR; allocations that don't fit
+; spill to host GTT at the same CPU/GPU virtual address. Linux citations: a05103f5.
 ;
 ; Direct PM4 compute queue (KFD_QUEUE_TYPE_COMPUTE = 0), zero libc, raw syscalls.
 ;
@@ -42,11 +31,12 @@ default rel
 %define KFD_RING_SIZE       0x80000             ; 512 KiB = 131,072 dwords
 %define KFD_RING_DWORDS     (KFD_RING_SIZE / 4) ; 131,072 dwords
 %define KFD_RING_MASK_DW    (KFD_RING_DWORDS - 1)
-%define KFD_CWSR_WINDOW     0x02000000          ; VA window reserved for the CWSR BO
+%define KFD_CWSR_WINDOW     0x04000000          ; VA only; a 96-CU Navi 31 needs over 44 MiB
 %define KFD_DOORBELL_SLICE  0x2000              ; kfd_doorbell_mmap requires exactly this size (kfd_doorbell.c:116)
 %define PROPS_MAX           8192
-%define DEBUGGER_BYTES_PER_WAVE 32              ; kfd_queue.c:427, libhsakmt queues.c:55
-%define WAVES_PER_CU_GFX11  32                  ; kfd_queue.c get_num_waves: 100100 <= gfxv < 120500
+%define ENV_MAX             131072
+%define DEBUGGER_BYTES_PER_WAVE 32              ; kfd_queue.c:426-427
+%define WAVES_PER_CU_GFX11  32                  ; kfd_queue.c:482-490
 
 ; KFD_ENSURE_QUEUE: the lazy queue start at every GPU entry point (state 0 -> kfd_queue_start).
 ; State 1 (created by an explicit kfd_queue_create, P1 diagnostic) is left to its caller.
@@ -75,10 +65,13 @@ default rel
 
 section .rodata
 p_kfd:          db '/dev/kfd',0
+p_environ:      db '/proc/self/environ',0
 p_nodes:        db '/sys/class/kfd/kfd/topology/nodes/',0
 s_gpu_id:       db '/gpu_id',0
 s_props:        db '/properties',0
 p_render_pfx:   db '/dev/dri/renderD',0
+k_env_kfd_node: db 'PLASM_KFD_NODE=',0
+k_env_render_node: db 'PLASM_RENDER_NODE=',0
 k_gfxv:         db 'gfx_target_version',0
 k_render:       db 'drm_render_minor',0
 k_cwsr:         db 'cwsr_size',0
@@ -86,6 +79,8 @@ k_ctl:          db 'ctl_stack_size',0
 k_simd:         db 'simd_count',0
 k_simd_cu:      db 'simd_per_cu',0
 k_xcc:          db 'num_xcc',0
+m_gtt:          db 'KFD: VRAM allocation failed; retrying in GTT',10
+m_gtt_len       equ $ - m_gtt
 m_qfail:        db 'KFD QUEUE START FAILED stage=',0
 m_qnl:          db 10,0
 m_stmo:         db 'KFD SYNC TIMEOUT rptr wptr fence expected:',0
@@ -104,8 +99,8 @@ va_ptrs:        resq 1
 va_sig:         resq 1
 va_cwsr:        resq 1
 doorbell_ptr:   resq 1
-doorbell_raw:   resq 1
-rt_enable_ret:  resq 1          ; AMDKFD_IOC_RUNTIME_ENABLE result          ; CREATE_QUEUE doorbell_offset as returned
+doorbell_raw:   resq 1          ; CREATE_QUEUE doorbell_offset as returned
+rt_enable_ret:  resq 1          ; AMDKFD_IOC_RUNTIME_ENABLE result
 wptr_val:       resq 1          ; monotonic 64-bit dword write pointer
 fence_seq:      resq 1          ; monotonic 64-bit RELEASE_MEM fence counter
 last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
@@ -113,7 +108,7 @@ last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
 q_state:        resd 1          ; 0 = no queue yet, 1 = created (not verified), 2 = started (first fence seen)
-_pad0:          resd 1
+gtt_warned:     resd 1
 
 node_idx:       resd 1
 gfx_ver:        resd 1
@@ -129,12 +124,12 @@ h_ptrs:         resq 1
 h_sig:          resq 1
 h_cwsr:         resq 1
 
-sysfs_buf:      resb 64
 ioc_buf:        resb 128
 hex_buf:        resb 32
 dec_tmp:        resb 16
 path_buf:       resb 128
 props_buf:      resb PROPS_MAX
+env_buf:        resb ENV_MAX + 1
 
 section .text
 global kfd_init
@@ -203,7 +198,7 @@ kfd_print_hex64:
     lea rdi,[hex_buf]
     jmp kfd_print_str
 
-; parse_u32(rdi = ascii) -> eax
+; parse_u32(rdi = ascii) -> eax, rdi at first non-digit or overflowing digit
 parse_u32:
     xor eax,eax
 .lp:
@@ -211,8 +206,11 @@ parse_u32:
     sub ecx,'0'
     cmp ecx,9
     ja .done
-    imul eax,eax,10
-    add eax,ecx
+    imul rax,rax,10
+    add rax,rcx
+    mov edx,eax
+    cmp rdx,rax
+    jne .done
     inc rdi
     jmp .lp
 .done:
@@ -268,9 +266,15 @@ build_node_path:
     jnz .c2
     ret
 
-; read_file(rdi = path) -> rax = bytes read into props_buf (NUL-terminated), <= 0 on error
+; read_file(rdi = sysfs path) -> rax = bytes read into props_buf
 read_file:
+    lea rsi,[props_buf]
+    mov edx,PROPS_MAX-1
+; kfd_read_file(rdi = path, rsi = dst, edx = max_len) -> bytes read, NUL-terminated, or -errno
+kfd_read_file:
     push rbx
+    mov rbx,rsi
+    mov r8d,edx
     mov rsi,rdi
     mov edi,AT_FDCWD
     mov edx,O_RDONLY
@@ -279,22 +283,60 @@ read_file:
     syscall
     test rax,rax
     js .ret
-    mov rbx,rax
-    mov rdi,rbx
-    lea rsi,[props_buf]
-    mov edx,PROPS_MAX-1
+    mov rdi,rax
+    mov rsi,rbx
+    mov edx,r8d
+.read:
     mov eax,SYS_read
     syscall
+    test rax,rax
+    js .close
+    jz .done
+    add rsi,rax
+    sub edx,eax
+    jnz .read
+.done:
+    mov byte [rsi],0
+    mov rax,rsi
+    sub rax,rbx
+.close:
     push rax
-    mov rdi,rbx
     mov eax,SYS_close
     syscall
     pop rax
-    test rax,rax
-    js .ret
-    mov byte [props_buf+rax],0
 .ret:
     pop rbx
+    ret
+
+; kfd_find_env(rdi = buf, rsi = buf_len, rdx = key_with_eq) -> rax (ptr to val or 0)
+kfd_find_env:
+    lea r8,[rdi+rsi]
+.entry:
+    cmp rdi,r8
+    jae .not_found
+    mov r9,rdi
+    mov r10,rdx
+.cmp:
+    mov al,[r10]
+    test al,al
+    jz .matched
+    cmp [r9],al
+    jne .next_entry
+    inc r9
+    inc r10
+    jmp .cmp
+.matched:
+    cmp byte [r9],0
+    je .not_found
+    mov rax,r9
+    ret
+.next_entry:
+    cmp byte [rdi],0
+    lea rdi,[rdi+1]
+    jne .next_entry
+    jmp .entry
+.not_found:
+    xor eax,eax
     ret
 
 ; find_prop(rsi = key zstr) -> rax = value of the line "key value" in props_buf, -1 if absent
@@ -432,54 +474,108 @@ kfd_init:
     push r12
     push r13
 
-    ; 1. Find the first KFD topology node with a non-zero gpu_id (node 0 is the CPU on Halo)
+    ; 1. Like arch/gfx1201, read both overrides from the initial environment. Never
+    ; silently discard a selection at the end of a truncated environment.
+    lea rdi,[p_environ]
+    lea rsi,[env_buf]
+    mov edx,ENV_MAX
+    call kfd_read_file
+    cmp rax,ENV_MAX
+    jae .e1                     ; read error or truncated
+    mov r12,rax
+    lea rdi,[env_buf]
+    mov rsi,r12
+    lea rdx,[k_env_render_node]
+    call kfd_find_env
+    mov rbx,rax
+    lea rdi,[env_buf]
+    mov rsi,r12
+    lea rdx,[k_env_kfd_node]
+    call kfd_find_env
+    test rax,rax
+    jz .scan_all
+    mov rdi,rax
+    call parse_u32
+    cmp byte [rdi],0
+    jne .e1
+    mov r13d,eax                ; explicit node: no fallback
+    mov r12d,eax
+    jmp .node_lp
+.scan_all:
     xor r13d,r13d
-.node_lp:
-    cmp r13d,64
+    mov r12d,63                 ; last node to probe
+    jmp .node_lp
+.node_next:
+    cmp r13d,r12d
     jae .e1
+    inc r13d
+.node_lp:
     mov edi,r13d
     lea rsi,[s_gpu_id]
     call build_node_path
     lea rdi,[path_buf]
     call read_file
     test rax,rax
-    jle .e1                     ; no such node: no GPU found
+    jle .node_next              ; absent or inaccessible in this allocation
     lea rdi,[props_buf]
     call parse_u32
     test eax,eax
-    jnz .node_found
-    inc r13d
-    jmp .node_lp
-.node_found:
+    jz .node_next               ; CPU
     mov [gpu_id],eax
-    mov [node_idx],r13d
 
-    ; 1b. Read the node properties and derive the queue sizes KFD will check
     mov edi,r13d
     lea rsi,[s_props]
     call build_node_path
     lea rdi,[path_buf]
     call read_file
     test rax,rax
-    jle .e13
+    jle .node_next
     lea rsi,[k_gfxv]
     call find_prop
+    cmp rax,110000
+    jb .node_next
+    cmp rax,110099              ; gfx11.0 only
+    ja .node_next
     mov [gfx_ver],eax
-    xor edx,edx
-    mov ecx,10000
-    div ecx
-    cmp eax,11                  ; gfx11.x only (gfx1151 = 110501)
-    jne .e13
-    lea rsi,[k_cwsr]
+
+    ; A readable topology entry need not have an accessible render node.
+    lea rsi,[k_render]
     call find_prop
-    cmp rax,0
-    jle .e13
-    mov [cwsr_size],eax
-    lea rsi,[k_ctl]
-    call find_prop
-    cmp rax,0
-    jle .e13
-    mov [ctl_stack_sz],eax
+    cmp rax,128
+    jl .node_next
+    mov rsi,rbx
+    test rsi,rsi
+    jnz .use_render
+    lea rdi,[path_buf]
+    lea rcx,[p_render_pfx]
+.rp:
+    mov dl,[rcx]
+    test dl,dl
+    jz .rn
+    mov [rdi],dl
+    inc rcx
+    inc rdi
+    jmp .rp
+.rn:
+    call emit_u32_dec
+    mov byte [rdi],0
+    lea rsi,[path_buf]
+.use_render:
+    mov edi,AT_FDCWD
+    mov edx,O_RDWR | O_CLOEXEC
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    jns .node_found
+    test rbx,rbx
+    jnz .e3                     ; explicit render path failed
+    jmp .node_next
+.node_found:
+    mov [fd_drm],eax
+    mov [node_idx],r13d
+
+    ; 2. Queue sizes per XCC (kfd_queue.c:304-331,520-539).
     lea rsi,[k_xcc]
     call find_prop
     cmp rax,0
@@ -502,10 +598,41 @@ kfd_init:
     xor edx,edx
     mov ecx,[num_xcc]
     div rcx
+    test rax,rax
+    jz .e13
+    mov r12,rax                 ; CU count per XCC
     imul rax,rax,WAVES_PER_CU_GFX11 * DEBUGGER_BYTES_PER_WAVE
     add rax,63
     and rax,-64
     mov [dbg_size],eax
+
+    ; DKMS 6.16.13 checks these sizes but does not expose them in sysfs.
+    ; Use the node values when present (kfd_topology.c:493-496), else reproduce
+    ; kfd_queue.c:426-506,520-539 (ROCr 7.2 libhsakmt/queues.c:107-124,324-348).
+    lea rsi,[k_ctl]
+    call find_prop
+    test rax,rax
+    jg .have_ctl
+    imul eax,r12d,WAVES_PER_CU_GFX11 * 12
+    add eax,40 + 8 + 4095       ; header + control stack, page aligned (no gfx10 cap)
+    and eax,-4096
+.have_ctl:
+    mov [ctl_stack_sz],eax
+    lea rsi,[k_cwsr]
+    call find_prop
+    test rax,rax
+    jg .have_cwsr
+    mov eax,0x40000             ; VGPR bytes per CU (Navi 33)
+    cmp dword [gfx_ver],110001
+    ja .wg_size
+    mov eax,0x60000             ; Navi 31 / 32
+.wg_size:
+    add eax,0x4000 + 0x10000 + 0x1000   ; SGPR + LDS + HW registers
+    imul eax,r12d
+    add eax,[ctl_stack_sz]
+.have_cwsr:
+    mov [cwsr_size],eax
+    mov eax,[dbg_size]
     mov ecx,[cwsr_size]
     add rax,rcx
     mov ecx,[num_xcc]
@@ -516,7 +643,7 @@ kfd_init:
     cmp rax,KFD_CWSR_WINDOW
     ja .e14
 
-    ; 2. Open /dev/kfd
+    ; 3. Open /dev/kfd
     mov edi,AT_FDCWD
     lea rsi,[p_kfd]
     mov edx,O_RDWR | O_CLOEXEC
@@ -526,36 +653,6 @@ kfd_init:
     test rax,rax
     js .e2
     mov [fd_kfd],eax
-
-    ; 3. Open /dev/dri/renderD<drm_render_minor> (renderD128 on Halo)
-    lea rsi,[k_render]
-    call find_prop
-    cmp rax,0
-    jle .e3
-    mov r12d,eax
-    lea rdi,[path_buf]
-    lea rcx,[p_render_pfx]
-.rp:
-    mov dl,[rcx]
-    test dl,dl
-    jz .rn
-    mov [rdi],dl
-    inc rcx
-    inc rdi
-    jmp .rp
-.rn:
-    mov eax,r12d
-    call emit_u32_dec
-    mov byte [rdi],0
-    mov edi,AT_FDCWD
-    lea rsi,[path_buf]
-    mov edx,O_RDWR | O_CLOEXEC
-    xor r10d,r10d
-    mov eax,SYS_openat
-    syscall
-    test rax,rax
-    js .e3
-    mov [fd_drm],eax
 
     ; 4. AMDKFD_IOC_ACQUIRE_VM
     lea rdx,[ioc_buf]
@@ -573,7 +670,7 @@ kfd_init:
     ; 4b. AMDKFD_IOC_RUNTIME_ENABLE (_IOWR('K', 0x25, 16 B) = 0xC0104B25; kfd_ioctl.h:1076-1080,
     ;     1704-1705), as ROCr does before it creates any queue (hsaKmtRuntimeEnable). With MES it
     ;     makes KFD call SET_SHADER_DEBUGGER, which "clears any stale process context data saved
-    ;     in MES" (kfd_chardev.c runtime_enable). mode_mask = ENABLE only (no TTMP setup).
+    ;     in MES" (kfd_chardev.c:2980). mode_mask = ENABLE only (no TTMP setup).
     ;     Result kept in rt_enable_ret; a failure is not fatal here (P1 reports it).
     lea rdx,[ioc_buf]
     xor eax,eax
@@ -589,7 +686,7 @@ kfd_init:
     ; 5. Assign fixed internal VAs inside GPUVM aperture
     mov rax,0x0000001000000000
     mov [gpuvm_base],rax
-    mov [va_ring],rax           ; +0x00000000 : 64 KiB AQL ring
+    mov [va_ring],rax           ; +0x00000000 : 512 KiB PM4 ring
     add rax,0x00100000
     mov [va_eop],rax            ; +0x00100000 : 4 KiB EOP in VRAM
     add rax,0x00100000
@@ -597,16 +694,14 @@ kfd_init:
     add rax,0x00100000
     mov [va_sig],rax            ; +0x00300000 : 4 KiB completion signal BO
     add rax,0x00100000
-    mov [va_cwsr],rax           ; +0x00400000 : CWSR buffer (~30 MiB)
-    add rax,0x02000000
-    mov [va_cursor],rax         ; +0x02400000 : user bump allocator base
+    mov [va_cwsr],rax           ; +0x00400000 : CWSR buffer
+    add rax,KFD_CWSR_WINDOW
+    mov [va_cursor],rax         ; user bump allocator base
     mov dword [q_state],0
 
     ; The compute queue is NOT created here. Queue-start rule: the queue and its memory are created on
     ; the first GPU use (kfd_enqueue / kfd_kick / kfd_sync -> kfd_queue_start), after the process's
-    ; long-lived allocations and uploads, and the start is verified by a real fence. On a Strix Halo
-    ; (amd_iommu=off) a queue created before ~22 GiB of allocations and first kicked ~5 s later never ran
-    ; in ~1 of 3 starts (CPF permission fault on the wptr page 0x1000200000, rptr 0).
+    ; long-lived allocations and uploads, and the start is verified by a real fence.
     xor eax,eax
     jmp .ret
 
@@ -618,7 +713,7 @@ kfd_init:
       jmp .ret
 .e4:  mov rax,-4
       jmp .ret
-.e13: mov rax,-13               ; topology properties missing or not gfx11
+.e13: mov rax,-13               ; invalid CU topology
       jmp .ret
 .e14: mov rax,-14               ; CWSR BO larger than its VA window
 .ret:
@@ -630,8 +725,10 @@ kfd_init:
 ; ----------------------------------------------------------------------------
 ; kfd_queue_start() -> rax = 0, or the process exits with status 3.
 ; The one owner of queue start: creates the queue (kfd_queue_create) and verifies it with one fence
-; (kfd_sync). Called by kfd_enqueue, kfd_kick and kfd_sync when no queue exists yet. A failed start
-; prints one line "KFD QUEUE START FAILED stage=<hex>" and exits 3 (no half-started process goes on).
+; (kfd_sync). Called by kfd_enqueue, kfd_kick and kfd_sync when no queue exists yet.
+; As on gfx1151, a CPF permission fault on the write-pointer page can stall the first fence.
+; The cause is unknown; this was also seen on an RX 7800 XT with iommu=pt. A failed start prints
+; "KFD QUEUE START FAILED stage=<hex>" and exits 3 before any dispatch. The caller can restart the process.
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_queue_start:
@@ -681,7 +778,7 @@ kfd_queue_create:
     test rax,rax
     js .e6
 
-    ; 7. Allocate 4 KiB EOP buffer in VRAM
+    ; 7. Allocate 4 KiB EOP buffer in VRAM (kfd_queue.c:541-546)
     mov rdi,[va_eop]
     mov rsi,4096
     mov edx,KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_EXECUTABLE | KFD_MEM_NO_SUBSTITUTE
@@ -711,9 +808,7 @@ kfd_queue_create:
     test rax,rax
     js .e8
 
-    ; 9. Allocate the CWSR buffer as ROCr's non-SVM path does (queues.c handle_concrete_asic:
-    ;    nonPaged host memory, fine grain, executable -> GTT|COHERENT|WRITABLE|EXECUTABLE),
-    ;    CPU-mapped so the header can be written.
+    ; 9. CPU-mapped, executable host memory for CWSR (ROCr 7.2 libhsakmt/queues.c:564-572,610-619).
     mov rdi,[va_cwsr]
     mov rsi,[cwsr_total]
     mov edx,KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_EXECUTABLE | KFD_MEM_COHERENT
@@ -722,9 +817,9 @@ kfd_queue_create:
     call kfd_alloc_at
     test rax,rax
     js .e9
-    ; HsaUserContextSaveAreaHeader (hsakmttypes.h:731-760, 40 bytes), one XCC:
+    ; HsaUserContextSaveAreaHeader (ROCr 7.2 hsakmttypes.h:704-740, 40 bytes), one XCC:
     ;   +16 DebugOffset = ctx_save_restore_size, +20 DebugSize = debug_memory_size * num_xcc,
-    ;   +24 ErrorReason = NULL, +32 ErrorEventId = 0 (fill_cwsr_header, queues.c)
+    ;   +24 ErrorReason = NULL, +32 ErrorEventId = 0 (fill_cwsr_header, queues.c:511-526)
     mov rdi,[va_cwsr]
     xor eax,eax
     mov ecx,8
@@ -794,10 +889,8 @@ kfd_queue_create:
     mov [queue_id],eax
 
     ; 11. Map the process doorbell slice. On SOC15 parts KFD returns the mmap cookie OR'ed with the
-    ;     queue's byte offset inside the 8 KiB slice (1024 doorbells x 8 B; kfd_chardev.c:455-461,
-    ;     amdgpu_mes.c:37-44). Split it with the slice mask as ROCr does (libhsakmt queues.c:836-846).
-    ;     Plasm used a 4 KiB mask. That differs only when the queue's doorbell lies in the second
-    ;     page; on the test Strix Halo the first queue's offset is 0 (P1 run), so both agree.
+    ;     queue's byte offset inside the 8 KiB slice (kfd_chardev.c:455-461). Split it with the
+    ;     slice mask as ROCr does (1024 doorbells x 8 B, libhsakmt/queues.c:40-42,769-775).
     mov r12,[ioc_buf+24]
     mov [doorbell_raw],r12
     mov r9,r12
@@ -816,10 +909,10 @@ kfd_queue_create:
     add rax,r12
     mov [doorbell_ptr],rax
 
-    ; 12. Emit invariant SH compute registers ONCE at init (same offsets on gfx11.5)
-    ;     (SH_COMPUTE_PGM_RSRC3=0x10, TMPRING_SIZE=0, RESTART_X/Y/Z=0,
+    ; 12. Emit invariant SH compute registers ONCE at init (SET_SH_REG, nvd.h:48-52,525-531).
+    ;     PGM_RSRC3=INST_PREF_SIZE(1) (gc_11_0_0_sh_mask.h:14822-14826), TMPRING_SIZE=0, RESTART_X/Y/Z=0,
     ;      RESOURCE_LIMITS=0, START_X/Y/Z=0, NUM_THREAD_X/Y/Z=0,1,1,
-    ;      PIPELINESTAT_ENABLE=0, PERFCOUNT_ENABLE=0: regs 0x1BA4-0x1BAB, gc_11_5_0_offset.h:2917-2931)
+    ;      PIPELINESTAT_ENABLE=0, PERFCOUNT_ENABLE=0: regs 0x1BA4-0x1BAB, gc_11_0_0_offset.h:3938-3953.
     mov rbx,[va_ring]
     mov dword [rbx+ 0*4], 0xC0017602
     mov dword [rbx+ 1*4], SH_COMPUTE_PGM_RSRC3
@@ -908,6 +1001,8 @@ kfd_alloc:
     add rax,rbx
     mov [va_cursor],rax
 
+    mov qword [rsp],0
+.try:
     ; do_mmap_cpu = 1 if (flags & KFD_MEM_PUBLIC)
     xor r8d,r8d
     test r13d,KFD_MEM_PUBLIC
@@ -920,8 +1015,31 @@ kfd_alloc:
     lea rcx,[rsp]               ; &handle
     call kfd_alloc_at
     test rax,rax
-    js .fail
+    jns .ok
 
+    ; Retry only a failed ALLOC ioctl, not a later mmap or GPU map failure: a live
+    ; handle contains the nonzero GPU ID (kfd_priv.h:758-762). Keep the same VA/size.
+    cmp qword [rsp],0
+    jne .fail
+    test r13d,KFD_MEM_VRAM
+    jz .fail
+    ; GTT uses the same DRM mmap_offset (amdgpu_amdkfd_gpuvm.c:1778-1780,1855,1905-1906;
+    ; kfd_chardev.c:1196-1200,1258-1259). Cached host pages are snooped (amdgpu_ttm.c:
+    ; 1219-1222,1454-1461); SYS acquire and RELEASE_MEM bracket CPU/GPU ownership changes.
+    ; COHERENT would force UC on gfx11 (gmc_v11_0.c:483-488,513-516), not needed for these BOs.
+    and r13d,~(KFD_MEM_VRAM | KFD_MEM_NO_SUBSTITUTE)
+    or r13d,KFD_MEM_GTT
+    cmp dword [gtt_warned],0
+    jne .try
+    mov dword [gtt_warned],1
+    mov edi,2                   ; stderr, not the engine's stdout protocol
+    lea rsi,[m_gtt]
+    mov edx,m_gtt_len
+    mov eax,SYS_write
+    syscall
+    jmp .try
+
+.ok:
     mov rax,rbx                 ; return va
     mov rdx,[rsp]               ; return handle
     jmp .out
@@ -951,7 +1069,7 @@ kfd_dispatch:
 ; Direct PM4 compute dispatch into 512 KiB ring with SH register caching.
 ;   barrier_flag:
 ;     0 = NOBAR (zero flush/acquire)
-;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GLV|GLK|LOWER_WB)
+;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GL1|GLV|GLK)
 ;     2 = SYS   (ACQUIRE_MEM +GL2_WB|GL2_INV|GLI_INV; also used on queued_disps==0)
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
@@ -1039,7 +1157,7 @@ kfd_enqueue:
     mov dword [rbx + rbp*4 + 12], eax
     add ebp,4
 
-    ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 511) >> 9) << 15)
+    ; Patch only LDS_SIZE; keep the descriptor's padded USER_SGPR count (gc_11_0_0_sh_mask.h:14695-14703).
     mov eax,[rdi + 0x00]        ; static group_segment_fixed_size
     cmp r8d,eax
     cmova eax,r8d
@@ -1225,11 +1343,11 @@ kfd_sync:
     mov rbx,[va_ring]
     lea rbx,[rbx + rax*4]
 
-    ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (2 dw)
+    ; CS_PARTIAL_FLUSH (2 dw)
     mov dword [rbx + 0*4], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + 1*4], PM4_CS_PARTIAL_FLUSH_OFFLD
 
-    ; RELEASE_MEM (8 dw): EOP_TS + GL2_WB|GL2_INV + 64-bit immediate write to va_sig
+    ; RELEASE_MEM (8 dw): EOP_TS + GL2_WB|GLM_WB|GLM_INV + 64-bit immediate write to va_sig
     mov dword [rbx + 2*4], PM4_RELEASE_MEM_HDR
     mov dword [rbx + 3*4], PM4_RELEASE_MEM_DW1
     mov dword [rbx + 4*4], PM4_RELEASE_MEM_DW2
