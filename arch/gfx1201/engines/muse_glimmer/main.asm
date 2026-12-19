@@ -20,7 +20,7 @@ default rel
 %include "kfd_consts.inc"
 %include "muse_glimmer_consts.inc"
 
-%define MG_MAX_TOTAL    (MG_MAX_SEQ - MG_MAX_B)
+%define MG_MAX_TOTAL    (MG_MAX_SEQ - DF_MAX_B)
 
 ; Kernel slot offsets in g_code_vram (16 KiB per slot -> 256 KiB total)
 %define KSLOT_RMSNORM_Q8        0x00000
@@ -117,6 +117,8 @@ m_dec_tok:      db 'Decoded tokens: ',0
 m_dec_ms:       db '  Decode time (ms): ',0
 m_dec_tps:      db '  Speed (tok/s x100): ',0
 m_df_acc:       db 'DFlash-2 accepted/drafted: ',0
+m_df_timing:    db 'DFlash-2 rounds/draft_us/verify_us/inject_us: ',0
+m_sp:           db ' ',0
 m_slash:        db '/',0
 
 ; Exact IEEE-754 float32 table: 500000^(-2i/128) / (2*pi) for i = 0..63
@@ -189,6 +191,14 @@ df_inp_ids:     resd DF_BLOCK_SIZE
 df_draft_ids:   resd DF_N_DRAFT
 df_tot_acc:     resq 1
 df_tot_dft:     resq 1
+df_tot_rnd:     resq 1
+df_draft_us:    resq 1
+df_verify_us:   resq 1
+df_inject_us:   resq 1
+ts_df0:         resq 2
+ts_df1:         resq 2
+ts_df2:         resq 2
+ts_df3:         resq 2
 df_gguf_buf:    resb 512
 
 %ifdef SERVE_CB
@@ -278,6 +288,22 @@ diff_time_ms:
     mov rax,rcx
     cqo
     mov rcx,1000000
+    idiv rcx
+    pop rdx
+    add rax,rdx
+    ret
+
+; diff_time_us(rdi = ts_start, rsi = ts_end) -> rax = us
+diff_time_us:
+    mov rax,[rsi]
+    sub rax,[rdi]
+    imul rax,rax,1000000
+    mov rcx,[rsi+8]
+    sub rcx,[rdi+8]
+    push rax
+    mov rax,rcx
+    cqo
+    mov rcx,1000
     idiv rcx
     pop rdx
     add rax,rdx
@@ -401,11 +427,13 @@ dispatch_q4k_mm_common:
 
 .use_pf:
     ; B > 16: shape-optimized BM=64 x BN=128 (block_x=256, 2Mx4N waves, 21504B LDS) WMMA prefill!
+    ; Supports M multiples of 64 (including M=202048 LM head via ceil(M/128) & row_base<M guard)!
     lea eax,[r10d + 63]
     shr eax,6                   ; n_btiles = ceil(B / 64)
-    mov edx,r12d
-    shl edx,1                   ; (M / 128) * 256 = M * 2
-    imul edx,eax                ; grid_x = (M / 128) * n_btiles * 256
+    lea edx,[r12d + 127]
+    shr edx,7                   ; n_mtiles = ceil(M / 128)
+    shl edx,8                   ; n_mtiles * 256
+    imul edx,eax                ; grid_x = ceil(M / 128) * n_btiles * 256
     mov rdi,[g_code_vram]
     add rdi,KSLOT_Q4K_WMMA_PF
     mov rsi,r9
@@ -883,9 +911,8 @@ muse_forward_cb:
     jmp .sync_only
 
 .lm_multi:
-    ; If B > MG_MAX_B (prefill batch with >=2 finishing/decode slots), ACT_DF_LOGITS only
-    ; holds 16 rows, so dispatch exact B=1 LM head per active output row (at most 16 slots!).
-    cmp r12d,MG_MAX_B
+    ; If B > DF_MAX_B (64), ACT_DF_LOGITS holds 64 rows -> fall back to exact B=1 per active row.
+    cmp r12d,DF_MAX_B
     ja .lm_multi_b1
 
     ; Multiple output rows (B <= 16: parallel decode / DFlash-2 verify!):
@@ -975,10 +1002,10 @@ muse_forward_cb:
     test rax,rax
     js fatal_sync
 
-    ; If B<=16 multi-row WMMA LM head ran, copy top-1 cand[b, 0] -> ARENA_OUT_IDS[b]
+    ; If B<=DF_MAX_B multi-row WMMA LM head ran, copy top-1 cand[b, 0] -> ARENA_OUT_IDS[b]
     cmp r13d,1
     jbe .fwd_ret
-    cmp r12d,MG_MAX_B
+    cmp r12d,DF_MAX_B
     ja .fwd_ret
     mov rbx,[g_arena]
     xor ecx,ecx
@@ -1209,7 +1236,7 @@ dflash_draft_block:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov dword [r9+0x1C],DF_BLOCK_SIZE
-    mov eax,DF_CONV_PROJ_DIM * 32
+    mov eax,DF_CONV_PROJ_DIM * ((DF_BLOCK_SIZE + 15) >> 4) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
 
     ; 3c. attn_conv side=0 + inline Q8_1 -> ACT_X_Q8
@@ -1349,7 +1376,7 @@ dflash_draft_block:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov dword [r9+0x1C],DF_BLOCK_SIZE
-    mov eax,DF_CONV_PROJ_DIM * 32
+    mov eax,DF_CONV_PROJ_DIM * ((DF_BLOCK_SIZE + 15) >> 4) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
 
     ; 3k. ffn_conv side=0 + inline Q8_1 -> ACT_X_Q8
@@ -1445,7 +1472,7 @@ dflash_draft_block:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_SEL_RANK
     mov dword [r9+0x1C],DF_N_DRAFT
-    mov eax,DF_SEL_RANK * 32
+    mov eax,DF_SEL_RANK * ((DF_N_DRAFT + 15) >> 4) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
 
     ; 6. Shared target LM head (202048 x 6656 Q4_K via WMMA) -> ACT_DF_LOGITS
@@ -2336,13 +2363,27 @@ run_cli_request:
     cmp eax,2
     jb .dec_b1
 
-    ; 1. Draft 15 tokens via DFlash-2
+    ; 1. Draft (DF_B - 1) tokens via DFlash-2 (timed in CLI!)
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[ts_df0]
+    mov eax,SYS_clock_gettime
+    syscall
+
     mov edi,r14d
     mov esi,ebx
     xor edx,edx
     call dflash_draft_block
 
-    ; 2. Verify [r14d, df_draft_ids[0..14]] in ONE B=16 target pass
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[ts_df1]
+    mov eax,SYS_clock_gettime
+    syscall
+    lea rdi,[ts_df0]
+    lea rsi,[ts_df1]
+    call diff_time_us
+    add [df_draft_us],rax
+
+    ; 2. Verify [r14d, df_draft_ids[0..DF_N_DRAFT-1]] in ONE B=DF_B target pass
     mov [b_tok_ids],r14d
     mov rbp,[g_arena]
     add rbp,ARENA_ROW_META
@@ -2371,7 +2412,16 @@ run_cli_request:
     mov dword [g_save_taps],0
     mov dword [g_is_prefill],0
 
-    ; 3. Count n_accept (0..15)
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[ts_df2]
+    mov eax,SYS_clock_gettime
+    syscall
+    lea rdi,[ts_df1]
+    lea rsi,[ts_df2]
+    call diff_time_us
+    add [df_verify_us],rax
+
+    ; 3. Count n_accept (0..DF_N_DRAFT)
     mov rbp,[g_arena]
     add rbp,ARENA_OUT_IDS
     xor ecx,ecx
@@ -2384,6 +2434,7 @@ run_cli_request:
     inc ecx
     jmp .cli_acc_lp
 .cli_acc_done:
+    inc qword [df_tot_rnd]
     add qword [df_tot_acc],rcx
     add qword [df_tot_dft],DF_N_DRAFT
 
@@ -2391,6 +2442,14 @@ run_cli_request:
     push rcx
     lea edi,[ecx + 1]
     call dflash_inject_taps
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[ts_df3]
+    mov eax,SYS_clock_gettime
+    syscall
+    lea rdi,[ts_df2]
+    lea rsi,[ts_df3]
+    call diff_time_us
+    add [df_inject_us],rax
     pop rcx
 
     ; 5. Emit accepted draft tokens out_ids[0 .. n_accept-1]; set r14d = out_ids[n_accept]
@@ -2501,6 +2560,24 @@ run_cli_request:
     lea rdi,[m_slash]
     call kfd_print_str
     mov rdi,[df_tot_dft]
+    call print_dec
+    lea rdi,[m_nl]
+    call kfd_print_str
+    lea rdi,[m_df_timing]
+    call kfd_print_str
+    mov rdi,[df_tot_rnd]
+    call print_dec
+    lea rdi,[m_sp]
+    call kfd_print_str
+    mov rdi,[df_draft_us]
+    call print_dec
+    lea rdi,[m_sp]
+    call kfd_print_str
+    mov rdi,[df_verify_us]
+    call print_dec
+    lea rdi,[m_sp]
+    call kfd_print_str
+    mov rdi,[df_inject_us]
     call print_dec
     lea rdi,[m_nl]
     call kfd_print_str

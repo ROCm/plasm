@@ -293,10 +293,14 @@ k_q4k_wmma_pf:
     s_mov_b32 s15, 32
 .Lwave_ntok_ok:
 
-    // row_base = wg_m * 128 + nx * 32 -> s22
+    // row_base = wg_m * 128 + nx * 32 -> s22 (guard row_base < M for M=202048 LM head!)
     s_lshl_b32 s22, s2, 7
     s_lshl_b32 s28, s21, 5
     s_add_u32 s22, s22, s28
+    s_cmp_lt_u32 s22, s10
+    s_cbranch_scc1 .Lrow_in_m
+    s_mov_b32 s15, 0
+.Lrow_in_m:
 
     // n_sblks = K >> 8; w_row_stride = n_sblks * 144
     s_lshr_b32 s17, s11, 8
@@ -414,7 +418,9 @@ k_q4k_wmma_pf:
         v_mov_b32_e32 \reg, 0
     .endr
 
-    // Prologue: prefetch superblock 0's W0/W1 headers + group-0 qs!
+    // Prologue: prefetch superblock 0's W0/W1 headers + group-0 qs (only if wave active!)
+    s_cmp_eq_u32 s15, 0
+    s_cbranch_scc1 .Lsb_loop
     global_load_b128 v[20:23],  v4, s[6:7]   offset:0
     global_load_b128 v[98:101], v4, s[30:31] offset:0
     global_load_b128 v[24:27],  v4, s[6:7]   offset:16

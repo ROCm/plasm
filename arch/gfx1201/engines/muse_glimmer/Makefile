@@ -3,6 +3,7 @@ NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/t
 BUILD := build
 MAX_SEQ ?= 32768
 MAX_SLOTS ?= 16
+DF_B ?= 24
 
 KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_q4k_wmma_pf_gu k_embed_q4k k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_wmma_pf \
@@ -12,7 +13,7 @@ KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS)
+DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS) -DDF_B=$(DF_B)
 
 .PHONY: all serve kernels verify-kernels verify clean
 
@@ -35,16 +36,16 @@ $(BUILD)/gguf_muse.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/gguf_muse_cli.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/gguf_dflash2.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/gguf_dflash2_cli.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/main.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -DSERVE_CB -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@

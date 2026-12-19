@@ -112,20 +112,24 @@ endstruc
 ; DFlash-2 drafter & tap-injection activation buffers (inject up to 512, draft=16)
 %define ACT_DF_FC_Q8        0xCD50000       ; Q8_1 [512, 1040] = 21,299,200 B (0x1450000)
 %define ACT_DF_X            0xE1A0000       ; F32 [512, 6656]  = 13,631,488 B (0x0D00000)
-%define ACT_DF_NORM         0xEEA0000       ; F32 [16, 6656]   =    425,984 B (0x0070000)
-%define ACT_DF_DYN          0xEF10000       ; F32 [16, 1664]   =    106,496 B (0x0020000)
-%define ACT_DF_Q            0xEF30000       ; F32 [16, 4096]   =    262,144 B (0x0040000)
-%define ACT_DF_K            0xEF70000       ; F32 [512, 1024]  =  2,097,152 B (0x0200000)
-%define ACT_DF_V            0xF170000       ; F32 [512, 1024]  =  2,097,152 B (0x0200000)
-%define ACT_DF_TOPK_PV      0xF370000       ; F32 [16, 1024]   =     65,536 B (0x0010000)
-%define ACT_DF_TOPK_PI      0xF380000       ; U32 [16, 1024]   =     65,536 B (0x0010000)
-%define ACT_DF_LOGITS       0xF390000       ; F32 [16, 202048] = 12,931,072 B (0x0C60000)
-%define ACT_TOTAL_BYTES     0x10000000      ; 256 MiB total
+%define ACT_DF_NORM         0xEEA0000       ; F32 [64, 6656]   =  1,703,936 B (0x01A0000)
+%define ACT_DF_DYN          0xF040000       ; F32 [64, 1664]   =    425,984 B (0x0070000)
+%define ACT_DF_Q            0xF0B0000       ; F32 [64, 4096]   =  1,048,576 B (0x0100000)
+%define ACT_DF_K            0xF1B0000       ; F32 [512, 1024]  =  2,097,152 B (0x0200000)
+%define ACT_DF_V            0xF3B0000       ; F32 [512, 1024]  =  2,097,152 B (0x0200000)
+%define ACT_DF_TOPK_PV      0xF5B0000       ; F32 [64, 1024]   =    262,144 B (0x0040000)
+%define ACT_DF_TOPK_PI      0xF5F0000       ; U32 [64, 1024]   =    262,144 B (0x0040000)
+%define ACT_DF_LOGITS       0xF630000       ; F32 [64, 202048] = 51,724,288 B (0x3160000)
+%define ACT_TOTAL_BYTES     0x12800000      ; 296 MiB total
 
 ; DFlash-2 constants & per-layer descriptor (128 bytes x 5 layers)
 %define DF_N_LAYER          5
-%define DF_BLOCK_SIZE       16
-%define DF_N_DRAFT          15
+%define DF_MAX_B            64
+%ifndef DF_B
+%define DF_B                24
+%endif
+%define DF_BLOCK_SIZE       DF_B
+%define DF_N_DRAFT          (DF_B - 1)
 %define DF_KV_DIM           1024            ; 8 KV heads * 128
 %define DF_CONV_PROJ_DIM    1664            ; 2 * 2 * (6656 / 16)
 %define DF_SEL_RANK         256
@@ -156,9 +160,9 @@ endstruc
 %define ARENA_OUT_VALS      0x0800          ; F32 [512] argmax logit values (2048 B)
 %define ARENA_ROW_META      0x1000          ; {u32 pos, u32 slot}[512] (4096 B)
 %define ARENA_LM_ROW_IDX    0x2000          ; u32 [512] active row indices (2048 B)
-%define ARENA_DF_UNARY      0x2800          ; F32 [16, 16] top-k unary logits (1024 B)
-%define ARENA_DF_CAND       0x2C00          ; U32 [16, 16] top-k token ids (1024 B)
-%define ARENA_DF_GATES      0x3000          ; F32 [16, 256] selector gates (16384 B)
-%define ARENA_TOK_IDS       0x7000          ; U32 [512] token ids for GPU k_embed_q4k (2048 B)
-%define ARENA_KA_BASE       0x8000          ; kernarg ring starts at +32 KiB (up to 1 MiB)
+%define ARENA_TOK_IDS       0x2800          ; U32 [512] token ids for GPU k_embed_q4k (2048 B)
+%define ARENA_DF_UNARY      0x3000          ; F32 [64, 16] top-k unary logits (4096 B)
+%define ARENA_DF_CAND       0x4000          ; U32 [64, 16] top-k token ids (4096 B)
+%define ARENA_DF_GATES      0x5000          ; F32 [64, 256] selector gates (65536 B)
+%define ARENA_KA_BASE       0x18000         ; kernarg ring starts at +96 KiB (up to 1 MiB)
 %define ARENA_KA_MASK       0x0F0000        ; reset threshold (960 KiB)

@@ -398,10 +398,14 @@ times (256 - 64) db 0
     R4_S_MOV_B32         15, R_IMM(32)
 .wave_ntok_ok:
 
-    ; row_base = wg_m * 128 + nx * 32 -> s22
+    ; row_base = wg_m * 128 + nx * 32 -> s22 (guard row_base < M for M=202048 LM head!)
     R4_S_LSHL_B32        22, 2, R_IMM(7)
     R4_S_LSHL_B32        28, 21, R_IMM(5)
     R4_S_ADD_CO_U32      22, 22, 28
+    R4_S_CMP_LT_U32      22, 10
+    R4_S_CBRANCH_SCC1    .row_in_m
+    R4_S_MOV_B32         15, R_IMM(0)
+.row_in_m:
 
     ; n_sblks = K >> 8; w_row_stride = n_sblks * 144
     R4_S_LSHR_B32        17, 11, R_IMM(8)
@@ -530,13 +534,16 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
-    ; Prologue: prefetch superblock 0's W0/W1 headers + group-0 qs!
+    ; Prologue: prefetch superblock 0's W0/W1 headers + group-0 qs (only if wave active!)
+    R4_S_CMP_EQ_U32      15, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .prol_x
     R4_GLOBAL_LOAD_B128  20, 4, 6,  0
     R4_GLOBAL_LOAD_B128  86, 4, 30, 0
     R4_GLOBAL_LOAD_B64   24, 5, 6,  0
     R4_GLOBAL_LOAD_B64   26, 5, 6,  16
     R4_GLOBAL_LOAD_B64   28, 5, 30, 0
     R4_GLOBAL_LOAD_B64   30, 5, 30, 16
+.prol_x:
 
     ; Full tile (wg_n_tok == 64): also prefetch superblock 0's X into v44,48,32,36,124,126!
     R4_S_CMP_EQ_U32      29, R_IMM(64)
@@ -643,6 +650,22 @@ times (256 - 64) db 0
     WMMA_Q4K_GROUP_PF    3, -1
 
 .sb_skip_wave:
+    ; If wg_n_tok == 64 and this wave skipped compute (row_base >= M on M=202048),
+    ; it still participates in next-sb X prefetch so top of .sb_loop stays uniform!
+    R4_S_CMP_EQ_U32      15, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .sb_bar_adv
+    R4_S_CMP_EQ_U32      29, R_IMM(64)
+    R4_S_CBRANCH_SCC0    .sb_bar_adv
+    R4_S_ADD_CO_U32      28, 18, R_IMM(1)
+    R4_S_CMP_LT_U32      28, 17
+    R4_S_CBRANCH_SCC0    .sb_bar_adv
+    R4_GLOBAL_LOAD_B128  44,  6, 8, (320 + 0)
+    R4_GLOBAL_LOAD_B128  48,  6, 8, (320 + 80)
+    R4_GLOBAL_LOAD_B128  32,  6, 8, (320 + 160)
+    R4_GLOBAL_LOAD_B128  36,  6, 8, (320 + 240)
+    R4_GLOBAL_LOAD_B64   124, 7, 8, (320 + 0)
+    R4_GLOBAL_LOAD_B64   126, 7, 8, (320 + 160)
+.sb_bar_adv:
     R4_S_BARRIER
 
     R4_S_ADD_CO_U32      6,  6,  19
