@@ -7,6 +7,8 @@ usage: python3 -I census_src.py <trace_dir> <isa-census.tsv> <isa-map.tsv> LIST.
 Every leaf macro call in the trace is one gfx12 instruction (R4_S_BARRIER is two). The
 macro's evaluated arguments give operands, offsets, registers and VOPD parities, so the
 census applies the same rules as plasm_isa.py (translator) without disassembling.
+It counts source TRANS sites, not inserted waits: only the translator sees the final
+CFG after instruction expansion. Its report.json includes those waits in extra_insns.
 """
 
 import collections
@@ -143,7 +145,7 @@ SIG = {
     "R4_GLOBAL_STORE_B128": ("global_store_b128", "va v4 sa i"),
 }
 
-# rule id -> (gfx12 form, gfx11.5 form or rewrite, class, handled, citations)
+# rule id -> (gfx12 form, gfx11.0 form or rewrite, class, handled, citations)
 L = "ref/llvm/llvm/lib/Target/AMDGPU/"
 RULES = collections.OrderedDict(
     [
@@ -155,7 +157,7 @@ RULES = collections.OrderedDict(
                 "mechanical",
                 "yes",
                 L
-                + 'SOPInstructions.td:3067 (gfx12 0x040), :3276 (S_WAITCNT gfx11 0x009); Utils/AMDGPUBaseInfo.cpp:67-75 (gfx11 vmcnt [15:10], 6 bits) and :103-105 (loadcnt 6 bits). Equal: gfx11 vmcnt counts VMEM loads/atomics-with-return only (stores in vscnt, FeatureVscnt GCNFeatures.td:1893-1926), same set and order as loadcnt. RDNA3.5 ISA guide sec. "Data Dependency Resolution" / s_waitcnt',
+                + 'SOPInstructions.td:3059 (gfx12 0x040), :3268 (S_WAITCNT gfx11 0x009); Utils/AMDGPUBaseInfo.cpp:67-75 (gfx11 vmcnt [15:10], 6 bits) and :103-105 (loadcnt 6 bits). Equal: gfx11 vmcnt counts VMEM loads/atomics-with-return only (stores in vscnt, FeatureVscnt GCNFeatures.td:1956), same set and order as loadcnt. RDNA3 ISA guide sec. "Data Dependency Resolution" / s_waitcnt',
             ),
         ),
         (
@@ -217,11 +219,11 @@ RULES = collections.OrderedDict(
             "ttmp9",
             (
                 "ttmp9 as SGPR source (workgroup id X, architected SGPRs)",
-                "s2 (COMPUTE_PGM_RSRC2.TGID_X_EN=1, USER_SGPR_COUNT=2), or a copy of s2 made at entry into a never-referenced SGPR",
+                "TGID_X_EN=1; after the system SGPR prologue use s2 directly, or copy s2 at entry to a never-referenced SGPR",
                 "mechanical",
                 "yes",
                 L
-                + 'GCNFeatures.td:2493 (FeatureArchitectedSGPRs in ISAVersion12, absent from ISAVersion11_5_1 :2430-2445); ref/extra/AMDGPUUsage.md:7811-7845 (USER_SGPR_COUNT, ENABLE_SGPR_WORKGROUP_ID_X); AMDGPUUsage "Initial Kernel Execution State" (system SGPRs follow user SGPRs)',
+                + 'GCNFeatures.td:2544 (FeatureArchitectedSGPRs in ISAVersion12, absent from ISAVersion11_0 :2406-2432,2451-2473); ref/extra/AMDGPUUsage.md:7811-7845 (USER_SGPR_COUNT, ENABLE_SGPR_WORKGROUP_ID_X); AMDGPUUsage "Initial Kernel Execution State" (system SGPRs follow user SGPRs)',
             ),
         ),
         (
@@ -242,7 +244,7 @@ RULES = collections.OrderedDict(
                 "mechanical",
                 "yes",
                 L
-                + 'VOP2Instructions.td:1962-1963 (gfx12 0x015/0x016 renamed from V_MIN_F32/V_MAX_F32), :2635-2636 (gfx11 0x00f/0x010); ref/extra/AMDGPUUsage.md:7683-7700 (IEEE_MODE). gfx12 min_num = IEEE 754-2019 minimumNumber (a NaN input returns the other operand); gfx11 with IEEE_MODE=0 also returns the non-NaN operand for qNaN and sNaN. With IEEE_MODE=1 an sNaN input gives qNaN: so RSRC1.IEEE_MODE must be 0. RDNA3.5 ISA guide V_MIN_F32/V_MAX_F32 and sec. "IEEE mode"; RDNA4 ISA guide V_MIN_NUM_F32.',
+                + 'VOP2Instructions.td:1962-1963 (gfx12 0x015/0x016 renamed from V_MIN_F32/V_MAX_F32), :2635-2636 (gfx11 0x00f/0x010); ref/extra/AMDGPUUsage.md:7683-7700 (IEEE_MODE). gfx12 min_num = IEEE 754-2019 minimumNumber (a NaN input returns the other operand); gfx11 with IEEE_MODE=0 also returns the non-NaN operand for qNaN and sNaN. With IEEE_MODE=1 an sNaN input gives qNaN: so RSRC1.IEEE_MODE must be 0. RDNA3 ISA guide V_MIN_F32/V_MAX_F32 and sec. "IEEE mode"; RDNA4 ISA guide V_MIN_NUM_F32.',
             ),
         ),
         (
@@ -307,18 +309,18 @@ RULES = collections.OrderedDict(
                 "mechanical",
                 "yes",
                 L
-                + "VOPDInstructions.td:213-214; Utils/AMDGPUBaseInfo.h:717-722 (VOPD_GFX11_VGPR_BANK_MASKS {1,1,1,1}); Utils/AMDGPUBaseInfo.cpp:1053-1110; GCNFeatures.td:1313-1317 (VOPDInterlockHazard), :2431 (in ISAVersion11_5_Common)",
+                + "VOPDInstructions.td:13-29,181; Utils/AMDGPUBaseInfo.h:718-725 (VOPD_GFX11_VGPR_BANK_MASKS {1,1,1,1}); Utils/AMDGPUBaseInfo.cpp:1088-1110; GCNFeatures.td:1333-1337,2455 (VOPDInterlockHazard)",
             ),
         ),
         (
             "vopd_split",
             (
-                "VOPD pair with same-parity X/Y src0 or src1 (legal on gfx12)",
+                "VOPD pair with same-parity X/Y src0 or src1",
                 "two VOP2 (v_fmac_f32_e32 / v_mul_f32_e32), ordered so neither reads the other result",
                 "mechanical",
                 "yes",
                 L
-                + 'Utils/AMDGPUBaseInfo.h:719-722 ("non-deterministic forwarding error may occur"); AsmParser/AMDGPUAsmParser.cpp:3829,3855 (llvm-mc checks only bank masks {1,3,3,1} and same-VGPR, not the gfx11 parity rule, so llvm-mc would accept the bad pair)',
+                + "Utils/AMDGPUBaseInfo.h:718-725; AsmParser/AMDGPUAsmParser.cpp:3824-3851. Check gfx11 parity regardless of the assembler's bank checks",
             ),
         ),
         (
@@ -357,7 +359,7 @@ RULES = collections.OrderedDict(
             "dot2",
             (
                 "v_dot2_f32_f16",
-                "same (VOP3P 0x13); gfx1151 rounds the fp32 sum inexactly (our measured note)",
+                "same (VOP3P 0x13)",
                 "mechanical",
                 "yes",
                 L + "VOP3PInstructions.td:3477; GCNSubtarget.h:634",
@@ -372,7 +374,7 @@ RULES = collections.OrderedDict(
                 "rewrite",
                 "no",
                 L
-                + 'VOP3PInstructions.td:2796 (gfx12 0x044), :3072 (gfx11 0x044); GCNFeatures.td:1009-1011 (WMMA256bInsts "A and B matrices have duplicated data"), :2398; GCNHazardRecognizer.cpp:2664-2716 (WMMA D -> next A/B needs one VALU on gfx11)',
+                + 'VOP3PInstructions.td:2796 (gfx12 0x044), :3072 (gfx11 0x044); GCNFeatures.td:1022-1024 (WMMA256bInsts "A and B matrices have duplicated data"), :2459; GCNHazardRecognizer.cpp:2692-2744 (WMMA D -> next A/B needs one VALU on gfx11)',
             ),
         ),
         (
@@ -383,7 +385,7 @@ RULES = collections.OrderedDict(
                 "redesign",
                 "no",
                 L
-                + "VOP3PInstructions.td:2390,2798 (WMMAInstGFX12 only); GCNFeatures.td:2506 (FP8ConversionInsts in ISAVersion12, absent from 11_5_1)",
+                + "VOP3PInstructions.td:2390,2798 (WMMAInstGFX12 only); GCNFeatures.td:2557 (FP8ConversionInsts in ISAVersion12, absent from 11_0)",
             ),
         ),
         (
@@ -393,7 +395,7 @@ RULES = collections.OrderedDict(
                 "redesign: no FP8 convert on gfx11; software pack (about 10-15 VALU per pair) or keep f16",
                 "redesign",
                 "no",
-                L + "GCNFeatures.td:990-1006 (FP8 conversion features), :2506; ISAVersion11_5_1 lacks them",
+                L + "GCNFeatures.td:976-991 (FP8 conversion features), :2557; ISAVersion11_0 lacks them",
             ),
         ),
         (
@@ -435,7 +437,7 @@ RULES = collections.OrderedDict(
 U = "ref/extra/AMDGPUUsage.md:"
 H = L + "GCNHazardRecognizer.cpp:"
 EXTRA_ROWS = [
-    # hazards of gfx1151 (FeatureISAVersion11_5_1, GCNFeatures.td:2430-2445), wave32
+    # gfx1100/1101/1102 wave32 hazards (GCNFeatures.td:2451-2473)
     (
         "hz_vopd_interlock",
         "hazard: VOPD X/Y src0/src1 with same VGPR parity (or same VGPR)",
@@ -443,7 +445,7 @@ EXTRA_ROWS = [
         "mechanical",
         "yes",
         L
-        + "GCNFeatures.td:1313-1317, :2431; Utils/AMDGPUBaseInfo.h:719-722. Hit in k_delta128_b4_fast (all 134 pairs: src0X == src0Y, legal only on gfx12, AsmParser :3829)",
+        + "GCNFeatures.td:1333-1337,2455; Utils/AMDGPUBaseInfo.h:718-725. Hit in k_delta128_b4_fast (all 134 pairs: src0X == src0Y)",
         "vopd_split",
     ),
     (
@@ -452,7 +454,7 @@ EXTRA_ROWS = [
         "one VALU or v_nop between them",
         "rewrite",
         "no (WMMA kernels are hand rewrites)",
-        H + "2664-2716. Census: no back-to-back dependent WMMA in the current kernels; the rewrite must keep it so",
+        H + "2692-2744. Census: no back-to-back dependent WMMA in the current kernels; the rewrite must keep it so",
         None,
     ),
     (
@@ -462,9 +464,9 @@ EXTRA_ROWS = [
         "mechanical",
         "yes (fails if seen)",
         L
-        + "GCNFeatures.td:2375 (VcmpxPermlaneHazard in ISAVersion11_Common); "
+        + "GCNFeatures.td:2425 (VcmpxPermlaneHazard in ISAVersion11_Common); "
         + H
-        + "1990-2023. Plasm uses neither instruction: not hit",
+        + "1980-2013. Neither instruction in the translated set: not hit",
         None,
     ),
     (
@@ -473,7 +475,7 @@ EXTRA_ROWS = [
         "s_waitcnt_depctr sa_sdst(0)",
         "n/a",
         "n/a",
-        L + "GCNSubtarget.h:677; " + H + "4105 (wave64 only). Plasm is wave32: not hit",
+        L + "GCNSubtarget.h:677; " + H + "4133 (wave64 only). Plasm is wave32: not hit",
         None,
     ),
     (
@@ -482,18 +484,18 @@ EXTRA_ROWS = [
         "s_waitcnt_depctr va_vdst(0)",
         "n/a",
         "n/a",
-        L + "GCNSubtarget.h:651; " + H + "2380 (wave64 only): not hit",
+        L + "GCNSubtarget.h:651; " + H + "2370 (wave64 only): not hit",
         None,
     ),
     (
         "hz_valu_trans_use",
-        "hazard: transcendental result used by next VALU",
-        "s_waitcnt_depctr va_vdst(0)",
-        "n/a",
-        "n/a",
+        "TRANS VGPR used by VALU with <=5 VALUs and <=1 TRANS between on any path (counts source TRANS sites)",
+        "s_waitcnt_depctr depctr_va_vdst(0) before consumer; VMEM, DS, EXP or va_vdst=0 expires the hazard",
+        "mechanical",
+        "yes",
         L
-        + "GCNFeatures.td:2390,2404 (VALUTransUseHazard only in ISAVersion11_Generic and 11_0_Common, not 11_5): not on gfx1151",
-        None,
+        + "GCNFeatures.td:1339-1342,2454; VOP1Instructions.td:356-378,549-556; GCNHazardRecognizer.cpp:2525-2609; Utils/AMDGPUBaseInfo.cpp:167-171. Wait counts in report.json",
+        "trans",
     ),
     (
         "hz_lds_direct",
@@ -510,7 +512,7 @@ EXTRA_ROWS = [
         "s_setprio around exports",
         "n/a",
         "n/a",
-        L + "GCNFeatures.td:2433 (11_5_Common); " + H + "4294. Exports only: not hit",
+        L + "GCNFeatures.td:2451-2460 (absent from 11_0_Common). No exports in Plasm",
         None,
     ),
     (
@@ -529,7 +531,7 @@ EXTRA_ROWS = [
         "n/a",
         "n/a",
         L
-        + 'GCNFeatures.td:1296-1299 (NoDataDepHazard "Does not need SW waitstates"), :1912 (in FeatureGFX11); '
+        + 'GCNFeatures.td:1316-1319 (NoDataDepHazard "Does not need SW waitstates"), :1959 (in FeatureGFX11); '
         + H
         + "574,734 (checks skipped)",
         None,
@@ -540,17 +542,45 @@ EXTRA_ROWS = [
         "none",
         "n/a",
         "n/a",
-        L + "GCNFeatures.td:2292-2298 (gfx10.1 only): not on gfx1151",
+        L + "GCNFeatures.td:2341-2350 (gfx10.1 only): not on gfx11.0",
         None,
     ),
     (
         "hz_gfx110_bugs",
-        "MADIntraFwd, UserSGPRInit16, PrivEnabledTrap2Nop, MSAALoadDstSel",
-        "none",
+        "remaining gfx11.0 bugs: PrivEnabledTrap2Nop, MSAALoadDstSel",
+        "none: no traps or MSAA loads; see separate MAD64 and SGPR rules",
         "n/a",
         "n/a",
-        L + "GCNFeatures.td:2386-2410 (11_Generic / 11_0 only): not on gfx1151",
-        None,
+        L + "GCNFeatures.td:431-440,2451-2460",
+        "trap_msaa",
+    ),
+    (
+        "hz_mad_intra_fwd",
+        "v_mad_co_u64_u32 / v_mad_co_i64_i32",
+        "v_mad_u64_u32 / v_mad_i64_i32; fail on destination/source overlap including either half of a pair",
+        "mechanical",
+        "yes",
+        L + "GCNFeatures.td:425-429,2456; VOP3Instructions.td:469-475 (earlyclobber),2441-2442,2637-2638",
+        "mad64",
+    ),
+    (
+        "lift_vopd",
+        "v_dual_{fmac,mul}_f32 pair with src0X == src0Y (VGPR)",
+        "re-encode both gfx12 words from parsed operands, check byte equality, then vopd_split",
+        "mechanical",
+        "yes",
+        L
+        + "VOPDInstructions.td:13-29,181; arch/gfx1201/engines/qwen4/kernels/k_delta128_b4_fast.asm:45-54. LLVM 22 rejects the shared src0",
+        "shared_src0",
+    ),
+    (
+        "lift_smov_literal",
+        "s_mov_b32 sN, inline-encodable integer in a literal word",
+        "re-encode both gfx12 words from parsed operands, check byte equality; gfx11 may inline",
+        "mechanical",
+        "yes",
+        L + "SOPInstructions.td:2304; toolchain/isa/rdna4_gfx12.inc:135-138. LLVM 22 folds lit() on SOP1",
+        "mov_literal",
     ),
     (
         "hz_scratch_svs",
@@ -564,11 +594,11 @@ EXTRA_ROWS = [
     (
         "hz_gfx12_valu_sgpr",
         "gfx12 VALUReadSGPRHazard (s_wait_alu)",
-        "none on gfx11",
-        "n/a",
-        "n/a",
-        L + "GCNSubtarget.h:679-681 (GFX12 only)",
-        None,
+        "no such hazard on gfx11; preserve explicit waits as s_waitcnt_depctr",
+        "mechanical",
+        "yes",
+        L + "GCNSubtarget.h:679-681 (GFX12 only); SOPInstructions.td:3267",
+        "wait_alu",
     ),
     (
         "perf_delay_alu",
@@ -576,7 +606,7 @@ EXTRA_ROWS = [
         "not inserted (correct without it; dependent VALU chains stall the wave)",
         "perf",
         "no",
-        "AMDGPUInsertDelayAlu (gfx11+); RDNA3.5 ISA guide S_DELAY_ALU",
+        "AMDGPUInsertDelayAlu (gfx11+); RDNA3 ISA guide S_DELAY_ALU",
         None,
     ),
     # kernel descriptor
@@ -587,7 +617,9 @@ EXTRA_ROWS = [
         "mechanical",
         "yes",
         U
-        + "7551-7570; ref/extra/AMDGPUBaseInfo.cpp:1394-1407 (getVGPREncodingGranule: 8 for wave32 without VGPRMSBs). Alloc granule 24 (Feature1536VGPRs, AMDGPUBaseInfo.cpp getVGPRAllocGranule) only sets occupancy",
+        + "7551-7570; "
+        + L
+        + "Utils/AMDGPUBaseInfo.cpp:1378-1413 (wave32 encoding granule 8; allocation granule 24 on gfx1100/1101, 16 on gfx1102 for occupancy only)",
         None,
     ),
     (
@@ -621,11 +653,29 @@ EXTRA_ROWS = [
     (
         "kd_rsrc2",
         "RSRC2 = USER_SGPR_COUNT 2 (+TGID_X_EN in some kernels)",
-        "USER_SGPR_COUNT 2, TGID_X_EN=1 whenever ttmp9 is read (s2), bit 6 0; LDS_SIZE filled by the host at dispatch (kfd.asm:95-104), granule 512 B on GFX7-GFX12",
+        "preserve system enables, enable TGID_X when ttmp9 is read, pad user inputs; kfd_enqueue fills LDS_SIZE at dispatch in 512 B units",
         "mechanical",
         "yes",
         U + "7811-7845, :7886-7900",
-        None,
+        "kernels",
+    ),
+    (
+        "kd_user_sgpr_init16",
+        "USER_SGPR_COUNT 2 (kernarg pointer)",
+        "16 minus enabled TGID_X/Y/Z and TG_SIZE; reserve unused user slots without changing kernel_code_properties (0x0408)",
+        "mechanical",
+        "yes",
+        L + "GCNFeatures.td:294-297,2462-2473 (gfx1100/1102); GCNSubtarget.h:583-585; SIISelLowering.cpp:3369-3389",
+        "kernels",
+    ),
+    (
+        "kd_system_sgpr_copy",
+        "body expects system SGPRs starting at s2",
+        "copy enabled system SGPRs down at entry before any other instruction (X only: s_mov_b32 s2, s15)",
+        "mechanical",
+        "yes",
+        L + "SIISelLowering.cpp:3381-3402 (system SGPRs follow user SGPRs); " + U + "7811-7845",
+        "system_moves",
     ),
     (
         "kd_rsrc3",
@@ -669,7 +719,7 @@ def sval(x):
 
 def analyze(path):
     with open(path) as fh:
-        rows = [l.rstrip("\n").split("\t") for l in fh if l.strip()]
+        rows = [line.rstrip("\n").split("\t") for line in fh if line.strip()]
     k = collections.Counter()
     vg, sg = set(), set()
     info = {
@@ -685,6 +735,9 @@ def analyze(path):
         "smem_bad": 0,
         "vopd": 0,
         "vopd_split": 0,
+        "shared_src0": 0,
+        "mov_literal": 0,
+        "trans": 0,
         "ttmp9": 0,
         "s2_written_before_last_ttmp9": False,
         "dpp_ctrls": set(),
@@ -714,6 +767,10 @@ def analyze(path):
             info["unknown"].add(op)
             continue
         mn, sig = SIG[op]
+        if mn in ("v_exp_f32", "v_log_f32", "v_rcp_f32", "v_rsq_f32", "v_sin_f32", "v_cos_f32"):
+            info["trans"] += 1
+        if op == "R4_S_MOV_B32_LIT" and (vals[1] <= 64 or vals[1] >= 0xFFFFFFF0):
+            info["mov_literal"] += 1
         kinds = sig.split()
         n = 2 if op == "R4_S_BARRIER" else 1
         info["insns"] += n
@@ -806,6 +863,8 @@ def analyze(path):
         elif op.startswith("R4_V_DUAL_"):
             info["vopd"] += 1
             vx, sx0, sx1, vy, sy0, sy1 = vals
+            if sx0 == sy0 and sx0 >= 256:
+                info["shared_src0"] += 1
             vy = (vy >> 1) << 1 | (0 if vx & 1 else 1)  # encoded vdstY drops bit 0
             bad = False
             if sx0 >= 256 and sy0 >= 256 and ((sx0 - 256) & 1) == ((sy0 - 256) & 1):
@@ -973,6 +1032,11 @@ def main(argv):
         tp = os.path.join(tdir, "%s.%s.tsv" % (eng, kname))
         k, info = analyze(tp)
         counts[col].update(k)
+        counts[col]["kernels"] += 1
+        system = ((info["rsrc2x"] >> 7) & 15) | bool(info["ttmp9"])
+        counts[col]["system_moves"] += system.bit_count()
+        for key in ("trans", "shared_src0", "mov_literal"):
+            counts[col][key] += info[key]
         counts[col]["ttmp9"] += info["ttmp9"]  # operand rule: overlaps instruction rows
         mech = sum(v for r, v in k.items() if RULES[r][2] == "mechanical")
         rew = sum(v for r, v in k.items() if RULES[r][2] == "rewrite")
@@ -993,6 +1057,8 @@ def main(argv):
         if info["smem_bad"]:
             hand.append("SMEM offset beyond 21 bits x%d" % info["smem_bad"])
         hz = []
+        if info["trans"]:
+            hz.append("VALUTransUse: %d TRANS sites (see translator for waits)" % info["trans"])
         if k["vopd_split"]:
             hz.append("VOPDInterlock(parity) x%d -> split" % k["vopd_split"])
         if info["wmma_chain"]:
@@ -1010,7 +1076,8 @@ def main(argv):
         dpp = ",".join(sorted({dpp_name(c) for c in info["dpp_ctrls"]})) or "-"
         wt = sum(k[r] for r in ("wait_loadcnt", "wait_storecnt", "wait_dscnt", "wait_kmcnt", "wait_loadcnt_dscnt"))
         extra = (
-            info["offset_adds"]
+            system.bit_count()
+            + info["offset_adds"]
             + k["smem_b96"]
             + k["vopd_split"]
             - k["barrier"] // 2
@@ -1061,7 +1128,7 @@ def main(argv):
         tot[col]["full"] += 1 if (rew + red == 0 and not info["hand"]) else 0
     Path(out_census).write_text("\n".join(out) + "\n")
     cols = ["qwen4_mtp3", "qwen4_other", "qwen4_unlisted", "dflash2", "exl3"]
-    mh = ["rule", "gfx12_form", "gfx1151_form_or_rewrite", "class", "handled_by_translator", "citations"] + [
+    mh = ["rule", "gfx12_form", "gfx1100_form_or_rewrite", "class", "handled_by_translator", "citations"] + [
         "uses_" + c for c in cols
     ]
     mo = ["\t".join(mh)]

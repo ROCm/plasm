@@ -1,7 +1,8 @@
 #!/bin/bash
-# Build Plasm kernels for gfx1151 from the unchanged gfx1201 sources.
+# Build Plasm kernels for gfx1100, gfx1101 and gfx1102 from gfx1201 sources or native LLVM asm.
 #
 # usage: build_kernels.sh [-k] [-o OUT] LIST...
+#        build_kernels.sh --native NAME KERNEL.s OBJ_BASE OUT.bin
 #   LIST : files with lines "<engine>\t<path relative to arch/gfx1201/engines>/k_*.asm"
 #          (arch/gfx1100/translate/lists/*.txt)
 #   -k   : keep going after a kernel fails (census mode); exit status is still 1
@@ -12,9 +13,9 @@
 #   2. split descriptor / code
 #   3. lift: llvm-mc .incbin wrapper (ELF) + llvm-objdump --mcpu=gfx1201
 #   4. round trip: re-assemble the lifted text for gfx1201, bytes must equal step 1
-#   5. translate to gfx11.5 text, assemble with llvm-mc --mcpu=gfx1100
-#   6. pack the Plasm blob (gfx1151 descriptor + pad + code) as OUT/bin/<k>.bin
-#   7. llvm-objdump --mcpu=gfx1100 of the result: no unknown words, same mnemonic sequence
+#   5. translate to gfx11.0 text with the shared workarounds, assemble with llvm-mc --mcpu=gfx1100
+#   6. pack the Plasm blob (gfx1100 descriptor + pad + code) as OUT/bin/<k>.bin
+#   7. verify packed bytes, descriptor, hazards and identical decoding on all three targets
 #
 # Linux x86-64. CPU tools only (nasm, ROCm LLVM >= 20, python3): no GPU dispatch, nothing opens /dev/kfd.
 set -euo pipefail
@@ -27,6 +28,50 @@ PY="${PY:-python3}"
 MC="$LLVM/llvm-mc"
 OBJDUMP="$LLVM/llvm-objdump"
 TOOL="$HERE/plasm_isa.py"
+MCFLAGS11=(-triple=amdgcn-amd-amdhsa -mcpu=gfx1100 -mattr=+wavefrontsize32)
+
+verify() {
+  local base="$1" blob="$2" target dis asm="$1.s"
+  local limit=() mode=()
+  if [ $# = 3 ]; then
+    # Native kernels can have literal data after s_endpgm. Verify those bytes as
+    # data, not instructions: the QSA RoPE tables include undecodable words.
+    asm="$base.native.s"
+    limit=(--stop-address="$(( $(stat -c %s "$blob") - 256 - $3 ))")
+    mode=(--native)
+  fi
+  for target in gfx1100 gfx1101 gfx1102; do
+    dis="$base.$target.dis"
+    if [ "$target" = gfx1100 ]; then dis="$base.dis"; fi
+    "$OBJDUMP" -d --mcpu="$target" --mattr=+wavefrontsize32 "${limit[@]}" "$base.o" > "$dis" || return 1
+  done
+  "$PY" -I "$TOOL" verify "$base.dis" "$asm" "$blob" "$base.gfx1101.dis" "$base.gfx1102.dis" "${mode[@]}"
+}
+
+if [ "${1:-}" = --native ]; then
+  [ $# = 5 ] || { echo "usage: $0 --native NAME KERNEL.s OBJ_BASE OUT.bin" >&2; exit 2; }
+  name="$2" src="$3" base="$4" blob="$5"
+  # Let llvm-mc expand macros and includes but retain labels, expressions and
+  # descriptor directives. Require the complete unmodified object to round trip.
+  "$MC" "${MCFLAGS11[@]}" -I "$(dirname "$src")" -filetype=obj "$src" -o "$base.raw.o"
+  "$MC" "${MCFLAGS11[@]}" -I "$(dirname "$src")" -filetype=asm "$src" -o "$base.raw.s"
+  "$MC" "${MCFLAGS11[@]}" -filetype=obj "$base.raw.s" -o "$base.rt.o"
+  cmp "$base.raw.o" "$base.rt.o"
+  data_bytes=$("$PY" -I "$TOOL" native "$name" "$base.raw.s" "$base.native.s" "$base.report.json")
+  "$MC" "${MCFLAGS11[@]}" -filetype=obj "$base.native.s" -o "$base.o"
+  # mkblob can also use a relocatable object when ld.lld is unavailable.
+  if [ "${NOLINK:-0}" = 1 ]; then
+    cp "$base.o" "$base.so"
+  elif ! "$LLVM/ld.lld" -shared "$base.o" -o "$base.so"; then
+    [ "${NOLINK:-0}" = auto ] || exit 1
+    cp "$base.o" "$base.so"
+  fi
+  "$PY" -I "${MKBLOB:-$HERE/../tools/mkblob.py}" "$base.so" "$name" "$base.tmp.bin"
+  verify "$base" "$base.tmp.bin" "$data_bytes"
+  mv "$base.tmp.bin" "$blob"
+  exit 0
+fi
+
 OUT="$PWD/out"
 KEEP=0
 
@@ -44,12 +89,10 @@ for t in "$NASM" "$MC" "$OBJDUMP"; do
   command -v "$t" >/dev/null || { echo "FAIL tool: $t not found" >&2; exit 1; }
 done
 mkdir -p "$OUT/bin" "$OUT/work"
+OUT="$(cd "$OUT" && pwd)"
 KROOT="$PORT/arch/gfx1201/engines"
 MCFLAGS12=(-triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -mattr=+wavefrontsize32)
-MCFLAGS11=(-triple=amdgcn-amd-amdhsa -mcpu=gfx1100 -mattr=+wavefrontsize32)
 
-ALLOW=""
-[ "$KEEP" = 1 ] && ALLOW=--allow-rewrite
 fail_count=0
 ok_count=0
 STATUS="$OUT/status.tsv"
@@ -75,13 +118,11 @@ build_one() {
     "$PY" -I "$TOOL" elftext "$w/k.rt.o" "$w/k.rt.code" &&
     "$PY" -I "$TOOL" cmp "$w/k.code" "$w/k.rt.code" "$w/k.gfx12.dis" &&
     step=translate && "$PY" -I "$TOOL" translate "$engine/$k" "$w/k.gfx12.dis" "$w/k.desc.json" \
-        "$w/k.gfx11.s" "$w/report.json" $ALLOW &&
-    step=rewrite-check && ! grep -q 'HAND-REWRITE' "$w/k.gfx11.s" &&
+        "$w/k.gfx11.s" "$w/report.json" &&
     step=assemble11 && "$MC" "${MCFLAGS11[@]}" -filetype=obj "$w/k.gfx11.s" -o "$w/k.gfx11.o" &&
     "$PY" -I "$TOOL" elftext "$w/k.gfx11.o" "$w/k.gfx11.code" &&
     step=pack && "$PY" -I "$TOOL" pack "$w/k.gfx11.code" "$w/k.desc.json" "$w/report.json" "$w/k.bin" &&
-    step=verify11 && "$OBJDUMP" -d --mcpu=gfx1100 --mattr=+wavefrontsize32 "$w/k.gfx11.o" > "$w/k.gfx11.dis" &&
-    "$PY" -I "$TOOL" verify "$w/k.gfx11.dis" "$w/k.gfx11.s" "$(stat -c %s "$w/k.gfx11.code")" &&
+    step=verify11 && verify "$w/k.gfx11" "$w/k.bin" &&
     cp "$w/k.bin" "$OUT/bin/$k.bin"
   } > "$w/log.txt" 2>&1
   local rc=$?

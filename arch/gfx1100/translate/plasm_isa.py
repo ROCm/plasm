@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plasm gfx1201 (RDNA4) -> gfx1151 (RDNA 3.5) kernel lift and translation.
+"""Plasm gfx1201 (RDNA4) -> gfx1100/1101/1102 (RDNA3) kernel lift and translation.
 
 Python 3 standard library only. No LLVM or NASM calls here; build_kernels.sh runs
 the tools and calls the subcommands below between them.
@@ -13,8 +13,12 @@ Pipeline for one kernel (see build_kernels.sh):
   5. translate: k.gfx12.dis + k.desc.json -> k.gfx11.s, k.report.json
      llvm-mc --mcpu=gfx1100 k.gfx11.s ; elftext -> k.gfx11.code
   6. pack     : k.gfx11.code + k.desc.json + report -> k.bin (Plasm blob format)
-  7. verify   : llvm-objdump --mcpu=gfx1100 of the result; no unknown words, and the
-                mnemonic sequence equals the one translate emitted.
+  7. verify   : check the packed bytes, SGPR layout and entry moves, mnemonic sequence,
+                hazards and identical decoding on all three gfx11.0 targets.
+
+For native gfx11.0 kernels, llvm-mc expands the assembly with symbolic labels intact.
+After an exact object round trip, native applies the same SGPR and hazard rules before
+the final assembly, mkblob.py and verify.
 
 Every rule in RULES / translate() is documented in isa-map.tsv (this directory) with its LLVM citation.
 """
@@ -61,6 +65,8 @@ VALU_RENAME_SUB = [
     ("max_num_f32", "max_f32"),
     ("min_num_f16", "min_f16"),
     ("max_num_f16", "max_f16"),
+    ("mad_co_u64_u32", "mad_u64_u32"),
+    ("mad_co_i64_i32", "mad_i64_i32"),
 ]
 
 # Instructions with no gfx11 form at all: these are hand-rewrite items, never translated.
@@ -75,7 +81,13 @@ NO_GFX11 = [
 # lane, replicated across half-waves; gfx12: 8). Hand rewrite.
 WMMA_RE = re.compile(r"^v_wmma_")
 
-BRANCH_RE = re.compile(r"^s_(branch|cbranch_\w+)$")
+BRANCH_RE = re.compile(r"^s_(branch|cbranch_(scc[01]|vccn?z|execn?z|cdbg(user|sys(_(and|or)_user)?)))$")
+
+# GCNFeatures.td:2451-2473, VOP1Instructions.td:356-378,549-556. Match all encoding suffixes.
+TRANS_RE = re.compile(r"^v_((exp|log|rcp|rsq|sqrt|sin|cos)_f(16|32)|rcp_iflag_f32|(rcp|rsq|sqrt)_f64)(_|$)")
+MAD64_RE = re.compile(r"^v_mad_(u64_u32|i64_i32)(_|$)")
+VMEM_DS = ("global_", "buffer_", "tbuffer_", "flat_", "scratch_", "image_", "ds_")
+WAIT_VDST = "s_waitcnt_depctr depctr_va_vdst(0)"
 
 SCALAR_NOWRITE = re.compile(
     r"^s_(cmp|bitcmp|cbranch|branch|wait|nop|endpgm|barrier|code_end|sleep|setprio|"
@@ -297,6 +309,14 @@ INSN_LINE = re.compile(
 )
 
 
+def direct_branch(mnem):
+    if BRANCH_RE.match(mnem):
+        return True
+    if "branch" in mnem or mnem.startswith(("s_setpc", "s_swappc", "s_call", "s_rfe", "s_subvector_loop", "s_trap")):
+        raise Fail("unsupported control flow: " + mnem)
+    return False
+
+
 def parse_dis(path, code_len=None):
     insns = []
     in_text = False
@@ -314,7 +334,10 @@ def parse_dis(path, code_len=None):
             if not m:
                 raise Fail("unparsed disassembly line: %r" % line)
             text = m.group("text")
-            if "unknown" in text or text.startswith((".long", ".word")):
+            if "unknown" in text or "invalid" in text or text.startswith((".long", ".word")):
+                # LLVM 22 prints the gfx12 R4_V_CVT_PK_FP8_F32_{LO,HI} words as .long.
+                if int(m.group("words").split()[0], 16) & 0xFFFFBF00 == 0xD7690000:
+                    raise Fail("needs hand rewrite: undecodable FP8 convert at 0x%s (no gfx11 form)" % m.group("addr"))
                 raise Fail("undecodable word at 0x%s: %s" % (m.group("addr"), text))
             words = [int(w, 16) for w in m.group("words").split()]
             insns.append(Insn(int(m.group("addr"), 16), words, text))
@@ -327,7 +350,9 @@ def parse_dis(path, code_len=None):
     if code_len is not None and pc != code_len:
         raise Fail("disassembly covers %d bytes, code is %d" % (pc, code_len))
     for i in insns:
-        if BRANCH_RE.match(i.mnem):
+        if direct_branch(i.mnem):
+            if len(i.words) != 1 or len(i.ops) != 1:
+                raise Fail("not a direct SOPP branch: " + i.text)
             simm = i.words[0] & 0xFFFF
             if simm & 0x8000:
                 simm -= 0x10000
@@ -381,13 +406,39 @@ def base_words(w):
     return 2  # VOP3, VOP3P, VOPD, DS, SMEM
 
 
+def rt_words(insn, first, second):
+    """Emit only words reconstructed from the text, never an unchecked raw copy."""
+    if [first, second] != insn.words:
+        raise Fail("lift re-encoding differs at 0x%x: %s" % (insn.addr, insn.text))
+    return ".long 0x%08x, 0x%08x" % (first, second)
+
+
+def rt_vopd(insn):
+    """LLVM 22 rejects identical src0 VGPRs even on gfx1201. Rebuild Plasm's
+    R4_V_DUAL_{FMAC,MUL}_F32 encodings (k_delta128_b4_fast.asm:45-54) instead.
+    vdstY[0] is implicit: it must be the complement of vdstX[0]."""
+    (mx, ox, mods_x), (my, oy, mods_y) = insn.vopd
+    bases = {"v_dual_fmac_f32": 0xC8000000, "v_dual_mul_f32": 0xC8C60000}
+    if mx != my or mx not in bases or mods_x or mods_y or len(ox) != 3 or len(oy) != 3 or ox[1] != oy[1]:
+        return insn.text
+    regs = [vgpr_of(op) for op in ox + oy]
+    if any(reg is None or reg >= NUM_VGPRS for reg in regs):
+        return insn.text
+    dst_x, src0_x, src1_x, dst_y, src0_y, src1_y = regs
+    if (dst_x ^ dst_y) & 1 == 0:
+        raise Fail("VOPD destinations have the same parity: " + insn.text)
+    first = bases[mx] | (src1_x << 9) | 0x100 | src0_x
+    second = (dst_x << 24) | ((dst_y >> 1) << 17) | (src1_y << 9) | 0x100 | src0_y
+    return rt_words(insn, first, second)
+
+
 def force_literal(i):
     """Text of i with lit() around a literal whose value is also an inline constant.
 
     Plasm sometimes puts an inline-encodable value (-1, 0, 12) in a literal dword; llvm-mc
     would re-encode it as an inline constant, so the round trip wraps it in lit(). Only
     the round-trip source uses this; gfx11 output keeps the plain value (same result)."""
-    if i.vopd or len(i.words) != base_words(i.words[0]) + 1:
+    if len(i.words) != base_words(i.words[0]) + 1:
         return i.text
     lit = i.words[-1]
     if lit not in INLINE_INT and lit not in INLINE_F32:
@@ -399,6 +450,12 @@ def force_literal(i):
         except ValueError:
             continue
         if (v & 0xFFFFFFFF) == lit:
+            # LLVM 22 folds even lit(0) on SOP1. Re-encode R4_S_MOV_B32_LIT
+            # (rdna4_gfx12.inc:135-138) exactly, including the literal selector.
+            if i.mnem == "s_mov_b32" and k == 1 and len(ops) == 2 and not i.mods and re.fullmatch(r"s\d+", ops[0]):
+                dst = int(ops[0][1:])
+                if dst < NUM_SGPRS:
+                    return rt_words(i, 0xBE8000FF | (dst << 16), v & 0xFFFFFFFF)
             ops[k] = "lit(%s)" % op
             return fmt(i.mnem, ops, i.mods)
     return i.text
@@ -412,6 +469,8 @@ def rt_source(insns):
             out.append(label(i.addr) + ":")
         if i.target is not None:
             out.append("  " + branch_text(i, label(i.target)))
+        elif i.vopd:
+            out.append("  " + rt_vopd(i))
         else:
             out.append("  " + force_literal(i))
     return "\n".join(out) + "\n"
@@ -774,6 +833,16 @@ def smem_lines(ctx, i):
     return [i.text]
 
 
+def map_tgid(ctx, operands):
+    ops = list(operands)
+    for index, op in enumerate(ops):
+        if "ttmp" in op:
+            if op != "ttmp9":
+                raise Fail("operand %s has no rule (only ttmp9 = workgroup id X is mapped)" % op)
+            ops[index] = "s%d" % ctx.tgid_sgpr
+    return ops
+
+
 # ---- VOPD ---------------------------------------------------------------------------------
 
 VOPD_TO_VOP = {
@@ -798,14 +867,15 @@ def vgpr_of(op):
 
 
 def vopd_lines(ctx, i):
-    (mx, ox, dx), (my, oy, dy) = i.vopd
+    (mx, src_x, dx), (my, src_y, dy) = i.vopd
     if dx or dy:
         raise Fail("VOPD with modifiers: %s" % i.text)
+    ox, oy = map_tgid(ctx, src_x), map_tgid(ctx, src_y)
     mx2, my2 = rename_valu(mx), rename_valu(my)
-    renamed = (mx2 != mx) or (my2 != my)
+    renamed = mx2 != mx or my2 != my or ox != src_x or oy != src_y
     # gfx11 VOPD rules (AMDGPUBaseInfo.h VOPD_GFX11_VGPR_BANK_MASKS = {1,1,1,1} when the
-    # subtarget has VOPDInterlockHazard; gfx1151 has it, GCNFeatures.td ISAVersion11_5_Common;
-    # llvm-mc does not pass that flag, AMDGPUAsmParser.cpp:3855, so the translator checks it).
+    # subtarget has VOPDInterlockHazard; GCNFeatures.td:1333-1337,2451-2460).
+    # Do not rely on llvm-mc's version-dependent bank checks.
     bad = []
     nx, ny = len(ox), len(oy)
     for k in range(max(nx, ny)):
@@ -860,7 +930,7 @@ def translate_insn(ctx, i, idx):
         ctx.form(form_key(i), "rewrite", "gfx11 WMMA: A/B replicated across half-waves (16 elems/lane)")
         ctx.report["hand_rewrite"].append("%s @0x%x: gfx11 WMMA operand layout" % (m, i.addr))
         return None
-    if m.startswith("s_wait_"):
+    if m.startswith("s_wait_") and m != "s_wait_alu":
         return wait_lines(ctx, i)
     if m == "s_barrier_signal":
         if i.ops != ["-1"]:
@@ -894,14 +964,8 @@ def translate_insn(ctx, i, idx):
     if m.startswith("v_dot") and any(x.startswith("op_sel:") for x in i.mods):
         # hasDOTOpSelHazard (GCNSubtarget.h:634): gfx11 cannot use op_sel with v_dot
         raise Fail("%s with op_sel: not allowed on gfx11" % m)
-    ops = list(i.ops)
-    changed = m2 != m
-    for k, op in enumerate(ops):
-        if "ttmp" in op:
-            if op != "ttmp9":
-                raise Fail("operand %s has no rule (only ttmp9 = workgroup id X is mapped)" % op)
-            ops[k] = "s%d" % ctx.tgid_sgpr
-            changed = True
+    ops = map_tgid(ctx, i.ops)
+    changed = m2 != m or ops != i.ops
     if m == "s_mov_b32" and ops[0] == ops[1] and changed:
         ctx.form(form_key(i), "mechanical", "dropped (s_mov_b32 sN, sN after ttmp9 -> s2)")
         ctx.report["extra_insns"] -= 1
@@ -913,8 +977,8 @@ def translate_insn(ctx, i, idx):
 def plan_tgid(ctx):
     """Decide where gfx11 code reads workgroup id X.
 
-    gfx12 reads it from ttmp9 (architected SGPRs). On gfx11 COMPUTE_PGM_RSRC2.TGID_X_EN puts it
-    in the first SGPR after the user SGPRs: USER_SGPR_COUNT is 2 (kernarg pointer), so s2.
+    gfx12 reads it from ttmp9 (architected SGPRs). Our gfx11.0 prologue first moves the
+    system SGPRs down past the reserved inputs, restoring the kernel body's X in s2.
     If every ttmp9 read happens before anything can write s2 in the entry block, read s2
     directly. Otherwise copy s2 at entry into an SGPR the kernel never references.
     """
@@ -1012,6 +1076,13 @@ def check_global_tmp_conflicts(ctx):
     return True
 
 
+def padded_sgprs(system_count):
+    """UserSGPRInit16Bug (SIISelLowering.cpp:3369-3389). Reserve unused user
+    inputs after the kernarg pair, then restore the body's system SGPR layout."""
+    users = 16 - system_count
+    return users, ["s_mov_b32 s%d, s%d" % (2 + slot, users + slot) for slot in range(system_count)]
+
+
 def translate(name, insns, desc):
     ctx = Ctx(name, insns, desc)
     ctx.targets = targets_of(insns)
@@ -1021,8 +1092,6 @@ def translate(name, insns, desc):
     user_sgprs = (rsrc2 >> 1) & 0x1F
     if user_sgprs != 2:
         raise Fail("USER_SGPR_COUNT %d != 2" % user_sgprs)
-    if rsrc2 & (0x7 << 8):
-        raise Fail("TGID_Y/Z or TG_SIZE enabled in RSRC2: no rule")
     if rsrc2 & 0x1:
         raise Fail("private segment enabled: no rule")
     if desc["private"]:
@@ -1034,11 +1103,14 @@ def translate(name, insns, desc):
     bad_special = [s for s in ctx.special if s not in ("ttmp9", "m0", "exec_hi", "vcc_hi", "scc")]
     if bad_special:
         raise Fail("special registers without a rule: %s" % ", ".join(sorted(bad_special)))
-    pro = plan_tgid(ctx)
-    lines = []
-    for p in pro:
-        lines.append("  " + p)
-    emitted = []
+    tgid_moves = plan_tgid(ctx)
+    if ctx.report["tgid_reads"]:
+        rsrc2 |= 0x80  # TGID_X_EN
+    users, moves = padded_sgprs(((rsrc2 >> 7) & 15).bit_count())
+    ctx.report["user_sgpr_count"] = users
+    ctx.report["rsrc2_out"] = "0x%08x" % ((rsrc2 & ~0x3E) | (users << 1))
+    lines = ["  " + move for move in moves + tgid_moves]
+    emitted = len(lines)
     rewrite = False
     for idx, i in enumerate(insns):
         if i.addr in ctx.targets:
@@ -1052,16 +1124,16 @@ def translate(name, insns, desc):
             continue
         for o in out:
             lines.append("  " + o)
-            emitted.append(o)
-    # hazards that need s_nop / v_nop insertion on gfx1151 wave32 (see isa-map.tsv hazard rows)
-    lines, nh = insert_hazard_fixes(ctx, lines)
-    ctx.report["emitted"] = len(emitted) + len(pro) + nh
+            emitted += 1
+    lines, waits = insert_hazard_fixes(lines)
+    ctx.hazard("VALUTransUseHazard", waits)
+    ctx.report["emitted"] = emitted + waits
     ctx.report["extra_insns"] = ctx.report["emitted"] - len(insns)
     ctx.report["needs_hand_rewrite"] = rewrite
     new_vgprs = max(desc_vgprs(desc["rsrc1"]), (max(ctx.tmp_vgprs) + 1) if ctx.tmp_vgprs else 0)
     ctx.report["vgprs_desc_out"] = new_vgprs
     hdr = [
-        "; translated from gfx1201 by arch/gfx1100/translate/plasm_isa.py for gfx1151",
+        "; translated from gfx1201 by arch/gfx1100/translate/plasm_isa.py for gfx11.0",
         ".text",
         ".p2align 8",
         "plasm_kernel:",
@@ -1069,28 +1141,133 @@ def translate(name, insns, desc):
     return "\n".join(hdr + lines) + "\n", ctx.report
 
 
-def insert_hazard_fixes(ctx, lines):
-    """gfx1151 hazards that llvm-mc does not fix and the translated code can hit.
+def source_cfg(lines):
+    """Predecessors in the emitted code, after splits and before wait insertion."""
+    insns, labels = [], {}
+    for lineno, line in enumerate(lines):
+        text = line.split(";", 1)[0].strip()
+        if not text:
+            continue
+        if text.endswith(":"):
+            if text[:-1] in labels:
+                raise Fail("duplicate label: " + text)
+            labels[text[:-1]] = len(insns)
+        else:
+            insns.append(Insn(lineno, [], text))
+    preds = [[] for insn in insns]
+    for index, insn in enumerate(insns):
+        if direct_branch(insn.mnem):
+            target = labels.get(insn.ops[0]) if len(insn.ops) == 1 and not insn.mods else None
+            if target is None or target >= len(insns):
+                raise Fail("expected a direct branch to an instruction label: " + insn.text)
+            preds[target].append(index)
+        if index + 1 < len(insns) and insn.mnem != "s_branch" and not insn.mnem.startswith("s_endpgm"):
+            preds[index + 1].append(index)
+    return insns, preds
 
-    Only hazards whose trigger instructions can appear after translation are handled; the
-    analysis of every gfx1151 hazard is in isa-map.tsv. WMMA chains are hand-rewrite kernels
-    and never reach this point. Wave32-only code: VALUMaskWrite and VALUPartialForwarding are
-    wave64-only (GCNHazardRecognizer.cpp:4105, :2380). VALUTransUse is gfx11.0 only.
-    Permlane after v_cmpx: Plasm has neither; fail if it appears.
+
+def drains_vdst(insn):
+    if insn.mnem.startswith(VMEM_DS) or insn.mnem == "exp":
+        return True
+    if insn.mnem != "s_waitcnt_depctr" or not insn.ops:
+        return False
+    if re.search(r"\b(?:depctr_)?va_vdst\(0\)", insn.text):
+        return True
+    try:
+        return parse_int(insn.text.split(None, 1)[1]) & 0xF000 == 0  # AMDGPUBaseInfo.cpp:167-171
+    except ValueError:
+        return False  # other symbolic fields leave va_vdst at its default
+
+
+def insert_hazard_fixes(lines):
+    """Apply gfx11.0 wave32 hazards that llvm-mc does not fix (isa-map.tsv).
+
+    GCNHazardRecognizer.cpp:2525-2609: walk every incoming path from each VALU.
+    A VOPD issues together; include both halves and conservatively read all VGPRs,
+    including tied, partial and DPP destinations. Track both distances at joins.
     """
-    n = 0
+    insns, preds = source_cfg(lines)
+    trans, drains, waits = {}, set(), set()
     seen_cmpx = False
-    for ln in lines:
-        t = ln.strip()
-        if t.startswith("v_cmpx"):
+    for index, insn in enumerate(insns):
+        if insn.mnem.startswith("v_cmpx"):
             seen_cmpx = True
-        if t.startswith("v_permlane") and seen_cmpx:
+        if insn.mnem.startswith("v_permlane") and seen_cmpx:
             raise Fail("v_permlane after v_cmpx: VcmpxPermlaneHazard rule not implemented")
-        if t.startswith("v_wmma"):
-            raise Fail("WMMA reached hazard pass")
-        if "lds_direct" in t or t.startswith(("lds_", "exp ")):
-            raise Fail("LDS-direct/export instruction: hazard rule not implemented")
-    return lines, n
+        if "lds_direct" in insn.text or insn.mnem.startswith("lds_"):
+            raise Fail("LDS-direct instruction: hazard rule not implemented")
+        if MAD64_RE.match(insn.mnem):
+            # VOP3Instructions.td:469-475: earlyclobber vdst; also check the carry destination.
+            aliases = {"vcc_lo": "s106", "vcc": "s[106:107]", "exec_lo": "s126", "exec": "s[126:127]"}
+            operands = [aliases.get(op, op) for op in insn.ops]
+            dst = set(regs_in(" ".join(operands[:2])))
+            if len(operands) != 5 or dst.intersection(regs_in(" ".join(operands[2:]))):
+                raise Fail("MADIntraFwdBug: overlapping MAD64 operands: " + insn.text)
+        if TRANS_RE.match(insn.mnem):
+            trans[index] = set(regs_in(insn.ops[0]))
+        if drains_vdst(insn):
+            drains.add(index)
+    if not trans:
+        return lines, 0
+    for index, insn in enumerate(insns):
+        if not insn.text.startswith("v_"):
+            continue
+        reads = {reg for reg in regs_in(insn.text) if reg[0] == "v"}
+        pending = [(prev, 0, 0) for prev in preds[index]]
+        seen = set()
+        while pending:
+            prev, alus, trans_ops = state = pending.pop()
+            if state in seen or prev in drains or alus > 5 or trans_ops > 1:
+                continue
+            seen.add(state)
+            if prev in trans and reads & trans[prev]:
+                waits.add(index)
+                break
+            if prev in waits:  # a wait *before* prev doesn't drain prev's own result
+                continue
+            alus += insns[prev].text.startswith("v_")
+            trans_ops += prev in trans
+            pending.extend((pred, alus, trans_ops) for pred in preds[prev])
+    # After all labels, so every edge to the consumer executes its wait.
+    fixed = list(lines)
+    for index in sorted(waits, reverse=True):
+        fixed.insert(insns[index].addr, "  " + WAIT_VDST)
+    return fixed, len(waits)
+
+
+def native_data(source):
+    """Explicit trailing .long tables in the expanded assembly, not instructions."""
+    words = re.findall(r"^\s*\.long\s+(\S+)\s*$", source, re.MULTILINE)
+    return b"".join(struct.pack("<I", parse_int(word) & 0xFFFFFFFF) for word in words)
+
+
+def native_source(name, source):
+    """Keep code, data, .size, descriptor and ROCr metadata together. In particular,
+    s_getpc-relative expressions such as .Ltab-.Lpc must be resolved *after* waits
+    move the table; objdump alone would have lost these expressions."""
+    lines = source.splitlines()
+    try:
+        start = lines.index(name + ":") + 1
+        end = max(index + 1 for index, line in enumerate(lines) if line.strip() == "s_endpgm")
+    except ValueError:
+        raise Fail("missing native entry or s_endpgm: " + name)
+    if start >= end or any(line.strip().startswith(".") and not line.endswith(":") for line in lines[start:end]):
+        raise Fail("expected only instructions and labels in native code: " + name)
+    system = re.findall(r"\.amdhsa_system_sgpr_workgroup_(?:id_[xyz]|info)\s+([01])\b", source)
+    if len(system) != 4 or len(re.findall(r"\.amdhsa_user_sgpr_count\s+2\b", source)) != 1:
+        raise Fail("expected one expanded .amdhsa_kernel with two user SGPRs: " + name)
+    users, moves = padded_sgprs(system.count("1"))
+    body, waits = insert_hazard_fixes(lines[start:end])
+    lines[start:end] = ["  " + move for move in moves] + body
+    result = "\n".join(lines) + "\n"
+    result = re.sub(r"\.amdhsa_user_sgpr_count\s+2\b", ".amdhsa_user_sgpr_count %d" % users, result)
+    result = re.sub(
+        r"(\.amdhsa_next_free_sgpr\s+|\.sgpr_count:\s+)(\d+)",
+        lambda match: match[1] + str(max(16, int(match[2]))),
+        result,
+    )
+    report = {"kernel": name, "user_sgpr_count": users, "hazards": {"VALUTransUseHazard": waits}}
+    return result, report
 
 
 # --------------------------------------------------------------------------------------
@@ -1106,9 +1283,7 @@ def build_desc(desc, report):
     # Bit 21 DX10_CLAMP and bit 23 IEEE_MODE: 0 (see isa-map.tsv 'kernel descriptor' rows).
     rsrc1 = (rsrc1 & ~0x3F) | gran
     rsrc1 &= ~((1 << 21) | (1 << 23))
-    rsrc2 = desc["rsrc2"]
-    if report.get("tgid_reads"):
-        rsrc2 |= 0x80  # ENABLE_SGPR_WORKGROUP_ID_X -> s2
+    rsrc2 = int(report["rsrc2_out"], 0)
     rsrc3 = desc["rsrc3"]
     if rsrc3 & ~0x3F0:
         raise Fail("RSRC3 bits outside INST_PREF_SIZE[9:4] set: 0x%x" % rsrc3)
@@ -1119,15 +1294,14 @@ def build_desc(desc, report):
     struct.pack_into("<H", d, 0x38, desc["kcp"])
     if desc["kcp"] != 0x0408:
         raise Fail("kernel_code_properties 0x%x != 0x0408" % desc["kcp"])
-    return bytes(d), rsrc1, rsrc2
+    return bytes(d), rsrc1
 
 
 def pack(desc, report, code):
-    d, rsrc1, rsrc2 = build_desc(desc, report)
+    d, rsrc1 = build_desc(desc, report)
     pad = (-len(code)) % 128 + 128
     tail = struct.pack("<I", S_CODE_END) * (pad // 4)
     report["rsrc1_out"] = "0x%08x" % rsrc1
-    report["rsrc2_out"] = "0x%08x" % rsrc2
     report["code_bytes_out"] = len(code)
     return d + bytes(CODE_OFFSET - DESC_SIZE) + code + tail
 
@@ -1137,6 +1311,8 @@ def mnem_seq_from_asm(path):
     with open(path) as fh:
         for ln in fh:
             t = ln.split(";", 1)[0].strip()
+            if t.startswith(".size"):
+                break  # native descriptor and optional YAML metadata follow
             if not t or t.endswith(":") or t.startswith("."):
                 continue
             seq.append(canon_mnem(t))
@@ -1156,6 +1332,100 @@ def canon_mnem(text):
     if m == "v_dot4_i32_iu8" and re.search(r"neg_lo:\[1,1", text):
         m = "v_dot4_i32_i8"
     return m
+
+
+def verify_hazards(insns):
+    """Independently follow each TRANS result *forward* in the final disassembly.
+    Use encoded branch displacements and depctr fields, not source labels or waits."""
+    targets_of(insns)
+    by_addr = {insn.addr: insn for insn in insns}
+    for insn in insns:
+        if "ttmp" in insn.text:
+            raise Fail("unmapped TTMP register at 0x%x: %s" % (insn.addr, insn.text))
+        if MAD64_RE.match(insn.mnem):
+            # VOP3b: VGPRs start at selector 256; src2 and vdst are pairs. No
+            # DPP on these gfx11.0 forms (VOP3Instructions.td:469-475,2637-2638).
+            vdst = 256 + (insn.words[0] & 255)
+            sdst = (insn.words[0] >> 8) & 127
+            src0, src1, src2 = [(insn.words[1] >> shift) & 511 for shift in (0, 9, 18)]
+            sources = {src0, src1, src2}
+            if src2 < 128 or src2 >= 256:
+                sources.add(src2 + 1)
+            if {vdst, vdst + 1, sdst} & sources:
+                raise Fail("MAD64 overlap at 0x%x: %s" % (insn.addr, insn.text))
+        if not TRANS_RE.match(insn.mnem):
+            continue
+        written = set(regs_in(insn.ops[0]))
+        pending = [(insn.addr + insn.size, 5, 1)]
+        seen = set()
+        while pending:
+            addr, alus_left, trans_left = state = pending.pop()
+            if state in seen or addr not in by_addr:
+                continue
+            seen.add(state)
+            cur = by_addr[addr]
+            if cur.mnem.startswith(VMEM_DS) or cur.mnem == "exp" or cur.mnem.startswith("s_endpgm"):
+                continue
+            if cur.mnem == "s_waitcnt_depctr" and cur.words[0] & 0xF000 == 0:
+                continue
+            if cur.vopd or cur.mnem.startswith("v_"):
+                if any(written.intersection(regs_in(op)) for op in all_ops(cur)):
+                    raise Fail("VALUTransUseHazard from 0x%x to 0x%x: %s" % (insn.addr, addr, cur.text))
+                if not alus_left:
+                    continue
+                alus_left -= 1
+                if TRANS_RE.match(cur.mnem):
+                    if not trans_left:
+                        continue
+                    trans_left -= 1
+            if cur.target is not None:
+                pending.append((cur.target, alus_left, trans_left))
+            if cur.mnem != "s_branch":
+                pending.append((addr + cur.size, alus_left, trans_left))
+
+
+def verify(dis, asm, blob, variants, native=False):
+    desc, code = split_blob(Path(blob).read_bytes())
+    insns = parse_dis(dis)
+    decoded = b"".join(struct.pack("<I", word) for insn in insns for word in insn.words)
+    if native:
+        tail = native_data(Path(asm).read_text())
+        if not insns or insns[-1].mnem != "s_endpgm":
+            raise Fail("native code does not end at s_endpgm")
+    else:
+        tail = struct.pack("<I", S_CODE_END) * (((-len(decoded)) % 128 + 128) // 4)
+    if not decoded or code != decoded + tail:
+        raise Fail("gfx1100 disassembly does not cover the packed code exactly")
+    for cpu, path in zip(("gfx1101", "gfx1102"), variants):
+        other = parse_dis(path, len(decoded))
+        if [(op.text, op.words) for op in insns] != [(op.text, op.words) for op in other]:
+            raise Fail(cpu + " disassembly differs from gfx1100")
+    rsrc2 = desc["rsrc2"]
+    users = (rsrc2 >> 1) & 31
+    system = sum((rsrc2 >> bit) & 1 for bit in range(7, 11))
+    if users + system != 16:
+        raise Fail("USER_SGPR_COUNT %d + %d system SGPRs != 16" % (users, system))
+    if desc["kcp"] != 0x0408 or desc["private"] or rsrc2 & 1:
+        raise Fail("expected wave32, kernarg pointer only and no scratch")
+    for slot in range(system):
+        operands = ["s%d" % (2 + slot), "s%d" % (users + slot)]
+        if slot >= len(insns) or insns[slot].mnem != "s_mov_b32" or insns[slot].ops != operands:
+            raise Fail("missing entry prologue: s_mov_b32 " + ", ".join(operands))
+    verify_hazards(insns)
+    want = mnem_seq_from_asm(asm)
+    got = [canon_mnem(insn.text) for insn in insns]
+    if want != got:
+        diff = next((idx for idx, pair in enumerate(zip(want, got)) if pair[0] != pair[1]), None)
+        raise Fail(
+            "gfx1100 disassembly does not match output (%d vs %d insns; first diff #%s: %s vs %s)"
+            % (
+                len(want),
+                len(got),
+                diff,
+                want[diff] if diff is not None else "-",
+                got[diff] if diff is not None else "-",
+            )
+        )
 
 
 # --------------------------------------------------------------------------------------
@@ -1229,6 +1499,11 @@ def main(argv):
             Path(argv[6]).write_text(json.dumps(rep, indent=1, sort_keys=True))
             if rep["needs_hand_rewrite"] and "--allow-rewrite" not in argv:
                 raise Fail("needs hand rewrite: " + "; ".join(rep["hand_rewrite"][:4]))
+        elif cmd == "native":  # native <name> <expanded.s> <fixed.s> <report.json>
+            src, rep = native_source(argv[2], Path(argv[3]).read_text())
+            Path(argv[4]).write_text(src)
+            Path(argv[5]).write_text(json.dumps(rep, indent=1, sort_keys=True))
+            print(len(native_data(src)))
         elif cmd == "pack":  # pack <k.gfx11.code> <k.desc.json> <report.json> <k.bin>
             code = Path(argv[2]).read_bytes()
             desc = json.loads(Path(argv[3]).read_text())
@@ -1236,16 +1511,11 @@ def main(argv):
             blob = pack(desc, rep, code)
             Path(argv[5]).write_bytes(blob)
             Path(argv[4]).write_text(json.dumps(rep, indent=1, sort_keys=True))
-        elif cmd == "verify":  # verify <k.gfx11.dis> <k.gfx11.s> <code_len>
-            insns = parse_dis(argv[2], int(argv[4]))
-            want = mnem_seq_from_asm(argv[3])
-            got = [canon_mnem(i.text) for i in insns]
-            if want != got:
-                k = next((j for j in range(min(len(want), len(got))) if want[j] != got[j]), None)
-                raise Fail(
-                    "gfx1151 disassembly does not match translator output (%d vs %d insns; first diff #%s: %s vs %s)"
-                    % (len(want), len(got), k, want[k] if k is not None else "-", got[k] if k is not None else "-")
-                )
+        elif cmd == "verify":
+            native = argv[-1] == "--native"
+            if len(argv) != 7 + native:
+                raise Fail("verify <gfx1100.dis> <kernel.s> <blob.bin> <gfx1101.dis> <gfx1102.dis> [--native]")
+            verify(argv[2], argv[3], argv[4], argv[5:7], native)
         else:
             sys.stderr.write("unknown command %s\n" % cmd)
             return 2
