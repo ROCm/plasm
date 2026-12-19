@@ -1,4 +1,4 @@
-/* arch/gfx1100/tests/qwen4ctx/gpu_test_attn.c - GPU test of k_qsa_attn + k_qsa_combine (Halo only).
+/* arch/gfx1100/tests/qwen4ctx/gpu_test_attn.c - GPU test of k_qsa_attn + k_qsa_combine on RDNA3.
  * Usage: gpu_test_attn <blob_dir> <dump_out> <r0> <nrows> [seed]
  * Rows r0 .. r0+nrows-1 (one QSA launch). K/V buffers f32 [r0+nrows+4][2][256] filled with kv_val() (the
  * checker regenerates them, see ref_attn.hash_val); Q in [-4,4), gate in [-3,3) random and dumped. Sparse rows

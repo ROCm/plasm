@@ -1,7 +1,7 @@
 #!/bin/bash
-# arch/gfx1100/tools/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for gfx1151:
+# arch/gfx1100/tools/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for RDNA3 dGPUs:
 # the arch/gfx1201/engines/qwen4 engine sources built with -DQSA_CTX + the host runtime (arch/gfx1100/runtime) + kernels from
-# the ISA translator (arch/gfx1100/translate) and the gfx1151 kernels in arch/gfx1100/engines/qwen4ctx.
+# the ISA translator (arch/gfx1100/translate) and the gfx11.0 kernels in arch/gfx1100/engines/qwen4ctx.
 # Linux x86-64, CPU only (nasm, GNU ld): nothing here opens /dev/kfd.
 #
 # Layout it creates (nasm resolves "../kfd_consts.inc" and "build/k_*.bin" from the cwd, as Plasm's
@@ -13,7 +13,7 @@ PORT="${PORT:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 WORK="${WORK:-$PORT/arch/gfx1100/build}"
 B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
-KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx1151 kernel blobs from arch/gfx1100/translate/build_kernels.sh
+KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx11.0 kernel blobs from arch/gfx1100/translate/build_kernels.sh
 KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1100/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1100/engines/qwen4ctx/build_qsa.sh
 MAX_SEQ="${MAX_SEQ:-16384}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
@@ -38,7 +38,7 @@ for k in $KERNELS $QSA_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
   if [ -f "$src" ]; then cp "$src" build/
   elif [ "$PLACEHOLDER" = 1 ]; then head -c 512 /dev/zero > "build/$k.bin"; echo "placeholder $k.bin" >&2
-  else echo "missing gfx1151 kernel $src" >&2; exit 1; fi
+  else echo "missing gfx11.0 kernel $src" >&2; exit 1; fi
 done
 if [ "$PF" = 1 ]; then
   for k in pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy; do

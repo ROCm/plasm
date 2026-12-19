@@ -1,4 +1,4 @@
-/* gpu_test_rope.c - GPU test of k_qsa_qk_rope and k_qsa_iprep (Halo only; checker: check_rope.py).
+/* gpu_test_rope.c - GPU test of k_qsa_qk_rope and k_qsa_iprep on RDNA3 (checker: check_rope.py).
  * Usage: gpu_test_rope <blob dir> <dump out> <p0> <nrows> [trig]
  * One launch of each kernel for rows p0 .. p0+nrows-1 with seeded random inputs. The caches are small
  * buffers addressed through a base pointer shifted by the first position, so p0 up to 2^20 needs no

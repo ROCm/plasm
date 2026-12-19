@@ -161,7 +161,7 @@ class Engine:
                 self.max_total = int(line.removeprefix("C:"), 16)
             elif line == "READY":
                 break
-            elif "FAIL" in line:
+            elif "FAIL" in line or line.startswith("KFD:"):
                 print("engine:", line, file=sys.stderr, flush=True)
         else:
             raise RuntimeError("engine exited during load rc=%s" % self.p.wait())

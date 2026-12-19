@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1100/tests/ctx/gates.sh [all|build|unit|gates]: the full-context gates on a Strix Halo (gfx1151) running Linux.
+# arch/gfx1100/tests/ctx/gates.sh [all|build|unit|gates]: the full-context gates on an RDNA3 dGPU running Linux.
 #   1. build: translated Plasm kernels (arch/gfx1100/translate), QSA blobs, chunked-prefill + pf_gemm blobs, serve engines:
 #        b-pf   chunked prefill (PF=1 PF_C=512), MAX_SEQ 32768      b-tok  per-token prefill, MAX_SEQ 32768
 #   2. unit:  QSA kernel tests, prefill harness, pf_gemm pf_gpu (each with planted failures); tokenizer vs llama.cpp
@@ -9,10 +9,10 @@
 # Env: WORK (outputs, default arch/gfx1100/build), MODELS (holds qwen4-35b-a3b/, default models/), LL (install prefix of a
 #      llama.cpp v1.1.1 build, for the reference ids), UDATA (llama.cpp's src/unicode-data.cpp, optional),
 #      NASM, LLVM. Every build and GPU run holds /tmp/qwen4-gpu.lock. A dispatch timeout = GPU hang: stop, report.
-set -u
+set -euo pipefail
 PORT=$(cd "$(dirname "$0")/../../../.." && pwd)
 WORK=${WORK:-$PORT/arch/gfx1100/build}; export WORK
-export PLASM_MODEL_DIR=${MODELS:-$PORT/models}
+export PLASM_MODEL_DIR=${MODELS:-${PLASM_MODEL_DIR:-$PORT/models}}
 SHARD1=$PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 O=$WORK/gates; mkdir -p $O
 L="flock -w 900 /tmp/qwen4-gpu.lock"

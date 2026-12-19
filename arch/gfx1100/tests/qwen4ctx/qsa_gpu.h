@@ -1,4 +1,4 @@
-/* arch/gfx1100/tests/qwen4ctx/qsa_gpu.h - shared helpers for the QSA kernel GPU tests (Halo only).
+/* arch/gfx1100/tests/qwen4ctx/qsa_gpu.h - shared helpers for the RDNA3 QSA kernel GPU tests.
  * A test generates inputs with the seeded generator below, runs one kernel blob through the shim
  * (kfd.asm via kfd_c.asm), and writes inputs and outputs to a dump file that the float64 Python
  * checker (test/check_*.py) compares against its reference. Build: test/build_gpu_tests.sh. */
@@ -31,7 +31,7 @@ static inline void die(const char *m) { fprintf(stderr, "FATAL: %s\n", m); exit(
 static inline void gpu_init(void) {
     if (c_kfd_init() < 0) die("kfd_init");
 }
-/* GPU buffer, CPU-mapped at the same address (Plasm's VRAM_PUBLIC; GTT on the APU) */
+/* GPU buffer, CPU-mapped at the same address (large-BAR VRAM or GTT fallback) */
 static inline void *gpu_buf(uint64_t bytes) {
     uint64_t va = c_kfd_alloc(bytes, KFD_ALLOC_VRAM_PUBLIC);
     if (!va) die("kfd_alloc");

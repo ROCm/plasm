@@ -1,5 +1,5 @@
 ; ============================================================================
-; pf_gpu_test.asm - GPU harness for the chunked-prefill kernels (gfx1151, Plasm's raw /dev/kfd shim).
+; pf_gpu_test.asm - GPU harness for the chunked-prefill kernels (gfx11.0, Plasm's raw /dev/kfd shim).
 ;
 ; pf_gpu_test <dir>: reads <dir>/in.bin (pf_gpu_check gen): header {u32 'PFT1', u32 n_disp,
 ; u64 data_size}, n_disp x 152-byte entries {u32 kid, grid_x, block_x, lds, reloc_mask, pad,
@@ -7,7 +7,7 @@
 ; every kernarg qword whose bit is set in reloc_mask, runs the entries in order (barrier between
 ; each), and writes the data region back to <dir>/out.bin. pf_gpu_check verify <dir> checks it.
 ; Kernel ids: 0..6 prefill kernels (build/pf_*.bin), 7..12 Plasm decode kernels (build/k_*.bin).
-; Build (Halo, arch/gfx1100/tests/qwen4ctx/run_halo.sh): nasm -f elf64 + ld -static with kfd.asm.
+; Build (arch/gfx1100/tests/qwen4ctx/run_halo.sh): nasm -f elf64 + ld -static with kfd.asm.
 ; ============================================================================
 bits 64
 default rel

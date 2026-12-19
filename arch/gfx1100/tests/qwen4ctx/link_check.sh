@@ -1,6 +1,6 @@
 #!/bin/bash
 # arch/gfx1100/tests/qwen4ctx/link_check.sh - CPU-only build check (no GPU, any x86-64 Linux): assemble
-# the prefill kernels, then assemble and link the gfx1151 qwen4 engine in six configurations (per-token and
+# the prefill kernels, then assemble and link the gfx11.0 qwen4 engine in six configurations (per-token and
 # chunked prefill, serve build, PF_C 128/256/512, GEMV fallback). Plasm's translated k_*.bin blobs are
 # zero-filled placeholders here (arch/gfx1100/translate/build_kernels.sh makes the real ones), so the binaries link but
 # must not be run.

@@ -1,25 +1,27 @@
 #!/bin/bash
-# arch/gfx1100/tests/p3/p3_run.sh "<prompt>" <tag>: P3 greedy parity for one prompt on a Strix Halo (CLI build, <= 2K context).
-#  1. Plasm qwen4_kfd (gfx1151 runtime, parity build) prints prompt ids (P:) and [id] per output token.
+# arch/gfx1100/tests/p3/p3_run.sh "<prompt>" <tag>: P3 greedy parity for one prompt on RDNA3 (CLI build, <= 2K context).
+#  1. Plasm qwen4_kfd (gfx11.0 runtime, parity build) prints prompt ids (P:) and [id] per output token.
 #  2. llama.cpp v1.1.1 llama-server on the same GGUF gets the SAME prompt ids,
 #     greedy (top_k 1, temperature 0), no speculation, n_predict = Plasm's token count.
 #  3. Compare the id sequences: first divergence position and length.
 # Env: ENG (a PRINT_IDS=1 CLI build, default $WORK/b-ids), MODELS (holds qwen4-35b-a3b/, default models/),
 #      LL (install prefix of a llama.cpp v1.1.1 build), OUT (default $WORK/p3).
 # Every GPU step holds /tmp/qwen4-gpu.lock. Output: $OUT/<tag>.*
-set -u
+set -euo pipefail
 P="$1"; TAG="$2"
 PORT=$(cd "$(dirname "$0")/../../../.." && pwd)
 WORK=${WORK:-$PORT/arch/gfx1100/build}
 O=${OUT:-$WORK/p3}; mkdir -p $O
 ENG=${ENG:-$WORK/b-ids/qwen4/build/qwen4_kfd}
-export PLASM_MODEL_DIR=${MODELS:-$PORT/models}
+export PLASM_MODEL_DIR=${MODELS:-${PLASM_MODEL_DIR:-$PORT/models}}
 M=$PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 LL=${LL:?set LL to the install prefix of a llama.cpp build (LL/bin/llama-server)}
 cd $O || exit
 echo "start $(date -u +%FT%TZ)" > $TAG.log
-flock -w 1800 /tmp/qwen4-gpu.lock timeout -k 10 1800 $ENG "$P" > $TAG.plasm.txt 2>&1
-echo "plasm exit=$? $(date -u +%FT%TZ)" >> $TAG.log
+rc=0
+flock -w 1800 /tmp/qwen4-gpu.lock timeout -k 10 1800 $ENG "$P" > $TAG.plasm.txt 2>&1 || rc=$?
+echo "plasm exit=$rc $(date -u +%FT%TZ)" >> $TAG.log
+[ "$rc" = 0 ] || exit "$rc"
 python3 -I - $TAG <<'PY'
 import re, sys, json
 t = sys.argv[1]
@@ -47,6 +49,8 @@ d['llama'] = r.get('tokens', [])
 d['llama_text'] = r.get('content', '')
 json.dump(d, open(t + '.ids.json', 'w'))
 a, b = d['plasm'], d['llama']
+if not b:
+    sys.exit('no llama tokens')
 k = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
 print('plasm', len(a), 'llama', len(b), 'identical prefix', k, 'first diff', (a[k] if k < len(a) else None, b[k] if k < len(b) else None))
 cp = r.get('completion_probabilities') or []
@@ -56,7 +60,9 @@ if k < len(cp):
 d['llama_probs_at_diff'] = cp[k] if k < len(cp) else None
 json.dump(d, open(t + '.ids.json', 'w'))
 PY
+  rc=\$?
   kill \$SP; wait \$SP 2>/dev/null
+  exit \$rc
 " >> $TAG.log 2>&1
 echo "end $(date -u +%FT%TZ)" >> $TAG.log
 cat $TAG.log

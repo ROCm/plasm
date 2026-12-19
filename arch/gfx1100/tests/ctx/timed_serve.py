@@ -43,3 +43,4 @@ if times:
         r["decode_tok_s"] = (len(times) - 1) / (times[-1] - times[0])
 Path(outf).write_text(json.dumps(r))
 print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items() if k not in ("plasm", "engine_lines")})
+sys.exit(rc)

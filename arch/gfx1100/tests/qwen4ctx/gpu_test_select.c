@@ -1,4 +1,4 @@
-/* arch/gfx1100/tests/qwen4ctx/gpu_test_select.c - GPU test of k_qsa_score + k_qsa_topk (Halo only).
+/* arch/gfx1100/tests/qwen4ctx/gpu_test_select.c - GPU test of k_qsa_score + k_qsa_topk on RDNA3.
  * Usage: gpu_test_select <blob_dir> <dump> <nv> <nrows> <tie_mode> [seed]
  *   nv: visible blocks of the LAST row (rows sit at r = 4*nv - nrows .. 4*nv - 1, so they mix nv-1 and nv
  *   and their tails); tie_mode 1: only ~200 blocks get a positive score, all others have an all-zero pooled

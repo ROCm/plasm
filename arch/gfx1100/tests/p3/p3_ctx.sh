@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1100/tests/p3/p3_ctx.sh <n_prompt> <tag> [n_new]: long-context greedy parity on a Strix Halo (QSA path).
+# arch/gfx1100/tests/p3/p3_ctx.sh <n_prompt> <tag> [n_new]: long-context greedy parity on RDNA3 (QSA path).
 #  1. llama.cpp v1.1.1 llama-server (same GGUF) tokenizes a chat prompt around the first
 #     tokens of TEXT (default: CPython's argparse.py, ~25K tokens of code) so the prompt has exactly n_prompt
 #     ids, and generates n_new tokens greedy (top_k 1, no speculation, n_probs 2). Then the server exits.
@@ -9,13 +9,13 @@
 # Env: ENG (the serve engine), MODELS (holds qwen4-35b-a3b/, default models/; exported to the engine as
 #      PLASM_MODEL_DIR), LL (install prefix of a llama.cpp v1.1.1 build), OUT (default $WORK/p3ctx).
 # Every GPU step holds /tmp/qwen4-gpu.lock. Output: $OUT/<tag>.*
-set -u
+set -euo pipefail
 N="$1"; TAG="$2"; NEW="${3:-64}"
 PORT=$(cd "$(dirname "$0")/../../../.." && pwd)
 WORK=${WORK:-$PORT/arch/gfx1100/build}
 O=${OUT:-$WORK/p3ctx}; mkdir -p $O
 ENG=${ENG:-$WORK/engine/qwen4/build/qwen4_kfd}
-export PLASM_MODEL_DIR=${MODELS:-$PORT/models}
+export PLASM_MODEL_DIR=${MODELS:-${PLASM_MODEL_DIR:-$PORT/models}}
 M=$PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf
 LL=${LL:?set LL to the install prefix of a llama.cpp build (LL/bin/llama-server)}
 TEXT=${TEXT:-$(python3 -I -c 'import argparse; print(argparse.__file__)')}
@@ -49,7 +49,9 @@ json.dump({'prompt': ids, 'llama': r.get('tokens', []), 'llama_text': r.get('con
           open(tag + '.ids.json', 'w'))
 print('llama tokens', len(r.get('tokens', [])), 'timings', r.get('timings'))
 PY
+  rc=\$?
   kill \$SP; wait \$SP 2>/dev/null
+  exit \$rc
 " >> $TAG.log 2>&1
 [ -s $TAG.ids.json ] || { echo "no llama ids" >> $TAG.log; cat $TAG.log; exit 1; }
 flock -w 3600 /tmp/qwen4-gpu.lock timeout -k 10 7200 python3 -I - "$ENG" "$TAG" "$NEW" >> $TAG.log 2>&1 <<'PY'
@@ -85,6 +87,7 @@ if k < len(cp):
     top = cp[k].get('top_logprobs') or cp[k].get('probs') or []
     print('llama top-2 at first diff:', [(t.get('id'), round(t.get('logprob', t.get('prob', 0)), 4)) for t in top[:2]])
 print('\n'.join(d['plasm_log'][-8:]))
+sys.exit(rc)
 PY
 echo "end $(date -u +%FT%TZ)" >> $TAG.log
 cat $TAG.log

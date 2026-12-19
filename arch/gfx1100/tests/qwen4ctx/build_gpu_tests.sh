@@ -1,6 +1,6 @@
 #!/bin/bash
 # arch/gfx1100/tests/qwen4ctx/build_gpu_tests.sh - build the QSA kernel GPU tests (C + the runtime's kfd.asm).
-# Linux x86-64. Off the Strix Halo it is a compile and link check; the binaries run on gfx1151 (run_halo_tests.sh).
+# Linux x86-64. The build is CPU only; run_halo_tests.sh runs the binaries on a gfx11.0 dGPU.
 # Usage: [NASM=...] [OUT=dir] build_gpu_tests.sh
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
