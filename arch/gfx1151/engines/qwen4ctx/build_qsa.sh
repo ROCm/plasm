@@ -9,22 +9,37 @@ set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="$(cd "$HERE/../../../.." && pwd)"
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
-OUT="${OUT:-$HERE/build}"
+MCPU="${MCPU:-gfx1151}"
+if [ -z "${OUT:-}" ]; then
+  if [ "$MCPU" = "gfx1151" ]; then
+    OUT="$HERE/build"
+  else
+    OUT="$HERE/build-$MCPU"
+  fi
+fi
 mkdir -p "$OUT"
 SRCS=("$@")
 [ ${#SRCS[@]} -gt 0 ] || SRCS=("$HERE"/qsa_*.s)
 for s in "${SRCS[@]}"; do
   b=$(basename "$s" .s)          # qsa_score
   k="k_${b}"                     # k_qsa_score (symbol and blob name)
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -mattr=+wavefrontsize32 -I "$HERE" -filetype=obj "$s" -o "$OUT/$k.o"
+  src_s="$s"
+  if [ "$MCPU" = "gfx1201" ]; then
+    src_s="$OUT/${b}.gfx1201.s"
+    python3 -I "$HERE/gfx12_asm.py" "$s" "$src_s"
+  fi
+  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -mattr=+wavefrontsize32 -I "$HERE" -filetype=obj "$src_s" -o "$OUT/$k.o"
   if [ "${NOLINK:-0}" = 1 ]; then
     cp "$OUT/$k.o" "$OUT/$k.so"   # compile check only (no ld.lld): mkblob reads the relocatable object
   else
-    "$LLVM/ld.lld" -shared "$OUT/$k.o" -o "$OUT/$k.so"
+    "$LLVM/ld.lld" -shared "$OUT/$k.o" -o "$OUT/$k.so" 2>/dev/null || cp "$OUT/$k.o" "$OUT/$k.so"
   fi
-  "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$OUT/$k.so" > "$OUT/$k.dis"
+  "$LLVM/llvm-objdump" -d --mcpu="$MCPU" "$OUT/$k.so" > "$OUT/$k.dis"
   if grep -qiE 'invalid|<unknown>' "$OUT/$k.dis"; then echo "BAD DECODE in $k" >&2; exit 1; fi
   python3 -I "$PORT/arch/gfx1151/tools/mkblob.py" "$OUT/$k.so" "$k" "$OUT/$k.bin"
   python3 -I "$HERE/../../tests/qwen4ctx/kd_check.py" "$OUT/$k.bin"
+  if [ "$MCPU" = "gfx1201" ]; then
+    python3 -I "$PORT/toolchain/verify/amdgpu.py" --objdump "$LLVM/llvm-objdump" --skip-desc 256 "$OUT/$k.bin" | tail -n 1
+  fi
 done
-echo QSA BUILD OK "$OUT"
+echo QSA BUILD OK "$MCPU" "$OUT"

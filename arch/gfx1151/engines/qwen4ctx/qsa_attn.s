@@ -31,9 +31,8 @@ k_qsa_attn:
     v_and_b32       v0, 31, v0                  // lane
     v_readfirstlane_b32 s20, v1                 // w (wave in workgroup)
     v_lshlrev_b32   v2, 4, v0                   // lane*16
-    // row = wg / 66 (wg < 8*66: (wg*993) >> 16 is exact), rem = wg % 66, g = rem >= 33, chunk = rem - 33g
-    s_mul_i32       s21, s2, 993
-    s_lshr_b32      s21, s21, 16
+    // row = wg / 66 (exact for all wg < 65536, incl. QSA_B_MAX=64 -> 64*66 = 4224), rem = wg % 66, g = rem >= 33
+    s_mul_hi_u32    s21, s2, 0x03e0f83f
     s_mul_i32       s22, s21, 66
     s_sub_u32       s22, s2, s22
     s_cmp_ge_u32    s22, 33

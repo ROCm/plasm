@@ -196,6 +196,7 @@ class Engine:
         if self.is_cb:
             self.slot_sem = threading.Semaphore(self.max_slots)
             self.queues = {}
+            self.mtp_stats = {}
             self.reader = threading.Thread(target=self._cb_read_loop, daemon=True)
             self.reader.start()
         print(
@@ -218,14 +219,20 @@ class Engine:
                             q = self.queues.get(rid)
                         if q is not None:
                             q.put(("tok", tid))
+                elif line.startswith("M:"):
+                    parts = line.split(":")
+                    if len(parts) == 4:
+                        rid = int(parts[1], 16)
+                        self.mtp_stats[rid] = (int(parts[2], 16), int(parts[3], 16))
                 elif line.startswith("D:"):
                     parts = line.split(":")
                     if len(parts) == 3:
                         rid, cnt = int(parts[1], 16), int(parts[2], 16)
+                        ms, ma = self.mtp_stats.pop(rid, (0, 0))
                         with self.map_lock:
                             q = self.queues.pop(rid, None)
                         if q is not None:
-                            q.put(("end", {"decoded": cnt}))
+                            q.put(("end", {"decoded": cnt, "steps": ms, "accepts": ma}))
                         self.slot_sem.release()
                 elif "FAIL" in line:
                     print("engine:", line, file=sys.stderr, flush=True)
@@ -444,6 +451,14 @@ class App:
         finish = "stop" if (stopped or n < mt) else "length"
         steps = stats.get("steps", 0)
         dec = stats.get("decoded", n)
+        drafted = 3 * steps
+        accepts = stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0)
+        if steps > 0:
+            print(
+                f"[spec-stats] mode=mtp3 attempts={steps} accepts={accepts} drafted={drafted}",
+                file=sys.stderr,
+                flush=True,
+            )
         timings = {
             "prompt_n": len(ids),
             "prompt_ms": round(1000 * ((t_first or t_end) - t0), 3),
@@ -451,8 +466,8 @@ class App:
             "predicted_ms": round(1000 * (t_end - (t_first or t_end)), 3),
             "mtp_steps": steps,
             # each verify step checks 3 drafts; it emits its first token plus the accepted drafts
-            "draft_n": 3 * steps,
-            "draft_n_accepted": max(0, dec - steps) if steps else 0,
+            "draft_n": drafted,
+            "draft_n_accepted": accepts,
         }
         return finish, n, timings
 

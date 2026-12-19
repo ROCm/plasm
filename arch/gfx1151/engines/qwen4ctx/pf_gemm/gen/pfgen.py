@@ -769,7 +769,14 @@ def build_mm(cfg):
     def setup_lane_lds():
         k("v_lshlrev_b32 v%d, 4, v0" % vtid16)  # tid*16 (W pieces, 16 B)
         k("v_mul_u32_u24 v%d, %d, v%d" % (vXa, XP, v16))  # A rows: lane%16
-        k("v_xor_b32 v%d, v%d, v%d" % (vXd, v16, vh))  # dval rows: (lane%16) ^ (lane>>4)
+        if TARGET_ARCH == "gfx1201":
+            # gfx12 wave32 iu8 WMMA: lane < 16 holds k=0..7, lane >= 16 holds k=8..15 (+8 B)
+            k("v_lshl_add_u32 v%d, v%d, 3, v%d" % (vXa, vh, vXa))
+            # gfx12 wave32 WMMA D[v] holds row (v + 8*(lane>>4)): load dval[(lane&7) + 8*(lane>>4)]
+            k("v_and_b32 v%d, 7, v%d" % (vXd, v16))
+            k("v_lshl_or_b32 v%d, v%d, 3, v%d" % (vXd, vh, vXd))
+        else:
+            k("v_xor_b32 v%d, v%d, v%d" % (vXd, v16, vh))  # dval rows: (lane%16) ^ (lane>>4)
         k("v_mul_u32_u24 v%d, %d, v%d" % (vXd, XP, vXd))
 
     def wave_rows(tn, f):
@@ -868,11 +875,11 @@ def build_mm(cfg):
         for g in range(wgroups):
             for i in range(nwp):
                 src = vwpf + (g * nwp + i) * ldw
-                off = WOFF + g * rows_per_group * sb + WG * i * piece
                 partial = WG * (i + 1) > P
                 if partial:
                     k("v_cmp_gt_u32_e32 vcc_lo, %d, v0" % (P - WG * i))
                     k("s_and_saveexec_b32 s%d, vcc_lo" % sEx)
+                off = WOFF + g * rows_per_group * sb + WG * i * piece
                 if piece == 16:
                     k("ds_store_b128 v%d, v[%d:%d] offset:%d" % (vtid16, src, src + 3, off))
                 else:
@@ -1095,8 +1102,13 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
             a = vA + 8 * buf
             base = tm * 16 * k_XP[0]
             o = base + 40 * j
-            for q in range(4):
-                k("ds_load_b64 v[%d:%d], v%d offset:%d" % (a + 2 * q, a + 2 * q + 1, vXa, o + 8 + 8 * q))
+            if TARGET_ARCH == "gfx1201":
+                # vXa already includes (lane >> 4) * 8: load k=0..7/8..15 into a[0:1], k=16..23/24..31 into a[2:3]
+                k("ds_load_b64 v[%d:%d], v%d offset:%d" % (a, a + 1, vXa, o + 8))
+                k("ds_load_b64 v[%d:%d], v%d offset:%d" % (a + 2, a + 3, vXa, o + 24))
+            else:
+                for q in range(4):
+                    k("ds_load_b64 v[%d:%d], v%d offset:%d" % (a + 2 * q, a + 2 * q + 1, vXa, o + 8 + 8 * q))
             k("ds_load_b32 v%d, v%d offset:%d" % (vdv + 2 * buf, vXd, o))
             if mn:
                 k("ds_load_b32 v%d, v%d offset:%d" % (vdv + 2 * buf + 1, vXd, o + 4))
@@ -1105,36 +1117,72 @@ def emit_chunk(k, f, decs, nt, TN, nsteps, vXa, vXd, vWr, vA, vdv, vT, vacc, vtm
         k("s_waitcnt lgkmcnt(0)")
         for tn in range(TN):
             decs[tn].decode(j)
+        if TARGET_ARCH == "gfx1201":
+            # Select half-wave k slice of decoded B: lanes 0..15 take [0:1],[4:5], lanes 16..31 take [2:3],[6:7]
+            k("s_mov_b32 vcc_lo, 0xffff0000")
+            for tn in range(TN):
+                d = decs[tn]
+                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 0, d.B + 0, d.B + 2))
+                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 1, d.B + 1, d.B + 3))
+                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 4, d.B + 4, d.B + 6))
+                k("v_cndmask_b32_e32 v%d, v%d, v%d, vcc_lo" % (d.B + 5, d.B + 5, d.B + 7))
         for tm in range(nt):
             buf = tm % 3
             if tm + 1 < nt:
                 a_loads(tm + 1, (tm + 1) % 3)
             a = vA + 8 * buf
-            for tn in range(TN):
-                d = decs[tn]
-                T = vT + ((tm % 2) * TN + tn) * 8 * nb
-                if q6:
-                    k(
-                        "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
-                        % (T, T + 7, a, a + 3, d.B, d.B + 3, neg)
-                    )
-                    k(
-                        "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
-                        % (T + 8, T + 15, a + 4, a + 7, d.B + 4, d.B + 7, neg)
-                    )
-                else:
-                    k(
-                        "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
-                        % (T, T + 7, a, a + 3, d.B, d.B + 3, neg)
-                    )
-            if not q6:
+            if TARGET_ARCH == "gfx1201":
                 for tn in range(TN):
                     d = decs[tn]
-                    T = vT + ((tm % 2) * TN + tn) * 8
-                    k(
-                        "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d] neg_lo:%s"
-                        % (T, T + 7, a + 4, a + 7, d.B + 4, d.B + 7, T, T + 7, neg)
-                    )
+                    T = vT + ((tm % 2) * TN + tn) * 8 * nb
+                    if q6:
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
+                            % (T, T + 7, a, a + 1, d.B, d.B + 1, neg)
+                        )
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
+                            % (T + 8, T + 15, a + 2, a + 3, d.B + 4, d.B + 5, neg)
+                        )
+                    else:
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
+                            % (T, T + 7, a, a + 1, d.B, d.B + 1, neg)
+                        )
+                if not q6:
+                    for tn in range(TN):
+                        d = decs[tn]
+                        T = vT + ((tm % 2) * TN + tn) * 8
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d] neg_lo:%s"
+                            % (T, T + 7, a + 2, a + 3, d.B + 4, d.B + 5, T, T + 7, neg)
+                        )
+            else:
+                for tn in range(TN):
+                    d = decs[tn]
+                    T = vT + ((tm % 2) * TN + tn) * 8 * nb
+                    if q6:
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
+                            % (T, T + 7, a, a + 3, d.B, d.B + 3, neg)
+                        )
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
+                            % (T + 8, T + 15, a + 4, a + 7, d.B + 4, d.B + 7, neg)
+                        )
+                    else:
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], 0 neg_lo:%s"
+                            % (T, T + 7, a, a + 3, d.B, d.B + 3, neg)
+                        )
+                if not q6:
+                    for tn in range(TN):
+                        d = decs[tn]
+                        T = vT + ((tm % 2) * TN + tn) * 8
+                        k(
+                            "v_wmma_i32_16x16x16_iu8 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d] neg_lo:%s"
+                            % (T, T + 7, a + 4, a + 7, d.B + 4, d.B + 7, T, T + 7, neg)
+                        )
             if tm > 0:
                 epi_tile(k, tm - 1, (tm - 1) % 3, decs, TN, vT, vacc, vdv, vtmp, mn, q6, nb)
             if tm + 1 < nt:
@@ -1156,13 +1204,14 @@ def epi_tile(k, tm, buf, decs, TN, vT, vacc, vdv, vtmp, mn, q6, nb):
             Th = T + 8 * half
             dw = d.dw if half == 0 else d.dw1
             for v in range(8):
+                rs = v if TARGET_ARCH == "gfx1201" else 2 * v
                 k("v_cvt_f32_i32_e32 v%d, v%d" % (Th + v, Th + v))
-                k("v_mul_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf" % (vtmp, dval, dw, 2 * v))
+                k("v_mul_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf" % (vtmp, dval, dw, rs))
                 k("v_fmac_f32_e32 v%d, v%d, v%d" % (acc + v, Th + v, vtmp))
                 if mn and half == 0:
                     k(
                         "v_fmac_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf"
-                        % (acc + v, sval, d.nm, 2 * v)
+                        % (acc + v, sval, d.nm, rs)
                     )
 
 
@@ -1181,19 +1230,25 @@ def emit_row_store(
         k("v_add_nc_u32 v%d, s%d, v%d" % (vo + 1, sTmp, v16))
         k("v_cmp_gt_u32_e64 s%d, s%d, v%d" % (sCm, sNseg, vo + 1))
         k("v_lshlrev_b32 v%d, 2, v%d" % (vo + 1, vo + 1))
-        k("v_mad_u32_u24 v%d, %d, v%d, v%d" % (vo, ldy, vh, vo + 1))  # h*ldy + col*4
+        if TARGET_ARCH == "gfx1201":
+            k("v_mad_u32_u24 v%d, %d, v%d, v%d" % (vo, 8 * ldy, vh, vo + 1))  # h*8*ldy + col*4
+        else:
+            k("v_mad_u32_u24 v%d, %d, v%d, v%d" % (vo, ldy, vh, vo + 1))  # h*ldy + col*4
         for tm in range(TM):
             ltm = k.new("st_tm")
             k("s_cmp_le_u32 s%d, %d" % (sR, 16 * tm))
             k("s_cbranch_scc1 %s" % ltm)
             acc = vacc + (tm * TN + tn) * 8
             for v in range(8):
-                r0 = 16 * tm + 2 * v
+                r0 = 16 * tm + (v if TARGET_ARCH == "gfx1201" else 2 * v)
                 lskip = k.new("st_v")
                 k("s_sub_i32 s%d, s%d, %d" % (sTmp + 1, sR, r0))
                 k("s_cmp_lt_i32 s%d, 1" % (sTmp + 1))
                 k("s_cbranch_scc1 %s" % lskip)
-                k("s_cmp_eq_u32 s%d, 1" % (sTmp + 1))
+                if TARGET_ARCH == "gfx1201":
+                    k("s_cmp_le_u32 s%d, 8" % (sTmp + 1))
+                else:
+                    k("s_cmp_eq_u32 s%d, 1" % (sTmp + 1))
                 k("s_cselect_b32 s%d, 0xffff, -1" % (sTmp + 1))
                 k("s_and_b32 exec_lo, s%d, s%d" % (sTmp + 1, sCm))
                 k("s_add_u32 s%d, s%d, %s" % (sTmp + 2, sYrow, h(r0 * ldy)))
@@ -1286,7 +1341,11 @@ def emit_store(
             ltm = k.new("w_tm")
             k("s_cmp_le_u32 s%d, %d" % (sR, 16 * tm))
             k("s_cbranch_scc1 %s" % ltm)
-            k("v_xor_b32 v%d, v%d, v%d" % (vi, v16, vh))
+            if TARGET_ARCH == "gfx1201":
+                k("v_and_b32 v%d, 7, v%d" % (vi, v16))
+                k("v_lshl_or_b32 v%d, v%d, 3, v%d" % (vi, vh, vi))
+            else:
+                k("v_xor_b32 v%d, v%d, v%d" % (vi, v16, vh))
             k("v_add_nc_u32 v%d, %d, v%d" % (vi, 16 * tm, vi))
             k("s_sub_u32 s%d, s%d, 1" % (sTmp, sR))
             k("v_min_u32 v%d, s%d, v%d" % (vi, sTmp, vi))
@@ -1296,9 +1355,10 @@ def emit_store(
             for tn in range(TN):
                 acc = vacc + (tm * TN + tn) * 8
                 for v in range(8):
+                    rs = v if TARGET_ARCH == "gfx1201" else 2 * v
                     k(
                         "v_mul_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf"
-                        % (acc + v, vw, acc + v, 2 * v)
+                        % (acc + v, vw, acc + v, rs)
                     )
             k.lab(ltm)
         emit_row_store(k, TM, TN, vacc, v16, vh, sw, sR, sYrow, ld, sColW, sNseg, sTmp, sCm, vt2, vtmp, 16)
@@ -1317,7 +1377,7 @@ def emit_swiglu_q8(k, mode, TM, vacc, v16, vh, sw, sR, sRow0, sH, sN0, sAct, sTm
     k("s_lshl_b32 s%d, s%d, 4" % (sTmp, sw))
     k("v_add_nc_u32 v%d, s%d, v%d" % (va, sTmp, v16))
     k("v_lshlrev_b32 v%d, 2, v%d" % (va, va))
-    k("v_mad_u32_u24 v%d, %d, v%d, v%d" % (va, HP, vh, va))
+    k("v_mad_u32_u24 v%d, %d, v%d, v%d" % (va, 8 * HP if TARGET_ARCH == "gfx1201" else HP, vh, va))
     sl2e = s_const(k, 0xBFB8AA3B)  # -log2(e)
     for tm in range(TM):
         ltm = k.new("sw_tm")
@@ -1339,7 +1399,8 @@ def emit_swiglu_q8(k, mode, TM, vacc, v16, vh, sw, sR, sRow0, sH, sN0, sAct, sTm
         for v in range(8):
             k("v_mul_f32_e32 v%d, v%d, v%d" % (e + v, g + v, e + v))
             k("v_mul_f32_e32 v%d, v%d, v%d" % (e + v, e + v, u + v))
-            k("ds_store_b32 v%d, v%d offset:%d" % (va, e + v, (16 * tm + 2 * v) * HP))
+            r_off = (16 * tm + (v if TARGET_ARCH == "gfx1201" else 2 * v)) * HP
+            k("ds_store_b32 v%d, v%d offset:%d" % (va, e + v, r_off))
         k.lab(ltm)
     k.lab(lskip)
     k("s_waitcnt lgkmcnt(0)")
@@ -1517,10 +1578,15 @@ def build_bf16(cfg):
     k("v_add3_u32 v%d, v%d, v%d, %d" % (vws, vws, vt + 1, WOFF))
     # fragment read addresses
     k("v_mul_u32_u24 v%d, %d, v%d" % (vXa, XP, v16))
+    if TARGET_ARCH == "gfx1201":
+        # gfx12 wave32 bf16 WMMA: lane < 16 holds k=0..7 (16 B), lane >= 16 holds k=8..15 (+16 B)
+        k("v_lshl_add_u32 v%d, v%d, 4, v%d" % (vXa, vh, vXa))
     k("s_lshl_b32 s%d, s%d, 4" % (sTmp, sw))
     k("v_add_nc_u32 v%d, s%d, v%d" % (vWa, sTmp, v16))
     k("v_mul_u32_u24 v%d, %d, v%d" % (vWa, WP, vWa))
     k("v_add_nc_u32 v%d, %d, v%d" % (vWa, WOFF, vWa))
+    if TARGET_ARCH == "gfx1201":
+        k("v_lshl_add_u32 v%d, v%d, 4, v%d" % (vWa, vh, vWa))
     sAct = k.sa(1)
     k("s_add_u32 s%d, s%d, s%d" % (sTmp + 1, sN0, sTmp))
     k("s_cmp_lt_u32 s%d, s%d" % (sTmp + 1, sNseg))
@@ -1575,23 +1641,40 @@ def build_bf16(cfg):
     k("s_cmp_eq_u32 s%d, 0" % sAct)
     k("s_cbranch_scc1 %s" % lce)
     for kk in range(BK // 16):
-        k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB, vB + 3, vWa, 32 * kk))
-        k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB + 4, vB + 7, vWa, 32 * kk + 16))
-        for tm in range(TM):
-            for part, base, dst in ((0, XHI, vAh), (1, XLO, vAl)):
-                o = base + tm * 16 * XP + 32 * kk
-                a = dst + 8 * tm
-                k("ds_load_b128 v[%d:%d], v%d offset:%d" % (a, a + 3, vXa, o))
-                k("ds_load_b128 v[%d:%d], v%d offset:%d" % (a + 4, a + 7, vXa, o + 16))
-        k("s_waitcnt lgkmcnt(0)")
-        for src in (vAh, vAl):
+        if TARGET_ARCH == "gfx1201":
+            k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB, vB + 3, vWa, 32 * kk))
             for tm in range(TM):
-                acc = vacc + 8 * tm
-                a = src + 8 * tm
-                k(
-                    "v_wmma_f32_16x16x16_bf16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]"
-                    % (acc, acc + 7, a, a + 7, vB, vB + 7, acc, acc + 7)
-                )
+                for _part, base, dst in ((0, XHI, vAh), (1, XLO, vAl)):
+                    o = base + tm * 16 * XP + 32 * kk
+                    a = dst + 8 * tm
+                    k("ds_load_b128 v[%d:%d], v%d offset:%d" % (a, a + 3, vXa, o))
+            k("s_waitcnt lgkmcnt(0)")
+            for src in (vAh, vAl):
+                for tm in range(TM):
+                    acc = vacc + 8 * tm
+                    a = src + 8 * tm
+                    k(
+                        "v_wmma_f32_16x16x16_bf16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]"
+                        % (acc, acc + 7, a, a + 3, vB, vB + 3, acc, acc + 7)
+                    )
+        else:
+            k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB, vB + 3, vWa, 32 * kk))
+            k("ds_load_b128 v[%d:%d], v%d offset:%d" % (vB + 4, vB + 7, vWa, 32 * kk + 16))
+            for tm in range(TM):
+                for _part, base, dst in ((0, XHI, vAh), (1, XLO, vAl)):
+                    o = base + tm * 16 * XP + 32 * kk
+                    a = dst + 8 * tm
+                    k("ds_load_b128 v[%d:%d], v%d offset:%d" % (a, a + 3, vXa, o))
+                    k("ds_load_b128 v[%d:%d], v%d offset:%d" % (a + 4, a + 7, vXa, o + 16))
+            k("s_waitcnt lgkmcnt(0)")
+            for src in (vAh, vAl):
+                for tm in range(TM):
+                    acc = vacc + 8 * tm
+                    a = src + 8 * tm
+                    k(
+                        "v_wmma_f32_16x16x16_bf16 v[%d:%d], v[%d:%d], v[%d:%d], v[%d:%d]"
+                        % (acc, acc + 7, a, a + 7, vB, vB + 7, acc, acc + 7)
+                    )
     k.lab(lce)
     lnost = k.new("nost")
     k("s_cmp_ge_u32 s%d, %d" % (sKc, nK - 1))
@@ -1879,10 +1962,9 @@ def variants(CMAX):
     c = CMAX
     V = []
     d = {"mode": "dense", "CMAX": c, "xpf": True}
-    # trunk dense (Q4_0 repack + Q8_0 HC/beta-alpha)
-    V.append(
-        dict(d, name="pf_gemm_gdn_in_c%d" % c, K=2048, segs=[("Q4_0", 12288), ("Q8_0", 64)], TM=4, TN=1, epi="f32")
-    )
+    # trunk dense (Q4_0 repack + Q8_0 HC/beta-alpha; split gdn_ba so gdn_in stays <= 32 KiB LDS)
+    V.append(dict(d, name="pf_gemm_gdn_in_c%d" % c, K=2048, segs=[("Q4_0", 12288)], TM=4, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_gdn_ba_c%d" % c, K=2048, segs=[("Q8_0", 64)], TM=2, TN=1, epi="f32"))
     V.append(
         dict(
             d,
@@ -1900,7 +1982,7 @@ def variants(CMAX):
     )
     V.append(dict(d, name="pf_gemm_shexp_dn_c%d" % c, K=512, segs=[("Q4_0", 2048)], TM=4, TN=1, epi="f32"))
     V.append(dict(d, name="pf_gemm_hc_dn_c%d" % c, K=8192, segs=[("Q8_0", 260)], TM=2, TN=1, epi="f32"))
-    V.append(dict(d, name="pf_gemm_hc_up_c%d" % c, K=256, segs=[("Q8_0", 8192)], TM=4, TN=1, epi="f32"))
+    V.append(dict(d, name="pf_gemm_hc_up_c%d" % c, K=256, segs=[("Q8_0", 8192)], TM=2, TN=1, epi="f32"))
     # MTP layer blk.40 (all Q5_K)
     V.append(dict(d, name="pf_gemm_mtp_eh_c%d" % c, K=4096, segs=[("Q5_K", 2048)], TM=4, TN=1, epi="f32"))
     V.append(
@@ -1929,7 +2011,7 @@ def variants(CMAX):
     V.append(dict(d, name="pf_gemm_mtp_shexp_dn_c%d" % c, K=512, segs=[("Q5_K", 2048)], TM=4, TN=1, epi="f32"))
     V.append(dict(d, name="pf_gemm_mtp_hc_dn_c%d" % c, K=8192, segs=[("Q5_K", 260)], TM=2, TN=1, epi="f32"))
     V.append(dict(d, name="pf_gemm_mtp_hc_up_c%d" % c, K=256, segs=[("Q5_K", 8192)], TM=4, TN=1, epi="f32"))
-    # MoE experts
+    # MoE experts (Q5_K uses TM=1 so LDS stays <= 32 KiB for 2 WG/CU on R9700 + 70% MoE tile eff)
     for f in ("IQ4_XS", "Q4_K", "Q5_K"):
         V.append(
             {
@@ -1939,7 +2021,7 @@ def variants(CMAX):
                 "name": "pf_gemm_moe_gu_%s_c%d" % (f.lower().replace("_", ""), c),
                 "K": 2048,
                 "segs": [(f, 512), (f, 512)],
-                "TM": 2,
+                "TM": 1 if f == "Q5_K" else 2,
                 "TN": 2,
                 "epi": "swiglu",
             }
@@ -1956,7 +2038,7 @@ def variants(CMAX):
                 "TM": 1,
                 "TN": 1,
                 "epi": "wstore",
-                "BK": 512,
+                "BK": 256 if f == "Q5_K" else 512,
             }
         )
     B = []
@@ -1966,12 +2048,28 @@ def variants(CMAX):
     return V, B
 
 
-def generate(outdir, cmaxes=(128, 256, 512)):
+TARGET_ARCH = "gfx1151"
+
+
+def generate(outdir, cmaxes=(128, 256, 512), arch="gfx1151"):
+    global TARGET_ARCH
+    if arch not in ("gfx1151", "gfx1201"):
+        raise ValueError(f"unsupported arch {arch}")
+    TARGET_ARCH = arch
     os.makedirs(outdir, exist_ok=True)
+    if arch == "gfx1201":
+        qctx_dir = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+        if qctx_dir not in sys.path:
+            sys.path.insert(0, qctx_dir)
+        from gfx12_asm import translate_gfx11_to_gfx12
+    else:
+        translate_gfx11_to_gfx12 = None
     man = {}
 
     def put(k, cfgd):
         k_text = k.text(lds_static=k.lds)
+        if translate_gfx11_to_gfx12 is not None:
+            k_text = translate_gfx11_to_gfx12(k_text)
         fn = os.path.join(outdir, k.name + ".s")
         Path(fn).write_text(k_text)
         man[k.name] = {
@@ -2080,13 +2178,15 @@ def write_abi(outdir, man):
 
 
 if __name__ == "__main__":
-    out = (
-        sys.argv[1]
-        if len(sys.argv) > 1
-        else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "src")
-    )
-    cm = tuple(int(x) for x in sys.argv[2].split(",")) if len(sys.argv) > 2 else (128, 256, 512)
-    m = generate(out, cm)
+    argv = sys.argv[1:]
+    arch = "gfx1151"
+    if "--arch" in argv:
+        idx = argv.index("--arch")
+        arch = argv[idx + 1]
+        del argv[idx : idx + 2]
+    out = argv[0] if len(argv) > 0 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build", "src")
+    cm = tuple(int(x) for x in argv[1].split(",")) if len(argv) > 1 else (128, 256, 512)
+    m = generate(out, cm, arch=arch)
     for n, e in sorted(m.items()):
         print(
             "%-28s vgpr %3d sgpr %3d lds %6d kargs %3d %s"

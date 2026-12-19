@@ -23,6 +23,13 @@ PRINT_IDS="${PRINT_IDS:-0}"                      # 1: print [token id] before ea
 SERVE="${SERVE:-0}"                              # 1: serve build (one request on stdin, ids on stdout)
 SERVE_CB="${SERVE_CB:-0}"                        # 1: continuous-batching parallel serve build (qwen4_kfd_cb)
 MAX_SLOTS="${MAX_SLOTS:-8}"                      # Q4_MAX_SLOTS for SERVE_CB=1
+ALLOW_HUGE_CB_CTX="${ALLOW_HUGE_CB_CTX:-0}"      # 1: bypass SERVE_CB MAX_SEQ*MAX_SLOTS memory guard
+if [ "$SERVE_CB" = 1 ] && [ "$ALLOW_HUGE_CB_CTX" != 1 ]; then
+  if [ $((MAX_SEQ * MAX_SLOTS)) -gt 524288 ]; then
+    echo "SERVE_CB=1 with MAX_SEQ=$MAX_SEQ and MAX_SLOTS=$MAX_SLOTS exceeds 24 GiB QSA_CTX budget (~48.6 KB/pos x $((MAX_SEQ * MAX_SLOTS))). Lower MAX_SEQ (default 16384) or pass ALLOW_HUGE_CB_CTX=1." >&2
+    exit 1
+  fi
+fi
 PF="${PF:-0}"                                    # 1: chunked prefill (prefill_qwen4.asm, arch/gfx1151/engines/qwen4ctx)
 PF_C="${PF_C:-512}"                              # prefill rows per chunk
 PF_KBIN="${PF_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/build-prefill}"  # pf_*.bin from arch/gfx1151/engines/qwen4ctx/build_prefill.sh
@@ -35,7 +42,7 @@ cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*.inc "$PORT"/arch/gfx1201/engines/qwen4/verify_unit.py "$B/qwen4/"
 cd "$B/qwen4"
 KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
-QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine"
+QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf"
 for k in $KERNELS $QSA_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
   if [ -f "$src" ]; then cp "$src" build/
@@ -48,8 +55,12 @@ if [ "$PF" = 1 ]; then
     cp "$PF_KBIN/$k.bin" build/
   done
   if [ "$PF_GEMV" != 1 ]; then
-    cp "$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/pf_abi.inc" .
-    for k in gdn_in qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
+    if [ -f "$PF_GEMM_KBIN/../src/pf_abi.inc" ]; then
+      cp "$PF_GEMM_KBIN/../src/pf_abi.inc" .
+    else
+      cp "$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/pf_abi.inc" .
+    fi
+    for k in gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
              moe_gu_q4k moe_gu_q5k moe_gu_iq4xs moe_dn_q5k moe_dn_q6k mtp_eh mtp_hc_dn mtp_hc_up mtp_qsa_in; do
       f="pf_gemm_${k}_c$PF_C.bin"
       [ -f "$PF_GEMM_KBIN/$f" ] || { echo "missing pf_gemm kernel $f in $PF_GEMM_KBIN (run pf_gemm/build_pf.sh; PF_C 128|256|512)" >&2; exit 1; }

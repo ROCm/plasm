@@ -70,39 +70,27 @@ bits 64
     R4_V_ADD_F32_E32     (%1+3), R_VSRC(%1+3), 31
 %endmacro
 
-RDNA4_KERNEL_DESC 256, 96, 0, 96, 0, 0x80
+RDNA4_KERNEL_DESC 256, 128, 0, 96, 0, 0x80
 times (256 - 64) db 0
 
-    ; --- Decode workgroup ID: tgid = t * 256 + hv * 8 + tile ---
-    R4_S_LSHR_B32        47, S_TTMP9, R_IMM(8)      ; s47 = t (0..3)
+    ; --- Decode workgroup ID: tgid = t * 256 + hv * 8 + tile (t = 0..7) ---
+    R4_S_LSHR_B32        47, S_TTMP9, R_IMM(8)      ; s47 = t (0..7)
     R4_S_LSHR_B32        2, S_TTMP9, R_IMM(3)
     R4_S_AND_B32         2, 2, R_IMM(31)            ; s2 = hv (0..31)
     R4_S_AND_B32         3, S_TTMP9, R_IMM(7)       ; s3 = tile (0..7)
 
-    ; Load 96B kernarg
+    ; Load 64B header + S_slot[t] at kernarg + 64 + t*8 (128B kernarg holds S_slot[0..7])
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_q8, s[6:7]=qkv, s[8:9]=z, s[10:11]=ba
     R4_S_LOAD_B256       12, 0, 32                  ; s[14:15]=dt_bias, s[16:17]=ssm_a, s[18:19]=ssm_norm
-    R4_S_LOAD_B256       52, 0, 64                  ; s[52:59] = S_slot[0..3]
+    R4_S_LSHL_B32        52, 47, R_IMM(3)           ; t * 8
+    R4_S_ADD_CO_U32      52, 52, R_IMM(64)          ; 64 + t * 8
+    R4_S_ADD_CO_U32      52, 0, 52
+    R4_S_ADD_CO_CI_U32   53, 1, R_IMM(0)
+    R4_S_LOAD_B64        54, 52, 0                  ; s[54:55] = S_slot[t]
     R4_S_WAIT_KMCNT      0
 
-    ; Select S_slot[t] into s[12:13]
-    R4_S_MOV_B32         12, 52
-    R4_S_MOV_B32         13, 53
-    R4_S_CMP_EQ_U32      47, R_IMM(1)
-    R4_S_CBRANCH_SCC0    .chk_t2
     R4_S_MOV_B32         12, 54
     R4_S_MOV_B32         13, 55
-.chk_t2:
-    R4_S_CMP_EQ_U32      47, R_IMM(2)
-    R4_S_CBRANCH_SCC0    .chk_t3
-    R4_S_MOV_B32         12, 56
-    R4_S_MOV_B32         13, 57
-.chk_t3:
-    R4_S_CMP_EQ_U32      47, R_IMM(3)
-    R4_S_CBRANCH_SCC0    .got_s
-    R4_S_MOV_B32         12, 58
-    R4_S_MOV_B32         13, 59
-.got_s:
 
     ; Advance qkv_conv_base += t * 32768, ba_base += t * 256
     R4_S_LSHL_B32        31, 47, R_IMM(15)          ; t * 32768

@@ -5,23 +5,34 @@
 # Env: LLVM (dir with llvm-mc, ld.lld, llvm-objdump), MKBLOB (arch/gfx1151/tools/mkblob.py)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
+PORT=${PORT:-$(cd "$HERE/../../../../.." && pwd)}
 LLVM=${LLVM:-/opt/rocm/llvm/bin}
+MCPU=${MCPU:-gfx1151}
 MKBLOB=${MKBLOB:-$HERE/../../../tools/mkblob.py}
 CM=${1:-128,256,512}
-OUT=$HERE/build
+if [ -z "${OUT:-}" ]; then
+  if [ "$MCPU" = "gfx1151" ]; then
+    OUT="$HERE/build"
+  else
+    OUT="$HERE/build-$MCPU"
+  fi
+fi
 mkdir -p "$OUT/src" "$OUT/obj" "$OUT/bin"
-python3 -I "$HERE/gen/pfgen.py" "$OUT/src" "$CM" > "$OUT/gen.log"
+python3 -I "$HERE/gen/pfgen.py" --arch "$MCPU" "$OUT/src" "$CM" > "$OUT/gen.log"
 n=0
 for s in "$OUT"/src/*.s; do
   k=$(basename "$s" .s)
-  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu=gfx1151 -filetype=obj "$s" -o "$OUT/obj/$k.o"
+  "$LLVM/llvm-mc" -triple=amdgcn-amd-amdhsa -mcpu="$MCPU" -filetype=obj "$s" -o "$OUT/obj/$k.o"
   # ld.lld when it runs; some LLVM 20 builds of ld.lld lack libxml2.so.2, and mkblob reads the
   # relocatable object the same way (it rewrites the descriptor's entry offset itself)
   if "$LLVM/ld.lld" -shared "$OUT/obj/$k.o" -o "$OUT/obj/$k.so" 2>/dev/null; then :; else cp "$OUT/obj/$k.o" "$OUT/obj/$k.so"; fi
-  "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$OUT/obj/$k.so" > "$OUT/obj/$k.dis"
+  "$LLVM/llvm-objdump" -d --mcpu="$MCPU" "$OUT/obj/$k.so" > "$OUT/obj/$k.dis"
   if grep -qiE 'invalid|<unknown>' "$OUT/obj/$k.dis"; then echo "BAD DECODE in $k" >&2; exit 1; fi
   python3 -I "$MKBLOB" "$OUT/obj/$k.so" "$k" "$OUT/bin/$k.bin" >> "$OUT/blobs.log"
+  if [ "$MCPU" = "gfx1201" ]; then
+    python3 -I "$PORT/toolchain/verify/amdgpu.py" --objdump "$LLVM/llvm-objdump" --skip-desc 256 "$OUT/bin/$k.bin" | tail -n 1 >> "$OUT/verify.log"
+  fi
   n=$((n + 1))
 done
 python3 -I "$HERE/gen/pfcheck.py" "$OUT" | tee "$OUT/budget.txt"
-echo "BUILD OK: $n kernels"
+echo "BUILD OK ($MCPU): $n kernels"

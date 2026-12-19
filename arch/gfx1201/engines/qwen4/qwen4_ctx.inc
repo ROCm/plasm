@@ -114,7 +114,7 @@
 %define QSA_KPOOL           4
 %define QSA_TOPB            512         ; top_k 2048 / kpool 4 blocks
 %define QSA_DENSE_NV        512         ; nv <= 512: every visible block is selected
-%define QSA_B_MAX           8           ; rows per QSA launch
+%define QSA_B_MAX           64          ; rows per QSA launch (fills all 64 R9700 CUs on topk, 8x less score IP traffic)
 %define QSA_CHUNK           64          ; cells per attention chunk
 %define QSA_NCH             33          ; ceil((4*512 + 3) / 64) chunks per row
 %define QSA_CTX_LAYERS      11          ; 10 trunk QSA layers + MTP blk.40
@@ -133,14 +133,14 @@
 %define CTX_CHUNK           0x40000000  ; allocated as contiguous 1 GiB BOs (the last one smaller)
 
 ; --- Per-launch scratch in the state BO (former ST_KV_K / ST_KV_V region 0x1C000000..0x22000000) ---
-%define ACT_QSA_IQK         0x1C000000  ; f32 [8][640]            (20 KiB)
+%define ACT_QSA_IQK         0x1C000000  ; f32 [64][640]           (160 KiB, padded to 192 KiB)
 %define ACT_QSA_IQK_STRIDE  2560
-%define ACT_QSA_IQ          0x1C008000  ; f32 [8][4][128]         (16 KiB)
+%define ACT_QSA_IQ          0x1C030000  ; f32 [512][4][128]       (1 MiB; holds full PF_C=512 1-launch iprep)
 %define ACT_QSA_IQ_STRIDE   2048
-%define ACT_QSA_SEL         0x1C010000  ; u32 [8][1024]           (32 KiB)
+%define ACT_QSA_SEL         0x1C130000  ; u32 [512][1024]         (2 MiB; holds full PF_C=512 1-launch attn_pf)
 %define QSA_SEL_STRIDE      4096
-%define ACT_QSA_PART_ML     0x1C020000  ; f32 [8][16][33][2]      (33 KiB)
-%define ACT_QSA_PART_O      0x1C030000  ; f32 [8][16][33][256]    (4.125 MiB, ends 0x1C450000)
+%define ACT_QSA_PART_ML     0x1C330000  ; f32 [64][16][33][2]     (264 KiB, padded to 320 KiB)
+%define ACT_QSA_PART_O      0x1C380000  ; f32 [64][16][33][256]   (33 MiB, ends 0x1E480000 << 0x22000000)
 
 ; --- Kernarg layouts (all <= KSLOT_KERNARG_STRIDE = 128 B) ---
 ; k_qsa_qk_rope   block 32, grid nrows*18*32 (wg = row*18 + h; h < 16 Q head, 16..17 KV head), lds 0
@@ -204,6 +204,17 @@
 %define KA_CB_POS0          0x20        ; u32
 %define KA_CB_NROWS         0x24        ; u32
 %define KA_CB_SIZE          0x28
+; k_qsa_attn_pf   block 256 (8 waves = 8 q heads per kv head), grid nrows*2*256, lds 0
+%define KA_APF_OUT          0x00        ; u64 f32 [rows][16][256]
+%define KA_APF_Q            0x08        ; u64 f32 [rows][16][256]
+%define KA_APF_K_CACHE      0x10        ; u64 ctx layer + CTX_K_OFF
+%define KA_APF_V_CACHE      0x18        ; u64 ctx layer + CTX_V_OFF
+%define KA_APF_GATE         0x20        ; u64 f32 [rows][16][256]
+%define KA_APF_SEL          0x28        ; u64 ACT_QSA_SEL [rows][1024]
+%define KA_APF_POS0         0x30        ; u32
+%define KA_APF_NROWS        0x34        ; u32
+%define KA_APF_SCALE        0x38        ; f32 (0x3D800000)
+%define KA_APF_SIZE         0x40
 
 ; Cells kept for row r (both attention kernels use this):
 ;   nv = (r+1) >> 2;  dense if nv <= 512: n_cells = r+1, cell(i) = i

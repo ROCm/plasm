@@ -28,6 +28,13 @@ default rel
 %if B_VERIFY != 4
 %error "SERVE_CB requires MTP_K=3 (B_VERIFY=4)"
 %endif
+%ifdef QSA_CTX
+%ifndef CB_ALLOW_LARGE_CTX
+%if (Q4_MAX_SEQ * Q4_MAX_SLOTS) > 1048576
+%error "SERVE_CB + QSA_CTX: Q4_MAX_SEQ * Q4_MAX_SLOTS > 1048576 (>48 GiB); lower Q4_MAX_SEQ or define -DCB_ALLOW_LARGE_CTX"
+%endif
+%endif
+%endif
 %endif
 
 ; Most prompt + output tokens: one MTP verify step writes MTP_K + 1 positions from its base.
@@ -105,88 +112,115 @@ m_tok:          db 'T:',0
 %ifdef SERVE_CB
 m_slots:        db 'S:',0
 m_done:         db 'D:',0
+m_mtp_stat:     db 'M:',0
 m_colon:        db ':',0
+m_cb_ctx_oom:   db 'QWEN4-CB OOM allocating QSA_CTX slots: lower Q4_MAX_SEQ or Q4_MAX_SLOTS',10,0
 %endif
 
+%ifndef KBIN_DIR
+%define KBIN_DIR build
+%endif
+%defstr KBIN_DIR_S KBIN_DIR
+
 %macro INCBIN_K 2
+%strcat %%p KBIN_DIR_S, "/", %2
 align 64
 %1:
-    incbin %2
+    incbin %%p
 %1_end:
 %1_SZ equ (%1_end - %1)
 %endmacro
 
-INCBIN_K bk_gemv_q8,     "build/k_gemv_q8.bin"
-INCBIN_K bk_gemv_f32,    "build/k_gemv_f32.bin"
-INCBIN_K bk_gemv_bf16,   "build/k_gemv_bf16.bin"
-INCBIN_K bk_gemv_q5k,    "build/k_gemv_q5k.bin"
-INCBIN_K bk_moe_q4k,     "build/k_moe_q4k.bin"
-INCBIN_K bk_moe_q5k,     "build/k_moe_q5k.bin"
-INCBIN_K bk_moe_q6k,     "build/k_moe_q6k.bin"
-INCBIN_K bk_moe_iq4xs,   "build/k_moe_iq4xs.bin"
-INCBIN_K bk_hc_norm,     "build/k_hc_norm.bin"
-INCBIN_K bk_hc_pre_mix,  "build/k_hc_pre_mix.bin"
-INCBIN_K bk_hc_combine,  "build/k_hc_combine.bin"
-INCBIN_K bk_ple_gate,    "build/k_ple_gate.bin"
-INCBIN_K bk_ple_conv,    "build/k_ple_conv_add.bin"
-INCBIN_K bk_conv4_silu,  "build/k_conv4_silu.bin"
-INCBIN_K bk_delta128,    "build/k_delta128.bin"
-INCBIN_K bk_qk_norm_rope,"build/k_qk_norm_rope.bin"
-INCBIN_K bk_gqa_gate,    "build/k_gqa_gate.bin"
-INCBIN_K bk_moe_router,  "build/k_moe_router.bin"
-INCBIN_K bk_swiglu,      "build/k_swiglu.bin"
-INCBIN_K bk_scale_silu,  "build/k_scale_silu.bin"
-INCBIN_K bk_add_shexp,   "build/k_add_shexp.bin"
-INCBIN_K bk_argmax_s1,   "build/k_argmax_s1.bin"
-INCBIN_K bk_argmax_s2,   "build/k_argmax_s2.bin"
-INCBIN_K bk_zero_f32,    "build/k_zero_f32.bin"
-INCBIN_K bk_init_hc,     "build/k_init_hc.bin"
-INCBIN_K bk_quant_q8_1,  "build/k_quant_q8_1.bin"
-INCBIN_K bk_mtp_pack_eh, "build/k_mtp_pack_eh.bin"
-INCBIN_K bk_copy_f32,    "build/k_copy_f32.bin"
-INCBIN_K bk_gemv_q8_b4,  "build/k_gemv_q8_b4.bin"
-INCBIN_K bk_delta128_b4, "build/k_delta128_b4.bin"
-INCBIN_K bk_conv4_b4,    "build/k_conv4_silu_b4.bin"
-INCBIN_K bk_gemv_q4_0,   "build/k_gemv_q4_0.bin"
-INCBIN_K bk_hc_comb_norm,"build/k_hc_comb_norm.bin"
-INCBIN_K bk_moe_gu_q4k,  "build/k_moe_gu_q4k.bin"
-INCBIN_K bk_moe_gu_q5k,  "build/k_moe_gu_q5k.bin"
-INCBIN_K bk_moe_gu_iq4xs,"build/k_moe_gu_iq4xs.bin"
-INCBIN_K bk_gemv_q4_0_b4,"build/k_gemv_q4_0_b4.bin"
-INCBIN_K bk_moe_dedup_b4,"build/k_moe_dedup_b4.bin"
-INCBIN_K bk_moe_dn_q5k,  "build/k_moe_dn_q5k.bin"
-INCBIN_K bk_moe_dn_q6k,  "build/k_moe_dn_q6k.bin"
-INCBIN_K bk_hc_up_mix,   "build/k_hc_up_mix_b4.bin"
-INCBIN_K bk_rtr_dedup,   "build/k_router_select_dedup_b4.bin"
-INCBIN_K bk_gemv_q4_0_b6,"build/k_gemv_q4_0_b6.bin"
-INCBIN_K bk_gemv_q8_b6,  "build/k_gemv_q8_b6.bin"
-INCBIN_K bk_conv4_b6,    "build/k_conv4_silu_b6.bin"
-INCBIN_K bk_delta128_b6, "build/k_delta128_b6.bin"
-INCBIN_K bk_moe_dedup_b6,"build/k_moe_dedup_b6.bin"
-INCBIN_K bk_moe_gu_q4k_b128,"build/k_moe_gu_q4k_b128.bin"
-INCBIN_K bk_moe_gu_q5k_b128,"build/k_moe_gu_q5k_b128.bin"
-INCBIN_K bk_moe_gu_iq4xs_b128,"build/k_moe_gu_iq4xs_b128.bin"
-INCBIN_K bk_moe_dn_q5k_b128,"build/k_moe_dn_q5k_b128.bin"
-INCBIN_K bk_moe_dn_q6k_b128,"build/k_moe_dn_q6k_b128.bin"
-INCBIN_K bk_gemv_q4_0_b4_fast,"build/k_gemv_q4_0_b4_fast.bin"
-INCBIN_K bk_gemv_q8_b4_fast,"build/k_gemv_q8_b4_fast.bin"
-INCBIN_K bk_delta128_b4_fast,"build/k_delta128_b4_fast.bin"
-INCBIN_K bk_gdn_norm_gate_q8,"build/k_gdn_norm_gate_q8.bin"
-INCBIN_K bk_lmhead_b4_r128,"build/k_lmhead_q4_0_b4_r128.bin"
-INCBIN_K bk_lmhead_b1_r128,"build/k_lmhead_q4_0_b1_r128.bin"
-INCBIN_K bk_argmax_partials,"build/k_argmax_partials.bin"
-INCBIN_K bk_gqa_gate_fast, "build/k_gqa_gate_fast.bin"
-INCBIN_K bk_gemv_q8_b4_k256,"build/k_gemv_q8_b4_k256.bin"
-INCBIN_K bk_gemv_q8_b4_k8192,"build/k_gemv_q8_b4_k8192.bin"
-INCBIN_K bk_delta128_cb,   "build/k_delta128_cb.bin"
+INCBIN_K bk_gemv_q8,     "k_gemv_q8.bin"
+INCBIN_K bk_gemv_f32,    "k_gemv_f32.bin"
+INCBIN_K bk_gemv_bf16,   "k_gemv_bf16.bin"
+INCBIN_K bk_gemv_q5k,    "k_gemv_q5k.bin"
+INCBIN_K bk_moe_q4k,     "k_moe_q4k.bin"
+INCBIN_K bk_moe_q5k,     "k_moe_q5k.bin"
+INCBIN_K bk_moe_q6k,     "k_moe_q6k.bin"
+INCBIN_K bk_moe_iq4xs,   "k_moe_iq4xs.bin"
+INCBIN_K bk_hc_norm,     "k_hc_norm.bin"
+INCBIN_K bk_hc_pre_mix,  "k_hc_pre_mix.bin"
+INCBIN_K bk_hc_combine,  "k_hc_combine.bin"
+INCBIN_K bk_ple_gate,    "k_ple_gate.bin"
+INCBIN_K bk_ple_conv,    "k_ple_conv_add.bin"
+INCBIN_K bk_conv4_silu,  "k_conv4_silu.bin"
+INCBIN_K bk_delta128,    "k_delta128.bin"
+INCBIN_K bk_qk_norm_rope,"k_qk_norm_rope.bin"
+INCBIN_K bk_gqa_gate,    "k_gqa_gate.bin"
+INCBIN_K bk_moe_router,  "k_moe_router.bin"
+INCBIN_K bk_swiglu,      "k_swiglu.bin"
+INCBIN_K bk_scale_silu,  "k_scale_silu.bin"
+INCBIN_K bk_add_shexp,   "k_add_shexp.bin"
+INCBIN_K bk_argmax_s1,   "k_argmax_s1.bin"
+INCBIN_K bk_argmax_s2,   "k_argmax_s2.bin"
+INCBIN_K bk_zero_f32,    "k_zero_f32.bin"
+INCBIN_K bk_init_hc,     "k_init_hc.bin"
+INCBIN_K bk_quant_q8_1,  "k_quant_q8_1.bin"
+INCBIN_K bk_mtp_pack_eh, "k_mtp_pack_eh.bin"
+INCBIN_K bk_copy_f32,    "k_copy_f32.bin"
+INCBIN_K bk_gemv_q8_b4,  "k_gemv_q8_b4.bin"
+INCBIN_K bk_delta128_b4, "k_delta128_b4.bin"
+INCBIN_K bk_conv4_b4,    "k_conv4_silu_b4.bin"
+INCBIN_K bk_gemv_q4_0,   "k_gemv_q4_0.bin"
+INCBIN_K bk_hc_comb_norm,"k_hc_comb_norm.bin"
+INCBIN_K bk_moe_gu_q4k,  "k_moe_gu_q4k.bin"
+INCBIN_K bk_moe_gu_q5k,  "k_moe_gu_q5k.bin"
+INCBIN_K bk_moe_gu_iq4xs,"k_moe_gu_iq4xs.bin"
+INCBIN_K bk_gemv_q4_0_b4,"k_gemv_q4_0_b4.bin"
+INCBIN_K bk_moe_dedup_b4,"k_moe_dedup_b4.bin"
+INCBIN_K bk_moe_dn_q5k,  "k_moe_dn_q5k.bin"
+INCBIN_K bk_moe_dn_q6k,  "k_moe_dn_q6k.bin"
+INCBIN_K bk_hc_up_mix,   "k_hc_up_mix_b4.bin"
+INCBIN_K bk_rtr_dedup,   "k_router_select_dedup_b4.bin"
+INCBIN_K bk_gemv_q4_0_b6,"k_gemv_q4_0_b6.bin"
+INCBIN_K bk_gemv_q8_b6,  "k_gemv_q8_b6.bin"
+INCBIN_K bk_conv4_b6,    "k_conv4_silu_b6.bin"
+INCBIN_K bk_delta128_b6, "k_delta128_b6.bin"
+INCBIN_K bk_moe_dedup_b6,"k_moe_dedup_b6.bin"
+INCBIN_K bk_moe_gu_q4k_b128,"k_moe_gu_q4k_b128.bin"
+INCBIN_K bk_moe_gu_q5k_b128,"k_moe_gu_q5k_b128.bin"
+INCBIN_K bk_moe_gu_iq4xs_b128,"k_moe_gu_iq4xs_b128.bin"
+INCBIN_K bk_moe_dn_q5k_b128,"k_moe_dn_q5k_b128.bin"
+INCBIN_K bk_moe_dn_q6k_b128,"k_moe_dn_q6k_b128.bin"
+INCBIN_K bk_gemv_q4_0_b4_fast,"k_gemv_q4_0_b4_fast.bin"
+INCBIN_K bk_gemv_q8_b4_fast,"k_gemv_q8_b4_fast.bin"
+INCBIN_K bk_delta128_b4_fast,"k_delta128_b4_fast.bin"
+INCBIN_K bk_gdn_norm_gate_q8,"k_gdn_norm_gate_q8.bin"
+INCBIN_K bk_lmhead_b4_r128,"k_lmhead_q4_0_b4_r128.bin"
+INCBIN_K bk_lmhead_b1_r128,"k_lmhead_q4_0_b1_r128.bin"
+INCBIN_K bk_argmax_partials,"k_argmax_partials.bin"
+INCBIN_K bk_gqa_gate_fast, "k_gqa_gate_fast.bin"
+INCBIN_K bk_gemv_q8_b4_k256,"k_gemv_q8_b4_k256.bin"
+INCBIN_K bk_gemv_q8_b4_k8192,"k_gemv_q8_b4_k8192.bin"
+INCBIN_K bk_delta128_cb,   "k_delta128_cb.bin"
+INCBIN_K bk_gemv_q4_0_b8_fast,"k_gemv_q4_0_b8_fast.bin"
+INCBIN_K bk_gemv_q4_0_b8,  "k_gemv_q4_0_b8.bin"
+INCBIN_K bk_gemv_q4_0_b8_k512,"k_gemv_q4_0_b8_k512.bin"
+INCBIN_K bk_gemv_q8_b8_fast,"k_gemv_q8_b8_fast.bin"
+INCBIN_K bk_gemv_q8_b8_k256,"k_gemv_q8_b8_k256.bin"
+INCBIN_K bk_gemv_q8_b8_k8192,"k_gemv_q8_b8_k8192.bin"
+INCBIN_K bk_hc_up_mix_b8,  "k_hc_up_mix_b8.bin"
+INCBIN_K bk_gemv_bf16_b8,  "k_gemv_bf16_b8.bin"
+INCBIN_K bk_gemv_bf16_b8_fast,"k_gemv_bf16_b8_fast.bin"
+INCBIN_K bk_gemv_f32_b8,   "k_gemv_f32_b8.bin"
+INCBIN_K bk_shexp_gu_q4_0_b8,"k_shexp_gu_q4_0_b8.bin"
+INCBIN_K bk_rtr_dedup_b8,  "k_router_dedup_b8.bin"
+INCBIN_K bk_moe_gu_q4k_b8_sr,"k_moe_gu_q4k_b8_sr.bin"
+INCBIN_K bk_moe_gu_q5k_b8_sr,"k_moe_gu_q5k_b8_sr.bin"
+INCBIN_K bk_moe_gu_iq4xs_b8_sr,"k_moe_gu_iq4xs_b8_sr.bin"
+INCBIN_K bk_moe_dn_q5k_b8_pipe,"k_moe_dn_q5k_b8_pipe.bin"
+INCBIN_K bk_moe_dn_q6k_b8_pipe,"k_moe_dn_q6k_b8_pipe.bin"
+INCBIN_K bk_lmhead_b8_r128,"k_lmhead_q4_0_b8_r128.bin"
 %ifdef QSA_CTX
 ; QSA long-context kernels (gfx1151 LLVM asm, arch/gfx1151/engines/qwen4ctx/build_qsa.sh)
-INCBIN_K bk_qsa_qk_rope, "build/k_qsa_qk_rope.bin"
-INCBIN_K bk_qsa_iprep,   "build/k_qsa_iprep.bin"
-INCBIN_K bk_qsa_score,   "build/k_qsa_score.bin"
-INCBIN_K bk_qsa_topk,    "build/k_qsa_topk.bin"
-INCBIN_K bk_qsa_attn,    "build/k_qsa_attn.bin"
-INCBIN_K bk_qsa_combine, "build/k_qsa_combine.bin"
+INCBIN_K bk_qsa_qk_rope, "k_qsa_qk_rope.bin"
+INCBIN_K bk_qsa_iprep,   "k_qsa_iprep.bin"
+INCBIN_K bk_qsa_score,   "k_qsa_score.bin"
+INCBIN_K bk_qsa_topk,    "k_qsa_topk.bin"
+INCBIN_K bk_qsa_attn,    "k_qsa_attn.bin"
+INCBIN_K bk_qsa_combine, "k_qsa_combine.bin"
+INCBIN_K bk_qsa_attn_pf, "k_qsa_attn_pf.bin"
 %endif
 
 section .bss
@@ -228,15 +262,17 @@ g_cb_kv_bo:     resq 1          ; Q4_MAX_SLOTS * 88 MiB dense KV caches
 cb_active:      resd 1
 cb_eof:         resd 1
 cb_dec_rr:      resd 1
+cb_ring_owner:  resd 1          ; slot index currently owning g_state MTP ring, or -1 (none)
 cb_batch_n:     resd 1
-cb_batch_slots: resd 4
-cb_batch_toks:  resd 4
+cb_pad_b:       resd 1          ; 4 when cb_batch_n <= 4, 8 when cb_batch_n > 4
+cb_batch_slots: resd 8
+cb_batch_toks:  resd 8
 cb_drain_buf:   resb 4096
-cb_batch_pos:   resd 4
-cb_batch_hist:  resq 4
-cb_batch_state: resq 4
-cb_batch_ctx:   resq 4
-cb_batch_kv_v:  resq 4
+cb_batch_pos:   resd 8
+cb_batch_hist:  resq 8
+cb_batch_state: resq 8
+cb_batch_ctx:   resq 8
+cb_batch_kv_v:  resq 8
 cb_pollfd:      resb 8
 cb_frame:       resd 4
 cb_hex_buf:     resb 16
@@ -473,10 +509,18 @@ run_gemv_bf16_b4:
     mov [r11+0x24],r10d
     mov dword [r11+0x28],B_VERIFY
     mov edx,ecx
-    shl edx,5
     mov rdi,[g_code_vram]
-    add rdi,KSLOT_GEMV_BF16
     mov rsi,r11
+    test r8d,1023
+    jnz .bf16b4_slow
+    shl edx,7                   ; M * 128 (4 Wave32s, b128, K%1024==0, bit-exact w/ B=8!)
+    add rdi,KSLOT_GEMV_BF16_B8_FAST
+    mov ecx,128
+    mov r8d,128
+    jmp kfd_enqueue
+.bf16b4_slow:
+    shl edx,5
+    add rdi,KSLOT_GEMV_BF16
     mov ecx,32
     xor r8d,r8d
     jmp kfd_enqueue
@@ -497,6 +541,16 @@ run_gemv_q4_0_b4:
     mov rdi,[g_code_vram]
     mov rsi,r11
 %if B_VERIFY == 4
+    cmp r8d,512
+    jne .q4_chk2048
+    test ecx,1
+    jnz .q4_slow
+    shl edx,4                   ; (M / 2) * 32 = M * 16 (2-row/wave, 0 LDS, K=512, bit-exact w/ B=8!)
+    add rdi,KSLOT_GEMV_Q4_0_B8_K512
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+.q4_chk2048:
     cmp r8d,2048
     jb .q4_slow
     shl edx,6                   ; M * 64 (2 Wave32s, b128, 0 K-loop for K=2048!)
@@ -943,8 +997,12 @@ qsa_attn_layer:
     imul eax,r13d,(16*32)
     QENQ KSLOT_GQA_GATE_FAST, eax, 32, 0, 1
 %else
-    ; d. selection, only when some row is sparse (nv_max = (p0 + nrows) >> 2 > 512)
+    ; d. short-context fast path: when (p0 + nrows) <= 512, dense VGPR-resident GQA
+    ;    (1 dispatch, 0 LDS, 0 partials) replaces split-K k_qsa_attn + k_qsa_combine!
+    ;    (k_qsa_iprep already ran above, so IK/IP stay populated for long context.)
     lea eax,[r12d+r13d]
+    cmp eax,512
+    jbe .short_dense
     shr eax,2
     cmp eax,QSA_DENSE_NV
     jbe .dense
@@ -982,7 +1040,7 @@ qsa_attn_layer:
     mov [r9+KA_TK_NCOLS],eax
     mov eax,r13d
     shl eax,10
-    QENQ KSLOT_QSA_TOPK, eax, 1024, 40960, 1
+    QENQ KSLOT_QSA_TOPK, eax, 1024, 17920, 1
 .dense:
     ; e. gathered split-K attention
     ALLOC_KA r9
@@ -1019,6 +1077,26 @@ qsa_attn_layer:
     mov [r9+KA_CB_NROWS],r13d
     imul eax,r13d,(16*32)
     QENQ KSLOT_QSA_COMBINE, eax, 32, 0, 1
+    jmp .qsa_attn_done
+.short_dense:
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_ATTN_OUT]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ATTN_Q]
+    mov [r9+0x08],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+0x10],rdx
+    CTXP rdx,CTX_V_OFF
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE]
+    mov [r9+0x20],rdx
+    lea eax,[r12d+1]            ; seq_len of row 0
+    mov [r9+0x28],eax
+    mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
+    mov qword [r9+0x30],0
+    imul eax,r13d,(16*32)
+    QENQ KSLOT_GQA_GATE_FAST, eax, 32, 0, 1
+.qsa_attn_done:
 %endif
 
     pop r14
@@ -1035,7 +1113,8 @@ qsa_attn_layer:
 %endif
 
 ; ============================================================================
-; qwen4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id
+; qwen4_forward_token(edi = tok_id, esi = pos, edx = do_lm_head) -> eax = next_tok_id
+;   do_lm_head = 0 skips output HC mix + 248K LM head + argmax (returns 0; ACT_H_MTP still saved)
 ; ============================================================================
 qwen4_forward_token:
     push rbx
@@ -1043,6 +1122,7 @@ qwen4_forward_token:
     push r13
     push r14
     push r15
+    push rdx                    ; [rsp] = do_lm_head
 
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
@@ -1393,7 +1473,7 @@ qwen4_forward_token:
     xor r9d,r9d
     call run_gemv_f32
 
-    ; Top-8 Router Softmax + Shared Expert SwiGLU->Q8_1 (IN PARALLEL!)
+    ; Top-8 Router Softmax + Dedup (n_tok=1) + Shared Expert SwiGLU->Q8_1 (IN PARALLEL!)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -1401,7 +1481,15 @@ qwen4_forward_token:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_ROUTER_LOGITS]
     mov [r9+0x10],rdx
-    ENQ KSLOT_MOE_ROUTER, 256, 256, 3072, 1
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov dword [r9+0x30],1
+    mov dword [r9+0x34],0
+    ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
@@ -1531,6 +1619,10 @@ qwen4_forward_token:
     mov dword [r9+0x10],Q4_HC_DIM
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
+    pop rax                     ; do_lm_head
+    test eax,eax
+    jz .skip_lm_head
+
     ; 4. Final Output HC Mix (replaces output_norm)
     mov rdi,[g_out_hc_norm]
     mov rsi,[g_out_hc_down]
@@ -1575,7 +1667,15 @@ qwen4_forward_token:
 
     mov rax,[g_arena]
     mov eax,[rax+KSLOT_HOST_ARGMAX]
+    jmp .fwd_ret
 
+.skip_lm_head:
+    call kfd_sync
+    test rax,rax
+    js .disp_err
+    xor eax,eax
+
+.fwd_ret:
     pop r15
     pop r14
     pop r13
@@ -1850,7 +1950,15 @@ qwen4_mtp_step:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_ROUTER_LOGITS]
     mov [r9+0x10],rdx
-    ENQ KSLOT_MOE_ROUTER, 256, 256, 3072, 1
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov dword [r9+0x30],1
+    mov dword [r9+0x34],0
+    ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
@@ -2197,35 +2305,31 @@ qwen4_forward_batch4:
     lea r15,[g_layers]
 
 .b4_layer_lp:
-    ; --- Layer 1 PLE / Engram (B_VERIFY tokens) ---
+    ; --- Layer 1 PLE / Engram (single-read batched 4-wave BF16 GEMV across B_VERIFY tokens!) ---
     cmp r14d,1
     jne .b4_skip_ple
 
-%assign _t 0
-%rep B_VERIFY
-    lea rdi,[rbx+ACT_PLE_KEY + _t*32768]
+    lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
     mov rdx,[g_arena]
-    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
-    %if _t == 0
-        mov r9d,1
-    %else
-        xor r9d,r9d
-    %endif
-    call run_gemv_bf16
+    mov r9d,1
+    mov eax,32768
+    mov r10d,8192
+    call run_gemv_bf16_b4
 
-    lea rdi,[rbx+ACT_PLE_VAL + _t*8192]
+    lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
     mov rdx,[g_arena]
-    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
-    call run_gemv_bf16
-%assign _t (_t + 1)
-%endrep
+    mov eax,8192
+    mov r10d,8192
+    call run_gemv_bf16_b4
 
 %assign _t 0
 %rep B_VERIFY
@@ -2624,7 +2728,8 @@ qwen4_forward_batch4:
     mov r10d,8192
     call run_gemv_f32_b4
 
-    ; ONE batched Router Top-8 Softmax (B_VERIFY parallel WGs!) + Shexp SwiGLU->Q8_1 IN PARALLEL!
+    ; ONE Fused Router Softmax + Sorted 64-Elem Dedup (kills 40 dispatches + 40 barriers!)
+    ; + Shexp SwiGLU->Q8_1 IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -2632,7 +2737,15 @@ qwen4_forward_batch4:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_ROUTER_LOGITS]
     mov [r9+0x10],rdx
-    ENQ KSLOT_MOE_ROUTER, (B_VERIFY*256), 256, 3072, 1
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov dword [r9+0x30],B_VERIFY
+    mov dword [r9+0x34],0
+    ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
@@ -2645,30 +2758,7 @@ qwen4_forward_batch4:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 
-    ; Deduplicate B_VERIFY*8 expert slots + Shexp Down IN PARALLEL!
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_TOPK_IDS]
-    mov [r9+0x00],rdx
-    lea rdx,[rbx+ACT_UNIQ_IDS]
-    mov [r9+0x08],rdx
-    lea rdx,[rbx+ACT_UNIQ_MASK]
-    mov [r9+0x10],rdx
-    lea rdx,[rbx+ACT_UNIQ_SLOTS]
-    mov [r9+0x18],rdx
-    mov dword [r9+0x20],(B_VERIFY * Q4_N_EXPERT_USED)
-    ENQ KSLOT_MOE_DEDUP_B6, 32, 32, 1024, 1
-
-    lea rdi,[rbx+ACT_SHEXP_OUT]
-    mov rsi,[r15+Q4Layer.ffn_down_shexp]
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,Q4_N_FF_SHEXP
-    xor r9d,r9d
-    mov eax,8192
-    mov r10d,640
-    call run_gemv_q4_0_b4
-
-    ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU
+    ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -2692,6 +2782,16 @@ qwen4_forward_batch4:
     mov edx,(B_VERIFY * Q4_N_EXPERT_USED * Q4_N_FF_EXP * 32)
     mov r9d,1
     call run_moe_gu_by_type
+
+    lea rdi,[rbx+ACT_SHEXP_OUT]
+    mov rsi,[r15+Q4Layer.ffn_down_shexp]
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_FF_SHEXP
+    xor r9d,r9d
+    mov eax,8192
+    mov r10d,640
+    call run_gemv_q4_0_b4
 
     ; Quantize ACT_EXP_GATE -> ACT_EXP_G_Q8
     lea rdi,[rbx+ACT_EXP_G_Q8]
@@ -2881,13 +2981,276 @@ qwen4_forward_batch4:
 
 %ifdef SERVE_CB
 ; ============================================================================
-; Continuous-Batching Parallel Decode (SERVE_CB)
+; Continuous-Batching Parallel Decode (SERVE_CB: B=4 for 1..4 slots, B=8 for 5..8 slots)
 ; ============================================================================
 
+; B=8 kernel dispatch helpers (true single-read W across all 8 rows!)
+run_gemv_f32_b8:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov edx,ecx
+    shl edx,5
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GEMV_F32_B8
+    mov rsi,r11
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+
+run_gemv_bf16_b8:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov edx,ecx
+    mov rdi,[g_code_vram]
+    mov rsi,r11
+    test r8d,1023
+    jnz .bf16b8_slow
+    shl edx,7                   ; M * 128 (4 Wave32s, b128, K%1024==0)
+    add rdi,KSLOT_GEMV_BF16_B8_FAST
+    mov ecx,128
+    mov r8d,128
+    jmp kfd_enqueue
+.bf16b8_slow:
+    shl edx,5
+    add rdi,KSLOT_GEMV_BF16_B8
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+
+run_gemv_q8_b8:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov edx,ecx
+    mov rdi,[g_code_vram]
+    mov rsi,r11
+    cmp r8d,8192
+    je .q8b8_k8192
+    cmp r8d,256
+    jne .q8b8_fast
+    test ecx,3
+    jnz .q8b8_fast
+    shl edx,3                   ; (M / 4) * 32 = M * 8 (4-row/wave, 0 LDS, K=256)
+    add rdi,KSLOT_GEMV_Q8_B8_K256
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+.q8b8_fast:
+    shl edx,6                   ; M * 64 (2 Wave32s, b128, K=2048)
+    add rdi,KSLOT_GEMV_Q8_B8_FAST
+    mov ecx,64
+    mov r8d,64
+    jmp kfd_enqueue
+.q8b8_k8192:
+    shl edx,8                   ; M * 256 (8 Wave32s, b128, K=8192)
+    add rdi,KSLOT_GEMV_Q8_B8_K8192
+    mov ecx,256
+    mov r8d,256
+    jmp kfd_enqueue
+
+run_gemv_q4_0_b8:
+    ALLOC_KA r11
+    mov [r11+0x00],rdi
+    mov [r11+0x08],rsi
+    mov [r11+0x10],rdx
+    mov [r11+0x18],ecx
+    mov [r11+0x1C],r8d
+    mov [r11+0x20],eax
+    mov [r11+0x24],r10d
+    mov edx,ecx
+    mov rdi,[g_code_vram]
+    mov rsi,r11
+    cmp r8d,512
+    jne .q4b8_chk2048
+    test ecx,1
+    jnz .q4b8_slow
+    shl edx,4                   ; (M / 2) * 32 = M * 16 (2-row/wave, 0 LDS, K=512)
+    add rdi,KSLOT_GEMV_Q4_0_B8_K512
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+.q4b8_chk2048:
+    cmp r8d,2048
+    jb .q4b8_slow
+    shl edx,6                   ; M * 64 (2 Wave32s, b128, K>=2048)
+    add rdi,KSLOT_GEMV_Q4_0_B8_FAST
+    mov ecx,64
+    mov r8d,64
+    jmp kfd_enqueue
+.q4b8_slow:
+    shl edx,5                   ; M * 32 (1 Wave32 fallback)
+    add rdi,KSLOT_GEMV_Q4_0_B8
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+
+run_moe_gu_b8_by_type:
+    mov rdi,[g_code_vram]
+    cmp eax,GGML_TYPE_Q4_K
+    je .gu8_q4k
+    cmp eax,GGML_TYPE_Q5_K
+    je .gu8_q5k
+    cmp eax,GGML_TYPE_IQ4_XS
+    je .gu8_iq4xs
+    mov rdi,0xE006
+    jmp fatal
+.gu8_q4k:
+    add rdi,KSLOT_MOE_GU_Q4K_B8_SR
+    jmp .gu8_go
+.gu8_q5k:
+    add rdi,KSLOT_MOE_GU_Q5K_B8_SR
+    jmp .gu8_go
+.gu8_iq4xs:
+    add rdi,KSLOT_MOE_GU_IQ4XS_B8_SR
+.gu8_go:
+    mov ecx,32                  ; 1 Wave32/row, 0 LDS, 512 WGs/expert (full CU saturation!)
+    xor r8d,r8d
+    jmp kfd_enqueue
+
+run_moe_dn_b8_by_type:
+    mov rdi,[g_code_vram]
+    cmp eax,GGML_TYPE_Q5_K
+    je .dn8_q5k
+    cmp eax,GGML_TYPE_Q6_K
+    je .dn8_q6k
+    mov rdi,0xE007
+    jmp fatal
+.dn8_q5k:
+    add rdi,KSLOT_MOE_DN_Q5K_B8_PIPE
+    jmp .dn8_go
+.dn8_q6k:
+    add rdi,KSLOT_MOE_DN_Q6K_B8_PIPE
+.dn8_go:
+    mov ecx,32
+    xor r8d,r8d
+    jmp kfd_enqueue
+
+run_hc_mix_b8:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi
+    mov r13,rsi
+    mov r14,rdx
+    mov r15d,ecx
+    mov rbx,[g_state]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_XN]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_RES_HC]
+    mov [r9+0x08],rdx
+    mov [r9+0x10],r12
+    mov dword [r9+0x18],Q4_N_EMBD
+    mov dword [r9+0x1C],Q4_RMS_EPS_F32
+    lea rdx,[rbx+ACT_XN_Q8]
+    mov [r9+0x20],rdx
+    ENQ KSLOT_HC_NORM, (8*4*256), 256, 1024, 1
+    jmp hc_b8_body
+
+run_hc_mix_b8_after_norm:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r13,rsi
+    mov r14,rdx
+    mov r15d,ecx
+    mov rbx,[g_state]
+hc_b8_body:
+    lea rdi,[rbx+ACT_HC_LO_INJ]
+    mov rsi,r13
+    lea rdx,[rbx+ACT_XN_Q8]
+    mov ecx,r15d
+    mov r8d,Q4_HC_DIM
+    mov r9d,1
+    mov eax,2048
+    mov r10d,10240
+    call run_gemv_q8_b8
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_CUR]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x08],rdx
+    mov [r9+0x10],r14
+    lea rdx,[rbx+ACT_HC_LO_INJ]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_XN]
+    mov [r9+0x20],rdx
+    ENQ KSLOT_HC_UP_MIX_B8, (64*1024), 1024, 3328, 1
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Dynamic CB width dispatchers (cb_pad_b == 4 -> B=4 fast kernels; cb_pad_b == 8 -> B=8 fast kernels)
+run_gemv_f32_cb:
+    cmp dword [cb_pad_b],8
+    je run_gemv_f32_b8
+    jmp run_gemv_f32_b4
+
+run_gemv_bf16_cb:
+    cmp dword [cb_pad_b],8
+    je run_gemv_bf16_b8
+    jmp run_gemv_bf16_b4
+
+run_gemv_q8_cb:
+    cmp dword [cb_pad_b],8
+    je run_gemv_q8_b8
+    jmp run_gemv_q8_b4
+
+run_gemv_q4_0_cb:
+    cmp dword [cb_pad_b],8
+    je run_gemv_q4_0_b8
+    jmp run_gemv_q4_0_b4
+
+run_hc_mix_cb:
+    cmp dword [cb_pad_b],8
+    je run_hc_mix_b8
+    jmp run_hc_mix_b4
+
+run_hc_mix_cb_after_norm:
+    cmp dword [cb_pad_b],8
+    je run_hc_mix_b8_after_norm
+    jmp run_hc_mix_b4_after_norm
+
+run_moe_gu_cb_by_type:
+    cmp dword [cb_pad_b],8
+    je run_moe_gu_b8_by_type
+    jmp run_moe_gu_by_type
+
+run_moe_dn_cb_by_type:
+    cmp dword [cb_pad_b],8
+    je run_moe_dn_b8_by_type
+    jmp run_moe_dn_by_type
+
 %ifdef QSA_CTX
-; qsa_attn_layer_cb(edi = batch_n) - Multi-slot QSA attention for cb_batch_n (1..4)
+; qsa_attn_layer_cb(edi = batch_n) - Multi-slot QSA attention for cb_batch_n (1..8)
 ; independent slots in parallel! Needs rbx = g_state, r15 = layer record.
-; Caller has already queued batched Q, K, V GEMVs (B=4).
+; Caller has already queued batched Q, K, V GEMVs (B=4 or B=8).
 qsa_attn_layer_cb:
     push rbp
     push r12
@@ -2895,13 +3258,13 @@ qsa_attn_layer_cb:
     push r14
     sub rsp,24                  ; [rsp+0]=batch_n, [rsp+4]=t, [rsp+8]=layer_off, [rsp+16]=first_sparse
 
-    mov [rsp+0],edi             ; batch_n (1..4)
+    mov [rsp+0],edi             ; batch_n (1..8)
     mov eax,[r15+Q4Layer.state_idx]
     mov rcx,CTX_LAYER_STRIDE
     imul rax,rcx
     mov [rsp+8],rax             ; layer_off
 
-    ; a. ONE batched indexer GEMV (B=4, parallel with Q, K, V) -> ACT_QSA_IQK[0..3]
+    ; a. ONE batched indexer GEMV (B=4 or B=8, parallel with Q, K, V) -> ACT_QSA_IQK[0..B-1]
     lea rdi,[rbx+ACT_QSA_IQK]
     mov rsi,[r15+Q4Layer.idx_qk]
     lea rdx,[rbx+ACT_CUR]
@@ -2910,7 +3273,7 @@ qsa_attn_layer_cb:
     xor r9d,r9d
     mov eax,ACT_QSA_IQK_STRIDE
     mov r10d,(Q4_N_EMBD * 4)
-    call run_gemv_bf16_b4
+    call run_gemv_bf16_cb
 
     ; b. k_qsa_qk_rope for t = 0..batch_n-1 (parallel across slots!)
     xor r12d,r12d
@@ -2995,6 +3358,60 @@ qsa_attn_layer_cb:
     jmp .qcb_ip
 .qcb_ip_done:
 
+    ; d0. Short-context fast path: if ALL active slots have (pos + 1) <= 512,
+    ;     run parallel dense VGPR-resident KSLOT_GQA_GATE_FAST (1 wave, 0 LDS, 0 partials)!
+    xor r12d,r12d
+.qcb_chk_short:
+    cmp r12d,[rsp+0]
+    jae .qcb_short_dense
+    mov eax,[cb_batch_pos + r12*4]
+    inc eax
+    cmp eax,512
+    ja .qcb_not_short
+    inc r12d
+    jmp .qcb_chk_short
+.qcb_short_dense:
+    xor r12d,r12d
+.qcb_sd_lp:
+    cmp r12d,[rsp+0]
+    jae .qcb_cb_done
+    mov r14,[cb_batch_ctx + r12*8]
+    add r14,[rsp+8]
+    ALLOC_KA r9
+    mov eax,r12d
+    shl rax,14                  ; t * 16384
+    lea rdx,[rbx+ACT_ATTN_OUT+rax]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ATTN_Q+rax]
+    mov [r9+0x08],rdx
+    CTXP rdx,CTX_K_OFF
+    mov [r9+0x10],rdx
+    CTXP rdx,CTX_V_OFF
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_ATTN_GATE+rax]
+    mov [r9+0x20],rdx
+    mov eax,[cb_batch_pos + r12*4]
+    inc eax                     ; seq_len = pos + 1
+    mov [r9+0x28],eax
+    mov dword [r9+0x2C],Q4_ATTN_SCALE_F32
+    mov qword [r9+0x30],0
+    mov r10d,1
+    test r12d,r12d
+    jz .qcb_sd_b
+    xor r10d,r10d
+.qcb_sd_b:
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GQA_GATE_FAST
+    mov rsi,r9
+    mov edx,(16*32)
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,r10d
+    call kfd_enqueue
+    inc r12d
+    jmp .qcb_sd_lp
+
+.qcb_not_short:
     ; d1. k_qsa_score for any sparse slot (nv = (pos + 1) >> 2 > QSA_DENSE_NV)
     mov dword [rsp+16],1        ; first_sparse = 1
     xor r12d,r12d
@@ -3077,7 +3494,7 @@ qsa_attn_layer_cb:
     mov rsi,r9
     mov edx,1024
     mov ecx,1024
-    mov r8d,40960
+    mov r8d,17920
     mov r9d,r10d
     call kfd_enqueue
 .qcb_tk_next:
@@ -3184,14 +3601,14 @@ qsa_attn_layer_cb:
 %endif
 
 ; ============================================================================
-; qwen4_forward_cb_b4() - Parallel Multi-Slot Decode for cb_batch_n (1..4) slots
-; Uses the EXACT same B=4 fast kernels as qwen4_forward_batch4 (MTP verify) +
-; k_delta128_cb (bit-identical to k_delta128_b4_fast) + sorted k_moe_dedup_b6
+; qwen4_forward_cb() - Parallel Multi-Slot Decode for cb_batch_n (1..8) slots
+; Uses B=4 fast kernels for 1..4 slots and true single-read B=8 fast kernels
+; for 5..8 slots + k_delta128_cb (1..8) + sorted k_moe_dedup_b6 (up to 64 pairs)
 ; -> 100% bit-exact batch invariance vs solo N=1 MTP!
 ; Reads cb_batch_n, cb_batch_{toks,pos,hist,state,ctx,kv_v};
 ; Writes next token IDs to [g_arena + KSLOT_HOST_ARGMAX + t*4].
 ; ============================================================================
-qwen4_forward_cb_b4:
+qwen4_forward_cb:
     push rbx
     push rbp
     push r12
@@ -3200,14 +3617,20 @@ qwen4_forward_cb_b4:
     push r15
 
     mov rbx,[g_state]
-    mov r13d,[cb_batch_n]       ; B = 1..4 active slots
+    mov r13d,[cb_batch_n]       ; B = 1..8 active slots
+    mov eax,4
+    cmp r13d,4
+    jbe .cb_set_pad
+    mov eax,8
+.cb_set_pad:
+    mov [cb_pad_b],eax          ; 4 for 1..4 slots, 8 for 5..8 slots
 
     ; Reset per-batch kernarg cursor
     mov rax,[g_arena]
     add rax,KSLOT_KERNARG_BASE
     mov [g_ka_ptr],rax
 
-    ; 1. Host-side embeddings & PLE lookups for active rows 0..B-1; zero dummy rows B..3
+    ; 1. Host-side embeddings & PLE lookups for active rows 0..B-1; zero dummy rows B..cb_pad_b-1
     xor r12d,r12d
 .cb_emb:
     cmp r12d,r13d
@@ -3229,7 +3652,7 @@ qwen4_forward_cb_b4:
     inc r12d
     jmp .cb_emb
 .cb_emb_pad:
-    cmp r12d,4
+    cmp r12d,[cb_pad_b]
     jae .cb_emb_done
     mov rdi,r12
     shl rdi,13
@@ -3242,60 +3665,53 @@ qwen4_forward_cb_b4:
     jmp .cb_emb_pad
 .cb_emb_done:
 
-    ; 2. Broadcast emb -> ACT_RES_HC[0..3]
+    ; 2. Broadcast emb -> ACT_RES_HC[0..cb_pad_b-1]
     mov rax,[g_arena]
     ALLOC_KA r9
     lea rdx,[rbx+ACT_RES_HC]
     mov [r9+0x00],rdx
     lea rdx,[rax+KSLOT_HOST_EMB]
     mov [r9+0x08],rdx
-    ENQ KSLOT_INIT_HC, (4*Q4_N_EMBD), 256, 0, 2
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_INIT_HC
+    mov rsi,r9
+    mov edx,[cb_pad_b]
+    shl edx,11                  ; cb_pad_b * Q4_N_EMBD (2048)
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,2
+    call kfd_enqueue
 
     ; 3. Loop over all 40 transformer layers
     xor r14d,r14d
     lea r15,[g_layers]
 
 .cb_layer_lp:
-    ; --- Layer 1 PLE / Engram (active rows 0..B-1 in parallel!) ---
+    ; --- Layer 1 PLE / Engram (single-read batched BF16 GEMV across all B slots!) ---
     cmp r14d,1
     jne .cb_skip_ple
 
-    xor r12d,r12d
-.cb_ple_gv:
-    cmp r12d,r13d
-    jae .cb_ple_gv_done
-    mov rax,r12
-    shl rax,15                  ; t * 32768
-    lea rdi,[rbx+ACT_PLE_KEY+rax]
+    lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
-    mov rdx,r12
-    shl rdx,13                  ; t * 8192
-    add rdx,[g_arena]
+    mov rdx,[g_arena]
     add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
     mov r9d,1
-    test r12d,r12d
-    jz .cb_ple_gv_b
-    xor r9d,r9d
-.cb_ple_gv_b:
-    call run_gemv_bf16
+    mov eax,32768
+    mov r10d,8192
+    call run_gemv_bf16_cb
 
-    mov rax,r12
-    shl rax,13
-    lea rdi,[rbx+ACT_PLE_VAL+rax]
+    lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
-    mov rdx,r12
-    shl rdx,13
-    add rdx,[g_arena]
+    mov rdx,[g_arena]
     add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
-    call run_gemv_bf16
-    inc r12d
-    jmp .cb_ple_gv
-.cb_ple_gv_done:
+    mov eax,8192
+    mov r10d,8192
+    call run_gemv_bf16_cb
 
     xor r12d,r12d
 .cb_ple_n1:
@@ -3446,17 +3862,17 @@ qwen4_forward_cb_b4:
 .cb_ple_cv_done:
 
 .cb_skip_ple:
-    ; --- Pre-Attention Batched HC Mix (exact same B=4 path as forward_batch4!) ---
+    ; --- Pre-Attention Batched HC Mix (B=4 or B=8!) ---
     mov rdi,[r15+Q4Layer.hc_attn_norm]
     mov rsi,[r15+Q4Layer.hc_attn_down_inject]
     mov rdx,[r15+Q4Layer.hc_attn_up]
     mov ecx,260
     cmp r14d,2
     jae .cb_pre_attn_fused
-    call run_hc_mix_b4
+    call run_hc_mix_cb
     jmp .cb_pre_attn_done
 .cb_pre_attn_fused:
-    call run_hc_mix_b4_after_norm
+    call run_hc_mix_cb_after_norm
 .cb_pre_attn_done:
 
     cmp dword [r15+Q4Layer.is_full_attn],0
@@ -3471,7 +3887,7 @@ qwen4_forward_cb_b4:
     mov r9d,1
     mov eax,49152
     mov r10d,2560
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
     lea rdi,[rbx+ACT_BA]
     mov rsi,[r15+Q4Layer.attn_k]
@@ -3481,7 +3897,7 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     mov eax,256
     mov r10d,2560
-    call run_gemv_q8_b4
+    call run_gemv_q8_cb
 
     ; Per-slot Conv1d (k=4) + SiLU IN-PLACE (all B slots in parallel!)
     mov eax,[r15+Q4Layer.state_idx]
@@ -3542,7 +3958,7 @@ qwen4_forward_cb_b4:
     mov [r9+0x38],rdx
     xor ecx,ecx
 .cb_sptr:
-    cmp ecx,4
+    cmp ecx,[cb_pad_b]
     jae .cb_sptr_done
     mov edx,ecx
     cmp edx,r13d
@@ -3576,7 +3992,7 @@ qwen4_forward_cb_b4:
     mov r9d,1
     call kfd_enqueue
 
-    ; ONE batched ssm_out (Q4_0 B=4)
+    ; ONE batched ssm_out (Q4_0 B=4 or B=8)
     lea rdi,[rbx+ACT_BLOCK_OUT]
     mov rsi,[r15+Q4Layer.attn_out]
     lea rdx,[rbx+ACT_MIX_Q8]
@@ -3585,7 +4001,7 @@ qwen4_forward_cb_b4:
     mov r9d,1
     mov eax,8192
     mov r10d,5120
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
     jmp .cb_after_mixer
 
 .cb_full_attn:
@@ -3598,7 +4014,7 @@ qwen4_forward_cb_b4:
     mov r9d,1
     mov eax,32768
     mov r10d,2560
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
     lea rdi,[rbx+ACT_ATTN_K]
     mov rsi,[r15+Q4Layer.attn_k]
@@ -3608,7 +4024,7 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     mov eax,2048
     mov r10d,2560
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
     lea rdi,[rbx+ACT_ATTN_V]
     mov rsi,[r15+Q4Layer.attn_v]
@@ -3618,7 +4034,7 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     mov eax,2048
     mov r10d,2560
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
 %ifdef QSA_CTX
     mov edi,r13d
@@ -3736,7 +4152,7 @@ qwen4_forward_cb_b4:
     mov r9d,1
     mov eax,8192
     mov r10d,5120
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
 .cb_after_mixer:
     ; --- Post-Attention Fused HC Combine + Pre-FFN HC Norm + Q8_1 ---
@@ -3755,15 +4171,27 @@ qwen4_forward_cb_b4:
     mov [r9+0x30],rdx
     lea rdx,[rbx+ACT_XN_Q8]
     mov [r9+0x38],rdx
-    ENQ KSLOT_HC_COMB_NORM, (4*4*256), 256, 1024, 1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_HC_COMB_NORM
+    mov rsi,r9
+    mov edx,[cb_pad_b]
+    shl edx,10                  ; cb_pad_b * 4 * 256
+    mov ecx,256
+    mov r8d,1024
+    mov r9d,1
+    call kfd_enqueue
 
     ; --- Pre-FFN Batched HC Mix ---
     mov rsi,[r15+Q4Layer.hc_ffn_down_inject]
     mov rdx,[r15+Q4Layer.hc_ffn_up]
     mov ecx,260
-    call run_hc_mix_b4_after_norm
+    call run_hc_mix_cb_after_norm
 
     ; --- Batched Shared Expert Gate/Up + Router BF16 + Shexp Gate Inp IN PARALLEL! ---
+    cmp dword [cb_pad_b],8
+    je .cb_ffn_b8
+
+    ; B=4 path: gate + up + router BF16 + shexp gate inp in parallel
     lea rdi,[rbx+ACT_SHEXP_G]
     mov rsi,[r15+Q4Layer.ffn_gate_shexp]
     lea rdx,[rbx+ACT_CUR_Q8]
@@ -3772,7 +4200,7 @@ qwen4_forward_cb_b4:
     mov r9d,1
     mov eax,2048
     mov r10d,2560
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
     lea rdi,[rbx+ACT_SHEXP_U]
     mov rsi,[r15+Q4Layer.ffn_up_shexp]
@@ -3782,7 +4210,7 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     mov eax,2048
     mov r10d,2560
-    call run_gemv_q4_0_b4
+    call run_gemv_q4_0_cb
 
     lea rdi,[rbx+ACT_ROUTER_LOGITS]
     mov rsi,[r15+Q4Layer.ffn_gate_inp]
@@ -3792,7 +4220,7 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     mov eax,1024
     mov r10d,8192
-    call run_gemv_bf16_b4
+    call run_gemv_bf16_cb
 
     lea rdi,[rbx+ACT_SHEXP_GATE]
     mov rsi,[r15+Q4Layer.ffn_gate_inp_shexp]
@@ -3802,9 +4230,9 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     mov eax,16
     mov r10d,8192
-    call run_gemv_f32_b4
+    call run_gemv_f32_cb
 
-    ; Router Top-8 Softmax (B active WGs) + Shexp SwiGLU->Q8_1 (B active rows) IN PARALLEL!
+    ; Fused Router + Sorted Dedup (1 dispatch!) + Shexp SwiGLU->Q8_1 IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_TOPK_IDS]
     mov [r9+0x00],rdx
@@ -3812,15 +4240,15 @@ qwen4_forward_cb_b4:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_ROUTER_LOGITS]
     mov [r9+0x10],rdx
-    mov rdi,[g_code_vram]
-    add rdi,KSLOT_MOE_ROUTER
-    mov rsi,r9
-    mov edx,r13d
-    shl edx,8                   ; B * 256
-    mov ecx,256
-    mov r8d,3072
-    mov r9d,1
-    call kfd_enqueue
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov [r9+0x30],r13d          ; n_tok (1..4)
+    mov dword [r9+0x34],0
+    ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
@@ -3842,32 +4270,7 @@ qwen4_forward_cb_b4:
     xor r9d,r9d
     call kfd_enqueue
 
-    ; Deduplicate (SORTED ascending!) ONLY B*8 real expert pairs + Shexp Down IN PARALLEL!
-    ALLOC_KA r9
-    lea rdx,[rbx+ACT_TOPK_IDS]
-    mov [r9+0x00],rdx
-    lea rdx,[rbx+ACT_UNIQ_IDS]
-    mov [r9+0x08],rdx
-    lea rdx,[rbx+ACT_UNIQ_MASK]
-    mov [r9+0x10],rdx
-    lea rdx,[rbx+ACT_UNIQ_SLOTS]
-    mov [r9+0x18],rdx
-    mov eax,r13d
-    shl eax,3                   ; B * 8
-    mov [r9+0x20],eax
-    ENQ KSLOT_MOE_DEDUP_B6, 32, 32, 1024, 1
-
-    lea rdi,[rbx+ACT_SHEXP_OUT]
-    mov rsi,[r15+Q4Layer.ffn_down_shexp]
-    lea rdx,[rbx+ACT_SHEXP_G_Q8]
-    mov ecx,Q4_N_EMBD
-    mov r8d,Q4_N_FF_SHEXP
-    xor r9d,r9d
-    mov eax,8192
-    mov r10d,640
-    call run_gemv_q4_0_b4
-
-    ; Deduplicated Fused MoE Gate+Up+SwiGLU (at most B*8 unique experts!)
+    ; Deduplicated Fused MoE Gate+Up+SwiGLU (B=4) + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
     mov [r9+0x00],rdx
@@ -3893,6 +4296,16 @@ qwen4_forward_cb_b4:
     mov r9d,1
     call run_moe_gu_by_type
 
+    lea rdi,[rbx+ACT_SHEXP_OUT]
+    mov rsi,[r15+Q4Layer.ffn_down_shexp]
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_FF_SHEXP
+    xor r9d,r9d
+    mov eax,8192
+    mov r10d,640
+    call run_gemv_q4_0_cb
+
     ; Quantize ACT_EXP_GATE -> ACT_EXP_G_Q8 (B * 8 * 512)
     lea rdi,[rbx+ACT_EXP_G_Q8]
     lea rsi,[rbx+ACT_EXP_GATE]
@@ -3900,7 +4313,113 @@ qwen4_forward_cb_b4:
     shl edx,12                  ; B * 4096
     mov r9d,1
     call run_quant_q8_1
+    jmp .cb_ffn_moe_dn
 
+.cb_ffn_b8:
+    ; B=8 fast path: Fused Shexp GU+SwiGLU + 4-wave BF16 Router + Shexp Gate Inp IN PARALLEL!
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_SHEXP_G]
+    mov [r9+0x00],rdx
+    mov rdx,[r15+Q4Layer.ffn_gate_shexp]
+    mov [r9+0x08],rdx
+    mov rdx,[r15+Q4Layer.ffn_up_shexp]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rdx
+    mov dword [r9+0x20],2048
+    mov dword [r9+0x24],2560
+    ENQ KSLOT_SHEXP_GU_Q4_0_B8, (512*64), 64, 64, 1
+
+    lea rdi,[rbx+ACT_ROUTER_LOGITS]
+    mov rsi,[r15+Q4Layer.ffn_gate_inp]
+    lea rdx,[rbx+ACT_CUR]
+    mov ecx,Q4_N_EXPERT
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,1024
+    mov r10d,8192
+    call run_gemv_bf16_b8
+
+    lea rdi,[rbx+ACT_SHEXP_GATE]
+    mov rsi,[r15+Q4Layer.ffn_gate_inp_shexp]
+    lea rdx,[rbx+ACT_CUR]
+    mov ecx,1
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,16
+    mov r10d,8192
+    call run_gemv_f32_b8
+
+    ; Fused Router + Sorted Dedup (1 dispatch!) + Quantize ACT_SHEXP_G -> Q8_1 IN PARALLEL!
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_TOPK_IDS]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_TOPK_W]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_ROUTER_LOGITS]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov [r9+0x30],r13d          ; n_tok (5..8)
+    mov dword [r9+0x34],0
+    ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
+
+    lea rdi,[rbx+ACT_SHEXP_G_Q8]
+    lea rsi,[rbx+ACT_SHEXP_G]
+    mov edx,r13d
+    shl edx,9                   ; B * 512
+    xor r9d,r9d
+    call run_quant_q8_1
+
+    ; True Single-Read MoE GU+SwiGLU (32-thread full-CU occupancy!) + Shexp Down K512 IN PARALLEL!
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_EXP_GATE]
+    mov [r9+0x00],rdx
+    mov rdx,[r15+Q4Layer.ffn_gate_exps]
+    mov [r9+0x08],rdx
+    mov rdx,[r15+Q4Layer.ffn_up_exps]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x28],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x30],rdx
+    mov dword [r9+0x38],Q4_N_EMBD
+    mov edx,[r15+Q4Layer.stride_gate_exp]
+    mov [r9+0x3C],edx
+    mov rsi,r9
+    mov eax,[r15+Q4Layer.t_gate_exps]
+    mov edx,r13d
+    shl edx,17                  ; B * 8 * 512 * 32
+    mov r9d,1
+    call run_moe_gu_b8_by_type
+
+    lea rdi,[rbx+ACT_SHEXP_OUT]
+    mov rsi,[r15+Q4Layer.ffn_down_shexp]
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_FF_SHEXP
+    xor r9d,r9d
+    mov eax,8192
+    mov r10d,640
+    call run_gemv_q4_0_b8
+
+    ; Quantize ACT_EXP_GATE -> ACT_EXP_G_Q8 (B * 8 * 512, ~2 us)
+    lea rdi,[rbx+ACT_EXP_G_Q8]
+    lea rsi,[rbx+ACT_EXP_GATE]
+    mov edx,r13d
+    shl edx,12                  ; B * 4096
+    mov r9d,1
+    call run_quant_q8_1
+
+.cb_ffn_moe_dn:
     ; Deduplicated MoE Down-Reduce (sorted uniq_ids => bit-exact order!)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_MOE_OUT]
@@ -3919,12 +4438,13 @@ qwen4_forward_cb_b4:
     mov [r9+0x30],rdx
     mov edx,[r15+Q4Layer.stride_down_exp]
     mov [r9+0x38],edx
-    mov dword [r9+0x3C],4
+    mov eax,[cb_pad_b]
+    mov [r9+0x3C],eax
     mov rsi,r9
     mov eax,[r15+Q4Layer.t_down_exps]
     mov edx,(Q4_N_EMBD * 32)
     mov r9d,1
-    call run_moe_dn_by_type
+    call run_moe_dn_cb_by_type
 
     ; --- Post-FFN: L0 k_hc_combine; L1..39 fused k_hc_comb_norm ---
     test r14d,r14d
@@ -3941,7 +4461,15 @@ qwen4_forward_cb_b4:
     mov [r9+0x18],rdx
     lea rdx,[rbx+ACT_SHEXP_GATE]
     mov [r9+0x20],rdx
-    ENQ KSLOT_HC_COMBINE, (4*Q4_HC_DIM), 256, 0, 1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_HC_COMBINE
+    mov rsi,r9
+    mov edx,[cb_pad_b]
+    shl edx,13                  ; cb_pad_b * Q4_HC_DIM (8192)
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,1
+    call kfd_enqueue
     jmp .cb_layer_next
 
 .cb_post_ffn_fused:
@@ -3966,7 +4494,15 @@ qwen4_forward_cb_b4:
     mov [r9+0x30],rdx
     lea rdx,[rbx+ACT_XN_Q8]
     mov [r9+0x38],rdx
-    ENQ KSLOT_HC_COMB_NORM, (4*4*256), 256, 1024, 1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_HC_COMB_NORM
+    mov rsi,r9
+    mov edx,[cb_pad_b]
+    shl edx,10                  ; cb_pad_b * 4 * 256
+    mov ecx,256
+    mov r8d,1024
+    mov r9d,1
+    call kfd_enqueue
 
 .cb_layer_next:
     add r15,Q4Layer_size
@@ -3978,9 +4514,9 @@ qwen4_forward_cb_b4:
     mov rsi,[g_out_hc_down]
     mov rdx,[g_out_hc_up]
     mov ecx,256
-    call run_hc_mix_b4_after_norm
+    call run_hc_mix_cb_after_norm
 
-    ; 5. Chunked R=128 248K Q4_0 LM Head + Stage-2 Argmax -> KSLOT_HOST_ARGMAX[0..3]
+    ; 5. Chunked R=128 248K Q4_0 LM Head (B=4 or B=8) + Stage-2 Argmax -> KSLOT_HOST_ARGMAX[0..cb_pad_b-1]
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -3994,8 +4530,13 @@ qwen4_forward_cb_b4:
     mov dword [r9+0x24],1940
     mov dword [r9+0x28],2560
     mov dword [r9+0x2C],0
+    cmp dword [cb_pad_b],8
+    je .cb_lm_b8
     ENQ KSLOT_LMHEAD_B4_R128, (1940*64), 64, 4096, 1
-
+    jmp .cb_lm_argm
+.cb_lm_b8:
+    ENQ KSLOT_LMHEAD_B8_R128, (1940*64), 64, 8192, 1
+.cb_lm_argm:
     mov rax,[g_arena]
     ALLOC_KA r9
     lea rdx,[rax+KSLOT_HOST_ARGMAX]
@@ -4006,7 +4547,92 @@ qwen4_forward_cb_b4:
     mov [r9+0x10],rdx
     mov dword [r9+0x18],1940
     mov dword [r9+0x1C],0
-    ENQ KSLOT_ARGMAX_PARTIALS, (4*256), 256, 2048, 1
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_ARGMAX_PARTIALS
+    mov rsi,r9
+    mov edx,[cb_pad_b]
+    shl edx,8                   ; cb_pad_b * 256
+    mov ecx,256
+    mov r8d,2048
+    mov r9d,1
+    call kfd_enqueue
+
+    ; Save post-L39 ACT_RES_HC[t] -> slot.h_mtp_va and zero blk.40 K/V/IK/IP at pos (bar=0, overlaps argmax!)
+    ; Keeps MTP valid when concurrency drops back from N>=3 to N<=2!
+    xor r12d,r12d
+.cb_save_mtp_lp:
+    cmp r12d,r13d
+    jae .cb_save_mtp_done
+    mov ecx,[cb_batch_slots + r12*4]
+    imul rax,rcx,CBSlot_size
+    lea rbp,[cb_slots + rax]
+    ALLOC_KA r9
+    mov rdx,[rbp+CBSlot.h_mtp_va]
+    mov [r9+0x00],rdx
+    mov rax,r12
+    shl rax,15
+    lea rdx,[rbx+ACT_RES_HC+rax]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_HC_DIM
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_COPY_F32
+    mov rsi,r9
+    mov edx,(Q4_HC_DIM / 4)
+    mov ecx,256
+    xor r8d,r8d
+    xor r9d,r9d
+    call kfd_enqueue
+%ifdef QSA_CTX
+    ; Zero blk.40 (layer 10) K/V/IK/IP at this slot's pos so returning to MTP=3 never reads stale KV/NaN
+    mov r14,[cb_batch_ctx + r12*8]
+    mov rax,(10 * CTX_LAYER_STRIDE)
+    add r14,rax
+    mov eax,[cb_batch_pos + r12*4]
+    mov r15,rax
+    shl r15,11                  ; pos * 2048 (K/V row)
+    ALLOC_KA r9
+    mov rdx,CTX_K_OFF
+    add rdx,r14
+    add rdx,r15
+    mov [r9+0x00],rdx
+    mov dword [r9+0x08],512
+    ENQ KSLOT_ZERO_F32, 512, 256, 0, 0
+    ALLOC_KA r9
+    mov rdx,CTX_V_OFF
+    add rdx,r14
+    add rdx,r15
+    mov [r9+0x00],rdx
+    mov dword [r9+0x08],512
+    ENQ KSLOT_ZERO_F32, 512, 256, 0, 0
+    mov eax,[cb_batch_pos + r12*4]
+    mov r15,rax
+    shl r15,8                   ; pos * 256 (IK row = 64 floats)
+    ALLOC_KA r9
+    mov rdx,CTX_IK_OFF
+    add rdx,r14
+    add rdx,r15
+    mov [r9+0x00],rdx
+    mov dword [r9+0x08],64
+    ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
+    mov eax,[cb_batch_pos + r12*4]
+    and eax,3
+    cmp eax,3
+    jne .cb_save_mtp_next
+    mov eax,[cb_batch_pos + r12*4]
+    shr eax,2
+    shl rax,8                   ; (pos >> 2) * 256 (IP row = 64 floats)
+    ALLOC_KA r9
+    mov rdx,CTX_IP_OFF
+    add rdx,r14
+    add rdx,rax
+    mov [r9+0x00],rdx
+    mov dword [r9+0x08],64
+    ENQ KSLOT_ZERO_F32, 256, 256, 0, 0
+%endif
+.cb_save_mtp_next:
+    inc r12d
+    jmp .cb_save_mtp_lp
+.cb_save_mtp_done:
 
     call kfd_sync
     test rax,rax
@@ -4064,6 +4690,33 @@ cb_emit_tok:
     call cb_print_hex32
     lea rdi,[m_nl]
     call kfd_print_str
+    pop r13
+    pop r12
+    ret
+
+; cb_emit_mtp(edi = req_id, esi = steps, edx = accepts) -> "M:<hex8>:<hex8>:<hex8>\n"
+cb_emit_mtp:
+    push r12
+    push r13
+    push r14
+    mov r12d,edi
+    mov r13d,esi
+    mov r14d,edx
+    lea rdi,[m_mtp_stat]
+    call kfd_print_str
+    mov edi,r12d
+    call cb_print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,r13d
+    call cb_print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,r14d
+    call cb_print_hex32
+    lea rdi,[m_nl]
+    call kfd_print_str
+    pop r14
     pop r13
     pop r12
     ret
@@ -4165,6 +4818,34 @@ cb_copy_gpu_f32:
 .c_err:
     mov rdi,0xE025
     jmp fatal
+
+; cb_flush_ring_owner(): if any active slot currently resides in the g_state MTP ring,
+; copy its 64 MiB state back to its home_state_va and clear cb_ring_owner = -1.
+; Guarantees at most ONE slot ever owns the g_state MTP checkpoint ring (zero clobbering!).
+cb_flush_ring_owner:
+    push rbp
+    mov eax,[cb_ring_owner]
+    cmp eax,0
+    jl .fl_done
+    cmp eax,Q4_MAX_SLOTS
+    jae .fl_clr
+    imul rdx,rax,CBSlot_size
+    lea rbp,[cb_slots + rdx]
+    cmp dword [rbp+CBSlot.state],SLOT_FREE
+    je .fl_clr
+    mov rsi,[rbp+CBSlot.cur_state_va]
+    mov rdi,[rbp+CBSlot.home_state_va]
+    cmp rsi,rdi
+    je .fl_clr
+    mov edx,(ST_SLOT_STRIDE / 4)
+    call cb_copy_gpu_f32
+    mov rax,[rbp+CBSlot.home_state_va]
+    mov [rbp+CBSlot.cur_state_va],rax
+.fl_clr:
+    mov dword [cb_ring_owner],-1
+.fl_done:
+    pop rbp
+    ret
 
 ; cb_bind_slot(rbp = &cb_slots[s]): binds g_gdn_cur, g_conv_cur, g_ple_cur, g_ctx/g_kv_*, g_tok_hist_ptr
 cb_bind_slot:
@@ -4301,6 +4982,8 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.last_tok],0
     mov dword [rbp+CBSlot.mtp_valid],1
     mov dword [rbp+CBSlot.mtp_ring_idx],0
+    mov dword [rbp+CBSlot.mtp_steps],0
+    mov dword [rbp+CBSlot.mtp_accepts],0
     mov rax,[rbp+CBSlot.home_state_va]
     mov [rbp+CBSlot.cur_state_va],rax
     inc dword [cb_active]
@@ -4344,6 +5027,10 @@ cb_poll_stdin:
     jne .next_c
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
+    cmp ecx,[cb_ring_owner]
+    jne .canc_no_ring
+    mov dword [cb_ring_owner],-1
+.canc_no_ring:
     dec dword [cb_active]
     mov edi,r13d
     call cb_emit_done
@@ -4370,12 +5057,13 @@ cb_poll_stdin:
     jmp fatal
 
 ; ============================================================================
-; run_cb_server - Prefill-First + Solo MTP=3 + Parallel B=4 Continuous Batching
+; run_cb_server - Prefill-First + N<=2 RR-MTP=3 + Parallel B=4/B=8 Continuous Batching
 ; ============================================================================
 run_cb_server:
     mov dword [cb_active],0
     mov dword [cb_eof],0
     mov dword [cb_dec_rr],0
+    mov dword [cb_ring_owner],-1
 
     ; Announce capabilities: C:<max_total>, S:<max_slots>, READY
     lea rdi,[m_ctx]
@@ -4462,6 +5150,10 @@ run_cb_server:
     mov rax,[rbp+CBSlot.hist_ptr]
     mov edi,[rax+r14*4]
     mov esi,r14d
+    lea eax,[r14d+1]
+    xor edx,edx
+    cmp eax,r13d
+    sete dl                     ; do_lm_head = 1 only on last prompt token
     call qwen4_forward_token
     mov r15d,eax
     ; Populate blk.40 MTP KV cache for prompt positions 0..n_prompt-2
@@ -4534,21 +5226,22 @@ run_cb_server:
     jmp .cb_sched_loop
 
 .no_pf:
-    ; --- Pass 2: Solo N=1 MTP=3 Fast-Path (ZERO regression on single-stream!) ---
-    cmp dword [cb_active],1
-    jne .do_parallel_cb
+    ; --- Pass 2: N <= 2 Round-Robin MTP=3 Fast-Path (ZERO regression at N=1 AND N=2!) ---
+    ; Uses MTP=3 when 1 or 2 active slots are decoding and ALL active slots are MTP-eligible.
+    ; Single-owner invariant (cb_ring_owner) flushes the 64 MiB MTP ring to home_state_va ONLY
+    ; when switching slots (0.000 ms for N=1, ~0.2 ms for N=2; zero cross-slot clobbering!).
+    cmp dword [cb_active],2
+    ja .do_parallel_cb
 
+    ; Verify every active SLOT_DECODE slot is MTP-eligible (prevents starving a non-MTP peer)
     xor ecx,ecx
+    xor edx,edx                 ; eligible decode count
     lea rbp,[cb_slots]
-.find_solo:
+.chk_rr_mtp:
     cmp ecx,Q4_MAX_SLOTS
-    jae .do_parallel_cb
+    jae .chk_rr_done
     cmp dword [rbp+CBSlot.state],SLOT_DECODE
-    je .got_solo
-    add rbp,CBSlot_size
-    inc ecx
-    jmp .find_solo
-.got_solo:
+    jne .chk_rr_next
     cmp dword [rbp+CBSlot.mtp_valid],1
     jne .do_parallel_cb
     mov eax,[rbp+CBSlot.pos]
@@ -4559,8 +5252,50 @@ run_cb_server:
     sub eax,[rbp+CBSlot.emitted]
     cmp eax,2
     jb .do_parallel_cb
+    inc edx
+.chk_rr_next:
+    add rbp,CBSlot_size
+    inc ecx
+    jmp .chk_rr_mtp
+.chk_rr_done:
+    test edx,edx
+    jz .do_parallel_cb
 
-    ; Bind solo slot for MTP=3 step
+    ; Pick the next SLOT_DECODE slot in round-robin order (cb_dec_rr) -> slot index in r15d
+    mov r13d,[cb_dec_rr]
+    xor r14d,r14d
+.find_rr_slot:
+    cmp r14d,Q4_MAX_SLOTS
+    jae .do_parallel_cb
+    mov r15d,r13d
+    inc r13d
+    cmp r13d,Q4_MAX_SLOTS
+    jb .rr_mtp_wrap
+    xor r13d,r13d
+.rr_mtp_wrap:
+    imul rax,r15,CBSlot_size
+    lea rbp,[cb_slots + rax]
+    cmp dword [rbp+CBSlot.state],SLOT_DECODE
+    je .got_solo
+    inc r14d
+    jmp .find_rr_slot
+.got_solo:
+    mov [cb_dec_rr],r13d
+
+    ; Enforce single-owner MTP ring invariant: flush previous owner ONLY if another slot owns it
+    mov eax,[cb_ring_owner]
+    cmp eax,-1
+    je .solo_ring_ok
+    cmp eax,r15d
+    je .solo_ring_ok
+    push r15
+    push rbp
+    call cb_flush_ring_owner
+    pop rbp
+    pop r15
+.solo_ring_ok:
+    ; Bind slot r15d for MTP=3 step (save r15d across MTP step on stack)
+    push r15
     call cb_bind_slot
     mov eax,[rbp+CBSlot.mtp_ring_idx]
     mov [g_cur_slot],eax
@@ -4613,7 +5348,11 @@ run_cb_server:
 %assign _d (_d + 1)
 %endrep
 .solo_acc_done:
-    ; Commit checkpoint k into slot
+    inc dword [rbp+CBSlot.mtp_steps]
+    add [rbp+CBSlot.mtp_accepts],ebx
+    ; Commit checkpoint k into slot & record this slot as sole g_state MTP ring owner
+    pop rcx                     ; slot index r15d
+    mov [cb_ring_owner],ecx
     mov eax,[g_b4_slots+rbx*4]
     mov [rbp+CBSlot.mtp_ring_idx],eax
     mov [g_cur_slot],eax
@@ -4690,22 +5429,33 @@ run_cb_server:
     jmp .cb_sched_loop
 
 .solo_finish:
+    mov esi,[rbp+CBSlot.mtp_steps]
+    test esi,esi
+    jz .solo_fin_no_m
+    mov edi,[rbp+CBSlot.req_id]
+    mov edx,[rbp+CBSlot.mtp_accepts]
+    call cb_emit_mtp
+.solo_fin_no_m:
     mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
+    mov dword [cb_ring_owner],-1
     dec dword [cb_active]
     call cb_emit_done
     jmp .cb_sched_loop
 
-    ; --- Pass 3: Parallel Multi-Slot Decode (up to 4 slots per fused B=4 pass!) ---
+    ; --- Pass 3: Parallel Multi-Slot Decode (up to 8 slots per fused B=4/B=8 pass!) ---
 .do_parallel_cb:
-    xor r12d,r12d               ; batch_n = 0..4
+    ; Flush any slot residing in g_state MTP ring back to its home_state_va ONCE
+    call cb_flush_ring_owner
+
+    xor r12d,r12d               ; batch_n = 0..8
     mov r13d,[cb_dec_rr]        ; starting slot index
     xor r14d,r14d               ; scanned count 0..Q4_MAX_SLOTS-1
 .pick_lp:
     cmp r14d,Q4_MAX_SLOTS
     jae .pick_done
-    cmp r12d,4
+    cmp r12d,8
     jae .pick_done
     mov ecx,r13d
     inc r13d
@@ -4717,25 +5467,6 @@ run_cb_server:
     lea rbp,[cb_slots + rax]
     cmp dword [rbp+CBSlot.state],SLOT_DECODE
     jne .pick_next
-
-    ; If slot's active state is in g_state MTP ring (transition from solo MTP -> CB),
-    ; copy 64 MiB back to its home_state_va once!
-    mov rax,[rbp+CBSlot.cur_state_va]
-    mov rdx,[rbp+CBSlot.home_state_va]
-    cmp rax,rdx
-    je .slot_at_home
-    push rcx
-    push rbp
-    mov rdi,rdx
-    mov rsi,rax
-    mov edx,(ST_SLOT_STRIDE / 4)
-    call cb_copy_gpu_f32
-    pop rbp
-    pop rcx
-    mov rax,[rbp+CBSlot.home_state_va]
-    mov [rbp+CBSlot.cur_state_va],rax
-.slot_at_home:
-    mov dword [rbp+CBSlot.mtp_valid],0
 
     mov [cb_batch_slots + r12*4],ecx
     mov eax,[rbp+CBSlot.last_tok]
@@ -4762,8 +5493,8 @@ run_cb_server:
     jz .cb_sched_loop
     mov [cb_batch_n],r12d
 
-    ; Run ONE fused B=4 GPU forward pass for all r12d (1..4) active slots!
-    call qwen4_forward_cb_b4
+    ; Run ONE fused B=4 (1..4) or B=8 (5..8) GPU forward pass for all r12d active slots!
+    call qwen4_forward_cb
 
     ; Emit tokens & advance state for each slot in the batch
     xor r12d,r12d
@@ -4801,6 +5532,13 @@ run_cb_server:
     jmp .cb_post_next
 
 .cb_slot_done:
+    mov esi,[rbp+CBSlot.mtp_steps]
+    test esi,esi
+    jz .cb_fin_no_m
+    mov edi,[rbp+CBSlot.req_id]
+    mov edx,[rbp+CBSlot.mtp_accepts]
+    call cb_emit_mtp
+.cb_fin_no_m:
     mov edi,[rbp+CBSlot.req_id]
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
@@ -5128,6 +5866,24 @@ _start:
     LOAD_K KSLOT_GEMV_Q8_B4_K256,  bk_gemv_q8_b4_k256
     LOAD_K KSLOT_GEMV_Q8_B4_K8192, bk_gemv_q8_b4_k8192
     LOAD_K KSLOT_DELTA128_CB,      bk_delta128_cb
+    LOAD_K KSLOT_GEMV_Q4_0_B8_FAST,bk_gemv_q4_0_b8_fast
+    LOAD_K KSLOT_GEMV_Q4_0_B8,     bk_gemv_q4_0_b8
+    LOAD_K KSLOT_GEMV_Q4_0_B8_K512,bk_gemv_q4_0_b8_k512
+    LOAD_K KSLOT_GEMV_Q8_B8_FAST,  bk_gemv_q8_b8_fast
+    LOAD_K KSLOT_GEMV_Q8_B8_K256,  bk_gemv_q8_b8_k256
+    LOAD_K KSLOT_GEMV_Q8_B8_K8192, bk_gemv_q8_b8_k8192
+    LOAD_K KSLOT_HC_UP_MIX_B8,     bk_hc_up_mix_b8
+    LOAD_K KSLOT_GEMV_BF16_B8,     bk_gemv_bf16_b8
+    LOAD_K KSLOT_GEMV_BF16_B8_FAST,bk_gemv_bf16_b8_fast
+    LOAD_K KSLOT_GEMV_F32_B8,      bk_gemv_f32_b8
+    LOAD_K KSLOT_SHEXP_GU_Q4_0_B8, bk_shexp_gu_q4_0_b8
+    LOAD_K KSLOT_RTR_DEDUP_B8,     bk_rtr_dedup_b8
+    LOAD_K KSLOT_MOE_GU_Q4K_B8_SR, bk_moe_gu_q4k_b8_sr
+    LOAD_K KSLOT_MOE_GU_Q5K_B8_SR, bk_moe_gu_q5k_b8_sr
+    LOAD_K KSLOT_MOE_GU_IQ4XS_B8_SR,bk_moe_gu_iq4xs_b8_sr
+    LOAD_K KSLOT_MOE_DN_Q5K_B8_PIPE,bk_moe_dn_q5k_b8_pipe
+    LOAD_K KSLOT_MOE_DN_Q6K_B8_PIPE,bk_moe_dn_q6k_b8_pipe
+    LOAD_K KSLOT_LMHEAD_B8_R128,   bk_lmhead_b8_r128
 
 %ifdef QSA_CTX
 ; QSA blobs: each must fit its 8 KiB slot (checked at load: fatal 0xE043)
@@ -5145,6 +5901,7 @@ _start:
     LOAD_QSA KSLOT_QSA_TOPK,    bk_qsa_topk
     LOAD_QSA KSLOT_QSA_ATTN,    bk_qsa_attn
     LOAD_QSA KSLOT_QSA_COMBINE, bk_qsa_combine
+    LOAD_QSA KSLOT_QSA_ATTN_PF, bk_qsa_attn_pf
 %endif
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring
@@ -5233,7 +5990,7 @@ _start:
     call kfd_alloc
     pop rdi
     test rax,rax
-    jz .e_alloc
+    jz .e_cb_ctx_oom
     test r15,r15
     jnz .cb_ctx_chk
     mov [r13+CBSlot.kv_or_ctx_va],rax
@@ -5348,11 +6105,15 @@ _start:
     mov [g_ple_cur],rdx
     lea rdx,[rax+ACT_H_MTP]
     mov [g_h_mtp_ptr],rdx
+    ; Fast GPU zero of GDN state + GDN conv + PLE conv (first 64 MiB): ~0.1 ms vs ~50 ms BAR2 rep stosq!
     mov rdi,rax
-    xor eax,eax
-    mov rcx,0x04000000 / 8      ; zero GDN state + GDN conv + PLE conv (first 64 MiB), as at load
-    rep stosq
-    mfence
+    mov rax,[g_arena]
+    add rax,KSLOT_KERNARG_BASE
+    mov [g_ka_ptr],rax
+    ALLOC_KA r9
+    mov [r9+0x00],rdi
+    mov dword [r9+0x08],(0x04000000 / 4)
+    ENQ KSLOT_ZERO_F32, (0x04000000 / 4), 256, 0, 2
     mov r13d,[srv_hdr]          ; n_prompt (zero-extends r13)
     mov eax,[srv_hdr+4]         ; max_new
     test r13d,r13d
@@ -5450,6 +6211,10 @@ _start:
 .pf_lp:
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
+    lea rax,[r14+1]
+    xor edx,edx
+    cmp rax,r13
+    sete dl                     ; do_lm_head = 1 only on last prompt token
     call qwen4_forward_token
     mov r15d,eax                ; predicted next token
     ; Populate blk.40 MTP KV cache for prompt positions 0..n_prompt-2
@@ -5692,6 +6457,13 @@ _start:
 .e_alloc:
     mov rdi,0xE101
     jmp fatal
+%ifdef SERVE_CB
+.e_cb_ctx_oom:
+    lea rdi,[m_cb_ctx_oom]
+    call kfd_print_str
+    mov rdi,0xE102
+    jmp fatal
+%endif
 .e_ctx:
     mov rdi,0xE040
     jmp fatal

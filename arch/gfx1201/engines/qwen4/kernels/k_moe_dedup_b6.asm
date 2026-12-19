@@ -150,10 +150,7 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  1, 3, 8, 0
     R4_GLOBAL_STORE_B32  1, 4, 10, 0
 
-    ; Store entries 32..47 (lanes 0..15)
-    R4_V_CMP_GT_U32_E32  R_IMM(16), 0
-    R4_S_AND_SAVEEXEC_B32 12, S_VCC_LO
-    R4_S_CBRANCH_EXECZ   .done
+    ; Store entries 32..63 (all 32 lanes; supports B=4/5/6/8 up to 64 pairs)
     R4_DS_LOAD_B32       2, 1, 0x180
     R4_DS_LOAD_B32       3, 1, 0x280
     R4_DS_LOAD_B32       4, 1, 0x380
