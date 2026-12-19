@@ -29,6 +29,7 @@ import array
 import atexit
 import contextlib
 import json
+import math
 import os
 import queue
 import signal
@@ -279,7 +280,7 @@ class Engine:
             with contextlib.suppress(Exception):
                 self.p.wait(timeout=1)
 
-    def submit_cb(self, ids, max_new):
+    def submit_cb(self, ids, max_new, sampling=None):
         if not self.ready:
             raise RuntimeError("engine not ready")
         self.slot_sem.acquire()
@@ -291,7 +292,22 @@ class Engine:
             rid = self.next_id
             self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
             self.queues[rid] = q
-        frame = struct.pack("<IIII", 1, rid, len(ids), max_new) + array.array("I", ids).tobytes()
+        if sampling and sampling["temperature"] > 0.0:
+            hdr = struct.pack(
+                "<IIIIffIfQ",
+                3,
+                rid,
+                len(ids),
+                max_new,
+                sampling["temperature"],
+                sampling["top_p"],
+                sampling["top_k"],
+                sampling["min_p"],
+                sampling["seed"],
+            )
+        else:
+            hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
+        frame = hdr + array.array("I", ids).tobytes()
         try:
             with self.stdin_lock:
                 self.p.stdin.write(frame)
@@ -311,8 +327,8 @@ class Engine:
                 self.p.stdin.write(struct.pack("<II", 2, rid))
                 self.p.stdin.flush()
 
-    def generate_cb(self, ids, max_new, cancel_box):
-        rid, q = self.submit_cb(ids, max_new)
+    def generate_cb(self, ids, max_new, cancel_box, sampling=None):
+        rid, q = self.submit_cb(ids, max_new, sampling=sampling)
         cancel_box[0] = rid
         while True:
             kind, val = q.get()
@@ -467,9 +483,76 @@ class App:
                     stops.append(x)
         else:
             raise BadRequest("stop must be a string or list of strings")
-        return ids, mt, stops
 
-    def run(self, ids, mt, stops, chat):
+        temp_raw = body.get("temperature", 0.0)
+        if temp_raw is None:
+            temp_raw = 0.0
+        if (
+            isinstance(temp_raw, bool)
+            or not isinstance(temp_raw, (int, float))
+            or math.isnan(temp_raw)
+            or math.isinf(temp_raw)
+            or temp_raw < 0.0
+        ):
+            raise BadRequest("temperature must be a finite number >= 0")
+        temp = float(temp_raw)
+
+        top_p_raw = body.get("top_p", 1.0)
+        if top_p_raw is None:
+            top_p_raw = 1.0
+        if (
+            isinstance(top_p_raw, bool)
+            or not isinstance(top_p_raw, (int, float))
+            or math.isnan(top_p_raw)
+            or math.isinf(top_p_raw)
+            or top_p_raw <= 0.0
+            or top_p_raw > 1.0
+        ):
+            raise BadRequest("top_p must be a finite number in (0, 1]")
+        top_p = float(top_p_raw)
+
+        top_k_raw = body.get("top_k", 0)
+        if top_k_raw is None:
+            top_k_raw = 0
+        if isinstance(top_k_raw, bool) or not isinstance(top_k_raw, int) or top_k_raw < 0 or top_k_raw > 0xFFFFFFFF:
+            raise BadRequest("top_k must be a non-negative 32-bit integer")
+        top_k = int(top_k_raw)
+
+        min_p_raw = body.get("min_p", 0.0)
+        if min_p_raw is None:
+            min_p_raw = 0.0
+        if (
+            isinstance(min_p_raw, bool)
+            or not isinstance(min_p_raw, (int, float))
+            or math.isnan(min_p_raw)
+            or math.isinf(min_p_raw)
+            or min_p_raw < 0.0
+            or min_p_raw >= 1.0
+        ):
+            raise BadRequest("min_p must be a finite number in [0, 1)")
+        min_p = float(min_p_raw)
+
+        seed_raw = body.get("seed")
+        if seed_raw is None:
+            seed = int.from_bytes(os.urandom(8), "little") if temp > 0.0 else 0
+        else:
+            if isinstance(seed_raw, bool) or not isinstance(seed_raw, int):
+                raise BadRequest("seed must be an integer or null")
+            seed = seed_raw & 0xFFFFFFFFFFFFFFFF
+
+        if temp > 0.0 and not self.eng.is_cb:
+            raise BadRequest("stochastic sampling (temperature > 0) requires a continuous-batching engine")
+
+        sampling = {
+            "temperature": temp,
+            "top_p": top_p,
+            "top_k": top_k,
+            "min_p": min_p,
+            "seed": seed,
+        }
+        return ids, mt, stops, sampling
+
+    def run(self, ids, mt, stops, chat, sampling=None):
         """Yields (reasoning_delta, content_delta); returns (finish_reason, n_tokens, timings)."""
         t0 = time.monotonic()
         t_first = None
@@ -517,7 +600,7 @@ class App:
                     self.eng.cancel_cb(cancel_box[0])
                     cancelled = True
 
-            for kind, v in self.eng.generate_cb(ids, mt, cancel_box):
+            for kind, v in self.eng.generate_cb(ids, mt, cancel_box, sampling=sampling):
                 if kind == "end":
                     stats = v
                     break
@@ -645,14 +728,14 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
-            ids, mt, stops = self.app.prepare(body, chat)
+            ids, mt, stops, sampling = self.app.prepare(body, chat)
         except (BadRequest, ValueError, UnicodeDecodeError) as e:
             return self.err(400, str(e))
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         model = self.app.a.model_id
         obj = "chat.completion" if chat else "text_completion"
-        gen = self.app.run(ids, mt, stops, chat)
+        gen = self.app.run(ids, mt, stops, chat, sampling=sampling)
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")

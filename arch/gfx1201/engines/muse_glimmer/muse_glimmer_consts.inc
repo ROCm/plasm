@@ -167,5 +167,8 @@ endstruc
 %define ARENA_DF_UNARY      0x3000          ; F32 [64, 16] top-k unary logits (4096 B)
 %define ARENA_DF_CAND       0x4000          ; U32 [64, 16] top-k token ids (4096 B)
 %define ARENA_DF_GATES      0x5000          ; F32 [64, 256] selector gates (65536 B)
-%define ARENA_KA_BASE       0x18000         ; kernarg ring starts at +96 KiB (up to 1 MiB)
-%define ARENA_KA_MASK       0x0F0000        ; reset threshold (960 KiB)
+%define ARENA_SAMP_META     0x18000         ; {f32 max, u32 argmax, u32 cnt, u32 0}[64] (1024 B)
+%define ARENA_SAMP_VAL      0x19000         ; F32 [64, 512] exact top candidates (131072 B)
+%define ARENA_SAMP_IDX      0x39000         ; U32 [64, 512] exact top candidate ids (131072 B)
+%define ARENA_KA_BASE       0x60000         ; kernarg ring starts at +384 KiB (up to 2 MiB)
+%define SAMP_MAX_CAND       512

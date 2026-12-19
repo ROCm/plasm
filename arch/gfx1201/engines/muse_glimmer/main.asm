@@ -44,8 +44,9 @@ default rel
 %define KSLOT_GQA_SPLITKV_S2    0x48000
 %define KSLOT_Q4K_WMMA_PF_GU    0x4C000
 %define KSLOT_EMBED_Q4K         0x50000
-%define KSLOT_CODE_SIZE         0x54000         ; 336 KiB (21 slots x 16 KiB)
-%define KSLOT_ARENA_SIZE        0x100000        ; 1 MiB
+%define KSLOT_LOGIT_SAMPLE      0x54000
+%define KSLOT_CODE_SIZE         0x58000         ; 352 KiB (22 slots x 16 KiB)
+%define KSLOT_ARENA_SIZE        0x200000        ; 2 MiB
 %define KA_STRIDE               96
 
 ; Slot states for continuous batching
@@ -53,7 +54,7 @@ default rel
 %define SLOT_PREFILL    1
 %define SLOT_DECODE     2
 
-; Per-slot control record (64 bytes per slot)
+; Per-slot control record (96 bytes per slot)
 struc CBSlot
     .state:         resd 1      ; 0=FREE, 1=PREFILL, 2=DECODE
     .req_id:        resd 1
@@ -68,7 +69,12 @@ struc CBSlot
     .df_attempts:   resd 1      ; DFlash-2 verify rounds for this request
     .df_acc:        resd 1      ; DFlash-2 accepted draft tokens
     .df_dft:        resd 1      ; DFlash-2 drafted tokens
-    ._pad:          resq 1
+    .temp:          resd 1      ; f32 sampling temperature (0.0 => greedy fast path!)
+    .top_p:         resd 1      ; f32 nucleus cutoff (default 1.0)
+    .top_k:         resd 1      ; u32 top-k cutoff (0 => disabled)
+    .min_p:         resd 1      ; f32 min-p cutoff (default 0.0)
+    .rng_state:     resq 1      ; u64 splitmix64 per-request PRNG state
+    ._pad2:         resq 1
 endstruc
 
 extern kfd_init
@@ -162,6 +168,23 @@ INCBIN_K bk_gqa_splitkv_s1,   "build/k_gqa_splitkv_s1.bin"
 INCBIN_K bk_gqa_splitkv_s2,   "build/k_gqa_splitkv_s2.bin"
 INCBIN_K bk_q4k_wmma_pf_gu,   "build/k_q4k_wmma_pf_gu.bin"
 INCBIN_K bk_embed_q4k,        "build/k_embed_q4k.bin"
+INCBIN_K bk_logit_sample,     "build/k_logit_sample.bin"
+
+align 8
+samp_zero:      dq 0x0000000000000000       ; 0.0
+samp_one:       dq 0x3FF0000000000000       ; 1.0
+samp_inv_ln2:   dq 0x3FF71547652B82FE       ; 1.0 / ln(2)
+samp_ln2:       dq 0x3FE62E42FEFA39EF       ; ln(2)
+samp_neg88:     dq 0xC056000000000000       ; -88.0
+samp_c2:        dq 0x3FE0000000000000       ; 1/2
+samp_c3:        dq 0x3FC5555555555555       ; 1/6
+samp_c4:        dq 0x3FA5555555555555       ; 1/24
+samp_c5:        dq 0x3F81111111111111       ; 1/120
+samp_c6:        dq 0x3F56C16C16C16C17       ; 1/720
+samp_c7:        dq 0x3F2A01A01A01A01A       ; 1/5040
+samp_inv_2p53:  dq 0x3CA0000000000000       ; 2^-53
+samp_one_f32:   dd 0x3F800000               ; 1.0f
+samp_zero_f32:  dd 0x00000000               ; 0.0f
 
 section .bss
 align 16
@@ -185,7 +208,9 @@ b_row_is_out:   resd MG_PF_CHUNK ; 1 if row produces an output token
 ; DFlash-2 & prefill runtime state
 g_save_taps:    resd 1          ; 1 => save target layers [2,14,26,38,50] inputs into ACT_TAPS
 g_is_prefill:   resd 1          ; 1 => pure prefill batch (BQ=8 Flash-GQA / Split-KV)
-g_is_df_verify: resd 1          ; 1 => single-slot B=16 DFlash-2 verify (Split-KV Flash-GQA!)
+g_is_df_verify: resd 1          ; 1 => single-slot DFlash-2 verify (Split-KV Flash-GQA!)
+g_want_logits:  resd 1          ; 1 => extract top-256..512 candidates into ARENA_SAMP_* for sampling
+g_sampled_inline: resd 1        ; 1 => muse_forward_cb already sampled multi-row B>64 into ARENA_OUT_IDS
 cli_no_dflash:  resd 1          ; 1 if --no-dflash passed
 df_inp_ids:     resd DF_BLOCK_SIZE
 df_draft_ids:   resd DF_N_DRAFT
@@ -205,11 +230,15 @@ df_gguf_buf:    resb 512
 cb_slots:       resb MG_MAX_SLOTS * CBSlot_size
 cb_prompts:     resd MG_MAX_SLOTS * MG_MAX_SEQ  ; 16 * 32K * 4B = 2 MiB host BSS
 cb_pollfd:      resq 1          ; struct pollfd { i32 fd, i16 events, i16 revents }
-cb_frame:       resd 4          ; [cmd, req_id, n_prompt, max_new]
+cb_frame:       resb 48         ; cmd=1 (16B) or cmd=3 (40B) frame header
 cb_active:      resd 1
 cb_eof:         resd 1
 cb_df_rr:       resd 1
 cb_drain_buf:   resb 4096
+alignb 16
+samp_vals:      resd SAMP_MAX_CAND
+samp_ids:       resd SAMP_MAX_CAND
+samp_probs:     resq SAMP_MAX_CAND
 %else
 prompt_ids:     resd MG_MAX_SEQ
 next_tok_buf:   resd 1
@@ -869,12 +898,18 @@ muse_forward_cb:
     jmp .layer_lp
 
 .layers_done:
+    mov dword [g_sampled_inline],0
     test r13d,r13d
     jz .sync_only
     cmp r13d,1
     ja .lm_multi
 
-    ; Single output row (`r14d`): run fast B=1 LM head on ACT_X_Q8 + r14d*8320
+    ; Single output row (`r14d`):
+    ; If g_want_logits != 0 -> full LM logits (row 0) + exact GPU candidate extraction!
+    cmp dword [g_want_logits],0
+    jne .lm_single_sample
+
+    ; Fast B=1 greedy LM head on ACT_X_Q8 + r14d*8320
     mov eax,r14d
     imul rax,rax,MG_D_Q8_BYTES
     lea rdx,[r15 + ACT_X_Q8 + rax]
@@ -910,13 +945,39 @@ muse_forward_cb:
     ENQ_REG KSLOT_ARGMAX_PARTIALS, eax, 32, 0, 1
     jmp .sync_only
 
+.lm_single_sample:
+    mov eax,r14d
+    imul rax,rax,MG_D_Q8_BYTES
+    lea rdx,[r15 + ACT_X_Q8 + rax]
+    lea rdi,[r15 + ACT_DF_LOGITS]
+    mov rsi,[g_output_w]
+    mov ecx,MG_VOCAB
+    mov r8d,MG_D_MODEL
+    mov r10d,1
+    call dispatch_q4k_mm
+
+    ALLOC_KA r9
+    mov rbx,[g_arena]
+    lea rax,[rbx + ARENA_SAMP_VAL]
+    mov [r9+0x00],rax
+    lea rax,[rbx + ARENA_SAMP_IDX]
+    mov [r9+0x08],rax
+    lea rax,[rbx + ARENA_SAMP_META]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_DF_LOGITS]
+    mov [r9+0x18],rax
+    mov dword [r9+0x20],MG_VOCAB
+    mov dword [r9+0x24],0
+    ENQ_REG KSLOT_LOGIT_SAMPLE, 256, 256, 3072, 1
+    jmp .sync_only
+
 .lm_multi:
     ; If B > DF_MAX_B (64), ACT_DF_LOGITS holds 64 rows -> fall back to exact B=1 per active row.
     cmp r12d,DF_MAX_B
     ja .lm_multi_b1
 
-    ; Multiple output rows (B <= 16: parallel decode / DFlash-2 verify!):
-    ; Hardware WMMA LM head (202048 x 6656) -> ACT_DF_LOGITS + 2-stage topk16 argmax!
+    ; Multiple output rows (B <= 64: parallel decode / DFlash-2 verify!):
+    ; Hardware WMMA LM head (202048 x 6656) -> ACT_DF_LOGITS
     lea rdi,[r15 + ACT_DF_LOGITS]
     mov rsi,[g_output_w]
     lea rdx,[r15 + ACT_X_Q8]
@@ -925,6 +986,10 @@ muse_forward_cb:
     mov r10d,r12d
     call dispatch_q4k_mm
 
+    cmp dword [g_want_logits],0
+    jne .lm_multi_sample
+
+    ; Greedy fast path: 2-stage topk16 argmax
     ALLOC_KA r9
     lea rax,[r15 + ACT_DF_TOPK_PV]
     mov [r9+0x00],rax
@@ -953,7 +1018,29 @@ muse_forward_cb:
     ENQ_REG KSLOT_DF_TOPK16_S2, eax, 256, 10240, 1
     jmp .sync_only
 
+.lm_multi_sample:
+    ALLOC_KA r9
+    mov rbx,[g_arena]
+    lea rax,[rbx + ARENA_SAMP_VAL]
+    mov [r9+0x00],rax
+    lea rax,[rbx + ARENA_SAMP_IDX]
+    mov [r9+0x08],rax
+    lea rax,[rbx + ARENA_SAMP_META]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_DF_LOGITS]
+    mov [r9+0x18],rax
+    mov dword [r9+0x20],MG_VOCAB
+    mov dword [r9+0x24],0
+    mov eax,r12d
+    shl eax,8                   ; B * 256
+    ENQ_REG KSLOT_LOGIT_SAMPLE, eax, 256, 3072, 1
+    jmp .sync_only
+
 .lm_multi_b1:
+%ifdef SERVE_CB
+    cmp dword [g_want_logits],0
+    jne .lm_multi_b1_sample
+%endif
     xor ebx,ebx                 ; row r = 0..B-1
 .lm_b1_lp:
     cmp ebx,r12d
@@ -996,13 +1083,73 @@ muse_forward_cb:
     inc ebx
     jmp .lm_b1_lp
 
+%ifdef SERVE_CB
+.lm_multi_b1_sample:
+    ; Simultaneous multi-slot prefill completion with B > 64 and >=1 sampled slot:
+    ; sync trunk first, then compute & sample each output row sequentially into ARENA_OUT_IDS[r]!
+    call kfd_kick
+    call kfd_sync
+    test rax,rax
+    js fatal_sync
+    xor ebx,ebx
+.lm_b1s_lp:
+    cmp ebx,r12d
+    jae .lm_b1s_done
+    cmp dword [b_row_is_out + rbx*4],0
+    je .lm_b1s_next
+    mov rax,[g_arena]
+    add rax,ARENA_KA_BASE
+    mov [g_ka_ptr],rax
+    mov eax,ebx
+    imul rax,rax,MG_D_Q8_BYTES
+    lea rdx,[r15 + ACT_X_Q8 + rax]
+    lea rdi,[r15 + ACT_DF_LOGITS]
+    mov rsi,[g_output_w]
+    mov ecx,MG_VOCAB
+    mov r8d,MG_D_MODEL
+    mov r10d,1
+    call dispatch_q4k_mm
+    ALLOC_KA r9
+    mov rbp,[g_arena]
+    lea rax,[rbp + ARENA_SAMP_VAL]
+    mov [r9+0x00],rax
+    lea rax,[rbp + ARENA_SAMP_IDX]
+    mov [r9+0x08],rax
+    lea rax,[rbp + ARENA_SAMP_META]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_DF_LOGITS]
+    mov [r9+0x18],rax
+    mov dword [r9+0x20],MG_VOCAB
+    mov dword [r9+0x24],0
+    ENQ_REG KSLOT_LOGIT_SAMPLE, 256, 256, 3072, 1
+    call kfd_kick
+    call kfd_sync
+    test rax,rax
+    js fatal_sync
+    mov ecx,[b_row_slot + rbx*4]
+    imul rax,rcx,CBSlot_size
+    lea rsi,[cb_slots + rax]
+    xor edi,edi
+    call cb_sample_row
+    mov rbp,[g_arena]
+    mov [rbp + ARENA_OUT_IDS + rbx*4],eax
+.lm_b1s_next:
+    inc ebx
+    jmp .lm_b1s_lp
+.lm_b1s_done:
+    mov dword [g_sampled_inline],1
+    jmp .fwd_ret
+%endif
+
 .sync_only:
     call kfd_kick
     call kfd_sync
     test rax,rax
     js fatal_sync
 
-    ; If B<=DF_MAX_B multi-row WMMA LM head ran, copy top-1 cand[b, 0] -> ARENA_OUT_IDS[b]
+    ; If B<=DF_MAX_B multi-row greedy WMMA LM head ran, copy top-1 cand[b, 0] -> ARENA_OUT_IDS[b]
+    cmp dword [g_want_logits],0
+    jne .fwd_ret
     cmp r13d,1
     jbe .fwd_ret
     cmp r12d,DF_MAX_B
@@ -1534,6 +1681,265 @@ dflash_draft_block:
 
 %ifdef SERVE_CB
 ; ============================================================================
+; Continuous-Batching Seeded Stochastic Sampling (x86-64 SSE2, zero-libc)
+;   - splitmix64_mix(rdi = u64) -> rax
+;   - splitmix64_u01(rdi = &rng_state) -> xmm0 (f64 u in [0, 1))
+;   - exp_f64_le0(xmm0 = x <= 0.0) -> xmm0 (exp(x), <7.1e-9 rel err)
+;   - cb_sample_row(edi = samp_row, rsi = CBSlot* slot) -> eax (tok_id)
+; ============================================================================
+splitmix64_mix:
+    mov rax,rdi
+    mov rdx,rax
+    shr rdx,30
+    xor rax,rdx
+    mov rcx,0xBF58476D1CE4E5B9
+    imul rax,rcx
+    mov rdx,rax
+    shr rdx,27
+    xor rax,rdx
+    mov rcx,0x94D049BB133111EB
+    imul rax,rcx
+    mov rdx,rax
+    shr rdx,31
+    xor rax,rdx
+    ret
+
+splitmix64_u01:
+    mov rax,[rdi]
+    mov rcx,0x9E3779B97F4A7C15
+    add rax,rcx
+    mov [rdi],rax
+    mov rdi,rax
+    call splitmix64_mix
+    shr rax,11
+    cvtsi2sd xmm0,rax
+    mulsd xmm0,[samp_inv_2p53]
+    ret
+
+exp_f64_le0:
+    minsd xmm0,[samp_zero]
+    ucomisd xmm0,[samp_neg88]
+    jb .exp_zero
+    movsd xmm1,xmm0
+    mulsd xmm1,[samp_inv_ln2]
+    cvtsd2si eax,xmm1
+    cvtsi2sd xmm2,eax
+    mulsd xmm2,[samp_ln2]
+    subsd xmm0,xmm2
+    movsd xmm1,[samp_c7]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_c6]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_c5]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_c4]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_c3]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_c2]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_one]
+    mulsd xmm1,xmm0
+    addsd xmm1,[samp_one]
+    add eax,1023
+    movsxd rax,eax
+    shl rax,52
+    movq xmm2,rax
+    mulsd xmm1,xmm2
+    movsd xmm0,xmm1
+    ret
+.exp_zero:
+    xorpd xmm0,xmm0
+    ret
+
+cb_sample_row:
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r13d,edi                ; samp_row (0..63)
+    mov r12,rsi                 ; CBSlot* slot
+    mov r14,[g_arena]
+
+    ; Read meta = ARENA_SAMP_META[samp_row]
+    mov eax,r13d
+    shl eax,4
+    mov ebp,[r14 + ARENA_SAMP_META + rax + 4]   ; ebp = exact argmax_id
+    mov r15d,[r14 + ARENA_SAMP_META + rax + 8]  ; r15d = count
+
+    ; Greedy slot in mixed batch -> return exact argmax_id without advancing RNG
+    cmp dword [r12 + CBSlot.temp],0
+    je .ret_argmax
+
+    ; top_k == 1 or empty candidate list -> advance RNG once & return exact argmax_id
+    test r15d,r15d
+    jz .ret_argmax_rng
+    cmp dword [r12 + CBSlot.top_k],1
+    je .ret_argmax_rng
+
+    cmp r15d,SAMP_MAX_CAND
+    jbe .cnt_ok
+    mov r15d,SAMP_MAX_CAND
+.cnt_ok:
+    ; Copy count (val, idx) pairs into host BSS scratch
+    mov eax,r13d
+    shl eax,11                  ; samp_row * 512 * 4 = samp_row * 2048
+    lea rsi,[r14 + ARENA_SAMP_VAL + rax]
+    lea rdi,[samp_vals]
+    mov ecx,r15d
+    rep movsd
+    lea rsi,[r14 + ARENA_SAMP_IDX + rax]
+    lea rdi,[samp_ids]
+    mov ecx,r15d
+    rep movsd
+
+    ; Shell sort descending by samp_vals (f32), tie-break ascending by samp_ids (u32)
+    mov ebx,256
+.sh_gap:
+    cmp ebx,r15d
+    jae .sh_next_gap
+    mov ecx,ebx                 ; i = gap
+.sh_i:
+    cmp ecx,r15d
+    jae .sh_next_gap
+    movss xmm1,[samp_vals + rcx*4]
+    mov r9d,[samp_ids + rcx*4]
+    mov edx,ecx                 ; j = i
+.sh_j:
+    cmp edx,ebx
+    jb .sh_ins
+    mov r8d,edx
+    sub r8d,ebx                 ; j - gap
+    movss xmm0,[samp_vals + r8*4]
+    mov r10d,[samp_ids + r8*4]
+    ucomiss xmm1,xmm0
+    ja .sh_shift                ; cur_val > prev_val
+    jb .sh_ins                  ; cur_val < prev_val
+    jp .sh_ins                  ; NaN guard
+    cmp r10d,r9d
+    jbe .sh_ins                 ; equal val: keep smaller id first
+.sh_shift:
+    movss [samp_vals + rdx*4],xmm0
+    mov [samp_ids + rdx*4],r10d
+    mov edx,r8d
+    jmp .sh_j
+.sh_ins:
+    movss [samp_vals + rdx*4],xmm1
+    mov [samp_ids + rdx*4],r9d
+    inc ecx
+    jmp .sh_i
+.sh_next_gap:
+    shr ebx,1
+    jnz .sh_gap
+
+    ; 1. top_k truncation (if top_k > 0 and top_k < count)
+    mov eax,[r12 + CBSlot.top_k]
+    test eax,eax
+    jz .topk_done
+    cmp eax,r15d
+    jae .topk_done
+    mov r15d,eax
+.topk_done:
+
+    ; 2. Compute FP64 unnormalized softmax weights w[i] = exp((v[i] - v[0]) / temp)
+    cvtss2sd xmm6,[samp_vals]           ; xmm6 = v_max
+    cvtss2sd xmm7,[r12 + CBSlot.temp]
+    movsd xmm0,[samp_one]
+    divsd xmm0,xmm7
+    movsd xmm7,xmm0                     ; xmm7 = 1.0 / temp
+    xorpd xmm8,xmm8                     ; xmm8 = Z = 0.0
+    xor ebx,ebx
+.sm_lp:
+    cmp ebx,r15d
+    jae .sm_done
+    cvtss2sd xmm0,[samp_vals + rbx*4]
+    subsd xmm0,xmm6
+    mulsd xmm0,xmm7
+    call exp_f64_le0
+    movsd [samp_probs + rbx*8],xmm0
+    addsd xmm8,xmm0
+    inc ebx
+    jmp .sm_lp
+.sm_done:
+
+    ; 3. min_p truncation (w[0]==1.0, monotonic -> keep i while w[i] >= min_p, always >= 1)
+    cvtss2sd xmm3,[r12 + CBSlot.min_p]
+    ucomisd xmm3,[samp_zero]
+    jbe .minp_done
+    movsd xmm8,[samp_probs]             ; Z = w[0]
+    mov ebx,1
+.minp_lp:
+    cmp ebx,r15d
+    jae .minp_cut
+    movsd xmm0,[samp_probs + rbx*8]
+    ucomisd xmm0,xmm3
+    jb .minp_cut
+    addsd xmm8,xmm0
+    inc ebx
+    jmp .minp_lp
+.minp_cut:
+    mov r15d,ebx
+.minp_done:
+
+    ; 4. top_p nucleus cutoff (smallest prefix with cumsum >= top_p * Z, always >= 1)
+    cvtss2sd xmm3,[r12 + CBSlot.top_p]
+    ucomisd xmm3,[samp_one]
+    jae .topp_done
+    movsd xmm4,xmm3
+    mulsd xmm4,xmm8                     ; thresh = top_p * Z
+    xorpd xmm5,xmm5                     ; cum = 0.0
+    xor ebx,ebx
+.topp_lp:
+    cmp ebx,r15d
+    jae .topp_cut
+    addsd xmm5,[samp_probs + rbx*8]
+    inc ebx
+    ucomisd xmm5,xmm4
+    jae .topp_cut
+    jmp .topp_lp
+.topp_cut:
+    mov r15d,ebx
+    movsd xmm8,xmm5                     ; updated Z = sum of kept prefix
+.topp_done:
+
+    ; 5. Coupled Inverse-CDF draw: u ~ Uniform[0, 1) from slot.rng_state
+    lea rdi,[r12 + CBSlot.rng_state]
+    call splitmix64_u01
+    mulsd xmm0,xmm8                     ; target = u * Z
+    xorpd xmm5,xmm5                     ; cum = 0.0
+    xor ebx,ebx
+.cdf_lp:
+    cmp ebx,r15d
+    jae .cdf_last
+    addsd xmm5,[samp_probs + rbx*8]
+    ucomisd xmm5,xmm0
+    ja .cdf_pick
+    inc ebx
+    jmp .cdf_lp
+.cdf_last:
+    lea ebx,[r15d - 1]
+.cdf_pick:
+    mov eax,[samp_ids + rbx*4]
+    jmp .samp_ret
+
+.ret_argmax_rng:
+    lea rdi,[r12 + CBSlot.rng_state]
+    call splitmix64_u01
+.ret_argmax:
+    mov eax,ebp
+.samp_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; ============================================================================
 ; Continuous-Batching Parallel Decode Server Loop (up to 16 concurrent slots!)
 ; ============================================================================
 ; emit_tok(edi = req_id, esi = tok_id) -> "T:<hex8>:<hex8>\n"
@@ -1651,19 +2057,44 @@ cb_poll_stdin:
     mov r13d,[cb_frame+4]       ; req_id
     cmp eax,1
     je .cmd_add
+    cmp eax,3
+    je .cmd_add_sampled
     cmp eax,2
     je .cmd_cancel
     jmp .proto_err
 
 .cmd_add:
-    ; Read [n_prompt, max_new]
+    ; Read [n_prompt, max_new] (8B); set default greedy sampling params
     xor edi,edi
     lea rsi,[cb_frame+8]
     mov edx,8
     call read_exact
     cmp rax,8
     jne .proto_err
+    mov dword [cb_frame+16],0           ; temp = 0.0f
+    mov dword [cb_frame+20],0x3F800000  ; top_p = 1.0f
+    mov dword [cb_frame+24],0           ; top_k = 0
+    mov dword [cb_frame+28],0           ; min_p = 0.0f
+    mov qword [cb_frame+32],0           ; seed = 0
+    jmp .cmd_add_common
 
+.cmd_add_sampled:
+    ; Read [n_prompt, max_new, temp(f32), top_p(f32), top_k(u32), min_p(f32), seed(u64)] (32B)
+    xor edi,edi
+    lea rsi,[cb_frame+8]
+    mov edx,32
+    call read_exact
+    cmp rax,32
+    jne .proto_err
+    ; Sanitize temp <= 0 or NaN -> 0.0f (greedy)
+    movss xmm0,[cb_frame+16]
+    xorps xmm1,xmm1
+    ucomiss xmm0,xmm1
+    ja .temp_pos_ok
+    mov dword [cb_frame+16],0
+.temp_pos_ok:
+
+.cmd_add_common:
     mov r14d,[cb_frame+8]       ; n_prompt
     mov ebx,[cb_frame+12]       ; max_new
     test r14d,r14d
@@ -1715,6 +2146,20 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.df_acc],0
     mov dword [rbp+CBSlot.df_dft],0
     mov dword [rbp+CBSlot.df_synced],1
+    mov eax,[cb_frame+16]
+    mov [rbp+CBSlot.temp],eax
+    mov eax,[cb_frame+20]
+    mov [rbp+CBSlot.top_p],eax
+    mov eax,[cb_frame+24]
+    mov [rbp+CBSlot.top_k],eax
+    mov eax,[cb_frame+28]
+    mov [rbp+CBSlot.min_p],eax
+    ; rng_state = splitmix64(seed ^ 0x9E3779B97F4A7C15)
+    mov rdi,[cb_frame+32]
+    mov rax,0x9E3779B97F4A7C15
+    xor rdi,rax
+    call splitmix64_mix
+    mov [rbp+CBSlot.rng_state],rax
     inc dword [cb_active]
     jmp .poll_again
 
@@ -1934,6 +2379,13 @@ run_cb_server:
 .df_fill_done:
     mov dword [g_save_taps],1
     mov dword [g_is_df_verify],1
+    ; Enable GPU candidate extraction iff this slot is sampled (temp > 0.0f)
+    xor eax,eax
+    cmp dword [rbp+CBSlot.temp],0
+    je .df_wl_set
+    mov eax,1
+.df_wl_set:
+    mov [g_want_logits],eax
     push rcx
     push rbp
     mov edi,DF_BLOCK_SIZE
@@ -1944,8 +2396,13 @@ run_cb_server:
     pop rcx
     mov dword [g_is_df_verify],0
     mov dword [g_save_taps],0
+    mov dword [g_want_logits],0
 
-    ; Count n_accept (0..15): consecutive matches out_ids[k] == df_draft_ids[k]
+    ; Greedy fast path vs exact lossless coupled rejection sampling!
+    cmp dword [rbp+CBSlot.temp],0
+    jne .df_reject_sample
+
+    ; Count n_accept (0..DF_N_DRAFT): consecutive matches out_ids[k] == df_draft_ids[k]
     mov r15,[g_arena]
     add r15,ARENA_OUT_IDS
     xor r12d,r12d               ; r12d = n_accept
@@ -1957,6 +2414,36 @@ run_cb_server:
     jne .df_acc_done
     inc r12d
     jmp .df_chk_acc
+
+.df_reject_sample:
+    ; Exact lossless speculative rejection sampling (coupled 1-uniform inverse-CDF!):
+    ;   For k = 0..DF_N_DRAFT-1: sample tok from row k's filtered target dist p_k.
+    ;   P(tok == d_k) == p_k(d_k), and P(tok == x | tok != d_k) == p_k(x)/(1-p_k(d_k))!
+    ;   Consumes EXACTLY 1 splitmix64 draw per emitted token -> 100% N=1 == N=4 batch invariant!
+    mov r15,[g_arena]
+    add r15,ARENA_OUT_IDS
+    xor r12d,r12d               ; r12d = n_accept
+.df_rs_lp:
+    cmp r12d,DF_N_DRAFT
+    jae .df_rs_bonus
+    push rcx
+    mov edi,r12d
+    mov rsi,rbp
+    call cb_sample_row
+    pop rcx
+    mov [r15 + r12*4],eax
+    cmp eax,[df_draft_ids + r12*4]
+    jne .df_acc_done            ; rejected at k: out_ids[0..k] ready, n_accept = k!
+    inc r12d
+    jmp .df_rs_lp
+.df_rs_bonus:
+    ; All DF_N_DRAFT drafts accepted -> sample bonus token from row DF_N_DRAFT!
+    push rcx
+    mov edi,DF_N_DRAFT
+    mov rsi,rbp
+    call cb_sample_row
+    pop rcx
+    mov [r15 + DF_N_DRAFT*4],eax
 .df_acc_done:
     inc dword [rbp+CBSlot.df_attempts]
     add [rbp+CBSlot.df_acc],r12d
@@ -2145,6 +2632,26 @@ run_cb_server:
     inc ecx
     jmp .clr_df_sync
 .cb_taps_ready:
+    ; Check if any output row in this batch belongs to a sampled slot (temp > 0.0f)
+    mov dword [g_want_logits],0
+    test r13d,r13d
+    jz .cb_wl_done
+    xor ecx,ecx
+.cb_wl_lp:
+    cmp ecx,r12d
+    jae .cb_wl_done
+    cmp dword [b_row_is_out + rcx*4],0
+    je .cb_wl_next
+    mov eax,[b_row_slot + rcx*4]
+    imul rax,rax,CBSlot_size
+    cmp dword [cb_slots + rax + CBSlot.temp],0
+    je .cb_wl_next
+    mov dword [g_want_logits],1
+    jmp .cb_wl_done
+.cb_wl_next:
+    inc ecx
+    jmp .cb_wl_lp
+.cb_wl_done:
 
     ; Execute ONE fused GPU step across all B rows!
     ; (g_save_taps was already gated on last 2048 prompt tokens in .pf_slot_upd, or set for decode!)
@@ -2152,6 +2659,37 @@ run_cb_server:
     mov esi,r13d                ; n_lm_rows
     mov edx,r14d                ; single_lm_row
     call muse_forward_cb
+
+    ; If GPU extracted top candidates (g_want_logits==1 && !g_sampled_inline), sample active rows now!
+    cmp dword [g_want_logits],0
+    je .cb_samp_done
+    cmp dword [g_sampled_inline],0
+    jne .cb_samp_done
+    xor ebx,ebx
+.cb_samp_lp:
+    cmp ebx,r12d
+    jae .cb_samp_done
+    cmp dword [b_row_is_out + rbx*4],0
+    je .cb_samp_next
+    ; samp_row = (n_lm_rows == 1) ? 0 : ebx
+    mov edi,ebx
+    cmp r13d,1
+    jne .cb_srow_ok
+    xor edi,edi
+.cb_srow_ok:
+    mov ecx,[b_row_slot + rbx*4]
+    imul rax,rcx,CBSlot_size
+    lea rsi,[cb_slots + rax]
+    call cb_sample_row
+    mov r15,[g_arena]
+    mov [r15 + ARENA_OUT_IDS + rbx*4],eax
+.cb_samp_next:
+    inc ebx
+    jmp .cb_samp_lp
+.cb_samp_done:
+    mov dword [g_want_logits],0
+    mov dword [g_sampled_inline],0
+
     mov eax,[g_save_taps]
     mov dword [g_save_taps],0
     mov dword [g_is_prefill],0
@@ -2714,6 +3252,7 @@ _start:
     COPY_K KSLOT_GQA_SPLITKV_S2,    bk_gqa_splitkv_s2
     COPY_K KSLOT_Q4K_WMMA_PF_GU,    bk_q4k_wmma_pf_gu
     COPY_K KSLOT_EMBED_Q4K,         bk_embed_q4k
+    COPY_K KSLOT_LOGIT_SAMPLE,      bk_logit_sample
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
