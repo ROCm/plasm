@@ -404,6 +404,7 @@ g_stage_n:      resq 1          ; staged packets
 g_stage_buf:    resb 4096*32    ; staged kfd_enqueue arguments
 g_pt_on:        resb 1          ; 1: PREG records patch entries
 g_stage:        resb 1          ; 1: q4_enqueue stages the packet
+g_pf_nohead:    resb 1          ; 1: prompt row before the last: no output HC mix, LM head, argmax
 %ifdef B8_HALVES
 alignb 8
 g_b8_other:     resq 4          ; the other half's g_state, g_gdn_cur, g_conv_cur, g_ple_cur
@@ -2369,6 +2370,8 @@ qwen4_forward_token:
     mov [r9+0x08],rdx
     mov dword [r9+0x10],Q4_HC_DIM
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
+    cmp byte [g_pf_nohead],0    ; prompt rows before the last: only the next row and the MTP KV
+    jne .pf_nohead              ; fill read this pass (ACT_H_MTP, KV, GDN / conv state)
 
     ; 4. Final Output HC Mix (replaces output_norm)
     mov rdi,[g_out_hc_norm]
@@ -2461,6 +2464,7 @@ qwen4_forward_token:
 %ifdef SAMPLING
 .smp_t_done:
 %endif
+.pf_nohead:
     ; Single GPU sync per token!
     call kfd_sync
     test rax,rax
@@ -6348,9 +6352,13 @@ _start:
     xor r14d,r14d               ; pos
 %endif
 .pf_lp:
+    lea rax,[r14+1]
+    cmp rax,r13
+    setb byte [g_pf_nohead]     ; only the last prompt row predicts a token
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
     call qwen4_forward_token
+    mov byte [g_pf_nohead],0
     mov r15d,eax                ; predicted next token
 %ifdef DRAFT_DF2
     ; DFlash2: absorb the taps of each chunk of 8 prompt tokens (and the last chunk)
