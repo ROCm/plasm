@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""amdgpu.py - RDNA4 (gfx1201) & CDNA/GFX1250 (gfx1250-strict) machine-code verifier.
+"""amdgpu.py - RDNA2 (gfx1030), RDNA4 (gfx1201) & CDNA/GFX1250 machine-code verifier.
 
 Wraps raw assembled AMDGPU code bytes (or extracts a symbol from an ELF .o)
 into a minimal ELF64 AMDGPU object and verifies every instruction decodes
@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 
 ELF_MACH_FLAGS = {
+    "gfx1030": 0x36,  # EF_AMDGPU_MACH_AMDGCN_GFX1030
     "gfx942": 0x4C,  # EF_AMDGPU_MACH_AMDGCN_GFX942
     "gfx950": 0x4F,  # EF_AMDGPU_MACH_AMDGCN_GFX950
     "gfx1201": 0x4E,  # EF_AMDGPU_MACH_AMDGCN_GFX1201
@@ -23,6 +24,7 @@ ELF_MACH_FLAGS = {
 
 STRICT_ARCHES = frozenset({"gfx1250-strict"})
 OBJDUMP_MCPU = {
+    "gfx1030": "gfx1030",
     "gfx1201": "gfx1201",
     "gfx1250": "gfx1250",
     "gfx1250-strict": "gfx1250",
@@ -103,6 +105,36 @@ def verify_strict_invariants(raw: bytes, disasm: str, skip_desc: int) -> list[st
     return errors
 
 
+def verify_gfx1030_invariants(raw: bytes, disasm: str, skip_desc: int) -> list[str]:
+    """Check the wave32 ABI used by the RDNA2 kernels (workgroup id in s2)."""
+    errors = []
+    if skip_desc:
+        if skip_desc < 64 or len(raw) < 64:
+            return ["truncated kernel descriptor"]
+        entry = struct.unpack_from("<Q", raw, 0x10)[0]
+        rsrc3, rsrc1, rsrc2, kcp = struct.unpack_from("<IIIH", raw, 0x2C)
+        if entry != 256 or entry != skip_desc:
+            errors.append(f"entry offset {entry} and --skip-desc {skip_desc} must both be 256")
+        if rsrc3 != 0:
+            errors.append(f"COMPUTE_PGM_RSRC3=0x{rsrc3:x} must be zero")
+        if rsrc1 & (1 << 23):
+            errors.append("IEEE_MODE must be clear for min/max_num")
+        if not rsrc2 & 0x80:
+            errors.append("COMPUTE_PGM_RSRC2 missing TGID_X_EN")
+        if (rsrc2 >> 1) & 0x1F != 2 or not kcp & 8:
+            errors.append("expected USER_SGPR_COUNT=2 and kernarg_segment_ptr in s[0:1]")
+        if not kcp & HSA_KCP_WAVEFRONT_SIZE32:
+            errors.append("kernel_code_properties missing Wave32 bit")
+
+    ops = {ln.split()[0] for ln in disasm.splitlines() if "\t" in ln and "//" in ln}
+    if "s_endpgm" not in ops:
+        errors.append("missing s_endpgm terminator in kernel instruction stream")
+    for op in sorted(ops):
+        if op.startswith(("v_dual_", "v_wmma_", "s_barrier_", "s_wait_", "s_load_b96")):
+            errors.append(f"unexpected instruction {op}")
+    return errors
+
+
 def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int) -> int:
     raw = path.read_bytes()
     code = raw[skip_desc:]
@@ -120,13 +152,18 @@ def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int) -> int:
             if "invalid" in ln.lower()
             or "<unknown>" in ln.lower()
             or "code_end" in ln.lower()
-            or (arch == "gfx942" and ln.lstrip().startswith(".long"))
+            or (arch in ("gfx1030", "gfx942") and ln.lstrip().startswith(".long"))
         ]
         if bad:
             print("VERIFY FAIL — invalid/unknown instructions:", file=sys.stderr)
             for ln in bad:
                 print("  " + ln, file=sys.stderr)
             return 1
+        if arch == "gfx1030":
+            errors = verify_gfx1030_invariants(raw, out, skip_desc)
+            if errors:
+                print("VERIFY FAIL (gfx1030): " + "; ".join(errors), file=sys.stderr)
+                return 1
         if arch in STRICT_ARCHES:
             strict_errs = verify_strict_invariants(raw, out, skip_desc)
             if strict_errs:
