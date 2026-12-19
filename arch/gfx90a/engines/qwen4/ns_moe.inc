@@ -31,10 +31,10 @@
 %define KSLOT_NSG_LIST_PF  (KSLOT_CODE_SIZE + 0x24800) ; 8 KiB
 %define KSLOT_NSP_GDN_LAST (KSLOT_CODE_SIZE + 0x26800) ; 6 KiB: k_gdn_conv_delta_b4 -DPF_LAST (ns_pf.inc)
 %else
-%define NSG_TAB         0x23400000  ; list / tiles / sorted / inv (k_ns_gmoe_list.asm)
-%define NSG_H_Q8        0x23410000  ; Q8_1[P][512]: SwiGLU output per pick (640 B)
-%define NSG_GUB         0x23480000  ; f32[P][512]: SwiGLU output per pick (2 KiB)
-%define NSG_OUT         0x23700000  ; f32[P][2048]: down output per pick (8 KiB)
+%define NSG_TAB         (ACT_BASE + 0x1400000)  ; list / tiles / sorted / inv (k_ns_gmoe_list.asm)
+%define NSG_H_Q8        (ACT_BASE + 0x1410000)  ; Q8_1[P][512]: SwiGLU output per pick (640 B)
+%define NSG_GUB         (ACT_BASE + 0x1480000)  ; f32[P][512]: SwiGLU output per pick (2 KiB)
+%define NSG_OUT         (ACT_BASE + 0x1700000)  ; f32[P][2048]: down output per pick (8 KiB)
 %endif
 %define NSG_P           (8 * N_SEQ)
 %define NSG_CAP         (NSG_P / 16 + 256 < NSG_P ? NSG_P / 16 + 256 : NSG_P) ; tile bound

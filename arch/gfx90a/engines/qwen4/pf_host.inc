@@ -1,18 +1,14 @@
 ; ============================================================================
-; pf_host.inc - run-ahead weight prefetch, host side (kernels/pf_runahead.inc).
+; pf_host.inc - run-ahead weight prefetch (kernels/pf_runahead.inc) and optional prefill dump.
 ; In the B = 4 verify pass, latency-bound host kernels get extra WGs that stream
-; read-only weights of a later layer into the MALL. Per (layer, host) a list of
+; read-only weights of a later layer into cache. Per (layer, host) a list of
 ; ranges in g_state + ACT_PF_TAB (built once at load). -DPF_CFG=0: off.
 ; 16-prompt bench (round 4): back-half hosts of layer L win over the front hosts
 ; (L512 plan). Host index h: 0/1 = hc #1 dn/up, 2/3 = hc #2 dn/up, 4 = conv_delta,
 ; 5 = shexp_gu, 6 = rtr_dedup, 7 = none.
 ; ============================================================================
 %ifndef PF_CFG
-%ifdef FP8
-%define PF_CFG 0                ; FP8 (BF16 dense): no gain (A/B 505 vs 504 ms decode, PF on vs off)
-%else
 %define PF_CFG 1
-%endif
 %endif
 
 ; PF_SET kernarg reg, kernarg offset, host h (imm / reg / mem): if on, write the
@@ -171,3 +167,138 @@ pf_build_tab:
     pop rbx
 %endif
     ret
+
+%ifdef PF_DUMP
+%define PF_DUMP_ALL     128         ; dump: all 40 layers if n <= PF_DUMP_ALL, else layer 39 only
+%define PF_DUMP_SIZE 0x14000000 ; 320 MiB: 40 x 128 rows or 10240 rows x 32 KiB
+
+section .rodata
+m_pf_dump:      db 'plasm_pf_dump.bin',0
+
+section .bss
+pf_bo:          resq 1          ; reserved
+pf_dump_bo:     resq 1          ; PF_DUMP BO
+pf_n:           resd 1          ; prompt tokens
+pf_p0:          resd 1          ; reserved
+section .text
+
+pf_init:
+    mov rdi,PF_DUMP_SIZE
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .fail
+    mov [pf_dump_bo],rax
+    ret
+.fail:
+    mov rdi,0xE0F1
+    jmp fatal
+
+; pf_dump_copy(rsi = src res_hc rows, edx = position of the first row, ecx = rows;
+; r14d = layer): copy -> dump BO row (n <= PF_DUMP_ALL: layer * n + pos, else layer 39: pos)
+pf_dump_copy:
+    mov eax,[pf_n]
+    cmp eax,PF_DUMP_ALL
+    jbe .all
+    cmp r14d,Q4_N_LAYER - 1
+    jne .ret
+    xor eax,eax
+.all:
+    imul eax,r14d
+    add edx,eax
+    shl rdx,15
+    add rdx,[pf_dump_bo]
+    ALLOC_KA r9
+    mov [r9+0x00],rdx
+    mov [r9+0x08],rsi
+    mov eax,ecx
+    shl eax,13
+    mov [r9+0x10],eax           ; dwords
+    shr eax,2                   ; work-items (4 dwords each)
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_COPY_F32
+    mov rsi,r9
+    mov edx,eax
+    mov ecx,256
+    xor r8d,r8d
+    mov r9d,1
+    jmp kfd_enqueue
+.ret:
+    ret
+
+; pf_dump_write: plasm_pf_dump.bin = u32 'PFD1', n, layers (40 or 1), 0; rows
+; [layers][n][8192] f32 (layer 39 only: [n][8192]); logits row 0 [Q4_N_VOCAB] f32;
+; blk.40 K, V cache [n][2][256] bf16 each
+pf_dump_write:
+    push rbx
+    push r12
+    mov edi,AT_FDCWD
+    lea rsi,[m_pf_dump]
+    mov edx,0x241               ; O_WRONLY | O_CREAT | O_TRUNC
+    mov r10d,0o644
+    mov eax,SYS_openat
+    syscall
+    mov ebx,eax                 ; fd
+    sub rsp,16
+    mov dword [rsp],0x31444650  ; 'PFD1'
+    mov eax,[pf_n]
+    mov [rsp+4],eax
+    mov ecx,1
+    cmp eax,PF_DUMP_ALL
+    ja .one
+    mov ecx,Q4_N_LAYER
+.one:
+    mov [rsp+8],ecx
+    mov dword [rsp+12],0
+    imul ecx,eax
+    mov r12d,ecx                ; rows
+    mov rsi,rsp
+    mov edx,16
+    call .wr
+    add rsp,16
+    mov rsi,[pf_dump_bo]
+    mov rdx,r12
+    shl rdx,15
+    call .wr
+    mov rsi,[g_state]
+    add rsi,ACT_LOGITS
+    mov edx,Q4_N_VOCAB * 4
+    call .wr
+    mov rsi,[g_state]           ; + blk.40 (MTP) K and V cache rows 0 .. n - 1 (bf16 [2][256])
+    add rsi,ST_KV_K + (10 << Q4_KV_SHIFT)
+    mov edx,[pf_n]
+    shl edx,10
+    call .wr
+    mov rsi,[g_state]
+    add rsi,ST_KV_V + (10 << Q4_KV_SHIFT)
+    mov edx,[pf_n]
+    shl edx,10
+    call .wr
+    mov edi,ebx
+    mov eax,SYS_close
+    syscall
+    pop r12
+    pop rbx
+    ret
+.wr:                            ; write rdx bytes at rsi to fd ebx
+    test rdx,rdx
+    jz .wr_ret
+    push rsi
+    push rdx
+    mov edi,ebx
+    cmp rdx,0x1000000
+    jbe .wr_n
+    mov edx,0x1000000
+.wr_n:
+    mov eax,SYS_write
+    syscall
+    pop rdx
+    pop rsi
+    test rax,rax
+    jle .wr_ret
+    add rsi,rax
+    sub rdx,rax
+    jmp .wr
+.wr_ret:
+    ret
+%endif
