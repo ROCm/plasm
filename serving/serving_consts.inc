@@ -24,6 +24,7 @@
 %ifndef KV_SWA_MAX_PAGES_DEFAULT
 %define KV_SWA_MAX_PAGES_DEFAULT ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 1)
 %endif
+%define KV_SWA_WINDOW_PAGES     (KV_SWA_WINDOW_DEFAULT / KV_PAGE_SIZE) ; 128 pages (2048 tokens)
 
 ; --- RadixAttention Constants ---
 %define RADIX_NULL              0xFFFFFFFF      ; sentinel index (u32)
@@ -37,7 +38,8 @@
 %define RADIX_NODE_VALID        1               ; bit 0: node is live in tree
 %define RADIX_NODE_PINNED_SYS   2               ; bit 1: permanently pinned (never evicted)
 %define RADIX_NODE_SWA_LIVE     4               ; bit 2: pid_swa is valid & retained
-%define RADIX_NODE_IN_LRU       8               ; bit 3: currently linked in intrusive LRU list
+%define RADIX_NODE_IN_LRU       8               ; bit 3: currently linked in intrusive full leaf LRU list
+%define RADIX_NODE_IN_SWA_LRU   16              ; bit 4: currently linked in intrusive SWA LRU list
 
 ; --- Chained Block Hash Constants (FNV-1a 64 + SplitMix64) ---
 %define RADIX_FNV_OFFSET        0xCBF29CE484222325
@@ -73,10 +75,10 @@ struc RadixNode
     .tok_arena_off:     resd 1      ; +0x1C index into tok_arena (64 bytes per node = u32[16])
     .lru_full_prev:     resd 1      ; +0x20 intrusive doubly-linked LRU prev (towards MRU head)
     .lru_full_next:     resd 1      ; +0x24 intrusive doubly-linked LRU next (towards LRU tail)
-    .lru_swa_prev:      resd 1      ; +0x28 intrusive doubly-linked SWA LRU prev (reserved)
-    .lru_swa_next:      resd 1      ; +0x2C intrusive doubly-linked SWA LRU next (reserved)
+    .lru_swa_prev:      resd 1      ; +0x28 intrusive doubly-linked SWA LRU prev (towards MRU head)
+    .lru_swa_next:      resd 1      ; +0x2C intrusive doubly-linked SWA LRU next (towards LRU tail)
     .last_access_step:  resq 1      ; +0x30 monotonic scheduler access counter
-    .flags:             resd 1      ; +0x38 bit0=VALID, bit1=PINNED_SYS, bit2=SWA_LIVE, bit3=IN_LRU
+    .flags:             resd 1      ; +0x38 bit0=VALID, bit1=PINNED_SYS, bit2=SWA_LIVE, bit3=IN_LRU, bit4=IN_SWA_LRU
     ._pad:              resd 1      ; +0x3C exact 64B cache line
 endstruc
 
@@ -119,7 +121,8 @@ struc RadixTree
     .stat_hits:         resq 1      ; +0x60 cumulative matched pages
     .stat_lookups:      resq 1      ; +0x68 cumulative queried pages
     .stat_evictions:    resq 1      ; +0x70 cumulative evicted nodes
-    ._pad:              resq 1      ; +0x78 padding to 128 bytes
+    .lru_swa_head:      resd 1      ; +0x78 MRU head of unpinned live-SWA nodes (RADIX_NULL if empty)
+    .lru_swa_tail:      resd 1      ; +0x7C LRU tail of unpinned live-SWA nodes (tombstone from here)
 endstruc
 
 %endif ; SERVING_CONSTS_INC

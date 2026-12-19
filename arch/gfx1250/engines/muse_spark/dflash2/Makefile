@@ -57,8 +57,11 @@ $(BUILD):
 ../build/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 	$(MAKE) -C .. build/kfd_mgpu.o
 
+PATCH_KDESC = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); b[48]=(b[48]&192)|((b[48]&63)//2); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
+
 $(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_strict.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@
+	nasm $(NASM_INC) $(STRICT_NASM_FLAGS) -Wall -Werror -I $(ROOT)/toolchain/isa -f bin $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/safetensors_dflash2.o: safetensors_dflash2.asm dflash2_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) $(NASM_ELF_FLAGS) $< -o $@

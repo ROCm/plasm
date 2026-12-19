@@ -16,12 +16,12 @@ LLVM_MC = shutil.which("llvm-mc") or (
 
 # (filename, extra_defines, expected_lds, expected_ka, expected_max_vgprs_g8)
 CASES = [
-    ("k_cb_qkvg_rope_paged_kv_fp8.asm", ["-DMS_SPX_TP4"], 0, 96, 48),
+    ("k_cb_qkvg_rope_paged_kv_fp8.asm", ["-DMS_SPX_TP4"], 0, 112, 64),
     ("k_cb_lamp_ag_postffn_tail_4wg_tp4.asm", ["-DMS_SPX_TP4"], 32, 176, 80),
     ("k_cb_gqa_splitkv_merge_bf16.asm", ["-DMS_SPX_TP4"], 0, 48, 80),
     ("k_cb_df_gqa_splitkv_merge_fp8.asm", ["-DMS_SPX_TP4"], 64, 48, 64),
     ("k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm", ["-DMS_SPX_TP4"], 256, 128, 192),
-    ("k_cb_qkvg_rope_paged_kv_fp8.asm", [], 0, 96, 48),
+    ("k_cb_qkvg_rope_paged_kv_fp8.asm", [], 0, 112, 64),
     ("k_cb_gqa_splitkv_merge_bf16.asm", [], 0, 48, 80),
     ("k_cb_df_gqa_splitkv_merge_fp8.asm", [], 32, 48, 64),
 ]

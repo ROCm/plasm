@@ -1567,13 +1567,13 @@ static int test_wave7_kernels(int only) {
         *(uint32_t *)(ka1 + 0x48) = M; *(uint32_t *)(ka1 + 0x4C) = N; *(uint32_t *)(ka1 + 0x50) = K;
         *(uint32_t *)(ka1 + 0x54) = N * (K / 2); *(uint32_t *)(ka1 + 0x58) = N * (K / 32);
         *(uint32_t *)(ka1 + 0x5C) = 0; *(uint64_t *)(ka1 + 0x60) = (uint64_t)meta;
-        kfd_mgpu_enqueue(0, k_gu[0], ka1, 1024 * 32, 32, 26624);
+        kfd_mgpu_enqueue(0, k_gu[0], ka1, 2560 * 32, 32, 26624);
 
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
         memcpy(ka2, ka1, 128);
         *(uint64_t *)(ka2 + 0x00) = (uint64_t)out2; *(uint64_t *)(ka2 + 0x08) = (uint64_t)sc2;
         *(uint64_t *)(ka2 + 0x40) = (uint64_t)el2;
-        kfd_mgpu_enqueue(0, k_gu[0], ka2, 1024 * 32, 32, 26624);
+        kfd_mgpu_enqueue(0, k_gu[0], ka2, 2560 * 32, 32, 26624);
         if (kfd_mgpu_sync_all() < 0) return 1;
 
         int errs = 0;
@@ -2888,8 +2888,8 @@ static int test_wave7_kernels(int only) {
             memset(sc2,  0x5A, (size_t)n_tiles * 16 * (N / 32));
             __sync_synchronize();
             kfd_mgpu_enqueue(0, k_gath[0], kg, 64 * 64, 64, 0);
-            kfd_mgpu_enqueue(0, k_gu[0], ka1, 1024 * 32, 32, 26624);
-            kfd_mgpu_enqueue(0, k_gu[0], ka2, 1024 * 32, 32, 26624);
+            kfd_mgpu_enqueue(0, k_gu[0], ka1, 2560 * 32, 32, 26624);
+            kfd_mgpu_enqueue(0, k_gu[0], ka2, 2560 * 32, 32, 26624);
             if (kfd_mgpu_sync_all() < 0) return 1;
             for (uint32_t t = 0; t < live; ++t) {
                 for (uint32_t r = 0; r < vr[t]; ++r) {
