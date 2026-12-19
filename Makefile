@@ -5,10 +5,13 @@
 #   make test-cpu   the tests that run on the CPU
 #   make gfx1151    gfx1151 port: translate the gfx1201 kernels and build the qwen4 engine
 #                   (ROCm LLVM >= 20; some kernels do not round-trip with newer LLVM)
+#   make gfx1100    RDNA3 port (gfx1100, gfx1101, gfx1102): translate the gfx1201 kernels and build the
+#                   qwen4 engine
 #   make clean
 #
 # Needs NASM >= 3.0 (baremetal), GNU binutils, gcc >= 14 (baremetal: -march=znver5), python3 with
-# numpy, and ROCm LLVM (llvm-mc, llvm-objdump, ld.lld) in $(LLVM) for gfx950, gfx1151 and gfx1250.
+# numpy, and ROCm LLVM (llvm-mc, llvm-objdump, ld.lld) in $(LLVM) for gfx950, gfx1100, gfx1151 and
+# gfx1250.
 
 LLVM ?= /opt/rocm/llvm/bin
 export LLVM
@@ -20,6 +23,7 @@ G1201 := arch/gfx1201
 G1030 := arch/gfx1030
 G1250 := arch/gfx1250
 G1151 := arch/gfx1151
+G1100 := arch/gfx1100
 G950  := arch/gfx950
 G942  := arch/gfx942
 G90A  := arch/gfx90a
@@ -31,12 +35,12 @@ else
 G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
 endif
 
-.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-serving verify-baremetal \
-        test-cpu gfx1151 clean
+.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 \
+        verify-serving verify-baremetal test-cpu gfx1151 gfx1100 clean
 
 all: verify
 
-verify: verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal
+verify: verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-gfx1100 verify-serving verify-baremetal
 
 verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
@@ -130,6 +134,13 @@ verify-gfx1151:
 	bash $(G1151)/tests/qwen4ctx/build_gpu_tests.sh
 	bash $(G1151)/tests/p1/build.sh
 
+verify-gfx1100:
+	bash $(G1100)/engines/qwen4ctx/build_qsa.sh
+	bash $(G1100)/engines/qwen4ctx/build_prefill.sh
+	bash $(G1100)/engines/qwen4ctx/pf_gemm/build_pf.sh
+	bash $(G1100)/tests/qwen4ctx/build_gpu_tests.sh
+	bash $(G1100)/tests/p1/build.sh
+
 verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
 
@@ -140,10 +151,18 @@ test-cpu:
 	$(MAKE) -C serving test
 	$(MAKE) -C baremetal test-gpuvm
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
+	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 
 gfx1151:
 	bash $(G1151)/translate/build_kernels.sh -o $(CURDIR)/$(G1151)/build/isa $(G1151)/translate/lists/*.txt
 	bash $(G1151)/tools/build_qwen4.sh
+
+# the qwen4 engine needs the qwen4_mtp3 and qwen4_other kernels (lists/*.txt also holds census-only lists)
+gfx1100:
+	bash $(G1100)/translate/build_kernels.sh -o $(CURDIR)/$(G1100)/build/isa \
+	     $(G1100)/translate/lists/qwen4_mtp3.txt $(G1100)/translate/lists/qwen4_other.txt
+	bash $(G1100)/engines/qwen4ctx/build_qsa.sh
+	bash $(G1100)/tools/build_qwen4.sh
 
 clean:
 	for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
@@ -173,3 +192,5 @@ clean:
 	$(MAKE) -C baremetal clean
 	rm -rf $(G1151)/engines/qwen4ctx/build $(G1151)/engines/qwen4ctx/build-prefill \
 	       $(G1151)/engines/qwen4ctx/pf_gemm/build $(G1151)/build $(G1151)/tests/p1/build
+	rm -rf $(G1100)/engines/qwen4ctx/build $(G1100)/engines/qwen4ctx/build-prefill \
+	       $(G1100)/engines/qwen4ctx/pf_gemm/build $(G1100)/build $(G1100)/tests/p1/build
