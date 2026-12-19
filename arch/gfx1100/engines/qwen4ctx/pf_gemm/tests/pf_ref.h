@@ -1,4 +1,4 @@
-// pf_ref.h - float64 references for the qwen4 prefill matrix kernels (pf_*), gfx1151 port.
+// pf_ref.h - float64 references for the qwen4 prefill matrix kernels (pf_*), gfx11.0 port.
 // Weight blocks are ggml's in-memory formats exactly as Plasm holds them after its load-time repack
 // (Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_XS; BF16; F32). Activations for the iu8 kernels are Plasm's
 // Q8_1 blocks {f32 d, f32 s, int8 q[32]} (40 B), produced by pf_quant_q8_1 (Plasm's f32 sequence).

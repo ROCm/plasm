@@ -1,4 +1,4 @@
-// qsa_rope.inc - shared LLVM-asm macros for the QSA kernels (gfx1151, wave32, all 32 lanes active).
+// qsa_rope.inc - shared LLVM-asm macros for the QSA kernels (gfx11.0, wave32, all 32 lanes active).
 // Lane-strided head layout: lane l owns dims l, l+32, l+64, ... so the rope pair (i, i+32), i = l, sits in
 // one lane and the RMSNorm partial sum is CUDA rms_norm_f32's with a 32-thread block (ggml-cuda/norm.cu).
 //

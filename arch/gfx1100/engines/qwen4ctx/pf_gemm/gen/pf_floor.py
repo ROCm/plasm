@@ -2,14 +2,14 @@
 """pf_floor.py - bytes, FLOPs, memory and compute floors of every prefill GEMM at C = 64/128/256/512, the
 expected fraction of floor from the generated code's instruction mix, and the GEMM-only prefill tok/s.
 
-Machine (gfx1151, Radeon 8060S): 256 GB/s LPDDR5X; 40 CUs x 2 SIMD32; WMMA 16x16x16 f16/bf16/iu8 =
+Reference model (gfx1100, RX 7900 XTX): 960 GB/s GDDR6; 96 CUs x 2 SIMD32; WMMA 16x16x16 f16/bf16/iu8 =
 512 FLOP/clk/CU (GPUOpen "How to accelerate AI applications on RDNA 3 using WMMA": FP16, BF16 and IU8 all
-512 FLOPS/clock/CU on RX 7900 XTX; one WMMA = 32 clocks of a SIMD), 2.9 GHz boost -> 59.4 TFLOP/s;
-VALU f32 FMA 40 x 2 x 32 x 2 FLOP x 2.9 GHz = 14.8 TFLOP/s (no dual issue).
+512 FLOPS/clock/CU on RX 7900 XTX; one WMMA = 32 clocks of a SIMD), 2.5 GHz -> 122.9 TFLOP/s;
+VALU f32 FMA 96 x 2 x 32 x 2 FLOP x 2.5 GHz = 30.7 TFLOP/s (no dual issue).
 Model: Plasm's in-memory formats for Unsloth UD-Q4_K_M rev 3260a77d (gguf_qwen4.asm repack).
 Efficiency model for compute-bound iu8/bf16 kernels: one SIMD issues WMMA (32 clk) and VALU (1 clk) serially;
 LDS and VMEM latency hidden by the 3-7 waves per SIMD; eff = 32*nWMMA / (32*nWMMA + nVALU + nSALU/2)
-counted in the generated chunk body (nT = TM version). Memory-bound kernels: 85% of 256 GB/s target.
+counted in the generated chunk body (nT = TM version). Memory-bound kernels: 85% of reference bandwidth.
 Attention, GDN, norms, HC mixes and the LM head are excluded."""
 
 import json
@@ -18,9 +18,9 @@ import re
 import sys
 from pathlib import Path
 
-BW = 256e9
-WMMA_PEAK = 40 * 512 * 2.9e9
-VALU_PEAK = 40 * 2 * 32 * 2 * 2.9e9
+BW = 960e9
+WMMA_PEAK = 96 * 512 * 2.5e9
+VALU_PEAK = 96 * 2 * 32 * 2 * 2.5e9
 MEM_EFF = 0.85
 BYTES = {
     "Q4_0": 18 / 32,

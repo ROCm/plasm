@@ -1,4 +1,4 @@
-// arch/gfx1100/engines/qwen4ctx/qsa_topk.s - QSA top-512 block selection per query row (gfx1151), llama.cpp's set.
+// arch/gfx1100/engines/qwen4ctx/qsa_topk.s - QSA top-512 block selection per query row (gfx11.0), llama.cpp's set.
 //
 // One workgroup of 1024 threads (32 waves) per row b; row position r = pos0 + b, nv = (r + 1) >> 2 visible
 // blocks, scores f32 from k_qsa_score (c < nv finite >= +0). Output row (QSA_SEL_STRIDE 4096 B):

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""pfgen.py - generator for the qwen4 chunked-prefill matrix kernels on gfx1151 (RDNA 3.5, wave32).
+"""pfgen.py - generator for the qwen4 chunked-prefill matrix kernels on RDNA3 (gfx11.0, wave32).
 
 Writes LLVM AMDGPU assembly (llvm-mc -mcpu=gfx1100) for every pf_* kernel and a manifest
 (pf_manifest.json) with each kernel's kernarg layout, grid, block, LDS and register budget.
-The same .s text is what pfemu.py interprets in the CPU tests, so the emulated program and the
-assembled program are one text.
+pfemu.py interprets the same .s input as llvm-mc. The native build then applies the gfx11.0
+entry moves, descriptor padding and any required TRANS-use waits to the expanded assembly.
 
 Math (all iu8 kernels): Y[m][n] = sum_blocks dx[m,b] * dw[n,b] * sum_k qx[m,k] * qw[k,n]  (+ min terms)
   - activations: Plasm's Q8_1 blocks {f32 d, f32 s = d*sum(q), int8 q[32]} (40 B / 32 values), the

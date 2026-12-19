@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""gen_pf.py - generate the chunked-prefill kernels (gfx1151 LLVM AMDGPU assembly).
+"""gen_pf.py - generate the chunked-prefill kernels (gfx11.0 LLVM AMDGPU assembly).
 
 Usage: python3 -I gen_pf.py <out_dir>
-Writes one <name>.s per kernel. The generated .s files are committed next to this script, so a box
-build needs only llvm-mc, ld.lld and arch/gfx1100/tools/mkblob.py (build_prefill.sh).
+Writes one <name>.s per kernel. build_prefill.sh checks these against the committed files
+before applying the shared gfx11.0 rules to the expanded LLVM assembly.
 
 Kernels (shapes are Qwen4-35B-A3B constants; one prefill chunk = n <= PF_C rows):
   pf_gdn_scan         gated delta rule over n tokens, 32 v-heads x 128 x 128 f32 state held in VGPRs
@@ -21,13 +21,11 @@ not apply. In f32 the WY form costs ~11 MFLOP per head per 64 tokens (K K^T, Q K
 W S0, Q S0, masked P V, K^T V) = ~172 KFLOP per head-token, against 65 KFLOP (4 x 128 x 128) for the
 recurrence. The recurrence's time dependency is hidden by 4096 independent state columns (32 heads x
 128), and the state is read and written once per chunk either way. Per token per layer: ~470 VALU
-instructions per wave x 128 waves -> ~0.32 us on 40 CUs at 2.9 GHz, against a 0.24 us bandwidth
-floor (53.5 KB of rows + 8 KB of state per token at PF_C = 512): VALU-bound, ~65% of the floor.
+instructions per wave x 128 waves, 53.5 KB of rows + 8 KB of state per token at PF_C = 512.
 
-Every kernel: wave32, kernarg pointer in s[0:1], workgroup id x in s2 (Plasm's dispatch ABI),
-FP32 denormals kept and IEEE mode off (Plasm's descriptor bits). gfx1151 hazards: data dependencies
-are interlocked (isa-map.tsv hz_data_dep); the only rule these kernels can hit is the VOPD operand
-parity rule (hz_vopd_interlock), which check_vopd() enforces on the generated text.
+Every kernel: wave32, kernarg pointer in s[0:1], workgroup id X in s2 after the entry move,
+FP32 denormals kept and IEEE mode off. check_vopd() enforces operand parity on the generated
+text (isa-map.tsv hz_vopd_interlock). The build inserts TRANS-use waits and pads the user SGPRs.
 """
 
 import os

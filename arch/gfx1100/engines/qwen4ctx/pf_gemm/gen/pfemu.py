@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""pfemu.py - CPU interpreter for the gfx1151 assembly subset that pfgen.py emits (wave32).
+"""pfemu.py - CPU interpreter for the gfx11.0 assembly subset that pfgen.py emits (wave32).
 
-It runs the same .s text that llvm-mc assembles. It is a functional model, not a timing model; it
+It runs the generated .s before SGPR padding and entry moves. It is a functional model, not a timing model; it
 also checks the rules a functional model can see:
   - every VGPR/SGPR index below the kernel's .amdhsa_next_free_vgpr / _sgpr;
   - global and LDS accesses in bounds and naturally aligned (b32: 4, b64: 8, b128: 16, 2addr: per element);

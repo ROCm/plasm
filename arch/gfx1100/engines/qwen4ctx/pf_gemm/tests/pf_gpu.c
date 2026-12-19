@@ -1,12 +1,12 @@
-// pf_gpu.c - GPU harness for the pf_* prefill kernels on a Halo (gfx1151), through the runtime's kfd.o
+// pf_gpu.c - GPU harness for the pf_* prefill kernels on gfx11.0, through the runtime's kfd.o
 // (arch/gfx1100/runtime/kfd.asm: kfd_init/kfd_alloc/kfd_enqueue/kfd_sync, the same calls the engine makes).
 // For each kernel: random inputs in Plasm's in-memory formats, the full grid at C = CMAX and at a
 // partial C, outputs compared with the float64 references (pf_ref.c), untouched outputs checked,
 // then timing (back-to-back dispatches) against the memory and WMMA floors.
 //
-// Build (on the Strix Halo, or on any x86-64 Linux for a compile check only), from pf_gemm/:
+// Build (on x86-64 Linux; requires a GPU only to run), from pf_gemm/:
 //   ./build_pf.sh                    # kernels -> build/bin/*.bin, build/src/pf_kernels.h
-//   nasm -w-reloc-rel -w-reloc-abs -f elf64 -I ../../../../runtime/ ../../../../runtime/kfd.asm -o build/kfd.o
+//   nasm -w-reloc-rel -w-reloc-abs -f elf64 -I ../../../runtime/ ../../../runtime/kfd.asm -o build/kfd.o
 //   gcc -O2 -no-pie -I build/src -I tests tests/pf_gpu.c tests/pf_ref.c build/kfd.o -lm -o build/pf_gpu
 // Run: flock /tmp/qwen4-gpu.lock build/pf_gpu build/bin [name-substring ...] [--time N] [--plant]
 // Exit 0 only if every selected kernel passes (and, with --plant, every planted failure is caught).
@@ -37,12 +37,15 @@ extern int64_t kfd_sync(void);
 static const char *g_bindir;
 static uint64_t g_code, g_code_end, g_code_cur, g_ka, g_ka_cur;
 static int g_time = 0, g_plant = 0;
-static const double BW = 256e9, PEAK = 40.0 * 512 * 2.9e9;
+static const double BW = 960e9, PEAK = 96.0 * 512 * 2.5e9;
 
 static uint8_t *P(uint64_t va) { return (uint8_t *)(uintptr_t)va; }
 
 static uint64_t gpu_alloc(size_t n) {
-    uint64_t v = kfd_alloc((n + 4095) & ~(size_t)4095, VRAM_PUB);
+    // On a dGPU each uncached VRAM read in the float64 reference crosses PCIe. Keep VRAM for timing
+    // and use cached GTT for correctness checks (Linux a05103f5 amdgpu_ttm.c:668-678,1219-1222).
+    uint64_t flags = g_time ? VRAM_PUB : (KFD_MEM_GTT | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC);
+    uint64_t v = kfd_alloc((n + 4095) & ~(size_t)4095, flags);
     if (!v) { fprintf(stderr, "kfd_alloc %zu failed\n", n); exit(2); }
     return v;
 }
@@ -413,9 +416,9 @@ static int test_moe(const pf_kernel *gu, const pf_kernel *dn, int C) {
         double touched = 1 - pow(1 - 8.0 / 256, C);
         double bgu = touched * 256 * 1024 * grb + (double)C * K / 32 * 40 + C * 8 * 640.0;
         double bdn = touched * 256 * 2048 * drb + C * 8 * 640.0 + C * 8 * 2048 * 4.0;
-        printf("  time: group %.1f us; gate/up %.1f us = %.1f GB/s (%.0f%% of 256); down %.1f us = %.1f GB/s (%.0f%%);"
-               " combine %.1f us\n", us_g, us_gu, bgu / us_gu / 1e3, 100 * bgu / us_gu / 1e3 / 256, us_dn,
-               bdn / us_dn / 1e3, 100 * bdn / us_dn / 1e3 / 256, us_c);
+        printf("  time: group %.1f us; gate/up %.1f us = %.1f GB/s (%.0f%% of RX 7900 XTX); down %.1f us = %.1f GB/s (%.0f%%);"
+               " combine %.1f us\n", us_g, us_gu, bgu / us_gu / 1e3, 1e8 * bgu / us_gu / BW, us_dn,
+               bdn / us_dn / 1e3, 1e8 * bdn / us_dn / BW, us_c);
     }
     free(rei); free(rst); free(rts); free(rsw); free(G); free(U); free(GB); free(UB); free(xg); free(R); free(B);
     return ok;
@@ -476,8 +479,8 @@ int main(int argc, char **argv) {
                 int r = (k->kind == 1 ? test_dense : test_bf16)(k, code, Cs[ci], &us, &by, &fl);
                 ok &= r;
                 if (g_time && ci == 0)
-                    printf("  time C %d: %.1f us; %.1f GB/s (%.0f%% of 256); %.2f TFLOP/s (%.0f%% of 59.4); floor %.1f us\n",
-                           Cs[ci], us, by / us / 1e3, 100 * by / us / 1e3 / 256, fl / us / 1e6, 100 * fl / us / 1e6 / 59.4,
+                    printf("  time C %d: %.1f us; %.1f GB/s (%.0f%%); %.2f TFLOP/s (%.0f%%); RX 7900 XTX floor %.1f us\n",
+                           Cs[ci], us, by / us / 1e3, 1e8 * by / us / BW, fl / us / 1e6, 1e8 * fl / us / PEAK,
                            fmax(by / BW, fl / PEAK) * 1e6);
             }
         } else if (k->kind == 4) {

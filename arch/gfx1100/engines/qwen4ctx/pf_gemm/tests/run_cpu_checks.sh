@@ -1,6 +1,6 @@
 #!/bin/bash
 # run_cpu_checks.sh - every CPU-side check of the pf_gemm kernels (any x86-64 Linux; no GPU).
-#   1. build_pf.sh: generate, assemble (llvm-mc gfx1151), objdump decode check, mkblob, register/LDS budget
+#   1. build_pf.sh: generate, assemble (llvm-mc gfx1100), mkblob, verify gfx1100/1101/1102, register/LDS budget
 #   2. pf_selftest: float64 references == llama.cpp's own dequantize_row_* (needs GGML_DIR with ggml-quants.c
 #      and ggml-common.h of llama.cpp 3a4d3041), Q8_1 and grouping invariants, planted failures caught
 #   3. pf_gpu compile check against the runtime's kfd.o
@@ -19,11 +19,24 @@ gcc -O2 -shared -fPIC tests/pf_ref.c -lm -o build/libpfref.so
 "$NASM" -w-reloc-rel -w-reloc-abs -f elf64 -I ../../../runtime/ ../../../runtime/kfd.asm -o build/kfd.o
 gcc -O2 -Wall -no-pie -I build/src -I tests tests/pf_gpu.c tests/pf_ref.c build/kfd.o -lm -o build/pf_gpu
 python3 -I -c 'import json; print("\n".join(sorted(json.load(open("build/src/pf_manifest.json")))))' > build/klist
+grep -q . build/klist || { echo "empty kernel manifest" >&2; exit 1; }
 for mode in "" "--rev" "--plant --quick"; do
   tag=$(echo "x$mode" | tr -d ' -')
-  xargs -P "${JOBS:-7}" -I{} sh -c "python3 -I tests/emu_test.py build build/libpfref.so {} $mode > build/emu_${tag}_{}.log 2>&1 || true" < build/klist
-  cat build/emu_${tag}_*.log | grep -E 'PASS|FAIL|CAUGHT|MISSED|ERROR' | grep -v 'ALL ' | sort > build/emu_${tag}.txt
-  echo "emu $mode: $(grep -cE ' (PASS|PLANT CAUGHT) ' build/emu_${tag}.txt) ok / $(wc -l < build/emu_${tag}.txt)"
+  summary=build/emu_${tag}.txt
+  expected=PASS
+  if [[ $mode == --plant* ]]; then expected="PLANT CAUGHT"; fi
+  read -ra flags <<< "$mode"
+  xargs -P "${JOBS:-7}" -I{} sh -c '
+    log=$1; expected=$2; shift 2
+    if ! python3 -I tests/emu_test.py build build/libpfref.so "$@" > "$log" 2>&1 ||
+       ! grep -E "^$1 +$expected " "$log"; then
+      echo "expected $1 $expected in $log" >&2
+      cat "$log" >&2
+      exit 1
+    fi
+  ' sh "build/emu_${tag}_{}.log" "$expected" {} "${flags[@]}" < build/klist | LC_ALL=C sort > "$summary"
+  cut -d' ' -f1 "$summary" | diff -u build/klist -
+  echo "emu $mode: $(wc -l < "$summary") ok / $(wc -l < build/klist)"
 done
 python3 -I gen/pf_floor.py build/src > build/floor.txt
 echo CPU CHECKS DONE

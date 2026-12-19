@@ -1,4 +1,4 @@
-// arch/gfx1100/engines/qwen4ctx/qsa_score.s - QSA indexer scoring of pooled blocks for 1..8 query rows (gfx1151).
+// arch/gfx1100/engines/qwen4ctx/qsa_score.s - QSA indexer scoring of pooled blocks for 1..8 query rows (gfx11.0).
 //
 // llama.cpp v1.1.1 (1579b025) ggml_lightning_indexer as qwen4exp's build_qsa_sel calls it, for rows
 // b = 0..nrows-1 at positions r = pos0 + b, over pooled blocks c = 0 .. nv_max-1:
@@ -13,8 +13,7 @@
 // loads its 256 B key once (16 x global_load_b128, the wave's 32 keys are 8 KiB contiguous) into 64 VGPRs and
 // applies it to every row. q is wave-uniform, so it comes through the scalar cache (s_load_b256, 8 dims x 4
 // heads per step, double-buffered in SGPRs) instead of LDS: same broadcast, no LDS and no ds waits.
-// Per row a wave issues 512 v_fma_mix_f32 (4 independent head chains) for 32 keys = 8 KiB of keys: compute
-// stays below the 256 GB/s memory floor up to ~14 rows, so the kernel is bound by the key bytes.
+// Per row a wave issues 512 v_fma_mix_f32 (4 independent head chains) for 32 keys = 8 KiB of keys.
 //
 // Kernarg (KA_SC_*, 40 B):
 //   +0x00 u64 iq        +0x08 u64 ip        +0x10 u64 scores (f32 [rows][stride])
