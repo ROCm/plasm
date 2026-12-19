@@ -973,8 +973,46 @@ sched_build_batch:
     call    radix_match_prefix
     mov     r14d, eax                       ; hit_pages
 
+    ; Hybrid SWA window guard: ensure every trailing page in [max(0, hit-129) .. hit-1]
+    ; has a live pid_swa (!= RADIX_NULL). Only triggers when interior nodes had pid_swa
+    ; stripped in Split-KV mode; zero-cost fast-path when all trailing SWA pages are live.
+.swa_guard_lp:
     test    r14d, r14d
     jz      .admit_done_match
+    xor     ecx, ecx
+    cmp     r14d, KV_SWA_MAX_PAGES_DEFAULT
+    jbe     .swa_g_scan
+    lea     ecx, [r14d - KV_SWA_MAX_PAGES_DEFAULT]
+.swa_g_scan:
+    mov     rdx, [rsp + 0x18]               ; out_swa_pages
+.swa_g_inner:
+    cmp     ecx, r14d
+    jae     .swa_guard_ok
+    cmp     dword [rdx + rcx*4], RADIX_NULL
+    je      .swa_g_backoff
+    inc     ecx
+    jmp     .swa_g_inner
+.swa_g_backoff:
+    mov     eax, r14d
+    sub     eax, ecx                        ; steps = old_hit - q
+    mov     r14d, ecx                       ; new hit_pages = q
+    mov     r8d, [rsp + 0x08]               ; last_node
+    mov     r9, [r12 + Scheduler.radix]
+    mov     r9, [r9 + RadixTree.nodes]
+.swa_g_up:
+    test    eax, eax
+    jz      .swa_g_up_done
+    cmp     r8d, RADIX_NULL
+    je      .swa_g_up_done
+    mov     r10, r8
+    shl     r10, 6
+    mov     r8d, [r9 + r10 + RadixNode.parent_idx]
+    dec     eax
+    jmp     .swa_g_up
+.swa_g_up_done:
+    mov     [rsp + 0x08], r8d
+    jmp     .swa_guard_lp
+.swa_guard_ok:
 
     ; Retain every matched full/swa page for this request's own uniform refcount!
     xor     r15d, r15d                      ; p = 0

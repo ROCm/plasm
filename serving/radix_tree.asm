@@ -842,6 +842,75 @@ radix_insert_resume:
     jmp     .ins_loop
 
 .done:
+    ; Split-KV O(chunk) SWA stripping: only when swa_pool.num_pages < full_pool.num_pages
+    ; and n_pages > 512. Walks parent_idx 512 hops from leaf r14d to page n_pages - 513,
+    ; then strips pid_swa on newly rolled-out single-branch unpinned interior nodes
+    ; (up to 256 nodes, stopping early once an already-stripped node is reached).
+    mov     rax, [r12 + RadixTree.swa_pool]
+    test    rax, rax
+    jz      .done_ret
+    mov     rcx, [r12 + RadixTree.full_pool]
+    test    rcx, rcx
+    jz      .done_ret
+    mov     edx, [rax + KvPool.num_pages]
+    cmp     edx, [rcx + KvPool.num_pages]
+    jae     .done_ret
+    mov     r8, [rsp + 0x08]                ; swa_pages
+    test    r8, r8
+    jz      .done_ret
+    mov     ebx, [rsp + 0x18]               ; n_pages
+    cmp     ebx, 512
+    jbe     .done_ret
+
+    ; Walk 512 parent_idx hops from leaf r14d (page n_pages-1) -> node(n_pages-513)
+    mov     r15d, r14d                      ; cur_node
+    mov     ecx, 512
+    mov     rdx, [r12 + RadixTree.nodes]
+    mov     eax, [r12 + RadixTree.max_nodes]
+.strip_walk:
+    cmp     r15d, eax
+    jae     .done_ret                       ; includes RADIX_NULL
+    mov     rbp, r15
+    shl     rbp, 6
+    mov     r15d, [rdx + rbp + RadixNode.parent_idx]
+    dec     ecx
+    jnz     .strip_walk
+
+    sub     ebx, 513                        ; q = n_pages - 513 (first strip candidate)
+    xor     r13d, r13d                      ; q_min = max(0, q - 255)
+    cmp     ebx, 255
+    jbe     .strip_lp
+    lea     r13d, [ebx - 255]
+.strip_lp:
+    cmp     ebx, r13d
+    jl      .done_ret
+    cmp     r15d, [r12 + RadixTree.max_nodes]
+    jae     .done_ret
+    mov     rbp, r15
+    shl     rbp, 6
+    add     rbp, [r12 + RadixTree.nodes]
+    mov     r15d, [rbp + RadixNode.parent_idx]
+    cmp     dword [r8 + rbx*4], RADIX_NULL
+    jne     .strip_nx
+    test    dword [rbp + RadixNode.flags], RADIX_NODE_VALID
+    jz      .strip_nx
+    mov     esi, [rbp + RadixNode.pid_swa]
+    cmp     esi, RADIX_NULL
+    je      .done_ret                       ; already stripped -> stop early!
+    cmp     dword [rbp + RadixNode.ref_cnt], 0
+    jne     .strip_nx
+    cmp     dword [rbp + RadixNode.child_cnt], 1
+    jne     .strip_nx
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    and     dword [rbp + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
+    mov     rdi, [r12 + RadixTree.swa_pool]
+    call    kv_pool_release
+    mov     r8, [rsp + 0x08]                ; reload caller-saved r8 = swa_pages
+.strip_nx:
+    dec     ebx
+    jmp     .strip_lp
+
+.done_ret:
     mov     eax, r14d
     add     rsp, 56
     pop     r15
