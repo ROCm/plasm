@@ -5489,6 +5489,11 @@ run_cb_server:
     cmp dword [cb_active],1
     jne .pf_df_set
     mov eax,[g_df_enabled]
+%if Q4_MAX_SLOTS == 1
+    test eax,eax
+    jz .pf_df_set
+    mov dword [rbp+CBSlot.mtp_valid],0
+%endif
 .pf_df_set:
     mov [rbp+CBSlot.df_valid],eax
     jmp .cb_sched_loop

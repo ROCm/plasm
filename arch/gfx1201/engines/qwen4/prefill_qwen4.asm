@@ -843,7 +843,11 @@ pf_qsa_groups:
     lea eax,[r11d+eax]
     shr eax,2                               ; nv_max
     cmp eax,QSA_DENSE_NV
+%ifdef PF_QSA_SPLITK
+    jbe .splitk_attn
+%else
     jbe .next
+%endif
     ; d. scores + top-k (some row of the group is sparse) -> write sel into ACT_QSA_SEL[r10..r10+nr-1]
     push rax
     PF_KA r9
@@ -885,13 +889,65 @@ pf_qsa_groups:
     mov edx,ecx
     shl edx,10
     ENQM KSLOT_QSA_TOPK, 1024, 17920, 1
+%ifdef PF_QSA_SPLITK
+.splitk_attn:
+    ; Row-major split-K gathered attention + combine per 64-row group (optimal on gfx1151 APU GTT/4KB pages:
+    ; keeps both interleaved KV heads g=0,1 of 1..2 adjacent rows hot together in L2/MALL without TLB thrashing).
+    mov r10d,[rsp+8]
+    lea r11d,[r13d+r10d]
+    PF_KA r9
+    mov eax,r10d
+    shl eax,14                              ; r10 * PFS_ATTN_Q (16384)
+    lea rdx,[rbp+PFA_ATTN_Q+rax]
+    mov [r9+KA_AT_Q],rdx
+    mov rdx,CTX_K_OFF
+    add rdx,r14
+    mov [r9+KA_AT_K_CACHE],rdx
+    mov rdx,CTX_V_OFF
+    add rdx,r14
+    mov [r9+KA_AT_V_CACHE],rdx
+    mov eax,r10d
+    shl eax,12                              ; r10 * QSA_SEL_STRIDE (4096)
+    lea rdx,[rbx+ACT_QSA_SEL+rax]
+    mov [r9+KA_AT_SEL],rdx
+    lea rdx,[rbx+ACT_QSA_PART_O]
+    mov [r9+KA_AT_PART_O],rdx
+    lea rdx,[rbx+ACT_QSA_PART_ML]
+    mov [r9+KA_AT_PART_ML],rdx
+    mov [r9+KA_AT_POS0],r11d
+    mov ecx,[rsp+12]
+    mov [r9+KA_AT_NROWS],ecx
+    mov dword [r9+KA_AT_SCALE],Q4_ATTN_SCALE_F32
+    mov dword [r9+KA_AT_SCALE+4],0
+    imul edx,ecx,(2*QSA_NCH*256)
+    ENQM KSLOT_QSA_ATTN, 256, 0, 1
+    mov r10d,[rsp+8]
+    lea r11d,[r13d+r10d]
+    PF_KA r9
+    mov eax,r10d
+    shl eax,14                              ; r10 * PFS_ATTN_OUT (= PFS_ATTN_GATE)
+    lea rdx,[rbp+PFA_ATTN_OUT+rax]
+    mov [r9+KA_CB_OUT],rdx
+    lea rdx,[rbp+PFA_ATTN_GATE+rax]
+    mov [r9+KA_CB_GATE],rdx
+    lea rdx,[rbx+ACT_QSA_PART_O]
+    mov [r9+KA_CB_PART_O],rdx
+    lea rdx,[rbx+ACT_QSA_PART_ML]
+    mov [r9+KA_CB_PART_ML],rdx
+    mov [r9+KA_CB_POS0],r11d
+    mov ecx,[rsp+12]
+    mov [r9+KA_CB_NROWS],ecx
+    imul edx,ecx,(16*32)
+    ENQM KSLOT_QSA_COMBINE, 32, 0, 1
+%endif
 .next:
     mov eax,[rsp+12]
     add [rsp+8],eax
     jmp .grp
 .run_attn_pf:
+%ifndef PF_QSA_SPLITK
     ; ONE non-split-K KV-head-major launch for ALL r12d rows -> PFA_ATTN_OUT directly!
-    ; Eliminates 2.77 GB/chunk part_o writes/reads + k_qsa_combine, keeps 33.5 MB KV head MALL-resident!
+    ; Eliminates 2.77 GB/chunk part_o writes/reads + k_qsa_combine, keeps 33.5 MB KV head MALL-resident on R9700!
     PF_KA r9
     lea rdx,[rbp+PFA_ATTN_OUT]
     mov [r9+KA_APF_OUT],rdx
@@ -914,6 +970,7 @@ pf_qsa_groups:
     mov edx,r12d
     shl edx,9                               ; r12d * 2 * 256
     ENQM KSLOT_QSA_ATTN_PF, 256, 0, 1
+%endif
 .done:
     add rsp,16
     pop r15
@@ -1532,10 +1589,14 @@ qwen4_prefill_chunk:
 %assign _d (_d + 1)
 %endrep
 .no_copy:
-    ; 5. blk.40 MTP KV for the rows that have a next token (skipped in non-CB builds when DFlash2 is active)
+    ; 5. blk.40 MTP KV for the rows that have a next token
+    ;    Skipped when DFlash2 is active and MTP cannot run (non-CB, or single-slot CB MAX_SLOTS==1).
     cmp dword [pf_m],0
     je .no_mtp
 %ifndef SERVE_CB
+    cmp dword [g_df_enabled],0
+    jne .no_mtp
+%elif Q4_MAX_SLOTS == 1
     cmp dword [g_df_enabled],0
     jne .no_mtp
 %endif
