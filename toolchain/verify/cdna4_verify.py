@@ -132,12 +132,12 @@ k:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mcpu", choices=("gfx950", "gfx942", "gfx1030"), default="gfx950")
+    ap.add_argument("--mcpu", choices=("gfx950", "gfx942", "gfx90a", "gfx1030"), default="gfx950")
     ap.add_argument("--tests", type=Path)
     ap.add_argument("--inc", type=Path)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
-    stem = {"gfx1030": "rdna2_gfx1030", "gfx942": "cdna3_gfx942"}.get(a.mcpu, "cdna4_gfx950")
+    stem = {"gfx1030": "rdna2_gfx1030", "gfx942": "cdna3_gfx942", "gfx90a": "cdna2_gfx90a"}.get(a.mcpu, "cdna4_gfx950")
     inc = a.inc.resolve() if a.inc else HERE / "isa" / f"{stem}.inc"
     tests = a.tests or HERE / "isa" / "tests" / ("rdna2_gfx1030_tests.asm" if a.mcpu == "gfx1030" else "cdna4_gfx950_tests.asm")
 
