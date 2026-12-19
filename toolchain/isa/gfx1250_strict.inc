@@ -18,9 +18,23 @@
 %include "rdna4_gfx12.inc"
 
 ; --- 64-byte HSA kernel_descriptor_t (gfx1250-strict / Wave32) ---
-; Same layout as RDNA4_KERNEL_DESC (entry_off=256, Wave32, 320 KiB max LDS).
+; Same layout as RDNA4_KERNEL_DESC (entry_off=256, Wave32, 320 KiB max LDS), except
+; COMPUTE_PGM_RSRC1[5:0]: gfx1250 allocates VGPRs in blocks of 16 (llvm-mc
+; --mcpu=gfx1250 encodes 96 -> 5, 256 -> 15, 1024 -> 63), not gfx12's 8. Encoding
+; (vgprs-1)/8 here reserved twice the VGPRs: half the occupancy, and 1024-thread
+; workgroups that could never be scheduled.
 %macro GFX1250_KERNEL_DESC 6
-    RDNA4_KERNEL_DESC %1, %2, %3, %4, %5, %6
+    dd (%3)                                 ; +0x00: group_segment_fixed_size (LDS)
+    dd 0                                    ; +0x04: private_segment_fixed_size
+    dd (%2)                                 ; +0x08: kernarg_size
+    dd 0                                    ; +0x0C: reserved
+    dq (%1)                                 ; +0x10: kernel_code_entry_byte_offset
+    times 20 db 0                           ; +0x18..+0x2B: reserved
+    dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3
+    dd (0xE00F0000 | (((%4) - 1) / 16))     ; +0x30: compute_pgm_rsrc1 (VGPR granule 16)
+    dd (0x00000004 | (%6))                  ; +0x34: compute_pgm_rsrc2
+    dw 0x0408                               ; +0x38: kernel_code_properties (kernarg+wave32)
+    times 6 db 0                            ; +0x3A..+0x3F: reserved
 %endmacro
 
 ; ============================================================================
