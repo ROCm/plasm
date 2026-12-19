@@ -24,6 +24,7 @@ plasm_http_listen_tcp:
 plasm_sys_epoll_create1:
 plasm_sys_epoll_ctl:
 plasm_sys_close:
+muse_cb_print_v16_stats:
 muse_print_dec:
 muse_print_str:
 sv_defer_flush:

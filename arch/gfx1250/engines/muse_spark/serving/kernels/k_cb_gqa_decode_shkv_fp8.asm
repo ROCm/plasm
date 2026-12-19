@@ -61,6 +61,10 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+
+%macro R4_S_CSELECT_B32 3           ; sdst, ssrc0 (SCC==1), ssrc1 (SCC==0) (op=0x30)
+    dd (0x98000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
 ; ---- begin inlined p7r_isa.inc ----
 ; p7r_isa.inc — gfx1250 encodings used by the P7R CB attention prototypes (Agent P).
 ; All derived from llvm-mc -mcpu=gfx1250 -show-encoding (llvm-mc -mcpu=gfx1250 -show-encoding).
@@ -407,10 +411,19 @@ bits 64
 .ci_p_%1:
     R4_S_CMP_GE_U32      101, R_IMM(4)
     R4_S_CBRANCH_SCC1    .ci_done_%1
+    ; Clamp RADIX_NULL (0xFFFFFFFF) -> 0 before page_id * stride / XOR 0x80000000
+    R4_S_CMP_EQ_U32      44, R_NEG(1)
+    R4_S_CSELECT_B32     44, R_IMM(0), 44
+    R4_S_CMP_EQ_U32      45, R_NEG(1)
+    R4_S_CSELECT_B32     45, R_IMM(0), 45
     R4_S_MUL_I32         46, 44, 25                 ; scale page offsets
     R4_S_MUL_I32         50, 45, 25
     R4_S_MUL_I32         44, 44, 41                 ; KV page byte offsets
     R4_S_MUL_I32         45, 45, 41
+    ; Bias-cancel bit 31 for signed 32-bit GLOBAL_LOAD vaddr (paired with +0x80000000 on k_pool/v_pool)
+    R4_S_MOV_B32_LIT     30, 0x80000000
+    R4_S_XOR_B32         44, 44, 30
+    R4_S_XOR_B32         45, 45, 30
     R4_S_ADD_CO_U32      30, 24, R_IMM(16)
 %ifdef P7X_FA
 %if P7X_T == 1
@@ -669,6 +682,12 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   65, 65, R_IMM(0)
     R4_S_ADD_CO_U32      66, 66, 30
     R4_S_ADD_CO_CI_U32   67, 67, R_IMM(0)
+    ; Bias k_pool/v_pool by +2 GiB so signed 32-bit vaddr XOR 0x80000000 covers [0..4 GiB)
+    R4_S_MOV_B32_LIT     30, 0x80000000
+    R4_S_ADD_CO_U32      8,  8,  30
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, 30
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
     ; ---- per-wave tile ----
     R4_S_MOV_B32         97, R_IMM(1)                ; active

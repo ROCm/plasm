@@ -1081,7 +1081,11 @@ df_init:
     jne .ok_ret
     mov edi,r12d
     call df_quant_all_weights
+    test rax,rax
+    js .ret
     call df_ensure_lm_fp8
+    test rax,rax
+    js .ret
 .ok_ret:
     xor eax,eax
     jmp .ret
@@ -1186,7 +1190,7 @@ df_quant_mat_fp8:
     pop rbx
     ret
 
-; df_quant_all_weights(edi = n_gpus) -> void
+; df_quant_all_weights(edi = n_gpus) -> rax (0 ok/no-op, KFD_ERR_WAIT_TIMEOUT on sync failure)
 ; Quantizes fc + all 5 layers' 6 GEMM weight matrices BF16 -> OCP FP8 E4M3 on all GPUs.
 df_quant_all_weights:
     push rbx
@@ -1199,11 +1203,11 @@ df_quant_all_weights:
     mov r12d,edi                ; n_gpus
     ; Require quant kernel, fp8 WMMA GEMM kernel, AND bf16_to_fp8 kernel
     cmp qword [g_df_kern_va + DF_KID_QUANT_BF16_TO_FP8 * 8],0
-    je .done
+    je .done_ok
     cmp qword [g_df_kern_va + DF_KID_GEMM_FP8_N128_TDM_SIG * 8],0
-    je .done
+    je .done_ok
     cmp qword [g_df_kern_va + DF_KID_BF16_TO_FP8 * 8],0
-    je .done
+    je .done_ok
 
     ; Zero tables
     lea rdi,[g_df_fc_fp8]
@@ -1322,6 +1326,18 @@ df_quant_all_weights:
 
 .q_sync:
     call kfd_mgpu_sync_all
+    test rax,rax
+    js .err_wait
+.done_ok:
+    xor eax,eax
+    jmp .done
+.err_wait:
+    ; Do not expose uncompleted FP8 weight pointers (and do not reuse/free VRAM buffers)
+    lea rdi,[g_df_fc_fp8]
+    xor eax,eax
+    mov ecx,(DF_MAX_GPUS * 5 + DF_MAX_GPUS * DF_N_LAYER * 12)
+    rep stosq
+    mov rax,KFD_ERR_WAIT_TIMEOUT
 .done:
     pop r15
     pop r14
@@ -1331,44 +1347,70 @@ df_quant_all_weights:
     pop rbx
     ret
 
-; df_ensure_lm_fp8 -> void
+; df_ensure_lm_fp8 -> rax (0 ok/already-ready/no-op, KFD_ERR_WAIT_TIMEOUT on sync failure)
 ; Lazily quantizes g_df_lm_head[0..n_gpus-1] -> g_df_lm_fp8[] / g_df_lm_sc[] ONCE whenever
 ; g_df_lm_head[0] changes (covers both standalone init and target df_set_lm_head!).
 df_ensure_lm_fp8:
     push rbx
     push r12
+    sub rsp,136                 ; [rsp+0..63]=tmp_fp8[8], [rsp+64..127]=tmp_sc[8], 16B aligned
     cmp qword [g_df_kern_va + DF_KID_QUANT_BF16_TO_FP8 * 8],0
-    je .done
+    je .done_ok
     cmp qword [g_df_kern_va + DF_KID_GEMM_FP8_N128_TDM_SIG * 8],0
-    je .done
+    je .done_ok
     mov rax,[g_df_lm_head]
     test rax,rax
-    jz .done
+    jz .done_ok
     cmp rax,[g_df_lm_fp8_src]
-    je .done
+    je .done_ok
 
     mov r12d,[g_df_n_gpus]
+    cmp r12d,1
+    jl .done_ok
+    cmp r12d,DF_MAX_GPUS
+    jg .done_ok
     xor ebx,ebx
 .lmq_lp:
     cmp ebx,r12d
     jge .lmq_sync
     lea r8,[g_df_lm_head]
     mov rsi,[r8 + rbx*8]
-    lea r9,[g_df_lm_fp8_src]
-    mov [r9 + rbx*8],rsi
     mov edi,ebx
     mov edx,[g_df_vocab_pg]
     mov ecx,DF_HIDDEN
     call df_quant_mat_fp8
-    lea r8,[g_df_lm_fp8]
-    mov [r8 + rbx*8],rax
-    lea r8,[g_df_lm_sc]
-    mov [r8 + rbx*8],rdx
+    mov [rsp + rbx*8],rax
+    mov [rsp + 64 + rbx*8],rdx
     inc ebx
     jmp .lmq_lp
 .lmq_sync:
     call kfd_mgpu_sync_all
+    test rax,rax
+    js .err_wait
+    ; Publish LM-head FP8 cache and mark ready ONLY AFTER sync succeeds
+    xor ebx,ebx
+.lmq_pub:
+    cmp ebx,r12d
+    jge .done_ok
+    mov rax,[rsp + rbx*8]
+    lea r8,[g_df_lm_fp8]
+    mov [r8 + rbx*8],rax
+    mov rdx,[rsp + 64 + rbx*8]
+    lea r8,[g_df_lm_sc]
+    mov [r8 + rbx*8],rdx
+    lea r8,[g_df_lm_head]
+    mov rsi,[r8 + rbx*8]
+    lea r9,[g_df_lm_fp8_src]
+    mov [r9 + rbx*8],rsi
+    inc ebx
+    jmp .lmq_pub
+.done_ok:
+    xor eax,eax
+    jmp .done
+.err_wait:
+    mov rax,KFD_ERR_WAIT_TIMEOUT
 .done:
+    add rsp,136
     pop r12
     pop rbx
     ret
@@ -3232,6 +3274,8 @@ df_draft_block:
 .live_start:
     ; Ensure lm_head FP8 cache is up-to-date
     call df_ensure_lm_fp8
+    test rax,rax
+    js .ret
 
     ; Compute newly verified context count: n_new = ctx_pos - g_df_committed_pos (clamped 0..8)
     ; Reset committed_pos if ctx_pos < committed_pos (new sequence)

@@ -35,15 +35,68 @@ extern kv_hybrid_evict_swa_window
 extern radix_match_prefix
 extern radix_insert
 extern radix_insert_resume
+; Last two spare words of the 128-byte request. H1 owns the first.
+%define RX_TAIL  (SchedReq._pad + 4)
+%define RX_EPOCH (SchedReq._pad + 8)
+section .data
+global sched_fast_radix
+sched_fast_radix: dd 0                 ; configure once before admission
+global sched_swa_radix_commit_first
+sched_swa_radix_commit_first: dd 0     ; opt-in prefill SWA commit-before-evict fix (0=legacy default, 1=fix)
+global sched_swa_trim_keep
+sched_swa_trim_keep: dd 192            ; eager SWA trim keep window (0=off, or 128..65536; default 192 = 128+64 margin)
 extern radix_pin_path
 extern radix_unpin_path
 extern radix_evict_lru
+extern radix_swa_trim
 
 section .data
 align 4
 global sched_max_run
 sched_max_run:   dd 0
 
+%ifdef CB_H1
+%ifndef MS_SPX_TP4
+%error "CB_H1 requires MS_SPX_TP4"
+%endif
+; TP4 CB uses at most 64 slots. Inactive for larger generic schedulers.
+; First dword of the existing 12 padding bytes. No ABI size change.
+%define H1_MISSES SchedReq._pad
+%define H1_LIMIT 4
+section .data
+global sched_h1, sched_mixed_cap
+sched_h1:        dd 0
+sched_mixed_cap: dd 1024
+global sched_align64
+global sched_pd_interval, sched_pd_burst, sched_pd_wait, sched_pd_run
+sched_align64:   dd 0
+sched_pd_interval: dd 0     ; v22: 0 = off. Else decode-only steps after each prefill burst while requests decode
+sched_pd_burst:  dd 1       ; v22: steps that may carry prefill per burst (1..64)
+sched_pd_wait:   dd 0       ; v22 state: decode-only steps still owed
+sched_pd_run:    dd 0       ; v22 state: prefill steps used in the current burst
+
+; At both reservation sites, r14d holds a positive feasible grant and edx
+; its target page count. Align only a nonfinal end. Keep at least 65 rows.
+; No change to slot priority, final chunks or fragments smaller than 128.
+%macro SCHED_ALIGN_PF_END 0
+    cmp     dword [sched_align64], 1
+    jne     %%done
+    cmp     r14d, 128
+    jb      %%done
+    mov     eax, [rbp + SchedReq.prefill_done]
+    add     eax, r14d
+    mov     r11d, [rbp + SchedReq.prompt_len]
+    add     r11d, [rbp + SchedReq.gen_toks]
+    cmp     eax, r11d
+    jae     %%done
+    and     eax, -64
+    mov     edx, eax
+    shr     edx, KV_PAGE_SHIFT
+    sub     eax, [rbp + SchedReq.prefill_done]
+    mov     r14d, eax
+%%done:
+%endmacro
+%endif
 section .text
 
 global sched_init
@@ -149,7 +202,7 @@ sched_release_slot_pages:
     mov     dword [rbp + SchedReq.n_pages_alloc], 0
     mov     dword [rbp + SchedReq.radix_hit_pages], 0
     mov     dword [rbp + SchedReq.committed_pages], 0
-    mov     qword [rbp + SchedReq.radix_cursor_tail], 0
+    mov     qword [rbp + RX_TAIL], 0
 
     add     rsp, 8
     pop     r15
@@ -273,17 +326,15 @@ sched_ensure_pages:
     mov     rdi, [r12 + Scheduler.radix]
     test    rdi, rdi
     jz      .try_preempt
-    ; radix_evict_lru stops when pool->free_top >= target, so pass total
-    ; required free pages (r15d) rather than the deficit (r15d - free).
     xor     esi, esi
     cmp     ebx, r15d
     jae     .ev_calc_swa
-    mov     esi, r15d                       ; target free_full >= need_pages
+    mov     esi, r15d                       ; target free_top for full_pool
 .ev_calc_swa:
     xor     edx, edx
     cmp     eax, r15d
     jae     .ev_call
-    mov     edx, r15d                       ; target free_swa >= need_pages
+    mov     edx, r15d                       ; target free_top for swa_pool
 .ev_call:
     call    radix_evict_lru
 
@@ -603,7 +654,7 @@ sched_submit_req:
     mov     [r10 + SchedReq.tok_buf_ptr], rdx
     mov     qword [r10 + SchedReq.admit_step], 0
     mov     dword [r10 + SchedReq.committed_pages], 0
-    mov     qword [r10 + SchedReq.radix_cursor_tail], 0
+    mov     qword [r10 + RX_TAIL], 0
 
     inc     dword [rdi + Scheduler.n_waiting]
     pop     rax                             ; return slot_idx
@@ -642,10 +693,9 @@ sched_preempt_req:
     mov     esi, r13d
     call    sched_release_slot_pages
 
-    ; Preserve gen_toks and keep prompt_len immutable so re-admission re-prefills
-    ; prompt_len + gen_toks from tok_buf_ptr and honors the remaining max_new_toks budget.
     mov     dword [rbp + SchedReq.prefill_done], 0
     mov     dword [rbp + SchedReq.seq_len], 0
+    ; Preserve the committed output count across every replay, including partial replays.
     mov     dword [rbp + SchedReq.pending_toks], 0
     or      dword [rbp + SchedReq.flags], REQ_FLAG_PREEMPTED
     mov     dword [rbp + SchedReq.state], REQ_STATE_WAITING
@@ -963,10 +1013,10 @@ sched_build_batch:
     test    rsi, rsi
     jz      .admit_done_match
     mov     edx, [rbp + SchedReq.prompt_len]
-    add     edx, [rbp + SchedReq.gen_toks]
+    add     edx, [rbp + SchedReq.gen_toks]  ; replay excludes the pending input token
     cmp     edx, KV_PAGE_SIZE
     jbe     .admit_done_match               ; need > 16 tokens to leave >= 1 uncached token
-    dec     edx                             ; match up to (prompt_len + gen_toks) - 1 so final token runs!
+    dec     edx                             ; match up to replay end - 1 so final token runs!
     mov     rcx, [rsp + 0x10]               ; out_full_pages
     mov     r8,  [rsp + 0x18]               ; out_swa_pages
     lea     r9,  [rsp + 0x08]               ; &last_node
@@ -1048,7 +1098,7 @@ sched_build_batch:
     mov     [rbp + SchedReq.radix_tail_node], eax
     mov     [rbp + SchedReq.n_pages_alloc], r14d
     mov     [rbp + SchedReq.committed_pages], r14d
-    mov     qword [rbp + SchedReq.radix_cursor_tail], 0
+    mov     qword [rbp + RX_TAIL], 0
 
     mov     eax, r14d
     shl     eax, KV_PAGE_SHIFT              ; hit_toks = hit_pages * 16
@@ -1056,6 +1106,10 @@ sched_build_batch:
     mov     [rbp + SchedReq.seq_len], eax
     mov     rcx, [r12 + Scheduler.step_counter]
     mov     [rbp + SchedReq.admit_step], rcx
+%ifdef CB_H1
+    ; New admission, including re-prefill after preemption.
+    mov     dword [rbp + H1_MISSES], 0
+%endif
     mov     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
 
     dec     dword [r12 + Scheduler.n_waiting]
@@ -1072,23 +1126,98 @@ sched_build_batch:
     ; ========================================================================
     ; PASS 3: Schedule chunked PREFILLING requests with remaining token_budget
     ; Under MS_SPX_TP4: use full token_budget (4096) for pure prefill,
-    ; and cap total batch to 2048 when decoding requests are active.
+    ; and cap total batch to 1024 by default when decoding requests are active.
     ; ========================================================================
 .pass3_prefill:
+%ifdef CB_H1
+    ; Reuse the dead admission locals. Bit k is set before attempting
+    ; slot k, even when its page allocation fails or the chunk shrinks.
+    mov     qword [rsp + 0x10], 0
+    mov     dword [rsp + 0x08], 0
+    cmp     dword [sched_h1], 1
+    jne     .h1_ready
+    cmp     dword [r12 + Scheduler.max_reqs], 64
+    ja      .h1_ready
+    mov     dword [rsp + 0x08], 1
+.h1_ready:
+    ; v22 prefill-decode interval (TokenSpeed prefill-decode-interval; InferenceX musespark/tokenspeed/mi355x-fp4/README.md:41-46)
+    cmp     dword [sched_pd_interval], 0
+    je      .pd_go
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    jne     .pd_have_dec
+    mov     dword [sched_pd_wait], 0        ; nobody decodes: prefill at once, start a fresh burst
+    mov     dword [sched_pd_run], 0
+    jmp     .pd_go
+.pd_have_dec:
+    cmp     dword [sched_pd_wait], 0
+    je      .pd_go
+    dec     dword [sched_pd_wait]
+    mov     dword [rsp + 0x08], 0           ; suppressed prefill must not age H1_MISSES
+    jmp     .finalize                       ; decode-only step (H1 locals are already initialised above)
+.pd_go:
+%endif
     xor     ebx, ebx                        ; slot r = 0
 .pref_loop:
     mov     ecx, [r12 + Scheduler.token_budget]
 %ifdef MS_SPX_TP4
     cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
     je      .p3_bud_ok
+%ifdef CB_H1
+    cmp     ecx, [sched_mixed_cap]
+    cmova   ecx, [sched_mixed_cap]
+%else
     cmp     ecx, 1024
     jbe     .p3_bud_ok
     mov     ecx, 1024
+%endif
 .p3_bud_ok:
 %endif
     mov     eax, [rsp + 0x00]               ; M_total
     cmp     eax, ecx
     jae     .finalize
+%ifdef CB_H1
+    cmp     dword [rsp + 0x08], 0
+    je      .h1_selected
+    ; Key is (-overdue_misses, remaining, slot). Miss counts below
+    ; H1_LIMIT compare as zero. Keep the first equal slot in scan order.
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    xor     r10d, r10d
+    mov     r11d, -1
+    mov     ebx, -1
+.h1_scan:
+    bt      qword [rsp + 0x10], r9
+    jc      .h1_skip
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .h1_skip
+    mov     r14d, [r8 + SchedReq.prompt_len]
+    add     r14d, [r8 + SchedReq.gen_toks]
+    sub     r14d, [r8 + SchedReq.prefill_done]
+    jbe     .h1_skip
+    mov     r15d, [r8 + H1_MISSES]
+    cmp     r15d, H1_LIMIT
+    jae     .h1_age
+    xor     r15d, r15d
+.h1_age:
+    cmp     r15d, r10d
+    jb      .h1_skip
+    ja      .h1_better
+    cmp     r14d, r11d
+    jae     .h1_skip
+.h1_better:
+    mov     ebx, r9d
+    mov     r10d, r15d
+    mov     r11d, r14d
+.h1_skip:
+    add     r8, SchedReq_size
+    inc     r9d
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jb      .h1_scan
+    cmp     ebx, -1
+    je      .finalize
+    bts     qword [rsp + 0x10], rbx
+.h1_selected:
+%endif
     cmp     ebx, [r12 + Scheduler.max_reqs]
     jae     .finalize
 
@@ -1098,7 +1227,7 @@ sched_build_batch:
     cmp     dword [rbp + SchedReq.state], REQ_STATE_PREFILLING
     jne     .pref_next
 
-    ; rem = (prompt_len + gen_toks) - prefill_done
+    ; The original prompt boundary remains immutable for output indexing and SWA trim.
     mov     r14d, [rbp + SchedReq.prompt_len]
     add     r14d, [rbp + SchedReq.gen_toks]
     sub     r14d, [rbp + SchedReq.prefill_done]
@@ -1108,6 +1237,17 @@ sched_build_batch:
     sub     ecx, [rsp + 0x00]
     cmp     r14d, ecx
     jbe     .pref_chk_pages
+%ifdef CB_H1
+    ; A tiny leftover must not repeatedly reset a second long request's age.
+    ; Always allow a first prefill and any final grant which fits the budget.
+    cmp     ecx, 64
+    jae     .pf_room
+    cmp     dword [sched_align64], 1
+    jne     .pf_room
+    cmp     dword [r13 + SchedBatch.n_prefill_reqs], 0
+    jne     .pref_next
+.pf_room:
+%endif
     mov     r14d, ecx
 
 .pref_chk_pages:
@@ -1125,6 +1265,9 @@ sched_build_batch:
     jbe     .pref_next
 
 .pref_ensure:
+%ifdef CB_H1
+    SCHED_ALIGN_PF_END
+%endif
     mov     rdi, r12
     mov     esi, ebx
     xor     ecx, ecx                        ; allow_preempt = 0 (shrink chunk instead!)
@@ -1151,6 +1294,9 @@ sched_build_batch:
     cmp     ecx, r14d
     jae     .pref_next
     mov     r14d, ecx
+%ifdef CB_H1
+    SCHED_ALIGN_PF_END
+%endif
 
     mov     rdi, r12
     mov     esi, ebx
@@ -1241,12 +1387,12 @@ sched_build_batch:
     inc     dword [r13 + SchedBatch.n_prefill_reqs]
     add     [r13 + SchedBatch.n_prefill_toks], r14d
 
-    ; Selective LM head: only if this chunk completes prompt_len + gen_toks!
+    ; Selective LM head: only if this chunk completes the prompt!
     mov     edx, [rbp + SchedReq.prefill_done]
     add     edx, r14d
-    mov     ecx, [rbp + SchedReq.prompt_len]
-    add     ecx, [rbp + SchedReq.gen_toks]
-    cmp     edx, ecx
+    mov     eax, [rbp + SchedReq.prompt_len]
+    add     eax, [rbp + SchedReq.gen_toks]
+    cmp     edx, eax
     jb      .pref_next
     inc     dword [r13 + SchedBatch.n_lmhead_toks]
 
@@ -1258,6 +1404,46 @@ sched_build_batch:
     ; FINALIZE BATCH
     ; ========================================================================
 .finalize:
+%ifdef CB_H1
+    ; v22: count prefill-carrying steps that also decode; after BURST of them owe INTERVAL decode-only steps
+    cmp     dword [sched_pd_interval], 0
+    je      .pd_acct_done
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    je      .pd_acct_done
+    cmp     dword [r13 + SchedBatch.n_prefill_reqs], 0
+    jne     .pd_acct_inc
+    mov     dword [sched_pd_run], 0         ; decode-only step: an unfinished burst does not carry over
+    jmp     .pd_acct_done
+.pd_acct_inc:
+    inc     dword [sched_pd_run]
+    mov     eax, [sched_pd_run]
+    cmp     eax, [sched_pd_burst]
+    jb      .pd_acct_done
+    mov     eax, [sched_pd_interval]
+    mov     [sched_pd_wait], eax
+    mov     dword [sched_pd_run], 0
+.pd_acct_done:
+    cmp     dword [rsp + 0x08], 0
+    je      .h1_counted
+    mov     r8, [r12 + Scheduler.reqs]
+    mov     ecx, [r12 + Scheduler.max_reqs]
+.h1_count:
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .h1_continue
+    cmp     dword [r8 + SchedReq.pending_toks], 0
+    jne     .h1_served
+    cmp     dword [r8 + H1_MISSES], -1
+    je      .h1_continue
+    inc     dword [r8 + H1_MISSES]
+    jmp     .h1_continue
+.h1_served:
+    mov     dword [r8 + H1_MISSES], 0
+.h1_continue:
+    add     r8, SchedReq_size
+    dec     ecx
+    jnz     .h1_count
+.h1_counted:
+%endif
     mov     eax, [rsp + 0x00]               ; M_total
     mov     [r13 + SchedBatch.M_total], eax
     mov     edx, eax
@@ -1341,7 +1527,10 @@ sched_step_complete:
     mov     ebx, ebx
     add     [r12 + Scheduler.stat_prefill_toks], rbx
 
-    ; Evict rolled-over SWA pages outside window=2048
+    cmp     dword [sched_swa_radix_commit_first], 1
+    je      .pref_commit_first_cap
+
+    ; Default (PLASM_SWA_RADIX_COMMIT_FIRST=0): evict rolled-over SWA pages outside window=2048
     mov     rdi, [r12 + Scheduler.swa_pool]
     test    rdi, rdi
     jz      .pref_commit
@@ -1350,38 +1539,72 @@ sched_step_complete:
     call    sched_swa_advance
     mov     eax, eax
     add     [r12 + Scheduler.stat_swa_evicted], rax
+    jmp     .pref_commit
+
+.pref_commit_first_cap:
+    ; Opt-in (PLASM_SWA_RADIX_COMMIT_FIRST=1): capture the PREVIOUS expiry boundary
+    ; before either cursor changes, then commit to RadixTree before SWA eviction.
+    xor     ebx, ebx
+    cmp     dword [sched_fast_radix], 1
+    jne     .pref_commit
+    cmp     dword [rbp + RX_TAIL], 0
+    je      .pref_commit
+    mov     eax, [rbp + SchedReq.committed_pages]
+    sub     eax, ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) >> KV_PAGE_SHIFT)
+    cmova   ebx, eax
 
 .pref_commit:
     ; Incrementally commit newly completed 16-tok pages to RadixTree
     mov     eax, [rbp + SchedReq.seq_len]
     shr     eax, KV_PAGE_SHIFT
     cmp     eax, [rbp + SchedReq.committed_pages]
-    jbe     .pref_check_done
+    jbe     .pref_after_commit
     mov     rdi, [r12 + Scheduler.radix]
     test    rdi, rdi
-    jz      .pref_check_done
+    jz      .pref_after_commit
     mov     rsi, [rbp + SchedReq.tok_buf_ptr]
     test    rsi, rsi
-    jz      .pref_check_done
+    jz      .pref_after_commit
     mov     edx, [rbp + SchedReq.seq_len]
     mov     rcx, [rsp + 0x00]
     mov     r8,  [rsp + 0x08]
     call    sched_radix_append
     cmp     eax, 0
-    jl      .pref_check_done
+    jl      .pref_after_commit
     mov     eax, [rbp + SchedReq.seq_len]
     shr     eax, KV_PAGE_SHIFT
     mov     [rbp + SchedReq.committed_pages], eax
     inc     qword [r12 + Scheduler.stat_radix_commits]
 
+.pref_after_commit:
+    cmp     dword [sched_swa_radix_commit_first], 1
+    jne     .pref_check_done
+
+.pref_evict:
+    mov     rdi, [r12 + Scheduler.swa_pool]
+    test    rdi, rdi
+    jz      .pref_check_done
+    mov     rsi, [rsp + 0x08]
+    mov     edx, [rbp + SchedReq.seq_len]
+    mov     rax, rbx
+    shl     rax, KV_PAGE_SHIFT
+    cmp     rdx, rax
+    jb      .pref_evict_call
+    lea     rsi, [rsi + rbx*4]
+    sub     edx, eax
+.pref_evict_call:
+    call    kv_hybrid_evict_swa_window
+    mov     eax, eax
+    add     [r12 + Scheduler.stat_swa_evicted], rax
+
 .pref_check_done:
     mov     eax, [rbp + SchedReq.prefill_done]
-    mov     edx, [rbp + SchedReq.prompt_len]
-    add     edx, [rbp + SchedReq.gen_toks]
-    cmp     eax, edx
+    mov     r11d, [rbp + SchedReq.prompt_len]
+    add     r11d, [rbp + SchedReq.gen_toks]
+    cmp     eax, r11d
     jb      .ret_state
 
-    ; Prefill (or re-prefill after preemption) completed!
+    ; Honor the original generation limit after a replay.
     test    r15d, r15d
     jnz     .do_finish
     mov     eax, [rbp + SchedReq.gen_toks]
@@ -1534,45 +1757,75 @@ sched_cancel_req:
 .done:
     ret
 
-; ----------------------------------------------------------------------------
-; Internal helper: same ABI as radix_insert, plus rbp = current SchedReq*.
-; Resumes from the request's cached leaf cursor when no tree eviction has
-; occurred since the last commit. Cached admissions start with an empty cursor
-; so the first commit performs a full walk (handling any SWA refill).
-; ----------------------------------------------------------------------------
+; Internal helper. Same ABI as radix_insert, plus rbp = current request.
+; The cursor starts empty even for cached admissions: a first full walk
+; handles any SWA refill. Previously inserted tokens never change, and
+; earlier BT entries can only go from live to absent until slot release.
 sched_radix_append:
+    push    rbx
+    push    r12
+    sub     rsp, 8                          ; 2 pushes + 8B -> 16B aligned for nested calls
+    mov     rbx, rdi                        ; save tree
+    cmp     dword [sched_fast_radix], 1
+    jne     .slow_ins
     xor     r9d, r9d
-    mov     eax, [rbp + SchedReq.radix_cursor_tail]
+    mov     eax, [rbp + RX_TAIL]
     test    eax, eax
     jz      .insert
-    mov     r10d, [rbp + SchedReq.radix_cursor_epoch]
-    ; Full 64-bit compare invalidates reuse on any eviction and safely
-    ; disables cursor reuse after 2^32 lifetime evictions.
+    mov     r10d, [rbp + RX_EPOCH]
+    ; A 64-bit comparison disables reuse after 2^32 evictions. An evicted
+    ; index can already have been recycled, even if its flags look valid.
     cmp     r10, [rdi + RadixTree.stat_evictions]
     jne     .insert
     mov     r9d, [rbp + SchedReq.committed_pages]
     shl     r9, 32
     or      r9, rax
 .insert:
-    push    rdi
     call    radix_insert_resume
-    pop     rdi
-    ; Failure (-1) stores 0, clearing the cursor even after partial insertion.
+    ; Failure (-1) clears the cursor, even after a partial insertion.
     lea     ecx, [rax + 1]
-    mov     [rbp + SchedReq.radix_cursor_tail], ecx
-    mov     ecx, [rdi + RadixTree.stat_evictions]
-    mov     [rbp + SchedReq.radix_cursor_epoch], ecx
+    mov     [rbp + RX_TAIL], ecx
+    mov     ecx, [rbx + RadixTree.stat_evictions]
+    mov     [rbp + RX_EPOCH], ecx
+    jmp     .after_ins
+.slow_ins:
+    call    radix_insert
+.after_ins:
+    mov     r12d, eax                       ; preserve leaf_node_id (or -1)
+    test    r12d, r12d
+    js      .append_ret
+    ; Eagerly trim dead interior SWA pages strictly above the trailing keep window
+    ; (default 192 = 128-page SWA window + 64-page margin; 0 disables eager trim)
+    mov     edx, [sched_swa_trim_keep]
+    test    edx, edx
+    jz      .append_ret
+    ; Also keep the window that ends at the prompt end: the next turn of a conversation re-sends the recorded
+    ; reply, so it diverges from our cache where our prompt ended. keep += full pages committed past the prompt.
+    mov     eax, [rbp + SchedReq.seq_len]
+    shr     eax, KV_PAGE_SHIFT
+    mov     ecx, [rbp + SchedReq.prompt_len]
+    shr     ecx, KV_PAGE_SHIFT
+    sub     eax, ecx
+    jbe     .trim_keep_ok
+    add     edx, eax
+.trim_keep_ok:
+    mov     rdi, rbx
+    mov     esi, r12d
+    call    radix_swa_trim
+.append_ret:
+    mov     eax, r12d
+    add     rsp, 8
+    pop     r12
+    pop     rbx
     ret
 
-; ----------------------------------------------------------------------------
-; Internal helper: same ABI as kv_hybrid_evict_swa_window, plus rbp = SchedReq*.
-; Once a commit cursor is active, all pages strictly below
-; committed_pages - ceil(KV_SWA_WINDOW_DEFAULT / KV_PAGE_SIZE) are already null.
-; Shift both the block-table pointer and seq_len by the same number of pages to
-; preserve exact release order and partial-tail handling.
-; ----------------------------------------------------------------------------
+; A successful insertion follows SWA eviction. Pages strictly below the
+; prior cutoff are already null. Shift the BT row and the token length by
+; the same number of pages, retaining release order and the partial tail.
 sched_swa_advance:
-    cmp     dword [rbp + SchedReq.radix_cursor_tail], 0
+    cmp     dword [sched_fast_radix], 1
+    jne     kv_hybrid_evict_swa_window
+    cmp     dword [rbp + RX_TAIL], 0
     je      kv_hybrid_evict_swa_window
     mov     eax, [rbp + SchedReq.committed_pages]
     sub     eax, ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) >> KV_PAGE_SHIFT)

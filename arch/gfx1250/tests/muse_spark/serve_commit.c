@@ -6,7 +6,7 @@ extern L sv_cb_df_ctx_meta[8];
 static U stop_id;
 extern U check_pf(U *,U *,U);
 static U test(U n, U lim, U eos, U rate, U k,U cnt,U stream,U ignore,U slot){
-    U *r=req[slot], *draft=r+20, preds[8],state[10]={0,1},conn[18]={0};
+    U *r=req[slot], *draft=r+20, preds[8],state[11]={0,1},conn[18]={0};
     conn[6]=stream;conn[8]=lim+1;conn[16]=ignore;
     r[3]=slot;r[4]=n;r[6]=n;
     __builtin_memcpy(r+16,&(U*){tok},8);
@@ -52,7 +52,7 @@ static void inspect(U *verified,U seq,U *r){
     assert(leaf==~0u);
 }
 static void scenario(U n,U take,U by_eos,U broken,U pre){
-    U expected[96],st[10]={0,1},conn[18]={0},pred[8];
+    U expected[96],st[11]={0,1},conn[18]={0},pred[8];
     U budget=(by_eos?20:1+take)+(pre?8:0);
     ++count;
     for(U j=0;j<90;j++)tok[j]=expected[j]=j<n?1000+count*96+j:777;
@@ -131,7 +131,7 @@ int main(int argc, char **argv) {
     setbuf(stdout,NULL);
     if (strcmp(argv[1], "cache") == 0) {
         // Defensive branch when the output budget was already exhausted.
-        U state[10] = {0, 1, 0, 1234}, conn[18] = {0}, pred[8] = {0};
+        U state[11] = {0, 1, 0, 1234}, conn[18] = {0}, pred[8] = {0};
         conn[8] = 1;
         queued = 0;
         assert(perform(req[0], conn, state, pred, 0, 1) == 256);
@@ -141,7 +141,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     for (U id=200000;id<=200009;id++)for(U ig=0;ig<2;ig++)for(U m=1;m<=2;m++){
-        U st[10]={0},conn[18]={0};
+        U st[11]={0},conn[18]={0};
         conn[8]=m;conn[16]=ig;
         U eos=(!ig&&(id==200001||id==200008));
         assert(check_pf(st,conn,id)==(eos||m==1) && st[2]==eos);
@@ -152,7 +152,7 @@ int main(int argc, char **argv) {
         printf("testing stop ID %u\n",id);
         if (id == 200008) run_suite();
         for(U ign=0;ign<2;ign++)for(U i=1;i<=8;i++){
-            U conn[18]={0}, st[10]={0,1},pred[8],*r=req[63];
+            U conn[18]={0}, st[11]={0,1},pred[8],*r=req[63];
             conn[8]=10;conn[16]=ign;r[3]=63;r[4]=13;r[6]=13;
             __builtin_memcpy(r+16,&(U*){tok},8);
             for(U j=0;j<8;j++){

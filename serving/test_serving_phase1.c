@@ -324,22 +324,16 @@ static void test2_prefix_match_and_branching(void) {
         if (swaA[p] != RADIX_NULL) assert(kv_pool_release(&swa_pool, swaA[p]) == 0);
     }
 
-    /* Exact match on A */
+    /* The token bytes match A. Holes in the required SWA window forbid reuse. */
     uint32_t out_full[8], out_swa[8];
     uint32_t last_node = RADIX_NULL;
     uint32_t matched = radix_match_prefix(&tree, tokA, 128, out_full, out_swa, &last_node);
-    assert(matched == 8);
-    assert(last_node == (uint32_t)leafA);
+    assert(matched == 0 && last_node == RADIX_NULL);
     for (uint32_t p = 0; p < 8; p++) {
-        assert(out_full[p] == fullA[p]);
-        assert(out_swa[p] == swaA[p]);
+        assert(out_full[p] == RADIX_NULL && out_swa[p] == RADIX_NULL);
     }
-
-    /* Partial tail query (55 tokens = 3 full pages + 7 tail tokens) */
-    matched = radix_match_prefix(&tree, tokA, 55, out_full, out_swa, &last_node);
-    assert(matched == 3);
-    assert(last_node != RADIX_NULL);
-    uint32_t split_node = last_node;
+    assert(radix_match_prefix(&tree, tokA, 55, NULL, NULL, &last_node) == 0);
+    assert(last_node == RADIX_NULL);
 
     /* Sequence B shares first 3 pages (48 tokens) with A, diverges at page 3..7 */
     uint32_t tokB[128], fullB[8], swaB[8];
@@ -362,13 +356,23 @@ static void test2_prefix_match_and_branching(void) {
         assert(kv_pool_release(&swa_pool, swaB[p]) == 0);
     }
 
+    /* The shared prefix now has a full SWA window. A partial tail is excluded. */
+    matched = radix_match_prefix(&tree, tokA, 55, out_full, out_swa, &last_node);
+    assert(matched == 3);
+    assert(last_node != RADIX_NULL);
+    uint32_t split_node = last_node;
+
     /* Verify split_node now has child_cnt == 2 and hybrid SWA refill attached pages 0..1 */
     assert(tree.nodes[split_node].child_cnt == 2);
     assert(tree.live_nodes == 13); /* 3 shared + 5 suffix A + 5 suffix B */
     assert(tree.lru_count == 2);   /* leafA and leafB */
     matched = radix_match_prefix(&tree, tokA, 128, out_full, out_swa, &last_node);
     assert(matched == 8);
-    assert(out_swa[0] == swaB[0] && out_swa[1] == swaB[1]);
+    assert(last_node == (uint32_t)leafA);
+    for (uint32_t p = 0; p < 8; p++) {
+        assert(out_full[p] == fullA[p]);
+        assert(out_swa[p] == (p < 2 ? swaB[p] : swaA[p]));
+    }
 
     verify_invariants(&tree);
 

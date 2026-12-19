@@ -52,7 +52,7 @@ bits 64
 
 %ifndef PERSIST_WGS
 %ifdef MS_SPX_TP4
-%define PERSIST_WGS     1024
+%define PERSIST_WGS     2560
 %else
 %define PERSIST_WGS     576
 %endif
