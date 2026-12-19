@@ -6385,7 +6385,7 @@ _start:
     mov esi,r14d                ; pos
     mov rdx,[g_state]
     add rdx,ACT_H_MTP
-    xor ecx,ecx                 ; do_lm_head = 0 (KV only!)
+    mov ecx,4                   ; KV fill only (as the decode KV fill): nothing reads the rest of blk.40 here
     call qwen4_mtp_step
 %endif
 .pf_no_mtp:
