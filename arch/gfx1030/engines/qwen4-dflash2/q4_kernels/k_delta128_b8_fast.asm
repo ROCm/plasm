@@ -1,7 +1,7 @@
 ; ============================================================================
 ; qwen4-dflash2/q4_kernels/k_delta128_b8_fast.asm - RDNA4 (gfx1201) 256-WG B=8 GDN
 ;
-; 256 WGs (32 heads x 8 V-tiles), block_x = 32, 0 B LDS, 96 VGPRs, VOPD dual-issue,
+; 256 WGs (32 heads x 8 V-tiles), block_x = 32, 0 B LDS, 96 VGPRs,
 ; reads S_in ONCE and writes all 8 checkpoints S_out[0..7] in one pass for 0.000ms
 ; O(1) rollback on ANY k in 0..7!
 ;
@@ -21,27 +21,6 @@
 ; ============================================================================
 bits 64
 %include "rdna2_gfx1030.inc"
-
-%macro R4_GLOBAL_STORE_B128 4       ; vaddr, vdata(4 regs), saddr, offset
-    dd (0xEE074000 | ((%3) & 0x7F))
-    dd (((%2) & 0xFF) << 23)
-    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
-%endmacro
-
-%macro R4_V_MOV_B32_DPP 3           ; vdst, vsrc0, dpp_ctrl16
-    dd (0x7E0002FA | (((%1) & 0xFF) << 17))
-    dd (0xFF000000 | (((%3) & 0xFFFF) << 8) | ((%2) & 0xFF))
-%endmacro
-
-%macro R4_V_DUAL_FMAC_F32 6         ; vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1
-    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
-    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
-
-%macro R4_V_DUAL_MUL_F32 6          ; vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1
-    dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
-    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
 
 %macro REDUCE_8K_4V 1
     R4_V_ADD_F32_DPP     (%1+0), (%1+0), (%1+0), 0x0164
@@ -67,8 +46,8 @@ RDNA4_KERNEL_DESC 256, 128, 0, 96, 0, 0x80
 times (256 - 64) db 0
 
     ; --- Decode workgroup ID: tgid = hv * 8 + tile ---
-    R4_S_LSHR_B32        2, S_TTMP9, R_IMM(3)       ; s2 = hv (0..31)
     R4_S_AND_B32         3, S_TTMP9, R_IMM(7)       ; s3 = tile (0..7)
+    R4_S_LSHR_B32        2, S_TTMP9, R_IMM(3)       ; s2 = hv (0..31)
 
     ; Load first 64B of kernarg; s[48:49] = kernarg + 64 (points to S_out[0..7])
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_q8, s[6:7]=qkv, s[8:9]=z, s[10:11]=ba

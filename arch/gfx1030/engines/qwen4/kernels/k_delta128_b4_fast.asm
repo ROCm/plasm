@@ -6,7 +6,7 @@
 ;     all 64 CUs active (4 WGs/CU) vs 50% idle GPU in k_delta128_b4 (32 WGs).
 ;   - 0 B LDS & 0 s_barrier (pure Wave32 DPP quad-broadcast + cross-lane sum).
 ;   - 16x global_load_b128 + 16x global_store_b128/tok (8x fewer mem ops).
-;   - VOPD dual-issue (v_dual_mul_f32 + v_dual_fmac_f32) in Pass A & Pass B.
+;   - Independent paired MUL and FMAC operations in Pass A & Pass B.
 ;   - 96 VGPRs (vs 168 VGPRs -> 2x occupancy), 4 checkpoints S_out[0..3] kept.
 ;
 ; Exact same 96B kernarg ABI as k_delta128_b4.asm:
@@ -29,29 +29,6 @@
 ; ============================================================================
 bits 64
 %include "rdna2_gfx1030.inc"
-
-; --- Local GFX12 ISA encoders (verified via llvm-mc --mcpu=gfx1201) ---
-%macro R4_GLOBAL_STORE_B128 4       ; vaddr, vdata(4 regs), saddr, offset
-    dd (0xEE074000 | ((%3) & 0x7F))
-    dd (((%2) & 0xFF) << 23)
-    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
-%endmacro
-
-%macro R4_V_MOV_B32_DPP 3           ; vdst, vsrc0, dpp_ctrl16
-    dd (0x7E0002FA | (((%1) & 0xFF) << 17))
-    dd (0xFF000000 | (((%3) & 0xFFFF) << 8) | ((%2) & 0xFF))
-%endmacro
-
-; VOPD dual-issue (vdstX & vdstY must have opposite parity!)
-%macro R4_V_DUAL_FMAC_F32 6         ; vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1
-    dd (0xC8000000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
-    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
-
-%macro R4_V_DUAL_MUL_F32 6          ; vdstX, srcX0, vsrcX1, vdstY, srcY0, vsrcY1
-    dd (0xC8C60000 | (((%3) & 0xFF) << 9) | ((%2) & 0x1FF))
-    dd ((((%1) & 0xFF) << 24) | ((((%4) >> 1) & 0x7F) << 17) | (((%6) & 0xFF) << 9) | ((%5) & 0x1FF))
-%endmacro
 
 ; Reduce 4 VGPRs (v_base..v_base+3) across 8 lane_k values (bits 2,3,4 of lane)
 ; using row_xmask:4, row_xmask:8, and ds_bpermute(v4=(lane^16)*4).
@@ -80,8 +57,8 @@ RDNA4_KERNEL_DESC 256, 96, 0, 96, 0, 0x80
 times (256 - 64) db 0
 
     ; --- Decode workgroup ID: tgid = hv * 8 + tile ---
-    R4_S_LSHR_B32        2, S_TTMP9, R_IMM(3)       ; s2 = hv (0..31)
     R4_S_AND_B32         3, S_TTMP9, R_IMM(7)       ; s3 = tile (0..7)
+    R4_S_LSHR_B32        2, S_TTMP9, R_IMM(3)       ; s2 = hv (0..31)
 
     ; Load 96B kernarg
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_q8, s[6:7]=qkv, s[8:9]=z, s[10:11]=ba
@@ -181,7 +158,7 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    0
 
     ; Issue q[hk, 0..127], k[hk, 0..127], v[hv, tile*16..+15] loads now ->
-    ; overlaps completely with the 32 VOPD S *= g instructions below!
+    ; overlaps with the 64 S *= g multiplies below.
     R4_S_ADD_CO_U32      24, 6, 50                  ; s[24:25] = q_head
     R4_S_ADD_CO_CI_U32   25, 7, R_IMM(0)
     R4_GLOBAL_LOAD_B128  12, 2, 24, 0               ; v[12:15] = q[l*4 .. +3]
@@ -191,7 +168,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   35, 7, R_IMM(0)
     R4_GLOBAL_LOAD_B128  20, 3, 34, 0               ; v[20:23] = v[j0..j3]
 
-    ; Scale ALL 64 S VGPRs by g right now (VOPD, zero hazards) while q/k/v arrive!
+    ; Scale ALL 64 S VGPRs by g while q/k/v arrive.
 %assign _r 0
 %rep 16
     R4_V_DUAL_MUL_F32    (32+_r*4+0), R_VSRC(5), (32+_r*4+0), (32+_r*4+1), R_VSRC(5), (32+_r*4+1)
@@ -229,7 +206,7 @@ times (256 - 64) db 0
     R4_V_DUAL_MUL_F32    18, R_VSRC(7), 18, 19, R_VSRC(7), 19
 
     ; 3. Pass A: kv_mem[0..3] (v24..v27) = sum_{r=0..15} S[r, 0..3] * k_norm[i]
-    ; Ping-pong k_i across v8 / v10 to hide DPP-to-VOPD latency!
+    ; Ping-pong k_i across v8 / v10 to hide DPP-to-FMAC latency.
     R4_V_MOV_B32_E32     24, R_IMM(0)
     R4_V_MOV_B32_E32     25, R_IMM(0)
     R4_V_MOV_B32_E32     26, R_IMM(0)
@@ -262,7 +239,7 @@ times (256 - 64) db 0
     R4_V_DUAL_MUL_F32    22, R_VSRC(6), 22, 23, R_VSRC(6), 23
 
     ; 4. Pass B: S[r] += k_norm[i] * delta; store S_out[t] (b128); out += S[r] * q_norm[i]
-    ; Ping-pong k_i (v8/v10) and q_i (v9/v11) to hide DPP-to-VOPD latency!
+    ; Ping-pong k_i (v8/v10) and q_i (v9/v11) to hide DPP-to-FMAC latency.
     R4_V_MOV_B32_E32     24, R_IMM(0)
     R4_V_MOV_B32_E32     25, R_IMM(0)
     R4_V_MOV_B32_E32     26, R_IMM(0)

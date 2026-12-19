@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""cdna4_verify.py - check toolchain/isa/cdna4_gfx950.inc against LLVM (gfx950).
+"""cdna4_verify.py - check NASM ISA encoders against LLVM (default: gfx950).
 
-Every test line in toolchain/isa/tests/cdna4_gfx950_tests.asm is one of:
-  <NASM macro call>      ;= <llvm-mc gfx950 assembly>
-  <CDNA4_KERNEL_DESC ..> ;~ vgpr=N agpr=N sgpr=N kernarg=N lds=N tgid=0|1
+Test formats (toolchain/isa/tests):
+  %include "relative/path.inc"  (additional NASM macros, relative to tests)
+  <NASM macro call>      ;= <llvm-mc assembly>
+                         ;= <another instruction in the same expansion>
+  <kernel descriptor>    ;~ vgpr=N [agpr=N] sgpr=N kernarg=N lds=N tgid=0|1
+  <unsupported call>     ;! <expected NASM error substring>
 
 For ';=' lines the script assembles the macro with NASM and the text with
-`llvm-mc -mcpu=gfx950 -show-encoding`, and compares the bytes.
+`llvm-mc -mcpu=<target> -show-encoding`, and compares the bytes.
 For ';~' lines it builds the same kernel descriptor with an LLVM
 .amdhsa_kernel block and compares the 64 bytes.
 
@@ -35,15 +38,19 @@ def nasm_bytes(inc: Path, body: str, tmp: Path) -> bytes:
     src = tmp / "t.asm"
     out = tmp / "t.bin"
     src.write_text(f'bits 64\n%include "{inc}"\n{body}\nt_next:\n')
-    subprocess.run([tool("nasm"), "-f", "bin", str(src), "-o", str(out)], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [tool("nasm"), f"-I{inc.parent}/", f"-I{HERE / 'isa'}/", "-f", "bin", str(src), "-o", str(out)],
+        check=True, capture_output=True, text=True,
+    )
     return out.read_bytes()
 
 
-def llvm_encodings(lines, tmp: Path):
+def llvm_encodings(lines, tmp: Path, mcpu: str):
     src = tmp / "l.s"
     src.write_text(".text\n" + "\n".join(lines) + "\n")
+    attrs = ["-mattr=+wavefrontsize32"] if mcpu == "gfx1030" else []
     r = subprocess.run(
-        [tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-show-encoding", str(src)],
+        [tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", f"-mcpu={mcpu}", *attrs, "-show-encoding", str(src)],
         capture_output=True,
         text=True,
         check=False,
@@ -76,12 +83,20 @@ def elf_section(data: bytes, want: str) -> bytes:
     raise KeyError(want)
 
 
-def llvm_desc(p: dict, tmp: Path) -> bytes:
-    vgpr, agpr = p["vgpr"], p["agpr"]
-    acc = max(4, (vgpr + 3) & ~3)
-    nfv = acc + agpr if agpr else vgpr
+def llvm_desc(p: dict, tmp: Path, mcpu: str) -> bytes:
+    nfv = p["vgpr"]
+    if mcpu == "gfx1030":
+        settings = """.amdhsa_wavefront_size32 1
+  .amdhsa_workgroup_processor_mode 1
+  .amdhsa_memory_ordered 1
+  .amdhsa_forward_progress 1"""
+    else:
+        acc = max(4, (nfv + 3) & ~3)
+        if p["agpr"]:
+            nfv = acc + p["agpr"]
+        settings = f".amdhsa_accum_offset {acc}"
     src = tmp / "d.s"
-    src.write_text(f""".amdgcn_target "amdgcn-amd-amdhsa--gfx950"
+    src.write_text(f""".amdgcn_target "amdgcn-amd-amdhsa--{mcpu}"
 .text
 .p2align 8
 k:
@@ -91,7 +106,7 @@ k:
 .amdhsa_kernel k
   .amdhsa_next_free_vgpr {nfv}
   .amdhsa_next_free_sgpr {p["sgpr"]}
-  .amdhsa_accum_offset {acc}
+  {settings}
   .amdhsa_user_sgpr_kernarg_segment_ptr 1
   .amdhsa_system_sgpr_workgroup_id_x {p["tgid"]}
   .amdhsa_kernarg_size {p["kernarg"]}
@@ -105,7 +120,7 @@ k:
 """)
     obj = tmp / "d.o"
     r = subprocess.run(
-        [tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", "-mcpu=gfx950", "-filetype=obj", str(src), "-o", str(obj)],
+        [tool("llvm-mc"), "-triple=amdgcn-amd-amdhsa", f"-mcpu={mcpu}", "-filetype=obj", str(src), "-o", str(obj)],
         capture_output=True,
         text=True,
         check=False,
@@ -117,49 +132,68 @@ k:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tests", default=str(HERE / "isa" / "tests" / "cdna4_gfx950_tests.asm"))
-    ap.add_argument("--inc", default=str(HERE / "isa" / "cdna4_gfx950.inc"))
+    ap.add_argument("--mcpu", choices=("gfx950", "gfx1030"), default="gfx950")
+    ap.add_argument("--tests", type=Path)
+    ap.add_argument("--inc", type=Path)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
-    inc = Path(a.inc).resolve()
+    stem = "rdna2_gfx1030" if a.mcpu == "gfx1030" else "cdna4_gfx950"
+    inc = a.inc.resolve() if a.inc else HERE / "isa" / f"{stem}.inc"
+    tests = a.tests or HERE / "isa" / "tests" / f"{stem}_tests.asm"
 
-    ins, descs = [], []
-    for n, ln in enumerate(Path(a.tests).read_text().splitlines(), 1):
-        if ln.lstrip().startswith(";") or not ln.strip():
+    ins, descs, rejects = [], [], []
+    includes = ""
+    refs = None
+    for n, ln in enumerate(tests.read_text().splitlines(), 1):
+        ln = ln.strip()
+        if ln.startswith(";="):
+            if refs is None or not ln[2:].strip():
+                sys.exit(f"line {n}: unexpected or empty ;= continuation")
+            refs.append(ln[2:].strip())
             continue
-        if ";=" in ln:
+        refs = None
+        if ln.startswith(";") or not ln:
+            continue
+        include = re.fullmatch(r'%include\s+"([^"]+)"', ln)
+        if include:
+            includes += f'%include "{tests.resolve().parent / include[1]}"\n'
+        elif ";=" in ln:
             mac, ref = ln.split(";=", 1)
-            ins.append((n, mac.strip(), ref.strip()))
+            refs = [ref.strip()]
+            ins.append((n, mac.strip(), refs))
         elif ";~" in ln:
             mac, spec = ln.split(";~", 1)
             p = {k: int(v, 0) for k, v in (kv.split("=") for kv in spec.split())}
             descs.append((n, mac.strip(), p))
+        elif ";!" in ln:
+            mac, error = ln.split(";!", 1)
+            if not error.strip():
+                sys.exit(f"line {n}: missing error substring")
+            rejects.append((n, mac.strip(), error.strip()))
         else:
-            sys.exit(f"line {n}: no ;= or ;~ reference")
+            sys.exit(f"line {n}: no ;=, ;~ or ;! reference")
 
     fails = 0
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        encs = llvm_encodings([r for _, _, r in ins], tmp)
-        for (n, mac, ref), want in zip(ins, encs):
-            got = nasm_bytes(inc, mac, tmp)
+        encs = iter(llvm_encodings([ref for _, _, refs in ins for ref in refs], tmp, a.mcpu))
+        for n, mac, refs in ins:
+            want = b"".join(next(encs) for _ in refs)
+            got = nasm_bytes(inc, includes + mac, tmp)
             ok = got == want
             fails += not ok
             if a.verbose or not ok:
-                print(f"{'ok  ' if ok else 'FAIL'} {n:4d} {mac:44s} {ref}")
+                print(f"{'ok  ' if ok else 'FAIL'} {n:4d} {mac:44s} {'; '.join(refs)}")
                 if not ok:
                     print(f"       nasm {got.hex(' ')}\n       llvm {want.hex(' ')}")
         for n, mac, p in descs:
-            got = nasm_bytes(inc, mac, tmp)
-            want = llvm_desc(p, tmp)
+            got = nasm_bytes(inc, includes + mac, tmp)
+            want = llvm_desc(p, tmp, a.mcpu)
             # +0x10 kernel_code_entry_byte_offset is a relocation in the LLVM
-            # object (0 there); NASM writes the real offset. Check it apart.
-            entry = int.from_bytes(got[16:24], "little")
-            ok = (
-                len(got) == 64
-                and got[:16] + got[24:] == want[:16] + want[24:]
-                and entry == int(mac.split()[1].rstrip(","), 0)
-            )
+            # object. Resolve it for the requested layout before comparing.
+            entry = int(mac.split()[1].rstrip(","), 0)
+            want = want[:16] + struct.pack("<Q", entry) + want[24:]
+            ok = len(got) == 64 and got == want
             fails += not ok
             if a.verbose or not ok:
                 print(f"{'ok  ' if ok else 'FAIL'} {n:4d} {mac}")
@@ -169,10 +203,25 @@ def main():
                             f"       +{off:02x} nasm {got[off : off + 16].hex(' ')}\n"
                             f"           llvm {want[off : off + 16].hex(' ')}"
                         )
-    total = len(ins) + len(descs)
+        for n, mac, error in rejects:
+            try:
+                nasm_bytes(inc, includes + mac, tmp)
+                diagnostic = "assembly unexpectedly succeeded"
+            except subprocess.CalledProcessError as exc:
+                diagnostic = exc.stderr.strip()
+            ok = any("error:" in line and error in line for line in diagnostic.splitlines())
+            fails += not ok
+            if a.verbose or not ok:
+                print(f"{'ok  ' if ok else 'FAIL'} {n:4d} {mac:44s} expected error: {error}")
+                if not ok:
+                    print(diagnostic)
+    total = len(ins) + len(descs) + len(rejects)
     print(f"cdna4_verify: {total - fails}/{total} pass")
     return 1 if fails else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as exc:
+        sys.exit(exc.stderr)

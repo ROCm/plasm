@@ -25,12 +25,6 @@
 bits 64
 %include "rdna2_gfx1030.inc"
 
-%macro R4_GLOBAL_STORE_B128 4       ; vaddr, vdata(4 regs), saddr, offset
-    dd (0xEE074000 | ((%3) & 0x7F))
-    dd (((%2) & 0xFF) << 23)
-    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
-%endmacro
-
 RDNA4_KERNEL_DESC 256, 56, 0, 36, 0, 0x80
 times (256 - 64) db 0
 
