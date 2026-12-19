@@ -1005,6 +1005,15 @@ kfd_alloc:
     mov qword [rsp],0
     mov qword [rsp+8],0         ; the VRAM request of a chunk placed in GTT below
 
+    ; A coherent GTT buffer is the arena the host fills and every kernel's first scalar loads read:
+    ; its kernargs. On a dGPU those loads cross PCIe. Uncached PUBLIC VRAM is as coherent (MTYPE_UC
+    ; either way, gmc_v11_0.c:513-516) and the host writes it through the write-combined BAR,
+    ; flushed by the sfence that precedes every wptr update. Without VRAM, .gtt restores it.
+    cmp r13d,KFD_ALLOC_GTT_COHERENT
+    jne .placed
+    mov r13d,KFD_ALLOC_VRAM_COHERENT
+.placed:
+
     ; A GPU read of GTT crosses PCIe, far slower than VRAM. On a board smaller than the engine the
     ; allocations that would fail are the last ones, and an engine allocates its bulk data, in whole
     ; KFD_BULK_BO_SIZE chunks, before the buffers every decode step reads in full (repacked weights,
