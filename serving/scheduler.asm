@@ -43,6 +43,8 @@ global sched_fast_radix
 sched_fast_radix: dd 0                 ; configure once before admission
 global sched_swa_radix_commit_first
 sched_swa_radix_commit_first: dd 0     ; opt-in prefill SWA commit-before-evict fix (0=legacy default, 1=fix)
+global sched_swa_pressure
+sched_swa_pressure: dd 0              ; opt in only for sliding-window callers with private page references
 global sched_swa_trim_keep
 sched_swa_trim_keep: dd 192            ; eager SWA trim keep window (0=off, or 128..65536; default 192 = 128+64 margin)
 extern radix_pin_path
@@ -346,6 +348,20 @@ sched_ensure_pages:
     call    kv_pool_free_count
     cmp     ebx, r15d
     jb      .try_preempt
+    cmp     eax, r15d
+    jae     .do_alloc
+
+    ; A full-path pin removes even unused SWA ancestors from the SWA LRU.
+    ; Only after ordinary eviction fails, drop singly owned cached SWA
+    ; pages. Live request windows have their own retained references.
+    cmp     dword [sched_swa_pressure], 1
+    jne     .try_preempt
+    mov     rdi, [r12 + Scheduler.radix]
+    mov     rdx, [r12 + Scheduler.swa_pool]
+    cmp     [rdi + RadixTree.swa_pool], rdx
+    jne     .try_preempt
+    mov     esi, r15d
+    call    sched_swa_reclaim
     cmp     eax, r15d
     jae     .do_alloc
 
@@ -1064,7 +1080,18 @@ sched_build_batch:
     jmp     .swa_guard_lp
 .swa_guard_ok:
 
-    ; Retain every matched full/swa page for this request's own uniform refcount!
+    ; Retain the full path. A sliding-window request only reads the trailing
+    ; SWA window at a page-aligned resume. Earlier SWA references could keep
+    ; the whole pool busy before a single prefill gets a chance to run.
+    cmp     dword [sched_swa_pressure], 1
+    jne     .ret_hit_start
+    cmp     r14d, KV_SWA_MAX_PAGES_DEFAULT
+    jbe     .ret_hit_start
+    mov     rdi, [rsp + 0x18]
+    lea     ecx, [r14d - KV_SWA_MAX_PAGES_DEFAULT]
+    mov     eax, RADIX_NULL
+    rep stosd
+.ret_hit_start:
     xor     r15d, r15d                      ; p = 0
 .ret_hit_lp:
     mov     rcx, [rsp + 0x10]
@@ -1834,5 +1861,51 @@ sched_swa_advance:
     shl     eax, KV_PAGE_SHIFT
     sub     edx, eax
     jmp     kv_hybrid_evict_swa_window
+
+; Tree in rdi, desired free SWA count in esi. Bounded by max_nodes.
+; Keep the full page, tree links, pin and both LRU lists unchanged.
+sched_swa_reclaim:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, [rdi + RadixTree.swa_pool]
+    mov     r13, [rdi + RadixTree.nodes]
+    mov     r14d, [rdi + RadixTree.max_nodes]
+    mov     r15d, esi
+    mov     rbx, [r12 + KvPool.ref_cnt]
+.loop:
+    test    r14d, r14d
+    jz      .done
+    mov     eax, [r13 + RadixNode.flags]
+    and     eax, RADIX_NODE_VALID | RADIX_NODE_SWA_LIVE | RADIX_NODE_PINNED_SYS | RADIX_NODE_IN_SWA_LRU
+    cmp     eax, RADIX_NODE_VALID | RADIX_NODE_SWA_LIVE
+    jne     .next
+    cmp     dword [r13 + RadixNode.ref_cnt], 0
+    je      .next
+    mov     esi, [r13 + RadixNode.pid_swa]
+    cmp     esi, [r12 + KvPool.num_pages]
+    jae     .next
+    cmp     word [rbx + rsi*2], 1
+    jne     .next
+    mov     dword [r13 + RadixNode.pid_swa], RADIX_NULL
+    and     dword [r13 + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
+    mov     rdi, r12
+    call    kv_pool_release
+    cmp     [r12 + KvPool.free_top], r15d
+    jae     .done
+.next:
+    add     r13, RadixNode_size
+    dec     r14d
+    jmp     .loop
+.done:
+    mov     eax, [r12 + KvPool.free_top]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

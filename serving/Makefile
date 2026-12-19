@@ -21,10 +21,11 @@ TARGET    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
 SWA_COMMIT_TEST := test_scheduler_swa_commit
+SWA_PRESSURE_TEST := test_scheduler_swa_pressure
 
 .PHONY: all objs test verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST)
 
 objs: $(LIB_OBJS)
 
@@ -55,11 +56,24 @@ $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 $(SWA_COMMIT_TEST): test_scheduler_swa_commit.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
+paged_kv_w128.o: paged_kv.asm serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
+
+radix_tree_w128.o: radix_tree.asm serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
+
+scheduler_pressure_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
+
+$(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST)
 	./$(TARGET)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
 	./$(SWA_COMMIT_TEST)
+	./$(SWA_PRESSURE_TEST)
 
 verify-zero-libc: $(CORE_OBJS)
 	@for f in $(CORE_OBJS); do \
@@ -72,4 +86,4 @@ verify-zero-libc: $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST)
+	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
