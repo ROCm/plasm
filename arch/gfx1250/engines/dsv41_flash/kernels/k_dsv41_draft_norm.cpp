@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: MIT
 #include "dsv41_draft_ops.h"
 // Main projection has FP32 split-K output. Round once before normalization.
+#ifndef DSV41_ROW_GUARD
+#define DSV41_ROW_GUARD 96   /* rows guard; the _big build (big_build/) uses 4096 */
+#endif
 extern "C" IQ_ENTRY void k_dsv41_draft_norm(Dsv41DraftNorm p){
     static IQ_LDS float scratch[8];
     U row=iq_group(),tid=iq_tid();
-    if(row>=p.rows || p.rows>96)return;
+    if(row>=p.rows || p.rows>DSV41_ROW_GUARD)return;
     auto src=reinterpret_cast<Pair IQ_GLOBAL *>(p.input+row*5120);
     auto weights=reinterpret_cast<const BF2 IQ_GLOBAL *>(p.weight);
     Pair v[10];

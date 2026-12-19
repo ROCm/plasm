@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "dsv41_advance.h"
+#include "dsv41_rows.h"   /* DSV41_DRAFT_MAX / DSV41_DRAFT_VERIFY_M (16 / 96 by default) */
 
 // Validate the immutable host arrays used by the device transition.
 // swa_ptr and swa_ids come from dsv41_attention_rows(). The page allocator
@@ -7,8 +8,8 @@
 int dsv41_advance_validate(const Dsv41DraftRun *runs,unsigned batch,unsigned rows,
                            const int *ptr,const int *ids,unsigned count,
                            unsigned capacity,unsigned rot_rows){
-    if(!runs || !ptr || !ids || !capacity || !batch || batch>16 ||
-       !rows || rows>96 || count>128*rows || ptr[0] || rot_rows<6)return -1;
+    if(!runs || !ptr || !ids || !capacity || !batch || batch>DSV41_DRAFT_MAX ||
+       !rows || rows>DSV41_DRAFT_VERIFY_M || count>128*rows || ptr[0] || rot_rows<6)return -1;
     unsigned cursor=0;
     for(unsigned b=0;b<batch;b++){
         Dsv41DraftRun r=runs[b];

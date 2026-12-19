@@ -2,10 +2,13 @@
 #include "dsv41_draft_ops.h"
 // The stacked Wkv GEMM writes three 512-wide slices per accepted row.
 // Only the main KV ring is persistent. Noise keys use a separate slab.
+#ifndef DSV41_ROW_GUARD
+#define DSV41_ROW_GUARD 96   /* rows guard; the _big build (big_build/) uses 4096 */
+#endif
 extern "C" IQ_ENTRY void k_dsv41_draft_kv(Dsv41DraftKV p){
     static IQ_LDS float scratch[8];
     U g=iq_group(),row=g/3,layer=g%3,tid=iq_tid();
-    if(row>=p.rows || p.rows>96)return;
+    if(row>=p.rows || p.rows>DSV41_ROW_GUARD)return;
     U dest=p.dest[row];
     auto src=reinterpret_cast<Pair IQ_GLOBAL *>(p.input+g*512)+tid;
     // A rejected candidate must also clear its split-K accumulator.

@@ -5,6 +5,12 @@
 #include "../dsv41_head.h"
 #include "dsv41_index_ops.h"
 
+#ifdef DSV41_HEAD_GUARD
+#define DSV41_HEAD_GUARD_OVERRIDE
+#else
+#define DSV41_HEAD_GUARD DSV41_HEAD_LIMIT
+#endif
+
 #ifdef DS_HEAD48
 static constexpr U mt=3;
 #else
@@ -48,7 +54,7 @@ extern "C" IQ_ENTRY void DS_HEAD_KERNEL(HeadArgs p){
     const U tid=iq_tid(),lane=tid%32,wave=tid/32;
     const U block=iq_group(), tile=block%DSV41_HEAD_TILES;
     const U first=block/DSV41_HEAD_TILES*(16*mt);
-    if(!p.rows || p.rows>DSV41_HEAD_LIMIT || first>=p.rows)return;
+    if(!p.rows || p.rows>DSV41_HEAD_GUARD || first>=p.rows)return;
     const U col=16*tile+(lane&15), half=(lane/16)*16;
     auto weights=p.w+col*5120+half;
     U xr[mt];
@@ -70,7 +76,7 @@ extern "C" IQ_ENTRY void DS_HEAD_KERNEL(HeadArgs p){
     #pragma unroll 4
     for(U j=0;j<20;j++){
         U k=(j*8+wave)*32;
-#if defined(DS_SEED)
+#if defined(DS_SEED) || defined(DSV41_HEAD_GUARD_OVERRIDE)
         BFFrag w=IQ_NT(reinterpret_cast<const BFFrag IQ_GLOBAL *>(weights+k));
 #else
         BFFrag w=*reinterpret_cast<const BFFrag IQ_GLOBAL *>(weights+k);

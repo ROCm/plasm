@@ -10,17 +10,27 @@ class Advance(ct.Structure):
     _fields_ += [('batch', ct.c_uint), ('rows', ct.c_uint)]
 
 
-def advance(sim):
+def advance(sim, cases=None):
     rng = np.random.default_rng(391)
     guard = np.uint32(0xEEEEEEEE)
     total = 0
-    for repetition in range(36):
-        batch = [1, 2, 7, 16][repetition%4]
+    standard = cases is None
+    if standard:
+        cases = [1, 2, 7, 16] * 9
+    for repetition, batch in enumerate(cases):
         width = rng.integers(1, 7, batch)
-        if repetition < 12 or repetition%4 == 3:
+        if standard:
+            if repetition < 12 or repetition%4 == 3:
+                width.fill(6)
+        elif repetition % 4 < 2:
             width.fill(6)
+            if batch == 192:
+                width[64:] = 5
+        assert sum(width) <= 1024
         m = int(sum(width))
         lengths = rng.choice([0, 1, 15, 124, 127, 128, 129, 4095, 1048555], batch)
+        if not standard and repetition % 4 == 1:
+            lengths.fill(1048555)
         target = rng.integers(0, 129280, m, dtype=np.uint32)
         drafts = np.empty(m, np.uint32)
         runs = []

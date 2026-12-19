@@ -69,7 +69,7 @@ int dsv41_index_size(const Dsv41IndexRun *runs,U count,U phase,Dsv41IndexSize *z
             }
             j+=m;
         }
-        z->tiles+=div_up(dense,64);
+        if(!(ratio==2?r->cache_r2:r->cache_r1))z->tiles+=div_up(dense,64);   /* cached tiles are not packed */
     }
     return 0;
 }
@@ -132,7 +132,9 @@ int dsv41_index_plan(const Dsv41IndexRun *runs,U count,U phase,
         const U *pids=r->device_pids?r->device_pids:r->pids;
         U first=r->first_position,end=first+r->rows;
         if(!aligned(pids,4))return -1;
-        for(U page=0;page<div_up(end,16);page++)if(r->pids[page]>=buf->pages)return -1;
+        U bad=0;   /* OR-reduction (vectorizes), same result as the early return */
+        for(U page=least(r->checked_pages,div_up(end,16));page<div_up(end,16);page++)bad|=r->pids[page]>=buf->pages;
+        if(bad)return -1;
         if(phase!=DSV41_INDEX_REINDEX){
             for(U key=first/ratio;key<end/ratio;key++){
                 p->origin[app]=key*ratio;
@@ -140,6 +142,10 @@ int dsv41_index_plan(const Dsv41IndexRun *runs,U count,U phase,
             }
         }
         U dense=0;
+        const U cached=ratio==2?r->cache_r2:r->cache_r1;   /* 1 + offset of this run's persistent tiles */
+        if(cached && (!buf->tile_base || cached-1>buf->tile_total ||
+                      div_up(end/ratio,64)>buf->tile_total-(cached-1)))return -1;
+        const Dsv41IndexTile *run_tiles=cached?buf->tile_base+(cached-1):buf->tiles+used;
         for(U j=0;j<r->rows;){
             U n=(first+j+1)/ratio;
             U m=group_rows(phase,n,r->rows-j);
@@ -159,7 +165,7 @@ int dsv41_index_plan(const Dsv41IndexRun *runs,U count,U phase,
                 *s=(Dsv41ScoreRecord){
                     (uintptr_t)(buf->q+row*2048),(uintptr_t)(buf->qs+row*128),
                     (uintptr_t)(buf->weights+row*32),(uintptr_t)buf->key,(uintptr_t)buf->ks,
-                    sparse?(uintptr_t)c->physical:(uintptr_t)(buf->tiles+used),
+                    sparse?(uintptr_t)c->physical:(uintptr_t)run_tiles,
                     (uintptr_t)scores,(uintptr_t)(p->ends+row),sparse?(uintptr_t)c->logical:0,
                     m,width*4,sparse?2048:div_up(last,8),width/2,(uintptr_t)mx};
             }
@@ -177,7 +183,7 @@ int dsv41_index_plan(const Dsv41IndexRun *runs,U count,U phase,
             }
             j+=m;
         }
-        if(dense){
+        if(dense && !cached){
             Dsv41IndexView view={r->pids,r->n_pages,buf->pages,dense,ratio};
             U nt=div_up(dense,64);
             if(dsv41_index_tiles(&view,0,nt,buf->tiles+used,0))return -1;

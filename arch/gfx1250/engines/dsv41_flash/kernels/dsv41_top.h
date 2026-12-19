@@ -14,7 +14,7 @@ static inline void top_update(Key IQ_GLOBAL *o,Key k){
 #ifdef IQ_CPU
     if(*o<k)*o=k;
 #else
-#if defined(DS_GREEDY) && !defined(DS_SEED)
+#if defined(DS_GREEDY) && !defined(DS_SEED) && !defined(DSV41_HEAD_GUARD_OVERRIDE)
     // A live slot only increases until the separate exchange starts.
     // A stale value can cause an extra atomic max but cannot hide a winner.
     if(k<=__scoped_atomic_load_n(o,__ATOMIC_RELAXED,__MEMORY_SCOPE_DEVICE))return;

@@ -4,7 +4,11 @@
 extern "C" IQ_ENTRY void k_dsv41_confidence(Dsv41Confidence p){
     static IQ_LDS float scratch[8];
     U row=iq_group(),tid=iq_tid();
+#ifdef DSV41_P2
+    if(p.batch>192 || row>=p.batch*5)return;
+#else
     if(p.batch>16 || row>=p.batch*5)return;
+#endif
     U id=p.ids[row+row/5];
     if(id>=DSV41_HEAD_VOCAB)return;
     auto h=p.hidden+row*5120;
