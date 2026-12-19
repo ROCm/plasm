@@ -46,11 +46,12 @@ def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int):
 
 
 # (filename, expected_lds, expected_ka, expected_vgprs, min_pk_min_i16_count)
+# Test the optimized sources selected by the serving dispatch.
 CASES = [
-    ("k_cb_lamp_ar1hop_attn_tail_4wg_tp4.asm", 32, 160, 64, 17),
-    ("k_cb_lamp_ag_postffn_tail_4wg_tp4.asm", 32, 176, 80, 3),
-    ("k_cb_moe_norm_scatter_ar1hop_4k_bf16.asm", 256, 128, 192, 34),
-    ("k_cb_split_ag_preexp_norm_q4_tp4.asm", 32, 128, 64, 7),
+    ("k_cb_lamp_ar1hop_attn_tail_4wg_tp4_burst_min.asm", 32, 160, 64, 17),
+    ("k_cb_lamp_ag_postffn_tail_4wg_tp4_min.asm", 32, 176, 80, 3),
+    ("k_cb_moe_norm_scatter_ar1hop_4k_bf16_min.asm", 256, 128, 192, 34),
+    ("k_cb_split_ag_preexp_norm_q4_tp4_min.asm", 32, 128, 64, 7),
 ]
 
 

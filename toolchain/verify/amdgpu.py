@@ -15,6 +15,8 @@ from pathlib import Path
 
 ELF_MACH_FLAGS = {
     "gfx90a": 0x3F,  # EF_AMDGPU_MACH_AMDGCN_GFX90A
+    "gfx942": 0x4C,  # EF_AMDGPU_MACH_AMDGCN_GFX942
+    "gfx950": 0x4F,  # EF_AMDGPU_MACH_AMDGCN_GFX950
     "gfx1201": 0x4E,  # EF_AMDGPU_MACH_AMDGCN_GFX1201
     "gfx1250": 0x49,  # EF_AMDGPU_MACH_AMDGCN_GFX1250
     "gfx1250-strict": 0xEB,  # EF_AMDGPU_MACH_AMDGCN_GFX1250_STRICT
@@ -119,7 +121,7 @@ def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int) -> int:
             if "invalid" in ln.lower()
             or "<unknown>" in ln.lower()
             or "code_end" in ln.lower()
-            or (arch == "gfx90a" and ln.lstrip().startswith(".long"))
+            or (arch in ("gfx90a", "gfx942") and ln.lstrip().startswith(".long"))
         ]
         if bad:
             print("VERIFY FAIL — invalid/unknown instructions:", file=sys.stderr)

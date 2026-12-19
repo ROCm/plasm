@@ -52,9 +52,10 @@ def check_kdesc(data: bytes, exp_lds: int, exp_ka: int, exp_vgprs: int):
 
 
 # (filename, expected_lds, expected_ka, expected_vgprs, required_patterns)
+# Test the optimized sources selected by the serving dispatch.
 CASES = [
     (
-        "k_cb_df_gqa_128_wmma_splitkv.asm",
+        "k_cb_df_gqa_128_wmma_splitkv_df9_keep.asm",
         12800,
         96,
         128,
@@ -66,7 +67,7 @@ CASES = [
         ],
     ),
     (
-        "k_cb_df_dyn_conv_res_rmsnorm_fp8.asm",
+        "k_cb_df_dyn_conv_res_rmsnorm_fp8_dyn9_lean.asm",
         32,
         80,
         128,
@@ -76,7 +77,7 @@ CASES = [
         ],
     ),
     (
-        "k_cb_gqa_mixed_splitkv_fp8.asm",
+        "k_cb_gqa_mixed_splitkv_fp8_swa9_tr.asm",
         17408,
         112,
         112,
