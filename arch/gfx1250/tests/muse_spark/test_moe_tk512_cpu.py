@@ -202,5 +202,41 @@ def test_muse_batch_host_assembly_and_geometry(tmp_path, tp4_flags):
     assert "k_cb_moe_dn_mxfp4_persist_tk512.bin" in batch_asm
     assert "mov     ecx, (2560 * 32)" in batch_asm
     assert "mov     r9d, 34816" in batch_asm
-    assert "mov     ecx, (1024 * 64)" in batch_asm
-    assert "mov     r9d, 43008" in batch_asm
+    assert "call    cb_pick_v14_e1_dn_wgs_lds" in batch_asm
+    # Run only the isolated integer geometry helper. No loader or device calls.
+    start = batch_asm.index("cb_pick_moe_dn_wgs_lds:")
+    end = batch_asm.index("cb_v11_dn_wgs:", start)
+    helper = batch_asm[start:end]
+    assert "call" not in helper
+    obj, binary = tmp_path / "dn.o", tmp_path / "dn"
+    asm = tmp_path / "dn.asm"
+    asm.write_text("""bits 64
+default rel
+section .data
+cb_moe_tk512_mode: dd 1
+cb_moe_dn_v11_mode: dd 0
+section .text
+global _start
+_start:
+    call cb_pick_moe_dn_wgs_lds
+    mov edi, 1
+    cmp edx, 1024
+    jne finish
+    cmp ecx, (1024 * 64)
+    jne finish
+    cmp r8d, 64
+    jne finish
+%ifdef MS_SPX_TP4
+    cmp r9d, 43008
+%else
+    cmp r9d, 45056
+%endif
+    jne finish
+    xor edi, edi
+finish:
+    mov eax, 60
+    syscall
+""" + helper)
+    subprocess.run([nasm, "-f", "elf64", *tp4_flags, asm, "-o", obj], check=True)
+    subprocess.run(["ld", "-z", "noexecstack", "-o", binary, obj], check=True)
+    subprocess.run([binary], check=True, timeout=3)

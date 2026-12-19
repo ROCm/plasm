@@ -33,7 +33,11 @@
 #define SV_MAX_PROMPT_TOKS 10240
 #define SV_MAX_GEN_TOKS    1024
 #define SV_MAX_TOTAL_TOKS  (SV_MAX_PROMPT_TOKS + SV_MAX_GEN_TOKS)
+#ifdef MS_SPX_TP4
+#define SV_SCHED_MAX_REQS  64
+#else
 #define SV_SCHED_MAX_REQS  128
+#endif
 #define SCHED_MAX_REQS     128
 #define REQ_STATE_PREFILLING 2
 #define REQ_STATE_DECODING   3
@@ -69,7 +73,8 @@ typedef struct {
     uint64_t ttft_ns;
     uint32_t verify_steps;
     uint32_t reserved_pages;
-} CbReqState;
+    uint32_t reserved_swa_pages;
+} __attribute__((packed, aligned(4))) CbReqState;
 
 typedef struct {
     uint64_t req_id;
@@ -173,7 +178,7 @@ typedef struct {
 } CbDfArgs;
 
 _Static_assert(sizeof(ConnMeta) == 72, "ConnMeta size mismatch");
-_Static_assert(sizeof(CbReqState) == 40, "CbReqState size mismatch");
+_Static_assert(sizeof(CbReqState) == 44, "CbReqState size mismatch");
 _Static_assert(sizeof(SchedReq) == 128, "SchedReq size mismatch");
 _Static_assert(sizeof(Scheduler) == 128, "Scheduler size mismatch");
 _Static_assert(sizeof(CbFwdArgs) == 96, "CbFwdArgs size mismatch");
@@ -243,6 +248,13 @@ int64_t plasm_sys_accept4(int fd, void *a, void *b, int f) { (void)fd; (void)a; 
 int64_t plasm_sys_setsockopt(int fd, int l, int n, void *v, int len) { (void)fd; (void)l; (void)n; (void)v; (void)len; return 0; }
 int64_t plasm_sys_read(int fd, void *buf, size_t n) { (void)fd; (void)buf; (void)n; return -11; }
 int64_t plasm_sys_close(int fd) { (void)fd; return 0; }
+uint32_t cb_v16_atom_min_kv = 0;
+void muse_cb_atom_reap_slots(void) {}
+void muse_cb_atom_release_slot(void) {}
+void muse_cb_atom_reset_pool(void) {}
+int muse_cb_atom_swa_sync_and_repack(void) { return 0; }
+int muse_cb_atom_sync_and_repack(void) { return 0; }
+void muse_cb_print_v16_stats(void) {}
 
 /* --- Deterministic mock engine state --- */
 #define MOCK_FD 42
@@ -351,6 +363,9 @@ int32_t muse_cb_forward_816b(CbFwdArgs *args) {
 
     /* Track resumed prefill chunks */
     if (g_mock.preempt_done && sv_cb_sched_reqs[0].state == REQ_STATE_PREFILLING) {
+        if (g_mock.preempt_mode == 1 && !g_mock.evict_radix_on_preempt &&
+            sv_cb_sched_reqs[0].radix_hit_pages != 1)
+            mock_fail("expected a warm 16-token replay hit after cold admission");
         g_mock.resume_prefill_chunks++;
     }
 
@@ -501,6 +516,9 @@ static RunResult run_scenario(
     }
 
     sv_reset_cache();
+    for (uint32_t i = 0; i < SV_SCHED_MAX_REQS; ++i)
+        if (sv_cb_req_st[i].conn_idx != -1)
+            mock_fail("wrong slot stride after reset");
     sv_cb_sched.token_budget = token_budget;
     sv_cb_batch.tok_meta_ptr = sv_cb_tok_meta;
     sv_cb_batch.attn_tiles_ptr = sv_cb_attn_tiles;
@@ -531,6 +549,8 @@ static RunResult run_scenario(
     }
 
     sv_cb_run_engine();
+    if (c->radix_hit_toks || sv_cb_req_st[0].skip_toks)
+        mock_fail("cold admission usage changed after preemption");
 
     res.sse_len = g_mock.sse_len;
     memcpy(res.sse, g_mock.sse_buf, g_mock.sse_len + 1);
@@ -547,8 +567,8 @@ static RunResult run_scenario(
 
 static size_t sse_token_stream_prefix_len(const char *sse, size_t len) {
     /* Compare all emitted token SSE chunks + HTTP header byte-for-byte up to the
-     * final finish_reason/usage summary chunk (whose radix_hit_tokens / skip_toks
-     * metrics legitimately reflect Radix cache hits on re-admission). */
+     * final finish_reason/usage summary chunk (usage counters
+     * are checked separately against the initial cold admission). */
     const char *fin = strstr(sse, "\"finish_reason\":\"");
     if (!fin) return len;
     return (size_t)(fin - sse);
@@ -625,6 +645,12 @@ int main(void) {
         RunResult c1 = run_scenario(24, 20, 12, df, 1, 0, 1);
         fails += check_matches_baseline(label, &base, &c1, 1, 0);
 
+        /* Keep one committed 16-token page before replay, with no emitted token. */
+        snprintf(label, sizeof(label), "%s / case1b: warm replay before tok0", mode);
+        RunResult cold = run_scenario(24, 20, 16, df, 0, 0, 0);
+        RunResult warm = run_scenario(24, 20, 16, df, 1, 0, 0);
+        fails += check_matches_baseline(label, &cold, &warm, 1, 0);
+
         /* Case 2: Preemption with emitted == 1 and gen_toks == 0 */
         snprintf(label, sizeof(label), "%s / case2: preempt emitted=1 gen_toks=0", mode);
         RunResult c2 = run_scenario(24, 20, 12, df, 2, 0, 1);
@@ -648,7 +674,7 @@ int main(void) {
     }
 
     if (fails == 0) {
-        printf("=== ALL 8 MUSE SERVE PREEMPTION/RESUME CONTRACT TESTS PASSED ===\n");
+        printf("=== ALL 10 MUSE SERVE PREEMPTION/RESUME CONTRACT TESTS PASSED ===\n");
     } else {
         fprintf(stderr, "=== %d PREEMPTION/RESUME CONTRACT TESTS FAILED ===\n", fails);
     }

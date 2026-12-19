@@ -3,7 +3,7 @@
 
 Test formats (toolchain/isa/tests):
   %include "relative/path.inc"  (additional NASM macros, relative to tests)
-  <NASM macro call>      ;= <llvm-mc assembly>
+  <NASM macro call>      ;= <llvm-mc assembly> [; gfx950-only]
                          ;= <another instruction in the same expansion>
   <kernel descriptor>    ;~ vgpr=N [agpr=N] sgpr=N kernarg=N lds=N tgid=0|1
   <unsupported call>     ;! <expected NASM error substring>
@@ -132,17 +132,18 @@ k:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mcpu", choices=("gfx950", "gfx1030"), default="gfx950")
+    ap.add_argument("--mcpu", choices=("gfx950", "gfx942", "gfx1030"), default="gfx950")
     ap.add_argument("--tests", type=Path)
     ap.add_argument("--inc", type=Path)
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args()
-    stem = "rdna2_gfx1030" if a.mcpu == "gfx1030" else "cdna4_gfx950"
+    stem = {"gfx1030": "rdna2_gfx1030", "gfx942": "cdna3_gfx942"}.get(a.mcpu, "cdna4_gfx950")
     inc = a.inc.resolve() if a.inc else HERE / "isa" / f"{stem}.inc"
-    tests = a.tests or HERE / "isa" / "tests" / f"{stem}_tests.asm"
+    tests = a.tests or HERE / "isa" / "tests" / ("rdna2_gfx1030_tests.asm" if a.mcpu == "gfx1030" else "cdna4_gfx950_tests.asm")
 
     ins, descs, rejects = [], [], []
     includes = ""
+    skipped = 0
     refs = None
     for n, ln in enumerate(tests.read_text().splitlines(), 1):
         ln = ln.strip()
@@ -159,8 +160,13 @@ def main():
             includes += f'%include "{tests.resolve().parent / include[1]}"\n'
         elif ";=" in ln:
             mac, ref = ln.split(";=", 1)
-            refs = [ref.strip()]
-            ins.append((n, mac.strip(), refs))
+            only = ref.endswith("; gfx950-only")
+            refs = [ref.removesuffix("; gfx950-only").strip()]
+            if only and a.mcpu != "gfx950":
+                print(f"skip {n:4d} {mac.strip()} (gfx950-only)")
+                skipped += 1
+            else:
+                ins.append((n, mac.strip(), refs))
         elif ";~" in ln:
             mac, spec = ln.split(";~", 1)
             p = {k: int(v, 0) for k, v in (kv.split("=") for kv in spec.split())}
@@ -216,6 +222,8 @@ def main():
                 if not ok:
                     print(diagnostic)
     total = len(ins) + len(descs) + len(rejects)
+    if skipped:
+        print(f"cdna4_verify: {skipped} gfx950-only skipped on {a.mcpu}")
     print(f"cdna4_verify: {total - fails}/{total} pass")
     return 1 if fails else 0
 
