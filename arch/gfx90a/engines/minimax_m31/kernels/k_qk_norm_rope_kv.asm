@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/minimax_m31/kernels/k_qk_norm_rope_kv.asm - CDNA4 Wave64 QK-Norm + Partial RoPE + KV
+; arch/gfx90a/engines/minimax_m31/kernels/k_qk_norm_rope_kv.asm - CDNA2 Wave64 QK-Norm + Partial RoPE + KV
 ;
 ; Native Wave64 (64 lanes) per 128-dim head, ZERO LDS:
 ;   - Lanes  0..31: own rotary pair d0 = lane (0..31), d1 = lane + 32 (32..63)

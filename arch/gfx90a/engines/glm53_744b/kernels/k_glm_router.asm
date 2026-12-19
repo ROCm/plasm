@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_router.asm - CDNA4 256-Expert Sigmoid Top-8
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_router.asm - CDNA2 256-Expert Sigmoid Top-8
 ;
 ; Exact GLM-5.3 router (scoring_func=sigmoid, noaux_tc + e_score_correction_bias,
 ; norm_topk_prob=true, routed_scaling_factor=2.5f).

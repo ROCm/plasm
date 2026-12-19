@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_kda_recurrent_k3.asm - CDNA4 KDA Recurrent Step
+; arch/gfx90a/engines/kimi_k3/kernels/k_kda_recurrent_k3.asm - CDNA2 KDA Recurrent Step
 ;
 ; 1 WG (block_x=128 = 2 Wave64s) per head h, head_dim=128.
 ; LDS (1568 bytes): q_norm[128], k_norm[128], decay[128], wave partials.

@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_res_add.asm - CDNA4 Residual Add (y += x)
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_res_add.asm - CDNA2 Residual Add (y += x)
 ; Kernarg (24B): y_io, x_in, N (multiple of 256)
 ; Launch: block_x = 256, grid_x = N, lds_bytes = 0
 ; ============================================================================

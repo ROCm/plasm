@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_mla_decode.asm - CDNA4 Causal MLA Decode
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_mla_decode.asm - CDNA2 Causal MLA Decode
 ;
 ; 1 WG = 256 threads (4 Wave64s, 1 thread per dim d = 0..255) per head h = s2.
 ; LDS = 16 bytes (4 wave partials). Exact online-softmax FP32 attention.

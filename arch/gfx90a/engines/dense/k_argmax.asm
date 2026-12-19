@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_argmax.asm - CDNA4 (gfx950) Greedy Vocab Argmax
+; arch/gfx90a/engines/dense/k_argmax.asm - CDNA2 (gfx90a) Greedy Vocab Argmax
 ;
 ; Computes: out_idx[0] = argmax_{i=0..V-1} logits[i]
 ; Kernarg (24 bytes, same as gfx1201):

@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_add_f32.asm - CDNA4 Vector Add (moe + shared)
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_add_f32.asm - CDNA2 Vector Add (moe + shared)
 ; Kernarg (32B): +00 out, +08 a, +10 b, +18 N
 ; Launch: block_x = 256, grid_x = N, lds_bytes = 0
 ; ============================================================================

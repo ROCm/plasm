@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_moe_mxfp4_gu_swiglu.asm - CDNA4 Quark MXFP4
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_moe_mxfp4_gu_swiglu.asm - CDNA2 Quark MXFP4
 ;   GPU-Indirect Gate + Up + Clamped SwiGLU (limit = 10.0f)
 ; 1 Wave64 per (s, m): 2 FP4/lane (1 byte/lane) = 128 K/iter (32 iters for K=4096).
 ; Kernarg (64B): identical to gfx1250!

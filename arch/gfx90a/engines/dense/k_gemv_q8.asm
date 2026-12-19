@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_gemv_q8.asm - CDNA4 (gfx950) Q8_0 Matrix-Vector Mul
+; arch/gfx90a/engines/dense/k_gemv_q8.asm - CDNA2 (gfx90a) Q8_0 Matrix-Vector Mul
 ;
 ; Computes: y[row] = sum_{j=0..K-1} W_q8[row, j] * x[j]
 ; Kernarg (32 bytes, same as gfx1201):

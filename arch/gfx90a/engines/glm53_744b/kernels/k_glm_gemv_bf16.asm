@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_gemv_bf16.asm - CDNA4 Zero-LDS BF16 GEMV
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_gemv_bf16.asm - CDNA2 Zero-LDS BF16 GEMV
 ;
 ; 1 Wave64 per output row m = s2, 2 BF16/lane = 128 elems/iter.
 ; Kernarg (32B): y_f32, W_bf16, x_f32, M, K (multiple of 128).

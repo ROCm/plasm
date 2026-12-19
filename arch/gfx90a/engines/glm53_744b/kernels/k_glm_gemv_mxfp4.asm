@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_gemv_mxfp4.asm - CDNA4 OCP MXFP4 GEMV
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_gemv_mxfp4.asm - CDNA2 OCP MXFP4 GEMV
 ;
 ; Computes y[m] = dot(dequant_mxfp4(W[m, :]), x[:])
 ; 1 Wave64 per output row m = s2. Each iter = 128 K-elements (4 MXFP4 blocks):

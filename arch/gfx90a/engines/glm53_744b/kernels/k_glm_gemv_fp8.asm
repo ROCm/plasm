@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_gemv_fp8.asm - CDNA4 Block-128x128 FP8 GEMV
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_gemv_fp8.asm - CDNA2 Block-128x128 FP8 GEMV
 ;
 ; Computes y[m] = sum_{kb=0..K/128-1} S[(m>>7)*(K>>7) + kb] *
 ;                 dot(e4m3fn(W[m, kb*128..+127]), x[kb*128..+127])

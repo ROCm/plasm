@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_situ_mul_k3.asm - CDNA4 (gfx950) SituAndMul
+; arch/gfx90a/engines/kimi_k3/kernels/k_situ_mul_k3.asm - CDNA2 (gfx90a) SituAndMul
 ;
 ; Exact Moonshot SituAndMul:
 ;   out[i] = (beta * tanh(gate/beta) * sigmoid(gate)) * (linear_beta * tanh(up/linear_beta))

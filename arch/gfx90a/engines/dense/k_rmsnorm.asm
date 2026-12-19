@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_rmsnorm.asm - CDNA4 (gfx950) RMSNorm (LDS Tree Reduce)
+; arch/gfx90a/engines/dense/k_rmsnorm.asm - CDNA2 (gfx90a) RMSNorm (LDS Tree Reduce)
 ;
 ; Computes: out[i] = x[i] * rsqrt(mean(x^2) + eps) * w[i]
 ; Kernarg (32 bytes, same as gfx1201):

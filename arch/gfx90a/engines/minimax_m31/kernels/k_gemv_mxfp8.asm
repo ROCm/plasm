@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/minimax_m31/kernels/k_gemv_mxfp8.asm - CDNA4 Wave64 OCP MXFP8 GEMV
+; arch/gfx90a/engines/minimax_m31/kernels/k_gemv_mxfp8.asm - CDNA2 Wave64 OCP MXFP8 GEMV
 ;
 ; Native Wave64 K-split: 64 lanes x 2 FP8 weights/lane = 128 K-elems/iter!
 ; Each lane reads 2 FP8 bytes (USHORT) + 2 F32 inputs (DWORDX2) + 1 E8M0 scale (lane >> 4).

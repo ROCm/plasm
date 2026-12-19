@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/minimax_m31/kernels/k_router_topk4.asm - CDNA4 Wave64 128-Expert Top-4 Router
+; arch/gfx90a/engines/minimax_m31/kernels/k_router_topk4.asm - CDNA2 Wave64 128-Expert Top-4 Router
 ;
 ; Native Wave64: each lane l (0..63) owns 2 experts: e0 = l, e1 = l + 64!
 ; 6-step XOR C4_DS_BPERMUTE_B32 argmax across all 64 lanes, ZERO LDS.

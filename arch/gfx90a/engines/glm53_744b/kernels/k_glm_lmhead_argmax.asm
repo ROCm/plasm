@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_lmhead_argmax.asm - CDNA4 Wave64 Argmax
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_lmhead_argmax.asm - CDNA2 Wave64 Argmax
 ;
 ; Kernarg (32B): out_val, out_idx, logits_in, vocab_local (mult of 64), vocab_off
 ; Launch: block_x = 64, grid_x = 64, lds_bytes = 0

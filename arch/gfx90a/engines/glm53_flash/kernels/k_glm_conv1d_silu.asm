@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_conv1d_silu.asm - CDNA4 Causal Conv1d + SiLU
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_conv1d_silu.asm - CDNA2 Causal Conv1d + SiLU
 ; Kernarg (32B): +00 x_inout, +08 conv_st, +10 w_bf16, +18 dim
 ; Launch: block_x = 256, grid_x = dim, lds_bytes = 0
 ; ============================================================================

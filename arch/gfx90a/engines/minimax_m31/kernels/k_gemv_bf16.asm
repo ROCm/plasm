@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/minimax_m31/kernels/k_gemv_bf16.asm - CDNA4 Wave64 BF16 GEMV
+; arch/gfx90a/engines/minimax_m31/kernels/k_gemv_bf16.asm - CDNA2 Wave64 BF16 GEMV
 ; Native Wave64: 64 lanes x 2 BF16s (DWORD) = 128 K-elems/iter!
 ; Kernarg (32B): +0x00 y_out, +0x08 W_bf16, +0x10 x_f32, +0x18 M, +0x1C K
 ; Launch: block_x = 64, grid_x = M * 64, lds_bytes = 0

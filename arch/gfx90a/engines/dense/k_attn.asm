@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_attn.asm - CDNA4 (gfx950) Single-Token GQA Decode
+; arch/gfx90a/engines/dense/k_attn.asm - CDNA2 (gfx90a) Single-Token GQA Decode
 ;
 ; Online-softmax GQA attention decode (1 wave64 per query head, LDS output acc):
 ;   Out[h, :] = softmax_t( (Q[h] . K[t, kv_h]) * scale ) @ V[:, kv_h, :]

@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_hc_collapse.asm - CDNA4 mHC Stream Collapse
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_hc_collapse.asm - CDNA2 mHC Stream Collapse
 ; Kernarg (32B): +00 out, +08 streams, +10 w_f32[4], +18 dim
 ; Launch: block_x = 256, grid_x = dim, lds_bytes = 0
 ; ============================================================================

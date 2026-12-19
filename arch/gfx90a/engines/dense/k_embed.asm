@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_embed.asm - CDNA4 (gfx950) Q8_0 Embedding Lookup
+; arch/gfx90a/engines/dense/k_embed.asm - CDNA2 (gfx90a) Q8_0 Embedding Lookup
 ;
 ; Dequantizes row `tok_id` of a Q8_0 embedding table into FP32 `out[0..dim-1]`.
 ; Kernarg (24 bytes, same as gfx1201):

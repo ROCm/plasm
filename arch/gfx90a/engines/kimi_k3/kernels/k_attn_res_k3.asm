@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_attn_res_k3.asm - CDNA4 (gfx950) Attention Residual
+; arch/gfx90a/engines/kimi_k3/kernels/k_attn_res_k3.asm - CDNA2 (gfx90a) Attention Residual
 ;
 ; Implements exact Kimi K3 `_apply_attn_res`:
 ;   Single Wave64 (block_x=64), LDS = 64 bytes (score/probs[0..9]).

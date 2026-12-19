@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/minimax_m31/kernels/k_gqa_decode.asm - CDNA4 Wave64 GQA Decode (head_dim=128)
+; arch/gfx90a/engines/minimax_m31/kernels/k_gqa_decode.asm - CDNA2 Wave64 GQA Decode (head_dim=128)
 ;
 ; Native Wave64: 1 Wave64 per Q head, each lane l (0..63) owns 2 dims (2*l, 2*l+1)!
 ; Kernarg (48B, identical to gfx1250):

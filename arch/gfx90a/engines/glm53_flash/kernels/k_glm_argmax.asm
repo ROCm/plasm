@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_argmax.asm - CDNA4 Exact F32 Argmax (Wave64)
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_argmax.asm - CDNA2 Exact F32 Argmax (Wave64)
 ; 1 WG = 256 threads (4 Wave64s), lds_bytes = 32 (4 vals + 4 idxs).
 ; Kernarg (24B): +00 tok_out, +08 logits_in, +10 N
 ; Launch: block_x = 256, grid_x = 256, lds_bytes = 32

@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_router_288.asm - CDNA4 288-Expert Router
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_router_288.asm - CDNA2 288-Expert Router
 ; 1 Wave64 (64 lanes), 5 experts per lane (e = lane + 64*j, j=0..4; for j=4,
 ; lanes 32..63 are out-of-bounds >= 288 so masked to -FLT_MAX).
 ; Kernarg (48B): +00 ids, +08 w, +10 logits, +18 bias, +20 ep_rank, +24 epg, +28 scale

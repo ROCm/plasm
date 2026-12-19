@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_mla_rope_kv.asm - CDNA4 MLA Interleaved RoPE + KV
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_mla_rope_kv.asm - CDNA2 MLA Interleaved RoPE + KV
 ;
 ; 1 Wave64 per head h = s2 (0..n_heads-1).
 ;   - All 64 lanes copy k_nope[192] (3 F32/lane) & v[256] (4 F32/lane)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_mla_decode_k3.asm - CDNA4 MLA NoPE Decode + Gate
+; arch/gfx90a/engines/kimi_k3/kernels/k_mla_decode_k3.asm - CDNA2 MLA NoPE Decode + Gate
 ;
 ; 1 WG (block_x=128 = 2 Wave64s) per head h, qk_dim=192, v_dim=128.
 ; LDS = 8 bytes (2 wave partials).

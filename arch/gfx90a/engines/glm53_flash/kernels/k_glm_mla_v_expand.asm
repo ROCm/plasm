@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_mla_v_expand.asm - CDNA4 MLA V Expansion
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_mla_v_expand.asm - CDNA2 MLA V Expansion
 ; 1 Wave64 per (h, d): 2 elems/lane = 128 r/iter (4 iters for 512).
 ; Kernarg (24B): +00 attn_v, +08 o_lat, +10 kvb_bf16
 ; Launch: block_x = 64, grid_x = 16384 * 64, lds_bytes = 0

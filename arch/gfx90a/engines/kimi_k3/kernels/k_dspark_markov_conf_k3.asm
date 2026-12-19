@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_dspark_markov_conf_k3.asm - CDNA4 DSpark Heads
+; arch/gfx90a/engines/kimi_k3/kernels/k_dspark_markov_conf_k3.asm - CDNA2 DSpark Heads
 ;
 ; Mode 0 (flags==0): Markov bigram bias addition over vocab slice (rank=256, BF16)
 ; Mode 1 (flags==1): Confidence head (AcceptRatePredictor, H + rank -> sigmoid)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_gemv_fp8_k3.asm - CDNA4 (gfx950) AttnFP8 GEMV
+; arch/gfx90a/engines/kimi_k3/kernels/k_gemv_fp8_k3.asm - CDNA2 (gfx90a) AttnFP8 GEMV
 ;
 ; Per-output-channel OCP FP8 E4M3FN GEMV:
 ;   y[m] = scale[m] * dot(dequant_fp8_e4m3(W[m, :]), x[:])

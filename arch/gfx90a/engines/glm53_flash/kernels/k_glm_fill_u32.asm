@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_fill_u32.asm - CDNA4 U32 Buffer Fill
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_fill_u32.asm - CDNA2 U32 Buffer Fill
 ; Kernarg (16B): +00 dst, +08 count, +0C val
 ; Launch: block_x = 256, grid_x = ((count + 255) / 256) * 256, lds_bytes = 0
 ; ============================================================================

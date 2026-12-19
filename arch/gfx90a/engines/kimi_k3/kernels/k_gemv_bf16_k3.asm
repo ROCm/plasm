@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_gemv_bf16_k3.asm - CDNA4 (gfx950) BF16 GEMV
+; arch/gfx90a/engines/kimi_k3/kernels/k_gemv_bf16_k3.asm - CDNA2 (gfx90a) BF16 GEMV
 ;
 ; 1 Wave64 per row m = wg_id_x. Processes 128 K-elems/iter (2 BF16s = dword/lane).
 ;

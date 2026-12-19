@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_744b/kernels/k_glm_rmsnorm_bf16.asm - CDNA4 RMSNorm (BF16 w)
+; arch/gfx90a/engines/glm53_744b/kernels/k_glm_rmsnorm_bf16.asm - CDNA2 RMSNorm (BF16 w)
 ;
 ; Computes y[i] = x[i] * rsqrt(mean(x^2) + eps) * bf16_to_f32(w_bf16[i])
 ; Supports dim = 512, 2048, 6144 (multiples of 256).

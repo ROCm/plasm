@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_rmsnorm_bf16w.asm - CDNA4 RMSNorm (Wave64)
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_rmsnorm_bf16w.asm - CDNA2 RMSNorm (Wave64)
 ; Kernarg (32B): +00 y_out, +08 x_in, +10 w_bf16 (or 0), +18 dim, +1C eps
 ; Launch: block_x = 256 (4 wave64), grid_x = 256, lds_bytes = 16
 ; ============================================================================

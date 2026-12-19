@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_rope.asm - CDNA4 (gfx950) Rotary Position Embedding
+; arch/gfx90a/engines/dense/k_rope.asm - CDNA2 (gfx90a) Rotary Position Embedding
 ;
 ; NeoX half-split RoPE for x[n_heads, head_dim] at position `pos`:
 ;   angle = pos * exp2((-i / half) * log2_theta),  turns = angle / (2*pi)

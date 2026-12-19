@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_swiglu.asm - CDNA4 (gfx950) SwiGLU Activation
+; arch/gfx90a/engines/dense/k_swiglu.asm - CDNA2 (gfx90a) SwiGLU Activation
 ;
 ; Computes: out[i] = silu(gate[i]) * up[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]
 ; Kernarg (32 bytes, same as gfx1201):

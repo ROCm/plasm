@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_hc_sinkhorn.asm - CDNA4 mHC Sinkhorn-Knopp
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_hc_sinkhorn.asm - CDNA2 mHC Sinkhorn-Knopp
 ; Kernarg (48B): +00 pre, +08 post, +10 comb, +18 proj, +20 base, +28 scale
 ; Launch: block_x = 64, grid_x = 64, lds_bytes = 0
 ; ============================================================================

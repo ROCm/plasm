@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_kda_conv4_silu_k3.asm - CDNA4 KDA Conv1D k=4 + SiLU
+; arch/gfx90a/engines/kimi_k3/kernels/k_kda_conv4_silu_k3.asm - CDNA2 KDA Conv1D k=4 + SiLU
 ;
 ; Kernarg (40B):
 ;   +0x00: u64 out   (f32[D])

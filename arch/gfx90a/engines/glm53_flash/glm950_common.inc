@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/glm53_flash/glm950_common.inc - CDNA4 Wave64 Helper Macros
+; arch/gfx90a/engines/glm53_flash/glm950_common.inc - CDNA2 Wave64 Helper Macros
 ; ============================================================================
 
 ; Wave64 XOR bpermute F32 sum reduction across 64 lanes.

@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_rmsnorm_k3.asm - CDNA4 (gfx950) Wave64 RMSNorm
+; arch/gfx90a/engines/kimi_k3/kernels/k_rmsnorm_k3.asm - CDNA2 (gfx90a) Wave64 RMSNorm
 ;
 ; Supports all Kimi K3 & DSpark dims (multiple of 64: 64, 128, 512, 1536, 3584, 7168).
 ; flags bit 0 == 0: BF16 weights; flags bit 0 == 1: F32 weights.

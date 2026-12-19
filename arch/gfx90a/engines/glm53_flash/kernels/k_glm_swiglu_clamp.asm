@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_swiglu_clamp.asm - CDNA4 Clamped SwiGLU
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_swiglu_clamp.asm - CDNA2 Clamped SwiGLU
 ; Kernarg (32B): +00 out, +08 gate, +10 up, +18 N
 ; Launch: block_x = 256, grid_x = N, lds_bytes = 0
 ; ============================================================================

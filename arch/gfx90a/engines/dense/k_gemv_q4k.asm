@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/dense/k_gemv_q4k.asm - CDNA4 (gfx950) Q4_K Matrix-Vector Mul
+; arch/gfx90a/engines/dense/k_gemv_q4k.asm - CDNA2 (gfx90a) Q4_K Matrix-Vector Mul
 ;
 ; Computes: y[row] = sum_{j=0..K-1} W_q4k[row, j] * x[j]
 ; Standard GGML Q4_K super-block (256 elements, 144 bytes):

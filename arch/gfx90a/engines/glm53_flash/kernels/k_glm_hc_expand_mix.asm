@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_hc_expand_mix.asm - CDNA4 mHC Post-Mix
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_hc_expand_mix.asm - CDNA2 mHC Post-Mix
 ; Kernarg (40B): +00 streams, +08 blk_out, +10 post, +18 comb, +20 dim
 ; Launch: block_x = 256, grid_x = dim, lds_bytes = 0
 ; ============================================================================

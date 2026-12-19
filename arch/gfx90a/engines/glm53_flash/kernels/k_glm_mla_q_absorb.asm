@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/glm53_flash/kernels/k_glm_mla_q_absorb.asm - CDNA4 MLA Q Absorption
+; arch/gfx90a/engines/glm53_flash/kernels/k_glm_mla_q_absorb.asm - CDNA2 MLA Q Absorption
 ; Kernarg (24B): +00 q_abs, +08 q_in, +10 kvb_bf16
 ; Launch: block_x = 64, grid_x = 512 * 64, lds_bytes = 0
 ; ============================================================================

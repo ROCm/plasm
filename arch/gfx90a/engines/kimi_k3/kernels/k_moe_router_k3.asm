@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_moe_router_k3.asm - CDNA4 Kimi K3 Top-16 Router
+; arch/gfx90a/engines/kimi_k3/kernels/k_moe_router_k3.asm - CDNA2 Kimi K3 Top-16 Router
 ;
 ; Single Wave64 (block_x=64), LDS = 7168 bytes (896 scores + 896 choice F32s).
 ; Kernarg (48B): identical ABI to gfx1250 k_moe_router_k3.asm.

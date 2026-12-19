@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/engines/kimi_k3/kernels/k_gemv_mxfp4_k3.asm - CDNA4 (gfx950) Quark MXFP4 GEMV
+; arch/gfx90a/engines/kimi_k3/kernels/k_gemv_mxfp4_k3.asm - CDNA2 (gfx90a) Quark MXFP4 GEMV
 ;
 ; OCP MXFP4 (E2M1 nibbles + E8M0 scale per 32 elems) GEMV.
 ; 1 Wave64 (64 lanes) per row m = wg_id_x. Processes 128 K-elems/iter (1 byte = 2 nibbles/lane).

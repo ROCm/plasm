@@ -1,5 +1,5 @@
 ; ============================================================================
-; gfx950/minimax_m31/kernels/k_argmax_f32.asm - CDNA4 Wave64 Local Vocab Argmax
+; arch/gfx90a/engines/minimax_m31/kernels/k_argmax_f32.asm - CDNA2 Wave64 Local Vocab Argmax
 ; Kernarg (32B, identical to gfx1250):
 ;   +0x00 out_val, +0x08 out_idx, +0x10 logits_in, +0x18 vocab_local, +0x1C vocab_offset
 ; Launch: block_x = 64, grid_x = 64, lds_bytes = 0
