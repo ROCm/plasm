@@ -95,6 +95,9 @@ test-cpu:
 
 gfx1151:
 	bash $(G1151)/translate/build_kernels.sh -o $(CURDIR)/$(G1151)/build/isa $(G1151)/translate/lists/*.txt
+	bash $(G1151)/engines/qwen4ctx/build_qsa.sh
+	bash $(G1151)/engines/qwen4ctx/build_prefill.sh
+	bash $(G1151)/engines/qwen4ctx/pf_gemm/build_pf.sh
 	bash $(G1151)/tools/build_qwen4.sh
 
 clean:
