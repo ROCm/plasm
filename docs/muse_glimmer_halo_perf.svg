@@ -1,219 +1,185 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 920" width="1180" height="920" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 930" width="1180" height="930" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
   <defs>
     <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#0b1020"/>
       <stop offset="100%" stop-color="#111827"/>
     </linearGradient>
     <linearGradient id="gradMain" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0284c7"/>
-      <stop offset="100%" stop-color="#38bdf8"/>
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
     </linearGradient>
     <linearGradient id="gradSub" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#4338ca"/>
-      <stop offset="100%" stop-color="#818cf8"/>
+      <stop offset="0%" stop-color="#2563eb"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
     </linearGradient>
     <linearGradient id="gradSlate" x1="0%" y1="0%" x2="100%" y2="0%">
       <stop offset="0%" stop-color="#475569"/>
       <stop offset="100%" stop-color="#64748b"/>
     </linearGradient>
-    <linearGradient id="gradRose" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#be123c"/>
-      <stop offset="100%" stop-color="#fb7185"/>
+    <linearGradient id="gradAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
     </linearGradient>
     <linearGradient id="areaMain" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.02"/>
+      <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#a78bfa" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="areaAmber" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.02"/>
     </linearGradient>
   </defs>
-  <rect width="1180" height="920" rx="14" fill="url(#bg)"/>
-
-  <!-- Header -->
-  <text x="34" y="42" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — Muse Glimmer 1.5 30B on Strix Halo 8060S (gfx1151)</text>
-  <text x="34" y="65" fill="#94a3b8" font-size="12">AMD Strix Halo · gfx1151 · 128 GiB Unified LPDDR5X · Pure Zero-Libc /dev/kfd · Muse-Glimmer-1.5-30B-INT4-Q4_K · Greedy</text>
-
-  <!-- Top Section: Single-Stream Decode Bars -->
-  <rect x="34" y="82" width="1112" height="222" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
-  <text x="54" y="106" fill="#f8fafc" font-size="14" font-weight="700">Single-Stream Decode vs llama-server (162-token prompt · 256 gen DFlash-2 · 1.07× faster, -73.7% GPU mem)</text>
-  <line x1="412" y1="122" x2="412" y2="276" stroke="#334155" stroke-width="1.5"/>
-  <text x="412.0" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">0</text>
-  <line x1="509.2" y1="122" x2="509.2" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="509.2" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">10</text>
-  <line x1="606.3" y1="122" x2="606.3" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="606.3" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">20</text>
-  <line x1="703.5" y1="122" x2="703.5" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="703.5" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">30</text>
-  <line x1="800.7" y1="122" x2="800.7" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="800.7" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">40</text>
-  <line x1="897.8" y1="122" x2="897.8" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="897.8" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">50</text>
-  <line x1="995.0" y1="122" x2="995.0" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="995.0" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">60 tok/s</text>
-  <text x="398" y="143" fill="#f8fafc" font-size="12" font-weight="700" text-anchor="end">Plasm + DFlash-2 (256 gen)</text>
-  <text x="398" y="158" fill="#94a3b8" font-size="10" text-anchor="end">29.8% acc (210/705) · 25.02G GPU · 5.87s</text>
-  <rect x="412" y="130" width="494.7" height="30" rx="5" fill="url(#gradMain)"/>
-  <text x="916.7" y="150.0" fill="#7dd3fc" font-size="13" font-weight="700">50.91 tok/s (4.10×)</text>
-  <text x="398" y="193" fill="#cbd5e1" font-size="12" font-weight="700" text-anchor="end">llama-server DFlash-2 (256 gen)</text>
-  <text x="398" y="208" fill="#94a3b8" font-size="10" text-anchor="end">28.8% acc (207/719) · 95.27G GPU · 5.89s</text>
-  <rect x="412" y="180" width="463.3" height="30" rx="5" fill="url(#gradSlate)"/>
-  <text x="885.3" y="200.0" fill="#cbd5e1" font-size="13" font-weight="700">47.68 tok/s (95.3G)</text>
-  <text x="398" y="243" fill="#cbd5e1" font-size="12" font-weight="700" text-anchor="end">Plasm --no-dflash (64 gen)</text>
-  <text x="398" y="258" fill="#94a3b8" font-size="10" text-anchor="end">WMMA B=1 · PF 190/s · 22.8G GPU · 0/64 diff</text>
-  <rect x="412" y="230" width="120.6" height="30" rx="5" fill="url(#gradSub)"/>
-  <text x="542.6" y="250.0" fill="#a5b4fc" font-size="13" font-weight="700">12.41 tok/s (1.00×)</text>
-
-  <!-- Middle Section: CB Scaling Curves -->
-  <rect x="34" y="320" width="546" height="308" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
-  <rect x="600" y="320" width="546" height="308" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
-  <text x="54" y="344" fill="#f8fafc" font-size="13.5" font-weight="700">Parallel CB Aggregate Decode (tok/s · N = 1..16)</text>
-  <text x="620" y="344" fill="#f8fafc" font-size="13.5" font-weight="700">Per-Stream Decode Speed (tok/s per request · WMMA plateau)</text>
-  <rect x="94" y="356" width="183.2" height="232" fill="#6366f1" opacity="0.09"/>
-  <rect x="277.2" y="356" width="282.8" height="232" fill="#0ea5e9" opacity="0.06"/>
-  <line x1="277.2" y1="356" x2="277.2" y2="588" stroke="#475569" stroke-width="1.2" stroke-dasharray="4,4"/>
-  <text x="185.6" y="372" fill="#a5b4fc" font-size="10" font-weight="600" text-anchor="middle">RR DFlash-2</text>
-  <text x="287.2" y="372" fill="#7dd3fc" font-size="10" font-weight="600" text-anchor="start">WMMA Parallel (15.4× vs B=1)</text>
-  <rect x="664" y="356" width="181.8" height="232" fill="#6366f1" opacity="0.09"/>
-  <rect x="845.8" y="356" width="280.2" height="232" fill="#0ea5e9" opacity="0.06"/>
-  <line x1="845.8" y1="356" x2="845.8" y2="588" stroke="#475569" stroke-width="1.2" stroke-dasharray="4,4"/>
-  <text x="754.9" y="372" fill="#a5b4fc" font-size="10" font-weight="600" text-anchor="middle">DFlash-2</text>
-  <text x="855.8" y="372" fill="#7dd3fc" font-size="10" font-weight="600" text-anchor="start">97.2% Flat (N=4→16)</text>
-  <line x1="94" y1="588.0" x2="560" y2="588.0" stroke="#334155" stroke-width="1.5" />
-  <text x="84" y="592.0" fill="#94a3b8" font-size="10.5" text-anchor="end">0</text>
-  <line x1="94" y1="539.7" x2="560" y2="539.7" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="84" y="543.7" fill="#94a3b8" font-size="10.5" text-anchor="end">50</text>
-  <line x1="94" y1="491.3" x2="560" y2="491.3" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="84" y="495.3" fill="#94a3b8" font-size="10.5" text-anchor="end">100</text>
-  <line x1="94" y1="443.0" x2="560" y2="443.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="84" y="447.0" fill="#94a3b8" font-size="10.5" text-anchor="end">150</text>
-  <line x1="94" y1="394.7" x2="560" y2="394.7" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="84" y="398.7" fill="#94a3b8" font-size="10.5" text-anchor="end">200</text>
-  <line x1="94" y1="356" x2="94" y2="588" stroke="#334155" stroke-width="1.5"/>
-  <line x1="664" y1="588.0" x2="1126" y2="588.0" stroke="#334155" stroke-width="1.5" />
-  <text x="654" y="592.0" fill="#94a3b8" font-size="10.5" text-anchor="end">0</text>
-  <line x1="664" y1="532.8" x2="1126" y2="532.8" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="654" y="536.8" fill="#94a3b8" font-size="10.5" text-anchor="end">10</text>
-  <line x1="664" y1="477.5" x2="1126" y2="477.5" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="654" y="481.5" fill="#94a3b8" font-size="10.5" text-anchor="end">20</text>
-  <line x1="664" y1="422.3" x2="1126" y2="422.3" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="654" y="426.3" fill="#94a3b8" font-size="10.5" text-anchor="end">30</text>
-  <line x1="664" y1="367.0" x2="1126" y2="367.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
-  <text x="654" y="371.0" fill="#94a3b8" font-size="10.5" text-anchor="end">40</text>
-  <line x1="664" y1="356" x2="664" y2="588" stroke="#334155" stroke-width="1.5"/>
-  <text x="128.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=1</text>
-  <text x="698.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=1</text>
-  <text x="227.5" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=2</text>
-  <text x="796.5" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=2</text>
-  <text x="327.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=4</text>
-  <text x="895.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=4</text>
-  <text x="426.5" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=8</text>
-  <text x="993.5" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=8</text>
-  <text x="526.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=16</text>
-  <text x="1092.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=16</text>
-  <polygon points="128.0,588 128.0,557.0 227.5,556.1 327.0,540.5 426.5,493.8 526.0,402.9 526.0,588" fill="url(#areaMain)"/>
-  <polyline points="128.0,557.0 227.5,556.1 327.0,540.5 426.5,493.8 526.0,402.9" fill="none" stroke="#7dd3fc" stroke-width="3.2"/>
-  <circle cx="128.0" cy="557.0" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="128.0" y="545.0" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">32.1</text>
-  <circle cx="227.5" cy="556.1" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="227.5" y="544.1" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">33.0</text>
-  <circle cx="327.0" cy="540.5" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="327.0" y="528.5" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">49.2</text>
-  <circle cx="426.5" cy="493.8" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="416.5" y="485.8" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="end">97.5</text>
-  <circle cx="526.0" cy="402.9" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="516.0" y="392.9" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="end">191.4</text>
-  <line x1="664" y1="519.4" x2="1126" y2="519.4" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5,4" opacity="0.8"/>
-  <text x="1120" y="541.4" fill="#fbbf24" font-size="10" font-weight="600" text-anchor="end">B=1 --no-dflash floor (12.41 tok/s)</text>
-  <polyline points="698.0,410.6 796.5,496.8 895.0,520.1 993.5,520.7 1092.0,521.9" fill="none" stroke="#7dd3fc" stroke-width="3.2"/>
-  <circle cx="698.0" cy="410.6" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="698.0" y="398.6" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">32.1</text>
-  <circle cx="796.5" cy="496.8" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="808.5" y="488.8" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="start">16.5</text>
-  <circle cx="895.0" cy="520.1" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="895.0" y="508.1" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">12.3</text>
-  <circle cx="993.5" cy="520.7" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="993.5" y="508.7" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">12.2</text>
-  <circle cx="1092.0" cy="521.9" r="5.5" fill="#0ea5e9" stroke="#0b1020" stroke-width="2"/>
-  <text x="1092.0" y="509.9" fill="#7dd3fc" font-size="11.5" font-weight="700" text-anchor="middle">12.0</text>
-
-  <!-- Bottom Telemetry & Verification -->
-  <rect x="34" y="644" width="1112" height="236" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
-
-  <!-- Left: Full 6-Column CB Table -->
-  <rect x="52" y="660" width="664" height="204" rx="8" fill="#0f172a" stroke="#1e293b"/>
-  <text x="68" y="682" fill="#7dd3fc" font-size="12.5" font-weight="700">Continuous-Batching Telemetry (max_new = 64 · 100% Bit-Exact vs N=1)</text>
-  <g font-size="10.5" fill="#94a3b8" font-weight="700">
-    <text x="68" y="704">N</text>
-    <text x="160" y="704" text-anchor="end">Prefill</text>
-    <text x="258" y="704" text-anchor="end">Decode</text>
-    <text x="334" y="704" text-anchor="end">TTFT(s)</text>
-    <text x="412" y="704" text-anchor="end">Wall(s)</text>
-    <text x="500" y="704" text-anchor="end">Spec Hit</text>
-    <text x="614" y="704" text-anchor="end">Peak Mem</text>
-    <text x="702" y="704" text-anchor="end">Parity</text>
-  </g>
-  <line x1="68" y1="711" x2="702" y2="711" stroke="#1e293b"/>
-  <g font-size="11" fill="#e2e8f0" font-weight="400">
-    <text x="68" y="732">N=1</text>
-    <text x="160" y="732" text-anchor="end">189.6/s</text>
-    <text x="258" y="732" text-anchor="end">32.11/s</text>
-    <text x="334" y="732" text-anchor="end">0.854</text>
-    <text x="412" y="732" text-anchor="end">2.816</text>
-    <text x="500" y="732" text-anchor="end" fill="#94a3b8">16.5%</text>
-    <text x="614" y="732" text-anchor="end" fill="#cbd5e1">25.02G GPU</text>
-    <text x="702" y="732" text-anchor="end" fill="#7dd3fc">EXACT</text>
-  </g>
-  <g font-size="11" fill="#e2e8f0" font-weight="400">
-    <text x="68" y="757">N=2</text>
-    <text x="160" y="757" text-anchor="end">202.9/s</text>
-    <text x="258" y="757" text-anchor="end">33.01/s</text>
-    <text x="334" y="757" text-anchor="end">1.558</text>
-    <text x="412" y="757" text-anchor="end">5.374</text>
-    <text x="500" y="757" text-anchor="end" fill="#94a3b8">16.5%</text>
-    <text x="614" y="757" text-anchor="end" fill="#cbd5e1">25.02G GPU</text>
-    <text x="702" y="757" text-anchor="end" fill="#7dd3fc">EXACT</text>
-  </g>
-  <g font-size="11" fill="#e2e8f0" font-weight="400">
-    <text x="68" y="782">N=4</text>
-    <text x="160" y="782" text-anchor="end">204.2/s</text>
-    <text x="258" y="782" text-anchor="end">49.18/s</text>
-    <text x="334" y="782" text-anchor="end">2.879</text>
-    <text x="412" y="782" text-anchor="end">8.003</text>
-    <text x="500" y="782" text-anchor="end" fill="#94a3b8">-</text>
-    <text x="614" y="782" text-anchor="end" fill="#cbd5e1">25.02G GPU</text>
-    <text x="702" y="782" text-anchor="end" fill="#7dd3fc">EXACT</text>
-  </g>
-  <g font-size="11" fill="#e2e8f0" font-weight="400">
-    <text x="68" y="807">N=8</text>
-    <text x="160" y="807" text-anchor="end">205.0/s</text>
-    <text x="258" y="807" text-anchor="end">97.46/s</text>
-    <text x="334" y="807" text-anchor="end">4.820</text>
-    <text x="412" y="807" text-anchor="end">9.991</text>
-    <text x="500" y="807" text-anchor="end" fill="#94a3b8">-</text>
-    <text x="614" y="807" text-anchor="end" fill="#cbd5e1">25.02G GPU</text>
-    <text x="702" y="807" text-anchor="end" fill="#7dd3fc">EXACT</text>
-  </g>
-  <g font-size="11" fill="#7dd3fc" font-weight="700">
-    <text x="68" y="832">N=16</text>
-    <text x="160" y="832" text-anchor="end">205.0/s</text>
-    <text x="258" y="832" text-anchor="end">191.44/s</text>
-    <text x="334" y="832" text-anchor="end">9.638</text>
-    <text x="412" y="832" text-anchor="end">14.904</text>
-    <text x="500" y="832" text-anchor="end" fill="#94a3b8">-</text>
-    <text x="614" y="832" text-anchor="end" fill="#cbd5e1">25.02G GPU</text>
-    <text x="702" y="832" text-anchor="end" fill="#7dd3fc">EXACT</text>
-  </g>
-
-  <!-- Right: Verification & Highlights -->
-  <rect x="732" y="660" width="396" height="204" rx="8" fill="#0f172a" stroke="#1e293b"/>
-  <text x="748" y="682" fill="#7dd3fc" font-size="12.5" font-weight="700">Strix Halo (gfx1151) Verification &amp; Hardening</text>
-  <g font-size="10.8" fill="#cbd5e1">
-    <text x="748" y="708">• <tspan fill="#f8fafc" font-weight="700">Kernel Build:</tspan> 14/14 translated + native gfx1151 WMMA</text>
-    <text x="748" y="733">• <tspan fill="#f8fafc" font-weight="700">vs llama-server:</tspan> 50.91 vs 47.68 tok/s @ -73.7% GPU mem</text>
-    <text x="748" y="758">• <tspan fill="#f8fafc" font-weight="700">DFlash-2 Parity:</tspan> Bit-exact 210/705 vs gfx1201 (0/64)</text>
-    <text x="748" y="783">• <tspan fill="#f8fafc" font-weight="700">2500-tok SWA:</tspan> 0/48 diffs @ 47.09 tok/s (4096 ring)</text>
-    <text x="748" y="808">• <tspan fill="#f8fafc" font-weight="700">16/16 CANCEL:</tspan> Immediate preemption in 0.06s</text>
-    <text x="748" y="833">• <tspan fill="#f8fafc" font-weight="700">OpenAI SSE:</tspan> N=4 6.84s · N=8 10.17s · N=20 23.57s</text>
-  </g>
-
-  <!-- Footer -->
-  <text x="34" y="904" fill="#64748b" font-size="10.5">ROCm/plasm PR #103 · AMD Strix Halo 8060S (amd-halo-1 · gfx1151) · Native gfx1151 IU8 WMMA + Translated RDNA 3.5 Kernels</text>
+  <rect width="1180" height="930" rx="14" fill="url(#bg)"/>
+  <text x="34" y="42" fill="#f8fafc" font-size="21" font-weight="700">Muse Glimmer 1.5 30B (Q4_K) — Strix Halo (gfx1151) Decode &amp; CB Scaling</text>
+  <text x="34" y="65" fill="#94a3b8" font-size="11.5">AMD Strix Halo 8060S (gfx1151, 40 CU, 128 GiB Unified, 256 GB/s) · llm-test-infra ABBA + 1K-128K Sweep · COOL_C=40, Greedy</text>
+  <rect x="34" y="82" width="1112" height="218" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="106" fill="#f8fafc" font-size="14" font-weight="700">Official 16K Standard Cell Decode Speed (p01/p14/p21 avg, max_tokens=1024, pre-warmed)</text>
+  <line x1="410" y1="122" x2="410" y2="272" stroke="#334155" stroke-width="1.5"/>
+  <text x="410.0" y="288" fill="#94a3b8" font-size="10.5" text-anchor="middle">0</text>
+  <line x1="552.5" y1="122" x2="552.5" y2="272" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="552.5" y="288" fill="#94a3b8" font-size="10.5" text-anchor="middle">50</text>
+  <line x1="695.0" y1="122" x2="695.0" y2="272" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="695.0" y="288" fill="#94a3b8" font-size="10.5" text-anchor="middle">100</text>
+  <line x1="837.5" y1="122" x2="837.5" y2="272" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="837.5" y="288" fill="#94a3b8" font-size="10.5" text-anchor="middle">150</text>
+  <line x1="980.0" y1="122" x2="980.0" y2="272" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="980.0" y="288" fill="#94a3b8" font-size="10.5" text-anchor="middle">200 tok/s</text>
+  <text x="396" y="145" fill="#c4b5fd" font-size="12" font-weight="700" text-anchor="end">Plasm DF_B=24 (160K CB)</text>
+  <text x="396" y="159" fill="#94a3b8" font-size="10" text-anchor="end">23 drafts · 16.39 tok/rnd · p21 peak 171.0</text>
+  <rect x="410" y="132" width="431.2" height="28" rx="5" fill="url(#gradMain)"/>
+  <text x="851.2" y="151" fill="#c4b5fd" font-size="13" font-weight="700">151.3 tok/s  (+26.8%)</text>
+  <text x="396" y="193" fill="#93c5fd" font-size="12" font-weight="700" text-anchor="end">Plasm DF_B=16 (Phase 3)</text>
+  <text x="396" y="207" fill="#94a3b8" font-size="10" text-anchor="end">15 drafts · 13.49 tok/rnd</text>
+  <rect x="410" y="180" width="379.6" height="28" rx="5" fill="url(#gradSub)"/>
+  <text x="799.6" y="199" fill="#93c5fd" font-size="13" font-weight="700">133.2 tok/s  (+11.6%)</text>
+  <text x="396" y="241" fill="#cbd5e1" font-size="12" font-weight="700" text-anchor="end">llama-server HIP (DFlash-2)</text>
+  <text x="396" y="255" fill="#94a3b8" font-size="10" text-anchor="end">15 drafts max (hard cap) · 13.52 tok/rnd</text>
+  <rect x="410" y="228" width="340.0" height="28" rx="5" fill="url(#gradSlate)"/>
+  <text x="760.0" y="247" fill="#cbd5e1" font-size="13" font-weight="700">119.3 tok/s  (1.00x)</text>
+  <rect x="34" y="316" width="546" height="304" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="342" fill="#f8fafc" font-size="13.5" font-weight="700">Continuous Batching Aggregate Decode (N=1..16, EXACT parity)</text>
+  <line x1="96" y1="578.0" x2="556" y2="578.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="88" y="582.0" fill="#94a3b8" font-size="10" text-anchor="end">0</text>
+  <line x1="96" y1="525.5" x2="556" y2="525.5" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="88" y="529.5" fill="#94a3b8" font-size="10" text-anchor="end">60</text>
+  <line x1="96" y1="473.0" x2="556" y2="473.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="88" y="477.0" fill="#94a3b8" font-size="10" text-anchor="end">120</text>
+  <line x1="96" y1="420.5" x2="556" y2="420.5" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="88" y="424.5" fill="#94a3b8" font-size="10" text-anchor="end">180</text>
+  <line x1="96" y1="368.0" x2="556" y2="368.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="88" y="372.0" fill="#94a3b8" font-size="10" text-anchor="end">240</text>
+  <line x1="96" y1="578" x2="556" y2="578" stroke="#334155" stroke-width="1.5"/>
+  <polygon fill="url(#areaMain)" points="130.0,578.0 130.0,538.4 228.0,536.9 326.0,533.4 424.0,489.7 522.0,404.6 522.0,578.0"/>
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.8" points="130.0,538.4 228.0,536.9 326.0,533.4 424.0,489.7 522.0,404.6"/>
+  <circle cx="130.0" cy="538.4" r="4.5" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="130.0" y="528.4" fill="#c4b5fd" font-size="10" font-weight="700" text-anchor="middle">45.3</text>
+  <text x="130.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=1</text>
+  <circle cx="228.0" cy="536.9" r="4.5" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="228.0" y="526.9" fill="#c4b5fd" font-size="10" font-weight="700" text-anchor="middle">47.0</text>
+  <text x="228.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=2</text>
+  <circle cx="326.0" cy="533.4" r="4.5" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="326.0" y="523.4" fill="#c4b5fd" font-size="10" font-weight="700" text-anchor="middle">50.9</text>
+  <text x="326.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=4</text>
+  <circle cx="424.0" cy="489.7" r="4.5" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="424.0" y="479.7" fill="#c4b5fd" font-size="10" font-weight="700" text-anchor="middle">100.9</text>
+  <text x="424.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=8</text>
+  <circle cx="522.0" cy="404.6" r="4.5" fill="#a78bfa" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="522.0" y="394.6" fill="#c4b5fd" font-size="10" font-weight="700" text-anchor="middle">198.1</text>
+  <text x="522.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">N=16</text>
+  <rect x="600" y="316" width="546" height="304" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="620" y="342" fill="#f8fafc" font-size="13.5" font-weight="700">Warm 1K -&gt; 128K Decode (code-ctx2, DF_B=24, 1024 gen)</text>
+  <line x1="662" y1="578.0" x2="1122" y2="578.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="582.0" fill="#94a3b8" font-size="10" text-anchor="end">0</text>
+  <line x1="662" y1="525.5" x2="1122" y2="525.5" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="529.5" fill="#94a3b8" font-size="10" text-anchor="end">50</text>
+  <line x1="662" y1="473.0" x2="1122" y2="473.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="477.0" fill="#94a3b8" font-size="10" text-anchor="end">100</text>
+  <line x1="662" y1="420.5" x2="1122" y2="420.5" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="424.5" fill="#94a3b8" font-size="10" text-anchor="end">150</text>
+  <line x1="662" y1="368.0" x2="1122" y2="368.0" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="372.0" fill="#94a3b8" font-size="10" text-anchor="end">200</text>
+  <line x1="662" y1="578" x2="1122" y2="578" stroke="#334155" stroke-width="1.5"/>
+  <line x1="662" y1="419.1" x2="1122" y2="419.1" stroke="#c4b5fd" stroke-width="1.5" stroke-dasharray="6,4"/>
+  <text x="1118" y="413.1" fill="#c4b5fd" font-size="10" font-weight="700" text-anchor="end">16K ABBA avg 151.3 tok/s</text>
+  <polygon fill="url(#areaAmber)" points="684.0,578.0 684.0,389.4 743.4,527.3 802.9,527.5 862.3,527.3 921.7,517.1 981.1,530.7 1040.6,524.9 1100.0,536.0 1100.0,578.0"/>
+  <polyline fill="none" stroke="#f59e0b" stroke-width="2.8" points="684.0,389.4 743.4,527.3 802.9,527.5 862.3,527.3 921.7,517.1 981.1,530.7 1040.6,524.9 1100.0,536.0"/>
+  <circle cx="684.0" cy="389.4" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="684.0" y="379.4" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">179.6</text>
+  <text x="684.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">1K</text>
+  <circle cx="743.4" cy="527.3" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="753.4" y="518.3" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">48.3</text>
+  <text x="743.4" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">2K</text>
+  <circle cx="802.9" cy="527.5" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="802.9" y="517.5" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">48.1</text>
+  <text x="802.9" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">4K</text>
+  <circle cx="862.3" cy="527.3" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="862.3" y="543.3" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">48.2</text>
+  <text x="862.3" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">8K</text>
+  <circle cx="921.7" cy="517.1" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="921.7" y="507.1" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">58.0</text>
+  <text x="921.7" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">16K</text>
+  <circle cx="981.1" cy="530.7" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="981.1" y="520.7" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">45.0</text>
+  <text x="981.1" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">32K</text>
+  <circle cx="1040.6" cy="524.9" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="1040.6" y="514.9" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">50.6</text>
+  <text x="1040.6" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">64K</text>
+  <circle cx="1100.0" cy="536.0" r="4.5" fill="#f59e0b" stroke="#0b1020" stroke-width="1.5"/>
+  <text x="1100.0" y="526.0" fill="#fcd34d" font-size="10" font-weight="700" text-anchor="middle">40.0</text>
+  <text x="1100.0" y="596.0" fill="#cbd5e1" font-size="10.5" text-anchor="middle">128K</text>
+  <rect x="34" y="636" width="1112" height="264" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="660" fill="#f8fafc" font-size="13.5" font-weight="700">Official 16K Standard Cell (A B B A A B, p01/p14/p21, max_tokens=1024, COOL_C=40, greedy)</text>
+  <text x="54" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="start">Arm / Prompt</text>
+  <text x="430" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="end">Prefill tok/s</text>
+  <text x="560" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="end">Decode tok/s</text>
+  <text x="665" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="end">TTFT (s)</text>
+  <text x="765" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="end">Wall (s)</text>
+  <text x="965" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="end">Spec Hit (tok/rnd)</text>
+  <text x="1126" y="684" fill="#94a3b8" font-size="11" font-weight="700" text-anchor="end">Peak GiB</text>
+  <line x1="54" y1="692" x2="1126" y2="692" stroke="#334155" stroke-width="1"/>
+  <text x="54" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="start">Plasm DF_B=24 · p01 (16,649t)</text>
+  <text x="430" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">554.2</text>
+  <text x="560" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">142.59</text>
+  <text x="665" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">30.04</text>
+  <text x="765" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">37.22</text>
+  <text x="965" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">62.8% (15.43)</text>
+  <text x="1126" y="712" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">37.16</text>
+  <text x="54" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="start">Plasm DF_B=24 · p14 (16,709t)</text>
+  <text x="430" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">554.0</text>
+  <text x="560" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">140.34</text>
+  <text x="665" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">30.16</text>
+  <text x="765" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">37.45</text>
+  <text x="965" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">62.1% (15.29)</text>
+  <text x="1126" y="736" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">37.16</text>
+  <text x="54" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="start">Plasm DF_B=24 · p21 (16,764t)</text>
+  <text x="430" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">554.7</text>
+  <text x="560" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">171.00</text>
+  <text x="665" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">30.22</text>
+  <text x="765" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">36.20</text>
+  <text x="965" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">75.9% (18.46)</text>
+  <text x="1126" y="760" fill="#e2e8f0" font-size="11" font-weight="400" text-anchor="end">37.16</text>
+  <rect x="46" y="769" width="1088" height="21" rx="4" fill="#1e293b"/>
+  <text x="54" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="start">Plasm DF_B=24 · MEAN (3/3 win)</text>
+  <text x="430" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="end">554.3</text>
+  <text x="560" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="end">151.31</text>
+  <text x="665" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="end">30.14</text>
+  <text x="765" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="end">36.96</text>
+  <text x="965" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="end">66.9% (16.39)</text>
+  <text x="1126" y="784" fill="#c4b5fd" font-size="11" font-weight="700" text-anchor="end">37.16</text>
+  <text x="54" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="start">llama-server HIP · p01/p14/p21 MEAN</text>
+  <text x="430" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="end">463.9</text>
+  <text x="560" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="end">119.30</text>
+  <text x="665" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="end">36.01</text>
+  <text x="765" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="end">44.62</text>
+  <text x="965" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="end">85.0% (13.52)</text>
+  <text x="1126" y="808" fill="#cbd5e1" font-size="11" font-weight="400" text-anchor="end">19.37</text>
+  <rect x="46" y="817" width="1088" height="21" rx="4" fill="#1e293b"/>
+  <text x="54" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="start">Plasm vs llama-server HIP (delta)</text>
+  <text x="430" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="end">+19.5%</text>
+  <text x="560" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="end">+26.8%</text>
+  <text x="665" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="end">-16.3%</text>
+  <text x="765" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="end">-17.2%</text>
+  <text x="965" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="end">+21.3% tok/rnd</text>
+  <text x="1126" y="832" fill="#34d399" font-size="11" font-weight="700" text-anchor="end">160K KV</text>
+  <text x="54" y="886" fill="#64748b" font-size="10.5">Strix Halo 8060S (gfx1151, 128 GiB unified) · commit a0e6dd0 · 16+5 kernels PASS · CB N=1..16 EXACT · Full hardening PASS.</text>
 </svg>
