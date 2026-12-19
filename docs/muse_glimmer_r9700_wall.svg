@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 920" width="1180" height="920" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="gradMain" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="gradSub" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#7c3aed"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <linearGradient id="gradAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#d97706"/>
+      <stop offset="100%" stop-color="#fbbf24"/>
+    </linearGradient>
+    <linearGradient id="gradSlate" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#475569"/>
+      <stop offset="100%" stop-color="#64748b"/>
+    </linearGradient>
+    <linearGradient id="gradAmberV" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#d97706"/>
+    </linearGradient>
+    <linearGradient id="gradMainV" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="areaMain" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="areaAmber" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#f59e0b" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#f59e0b" stop-opacity="0.02"/>
+    </linearGradient>
+  </defs>
+  <rect width="1180" height="920" rx="14" fill="url(#bg)"/>
+
+  <!-- Header -->
+  <text x="34" y="42" fill="#f8fafc" font-size="22" font-weight="700">Plasm (pl.asm) — Muse Glimmer 1.5 30B Wall Time on R9700 (gfx1201)</text>
+  <text x="34" y="65" fill="#94a3b8" font-size="12">AMD Navi 48 · gfx1201 · 32 GiB GDDR6 · Pure NASM Zero-Libc /dev/kfd · Muse-Glimmer-1.5-30B-INT4-Q4_K · Greedy</text>
+
+  <!-- Top Section: Single-Stream Stacked Wall Time (Prefill TTFT + Decode) -->
+  <rect x="34" y="82" width="1112" height="222" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="106" fill="#f8fafc" font-size="14" font-weight="700">Single-Stream End-to-End Wall Time (162-tok prompt · DFlash-2 emits 4× tokens in same time)</text>
+  <!-- Legend -->
+  <rect x="854" y="94" width="12" height="12" rx="2" fill="url(#gradAmber)"/>
+  <text x="872" y="104" fill="#fcd34d" font-size="11" font-weight="600">Prefill (TTFT)</text>
+  <rect x="992" y="94" width="12" height="12" rx="2" fill="url(#gradMain)"/>
+  <text x="1010" y="104" fill="#6ee7b7" font-size="11" font-weight="600">Decode Window</text>
+  <line x1="412" y1="122" x2="412" y2="276" stroke="#334155" stroke-width="1.5"/>
+  <text x="412.0" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">0s</text>
+  <line x1="495.3" y1="122" x2="495.3" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="495.3" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">0.5s</text>
+  <line x1="578.6" y1="122" x2="578.6" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="578.6" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">1.0s</text>
+  <line x1="661.9" y1="122" x2="661.9" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="661.9" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">1.5s</text>
+  <line x1="745.1" y1="122" x2="745.1" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="745.1" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">2.0s</text>
+  <line x1="828.4" y1="122" x2="828.4" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="828.4" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">2.5s</text>
+  <line x1="911.7" y1="122" x2="911.7" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="911.7" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">3.0s</text>
+  <line x1="995.0" y1="122" x2="995.0" y2="276" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="995.0" y="292" fill="#94a3b8" font-size="10.5" text-anchor="middle">3.5s</text>
+  <text x="398" y="155" fill="#f8fafc" font-size="12" font-weight="700" text-anchor="end">Plasm + DFlash-2 (256 gen)</text>
+  <text x="398" y="170" fill="#94a3b8" font-size="10" text-anchor="end">0.409s prefill + 2.382s decode · 107.05 tok/s</text>
+  <rect x="412" y="142" width="68.1" height="36" rx="3" fill="url(#gradAmber)"/>
+  <rect x="480.1" y="142" width="396.8" height="36" rx="4" fill="url(#gradMain)"/>
+  <text x="886.9" y="165.0" fill="#6ee7b7" font-size="12.5" font-weight="700">2.791s (256 tok)</text>
+  <text x="398" y="223" fill="#cbd5e1" font-size="12" font-weight="700" text-anchor="end">Plasm --no-dflash (64 gen)</text>
+  <text x="398" y="238" fill="#94a3b8" font-size="10" text-anchor="end">0.422s prefill + 2.380s decode · 26.47 tok/s</text>
+  <rect x="412" y="210" width="70.3" height="36" rx="3" fill="url(#gradAmber)"/>
+  <rect x="482.3" y="210" width="396.4" height="36" rx="4" fill="url(#gradSub)"/>
+  <text x="888.7" y="233.0" fill="#d8b4fe" font-size="12.5" font-weight="700">2.802s (64 tok)</text>
+
+  <!-- Middle Section: Stacked CB Wall Time & Live OpenAI SSE Wall Time -->
+  <rect x="34" y="320" width="546" height="308" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <rect x="600" y="320" width="546" height="308" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <text x="54" y="344" fill="#f8fafc" font-size="13.5" font-weight="700">CB Wall Time Breakdown: Prefill + Decode (s · N = 1..16)</text>
+  <text x="620" y="344" fill="#f8fafc" font-size="13.5" font-weight="700">Live OpenAI HTTP SSE Wall Time (N = 4, 8, 20 queued)</text>
+  <line x1="94" y1="588.0" x2="560" y2="588.0" stroke="#334155" stroke-width="1.5" />
+  <text x="84" y="592.0" fill="#94a3b8" font-size="10.5" text-anchor="end">0s</text>
+  <line x1="94" y1="533.4" x2="560" y2="533.4" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="84" y="537.4" fill="#94a3b8" font-size="10.5" text-anchor="end">2s</text>
+  <line x1="94" y1="478.8" x2="560" y2="478.8" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="84" y="482.8" fill="#94a3b8" font-size="10.5" text-anchor="end">4s</text>
+  <line x1="94" y1="424.2" x2="560" y2="424.2" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="84" y="428.2" fill="#94a3b8" font-size="10.5" text-anchor="end">6s</text>
+  <line x1="94" y1="369.6" x2="560" y2="369.6" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="84" y="373.6" fill="#94a3b8" font-size="10.5" text-anchor="end">8s</text>
+  <line x1="94" y1="356" x2="94" y2="588" stroke="#334155" stroke-width="1.5"/>
+  <rect x="105.0" y="576.9" width="54" height="11.1" rx="3" fill="url(#gradAmberV)"/>
+  <rect x="105.0" y="552.0" width="54" height="24.9" rx="4" fill="url(#gradMainV)"/>
+  <text x="132.0" y="544.0" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="middle">1.32s</text>
+  <text x="132.0" y="568.5" fill="#0b1020" font-size="9.5" font-weight="700" text-anchor="middle">0.9s</text>
+  <text x="132.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=1</text>
+  <rect x="202.5" y="567.8" width="54" height="20.2" rx="3" fill="url(#gradAmberV)"/>
+  <rect x="202.5" y="519.3" width="54" height="48.5" rx="4" fill="url(#gradMainV)"/>
+  <text x="229.5" y="511.3" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="middle">2.52s</text>
+  <text x="229.5" y="547.6" fill="#0b1020" font-size="9.5" font-weight="700" text-anchor="middle">1.8s</text>
+  <text x="229.5" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=2</text>
+  <rect x="300.0" y="550.8" width="54" height="37.2" rx="3" fill="url(#gradAmberV)"/>
+  <rect x="300.0" y="483.7" width="54" height="67.1" rx="4" fill="url(#gradMainV)"/>
+  <text x="327.0" y="475.7" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="middle">3.82s</text>
+  <text x="327.0" y="521.2" fill="#0b1020" font-size="9.5" font-weight="700" text-anchor="middle">2.5s</text>
+  <text x="327.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=4</text>
+  <rect x="397.5" y="525.6" width="54" height="62.4" rx="3" fill="url(#gradAmberV)"/>
+  <rect x="397.5" y="457.9" width="54" height="67.7" rx="4" fill="url(#gradMainV)"/>
+  <text x="424.5" y="449.9" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="middle">4.77s</text>
+  <text x="424.5" y="495.7" fill="#0b1020" font-size="9.5" font-weight="700" text-anchor="middle">2.5s</text>
+  <text x="424.5" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=8</text>
+  <rect x="495.0" y="463.2" width="54" height="124.8" rx="3" fill="url(#gradAmberV)"/>
+  <rect x="495.0" y="394.3" width="54" height="68.8" rx="4" fill="url(#gradMainV)"/>
+  <text x="522.0" y="386.3" fill="#f8fafc" font-size="11.5" font-weight="700" text-anchor="middle">7.09s</text>
+  <text x="522.0" y="432.8" fill="#0b1020" font-size="9.5" font-weight="700" text-anchor="middle">2.5s</text>
+  <text x="522.0" y="608" fill="#cbd5e1" font-size="11.5" font-weight="600" text-anchor="middle">N=16</text>
+  <rect x="104" y="364" width="218" height="44" rx="6" fill="#0f172a" stroke="#1e293b" opacity="0.92"/>
+  <rect x="114" y="372" width="10" height="10" rx="2" fill="url(#gradMain)"/>
+  <text x="130" y="381" fill="#6ee7b7" font-size="10.5" font-weight="600">Decode (flat across N=4→16)</text>
+  <rect x="114" y="390" width="10" height="10" rx="2" fill="url(#gradAmber)"/>
+  <text x="130" y="399" fill="#fcd34d" font-size="10.5" font-weight="600">Prefill TTFT (B=16 chunks)</text>
+  <line x1="664" y1="588.0" x2="1126" y2="588.0" stroke="#334155" stroke-width="1.5" />
+  <text x="654" y="592.0" fill="#94a3b8" font-size="10.5" text-anchor="end">0s</text>
+  <line x1="664" y1="538.3" x2="1126" y2="538.3" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="542.3" fill="#94a3b8" font-size="10.5" text-anchor="end">3s</text>
+  <line x1="664" y1="488.6" x2="1126" y2="488.6" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="492.6" fill="#94a3b8" font-size="10.5" text-anchor="end">6s</text>
+  <line x1="664" y1="438.9" x2="1126" y2="438.9" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="442.9" fill="#94a3b8" font-size="10.5" text-anchor="end">9s</text>
+  <line x1="664" y1="389.1" x2="1126" y2="389.1" stroke="#1e293b" stroke-width="1" stroke-dasharray="4,4"/>
+  <text x="654" y="393.1" fill="#94a3b8" font-size="10.5" text-anchor="end">12s</text>
+  <line x1="664" y1="356" x2="664" y2="588" stroke="#334155" stroke-width="1.5"/>
+  <rect x="661.0" y="534.1" width="82" height="53.9" rx="6" fill="url(#gradMainV)"/>
+  <text x="702.0" y="524.1" fill="#6ee7b7" font-size="12.5" font-weight="700" text-anchor="middle">3.25s</text>
+  <text x="702.0" y="607" fill="#cbd5e1" font-size="11" font-weight="700" text-anchor="middle">N=4 SSE</text>
+  <text x="702.0" y="621" fill="#94a3b8" font-size="9.5" text-anchor="middle">exact_vs_N1=True</text>
+  <rect x="854.0" y="507.5" width="82" height="80.5" rx="6" fill="url(#gradMainV)"/>
+  <text x="895.0" y="497.5" fill="#6ee7b7" font-size="12.5" font-weight="700" text-anchor="middle">4.86s</text>
+  <text x="895.0" y="607" fill="#cbd5e1" font-size="11" font-weight="700" text-anchor="middle">N=8 SSE</text>
+  <text x="895.0" y="621" fill="#94a3b8" font-size="9.5" text-anchor="middle">exact_vs_N1=True</text>
+  <rect x="1047.0" y="399.4" width="82" height="188.6" rx="6" fill="url(#gradSub)"/>
+  <text x="1088.0" y="389.4" fill="#d8b4fe" font-size="12.5" font-weight="700" text-anchor="middle">11.38s</text>
+  <text x="1088.0" y="607" fill="#cbd5e1" font-size="11" font-weight="700" text-anchor="middle">N=20 SSE</text>
+  <text x="1088.0" y="621" fill="#94a3b8" font-size="9.5" text-anchor="middle">queued (&gt;16 slots)</text>
+
+  <!-- Bottom Telemetry & Notes -->
+  <rect x="34" y="644" width="1112" height="236" rx="10" fill="#141c2c" stroke="#1f2937" stroke-width="1.5"/>
+  <rect x="52" y="660" width="664" height="204" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="68" y="682" fill="#6ee7b7" font-size="12.5" font-weight="700">Verified End-to-End Wall Time Telemetry (Prefill + Decode Breakdown · EXACT)</text>
+  <g font-size="10.5" fill="#94a3b8" font-weight="700">
+    <text x="68" y="704">N</text>
+    <text x="160" y="704" text-anchor="end">Prefill</text>
+    <text x="258" y="704" text-anchor="end">Decode</text>
+    <text x="334" y="704" text-anchor="end">TTFT(s)</text>
+    <text x="412" y="704" text-anchor="end">Dec(s)</text>
+    <text x="492" y="704" text-anchor="end">Wall(s)</text>
+    <text x="614" y="704" text-anchor="end">Peak Mem</text>
+    <text x="702" y="704" text-anchor="end">Parity</text>
+  </g>
+  <line x1="68" y1="711" x2="702" y2="711" stroke="#1e293b"/>
+  <g font-size="11" fill="#e2e8f0" font-weight="400">
+    <text x="68" y="732">N=1</text>
+    <text x="160" y="732" text-anchor="end">400.0/s</text>
+    <text x="258" y="732" text-anchor="end">69.02/s</text>
+    <text x="334" y="732" text-anchor="end" fill="#fcd34d">0.405</text>
+    <text x="412" y="732" text-anchor="end" fill="#6ee7b7">0.913</text>
+    <text x="492" y="732" text-anchor="end" fill="#f8fafc" font-weight="700">1.318</text>
+    <text x="614" y="732" text-anchor="end" fill="#cbd5e1">24.76G GPU</text>
+    <text x="702" y="732" text-anchor="end" fill="#6ee7b7">EXACT</text>
+  </g>
+  <g font-size="11" fill="#e2e8f0" font-weight="400">
+    <text x="68" y="757">N=2</text>
+    <text x="160" y="757" text-anchor="end">427.5/s</text>
+    <text x="258" y="757" text-anchor="end">70.93/s</text>
+    <text x="334" y="757" text-anchor="end" fill="#fcd34d">0.739</text>
+    <text x="412" y="757" text-anchor="end" fill="#6ee7b7">1.777</text>
+    <text x="492" y="757" text-anchor="end" fill="#f8fafc" font-weight="700">2.516</text>
+    <text x="614" y="757" text-anchor="end" fill="#cbd5e1">24.76G GPU</text>
+    <text x="702" y="757" text-anchor="end" fill="#6ee7b7">EXACT</text>
+  </g>
+  <g font-size="11" fill="#e2e8f0" font-weight="400">
+    <text x="68" y="782">N=4</text>
+    <text x="160" y="782" text-anchor="end">431.1/s</text>
+    <text x="258" y="782" text-anchor="end">102.49/s</text>
+    <text x="334" y="782" text-anchor="end" fill="#fcd34d">1.364</text>
+    <text x="412" y="782" text-anchor="end" fill="#6ee7b7">2.459</text>
+    <text x="492" y="782" text-anchor="end" fill="#f8fafc" font-weight="700">3.823</text>
+    <text x="614" y="782" text-anchor="end" fill="#cbd5e1">24.76G GPU</text>
+    <text x="702" y="782" text-anchor="end" fill="#6ee7b7">EXACT</text>
+  </g>
+  <g font-size="11" fill="#e2e8f0" font-weight="400">
+    <text x="68" y="807">N=8</text>
+    <text x="160" y="807" text-anchor="end">431.8/s</text>
+    <text x="258" y="807" text-anchor="end">203.27/s</text>
+    <text x="334" y="807" text-anchor="end" fill="#fcd34d">2.288</text>
+    <text x="412" y="807" text-anchor="end" fill="#6ee7b7">2.480</text>
+    <text x="492" y="807" text-anchor="end" fill="#f8fafc" font-weight="700">4.768</text>
+    <text x="614" y="807" text-anchor="end" fill="#cbd5e1">24.76G GPU</text>
+    <text x="702" y="807" text-anchor="end" fill="#6ee7b7">EXACT</text>
+  </g>
+  <g font-size="11" fill="#6ee7b7" font-weight="700">
+    <text x="68" y="832">N=16</text>
+    <text x="160" y="832" text-anchor="end">432.1/s</text>
+    <text x="258" y="832" text-anchor="end">399.78/s</text>
+    <text x="334" y="832" text-anchor="end" fill="#fcd34d">4.574</text>
+    <text x="412" y="832" text-anchor="end" fill="#6ee7b7">2.521</text>
+    <text x="492" y="832" text-anchor="end" fill="#f8fafc" font-weight="700">7.095</text>
+    <text x="614" y="832" text-anchor="end" fill="#cbd5e1">24.76G GPU</text>
+    <text x="702" y="832" text-anchor="end" fill="#6ee7b7">EXACT</text>
+  </g>
+  <rect x="732" y="660" width="396" height="204" rx="8" fill="#0f172a" stroke="#1e293b"/>
+  <text x="748" y="682" fill="#6ee7b7" font-size="12.5" font-weight="700">R9700 (gfx1201) Wall-Time Highlights</text>
+  <g font-size="10.8" fill="#cbd5e1">
+    <text x="748" y="708">• <tspan fill="#f8fafc" font-weight="700">4× More Output:</tspan> 256 tok DF2 (2.79s) &lt; 64 tok raw (2.80s)</text>
+    <text x="748" y="733">• <tspan fill="#f8fafc" font-weight="700">Flat Decode:</tspan> N=4 (2.46s) ≈ N=8 (2.48s) ≈ N=16 (2.52s)</text>
+    <text x="748" y="758">• <tspan fill="#f8fafc" font-weight="700">16 Streams Total:</tspan> 1,024 tok in 7.10s (0.44s/req)</text>
+    <text x="748" y="783">• <tspan fill="#f8fafc" font-weight="700">OpenAI N=4 / N=8:</tspan> 3.25s / 4.86s live SSE (100% EXACT)</text>
+    <text x="748" y="808">• <tspan fill="#f8fafc" font-weight="700">Burst Queueing:</tspan> N=20 SSE in 11.38s (0 Errno 104)</text>
+    <text x="748" y="833">• <tspan fill="#f8fafc" font-weight="700">16/16 CANCEL:</tspan> Preempts full batch in 0.01s</text>
+  </g>
+  <text x="34" y="904" fill="#64748b" font-size="10.5">ROCm/plasm PR #103 · Radeon AI PRO R9700 (tea-rack · gfx1201) · Native Wave32 IU8 WMMA + Zero-Libc Static ELF</text>
+</svg>
