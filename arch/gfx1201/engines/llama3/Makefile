@@ -10,6 +10,8 @@ LINK_FLAGS := -static -nostdlib -z noexecstack
 
 PROGRAMS := $(BUILD)/test_allreduce
 KERNELS := k_copy_f32 k_quant_q8_1 k_rmsnorm \
+	k_l3_rope_kv k_l3_argmax k_l3_projection k_l3_gemv_q8 k_l3_prefill_q8 \
+	k_l3_attn_split k_l3_attn_merge k_l3_rmsnorm_q8 \
 	k_lamport_ar_res k_ar_two_shot k_ar_res_norm_q8_1 k_ar_batch k_ar_batch_norm_q8_1
 KERNEL_BINS := $(KERNELS:%=$(BUILD)/%.bin)
 AR_KERNELS := $(filter k_lamport_% k_ar_%,$(KERNELS))
@@ -19,7 +21,7 @@ AR_BINS := $(AR_KERNELS:%=$(BUILD)/%.bin) $(TIMED_BINS)
 vpath k_%.asm kernels $(QWEN) ../dense
 
 .PHONY: all verify clean
-all: $(PROGRAMS)
+all: $(PROGRAMS) $(KERNEL_BINS)
 
 $(BUILD):
 	mkdir -p $@
