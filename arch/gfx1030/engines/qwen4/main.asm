@@ -66,7 +66,7 @@ rel_s1:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf',0
 rel_s2:         db 'qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf',0
 def_prompt:     db 'Explain in two short sentences what a GPU is.',0
 
-m_banner:       db '=== QWEN4-35B-A3B PURE-NASM RDNA4 (gfx1201) ZERO-LIBC /dev/kfd ENGINE ===',10,0
+m_banner:       db '=== QWEN4-35B-A3B PURE-NASM RDNA2 (gfx1030) ZERO-LIBC /dev/kfd ENGINE ===',10,0
 m_prompt_hdr:   db 'Prompt: ',0
 m_prefill:      db 'Prefilling prompt tokens...',10,0
 m_gen_hdr:      db '--- Output ---',10,0

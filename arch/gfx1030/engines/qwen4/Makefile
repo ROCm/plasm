@@ -46,7 +46,8 @@ $(BUILD)/qwen4_kfd: $(BUILD)/main.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwe
 
 verify: $(KERNEL_BINS) $(BUILD)/qwen4_kfd
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		report=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch gfx1030 --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
 	done
 	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
 	readelf -lW $(BUILD)/qwen4_kfd | grep GNU_STACK

@@ -17,8 +17,8 @@ RDNA4_KERNEL_DESC 256, 96, 0, 32, 0, 0x80
 times (256 - 64) db 0
 
     ; tgid = t * 32 + hv (0..127)
-    R4_S_LSHR_B32        2, S_TTMP9, R_IMM(5)       ; s2 = t (0..3)
     R4_S_AND_B32         3, S_TTMP9, R_IMM(31)      ; s3 = hv (0..31)
+    R4_S_LSHR_B32        2, S_TTMP9, R_IMM(5)       ; s2 = t (0..3)
 
     ; Load kernarg pointers
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_q8, s[6:7]=qkv, s[8:9]=z

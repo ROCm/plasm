@@ -106,7 +106,7 @@ s_idx_qn:       db '.indexer.q_norm.weight',0
 s_idx_kn:       db '.indexer.k_norm.weight',0
 %endif
 
-m_uploading:    db 'QWEN4-KFD: uploading 21.7 GiB weights to Navi 48 VRAM...',10,0
+m_uploading:    db 'QWEN4-KFD: uploading 21.7 GiB weights to gfx1030 VRAM...',10,0
 m_uploaded:     db 'QWEN4-KFD: VRAM upload complete! Shard 2 Engram (11.5 GiB) mmap-ed in host RAM.',10,0
 m_err_gguf:     db 'QWEN4-KFD FATAL: GGUF load error code=0x',0
 m_nl:           db 10,0
