@@ -982,7 +982,8 @@ qsa_attn_layer:
 %endif
 
 ; ============================================================================
-; qwen4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id
+; qwen4_forward_token(edi = tok_id, esi = pos, edx = do_lm_head) -> eax = next_tok_id
+;   do_lm_head = 0 skips the output HC mix, LM head and argmax (eax is then undefined).
 ; ============================================================================
 qwen4_forward_token:
     push rbx
@@ -993,6 +994,7 @@ qwen4_forward_token:
 
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
+    push rdx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
     ; Reset per-token kernarg bump pointer
@@ -1478,6 +1480,10 @@ qwen4_forward_token:
     mov dword [r9+0x10],Q4_HC_DIM
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
+    ; Prefill needs the next-token prediction only after the last prompt token
+    cmp dword [rsp],0
+    je .tok_sync
+
     ; 4. Final Output HC Mix (replaces output_norm)
     mov rdi,[g_out_hc_norm]
     mov rsi,[g_out_hc_down]
@@ -1515,6 +1521,7 @@ qwen4_forward_token:
     mov [r9+0x10],rdx
     ENQ KSLOT_ARGMAX_S2, 256, 256, 2048, 1
 
+.tok_sync:
     ; Single GPU sync per token!
     call kfd_sync
     test rax,rax
@@ -1523,6 +1530,7 @@ qwen4_forward_token:
     mov rax,[g_argmax]
     mov eax,[rax]
 
+    pop rdx
     pop r15
     pop r14
     pop r13
@@ -3383,6 +3391,10 @@ _start:
 .pf_lp:
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
+    lea rax,[r14+1]
+    xor edx,edx
+    cmp rax,r13
+    setae dl                    ; do_lm_head = 1 on the last prompt token only
     call qwen4_forward_token
     mov r15d,eax                ; predicted next token
     ; Populate blk.40 MTP KV cache for prompt positions 0..n_prompt-2
