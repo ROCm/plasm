@@ -9,6 +9,8 @@
  *   gpus <n>                             open n GPUs (first directive); select one with 'on'
  *   on <g>                               later buffers, kernels and dispatches go to GPU g
  *   bufp2p <name> <bytes> zero|fill <b>  VRAM owned by the current GPU, mapped into every open GPU (xGMI)
+ *   bufgtt <name> <bytes> <init>         pinned host memory (GTT, KFD flags 0xA0000002) mapped to the
+ *                                        current GPU; same <init> forms as buf (host-tier KV arena tests)
  *   stage                                record the current dispatch (GPU, kernel, grid, args) for timestaged
  *   timestaged <warmup> <iters>          every iteration enqueues all staged dispatches (each on its GPU),
  *                                        then one wait: wall time an iteration; 'stage clear' empties the list
@@ -189,7 +191,7 @@ static void *load_kernel(const char *path) {
     if (n_kerns == MAX_KERNELS) die("too many kernels", path);
     uint64_t n = file_size(path);
     if (n <= 256) die("kernel image too small", path);
-    void *va = kfd_mgpu_alloc_vram(gpu, (n + 4096 + 4095) & ~4095ull, KFD_ALLOC_VRAM_EXEC);
+    void *va = kfd_mgpu_alloc_vram(gpu, (n + 32768 + 4095) & ~4095ull /* 32 KiB prefetch guard */, KFD_ALLOC_VRAM_EXEC);
     if (!va) die("out of VRAM for kernel", path);
     read_file(path, va, n);
     __sync_synchronize();
@@ -324,6 +326,16 @@ int main(int argc, char **argv) {
             b->size = parse_u64(tok[2]);
             b->va = kfd_mgpu_alloc_vram(gpu, (b->size + 4095) & ~4095ull, KFD_ALLOC_VRAM_PUBLIC);
             if (!b->va) die("out of VRAM", tok[1]);
+            init_buf(b, tok, nt, 3);
+            n_bufs++;
+        } else if (!strcmp(d, "bufgtt")) {
+            if (nt < 4) die("bufgtt needs <name> <bytes> <init>", NULL);
+            if (n_bufs == MAX_BUFS) die("too many buffers", tok[1]);
+            struct buf *b = &bufs[n_bufs];
+            snprintf(b->name, sizeof(b->name), "%s", tok[1]);
+            b->size = parse_u64(tok[2]);
+            b->va = kfd_mgpu_alloc_vram(gpu, (b->size + 4095) & ~4095ull, 0xA0000002u); /* GTT|WRITABLE|PUBLIC */
+            if (!b->va) die("out of GTT", tok[1]);
             init_buf(b, tok, nt, 3);
             n_bufs++;
         } else if (!strcmp(d, "bufp2p")) {

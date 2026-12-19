@@ -65,6 +65,8 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_qkv_rope_paged_kv_fp8_ergo \
 	k_cb_gqa_mixed_splitkv_fp8_ergo \
 	k_cb_gqa_splitkv_merge_bf16_ergo \
+	k_cb_gqa_pairv_fp8_ergo \
+	k_cb_gqa_decodev_fp8_ergo \
 	k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo \
 	k_cb_moe_dn_mxfp4_persist_tk512_ergo
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))

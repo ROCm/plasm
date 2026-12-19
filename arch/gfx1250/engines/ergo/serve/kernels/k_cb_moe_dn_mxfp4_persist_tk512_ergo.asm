@@ -31,6 +31,17 @@
 bits 64
 %include "gfx1250_strict.inc"
 
+%macro G1250_S_WAIT_ALU 1
+    dd (0xBF880000 | ((%1) & 0xFFFF))
+%endmacro
+
+%macro G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 6 ; vdst, vsrcA, vsrcB, vsrcC, vscaleA, vscaleB
+    dd 0xCC352000
+    dd (0x02020000 | (((256 + (%6)) & 0x1FF) << 9) | ((256 + (%5)) & 0x1FF))
+    dd (0xCC336000 | ((%1) & 0xFF))
+    dd (0x04000000 | (((256 + (%4)) & 0x1FF) << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
+%endmacro
+
 %define WAVES_PER_WG    2
 %define STAGES          2
 %define TILE_K          512
@@ -118,6 +129,7 @@ bits 64
 
 %macro CONSUME_TDM_STAGE 2 ; stage_idx, reissue_flag
     R4_V_ADD_NC_U32_E32  7, (56 + (%1)), 5
+    G1250_S_WAIT_ALU     0x0f9f                     ; gfx1250 hazard fix: VALU v7/v8 -> DS addr
     %define _WS0         0
     %define _WS1         WS_PRE_SUB_BYTES
 
@@ -136,7 +148,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 36, 10, 18, 36, 9, 34
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 10, 18, 36, 9, 34
 
     R4_DS_LOAD_B128      18, 7, 64
     R4_DS_LOAD_B128      22, 7, 80
@@ -157,7 +169,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        60, R_VSRC(60), R_VSRC(60), 23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 36, 52, 18, 36, 60, 34
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 52, 18, 36, 60, 34
 
     R4_DS_LOAD_B128      18, 7, 128
     R4_DS_LOAD_B128      22, 7, 144
@@ -178,7 +190,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 36, 10, 18, 36, 9, 34
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 10, 18, 36, 9, 34
 
     R4_DS_LOAD_B128      18, 7, 192
     R4_DS_LOAD_B128      22, 7, 208
@@ -197,7 +209,7 @@ bits 64
     R4_S_WAIT_DSCNT      3
     R4_V_PERM_B32        60, R_VSRC(60), R_VSRC(60), 23
     R4_V_PERM_B32        34, R_VSRC(34), R_VSRC(34), 23
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 36, 52, 18, 36, 60, 34
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 36, 52, 18, 36, 60, 34
 
     R4_S_WAIT_DSCNT      0
 %if (%2) != 0
@@ -295,6 +307,7 @@ times (256 - 64) db 0
 
     R4_V_LSHRREV_B32_E32 3, R_IMM(5), 0
     R4_V_READFIRSTLANE_B32 29, 3                    ; s29 = wave_id
+    G1250_S_WAIT_ALU     0xf19f                     ; gfx1250 hazard fix: v_readfirstlane -> SALU s29
     R4_V_AND_B32_E32     1, R_IMM(15), 0            ; v1 = lane_row
     R4_V_AND_B32_E32     2, R_IMM(31), 0
     R4_V_LSHRREV_B32_E32 2, R_IMM(4), 2             ; v2 = lane_half
@@ -414,6 +427,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     _r, R_IMM(0)
     %assign _r _r + 1
     %endrep
+    G1250_S_WAIT_ALU     0x0f9f                     ; gfx1250 hazard fix: VALU v3/v4/v5/v8 -> VMEM/DS
 
 .k_lp2:
     R4_S_CMP_GE_U32      24, R_IMM(2)
@@ -513,7 +527,9 @@ times (256 - 64) db 0
             R4_V_CMP_NE_U32_E32  R_IMM(0), 15
             R4_S_AND_B32         S_EXEC_LO, S_EXEC_LO, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .skip_st_%[_s]_%[_i]
+            G1250_S_WAIT_ALU     0x0f9f             ; gfx1250 hazard fix: VALU v13/acc -> VMEM store
             R4_GLOBAL_STORE_B32  13, (36 + 8 * _s + _i), 4, 0
+            G1250_S_WAIT_ALU     0xff83             ; gfx1250 hazard fix: store read v13 before increment
 .skip_st_%[_s]_%[_i]:
             R4_S_MOV_B32         S_EXEC_LO, 38
             R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12

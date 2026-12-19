@@ -198,7 +198,9 @@ default rel
 %define CK_ERGO_GQA_MERGE       27  ; kernels/k_cb_gqa_splitkv_merge_bf16_ergo (kernel agent)
 %define CK_ERGO_MOE_UP          28  ; kernels/k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo (kernel agent)
 %define CK_ERGO_MOE_DN          29  ; kernels/k_cb_moe_dn_mxfp4_persist_tk512_ergo (kernel agent)
-%define CK_COUNT                30
+%define CK_ERGO_GQA_PAIRV       30  ; kernels/k_cb_gqa_pairv_fp8_ergo (tiles <= 8 rows, 128 thr)
+%define CK_ERGO_GQA_DECODEV     31  ; kernels/k_cb_gqa_decodev_fp8_ergo (tiles <= 2 rows, 32 thr)
+%define CK_COUNT                32
 
 ; Per-GPU CB workspace pointers
 struc CbGpuWs
@@ -293,12 +295,15 @@ kn_26: db 'k_cb_gqa_mixed_splitkv_fp8_ergo.bin',0
 kn_27: db 'k_cb_gqa_splitkv_merge_bf16_ergo.bin',0
 kn_28: db 'k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo.bin',0
 kn_29: db 'k_cb_moe_dn_mxfp4_persist_tk512_ergo.bin',0
+kn_30: db 'k_cb_gqa_pairv_fp8_ergo.bin',0
+kn_31: db 'k_cb_gqa_decodev_fp8_ergo.bin',0
 
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
+    dq kn_30, kn_31
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -521,8 +526,9 @@ cb_load_kern_one:
     jb      .err_close
     mov     [rsp + 8], r13
 
-    ; +4096 B executable guard padding (hand-asm images prefetch past the end)
-    lea     r14, [r13 + 4096]
+    ; +32 KiB zeroed executable guard (instruction prefetch reads past s_endpgm;
+    ; a 4 KiB guard faulted at code + 20 KiB on 12-17, and many images are unpadded)
+    lea     r14, [r13 + 32768]
     add     r14, 4095
     and     r14, ~4095
     xor     edi, edi
@@ -1805,7 +1811,7 @@ cb_disp_blend:
     shl     ecx, 8                  ; M * 256
     mov     edi, ebx
     mov     r8d, 256
-    mov     r9d, 32
+    mov     r9d, 64                 ; agy kernels: 2 x 32 B reduction slots
     call    kfd_mgpu_enqueue
     add     rsp, 24
     pop     r15
@@ -2222,6 +2228,10 @@ muse_cb_forward_816b:
     jb      .sp_tgt_ok
     mov     r9d, 1024
     mov     r11d, 64
+    mov     edx, [rsp + 8]
+    cmp     edx, [rsp + 12]
+    jne     .sp_tgt_ok              ; any tile > 1 row: pairv, 4 waves a WG
+    mov     r9d, 4096               ; decode-only: decodev is 1 wave a WG (cdx 12-18: 32 splits at 64 reqs)
 .sp_tgt_ok:
     lea     eax, [r9d + r8d - 1]
     xor     edx, edx
@@ -2324,18 +2334,38 @@ muse_cb_forward_816b:
     mov     [rax + 0x60], r9        ; v_scale_pool[il]
     mov     qword [rax + 0x68], 0
     mov     r12, rax
+    ; Packed-head kernels (cdx): decodev (1 wave, 4608 B LDS) when every tile is
+    ; one row (M_total == n_tiles), else pairv (4 waves, 18432 B LDS).
+    mov     edx, [rsp + 8]
+    cmp     edx, [rsp + 12]
+    jne     .gqa_pairv
     mov     edi, ebx
-    mov     esi, CK_ERGO_GQA_SPLITKV
+    mov     esi, CK_ERGO_GQA_DECODEV
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, [rsp + 12]
     imul    ecx, [rsp + 32]
-    imul    ecx, ecx, (MS_KV_PER_GPU * 256)
+    imul    ecx, ecx, (MS_KV_PER_GPU * 32)
     mov     edi, ebx
-    mov     r8d, 256
-    mov     r9d, ERGO_GQA_LDS
+    mov     r8d, 32
+    mov     r9d, 4608
     call    kfd_mgpu_enqueue
+    jmp     .gqa_disp_done
+.gqa_pairv:
+    mov     edi, ebx
+    mov     esi, CK_ERGO_GQA_PAIRV
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 12]
+    imul    ecx, [rsp + 32]
+    imul    ecx, ecx, (MS_KV_PER_GPU * 128)
+    mov     edi, ebx
+    mov     r8d, 128
+    mov     r9d, 18432
+    call    kfd_mgpu_enqueue
+.gqa_disp_done:
 
     ; A4b. LSE merge of the splits -> attn_out_bf16 (no gate, no per-head norm)
     cmp     dword [rsp + 32], 1
@@ -2652,7 +2682,7 @@ muse_cb_forward_816b:
     shl     ecx, 8
     mov     edi, ebx
     mov     r8d, 256
-    mov     r9d, 32
+    mov     r9d, 64                 ; agy kernels: 2 x 32 B reduction slots
     call    kfd_mgpu_enqueue
 
 .ffn_next_g:

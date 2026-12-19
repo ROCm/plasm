@@ -48,9 +48,16 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-; s_wait_alu simm16 (SOPP op 0x8): 0x0f9f = depctr_va_vdst(0), 0xff83 = depctr_vm_vsrc(0)
+; s_wait_alu simm16 (SOPP op 0x8): 0x0f9f = depctr_va_vdst(0), 0xf19f = depctr_va_sdst(0), 0xff83 = depctr_vm_vsrc(0)
 %macro G1250_S_WAIT_ALU 1
     dd (0xBF880000 | ((%1) & 0xFFFF))
+%endmacro
+
+%macro G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 6 ; vdst, vsrcA, vsrcB, vsrcC, vscaleA, vscaleB (matrix_a_reuse)
+    dd 0xCC352000
+    dd (0x02020000 | (((256 + (%6)) & 0x1FF) << 9) | ((256 + (%5)) & 0x1FF))
+    dd (0xCC336000 | ((%1) & 0xFF))
+    dd (0x04000000 | (((256 + (%4)) & 0x1FF) << 18) | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
 
 %define TDM_FLAGS       TDM_FLAG_TH_NT
@@ -213,6 +220,7 @@ bits 64
 
 %macro CONSUME_TDM_STAGE_VGPRSC 4 ; stage_idx, wu_wait_cnt, reissue_flag, prefetch_next_sc
     R4_V_ADD_NC_U32_E32  7, (68 + (%1)), 5          ; v7 = stage_base + v_W_lds_base
+    G1250_S_WAIT_ALU     0x0f9f                     ; gfx1250 hazard fix: VALU v7 -> DS addr
 
     ; --- kh = 0: A bank0 v[10..17]/v9, Scale bank0 (v80,v82,v84,v86) ---
     R4_DS_LOAD_B128      18, 7, 0
@@ -230,21 +238,21 @@ bits 64
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  28
     R4_V_PERM_B32        80, R_VSRC(80), R_VSRC(80), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 48, 10, 18, 48, 9, 80
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 48, 10, 18, 48, 9, 80
 
     R4_DS_LOAD_B128      18, 7, W_SUBTILE_BYTES
     R4_DS_LOAD_B128      22, 7, (W_SUBTILE_BYTES + 16)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        82, R_VSRC(82), R_VSRC(82), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 56, 10, 26, 56, 9, 82
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 56, 10, 26, 56, 9, 82
 
     R4_DS_LOAD_B128      26, 7, (W_U_OFF + W_SUBTILE_BYTES)
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + W_SUBTILE_BYTES + 16)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        84, R_VSRC(84), R_VSRC(84), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 10, 18, 64, 9, 84
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 64, 10, 18, 64, 9, 84
 
     R4_DS_LOAD_B128      18, 7, 64
     R4_DS_LOAD_B128      22, 7, 80
@@ -263,21 +271,21 @@ bits 64
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        44, R_VSRC(44), R_VSRC(44), 28
     R4_V_PERM_B32        81, R_VSRC(81), R_VSRC(81), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 48, 36, 18, 48, 44, 81
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 48, 36, 18, 48, 44, 81
 
     R4_DS_LOAD_B128      18, 7, (W_SUBTILE_BYTES + 64)
     R4_DS_LOAD_B128      22, 7, (W_SUBTILE_BYTES + 80)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        83, R_VSRC(83), R_VSRC(83), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 56, 36, 26, 56, 44, 83
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 56, 36, 26, 56, 44, 83
 
     R4_DS_LOAD_B128      26, 7, (W_U_OFF + W_SUBTILE_BYTES + 64)
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + W_SUBTILE_BYTES + 80)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        85, R_VSRC(85), R_VSRC(85), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 36, 18, 64, 44, 85
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 64, 36, 18, 64, 44, 85
 
     R4_DS_LOAD_B128      18, 7, 128
     R4_DS_LOAD_B128      22, 7, 144
@@ -300,21 +308,21 @@ bits 64
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        9,  R_VSRC(9),  R_VSRC(9),  28
     R4_V_PERM_B32        88, R_VSRC(88), R_VSRC(88), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 48, 10, 18, 48, 9, 88
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 48, 10, 18, 48, 9, 88
 
     R4_DS_LOAD_B128      18, 7, (W_SUBTILE_BYTES + 128)
     R4_DS_LOAD_B128      22, 7, (W_SUBTILE_BYTES + 144)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        90, R_VSRC(90), R_VSRC(90), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 56, 10, 26, 56, 9, 90
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 56, 10, 26, 56, 9, 90
 
     R4_DS_LOAD_B128      26, 7, (W_U_OFF + W_SUBTILE_BYTES + 128)
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + W_SUBTILE_BYTES + 144)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        92, R_VSRC(92), R_VSRC(92), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 10, 18, 64, 9, 92
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 64, 10, 18, 64, 9, 92
 
     R4_DS_LOAD_B128      18, 7, 192
     R4_DS_LOAD_B128      22, 7, 208
@@ -335,14 +343,14 @@ bits 64
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        44, R_VSRC(44), R_VSRC(44), 28
     R4_V_PERM_B32        89, R_VSRC(89), R_VSRC(89), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 48, 36, 18, 48, 44, 89
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 48, 36, 18, 48, 44, 89
 
     R4_DS_LOAD_B128      18, 7, (W_SUBTILE_BYTES + 192)
     R4_DS_LOAD_B128      22, 7, (W_SUBTILE_BYTES + 208)
 
     R4_S_WAIT_DSCNT      2
     R4_V_PERM_B32        91, R_VSRC(91), R_VSRC(91), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 56, 36, 26, 56, 44, 91
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 56, 36, 26, 56, 44, 91
 
     R4_DS_LOAD_B128      26, 7, (W_U_OFF + W_SUBTILE_BYTES + 192)
     R4_DS_LOAD_B128      30, 7, (W_U_OFF + W_SUBTILE_BYTES + 208)
@@ -352,7 +360,7 @@ bits 64
     ISSUE_TDM_WG         %1
 %endif
     R4_V_PERM_B32        93, R_VSRC(93), R_VSRC(93), 28
-    G1250_V_WMMA_SCALE_F32_16X16X128_FP4 64, 36, 18, 64, 44, 93
+    G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 64, 36, 18, 64, 44, 93
 
     R4_S_WAIT_DSCNT      0
 %if (%3) != 0
@@ -478,6 +486,7 @@ times (256 - 64) db 0
 
     R4_V_LSHRREV_B32_E32 3, R_IMM(5), 0
     R4_V_READFIRSTLANE_B32 28, 3                    ; s28 = wave_id
+    G1250_S_WAIT_ALU     0xf19f                     ; gfx1250 hazard fix: v_readfirstlane -> SALU s28
     R4_V_AND_B32_E32     1, R_IMM(15), 0            ; v1 = lane_row
     R4_V_AND_B32_E32     2, R_IMM(31), 0
     R4_V_LSHRREV_B32_E32 2, R_IMM(4), 2             ; v2 = lane_half
@@ -531,6 +540,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      94, S_TOK_LO, 66
     R4_S_ADD_CO_CI_U32   95, S_TOK_HI, R_IMM(0)
     R4_V_LSHLREV_B32_E32 9, R_IMM(2), 1             ; v9 = lane_row * 4
+    G1250_S_WAIT_ALU     0x0f9f                     ; gfx1250 hazard fix: VALU v9 -> VMEM addr
     R4_GLOBAL_LOAD_B32   9, 9, 94, 0                ; v9 = tile_tok_ids[slot * M_TILE + lane_row]
 .a_ptr_done:
 
@@ -634,6 +644,7 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        27, 24, R_IMM(K_STAGE_SHIFT)
     ISSUE_TDM_STAGE      0
     ISSUE_TDM_STAGE      1
+    G1250_S_WAIT_ALU     0x0f9f                     ; gfx1250 hazard fix: VALU v3/v4/v5/v6 -> VMEM/DS
     PREFETCH_SC_BANK     80
     R4_S_SUB_CO_U32      27, 27, R_IMM(2)
     ; Zero 32 F32 accumulators WHILE Stages 0 & 1 TDM (+ SC_BANK0) are already in flight!
@@ -675,8 +686,7 @@ times (256 - 64) db 0
     ;   - Works for ALL S_VALID_M = 0..16 (rows 0..7 in v48..v55, rows 8..15 in v64..v71)
     ;   - Bit-exact vs baseline across all inputs and valid_m=1..16
     ; ========================================================================
-    R4_S_MOV_B32_LIT     28, 0xBFB8AA3B             ; -1 / ln(2)
-    R4_S_MOV_B32_LIT     29, 0x7FFFFFFF             ; FP32 abs mask
+    ; relu^2 values are always >= 0, so sign bit is always 0 and abs(v3) == v3!
     R4_S_MOV_B32_LIT     30, 254                    ; E8M0 reciprocal exp base
     R4_S_MOV_B32_LIT     47, 0x01010101             ; EXEC mask for FP4 dword stores (lanes 0,8,16,24)
     ; Preload 7 strictly-increasing OCP E2M1 quantization thresholds in s[50:56]
@@ -769,8 +779,8 @@ times (256 - 64) db 0
     R4_S_MOV_B32         58, R_IMM(1)
     SELECT_ROW_V3        56, 72, b
 .ep_quant_v3:
-    ; Zero-LDS 32-lane max-abs via 4x DPP + permlane16_swap + max_num (0 LDS, 0 waits!)
-    R4_V_AND_B32_E32     4, 29, 3                   ; v4 = abs(v3) (sign bit cleared -> >= 0 or +NaN)
+    ; Zero-LDS 32-lane max via 4x DPP + permlane16_swap + max_num (v3 >= 0 from relu^2!)
+    R4_V_MOV_B32_E32     4, R_VSRC(3)
     G1250_V_MAX_NUM_F32_DPP 4, 4, 4, 0x00B1         ; quad_perm:[1,0,3,2] (xor 1)
     G1250_V_MAX_NUM_F32_DPP 4, 4, 4, 0x004E         ; quad_perm:[2,3,0,1] (xor 2)
     G1250_V_MAX_NUM_F32_DPP 4, 4, 4, 0x0164         ; row_xmask:4         (xor 4)
@@ -785,12 +795,10 @@ times (256 - 64) db 0
     G1250_V_SUBREV_NC_U32_E32 10, R_IMM(2), 10      ; v10 = max(exp, 3) - 2
     R4_V_SUB_NC_U32_E32  11, 30, 10                 ; v11 = 254 - v10
     R4_V_LSHLREV_B32_E32 11, R_IMM(23), 11          ; v11 = 2^(127 - v10)
-    R4_V_MUL_F32_E32     3, R_VSRC(11), 3           ; v3 = scaled value
+    R4_V_MUL_F32_E32     4, R_VSRC(11), 3           ; v4 = scaled value (>= 0 from relu^2!)
 
-    ; Sign bit directly into v6 bit 3 (0 or 8), then accumulate 7 strictly-increasing E2M1 carries!
-    R4_V_LSHRREV_B32_E32 6, R_IMM(28), 3
-    R4_V_AND_B32_E32     6, R_IMM(8), 6             ; v6 = sign ? 8 : 0
-    R4_V_AND_B32_E32     4, 29, 3                   ; v4 = abs(scaled)
+    ; Sign bit is guaranteed 0 (relu^2 >= 0); accumulate 7 strictly-increasing E2M1 carries!
+    R4_V_MOV_B32_E32     6, R_IMM(0)
 
     R4_V_CMP_LT_F32_E32  50, 4                      ; 0.25 < v4
     G1250_V_ADD_CO_CI_U32_E32 6, R_IMM(0), 6

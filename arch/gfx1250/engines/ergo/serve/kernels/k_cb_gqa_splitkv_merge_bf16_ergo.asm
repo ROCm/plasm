@@ -20,7 +20,8 @@
 ;   out[h, d] = bf16_rne( sum_k w_k O_k[h, d] / sum_k w_k l_k )
 ;   (splits accumulated in ascending k; l_k == 0 splits are skipped, never loaded)
 ; n_splits <= 32: one scalar (m, l) burst + one parallel O burst (v[16:143]).
-; n_splits  > 32: two-pass loop (one split at a time).
+; n_splits == 64: two vector gathers of m/l, 32-way maximum and two O bursts.
+; Other n_splits > 32: original general fallback.
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
@@ -132,8 +133,70 @@ times (256 - 64) db 0
     %endrep
     R4_S_BRANCH          .do_out
 
-    ; ---- n_splits > 32: two passes, one split at a time ----
 .big:
+    R4_S_CMP_EQ_U32      13, R_IMM(64)
+    R4_S_CBRANCH_SCC0    .fallback
+    ; One lane per split for statistics, one lane per four dims for O.
+    R4_V_MUL_LO_U32      10, R_VSRC(0), 15
+    R4_S_LSHL_B32        20, 15, R_IMM(5)
+    R4_V_ADD_NC_U32_E32  14, 20, 10
+    WAIT_VA_VDST
+    R4_GLOBAL_LOAD_B64   10, 10, 8, 0
+    R4_GLOBAL_LOAD_B64   12, 14, 8, 0
+    R4_S_WAIT_LOADCNT    0
+    R4_V_MAX_NUM_F32_E32 3, R_VSRC(10), 12
+    %assign _delta 16
+    %rep 5
+    R4_V_XOR_B32_E32      14,R_IMM(_delta),0
+    R4_V_LSHLREV_B32_E32  14,R_IMM(2),14
+    WAIT_VA_VDST
+    G1250_DS_BPERMUTE_B32 15,14,3
+    R4_S_WAIT_DSCNT       0
+    R4_V_MAX_NUM_F32_E32  3,R_VSRC(15),3
+    %assign _delta _delta/2
+    %endrep
+    R4_V_SUB_F32_E32      10,R_VSRC(10),3
+    R4_V_SUB_F32_E32      12,R_VSRC(12),3
+    R4_V_EXP_F32_E32      10,R_VSRC(10)
+    R4_V_EXP_F32_E32      12,R_VSRC(12)
+    ; Avoid all loads from uninitialized O for empty splits. Preserve the
+    ; ascending FMA order and do not round the denominator contributions.
+    %assign _half 0
+    %rep 2
+    %assign _k 0
+    %rep 32
+    G1250_V_READLANE_B32 (64+_k),R_VSRC(11+2*_half),R_IMM(_k)
+    R4_S_CMP_EQ_U32      (64+_k), R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_ld_%[_half]_%[_k]
+    R4_GLOBAL_LOAD_B128  (16+4*_k),1,16,0
+.no_ld_%[_half]_%[_k]:
+    R4_S_ADD_CO_U32      16,16,14
+    R4_S_ADD_CO_CI_U32   17,17,R_IMM(0)
+    %assign _k _k+1
+    %endrep
+    %assign _k 0
+    %rep 32
+    G1250_V_READLANE_B32 (32+_k),R_VSRC(10+2*_half),R_IMM(_k)
+    %assign _k _k+1
+    %endrep
+    R4_S_WAIT_LOADCNT 0
+    %assign _k 0
+    %rep 32
+    R4_S_CMP_EQ_U32      (64+_k),R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_acc_%[_half]_%[_k]
+    R4_V_MOV_B32_E32     8,(32+_k)
+    R4_V_FMAC_F32_E32    9,(64+_k),8
+    R4_V_FMAC_F32_E32    4,(32+_k),(16+4*_k)
+    R4_V_FMAC_F32_E32    5,(32+_k),(17+4*_k)
+    R4_V_FMAC_F32_E32    6,(32+_k),(18+4*_k)
+    R4_V_FMAC_F32_E32    7,(32+_k),(19+4*_k)
+.no_acc_%[_half]_%[_k]:
+    %assign _k _k+1
+    %endrep
+    %assign _half _half+1
+    %endrep
+    R4_S_BRANCH .do_out
+.fallback:
     R4_S_MOV_B32         20, R_IMM(0)
 .big_p1:
     R4_S_LOAD_B64        32, 18, 0
