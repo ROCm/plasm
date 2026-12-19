@@ -1714,6 +1714,7 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.df_attempts],0
     mov dword [rbp+CBSlot.df_acc],0
     mov dword [rbp+CBSlot.df_dft],0
+    mov dword [rbp+CBSlot.df_synced],1
     inc dword [cb_active]
     jmp .poll_again
 
@@ -1754,6 +1755,8 @@ cb_poll_stdin:
     je .next_c
     cmp [rbp+CBSlot.req_id],r13d
     jne .next_c
+    mov rdi,rbp
+    call cb_emit_spec
     mov esi,[rbp+CBSlot.emitted]
     mov dword [rbp+CBSlot.state],SLOT_FREE
     dec dword [cb_active]
@@ -1851,6 +1854,8 @@ run_cb_server:
     je .chk_next_s
     cmp eax,SLOT_PREFILL
     je .normal_batch
+    cmp dword [rbp+CBSlot.df_synced],0
+    je .normal_batch
     mov eax,[rbp+CBSlot.pos]
     add eax,DF_BLOCK_SIZE
     cmp eax,MG_MAX_TOTAL
@@ -1872,7 +1877,10 @@ run_cb_server:
     cmp r8d,MG_MAX_SLOTS
     jae .normal_batch
     inc edx
-    and edx,(MG_MAX_SLOTS - 1)
+    cmp edx,MG_MAX_SLOTS
+    jb .rr_wrap_ok
+    xor edx,edx
+.rr_wrap_ok:
     mov ecx,edx
     imul rax,rcx,CBSlot_size
     lea rbp,[cb_slots + rax]
@@ -2767,8 +2775,8 @@ _start:
     add r12,rax
     jmp .cli_read_lp
 .cli_read_done:
-    test r12,r12
-    jz .e_ids
+    cmp r12,4
+    jb .e_ids
     shr r12,2
     mov edi,r14d
     mov eax,SYS_close

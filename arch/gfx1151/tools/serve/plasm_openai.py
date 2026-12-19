@@ -276,6 +276,8 @@ class Engine:
                 self.spec_stats.clear()
             for _ in range(self.max_slots):
                 self.slot_sem.release()
+            with contextlib.suppress(Exception):
+                self.p.wait(timeout=1)
 
     def submit_cb(self, ids, max_new):
         if not self.ready:
@@ -420,7 +422,7 @@ class App:
         else:
             prompt = body.get("prompt")
             if isinstance(prompt, list) and prompt and isinstance(prompt[0], int) and not isinstance(prompt[0], bool):
-                n_vocab = len(self.vocab.tokens)
+                n_vocab = len(self.vocab.piece)
                 for tok_id in prompt:
                     if type(tok_id) is not int or tok_id < 0 or tok_id >= n_vocab:
                         raise BadRequest("prompt token ids must be integers in [0, %d)" % n_vocab)
@@ -684,6 +686,8 @@ class Handler(BaseHTTPRequestHandler):
 
             if chat:
                 ev(chunk({"role": "assistant", "content": ""}))
+                if not alive[0]:
+                    return
             try:
                 while True:
                     r_d, c_d = next(gen)

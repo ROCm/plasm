@@ -134,11 +134,13 @@ class MuseTokenizer:
 
     @classmethod
     def _is_upper_ascii(cls, ch):
-        return cls._is_letter_or_mark(ch) and not ("a" <= ch <= "z")
+        cat = unicodedata.category(ch)
+        return cat[0] == "M" or cat in ("Lu", "Lt", "Lm", "Lo")
 
     @classmethod
     def _is_lower_ascii(cls, ch):
-        return cls._is_letter_or_mark(ch) and not ("A" <= ch <= "Z")
+        cat = unicodedata.category(ch)
+        return cat[0] == "M" or cat in ("Ll", "Lm", "Lo")
 
     @staticmethod
     def _match_contraction(s, pos, n):
@@ -346,7 +348,7 @@ def _content_text(c):
             if isinstance(it, str):
                 parts.append(_esc(it))
             elif isinstance(it, dict) and it.get("type") in ("text", "input_text", "output_text"):
-                parts.append(_esc(it.get("text", "")))
+                parts.append(_esc(it.get("text") or ""))
         return "".join(parts)
     return _esc(json.dumps(c))
 
@@ -437,7 +439,8 @@ class AtemStreamParser:
 
     def feed(self, tid):
         if tid == self.tok.id_start:
-            rem = self._flush_utf8()
+            rem = bytes(self.utf8_buf).decode("utf-8", errors="replace") if self.utf8_buf else ""
+            self.utf8_buf.clear()
             prev = self.mode
             self.mode = "header"
             self.hdr_buf.clear()
@@ -445,7 +448,8 @@ class AtemStreamParser:
                 return (rem, "") if prev == "self" else ("", rem)
             return "", ""
         if tid == self.tok.id_eom:
-            rem = self._flush_utf8()
+            rem = bytes(self.utf8_buf).decode("utf-8", errors="replace") if self.utf8_buf else ""
+            self.utf8_buf.clear()
             prev = self.mode
             self.mode = "header"
             self.hdr_buf.clear()

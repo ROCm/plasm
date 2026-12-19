@@ -36,15 +36,15 @@ for k in $KERNELS; do
   cp "$KBIN/$k.bin" build/
 done
 
-W_CB="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$MAX_SEQ -DMG_MAX_SLOTS=$MAX_SLOTS -DDF_B=$DF_B"
-W_CLI="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$MAX_SEQ -DMG_MAX_SLOTS=1 -DDF_B=$DF_B"
+W_CB=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs "-DMG_MAX_SEQ=$MAX_SEQ" "-DMG_MAX_SLOTS=$MAX_SLOTS" "-DDF_B=$DF_B")
+W_CLI=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs "-DMG_MAX_SEQ=$MAX_SEQ" -DMG_MAX_SLOTS=1 "-DDF_B=$DF_B")
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
-"$NASM" $W_CB -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
-"$NASM" $W_CLI -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o
-"$NASM" $W_CB -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2.o
-"$NASM" $W_CLI -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2_cli.o
-"$NASM" $W_CLI -I.. -I. -f elf64 main.asm -o build/main.o
-"$NASM" $W_CB -DSERVE_CB -I.. -I. -f elf64 main.asm -o build/main_cb.o
+"$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
+"$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o
+"$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2.o
+"$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 gguf_dflash2.asm -o build/gguf_dflash2_cli.o
+"$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 main.asm -o build/main.o
+"$NASM" "${W_CB[@]}" -DSERVE_CB -I.. -I. -f elf64 main.asm -o build/main_cb.o
 
 ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd build/main.o build/gguf_muse_cli.o build/gguf_dflash2_cli.o build/kfd.o
 ld -static -nostdlib -z noexecstack -o build/muse_glimmer_kfd_cb build/main_cb.o build/gguf_muse.o build/gguf_dflash2.o build/kfd.o

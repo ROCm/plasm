@@ -128,6 +128,9 @@ endstruc
 %ifndef DF_B
 %define DF_B                24
 %endif
+%if DF_B < 2 || DF_B > DF_MAX_B
+%fatal "DF_B must be in [2, DF_MAX_B (64)]"
+%endif
 %define DF_BLOCK_SIZE       DF_B
 %define DF_N_DRAFT          (DF_B - 1)
 %define DF_KV_DIM           1024            ; 8 KV heads * 128
