@@ -56,3 +56,4 @@ qwen4	qwen4/kernels/k_gemv_q8_b4_k8192.asm
 qwen4	qwen4/kernels/k_moe_dedup_b4.asm
 qwen4	qwen4/kernels/k_hc_up_mix_b4.asm
 qwen4	qwen4/kernels/k_router_select_dedup_b4.asm
+qwen4	qwen4/kernels/k_delta128_cb.asm

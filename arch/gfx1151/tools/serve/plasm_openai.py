@@ -26,9 +26,12 @@ string, no template; stream or not). 400 when the prompt plus max_tokens does no
 """
 
 import argparse
+import atexit
 import contextlib
 import json
 import os
+import queue
+import signal
 import struct
 import subprocess
 import sys
@@ -143,22 +146,44 @@ class Utf8Stream:
 
 
 class Engine:
-    def __init__(self, path):
+    def __init__(self, path, model_dir=""):
         self.path = path
+        self.model_dir = model_dir
         self.lock = threading.Lock()
+        self.stdin_lock = threading.Lock()
+        self.map_lock = threading.Lock()
         self.p = None
         self.max_total = 0
+        self.max_slots = 0
+        self.is_cb = False
+        self.slot_sem = None
+        self.next_id = 1
+        self.queues = {}
         self.ready = False
         self.start()
 
     def start(self):
         self.ready = False
-        self.p = subprocess.Popen([self.path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        env = os.environ.copy()
+        if self.model_dir:
+            env["PLASM_MODEL_DIR"] = self.model_dir
+        self.p = subprocess.Popen(
+            [self.path],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=env,
+            bufsize=0,
+        )
         t0 = time.monotonic()
+        self.max_total = 0
+        self.max_slots = 0
         for raw in self.p.stdout:
             line = raw.decode(errors="replace").rstrip("\n")
             if line.startswith("C:"):
                 self.max_total = int(line.removeprefix("C:"), 16)
+            elif line.startswith("S:"):
+                self.max_slots = int(line.removeprefix("S:"), 16)
             elif line == "READY":
                 break
             elif "FAIL" in line:
@@ -167,12 +192,89 @@ class Engine:
             raise RuntimeError("engine exited during load rc=%s" % self.p.wait())
         if not self.max_total:
             raise RuntimeError("engine did not print its context size (C: line): not a persistent serve build")
+        self.is_cb = self.max_slots > 0
+        if self.is_cb:
+            self.slot_sem = threading.Semaphore(self.max_slots)
+            self.queues = {}
+            self.reader = threading.Thread(target=self._cb_read_loop, daemon=True)
+            self.reader.start()
         print(
-            "engine ready in %.1f s, context %d tokens per request" % (time.monotonic() - t0, self.max_total),
+            "engine ready in %.1f s, context %d tokens/req, mode=%s (max_slots=%d)"
+            % (time.monotonic() - t0, self.max_total, "SERVE_CB" if self.is_cb else "SERVE_STDIN", self.max_slots or 1),
             file=sys.stderr,
             flush=True,
         )
         self.ready = True
+
+    def _cb_read_loop(self):
+        try:
+            for raw in self.p.stdout:
+                line = raw.decode(errors="replace").strip()
+                if line.startswith("T:"):
+                    parts = line.split(":")
+                    if len(parts) == 3:
+                        rid, tid = int(parts[1], 16), int(parts[2], 16)
+                        with self.map_lock:
+                            q = self.queues.get(rid)
+                        if q is not None:
+                            q.put(("tok", tid))
+                elif line.startswith("D:"):
+                    parts = line.split(":")
+                    if len(parts) == 3:
+                        rid, cnt = int(parts[1], 16), int(parts[2], 16)
+                        with self.map_lock:
+                            q = self.queues.pop(rid, None)
+                        if q is not None:
+                            q.put(("end", {"decoded": cnt}))
+                        self.slot_sem.release()
+                elif "FAIL" in line:
+                    print("engine:", line, file=sys.stderr, flush=True)
+        finally:
+            self.ready = False
+            with self.map_lock:
+                for q in self.queues.values():
+                    q.put(("err", "engine exited"))
+                self.queues.clear()
+
+    def submit_cb(self, ids, max_new):
+        if not self.ready:
+            raise RuntimeError("engine not ready")
+        self.slot_sem.acquire()
+        q = queue.Queue()
+        with self.map_lock:
+            rid = self.next_id
+            self.next_id = (self.next_id + 1) & 0xFFFFFFFF or 1
+            self.queues[rid] = q
+        frame = struct.pack("<IIII", 1, rid, len(ids), max_new) + struct.pack("<%dI" % len(ids), *ids)
+        try:
+            with self.stdin_lock:
+                self.p.stdin.write(frame)
+                self.p.stdin.flush()
+        except BrokenPipeError:
+            with self.map_lock:
+                self.queues.pop(rid, None)
+            self.slot_sem.release()
+            raise RuntimeError("engine stdin broken pipe")
+        return rid, q
+
+    def cancel_cb(self, rid):
+        with self.map_lock:
+            active = rid in self.queues
+        if active and self.ready:
+            with self.stdin_lock, contextlib.suppress(OSError):
+                self.p.stdin.write(struct.pack("<II", 2, rid))
+                self.p.stdin.flush()
+
+    def generate_cb(self, ids, max_new, cancel_box):
+        rid, q = self.submit_cb(ids, max_new)
+        cancel_box[0] = rid
+        while True:
+            kind, val = q.get()
+            if kind == "err":
+                raise RuntimeError(val)
+            yield kind, val
+            if kind == "end":
+                return
 
     def generate(self, ids, max_new):
         """Yields ('tok', id) per token, then ('end', stats dict). Caller holds self.lock."""
@@ -202,6 +304,20 @@ class Engine:
         self.restart()
         raise RuntimeError("engine exited during a request rc=%s %s" % (rc, stats.get("fail", "")))
 
+    def stop(self):
+        self.ready = False
+        if self.p is None:
+            return
+        with contextlib.suppress(Exception):
+            if self.p.stdin:
+                self.p.stdin.close()
+        try:
+            self.p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                self.p.kill()
+                self.p.wait(timeout=5)
+
     def restart(self):
         with contextlib.suppress(Exception):
             self.p.kill()
@@ -213,7 +329,7 @@ class App:
     def __init__(self, a):
         self.a = a
         self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine)
+        self.eng = Engine(a.engine, getattr(a, "model_dir", ""))
 
     def prepare(self, body, chat):
         if chat:
@@ -255,8 +371,10 @@ class App:
         stopped = False
         closed = False
         stats = {}
-        with self.eng.lock:
-            for kind, v in self.eng.generate(ids, mt):
+        if self.eng.is_cb:
+            cancel_box = [None]
+            cancelled = False
+            for kind, v in self.eng.generate_cb(ids, mt, cancel_box):
                 if kind == "end":
                     stats = v
                     break
@@ -264,7 +382,7 @@ class App:
                 if t_first is None:
                     t_first = time.monotonic()
                 if stopped:
-                    continue  # drain: the engine has no cancel; keep the protocol in step
+                    continue
                 d = u8.push(self.vocab.decode([v]))
                 if stop and d:
                     cut = None
@@ -276,12 +394,46 @@ class App:
                     if cut is not None:
                         d = full[len(text) : cut] if cut > len(text) else ""
                         stopped = True
+                        if not cancelled and cancel_box[0] is not None:
+                            self.eng.cancel_cb(cancel_box[0])
+                            cancelled = True
                 text += d
                 if d and not closed:
                     try:
                         yield d
                     except GeneratorExit:
-                        closed = True  # the handler went away: drain the engine, yield nothing more
+                        closed = True
+                        if not cancelled and cancel_box[0] is not None:
+                            self.eng.cancel_cb(cancel_box[0])
+                            cancelled = True
+        else:
+            with self.eng.lock:
+                for kind, v in self.eng.generate(ids, mt):
+                    if kind == "end":
+                        stats = v
+                        break
+                    n += 1
+                    if t_first is None:
+                        t_first = time.monotonic()
+                    if stopped:
+                        continue  # drain: the engine has no cancel; keep the protocol in step
+                    d = u8.push(self.vocab.decode([v]))
+                    if stop and d:
+                        cut = None
+                        full = text + d
+                        for s in stop:
+                            i = full.find(s, max(0, len(text) - len(s)))
+                            if i >= 0 and (cut is None or i < cut):
+                                cut = i
+                        if cut is not None:
+                            d = full[len(text) : cut] if cut > len(text) else ""
+                            stopped = True
+                    text += d
+                    if d and not closed:
+                        try:
+                            yield d
+                        except GeneratorExit:
+                            closed = True  # the handler went away: drain the engine, yield nothing more
         if closed:
             return None
         if not stopped:
@@ -326,7 +478,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/health":
             ok = self.app.eng.ready
-            self.send_json(200 if ok else 503, {"status": "ok" if ok else "loading"})
+            self.send_json(
+                200 if ok else 503,
+                {"status": "ok" if ok else "loading", "max_slots": self.app.eng.max_slots or 1},
+            )
         elif self.path == "/v1/models":
             self.send_json(
                 200,
@@ -400,6 +555,9 @@ class Handler(BaseHTTPRequestHandler):
                 while True:
                     d = next(gen)
                     ev(chunk({"content": d}))
+                    if not alive[0]:
+                        gen.close()
+                        return
             except StopIteration as si:
                 finish, ntok, timings = si.value
             except RuntimeError as e:
@@ -459,20 +617,38 @@ class Handler(BaseHTTPRequestHandler):
         )
 
 
+class PlasmHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 256
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
     ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
     ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
+    ap.add_argument("--model-dir", default=os.environ.get("PLASM_MODEL_DIR", ""))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18563)
     ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
     a = ap.parse_args()
     Handler.app = App(a)
-    srv = ThreadingHTTPServer((a.host, a.port), Handler)
-    srv.daemon_threads = True
+    atexit.register(Handler.app.eng.stop)
+    srv = PlasmHTTPServer((a.host, a.port), Handler)
+
+    def _on_term(_signum, _frame):
+        threading.Thread(target=srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_term)
     print("listening on %s:%d" % (a.host, a.port), file=sys.stderr, flush=True)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        Handler.app.eng.stop()
 
 
 if __name__ == "__main__":

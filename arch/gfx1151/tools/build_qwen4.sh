@@ -21,6 +21,8 @@ PLACEHOLDER="${PLACEHOLDER:-0}"                  # 1: zero-filled blobs for miss
 MTP_K="${MTP_K:-3}"
 PRINT_IDS="${PRINT_IDS:-0}"                      # 1: print [token id] before each piece (parity build)
 SERVE="${SERVE:-0}"                              # 1: serve build (one request on stdin, ids on stdout)
+SERVE_CB="${SERVE_CB:-0}"                        # 1: continuous-batching parallel serve build (qwen4_kfd_cb)
+MAX_SLOTS="${MAX_SLOTS:-8}"                      # Q4_MAX_SLOTS for SERVE_CB=1
 PF="${PF:-0}"                                    # 1: chunked prefill (prefill_qwen4.asm, arch/gfx1151/engines/qwen4ctx)
 PF_C="${PF_C:-512}"                              # prefill rows per chunk
 PF_KBIN="${PF_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/build-prefill}"  # pf_*.bin from arch/gfx1151/engines/qwen4ctx/build_prefill.sh
@@ -64,6 +66,7 @@ DEFS=()
 [ "$PRINT_IDS" = 1 ] && DEFS+=(-DPRINT_IDS)
 SDEFS=()
 [ "$SERVE" = 1 ] && SDEFS+=(-DSERVE_STDIN)
+[ "$SERVE_CB" = 1 ] && SDEFS+=(-DSERVE_CB "-DQ4_MAX_SLOTS=$MAX_SLOTS")
 [ "$QSA_LEGACY" = 1 ] && SDEFS+=(-DQSA_LEGACY_DENSE)
 "$NASM" $W "${DEFS[@]}" -I.. -I. -f elf64 tokenizer_qwen4.asm -o build/tokenizer_qwen4.o
 PDEFS=()
@@ -75,12 +78,14 @@ if [ "$PF" = 1 ]; then
   "$NASM" $W -DMTP_K=$MTP_K "${PDEFS[@]}" -I.. -I. -f elf64 prefill_qwen4.asm -o build/prefill_qwen4.o
   PF_OBJ+=(build/prefill_qwen4.o)
 fi
+OUT_BIN="build/qwen4_kfd"
+[ "$SERVE_CB" = 1 ] && OUT_BIN="build/qwen4_kfd_cb"
 "$NASM" $W -DMTP_K=$MTP_K "${DEFS[@]}" "${SDEFS[@]}" "${PDEFS[@]}" -I.. -I. -f elf64 main.asm -o build/main.o
-ld -static -nostdlib -z noexecstack -o build/qwen4_kfd build/main.o build/gguf_qwen4.o build/tokenizer_qwen4.o build/kfd.o "${PF_OBJ[@]}"
+ld -static -nostdlib -z noexecstack -o "$OUT_BIN" build/main.o build/gguf_qwen4.o build/tokenizer_qwen4.o build/kfd.o "${PF_OBJ[@]}"
 # Plasm's own unit test (test_unit.asm + verify_unit.py oracle)
 "$NASM" $W -I.. -I. -f elf64 test_unit.asm -o build/test_unit.o
 ld -static -nostdlib -z noexecstack -o build/test_unit build/test_unit.o build/kfd.o
-if readelf -lW build/qwen4_kfd | grep -q INTERP; then echo "not static" >&2; exit 1; fi
-sha256sum build/qwen4_kfd build/test_unit
+if readelf -lW "$OUT_BIN" | grep -q INTERP; then echo "not static" >&2; exit 1; fi
+sha256sum "$OUT_BIN" build/test_unit
 [ "$PLACEHOLDER" = 1 ] && echo "LINK CHECK ONLY: placeholder blobs, do not run" >&2
-echo BUILD OK "$B/qwen4/build" "Q4_MAX_SEQ=$MAX_SEQ"
+echo BUILD OK "$B/qwen4/$OUT_BIN" "Q4_MAX_SEQ=$MAX_SEQ" "SERVE_CB=$SERVE_CB" "MAX_SLOTS=$MAX_SLOTS"

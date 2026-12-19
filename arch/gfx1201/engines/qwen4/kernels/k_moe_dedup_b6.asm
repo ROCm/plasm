@@ -98,6 +98,47 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      14, 24
     R4_S_CBRANCH_SCC1    .outer_lp
 
+    ; Sort uniq_ids[0..u_cnt-1] ascending (paired with uniq_mask & uniq_slots)
+    ; Guarantees deterministic ascending expert summation order in k_moe_dn_*_b128
+    ; across ALL batch sizes and peer tokens (100% bit-exact batch invariance!).
+    R4_S_MOV_B32         14, R_IMM(1)               ; i = 1
+.sort_i:
+    R4_S_CMP_LT_U32      14, 13                     ; i < u_cnt?
+    R4_S_CBRANCH_SCC0    .store_out
+    R4_S_MOV_B32         17, 14                     ; j = i
+.sort_j:
+    R4_S_CMP_EQ_U32      17, R_IMM(0)               ; j == 0?
+    R4_S_CBRANCH_SCC1    .sort_next_i
+    R4_S_SUB_CO_U32      18, 17, R_IMM(1)           ; j - 1
+    R4_S_LSHL_B32        15, 18, R_IMM(2)           ; (j-1) * 4
+    R4_S_LSHL_B32        20, 17, R_IMM(2)           ; j * 4
+    R4_V_MOV_B32_E32     5, 15
+    R4_V_MOV_B32_E32     9, 20
+    R4_DS_LOAD_B32       6, 5, 0x100                ; id[j-1]
+    R4_DS_LOAD_B32       7, 9, 0x100                ; id[j]
+    R4_S_WAIT_DSCNT      0
+    R4_V_READFIRSTLANE_B32 16, 6                    ; s16 = id[j-1]
+    R4_V_READFIRSTLANE_B32 19, 7                    ; s19 = id[j]
+    R4_S_CMP_LT_U32      19, 16                     ; id[j] < id[j-1]?
+    R4_S_CBRANCH_SCC0    .sort_next_i
+    R4_DS_STORE_B32      5, 7, 0x100
+    R4_DS_STORE_B32      9, 6, 0x100
+    R4_DS_LOAD_B32       6, 5, 0x200
+    R4_DS_LOAD_B32       7, 9, 0x200
+    R4_DS_LOAD_B32       8, 5, 0x300
+    R4_DS_LOAD_B32       10, 9, 0x300
+    R4_S_WAIT_DSCNT      0
+    R4_DS_STORE_B32      5, 7, 0x200
+    R4_DS_STORE_B32      9, 6, 0x200
+    R4_DS_STORE_B32      5, 10, 0x300
+    R4_DS_STORE_B32      9, 8, 0x300
+    R4_S_WAIT_DSCNT      0
+    R4_S_MOV_B32         17, 18                     ; j = j - 1
+    R4_S_BRANCH          .sort_j
+.sort_next_i:
+    R4_S_ADD_CO_U32      14, 14, R_IMM(1)
+    R4_S_BRANCH          .sort_i
+
 .store_out:
     R4_S_MOV_B32         S_EXEC_LO, 12
     ; Store entries 0..31 (all 32 lanes)
