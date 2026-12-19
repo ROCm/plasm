@@ -1106,7 +1106,8 @@ hc_b4_body:
     ret
 
 ; ============================================================================
-; qwen4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id
+; qwen4_forward_token(edi = tok_id, esi = pos, edx = do_lm_head) -> eax = next_tok_id
+;   do_lm_head = 0 skips the output HC mix, LM head and argmax (eax is then undefined).
 ; Captures DFlash2 taps at layers 20, 24, 28, 32, 36 into
 ;   g_df_state + DF_ST_TAPS_CTX + (pos & 7) * 40960 + col * 8192!
 ; ============================================================================
@@ -1119,6 +1120,7 @@ qwen4_forward_token:
 
     mov r12d,edi
     mov r13d,esi
+    push rdx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
     mov rax,[g_arena]
@@ -1581,6 +1583,10 @@ qwen4_forward_token:
     cmp r14d,Q4_N_LAYER
     jb .layer_loop
 
+    ; Prefill needs the next-token prediction only after the last prompt token
+    cmp dword [rsp],0
+    je .tok_sync
+
     mov rdi,[g_out_hc_norm]
     mov rsi,[g_out_hc_down]
     mov rdx,[g_out_hc_up]
@@ -1615,6 +1621,7 @@ qwen4_forward_token:
     mov [r9+0x10],rdx
     ENQ KSLOT_ARGMAX_S2, 256, 256, 2048, 1
 
+.tok_sync:
     call kfd_sync
     test rax,rax
     js .pf_err
@@ -1622,6 +1629,7 @@ qwen4_forward_token:
     mov rax,[g_argmax]
     mov eax,[rax]
 
+    pop rdx
     pop r15
     pop r14
     pop r13
@@ -3378,6 +3386,10 @@ _start:
 .pf_lp:
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
+    lea rax,[r14+1]
+    xor edx,edx
+    cmp rax,r13
+    setae dl                    ; do_lm_head = 1 on the last prompt token only
     call qwen4_forward_token
     mov r15d,eax                ; predicted next token
 
