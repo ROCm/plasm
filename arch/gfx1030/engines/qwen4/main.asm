@@ -2156,31 +2156,28 @@ qwen4_forward_batch4:
     cmp r14d,1
     jne .b4_skip_ple
 
-%assign _t 0
-%rep B_VERIFY
-    lea rdi,[rbx+ACT_PLE_KEY + _t*32768]
+    ; ONE batched ple_key GEMV + ONE batched ple_val GEMV (BF16 weights read ONCE for B_VERIFY tokens!)
+    lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
     mov rdx,[g_arena]
-    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
-    %if _t == 0
-        mov r9d,1
-    %else
-        xor r9d,r9d
-    %endif
-    call run_gemv_bf16
+    mov r9d,1
+    mov eax,32768
+    mov r10d,8192
+    call run_gemv_bf16_b4
 
-    lea rdi,[rbx+ACT_PLE_VAL + _t*8192]
+    lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
     mov rdx,[g_arena]
-    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
-    call run_gemv_bf16
-%assign _t (_t + 1)
-%endrep
+    mov eax,8192
+    mov r10d,8192
+    call run_gemv_bf16_b4
 
 %assign _t 0
 %rep B_VERIFY
