@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+#ifndef DSV41_INDEX_H
+#define DSV41_INDEX_H
+#include <stdint.h>
+
+/* One H32 tile is eight groups of eight keys. The group IDs address two
+ * separate planes. The data offset is (uint64_t)gid * 512. The scale
+ * offset is (uint64_t)gid * 32. No flag bits are embedded in IDs. */
+typedef struct { uint32_t gid[8]; } Dsv41IndexTile;
+typedef struct {
+    const uint32_t *pids;  /* logical 16-token block -> full pool page ID */
+    uint32_t n_pages;      /* readable length of pids */
+    uint32_t capacity;     /* physical pages, at most 2^32 rows */
+    uint32_t n_keys;       /* includes new visible keys, excludes stale speculative tail */
+    uint32_t ratio;        /* 1 or 2 */
+} Dsv41IndexView;
+
+/* Fill count consecutive descriptors, beginning at logical 64-key tile first.
+ * Output is indexed from 0, even when first is nonzero. The optional direct
+ * array contains one bool per descriptor. A direct tile starts at gid[0]*8
+ * physical rows, possibly at a nonzero offset in a 64-row region. Partial
+ * tiles gather instead. Ignore the output on error. Return 0 or -1.
+ * Caller retains the referenced pages while the descriptors are in use. */
+int dsv41_index_tiles(const Dsv41IndexView *view, uint32_t first, uint32_t count,
+                      Dsv41IndexTile *tiles, uint8_t *direct);
+
+/* CPU oracle for the candidate mapping that runs after layer 20. Blocks
+ * are unique logical block IDs in the desired order. For reindex and lift,\n * sort by logical ID and force the newest visible block to +inf during\n * selection only. DSV41_SELECT_BLOCKS in dsv41_select.h does this.\n * count is the number
+ * of live blocks, not the padded storage length. The device keeps logical
+ * block IDs for masking, stable tie order and translating the winners. */
+int dsv41_index_candidates(const Dsv41IndexView *view, const uint32_t *blocks,
+                           uint32_t count, Dsv41IndexTile *tiles);
+
+/* One record per request for dense scans. For a candidate scan with a
+ * different selection per query, give each query its own record and rows=1.
+ * Pointers are 64-bit byte addresses. All strides below are bytes. */
+typedef struct {
+    uint64_t q;          /* [rows,32,64] packed E2M1 */
+    uint64_t q_scale;    /* [rows,32,4] UE8M0 */
+    uint64_t weight;     /* [rows,32] fp32, signed, already scaled by 1/64 */
+    uint64_t key;        /* [num_physical_groups,8,64] */
+    uint64_t key_scale;  /* [num_physical_groups,8,4] */
+    uint64_t tiles;      /* [ceil(n_blocks/8)] Dsv41IndexTile */
+    uint64_t scores;     /* float, row_stride >= 256*ceil(n_blocks/8) */
+    uint64_t row_ends;   /* [rows] uint32 exclusive absolute visible key count */
+    uint64_t blocks;     /* 0 for dense, else uint32 IDs padded to 8 */
+    uint32_t rows;       /* 1..6. All rows share this key list */
+    uint32_t row_stride;
+    uint32_t n_blocks;   /* count of live 8-key blocks */
+    uint32_t maxima_stride; /* bytes, >= 32*ceil(n_blocks/8) if enabled */
+    uint64_t maxima;        /* optional [rows, padded_blocks] float32 */
+} Dsv41ScoreRecord;
+
+typedef struct {
+    uint64_t records;
+    uint32_t tile_shift; /* ceil(log2(maximum tiles per record)), 0 for one */
+    uint32_t tile_mask;  /* (1u << tile_shift) - 1 */
+} Dsv41ScoreArgs;
+
+typedef char dsv41_record_size[(sizeof(Dsv41ScoreRecord)==96)?1:-1];
+typedef char dsv41_args_size[(sizeof(Dsv41ScoreArgs)==16)?1:-1];
+#endif
