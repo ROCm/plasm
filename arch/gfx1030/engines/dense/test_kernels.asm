@@ -32,9 +32,9 @@ extern kfd_print_hex64
 section .rodata
 p_in:           db 'build/test_inputs.bin',0
 p_out:          db 'build/test_outputs.bin',0
-m_init:         db 'TEST-GFX1201: running all 8 RDNA4 LLM decode kernels via /dev/kfd...',10,0
-m_done:         db 'TEST-GFX1201: all 8 kernels completed on live Navi 48 GPU!',10,0
-m_fail:         db 'TEST-GFX1201 FAIL stage=',0
+m_init:         db 'TEST-GFX1030: running all 8 RDNA2 LLM decode kernels via /dev/kfd...',10,0
+m_done:         db 'TEST-GFX1030: all 8 kernels completed on live RDNA2 GPU!',10,0
+m_fail:         db 'TEST-GFX1030 FAIL stage=',0
 m_nl:           db 10,0
 
 %macro INCBIN_KERNEL 2

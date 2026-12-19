@@ -12,6 +12,7 @@ import argparse
 import math
 import random
 import struct
+import sys
 from pathlib import Path
 
 KVALUES_IQ4NL = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113]
@@ -237,6 +238,7 @@ def main():
         Path("build/unit_in.bin").write_bytes(in_b)
     if args.check:
         ob = Path("build/unit_out.bin").read_bytes()
+        all_ok = True
         for name, off, ref in [
             ("k_moe_q5k", 0x0000, ref_q5),
             ("k_moe_q6k", 0x1000, ref_q6),
@@ -249,6 +251,7 @@ def main():
             ok = err < 1e-4 * scale
             print(f"{name:<16} max_err={err:.3e} (bound {1e-4 * scale:.1e})  {'PASS' if ok else 'FAIL'}")
             if not ok:
+                all_ok = False
                 print("  got[:4] =", [round(x, 5) for x in got[:4]], "ref[:4] =", [round(x, 5) for x in ref[:4]])
         # test fix: k_delta128 writes Q8_1 blocks (WAVE32_QUANT_Q8_1 epilogue), not f32.
         got, ds = dq8_1(ob, 0x4000, len(ref_gdn))
@@ -256,9 +259,12 @@ def main():
         ok = all(math.isfinite(x) for x in got) and err < 1e-4
         print(f"{'k_delta128':<16} max_err_beyond_half_step={err:.3e}  {'PASS' if ok else 'FAIL'}")
         if not ok:
+            all_ok = False
             print("  got[:4] =", [round(x, 5) for x in got[:4]], "ref[:4] =", [round(x, 5) for x in ref_gdn[:4]])
         got_ids = uu32(ob, 0x3000, 8)
         print(f"{'k_moe_router_id':<16} got={got_ids} ref={ref_ids}  {'PASS' if got_ids == ref_ids else 'FAIL'}")
+        if not all_ok or got_ids != ref_ids:
+            sys.exit(1)
 
 
 if __name__ == "__main__":

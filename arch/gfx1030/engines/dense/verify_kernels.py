@@ -232,7 +232,7 @@ def main():
                 all_ok = all_ok and ok
         if not all_ok:
             sys.exit(1)
-        print("\n*** ALL 8 RDNA4 (gfx1201) LLM DECODE KERNELS VERIFIED PASS ***")
+        print("\n*** ALL 8 RDNA2 (gfx1030) LLM DECODE KERNELS VERIFIED PASS ***")
 
 
 if __name__ == "__main__":
