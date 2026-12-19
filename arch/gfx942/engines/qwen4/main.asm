@@ -5128,7 +5128,7 @@ qwen4_forward_batch4:
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 %endif
 
-    ; Shexp Down (reads the SwiGLU Q8_1 output: barrier; dedup is in the router now)
+    ; Shexp Down (reads the SwiGLU Q8_1 output; dedup is in the router now)
 %if %isdef(B8_HALVES) && !%isdef(FP8)
     cmp byte [g_half],0
     jne .b8_sd_skip             ; half 1: the B = 8 dispatch of half 0 did it
@@ -5151,8 +5151,8 @@ qwen4_forward_batch4:
     lea rdx,[rbx+DX_SHG]
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_FF_SHEXP
-%ifdef FP8
-    xor r9d,r9d                 ; overlaps with RTR_DEDUP_B4 (1 WG on 256 CUs!)
+%if %isdef(FP8) || B_VERIFY == 4
+    xor r9d,r9d                 ; no barrier: the router barrier above ended the SwiGLU; independent of router / prefetch WGs
 %else
     mov r9d,1
 %endif
