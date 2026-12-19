@@ -187,7 +187,7 @@ INCBIN_K bk_rtr_dedup,   "build/k_router_select_dedup_b4.bin"
 INCBIN_K bk_gemv_q4_0_b6,"build/k_gemv_q4_0_b6.bin"
 INCBIN_K bk_gemv_q8_b6,  "build/k_gemv_q8_b6.bin"
 INCBIN_K bk_conv4_b6,    "build/k_conv4_silu_b6.bin"
-%ifdef N_SEQ                     ; no B = 6 verify: the slot holds k_delta128 -DVCOL
+%if %isdef(N_SEQ) || (B_VERIFY == 4 && !%isdef(FP8)) ; no B = 6 verify: the slot holds k_delta128 -DVCOL
 INCBIN_K bk_delta128_b6, "build/k_delta128_vcol.bin"
 %else
 INCBIN_K bk_delta128_b6, "build/k_delta128_b6.bin"
@@ -1968,8 +1968,8 @@ qwen4_forward_token:
     mov [r9+0x30],rdx
     mov rdx,[r15+Q4Layer.ssm_norm]
     mov [r9+0x38],rdx
-%ifdef N_SEQ
-    ENQ KSLOT_DELTA128_B6, (32*128), 128, 2048, 1  ; k_delta128 -DVCOL (B6 slot)
+%if %isdef(N_SEQ) || (B_VERIFY == 4 && !%isdef(FP8))
+    ENQ KSLOT_DELTA128_B6, (32*128), 128, 2048, 1  ; k_delta128 -DVCOL (B6 slot): same bits, S column loaded once
 %else
     ENQ KS_DELTA128, (32*128), 128, 2048, 1
 %endif
