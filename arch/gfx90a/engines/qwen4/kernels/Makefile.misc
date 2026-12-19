@@ -1,0 +1,35 @@
+# Makefile.misc - gfx90a qwen4 "misc" kernel group (HC / PLE / MTP / router / dedup / elementwise)
+# make -f Makefile.misc [all|verify|clean]   (run in the dev container)
+ROOT := ../../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx90a/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
+NASM ?= nasm
+LLVM ?= /opt/rocm/llvm/bin
+LLVM_BIN ?= $(LLVM)
+OBJDUMP ?= $(LLVM_BIN)/llvm-objdump
+BUILD := build/misc
+MISC_KERNELS := k_hc_norm k_hc_pre_mix k_hc_combine k_hc_comb_norm k_hc_up_mix_b4 \
+	k_ple_gate k_ple_conv_add k_init_hc k_mtp_pack_eh k_copy_f32 k_zero_f32 \
+	k_scale_silu k_add_shexp k_swiglu k_moe_router k_moe_dedup_b4 k_moe_dedup_b6 \
+	k_router_select_dedup_b4 k_hc_dn_b4 k_hc_up_mix2_b4 k_tok_embed k_ple_lookup k_step_accept
+MISC_BINS := $(patsubst %,$(BUILD)/%.bin,$(MISC_KERNELS))
+MISC_INC := $(ROOT)/toolchain/isa/cdna2_gfx90a.inc q8_1_wave64_misc.inc c4_extra_gpuloop.inc
+
+.PHONY: all verify clean
+all: $(MISC_BINS)
+
+$(BUILD)/k_moe_router.bin $(BUILD)/k_router_select_dedup_b4.bin: router_wave.inc c4_extra_router.inc
+$(BUILD)/k_hc_up_mix2_b4.bin $(BUILD)/k_router_select_dedup_b4.bin: pf_runahead.inc
+
+$(BUILD)/%.bin: %.asm $(MISC_INC)
+	@mkdir -p $(BUILD)
+	$(NASM) $(NASM_INC) -f bin -Wall -Werror -I$(ROOT)/ -o $@ $<
+
+verify: $(MISC_BINS)
+	@for k in $(MISC_KERNELS); do \
+		printf '%-26s %6s B  ' $$k $$(stat -c %s $(BUILD)/$$k.bin); \
+		report=$$(python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx90a --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		printf '%s\n' "$$report" | tail -n 1; \
+	done
+
+clean:
+	rm -rf $(BUILD)

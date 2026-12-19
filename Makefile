@@ -26,6 +26,7 @@ G1151 := arch/gfx1151
 G1100 := arch/gfx1100
 G950  := arch/gfx950
 G942  := arch/gfx942
+G90A  := arch/gfx90a
 
 TARGET ?=
 ifneq ($(TARGET),)
@@ -34,12 +35,12 @@ else
 G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
 endif
 
-.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 \
+.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-gfx1100 \
         verify-serving verify-baremetal test-cpu gfx1151 gfx1100 clean
 
 all: verify
 
-verify: verify-gfx950 verify-gfx942 verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-gfx1100 verify-serving verify-baremetal
+verify: verify-gfx950 verify-gfx942 verify-gfx90a verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-gfx1100 verify-serving verify-baremetal
 
 verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
@@ -58,6 +59,23 @@ verify-gfx950:
 	$(MAKE) -C $(G950)/engines/kimi_k3 all kernels verify OBJDUMP=$(OBJDUMP)
 	$(MAKE) -C $(G950)/engines/minimax_m31 all verify OBJDUMP=$(OBJDUMP)
 
+# gfx90a (MI250 / MI210, CDNA2): arch/gfx90a (ported from arch/gfx950), kernels checked by cdna2_check.py
+verify-gfx90a:
+	$(MAKE) -C $(G90A)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/dense all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/qwen4 all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.gdn all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.misc all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.gemv gemv gemv-verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/qwen4/kernels -f Makefile.moe moe moe-verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/bench all
+	$(MAKE) -C $(G90A)/tests/ktest all
+	$(MAKE) -C $(G90A)/tests/ktest/selftest all
+	$(MAKE) -C $(G90A)/engines/glm53_744b all verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/glm53_flash all bins verify-isa OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/kimi_k3 all kernels verify OBJDUMP=$(OBJDUMP)
+	$(MAKE) -C $(G90A)/engines/minimax_m31 all verify OBJDUMP=$(OBJDUMP)
+	python3 toolchain/verify/cdna2_check.py --objdump "$(OBJDUMP)" $(G90A)/bench/build $(G90A)/tests/smoke/build $(G90A)/tests/ktest/selftest/build $(G90A)/engines/*/build $(G90A)/engines/qwen4/kernels/build
 # gfx942 (MI300X, CDNA3): arch/gfx942 (ported from arch/gfx950), kernels checked by cdna3_check.py
 verify-gfx942:
 	$(MAKE) -C $(G942)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
@@ -149,7 +167,7 @@ gfx1100:
 clean:
 	for d in tests/smoke engines/dense engines/qwen4 bench tests/ktest tests/ktest/selftest \
 	         engines/glm53_744b engines/glm53_flash engines/kimi_k3 engines/minimax_m31; do \
-	  $(MAKE) -C $(G950)/$$d clean; $(MAKE) -C $(G942)/$$d clean; done
+	  $(MAKE) -C $(G950)/$$d clean; $(MAKE) -C $(G942)/$$d clean; $(MAKE) -C $(G90A)/$$d clean; done
 	for d in glm53_744b glm53_flash kimi_k3 minimax_m31; do $(MAKE) -C $(G1250)/engines/$$d clean; done
 	$(MAKE) -C $(G1201)/tests/smoke clean
 	$(MAKE) -C $(G1201)/engines/dense clean
