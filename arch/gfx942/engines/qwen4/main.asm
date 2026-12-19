@@ -1762,9 +1762,7 @@ qwen4_forward_token:
 %else
     ENQ KSLOT_PLE_LOOKUP, (16*64), 64, 0, 0
 %endif
-%define NS_PLE_IN lea rdx,[rbx+ACT_PLE_EMB-KSLOT_HOST_PLE]
 %else
-%define NS_PLE_IN mov rdx,[g_arena]
     ; 1. Host-side token embedding (Q5_K) & Layer-1 PLE n-gram lookup (IQ4_NL)
     mov edi,r12d
     mov rsi,[g_arena]
@@ -1795,22 +1793,32 @@ qwen4_forward_token:
     ; --- Layer 1 PLE / Engram ---
     cmp r14d,1
     jne .skip_ple
+%ifndef N_SEQ
+    ; host PLE row -> ACT_PLE_EMB: each wave of the two GEMVs below loads all of x, and the
+    ; arena is host-coherent system memory (one copy dispatch, then x is VRAM)
+    mov rax,[g_arena]
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+KSLOT_HOST_PLE]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_N_EMBD
+    ENQ KSLOT_COPY_F32, (Q4_N_EMBD / 4), 256, 0, 2
+%endif
 
-    ; ple_key = g_ple_key @ host_ple (BF16: 8192 x 2048)
+    ; ple_key = g_ple_key @ ple_emb (BF16: 8192 x 2048)
     lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
-    NS_PLE_IN
-    add rdx,KSLOT_HOST_PLE
+    lea rdx,[rbx+ACT_PLE_EMB]
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
     mov r9d,1
     call run_gemv_bf16
 
-    ; ple_val = g_ple_val @ host_ple (BF16: 2048 x 2048) - parallel with ple_key
+    ; ple_val = g_ple_val @ ple_emb (BF16: 2048 x 2048) - parallel with ple_key
     lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
-    NS_PLE_IN
-    add rdx,KSLOT_HOST_PLE
+    lea rdx,[rbx+ACT_PLE_EMB]
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
