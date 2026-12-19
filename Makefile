@@ -17,6 +17,7 @@ export PATH := $(PATH):$(LLVM)
 OBJDUMP := $(LLVM)/llvm-objdump
 
 G1201 := arch/gfx1201
+G1030 := arch/gfx1030
 G1250 := arch/gfx1250
 G1151 := arch/gfx1151
 G950  := arch/gfx950
@@ -29,12 +30,12 @@ else
 G1250_ARCH := $(if $(ARCH),$(ARCH),gfx1250)
 endif
 
-.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx1201 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-serving verify-baremetal \
+.PHONY: all verify verify-gfx950 verify-gfx942 verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1250-strict verify-gfx1151 verify-serving verify-baremetal \
         test-cpu gfx1151 clean
 
 all: verify
 
-verify: verify-gfx950 verify-gfx942 verify-gfx1201 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal
+verify: verify-gfx950 verify-gfx942 verify-gfx1201 verify-gfx1030 verify-gfx1250 verify-gfx1151 verify-serving verify-baremetal
 
 verify-gfx950:
 	$(MAKE) -C $(G950)/tests/smoke all verify OBJDUMP=$(OBJDUMP)
@@ -79,6 +80,15 @@ verify-gfx1201:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 all cpu int8 int8_cpu int8_b16 int8_b16_cpu verify
+
+# gfx1030 (RDNA2): arch/gfx1030 (ported from arch/gfx1201). The EXL3 INT8 variants need WMMA, which RDNA2 lacks.
+verify-gfx1030:
+	$(MAKE) -C $(G1030)/tests/smoke all verify
+	$(MAKE) -C $(G1030)/engines/dense all verify
+	$(MAKE) -C $(G1030)/engines/qwen4 all verify
+	$(MAKE) -C $(G1030)/engines/qwen4-dflash2 all verify
+	$(MAKE) -C $(G1030)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
+	$(MAKE) -C $(G1030)/engines/qwen4-exl3 -f Makefile_exl3 all cpu verify
 
 # muse_spark links the top-level serving objects: build them first, not in parallel with verify-serving
 verify-gfx1250: verify-serving
@@ -129,6 +139,13 @@ clean:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2/cpu_drafter clean
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 clean
+	$(MAKE) -C $(G1030)/tests/smoke clean
+	$(MAKE) -C $(G1030)/engines/dense clean
+	$(MAKE) -C $(G1030)/engines/qwen4 clean
+	$(MAKE) -C $(G1030)/engines/qwen4-dflash2 clean
+	$(MAKE) -C $(G1030)/engines/qwen4-dflash2 -f Makefile_e2e clean
+	$(MAKE) -C $(G1030)/engines/qwen4-dflash2/cpu_drafter clean
+	$(MAKE) -C $(G1030)/engines/qwen4-exl3 -f Makefile_exl3 clean
 	$(MAKE) -C $(G1250)/tests/smoke clean
 	$(MAKE) -C $(G1250)/engines/muse_spark clean
 	$(MAKE) -C $(G1250)/engines/muse_spark/dflash2 clean
