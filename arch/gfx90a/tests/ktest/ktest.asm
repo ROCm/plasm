@@ -1,5 +1,5 @@
 ; ============================================================================
-; arch/gfx90a/tests/ktest/ktest.asm - generic one-arena GPU kernel test runner
+; arch/gfx90a/tests/ktest/ktest.asm - one-arena test runner for MI250 / MI210 (gfx90a)
 ;
 ; Usage: ktest <job.bin> <out.bin> [vram]
 ; job.bin (little endian), written by ktest.py:
@@ -16,14 +16,13 @@
 ;                  +32 u64 fix_mask: bit i set -> the kernarg qword i is an
 ;                      arena offset; ktest adds the arena base VA to it
 ;   image: image_size bytes, copied to arena offset 0
-; Runs the launches in order with kfd_dispatch (each one waits), then writes
-; (a launch with flags bit 0 is only enqueued with the engine header 0x0B02:
-; barrier + agent-scope fences, no host wait; the next waiting launch or the
-; end of the job syncs the queue), then writes
+; Runs the launches in order with kfd_dispatch (each one waits). A launch
+; with flags bit 0 is only enqueued (agent-scope fences, no host wait); the
+; next waiting launch or the end of the job syncs the queue. Finally writes
 ; arena[0 .. image_size) to out.bin. Arena = GTT, CPU VA == GPU VA; with the
 ; optional third argument "vram" the arena is CPU-visible VRAM (kernel code
 ; and kernargs too), as in the engines: use it to time kernels (ktime.py).
-; Exit status: 0 ok, 1 usage/io, 2 kfd_init, 3 alloc, 4 dispatch timeout.
+; Exit status: 0 ok, 1 usage/io, 2 kfd_init, 3 alloc, 4 dispatch timeout, 5 LDS.
 ; ============================================================================
 bits 64
 default rel
@@ -40,6 +39,7 @@ m_err:    db 'KTEST FAIL stage=',0
 m_lnch:   db ' launch=',0
 m_ok:     db 'KTEST OK launches=',0
 m_wall:   db 'KTEST WALL_NS=',0
+m_lds:    db 'KTEST: group_segment_size exceeds 65536 bytes',10,0
 m_nl:     db 10,0
 
 section .bss
@@ -184,6 +184,8 @@ _start:
     mov eax,r15d
     shl eax,6
     lea rbp,[ltab+rax]
+    cmp dword [rbp+24],KFD_MAX_LDS_BYTES
+    ja .e_lds
     mov rsi,[rbp+8]
     add rsi,rbx                 ; kernarg VA
     mov rdx,[rbp+32]            ; fix_mask
@@ -339,5 +341,11 @@ _start:
     jmp fail
 .e_disp:
     mov edi,4
+    mov esi,r15d
+    jmp fail
+.e_lds:
+    lea rdi,[m_lds]
+    call kfd_print_str
+    mov edi,5
     mov esi,r15d
     jmp fail

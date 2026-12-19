@@ -25,7 +25,8 @@ $(BUILD)/kfd_smoke: $(BUILD)/kfd_smoke.o $(BUILD)/kfd.o
 
 # verify: encoder tests vs llvm-mc, smoke kernel decodes cleanly, static ELF
 verify: $(BUILD)/k_smoke.bin $(BUILD)/kfd_smoke
-	python3 $(ROOT)/toolchain/verify/cdna4_verify.py
+	python3 $(ROOT)/toolchain/verify/cdna4_verify.py --mcpu gfx90a --inc $(INC)
+	python3 $(ROOT)/toolchain/verify/cdna4_verify.py --mcpu gfx90a --inc $(INC) --tests $(ROOT)/toolchain/isa/tests/cdna2_gfx90a_tests.asm
 	python3 $(ROOT)/toolchain/verify/rdna.py --arch gfx90a --objdump $(OBJDUMP) --skip-desc 256 $(BUILD)/k_smoke.bin
 	! readelf -lW $(BUILD)/kfd_smoke | grep -q INTERP
 	readelf -lW $(BUILD)/kfd_smoke | grep GNU_STACK

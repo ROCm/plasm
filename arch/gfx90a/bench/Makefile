@@ -1,9 +1,11 @@
-# arch/gfx90a/bench/Makefile - dispatch-overhead benchmark (gfx950)
+# arch/gfx90a/bench/Makefile - dispatch-overhead benchmark (gfx90a)
 ROOT := ../../..
 NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx90a/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
 BUILD := build
 NASMH := nasm -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx90a/runtime
+.PHONY: all probes
 all: $(BUILD)/dispatch_bench
+probes: all $(BUILD)/k_gridbar.bin $(BUILD)/k_kapatch.bin $(BUILD)/k_karead.bin $(BUILD)/k_mksynth.bin
 $(BUILD):
 	mkdir -p $@
 $(BUILD)/%.bin: %.asm $(ROOT)/toolchain/isa/cdna2_gfx90a.inc | $(BUILD)

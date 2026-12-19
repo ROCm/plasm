@@ -1,8 +1,8 @@
 ; ============================================================================
-; arch/gfx90a/bench/dispatch_bench.asm - AQL dispatch-overhead benchmark
+; arch/gfx90a/bench/dispatch_bench.asm - AQL dispatch overhead on MI250 / MI210 (gfx90a)
 ; For each (header, kernel, grid) in cfg: 200 warm-up dispatches + sync, then
 ; N back-to-back dispatches + one sync, timed with CLOCK_MONOTONIC.
-; Prints one line per config: hdr grid kern N ns (all hex).
+; Checks k_store output outside the timed region. Prints hdr grid kern N ns (all hex).
 ; ============================================================================
 bits 64
 default rel
@@ -20,7 +20,7 @@ align 16
 INCBIN_K kb_empty, "build/k_empty.bin"
 INCBIN_K kb_store, "build/k_store.bin"
 INCBIN_K kb_load, "build/k_load.bin"
-; header, grid (work-items), kernel (0 empty, 1 store)
+; header, grid (work-items), kernel (0 empty, 1 store, 2 load; +4 for a VRAM kernarg)
 cfg:
     dd 0x0B02, 64, 2
     dd 0x0B02, 4096, 2
@@ -42,6 +42,7 @@ cfg_end:
 m_sp:   db ' ',0
 m_nl:   db 10,0
 m_err:  db 'bench: init/alloc/sync failed',10,0
+m_mis:  db 'bench: k_store mismatch at gid=0x',0
 
 section .bss
 code:   resq 1
@@ -148,6 +149,14 @@ _start:
     call run_n
     test rax,rax
     js .err
+    test dword [r15+8],1
+    jz .time
+    mov rdi,[outb]
+    mov ecx,[r15+4]
+    mov eax,-1
+    rep stosd
+    sfence
+.time:
     mov edi,CLOCK_MONOTONIC
     lea rsi,[ts0]
     mov eax,SYS_clock_gettime
@@ -163,6 +172,17 @@ _start:
     lea rsi,[ts1]
     mov eax,SYS_clock_gettime
     syscall
+    test dword [r15+8],1
+    jz .print
+    mov rdi,[outb]
+    xor eax,eax
+.check:
+    cmp [rdi+rax*4],eax
+    jne .mismatch
+    inc eax
+    cmp eax,[r15+4]
+    jb .check
+.print:
     mov edi,[r15]
     call kfd_print_hex64
     lea rdi,[m_sp]
@@ -195,8 +215,17 @@ _start:
     xor edi,edi
     mov eax,SYS_exit
     syscall
+.mismatch:
+    push rax
+    lea rdi,[m_mis]
+    call kfd_print_str
+    pop rdi
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    jmp .fail
 .err:
     lea rdi,[m_err]
+.fail:
     call kfd_print_str
     mov edi,1
     mov eax,SYS_exit

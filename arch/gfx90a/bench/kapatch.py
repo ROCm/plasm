@@ -2,16 +2,17 @@
 
 Pairs (k_kapatch -> k_karead), all queued back to back with the engine AQL
 header (barrier + agent-scope fences): k_kapatch writes value i + 1 into the
-kernarg of the k_karead launch right after it; k_karead (256 workgroups, all
-XCCs) writes the kernarg value it sees per workgroup. A plain kernarg reuse
+kernarg of the k_karead launch right after it; k_karead (256 workgroups on
+one GCD) writes the kernarg value it sees per workgroup. A plain kernarg reuse
 check: each k_karead kernarg starts as 0xDEAD0000 | i.
 
     make build/k_kapatch.bin build/k_karead.bin
     python3 kapatch.py build jobs/ka
-    KTEST_VRAM=1 ../ktest/ktest_remote.sh jobs/ka
+    KTEST_VRAM=1 ../tests/ktest/ktest_remote.sh jobs/ka
     python3 kapatch.py check jobs/ka
 """
 
+import os
 import pickle
 import struct
 import sys
@@ -19,14 +20,16 @@ from pathlib import Path
 
 import numpy as np
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent / "tests" / "ktest"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests" / "ktest"))
 from ktest import Job, Kernarg
 
+HERE = Path(__file__).resolve().parent
 PAIRS, NWG = 256, 256
 
 
 def build(d):
+    if int(os.environ.get("KTEST_REPS", "1")) != 1:
+        raise ValueError("unset KTEST_REPS; each patch needs exactly one paired read")
     j = Job()
     kp = j.blob((HERE / "build/k_kapatch.bin").read_bytes())
     kr = j.blob((HERE / "build/k_karead.bin").read_bytes())
@@ -55,6 +58,8 @@ def check(d):
             if bad <= 5:
                 print(f"pair {i}: {nbad}/{NWG} workgroups saw {sorted(set(v.tolist()))[:4]}")
     print(f"{PAIRS - bad}/{PAIRS} pairs ok ({PAIRS} x {NWG} workgroups)")
+    if bad:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

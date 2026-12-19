@@ -4,11 +4,11 @@
 ;
 ; Each phase is GEMV-like: every workgroup streams its share of the phase's
 ; weight bytes (plain loads), reads 8 KiB of the previous phase's activations
-; (sc1), and writes 1 KiB of activations (sc1). Phases alternate between two
+; (glc), and writes 1 KiB of activations (glc). Phases alternate between two
 ; 32 KiB activation buffers. Kernarg (48 B):
 ;   +0  u64 W        weight pool
 ;   +8  u64 act      2 x 32 KiB activation buffers
-;   +16 u64 ctr      barrier counters (4 KiB, zeroed per launch)
+;   +16 u64 ctr      barrier counters and phase markers (4 KiB, zeroed per launch)
 ;   +24 u64 table    phase table, 16 B per phase: u64 byte offset into W,
 ;                    u32 chunks (4 KiB weight chunks per workgroup), u32 0
 ;   +32 u32 first phase, +36 u32 n_phase,
@@ -17,7 +17,8 @@
 ;   +44 u32 n_wg (multiple of 8, all resident when bit 1 is set)
 ; Launch: block 256, grid n_wg * 256. Dispatched mode: one launch per phase
 ; (n_phase 1, mode 0). Barrier: two levels, 8 group counters (wg & 7) at
-; +256 * g and a top counter at +2048 (k_gridbar mode 8), sc1 atomics.
+; +256 * g and a top counter at +2048. At exit, each WG records the next
+; phase at +2304 + 4 * wg unless it exhausted its 2^20-poll spin budget.
 ; ============================================================================
 bits 64
 %include "cdna2_gfx90a.inc"
@@ -73,6 +74,7 @@ times (256 - 64) db 0
     C4_S_ADDC_U32        19, 9, R_IMM(0)
     C4_S_ADD_U32_LIT     22, 8, 2048                ; s[22:23] top counter
     C4_S_ADDC_U32        23, 9, R_IMM(0)
+    C4_S_MOV_B32_LIT     35, (1 << 20)
 
 .phase:
     C4_S_CMP_EQ_U32      33, R_IMM(0)
@@ -148,9 +150,10 @@ times (256 - 64) db 0
     C4_S_AND_B32         27, 14, R_IMM(2)
     C4_S_CBRANCH_SCC0    .phase                     ; no barrier (test only)
 
-    ; prefetch the next phase's first 8 chunks (weights do not depend on data)
+    ; Release the stores before issuing independent next-phase prefetches.
+    C4_AGENT_RELEASE
     C4_S_AND_B32         27, 14, R_IMM(1)
-    C4_S_CBRANCH_SCC0    .nopf
+    C4_S_CBRANCH_SCC0    .bar
     C4_S_LSHL_B32        27, 16, R_IMM(4)
     C4_S_ADD_U32         42, 10, 27
     C4_S_ADDC_U32        43, 11, R_IMM(0)
@@ -167,27 +170,26 @@ times (256 - 64) db 0
     C4_S_CMP_GE_U32      32, R_IMM(8)
     C4_S_CBRANCH_SCC0    .pf_small
     LOAD8
-    C4_S_WAITCNT_VMCNT   8                          ; own store done, prefetch in flight
     C4_S_BRANCH          .bar
 .pf_small:
     C4_S_MOV_B32         33, R_IMM(0)               ; reload entry after the barrier
-.nopf:
-    C4_S_WAITCNT_VMCNT   0
 .bar:
     C4_S_BARRIER                                    ; all waves' stores issued + done
     C4_S_ADD_U32         25, 25, R_IMM(1)
     C4_S_CMP_EQ_U32      44, R_IMM(0)
     C4_S_CBRANCH_SCC0    .bar_wait
+    C4_S_CMP_EQ_U32      35, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .bar_wait
     C4_S_MUL_I32         27, 25, 24                 ; group target
     C4_V_CMP_EQ_U32      R_IMM(0), 0
     C4_S_AND_SAVEEXEC_B64 40, S_VCC
-    C4_GLOBAL_ATOMIC_ADD 5, 1, 6, 18, 0, CPOL_SC0 | CPOL_SC1
+    C4_GLOBAL_ATOMIC_ADD 5, 1, 6, 18, 0, CPOL_SC0
     C4_S_WAITCNT_VMCNT   0
     C4_V_READFIRSTLANE_B32 34, R_VSRC(5)
     C4_S_ADD_U32         34, 34, R_IMM(1)
     C4_S_CMP_EQ_U32      34, 27
     C4_S_CBRANCH_SCC0    .arrived
-    C4_GLOBAL_ATOMIC_INC 5, 1, 4, 22, 0, CPOL_SC1
+    C4_GLOBAL_ATOMIC_INC 0, 1, 4, 22, 0, 0
 .arrived:
     C4_S_MOV_B64         S_EXEC, 40
     C4_S_LSHL_B32        27, 25, R_IMM(3)           ; top target = round * 8
@@ -196,9 +198,22 @@ times (256 - 64) db 0
     C4_S_WAITCNT_VMCNT   0
     C4_V_READFIRSTLANE_B32 34, R_VSRC(5)
     C4_S_CMP_LT_U32      34, 27
-    C4_S_CBRANCH_SCC1    .spin
+    C4_S_CBRANCH_SCC0    .bar_wait
+    C4_S_SUB_U32         35, 35, R_IMM(1)
+    C4_S_CMP_EQ_U32      35, R_IMM(0)
+    C4_S_CBRANCH_SCC0    .spin
 .bar_wait:
     C4_S_BARRIER
+    C4_AGENT_ACQUIRE
     C4_S_BRANCH          .phase
 .done:
+    C4_S_CMP_EQ_U32      35, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .exit
+    C4_V_CMP_EQ_U32      R_IMM(0), 0
+    C4_S_AND_SAVEEXEC_B64 40, S_VCC
+    C4_S_LSHL_B32        27, 2, R_IMM(2)
+    C4_V_MOV_B32         18, 27
+    C4_V_MOV_B32         19, 16
+    C4_GLOBAL_STORE_DWORD 18, 19, 8, 2304, 0
+.exit:
     C4_S_ENDPGM
