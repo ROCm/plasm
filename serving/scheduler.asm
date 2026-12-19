@@ -43,6 +43,8 @@ global sched_fast_radix
 sched_fast_radix: dd 0                 ; configure once before admission
 global sched_swa_radix_commit_first
 sched_swa_radix_commit_first: dd 0     ; opt-in prefill SWA commit-before-evict fix (0=legacy default, 1=fix)
+global sched_swa_pressure
+sched_swa_pressure: dd 0              ; opt in only for sliding-window callers with private page references
 global sched_swa_trim_keep
 sched_swa_trim_keep: dd 192            ; eager SWA trim keep window (0=off, or 128..65536; default 192 = 128+64 margin)
 extern radix_pin_path
@@ -54,6 +56,11 @@ section .data
 align 4
 global sched_max_run
 sched_max_run:   dd 0
+global sched_decode_cap, sched_mixed_budget
+sched_mixed_budget: dd 0                ; batch rows while any request decodes (0 = token_budget): caps the
+                                        ; prefill added to an iteration with decode, to bound TPOT
+sched_decode_cap: dd 0                  ; decode rows per batch (0 = token_budget): with a large token_budget
+                                        ; for big prefill chunks, decode stays at the engine's verify step size
 
 %ifdef CB_H1
 %ifndef MS_SPX_TP4
@@ -102,6 +109,7 @@ section .text
 global sched_init
 global sched_submit_req
 global sched_build_batch
+global sched_build_batch_rr
 global sched_step_complete
 global sched_preempt_req
 global sched_reap_finished
@@ -346,6 +354,20 @@ sched_ensure_pages:
     call    kv_pool_free_count
     cmp     ebx, r15d
     jb      .try_preempt
+    cmp     eax, r15d
+    jae     .do_alloc
+
+    ; A full-path pin removes even unused SWA ancestors from the SWA LRU.
+    ; Only after ordinary eviction fails, drop singly owned cached SWA
+    ; pages. Live request windows have their own retained references.
+    cmp     dword [sched_swa_pressure], 1
+    jne     .try_preempt
+    mov     rdi, [r12 + Scheduler.radix]
+    mov     rdx, [r12 + Scheduler.swa_pool]
+    cmp     [rdi + RadixTree.swa_pool], rdx
+    jne     .try_preempt
+    mov     esi, r15d
+    call    sched_swa_reclaim
     cmp     eax, r15d
     jae     .do_alloc
 
@@ -745,6 +767,14 @@ sched_reap_finished:
 ; returns eax = M_total.
 ; ----------------------------------------------------------------------------
 sched_build_batch:
+    xor     edx, edx
+    xor     ecx, ecx
+; u32 sched_build_batch_rr(s, batch, u32 *next_slot, u32 min_tail)
+; A zero-initialized caller-owned cursor names the first slot to visit.
+; On the first decode skipped for budget, save its slot for next time.
+; With min_tail > 0 a partial final draft of at least that size can run.
+; The ordinary entry keeps the fixed scan and never clips a width.
+sched_build_batch_rr:
     push    rbx
     push    rbp
     push    r12
@@ -763,6 +793,11 @@ sched_build_batch:
 
     mov     r12, rdi                        ; s
     mov     r13, rsi                        ; batch
+    ; These scratch slots are reused for block table pointers in pass 2.
+    mov     [rsp + 0x10], rdx               ; cursor, NULL for fixed order
+    mov     [rsp + 0x18], ecx               ; minimum partial width
+    mov     eax, [r12 + Scheduler.max_reqs]
+    mov     [rsp + 0x24], eax               ; visits remaining
 
     ; Reset batch output counters (preserving caller buffer pointers at +0x28..+0x47)
     xor     eax, eax
@@ -793,10 +828,15 @@ sched_build_batch:
     ; ========================================================================
     ; PASS 1: Schedule active DECODING requests (batched DFlash2 B=1..8)
     ; ========================================================================
-    xor     ebx, ebx                        ; slot r = 0
+    xor     ebx, ebx
+    mov     rdx, [rsp + 0x10]
+    test    rdx, rdx
+    jz      .dec_loop
+    mov     eax, [rdx]
+    cmp     eax, [r12 + Scheduler.max_reqs]
+    cmovb   ebx, eax
+    mov     dword [rdx], 0                  ; all fit: return to normal order
 .dec_loop:
-    cmp     ebx, [r12 + Scheduler.max_reqs]
-    jae     .pass2_admit
 
     mov     rbp, rbx
     shl     rbp, 7
@@ -808,8 +848,32 @@ sched_build_batch:
     mov     r14d, [rbp + SchedReq.draft_b]  ; b_req (1..8)
     mov     eax, [rsp + 0x00]               ; M_total
     add     eax, r14d
-    cmp     eax, [r12 + Scheduler.token_budget]
-    ja      .dec_next                       ; budget full for this decode req
+    mov     ecx, [r12 + Scheduler.token_budget]
+    mov     edx, [sched_decode_cap]
+    test    edx, edx
+    jz      .dec_cap_ok
+    cmp     edx, ecx
+    cmovb   ecx, edx                        ; decode budget = min(token_budget, sched_decode_cap)
+.dec_cap_ok:
+    cmp     eax, ecx
+    jbe     .dec_budget_ok
+    mov     rdx, [rsp + 0x10]
+    test    rdx, rdx
+    jz      .dec_next
+    sub     ecx, [rsp + 0x00]
+    cmp     dword [rsp + 0x18], 0
+    je      .dec_save
+    cmp     ecx, [rsp + 0x18]
+    jb      .dec_save
+    mov     r14d, ecx                       ; clip this attempt only
+    jmp     .dec_budget_ok
+.dec_save:
+    mov     [rdx], ebx
+    mov     qword [rsp + 0x10], 0           ; keep the first skipped slot
+    test    ecx, ecx
+    jz      .pass2_admit
+    jmp     .dec_next
+.dec_budget_ok:
 
     ; target_pages = (seq_len + b_req + 15) >> 4
     mov     edx, [rbp + SchedReq.seq_len]
@@ -908,7 +972,12 @@ sched_build_batch:
     add     [r13 + SchedBatch.n_lmhead_toks], r14d
 
 .dec_next:
+    dec     dword [rsp + 0x24]
+    jz      .pass2_admit
     inc     ebx
+    cmp     ebx, [r12 + Scheduler.max_reqs]
+    jb      .dec_loop
+    xor     ebx, ebx
     jmp     .dec_loop
 
     ; ========================================================================
@@ -1064,7 +1133,18 @@ sched_build_batch:
     jmp     .swa_guard_lp
 .swa_guard_ok:
 
-    ; Retain every matched full/swa page for this request's own uniform refcount!
+    ; Retain the full path. A sliding-window request only reads the trailing
+    ; SWA window at a page-aligned resume. Earlier SWA references could keep
+    ; the whole pool busy before a single prefill gets a chance to run.
+    cmp     dword [sched_swa_pressure], 1
+    jne     .ret_hit_start
+    cmp     r14d, KV_SWA_MAX_PAGES_DEFAULT
+    jbe     .ret_hit_start
+    mov     rdi, [rsp + 0x18]
+    lea     ecx, [r14d - KV_SWA_MAX_PAGES_DEFAULT]
+    mov     eax, RADIX_NULL
+    rep stosd
+.ret_hit_start:
     xor     r15d, r15d                      ; p = 0
 .ret_hit_lp:
     mov     rcx, [rsp + 0x10]
@@ -1172,6 +1252,14 @@ sched_build_batch:
 %endif
 .p3_bud_ok:
 %endif
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    je      .p3_mix_ok
+    mov     edx, [sched_mixed_budget]
+    test    edx, edx
+    jz      .p3_mix_ok
+    cmp     edx, ecx
+    cmovb   ecx, edx                        ; eff budget = min(eff budget, sched_mixed_budget)
+.p3_mix_ok:
     mov     eax, [rsp + 0x00]               ; M_total
     cmp     eax, ecx
     jae     .finalize
@@ -1834,5 +1922,51 @@ sched_swa_advance:
     shl     eax, KV_PAGE_SHIFT
     sub     edx, eax
     jmp     kv_hybrid_evict_swa_window
+
+; Tree in rdi, desired free SWA count in esi. Bounded by max_nodes.
+; Keep the full page, tree links, pin and both LRU lists unchanged.
+sched_swa_reclaim:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, [rdi + RadixTree.swa_pool]
+    mov     r13, [rdi + RadixTree.nodes]
+    mov     r14d, [rdi + RadixTree.max_nodes]
+    mov     r15d, esi
+    mov     rbx, [r12 + KvPool.ref_cnt]
+.loop:
+    test    r14d, r14d
+    jz      .done
+    mov     eax, [r13 + RadixNode.flags]
+    and     eax, RADIX_NODE_VALID | RADIX_NODE_SWA_LIVE | RADIX_NODE_PINNED_SYS | RADIX_NODE_IN_SWA_LRU
+    cmp     eax, RADIX_NODE_VALID | RADIX_NODE_SWA_LIVE
+    jne     .next
+    cmp     dword [r13 + RadixNode.ref_cnt], 0
+    je      .next
+    mov     esi, [r13 + RadixNode.pid_swa]
+    cmp     esi, [r12 + KvPool.num_pages]
+    jae     .next
+    cmp     word [rbx + rsi*2], 1
+    jne     .next
+    mov     dword [r13 + RadixNode.pid_swa], RADIX_NULL
+    and     dword [r13 + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
+    mov     rdi, r12
+    call    kv_pool_release
+    cmp     [r12 + KvPool.free_top], r15d
+    jae     .done
+.next:
+    add     r13, RadixNode_size
+    dec     r14d
+    jmp     .loop
+.done:
+    mov     eax, [r12 + KvPool.free_top]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
