@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_zero_f32.asm - CDNA4 (gfx950) Zero N floats
+; qwen4/kernels/k_zero_f32.asm - CDNA2 (gfx90a) Zero N floats
 ; Kernarg (16B, same as gfx1201): { u64 dst, u32 N }
 ; Launch (unchanged): block_x = 256, grid_x = ceil(N/256)*256
 ; Slot: shares 0x16000..0x16800 with nothing else (k_moe_dedup_b4 at 0x16800):

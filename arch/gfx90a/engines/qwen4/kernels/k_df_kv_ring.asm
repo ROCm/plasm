@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_kv_ring.asm - CDNA4 (gfx950) DFlash2 absorb: K/V -> ring
+; qwen4/kernels/k_df_kv_ring.asm - CDNA2 (gfx90a) DFlash2 absorb: K/V -> ring
 ; For token t (0..n-1), layer i (0..4), kv head h (0..1):
 ;   k_ring[i][(pos0+t) & 2047][h] = rope(rmsnorm(k) * k_norm5[i], pos0 + t)
 ;   v_ring[i][(pos0+t) & 2047][h] = v

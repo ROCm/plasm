@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_dedup_b4.asm - CDNA4 (gfx950) B=4 MoE expert deduplicator
+; qwen4/kernels/k_moe_dedup_b4.asm - CDNA2 (gfx90a) B=4 MoE expert deduplicator
 ;
 ; One wave (32 work-items), lane i = pick i = (token i >> 3, slot i & 7), i < 32.
 ; Parallel first-appearance dedup (no serial loop), LDS = 1024 bytes:

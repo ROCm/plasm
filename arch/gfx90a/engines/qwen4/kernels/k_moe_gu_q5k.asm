@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_gu_q5k.asm - CDNA4 (gfx950) Deduplicated B=4..6 MoE Q5_K
+; qwen4/kernels/k_moe_gu_q5k.asm - CDNA2 (gfx90a) Deduplicated B=4..6 MoE Q5_K
 ; Fused gate + up + SwiGLU. Port of arch/gfx1201/engines/qwen4/kernels/k_moe_gu_q5k.asm.
 ; Same 64-byte kernarg ABI as k_moe_gu_q4k.asm.
 ; Launch: block_x = 64, grid_x = (B * 8 * 512) * 64 (gfx1201: * 32), lds = 0.

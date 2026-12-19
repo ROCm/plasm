@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_init_hc.asm - CDNA4 (gfx950) Broadcast emb[2048] -> res_hc[4, 2048]
+; qwen4/kernels/k_init_hc.asm - CDNA2 (gfx90a) Broadcast emb[2048] -> res_hc[4, 2048]
 ; Kernarg (16B, same as gfx1201): { u64 res_hc, u64 emb }
 ; Launch (unchanged): block_x = 256, grid_x = B * 2048 (tok = tgid >> 3)
 ; Slot: k_moe_dn_q5k starts at 0x17400: keep < 1 KiB.

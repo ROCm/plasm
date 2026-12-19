@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_conv0.asm - CDNA4 (gfx950) DFlash2 drafter
+; qwen4/kernels/k_df_conv0.asm - CDNA2 (gfx90a) DFlash2 drafter
 ; DFlashGroupedConv side 0 + Q8_1:  (group g = e >> 4)
 ;   y[b][e] = (base0[0][e] + dyn[b][g]) * x[b][e] + (base0[1][e] + dyn[b][128+g]) * x[b-1][e]
 ; Kernarg (40B): { u64 y_q8 (Q8_1 [n][64], 2560 B/row), u64 x (f32 [n][2048]),

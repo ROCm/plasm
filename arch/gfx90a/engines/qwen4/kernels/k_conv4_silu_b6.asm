@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_conv4_silu_b6.asm - CDNA4 (gfx950) 4/5/6-Token Batched Conv4+SiLU
+; qwen4/kernels/k_conv4_silu_b6.asm - CDNA2 (gfx90a) 4/5/6-Token Batched Conv4+SiLU
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_conv4_silu_b6.asm (same kernarg/output).
 ; Kernarg (96B):
 ;   +0x00: u64 out_base   (stride 0x8000 per token)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q8.asm - CDNA4 (gfx950) DP4A 2-Row Q8_0 x Q8_1 GEMV
+; qwen4/kernels/k_gemv_q8.asm - CDNA2 (gfx90a) DP4A 2-Row Q8_0 x Q8_1 GEMV
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gemv_q8.asm (wave32 -> wave64).
 ; Kernarg (32B): { u64 y, u64 W_q8_0, u64 x_q8_1, u32 M, u32 K } (M%2==0, K%256==0)
 ; Launch: block_x = 64, grid_x = (M / 2) * 64 = M * 32   (gfx1201: 32 / M * 16)

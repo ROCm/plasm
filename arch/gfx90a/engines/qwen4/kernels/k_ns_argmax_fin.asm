@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ns_argmax_fin.asm - CDNA4 (gfx950) N_SEQ argmax, stage 2 of
+; qwen4/kernels/k_ns_argmax_fin.asm - CDNA2 (gfx90a) N_SEQ argmax, stage 2 of
 ; k_lmhead_q4_0_ns: per token the best of G (value, index) partials -> u32 index.
 ; Rule (= k_argmax_s1 + k_argmax_s2): largest value; on ties the smallest
 ; key(i) = (bitrev8(i >> 8 & 255), bitrev8(i & 255), i >> 16).

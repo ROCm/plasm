@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_scale_silu.asm - CDNA4 (gfx950) silu(x*0.25) -> Q8_1
+; qwen4/kernels/k_scale_silu.asm - CDNA2 (gfx90a) silu(x*0.25) -> Q8_1
 ; Kernarg (24B, same as gfx1201): { u64 out_q8_1, u64 in_f32, u32 N } (N=256, unused)
 ; Launch (unchanged): block_x = 256, grid_x = B * 256 (tok = tgid)
 ;   in at in_f32 + tok*2048, out at out_q8_1 + tok*320 (8 Q8_1 blocks;

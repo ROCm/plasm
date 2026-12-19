@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_delta128_b6.asm - CDNA4 (gfx950) VGPR-Resident 4/5/6-Token GDN
+; qwen4/kernels/k_delta128_b6.asm - CDNA2 (gfx90a) VGPR-Resident 4/5/6-Token GDN
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_delta128_b6.asm (same kernarg/output).
 ; Kernarg (128B): as k_delta128_b4, plus
 ;   +0x60: u64 S_out[4]  +0x68: u64 S_out[5]  +0x70: u32 n_tok (4, 5, or 6)

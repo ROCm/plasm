@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q5k_sk.asm - CDNA4 (gfx950) Q5_K x Q8_1 GEMV, split-K
+; qwen4/kernels/k_gemv_q5k_sk.asm - CDNA2 (gfx90a) Q5_K x Q8_1 GEMV, split-K
 ; for K = 8192 (perf pass bw: blk.40 HC down projection, M = 256 / 260).
 ;
 ; k_gemv_q5k gives 1 wave64 per row and walks the 32 super-blocks of a

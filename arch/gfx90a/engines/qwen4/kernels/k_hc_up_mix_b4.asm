@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_up_mix_b4.asm - CDNA4 (gfx950) Fused HC scale-SiLU + Up
+; qwen4/kernels/k_hc_up_mix_b4.asm - CDNA2 (gfx90a) Fused HC scale-SiLU + Up
 ;   (8192x256 Q8_0) + Pre-Mix + inline Q8_1, B = 4 tokens.
 ;
 ; Replaces k_scale_silu + up GEMV + k_hc_pre_mix (3 dispatches) in the B=4

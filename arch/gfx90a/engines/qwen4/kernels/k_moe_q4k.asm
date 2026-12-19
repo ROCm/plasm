@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_q4k.asm - CDNA4 (gfx950) DP4A Batched 8-Expert Q4_K GEMV
+; qwen4/kernels/k_moe_q4k.asm - CDNA2 (gfx90a) DP4A Batched 8-Expert Q4_K GEMV
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_q4k.asm (wave32) to native wave64.
 ;
 ; Kernarg (56B, same as gfx1201):

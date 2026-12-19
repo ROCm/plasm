@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ple_conv8.asm - CDNA4 (gfx950) B = 8 verify: the layer 1 PLE
+; qwen4/kernels/k_ple_conv8.asm - CDNA2 (gfx90a) B = 8 verify: the layer 1 PLE
 ; dilated conv1d + add of all 8 tokens in one dispatch. Per token t the same
 ; math (same instructions) as k_copy_f32 (checkpoint t = checkpoint t - 1)
 ; + k_ple_conv_add (in place on checkpoint t); the 9 history rows stay in VGPRs.
@@ -11,20 +11,12 @@
 bits 64
 %include "cdna2_gfx90a.inc"
 
-%ifdef B4
-CDNA4_KERNEL_DESC 256, 72, 0, 32, 48, 0x80
-%else
 CDNA4_KERNEL_DESC 256, 104, 0, 32, 48, 0x80
-%endif
 times (256 - 64) db 0
 
     C4_S_LOAD_DWORDX8    4, 0, 0                    ; s[4:5]=hidden, s[6:7]=gated, s[8:9]=normed, s[10:11]=hist_in
     C4_S_LOAD_DWORDX2    12, 0, 32                  ; s[12:13]=w_f16
-%ifdef B4
-    C4_S_LOAD_DWORDX8    24, 0, 40                  ; s[24 + 2t : 25 + 2t] = hist_out[0..3]
-%else
     C4_S_LOAD_DWORDX16   24, 0, 40                  ; s[24 + 2t : 25 + 2t] = hist_out[0..7]
-%endif
     C4_S_WAITCNT_LGKMCNT 0
 
     C4_S_LSHL_B32        18, 2, R_IMM(8)            ; tgid * 256
@@ -53,11 +45,7 @@ times (256 - 64) db 0
     C4_V_CVT_F32_F16     7, R_VSRC(7)
 
 ; token t: history v[20 + (t + h) % 9]... kept simple: rotate by register moves
-%ifdef B4
-%define PLE_NTOK 4
-%else
 %define PLE_NTOK 8
-%endif
 %assign _t 0
 %rep PLE_NTOK
 %assign _o ((_t & 3) * 32768)

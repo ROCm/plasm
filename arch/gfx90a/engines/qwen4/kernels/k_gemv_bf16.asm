@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_bf16.asm - CDNA4 (gfx950) B=1 & B=4/5/6 Vectorized BF16 GEMV
+; qwen4/kernels/k_gemv_bf16.asm - CDNA2 (gfx90a) B=1 & B=4/5/6 Vectorized BF16 GEMV
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16.asm (wave32 -> wave64).
 ; GLOBAL_LOAD_DWORDX2 (4 BF16 / lane) for W + DWORDX4 for x, 256 elems / iter.
 ;

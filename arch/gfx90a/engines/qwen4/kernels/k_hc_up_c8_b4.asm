@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_up_c8_b4.asm - CDNA4 (gfx950) k_hc_up_mix2_b4 re-split:
+; qwen4/kernels/k_hc_up_c8_b4.asm - CDNA2 (gfx90a) k_hc_up_mix2_b4 re-split:
 ; 8 columns per 256-thread workgroup, 256 workgroups, one pass; cur Q8_1 by
 ; the last arriver of each 4-workgroup block (hc_up_c8.inc). Same outputs as
 ; k_hc_up_mix2_b4 (bit-identical).
@@ -13,7 +13,7 @@ bits 64
 %include "q8_sc1.inc"
 %include "pf_runahead.inc"
 
-; global_atomic_add vdst(old, with sc0), vaddr, vdata, saddr, offset, cpol (op 0x42)
+; global_atomic_add vdst(old, with glc), vaddr, vdata, saddr, offset, cpol (op 0x42)
 %macro C4_GLOBAL_ATOMIC_ADD 6
     C4_GLOBAL 0x42, %1, %2, %3, %4, %5, %6
 %endmacro
@@ -23,12 +23,6 @@ bits 64
 CDNA4_KERNEL_DESC 256, 80, 1668, 144, 52, 0x80
 times (256 - 64) db 0
     PF_ENTRY 512
-%elifdef BF16 ; -DBF16 (k_hc_up_bf16.bin, FP8 build): W_up BF16, lo bf16 in LDS (hc_up_c8.inc)
-%define H8_BF16
-%include "c4_extra_bf16.inc"
-CDNA4_KERNEL_DESC 256, 80, 2564, 228, 50, 0x80
-times (256 - 64) db 0
-    PF_ENTRY 256                        ; run-ahead prefetch WGs: tgid >= 256
 %else
 CDNA4_KERNEL_DESC 256, 80, 1668, 144, 50, 0x80
 times (256 - 64) db 0

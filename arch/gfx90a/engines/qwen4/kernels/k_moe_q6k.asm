@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_q6k.asm - CDNA4 (gfx950) DP4A Batched 8-Expert Q6_K GEMV
+; qwen4/kernels/k_moe_q6k.asm - CDNA2 (gfx90a) DP4A Batched 8-Expert Q6_K GEMV
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_q6k.asm (wave32) to native wave64.
 ; GGML Q6_K super-block (256 elems, 210 bytes, not dword aligned: no s_load):
 ;   +0: ql[128], +128: qh[64], +192: scales[16] (i8), +208: d (fp16)

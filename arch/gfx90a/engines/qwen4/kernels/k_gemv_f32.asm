@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_f32.asm - CDNA4 (gfx950) B=1 & B=4/5/6 Vectorized F32 GEMV
+; qwen4/kernels/k_gemv_f32.asm - CDNA2 (gfx90a) B=1 & B=4/5/6 Vectorized F32 GEMV
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gemv_f32.asm (wave32 -> wave64).
 ; Kernarg (48B):
 ;   +0x00: u64 y_base

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_shexp_gu_swiglu_b4.asm - CDNA4 (gfx950) fused B=4 shared
+; qwen4/kernels/k_shexp_gu_swiglu_b4.asm - CDNA2 (gfx90a) fused B=4 shared
 ; expert gate GEMV + up GEMV (Q4_0 x Q8_1, K = 2048) + SwiGLU + Q8_1 quant.
 ; Replaces k_gemv_q4_0_b4_fast (gate) + k_gemv_q4_0_b4_fast (up) + k_swiglu
 ; (out_q8 mode) with one dispatch.

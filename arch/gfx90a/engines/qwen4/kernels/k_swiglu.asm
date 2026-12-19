@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_swiglu.asm - CDNA4 (gfx950) SwiGLU + optional fused Q8_1
+; qwen4/kernels/k_swiglu.asm - CDNA2 (gfx90a) SwiGLU + optional fused Q8_1
 ; Kernarg (40B, same as gfx1201): { u64 out_f32, u64 gate, u64 up, u32 N, u32 pad, u64 out_q8 }
 ;   out_q8 == 0: stores FP32 to out_f32.
 ;   out_q8 != 0: quantizes to Q8_1 at out_q8 (no FP32 store). Needs N % 64 == 0

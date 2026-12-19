@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_argmax_partials.asm - CDNA4 (gfx950) Stage-2 Argmax
+; qwen4/kernels/k_argmax_partials.asm - CDNA2 (gfx90a) Stage-2 Argmax
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_argmax_partials.asm (64-bit EXEC).
 ; Reduces n_chunks (e.g. 1940 or 512) (val, idx) partials per token ->
 ; u32 out_idx[t] for B tokens in 1 dispatch (1 WG = 4 wave64 per token).

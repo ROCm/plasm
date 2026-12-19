@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_argmax_s2.asm - CDNA4 (gfx950) 2-Stage Vocab Argmax Stage 2
+; qwen4/kernels/k_argmax_s2.asm - CDNA2 (gfx90a) 2-Stage Vocab Argmax Stage 2
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_argmax_s2.asm (64-bit EXEC).
 ; Reduces 256 (val, idx) pairs to final best_idx -> out_idx[0] (same LDS
 ; tree and tie rule as gfx1201).

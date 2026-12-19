@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_step_accept.asm - CDNA4 (gfx950) GPU-side MTP acceptance +
+; qwen4/kernels/k_step_accept.asm - CDNA2 (gfx90a) GPU-side MTP acceptance +
 ; kernarg patch (GPU decode loop, host fix 3). Runs as the FIRST packet of
 ; step N+1 (after the verify and the KV fill of step N):
 ;   1. k = number of drafts d_i = hist[P+i] equal to the verify argmax v[i-1]
@@ -8,8 +8,8 @@
 ;      EOS id (248046, 248044, im_end) before emitting it, or when count
 ;      reaches cap after emitting
 ;   3. state: P += k+1, K += k, k_last = k, steps++, acc++ (acc also when
-;      stopped); host mirror {acc, stop, count, steps} (system scope, after
-;      the ring stores)
+;      stopped); drain ring stores before updating the host mirror
+;      {acc, stop, count, steps}. Both buffers use coherent, uncached GTT.
 ;   4. unless stopped: patches the kernargs of step N+1 (already written by
 ;      the host for "all previous k = 0"): entry {u64 addr, u32 stride,
 ;      u32 kind}: kind 0: u32 += K*stride, 1: u64 += K*stride,
@@ -22,7 +22,7 @@
 ;   +0x18 u64 mirror (GTT)  u32 acc, stop, count, steps
 ;   +0x20 u64 ring   (GTT)  u32 tokens [count]
 ;   +0x28 u64 table         patch entries (16 B)
-;   +0x30 u32 n_entries, +0x34 u32 n_draft (1..5), +0x38 u32 im_end, +0x3C u32 cap
+;   +0x30 u32 n_entries, +0x34 u32 n_draft (1..ACC_N), +0x38 u32 im_end, +0x3C u32 cap
 ;   (im_end = 0xFFFFFFFF: --ignore-eos, no EOS id stops)
 ;   +0x40 u64 base   added to each entry address (engine: 0, entries hold VAs)
 ; Launch: block_x = 256, grid_x = 256, lds = 0 (one WG; every wave computes
@@ -135,7 +135,7 @@ times (256 - 64) db 0
     C4_V_MOV_B32         10, 26
     C4_V_MOV_B32         1, R_IMM(0)
     C4_GLOBAL_STORE_DWORDX4 1, 4, 4, 0, 0           ; state P, K, k, count
-%if ACC_N == 7 || %isdef(WRITE_NCOMMIT)
+%if ACC_N == 7
     C4_S_ADD_U32         45, 22, R_IMM(1)           ; n_commit = k_last + 1 (1..8) for lazy GDN
     C4_V_MOV_B32         11, 45
     C4_GLOBAL_STORE_DWORDX4 1, 8, 4, 16, 0          ; stop, steps, acc, n_commit

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_quant_q8_1.asm - CDNA4 (gfx950) FP32 -> Q8_1 Quantizer
+; qwen4/kernels/k_quant_q8_1.asm - CDNA2 (gfx90a) FP32 -> Q8_1 Quantizer
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_quant_q8_1.asm (wave32 -> wave64).
 ;
 ; Output block layout (40 bytes / 32 elements):

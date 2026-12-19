@@ -1,10 +1,10 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_dn_q5k_b128.asm - CDNA4 (gfx950) MoE Down Q5_K, B=4 verify
+; qwen4/kernels/k_moe_dn_q5k_b128.asm - CDNA2 (gfx90a) MoE Down Q5_K, B=4 verify
 ; batch, deduplicated experts. Same 64-byte kernarg ABI as k_moe_dn_q5k.asm:
 ;   +0 out, +8 W_base, +16 x_base (Q8_1, [t][slot][512]), +24 topk_w [t][8],
 ;   +32 uniq_ids, +40 uniq_mask, +48 uniq_slots, +56 exp_stride, +60 n_tok.
 ;
-; gfx950 perf version (2026-12-11): one workgroup = 4 output rows x all
+; One workgroup = 4 output rows x all
 ; experts. 8 waves split the unique experts (wave w takes u = w, w+8, w+16,
 ; w+24) and issue the weight loads of all their experts at once (latency
 ; bound before: one expert per round trip). The 4 tokens x 8 slots of Q8_1

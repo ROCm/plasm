@@ -1,12 +1,12 @@
 ; ============================================================================
-; qwen4/kernels/k_conv4_silu.asm - CDNA4 (gfx950) GDN Causal Conv1d (k=4) + SiLU
+; qwen4/kernels/k_conv4_silu.asm - CDNA2 (gfx90a) GDN Causal Conv1d (k=4) + SiLU
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_conv4_silu.asm (same kernarg, same output).
 ; Kernarg (32B): { u64 out, u64 qkv, u64 state, u64 w_f32 }
 ;   qkv   : float[8192]
 ;   state : float[3, 8192] (stride 0x8000 bytes)
 ;   w_f32 : float[8192, 4] (4 contiguous floats per channel)
 ; Launch: block_x = 256 (4 wave64), grid_x = 8192 (32 workgroups) - unchanged.
-; gfx950: state rows 1/2 use their own SGPR bases (+0x8000 / +0x10000 do not
+; gfx90a: state rows 1/2 use their own SGPR bases (+0x8000 / +0x10000 do not
 ; fit the 13-bit GLOBAL offset); w loaded with one dwordx4.
 ; ============================================================================
 bits 64

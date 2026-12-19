@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_dn_b4.asm - CDNA4 (gfx950) fused HC combine + grouped
+; qwen4/kernels/k_hc_dn_b4.asm - CDNA2 (gfx90a) fused HC combine + grouped
 ;   RMSNorm + Q8_1 + hc down/inject GEMV (Q8_0, K = 8192), B = 4, split-K by
 ;   stream. Replaces k_hc_comb_norm (or k_hc_norm) + k_gemv_q8_b4_k8192.
 ;
@@ -34,12 +34,6 @@
 bits 64
 %include "cdna2_gfx90a.inc"
 %include "pf_runahead.inc"
-%ifdef BF16
-%include "c4_extra_bf16.inc"
-%define V_WB   128              ; BF16 W: row i at v128 + 16i .. +15
-%define V_XB   192              ; bf16 x v192..v207
-%define LDS_XB 512              ; bf16 xn: thread t at 512 + 16t (4096 B)
-%endif
 
 %define LDS_D   16                  ; 64 x f32 d          (16 .. 271)
 %define LDS_Q   512                 ; 64 x 32 B qs        (512 .. 2559)
@@ -49,10 +43,6 @@ bits 64
 CDNA4_KERNEL_DESC 256, 104, 2560, 124, 56, 0x80
 times (256 - 64) db 0
     PF_ENTRY 544                         ; run-ahead prefetch WGs: tgid >= 544
-%elifdef BF16 ; -DBF16 (k_hc_dn_bf16.bin, FP8 build): W_down BF16 [M][8192]; xn -> bf16 (RNE) in LDS
-CDNA4_KERNEL_DESC 256, 96, 4608, 208, 56, 0x80
-times (256 - 64) db 0
-    PF_ENTRY 272                         ; run-ahead prefetch WGs: tgid >= 272
 %else
 CDNA4_KERNEL_DESC 256, 96, 2560, 124, 56, 0x80
 times (256 - 64) db 0
@@ -80,22 +70,6 @@ times (256 - 64) db 0
     C4_VOP2_DPP          C4_RED_ADD_F32, 119, 119, 119, %1, 0xF, 0xF, 0
     C4_VOP2_DPP          C4_RED_ADD_F32, 120, 120, 120, %1, 0xF, 0xF, 0
 %endmacro
-%macro PL4 1                        ; C4_V_PERMLANE16/32_SWAP_B32 macro name
-    C4_V_MOV_B32         48, R_VSRC(117)
-    C4_V_MOV_B32         49, R_VSRC(118)
-    C4_V_MOV_B32         50, R_VSRC(119)
-    C4_V_MOV_B32         51, R_VSRC(120)
-    C4_HAZ_DPP
-    %1                   48, 117
-    %1                   49, 118
-    %1                   50, 119
-    %1                   51, 120
-    C4_HAZ_DPP
-    C4_VOP2              C4_RED_ADD_F32, 117, R_VSRC(48), 117
-    C4_VOP2              C4_RED_ADD_F32, 118, R_VSRC(49), 118
-    C4_VOP2              C4_RED_ADD_F32, 119, R_VSRC(50), 119
-    C4_VOP2              C4_RED_ADD_F32, 120, R_VSRC(51), 120
-%endmacro
 
 ; one W row (i): v(117+i) = (dw * dx) * float(dot(qw, qx))  (k8192 GEMV order)
 %macro ROW_DOT 1
@@ -119,11 +93,7 @@ times (256 - 64) db 0
     C4_V_LSHLREV_B32     1, R_IMM(5), 0             ; v1 = tid * 32
     C4_V_LSHRREV_B32     V_T, R_IMM(6), 0           ; wave id
     C4_V_AND_B32         V_L34, R_IMM(63), 0
-%ifdef BF16
-    C4_V_LSHLREV_B32     V_L34, R_IMM(6), V_L34     ; lane * 64 (BF16)
-%else
     C4_V_MUL_LO_U32      V_L34, R_VSRC(V_L34), R_IMM(34)
-%endif
     C4_HAZ_READLANE
     C4_V_READFIRSTLANE_B32 26, R_VSRC(V_T)          ; s26 = wave
     C4_S_AND_B32         28, 2, R_IMM(3)            ; s28 = c
@@ -218,11 +188,7 @@ times (256 - 64) db 0
 
     ; --- phase B weight loads (HBM), issued last: rows r0 + i, clamped to M-1 ---
     ; W += c * 2176 ; row base = W + row * 8704 (s[36:43])
-%ifdef BF16
-    C4_S_LSHL_B32        31, 28, R_IMM(12)          ; c * 4096
-%else
     C4_S_MUL_I32_LIT     31, 28, 2176
-%endif
     C4_S_ADD_U32         20, 20, 31
     C4_S_ADDC_U32        21, 21, R_IMM(0)
     C4_S_LSHL_B32        44, 30, R_IMM(4)           ; g * 16
@@ -233,27 +199,16 @@ times (256 - 64) db 0
 %rep 4
     C4_S_ADD_U32         31, 44, R_IMM(_i)
     C4_S_MIN_U32         31, 31, 45
-%ifdef BF16
-    C4_S_LSHL_B32        31, 31, R_IMM(14)          ; row * 16384
-%else
     C4_S_MUL_I32_LIT     31, 31, 8704
-%endif
     C4_S_ADD_U32         (36 + 2*_i), 20, 31
     C4_S_ADDC_U32        (37 + 2*_i), 21, R_IMM(0)
 %assign _i (_i + 1)
 %endrep
 %assign _i 0
 %rep 4
-%ifdef BF16
-    C4_GLOBAL_LOAD_DWORDX4 (V_WB + 16*_i), V_L34, (36 + 2*_i), 0, 0
-    C4_GLOBAL_LOAD_DWORDX4 (V_WB + 16*_i + 4), V_L34, (36 + 2*_i), 16, 0
-    C4_GLOBAL_LOAD_DWORDX4 (V_WB + 16*_i + 8), V_L34, (36 + 2*_i), 32, 0
-    C4_GLOBAL_LOAD_DWORDX4 (V_WB + 16*_i + 12), V_L34, (36 + 2*_i), 48, 0
-%else
     C4_GLOBAL_LOAD_USHORT  (V_DW + _i), V_L34, (36 + 2*_i), 0, 0
     C4_GLOBAL_LOAD_DWORDX4 (V_QW + 8*_i), V_L34, (36 + 2*_i), 2, 0
     C4_GLOBAL_LOAD_DWORDX4 (V_QW + 8*_i + 4), V_L34, (36 + 2*_i), 18, 0
-%endif
 %assign _i (_i + 1)
 %endrep
 
@@ -349,43 +304,6 @@ times (256 - 64) db 0
     C4_GLOBAL_STORE_DWORDX4 1, V_Y + 4, 16, 16, 0
 .no_xn_store:
 
-%ifdef BF16
-    ; --- y -> bf16 (RNE) -> LDS (thread t: elements 8t .. 8t+7) ---
-%assign _k 0
-%rep 4
-    C4_V_CVT_PK_BF16_F32 (V_XB + _k), R_VSRC(V_Y + 2*_k), R_VSRC(V_Y + 2*_k + 1)
-%assign _k (_k + 1)
-%endrep
-    C4_V_LSHLREV_B32     64, R_IMM(4), 0
-    C4_DS_WRITE_B128     64, V_XB, LDS_XB
-    C4_S_WAITCNT_LGKMCNT 0
-    C4_S_BARRIER
-
-    ; --- phase B: lane l = elements 32l .. 32l+31 of stream c, 4 rows ---
-    C4_V_AND_B32         64, R_IMM(63), 0
-    C4_V_LSHLREV_B32     64, R_IMM(6), 64           ; l * 64
-%assign _k 0
-%rep 4
-    C4_DS_READ_B128      (V_XB + 4*_k), 64, (LDS_XB + 16*_k)
-%assign _k (_k + 1)
-%endrep
-    C4_S_WAITCNT         0, 0
-%assign _i 0
-%rep 4
-    C4_V_MOV_B32         (V_F + _i), R_IMM(0)
-%assign _i (_i + 1)
-%endrep
-%assign _k 0
-%rep 16
-%assign _i 0
-%rep 4
-    C4_V_DOT2C_F32_BF16  (V_F + _i), R_VSRC(V_WB + 16*_i + _k), (V_XB + _k)
-%assign _i (_i + 1)
-%endrep
-%assign _k (_k + 1)
-%endrep
-    C4_HAZ_DOT
-%else
     ; --- Q8_1 quad quantizer (k_hc_comb_norm HC_Q8_QUAD math) -> LDS ---
     C4_S_MOV_B32_LIT     48, 0x7FFFFFFF
     C4_S_MOV_B32_LIT     49, 0x42FE0000             ; 127.0
@@ -466,14 +384,17 @@ times (256 - 64) db 0
     ROW_DOT              2
     ROW_DOT              3
 
-%endif
     C4_HAZ_DPP
     DPP4                 DPP_QUAD_PERM(1,0,3,2)
     DPP4                 DPP_QUAD_PERM(2,3,0,1)
     DPP4                 DPP_ROW_HALF_MIRROR
     DPP4                 DPP_ROW_MIRROR
-    PL4                  C4_V_PERMLANE16_SWAP_B32
-    PL4                  C4_V_PERMLANE32_SWAP_B32
+%assign _i 0
+%rep 4
+    C4_RED_PL16          C4_RED_ADD_F32, (V_F + _i), (V_A + _i)
+    C4_RED_PL32          C4_RED_ADD_F32, (V_F + _i), (V_A + _i)
+%assign _i (_i + 1)
+%endrep
 
     ; lane 0 stores P[c][tok][row] for rows < M ; P += c*8192 + tok*2048
     C4_S_LSHL_B32        31, 28, R_IMM(2)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_gemv_q8_b8.asm - CDNA4 (gfx950) DFlash2 drafter GEMV:
+; qwen4/kernels/k_df_gemv_q8_b8.asm - CDNA2 (gfx90a) DFlash2 drafter GEMV:
 ; Q8_0 weights x Q8_1 activations for 1..8 tokens (DP4A), W read once.
 ; Based on k_gemv_q8_b6: 4 rows per wave64 (x loads shared by the 4 rows),
 ; 8 tokens, and an optional split output (fused gate|up). K >= 2048: the main

@@ -1,6 +1,6 @@
 ; ============================================================================
-; qwen4/kernels/k_sample.asm - CDNA4 (gfx950) GPU sampling (temperature, top-k,
-; top-p) + speculative rejection rule, vLLM semantics (scratch fp8/sampling.md).
+; qwen4/kernels/k_sample.asm - CDNA2 (gfx90a) GPU sampling (temperature, top-k,
+; top-p) + speculative rejection rule, vLLM semantics.
 ; Replaces k_argmax_partials after the B = 4 verify LM head (SAMPLING builds).
 ;
 ; One wave64 per row (WG = row). Row t: logits[t][0..M), chunk maxima

@@ -1,6 +1,6 @@
 ; ============================================================================
 ; qwen4/kernels/q8_1_wave64_misc.inc - Inline wave64 FP32 -> Q8_1 quantizer
-; (gfx950 port of arch/gfx1201/engines/qwen4/kernels/q8_1_inline.inc)
+; (gfx90a port of arch/gfx1201/engines/qwen4/kernels/q8_1_inline.inc)
 ;
 ; One wave64 quantizes TWO Q8_1 blocks: lanes 0..31 and lanes 32..63 each
 ; hold 32 contiguous floats (val_v). Block layout (40 B, unchanged):

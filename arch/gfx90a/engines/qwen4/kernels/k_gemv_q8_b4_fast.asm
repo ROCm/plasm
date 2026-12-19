@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q8_b4_fast.asm - CDNA4 (gfx950) 1-Wave64 b128 B=4 Q8_0
+; qwen4/kernels/k_gemv_q8_b4_fast.asm - CDNA2 (gfx90a) 1-Wave64 b128 B=4 Q8_0
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_fast.asm.
 ; block_x = 64 = ONE wave64 (was 2 wave32): 64 lanes x 1 Q8_0 block (32 elems)
 ; = 2048 elems / iteration (1 iteration for K=2048).

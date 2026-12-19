@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_q5k.asm - CDNA4 (gfx950) DP4A Batched 8-Expert Q5_K GEMV
+; qwen4/kernels/k_moe_q5k.asm - CDNA2 (gfx90a) DP4A Batched 8-Expert Q5_K GEMV
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_q5k.asm (wave32) to native wave64.
 ; GGML Q5_K super-block (256 elems, 176 bytes):
 ;   +0: fp16 d, +2: fp16 dmin, +4: scales[12], +16: qh[32], +48: qs[128]

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_argmax_s1.asm - CDNA4 (gfx950) 2-Stage Vocab Argmax Stage 1
+; qwen4/kernels/k_argmax_s1.asm - CDNA2 (gfx90a) 2-Stage Vocab Argmax Stage 1
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_argmax_s1.asm (64-bit EXEC).
 ; 256 workgroups x 256 threads (4 wave64) scan logits[0..V-1] with stride
 ; 65536, producing 256 partial (val[wg], idx[wg]) winners. Same scan order,

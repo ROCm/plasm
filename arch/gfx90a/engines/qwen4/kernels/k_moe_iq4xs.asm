@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_iq4xs.asm - CDNA4 (gfx950) DP4A Batched 8-Expert IQ4_XS
+; qwen4/kernels/k_moe_iq4xs.asm - CDNA2 (gfx90a) DP4A Batched 8-Expert IQ4_XS
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_iq4xs.asm (wave32) to native wave64.
 ; GGML IQ4_XS super-block (256 elems, 136 bytes):
 ;   +0: fp16 d, +2: u16 scales_h, +4: u8 scales_l[4], +8: u8 qs[128]

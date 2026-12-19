@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_mtp_pack_eh.asm - CDNA4 (gfx950) Pack [e_q8, h_q8[c]] x 4
+; qwen4/kernels/k_mtp_pack_eh.asm - CDNA2 (gfx90a) Pack [e_q8, h_q8[c]] x 4
 ; Kernarg (24B, same as gfx1201): { u64 eh_q8 (20480B), u64 e_q8 (2560B), u64 h_q8 (10240B) }
 ; Launch (unchanged): block_x = 256, grid_x = 768; thread j < 640 copies dword j:
 ;   eh_q8[c*5120 + j*4] = e_q8[j*4], eh_q8[c*5120 + 2560 + j*4] = h_q8[c*2560 + j*4]

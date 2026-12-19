@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_copy_f32.asm - CDNA4 (gfx950) B128 VRAM copy
+; qwen4/kernels/k_copy_f32.asm - CDNA2 (gfx90a) B128 VRAM copy
 ; Kernarg (24B, same as gfx1201): { u64 dst, u64 src, u32 N_dwords } (N_dwords % 4 == 0)
 ; Launch (unchanged): block_x = 256, grid_x = ceil((N_dwords/4)/256) * 256
 ; ============================================================================

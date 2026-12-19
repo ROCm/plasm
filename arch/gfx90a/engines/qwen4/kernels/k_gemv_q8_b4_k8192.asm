@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q8_b4_k8192.asm - CDNA4 (gfx950) 4-Wave64 b128 K=8192 B=4 Q8_0
+; qwen4/kernels/k_gemv_q8_b4_k8192.asm - CDNA2 (gfx90a) 4-Wave64 b128 K=8192 B=4 Q8_0
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gemv_q8_b4_k8192.asm (wave32 -> wave64).
 ;
 ; Specialized for hc_dn (M=256/260, K=8192 = 256 Q8_0 blocks/row):

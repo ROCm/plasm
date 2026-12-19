@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ns_gemv_bf16.asm - CDNA4 (gfx950) N_SEQ BF16 GEMV (-DNS_HEAD):
+; qwen4/kernels/k_ns_gemv_bf16.asm - CDNA2 (gfx90a) N_SEQ BF16 GEMV (-DNS_HEAD):
 ; y[t] = W (M x 2048 BF16) x[t] (f32) for 32 or 64 tokens, W read once.
 ; Same bits as k_gemv_bf16 B = 4 mode (fast4, K = 2048): in that kernel
 ; lane l takes the elements 512 q + 8 l + j (q = 0..3, j = 0..7) in this order in

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/gdn_conv4_bn_body.inc - body of k_conv4_silu_b4 / _b6 (gfx950)
+; qwen4/kernels/gdn_conv4_bn_body.inc - body of k_conv4_silu_b4 / _b6 (gfx90a)
 ; Define CONV_B6 = 0 (b4: 4 tokens) or 1 (b6: n_tok from kernarg +0x50).
 ; Per-token / per-row strides (0x8000, 0xC000) do not fit the 13-bit GLOBAL
 ; offset: every row uses its own VGPR offset with the SGPR base.

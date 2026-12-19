@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gqa_gate.asm - CDNA4 (gfx950) GQA Decode + Sigmoid Output Gate
+; qwen4/kernels/k_gqa_gate.asm - CDNA2 (gfx90a) GQA Decode + Sigmoid Output Gate
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_gqa_gate.asm (same kernarg, same output).
 ;
 ; B*16 workgroups (tgid = tok*16 + h, kvh = h >> 3), 1 wave64 per WG; lane l

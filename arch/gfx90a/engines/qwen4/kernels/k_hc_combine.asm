@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_combine.asm - CDNA4 (gfx950) HC Combine + optional Shexp Add
+; qwen4/kernels/k_hc_combine.asm - CDNA2 (gfx90a) HC Combine + optional Shexp Add
 ; res_hc[c*2048 + i] += (block_out[i] + [sigmoid(gate)*shexp[i]]) * 2*sigmoid(inject[c]*0.25)
 ; Kernarg (40B, same as gfx1201): { u64 res_hc, u64 block_out, u64 inject, u64 shexp_out (0=skip), u64 shexp_gate }
 ; Launch (unchanged): block_x = 256, grid_x = B * 8192 (tok = tgid >> 5, wg = tgid & 31)

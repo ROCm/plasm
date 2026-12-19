@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_ple_conv_add.asm - CDNA4 (gfx950) PLE dilated conv1d + add
+; qwen4/kernels/k_ple_conv_add.asm - CDNA2 (gfx90a) PLE dilated conv1d + add
 ; Dilated causal depthwise conv1d (k=4, dil=3, hist=9, F16 weights):
 ;   y = w[0]*hist[0,c] + w[1]*hist[3,c] + w[2]*hist[6,c] + w[3]*normed[c]
 ;   shift hist[0..7] = hist[1..8], hist[8] = normed[c]

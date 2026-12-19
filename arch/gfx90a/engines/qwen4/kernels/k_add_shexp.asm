@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_add_shexp.asm - CDNA4 (gfx950) moe_out += sigmoid(gate[0]) * shexp
+; qwen4/kernels/k_add_shexp.asm - CDNA2 (gfx90a) moe_out += sigmoid(gate[0]) * shexp
 ; Kernarg (24B, same as gfx1201): { u64 moe_out, u64 shexp_out, u64 gate_scalar_ptr }
 ; Launch (unchanged): block_x = 256, grid_x = 2048 (B=1) or 8192 (B=4)
 ;   tok = tgid >> 3, wg = tgid & 7; gate at gate_ptr + tok*16

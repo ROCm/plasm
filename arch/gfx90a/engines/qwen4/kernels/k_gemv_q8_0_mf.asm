@@ -1,6 +1,6 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q8_0_mf.asm - CDNA4 (gfx950) N_SEQ Q8_0 x Q8_1 GEMV with
-; v_mfma_i32_16x16x32_i8 for the HC GEMVs: K = 256 (hc_up) and K = 8192 (hc_dn).
+; qwen4/kernels/k_gemv_q8_0_mf.asm - CDNA2 (gfx90a) N_SEQ Q8_0 x Q8_1 GEMV with
+; paired 16x16x16 int8 MFMAs for HC: K = 256 (hc_up) and K = 8192 (hc_dn).
 ; Same output bits as k_gemv_q8_b4_k256 / k_gemv_q8_b4_k8192: per block
 ; (d_w * d_x) * float(int dot), then a binary tree over the blocks in block order
 ; (blocks 2i and 2i + 1 first, then pairs of pairs, ...).
@@ -10,7 +10,7 @@
 ;   K = 256:  G = 8, WG = 64 rows (wave w: rows 16 w ..), whole K.
 ;   K = 8192: G = 8, WG = 16 rows, split s of 8: blocks 32 s + 8 w .. + 7.
 ;     Wave 0 adds the 4 wave results (tree levels 3, 4), stores the partial
-;     (sc1) and counts the WG on the tile counter (atomic, never reset: the
+;     (glc) and counts the WG on the tile counter (atomic, never reset: the
 ;     WG that reads old % 8 = 7 is the last). The last WG adds the 8 partials
 ;     (levels 5, 6, 7 in split order) and stores y.
 ;
@@ -21,18 +21,14 @@
 ;   tile, 0 at the first launch). Tile = (row block << log2 T) + token tile.
 ; Launch: block_x = 256, lds = 8192, grid_x = 256 x WGs:
 ;   K = 256: ceil(M / 512) * 8 * T WGs; K = 8192: ceil(M / 128) * 8 * 8 T WGs.
-; WG id = (q << 3) + xcd, q = (rb >> 3 << s50) + j (rb = row block;
+; WG id = (q << 3) + (rb & 7), q = (rb >> 3 << s50) + j (rb = row block;
 ;   j = token tile, K = 8192: 8 token tile + split).
 ; ============================================================================
 bits 64
 %include "cdna2_gfx90a.inc"
 %include "c4_extra_gpuloop.inc"
 
-%macro MFMA_I32_16X16X32_I8 4   ; vdst, src0, src1, src2 (9-bit operands)
-    dd (0xD3D70000 | ((%1) & 0xFF))
-    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
-%endmacro
-%macro C4_GLOBAL_ATOMIC_ADD 6       ; vdst (old, sc0), vaddr, vdata, saddr, offset, cpol
+%macro C4_GLOBAL_ATOMIC_ADD 6       ; vdst (old, glc), vaddr, vdata, saddr, offset, cpol
     C4_GLOBAL 0x42, %1, %2, %3, %4, %5, %6
 %endmacro
 %macro V_MIN_U32_MF 3
@@ -205,25 +201,19 @@ times (256 - 64) db 0
 %endrep
     C4_S_WAITCNT_VMCNT   0
     C4_S_WAITCNT_LGKMCNT 0
-    C4_S_NOP             2
 %assign _i 0
 %rep _G
 %assign _b (_i & 1)
-    MFMA_I32_16X16X32_I8 (V_D + 4 * _b), R_VSRC(V_WQ + 2 * _i), R_VSRC(V_QB + 2 * _i), R_IMM(0)
+    C4_MFMA_I32_16X16X32_I8_X (V_D + 4 * _b), R_VSRC(V_WQ + 2 * _i), R_VSRC(V_QB + 2 * _i), R_IMM(0)
     C4_DS_READ_B32       (V_SC + 6 * _b), V_LX, (64 * _i)
     C4_DS_READ_B128      (V_SC + 6 * _b + 2), V_LR, (64 * _i)
 %if _i > 0
     C4_S_WAITCNT_LGKMCNT 2
-    C4_S_NOP             7
-    C4_S_NOP             3
     SCALE_TREE           (_i - 1)
 %endif
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-    C4_S_NOP             7
-    C4_S_NOP             7
-    C4_S_NOP             3
     SCALE_TREE           (_G - 1)
 %endmacro
 
@@ -300,7 +290,8 @@ times (256 - 64) db 0
     ADD4                 V_WQ, V_WQ + 4             ; w0 + w1
     ADD4                 V_WQ + 8, V_WQ + 12        ; w2 + w3
     ADD4                 V_WQ, V_WQ + 8
-    ; partial -> partials + tile * 8192 + s * 1024 + 16 l (sc1: other WGs read it)
+    ; Wave 0 publishes the partial before counting. The last wave reads all
+    ; eight splits with glc, bypassing any old partials in its CU's L1.
     C4_S_LSHR_B32        46, 46, R_IMM(3)           ; tile
     C4_S_LSHL_B32        23, 46, R_IMM(13)
     C4_S_ADD_U32         52, 52, 23
@@ -308,14 +299,14 @@ times (256 - 64) db 0
     C4_S_LSHL_B32        23, 40, R_IMM(10)
     C4_V_ADD_U32         V_T + 1, 23, V_T
     C4_GLOBAL_STORE_DWORDX4 V_T + 1, V_WQ, 52, 0, CPOL_SC1
-    C4_S_WAITCNT_VMCNT   0
+    C4_AGENT_RELEASE
     C4_S_LSHL_B32        23, 46, R_IMM(2)
     C4_V_MOV_B32         V_T + 1, 23
     C4_V_MOV_B32         V_T + 2, R_IMM(1)
     C4_V_MOV_B32         V_T + 3, R_IMM(0)
     C4_V_CMP_EQ_U32      R_IMM(0), 0
     C4_S_AND_SAVEEXEC_B64 28, S_VCC
-    C4_GLOBAL_ATOMIC_ADD V_T + 3, V_T + 1, V_T + 2, 54, 0, CPOL_SC0 | CPOL_SC1
+    C4_GLOBAL_ATOMIC_ADD V_T + 3, V_T + 1, V_T + 2, 54, 0, CPOL_SC0
     C4_S_WAITCNT_VMCNT   0
     C4_HAZ_READLANE
     C4_V_READFIRSTLANE_B32 23, R_VSRC(V_T + 3)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_df_tapcopy.asm - CDNA4 (gfx950) DFlash2 tap capture:
+; qwen4/kernels/k_df_tapcopy.asm - CDNA2 (gfx90a) DFlash2 tap capture:
 ; copies rows of 2048 f32 (ACT_CUR of a trunk layer) into the tap buffer.
 ;   dst + r*dst_stride  <-  src + (r & 3)*src_stride + (r >> 2)*src_half
 ; Kernarg (32 B): +0x00 u64 dst, +0x08 u64 src, +0x10 u32 dst_stride,
@@ -36,7 +36,7 @@ times (256 - 64) db 0
     C4_S_ADDC_U32        7, 7, 11
     C4_S_BRANCH          .h0
 .contig:
-    C4_S_MUL_I32         15, 12, 9                  ; r * src_stride (pf_c1 T rows)
+    C4_S_MUL_I32         15, 12, 9                  ; r * src_stride (contiguous rows)
     C4_S_ADD_U32         15, 15, 13
     C4_S_ADD_U32         6, 6, 15
     C4_S_ADDC_U32        7, 7, R_IMM(0)

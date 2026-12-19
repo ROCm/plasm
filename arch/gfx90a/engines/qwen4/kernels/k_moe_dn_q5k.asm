@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_dn_q5k.asm - CDNA4 (gfx950) Deduplicated B=4..6 MoE Down Q5_K
+; qwen4/kernels/k_moe_dn_q5k.asm - CDNA2 (gfx90a) Deduplicated B=4..6 MoE Down Q5_K
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_dn_q5k.asm (wave32) to native wave64.
 ; Each wave computes row r (0..2047) across ALL tokens, looping over unique
 ; experts u (breaking at 0xFFFFFFFF) and reading W_down[e, r] ONCE.

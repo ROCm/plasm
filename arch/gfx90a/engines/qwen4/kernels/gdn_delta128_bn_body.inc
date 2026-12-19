@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/gdn_delta128_bn_body.inc - body of k_delta128_b4 / _b6 (gfx950)
+; qwen4/kernels/gdn_delta128_bn_body.inc - body of k_delta128_b4 / _b6 (gfx90a)
 ; Define DELTA_B6 = 0 (b4: 4 tokens, 96 B kernarg) or 1 (b6: n_tok at +0x70).
 ;
 ; 32 workgroups (hv), 128 threads = 2 wave64 (j = 0..127). Each thread keeps

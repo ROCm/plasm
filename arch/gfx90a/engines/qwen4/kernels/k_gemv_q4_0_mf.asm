@@ -1,8 +1,8 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q4_0_mf.asm - CDNA4 (gfx950) N_SEQ Q4_0 x Q8_1 GEMV with
-; v_mfma_i32_16x16x32_i8, K = 2048 or 4096, tokens in tiles of 16. Same output
+; qwen4/kernels/k_gemv_q4_0_mf.asm - CDNA2 (gfx90a) N_SEQ Q4_0 x Q8_1 GEMV with
+; paired int8 MFMAs, K = 2048 or 4096, tokens in tiles of 16. Same output
 ; bits as k_gemv_q4_0_b4_lx -DBN:
-; - one MFMA = the exact integer dot of one Q4_0 block (K = 32) for 16 rows x
+; - two 16x16x16 MFMAs give the exact dot of one Q4_0 block (K = 32) for 16 rows x
 ;   16 tokens (A = W nibbles 0..15, B = x int8; lane g of the K dimension takes
 ;   the lo and hi nibbles of qs dword g = elements 4g..4g+3, 16+4g..16+4g+3);
 ; - per block the same float ops: cvt, fma(dot, dx, -8 sx), d_w * (.);
@@ -22,7 +22,7 @@
 ;   +0x10 u64 x_q8_1, +0x18 u32 M, +0x1C u32 K, +0x20 u32 y_stride,
 ;   +0x24 u32 x_stride (token t: x + t x_stride, y + t y_stride), +0x28 u32 log2 T:
 ;   the grid has T token tiles of 16 per row block of 64 rows.
-; Launch: block_x = 256, grid_x = ceil(M / 512) * 8 * T * 256, lds = LDSB (14976).
+; Launch: block_x = 256, grid_x = ceil(M / 512) * 8 * T * 256, lds = LDSB (33408).
 ; ============================================================================
 bits 64
 %include "cdna2_gfx90a.inc"
@@ -33,10 +33,6 @@ bits 64
 %define WVB     5632            ; per wave: W qs [j][row] 16 B (j stride 272) + d_w [j][row] f32 (j stride 80)
 %define LDSB    (XSZ + 4 * WVB)
 
-%macro MFMA_I32_16X16X32_I8 4   ; vdst, src0, src1, src2 (9-bit operands)
-    dd (0xD3D70000 | ((%1) & 0xFF))
-    dd ((((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
-%endmacro
 %macro V_MIN_U32_MF 3
     C4_VOP2 0x0E, %1, %2, %3
 %endmacro
@@ -149,7 +145,7 @@ times (256 - 64) db 0
 %else
     C4_S_WAITCNT_LGKMCNT 2
 %endif
-    MFMA_I32_16X16X32_I8 (V_D + 4 * _b), R_VSRC(V_WQ + 2 * _j), R_VSRC(V_QB + 2 * _b), R_IMM(0)
+    C4_MFMA_I32_16X16X32_I8_X (V_D + 4 * _b), R_VSRC(V_WQ + 2 * _j), R_VSRC(V_QB + 2 * _b), R_IMM(0)
 %if _i < 15
 %assign _jn ((((_i + 1) & 1) << 3) | (((_i + 1) & 2) << 1) | (((_i + 1) & 4) >> 1) | (((_i + 1) & 8) >> 3))
     READ_QB              _jn, (1 - _b)
@@ -161,16 +157,11 @@ times (256 - 64) db 0
 %else
     C4_S_WAITCNT_LGKMCNT 2
 %endif
-    C4_S_NOP             7
-    C4_S_NOP             3
     SCALE_TREE           (_i - 1)
 %endif
 %assign _i (_i + 1)
 %endrep
     C4_S_WAITCNT_LGKMCNT 0
-    C4_S_NOP             7
-    C4_S_NOP             7
-    C4_S_NOP             3
     SCALE_TREE           15
 %endmacro
 
@@ -219,8 +210,8 @@ times (256 - 64) db 0
     C4_V_AND_B32         V_T, R_IMM(15), 0          ; p
     C4_V_LSHRREV_B32     V_T + 1, R_IMM(4), 0       ; g
     C4_S_WAITCNT_LGKMCNT 0
-    ; WG id = (q << 3) + xcd, q = (rb >> 3 << s50) + tile, rb = row block: the T tiles
-    ; of a row block run on one XCD (WG ids are spread round robin over 8 XCDs: L2 shares W)
+    ; WG id = (q << 3) + (rb & 7), q = (rb >> 3 << s50) + tile.
+    ; The T tiles of each row block rb reuse the same weights at WG stride 8.
     C4_S_LSHR_B32        26, 2, R_IMM(3)            ; q
     C4_S_LSHL_B32        23, R_IMM(1), 50
     C4_S_SUB_U32         23, 23, R_IMM(1)

@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_moe_dn_q6k.asm - CDNA4 (gfx950) Deduplicated B=4..6 MoE Down Q6_K
+; qwen4/kernels/k_moe_dn_q6k.asm - CDNA2 (gfx90a) Deduplicated B=4..6 MoE Down Q6_K
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_moe_dn_q6k.asm (wave32) to native wave64.
 ; Same 64-byte kernarg ABI as k_moe_dn_q5k.asm (K = 512 = 2 super-blocks).
 ; Launch: block_x = 64, grid_x = 2048 * 64 (gfx1201: 2048 * 32), lds = 0.

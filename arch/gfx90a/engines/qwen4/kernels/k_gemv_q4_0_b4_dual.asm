@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_gemv_q4_0_b4_dual.asm - CDNA4 (gfx950) B=4 Q4_0 x Q8_1 GEMV
+; qwen4/kernels/k_gemv_q4_0_b4_dual.asm - CDNA2 (gfx90a) B=4 Q4_0 x Q8_1 GEMV
 ; of TWO matrices with the same shape and the same x in one dispatch
 ; (GQA K and V). K = 2048 only. Each WG (one wave64) computes 4 rows of one
 ; matrix with the k_gemv_q4_0_b4_fast K = 2048 body (bit-identical results):

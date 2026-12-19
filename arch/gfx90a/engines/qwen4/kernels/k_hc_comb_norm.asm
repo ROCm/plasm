@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_comb_norm.asm - CDNA4 (gfx950) Fused HC Combine + next
+; qwen4/kernels/k_hc_comb_norm.asm - CDNA2 (gfx90a) Fused HC Combine + next
 ;   grouped RMSNorm + inline Q8_1 quantizer (latency-optimized, perf pass).
 ;
 ; Kernarg (64B, same as gfx1201):

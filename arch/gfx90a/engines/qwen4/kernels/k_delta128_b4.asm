@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_delta128_b4.asm - CDNA4 (gfx950) VGPR-Resident 4-Token GDN
+; qwen4/kernels/k_delta128_b4.asm - CDNA2 (gfx90a) VGPR-Resident 4-Token GDN
 ; Port of arch/gfx1201/engines/qwen4/kernels/k_delta128_b4.asm (same kernarg/output).
 ; Each thread j keeps its column S[0..127, j] in VGPRs for all 4 tokens and
 ; stores S_out[t] once per token.

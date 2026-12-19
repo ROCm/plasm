@@ -1,5 +1,5 @@
 ; ============================================================================
-; qwen4/kernels/k_hc_pre_mix.asm - CDNA4 (gfx950) HC Pre-Mix + fused Q8_1
+; qwen4/kernels/k_hc_pre_mix.asm - CDNA2 (gfx90a) HC Pre-Mix + fused Q8_1
 ; cur[i] = 0.25 * sum_{c=0..3} xn[c*2048 + i] * sigmoid(gate[c*2048 + i])
 ; Writes cur (f32) and cur_q8 (Q8_1).
 ; Kernarg (32B, same as gfx1201): { u64 cur, u64 xn, u64 gate, u64 cur_q8 }
