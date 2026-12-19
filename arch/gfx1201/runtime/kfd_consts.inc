@@ -91,3 +91,16 @@
 %define AQL_HDR_KERNEL_DISPATCH_SYS     0x1502
 %define AQL_HDR_BARRIER_AND             0x1503
 %define AMD_SIGNAL_KIND_USER            1
+
+; --- runtime: gfx1201 multi-GPU discovery and PM4 memory-to-memory DMA ---
+%define KFD_MGPU_ALL_VISIBLE            (1 << 31)
+%define PM4_MGPU_DMA_DATA_HDR           0xC0055000
+%define PM4_MGPU_DMA_SYNC_L2            ((1 << 31) | (3 << 29) | (3 << 20))
+
+; --- runtime: fence graphics VM initialization before a large-BAR ACQUIRE_VM ---
+%define MGPU_DRM_SYNCOBJ_CREATE         0xC00864BF
+%define MGPU_DRM_SYNCOBJ_DESTROY        0xC00864C0
+%define MGPU_DRM_SYNCOBJ_WAIT           0xC02864C3
+%define MGPU_DRM_GEM_CREATE             0xC0206440
+%define MGPU_DRM_GEM_VA                 0x40406448
+%define MGPU_DRM_GEM_CLOSE              0x40086409
