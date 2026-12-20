@@ -986,10 +986,17 @@ def _hf_tojson(x, ensure_ascii=False, indent=None, separators=None, sort_keys=Fa
 
 
 def _load_json_opt(path: str):
+    """a model directory's JSON metadata file ({} when absent); ValueError when it is not a JSON object"""
     if not os.path.isfile(path):
         return {}
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+    except (OSError, ValueError, RecursionError) as e:
+        raise ValueError("incompatible tokenizer: unreadable %s (%s)" % (os.path.basename(path), e)) from None
+    if not isinstance(obj, dict):
+        raise ValueError("incompatible tokenizer: its %s is not a JSON object" % os.path.basename(path))  # noqa: TRY004
+    return obj
 
 
 def _extract_tok_str(val):
@@ -1583,9 +1590,15 @@ def _compile_chat_template(src, raise_exc, hf, hidden=frozenset()):
     env.globals["strftime_now"] = lambda fmt: datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
     # tojson as Transformers' chat templates have it: raw UTF-8 and no HTML escaping of < > & '
     env.filters["tojson"] = _hf_tojson
-    used = sorted(jinja2.meta.find_undeclared_variables(env.parse(src)) & hidden) if hidden else ()
-    if used:
-        raise ValueError("its chat template reads %s, which only Transformers 5 binds" % ", ".join(used))
+    if hidden:  # (a global - namespace, range, raise_exception - is read as a variable too: kwargs shadow it)
+        ast = env.parse(src)
+        globs, env.globals = env.globals, {}
+        try:
+            used = sorted(jinja2.meta.find_undeclared_variables(ast) & hidden)
+        finally:
+            env.globals = globs
+        if used:
+            raise ValueError("its chat template reads %s, which only Transformers 5 binds" % ", ".join(used))
     return env.from_string(src)
 
 
@@ -1729,16 +1742,56 @@ def _smap_tokens(smap):
     return out
 
 
+def _token_strs(v, what):
+    """the distinct contents of a special-token list (None: none); ValueError for anything else"""
+    if v is None:
+        return []
+    if not (isinstance(v, list) and all(isinstance(t, (str, _AT)) for t in v)):
+        raise ValueError("its %s (not a list of strings and AddedTokens)" % what)
+    return list(dict.fromkeys(map(str, v)))
+
+
+def _additional(tcfg, smap):
+    """additional_special_tokens as Transformers 5 reads them (tcfg, smap as for _v5_sources): those of
+    tokenizer_config.json become its extra_special_tokens unless those are set (then special_tokens_map.json's own
+    extra_special_tokens replaces them unless it is a list, merged in); else those of special_tokens_map.json (or of
+    tokenizer_config.json) do, where no extra_special_tokens is left set. ValueError (the reason) unless
+    Transformers 4 reads the same tokens - tokenizer_config.json's, special_tokens_map.json's list merged after them
+    (its items made special), any other value of it replacing them - so a layout one version reads and the other
+    drops is refused."""
+    key, ex = "additional_special_tokens", "extra_special_tokens"
+    a4, s = tcfg.get(key), smap.get(key)
+    if isinstance(s, list):  # (AddedToken dictionaries: Transformers 5 fails to load them, 4.x makes them special)
+        s = [_AT.of(t, True) if isinstance(t, dict) else t for t in s]
+        a4 = [*(a4 if isinstance(a4, list) else ()), *s]  # (merged: repeated contents count once)
+    elif key in smap:
+        a4 = s
+    if key in tcfg and not tcfg.get(ex):
+        a5 = tcfg[key] if ex not in smap or isinstance(smap[ex], list) else None
+    else:
+        left = not isinstance(smap[ex], dict) if ex in smap else ex in tcfg and not isinstance(tcfg[ex], dict)
+        a5 = None if left else s if key in smap else tcfg.get(key)
+    w4, w5 = _token_strs(a4, key), _token_strs(a5, key)
+    if w4 != w5:
+        odd = sorted(set(w4) ^ set(w5))
+        raise ValueError(
+            "its %s, which Transformers 4 and 5 read differently from tokenizer_config.json and %s (%s)"
+            % (key, _SMAP, "%r in one only" % odd[0] if odd else "in another order")
+        )
+    return a5 or []
+
+
 def _v5_sources(tcfg, smap):
     """Transformers 5's special tokens from every source it reads them from, file by file, before anything merges
     them: tokenizer_config.json (tcfg, AddedToken dictionaries converted) and special_tokens_map.json (smap, through
     _smap_tokens; {} when unread: beside an added_tokens_decoder). (named, extra): named {name: token}, every name
     5.x binds - each *_token entry, model_specific_special_tokens and a mapping-form extra_special_tokens - a
-    template variable (bos_token / eos_token also the ids); extra the list-form extra_special_tokens. 5.x registers
-    each as AddedToken(content, special=True, normalized=False) (an AddedToken as given, made special) after
-    loading. ValueError (the reason) for a value Transformers 5 refuses, a configured padding, a name bound to two
-    tokens (which one 5.x keeps depends on where each is read, not on what Transformers 4 reads), an
-    extra_special_tokens in both files that differs (5.x merges them, 4.x reads one), or a list-form
+    template variable (bos_token / eos_token also the ids); extra its extra special tokens, the list-form
+    extra_special_tokens and the additional_special_tokens it reads (_additional: refused where 4.x reads others).
+    5.x registers each as AddedToken(content, special=True, normalized=False) (an AddedToken as given, made
+    special) after loading. ValueError (the reason) for a value Transformers 5 refuses, a configured padding, a
+    name bound to two tokens (which one 5.x keeps depends on where each is read, not on what Transformers 4
+    reads), an extra_special_tokens in both files that differs (5.x merges them, 4.x reads one), or a list-form
     extra_special_tokens beside additional_special_tokens (5.x then ignores the latter, 4.x reads it)."""
     for key in _V5_PADDING_KEYS:
         if tcfg.get(key) is not None:
@@ -1773,7 +1826,55 @@ def _v5_sources(tcfg, smap):
             raise ValueError("its special token %r (not a string or an AddedToken)" % (v,))  # noqa: TRY004
     if extra and (tcfg.get("additional_special_tokens") or smap.get("additional_special_tokens")):
         raise ValueError("its list-form extra_special_tokens beside additional_special_tokens")
-    return named, extra
+    return named, extra + _additional(tcfg, smap)
+
+
+def _chat_templates(model_dir, tcfg):
+    """The chat template Transformers loads: chat_template.jinja (default) and additional_chat_templates/*.jinja
+    (named by file), which replace tokenizer_config.json's chat_template - a source, a {name: source} mapping or
+    a list of {"name", "template"} - as one source when there is only a default, else {name: source}; None for
+    none"""
+    found = {}
+    path = os.path.join(model_dir, "chat_template.jinja")
+    extra = os.path.join(model_dir, "additional_chat_templates")
+    names = sorted(os.listdir(extra)) if os.path.isdir(extra) else ()
+    named = [(n[:-6], os.path.join(extra, n)) for n in names if n.endswith(".jinja") and not n.startswith(".")]
+    for name, p in [("default", path), *named]:  # (a named "default" replaces chat_template.jinja, as there)
+        if os.path.isfile(p):
+            with open(p, "r", encoding="utf-8") as f:
+                found[name] = f.read()
+    if found:
+        return found["default"] if list(found) == ["default"] else found
+    tpl = tcfg.get("chat_template")
+    if isinstance(tpl, list):
+        if not all(isinstance(t, dict) and "name" in t and "template" in t for t in tpl):
+            raise ValueError("incompatible tokenizer: malformed chat_template list in tokenizer_config.json")
+        tpl = {t["name"]: t["template"] for t in tpl}
+    return tpl if isinstance(tpl, (str, dict)) else None
+
+
+def _file_registrations(model_dir, tcfg):
+    """(registrations, contents): the added tokens a checkpoint's files register before Transformers' special
+    tokens - each serialized tokenizer's (tokenizer.json, and any other file tokenizer_config.json may select), then
+    tokenizer_config.json's added_tokens_decoder entries - as _AT, and the contents of those and of
+    added_tokens.json's entries (read without an added_tokens_decoder; their flags are derived, not given)"""
+    names = ["tokenizer.json"]
+    files = tcfg.get("fast_tokenizer_files")
+    for f in [tcfg.get("tokenizer_file"), *(files if isinstance(files, list) else ())]:
+        if isinstance(f, str) and f == os.path.basename(f) and f not in names:
+            names.append(f)
+    entries = []
+    for name in names:
+        if os.path.isfile(os.path.join(model_dir, name)):
+            added = _load_json_opt(os.path.join(model_dir, name)).get("added_tokens")
+            entries += [{"special": True, **it} for it in (added if isinstance(added, list) else ())]
+    dec = tcfg.get("added_tokens_decoder")
+    entries += dec.values() if isinstance(dec, dict) else ()
+    regs = [_AT.of(it) for it in entries if isinstance(it, dict) and isinstance(it.get("content"), str)]
+    contents = {r.content for r in regs}
+    if not isinstance(dec, dict):
+        contents.update(_load_json_opt(os.path.join(model_dir, "added_tokens.json")))
+    return regs, contents
 
 
 class BPETokenizer:
@@ -1856,19 +1957,11 @@ class BPETokenizer:
             self._resolve_bos_eos()
             self._init_controls()
 
-        # Load chat template from chat_template.jinja or tokenizer_config.json
-        tpl_src = None
-        jinja_path = os.path.join(model_dir, "chat_template.jinja")
-        if os.path.isfile(jinja_path):
-            with open(jinja_path, "r", encoding="utf-8") as f:
-                tpl_src = f.read()
-        elif isinstance(tcfg.get("chat_template"), str):
-            tpl_src = tcfg["chat_template"]
-
-        self.chat_src = None
-        self.chat_tpl = None
-        if tpl_src is not None:
-            self.set_chat_template(tpl_src)
+        self.chat_src = self.chat_tpl = None
+        self._named_tpls = {}
+        tpl = _chat_templates(model_dir, tcfg)
+        if tpl is not None:
+            self.set_chat_template(tpl)
 
     def _register_added(self, data, tcfg, smap, mcfg, added_json):
         """The added tokens and the special tokens as Transformers loads them, the BPE path having no Transformers to
@@ -1971,8 +2064,12 @@ class BPETokenizer:
         specials = {}
         extra = kw.get("extra_special_tokens")
         extra = extra if isinstance(extra, dict) else {}  # (5.x's list form: not in its special_tokens_map)
-        std = [(k, kw[k]) for k in (*_SPECIAL_KEYS, "additional_special_tokens") if kw.get(k) is not None]
-        for key, v in [*std, *extra.items()]:
+        # Transformers' attribute order: a model-specific token with a standard name takes that name's place
+        std = {k: kw.get(k) for k in (*_SPECIAL_KEYS, "additional_special_tokens")}
+        std.update((k, v) for k, v in extra.items() if k in _SPECIAL_KEYS)
+        for key, v in [*std.items(), *((k, v) for k, v in extra.items() if k not in _SPECIAL_KEYS)]:
+            if v is None:
+                continue
             ok = isinstance(v, (str, _AT))
             if key == "additional_special_tokens":
                 ok = isinstance(v, (list, tuple)) and all(isinstance(t, (str, _AT)) for t in v)
@@ -2019,16 +2116,19 @@ class BPETokenizer:
         self._cfg_bos = str(specials.get("bos_token") or "") or None
         self._cfg_eos = str(specials.get("eos_token") or "") or None
         try:
-            self._check_v5(v5)
+            self._check_v5(v5, known)
         except ValueError as e:
             raise ValueError("incompatible tokenizer for the BPE path: %s; use --hf-tokenizer" % e) from None
 
-    def _check_v5(self, regs):
+    def _check_v5(self, regs, before):
         """ValueError (the reason) unless Transformers 5's special tokens (_v5_sources: named, extra) change nothing
         here: every name it binds is bound to the same token here - or, unbound here (a template variable 5.x
         alone has), never read by a chat template (_v5_hidden, see _compile_chat_template), unless it is BOS / EOS,
         whose ids it sets - and every registration is one tokenizers skips (its content already registered with
-        exactly those flags), so the tables are 5.x's as well"""
+        exactly those flags), so the tables are 5.x's as well. before: the added contents registered when the
+        special tokens are; the ones 5.x names that are neither (nor base vocabulary) take new ids in its order -
+        standard names, other names, extra special tokens - which must be their order here (Transformers 4 puts
+        additional_special_tokens before other names)."""
         named, extra = regs
         ours, hidden, adds = self._special_tokens(), set(), list(extra)
         for k, v in named.items():
@@ -2050,6 +2150,13 @@ class BPETokenizer:
             have = rules and _AT(c, *rules, tid in self.added_normalized, tid in self.special_ids)
             if c and have != want:
                 raise ValueError("Transformers 5 registers %r as a special token, which these tables do not hold" % c)
+        order = [named[k] for k in _SPECIAL_KEYS if k in named]
+        order += [v for k, v in named.items() if k not in _SPECIAL_KEYS] + extra
+        new5 = list(dict.fromkeys(c for c in map(str, order) if c and c not in before and c not in self.vocab))
+        want = set(new5)
+        new = [c for _, c in sorted(self.added_ids.items()) if c in want]
+        if new != new5:
+            raise ValueError("its special tokens %r, new ids Transformers 5 gives in the order %r" % (new, new5))
 
     def _add_tokens(self, tokens):
         """tokenizers' add_tokens, one batch: a token equal (every field) to a registered one or to one registered
@@ -2299,8 +2406,9 @@ class BPETokenizer:
             )
         self._stage_re = (_literal_re([lit for lit, r in info.items() if not r[3]]), _literal_re(self._norm_lits))
         # an added literal whose match depends on its context: single_word, dropped with split_special_tokens, or
-        # normalized (normalization may combine it with a neighbouring character)
-        cond = {lit for lit, r in info.items() if r[2] or r[4] or (r[3] and self._norm_forms)}
+        # any under a normalizer - normalized (normalization may combine it with a neighbouring character) or not
+        # (other spellings, "\uff1cthink\uff1e" under NFKC, normalize to its text without matching it)
+        cond = {lit for lit, r in info.items() if r[2] or r[4] or self._norm_forms}
         if self._exact_markup():
             # _encode_exact re-encodes an added token's match that took request text as plain text, the trusted
             # characters it took too: where those are part of an alias's text, the alias the merges would have made
@@ -2347,9 +2455,14 @@ class BPETokenizer:
         return lits[0]
 
     def set_chat_template(self, src):
-        """Compile a chat template under provenance tracking (see _ProvenanceCodeGenerator)."""
-        self.chat_src = src
-        self.chat_tpl = self._compile(src)
+        """Compile the chat template under provenance tracking (see _ProvenanceCodeGenerator): one source, or named
+        sources {name: source} as Transformers keeps several (see _chat_templates; ValueError for one that is not a
+        string)"""
+        named = src if isinstance(src, dict) else {"default": src}
+        if not all(isinstance(v, str) for v in named.values()):
+            raise ValueError("incompatible tokenizer: a chat template that is not a string")
+        self._named_tpls = {k: self._compile(v) for k, v in named.items()}
+        self.chat_src, self.chat_tpl = named.get("default"), self._named_tpls.get("default")
 
     def _compile(self, src):
         """src compiled with provenance in Transformers' environment; refused (ValueError) when it reads a template
@@ -2649,9 +2762,13 @@ class BPETokenizer:
         return self._special_map
 
     def _template(self, tools):
-        if self.chat_tpl is None:
+        """the chat template apply_chat_template picks: tool_use, given tools, where there is one; else default"""
+        tpl = self._named_tpls.get("tool_use") if tools is not None else None
+        if tpl is None:
+            tpl = self.chat_tpl
+        if tpl is None:
             raise ValueError("Model directory has no chat_template.jinja or tokenizer_config.json chat_template")
-        return self.chat_tpl
+        return tpl
 
     def chat_ids(self, request):
         """Prompt ids for a validated chat request: apply_chat_template's, rendered with provenance (request text
@@ -2686,11 +2803,14 @@ class CheckpointTokenizer(BPETokenizer):
         data = json.loads(tk.to_str()) if callable(getattr(tk, "to_str", None)) else None
         super().__init__(model_dir, data)
         self._split_special = bool(getattr(tk, "encode_special_tokens", False))
+        regs, before = _file_registrations(model_dir, _load_json_opt(os.path.join(model_dir, "tokenizer_config.json")))
         self._offsets_tok = self._offsets_copy(tk)
+        if self._offsets_tok is not None:
+            self._check_history(tk, regs)
         self._reconcile_checkpoint()
         if v5 is not None:
             try:
-                self._check_v5(v5)
+                self._check_v5(v5, before)
             except ValueError as e:
                 raise ValueError("incompatible tokenizer: %s; %s" % (e, _OLD_TRANSFORMERS)) from None
             tpl = getattr(self.hf, "chat_template", None)
@@ -2712,11 +2832,11 @@ class CheckpointTokenizer(BPETokenizer):
 
         kw = {"local_files_only": True, "trust_remote_code": False}
         tcfg = _load_json_opt(os.path.join(model_dir, "tokenizer_config.json"))
+        smap = _load_json_opt(os.path.join(model_dir, _SMAP))  # (both JSON objects, or refused here)
         v5, load = None, transformers.AutoTokenizer
         if tcfg.get("tokenizer_class") == "TokenizersBackend" and not hasattr(transformers, "TokenizersBackend"):
             # (Transformers reads special_tokens_map.json only without an added_tokens_decoder)
-            smap = {} if "added_tokens_decoder" in tcfg else _load_json_opt(os.path.join(model_dir, _SMAP))
-            sources = _convert_added(tcfg), _smap_tokens(smap)
+            sources = _convert_added(tcfg), _smap_tokens({} if "added_tokens_decoder" in tcfg else smap)
             try:
                 v5 = _v5_sources(*sources)
             except ValueError as e:
@@ -2821,6 +2941,25 @@ class CheckpointTokenizer(BPETokenizer):
             )
         return cp if same else None
 
+    @staticmethod
+    def _check_history(tk, regs):
+        """ValueError unless the loaded tokenizer tk matches every added token as its serialized form - the offsets
+        copy - does: tokenizers matches a content with the flags of its first special registration (and of each
+        later non-special one) but serializes its last, so each registration the checkpoint's files make (regs, see
+        _file_registrations) must carry the flags tk reports - normalized under a normalizer (else a markup or
+        request spelling only one of them normalizes to the token is matched by one and not the other), special
+        with split_special_tokens"""
+        final = {at.content: at for at in tk.get_added_tokens_decoder().values()}
+        norm, split = tk.normalizer is not None, bool(tk.encode_special_tokens)
+        for r in regs:
+            f = final.get(r.content)
+            if f is not None and (norm and r.normalized != f.normalized or split and r.special != f.special):
+                raise ValueError(
+                    "incompatible tokenizer: added token %r is registered with other flags than it reports "
+                    "(normalized %s, special %s: tokenizers matches it as first registered); not supported"
+                    % (r.content, f.normalized, f.special)
+                )
+
     def _exact_markup(self):
         return self.__dict__.get("_offsets_tok") is not None
 
@@ -2924,9 +3063,8 @@ class CheckpointTokenizer(BPETokenizer):
     def _encode_checked(self, rendered):
         """The checkpoint's own encoding of the whole text (and its prefix cache) when it is verifiably the
         predicted literals (_trusted_split) and nothing else as controls (_verified, on the ids it returns, cached
-        or not); else the exact encoding of _encode_exact (or, with no offsets copy or one that encodes the text
-        otherwise than the loaded tokenizer, each plain part on its own with no added-token matching and no
-        protected id)."""
+        or not); else the exact encoding of _encode_exact (or, with no offsets copy, each plain part on its own with
+        no added-token matching and no protected id)."""
         tm = self._trusted_matches(rendered)
         parts = self._trusted_split(rendered, tm)
         plain = "".join(parts)
@@ -2940,14 +3078,14 @@ class CheckpointTokenizer(BPETokenizer):
         )
         ids = self.encode(plain) if whole else None
         if ids is None or not self._verified(ids, parts):
-            ids = self._encode_exact(rendered, tm) if self.__dict__.get("_offsets_tok") is not None else None
-            if ids is None:  # (no offsets copy, or one that encodes the text otherwise than the loaded tokenizer)
-                ids = []
-                for i, p in enumerate(parts):
-                    if i % 2:
-                        ids.append(p.tid)
-                    elif p:
-                        ids.extend(self._encode_plain(p))
+            if self._exact_markup():
+                return self._encode_exact(rendered, tm)
+            ids = []  # (no offsets copy: no ordinary-vocabulary alias is markup, see _init_controls)
+            for i, p in enumerate(parts):
+                if i % 2:
+                    ids.append(p.tid)
+                elif p:
+                    ids.extend(self._encode_plain(p))
         return ids
 
     def _encode_exact(self, rendered, tm):
@@ -2970,25 +3108,23 @@ class CheckpointTokenizer(BPETokenizer):
         ids, seg = [], 0
         for x, y, tid in (*(rendered.pins if type(rendered) is _Trusted else ()), (len(text), len(text), None)):
             if seg < x:
-                got = self._exact_segment(ctx, pred, seg, x)
-                if got is None:
-                    return None
-                ids += got
+                ids += self._exact_segment(ctx, pred, seg, x)
             if tid is not None:
                 ids.append(tid)
             seg = y
         return ids
 
     def _exact_segment(self, ctx, pred, x, y):
-        """the ids of text[x:y] (see _encode_exact); None when the offsets copy encodes it otherwise than the loaded
-        tokenizer (its added tokens matched with other rules: see _matches), whose markup it cannot then tell"""
+        """the ids of text[x:y] (see _encode_exact); ValueError, should the offsets copy encode it otherwise than the
+        loaded tokenizer (its added tokens matched with other rules: refused at load, see _check_history), whose
+        markup it could not then tell"""
         text, spans, starts, matches, mstarts = ctx
         seg = [text[x:y]]
         enc = self._offsets_tok.encode_batch(seg, add_special_tokens=False)[0]
         _whole(enc)
         got, prot, t2c = enc.ids, self.protected_ids, enc.token_to_chars
         if got != self._rust_tok.encode_batch(seg, add_special_tokens=False)[0].ids:
-            return None
+            raise ValueError("this tokenizer's serialized form encodes the prompt otherwise; not supported")
 
         def off(i):  # token i's characters in text (read for protected tokens and their neighbours only)
             a, b = t2c(i)
