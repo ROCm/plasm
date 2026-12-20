@@ -77,7 +77,13 @@ python3 -I arch/gfx1103/tools/serve/plasm_openai.py --engine $E \
 As a permanent service, `tools/serve/plasm-qwen4-docker.service` runs the whole stack inside
 `plasm-tools` and lets systemd own the container (manual `systemctl start`; the unit unloads a
 co-resident model on start - two 35B loads on one 61 GiB APU host are the known GTT D-state
-trap). `tools/serve/serve_up.sh` + `serve_down.sh` are the no-install wrappers (start with a readiness wait, stop + lemonade-back); `tools/serve/plasm-qwen4.service` remains the bare-host variant for non-docker hosts.
+trap). `tools/serve/serve_up.sh` + `serve_down.sh` are the no-install wrappers (start with a
+readiness wait, stop + lemonade-back); `tools/serve/plasm-qwen4.service` remains the bare-host
+variant for non-docker hosts. `serve_up.sh` with `ROUTER_NET=<lemond network>` also joins the
+container to lemonade's docker network and refreshes the cloud-provider key, so lemond can
+route to it as a registered `backend:cloud` provider (one-time registration:
+`POST /v1/install {"backend":"cloud","provider":"plasm","base_url":"http://plasm-serve:18563/v1",
+"allow_insecure_http":true}`; the model then serves as `plasm.qwen4-35b-a3b-plasm`).
 
 ## Notes
 

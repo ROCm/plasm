@@ -28,10 +28,21 @@ docker run -d --name plasm-serve --restart unless-stopped \
   "$IMG" python3 -I /work/plasm/arch/gfx1103/tools/serve/plasm_openai.py \
     --engine "$ENGINE" --gguf "$GGUF" --udata /work/llama/src/unicode-data.cpp \
     --host 0.0.0.0 --port 18563 --model-id qwen4-35b-a3b-plasm >/dev/null
+ready=0
 for i in $(seq 1 150); do
   sleep 2
-  curl -sf -m 2 "http://127.0.0.1:$PORT_OUT/v1/models" >/dev/null 2>&1 && { echo "plasm-serve up: http://127.0.0.1:$PORT_OUT/v1 (model qwen4-35b-a3b-plasm, ctx 32764)"; exit 0; }
+  curl -sf -m 2 "http://127.0.0.1:$PORT_OUT/v1/models" >/dev/null 2>&1 && { ready=1; break; }
 done
-echo "plasm-serve did not come up; last logs:" >&2
-docker logs --tail 8 plasm-serve >&2 || true
-exit 1
+[ $ready = 1 ] || { echo "plasm-serve did not come up; last logs:" >&2; docker logs --tail 8 plasm-serve >&2 || true; exit 1; }
+echo "plasm-serve up: http://127.0.0.1:$PORT_OUT/v1 (model qwen4-35b-a3b-plasm, ctx 32764)"
+# Optional lemonade-router hookup (set ROUTER_NET to lemond's docker network, e.g.
+# lemonade_default): attach the container so its base_url http://plasm-serve:18563/v1
+# resolves, and refresh the in-memory cloud-provider key (lemond keeps it only until
+# restart; the provider itself is registered once through POST /v1/install).
+if [ -n "${ROUTER_NET:-}" ]; then
+  docker network connect "$ROUTER_NET" plasm-serve 2>/dev/null || true
+  curl -sf -m 5 -X POST "${ROUTER_API:-http://127.0.0.1:13305}/v1/cloud/auth" \
+    -H 'Content-Type: application/json' \
+    -d '{"provider":"plasm","api_key":"plasm-not-needed"}' >/dev/null 2>&1 || true
+fi
+exit 0
