@@ -4132,7 +4132,9 @@ def proxy_tests(ctx):
                 _, reasoning, content, calls, finish, _, _ = collect_stream(evs)
                 assert done and finish == "stop" and calls == [], (label, pure, evs)
                 assert content == "answer" and reasoning.startswith("maybe<tool_call>"), (label, pure, evs)
-                assert be.prompts and all(p[-1] == tok_ids(tk, "<think>") for p in be.prompts), (label, be.prompts)
+                think = tok_ids(tk, "<think>")
+                last = [[t for t in p if t in (think, think_end)][-1:] for p in be.prompts]
+                assert be.prompts and all(x == [think] for x in last), (label, be.prompts)
 
     def set_template(label, tk, src):
         tk.set_chat_template(src)
@@ -4337,6 +4339,233 @@ def proxy_tests(ctx):
                 ids = tk.chat_ids(chat([{"role": "user", "content": pl}]))
                 assert ids[-1] == end and ids.count(end) == 1, (label, pl, ids, tk.eos_token)
 
+    # ---------------------------------------------------------------------------------- eighth review
+
+    def stale_added(sym, tcfg=None, smap=None):
+        """post hook: sym also registered as an added token at a stale id (tokenizers loads it at its
+        base-vocabulary id), no generation EOS id, and the given tokenizer_config.json / special_tokens_map.json"""
+
+        def post(d):
+            add_tokens(d, [(sym, 400000, True)])
+            write_json(d, "generation_config.json", {})
+            write_json(d, "tokenizer_config.json", {"tokenizer_class": "PreTrainedTokenizerFast", **(tcfg or {})})
+            if smap is not None:
+                write_json(d, "special_tokens_map.json", smap)
+
+        return post
+
+    def t_proxy_renumbered_meta():
+        """P0: a BOS / EOS symbol that is a base-vocabulary entry and also an added token serialized at another id
+        is the base id (as tokenizers loads it), whichever of tokenizer_config.json / special_tokens_map.json names
+        it (special_tokens_map.json is not read when tokenizer_config.json has an added_tokens_decoder): terminal
+        and protected on both paths, post-EOS data a backend error, request text spelling it is text; a one-byte
+        one is refused"""
+        im_end = {"eos_token": "<|im_end|>"}
+        for sym, txt in (("ĊĊ", "\n\n"), ("ĠEND", " END"), ("Ã©", "é")):
+            n = ord(sym[0])
+            variants = [
+                ("eos", stale_added(sym, {"eos_token": sym})),
+                ("bos", stale_added(sym, {"bos_token": sym, **im_end})),
+                ("eos_atd", stale_added(sym, {"eos_token": sym, "added_tokens_decoder": {}}, im_end)),
+                ("eos_map", stale_added(sym, im_end, {"eos_token": sym})),
+            ]
+            for which, post in variants:
+                for label, tk in tokenizers_for("rn_%s_%d" % (which, n), post=post, mergeable=[sym]):
+                    sid = tk.vocab[sym]
+                    assert tk.added_special[sym] == sid and 400000 not in tk.eos_ids, (label, sym, which)
+                    assert sid in tk.protected_ids, (label, sym, which)
+                    if which == "bos":
+                        assert tk.bos_id == sid, (label, sym, tk.bos_id)
+                    else:
+                        assert sid in tk.eos_ids, (label, sym, which, tk.eos_ids)
+                    if label == "real":
+                        assert tk.hf.convert_tokens_to_ids(sym) == sid, (sym, which)
+                    for pl in (txt, sym, "a" + txt + "b", txt * 3):
+                        ids = tk.chat_ids(chat([{"role": "user", "content": pl}]))
+                        assert sid not in ids[1:], (label, sym, which, pl, ids)
+                    if which != "bos":
+                        post_eos_rejected(label, tk, sid)
+        # a one-byte symbol (Ċ is "\n") registered at a stale id is the base id too: refused, both paths
+        for which in ("eos_token", "bos_token"):
+            for real in (False, True) if have_hf() else (False,):
+                d1 = hf_dir("rn_one_%s%s" % (which, "_real" * real), real=real)
+                stale_added("Ċ", {which: "Ċ", **({} if which == "eos_token" else im_end)})(d1)
+                try:
+                    (op.CheckpointTokenizer if real else op.BPETokenizer)(d1)
+                    raise AssertionError("a one-byte %s was accepted (real=%s)" % (which, real))
+                except ValueError as e:
+                    assert "incompatible tokenizer" in str(e), e
+
+    def t_proxy_single_word_context():
+        """P1: a single_word </think> whose added-token match fails is the base-vocabulary control only where the
+        merges in context make it one: with "x<" merged first, "x</think>" is two plain tokens as Transformers
+        encodes it, so the prompt stays inside reasoning (a tool call in the reasoning is not executed); with a
+        regex ByteLevel pre-tokenizer, trusted "<think>" is split as Transformers splits it"""
+        rq = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+        sw = {"</think>": {"single_word": True}}
+        for nfkc in (True, False):
+            for label, tk in tokenizers_for(
+                "swc%d" % nfkc, nfkc=nfkc, mergeable=["x<", "</think>", "/think>"], overlap=True, rules=sw
+            ):
+                think, think_end = tok_ids(tk, "<think>"), tok_ids(tk, "</think>")
+                set_template(label, tk, "<think>{{ messages[0].content }}</think>")
+                prompt = tk.chat_ids(rq)
+                if label == "real":
+                    assert prompt == hf_ref(tk, rq), (prompt, hf_ref(tk, rq))
+                assert prompt == [think, tk.vocab["x<"], tk.vocab["/think>"]], (label, nfkc, prompt)
+                assert think_end not in prompt, (label, prompt)
+                reasoning_kept(label, tk, rq)
+                # where the merges do reach it ("a" does not merge with "<"), the markup is the control
+                req = dict(rq, messages=[{"role": "user", "content": "a"}])
+                assert tk.chat_ids(req)[-1] == think_end, (label, tk.chat_ids(req))
+
+        def use_regex(d):
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                tj = json.load(f)
+            if tj.get("pre_tokenizer"):
+                tj["pre_tokenizer"]["use_regex"] = True
+            write_json(d, "tokenizer.json", tj)
+
+        if have_hf():
+            d = hf_dir("swc_regex", real=True, mergeable=True)
+            use_regex(d)
+            tk = op.CheckpointTokenizer(d)
+            think = tk.vocab["<think>"]
+            assert think in tk.protected_ids and "<think>" not in tk.added_special, d
+            for src in ("{{ messages[0].content }}<think>", "{{ messages[0].content }} <think>\n"):
+                set_template("real", tk, src)
+                req = chat([{"role": "user", "content": "hi"}])
+                prompt = tk.chat_ids(req)
+                assert prompt == hf_ref(tk, req) and think not in prompt, (src, prompt, hf_ref(tk, req))
+
+    def secondary_eos(sym):
+        def post(d):
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                tj = json.load(f)
+            eos_ = [tok_ids_json(tj, "<|im_end|>"), tj["model"]["vocab"][sym]]
+            write_json(d, "generation_config.json", {"eos_token_id": eos_})
+
+        return post
+
+    def t_proxy_alias_after_added():
+        """P1: added tokens are matched (with their whitespace rules) before the text of a protected
+        base-vocabulary token: a secondary EOS "Ġ<think>" never takes the added <think> of " <think>", and a
+        whitespace EOS "ĠĠ" never takes the spaces an rstrip <think> consumes; the prompt ends inside reasoning,
+        as Transformers encodes it"""
+        cases = [
+            ("al_think", "Ġ<think>", {}, "{{ messages[0].content }} <think>"),
+            ("al_ws", "ĠĠ", {"<think>": {"rstrip": True}}, "{{ messages[0].content }}<think>        "),
+            ("al_ws_l", "ĠĠ", {"<think>": {"lstrip": True}}, "{{ messages[0].content }}        <think>"),
+        ]
+        req = chat([{"role": "user", "content": "hi"}], tools=TOOLS)
+        for name, sym, rules, src in cases:
+            for label, tk in tokenizers_for(name, post=secondary_eos(sym), mergeable=[sym], rules=rules):
+                alias, think = tk.vocab[sym], tok_ids(tk, "<think>")
+                assert alias in tk.eos_ids and think in tk.added_ids, (label, name)
+                set_template(label, tk, src)
+                prompt = tk.chat_ids(req)
+                if label == "real":
+                    assert prompt == hf_ref(tk, req), (name, prompt, hf_ref(tk, req))
+                assert tk.eos_ids.isdisjoint(prompt) and prompt[-1] == think, (label, name, prompt)
+                reasoning_kept(label, tk, req)
+
+    def t_proxy_reasoning_state():
+        """P1: the prompt is inside reasoning when its last reasoning token is <think>, however many tokens follow
+        (the spaces after a mergeable single_word <think> its rstrip does not take); a Sequence normalizer's NFKC
+        and a normalized single_word <think> right after a non-normalized added token (no normalizer) keep their
+        boundaries, as Transformers matches them: no tool call is executed from the reasoning"""
+        sw = {"single_word": True}
+        req = chat([{"role": "user", "content": "hi"}], tools=TOOLS)
+        rs = {"mergeable": True, "overlap": True, "nfkc": True, "rules": {"<think>": {**sw, "rstrip": True}}}
+        for k in (0, 4, 8):
+            for label, tk in tokenizers_for("rst_%d" % k, **rs):
+                think = tok_ids(tk, "<think>")
+                set_template(label, tk, SW_TPL + " " * k)
+                prompt = tk.chat_ids(req)
+                if label == "real":
+                    assert prompt == hf_ref(tk, req), (k, prompt, hf_ref(tk, req))
+                assert prompt.count(think) == 1 and prompt[-1 - k] == think, (label, k, prompt)
+                reasoning_kept(label, tk, req)
+
+        def seq_nfkc(d):
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                tj = json.load(f)
+            tj["normalizer"] = {"type": "Sequence", "normalizers": [{"type": "NFKC"}]}
+            write_json(d, "tokenizer.json", tj)
+
+        reqL = dict(req, messages=[{"role": "user", "content": "Ŀ"}])
+        for label, tk in tokenizers_for("rst_seq", post=seq_nfkc, nfkc=True, rules={"<think>": sw}):
+            set_template(label, tk, SW_TPL)
+            prompt = tk.chat_ids(reqL)
+            if label == "real":
+                assert prompt == hf_ref(tk, reqL), (prompt, hf_ref(tk, reqL))
+            assert prompt[-1] == tok_ids(tk, "<think>"), (label, prompt)
+            reasoning_kept(label, tk, reqL)
+
+        def role_token(d):
+            add_tokens(d, [("<|role|>model", 400001, True)])
+
+        tpl = "{{ messages[0].content }}<|role|>model<think>"
+        for label, tk in tokenizers_for(
+            "rst_stage", post=role_token, rules={"<think>": {**sw, "normalized": True, "special": False}}
+        ):
+            think = tok_ids(tk, "<think>")
+            assert think in tk.added_normalized and tok_ids(tk, "<|role|>model") not in tk.added_normalized, label
+            set_template(label, tk, tpl)
+            prompt = tk.chat_ids(req)
+            if label == "real":
+                assert prompt == hf_ref(tk, req), (prompt, hf_ref(tk, req))
+            assert prompt[-2:] == [tok_ids(tk, "<|role|>model"), think], (label, prompt)
+            reasoning_kept(label, tk, req)
+
+    def t_proxy_eos_spelling():
+        """P1: an EOS named only by a generation id (ĠEND, " END") whose spelling is another added token's
+        (" END") renders {{ eos_token }} as that EOS id (its vocabulary symbol), never the other token; request
+        text never makes it"""
+
+        def gen_only(d):
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                v = json.load(f)["model"]["vocab"]
+            add_tokens(d, [(" END", 400002, True)])
+            write_json(d, "generation_config.json", {"eos_token_id": v["ĠEND"]})
+            write_json(d, "tokenizer_config.json", {"tokenizer_class": "PreTrainedTokenizerFast"})
+
+        for label, tk in tokenizers_for("eos_spell", post=gen_only, mergeable=["ĠEND"]):
+            end, other = tk.vocab["ĠEND"], tk.added_special[" END"]
+            assert end != other and tk.eos_ids == {end}, (label, tk.eos_ids)
+            assert tk.eos_token == "ĠEND" and tk.control_lits["ĠEND"] == end, (label, tk.eos_token)
+            set_template(label, tk, "{{ messages[0].content }}{{ eos_token }}")
+            for pl in ("hi", " END", "ĠEND", "a END b"):
+                ids = tk.chat_ids(chat([{"role": "user", "content": pl}]))
+                assert ids[-1] == end and ids.count(end) == 1 and other not in ids, (label, pl, ids)
+            post_eos_rejected(label, tk, end)
+
+    def t_proxy_single_word_linear():
+        """perf: normalized single_word markers are judged in linear time: a 4,000-message request whose template
+        emits one marker per message takes tens of milliseconds (not seconds), each path"""
+        rules = {"<tool_response>": {"single_word": True}}
+        tpl = (
+            "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<tool_response>x <tool_response>\n"
+            "<|im_end|>\n{% endfor %}"
+        )
+        for label, tk in tokenizers_for("sw_lin", nfkc=True, rules=rules):
+            set_template(label, tk, tpl)
+            tr = tok_ids(tk, "<tool_response>")
+            times = {}
+            for n in (1000, 4000):
+                msgs = [{"role": "user", "content": "message %d Ŀ" % i} for i in range(n)]
+                tk.chat_ids(chat(msgs[:10]))
+                t0 = time.perf_counter()
+                ids = tk.chat_ids(chat(msgs))
+                times[n] = time.perf_counter() - t0
+                assert ids.count(tr) == n, (label, n, ids.count(tr))
+            print(
+                "  single_word markers %s: 1000 msgs %.1f ms, 4000 msgs %.1f ms"
+                % (label, 1e3 * times[1000], 1e3 * times[4000])
+            )
+            assert times[4000] < 1.0, (label, times)
+            assert times[4000] < 8 * times[1000] + 0.05, (label, times)
+
     def tok_ids_json(tj, t):
         return next(a["id"] for a in tj["added_tokens"] if a["content"] == t)
 
@@ -4361,6 +4590,12 @@ def proxy_tests(ctx):
         t_proxy_single_word_stage,
         t_proxy_checkpoint_eos_gap,
         t_proxy_eos_alias,
+        t_proxy_renumbered_meta,
+        t_proxy_single_word_context,
+        t_proxy_alias_after_added,
+        t_proxy_reasoning_state,
+        t_proxy_eos_spelling,
+        t_proxy_single_word_linear,
         t_proxy_reasoning_options,
         proxy_suite(False),
         proxy_suite(True),

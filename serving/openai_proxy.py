@@ -1070,6 +1070,39 @@ def _word_char(c):
     return cat == "So" and any(a <= o <= b for a, b in _OTHER_ALPHA_SO)
 
 
+def _touches(left, right):
+    """a single_word added token with these neighbouring characters ("" for none) touches a word character"""
+    return bool(left) and _word_char(left) or bool(right) and _word_char(right)
+
+
+def _identity(s):
+    return s
+
+
+def _norm_forms(nz):
+    """the Unicode normalization forms a tokenizer.json normalizer applies, in order (a Sequence's included)"""
+    if not isinstance(nz, dict):
+        return ()
+    if nz.get("type") == "Sequence":
+        return tuple(f for n in nz.get("normalizers") or () for f in _norm_forms(n))
+    return (nz["type"],) if nz.get("type") in ("NFC", "NFD", "NFKC", "NFKD") else ()
+
+
+def _literal_re(lits):
+    """the regex matching any of lits, longest first (None: no literal)"""
+    srt = sorted(lits, key=len, reverse=True)
+    return re.compile("|".join(map(re.escape, srt))) if srt else None
+
+
+class _Lit(str):
+    """a control literal of a split prompt: its text and the control id it is (tid)"""
+
+    def __new__(cls, s, tid):
+        o = super().__new__(cls, s)
+        o.tid = tid
+        return o
+
+
 class _Trusted(str):
     """Rendered template text with the character spans the template itself produced (see the span tree above)."""
 
@@ -1324,7 +1357,12 @@ class BPETokenizer:
         self.added_normalized = set()  # added ids matched on the normalized text (after the normalizer)
         for item in data.get("added_tokens", []):
             content = item["content"]
-            tid = item["id"]
+            # tokenizers gives an added token that is a base-vocabulary key that entry's id, whatever id
+            # tokenizer.json serialized for it (a stale "ĊĊ" at 266 is the base "ĊĊ" at 256), and keeps the first
+            # registration of a content
+            if content in self.added_special:
+                continue
+            tid = self.vocab.get(content, item["id"])
             self.added_special[content] = tid
             self.added_ids[tid] = content
             special = item.get("special", True)
@@ -1334,10 +1372,9 @@ class BPETokenizer:
             self.added_rules[tid] = (bool(item.get("lstrip")), bool(item.get("rstrip")), bool(item.get("single_word")))
             if item.get("normalized", not special):
                 self.added_normalized.add(tid)
-        # the Unicode normalization form normalized added tokens are matched after (their single_word boundaries)
-        nz = data.get("normalizer")
-        form = nz.get("type") if isinstance(nz, dict) else None
-        self._norm_form = form if form in ("NFC", "NFD", "NFKC", "NFKD") else None
+        # the Unicode normalization forms, in order, normalized added tokens are matched after (their single_word
+        # boundaries), a Sequence's included
+        self._norm_forms = _norm_forms(data.get("normalizer"))
 
         merges = data["model"]["merges"]
         self.ranks = {tuple(m.split() if isinstance(m, str) else m): i for i, m in enumerate(merges)}
@@ -1369,11 +1406,13 @@ class BPETokenizer:
         smap = _load_json_opt(os.path.join(model_dir, "special_tokens_map.json"))
         mcfg = _load_json_opt(os.path.join(model_dir, "config.json"))
 
-        # The configured BOS / EOS tokens: vocabulary symbols (special_tokens_map.json overrides
-        # tokenizer_config.json, as Transformers loads them), kept apart from the strings the template sees, which
-        # are derived from the resolved ids when none is configured (see _resolve_bos_eos)
-        self._cfg_bos = _extract_tok_str(smap.get("bos_token")) or _extract_tok_str(tcfg.get("bos_token"))
-        self._cfg_eos = _extract_tok_str(smap.get("eos_token")) or _extract_tok_str(tcfg.get("eos_token"))
+        # The configured BOS / EOS tokens: vocabulary symbols, kept apart from the strings the template sees, which
+        # are derived from the resolved ids when none is configured (see _resolve_bos_eos). As Transformers loads
+        # them: special_tokens_map.json overrides tokenizer_config.json, unless tokenizer_config.json has an
+        # added_tokens_decoder (then special_tokens_map.json is not read).
+        srcs = (tcfg,) if "added_tokens_decoder" in tcfg else (smap, tcfg)
+        self._cfg_bos = next(filter(None, (_extract_tok_str(c.get("bos_token")) for c in srcs)), None)
+        self._cfg_eos = next(filter(None, (_extract_tok_str(c.get("eos_token")) for c in srcs)), None)
         self.bos_token = self.eos_token = None
         self._extra_controls = set()  # control ids the checkpoint's tokenizer adds (see CheckpointTokenizer)
 
@@ -1403,8 +1442,8 @@ class BPETokenizer:
     def _index(self):
         """id_to_tok, id_to_bytes (O(1) streaming decode), the added-token split regex and the id bound, from the
         base vocabulary and the added tokens"""
-        self.id_to_tok = {idx: tok for tok, idx in self.vocab.items()}
-        self.id_to_tok.update(self.added_ids)
+        self._base_tok = {idx: tok for tok, idx in self.vocab.items()}  # byte-level symbols: one char per byte
+        self.id_to_tok = {**self._base_tok, **self.added_ids}
         self.n_vocab = max(self.id_to_tok) + 1 if self.id_to_tok else 0  # generated ids are checked against it
         self.id_to_bytes = {}
         for tid, tok in self.id_to_tok.items():
@@ -1438,19 +1477,22 @@ class BPETokenizer:
         # the configured EOS token is terminal too, whichever file names it
         eos = [*eos, *tok_eos_ids, self._sym_id(self._cfg_eos)]
         self.eos_ids = {int(x) for x in eos if x is not None}
+        # (bos id, eos id) the template strings are derived from (None: configured); see _init_controls
+        self._derived = (
+            self.bos_id if self._cfg_bos is None else None,
+            min(self.eos_ids) if self._cfg_eos is None and self.eos_ids else None,
+        )
         self.bos_token = self._cfg_bos if self._cfg_bos is not None else self._id_text(self.bos_id)
-        self.eos_token = self._cfg_eos
-        if self.eos_token is None and self.eos_ids:
-            self.eos_token = self._id_text(min(self.eos_ids))
+        self.eos_token = self._cfg_eos if self._cfg_eos is not None else self._id_text(self._derived[1])
 
     def _sym_id(self, sym):
-        """the id of a vocabulary symbol, as token metadata names one (Transformers' convert_tokens_to_ids): an
-        added token's content, else a base-vocabulary key exactly as written (a byte-level symbol, "ĊĊ" for two
-        newlines); None when neither"""
+        """the id of a vocabulary symbol, as token metadata names one (Transformers' convert_tokens_to_ids): a
+        base-vocabulary key exactly as written (a byte-level symbol, "ĊĊ" for two newlines; an added token with the
+        same content has that id), else an added token's content; None when neither"""
         if not isinstance(sym, str) or not sym:
             return None
-        tid = self.added_special.get(sym)
-        return self.vocab.get(sym) if tid is None else tid
+        tid = self.vocab.get(sym)
+        return self.added_special.get(sym) if tid is None else tid
 
     def _sym_text(self, sym):
         """the text a byte-level base-vocabulary symbol stands for (None when it is not valid UTF-8)"""
@@ -1485,12 +1527,14 @@ class BPETokenizer:
         Protected: every added token, BOS, every EOS id and the reasoning / tool-call tokens the output parser
         reacts to, even when one of them is an ordinary, mergeable vocabulary entry (<think> in the base vocabulary
         is reachable by BPE merges from the text "<think>"), and whether or not it is also registered as an added
-        token. Template markup spells a control as its literal: an added token's content, a configured BOS / EOS
-        vocabulary symbol (Transformers registers it as an added token: {{ eos_token }} is the id), and the text
-        of a protected base-vocabulary token (a secondary EOS id included), also when the same id is an added
-        token spelled otherwise ("ĠEND" added, " END" merged). Every other character is encoded with merges into
-        any protected base-vocabulary entry refused. A protected base-vocabulary token of a single byte could not
-        be avoided, so such a tokenizer is refused."""
+        token. Template markup spells a control two ways. An added literal is matched first, like the added tokens
+        it stands for: an added token's content, or a configured BOS / EOS vocabulary symbol (Transformers registers
+        it as an added token: {{ eos_token }} is the id). An alias is the text of a protected base-vocabulary token
+        (a secondary EOS id included, also when the same id is an added token spelled otherwise: "ĠEND" added,
+        " END" merged); it is that control only where the encoding of the text around it makes it one (see
+        _trusted_split). Every other character is encoded with merges into any protected base-vocabulary entry
+        refused. A protected base-vocabulary token of a single byte could not be avoided, so such a tokenizer is
+        refused."""
         prot = set(self.added_ids) | self.special_ids | self.eos_ids | self._extra_controls
         for t in ("<think>", "</think>", "<tool_call>", "</tool_call>"):
             tid = self._text_id(t)
@@ -1498,30 +1542,30 @@ class BPETokenizer:
                 prot.add(tid)
         if self.bos_id is not None:
             prot.add(self.bos_id)
-        lits = dict(self.added_special)
+        added = dict(self.added_special)
         for sym in (self._cfg_bos, self._cfg_eos):
             tid = self._sym_id(sym)
             if tid is not None:
                 prot.add(tid)
-                lits.setdefault(sym, tid)
-        base_sym = {i: t for t, i in self.vocab.items() if i in prot}
-        base_lits = {}  # text -> protected base-vocabulary id the BPE merges make of it
-        for tid in sorted(prot):
-            if tid in base_sym:
-                t = self._sym_text(base_sym[tid])
-            elif tid in self.added_ids:
+                added.setdefault(sym, tid)
+        alias = {}  # text -> the protected base-vocabulary id the merges can make of it
+        for t, tid in self.vocab.items():
+            if tid in prot:
+                txt = self._sym_text(t)
+                if txt:
+                    alias[txt] = tid
+        # A BOS / EOS string derived from an id (none configured) must spell that id: its text when that is not
+        # another token's literal (generation EOS ĠEND is " END", unless the added token " END" is another id),
+        # else its vocabulary symbol as an added literal of its own, else nothing (as Transformers renders an
+        # unconfigured token)
+        for attr, tid in zip(("bos_token", "eos_token"), self._derived):
+            t = getattr(self, attr)
+            if tid is None or (t is not None and added.get(t, alias.get(t)) == tid):
                 continue
-            else:
-                try:
-                    t = self.id_to_bytes[tid].decode("utf-8")
-                except (KeyError, UnicodeDecodeError):
-                    continue  # no text spells it: no markup either
-            if t:
-                lits.setdefault(t, tid)
-                if tid in base_sym and lits[t] == tid:
-                    base_lits[t] = tid
-        self.control_lits = lits
-        self._base_lits = base_lits
+            sym = self.id_to_tok.get(tid)
+            setattr(self, attr, sym if sym and added.setdefault(sym, tid) == tid else None)
+        self._added_lits, self._alias_lits = added, alias
+        self.control_lits = {**alias, **added}  # every literal markup can spell a control with (added first)
         self.protected_ids = frozenset(prot)
         # every base-vocabulary entry with a protected id, added-token registration or not
         self._protected_toks = frozenset(t for t, i in self.vocab.items() if i in prot)
@@ -1531,14 +1575,16 @@ class BPETokenizer:
                     "incompatible tokenizer: control token id %d is the single byte %r, which request text could "
                     "not avoid" % (self.vocab[t], t)
                 )
-        # how the tokenizer matches each literal that is an added token's content (lstrip / rstrip / single_word)
-        self._lit_rules = {}
-        for lit, tid in lits.items():
-            r = self.added_rules.get(tid) if self.added_special.get(lit) == tid else None
-            if r and any(r):
-                self._lit_rules[lit] = r
-        srt = sorted(lits, key=len, reverse=True)
-        self.lit_re = re.compile("(" + "|".join(re.escape(x) for x in srt) + ")") if srt else None
+        # how the tokenizer matches each added literal: (lstrip, rstrip, single_word, normalized), the rules only
+        # for an added token's content; None when no literal has a rule
+        info = {}
+        for lit, tid in added.items():
+            r = self.added_rules.get(tid, ()) if self.added_special.get(lit) == tid else ()
+            info[lit] = (*(r or (False,) * 3), tid in self.added_normalized)
+        self._lit_info = info if any(any(r[:3]) for r in info.values()) else None
+        self._lit_objs = {lit: _Lit(lit, tid) for lit, tid in added.items()}
+        self.lit_re = _literal_re(added)
+        self._alias_re = _literal_re(alias)
 
     def set_chat_template(self, src):
         """Compile a chat template under provenance tracking (see _ProvenanceCodeGenerator)."""
@@ -1550,96 +1596,161 @@ class BPETokenizer:
         raise ValueError(msg)
 
     def _trusted_split(self, rendered):
-        """The rendered text as [plain, literal, plain, ..., plain]: the literals are control literals (see
-        _init_controls) that lie wholly inside a trusted span (template markup); everything else, request text
-        included, is plain."""
+        """The rendered text as [plain, literal, plain, ..., literal, plain] (each literal a _Lit: its text and
+        the control id it is). Literals lie wholly inside trusted spans (template markup). As tokenizers does,
+        the added literals are matched first, with their lstrip / rstrip / single_word rules (_token_rules); then,
+        in the plain text left, an alias is a literal where the encoding in context makes it that token
+        (_recognized: an earlier merge of "x<" leaves no </think>, a pre-tokenizer may split <think>). Everything
+        else, request text included, is plain. Linear in the length of the text."""
         text = str(rendered)
         spans = rendered.spans if type(rendered) is _Trusted else ()
-        sre = self.lit_re
-        parts, plain, pos = [], [], 0
-        for a, b in spans:
-            plain.append(text[pos:a])
-            seg = sre.split(text[a:b]) if sre else [text[a:b]]
-            plain.append(seg[0])
-            for i in range(1, len(seg), 2):
-                parts.append("".join(plain))
-                parts.append(seg[i])
-                plain = [seg[i + 1]]
+        found = []
+        if self.lit_re is not None:
+            for a, b in spans:
+                found += [(m.start(), m.end(), m.group()) for m in self.lit_re.finditer(text, a, b)]
+        parts, pos, si = [], 0, 0
+        for lo, _a, _b, hi, lit in self._token_rules(text, found):
+            si = self._plain_aliases(text, pos, lo, spans, si, parts)
+            parts.append(self._lit_objs[lit])
+            pos = hi
+        self._plain_aliases(text, pos, len(text), spans, si, parts)
+        return parts
+
+    def _plain_aliases(self, text, x, y, spans, si, parts):
+        """Append the plain text text[x:y] to parts, with the trusted aliases its encoding makes their own
+        tokens as literals; spans[si:] are the trusted spans not before x. Returns the new si."""
+        if self._alias_re is None:
+            parts.append(text[x:y])
+            return si
+        while si < len(spans) and spans[si][1] <= x:
+            si += 1
+        cands, k = [], si
+        while k < len(spans) and spans[k][0] < y:
+            a, b = spans[k]
+            it = self._alias_re.finditer(text, max(a, x), min(b, y))
+            cands += [(m.start(), m.end(), self._alias_lits[m.group()]) for m in it]
+            k += 1
+        pos = x
+        for a, b, tid in self._recognized(text, x, y, cands) if cands else ():
+            parts += (text[pos:a], _Lit(text[a:b], tid))
             pos = b
-        plain.append(text[pos:])
-        parts.append("".join(plain))
-        return self._token_rules(parts) if self._lit_rules and len(parts) > 1 else parts
+        parts.append(text[pos:y])
+        return si
+
+    def _plain_pipeline(self):
+        """(normalizer, words) as plain text is encoded: words(s) yields (byte length, ids thunk) per pre-tokenized
+        word of s. The BPE path: no normalizer, its word regex and merges."""
+
+        def words(s):
+            for m in self.word_re.finditer(s):
+                wb = m.group(0).encode("utf-8")
+                yield len(wb), functools.partial(self._bpe_word, wb)
+
+        return _identity, words
+
+    def _recognized(self, text, x, y, cands):
+        """The candidates (a, b, id), trusted alias matches in the plain text text[x:y], that the encoding of that
+        text (normalizer, pre-tokenizer, merges, in context) makes exactly that token. Byte-level positions; an
+        alias the normalizer changes, or a text that cannot be aligned, is never one."""
+        norm, words = self._plain_pipeline()
+        chunks, want, pos, nb = [], [], x, 0
+        for a, b, tid in cands:
+            pre, lit = norm(text[pos:a]), norm(text[a:b])
+            nb += len(pre.encode("utf-8", "surrogatepass"))
+            n = len(lit.encode("utf-8", "surrogatepass"))
+            chunks += (pre, lit)
+            want.append((nb, nb + n, tid) if lit == text[a:b] else None)
+            nb += n
+            pos = b
+        chunks.append(norm(text[pos:y]))
+        s = "".join(chunks)
+        if s != norm(text[x:y]):  # the normalizer does not keep the aliases' boundaries: none is recognized
+            return ()
+        starts = [w[0] for w in want if w]
+        tok = {}  # byte start -> (byte end, id) of the tokens of the words that hold a candidate
+        off, ci = 0, 0
+        for n, ids in words(s):
+            end = off + n
+            if ci < len(starts) and starts[ci] < end:
+                o = off
+                for t in ids():
+                    ln = len(self._base_tok.get(t, ""))
+                    tok[o] = (o + ln, t)
+                    o += ln
+                if o != end:
+                    return ()
+                while ci < len(starts) and starts[ci] < end:
+                    ci += 1
+            off = end
+        if off != len(s.encode("utf-8", "surrogatepass")):
+            return ()
+        return [c for c, w in zip(cands, want) if w and tok.get(w[0]) == w[1:]]
 
     def _normalizer(self):
-        """the normalizer normalized added tokens are matched after (None: none)"""
-        form = self._norm_form
-        return functools.partial(unicodedata.normalize, form) if form else None
+        """the normalizer normalized added tokens are matched after (the identity: none)"""
+        forms = self._norm_forms
+        if not forms:
+            return _identity
+        return lambda s: functools.reduce(lambda t, f: unicodedata.normalize(f, t), forms, s)
 
-    def _token_rules(self, parts):
-        """[plain, literal, ..., plain] as the tokenizer matches its added tokens: an lstrip / rstrip literal
-        consumes the whitespace before / after it (char::is_whitespace, as tokenizers' AddedVocabulary does), and a
+    def _token_rules(self, text, found):
+        """The added literals found in trusted text (a, b, literal), in order, as the tokenizer matches its added
+        tokens: [(lo, a, b, hi, literal)] for the ones it keeps, an lstrip / rstrip literal consuming the
+        whitespace [lo, a) / [b, hi) next to it (char::is_whitespace, as tokenizers' AddedVocabulary does). A
         single_word literal touching a word character is not the added token there. Like tokenizers, the
         non-normalized added tokens are matched on the raw text first; a normalized one is judged on the
-        normalized text of the piece it is in (between two matched non-normalized added tokens: NFKC makes "Ŀ"
-        "L·"). A failed single_word literal is plain text, unless the same id is the base-vocabulary entry the
-        BPE merges make of that markup (a mergeable <think>): then it stays that control, with no strip. Request
-        text is only ever made shorter or kept as text: no literal is created."""
-        rules = self._lit_rules
-        text = "".join(parts)
-        lits = self.control_lits
-        added = self.added_special
-        norm = self._normalizer()
-        n_lit = len(parts) // 2
-        span, pos = [], len(parts[0])
-        for k in range(1, len(parts), 2):
-            span.append((pos, pos + len(parts[k])))
-            pos += len(parts[k]) + len(parts[k + 1])
-        # per literal: "added" (matched as the added token), "base" (the merged base-vocabulary control), or None
-        # (plain text)
-        state = ["added" if added.get(parts[2 * j + 1]) == lits[parts[2 * j + 1]] else "base" for j in range(n_lit)]
-
-        def is_norm(j):
-            return norm is not None and lits[parts[2 * j + 1]] in self.added_normalized
-
-        def touches(left, right):
-            return bool(left) and _word_char(left[-1]) or bool(right) and _word_char(right[0])
-
-        def demote(j):
-            lit = parts[2 * j + 1]
-            state[j] = "base" if self._base_lits.get(lit) == lits[lit] else None
-
-        for j in range(n_lit):  # non-normalized: the raw text around it
-            r = rules.get(parts[2 * j + 1])
-            if r and r[2] and state[j] == "added" and not is_norm(j):
-                a, b = span[j]
-                if touches(text[a - 1 : a], text[b : b + 1]):
-                    demote(j)
-        for j in range(n_lit):  # normalized: the normalized piece around it
-            r = rules.get(parts[2 * j + 1])
-            if r and r[2] and state[j] == "added" and is_norm(j):
-                lo = max((span[i][1] for i in range(j) if state[i] == "added" and not is_norm(i)), default=0)
-                hi = min(
-                    (span[i][0] for i in range(j + 1, n_lit) if state[i] == "added" and not is_norm(i)),
-                    default=len(text),
-                )
-                a, b = span[j]
-                if touches(norm(text[lo:a]), norm(text[b:hi])):
-                    demote(j)
-        out, kept = [parts[0]], []
-        for j in range(n_lit):
-            lit, nxt = parts[2 * j + 1], parts[2 * j + 2]
-            if state[j] is None:
-                out[-1] += lit + nxt
-            else:
-                out += [lit, nxt]
-                kept.append(state[j])
-        for j, st in enumerate(kept):
-            r = rules.get(out[2 * j + 1]) if st == "added" else None
-            if r:
-                if r[0]:
-                    out[2 * j] = out[2 * j].rstrip(_RUST_WS)
-                if r[1]:
-                    out[2 * j + 2] = out[2 * j + 2].lstrip(_RUST_WS)
+        normalized text of the piece between two kept non-normalized ones (NFKC makes "Ŀ" "L·"), whether or not
+        the tokenizer has a normalizer. Every piece is normalized once (linear). A dropped literal is plain text;
+        request text is only ever made shorter or kept as text."""
+        if self._lit_info is None:
+            return [(a, a, b, b, lit) for a, b, lit in found]
+        rule = [self._lit_info[lit] for _, _, lit in found]  # (lstrip, rstrip, single_word, normalized)
+        keep = [
+            not (r[2] and not r[3] and _touches(text[a - 1 : a], text[b : b + 1])) for (a, b, _), r in zip(found, rule)
+        ]
+        if any(r[2] and r[3] for r in rule):
+            norm, lit_norm = self._normalizer(), {}
+            # each piece between two literals normalized once (pre[j]: the one before literal j), the literals'
+            # own text once per literal; a kept non-normalized token bounds the pieces
+            pre, pos = [], 0
+            for a, b, _ in found:
+                pre.append(norm(text[pos:a]))
+                pos = b
+            tail = norm(text[pos:])
+            for _, _, lit in found:
+                if lit not in lit_norm:
+                    lit_norm[lit] = norm(lit)
+            bound = [k and not r[3] for k, r in zip(keep, rule)]
+            left, last = [""] * len(found), ""
+            for j, (_, _, lit) in enumerate(found):
+                if bound[j]:
+                    last = ""
+                    continue
+                last = pre[j][-1:] or last
+                left[j] = last
+                last = lit_norm[lit][-1:] or last
+            first = tail[:1]  # the first normalized character after literal j, up to the next bound
+            for j in reversed(range(len(found))):
+                lit = found[j][2]
+                if bound[j]:
+                    first = pre[j][:1]
+                    continue
+                if rule[j][2] and rule[j][3] and _touches(left[j], first):
+                    keep[j] = False
+                first = pre[j][:1] or lit_norm[lit][:1] or first
+        kept = [(f, r) for f, r, k in zip(found, rule, keep) if k]
+        out, prev = [], 0
+        for k, ((a, b, lit), (ls, rs, _, _)) in enumerate(kept):
+            lo, hi = a, b
+            if ls:
+                while lo > prev and text[lo - 1] in _RUST_WS:
+                    lo -= 1
+            if rs:
+                nxt = kept[k + 1][0][0] if k + 1 < len(kept) else len(text)
+                while hi < nxt and text[hi] in _RUST_WS:
+                    hi += 1
+            out.append((lo, a, b, hi, lit))
+            prev = hi
         return out
 
     def _encode_text(self, text):
@@ -1656,7 +1767,7 @@ class BPETokenizer:
             if not p:
                 continue
             if i % 2:
-                ids.append(self.control_lits[p])
+                ids.append(p.tid)
             else:
                 ids.extend(self._encode_text(p))
         return ids
@@ -1669,9 +1780,7 @@ class BPETokenizer:
     def _starts_with_bos(self, parts):
         """The rendered prompt starts with BOS markup: a trusted BOS literal at offset 0 (request text that merely
         spells the BOS token is not one)."""
-        return (
-            self.bos_id is not None and len(parts) > 1 and not parts[0] and self.control_lits[parts[1]] == self.bos_id
-        )
+        return self.bos_id is not None and len(parts) > 1 and not parts[0] and parts[1].tid == self.bos_id
 
     @functools.lru_cache(maxsize=262144)  # noqa: B019 - one tokenizer per process: the cache is the point
     def _bpe_word_safe(self, wb: bytes):
@@ -1844,7 +1953,20 @@ class CheckpointTokenizer(BPETokenizer):
         if self._rust_tok is None:
             return super()._normalizer()
         n = getattr(self._rust_tok, "normalizer", None)
-        return n.normalize_str if n is not None else None
+        return n.normalize_str if n is not None else _identity
+
+    def _plain_pipeline(self):
+        """the loaded tokenizer's normalizer, pre-tokenizer and model, as _encode_plain runs them"""
+        tk = self._rust_tok
+        if tk is None or getattr(tk, "pre_tokenizer", None) is None:
+            return super()._plain_pipeline()
+        model = tk.model
+
+        def words(s):
+            for w, _ in tk.pre_tokenizer.pre_tokenize_str(s):  # byte-level words: one character per byte
+                yield len(w), functools.partial(lambda w: [t.id for t in model.tokenize(w)], w)
+
+        return self._normalizer(), words
 
     def _encode_rust_with_spans(self, text: str):
         # The Rust batch binding releases the GIL, even for one prompt.
@@ -1898,11 +2020,10 @@ class CheckpointTokenizer(BPETokenizer):
         if len(idx) != len(parts) // 2:
             return False
         get = self.id_to_bytes.__getitem__
-        lits = self.control_lits
         prev = 0
         try:
             for k, i in enumerate(idx):
-                if ids[i] != lits[parts[2 * k + 1]]:
+                if ids[i] != parts[2 * k + 1].tid:
                     return False
                 if b"".join(map(get, ids[prev:i])) != parts[2 * k].encode("utf-8", "surrogatepass"):
                     return False
@@ -1919,13 +2040,15 @@ class CheckpointTokenizer(BPETokenizer):
         trusted literals and nothing else as controls (_verified, on the ids it returns, cached or not); else each
         plain part on its own with no added-token matching and no protected id."""
         plain = "".join(parts)
-        # request text that spells a literal outright never takes the whole-text path (it could not verify)
-        ids = self.encode(plain) if self.lit_re is None or len(self.lit_re.split(plain)) == len(parts) else None
+        # request text that spells an added literal outright never takes the whole-text path (it could not verify)
+        n_added = sum(p in self._added_lits for p in parts[1::2])
+        whole = self.lit_re is None or len(self.lit_re.findall(plain)) == n_added
+        ids = self.encode(plain) if whole else None
         if ids is None or not self._verified(ids, parts):
             ids = []
             for i, p in enumerate(parts):
                 if i % 2:
-                    ids.append(self.control_lits[p])
+                    ids.append(p.tid)
                 elif p:
                     ids.extend(self._encode_plain(p))
         if add_bos and self.bos_id is not None and ids[:1] != [self.bos_id]:
@@ -2012,13 +2135,16 @@ def _chat_tool_parser(tok, req, prompt_ids):
     }
     if all(v < 0 for v in ids.values()):
         return None  # no reasoning / tool call tokens in this vocabulary: plain text
+    # the prompt ends inside reasoning when its last reasoning token opens it, whatever follows (whitespace an
+    # rstrip did not take, a prefill)
     open_think = False
-    for tid in reversed(prompt_ids[-4:]):
-        if tid == ids["think_end"] >= 0:
-            break
-        if tid == ids["think"] >= 0:
-            open_think = True
-            break
+    if ids["think"] >= 0:
+        for tid in reversed(prompt_ids):
+            if tid == ids["think_end"]:
+                break
+            if tid == ids["think"]:
+                open_think = True
+                break
     return make_tool_parser(
         ids,
         open_think,
