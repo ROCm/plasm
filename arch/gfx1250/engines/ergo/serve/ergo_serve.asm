@@ -181,6 +181,12 @@ extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_sync_all
+extern kfd_mgpu_snapshot
+extern g_ring_stalls
+extern g_ring_overruns
+extern g_mgpu_fatal
+extern radix_swa_cuts
+extern radix_swa_cut_pages
 
 ; --- Externs from http_epoll.o ---
 extern plasm_http_listen_tcp
@@ -197,6 +203,7 @@ extern plasm_sys_close
 extern kv_pool_init
 extern radix_init
 extern radix_match_prefix
+extern radix_match_prefix_swa
 extern sched_init
 extern sched_submit_req
 extern sched_build_batch
@@ -229,6 +236,29 @@ m_sv_sample_ok:     db 'ERGO-SERVE: sampling enabled (temperature/top_p/seed, k_
 m_sv_sample_warn:   db 'ERGO-SERVE WARNING: k_cb_lmhead_sample_topk_ergo.bin not loaded: every request is served GREEDY',10,0
 m_sv_cb_err:        db 'PLASM-SERVE-816B ERR: ergo_cb_init failed',10,0
 m_sv_gpu_fault:     db 'PLASM-SERVE-816B FATAL: GPU wait failed; holding process idle without teardown.',10,0
+m_sv_batch_err:     db 'PLASM-SERVE-816B ERROR: forward rejected the batch before submitting GPU work (-22); cancelling its requests. M=',0
+m_fr_head:          db 'PLASM-SERVE-816B FAILURE RECORD rc=',0
+m_fr_stage:         db ' stage=',0
+m_fr_m:             db ' M=',0
+m_fr_tiles:         db ' tiles=',0
+m_fr_lm:            db ' lm=',0
+m_fr_dec:           db ' decode_reqs=',0
+m_fr_pre:           db ' prefill_reqs=',0
+m_fr_gpu:           db 'PLASM-SERVE-816B   gpu ',0
+m_fr_q:             db ' queued=',0
+m_fr_w:             db ' sw_wptr=',0
+m_fr_k:             db ' kicked=',0
+m_fr_r:             db ' cp_read=',0
+m_fr_pw:            db ' cp_write=',0
+m_fr_sig:           db ' sync_sig=',0
+m_fr_ctr:           db 'PLASM-SERVE-816B   ring_stalls=',0
+m_fr_ovr:           db ' ring_dropped=',0
+m_fr_fatal:         db ' sticky_fatal=',0
+m_fr_cuts:          db ' radix_swa_cuts=',0
+m_fr_cutp:          db ' cut_pages=',0
+m_fr_closed:        db 'PLASM-SERVE-816B   closed client connections: ',0
+m_fr_nl:            db 10,0
+m_fr_minus:         db '-',0
 m_sv_wd_warn:       db 'PLASM-SERVE-816B WARN: CB no-progress watchdog triggered, aborting stalled slots',10,0
 
 s_fsm_path1:        db 'serving/build/k_lmhead_reduce_softcap_argmax_fsm.bin',0
@@ -319,6 +349,11 @@ sv_epfd:            resd 1
 sv_bound_port:      resw 1
 sv_stop_flag:       resd 1
 sv_gpu_fault:       resd 1
+sv_fault_rc:        resd 1          ; return code that led to sv_gpu_fault
+sv_fault_stage:     resd 1          ; 1 = forward, 2 = DFlash2 draft
+sv_batch_err_run:   resd 1          ; consecutive -22 batches
+alignb 8
+sv_fault_snap:      resq (8 * 6)    ; kfd_mgpu_snapshot output
 sv_req_counter:     resq 1
 sv_fsm_ready:       resd 1
 
@@ -389,6 +424,7 @@ sv_cb_wd_stalls:        resd 1
 alignb 8
 global sv_stat_cancelled
 sv_stat_cancelled:      resq 1          ; requests cancelled by client disconnect
+sv_stat_batch_err:      resq 1          ; batches rejected before GPU submission (-22)
 
 alignb 64
 sv_cb_full_pool:    resb KvPool_size
@@ -3036,7 +3072,7 @@ sv_cb_admit_queued:
     lea     r8,  [sv_cb_tmp_swa]
 %endif
     lea     r9,  [rsp + 0]
-    call    radix_match_prefix
+    call    radix_match_prefix_swa
 .calc_pages:
     shl     eax, KV_PAGE_SHIFT      ; hit_toks
     mov     ecx, [rbp + ConnMeta.prompt_len]
@@ -3130,6 +3166,201 @@ sv_cb_admit_queued:
     pop     r13
     pop     r12
     pop     rbp
+    pop     rbx
+    ret
+
+; sv_cb_fail_batch -> eax = 0 (the batch's requests are marked cancelled; the next step's
+; sv_cb_reap_cancelled frees them and closes their fds) or -1 after 3 such batches in a row
+; (hold, as for a GPU failure). Only for a -22 forward: no GPU work was submitted.
+sv_cb_fail_batch:
+    push    rbx
+    push    r12
+    push    r13
+    lea     rdi, [m_sv_batch_err]
+    call    muse_print_str
+    mov     edi, [sv_cb_batch + SchedBatch.M_total]
+    call    muse_print_dec
+    lea     rdi, [m_fr_nl]
+    call    muse_print_str
+    inc     qword [sv_stat_batch_err]
+    inc     dword [sv_batch_err_run]
+    cmp     dword [sv_batch_err_run], 3
+    jae     .hold
+    mov     r12d, [sv_cb_batch + SchedBatch.n_decode_reqs]
+    add     r12d, [sv_cb_batch + SchedBatch.n_prefill_reqs]
+    cmp     r12d, SCHED_MAX_REQS
+    jbe     .n_ok
+    mov     r12d, SCHED_MAX_REQS
+.n_ok:
+    xor     ebx, ebx
+.lp:
+    cmp     ebx, r12d
+    jae     .ok
+    mov     eax, [sv_cb_batch + SchedBatch.req_slots + rbx*4]
+    cmp     eax, SV_SCHED_MAX_REQS
+    jae     .next
+    imul    rax, rax, CbReqState_size
+    mov     eax, [sv_cb_req_st + rax + CbReqState.conn_idx]
+    test    eax, eax
+    js      .next
+    cmp     eax, SV_MAX_CONNS
+    jae     .next
+    imul    rax, rax, ConnMeta_size
+    mov     dword [sv_conns + rax + ConnMeta.cancel], 1
+.next:
+    inc     ebx
+    jmp     .lp
+.ok:
+    xor     eax, eax
+    jmp     .ret
+.hold:
+    mov     eax, -1
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; sv_fault_record: print what the hold needs for diagnosis (host memory only, no sync).
+sv_fault_record:
+    push    rbx
+    push    r12
+    lea     rdi, [m_fr_head]
+    call    muse_print_str
+    movsxd  rdi, dword [sv_fault_rc]
+    call    sv_print_signed
+    lea     rdi, [m_fr_stage]
+    call    muse_print_str
+    mov     edi, [sv_fault_stage]
+    call    muse_print_dec
+    lea     rdi, [m_fr_m]
+    call    muse_print_str
+    mov     edi, [sv_cb_batch + SchedBatch.M_total]
+    call    muse_print_dec
+    lea     rdi, [m_fr_tiles]
+    call    muse_print_str
+    mov     edi, [sv_cb_batch + SchedBatch.n_attn_tiles]
+    call    muse_print_dec
+    lea     rdi, [m_fr_lm]
+    call    muse_print_str
+    mov     edi, [sv_cb_batch + SchedBatch.n_lmhead_toks]
+    call    muse_print_dec
+    lea     rdi, [m_fr_dec]
+    call    muse_print_str
+    mov     edi, [sv_cb_batch + SchedBatch.n_decode_reqs]
+    call    muse_print_dec
+    lea     rdi, [m_fr_pre]
+    call    muse_print_str
+    mov     edi, [sv_cb_batch + SchedBatch.n_prefill_reqs]
+    call    muse_print_dec
+    lea     rdi, [m_fr_nl]
+    call    muse_print_str
+    lea     rdi, [sv_fault_snap]
+    call    kfd_mgpu_snapshot
+    mov     r12d, eax
+    xor     ebx, ebx
+.g_lp:
+    cmp     ebx, r12d
+    jae     .g_done
+    lea     rdi, [m_fr_gpu]
+    call    muse_print_str
+    mov     edi, ebx
+    call    muse_print_dec
+    imul    rax, rbx, 48
+    lea     rcx, [sv_fault_snap + rax]
+%macro FR_FIELD 2
+    push    rcx
+    lea     rdi, [%1]
+    call    muse_print_str
+    mov     rcx, [rsp]
+    mov     rdi, [rcx + %2]
+    call    muse_print_dec
+    pop     rcx
+%endmacro
+    FR_FIELD m_fr_q, 0
+    FR_FIELD m_fr_w, 8
+    FR_FIELD m_fr_k, 16
+    FR_FIELD m_fr_r, 24
+    FR_FIELD m_fr_pw, 32
+    push    rcx
+    lea     rdi, [m_fr_sig]
+    call    muse_print_str
+    mov     rcx, [rsp]
+    mov     rdi, [rcx + 40]
+    call    sv_print_signed
+    pop     rcx
+    lea     rdi, [m_fr_nl]
+    call    muse_print_str
+    inc     ebx
+    jmp     .g_lp
+.g_done:
+    lea     rdi, [m_fr_ctr]
+    call    muse_print_str
+    mov     rdi, [g_ring_stalls]
+    call    muse_print_dec
+    lea     rdi, [m_fr_ovr]
+    call    muse_print_str
+    mov     rdi, [g_ring_overruns]
+    call    muse_print_dec
+    lea     rdi, [m_fr_fatal]
+    call    muse_print_str
+    mov     edi, [g_mgpu_fatal]
+    call    muse_print_dec
+    lea     rdi, [m_fr_cuts]
+    call    muse_print_str
+    mov     rdi, [radix_swa_cuts]
+    call    muse_print_dec
+    lea     rdi, [m_fr_cutp]
+    call    muse_print_str
+    mov     rdi, [radix_swa_cut_pages]
+    call    muse_print_dec
+    lea     rdi, [m_fr_nl]
+    call    muse_print_str
+    pop     r12
+    pop     rbx
+    ret
+
+; sv_print_signed(rdi = i64)
+sv_print_signed:
+    test    rdi, rdi
+    jns     .pos
+    push    rdi
+    lea     rdi, [m_fr_minus]
+    call    muse_print_str
+    pop     rdi
+    neg     rdi
+.pos:
+    jmp     muse_print_dec
+
+; sv_close_all_clients: close every client fd without writing (the hold keeps no client waiting
+; on an open socket). Returns eax = number closed.
+sv_close_all_clients:
+    push    rbx
+    push    r12
+    xor     ebx, ebx
+    xor     r12d, r12d
+.lp:
+    cmp     ebx, SV_MAX_CONNS
+    jge     .done
+    imul    rax, rbx, ConnMeta_size
+    lea     rcx, [sv_conns + rax]
+    cmp     dword [rcx + ConnMeta.state], CONN_FREE
+    je      .next
+    mov     edi, [rcx + ConnMeta.fd]
+    test    edi, edi
+    js      .next
+    push    rcx
+    call    plasm_sys_close
+    pop     rcx
+    mov     dword [rcx + ConnMeta.fd], -1
+    mov     dword [rcx + ConnMeta.state], CONN_FREE
+    inc     r12d
+.next:
+    inc     ebx
+    jmp     .lp
+.done:
+    mov     eax, r12d
+    pop     r12
     pop     rbx
     ret
 
@@ -3863,7 +4094,7 @@ sv_cb_mirror_c1_prefix:
     lea     r8,  [sv_cb_tmp_swa]
 %endif
     lea     r9,  [rsp + 0]
-    call    radix_match_prefix
+    call    radix_match_prefix_swa
     mov     ecx, r13d
     shr     ecx, KV_PAGE_SHIFT      ; full_pages
     cmp     eax, ecx
@@ -4280,7 +4511,17 @@ sv_cb_run_engine:
     call    ergo_cb_forward
     PROF_HOST prof_host_end, kps_fwd
     test    eax, eax
-    js      .cb_gpu_fault
+    jns     .cb_fwd_ok
+    mov     dword [sv_fault_stage], 1
+    cmp     eax, -22                ; rejected before any GPU work: fail the batch, keep serving
+    jne     .cb_gpu_fault
+    call    sv_cb_fail_batch
+    test    eax, eax
+    jns     .cb_done
+    mov     eax, -22
+    jmp     .cb_gpu_fault           ; repeated: hold
+.cb_fwd_ok:
+    mov     dword [sv_batch_err_run], 0
 
     ; 5. Process outputs for every active request + build batched DFlash2 args
     mov     dword [rsp + 8], 0      ; n_ctx = 0
@@ -4704,7 +4945,10 @@ sv_cb_run_engine:
     PROF_HOST prof_host_end, kps_draft
     mov     qword [cb_df_overlap_fn], 0
     test    eax, eax
-    js      .cb_gpu_fault
+    jns     .df_ok
+    mov     dword [sv_fault_stage], 2
+    jmp     .cb_gpu_fault
+.df_ok:
 
     ; Copy drafted B=8 blocks back into each SchedReq.draft_toks[0..7]
     xor     r12d, r12d
@@ -4728,6 +4972,7 @@ sv_cb_run_engine:
     jmp     .cp_dr
 
 .cb_gpu_fault:
+    mov     [sv_fault_rc], eax
     mov     dword [sv_gpu_fault], 1
 .cb_done:
     add     rsp, 56
@@ -5268,6 +5513,15 @@ muse_serve_loop:
     ; Failed GPU wait/sync: do NOT re-sync, reuse buffers, or call normal teardown.
     ; Close listening fds so no new work enters, and return status 2 to hold idle.
     lea     rdi, [m_sv_gpu_fault]
+    call    muse_print_str
+    call    sv_fault_record
+    call    sv_close_all_clients
+    push    rax
+    lea     rdi, [m_fr_closed]
+    call    muse_print_str
+    pop     rdi
+    call    muse_print_dec
+    lea     rdi, [m_fr_nl]
     call    muse_print_str
     mov     edi, [sv_epfd]
     test    edi, edi

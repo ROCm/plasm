@@ -753,6 +753,8 @@ ergo_sample_hook:
     jmp     .ret
 .einval:
     call    kfd_mgpu_sync_all       ; leave no GPU work behind on error
+    test    rax, rax
+    js      .eio                    ; GPU work still pending: report a GPU failure, not -22
     mov     eax, -22
 .ret:
     add     rsp, 8

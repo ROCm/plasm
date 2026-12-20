@@ -156,6 +156,7 @@ g_dump_path:        resq 1
 g_st_bt_full:       resq 1
 g_st_bt_swa:        resq 1
 g_st_ts:            resq 4
+g_st_rc:            resd 1      ; run_selftest result: 0 ok, -22 setup, other < 0 GPU failure
 alignb 16
 g_st_args:          resb CbFwdArgs_size
 g_st_prompt:        resd ST_MAX_PROMPT
@@ -400,11 +401,14 @@ init_res_coeffs:
     jl      .gpu_lp
     call    kfd_mgpu_sync_all       ; kernargs are reused by the next layer
     test    rax, rax
-    js      .fail
+    js      .gpu_fail
     inc     r12d
     cmp     r12d, MS_N_LAYER
     jl      .lay_lp
     xor     eax, eax
+    jmp     .ret
+.gpu_fail:
+    mov     eax, -2                 ; GPU work may still be queued: caller must not tear down
     jmp     .ret
 .fail:
     mov     eax, -1
@@ -632,6 +636,7 @@ run_selftest:
     ret
 
 .fwd_err:
+    mov     [g_st_rc], eax
     neg     eax
     push    rax
     lea     rdi, [msg_st_err]
@@ -642,10 +647,12 @@ run_selftest:
     call    muse_print_str
     jmp     .ret
 .done:
+    mov     dword [g_st_rc], 0
     lea     rdi, [msg_st_done]
     call    muse_print_str
     jmp     .ret
 .fail:
+    mov     dword [g_st_rc], -22
 .ret:
     add     rsp, 8
     pop     r15
@@ -892,6 +899,8 @@ _start:
     jns     .res_ok
     lea     rdi, [msg_res_err]
     call    muse_print_str
+    cmp     eax, -2
+    je      .gpu_hold               ; failed sync: no teardown of busy queues
     call    kfd_mgpu_fini
     mov     edi, 3
     jmp     .exit
@@ -914,6 +923,17 @@ _start:
     cmp     dword [g_selftest], 0
     je      .chk_serve
     call    run_selftest
+    mov     eax, [g_st_rc]
+    test    eax, eax
+    jz      .st_ok
+    cmp     eax, -22
+    je      .st_bad                 ; setup / validation failure: no GPU work pending
+    jmp     .gpu_hold               ; GPU failure: hold without teardown
+.st_bad:
+    call    kfd_mgpu_fini
+    mov     edi, 5
+    jmp     .exit
+.st_ok:
     call    kfd_mgpu_fini
     xor     edi, edi
     jmp     .exit
@@ -928,6 +948,7 @@ _start:
     jz      .drain_ok
     cmp     eax, 1
     je      .serve_err
+.gpu_hold:
     lea     rdi, [msg_serve_hold]
     call    muse_print_str
     sub     rsp, 16
