@@ -5074,9 +5074,10 @@ def proxy_tests(ctx):
     def t_proxy_registration_batches():
         """P0: each registration batch follows tokenizers' add_tokens. A token equal to one registered before the
         batch is skipped, so a decoder entry that makes </think> single_word holds against a later entry restoring
-        its serialized rules; and a special token keeps the normalization of its first registration whatever its
-        decoder entry says (fullwidth "<|im_end|>" is the EOS under NFKC): the BPE path matches the checkpoint's
-        prompt ids, request text never makes a control, and a token matched both normalized and not is refused"""
+        its serialized rules: the BPE path matches the checkpoint's prompt ids, request text never makes a control.
+        A token registered both normalized and not under a normalizer is refused on both paths: tokenizers matches
+        a special one as first registered, its serialization (and Transformers 5) as last (see
+        t_proxy_bpe_norm_history)"""
         # a re-registration in one batch: the first new rules stand
         d = hf_dir("batch_sw", real=True)
         with open(os.path.join(d, "tokenizer.json")) as f:
@@ -5096,28 +5097,17 @@ def proxy_tests(ctx):
             assert think_end not in tk.chat_ids(req), (label, tk.chat_ids(req))
             reasoning_kept(label, tk, req)
         same_prompts(comparable(tks), chat([{"role": "user", "content": "x"}], tools=TOOLS))
-        # a special token's normalization is its first registration's: <|im_end|> stays normalized under NFKC
-        for content, bpe_ok in (("<|im_end|>", True), ("</think>", False)):
-            d = hf_dir("batch_nz_%d" % bpe_ok, real=True, nfkc=True)
+        # a token registered normalized, then not, under NFKC: tokenizers matches it as first registered (a special
+        # one) or both ways (</think>, not special), its serialized form - and so the checkpoint's offsets copy and
+        # Transformers 5 - as last registered: refused on both paths
+        for content, what in (("<|im_end|>", "registered both normalized and not"), ("</think>", "matched both")):
+            d = hf_dir("batch_nz_%d" % len(content), real=True, nfkc=True)
             write_json(d, "tokenizer_config.json", {
                 "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
                 "added_tokens_decoder": {"300": dec_entry(content, content == "<|im_end|>")},
             })  # fmt: skip
             history_refused(d, content)  # (the checkpoint path: its offsets copy matches as last registered)
-            if not bpe_ok:
-                bpe_refuses(d, "matched both normalized and not")
-                continue
-            tk = op.BPETokenizer(d)
-            tid = tk.added_special[content]
-            assert tid in tk.added_normalized, tk.added_normalized
-            n = tk.chat_ids(chat([{"role": "user", "content": "x"}])).count(tid)  # the markup's
-            hf = hf_loaded(d) if have_hf() and tf4() else None  # (Transformers' own prompt ids)
-            fw = content.replace("<", "\uff1c")
-            for pl in (content, fw, "a" + fw + "b", "x \uff21"):
-                req = chat([{"role": "user", "content": pl}])
-                assert tk.chat_ids(req).count(tid) == n, (pl, tk.chat_ids(req))
-                if hf is not None and pl == "x \uff21":  # (Transformers itself: the request spells no control)
-                    assert tk.chat_ids(req) == hf_ref(hf, req), (pl, tk.chat_ids(req), hf_ref(hf, req))
+            bpe_refuses(d, what)
 
     def t_proxy_gapped_serialized_ids():
         """P1: serialized added-token ids with a gap do not survive loading (tokenizers numbers the added tokens in
@@ -5610,16 +5600,25 @@ def proxy_tests(ctx):
 
     def t_proxy_additional_special_markup():
         """P1: the special tokens a template sees are markup, list items too: {{ additional_special_tokens[0] }}
-        naming <think> is the <think> id - reasoning open - on both paths, as Transformers encodes it (Transformers
-        5's special_tokens_map has no additional_special_tokens: the BPE path's, Transformers 4's, is checked)"""
+        naming <think> is the <think> id - reasoning open - as Transformers 4 encodes it (Transformers 5's
+        special_tokens_map has no additional_special_tokens, so the BPE path, which cannot know the running
+        Transformers, refuses a template reading it: see t_proxy_v4_only_variables)"""
         d = hf_dir("ast", real=True)
         write_json(d, "tokenizer_config.json", {
             "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
             "additional_special_tokens": ["<think>", "</think>"],
         })  # fmt: skip
+        src = "{{ messages[0].content }}{{ additional_special_tokens[0] }}"
         tks = [(label, tk) for label, tk in both_paths(d) if "additional_special_tokens" in tk._special_tokens()]
+        try:
+            op.BPETokenizer(d).set_chat_template(src)
+        except ValueError as e:
+            assert "for the BPE path" in str(e) and "reads additional_special_tokens" in str(e), e
+        else:
+            raise AssertionError("the BPE path accepted a template reading additional_special_tokens")
+        tks = [(label, tk) for label, tk in tks if label != "bpe"]
         for label, tk in tks:
-            set_template(label, tk, "{{ messages[0].content }}{{ additional_special_tokens[0] }}")
+            set_template(label, tk, src)
             req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
             assert tk.chat_ids(req) == [120, tok_ids(tk, "<think>")], (label, tk.chat_ids(req))
             reasoning_kept(label, tk, req)
@@ -6123,14 +6122,6 @@ def proxy_tests(ctx):
         else:
             raise AssertionError("a registration history the offsets copy cannot follow was accepted: %s" % d)
 
-    def hf_loaded(d):
-        """Transformers' own tokenizer for d, as hf_ref reads it"""
-        import types
-
-        import transformers
-
-        return types.SimpleNamespace(hf=transformers.AutoTokenizer.from_pretrained(d, local_files_only=True))
-
     def t_proxy_additional_conflict():
         """P0: additional_special_tokens that Transformers 4 and 5 read differently across tokenizer_config.json and
         special_tokens_map.json - a list there and null here (5.x keeps the list: a mergeable <image> is a control;
@@ -6294,6 +6285,187 @@ def proxy_tests(ctx):
                     else:
                         raise AssertionError("%s accepted %s %s" % (make.__name__, fname, text))
 
+    # ---------------------------------------------------------------------------------- fifteenth review
+
+    def checkpoint_refuses(d, what):
+        """the checkpoint path refuses d (a ValueError naming what) under the installed Transformers"""
+        if not have_hf():
+            return
+        try:
+            op.CheckpointTokenizer(d)
+        except ValueError as e:
+            assert "incompatible tokenizer" in str(e) and what in str(e), (d, e)
+        else:
+            raise AssertionError("the checkpoint path accepted %s" % d)
+
+    def t_proxy_inactive_registrations():
+        """P0: only what Transformers registers counts as registered before its special tokens: an unselected
+        versioned tokenizer file (tokenizer.99.0.0.json in fast_tokenizer_files) listing <a>, or an
+        added_tokens.json entry for <a> that a tokenizer.json added token at the same id overwrites, does not hide
+        that Transformers 4 numbers the new <a> before the model-specific <img> and 5.x after it: refused on the
+        BPE path and on Transformers 4's fallback, as without them; under Transformers 5 <img> takes the first new
+        id. Inactive metadata Transformers never reads - added_tokens [null], other normalization flags - is no
+        reason to refuse a checkpoint Transformers loads (P2)."""
+        cfg = {
+            "tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>", "additional_special_tokens": ["<a>"],
+            "extra_special_tokens": {"image_token": "<img>"},
+        }  # fmt: skip
+        for name in ("versioned", "added_json"):
+            d = hf_dir("inact_" + name, real=True)
+            if name == "versioned":
+                with open(os.path.join(d, "tokenizer.json")) as f:
+                    tj = json.load(f)
+                tj["added_tokens"].append({**tj["added_tokens"][-1], "id": 300, "content": "<a>", "special": True})
+                write_json(d, "tokenizer.99.0.0.json", tj)
+                write_json(d, "tokenizer_config.json", {**cfg, "fast_tokenizer_files": ["tokenizer.99.0.0.json"]})
+                bpe_refuses(d, "fast_tokenizer_files")
+            else:
+                write_json(d, "tokenizer_config.json", cfg)
+                with open(os.path.join(d, "tokenizer.json")) as f:
+                    taken = tok_ids_json(json.load(f), "<|im_end|>")  # (overwritten by tokenizer.json's entry)
+                write_json(d, "added_tokens.json", {"<a>": taken})
+                bpe_refuses(d, "Transformers 5 gives in the order")
+            if not have_hf():
+                continue
+            if tf4():
+                checkpoint_refuses(d, "Transformers 5 gives in the order")
+                continue
+            tk = op.CheckpointTokenizer(d)
+            assert tk.added_special["<img>"] < tk.added_special["<a>"], (name, tk.added_special)
+            req = chat([{"role": "user", "content": "x"}])
+            assert tk.chat_ids(req) == hf_ref(tk, req), (name, tk.chat_ids(req), hf_ref(tk, req))
+            ids = tk.chat_ids(chat([{"role": "user", "content": "<a><img>"}]))  # (request text: never a control)
+            assert not {tk.added_special["<a>"], tk.added_special["<img>"]} & set(ids), (name, ids)
+        for i, inactive in enumerate(("null", "flags")):
+            d = hf_dir("inact_p2_%d" % i, real=True, nfkc=True)
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                tj = json.load(f)
+            if inactive == "null":
+                tj["added_tokens"] = [None]
+            else:
+                for a in tj["added_tokens"]:
+                    a["normalized"] = not a["normalized"]
+            write_json(d, "tokenizer.99.0.0.json", tj)
+            write_json(d, "tokenizer_config.json", {
+                "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
+                "fast_tokenizer_files": ["tokenizer.99.0.0.json"],
+            })  # fmt: skip
+            bpe_refuses(d, "fast_tokenizer_files")
+            if have_hf():
+                tk = op.CheckpointTokenizer(d)
+                req = chat([{"role": "user", "content": "x"}])
+                assert tk.chat_ids(req) == hf_ref(tk, req), (inactive, tk.chat_ids(req), hf_ref(tk, req))
+
+    def t_proxy_accent_boundary():
+        """P1: a request combining accent after trusted mergeable <think> markup (ID 261: a base-vocabulary entry
+        the merges make) that normalization does not compose with ">" leaves the markup a control - NFC or NFKC,
+        "<think>" or (NFKC) "＜think＞" - Transformers' prompt ids, reasoning open, both parsers, streaming and not;
+        an accent that does compose into trusted text ("e" + U+0301: é) still is not markup"""
+        for form, mk in (("NFC", "<think>"), ("NFKC", "<think>"), ("NFKC", "\uff1cthink\uff1e")):
+            d = hf_dir("acc_%s_%d" % (form, len(mk.encode())), real=True, mergeable=True)
+            edit_tj(d, lambda tj, f=form: tj.update(normalizer={"type": f}))
+            if not have_hf():
+                continue
+            tk = op.CheckpointTokenizer(d)
+            set_template("real", tk, mk + "{{ messages[0].content }}")
+            for q in ("x", "\u0301x", "\u0301"):
+                req = chat([{"role": "user", "content": q}], tools=TOOLS)
+                ids, ref = tk.chat_ids(req), hf_ref(tk, req)
+                assert ids == ref and ids[0] == tk.vocab["<think>"] == 261, (form, mk, q, ids, ref)
+                reasoning_kept("real", tk, req)
+            set_template("real", tk, "e{{ messages[0].content }}" + mk)
+            req = chat([{"role": "user", "content": "\u0301"}], tools=TOOLS)
+            ids = tk.chat_ids(req)
+            assert ids[-1] == 261 and ids[:-1] == tk._encode_plain("e\u0301"), (form, mk, ids)
+
+    def t_proxy_v4_only_variables():
+        """P1: a template variable only Transformers 4 binds - additional_special_tokens, which 5.x's
+        special_tokens_map omits - read by a chat template (tool_use.jinja appending additional_special_tokens[0],
+        "</think>", after a default ending in <think>) is refused on the BPE path and on Transformers 4's
+        TokenizersBackend fallback, never a prompt that closes the reasoning 5.x leaves open; under Transformers 5
+        the prompt is its own, reasoning open, both parsers, streaming and not"""
+        d = hf_dir("v4only", real=True)
+        edit_tj(d, lambda tj: [a.update(special=True) for a in tj["added_tokens"] if a["content"] == "</think>"])
+        write_json(d, "tokenizer_config.json", {
+            "tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>", "additional_special_tokens": ["</think>"],
+        })  # fmt: skip
+        write_template(d, "{{ messages[0].content }}<think>")
+        os.makedirs(os.path.join(d, "additional_chat_templates"))
+        with open(os.path.join(d, "additional_chat_templates", "tool_use.jinja"), "w") as f:
+            f.write("{{ messages[0].content }}<think>{% if additional_special_tokens %}"
+                    "{{ additional_special_tokens[0] }}{% endif %}")  # fmt: skip
+        v5_only_refused(d, "reads additional_special_tokens")
+        if have_hf() and not tf4():
+            tk = op.CheckpointTokenizer(d)
+            req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+            ref = input_ids(tk.hf.apply_chat_template(req["messages"], tools=TOOLS, tokenize=True,
+                                                      add_generation_prompt=True))  # fmt: skip
+            assert tk.chat_ids(req) == ref == [120, tok_ids(tk, "<think>")], (tk.chat_ids(req), ref)
+            reasoning_kept("real", tk, req)
+
+    def t_proxy_bpe_norm_history():
+        """P1: under NFKC, a special <think> registered not normalized in tokenizer.json and normalized in
+        added_tokens_decoder (tokenizers matches it as first registered, its serialization says otherwise, 5.x
+        matches "＜think＞") is refused on the BPE path - never ordinary bytes for trusted "＜think＞" - as on the
+        checkpoint path; the same flags in both files are accepted"""
+        for name, last in (("drift", True), ("same", False)):
+            d = hf_dir("bnh_" + name, real=True, nfkc=True)
+            edit_tj(d, lambda tj: [a.update(special=True, normalized=False) for a in tj["added_tokens"]
+                                   if a["content"] == "<think>"])  # fmt: skip
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                tid = tok_ids_json(json.load(f), "<think>")
+            write_json(d, "tokenizer_config.json", {
+                "tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>",
+                "added_tokens_decoder": {str(tid): dec_entry("<think>", normalized=last)},
+            })  # fmt: skip
+            if last:
+                bpe_refuses(d, "registered both normalized and not")
+                history_refused(d, "<think>")
+                continue
+            for label, tk in comparable(both_paths(d)):
+                set_template(label, tk, "{{ messages[0].content }}\uff1cthink\uff1e")
+                req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+                assert tid not in tk.chat_ids(req), (label, tk.chat_ids(req))
+                assert label != "real" or tk.chat_ids(req) == hf_ref(tk, req), (label, tk.chat_ids(req))
+
+    def t_proxy_file_template():
+        """P1: Transformers keys additional_chat_templates/file.jinja as its default template (chat_template_file):
+        it replaces chat_template.jinja on both paths - its <think> rendered, reasoning open - as in Transformers,
+        with and without tools"""
+        d = hf_dir("tpl_file", real=True)
+        write_template(d, "{{ messages[0].content }}")
+        os.makedirs(os.path.join(d, "additional_chat_templates"))
+        with open(os.path.join(d, "additional_chat_templates", "file.jinja"), "w") as f:
+            f.write("{{ messages[0].content }}<think>")
+        tks = both_paths(d)
+        for label, tk in tks:
+            think = tok_ids(tk, "<think>")
+            for tools in (TOOLS, None):
+                req = chat([{"role": "user", "content": "x"}], **({"tools": tools} if tools else {}))
+                assert tk.chat_ids(req) == [120, think], (label, tools is None, tk.chat_ids(req))
+                if label == "real":
+                    ref = tk.hf.apply_chat_template(req["messages"], tools=tools, tokenize=True,
+                                                    add_generation_prompt=True)  # fmt: skip
+                    assert input_ids(ref) == [120, think], (label, tools is None, ref)
+            reasoning_kept(label, tk, chat([{"role": "user", "content": "x"}], tools=TOOLS))
+
+    def t_proxy_template_list_names():
+        """P2: a list-form chat_template entry whose name is not a string ({"name": [], ...}) is refused with a
+        ValueError on the BPE path, and on the checkpoint path (Transformers cannot load it)"""
+        d = hf_dir("tpl_list_name", real=True)
+        os.remove(os.path.join(d, "chat_template.jinja"))
+        write_json(d, "tokenizer_config.json", {
+            "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
+            "chat_template": [{"name": [], "template": "hello"}],
+        })  # fmt: skip
+        for make in (op.BPETokenizer, op.CheckpointTokenizer) if have_hf() else (op.BPETokenizer,):
+            try:
+                make(d)
+            except ValueError as e:
+                assert "incompatible tokenizer" in str(e), e
+            else:
+                raise AssertionError("%s accepted a chat template named []" % make.__name__)
+
     return [
         t_proxy_native_parity,
         t_proxy_native_floats,
@@ -6362,6 +6534,12 @@ def proxy_tests(ctx):
         t_proxy_unnormalized_alias,
         t_proxy_template_sources,
         t_proxy_malformed_metadata,
+        t_proxy_inactive_registrations,
+        t_proxy_accent_boundary,
+        t_proxy_v4_only_variables,
+        t_proxy_bpe_norm_history,
+        t_proxy_file_template,
+        t_proxy_template_list_names,
         t_proxy_reasoning_options,
         proxy_suite(False),
         proxy_suite(True),

@@ -1576,10 +1576,11 @@ class _ProvenanceSandbox(_ProvenanceMixin, ImmutableSandboxedEnvironment):
         return None if f is None else (lambda *a, **kw: str(f(*a, **kw)))
 
 
-def _compile_chat_template(src, raise_exc, hf, hidden=frozenset()):
+def _compile_chat_template(src, raise_exc, hf, hidden=None):
     """A chat template under provenance tracking. hf: Transformers' apply_chat_template environment (immutable
     sandbox, trim_blocks and lstrip_blocks); otherwise the proxy's historical BPE-path settings. A template reading
-    a variable of hidden (special tokens only Transformers 5 binds: see BPETokenizer._check_v5) is refused."""
+    a variable of hidden ({name: the only Transformers major version binding it}: special tokens one version binds
+    and the other does not, see BPETokenizer._check_v5) is refused."""
     exts = [_GenerationExtension, "jinja2.ext.loopcontrols"]  # generation blocks: HF training-only markup
     if hf:
         env = _ProvenanceSandbox(trim_blocks=True, lstrip_blocks=True, extensions=exts)
@@ -1594,11 +1595,14 @@ def _compile_chat_template(src, raise_exc, hf, hidden=frozenset()):
         ast = env.parse(src)
         globs, env.globals = env.globals, {}
         try:
-            used = sorted(jinja2.meta.find_undeclared_variables(ast) & hidden)
+            used = sorted(jinja2.meta.find_undeclared_variables(ast) & set(hidden))
         finally:
             env.globals = globs
         if used:
-            raise ValueError("its chat template reads %s, which only Transformers 5 binds" % ", ".join(used))
+            raise ValueError(
+                "its chat template reads %s"
+                % ", ".join("%s, which only Transformers %d binds" % (k, hidden[k]) for k in used)
+            )
     return env.from_string(src)
 
 
@@ -1832,13 +1836,18 @@ def _v5_sources(tcfg, smap):
 def _chat_templates(model_dir, tcfg):
     """The chat template Transformers loads: chat_template.jinja (default) and additional_chat_templates/*.jinja
     (named by file), which replace tokenizer_config.json's chat_template - a source, a {name: source} mapping or
-    a list of {"name", "template"} - as one source when there is only a default, else {name: source}; None for
-    none"""
+    a list of {"name", "template"} (each name and source a string, else ValueError) - as one source when there is
+    only a default, else {name: source}; None for none. Transformers keys the default file chat_template_file and
+    each named one chat_template_<name>, so additional_chat_templates/file.jinja takes chat_template.jinja's place
+    (the default, chat_template.jinja unread), as a named "default" replaces it."""
     found = {}
     path = os.path.join(model_dir, "chat_template.jinja")
     extra = os.path.join(model_dir, "additional_chat_templates")
     names = sorted(os.listdir(extra)) if os.path.isdir(extra) else ()
     named = [(n[:-6], os.path.join(extra, n)) for n in names if n.endswith(".jinja") and not n.startswith(".")]
+    if os.path.isfile(os.path.join(extra, "file.jinja")):
+        path = os.path.join(extra, "file.jinja")
+    named = [(n, p) for n, p in named if n != "file"]
     for name, p in [("default", path), *named]:  # (a named "default" replaces chat_template.jinja, as there)
         if os.path.isfile(p):
             with open(p, "r", encoding="utf-8") as f:
@@ -1847,7 +1856,7 @@ def _chat_templates(model_dir, tcfg):
         return found["default"] if list(found) == ["default"] else found
     tpl = tcfg.get("chat_template")
     if isinstance(tpl, list):
-        if not all(isinstance(t, dict) and "name" in t and "template" in t for t in tpl):
+        if not all(isinstance(t, dict) and isinstance(t.get("name"), str) and "template" in t for t in tpl):
             raise ValueError("incompatible tokenizer: malformed chat_template list in tokenizer_config.json")
         tpl = {t["name"]: t["template"] for t in tpl}
     return tpl if isinstance(tpl, (str, dict)) else None
@@ -1855,31 +1864,70 @@ def _chat_templates(model_dir, tcfg):
 
 def _file_registrations(model_dir, tcfg):
     """(registrations, contents): the added tokens a checkpoint's files register before Transformers' special
-    tokens - each serialized tokenizer's (tokenizer.json, and any other file tokenizer_config.json may select), then
-    tokenizer_config.json's added_tokens_decoder entries - as _AT, and the contents of those and of
-    added_tokens.json's entries (read without an added_tokens_decoder; their flags are derived, not given)"""
-    names = ["tokenizer.json"]
-    files = tcfg.get("fast_tokenizer_files")
-    for f in [tcfg.get("tokenizer_file"), *(files if isinstance(files, list) else ())]:
-        if isinstance(f, str) and f == os.path.basename(f) and f not in names:
-            names.append(f)
-    entries = []
-    for name in names:
-        if os.path.isfile(os.path.join(model_dir, name)):
-            added = _load_json_opt(os.path.join(model_dir, name)).get("added_tokens")
-            entries += [{"special": True, **it} for it in (added if isinstance(added, list) else ())]
-    dec = tcfg.get("added_tokens_decoder")
-    entries += dec.values() if isinstance(dec, dict) else ()
-    regs = [_AT.of(it) for it in entries if isinstance(it, dict) and isinstance(it.get("content"), str)]
+    tokens, as the installed Transformers reads them - the serialized tokenizer it loads (tokenizer.json, the
+    fast_tokenizer_files entry it selects for its version or, under Transformers 4, tokenizer_config.json's
+    tokenizer_file), then tokenizer_config.json's added_tokens_decoder entries or, without one, the legacy decoder
+    (added_tokens.json's entries, overwritten id by id by the version-selected file's added tokens) - as _AT, and
+    the contents of those registrations (added_tokens.json's surviving entries too: their flags are derived, not
+    given). A file Transformers does not load, or a decoder entry it overwrites, registers nothing. ValueError for
+    a malformed entry."""
+    import transformers
+    from transformers.tokenization_utils_base import get_fast_tokenizer_file
+
+    def malformed(what):
+        return ValueError("incompatible tokenizer: malformed %s" % what)
+
+    chosen = "tokenizer.json"
+    if "fast_tokenizer_files" in tcfg:
+        try:
+            chosen = get_fast_tokenizer_file(tcfg["fast_tokenizer_files"])
+        except (TypeError, ValueError):  # (Transformers fails to load it)
+            raise malformed("fast_tokenizer_files in tokenizer_config.json") from None
+    selected = loaded = os.path.join(model_dir, chosen)
+    tf = tcfg.get("tokenizer_file")
+    if isinstance(tf, str) and not hasattr(transformers, "TokenizersBackend"):
+        loaded = tf  # (Transformers 4 opens it as given; 5.x ignores it)
+
+    def serialized(path):
+        if not os.path.isfile(path):
+            return []
+        items = _load_json_opt(path).get("added_tokens")
+        if items is None:
+            return []
+        if not isinstance(items, list) or not all(isinstance(it, dict) and isinstance(it.get("content"), str)
+                                                  for it in items):  # fmt: skip
+            raise malformed("added_tokens in %s" % os.path.basename(path))
+        return items
+
+    def reg(it, special=None):
+        return _AT.of({k: v for k, v in it.items() if k != "id"}, special)
+
+    regs = [reg(it, bool(it.get("special", True))) for it in serialized(loaded)]
     contents = {r.content for r in regs}
-    if not isinstance(dec, dict):
-        contents.update(_load_json_opt(os.path.join(model_dir, "added_tokens.json")))
+    if "added_tokens_decoder" in tcfg:
+        dec = tcfg["added_tokens_decoder"]
+        if not isinstance(dec, dict) or not all(isinstance(v, dict) and isinstance(v.get("content"), str)
+                                                for v in dec.values()):  # fmt: skip
+            raise malformed("added_tokens_decoder in tokenizer_config.json")
+        regs += [reg(v) for v in dec.values()]
+    else:  # Transformers' legacy decoder: a later entry at the same id replaces an earlier one
+        legacy = {}
+        try:
+            for c, idx in _load_json_opt(os.path.join(model_dir, "added_tokens.json")).items():
+                legacy[idx] = (c, None)
+            for it in serialized(selected):
+                legacy[it.get("id")] = (it["content"], reg(it))
+        except TypeError:  # (an unhashable id: Transformers fails to load it)
+            raise malformed("added token id") from None
+        regs += [at for _, at in legacy.values() if at is not None]
+        contents.update(c for c, _ in legacy.values())
+    contents.update(r.content for r in regs)
     return regs, contents
 
 
 class BPETokenizer:
     _reconciles = False  # the token tables are final once read (CheckpointTokenizer: after reconciliation)
-    _v5_hidden = frozenset()  # template variables only Transformers 5 binds (see _check_v5)
+    _v5_hidden = None  # {template variable: the only Transformers major version binding it} (see _check_v5)
 
     def __init__(self, model_dir: str, data=None):
         """data: the serialized tokenizer (CheckpointTokenizer: the one Transformers loaded; None: tokenizer.json)"""
@@ -1927,7 +1975,7 @@ class BPETokenizer:
         self._cfg_bos = self._cfg_eos = None
         self._special_map = {}  # the special tokens the chat template sees (Transformers' special_tokens_map)
         self._top_added = -1  # the largest added id so far (tokenizers numbers a new added token after it)
-        self._special_set, self._listed = set(), {}  # (see _add_tokens)
+        self._special_set, self._listed, self._nz_hist = set(), {}, {}  # (see _add_tokens)
         self._trie = ([], [])  # tokenizers' special and added token lists, in order (see _add_tokens)
         # split_special_tokens: tokenizers drops a special token's match, its text plain (CheckpointTokenizer only)
         self._split_special = False
@@ -2109,6 +2157,12 @@ class BPETokenizer:
                     "incompatible tokenizer for the BPE path: added token %r is matched both normalized and not; "
                     "use --hf-tokenizer" % c
                 )
+            if self._norm_cfg is not None and len(self._nz_hist[c]) > 1:
+                raise ValueError(
+                    "incompatible tokenizer for the BPE path: added token %r is registered both normalized and not "
+                    "under a normalizer (tokenizers matches it as first registered, its serialized form as last); "
+                    "not supported (with --hf-tokenizer neither)" % c
+                )
             (self.added_normalized.add if True in self._listed[c] else self.added_normalized.discard)(tid)
         self._special_map = {
             k: [str(t) for t in v] if isinstance(v, list) else str(v) for k, v in specials.items() if v
@@ -2124,13 +2178,15 @@ class BPETokenizer:
         """ValueError (the reason) unless Transformers 5's special tokens (_v5_sources: named, extra) change nothing
         here: every name it binds is bound to the same token here - or, unbound here (a template variable 5.x
         alone has), never read by a chat template (_v5_hidden, see _compile_chat_template), unless it is BOS / EOS,
-        whose ids it sets - and every registration is one tokenizers skips (its content already registered with
+        whose ids it sets; a name bound here (Transformers 4's special_tokens_map) and not by 5.x - its
+        additional_special_tokens, which 5.x's special_tokens_map omits - is never read by a chat template either
+        - and every registration is one tokenizers skips (its content already registered with
         exactly those flags), so the tables are 5.x's as well. before: the added contents registered when the
         special tokens are; the ones 5.x names that are neither (nor base vocabulary) take new ids in its order -
         standard names, other names, extra special tokens - which must be their order here (Transformers 4 puts
         additional_special_tokens before other names)."""
         named, extra = regs
-        ours, hidden, adds = self._special_tokens(), set(), list(extra)
+        ours, hidden, adds = self._special_tokens(), {}, list(extra)
         for k, v in named.items():
             have = ours.get(k)
             if have == str(v):
@@ -2139,9 +2195,10 @@ class BPETokenizer:
             elif have is not None or k in ("bos_token", "eos_token"):
                 raise ValueError("Transformers 5 binds its %s to %r, not %r as here" % (k, str(v), have))
             else:
-                hidden.add(k)
+                hidden[k] = 5
             adds.append(v)
-        self._v5_hidden = frozenset(hidden)
+        hidden.update((k, 4) for k in ours if k not in named and k not in _SPECIAL_KEYS)  # (Transformers 4's alone)
+        self._v5_hidden = hidden
         for v in adds:
             c = str(v)
             want = v._replace(special=True) if isinstance(v, _AT) else _AT(c, False, False, False, False, True)
@@ -2164,8 +2221,10 @@ class BPETokenizer:
         new id, after the largest added id when that is not below the base vocabulary's size (else that size) at the
         batch's start. _listed records, per content, the normalized flags
         tokenizers matches it with: its first special registration's, and every later non-special one's; _trie the
-        special and added lists those come from (tokenizers' matching order: of equal spellings, the first wins)."""
+        special and added lists those come from (tokenizers' matching order: of equal spellings, the first wins);
+        _nz_hist every normalized flag each content is registered with."""
         for t in tokens:
+            self._nz_hist.setdefault(t.content, set()).add(t.normalized)
             if t.special and t.content and t.content not in self._special_set:
                 self._special_set.add(t.content)
                 self._listed.setdefault(t.content, set()).add(t.normalized)
@@ -2466,7 +2525,7 @@ class BPETokenizer:
 
     def _compile(self, src):
         """src compiled with provenance in Transformers' environment; refused (ValueError) when it reads a template
-        variable only Transformers 5 binds (_check_v5)"""
+        variable only one of Transformers 4 and 5 binds (_check_v5)"""
         try:
             return _compile_chat_template(src, self._raise_exc, hf=True, hidden=self._v5_hidden)
         except ValueError as e:
@@ -2815,7 +2874,7 @@ class CheckpointTokenizer(BPETokenizer):
                 raise ValueError("incompatible tokenizer: %s; %s" % (e, _OLD_TRANSFORMERS)) from None
             tpl = getattr(self.hf, "chat_template", None)
             for src in (*(tpl.values() if isinstance(tpl, dict) else [tpl]), self.chat_src):
-                if isinstance(src, str):  # (refused when it reads a variable only Transformers 5 binds)
+                if isinstance(src, str):  # (refused when it reads a variable only one of 4.x and 5.x binds)
                     self._compile(src)
         max_added = max((len(k) for k in self.added_special), default=32)
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
@@ -3133,14 +3192,29 @@ class CheckpointTokenizer(BPETokenizer):
         def stable(p):
             return p in (x, y) or self._norm_forms == () or self._norm_forms is not None and _norm_stable(text[p])
 
+        def folds(p):  # whether normalization joins characters across the boundary before text[p]
+            if stable(p):
+                return False
+            if self._norm_forms is None:  # (an unknown normalizer: assume it does)
+                return True
+            s, e = p - 1, p + 1
+            while s > x and not stable(s):
+                s -= 1
+            while e < y and not stable(e):
+                e += 1
+            nf = _norm_fn(self._norm_forms)
+            return nf(text[s:e]) != nf(text[s:p]) + nf(text[p:e])
+
         def markup(i):  # a predicted literal, or the tokenizer's own token made of trusted characters only
             a, b = off(i)
             if pred.get((a, b)) == got[i]:
                 return True
-            while a > x and not stable(a):  # the characters normalization may have folded into it
-                a -= 1
-            while b < y and not stable(b):
-                b += 1
+            if folds(a):  # the characters normalization folded into it (a request accent NFC composed into it)
+                while a > x and not stable(a):
+                    a -= 1
+            if folds(b):
+                while b < y and not stable(b):
+                    b += 1
             k = bisect.bisect_right(starts, a) - 1
             return a < b and k >= 0 and spans[k][1] >= b
 
