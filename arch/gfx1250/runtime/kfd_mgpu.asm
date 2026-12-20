@@ -52,6 +52,13 @@ default rel
 %define MGPU_AQL_RING_SIZE      (MGPU_AQL_RING_PKTS * 64) ; 0x40000 (256 KiB)
 %define MGPU_AQL_RING_ALLOC     (MGPU_AQL_RING_SIZE * 2)  ; 0x80000 (512 KiB, KFD_MEM_AQL_QUEUE 2x wrap)
 %define MGPU_AQL_RING_MASK      (MGPU_AQL_RING_PKTS - 1)
+%ifndef MGPU_RING_HEADROOM
+%define MGPU_RING_HEADROOM      16                      ; keep this many slots between wptr and the CP's read index
+%endif
+%define MGPU_RING_SPIN_MAX      (1 << 28)               ; reserve wait bound (pause iterations), then proceed + count
+%define MGPU_SYNC_TIMEOUT_NS    30000000000             ; kfd_mgpu_sync_all wall-clock timeout (30 s)
+%define MGPU_SYS_clock_gettime  228
+%define MGPU_CLOCK_MONOTONIC    1
 %define MGPU_EOP_SIZE           4096                    ; 4 KiB EOP (exact BO == arg match)
 %define MGPU_CWSR_DEF_SZ        29388800                ; gfx1250 DPX default per-XCC CWSR
 %define MGPU_CTL_DEF_SZ         28672                   ; gfx1250 DPX default ctl_stack_size
@@ -119,7 +126,9 @@ struc GpuCtx
     .ib_max_dw:     resd 1      ; +0x98 (max IB capacity in dwords; 16 dws = 1 AQL pkt)
     .ib_dw_count:   resd 1      ; +0x9C (recorded dwords in IB = n_pkts * 16)
     .ib_rec_mode:   resd 1      ; +0xA0 (1 = redirect enqueue* into IB, 0 = live ring)
-    ._pad:          resb (256 - 0xA4)
+    ._pad0:         resd 1      ; +0xA4
+    .rd_cache:      resq 1      ; +0xA8 (last read_dispatch_id seen; ring backpressure)
+    ._pad:          resb (256 - 0xB0)
 endstruc
 
 section .rodata
@@ -181,6 +190,12 @@ kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (d
 kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
 alignb 8
 kp_clk_args:        resq 5              ; kfd_ioctl_get_clock_counters_args
+alignb 8
+g_mgpu_ts:          resq 2              ; struct timespec for mgpu_now_ns
+g_sync_deadline:    resq 1              ; kfd_mgpu_sync_all wall-clock deadline (ns)
+global g_ring_stalls, g_ring_overruns
+g_ring_stalls:      resq 1              ; times an enqueue waited for ring space
+g_ring_overruns:    resq 1              ; times the wait gave up (packet written over an unread slot)
 
 section .data
 align 4
@@ -730,6 +745,7 @@ kfd_mgpu_init:
     mov qword [rbx + AMD_SIG_VALUE],0
 
     mov qword [rbp + GpuCtx.wptr_val],0
+    mov qword [rbp + GpuCtx.rd_cache],0
     mov qword [rbp + GpuCtx.last_kick_wptr],0
     mov qword [rbp + GpuCtx.last_desc_va],0
     mov dword [rbp + GpuCtx.last_lds],0xFFFFFFFF
@@ -982,16 +998,18 @@ kfd_mgpu_alloc_vram_p2p:
 
 ; ----------------------------------------------------------------------------
 ; kfd_mgpu_alloc_shared(rdi = size) -> rax = va (coherent exec GTT mapped to ALL GPUs!)
-; Includes +4096 B zeroed guard padding to prevent gfx1250 I-cache prefetcher
-; page faults past s_endpgm on kernel .bin allocations.
+; Includes +32 KiB zeroed guard padding: the gfx1250 instruction prefetcher reads
+; past s_endpgm (a 4 KiB guard faulted at code + 20 KiB on 12-17), and each
+; allocation sits alone in a 64 KiB VA slot, so the space after a small kernel
+; image is unmapped.
 ; ----------------------------------------------------------------------------
 kfd_mgpu_alloc_shared:
     push rbx
     push r12
     sub rsp,16
 
-    ; Page-align (size + 4096) for gfx1250 I-cache prefetcher guard page
-    add rdi,8191
+    ; Page-align (size + 32 KiB) for the gfx1250 instruction prefetcher guard
+    add rdi,32768 + 4095
     and rdi,-4096
     mov r12,rdi
 
@@ -1150,6 +1168,7 @@ kfd_mgpu_enqueue:
     jne .ib_target
 
     mov r10,[rbp + GpuCtx.wptr_val]
+    call mgpu_ring_reserve      ; slot r10 must be free (CP read past it)
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6                   ; slot * 64
@@ -1332,6 +1351,7 @@ kfd_mgpu_enqueue_ib:
     jne .prof_copy
 
 .copy_lp:
+    call mgpu_ring_reserve
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -1390,6 +1410,7 @@ kfd_mgpu_enqueue_ib:
     mov r13,rsi
     mov r14d,edx
 .prof_copy_lp:
+    call mgpu_ring_reserve
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -1576,6 +1597,92 @@ kfd_mgpu_kick_all:
     ret
 
 ; ----------------------------------------------------------------------------
+; mgpu_now_ns -> rax = CLOCK_MONOTONIC in ns. Preserves every other register.
+; ----------------------------------------------------------------------------
+mgpu_now_ns:
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r11
+    mov eax,MGPU_SYS_clock_gettime
+    mov edi,MGPU_CLOCK_MONOTONIC
+    lea rsi,[g_mgpu_ts]
+    syscall
+    mov rax,[g_mgpu_ts]
+    imul rax,rax,1000000000
+    add rax,[g_mgpu_ts + 8]
+    pop r11
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    ret
+
+; ----------------------------------------------------------------------------
+; mgpu_ring_reserve(rbp = &g_gpus[gpu], r10 = index of the packet about to be
+; written) -> waits until the CP has read far enough that slot r10 & MASK holds
+; no unread packet. The enqueue paths never checked: a step that queued more than
+; MGPU_AQL_RING_PKTS packets ahead of the CP overwrote live packets. Fast path:
+; one compare against a cached read index. Slow path: refresh it from
+; amd_queue_t.read_dispatch_id, kick this GPU's already-written packets (the CP
+; cannot drain packets it was not told about) and wait. Gives up after
+; MGPU_RING_SPIN_MAX pauses (counted in g_ring_overruns; the old behaviour).
+; Preserves every register.
+; ----------------------------------------------------------------------------
+mgpu_ring_reserve:
+    push rax
+    mov rax,r10
+    sub rax,[rbp + GpuCtx.rd_cache]
+    cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
+    jb .fast
+    push rcx
+    push rdx
+    push r11
+    mov rdx,[rbp + GpuCtx.va_ptrs]
+    mov rdx,[rdx + AMD_Q_READ_DISP_ID]
+    mov [rbp + GpuCtx.rd_cache],rdx
+    mov rax,r10
+    sub rax,rdx
+    cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
+    jb .out
+    inc qword [g_ring_stalls]
+    ; kick the packets already written on this GPU
+    mov rcx,[rbp + GpuCtx.wptr_val]
+    cmp rcx,[rbp + GpuCtx.last_kick_wptr]
+    je .wait
+    mov rdx,[rbp + GpuCtx.va_ptrs]
+    mov [rdx + AMD_Q_WRITE_DISP_ID],rcx
+    sfence
+    mov [rbp + GpuCtx.last_kick_wptr],rcx
+    lea r11,[rcx - 1]
+    mov rdx,[rbp + GpuCtx.doorbell_ptr]
+    mov [rdx],r11
+    sfence
+.wait:
+    mov ecx,MGPU_RING_SPIN_MAX
+.spin:
+    pause
+    mov rdx,[rbp + GpuCtx.va_ptrs]
+    mov rdx,[rdx + AMD_Q_READ_DISP_ID]
+    mov rax,r10
+    sub rax,rdx
+    cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
+    jb .seen
+    dec ecx
+    jnz .spin
+    inc qword [g_ring_overruns]
+.seen:
+    mov [rbp + GpuCtx.rd_cache],rdx
+.out:
+    pop r11
+    pop rdx
+    pop rcx
+.fast:
+    pop rax
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_sync_all -> appends AQL BARRIER_AND(SYSTEM) with completion_signal
 ; on all GPUs, kicks doorbells, polls sig->value == 0
 ; ----------------------------------------------------------------------------
@@ -1599,6 +1706,7 @@ kfd_mgpu_sync_all:
 
     ; Append 64-byte HSA_PACKET_TYPE_BARRIER_AND (type=3, bar=1, SYS/SYS)
     mov r10,[rbp + GpuCtx.wptr_val]
+    call mgpu_ring_reserve
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -1626,7 +1734,12 @@ kfd_mgpu_sync_all:
     call kfd_mgpu_kick_all
     PROF_HOST prof_host_begin, kp_n_wait
 
-    ; Wait for all GPUs to decrement amd_signal_t.value from 1 -> 0
+    ; Wait for all GPUs to decrement amd_signal_t.value from 1 -> 0, at most
+    ; MGPU_SYNC_TIMEOUT_NS of wall-clock time (a fixed pause count varied 5-20 s with CPU)
+    call mgpu_now_ns
+    mov rdx,MGPU_SYNC_TIMEOUT_NS
+    add rax,rdx
+    mov [g_sync_deadline],rax
     xor r12d,r12d
 .wait_gpu:
     cmp r12d,[g_n_gpus]
@@ -1636,13 +1749,17 @@ kfd_mgpu_sync_all:
     lea rbp,[g_gpus]
     add rbp,rax
     mov rbx,[rbp + GpuCtx.va_sig]
-    mov rcx,500000000
+.spin_outer:
+    mov ecx,65536
 .spin:
     cmp qword [rbx + AMD_SIG_VALUE],0
     je .next_gpu
     pause
-    dec rcx
+    dec ecx
     jnz .spin
+    call mgpu_now_ns
+    cmp rax,[g_sync_deadline]
+    jb .spin_outer
     mov rax,-1
     jmp .ret
 .next_gpu:

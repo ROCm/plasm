@@ -335,7 +335,7 @@ init_res_coeffs:
     push    r13
     push    r14
     push    r15
-    ; kernel image in coherent GTT (+4096 B guard added by kfd_mgpu_alloc_shared)
+    ; kernel image in coherent GTT (+32 KiB guard added by kfd_mgpu_alloc_shared)
     mov     rdi, (bin_init_res_end - bin_init_res)
     call    kfd_mgpu_alloc_shared
     test    rax, rax
