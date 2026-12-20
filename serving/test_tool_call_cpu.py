@@ -5895,6 +5895,195 @@ def proxy_tests(ctx):
         print("  rejected intervals: 4000 msgs %.1f ms, 32000 msgs %.1f ms" % (1e3 * times[4000], 1e3 * times[32000]))
         assert times[32000] < 13 * times[4000] + 0.05, times
 
+    # ---------------------------------------------------------------------------------- thirteenth review
+
+    def v5_only_refused(d, what):
+        """the BPE path refuses the directory (with --hf-tokenizer guidance), and so does the checkpoint path under
+        Transformers 4 (its TokenizersBackend fallback); what: part of both reasons"""
+        bpe_refuses(d, what)
+        if have_hf() and tf4():
+            try:
+                op.CheckpointTokenizer(d)
+            except ValueError as e:
+                assert "incompatible tokenizer" in str(e) and what in str(e) and "Transformers 5" in str(e), (d, e)
+            else:
+                raise AssertionError("Transformers 4 accepted a layout only 5.x reads: %s" % d)
+
+    def t_proxy_v5_conflicting_metadata():
+        """P0: Transformers 5 reads tokenizer_config.json's model-specific tokens before special_tokens_map.json's
+        legacy entries, so a name the two files bind to different tokens (image_token: a mergeable <image>, then
+        <|im_end|>), or an extra_special_tokens list in both, is refused on the BPE path and on Transformers 4's
+        fallback - never <image> an ordinary token there; under Transformers 5 <image> is protected and request
+        text spelling it never makes it, both parsers, streaming and not"""
+        layouts = {
+            "name": ({"image_token": "<image>", "extra_special_tokens": ["<|im_end|>"]}, {"image_token": "<|im_end|>"},
+                     "image_token, bound to both"),
+            "list": ({"extra_special_tokens": ["<|im_end|>"]}, {"extra_special_tokens": ["<image>"]}, "in both"),
+        }  # fmt: skip
+        for name, (tcfg, smap, what) in layouts.items():
+            d = hf_dir("v5c_" + name, real=True, mergeable=["<image>"])
+            write_json(d, "tokenizer_config.json", {
+                "tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>", **tcfg,
+            })  # fmt: skip
+            write_json(d, "special_tokens_map.json", smap)
+            v5_only_refused(d, what)
+            if not have_hf() or tf4():
+                continue
+            tk = op.CheckpointTokenizer(d)
+            tid = tk.vocab["<image>"]
+            assert tid in tk.protected_ids, (name, tid)
+            req = chat([{"role": "user", "content": "<image>"}], tools=TOOLS)
+            ids = tk.chat_ids(req)
+            assert tid not in ids, (name, ids)
+            backend_gets("real", tk, req, ids)
+
+    def special_think(d):
+        """<think> registered as Transformers 5 registers a named special token (special, not normalized)"""
+        edit_tj(d, lambda tj: [a.update(special=True) for a in tj["added_tokens"] if a["content"] == "<think>"])
+
+    def t_proxy_v5_named_bindings():
+        """P0 / P1: a name Transformers 5 binds is bound to the same token on the BPE path and Transformers 4's
+        fallback, or refused there: model_specific_special_tokens naming a registered <eos2> eos_token (5.x's EOS,
+        data after it a backend error there) is refused, beside a top-level eos_token or not; a reasoning_token naming the registered <think>, top-level
+        or model-specific, which only 5.x's chat template sees, is refused wherever a chat template reads it (at
+        load, or when set) and accepted where none does; under Transformers 5 {{ reasoning_token }} is <think>,
+        reasoning open, both parsers, streaming and not"""
+        base = {"tokenizer_class": "TokenizersBackend", "eos_token": "<|im_end|>"}
+        for top, what in ((base, "eos_token, bound to both"), ({"tokenizer_class": "TokenizersBackend"}, "binds its")):
+            d = hf_dir("v5n_eos_%d" % len(top), real=True)
+            add_added(d, "<eos2>")
+            write_json(d, "tokenizer_config.json", {
+                **top, "extra_special_tokens": ["<|im_end|>"], "model_specific_special_tokens": {"eos_token": "<eos2>"},
+            })  # fmt: skip
+            v5_only_refused(d, what)
+            if have_hf() and not tf4():
+                tk = op.CheckpointTokenizer(d)
+                eos2 = tk.added_special["<eos2>"]
+                assert eos2 in tk.eos_ids, tk.eos_ids
+                post_eos_rejected("real", tk, eos2)
+        uses = "{{ messages[0].content }}{{ reasoning_token }}"
+        forms = ({"reasoning_token": "<think>"}, {"model_specific_special_tokens": {"reasoning_token": "<think>"}})
+        for i, form in enumerate(forms):
+            d = hf_dir("v5n_rt_%d" % i, real=True)
+            special_think(d)
+            write_json(d, "tokenizer_config.json", {**base, **form})
+            tks = both_paths(d)  # (the fixture's own template does not read it)
+            for label, tk in tks:
+                if label == "bpe" or tf4():
+                    try:
+                        tk.set_chat_template(uses)
+                    except ValueError as e:
+                        assert "reasoning_token" in str(e) and "Transformers 5" in str(e), (label, e)
+                    else:
+                        raise AssertionError("%s accepted a template reading reasoning_token" % label)
+                    continue
+                set_template(label, tk, uses)
+                req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+                think = tok_ids(tk, "<think>")
+                assert tk.chat_ids(req) == hf_ref(tk, req) == [120, think], (tk.chat_ids(req), hf_ref(tk, req))
+                reasoning_kept(label, tk, req)
+            write_template(d, uses)
+            v5_only_refused(d, "reads reasoning_token")
+
+    def t_proxy_offsets_drift():
+        """P1: a </think> registered special and not normalized in tokenizer.json, then normalized in
+        added_tokens_decoder (NFKC), keeps its first registration's matching in the loaded tokenizer, not in a copy
+        rebuilt from its serialization: trusted markup "＜/think＞" is the ordinary tokens the loaded tokenizer
+        makes of it, never a </think> the copy (or the reported flags) would predict - Transformers' prompt ids,
+        reasoning still open, both parsers, streaming and not"""
+        if not have_hf():
+            print("SKIP real Transformers checks for offsets-copy drift: transformers is not installed")
+            return
+        d = hf_dir("drift", real=True, nfkc=True)
+        edit_tj(d, lambda tj: [a.update(special=True, normalized=False) for a in tj["added_tokens"]
+                               if a["content"] == "</think>"])  # fmt: skip
+        with open(os.path.join(d, "tokenizer.json")) as f:
+            tid = tok_ids_json(json.load(f), "</think>")
+        write_json(d, "tokenizer_config.json", {
+            "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
+            "added_tokens_decoder": {str(tid): dec_entry("</think>", normalized=True)},
+        })  # fmt: skip
+        tk = op.CheckpointTokenizer(d)
+        set_template("real", tk, "{{ messages[0].content }}<think>x\uff1c/think\uff1e")
+        req = chat([{"role": "user", "content": "q"}], tools=TOOLS)
+        ids, ref = tk.chat_ids(req), hf_ref(tk, req)
+        assert ids == ref, (ids, ref)
+        if tid not in ref:  # (the drift reproduced: the loaded tokenizer keeps the markup ordinary text)
+            assert tk._offsets_tok.encode("\uff1c/think\uff1e").ids == [tid], "the copy no longer drifts"
+            reasoning_kept("real", tk, req)
+
+    def t_proxy_mergeable_containment():
+        """P1: an added token whose match can take request text together with part of a mergeable <think>'s markup
+        is refused on the checkpoint path however it does: containing the whole marker with more ("x<think>\n",
+        "x<think>z"), through its normalized spelling (a non-normalized "x\uff1c" before NFKC markup "\uff1cthink\uff1e"), or
+        beside a <think> also registered with a conditional match (single_word, or special with
+        split_special_tokens) - the BPE path refuses the mergeable control already - never reasoning promoted to a
+        tool call"""
+        cases = [
+            ("cw", "x<think>\n", {}),
+            ("cz", "x<think>z", {}),
+            ("nf", "x\uff1c", {"nfkc": True}),
+            ("sw", "x<", {"overlap": True, "rules": {"<think>": {"single_word": True}}}),
+            ("ss", "x<", {"overlap": True, "rules": {"<think>": {"special": True}},
+                          "tcfg": {"split_special_tokens": True}}),
+        ]  # fmt: skip
+        for name, extra, kw in cases:
+            d = hf_dir("mxc_" + name, real=True, mergeable=True, **kw)
+            add_added(d, extra, special=False)
+            try:
+                op.BPETokenizer(d)
+            except ValueError as e:
+                assert "for the BPE path" in str(e) and "--hf-tokenizer" in str(e), (name, e)
+            else:
+                raise AssertionError("the BPE path accepted a mergeable control: %s" % name)
+            if not have_hf():
+                continue
+            try:
+                op.CheckpointTokenizer(d)
+            except ValueError as e:
+                assert "part of control token" in str(e) and repr(extra) in str(e), (name, e)
+            else:
+                raise AssertionError("an added token running into mergeable markup was accepted: %s" % name)
+
+    def t_proxy_init_controls_linear():
+        """perf: control discovery is linear in the ordinary-vocabulary aliases and the added tokens: 1,000
+        registered byte-level symbols ("\u0120q00000!", whose alias " q00000!" is not their added spelling) take
+        about 8 times as long as 125 (not 64), well under 50 ms"""
+        if not have_hf():
+            print("SKIP real Transformers checks for control-discovery timing: transformers is not installed")
+            return
+        times = {}
+        for n in (125, 1000):
+            syms = ["\u0120q%05d!" % i for i in range(n)]
+            d = hf_dir("ctl_lin_%d" % n, real=True, mergeable=syms)
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                vocab = json.load(f)["model"]["vocab"]
+            add_tokens(d, [(t, vocab[t], True) for t in syms])
+            tk = op.CheckpointTokenizer(d)
+            assert all(vocab[t] in tk.protected_ids for t in syms) and tk._exact_markup(), n
+            times[n] = sorted(timed(tk._init_controls) for _ in range(3))[1]
+        print("  control discovery: 125 aliases %.1f ms, 1000 aliases %.1f ms" % (1e3 * times[125], 1e3 * times[1000]))
+        assert times[1000] < 16 * times[125] + 0.005 and times[1000] < 0.05, times
+
+    def t_proxy_load_refusals():
+        """P2: a tokenizer Transformers fails to load is refused cleanly (a ValueError) - fast_tokenizer_files null
+        on the BPE path too (with --hf-tokenizer guidance), and a tokenizer_padding naming only its pad_token
+        (a KeyError inside Transformers 5; Transformers 5's padding on the BPE path and 4.x's fallback)"""
+        d = hf_dir("lr_null", real=True, tcfg={"fast_tokenizer_files": None})
+        bpe_refuses(d, "fast_tokenizer_files")
+        pad = {"tokenizer_padding": {"pad_token": "<|endoftext|>"}}
+        d2 = hf_dir("lr_pad", real=True, tcfg={"tokenizer_class": "TokenizersBackend", **pad})
+        bpe_refuses(d2, "tokenizer_padding")
+        if not have_hf():
+            return
+        for dd in (d, d2):
+            try:
+                op.CheckpointTokenizer(dd)
+            except ValueError as e:
+                assert "incompatible tokenizer" in str(e), (dd, e)
+            else:
+                raise AssertionError("Transformers loaded %s" % dd)
+
     return [
         t_proxy_native_parity,
         t_proxy_native_floats,
@@ -5952,6 +6141,12 @@ def proxy_tests(ctx):
         t_proxy_single_word_linear,
         t_proxy_registration_linear,
         t_proxy_rejected_interval_linear,
+        t_proxy_v5_conflicting_metadata,
+        t_proxy_v5_named_bindings,
+        t_proxy_offsets_drift,
+        t_proxy_mergeable_containment,
+        t_proxy_init_controls_linear,
+        t_proxy_load_refusals,
         t_proxy_reasoning_options,
         proxy_suite(False),
         proxy_suite(True),
