@@ -1,0 +1,44 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+ROOT := ../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -Ikernels/
+BUILD := build_ktest
+OBJDUMP ?= $(shell if [ -x /opt/rocm/llvm/bin/llvm-objdump ]; then echo /opt/rocm/llvm/bin/llvm-objdump; elif [ -x /usr/lib/llvm-21/bin/llvm-objdump ]; then echo /usr/lib/llvm-21/bin/llvm-objdump; else which llvm-objdump; fi)
+
+KERNELS := k_m5_exl3_k12 k_m5_moe_w1_k6 k_m5_moe_w2_k7 \
+           k_m5_i8w32_lmhead k_m5_lmhead_argmax_reduce k_m5_bf16_gemv
+
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS)) $(BUILD)/k_m5_exl3_k12_crelu2.bin
+
+.PHONY: all verify clean
+
+all: $(BUILD)/test_exl3_kernels
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/k_m5_exl3_k12_crelu2.bin: kernels/k_m5_exl3_k12.asm kernels/exl3_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -DFUSE_CRELU2 -f bin $< -o $@
+
+$(BUILD)/%.bin: kernels/%.asm kernels/exl3_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/test_exl3_kernels.o: test_exl3_kernels.asm $(KERNEL_BINS) $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/test_exl3_kernels: $(BUILD)/test_exl3_kernels.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+verify: $(KERNEL_BINS) $(BUILD)/test_exl3_kernels
+	@for b in $(KERNEL_BINS); do \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump $(OBJDUMP) --skip-desc 256 $$b | tail -n 1 || exit 1; \
+	done
+	! readelf -lW $(BUILD)/test_exl3_kernels | grep -q INTERP
+	readelf -lW $(BUILD)/test_exl3_kernels | grep GNU_STACK
+
+clean:
+	rm -rf $(BUILD)

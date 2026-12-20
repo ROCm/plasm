@@ -5,13 +5,15 @@
 # SPDX-License-Identifier: MIT
 
 """plasm_openai.py: Unified OpenAI-compatible HTTP front for Plasm persistent serve engines
-(Qwen4-35B-A3B and Muse Glimmer 1.5 30B; both SERVE_STDIN and concurrent SERVE_CB).
+(Qwen4-35B-A3B, Muse Glimmer 1.5 30B, and Mistral-5-Nano; SERVE_STDIN and concurrent SERVE_CB).
 Python stdlib only.
 
-Model selection (--arch auto|qwen4|muse-glimmer, default auto):
-  Peeks general.architecture in --gguf:
-    - 'muse-glimmer' -> Muse Glimmer profile (GPT-4o BPE tokenizer, ATEM template, reasoning/content split)
-    - otherwise      -> Qwen4 profile (tokref.py tokenizer via --udata, Qwen4 ChatML template)
+Model selection (--arch auto|qwen4|muse-glimmer|mistral5-nano, default auto):
+  - If --tekken is set, or no --gguf is set and --model-dir / PLASM_MODEL_DIR has params.json + tekken.json:
+      -> Mistral-5-Nano profile (Tekken v15 tokenizer, [INST]/[THINK]/[CALL_ARGS] chat + tool parser)
+  - Otherwise peeks general.architecture in --gguf:
+      - 'muse-glimmer' -> Muse Glimmer profile (GPT-4o BPE tokenizer, ATEM template, reasoning/content split)
+      - otherwise      -> Qwen4 profile (tokref.py tokenizer via --udata, Qwen4 ChatML template)
 
 Usage:
   # Qwen4 (backwards compatible with plasm-qwen4.service):
@@ -21,6 +23,10 @@ Usage:
   # Muse Glimmer 1.5 30B (auto-detected from GGUF, no --udata needed):
   plasm_openai.py --engine build/muse_glimmer_kfd_cb --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \\
                   --model-dir ~/plasm-work/models [--host 127.0.0.1] [--port 18565]
+
+  # Mistral-5-Nano (auto-detected from params.json + tekken.json in --model-dir / PLASM_MODEL_DIR):
+  plasm_openai.py --engine B/mistral5_nano/build/mistral5_nano_kfd --model-dir /path/to/model \\
+                  [--host 127.0.0.1] [--port 18566] [--model-id mistral5-nano-plasm]
 
 Endpoints (OpenAI-compatible, no custom routes):
   GET  /health
@@ -51,9 +57,34 @@ TOKDIR = os.path.join(HERE, "..", "..", "..", "gfx1201", "tests", "tok")
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
+import mistral5_profile
 import muse_glimmer_profile as mgp
 
 SYSTEM_OFF = "Reasoning effort is set to off."
+ARCH_MISTRAL5 = "mistral5-nano"
+
+
+def _is_mistral5_dir(path):
+    return bool(
+        path
+        and os.path.isdir(path)
+        and os.path.isfile(os.path.join(path, "params.json"))
+        and os.path.isfile(os.path.join(path, "tekken.json"))
+    )
+
+
+def resolve_tekken_path(tekken="", model_dir="", env=None):
+    env = os.environ if env is None else env
+    env_dir = env.get("PLASM_MODEL_DIR", "")
+    if tekken:
+        return os.path.join(tekken, "tekken.json") if os.path.isdir(tekken) else tekken
+    for d in (model_dir, env_dir):
+        if _is_mistral5_dir(d):
+            return os.path.join(d, "tekken.json")
+    for d in (model_dir, env_dir):
+        if d and os.path.isfile(os.path.join(d, "tekken.json")):
+            return os.path.join(d, "tekken.json")
+    raise SystemExit("mistral5-nano requires --tekken or a --model-dir/PLASM_MODEL_DIR containing tekken.json")
 
 
 class BadRequest(Exception):
@@ -381,10 +412,24 @@ class Engine:
             if kind == "end":
                 return
 
-    def generate(self, ids, max_new):
+    def generate(self, ids, max_new, sampling=None):
         """Yields ('tok', id) per token, then ('end', stats dict). Caller holds self.lock."""
         try:
-            self.p.stdin.write(struct.pack("<II", len(ids), max_new) + array.array("I", ids).tobytes())
+            if sampling is not None and sampling.get("temperature", 0.0) > 0.0:
+                hdr = struct.pack(
+                    "<IIIIffII",
+                    0xFFFFFFFF,
+                    3,
+                    len(ids),
+                    max_new,
+                    sampling["temperature"],
+                    sampling["top_p"],
+                    sampling["top_k"],
+                    sampling["seed"] & 0xFFFFFFFF,
+                )
+            else:
+                hdr = struct.pack("<II", len(ids), max_new)
+            self.p.stdin.write(hdr + array.array("I", ids).tobytes())
             self.p.stdin.flush()
         except BrokenPipeError:
             self.restart()
@@ -437,14 +482,23 @@ class Engine:
         self.start()
 
 
-def resolve_arch(arch_arg, gguf_path, model_id):
-    if arch_arg in ("qwen4", "muse-glimmer"):
+def resolve_arch(arch_arg, gguf_path, model_id, tekken="", model_dir="", env=None):
+    if arch_arg in ("qwen4", "muse-glimmer", ARCH_MISTRAL5):
         return arch_arg
-    g_arch = mgp.detect_gguf_arch(gguf_path).lower()
-    if g_arch.startswith("muse"):
-        return "muse-glimmer"
-    if g_arch:
-        return "qwen4"
+    if tekken:
+        return ARCH_MISTRAL5
+    env = os.environ if env is None else env
+    if not gguf_path:
+        if _is_mistral5_dir(model_dir) or _is_mistral5_dir(env.get("PLASM_MODEL_DIR", "")):
+            return ARCH_MISTRAL5
+        if model_id and "mistral5" in model_id.lower():
+            return ARCH_MISTRAL5
+    if gguf_path:
+        g_arch = mgp.detect_gguf_arch(gguf_path).lower()
+        if g_arch.startswith("muse"):
+            return "muse-glimmer"
+        if g_arch:
+            return "qwen4"
     if model_id and "muse" in model_id.lower():
         return "muse-glimmer"
     return "qwen4"
@@ -473,15 +527,24 @@ def build_arg_parser(env=None):
     env = os.environ if env is None else env
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
-    ap.add_argument("--gguf", required=True, help="GGUF file with tokenizer metadata (shard 1 for sharded models)")
+    ap.add_argument(
+        "--gguf",
+        default="",
+        help="GGUF file with tokenizer metadata (required for qwen4/muse-glimmer; unused for mistral5-nano)",
+    )
+    ap.add_argument(
+        "--tekken",
+        default="",
+        help="path to tekken.json or directory containing it (mistral5-nano)",
+    )
     ap.add_argument(
         "--udata", default="", help="llama.cpp src/unicode-data.cpp (required for qwen4; unused for muse-glimmer)"
     )
     ap.add_argument(
         "--arch",
         default="auto",
-        choices=("auto", "qwen4", "muse-glimmer"),
-        help="model profile (default: auto from GGUF)",
+        choices=("auto", "qwen4", "muse-glimmer", ARCH_MISTRAL5),
+        help="model profile (default: auto from GGUF or params.json + tekken.json)",
     )
     ap.add_argument("--model-dir", default=env.get("PLASM_MODEL_DIR", ""))
     ap.add_argument("--host", default="127.0.0.1")
@@ -515,10 +578,32 @@ def build_arg_parser(env=None):
 class App:
     def __init__(self, a):
         self.a = a
-        self.arch = resolve_arch(a.arch, a.gguf, a.model_id)
+        self.arch = resolve_arch(
+            a.arch,
+            getattr(a, "gguf", ""),
+            a.model_id,
+            tekken=getattr(a, "tekken", ""),
+            model_dir=getattr(a, "model_dir", ""),
+        )
         if not a.model_id:
-            a.model_id = "muse-glimmer-1.5-30b-plasm" if self.arch == "muse-glimmer" else "qwen4-35b-a3b-plasm"
-        if self.arch == "muse-glimmer":
+            if self.arch == ARCH_MISTRAL5:
+                a.model_id = "mistral5-nano-plasm"
+            elif self.arch == "muse-glimmer":
+                a.model_id = "muse-glimmer-1.5-30b-plasm"
+            else:
+                a.model_id = "qwen4-35b-a3b-plasm"
+        if self.arch == ARCH_MISTRAL5:
+            t0 = time.monotonic()
+            self.tekken_path = resolve_tekken_path(getattr(a, "tekken", ""), getattr(a, "model_dir", ""))
+            self.vocab = mistral5_profile.TekkenTokenizer(self.tekken_path)
+            print(
+                "loaded mistral5-nano tekken vocab (%d tokens) in %.2f s" % (self.vocab.n_vocab, time.monotonic() - t0),
+                file=sys.stderr,
+                flush=True,
+            )
+        elif self.arch == "muse-glimmer":
+            if not a.gguf:
+                raise SystemExit("--gguf is required when serving muse-glimmer models")
             t0 = time.monotonic()
             self.vocab = mgp.MuseTokenizer(a.gguf)
             print(
@@ -527,8 +612,8 @@ class App:
                 flush=True,
             )
         else:
-            if not a.udata:
-                raise SystemExit("--udata is required when serving qwen4 models")
+            if not a.gguf or not a.udata:
+                raise SystemExit("--gguf and --udata are required when serving qwen4 models")
             self.vocab = Vocab(a.gguf, a.udata)
         wmma_i8_mode = resolve_wmma_i8_mode(getattr(a, "wmma_i8_mode", None))
         kv8_mode = resolve_kv8_mode(getattr(a, "kv8", None))
@@ -539,26 +624,46 @@ class App:
             wmma_i8=wmma_i8_mode,
             kv8=kv8_mode,
         )
+        self._req_seq = 0
+        self._req_seq_lock = threading.Lock()
 
-    def make_parser(self, chat):
+    def _next_req_id(self):
+        lock = getattr(self, "_req_seq_lock", None)
+        if lock is None:
+            return 1
+        with lock:
+            self._req_seq += 1
+            return self._req_seq
+
+    def make_parser(self, chat, req_id=0):
+        if self.arch == ARCH_MISTRAL5:
+            return mistral5_profile.Mistral5StreamParser(self.vocab, req_id=req_id, is_chat=chat)
         if self.arch == "muse-glimmer" and chat:
             return mgp.AtemStreamParser(self.vocab)
         return PlainTokenParser(self.vocab)
 
     def prepare(self, body, chat):
         if chat:
-            if self.arch == "muse-glimmer":
+            if self.arch == ARCH_MISTRAL5:
+                ids = mistral5_profile.render_mistral5_chat_ids(
+                    self.vocab,
+                    body.get("messages"),
+                    tools=body.get("tools"),
+                    bad_req_cls=BadRequest,
+                )
+            elif self.arch == "muse-glimmer":
                 effort = body.get("reasoning_effort", "xhigh")
                 text = mgp.render_muse_chat(body.get("messages"), reasoning_effort=effort, bad_req_cls=BadRequest)
+                ids = self.vocab.encode(text)
             else:
                 if body.get("tools"):
                     raise BadRequest("tools are not supported")
                 text = render_chat_qwen4(body.get("messages"))
-            ids = self.vocab.encode(text)
+                ids = self.vocab.encode(text)
         else:
             prompt = body.get("prompt")
             if isinstance(prompt, list) and prompt and isinstance(prompt[0], int) and not isinstance(prompt[0], bool):
-                n_vocab = len(self.vocab.piece)
+                n_vocab = getattr(self.vocab, "n_vocab", None) or len(self.vocab.piece)
                 for tok_id in prompt:
                     if type(tok_id) is not int or tok_id < 0 or tok_id >= n_vocab:
                         raise BadRequest("prompt token ids must be integers in [0, %d)" % n_vocab)
@@ -568,7 +673,10 @@ class App:
                     prompt = prompt[0]
                 if not isinstance(prompt, str):
                     raise BadRequest("prompt must be a string or list of token ids")
-                ids = self.vocab.encode(prompt)
+                if self.arch == ARCH_MISTRAL5:
+                    ids = self.vocab.encode(prompt, parse_special=True)
+                else:
+                    ids = self.vocab.encode(prompt)
         stream_opts = body.get("stream_options")
         if stream_opts is not None and not isinstance(stream_opts, dict):
             raise BadRequest("stream_options must be an object or null")
@@ -658,7 +766,7 @@ class App:
                 raise BadRequest("seed must be an integer or null")
             seed = seed_raw & 0xFFFFFFFFFFFFFFFF
 
-        if temp > 0.0 and not self.eng.is_cb:
+        if temp > 0.0 and not self.eng.is_cb and self.arch != ARCH_MISTRAL5:
             raise BadRequest("stochastic sampling (temperature > 0) requires a continuous-batching engine")
 
         sampling = {
@@ -671,20 +779,29 @@ class App:
         return ids, mt, stops, sampling
 
     def run(self, ids, mt, stops, chat, sampling=None):
-        """Yields (reasoning_delta, content_delta); returns (finish_reason, n_tokens, timings)."""
+        """Yields (reasoning_delta, content_delta, tool_deltas); returns (finish_reason, n_tokens, timings, tool_calls)."""
         t0 = time.monotonic()
         t_first = None
         n = 0
-        parser = self.make_parser(chat)
+        parser = self.make_parser(chat, req_id=self._next_req_id())
         max_stop = max((len(s) for s in stops), default=0)
         c_pend = ""
         stopped = False
         closed = False
         stats = {}
 
+        def _drain_tool_deltas():
+            pending = getattr(parser, "pending_tool_deltas", None)
+            if not pending:
+                return []
+            out = list(pending)
+            pending.clear()
+            return out
+
         def _process_token(tid, cancel_fn):
             nonlocal c_pend, stopped
             r_d, c_d = parser.feed(tid)
+            tc_d = _drain_tool_deltas()
             emit_c = ""
             if c_d:
                 if stops:
@@ -706,7 +823,7 @@ class App:
                         c_pend = c_pend[cut:]
                 else:
                     emit_c = c_d
-            return r_d, emit_c
+            return r_d, emit_c, tc_d
 
         if self.eng.is_cb:
             cancel_box = [None]
@@ -727,10 +844,10 @@ class App:
                     t_first = time.monotonic()
                 if stopped:
                     continue
-                r_d, emit_c = _process_token(v, do_cancel)
-                if (r_d or emit_c) and not closed:
+                r_d, emit_c, tc_d = _process_token(v, do_cancel)
+                if (r_d or emit_c or tc_d) and not closed:
                     try:
-                        yield r_d, emit_c
+                        yield r_d, emit_c, tc_d
                     except GeneratorExit:
                         closed = True
                         do_cancel()
@@ -739,7 +856,7 @@ class App:
                     break
         else:
             with self.eng.lock:
-                for kind, v in self.eng.generate(ids, mt):
+                for kind, v in self.eng.generate(ids, mt, sampling=sampling):
                     if kind == "end":
                         stats = v
                         break
@@ -748,16 +865,17 @@ class App:
                         t_first = time.monotonic()
                     if stopped:
                         continue
-                    r_d, emit_c = _process_token(v, None)
-                    if (r_d or emit_c) and not closed:
+                    r_d, emit_c, tc_d = _process_token(v, None)
+                    if (r_d or emit_c or tc_d) and not closed:
                         try:
-                            yield r_d, emit_c
+                            yield r_d, emit_c, tc_d
                         except GeneratorExit:
                             closed = True
         if closed:
             return None
         if not stopped:
             r_d, c_d = parser.finish()
+            tc_d = _drain_tool_deltas()
             c_tail = c_pend + c_d
             c_pend = ""
             if stops and c_tail:
@@ -769,10 +887,13 @@ class App:
                 if hit_idx >= 0:
                     c_tail = c_tail[:hit_idx]
                     stopped = True
-            if r_d or c_tail:
-                yield r_d, c_tail
+            if r_d or c_tail or tc_d:
+                yield r_d, c_tail, tc_d
         t_end = time.monotonic()
         finish = "stop" if (stopped or n < mt) else "length"
+        tool_calls = list(getattr(parser, "tool_calls", ()))
+        if chat and getattr(parser, "has_tool_calls", False) and finish == "stop":
+            finish = "tool_calls"
         dec = stats.get("decoded", n)
         spec = stats.get("spec")
         if spec or self.arch != "qwen4":
@@ -809,7 +930,7 @@ class App:
         }
         if spec:
             timings["spec_attempts"] = spec[0]
-        return finish, n, timings
+        return finish, n, timings, tool_calls
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -916,13 +1037,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
             try:
                 while True:
-                    r_d, c_d = next(gen)
+                    r_d, c_d, tc_d = next(gen)
                     delta = {}
                     if r_d:
                         delta["reasoning_content"] = r_d
                     if c_d:
                         delta["content"] = c_d
-                    if delta:
+                    if chat and tc_d:
+                        delta["tool_calls"] = tc_d
+                    if delta and (chat or "content" in delta):
                         ev(chunk(delta))
                     if not alive[0]:
                         gen.close()
@@ -930,7 +1053,7 @@ class Handler(BaseHTTPRequestHandler):
             except StopIteration as si:
                 if si.value is None:
                     return
-                finish, ntok, timings = si.value
+                finish, ntok, timings, _tool_calls = si.value
             except RuntimeError as e:
                 ev({"error": {"message": str(e), "type": "server_error"}})
                 if alive[0]:
@@ -963,20 +1086,22 @@ class Handler(BaseHTTPRequestHandler):
         r_parts, c_parts = [], []
         try:
             while True:
-                r_d, c_d = next(gen)
+                r_d, c_d, _tc_d = next(gen)
                 if r_d:
                     r_parts.append(r_d)
                 if c_d:
                     c_parts.append(c_d)
         except StopIteration as si:
-            finish, ntok, timings = si.value
+            finish, ntok, timings, tool_calls = si.value
         except RuntimeError as e:
             return self.err(500, str(e), "server_error")
         text = "".join(c_parts)
         if chat:
-            msg = {"role": "assistant", "content": text}
+            msg = {"role": "assistant", "content": text if (text or not tool_calls) else None}
             if r_parts:
                 msg["reasoning_content"] = "".join(r_parts)
+            if tool_calls:
+                msg["tool_calls"] = tool_calls
             choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}

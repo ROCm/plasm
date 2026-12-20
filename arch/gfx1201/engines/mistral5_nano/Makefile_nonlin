@@ -1,0 +1,68 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# ============================================================================
+# mistral5_nano/Makefile_nonlin — Build, ISA-verify, and live-GPU test all
+#   Mistral 5 Nano non-linear / collective RDNA4 (gfx1201) ASM kernels:
+#     1. k_m5_wide_rw         (wideReadNorm + wideWrite)
+#     2. k_m5_ar_pair         (Lamport PCIe AllReduce, H=3072 / 3840)
+#     3. k_m5_ar_wide_write   (Fused Lamport AR + wideWrite + tail 768)
+#     4. k_m5_gdp3_step       (Fused GDP-3 Conv1D+SiLU+L2+Rank3-HH+GatedRMSNorm)
+#     5. k_m5_dsa_kv_idx      (Fused FP8 KV+Idx cache write + 2x LayerNorm)
+#     6. k_m5_dsa_score_topk  (Lightning Indexer FP8 score + 2-pass Radix Top-2048)
+#     7. k_m5_dsa_mqa         (Split-K Wave32 Online-Softmax NoPE Sparse MQA)
+#     8. k_m5_router_top10    (Score-space Top-10 of 512 + EP filter + 128-sort dedup)
+# ============================================================================
+ROOT := ../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I.
+BUILD := build_nonlin
+OBJDUMP ?= $(shell command -v /opt/rocm/llvm/bin/llvm-objdump || command -v /usr/lib/llvm-21/bin/llvm-objdump || command -v llvm-objdump)
+
+NONLIN_KERNELS := \
+	k_m5_wide_rw \
+	k_m5_ar_pair \
+	k_m5_ar_wide_write \
+	k_m5_gdp3_step \
+	k_m5_dsa_kv_idx \
+	k_m5_dsa_score_topk \
+	k_m5_dsa_mqa \
+	k_m5_router_top10
+
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(NONLIN_KERNELS))
+
+.PHONY: all kernels verify test clean
+
+all: kernels $(BUILD)/test_nonlin_kernels
+
+kernels: $(KERNEL_BINS)
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/%.bin: kernels/%.asm $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
+
+$(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
+$(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1201/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
+$(BUILD)/test_nonlin_kernels.o: test_nonlin_kernels.asm $(KERNEL_BINS) $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
+
+$(BUILD)/test_nonlin_kernels: $(BUILD)/test_nonlin_kernels.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+verify: $(KERNEL_BINS)
+	@for k in $(NONLIN_KERNELS); do \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+	done
+
+test: verify $(BUILD)/test_nonlin_kernels
+	python3 test_nonlin_kernels.py gen --dir $(BUILD)
+	PLASM_KFD_NODES=1,2 ./$(BUILD)/test_nonlin_kernels $(BUILD)
+	python3 test_nonlin_kernels.py check --dir $(BUILD)
+
+clean:
+	rm -rf $(BUILD)

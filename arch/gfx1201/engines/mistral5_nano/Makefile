@@ -1,0 +1,107 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# ============================================================================
+# mistral5_nano/Makefile — Pure-ASM RDNA4 (gfx1201) TP=1 / TP=2 Engine for
+#   Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8)
+# Zero libc, zero ROCm, zero HIP, zero C code. Direct /dev/kfd PM4.
+# ============================================================================
+ROOT := ../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I. -Ikernels/
+BUILD := build
+OBJDUMP ?= $(shell if [ -x /opt/rocm/llvm/bin/llvm-objdump ]; then echo /opt/rocm/llvm/bin/llvm-objdump; elif [ -x /usr/lib/llvm-21/bin/llvm-objdump ]; then echo /usr/lib/llvm-21/bin/llvm-objdump; else which llvm-objdump; fi)
+
+KERNELS := \
+	k_m5_exl3_k12 \
+	k_m5_moe_w1_k6 \
+	k_m5_moe_w2_k7 \
+	k_m5_i8w32_lmhead \
+	k_m5_lmhead_reduce_tp \
+	k_m5_bf16_gemv \
+	k_m5_wide_rw \
+	k_m5_ar_pair \
+	k_m5_ar_wide_write \
+	k_m5_gdp3_step \
+	k_m5_dsa_kv_idx \
+	k_m5_dsa_score_topk \
+	k_m5_dsa_mqa \
+	k_m5_router_top10 \
+	k_m5_init_wide \
+	k_m5_splitk_reduce \
+	k_m5_rmsnorm \
+	k_m5_gdp_rollback \
+	k_m5_vram_copy \
+	k_m5_build_head_screen \
+	k_m5_quant_x_q8_1 \
+	k_m5_head_screen_2bit \
+	k_m5_head_pick_toph \
+	k_m5_head_verify_i8w32 \
+	k_m5_argmax_embed \
+	k_m5_zero_vram \
+	k_m5_pf_exl3_k12 \
+	k_m5_pf_bf16_gemm \
+	k_m5_pf_router_sort \
+	k_m5_pf_moe_w1_k6 \
+	k_m5_pf_moe_w2_k7 \
+	k_m5_pf_gdp3_chunk \
+	k_m5_pf_dsa_flash \
+	k_m5_pf_embed \
+	k_m5_pf_ar_wide_write
+
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS)) $(BUILD)/k_m5_exl3_k12_crelu2.bin $(BUILD)/k_m5_pf_exl3_k12_crelu2.bin
+
+TARGET := $(BUILD)/mistral5_nano_kfd
+TARGET_SERVE := $(BUILD)/mistral5_nano_kfd_serve
+
+.PHONY: all serve kernels verify clean
+
+all: $(TARGET) $(TARGET_SERVE)
+
+serve: $(TARGET_SERVE)
+
+kernels: $(KERNEL_BINS)
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/k_m5_exl3_k12_crelu2.bin: kernels/k_m5_exl3_k12.asm kernels/exl3_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -DFUSE_CRELU2 -f bin $< -o $@
+
+$(BUILD)/k_m5_pf_exl3_k12_crelu2.bin: kernels/k_m5_pf_exl3_k12.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -DFUSE_CRELU2 -f bin $< -o $@
+
+$(BUILD)/%.bin: kernels/%.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1201/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/safetensors_m5.o: safetensors_m5.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/main.o: main.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/main_serve.o: main.asm m5_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(KERNEL_BINS) | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DSERVE_STDIN -f elf64 $< -o $@
+
+$(TARGET): $(BUILD)/main.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+$(TARGET_SERVE): $(BUILD)/main_serve.o $(BUILD)/safetensors_m5.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+verify: $(KERNEL_BINS) $(TARGET) $(TARGET_SERVE)
+	@for b in $(KERNEL_BINS); do \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$b | tail -n 1 || exit 1; \
+	done
+	! readelf -lW $(TARGET) | grep -q INTERP
+	! readelf -lW $(TARGET_SERVE) | grep -q INTERP
+	readelf -lW $(TARGET) | grep GNU_STACK
+	readelf -lW $(TARGET_SERVE) | grep GNU_STACK
+
+clean:
+	rm -rf $(BUILD)

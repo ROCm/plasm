@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; gfx1201 multi-GPU direct PM4 driver. One host producer, one queue per GPU.
 ; SysV x86-64: rdi, rsi, rdx, rcx, r8, r9 -> rax; preserves rbx, rbp, r12-r15.
@@ -48,6 +51,8 @@ default rel
 %define MAX_BUFFERS          32768
 %define ENV_CAPACITY         (2 << 20)
 %define MAP_FIXED_NOREPLACE  0x100000
+%define MAP_PRIVATE_ANON     0x22
+%define KFD_MEM_USERPTR      0x00000004
 %define DOORBELL_BYTES       8192
 %define RING_BYTES           0x80000
 %define RING_DWORDS          (RING_BYTES / 4)
@@ -206,7 +211,7 @@ environment:     resb ENV_CAPACITY + 1
 section .text
 extern kfd_print_str
 global kfd_mgpu_init, kfd_mgpu_count, kfd_mgpu_p2p
-global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_shared
+global kfd_mgpu_alloc_vram, kfd_mgpu_alloc_vram_p2p, kfd_mgpu_alloc_shared, kfd_mgpu_alloc_shared_wb
 global kfd_mgpu_upload, kfd_mgpu_download, kfd_mgpu_load_code
 global kfd_mgpu_enqueue, kfd_mgpu_enqueue_nobar, kfd_mgpu_enqueue_sys
 global kfd_mgpu_kick, kfd_mgpu_kick_all, kfd_mgpu_sync, kfd_mgpu_sync_all
@@ -801,19 +806,22 @@ release_buffer:
     cmp rax,-4
     je .unmap
 .cpu:
+    cmp qword [rbx+Buffer.handle],0
+    je .munmap
+    mov rdx,rbx
+    KFD_IOCTL AMDKFD_IOC_FREE_MEMORY_OF_GPU
+.munmap:
     mov rdi,[rbx+Buffer.cpu_va]
     test rdi,rdi
-    jz .free
+    jz .done_rel
     mov rsi,[rbx+Buffer.bytes]
     mov eax,SYS_munmap
     syscall
-.free:
-    mov rdx,rbx
-    KFD_IOCTL AMDKFD_IOC_FREE_MEMORY_OF_GPU
+.done_rel:
     ret
 
 ; rbp=owner, rsi=VA, rdx=page-rounded bytes, ecx=flags, r8d=device count.
-; Only uncached GTT needs a CPU mapping. Never replace a caller mapping.
+; Uncached GTT mmaps render_fd; USERPTR maps WB-cached anonymous RAM at VA.
 alloc_at:
     push rbx
     push r12
@@ -829,11 +837,36 @@ alloc_at:
     mov [rbx+Buffer.bytes],rdx
     mov qword [rbx+Buffer.cpu_va],0
     mov qword [rbx+Buffer.devices],0
+
+    ; For USERPTR, allocate genuine WB-cached anonymous RAM at exact VA (CPU VA == GPU VA)
+    xor r9d,r9d                     ; mmap_offset = 0 for VRAM/GTT
+    test ecx,KFD_MEM_USERPTR
+    jz .do_alloc
+    push rcx
+    push rdx
+    mov rdi,r12
+    mov rsi,rdx
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_PRIVATE_ANON | MAP_FIXED_NOREPLACE
+    mov r8,-1
+    xor r9d,r9d
+    mov eax,SYS_mmap
+    syscall
+    pop rdx
+    pop rcx
+    test rax,rax
+    js .mmap_error
+    mov [rbx+Buffer.cpu_va],rax
+    cmp rax,r12
+    jne .mmap_error
+    mov r9,r12                      ; mmap_offset = CPU VA for KFD USERPTR
+
+.do_alloc:
     lea rdi,[ioctl_args]
-    mov [rdi],rsi
+    mov [rdi],r12
     mov [rdi+8],rdx
     mov qword [rdi+16],0
-    mov qword [rdi+24],0
+    mov [rdi+24],r9
     mov eax,[rbp+GpuCtx.gpu_id]
     mov [rdi+32],eax
     mov [rdi+36],ecx
@@ -1196,6 +1229,28 @@ kfd_mgpu_alloc_shared:
     mov rax,rdx
     ret
 
+; WB-cached coherent USERPTR mapped into CPU & all GPUs (genuine WB DDR4/L3).
+; Leaves kfd_mgpu_alloc_shared (UC- GTT) untouched for Lamport AR rings.
+kfd_mgpu_alloc_shared_wb:
+    test rdi,rdi
+    jz allocation_failed
+    mov rsi,rdi
+    add rsi,4096
+    jc allocation_failed
+    xor edi,edi
+    mov edx,(KFD_MEM_USERPTR | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_COHERENT)
+    mov r8d,[gpu_count]
+    call allocate
+    test rax,rax
+    jz allocation_failed
+    mov rdx,rax
+    lea rdi,[rax+rsi-4096]
+    mov ecx,4096 / 8
+    xor eax,eax
+    rep stosq
+    mov rax,rdx
+    ret
+
 allocation_failed:
     xor eax,eax
     ret
@@ -1214,7 +1269,7 @@ allocate:
     GET_CTX rbp,edi
     lea rbx,[rbp+GpuCtx.cursor]
     mov rax,[rbp+GpuCtx.end_va]
-    test edx,KFD_MEM_GTT
+    test edx,(KFD_MEM_GTT | KFD_MEM_USERPTR)
     jz .range
     lea rbx,[shared_cursor]
     mov rax,VRAM_BASE

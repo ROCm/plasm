@@ -1,0 +1,65 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+# ============================================================================
+# mistral5_nano/Makefile_pf - Build, ISA-verify, and live-GPU test ALL
+#   Mistral 5 Nano Wide-M WMMA Prefill RDNA4 (gfx1201) ASM Kernels:
+#     0. k_m5_pf_exl3_k12         (BM=64 x BN=128 INT8 WMMA EXL3 K2=12)
+#     1. k_m5_pf_exl3_k12_crelu2  (same with -DFUSE_CRELU2)
+#     2. k_m5_pf_bf16_gemm        (BM=64 x BN=64 BF16 WMMA + acc=1 flag)
+#     3. k_m5_pf_router_sort      (M-tok Top-10 + EP1/EP2 CSR + BM=32 tiles)
+#     4. k_m5_pf_moe_w1_k6        (Grouped BM=32 K2=6 + fused clamped_relu2)
+#     5. k_m5_pf_moe_w2_k7        (Grouped BM=32 K2=7 weighted gather-scatter)
+#     6. k_m5_pf_gdp3_chunk       (Chunked 8-wave LDS-resident GDP-3)
+#     7. k_m5_pf_dsa_flash        (3-mode DSA: FP8 KV/Idx + Score/Top2048 + BF16 WMMA Flash-MQA)
+# ============================================================================
+ROOT := ../../../..
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -Ikernels/
+BUILD := build_pf
+OBJDUMP ?= $(shell if [ -x /opt/rocm/llvm/bin/llvm-objdump ]; then echo /opt/rocm/llvm/bin/llvm-objdump; elif [ -x /usr/lib/llvm-21/bin/llvm-objdump ]; then echo /usr/lib/llvm-21/bin/llvm-objdump; else which llvm-objdump; fi)
+
+PF_KERNELS := \
+	k_m5_pf_exl3_k12 \
+	k_m5_pf_bf16_gemm \
+	k_m5_pf_router_sort \
+	k_m5_pf_moe_w1_k6 \
+	k_m5_pf_moe_w2_k7 \
+	k_m5_pf_gdp3_chunk \
+	k_m5_pf_dsa_flash
+
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(PF_KERNELS)) $(BUILD)/k_m5_pf_exl3_k12_crelu2.bin
+
+.PHONY: all kernels verify clean
+
+all: kernels $(BUILD)/test_pf_kernels
+
+kernels: $(KERNEL_BINS)
+
+$(BUILD):
+	mkdir -p $@
+
+$(BUILD)/k_m5_pf_exl3_k12_crelu2.bin: kernels/k_m5_pf_exl3_k12.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -DFUSE_CRELU2 -f bin $< -o $@
+
+$(BUILD)/%.bin: kernels/%.asm kernels/exl3_isa.inc kernels/pf_isa.inc $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/test_pf_kernels.o: test_pf_kernels.asm $(KERNEL_BINS) $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -f elf64 $< -o $@
+
+$(BUILD)/test_pf_kernels: $(BUILD)/test_pf_kernels.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+verify: $(KERNEL_BINS) $(BUILD)/test_pf_kernels
+	@for b in $(KERNEL_BINS); do \
+		echo "=== ISA verify $$b ==="; \
+		python3 $(ROOT)/toolchain/verify/amdgpu.py --objdump "$(OBJDUMP)" --skip-desc 256 $$b || exit 1; \
+	done
+	! readelf -lW $(BUILD)/test_pf_kernels | grep -q INTERP
+	readelf -lW $(BUILD)/test_pf_kernels | grep GNU_STACK
+
+clean:
+	rm -rf $(BUILD)
