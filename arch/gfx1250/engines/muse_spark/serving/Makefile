@@ -32,6 +32,12 @@ endif
 ifeq ($(CB_DECODE_KNOBS),1)
 EXTRA_NASM += -DCB_DECODE_KNOBS
 endif
+ifeq ($(CB_KV_SWA),98K)
+EXTRA_NASM += -DCB_KV_SWA_98K
+endif
+ifeq ($(CB_KV_SWA),128K)
+EXTRA_NASM += -DCB_KV_SWA_128K
+endif
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
