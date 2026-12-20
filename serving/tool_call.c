@@ -1594,9 +1594,12 @@ static int el_parse(const char *s, size_t n, double *out) {
         if (i < n && (s[i] == '-' || s[i] == '+'))
             i++;
         int64_t x = 0;
-        for (; i < n && s[i] >= '0' && s[i] <= '9'; i++)
-            if (x < 100000)
-                x = x * 10 + (s[i] - '0');
+        for (; i < n && s[i] >= '0' && s[i] <= '9'; i++) {
+            if (x >= 100000)
+                return 0; /* an exponent this large is never dropped: a long digit run can bring q back into
+                             range ("0.<99,999 zeros>1e1000000" is Infinity), so strtod takes the whole number */
+            x = x * 10 + (s[i] - '0');
+        }
         q += xneg ? -x : x;
     }
     if (w == 0) {

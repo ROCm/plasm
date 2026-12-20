@@ -1725,12 +1725,13 @@ static void conn_process_requests(Conn *c) {
         char method[16], path[1024];
         size_t ml = (size_t)(sp1 - s), pl = (size_t)(sp2 - sp1 - 1);
         int line_bad = ml >= sizeof(method) || pl >= sizeof(path);
-        /* method = token; request-target = visible characters only (NUL, CTLs, DEL and spaces are refused, so
-           "GET /health\0/hidden" cannot pass as /health once the target becomes a C string) */
+        /* method = token; request-target = visible ASCII only (NUL, CTLs, DEL, spaces and non-ASCII octets are
+           refused, so "GET /health\0/hidden" cannot pass as /health once the target becomes a C string; the
+           Python proxy takes the same grammar) */
         for (size_t i = 0; i < ml && !line_bad; i++)
             line_bad = !is_tchar((unsigned char)s[i]);
         for (size_t i = 0; i < pl && !line_bad; i++)
-            line_bad = (unsigned char)sp1[1 + i] <= 0x20 || (unsigned char)sp1[1 + i] == 0x7f;
+            line_bad = (unsigned char)sp1[1 + i] <= 0x20 || (unsigned char)sp1[1 + i] >= 0x7f;
         if (line_bad) {
             conn_reject(c, 400, "bad request line");
             return;

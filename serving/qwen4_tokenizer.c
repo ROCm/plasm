@@ -346,12 +346,23 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
     uint64_t nkv = rd_u64(&r);
     size_t tok_at = 0, type_at = 0, merge_at = 0;
     uint64_t ntok = 0, ntype = 0, nmerge = 0;
+    /* every key this reader consumes, counted whatever its type: a reader that takes the first entry (the engine's
+       gg_meta) and one that takes the last would disagree, so a second entry is refused, valid or not (the EOS
+       count is kept apart: plasm_vocab_check_qwen4 reports it) */
+    static const char *const consumed[] = {"tokenizer.ggml.model", "tokenizer.ggml.pre", "tokenizer.ggml.tokens",
+                                           "tokenizer.ggml.token_type", "tokenizer.ggml.merges",
+                                           "tokenizer.chat_template"};
+    int seen[sizeof(consumed) / sizeof(consumed[0])] = {0};
+    const char *dup = NULL;
     for (uint64_t k = 0; k < nkv && !r.bad; k++) {
         uint64_t kl;
         const char *key = rd_str(&r, &kl);
         uint32_t t = rd_u32(&r);
         if (r.bad)
             break;
+        for (size_t c = 0; c < sizeof(consumed) / sizeof(consumed[0]); c++)
+            if (kl == strlen(consumed[c]) && memcmp(key, consumed[c], kl) == 0 && seen[c]++ && !dup)
+                dup = consumed[c];
 #define KEYIS(s) (kl == sizeof(s) - 1 && memcmp(key, s, kl) == 0)
         if (t == 9 && (KEYIS("tokenizer.ggml.tokens") || KEYIS("tokenizer.ggml.merges") ||
                        KEYIS("tokenizer.ggml.token_type"))) {
@@ -403,6 +414,13 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
             rd_skip_value(&r, t, 0);
         }
 #undef KEYIS
+    }
+    if (dup && !r.bad) {
+        char m[96];
+        snprintf(m, sizeof(m), "%s appears more than once", dup);
+        vfail(err, errn, m, v->path);
+        plasm_vocab_free(v);
+        return NULL;
     }
     /* at most 2^26 tokens: the id hash table (2 x n slots, uint32) cannot overflow */
     if (r.bad || !tok_at || !type_at || ntok != ntype || ntok == 0 || ntok > (1u << 26)) {

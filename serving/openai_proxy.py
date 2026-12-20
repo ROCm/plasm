@@ -27,6 +27,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jinja2
+import jinja2.ext
+import jinja2.nodes
 from jinja2.compiler import CodeGenerator, optimizeconst
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -1005,21 +1007,67 @@ def _extract_tok_str(val):
 # and the tokenizer's bos / eos tokens are _Trusted strings that carry the character spans they own, and +, ~,
 # output, macro / block / {% set %} buffers and strip / trim keep those spans. Anything else - every request value,
 # every filter or method result (lower, split, replace, slicing, format, tojson, ...) - is plain text with no
-# span, whatever it spells. Request objects reach the template unmodified (lookups, defaults, membership and
-# equality are exactly the template's). After rendering, an added-token literal is a control id only when all
-# of its characters are trusted; every other character is encoded as plain text, with no added-token matching.
+# span, whatever it spells (join keeps the spans of its items and separator). Request objects reach the template
+# unmodified (lookups, defaults, membership and equality are exactly the template's). After rendering, a control
+# literal is a control id only when all of its characters are trusted; every other character is encoded as plain
+# text, with no added-token matching, and checked at the id level: no protected id (added tokens, BOS, EOS, the
+# reasoning and tool-call tokens, mergeable or not) ever stands for plain text, whatever the normalizer or the
+# merges make of it (see BPETokenizer._init_controls and CheckpointTokenizer._encode_checked).
 # ---------------------------------------------------------------------------------------------------------------
 
 _ROLES = ("system", "developer", "user", "assistant", "tool")
 
 
-class _Trusted(str):
-    """Rendered template text whose spans (sorted, disjoint (start, end) pairs) come from the template itself."""
+# A _Trusted string's spans are a persistent tree, never copied when the string is: a leaf ("L", spans), a
+# concatenation ("C", ((offset, length, node), ...)) of the trusted pieces of a join, or a window ("S", node, a, b)
+# of one node (strip / trim). Concatenation and strip are O(pieces) whatever the spans beneath them, so a template
+# that accumulates text in a loop ({% set ns.s = ns.s ~ key ~ ',' %}) stays linear; the spans are flattened once,
+# when the rendered prompt is encoded (or when a filter needs them).
 
-    def __new__(cls, s, spans=None):
+
+def _flatten_spans(node, n):
+    """The sorted, disjoint (start, end) spans of a span tree over a string of length n (adjacent spans merge).
+    Iterative, and a subtree outside the window being read is never entered."""
+    out = []
+    stack = [(node, 0, 0, n)]  # node, absolute position of its 0, window [lo, hi) in its coordinates
+    while stack:
+        nd, sh, lo, hi = stack.pop()
+        kind = nd[0]
+        if kind == "L":
+            for x, y in nd[1]:
+                x, y = max(x, lo), min(y, hi)
+                if x < y:
+                    if out and out[-1][1] == x + sh:
+                        out[-1] = (out[-1][0], y + sh)
+                    else:
+                        out.append((x + sh, y + sh))
+        elif kind == "C":
+            for off, ln, ch in reversed(nd[1]):
+                x, y = max(lo - off, 0), min(hi - off, ln)
+                if x < y:
+                    stack.append((ch, sh + off, x, y))
+        else:  # "S": the window [a, b) of a node, shifted to 0
+            _, ch, a, b = nd
+            x, y = lo + a, min(hi + a, b)
+            if x < y:
+                stack.append((ch, sh - a, x, y))
+    return tuple(out)
+
+
+class _Trusted(str):
+    """Rendered template text with the character spans the template itself produced (see the span tree above)."""
+
+    def __new__(cls, s, node=None):
         o = str.__new__(cls, s)
-        o.spans = ((0, len(o)),) if spans is None else spans
+        o._t = ("L", ((0, len(o)),)) if node is None else node
         return o
+
+    @property
+    def spans(self):
+        f = self.__dict__.get("_flat")
+        if f is None:
+            f = self._flat = _flatten_spans(self._t, len(self))
+        return f
 
     def __add__(self, other):
         return _pjoin((self, other)) if isinstance(other, str) else NotImplemented
@@ -1028,9 +1076,10 @@ class _Trusted(str):
         return _pjoin((other, self)) if isinstance(other, str) else NotImplemented
 
     def _sub(self, a, b):
-        spans = tuple((max(x, a) - a, min(y, b) - a) for x, y in self.spans if min(y, b) > max(x, a))
+        if a == 0 and b == len(self):
+            return self
         s = str.__getitem__(self, slice(a, b))
-        return _Trusted(s, spans) if spans else s
+        return _Trusted(s, ("S", self._t, a, b)) if s else s
 
     def strip(self, chars=None):
         a = len(self) - len(str.lstrip(self, chars))
@@ -1044,24 +1093,56 @@ class _Trusted(str):
 
 
 def _pjoin(seq):
-    """ "".join keeping the trusted spans of _Trusted pieces (adjacent spans merge)."""
-    parts, spans, n = [], [], 0
+    """ "".join keeping the trusted spans of _Trusted pieces: O(pieces), the pieces' span trees are shared."""
+    parts, kids, n = [], [], 0
     for x in seq:
         if type(x) is _Trusted:
-            for a, b in x.spans:
-                if spans and spans[-1][1] == n + a:
-                    spans[-1] = (spans[-1][0], n + b)
-                else:
-                    spans.append((n + a, n + b))
+            kids.append((n, len(x), x._t))
         parts.append(x)
         n += len(x)
     s = "".join(parts)
-    return _Trusted(s, tuple(spans)) if spans else s
+    if not kids:
+        return s
+    if len(kids) == 1 and kids[0][0] == 0 and kids[0][1] == n:
+        return _Trusted(s, kids[0][2])
+    return _Trusted(s, ("C", tuple(kids)))
 
 
 def _pout(v):
     """An expression's output: a _Trusted value keeps its spans, anything else is plain text (str(v), as Jinja)."""
     return v if type(v) is _Trusted else str(v)
+
+
+@jinja2.pass_environment
+def _pjoin_filter(environment, value, d="", attribute=None):
+    """Jinja's join (autoescape off: str(d).join(map(str, value))) keeping the spans of trusted items and of a
+    trusted separator: [bos_token, content, eos_token] | join('') keeps BOS and EOS markup, content stays text."""
+    if attribute is not None:
+        from jinja2.filters import make_attrgetter
+
+        value = map(make_attrgetter(environment, attribute), value)
+    sep = d if type(d) is _Trusted else str(d)
+    out = []
+    for i, x in enumerate(value):
+        if i:
+            out.append(sep)
+        out.append(_pout(x))
+    return _pjoin(out)
+
+
+class _GenerationExtension(jinja2.ext.Extension):
+    """{% generation %} ... {% endgeneration %} as Transformers' AssistantTracker parses it (a call block that
+    renders its body unchanged), so whitespace control on the tags ({%- generation -%}) trims as it does there."""
+
+    tags = frozenset({"generation"})
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.CallBlock(self.call_method("_generation_support"), [], [], body).set_lineno(lineno)
+
+    def _generation_support(self, caller):
+        return caller()
 
 
 class _ProvenanceCodeGenerator(CodeGenerator):
@@ -1116,11 +1197,12 @@ class _ProvenanceSandbox(_ProvenanceMixin, ImmutableSandboxedEnvironment):
 def _compile_chat_template(src, raise_exc, hf):
     """A chat template under provenance tracking. hf: Transformers' apply_chat_template environment (immutable
     sandbox, trim_blocks and lstrip_blocks); otherwise the proxy's historical BPE-path settings."""
-    src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", src)  # HF training-only tags
+    exts = [_GenerationExtension, "jinja2.ext.loopcontrols"]  # generation blocks: HF training-only markup
     if hf:
-        env = _ProvenanceSandbox(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+        env = _ProvenanceSandbox(trim_blocks=True, lstrip_blocks=True, extensions=exts)
     else:
-        env = _ProvenanceEnvironment(trim_blocks=False, lstrip_blocks=False, extensions=["jinja2.ext.loopcontrols"])
+        env = _ProvenanceEnvironment(trim_blocks=False, lstrip_blocks=False, extensions=exts)
+    env.filters["join"] = _pjoin_filter
     env.globals["raise_exception"] = raise_exc
     env.globals["strftime_now"] = lambda fmt: datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
     # tojson as Transformers' chat templates have it: raw UTF-8 and no HTML escaping of < > & '
@@ -1270,6 +1352,7 @@ class BPETokenizer:
         self.eos_ids = {int(x) for x in (eos if isinstance(eos, list) else [eos])}
         if self.eos_token is None and self.eos_ids:
             self.eos_token = self.id_to_tok.get(min(self.eos_ids))
+        self._init_controls()
 
         # Load chat template from chat_template.jinja or tokenizer_config.json
         tpl_src = None
@@ -1285,6 +1368,35 @@ class BPETokenizer:
         if tpl_src is not None:
             self.set_chat_template(tpl_src)
 
+    def _init_controls(self):
+        """The control ids request text must never produce, and the literals template markup spells them with.
+
+        Protected: every added token, BOS, every EOS id and the reasoning / tool-call tokens the output parser
+        reacts to, even when one of them is an ordinary, mergeable vocabulary entry (<think> in the base vocabulary
+        is reachable by BPE merges from the text "<think>"). Template markup spells a control as its literal (an
+        added token's content, or the vocabulary text of a protected base-vocabulary token); every other character
+        is encoded with merges into protected tokens refused. A protected base-vocabulary token of a single byte
+        could not be avoided, so such a tokenizer is refused."""
+        lits = dict(self.added_special)
+        for t in ("<think>", "</think>", "<tool_call>", "</tool_call>", self.bos_token, self.eos_token):
+            if isinstance(t, str) and t and t not in lits and t in self.vocab:
+                lits[t] = self.vocab[t]
+        prot = set(lits.values()) | set(self.added_ids) | self.special_ids | self.eos_ids
+        if self.bos_id is not None:
+            prot.add(self.bos_id)
+        self.control_lits = lits
+        self.protected_ids = frozenset(prot)
+        base = {i: t for t, i in self.vocab.items()}
+        self._protected_toks = frozenset(base[i] for i in prot if i in base and i not in self.added_ids)
+        for t in self._protected_toks:
+            if len(t) < 2:
+                raise ValueError(
+                    "incompatible tokenizer: control token id %d is the single byte %r, which request text could "
+                    "not avoid" % (self.vocab[t], t)
+                )
+        srt = sorted(lits, key=len, reverse=True)
+        self.lit_re = re.compile("(" + "|".join(re.escape(x) for x in srt) + ")") if srt else None
+
     def set_chat_template(self, src):
         """Compile a chat template under provenance tracking (see _ProvenanceCodeGenerator)."""
         self.chat_src = src
@@ -1295,11 +1407,12 @@ class BPETokenizer:
         raise ValueError(msg)
 
     def _trusted_split(self, rendered):
-        """The rendered text as [plain, literal, plain, ..., plain]: the literals are added-token literals that lie
-        wholly inside a trusted span (template markup); everything else, request text included, is plain."""
+        """The rendered text as [plain, literal, plain, ..., plain]: the literals are control literals (see
+        _init_controls) that lie wholly inside a trusted span (template markup); everything else, request text
+        included, is plain."""
         text = str(rendered)
         spans = rendered.spans if type(rendered) is _Trusted else ()
-        sre = self.special_re
+        sre = self.lit_re
         parts, plain, pos = [], [], 0
         for a, b in spans:
             plain.append(text[pos:a])
@@ -1315,27 +1428,54 @@ class BPETokenizer:
         return parts
 
     def _encode_text(self, text):
-        """Plain text, no added-token matching."""
+        """Plain text: no added-token matching, and never a protected id."""
         ids = []
         for m in self.word_re.finditer(text):
-            ids.extend(self._bpe_word(m.group(0).encode("utf-8")))
+            ids.extend(self._bpe_word_safe(m.group(0).encode("utf-8")))
         return ids
 
-    def encode_rendered(self, rendered, add_bos=False):
-        """Encode a rendered chat template: its trusted added-token literals are control ids, all other text is
-        encoded as plain text (no added-token matching)."""
+    def _encode_parts(self, parts, add_bos=False):
+        """[plain, literal, ..., plain] (see _trusted_split): literals are their control ids, plain text never is."""
         ids = [self.bos_id] if (add_bos and self.bos_id is not None) else []
-        for i, p in enumerate(self._trusted_split(rendered)):
+        for i, p in enumerate(parts):
             if not p:
                 continue
             if i % 2:
-                ids.append(self.added_special[p])
+                ids.append(self.control_lits[p])
             else:
                 ids.extend(self._encode_text(p))
         return ids
 
+    def encode_rendered(self, rendered, add_bos=False):
+        """Encode a rendered chat template: its trusted control literals are control ids, all other text is
+        encoded as plain text (no added-token matching, no protected id)."""
+        return self._encode_parts(self._trusted_split(rendered), add_bos)
+
+    def _starts_with_bos(self, parts):
+        """The rendered prompt starts with BOS markup: a trusted BOS literal at offset 0 (request text that merely
+        spells the BOS token is not one)."""
+        return (
+            self.bos_id is not None and len(parts) > 1 and not parts[0] and self.control_lits[parts[1]] == self.bos_id
+        )
+
     @functools.lru_cache(maxsize=262144)  # noqa: B019 - one tokenizer per process: the cache is the point
-    def _bpe_word(self, wb: bytes):
+    def _bpe_word_safe(self, wb: bytes):
+        """The BPE of one pre-tokenized word, never a protected id: when the ordinary merges reach a protected
+        token (a mergeable <think> spelled by request text), the word is merged again with every merge into a
+        protected token refused (single protected bytes are refused at load, so this always succeeds)."""
+        ids = self._bpe_word(wb)
+        if self.protected_ids.isdisjoint(ids):
+            return ids
+        return self._bpe_word(wb, self._protected_toks)
+
+    def _bpe_word(self, wb: bytes, forbid=frozenset()):
+        return self._bpe_word_cached(wb) if not forbid else self._bpe_merge(wb, forbid)
+
+    @functools.lru_cache(maxsize=262144)  # noqa: B019 - one tokenizer per process: the cache is the point
+    def _bpe_word_cached(self, wb: bytes):
+        return self._bpe_merge(wb, frozenset())
+
+    def _bpe_merge(self, wb: bytes, forbid):
         toks = [self.b2u[b] for b in wb]
         ranks = self.ranks
         while len(toks) >= 2:
@@ -1343,7 +1483,7 @@ class BPETokenizer:
             best_r = 10**9
             for i in range(len(toks) - 1):
                 r = ranks.get((toks[i], toks[i + 1]))
-                if r is not None and r < best_r:
+                if r is not None and r < best_r and not (forbid and toks[i] + toks[i + 1] in forbid):
                     best_r = r
                     best = (toks[i], toks[i + 1])
             if best is None:
@@ -1415,8 +1555,8 @@ class BPETokenizer:
             reasoning_effort=effort,
             extra=_template_kwargs(request),
         )
-        has_bos = bool(self.bos_token and rendered.startswith(self.bos_token))
-        return self.encode_rendered(rendered, add_bos=not has_bos)
+        parts = self._trusted_split(rendered)
+        return self._encode_parts(parts, add_bos=not self._starts_with_bos(parts))
 
 
 class CheckpointTokenizer(BPETokenizer):
@@ -1428,6 +1568,20 @@ class CheckpointTokenizer(BPETokenizer):
         super().__init__(model_dir)
         self.hf = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
         self._rust_tok = getattr(self.hf, "_tokenizer", None)
+        # added tokens the checkpoint registers outside tokenizer.json (tokenizer_config.json) are controls too
+        extra = False
+        for tid, at in (getattr(self.hf, "added_tokens_decoder", None) or {}).items():
+            content = getattr(at, "content", None)
+            if isinstance(content, str) and content and tid not in self.added_ids:
+                self.added_ids[tid] = content
+                self.added_special.setdefault(content, tid)
+                self.id_to_bytes[tid] = content.encode("utf-8")
+                if getattr(at, "special", True):
+                    self.special_ids.add(tid)
+                extra = True
+        if extra:
+            self._init_controls()
+            self._bpe_word_safe.cache_clear()
         max_added = max((len(k) for k in self.added_special), default=32)
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
 
@@ -1448,33 +1602,71 @@ class CheckpointTokenizer(BPETokenizer):
         return ids
 
     def _encode_plain(self, text):
-        """Request text with no added-token matching (a literal <|im_end|> in it stays text)."""
+        """Plain text (request text among it) with no added-token matching and never a protected id: the
+        tokenizer's normalizer, pre-tokenizer and model, each word checked id by id (a normalized "<think>" from
+        a fullwidth spelling, or a mergeable control in the base vocabulary, is merged again without it)."""
         if not text:
             return []
-        if self.special_re is None or not self.special_re.search(text):
-            return self.hf.encode(text, add_special_tokens=False)  # nothing to match: the normal path
         tk = self._rust_tok
-        if tk is not None:  # pre-tokenizer + BPE model only: the added-token pass is skipped
-            s = tk.normalizer.normalize_str(text) if tk.normalizer is not None else text
-            words = tk.pre_tokenizer.pre_tokenize_str(s) if tk.pre_tokenizer is not None else [(s, None)]
-            return [t.id for w, _ in words for t in tk.model.tokenize(w)]
-        return self.hf.encode(text, add_special_tokens=False, split_special_tokens=True)
+        prot = self.protected_ids
+        if tk is None:
+            ids = self.hf.encode(text, add_special_tokens=False, split_special_tokens=True)
+            return ids if prot.isdisjoint(ids) else self._encode_text(text)
+        s = tk.normalizer.normalize_str(text) if tk.normalizer is not None else text
+        words = tk.pre_tokenizer.pre_tokenize_str(s) if tk.pre_tokenizer is not None else [(s, None)]
+        ids = []
+        for w, _ in words:
+            wid = [t.id for t in tk.model.tokenize(w)]
+            if not prot.isdisjoint(wid):
+                try:  # a byte-level word: its bytes, merged with merges into protected tokens refused
+                    wb = bytes(self.u2b[c] for c in w)
+                except KeyError:
+                    raise ValueError(
+                        "the request text cannot be encoded without a control token by this tokenizer"
+                    ) from None
+                wid = self._bpe_word_safe(wb)
+            ids.extend(wid)
+        return ids
+
+    def _verified(self, ids, parts):
+        """True when ids are exactly parts' shape: the protected ids are the trusted literals' ids, in order, and
+        the ids between two of them decode to exactly the plain text between those literals (so no protected id
+        stands for request text, whatever the normalizer or the merges did)."""
+        prot = self.protected_ids
+        idx = [i for i, t in enumerate(ids) if t in prot]
+        if len(idx) != len(parts) // 2:
+            return False
+        get = self.id_to_bytes.__getitem__
+        lits = self.control_lits
+        prev = 0
+        try:
+            for k, i in enumerate(idx):
+                if ids[i] != lits[parts[2 * k + 1]]:
+                    return False
+                if b"".join(map(get, ids[prev:i])) != parts[2 * k].encode("utf-8", "surrogatepass"):
+                    return False
+                prev = i + 1
+            return b"".join(map(get, ids[prev:])) == parts[-1].encode("utf-8", "surrogatepass")
+        except KeyError:
+            return False
 
     def encode_rendered(self, rendered, add_bos=False):
-        parts = self._trusted_split(rendered)
+        return self._encode_checked(self._trusted_split(rendered), add_bos)
+
+    def _encode_checked(self, parts, add_bos=False):
+        """The checkpoint's own encoding of the whole text (and its prefix cache) when it is verifiably the
+        trusted literals and nothing else as controls (_verified, on the ids it returns, cached or not); else each
+        plain part on its own with no added-token matching and no protected id."""
         plain = "".join(parts)
-        if self.special_re is None or self.special_re.split(plain) == parts:
-            # The text holds exactly the trusted literals, at the same places: the normal encoder (and its prefix
-            # cache, keyed by this exact text) matches only template markup and gives the same ids.
-            return self.encode(plain, add_bos=add_bos)
-        ids = []
-        for i, p in enumerate(parts):
-            if not p:
-                continue
-            if i % 2:
-                ids.append(self.added_special[p])
-            else:
-                ids.extend(self._encode_plain(p))
+        # request text that spells a literal outright never takes the whole-text path (it could not verify)
+        ids = self.encode(plain) if self.lit_re is None or len(self.lit_re.split(plain)) == len(parts) else None
+        if ids is None or not self._verified(ids, parts):
+            ids = []
+            for i, p in enumerate(parts):
+                if i % 2:
+                    ids.append(self.control_lits[p])
+                elif p:
+                    ids.extend(self._encode_plain(p))
         if add_bos and self.bos_id is not None and ids[:1] != [self.bos_id]:
             ids.insert(0, self.bos_id)
         return ids
@@ -1517,7 +1709,7 @@ class CheckpointTokenizer(BPETokenizer):
         )
         rendered = self._hf_template(tools).render(**kwargs)
         # A template may put a document marker before BOS. Never add another BOS.
-        return self.encode_rendered(rendered, add_bos=False)
+        return self._encode_checked(self._trusted_split(rendered), add_bos=False)
 
 
 def _tools_active(req):
@@ -1580,6 +1772,10 @@ _MAX_LENGTH_DIGITS = 20  # a longer Content-Length is a 400 before int() sees it
 _HTTP_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HTTP_BAD_VALUE_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # CR / LF (folded lines), NUL and other controls
 # one raw header line: a token, a colon, a value of visible octets, SP / HTAB and obs-text, then CRLF
+# the request line, as the native front takes it: a token method, one SP, a request-target of visible ASCII (no
+# control, space, DEL or non-ASCII octet: 0x1c, 0x85 and 0xa0 are whitespace to str.split), one SP, HTTP/1.0 or
+# HTTP/1.1, CRLF
+_HTTP_REQUEST_LINE_RE = re.compile(rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+ [\x21-\x7e]+ HTTP/1\.[01]\r\n")
 _HTTP_RAW_FIELD_RE = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):([^\x00-\x08\x0a-\x1f\x7f]*)\r\n")
 
 
@@ -1647,6 +1843,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
         while the base class parses them."""
         self._clen = None
         self._raw_fields = None
+        if not _HTTP_REQUEST_LINE_RE.fullmatch(getattr(self, "raw_requestline", b"")):
+            # judged on the raw bytes before the base class splits the line on any whitespace (and before it
+            # reads the headers or sends 100 Continue): never routed
+            self.command, self.request_version, self.requestline = None, "HTTP/1.1", ""
+            self.close_connection = True
+            self._send_json(400, {"error": "bad request line"}, {"Connection": "close"})
+            return False
         rec = _HeaderRecorder(self.rfile)
         self.rfile = rec
         try:
@@ -2141,9 +2344,9 @@ class _backend_tokens:  # used as a generator function
     finish_reason, else "length". An EOS id is terminal like a finish event: nothing after it is yielded, and the
     rest of the stream is still read and checked. An error event, an unparseable or malformed event (not exactly
     one choice, a missing or non-string text, an id that is not in the vocabulary anywhere in it, an unknown
-    finish reason, any choice after a finish event, generation data after EOS, an empty or absent choices list
-    without a usage object of integer counts) or EOF before [DONE] raises BackendError, before any id of that
-    event is yielded."""
+    finish reason, any choice after a finish event, generation data after EOS - in a later event or after the EOS
+    id in its own event -, an empty or absent choices list without a usage object of integer counts) or EOF
+    before [DONE] raises BackendError, before any id of that event is yielded."""
 
     def __init__(self, resp, tok, ignore_eos):
         self.resp, self.tok, self.ignore_eos = resp, tok, ignore_eos
@@ -2222,7 +2425,9 @@ class _backend_tokens:  # used as a generator function
             be_finish = fr
             if not self.ignore_eos:
                 for i, tid in enumerate(ids):
-                    if tid in self.tok.eos_ids:  # terminal: ids after it in this step are dropped
+                    if tid in self.tok.eos_ids:  # terminal: nothing may follow it, in this event or a later one
+                        if i + 1 < len(ids):
+                            raise self._bad("generation data after EOS")
                         eos_seen = True
                         ids = ids[:i]
                         break

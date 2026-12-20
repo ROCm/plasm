@@ -196,6 +196,18 @@ int main(void) {
     request_line(del_target, sizeof(del_target) - 1, "HTTP/1.1 400 ");
     static const char nul_version[] = "GET /health HTTP/1.\0\r\n\r\n";
     request_line(nul_version, sizeof(nul_version) - 1, "HTTP/1.1 400 ");
+    /* the proxy's request-line grammar: one SP each side of a visible-ASCII target (0x1c, 0x1e, 0x85 and 0xa0 are
+       whitespace to Python's str.split, and a target with them must not reach a route on either front) */
+    static const char *const bad_lines[] = {
+        "POST\x1c/shutdown HTTP/1.1\r\n\r\n", "POST\x1e/shutdown HTTP/1.1\r\n\r\n",
+        "POST\x85/shutdown HTTP/1.1\r\n\r\n", "POST\xa0/shutdown HTTP/1.1\r\n\r\n",
+        "POST\t/shutdown HTTP/1.1\r\n\r\n",   "POST  /shutdown HTTP/1.1\r\n\r\n",
+        "POST /shutdown  HTTP/1.1\r\n\r\n",    "GET /he\x85lth HTTP/1.1\r\n\r\n",
+        "GET /he\xa0lth HTTP/1.1\r\n\r\n",     "GET /h\xc3\xa9 HTTP/1.1\r\n\r\n",
+        "GET /health HTTP/1.1 \r\n\r\n",        "GET /health HTTP/2.0\r\n\r\n",
+    };
+    for (size_t k = 0; k < sizeof(bad_lines) / sizeof(bad_lines[0]); k++)
+        request_line(bad_lines[k], strlen(bad_lines[k]), "HTTP/1.1 400 ");
     static const char ok_line[] = "GET /health HTTP/1.1\r\n\r\n";
     request_line(ok_line, sizeof(ok_line) - 1, "HTTP/1.1 200 ");
 

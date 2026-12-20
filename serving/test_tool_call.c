@@ -1097,6 +1097,113 @@ static void test_gguf_metadata(void) {
     }
 }
 
+/* one entry of a consumed tokenizer key (0 model, 1 pre, 2 tokens, 3 token_type, 4 merges, 5 chat_template),
+   valid or not (a wrong value, an empty array or a wrong type) */
+static void gg_entry(PlasmBuf *b, int key, int valid, char (*toks)[4], const size_t *tl, int nt) {
+    static const char *const names[] = {"tokenizer.ggml.model",      "tokenizer.ggml.pre",
+                                        "tokenizer.ggml.tokens",     "tokenizer.ggml.token_type",
+                                        "tokenizer.ggml.merges",     "tokenizer.chat_template"};
+    gg_str(b, names[key], strlen(names[key]));
+    if (key <= 1 || key == 5) {
+        const char *val = key == 0 ? (valid ? "gpt2" : "llama") : key == 1 ? (valid ? "qwen4" : "llama-bpe")
+                                                                           : (valid ? "{{ 1 }}" : "{{ 2 }}");
+        if (!valid && key == 0) { /* a wrong type, not just a wrong value */
+            gg_u32(b, 4);
+            gg_u32(b, 7);
+            return;
+        }
+        gg_u32(b, 8);
+        gg_str(b, val, strlen(val));
+        return;
+    }
+    gg_u32(b, 9);
+    gg_u32(b, key == 3 ? 5 : 8);
+    int n = !valid ? 0 : key == 4 ? 1 : nt;
+    gg_u64(b, (uint64_t)n);
+    for (int i = 0; i < n; i++) {
+        if (key == 2)
+            gg_str(b, toks[i], tl[i]);
+        else if (key == 3)
+            gg_u32(b, i < 256 ? 6 : 1);
+        else
+            gg_str(b, "h i", 3);
+    }
+}
+
+/* the vocabulary of gguf_vocab (with a chat template), consumed key dup written twice: order 0 invalid then
+   valid, 1 valid twice, 2 valid then invalid; dup -1 writes each key once */
+static PlasmVocab *gguf_vocab_dup(int dup, int order, char *err, size_t errn) {
+    enum { NT = 258 };
+    char toks[NT][4];
+    size_t tl[NT];
+    unsigned extra = 0;
+    for (unsigned c = 0; c < 256; c++) {
+        unsigned cp = ((c >= 33 && c <= 126) || (c >= 161 && c <= 172) || c >= 174) ? c : 256 + extra++;
+        if (cp < 0x80) {
+            toks[c][0] = (char)cp;
+            tl[c] = 1;
+        } else {
+            toks[c][0] = (char)(0xC0 | (cp >> 6));
+            toks[c][1] = (char)(0x80 | (cp & 0x3F));
+            tl[c] = 2;
+        }
+    }
+    memcpy(toks[256], "hi", 2);
+    tl[256] = 2;
+    tl[257] = 0;
+    PlasmBuf b = {0};
+    plasm_buf_put(&b, "GGUF", 4);
+    gg_u32(&b, 3);
+    gg_u64(&b, 0);
+    gg_u64(&b, 6 + (dup >= 0));
+    for (int key = 0; key < 6; key++) {
+        if (key == dup)
+            gg_entry(&b, key, order != 0, toks, tl, NT);
+        gg_entry(&b, key, key != dup || order != 2, toks, tl, NT);
+    }
+    char path[] = "/tmp/plasm_test_vocab_XXXXXX";
+    int fd = mkstemp(path);
+    PlasmVocab *v = NULL;
+    if (fd >= 0) {
+        ssize_t w = write(fd, b.p, b.n);
+        close(fd);
+        if (w == (ssize_t)b.n)
+            v = plasm_vocab_load(path, err, errn);
+        unlink(path);
+    }
+    plasm_buf_free(&b);
+    return v;
+}
+
+/* a duplicate of any consumed tokenizer key is refused, whichever entry is valid: the engine's metadata reader
+   takes the first entry, so "the last wins" here could approve a vocabulary the engine reads differently */
+static void test_gguf_duplicate_keys(void) {
+    static const char *const names[] = {"tokenizer.ggml.model",  "tokenizer.ggml.pre",   "tokenizer.ggml.tokens",
+                                        "tokenizer.ggml.token_type", "tokenizer.ggml.merges", "tokenizer.chat_template"};
+    char err[512] = "";
+    PlasmVocab *v = gguf_vocab_dup(-1, 0, err, sizeof(err)); /* the reference: loads, and fails only later */
+    CHECK(v != NULL);
+    if (v) {
+        err[0] = 0;
+        CHECK(plasm_vocab_check_qwen4(v, err, sizeof(err)) == -1 && strstr(err, "<|endoftext|>") != NULL);
+        plasm_vocab_free(v);
+    }
+    for (int key = 0; key < 6; key++)
+        for (int order = 0; order < 3; order++) {
+            err[0] = 0;
+            v = gguf_vocab_dup(key, order, err, sizeof(err));
+            char want[96];
+            snprintf(want, sizeof(want), "%s appears more than once", names[key]);
+            CHECK(v == NULL);
+            if (v || !strstr(err, want)) {
+                fprintf(stderr, "  duplicate %s order %d: [%s]\n", names[key], order, err);
+                CHECK(0);
+            }
+            if (v)
+                plasm_vocab_free(v);
+        }
+}
+
 /* ---------------------------------------------------------------- floats as Python's repr() */
 
 /* style 1 of one JSON number */
@@ -1232,6 +1339,8 @@ static void test_py_floats(void) {
         {"1e23", "1e+23"},
         {"2e+400", "Infinity"},
         {"-1e400", "-Infinity"},
+        {"1e100000", "Infinity"},
+        {"1e0000000000000000000000000000005", "100000.0"}, /* leading exponent zeros are not digits to drop */
         {"1e-400", "0.0"},
         {"123", "123"},
         {"-0", "0"},
@@ -1293,6 +1402,38 @@ static void test_py_floats(void) {
     }
 }
 
+/* a long fractional digit run brings an exponent the fast path would truncate back into its range: such numbers
+   go to strtod ("0.<99,999 zeros>1e1000000" is 1e900000, Infinity as Python's json.dumps prints it) */
+static void test_extreme_exponents(void) {
+    static const struct {
+        const char *sign, *exp, *want;
+    } cases[] = {
+        {"", "1e1000000", "Infinity"},   {"-", "1e1000000", "-Infinity"}, {"", "1e100005", "100000.0"},
+        {"-", "1e100005", "-100000.0"},   {"", "1e-1000000", "0.0"},       {"-", "1e-1000000", "-0.0"},
+        {"", "1e99999", "0.1"},     {"", "1E+1000000", "Infinity"},
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        PlasmBuf src = {0};
+        plasm_buf_puts(&src, cases[k].sign);
+        plasm_buf_puts(&src, "0.");
+        for (int i = 0; i < 99999; i++)
+            plasm_buf_putc(&src, '0');
+        plasm_buf_puts(&src, cases[k].exp);
+        char err[128];
+        PlasmJsonDoc *d = plasm_json_parse(src.p, src.n, err, sizeof(err));
+        CHECK(d != NULL);
+        if (d) {
+            PlasmBuf out = {0};
+            plasm_json_write(&out, plasm_json_root(d), 1);
+            plasm_buf_putc(&out, 0);
+            CHECK_STR(out.p, cases[k].want);
+            plasm_buf_free(&out);
+            plasm_json_free(d);
+        }
+        plasm_buf_free(&src);
+    }
+}
+
 int main(void) {
     test_json();
     test_options();
@@ -1306,7 +1447,9 @@ int main(void) {
     test_json_budget();
     test_tool_type_default();
     test_gguf_metadata();
+    test_gguf_duplicate_keys();
     test_py_floats();
+    test_extreme_exponents();
     if (g_fail) {
         fprintf(stderr, "test_tool_call: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;
