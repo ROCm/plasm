@@ -27,6 +27,9 @@ OBJFLAGS  := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 # Fork includes first (ergo/serve, then ergo/ for ergo_consts.inc), then Muse serving.
 ENG_INC   := -I./ -I$(ERGO)/ $(NASM_INC)
 KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I$(ROOT)/toolchain/isa/
+# Every NASM rule writes <target>.d (all %include / incbin files), so an .inc change rebuilds its users.
+# Rules also depend on this Makefile, which carries the build defines.
+DEPF       = -MD $@.d -MT $@ -MP
 
 # --- Kernels the engine loads (ergo_batch.asm cb_kname_tbl + main) ---
 MUSE_SERVING_KERNELS := \
@@ -95,21 +98,21 @@ $(BUILD):
 	mkdir -p $@
 
 # Kernels -------------------------------------------------------------------
-$(BUILD)/k_cb_ergo_%.bin: engine_kernels/k_cb_ergo_%.asm | $(BUILD)
-	$(NASM) $(KFLAGS) $< -o $@
+$(BUILD)/k_cb_ergo_%.bin: engine_kernels/k_cb_ergo_%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) $< -o $@
 
-$(BUILD)/k_ergo_%.bin: $(ERGO)/kernels/k_ergo_%.asm | $(BUILD)
-	$(NASM) $(KFLAGS) $< -o $@
+$(BUILD)/k_ergo_%.bin: $(ERGO)/kernels/k_ergo_%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) $< -o $@
 
-$(patsubst %,$(BUILD)/%.bin,$(AGENT_KERNELS)): $(BUILD)/%.bin: kernels/%.asm | $(BUILD)
-	$(NASM) $(KFLAGS) -Ikernels/ -I./ $(DEFS) $< -o $@
+$(patsubst %,$(BUILD)/%.bin,$(AGENT_KERNELS)): $(BUILD)/%.bin: kernels/%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) $< -o $@
 
 # Muse serving kernels: TP4 variants (k_cb_moe_bucket_fast has a TP4 64-WG path)
-$(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS)): $(BUILD)/%.bin: $(MUSE)/serving/kernels/%.asm | $(BUILD)
-	$(NASM) $(KFLAGS) -I$(MUSE)/serving/ -I$(MUSE)/serving/kernels/ -DMS_SPX_TP4 $< -o $@
+$(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS)): $(BUILD)/%.bin: $(MUSE)/serving/kernels/%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -I$(MUSE)/serving/ -I$(MUSE)/serving/kernels/ -DMS_SPX_TP4 $< -o $@
 
-$(patsubst %,$(BUILD)/%.bin,$(MUSE_KERNELS)): $(BUILD)/%.bin: $(MUSE)/kernels/%.asm | $(BUILD)
-	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@
+$(patsubst %,$(BUILD)/%.bin,$(MUSE_KERNELS)): $(BUILD)/%.bin: $(MUSE)/kernels/%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(NASM_INC) $(KFLAGS) $< -o $@
 
 check-kernels:
 	@missing=0; for b in $(REQUIRED_BINS); do \
@@ -117,27 +120,27 @@ check-kernels:
 	done; if [ $$missing = 0 ]; then echo "all $(words $(REQUIRED_BINS)) engine kernels present in $(BUILD)/"; fi
 
 # Host objects --------------------------------------------------------------
-$(BUILD)/ergo_batch.o: ergo_batch.asm $(FORK_INCS) | $(BUILD)
-	$(NASM) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+$(BUILD)/ergo_batch.o: ergo_batch.asm $(FORK_INCS) Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
-$(BUILD)/ergo_serve.o: ergo_serve.asm $(FORK_INCS) | $(BUILD)
-	$(NASM) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+$(BUILD)/ergo_serve.o: ergo_serve.asm $(FORK_INCS) Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
 $(BUILD)/ergo_serve_main.o: ergo_serve_main.asm $(FORK_INCS) $(BUILD)/k_ergo_init_res_coeff.bin | $(BUILD)
-	$(NASM) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
-$(EXTRA_OBJS): $(BUILD)/%.o: %.asm $(FORK_INCS) | $(BUILD)
-	$(NASM) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+$(EXTRA_OBJS): $(BUILD)/%.o: %.asm $(FORK_INCS) Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
 $(BUILD)/safetensors_ergo.o: $(ERGO)/safetensors_ergo.asm $(ERGO)/ergo_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
-	$(NASM) $(ENG_INC) $(OBJFLAGS) $< -o $@
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(BUILD)
-	$(NASM) $(NASM_INC) $(OBJFLAGS) $< -o $@
+	$(NASM) $(DEPF) $(NASM_INC) $(OBJFLAGS) $< -o $@
 
 # Serving core rebuilt with the fork's settings (never Muse's serving/*.o)
 $(SERVE_CORE_OBJS): $(BUILD)/%.o: $(TOP_SERVE)/%.asm $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc Makefile | $(BUILD)
-	$(NASM) $(NASM_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+	$(NASM) $(DEPF) $(NASM_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
 $(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
@@ -145,10 +148,17 @@ $(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
 
 verify: kernels $(BUILD)/ergo_serve_kfd
 	@for b in $(KERNEL_BINS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b | tail -n 1 || exit 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
+			|| { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
+		echo "$$out" | tail -n 1; \
 	done
+	@python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(KERNEL_BINS) \
+		&& echo "ALU HAZARDS OK: $(words $(KERNEL_BINS)) images" \
+		|| { echo "ALU HAZARDS FOUND (toolchain/verify/g1250_alu_hazards.py)"; exit 1; }
 	! readelf -lW $(BUILD)/ergo_serve_kfd | grep -q INTERP
 	readelf -lW $(BUILD)/ergo_serve_kfd | grep GNU_STACK
 
 clean:
 	rm -rf $(BUILD)
+
+-include $(wildcard $(BUILD)/*.d)
