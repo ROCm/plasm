@@ -74,6 +74,11 @@ python3 -I arch/gfx1103/tools/serve/plasm_openai.py --engine $E \
     --udata /path/to/llama.cpp/src/unicode-data.cpp
 ```
 
+As a permanent service, `tools/serve/plasm-qwen4-docker.service` runs the whole stack inside
+`plasm-tools` and lets systemd own the container (manual `systemctl start`; the unit unloads a
+co-resident model on start - two 35B loads on one 61 GiB APU host are the known GTT D-state
+trap). `tools/serve/plasm-qwen4.service` remains the bare-host variant for non-docker hosts.
+
 ## Notes
 
 Verified on a Radeon 780M (gfx1103, 12 CU, Linux 7.3.4, AMD LLVM 22.0.0git, nasm 3.00),

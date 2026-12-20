@@ -1,0 +1,46 @@
+# Plasm Qwen4-35B-A3B serve on gfx1103 (Radeon 780M) as a docker-managed systemd service.
+# All computation happens inside plasm-tools (see arch/gfx1103/tools/docker/); this unit only
+# owns the container's lifecycle: GPU devices in, OpenAI API out on 127.0.0.1:18563.
+#
+# Example layout (grover): repo in $HOME/plasm/src, model in $HOME/plasm/models, llama.cpp
+# checkout in $HOME/plasm/llama-master (for unicode-data.cpp), image plasm-tools:latest built.
+#
+# Coexistence rule: the engine keeps ~36 GiB of weights resident. The GPU/RAM are NOT shared
+# with another loaded 35B: start this service -> unload the other model; stop it -> the other
+# stack warms back on its next request. Without that handshake two 33-36 GiB loads on a 61 GiB
+# host is the known amdgpu/GTT D-state trap. Install disabled by default:
+#   systemctl start plasm-qwen4.service   (manual)
+[Unit]
+Description=Plasm Qwen4 35B-A3B (gfx1103 KFD runtime, MTP=3), OpenAI API on port 18563
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=dsmirnov
+# idempotent restart: drop any stale container, free the co-resident model, then run
+ExecStartPre=/usr/bin/docker rm -f plasm-serve
+ExecStartPre=-/usr/bin/curl -sf -m 10 -X POST http://127.0.0.1:13305/api/v1/unload
+ExecStart=/usr/bin/docker run --name plasm-serve --rm \
+    -p 127.0.0.1:18563:18563 \
+    -v /home/dsmirnov/plasm/src:/work/plasm \
+    -v /home/dsmirnov/plasm/models:/models \
+    -v /home/dsmirnov/plasm/llama-master:/work/llama:ro \
+    -e PLASM_MODEL_DIR=/models \
+    --device=/dev/kfd --device=/dev/dri --group-add video \
+    --security-opt seccomp=unconfined --ulimit memlock=-1:-1 \
+    plasm-tools:latest python3 -I /work/plasm/arch/gfx1103/tools/serve/plasm_openai.py \
+      --engine /work/plasm/arch/gfx1103/build/b-pf/qwen4/build/qwen4_kfd \
+      --gguf /models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+      --udata /work/llama/src/unicode-data.cpp \
+      --host 0.0.0.0 --port 18563 --model-id qwen4-35b-a3b-plasm
+ExecStop=/usr/bin/docker stop -t 60 plasm-serve
+# the front exits with the engine; a queue-start fault is engine exit 3 -> Restart=on-failure
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=600
+TimeoutStopSec=90
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
