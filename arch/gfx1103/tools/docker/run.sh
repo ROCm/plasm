@@ -11,15 +11,17 @@ set -euo pipefail
 IMG=${IMG:-plasm-tools:latest}
 SRC=${SRC:-$HOME/plasm/src}
 MODELS=${MODELS:-$HOME/plasm/models}
-LOCKS=(-v /tmp/qwen4-gpu.lock:/tmp/qwen4-gpu.lock)
-touch /tmp/qwen4-gpu.lock 2>/dev/null || LOCKS=()   # host /tmp may reject writes; then only lemond-unload discipline guards the GPU
+# Coordination with host GPU jobs is done by the CALLER wrapping this script in
+# `flock /path/to/qwen4-gpu.lock` around the docker run: the container's own /tmp lock
+# is private (mounting the host's lock file here breaks flock on this docker setup, and
+# mounting a host dir onto /tmp collides with the scripts' internal flocks).
 TTY=-i; [ -t 1 ] && TTY=-it
 exec docker run --rm $TTY \
   --device=/dev/kfd --device=/dev/dri --group-add video \
   --cap-add SYS_ADMIN --cap-add SYS_TIME --cap-add SYSLOG \
   --security-opt seccomp=unconfined \
   --ulimit memlock=-1:-1 \
-  -v "$SRC":/work/plasm -v "$MODELS":/models "${LOCKS[@]}" \
+  -v "$SRC":/work/plasm -v "$MODELS":/models \
   -e PLASM_MODEL_DIR=/models \
   -w /work/plasm \
   "$IMG" "${@:-bash}"

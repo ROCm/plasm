@@ -21,7 +21,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get install -y --no-install-recommends \
       rocm-llvm rocm-core hsa-rocr-dev hsakmt-roct-dev \
       binutils gcc make python3 python3-numpy \
-      libxml2 \
+      libxml2 libvulkan1 mesa-vulkan-drivers \
     && rm -rf /var/lib/apt/lists/*
 
 # Plasm's kernels use nasm >= 3.0 warning names (-w-reloc-rel, -w-reloc-abs).

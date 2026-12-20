@@ -42,8 +42,8 @@ docker build -t plasm-tools:latest arch/gfx1103/tools/docker
 
 Everything below runs inside it; the engine links as a static zero-libc ELF, so its binaries
 also run directly on the host. `tools/docker/run.sh` starts a container with `/dev/kfd` and
-`/dev/dri` passed through and the host `/tmp/qwen4-gpu.lock` bind-mounted (flock coordinates
-with host jobs):
+`/dev/dri` passed through; coordinate with host GPU jobs by wrapping the call in
+`flock /tmp/qwen4-gpu.lock` on the host side:
 
 ```bash
 bash arch/gfx1103/tools/docker/run.sh            # shell at /work/plasm, PLASM_MODEL_DIR=/models
@@ -78,9 +78,14 @@ python3 -I arch/gfx1103/tools/serve/plasm_openai.py --engine $E \
 
 Verified on a Radeon 780M (gfx1103, 12 CU, Linux 7.3.4, AMD LLVM 22.0.0git, nasm 3.00),
 2026-12-20: P1 with the ROCr reference; `test_unit` 6/6; QSA GPU tests; prefill harness and
-`pf_gpu` 58/58 with planted failures; end-to-end CLI and serve. Serve (chunked prefill,
-`PF_C=512`, `MAX_SEQ=32768`): ready in 9 s, ~154 tok/s prefill, ~41 tok/s decode (MTP accept
-42/66) — about 2x the llama.cpp Vulkan decode measured on the same APU under lemonade.
+`pf_gpu` 58/58 with planted failures; end-to-end CLI and serve. Sustained 256-token runs
+(chunked prefill, `PF_C=512`, `MAX_SEQ=32764`): plasm 29.4 tok/s decode (MTP 133/369);
+llama.cpp master `80d05b1` on Vulkan 18.4-19.3 tok/s decode, ~326 tok/s pp (its `--spec-type
+draft-mtp` path fails compute on this chip+backend, so it ran without MTP); lemonade's pinned
+llama.cpp with the production flag set incl. MTP: 22.9-24.4 tok/s. So plasm decodes ~20-55%
+faster than the llama.cpp baselines on the same weights, while batch prefill stays llama's
+strength. `p3` parity against both llama.cpp v1.1.1 and master: exact prefixes (2-42 tokens,
+one full 7/7), then Plasm takes llama's second choice at near ties - the family's known limit.
 
 - Greedy ids follow the same known limit as the other gfx11 ports: an exact prefix (7–30 tokens
   on the `p3_set` prompts), then Plasm takes llama.cpp's second choice at a near-tie (load-time
