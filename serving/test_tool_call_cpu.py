@@ -4680,12 +4680,16 @@ def proxy_tests(ctx):
         its base id 267), every special token and the tokenizer class's defaults (Qwen2 / GPT2: EOS
         <|endoftext|>; special_tokens_map.json unread beside an added_tokens_decoder): the EOS is terminal and
         protected, request text spelling it is text, post-EOS data a backend error on both paths and both parsers;
-        a decoder-only ĊĊ is protected the same way, a decoder-only single byte refused"""
+        a decoder-only ĊĊ is protected the same way, a decoder-only single byte refused. (The decoder names
+        tokenizer.json's added tokens too: Transformers 5 rebuilds these classes' backend from the decoder alone -
+        without them the BPE path refuses, see t_proxy_rebuilt_registration_order.)"""
         for cls in ("Qwen2TokenizerFast", "GPT2TokenizerFast"):
             d = hf_dir("dec_%s" % cls, real=True, mergeable=["<|endoftext|>"])
             class_pipeline(d, cls)
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                dec = {str(a["id"]): {k: v for k, v in a.items() if k != "id"} for a in json.load(f)["added_tokens"]}
             write_json(d, "tokenizer_config.json", {
-                "tokenizer_class": cls, "added_tokens_decoder": {"300": dec_entry("<|endoftext|>")}
+                "tokenizer_class": cls, "added_tokens_decoder": {**dec, "300": dec_entry("<|endoftext|>")}
             })  # fmt: skip
             write_json(d, "special_tokens_map.json", {"eos_token": "<|endoftext|>"})
             write_json(d, "generation_config.json", {})
@@ -4699,9 +4703,14 @@ def proxy_tests(ctx):
                 for pl in ("<|endoftext|>", "a<|endoftext|>b"):
                     ids = tk.chat_ids(chat([{"role": "user", "content": pl}]))
                     assert eot not in ids[1:], (cls, label, pl, ids)
-                if label == "bpe" or tf4():  # (5.x's class drops the tool-call tokens decoder entries do not name)
-                    post_eos_rejected(label, tk, eot)
+                post_eos_rejected(label, tk, eot)
             same_prompts(comparable(both_paths(d, bpe_ok)), chat([{"role": "user", "content": "hi"}]))
+            # a decoder naming the EOS alone: Transformers 5's rebuilt backend has no tool-call tokens, Transformers
+            # 4's has tokenizer.json's - the BPE path refuses it
+            write_json(d, "tokenizer_config.json", {
+                "tokenizer_class": cls, "added_tokens_decoder": {"300": dec_entry("<|endoftext|>")}
+            })  # fmt: skip
+            bpe_refuses(d, "Transformers 5" if bpe_ok else "")
         # a decoder-only ĊĊ (two newlines) is protected: markup "\n\n" is its id where the merges make it one
         # (the checkpoint's own encoding; the BPE path refuses it), request text never
         d = hf_dir("dec_nn", real=True, mergeable=["ĊĊ"])
@@ -5051,7 +5060,10 @@ def proxy_tests(ctx):
                         write_json(d, "special_tokens_map.json", smap)
                     if added:
                         write_json(d, "added_tokens.json", added)
-                    tks = both_paths(d, bpe_ok=content != "ĊĊ")
+                    # (Transformers 5 rebuilds a Qwen2 / GPT2 class's backend from a decoder that omits
+                    # tokenizer.json's added tokens: the BPE path refuses that)
+                    rebuilt_drops = lay == "dec" and cls != "PreTrainedTokenizerFast"
+                    tks = both_paths(d, bpe_ok=content != "ĊĊ" and not rebuilt_drops)
                     for label, tk in tks:
                         tid = tk.added_special.get(content)
                         if tid is None and label == "real" and not tf4():  # (5.x reads one of the two lists)
@@ -6593,12 +6605,13 @@ def proxy_tests(ctx):
         r"|\s*[\r\n]+|\s+(?!\S)|\s+"
     )
     THAI = "ทำให้"
+    XACC = "x\u0301"  # (a letter and an accent NFC leaves apart: one word for Qwen3.5's regex, two for Qwen2's)
 
     def qwen35_dir(name, model_type=None, cls="Qwen2TokenizerFast", split=None):
         """a Qwen3.5-style checkpoint (qwen_dir with Qwen3.5's split regex, which keeps marks with letters, and a
-        merge of a Thai word that only that regex keeps whole); model_type: its config.json (None: tokenizer
-        files only)"""
-        d = qwen_dir(name, extra=[gpt2(THAI)])
+        merge of "x" + U+0301, which only that regex keeps in one word); model_type: its config.json (None:
+        tokenizer files only)"""
+        d = qwen_dir(name, extra=[gpt2(XACC)])
         edit_tj(d, lambda tj: tj["pre_tokenizer"]["pretokenizers"][0]["pattern"].update(Regex=split or QWEN35_SPLIT))
         with open(os.path.join(d, "tokenizer_config.json")) as f:
             tcfg = json.load(f)
@@ -6608,12 +6621,18 @@ def proxy_tests(ctx):
         return d
 
     def thai_requests():
-        return [chat([{"role": "user", "content": t}]) for t in (THAI, "ไม่ " + THAI, "\u00e9̖ a\u0301b " + THAI)]
+        texts = (THAI, "ไม่ " + THAI, "\u00e9̖ a\u0301b " + THAI, XACC, "a " + XACC + "y " + XACC)
+        return [chat([{"role": "user", "content": t}]) for t in texts]
+
+    def qwen35_merged(tk, reqs):
+        """how many times the prompts of reqs hold the x + U+0301 merge only Qwen3.5's regex reaches"""
+        xacc = tk.vocab[gpt2(XACC)]
+        return sum(t == xacc for req in reqs for t in tk.chat_ids(req))
 
     def t_proxy_qwen35_tokenizer_only():
         """P1: Transformers 5 loads a Qwen2Tokenizer-class checkpoint with its class's own pre-tokenizer regex,
         Transformers 4 with tokenizer.json's: a Qwen3.5-style tokenizer.json (marks kept with letters) without
-        config.json encodes "ทำให้" differently in the two, so the BPE path refuses it (--hf-tokenizer guidance)
+        config.json encodes "x" + U+0301 differently in the two, so the BPE path refuses it (--hf-tokenizer guidance)
         while the checkpoint path follows the installed Transformers exactly; with config.json's model_type qwen3_5
         (both read the Qwen3.5 regex) and for a Qwen3-style tokenizer-only layout, both paths agree with
         Transformers, prompt for prompt"""
@@ -6622,39 +6641,55 @@ def proxy_tests(ctx):
             tk = op.CheckpointTokenizer(qwen35_dir("q35_only"))
             for req in thai_requests():
                 assert tk.chat_ids(req) == qwen_ref(tk, req), (req["messages"], tk.chat_ids(req))
-        for d in (qwen35_dir("q35_cfg", "qwen3_5"), qwen35_dir("q3_only", split=QWEN_SPLIT)):
+            assert qwen35_merged(tk, thai_requests()) == (3 if tf4() else 0)  # (the two versions differ here)
+        for qwen35, d in ((True, qwen35_dir("q35_cfg", "qwen3_5")), (False, qwen35_dir("q3_only", split=QWEN_SPLIT))):
             tks = both_paths(d)
             for req in thai_requests():
                 got = {label: tk.chat_ids(req) for label, tk in tks}
                 if "real" in got:
                     assert got["bpe"] == got["real"] == qwen_ref(dict(tks)["real"], req), (d, req["messages"], got)
-            if "qwen3_5" in d:
-                assert tks[0][1].vocab[gpt2(THAI)] in got["bpe"], got
+            # (the requests tell the two regexes apart: Qwen3.5's alone keeps x + U+0301 in one word)
+            n = qwen35_merged(tks[0][1], thai_requests())
+            assert n == 3 if qwen35 else n == 0, (d, n)
 
-    def t_proxy_qwen35_resaved():
-        """P2: a Qwen3.5 checkpoint as Transformers 5's save_pretrained writes it (tokenizer_class
-        Qwen3_5Tokenizer, the special tokens a list-form extra_special_tokens, no added_tokens_decoder) is accepted
-        on the BPE path - its class defaults are Qwen2's - with Transformers 5's tables and prompt ids exactly;
-        Transformers 4, which has no Qwen3_5Tokenizer, refuses it on the checkpoint path"""
-        d = qwen35_dir("q35_saved", cls="Qwen3_5Tokenizer")
+    def qwen35_resaved(name, swap=False):
+        """a Qwen3.5 checkpoint as Transformers 5's save_pretrained writes it (tokenizer_class Qwen3_5Tokenizer, the
+        special tokens a list-form extra_special_tokens, no added_tokens_decoder); swap: <think> and </think>
+        exchange places in tokenizer.json's added_tokens, their declared ids kept"""
+        d = qwen35_dir(name, cls="Qwen3_5Tokenizer")
         write_json(d, "tokenizer_config.json", {
             "add_prefix_space": False, "backend": "tokenizers", "bos_token": None, "eos_token": "<|im_end|>",
             "errors": "replace", "extra_special_tokens": ["<|im_start|>", "<|im_end|>"], "is_local": True,
             "model_max_length": 262144, "pad_token": "<|endoftext|>", "split_special_tokens": False,
             "tokenizer_class": "Qwen3_5Tokenizer", "unk_token": None,
         })  # fmt: skip
+        if swap:
+            edit_tj(d, swap_think)
+        return d
+
+    def swap_think(tj):
+        at = tj["added_tokens"]
+        i, j = (next(k for k, a in enumerate(at) if a["content"] == c) for c in ("<think>", "</think>"))
+        at[i], at[j] = at[j], at[i]
+
+    def t_proxy_qwen35_resaved():
+        """P2: a Qwen3.5 checkpoint as Transformers 5's save_pretrained writes it is accepted on the BPE path - its
+        class defaults are Qwen2's - and on the checkpoint path under both Transformers versions (4.x, which has no
+        Qwen3_5Tokenizer, loads it as a generic fast tokenizer with the class's defaults, verified to have
+        Transformers 5's tables and pipeline), with Transformers 5's tables and prompt ids exactly"""
+        d = qwen35_resaved("q35_saved")
         bpe = op.BPETokenizer(d)
         assert bpe._special_map.get("eos_token") == "<|im_end|>", bpe._special_map
-        if have_hf() and tf4():
-            checkpoint_refuses(d, "Qwen3_5Tokenizer")
         reqs = thai_requests() + qwen_requests()
-        if have_hf() and not tf4():
+        assert qwen35_merged(bpe, thai_requests()) == 3
+        if have_hf():
             real = op.CheckpointTokenizer(d)
             for attr in ("added_special", "special_ids", "added_rules", "protected_ids", "eos_ids"):
                 assert getattr(bpe, attr) == getattr(real, attr), (attr, getattr(bpe, attr), getattr(real, attr))
-            assert bpe.bos_id == real.bos_id and bpe._special_map == real.hf.special_tokens_map, bpe._special_map
+            assert bpe.bos_id == real.bos_id and bpe._special_map == real._special_tokens(), bpe._special_map
             for req in reqs:
-                assert bpe.chat_ids(req) == real.chat_ids(req) == qwen_ref(real, req), req["messages"]
+                want = bpe.chat_ids(req)
+                assert real.chat_ids(req) == qwen_ref(real, req) == want, req["messages"]
         else:
             for req in reqs:
                 assert bpe.chat_ids(req), req["messages"]
@@ -6678,6 +6713,139 @@ def proxy_tests(ctx):
                     assert "incompatible tokenizer" in str(e), (at, make.__name__, e)
                 else:
                     raise AssertionError("%s accepted added_tokens %r" % (make.__name__, at))
+
+    # ---------------------------------------------------------------------------------- seventeenth review
+
+    def t_proxy_merge_not_added_rules():
+        """P0: an added token's strip rules apply only where the tokenizer matched it as an added token. A mergeable
+        Ġx also registered rstrip (or lstrip; normalized or not) that the merges made of request " x" takes no
+        request whitespace, and
+        with add_prefix_space off no space is synthetic: the secondary EOS ĠEND the merges make of the request's
+        trailing space and markup "END" is never trusted markup - the prompt is [" ", "x", ĠEN, "D"] (NFC, NFKC)
+        and the backend receives exactly that, as with add_prefix_space on for request "x "; markup " END" is the
+        EOS, as Transformers encodes it"""
+        for form in ("NFC", "NFKC"):
+            for flag, nz in (("rstrip", False), ("lstrip", False), ("rstrip", True)):
+                for aps in (False, True):
+                    d = hf_dir("mna_%s_%s_%d_%d" % (form, flag, nz, aps), real=True, mergeable=["Ġx", "ĠEND"])
+                    edit_tj(d, lambda tj, f=form: tj.update(normalizer={"type": f}))
+                    edit_tj(d, lambda tj, a=aps: tj["pre_tokenizer"].update(add_prefix_space=a))
+                    with open(os.path.join(d, "tokenizer_config.json")) as f:
+                        write_json(d, "tokenizer_config.json", {**json.load(f), "add_prefix_space": aps})
+                    add_added(d, "Ġx", normalized=nz, **{flag: True})
+                    gen_eos(d, "ĠEND")
+                    if not have_hf():
+                        continue
+                    tk = op.CheckpointTokenizer(d)
+                    eos2 = tk.vocab["ĠEND"]
+                    assert eos2 in tk.eos_ids and eos2 in tk.protected_ids, (form, flag, tk.eos_ids)
+                    set_template("real", tk, "{{ messages[0].content }}END")
+                    for q in (" x ", " x  ", "x ", "  x "):
+                        req = chat([{"role": "user", "content": q}])
+                        ids = tk.chat_ids(req)
+                        text = b"".join(tk.id_to_bytes[t] for t in ids)
+                        assert eos2 not in ids and text.endswith(b"END"), (form, flag, aps, q, ids)
+                        assert aps or text == (q + "END").encode(), (form, flag, q, ids)
+                        assert aps or q != " x " or ids == [32, 120, tk.vocab["ĠEN"], 68], (form, flag, ids)
+                        backend_gets("real", tk, req, ids)
+                    set_template("real", tk, "{{ messages[0].content }} END")
+                    req = chat([{"role": "user", "content": "y"}])
+                    assert tk.chat_ids(req)[-1] == eos2 and tk.chat_ids(req) == hf_ref(tk, req), tk.chat_ids(req)
+
+    def t_proxy_rebuilt_registration_order():
+        """P0: Transformers 5 rebuilds a Qwen3_5Tokenizer / Qwen2Tokenizer backend, registering the added tokens in
+        declared-id order, where tokenizers numbers tokenizer.json's in array order: with <think> and </think>
+        exchanged in the array (their declared ids kept) the two give them each other's ids, so the BPE path refuses
+        the layout (--hf-tokenizer guidance) - Transformers 4's generic load of a Qwen3_5Tokenizer checkpoint too -
+        and the checkpoint path follows the installed Transformers: its <think> opens reasoning (finish stop, both
+        parsers, streaming and not)"""
+        tpl = "{{ messages[0].content }}<think>"
+        for k, d in enumerate((qwen35_resaved("q35_swap", swap=True), qwen_dir("q3_swap"))):
+            if k:
+                edit_tj(d, swap_think)
+            bpe_refuses(d, "Transformers 5")
+            if not have_hf():
+                continue
+            if k == 0 and tf4():
+                checkpoint_refuses(d, "Transformers 5")
+                continue
+            tk = op.CheckpointTokenizer(d)
+            with open(os.path.join(d, "tokenizer.json")) as f:
+                declared = tok_ids_json(json.load(f), "<think>")
+            assert k or tk.added_special["<think>"] == declared, tk.added_special
+            set_template("real", tk, tpl)
+            req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+            assert tk.chat_ids(req) == hf_ref(tk, req) == [120, tk.added_special["<think>"]], tk.chat_ids(req)
+            reasoning_kept("real", tk, req)
+        # the unswapped layouts: accepted, Transformers' ids on both paths
+        for d in (qwen35_resaved("q35_noswap"), qwen_dir("q3_noswap")):
+            tks = both_paths(d)
+            for label, tk in tks:
+                set_template(label, tk, tpl)
+            req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+            got = [tk.chat_ids(req) for _, tk in tks]
+            assert all(g == got[0] for g in got), got
+            for label, tk in tks:
+                assert tk.added_special["<think>"] == got[0][-1], (label, tk.added_special)
+                reasoning_kept(label, tk, req)
+
+    def t_proxy_whitespace_token_trace():
+        """P1: tracing a token's characters follows the tokenizer: a normalized two-space added token that strips
+        whitespace on both sides (request "   x" after trusted mergeable <think> markup under NFC) and a
+        WhitespaceSplit + ByteLevel pre-tokenizer that drops spaces (request "a b", add_prefix_space off or on)
+        trace exactly, so the trusted <think> stays the control - the request's own whitespace token is plain text -
+        reasoning open, both parsers, streaming and not"""
+        d = hf_dir("wst_added", real=True, mergeable=["<think>"])
+        edit_tj(d, lambda tj: tj.update(normalizer={"type": "NFC"}))
+        add_added(d, "  ", lstrip=True, rstrip=True, normalized=True, special=False)
+        if have_hf():
+            tk = op.CheckpointTokenizer(d)
+            think = tk.vocab["<think>"]
+            set_template("real", tk, "<think>{{ messages[0].content }}")
+            for q in ("   x", "  x", " x", "    x", "x   ", "   "):
+                req = chat([{"role": "user", "content": q}], tools=TOOLS)
+                assert tk.chat_ids(req) == [think] + list(q.encode()), (q, tk.chat_ids(req))
+            reasoning_kept("real", tk, chat([{"role": "user", "content": "   x"}], tools=TOOLS))
+        for aps in (False, True):
+            d = hf_dir("wst_split_%d" % aps, real=True, mergeable=["<think>"])
+            bl = {"type": "ByteLevel", "add_prefix_space": aps, "trim_offsets": False, "use_regex": False}
+            pre = {"type": "Sequence", "pretokenizers": [{"type": "WhitespaceSplit"}, bl]}
+            edit_tj(d, lambda tj, pre=pre: tj.update(normalizer={"type": "NFC"}, pre_tokenizer=pre))
+            with open(os.path.join(d, "tokenizer_config.json")) as f:
+                write_json(d, "tokenizer_config.json", {**json.load(f), "add_prefix_space": aps})
+            if not have_hf():
+                continue
+            tk = op.CheckpointTokenizer(d)
+            think = tk.vocab["<think>"]
+            set_template("real", tk, "<think>{{ messages[0].content }}")
+            for q in ("a b", "a  b ", " a", "ab"):
+                req = chat([{"role": "user", "content": q}], tools=TOOLS)
+                ids = tk.chat_ids(req)
+                assert ids == hf_ref(tk, req) and ids.count(think) == 1, (aps, q, ids, hf_ref(tk, req))
+            reasoning_kept("real", tk, chat([{"role": "user", "content": "a b"}], tools=TOOLS))
+
+    def t_proxy_qwen35_auto_map():
+        """P1: with an auto_map AutoTokenizer entry (dict or legacy list) and trust_remote_code off, Transformers 5
+        loads tokenizer_config.json's class (Qwen2Tokenizer) even for model_type qwen3_5: with Qwen3.5's
+        tokenizer.json the two Transformers versions then encode "x" + U+0301 differently, so the BPE path refuses
+        it (--hf-tokenizer guidance) while the checkpoint path follows the installed Transformers; with Qwen2's
+        tokenizer.json both paths agree with Transformers"""
+        for k, amap in enumerate(({"AutoTokenizer": ["tok.QTok", None]}, ["tok.QTok", None])):
+            for q2 in (False, True):
+                d = qwen35_dir("q35_amap_%d_%d" % (k, q2), "qwen3_5", split=QWEN_SPLIT if q2 else None)
+                with open(os.path.join(d, "tokenizer_config.json")) as f:
+                    write_json(d, "tokenizer_config.json", {**json.load(f), "auto_map": amap})
+                if not q2:
+                    bpe_refuses(d, "Qwen2Tokenizer")
+                tks = both_paths(d) if q2 else both_paths(d, bpe_ok=False)
+                for req in thai_requests():
+                    got = {label: tk.chat_ids(req) for label, tk in tks}
+                    if "real" in got:
+                        assert got["real"] == qwen_ref(dict(tks)["real"], req), (amap, q2, req["messages"], got)
+                        assert not q2 or got["bpe"] == got["real"], (amap, req["messages"], got)
+                if have_hf():
+                    n = qwen35_merged(dict(tks)["real"], thai_requests())
+                    assert n == (0 if q2 or not tf4() else 3), (amap, q2, n)
 
     return [
         t_proxy_native_parity,
@@ -6760,6 +6928,10 @@ def proxy_tests(ctx):
         t_proxy_qwen35_tokenizer_only,
         t_proxy_qwen35_resaved,
         t_proxy_malformed_added_tokens,
+        t_proxy_merge_not_added_rules,
+        t_proxy_rebuilt_registration_order,
+        t_proxy_whitespace_token_trace,
+        t_proxy_qwen35_auto_map,
         t_proxy_reasoning_options,
         proxy_suite(False),
         proxy_suite(True),

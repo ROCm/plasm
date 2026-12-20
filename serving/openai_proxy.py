@@ -1745,14 +1745,19 @@ _V5_FIXED_TYPES = frozenset(
 
 
 def _v5_class(tcfg, mcfg):
-    """the tokenizer class Transformers 5's AutoTokenizer loads (without "Fast"; None: none named): the one
-    tokenizer_config.json (else config.json) names, unless config.json's model_type registers another class that
-    it fixes (qwen3_5: Qwen3_5Tokenizer whatever is named); with none named, the model type's"""
+    """the tokenizer class Transformers 5's AutoTokenizer loads (without "Fast"; None: none named), as it resolves
+    it with trust_remote_code off: the one tokenizer_config.json (else config.json) names, unless config.json's
+    model_type registers another class that it fixes (qwen3_5: Qwen3_5Tokenizer whatever is named) and
+    tokenizer_config.json has no auto_map AutoTokenizer entry (with one, the named class is loaded as is); with none
+    named, the model type's. (Where it may instead load the generic TokenizersBackend - a model type registered to
+    it - the named class is given: its stricter checks cover both.)"""
     hub = tcfg.get("tokenizer_class") or mcfg.get("tokenizer_class")
     hub = hub.removesuffix("Fast") if isinstance(hub, str) else None
     mt = mcfg.get("model_type")
     reg = _V5_TYPE_CLASS.get(mt) if isinstance(mt, str) else None
-    if hub is None or reg is not None and mt in _V5_FIXED_TYPES:
+    amap = tcfg.get("auto_map")
+    amap = amap.get("AutoTokenizer") if isinstance(amap, dict) else amap
+    if hub is None or amap is None and reg is not None and mt in _V5_FIXED_TYPES:
         return reg
     return hub
 
@@ -1836,7 +1841,7 @@ def _check_added_tokens(data, fname):
 # tokenizer_config.json keys Transformers 5 reads a padding (and so a pad_token) from, which 4.x ignores
 _V5_PADDING_KEYS = ("tokenizer_padding", "_json_padding")
 _SMAP = "special_tokens_map.json"
-_OLD_TRANSFORMERS = "the installed Transformers predates its tokenizer class TokenizersBackend: use Transformers 5"
+_OLD_TRANSFORMERS = "this Transformers predates its class (TokenizersBackend, Qwen3_5Tokenizer): use Transformers 5"
 
 
 def _smap_tokens(smap):
@@ -2205,6 +2210,8 @@ class BPETokenizer:
         pad = data.get("padding")
         if isinstance(pad, dict) and defaults is not None and "pad_token" not in defaults:
             kw.setdefault("pad_token", pad.get("pad_token"))
+        cls5 = _v5_class(tcfg, mcfg)
+        rebuilt = cls5 in _V5_REBUILT  # (Transformers 5 rebuilds its backend: see _check_rebuilt)
         for key in _SPECIAL_KEYS:
             if key not in kw:
                 if defaults is None:
@@ -2213,6 +2220,12 @@ class BPETokenizer:
                         "it; name it in tokenizer_config.json or use --hf-tokenizer" % (key, cls)
                     )
                 kw[key] = defaults.get(key)
+                if rebuilt and _CLASS_DEFAULTS[cls5].get(key) != kw[key]:
+                    raise ValueError(
+                        "incompatible tokenizer for the BPE path: Transformers 5 loads it as %s, whose default %s "
+                        "(%r) is not %r as here; name it in tokenizer_config.json or use --hf-tokenizer"
+                        % (cls5, key, _CLASS_DEFAULTS[cls5].get(key), kw[key])
+                    )
             wrapped = base in _WRAPS_SPECIALS and key in ("bos_token", "eos_token", "unk_token", "pad_token")
             if wrapped and isinstance(kw[key], str):
                 kw[key] = _AT(kw[key], False, False, False, False, True)
@@ -2243,18 +2256,35 @@ class BPETokenizer:
         names = set(map(str, ext))
 
         # one batch: the decoder entries in id order, then the special tokens not registered yet
-        batch = [dec[i] for i in sorted(dec)]
-        known, queued = {*self.added_special, *map(str, batch)}, set(batch)
-        batch += [t for t in ext if not (isinstance(t, str) and t in known) and t not in queued]
-        self._add_tokens(
-            [
+        def final_batch(known):
+            batch = [dec[i] for i in sorted(dec)]
+            known, queued = {*known, *map(str, batch)}, set(batch)
+            batch += [t for t in ext if not (isinstance(t, str) and t in known) and t not in queued]
+            return [
                 _AT(t, False, False, False, t not in names, t in names)
                 if isinstance(t, str)
                 else t._replace(special=t.special or t.content in names)
                 for t in batch
             ]
-        )
 
+        known = {*self.added_special, *map(str, dec.values())}  # (registered when the special tokens are)
+        self._add_tokens(final_batch(self.added_special))
+        self._settle_added()
+        if rebuilt:
+            self._check_rebuilt(cls5, final_batch(()))
+        self._special_map = {
+            k: [str(t) for t in v] if isinstance(v, list) else str(v) for k, v in specials.items() if v
+        }
+        self._cfg_bos = str(specials.get("bos_token") or "") or None
+        self._cfg_eos = str(specials.get("eos_token") or "") or None
+        try:
+            self._check_v5(v5, known)
+        except ValueError as e:
+            raise ValueError("incompatible tokenizer for the BPE path: %s; use --hf-tokenizer" % e) from None
+
+    def _settle_added(self):
+        """the registered added tokens' final state: each content its own id, matched normalized or not (never
+        both), its normalized flag that one (ValueError for a layout the BPE path cannot reproduce)"""
         base_ids = set(self.vocab.values())
         for c, tid in self.added_special.items():
             if self.added_ids[tid] != c or (c not in self.vocab and tid in base_ids):
@@ -2274,15 +2304,41 @@ class BPETokenizer:
                     "not supported (with --hf-tokenizer neither)" % c
                 )
             (self.added_normalized.add if True in self._listed[c] else self.added_normalized.discard)(tid)
-        self._special_map = {
-            k: [str(t) for t in v] if isinstance(v, list) else str(v) for k, v in specials.items() if v
-        }
-        self._cfg_bos = str(specials.get("bos_token") or "") or None
-        self._cfg_eos = str(specials.get("eos_token") or "") or None
-        try:
-            self._check_v5(v5, known)
-        except ValueError as e:
-            raise ValueError("incompatible tokenizer for the BPE path: %s; use --hf-tokenizer" % e) from None
+
+    def _check_rebuilt(self, cls5, batch):
+        """ValueError unless Transformers 5's tables are these: it loads the checkpoint as cls5, which rebuilds its
+        backend from the base vocabulary and merges alone and registers the added tokens in one batch (batch: the
+        added_tokens_decoder entries - tokenizer.json's, keyed by their declared ids, without one in
+        tokenizer_config.json - in id order, then the special tokens not among them), where tokenizers numbers
+        tokenizer.json's added tokens in their array order (and Transformers 4 reads them so): <think> and
+        </think> exchanged in the array, their declared ids kept, take each other's ids in one and not the other;
+        a token tokenizer.json alone registers is missing from Transformers 5's"""
+        sh = object.__new__(BPETokenizer)
+        sh.vocab = self.vocab
+        sh.added_special, sh.added_ids, sh.added_rules, sh.added_normalized, sh.special_ids = {}, {}, {}, set(), set()
+        sh._top_added, sh._special_set, sh._listed, sh._nz_hist, sh._trie = -1, set(), {}, {}, ([], [])
+        sh._norm_cfg = self._norm_cfg
+        sh._add_tokens(batch)
+        sh._settle_added()
+        if sh.added_special != self.added_special:
+            diff = sorted(
+                (c, self.added_special.get(c), sh.added_special.get(c))
+                for c in {*sh.added_special, *self.added_special}
+                if self.added_special.get(c) != sh.added_special.get(c)
+            )
+            c, here, there = diff[0]
+            raise ValueError(
+                "incompatible tokenizer for the BPE path: Transformers 5 loads it as %s, which registers its added "
+                "tokens in declared-id order: %r is id %s there and %s here (tokenizer.json's order); use "
+                "--hf-tokenizer" % (cls5, c, there, here)
+            )
+        for attr, what in (("added_rules", "match rules"), ("added_normalized", "normalized flags"),
+                           ("special_ids", "special flags")):  # fmt: skip
+            if getattr(sh, attr) != getattr(self, attr):
+                raise ValueError(
+                    "incompatible tokenizer for the BPE path: Transformers 5 loads it as %s, whose added tokens' %s "
+                    "differ from tokenizer.json's; use --hf-tokenizer" % (cls5, what)
+                )
 
     def _check_v5(self, regs, before):
         """ValueError (the reason) unless Transformers 5's special tokens (_v5_sources: named, extra) change nothing
@@ -2980,13 +3036,41 @@ class BPETokenizer:
         return self.encode_rendered(rendered)
 
 
+_KEEPS_TEXT = frozenset({"ByteLevel", "Digits", "UnicodeScripts", "Metaspace", "FixedLength"})
+
+
+def _pre_tokenizer_traits(pre):
+    """(whether a step may prepend a space no text holds - a ByteLevel add_prefix_space, a Metaspace prepend -,
+    whether a step may drop text - WhitespaceSplit, a Split / Punctuation that removes its matches, a step not known
+    to keep every character) of a serialized pre-tokenizer"""
+    aps = drops = False
+    stack = [pre]
+    while stack:
+        p = stack.pop()
+        if not isinstance(p, dict):
+            continue
+        kind = p.get("type")
+        if kind == "Sequence":
+            stack.extend(p.get("pretokenizers") or ())
+        elif kind == "ByteLevel":
+            aps = aps or p.get("add_prefix_space", True) is not False
+        elif kind == "Metaspace":
+            aps = aps or p.get("prepend_scheme", "always") != "never"
+        elif kind in ("Split", "Punctuation"):
+            drops = drops or str(p.get("behavior", "")).lower() == "removed"
+        elif kind not in _KEEPS_TEXT:
+            drops = True
+    return aps, drops
+
+
 class CheckpointTokenizer(BPETokenizer):
     """Use the local HF template and exact pre-tokenizer for byte-level BPE models."""
 
     _reconciles = True
+    _pre_traits = (False, False)  # (see _pre_tokenizer_traits: the loaded pre-tokenizer's)
 
     def __init__(self, model_dir):
-        self.hf, v5 = self._load(model_dir)
+        self.hf, v5, ref = self._load(model_dir)
         tk = self._rust_tok = getattr(self.hf, "_tokenizer", None)
         # apply_chat_template encodes with neither truncation nor padding (a tokenizer.json may serialize either; a
         # Transformers call with the defaults disables them the same way)
@@ -2997,6 +3081,7 @@ class CheckpointTokenizer(BPETokenizer):
         data = json.loads(tk.to_str()) if callable(getattr(tk, "to_str", None)) else None
         super().__init__(model_dir, data)
         self._split_special = bool(getattr(tk, "encode_special_tokens", False))
+        self._pre_traits = _pre_tokenizer_traits((data or {}).get("pre_tokenizer"))
         regs, before = _file_registrations(model_dir, _load_json_opt(os.path.join(model_dir, "tokenizer_config.json")))
         self._offsets_tok = self._offsets_copy(tk)
         if self._offsets_tok is not None:
@@ -3011,24 +3096,63 @@ class CheckpointTokenizer(BPETokenizer):
             for src in (*(tpl.values() if isinstance(tpl, dict) else [tpl]), self.chat_src):
                 if isinstance(src, str):  # (refused when it reads a variable only one of 4.x and 5.x binds)
                     self._compile(src)
+        if ref is not None:
+            self._check_reference(ref)
         max_added = max((len(k) for k in self.added_special), default=32)
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
 
+    def _check_reference(self, ref):
+        """ValueError unless the loaded tokenizer's tables are ref's (the BPE path's reading of a class the installed
+        Transformers lacks, see _load): every added token, its id and match flags, the special tokens and BOS /
+        EOS"""
+        for attr in ("vocab", "added_special", "added_rules", "added_normalized", "special_ids", "eos_ids", "bos_id"):
+            if getattr(self, attr) != getattr(ref, attr):
+                raise ValueError(
+                    "incompatible tokenizer: the installed Transformers has no Qwen3_5Tokenizer and its generic "
+                    "tokenizer loads other %s than Transformers 5 does; use Transformers 5" % attr.replace("_", " ")
+                )
+        mine = {k: v for k, v in self._special_tokens().items() if k != "additional_special_tokens"}
+        if mine != {k: v for k, v in ref._special_map.items() if k != "additional_special_tokens"}:
+            raise ValueError(
+                "incompatible tokenizer: the installed Transformers has no Qwen3_5Tokenizer and its generic "
+                "tokenizer binds other special tokens (%r) than Transformers 5 does; use Transformers 5" % (mine,)
+            )
+
     @staticmethod
     def _load(model_dir):
-        """(AutoTokenizer's tokenizer, the Transformers 5 special tokens its tables must already hold, or None).
-        TokenizersBackend (Transformers 5's generic tokenizer.json class, the name Qwen4's compatibility tokenizer
-        gives) is PreTrainedTokenizerFast where the installed Transformers predates it; 5.x's own special tokens
-        (_v5_sources) are then verified on the loaded tables (_check_v5), an extra_special_tokens 4.x cannot read
-        (not a mapping) left to that check. A tokenizer Transformers fails to load, whatever the exception, is
-        refused (ValueError)."""
+        """(AutoTokenizer's tokenizer, the Transformers 5 special tokens its tables must already hold or None, the
+        BPE path's reading its tables must equal or None). TokenizersBackend (Transformers 5's generic tokenizer.json
+        class, the name Qwen4's compatibility tokenizer gives) and Qwen3_5Tokenizer (the name 5.x's save_pretrained
+        gives a Qwen3.5 checkpoint) are PreTrainedTokenizerFast where the installed Transformers predates them -
+        Qwen3_5Tokenizer with its class's default special tokens, the BPE path's emulation of 5.x's rebuild being
+        the reference (_check_reference); 5.x's own special tokens (_v5_sources) are then verified on the loaded
+        tables (_check_v5), an extra_special_tokens 4.x cannot read (not a mapping) left to that check. A tokenizer
+        Transformers fails to load, whatever the exception, is refused (ValueError)."""
         import transformers
 
         kw = {"local_files_only": True, "trust_remote_code": False}
         tcfg = _load_json_opt(os.path.join(model_dir, "tokenizer_config.json"))
         smap = _load_json_opt(os.path.join(model_dir, _SMAP))  # (both JSON objects, or refused here)
-        v5, load = None, transformers.AutoTokenizer
-        if tcfg.get("tokenizer_class") == "TokenizersBackend" and not hasattr(transformers, "TokenizersBackend"):
+        v5, ref, load = None, None, transformers.AutoTokenizer
+        cls = tcfg.get("tokenizer_class")
+        cls = cls.removesuffix("Fast") if isinstance(cls, str) else None
+        if cls in ("TokenizersBackend", "Qwen3_5Tokenizer") and not hasattr(transformers, cls):
+            if cls == "Qwen3_5Tokenizer":
+                # Transformers 5's save_pretrained names a Qwen3.5 checkpoint's class so; 5.x rebuilds its backend
+                # (Qwen3.5's normalizer and pre-tokenizer, the added tokens in declared-id order, Qwen2's default
+                # special tokens): the generic class must load exactly that, which the BPE path's emulation of both
+                # versions verifies - its tables are compared once loaded (_check_reference)
+                try:
+                    ref = BPETokenizer(model_dir)
+                except ValueError as e:
+                    why = str(e).removeprefix("incompatible tokenizer for the BPE path: ")
+                    raise ValueError(
+                        "incompatible tokenizer: Transformers %s has no Qwen3_5Tokenizer and its generic tokenizer "
+                        "would not load this checkpoint as Transformers 5 does (%s); use Transformers 5"
+                        % (transformers.__version__, why.removesuffix("; use --hf-tokenizer"))
+                    ) from None
+                named = {*tcfg, *({} if "added_tokens_decoder" in tcfg else smap)}
+                kw.update((k, v) for k, v in _CLASS_DEFAULTS[cls].items() if k not in named)
             # (Transformers reads special_tokens_map.json only without an added_tokens_decoder)
             sources = _convert_added(tcfg), _smap_tokens({} if "added_tokens_decoder" in tcfg else smap)
             try:
@@ -3039,7 +3163,7 @@ class CheckpointTokenizer(BPETokenizer):
                 kw["extra_special_tokens"] = {}
             load = transformers.PreTrainedTokenizerFast
         try:
-            return load.from_pretrained(model_dir, **kw), v5
+            return load.from_pretrained(model_dir, **kw), v5, ref
         except Exception as e:  # noqa: BLE001 - any loader failure (a KeyError on a malformed padding, ...)
             raise ValueError(
                 "incompatible tokenizer: Transformers %s cannot load it (%s: %s)"
@@ -3089,6 +3213,7 @@ class CheckpointTokenizer(BPETokenizer):
         self._init_controls()
         self._safe_cached.cache_clear()
         self._bpe_word_cached.cache_clear()
+        self.__dict__.pop("_ways", None)
 
     def _normalizer(self):
         """the loaded tokenizer's normalizer (normalized added tokens are matched after it)"""
@@ -3424,11 +3549,12 @@ class CheckpointTokenizer(BPETokenizer):
         nm = _NormMap(norm, self._norm_forms, text, a0, a1)
         nb = nm.n.encode("utf-8", "surrogatepass")
         toks = [self.id_to_bytes.get(t, b"") for t in ids[i:j]]
-        if b"".join(toks) == nb:
-            bpos = list(itertools.accumulate(map(len, toks), initial=0))
+        aps, drops = self._pre_traits
+        if not aps and not drops and self.added_ids.keys().isdisjoint(ids[i:j]) and b"".join(toks) == nb:
+            bpos = list(itertools.accumulate(map(len, toks), initial=0))  # (the only way base tokens spell nb)
             rng = list(itertools.pairwise(bpos))
         else:
-            rng = self._walk_piece(nb, ids[i:j], toks, norm)
+            rng = self._walk_piece(nb, ids[i:j], self._dropped(nm.n) if drops else frozenset())
             if rng is None:
                 out[i:j] = [(a0, a1)] * (j - i)
                 return
@@ -3450,50 +3576,112 @@ class CheckpointTokenizer(BPETokenizer):
 
         out[i:j] = [nm.span(char(p), char_end(q)) if q > p else nm.span(char(p), char(p)) for p, q in rng]
 
-    def _walk_piece(self, nb, ids, toks, norm):
-        """the bytes [p, q) of the normalized piece nb each token takes, where they do not simply concatenate to it:
-        an lstrip / rstrip added token consumes the whitespace next to it, a normalized added token is its
-        normalized spelling, a base-vocabulary entry also registered as an added token its byte-level bytes, and a
-        ByteLevel prefix space is no byte of nb; None when the tokens do not spell nb so"""
+    def _dropped(self, ns):
+        """the byte positions of the normalized piece ns the pre-tokenizer may drop (it has a step that removes
+        text): those of the characters its own pre-tokenization of ns leaves out, and every whitespace character
+        (pre-tokenized between added tokens, a run may split otherwise)"""
+        covered = bytearray(len(ns))
+        for _, (a, b) in self._rust_tok.pre_tokenizer.pre_tokenize_str(ns):
+            covered[a:b] = b"\x01" * (b - a)
+        out, pos = set(), 0
+        for k, c in enumerate(ns):
+            n = len(c.encode("utf-8", "surrogatepass"))
+            if not covered[k] or c in _RUST_WS:
+                out.update(range(pos, pos + n))
+            pos += n
+        return out
+
+    def _token_ways(self, tid):
+        """how token tid can spell bytes of a normalized piece: ([its byte-level bytes as the model makes it -
+        without the leading space, too, when a ByteLevel add_prefix_space may have prepended one no text holds],
+        (lstrip, normalized spelling, rstrip) when the tokenizer can match it there as a normalized added token,
+        else None)"""
+        ways = self.__dict__.setdefault("_ways", {})
+        got = ways.get(tid)
+        if got is None:
+            plain, added = [], None
+            base = self._base_tok.get(tid)
+            if base is not None:
+                try:
+                    bb = bytes(self.u2b[c] for c in base)
+                except KeyError:
+                    bb = base.encode("utf-8", "surrogatepass")
+                plain.append(bb)
+                if self._pre_traits[0] and bb[:1] == b" ":
+                    plain.append(bb[1:])
+            content = self.added_ids.get(tid)
+            if content and tid in self.added_normalized and not (self._split_special and tid in self.special_ids):
+                ls, rs = self.added_rules.get(tid, (False, False, False))[:2]
+                spelled = self._normalizer()(content).encode("utf-8", "surrogatepass")
+                if spelled:
+                    added = (ls, spelled, rs)
+            got = ways[tid] = (plain, added)
+        return got
+
+    def _walk_piece(self, nb, ids, drop):
+        """[(p, q)]: the bytes of the normalized piece nb each token of ids may take, over every way the tokens can
+        spell it (the hull of them, so a token is never given fewer characters than it may hold; None: no way). A
+        token the model made is its byte-level bytes where it lies - an added token's strip rules do not apply to
+        it, its leading space is no byte of nb only where a ByteLevel add_prefix_space may have prepended it; a
+        normalized added token the tokenizer matched there is its normalized spelling with the whitespace an lstrip
+        one takes before its leftmost match and an rstrip one after it (_token_ways); bytes the pre-tokenizer
+        drops (drop) are no token's."""
+        m = len(nb)
+        dend = list(range(m + 1))  # dend[p]: the end of the droppable bytes from p
+        for p in sorted(drop, reverse=True):
+            if p < m:
+                dend[p] = dend[p + 1]
         ws = tuple(c.encode() for c in _RUST_WS)
 
-        def skip(p):
-            while True:
-                w = next((w for w in ws if nb.startswith(w, p)), None)
-                if w is None:
-                    return p
-                p += len(w)
+        def space(p):  # the whitespace character at p (None: none)
+            return next((w for w in ws if nb.startswith(w, p)), None)
 
-        rng, p = [], 0
-        for tid, tb in zip(ids, toks):
-            ls = rs = False
-            alts = [tb]
-            if tid in self.added_ids:
-                ls, rs = self.added_rules.get(tid, (False, False, False))[:2]
-                if tid in self.added_normalized:
-                    alts.append(norm(self.added_ids[tid]).encode("utf-8", "surrogatepass"))
-            base = self._base_tok.get(tid)
-            if base is not None and tid in self.added_ids:
-                try:
-                    alts.append(bytes(self.u2b[c] for c in base))
-                except KeyError:
-                    pass
-            start = p
-            if ls:
-                p = skip(p)
-            for alt in alts:
-                if nb.startswith(alt, p):
-                    p += len(alt)
-                    break
-                if alt[:1] == b" " and nb.startswith(alt[1:], p):
-                    p += len(alt) - 1
-                    break
-            else:
+        ways = self.__dict__.get("_ways", {})
+
+        def ends(q, way):  # where token way can end when it starts at q
+            plain, added = way
+            out = [q + len(b) for b in plain if nb.startswith(b, q)]
+            if added is not None:
+                ls, spelled, rs = added
+                a = q
+                while not nb.startswith(spelled, a):  # (lstrip: the whitespace before its leftmost match)
+                    w = space(a) if ls else None
+                    if w is None:
+                        return out
+                    a += len(w)
+                e = a + len(spelled)
+                while rs and (w := space(e)) is not None:
+                    e += len(w)
+                out.append(e)
+            return out
+
+        # one way at a time while there is just one (the common case: no byte dropped, no choice), then every way
+        n, k, p, head = len(ids), 0, 0, []
+        while k < n and not drop:
+            got = ends(p, ways.get(ids[k]) or self._token_ways(ids[k]))
+            if len(got) != 1:
+                if not got:
+                    return None
+                break
+            head.append((p, got[0]))
+            p, k = got[0], k + 1
+        layer, edges = (p,), []
+        for tid in ids[k:]:
+            way = ways.get(tid) or self._token_ways(tid)
+            ek = [(p, q, e) for p in layer for q in range(p, dend[p] + 1) for e in ends(q, way)]
+            if not ek:
                 return None
-            if rs:
-                p = skip(p)
-            rng.append((start, p))
-        return rng if p == len(nb) else None
+            layer = {e for _, _, e in ek}
+            edges.append(ek)
+        good = {e for e in layer if dend[e] == m}
+        rng = [None] * len(edges)
+        for j in range(len(edges) - 1, -1, -1):
+            ok = [(p, q, e) for p, q, e in edges[j] if e in good]
+            if not ok:
+                return None
+            rng[j] = (min(q for _, q, _ in ok), max(e for _, _, e in ok))
+            good = {p for p, _, _ in ok}
+        return head + rng
 
     def _region_ids(self, ctx, a, b):
         """text[a:b] as [plain, literal, ..., plain]: the predicted literals wholly inside it, plain text around them"""
