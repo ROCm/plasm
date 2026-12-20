@@ -42,6 +42,10 @@ section .data
 align 4
 global sched_max_run
 sched_max_run:   dd 0
+align 8
+global radix_swa_cuts, radix_swa_cut_pages
+radix_swa_cuts:      dq 0           ; prefix hits shortened by radix_match_prefix_swa
+radix_swa_cut_pages: dq 0           ; pages dropped by those cuts
 
 section .text
 
@@ -967,7 +971,7 @@ sched_build_batch:
     mov     rcx, [rsp + 0x10]               ; out_full_pages
     mov     r8,  [rsp + 0x18]               ; out_swa_pages
     lea     r9,  [rsp + 0x08]               ; &last_node
-    call    radix_match_prefix
+    call    radix_match_prefix_swa          ; usable hit: live SWA window before the first new token
     mov     r14d, eax                       ; hit_pages
 
     test    r14d, r14d
@@ -1490,6 +1494,124 @@ sched_cancel_req:
     mov     dword [rax + SchedReq.state], REQ_STATE_FINISHED
     inc     dword [rdi + Scheduler.n_finished_total]
 .done:
+    ret
+
+; ----------------------------------------------------------------------------
+; u32 radix_match_prefix_swa(RadixTree *tree [rdi], const u32 *tokens [rsi], u32 n_tokens [edx],
+;                            u32 *out_full_pages [rcx], u32 *out_swa_pages [r8], u32 *out_last_node [r9])
+; radix_match_prefix, shortened to a hit the engine can resume from. The scheduler releases a
+; request's SWA pages outside the sliding window before radix_insert, so cached nodes keep a
+; RADIX_NULL pid_swa except near the end of each inserted sequence. The first new token at
+; position 16*H attends to SWA keys from 16*H - (window - 1), i.e. logical pages
+; H - SWA_WIN_PAGES .. H - 1: those must be live, and every full page 0 .. H - 1 must be live.
+; Otherwise attention reads page 0xffffffff (base - 4 KiB). Backs H off to the largest usable
+; length (each null page j inside the window forces H <= j), clears out_*[H .. hit) and re-matches
+; at H so *out_last_node is the node of page H - 1 (RADIX_NULL for H = 0). out_swa_pages NULL =
+; no SWA pool: only the full check applies. Counts cuts in radix_swa_cuts / radix_swa_cut_pages.
+; ----------------------------------------------------------------------------
+%define SCHED_SWA_WIN_PAGES ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE)
+global radix_match_prefix_swa
+radix_match_prefix_swa:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; 16-byte aligned for the calls
+    mov     r12, rdi                        ; tree
+    mov     r13, rsi                        ; tokens
+    mov     r14, rcx                        ; out_full_pages
+    mov     r15, r8                         ; out_swa_pages
+    mov     [rsp + 0x00], r9                ; out_last_node
+    call    radix_match_prefix              ; same arguments
+    mov     ebx, eax                        ; h = raw hit pages
+    mov     ebp, eax                        ; H = usable hit pages
+
+    ; every full page live
+    test    r14, r14
+    jz      .swa
+    xor     ecx, ecx
+.full_lp:
+    cmp     ecx, ebp
+    jae     .swa
+    cmp     dword [r14 + rcx*4], RADIX_NULL
+    je      .full_cut
+    inc     ecx
+    jmp     .full_lp
+.full_cut:
+    mov     ebp, ecx
+
+.swa:
+    test    r15, r15
+    jz      .settle
+.win_lp:
+    test    ebp, ebp
+    jz      .settle
+    mov     ecx, ebp
+    sub     ecx, SCHED_SWA_WIN_PAGES        ; lo = max(0, H - window pages)
+    jae     .lo_ok
+    xor     ecx, ecx
+.lo_ok:
+    mov     edx, ebp
+.scan_lp:
+    dec     edx                             ; j = H - 1 .. lo
+    cmp     dword [r15 + rdx*4], RADIX_NULL
+    je      .win_cut
+    cmp     edx, ecx
+    ja      .scan_lp
+    jmp     .settle                         ; window live
+.win_cut:
+    mov     ebp, edx                        ; H = j, then check the new window
+    jmp     .win_lp
+
+.settle:
+    cmp     ebp, ebx
+    je      .ret
+    mov     ecx, ebp
+.clr_lp:
+    cmp     ecx, ebx
+    jae     .clr_done
+    test    r14, r14
+    jz      .clr_swa
+    mov     dword [r14 + rcx*4], RADIX_NULL
+.clr_swa:
+    test    r15, r15
+    jz      .clr_next
+    mov     dword [r15 + rcx*4], RADIX_NULL
+.clr_next:
+    inc     ecx
+    jmp     .clr_lp
+.clr_done:
+    inc     qword [radix_swa_cuts]
+    mov     eax, ebx
+    sub     eax, ebp
+    add     [radix_swa_cut_pages], rax
+    test    ebp, ebp
+    jnz     .rematch
+    mov     rax, [rsp + 0x00]
+    test    rax, rax
+    jz      .ret
+    mov     dword [rax], RADIX_NULL
+    jmp     .ret
+.rematch:
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, ebp
+    shl     edx, KV_PAGE_SHIFT
+    mov     rcx, r14
+    mov     r8, r15
+    mov     r9, [rsp + 0x00]
+    call    radix_match_prefix              ; exactly H pages: sets *out_last_node
+.ret:
+    mov     eax, ebp
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
