@@ -195,7 +195,9 @@ g_mgpu_ts:          resq 2              ; struct timespec for mgpu_now_ns
 g_sync_deadline:    resq 1              ; kfd_mgpu_sync_all wall-clock deadline (ns)
 global g_ring_stalls, g_ring_overruns
 g_ring_stalls:      resq 1              ; times an enqueue waited for ring space
-g_ring_overruns:    resq 1              ; times the wait gave up (packet written over an unread slot)
+g_ring_overruns:    resq 1              ; times the wait gave up (packet dropped)
+global g_mgpu_fatal
+g_mgpu_fatal:       resd 1              ; sticky: a packet was dropped; every later sync fails
 
 section .data
 align 4
@@ -1169,6 +1171,7 @@ kfd_mgpu_enqueue:
 
     mov r10,[rbp + GpuCtx.wptr_val]
     call mgpu_ring_reserve      ; slot r10 must be free (CP read past it)
+    jc .enq_done                ; no space: packet dropped, g_mgpu_fatal set, next sync fails
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6                   ; slot * 64
@@ -1351,7 +1354,9 @@ kfd_mgpu_enqueue_ib:
     jne .prof_copy
 
 .copy_lp:
+    mov [rbp + GpuCtx.wptr_val],r10     ; packets < r10 are complete: a kick may publish them
     call mgpu_ring_reserve
+    jc .copy_done
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -1410,7 +1415,9 @@ kfd_mgpu_enqueue_ib:
     mov r13,rsi
     mov r14d,edx
 .prof_copy_lp:
+    mov [rbp + GpuCtx.wptr_val],r10
     call mgpu_ring_reserve
+    jc .prof_copy_end
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -1446,6 +1453,7 @@ kfd_mgpu_enqueue_ib:
     add r13,64
     dec r14d
     jnz .prof_copy_lp
+.prof_copy_end:
     pop r14
     pop r13
     pop r9
@@ -1597,6 +1605,44 @@ kfd_mgpu_kick_all:
     ret
 
 ; ----------------------------------------------------------------------------
+; kfd_mgpu_snapshot(rdi = u64 out[g_n_gpus * 6]) -> eax = g_n_gpus
+; Failure record, host reads only (no sync, no doorbell, no queue teardown). Per GPU:
+; queued_disps, software write index (wptr_val), last kicked write index,
+; amd_queue_t.read_dispatch_id (+0x80: CP consumption, may run ahead of execution),
+; amd_queue_t.write_dispatch_id (+0x38), sync barrier signal value (+0x08).
+; ----------------------------------------------------------------------------
+global kfd_mgpu_snapshot
+kfd_mgpu_snapshot:
+    push rbx
+    xor ecx,ecx
+    lea r8,[g_gpus]
+.lp:
+    cmp ecx,[g_n_gpus]
+    jge .done
+    mov eax,[r8 + GpuCtx.queued_disps]
+    mov [rdi + 0],rax
+    mov rax,[r8 + GpuCtx.wptr_val]
+    mov [rdi + 8],rax
+    mov rax,[r8 + GpuCtx.last_kick_wptr]
+    mov [rdi + 16],rax
+    mov rdx,[r8 + GpuCtx.va_ptrs]
+    mov rax,[rdx + AMD_Q_READ_DISP_ID]
+    mov [rdi + 24],rax
+    mov rax,[rdx + AMD_Q_WRITE_DISP_ID]
+    mov [rdi + 32],rax
+    mov rdx,[r8 + GpuCtx.va_sig]
+    mov rax,[rdx + AMD_SIG_VALUE]
+    mov [rdi + 40],rax
+    add rdi,48
+    add r8,GpuCtx_size
+    inc ecx
+    jmp .lp
+.done:
+    mov eax,[g_n_gpus]
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; mgpu_now_ns -> rax = CLOCK_MONOTONIC in ns. Preserves every other register.
 ; ----------------------------------------------------------------------------
 mgpu_now_ns:
@@ -1625,12 +1671,15 @@ mgpu_now_ns:
 ; no unread packet. The enqueue paths never checked: a step that queued more than
 ; MGPU_AQL_RING_PKTS packets ahead of the CP overwrote live packets. Fast path:
 ; one compare against a cached read index. Slow path: refresh it from
-; amd_queue_t.read_dispatch_id, kick this GPU's already-written packets (the CP
-; cannot drain packets it was not told about) and wait. Gives up after
-; MGPU_RING_SPIN_MAX pauses (counted in g_ring_overruns; the old behaviour).
+; amd_queue_t.read_dispatch_id, kick every GPU's written packets (GpuCtx.wptr_val
+; is kept current by all writers) and wait. CF = 0: slot free. CF = 1: gave up
+; after MGPU_RING_SPIN_MAX pauses (or an earlier failure): g_mgpu_fatal is set, the
+; caller must not write the packet, and kfd_mgpu_sync_all returns -1 from then on.
 ; Preserves every register.
 ; ----------------------------------------------------------------------------
 mgpu_ring_reserve:
+    cmp dword [g_mgpu_fatal],0
+    jne .fail_fast
     push rax
     mov rax,r10
     sub rax,[rbp + GpuCtx.rd_cache]
@@ -1638,6 +1687,9 @@ mgpu_ring_reserve:
     jb .fast
     push rcx
     push rdx
+    push r8
+    push r9
+    push r10
     push r11
     mov rdx,[rbp + GpuCtx.va_ptrs]
     mov rdx,[rdx + AMD_Q_READ_DISP_ID]
@@ -1647,19 +1699,10 @@ mgpu_ring_reserve:
     cmp rax,MGPU_AQL_RING_PKTS - MGPU_RING_HEADROOM
     jb .out
     inc qword [g_ring_stalls]
-    ; kick the packets already written on this GPU
-    mov rcx,[rbp + GpuCtx.wptr_val]
-    cmp rcx,[rbp + GpuCtx.last_kick_wptr]
-    je .wait
-    mov rdx,[rbp + GpuCtx.va_ptrs]
-    mov [rdx + AMD_Q_WRITE_DISP_ID],rcx
-    sfence
-    mov [rbp + GpuCtx.last_kick_wptr],rcx
-    lea r11,[rcx - 1]
-    mov rdx,[rbp + GpuCtx.doorbell_ptr]
-    mov [rdx],r11
-    sfence
-.wait:
+    ; Publish every GPU's written packets, not only this one's: the CP here may be
+    ; running a collective that waits on a peer whose packets the host has not kicked.
+    call kfd_mgpu_kick_all
+    mov r10,[rsp + 8]                   ; restore r10 (kick_all clobbers it)
     mov ecx,MGPU_RING_SPIN_MAX
 .spin:
     pause
@@ -1671,15 +1714,34 @@ mgpu_ring_reserve:
     jb .seen
     dec ecx
     jnz .spin
+    ; No progress: never write over an unread packet. Fail sticky; the caller drops the
+    ; packet and the next kfd_mgpu_sync_all returns -1.
     inc qword [g_ring_overruns]
+    mov dword [g_mgpu_fatal],1
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rax
+    stc
+    ret
 .seen:
     mov [rbp + GpuCtx.rd_cache],rdx
 .out:
     pop r11
+    pop r10
+    pop r9
+    pop r8
     pop rdx
     pop rcx
 .fast:
     pop rax
+    clc
+    ret
+.fail_fast:
+    stc
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1690,6 +1752,10 @@ kfd_mgpu_sync_all:
     push rbx
     push rbp
     push r12
+
+    mov rax,-1
+    cmp dword [g_mgpu_fatal],0          ; a dropped packet: this batch is incomplete
+    jne .ret
 
     xor r12d,r12d
 .emit_lp:
@@ -1707,6 +1773,7 @@ kfd_mgpu_sync_all:
     ; Append 64-byte HSA_PACKET_TYPE_BARRIER_AND (type=3, bar=1, SYS/SYS)
     mov r10,[rbp + GpuCtx.wptr_val]
     call mgpu_ring_reserve
+    jc .sync_fail
     mov eax,r10d
     and eax,MGPU_AQL_RING_MASK
     shl rax,6
@@ -1760,6 +1827,7 @@ kfd_mgpu_sync_all:
     call mgpu_now_ns
     cmp rax,[g_sync_deadline]
     jb .spin_outer
+.sync_fail:
     mov rax,-1
     jmp .ret
 .next_gpu:
