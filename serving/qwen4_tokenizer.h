@@ -65,6 +65,7 @@ int plasm_vocab_encode_prompt_max(const PlasmVocab *v, const PlasmPrompt *p, siz
 
 /* Qwen4-35B-A3B: the engine's vocabulary size and the control token ids (PLASM_CTL_* order) */
 #define PLASM_QWEN4_N_VOCAB 248320u
+#define PLASM_QWEN4_ENDOFTEXT 248044 /* <|endoftext|>: the engine stops on it and on <|im_end|> */
 extern const int32_t plasm_qwen4_ctl_ids[PLASM_CTL_N];
 
 #endif

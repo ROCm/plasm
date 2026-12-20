@@ -5,3 +5,4 @@ test_scheduler_evict
 test_scheduler_preempt
 test_scheduler_swa_commit
 san/
+test_openai_serve_conn

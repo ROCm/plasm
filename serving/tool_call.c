@@ -280,6 +280,8 @@ typedef struct {
     char *err;
     size_t errn;
     int failed;
+    size_t values, max_values; /* values parsed so far; the limit (0 = none) */
+    int too_many;
 } JP;
 
 static void jp_fail(JP *p, const char *msg) {
@@ -586,6 +588,12 @@ static PlasmJson *jp_value(JP *p) {
         jp_fail(p, "unexpected end");
         return NULL;
     }
+    if (p->max_values && ++p->values > p->max_values) {
+        if (!p->failed && p->err && p->errn)
+            snprintf(p->err, p->errn, "the request has more than %zu JSON values", p->max_values);
+        p->failed = p->too_many = 1;
+        return NULL;
+    }
     unsigned char c = p->s[p->i];
     if (c == '{')
         return jp_container(p, 1);
@@ -623,10 +631,16 @@ static PlasmJson *jp_value(JP *p) {
 }
 
 PlasmJsonDoc *plasm_json_parse(const char *s, size_t n, char *err, size_t errn) {
+    return plasm_json_parse_max(s, n, 0, NULL, err, errn);
+}
+
+PlasmJsonDoc *plasm_json_parse_max(const char *s, size_t n, size_t max_values, int *too_many, char *err, size_t errn) {
     PlasmJsonDoc *d = calloc(1, sizeof(*d));
     if (!d)
         oom();
-    JP p = {d, (const unsigned char *)s, n, 0, 0, err, errn, 0};
+    JP p = {d, (const unsigned char *)s, n, 0, 0, err, errn, 0, 0, max_values, 0};
+    if (too_many)
+        *too_many = 0;
     if (err && errn)
         err[0] = 0;
     PlasmJson *v = jp_value(&p);
@@ -636,6 +650,8 @@ PlasmJsonDoc *plasm_json_parse(const char *s, size_t n, char *err, size_t errn) 
             jp_fail(&p, "trailing data");
     }
     if (!v || p.failed) {
+        if (too_many)
+            *too_many = p.too_many;
         plasm_json_free(d);
         return NULL;
     }

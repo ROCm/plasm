@@ -1,6 +1,7 @@
 /*
  * serving/plasm_openai_serve.c - native OpenAI-compatible HTTP/1.1 + SSE front for Plasm's persistent Qwen4
- * serve engines. C11 + serving/http_epoll.o (raw Linux syscalls: listen, accept4, epoll, read, write, close)
+ * serve engines. C11 + serving/http_epoll.o (raw Linux syscalls: listen, accept4, epoll, read, write, shutdown,
+ * close)
  * + serving/tool_call.o + serving/qwen4_tokenizer.o. No Python on the serving path.
  *
  *   plasm_openai_serve --engine ENGINE --gguf GGUF_OR_DIR [--host 127.0.0.1] [--port 18563]
@@ -52,6 +53,7 @@ extern int64_t plasm_sys_setsockopt(int fd, int level, int optname, const void *
 extern int64_t plasm_sys_read(int fd, void *buf, uint64_t count);
 extern int64_t plasm_sys_write(int fd, const void *buf, uint64_t count);
 extern int64_t plasm_sys_close(int fd);
+extern int64_t plasm_sys_shutdown(int fd, int how);
 extern int64_t plasm_http_listen_tcp4(uint32_t ipv4_net_order, uint16_t port, uint16_t *out_bound_port);
 extern int64_t plasm_http_write_all(int fd, const void *buf, uint64_t len);
 
@@ -61,6 +63,11 @@ extern int64_t plasm_http_write_all(int fd, const void *buf, uint64_t len);
 #define OUT_HIGH (4u << 20)                    /* pending output that pauses reading more requests */
 #define OUT_MAX (64u << 20)                    /* a client this far behind is dropped (its request cancelled) */
 #define MAX_QUEUE 1024u                        /* requests waiting for the engine */
+#define MAX_JSON_VALUES 65536u                 /* JSON values per request body (plus the context for token ids) */
+#define MAX_STOPS 16u                          /* stop strings per request */
+#define MAX_STOPS_S "16"
+#define MAX_STOP_LEN 256u                      /* bytes per stop string */
+#define MAX_STOP_LEN_S "256"
 #define TAG_LISTEN 1u
 #define TAG_ENG_OUT 2u
 #define TAG_ENG_IN 3u
@@ -136,7 +143,7 @@ typedef struct {
 
 struct Req {
     Conn *conn; /* NULL once the response is complete or the client went away */
-    int chat, stream, include_usage;
+    int chat, stream, include_usage; /* include_usage: 1, 0, or -1 when not given */
     char id[48];
     long created;
     PlasmIds prompt;
@@ -290,11 +297,13 @@ static void conn_update_events(Conn *c) {
 #define LINGER_MAX (4u << 20)
 
 static void conn_linger(Conn *c) {
+    if (c->closed || c->lingering) /* idempotent: one shutdown, one entry in G.linger */
+        return;
     if (c->peer_eof) { /* nothing more can arrive that we did not read */
         conn_close(c);
         return;
     }
-    if (shutdown(c->fd, SHUT_WR) != 0 || c->req) {
+    if (plasm_sys_shutdown(c->fd, SHUT_WR) != 0 || c->req) {
         conn_close(c);
         return;
     }
@@ -344,6 +353,8 @@ static int linger_sweep(void) {
 }
 
 static void conn_flush(Conn *c) {
+    if (c->closed || c->lingering) /* a lingering connection has written everything and shut its side */
+        return;
     while (!c->closed && c->out_off < c->out.n) {
         int64_t w = plasm_sys_write(c->fd, c->out.p + c->out_off, c->out.n - c->out_off);
         if (w > 0) {
@@ -746,11 +757,10 @@ static void eng_line(const char *s, size_t n) {
             if (r) {
                 e->slots[slot] = NULL;
                 r->st_decoded = (long)f[1];
-                /* every admitted request emits its first token; D:<rid>:0 without a cancel is a rejection */
-                if (f[1] == 0 && r->n_tokens == 0 && !r->cancel_sent)
-                    req_fail(r, "the engine rejected the request");
-                else
-                    req_engine_done(r);
+                /* D:<rid>:0 with no token is a valid empty completion: the first generated token was EOS
+                   (PR #104 .pf_finish_zero). Admission is the front's job (slots and context come from the
+                   engine's S: / C: lines, checked again at dispatch), so it is never read as a rejection. */
+                req_engine_done(r);
             }
             eng_dispatch();
         } else if ((s[0] == 'M' || s[0] == 'F') && (k == 3 || k == 4)) {
@@ -1174,9 +1184,17 @@ static void req_respond_final(Req *r, int hit_length) {
     if (r->stream) {
         chunk_head(r, &b);
         plasm_buf_puts(&b, r->chat ? "\"delta\":{}," : "\"text\":\"\",");
-        plasm_buf_printf(&b, "\"finish_reason\":\"%s\"%s}]}", finish, truncated ? ",\"truncated_tool_call\":true" : "");
+        plasm_buf_printf(&b, "\"finish_reason\":\"%s\"%s}]", finish, truncated ? ",\"truncated_tool_call\":true" : "");
+        /* stream_options.include_usage true: a separate usage chunk (choices: []) follows (the OpenAI-style
+           order); false: no usage; not given: the usage rides on the finish chunk (what openai_proxy.py has
+           always sent) */
+        if (r->include_usage < 0) {
+            plasm_buf_puts(&b, ",\"usage\":");
+            usage_json(r, &b);
+        }
+        plasm_buf_putc(&b, '}');
         sse_send(r, &b);
-        if (r->include_usage) {
+        if (r->include_usage > 0) {
             b.n = 0;
             plasm_buf_puts(&b, "{\"id\":");
             plasm_buf_json_str(&b, r->id, strlen(r->id), 0);
@@ -1334,20 +1352,22 @@ static int json_int_mod64(const PlasmJson *v, uint64_t *out) {
 
 static int parse_sampling(const PlasmJson *body, Req *r, char *err, size_t errn) {
     double t = 0.0, tp = 1.0, mp = 0.0;
-    /* the engine reads float32: the ranges are checked again on the narrowed values (1e100 -> inf,
-       1e-100 -> 0, 0.999999999 -> 1 would otherwise reach the wire) */
+    /* the ranges are checked on the exact double first (top_p 1.00000001 is out of range even though it
+       narrows to 1.0f), then again on the float32 the engine reads (1e100 -> inf, 1e-100 -> 0,
+       0.999999999 -> 1 would otherwise reach the wire) */
     const PlasmJson *v = plasm_json_get(body, "temperature");
     if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &t) || t < 0.0 || !isfinite((float)t)))
         BAD("temperature must be a finite number >= 0 (float32)");
     v = plasm_json_get(body, "top_p");
-    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &tp) || !((float)tp > 0.0f) || (float)tp > 1.0f))
+    if (v && v->type != PLASM_JSON_NULL &&
+        (!json_num(v, &tp) || !(tp > 0.0) || tp > 1.0 || !((float)tp > 0.0f) || (float)tp > 1.0f))
         BAD("top_p must be a finite number in (0, 1] (float32)");
     uint64_t tk = 0;
     v = plasm_json_get(body, "top_k");
     if (v && v->type != PLASM_JSON_NULL && (json_uint(v, &tk) != 1 || tk > UINT32_MAX))
         BAD("top_k must be an integer >= 0");
     v = plasm_json_get(body, "min_p");
-    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &mp) || mp < 0.0 || !((float)mp < 1.0f)))
+    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &mp) || mp < 0.0 || !(mp < 1.0) || !((float)mp < 1.0f)))
         BAD("min_p must be a finite number in [0, 1) (float32)");
     uint64_t seed = 0;
     v = plasm_json_get(body, "seed");
@@ -1395,28 +1415,35 @@ static int parse_common(const PlasmJson *body, Req *r, char *err, size_t errn) {
     int rc = parse_sampling(body, r, err, errn);
     if (rc)
         return rc;
+    /* at most MAX_STOPS strings of at most MAX_STOP_LEN bytes: stop scanning stays O(1) per generated byte */
     const PlasmJson *st = plasm_json_get(body, "stop");
+    const PlasmJson *const *sv = NULL;
+    size_t ns = 0;
     if (st && st->type == PLASM_JSON_STRING) {
-        if (st->len && !memchr(st->str, 0, st->len)) {
-            r->stops = malloc(sizeof(char *));
-            if (!r->stops)
-                abort();
-            r->stops[r->nstops++] = strdup(st->str);
-        }
+        sv = &st;
+        ns = 1;
     } else if (st && st->type == PLASM_JSON_ARRAY) {
-        r->stops = malloc(sizeof(char *) * (st->n + 1));
-        if (!r->stops)
-            abort();
-        for (size_t i = 0; i < st->n; i++) {
-            const PlasmJson *s = st->items[i];
-            if (s->type != PLASM_JSON_STRING)
-                BAD("stop must be a string or a list of strings");
-            if (s->len && memchr(s->str, 0, s->len) == NULL)
-                r->stops[r->nstops++] = strdup(s->str);
-        }
+        sv = (const PlasmJson *const *)st->items;
+        ns = st->n;
     } else if (st && st->type != PLASM_JSON_NULL) {
         BAD("stop must be a string or a list of strings");
     }
+    if (ns > MAX_STOPS)
+        BAD("stop holds at most " MAX_STOPS_S " strings");
+    for (size_t i = 0; i < ns; i++) {
+        if (sv[i]->type != PLASM_JSON_STRING)
+            BAD("stop must be a string or a list of strings");
+        if (sv[i]->len > MAX_STOP_LEN)
+            BAD("each stop string is at most " MAX_STOP_LEN_S " bytes");
+    }
+    if (ns) {
+        r->stops = malloc(sizeof(char *) * ns);
+        if (!r->stops)
+            abort();
+    }
+    for (size_t i = 0; i < ns; i++)
+        if (sv[i]->len && !memchr(sv[i]->str, 0, sv[i]->len))
+            r->stops[r->nstops++] = strdup(sv[i]->str);
     for (size_t i = 0; i < r->nstops; i++)
         if (strlen(r->stops[i]) > r->max_stop)
             r->max_stop = strlen(r->stops[i]);
@@ -1424,16 +1451,17 @@ static int parse_common(const PlasmJson *body, Req *r, char *err, size_t errn) {
     if (sm && sm->type != PLASM_JSON_NULL && sm->type != PLASM_JSON_TRUE && sm->type != PLASM_JSON_FALSE)
         BAD("stream must be a boolean");
     r->stream = sm && sm->type == PLASM_JSON_TRUE;
-    /* the usage chunk (choices: []) follows the finish chunk unless stream_options.include_usage is false */
-    r->include_usage = 1;
+    /* stream_options.include_usage: 1 true (a separate usage chunk, choices: [], after the finish chunk), 0 false
+       (no usage), -1 not given (the finish chunk carries the usage) */
+    r->include_usage = -1;
     const PlasmJson *so = plasm_json_get(body, "stream_options");
     if (so && so->type != PLASM_JSON_NULL && so->type != PLASM_JSON_OBJECT)
         BAD("stream_options must be an object");
     const PlasmJson *iu = so ? plasm_json_get(so, "include_usage") : NULL;
     if (iu && iu->type != PLASM_JSON_NULL && iu->type != PLASM_JSON_TRUE && iu->type != PLASM_JSON_FALSE)
         BAD("stream_options.include_usage must be a boolean");
-    if (iu && iu->type == PLASM_JSON_FALSE)
-        r->include_usage = 0;
+    if (iu && (iu->type == PLASM_JSON_TRUE || iu->type == PLASM_JSON_FALSE))
+        r->include_usage = iu->type == PLASM_JSON_TRUE;
     return 0;
 }
 
@@ -1511,25 +1539,28 @@ static int build_completion(const PlasmJson *body, Req *r, char *err, size_t err
 
 static void handle_completion(Conn *c, int chat, const char *body, size_t blen, int keep_alive) {
     char err[512];
-    PlasmJsonDoc *d = plasm_json_parse(body, blen, err, sizeof(err));
+    /* refuse before parsing: a request that cannot be queued costs no JSON tree */
+    if (G.eng.state != E_READY) {
+        send_err(c, 503, "the engine is loading", keep_alive);
+        return;
+    }
+    if (G.eng.nqueued >= MAX_QUEUE) {
+        send_err(c, 503, "too many requests are waiting for the engine; retry later", keep_alive);
+        return;
+    }
+    /* The JSON tree costs ~90 bytes per value, so the value count is capped: MAX_JSON_VALUES for messages, tools
+       and options, plus one value per context token for a completions prompt given as token ids. */
+    int too_many = 0;
+    size_t max_values = MAX_JSON_VALUES + (chat ? 0 : (size_t)G.eng.max_total);
+    PlasmJsonDoc *d = plasm_json_parse_max(body, blen, max_values, &too_many, err, sizeof(err));
     if (!d) {
-        send_err(c, 400, err, keep_alive);
+        send_err(c, too_many ? 413 : 400, err, keep_alive);
         return;
     }
     const PlasmJson *root = plasm_json_root(d);
     if (root->type != PLASM_JSON_OBJECT) {
         plasm_json_free(d);
         send_err(c, 400, "body must be a JSON object", keep_alive);
-        return;
-    }
-    if (G.eng.state != E_READY) {
-        plasm_json_free(d);
-        send_err(c, 503, "the engine is loading", keep_alive);
-        return;
-    }
-    if (G.eng.nqueued >= MAX_QUEUE) {
-        plasm_json_free(d);
-        send_err(c, 503, "too many requests are waiting for the engine; retry later", keep_alive);
         return;
     }
     Req *r = calloc(1, sizeof(*r));
@@ -1691,7 +1722,14 @@ static void conn_process_requests(Conn *c) {
         }
         char method[16], path[1024];
         size_t ml = (size_t)(sp1 - s), pl = (size_t)(sp2 - sp1 - 1);
-        if (ml >= sizeof(method) || pl >= sizeof(path)) {
+        int line_bad = ml >= sizeof(method) || pl >= sizeof(path);
+        /* method = token; request-target = visible characters only (NUL, CTLs, DEL and spaces are refused, so
+           "GET /health\0/hidden" cannot pass as /health once the target becomes a C string) */
+        for (size_t i = 0; i < ml && !line_bad; i++)
+            line_bad = !is_tchar((unsigned char)s[i]);
+        for (size_t i = 0; i < pl && !line_bad; i++)
+            line_bad = (unsigned char)sp1[1 + i] <= 0x20 || (unsigned char)sp1[1 + i] == 0x7f;
+        if (line_bad) {
             conn_reject(c, 400, "bad request line");
             return;
         }
@@ -1865,6 +1903,30 @@ static void accept_all(void) {
             G.conns->all_prev = c;
         G.conns = c;
     }
+}
+
+/* one epoll event on a client. Once a connection lingers (possibly entered while handling EPOLLIN of this very
+   event) only its discard-reads remain: no writable processing, so conn_linger can never run twice. */
+static void conn_event(Conn *c, uint32_t ev) {
+    if (c->closed)
+        return;
+    if (c->lingering) {
+        if (ev & (EPOLLHUP | EPOLLERR))
+            conn_close(c);
+        else
+            conn_linger_read(c);
+        return;
+    }
+    if (ev & (EPOLLIN | EPOLLRDHUP))
+        conn_readable(c);
+    if (c->closed || c->lingering)
+        return;
+    if (ev & (EPOLLHUP | EPOLLERR)) { /* reset or fully closed: a disconnect */
+        conn_close(c);
+        return;
+    }
+    if (ev & EPOLLOUT)
+        conn_flush(c);
 }
 
 static void bury(void) {
@@ -2116,22 +2178,7 @@ int main(int argc, char **argv) {
                 if (e->in_fd >= 0)
                     eng_flush();
             } else {
-                Conn *c = (Conn *)(uintptr_t)tag;
-                if (c->closed)
-                    continue;
-                if (c->lingering) {
-                    if (ev & (EPOLLHUP | EPOLLERR))
-                        conn_close(c);
-                    else
-                        conn_linger_read(c);
-                    continue;
-                }
-                if (ev & (EPOLLIN | EPOLLRDHUP))
-                    conn_readable(c);
-                if (!c->closed && (ev & (EPOLLHUP | EPOLLERR))) /* reset or fully closed: a disconnect */
-                    conn_close(c);
-                if (!c->closed && (ev & EPOLLOUT))
-                    conn_flush(c);
+                conn_event((Conn *)(uintptr_t)tag, ev);
             }
         }
         bury();

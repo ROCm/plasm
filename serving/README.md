@@ -62,5 +62,7 @@ server detects which one from the engine's startup lines. Chat requests accept
 `enable_thinking`, `preserve_thinking` and `chat_template_kwargs` (keys
 `enable_thinking`, `reasoning_effort` and `preserve_thinking` only). `openai_proxy.py` applies the same rules. Responses carry `reasoning_content`, `content` and
 `tool_calls`; a tool call cut off by `max_tokens` finishes with `"length"` and
-`"truncated_tool_call": true`. `--tokenize [--special]` and `--render` read stdin and
-print token IDs for offline checks.
+`"truncated_tool_call": true`. Streams carry the usage on the finish chunk, or, with
+`stream_options.include_usage: true`, in a separate chunk with `choices: []` after it
+(`false`: no usage). `stop` takes at most 16 strings of at most 256 bytes. `--tokenize
+[--special]` and `--render` read stdin and print token IDs for offline checks.

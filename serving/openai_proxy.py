@@ -988,20 +988,36 @@ def _extract_tok_str(val):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Trusted template text vs untrusted request text (anti-injection). Every string that comes from the request
-# (message content, reasoning, tool definitions, tool call names and arguments) is escaped before the template
-# renders it: each added-token literal in it (<|im_end|>, <tool_call>, ...) gets ESC after its first character,
-# and ESC itself is doubled. The rendered string then holds added-token literals only where the template wrote
-# them; encode_escaped() splits at those (control ids), unescapes the text between them and encodes that text
-# without added-token matching, so request text can never become a control id.
+# Trusted template text vs untrusted request text (anti-injection). The template renders request strings (message
+# content, reasoning, tool definitions, tool call names, argument keys and values) next to its own markup, and
+# string concatenation erases the boundary between them: two content parts "<|im_" + "end|>", or an argument key
+# "<|im_end|" before the template's ">", spell a control token that neither string holds. So every request string
+# is marked before rendering, character by character, such that no added-token literal can be matched across
+# any of its characters:
+#   - BRK follows every character that starts an added-token literal (no literal can start inside the string,
+#     whatever comes after it, so splitting a literal across parts or across the string's end does not help);
+#   - BRK precedes the first character if it can continue a literal (none can start in the template text and run
+#     into the string), and also precedes the first non-space character after leading whitespace (a template
+#     that trims the string keeps that guard);
+#   - an ESC or BRK already in the string becomes ESC + itself.
+# Both are Unicode noncharacters that no added token contains; unescaping drops every lone BRK and the ESC of
+# each ESC pair, so it is unambiguous even where the marks of two adjacent strings meet.
+# Structural values the template compares (role, type) only get the first rule (no literal starts with their
+# characters in practice, and they must compare equal). After rendering, every added-token literal left in the
+# text is wholly template markup. Tokenization keeps that split: the rendered text is cut at those literals
+# (control ids), and each piece between them is unescaped and encoded as plain text with no added-token matching,
+# so request text can never become a control id, in any tokenizer path.
 # ---------------------------------------------------------------------------------------------------------------
 
-ESC = "\ufdd0"  # a Unicode noncharacter
-_UNESC_RE = re.compile(ESC + "(" + ESC + "?)")
+ESC = "\ufdd0"  # Unicode noncharacters
+BRK = "\ufdd1"
+_ESC_IN_RE = re.compile("[" + ESC + BRK + "]")
+_UNESC_RE = re.compile(ESC + "([" + ESC + BRK + "])|" + BRK)
+_STRUCTURAL_KEYS = frozenset(("role", "type"))
 
 
 def unescape_untrusted(s):
-    return _UNESC_RE.sub(lambda m: m.group(1), s) if ESC in s else s
+    return _UNESC_RE.sub(lambda m: m.group(1) or "", s) if (ESC in s or BRK in s) else s
 
 
 def _normalize_messages(messages):
@@ -1027,13 +1043,18 @@ def _normalize_messages(messages):
                 if not _name_valid(fn.get("name")):
                     raise ValueError("each assistant tool call needs a function name without control characters")
                 a = fn.get("arguments")
-                if isinstance(a, str):
+                if isinstance(a, str):  # a JSON text: it must hold an object ("null", "[]", "1" are a 400)
                     a = a.strip(_ASCII_WS)
-                    try:
-                        a = json.loads(a, parse_constant=_reject_constant) if a else None
-                    except ValueError:
-                        raise ValueError("tool call arguments must be a JSON object") from None
-                if a is None:
+                    if not a:
+                        a = {}
+                    else:
+                        try:
+                            a = json.loads(a, parse_constant=_reject_constant)
+                        except (ValueError, RecursionError):
+                            raise ValueError("tool call arguments must be a JSON object") from None
+                        if not isinstance(a, dict):
+                            raise ValueError("tool call arguments must be a JSON object")
+                elif a is None:  # absent or JSON null: no arguments
                     a = {}
                 if not isinstance(a, dict):
                     raise ValueError("tool call arguments must be a JSON object")
@@ -1064,6 +1085,8 @@ class BPETokenizer:
             if item.get("special", True):
                 self.special_ids.add(tid)
             self.id_to_tok[tid] = content
+
+        self.n_vocab = max(self.id_to_tok) + 1 if self.id_to_tok else 0  # generated ids are checked against it
 
         merges = data["model"]["merges"]
         self.ranks = {tuple(m.split() if isinstance(m, str) else m): i for i, m in enumerate(merges)}
@@ -1164,22 +1187,64 @@ class BPETokenizer:
         raise ValueError(msg)
 
     def _init_escape(self):
-        lits = sorted((t for t in getattr(self, "added_special", {}) if len(t) >= 2), key=len, reverse=True)
-        self._esc_re = re.compile("|".join(re.escape(t) for t in lits)) if lits else None
+        lits = [t for t in getattr(self, "added_special", {}) if len(t) >= 2]
+        if any(ESC in t or BRK in t for t in lits):
+            raise ValueError("an added token contains U+FDD0 or U+FDD1, the proxy's escape characters")
+        first = sorted({t[0] for t in lits})
+        self._esc_first_re = re.compile("[" + "".join(re.escape(c) for c in first) + "]") if first else None
+        self._esc_inner = frozenset(c for t in lits for c in t[1:])
+
+    def _esc_str(self, s, lead):
+        """One request string marked (see above). lead: also guard its start (values and argument keys)."""
+        if ESC in s or BRK in s:
+            s = _ESC_IN_RE.sub(lambda m: ESC + m.group(0), s)
+        fr = self._esc_first_re
+        if fr is not None:
+            s = fr.sub(lambda m: m.group(0) + BRK, s)
+        inner = self._esc_inner
+        if lead and s and inner:
+            if s[0] in inner:
+                s = BRK + s
+            else:
+                j = 0
+                while j < len(s) and s[j].isspace():
+                    j += 1
+                if 0 < j < len(s) and s[j] in inner:
+                    s = s[:j] + BRK + s[j:]
+        return s
+
+    def _esc_tree(self, v, lead, msg=False, lead_keys=False):
+        if isinstance(v, str):
+            return self._esc_str(v, lead)
+        if isinstance(v, dict):
+            out = {}
+            for k, x in v.items():
+                ek = self._esc_str(k, lead_keys) if isinstance(k, str) else k
+                if k in _STRUCTURAL_KEYS and isinstance(x, str) and not lead_keys:
+                    out[ek] = self._esc_str(x, False)
+                else:
+                    # assistant tool call arguments are printed key by key: their keys are guarded too
+                    args = msg and k == "arguments"
+                    out[ek] = self._esc_tree(x, lead, msg, lead_keys or args)
+            return out
+        if isinstance(v, (list, tuple)):
+            return [self._esc_tree(x, lead, msg, lead_keys) for x in v]
+        return v
 
     def escape_untrusted(self, v):
-        """v with every string (and object key) escaped: added-token literals cannot survive rendering."""
-        if isinstance(v, str):
-            s = v.replace(ESC, ESC + ESC) if ESC in v else v
-            er = getattr(self, "_esc_re", None)
-            while er is not None and er.search(s):
-                s = er.sub(lambda m: m.group(0)[0] + ESC + m.group(0)[1:], s)
-            return s
-        if isinstance(v, dict):
-            return {self.escape_untrusted(k): self.escape_untrusted(x) for k, x in v.items()}
-        if isinstance(v, (list, tuple)):
-            return [self.escape_untrusted(x) for x in v]
-        return v
+        """Template options / tool definitions: every string and key marked so that no added-token literal can
+        start inside it (keys keep their spelling for template lookups)."""
+        return self._esc_tree(v, False)
+
+    def escape_messages(self, messages):
+        """Chat messages: every string marked, values and argument keys with their start guarded as well."""
+        return self._esc_tree(messages, True, msg=True)
+
+    def _trusted_split(self, text):
+        """The rendered, marked text as [plain, literal, plain, ..., plain]: the literals are template markup,
+        the plain pieces are unescaped (their request characters can no longer form a literal)."""
+        parts = self.special_re.split(text) if self.special_re else [text]
+        return [p if i % 2 else unescape_untrusted(p) for i, p in enumerate(parts)]
 
     def _encode_text(self, text):
         """Plain text, no added-token matching."""
@@ -1189,18 +1254,16 @@ class BPETokenizer:
         return ids
 
     def encode_escaped(self, text, add_bos=False):
-        """Encode a rendered template whose request strings went through escape_untrusted: added-token literals
-        are control ids, the text between them is unescaped and encoded as plain text."""
+        """Encode a rendered template over marked request strings: the template's added-token literals are
+        control ids, the text between them is encoded as plain text (no added-token matching)."""
         ids = [self.bos_id] if (add_bos and self.bos_id is not None) else []
-        parts = self.special_re.split(text) if self.special_re else [text]
-        for p in parts:
+        for i, p in enumerate(self._trusted_split(text)):
             if not p:
                 continue
-            sp_id = self.added_special.get(p)
-            if sp_id is not None:
-                ids.append(sp_id)
+            if i % 2:
+                ids.append(self.added_special[p])
             else:
-                ids.extend(self._encode_text(unescape_untrusted(p)))
+                ids.extend(self._encode_text(p))
         return ids
 
     @functools.lru_cache(maxsize=262144)  # noqa: B019 - one tokenizer per process: the cache is the point
@@ -1263,7 +1326,7 @@ class BPETokenizer:
             raise ValueError("Model directory has no chat_template.jinja or tokenizer_config.json chat_template")
         kwargs = self.escape_untrusted(dict(extra or {}))
         kwargs.update(
-            messages=self.escape_untrusted(_normalize_messages(messages)),
+            messages=self.escape_messages(_normalize_messages(messages)),
             tools=self.escape_untrusted(tools) if tools is not None else None,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,
@@ -1330,19 +1393,20 @@ class CheckpointTokenizer(BPETokenizer):
         return self.hf.encode(text, add_special_tokens=False, split_special_tokens=True)
 
     def encode_escaped(self, text, add_bos=False):
-        if ESC not in text:
-            # No request string held an added-token literal: every literal here is the template's, so the
-            # plain encoder (and its prefix cache, keyed by this exact text) gives the trusted ids.
-            return self.encode(text, add_bos=add_bos)
+        parts = self._trusted_split(text)
+        plain = "".join(parts)
+        if self.special_re is None or self.special_re.split(plain) == parts:
+            # The unmarked text has exactly the template's literals, at the same places: the normal encoder
+            # (and its prefix cache, keyed by this exact text) matches only trusted markup and gives the same ids.
+            return self.encode(plain, add_bos=add_bos)
         ids = []
-        for p in self.special_re.split(text):
+        for i, p in enumerate(parts):
             if not p:
                 continue
-            sp_id = self.added_special.get(p)
-            if sp_id is not None:
-                ids.append(sp_id)
+            if i % 2:
+                ids.append(self.added_special[p])
             else:
-                ids.extend(self._encode_plain(unescape_untrusted(p)))
+                ids.extend(self._encode_plain(p))
         if add_bos and self.bos_id is not None and ids[:1] != [self.bos_id]:
             ids.insert(0, self.bos_id)
         return ids
@@ -1356,7 +1420,7 @@ class CheckpointTokenizer(BPETokenizer):
         if _tools_active(request):
             options["tools"] = self.escape_untrusted(request["tools"])
         rendered = self.hf.apply_chat_template(
-            self.escape_untrusted(_normalize_messages(request.get("messages", []))),
+            self.escape_messages(_normalize_messages(request.get("messages", []))),
             add_generation_prompt=_add_generation_prompt(request),
             tokenize=False,
             **options,
@@ -1461,8 +1525,35 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _content_length(self):
+        """The request body length; None after a 400 (the connection then closes: the request boundary is
+        unknown). One Content-Length of decimal digits, and never together with Transfer-Encoding."""
+        h = self.headers
+
+        def all_of(name):
+            if hasattr(h, "get_all"):
+                return h.get_all(name) or []
+            v = h.get(name)
+            return [] if v is None else [v]
+
+        lens = all_of("Content-Length")
+        err = None
+        if all_of("Transfer-Encoding"):
+            err = "both Transfer-Encoding and Content-Length" if lens else "Transfer-Encoding is not supported"
+        elif len(lens) > 1:
+            err = "more than one Content-Length"
+        elif lens and not (lens[0].strip(" \t").isascii() and lens[0].strip(" \t").isdigit()):
+            err = "bad Content-Length"
+        if err:
+            self.close_connection = True
+            self._send_json(400, {"error": err}, {"Connection": "close"})
+            return None
+        return int(lens[0].strip(" \t")) if lens else 0
+
     def _passthrough(self, method):
-        clen = int(self.headers.get("Content-Length", "0"))
+        clen = self._content_length()
+        if clen is None:
+            return
         body = self.rfile.read(clen) if clen > 0 else b""
         conn = http.client.HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=120)
         try:
@@ -1502,17 +1593,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._passthrough("POST")
             return
         if path not in ("/v1/completions", "/v1/chat/completions"):
+            clen = self._content_length()
+            if clen is None:
+                return
+            if clen:  # consume the body: it must not be read as the next request
+                self.rfile.read(clen)
             self._send_json(404, {"error": f"Unknown endpoint {path}"})
             return
 
         is_chat = path == "/v1/chat/completions"
-        try:
-            clen = int(self.headers.get("Content-Length", "0"))
-            if clen < 0:
-                raise ValueError
-        except ValueError:
-            self.close_connection = True
-            self._send_json(400, {"error": "bad Content-Length"})
+        clen = self._content_length()
+        if clen is None:
             return
         # Tool arguments can contain integers beyond the 64-bit range: json keeps them exact (Python ints).
         try:
@@ -1525,7 +1616,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         try:
             opts = _request_scalars(req_obj)
-        except ValueError as e:
+        except (ValueError, TypeError, OverflowError) as e:
             self._send_json(400, {"error": str(e)})
             return
         model, max_tokens, stream, ignore_eos, temperature, include_usage = opts
@@ -1533,7 +1624,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         tok = self.server.tok
         if is_chat:
-            tc_err = validate_tool_request(req_obj)
+            try:
+                tc_err = validate_tool_request(req_obj)
+            except (ValueError, TypeError, OverflowError, RecursionError) as e:
+                tc_err = str(e) or "invalid request"
             if tc_err:
                 self._send_json(400, {"error": tc_err})
                 return
@@ -1542,8 +1636,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             if req_obj.get("prompt_token_ids"):
                 ptids = req_obj["prompt_token_ids"]
-                if not isinstance(ptids, list) or not all(type(x) is int and x >= 0 for x in ptids):
-                    raise ValueError("prompt_token_ids must be a list of token ids")
+                nv = _vocab_size(tok)
+                if not isinstance(ptids, list) or not all(_token_id_ok(x, nv) for x in ptids):
+                    raise ValueError("prompt_token_ids must be a list of token ids in the vocabulary range")
                 prompt_ids = list(ptids)
             elif is_chat:
                 prompt_ids = tok.chat_ids(req_obj)
@@ -1552,20 +1647,24 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if isinstance(prompt, list):
                     prompt = prompt[0] if prompt else ""
                 prompt_ids = tok.encode(str(prompt), add_bos=True)
-        except (ValueError, TypeError, jinja2.TemplateError) as e:
+        except (ValueError, TypeError, OverflowError, RecursionError, jinja2.TemplateError) as e:
             self._send_json(400, {"error": str(e)})
             return
 
-        be_body = _json_dumps_bytes(
-            {
-                "model": model,
-                "prompt_token_ids": prompt_ids,
-                "max_tokens": max_tokens,
-                "stream": True,
-                "ignore_eos": ignore_eos,
-                "temperature": temperature,
-            }
-        )
+        try:
+            be_body = _json_dumps_bytes(
+                {
+                    "model": model,
+                    "prompt_token_ids": prompt_ids,
+                    "max_tokens": max_tokens,
+                    "stream": True,
+                    "ignore_eos": ignore_eos,
+                    "temperature": temperature,
+                }
+            )
+        except (ValueError, TypeError, OverflowError) as e:  # e.g. orjson and an integer beyond 64 bits
+            self._send_json(400, {"error": "request values out of range: %s" % e})
+            return
 
         conn = http.client.HTTPConnection(
             self.server.backend_host, self.server.backend_port, timeout=self.server.backend_timeout
@@ -1696,12 +1795,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     )
                 obj_name = "chat.completion.chunk" if is_chat else "text_completion"
                 head = {"id": req_id, "object": obj_name, "created": created, "model": model}
-                # the finish chunk, then (unless stream_options.include_usage is false) a usage chunk with no
-                # choices, then [DONE]: the order the native front uses
-                send_sse(_json_dumps_bytes({**head, "choices": [fin_choice]}))
-                if include_usage:
-                    usage = _usage(len(prompt_ids), comp_toks, radix_hits)
-                    send_sse(_json_dumps_bytes({**head, "choices": [], "usage": usage}))
+                # stream_options.include_usage true: the finish chunk, then a usage chunk with no choices (the
+                # OpenAI-style order); false: no usage; not given: the usage rides on the finish chunk, as it always
+                # has. Then [DONE]. The native front does the same.
+                usage = _usage(len(prompt_ids), comp_toks, radix_hits)
+                if include_usage is None:
+                    send_sse(_json_dumps_bytes({**head, "choices": [fin_choice], "usage": usage}))
+                else:
+                    send_sse(_json_dumps_bytes({**head, "choices": [fin_choice]}))
+                    if include_usage:
+                        send_sse(_json_dumps_bytes({**head, "choices": [], "usage": usage}))
                 end_stream()
             else:
                 gen_ids = []
@@ -1756,6 +1859,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
             conn.close()
 
 
+MAX_TOKEN_ID = 0x7FFFFFFF  # token ids and counts cross the backend and ctypes as int32
+
+
+def _vocab_size(tok):
+    """the id bound of tok (None: unknown, then only the int32 range applies)"""
+    n = getattr(tok, "n_vocab", None)
+    return n if isinstance(n, int) and n > 0 else None
+
+
+def _token_id_ok(tid, n_vocab):
+    return type(tid) is int and 0 <= tid <= MAX_TOKEN_ID and (n_vocab is None or tid < n_vocab)
+
+
 def _usage(n_prompt, n_completion, radix_hits):
     return {
         "prompt_tokens": n_prompt,
@@ -1767,7 +1883,8 @@ def _usage(n_prompt, n_completion, radix_hits):
 
 
 def _request_scalars(req):
-    """(model, max_tokens, stream, ignore_eos, temperature, include_usage); ValueError -> 400."""
+    """(model, max_tokens, stream, ignore_eos, temperature, include_usage: True / False / None); ValueError ->
+    400."""
     mt = req.get("max_completion_tokens")
     if mt is None:
         mt = req.get("max_tokens")
@@ -1775,25 +1892,34 @@ def _request_scalars(req):
         mt = 256
     if type(mt) is not int or mt < 1:
         raise ValueError("max_tokens must be a positive integer")
+    if mt > MAX_TOKEN_ID:  # the backend reads 32 bits; a context is far smaller anyway
+        raise ValueError("max_tokens is larger than any context (at most %d)" % MAX_TOKEN_ID)
     temperature = req.get("temperature", 0.0)
     if temperature is None:
         temperature = 0.0
     if type(temperature) not in (int, float) or not (temperature >= 0.0) or temperature == float("inf"):
         raise ValueError("temperature must be a finite number >= 0")
+    try:
+        temperature = float(temperature)  # a 400-digit integer overflows here
+    except OverflowError:
+        raise ValueError("temperature must be a finite number >= 0") from None
     for k in ("stream", "ignore_eos"):
         if req.get(k) is not None and not isinstance(req.get(k), bool):
             raise ValueError("%s must be a boolean" % k)
     so = req.get("stream_options")
     if so is not None and not isinstance(so, dict):
         raise ValueError("stream_options must be an object")
-    include_usage = not (isinstance(so, dict) and so.get("include_usage") is False)
+    iu = so.get("include_usage") if isinstance(so, dict) else None
+    if iu is not None and not isinstance(iu, bool):
+        raise ValueError("stream_options.include_usage must be a boolean")
+    include_usage = iu  # True, False, or None (not given)
     model = req.get("model")
     return (
         model if isinstance(model, str) and model else None,
         mt,
         bool(req.get("stream", False)),
         bool(req.get("ignore_eos", False)),
-        float(temperature),
+        temperature,
         include_usage,
     )
 
@@ -1819,8 +1945,13 @@ class _backend_tokens:  # noqa: N801 - used as a generator function
         self.resp, self.tok, self.ignore_eos = resp, tok, ignore_eos
         self.finish_reason = None
 
+    @staticmethod
+    def _bad(what):
+        return BackendError("the backend sent a malformed event (%s)" % what)
+
     def __iter__(self):
         be_finish = None
+        n_vocab = _vocab_size(self.tok)
         while True:
             try:
                 raw = self.resp.readline()
@@ -1829,37 +1960,55 @@ class _backend_tokens:  # noqa: N801 - used as a generator function
             if not raw:
                 raise BackendError("the backend closed the stream before it finished")
             line = raw.decode("utf-8", errors="replace").strip()
-            if not line.startswith("data: "):
+            if not line.startswith("data:"):  # blank separators, comments, event: / id: fields
                 continue
-            pl = line[6:]
+            pl = line[5:]
+            if pl.startswith(" "):  # SSE: one optional space after the colon
+                pl = pl[1:]
             if pl == "[DONE]":
-                self.finish_reason = be_finish if be_finish in ("stop", "length") else "length"
+                self.finish_reason = be_finish or "length"
                 return
             try:
                 obj = _json_loads(pl.encode("utf-8"))
-            except ValueError:
-                raise BackendError("the backend sent a malformed event") from None
+            except (ValueError, RecursionError):
+                raise self._bad("not JSON") from None
             if not isinstance(obj, dict):
-                raise BackendError("the backend sent a malformed event")
+                raise self._bad("not an object")
             if obj.get("error") is not None:
                 e = obj["error"]
                 msg = e.get("message") if isinstance(e, dict) else e
                 raise BackendError("backend error: %s" % (msg if isinstance(msg, str) else json.dumps(msg)))
-            choices = obj.get("choices")
+            if "choices" not in obj:
+                if "usage" in obj:  # a usage-only event
+                    continue
+                raise self._bad("no choices")
+            choices = obj["choices"]
+            if not isinstance(choices, list):
+                raise self._bad("choices is not a list")
             if not choices:  # a usage-only event
                 continue
-            ch = choices[0] if isinstance(choices, list) and isinstance(choices[0], dict) else {}
-            if ch.get("finish_reason"):
-                be_finish = ch["finish_reason"]
-            txt = ch.get("text") or ""
+            ch = choices[0]
+            if not isinstance(ch, dict):
+                raise self._bad("a choice is not an object")
+            fr = ch.get("finish_reason")
+            if fr is not None:
+                if fr not in ("stop", "length"):  # "error", "abort", ...: never a successful turn
+                    raise BackendError("the backend finished with %s" % json.dumps(fr))
+                be_finish = fr
+            txt = ch.get("text")
+            if txt is None:
+                txt = ""
             if not isinstance(txt, str):
-                raise BackendError("the backend sent a malformed event")
+                raise self._bad("text is not a string")
             ids = []
             for tok_s in txt.split():
-                try:
-                    tid = int(tok_s)
-                except ValueError:
-                    continue
+                # decimal digits only (int() would also take "+1", "1_0" and non-ASCII digits), in range: an id
+                # beyond int32 must not wrap into a control id on its way to the parser
+                if not (tok_s.isascii() and tok_s.isdigit()) or len(tok_s) > 10:
+                    raise self._bad("token id %r" % tok_s[:24])
+                tid = int(tok_s)
+                if not _token_id_ok(tid, n_vocab):
+                    raise self._bad("token id %d out of range" % tid)
                 if not self.ignore_eos and tid in self.tok.eos_ids:
                     if ids:
                         yield _Step(ids)

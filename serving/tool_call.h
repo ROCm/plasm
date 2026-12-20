@@ -75,6 +75,9 @@ typedef struct PlasmJsonDoc PlasmJsonDoc;
 
 /* Parse one JSON value (surrounding whitespace allowed). NULL on error, with a message in err. */
 PlasmJsonDoc *plasm_json_parse(const char *s, size_t n, char *err, size_t errn);
+/* plasm_json_parse with at most max_values values (scalars, arrays and objects; 0 = no limit): a document
+ * with more fails with *too_many = 1 (it never allocates more than the limit allows). */
+PlasmJsonDoc *plasm_json_parse_max(const char *s, size_t n, size_t max_values, int *too_many, char *err, size_t errn);
 PlasmJson *plasm_json_root(PlasmJsonDoc *d);
 void plasm_json_free(PlasmJsonDoc *d);
 const PlasmJson *plasm_json_get(const PlasmJson *obj, const char *key); /* NULL if absent or not an object */

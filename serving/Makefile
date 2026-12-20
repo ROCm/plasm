@@ -22,6 +22,7 @@ TOOL_OBJS := tool_call.o qwen4_tokenizer.o
 TOOL_LIB  := libplasm_tool_call.so
 SERVE_BIN := plasm_openai_serve
 TOOL_TEST := test_tool_call
+CONN_TEST := test_openai_serve_conn
 TARGET    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
@@ -30,7 +31,7 @@ SWA_COMMIT_TEST := test_scheduler_swa_commit
 .PHONY: all objs test test-sanitize verify-zero-libc clean
 
 all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) \
-     $(TOOL_TEST)
+     $(TOOL_TEST) $(CONN_TEST)
 
 objs: $(LIB_OBJS) $(TOOL_OBJS)
 
@@ -70,6 +71,10 @@ $(SERVE_BIN): plasm_openai_serve.o http_epoll.o $(TOOL_OBJS)
 $(TOOL_TEST): test_tool_call.c $(TOOL_OBJS)
 	$(CC) $(CFLAGS) $< $(TOOL_OBJS) -o $@
 
+# plasm_openai_serve.c's connection handling with the http_epoll.o syscalls mocked (no sockets)
+$(CONN_TEST): test_openai_serve_conn.c plasm_openai_serve.c $(TOOL_OBJS)
+	$(CC) $(CFLAGS) $< $(TOOL_OBJS) -o $@
+
 $(TARGET): test_serving_phase1.c $(TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(TEST_OBJS) -o $@
 
@@ -82,12 +87,13 @@ $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 $(SWA_COMMIT_TEST): test_scheduler_swa_commit.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_TEST) $(TOOL_LIB) $(SERVE_BIN)
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
 	./$(TARGET)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
 	./$(SWA_COMMIT_TEST)
 	./$(TOOL_TEST)
+	./$(CONN_TEST)
 	$(PYTHON) -I gen_qwen4_ucls.py --check
 	$(PYTHON) -I test_tool_call_cpu.py
 	$(MAKE) --no-print-directory test-sanitize
@@ -97,19 +103,27 @@ test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_TEST) $(
 SAN_DIR   := san
 SAN_FLAGS := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra \
              -Werror -std=c11
+# libm: a static libasan (e.g. a standalone gcc 14) references signgam from its lgamma interceptors
+SAN_LIBS  := -lm
 SAN_ENV   := ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:exitcode=86 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
 
 $(SAN_DIR)/$(TOOL_TEST): test_tool_call.c tool_call.c tool_call.h qwen4_tokenizer.c qwen4_tokenizer.h qwen4_ucls.h
 	@mkdir -p $(SAN_DIR)
-	$(CC) $(SAN_FLAGS) test_tool_call.c tool_call.c qwen4_tokenizer.c -o $@
+	$(CC) $(SAN_FLAGS) test_tool_call.c tool_call.c qwen4_tokenizer.c -o $@ $(SAN_LIBS)
 
 $(SAN_DIR)/$(SERVE_BIN): plasm_openai_serve.c tool_call.c tool_call.h qwen4_tokenizer.c qwen4_tokenizer.h qwen4_ucls.h \
                          http_epoll.o
 	@mkdir -p $(SAN_DIR)
-	$(CC) $(SAN_FLAGS) plasm_openai_serve.c tool_call.c qwen4_tokenizer.c http_epoll.o -o $@
+	$(CC) $(SAN_FLAGS) plasm_openai_serve.c tool_call.c qwen4_tokenizer.c http_epoll.o -o $@ $(SAN_LIBS)
 
-test-sanitize: $(SAN_DIR)/$(TOOL_TEST) $(SAN_DIR)/$(SERVE_BIN) $(TOOL_LIB)
+$(SAN_DIR)/$(CONN_TEST): test_openai_serve_conn.c plasm_openai_serve.c tool_call.c tool_call.h qwen4_tokenizer.c \
+                          qwen4_tokenizer.h qwen4_ucls.h
+	@mkdir -p $(SAN_DIR)
+	$(CC) $(SAN_FLAGS) test_openai_serve_conn.c tool_call.c qwen4_tokenizer.c -o $@ $(SAN_LIBS)
+
+test-sanitize: $(SAN_DIR)/$(TOOL_TEST) $(SAN_DIR)/$(CONN_TEST) $(SAN_DIR)/$(SERVE_BIN) $(TOOL_LIB)
 	$(SAN_ENV) ./$(SAN_DIR)/$(TOOL_TEST)
+	$(SAN_ENV) ./$(SAN_DIR)/$(CONN_TEST)
 	$(SAN_ENV) PLASM_OPENAI_SERVE=$(CURDIR)/$(SAN_DIR)/$(SERVE_BIN) TOOL_CALL_ONLY='^(cli|stdin|cb)/' \
 		$(PYTHON) -I test_tool_call_cpu.py
 
@@ -126,7 +140,7 @@ TOOL_LIBC := $(call NOSP,abort|calloc|free|malloc|realloc|qsort|memchr|memcmp|me
 # only the engine child process (fork, pipe2, dup2, execv, waitpid, kill), time, randomness and strings.
 SERVE_LIBC := $(call NOSP,_exit|abort|calloc|free|malloc|realloc|clock_gettime|time|gmtime_r|strftime|nanosleep|close|dup2|\
               execv|fcntl|fork|getenv|setenv|getpid|getrandom|kill|pipe2|sigaction|signal|waitpid|memchr|memcmp|\
-              memcpy|memmem|memmove|memset|snprintf|strchr|strcmp|strdup|strlen|strncasecmp|strpbrk|strtod|strtol|shutdown|\
+              memcpy|memmem|memmove|memset|snprintf|strchr|strcmp|strdup|strlen|strncasecmp|strpbrk|strtod|strtol|\
               __isoc23_strtol|__isoc99_strtol|$(FORTIFY))
 
 verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
@@ -154,5 +168,5 @@ verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 
 clean:
 	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_OBJS) $(TOOL_LIB) \
-		$(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST)
+		$(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)
 	rm -rf $(SAN_DIR)

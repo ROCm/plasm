@@ -55,6 +55,7 @@ struct PlasmVocab {
     int32_t ctl[PLASM_CTL_N];
     size_t max_cover;
     uint64_t nmerge;
+    uint64_t nmerge_used; /* merges whose parts and result are tokens */
     const char *model, *pre, *tpl; /* tokenizer.ggml.model / .pre / tokenizer.chat_template, into the mapping */
     uint64_t model_len, pre_len, tpl_len;
 };
@@ -334,7 +335,7 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
     }
     r.i = 4;
     uint32_t ver = rd_u32(&r);
-    if (ver < 2) {
+    if (ver != 2 && ver != 3) { /* the layouts this reader implements (v1 used 32-bit counts) */
         vfail(err, errn, "unsupported GGUF version", v->path);
         plasm_vocab_free(v);
         return NULL;
@@ -501,6 +502,7 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
         int32_t im = lookup2(v, a, al, b, bl);
         if (ia < 0 || ib < 0 || im < 0)
             continue;
+        v->nmerge_used++;
         uint64_t key = ((uint64_t)(uint32_t)ia << 32) | (uint32_t)ib;
         for (uint64_t j = mix64(key) & v->mt_mask;; j = (j + 1) & v->mt_mask) {
             MergeSlot *ms = &v->mt[j];
@@ -585,13 +587,35 @@ int plasm_vocab_check_qwen4(const PlasmVocab *v, char *err, size_t errn) {
         why = "tokenizer.ggml.pre is not \"qwen4\": this front implements only the Qwen4 pre-tokenizer";
     else if (!v->nmerge)
         why = "no tokenizer.ggml.merges";
+    else if (!v->nmerge_used)
+        why = "no usable tokenizer.ggml.merges (no merge joins two tokens into a token)";
     else if (v->n > PLASM_QWEN4_N_VOCAB)
         why = "more tokens than the engine's 248320-token vocabulary";
+    else if (v->eos >= 0 && v->eos != PLASM_QWEN4_ENDOFTEXT && v->eos != plasm_qwen4_ctl_ids[PLASM_CTL_IM_END])
+        why = "tokenizer.ggml.eos_token_id is not a Qwen4 end token (<|endoftext|> 248044 or <|im_end|> 248046)";
+    /* the ids the engine stops on and the template's control tokens must be exactly these texts */
+    if (!why) {
+        uint64_t l = 0;
+        const char *t = NULL;
+        if ((uint32_t)PLASM_QWEN4_ENDOFTEXT < v->n) {
+            t = v->tok[PLASM_QWEN4_ENDOFTEXT];
+            l = v->tok_len[PLASM_QWEN4_ENDOFTEXT];
+        }
+        int ty = plasm_vocab_type(v, PLASM_QWEN4_ENDOFTEXT);
+        if (!str_is(t, l, "<|endoftext|>") || (ty != TT_CONTROL && ty != TT_USER_DEFINED) ||
+            plasm_vocab_lookup(v, "<|endoftext|>", 13) != PLASM_QWEN4_ENDOFTEXT) {
+            if (err && errn)
+                snprintf(err, errn, "%s: token %d is not the control token <|endoftext|>: not the Qwen4-35B-A3B "
+                         "vocabulary", v->path, (int)PLASM_QWEN4_ENDOFTEXT);
+            return -1;
+        }
+    }
     if (!why)
         for (int c = 0; c < PLASM_CTL_N && !why; c++) {
             int32_t id = plasm_qwen4_ctl_ids[c];
             int t = plasm_vocab_type(v, id);
-            if (v->ctl[c] != id || (t != TT_CONTROL && t != TT_USER_DEFINED)) {
+            if (v->ctl[c] != id || (t != TT_CONTROL && t != TT_USER_DEFINED) ||
+                !str_is(v->tok[id], v->tok_len[id], plasm_ctl_text[c])) {
                 if (err && errn)
                     snprintf(err, errn, "%s: %s is not the control token %d: not the Qwen4-35B-A3B vocabulary", v->path,
                              plasm_ctl_text[c], (int)id);

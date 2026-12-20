@@ -4,7 +4,7 @@
 ;
 ; ZERO undefined libc symbols (`nm -u http_epoll.o` is completely empty).
 ; All socket/bind/listen/accept4/epoll_create1/epoll_ctl/epoll_wait/read/write/
-; close/getsockname/connect calls invoke the Linux x86-64 syscall ABI directly.
+; close/shutdown/getsockname/connect calls invoke the Linux x86-64 syscall ABI directly.
 ; ============================================================================
 bits 64
 default rel
@@ -15,6 +15,7 @@ default rel
 %define SYS_close           3
 %define SYS_socket          41
 %define SYS_connect         42
+%define SYS_shutdown        48
 %define SYS_bind            49
 %define SYS_listen          50
 %define SYS_getsockname     51
@@ -47,6 +48,7 @@ global plasm_sys_epoll_wait
 global plasm_sys_read
 global plasm_sys_write
 global plasm_sys_close
+global plasm_sys_shutdown
 global plasm_sys_getsockname
 global plasm_sys_connect
 global plasm_http_listen_tcp
@@ -120,6 +122,12 @@ plasm_sys_write:
 ; int64_t plasm_sys_close(int fd)
 plasm_sys_close:
     mov     eax, SYS_close
+    syscall
+    ret
+
+; int64_t plasm_sys_shutdown(int fd, int how)
+plasm_sys_shutdown:
+    mov     eax, SYS_shutdown
     syscall
     ret
 
