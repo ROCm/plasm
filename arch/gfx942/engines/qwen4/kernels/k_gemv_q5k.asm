@@ -12,6 +12,9 @@
 ;   Odd tail (n_sblks odd, e.g. hc_up K = 256): both halves take the last
 ;   super-block, half h takes the h-th nibble (sub-block 2g + h), so all 64
 ;   lanes stay busy.
+;   While 4 or more super-block pairs remain the main loop takes 4 per trip:
+;   28 loads in flight and one wait. The row sum takes the same terms in the
+;   same order, so the result has the same bits.
 ; The super-block header (d, dmin, scales) is read with a per-lane b128 global
 ; load (VGPR address, broadcast within a half) instead of s_load, because the
 ; two halves need different super-blocks.
@@ -19,23 +22,23 @@
 bits 64
 %include "cdna3_gfx942.inc"
 
-CDNA4_KERNEL_DESC 256, 36, 0, 44, 44, 0x80
+CDNA4_KERNEL_DESC 256, 36, 0, 80, 44, 0x80
 times (256 - 64) db 0
 
-; Header v[32:35] -> v4 = d, v5 = dmin, v13 = sc word, v14 = m word (for g)
-%macro Q5K_SCALES 0
-    C4_V_CVT_F32_F16     4, R_VSRC(32)
-    C4_V_LSHRREV_B32     5, R_IMM(16), 32
+; Header v[h:h+3] (h = %1, default 32) -> v4 = d, v5 = dmin, v13 = sc word, v14 = m word (for g)
+%macro Q5K_SCALES 0-1 32
+    C4_V_CVT_F32_F16     4, R_VSRC(%1)
+    C4_V_LSHRREV_B32     5, R_IMM(16), %1
     C4_V_CVT_F32_F16     5, R_VSRC(5)
-    C4_V_AND_B32         13, 30, 33                 ; sc[0..3] & 63
-    C4_V_AND_B32         14, 30, 34                 ; m[0..3] & 63
-    C4_V_AND_B32         15, 31, 35                 ; scales[8..11] & 0xF
-    C4_V_LSHRREV_B32     16, R_IMM(2), 33
+    C4_V_AND_B32         13, 30, (%1 + 1)           ; sc[0..3] & 63
+    C4_V_AND_B32         14, 30, (%1 + 2)           ; m[0..3] & 63
+    C4_V_AND_B32         15, 31, (%1 + 3)           ; scales[8..11] & 0xF
+    C4_V_LSHRREV_B32     16, R_IMM(2), (%1 + 1)
     C4_V_AND_B32         16, 32, 16
     C4_V_OR_B32          15, R_VSRC(15), 16         ; sc[4..7]
-    C4_V_LSHRREV_B32     16, R_IMM(4), 35
+    C4_V_LSHRREV_B32     16, R_IMM(4), (%1 + 3)
     C4_V_AND_B32         16, 31, 16
-    C4_V_LSHRREV_B32     17, R_IMM(2), 34
+    C4_V_LSHRREV_B32     17, R_IMM(2), (%1 + 2)
     C4_V_AND_B32         17, 32, 17
     C4_V_OR_B32          16, R_VSRC(16), 17         ; m[4..7]
     C4_V_CNDMASK_B32_E64 13, R_VSRC(13), R_VSRC(15), 40   ; g >= 2 ? sc[4..7] : sc[0..3]
@@ -44,11 +47,11 @@ times (256 - 64) db 0
 
 ; One sub-block: acc v1 += dsc * dx * dot(q5, qx) - 0.125 * dmm * sx
 ;   %1 = q5 out/temp v, %2 = qs v, %3 = nibble shift (src operand), %4 = qh shift v,
-;   %5 = qx v, %6 = dsc v (d*sc), %7 = dmm v (dmin*m), %8 = dx v, %9 = sx v
-%macro Q5K_SUB 9
+;   %5 = qx v, %6 = dsc v (d*sc), %7 = dmm v (dmin*m), %8 = dx v, %9 = sx v, %10 = qh v (default 19)
+%macro Q5K_SUB 9-10 19
     C4_V_LSHRREV_B32     %1, %3, %2
     C4_V_AND_B32         %1, 31, %1
-    C4_V_LSHRREV_B32     20, R_VSRC(%4), 19
+    C4_V_LSHRREV_B32     20, R_VSRC(%4), %10
     C4_V_AND_B32         20, 34, 20
     C4_V_LSHLREV_B32     20, R_IMM(4), 20
     C4_V_OR_B32          %1, R_VSRC(%1), 20
@@ -59,6 +62,27 @@ times (256 - 64) db 0
     C4_V_CVT_F32_I32     %1, R_VSRC(%1)
     C4_V_FMAC_F32        1, R_VSRC(%6), %1
     C4_V_FMAC_F32        1, 33, %7
+%endmacro
+
+; Loaded registers of pair q of a 4-pair trip (q = 0: those of the 1-pair loop)
+%macro Q5K_SET 1
+%if (%1) == 0
+%assign _hd 32
+%assign _qh 19
+%assign _qs 6
+%assign _dx0 8
+%assign _qx0 7
+%assign _dx1 10
+%assign _qx1 12
+%else
+%assign _hd (44 + 12 * ((%1) - 1))
+%assign _qh (_hd + 4)
+%assign _qs (_hd + 5)
+%assign _dx0 (_hd + 6)
+%assign _qx0 (_hd + 8)
+%assign _qx1 (_hd + 9)
+%assign _dx1 (_hd + 10)
+%endif
 %endmacro
 
     C4_S_LOAD_DWORDX8    4, 0, 0                    ; s[4:5]=y, s[6:7]=W, s[8:9]=x_q8_1, s10=M, s11=K
@@ -118,6 +142,53 @@ times (256 - 64) db 0
     C4_HAZ_VALU_SGPR
 
     C4_S_MOV_B32         15, R_IMM(0)
+    C4_S_LSHR_B32        19, 12, R_IMM(2)           ; s19 = 4-pair trips
+    C4_S_AND_B32         12, 12, R_IMM(3)           ; s12 = pairs left for .sb_loop
+    C4_S_MOV_B32         20, R_IMM(0)
+    C4_S_CMP_EQ_U32      19, R_IMM(0)
+    C4_S_CBRANCH_SCC1    .rest
+.quad_loop:
+%assign _q 0
+%rep 4
+    Q5K_SET              _q
+    C4_GLOBAL_LOAD_DWORDX4 _hd, 29, 6, (_q * 352), 0
+    C4_GLOBAL_LOAD_DWORD   _qh, 26, 6, (_q * 352 + 16), 0
+    C4_GLOBAL_LOAD_DWORD   _qs, 3, 6, (_q * 352 + 48), 0
+    C4_GLOBAL_LOAD_DWORDX2 _dx0, 21, 8, (_q * 640), 0
+    C4_GLOBAL_LOAD_DWORD   _qx0, 22, 8, (_q * 640), 0
+    C4_GLOBAL_LOAD_DWORDX2 _dx1, 21, 8, (_q * 640 + 40), 0
+    C4_GLOBAL_LOAD_DWORD   _qx1, 22, 8, (_q * 640 + 40), 0
+%assign _q (_q + 1)
+%endrep
+    C4_S_WAITCNT_VMCNT   0
+%assign _q 0
+%rep 4
+    Q5K_SET              _q
+    Q5K_SCALES           _hd
+    C4_V_BFE_U32         15, R_VSRC(13), R_VSRC(23), R_IMM(8)
+    C4_V_BFE_U32         16, R_VSRC(14), R_VSRC(23), R_IMM(8)
+    C4_V_BFE_U32         17, R_VSRC(13), R_VSRC(24), R_IMM(8)
+    C4_V_BFE_U32         18, R_VSRC(14), R_VSRC(24), R_IMM(8)
+    C4_V_CVT_F32_U32     15, R_VSRC(15)
+    C4_V_CVT_F32_U32     16, R_VSRC(16)
+    C4_V_CVT_F32_U32     17, R_VSRC(17)
+    C4_V_CVT_F32_U32     18, R_VSRC(18)
+    C4_V_MUL_F32         15, R_VSRC(4), 15          ; d * sc[2g]
+    C4_V_MUL_F32         16, R_VSRC(5), 16          ; dmin * m[2g]
+    C4_V_MUL_F32         17, R_VSRC(4), 17          ; d * sc[2g+1]
+    C4_V_MUL_F32         18, R_VSRC(5), 18          ; dmin * m[2g+1]
+    Q5K_SUB              13, _qs, R_IMM(0), 27, _qx0, 15, 16, _dx0, (_dx0 + 1), _qh
+    Q5K_SUB              14, _qs, R_IMM(4), 28, _qx1, 17, 18, _dx1, (_dx1 + 1), _qh
+%assign _q (_q + 1)
+%endrep
+    C4_S_ADD_U32_LIT     6, 6, (4 * 352)
+    C4_S_ADDC_U32        7, 7, R_IMM(0)
+    C4_S_ADD_U32_LIT     8, 8, (4 * 640)
+    C4_S_ADDC_U32        9, 9, R_IMM(0)
+    C4_S_ADD_U32         20, 20, R_IMM(1)
+    C4_S_CMP_LT_U32      20, 19
+    C4_S_CBRANCH_SCC1    .quad_loop
+.rest:
     C4_S_CMP_EQ_U32      12, R_IMM(0)
     C4_S_CBRANCH_SCC1    .tail
 
