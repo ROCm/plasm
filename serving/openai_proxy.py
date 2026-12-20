@@ -1586,10 +1586,13 @@ def _normalize_messages(messages):
 
 # Transformers' special-token attributes, in the order it registers them, and the tokenizer classes the BPE path
 # knows: their __init__ defaults (a "...Fast" class shares its base name's; a token named nowhere else is the class
-# default) and those whose __init__ makes a string BOS / EOS / UNK / PAD an AddedToken (normalized=False, special)
+# default; a class that names pad_token takes no default from the serialized padding) and those whose __init__ makes
+# a string BOS / EOS / UNK / PAD an AddedToken (normalized=False, special). TokenizersBackend is Transformers 5's
+# generic tokenizer.json class (5.x aliases PreTrainedTokenizerFast to it): no defaults, tokenizer.json loaded as is.
 _SPECIAL_KEYS = ("bos_token", "eos_token", "unk_token", "sep_token", "pad_token", "cls_token", "mask_token")
 _CLASS_DEFAULTS = {
     "PreTrainedTokenizer": {},
+    "TokenizersBackend": {},
     "GPT2Tokenizer": {"bos_token": "<|endoftext|>", "eos_token": "<|endoftext|>", "unk_token": "<|endoftext|>"},
     "Qwen2Tokenizer": {"eos_token": "<|endoftext|>", "unk_token": "<|endoftext|>", "pad_token": "<|endoftext|>"},
 }
@@ -1622,18 +1625,40 @@ def _convert_added(v):
         if v.get("__type") == "AddedToken":
             return _AT.of({k: x for k, x in v.items() if k != "__type"})
         return {k: _convert_added(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
+    if isinstance(v, (list, tuple)) and not isinstance(v, _AT):
         return [_convert_added(x) for x in v]
     return v
+
+
+_VERSIONED_TOKENIZER = re.compile(r"tokenizer\.(.*)\.json")  # Transformers' versioned tokenizer file names
+
+
+def _tokenizer_json(model_dir, tcfg):
+    """tokenizer.json, which Transformers loads unless tokenizer_config.json selects another file - a tokenizer_file
+    entry, or a versioned fast_tokenizer_files entry (chosen by the running Transformers' version) - refused then"""
+    files = tcfg.get("fast_tokenizer_files")
+    versioned = isinstance(files, list) and any(isinstance(f, str) and _VERSIONED_TOKENIZER.search(f) for f in files)
+    if "tokenizer_file" in tcfg or versioned:
+        raise ValueError(
+            "incompatible tokenizer for the BPE path: tokenizer_config.json selects the serialized tokenizer "
+            "(tokenizer_file / versioned fast_tokenizer_files); use --hf-tokenizer"
+        )
+    with open(os.path.join(model_dir, "tokenizer.json"), "r", encoding="utf-8") as f:
+        return json.load(f)
 
 
 class BPETokenizer:
     _reconciles = False  # the token tables are final once read (CheckpointTokenizer: after reconciliation)
 
-    def __init__(self, model_dir: str):
-        tok_path = os.path.join(model_dir, "tokenizer.json")
-        with open(tok_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
+    def __init__(self, model_dir: str, data=None):
+        """data: the serialized tokenizer (CheckpointTokenizer: the one Transformers loaded; None: tokenizer.json)"""
+        # BOS/EOS metadata from generation_config.json / tokenizer_config.json / special_tokens_map.json / config.json
+        gcfg = _load_json_opt(os.path.join(model_dir, "generation_config.json"))
+        tcfg = _load_json_opt(os.path.join(model_dir, "tokenizer_config.json"))
+        smap = _load_json_opt(os.path.join(model_dir, "special_tokens_map.json"))
+        mcfg = _load_json_opt(os.path.join(model_dir, "config.json"))
+        if data is None:
+            data = _tokenizer_json(model_dir, tcfg)
 
         self.vocab = data["model"]["vocab"]
         self.id_to_tok = {idx: tok for tok, idx in self.vocab.items()}
@@ -1644,7 +1669,8 @@ class BPETokenizer:
         self.added_normalized = set()  # added ids matched on the normalized text (after the normalizer)
         # the Unicode normalization forms, in order, normalized added tokens are matched after (their single_word
         # boundaries), a Sequence's included; None: a normalizer the BPE path does not reproduce
-        self._norm_forms = _norm_forms(data.get("normalizer"))
+        self._norm_cfg = data.get("normalizer")
+        self._norm_forms = _norm_forms(self._norm_cfg)
 
         merges = data["model"]["merges"]
         self.ranks = {tuple(m.split() if isinstance(m, str) else m): i for i, m in enumerate(merges)}
@@ -1664,13 +1690,6 @@ class BPETokenizer:
         self.b2u = dict(zip(bs, [chr(c) for c in cs]))
         self.u2b = {chr(c): b for b, c in zip(bs, cs)}
 
-        # Load BOS/EOS metadata from generation_config.json / tokenizer_config.json / special_tokens_map.json /
-        # config.json
-        gcfg = _load_json_opt(os.path.join(model_dir, "generation_config.json"))
-        tcfg = _load_json_opt(os.path.join(model_dir, "tokenizer_config.json"))
-        smap = _load_json_opt(os.path.join(model_dir, "special_tokens_map.json"))
-        mcfg = _load_json_opt(os.path.join(model_dir, "config.json"))
-
         # The added tokens and the configured BOS / EOS tokens (vocabulary symbols, kept apart from the strings the
         # template sees, which are derived from the resolved ids when none is configured: see _resolve_bos_eos), as
         # Transformers loads them; CheckpointTokenizer takes both from the loaded tokenizer instead
@@ -1678,7 +1697,12 @@ class BPETokenizer:
         self._special_map = {}  # the special tokens the chat template sees (Transformers' special_tokens_map)
         self._top_added = -1  # the largest added id so far (tokenizers numbers a new added token after it)
         self._special_set, self._listed = set(), {}  # (see _add_tokens)
+        self._trie = ([], [])  # tokenizers' special and added token lists, in order (see _add_tokens)
+        # split_special_tokens: tokenizers drops a special token's match, its text plain (CheckpointTokenizer only)
+        self._split_special = False
         if not self._reconciles:
+            if tcfg.get("split_special_tokens"):
+                raise ValueError("incompatible tokenizer for the BPE path: split_special_tokens; use --hf-tokenizer")
             added_json = _load_json_opt(os.path.join(model_dir, "added_tokens.json"))
             self._register_added(data, tcfg, smap, mcfg, added_json)
         self._index()
@@ -1747,10 +1771,14 @@ class BPETokenizer:
             for key, value in smap.items():
                 if key == "additional_special_tokens" and isinstance(value, list):
                     extra = list(kw.pop(key, None) or [])
+                    have = {t for t in extra if isinstance(t, (str, _AT))}  # (anything else is refused below)
                     for last in value:
                         if isinstance(last, dict):
                             last = _AT.of(last, True)
-                        if last not in extra:
+                        if not isinstance(last, (str, _AT)):
+                            raise ValueError("incompatible tokenizer: malformed additional_special_tokens")  # noqa: TRY004
+                        if last not in have:
+                            have.add(last)
                             extra.append(last)
                     value = extra
                 elif isinstance(value, dict):
@@ -1758,12 +1786,12 @@ class BPETokenizer:
                 kw[key] = value
             dec, amap = {}, {}
             if added_json:
-                names = []
+                names = set()
                 try:
                     for key in (*_SPECIAL_KEYS, "additional_special_tokens"):
                         if kw.get(key) is not None:
                             v = kw[key]
-                            names += map(str, v) if key == "additional_special_tokens" else [str(v)]
+                            names.update(map(str, v) if key == "additional_special_tokens" else [str(v)])
                 except TypeError:
                     raise ValueError("incompatible tokenizer: malformed additional_special_tokens") from None
                 for content, idx in added_json.items():
@@ -1781,11 +1809,15 @@ class BPETokenizer:
             if amap and kw.get(key) is not None:
                 kw[key] = amap.get(str(kw[key]), kw[key])
 
-        # the tokenizer class's __init__ (its defaults; a class unknown here must name every special token)
+        # the tokenizer class's __init__ (its defaults; a class unknown here must name every special token), then
+        # the fast tokenizer's: the serialized padding's pad_token, unless the class names pad_token
         cls = tcfg.get("tokenizer_class")
         base = "PreTrainedTokenizer" if cls is None and not mcfg.get("model_type") else cls
         base = base.removesuffix("Fast") if isinstance(base, str) else None
         defaults = _CLASS_DEFAULTS.get(base)
+        pad = data.get("padding")
+        if isinstance(pad, dict) and defaults is not None and "pad_token" not in defaults:
+            kw.setdefault("pad_token", pad.get("pad_token"))
         for key in _SPECIAL_KEYS:
             if key not in kw:
                 if defaults is None:
@@ -1856,11 +1888,13 @@ class BPETokenizer:
         earlier in the batch is skipped; any other takes its content's id (added, else base vocabulary) or the next
         new id, after the largest added id when that is not below the base vocabulary's size (else that size) at the
         batch's start. _listed records, per content, the normalized flags
-        tokenizers matches it with: its first special registration's, and every later non-special one's."""
+        tokenizers matches it with: its first special registration's, and every later non-special one's; _trie the
+        special and added lists those come from (tokenizers' matching order: of equal spellings, the first wins)."""
         for t in tokens:
             if t.special and t.content and t.content not in self._special_set:
                 self._special_set.add(t.content)
                 self._listed.setdefault(t.content, set()).add(t.normalized)
+                self._trie[0].append(t)
         rules, nz, sp = self.added_rules, self.added_normalized, self.special_ids
         existing = {_AT(c, *rules[i], i in nz, i in sp) for c, i in self.added_special.items()}
         n, top = len(self.vocab), self._top_added
@@ -1873,6 +1907,7 @@ class BPETokenizer:
                 tid, nxt = nxt, nxt + 1
             if t.content not in self._special_set:
                 self._listed.setdefault(t.content, set()).add(t.normalized)
+                self._trie[1].append(t)
             self._register(t.content, t[1:], tid)
             existing.add(t)
 
@@ -1927,6 +1962,8 @@ class BPETokenizer:
                 steps.append(("bytes", bool(p.get("add_prefix_space", True)), rx))
             else:
                 raise ValueError("its pre-tokenizer %r" % kind)
+            if len(steps) > 1 and steps[-2][0] == "bytes":  # (a step after it sees byte-level symbols: "Ġ" for " ")
+                raise ValueError("its pre-tokenizer step after ByteLevel")
 
         if pre is not None:
             add(pre)
@@ -2050,9 +2087,10 @@ class BPETokenizer:
                 txt = self._sym_text(t)
                 if txt:
                     alias[txt] = tid
-        self._pinned = {}  # template variable -> the id its derived string is pinned to
+        self._pinned = {}  # template variable -> the id its derived string is pinned to (no special token is one
+        # with split_special_tokens: its text is plain text there, as all special tokens' are)
         for attr, tid in zip(("bos_token", "eos_token"), self._derived):
-            if tid is not None:
+            if tid is not None and not self._split_special:
                 setattr(self, attr, self._id_text(tid) or self.id_to_tok.get(tid))
                 self._pinned[attr] = tid
         self.control_lits = {**alias, **added}  # every literal markup can spell a control with (added first)
@@ -2065,25 +2103,36 @@ class BPETokenizer:
                     "incompatible tokenizer: control token id %d is the single byte %r, which request text could "
                     "not avoid" % (self.vocab[t], t)
                 )
-        # how the tokenizer matches each added literal: (lstrip, rstrip, single_word, normalized), the rules only
-        # for an added token's content
+        # how the tokenizer matches each added literal: (lstrip, rstrip, single_word, normalized, dropped: a special
+        # token's match with split_special_tokens), the rules only for an added token's content
         info = {}
         for lit, tid in added.items():
             r = self.added_rules.get(tid, ()) if self.added_special.get(lit) == tid else ()
-            info[lit] = (*(r or (False,) * 3), tid in self.added_normalized)
+            dropped = self._split_special and lit in self._special_set
+            info[lit] = (*(r or (False,) * 3), tid in self.added_normalized, dropped)
         self._added_lits, self._lit_info = added, info
         self._lit_objs = {lit: _Lit(lit, tid) for lit, tid in added.items()}
         self.lit_re = _literal_re(added)
         # tokenizers matches the non-normalized added tokens on the raw text first, then the normalized ones by their
-        # normalized spelling on the normalized text (the first registered of a shared spelling wins)
-        norm, self._norm_lits = self._normalizer(), {}
-        for lit, tid in sorted(added.items(), key=lambda kv: kv[1]):
+        # normalized spelling on the normalized text (of a shared spelling, the first in its matching order)
+        norm, groups = self._normalizer(), {}
+        for lit in self._trie_order(added):
             if info[lit][3] and norm(lit):
-                self._norm_lits.setdefault(norm(lit), self._lit_objs[lit])
+                groups.setdefault(norm(lit), []).append(lit)
+        self._norm_lits = {
+            n: self._lit_objs[g[0] if len({added[lit] for lit in g}) == 1 else self._norm_winner(n, g)]
+            for n, g in groups.items()
+        }
+        if self._norm_forms is None and (self._norm_lits or alias):
+            raise ValueError(
+                "incompatible tokenizer: its normalizer %r is not reproduced exactly, so where template markup spells "
+                "a normalized added token or an ordinary-vocabulary control cannot be told; not supported"
+                % (self._norm_cfg,)
+            )
         self._stage_re = (_literal_re([lit for lit, r in info.items() if not r[3]]), _literal_re(self._norm_lits))
         if not self._exact_markup():
             # an added literal inside the alias always breaks it up when no added token's match is conditional
-            sure = () if any(r[2] or (r[3] and self._norm_forms) for r in info.values()) else added
+            sure = () if any(r[2] or r[4] or (r[3] and self._norm_forms) for r in info.values()) else added
             for txt, tid in alias.items():
                 if not any(u in txt for u in sure):
                     raise ValueError(
@@ -2096,6 +2145,18 @@ class BPETokenizer:
     def _exact_markup(self):
         """whether the tokenizer's own encoding decides which markup is a control (CheckpointTokenizer)"""
         return False
+
+    def _trie_order(self, added):
+        """the added literals (each once) in tokenizers' matching order: its special token list, then its added
+        token list (_add_tokens), then any other literal"""
+        order = dict.fromkeys(t.content for t in (*self._trie[0], *self._trie[1]) if t.content in added)
+        order.update(dict.fromkeys(added))
+        return order
+
+    def _norm_winner(self, spelling, lits):
+        """the literal tokenizers matches for a normalized spelling several added tokens share: the first in its
+        matching order (lits are in that order)"""
+        return lits[0]
 
     def set_chat_template(self, src):
         """Compile a chat template under provenance tracking (see _ProvenanceCodeGenerator)."""
@@ -2137,7 +2198,8 @@ class BPETokenizer:
         [(lo, a, b, hi, literal)], an lstrip / rstrip literal consuming the whitespace [lo, a) / [b, hi) next to it.
         As tokenizers' AddedVocabulary: the non-normalized added tokens are matched on the raw text first
         (leftmost-longest), then the normalized ones on the normalized text of each piece between those
-        (_normalized_stage); a single_word literal touching a word character is dropped (plain text)."""
+        (_normalized_stage); a single_word literal touching a word character, or a special one with
+        split_special_tokens, is dropped (plain text) once matched."""
         raw_re, norm_re = self._stage_re
         out = self._raw_stage(text, x, y, regions, raw_re)
         if norm_re is None:
@@ -2156,7 +2218,11 @@ class BPETokenizer:
         """the non-normalized stage over text[x:y] (see _added_matches), single_word judged on the raw text"""
         found = [(m.start(), m.end(), m.group()) for a, b in regions for m in rx.finditer(text, a, b)] if rx else []
         info, objs, out, prev = self._lit_info, self._lit_objs, [], x
-        kept = [(a, b, lit) for a, b, lit in found if not (info[lit][2] and _touches(text[a - 1 : a], text[b : b + 1]))]
+        kept = [
+            (a, b, lit)
+            for a, b, lit in found
+            if not (info[lit][4] or info[lit][2] and _touches(text[a - 1 : a], text[b : b + 1]))
+        ]
         for k, (a, b, lit) in enumerate(kept):
             ls, rs = info[lit][:2]
             lo, hi = a, b
@@ -2186,7 +2252,9 @@ class BPETokenizer:
                 if sa is not None and sb is not None:
                     found.append((m.start(), m.end(), sa, sb, self._norm_lits[m.group()]))
         kept = [
-            f for f in found if not (info[f[4]][2] and _touches(n[f[0] - 1 : f[0]] if f[0] else "", n[f[1] : f[1] + 1]))
+            f
+            for f in found
+            if not (info[f[4]][4] or info[f[4]][2] and _touches(n[f[0] - 1 : f[0]] if f[0] else "", n[f[1] : f[1] + 1]))
         ]
         out, prev = [], 0
         for k, (p, q, a, b, lit) in enumerate(kept):
@@ -2354,7 +2422,11 @@ class BPETokenizer:
     def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="off", extra=None):
         """The chat template over the request (unmodified), as apply_chat_template renders it: the special tokens
         (markup), the template kwargs, the messages, tools and documents. Encode the result with encode_rendered()."""
-        kwargs = {k: _trusted_token(v) if isinstance(v, str) else v for k, v in self._special_tokens().items()}
+
+        def markup(v):  # the special tokens, additional_special_tokens' items too
+            return _trusted_token(v) if isinstance(v, str) else [markup(t) for t in v] if isinstance(v, list) else v
+
+        kwargs = {k: markup(v) for k, v in self._special_tokens().items()}
         for k in ("bos_token", "eos_token"):
             kwargs.setdefault(k, _trusted_token(getattr(self, k), self._pinned.get(k)))
         kwargs.update(extra or {})
@@ -2398,19 +2470,33 @@ class CheckpointTokenizer(BPETokenizer):
     _reconciles = True
 
     def __init__(self, model_dir):
-        from transformers import AutoTokenizer
-
-        super().__init__(model_dir)
-        self.hf = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
-        self._rust_tok = getattr(self.hf, "_tokenizer", None)
+        self.hf = self._load(model_dir)
+        tk = self._rust_tok = getattr(self.hf, "_tokenizer", None)
         # apply_chat_template encodes with neither truncation nor padding (a tokenizer.json may serialize either; a
         # Transformers call with the defaults disables them the same way)
         for off in ("no_truncation", "no_padding"):
-            getattr(self._rust_tok, off, lambda: None)()
-        self._offsets_tok = self._offsets_copy(self._rust_tok)
+            getattr(tk, off, lambda: None)()
+        # the serialized tokenizer Transformers loaded (tokenizer_config.json may select a file other than
+        # tokenizer.json): its normalizer, pre-tokenizer and merges are the ones plain text is encoded with
+        data = json.loads(tk.to_str()) if callable(getattr(tk, "to_str", None)) else None
+        super().__init__(model_dir, data)
+        self._split_special = bool(getattr(tk, "encode_special_tokens", False))
+        self._offsets_tok = self._offsets_copy(tk)
         self._reconcile_checkpoint()
         max_added = max((len(k) for k in self.added_special), default=32)
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
+
+    @staticmethod
+    def _load(model_dir):
+        """AutoTokenizer's tokenizer; TokenizersBackend (Transformers 5's generic tokenizer.json class, the name
+        Qwen4's compatibility tokenizer gives) is PreTrainedTokenizerFast where the installed Transformers predates it"""
+        import transformers
+
+        kw = {"local_files_only": True, "trust_remote_code": False}
+        cls = _load_json_opt(os.path.join(model_dir, "tokenizer_config.json")).get("tokenizer_class")
+        if cls == "TokenizersBackend" and not hasattr(transformers, cls):
+            return transformers.PreTrainedTokenizerFast.from_pretrained(model_dir, **kw)
+        return transformers.AutoTokenizer.from_pretrained(model_dir, **kw)
 
     def _reconcile_checkpoint(self):
         """The loaded tokenizer is the authority on token ids: its base vocabulary, its added tokens (tokenizers
@@ -2427,12 +2513,14 @@ class CheckpointTokenizer(BPETokenizer):
         if not isinstance(dec, dict):  # (a refusal like every incompatible tokenizer, not a TypeError)
             raise ValueError("incompatible tokenizer: it does not list its added tokens (added_tokens_decoder)")  # noqa: TRY004
         self.added_ids, self.added_special, self.added_rules, self.special_ids = {}, {}, {}, set()
-        self.added_normalized = set()
+        self.added_normalized, self._special_set = set(), set()
         for tid in sorted(t for t in dec if isinstance(t, int) and not isinstance(t, bool)):
             at = dec[tid]
             content = getattr(at, "content", None)
             if isinstance(content, str) and content:
                 special = getattr(at, "special", True)
+                if special:
+                    self._special_set.add(content)
                 flags = tuple(bool(getattr(at, k, False)) for k in ("lstrip", "rstrip", "single_word"))
                 self._register(content, (*flags, bool(getattr(at, "normalized", not special)), bool(special)), tid)
         self._index()
@@ -2473,6 +2561,7 @@ class CheckpointTokenizer(BPETokenizer):
             d = json.loads(tk.to_str())
             d.update(post_processor=None, truncation=None, padding=None)
             cp = Tokenizer.from_str(json.dumps(d))
+            cp.encode_special_tokens = tk.encode_special_tokens  # (not serialized: split_special_tokens)
             same = cp.get_vocab(with_added_tokens=True) == tk.get_vocab(with_added_tokens=True)
         except (AttributeError, ImportError, TypeError, ValueError):
             return None
@@ -2480,6 +2569,25 @@ class CheckpointTokenizer(BPETokenizer):
 
     def _exact_markup(self):
         return self.__dict__.get("_offsets_tok") is not None
+
+    def _norm_winner(self, spelling, lits):
+        """the literal the loaded tokenizer matches for a normalized spelling several added tokens share (its matching
+        order is not exposed, so it is asked); ValueError when it does not match one of them"""
+        cp, ids = self.__dict__.get("_offsets_tok"), None
+        if cp is not None:
+            split = cp.encode_special_tokens
+            cp.encode_special_tokens = False  # (the match, before split_special_tokens drops a special one)
+            try:
+                ids = cp.encode(spelling, add_special_tokens=False).ids
+            finally:
+                cp.encode_special_tokens = split
+        for lit in lits:
+            if ids == [self._lit_objs[lit].tid]:
+                return lit
+        raise ValueError(
+            "incompatible tokenizer: added tokens %s share the normalized spelling %r and which one the tokenizer "
+            "matches cannot be told; not supported" % (", ".join(map(repr, lits)), spelling)
+        )
 
     def _encode_rust_with_spans(self, text: str):
         # The Rust batch binding releases the GIL, even for one prompt.
@@ -2582,15 +2690,16 @@ class CheckpointTokenizer(BPETokenizer):
         """The loaded tokenizer's own encoding of the rendered text (each pinned BOS / EOS string its id, the text
         between them encoded on its own, as around an added token), except where a protected token is not template
         markup alone. A protected token is markup when it is a predicted added literal (_trusted_matches: an added
-        token the tokenizer matched in trusted text, the whitespace it strips included), or, for a protected
-        base-vocabulary entry the merges made (a mergeable <think>, a secondary EOS), when its characters lie in one
-        trusted span together with every character normalization may have folded into them (up to the stable
+        token the tokenizer matched in trusted text, the whitespace it strips included), or when its characters lie
+        in one trusted span together with every character normalization may have folded into them (up to the stable
         boundaries around them: a request combining accent NFC composed into it, omitted from the token's offsets,
-        is not markup). Anything else -
-        request text spelling an added token, a merge or composition across the boundary, an added token whose
-        match took request text - is re-encoded with the tokens around it that share its characters, the predicted
-        literals inside kept and the rest plain text (_region_ids). Everywhere else this is exactly the tokenizer's
-        encoding, so markup is a control precisely where the tokenizer makes it one in context."""
+        is not markup) - a protected base-vocabulary entry the merges made (a mergeable <think>, a secondary EOS),
+        or the added token the tokenizer matched where the prediction named another of the same normalized
+        spelling. Anything else - request text spelling an added token, a merge or composition across the boundary,
+        an added token whose match took request text - is re-encoded with the tokens around it that share its
+        characters and the predicted literals it cuts into, those literals kept and the rest plain text
+        (_region_ids). Everywhere else this is exactly the tokenizer's encoding, so markup is a control precisely
+        where the tokenizer makes it one in context."""
         text, spans, matches = tm
         ctx = (text, spans, [a for a, _ in spans], matches, [m[0] for m in matches])
         pred = {(lo, hi): lit.tid for lo, _a, _b, hi, lit in matches}
@@ -2604,7 +2713,7 @@ class CheckpointTokenizer(BPETokenizer):
         return ids
 
     def _exact_segment(self, ctx, pred, x, y):
-        text, spans, starts = ctx[:3]
+        text, spans, starts, matches, mstarts = ctx
         enc = self._offsets_tok.encode_batch([text[x:y]], add_special_tokens=False)[0]
         _whole(enc)
         got, prot, t2c = enc.ids, self.protected_ids, enc.token_to_chars
@@ -2616,18 +2725,20 @@ class CheckpointTokenizer(BPETokenizer):
         def stable(p):
             return p in (x, y) or self._norm_forms == () or self._norm_forms is not None and _norm_stable(text[p])
 
-        def markup(i):
+        def markup(i):  # a predicted literal, or the tokenizer's own token made of trusted characters only
             a, b = off(i)
-            if (a, b) in pred:
-                return pred[a, b] == got[i]
-            if got[i] not in self._base_tok:  # an added token where no trusted literal was predicted
-                return False
+            if pred.get((a, b)) == got[i]:
+                return True
             while a > x and not stable(a):  # the characters normalization may have folded into it
                 a -= 1
             while b < y and not stable(b):
                 b += 1
             k = bisect.bisect_right(starts, a) - 1
             return a < b and k >= 0 and spans[k][1] >= b
+
+        def cut(p):  # the predicted literal p lies strictly inside (None: none)
+            k = bisect.bisect_left(mstarts, p) - 1
+            return matches[k] if k >= 0 and matches[k][3] > p else None
 
         regions = []  # [first token, last token, start, end]: what is re-encoded
         for i in (i for i, t in enumerate(got) if t in prot):
@@ -2643,6 +2754,13 @@ class CheckpointTokenizer(BPETokenizer):
                     a -= 1
                 while b < y and not stable(b):
                     b += 1
+                # a predicted literal the region cuts into is re-encoded whole, as that literal
+                m = cut(a)
+                if m is not None:
+                    a = m[0]
+                m = cut(b)
+                if m is not None:
+                    b = m[3]
                 while lo > 0 and off(lo - 1)[1] > a:
                     lo -= 1
                     a = min(a, off(lo)[0])
@@ -2662,13 +2780,12 @@ class CheckpointTokenizer(BPETokenizer):
     def _region_ids(self, ctx, a, b):
         """text[a:b] as [plain, literal, ..., plain]: the predicted literals wholly inside it, plain text around them"""
         text, _, _, matches, mstarts = ctx
-        ids, pos = [], a
-        for lo, _x, _y, hi, lit in matches[bisect.bisect_left(mstarts, a) :]:
-            if hi > b:
-                break
+        ids, pos, k = [], a, bisect.bisect_left(mstarts, a)
+        while k < len(matches) and matches[k][3] <= b:
+            lo, _x, _y, hi, lit = matches[k]
             ids += self._encode_plain(text[pos:lo])
             ids.append(lit.tid)
-            pos = hi
+            pos, k = hi, k + 1
         return ids + self._encode_plain(text[pos:b])
 
     def _template(self, tools):
