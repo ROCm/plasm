@@ -1,0 +1,94 @@
+# gfx1103 (AMD Phoenix / Radeon 780M, RDNA3 APU) port of the Qwen4 `/dev/kfd` engine
+
+This directory runs Plasm's Qwen4-35B-A3B engine (`arch/gfx1201/engines/qwen4`) on RDNA3 APUs:
+Radeon 760M / 780M (Ryzen 7040/8040, GC 11.0.3/11.0.4). It is a fork of `arch/gfx1100`
+(Navi 31/32/33): gfx1103 shares the gfx11.0 instruction set, so every kernel this directory
+builds is re-verified for `gfx1100`, `gfx1101` and `gfx1102` too (word-identical disassembly
+under all four targets), and a `gfx1100` engine runs on a gfx1103 node as it is. What differs
+is the platform: an APU has no VRAM BAR and no VRAM heap — KFD places every VRAM-flagged BO in
+GTT (`adev->apu_prefer_gtt`, `amdgpu_ttm.c:2246-2249`), which is one coherent pool shared with
+the CPU, and the part is 12 CUs wide instead of 96.
+
+## Parts
+
+| Path | What it does |
+|---|---|
+| `runtime/` | Host runtime: raw KFD ioctls and a Direct PM4 compute queue, same ABI as `arch/gfx1201/runtime/kfd.asm`. Selects any `gfx_target_version` in 110000–110099 (110003 = gfx1103); reads `cwsr_size`/`ctl_stack_size` from the node when exported (the in-tree driver is), else derives them with the gfx11.0 formulas. |
+| `translate/` | The `gfx1201 -> gfx11.0` kernel translator of `arch/gfx1100`, assembling with `--mcpu=gfx1103` and verifying each packed kernel decodes identically on gfx1100/1101/1102 as well. Rules and LLVM citations: `translate/isa-map.tsv`. |
+| `engines/qwen4ctx/` | Native gfx11.0 kernels for QSA long-context attention, chunked prefill and the `iu8`/BF16 WMMA prefill GEMMs (`pf_gemm/`), declared `.amdgcn_target gfx1103`. WMMA (16x16 wave32, incl. `iu8`) is present on gfx1103 per the ROCm Optimization Guide. |
+| `tools/` | `build_qwen4.sh` (engine build), `mkblob.py`, `serve/` (OpenAI-style front + systemd unit), `docker/` (the CPU build/test image and a GPU run wrapper). |
+| `tests/` | `p1/` (queue and dispatch smoke with a ROCr reference; ROCr validates the ISA, `e_flags = 0x44`), `qwen4ctx/` (kernel GPU tests with planted failures), `p3/` (greedy parity vs llama.cpp), `ctx/` (`gates.sh`: full-context gates). |
+
+## Requirements
+
+- Linux with the amdgpu KFD on an RDNA3 APU (tested: Linux 7.3.4, KFD exposes `cwsr_size`).
+  GTT must hold the weights (~21.7 GiB) plus the context store (~48.6 KB per context position)
+  on top of what the system uses; `MAX_SEQ` is the sizing knob.
+- NASM 2.16, GNU binutils, gcc, python3 + numpy.
+- ROCm LLVM >= 20 (`llvm-mc`, `llvm-objdump`, `ld.lld`; tested with AMD LLVM 22.0.0git) in
+  `$(LLVM)` (default `/opt/rocm/llvm/bin`).
+- Model: `<models>/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf`
+  (e.g. `unsloth/Qwen4-35B-A3B-GGUF`, `UD-Q4_K_M`).
+- Parity tests only: a llama.cpp v1.1.1 build (`LL=<install prefix>`) and its `src/unicode-data.cpp`.
+
+## Build and test in Docker (no ROCm needed on the host)
+
+`tools/docker/Dockerfile` builds `plasm-tools`: Ubuntu 24.04 + `rocm-llvm`, ROCr dev packages
+(for `tests/p1/hsa_ref.c`), nasm, binutils, gcc, python3-numpy. Build the image once:
+
+```bash
+docker build -t plasm-tools:latest arch/gfx1103/tools/docker
+```
+
+Everything below runs inside it; the engine links as a static zero-libc ELF, so its binaries
+also run directly on the host. `tools/docker/run.sh` starts a container with `/dev/kfd` and
+`/dev/dri` passed through and the host `/tmp/qwen4-gpu.lock` bind-mounted (flock coordinates
+with host jobs):
+
+```bash
+bash arch/gfx1103/tools/docker/run.sh            # shell at /work/plasm, PLASM_MODEL_DIR=/models
+```
+
+```bash
+make gfx1103                 # translate 62 kernels, QSA blobs, engine link (CPU only)
+make verify-gfx1103          # static: assemble+verify every kernel, link the P1 and GPU tests
+make test-cpu                # CPU reference checks (all arches; gfx1103 tests included)
+```
+
+## Run
+
+```bash
+E=arch/gfx1103/build/engine/qwen4/build/qwen4_kfd
+$E "Explain in two short sentences what a GPU is."      # CLI build: [--model-dir D] [prompt] [max_new]
+bash arch/gfx1103/tests/p1/run.sh                       # P1 smoke (ROCr reference + raw PM4)
+bash arch/gfx1103/tests/qwen4ctx/run_halo_tests.sh      # QSA kernel GPU tests
+bash arch/gfx1103/tests/ctx/gates.sh all                # full gates (long; llama.cpp reference needed)
+```
+
+Serve build + OpenAI front (`127.0.0.1:18563`):
+
+```bash
+SERVE=1 PF=1 PF_C=512 MAX_SEQ=32768 bash arch/gfx1103/tools/build_qwen4.sh
+python3 -I arch/gfx1103/tools/serve/plasm_openai.py --engine $E \
+    --gguf $PLASM_MODEL_DIR/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
+    --udata /path/to/llama.cpp/src/unicode-data.cpp
+```
+
+## Notes
+
+Verified on a Radeon 780M (gfx1103, 12 CU, Linux 7.3.4, AMD LLVM 22.0.0git, nasm 3.00),
+2026-12-20: P1 with the ROCr reference; `test_unit` 6/6; QSA GPU tests; prefill harness and
+`pf_gpu` 58/58 with planted failures; end-to-end CLI and serve. Serve (chunked prefill,
+`PF_C=512`, `MAX_SEQ=32768`): ready in 9 s, ~154 tok/s prefill, ~41 tok/s decode (MTP accept
+42/66) — about 2x the llama.cpp Vulkan decode measured on the same APU under lemonade.
+
+- Greedy ids follow the same known limit as the other gfx11 ports: an exact prefix (7–30 tokens
+  on the `p3_set` prompts), then Plasm takes llama.cpp's second choice at a near-tie (load-time
+  repack differences, see `arch/gfx1151/README.md`).
+- Queue start can fail with a CPF permission fault on the write-pointer page (seen on other
+  gfx11.0 parts too): the process exits 3 before any dispatch and is restarted (`Restart=on-failure`).
+- On this APU the GPU is power- and bandwidth-shared with the CPU: expect memory-bandwidth-bound
+  decode near the platform's real GTT/LPDDR bandwidth, not Navi-31 numbers. Hot buffers staying
+  in GTT are CPU-snooped; the `#114` VRAM-kernargs placement becomes the same pages.
+- `tests/p1/build.sh` assembles the P1 kernels for gfx1103; `hsa_ref` retags a gfx1100-built
+  ELF (0x41 -> 0x44) only when fed a foreign blob.
