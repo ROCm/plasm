@@ -31,9 +31,6 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-%macro G1250_S_WAIT_ALU 1
-    dd (0xBF880000 | ((%1) & 0xFFFF))
-%endmacro
 
 %macro G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 6 ; vdst, vsrcA, vsrcB, vsrcC, vscaleA, vscaleB
     dd 0xCC352000

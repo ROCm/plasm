@@ -49,9 +49,6 @@ bits 64
 %include "gfx1250_strict.inc"
 
 ; s_wait_alu simm16 (SOPP op 0x8): 0x0f9f = depctr_va_vdst(0), 0xf19f = depctr_va_sdst(0), 0xff83 = depctr_vm_vsrc(0)
-%macro G1250_S_WAIT_ALU 1
-    dd (0xBF880000 | ((%1) & 0xFFFF))
-%endmacro
 
 %macro G1250_V_WMMA_SCALE_F32_16X16X128_FP4_AREUSE 6 ; vdst, vsrcA, vsrcB, vsrcC, vscaleA, vscaleB (matrix_a_reuse)
     dd 0xCC352000
@@ -610,6 +607,7 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      S_HAS_TOK, R_IMM(0)
     R4_S_CBRANCH_SCC0    .load_tok_id
     R4_S_SUB_CO_U32      67, 22, R_IMM(1)
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     9, 67
     R4_V_CMP_LT_U32_E32  67, 1
     R4_V_CNDMASK_B32_E32 9, R_VSRC(1), 9

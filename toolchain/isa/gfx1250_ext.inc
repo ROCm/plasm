@@ -560,9 +560,6 @@
 %macro G1250_S_SET_VGPR_MSB 1 ; simm16  (SOPP op 0x6)
     G1250_ENC_SOPP 0x6, %1
 %endmacro
-%macro G1250_S_WAIT_ALU 1 ; simm16  (SOPP op 0x8)
-    G1250_ENC_SOPP 0x8, %1
-%endmacro
 %macro G1250_S_WAIT_ASYNCCNT 1 ; simm16  (SOPP op 0x4a)
     G1250_ENC_SOPP 0x4a, %1
 %endmacro

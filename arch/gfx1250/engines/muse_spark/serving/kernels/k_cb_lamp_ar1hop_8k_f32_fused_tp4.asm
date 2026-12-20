@@ -88,6 +88,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 2, R_IMM(5), 0             ; v2 = tid * 32 (F32 off)
 
     ; Step 1: Load local B128 -> v[40..43] (kept intact for entire kernel -> zero WAR hazard!)
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  40, 1, 4, 0
 
     R4_S_MOV_B32_LIT     20, 0xFFFF0000
@@ -118,6 +119,7 @@ times (256 - 64) db 0
     %rep 4
     R4_S_CMP_EQ_U32      8, R_IMM(_p)
     R4_S_CBRANCH_SCC1    .bcast_skip_%[_p]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 3, 40, (48 + _p * 2), 0
 .bcast_skip_%[_p]:
     %assign _p _p + 1
@@ -200,6 +202,7 @@ times (256 - 64) db 0
     %rep 4
     R4_S_CMP_EQ_U32      8, R_IMM(_p)
     R4_S_CBRANCH_SCC1    .clr_sk_%[_p]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS (28 + _p), 32, 4, 0
 .clr_sk_%[_p]:
     %assign _p _p + 1
@@ -235,7 +238,9 @@ times (256 - 64) db 0
     %assign _p _p + 1
     %endrep
 
+    G1250_S_WAIT_ALU 0x8f9f  ; gfx1250 hazard: va_vdst(8)
     G1250_GLOBAL_STORE_B128 2, 4, 6, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128 2, 8, 6, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

@@ -86,9 +86,11 @@ bits 64
     %rep 4
     R4_S_CMP_EQ_U32      22, R_IMM((%1) + _i)
     R4_S_CBRANCH_SCC0    .ld_rem_%1_%[_i]
+    G1250_S_WAIT_ALU 0x9f9f  ; gfx1250 hazard: va_vdst(9)
     R4_GLOBAL_LOAD_B128  (12 + _i * 4), 1, 18, 0
     R4_S_BRANCH          .ld_done_%1_%[_i]
 .ld_rem_%1_%[_i]:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128_SYS (12 + _i * 4), (28 + _i), 16, 0
 .ld_done_%1_%[_i]:
     %assign _i _i + 1
@@ -123,6 +125,7 @@ bits 64
     %rep 4
     R4_S_CMP_EQ_U32      22, R_IMM((%1) + _i)
     R4_S_CBRANCH_SCC1    .clr_sk_%1_%[_i]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS (28 + _i), 40, 16, 0
 .clr_sk_%1_%[_i]:
     %assign _i _i + 1
@@ -301,6 +304,7 @@ times (256 - 64) db 0
     PACK_2F32_BF16_SAN 14, 8,  9
     PACK_2F32_BF16_SAN 15, 10, 11
 
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128     1, 12, 20, 0
 %ifdef MS_SPX_TP4
     %define _LAMP_REM_PEERS 3

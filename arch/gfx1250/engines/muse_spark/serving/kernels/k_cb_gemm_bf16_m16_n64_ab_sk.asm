@@ -103,6 +103,7 @@ bits 64
     %rep 2
         %assign row 0
         %rep 5
+            G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
             R4_DS_LOAD_B128 (16 + 8 * row), 0, (row * 2304 + half * 64)
             R4_DS_LOAD_B128 (20 + 8 * row), 0, (row * 2304 + half * 64 + 16)
             %assign row row+1
@@ -305,12 +306,14 @@ times (256 - 64) db 0
         R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
         %assign col 0
         %rep 4
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             G1250_GLOBAL_STORE_B32_DEV 21, (ACC + 8 * col + i), 78, (64 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 21, 36, 21
         %endif
         %assign i i+1
@@ -323,6 +326,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     7, R_IMM(1)                ; v7 = 1
     R4_S_MOV_B32         38, S_EXEC_LO
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)        ; Lane 0 only
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_ATOMIC_ADD_U32_RTN_DEV 8, 6, 7, 74, 0
     R4_S_WAIT_LOADCNT    0
     R4_S_MOV_B32         S_EXEC_LO, 38
@@ -335,9 +339,11 @@ times (256 - 64) db 0
 
 .last_slice:
     ; 3. Self-reset tile_done[mn_wg] = 0 (race-free: all split_k slices done!)
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     7, R_IMM(0)
     R4_S_MOV_B32         38, S_EXEC_LO
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B32_DEV 6, 7, 74, 0
     R4_S_WAIT_STORECNT   0
     R4_S_MOV_B32         S_EXEC_LO, 38
@@ -369,12 +375,14 @@ times (256 - 64) db 0
         R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
         %assign col 0
         %rep 4
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             G1250_GLOBAL_LOAD_B32_DEV (ACC + 8 * col + i), 21, 78, (64 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 21, 36, 21
         %endif
         %assign i i+1
@@ -392,12 +400,14 @@ times (256 - 64) db 0
         R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
         %assign col 0
         %rep 4
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             G1250_GLOBAL_LOAD_B32_DEV (24 + 8 * col + i), 21, 78, (64 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 21, 36, 21
         %endif
         %assign i i+1
@@ -440,12 +450,14 @@ times (256 - 64) db 0
         R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
         %assign col 0
         %rep 4
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             R4_GLOBAL_STORE_B32 13, (ACC + 8 * col + i), 4, (64 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 10, R_IMM(1), 10
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 13, 36, 13
         %endif
         %assign i i+1
@@ -466,15 +478,18 @@ times (256 - 64) db 0
             %assign dst (ACC + 8 * col + i)
             R4_V_LSHRREV_B32_E32 14, R_IMM(16), dst
             R4_V_AND_B32_E32     14, R_IMM(1), 14
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32  15, 39, dst
             R4_V_ADD_NC_U32_E32  15, R_VSRC(14), 15
             R4_V_LSHRREV_B32_E32 15, R_IMM(16), 15
+            G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
             G1250_GLOBAL_STORE_B16 13, 15, 4, (32 * col)
             %assign col col+1
         %endrep
         R4_S_MOV_B32          S_EXEC_LO, 38
         %if i < 7
             R4_V_ADD_NC_U32_E32 10, R_IMM(1), 10
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32 13, 36, 13
         %endif
         %assign i i+1

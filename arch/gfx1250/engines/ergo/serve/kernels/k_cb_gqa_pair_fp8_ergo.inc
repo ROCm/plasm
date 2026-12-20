@@ -565,6 +565,7 @@ times (256 - 64) db 0
     ; ds_load_tr8_b64 address: v6 = wave_base + (lane & 3) * 144 + (lane & 8) * 72 + (lane & 4) * 2
     R4_V_AND_B32_E32     6, R_IMM(3), 0
     R4_V_MUL_LO_U32      6, R_VSRC(6), 71
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_AND_B32_E32     14, R_IMM(8), 0
     R4_V_MUL_LO_U32      14, R_VSRC(14), 72
     R4_V_ADD_NC_U32_E32  6, R_VSRC(14), 6

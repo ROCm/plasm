@@ -89,9 +89,11 @@ times (256 - 64) db 0
     %rep 4
     R4_S_CMP_EQ_U32      10, R_IMM(_p)
     R4_S_CBRANCH_SCC0    .ld_r_%[_p]
+    G1250_S_WAIT_ALU 0x9f9f  ; gfx1250 hazard: va_vdst(9)
     R4_GLOBAL_LOAD_B128  (12 + _p * 4), 1, 6, 0
     R4_S_BRANCH          .ld_d_%[_p]
 .ld_r_%[_p]:
+    G1250_S_WAIT_ALU 0x4f9f  ; gfx1250 hazard: va_vdst(4)
     G1250_GLOBAL_LOAD_B128_SYS (12 + _p * 4), (28 + _p), 4, 0
 .ld_d_%[_p]:
     %assign _p _p + 1
@@ -126,6 +128,7 @@ times (256 - 64) db 0
     %rep 4
     R4_S_CMP_EQ_U32      10, R_IMM(_p)
     R4_S_CBRANCH_SCC1    .clr_sk_%[_p]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS (28 + _p), 32, 4, 0
 .clr_sk_%[_p]:
     %assign _p _p + 1
@@ -161,7 +164,9 @@ times (256 - 64) db 0
     %assign _p _p + 1
     %endrep
 
+    G1250_S_WAIT_ALU 0x8f9f  ; gfx1250 hazard: va_vdst(8)
     G1250_GLOBAL_STORE_B128 2, 4, 8, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128 2, 8, 8, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

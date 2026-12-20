@@ -78,6 +78,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 16, 17
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_S_BRANCH          .unpack_store
@@ -99,6 +100,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        16, 15, R_IMM(11)
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_S_BRANCH          .unpack_store
@@ -116,6 +118,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     20, 0x04000000             ; spin-timeout guard
 
 .spin:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128_SYS 4, 2, 4, 0
     R4_S_WAIT_LOADCNT    0
     %assign _d 0
@@ -134,6 +137,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_LIT     9,  0x80008000
     R4_V_MOV_B32_LIT     10, 0x80008000
     R4_V_MOV_B32_LIT     11, 0x80008000
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 2, 8, 4, 0
 
 .unpack_store:
@@ -145,7 +149,9 @@ times (256 - 64) db 0
     %assign _d _d + 1
     %endrep
 
+    G1250_S_WAIT_ALU 0x4f9f  ; gfx1250 hazard: va_vdst(4)
     G1250_GLOBAL_STORE_B128 3, 12, 8, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128 3, 16, 8, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
