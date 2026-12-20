@@ -2,10 +2,12 @@
  * serving/test_tool_call.c - CPU unit tests for serving/tool_call.c (JSON DOM, request options, Qwen4 chat
  * template, streaming tool-call / reasoning parser). Run by `make -C serving test`.
  */
-#define _POSIX_C_SOURCE 200809L /* mkstemp */
+#define _POSIX_C_SOURCE 200809L /* mkstemp, clock_gettime */
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "qwen4_tokenizer.h"
@@ -967,8 +969,19 @@ static void gg_str(PlasmBuf *b, const char *s, size_t n) {
 static void gg_u32(PlasmBuf *b, uint32_t v) { plasm_buf_put(b, (const char *)&v, 4); }
 static void gg_u64(PlasmBuf *b, uint64_t v) { plasm_buf_put(b, (const char *)&v, 8); }
 
-/* eos_type: 0 = absent, else the GGUF value type (4 UINT32, 5 INT32, 6 FLOAT32, 10 UINT64) with raw bits eos */
-static PlasmVocab *gguf_vocab(const char *merge, uint32_t eos_type, uint64_t eos, char *err, size_t errn) {
+static void gg_eos(PlasmBuf *b, uint32_t type, uint64_t eos) {
+    gg_str(b, "tokenizer.ggml.eos_token_id", 27);
+    gg_u32(b, type);
+    if (type == 10)
+        gg_u64(b, eos);
+    else
+        gg_u32(b, (uint32_t)eos);
+}
+
+/* eos_type: 0 = absent, else the GGUF value type (4 UINT32, 5 INT32, 6 FLOAT32, 10 UINT64) with raw bits eos;
+   eos2_type: 0, or a second eos_token_id entry after it */
+static PlasmVocab *gguf_vocab(const char *merge, uint32_t eos_type, uint64_t eos, uint32_t eos2_type, uint64_t eos2,
+                              char *err, size_t errn) {
     /* the 256 GPT-2 byte tokens, then "hi" and an empty token */
     enum { NT = 258 };
     char toks[NT][4];
@@ -992,7 +1005,7 @@ static PlasmVocab *gguf_vocab(const char *merge, uint32_t eos_type, uint64_t eos
     plasm_buf_put(&b, "GGUF", 4);
     gg_u32(&b, 3);
     gg_u64(&b, 0);
-    gg_u64(&b, eos_type ? 6 : 5);
+    gg_u64(&b, 5 + (eos_type != 0) + (eos2_type != 0));
     gg_str(&b, "tokenizer.ggml.model", 20);
     gg_u32(&b, 8);
     gg_str(&b, "gpt2", 4);
@@ -1016,14 +1029,10 @@ static PlasmVocab *gguf_vocab(const char *merge, uint32_t eos_type, uint64_t eos
     gg_u32(&b, 8);
     gg_u64(&b, 1);
     gg_str(&b, merge, strlen(merge));
-    if (eos_type) {
-        gg_str(&b, "tokenizer.ggml.eos_token_id", 27);
-        gg_u32(&b, eos_type);
-        if (eos_type == 10)
-            gg_u64(&b, eos);
-        else
-            gg_u32(&b, (uint32_t)eos);
-    }
+    if (eos_type)
+        gg_eos(&b, eos_type, eos);
+    if (eos2_type)
+        gg_eos(&b, eos2_type, eos2);
     char path[] = "/tmp/plasm_test_vocab_XXXXXX";
     int fd = mkstemp(path);
     PlasmVocab *v = NULL;
@@ -1049,23 +1058,30 @@ static void test_gguf_metadata(void) {
         uint32_t type;
         uint64_t eos;
         const char *want; /* in the check's error */
+        uint32_t type2;   /* a second eos_token_id entry */
+        uint64_t eos2;
     } cases[] = {
-        {"h i", 0, 0, "<|endoftext|>"},                 /* absent EOS metadata is fine */
-        {"h i", 4, 248046, "<|endoftext|>"},            /* UINT32 <|im_end|> */
-        {"h i", 5, 248044, "<|endoftext|>"},            /* INT32 <|endoftext|> */
-        {"h i", 4, 0x80000000u, "eos_token_id"},        /* high bit: negative once narrowed */
-        {"h i", 4, 0xffffffffu, "eos_token_id"},        /* -1 once narrowed: looked absent */
-        {"h i", 5, (uint32_t)-3, "eos_token_id"},       /* negative INT32 */
-        {"h i", 6, 0, "eos_token_id"},                  /* FLOAT32 (bits set below) */
-        {"h i", 10, 65, "eos_token_id"},                /* UINT64 */
-        {"h i", 10, 248046, "eos_token_id"},            /* UINT64, even with a valid value */
-        {"h", 4, 248046, "no usable tokenizer.ggml.merges"},  /* "h" + "" (an empty token): not a usable merge */
-        {" i", 4, 248046, "no usable tokenizer.ggml.merges"}, /* "" + "i" */
+        {"h i", 0, 0, "<|endoftext|>", 0, 0},                 /* absent EOS metadata is fine */
+        {"h i", 4, 248046, "<|endoftext|>", 0, 0},            /* UINT32 <|im_end|> */
+        {"h i", 5, 248044, "<|endoftext|>", 0, 0},            /* INT32 <|endoftext|> */
+        {"h i", 4, 0x80000000u, "eos_token_id", 0, 0},        /* high bit: negative once narrowed */
+        {"h i", 4, 0xffffffffu, "eos_token_id", 0, 0},        /* -1 once narrowed: looked absent */
+        {"h i", 5, (uint32_t)-3, "eos_token_id", 0, 0},       /* negative INT32 */
+        {"h i", 6, 0, "eos_token_id", 0, 0},                  /* FLOAT32 (bits set below) */
+        {"h i", 10, 65, "eos_token_id", 0, 0},                /* UINT64 */
+        {"h i", 10, 248046, "eos_token_id", 0, 0},            /* UINT64, even with a valid value */
+        {"h", 4, 248046, "no usable tokenizer.ggml.merges", 0, 0},  /* "h" + "" (an empty token): not a usable merge */
+        {" i", 4, 248046, "no usable tokenizer.ggml.merges", 0, 0}, /* "" + "i" */
+        /* a duplicate key is ambiguous: an invalid entry is never overridden by a later valid one */
+        {"h i", 5, 65, "appears more than once", 4, 248046},
+        {"h i", 4, 248046, "appears more than once", 4, 248046},
+        {"h i", 4, 248046, "appears more than once", 10, 248046},
+        {"h i", 6, 0, "appears more than once", 5, 248044},
     };
     for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
         char err[512] = "";
         uint64_t eos = cases[k].type == 6 ? f65_bits : cases[k].eos;
-        PlasmVocab *v = gguf_vocab(cases[k].merge, cases[k].type, eos, err, sizeof(err));
+        PlasmVocab *v = gguf_vocab(cases[k].merge, cases[k].type, eos, cases[k].type2, cases[k].eos2, err, sizeof(err));
         CHECK(v != NULL);
         if (!v) {
             fprintf(stderr, "  case %zu: %s\n", k, err);
@@ -1078,6 +1094,202 @@ static void test_gguf_metadata(void) {
             CHECK(0);
         }
         plasm_vocab_free(v);
+    }
+}
+
+/* ---------------------------------------------------------------- floats as Python's repr() */
+
+/* style 1 of one JSON number */
+static void py_num(const char *num, char *out, size_t outn) {
+    char err[128];
+    PlasmJsonDoc *d = plasm_json_parse(num, strlen(num), err, sizeof(err));
+    out[0] = 0;
+    if (!d)
+        return;
+    PlasmBuf b = {0};
+    plasm_json_write(&b, plasm_json_root(d), 1);
+    snprintf(out, outn, "%.*s", (int)b.n, b.p);
+    plasm_buf_free(&b);
+    plasm_json_free(d);
+}
+
+/* a decimal string as (significant digits without leading / trailing zeros, scientific exponent) */
+static void canon(const char *s, char *dig, int *x) {
+    char all[64];
+    int n = 0, point = -1;
+    if (*s == '-')
+        s++;
+    for (; *s && *s != 'e' && *s != 'E'; s++) {
+        if (*s == '.')
+            point = n;
+        else if (n < 63)
+            all[n++] = *s;
+    }
+    if (point < 0)
+        point = n;
+    int e = *s ? atoi(s + 1) : 0, lz = 0;
+    while (lz < n - 1 && all[lz] == '0')
+        lz++;
+    while (n > lz + 1 && all[n - 1] == '0')
+        n--;
+    memcpy(dig, all + lz, (size_t)(n - lz));
+    dig[n - lz] = 0;
+    *x = point - lz + e - 1;
+}
+
+/* the reference: the shortest decimal that reads back as d, the nearest such digits first (glibc's %.*e is
+   correctly rounded), else the other neighbor at the same length; independent of the formatter under test */
+static void shortest_ref(double d, char *out, size_t outn) {
+    for (int p = 1; p <= 17; p++) {
+        char s[64];
+        snprintf(s, sizeof(s), "%.*e", p - 1, d);
+        double r = strtod(s, NULL);
+        if (r == d) {
+            snprintf(out, outn, "%s", s);
+            return;
+        }
+        /* s as integer digits m * 10^(x - p + 1); step one unit of its last digit toward d */
+        char dig[32];
+        int x;
+        canon(s, dig, &x);
+        uint64_t m = 0;
+        int nd = 0;
+        for (const char *q = s + (s[0] == '-'); *q && *q != 'e'; q++)
+            if (*q != '.') {
+                m = m * 10 + (uint64_t)(*q - '0');
+                nd++;
+            }
+        int e = atoi(strchr(s, 'e') + 1) - (nd - 1);
+        int toward_zero = (r > d) == (d > 0);
+        m = toward_zero ? m - 1 : m + 1;
+        snprintf(s, sizeof(s), "%s%llue%d", d < 0 ? "-" : "", (unsigned long long)m, e);
+        if (m && strtod(s, NULL) == d) {
+            snprintf(out, outn, "%s", s);
+            return;
+        }
+    }
+    snprintf(out, outn, "%.16e", d);
+}
+
+static double bits_double(uint64_t bits) {
+    double d;
+    memcpy(&d, &bits, sizeof(d));
+    return d;
+}
+
+static int g_float_bad;
+
+/* plasm's style-1 output for d (given as %.17e input text) is the reference value, in Python's layout */
+static void check_float(double d) {
+    char in[64], got[64], ref[64], gd[32], rd[32];
+    snprintf(in, sizeof(in), "%.17e", d);
+    py_num(in, got, sizeof(got));
+    shortest_ref(d, ref, sizeof(ref));
+    int gx, rx;
+    canon(got, gd, &gx);
+    canon(ref, rd, &rx);
+    /* layout: fixed for exponents in [-4, 16) with a fraction, else d[.ddd]e+XX / e-XX */
+    int fixed = rx >= -4 && rx < 16, has_e = strchr(got, 'e') != NULL;
+    int ok = strtod(got, NULL) == d && strcmp(gd, rd) == 0 && gx == rx && fixed == !has_e &&
+             (has_e ? (strstr(got, "e+") || strstr(got, "e-")) && strlen(strchr(got, 'e')) >= 4 : strchr(got, '.') != NULL);
+    g_checks++;
+    if (!ok) {
+        g_fail++;
+        if (g_float_bad++ < 10)
+            fprintf(stderr, "FAIL float %s: got [%s], shortest [%s]\n", in, got, ref);
+    }
+}
+
+static double now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6;
+}
+
+static void test_py_floats(void) {
+    static const char *known[][2] = {
+        {"5.960464477539063e-08", "5.960464477539063e-08"}, /* 2^-24: the tie-free shortest, not 17 digits */
+        {"5.9604644775390625e-08", "5.960464477539063e-08"},
+        {"5.684341886080802e-14", "5.684341886080802e-14"}, /* 2^-44 */
+        {"5e-324", "5e-324"},
+        {"4.9406564584124654e-324", "5e-324"},
+        {"2.2250738585072014e-308", "2.2250738585072014e-308"},
+        {"2.225073858507201e-308", "2.225073858507201e-308"},
+        {"1.7976931348623157e308", "1.7976931348623157e+308"},
+        {"1.234567890123456e-300", "1.234567890123456e-300"},
+        {"1e3", "1000.0"},
+        {"1.00", "1.0"},
+        {"1E-5", "1e-05"},
+        {"0.0001", "0.0001"},
+        {"1e16", "1e+16"},
+        {"9999999999999998.0", "9999999999999998.0"},
+        {"123456789012345678.0", "1.2345678901234568e+17"},
+        {"0.1", "0.1"},
+        {"-0.0", "-0.0"},
+        {"0e5", "0.0"},
+        {"-2.5e-3", "-0.0025"},
+        {"1e22", "1e+22"},
+        {"1e23", "1e+23"},
+        {"2e+400", "Infinity"},
+        {"-1e400", "-Infinity"},
+        {"1e-400", "0.0"},
+        {"123", "123"},
+        {"-0", "0"},
+    };
+    for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+        char got[64];
+        py_num(known[i][0], got, sizeof(got));
+        CHECK_STR(got, known[i][1]);
+    }
+    /* every power of two (2^-1074 .. 2^1023: 2,098 values) and both neighbors of each */
+    for (int e = -1074; e <= 1023; e++) {
+        uint64_t bits = e < -1022 ? 1ull << (e + 1074) : (uint64_t)(e + 1023) << 52;
+        check_float(bits_double(bits));
+        if (bits > 1)
+            check_float(bits_double(bits - 1));
+        if (bits < 0x7FEFFFFFFFFFFFFFull)
+            check_float(bits_double(bits + 1));
+    }
+    /* 40,000 random finite doubles: random bit patterns and random short decimals */
+    uint64_t st = 0x9E3779B97F4A7C15ull;
+    for (int i = 0; i < 40000; i++) {
+        st ^= st << 13;
+        st ^= st >> 7;
+        st ^= st << 17;
+        double d = bits_double(st);
+        if (i & 1) {
+            char s[40];
+            snprintf(s, sizeof(s), "%.*e", (int)(st % 17), bits_double((st >> 12) | 0x3FF0000000000000ull));
+            d = strtod(s, NULL) * bits_double((uint64_t)(1023 + (int)(st % 200) - 100) << 52);
+        }
+        if (d == d && d - d == 0)
+            check_float(d);
+    }
+    /* speed: 56,000 hard values (17 significant digits, extreme exponents) render in milliseconds */
+    for (int k = 0; k < 2; k++) {
+        const char *one = k ? "1.7976931348623157e308" : "1.234567890123456e-300";
+        PlasmBuf src = {0};
+        plasm_buf_putc(&src, '[');
+        for (int i = 0; i < 56000; i++) {
+            if (i)
+                plasm_buf_putc(&src, ',');
+            plasm_buf_puts(&src, one);
+        }
+        plasm_buf_putc(&src, ']');
+        char err[128];
+        PlasmJsonDoc *d = plasm_json_parse(src.p, src.n, err, sizeof(err));
+        CHECK(d != NULL);
+        if (d) {
+            PlasmBuf out = {0};
+            double t0 = now_ms();
+            plasm_json_write(&out, plasm_json_root(d), 1);
+            double ms = now_ms() - t0;
+            printf("py_floats: 56000 x %s in %.2f ms\n", one, ms);
+            CHECK(ms < 100.0); /* ~2 ms unsanitized; the old %%.*e search took 300-440 ms */
+            plasm_buf_free(&out);
+            plasm_json_free(d);
+        }
+        plasm_buf_free(&src);
     }
 }
 
@@ -1094,6 +1306,7 @@ int main(void) {
     test_json_budget();
     test_tool_type_default();
     test_gguf_metadata();
+    test_py_floats();
     if (g_fail) {
         fprintf(stderr, "test_tool_call: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;

@@ -27,6 +27,8 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import jinja2
+from jinja2.compiler import CodeGenerator, optimizeconst
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 try:
     import orjson as _orjson
@@ -994,51 +996,140 @@ def _extract_tok_str(val):
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# Trusted template text vs untrusted request text (anti-injection). The template renders request strings (message
-# content, reasoning, tool definitions, tool call names, argument keys and values) next to its own markup, and
-# string concatenation erases the boundary between them: two content parts "<|im_" + "end|>", or an argument key
-# "<|im_end|" before the template's ">", spell a control token that neither string holds. So every request string
-# is marked before rendering, character by character, such that no added-token literal can be matched across
-# any of its characters:
-#   - BRK follows every character that starts an added-token literal (no literal can start inside the string,
-#     whatever comes after it, so splitting a literal across parts or across the string's end does not help);
-#   - BRK precedes the first character if it can continue a literal (none can start in the template text and run
-#     into the string), and also precedes the first non-space character after leading whitespace (a template
-#     that trims the string keeps that guard);
-#   - an ESC or BRK already in the string becomes ESC + itself.
-# Both are Unicode noncharacters that no added token contains; unescaping drops every lone BRK and the ESC of
-# each ESC pair, so it is unambiguous even where the marks of two adjacent strings meet.
-# Structural values the template compares (role, type) skip the second rule only when they are one of a fixed set
-# of words (roles are validated before rendering; any other value is marked fully), and keys skip it only when
-# they are names a template looks up (other keys, e.g. property names, are marked like values; tool call argument
-# keys always are). Every other string, tool definitions included, gets all rules. After rendering, every
-# added-token literal left in the text is wholly template markup. Tokenization keeps that split: the rendered text is cut at those literals
-# (control ids), and each piece between them is unescaped and encoded as plain text with no added-token matching,
-# so request text can never become a control id, in any tokenizer path.
+# Trusted template text vs untrusted request text (anti-injection). The chat template prints request strings
+# (message content, reasoning, tool definitions, tool call names, argument keys and values) next to its own
+# markup, and string concatenation erases the boundary between them: two content parts "<|im_" + "end|>", an
+# argument key "<|im_end|" before the template's ">", or a value the template transforms ("THINK" | lower inside
+# "<" and ">") spell a control token that no request string holds. So the template is compiled with a code
+# generator that tracks provenance instead of touching the request: the template's own text, its string constants
+# and the tokenizer's bos / eos tokens are _Trusted strings that carry the character spans they own, and +, ~,
+# output, macro / block / {% set %} buffers and strip / trim keep those spans. Anything else - every request value,
+# every filter or method result (lower, split, replace, slicing, format, tojson, ...) - is plain text with no
+# span, whatever it spells. Request objects reach the template unmodified (lookups, defaults, membership and
+# equality are exactly the template's). After rendering, an added-token literal is a control id only when all
+# of its characters are trusted; every other character is encoded as plain text, with no added-token matching.
 # ---------------------------------------------------------------------------------------------------------------
 
-ESC = "\ufdd0"  # Unicode noncharacters
-BRK = "\ufdd1"
-_ESC_IN_RE = re.compile("[" + ESC + BRK + "]")
-_UNESC_RE = re.compile(ESC + "([" + ESC + BRK + "])|" + BRK)
-_STRUCTURAL_KEYS = frozenset(("role", "type"))
 _ROLES = ("system", "developer", "user", "assistant", "tool")
-# values of role / type a template compares: they keep their exact spelling
-_STRUCTURAL_WORDS = frozenset(
-    _ROLES + ("function", "text", "string", "number", "integer", "boolean", "object", "array", "null")
-)
-# keys a template looks up by name: they keep their exact spelling
-_LOOKUP_KEYS = frozenset(
-    (
-        "role", "content", "name", "type", "function", "arguments", "tool_calls", "tool_call_id", "id",
-        "reasoning_content", "reasoning", "text", "description", "parameters", "properties", "required", "items",
-        "enum", "strict",
-    )
-)  # fmt: skip
 
 
-def unescape_untrusted(s):
-    return _UNESC_RE.sub(lambda m: m.group(1) or "", s) if (ESC in s or BRK in s) else s
+class _Trusted(str):
+    """Rendered template text whose spans (sorted, disjoint (start, end) pairs) come from the template itself."""
+
+    def __new__(cls, s, spans=None):
+        o = str.__new__(cls, s)
+        o.spans = ((0, len(o)),) if spans is None else spans
+        return o
+
+    def __add__(self, other):
+        return _pjoin((self, other)) if isinstance(other, str) else NotImplemented
+
+    def __radd__(self, other):  # str + _Trusted: Python tries the subclass's reflected method first
+        return _pjoin((other, self)) if isinstance(other, str) else NotImplemented
+
+    def _sub(self, a, b):
+        spans = tuple((max(x, a) - a, min(y, b) - a) for x, y in self.spans if min(y, b) > max(x, a))
+        s = str.__getitem__(self, slice(a, b))
+        return _Trusted(s, spans) if spans else s
+
+    def strip(self, chars=None):
+        a = len(self) - len(str.lstrip(self, chars))
+        return self._sub(a, max(a, len(str.rstrip(self, chars))))
+
+    def lstrip(self, chars=None):
+        return self._sub(len(self) - len(str.lstrip(self, chars)), len(self))
+
+    def rstrip(self, chars=None):
+        return self._sub(0, len(str.rstrip(self, chars)))
+
+
+def _pjoin(seq):
+    """ "".join keeping the trusted spans of _Trusted pieces (adjacent spans merge)."""
+    parts, spans, n = [], [], 0
+    for x in seq:
+        if type(x) is _Trusted:
+            for a, b in x.spans:
+                if spans and spans[-1][1] == n + a:
+                    spans[-1] = (spans[-1][0], n + b)
+                else:
+                    spans.append((n + a, n + b))
+        parts.append(x)
+        n += len(x)
+    s = "".join(parts)
+    return _Trusted(s, tuple(spans)) if spans else s
+
+
+def _pout(v):
+    """An expression's output: a _Trusted value keeps its spans, anything else is plain text (str(v), as Jinja)."""
+    return v if type(v) is _Trusted else str(v)
+
+
+class _ProvenanceCodeGenerator(CodeGenerator):
+    """Jinja's code generator with template text and string constants as _Trusted, provenance-keeping output and
+    ~, and no other change (autoescape is off in both environments below)."""
+
+    def visit_Const(self, node, frame):
+        val = node.as_const(frame.eval_ctx)
+        if isinstance(val, str):
+            self.write(f"environment.trusted({val!r})")
+        else:
+            super().visit_Const(node, frame)
+
+    def visit_TemplateData(self, node, frame):
+        self.write(f"environment.trusted({node.data!r})")
+
+    def _output_const_repr(self, group):
+        return f"environment.trusted({''.join(map(str, group))!r})"
+
+    def _output_child_pre(self, node, frame, finalize):
+        self.write("environment.out(")
+        if finalize.src is not None:
+            self.write(finalize.src)
+
+    @optimizeconst
+    def visit_Concat(self, node, frame):
+        self.write("environment.concat(map(environment.out, (")
+        for arg in node.nodes:
+            self.visit(arg, frame)
+            self.write(", ")
+        self.write(")))")
+
+
+class _ProvenanceMixin:
+    code_generator_class = _ProvenanceCodeGenerator
+    concat = staticmethod(_pjoin)  # template output and every macro / block / {% set %} buffer
+    trusted = staticmethod(_Trusted)
+    out = staticmethod(_pout)
+
+
+class _ProvenanceEnvironment(_ProvenanceMixin, jinja2.Environment):
+    pass
+
+
+class _ProvenanceSandbox(_ProvenanceMixin, ImmutableSandboxedEnvironment):
+    def wrap_str_format(self, value):
+        # The sandbox rebuilds a format result with type(the format string): a computed value, so plain text.
+        f = super().wrap_str_format(value)
+        return None if f is None else (lambda *a, **kw: str(f(*a, **kw)))
+
+
+def _compile_chat_template(src, raise_exc, hf):
+    """A chat template under provenance tracking. hf: Transformers' apply_chat_template environment (immutable
+    sandbox, trim_blocks and lstrip_blocks); otherwise the proxy's historical BPE-path settings."""
+    src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", src)  # HF training-only tags
+    if hf:
+        env = _ProvenanceSandbox(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+    else:
+        env = _ProvenanceEnvironment(trim_blocks=False, lstrip_blocks=False, extensions=["jinja2.ext.loopcontrols"])
+    env.globals["raise_exception"] = raise_exc
+    env.globals["strftime_now"] = lambda fmt: datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
+    # tojson as Transformers' chat templates have it: raw UTF-8 and no HTML escaping of < > & '
+    env.filters["tojson"] = _hf_tojson
+    return env.from_string(src)
+
+
+def _trusted_token(s):
+    return _Trusted(s) if isinstance(s, str) and s else (s or "")
 
 
 def _normalize_messages(messages):
@@ -1147,7 +1238,6 @@ class BPETokenizer:
             self.special_re = re.compile("(" + "|".join(re.escape(s) for s in sp_sorted) + ")")
         else:
             self.special_re = None
-        self._init_escape()
 
         # Pre-tokenizer regex (approximate tiktoken / GPT-4 / Llama3 splitting)
         self.word_re = re.compile(r"\s+\S+|\S+|\s+")
@@ -1190,89 +1280,39 @@ class BPETokenizer:
         elif isinstance(tcfg.get("chat_template"), str):
             tpl_src = tcfg["chat_template"]
 
+        self.chat_src = None
+        self.chat_tpl = None
         if tpl_src is not None:
-            # Strip HF training-only {% generation %}...{% endgeneration %} tags
-            tpl_src = re.sub(r"\{%-?\s*(?:end)?generation\s*-?%\}", "", tpl_src)
-            env = jinja2.Environment(
-                trim_blocks=False,
-                lstrip_blocks=False,
-                extensions=["jinja2.ext.loopcontrols"],
-            )
-            env.globals["raise_exception"] = self._raise_exc
-            env.globals["strftime_now"] = lambda fmt: datetime.datetime.now(datetime.timezone.utc).strftime(fmt)
-            # tojson as Transformers' chat templates have it: raw UTF-8 and no HTML escaping of < > & '
-            env.filters["tojson"] = _hf_tojson
-            self.chat_tpl = env.from_string(tpl_src)
-        else:
-            self.chat_tpl = None
+            self.set_chat_template(tpl_src)
+
+    def set_chat_template(self, src):
+        """Compile a chat template under provenance tracking (see _ProvenanceCodeGenerator)."""
+        self.chat_src = src
+        self.chat_tpl = _compile_chat_template(src, self._raise_exc, hf=False)
 
     @staticmethod
     def _raise_exc(msg):
         raise ValueError(msg)
 
-    def _init_escape(self):
-        lits = [t for t in getattr(self, "added_special", {}) if len(t) >= 2]
-        if any(ESC in t or BRK in t for t in lits):
-            raise ValueError("an added token contains U+FDD0 or U+FDD1, the proxy's escape characters")
-        first = sorted({t[0] for t in lits})
-        self._esc_first_re = re.compile("[" + "".join(re.escape(c) for c in first) + "]") if first else None
-        self._esc_inner = frozenset(c for t in lits for c in t[1:])
-
-    def _esc_str(self, s, lead):
-        """One request string marked (see above). lead: also guard its start (values and argument keys)."""
-        if ESC in s or BRK in s:
-            s = _ESC_IN_RE.sub(lambda m: ESC + m.group(0), s)
-        fr = self._esc_first_re
-        if fr is not None:
-            s = fr.sub(lambda m: m.group(0) + BRK, s)
-        inner = self._esc_inner
-        if lead and s and inner:
-            if s[0] in inner:
-                s = BRK + s
-            else:
-                j = 0
-                while j < len(s) and s[j].isspace():
-                    j += 1
-                if 0 < j < len(s) and s[j] in inner:
-                    s = s[:j] + BRK + s[j:]
-        return s
-
-    def _esc_tree(self, v, msg=False, args=False):
-        """Mark every string of a request tree. msg: chat messages (their tool call arguments are printed key by
-        key, so every key below "arguments" is fully marked); args: inside such arguments."""
-        if isinstance(v, str):
-            return self._esc_str(v, True)
-        if isinstance(v, dict):
-            out = {}
-            for k, x in v.items():
-                ek = self._esc_str(k, args or k not in _LOOKUP_KEYS) if isinstance(k, str) else k
-                if not args and k in _STRUCTURAL_KEYS and isinstance(x, str):
-                    out[ek] = self._esc_str(x, x not in _STRUCTURAL_WORDS)
-                else:
-                    out[ek] = self._esc_tree(x, msg, args or (msg and k == "arguments"))
-            return out
-        if isinstance(v, (list, tuple)):
-            return [self._esc_tree(x, msg, args) for x in v]
-        return v
-
-    def escape_untrusted(self, v):
-        """Tool definitions: every string and key marked so that no added-token literal can start inside it or
-        run into it (lookup keys and structural words keep their spelling)."""
-        return self._esc_tree(v)
-
-    def escape_options(self, kw):
-        """Template options: validated names (TEMPLATE_KWARGS) as they are, values marked."""
-        return {k: self._esc_tree(x) for k, x in kw.items()}
-
-    def escape_messages(self, messages):
-        """Chat messages: every string marked, tool call argument keys included."""
-        return self._esc_tree(messages, msg=True)
-
-    def _trusted_split(self, text):
-        """The rendered, marked text as [plain, literal, plain, ..., plain]: the literals are template markup,
-        the plain pieces are unescaped (their request characters can no longer form a literal)."""
-        parts = self.special_re.split(text) if self.special_re else [text]
-        return [p if i % 2 else unescape_untrusted(p) for i, p in enumerate(parts)]
+    def _trusted_split(self, rendered):
+        """The rendered text as [plain, literal, plain, ..., plain]: the literals are added-token literals that lie
+        wholly inside a trusted span (template markup); everything else, request text included, is plain."""
+        text = str(rendered)
+        spans = rendered.spans if type(rendered) is _Trusted else ()
+        sre = self.special_re
+        parts, plain, pos = [], [], 0
+        for a, b in spans:
+            plain.append(text[pos:a])
+            seg = sre.split(text[a:b]) if sre else [text[a:b]]
+            plain.append(seg[0])
+            for i in range(1, len(seg), 2):
+                parts.append("".join(plain))
+                parts.append(seg[i])
+                plain = [seg[i + 1]]
+            pos = b
+        plain.append(text[pos:])
+        parts.append("".join(plain))
+        return parts
 
     def _encode_text(self, text):
         """Plain text, no added-token matching."""
@@ -1281,11 +1321,11 @@ class BPETokenizer:
             ids.extend(self._bpe_word(m.group(0).encode("utf-8")))
         return ids
 
-    def encode_escaped(self, text, add_bos=False):
-        """Encode a rendered template over marked request strings: the template's added-token literals are
-        control ids, the text between them is encoded as plain text (no added-token matching)."""
+    def encode_rendered(self, rendered, add_bos=False):
+        """Encode a rendered chat template: its trusted added-token literals are control ids, all other text is
+        encoded as plain text (no added-token matching)."""
         ids = [self.bos_id] if (add_bos and self.bos_id is not None) else []
-        for i, p in enumerate(self._trusted_split(text)):
+        for i, p in enumerate(self._trusted_split(rendered)):
             if not p:
                 continue
             if i % 2:
@@ -1349,17 +1389,17 @@ class BPETokenizer:
         return buf.decode("utf-8", errors="replace")
 
     def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="off", extra=None):
-        """The chat template over escaped request strings: encode the result with encode_escaped()."""
+        """The chat template over the request (unmodified): encode the result with encode_rendered()."""
         if self.chat_tpl is None:
             raise ValueError("Model directory has no chat_template.jinja or tokenizer_config.json chat_template")
-        kwargs = self.escape_options(dict(extra or {}))
+        kwargs = dict(extra or {})
         kwargs.update(
-            messages=self.escape_messages(_normalize_messages(messages)),
-            tools=self.escape_untrusted(tools) if tools is not None else None,
+            messages=_normalize_messages(messages),
+            tools=tools,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,
-            bos_token=self.bos_token or "",
-            eos_token=self.eos_token or "",
+            bos_token=_trusted_token(self.bos_token),
+            eos_token=_trusted_token(self.eos_token),
         )
         return self.chat_tpl.render(**kwargs)
 
@@ -1376,7 +1416,7 @@ class BPETokenizer:
             extra=_template_kwargs(request),
         )
         has_bos = bool(self.bos_token and rendered.startswith(self.bos_token))
-        return self.encode_escaped(rendered, add_bos=not has_bos)
+        return self.encode_rendered(rendered, add_bos=not has_bos)
 
 
 class CheckpointTokenizer(BPETokenizer):
@@ -1420,12 +1460,12 @@ class CheckpointTokenizer(BPETokenizer):
             return [t.id for w, _ in words for t in tk.model.tokenize(w)]
         return self.hf.encode(text, add_special_tokens=False, split_special_tokens=True)
 
-    def encode_escaped(self, text, add_bos=False):
-        parts = self._trusted_split(text)
+    def encode_rendered(self, rendered, add_bos=False):
+        parts = self._trusted_split(rendered)
         plain = "".join(parts)
         if self.special_re is None or self.special_re.split(plain) == parts:
-            # The unmarked text has exactly the template's literals, at the same places: the normal encoder
-            # (and its prefix cache, keyed by this exact text) matches only trusted markup and gives the same ids.
+            # The text holds exactly the trusted literals, at the same places: the normal encoder (and its prefix
+            # cache, keyed by this exact text) matches only template markup and gives the same ids.
             return self.encode(plain, add_bos=add_bos)
         ids = []
         for i, p in enumerate(parts):
@@ -1439,22 +1479,45 @@ class CheckpointTokenizer(BPETokenizer):
             ids.insert(0, self.bos_id)
         return ids
 
+    def _hf_template(self, tools):
+        """The checkpoint's chat template (the tokenizer's own, as apply_chat_template picks it, else the model
+        directory's), compiled under provenance tracking in Transformers' environment settings."""
+        src = getattr(self.hf, "chat_template", None)
+        if isinstance(src, dict):  # named templates: apply_chat_template's choice
+            src = src.get("tool_use") if tools is not None and "tool_use" in src else src.get("default")
+        if not isinstance(src, str):
+            src = self.chat_src
+        if src is None:
+            raise ValueError("Model directory has no chat_template.jinja or tokenizer_config.json chat_template")
+        cached = self.__dict__.get("_hf_tpl")
+        if cached is None or cached[0] != src:
+            cached = (src, _compile_chat_template(src, self._raise_exc, hf=True))
+            self._hf_tpl = cached
+        return cached[1]
+
     def chat_ids(self, request):
+        """Prompt ids as apply_chat_template(tokenize=False) + encode would give them, rendered by this proxy
+        (with provenance) so that request text never becomes a control id."""
         err, effort, _preserve = request_options(request)
         if err:
             raise ValueError(err)
-        options = self.escape_options(_template_kwargs(request))
-        options["reasoning_effort"] = effort
-        if _tools_active(request):
-            options["tools"] = self.escape_untrusted(request["tools"])
-        rendered = self.hf.apply_chat_template(
-            self.escape_messages(_normalize_messages(request.get("messages", []))),
+        tools = request["tools"] if _tools_active(request) else None
+        kwargs = dict(_template_kwargs(request))
+        stm = getattr(self.hf, "special_tokens_map", None)
+        for k, v in (stm if isinstance(stm, dict) else {}).items():
+            kwargs[k] = _trusted_token(v) if isinstance(v, str) else v
+        kwargs.setdefault("bos_token", _trusted_token(self.bos_token))
+        kwargs.setdefault("eos_token", _trusted_token(self.eos_token))
+        kwargs.update(
+            messages=_normalize_messages(request.get("messages", [])),
+            tools=tools,
+            documents=None,
             add_generation_prompt=_add_generation_prompt(request),
-            tokenize=False,
-            **options,
+            reasoning_effort=effort,
         )
+        rendered = self._hf_template(tools).render(**kwargs)
         # A template may put a document marker before BOS. Never add another BOS.
-        return self.encode_escaped(rendered, add_bos=False)
+        return self.encode_rendered(rendered, add_bos=False)
 
 
 def _tools_active(req):
@@ -1516,6 +1579,25 @@ MAX_REQUEST_BODY = 64 << 20  # bytes, as the native front
 _MAX_LENGTH_DIGITS = 20  # a longer Content-Length is a 400 before int() sees it
 _HTTP_TOKEN_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _HTTP_BAD_VALUE_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")  # CR / LF (folded lines), NUL and other controls
+# one raw header line: a token, a colon, a value of visible octets, SP / HTAB and obs-text, then CRLF
+_HTTP_RAW_FIELD_RE = re.compile(rb"([!#$%&'*+\-.^_`|~0-9A-Za-z]+):([^\x00-\x08\x0a-\x1f\x7f]*)\r\n")
+
+
+class _HeaderRecorder:
+    """The connection's reader during parse_request: keeps the raw header lines http.client.parse_headers reads
+    (its parser treats a bare CR as a line break, so framing is judged on the raw bytes, never the parsed result)."""
+
+    def __init__(self, f):
+        self._f = f
+        self.lines = []
+
+    def readline(self, *a):
+        line = self._f.readline(*a)
+        self.lines.append(line)
+        return line
+
+    def __getattr__(self, name):
+        return getattr(self._f, name)
 
 
 class ProxyServer(ThreadingHTTPServer):
@@ -1561,8 +1643,22 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def parse_request(self):
         """Request framing, checked once for every method and path before routing (a bad frame is answered and the
-        connection closed: the next request's start is unknown)."""
-        return super().parse_request() and self._check_framing()
+        connection closed: the next request's start is unknown). The raw request line and header lines are kept
+        while the base class parses them."""
+        self._clen = None
+        self._raw_fields = None
+        rec = _HeaderRecorder(self.rfile)
+        self.rfile = rec
+        try:
+            ok = super().parse_request()
+        finally:
+            self.rfile = rec._f
+        self._raw_fields = rec.lines
+        return ok and (self._clen is not None or self._check_framing())
+
+    def handle_expect_100(self):
+        self._raw_fields = self.rfile.lines  # still the recorder: judge the frame before any 100 Continue
+        return self._check_framing() and super().handle_expect_100()
 
     def _check_framing(self):
         self._clen = None
@@ -1574,19 +1670,38 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return False
         return True
 
+    def _raw_items(self):
+        """(name, value) of every raw header line, or None when a line is not one field: a bare CR or LF, a line
+        not ending in CRLF (or a header block cut short), a folded line, a field name that is not a token, a
+        control character in a value."""
+        lines = self._raw_fields
+        rl = getattr(self, "raw_requestline", b"")
+        if not rl.endswith(b"\r\n") or b"\r" in rl[:-2] or not lines or lines[-1] != b"\r\n":
+            return None
+        items = []
+        for line in lines[:-1]:
+            m = _HTTP_RAW_FIELD_RE.fullmatch(line)
+            if m is None:
+                return None
+            items.append((m.group(1).decode("ascii"), m.group(2).decode("latin-1").strip(" \t")))
+        return items
+
     def _framing_error(self):
-        """None (self._clen set), or (status, message). Header lines the parser could not take (a line without a
-        colon ends the headers there, so later framing headers would be missed), field names that are not
-        tokens, folded or control-character values, Transfer-Encoding, more than one Content-Length, and a
-        Content-Length that is not decimal digits are 400s; one beyond MAX_REQUEST_BODY is a 413. The digit
-        count is bounded before int()."""
-        h = self.headers  # an http.client.HTTPMessage (a plain mapping when a test drives a handler directly)
-        if getattr(h, "defects", None) or (hasattr(h, "get_payload") and h.get_payload()):
-            return 400, "malformed header fields"
-        items = list(h.raw_items() if hasattr(h, "raw_items") else h.items())
-        for name, value in items:
-            if not _HTTP_TOKEN_RE.fullmatch(name) or _HTTP_BAD_VALUE_RE.search(value):
+        """None (self._clen set), or (status, message). Header lines that are not exactly one field (see
+        _raw_items), Transfer-Encoding, more than one Content-Length, and a Content-Length that is not decimal
+        digits are 400s; one beyond MAX_REQUEST_BODY is a 413. The digit count is bounded before int()."""
+        if getattr(self, "_raw_fields", None) is not None:
+            items = self._raw_items()
+            if items is None:
                 return 400, "malformed header fields"
+        else:  # a test driving a handler directly: an http.client.HTTPMessage or a plain mapping
+            h = self.headers
+            if getattr(h, "defects", None) or (hasattr(h, "get_payload") and h.get_payload()):
+                return 400, "malformed header fields"
+            items = list(h.raw_items() if hasattr(h, "raw_items") else h.items())
+            for name, value in items:
+                if not _HTTP_TOKEN_RE.fullmatch(name) or _HTTP_BAD_VALUE_RE.search(value):
+                    return 400, "malformed header fields"
         lens = [v for k, v in items if k.lower() == "content-length"]
         if any(k.lower() == "transfer-encoding" for k, _ in items):
             return 400, "both Transfer-Encoding and Content-Length" if lens else "Transfer-Encoding is not supported"
@@ -1605,10 +1720,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def _body(self):
         """The request body, read on every route so that it is never taken as the next request; None after a
-        framing error (answered)."""
+        framing error or a body cut short by EOF (both answered, and the connection closed) - never routed."""
         if getattr(self, "_clen", None) is None and not self._check_framing():
             return None
-        return self.rfile.read(self._clen) if self._clen > 0 else b""
+        if self._clen <= 0:
+            return b""
+        body = self.rfile.read(self._clen)
+        if len(body) != self._clen:
+            self.close_connection = True
+            self._send_json(400, {"error": "request body shorter than Content-Length"}, {"Connection": "close"})
+            return None
+        return body
 
     def _passthrough(self, method, body):
         conn = http.client.HTTPConnection(self.server.backend_host, self.server.backend_port, timeout=120)
@@ -1690,8 +1812,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         try:
             if req_obj.get("prompt_token_ids"):
                 ptids = req_obj["prompt_token_ids"]
-                nv = _vocab_size(tok)
-                if not isinstance(ptids, list) or not all(_token_id_ok(x, nv) for x in ptids):
+                nv, assigned = _vocab_size(tok), _vocab_ids(tok)
+                if not isinstance(ptids, list) or not all(_token_id_ok(x, nv, assigned) for x in ptids):
                     raise ValueError("prompt_token_ids must be a list of token ids in the vocabulary range")
                 prompt_ids = list(ptids)
             elif is_chat:
@@ -1922,8 +2044,31 @@ def _vocab_size(tok):
     return n if isinstance(n, int) and n > 0 else None
 
 
-def _token_id_ok(tid, n_vocab):
-    return type(tid) is int and 0 <= tid <= MAX_TOKEN_ID and (n_vocab is None or tid < n_vocab)
+def _vocab_ids(tok):
+    """the assigned ids of tok (a sparse vocabulary has holes below its bound), or None when unknown"""
+    ids = getattr(tok, "id_to_tok", None)
+    return ids if isinstance(ids, dict) and ids else None
+
+
+def _token_id_ok(tid, n_vocab, assigned=None):
+    return (
+        type(tid) is int
+        and 0 <= tid <= MAX_TOKEN_ID
+        and (n_vocab is None or tid < n_vocab)
+        and (assigned is None or tid in assigned)
+    )
+
+
+_USAGE_COUNTS = ("prompt_tokens", "completion_tokens", "total_tokens", "radix_hit_tokens")
+
+
+def _usage_only_ok(obj):
+    """a genuine usage-only event: a usage object with at least one count, every count a non-negative integer"""
+    u = obj.get("usage")
+    if not isinstance(u, dict):
+        return False
+    counts = [u[k] for k in _USAGE_COUNTS if k in u]
+    return bool(counts) and all(type(c) is int and 0 <= c <= MAX_TOKEN_ID for c in counts)
 
 
 def _usage(n_prompt, n_completion, radix_hits):
@@ -1992,10 +2137,13 @@ class _Step:
 class _backend_tokens:  # used as a generator function
     """Iterate a plasm-serve SSE response as steps of generated token ids (EOS excluded).
 
-    Terminal conditions: EOS (finish "stop", unless ignore_eos), [DONE] (the backend's finish_reason, else
-    "length"). An error event, an unparseable or malformed event (not exactly one choice, a missing or non-string
-    text, an invalid id anywhere in it, an unknown finish reason, any choice after a finish event) or EOF before
-    either raises BackendError, before any id of that event is yielded."""
+    The stream ends at [DONE] only: finish "stop" after an EOS id (unless ignore_eos), else the backend's
+    finish_reason, else "length". An EOS id is terminal like a finish event: nothing after it is yielded, and the
+    rest of the stream is still read and checked. An error event, an unparseable or malformed event (not exactly
+    one choice, a missing or non-string text, an id that is not in the vocabulary anywhere in it, an unknown
+    finish reason, any choice after a finish event, generation data after EOS, an empty or absent choices list
+    without a usage object of integer counts) or EOF before [DONE] raises BackendError, before any id of that
+    event is yielded."""
 
     def __init__(self, resp, tok, ignore_eos):
         self.resp, self.tok, self.ignore_eos = resp, tok, ignore_eos
@@ -2007,7 +2155,9 @@ class _backend_tokens:  # used as a generator function
 
     def __iter__(self):
         be_finish = None
+        eos_seen = False
         n_vocab = _vocab_size(self.tok)
+        assigned = _vocab_ids(self.tok)
         while True:
             try:
                 raw = self.resp.readline()
@@ -2020,7 +2170,7 @@ class _backend_tokens:  # used as a generator function
                 continue
             pl = line[5:].removeprefix(" ")  # SSE: one optional space after the colon
             if pl == "[DONE]":
-                self.finish_reason = be_finish or "length"
+                self.finish_reason = "stop" if eos_seen else (be_finish or "length")
                 return
             try:
                 obj = _json_loads(pl.encode("utf-8"))
@@ -2032,15 +2182,13 @@ class _backend_tokens:  # used as a generator function
                 e = obj["error"]
                 msg = e.get("message") if isinstance(e, dict) else e
                 raise BackendError("backend error: %s" % (msg if isinstance(msg, str) else json.dumps(msg)))
-            if "choices" not in obj:
-                if "usage" in obj:  # a usage-only event
+            choices = obj.get("choices")
+            if not choices and ("choices" not in obj or isinstance(choices, list)):
+                if _usage_only_ok(obj):  # a usage-only event
                     continue
-                raise self._bad("no choices")
-            choices = obj["choices"]
+                raise self._bad("no choices" if "usage" not in obj else "a usage-only event without valid usage")
             if not isinstance(choices, list):
                 raise self._bad("choices is not a list")
-            if not choices:  # a usage-only event
-                continue
             # the whole event is checked before any of it is used: one choice (the backend runs one sequence),
             # a string text of valid ids, a known finish reason, and nothing after a finish event
             if len(choices) != 1:
@@ -2066,17 +2214,18 @@ class _backend_tokens:  # used as a generator function
                 if not (tok_s.isascii() and tok_s.isdigit()) or len(tok_s) > 10:
                     raise self._bad("token id %r" % tok_s[:24])
                 tid = int(tok_s)
-                if not _token_id_ok(tid, n_vocab):
-                    raise self._bad("token id %d out of range" % tid)
+                if not _token_id_ok(tid, n_vocab, assigned):
+                    raise self._bad("token id %d is not in the vocabulary" % tid)
                 ids.append(tid)
+            if eos_seen and ids:
+                raise self._bad("generation data after EOS")
             be_finish = fr
             if not self.ignore_eos:
                 for i, tid in enumerate(ids):
-                    if tid in self.tok.eos_ids:
-                        if i:
-                            yield _Step(ids[:i])
-                        self.finish_reason = "stop"
-                        return
+                    if tid in self.tok.eos_ids:  # terminal: ids after it in this step are dropped
+                        eos_seen = True
+                        ids = ids[:i]
+                        break
             if ids:
                 yield _Step(ids)
 

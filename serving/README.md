@@ -66,3 +66,11 @@ server detects which one from the engine's startup lines. Chat requests accept
 `stream_options.include_usage: true`, in a separate chunk with `choices: []` after it
 (`false`: no usage). `stop` takes at most 16 strings of at most 256 bytes. `--tokenize
 [--special]` and `--render` read stdin and print token IDs for offline checks.
+
+`openai_proxy.py` compiles the chat template with provenance tracking: only control
+tokens written by the template itself (its text and string constants, through `+`, `~`,
+macros and `trim`) become control IDs; request text, and any filter or method result,
+is always plain text. Request objects reach the template unmodified. With
+`--hf-tokenizer` the proxy renders the checkpoint's template itself, with the
+environment settings `apply_chat_template` uses, then encodes with the checkpoint's
+tokenizer.
