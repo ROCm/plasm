@@ -1675,12 +1675,21 @@ QWEN4_FIXTURE_TEMPLATE = r"""
 
 
 def proxy_fixture(tmp, pieces):
-    """a HF-style model dir for openai_proxy.py: byte-level vocab, the Qwen4 added tokens, the Qwen4 format"""
+    """a HF-style model dir for openai_proxy.py: the GGUF's vocabulary laid out as a checkpoint lays it out (the base
+    vocabulary below the first control id, every id from there an added token: the Qwen4 controls and special
+    fillers, so that tokenizers numbers them at the GGUF's ids), no merges, the Qwen4 format. Base id 1000 is a
+    hole (BEHOLEID): its entry sits past the added tokens, which keeps the base vocabulary's size"""
     d = os.path.join(tmp, "hf")
     os.makedirs(d, exist_ok=True)
-    vocab = {B2U[b]: b for b in range(256)}
+    toks = build_vocab()[0]
+    first = min(CTL.values())
+    vocab = {toks[i].decode(): i if i != 1000 else N_VOCAB + 1000 for i in range(first)}
     special = {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}
-    added = [{"id": i, "content": t, "special": t in special} for t, i in CTL.items()]
+    names = {i: t for t, i in CTL.items()}
+    added = [
+        {"id": i, "content": toks[i].decode(), "special": i not in names or names[i] in special}
+        for i in range(first, N_VOCAB)
+    ]
     with open(os.path.join(d, "tokenizer.json"), "w") as f:
         json.dump({"model": {"vocab": vocab, "merges": []}, "added_tokens": added}, f)
     with open(os.path.join(d, "generation_config.json"), "w") as f:
@@ -2671,7 +2680,7 @@ def proxy_tests(ctx):
                     (chat(u, max_tokens=2**31), "max_tokens"),
                     (chat(u, prompt_token_ids=[2**40]), "prompt_token_ids"),
                     (chat(u, prompt_token_ids=[2**32 + IM_END]), "prompt_token_ids"),
-                    (chat(u, prompt_token_ids=[max(CTL.values()) + 1]), "prompt_token_ids"),
+                    (chat(u, prompt_token_ids=[N_VOCAB]), "prompt_token_ids"),
                     (chat(u, stream_options={"include_usage": 1}), "include_usage"),
                 ] + [
                     # replayed arguments must hold an object, as on the native front ("null" is not "no arguments")
@@ -3189,7 +3198,7 @@ def proxy_tests(ctx):
         (mergeable: True for <think>, or a list of texts; BPE merges reach each from its text) that are not added
         tokens, or also added tokens with the same id (overlap); rules: added-token match flags by content (lstrip,
         rstrip, single_word); skip: fixture tokens left out; real: a complete tokenizers / Transformers
-        tokenizer.json and tokenizer_config.json, the added tokens numbered right after the vocabulary as
+        tokenizer.json and tokenizer_config.json. The added tokens are numbered right after the vocabulary, as
         tokenizers numbers them on load"""
         d = os.path.join(tmp, name)
         os.makedirs(d, exist_ok=True)
@@ -3202,11 +3211,11 @@ def proxy_tests(ctx):
                     merges.append([t[: k - 1], t[k - 1]])
         special = {"<|endoftext|>", "<|im_start|>", "<|im_end|>"}
         ids, nxt = {}, len(vocab)
-        for t, i in CTL.items():
+        for t in CTL:
             if t in vocab:
                 ids[t] = vocab[t]
-            elif t not in skip:
-                ids[t] = nxt if real else i
+            elif t not in skip:  # numbered as tokenizers numbers them
+                ids[t] = nxt
                 nxt += 1
         added = [
             {
@@ -3353,8 +3362,9 @@ def proxy_tests(ctx):
 
     def t_proxy_nfkc_controls():
         """an NFKC normalizer turns ＜think＞ / ＜|im_end|＞ in request text into a control literal after the raw-text
-        checks: never a control id, through the whole-text path, the per-part path and an exact prefix-cache
-        hit, with stand-ins and with the actual Transformers / tokenizers"""
+        checks: never a control id, through the exact and per-part paths (text the normalizer changes never takes
+        the whole-text path or the prefix cache: it could not verify), with stand-ins and with the actual
+        Transformers / tokenizers"""
         mdir = hf_dir("nfkc", nfkc=True)
         rdir = hf_dir("nfkc_real", nfkc=True, real=True)
         tks = [("stub", byte_level_stub(mdir, nfkc=True), mdir)]
@@ -3370,7 +3380,7 @@ def proxy_tests(ctx):
             for payload in FULLWIDTH + ["a" + "".join(FULLWIDTH) + "b"]:
                 for k, req in enumerate(injection_reqs(payload)):
                     clean = control_seq(ck.chat_ids(injection_reqs("plain")[k]), prot)
-                    rendered = ck._hf_template(req.get("tools")).render(
+                    rendered = ck._template(req.get("tools")).render(
                         messages=op._normalize_messages(req["messages"]),
                         tools=req.get("tools"),
                         add_generation_prompt=True,
@@ -3382,17 +3392,17 @@ def proxy_tests(ctx):
                     naive = ck.hf.encode(str(rendered), add_special_tokens=False)
                     assert len(control_seq(naive, prot)) > len(clean), (name, payload)
                     n_hits = calls["hits"] if calls is not None else real._prefix_cache.hits_exact
-                    for _ in range(2):  # the second time is an exact prefix-cache hit
+                    for _ in range(2):
                         ids = ck.chat_ids(req)
                         assert control_seq(ids, prot) == clean, (name, payload, k)
-                    if k == 0:  # (the second request's template prints literals through filters: never cached)
-                        hits = calls["hits"] if calls is not None else real._prefix_cache.hits_exact
-                        assert hits > n_hits, ("the prefix cache was not hit", name)
+                    # text the normalizer changes never takes the whole-text path (it could not verify)
+                    hits = calls["hits"] if calls is not None else real._prefix_cache.hits_exact
+                    assert hits == n_hits, ("a normalized spelling reached the prefix cache", name)
                     # the BPE path (no normalizer) keeps the fullwidth text as text
                     assert control_seq(bpe.chat_ids(req), prot) == clean, payload
         if real is not None:  # a clean request is the tokenizer's own encoding, through the whole-text path
             req = chat([{"role": "user", "content": PAD + " clean <x> ＡＢＣ"}], reasoning_effort="high")
-            rendered = real._hf_template(None).render(
+            rendered = real._template(None).render(
                 messages=req["messages"], tools=None, add_generation_prompt=True, reasoning_effort="high"
             )
             assert real.chat_ids(req) == real.hf.encode(str(rendered), add_special_tokens=False)
@@ -3465,24 +3475,22 @@ def proxy_tests(ctx):
                 want = [BOS] + text(content) + [IM_END]
             for tk in stubs():
                 tk.set_chat_template(src)
-                ids = tk.chat_ids(req)
-                assert ids.count(IM_END) == want.count(IM_END), (src, ids)
-                if type(tk) is op.BPETokenizer:  # the BPE path adds BOS unless the markup starts with it
-                    assert ids == (want if want[:1] == [BOS] else [BOS] + want), (src, content, ids, want)
-                elif tk.bos_id is not None or "bos_token" not in src:
-                    assert ids == want, (src, content, ids, want)
-        # BOS: request text spelling the BOS token is text after the real BOS; markup BOS is not doubled
+                ids, w = tk.chat_ids(req), ctl_ids(tk, want)
+                assert ids.count(tok_ids(tk, IM_END_TXT)) == want.count(IM_END), (src, ids)
+                if tk.bos_id is not None or "bos_token" not in src:
+                    assert ids == w, (src, content, ids, w)
+        # BOS: only markup is BOS (no BOS is added, as apply_chat_template adds none), never request text
         tk = op.BPETokenizer(mdir)
         for src, content, want in [
-            ("{{ messages[0].content }}", "<|endoftext|>hello", [BOS] + text("<|endoftext|>hello")),
+            ("{{ messages[0].content }}", "<|endoftext|>hello", text("<|endoftext|>hello")),
             ("{{ bos_token }}{{ messages[0].content }}", "hello", [BOS] + text("hello")),
             ("{{ bos_token }}{{ messages[0].content }}", "<|endoftext|>x", [BOS] + text("<|endoftext|>x")),
-            ("{{ messages[0].content }}{{ bos_token }}", "<|endoftext|>", [BOS] + text("<|endoftext|>") + [BOS]),
+            ("{{ messages[0].content }}{{ bos_token }}", "<|endoftext|>", text("<|endoftext|>") + [BOS]),
             ("{{ '<|endoftext|>' }}{{ messages[0].content }}", "y", [BOS] + text("y")),
         ]:
             tk.set_chat_template(src)
-            ids = tk.chat_ids(chat([{"role": "user", "content": content}]))
-            assert ids == want, (src, content, ids, want)
+            ids, w = tk.chat_ids(chat([{"role": "user", "content": content}])), ctl_ids(tk, want)
+            assert ids == w, (src, content, ids, w)
         # generation blocks: {%- generation -%} trims like any block tag (Transformers renders "ABC")
         gen_cases = [
             ("A\n{%- generation -%}\nB\n{%- endgeneration -%}\nC", "ABC"),
@@ -3507,21 +3515,20 @@ def proxy_tests(ctx):
         for src, want in gen_cases:
             ck = byte_level_stub(mdir)[0]
             ck.set_chat_template(src)
-            got = str(ck._hf_template(None).render(messages=msgs, add_generation_prompt=False))
+            got = str(ck._template(None).render(messages=msgs, add_generation_prompt=False))
             if want is not None:
                 assert got == want, (src, got)
             if hf is not None:
                 ref = hf.apply_chat_template(msgs, chat_template=src, tokenize=False)
                 assert got == ref, (src, got, ref)
-            # the BPE path renders the same tags (its own trim settings), markup still control ids
+            # the BPE path renders them as Transformers does too, markup still control ids
             tk = op.BPETokenizer(mdir)
             tk.set_chat_template(src)
-            assert "generation" not in str(tk.render_chat(msgs, add_generation_prompt=False)), src
+            assert str(tk.render_chat(msgs, add_generation_prompt=False)) == got, src
         tk = op.BPETokenizer(mdir)
         tk.set_chat_template(gen_cases[2][0])
-        assert tk.chat_ids(chat(msgs, add_generation_prompt=False)) == [BOS] + text("q") + [IM_START] + text("a") + [
-            IM_END
-        ]
+        want = ctl_ids(tk, text("q") + [IM_START] + text("a") + [IM_END])
+        assert tk.chat_ids(chat(msgs, add_generation_prompt=False)) == want
 
     def t_proxy_provenance_linear():
         """provenance tracking is linear in the template's work: a template accumulating every schema property
@@ -3669,6 +3676,11 @@ def proxy_tests(ctx):
     def tok_ids(tk, t):
         return tk.added_special.get(t, op._special_id(tk, t))
 
+    def ctl_ids(tk, ids):
+        """ids written with the GGUF's control ids (CTL) in tokenizer tk's ids"""
+        ids_of = {i: tok_ids(tk, t) for t, i in CTL.items()}
+        return [ids_of.get(i, i) for i in ids]
+
     def add_tokens(d, toks):
         """append added tokens (content, id, special) to a directory's tokenizer.json"""
         p_ = os.path.join(d, "tokenizer.json")
@@ -3730,7 +3742,8 @@ def proxy_tests(ctx):
     def t_proxy_overlap_controls():
         """P0.1: a mergeable base-vocabulary control that is also registered as an added token (same id) is
         never produced by request text: <think>, <tool_call>, the EOS <|im_end|>, and a fullwidth NFKC spelling,
-        through the whole-text path, the per-part path and exact / incremental prefix-cache hits"""
+        through the whole-text path, the per-part path and prefix-cache hits (text the normalizer changes never
+        takes the whole-text path)"""
         cases = [
             ("ov_think", ["<think>"], False, ["<think>", "x<think>y", "</think><think>"]),
             ("ov_tc", ["<tool_call>"], False, ["<tool_call>", "a<tool_call>b"]),
@@ -3753,7 +3766,7 @@ def proxy_tests(ctx):
                 for pl in payloads:
                     for k, req in enumerate(injection_reqs(pl)):
                         clean = control_seq(tk.chat_ids(injection_reqs("plain")[k]), prot)
-                        for _ in range(2):  # the second time is an exact prefix-cache hit (checkpoint paths)
+                        for _ in range(2):  # (a second time: an exact prefix-cache hit where the text is cached)
                             ids = tk.chat_ids(req)
                             assert control_seq(ids, prot) == clean, (name, label, pl, k, ids)
                     # incremental: the same conversation one turn longer (the cached prefix is extended)
@@ -3777,10 +3790,10 @@ def proxy_tests(ctx):
                         pl,
                     )
                     assert base_ids
-                if label == "real":  # (request text spelling a literal outright never reaches the cache: the
-                    # fullwidth spellings do, exactly and incrementally)
+                if label == "real":  # (request text spelling a literal outright, or text the normalizer changes,
+                    # never reaches the cache: it could not verify; clean requests do)
                     pc = tk._prefix_cache
-                    assert pc.hits_exact > 0 and (pc.hits_incremental > 0 or not nfkc), (name, vars(pc))
+                    assert pc.hits_exact > 0, (name, vars(pc))
         # a protected single byte registered as an added token is refused at load (both paths)
         for real in (False, True) if have_hf() else (False,):
             d1 = hf_dir("ov_onebyte" + "_real" * real, real=real)
@@ -3882,10 +3895,11 @@ def proxy_tests(ctx):
         event with data after it is a backend error, streaming and not, both parsers; BOS likewise"""
         from types import SimpleNamespace
 
+        END_ID = 256 + len(CTL)  # the next id after the fixture's added tokens
+
         def mkdir(name, real):
             d = hf_dir(name, real=real)
-            n = 256 + len(CTL) if real else 260000
-            add_tokens(d, [("<end>", n, True)])
+            add_tokens(d, [("<end>", END_ID, True)])
             write_json(d, "special_tokens_map.json", {"eos_token": "<end>", "bos_token": "<|endoftext|>"})
             if real:
                 write_json(d, "tokenizer_config.json", {"tokenizer_class": "PreTrainedTokenizerFast"})
@@ -3897,15 +3911,15 @@ def proxy_tests(ctx):
         ck = byte_level_stub(hf_dir("smap_eos_ck", real=False))[0]
         dec = {
             i: SimpleNamespace(content=t, special=t in ("<|endoftext|>", "<|im_start|>", "<|im_end|>", "<end>"))
-            for t, i in list(CTL.items()) + [("<end>", 260000)]
+            for t, i in [*ck.added_special.items(), ("<end>", END_ID)]
         }
         ck.hf = SimpleNamespace(
             encode=ck.hf.encode,
             added_tokens_decoder=dec,
             eos_token="<end>",
-            eos_token_id=260000,
+            eos_token_id=END_ID,
             bos_token="<|endoftext|>",
-            bos_token_id=CTL["<|endoftext|>"],
+            bos_token_id=ck.added_special["<|endoftext|>"],
         )
         ck._reconcile_checkpoint()
         tks.append(("stub", ck))
@@ -3913,7 +3927,7 @@ def proxy_tests(ctx):
         if real is None:
             print("SKIP real Transformers EOS-metadata checks: transformers / tokenizers are not installed")
         else:
-            assert real.hf.eos_token_id == 256 + len(CTL)
+            assert real.hf.eos_token_id == END_ID
             tks.append(("real", real))
         for label, tk in tks:
             end, bos = tok_ids(tk, "<end>"), tok_ids(tk, "<|endoftext|>")
@@ -4046,7 +4060,7 @@ def proxy_tests(ctx):
             req = chat([{"role": "user", "content": content}])
             for tk in tks:
                 tk.set_chat_template(src)
-                assert tk.chat_ids(req) == want, (src, content, tk.chat_ids(req), want)
+                assert tk.chat_ids(req) == ctl_ids(tk, want), (src, content, tk.chat_ids(req), want)
             if real is not None:
                 real.hf.chat_template = src
                 r_ = real.chat_ids(req)
@@ -4563,9 +4577,12 @@ def proxy_tests(ctx):
             for n in (1000, 4000):
                 msgs = [{"role": "user", "content": "message %d Ŀ" % i} for i in range(n)]
                 tk.chat_ids(chat(msgs[:10]))
+                gc.collect()
+                gc.freeze()  # (the earlier tests' objects: no collection walks them during the timing)
                 t0 = time.perf_counter()
                 ids = tk.chat_ids(chat(msgs))
                 times[n] = time.perf_counter() - t0
+                gc.unfreeze()
                 assert ids.count(tr) == n, (label, n, ids.count(tr))
             print(
                 "  single_word markers %s: 1000 msgs %.1f ms, 4000 msgs %.1f ms"
@@ -4614,9 +4631,6 @@ def proxy_tests(ctx):
     def same_prompts(tks, req):
         """the prompt ids of req on each path (the actual Transformers encoding where it is installed)"""
         got = {label: tk.chat_ids(req) for label, tk in tks}
-        if "bpe" in got and dict(tks)["bpe"].bos_id is not None:  # (the BPE path adds a BOS: no BOS markup)
-            assert got["bpe"][0] == dict(tks)["bpe"].bos_id, got
-            got["bpe"] = got["bpe"][1:]
         if "real" in got:
             ref = hf_ref(dict(tks)["real"], req)
             assert all(v == ref for v in got.values()), (req["messages"], got, ref)
@@ -4873,6 +4887,427 @@ def proxy_tests(ctx):
     def tok_ids_json(tj, t):
         return next(a["id"] for a in tj["added_tokens"] if a["content"] == t)
 
+    # ---------------------------------------------------------------------------------- tenth review
+
+    def backend_gets(label, tk, req, want):
+        """the backend receives exactly want for req, both parsers, streaming and not"""
+        for pure in (False, True):
+            with inproc_proxy(tk, id_events(list(b"ok") + [min(tk.eos_ids)]), pure) as (port, be):
+                st, r = http_json(port, "POST", "/v1/chat/completions", req)
+                assert st == 200, (label, pure, r)
+                st, evs, done = http_sse(port, "/v1/chat/completions", dict(req, stream=True))
+                assert st == 200 and done, (label, pure, evs)
+            assert be.prompts == [want, want], (label, pure, be.prompts, want)
+
+    def add_added(d, content, **flags):
+        """append an added token (special, not normalized unless flags say so) at the next id (a base-vocabulary
+        key: its own id, as tokenizers loads it); its id"""
+        with open(os.path.join(d, "tokenizer.json")) as f:
+            tj = json.load(f)
+        tid = tj["model"]["vocab"].get(content, max(a["id"] for a in tj["added_tokens"]) + 1)
+        add_tokens(d, [(content, tid, True)])
+        edit_tj(d, lambda tj: tj["added_tokens"][-1].update(flags))
+        return tid
+
+    def gen_eos(d, *syms):
+        """generation_config.json naming <|im_end|> and these vocabulary symbols (or added tokens) as EOS"""
+        with open(os.path.join(d, "tokenizer.json")) as f:
+            tj = json.load(f)
+        ids = [tj["model"]["vocab"].get(t) or tok_ids_json(tj, t) for t in ("<|im_end|>", *syms)]
+        write_json(d, "generation_config.json", {"eos_token_id": ids})
+
+    def t_proxy_normalized_provenance():
+        """P0: Unicode normalization never joins request text to markup into a control. With NFC / NFKC, markup "e"
+        and a request combining accent compose to "é", whose byte-level token Ã© is a secondary EOS: the prompt is
+        the plain bytes [Ã, ©] (never the EOS, whichever class loads the tokenizer) and the backend receives exactly
+        that; markup "é" alone is the EOS, as Transformers encodes it. A normalized added EOS "FINé" likewise:
+        markup "FINe" + a request accent is text, request "FINe" + accent keeps its accent, markup is the EOS"""
+        for form in ("NFC", "NFKC"):
+            for cls in ("PreTrainedTokenizerFast", "Qwen2TokenizerFast"):
+                d = hf_dir("nf_%s_%s" % (form, cls[:4]), real=True, mergeable=["Ã©"])
+                edit_tj(d, lambda tj: tj.update(normalizer={"type": form}))  # noqa: B023 - called right here
+                write_json(d, "tokenizer_config.json", {"tokenizer_class": cls, "eos_token": "<|im_end|>"})
+                gen_eos(d, "Ã©")
+                for label, tk in both_paths(d, bpe_ok=False):  # (a contextual alias: the BPE path refuses it)
+                    e2 = tk.vocab["Ã©"]
+                    assert e2 in tk.eos_ids and e2 in tk.protected_ids, (form, cls, label)
+                    set_template(label, tk, "e{{ messages[0].content }}")
+                    req = chat([{"role": "user", "content": "́"}])
+                    assert tk.chat_ids(req) == [195, 169], (form, cls, tk.chat_ids(req))
+                    backend_gets(label, tk, req, [195, 169])
+                    for src in ("é{{ messages[0].content }}", "é{{ messages[0].content }}"):
+                        set_template(label, tk, src)
+                        req = chat([{"role": "user", "content": "hi"}])
+                        assert tk.chat_ids(req) == hf_ref(tk, req) == [e2, 104, 105], (form, src, tk.chat_ids(req))
+            d = hf_dir("nf_fin_%s" % form, real=True)
+            edit_tj(d, lambda tj: tj.update(normalizer={"type": form}))  # noqa: B023 - called right here
+            fin = add_added(d, "FINé", normalized=True)
+            gen_eos(d, "FINé")
+            fin_text = [70, 73, 78, 195, 169]
+            for label, tk in both_paths(d):
+                assert fin in tk.eos_ids and fin in tk.protected_ids, (form, label, tk.eos_ids)
+                for src, content, want in (
+                    ("FINe{{ messages[0].content }}", "́", fin_text),
+                    ("{{ messages[0].content }}", "FINé", fin_text),
+                    ("{{ messages[0].content }}́", "FINe", fin_text),
+                    ("FINé{{ messages[0].content }}", "hi", [fin, 104, 105]),
+                    ("FINé{{ messages[0].content }}", "hi", [fin, 104, 105]),
+                ):
+                    set_template(label, tk, src)
+                    req = chat([{"role": "user", "content": content}])
+                    assert tk.chat_ids(req) == want, (form, label, src, tk.chat_ids(req))
+                    if fin in want and label == "real":
+                        assert want == hf_ref(tk, req), (form, src, hf_ref(tk, req))
+                    if content != "hi":
+                        backend_gets(label, tk, req, want)
+
+    def t_proxy_strip_alias_provenance():
+        """P0: whitespace is an lstrip / rstrip added token's own only where the tokenizer matched that added token:
+        a mergeable secondary EOS ĠEND (also an lstrip added token) the merges make of request " " and markup "END"
+        is not markup - the prompt is [ĠEN, D] - nor is ENDĠ (rstrip) from markup "END" and request " "; the backend
+        receives no EOS, both parsers, streaming and not; markup alone is the EOS, as Transformers encodes it"""
+        for name, sym, flag, tpl, want in (
+            ("ls_alias", "ĠEND", "lstrip", "{{ messages[0].content }}END", ["ĠEN", "D"]),
+            ("rs_alias", "ENDĠ", "rstrip", "END{{ messages[0].content }}", ["END", "Ġ"]),
+        ):
+            d = hf_dir(name, real=True, mergeable=[sym])
+            add_added(d, sym, **{flag: True})
+            gen_eos(d, sym)
+            for label, tk in both_paths(d, bpe_ok=False):  # (a contextual alias: the BPE path refuses it)
+                end = tk.vocab[sym]
+                assert end in tk.eos_ids and tk.added_special[sym] == end, (name, label)
+                set_template(label, tk, tpl)
+                req = chat([{"role": "user", "content": " "}])
+                ids = [tk.vocab[t] for t in want]
+                assert tk.chat_ids(req) == ids, (name, label, tk.chat_ids(req))
+                backend_gets(label, tk, req, ids)
+                set_template(label, tk, tpl.replace("{{ messages[0].content }}", " ") + "{{ messages[0].content }}")
+                req = chat([{"role": "user", "content": "hi"}])
+                assert tk.chat_ids(req) == hf_ref(tk, req) and end in tk.chat_ids(req), (name, tk.chat_ids(req))
+
+    def t_proxy_effective_registrations():
+        """P0: the BPE path registers what Transformers registers, by content, from every source: a decoder entry
+        at an occupied id (ĊĊ, a mergeable base entry, is its base id; <extra> the next id), legacy
+        added_tokens.json, extra_special_tokens, additional special tokens from tokenizer_config.json and
+        special_tokens_map.json together - its tables are the checkpoint's, or (a control the merges make, ĊĊ) it
+        refuses explicitly; request text never makes one; every tokenizer class. A decoder entry that makes
+        </think> single_word is followed: "x</think>" stays reasoning on both paths"""
+        layouts = {
+            "dec": lambda c: ({"added_tokens_decoder": {"258": dec_entry(c), "259": dec_entry("<extra>")}}, {}, {}),
+            "legacy": lambda c: ({}, {"additional_special_tokens": ["<extra>"]}, {c: 300, "<extra>": 301}),
+            "extra": lambda c: ({"extra_special_tokens": {"image_token": "<extra>", "nn_token": c}}, {}, {}),
+            "both": lambda c: ({"additional_special_tokens": ["<extra>"]}, {"additional_special_tokens": [c]}, {}),
+        }
+        for lay, make in layouts.items():
+            for cls in ("PreTrainedTokenizerFast", "Qwen2TokenizerFast", "GPT2TokenizerFast"):
+                for content in ("ĊĊ", "<more>"):  # a mergeable base entry, a new token
+                    d = hf_dir("reg_%s_%s_%d" % (lay, cls[:4], len(content)), real=True, mergeable=["ĊĊ"])
+                    tcfg, smap, added = make(content)
+                    write_json(d, "tokenizer_config.json", {"tokenizer_class": cls, "eos_token": "<|im_end|>", **tcfg})
+                    if smap:
+                        write_json(d, "special_tokens_map.json", smap)
+                    if added:
+                        write_json(d, "added_tokens.json", added)
+                    tks = both_paths(d, bpe_ok=content != "ĊĊ")
+                    for label, tk in tks:
+                        tid = tk.added_special.get(content)
+                        assert tid is not None and tid in tk.protected_ids, (lay, cls, label, tk.added_special)
+                        assert content != "ĊĊ" or tid == tk.vocab["ĊĊ"], (lay, cls, label, tid)
+                        for pl in ("\n\n", content, "a<extra>b"):
+                            ids = tk.chat_ids(chat([{"role": "user", "content": pl}]))
+                            hit = {tid, tk.added_special.get("<extra>")} & set(ids)
+                            assert not hit, (lay, cls, label, pl, ids)
+                    if len(tks) == 2:
+                        (_, bpe), (_, real) = tks
+                        for attr in ("added_special", "special_ids", "added_rules", "protected_ids", "eos_ids"):
+                            assert getattr(bpe, attr) == getattr(real, attr), (lay, cls, attr)
+                        assert bpe.bos_id == real.bos_id and bpe._special_map == real.hf.special_tokens_map, lay
+                        same_prompts(tks, chat([{"role": "user", "content": "hi\n\nthere"}]))
+        # a decoder entry that makes </think> single_word: "x</think>" is text, reasoning stays open
+        d = hf_dir("reg_sw", real=True)
+        with open(os.path.join(d, "tokenizer.json")) as f:
+            tj = json.load(f)
+        dec = {str(a["id"]): {k: v for k, v in a.items() if k != "id"} for a in tj["added_tokens"]}
+        dec[str(tok_ids_json(tj, "</think>"))]["single_word"] = True
+        write_json(d, "tokenizer_config.json", {
+            "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>", "added_tokens_decoder": dec
+        })  # fmt: skip
+        tks = both_paths(d)
+        for label, tk in tks:
+            think_end = tok_ids(tk, "</think>")
+            assert tk.added_rules[think_end] == (False, False, True), (label, tk.added_rules[think_end])
+            set_template(label, tk, "<think>{{ messages[0].content }}</think>")
+            req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+            assert think_end not in tk.chat_ids(req), (label, tk.chat_ids(req))
+            reasoning_kept(label, tk, req)
+        same_prompts(tks, chat([{"role": "user", "content": "x"}], tools=TOOLS))
+
+    def t_proxy_registration_batches():
+        """P0: each registration batch follows tokenizers' add_tokens. A token equal to one registered before the
+        batch is skipped, so a decoder entry that makes </think> single_word holds against a later entry restoring
+        its serialized rules; and a special token keeps the normalization of its first registration whatever its
+        decoder entry says (fullwidth "<|im_end|>" is the EOS under NFKC): the BPE path matches the checkpoint's
+        prompt ids, request text never makes a control, and a token matched both normalized and not is refused"""
+        # a re-registration in one batch: the first new rules stand
+        d = hf_dir("batch_sw", real=True)
+        with open(os.path.join(d, "tokenizer.json")) as f:
+            think_end = tok_ids_json(json.load(f), "</think>")
+        write_json(d, "tokenizer_config.json", {
+            "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>", "added_tokens_decoder": {
+                "300": dec_entry("</think>", False, single_word=True), "301": dec_entry("</think>", False)},
+        })  # fmt: skip
+        tks = both_paths(d)
+        for label, tk in tks:
+            assert tk.added_special["</think>"] == think_end, (label, tk.added_special)
+            assert tk.added_rules[think_end] == (False, False, True), (label, tk.added_rules[think_end])
+            set_template(label, tk, "<think>{{ messages[0].content }}</think>")
+            req = chat([{"role": "user", "content": "x"}], tools=TOOLS)
+            assert think_end not in tk.chat_ids(req), (label, tk.chat_ids(req))
+            reasoning_kept(label, tk, req)
+        same_prompts(tks, chat([{"role": "user", "content": "x"}], tools=TOOLS))
+        # a special token's normalization is its first registration's: <|im_end|> stays normalized under NFKC
+        for content, bpe_ok in (("<|im_end|>", True), ("</think>", False)):
+            d = hf_dir("batch_nz_%d" % bpe_ok, real=True, nfkc=True)
+            write_json(d, "tokenizer_config.json", {
+                "tokenizer_class": "PreTrainedTokenizerFast", "eos_token": "<|im_end|>",
+                "added_tokens_decoder": {"300": dec_entry(content, content == "<|im_end|>")},
+            })  # fmt: skip
+            tks = both_paths(d, bpe_ok=bpe_ok)
+            for label, tk in tks:
+                tid = tk.added_special[content]
+                assert label != "bpe" or tid in tk.added_normalized, tk.added_normalized
+                n = tk.chat_ids(chat([{"role": "user", "content": "x"}])).count(tid)  # the markup's
+                for pl in (content, content.replace("<", "\uff1c"), "a" + content.replace("<", "\uff1c") + "b"):
+                    req = chat([{"role": "user", "content": pl}])
+                    assert tk.chat_ids(req).count(tid) == n, (label, pl, tk.chat_ids(req))
+                    assert len({str(t.chat_ids(req)) for _, t in tks}) == 1, pl
+            same_prompts(tks, chat([{"role": "user", "content": "x \uff21"}]))
+
+    def t_proxy_gapped_serialized_ids():
+        """P1: serialized added-token ids with a gap do not survive loading (tokenizers numbers the added tokens in
+        order from the vocabulary's size): <|im_end|> serialized at 260 is 259, so with the EOS named only in
+        tokenizer_config.json, data after the real EOS 259 is a backend error on both paths - every tokenizer class,
+        with and without added_tokens_decoder, both parsers, streaming and not"""
+
+        def gap(tj):
+            for a in tj["added_tokens"][2:]:
+                a["id"] += 1
+
+        loaded = {t: 256 + k for k, t in enumerate(CTL)}
+        for cls in ("PreTrainedTokenizerFast", "Qwen2TokenizerFast", "GPT2TokenizerFast"):
+            for with_dec in (False, True):
+                d = hf_dir("gap_%s_%d" % (cls[:4], with_dec), real=True)
+                edit_tj(d, gap)
+                write_json(d, "generation_config.json", {})
+                tcfg = {"tokenizer_class": cls, "eos_token": "<|im_end|>"}
+                if with_dec:
+                    with open(os.path.join(d, "tokenizer.json")) as f:
+                        tj = json.load(f)
+                    tcfg["added_tokens_decoder"] = {
+                        str(a["id"]): {k: v for k, v in a.items() if k != "id"} for a in tj["added_tokens"]
+                    }
+                write_json(d, "tokenizer_config.json", tcfg)
+                tks = both_paths(d)
+                for label, tk in tks:
+                    assert tk.added_special == loaded, (cls, with_dec, label, tk.added_special)
+                    assert tk.eos_ids == {loaded["<|im_end|>"]}, (cls, with_dec, label, tk.eos_ids)
+                    post_eos_rejected(label, tk, loaded["<|im_end|>"])
+                same_prompts(tks, chat([{"role": "user", "content": "hi"}]))
+
+    def t_proxy_no_truncation():
+        """P1: a tokenizer.json's serialized truncation (right at 128 tokens, left at 1,024) or padding never applies
+        to the prompt: it is apply_chat_template's, whole - the opening <think> after the request bytes is kept -
+        so a tool call in the reasoning stays reasoning, both paths, through the HTTP handler"""
+        trunc = {"strategy": "LongestFirst", "stride": 0}
+        pad = {
+            "direction": "Right",
+            "pad_to_multiple_of": None,
+            "pad_id": 256,
+            "pad_type_id": 0,
+            "pad_token": "<|endoftext|>",
+        }
+        for name, n, extra in (
+            ("tr_right", 128, {"truncation": {**trunc, "direction": "Right", "max_length": 128}}),
+            ("tr_left", 1024, {"truncation": {**trunc, "direction": "Left", "max_length": 1024}}),
+            ("pad_fixed", 64, {"padding": {**pad, "strategy": {"Fixed": 256}}}),
+        ):
+            d = hf_dir(name, real=True)
+            edit_tj(d, lambda tj: tj.update(extra))  # noqa: B023 - called right here
+            tks = both_paths(d)
+            for label, tk in tks:
+                think = tok_ids(tk, "<think>")
+                set_template(label, tk, "{{ messages[0].content }}<think>")
+                req = chat([{"role": "user", "content": "a" * n}], tools=TOOLS)
+                assert tk.chat_ids(req) == [97] * n + [think], (name, label, len(tk.chat_ids(req)))
+                reasoning_kept(label, tk, req)
+            same_prompts(tks, chat([{"role": "user", "content": "a" * n}], tools=TOOLS))
+
+    def t_proxy_mixed_added_literal():
+        """P1: an added token whose match took request text ("x<think>" from request "x" and markup "<think>", or
+        " <think>" from a request space) is not markup, and the markup inside it stays a control: the prompt is
+        [x, <think>] (or [Ġ, <think>]) and reasoning stays open, both paths; clean text is Transformers' encoding"""
+        for name, extra, content, first in (("mx_x", "x<think>", "x", 120), ("mx_sp", " <think>", " ", 32)):
+            d = hf_dir(name, real=True)
+            add_added(d, extra, special=False)
+            tks = both_paths(d)
+            for label, tk in tks:
+                think = tok_ids(tk, "<think>")
+                assert tk.added_special[extra] in tk.protected_ids, (name, label)
+                set_template(label, tk, "{{ messages[0].content }}<think>")
+                req = chat([{"role": "user", "content": content}], tools=TOOLS)
+                assert tk.chat_ids(req) == [first, think], (name, label, tk.chat_ids(req))
+                reasoning_kept(label, tk, req)
+            same_prompts(tks, chat([{"role": "user", "content": "hi"}], tools=TOOLS))
+
+    def t_proxy_normalized_discovery():
+        """P1: normalized added tokens are found by their normalized spelling in the normalized text: with NFKC and
+        a normalized "ｘ</think>" (fullwidth x), trusted "<think>x</think>" is [<think>, ｘ</think>] as Transformers
+        encodes it - reasoning open - on both paths, and a decomposed accent in markup is matched once composed"""
+        d = hf_dir("nd", real=True, nfkc=True)
+        xthink = add_added(d, "ｘ</think>", normalized=True, special=False)
+        acc = add_added(d, "<é>", normalized=True, special=False)
+        tks = both_paths(d)
+        for label, tk in tks:
+            think = tok_ids(tk, "<think>")
+            set_template(label, tk, "{{ messages[0].content }}<think>x</think>")
+            req = chat([{"role": "user", "content": "hi"}], tools=TOOLS)
+            assert tk.chat_ids(req) == [104, 105, think, xthink], (label, tk.chat_ids(req))
+            reasoning_kept(label, tk, req)
+            set_template(label, tk, "{{ messages[0].content }}<é>")
+            assert tk.chat_ids(req)[-1] == acc, (label, tk.chat_ids(req))
+            set_template(label, tk, "{{ messages[0].content }}<think>x</think>")
+        same_prompts(tks, chat([{"role": "user", "content": "hi"}], tools=TOOLS))
+        set_template("real" if len(tks) == 2 else "bpe", tks[-1][1], "{{ messages[0].content }}<é>")
+        if len(tks) == 2:
+            set_template("bpe", tks[0][1], "{{ messages[0].content }}<é>")
+            same_prompts(tks, chat([{"role": "user", "content": "hi"}]))
+
+    QWEN_SPLIT = (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)"
+        r"|\s+"
+    )
+    QWEN3_STYLE_TEMPLATE = (
+        "{% if tools %}\n<|im_start|>system\n# Tools\n<tools>\n{% for t in tools %}\n{{ t | tojson }}\n{% endfor %}\n"
+        "</tools><|im_end|>\n{% endif %}\n"
+        "{% for m in messages %}\n"
+        "{% if m.role == 'assistant' %}\n<|im_start|>assistant\n"
+        "{% if m.reasoning_content %}\n<think>\n{{ m.reasoning_content.strip() }}\n</think>\n\n{% endif %}\n"
+        "{{ m.content }}\n"
+        "{% for tc in m.tool_calls or [] %}\n<tool_call>\n"
+        '{"name": "{{ tc.function.name }}", "arguments": {{ tc.function.arguments | tojson }}}\n</tool_call>\n'
+        "{% endfor %}\n<|im_end|>\n"
+        "{% elif m.role == 'tool' %}\n<|im_start|>user\n<tool_response>\n{{ m.content }}\n</tool_response><|im_end|>\n"
+        "{% else %}\n<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endif %}\n"
+        "{% endfor %}\n"
+        "{% if add_generation_prompt %}\n<|im_start|>assistant\n"
+        "{% if enable_thinking is defined and enable_thinking is false %}\n<think>\n\n</think>\n\n{% endif %}\n"
+        "{% endif %}"
+    )
+
+    def qwen_dir(name):
+        """a Qwen3-style checkpoint: Qwen's NFC normalizer and regex Split + ByteLevel pre-tokenizer, BPE merges,
+        its added tokens (<|endoftext|> / <|im_start|> / <|im_end|> special, the reasoning / tool-call tokens not),
+        Qwen2TokenizerFast with add_bos_token false and its added_tokens_decoder, the BOS only in
+        generation_config.json"""
+        words = ["Ġthe", "Ġweather", "hello", "ĠĠ", "ĠĠĠ", "ĊĊ", "Ċ", "ing", "Ġis", "Ã©"]
+        d = hf_dir(name, real=True, mergeable=[w for w in words if len(w) > 1])
+        aps = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+
+        def qwen(tj):
+            tj["normalizer"] = {"type": "NFC"}
+            tj["pre_tokenizer"] = {
+                "type": "Sequence",
+                "pretokenizers": [
+                    {"type": "Split", "pattern": {"Regex": QWEN_SPLIT}, "behavior": "Isolated", "invert": False},
+                    aps,
+                ],
+            }
+
+        edit_tj(d, qwen)
+        with open(os.path.join(d, "tokenizer.json")) as f:
+            tj = json.load(f)
+        write_json(d, "tokenizer_config.json", {
+            "tokenizer_class": "Qwen2TokenizerFast", "add_bos_token": False, "add_prefix_space": False,
+            "bos_token": None, "eos_token": "<|im_end|>", "pad_token": "<|endoftext|>", "unk_token": None,
+            "errors": "replace", "split_special_tokens": False, "model_max_length": 131072,
+            "additional_special_tokens": ["<|im_start|>", "<|im_end|>"],
+            "added_tokens_decoder": {str(a["id"]): {k: v for k, v in a.items() if k != "id"} for a in tj["added_tokens"]},
+        })  # fmt: skip
+        eot, im_end = tok_ids_json(tj, "<|endoftext|>"), tok_ids_json(tj, "<|im_end|>")
+        write_json(d, "generation_config.json", {"bos_token_id": eot, "eos_token_id": [im_end, eot]})
+        return d
+
+    def qwen_requests():
+        """16 requests without request text spelling a control (whose ids Transformers gets wrong by design)"""
+        tools = json.loads(json.dumps(TOOLS).replace("<|im_end|> is just text here.", "Its forecast too."))
+        call = {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}
+        texts = [
+            "Hello, world! It's 2026 - the weather is fine.",
+            "café été ＡＢＣ ﬁne Ⅷ",
+            "  multiple   spaces\n\n\nnew lines\r\n\ttabs 　 and \xa0nbsp ",
+            "I'LL go, you'd've won't DON'T 's",
+            "数字123 and ２３ ٣٤ emoji \U0001f600!!",
+            "code:\n```python\nprint('hi')  # c\n```\n",
+        ]
+        reqs = [chat([{"role": "user", "content": t}]) for t in texts]
+        reqs += [
+            chat([{"role": "system", "content": "You are helpful."}, {"role": "user", "content": t}]) for t in texts[:3]
+        ]
+        reqs += [
+            chat([{"role": "user", "content": texts[0]}], tools=tools),
+            chat([{"role": "user", "content": "w"}], tools=tools, chat_template_kwargs={"enable_thinking": False}),
+            chat(
+                [
+                    {"role": "user", "content": "weather?"},
+                    {"role": "assistant", "content": "", "reasoning_content": "  think é  ", "tool_calls": [call]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "sunny, 21°C"},
+                    {"role": "user", "content": texts[2]},
+                ],
+                tools=tools,
+            ),
+            chat(
+                [
+                    {"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "b\n\n"},
+                    {"role": "user", "content": "c"},
+                ]
+            ),
+            chat([{"role": "user", "content": "\n\n\n"}]),
+            chat([{"role": "user", "content": " " * 7 + "x" + "\n" * 5}]),
+            chat([{"role": "user", "content": "é̖ 각 각"}]),
+        ]
+        return reqs
+
+    def qwen_ref(tk, req):
+        kw = dict(req.get("chat_template_kwargs") or {})
+        return list(
+            tk.hf.apply_chat_template(
+                req["messages"], tools=req.get("tools"), tokenize=True, add_generation_prompt=True, **kw
+            )
+        )
+
+    def t_proxy_qwen_parity():
+        """Qwen parity: on a Qwen3-style checkpoint (Qwen's normalizer, regex pre-tokenizer and added tokens,
+        add_bos_token false) the default BPE path is not refused and its prompt ids are Transformers'
+        apply_chat_template ids exactly - no BOS added, Transformers' template environment (trim_blocks,
+        lstrip_blocks), NFC, the regex split - for 16 requests over two templates (32 prompts), as are the
+        checkpoint path's"""
+        d = qwen_dir("qwen3")
+        tks = both_paths(d)
+        n = 0
+        for src in (QWEN3_STYLE_TEMPLATE, QWEN4_FIXTURE_TEMPLATE.strip("\n")):
+            for label, tk in tks:
+                set_template(label, tk, src)
+            for req in qwen_requests():
+                got = {label: tk.chat_ids(req) for label, tk in tks}
+                bpe = got["bpe"]
+                assert bpe[:1] != [tks[0][1].bos_id], bpe[:3]  # (apply_chat_template adds no BOS)
+                if "real" in got:
+                    ref = qwen_ref(dict(tks)["real"], req)
+                    assert bpe == got["real"] == ref, (req["messages"], bpe, got["real"], ref)
+                    n += 1
+        assert n in (0, 32), n
+
     return [
         t_proxy_native_parity,
         t_proxy_native_floats,
@@ -4905,6 +5340,15 @@ def proxy_tests(ctx):
         t_proxy_regex_reasoning,
         t_proxy_overlapping_candidates,
         t_proxy_pinned_eos,
+        t_proxy_normalized_provenance,
+        t_proxy_strip_alias_provenance,
+        t_proxy_effective_registrations,
+        t_proxy_registration_batches,
+        t_proxy_gapped_serialized_ids,
+        t_proxy_no_truncation,
+        t_proxy_mixed_added_literal,
+        t_proxy_normalized_discovery,
+        t_proxy_qwen_parity,
         t_proxy_single_word_linear,
         t_proxy_reasoning_options,
         proxy_suite(False),
