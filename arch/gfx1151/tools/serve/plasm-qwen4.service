@@ -1,7 +1,7 @@
 # Plasm Qwen4 35B-A3B (UD-Q4_K_M, MTP=3) on gfx1151: persistent serve engine + OpenAI-compatible front.
 # Example layout: the repository in /opt/plasm/src, the model in /opt/plasm/models/qwen4-35b-a3b/, llama.cpp's
 # src/unicode-data.cpp (v1.1.1) in /opt/plasm. Edit the paths to yours. Build the engine first:
-#   WORK=/opt/plasm/build SERVE=1 PF=1 PF_C=1024 MAX_SEQ=<ctx> /opt/plasm/src/arch/gfx1151/tools/build_qwen4.sh
+#   WORK=/opt/plasm/build SERVE=1 PF=1 PF_C=2048 MAX_SEQ=<ctx> /opt/plasm/src/arch/gfx1151/tools/build_qwen4.sh
 # It holds /tmp/qwen4-gpu.lock while it runs, so jobs that take the same lock (builds, GPU tests) wait for it.
 # Memory: about 33 GiB of GTT plus an 11.1 GiB mlock-ed host copy of the token tables (PLE_RESIDENT). The unit raises
 # LimitMEMLOCK so the lock also works with User= set; without it the engine logs "QWEN4-KFD WARNING: PLE_RESIDENT
