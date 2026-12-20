@@ -15,12 +15,14 @@
 ; +0x18: u32 my_rank (0..7)
 ; +0x1C: u32 M (1..1024)
 ; +0x20: u32 ag_slot_off (ag_slot << 24)
-; +0x24..+0x2F: u32 _pad[3]
+; +0x24: u32 _pad
+; +0x28: u64 lamp_err (NULL = no error word; see lamp_err.inc)
 ;
 ; Launch: block_x = 128, grid_x = 8 * M * 128, lds_bytes = 0, vgprs = 24
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/lamp_err.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -48,6 +50,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = m * 8 + peer
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=own_ag, s[6:7]=local_in, s[8:9]=dst_out, s10=rank, s11=M
     R4_S_LOAD_B32        12, 0, 32                  ; s12 = ag_slot_off
+    LAMP_ERR_LOAD_PTR    0x28                       ; s[64:65] = lamp_err (+0x28, NULL = none)
     R4_S_WAIT_KMCNT      0
 
     R4_S_AND_B32         14, 2, R_IMM(7)            ; s14 = peer (0..7)
@@ -159,7 +162,6 @@ times (256 - 64) db 0
 .delay:
     R4_S_NOP             15
     R4_S_SUB_CO_U32      20, 20, R_IMM(1)
-    R4_S_CMP_EQ_U32      20, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .spin
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    LAMP_POLL_TAIL       20, .spin
+
+    LAMP_ERR_EXITS       2, 10, 2, 20, 21

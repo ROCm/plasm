@@ -335,9 +335,15 @@ cb_lamp_rs:         resq CB_MAX_GPUS ; 192 MiB/GPU P2P 3-slot Lamport RS inbox
 cb_lamp_ag:         resq CB_MAX_GPUS ; 192 MiB/GPU P2P 3-slot Lamport AG inbox
 cb_lamp_rs_slot:    resd 1
 cb_lamp_ag_slot:    resd 1
+global ergo_lamp_err_va
+ergo_lamp_err_va:   resq 1           ; coherent GTT u32: sticky Lamport poll-timeout code (lamp_err.inc), 0 = none
 cb_kv_base:         resq CB_MAX_GPUS ; FP8 paged KV pool (64 layers x K,V planes)
 cb_kv_scale_base:   resq CB_MAX_GPUS ; FP8 KV scale pool
 cb_ssq_slot:        resd 1
+global ergo_fault_lamp_skip
+ergo_fault_lamp_skip: resd 1         ; test only (--fault-lamp-skip N): rank 3 withholds its N-th fused AR (1-based), once
+cb_fault_ar_calls:  resd 1
+cb_fault_skip_now:  resd 1
 cb_4wg_enabled:     resd 1           ; 1 = fused 1-hop AR for M <= 32 (Muse default on TP4)
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer
@@ -354,6 +360,7 @@ global ergo_cb_forward
 global ergo_cb_dflash2_step
 global ergo_cb_get_logits
 global ergo_cb_get_hidden
+global ergo_lamp_err_read
 global muse_cb_init
 global muse_cb_forward_816b
 global muse_cb_dflash2_step
@@ -412,6 +419,32 @@ cb_reset_ka:
     ret
 
 ; ergo_cb_get_logits(edi = g) -> rax = F32 logits [n_lm, 65536] of GPU g (0 before init)
+; ergo_lamp_err_read -> eax = Lamport poll-timeout code (0 = none). Host read only.
+ergo_lamp_err_read:
+    mov     rax, [ergo_lamp_err_va]
+    test    rax, rax
+    jz      .none
+    mov     eax, [rax]
+    ret
+.none:
+    xor     eax, eax
+    ret
+
+; cb_lamp_err_rc(eax = forward result) -> eax: a non-negative result becomes -71 (ELAMP) when a
+; Lamport poll timed out during the step (its output is stale); negative results pass through.
+%define ERGO_ELAMP 71
+cb_lamp_err_rc:
+    test    eax, eax
+    js      .ret
+    mov     rcx, [ergo_lamp_err_va]
+    test    rcx, rcx
+    jz      .ret
+    cmp     dword [rcx], 0
+    je      .ret
+    mov     eax, -ERGO_ELAMP
+.ret:
+    ret
+
 ergo_cb_get_logits:
     xor     eax, eax
     cmp     dword [cb_inited], 0
@@ -663,6 +696,16 @@ muse_cb_init:
     test    rax, rax
     jz      .fail_oom
     mov     [cb_shared_meta], rax
+
+    ; Sticky Lamport poll-timeout word (lamp_err.inc): one u32 in coherent GTT, all GPUs
+    ; store / read it at system scope; only a process restart clears it.
+    mov     rdi, 4096
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .fail_oom
+    mov     dword [rax], 0
+    sfence
+    mov     [ergo_lamp_err_va], rax
 
     ; 3. Per-GPU P2P slabs + Lamport inboxes + paged FP8 KV pool + workspace + kernargs
     xor     ebx, ebx
@@ -1452,7 +1495,7 @@ cb_lamp_rs_push_ag:
     mov     r14, rax
 
     mov     edi, ebx
-    mov     esi, 112
+    mov     esi, 128
     call    cb_alloc_ka
     xor     ecx, ecx
 .cp2:
@@ -1475,6 +1518,8 @@ cb_lamp_rs_push_ag:
     mov     edx, [rsp + 4]
     mov     [rax + 0x68], edx
     mov     dword [rax + 0x6C], 0
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x70], rdx       ; lamp_err
 
     mov     ecx, r12d
     test    r13d, r13d
@@ -1573,6 +1618,17 @@ cb_ar_8k_bf16_to_f32:
     call    cb_next_rs_slot
     mov     [rsp + 0], eax          ; rs_slot_off
 
+    ; fault injection (test only): on the N-th call rank 3 withholds its fused AR dispatch
+    mov     dword [cb_fault_skip_now], 0
+    mov     eax, [ergo_fault_lamp_skip]
+    test    eax, eax
+    jz      .no_fault
+    inc     dword [cb_fault_ar_calls]
+    cmp     eax, [cb_fault_ar_calls]
+    jne     .no_fault
+    mov     dword [cb_fault_skip_now], 1
+.no_fault:
+
 %ifdef MS_SPX_TP4
     ; 1-Hop Direct 4-GPU Lamport AR->F32 for M <= 32 (c=1..4 DFlash2)
     cmp     r12d, 32
@@ -1587,13 +1643,20 @@ cb_ar_8k_bf16_to_f32:
     mov     edi, ebx
     call    cb_get_ws
     mov     rbp, rax
+    cmp     dword [cb_fault_skip_now], 0
+    je      .df_fus_go
+    cmp     ebx, 3
+    jne     .df_fus_go
+    inc     ebx                     ; injected fault: rank 3 skips this collective
+    jmp     .df_ar1_fus_lp
+.df_fus_go:
     mov     edi, ebx
     mov     esi, CK_LAMP_AR1HOP_8K_F32_FUSED
     call    cb_get_kern
     mov     r14, rax
 
     mov     edi, ebx
-    mov     esi, 96
+    mov     esi, 112
     call    cb_alloc_ka
     xor     ecx, ecx
 .df_fus_cp:
@@ -1611,6 +1674,8 @@ cb_ar_8k_bf16_to_f32:
     mov     edx, [rsp + 0]
     mov     [rax + 0x58], edx       ; rs_slot_off
     mov     dword [rax + 0x5C], 0
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x60], rdx       ; lamp_err
 
     mov     ecx, r12d
     shl     ecx, 10                 ; 8 * M * 128
@@ -1653,7 +1718,8 @@ cb_ar_8k_bf16_to_f32:
     mov     edx, [rsp + 0]
     mov     [rax + 0x20], edx       ; rs_slot_off
     mov     dword [rax + 0x24], 0
-    mov     qword [rax + 0x28], 0
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x28], rdx       ; lamp_err
 
     mov     ecx, r12d
     shl     ecx, 10                 ; 8 * M * 128
@@ -1702,7 +1768,8 @@ cb_ar_8k_bf16_to_f32:
     mov     edx, [rsp + 4]
     mov     [rax + 0x20], edx       ; ag_slot_off
     mov     dword [rax + 0x24], 0
-    mov     qword [rax + 0x28], 0
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x28], rdx       ; lamp_err
 
     mov     ecx, r12d
     shl     ecx, 10                 ; 8 * M * 128
@@ -2940,6 +3007,7 @@ muse_cb_forward_816b:
     mov     rdx, [r12 + CbFwdArgs.lm_row_idx]
     mov     rax, [ergo_cb_sample_hook]
     call    rax
+    call    cb_lamp_err_rc
     jmp     .ret
 
 .lm_argmax:
@@ -2952,6 +3020,7 @@ muse_cb_forward_816b:
     mov     rdx, [r12 + CbFwdArgs.lm_row_idx]
     call    cb_reduce_argmax_host
     xor     eax, eax
+    call    cb_lamp_err_rc
     jmp     .ret
 
 .sync_only:
@@ -2959,6 +3028,7 @@ muse_cb_forward_816b:
     test    rax, rax
     js      .ret
     xor     eax, eax
+    call    cb_lamp_err_rc
     jmp     .ret
 
 .err_inval:

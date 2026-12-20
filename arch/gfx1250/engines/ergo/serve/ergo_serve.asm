@@ -187,6 +187,7 @@ extern g_ring_overruns
 extern g_mgpu_fatal
 extern radix_swa_cuts
 extern radix_swa_cut_pages
+extern ergo_lamp_err_read
 
 ; --- Externs from http_epoll.o ---
 extern plasm_http_listen_tcp
@@ -256,6 +257,8 @@ m_fr_ovr:           db ' ring_dropped=',0
 m_fr_fatal:         db ' sticky_fatal=',0
 m_fr_cuts:          db ' radix_swa_cuts=',0
 m_fr_cutp:          db ' cut_pages=',0
+m_fr_lamp:          db ' lamport_err=0x',0
+m_fr_hex:           db '0123456789abcdef'
 m_fr_closed:        db 'PLASM-SERVE-816B   closed client connections: ',0
 m_fr_nl:            db 10,0
 m_fr_minus:         db '-',0
@@ -3314,6 +3317,25 @@ sv_fault_record:
     call    muse_print_str
     mov     rdi, [radix_swa_cut_pages]
     call    muse_print_dec
+    ; Lamport collective timeout word: 0x80000000 | kernel << 24 | rank << 16 | tgid (0 = none)
+    lea     rdi, [m_fr_lamp]
+    call    muse_print_str
+    call    ergo_lamp_err_read
+    mov     ebx, eax
+    mov     r12d, 8
+    sub     rsp, 16
+.hex_lp:
+    rol     ebx, 4
+    mov     eax, ebx
+    and     eax, 15
+    movzx   eax, byte [m_fr_hex + rax]
+    mov     [rsp], al
+    mov     byte [rsp + 1], 0
+    mov     rdi, rsp
+    call    muse_print_str
+    dec     r12d
+    jnz     .hex_lp
+    add     rsp, 16
     lea     rdi, [m_fr_nl]
     call    muse_print_str
     pop     r12

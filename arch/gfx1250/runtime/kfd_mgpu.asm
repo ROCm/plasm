@@ -56,7 +56,10 @@ default rel
 %define MGPU_RING_HEADROOM      16                      ; keep this many slots between wptr and the CP's read index
 %endif
 %define MGPU_RING_SPIN_MAX      (1 << 28)               ; reserve wait bound (pause iterations), then proceed + count
-%define MGPU_SYNC_TIMEOUT_NS    30000000000             ; kfd_mgpu_sync_all wall-clock timeout (30 s)
+%ifndef MGPU_SYNC_TIMEOUT_NS
+%define MGPU_SYNC_TIMEOUT_NS    90000000000             ; kfd_mgpu_sync_all wall-clock timeout (90 s: longer than a
+                                                        ; Lamport poll timeout, ~40 s measured, so its -71 code arrives first)
+%endif
 %define MGPU_SYS_clock_gettime  228
 %define MGPU_CLOCK_MONOTONIC    1
 %define MGPU_EOP_SIZE           4096                    ; 4 KiB EOP (exact BO == arg match)

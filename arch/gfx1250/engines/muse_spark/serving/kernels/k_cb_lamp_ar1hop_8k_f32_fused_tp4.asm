@@ -6,7 +6,7 @@
 ; Replaces k_cb_lamp_bcast8k_bf16 + k_cb_lamp_ar1hop_8k_f32 in DFlash2
 ; small-batch (c=1..4): 1x XGMI RTT (parallel 3-peer poll), -11 launches/step!
 ;
-; Kernarg (96B):
+; Kernarg (104B):
 ; +0x00..+0x1F: u64 rs_inbox[0..3]
 ; +0x20..+0x3F: u64 _pad_peers[4..7]
 ; +0x40: u64 local_in (cb_p2p_a[my_rank], full bf16[M, 8192])
@@ -15,11 +15,13 @@
 ; +0x54: u32 M (1..64)
 ; +0x58: u32 rs_slot_off (rs_slot << 26)
 ; +0x5C: u32 _pad
+; +0x60: u64 lamp_err (NULL = no error word; see lamp_err.inc)
 ;
 ; Launch: block_x = 128, grid_x = (M * 8) * 128, lds_bytes = 0, vgprs = 48
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/lamp_err.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -57,13 +59,14 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 96, 0, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 104, 0, 48, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = (m << 3) | w
     R4_S_LOAD_B256       48, 0, 0                   ; s[48:55] = rs_inbox[0..3]
     R4_S_LOAD_B128       4,  0, 64                  ; s[4:5]=local_in, s[6:7]=dst_out
     R4_S_LOAD_B128       8,  0, 80                  ; s8=my_rank, s9=M, s10=rs_slot_off, s11=_pad
+    LAMP_ERR_LOAD_PTR    0x60                       ; s[64:65] = lamp_err (+0x60, NULL = none)
     R4_S_WAIT_KMCNT      0
 
     R4_S_LSHR_B32        14, 2, R_IMM(3)            ; s14 = m (0..M-1)
@@ -212,10 +215,7 @@ times (256 - 64) db 0
 .dly:
     R4_S_NOP             15
     R4_S_SUB_CO_U32      22, 22, R_IMM(1)
-    R4_S_CMP_EQ_U32      22, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .spin
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    LAMP_POLL_TAIL       22, .spin
 
 .acc:
     ; Deterministic 0..3 F32 reduction -> v[4..11]
@@ -244,3 +244,5 @@ times (256 - 64) db 0
     G1250_GLOBAL_STORE_B128 2, 8, 6, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+    LAMP_ERR_EXITS       4, 8, 2, 44, 45

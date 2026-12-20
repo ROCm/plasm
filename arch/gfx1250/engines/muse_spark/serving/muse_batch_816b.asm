@@ -2633,7 +2633,7 @@ cb_lamp_rs_push_ag:
     mov     r14, rax
 
     mov     edi, ebx
-    mov     esi, 112
+    mov     esi, 128
     call    cb_alloc_ka
     xor     ecx, ecx
 .cp2:
@@ -2656,6 +2656,7 @@ cb_lamp_rs_push_ag:
     mov     edx, [rsp + 4]
     mov     [rax + 0x68], edx
     mov     dword [rax + 0x6C], 0
+    mov     qword [rax + 0x70], 0  ; lamp_err = NULL (no error word on Muse)
 
     mov     ecx, r12d
     test    r13d, r13d
@@ -2777,7 +2778,7 @@ cb_ar_attn_tail_bf16_nopush:
     mov     r14, rax
 
     mov     edi, ebx
-    mov     esi, 112
+    mov     esi, 128
     call    cb_alloc_ka
     xor     ecx, ecx
 .cp2:
@@ -2800,6 +2801,7 @@ cb_ar_attn_tail_bf16_nopush:
     mov     edx, [rsp + 4]
     mov     [rax + 0x68], edx
     mov     dword [rax + 0x6C], 0
+    mov     qword [rax + 0x70], 0  ; lamp_err = NULL (no error word on Muse)
 
     mov     ecx, r12d
 %ifdef MS_SPX_TP4
@@ -3191,7 +3193,7 @@ cb_ar_moe_bf16_nopush:
     mov     r14, rax
 
     mov     edi, ebx
-    mov     esi, 112
+    mov     esi, 128
     call    cb_alloc_ka
     xor     ecx, ecx
 .cp2:
@@ -3214,6 +3216,7 @@ cb_ar_moe_bf16_nopush:
     mov     edx, [rsp + 4]
     mov     [rax + 0x68], edx
     mov     dword [rax + 0x6C], 0
+    mov     qword [rax + 0x70], 0  ; lamp_err = NULL (no error word on Muse)
 
     mov     ecx, r12d
 %ifdef MS_SPX_TP4
@@ -3785,7 +3788,7 @@ cb_ar_8k_bf16_to_f32:
     mov     r14, rax
 
     mov     edi, ebx
-    mov     esi, 96
+    mov     esi, 112
     call    cb_alloc_ka
     xor     ecx, ecx
 .df_fus_cp:
@@ -3803,6 +3806,7 @@ cb_ar_8k_bf16_to_f32:
     mov     edx, [rsp + 0]
     mov     [rax + 0x58], edx       ; rs_slot_off
     mov     dword [rax + 0x5C], 0
+    mov     qword [rax + 0x60], 0  ; lamp_err = NULL (no error word on Muse)
 
     mov     ecx, r12d
     shl     ecx, 10                 ; 8 * M * 128

@@ -38,6 +38,8 @@ extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_sync_all
 extern kfd_mgpu_fini
+extern ergo_fault_lamp_skip
+extern ergo_lamp_err_read
 extern ergo_load_model
 extern ergo_get_layer
 extern g_ergo_vram_per_gpu
@@ -95,6 +97,8 @@ msg_st_err:     db '[ERGO-SELFTEST] ergo_cb_forward failed err=-',0
 msg_st_dump:    db '[ERGO-SELFTEST] wrote GPU0 x_hidden F32 [M, 8192] of the prefill to ',0
 msg_st_done:    db '[ERGO-SELFTEST] done',10,0
 s_layers:       db '--layers',0
+s_fault_lamp:   db '--fault-lamp-skip',0
+msg_st_lamp:    db ' lamport_err=',0   ; test only: rank 3 skips its N-th fused 1-hop all-reduce
 s_dump:         db '--dump',0
 s_selftest:     db '--selftest',0
 msg_ngpu:       db '[ERGO-SERVE] ERR: n_gpus must be 4 (TP4/EP4)',10,0
@@ -643,6 +647,11 @@ run_selftest:
     call    muse_print_str
     pop     rdi
     call    muse_print_dec
+    lea     rdi, [msg_st_lamp]
+    call    muse_print_str
+    call    ergo_lamp_err_read
+    mov     edi, eax
+    call    muse_print_dec
     lea     rdi, [msg_nl]
     call    muse_print_str
     jmp     .ret
@@ -764,12 +773,26 @@ _start:
     lea     rsi, [s_dump]
     call    streq
     test    eax, eax
-    jz      .f_st
+    jz      .f_fault
     inc     rbx
     cmp     rbx, r12
     jge     .usage
     mov     rax, [r13 + rbx*8]
     mov     [g_dump_path], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_fault:
+    mov     rdi, r14
+    lea     rsi, [s_fault_lamp]
+    call    streq
+    test    eax, eax
+    jz      .f_st
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_fault_lamp_skip], eax
     inc     rbx
     jmp     .arg_lp
 .f_st:
@@ -928,7 +951,13 @@ _start:
     jz      .st_ok
     cmp     eax, -22
     je      .st_bad                 ; setup / validation failure: no GPU work pending
+    cmp     eax, -71
+    je      .st_lamp                ; Lamport timeout recorded after a successful sync: queues drained
     jmp     .gpu_hold               ; GPU failure: hold without teardown
+.st_lamp:
+    call    kfd_mgpu_fini
+    mov     edi, 6
+    jmp     .exit
 .st_bad:
     call    kfd_mgpu_fini
     mov     edi, 5
