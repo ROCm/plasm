@@ -22,6 +22,7 @@ import re
 import socket
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1054,6 +1055,21 @@ def _flatten_spans(node, n):
     return tuple(out)
 
 
+# char::is_whitespace (Unicode White_Space): what tokenizers' lstrip / rstrip consume next to an added token
+_RUST_WS = "\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(map(chr, range(0x2000, 0x200B))) + "\u2028\u2029\u202f\u205f\u3000"
+_OTHER_ALPHA_SO = ((0x24B6, 0x24E9), (0x1F130, 0x1F149), (0x1F150, 0x1F169), (0x1F170, 0x1F189))
+
+
+def _word_char(c):
+    """a regex \\w character (Alphabetic, marks, decimal digits, connector punctuation, joiners): what a
+    single_word added token must not touch"""
+    cat = unicodedata.category(c)
+    if cat[0] in "LM" or cat in ("Nd", "Nl", "Pc") or c in "\u200c\u200d":
+        return True
+    o = ord(c)
+    return cat == "So" and any(a <= o <= b for a, b in _OTHER_ALPHA_SO)
+
+
 class _Trusted(str):
     """Rendered template text with the character spans the template itself produced (see the span tree above)."""
 
@@ -1145,6 +1161,29 @@ class _GenerationExtension(jinja2.ext.Extension):
         return caller()
 
 
+_CONST_COLLECTIONS = (list, tuple, set, frozenset, dict)
+
+
+def _const_has_str(v):
+    if isinstance(v, str):
+        return True
+    if isinstance(v, dict):
+        return any(_const_has_str(k) or _const_has_str(x) for k, x in v.items())
+    return isinstance(v, _CONST_COLLECTIONS) and any(_const_has_str(x) for x in v)
+
+
+def _trusted_const(v):
+    """A compile-time constant (Jinja's optimizer folds ['<|im_start|>', '<|im_end|>'] into one) with its strings
+    as _Trusted: only template source reaches a constant, request values never do."""
+    if isinstance(v, str):
+        return _Trusted(v) if v else v
+    if isinstance(v, dict):
+        return {_trusted_const(k): _trusted_const(x) for k, x in v.items()}
+    if isinstance(v, _CONST_COLLECTIONS):
+        return type(v)(_trusted_const(x) for x in v)
+    return v
+
+
 class _ProvenanceCodeGenerator(CodeGenerator):
     """Jinja's code generator with template text and string constants as _Trusted, provenance-keeping output and
     ~, and no other change (autoescape is off in both environments below)."""
@@ -1153,6 +1192,10 @@ class _ProvenanceCodeGenerator(CodeGenerator):
         val = node.as_const(frame.eval_ctx)
         if isinstance(val, str):
             self.write(f"environment.trusted({val!r})")
+        elif _const_has_str(val):  # a constant-folded collection: its strings are template literals too
+            self.write("environment.trusted_const(")
+            super().visit_Const(node, frame)
+            self.write(")")
         else:
             super().visit_Const(node, frame)
 
@@ -1180,6 +1223,7 @@ class _ProvenanceMixin:
     code_generator_class = _ProvenanceCodeGenerator
     concat = staticmethod(_pjoin)  # template output and every macro / block / {% set %} buffer
     trusted = staticmethod(_Trusted)
+    trusted_const = staticmethod(_trusted_const)
     out = staticmethod(_pout)
 
 
@@ -1274,6 +1318,7 @@ class BPETokenizer:
         # Added tokens can carry visible content, e.g. MiniMax <mm:think>.
         # Only IDs marked special should be dropped during decoding.
         self.special_ids = set()
+        self.added_rules = {}  # id -> (lstrip, rstrip, single_word): how the tokenizer matches the added token
         for item in data.get("added_tokens", []):
             content = item["content"]
             tid = item["id"]
@@ -1282,8 +1327,7 @@ class BPETokenizer:
             if item.get("special", True):
                 self.special_ids.add(tid)
             self.id_to_tok[tid] = content
-
-        self.n_vocab = max(self.id_to_tok) + 1 if self.id_to_tok else 0  # generated ids are checked against it
+            self.added_rules[tid] = (bool(item.get("lstrip")), bool(item.get("rstrip")), bool(item.get("single_word")))
 
         merges = data["model"]["merges"]
         self.ranks = {tuple(m.split() if isinstance(m, str) else m): i for i, m in enumerate(merges)}
@@ -1303,55 +1347,29 @@ class BPETokenizer:
         self.b2u = dict(zip(bs, [chr(c) for c in cs]))
         self.u2b = {chr(c): b for b, c in zip(bs, cs)}
 
-        # Pre-compute bytes for every vocab ID for O(1) streaming decode
-        self.id_to_bytes = {}
-        for tid, tok in self.id_to_tok.items():
-            if tid in self.added_ids:
-                self.id_to_bytes[tid] = tok.encode("utf-8")
-            else:
-                try:
-                    self.id_to_bytes[tid] = bytes(self.u2b[ch] for ch in tok)
-                except KeyError:
-                    self.id_to_bytes[tid] = tok.encode("utf-8")
-
-        # Regex for splitting special tokens first (longest-first)
-        if self.added_special:
-            sp_sorted = sorted(self.added_special.keys(), key=len, reverse=True)
-            self.special_re = re.compile("(" + "|".join(re.escape(s) for s in sp_sorted) + ")")
-        else:
-            self.special_re = None
+        self._index()
 
         # Pre-tokenizer regex (approximate tiktoken / GPT-4 / Llama3 splitting)
         self.word_re = re.compile(r"\s+\S+|\S+|\s+")
 
-        # Load BOS/EOS metadata from generation_config.json / tokenizer_config.json / config.json
+        # Load BOS/EOS metadata from generation_config.json / tokenizer_config.json / special_tokens_map.json /
+        # config.json
         gcfg = _load_json_opt(os.path.join(model_dir, "generation_config.json"))
         tcfg = _load_json_opt(os.path.join(model_dir, "tokenizer_config.json"))
+        smap = _load_json_opt(os.path.join(model_dir, "special_tokens_map.json"))
         mcfg = _load_json_opt(os.path.join(model_dir, "config.json"))
 
-        self.bos_token = _extract_tok_str(tcfg.get("bos_token"))
-        self.eos_token = _extract_tok_str(tcfg.get("eos_token"))
+        # special_tokens_map.json overrides tokenizer_config.json, as Transformers loads them
+        self.bos_token = _extract_tok_str(smap.get("bos_token")) or _extract_tok_str(tcfg.get("bos_token"))
+        self.eos_token = _extract_tok_str(smap.get("eos_token")) or _extract_tok_str(tcfg.get("eos_token"))
+        self._extra_controls = set()  # control ids the checkpoint's tokenizer adds (see CheckpointTokenizer)
 
+        # explicit generation metadata (None: not given); the tokenizer's own BOS / EOS tokens are added to it
         bos_id = gcfg.get("bos_token_id")
-        if bos_id is None:
-            bos_id = mcfg.get("bos_token_id")
-        if bos_id is None and self.bos_token is not None:
-            bos_id = self.added_special.get(self.bos_token, self.vocab.get(self.bos_token))
-        self.bos_id = int(bos_id) if bos_id is not None else None
-        if self.bos_token is None and self.bos_id is not None:
-            self.bos_token = self.id_to_tok.get(self.bos_id)
-
+        self._meta_bos = bos_id if bos_id is not None else mcfg.get("bos_token_id")
         eos = gcfg.get("eos_token_id")
-        if eos is None:
-            eos = mcfg.get("eos_token_id")
-        if eos is None and self.eos_token is not None:
-            eid = self.added_special.get(self.eos_token, self.vocab.get(self.eos_token))
-            eos = [eid] if eid is not None else []
-        if eos is None:
-            eos = []
-        self.eos_ids = {int(x) for x in (eos if isinstance(eos, list) else [eos])}
-        if self.eos_token is None and self.eos_ids:
-            self.eos_token = self.id_to_tok.get(min(self.eos_ids))
+        self._meta_eos = eos if eos is not None else mcfg.get("eos_token_id")
+        self._resolve_bos_eos()
         self._init_controls()
 
         # Load chat template from chat_template.jinja or tokenizer_config.json
@@ -1368,32 +1386,97 @@ class BPETokenizer:
         if tpl_src is not None:
             self.set_chat_template(tpl_src)
 
+    def _index(self):
+        """id_to_tok, id_to_bytes (O(1) streaming decode), the added-token split regex and the id bound, from the
+        base vocabulary and the added tokens"""
+        self.id_to_tok = {idx: tok for tok, idx in self.vocab.items()}
+        self.id_to_tok.update(self.added_ids)
+        self.n_vocab = max(self.id_to_tok) + 1 if self.id_to_tok else 0  # generated ids are checked against it
+        self.id_to_bytes = {}
+        for tid, tok in self.id_to_tok.items():
+            if tid in self.added_ids:
+                self.id_to_bytes[tid] = tok.encode("utf-8")
+            else:
+                try:
+                    self.id_to_bytes[tid] = bytes(self.u2b[ch] for ch in tok)
+                except KeyError:
+                    self.id_to_bytes[tid] = tok.encode("utf-8")
+        # Regex for splitting special tokens first (longest-first)
+        if self.added_special:
+            sp_sorted = sorted(self.added_special.keys(), key=len, reverse=True)
+            self.special_re = re.compile("(" + "|".join(re.escape(s) for s in sp_sorted) + ")")
+        else:
+            self.special_re = None
+
+    def _resolve_bos_eos(self, tok_bos_id=None, tok_eos_ids=()):
+        """bos_id and eos_ids from the explicit generation metadata and the tokenizer's BOS / EOS tokens (with the
+        current tables): every EOS any of them names is terminal; BOS is the metadata's, else the tokenizer's"""
+        bos = self._meta_bos
+        if bos is None:
+            bos = tok_bos_id
+        if bos is None and self.bos_token is not None:
+            bos = self.added_special.get(self.bos_token, self._text_id(self.bos_token))
+        self.bos_id = int(bos) if bos is not None else None
+        if self.bos_token is None and self.bos_id is not None:
+            self.bos_token = self.id_to_tok.get(self.bos_id)
+        eos = self._meta_eos
+        eos = [] if eos is None else (eos if isinstance(eos, list) else [eos])
+        eos = [*eos, *tok_eos_ids]
+        if self.eos_token is not None:  # the tokenizer's EOS token is terminal too, whichever file names it
+            eos.append(self.added_special.get(self.eos_token, self._text_id(self.eos_token)))
+        self.eos_ids = {int(x) for x in eos if x is not None}
+        if self.eos_token is None and self.eos_ids:
+            self.eos_token = self.id_to_tok.get(min(self.eos_ids))
+
+    def _text_id(self, text):
+        """the base-vocabulary id of a text that is one byte-level vocabulary entry, else None"""
+        if not isinstance(text, str) or not text:
+            return None
+        return self.vocab.get("".join(self.b2u[b] for b in text.encode("utf-8", "surrogatepass")))
+
     def _init_controls(self):
         """The control ids request text must never produce, and the literals template markup spells them with.
 
         Protected: every added token, BOS, every EOS id and the reasoning / tool-call tokens the output parser
         reacts to, even when one of them is an ordinary, mergeable vocabulary entry (<think> in the base vocabulary
-        is reachable by BPE merges from the text "<think>"). Template markup spells a control as its literal (an
-        added token's content, or the vocabulary text of a protected base-vocabulary token); every other character
-        is encoded with merges into protected tokens refused. A protected base-vocabulary token of a single byte
-        could not be avoided, so such a tokenizer is refused."""
-        lits = dict(self.added_special)
+        is reachable by BPE merges from the text "<think>"), and whether or not it is also registered as an added
+        token. Template markup spells a control as its literal: an added token's content, or the text of a
+        protected base-vocabulary token (a secondary EOS id included). Every other character is encoded with
+        merges into any protected base-vocabulary entry refused. A protected base-vocabulary token of a single
+        byte could not be avoided, so such a tokenizer is refused."""
+        prot = set(self.added_ids) | self.special_ids | self.eos_ids | self._extra_controls
         for t in ("<think>", "</think>", "<tool_call>", "</tool_call>", self.bos_token, self.eos_token):
-            if isinstance(t, str) and t and t not in lits and t in self.vocab:
-                lits[t] = self.vocab[t]
-        prot = set(lits.values()) | set(self.added_ids) | self.special_ids | self.eos_ids
+            tid = self._text_id(t)
+            if tid is not None and t not in self.added_special:
+                prot.add(tid)
         if self.bos_id is not None:
             prot.add(self.bos_id)
+        lits = dict(self.added_special)
+        for tid in sorted(prot):
+            if tid in self.added_ids:
+                continue
+            try:
+                t = self.id_to_bytes[tid].decode("utf-8")
+            except (KeyError, UnicodeDecodeError):
+                continue  # no text spells it: no markup either
+            if t:
+                lits.setdefault(t, tid)
         self.control_lits = lits
         self.protected_ids = frozenset(prot)
-        base = {i: t for t, i in self.vocab.items()}
-        self._protected_toks = frozenset(base[i] for i in prot if i in base and i not in self.added_ids)
+        # every base-vocabulary entry with a protected id, added-token registration or not
+        self._protected_toks = frozenset(t for t, i in self.vocab.items() if i in prot)
         for t in self._protected_toks:
             if len(t) < 2:
                 raise ValueError(
                     "incompatible tokenizer: control token id %d is the single byte %r, which request text could "
                     "not avoid" % (self.vocab[t], t)
                 )
+        # how the tokenizer matches each literal that is an added token (lstrip / rstrip / single_word)
+        self._lit_rules = {}
+        for lit, tid in lits.items():
+            r = self.added_rules.get(tid) if tid in self.added_ids else None
+            if r and any(r):
+                self._lit_rules[lit] = r
         srt = sorted(lits, key=len, reverse=True)
         self.lit_re = re.compile("(" + "|".join(re.escape(x) for x in srt) + ")") if srt else None
 
@@ -1425,7 +1508,33 @@ class BPETokenizer:
             pos = b
         plain.append(text[pos:])
         parts.append("".join(plain))
-        return parts
+        return self._token_rules(parts) if self._lit_rules and len(parts) > 1 else parts
+
+    def _token_rules(self, parts):
+        """[plain, literal, ..., plain] as the tokenizer matches its added tokens: a single_word literal touching
+        a word character is not the token there (it is plain text), and an lstrip / rstrip literal consumes the
+        whitespace before / after it (char::is_whitespace, as tokenizers' AddedVocabulary does). Request text is
+        only ever made shorter or kept as text: no literal is created."""
+        rules = self._lit_rules
+        text = "".join(parts)
+        out, pos = [parts[0]], len(parts[0])
+        for k in range(1, len(parts), 2):
+            lit, nxt = parts[k], parts[k + 1]
+            end = pos + len(lit)
+            r = rules.get(lit)
+            if r and r[2] and ((pos and _word_char(text[pos - 1])) or (end < len(text) and _word_char(text[end]))):
+                out[-1] += lit + nxt
+            else:
+                out += [lit, nxt]
+            pos = end + len(nxt)
+        for k in range(1, len(out), 2):
+            r = rules.get(out[k])
+            if r:
+                if r[0]:
+                    out[k - 1] = out[k - 1].rstrip(_RUST_WS)
+                if r[1]:
+                    out[k + 1] = out[k + 1].lstrip(_RUST_WS)
+        return out
 
     def _encode_text(self, text):
         """Plain text: no added-token matching, and never a protected id."""
@@ -1466,7 +1575,10 @@ class BPETokenizer:
         ids = self._bpe_word(wb)
         if self.protected_ids.isdisjoint(ids):
             return ids
-        return self._bpe_word(wb, self._protected_toks)
+        ids = self._bpe_word(wb, self._protected_toks)
+        if not self.protected_ids.isdisjoint(ids):  # cannot happen (see _init_controls): never send one
+            raise ValueError("the request text cannot be encoded without a control token by this tokenizer")
+        return ids
 
     def _bpe_word(self, wb: bytes, forbid=frozenset()):
         return self._bpe_word_cached(wb) if not forbid else self._bpe_merge(wb, forbid)
@@ -1568,22 +1680,52 @@ class CheckpointTokenizer(BPETokenizer):
         super().__init__(model_dir)
         self.hf = AutoTokenizer.from_pretrained(model_dir, local_files_only=True, trust_remote_code=False)
         self._rust_tok = getattr(self.hf, "_tokenizer", None)
-        # added tokens the checkpoint registers outside tokenizer.json (tokenizer_config.json) are controls too
-        extra = False
-        for tid, at in (getattr(self.hf, "added_tokens_decoder", None) or {}).items():
-            content = getattr(at, "content", None)
-            if isinstance(content, str) and content and tid not in self.added_ids:
-                self.added_ids[tid] = content
-                self.added_special.setdefault(content, tid)
-                self.id_to_bytes[tid] = content.encode("utf-8")
-                if getattr(at, "special", True):
-                    self.special_ids.add(tid)
-                extra = True
-        if extra:
-            self._init_controls()
-            self._bpe_word_safe.cache_clear()
+        self._reconcile_checkpoint()
         max_added = max((len(k) for k in self.added_special), default=32)
         self._prefix_cache = IncrementalPrefixCache(max_added_len=max_added)
+
+    def _reconcile_checkpoint(self):
+        """The loaded tokenizer is the authority on token ids: its base vocabulary, its added tokens (tokenizers
+        renumbers tokenizer.json entries, tokenizer_config.json registers more) with their match rules, and the
+        BOS / EOS ids it resolves (special_tokens_map.json among its sources). Encoding, decoding, the output
+        parser's ids, the protected set and the backend's id / EOS checks all follow from these tables."""
+        hf = self.hf
+        tk = self._rust_tok
+        gv = getattr(tk, "get_vocab", None)
+        base = gv(with_added_tokens=False) if callable(gv) else None
+        if isinstance(base, dict) and base:
+            self.vocab = base
+        dec = getattr(hf, "added_tokens_decoder", None)
+        if isinstance(dec, dict):
+            self.added_ids, self.added_special, self.added_rules, self.special_ids = {}, {}, {}, set()
+            for tid in sorted(t for t in dec if isinstance(t, int) and not isinstance(t, bool)):
+                at = dec[tid]
+                content = getattr(at, "content", None)
+                if not (isinstance(content, str) and content):
+                    continue
+                self.added_ids[tid] = content
+                self.added_special.setdefault(content, tid)
+                self.added_rules[tid] = tuple(bool(getattr(at, k, False)) for k in ("lstrip", "rstrip", "single_word"))
+                if getattr(at, "special", True):
+                    self.special_ids.add(tid)
+        self._index()
+
+        # BOS / EOS as the tokenizer resolves them: EOS is terminal whichever file names it; a BOS other than the
+        # generation metadata's is a control too
+        def tok_id(v):
+            return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+        for attr in ("eos_token", "bos_token"):  # the tokenizer's resolution (special_tokens_map.json first)
+            v = getattr(hf, attr, None)
+            if isinstance(v, str) and v:
+                setattr(self, attr, v)
+        bid, eid = tok_id(getattr(hf, "bos_token_id", None)), tok_id(getattr(hf, "eos_token_id", None))
+        self._resolve_bos_eos(bid, () if eid is None else (eid,))
+        if bid is not None and bid != self.bos_id:
+            self._extra_controls.add(bid)
+        self._init_controls()
+        self._bpe_word_safe.cache_clear()
+        self._bpe_word_cached.cache_clear()
 
     def _encode_rust_with_spans(self, text: str):
         # The Rust batch binding releases the GIL, even for one prompt.
