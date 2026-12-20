@@ -22,7 +22,8 @@ tokenizer for this vocabulary; parse_special as llama-server does). Output ids a
 accepted and ignored (temperature 0 is what the engine does).
 
 Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions (prompt
-string, no template; stream or not). 400 when the prompt plus max_tokens does not fit the context.
+string, no template; stream or not). 400 when the prompt plus max_tokens does not fit the context. Tool declarations, tool_choice and
+assistant tool_calls are ignored and tool results fold into the prompt text (the engine has no function calling).
 """
 
 import argparse
@@ -78,12 +79,18 @@ def render_chat(messages):
         if role in ("system", "user"):
             s.append("<|im_start|>" + role + "\n" + content_text(m.get("content")) + "<|im_end|>\n")
         elif role == "assistant":
+            note = ""
             if m.get("tool_calls"):
-                raise BadRequest("tool calls are not supported")
+                # no function calling here: fold the calls into plain text so replayed
+                # UI history still renders a valid prompt
+                note = "".join("\n[Called %s(%s)]" % (
+                    (tc.get("function") or {}).get("name", "?"),
+                    str((tc.get("function") or {}).get("arguments", ""))[:2000],
+                ) for tc in m["tool_calls"] if isinstance(tc, dict))
             r = m.get("reasoning_content", m.get("reasoning"))
             r = content_text(r).strip() if r is not None else ""
             c = content_text(m.get("content")).strip()
-            s.append("<|im_start|>assistant\n<think>" + (r + "</think>" if r else "</think>") + c + "<|im_end|>\n")
+            s.append("<|im_start|>assistant\n<think>" + (r + "</think>" if r else "</think>") + c + note + "<|im_end|>\n")
         elif role == "tool":
             s.append("<|im_start|>tool\n" + content_text(m.get("content")) + "\n<|im_end|>\n")
         else:
@@ -224,8 +231,8 @@ class App:
                 text = text[0]
             if not isinstance(text, str):
                 raise BadRequest("prompt must be a string")
-        if body.get("tools"):
-            raise BadRequest("tools are not supported")
+        # tools/tool_choice/parallel_tool_calls are accepted and ignored (the engine has no
+        # function calling), like lemonade ignores what it cannot convert
         ids = self.vocab.encode(text)
         if not ids:
             raise BadRequest("the prompt has no tokens")
