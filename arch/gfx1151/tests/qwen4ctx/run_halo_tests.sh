@@ -9,7 +9,10 @@ B="$HERE/../../engines/qwen4ctx/build"
 T="$B/test"
 D="$B/dumps"; mkdir -p "$D"
 F="${1:-}"
-flock -w 600 /tmp/qwen4-gpu.lock bash -c "'$HERE/../../engines/qwen4ctx/build_qsa.sh' && '$HERE/build_gpu_tests.sh'" || { echo BUILD FAILED; exit 1; }
+# Each GPU run waits up to LOCK_WAIT s (default 3600) for the shared lock; a wait that runs out is reported as
+# LOCK TIMEOUT (exit 75 from flock), not as a test failure, though the run still fails (the case did not run).
+LOCK="flock -E 75 -w ${LOCK_WAIT:-3600} /tmp/qwen4-gpu.lock"
+$LOCK bash -c "'$HERE/../../engines/qwen4ctx/build_qsa.sh' && '$HERE/build_gpu_tests.sh'" || { echo BUILD FAILED; exit 1; }
 fail=0
 # cases_*.txt, one line each: <test binary> <checker> <case name> <args...>
 while read -r bin chk name args; do
@@ -17,8 +20,9 @@ while read -r bin chk name args; do
   case "$bin" in \#*) continue ;; esac
   [ -n "$F" ] && [[ "$name" != *"$F"* ]] && continue
   dump="$D/$name.bin"
-  flock -w 600 /tmp/qwen4-gpu.lock timeout -k 5 120 "$T/$bin" "$B" "$dump" $args
+  $LOCK timeout -k 5 120 "$T/$bin" "$B" "$dump" $args
   rc=$?
+  [ $rc -eq 75 ] && { echo "LOCK TIMEOUT $name (GPU lock busy > ${LOCK_WAIT:-3600} s; not run)"; fail=1; continue; }
   if [ $rc -ne 0 ]; then echo "RUN FAIL $name rc=$rc"; fail=1; [ $rc -eq 2 ] && { echo "dispatch timeout: stop"; exit 2; }; continue; fi
   python3 -I "$HERE/$chk" "$dump" || { echo "CHECK FAIL $name"; fail=1; continue; }
   if python3 -I "$HERE/$chk" --plant "$dump" > /dev/null 2>&1; then echo "PLANT NOT CAUGHT $name"; fail=1; fi
