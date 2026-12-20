@@ -1,0 +1,6 @@
+# CPU test and server binaries built by this Makefile
+plasm_openai_serve
+test_tool_call
+test_scheduler_evict
+test_scheduler_preempt
+test_scheduler_swa_commit

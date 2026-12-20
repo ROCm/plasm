@@ -14,6 +14,10 @@ Zero-libc x86-64 NASM serving primitives and an optional C11 OpenAI HTTP/1.1 + S
 | `scheduler_consts.inc` | Shared NASM scheduler ABI structs (`AttnTileDesc`, `SchedConfig`, `SchedReq`, `SchedBatch`, `Scheduler`) | `serving_consts.inc` |
 | `plasm_serve.h` / `plasm_serve.c` | OpenAI-compatible HTTP/1.1 + SSE server library (`/health`, `/v1/completions`, `/v1/chat/completions`, JSON FSM constrained decoding) wired to `http_epoll.o`, `paged_kv.o`, `radix_tree.o`, `scheduler.o` | C11 libc + pluggable `PlasmServeBackend` |
 | `test_serving_phase1.c` | CPU-only unit & 100k-op soak test suite for `paged_kv.o` and `radix_tree.o` | C11 libc |
+| `tool_call.h` / `tool_call.c` | Qwen4 chat-template renderer (reasoning effort, tools block, tool-response reordering, control tokens emitted as IDs), request validation (400 for `tool_choice` `"required"`/named and `strict` schemas, which need constrained decoding), JSON DOM, and incremental reasoning/content/`<tool_call>` parser with OpenAI-style `tool_calls` output. Also built as `libplasm_tool_call.so` for `openai_proxy.py` (ctypes; pure-Python fallback, `PLASM_TOOL_CALL_PURE=1` forces it) | C11 libc subset (`verify-zero-libc` allowlist) |
+| `qwen4_tokenizer.h` / `qwen4_tokenizer.c` | GGUF vocab loader + byte-level BPE matching llama.cpp's `qwen35` pre-tokenizer and special-token partitioning; `qwen4_ucls.h` is generated from the engine's `tokenizer_qwen4.asm` by `gen_qwen4_ucls.py` (`--check` verifies it is in sync) | C11 libc subset |
+| `plasm_openai_serve.c` | Native single-threaded `epoll` OpenAI-compatible server (`/health`, `/v1/models`, `/v1/chat/completions`, `/v1/completions`, SSE) that drives a `SERVE_STDIN` or `SERVE_CB` engine process; sockets and epoll go through `http_epoll.o` only | `tool_call.o`, `qwen4_tokenizer.o`, `http_epoll.o` |
+| `test_tool_call.c` / `test_tool_call_cpu.py` | CPU-only tests: renderer/parser/validation unit checks, tokenizer vs. a Python reference, native server against a mock engine in both protocols, proxy integration (C library and pure Python) | — |
 
 ## Backend Hook Interface
 
@@ -39,4 +43,23 @@ Model and GPU-architecture backends plug into `serving/` at either layer:
 make -C serving -j8 all
 make -C serving verify-zero-libc
 ./serving/test_serving_phase1
+make -C serving test        # also runs test_tool_call and test_tool_call_cpu.py
 ```
+
+## Native OpenAI-Compatible Server With Tool Calling
+
+```bash
+make -C serving all
+./serving/plasm_openai_serve --engine <path-to-engine-elf> --gguf <model.gguf or dir> \
+    [--model-dir <dir>] [--host 127.0.0.1] [--port 18563] [--model qwen4-35b-a3b-plasm]
+```
+
+The engine must speak the `SERVE_STDIN` or `SERVE_CB` protocol on stdin/stdout; the
+server detects which one from the engine's startup lines. Chat requests accept
+`tools`, `tool_choice` (`"auto"`/`"none"`), `parallel_tool_calls`, `reasoning_effort`
+(`off`/`low`/`high`/`xhigh`, default `off`), `enable_thinking` and
+`chat_template_kwargs`. Responses carry `reasoning_content`, `content` and
+`tool_calls`; a tool call cut off by `max_tokens` finishes with `"length"` and
+`"truncated_tool_call": true`. `--tokenize [--special]` and `--render` read stdin and
+print token IDs for offline checks.
+

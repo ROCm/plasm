@@ -12,6 +12,7 @@ import argparse
 import bisect
 import codecs
 import collections
+import ctypes
 import datetime
 import functools
 import http.client
@@ -45,6 +46,612 @@ def _json_dumps_bytes(obj) -> bytes:
     return json.dumps(obj, separators=(",", ":")).encode("utf-8")
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Tool calls and reasoning (serving/tool_call.c through libplasm_tool_call.so, or the pure-Python port below).
+# Generated tokens are parsed before control tokens are dropped: <think>..</think> -> reasoning_content,
+# <tool_call>..</tool_call> -> tool_calls (Qwen4 XML <function=..><parameter=..> or a JSON {"name", "arguments"}
+# object), the rest -> content. A tool call cut off by max_tokens is not reported (finish_reason "length").
+# ---------------------------------------------------------------------------------------------------------------
+
+
+class _ToolParserConfig(ctypes.Structure):
+    _fields_ = [
+        ("think", ctypes.c_int32),
+        ("think_end", ctypes.c_int32),
+        ("tool_call", ctypes.c_int32),
+        ("tool_call_end", ctypes.c_int32),
+        ("start_in_reasoning", ctypes.c_int),
+        ("tools_enabled", ctypes.c_int),
+        ("max_calls", ctypes.c_int),
+        ("id_seed", ctypes.c_uint64),
+    ]
+
+
+def _load_tool_call_lib():
+    if os.environ.get("PLASM_TOOL_CALL_PURE"):
+        return None
+    path = os.environ.get("PLASM_TOOL_CALL_LIB") or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "libplasm_tool_call.so"
+    )
+    try:
+        lib = ctypes.CDLL(path)
+    except OSError:
+        return None
+    c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+    lib.plasm_tool_parser_new.restype = ctypes.c_void_p
+    lib.plasm_tool_parser_new.argtypes = [ctypes.POINTER(_ToolParserConfig), ctypes.c_char_p, ctypes.c_size_t]
+    lib.plasm_tool_parser_free.argtypes = [ctypes.c_void_p]
+    lib.plasm_tool_parser_feed.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_char_p, ctypes.c_size_t]
+    lib.plasm_tool_parser_finish.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    for fn in ("plasm_tool_parser_take_reasoning", "plasm_tool_parser_take_content"):
+        getattr(lib, fn).restype = ctypes.c_void_p
+        getattr(lib, fn).argtypes = [ctypes.c_void_p, c_sz_p]
+    lib.plasm_tool_parser_num_calls.restype = ctypes.c_size_t
+    lib.plasm_tool_parser_num_calls.argtypes = [ctypes.c_void_p]
+    for fn in ("plasm_tool_parser_call_id", "plasm_tool_parser_call_name", "plasm_tool_parser_call_arguments"):
+        getattr(lib, fn).restype = ctypes.c_char_p
+        getattr(lib, fn).argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    lib.plasm_tool_parser_finish_reason.restype = ctypes.c_char_p
+    lib.plasm_tool_parser_finish_reason.argtypes = [ctypes.c_void_p]
+    lib.plasm_tool_parser_truncated.restype = ctypes.c_int
+    lib.plasm_tool_parser_truncated.argtypes = [ctypes.c_void_p]
+    lib.plasm_tool_validate_request.restype = ctypes.c_int
+    lib.plasm_tool_validate_request.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+    ]
+    return lib
+
+
+_TC_LIB = _load_tool_call_lib()
+
+
+class _CToolParser:
+    """PlasmToolParser from libplasm_tool_call.so."""
+
+    def __init__(self, ids, start_in_reasoning, tools_enabled, max_calls, tools):
+        cfg = _ToolParserConfig(
+            ids.get("think", -1),
+            ids.get("think_end", -1),
+            ids.get("tool_call", -1),
+            ids.get("tool_call_end", -1),
+            int(bool(start_in_reasoning)),
+            int(bool(tools_enabled)),
+            int(max_calls),
+            int.from_bytes(os.urandom(8), "little"),
+        )
+        tj = json.dumps(tools).encode("utf-8") if tools else b""
+        self._p = _TC_LIB.plasm_tool_parser_new(ctypes.byref(cfg), tj, len(tj))
+        self._sent = 0
+
+    def __del__(self):
+        p = getattr(self, "_p", None)
+        if p:
+            _TC_LIB.plasm_tool_parser_free(p)
+            self._p = None
+
+    def feed(self, tid, piece):
+        _TC_LIB.plasm_tool_parser_feed(self._p, tid, piece, len(piece))
+
+    def finish(self, hit_length):
+        _TC_LIB.plasm_tool_parser_finish(self._p, int(bool(hit_length)))
+
+    def _take(self, fn):
+        n = ctypes.c_size_t(0)
+        ptr = fn(self._p, ctypes.byref(n))
+        return ctypes.string_at(ptr, n.value).decode("utf-8") if n.value else ""
+
+    def take(self):
+        """(reasoning delta, content delta, new tool calls)"""
+        r = self._take(_TC_LIB.plasm_tool_parser_take_reasoning)
+        c = self._take(_TC_LIB.plasm_tool_parser_take_content)
+        n = _TC_LIB.plasm_tool_parser_num_calls(self._p)
+        new = [self._call(i) for i in range(self._sent, n)]
+        self._sent = n
+        return r, c, new
+
+    def _call(self, i):
+        return {
+            "index": i,
+            "id": _TC_LIB.plasm_tool_parser_call_id(self._p, i).decode("utf-8"),
+            "type": "function",
+            "function": {
+                "name": _TC_LIB.plasm_tool_parser_call_name(self._p, i).decode("utf-8"),
+                "arguments": _TC_LIB.plasm_tool_parser_call_arguments(self._p, i).decode("utf-8"),
+            },
+        }
+
+    @property
+    def finish_reason(self):
+        return _TC_LIB.plasm_tool_parser_finish_reason(self._p).decode("ascii")
+
+    @property
+    def truncated(self):
+        return bool(_TC_LIB.plasm_tool_parser_truncated(self._p))
+
+
+class _RawNum(str):
+    """A JSON number kept as its source text (no float64 round trip)."""
+
+
+_MISSING = object()
+
+
+class _Pairs(list):
+    """A JSON object as its (key, value) pairs: key order and duplicates as written."""
+
+    def get(self, key, default=None):
+        for k, v in reversed(self):  # last duplicate wins, as in Python dicts and plasm_json_get
+            if k == key:
+                return v
+        return default
+
+
+def _reject_constant(name):
+    raise ValueError("invalid JSON constant " + name)
+
+
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _fix_surrogates(v):
+    """Lone \\uD800-\\uDFFF escapes become U+FFFD, as plasm_json_parse decodes them."""
+    if type(v) is str:
+        return _LONE_SURROGATE.sub("\ufffd", v)
+    if isinstance(v, _Pairs):
+        return _Pairs((_fix_surrogates(k), _fix_surrogates(x)) for k, x in v)
+    if isinstance(v, list):
+        return [_fix_surrogates(x) for x in v]
+    return v
+
+
+def _jloads(s):
+    v = json.loads(s, parse_int=_RawNum, parse_float=_RawNum, parse_constant=_reject_constant, object_pairs_hook=_Pairs)
+    if "\\u" in s:  # only escapes can produce a lone surrogate
+        v = _fix_surrogates(v)
+    return v
+
+
+def _jdump(v):
+    """Compact JSON (",", ":"), raw UTF-8, numbers verbatim: what plasm_json_write(style 0) writes."""
+    if isinstance(v, _RawNum):
+        return str(v)
+    if isinstance(v, _Pairs):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _jdump(x) for k, x in v) + "}"
+    if isinstance(v, list):
+        return "[" + ",".join(_jdump(x) for x in v) + "]"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if v is None:
+        return "null"
+    return json.dumps(v, ensure_ascii=False)
+
+
+_JSON_NUM_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_ASCII_WS = " \t\n\r\f\v"
+_TY_BITS = {"string": 1, "integer": 2, "number": 4, "boolean": 8, "object": 16, "array": 32, "null": 64}
+
+
+def _schema_types(s, depth=0):
+    if not isinstance(s, dict) or depth > 4:
+        return 0
+    m = 0
+    t = s.get("type")
+    if isinstance(t, str):
+        m |= _TY_BITS.get(t, 0)
+    elif isinstance(t, list):
+        for x in t:
+            m |= _TY_BITS.get(x, 0) if isinstance(x, str) else 0
+    for alt in ("anyOf", "oneOf", "allOf"):
+        a = s.get(alt)
+        if isinstance(a, list):
+            for x in a:
+                m |= _schema_types(x, depth + 1)
+    if not m and isinstance(s.get("enum"), list):
+        for v in s["enum"]:
+            if isinstance(v, str):
+                m |= 1
+            elif v is None:
+                m |= 64
+            elif isinstance(v, bool):
+                m |= 8
+            elif isinstance(v, (int, float)):
+                m |= 4
+            elif isinstance(v, dict):
+                m |= 16
+            elif isinstance(v, list):
+                m |= 32
+    return m
+
+
+def _tool_function(t):
+    if not isinstance(t, dict):
+        return None
+    f = t.get("function")
+    if isinstance(f, dict):
+        return f
+    if "name" in t and "type" not in t:
+        return t
+    return None
+
+
+class _PySection:
+    def __init__(self):
+        self.dec = codecs.getincrementaldecoder("utf-8")("replace")
+        self.out = []
+        self.ws = ""
+        self.at_start = True
+
+    def _chars(self, text):
+        for ch in text:
+            if self.at_start and ch in "\n\r":
+                continue
+            self.at_start = False
+            if ch in " \t\n\r":
+                self.ws += ch
+                continue
+            if self.ws:
+                self.out.append(self.ws)
+                self.ws = ""
+            self.out.append(ch)
+
+    def push(self, b):
+        self._chars(self.dec.decode(b))
+
+    def end(self, by_tag):
+        self._chars(self.dec.decode(b"", final=True))
+        if not by_tag and self.ws:
+            self.out.append(self.ws)
+        self.ws = ""
+        self.at_start = True
+
+    def take(self):
+        s = "".join(self.out)
+        self.out = []
+        return s
+
+
+class _PyToolParser:
+    """Pure-Python port of PlasmToolParser (used when libplasm_tool_call.so is not built)."""
+
+    def __init__(self, ids, start_in_reasoning, tools_enabled, max_calls, tools):
+        self.ids = {k: ids.get(k, -1) for k in ("think", "think_end", "tool_call", "tool_call_end")}
+        self.state = 1 if start_in_reasoning else 0  # 0 content, 1 reasoning, 2 tool call
+        self.sec = [_PySection(), _PySection()]
+        self.body = bytearray()
+        self.tools_enabled = bool(tools_enabled)
+        self.max_calls = int(max_calls)
+        self.tools = tools if isinstance(tools, list) else []
+        self.calls = []
+        self._sent = 0
+        self.truncated = False
+        self.finished = False
+        self.finish_reason = "stop"
+
+    def _add_call(self, name, args):
+        if self.max_calls > 0 and len(self.calls) >= self.max_calls:
+            return
+        alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+        cid = "call_" + "".join(alnum[b % 62] for b in os.urandom(24))
+        self.calls.append({"id": cid, "name": name, "arguments": args})
+
+    def _param_types(self, fn, key):
+        for t in self.tools:
+            f = _tool_function(t)
+            if not f or f.get("name") != fn:
+                continue
+            params = f.get("parameters")
+            props = params.get("properties") if isinstance(params, dict) else None
+            if not isinstance(props, dict):
+                return 0
+            return _schema_types(props.get(key)) if key in props else 0
+        return 0
+
+    @staticmethod
+    def _convert(v, types):
+        t = v.strip(_ASCII_WS)
+        if types & 6 and t and _JSON_NUM_RE.fullmatch(t):
+            return t
+        tl = t.lower() if t.isascii() else t
+        if types & 8 and tl in ("true", "false"):
+            return tl
+        if types & 64 and tl in ("null", "none"):
+            return "null"
+        if types & (16 | 32):
+            try:
+                r = _jloads(t)
+            except ValueError:
+                r = None
+            if (types & 16 and isinstance(r, _Pairs)) or (
+                types & 32 and isinstance(r, list) and not isinstance(r, _Pairs)
+            ):
+                return _jdump(r)
+        if types & 1:
+            return json.dumps(v, ensure_ascii=False)
+        if t:
+            try:
+                return _jdump(_jloads(t))
+            except ValueError:
+                pass
+        return json.dumps(v, ensure_ascii=False)
+
+    def _parse_xml(self, b, need_close):
+        found = 0
+        pos = 0
+        while True:
+            f = b.find("<function=", pos)
+            if f < 0:
+                break
+            gt = b.find(">", f + 10)
+            if gt < 0:
+                break
+            name = b[f + 10 : gt].strip(_ASCII_WS)
+            if not name or "<" in name or "\n" in name:
+                break
+            fe = b.find("</function>", gt + 1)
+            if fe < 0 and need_close:
+                break
+            be = fe if fe >= 0 else len(b)
+            args = []  # [key, json value]
+            q = gt + 1
+            while True:
+                ps = b.find("<parameter=", q, be)
+                if ps < 0:
+                    break
+                kg = b.find(">", ps + 11, be)
+                if kg < 0:
+                    break
+                key = b[ps + 11 : kg].strip(_ASCII_WS)
+                vs = kg + 1
+                pe = b.find("</parameter>", vs, be)
+                if pe >= 0:
+                    ve = pe
+                    q = pe + 12
+                else:
+                    nx = b.find("<parameter=", vs, be)
+                    ve = nx if nx >= 0 else be
+                    q = ve
+                if not key:
+                    continue
+                val = b[vs:ve]
+                val = val.removeprefix("\n")
+                val = val.removesuffix("\n")
+                jv = self._convert(val, self._param_types(name, key))
+                for a in args:
+                    if a[0] == key:
+                        a[1] = jv
+                        break
+                else:
+                    args.append([key, jv])
+            self._add_call(name, "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + v for k, v in args) + "}")
+            found += 1
+            if fe < 0:
+                break
+            pos = fe + 11
+        return found
+
+    def _json_call(self, o):
+        if not isinstance(o, _Pairs):
+            return 0
+        f = o.get("function")
+        src = f if isinstance(f, _Pairs) else o
+        name = src.get("name")
+        if type(name) is not str or not name:  # a _RawNum is a str subclass: numbers are not names
+            return 0
+        a = src.get("arguments", _MISSING)
+        if a is _MISSING:
+            a = src.get("parameters")
+        if isinstance(a, str):
+            try:
+                a = _jloads(a)
+            except ValueError:
+                return 0
+        if a is None:
+            args = "{}"
+        elif isinstance(a, _Pairs):
+            args = _jdump(a)
+        else:
+            return 0
+        self._add_call(name, args)
+        return 1
+
+    def _finish_body(self, closed):
+        raw = bytes(self.body).decode("utf-8", "replace")
+        self.body = bytearray()
+        t = raw.strip(_ASCII_WS)
+        found = 0
+        if t and t[0] in "{[":
+            try:
+                r = _jloads(t)
+            except ValueError:
+                r = None
+            if isinstance(r, _Pairs):
+                found = self._json_call(r)
+            elif isinstance(r, list):
+                found = sum(self._json_call(x) for x in r)
+        if not found:
+            found = self._parse_xml(t, not closed)
+        if not found:
+            s = self.sec[0]
+            s.push(b"<tool_call>")
+            s.push(raw.encode("utf-8"))
+            if closed:
+                s.push(b"</tool_call>")
+
+    def feed(self, tid, piece):
+        if self.finished:
+            return
+        ids = self.ids
+        if tid == ids["think"] >= 0:
+            if self.state == 0:
+                self.sec[0].end(True)
+                self.state = 1
+                self.sec[1].at_start = True
+            return
+        if tid == ids["think_end"] >= 0:
+            if self.state == 1:
+                self.sec[1].end(True)
+                self.state = 0
+                self.sec[0].at_start = True
+            return
+        if tid >= 0 and tid in (ids["tool_call"], ids["tool_call_end"]) and not self.tools_enabled:
+            self.sec[1 if self.state == 1 else 0].push(b"<tool_call>" if tid == ids["tool_call"] else b"</tool_call>")
+            return
+        if tid == ids["tool_call"] >= 0:
+            if self.state == 2:
+                self._finish_body(True)
+            else:
+                self.sec[self.state].end(True)
+            self.state = 2
+            self.body = bytearray()
+            return
+        if tid == ids["tool_call_end"] >= 0:
+            if self.state == 2:
+                self._finish_body(True)
+                self.state = 0
+                self.sec[0].at_start = True
+            return
+        if not piece:
+            return
+        if self.state == 2:
+            self.body.extend(piece)
+        else:
+            self.sec[self.state].push(piece)
+
+    def finish(self, hit_length):
+        if self.finished:
+            return
+        if self.state == 2:
+            if hit_length:
+                self.truncated = True
+                self.body = bytearray()
+            else:
+                self._finish_body(False)
+            self.state = 0
+        self.sec[1].end(False)
+        self.sec[0].end(False)
+        self.finished = True
+        if self.truncated or (hit_length and not self.calls):
+            self.finish_reason = "length"
+        elif self.calls:
+            self.finish_reason = "tool_calls"
+        else:
+            self.finish_reason = "stop"
+
+    def take(self):
+        r = self.sec[1].take()
+        c = self.sec[0].take()
+        new = [
+            {
+                "index": i,
+                "id": self.calls[i]["id"],
+                "type": "function",
+                "function": {"name": self.calls[i]["name"], "arguments": self.calls[i]["arguments"]},
+            }
+            for i in range(self._sent, len(self.calls))
+        ]
+        self._sent = len(self.calls)
+        return r, c, new
+
+
+def make_tool_parser(ids, start_in_reasoning, tools_enabled, max_calls=0, tools=None, pure=False):
+    cls = _PyToolParser if (pure or _TC_LIB is None) else _CToolParser
+    return cls(ids, start_in_reasoning, tools_enabled, max_calls, tools)
+
+
+def _py_validate_request(req):
+    """Pure-Python plasm_tool_validate_request(check_effort = 0). Returns an error message or None."""
+
+    kw = req.get("chat_template_kwargs")
+    if kw is not None and not isinstance(kw, dict):
+        return "chat_template_kwargs must be an object"
+    tools = req.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            return "tools must be an array"
+        for t in tools:
+            if not isinstance(t, dict):
+                return "each tool must be an object"
+            ty = t.get("type")
+            if ty is not None and ty != "function":
+                return 'only tools of type "function" are supported'
+            f = _tool_function(t)
+            if f is None:
+                return 'each tool needs a "function" object'
+            name = f.get("name")
+            if not isinstance(name, str) or not name:
+                return 'each tool function needs a non-empty "name"'
+            if f.get("parameters") is not None and not isinstance(f.get("parameters"), dict):
+                return 'tool function "parameters" must be a JSON Schema object'
+            if f.get("strict") is True or t.get("strict") is True:
+                return (
+                    "strict: true tool schemas need constrained decoding, which this server does not support yet; "
+                    "omit strict or set it to false"
+                )
+    tc = req.get("tool_choice")
+    if tc is not None:
+        if isinstance(tc, str):
+            if tc == "required":
+                return (
+                    'tool_choice "required" needs constrained decoding, which this server does not support yet; '
+                    'use "auto" or "none"'
+                )
+            if tc not in ("auto", "none"):
+                return 'tool_choice must be "auto" or "none"'
+        elif isinstance(tc, dict):
+            return (
+                "a named tool_choice needs constrained decoding, which this server does not support yet; "
+                'use "auto" or "none"'
+            )
+        else:
+            return 'tool_choice must be "auto" or "none"'
+    ptc = req.get("parallel_tool_calls")
+    if ptc is not None and not isinstance(ptc, bool):
+        return "parallel_tool_calls must be a boolean"
+
+    def pick(key):
+        a = req.get(key)
+        b = kw.get(key) if isinstance(kw, dict) else None
+        if a is not None and b is not None and (type(a) is not type(b) or a != b):
+            return None, "%s and chat_template_kwargs.%s disagree" % (key, key)
+        return (a if a is not None else b), None
+
+    re_, err = pick("reasoning_effort")
+    if err:
+        return err
+    et, err = pick("enable_thinking")
+    if err:
+        return err
+    if et is not None and not isinstance(et, bool):
+        return "enable_thinking must be a boolean"
+    if re_ is not None and not isinstance(re_, str):
+        return "reasoning_effort must be a string"
+    off = re_ in ("off", "none") if re_ is not None else None
+    if et is False and off is False:
+        return "enable_thinking is false but reasoning_effort asks for reasoning"
+    if et is True and off is True:
+        return 'enable_thinking is true but reasoning_effort is "off"'
+    return None
+
+
+def validate_tool_request(req):
+    """None, or the 400 message for tools / tool_choice / strict / enable_thinking vs reasoning_effort."""
+    if _TC_LIB is None:
+        return _py_validate_request(req)
+    try:
+        raw = json.dumps(req, allow_nan=False).encode("utf-8")
+    except ValueError:  # NaN / Infinity: not JSON for the C parser; the checks do not depend on them
+        return _py_validate_request(req)
+    err = ctypes.create_string_buffer(512)
+    rc = _TC_LIB.plasm_tool_validate_request(raw, len(raw), 0, err, len(err))
+    return err.value.decode("utf-8", "replace") if rc else None
+
+
 def _fast_lcp(a: str, b: str) -> int:
     """Return exact longest common prefix length of two strings."""
     n = min(len(a), len(b))
@@ -72,13 +679,11 @@ def _is_clean_ascii_boundary(text: str, pos: int) -> bool:
         return False
     if prev_ch.isdigit():
         return False
-    if prev_ch.isspace() and curr_ch.isspace():
-        return False
-    return True
+    return not (prev_ch.isspace() and curr_ch.isspace())
 
 
 class _PrefixEntry:
-    __slots__ = ("text", "ids", "anchors_c", "anchors_t", "head_sig")
+    __slots__ = ("anchors_c", "anchors_t", "head_sig", "ids", "text")
 
     def __init__(self, text: str, ids: list[int], anchors_c: list[int], anchors_t: list[int]):
         self.text = text
@@ -254,8 +859,7 @@ class IncrementalPrefixCache:
                                 and sp_end is not None
                                 and sp_j[0] == rel_c1
                                 and c0 + sp_end[1] <= safe_end
-                                and tail_ids[j : j + self.VERIFY_K]
-                                == best_entry.ids[tok1 : tok1 + self.VERIFY_K]
+                                and tail_ids[j : j + self.VERIFY_K] == best_entry.ids[tok1 : tok1 + self.VERIFY_K]
                             ):
                                 ids = best_entry.ids[:tok1] + tail_ids[j:]
                                 ac, at = self._merge_anchors(
@@ -471,7 +1075,7 @@ class BPETokenizer:
                 buf.extend(b)
         return buf.decode("utf-8", errors="replace")
 
-    def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="medium"):
+    def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="medium", extra=None):
         if self.chat_tpl is None:
             raise ValueError("Model directory has no chat_template.jinja or tokenizer_config.json chat_template")
         # Deserialize JSON string tool_call arguments if needed by chat template
@@ -492,7 +1096,8 @@ class BPETokenizer:
                     tcs.append(tcc)
                 mc["tool_calls"] = tcs
             norm_msgs.append(mc)
-        return self.chat_tpl.render(
+        kwargs = dict(extra or {})
+        kwargs.update(
             messages=norm_msgs,
             tools=tools,
             add_generation_prompt=add_generation_prompt,
@@ -500,6 +1105,7 @@ class BPETokenizer:
             bos_token=self.bos_token or "",
             eos_token=self.eos_token or "",
         )
+        return self.chat_tpl.render(**kwargs)
 
 
 class CheckpointTokenizer(BPETokenizer):
@@ -532,7 +1138,10 @@ class CheckpointTokenizer(BPETokenizer):
 
     def chat_ids(self, request):
         # A template may put a document marker before BOS. Never add another BOS.
-        options = {k: request[k] for k in ("tools", "reasoning_effort") if k in request}
+        options = dict(_template_kwargs(request))
+        options.update({k: request[k] for k in ("reasoning_effort",) if k in request})
+        if _tools_active(request):
+            options["tools"] = request["tools"]
         if self._rust_tok is not None:
             rendered = self.hf.apply_chat_template(
                 request.get("messages", []),
@@ -548,6 +1157,49 @@ class CheckpointTokenizer(BPETokenizer):
             return_dict=False,
             **options,
         )
+
+
+def _tools_active(req):
+    return bool(req.get("tools")) and req.get("tool_choice") != "none"
+
+
+def _template_kwargs(req):
+    """chat_template_kwargs plus a top-level enable_thinking (validate_tool_request rejects disagreements)."""
+    kw = dict(req.get("chat_template_kwargs") or {})
+    if req.get("enable_thinking") is not None:
+        kw["enable_thinking"] = req["enable_thinking"]
+    return kw
+
+
+def _special_id(tok, text):
+    tid = tok.added_special.get(text)
+    if tid is None:
+        tid = tok.vocab.get(text)
+    return -1 if tid is None else int(tid)
+
+
+def _chat_tool_parser(tok, req, prompt_ids):
+    """PlasmToolParser for one chat request: starts in reasoning when the prompt ends inside an open <think>."""
+    ids = {
+        "think": _special_id(tok, "<think>"),
+        "think_end": _special_id(tok, "</think>"),
+        "tool_call": _special_id(tok, "<tool_call>"),
+        "tool_call_end": _special_id(tok, "</tool_call>"),
+    }
+    open_think = False
+    for tid in reversed(prompt_ids[-4:]):
+        if tid == ids["think_end"] >= 0:
+            break
+        if tid == ids["think"] >= 0:
+            open_think = True
+            break
+    return make_tool_parser(
+        ids,
+        open_think,
+        _tools_active(req),
+        max_calls=1 if req.get("parallel_tool_calls") is False else 0,
+        tools=req.get("tools") if _tools_active(req) else None,
+    )
 
 
 class ProxyServer(ThreadingHTTPServer):
@@ -648,6 +1300,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
         ignore_eos = bool(req_obj.get("ignore_eos", False))
         temperature = float(req_obj.get("temperature", 0.0))
 
+        if is_chat:
+            if not isinstance(req_obj, dict):
+                self._send_json(400, {"error": "body must be a JSON object"})
+                return
+            tc_err = validate_tool_request(req_obj)
+            if tc_err:
+                self._send_json(400, {"error": tc_err})
+                return
+
         # Encode prompt -> BPE token IDs
         if req_obj.get("prompt_token_ids"):
             prompt_ids = [int(x) for x in req_obj["prompt_token_ids"]]
@@ -661,11 +1322,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
             try:
                 rendered = tok.render_chat(
                     req_obj.get("messages", []),
-                    tools=req_obj.get("tools"),
+                    tools=req_obj.get("tools") if _tools_active(req_obj) else None,
                     add_generation_prompt=req_obj.get("add_generation_prompt", True),
                     reasoning_effort=req_obj.get("reasoning_effort", "medium"),
+                    extra=_template_kwargs(req_obj),
                 )
-            except ValueError as e:
+            except (ValueError, TypeError, jinja2.TemplateError) as e:
                 self._send_json(400, {"error": str(e)})
                 return
             has_bos = bool(tok.bos_token and rendered.startswith(tok.bos_token))
@@ -727,6 +1389,29 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 comp_toks = 0
                 finish_reason = "length"
                 first_chunk = True
+                tp = _chat_tool_parser(tok, req_obj, prompt_ids) if is_chat else None
+
+                def chat_chunk(delta, finish=None):
+                    return {
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                    }
+
+                def send_parsed():
+                    r_d, c_d, calls = tp.take()
+                    if r_d:
+                        send_sse(_json_dumps_bytes(chat_chunk({"reasoning_content": r_d})))
+                    if c_d:
+                        send_sse(_json_dumps_bytes(chat_chunk({"content": c_d})))
+                    if calls:
+                        send_sse(_json_dumps_bytes(chat_chunk({"tool_calls": calls})))
+
+                if tp is not None:
+                    send_sse(_json_dumps_bytes(chat_chunk({"role": "assistant", "content": ""})))
+                    first_chunk = False
 
                 while True:
                     raw = resp.readline()
@@ -754,10 +1439,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             hit_eos = True
                             break
                         comp_toks += 1
-                        if tid not in tok.special_ids:
-                            b = tok.id_to_bytes.get(tid)
-                            if b:
-                                step_bytes.extend(b)
+                        b = b"" if tid in tok.special_ids else (tok.id_to_bytes.get(tid) or b"")
+                        if tp is not None:
+                            tp.feed(tid, b)
+                        elif b:
+                            step_bytes.extend(b)
+                    if tp is not None:
+                        send_parsed()
+                        if hit_eos:
+                            break
+                        continue
                     piece = utf8_dec.decode(bytes(step_bytes), final=hit_eos) if step_bytes or hit_eos else ""
                     if piece or first_chunk:
                         first_chunk = False
@@ -786,12 +1477,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if hit_eos:
                         break
 
-                tail = utf8_dec.decode(b"", final=True)
-                fin_choice = (
-                    {"index": 0, "delta": {"content": tail} if tail else {}, "finish_reason": finish_reason}
-                    if is_chat
-                    else {"index": 0, "text": tail, "finish_reason": finish_reason}
-                )
+                if tp is not None:
+                    tp.finish(finish_reason == "length")
+                    send_parsed()
+                    finish_reason = tp.finish_reason
+                    fin_choice = {"index": 0, "delta": {}, "finish_reason": finish_reason}
+                    if tp.truncated:
+                        fin_choice["truncated_tool_call"] = True
+                else:
+                    tail = utf8_dec.decode(b"", final=True)
+                    fin_choice = (
+                        {"index": 0, "delta": {"content": tail} if tail else {}, "finish_reason": finish_reason}
+                        if is_chat
+                        else {"index": 0, "text": tail, "finish_reason": finish_reason}
+                    )
                 fin_obj = {
                     "id": req_id,
                     "object": "chat.completion.chunk" if is_chat else "text_completion",
@@ -841,7 +1540,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     if hit_eos:
                         break
 
-                full_text = tok.decode_ids(gen_ids)
+                choice_extra = {}
+                if is_chat:
+                    tp = _chat_tool_parser(tok, req_obj, prompt_ids)
+                    for tid in gen_ids:
+                        tp.feed(tid, b"" if tid in tok.special_ids else (tok.id_to_bytes.get(tid) or b""))
+                    tp.finish(finish_reason == "length")
+                    reasoning, full_text, calls = tp.take()
+                    finish_reason = tp.finish_reason
+                    message = {"role": "assistant", "content": full_text if (full_text or not calls) else None}
+                    if reasoning:
+                        message["reasoning_content"] = reasoning
+                    if calls:
+                        message["tool_calls"] = calls
+                    if tp.truncated:
+                        choice_extra["truncated_tool_call"] = True
+                else:
+                    full_text = tok.decode_ids(gen_ids)
                 usage = {
                     "prompt_tokens": len(prompt_ids),
                     "completion_tokens": len(gen_ids),
@@ -855,13 +1570,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         "object": "chat.completion",
                         "created": created,
                         "model": model,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "message": {"role": "assistant", "content": full_text},
-                                "finish_reason": finish_reason,
-                            }
-                        ],
+                        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason, **choice_extra}],
                         "usage": usage,
                     }
                 else:
