@@ -79,11 +79,15 @@ PlasmJsonDoc *plasm_json_parse(const char *s, size_t n, char *err, size_t errn);
  * with more fails with *too_many = 1 (it never allocates more than the limit allows). */
 PlasmJsonDoc *plasm_json_parse_max(const char *s, size_t n, size_t max_values, int *too_many, char *err, size_t errn);
 PlasmJson *plasm_json_root(PlasmJsonDoc *d);
+/* the number of values in a parsed document (what plasm_json_parse_max counts against its limit) */
+size_t plasm_json_values(const PlasmJsonDoc *d);
 void plasm_json_free(PlasmJsonDoc *d);
 const PlasmJson *plasm_json_get(const PlasmJson *obj, const char *key); /* NULL if absent or not an object */
 int plasm_json_is_str(const PlasmJson *v, const char *s);
-/* Serialize. style 0: compact (",", ":"); style 1: Python json.dumps default (", ", ": "), as the chat
- * template's tojson filter writes it. Strings are written as raw UTF-8 (ensure_ascii = False). */
+/* Serialize. style 0: compact (",", ":"), numbers as given; style 1: Python json.dumps default (", ", ": "), as
+ * the chat template's tojson filter writes it, numbers as json.dumps writes what json.loads made of them
+ * (integers exact, other numbers as Python floats: 1e3 -> 1000.0, 1.00 -> 1.0). Strings are written as raw
+ * UTF-8 (ensure_ascii = False). */
 void plasm_json_write(PlasmBuf *b, const PlasmJson *v, int style);
 
 /* ---------------------------------------------------------------- request options */
@@ -154,6 +158,12 @@ void plasm_prompt_free(PlasmPrompt *p);
  * with a message in err. opts may be NULL; on success it receives the resolved options. */
 int plasm_render_qwen4_chat(const PlasmJson *body, PlasmPrompt *out, PlasmChatOptions *opts, char *err,
                             size_t errn);
+/* plasm_render_qwen4_chat with a JSON value budget for the documents it parses itself (string-encoded
+ * assistant tool call arguments): together they may hold at most json_budget values (SIZE_MAX = no limit);
+ * more is a 413 with a message in err, before the excess is allocated. A front passes what its body's value cap
+ * leaves (cap - plasm_json_values(body document)). */
+int plasm_render_qwen4_chat_max(const PlasmJson *body, PlasmPrompt *out, PlasmChatOptions *opts, size_t json_budget,
+                                char *err, size_t errn);
 /* ctypes entry point: the rendered string, malloc'd (free with plasm_tool_free); NULL with *status = 400
  * and a message in err on a bad request. */
 char *plasm_render_qwen4_chat_flat(const char *json, size_t n, int *status, char *err, size_t errn);

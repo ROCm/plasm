@@ -52,6 +52,7 @@ struct PlasmVocab {
     int32_t *special;    /* special cache: CONTROL / USER_DEFINED / UNKNOWN ids, longest text first */
     uint32_t nspecial;
     int32_t eos;
+    int eos_bad; /* tokenizer.ggml.eos_token_id present but not a 32-bit integer in [0, 2^31) */
     int32_t ctl[PLASM_CTL_N];
     size_t max_cover;
     uint64_t nmerge;
@@ -378,8 +379,18 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
             }
             r.i = save;
             rd_skip_value(&r, t, 0);
-        } else if (KEYIS("tokenizer.ggml.eos_token_id") && (t == 4 || t == 5)) {
-            v->eos = (int32_t)rd_u32(&r);
+        } else if (KEYIS("tokenizer.ggml.eos_token_id")) {
+            /* absent is fine (-1); present must be a UINT32 / INT32 id, checked before it is narrowed */
+            if (t == 4 || t == 5) {
+                uint32_t u = rd_u32(&r);
+                if (u > 0x7FFFFFFFu) /* UINT32 >= 2^31, or a negative INT32 */
+                    v->eos_bad = 1;
+                else
+                    v->eos = (int32_t)u;
+            } else {
+                v->eos_bad = 1;
+                rd_skip_value(&r, t, 0);
+            }
         } else if (t == 8 && KEYIS("tokenizer.ggml.model")) {
             v->model = rd_str(&r, &v->model_len);
         } else if (t == 8 && KEYIS("tokenizer.ggml.pre")) {
@@ -500,7 +511,7 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
         }
         int32_t ia = plasm_vocab_lookup(v, a, al), ib = plasm_vocab_lookup(v, b, bl);
         int32_t im = lookup2(v, a, al, b, bl);
-        if (ia < 0 || ib < 0 || im < 0)
+        if (!al || !bl || ia < 0 || ib < 0 || im < 0) /* both parts non-empty tokens, their join a token */
             continue;
         v->nmerge_used++;
         uint64_t key = ((uint64_t)(uint32_t)ia << 32) | (uint32_t)ib;
@@ -591,7 +602,8 @@ int plasm_vocab_check_qwen4(const PlasmVocab *v, char *err, size_t errn) {
         why = "no usable tokenizer.ggml.merges (no merge joins two tokens into a token)";
     else if (v->n > PLASM_QWEN4_N_VOCAB)
         why = "more tokens than the engine's 248320-token vocabulary";
-    else if (v->eos >= 0 && v->eos != PLASM_QWEN4_ENDOFTEXT && v->eos != plasm_qwen4_ctl_ids[PLASM_CTL_IM_END])
+    else if (v->eos_bad ||
+             (v->eos >= 0 && v->eos != PLASM_QWEN4_ENDOFTEXT && v->eos != plasm_qwen4_ctl_ids[PLASM_CTL_IM_END]))
         why = "tokenizer.ggml.eos_token_id is not a Qwen4 end token (<|endoftext|> 248044 or <|im_end|> 248046)";
     /* the ids the engine stops on and the template's control tokens must be exactly these texts */
     if (!why) {

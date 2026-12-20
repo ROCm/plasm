@@ -1465,10 +1465,10 @@ static int parse_common(const PlasmJson *body, Req *r, char *err, size_t errn) {
     return 0;
 }
 
-static int build_chat(const PlasmJson *body, Req *r, char *err, size_t errn) {
+static int build_chat(const PlasmJson *body, size_t json_left, Req *r, char *err, size_t errn) {
     PlasmPrompt p = {0};
     PlasmChatOptions o;
-    int rc = plasm_render_qwen4_chat(body, &p, &o, err, errn);
+    int rc = plasm_render_qwen4_chat_max(body, &p, &o, json_left, err, errn);
     if (rc)
         return rc;
     /* the prompt must leave room for one output token: stop tokenizing as soon as it cannot */
@@ -1576,7 +1576,9 @@ static void handle_completion(Conn *c, int chat, const char *body, size_t blen, 
     for (int i = 0; i < 24; i++)
         r->id[k + i] = hx[((i < 16 ? a >> (4 * i) : b2 >> (4 * (i - 16)))) & 15];
     r->id[k + 24] = 0;
-    int rc = chat ? build_chat(root, r, err, sizeof(err)) : build_completion(root, r, err, sizeof(err));
+    /* string-encoded tool call arguments are parsed again: they share what is left of the value cap (a 413) */
+    size_t json_left = max_values - plasm_json_values(d);
+    int rc = chat ? build_chat(root, json_left, r, err, sizeof(err)) : build_completion(root, r, err, sizeof(err));
     if (!rc)
         rc = parse_common(root, r, err, sizeof(err));
     plasm_json_free(d);

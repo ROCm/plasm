@@ -134,8 +134,8 @@ NOSP       = $(subst $(EMPTY) $(EMPTY),,$(1))
 FORTIFY   := __memcpy_chk|__memmove_chk|__memset_chk|__snprintf_chk|__vsnprintf_chk|__stack_chk_fail
 # tool_call.o / qwen4_tokenizer.o: memory, strings, formatting, and file mapping (the GGUF vocabulary).
 TOOL_LIBC := $(call NOSP,abort|calloc|free|malloc|realloc|qsort|memchr|memcmp|memcpy|memmove|memset|strcmp|strlen|strncmp|\
-             strstr|snprintf|vsnprintf|fwrite|stderr|open|open64|close|fstat|fstat64|stat|stat64|mmap|mmap64|munmap|\
-             opendir|readdir|readdir64|closedir|__errno_location|$(FORTIFY))
+             strstr|strtod|snprintf|vsnprintf|fwrite|stderr|open|open64|close|fstat|fstat64|stat|stat64|mmap|mmap64|\
+             munmap|opendir|readdir|readdir64|closedir|__errno_location|$(FORTIFY))
 # plasm_openai_serve.o: no libc network or socket IO at all (sockets and epoll are http_epoll.o's raw syscalls);
 # only the engine child process (fork, pipe2, dup2, execv, waitpid, kill), time, randomness and strings.
 SERVE_LIBC := $(call NOSP,_exit|abort|calloc|free|malloc|realloc|clock_gettime|time|gmtime_r|strftime|nanosleep|close|dup2|\

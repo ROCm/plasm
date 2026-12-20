@@ -253,6 +253,7 @@ typedef struct ArenaBlk {
 struct PlasmJsonDoc {
     ArenaBlk *blk;
     PlasmJson *root;
+    size_t values; /* values parsed (scalars, arrays and objects) */
 };
 
 static void *arena_alloc(PlasmJsonDoc *d, size_t n) {
@@ -588,7 +589,7 @@ static PlasmJson *jp_value(JP *p) {
         jp_fail(p, "unexpected end");
         return NULL;
     }
-    if (p->max_values && ++p->values > p->max_values) {
+    if (++p->values > p->max_values && p->max_values) {
         if (!p->failed && p->err && p->errn)
             snprintf(p->err, p->errn, "the request has more than %zu JSON values", p->max_values);
         p->failed = p->too_many = 1;
@@ -656,8 +657,11 @@ PlasmJsonDoc *plasm_json_parse_max(const char *s, size_t n, size_t max_values, i
         return NULL;
     }
     d->root = v;
+    d->values = p.values;
     return d;
 }
+
+size_t plasm_json_values(const PlasmJsonDoc *d) { return d ? d->values : 0; }
 
 PlasmJson *plasm_json_root(PlasmJsonDoc *d) { return d ? d->root : NULL; }
 
@@ -687,6 +691,74 @@ int plasm_json_is_str(const PlasmJson *v, const char *s) {
     return v && v->type == PLASM_JSON_STRING && v->len == strlen(s) && memcmp(v->str, s, v->len) == 0;
 }
 
+/* A JSON number as Python's json.dumps writes it after json.loads (style 1, the template's view): integers
+   keep their exact digits ("-0" is 0), anything with a fraction or exponent is a float written as repr() does
+   (shortest round-trip digits, fixed notation for exponents in [-4, 16), ".0" on whole values, Infinity past
+   the double range): 1e3 -> 1000.0, 1.00 -> 1.0, 1E-5 -> 1e-05. */
+static void py_number(PlasmBuf *b, const char *s, size_t n) {
+    if (!memchr(s, '.', n) && !memchr(s, 'e', n) && !memchr(s, 'E', n)) {
+        if (n == 2 && s[0] == '-' && s[1] == '0')
+            plasm_buf_putc(b, '0');
+        else
+            plasm_buf_put(b, s, n);
+        return;
+    }
+    double d = strtod(s, NULL); /* s is a NUL-terminated JSON number; out of range: +-HUGE_VAL or 0 */
+    int neg = s[0] == '-';
+    if (d > 1.7976931348623157e308 || d < -1.7976931348623157e308) {
+        plasm_buf_puts(b, neg ? "-Infinity" : "Infinity");
+        return;
+    }
+    /* shortest %.*e that reads back as d */
+    char e[40];
+    for (int prec = 0; prec <= 16; prec++) {
+        snprintf(e, sizeof(e), "%.*e", prec, d);
+        if (strtod(e, NULL) == d)
+            break;
+    }
+    /* e: [-]D[.DDD]e[+-]XX */
+    const char *q = e + (e[0] == '-');
+    char dig[24];
+    int nd = 0;
+    for (; *q && *q != 'e'; q++)
+        if (*q != '.')
+            dig[nd++] = *q;
+    int x = 0, xneg = q[1] == '-';
+    for (q += 2; *q >= '0' && *q <= '9'; q++)
+        x = x * 10 + (*q - '0');
+    if (xneg)
+        x = -x;
+    while (nd > 1 && dig[nd - 1] == '0')
+        nd--;
+    if (neg)
+        plasm_buf_putc(b, '-');
+    if (x >= -4 && x < 16) {
+        if (x >= 0) {
+            for (int i = 0; i <= x; i++)
+                plasm_buf_putc(b, i < nd ? dig[i] : '0');
+            plasm_buf_putc(b, '.');
+            if (nd > x + 1)
+                plasm_buf_put(b, dig + x + 1, (size_t)(nd - x - 1));
+            else
+                plasm_buf_putc(b, '0');
+        } else {
+            plasm_buf_puts(b, "0.");
+            for (int i = 0; i < -x - 1; i++)
+                plasm_buf_putc(b, '0');
+            plasm_buf_put(b, dig, (size_t)nd);
+        }
+    } else {
+        plasm_buf_putc(b, dig[0]);
+        if (nd > 1) {
+            plasm_buf_putc(b, '.');
+            plasm_buf_put(b, dig + 1, (size_t)(nd - 1));
+        }
+        char xs[16];
+        snprintf(xs, sizeof(xs), "e%c%02d", x < 0 ? '-' : '+', x < 0 ? -x : x);
+        plasm_buf_puts(b, xs);
+    }
+}
+
 static void json_write(PlasmBuf *b, const PlasmJson *v, int style, int ascii) {
     const char *comma = style ? ", " : ",";
     const char *colon = style ? ": " : ":";
@@ -694,7 +766,12 @@ static void json_write(PlasmBuf *b, const PlasmJson *v, int style, int ascii) {
     case PLASM_JSON_NULL: plasm_buf_puts(b, "null"); break;
     case PLASM_JSON_TRUE: plasm_buf_puts(b, "true"); break;
     case PLASM_JSON_FALSE: plasm_buf_puts(b, "false"); break;
-    case PLASM_JSON_NUMBER: plasm_buf_put(b, v->str, v->len); break;
+    case PLASM_JSON_NUMBER:
+        if (style)
+            py_number(b, v->str, v->len);
+        else
+            plasm_buf_put(b, v->str, v->len);
+        break;
     case PLASM_JSON_STRING: plasm_buf_json_str(b, v->str, v->len, ascii); break;
     case PLASM_JSON_ARRAY:
         plasm_buf_putc(b, '[');
@@ -1093,10 +1170,18 @@ static const char TOOLS_TAIL[] =
     "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
     "</parameter>\n</function>\n</tool_call>";
 
+/* as the Qwen4 template: a {"type": "function", "function": ...} spec as given; a spec with "function" but no
+   (or a null) "type" as {"type": "function", "function": <its function>} (other keys dropped); a bare
+   function object wrapped */
 static void render_tool_def(PlasmPrompt *p, const PlasmJson *t, PlasmBuf *tmp) {
     tmp->n = 0;
-    if (plasm_json_get(t, "function")) {
+    const PlasmJson *f = plasm_json_get(t, "function");
+    if (f && plasm_json_is_str(plasm_json_get(t, "type"), "function")) {
         plasm_json_write(tmp, t, 1);
+    } else if (f) {
+        plasm_buf_puts(tmp, "{\"type\": \"function\", \"function\": ");
+        plasm_json_write(tmp, f, 1);
+        plasm_buf_putc(tmp, '}');
     } else { /* a bare function object: wrap it */
         plasm_buf_puts(tmp, "{\"type\": \"function\", \"function\": ");
         plasm_json_write(tmp, t, 1);
@@ -1107,8 +1192,8 @@ static void render_tool_def(PlasmPrompt *p, const PlasmJson *t, PlasmBuf *tmp) {
 }
 
 /* keep_reasoning = 0: preserve_thinking is false and the turn is before the last user turn */
-static int render_assistant(PlasmPrompt *p, const PlasmJson *m, int keep_reasoning, PlasmBuf *tmp, char *err,
-                            size_t errn) {
+static int render_assistant(PlasmPrompt *p, const PlasmJson *m, int keep_reasoning, size_t *budget, PlasmBuf *tmp,
+                            char *err, size_t errn) {
     ctl(p, PLASM_CTL_IM_START);
     tpl(p, "assistant\n");
     ctl(p, PLASM_CTL_THINK);
@@ -1153,7 +1238,21 @@ static int render_assistant(PlasmPrompt *p, const PlasmJson *m, int keep_reasoni
                 size_t al = a->len;
                 strip(&as, &al);
                 if (al) {
-                    ad = plasm_json_parse(as, al, NULL, 0);
+                    /* one budget for every embedded document: string-encoded arguments must not get around the
+                       request's JSON value cap (*budget values left; SIZE_MAX = no cap) */
+                    int too_many = 0;
+                    if (*budget == 0) {
+                        too_many = 1;
+                    } else {
+                        ad = plasm_json_parse_max(as, al, *budget == SIZE_MAX ? 0 : *budget, &too_many, NULL, 0);
+                        if (ad && *budget != SIZE_MAX)
+                            *budget -= ad->values;
+                    }
+                    if (too_many) {
+                        if (err && errn)
+                            snprintf(err, errn, "the request has too many JSON values (tool call arguments included)");
+                        return 413;
+                    }
                     a = ad ? plasm_json_root(ad) : NULL;
                     if (!a || a->type != PLASM_JSON_OBJECT) {
                         plasm_json_free(ad);
@@ -1293,6 +1392,11 @@ keep:
 
 int plasm_render_qwen4_chat(const PlasmJson *body, PlasmPrompt *out, PlasmChatOptions *opts, char *err,
                             size_t errn) {
+    return plasm_render_qwen4_chat_max(body, out, opts, SIZE_MAX, err, errn);
+}
+
+int plasm_render_qwen4_chat_max(const PlasmJson *body, PlasmPrompt *out, PlasmChatOptions *opts, size_t json_budget,
+                                char *err, size_t errn) {
     PlasmChatOptions o;
     int rc = plasm_chat_resolve_options(body, &o, 1, err, errn);
     if (rc)
@@ -1358,8 +1462,8 @@ int plasm_render_qwen4_chat(const PlasmJson *body, PlasmPrompt *out, PlasmChatOp
         else if (role_is(m, "user"))
             rc = render_simple(&p, "user", m, 0, &tmp, err, errn);
         else
-            rc = render_assistant(&p, m, o.preserve_thinking || last_user == (size_t)-1 || i > last_user, &tmp,
-                                  err, errn);
+            rc = render_assistant(&p, m, o.preserve_thinking || last_user == (size_t)-1 || i > last_user,
+                                  &json_budget, &tmp, err, errn);
         i++;
     }
     free(order);

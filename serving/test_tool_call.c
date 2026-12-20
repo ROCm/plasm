@@ -2,10 +2,13 @@
  * serving/test_tool_call.c - CPU unit tests for serving/tool_call.c (JSON DOM, request options, Qwen4 chat
  * template, streaming tool-call / reasoning parser). Run by `make -C serving test`.
  */
+#define _POSIX_C_SOURCE 200809L /* mkstemp */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include "qwen4_tokenizer.h"
 #include "tool_call.h"
 
 static int g_fail, g_checks;
@@ -109,7 +112,7 @@ static void test_json(void) {
                    "\"s\":\"x\xc3\xa9\xf0\x9f\x98\x80\\n\\\"\",\"a\":7}");
     b.n = 0;
     plasm_json_write(&b, plasm_json_get(r, "b"), 1);
-    CHECK_STR(b.p, "[1.50, -0, 2e+400, true, false, null]");
+    CHECK_STR(b.p, "[1.5, 0, Infinity, true, false, null]"); /* style 1: numbers as json.dumps(json.loads(...)) */
     b.n = 0;
     const PlasmJson *s = plasm_json_get(r, "s");
     plasm_buf_json_str(&b, s->str, s->len, 1);
@@ -872,6 +875,212 @@ static void test_review_render(void) {
     plasm_buf_free(&b);
 }
 
+/* a tool spec with "function" but no (or a null) type renders as the Qwen4 template writes it: {"type":
+   "function", "function": <its function>} (other keys dropped), the same as the full spec */
+static void test_tool_type_default(void) {
+    static const char *const specs[] = {
+        "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"parameters\":{\"x\":1.50}}}",
+        "{\"function\":{\"name\":\"f\",\"parameters\":{\"x\":1.5}}}",
+        "{\"type\":null,\"function\":{\"name\":\"f\",\"parameters\":{\"x\":15e-1}},\"extra\":1}",
+        "{\"name\":\"f\",\"parameters\":{\"x\":1.5}}",
+    };
+    char *first = NULL;
+    for (size_t k = 0; k < sizeof(specs) / sizeof(specs[0]); k++) {
+        char body[512], err[512];
+        snprintf(body, sizeof(body), "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"}],\"tools\":[%s]}", specs[k]);
+        int st = 0;
+        char *s = render(body, &st, err);
+        CHECK(s && st == 0);
+        if (!s)
+            continue;
+        CHECK(strstr(s, "{\"type\": \"function\", \"function\": {\"name\": \"f\", \"parameters\": {\"x\": 1.5}}}\n"));
+        if (!first)
+            first = s;
+        else {
+            CHECK_STR(s, first);
+            plasm_tool_free(s);
+        }
+    }
+    plasm_tool_free(first);
+}
+
+/* ---------------------------------------------------------------- review 3: JSON budget, GGUF metadata */
+
+/* string-encoded assistant arguments share one JSON value budget: an embedded document past it is a 413 before
+   its excess is allocated, and the budget is cumulative over every call */
+static void test_json_budget(void) {
+    PlasmBuf b = {0};
+    char err[512];
+    for (int round = 0; round < 3; round++) {
+        size_t n_elems = round == 0 ? 65537 : 100; /* round 1: fits; round 2: two calls, 100 + 100 > 150 */
+        size_t budget = round == 0 ? 65536 : round == 1 ? 1000 : 150;
+        b.n = 0;
+        plasm_buf_puts(&b, "{\"messages\":[{\"role\":\"user\",\"content\":\"x\"},{\"role\":\"assistant\","
+                           "\"content\":\"\",\"tool_calls\":[");
+        for (int k = 0; k < (round == 2 ? 2 : 1); k++) {
+            plasm_buf_puts(&b, k ? "," : "");
+            plasm_buf_puts(&b, "{\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{\\\"a\\\":[");
+            for (size_t i = 0; i < n_elems; i++)
+                plasm_buf_puts(&b, i ? ",0" : "0");
+            plasm_buf_puts(&b, "]}\"}}");
+        }
+        plasm_buf_puts(&b, "]}]}");
+        PlasmJsonDoc *d = plasm_json_parse(b.p, b.n, err, sizeof(err));
+        CHECK(d != NULL);
+        PlasmPrompt p = {0};
+        int rc = plasm_render_qwen4_chat_max(plasm_json_root(d), &p, NULL, budget, err, sizeof(err));
+        CHECK(rc == (round == 1 ? 0 : 413));
+        if (rc == 413)
+            CHECK(strstr(err, "too many JSON values") != NULL);
+        /* no budget: the same document renders (the cap is the front's) */
+        PlasmPrompt q = {0};
+        CHECK(plasm_render_qwen4_chat(plasm_json_root(d), &q, NULL, err, sizeof(err)) == 0);
+        plasm_prompt_free(&p);
+        plasm_prompt_free(&q);
+        plasm_json_free(d);
+    }
+    /* a zero budget refuses any non-empty argument string; object arguments are not parsed again */
+    const char *obj = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\","
+                      "\"function\":{\"name\":\"f\",\"arguments\":{\"a\":1}}}]}]}";
+    const char *str = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"type\":\"function\","
+                      "\"function\":{\"name\":\"f\",\"arguments\":\"{}\"}}]}]}";
+    for (int k = 0; k < 2; k++) {
+        const char *j = k ? str : obj;
+        PlasmJsonDoc *d = plasm_json_parse(j, strlen(j), err, sizeof(err));
+        PlasmPrompt p = {0};
+        CHECK(d && plasm_render_qwen4_chat_max(plasm_json_root(d), &p, NULL, 0, err, sizeof(err)) == (k ? 413 : 0));
+        plasm_prompt_free(&p);
+        plasm_json_free(d);
+    }
+    /* plasm_json_values counts every value */
+    PlasmJsonDoc *d = plasm_json_parse("{\"a\":[1,2,{\"b\":null}]}", strlen("{\"a\":[1,2,{\"b\":null}]}"), err, sizeof(err));
+    CHECK(d && plasm_json_values(d) == 6);
+    plasm_json_free(d);
+    plasm_buf_free(&b);
+}
+
+static void gg_str(PlasmBuf *b, const char *s, size_t n) {
+    uint64_t l = n;
+    plasm_buf_put(b, (const char *)&l, 8);
+    plasm_buf_put(b, s, n);
+}
+static void gg_u32(PlasmBuf *b, uint32_t v) { plasm_buf_put(b, (const char *)&v, 4); }
+static void gg_u64(PlasmBuf *b, uint64_t v) { plasm_buf_put(b, (const char *)&v, 8); }
+
+/* eos_type: 0 = absent, else the GGUF value type (4 UINT32, 5 INT32, 6 FLOAT32, 10 UINT64) with raw bits eos */
+static PlasmVocab *gguf_vocab(const char *merge, uint32_t eos_type, uint64_t eos, char *err, size_t errn) {
+    /* the 256 GPT-2 byte tokens, then "hi" and an empty token */
+    enum { NT = 258 };
+    char toks[NT][4];
+    size_t tl[NT];
+    unsigned extra = 0;
+    for (unsigned c = 0; c < 256; c++) {
+        unsigned cp = ((c >= 33 && c <= 126) || (c >= 161 && c <= 172) || c >= 174) ? c : 256 + extra++;
+        if (cp < 0x80) {
+            toks[c][0] = (char)cp;
+            tl[c] = 1;
+        } else {
+            toks[c][0] = (char)(0xC0 | (cp >> 6));
+            toks[c][1] = (char)(0x80 | (cp & 0x3F));
+            tl[c] = 2;
+        }
+    }
+    memcpy(toks[256], "hi", 2);
+    tl[256] = 2;
+    tl[257] = 0;
+    PlasmBuf b = {0};
+    plasm_buf_put(&b, "GGUF", 4);
+    gg_u32(&b, 3);
+    gg_u64(&b, 0);
+    gg_u64(&b, eos_type ? 6 : 5);
+    gg_str(&b, "tokenizer.ggml.model", 20);
+    gg_u32(&b, 8);
+    gg_str(&b, "gpt2", 4);
+    gg_str(&b, "tokenizer.ggml.pre", 18);
+    gg_u32(&b, 8);
+    gg_str(&b, "qwen4", 5);
+    gg_str(&b, "tokenizer.ggml.tokens", 21);
+    gg_u32(&b, 9);
+    gg_u32(&b, 8);
+    gg_u64(&b, NT);
+    for (int i = 0; i < NT; i++)
+        gg_str(&b, toks[i], tl[i]);
+    gg_str(&b, "tokenizer.ggml.token_type", 25);
+    gg_u32(&b, 9);
+    gg_u32(&b, 5);
+    gg_u64(&b, NT);
+    for (int i = 0; i < NT; i++)
+        gg_u32(&b, i < 256 ? 6 : 1); /* BYTE, NORMAL */
+    gg_str(&b, "tokenizer.ggml.merges", 21);
+    gg_u32(&b, 9);
+    gg_u32(&b, 8);
+    gg_u64(&b, 1);
+    gg_str(&b, merge, strlen(merge));
+    if (eos_type) {
+        gg_str(&b, "tokenizer.ggml.eos_token_id", 27);
+        gg_u32(&b, eos_type);
+        if (eos_type == 10)
+            gg_u64(&b, eos);
+        else
+            gg_u32(&b, (uint32_t)eos);
+    }
+    char path[] = "/tmp/plasm_test_vocab_XXXXXX";
+    int fd = mkstemp(path);
+    PlasmVocab *v = NULL;
+    if (fd >= 0) {
+        ssize_t w = write(fd, b.p, b.n);
+        close(fd);
+        if (w == (ssize_t)b.n)
+            v = plasm_vocab_load(path, err, errn);
+        unlink(path);
+    }
+    plasm_buf_free(&b);
+    return v;
+}
+
+/* the metadata the vocabulary check rejects before it looks at the control tokens (the small vocabulary here
+   always fails that later check, with a message about <|endoftext|>) */
+static void test_gguf_metadata(void) {
+    float f65 = 65.0f;
+    uint32_t f65_bits;
+    memcpy(&f65_bits, &f65, 4);
+    static const struct {
+        const char *merge;
+        uint32_t type;
+        uint64_t eos;
+        const char *want; /* in the check's error */
+    } cases[] = {
+        {"h i", 0, 0, "<|endoftext|>"},                 /* absent EOS metadata is fine */
+        {"h i", 4, 248046, "<|endoftext|>"},            /* UINT32 <|im_end|> */
+        {"h i", 5, 248044, "<|endoftext|>"},            /* INT32 <|endoftext|> */
+        {"h i", 4, 0x80000000u, "eos_token_id"},        /* high bit: negative once narrowed */
+        {"h i", 4, 0xffffffffu, "eos_token_id"},        /* -1 once narrowed: looked absent */
+        {"h i", 5, (uint32_t)-3, "eos_token_id"},       /* negative INT32 */
+        {"h i", 6, 0, "eos_token_id"},                  /* FLOAT32 (bits set below) */
+        {"h i", 10, 65, "eos_token_id"},                /* UINT64 */
+        {"h i", 10, 248046, "eos_token_id"},            /* UINT64, even with a valid value */
+        {"h", 4, 248046, "no usable tokenizer.ggml.merges"},  /* "h" + "" (an empty token): not a usable merge */
+        {" i", 4, 248046, "no usable tokenizer.ggml.merges"}, /* "" + "i" */
+    };
+    for (size_t k = 0; k < sizeof(cases) / sizeof(cases[0]); k++) {
+        char err[512] = "";
+        uint64_t eos = cases[k].type == 6 ? f65_bits : cases[k].eos;
+        PlasmVocab *v = gguf_vocab(cases[k].merge, cases[k].type, eos, err, sizeof(err));
+        CHECK(v != NULL);
+        if (!v) {
+            fprintf(stderr, "  case %zu: %s\n", k, err);
+            continue;
+        }
+        err[0] = 0;
+        CHECK(plasm_vocab_check_qwen4(v, err, sizeof(err)) == -1);
+        if (!strstr(err, cases[k].want)) {
+            fprintf(stderr, "  case %zu: [%s] lacks [%s]\n", k, err, cases[k].want);
+            CHECK(0);
+        }
+        plasm_vocab_free(v);
+    }
+}
+
 int main(void) {
     test_json();
     test_options();
@@ -882,6 +1091,9 @@ int main(void) {
     test_malformed_calls();
     test_review_options();
     test_review_render();
+    test_json_budget();
+    test_tool_type_default();
+    test_gguf_metadata();
     if (g_fail) {
         fprintf(stderr, "test_tool_call: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;
