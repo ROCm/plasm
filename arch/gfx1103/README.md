@@ -78,13 +78,22 @@ python3 -I arch/gfx1103/tools/serve/plasm_openai.py --engine $E \
 
 Verified on a Radeon 780M (gfx1103, 12 CU, Linux 7.3.4, AMD LLVM 22.0.0git, nasm 3.00),
 2026-12-20: P1 with the ROCr reference; `test_unit` 6/6; QSA GPU tests; prefill harness and
-`pf_gpu` 58/58 with planted failures; end-to-end CLI and serve. Sustained 256-token runs
-(chunked prefill, `PF_C=512`, `MAX_SEQ=32764`): plasm 29.4 tok/s decode (MTP 133/369);
-llama.cpp master `80d05b1` on Vulkan 18.4-19.3 tok/s decode, ~326 tok/s pp (its `--spec-type
-draft-mtp` path fails compute on this chip+backend, so it ran without MTP); lemonade's pinned
-llama.cpp with the production flag set incl. MTP: 22.9-24.4 tok/s. So plasm decodes ~20-55%
-faster than the llama.cpp baselines on the same weights, while batch prefill stays llama's
-strength. `p3` parity against both llama.cpp v1.1.1 and master: exact prefixes (2-42 tokens,
+`pf_gpu` 58/58 with planted failures; end-to-end CLI and serve. Decode is MTP-acceptance
+bound, so the sustained rate depends on content: ~29 tok/s on free-form prose, ~41 tok/s on
+code-like continuations, ~52 tok/s on short factual answers (256 new tokens, 4K and 16K
+prompts, `tests/ctx/timed_serve.py`). Baselines on the same weights: llama.cpp master
+`80d05b1` Vulkan 18.4-19.3 tok/s decode, ~326 tok/s pp (its `--spec-type draft-mtp` path
+fails compute on this chip+backend, so it ran plain); lemonade's pinned build with the
+production flags incl. MTP: 22.9-24.4 tok/s decode, ~286 pp. Plasm wins decode by 25-70%
+depending on content; batch prefill stays llama's strength.
+
+The tuning sweep (PF_C 128/256/512, `PF_GEMV=1`, `QSA_LEGACY=1`, 4K/16K corpora) kept every
+gfx1100 default: PF_C=512 is best (16K prefill 281 tok/s vs 245-263 at PF_C<=256), QSA beats
+the dense-attention path even under 2K (52.2 vs 47.4 tok/s), GEMV prefill is 7x slower.
+`MTP_K=1/2` are not options here: the translated kernel set is `qwen4_mtp3`-only and the
+engine hangs on the first decode step (`KFD SYNC TIMEOUT`, `0xE022`) with other K.
+
+`p3` parity against both llama.cpp v1.1.1 and master: exact prefixes (2-42 tokens,
 one full 7/7), then Plasm takes llama's second choice at near ties - the family's known limit.
 
 - Greedy ids follow the same known limit as the other gfx11 ports: an exact prefix (7–30 tokens
