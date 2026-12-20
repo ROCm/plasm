@@ -671,7 +671,7 @@ int plasm_json_is_str(const PlasmJson *v, const char *s) {
     return v && v->type == PLASM_JSON_STRING && v->len == strlen(s) && memcmp(v->str, s, v->len) == 0;
 }
 
-void plasm_json_write(PlasmBuf *b, const PlasmJson *v, int style) {
+static void json_write(PlasmBuf *b, const PlasmJson *v, int style, int ascii) {
     const char *comma = style ? ", " : ",";
     const char *colon = style ? ": " : ":";
     switch (v->type) {
@@ -679,13 +679,13 @@ void plasm_json_write(PlasmBuf *b, const PlasmJson *v, int style) {
     case PLASM_JSON_TRUE: plasm_buf_puts(b, "true"); break;
     case PLASM_JSON_FALSE: plasm_buf_puts(b, "false"); break;
     case PLASM_JSON_NUMBER: plasm_buf_put(b, v->str, v->len); break;
-    case PLASM_JSON_STRING: plasm_buf_json_str(b, v->str, v->len, 0); break;
+    case PLASM_JSON_STRING: plasm_buf_json_str(b, v->str, v->len, ascii); break;
     case PLASM_JSON_ARRAY:
         plasm_buf_putc(b, '[');
         for (size_t i = 0; i < v->n; i++) {
             if (i)
                 plasm_buf_puts(b, comma);
-            plasm_json_write(b, v->items[i], style);
+            json_write(b, v->items[i], style, ascii);
         }
         plasm_buf_putc(b, ']');
         break;
@@ -694,18 +694,80 @@ void plasm_json_write(PlasmBuf *b, const PlasmJson *v, int style) {
         for (size_t i = 0; i < v->n; i++) {
             if (i)
                 plasm_buf_puts(b, comma);
-            plasm_buf_json_str(b, v->keys[i], v->key_lens[i], 0);
+            plasm_buf_json_str(b, v->keys[i], v->key_lens[i], ascii);
             plasm_buf_puts(b, colon);
-            plasm_json_write(b, v->items[i], style);
+            json_write(b, v->items[i], style, ascii);
         }
         plasm_buf_putc(b, '}');
         break;
     }
 }
 
+void plasm_json_write(PlasmBuf *b, const PlasmJson *v, int style) { json_write(b, v, style, 0); }
+
+/* ============================================================================ names, UTF-8 */
+
+int plasm_tool_name_valid(const char *s, size_t n) {
+    if (!s || !n)
+        return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c < 0x20 || c == 0x7F || c == '<' || c == '>')
+            return 0;
+    }
+    return 1;
+}
+
+size_t plasm_utf8_prefix(const char *s, size_t n, size_t max) {
+    if (n <= max)
+        return n;
+    size_t k = max;
+    while (k > 0 && ((unsigned char)s[k] & 0xC0) == 0x80)
+        k--;
+    return k;
+}
+
+/* Python str.isspace(): what str.strip() and the template's trim filter remove */
+static int py_space(uint32_t c) {
+    return (c >= 0x09 && c <= 0x0D) || (c >= 0x1C && c <= 0x20) || c == 0x85 || c == 0xA0 || c == 0x1680 ||
+           (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000;
+}
+
+/* str.strip() on valid UTF-8 */
+static void py_strip(const char **s, size_t *n) {
+    const unsigned char *u = (const unsigned char *)*s;
+    size_t a = 0, e = *n;
+    while (a < e) {
+        uint32_t cp;
+        size_t l = utf8_dec(u + a, e - a, &cp);
+        if (!l || !py_space(cp))
+            break;
+        a += l;
+    }
+    while (e > a) {
+        size_t st = e - 1;
+        while (st > a && (u[st] & 0xC0) == 0x80 && e - st < 4)
+            st--;
+        uint32_t cp;
+        size_t l = utf8_dec(u + st, e - st, &cp);
+        if (l != e - st || !py_space(cp))
+            break;
+        e = st;
+    }
+    *s += a;
+    *n = e - a;
+}
+
 /* ============================================================================ request options */
 
 const char *const plasm_effort_names[4] = {"off", "low", "high", "xhigh"};
+const char *const plasm_template_kwargs[] = {"enable_thinking", "reasoning_effort", "preserve_thinking", NULL};
+
+/* length up to the first NUL (for %.*s of a string that may hold NUL bytes) */
+static size_t zlen(const char *s, size_t n) {
+    const char *z = memchr(s, 0, n);
+    return z ? (size_t)(z - s) : n;
+}
 
 static int fail400(char *err, size_t errn, const char *msg) {
     if (err && errn)
@@ -764,12 +826,29 @@ static int pick_field(const PlasmJson *body, const char *key, const PlasmJson **
 
 int plasm_chat_resolve_options(const PlasmJson *body, PlasmChatOptions *o, int check_effort, char *err,
                                size_t errn) {
-    PlasmChatOptions r = {PLASM_EFFORT_OFF, 0, 1};
+    PlasmChatOptions r = {PLASM_EFFORT_OFF, 0, 1, 1};
     if (!body || body->type != PLASM_JSON_OBJECT)
         return fail400(err, errn, "body must be a JSON object");
     const PlasmJson *kw = plasm_json_get(body, "chat_template_kwargs");
     if (!is_nullish(kw) && kw->type != PLASM_JSON_OBJECT)
         return fail400(err, errn, "chat_template_kwargs must be an object");
+    /* chat_template_kwargs reach the template (and, in the proxy, apply_chat_template): only the model options */
+    for (size_t i = 0; kw && kw->type == PLASM_JSON_OBJECT && i < kw->n; i++) {
+        int ok = 0;
+        for (size_t k = 0; plasm_template_kwargs[k]; k++)
+            if (kw->key_lens[i] == strlen(plasm_template_kwargs[k]) &&
+                !memcmp(kw->keys[i], plasm_template_kwargs[k], kw->key_lens[i]))
+                ok = 1;
+        if (!ok) {
+            if (err && errn)
+                snprintf(err, errn,
+                         "chat_template_kwargs.%.*s is not supported; allowed keys: enable_thinking, "
+                         "reasoning_effort, preserve_thinking",
+                         (int)plasm_utf8_prefix(kw->keys[i], zlen(kw->keys[i], kw->key_lens[i]), 64),
+                         kw->keys[i]);
+            return 400;
+        }
+    }
 
     /* tools */
     size_t ntools = 0;
@@ -790,6 +869,8 @@ int plasm_chat_resolve_options(const PlasmJson *body, PlasmChatOptions *o, int c
             const PlasmJson *nm = plasm_json_get(f, "name");
             if (!nm || nm->type != PLASM_JSON_STRING || nm->len == 0)
                 return fail400(err, errn, "each tool function needs a non-empty \"name\"");
+            if (!plasm_tool_name_valid(nm->str, nm->len))
+                return fail400(err, errn, "tool function names must not contain control characters, '<' or '>'");
             const PlasmJson *pa = plasm_json_get(f, "parameters");
             if (!is_nullish(pa) && pa->type != PLASM_JSON_OBJECT)
                 return fail400(err, errn, "tool function \"parameters\" must be a JSON Schema object");
@@ -866,6 +947,13 @@ int plasm_chat_resolve_options(const PlasmJson *body, PlasmChatOptions *o, int c
             eff = PLASM_EFFORT_HIGH;
     }
     r.effort = eff < 0 ? PLASM_EFFORT_OFF : eff;
+    const PlasmJson *pt = NULL;
+    rc = pick_field(body, "preserve_thinking", &pt, err, errn);
+    if (rc)
+        return rc;
+    if (pt && pt->type != PLASM_JSON_TRUE && pt->type != PLASM_JSON_FALSE)
+        return fail400(err, errn, "preserve_thinking must be a boolean");
+    r.preserve_thinking = !pt || pt->type == PLASM_JSON_TRUE;
     if (o)
         *o = r;
     return 0;
@@ -877,6 +965,23 @@ int plasm_tool_validate_request(const char *json, size_t n, int check_effort, ch
         return 400;
     int rc = plasm_chat_resolve_options(plasm_json_root(d), NULL, check_effort, err, errn);
     plasm_json_free(d);
+    return rc;
+}
+
+int plasm_tool_request_options(const char *json, size_t n, int *effort, int *preserve_thinking, char *err,
+                               size_t errn) {
+    PlasmJsonDoc *d = plasm_json_parse(json, n, err, errn);
+    if (!d)
+        return 400;
+    PlasmChatOptions o;
+    int rc = plasm_chat_resolve_options(plasm_json_root(d), &o, 1, err, errn);
+    plasm_json_free(d);
+    if (!rc) {
+        if (effort)
+            *effort = o.effort;
+        if (preserve_thinking)
+            *preserve_thinking = o.preserve_thinking;
+    }
     return rc;
 }
 
@@ -931,7 +1036,8 @@ static void strip(const char **s, size_t *n) {
         (*n)--;
 }
 
-/* message content -> text (string, null, or text parts); 400 on other parts */
+/* message content -> text (string, null, or text parts); 400 on other parts. Other JSON values are written
+ * as Python's json.dumps writes them (", ", ": ", ASCII escapes), as PR #104's renderer does. */
 static int content_text(const PlasmJson *c, PlasmBuf *out, char *err, size_t errn) {
     out->n = 0;
     plasm_buf_reserve(out, 0);
@@ -959,7 +1065,7 @@ static int content_text(const PlasmJson *c, PlasmBuf *out, char *err, size_t err
         }
         return 0;
     }
-    plasm_json_write(out, c, 1);
+    json_write(out, c, 1, 1);
     return 0;
 }
 
@@ -984,27 +1090,31 @@ static void render_tool_def(PlasmPrompt *p, const PlasmJson *t, PlasmBuf *tmp) {
     tpl(p, "\n");
 }
 
-static int render_assistant(PlasmPrompt *p, const PlasmJson *m, PlasmBuf *tmp, char *err, size_t errn) {
+/* keep_reasoning = 0: preserve_thinking is false and the turn is before the last user turn */
+static int render_assistant(PlasmPrompt *p, const PlasmJson *m, int keep_reasoning, PlasmBuf *tmp, char *err,
+                            size_t errn) {
     ctl(p, PLASM_CTL_IM_START);
     tpl(p, "assistant\n");
     ctl(p, PLASM_CTL_THINK);
+    /* m.get("reasoning_content", m.get("reasoning")): an explicit null reasoning_content is no reasoning */
     const PlasmJson *r = plasm_json_get(m, "reasoning_content");
-    if (is_nullish(r))
+    if (!r)
         r = plasm_json_get(m, "reasoning");
     int rc = content_text(r, tmp, err, errn);
     if (rc)
         return rc;
     const char *s = tmp->p;
     size_t n = tmp->n;
-    strip(&s, &n);
-    dat(p, s, n);
+    py_strip(&s, &n);
+    if (keep_reasoning)
+        dat(p, s, n);
     ctl(p, PLASM_CTL_THINK_END);
     rc = content_text(plasm_json_get(m, "content"), tmp, err, errn);
     if (rc)
         return rc;
     s = tmp->p;
     n = tmp->n;
-    strip(&s, &n);
+    py_strip(&s, &n);
     dat(p, s, n);
     const PlasmJson *tcs = plasm_json_get(m, "tool_calls");
     if (!is_nullish(tcs)) {
@@ -1018,6 +1128,8 @@ static int render_assistant(PlasmPrompt *p, const PlasmJson *m, PlasmBuf *tmp, c
             const PlasmJson *nm = plasm_json_get(f, "name");
             if (!nm || nm->type != PLASM_JSON_STRING || !nm->len)
                 return fail400(err, errn, "each assistant tool call needs a function name");
+            if (!plasm_tool_name_valid(nm->str, nm->len))
+                return fail400(err, errn, "tool function names must not contain control characters, '<' or '>'");
             const PlasmJson *a = plasm_json_get(f, "arguments");
             PlasmJsonDoc *ad = NULL;
             if (a && a->type == PLASM_JSON_STRING) {
@@ -1083,55 +1195,84 @@ static int render_simple(PlasmPrompt *p, const char *role, const PlasmJson *m, i
     return 0;
 }
 
-static const char *role_of(const PlasmJson *m) {
-    const PlasmJson *r = plasm_json_get(m, "role");
-    return r && r->type == PLASM_JSON_STRING ? r->str : NULL;
+/* the role string (exact, length-aware: "user\u0000x" is not "user") */
+static int role_is(const PlasmJson *m, const char *role) { return plasm_json_is_str(plasm_json_get(m, "role"), role); }
+
+typedef struct {
+    const char *s;
+    size_t n, idx;
+} IdPos;
+
+static int cmp_idpos(const void *a, const void *b) {
+    const IdPos *x = a, *y = b;
+    size_t m = x->n < y->n ? x->n : y->n;
+    int c = m ? memcmp(x->s, y->s, m) : 0;
+    if (c)
+        return c;
+    if (x->n != y->n)
+        return x->n < y->n ? -1 : 1;
+    return x->idx < y->idx ? -1 : x->idx > y->idx;
+}
+
+/* a run entry: pos = position of its tool call in a.tool_calls, idx = message index (pos values are distinct) */
+typedef struct {
+    size_t pos, idx;
+} RunPos;
+
+static int cmp_runpos(const void *a, const void *b) {
+    const RunPos *x = a, *y = b;
+    return x->pos < y->pos ? -1 : x->pos > y->pos;
 }
 
 /* order[] for a run of tool messages msgs[i..j) after assistant a: by tool_call_id position in a.tool_calls,
- * only when every message names a distinct id of that assistant turn */
+ * only when every message names a distinct id of that assistant turn. O(n log n): an id -> position table. */
 static void tool_run_order(const PlasmJson *msgs, size_t i, size_t j, const PlasmJson *a, size_t *order) {
     for (size_t k = i; k < j; k++)
         order[k - i] = k;
     const PlasmJson *tcs = a ? plasm_json_get(a, "tool_calls") : NULL;
-    if (!tcs || tcs->type != PLASM_JSON_ARRAY || j - i < 2)
+    if (!tcs || tcs->type != PLASM_JSON_ARRAY || j - i < 2 || !tcs->n)
         return;
-    size_t n = j - i;
-    size_t *pos = malloc(n * sizeof(size_t));
-    if (!pos)
+    size_t n = j - i, nt = 0;
+    IdPos *tab = malloc(tcs->n * sizeof(IdPos));
+    RunPos *run = malloc(n * sizeof(RunPos));
+    unsigned char *used = calloc(tcs->n, 1);
+    if (!tab || !run || !used)
         oom();
+    for (size_t t = 0; t < tcs->n; t++) {
+        const PlasmJson *tid = plasm_json_get(tcs->items[t], "id");
+        if (tid && tid->type == PLASM_JSON_STRING)
+            tab[nt++] = (IdPos){tid->str, tid->len, t};
+    }
+    qsort(tab, nt, sizeof(IdPos), cmp_idpos);
     for (size_t k = 0; k < n; k++) {
         const PlasmJson *id = plasm_json_get(msgs->items[i + k], "tool_call_id");
         if (!id || id->type != PLASM_JSON_STRING)
             goto keep;
-        size_t found = (size_t)-1;
-        for (size_t t = 0; t < tcs->n; t++) {
-            const PlasmJson *tid = plasm_json_get(tcs->items[t], "id");
-            if (tid && tid->type == PLASM_JSON_STRING && tid->len == id->len && !memcmp(tid->str, id->str, id->len)) {
-                found = t;
-                break;
-            }
+        /* lower bound: the first tool call with this id */
+        IdPos key = {id->str, id->len, 0};
+        size_t lo = 0, hi = nt;
+        while (lo < hi) {
+            size_t mid = lo + (hi - lo) / 2;
+            if (cmp_idpos(&tab[mid], &key) < 0)
+                lo = mid + 1;
+            else
+                hi = mid;
         }
-        if (found == (size_t)-1)
+        if (lo == nt || tab[lo].n != id->len || (id->len && memcmp(tab[lo].s, id->str, id->len)))
             goto keep;
-        for (size_t q = 0; q < k; q++)
-            if (pos[q] == found)
-                goto keep;
-        pos[k] = found;
+        size_t found = tab[lo].idx;
+        if (used[found])
+            goto keep;
+        used[found] = 1;
+        run[k] = (RunPos){found, i + k};
     }
-    /* stable insertion sort of the run by pos */
-    for (size_t k = 1; k < n; k++) {
-        size_t pk = pos[k], ok = order[k], q = k;
-        while (q > 0 && pos[q - 1] > pk) {
-            pos[q] = pos[q - 1];
-            order[q] = order[q - 1];
-            q--;
-        }
-        pos[q] = pk;
-        order[q] = ok;
-    }
+    qsort(run, n, sizeof(RunPos), cmp_runpos);
+    for (size_t k = 0; k < n; k++)
+        order[k] = run[k].idx;
 keep:
-    free(pos);
+    free(tab);
+    free(run);
+    free(used);
 }
 
 int plasm_render_qwen4_chat(const PlasmJson *body, PlasmPrompt *out, PlasmChatOptions *opts, char *err,
@@ -1143,11 +1284,24 @@ int plasm_render_qwen4_chat(const PlasmJson *body, PlasmPrompt *out, PlasmChatOp
     const PlasmJson *msgs = plasm_json_get(body, "messages");
     if (!msgs || msgs->type != PLASM_JSON_ARRAY || msgs->n == 0)
         return fail400(err, errn, "messages must be a non-empty list");
+    size_t last_user = (size_t)-1;
     for (size_t i = 0; i < msgs->n; i++) {
-        if (msgs->items[i]->type != PLASM_JSON_OBJECT)
+        const PlasmJson *m = msgs->items[i];
+        if (m->type != PLASM_JSON_OBJECT)
             return fail400(err, errn, "each message must be an object");
-        if (!role_of(msgs->items[i]))
+        const PlasmJson *role = plasm_json_get(m, "role");
+        if (!role || role->type != PLASM_JSON_STRING)
             return fail400(err, errn, "each message needs a string role");
+        if (!role_is(m, "system") && !role_is(m, "developer") && !role_is(m, "user") && !role_is(m, "assistant") &&
+            !role_is(m, "tool")) {
+            if (err && errn) {
+                size_t l = plasm_utf8_prefix(role->str, zlen(role->str, role->len), 64);
+                snprintf(err, errn, "unsupported role '%.*s'", (int)l, role->str);
+            }
+            return 400;
+        }
+        if (role_is(m, "user"))
+            last_user = i;
     }
     PlasmBuf tmp = {0};
     plasm_buf_reserve(&tmp, 256);
@@ -1172,30 +1326,24 @@ int plasm_render_qwen4_chat(const PlasmJson *body, PlasmPrompt *out, PlasmChatOp
         oom();
     for (size_t i = 0; i < msgs->n && !rc;) {
         const PlasmJson *m = msgs->items[i];
-        const char *role = role_of(m);
-        if (!strcmp(role, "tool")) {
+        if (role_is(m, "tool")) {
             size_t j = i;
-            while (j < msgs->n && !strcmp(role_of(msgs->items[j]), "tool"))
+            while (j < msgs->n && role_is(msgs->items[j], "tool"))
                 j++;
-            const PlasmJson *prev = i > 0 && !strcmp(role_of(msgs->items[i - 1]), "assistant") ? msgs->items[i - 1]
-                                                                                                 : NULL;
+            const PlasmJson *prev = i > 0 && role_is(msgs->items[i - 1], "assistant") ? msgs->items[i - 1] : NULL;
             tool_run_order(msgs, i, j, prev, order);
             for (size_t k = i; k < j && !rc; k++)
                 rc = render_simple(&p, "tool", msgs->items[order[k - i]], 1, &tmp, err, errn);
             i = j;
             continue;
         }
-        if (!strcmp(role, "system") || !strcmp(role, "developer"))
+        if (role_is(m, "system") || role_is(m, "developer"))
             rc = render_simple(&p, "system", m, 0, &tmp, err, errn);
-        else if (!strcmp(role, "user"))
+        else if (role_is(m, "user"))
             rc = render_simple(&p, "user", m, 0, &tmp, err, errn);
-        else if (!strcmp(role, "assistant"))
-            rc = render_assistant(&p, m, &tmp, err, errn);
-        else {
-            if (err && errn)
-                snprintf(err, errn, "unsupported role '%.64s'", role);
-            rc = 400;
-        }
+        else
+            rc = render_assistant(&p, m, o.preserve_thinking || last_user == (size_t)-1 || i > last_user, &tmp,
+                                  err, errn);
         i++;
     }
     free(order);
@@ -1556,62 +1704,104 @@ typedef struct {
     PlasmBuf key, val;
 } Arg;
 
-/* <function=NAME> <parameter=K>\nV\n</parameter> ... </function>, possibly several functions. */
-static int parse_xml(PlasmToolParser *p, const char *b, size_t n, int need_close) {
-    int found = 0;
-    size_t pos = 0;
+/* calls of one <tool_call> body, recorded only when the whole body is well formed */
+typedef struct {
+    PlasmBuf name, args;
+} Pend;
+
+typedef struct {
+    Pend *v;
+    size_t n, cap;
+} Pends;
+
+static Pend *pend_add(Pends *ps) {
+    if (ps->n == ps->cap) {
+        ps->cap = ps->cap ? ps->cap * 2 : 4;
+        Pend *nv = realloc(ps->v, ps->cap * sizeof(Pend));
+        if (!nv)
+            oom();
+        ps->v = nv;
+    }
+    Pend *e = &ps->v[ps->n++];
+    memset(e, 0, sizeof(*e));
+    return e;
+}
+
+static void pends_free(Pends *ps) {
+    for (size_t i = 0; i < ps->n; i++) {
+        plasm_buf_free(&ps->v[i].name);
+        plasm_buf_free(&ps->v[i].args);
+    }
+    free(ps->v);
+    ps->v = NULL;
+    ps->n = ps->cap = 0;
+}
+
+static size_t skip_ws(const char *b, size_t n, size_t i) {
+    while (i < n && is_sp((unsigned char)b[i]))
+        i++;
+    return i;
+}
+
+static int starts(const char *b, size_t n, size_t i, const char *w) {
+    size_t l = strlen(w);
+    return n - i >= l && !memcmp(b + i, w, l);
+}
+
+/* The Qwen4 XML grammar, nothing else: (ws <function=NAME> ws (<parameter=KEY>VALUE</parameter> ws)*
+ * </function>)+ ws. Every tag must be closed; a value may not hold another <parameter= or <function=. */
+static int parse_xml(PlasmToolParser *p, const char *b, size_t n, Pends *ps) {
     Arg *args = NULL;
     size_t nargs = 0, acap = 0;
-    PlasmBuf js = {0};
-    for (;;) {
-        const char *f = memfind(b + pos, n - pos, "<function=");
-        if (!f)
+    int ok = 1;
+    size_t pos = skip_ws(b, n, 0);
+    if (pos == n)
+        ok = 0;
+    while (ok && pos < n) {
+        if (!starts(b, n, pos, "<function=")) {
+            ok = 0;
             break;
-        const char *ns = f + 10;
+        }
+        const char *ns = b + pos + 10;
         const char *gt = memchr(ns, '>', (size_t)(b + n - ns));
-        if (!gt)
+        if (!gt) {
+            ok = 0;
             break;
+        }
         const char *nm = ns;
         size_t nml = (size_t)(gt - ns);
         strip(&nm, &nml);
-        if (!nml || memchr(nm, '<', nml) || memchr(nm, '\n', nml))
-            break;
         const char *bs = gt + 1;
         const char *fe = memfind(bs, (size_t)(b + n - bs), "</function>");
-        if (!fe && need_close)
+        if (!plasm_tool_name_valid(nm, nml) || !fe || memfind(bs, (size_t)(fe - bs), "<function=")) {
+            ok = 0;
             break;
-        const char *be = fe ? fe : b + n;
-        for (size_t k = 0; k < nargs; k++) {
-            args[k].key.n = 0;
-            args[k].val.n = 0;
         }
         size_t used = 0;
-        const char *q = bs;
-        for (;;) {
-            const char *ps = memfind(q, (size_t)(be - q), "<parameter=");
-            if (!ps)
+        size_t q = skip_ws(b, (size_t)(fe - b), (size_t)(bs - b));
+        while (ok && q < (size_t)(fe - b)) {
+            size_t fl = (size_t)(fe - b);
+            if (!starts(b, fl, q, "<parameter=")) {
+                ok = 0;
                 break;
-            const char *ks = ps + 11;
-            const char *kg = memchr(ks, '>', (size_t)(be - ks));
-            if (!kg)
+            }
+            const char *ks = b + q + 11;
+            const char *kg = memchr(ks, '>', (size_t)(fe - ks));
+            if (!kg) {
+                ok = 0;
                 break;
+            }
             const char *key = ks;
             size_t kl = (size_t)(kg - ks);
             strip(&key, &kl);
             const char *vs = kg + 1;
-            const char *pe = memfind(vs, (size_t)(be - vs), "</parameter>");
-            const char *ve;
-            if (pe) {
-                ve = pe;
-                q = pe + 12;
-            } else {
-                const char *nx = memfind(vs, (size_t)(be - vs), "<parameter=");
-                ve = nx ? nx : be;
-                q = ve;
+            const char *pe = memfind(vs, (size_t)(fe - vs), "</parameter>");
+            if (!kl || memchr(key, '<', kl) || memchr(key, '\n', kl) || !pe ||
+                memfind(vs, (size_t)(pe - vs), "<parameter=")) {
+                ok = 0;
+                break;
             }
-            if (!kl)
-                continue;
-            size_t vl = (size_t)(ve - vs);
+            size_t vl = (size_t)(pe - vs);
             if (vl && vs[0] == '\n') {
                 vs++;
                 vl--;
@@ -1640,44 +1830,44 @@ static int parse_xml(PlasmToolParser *p, const char *b, size_t n, int need_close
             }
             args[slot].val.n = 0;
             convert_value(&args[slot].val, vs, vl, param_types(p, nm, nml, key, kl));
+            q = skip_ws(b, fl, (size_t)(pe + 12 - b));
         }
-        js.n = 0;
-        plasm_buf_putc(&js, '{');
+        if (!ok)
+            break;
+        Pend *e = pend_add(ps);
+        plasm_buf_put(&e->name, nm, nml);
+        plasm_buf_putc(&e->args, '{');
         for (size_t k = 0; k < used; k++) {
             if (k)
-                plasm_buf_putc(&js, ',');
-            plasm_buf_json_str(&js, args[k].key.p, args[k].key.n, 0);
-            plasm_buf_putc(&js, ':');
-            plasm_buf_put(&js, args[k].val.p, args[k].val.n);
+                plasm_buf_putc(&e->args, ',');
+            plasm_buf_json_str(&e->args, args[k].key.p, args[k].key.n, 0);
+            plasm_buf_putc(&e->args, ':');
+            plasm_buf_put(&e->args, args[k].val.p, args[k].val.n);
         }
-        plasm_buf_putc(&js, '}');
-        add_call(p, nm, nml, js.p, js.n);
-        found++;
-        if (!fe)
-            break;
-        pos = (size_t)(fe + 11 - b);
+        plasm_buf_putc(&e->args, '}');
+        pos = skip_ws(b, n, (size_t)(fe + 11 - b));
     }
     for (size_t k = 0; k < nargs; k++) {
         plasm_buf_free(&args[k].key);
         plasm_buf_free(&args[k].val);
     }
     free(args);
-    plasm_buf_free(&js);
-    return found;
+    return ok;
 }
 
-static int json_call(PlasmToolParser *p, const PlasmJson *o) {
+/* {"name", "arguments"} or {"function": {"name", "arguments"}}; arguments: an object, a JSON string holding
+ * an object, null or absent ({}) */
+static int json_call(const PlasmJson *o, Pends *ps) {
     if (!o || o->type != PLASM_JSON_OBJECT)
         return 0;
     const PlasmJson *f = plasm_json_get(o, "function");
     const PlasmJson *src = (f && f->type == PLASM_JSON_OBJECT) ? f : o;
     const PlasmJson *nm = plasm_json_get(src, "name");
-    if (!nm || nm->type != PLASM_JSON_STRING || !nm->len)
+    if (!nm || nm->type != PLASM_JSON_STRING || !plasm_tool_name_valid(nm->str, nm->len))
         return 0;
     const PlasmJson *a = plasm_json_get(src, "arguments");
     if (!a)
         a = plasm_json_get(src, "parameters");
-    PlasmBuf js = {0};
     PlasmJsonDoc *ad = NULL;
     if (a && a->type == PLASM_JSON_STRING) {
         ad = plasm_json_parse(a->str, a->len, NULL, 0);
@@ -1687,68 +1877,85 @@ static int json_call(PlasmToolParser *p, const PlasmJson *o) {
             return 0;
         }
     }
-    if (is_nullish(a)) {
-        plasm_buf_puts(&js, "{}");
-    } else if (a->type == PLASM_JSON_OBJECT) {
-        plasm_json_write(&js, a, 0);
-    } else {
+    if (!is_nullish(a) && a->type != PLASM_JSON_OBJECT) {
         plasm_json_free(ad);
         return 0;
     }
-    add_call(p, nm->str, nm->len, js.p, js.n);
+    Pend *e = pend_add(ps);
+    plasm_buf_put(&e->name, nm->str, nm->len);
+    if (is_nullish(a))
+        plasm_buf_puts(&e->args, "{}");
+    else
+        plasm_json_write(&e->args, a, 0);
     plasm_json_free(ad);
-    plasm_buf_free(&js);
     return 1;
 }
 
-static int parse_json_calls(PlasmToolParser *p, const char *b, size_t n) {
+/* one call object, or a non-empty array of call objects */
+static int parse_json_calls(const char *b, size_t n, Pends *ps) {
     PlasmJsonDoc *d = plasm_json_parse(b, n, NULL, 0);
     const PlasmJson *r = plasm_json_root(d);
-    int found = 0;
+    int ok = 0;
     if (r && r->type == PLASM_JSON_OBJECT) {
-        found = json_call(p, r);
-    } else if (r && r->type == PLASM_JSON_ARRAY) {
-        for (size_t i = 0; i < r->n; i++)
-            found += json_call(p, r->items[i]);
+        ok = json_call(r, ps);
+    } else if (r && r->type == PLASM_JSON_ARRAY && r->n) {
+        ok = 1;
+        for (size_t i = 0; i < r->n && ok; i++)
+            ok = json_call(r->items[i], ps);
     }
     plasm_json_free(d);
-    return found;
+    return ok;
+}
+
+/* the body as whole, valid UTF-8 (invalid bytes -> U+FFFD), so no malformed byte reaches the arguments JSON */
+static void body_clean(const PlasmBuf *body, PlasmBuf *clean) {
+    plasm_buf_reserve(clean, body->n);
+    for (size_t i = 0; i < body->n;) {
+        uint32_t cp;
+        size_t l = utf8_dec((const unsigned char *)body->p + i, body->n - i, &cp);
+        if (l) {
+            plasm_buf_put(clean, body->p + i, l);
+            i += l;
+        } else {
+            plasm_buf_put(clean, "\xEF\xBF\xBD", 3);
+            i += utf8_bad_len((const unsigned char *)body->p + i, body->n - i);
+        }
+    }
+}
+
+/* a body that is not a call goes back to content, tags included */
+static void body_to_content(PlasmToolParser *p, const char *b, size_t n, int closed) {
+    Section *s = &p->sec[0];
+    sec_bytes(s, (const unsigned char *)"<tool_call>", 11);
+    sec_bytes(s, (const unsigned char *)b, n);
+    if (closed)
+        sec_bytes(s, (const unsigned char *)"</tool_call>", 12);
 }
 
 /* The tool call body is complete (closed = </tool_call> seen) or generation ended without the close tag.
- * Valid calls are recorded; anything unparseable goes back to content, tags included. */
+ * The grammar follows the body: JSON when it starts with '{' or '[', Qwen4 XML when it starts with
+ * <function=. The calls are recorded only when the whole body parses; otherwise it is content. */
 static void finish_body(PlasmToolParser *p, int closed) {
-    /* whole, valid UTF-8 first (invalid bytes -> U+FFFD), so no malformed byte reaches the arguments JSON */
     PlasmBuf clean = {0};
-    plasm_buf_reserve(&clean, p->body.n);
-    for (size_t i = 0; i < p->body.n;) {
-        uint32_t cp;
-        size_t l = utf8_dec((const unsigned char *)p->body.p + i, p->body.n - i, &cp);
-        if (l) {
-            plasm_buf_put(&clean, p->body.p + i, l);
-            i += l;
-        } else {
-            plasm_buf_put(&clean, "\xEF\xBF\xBD", 3);
-            i += utf8_bad_len((const unsigned char *)p->body.p + i, p->body.n - i);
-        }
-    }
+    body_clean(&p->body, &clean);
     const char *b = clean.p ? clean.p : "";
     size_t n = clean.n;
     const char *t = b;
     size_t tn = n;
     strip(&t, &tn);
-    int found = 0;
+    Pends ps = {0};
+    int ok = 0;
     if (tn && (t[0] == '{' || t[0] == '['))
-        found = parse_json_calls(p, t, tn);
-    if (!found)
-        found = parse_xml(p, t, tn, !closed);
-    if (!found) {
-        Section *s = &p->sec[0];
-        sec_bytes(s, (const unsigned char *)"<tool_call>", 11);
-        sec_bytes(s, (const unsigned char *)b, n);
-        if (closed)
-            sec_bytes(s, (const unsigned char *)"</tool_call>", 12);
+        ok = parse_json_calls(t, tn, &ps);
+    else if (starts(t, tn, 0, "<function="))
+        ok = parse_xml(p, t, tn, &ps);
+    if (ok && ps.n) {
+        for (size_t i = 0; i < ps.n; i++)
+            add_call(p, ps.v[i].name.p, ps.v[i].name.n, ps.v[i].args.p, ps.v[i].args.n);
+    } else {
+        body_to_content(p, b, n, closed);
     }
+    pends_free(&ps);
     plasm_buf_free(&clean);
     p->body.n = 0;
 }
@@ -1762,6 +1969,8 @@ void plasm_tool_parser_feed(PlasmToolParser *p, int32_t id, const uint8_t *piece
             sec_end(&p->sec[0], 1);
             p->state = ST_REASONING;
             p->sec[1].at_start = 1;
+        } else if (p->state == ST_TOOL) {
+            plasm_buf_puts(&p->body, "<think>");
         }
         return;
     }
@@ -1770,38 +1979,48 @@ void plasm_tool_parser_feed(PlasmToolParser *p, int32_t id, const uint8_t *piece
             sec_end(&p->sec[1], 1);
             p->state = ST_CONTENT;
             p->sec[0].at_start = 1;
+        } else if (p->state == ST_TOOL) {
+            plasm_buf_puts(&p->body, "</think>");
         }
         return;
     }
-    if (id >= 0 && (id == ids->tool_call || id == ids->tool_call_end) && !p->cfg.tools_enabled) {
-        const char *tag = id == ids->tool_call ? "<tool_call>" : "</tool_call>";
+    int is_tc = id >= 0 && id == ids->tool_call, is_tce = id >= 0 && id == ids->tool_call_end;
+    if (!is_tc && !is_tce) {
+        if (!len)
+            return;
+        if (p->state == ST_TOOL)
+            plasm_buf_put(&p->body, piece, len);
+        else
+            sec_bytes(&p->sec[p->state], piece, len);
+        return;
+    }
+    const char *tag = is_tc ? "<tool_call>" : "</tool_call>";
+    /* tools off, or inside reasoning (a call the model only considers): the markup stays text. Only a call
+       opened in content is executable; reasoning lasts until an explicit </think>. */
+    if (!p->cfg.tools_enabled || p->state == ST_REASONING) {
         sec_bytes(&p->sec[p->state == ST_REASONING], (const unsigned char *)tag, strlen(tag));
         return;
     }
-    if (id >= 0 && id == ids->tool_call) {
-        if (p->state == ST_TOOL) {
-            finish_body(p, 1);
+    if (is_tc) {
+        if (p->state == ST_TOOL) { /* a second <tool_call> before </tool_call>: the first one never closed */
+            PlasmBuf clean = {0};
+            body_clean(&p->body, &clean);
+            body_to_content(p, clean.p ? clean.p : "", clean.n, 0);
+            plasm_buf_free(&clean);
         } else {
-            sec_end(&p->sec[p->state], 1);
+            sec_end(&p->sec[0], 1);
         }
         p->state = ST_TOOL;
         p->body.n = 0;
         return;
     }
-    if (id >= 0 && id == ids->tool_call_end) {
-        if (p->state == ST_TOOL) {
-            finish_body(p, 1);
-            p->state = ST_CONTENT;
-            p->sec[0].at_start = 1;
-        }
-        return;
+    if (p->state == ST_TOOL) {
+        finish_body(p, 1);
+        p->state = ST_CONTENT;
+        p->sec[0].at_start = 1;
+    } else { /* a stray </tool_call> in content */
+        sec_bytes(&p->sec[0], (const unsigned char *)tag, strlen(tag));
     }
-    if (!len)
-        return;
-    if (p->state == ST_TOOL)
-        plasm_buf_put(&p->body, piece, len);
-    else
-        sec_bytes(&p->sec[p->state], piece, len);
 }
 
 void plasm_tool_parser_finish(PlasmToolParser *p, int hit_length) {

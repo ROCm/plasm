@@ -57,6 +57,10 @@ extern int64_t plasm_http_write_all(int fd, const void *buf, uint64_t len);
 
 #define MAX_HEADER (64u << 10)
 #define MAX_BODY (64u << 20)
+#define IN_CAP (MAX_HEADER + MAX_BODY + 4096u) /* buffered input per connection: one request at its limits */
+#define OUT_HIGH (4u << 20)                    /* pending output that pauses reading more requests */
+#define OUT_MAX (64u << 20)                    /* a client this far behind is dropped (its request cancelled) */
+#define MAX_QUEUE 1024u                        /* requests waiting for the engine */
 #define TAG_LISTEN 1u
 #define TAG_ENG_OUT 2u
 #define TAG_ENG_IN 3u
@@ -110,12 +114,18 @@ struct Conn {
     PlasmBuf out;
     size_t out_off;
     int close_after; /* close once out is flushed */
-    int rd_eof;      /* the client half-closed (or input is refused): no more reads */
+    int rd_eof;      /* the client half-closed (or input is refused): no more reads; answers still go out */
     int closed;
+    int peer_eof; /* read() returned 0 */
     int continue_sent;
     int ka;   /* keep-alive for the request being answered */
     Req *req; /* response in progress */
     Conn *grave_next;
+    int lingering;        /* the answer is out and our side is shut: discarding input until EOF (see conn_linger) */
+    size_t linger_bytes;  /* input discarded while lingering */
+    double linger_until;  /* now_s() deadline */
+    Conn *linger_next;
+    Conn *all_prev, *all_next; /* G.conns: every open connection */
 };
 
 typedef struct {
@@ -131,6 +141,7 @@ struct Req {
     long created;
     PlasmIds prompt;
     uint32_t max_new;
+    int max_explicit; /* max_tokens was given (else max_new is the room left in the context) */
     Sampling samp;
     char **stops;
     size_t nstops, max_stop;
@@ -172,7 +183,9 @@ typedef struct {
     Req *qhead, *qtail;
     Req *active;   /* SERVE_STDIN: the request in flight */
     Req **slots;   /* SERVE_CB: requests in flight */
-    uint32_t nslots;
+    uint32_t nslots;   /* slots the running engine advertised (S:) */
+    uint32_t slot_cap; /* allocated entries of slots (never shrinks; nslots <= slot_cap) */
+    uint32_t nqueued;
     uint32_t next_rid;
     double t_start;
 } Engine;
@@ -188,17 +201,20 @@ static struct {
     Engine eng;
     int epfd, lfd;
     Conn *grave;
+    Conn *linger; /* connections in their lingering close */
+    Conn *conns;  /* open connections (closed at shutdown) */
     volatile sig_atomic_t stop;
 } G;
 
 /* ============================================================================ epoll helpers */
 
-static void ep_set(int fd, uint32_t events, uint64_t data, int op) {
+/* 0, or -errno */
+static int ep_set(int fd, uint32_t events, uint64_t data, int op) {
     struct epoll_event ev;
     memset(&ev, 0, sizeof(ev));
     ev.events = events;
     ev.data.u64 = data;
-    plasm_sys_epoll_ctl(G.epfd, op, fd, &ev);
+    return (int)plasm_sys_epoll_ctl(G.epfd, op, fd, &ev);
 }
 
 static void set_nonblock(int fd) {
@@ -216,6 +232,19 @@ static void conn_close(Conn *c) {
     if (c->closed)
         return;
     c->closed = 1;
+    if (c->all_prev)
+        c->all_prev->all_next = c->all_next;
+    else
+        G.conns = c->all_next;
+    if (c->all_next)
+        c->all_next->all_prev = c->all_prev;
+    if (c->lingering) {
+        for (Conn **pp = &G.linger; *pp; pp = &(*pp)->linger_next)
+            if (*pp == c) {
+                *pp = c->linger_next;
+                break;
+            }
+    }
     plasm_sys_epoll_ctl(G.epfd, EPOLL_CTL_DEL, c->fd, NULL);
     plasm_sys_close(c->fd);
     c->grave_next = G.grave;
@@ -232,14 +261,86 @@ static void conn_close(Conn *c) {
     }
 }
 
+/* Reading pauses (no EPOLLIN) while the client is behind on output, while a response is in progress and a
+   next request is already buffered, or while the buffer holds a whole request at its limits. */
+static int conn_read_paused(const Conn *c) {
+    return c->out.n - c->out_off > OUT_HIGH || (c->req && c->in.n >= MAX_HEADER) || c->in.n >= IN_CAP;
+}
+
 static void conn_update_events(Conn *c) {
-    if (c->closed)
+    if (c->closed || c->lingering)
         return;
-    uint32_t want = (c->rd_eof ? 0 : EPOLLIN | EPOLLRDHUP) | (c->out.n > c->out_off ? EPOLLOUT : 0);
+    uint32_t want = (c->rd_eof || conn_read_paused(c) ? 0 : EPOLLIN | EPOLLRDHUP) | (c->out.n > c->out_off ? EPOLLOUT : 0);
     if (want != c->ev) {
+        int rc = ep_set(c->fd, want, (uint64_t)(uintptr_t)c, EPOLL_CTL_MOD);
+        if (rc) {
+            logf_("epoll_ctl(MOD) on a client failed (%d): closing it", -rc);
+            conn_close(c);
+            return;
+        }
         c->ev = want;
-        ep_set(c->fd, want, (uint64_t)(uintptr_t)c, EPOLL_CTL_MOD);
     }
+}
+
+/* Closing a socket that still holds unread input makes the kernel send RST, which can destroy an answer that
+   is still in flight (a 400/413/431 sent while the client is still sending). So once the last answer is
+   written: shut our side (FIN after the queued bytes), then read and discard until the client closes, for at
+   most LINGER_S seconds and LINGER_MAX bytes. */
+#define LINGER_S 2.0
+#define LINGER_MAX (4u << 20)
+
+static void conn_linger(Conn *c) {
+    if (c->peer_eof) { /* nothing more can arrive that we did not read */
+        conn_close(c);
+        return;
+    }
+    if (shutdown(c->fd, SHUT_WR) != 0 || c->req) {
+        conn_close(c);
+        return;
+    }
+    c->lingering = 1;
+    c->in.n = 0;
+    c->linger_until = now_s() + LINGER_S;
+    c->linger_next = G.linger;
+    G.linger = c;
+    uint32_t want = EPOLLIN | EPOLLRDHUP;
+    if (ep_set(c->fd, want, (uint64_t)(uintptr_t)c, EPOLL_CTL_MOD)) {
+        conn_close(c);
+        return;
+    }
+    c->ev = want;
+}
+
+static void conn_linger_read(Conn *c) {
+    char buf[16384];
+    for (;;) {
+        int64_t r = plasm_sys_read(c->fd, buf, sizeof(buf));
+        if (r == -EINTR)
+            continue;
+        if (r == -EAGAIN)
+            break;
+        if (r <= 0 || (c->linger_bytes += (size_t)r) > LINGER_MAX) {
+            conn_close(c);
+            return;
+        }
+    }
+}
+
+/* closes lingering connections past their deadline; the epoll_wait timeout in ms (-1: none pending) */
+static int linger_sweep(void) {
+    if (!G.linger)
+        return -1;
+    double t = now_s(), next = 1e30;
+    for (Conn *c = G.linger, *nx; c; c = nx) {
+        nx = c->linger_next;
+        if (t >= c->linger_until)
+            conn_close(c);
+        else if (c->linger_until < next)
+            next = c->linger_until;
+    }
+    if (!G.linger)
+        return -1;
+    return (int)((next - t) * 1000.0) + 1;
 }
 
 static void conn_flush(Conn *c) {
@@ -261,7 +362,7 @@ static void conn_flush(Conn *c) {
     if (c->out_off == c->out.n) {
         c->out.n = c->out_off = 0;
         if (c->close_after) {
-            conn_close(c);
+            conn_linger(c);
             return;
         }
     } else if (c->out_off > (1u << 20)) {
@@ -275,6 +376,11 @@ static void conn_flush(Conn *c) {
 static void conn_send(Conn *c, const void *p, size_t n) {
     if (!c || c->closed)
         return;
+    if (c->out.n - c->out_off + n > OUT_MAX) { /* the client stopped reading: drop it (cancels its request) */
+        logf_("a client is %zu bytes behind: closing it", c->out.n - c->out_off);
+        conn_close(c);
+        return;
+    }
     plasm_buf_put(&c->out, p, n);
 }
 
@@ -287,6 +393,8 @@ static const char *status_text(int code) {
     case 413: return "Payload Too Large";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
+    case 502: return "Bad Gateway";
     case 503: return "Service Unavailable";
     default: return "Error";
     }
@@ -309,7 +417,7 @@ static void send_json(Conn *c, int code, const char *body, size_t n, int keep_al
 static void send_err(Conn *c, int code, const char *msg, int keep_alive) {
     PlasmBuf b = {0};
     plasm_buf_puts(&b, "{\"error\":{\"message\":");
-    plasm_buf_json_str(&b, msg, strlen(msg), 0);
+    plasm_buf_json_str(&b, msg, strlen(msg), 1); /* ASCII escapes: a cut-off UTF-8 tail becomes U+FFFD */
     plasm_buf_printf(&b, ",\"type\":\"%s\",\"code\":%d}}", code >= 500 ? "server_error" : "invalid_request_error",
                      code);
     send_json(c, code, b.p, b.n, keep_alive);
@@ -342,12 +450,15 @@ static void eng_flush(void) {
     }
     if (e->woff == e->wbuf.n) {
         e->wbuf.n = e->woff = 0;
-        if (e->wout && e->in_fd >= 0) {
-            ep_set(e->in_fd, 0, TAG_ENG_IN, EPOLL_CTL_MOD);
+        if (e->wout && e->in_fd >= 0 && ep_set(e->in_fd, 0, TAG_ENG_IN, EPOLL_CTL_MOD) == 0)
             e->wout = 0;
-        }
     } else if (!e->wout && e->in_fd >= 0) {
-        ep_set(e->in_fd, EPOLLOUT, TAG_ENG_IN, EPOLL_CTL_MOD);
+        int rc = ep_set(e->in_fd, EPOLLOUT, TAG_ENG_IN, EPOLL_CTL_MOD);
+        if (rc) { /* the rest of the frame could never be written */
+            logf_("epoll_ctl(MOD) on the engine's stdin failed (%d): stopping", -rc);
+            G.stop = 2;
+            return;
+        }
         e->wout = 1;
     }
 }
@@ -402,8 +513,21 @@ static int eng_spawn(void) {
     e->wbuf.n = e->woff = 0;
     e->wout = 0;
     e->t_start = now_s();
-    ep_set(e->out_fd, EPOLLIN, TAG_ENG_OUT, EPOLL_CTL_ADD);
-    ep_set(e->in_fd, 0, TAG_ENG_IN, EPOLL_CTL_ADD);
+    int rc = ep_set(e->out_fd, EPOLLIN, TAG_ENG_OUT, EPOLL_CTL_ADD);
+    if (!rc)
+        rc = ep_set(e->in_fd, 0, TAG_ENG_IN, EPOLL_CTL_ADD);
+    if (rc) {
+        logf_("epoll_ctl(ADD) for the engine pipes failed (%d)", -rc);
+        plasm_sys_epoll_ctl(G.epfd, EPOLL_CTL_DEL, e->out_fd, NULL);
+        plasm_sys_close(e->in_fd);
+        plasm_sys_close(e->out_fd);
+        e->in_fd = e->out_fd = -1;
+        kill(pid, SIGKILL);
+        waitpid(pid, NULL, 0);
+        e->pid = 0;
+        e->state = E_DOWN;
+        return -1;
+    }
     logf_("engine %s started (pid %d)", e->path, (int)pid);
     return 0;
 }
@@ -454,12 +578,13 @@ static void eng_died(void) {
         e->active = NULL;
         req_fail(r, "engine exited during a request");
     }
-    for (uint32_t i = 0; i < e->nslots; i++)
+    for (uint32_t i = 0; i < e->slot_cap; i++)
         if (e->slots[i]) {
             Req *r = e->slots[i];
             e->slots[i] = NULL;
             req_fail(r, "engine exited during a request");
         }
+    e->nslots = 0; /* the replacement engine advertises its own slots and context */
     if (was_loading || G.stop) {
         if (!G.stop)
             logf_("engine exited while loading; giving up");
@@ -468,6 +593,7 @@ static void eng_died(void) {
             Req *r = e->qhead;
             e->qhead = r->qnext;
             r->queued = 0;
+            e->nqueued--;
             req_fail(r, "engine is not available");
         }
         e->qtail = NULL;
@@ -556,15 +682,16 @@ static void eng_line(const char *s, size_t n) {
                 return;
             }
             e->is_cb = e->max_slots > 0;
-            if (e->is_cb && e->nslots < e->max_slots) {
+            if (e->is_cb && e->slot_cap < e->max_slots) {
                 Req **ns = realloc(e->slots, sizeof(Req *) * e->max_slots);
                 if (!ns)
                     abort();
-                for (uint32_t i = e->nslots; i < e->max_slots; i++)
+                for (uint32_t i = e->slot_cap; i < e->max_slots; i++)
                     ns[i] = NULL;
                 e->slots = ns;
-                e->nslots = e->max_slots;
+                e->slot_cap = e->max_slots;
             }
+            e->nslots = e->is_cb ? e->max_slots : 0; /* dispatch uses what this engine advertised */
             e->state = E_READY;
             e->ever_ready = 1;
             logf_("engine ready in %.1f s, context %u tokens/req, mode=%s (max_slots=%u)", now_s() - e->t_start,
@@ -619,7 +746,11 @@ static void eng_line(const char *s, size_t n) {
             if (r) {
                 e->slots[slot] = NULL;
                 r->st_decoded = (long)f[1];
-                req_engine_done(r);
+                /* every admitted request emits its first token; D:<rid>:0 without a cancel is a rejection */
+                if (f[1] == 0 && r->n_tokens == 0 && !r->cancel_sent)
+                    req_fail(r, "the engine rejected the request");
+                else
+                    req_engine_done(r);
             }
             eng_dispatch();
         } else if ((s[0] == 'M' || s[0] == 'F') && (k == 3 || k == 4)) {
@@ -704,16 +835,46 @@ static void eng_submit(Req *r) {
     r->submitted = 1;
 }
 
+static void req_fail_code(Req *r, int code, const char *msg);
+
+/* the limits a queued request was checked against may be from an engine that has since been replaced */
+static int req_fits_engine(Req *r, char *err, size_t errn) {
+    Engine *e = &G.eng;
+    if (r->prompt.n >= e->max_total) {
+        snprintf(err, errn, "the prompt is %zu tokens; this engine holds %u tokens per request (prompt + output)",
+                 r->prompt.n, e->max_total);
+        return 0;
+    }
+    uint32_t room = e->max_total - (uint32_t)r->prompt.n;
+    if (!r->max_explicit) {
+        r->max_new = room;
+    } else if (r->max_new > room) {
+        snprintf(err, errn,
+                 "the prompt is %zu tokens and max_tokens is %u; this engine holds %u tokens per request "
+                 "(prompt + output)",
+                 r->prompt.n, r->max_new, e->max_total);
+        return 0;
+    }
+    return 1;
+}
+
 static void eng_dispatch(void) {
     Engine *e = &G.eng;
     while (e->state == E_READY && e->qhead) {
         Req *r = e->qhead;
-        if (r->responded) { /* the client gave up while it waited: never send it */
+        char err[256];
+        if (r->responded || !req_fits_engine(r, err, sizeof(err))) {
+            /* the client gave up while it waited (never send it), or it no longer fits this engine */
             e->qhead = r->qnext;
             if (!e->qhead)
                 e->qtail = NULL;
+            r->qnext = NULL;
             r->queued = 0;
-            req_maybe_free(r);
+            e->nqueued--;
+            if (r->responded)
+                req_maybe_free(r);
+            else
+                req_fail_code(r, 400, err);
             continue;
         }
         uint32_t slot = 0;
@@ -730,6 +891,7 @@ static void eng_dispatch(void) {
             e->qtail = NULL;
         r->qnext = NULL;
         r->queued = 0;
+        e->nqueued--;
         if (e->is_cb)
             e->slots[slot] = r;
         else
@@ -1091,7 +1253,9 @@ static void req_engine_done(Req *r) {
     req_maybe_free(r);
 }
 
-static void req_fail(Req *r, const char *msg) {
+static void req_fail(Req *r, const char *msg) { req_fail_code(r, 500, msg); }
+
+static void req_fail_code(Req *r, int code, const char *msg) {
     r->engine_done = 1;
     if (!r->responded) {
         r->responded = 1;
@@ -1102,14 +1266,15 @@ static void req_fail(Req *r, const char *msg) {
             if (r->stream) {
                 PlasmBuf b = {0};
                 plasm_buf_puts(&b, "data: {\"error\":{\"message\":");
-                plasm_buf_json_str(&b, msg, strlen(msg), 0);
-                plasm_buf_puts(&b, ",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
+                plasm_buf_json_str(&b, msg, strlen(msg), 1);
+                plasm_buf_printf(&b, ",\"type\":\"%s\",\"code\":%d}}\n\ndata: [DONE]\n\n",
+                                 code >= 500 ? "server_error" : "invalid_request_error", code);
                 conn_send(c, b.p, b.n);
                 plasm_buf_free(&b);
                 c->close_after = 1;
                 conn_flush(c);
             } else {
-                send_err(c, 500, msg, c->ka);
+                send_err(c, code, msg, c->ka);
             }
             req_maybe_free(r);
             conn_process(c); /* a pipelined request may be waiting */
@@ -1121,6 +1286,7 @@ static void req_fail(Req *r, const char *msg) {
 
 /* ============================================================================ request parsing */
 
+/* JSON non-negative integer -> uint64: 1, 0 (not such an integer), -1 (an integer above UINT64_MAX) */
 static int json_uint(const PlasmJson *v, uint64_t *out) {
     if (!v || v->type != PLASM_JSON_NUMBER)
         return 0;
@@ -1129,9 +1295,10 @@ static int json_uint(const PlasmJson *v, uint64_t *out) {
         return 0;
     uint64_t x = 0;
     for (; *s; s++) {
-        if (x > (UINT64_MAX - 9) / 10)
-            return 0;
-        x = x * 10 + (uint64_t)(*s - '0');
+        uint64_t d = (uint64_t)(*s - '0');
+        if (x > (UINT64_MAX - d) / 10)
+            return -1;
+        x = x * 10 + d;
     }
     *out = x;
     return 1;
@@ -1167,19 +1334,21 @@ static int json_int_mod64(const PlasmJson *v, uint64_t *out) {
 
 static int parse_sampling(const PlasmJson *body, Req *r, char *err, size_t errn) {
     double t = 0.0, tp = 1.0, mp = 0.0;
+    /* the engine reads float32: the ranges are checked again on the narrowed values (1e100 -> inf,
+       1e-100 -> 0, 0.999999999 -> 1 would otherwise reach the wire) */
     const PlasmJson *v = plasm_json_get(body, "temperature");
-    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &t) || t < 0.0))
-        BAD("temperature must be a finite number >= 0");
+    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &t) || t < 0.0 || !isfinite((float)t)))
+        BAD("temperature must be a finite number >= 0 (float32)");
     v = plasm_json_get(body, "top_p");
-    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &tp) || tp <= 0.0 || tp > 1.0))
-        BAD("top_p must be a finite number in (0, 1]");
+    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &tp) || !((float)tp > 0.0f) || (float)tp > 1.0f))
+        BAD("top_p must be a finite number in (0, 1] (float32)");
     uint64_t tk = 0;
     v = plasm_json_get(body, "top_k");
-    if (v && v->type != PLASM_JSON_NULL && (!json_uint(v, &tk) || tk > UINT32_MAX))
+    if (v && v->type != PLASM_JSON_NULL && (json_uint(v, &tk) != 1 || tk > UINT32_MAX))
         BAD("top_k must be an integer >= 0");
     v = plasm_json_get(body, "min_p");
-    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &mp) || mp < 0.0 || mp >= 1.0))
-        BAD("min_p must be a finite number in [0, 1)");
+    if (v && v->type != PLASM_JSON_NULL && (!json_num(v, &mp) || mp < 0.0 || !((float)mp < 1.0f)))
+        BAD("min_p must be a finite number in [0, 1) (float32)");
     uint64_t seed = 0;
     v = plasm_json_get(body, "seed");
     if (v && v->type != PLASM_JSON_NULL) {
@@ -1202,20 +1371,25 @@ static int parse_common(const PlasmJson *body, Req *r, char *err, size_t errn) {
         return 400;
     }
     uint32_t room = e->max_total - (uint32_t)r->prompt.n;
+    /* max_completion_tokens, else max_tokens (null = not given) */
     const PlasmJson *mt = plasm_json_get(body, "max_completion_tokens");
-    if (!mt)
+    if (!mt || mt->type == PLASM_JSON_NULL)
         mt = plasm_json_get(body, "max_tokens");
     uint64_t m = room;
     if (mt && mt->type != PLASM_JSON_NULL) {
-        if (!json_uint(mt, &m) || m < 1)
+        int k = json_uint(mt, &m);
+        if (k == 0 || (k == 1 && m < 1))
             BAD("max_tokens must be a positive integer");
-        if (r->prompt.n + m > e->max_total) {
+        /* compare against the room left before any narrowing: prompt.n + m can wrap */
+        if (k < 0 || m > room) {
             snprintf(err, errn,
-                     "the prompt is %zu tokens and max_tokens is %llu; this engine holds %u tokens per request "
+                     "the prompt is %zu tokens and max_tokens is %s%.*s; this engine holds %u tokens per request "
                      "(prompt + output)",
-                     r->prompt.n, (unsigned long long)m, e->max_total);
+                     r->prompt.n, mt->len > 40 ? "..." : "", (int)(mt->len > 40 ? 40 : mt->len),
+                     mt->str + (mt->len > 40 ? mt->len - 40 : 0), e->max_total);
             return 400;
         }
+        r->max_explicit = 1;
     }
     r->max_new = (uint32_t)m;
     int rc = parse_sampling(body, r, err, errn);
@@ -1247,10 +1421,17 @@ static int parse_common(const PlasmJson *body, Req *r, char *err, size_t errn) {
         if (strlen(r->stops[i]) > r->max_stop)
             r->max_stop = strlen(r->stops[i]);
     const PlasmJson *sm = plasm_json_get(body, "stream");
+    if (sm && sm->type != PLASM_JSON_NULL && sm->type != PLASM_JSON_TRUE && sm->type != PLASM_JSON_FALSE)
+        BAD("stream must be a boolean");
     r->stream = sm && sm->type == PLASM_JSON_TRUE;
+    /* the usage chunk (choices: []) follows the finish chunk unless stream_options.include_usage is false */
     r->include_usage = 1;
     const PlasmJson *so = plasm_json_get(body, "stream_options");
+    if (so && so->type != PLASM_JSON_NULL && so->type != PLASM_JSON_OBJECT)
+        BAD("stream_options must be an object");
     const PlasmJson *iu = so ? plasm_json_get(so, "include_usage") : NULL;
+    if (iu && iu->type != PLASM_JSON_NULL && iu->type != PLASM_JSON_TRUE && iu->type != PLASM_JSON_FALSE)
+        BAD("stream_options.include_usage must be a boolean");
     if (iu && iu->type == PLASM_JSON_FALSE)
         r->include_usage = 0;
     return 0;
@@ -1262,11 +1443,16 @@ static int build_chat(const PlasmJson *body, Req *r, char *err, size_t errn) {
     int rc = plasm_render_qwen4_chat(body, &p, &o, err, errn);
     if (rc)
         return rc;
-    if (plasm_vocab_encode_prompt(G.vocab, &p, &r->prompt, err, errn) != 0) {
-        plasm_prompt_free(&p);
-        return 500;
-    }
+    /* the prompt must leave room for one output token: stop tokenizing as soon as it cannot */
+    int erc = plasm_vocab_encode_prompt_max(G.vocab, &p, G.eng.max_total - 1, &r->prompt, err, errn);
     plasm_prompt_free(&p);
+    if (erc == -2) {
+        snprintf(err, errn, "the prompt is more than %u tokens; this engine holds %u tokens per request (prompt + output)",
+                 G.eng.max_total - 1, G.eng.max_total);
+        return 400;
+    }
+    if (erc != 0)
+        return 500;
     PlasmToolParserConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.ids.think = plasm_vocab_ctl(G.vocab, PLASM_CTL_THINK);
@@ -1297,9 +1483,14 @@ static int build_completion(const PlasmJson *body, Req *r, char *err, size_t err
             if (p->items[i]->type != PLASM_JSON_NUMBER || strpbrk(p->items[i]->str, ".eE"))
                 all_int = 0;
         if (all_int) {
+            if (p->n >= G.eng.max_total) {
+                snprintf(err, errn, "the prompt is %zu tokens; this engine holds %u tokens per request (prompt + output)",
+                         p->n, G.eng.max_total);
+                return 400;
+            }
             for (size_t i = 0; i < p->n; i++) {
                 uint64_t x;
-                if (!json_uint(p->items[i], &x) || x >= plasm_vocab_size(G.vocab))
+                if (json_uint(p->items[i], &x) != 1 || x >= plasm_vocab_size(G.vocab))
                     BAD("prompt token id out of range");
                 plasm_ids_push(&r->prompt, (int32_t)x);
             }
@@ -1310,7 +1501,11 @@ static int build_completion(const PlasmJson *body, Req *r, char *err, size_t err
     }
     if (!p || p->type != PLASM_JSON_STRING)
         BAD("prompt must be a string or list of token IDs");
-    plasm_vocab_encode(G.vocab, (const uint8_t *)p->str, p->len, 1, &r->prompt);
+    if (plasm_vocab_encode_max(G.vocab, (const uint8_t *)p->str, p->len, 1, G.eng.max_total - 1, &r->prompt) != 0) {
+        snprintf(err, errn, "the prompt is more than %u tokens; this engine holds %u tokens per request (prompt + output)",
+                 G.eng.max_total - 1, G.eng.max_total);
+        return 400;
+    }
     return 0;
 }
 
@@ -1330,6 +1525,11 @@ static void handle_completion(Conn *c, int chat, const char *body, size_t blen, 
     if (G.eng.state != E_READY) {
         plasm_json_free(d);
         send_err(c, 503, "the engine is loading", keep_alive);
+        return;
+    }
+    if (G.eng.nqueued >= MAX_QUEUE) {
+        plasm_json_free(d);
+        send_err(c, 503, "too many requests are waiting for the engine; retry later", keep_alive);
         return;
     }
     Req *r = calloc(1, sizeof(*r));
@@ -1360,6 +1560,7 @@ static void handle_completion(Conn *c, int chat, const char *body, size_t blen, 
     c->ka = keep_alive;
     Engine *e = &G.eng;
     r->queued = 1;
+    e->nqueued++;
     if (e->qtail)
         e->qtail->qnext = r;
     else
@@ -1406,12 +1607,38 @@ static int hdr_is(const char *s, size_t n, const char *name) {
     return n == l && !strncasecmp(s, name, l);
 }
 
+/* a comma-separated header value holds tok as a whole element (case-insensitive) */
 static int has_token(const char *v, size_t n, const char *tok) {
-    size_t l = strlen(tok);
-    for (size_t i = 0; i + l <= n; i++)
-        if (!strncasecmp(v + i, tok, l))
+    size_t l = strlen(tok), i = 0;
+    while (i < n) {
+        while (i < n && (v[i] == ' ' || v[i] == '\t' || v[i] == ','))
+            i++;
+        size_t j = i;
+        while (j < n && v[j] != ',')
+            j++;
+        size_t e = j;
+        while (e > i && (v[e - 1] == ' ' || v[e - 1] == '\t'))
+            e--;
+        if (e - i == l && !strncasecmp(v + i, tok, l))
             return 1;
+        i = j;
+    }
     return 0;
+}
+
+/* RFC 9110 tchar */
+static int is_tchar(unsigned char c) {
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c && strchr("!#$%&'*+-.^_`|~", c));
+}
+
+/* The largest body a request can usefully have: every rendered byte is covered by tokens of at most max_cover
+   bytes and a JSON escape is at most 6 bytes per input byte, plus room for fields that are not rendered. */
+static size_t body_limit(void) {
+    Engine *e = &G.eng;
+    if (e->state != E_READY || !e->max_total)
+        return MAX_BODY;
+    uint64_t lim = (uint64_t)e->max_total * plasm_vocab_max_cover(G.vocab) * 6u + (1u << 20);
+    return lim < MAX_BODY ? (size_t)lim : MAX_BODY;
 }
 
 static void conn_process_requests(Conn *c);
@@ -1426,7 +1653,16 @@ static void conn_process(Conn *c) {
         c->in.n = 0; /* an incomplete request can no longer complete */
         c->close_after = 1;
         conn_flush(c);
+    } else if (!c->closed) {
+        conn_update_events(c); /* reading may resume */
     }
+}
+
+/* a framing error: answer, then close (the request boundary is unknown, so nothing after it is read) */
+static void conn_reject(Conn *c, int code, const char *msg) {
+    c->in.n = 0;
+    c->rd_eof = 1;
+    send_err(c, code, msg, 0);
 }
 
 static void conn_process_requests(Conn *c) {
@@ -1434,26 +1670,29 @@ static void conn_process_requests(Conn *c) {
         const char *s = c->in.p;
         const char *he = memmem(s, c->in.n, "\r\n\r\n", 4);
         if (!he) {
-            if (c->in.n > MAX_HEADER) {
-                send_err(c, 431, "request headers too large", 0);
-                c->in.n = 0;
-            }
+            if (c->in.n > MAX_HEADER)
+                conn_reject(c, 431, "request headers too large");
             return;
         }
         size_t hlen = (size_t)(he - s) + 4;
+        if (hlen > MAX_HEADER) { /* the limit holds for a complete header block too */
+            conn_reject(c, 431, "request headers too large");
+            return;
+        }
         const char *eol = memmem(s, hlen, "\r\n", 2);
         const char *sp1 = memchr(s, ' ', (size_t)(eol - s));
         const char *sp2 = sp1 ? memchr(sp1 + 1, ' ', (size_t)(eol - sp1 - 1)) : NULL;
-        if (!sp1 || !sp2) {
-            send_err(c, 400, "bad request line", 0);
-            c->in.n = 0;
+        size_t vl0 = sp2 ? (size_t)(eol - sp2 - 1) : 0;
+        if (!sp1 || !sp2 || sp1 == s || sp2 == sp1 + 1 || vl0 != 8 ||
+            (memcmp(sp2 + 1, "HTTP/1.1", 8) && memcmp(sp2 + 1, "HTTP/1.0", 8)) ||
+            memchr(sp1 + 1, '\n', (size_t)(sp2 - sp1 - 1))) {
+            conn_reject(c, 400, "bad request line");
             return;
         }
         char method[16], path[1024];
         size_t ml = (size_t)(sp1 - s), pl = (size_t)(sp2 - sp1 - 1);
         if (ml >= sizeof(method) || pl >= sizeof(path)) {
-            send_err(c, 400, "bad request line", 0);
-            c->in.n = 0;
+            conn_reject(c, 400, "bad request line");
             return;
         }
         memcpy(method, s, ml);
@@ -1463,51 +1702,86 @@ static void conn_process_requests(Conn *c) {
         char *q = strchr(path, '?');
         if (q)
             *q = 0;
-        int http10 = (size_t)(eol - sp2 - 1) == 8 && !memcmp(sp2 + 1, "HTTP/1.0", 8);
+        int http10 = !memcmp(sp2 + 1, "HTTP/1.0", 8);
         int keep_alive = !http10;
         size_t clen = 0;
-        int chunked = 0, expect = 0, bad_len = 0;
+        int n_len = 0, n_te = 0, chunked_only = 1, expect = 0, len_bad = 0, len_big = 0, hdr_bad = 0;
         const char *h = eol + 2;
-        while (h < he) {
+        while (h < he && !hdr_bad) {
             const char *le = memmem(h, (size_t)(he + 2 - h), "\r\n", 2);
             const char *colon = memchr(h, ':', (size_t)(le - h));
-            if (colon) {
-                const char *v = colon + 1;
-                while (v < le && (*v == ' ' || *v == '\t'))
-                    v++;
-                size_t vl = (size_t)(le - v);
-                if (hdr_is(h, (size_t)(colon - h), "content-length")) {
-                    clen = 0;
-                    if (!vl)
-                        bad_len = 1;
-                    for (size_t i = 0; i < vl; i++) {
-                        if (v[i] < '0' || v[i] > '9' || clen > MAX_BODY) {
-                            bad_len = 1;
-                            break;
-                        }
-                        clen = clen * 10 + (size_t)(v[i] - '0');
+            /* field-name ":" OWS value: a token name, no obsolete line folding, no bare CR / LF */
+            if (!colon || colon == h || memchr(h, '\n', (size_t)(le - h)) || memchr(h, '\r', (size_t)(le - h))) {
+                hdr_bad = 1;
+                break;
+            }
+            for (const char *x = h; x < colon; x++)
+                if (!is_tchar((unsigned char)*x))
+                    hdr_bad = 1;
+            if (hdr_bad)
+                break;
+            const char *v = colon + 1;
+            while (v < le && (*v == ' ' || *v == '\t'))
+                v++;
+            const char *ve = le;
+            while (ve > v && (ve[-1] == ' ' || ve[-1] == '\t'))
+                ve--;
+            size_t vl = (size_t)(ve - v);
+            if (hdr_is(h, (size_t)(colon - h), "content-length")) {
+                n_len++;
+                clen = 0;
+                if (!vl)
+                    len_bad = 1;
+                for (size_t i = 0; i < vl; i++) {
+                    if (v[i] < '0' || v[i] > '9') {
+                        len_bad = 1;
+                        break;
                     }
-                } else if (hdr_is(h, (size_t)(colon - h), "connection")) {
-                    if (has_token(v, vl, "close"))
-                        keep_alive = 0;
-                    else if (has_token(v, vl, "keep-alive"))
-                        keep_alive = 1;
-                } else if (hdr_is(h, (size_t)(colon - h), "transfer-encoding")) {
-                    chunked = has_token(v, vl, "chunked");
-                } else if (hdr_is(h, (size_t)(colon - h), "expect")) {
-                    expect = has_token(v, vl, "100-continue");
+                    if (clen > MAX_BODY)
+                        len_big = 1; /* keep scanning for syntax; the value is too large either way */
+                    else
+                        clen = clen * 10 + (size_t)(v[i] - '0');
                 }
+            } else if (hdr_is(h, (size_t)(colon - h), "connection")) {
+                if (has_token(v, vl, "close"))
+                    keep_alive = 0;
+                else if (has_token(v, vl, "keep-alive"))
+                    keep_alive = 1;
+            } else if (hdr_is(h, (size_t)(colon - h), "transfer-encoding")) {
+                n_te++;
+                if (!(vl == 7 && !strncasecmp(v, "chunked", 7)))
+                    chunked_only = 0;
+            } else if (hdr_is(h, (size_t)(colon - h), "expect")) {
+                expect = has_token(v, vl, "100-continue");
             }
             h = le + 2;
         }
-        if (chunked) {
-            send_err(c, 411, "chunked request bodies are not supported; send Content-Length", 0);
-            c->in.n = 0;
+        if (hdr_bad) {
+            conn_reject(c, 400, "malformed header field");
             return;
         }
-        if (bad_len || clen > MAX_BODY) {
-            send_err(c, bad_len ? 400 : 413, bad_len ? "bad Content-Length" : "request body too large", 0);
-            c->in.n = 0;
+        /* request framing must be unambiguous: one Content-Length, no Transfer-Encoding (and never both) */
+        if (n_te && n_len) {
+            conn_reject(c, 400, "both Transfer-Encoding and Content-Length");
+            return;
+        }
+        if (n_te) {
+            if (n_te == 1 && chunked_only)
+                conn_reject(c, 411, "chunked request bodies are not supported; send Content-Length");
+            else
+                conn_reject(c, 501, "unsupported Transfer-Encoding");
+            return;
+        }
+        if (n_len > 1) {
+            conn_reject(c, 400, "more than one Content-Length");
+            return;
+        }
+        if (len_bad) {
+            conn_reject(c, 400, "bad Content-Length");
+            return;
+        }
+        if (len_big || clen > body_limit()) {
+            conn_reject(c, 413, "request body too large");
             return;
         }
         if (c->in.n < hlen + clen) {
@@ -1541,25 +1815,15 @@ static void conn_process_requests(Conn *c) {
     }
 }
 
+/* Reads until EAGAIN or until the buffer holds IN_CAP bytes (then reading pauses until requests are consumed).
+   EOF is a half-close (`nc -N`, shutdown(SHUT_WR)): the client may still read, so answers and an in-flight
+   generation continue; a reset, a read error or a failed write is a disconnect and cancels it. */
 static void conn_readable(Conn *c) {
     char buf[65536];
-    if (c->rd_eof) { /* input is no longer polled, so this is EPOLLHUP / EPOLLERR: the peer is gone */
-        conn_close(c);
-        return;
-    }
-    for (;;) {
-        int64_t r = plasm_sys_read(c->fd, buf, sizeof(buf));
+    while (!c->rd_eof && c->in.n < IN_CAP) {
+        size_t want = IN_CAP - c->in.n < sizeof(buf) ? IN_CAP - c->in.n : sizeof(buf);
+        int64_t r = plasm_sys_read(c->fd, buf, want);
         if (r > 0) {
-            if (c->in.n + (size_t)r > MAX_HEADER + MAX_BODY + 4096) {
-                if (c->req) { /* an HTTP error cannot go into the middle of a response */
-                    conn_close(c);
-                    return;
-                }
-                c->in.n = 0;
-                c->rd_eof = 1; /* stop reading: one 413, then close */
-                send_err(c, 413, "request too large", 0);
-                return;
-            }
             plasm_buf_put(&c->in, buf, (size_t)r);
             continue;
         }
@@ -1567,14 +1831,11 @@ static void conn_readable(Conn *c) {
             continue;
         if (r == -EAGAIN)
             break;
-        if (r < 0 || c->req) {
-            /* an error, or EOF while a generation runs (a client that went away, as llama-server
-               treats it): the request is cancelled (SERVE_CB) or drained (SERVE_STDIN) */
+        if (r < 0) { /* ECONNRESET and friends: the client is gone */
             conn_close(c);
             return;
         }
-        c->rd_eof = 1; /* half-close after sending its requests: answer them, then close */
-        conn_update_events(c);
+        c->rd_eof = c->peer_eof = 1;
         break;
     }
     conn_process(c);
@@ -1592,7 +1853,17 @@ static void accept_all(void) {
             abort();
         c->fd = (int)fd;
         c->ev = EPOLLIN | EPOLLRDHUP;
-        ep_set(c->fd, c->ev, (uint64_t)(uintptr_t)c, EPOLL_CTL_ADD);
+        int rc = ep_set(c->fd, c->ev, (uint64_t)(uintptr_t)c, EPOLL_CTL_ADD);
+        if (rc) { /* not reachable through epoll: do not keep it */
+            logf_("epoll_ctl(ADD) for a client failed (%d): closing it", -rc);
+            plasm_sys_close(c->fd);
+            free(c);
+            continue;
+        }
+        c->all_next = G.conns;
+        if (G.conns)
+            G.conns->all_prev = c;
+        G.conns = c;
     }
 }
 
@@ -1741,6 +2012,11 @@ int main(int argc, char **argv) {
         logf_("%s", err);
         return 1;
     }
+    if (plasm_vocab_check_qwen4(G.vocab, err, sizeof(err)) != 0) { /* the ids below are Qwen4-35B-A3B ids */
+        logf_("%s", err);
+        plasm_vocab_free(G.vocab);
+        return 1;
+    }
     if (tokenize || render) {
         PlasmBuf in = {0};
         if (read_all_stdin(&in) != 0)
@@ -1772,11 +2048,12 @@ int main(int argc, char **argv) {
     }
     logf_("vocabulary %s: %u tokens, eos %d, loaded in %.2f s", plasm_vocab_path(G.vocab), plasm_vocab_size(G.vocab),
           plasm_vocab_eos(G.vocab), now_s() - t0);
-    for (int k = 0; k < PLASM_CTL_N; k++)
-        if (plasm_vocab_ctl(G.vocab, k) < 0) {
-            logf_("the vocabulary has no %s token: not a Qwen4 tokenizer", plasm_ctl_text[k]);
-            return 1;
-        }
+    /* The chat template is built in (tool_call.c: the Qwen4-35B-A3B template, pinned); say so when the GGUF
+       carries a template that does not look like that one. */
+    size_t tl;
+    const char *tpl = plasm_vocab_chat_template(G.vocab, &tl);
+    if (!memmem(tpl, tl, "Reasoning effort is set to", 26))
+        logf_("note: the GGUF chat template does not look like the Qwen4-35B-A3B template this front renders");
     uint32_t addr;
     if (!parse_ipv4(a.host, &addr)) {
         logf_("--host must be an IPv4 address");
@@ -1802,7 +2079,10 @@ int main(int argc, char **argv) {
         return 1;
     }
     G.lfd = (int)lfd;
-    ep_set(G.lfd, EPOLLIN, TAG_LISTEN, EPOLL_CTL_ADD);
+    if (ep_set(G.lfd, EPOLLIN, TAG_LISTEN, EPOLL_CTL_ADD) != 0) {
+        logf_("epoll_ctl(ADD) for the listening socket failed");
+        return 1;
+    }
 
     Engine *e = &G.eng;
     e->path = a.engine;
@@ -1817,7 +2097,7 @@ int main(int argc, char **argv) {
 
     struct epoll_event evs[256];
     while (!G.stop) {
-        int64_t n = plasm_sys_epoll_wait(G.epfd, evs, 256, -1);
+        int64_t n = plasm_sys_epoll_wait(G.epfd, evs, 256, linger_sweep());
         if (n == -EINTR)
             continue;
         if (n < 0) {
@@ -1839,8 +2119,17 @@ int main(int argc, char **argv) {
                 Conn *c = (Conn *)(uintptr_t)tag;
                 if (c->closed)
                     continue;
-                if (ev & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR))
+                if (c->lingering) {
+                    if (ev & (EPOLLHUP | EPOLLERR))
+                        conn_close(c);
+                    else
+                        conn_linger_read(c);
+                    continue;
+                }
+                if (ev & (EPOLLIN | EPOLLRDHUP))
                     conn_readable(c);
+                if (!c->closed && (ev & (EPOLLHUP | EPOLLERR))) /* reset or fully closed: a disconnect */
+                    conn_close(c);
                 if (!c->closed && (ev & EPOLLOUT))
                     conn_flush(c);
             }
@@ -1850,6 +2139,9 @@ int main(int argc, char **argv) {
     int rc = G.stop == 2 ? 1 : 0;
     logf_("shutting down");
     plasm_sys_close(G.lfd);
+    while (G.conns) /* idle keep-alive clients and unfinished answers */
+        conn_close(G.conns);
+    bury();
     if (e->in_fd >= 0) {
         plasm_sys_close(e->in_fd); /* the engine exits at the next request boundary */
         e->in_fd = -1;

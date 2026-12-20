@@ -40,9 +40,31 @@ int32_t plasm_vocab_lookup(const PlasmVocab *v, const char *s, size_t n);
 /* control token id of plasm_ctl_text[ctl], or -1 */
 int32_t plasm_vocab_ctl(const PlasmVocab *v, int ctl);
 
+/* The most input bytes one token covers (piece length; text length for special tokens): a text of n bytes
+ * needs at least ceil(n / this) tokens. */
+size_t plasm_vocab_max_cover(const PlasmVocab *v);
+/* The checks the native front needs before it serves Qwen4: tokenizer.ggml.model "gpt2", tokenizer.ggml.pre
+ * "qwen4" (or "qwen35", the llama.cpp type it maps to), BPE merges present, at most 248320 tokens (the engine's
+ * vocabulary), and the Qwen4-35B-A3B control tokens at their exact ids as CONTROL or USER_DEFINED tokens.
+ * 0, or -1 with err set. */
+int plasm_vocab_check_qwen4(const PlasmVocab *v, char *err, size_t errn);
+/* tokenizer.chat_template from the GGUF ("" if absent) */
+const char *plasm_vocab_chat_template(const PlasmVocab *v, size_t *len);
+
 void plasm_vocab_encode(const PlasmVocab *v, const uint8_t *text, size_t n, int parse_special, PlasmIds *out);
+/* The same with a budget: -2 (and a partial out) as soon as the text needs more than max_ids tokens, which is
+ * decided before the BPE work of an oversized word or text. 0 otherwise. */
+int plasm_vocab_encode_max(const PlasmVocab *v, const uint8_t *text, size_t n, int parse_special, size_t max_ids,
+                           PlasmIds *out);
 /* CONTROL segments -> their ids; TEMPLATE text -> parse_special; DATA text -> plain text. Adjacent text is
  * tokenized as one fragment, as llama.cpp does with the whole rendered string. 0, or -1 with err set. */
 int plasm_vocab_encode_prompt(const PlasmVocab *v, const PlasmPrompt *p, PlasmIds *out, char *err, size_t errn);
+/* With a budget: -2 when the prompt needs more than max_ids tokens. */
+int plasm_vocab_encode_prompt_max(const PlasmVocab *v, const PlasmPrompt *p, size_t max_ids, PlasmIds *out,
+                                  char *err, size_t errn);
+
+/* Qwen4-35B-A3B: the engine's vocabulary size and the control token ids (PLASM_CTL_* order) */
+#define PLASM_QWEN4_N_VOCAB 248320u
+extern const int32_t plasm_qwen4_ctl_ids[PLASM_CTL_N];
 
 #endif

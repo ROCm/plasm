@@ -17,7 +17,11 @@
  *      <think>..</think> becomes reasoning_content, <tool_call>..</tool_call> becomes tool_calls (Qwen4
  *      XML <function=NAME><parameter=K>V</parameter></function>, or a JSON {"name", "arguments"} object),
  *      everything else is content. Text is buffered to whole UTF-8 characters across token boundaries.
- *      A tool call cut off by max_tokens is never reported as a call (truncated = 1, finish "length").
+ *      Only a <tool_call> opened in content is a call: inside <think> the markup stays reasoning text until
+ *      </think>. A body becomes calls only when it is complete under the grammar its first character
+ *      selects (JSON for '{' / '[', XML for <function=), with every tag closed; a second <tool_call> before
+ *      </tool_call> does not close the first one (that body goes back to content). A tool call cut off by
+ *      max_tokens is never reported as a call (truncated = 1, finish "length").
  */
 #ifndef PLASM_TOOL_CALL_H
 #define PLASM_TOOL_CALL_H
@@ -82,22 +86,36 @@ void plasm_json_write(PlasmBuf *b, const PlasmJson *v, int style);
 /* ---------------------------------------------------------------- request options */
 enum { PLASM_EFFORT_OFF = 0, PLASM_EFFORT_LOW, PLASM_EFFORT_HIGH, PLASM_EFFORT_XHIGH };
 extern const char *const plasm_effort_names[4];
+/* the chat_template_kwargs keys a request may set (NULL-terminated); others are a 400 */
+extern const char *const plasm_template_kwargs[];
 
 typedef struct {
     int effort;              /* PLASM_EFFORT_* */
     int tools_active;        /* tools non-empty and tool_choice != "none": render tools, parse tool calls */
     int parallel_tool_calls; /* 0: keep only the first tool call */
+    int preserve_thinking;   /* 0: drop reasoning of assistant turns before the last user turn */
 } PlasmChatOptions;
 
-/* Validate tools / tool_choice / parallel_tool_calls and resolve the reasoning effort from
- * reasoning_effort and enable_thinking (top level or chat_template_kwargs). Returns 0, or 400 with a
- * message in err: tool_choice "required", a named tool_choice and strict schemas need constrained
- * decoding, which the engine does not do yet; enable_thinking and reasoning_effort must agree.
- * check_effort = 0 skips the Qwen4 effort checks (for fronts that pass effort to another template). */
+/* Validate tools / tool_choice / parallel_tool_calls / chat_template_kwargs and resolve the reasoning effort
+ * from reasoning_effort and enable_thinking (top level or chat_template_kwargs; both places must agree).
+ * Effort: "off" (default), "low", "high", "xhigh"; "none" means "off"; enable_thinking alone means "high";
+ * anything else is a 400. Returns 0, or 400 with a message in err: tool_choice "required", a named
+ * tool_choice and strict schemas need constrained decoding, which the engine does not do yet.
+ * check_effort = 0 accepts any reasoning_effort string (non-"off" maps to "high"); both fronts pass 1. */
 int plasm_chat_resolve_options(const PlasmJson *body, PlasmChatOptions *o, int check_effort, char *err,
                                size_t errn);
 /* The same check on raw JSON (ctypes entry point). */
 int plasm_tool_validate_request(const char *json, size_t n, int check_effort, char *err, size_t errn);
+/* ctypes entry point: validate (check_effort = 1) and return the resolved effort (PLASM_EFFORT_*) and
+ * preserve_thinking, so the proxy passes the template the same options the native front renders. */
+int plasm_tool_request_options(const char *json, size_t n, int *effort, int *preserve_thinking, char *err,
+                               size_t errn);
+
+/* Function names (tool definitions, history, generated calls): non-empty, no control bytes (NUL included),
+ * no '<' or '>'. */
+int plasm_tool_name_valid(const char *s, size_t n);
+/* Longest prefix of s[0..n) of at most max bytes that does not split a UTF-8 character. */
+size_t plasm_utf8_prefix(const char *s, size_t n, size_t max);
 
 /* ---------------------------------------------------------------- chat template */
 enum {

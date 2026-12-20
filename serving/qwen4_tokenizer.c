@@ -53,7 +53,13 @@ struct PlasmVocab {
     uint32_t nspecial;
     int32_t eos;
     int32_t ctl[PLASM_CTL_N];
+    size_t max_cover;
+    uint64_t nmerge;
+    const char *model, *pre, *tpl; /* tokenizer.ggml.model / .pre / tokenizer.chat_template, into the mapping */
+    uint64_t model_len, pre_len, tpl_len;
 };
+
+const int32_t plasm_qwen4_ctl_ids[PLASM_CTL_N] = {248045, 248046, 248068, 248069, 248058, 248059};
 
 void plasm_ids_push(PlasmIds *ids, int32_t id) {
     if (ids->n == ids->cap) {
@@ -373,12 +379,19 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
             rd_skip_value(&r, t, 0);
         } else if (KEYIS("tokenizer.ggml.eos_token_id") && (t == 4 || t == 5)) {
             v->eos = (int32_t)rd_u32(&r);
+        } else if (t == 8 && KEYIS("tokenizer.ggml.model")) {
+            v->model = rd_str(&r, &v->model_len);
+        } else if (t == 8 && KEYIS("tokenizer.ggml.pre")) {
+            v->pre = rd_str(&r, &v->pre_len);
+        } else if (t == 8 && KEYIS("tokenizer.chat_template")) {
+            v->tpl = rd_str(&r, &v->tpl_len);
         } else {
             rd_skip_value(&r, t, 0);
         }
 #undef KEYIS
     }
-    if (r.bad || !tok_at || !type_at || ntok != ntype || ntok == 0 || ntok > 0x7FFFFFF0u) {
+    /* at most 2^26 tokens: the id hash table (2 x n slots, uint32) cannot overflow */
+    if (r.bad || !tok_at || !type_at || ntok != ntype || ntok == 0 || ntok > (1u << 26)) {
         vfail(err, errn, "bad or missing tokenizer.ggml.tokens / token_type metadata", v->path);
         plasm_vocab_free(v);
         return NULL;
@@ -388,7 +401,7 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
     v->tok_len = malloc(sizeof(uint32_t) * v->n);
     v->ttype = malloc(sizeof(int32_t) * v->n);
     uint32_t cap = 1;
-    while (cap < v->n * 2u)
+    while (cap < v->n * 2u) /* n <= 2^26: cap <= 2^27 */
         cap <<= 1;
     v->ht = calloc(cap, sizeof(uint32_t));
     v->ht_mask = cap - 1;
@@ -448,6 +461,12 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
     }
 
     /* merges: (left id, right id) -> first rank, merged id */
+    if (nmerge > ((uint64_t)1 << 28)) {
+        vfail(err, errn, "too many merges", v->path);
+        plasm_vocab_free(v);
+        return NULL;
+    }
+    v->nmerge = merge_at ? nmerge : 0;
     uint64_t mcap = 1;
     while (mcap < (nmerge ? nmerge : 1) * 2)
         mcap <<= 1;
@@ -530,6 +549,12 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
         off = o;
     }
     v->piece_off[v->n] = (uint32_t)off;
+    v->max_cover = 1;
+    for (uint32_t i = 0; i < v->n; i++) {
+        size_t c = v->piece_off[i + 1] - v->piece_off[i];
+        if (c > v->max_cover)
+            v->max_cover = c;
+    }
 
     /* special cache */
     v->special = malloc(sizeof(int32_t) * v->n);
@@ -542,10 +567,51 @@ PlasmVocab *plasm_vocab_load(const char *path, char *err, size_t errn) {
     }
     g_sort_vocab = v;
     qsort(v->special, v->nspecial, sizeof(int32_t), cmp_special_q);
+    for (uint32_t k = 0; k < v->nspecial; k++)
+        if (v->tok_len[v->special[k]] > v->max_cover)
+            v->max_cover = v->tok_len[v->special[k]];
     for (int c = 0; c < PLASM_CTL_N; c++)
         v->ctl[c] = plasm_vocab_lookup(v, plasm_ctl_text[c], strlen(plasm_ctl_text[c]));
     return v;
 }
+
+static int str_is(const char *s, uint64_t n, const char *w) { return s && n == strlen(w) && !memcmp(s, w, n); }
+
+int plasm_vocab_check_qwen4(const PlasmVocab *v, char *err, size_t errn) {
+    const char *why = NULL;
+    if (!str_is(v->model, v->model_len, "gpt2"))
+        why = "tokenizer.ggml.model is not \"gpt2\" (byte-level BPE)";
+    else if (!str_is(v->pre, v->pre_len, "qwen4") && !str_is(v->pre, v->pre_len, "qwen35"))
+        why = "tokenizer.ggml.pre is not \"qwen4\": this front implements only the Qwen4 pre-tokenizer";
+    else if (!v->nmerge)
+        why = "no tokenizer.ggml.merges";
+    else if (v->n > PLASM_QWEN4_N_VOCAB)
+        why = "more tokens than the engine's 248320-token vocabulary";
+    if (!why)
+        for (int c = 0; c < PLASM_CTL_N && !why; c++) {
+            int32_t id = plasm_qwen4_ctl_ids[c];
+            int t = plasm_vocab_type(v, id);
+            if (v->ctl[c] != id || (t != TT_CONTROL && t != TT_USER_DEFINED)) {
+                if (err && errn)
+                    snprintf(err, errn, "%s: %s is not the control token %d: not the Qwen4-35B-A3B vocabulary", v->path,
+                             plasm_ctl_text[c], (int)id);
+                return -1;
+            }
+        }
+    if (why) {
+        if (err && errn)
+            snprintf(err, errn, "%s: %s", v->path, why);
+        return -1;
+    }
+    return 0;
+}
+
+const char *plasm_vocab_chat_template(const PlasmVocab *v, size_t *len) {
+    *len = v->tpl ? (size_t)v->tpl_len : 0;
+    return v->tpl ? v->tpl : "";
+}
+
+size_t plasm_vocab_max_cover(const PlasmVocab *v) { return v->max_cover; }
 
 void plasm_vocab_free(PlasmVocab *v) {
     if (!v)
@@ -802,10 +868,13 @@ static void bpe_word(const PlasmVocab *v, BpeWork *w, const unsigned char *wb, s
             plasm_ids_push(out, w->syms[i].id);
 }
 
-/* unicode_regex_split_custom_qwen35 + BPE of each word */
-static void encode_text(const PlasmVocab *v, const unsigned char *s, size_t n, PlasmIds *out) {
+/* unicode_regex_split_custom_qwen35 + BPE of each word. -2 once out would hold more than max ids. */
+static int encode_text(const PlasmVocab *v, const unsigned char *s, size_t n, size_t max, PlasmIds *out) {
     if (!n)
-        return;
+        return 0;
+    if (out->n > max || (n + v->max_cover - 1) / v->max_cover > max - out->n)
+        return -2;
+    int over = 0;
     uint32_t *cp = malloc(sizeof(uint32_t) * (n + 1));
     uint8_t *fl = malloc(n + 1);
     unsigned char *wb = malloc(4 * n + 4);
@@ -826,11 +895,14 @@ static void encode_text(const PlasmVocab *v, const unsigned char *s, size_t n, P
             size_t wl_ = 0;                                                                                            \
             for (size_t q_ = prev; q_ < e_; q_++)                                                                      \
                 wl_ += cpt_to_utf8(cp[q_], wb + wl_);                                                                  \
-            bpe_word(v, &w, wb, wl_, out);                                                                             \
+            if (out->n > max || (wl_ + v->max_cover - 1) / v->max_cover > max - out->n)                                \
+                over = 1;                                                                                              \
+            else                                                                                                       \
+                bpe_word(v, &w, wb, wl_, out);                                                                         \
         }                                                                                                              \
         prev = e_;                                                                                                     \
     } while (0)
-    while (pos < nc) {
+    while (pos < nc && !over) {
         uint32_t c = GC(pos), f = GF(pos);
         if (c == 0x27 && pos + 1 < nc) {
             uint32_t cn = LOW(GC(pos + 1));
@@ -910,6 +982,7 @@ static void encode_text(const PlasmVocab *v, const unsigned char *s, size_t n, P
     free(cp);
     free(fl);
     free(wb);
+    return over || out->n > max ? -2 : 0;
 }
 
 /* ---------------------------------------------------------------- special partition */
@@ -996,26 +1069,54 @@ static void partition(const PlasmVocab *v, const unsigned char *s, size_t n, Fra
     free(b.f);
 }
 
-void plasm_vocab_encode(const PlasmVocab *v, const uint8_t *text, size_t n, int parse_special, PlasmIds *out) {
-    if (!parse_special) {
-        encode_text(v, text, n, out);
-        return;
-    }
+int plasm_vocab_encode_max(const PlasmVocab *v, const uint8_t *text, size_t n, int parse_special, size_t max_ids,
+                           PlasmIds *out) {
+    if (!parse_special)
+        return encode_text(v, text, n, max_ids, out);
+    if ((n + v->max_cover - 1) / v->max_cover > max_ids)
+        return -2;
     Frags fs = {0};
     partition(v, text, n, &fs);
-    for (size_t i = 0; i < fs.n; i++) {
-        if (fs.f[i].id >= 0)
-            plasm_ids_push(out, fs.f[i].id);
-        else
-            encode_text(v, text + fs.f[i].off, fs.f[i].len, out);
+    int rc = 0;
+    for (size_t i = 0; i < fs.n && !rc; i++) {
+        if (fs.f[i].id >= 0) {
+            if (out->n >= max_ids)
+                rc = -2;
+            else
+                plasm_ids_push(out, fs.f[i].id);
+        } else {
+            rc = encode_text(v, text + fs.f[i].off, fs.f[i].len, max_ids, out);
+        }
     }
     free(fs.f);
+    return rc;
 }
 
-int plasm_vocab_encode_prompt(const PlasmVocab *v, const PlasmPrompt *p, PlasmIds *out, char *err, size_t errn) {
+void plasm_vocab_encode(const PlasmVocab *v, const uint8_t *text, size_t n, int parse_special, PlasmIds *out) {
+    plasm_vocab_encode_max(v, text, n, parse_special, (size_t)-1, out);
+}
+
+int plasm_vocab_encode_prompt_max(const PlasmVocab *v, const PlasmPrompt *p, size_t max_ids, PlasmIds *out,
+                                  char *err, size_t errn) {
+    if ((p->text.n + v->max_cover - 1) / v->max_cover > max_ids)
+        return -2; /* cannot fit: decided before any work */
     PlasmBuf run = {0};
     const unsigned char *base = (const unsigned char *)p->text.p;
-    for (size_t i = 0; i < p->nsegs; i++) {
+    int rc = 0;
+#define FLUSH_RUN()                                                                                                    \
+    do {                                                                                                               \
+        if (!rc)                                                                                                       \
+            rc = encode_text(v, (const unsigned char *)run.p, run.n, max_ids, out);                                    \
+        run.n = 0;                                                                                                     \
+    } while (0)
+#define PUSH_ID(id_)                                                                                                   \
+    do {                                                                                                               \
+        if (!rc && out->n >= max_ids)                                                                                  \
+            rc = -2;                                                                                                   \
+        if (!rc)                                                                                                       \
+            plasm_ids_push(out, (id_));                                                                                \
+    } while (0)
+    for (size_t i = 0; i < p->nsegs && !rc; i++) {
         const PlasmSeg *sg = &p->segs[i];
         if (sg->kind == PLASM_SEG_CONTROL) {
             int32_t id = plasm_vocab_ctl(v, sg->ctl);
@@ -1025,19 +1126,17 @@ int plasm_vocab_encode_prompt(const PlasmVocab *v, const PlasmPrompt *p, PlasmId
                 plasm_buf_free(&run);
                 return -1;
             }
-            encode_text(v, (const unsigned char *)run.p, run.n, out);
-            run.n = 0;
-            plasm_ids_push(out, id);
+            FLUSH_RUN();
+            PUSH_ID(id);
         } else if (sg->kind == PLASM_SEG_DATA) {
             plasm_buf_put(&run, base + sg->off, sg->len);
         } else {
             Frags fs = {0};
             partition(v, base + sg->off, sg->len, &fs);
-            for (size_t k = 0; k < fs.n; k++) {
+            for (size_t k = 0; k < fs.n && !rc; k++) {
                 if (fs.f[k].id >= 0) {
-                    encode_text(v, (const unsigned char *)run.p, run.n, out);
-                    run.n = 0;
-                    plasm_ids_push(out, fs.f[k].id);
+                    FLUSH_RUN();
+                    PUSH_ID(fs.f[k].id);
                 } else {
                     plasm_buf_put(&run, base + sg->off + fs.f[k].off, fs.f[k].len);
                 }
@@ -1045,7 +1144,13 @@ int plasm_vocab_encode_prompt(const PlasmVocab *v, const PlasmPrompt *p, PlasmId
             free(fs.f);
         }
     }
-    encode_text(v, (const unsigned char *)run.p, run.n, out);
+    FLUSH_RUN();
+#undef FLUSH_RUN
+#undef PUSH_ID
     plasm_buf_free(&run);
-    return 0;
+    return rc;
+}
+
+int plasm_vocab_encode_prompt(const PlasmVocab *v, const PlasmPrompt *p, PlasmIds *out, char *err, size_t errn) {
+    return plasm_vocab_encode_prompt_max(v, p, (size_t)-1, out, err, errn);
 }

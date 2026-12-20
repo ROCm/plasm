@@ -27,7 +27,7 @@ EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
 SWA_COMMIT_TEST := test_scheduler_swa_commit
 
-.PHONY: all objs test verify-zero-libc clean
+.PHONY: all objs test test-sanitize verify-zero-libc clean
 
 all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) \
      $(TOOL_TEST)
@@ -90,11 +90,44 @@ test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_TEST) $(
 	./$(TOOL_TEST)
 	$(PYTHON) -I gen_qwen4_ucls.py --check
 	$(PYTHON) -I test_tool_call_cpu.py
+	$(MAKE) --no-print-directory test-sanitize
 
-# Allowed libc imports of the C tool-calling objects: memory, strings, formatting, file mapping (tokenizer).
-TOOL_LIBC := (malloc|calloc|realloc|free|abort|mem(chr|cmp|cpy|move|set)|str(cmp|len|ncmp|stc)|snprintf|vsnprintf|fwrite|stderr|qsort|open|open64|close|fstat|fstat64|stat|stat64|mmap|mmap64|munmap|opendir|readdir|readdir64|closedir|strstr|__[a-z_0-9]*_chk|__stack_chk_fail|__errno_location)
-# The native front must not reach the network through libc: sockets and epoll are http_epoll.o's raw syscalls.
-SERVE_NO_LIBC := (socket|bind|listen|accept|accept4|connect|epoll_create|epoll_create1|epoll_ctl|epoll_wait|epoll_pwait|send|sendto|sendmsg|recv|recvfrom|recvmsg|read|write|setsockopt|getsockname|poll|select)
+# The C front under AddressSanitizer + UndefinedBehaviorSanitizer (no recovery; leaks fail the run): the unit
+# tests, then the CLI and both engine-protocol suites of test_tool_call_cpu.py against the sanitized server.
+SAN_DIR   := san
+SAN_FLAGS := -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra \
+             -Werror -std=c11
+SAN_ENV   := ASAN_OPTIONS=detect_leaks=1:abort_on_error=0:exitcode=86 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1
+
+$(SAN_DIR)/$(TOOL_TEST): test_tool_call.c tool_call.c tool_call.h qwen4_tokenizer.c qwen4_tokenizer.h qwen4_ucls.h
+	@mkdir -p $(SAN_DIR)
+	$(CC) $(SAN_FLAGS) test_tool_call.c tool_call.c qwen4_tokenizer.c -o $@
+
+$(SAN_DIR)/$(SERVE_BIN): plasm_openai_serve.c tool_call.c tool_call.h qwen4_tokenizer.c qwen4_tokenizer.h qwen4_ucls.h \
+                         http_epoll.o
+	@mkdir -p $(SAN_DIR)
+	$(CC) $(SAN_FLAGS) plasm_openai_serve.c tool_call.c qwen4_tokenizer.c http_epoll.o -o $@
+
+test-sanitize: $(SAN_DIR)/$(TOOL_TEST) $(SAN_DIR)/$(SERVE_BIN) $(TOOL_LIB)
+	$(SAN_ENV) ./$(SAN_DIR)/$(TOOL_TEST)
+	$(SAN_ENV) PLASM_OPENAI_SERVE=$(CURDIR)/$(SAN_DIR)/$(SERVE_BIN) TOOL_CALL_ONLY='^(cli|stdin|cb)/' \
+		$(PYTHON) -I test_tool_call_cpu.py
+
+# Audited libc imports (exact names, nothing else). Fortified variants are listed one by one. The lists are
+# wrapped, and make joins wrapped lines with a space: NOSP drops those spaces from the regex.
+EMPTY     :=
+NOSP       = $(subst $(EMPTY) $(EMPTY),,$(1))
+FORTIFY   := __memcpy_chk|__memmove_chk|__memset_chk|__snprintf_chk|__vsnprintf_chk|__stack_chk_fail
+# tool_call.o / qwen4_tokenizer.o: memory, strings, formatting, and file mapping (the GGUF vocabulary).
+TOOL_LIBC := $(call NOSP,abort|calloc|free|malloc|realloc|qsort|memchr|memcmp|memcpy|memmove|memset|strcmp|strlen|strncmp|\
+             strstr|snprintf|vsnprintf|fwrite|stderr|open|open64|close|fstat|fstat64|stat|stat64|mmap|mmap64|munmap|\
+             opendir|readdir|readdir64|closedir|__errno_location|$(FORTIFY))
+# plasm_openai_serve.o: no libc network or socket IO at all (sockets and epoll are http_epoll.o's raw syscalls);
+# only the engine child process (fork, pipe2, dup2, execv, waitpid, kill), time, randomness and strings.
+SERVE_LIBC := $(call NOSP,_exit|abort|calloc|free|malloc|realloc|clock_gettime|time|gmtime_r|strftime|nanosleep|close|dup2|\
+              execv|fcntl|fork|getenv|setenv|getpid|getrandom|kill|pipe2|sigaction|signal|waitpid|memchr|memcmp|\
+              memcpy|memmem|memmove|memset|snprintf|strchr|strcmp|strdup|strlen|strncasecmp|strpbrk|strtod|strtol|shutdown|\
+              __isoc23_strtol|__isoc99_strtol|$(FORTIFY))
 
 verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 	@for f in $(CORE_OBJS); do \
@@ -106,15 +139,15 @@ verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 	done
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 	@for f in $(TOOL_OBJS); do \
-		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^($(TOOL_LIBC)|plasm_.*)$$' || true); \
+		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^($(TOOL_LIBC)|plasm_[a-z0-9_]+)$$' || true); \
 		if [ -n "$$ext" ]; then \
-			echo "ERROR: $$f imports more than the allowed libc subset: $$ext"; \
+			echo "ERROR: $$f imports more than the audited libc subset: $$ext"; \
 			exit 1; \
 		fi; \
 	done
-	@ext=$$(nm -u plasm_openai_serve.o | awk '{print $$2}' | grep -Ex '$(SERVE_NO_LIBC)' || true); \
+	@ext=$$(nm -u plasm_openai_serve.o | awk '{print $$2}' | grep -Ev '^($(SERVE_LIBC)|plasm_[a-z0-9_]+)$$' || true); \
 	if [ -n "$$ext" ]; then \
-		echo "ERROR: plasm_openai_serve.o calls libc network / IO entry points: $$ext"; \
+		echo "ERROR: plasm_openai_serve.o imports more than the audited libc subset: $$ext"; \
 		exit 1; \
 	fi
 	@echo "LIBC_SUBSET_OK: $(TOOL_OBJS) plasm_openai_serve.o (network IO via http_epoll.o)"
@@ -122,3 +155,4 @@ verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 clean:
 	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_OBJS) $(TOOL_LIB) \
 		$(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST)
+	rm -rf $(SAN_DIR)

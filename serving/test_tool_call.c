@@ -549,12 +549,339 @@ static void test_parser_tools(void) {
     }
 }
 
+/* ---------------------------------------------------------------- review follow-ups */
+
+static int utf8_ok(const char *s) {
+    const unsigned char *u = (const unsigned char *)s;
+    size_t n = strlen(s), i = 0;
+    while (i < n) {
+        unsigned c = u[i];
+        size_t l = c < 0x80 ? 1 : (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 0;
+        if (!l || i + l > n)
+            return 0;
+        for (size_t k = 1; k < l; k++)
+            if ((u[i + k] & 0xC0) != 0x80)
+                return 0;
+        i += l;
+    }
+    return 1;
+}
+
+/* one call body between <tool_call> and </tool_call>; returns the parser (caller frees) */
+static PlasmToolParser *one_body(const char *body, int closed, int hit_length, Run *r) {
+    run_init(r, 0, 1, TOOLS);
+    feed_id(r, T_TC);
+    feed_bytes(r, body);
+    if (closed)
+        feed_id(r, T_TC_END);
+    run_finish(r, hit_length);
+    return r->p;
+}
+
+static void test_reasoning_calls(void) {
+    /* P0.3: <tool_call> inside <think> is reasoning text, never a call; reasoning lasts until </think> */
+    Run r;
+    run_init(&r, 0, 1, TOOLS);
+    feed_id(&r, T_THINK);
+    feed_bytes(&r, "maybe");
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "{\"name\":\"get_weather\"}");
+    feed_id(&r, T_TC_END);
+    feed_bytes(&r, "but not");
+    feed_id(&r, T_THINK_END);
+    feed_bytes(&r, "answer");
+    run_finish(&r, 0);
+    CHECK_STR(run_reasoning(&r), "maybe<tool_call>{\"name\":\"get_weather\"}</tool_call>but not");
+    CHECK_STR(run_content(&r), "answer");
+    CHECK(plasm_tool_parser_num_calls(r.p) == 0);
+    CHECK_STR(plasm_tool_parser_finish_reason(r.p), "stop");
+    run_free(&r);
+
+    /* the same with the prompt's open <think> (reasoning on), then a real call after </think> */
+    run_init(&r, 1, 1, TOOLS);
+    feed_bytes(&r, "x");
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "<function=get_weather>\n</function>");
+    feed_id(&r, T_TC_END);
+    feed_id(&r, T_THINK_END);
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "<function=get_weather>\n<parameter=city>\nOslo\n</parameter>\n</function>");
+    feed_id(&r, T_TC_END);
+    run_finish(&r, 0);
+    CHECK_STR(run_reasoning(&r), "x<tool_call><function=get_weather>\n</function></tool_call>");
+    CHECK(plasm_tool_parser_num_calls(r.p) == 1);
+    CHECK_STR(plasm_tool_parser_call_arguments(r.p, 0), "{\"city\":\"Oslo\"}");
+    CHECK_STR(plasm_tool_parser_finish_reason(r.p), "tool_calls");
+    run_free(&r);
+
+    /* reasoning cut off by max_tokens with markup inside: still reasoning, no call, no truncated call */
+    run_init(&r, 1, 1, TOOLS);
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "<function=get_weather>");
+    run_finish(&r, 1);
+    CHECK_STR(run_reasoning(&r), "<tool_call><function=get_weather>");
+    CHECK(plasm_tool_parser_num_calls(r.p) == 0 && !plasm_tool_parser_truncated(r.p));
+    CHECK_STR(plasm_tool_parser_finish_reason(r.p), "length");
+    run_free(&r);
+
+    /* a stray </tool_call> in content stays text */
+    run_init(&r, 0, 1, TOOLS);
+    feed_bytes(&r, "a");
+    feed_id(&r, T_TC_END);
+    feed_bytes(&r, "b");
+    run_finish(&r, 0);
+    CHECK_STR(run_content(&r), "a</tool_call>b");
+    run_free(&r);
+}
+
+static void test_malformed_calls(void) {
+    Run r;
+    /* P0.4: a second <tool_call> does not close the first; the later one is cut off: nothing is a call */
+    run_init(&r, 0, 1, TOOLS);
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "<function=f><parameter=x>Par\n");
+    CHECK(plasm_tool_parser_num_calls(r.p) == 0);
+    feed_id(&r, T_TC);
+    CHECK(plasm_tool_parser_num_calls(r.p) == 0); /* not streamed as a call */
+    feed_bytes(&r, "<function=g><parameter=x>partial");
+    run_finish(&r, 1);
+    CHECK(plasm_tool_parser_num_calls(r.p) == 0);
+    CHECK(plasm_tool_parser_truncated(r.p));
+    CHECK_STR(plasm_tool_parser_finish_reason(r.p), "length");
+    CHECK_STR(run_content(&r), "<tool_call><function=f><parameter=x>Par\n");
+    run_free(&r);
+
+    /* a nested opener, then a complete call: only the complete one counts */
+    run_init(&r, 0, 1, TOOLS);
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "junk");
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "<function=get_weather>\n</function>");
+    feed_id(&r, T_TC_END);
+    run_finish(&r, 0);
+    CHECK(plasm_tool_parser_num_calls(r.p) == 1);
+    CHECK_STR(run_content(&r), "<tool_call>junk");
+    run_free(&r);
+
+    /* structurally incomplete bodies are content, even when </tool_call> closes them */
+    static const char *bad[] = {
+        "<function=get_weather>\n<parameter=city>\nRome\n</parameter>\n",           /* no </function> */
+        "<function=get_weather>\n<parameter=city>\nRome\n</function>",              /* no </parameter> */
+        "<function=get_weather>\n<parameter=city>\nRo<parameter=days>\n3\n</parameter>\n</function>",
+        "<function=get_weather>\n<parameter=>\nx\n</parameter>\n</function>",        /* empty key */
+        "<function=get_weather>\nstray text\n</function>",                          /* text between tags */
+        "<function=get_weather>\n</function>\ntrailing",                            /* text after the call */
+        "<function=get_weather>\n<function=g>\n</function>",                        /* nested function */
+        "<function=>\n</function>",                                                 /* empty name */
+        "<function=a\x01b>\n</function>",                                           /* control byte in name */
+        "text <function=get_weather>\n</function>",                                 /* not at the start */
+        "{\"text\": \"<function=get_weather></function>\"}",                        /* JSON, not a call */
+        "{\"name\": \"get_weather\", \"arguments\": [1]}",                          /* arguments not an object */
+        "{\"name\": \"get_weather\", \"arguments\": \"{oops\"}",                    /* bad argument string */
+        "{\"name\": \"f\\u0000ake\", \"arguments\": {}}",                           /* NUL in the name (P1.5) */
+        "{\"name\": \"\", \"arguments\": {}}",
+        "[{\"name\": \"get_weather\"}, {\"nope\": 1}]",                             /* one bad element */
+        "[]",
+        "{\"name\": \"get_weather\"",                                               /* incomplete JSON */
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        one_body(bad[i], 1, 0, &r);
+        CHECK(plasm_tool_parser_num_calls(r.p) == 0);
+        if (plasm_tool_parser_num_calls(r.p))
+            fprintf(stderr, "  accepted malformed body %zu: %s\n", i, bad[i]);
+        CHECK_STR(plasm_tool_parser_finish_reason(r.p), "stop");
+        CHECK(!strncmp(run_content(&r), "<tool_call>", 11));
+        run_free(&r);
+    }
+
+    /* well-formed bodies */
+    struct {
+        const char *body, *name, *args;
+        size_t ncalls;
+    } good[] = {
+        {"  <function=get_weather>\n<parameter=city>\nA\n</parameter>\n<parameter=city>\nB\n</parameter>\n</function>\n",
+         "get_weather", "{\"city\":\"B\"}", 1},
+        {"<function=get_weather></function>\n<function=lookup>\n<parameter=q>\n7\n</parameter>\n</function>", "lookup",
+         "{\"q\":7}", 2},
+        {"[{\"name\": \"a\", \"arguments\": null}, {\"function\": {\"name\": \"b\", \"parameters\": {\"k\": 1}}}]", "b",
+         "{\"k\":1}", 2},
+        {"{\"name\": \"caf\xc3\xa9\", \"arguments\": \"\\n{\\\"n\\\": 18446744073709551616}\"}", "caf\xc3\xa9",
+         "{\"n\":18446744073709551616}", 1},
+        {"<function=get_weather>\n<parameter=city>\nuses <b> and </b>\n</parameter>\n</function>", "get_weather",
+         "{\"city\":\"uses <b> and </b>\"}", 1},
+    };
+    for (size_t i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+        one_body(good[i].body, 1, 0, &r);
+        CHECK(plasm_tool_parser_num_calls(r.p) == good[i].ncalls);
+        size_t last = good[i].ncalls - 1;
+        CHECK_STR(plasm_tool_parser_call_name(r.p, last), good[i].name);
+        CHECK_STR(plasm_tool_parser_call_arguments(r.p, last), good[i].args);
+        CHECK_STR(run_content(&r), "");
+        run_free(&r);
+    }
+
+    /* <think> markup inside a call body is body text */
+    run_init(&r, 0, 1, TOOLS);
+    feed_id(&r, T_TC);
+    feed_bytes(&r, "<function=get_weather>\n<parameter=city>\n");
+    feed_id(&r, T_THINK);
+    feed_bytes(&r, "\n</parameter>\n</function>");
+    feed_id(&r, T_TC_END);
+    run_finish(&r, 0);
+    CHECK(plasm_tool_parser_num_calls(r.p) == 1);
+    CHECK_STR(plasm_tool_parser_call_arguments(r.p, 0), "{\"city\":\"<think>\"}");
+    run_free(&r);
+}
+
+static void test_review_options(void) {
+    char err[512];
+    /* P1.3: only model options in chat_template_kwargs */
+    static const char *bad_kw[] = {
+        "{\"chat_template_kwargs\": {\"chat_template\": \"x\"}}",
+        "{\"tool_choice\": \"none\", \"chat_template_kwargs\": {\"tools\": [{\"type\": \"function\", \"function\": "
+        "{\"name\": \"f\", \"strict\": true}}]}}",
+        "{\"chat_template_kwargs\": {\"tokenize\": true}}",
+        "{\"chat_template_kwargs\": {\"tokenizer_kwargs\": {}}}",
+        "{\"chat_template_kwargs\": {\"return_tensors\": \"pt\"}}",
+        "{\"chat_template_kwargs\": {\"add_generation_prompt\": false}}",
+    };
+    for (size_t i = 0; i < sizeof(bad_kw) / sizeof(bad_kw[0]); i++) {
+        CHECK(validate(bad_kw[i], err) == 400 && strstr(err, "not supported"));
+        CHECK(plasm_tool_validate_request(bad_kw[i], strlen(bad_kw[i]), 0, err, sizeof(err)) == 400);
+    }
+    CHECK(validate("{\"chat_template_kwargs\": {\"enable_thinking\": true, \"reasoning_effort\": \"high\", "
+                   "\"preserve_thinking\": false}}",
+                   err) == 0);
+    CHECK(validate("{\"preserve_thinking\": 1}", err) == 400);
+    CHECK(validate("{\"reasoning_effort\": 3}", err) == 400);
+    CHECK(validate("{\"reasoning_effort\": \"minimal\"}", err) == 400);
+    /* P1.5: names */
+    CHECK(validate("{\"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"f\\u0000ake\"}}]}", err) == 400);
+    CHECK(validate("{\"tools\": [{\"type\": \"function\", \"function\": {\"name\": \"a<b\"}}]}", err) == 400);
+    CHECK(plasm_tool_name_valid("get_weather.v2-x", 16) && !plasm_tool_name_valid("a\0b", 3) &&
+          !plasm_tool_name_valid("", 0) && !plasm_tool_name_valid("a\nb", 3));
+
+    /* P1.1: one resolution: default off, none -> off, kwargs respected */
+    struct {
+        const char *req;
+        int effort, preserve;
+    } cases[] = {
+        {"{}", PLASM_EFFORT_OFF, 1},
+        {"{\"reasoning_effort\": \"none\"}", PLASM_EFFORT_OFF, 1},
+        {"{\"chat_template_kwargs\": {\"reasoning_effort\": \"low\"}}", PLASM_EFFORT_LOW, 1},
+        {"{\"reasoning_effort\": \"xhigh\", \"chat_template_kwargs\": {\"reasoning_effort\": \"xhigh\"}}",
+         PLASM_EFFORT_XHIGH, 1},
+        {"{\"enable_thinking\": true, \"preserve_thinking\": false}", PLASM_EFFORT_HIGH, 0},
+        {"{\"chat_template_kwargs\": {\"preserve_thinking\": false}}", PLASM_EFFORT_OFF, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int eff = -1, pt = -1;
+        CHECK(plasm_tool_request_options(cases[i].req, strlen(cases[i].req), &eff, &pt, err, sizeof(err)) == 0);
+        CHECK(eff == cases[i].effort && pt == cases[i].preserve);
+    }
+    int eff;
+    CHECK(plasm_tool_request_options("{\"reasoning_effort\": \"medium\"}", 31, &eff, NULL, err, sizeof(err)) == 400);
+
+    /* P2: an error message never ends inside a UTF-8 character */
+    char role[128];
+    memset(role, 'r', 63);
+    memcpy(role + 63, "\xc3\xa9", 3);
+    char req[512];
+    snprintf(req, sizeof(req), "{\"messages\": [{\"role\": \"%s\", \"content\": \"x\"}]}", role);
+    int st;
+    char *s = render(req, &st, err);
+    CHECK(s == NULL && st == 400 && utf8_ok(err));
+    CHECK(strstr(err, "unsupported role") != NULL);
+    plasm_tool_free(s);
+    snprintf(req, sizeof(req), "{\"chat_template_kwargs\": {\"%s\": 1}}", role);
+    CHECK(validate(req, err) == 400 && utf8_ok(err));
+    /* role comparisons are length-aware */
+    s = render("{\"messages\": [{\"role\": \"user\\u0000junk\", \"content\": \"x\"}]}", &st, err);
+    CHECK(s == NULL && st == 400);
+    plasm_tool_free(s);
+}
+
+static void test_review_render(void) {
+    char err[512];
+    int st;
+    /* P1.4: Python str.strip() (Unicode whitespace), as PR #104's renderer and the template's trim do */
+    char *s = render("{\"messages\": [{\"role\": \"assistant\", \"content\": \"\\u00a0yo\\u3000\","
+                     " \"reasoning_content\": \"\\u2003r\\u2028\\u0085\"}]}",
+                     &st, err);
+    CHECK_STR(s, "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n"
+                 "<|im_start|>assistant\n<think>r</think>yo<|im_end|>\n<|im_start|>assistant\n<think></think>");
+    plasm_tool_free(s);
+    /* non-whitespace format characters are kept (U+200B is not str.isspace()) */
+    s = render("{\"messages\": [{\"role\": \"assistant\", \"content\": \"\\u200byo\"}]}", &st, err);
+    CHECK(s && strstr(s, "</think>\xe2\x80\x8byo<|im_end|>"));
+    plasm_tool_free(s);
+    /* an explicit null reasoning_content is no reasoning (m.get("reasoning_content", m.get("reasoning"))) */
+    s = render("{\"messages\": [{\"role\": \"assistant\", \"content\": \"yo\", \"reasoning_content\": null,"
+               " \"reasoning\": \"thought\"}]}",
+               &st, err);
+    CHECK(s && strstr(s, "<|im_start|>assistant\n<think></think>yo<|im_end|>"));
+    plasm_tool_free(s);
+    s = render("{\"messages\": [{\"role\": \"assistant\", \"content\": \"yo\", \"reasoning\": \"thought\"}]}", &st,
+               err);
+    CHECK(s && strstr(s, "<think>thought</think>yo"));
+    plasm_tool_free(s);
+    /* non-string, non-list content: json.dumps (", ", ": ", ASCII escapes) */
+    s = render("{\"messages\": [{\"role\": \"user\", \"content\": {\"a\": [1, \"\\u00e9\"]}}]}", &st, err);
+    CHECK(s && strstr(s, "user\n{\"a\": [1, \"\\u00e9\"]}<|im_end|>"));
+    plasm_tool_free(s);
+    /* preserve_thinking false: reasoning only on and after the last user turn */
+    const char *hist = "\"messages\": [{\"role\": \"user\", \"content\": \"a\"},"
+                       " {\"role\": \"assistant\", \"content\": \"A\", \"reasoning_content\": \"ra\"},"
+                       " {\"role\": \"user\", \"content\": \"b\"},"
+                       " {\"role\": \"assistant\", \"content\": \"B\", \"reasoning_content\": \"rb\"}]";
+    char req[1024];
+    snprintf(req, sizeof(req), "{%s}", hist);
+    s = render(req, &st, err);
+    CHECK(s && strstr(s, "<think>ra</think>A") && strstr(s, "<think>rb</think>B"));
+    plasm_tool_free(s);
+    snprintf(req, sizeof(req), "{\"chat_template_kwargs\": {\"preserve_thinking\": false}, %s}", hist);
+    s = render(req, &st, err);
+    CHECK(s && strstr(s, "<think></think>A") && strstr(s, "<think>rb</think>B"));
+    plasm_tool_free(s);
+
+    /* P1.9: reordering many tool results is O(n log n) and exact */
+    enum { NP = 8000 };
+    PlasmBuf b = {0};
+    plasm_buf_puts(&b, "{\"messages\": [{\"role\": \"user\", \"content\": \"go\"}, {\"role\": \"assistant\", \"tool_calls\": [");
+    for (int i = 0; i < NP; i++)
+        plasm_buf_printf(&b, "%s{\"id\": \"c%d\", \"function\": {\"name\": \"f\", \"arguments\": {}}}", i ? ", " : "", i);
+    plasm_buf_puts(&b, "]}");
+    for (int i = NP - 1; i >= 0; i--)
+        plasm_buf_printf(&b, ", {\"role\": \"tool\", \"tool_call_id\": \"c%d\", \"content\": \"r%d\"}", i, i);
+    plasm_buf_puts(&b, "]}");
+    s = plasm_render_qwen4_chat_flat(b.p, b.n, &st, err, sizeof(err));
+    CHECK(s != NULL);
+    int in_order = s != NULL;
+    const char *q = s;
+    for (int i = 0; i < NP && in_order; i++) {
+        char want[48];
+        snprintf(want, sizeof(want), "tool\nr%d\n<|im_end|>", i);
+        const char *f = strstr(q, want);
+        if (!f)
+            in_order = 0;
+        else
+            q = f + strlen(want);
+    }
+    CHECK(in_order);
+    plasm_tool_free(s);
+    plasm_buf_free(&b);
+}
+
 int main(void) {
     test_json();
     test_options();
     test_render();
     test_parser_basic();
     test_parser_tools();
+    test_reasoning_calls();
+    test_malformed_calls();
+    test_review_options();
+    test_review_render();
     if (g_fail) {
         fprintf(stderr, "test_tool_call: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;

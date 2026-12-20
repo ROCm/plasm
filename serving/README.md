@@ -43,7 +43,8 @@ Model and GPU-architecture backends plug into `serving/` at either layer:
 make -C serving -j8 all
 make -C serving verify-zero-libc
 ./serving/test_serving_phase1
-make -C serving test        # also runs test_tool_call and test_tool_call_cpu.py
+make -C serving test        # also runs test_tool_call and test_tool_call_cpu.py, then test-sanitize
+make -C serving test-sanitize  # the C front under ASan + UBSan (unit tests + server end-to-end tests)
 ```
 
 ## Native OpenAI-Compatible Server With Tool Calling
@@ -57,9 +58,9 @@ make -C serving all
 The engine must speak the `SERVE_STDIN` or `SERVE_CB` protocol on stdin/stdout; the
 server detects which one from the engine's startup lines. Chat requests accept
 `tools`, `tool_choice` (`"auto"`/`"none"`), `parallel_tool_calls`, `reasoning_effort`
-(`off`/`low`/`high`/`xhigh`, default `off`), `enable_thinking` and
-`chat_template_kwargs`. Responses carry `reasoning_content`, `content` and
+(`off`/`low`/`high`/`xhigh`, default `off`; `none` means `off`; anything else is a 400),
+`enable_thinking`, `preserve_thinking` and `chat_template_kwargs` (keys
+`enable_thinking`, `reasoning_effort` and `preserve_thinking` only). `openai_proxy.py` applies the same rules. Responses carry `reasoning_content`, `content` and
 `tool_calls`; a tool call cut off by `max_tokens` finishes with `"length"` and
 `"truncated_tool_call": true`. `--tokenize [--special]` and `--render` read stdin and
 print token IDs for offline checks.
-

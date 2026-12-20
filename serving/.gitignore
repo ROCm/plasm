@@ -4,3 +4,4 @@ test_tool_call
 test_scheduler_evict
 test_scheduler_preempt
 test_scheduler_swa_commit
+san/
