@@ -272,7 +272,9 @@ default rel
 ; Dense BF16 GEMM images (kernels/k_cb_dense_*_ergo.asm: the TEP4 Gluon core tep4/gluon/dense_gemm.py,
 ; compiled by gluon/build_dense.py) dispatched by cb_disp_dense; geometry in cb_dg_geom, M ranges in cb_dg_sel_*
 %define CK_NORM_ADD_BF16        45  ; engine_kernels/k_cb_ergo_norm_add_bf16_rows (token-parallel shared expert)
-%define CK_DG_BASE              46  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_ERGO_GQA_VERIFY      46  ; kernels/k_cb_gqa_verify_fp8_ergo (tiles <= 8 rows, 1 wave of 1024 VGPRs a WG)
+%define GQA_VERIFY_LDS          56832           ; its LDS (generator --nst 3)
+%define CK_DG_BASE              47  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -436,6 +438,7 @@ kn_42: db 'ergo_moe_up_m64_n256_k256_b2_w4m2.bin',0
 kn_43: db 'ergo_moe_dn_m64_n256_k256_b2_w4m2.bin',0
 kn_44: db 'k_cb_moe_bucket_m64_ergo.bin',0
 kn_45: db 'k_cb_ergo_norm_add_bf16_rows.bin',0
+kn_46: db 'k_cb_gqa_verify_fp8_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -446,7 +449,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44, kn_45
+    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -463,7 +466,10 @@ ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_f
 %endif
 cb_ar2_fused_on:    dd CB_AR2_FUSED_DEFAULT ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
 global ergo_dense_gl
-global ergo_shtp_min_m
+global ergo_shtp_min_m, ergo_attn_verify
+; 1: verify / multi-row decode tiles of the 16 global layers through k_cb_gqa_verify_fp8_ergo (K/V read
+; once a (tile, KV head, split); 3x pairv at 16 x 7 rows, 95K context); 0: pairv (SWA layers always pairv)
+ergo_attn_verify:   dd 1
 ; Token-parallel shared expert from this M up (0 = off): GPU r runs the whole shared expert on its quarter
 ; of the rows and adds the normed output into its routed partials, so the FFN all-reduce is M rows, not 2M.
 %ifdef ERGO_SHARED_TOKPAR
@@ -3450,6 +3456,8 @@ muse_cb_forward_816b:
 .gqa_pairv:
     cmp     dword [cb_n_pf_tiles], 0
     jne     .gqa_pf
+    call    .gqa_use_verify
+    jnz     .gqa_verify
     mov     edi, ebx
     mov     esi, CK_ERGO_GQA_PAIRV
     call    cb_get_kern
@@ -3463,6 +3471,27 @@ muse_cb_forward_816b:
     mov     r9d, 18432
     call    kfd_mgpu_enqueue
     jmp     .gqa_disp_done
+.gqa_verify:
+    mov     edi, ebx                ; global layer, no prefill tiles: k_cb_gqa_verify_fp8_ergo
+    mov     esi, CK_ERGO_GQA_VERIFY
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 12]
+    imul    ecx, [rsp + 32]
+    imul    ecx, ecx, (MS_KV_PER_GPU * 32)
+    mov     edi, ebx
+    mov     r8d, 32
+    mov     r9d, GQA_VERIFY_LDS
+    call    kfd_mgpu_enqueue
+    jmp     .gqa_disp_done
+.gqa_use_verify:
+    ; ZF = 0: use k_cb_gqa_verify_fp8_ergo (ergo_attn_verify and a global layer); frame of the caller
+    ; is [rsp + 8 + ...] here (return address on the stack)
+    mov     rax, [rsp + 8 + 24]
+    mov     eax, [rax + ErgoLayer.is_full_attn]
+    and     eax, [ergo_attn_verify]
+    ret
 .gqa_pf:
     ; Mixed / prefill step with k_cb_gqa_pf: decodev over the <= 2-row tiles (this kernarg, list and count
     ; patched), then k_cb_gqa_pf over the prefill tiles; both write the same partials (or the fused BF16 out).
@@ -3490,6 +3519,22 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
     jmp     .gqa_pf_dec_done
 .gqa_pf_dec_pairv:
+    call    .gqa_use_verify
+    jz      .gqa_pf_dec_pairv_k
+    mov     edi, ebx                ; global layer: k_cb_gqa_verify_fp8_ergo over the verify tiles
+    mov     esi, CK_ERGO_GQA_VERIFY
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [cb_n_dec_tiles]
+    imul    ecx, [rsp + 32]
+    imul    ecx, ecx, (MS_KV_PER_GPU * 32)
+    mov     edi, ebx
+    mov     r8d, 32
+    mov     r9d, GQA_VERIFY_LDS
+    call    kfd_mgpu_enqueue
+    jmp     .gqa_pf_dec_done
+.gqa_pf_dec_pairv_k:
     mov     edi, ebx                ; speculative verify tiles (K + 1 rows)
     mov     esi, CK_ERGO_GQA_PAIRV
     call    cb_get_kern
