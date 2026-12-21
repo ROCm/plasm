@@ -26,7 +26,8 @@
 ; kfd_mgpu_set_csbar_mode(edi = enable) -> void
 ; kfd_mgpu_set_grid_yz(edi = groups_y, esi = groups_z) -> void
 ; grid y/z (in workgroups) of every later dispatch until set back to (1, 1)
-; kfd_mgpu_set_cluster(edi = cx, esi = cy, edx = cz) -> void
+; kfd_mgpu_set_cluster(edi = cx, esi = cy, edx = cz) -> void   (2D/3D clusters; for a 1D cluster a caller can
+; instead pass the cluster size in r8d bits 16..23 of a single enqueue, which takes precedence)
 ; workgroup cluster dims (1..16 each) of every later dispatch until set back to (1, 1, 1). Clustered
 ; dispatches go out as HSA_AMD_PACKET_TYPE_EXT_KERNEL_DISPATCH (vendor packet, AmdFormat 3): the grid
 ; (x in workgroups = grid_x / block_x, y, z) must be a whole number of clusters on every axis. Kernels see
@@ -1577,6 +1578,8 @@ kfd_mgpu_enqueue:
     ret
 
 .cluster_pkt:
+    test r11d,0xFF                      ; already an ext packet (1D cluster from r8d bits 16..23): keep it
+    jz .store_hdr
     ; Rewrite the packet as hsa_amd_ext_kernel_dispatch_packet_t (hsa_ext_amd.h): header type 0 (vendor
     ; specific) with the same barrier / fence bits, AmdFormat 3 at +2, setup (dims) at +3, workgroup
     ; sizes as before, +0x0C u32 cluster_count_x, +0x10 u16 cluster_count_y, +0x12 u16 cluster_count_z,
