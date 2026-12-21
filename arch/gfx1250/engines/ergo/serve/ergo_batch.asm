@@ -187,6 +187,8 @@ default rel
 %include "tep4/kernels/ergo_moe_dn_m16_n128_k512_b2.inc"
 %include "tep4/kernels/ergo_moe_up_m32_n128_k512_b2.inc"
 %include "tep4/kernels/ergo_moe_dn_m32_n128_k512_b2.inc"
+%include "tep4/kernels/ergo_moe_up_m64_n256_k256_b2_w4m2.inc"   ; prefill tier (BM 64, BLOCK_N 256, 2x2 warps)
+%include "tep4/kernels/ergo_moe_dn_m64_n256_k256_b2_w4m2.inc"
 %define T4U(f)                  ERGO_MOE_UP_M16_N128_K512_B2_ %+ f
 %define T4D(f)                  ERGO_MOE_DN_M16_N128_K512_B2_ %+ f
 %if (ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_UP_M32_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_DN_M32_N128_K512_B2_KARG_SIZE)
@@ -198,10 +200,22 @@ default rel
 %if (ERGO_MOE_UP_M16_N128_K512_B2_BLOCK_X != 128) || (ERGO_MOE_UP_M32_N128_K512_B2_BLOCK_X != 128) || (ERGO_MOE_DN_M16_N128_K512_B2_BLOCK_X != 128) || (ERGO_MOE_DN_M32_N128_K512_B2_BLOCK_X != 128)
     %error "tep4 expert GEMMs: expected 128-thread workgroups"
 %endif
+%if (ERGO_MOE_UP_M64_N256_K256_B2_W4M2_KARG_SIZE != ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M64_N256_K256_B2_W4M2_KARG_SIZE != ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE)
+    %error "tep4 m64 / m16 expert GEMM kernarg layouts differ"
+%endif
+%if (ERGO_MOE_UP_M64_N256_K256_B2_W4M2_KA_MAX_TILES != ERGO_MOE_UP_M16_N128_K512_B2_KA_MAX_TILES) || (ERGO_MOE_UP_M64_N256_K256_B2_W4M2_KA_PROFILE_SCRATCH != ERGO_MOE_UP_M16_N128_K512_B2_KA_PROFILE_SCRATCH) || (ERGO_MOE_DN_M64_N256_K256_B2_W4M2_KA_N_X_ROWS != ERGO_MOE_DN_M16_N128_K512_B2_KA_N_X_ROWS) || (ERGO_MOE_DN_M64_N256_K256_B2_W4M2_KA_PROFILE_SCRATCH != ERGO_MOE_DN_M16_N128_K512_B2_KA_PROFILE_SCRATCH)
+    %error "tep4 m64 / m16 expert GEMM kernarg layouts differ"
+%endif
+%if (ERGO_MOE_UP_M64_N256_K256_B2_W4M2_BLOCK_X != 128) || (ERGO_MOE_DN_M64_N256_K256_B2_W4M2_BLOCK_X != 128)
+    %error "tep4 m64 expert GEMMs: expected 128-thread workgroups"
+%endif
 %define T4_UP_NB                (MS_MOE_INTER / 128)    ; 32 N blocks (BLOCK_N 128)
 %define T4_DN_NB                (MS_HIDDEN / 128)       ; 64 N blocks
 %ifndef ERGO_T4_M32_MIN_M
 %define ERGO_T4_M32_MIN_M       256             ; M >= this: 32-row expert tiles
+%endif
+%ifndef ERGO_T4_M64_MIN_M
+%define ERGO_T4_M64_MIN_M       640             ; M >= this: 64-row tiles, BLOCK_N 256 (12-21: M 1024 237 -> 206 us, M 4096 675 -> 468 us up+down)
 %endif
 
 ; ---------------------------------------------------------------------------
@@ -251,7 +265,10 @@ default rel
 %define CK_BUCKET_M32           39  ; kernels/k_cb_moe_bucket_m32_ergo (32-row tiles)
 %define CK_NORM_SCAT_Y16        40  ; kernels/k_cb_ergo_moe_norm_scatter_y16_ergo (BF16 tile rows)
 %define CK_LAMP_AR2_FUSED       41  ; kernels/k_cb_lamp_ar2_fused_tp4_ergo (one-dispatch two-hop AR, TP4)
-%define CK_COUNT                42
+%define CK_T4_UP_M64            42  ; tep4/kernels/ergo_moe_up_m64_n256_k256_b2_w4m2 (prefill tier)
+%define CK_T4_DN_M64            43  ; tep4/kernels/ergo_moe_dn_m64_n256_k256_b2_w4m2
+%define CK_BUCKET_M64           44  ; kernels/k_cb_moe_bucket_m32_ergo with BM_LOG2 6
+%define CK_COUNT                45
 %define CB_AR2_NWG              512             ; its workgroups (256 threads, rows strided): min(M, this)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
@@ -410,6 +427,9 @@ kn_38: db 'k_cb_quant_mxfp8_bf16_ergo.bin',0
 kn_39: db 'k_cb_moe_bucket_m32_ergo.bin',0
 kn_40: db 'k_cb_ergo_moe_norm_scatter_y16_ergo.bin',0
 kn_41: db 'k_cb_lamp_ar2_fused_tp4_ergo.bin',0
+kn_42: db 'ergo_moe_up_m64_n256_k256_b2_w4m2.bin',0
+kn_43: db 'ergo_moe_dn_m64_n256_k256_b2_w4m2.bin',0
+kn_44: db 'k_cb_moe_bucket_m64_ergo.bin',0
 
 align 8
 cb_kname_tbl:
@@ -417,7 +437,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41
+    dq kn_41, kn_42, kn_43, kn_44
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -1421,7 +1441,7 @@ muse_cb_init:
     CB_SLICE tile_tok_ids,   (256 * 1024)
     CB_SLICE tok_tile_slot,  (128 * 1024)
     CB_SLICE meta,           (  4 * 1024)
-    CB_SLICE tile_mid_q4,    (136 * 1024 * 1024)    ; TEP4 MXFP8: <= 34816 rows x 4096
+    CB_SLICE tile_mid_q4,    (152 * 1024 * 1024)    ; TEP4 MXFP8: <= 38912 rows x 4096 (BM 64 at M 4096: 8M + 64*63 = 36800)
     CB_SLICE tile_mid_sc,    (  6 * 1024 * 1024)
     CB_SLICE tile_dn_f32,    (1056 * 1024 * 1024)
     CB_SLICE ffn_mid,        (128 * 1024 * 1024)
@@ -2704,6 +2724,9 @@ muse_cb_forward_816b:
     cmp     eax, ERGO_T4_M32_MIN_M
     jb      .t4_bm_ok
     mov     ecx, 5
+    cmp     eax, ERGO_T4_M64_MIN_M
+    jb      .t4_bm_ok
+    mov     ecx, 6
 .t4_bm_ok:
     mov     [rsp + 72], ecx
     mov     r9d, 1
@@ -3556,8 +3579,10 @@ muse_cb_forward_816b:
     mov     r12, rax
     mov     esi, CK_MOE_BUCKET_FAST
     cmp     dword [rsp + 72], 5
-    jne     .t4_bk_k
+    jb      .t4_bk_k
     mov     esi, CK_BUCKET_M32
+    je      .t4_bk_k
+    mov     esi, CK_BUCKET_M64
 .t4_bk_k:
     mov     edi, ebx
     call    cb_get_kern
@@ -3601,17 +3626,22 @@ muse_cb_forward_816b:
     mov     r12, rax
     mov     esi, CK_T4_UP_M16
     mov     r13d, ERGO_MOE_UP_M16_N128_K512_B2_LDS
+    mov     dword [rsp + 80], (T4_UP_NB * 128)      ; max_tiles * 32 workgroups x 128
     cmp     dword [rsp + 72], 5
-    jne     .t4_up_k
+    jb      .t4_up_k
     mov     esi, CK_T4_UP_M32
     mov     r13d, ERGO_MOE_UP_M32_N128_K512_B2_LDS
+    je      .t4_up_k
+    mov     esi, CK_T4_UP_M64
+    mov     r13d, ERGO_MOE_UP_M64_N256_K256_B2_W4M2_LDS
+    mov     dword [rsp + 80], (MS_MOE_INTER / 256 * 128)   ; BLOCK_N 256: max_tiles * 16 workgroups x 128
 .t4_up_k:
     mov     edi, ebx
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, [rsp + 76]
-    imul    ecx, ecx, (T4_UP_NB * 128)  ; max_tiles * 32 workgroups x 128
+    imul    ecx, [rsp + 80]
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, r13d
@@ -3647,17 +3677,22 @@ muse_cb_forward_816b:
     mov     r12, rax
     mov     esi, CK_T4_DN_M16
     mov     r13d, ERGO_MOE_DN_M16_N128_K512_B2_LDS
+    mov     dword [rsp + 80], (T4_DN_NB * 128)      ; max_tiles * 64 workgroups x 128
     cmp     dword [rsp + 72], 5
-    jne     .t4_dn_k
+    jb      .t4_dn_k
     mov     esi, CK_T4_DN_M32
     mov     r13d, ERGO_MOE_DN_M32_N128_K512_B2_LDS
+    je      .t4_dn_k
+    mov     esi, CK_T4_DN_M64
+    mov     r13d, ERGO_MOE_DN_M64_N256_K256_B2_W4M2_LDS
+    mov     dword [rsp + 80], (MS_HIDDEN / 256 * 128)      ; BLOCK_N 256: max_tiles * 32 workgroups x 128
 .t4_dn_k:
     mov     edi, ebx
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, [rsp + 76]
-    imul    ecx, ecx, (T4_DN_NB * 128)  ; max_tiles * 64 workgroups x 128
+    imul    ecx, [rsp + 80]
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, r13d
