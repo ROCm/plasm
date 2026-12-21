@@ -90,7 +90,9 @@ TEP4_KERNELS := \
 	ergo_moe_up_m32_n128_k512_b2 \
 	ergo_moe_dn_m32_n128_k512_b2
 
-ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS)
+# BM 64 / 128 bucket images: k_cb_moe_bucket_m32_ergo.asm with BM_LOG2 6 / 7 (prefill tiles for the tep4 GEMMs)
+BUCKET_BM_KERNELS := k_cb_moe_bucket_m64_ergo k_cb_moe_bucket_m128_ergo
+ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
 REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS))
 
@@ -144,6 +146,11 @@ $(patsubst %,$(BUILD)/%.bin,$(MUSE_KERNELS)): $(BUILD)/%.bin: $(MUSE)/kernels/%.
 # tep4 images: the same flags as ergo/tep4/Makefile (byte-identical to tep4/build/*.bin)
 $(patsubst %,$(BUILD)/%.bin,$(TEP4_KERNELS)): $(BUILD)/%.bin: $(ERGO)/tep4/kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_ext.inc | $(BUILD)
 	$(NASM) -I$(ROOT)/toolchain/isa/ -Wall -Werror -f bin $< -o $@
+
+$(BUILD)/k_cb_moe_bucket_m64_ergo.bin: kernels/k_cb_moe_bucket_m32_ergo.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DBM_LOG2=6 $< -o $@
+$(BUILD)/k_cb_moe_bucket_m128_ergo.bin: kernels/k_cb_moe_bucket_m32_ergo.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DBM_LOG2=7 $< -o $@
 
 check-kernels:
 	@missing=0; for b in $(REQUIRED_BINS); do \

@@ -62,6 +62,7 @@ def _ergo_moe_gemm(
     NUM_BUFFERS: gl.constexpr,
     num_warps: gl.constexpr,
     W_CACHE: gl.constexpr = "",
+    WARP_M: gl.constexpr = 1,
 ):
     gl.static_assert(K % BLOCK_K == 0)
     gl.static_assert(N % BLOCK_N == 0)
@@ -93,7 +94,35 @@ def _ergo_moe_gemm(
     SHARED_WS: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[256, 16]], [PN_S, PK_S], [1, 0])
     SHARED_XS: gl.constexpr = gl.SwizzledSharedLayout(vec=1, per_phase=1, max_phase=1, order=[1, 0])
 
-    if num_warps == 2:
+    if WARP_M == 2 and num_warps == 4:  # 2 warps along M x 2 along N (prefill tiles, BM >= 32)
+        WMMA: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [1, 0]], reg_bases=[], instr_shape=[16, 16, 128]
+        )
+        WMMA_P: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [1, 0]], reg_bases=[], instr_shape=[16, 16, 64]
+        )
+    elif WARP_M == 2 and num_warps == 8:  # 2 along M x 4 along N
+        WMMA: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [0, 2], [1, 0]], reg_bases=[], instr_shape=[16, 16, 128]
+        )
+        WMMA_P: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [0, 2], [1, 0]], reg_bases=[], instr_shape=[16, 16, 64]
+        )
+    elif WARP_M == 4 and num_warps == 8:  # 4 along M x 2 along N
+        WMMA: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [1, 0], [2, 0]], reg_bases=[], instr_shape=[16, 16, 128]
+        )
+        WMMA_P: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [1, 0], [2, 0]], reg_bases=[], instr_shape=[16, 16, 64]
+        )
+    elif num_warps == 8:  # 8 along N
+        WMMA: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [0, 2], [0, 4]], reg_bases=[], instr_shape=[16, 16, 128]
+        )
+        WMMA_P: gl.constexpr = gl.amd.AMDWMMALayout(
+            3, transposed=True, warp_bases=[[0, 1], [0, 2], [0, 4]], reg_bases=[], instr_shape=[16, 16, 64]
+        )
+    elif num_warps == 2:
         WMMA: gl.constexpr = gl.amd.AMDWMMALayout(
             3, transposed=True, warp_bases=[[0, 1]], reg_bases=[], instr_shape=[16, 16, 128]
         )

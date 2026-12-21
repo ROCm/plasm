@@ -1511,13 +1511,15 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
     te, tt, slot, n = bucket_bm(loc, bm, max_tiles, W.n)
     rows = max_tiles * bm
     en = (1 + 0.2 * rng.standard_normal((64, HID))).astype(F32)  # expert_output_norm.scale
-    up_k, dn_k = f"ergo_moe_up_m{bm}_n128_k512_b2", f"ergo_moe_dn_m{bm}_n128_k512_b2"
+    cfg = a.t4_cfg if bm >= 64 else "n128_k512_b2"  # BM 16 / 32: the images the engine uses
+    bn = int(cfg.split("_")[0][1:])
+    up_k, dn_k = f"ergo_moe_up_m{bm}_{cfg}", f"ergo_moe_dn_m{bm}_{cfg}"
     ui, di = t4_iface(up_k), t4_iface(dn_k)
     live = sorted(set(te[:n].tolist()))
     tag = f"moe_tep4_M{M}_bm{bm}"
     print(
         f"  M={M} BM={bm}: {int((loc >= 0).sum())} local routes over {len(live)} experts -> {n} tiles "
-        f"(max_tiles {max_tiles}: {max_tiles * (INTER // 128)} up / {max_tiles * (HID // 128)} down workgroups)"
+        f"(max_tiles {max_tiles}: {max_tiles * (INTER // bn)} up / {max_tiles * (HID // bn)} down workgroups, {cfg})"
     )
     sp = Spec(a.work, tag)
     for nm, (p, nb) in T4.paths.items():
@@ -1541,7 +1543,7 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
         [(0x00, "ptr", "xq"), (0x08, "ptr", "xs"), (0x10, "ptr", "xb"), (0x18, "u32", M), (0x1C, "u32", 0)],
     )
     sp.dispatch(
-        a, "k_cb_moe_bucket_fast" if bm == 16 else "k_cb_moe_bucket_m32_ergo", 256, 64, 2048, 64,
+        a, "k_cb_moe_bucket_fast" if bm == 16 else f"k_cb_moe_bucket_m{bm}_ergo", 256, 64, 2048, 64,
         [
             (0x00, "ptr", "topk"), (0x08, "ptr", "te"), (0x10, "ptr", "tt"), (0x18, "ptr", "slot"),
             (0x20, "ptr", "meta"), (0x28, "u32", M), (0x2C, "u32", max_tiles), (0x30, "u32", 0),
@@ -1554,14 +1556,14 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
         (k["KA_GLOBAL_SCRATCH"], "null", 0), (k["KA_PROFILE_SCRATCH"], "null", 0),
     ]
     sp.dispatch(
-        a, t4_kname(a, up_k), ui["BLOCK_X"], max_tiles * (INTER // 128), ui["LDS"], ui["KARG_SIZE"],
+        a, t4_kname(a, up_k), ui["BLOCK_X"], max_tiles * (INTER // bn), ui["LDS"], ui["KARG_SIZE"],
         [
             (ui["KA_Y"], "ptr", "inter"), (ui["KA_YS"], "ptr", "inter_s"), (ui["KA_X"], "ptr", "xq"),
             (ui["KA_XS"], "ptr", "xs"), (ui["KA_W"], "ptr", "wu"), (ui["KA_WS"], "ptr", "wus"),
         ] + common(ui),
     )
     sp.dispatch(
-        a, t4_kname(a, dn_k), di["BLOCK_X"], max_tiles * (HID // 128), di["LDS"], di["KARG_SIZE"],
+        a, t4_kname(a, dn_k), di["BLOCK_X"], max_tiles * (HID // bn), di["LDS"], di["KARG_SIZE"],
         [
             (di["KA_Y"], "ptr", "y"), (di["KA_X"], "ptr", "inter"), (di["KA_XS"], "ptr", "inter_s"),
             (di["KA_W"], "ptr", "wd"), (di["KA_WS"], "ptr", "wds"),
@@ -2043,7 +2045,8 @@ def main():
     )
     ap.add_argument("--moe-experts", type=int, default=64, help="local experts with real weights (64 = production)")
     ap.add_argument("--full", action="store_true", help="MoE: check every tile (default samples ~8 experts at large M)")
-    ap.add_argument("--t4-bm", default="auto", help="moe_tep4 tile rows: auto (engine rule) | 16 | 32 | both")
+    ap.add_argument("--t4-bm", default="auto", help="moe_tep4 tile rows: auto (engine rule) | 16 | 32 | both | 64 | 128 | all")
+    ap.add_argument("--t4-cfg", default="n128_k512_b2", help="moe_tep4 GEMM config for BM 64 / 128 (n128_k512_b2 | n256_k256_b2 | n128_k256_b2)")
     ap.add_argument("--time", action="store_true", help="also time each re-runnable dispatch (after the checks)")
     ap.add_argument("--time-warmup", type=int, default=3)
     ap.add_argument("--time-iters", type=int, default=20)
@@ -2123,7 +2126,7 @@ def main():
             W = MoeWeights(a, rng, a.moe_experts)
         T4 = T4Weights(a, W)
         for M in rows:
-            bms = {"auto": [32 if M >= T4_M32_MIN_M else 16], "16": [16], "32": [32], "both": [16, 32]}[a.t4_bm]
+            bms = {"auto": [32 if M >= T4_M32_MIN_M else 16], "16": [16], "32": [32], "both": [16, 32], "64": [64], "128": [128], "all": [16, 32, 64, 128]}[a.t4_bm]
             for bm in bms:
                 run(f"moe_tep4_M{M}_bm{bm}", test_moe_tep4, a, rng, M, W, T4, bm)
     if "kvcopy" in want:

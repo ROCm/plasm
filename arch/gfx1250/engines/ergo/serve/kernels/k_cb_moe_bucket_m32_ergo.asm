@@ -156,7 +156,12 @@ times (256 - 64) db 0
     %endrep
 
     ; n_tiles_lo = (v1 + BM - 1) >> BM_LOG2 -> v6, Wave32 inclusive prefix sum -> v2
+%if BM > 64  ; R_IMM(n) is 128 + n: inline only to 64
+    R4_V_ADD_NC_U32_E32  6, R_IMM(64), 1
+    R4_V_ADD_NC_U32_E32  6, R_IMM(BM - 65), 6
+%else
     R4_V_ADD_NC_U32_E32  6, R_IMM(BM - 1), 1
+%endif
     R4_V_LSHRREV_B32_E32 6, R_IMM(BM_LOG2), 6
     R4_V_MOV_B32_E32     2, R_VSRC(6)
 
@@ -181,7 +186,12 @@ times (256 - 64) db 0
     G1250_V_READLANE_B32_IMM 26, 2, 31              ; s26 = lo_total_tiles
 
     ; n_tiles_hi = (v11 + BM - 1) >> BM_LOG2 -> v7, Wave32 inclusive prefix sum -> v8
+%if BM > 64  ; R_IMM(n) is 128 + n: inline only to 64
+    R4_V_ADD_NC_U32_E32  7, R_IMM(64), 11
+    R4_V_ADD_NC_U32_E32  7, R_IMM(BM - 65), 7
+%else
     R4_V_ADD_NC_U32_E32  7, R_IMM(BM - 1), 11
+%endif
     R4_V_LSHRREV_B32_E32 7, R_IMM(BM_LOG2), 7
     R4_V_MOV_B32_E32     8, R_VSRC(7)
 
@@ -315,7 +325,12 @@ times (256 - 64) db 0
 
     G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     5, 2                       ; v5 = e_my (plain local_e if pack_valid == 0)
+%if BM > 64
+    R4_V_MOV_B32_E32     6, R_IMM(64)
+    R4_V_LSHLREV_B32_E32 6, R_IMM(BM_LOG2 - 6), 6   ; v6 = BM
+%else
     R4_V_MOV_B32_E32     6, R_IMM(BM)               ; v6 = BM (max valid rows per tile)
+%endif
     R4_S_MOV_B32         24, R_IMM(0)
 .fill_le_e:
     R4_S_CMP_LT_U32      24, 67
@@ -328,7 +343,11 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .le_plain
     R4_V_LSHLREV_B32_E32 5, R_IMM(BM_LOG2), 4       ; BM * t
     R4_V_SUB_NC_U32_E32  5, 66, 5                   ; rem = cnt_my - BM * t
+%if BM > 64
+    R4_V_CMP_LT_U32_E32  R_VSRC(6), 5               ; vcc = (BM < rem)
+%else
     R4_V_CMP_LT_U32_E32  R_IMM(BM), 5               ; vcc = (BM < rem)
+%endif
     R4_V_CNDMASK_B32_E32 5, R_VSRC(5), 6            ; valid = min(BM, rem)
     R4_V_LSHLREV_B32_E32 5, R_IMM(8), 5             ; valid << 8
     R4_V_OR_B32_E32      5, 2, 5                    ; e_my | (valid << 8)
@@ -342,6 +361,25 @@ times (256 - 64) db 0
     R4_S_BRANCH          .fill_le_e
 .fill_le_e_done:
 
+%if BM > 32
+    ; BM > 32: the last tile's pad is up to BM - 1 rows, more than one store a lane: BM / 32 masked
+    ; stores (exec 0 stores nothing), rows cnt_my + lane + 32 p < n_tiles_my * BM
+    R4_S_LSHL_B32        26, 67, R_IMM(BM_LOG2)     ; n_tiles_my * BM
+    R4_S_LSHL_B32        27, 68, R_IMM(BM_LOG2)     ; tile_off_my * BM
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
+    R4_V_ADD_NC_U32_E32  4, 66, 12                  ; cnt_my + lane
+%rep BM / 32
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0) (v5 is the previous store's address)
+    R4_V_CMP_GT_U32_E32  26, 4
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_V_ADD_NC_U32_E32  5, 27, 4
+    R4_V_LSHLREV_B32_E32 5, R_IMM(2), 5
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    R4_GLOBAL_STORE_B32  5, 15, 8, 0
+    R4_S_MOV_B32         S_EXEC_LO, 28
+    R4_V_ADD_NC_U32_E32  4, R_IMM(32), 4
+%endrep
+%else
     R4_S_LSHL_B32        26, 67, R_IMM(BM_LOG2)     ; n_tiles_my * BM
     G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  4, 66, 12                  ; cnt_my + lane
@@ -355,6 +393,7 @@ times (256 - 64) db 0
     R4_GLOBAL_STORE_B32  4, 15, 8, 0
 .skip_pad_st:
     R4_S_MOV_B32         S_EXEC_LO, 28
+%endif
 .skip_w0_tiles:
 
     ; Step 2d (Wave 1): non-local tok_tile_slot[m*8 + k] = -1 (id >= 64)
