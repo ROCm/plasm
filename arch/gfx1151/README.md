@@ -139,12 +139,19 @@ python3 -I arch/gfx1151/tools/bench/bench_qwen4.py --engine arch/gfx1151/build/s
 Ryzen AI MAX+ 395 (Radeon 8060S, 128 GB); llama.cpp v1.1.1 with `-fa on -ngl 99` on the same UD-Q4_K_M GGUF
 (`*-mtp`: `--spec-type draft-mtp --spec-draft-n-max 3`); Plasm MTP=3.
 
-<!-- headline table: filled from the final benchmark run -->
+Measured 2026-12-21, Linux 7.0, one session with the engines interleaved; mean of 3 runs, greedy, 256 new tokens,
+the same prompt ids for every engine. Plasm prefill is timed client side, llama.cpp's from its prompt timer.
 
 | tok/s | 128 ctx | 1K ctx | 4K ctx | 16K ctx | 32K ctx |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| Plasm `/dev/kfd` decode (MTP=3) | TBD | TBD | TBD | TBD | TBD |
-| Plasm `/dev/kfd` prefill | TBD | TBD | TBD | TBD | TBD |
+| Plasm `/dev/kfd` decode (MTP=3) | 127.6 | 125.2 | 120.7 | 124.6 | 115.3 |
+| llama.cpp ROCm decode | 40.3 | 40.3 | 39.2 | 36.6 | 34.0 |
+| llama.cpp ROCm-mtp decode | 59.2 | 57.1 | 62.7 | 60.4 | 55.5 |
+| Plasm `/dev/kfd` prefill | 1196 | 2655 | 2922 | 2829 | 2712 |
+| llama.cpp ROCm prefill | 601 | 949 | 1176 | 1053 | 920 |
+
+Plasm decode costs 22.0-24.1 ms per MTP=3 step. Time to first token at 16K / 32K: Plasm 5.8 / 11.8 s, llama.cpp
+15.6 / 34.8 s. Peak memory: 30.8 GiB GPU plus 11.1 GiB locked host memory.
 
 ## Prefill notes (measured, not adopted)
 
