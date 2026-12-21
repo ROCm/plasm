@@ -4,7 +4,8 @@
 
 Each BUILD_DIR is a build_dense.py OUT_DIR (holds plasm/<tag>.{asm,bin,inc} from hsaco2plasm). SELECTION.json:
 
-    {"QKV": [[64, "ergo_sd_qkv_..."], [4294967295, "ergo_sd_qkv_..."]], "ROUTER": [[64, "..."], [4294967295, null]], ...}
+    {"QKV": [[64, "ergo_sd_qkv_..."], [4294967295, "ergo_sd_qkv_..."]],
+     "ROUTER": [[64, "..."], [4294967295, null]], ...}
 
 per site an ascending list of [M_max, tag or null (null: cb_disp_gemm_bf16_opt fallback)]. Every tag used becomes
 serve/kernels/k_cb_dense_<tag minus ergo_sd_>_ergo.asm (plasm_asm.py macro asm, xcnt_fix.py applied), checked to
@@ -99,14 +100,16 @@ def main():
         for t in tags:
             out = SERVE / "kernels" / f"{kname(t)}.asm"
             txt = (td / f"{t}.asm").read_text()
-            txt = txt.replace('%include "gfx1250_ext.inc"\n', '%include "gfx1250_ext.inc"\n%include "k_cb_dense_ext.inc"\n', 1)
+            inc = '%include "gfx1250_ext.inc"\n'
+            txt = txt.replace(inc, inc + '%include "k_cb_dense_ext.inc"\n', 1)
             txt = txt.replace(f"; {t}.asm - plasm macro assembly", f"; {kname(t)}.asm - plasm macro assembly", 1)
             txt = txt.replace("; Compiled from : Gluon/Triton", "; Source        : tep4/gluon/dense_gemm.py via "
                               "serve/gluon/build_dense.py + dense_import.py\n; Compiled from : Gluon/Triton", 1)
             out.write_text(txt)
             subprocess.run([sys.executable, str(TOOLS / "xcnt_fix.py"), "--fix", str(out)], check=True)
             chk = td / f"{t}.chk.bin"
-            subprocess.run([nasm, f"-I{ISA}/", f"-I{SERVE / 'kernels'}/", "-Wall", "-Werror", "-f", "bin", str(out), "-o", str(chk)], check=True)
+            nflags = [f"-I{ISA}/", f"-I{SERVE / 'kernels'}/", "-Wall", "-Werror", "-f", "bin"]
+            subprocess.run([nasm, *nflags, str(out), "-o", str(chk)], check=True)
             if chk.read_bytes() != (td / f"{t}.bin").read_bytes():
                 print(f"note: {kname(t)} differs from the compiler image (xcnt_fix inserted waits?)")
             print(f"imported {out.relative_to(ROOT)}")
@@ -132,7 +135,8 @@ def main():
           "cb_dg_geom:                             ; per image (32 B): BM, N / BN, SPLIT_K, LDS bytes, BLOCK threads"]
     for i, t in enumerate(tags):
         g = geo[t]
-        L.append(f"    dd {g['BLOCK_M']}, {g['N'] // g['BLOCK_N']}, {g['SPLIT_K']}, {g['LDS']}, {g['num_warps'] * 32}, 0, 0, 0"
+        L.append(f"    dd {g['BLOCK_M']}, {g['N'] // g['BLOCK_N']}, {g['SPLIT_K']}, {g['LDS']}, {g['num_warps'] * 32}, "
+                 "0, 0, 0"
                  f"   ; {i}: {kname(t)}")
     L.append("cb_dg_site:                             ; per site (32 B): sel list, N, K, fallback out_bf16, relu2, 0")
     for s, (n, k, ob, r2) in SITES.items():
