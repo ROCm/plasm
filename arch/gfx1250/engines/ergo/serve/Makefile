@@ -118,8 +118,8 @@ SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree
 # KV offload tier (#109) replaced; not built until it is ported (see KV_TIER.md).
 EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm ergo_kv_tier.asm,$(wildcard *.asm))
 EXTRA_OBJS := $(patsubst %.asm,$(BUILD)/%.o,$(EXTRA_SRCS))
-# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 7 kernel images are installed into build/.
-DSPARK_OBJS := dspark/build/dspark_runner.o dspark/build/safetensors_dspark.o
+# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 7 kernel images are installed into $(BUILD)/.
+DSPARK_OBJS := dspark/$(BUILD)/dspark_runner.o dspark/$(BUILD)/safetensors_dspark.o
 ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
 	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
 FORK_INCS := ergo_batch_consts.inc ergo_serve_consts.inc $(ERGO)/ergo_consts.inc $(wildcard *.inc) \

@@ -85,7 +85,7 @@ linkcheck: $(DSPARK_OBJS) $(BUILD)/ergo_batch_dspark.o
 	@nm $(BUILD)/ergo_serve_kfd_dspark_linkcheck | grep -E ' T (ergo_cb_dspark_init|ergo_cb_dspark_step)$$'
 
 install: $(DSPARK_BINS)
-	cp $(DSPARK_BINS) $(SERVE)/build/
+	cp $(DSPARK_BINS) $(SERVE)/$(BUILD)/
 
 clean:
 	rm -rf $(BUILD)

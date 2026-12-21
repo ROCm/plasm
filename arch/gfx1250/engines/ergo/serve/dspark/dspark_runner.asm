@@ -151,6 +151,7 @@ g_dsp_embed_bf16:  resq 1
 g_dsp_inited:      resd 1
 global g_dsp_taps
 global g_dsp_k
+global g_dsp_smd_on
 g_dsp_taps:        resq DSP_MAX_GPUS   ; bf16[4096, 40960] tap rows of the current target forward
 g_dsp_k:           resd 1              ; drafts per request for the CbDfArgs entry (0 = 6)
 dsp_ovl_done:      resd 1
@@ -166,7 +167,24 @@ dsp_sargs:         resb ErgoSampleArgs_size
 dsp_path:          resb 512
 dsp_stat:          resb STAT_BUF_SIZE
 
+section .data
+; 1: kernels read the step metadata (ctx idx/meta, tok ids, slots, base pos, temps, Markov prev ids)
+; from a per-GPU VRAM mirror the host fills over the BAR (DSP_WS_SMD); 0: straight from the GTT
+; block (each read is a PCIe round trip: the mode-1 rope, split-KV and Markov kernels were
+; 150-420 us at c32). --dsp-smd 0|1.
+g_dsp_smd_on:      dd 1
+
 section .text
+
+; rdx = metadata base for GPU-side reads of GPU ebx (VRAM mirror or GTT)
+%macro SMB_RDX 0
+    mov     rdx, [g_dsp_sm]
+    cmp     dword [g_dsp_smd_on], 0
+    je      %%h
+    mov     rdx, [g_dsp_ws + rbx*8]
+    add     rdx, DSP_WS_SMD
+%%h:
+%endmacro
 global ergo_cb_dspark_init
 global ergo_cb_dspark_step
 global ergo_cb_dspark_step_df
@@ -838,6 +856,33 @@ ergo_cb_dspark_step:
     mov     [rsp + L_SPLITS], eax
 .md_done:
     sfence
+    ; GPU-read metadata -> each GPU's VRAM mirror (same offsets)
+    cmp     dword [g_dsp_smd_on], 0
+    je      .smd_done
+    xor     r11d, r11d
+.smd_g:
+    cmp     r11d, [g_n_gpus]
+    jge     .smd_fence
+    mov     r10, [g_dsp_ws + r11*8]
+    add     r10, DSP_WS_SMD
+    mov     r9, [g_dsp_sm]
+    mov     ecx, [rsp + L_NCTX]
+    lea     rsi, [r9 + DSP_SM_CTX_IDX]
+    lea     rdi, [r10 + DSP_SM_CTX_IDX]
+    rep     movsd
+    mov     ecx, [rsp + L_NCTX]
+    lea     rsi, [r9 + DSP_SM_CTX_META]
+    lea     rdi, [r10 + DSP_SM_CTX_META]
+    rep     movsq
+    mov     ecx, (DSP_SM_TEMPS + 256 - DSP_SM_TOK_IDS) / 8
+    lea     rsi, [r9 + DSP_SM_TOK_IDS]
+    lea     rdi, [r10 + DSP_SM_TOK_IDS]
+    rep     movsq
+    inc     r11d
+    jmp     .smd_g
+.smd_fence:
+    sfence
+.smd_done:
 
     ; ========================================================================
     ; PHASE A: context K/V commit
@@ -857,7 +902,7 @@ ergo_cb_dspark_step:
     mov     rdx, [r12 + CbDsArgs.taps_bf16]
     mov     rdx, [rdx + rbx*8]
     mov     [rax + 0x08], rdx
-    mov     rdx, [g_dsp_sm]
+    SMB_RDX
     add     rdx, DSP_SM_CTX_IDX
     mov     [rax + 0x10], rdx
     mov     ecx, [rsp + L_NCTX]
@@ -933,7 +978,7 @@ ergo_cb_dspark_step:
     mov     [rax + 0x20], rdx
     mov     rdx, [r15 + DSparkLayer.k_norm]
     mov     [rax + 0x28], rdx
-    mov     rdx, [g_dsp_sm]
+    SMB_RDX
     add     rdx, DSP_SM_CTX_META
     mov     [rax + 0x30], rdx
     mov     ecx, [rsp + L_NCTX]
@@ -972,7 +1017,7 @@ ergo_cb_dspark_step:
     mov     [rax + 0x00], rdx
     mov     rdx, [g_dsp_embed_bf16]
     mov     [rax + 0x08], rdx
-    mov     rdx, [g_dsp_sm]
+    SMB_RDX
     add     rdx, DSP_SM_TOK_IDS
     mov     [rax + 0x10], rdx
     mov     dword [rax + 0x18], DSP_HIDDEN
@@ -1041,7 +1086,7 @@ ergo_cb_dspark_step:
     mov     [rax + 0x20], rdx
     mov     rdx, [r15 + DSparkLayer.k_norm]
     mov     [rax + 0x28], rdx
-    mov     rdx, [g_dsp_sm]
+    SMB_RDX
     add     rdx, DSP_SM_BASEPOS
     mov     [rax + 0x30], rdx
     mov     ecx, [rsp + L_M]
@@ -1072,7 +1117,7 @@ ergo_cb_dspark_step:
     mov     [rax + 0x20], rdx
     mov     rdx, [r15 + DSparkLayer.v_ring]
     mov     [rax + 0x28], rdx
-    mov     rdx, [g_dsp_sm]
+    SMB_RDX
     lea     rcx, [rdx + DSP_SM_SLOTS]
     mov     [rax + 0x30], rcx
     lea     rcx, [rdx + DSP_SM_BASEPOS]
@@ -1311,7 +1356,20 @@ ergo_cb_dspark_step:
     mov     dword [rax + 0x1C], DSP_SLOT_ROW_STRIDE
     mov     ecx, [rsp + L_STEP]
     shl     ecx, 8                                  ; step * 64 * 4
-    mov     rdx, [g_dsp_sm]
+    cmp     dword [g_dsp_smd_on], 0
+    je      .mkp_m
+    mov     r11, rax                                ; this step's prev ids -> the VRAM mirror
+    mov     r10d, ecx
+    mov     rsi, [g_dsp_sm]
+    lea     rsi, [rsi + r10 + DSP_SM_PREV]
+    lea     rdi, [rbp + r10 + DSP_WS_SMD + DSP_SM_PREV]
+    mov     ecx, 32
+    rep     movsq
+    sfence
+    mov     rax, r11
+    mov     ecx, r10d
+.mkp_m:
+    SMB_RDX
     add     rdx, DSP_SM_PREV
     add     rdx, rcx
     mov     [rax + 0x20], rdx
@@ -1328,9 +1386,10 @@ ergo_cb_dspark_step:
     call    dsp_ka
     mov     rdx, [rsp + L_TMP]
     mov     [rax + 0x00], rdx
-    mov     rdx, [g_dsp_sm]
+    SMB_RDX
     lea     rcx, [rdx + DSP_SM_TEMPS]
     mov     [rax + 0x08], rcx
+    mov     rdx, [g_dsp_sm]                         ; candidates / stats: host-read GTT
     mov     ecx, ebx
     shl     ecx, 15
     lea     rcx, [rdx + rcx + DSP_SM_CAND]

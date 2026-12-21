@@ -47,6 +47,7 @@ extern ergo_dense_gl
 extern ergo_shtp_min_m
 extern ergo_attn_verify
 extern ergo_embed_gpu
+extern g_dsp_smd_on
 extern ergo_cb_dspark_init
 extern g_dsp_k
 extern ergo_lamp_err_read
@@ -117,6 +118,7 @@ s_dense_gl:     db '--dense-gl',0
 s_shtp:         db '--shtp-min-m',0
 s_attn_verify:  db '--attn-verify',0
 s_embed_gpu:    db '--embed-gpu',0
+s_dsp_smd:      db '--dsp-smd',0
 s_dspark:       db '--dspark',0
 s_spec_k:       db '--spec-k',0
 s_spec_al:      db '--spec-al',0
@@ -950,13 +952,27 @@ _start:
     lea     rsi, [s_embed_gpu]
     call    streq
     test    eax, eax
-    jz      .f_dspark
+    jz      .f_dsmd
     inc     rbx                     ; --embed-gpu <0|1>: F32 embedding table in VRAM + gather kernel (default 1)
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
     mov     [ergo_embed_gpu], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_dsmd:
+    mov     rdi, r14
+    lea     rsi, [s_dsp_smd]
+    call    streq
+    test    eax, eax
+    jz      .f_dspark
+    inc     rbx                     ; --dsp-smd <0|1>: drafter step metadata via a VRAM mirror (default 1)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [g_dsp_smd_on], eax
     inc     rbx
     jmp     .arg_lp
 .f_dspark:
