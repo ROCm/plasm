@@ -53,8 +53,20 @@ bits 64
 %define DSV41_MOE_DN_FAST 0
 %endif
 
+%ifndef DSV41_MOE_W2_TILE
+%define DSV41_MOE_W2_TILE 0
+%endif
+
+%ifndef DSV41_MOE_DN_NOWB
+%define DSV41_MOE_DN_NOWB 0
+%endif
+
 %if DSV41_MOE_SHARED_FP8 != 0 && DSV41_DN_K640 == 0
     %error "k_dsv41_moe_dn_w4a8.asm: DSV41_MOE_SHARED_FP8=1 requires DSV41_DN_K640=1"
+%endif
+
+%if DSV41_MOE_W2_TILE != 0 && DSV41_DN_K640 == 0
+    %error "k_dsv41_moe_dn_w4a8.asm: DSV41_MOE_W2_TILE=1 requires DSV41_DN_K640=1"
 %endif
 
 %define DN_LDS_BYTES    0
@@ -94,9 +106,18 @@ bits 64
 %endmacro
 
 ; Issue 6 NT loads for W2 sub0 + sub1 at full K-step `ks` into bank (%2=0 -> v96..111,v128..129; %2=1 -> v112..127,v130..131)
+; When DSV41_MOE_W2_TILE=1, routed W2 uses 16xK128 tiles (1024 B data / 64 B scale per tile;
+; two contiguous 512 B planes per tile, so second load is at _bo + 512).
 %macro DN_LOAD_W2_FULL 2 ; ks (0..4), bank (0 or 1)
+%if DSV41_MOE_W2_TILE != 0
+    %assign _bo (1024 * (%1))
+    %assign _bo2 (_bo + 512)
+    %assign _so (64 * (%1))
+%else
     %assign _bo (64 * (%1))
+    %assign _bo2 (_bo + 16)
     %assign _so (4 * (%1))
+%endif
     %if (%2) == 0
         %assign _b0 96
         %assign _b1 104
@@ -108,11 +129,11 @@ bits 64
         %assign _sb0 130
         %assign _sb1 131
     %endif
-    G1250_GLOBAL_LOAD_B128_NT (_b0 + 0), 5, 38, (_bo + 0)
-    G1250_GLOBAL_LOAD_B128_NT (_b0 + 4), 5, 38, (_bo + 16)
+    G1250_GLOBAL_LOAD_B128_NT (_b0 + 0), 5, 38, _bo
+    G1250_GLOBAL_LOAD_B128_NT (_b0 + 4), 5, 38, _bo2
     G1250_GLOBAL_LOAD_B32_NT  _sb0,      6, 40, _so
-    G1250_GLOBAL_LOAD_B128_NT (_b1 + 0), 5, 42, (_bo + 0)
-    G1250_GLOBAL_LOAD_B128_NT (_b1 + 4), 5, 42, (_bo + 16)
+    G1250_GLOBAL_LOAD_B128_NT (_b1 + 0), 5, 42, _bo
+    G1250_GLOBAL_LOAD_B128_NT (_b1 + 4), 5, 42, _bo2
     G1250_GLOBAL_LOAD_B32_NT  _sb1,      6, 44, _so
 %endmacro
 
@@ -389,11 +410,19 @@ _dn_code_start:
     R4_S_ADD_CO_U32      14, 14, 64
     R4_S_ADD_CO_CI_U32   15, 15, 65
 
+%if DSV41_MOE_W2_TILE != 0
+    ; 16xK128 tiled routed W2 offsets: v5 = lane_id * 16, v6 = lane_row * 4
+    ; (Each 16-row block occupies 5 * 1024 = 5120 B data == 16 * 320 B and
+    ;  5 * 64 = 320 B scale == 16 * 20 B, so base/sub1/pass1 pointers are unchanged!)
+    R4_V_LSHLREV_B32_E32 5, R_IMM(4), 0             ; lane_id * 16
+    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 1             ; lane_row * 4
+%else
     ; Per-lane W2 offsets: v5 (data = lane_row * w2_row_bytes + lane_half * 32), v6 (scale)
     R4_V_LSHLREV_B32_E32 148, R_IMM(5), 2           ; lane_half * 32
     R4_V_MUL_LO_U32      5, R_VSRC(1), 28
     R4_V_ADD_NC_U32_E32  5, R_VSRC(5), 148
     R4_V_MUL_LO_U32      6, R_VSRC(1), 29
+%endif
 
 .dn_mid_wait:
     ; Wait for ALL MID loads & apply V_PERM_B32(..., 0x03010200) ONCE on sA[0..4]!
@@ -713,7 +742,9 @@ _dn_code_start:
     R4_S_LOAD_B64        56, 0, DSV41_DN_PUSH_M         ; s[56:57] = push_M, push_dst_ld
 
     ; Release before arrival counter: global_wb scope:SCOPE_DEV + wait storecnt/xcnt
+%if DSV41_MOE_DN_NOWB == 0
     G1250_GLOBAL_WB_DEV
+%endif
     R4_S_WAIT_KMCNT      0
     R4_S_WAIT_STORECNT   0
     G1250_S_WAIT_XCNT    0
@@ -773,79 +804,214 @@ _dn_code_start:
     R4_V_MOV_B32_E32     24, R_IMM(0)
     R4_V_MOV_B32_E32     25, R_IMM(0)
 
-    ; Per-lane byte offsets for m = 0:
-    ;   v14 (src F32 pair) = (n_base + 2*lane) * 4 = (n_base << 2) + (lane << 3)
-    ;   v15 (dst BF16 dw)  = (n_base + 2*lane) * 2 = (n_base << 1) + (lane << 2)
+; Helper macro for Mode 3 batched BF16 RNE + canonicalize -0.0 (0x8000) -> +0.0 (0x0000)
+;   Inputs : %1 = v_lo (F32 col c), %2 = v_hi (F32 col c+1), v24 = 0,
+;            s62 = DSV41_BF16_RND_BIAS (0x00007FFF), s63 = 0x00008000
+;   Scratch: v88, clobbers %1 and %2
+;   Output : %3 = c0 | (c1 << 16)
+%macro M3_CVT_PACK_ROW 3 ; v_lo, v_hi, v_pk
+    R4_V_LSHRREV_B32_E32 88, R_IMM(16), %1
+    R4_V_AND_B32_E32     88, R_IMM(1), 88
+    R4_V_ADD_NC_U32_E32  %1, 62, %1
+    R4_V_ADD_NC_U32_E32  %1, R_VSRC(88), %1
+    R4_V_LSHRREV_B32_E32 %1, R_IMM(16), %1
+    R4_V_CMP_EQ_U32_E32  63, %1
+    R4_V_CNDMASK_B32_E32 %1, R_VSRC(%1), 24             ; c0 = (h0 == 0x8000) ? 0 : h0
+
+    R4_V_LSHRREV_B32_E32 88, R_IMM(16), %2
+    R4_V_AND_B32_E32     88, R_IMM(1), 88
+    R4_V_ADD_NC_U32_E32  %2, 62, %2
+    R4_V_ADD_NC_U32_E32  %2, R_VSRC(88), %2
+    R4_V_LSHRREV_B32_E32 %2, R_IMM(16), %2
+    R4_V_CMP_EQ_U32_E32  63, %2
+    R4_V_CNDMASK_B32_E32 %2, R_VSRC(%2), 24             ; c1 = (h1 == 0x8000) ? 0 : h1
+
+    R4_V_LSHLREV_B32_E32 %2, R_IMM(16), %2
+    R4_V_OR_B32_E32      %3, R_VSRC(%1), %2             ; v_pk = c0 | (c1 << 16)
+%endmacro
+
+    ; Per-lane byte offsets for rows 0..7:
+    ;   v[30..37] (src F32 pair) = (n_base + 2*lane) * 4 + k * (H * 4)
+    ;   v[38..45] (dst BF16 dw)  = (n_base + 2*lane) * 2 + k * (dst_ld * 2)
+    ;   v[48..63] = out_f32[0..7] pairs, v[64..79] = add2_f32[0..7] pairs
+    ;   v[80..87] = packed canonical BF16[0..7], v88 = RNE scratch (max VGPR = v88 <= 159)
     R4_S_LSHL_B32        66, 36, R_IMM(2)
-    R4_V_LSHLREV_B32_E32 14, R_IMM(3), 0
-    R4_V_ADD_NC_U32_E32  14, 66, 14
+    R4_V_LSHLREV_B32_E32 30, R_IMM(3), 0
+    R4_V_ADD_NC_U32_E32  30, 66, 30
     R4_S_LSHL_B32        66, 36, R_IMM(1)
-    R4_V_LSHLREV_B32_E32 15, R_IMM(2), 0
-    R4_V_ADD_NC_U32_E32  15, 66, 15
+    R4_V_LSHLREV_B32_E32 38, R_IMM(2), 0
+    R4_V_ADD_NC_U32_E32  38, 66, 38
 
-    R4_S_MOV_B32         66, R_IMM(0)                   ; s66 = m = 0
-.m3_row_lp:
-    R4_GLOBAL_LOAD_B64   16, 14, 18, 0                  ; v[16:17] = out_f32[m, c..c+1]
+    %assign _k 1
+    %rep 7
+    R4_V_ADD_NC_U32_E32  (30 + _k), 60, (29 + _k)
+    R4_V_ADD_NC_U32_E32  (38 + _k), 61, (37 + _k)
+    %assign _k _k + 1
+    %endrep
+
+    R4_S_LSHL_B32        67, 60, R_IMM(3)               ; s67 = 8 * H * 4
+    R4_S_LSHL_B32        68, 61, R_IMM(3)               ; s68 = 8 * dst_ld * 2
+    R4_S_MOV_B32         66, 56                         ; s66 = rem = push_M (>= 1)
+    R4_S_CMP_LT_U32      66, R_IMM(8)
+    R4_S_CBRANCH_SCC1    .m3_tail                       ; 1 <= rem <= 7 -> single batched tail!
+
+    ; --- Pipelined 8-row batch loop (1 loadcnt wait + 1 xcnt wait per 8 rows) ---
+.m3_batch8_lp:
+    %assign _k 0
+    %rep 8
+    R4_GLOBAL_LOAD_B64   (48 + 2 * _k), (30 + _k), 18, 0 ; out_f32[m+_k, c..c+1]
+    %assign _k _k + 1
+    %endrep
     R4_S_CMP_EQ_U32      64, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .m3_no_add2
-    R4_GLOBAL_LOAD_B64   18, 14, 40, 0                  ; v[18:19] = add2_f32[m, c..c+1]
+    R4_S_CBRANCH_SCC1    .m3_b8_no_add2
+    %assign _k 0
+    %rep 8
+    R4_GLOBAL_LOAD_B64   (64 + 2 * _k), (30 + _k), 40, 0 ; add2_f32[m+_k, c..c+1]
+    %assign _k _k + 1
+    %endrep
     R4_S_WAIT_LOADCNT    0
-    G1250_S_WAIT_XCNT    0
-    R4_V_ADD_F32_E32     16, R_VSRC(16), 18             ; plain F32 add (no FMA contract)
-    R4_V_ADD_F32_E32     17, R_VSRC(17), 19
-    R4_S_BRANCH          .m3_have_vals
-.m3_no_add2:
+    %assign _k 0
+    %rep 8
+    R4_V_ADD_F32_E32     (48 + 2 * _k), R_VSRC(48 + 2 * _k), (64 + 2 * _k)
+    R4_V_ADD_F32_E32     (49 + 2 * _k), R_VSRC(49 + 2 * _k), (65 + 2 * _k)
+    %assign _k _k + 1
+    %endrep
+    R4_S_BRANCH          .m3_b8_have_vals
+.m3_b8_no_add2:
     R4_S_WAIT_LOADCNT    0
-    G1250_S_WAIT_XCNT    0
-.m3_have_vals:
-    ; Exact BF16 RNE + canonicalize -0.0 (0x8000) -> +0.0 (0x0000) on BOTH halves
-    R4_V_LSHRREV_B32_E32 20, R_IMM(16), 16
-    R4_V_AND_B32_E32     20, R_IMM(1), 20
-    R4_V_ADD_NC_U32_E32  16, 62, 16
-    R4_V_ADD_NC_U32_E32  16, R_VSRC(20), 16
-    R4_V_LSHRREV_B32_E32 16, R_IMM(16), 16
-    R4_V_CMP_EQ_U32_E32  63, 16
-    R4_V_CNDMASK_B32_E32 16, R_VSRC(16), 24             ; c0 = (h0 == 0x8000) ? 0 : h0
+.m3_b8_have_vals:
+    ; Exact BF16 RNE + canonicalize -0.0 -> +0.0 across all 8 rows
+    %assign _k 0
+    %rep 8
+    M3_CVT_PACK_ROW      (48 + 2 * _k), (49 + 2 * _k), (80 + _k)
+    %assign _k _k + 1
+    %endrep
 
-    R4_V_LSHRREV_B32_E32 20, R_IMM(16), 17
-    R4_V_AND_B32_E32     20, R_IMM(1), 20
-    R4_V_ADD_NC_U32_E32  17, 62, 17
-    R4_V_ADD_NC_U32_E32  17, R_VSRC(20), 17
-    R4_V_LSHRREV_B32_E32 17, R_IMM(16), 17
-    R4_V_CMP_EQ_U32_E32  63, 17
-    R4_V_CNDMASK_B32_E32 17, R_VSRC(17), 24             ; c1 = (h1 == 0x8000) ? 0 : h1
-
-    R4_V_LSHLREV_B32_E32 17, R_IMM(16), 17
-    R4_V_OR_B32_E32      20, R_VSRC(16), 17             ; v20 = c0 | (c1 << 16)
-
-    ; System-scope Lamport inbox stores to push_dst[0..push_n_dst-1]
-    R4_S_CMP_LT_U32      54, R_IMM(1)
-    R4_S_CBRANCH_SCC1    .m3_dst_done
-    G1250_GLOBAL_STORE_B32_SYS 15, 20, 46, 0            ; push_dst[0]
-    R4_S_CMP_LT_U32      54, R_IMM(2)
-    R4_S_CBRANCH_SCC1    .m3_dst_done
-    G1250_GLOBAL_STORE_B32_SYS 15, 20, 48, 0            ; push_dst[1]
-    R4_S_CMP_LT_U32      54, R_IMM(3)
-    R4_S_CBRANCH_SCC1    .m3_dst_done
-    G1250_GLOBAL_STORE_B32_SYS 15, 20, 50, 0            ; push_dst[2]
-    R4_S_CMP_LT_U32      54, R_IMM(4)
-    R4_S_CBRANCH_SCC1    .m3_dst_done
-    G1250_GLOBAL_STORE_B32_SYS 15, 20, 52, 0            ; push_dst[3]
-.m3_dst_done:
-    ; Optional ZERO_AFTER: clear out_f32 and non-null add2_f32
+    ; System-scope Lamport inbox stores: all 8 rows per dst in flight concurrently
+    %assign _d 0
+    %rep 4
+    R4_S_CMP_LT_U32      54, R_IMM(_d + 1)
+    R4_S_CBRANCH_SCC1    .m3_b8_dst_done
+    %assign _k 0
+    %rep 8
+    G1250_GLOBAL_STORE_B32_SYS (38 + _k), (80 + _k), (46 + 2 * _d), 0
+    %assign _k _k + 1
+    %endrep
+    %assign _d _d + 1
+    %endrep
+.m3_b8_dst_done:
+    ; Optional ZERO_AFTER: clear all 8 rows of out_f32 and non-null add2_f32
     R4_S_CMP_EQ_U32      65, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .m3_zero_done
-    G1250_GLOBAL_STORE_B64 14, 24, 18, 0                ; out_f32[m, c..c+1] = 0.0f
+    R4_S_CBRANCH_SCC1    .m3_b8_zero_done
+    %assign _k 0
+    %rep 8
+    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 18, 0
+    %assign _k _k + 1
+    %endrep
     R4_S_CMP_EQ_U32      64, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .m3_zero_done
-    G1250_GLOBAL_STORE_B64 14, 24, 40, 0                ; add2_f32[m, c..c+1] = 0.0f
-.m3_zero_done:
-    G1250_S_WAIT_XCNT    0                              ; VMEM WAR: v14/v15/v20/v[24:25] consumed
-    R4_V_ADD_NC_U32_E32  14, 60, 14                     ; v14 += H * 4
-    R4_V_ADD_NC_U32_E32  15, 61, 15                     ; v15 += dst_ld * 2
-    R4_S_ADD_CO_U32      66, 66, R_IMM(1)
-    R4_S_CMP_LT_U32      66, 56                         ; m < push_M
-    R4_S_CBRANCH_SCC1    .m3_row_lp
+    R4_S_CBRANCH_SCC1    .m3_b8_zero_done
+    %assign _k 0
+    %rep 8
+    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 40, 0
+    %assign _k _k + 1
+    %endrep
+.m3_b8_zero_done:
+    R4_S_SUB_CO_U32      66, 66, R_IMM(8)               ; rem -= 8
+    R4_S_CMP_EQ_U32      66, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m3_finish
+    G1250_S_WAIT_XCNT    0                              ; VMEM WAR: v30..45, v80..87, v24..25 consumed
+    %assign _k 0
+    %rep 8
+    R4_V_ADD_NC_U32_E32  (30 + _k), 67, (30 + _k)       ; v_src[_k] += 8 * H * 4
+    R4_V_ADD_NC_U32_E32  (38 + _k), 68, (38 + _k)       ; v_dst[_k] += 8 * dst_ld * 2
+    %assign _k _k + 1
+    %endrep
+    R4_S_CMP_LT_U32      66, R_IMM(8)
+    R4_S_CBRANCH_SCC0    .m3_batch8_lp                  ; rem >= 8 -> next 8-row batch
+
+    ; --- Single batched tail for 1 <= rem <= 7 (e.g. M=5, M=6 in ONE round-trip!) ---
+.m3_tail:
+    R4_GLOBAL_LOAD_B64   48, 30, 18, 0                  ; row 0 (rem >= 1)
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_ld_out_done
+    R4_GLOBAL_LOAD_B64   (48 + 2 * _k), (30 + _k), 18, 0
+    %assign _k _k + 1
+    %endrep
+.m3_t_ld_out_done:
+    R4_S_CMP_EQ_U32      64, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m3_t_no_add2
+    R4_GLOBAL_LOAD_B64   64, 30, 40, 0                  ; row 0 add2
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_ld_add2_done
+    R4_GLOBAL_LOAD_B64   (64 + 2 * _k), (30 + _k), 40, 0
+    %assign _k _k + 1
+    %endrep
+.m3_t_ld_add2_done:
+    R4_S_WAIT_LOADCNT    0
+    R4_V_ADD_F32_E32     48, R_VSRC(48), 64
+    R4_V_ADD_F32_E32     49, R_VSRC(49), 65
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_have_vals
+    R4_V_ADD_F32_E32     (48 + 2 * _k), R_VSRC(48 + 2 * _k), (64 + 2 * _k)
+    R4_V_ADD_F32_E32     (49 + 2 * _k), R_VSRC(49 + 2 * _k), (65 + 2 * _k)
+    %assign _k _k + 1
+    %endrep
+    R4_S_BRANCH          .m3_t_have_vals
+.m3_t_no_add2:
+    R4_S_WAIT_LOADCNT    0
+.m3_t_have_vals:
+    M3_CVT_PACK_ROW      48, 49, 80
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_cvt_done
+    M3_CVT_PACK_ROW      (48 + 2 * _k), (49 + 2 * _k), (80 + _k)
+    %assign _k _k + 1
+    %endrep
+.m3_t_cvt_done:
+    %assign _d 0
+    %rep 4
+    R4_S_CMP_LT_U32      54, R_IMM(_d + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_dst_done
+    G1250_GLOBAL_STORE_B32_SYS 38, 80, (46 + 2 * _d), 0
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_dst_%[_d]_done
+    G1250_GLOBAL_STORE_B32_SYS (38 + _k), (80 + _k), (46 + 2 * _d), 0
+    %assign _k _k + 1
+    %endrep
+.m3_t_dst_%[_d]_done:
+    %assign _d _d + 1
+    %endrep
+.m3_t_dst_done:
+    R4_S_CMP_EQ_U32      65, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m3_finish
+    G1250_GLOBAL_STORE_B64 30, 24, 18, 0
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_t_zout_done
+    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 18, 0
+    %assign _k _k + 1
+    %endrep
+.m3_t_zout_done:
+    R4_S_CMP_EQ_U32      64, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .m3_finish
+    G1250_GLOBAL_STORE_B64 30, 24, 40, 0
+    %assign _k 1
+    %rep 6
+    R4_S_CMP_LT_U32      66, R_IMM(_k + 1)
+    R4_S_CBRANCH_SCC1    .m3_finish
+    G1250_GLOBAL_STORE_B64 (30 + _k), 24, 40, 0
+    %assign _k _k + 1
+    %endrep
 
 .m3_finish:
     R4_S_WAIT_STORECNT   0

@@ -19,9 +19,8 @@ Verifies:
     WAVEFRONT_SIZE32=1, USE_FLAT_SCRATCH=0, TGID_X_EN=1, zero pad [0x40:0x100]
   - Full disassembly with llvm-mc AND llvm-objdump (100% byte coverage, 0 errors,
     0 s_call / s_swappc)
-  - Full-CFG barrier audit: EVERY s_barrier_signal is preceded by s_wait_dscnt 0x0
-    or s_wait_storecnt_dscnt 0x0 on ALL incoming CFG paths (with zero intervening
-    ds_store_* instructions)
+  - Full-CFG barrier audit: every path to s_barrier_signal drains DS writes with a
+    zero DS count, either alone or in a combined load/store wait.
   - Category-0 WMMA hazard count == 0
   - Hardware v_cvt_pk_fp8_f32 usage in all 6 kernels
 """
@@ -149,7 +148,7 @@ def build_cfg(ins: dict[int, str], name: str) -> tuple[dict[int, list[int]], dic
 
 
 def audit_barriers_cfg(ins: dict[int, str], pred: dict[int, list[int]], name: str) -> tuple[int, list[str]]:
-    """Verify every s_barrier_signal has s_wait_dscnt 0x0 or s_wait_storecnt_dscnt 0x0
+    """Verify every s_barrier_signal has a zero DS count wait
     on ALL backward CFG paths before encountering any ds_store_* or kernel entry."""
     bar_pcs = [pc for pc, op in sorted(ins.items()) if op.startswith('s_barrier_signal')]
     issues: list[str] = []
@@ -168,8 +167,8 @@ def audit_barriers_cfg(ins: dict[int, str], pred: dict[int, list[int]], name: st
                 continue
             visited.add(pc)
             op = ins[pc].strip()
-            # s_wait_dscnt 0x0 or s_wait_storecnt_dscnt 0x0 clears pending DS writes
-            if op in ('s_wait_dscnt 0x0', 's_wait_storecnt_dscnt 0x0'):
+            # Combined zero waits drain DS as well as their global counter.
+            if op in ('s_wait_dscnt 0x0', 's_wait_storecnt_dscnt 0x0', 's_wait_loadcnt_dscnt 0x0'):
                 continue
             if op.startswith('ds_store_') or op.startswith('ds_write_'):
                 issues.append(

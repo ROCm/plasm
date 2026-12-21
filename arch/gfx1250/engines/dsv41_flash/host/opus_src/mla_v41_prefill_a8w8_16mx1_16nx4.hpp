@@ -2,6 +2,9 @@
 // Copyright (C) 2026, Advanced Micro Devices, Inc. All rights reserved.
 
 #pragma once
+#ifndef KV4_SCALE_SWAP
+#define KV4_SCALE_SWAP 0
+#endif
 
 #include <opus/opus.hpp>
 #include "mla_v41_prefill_traits.h"
@@ -112,7 +115,10 @@ struct kv_segment {
 
 // The prefix tiles, then the extend ones, as one stream. The Q TDM load is in flight on entry; l_row comes back as
 // this wave's share of the row sum, m_row as the row max every wave agrees on.
-template<class T>
+// PRE_FP4 (KV4): the prefix rows are FP4 (T::K4_*). Their QK is v_wmma_scale16_f32_16x16x128_f8f6f4 with
+// the FP4 rows as matrix A (E4M3 scale per 16) and Q as matrix B (its E8M0 per 32 given per 16). The extend rows
+// stay MXFP8 on the unchanged path; a tile is one or the other (uniform branch).
+template<class T, bool PRE_FP4 = false>
 __device__ __attribute__((always_inline)) void attention(
         const kv_segment& pre, const kv_segment& ext, char* smem, const v_scale_t<T>& scale_q,
         v_o_t<T>& v_o, typename T::D_ACC& m_row, typename T::D_ACC& l_row, typename T::D_ACC temperature_scale) {
@@ -160,6 +166,13 @@ __device__ __attribute__((always_inline)) void attention(
     const int ks_rd_off  = T::K_SCALE_OFF + (k_row0 + lane_id % T::W_N) * T::D_SCALE_SIZE;
     const auto u_rk = make_layout_qk<T>(lane_id);
     const auto u_rv = make_layout_rv<T>(lane_id);
+    // KV4: Q's E8M0 (one per 32) as per-16 scales (each byte twice)
+    [[maybe_unused]] long scale_q16[T::GEMM0_E_K] = {};
+    if constexpr (PRE_FP4)
+        static_for<T::GEMM0_E_K>([&](auto ek) {
+            const u32_t q = (u32_t)scale_q[ek.value];
+            scale_q16[ek.value] = (long)(((u64_t)__builtin_amdgcn_perm(q, q, 0x03030202u) << 32) | __builtin_amdgcn_perm(q, q, 0x01010000u));
+        });
 
     const u32x4_t idx_rsrc_pre = make_buffer_rsrc_raw(pre.indices, (u32_t)(pre.len * sizeof(int)));
     const u32x4_t idx_rsrc_ext = make_buffer_rsrc_raw(ext.indices, (u32_t)(ext.len * sizeof(int)));
@@ -173,6 +186,10 @@ __device__ __attribute__((always_inline)) void attention(
                          tdm_traits::padding_auto<D_ATTN, T::D_HEAD_SIZE>>;
     using s_window = tdm<D_ATTN, seq<T::D_SCALE_SIZE, T::INDICES_PER_TDM>, tdm_traits::gather<32>, cache_cu>;
     static_assert(k_window::traits::padding_tag::pitch_elements == T::K_ROW_LDS_ELEMS);
+    using k4_window = tdm<D_ATTN, seq<T::K4_ROW_BYTES, T::INDICES_PER_TDM>, tdm_traits::gather<32>, cache_cu,
+                          tdm_traits::padding_auto<D_ATTN, T::K4_ROW_BYTES>>;
+    using s4_window = tdm<D_ATTN, seq<T::K4_SCALE_SIZE, T::INDICES_PER_TDM>, tdm_traits::gather<32>, cache_cu>;
+    static_assert(k4_window::traits::padding_tag::pitch_elements == T::K4_ROW_LDS_BYTES);
 
     // A segment's D#s only take the LDS address and rows per issue.
     const u32_t k_lds  = (u32_t)reinterpret_cast<uintptr_t>(smem + k_row0 * T::K_ROW_LDS_BYTES);
@@ -190,10 +207,34 @@ __device__ __attribute__((always_inline)) void attention(
         return make_desc(make_tdm<s_window>(ks_lds, reinterpret_cast<const D_ATTN*>(s.scale),
                                             (u32_t)T::D_SCALE_SIZE, (u32_t)s.rows, (u64_t)s.stride_scale));
     };
-    const kv_segment& first = n_pre > 0 ? pre : ext;
+    // PRE_FP4: the MXFP8 D#s describe the extend rows from the start; the prefix rows have their own
+    const kv_segment& first = (n_pre > 0 && !PRE_FP4) ? pre : ext;
     auto k_desc  = make_k_desc(first);
     auto s_desc  = make_s_desc(first);
     int  kv_rows = first.rows;
+    // Tile t+2 can be issued to a slot before the other waves finish reading tile t there, so each wave keeps its
+    // FP4 rows and scales inside its own MXFP8 row range [w*16*528, (w+1)*16*528): cross-format reuse stays per wave.
+    // (The base 8192w+1024 keeps SGPR spills at the old level.)
+    constexpr int K4_WAVE_STRIDE = 8192, K4_WAVE_BIAS = 1024;
+    constexpr int k4_scale_local = T::ROWS_PER_WAVE * T::K4_ROW_LDS_BYTES;
+    constexpr int k4_wave_bytes  = T::ROWS_PER_WAVE * (T::K4_ROW_LDS_BYTES + T::K4_SCALE_SIZE);
+    constexpr int k8_wave_bytes  = T::ROWS_PER_WAVE * T::K_ROW_LDS_BYTES;
+    static_for<T::NUM_WARPS>([&](auto w) {
+        static_assert(w.value * K4_WAVE_STRIDE + K4_WAVE_BIAS >= w.value * k8_wave_bytes);
+        static_assert(w.value * K4_WAVE_STRIDE + K4_WAVE_BIAS + k4_wave_bytes <= (w.value + 1) * k8_wave_bytes);
+    });
+    const int k4_base = warp_id * K4_WAVE_STRIDE + K4_WAVE_BIAS;
+    const u32_t k4_lds  = (u32_t)reinterpret_cast<uintptr_t>(smem + k4_base);
+    const u32_t ks4_lds = (u32_t)reinterpret_cast<uintptr_t>(smem + k4_base + k4_scale_local);
+    auto make_k4_desc = [&](const kv_segment& s) {
+        return make_desc(make_tdm<k4_window>(k4_lds, reinterpret_cast<const D_ATTN*>(s.data),
+                                             (u32_t)T::K4_ROW_BYTES, (u32_t)s.rows, (u64_t)s.stride_data));
+    };
+    auto make_s4_desc = [&](const kv_segment& s) {
+        return make_desc(make_tdm<s4_window>(ks4_lds, reinterpret_cast<const D_ATTN*>(s.scale),
+                                             (u32_t)T::K4_SCALE_SIZE, (u32_t)s.rows, (u64_t)s.stride_scale));
+    };
+    // KV4 descriptors and clamp row are built at their use, in the KV4 kernel only (the FP8 kernel stays the same)
     static_assert(T::INDICES_PER_TDM == 8);
     auto gather = [&](auto desc, u32_t lds, const u32_t (&idx)[T::INDICES_PER_TDM]) {
         desc.set_lds_addr(lds);
@@ -203,28 +244,40 @@ __device__ __attribute__((always_inline)) void attention(
     };
 
     // Rows past the segment's end read row kv_rows, which the TDM returns as zeros.
-    auto issue_rows = [&](const u32x16_t& ids, int slot_off, int wave_valid, auto clamp) {
+    auto issue_rows = [&](const u32x16_t& ids, int slot_off, int wave_valid, auto clamp, auto fp4) {
         static_for<T::TDM_LOADS_PER_WAVE>([&](auto d) {
             u32_t idx[T::INDICES_PER_TDM];
             static_for<T::INDICES_PER_TDM>([&](auto r) {
                 constexpr int row = d.value * T::INDICES_PER_TDM + r.value;
                 u32_t id = ids[row];
-                if constexpr (decltype(clamp)::value) id = row < wave_valid ? id : (u32_t)kv_rows;
+                if constexpr (decltype(clamp)::value) id = row < wave_valid ? id : (u32_t)(decltype(fp4)::value ? __builtin_amdgcn_readfirstlane((u32_t)pre.rows) : (u32_t)kv_rows);
                 idx[r.value] = __builtin_amdgcn_readfirstlane(id);
             });
-            k_window::async_load(gather(k_desc, k_lds + (u32_t)(slot_off + d.value * T::INDICES_PER_TDM * T::K_ROW_LDS_BYTES), idx));
-            s_window::async_load(gather(s_desc, ks_lds + (u32_t)(slot_off + d.value * T::INDICES_PER_TDM * T::D_SCALE_SIZE), idx));
+            if constexpr (decltype(fp4)::value) {
+                k4_window::async_load(gather(make_k4_desc(pre), k4_lds + (u32_t)(slot_off + d.value * T::INDICES_PER_TDM * T::K4_ROW_LDS_BYTES), idx));
+                s4_window::async_load(gather(make_s4_desc(pre), ks4_lds + (u32_t)(slot_off + d.value * T::INDICES_PER_TDM * T::K4_SCALE_SIZE), idx));
+            } else {
+                k_window::async_load(gather(k_desc, k_lds + (u32_t)(slot_off + d.value * T::INDICES_PER_TDM * T::K_ROW_LDS_BYTES), idx));
+                s_window::async_load(gather(s_desc, ks_lds + (u32_t)(slot_off + d.value * T::INDICES_PER_TDM * T::D_SCALE_SIZE), idx));
+            }
         });
     };
     auto issue_kv_tile = [&](const u32x16_t& ids, int tile, int slot_off) {
         const int wave_valid = seg_len(tile) - (seg_tile(tile) * T::KV_TILE_SIZE + k_row0);
-        if (wave_valid < T::ROWS_PER_WAVE) issue_rows(ids, slot_off, wave_valid, true_type{});
-        else                               issue_rows(ids, slot_off, wave_valid, false_type{});
+        if constexpr (PRE_FP4) {
+            if (tile < n_pre) {
+                if (wave_valid < T::ROWS_PER_WAVE) issue_rows(ids, slot_off, wave_valid, true_type{}, true_type{});
+                else                               issue_rows(ids, slot_off, wave_valid, false_type{}, true_type{});
+                return;
+            }
+        }
+        if (wave_valid < T::ROWS_PER_WAVE) issue_rows(ids, slot_off, wave_valid, true_type{}, false_type{});
+        else                               issue_rows(ids, slot_off, wave_valid, false_type{}, false_type{});
     };
     u32x16_t row_ids;
     auto issue_tile = [&](int tile) {
         s_wait_kmcnt_for(row_ids);
-        if (tile == n_pre && n_pre > 0) {
+        if (!PRE_FP4 && tile == n_pre && n_pre > 0) {
             k_desc  = make_k_desc(ext);
             s_desc  = make_s_desc(ext);
             kv_rows = ext.rows;
@@ -250,6 +303,34 @@ __device__ __attribute__((always_inline)) void attention(
         dst[1] = __builtin_amdgcn_cvt_scale_pk8_bf16_fp8(src[src_off + 1], scale_k[ek], sel);
         return v_dst;
     };
+    // KV4 chunk (ek, r) = dwords 8 ek + 2 r, + 1 of this lane's operand: channels 128 ek + 32 h + 16 r (r < 2) or
+    // 128 ek + 64 + 32 h + 16 (r - 2) (h = lane / 16), i.e. 16-channel group 2 h + r (+ 2 for r >= 2) of tile ek, whose
+    // E4M3 scale is byte 2 h + r % 2 of scale dword 2 ek + r / 2 (bf16(e2m1 * e4m3) is exact). It lands in V slice ek
+    // at the same dims.
+    [[maybe_unused]] const int v4_wr_off = T::V_OFF + (k_row0 + lane_id % T::W_N) * T::V_ROW_LDS_BYTES + (lane_id / T::W_N) * 32 * (int)sizeof(D_PV);
+    [[maybe_unused]] const int v4_sh = (lane_id / T::W_N) * 16;
+    [[maybe_unused]] auto cvt_v4_chunk = [&](auto c, const v_k_t& v_k, const auto& sk) {
+        constexpr int ek = c.value / R_PER_EK;
+        constexpr int r  = c.value % R_PER_EK;
+        const auto* k32 = reinterpret_cast<const u32_t*>(&v_k);
+        const u32_t sd = (u32_t)sk[2 * ek + r / 2] >> v4_sh;
+        const D_PV s = static_cast<D_PV>(__builtin_amdgcn_cvt_f32_fp8((int)sd, r % 2));
+        v_chunk_t v_dst;
+        auto* dst = reinterpret_cast<vector_t<D_PV, 8>*>(&v_dst);
+        dst[0] = __builtin_amdgcn_cvt_scale_pk8_bf16_fp4(k32[8 * ek + 2 * r], 0x7f7f7f7f, 0);
+        dst[1] = __builtin_amdgcn_cvt_scale_pk8_bf16_fp4(k32[8 * ek + 2 * r + 1], 0x7f7f7f7f, 0);
+        dst[0] = dst[0] * s;
+        dst[1] = dst[1] * s;
+        return v_dst;
+    };
+    [[maybe_unused]] auto store_v4_chunk = [&](auto c, const v_chunk_t& v_dst) {
+        constexpr int ek = c.value / R_PER_EK;
+        constexpr int r  = c.value % R_PER_EK;
+        auto s_vw = make_smem(reinterpret_cast<D_PV*>(smem + v4_wr_off));
+        constexpr int os = (ek * T::V_SLICE_BYTES) / (int)sizeof(D_PV) + (r < 2 ? 16 * r : 64 + 16 * (r - 2));
+        store<T::VEC_PV>(s_vw, slice(v_dst, number<0>{}, number<T::VEC_PV>{}), os);
+        store<T::VEC_PV>(s_vw, slice(v_dst, number<T::VEC_PV>{}, number<2 * T::VEC_PV>{}), os + T::VEC_PV);
+    };
     auto store_v_chunk = [&](auto c, const v_chunk_t& v_dst) {
         constexpr int ek = c.value / R_PER_EK;
         constexpr int r  = c.value % R_PER_EK;
@@ -262,6 +343,8 @@ __device__ __attribute__((always_inline)) void attention(
     // The tile being published.
     v_k_t v_k;
     v_scale_t<T> scale_k;
+    [[maybe_unused]] vector_t<int, T::K4_SCALE_SIZE / 4> scale_k4;   // KV4 tile: the row's 32 E4M3 scales
+    [[maybe_unused]] bool k_fp4 = false;                             // the tile in v_k is a KV4 one
     s_tile_t v_s;
     D_ACC mp, l_tile;
     v_chunk_t v_chunk[V_CHUNKS];
@@ -272,12 +355,54 @@ __device__ __attribute__((always_inline)) void attention(
 
     auto load_k = [&](int t) {
         const int k_slot = (t & 1) * T::K_BUF_BYTES;
+        if constexpr (PRE_FP4) {
+            k_fp4 = t < n_pre;
+            if (k_fp4) {
+                // The FP4 operand: lane half h holds hardware K slots h (registers 0-3) and 2 + h (4-7), 32 channels each
+                // (as in the W4A8 GU kernel). Loading bytes 16 h and 32 + 16 h of each 64-byte tile puts channels
+                // 32 j .. +32 in slot j, the order of the FP8 operand: Q and both scale sets go in as they are.
+                auto s_k4 = make_smem(reinterpret_cast<u32_t*>(smem + k_slot + k4_base + (lane_id % T::W_N) * T::K4_ROW_LDS_BYTES
+                                                             + (lane_id / T::W_N) * 16));
+                auto s_s4 = make_smem(reinterpret_cast<u32_t*>(smem + k_slot + k4_base + k4_scale_local + (lane_id % T::W_N) * T::K4_SCALE_SIZE));
+                auto* k32 = reinterpret_cast<vector_t<u32_t, 4>*>(&v_k);
+                static_for<T::GEMM0_E_K>([&](auto ek) {
+                    k32[2 * ek.value]     = load<4>(s_k4, ek.value * 16);
+                    k32[2 * ek.value + 1] = load<4>(s_k4, ek.value * 16 + 8);
+                });
+                const auto s0 = load<4>(s_s4, 0), s1 = load<4>(s_s4, 4);
+                static_for<4>([&](auto i) { scale_k4[i.value] = (int)s0[i.value]; scale_k4[4 + i.value] = (int)s1[i.value]; });
+                return;
+            }
+        }
         auto s_k  = make_smem(reinterpret_cast<D_ATTN*>(smem + k_slot + k_row0 * T::K_ROW_LDS_BYTES));
         auto s_ks = make_smem(reinterpret_cast<D_ATTN*>(smem + k_slot + ks_rd_off));
         v_k = load<T::VEC_KV>(s_k, u_rk);
         scale_k = __builtin_bit_cast(v_scale_t<T>, load<T::VEC_SCALE>(s_ks, 0));
     };
     auto qk = [&](int t) {
+        if constexpr (PRE_FP4) {
+            if (k_fp4) {
+                // slot j = channels 32 j .. +32 for both operands (see load_k): Q as it is, the row's 8 E4M3 of the tile
+                // as they are, Q's E8M0 per 16
+                const auto* k32 = reinterpret_cast<const i32_t*>(&v_k);
+                clear(v_s);
+                static_for<T::GEMM0_E_K>([&](auto ek) {
+                    i32x16_t ka = {};
+                    static_for<8>([&](auto i) { ka[i.value] = k32[8 * ek.value + i.value]; });
+#if KV4_SCALE_SWAP   // A/B variant: the hardware takes a slot's two 16-channel blocks in the other order
+                    const u32_t d0 = __builtin_amdgcn_perm((u32_t)scale_k4[2 * ek.value], (u32_t)scale_k4[2 * ek.value], 0x02030001u);
+                    const u32_t d1 = __builtin_amdgcn_perm((u32_t)scale_k4[2 * ek.value + 1], (u32_t)scale_k4[2 * ek.value + 1], 0x02030001u);
+                    const long sa = (long)(((u64_t)d1 << 32) | d0);
+#else
+                    const long sa = (long)(((u64_t)(u32_t)scale_k4[2 * ek.value + 1] << 32) | (u32_t)scale_k4[2 * ek.value]);
+#endif
+                    v_s = __builtin_amdgcn_wmma_scale16_f32_16x16x128_f8f6f4(4, ka, 0, __builtin_bit_cast(i32x16_t, q_ops[ek.value]),
+                                                                            (short)0, v_s, 0, 2, sa, 0, 0, scale_q16[ek.value], false, false);
+                });
+                attn_mask_oob_score<T>(v_s, seg_len(t), seg_tile(t), warp_id);
+                return;
+            }
+        }
         const auto* k_ops = reinterpret_cast<const qk_op_t*>(&v_k);
         clear(v_s);
         static_for<T::GEMM0_E_K>([&](auto ek) {
@@ -295,11 +420,19 @@ __device__ __attribute__((always_inline)) void attention(
             v_s[i.value] = __builtin_amdgcn_exp2f(__builtin_fmaf(v_s[i.value], temperature_scale, -mp));
         });
         l_tile = row_reduce(v_s, [](D_ACC x, D_ACC y) { return x + y; }, D_ACC(0.0f));
+        if constexpr (PRE_FP4) {
+            if (k_fp4) { static_for<V_CHUNKS>([&](auto c) { v_chunk[c.value] = cvt_v4_chunk(c, v_k, scale_k4); }); return; }
+        }
         static_for<V_CHUNKS>([&](auto c) { v_chunk[c.value] = cvt_v_chunk(c, v_k, scale_k); });
     };
     auto publish = [&](int t) {
         const int x_slot = (t & 1) * T::XCHG_BYTES;
-        static_for<V_CHUNKS>([&](auto c) { store_v_chunk(c, v_chunk[c.value]); });
+        if constexpr (PRE_FP4) {
+            if (t < n_pre) static_for<V_CHUNKS>([&](auto c) { store_v4_chunk(c, v_chunk[c.value]); });
+            else           static_for<V_CHUNKS>([&](auto c) { store_v_chunk(c, v_chunk[c.value]); });
+        } else {
+            static_for<V_CHUNKS>([&](auto c) { store_v_chunk(c, v_chunk[c.value]); });
+        }
         auto s_pw  = make_smem(reinterpret_cast<D_PV*>(smem + x_slot + p_wr_off));
         auto s_mpw = make_smem(reinterpret_cast<D_ACC*>(smem + x_slot + mp_wr_off));
         store<T::VEC_PV>(s_pw, cast<D_PV>(v_s), 0);
@@ -398,7 +531,7 @@ __device__ __attribute__((always_inline)) void attention(
 
 } // namespace opus_mla_v41_prefill_a8w8_16mx1_16nx4
 
-template<class T, bool CLUSTER = false, class Args>
+template<class T, bool CLUSTER = false, bool PRE_FP4 = false, class Args>
 __device__ __attribute__((always_inline)) void opus_mla_v41_prefill_a8w8_16mx1_16nx4_fwd(Args args) {
     using namespace opus;
     using namespace opus_mla_v41_prefill_a8w8_16mx1_16nx4;
@@ -457,7 +590,7 @@ __device__ __attribute__((always_inline)) void opus_mla_v41_prefill_a8w8_16mx1_1
     clear(v_o);
     D_ACC m_row = numeric_limits<D_ACC>::lowest();
     D_ACC l_row = D_ACC(0.0f);
-    attention<T>(pre, ext, smem, scale_q, v_o, m_row, l_row, temperature_scale);
+    attention<T, PRE_FP4>(pre, ext, smem, scale_q, v_o, m_row, l_row, temperature_scale);
     s_wait_tensorcnt(0_I);  // an empty stream returns with the Q load in flight
 
     auto s_lw = make_smem(reinterpret_cast<D_ACC*>(smem + T::L_OFF + row_wr_offset<T>(lane_id, warp_id)));

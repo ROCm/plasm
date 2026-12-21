@@ -185,4 +185,12 @@ struct opus_mla_v41_prefill_a8w8_16mx1_16nx4_traits {
 
     static constexpr size_t smem_size_bytes() { return (size_t)(Q_OFF + Q_TILE_BYTES); }
     static_assert(Q_OFF + Q_TILE_BYTES <= 160 * 1024, "two workgroups per CU");
+
+    // KV4: prefix (compressed) rows as packed FP4: 256 B E2M1 (channel 2i in the low nibble)
+    // + 32 B E4M3 scales (one per 16 channels), in the same K buffers.
+    static constexpr int K4_ROW_BYTES     = D_HEAD_SIZE / 2;
+    static constexpr int K4_ROW_LDS_BYTES = K4_ROW_BYTES + 16;
+    static constexpr int K4_SCALE_SIZE    = D_HEAD_SIZE / 16;
+    static constexpr int K4_SCALE_OFF     = KV_TILE_SIZE * K4_ROW_LDS_BYTES;
+    static_assert(K4_SCALE_OFF + KV_TILE_SIZE * K4_SCALE_SIZE <= K_BUF_BYTES, "KV4 rows fit a K buffer");
 };
