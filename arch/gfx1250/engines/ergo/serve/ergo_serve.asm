@@ -421,6 +421,19 @@ endstruc
 
 alignb 64
 sv_cb_active_cnt:       resd 1
+; Step log (--step-log <file>): one 96-byte record per non-empty CB step, host times in ns:
+;  +0 t_start +8 t_fwd0 (batch built) +16 t_fwd1 (forward returned) +24 t_end (next step top)
+;  +32 M +36 n_decode_reqs +40 n_prefill_reqs +44 n_decode_toks +48 n_prefill_toks +52 n_attn_tiles
+;  +56 n_lmhead_toks +60 n_active (CB requests) +64 max_seq_len (batch reqs, pre-step) +68 fwd_rc
+;  +72 sum_seq_len (u64) +80 step index (u64) +88 radix_swa_cut_pages (u64, cumulative)
+global sv_slog_fd
+sv_slog_fd:             resd 1          ; -1 / 0 = off (set by ergo_serve_main)
+sv_slog_n:              resd 1          ; buffered records
+sv_slog_pend:           resd 1          ; 1 = sv_slog_cur holds a step awaiting its t_end
+sv_slog_step:           resq 1
+alignb 64
+sv_slog_cur:            resb 96
+sv_slog_buf:            resb (4096 * 96)
 sv_cb_reserved_pages:   resd 1
 sv_c1_df_committed_pos: resd 1
 sv_cb_wd_stalls:        resd 1
@@ -4309,6 +4322,7 @@ sv_cb_run_engine:
     ; [rsp+40] = tmp_tok (u32)
 
 .cb_step:
+    call    sv_slog_top
     call    sv_defer_flush          ; no-op unless SSE writes were deferred and no draft ran
     cmp     dword [sv_stop_flag], 0
     jne     .cb_done
@@ -4366,6 +4380,7 @@ sv_cb_run_engine:
     jmp     .cb_done
 
 .cb_has_work:
+    call    sv_slog_batch
     mov     dword [sv_cb_wd_stalls], 0
 
     mov     eax, [sv_cb_batch + SchedBatch.n_decode_reqs]
@@ -4532,6 +4547,7 @@ sv_cb_run_engine:
     PROF_HOST prof_host_begin, kps_fwd
     call    ergo_cb_forward
     PROF_HOST prof_host_end, kps_fwd
+    call    sv_slog_fwd_done
     test    eax, eax
     jns     .cb_fwd_ok
     mov     dword [sv_fault_stage], 1
@@ -4997,6 +5013,8 @@ sv_cb_run_engine:
     mov     [sv_fault_rc], eax
     mov     dword [sv_gpu_fault], 1
 .cb_done:
+    call    sv_slog_top             ; close the last step
+    call    sv_slog_flush
     add     rsp, 56
     pop     r15
     pop     r14
@@ -5004,6 +5022,153 @@ sv_cb_run_engine:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+; ---------------------------------------------------------------------------
+; Step log helpers: no-ops unless sv_slog_fd > 0. Preserve every register.
+; ---------------------------------------------------------------------------
+%macro SLOG_SAVE 0
+    push    rax
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    push    r8
+    push    r9
+    push    r10
+    push    r11
+%endmacro
+%macro SLOG_RESTORE 0
+    pop     r11
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    pop     rax
+%endmacro
+
+; sv_slog_top: top of a CB step. Closes the pending record (t_end = now) and starts a new one.
+sv_slog_top:
+    cmp     dword [sv_slog_fd], 0
+    jle     .off
+    SLOG_SAVE
+    call    sv_now_ns
+    cmp     dword [sv_slog_pend], 0
+    je      .start
+    mov     [sv_slog_cur + 24], rax
+    mov     rdx, [radix_swa_cut_pages]
+    mov     [sv_slog_cur + 88], rdx
+    mov     ecx, [sv_slog_n]
+    imul    rdi, rcx, 96
+    lea     rdi, [sv_slog_buf + rdi]
+    lea     rsi, [sv_slog_cur]
+    mov     ecx, 12
+    rep     movsq
+    inc     dword [sv_slog_n]
+    mov     dword [sv_slog_pend], 0
+    cmp     dword [sv_slog_n], 4096
+    jb      .start
+    push    rax
+    call    sv_slog_flush
+    pop     rax
+.start:
+    mov     [sv_slog_cur + 0], rax
+    SLOG_RESTORE
+.off:
+    ret
+
+; sv_slog_batch: a non-empty batch was built (sv_cb_batch).
+sv_slog_batch:
+    cmp     dword [sv_slog_fd], 0
+    jle     .off
+    SLOG_SAVE
+    call    sv_now_ns
+    mov     [sv_slog_cur + 8], rax
+    mov     eax, [sv_cb_batch + SchedBatch.M_total]
+    mov     [sv_slog_cur + 32], eax
+    mov     eax, [sv_cb_batch + SchedBatch.n_decode_reqs]
+    mov     [sv_slog_cur + 36], eax
+    mov     r8d, eax
+    mov     eax, [sv_cb_batch + SchedBatch.n_prefill_reqs]
+    mov     [sv_slog_cur + 40], eax
+    add     r8d, eax                ; n_reqs
+    mov     eax, [sv_cb_batch + SchedBatch.n_decode_toks]
+    mov     [sv_slog_cur + 44], eax
+    mov     eax, [sv_cb_batch + SchedBatch.n_prefill_toks]
+    mov     [sv_slog_cur + 48], eax
+    mov     eax, [sv_cb_batch + SchedBatch.n_attn_tiles]
+    mov     [sv_slog_cur + 52], eax
+    mov     eax, [sv_cb_batch + SchedBatch.n_lmhead_toks]
+    mov     [sv_slog_cur + 56], eax
+    mov     eax, [sv_cb_active_cnt]
+    mov     [sv_slog_cur + 60], eax
+    ; context: max / sum of the batch requests' seq_len (before this step)
+    cmp     r8d, SCHED_MAX_REQS
+    jbe     .n_ok
+    mov     r8d, SCHED_MAX_REQS
+.n_ok:
+    xor     ecx, ecx
+    xor     r9d, r9d                ; max
+    xor     r10, r10                ; sum
+.lp:
+    cmp     ecx, r8d
+    jae     .lp_done
+    mov     eax, [sv_cb_batch + SchedBatch.req_slots + rcx*4]
+    cmp     eax, SV_SCHED_MAX_REQS
+    jae     .nx
+    imul    rax, rax, SchedReq_size
+    mov     eax, [sv_cb_sched_reqs + rax + SchedReq.seq_len]
+    add     r10, rax
+    cmp     eax, r9d
+    cmova   r9d, eax
+.nx:
+    inc     ecx
+    jmp     .lp
+.lp_done:
+    mov     [sv_slog_cur + 64], r9d
+    mov     [sv_slog_cur + 72], r10
+    mov     rax, [sv_slog_step]
+    mov     [sv_slog_cur + 80], rax
+    inc     qword [sv_slog_step]
+    mov     dword [sv_slog_cur + 68], 0
+    mov     qword [sv_slog_cur + 16], 0
+    mov     dword [sv_slog_pend], 1
+    SLOG_RESTORE
+.off:
+    ret
+
+; sv_slog_fwd_done: eax = forward return code (preserved).
+sv_slog_fwd_done:
+    cmp     dword [sv_slog_fd], 0
+    jle     .off
+    SLOG_SAVE
+    mov     [sv_slog_cur + 68], eax
+    call    sv_now_ns
+    mov     [sv_slog_cur + 16], rax
+    SLOG_RESTORE
+.off:
+    ret
+
+; sv_slog_flush: write the buffered records (also called before the fault hold).
+global sv_slog_flush
+sv_slog_flush:
+    cmp     dword [sv_slog_fd], 0
+    jle     .off
+    SLOG_SAVE
+    mov     edx, [sv_slog_n]
+    test    edx, edx
+    jz      .done
+    imul    rdx, rdx, 96
+    mov     edi, [sv_slog_fd]
+    lea     rsi, [sv_slog_buf]
+    call    plasm_http_write_all    ; plain write loop (EINTR / short writes)
+    mov     dword [sv_slog_n], 0
+.done:
+    SLOG_RESTORE
+.off:
     ret
 
 %ifdef MS_SPX_TP4
@@ -5537,6 +5702,8 @@ muse_serve_loop:
     lea     rdi, [m_sv_gpu_fault]
     call    muse_print_str
     call    sv_fault_record
+    call    sv_slog_top
+    call    sv_slog_flush
     call    sv_close_all_clients
     push    rax
     lea     rdi, [m_fr_closed]

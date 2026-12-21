@@ -61,7 +61,8 @@ ERGO_REF_KERNELS := \
 ENGINE_KERNELS := \
 	k_cb_ergo_blend_norm_rows \
 	k_cb_ergo_norm_accum_rows \
-	k_cb_ergo_moe_norm_scatter_bf16
+	k_cb_ergo_moe_norm_scatter_bf16 \
+	k_cb_ergo_tstamp
 # Ergo kernel variants owned by the kernel/sampling agents (ergo/serve/kernels/*.asm):
 # every .asm there is built; the ones the engine requires are listed for check-kernels.
 AGENT_KERNELS_REQUIRED := \

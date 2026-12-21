@@ -200,7 +200,42 @@ default rel
 %define CK_ERGO_MOE_DN          29  ; kernels/k_cb_moe_dn_mxfp4_persist_tk512_ergo (kernel agent)
 %define CK_ERGO_GQA_PAIRV       30  ; kernels/k_cb_gqa_pairv_fp8_ergo (tiles <= 8 rows, 128 thr)
 %define CK_ERGO_GQA_DECODEV     31  ; kernels/k_cb_gqa_decodev_fp8_ergo (tiles <= 2 rows, 32 thr)
-%define CK_COUNT                32
+%define CK_ERGO_TSTAMP          32  ; engine_kernels/k_cb_ergo_tstamp (sampled per-kernel timing)
+%define CK_COUNT                33
+
+; Stamp tags (g_stamp_tag = layer << 8 | phase; layer 255 = after the layer loop)
+%define PH_EMBED        0
+%define PH_A1_NORM      1
+%define PH_QKV          2
+%define PH_ROPE_KV      3
+%define PH_ATTN         4
+%define PH_MERGE        5
+%define PH_OPROJ        6
+%define PH_AR_ATTN      7
+%define PH_BLEND        8
+%define PH_DENSE        9
+%define PH_ROUTER_GEMM  10
+%define PH_ROUTER       11
+%define PH_QUANT        12
+%define PH_BUCKET       13
+%define PH_MOE_UP       14
+%define PH_MOE_DN       15
+%define PH_SCATTER      16
+%define PH_AR_FFN       17
+%define PH_SH_UP        18
+%define PH_SH_DN        19
+%define PH_AR_SH        20
+%define PH_NORM_ACC     21
+%define PH_TAIL         22
+%define PH_LMHEAD       30
+%define PH_SAMPLE       31
+%macro KSTAG 1                          ; layer = r14w; flags untouched (two plain stores)
+    mov     byte [g_stamp_tag], %1
+    mov     word [g_stamp_tag + 1], r14w
+%endmacro
+%macro KSTAG_FIXED 1                    ; layer 255
+    mov     dword [g_stamp_tag], (0xFF00 | %1)
+%endmacro
 
 ; Per-GPU CB workspace pointers
 struc CbGpuWs
@@ -250,6 +285,15 @@ extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_enqueue_sys
+extern kfd_mgpu_stamp_init
+extern kfd_mgpu_stamp_set_kernel
+extern kfd_mgpu_stamp_arm
+extern kfd_mgpu_stamp_disarm
+extern g_stamp_tag
+extern g_stamp_vals
+extern g_stamp_n
+extern g_stamp_drops
+extern g_stamp_meta
 extern kfd_mgpu_enqueue_nobar
 extern kfd_mgpu_enqueue_norel
 extern kfd_mgpu_kick_all
@@ -263,6 +307,10 @@ m_cb_init_ok:       db 'ERGO-CB: continuous batching engine READY (c=1..', CB_RE
 m_cb_init_err:      db 'ERGO-CB FATAL: init failed err=',0
 m_cb_kern_err:      db 'ERGO-CB FATAL: missing kernel: ',0
 m_cb_nl:            db 10,0
+m_ks_on:            db 'ERGO-CB: kstamp on: every ',0
+m_ks_on2:           db '-th forward, GPU realtime ticks/s = ',0
+m_ks_off:           db 'ERGO-CB: kstamp disabled (could not open the file / allocate / calibrate)',10,0
+ks_magic:           db 'KSTAMP01'
 s_cb_dir2:          db 'build/',0
 
 kn_00: db 'k_gemm_bf16_wmma_n128_tdm.bin',0
@@ -297,18 +345,25 @@ kn_28: db 'k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo.bin',0
 kn_29: db 'k_cb_moe_dn_mxfp4_persist_tk512_ergo.bin',0
 kn_30: db 'k_cb_gqa_pairv_fp8_ergo.bin',0
 kn_31: db 'k_cb_gqa_decodev_fp8_ergo.bin',0
+kn_32: db 'k_cb_ergo_tstamp.bin',0
 
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
-    dq kn_30, kn_31
+    dq kn_30, kn_31, kn_32
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
 
 section .data
+global ergo_kstamp_period, ergo_kstamp_path
+ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
+                    dd 0
+ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
+cb_ks_fd:           dd -1
+                    dd 0
 align 8
 global ergo_cb_sample_hook
 ergo_cb_sample_hook: dq 0               ; eax = fn(rdi = CbFwdArgs*, esi = n_lm, rdx = lm_row_idx)
@@ -322,6 +377,19 @@ cb_df_splits:       dd 0                ; Muse env knobs referenced by the serve
 cb_swa_splits:      dd 0
 
 section .bss
+alignb 8
+; kstamp state (see cb_kstamp_*)
+%define CB_KS_SLOTS     8192            ; = MGPU_STAMP_MAX in kfd_mgpu.asm
+%define CB_KS_STEP_REC  64
+%define CB_KS_DISP_REC  48
+cb_ks_step:         resd 1              ; forward counter
+cb_ks_on:           resd 1              ; this forward is stamped
+cb_ks_hdr:          resd 8              ; M, n_tiles, n_decode, n_lm, lm_start, step id, -, -
+cb_ks_t0:           resq 1              ; host CLOCK_MONOTONIC ns at arm
+cb_ks_tps:          resq 1              ; GPU realtime ticks per second (calibrated at init)
+cb_ks_ts:           resq 2              ; timespec scratch
+alignb 64
+cb_ks_buf:          resb (CB_KS_STEP_REC + CB_MAX_GPUS * CB_KS_SLOTS * CB_KS_DISP_REC)
 alignb 64
 cb_inited:          resd 1
 cb_shared_meta:     resq 1          ; 512 KiB coherent GTT
@@ -650,6 +718,420 @@ cb_load_kern_one:
 ; ============================================================================
 ; i32 ergo_cb_init(void) -> eax = 0 or < 0 (idempotent)
 ; ============================================================================
+
+; ============================================================================
+; kstamp: sampled per-kernel GPU timing (runtime stamp mode, kfd_mgpu_stamp_*).
+; ergo_kstamp_period = N > 0 and ergo_kstamp_path set before ergo_cb_init: every N-th
+; ergo_cb_forward arms stamps after validation; after its final successful sync the
+; per-dispatch durations of every GPU are appended to the file. Stamping serializes
+; each GPU queue (every stamp has the AQL barrier bit), so a stamped step runs slower
+; than an unstamped one; durations include the kernel's launch and the stamp's launch.
+;
+; File (little-endian):
+;   header (64 B): 'KSTAMP01', u32 version 1, u32 n_gpus, u64 ticks_per_s, u32 n_kernels,
+;     u32 period, u32 step_rec (64), u32 disp_rec (48), 16 B 0
+;   n_kernels x 64 B: u32 ck, char name[60] (NUL-terminated, '.bin' kept)
+;   per stamped step:
+;     step record (64 B): u32 type 1, u32 step, u32 M, u32 n_tiles, u32 n_decode_reqs,
+;       u32 n_lm, u32 lm_start_tok, u32 n_gpus, u64 host_ns_arm, u64 host_ns_end,
+;       u32 drops, u32 n_disp, u64 0
+;     n_disp dispatch records (48 B): u32 type 2, u16 gpu, u16 ck (0xFFFF = not an engine
+;       kernel, e.g. the sampler), u32 index, u32 tag (layer << 8 | phase, layer 255 =
+;       LM head / sampler), u32 grid_x, u32 block_x, u64 t_start, u64 t_end (GPU realtime
+;       ticks: previous stamp, this stamp), u64 kernel descriptor VA
+; ============================================================================
+
+; cb_ks_now -> rax = CLOCK_MONOTONIC ns (clobbers rax only)
+cb_ks_now:
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    push    r11
+    mov     eax, 228                ; SYS_clock_gettime
+    mov     edi, 1                  ; CLOCK_MONOTONIC
+    lea     rsi, [cb_ks_ts]
+    syscall
+    mov     rax, [cb_ks_ts]
+    imul    rax, rax, 1000000000
+    add     rax, [cb_ks_ts + 8]
+    pop     r11
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    ret
+
+; cb_ks_write(rdi = buf, rsi = len): write all to cb_ks_fd (gives up on error)
+cb_ks_write:
+    push    rbx
+    push    r12
+    mov     rbx, rdi
+    mov     r12, rsi
+.lp:
+    test    r12, r12
+    jz      .done
+    mov     edi, [cb_ks_fd]
+    mov     rsi, rbx
+    mov     rdx, r12
+    mov     eax, 1                  ; SYS_write
+    syscall
+    cmp     rax, -4                 ; EINTR
+    je      .lp
+    test    rax, rax
+    jle     .done
+    add     rbx, rax
+    sub     r12, rax
+    jmp     .lp
+.done:
+    pop     r12
+    pop     rbx
+    ret
+
+; cb_ks_calib_stamp -> rax = GPU 0 realtime ticks of a fresh arm stamp, or 0 on failure
+cb_ks_calib_stamp:
+    call    kfd_mgpu_stamp_arm
+    test    eax, eax
+    js      .fail
+    call    kfd_mgpu_stamp_disarm
+    call    kfd_mgpu_sync_all
+    test    rax, rax
+    js      .fail
+    mov     rax, [g_stamp_vals]
+    mov     rax, [rax]              ; GPU 0, slot 0
+    ret
+.fail:
+    call    kfd_mgpu_stamp_disarm
+    xor     eax, eax
+    ret
+
+; cb_kstamp_init: called at the end of ergo_cb_init. Opens the file, allocates the stamp
+; arrays, points the runtime at k_cb_ergo_tstamp, calibrates ticks/s over 200 ms and
+; writes the header. On any failure stamping stays off (ergo_kstamp_period = 0).
+cb_kstamp_init:
+    cmp     dword [ergo_kstamp_period], 0
+    je      .ret0
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     rdi, [ergo_kstamp_path]
+    test    rdi, rdi
+    jz      .off
+    mov     esi, 0x241              ; O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 420                ; 0644
+    mov     eax, SYS_open
+    syscall
+    test    eax, eax
+    js      .off
+    mov     [cb_ks_fd], eax
+    call    kfd_mgpu_stamp_init
+    test    eax, eax
+    js      .off
+    xor     ebx, ebx
+.k_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .calib
+    mov     edi, ebx
+    mov     esi, CK_ERGO_TSTAMP
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     edi, ebx
+    call    kfd_mgpu_stamp_set_kernel
+    inc     ebx
+    jmp     .k_lp
+.calib:
+    call    cb_ks_calib_stamp
+    test    rax, rax
+    jz      .off
+    mov     r13, rax                ; t0
+    call    cb_ks_now
+    mov     r12, rax                ; h0
+    sub     rsp, 16
+    mov     qword [rsp], 0
+    mov     qword [rsp + 8], 200000000
+    mov     rdi, rsp
+    xor     esi, esi
+    mov     eax, 35                 ; SYS_nanosleep
+    syscall
+    add     rsp, 16
+    call    cb_ks_calib_stamp
+    test    rax, rax
+    jz      .off
+    mov     r15, rax                ; t1
+    call    cb_ks_now
+    mov     r14, rax                ; h1
+    mov     rax, r15
+    sub     rax, r13
+    jbe     .off
+    mov     rcx, 1000000000
+    mul     rcx                     ; rdx:rax = dticks * 1e9
+    mov     rcx, r14
+    sub     rcx, r12
+    jbe     .off
+    div     rcx
+    mov     [cb_ks_tps], rax
+    ; header
+    lea     rdi, [cb_ks_buf]
+    mov     ecx, 64 / 8
+    xor     eax, eax
+    rep     stosq
+    lea     rdi, [cb_ks_buf]
+    mov     rax, [ks_magic]
+    mov     [rdi + 0], rax
+    mov     dword [rdi + 8], 1
+    mov     eax, [g_n_gpus]
+    mov     [rdi + 12], eax
+    mov     rax, [cb_ks_tps]
+    mov     [rdi + 16], rax
+    mov     dword [rdi + 24], CK_COUNT
+    mov     eax, [ergo_kstamp_period]
+    mov     [rdi + 28], eax
+    mov     dword [rdi + 32], CB_KS_STEP_REC
+    mov     dword [rdi + 36], CB_KS_DISP_REC
+    ; kernel names
+    lea     r12, [cb_ks_buf + 64]
+    xor     ebx, ebx
+.n_lp:
+    cmp     ebx, CK_COUNT
+    jge     .n_done
+    mov     rdi, r12
+    mov     ecx, 64 / 8
+    xor     eax, eax
+    rep     stosq
+    mov     [r12], ebx
+    lea     rax, [cb_kname_tbl]
+    mov     rsi, [rax + rbx*8]
+    lea     rdi, [r12 + 4]
+    mov     ecx, 59
+.c_lp:
+    mov     al, [rsi]
+    test    al, al
+    jz      .c_done
+    mov     [rdi], al
+    inc     rsi
+    inc     rdi
+    dec     ecx
+    jnz     .c_lp
+.c_done:
+    add     r12, 64
+    inc     ebx
+    jmp     .n_lp
+.n_done:
+    lea     rdi, [cb_ks_buf]
+    mov     rsi, r12
+    sub     rsi, rdi
+    call    cb_ks_write
+    lea     rdi, [m_ks_on]
+    call    muse_print_str
+    mov     edi, [ergo_kstamp_period]
+    call    muse_print_dec
+    lea     rdi, [m_ks_on2]
+    call    muse_print_str
+    mov     rdi, [cb_ks_tps]
+    call    muse_print_dec
+    lea     rdi, [m_cb_nl]
+    call    muse_print_str
+    jmp     .ret
+.off:
+    mov     dword [ergo_kstamp_period], 0
+    lea     rdi, [m_ks_off]
+    call    muse_print_str
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+.ret0:
+    ret
+
+; cb_kstamp_begin(rdi = CbFwdArgs*, esi = n_lm): on every ergo_kstamp_period-th forward,
+; record the batch shape and arm stamps. Preserves every register.
+cb_kstamp_begin:
+    cmp     dword [ergo_kstamp_period], 0
+    je      .ret0
+    push    rax
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    push    r8
+    push    r9
+    push    r10
+    push    r11
+    inc     dword [cb_ks_step]
+    mov     eax, [cb_ks_step]
+    xor     edx, edx
+    div     dword [ergo_kstamp_period]
+    test    edx, edx
+    jnz     .ret
+    mov     eax, [rdi + CbFwdArgs.M]
+    mov     [cb_ks_hdr + 0], eax
+    mov     eax, [rdi + CbFwdArgs.n_tiles]
+    mov     [cb_ks_hdr + 4], eax
+    mov     eax, [rdi + CbFwdArgs.n_decode_reqs]
+    mov     [cb_ks_hdr + 8], eax
+    mov     [cb_ks_hdr + 12], esi
+    mov     eax, [rdi + CbFwdArgs.lm_start_tok]
+    mov     [cb_ks_hdr + 16], eax
+    mov     eax, [cb_ks_step]
+    mov     [cb_ks_hdr + 20], eax
+    call    cb_ks_now
+    mov     [cb_ks_t0], rax
+    mov     dword [g_stamp_tag], PH_EMBED
+    call    kfd_mgpu_stamp_arm
+    test    eax, eax
+    js      .ret
+    mov     dword [cb_ks_on], 1
+.ret:
+    pop     r11
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    pop     rax
+.ret0:
+    ret
+
+; cb_kstamp_end(eax = forward result): disarm; on eax >= 0 (the final sync succeeded)
+; append the step's stamps to the file. Preserves every register.
+cb_kstamp_end:
+    cmp     dword [cb_ks_on], 0
+    je      .ret0
+    mov     dword [cb_ks_on], 0
+    call    kfd_mgpu_stamp_disarm
+    test    eax, eax
+    js      .ret0
+    push    rax
+    push    rbx
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    push    r8
+    push    r9
+    push    r10
+    push    r11
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    call    cb_ks_harvest
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     r11
+    pop     r10
+    pop     r9
+    pop     r8
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    pop     rbx
+    pop     rax
+.ret0:
+    ret
+
+; cb_ks_harvest: step record + one record per stamped dispatch of every GPU -> file
+cb_ks_harvest:
+    lea     r15, [cb_ks_buf + CB_KS_STEP_REC]   ; write cursor
+    xor     r13d, r13d                          ; n_disp
+    xor     r14d, r14d                          ; drops
+    xor     ebx, ebx                            ; gpu
+.g_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .g_done
+    lea     rax, [g_stamp_drops]
+    add     r14d, [rax + rbx*4]
+    lea     rax, [g_stamp_n]
+    mov     r12d, [rax + rbx*4]                 ; n stamps on this GPU
+    mov     ecx, 1                              ; k
+.k_lp:
+    cmp     ecx, r12d
+    jge     .g_next
+    imul    rsi, rbx, CB_KS_SLOTS
+    add     rsi, rcx                            ; slot s
+    mov     rdi, rsi
+    shl     rdi, 5
+    lea     rax, [g_stamp_meta]
+    add     rdi, rax                            ; meta
+    mov     rax, [g_stamp_vals]
+    lea     rsi, [rax + rsi*8]                  ; &vals[s]
+    mov     dword [r15 + 0], 2
+    mov     [r15 + 4], bx
+    mov     [r15 + 8], ecx
+    mov     eax, [rdi + 16]
+    mov     [r15 + 12], eax                     ; tag
+    mov     eax, [rdi + 8]
+    mov     [r15 + 16], eax                     ; grid
+    mov     eax, [rdi + 12]
+    mov     [r15 + 20], eax                     ; block
+    mov     rax, [rsi - 8]
+    mov     [r15 + 24], rax                     ; t_start = previous stamp
+    mov     rax, [rsi]
+    mov     [r15 + 32], rax                     ; t_end
+    mov     rax, [rdi + 0]
+    mov     [r15 + 40], rax                     ; desc VA
+    ; ck = index of the desc VA in this GPU's engine kernel table
+    mov     word [r15 + 6], 0xFFFF
+    imul    r8d, ebx, CK_COUNT
+    lea     r9, [cb_kern_va]
+    xor     edx, edx
+.ck_lp:
+    cmp     edx, CK_COUNT
+    jge     .ck_done
+    lea     r10d, [r8d + edx]
+    cmp     rax, [r9 + r10*8]
+    je      .ck_hit
+    inc     edx
+    jmp     .ck_lp
+.ck_hit:
+    mov     [r15 + 6], dx
+.ck_done:
+    add     r15, CB_KS_DISP_REC
+    inc     r13d
+    inc     ecx
+    jmp     .k_lp
+.g_next:
+    inc     ebx
+    jmp     .g_lp
+.g_done:
+    lea     rdi, [cb_ks_buf]
+    mov     dword [rdi + 0], 1
+    mov     eax, [cb_ks_hdr + 20]
+    mov     [rdi + 4], eax                      ; step
+    mov     eax, [cb_ks_hdr + 0]
+    mov     [rdi + 8], eax                      ; M
+    mov     eax, [cb_ks_hdr + 4]
+    mov     [rdi + 12], eax                     ; n_tiles
+    mov     eax, [cb_ks_hdr + 8]
+    mov     [rdi + 16], eax                     ; n_decode_reqs
+    mov     eax, [cb_ks_hdr + 12]
+    mov     [rdi + 20], eax                     ; n_lm
+    mov     eax, [cb_ks_hdr + 16]
+    mov     [rdi + 24], eax                     ; lm_start_tok
+    mov     eax, [g_n_gpus]
+    mov     [rdi + 28], eax
+    mov     rax, [cb_ks_t0]
+    mov     [rdi + 32], rax
+    call    cb_ks_now
+    lea     rdi, [cb_ks_buf]
+    mov     [rdi + 40], rax
+    mov     [rdi + 48], r14d                    ; drops
+    mov     [rdi + 52], r13d                    ; n_disp
+    mov     qword [rdi + 56], 0
+    mov     rsi, r15
+    sub     rsi, rdi
+    call    cb_ks_write
+    ret
+
 ergo_cb_init:
 muse_cb_init:
     cmp     dword [cb_inited], 0
@@ -846,6 +1328,7 @@ muse_cb_init:
     jmp     .gpu_lp
 
 .init_ok:
+    call    cb_kstamp_init          ; no-op unless ergo_kstamp_period > 0
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
     call    muse_print_str
@@ -2048,6 +2531,9 @@ muse_cb_forward_816b:
     inc     ecx
     jmp     .tok_chk
 .tok_ok:
+    mov     rdi, r12
+    mov     esi, [rsp + 48]
+    call    cb_kstamp_begin         ; sampled steps: arm per-kernel stamps (preserves all)
 
     ; Upload tok_ids, tok_meta, attn_tiles (+ LM row map) -> coherent GTT slab
     mov     r13, [cb_shared_meta]
@@ -2165,6 +2651,7 @@ muse_cb_forward_816b:
     call    ergo_get_layer
     mov     [rsp + 24], rax
 
+    KSTAG   PH_A1_NORM
     ; A1 (layer 0 only): x_norm = RMSNorm(x_hidden) * attention_norm; x_bf16 = bf16(x_norm)
     test    r14d, r14d
     jnz     .a1_skip
@@ -2203,12 +2690,14 @@ muse_cb_forward_816b:
     call    cb_disp_flat
 .a1_skip:
 
+    KSTAG   PH_QKV
     ; A2. QKV GEMM: [M, 8192] x wqkv[2560, 8192]^T -> qkv_out (F32)
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.wqkv]
     mov     r11d, [rsp + 8]
     CB_GEMM ebx, [rbp + CbGpuWs.qkv_out], [rbp + CbGpuWs.x_bf16], r10, r11d, MS_QKV_DIM_PER_GPU, MS_HIDDEN, 0
 
+    KSTAG   PH_ROPE_KV
     ; A3. k_cb_qkv_rope_paged_kv_fp8_ergo -> q_rot + FP8 KV pool of layer il
     mov     edi, ebx
     mov     esi, 112
@@ -2336,6 +2825,7 @@ muse_cb_forward_816b:
 .sp_done:
     mov     [rsp + 32], r13d
 
+    KSTAG   PH_ATTN
     ; A4. k_cb_gqa_mixed_splitkv_fp8_ergo
     mov     edi, ebx
     mov     esi, 112
@@ -2434,6 +2924,7 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
 .gqa_disp_done:
 
+    KSTAG   PH_MERGE
     ; A4b. LSE merge of the splits -> attn_out_bf16 (no gate, no per-head norm)
     cmp     dword [rsp + 32], 1
     je      .gqa_done
@@ -2468,6 +2959,7 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
 .gqa_done:
 
+    KSTAG   PH_OPROJ
     ; A5. o_proj: [M, 2048] x wo[8192, 2048]^T -> BF16 partial into cb_p2p_a[g]
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.wo]
@@ -2479,6 +2971,7 @@ muse_cb_forward_816b:
     jmp     .attn_g
 
 .attn_ar:
+    KSTAG   PH_AR_ATTN
     ; A6. 4-GPU Lamport AR: cb_p2p_a BF16 partials -> br_f32
     mov     edi, [rsp + 8]
     mov     esi, CbGpuWs.br_f32
@@ -2498,6 +2991,7 @@ muse_cb_forward_816b:
     call    ergo_get_layer
     mov     [rsp + 24], rax
 
+    KSTAG   PH_BLEND
     ; A7. x_hidden = bc*RMSNorm(br)*post_attention_norm + rc*x_hidden; x = RMSNorm(x_hidden)*ffn_norm
     mov     r10, rax
     mov     edi, ebx
@@ -2512,6 +3006,7 @@ muse_cb_forward_816b:
     cmp     dword [r8 + ErgoLayer.is_dense], 0
     je      .moe_layer
 
+    KSTAG   PH_DENSE
     ; ---- Dense FFN (layer 0): up [8192/GPU, 8192] relu^2 -> down [8192, 8192/GPU] ----
     mov     r10, [r8 + ErgoLayer.dense_up]
     mov     eax, [rsp + 8]
@@ -2538,11 +3033,13 @@ muse_cb_forward_816b:
     jmp     .ffn_next_g
 
 .moe_layer:
+    KSTAG   PH_ROUTER_GEMM
     ; B1. Router logits: [M, 8192] x gate_kernel[256, 8192]^T -> F32 [M, 256]
     mov     r10, [r8 + ErgoLayer.gate_kernel]
     mov     eax, [rsp + 8]
     CB_GEMM ebx, [rbp + CbGpuWs.router_logits], [rbp + CbGpuWs.x_bf16], r10, eax, MS_N_EXPERT, MS_HIDDEN, 0
 
+    KSTAG   PH_ROUTER
     ; B2. k_ergo_router: sigmoid + bias top-8, renorm * sqrt(8), EP4 local ids
     mov     edi, ebx
     mov     esi, 48
@@ -2574,6 +3071,7 @@ muse_cb_forward_816b:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
+    KSTAG   PH_QUANT
     ; B3. MXFP4 quant of x_norm [M, 8192] -> moe_pre_q4 [M, 4096 B] + moe_pre_sc [M, 256]
     mov     edi, ebx
     mov     esi, 32
@@ -2601,6 +3099,7 @@ muse_cb_forward_816b:
     mov     r9d, 16
     call    kfd_mgpu_enqueue
 
+    KSTAG   PH_BUCKET
     ; B4. k_cb_moe_bucket_fast (TP4: 64 WGs, one per local expert; pack valid rows)
     mov     edi, ebx
     mov     esi, 64
@@ -2634,6 +3133,7 @@ muse_cb_forward_816b:
     mov     r9d, 2048
     call    kfd_mgpu_enqueue
 
+    KSTAG   PH_MOE_UP
     ; B5. Routed up + relu^2 + MXFP4 requant (direct token-id gather of moe_pre rows)
     ;     Kernarg layout of k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo (W/Ws in Muse's gate slots).
     mov     edi, ebx
@@ -2678,6 +3178,7 @@ muse_cb_forward_816b:
     mov     r9d, ERGO_UP_LDS
     call    kfd_mgpu_enqueue
 
+    KSTAG   PH_MOE_DN
     ; B6. Routed down: tile_mid [rows, 4096] x down[8192, 4096] -> tile_dn_f32 [rows, 8192]
     mov     edi, ebx
     mov     esi, 96
@@ -2718,6 +3219,7 @@ muse_cb_forward_816b:
     mov     r9d, ERGO_DN_LDS
     call    kfd_mgpu_enqueue
 
+    KSTAG   PH_SCATTER
     ; B7. Per-route expert_output_norm + topk weight + deterministic sum -> BF16 cb_p2p_a[g]
     mov     edi, ebx
     mov     esi, 64
@@ -2774,11 +3276,13 @@ muse_cb_forward_816b:
     mov     dword [rsp + 64], 1
     jmp     .sh_g
 .ffn_ar_one:
+    KSTAG   PH_AR_FFN
     ; AR of the dense FFN output (L0) or the routed sum (L1..63) -> br_f32
     mov     edi, [rsp + 8]
     mov     esi, CbGpuWs.br_f32
     call    cb_ar_8k_bf16_to_f32
 
+    KSTAG   PH_SH_UP
     ; Shared expert (MoE layers): TP4 up [2048/GPU, 8192] relu^2 -> down [8192, 2048/GPU]
     xor     ebx, ebx
     mov     edi, ebx
@@ -2787,6 +3291,7 @@ muse_cb_forward_816b:
     cmp     dword [rax + ErgoLayer.is_dense], 0
     jne     .ffn_tail
 .sh_g:
+    KSTAG   PH_SH_UP
     cmp     ebx, [g_n_gpus]
     jge     .sh_ar
     mov     edi, ebx
@@ -2814,6 +3319,7 @@ muse_cb_forward_816b:
     mov     rdx, [rbp + CbGpuWs.ffn_mid_bf16]
     mov     rcx, [rbp + CbGpuWs.ffn_mid]
     call    cb_disp_flat
+    KSTAG   PH_SH_DN
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn]
     mov     r11, [cb_p2p_a + rbx*8]
@@ -2831,17 +3337,20 @@ muse_cb_forward_816b:
 .sh_ar:
     cmp     dword [rsp + 64], 0
     je      .sh_ar_sep
+    KSTAG   PH_AR_FFN
     mov     edi, [rsp + 8]
     shl     edi, 1                  ; one all-reduce of 2M rows -> br_f32 [routed | shared]
     mov     esi, CbGpuWs.br_f32
     call    cb_ar_8k_bf16_to_f32
     jmp     .shn_start
 .sh_ar_sep:
+    KSTAG   PH_AR_SH
     mov     edi, [rsp + 8]
     mov     esi, CbGpuWs.sh_f32
     call    cb_ar_8k_bf16_to_f32
 .shn_start:
 
+    KSTAG   PH_NORM_ACC
     ; B9. br_f32 += RMSNorm(sh_f32) * shared_expert_output_norm
     xor     ebx, ebx
 .shn_g:
@@ -2888,6 +3397,7 @@ muse_cb_forward_816b:
     jmp     .shn_g
 
 .ffn_tail:
+    KSTAG   PH_TAIL
     ; FFN tail: x_hidden = bc*RMSNorm(br)*post_ffn_norm + rc*x_hidden;
     ; x = RMSNorm(x_hidden) * (attention_norm of il+1 | final norm after il = 63)
     xor     ebx, ebx
@@ -2936,6 +3446,7 @@ muse_cb_forward_816b:
     jmp     .layer_lp
 
     ; --- Stage 2: LM head (x_bf16 already holds RMSNorm(x_hidden) * norm.weight) ---
+    KSTAG_FIXED PH_LMHEAD
 .final_stage:
     mov     r14d, [rsp + 48]        ; n_lm
     test    r14d, r14d
@@ -3035,6 +3546,7 @@ muse_cb_forward_816b:
     jmp     .lm_g
 
 .lm_enqueued:
+    KSTAG_FIXED PH_SAMPLE
     mov     rax, [ergo_cb_sample_hook]
     test    rax, rax
     jz      .lm_argmax
@@ -3073,6 +3585,7 @@ muse_cb_forward_816b:
 .err_inval:
     mov     eax, -22
 .ret:
+    call    cb_kstamp_end           ; disarm; write the step's stamps if eax >= 0 (preserves all)
     add     rsp, 72
     pop     r15
     pop     r14

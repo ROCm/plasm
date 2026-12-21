@@ -79,6 +79,10 @@ default rel
 %define AQL_HDR_DISP_NOBAR_NOREL 0x0002                 ; type=2 | bar=0 | acq=NONE(0) | rel=NONE(0)
 %define AQL_HDR_DISP_CSBAR      0x0B02                  ; type=2 | bar=1 | acq=AGENT(1) | rel=AGENT(1)
 %define AQL_HDR_BARRIER_AND_SYS 0x1503                  ; type=3 | bar=1 | acq=SYSTEM(2) | rel=SYSTEM(2)
+%define AQL_HDR_DISP_STAMP      0x0102                  ; type=2 | bar=1 | acq=NONE | rel=NONE (timestamp kernel)
+%ifndef MGPU_STAMP_MAX
+%define MGPU_STAMP_MAX          8192                    ; stamp slots per GPU per sampled step
+%endif
 
 ; amd_queue_t byte offsets (stored at va_ptrs)
 %define AMD_Q_TYPE              0x00                    ; u32 = 0 (HSA_QUEUE_TYPE_MULTI)
@@ -201,6 +205,20 @@ g_ring_stalls:      resq 1              ; times an enqueue waited for ring space
 g_ring_overruns:    resq 1              ; times the wait gave up (packet dropped)
 global g_mgpu_fatal
 g_mgpu_fatal:       resd 1              ; sticky: a packet was dropped; every later sync fails
+; Stamp mode (sampled per-kernel timing; see kfd_mgpu_stamp_* below)
+global g_stamp_armed, g_stamp_tag, g_stamp_vals, g_stamp_n, g_stamp_drops, g_stamp_meta
+alignb 8
+g_stamp_vals:       resq 1              ; coherent GTT u64[MGPU_MAX_GPUS][MGPU_STAMP_MAX] realtime ticks
+g_stamp_ka:         resq 1              ; coherent GTT 16 B kernarg per slot (-> its value slot)
+g_stamp_desc:       resq MGPU_MAX_GPUS  ; timestamp kernel descriptor VA per GPU
+g_stamp_armed:      resd 1              ; 1: every kernel dispatch is followed by a stamp
+g_stamp_tag:        resd 1              ; engine tag recorded with each dispatch (e.g. layer << 8 | phase)
+g_stamp_n:          resd MGPU_MAX_GPUS  ; slots used since the last arm
+g_stamp_drops:      resd MGPU_MAX_GPUS  ; stamps not emitted (slots full / no ring space)
+alignb 64
+g_stamp_meta:       resb (MGPU_MAX_GPUS * MGPU_STAMP_MAX * 32) ; host metadata per slot (32 B):
+                                        ; +0 u64 desc VA of the dispatch this stamp ends (0 = arm stamp)
+                                        ; +8 u32 grid_x, +12 u32 block_x, +16 u32 tag, +20 u32 slot index
 
 section .data
 align 4
@@ -243,6 +261,10 @@ global kfd_mgpu_ib_end
 global kfd_mgpu_enqueue_ib
 global kfd_mgpu_enqueue_ib_all_split
 global kfd_mgpu_fini
+global kfd_mgpu_stamp_init
+global kfd_mgpu_stamp_set_kernel
+global kfd_mgpu_stamp_arm
+global kfd_mgpu_stamp_disarm
 
 m_parse_u32:
     xor eax,eax
@@ -1246,6 +1268,8 @@ kfd_mgpu_enqueue:
     mov word  [rbx + 0x00],r11w
 
     inc dword [rbp + GpuCtx.queued_disps]
+    cmp dword [g_stamp_armed],0
+    jne .stamp_hook
 
 .enq_done:
     pop rbp
@@ -1272,6 +1296,14 @@ kfd_mgpu_enqueue:
     mov eax,[g_prof_tag]
     mov [rbx + 0x30],rax
     jmp .prof_back
+
+.stamp_hook:
+    ; Stamp mode: a timestamp dispatch (barrier bit) after this kernel. Live ring only:
+    ; IB recordings are not stamped (the Ergo engine enqueues directly).
+    cmp dword [rbp + GpuCtx.ib_rec_mode],0
+    jne .enq_done
+    call mgpu_stamp_emit                ; edi gpu, rbp ctx, rsi desc, ecx grid, r8d block
+    jmp .enq_done
 
 ; ----------------------------------------------------------------------------
 ; kfd_mgpu_ib_alloc(edi = gpu, rsi = bytes) -> rax = va (0 on failure)
@@ -1605,6 +1637,204 @@ kfd_mgpu_kick_all:
     sfence
     PROF_HOST prof_host_mark, kp_n_kick
 .done_nofence:
+    ret
+
+; ----------------------------------------------------------------------------
+; Stamp mode: sampled per-kernel GPU timing without completion signals or queue
+; profiling (the KPROF path hung the GPUs under serving load on 12-19).
+;
+; kfd_mgpu_stamp_init() -> eax = 0 / -1: allocates the coherent-GTT value and kernarg
+;   arrays (MGPU_MAX_GPUS * MGPU_STAMP_MAX slots) and points every kernarg at its slot.
+; kfd_mgpu_stamp_set_kernel(edi = gpu, rsi = desc VA of k_cb_ergo_tstamp on that GPU)
+; kfd_mgpu_stamp_arm() -> eax = 0 / -1: per GPU resets the slot count and enqueues one
+;   start stamp (slot 0, meta desc = 0); from then on every kfd_mgpu_enqueue* kernel
+;   dispatch is followed by a stamp dispatch (AQL barrier bit: it starts when the
+;   kernel has completed). Stamps do not count in queued_disps, so the engine's
+;   first-dispatch system-scope acquire is unchanged.
+; kfd_mgpu_stamp_disarm()
+; After a successful kfd_mgpu_sync_all, for GPU g and slots 1 .. g_stamp_n[g] - 1:
+;   duration of the dispatch in g_stamp_meta[g][k] = vals[g][k] - vals[g][k - 1] ticks
+;   (that kernel's launch + execution + the stamp's launch; the queue is serialized).
+; ----------------------------------------------------------------------------
+kfd_mgpu_stamp_init:
+    push rbx
+    push r12
+    cmp qword [g_stamp_vals],0
+    jne .ok
+    mov rdi,MGPU_MAX_GPUS * MGPU_STAMP_MAX * 8
+    call kfd_mgpu_alloc_shared
+    test rax,rax
+    jz .fail
+    mov [g_stamp_vals],rax
+    mov rbx,rax
+    mov rdi,MGPU_MAX_GPUS * MGPU_STAMP_MAX * 16
+    call kfd_mgpu_alloc_shared
+    test rax,rax
+    jz .fail
+    mov [g_stamp_ka],rax
+    xor ecx,ecx
+.ka_lp:
+    cmp ecx,MGPU_MAX_GPUS * MGPU_STAMP_MAX
+    jge .ka_done
+    lea rdx,[rbx + rcx*8]               ; value slot
+    mov r12,rcx
+    shl r12,4
+    mov [rax + r12],rdx
+    mov qword [rax + r12 + 8],0
+    mov qword [rbx + rcx*8],0
+    inc ecx
+    jmp .ka_lp
+.ka_done:
+    sfence
+.ok:
+    xor eax,eax
+    pop r12
+    pop rbx
+    ret
+.fail:
+    mov eax,-1
+    pop r12
+    pop rbx
+    ret
+
+kfd_mgpu_stamp_set_kernel:
+    cmp edi,MGPU_MAX_GPUS
+    jae .ret
+    lea rax,[g_stamp_desc]
+    mov [rax + rdi*8],rsi
+.ret:
+    ret
+
+kfd_mgpu_stamp_arm:
+    push rbx
+    push rbp
+    push r12
+    mov eax,-1
+    cmp qword [g_stamp_vals],0
+    je .ret
+    xor r12d,r12d
+.chk:
+    cmp r12d,[g_n_gpus]
+    jge .go
+    lea rax,[g_stamp_desc]
+    cmp qword [rax + r12*8],0
+    mov eax,-1
+    je .ret
+    inc r12d
+    jmp .chk
+.go:
+    xor r12d,r12d
+.g_lp:
+    cmp r12d,[g_n_gpus]
+    jge .armed
+    lea rax,[g_stamp_n]
+    mov dword [rax + r12*4],0
+    lea rax,[g_stamp_drops]
+    mov dword [rax + r12*4],0
+    mov eax,r12d
+    shl eax,8
+    lea rbp,[g_gpus]
+    add rbp,rax
+    mov edi,r12d
+    xor esi,esi                         ; meta desc 0 = arm stamp
+    xor ecx,ecx
+    xor r8d,r8d
+    call mgpu_stamp_emit
+    inc r12d
+    jmp .g_lp
+.armed:
+    mov dword [g_stamp_armed],1
+    xor eax,eax
+.ret:
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+kfd_mgpu_stamp_disarm:
+    mov dword [g_stamp_armed],0
+    ret
+
+; mgpu_stamp_emit(edi = gpu, rbp = &g_gpus[gpu], rsi = desc VA of the dispatch it ends,
+; ecx = grid_x, r8d = block_x): records the slot metadata and enqueues one stamp packet.
+; Preserves every register.
+mgpu_stamp_emit:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push r9
+    push r10
+    push r11
+    push r12
+    mov eax,edi
+    lea rdx,[g_stamp_n]
+    mov r9d,[rdx + rax*4]               ; k = slot in this GPU's array
+    cmp r9d,MGPU_STAMP_MAX
+    jae .drop
+    imul r12,rax,MGPU_STAMP_MAX
+    add r12,r9                          ; s = gpu * MAX + k
+    mov r11,r12
+    shl r11,5
+    lea rbx,[g_stamp_meta]
+    add rbx,r11
+    mov [rbx + 0],rsi
+    mov [rbx + 8],ecx
+    mov [rbx + 12],r8d
+    mov r11d,[g_stamp_tag]
+    mov [rbx + 16],r11d
+    mov [rbx + 20],r9d
+    mov r11,[g_stamp_vals]
+    mov qword [r11 + r12*8],0           ; an unexecuted stamp reads 0
+    mov r10,[rbp + GpuCtx.wptr_val]
+    call mgpu_ring_reserve
+    jc .drop
+    mov eax,r10d
+    and eax,MGPU_AQL_RING_MASK
+    shl rax,6
+    mov rbx,[rbp + GpuCtx.va_ring]
+    add rbx,rax
+    inc r10
+    mov [rbp + GpuCtx.wptr_val],r10
+    mov word  [rbx + 0x02],1            ; setup: 1D
+    mov word  [rbx + 0x04],32           ; workgroup 32 x 1 x 1
+    mov word  [rbx + 0x06],1
+    mov word  [rbx + 0x08],1
+    mov word  [rbx + 0x0A],0
+    mov dword [rbx + 0x0C],32           ; grid 32 x 1 x 1
+    mov dword [rbx + 0x10],1
+    mov dword [rbx + 0x14],1
+    mov dword [rbx + 0x18],0            ; private segment
+    mov dword [rbx + 0x1C],0            ; group segment
+    mov eax,edi
+    lea rdx,[g_stamp_desc]
+    mov rax,[rdx + rax*8]
+    mov [rbx + 0x20],rax                ; kernel_object
+    mov rax,[g_stamp_ka]
+    mov r11,r12
+    shl r11,4
+    add rax,r11
+    mov [rbx + 0x28],rax                ; kernarg -> value slot s
+    mov qword [rbx + 0x30],0
+    mov qword [rbx + 0x38],0
+    mov word  [rbx + 0x00],AQL_HDR_DISP_STAMP   ; header last
+    mov eax,edi
+    lea rdx,[g_stamp_n]
+    inc dword [rdx + rax*4]
+    jmp .out
+.drop:
+    mov eax,edi
+    lea rdx,[g_stamp_drops]
+    inc dword [rdx + rax*4]
+.out:
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
     ret
 
 ; ----------------------------------------------------------------------------

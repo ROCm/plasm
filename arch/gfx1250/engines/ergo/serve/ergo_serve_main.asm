@@ -39,6 +39,9 @@ extern kfd_mgpu_enqueue
 extern kfd_mgpu_sync_all
 extern kfd_mgpu_fini
 extern ergo_fault_lamp_skip
+extern sv_slog_fd
+extern ergo_kstamp_period
+extern ergo_kstamp_path
 extern ergo_lamp_err_read
 extern ergo_load_model
 extern ergo_get_layer
@@ -97,6 +100,8 @@ msg_st_err:     db '[ERGO-SELFTEST] ergo_cb_forward failed err=-',0
 msg_st_dump:    db '[ERGO-SELFTEST] wrote GPU0 x_hidden F32 [M, 8192] of the prefill to ',0
 msg_st_done:    db '[ERGO-SELFTEST] done',10,0
 s_layers:       db '--layers',0
+s_step_log:     db '--step-log',0
+s_kstamp:       db '--kstamp',0
 s_fault_lamp:   db '--fault-lamp-skip',0
 msg_st_lamp:    db ' lamport_err=',0   ; test only: rank 3 skips its N-th fused 1-hop all-reduce
 s_dump:         db '--dump',0
@@ -782,6 +787,42 @@ _start:
     inc     rbx
     jmp     .arg_lp
 .f_fault:
+    mov     rdi, r14
+    lea     rsi, [s_step_log]
+    call    streq
+    test    eax, eax
+    jz      .f_fault2
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rsi, [r13 + rbx*8]      ; open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    mov     edi, -100               ; AT_FDCWD
+    mov     edx, 0x241
+    mov     r10d, 0644o
+    mov     eax, 257                ; SYS_openat
+    syscall
+    mov     [sv_slog_fd], eax       ; < 0: stays off
+    inc     rbx
+    jmp     .arg_lp
+.f_fault2:
+    mov     rdi, r14
+    lea     rsi, [s_kstamp]
+    call    streq
+    test    eax, eax
+    jz      .f_fault3
+    lea     rax, [rbx + 2]          ; --kstamp <file> <period>
+    cmp     rax, r12
+    jge     .usage
+    inc     rbx
+    mov     rax, [r13 + rbx*8]
+    mov     [ergo_kstamp_path], rax
+    inc     rbx
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_kstamp_period], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_fault3:
     mov     rdi, r14
     lea     rsi, [s_fault_lamp]
     call    streq
