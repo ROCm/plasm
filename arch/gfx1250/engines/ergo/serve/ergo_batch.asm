@@ -138,6 +138,8 @@ default rel
 %define CB_SM_TOK_META          0x04000         ; u64[4096] (32 KiB)
 %define CB_SM_ATTN_TILES        0x0C000         ; AttnTileDesc[576] (9 KiB, 16 KiB slot)
 %define CB_SM_LM_ROWS           0x1E000         ; u32[4096] (16 KiB, selective LM row map)
+%define CB_SM_ATTN_PF_TILES     0x10000         ; AttnTileDesc[<=1024]: prefill tiles of <= 32 tokens (k_cb_gqa_pf)
+%define CB_SM_ATTN_DEC_TILES    0x14000         ; AttnTileDesc[<=1024]: the <= 2-row tiles of a mixed step (decodev)
 
 ; Launch geometry of the kernel-agent kernels (checked against the headers of
 ; ergo/serve/kernels/*_ergo.asm on 2026-12-18)
@@ -201,7 +203,11 @@ default rel
 %define CK_ERGO_GQA_PAIRV       30  ; kernels/k_cb_gqa_pairv_fp8_ergo (tiles <= 8 rows, 128 thr)
 %define CK_ERGO_GQA_DECODEV     31  ; kernels/k_cb_gqa_decodev_fp8_ergo (tiles <= 2 rows, 32 thr)
 %define CK_ERGO_TSTAMP          32  ; engine_kernels/k_cb_ergo_tstamp (sampled per-kernel timing)
-%define CK_COUNT                33
+%define CK_ERGO_GQA_PF          33  ; kernels/k_cb_gqa_pf_fp8_ergo (32-token query tiles, 128 thr, Gluon import)
+%define CK_COUNT                34
+%define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
+%define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
+%define CB_PF_KA                112
 
 ; Stamp tags (g_stamp_tag = layer << 8 | phase; layer 255 = after the layer loop)
 %define PH_EMBED        0
@@ -227,6 +233,7 @@ default rel
 %define PH_AR_SH        20
 %define PH_NORM_ACC     21
 %define PH_TAIL         22
+%define PH_ATTN_DEC     23              ; mixed steps with k_cb_gqa_pf: decodev over the decode tiles
 %define PH_LMHEAD       30
 %define PH_SAMPLE       31
 %macro KSTAG 1                          ; layer = r14w; flags untouched (two plain stores)
@@ -346,19 +353,22 @@ kn_29: db 'k_cb_moe_dn_mxfp4_persist_tk512_ergo.bin',0
 kn_30: db 'k_cb_gqa_pairv_fp8_ergo.bin',0
 kn_31: db 'k_cb_gqa_decodev_fp8_ergo.bin',0
 kn_32: db 'k_cb_ergo_tstamp.bin',0
+kn_33: db 'k_cb_gqa_pf_fp8_ergo.bin',0
 
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
-    dq kn_30, kn_31, kn_32
+    dq kn_30, kn_31, kn_32, kn_33
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
 
 section .data
 global ergo_kstamp_period, ergo_kstamp_path
+global ergo_attn_pf
+ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_fp8_ergo (32-token tiles); 0: pairv
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
                     dd 0
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
@@ -416,6 +426,8 @@ cb_4wg_enabled:     resd 1           ; 1 = fused 1-hop AR for M <= 32 (Muse defa
 cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles
+cb_n_pf_tiles:      resd 1           ; > 0: this step's prefill tiles (CB_SM_ATTN_PF_TILES) go to k_cb_gqa_pf
+cb_n_dec_tiles:     resd 1           ; with them, the <= 2-row tiles (CB_SM_ATTN_DEC_TILES) go to decodev
 alignb 64
 cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 alignb 64
@@ -2555,6 +2567,73 @@ muse_cb_forward_816b:
     shl     ecx, 1                  ; 16B = 2 qwords per AttnTileDesc
     rep     movsq
 
+    ; Prefill attention tiles: when the step has any tile of more than 2 rows, runs of the same request's
+    ; consecutive 8-row tiles merge into tiles of up to CB_PF_TILE_Q tokens (k_cb_gqa_pf_fp8_ergo); the
+    ; <= 2-row tiles (decodes) go to a second list for decodev. Decode-only steps keep the single list.
+    ; Scratch: rbx/r14/r15 are set again before their next use (emb loop, layer loop).
+    mov     dword [cb_n_pf_tiles], 0
+    mov     dword [cb_n_dec_tiles], 0
+    cmp     dword [ergo_attn_pf], 0
+    je      .pf_split_done
+    mov     eax, [rsp + 8]
+    cmp     eax, [rsp + 12]
+    je      .pf_split_done          ; every tile one row
+    mov     rsi, [r12 + CbFwdArgs.attn_tiles]
+    mov     ecx, [rsp + 12]
+    lea     rdi, [r13 + CB_SM_ATTN_PF_TILES]
+    lea     r8, [r13 + CB_SM_ATTN_DEC_TILES]
+    xor     r9d, r9d                ; n_pf
+    xor     r10d, r10d              ; n_dec
+    xor     r11d, r11d              ; open pf tile rows (0 = none)
+.pf_lp:
+    mov     eax, [rsi + 12]         ; tile_m
+    cmp     eax, 2
+    ja      .pf_big
+    mov     rdx, [rsi]              ; <= 2 rows -> decode list
+    mov     [r8], rdx
+    mov     rdx, [rsi + 8]
+    mov     [r8 + 8], rdx
+    add     r8, 16
+    inc     r10d
+    xor     r11d, r11d
+    jmp     .pf_next
+.pf_big:
+    test    r11d, r11d
+    jz      .pf_new
+    mov     edx, [rsi + 8]          ; same request, contiguous tokens, fits
+    cmp     edx, r14d
+    jne     .pf_new
+    mov     edx, [rsi]
+    cmp     edx, ebx
+    jne     .pf_new
+    lea     edx, [r11d + eax]
+    cmp     edx, CB_PF_TILE_Q
+    ja      .pf_new
+    mov     r11d, edx
+    mov     [rdi - 4], edx          ; open tile's tile_m
+    add     ebx, eax
+    jmp     .pf_next
+.pf_new:
+    mov     rdx, [rsi]
+    mov     [rdi], rdx
+    mov     rdx, [rsi + 8]
+    mov     [rdi + 8], rdx
+    add     rdi, 16
+    inc     r9d
+    mov     r11d, eax               ; open rows
+    mov     ebx, [rsi]
+    add     ebx, eax                ; open tile token end
+    mov     r14d, [rsi + 8]         ; open tile request slot
+.pf_next:
+    add     rsi, 16
+    dec     ecx
+    jnz     .pf_lp
+    test    r9d, r9d
+    jz      .pf_split_done
+    mov     [cb_n_pf_tiles], r9d
+    mov     [cb_n_dec_tiles], r10d
+.pf_split_done:
+
     mov     rsi, [r12 + CbFwdArgs.lm_row_idx]
     test    rsi, rsi
     jz      .lm_rows_done
@@ -2910,6 +2989,8 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
     jmp     .gqa_disp_done
 .gqa_pairv:
+    cmp     dword [cb_n_pf_tiles], 0
+    jne     .gqa_pf
     mov     edi, ebx
     mov     esi, CK_ERGO_GQA_PAIRV
     call    cb_get_kern
@@ -2921,6 +3002,79 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, 18432
+    call    kfd_mgpu_enqueue
+    jmp     .gqa_disp_done
+.gqa_pf:
+    ; Mixed / prefill step with k_cb_gqa_pf: decodev over the <= 2-row tiles (this kernarg, list and count
+    ; patched), then k_cb_gqa_pf over the prefill tiles; both write the same partials (or the fused BF16 out).
+    mov     ecx, [cb_n_dec_tiles]
+    test    ecx, ecx
+    jz      .gqa_pf_main
+    mov     [r12 + 0x2C], ecx
+    mov     rdx, [rsp + 40]
+    lea     r10, [rdx + CB_SM_ATTN_DEC_TILES]
+    mov     [r12 + 0x50], r10
+    KSTAG   PH_ATTN_DEC
+    mov     edi, ebx
+    mov     esi, CK_ERGO_GQA_DECODEV
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [cb_n_dec_tiles]
+    imul    ecx, [rsp + 32]
+    imul    ecx, ecx, (MS_KV_PER_GPU * 32)
+    mov     edi, ebx
+    mov     r8d, 32
+    mov     r9d, 4608
+    call    kfd_mgpu_enqueue
+    KSTAG   PH_ATTN
+.gqa_pf_main:
+    mov     edi, ebx
+    mov     esi, CB_PF_KA
+    call    cb_alloc_ka
+    mov     rdx, [r12 + 0x00]
+    mov     [rax + 0x00], rdx       ; O_part / BF16 out
+    mov     rdx, [r12 + 0x20]
+    mov     [rax + 0x08], rdx       ; ml_part (0 when fused)
+    mov     rdx, [r12 + 0x08]
+    mov     [rax + 0x10], rdx       ; q_rot
+    mov     rdx, [r12 + 0x10]
+    mov     [rax + 0x18], rdx       ; k_pool[il]
+    mov     rdx, [r12 + 0x18]
+    mov     [rax + 0x20], rdx       ; v_pool[il]
+    mov     rdx, [r12 + 0x58]
+    mov     [rax + 0x28], rdx       ; k_scale_pool[il]
+    mov     rdx, [r12 + 0x60]
+    mov     [rax + 0x30], rdx       ; v_scale_pool[il]
+    mov     rdx, [r12 + 0x48]
+    mov     [rax + 0x38], rdx       ; block table
+    mov     rdx, [rsp + 40]
+    lea     rdx, [rdx + CB_SM_ATTN_PF_TILES]
+    mov     [rax + 0x40], rdx       ; prefill tiles
+    mov     dword [rax + 0x48], CB_KV_POOL_PAGES
+    mov     edx, [r12 + 0x28]
+    mov     [rax + 0x4C], edx       ; max_pages_req
+    mov     edx, [r12 + 0x30]
+    mov     [rax + 0x50], edx       ; window
+    mov     edx, [r12 + 0x40]
+    mov     [rax + 0x54], edx       ; M_total
+    mov     edx, [r12 + 0x44]
+    mov     [rax + 0x58], edx       ; n_splits (0 = fused)
+    mov     dword [rax + 0x5C], 0
+    mov     qword [rax + 0x60], 0   ; Triton scratch pointers
+    mov     qword [rax + 0x68], 0
+    mov     r12, rax
+    mov     edi, ebx
+    mov     esi, CK_ERGO_GQA_PF
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [cb_n_pf_tiles]
+    imul    ecx, [rsp + 32]
+    imul    ecx, ecx, (MS_KV_PER_GPU * 128)
+    mov     edi, ebx
+    mov     r8d, 128
+    mov     r9d, CB_PF_LDS
     call    kfd_mgpu_enqueue
 .gqa_disp_done:
 

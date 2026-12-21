@@ -21,7 +21,7 @@ PHASES = {0: "embed/upload", 1: "a1_norm", 2: "qkv_gemm", 3: "rope_kv_write", 4:
           5: "attn_merge", 6: "o_proj", 7: "ar_attn", 8: "blend_norm", 9: "dense_ffn",
           10: "router_gemm", 11: "router_topk", 12: "moe_quant", 13: "moe_bucket", 14: "moe_up",
           15: "moe_down", 16: "moe_scatter", 17: "ar_ffn", 18: "shared_up", 19: "shared_down",
-          20: "ar_shared", 21: "norm_acc", 22: "ffn_tail", 30: "lm_head", 31: "sampler"}
+          20: "ar_shared", 21: "norm_acc", 22: "ffn_tail", 23: "attn_dec", 30: "lm_head", 31: "sampler"}
 DISP = np.dtype([("type", "<u4"), ("gpu", "<u2"), ("ck", "<u2"), ("idx", "<u4"), ("tag", "<u4"),
                  ("grid", "<u4"), ("block", "<u4"), ("t0", "<u8"), ("t1", "<u8"), ("desc", "<u8")])
 assert DISP.itemsize == 48
@@ -66,7 +66,7 @@ def bucket(st):
 def phase_name(tag):
     ph, layer = tag & 0xFF, (tag >> 8) & 0xFFFF
     n = PHASES.get(ph, f"ph{ph}")
-    if ph in (3, 4, 5):                             # attention phases: SWA vs global layers
+    if ph in (3, 4, 5, 23):                         # attention phases: SWA vs global layers
         if layer != 255:
             n += "_global" if (layer + 1) % 4 == 0 else "_swa"
     return n

@@ -42,6 +42,7 @@ extern ergo_fault_lamp_skip
 extern sv_slog_fd
 extern ergo_kstamp_period
 extern ergo_kstamp_path
+extern ergo_attn_pf
 extern ergo_lamp_err_read
 extern ergo_load_model
 extern ergo_get_layer
@@ -103,6 +104,7 @@ s_layers:       db '--layers',0
 s_step_log:     db '--step-log',0
 s_kstamp:       db '--kstamp',0
 s_fault_lamp:   db '--fault-lamp-skip',0
+s_attn_pf:      db '--attn-pf',0
 msg_st_lamp:    db ' lamport_err=',0   ; test only: rank 3 skips its N-th fused 1-hop all-reduce
 s_dump:         db '--dump',0
 s_selftest:     db '--selftest',0
@@ -827,13 +829,27 @@ _start:
     lea     rsi, [s_fault_lamp]
     call    streq
     test    eax, eax
-    jz      .f_st
+    jz      .f_attnpf
     inc     rbx
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
     mov     [ergo_fault_lamp_skip], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_attnpf:
+    mov     rdi, r14
+    lea     rsi, [s_attn_pf]
+    call    streq
+    test    eax, eax
+    jz      .f_st
+    inc     rbx                     ; --attn-pf <0|1>: prefill tiles through k_cb_gqa_pf (default 1)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_attn_pf], eax
     inc     rbx
     jmp     .arg_lp
 .f_st:
