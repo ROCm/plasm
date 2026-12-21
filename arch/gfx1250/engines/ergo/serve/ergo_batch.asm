@@ -268,8 +268,12 @@ default rel
 %define CK_T4_UP_M64            42  ; tep4/kernels/ergo_moe_up_m64_n256_k256_b2_w4m2 (prefill tier)
 %define CK_T4_DN_M64            43  ; tep4/kernels/ergo_moe_dn_m64_n256_k256_b2_w4m2
 %define CK_BUCKET_M64           44  ; kernels/k_cb_moe_bucket_m32_ergo with BM_LOG2 6
-%define CK_COUNT                45
 %define CB_AR2_NWG              512             ; its workgroups (256 threads, rows strided): min(M, this)
+; Dense BF16 GEMM images (kernels/k_cb_dense_*_ergo.asm: the TEP4 Gluon core tep4/gluon/dense_gemm.py,
+; compiled by gluon/build_dense.py) dispatched by cb_disp_dense; geometry in cb_dg_geom, M ranges in cb_dg_sel_*
+%define CK_DG_BASE              45  ; first dense GEMM image id (after the tep4 / AR ids above)
+%include "ergo_dense_sel.inc"
+%define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
@@ -430,6 +434,9 @@ kn_41: db 'k_cb_lamp_ar2_fused_tp4_ergo.bin',0
 kn_42: db 'ergo_moe_up_m64_n256_k256_b2_w4m2.bin',0
 kn_43: db 'ergo_moe_dn_m64_n256_k256_b2_w4m2.bin',0
 kn_44: db 'k_cb_moe_bucket_m64_ergo.bin',0
+    CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
+align 8
+    CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
 
 align 8
 cb_kname_tbl:
@@ -438,6 +445,7 @@ cb_kname_tbl:
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44
+    CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -452,6 +460,8 @@ ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_f
 %define CB_AR2_FUSED_DEFAULT 1
 %endif
 cb_ar2_fused_on:    dd CB_AR2_FUSED_DEFAULT ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
+global ergo_dense_gl
+ergo_dense_gl:      dd 1                ; 1: dense GEMMs through cb_disp_dense's Gluon images; 0: cb_disp_gemm_bf16_opt only
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
                     dd 0
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
@@ -2634,6 +2644,160 @@ cb_disp_flat:
     pop     rbx
     ret
 
+; cb_disp_dense(edi = g, esi = site DG_*, rdx = Y, rcx = X_bf16, r8 = W_bf16, r9d = M)
+; Y[M, N] = X[M, K] W[N, K]^T for one Ergo dense GEMM site (N, K, epilogue fixed per site, ergo_dense_sel.inc):
+; the site's M ranges pick a Gluon image (one dispatch: split-K fixup and epilogue in-kernel, relu(y)^2 -> bf16 on
+; the relu2 sites), or -1 = cb_disp_gemm_bf16_opt (relu2 sites: GEMM f32 into ws.ffn_mid, relu2, f32 -> bf16 into Y,
+; the engine's former sequence). ergo_dense_gl = 0 forces the fallback everywhere (A/B switch, --dense-gl 0).
+; Gluon kernargs (96 B): Y, X, W, Inbox0..3 = Y (EPI 3 images: rows_per_rank = M puts every row on owner 0),
+; Part = ws.sk_partials, Cnt = ws.sk_tile_done (the last split-K unit of a tile resets its counter), M,
+; rows_per_rank = M, two null scratch pointers. Grid ceil(M / BM) * N / BN * SPLIT_K workgroups of BLOCK threads.
+cb_disp_dense:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                 ; [rsp+0] = kernarg, [rsp+8] = kid, [rsp+16] = ws.ffn_mid (fallback)
+    mov     ebx, edi
+    mov     r12, rdx                ; Y
+    mov     r13, rcx                ; X
+    mov     r14, r8                 ; W
+    mov     r15d, r9d               ; M
+    mov     eax, esi
+    shl     eax, 5
+    lea     rbp, [cb_dg_site]
+    add     rbp, rax                ; rbp = site entry (32 B)
+    cmp     dword [ergo_dense_gl], 0
+    je      .fallback
+    mov     rax, [rbp + 0]          ; (M_max, kid) pairs, ascending; the last M_max = 0xFFFFFFFF
+.sel:
+    cmp     r15d, [rax]
+    jbe     .hit
+    add     rax, 8
+    jmp     .sel
+.hit:
+    mov     eax, [rax + 4]
+    cmp     eax, -1
+    je      .fallback
+    mov     [rsp + 8], eax
+    mov     edi, ebx
+    mov     esi, 96
+    call    cb_alloc_ka
+    mov     [rsp + 0], rax
+    mov     [rax + 0x00], r12       ; Y
+    mov     [rax + 0x08], r13       ; X
+    mov     [rax + 0x10], r14       ; W
+    mov     [rax + 0x18], r12       ; Inbox0..3
+    mov     [rax + 0x20], r12
+    mov     [rax + 0x28], r12
+    mov     [rax + 0x30], r12
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rdx, [rax + CbGpuWs.sk_partials]
+    mov     rcx, [rax + CbGpuWs.sk_tile_done]
+    mov     rax, [rsp + 0]
+    mov     [rax + 0x38], rdx       ; Part
+    mov     [rax + 0x40], rcx       ; Cnt
+    mov     [rax + 0x48], r15d      ; M
+    mov     [rax + 0x4C], r15d      ; rows_per_rank
+    mov     qword [rax + 0x50], 0   ; global_scratch
+    mov     qword [rax + 0x58], 0   ; profile_scratch
+    mov     ebp, [rsp + 8]
+    sub     ebp, CK_DG_BASE
+    shl     ebp, 5
+    lea     rcx, [cb_dg_geom]
+    add     rbp, rcx                ; rbp = geometry entry: BM, N / BN, SPLIT_K, LDS, BLOCK
+    mov     eax, r15d
+    add     eax, [rbp + 0]
+    dec     eax
+    xor     edx, edx
+    div     dword [rbp + 0]         ; m tiles
+    imul    eax, [rbp + 4]
+    imul    eax, [rbp + 8]
+    imul    eax, [rbp + 16]         ; grid in threads
+    mov     r15d, eax
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     edi, ebx
+    mov     rdx, [rsp + 0]
+    mov     ecx, r15d
+    mov     r8d, [rbp + 16]
+    mov     r9d, [rbp + 12]
+    call    kfd_mgpu_enqueue
+    jmp     .done
+
+.fallback:
+    cmp     dword [rbp + 20], 0
+    jne     .fb_relu2
+    mov     eax, [rbp + 12]         ; K
+    mov     ecx, [rbp + 16]         ; out_bf16
+    sub     rsp, 16
+    mov     [rsp + 0], eax
+    mov     [rsp + 8], ecx
+    mov     edi, ebx
+    mov     rsi, r12
+    mov     rdx, r13
+    mov     rcx, r14
+    mov     r8d, r15d
+    mov     r9d, [rbp + 8]          ; N
+    call    cb_disp_gemm_bf16_opt
+    add     rsp, 16
+    jmp     .done
+.fb_relu2:
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rax, [rax + CbGpuWs.ffn_mid]
+    mov     [rsp + 16], rax
+    mov     eax, [rbp + 12]         ; K
+    sub     rsp, 16
+    mov     [rsp + 0], eax
+    mov     dword [rsp + 8], 0      ; F32
+    mov     edi, ebx
+    mov     rsi, [rsp + 32]         ; ws.ffn_mid
+    mov     rdx, r13
+    mov     rcx, r14
+    mov     r8d, r15d
+    mov     r9d, [rbp + 8]          ; N
+    call    cb_disp_gemm_bf16_opt
+    add     rsp, 16
+    imul    r15d, [rbp + 8]         ; M * N
+    mov     edi, ebx
+    mov     esi, CK_ERGO_RELU2
+    mov     rdx, [rsp + 16]
+    mov     rcx, rdx
+    mov     r8d, r15d
+    call    cb_disp_flat
+    mov     edi, ebx
+    mov     esi, CK_F32_TO_BF16
+    mov     rdx, r12
+    mov     rcx, [rsp + 16]
+    mov     r8d, r15d
+    call    cb_disp_flat
+.done:
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; CB_DENSE site, g, Y, X, W, M  (operands: registers other than rdi/rsi/rdx/rcx/r8/r9, or [rbp + ...] memory)
+%macro CB_DENSE 6
+    mov     edi, %2
+    mov     esi, %1
+    mov     rdx, %3
+    mov     rcx, %4
+    mov     r8, %5
+    mov     r9d, %6
+    call    cb_disp_dense
+%endmacro
+
 ; cb_gemm(edi = g, rsi = C, rdx = A_bf16, rcx = B_bf16, r8d = M, r9d = N, [rsp+8] = K, [rsp+16] = out_bf16)
 ; thin wrapper: same ABI as cb_disp_gemm_bf16_opt
 %macro CB_GEMM 8 ; g, C, A, B, M, N, K, out_bf16  (operands: registers/memory, not rsp-relative)
@@ -3049,7 +3213,7 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.wqkv]
     mov     r11d, [rsp + 8]
-    CB_GEMM ebx, [rbp + CbGpuWs.qkv_out], [rbp + CbGpuWs.x_bf16], r10, r11d, MS_QKV_DIM_PER_GPU, MS_HIDDEN, 0
+    CB_DENSE DG_QKV, ebx, [rbp + CbGpuWs.qkv_out], [rbp + CbGpuWs.x_bf16], r10, r11d
 
     KSTAG   PH_ROPE_KV
     ; A3. k_cb_qkv_rope_paged_kv_fp8_ergo -> q_rot + FP8 KV pool of layer il
@@ -3421,7 +3585,7 @@ muse_cb_forward_816b:
     mov     r10, [r8 + ErgoLayer.wo]
     mov     r11, [cb_p2p_a + rbx*8]
     mov     eax, [rsp + 8]
-    CB_GEMM ebx, r11, [rbp + CbGpuWs.attn_out_bf16], r10, eax, MS_HIDDEN, MS_Q_DIM_PER_GPU, 1
+    CB_DENSE DG_WO, ebx, r11, [rbp + CbGpuWs.attn_out_bf16], r10, eax
 
     inc     ebx
     jmp     .attn_g
@@ -3466,26 +3630,12 @@ muse_cb_forward_816b:
     ; ---- Dense FFN (layer 0): up [8192/GPU, 8192] relu^2 -> down [8192, 8192/GPU] ----
     mov     r10, [r8 + ErgoLayer.dense_up]
     mov     eax, [rsp + 8]
-    CB_GEMM ebx, [rbp + CbGpuWs.ffn_mid], [rbp + CbGpuWs.x_bf16], r10, eax, MS_L0_INTER_PER_GPU, MS_HIDDEN, 0
-    mov     r8d, [rsp + 8]
-    shl     r8d, 13                 ; M * 8192
-    mov     edi, ebx
-    mov     esi, CK_ERGO_RELU2
-    mov     rdx, [rbp + CbGpuWs.ffn_mid]
-    mov     rcx, rdx
-    call    cb_disp_flat
-    mov     r8d, [rsp + 8]
-    shl     r8d, 13
-    mov     edi, ebx
-    mov     esi, CK_F32_TO_BF16
-    mov     rdx, [rbp + CbGpuWs.ffn_mid_bf16]
-    mov     rcx, [rbp + CbGpuWs.ffn_mid]
-    call    cb_disp_flat
+    CB_DENSE DG_L0UP, ebx, [rbp + CbGpuWs.ffn_mid_bf16], [rbp + CbGpuWs.x_bf16], r10, eax   ; relu(y)^2 -> bf16
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.dense_down]
     mov     r11, [cb_p2p_a + rbx*8]
     mov     eax, [rsp + 8]
-    CB_GEMM ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax, MS_HIDDEN, MS_L0_INTER_PER_GPU, 1
+    CB_DENSE DG_L0DN, ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax
     jmp     .ffn_next_g
 
 .moe_layer:
@@ -3493,7 +3643,7 @@ muse_cb_forward_816b:
     ; B1. Router logits: [M, 8192] x gate_kernel[256, 8192]^T -> F32 [M, 256]
     mov     r10, [r8 + ErgoLayer.gate_kernel]
     mov     eax, [rsp + 8]
-    CB_GEMM ebx, [rbp + CbGpuWs.router_logits], [rbp + CbGpuWs.x_bf16], r10, eax, MS_N_EXPERT, MS_HIDDEN, 0
+    CB_DENSE DG_ROUTER, ebx, [rbp + CbGpuWs.router_logits], [rbp + CbGpuWs.x_bf16], r10, eax
 
     KSTAG   PH_ROUTER
     ; B2. k_ergo_router: sigmoid + bias top-8, renorm * sqrt(8), EP4 local ids
@@ -3967,21 +4117,7 @@ muse_cb_forward_816b:
 
     mov     r10, [rax + ErgoLayer.shared_up]
     mov     eax, [rsp + 8]
-    CB_GEMM ebx, [rbp + CbGpuWs.ffn_mid], [rbp + CbGpuWs.x_bf16], r10, eax, MS_SHARED_INTER_PER_GPU, MS_HIDDEN, 0
-    mov     r8d, [rsp + 8]
-    shl     r8d, 11                 ; M * 2048
-    mov     edi, ebx
-    mov     esi, CK_ERGO_RELU2
-    mov     rdx, [rbp + CbGpuWs.ffn_mid]
-    mov     rcx, rdx
-    call    cb_disp_flat
-    mov     r8d, [rsp + 8]
-    shl     r8d, 11
-    mov     edi, ebx
-    mov     esi, CK_F32_TO_BF16
-    mov     rdx, [rbp + CbGpuWs.ffn_mid_bf16]
-    mov     rcx, [rbp + CbGpuWs.ffn_mid]
-    call    cb_disp_flat
+    CB_DENSE DG_SHUP, ebx, [rbp + CbGpuWs.ffn_mid_bf16], [rbp + CbGpuWs.x_bf16], r10, eax   ; relu(y)^2 -> bf16
     KSTAG   PH_SH_DN
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn]
@@ -3993,7 +4129,7 @@ muse_cb_forward_816b:
     add     r11, rax
 .sh_dn_out:
     mov     eax, [rsp + 8]
-    CB_GEMM ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax, MS_HIDDEN, MS_SHARED_INTER_PER_GPU, 1
+    CB_DENSE DG_SHDN, ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax
     inc     ebx
     jmp     .sh_g
 
