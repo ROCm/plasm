@@ -2757,6 +2757,23 @@ muse_cb_forward_816b:
     jmp     .ffn_g
 
 .ffn_ar:
+    ; MoE layers with M <= CB_FOLD_SH_MAX_M: the shared expert's down projection writes its BF16
+    ; partials into rows M..2M-1 of cb_p2p_a, after the routed partials, and ONE all-reduce of
+    ; 2M rows returns both sums in br_f32 (routed rows 0..M-1, shared rows M..2M-1). The
+    ; shared sum cannot be added to the routed partials before the reduction: its output
+    ; RMSNorm needs the full sum. Saves one collective per MoE layer (63 per step).
+    xor     ebx, ebx
+    mov     edi, ebx
+    mov     esi, r14d
+    call    ergo_get_layer
+    mov     dword [rsp + 64], 0     ; 1 = shared expert folded into the routed all-reduce
+    cmp     dword [rax + ErgoLayer.is_dense], 0
+    jne     .ffn_ar_one
+    cmp     dword [rsp + 8], CB_FOLD_SH_MAX_M
+    ja      .ffn_ar_one
+    mov     dword [rsp + 64], 1
+    jmp     .sh_g
+.ffn_ar_one:
     ; AR of the dense FFN output (L0) or the routed sum (L1..63) -> br_f32
     mov     edi, [rsp + 8]
     mov     esi, CbGpuWs.br_f32
@@ -2800,15 +2817,30 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn]
     mov     r11, [cb_p2p_a + rbx*8]
+    cmp     dword [rsp + 64], 0
+    je      .sh_dn_out
+    mov     eax, [rsp + 8]
+    shl     rax, 14                 ; folded: rows M.. (BF16 row = 16 KiB)
+    add     r11, rax
+.sh_dn_out:
     mov     eax, [rsp + 8]
     CB_GEMM ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax, MS_HIDDEN, MS_SHARED_INTER_PER_GPU, 1
     inc     ebx
     jmp     .sh_g
 
 .sh_ar:
+    cmp     dword [rsp + 64], 0
+    je      .sh_ar_sep
+    mov     edi, [rsp + 8]
+    shl     edi, 1                  ; one all-reduce of 2M rows -> br_f32 [routed | shared]
+    mov     esi, CbGpuWs.br_f32
+    call    cb_ar_8k_bf16_to_f32
+    jmp     .shn_start
+.sh_ar_sep:
     mov     edi, [rsp + 8]
     mov     esi, CbGpuWs.sh_f32
     call    cb_ar_8k_bf16_to_f32
+.shn_start:
 
     ; B9. br_f32 += RMSNorm(sh_f32) * shared_expert_output_norm
     xor     ebx, ebx
@@ -2828,6 +2860,13 @@ muse_cb_forward_816b:
     mov     rdx, [rbp + CbGpuWs.br_f32]
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.sh_f32]
+    cmp     dword [rsp + 64], 0
+    je      .shn_src
+    mov     rdx, [rbp + CbGpuWs.br_f32]  ; folded: shared sum = br_f32 rows M..2M-1 (f32 row = 32 KiB)
+    mov     ecx, [rsp + 8]
+    shl     rcx, 15
+    add     rdx, rcx
+.shn_src:
     mov     [rax + 0x08], rdx
     mov     rdx, [r13 + ErgoLayer.shared_out_norm]
     mov     [rax + 0x10], rdx

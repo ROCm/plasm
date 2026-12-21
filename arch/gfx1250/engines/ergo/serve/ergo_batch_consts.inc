@@ -33,6 +33,7 @@
 %define CB_MAX_REQS             64
 %define CB_MAX_DF_M             512             ; max batched DFlash2 tokens (64 * 8)
 %define CB_MAX_M                4096            ; max ragged tokens per step (TP4)
+%define CB_FOLD_SH_MAX_M        (CB_MAX_M / 2)  ; shared expert rides in the routed all-reduce up to here (2M rows <= CB_MAX_M)
 %define CB_MAX_TILES            2112            ; covers M=4096 M16 tiles: (4096*8)/16 + 64 experts
 %define CB_MAX_ATTN_TILES       576             ; 512 prefill tiles (4096/8) + 64 decode tiles
 %ifndef CB_KV_POOL_PAGES
@@ -43,6 +44,7 @@
 %else
 %define CB_MAX_REQS             128
 %define CB_MAX_M                2048            ; max ragged tokens per 816B step
+%define CB_FOLD_SH_MAX_M        (CB_MAX_M / 2)
 %define CB_MAX_DF_M             1024            ; max batched DFlash2 tokens (128 * 8)
 %define CB_MAX_TILES            1152            ; MoE 16-tok expert tiles (covers M=2048)
 %define CB_MAX_ATTN_TILES       512             ; max 8-tok GQA AttnTileDesc entries
