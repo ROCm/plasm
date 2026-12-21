@@ -61,6 +61,11 @@ typedef enum {
     K_MOE_GU_SH,      /* routed GU + implicit shared chunks (tasks n_tasks..n_tasks+ceil(M/16)-1, FP8 weights) */
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
+    K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
+    K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 fused epilogues, ks=1) */
+    K_GEMM_K4,        /* 8-wave 32x32 in-LDS split-K MXFP8 GEMM (M in 65..96, ks=1) */
+    K_GEMM_K8,        /* 8-wave 16x32 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, any epilogue) */
+    K_GEMM_K16,       /* 8-wave 16x16 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, EPI_NONE / EPI_PUSH) */
     K_COUNT
 } Dsv41Kernel;
 
@@ -106,7 +111,7 @@ typedef struct {
     uint8_t  g_flags;           /* GEMM layout: PL_G_PLANAR, PL_G_SHARED_X */
     uint8_t  wt2;               /* second weight id (PL_FUSE_SHARED: W_SH8_GU / W_SH8_DN), else W_NONE */
     uint16_t wl;                /* layer of the weights (0..39, 40 = final / step level) */
-    uint16_t _r1;
+    uint16_t cluster;           /* hardware cluster size in workgroups (0 / 1: plain dispatch); grid_wgs % cluster == 0 */
     uint32_t g_n, g_kp;         /* GEMM: N per group, K (padded) */
     uint16_t g_g, g_ks;         /* GEMM: groups, K slices */
 } Dsv41Launch;
@@ -181,6 +186,57 @@ extern Dsv41KernelInfo dsv41_kernels[K_COUNT];   /* change only via the opt-in s
  * k_dsv41_moe_gu_w4a8_sh_k4.bin (block 128, LDS 12288, same kernargs and grid). Call before
  * dsv41_engine_init and before any plan is built. */
 void dsv41_kernels_use_gu_sh_k4(void);
+/* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
+#define PL_GU_BIG_BLOCK 192u
+#define PL_GU_BIG_LDS   12288u
+void dsv41_kernels_use_gu_big(int on);
+/* opt-in (DSV41_MOE_DN_BIG=1, requires DSV41_MOE_DN_TILE=1): routed K_MOE_DN M > PL_MAX_M (Mode 2)
+ * runs k_dsv41_moe_dn_w4a8_k640_big_tile.bin (block 256, LDS 12288, 10 WGs/task). */
+#define PL_DN_BIG_BLOCK 256u
+#define PL_DN_BIG_LDS   12288u
+void dsv41_kernels_use_dn_big(int on);
+/* opt-in (DSV41_GEMM_BIG2D=1, requires DSV41_GEMM_PLANE=1): K_GEMM_M6 M > PL_MAX_M runs
+ * k_dsv41_gemm_mxfp8_big2d.bin (64x128 tile, 8 waves = 256 threads, LDS 18960, N % 128 == 0). */
+#define PL_GEMM_BIG2D_BLOCK 256u
+#define PL_GEMM_BIG2D_LDS   18960u
+void dsv41_kernels_use_gemm_big2d(int on);
+/* opt-in (DSV41_GEMM_M32X64=1, requires DSV41_GEMM_PLANE=1): fused-epilogue GEMMs (epi != 0)
+ * with M in 65..96 run k_dsv41_gemm_mxfp8_m32x64.bin (32x64 tile, 4 waves = 128 thr, LDS 9476, ks=1).
+ * Optional mask: bit0=W_WQ_B, bit1=W_WO_A, bit2=W_WO_B (default 7 = all). */
+#define PL_GEMM_M32_BLOCK   128u
+#define PL_GEMM_M32_LDS     9476u
+void dsv41_kernels_use_gemm_m32(int on);
+void dsv41_kernels_use_gemm_m32_mask(int mask);
+int dsv41_gemm_m32_enabled(void);
+/* opt-in (DSV41_GEMM_K4=1, requires DSV41_GEMM_PLANE=1): M in 65..96 selected GEMMs run
+ * k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32 tile, 8 waves = 256 thr, LDS 16384, ks=1).
+ * Optional mask: bit0=W_WO_A, bit1=W_WQKV_A, bit2=W_COMP, bit3=W_WO_B (default 15 = all). */
+#define PL_GEMM_K4_BLOCK    256u
+#define PL_GEMM_K4_LDS      16384u
+void dsv41_kernels_use_gemm_k4(int on);
+void dsv41_kernels_use_gemm_k4_mask(int mask);
+int dsv41_gemm_k4_enabled(void);
+/* opt-in (DSV41_GEMM_M16_INREG=1, requires DSV41_GEMM_PLANE=1): K_GEMM_M1 runs
+ * k_dsv41_gemm_mxfp8_m16x32_inreg.bin (16x32, 4 waves = 128 thr, LDS 8196) with ks=1 on fused epi. */
+void dsv41_kernels_use_gemm_m16_inreg(int on);
+/* (DSV41_GEMM_K8=mask, needs DSV41_GEMM_PLANE=1): M <= 16 GEMMs of the masked weights run the
+ * 8-wave in-LDS split-K blobs, ks=1, block 256: bit0 W_WO_A, bit1 W_WO_B, bit2 W_WQ_B (fused epilogues) on
+ * k_dsv41_gemm_mxfp8_m16x32_k8.bin (grid G*N/32, LDS 16384); bit3 W_WQKV_A, bit4 W_COMP (EPI_NONE) on
+ * k_dsv41_gemm_mxfp8_m16x16_k8.bin (grid G*N/16, LDS 8192). */
+#define PL_GEMM_K8_BLOCK    256u
+#define PL_GEMM_K8_LDS      16384u
+#define PL_GEMM_K16_LDS     8192u
+void dsv41_kernels_use_gemm_k8_mask(int mask);
+int dsv41_gemm_k8_mask(void);
+int dsv41_gemm_m16_inreg_enabled(void);
+/* opt-in (DSV41_ROUTER_BIG_V2=1): K_ROUTER M > PL_MAX_M runs k_dsv41_router_big_v2.bin
+ * (ceil(M/32) * (E/32) WGs, block 256, LDS 35332). */
+#define PL_ROUTER_BIG_V2_LDS 35332u
+void dsv41_kernels_use_router_big_v2(int on);
+/* opt-in (DSV41_ROUTER_V3=1): K_ROUTER M > PL_MAX_M runs k_dsv41_router_v3.bin
+ * (ceil(M/32) * (E/32) WGs, block 256, LDS 51460). */
+#define PL_ROUTER_V3_LDS 51460u
+void dsv41_kernels_use_router_v3(int on);
 /* row slabs of a step: 1 up to PL_MAX_M, else ceil(M / PL_SLAB) */
 static inline uint32_t dsv41_slabs(uint32_t M) { return M > PL_MAX_M ? (M + PL_SLAB - 1) / PL_SLAB : 1; }
 /* kernels whose code differs for M > PL_MAX_M: the engine runs "<blob stem>_big.bin" for them
@@ -201,7 +257,42 @@ int dsv41_launch_big(const Dsv41Launch *l);
  * With both on: M <= 16 TG 1, 17..64 TG 2, above TG 4 (GPU sweep: each tier fastest in its range). */
 #define PL_SEAM_TG2_MAX_M 64u
 #define PL_SEAM_TG2_LDS   54284u
+/* opt-in (DSV41_SEAM_TG16=1, needs DSV41_SEAM_PUSH=1): seam launches with M > PL_SEAM_TG16_MIN_M (prefill)
+ * run "<stem>_tg16_push.bin", the HC_BIG build (16-token groups, WMMA mixes, push tail: grid ceil(M/16) x 10,
+ * no counters, LDS PL_SEAM_TG16_LDS; same kernargs; S and xb bit-identical, mixes in another f32 order). */
+#define PL_SEAM_TG16_MIN_M 96u
+#define PL_SEAM_TG16_LDS   100932u
+void dsv41_kernels_use_seam_tg16(int on);
+int dsv41_launch_tg16(const Dsv41Launch *l);
+/* opt-in (DSV41_SEAM_TG8=1, needs DSV41_SEAM_PUSH=1): seam launches with min < M <= max run
+ * "<stem>_tg8_push.bin", the HC_BIG build with 8-token groups and wide phase 1 (grid ceil(M/8) x 10, no counters,
+ * LDS PL_SEAM_TG8_LDS; same kernargs; outputs bit-identical to the tg16 build). The range wins over tg2 / tg16;
+ * tg1 keeps M <= PL_SEAM_TG1_MAX_M. Defaults below; DSV41_SEAM_TG8_MIN / _MAX override (validated). */
+#define PL_SEAM_TG8_MIN_M  64u
+#define PL_SEAM_TG8_MAX_M  256u   /* crossover: TG8 beats tg2 at 64 (by 0.8 us, kept tg2), tg4 at 80..96, tg16 at 200; tg16 wins at 512 */
+#define PL_SEAM_TG8_LDS    50980u
+void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m);
+int dsv41_launch_tg8(const Dsv41Launch *l);
+int dsv41_seam_tg8_enabled(void);
+/* opt-in (DSV41_KV4=1): the compressed pools of owners 2, 8, 14, 20 hold packed FP4
+ * rows (PL_KV4_ROW B E2M1 + PL_KV4_SC B E4M3, one per 16 channels) instead of MXFP8 (512 + 16). Attention of the
+ * compressed ratio layers (2..39) and CSA2 (the writer) run "<stem>_kv4.bin" with the same kernargs, strides from
+ * the row sizes. SWA pools, DSpark and the index K stay as they are. Call before dsv41_engine_init and kvmem init. */
+#define PL_KV4_ROW 256u
+#define PL_KV4_SC  32u
+#define PL_CSA2_FLAG_FP4 (1u << 2)   /* CsaKargs.flags: the writer's KV4 mode */
+void dsv41_kernels_use_kv4(int on);
+int dsv41_kv4(void);
+void dsv41_kernels_use_attn_inv(uint32_t min_m);  /* 0 disables fusion */
+int dsv41_attn_inv_enabled(void);
+int dsv41_kernel_has_kv4(int k);           /* K_ATTN, K_CSA2 */
+int dsv41_launch_kv4(const Dsv41Launch *l);
+static inline uint32_t dsv41_comp_row_bytes(void) { return dsv41_kv4() ? PL_KV4_ROW : 512u; }
+static inline uint32_t dsv41_comp_sc_bytes(void) { return dsv41_kv4() ? PL_KV4_SC : 16u; }
 void dsv41_kernels_use_seam_tg1(int on);
+/* the TG 1 seam launches as one 10-workgroup hardware cluster per token (seam v12 blob,
+ * HC_CLUSTER=1; it flags lamport_err and exits on a plain dispatch). Needs the cluster-packet runtime. */
+void dsv41_kernels_use_seam_cluster(int on);
 void dsv41_kernels_use_seam_tg2(int on);
 int dsv41_kernel_has_tg1(int k);           /* the seam kernels (hc_seam / hc_post / hc_mix): TG variants */
 int dsv41_launch_tg1(const Dsv41Launch *l);

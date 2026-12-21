@@ -8,6 +8,7 @@
  *     compressed KV rows x 512, compressed scales rows x 16, index K rows x 64, index K scales rows x 4
  *   Compressed ratio layers read their owner's pool: 2..7 -> 2, 8..13 -> 8, 14..19 -> 14, 20..39 -> 20.
  *   CSA2 tail planes per owner: slots x 512 f32 (value) and the same for the gate (ratio 2).
+ * DSV41_KV4 (dsv41_kv4()): compressed KV rows x 256 (E2M1) and scales rows x 32 (E4M3 per 16), full page 14,240 B.
  * Offload tables: full page = 16 planes [kv, sc, k, ks] x owners 2, 8, 14, 20 (23,840 B);
  *   SWA page = 86 planes [kv, sc] x layers 0..42 (363,264 B). Data and scale planes are adjacent pairs.
  */

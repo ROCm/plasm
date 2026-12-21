@@ -48,6 +48,19 @@ bits 64
 %define DSV41_MOE_K4_FAST 0
 %endif
 
+%ifndef DSV41_MOE_W13_TILE
+%define DSV41_MOE_W13_TILE 0
+%endif
+%if DSV41_MOE_W13_TILE != 0
+%define GU_B_HALF_OFF  512
+%define GU_B_K_STEP    1024
+%define GU_BS_K_STEP   64
+%else
+%define GU_B_HALF_OFF  16
+%define GU_B_K_STEP    64
+%define GU_BS_K_STEP   4
+%endif
+
 %if DSV41_MOE_K4 != 0 && DSV41_MOE_PIPE == 0
 %error "DSV41_MOE_K4=1 requires DSV41_MOE_PIPE=1"
 %endif
@@ -92,19 +105,19 @@ bits 64
 ; and advance s[12..19] pointers by 1 K-step (+64B data, +4B scale)
 %macro GU_LOAD_B_SUB0 0
     G1250_GLOBAL_LOAD_B128_NT 42, 5, 12, 0          ; W1_s0 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT 46, 5, 12, 16         ; W1_s0 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT 46, 5, 12, GU_B_HALF_OFF ; W1_s0 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  74, 6, 14, 0          ; W1_s0 scale
     G1250_GLOBAL_LOAD_B128_NT 50, 5, 16, 0          ; W3_s0 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT 54, 5, 16, 16         ; W3_s0 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT 54, 5, 16, GU_B_HALF_OFF ; W3_s0 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  75, 6, 18, 0          ; W3_s0 scale
     G1250_S_WAIT_XCNT    0                          ; ensure VMEM consumed s[12:19] before advance
     R4_S_ADD_CO_U32      12, 12, 67                 ; w1_s0 += 64
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
-    R4_S_ADD_CO_U32      14, 14, R_IMM(4)           ; w1s_s0 += 4
+    R4_S_ADD_CO_U32      14, 14, R_IMM(GU_BS_K_STEP) ; w1s_s0 += scale step
     R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
     R4_S_ADD_CO_U32      16, 16, 67                 ; w3_s0 += 64
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
-    R4_S_ADD_CO_U32      18, 18, R_IMM(4)           ; w3s_s0 += 4
+    R4_S_ADD_CO_U32      18, 18, R_IMM(GU_BS_K_STEP) ; w3s_s0 += scale step
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
 %endmacro
 
@@ -112,19 +125,19 @@ bits 64
 ; and advance s[40..47] pointers by 1 K-step (+64B data, +4B scale)
 %macro GU_LOAD_B_SUB1 0
     G1250_GLOBAL_LOAD_B128_NT 58, 5, 40, 0          ; W1_s1 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT 62, 5, 40, 16         ; W1_s1 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT 62, 5, 40, GU_B_HALF_OFF ; W1_s1 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  76, 6, 42, 0          ; W1_s1 scale
     G1250_GLOBAL_LOAD_B128_NT 66, 5, 44, 0          ; W3_s1 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT 70, 5, 44, 16         ; W3_s1 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT 70, 5, 44, GU_B_HALF_OFF ; W3_s1 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  77, 6, 46, 0          ; W3_s1 scale
     G1250_S_WAIT_XCNT    0                          ; ensure VMEM consumed s[40:47] before advance
     R4_S_ADD_CO_U32      40, 40, 67                 ; w1_s1 += 64
     R4_S_ADD_CO_CI_U32   41, 41, R_IMM(0)
-    R4_S_ADD_CO_U32      42, 42, R_IMM(4)           ; w1s_s1 += 4
+    R4_S_ADD_CO_U32      42, 42, R_IMM(GU_BS_K_STEP) ; w1s_s1 += scale step
     R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
     R4_S_ADD_CO_U32      44, 44, 67                 ; w3_s1 += 64
     R4_S_ADD_CO_CI_U32   45, 45, R_IMM(0)
-    R4_S_ADD_CO_U32      46, 46, R_IMM(4)           ; w3s_s1 += 4
+    R4_S_ADD_CO_U32      46, 46, R_IMM(GU_BS_K_STEP) ; w3s_s1 += scale step
     R4_S_ADD_CO_CI_U32   47, 47, R_IMM(0)
 %endmacro
 
@@ -187,19 +200,19 @@ bits 64
 
 %macro GU_LOAD_B_SUB0_NOADV 2 ; v_b_base, v_sb_base
     G1250_GLOBAL_LOAD_B128_NT ((%1) + 0),  5, 12, 0     ; W1_s0 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 4),  5, 12, 16    ; W1_s0 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 4),  5, 12, GU_B_HALF_OFF ; W1_s0 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  ((%2) + 0),  6, 14, 0     ; W1_s0 scale
     G1250_GLOBAL_LOAD_B128_NT ((%1) + 8),  5, 16, 0     ; W3_s0 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 12), 5, 16, 16    ; W3_s0 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 12), 5, 16, GU_B_HALF_OFF ; W3_s0 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  ((%2) + 1),  6, 18, 0     ; W3_s0 scale
 %endmacro
 
 %macro GU_LOAD_B_SUB1_NOADV 2 ; v_b_base, v_sb_base
     G1250_GLOBAL_LOAD_B128_NT ((%1) + 16), 5, 40, 0     ; W1_s1 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 20), 5, 40, 16    ; W1_s1 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 20), 5, 40, GU_B_HALF_OFF ; W1_s1 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  ((%2) + 2),  6, 42, 0     ; W1_s1 scale
     G1250_GLOBAL_LOAD_B128_NT ((%1) + 24), 5, 44, 0     ; W3_s1 G0/G2
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 28), 5, 44, 16    ; W3_s1 G1/G3
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 28), 5, 44, GU_B_HALF_OFF ; W3_s1 G1/G3
     G1250_GLOBAL_LOAD_B32_NT  ((%2) + 3),  6, 46, 0     ; W3_s1 scale
 %endmacro
 
@@ -211,19 +224,19 @@ bits 64
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
     R4_S_ADD_CO_U32      12, 12, 67                 ; w1_s0 += 64
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
-    R4_S_ADD_CO_U32      14, 14, R_IMM(4)           ; w1s_s0 += 4
+    R4_S_ADD_CO_U32      14, 14, R_IMM(GU_BS_K_STEP) ; w1s_s0 += scale step
     R4_S_ADD_CO_CI_U32   15, 15, R_IMM(0)
     R4_S_ADD_CO_U32      16, 16, 67                 ; w3_s0 += 64
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
-    R4_S_ADD_CO_U32      18, 18, R_IMM(4)           ; w3s_s0 += 4
+    R4_S_ADD_CO_U32      18, 18, R_IMM(GU_BS_K_STEP) ; w3s_s0 += scale step
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
     R4_S_ADD_CO_U32      40, 40, 67                 ; w1_s1 += 64
     R4_S_ADD_CO_CI_U32   41, 41, R_IMM(0)
-    R4_S_ADD_CO_U32      42, 42, R_IMM(4)           ; w1s_s1 += 4
+    R4_S_ADD_CO_U32      42, 42, R_IMM(GU_BS_K_STEP) ; w1s_s1 += scale step
     R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
     R4_S_ADD_CO_U32      44, 44, 67                 ; w3_s1 += 64
     R4_S_ADD_CO_CI_U32   45, 45, R_IMM(0)
-    R4_S_ADD_CO_U32      46, 46, R_IMM(4)           ; w3s_s1 += 4
+    R4_S_ADD_CO_U32      46, 46, R_IMM(GU_BS_K_STEP) ; w3s_s1 += scale step
     R4_S_ADD_CO_CI_U32   47, 47, R_IMM(0)
 %endmacro
 
@@ -272,21 +285,21 @@ bits 64
 %endmacro
 
 %macro GU_LOAD_B_SUB0_K 3 ; v_b_base, v_sb_base, k_step
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 0),  5, 12, ((%3) * 64 + 0)
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 4),  5, 12, ((%3) * 64 + 16)
-    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 0),  6, 14, ((%3) * 4)
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 8),  5, 16, ((%3) * 64 + 0)
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 12), 5, 16, ((%3) * 64 + 16)
-    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 1),  6, 18, ((%3) * 4)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 0),  5, 12, ((%3) * GU_B_K_STEP + 0)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 4),  5, 12, ((%3) * GU_B_K_STEP + GU_B_HALF_OFF)
+    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 0),  6, 14, ((%3) * GU_BS_K_STEP)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 8),  5, 16, ((%3) * GU_B_K_STEP + 0)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 12), 5, 16, ((%3) * GU_B_K_STEP + GU_B_HALF_OFF)
+    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 1),  6, 18, ((%3) * GU_BS_K_STEP)
 %endmacro
 
 %macro GU_LOAD_B_SUB1_K 3 ; v_b_base, v_sb_base, k_step
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 16), 5, 40, ((%3) * 64 + 0)
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 20), 5, 40, ((%3) * 64 + 16)
-    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 2),  6, 42, ((%3) * 4)
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 24), 5, 44, ((%3) * 64 + 0)
-    G1250_GLOBAL_LOAD_B128_NT ((%1) + 28), 5, 44, ((%3) * 64 + 16)
-    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 3),  6, 46, ((%3) * 4)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 16), 5, 40, ((%3) * GU_B_K_STEP + 0)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 20), 5, 40, ((%3) * GU_B_K_STEP + GU_B_HALF_OFF)
+    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 2),  6, 42, ((%3) * GU_BS_K_STEP)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 24), 5, 44, ((%3) * GU_B_K_STEP + 0)
+    G1250_GLOBAL_LOAD_B128_NT ((%1) + 28), 5, 44, ((%3) * GU_B_K_STEP + GU_B_HALF_OFF)
+    G1250_GLOBAL_LOAD_B32_NT  ((%2) + 3),  6, 46, ((%3) * GU_BS_K_STEP)
 %endmacro
 
 ; Unrolled step consuming bank_cur while prefetching k_nxt into bank_nxt (0 XCNT, 0 SALU ptr adds!)
@@ -675,10 +688,15 @@ _gu_code_start:
     R4_S_ADD_CO_CI_U32   25, 25, 73
 
     ; Compute per-lane byte offsets for B (v5, v6) while tok_idx load completes
+%if DSV41_MOE_W13_TILE != 0
+    R4_V_LSHLREV_B32_E32 5, R_IMM(4), 0             ; 16-byte fragment per lane
+    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 1             ; scale group per row
+%else
     R4_V_LSHLREV_B32_E32 79, R_IMM(5), 2            ; lane_half * 32 (FP4 half stride)
     R4_V_MUL_LO_U32      5, R_VSRC(1), 68           ; lane_row * (H / 2)
     R4_V_ADD_NC_U32_E32  5, R_VSRC(5), 79           ; v5 = B data byte offset
     R4_V_MUL_LO_U32      6, R_VSRC(1), 69           ; v6 = B scale byte offset
+%endif
 
     ; Wait for tok_idx (v7) and build per-lane A offsets (v3, v4)
     R4_S_WAIT_LOADCNT    0
@@ -690,7 +708,7 @@ _gu_code_start:
     ; K-loop constants
     R4_S_MOV_B32_LIT     64, DSV41_WMMA_SCALE_PERM  ; 0x03010200
     R4_S_MOV_B32_LIT     66, 128                    ; FP8 K=128 byte step
-    R4_S_MOV_B32_LIT     67, 64                     ; FP4 K=128 byte step
+    R4_S_MOV_B32_LIT     67, GU_B_K_STEP            ; FP4 K=128 byte step
 %if DSV41_MOE_K4 != 0
     ; 4-Wave contiguous Split-K partitioning when H >= 1024 && (H & 1023) == 0:
     ;   Wave w (s3 = 0..3) owns [w*(H/4), (w+1)*(H/4)) = H/1024 double-buffered pairs.
@@ -715,6 +733,10 @@ _gu_code_start:
     R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
     R4_S_ADD_CO_U32      10, 10, 70                 ; x_scale += w * (H >> 7)
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+%if DSV41_MOE_W13_TILE != 0
+    R4_S_LSHL_B32        69, 69, R_IMM(4)           ; 16 rows in a packed tile
+    R4_S_LSHL_B32        70, 70, R_IMM(4)
+%endif
     R4_S_ADD_CO_U32      12, 12, 69                 ; w1_s0 += w * (H >> 3)
     R4_S_ADD_CO_CI_U32   13, 13, R_IMM(0)
     R4_S_ADD_CO_U32      14, 14, 70                 ; w1s_s0 += w * (H >> 7)

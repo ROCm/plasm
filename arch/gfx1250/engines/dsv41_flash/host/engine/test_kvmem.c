@@ -25,6 +25,9 @@ static int cmp(const void *p, const void *q) { const Reg *a = p, *b = q; return 
 int main(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s BLOB_DIR...\n", argv[0]); return 2; }
     const char *why = "";
+    const int kv4 = getenv("DSV41_KV4") != NULL;       /* FP4 compressed rows: 256 + 32 B instead of 512 + 16 */
+    if (kv4) { dsv41_kernels_use_kv4(1); printf("kvmem: kv4 on\n"); }
+    const uint64_t CR = kv4 ? 256 : 512, CS = kv4 ? 32 : 16, FULL_PAGE = kv4 ? 14240 : 23840;
     if (dsv41_engine_init(&e, EN_RANKS, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, 4096, (const char *const *)argv + 1, 1, &why)) {
         printf("engine init: %s\nKVMEM_FAIL\n", why); return 1;
     }
@@ -38,7 +41,8 @@ int main(int argc, char **argv) {
     uint64_t fb = 0, sb = 0;
     for (uint32_t p = 0; p < m.n_full; ++p) fb += m.full[0][p].bytes_per_page;
     for (uint32_t p = 0; p < m.n_swa; ++p) sb += m.swa[0][p].bytes_per_page;
-    CHECK(m.n_full == 16 && fb == 23840, "full page %u planes %llu B", m.n_full, (unsigned long long)fb);
+    CHECK(m.n_full == 16 && fb == FULL_PAGE, "full page %u planes %llu B vs %llu", m.n_full, (unsigned long long)fb,
+          (unsigned long long)FULL_PAGE);
     CHECK(m.n_swa == 86 && sb == 363264, "SWA page %u planes %llu B", m.n_swa, (unsigned long long)sb);
     for (int r = 0; r < EN_RANKS; ++r) {
         const Dsv41Bind *b = &e.bind[r];
@@ -60,7 +64,7 @@ int main(int argc, char **argv) {
         for (int L = 0; L < KM_SWA_LAYERS; ++L) { g[n++] = (Reg){(uintptr_t)m.swa_kv[r][L], 8192ull * SP}; g[n++] = (Reg){(uintptr_t)m.swa_sc[r][L], 256ull * SP}; }
         for (int o = 0; o < KM_OWNERS; ++o) {
             const uint64_t q = o == 3 ? 16 : 8;
-            g[n++] = (Reg){(uintptr_t)m.comp_kv[r][o], q * 512 * FP}; g[n++] = (Reg){(uintptr_t)m.comp_sc[r][o], q * 16 * FP};
+            g[n++] = (Reg){(uintptr_t)m.comp_kv[r][o], q * CR * FP}; g[n++] = (Reg){(uintptr_t)m.comp_sc[r][o], q * CS * FP};
             g[n++] = (Reg){(uintptr_t)m.idx_k[r][o], q * 64 * FP};    g[n++] = (Reg){(uintptr_t)m.idx_ks[r][o], q * 4 * FP};
             g[n++] = (Reg){(uintptr_t)m.prev_v[r][o], 2048ull * SLOTS}; g[n++] = (Reg){(uintptr_t)m.prev_g[r][o], 2048ull * SLOTS};
         }
@@ -73,7 +77,7 @@ int main(int argc, char **argv) {
     xf.n_rank = EN_RANKS; xf.n_gpu = EN_RANKS; xf.seg_cap = 256;
     CHECK(dsv41_kv_xfer_pool(&xf, 0, m.n_full, (const Dsv41Plane (*)[XF_MAX_PLANES])m.full, FP) == 0, "offload full table");
     CHECK(dsv41_kv_xfer_pool(&xf, 1, m.n_swa, (const Dsv41Plane (*)[XF_MAX_PLANES])m.swa, SP) == 0, "offload SWA table");
-    CHECK(xf.page_bytes[0] == 23840 && xf.page_bytes[1] == 363264, "offload page bytes");
+    CHECK(xf.page_bytes[0] == FULL_PAGE && xf.page_bytes[1] == 363264, "offload page bytes");
     /* sizing: c16 at 64K context each + 2x radix cache; SWA ~ (window 8 + 1 + chunk 6) pages per request x 4 */
     const uint32_t f16 = 16 * 4096 * 3, s16 = 16 * 64;
     printf("kvmem: test %u full / %u SWA pages = %.1f MB/rank; c16 sizing %u full + %u SWA pages = %.2f GB/rank\n", FP, SP,

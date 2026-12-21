@@ -206,8 +206,7 @@ static int put_token(Dsv41Serve *s, uint32_t slot, uint32_t t) {
     return stop;
 }
 
-/* AgentX synthetic acceptance length 4.05. Like ATOM's
- * acceptance_length_to_rates(4.05, 5), always keep three drafts
+/* Synthetic acceptance length 4.05: always keep three drafts
  * and keep the fourth with probability .05. The anchor counts as one.
  * A deterministic SplitMix64 draw per request and position keeps the
  * cut stable across retries, grouping and preemption. */

@@ -54,6 +54,8 @@ extern radix_swa_trim
 
 section .data
 align 4
+global sched_batch_prefill
+sched_batch_prefill: dd 0  ; opt in with a finite sched_max_run
 global sched_max_run
 sched_max_run:   dd 0
 global sched_decode_cap, sched_mixed_budget
@@ -992,6 +994,12 @@ sched_build_batch_rr:
 
     cmp     dword [sched_max_run], 0
     je      .admit_uncapped
+    ; Fill to the active limit during prefill. Once decoding starts,
+    ; let this batch finish before admitting further waiting requests.
+    cmp     dword [sched_batch_prefill], 0
+    je      .admit_capped_loop
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    jne     .pass3_prefill
 .admit_capped_loop:
     mov     eax, [r12 + Scheduler.n_active]
     cmp     eax, [sched_max_run]
@@ -1237,6 +1245,54 @@ sched_build_batch_rr:
 .pd_go:
 %endif
     xor     ebx, ebx                        ; slot r = 0
+    ; The decoders no longer use the visit count. A zero quantum
+    ; selects the original scan and its original grant policy.
+    mov     dword [rsp + 0x20], 0
+%ifdef CB_H1
+    ; H1 uses a different slot-selection scheme and a visited mask.
+    cmp     dword [rsp + 0x08], 0
+    jne     .pref_loop
+%endif
+    cmp     dword [sched_batch_prefill], 2
+    jne     .pref_loop
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    jne     .pref_loop
+    ; Make one long contiguous chunk instead of rebuilding a page
+    ; map and issuing a small chunk for every active prompt. Start
+    ; with the longest remaining prompt. Break ties by slot number.
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    xor     r10d, r10d
+.burst_scan:
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .burst_next
+    mov     eax, [r8 + SchedReq.prompt_len]
+    add     eax, [r8 + SchedReq.gen_toks]
+    sub     eax, [r8 + SchedReq.prefill_done]
+    jbe     .burst_next
+    cmp     eax, r10d
+    cmova   r10d, eax
+    cmova   ebx, r9d
+.burst_next:
+    add     r8, SchedReq_size
+    inc     r9d
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jb      .burst_scan
+    mov     eax, [r12 + Scheduler.token_budget]
+    cmp     r10d, eax
+    ja      .burst_use
+    ; With less than a full budget remaining per prompt, two
+    ; half-sized grants retain locality. Share smaller tails evenly.
+    shr     eax, 1
+    jz      .burst_short
+    cmp     r10d, eax
+    ja      .burst_use
+.burst_short:
+    xor     ebx, ebx
+    jmp     .pref_loop
+.burst_use:
+    mov     [rsp + 0x24], r9d
+    mov     [rsp + 0x20], eax
 .pref_loop:
     mov     ecx, [r12 + Scheduler.token_budget]
 %ifdef MS_SPX_TP4
@@ -1323,6 +1379,32 @@ sched_build_batch_rr:
 
     ; chunk = min(rem, eff_budget - M_total)
     sub     ecx, [rsp + 0x00]
+    ; Divide the remaining budget among the active prefills. When an
+    ; earlier prompt ends, give its unused share to later prompts.
+    ; Skipped decodes overestimate the denominator, never the grant.
+    cmp     dword [sched_batch_prefill], 0
+    je      .share_done
+    mov     edx, [rsp + 0x20]
+    test    edx, edx
+    jz      .equal_shares
+    cmp     ecx, edx
+    cmova   ecx, edx
+    jmp     .share_done
+.equal_shares:
+    mov     edi, [r12 + Scheduler.n_active]
+    sub     edi, [r13 + SchedBatch.n_decode_reqs]
+    jbe     .share_done
+    sub     edi, [r13 + SchedBatch.n_prefill_reqs]
+    jbe     .share_done
+    cmp     edi, 1
+    je      .share_done
+    mov     eax, ecx
+    xor     edx, edx
+    div     edi
+    cmp     edx, 1
+    sbb     eax, -1                       ; ceil(remaining / shares)
+    mov     ecx, eax
+.share_done:
     cmp     r14d, ecx
     jbe     .pref_chk_pages
 %ifdef CB_H1
@@ -1486,6 +1568,15 @@ sched_build_batch_rr:
 
 .pref_next:
     inc     ebx
+    cmp     dword [rsp + 0x20], 0
+    je      .pref_loop
+    ; Wrap at most once, including when the preferred slot failed
+    ; an allocation. No prefill request can appear twice.
+    dec     dword [rsp + 0x24]
+    jz      .finalize
+    cmp     ebx, [r12 + Scheduler.max_reqs]
+    jb      .pref_loop
+    xor     ebx, ebx
     jmp     .pref_loop
 
     ; ========================================================================

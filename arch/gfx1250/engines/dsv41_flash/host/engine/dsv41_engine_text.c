@@ -4,6 +4,32 @@
 #include "dsv41_engine_text.h"
 
 #include <string.h>
+#include <stdlib.h>
+
+/* DSV41_PAR_WIRE=1 for the four independent wire buffers in server_main.
+ * Preserve the alias-aware serial path for shared wires and local batches. */
+static int parallel_wire(const Dsv41Engine *e, const Dsv41EngineText *x) {
+    if (!e->pool || e->n_rank != EN_RANKS || e->n_gpu != EN_RANKS) return 0;
+    const char *opt = getenv("DSV41_PAR_WIRE");
+    if (!opt || strcmp(opt, "1")) return 0;
+    const uintptr_t lo = (uintptr_t)x, hi = lo + sizeof *x;
+    for (int r = 0; r < EN_RANKS; ++r) {
+        const uintptr_t a = (uintptr_t)x->wire[r], n = sizeof *x->wire[r];
+        if (!a || a > UINTPTR_MAX - n || (a < hi && a + n > lo)) return 0;
+        for (int i = 0; i < r; ++i) {
+            const uintptr_t b = (uintptr_t)x->wire[i];
+            if (a < b + n && b < a + n) return 0;
+        }
+    }
+    return 1;
+}
+
+static int wire_copy(const void *src, int r) {
+    const Dsv41EngineText *x = src;
+    const int rc = dsv41_text_export(&x->t, x->wire[r]);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* drain this writer, including rank zero */
+    return rc;
+}
 
 int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why) {
     const Dsv41TextBatch *t = &x->t;
@@ -19,11 +45,12 @@ int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why)
         const uint64_t end = (uint64_t)u->position + u->width;
         if (end + (j<t->verifies ? 5u : 0u) > e->max_pos) { *why = "text position exceeds engine RoPE table"; return -1; }
     }
+    const int par = parallel_wire(e, x);
     for (int r = 0; r < e->n_rank; ++r) {
         if (!x->wire[r] || ((uintptr_t)x->wire[r] & 15) || !x->out[r]) { *why = "per-rank wire / index output missing"; return -1; }
-        if (x->wire[r] != x->wire[0] && dsv41_text_export(t, x->wire[r]) < 0) { *why = "text export"; return -1; }
+        if (!par && x->wire[r] != x->wire[0] && dsv41_text_export(t, x->wire[r]) < 0) { *why = "text export"; return -1; }
     }
-    if (x->wire[0] != &t->wire) {   /* rank 0's wire may be the batch's own block when it is GPU-visible */
+    if (!par && x->wire[0] != &t->wire) {   /* rank 0's wire may be the batch's own block when it is GPU-visible */
         if (dsv41_text_export(t, x->wire[0]) < 0) { *why = "text export"; return -1; }
     }
     for (int r = 0; r < e->n_rank; ++r) {
@@ -48,7 +75,7 @@ int dsv41_engine_text_step(Dsv41Engine *e, Dsv41EngineText *x, const char **why)
     e->draft_rows = !t->plain && t->verifies < t->batch ? t->verify_rows : 0;
     e->draft_seed_only = (int)t->seed;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    const int rc = dsv41_engine_step(e, t->rows, why);
+    const int rc = par ? dsv41_engine_step_copy(e, t->rows, why, wire_copy, x) : dsv41_engine_step(e, t->rows, why);
     if (rc) return rc;
     x->seed_head = !t->plain && !t->no_logits && t->seed && t->rows > 16 && (e->flags & PL_SEED_HEAD);
     x->stepped = 1;

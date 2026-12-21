@@ -3,8 +3,8 @@
 # uint32 kept (inputs kept incl. the anchor). Draft position j was verified iff j < width - 1; it was
 # accepted iff j < kept - 1; positions after the first rejection are not observed.
 # c_j = sigmoid(z_j / T_j) is the probability that position j is accepted given all earlier ones were
-# (ATOM survival = cumprod(c)). Each T_j minimizes the Bernoulli NLL of its observed events (grid search,
-# order preserving like ATOM STS). Usage: fit_sts.py LOG  -> prints "--conf-temps a,b,c,d,e" and a table.
+# (survival = cumprod(c)). Each T_j minimizes the Bernoulli NLL of its observed events (grid search,
+# order preserving). Usage: fit_sts.py LOG  -> prints "--conf-temps a,b,c,d,e" and a table.
 #        fit_sts.py --selftest
 import sys
 import numpy as np

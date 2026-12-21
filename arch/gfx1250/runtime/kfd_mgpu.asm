@@ -1382,6 +1382,37 @@ kfd_mgpu_enqueue:
     mov [rbp + GpuCtx.ib_dw_count],r10d
 
 .emit_pkt:
+    ; r8d bits 16..23 = cluster size in workgroups (0 / 1: plain dispatch). > 1: 64-byte
+    ; hsa_amd_ext_kernel_dispatch_packet_t (vendor type 0, amd_format 3), grid counted in clusters.
+    ; The caller guarantees grid_x % (block_x * cluster) == 0 and cluster <= 16.
+    mov r10d,r8d
+    shr r10d,16
+    and r8d,0xFFFF
+    cmp r10d,1
+    jbe .plain_pkt
+    and r11d,0xFF00                     ; packet type 0 = HSA_PACKET_TYPE_VENDOR_SPECIFIC
+    mov word  [rbx + 0x02],0x0103       ; amd_format = 3 (EXT_KERNEL_DISPATCH), setup = 1 (1D)
+    mov word  [rbx + 0x04],r8w          ; workgroup_size_x
+    mov word  [rbx + 0x06],1
+    mov word  [rbx + 0x08],1
+    mov word  [rbx + 0x0A],0            ; reserved0
+    push rdx
+    push r10                            ; cluster size
+    mov eax,r8d
+    imul eax,r10d                       ; work-items per cluster
+    mov r10d,eax
+    mov eax,ecx
+    xor edx,edx
+    div r10d                            ; eax = clusters
+    mov dword [rbx + 0x0C],eax          ; cluster_count_x
+    pop rax                             ; cluster size
+    pop rdx
+    mov word  [rbx + 0x10],1            ; cluster_count_y
+    mov word  [rbx + 0x12],1            ; cluster_count_z
+    or eax,0x00010100                   ; cluster_size_x | y = 1 | z = 1 | perf_hint = 0
+    mov dword [rbx + 0x14],eax
+    jmp .pkt_desc
+.plain_pkt:
     ; Fill 64-byte aql_dispatch_pkt_t at [rbx]; write header LAST!
     mov word  [rbx + 0x02],1            ; setup = 1 (1D)
     mov word  [rbx + 0x04],r8w          ; workgroup_size_x = block_x
@@ -1391,6 +1422,7 @@ kfd_mgpu_enqueue:
     mov dword [rbx + 0x0C],ecx          ; grid_size_x = grid_x (total work-items)
     mov dword [rbx + 0x10],1            ; grid_size_y = 1
     mov dword [rbx + 0x14],1            ; grid_size_z = 1
+.pkt_desc:
     ; Host-cached lookup of desc[0..7] = {group_segment_fixed_size, private_segment_fixed_size}
     mov rax,rsi
     shr rax,12
@@ -1455,6 +1487,8 @@ kfd_mgpu_enqueue:
     pop rdx
     jmp .prof_back
 .prof_rec:
+    cmp byte [rbx + 0x02],3             ; ext (cluster) packet: +0x30 is dep_signal, never a tag
+    je .prof_back
     mov eax,[g_prof_tag]
     mov [rbx + 0x30],rax
     jmp .prof_back

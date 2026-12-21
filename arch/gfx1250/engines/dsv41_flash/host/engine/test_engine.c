@@ -85,6 +85,19 @@ static void fill_bind(Dsv41Engine *e, uint8_t *dummy) {
     }
 }
 
+/* the code a launch must run, from the test's own rules: KV4 for attention / CSA2 of compressed layers 2..39, seam
+ * groups by M, else big or base */
+static void *want_code(const Dsv41Engine *e, const Dsv41Launch *l, int gpu) {
+    const int k = l->kernel;
+    if (dsv41_kernel_has_tg1(k)) {
+        const uint32_t t = dsv41_launch_seam_tg(l);
+        if (t != 4) return (t == 1 ? e->kern_tg1 : t == 2 ? e->kern_tg2 : e->kern_tg16)[k].code[gpu];
+    }
+    if (dsv41_kv4() && (k == K_ATTN || k == K_CSA2) && l->layer >= 2 && l->layer < 40 && dsv41_layer_ratio(l->layer))
+        return e->kern_kv4[k].code[gpu];
+    return dsv41_launch_big(l) ? e->kern_big[k].code[gpu] : e->kern[k].code[gpu];
+}
+
 static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t n_tail2, uint32_t n_emit1,
                           uint32_t first, uint32_t last) {
     const char *why = "";
@@ -113,7 +126,7 @@ static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t
                 CHECK(g == want, "M=%u launch %u CSA2 grid %u, want %u", M, i, g, want);
                 ++csa2_seen;
             }
-            if (!g || !e->kern[l->kernel].code[gpu]) continue;
+            if (!g || !want_code(e, l, gpu)) continue;
             ++expect;
             /* next enqueue of this GPU in the log: launch-major, rank-minor per queue */
             while (pos[gpu] < fake_n && fake_log[pos[gpu]].gpu != gpu) ++pos[gpu];
@@ -122,7 +135,7 @@ static int step_and_check(Dsv41Engine *e, uint32_t M, uint32_t n_emit2, uint32_t
             CHECK((q->sys == 1) == !seen_gpu[gpu], "M=%u launch %u rank %d: SYSTEM acquire only on the first packet of a GPU", M, i, r);
             CHECK(e->overlap || q->sys != 2, "M=%u launch %u rank %d: barrier dropped with overlap off", M, i, r);
             seen_gpu[gpu] = 1;
-            CHECK(q->desc == e->kern[l->kernel].code[gpu], "M=%u launch %u rank %d: wrong code copy", M, i, r);
+            CHECK(q->desc == want_code(e, l, gpu), "M=%u launch %u rank %d: wrong code copy", M, i, r);
             CHECK(q->karg == e->kargs[r] + e->off[r][i], "M=%u launch %u rank %d: wrong kernarg block", M, i, r);
             CHECK(q->grid_x == g * l->block && q->block_x == l->block, "M=%u launch %u rank %d: grid %u block %u", M, i, r, q->grid_x, q->block_x);
             CHECK(q->lds == dsv41_kernels[l->kernel].lds, "M=%u launch %u rank %d: LDS %u", M, i, r, q->lds);
@@ -148,6 +161,15 @@ int main(int argc, char **argv) {
     static Dsv41Engine e;
     const char *why = "";
     const uint32_t max_m = 96, max_pos = 1u << 17;
+    const char *spush = getenv("DSV41_SEAM_PUSH");
+    const int seam_push = spush && !strcmp(spush, "1");
+    if (seam_push) { dsv41_engine_use_seam_push(1); printf("seam push builds\n"); }
+    const char *s16 = getenv("DSV41_SEAM_TG16");
+    const int seam_tg16 = s16 && !strcmp(s16, "1");
+    if (seam_tg16) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 (prefill) on\n"); }
+    const char *s4 = getenv("DSV41_KV4");
+    const int kv4 = s4 && !strcmp(s4, "1");
+    if (kv4) { dsv41_kernels_use_kv4(1); printf("kv4 (FP4 compressed pools) on\n"); }
     if (dsv41_engine_init(&e, EN_RANKS, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, max_pos,
                           (const char *const *)argv + 1, 1, &why)) {
         printf("init failed: %s\nENGINE_FAIL\n", why);
@@ -155,6 +177,33 @@ int main(int argc, char **argv) {
     }
     int loaded = 0;
     for (int k = 0; k < K_COUNT; ++k) loaded += e.kern[k].code[0] != NULL;
+    if (seam_push) {   /* the seam family came from the *_push.bin blobs (the code bytes are the push build's) */
+        CHECK(e.kern[K_HC_SEAM].code[0] && e.kern[K_HC_POST].code[0] && e.kern[K_HC_MIX].code[0], "seam push blobs not loaded");
+        printf("seam push blobs loaded: tg1 %d tg2 %d tg16 %d\n", e.kern_tg1[K_HC_SEAM].code[0] != NULL, e.kern_tg2[K_HC_SEAM].code[0] != NULL,
+               e.kern_tg16[K_HC_SEAM].code[0] != NULL);
+    }
+    if (seam_tg16) {   /* the prefill seam (all three seam ids) from *_tg16_push.bin; never without push */
+        CHECK(e.kern_tg16[K_HC_SEAM].code[0] && e.kern_tg16[K_HC_POST].code[0] && e.kern_tg16[K_HC_MIX].code[0] && e.kern_tg16[K_HC_SEAM].lds == PL_SEAM_TG16_LDS,
+              "seam tg16 blob not loaded");
+        CHECK(seam_push, "seam tg16 without push");
+        Dsv41Launch l16 = {0};
+        l16.kernel = K_HC_SEAM; l16.M = PL_SEAM_TG16_MIN_M + 1;
+        Dsv41Launch l96 = l16; l96.M = PL_SEAM_TG16_MIN_M;
+        Dsv41Launch lg = l16; lg.kernel = K_GEMM_M6;
+        CHECK(dsv41_launch_tg16(&l16) && !dsv41_launch_tg16(&l96) && !dsv41_launch_tg16(&lg) && dsv41_seam_groups(1024) == 64, "seam tg16 selection");
+    }
+    if (kv4) {   /* attention and CSA2 of the compressed layers from *_kv4.bin, same LDS and kernargs */
+        CHECK(e.kern_kv4[K_ATTN].code[0] && e.kern_kv4[K_CSA2].code[0] && e.kern_kv4[K_ATTN].lds == dsv41_kernels[K_ATTN].lds &&
+              e.kern_kv4[K_ATTN].code[0] != e.kern[K_ATTN].code[0], "kv4 blobs not loaded");
+        Dsv41Launch a = {0};
+        a.kernel = K_ATTN;
+        int sel = 0, want = 0;
+        for (int L = 0; L < 43; ++L) { a.layer = L; sel += dsv41_launch_kv4(&a); want += L < 40 && dsv41_layer_ratio(L) != 0; }
+        Dsv41Launch g = a; g.kernel = K_GEMM_M6; g.layer = 2;
+        Dsv41Launch c = a; c.kernel = K_CSA2; c.layer = 2;
+        CHECK(sel == want && want == 38 && !dsv41_launch_kv4(&g) && dsv41_launch_kv4(&c), "kv4 selection (%d of %d layers)", sel, want);
+        printf("kv4 blobs loaded: attn + csa2, %d attention layers on FP4\n", sel);
+    } else CHECK(!e.kern_kv4[K_ATTN].code[0] && !e.kern_kv4[K_CSA2].code[0], "kv4 blob loaded with kv4 off");
     printf("kernels loaded %d of %d, arena %.2f MB/rank, device bytes/rank %.1f MB\n", loaded, K_COUNT,
            e.arena.total / 1e6, fake_bytes[0] / 1e6);
     /* arena init */
@@ -165,6 +214,10 @@ int main(int argc, char **argv) {
         int nz = 0;
         for (int i = 0; i < 1024; ++i) nz |= cn[i] != 0;
         CHECK(!nz, "rank %d counters not zero", r);
+        const uint32_t *hp = dsv41_engine_buf(&e, r, B_HC_PART);
+        int bad = 0;
+        for (uint64_t i = 0; i < e.arena.size[B_HC_PART] / 4; ++i) bad |= hp[i] != 0xffffffffu;
+        CHECK(!bad, "rank %d seam part slots not armed", r);
         CHECK(e.bind[r].arena_va[(r + 1) % 4] == (uint64_t)(uintptr_t)e.arena_va[(r + 1) % 4], "peer map");
         CHECK(e.first_coef[r][0] == 1.f && e.first_coef[r][5] == 1.f && e.first_coef[r][1] == 0.f, "first coef");
     }

@@ -15,7 +15,7 @@ static uint64_t pg(uint64_t b) { return (b + 4095) & ~4095ull; }
 uint64_t dsv41_kvmem_bytes(uint32_t full_pages, uint32_t swa_pages, uint32_t slots) {
     uint64_t t = (uint64_t)KM_SWA_LAYERS * (pg(8192ull * swa_pages) + pg(256ull * swa_pages));
     for (int o = 0; o < KM_OWNERS; ++o)
-        t += pg((uint64_t)rpp(o) * 512 * full_pages) + pg((uint64_t)rpp(o) * 16 * full_pages) +
+        t += pg((uint64_t)rpp(o) * dsv41_comp_row_bytes() * full_pages) + pg((uint64_t)rpp(o) * dsv41_comp_sc_bytes() * full_pages) +
              pg((uint64_t)rpp(o) * 64 * full_pages) + pg((uint64_t)rpp(o) * 4 * full_pages) + 2 * pg(2048ull * slots);
     return t;
 }
@@ -44,7 +44,7 @@ int dsv41_kvmem_init(Dsv41KvMem *m, Dsv41Engine *e, Dsv41EngineText *x, uint32_t
         }
         for (int o = 0; o < KM_OWNERS; ++o) {
             const uint64_t n = (uint64_t)rpp(o) * full_pages;
-            m->comp_kv[r][o] = take(g, n * 512, &sum); m->comp_sc[r][o] = take(g, n * 16, &sum);
+            m->comp_kv[r][o] = take(g, n * dsv41_comp_row_bytes(), &sum); m->comp_sc[r][o] = take(g, n * dsv41_comp_sc_bytes(), &sum);
             m->idx_k[r][o] = take(g, n * 64, &sum);   m->idx_ks[r][o] = take(g, n * 4, &sum);
             m->prev_v[r][o] = take(g, 2048ull * slots, &sum); m->prev_g[r][o] = take(g, 2048ull * slots, &sum);
             if (!m->comp_kv[r][o] || !m->comp_sc[r][o] || !m->idx_k[r][o] || !m->idx_ks[r][o] || !m->prev_v[r][o] || !m->prev_g[r][o]) {
@@ -83,8 +83,8 @@ int dsv41_kvmem_init(Dsv41KvMem *m, Dsv41Engine *e, Dsv41EngineText *x, uint32_t
         uint32_t n = 0;
         for (int o = 0; o < KM_OWNERS; ++o) {
             const uint32_t q = rpp(o);
-            m->full[r][n++] = (Dsv41Plane){(uint64_t)(uintptr_t)m->comp_kv[r][o], q * 512, 0};
-            m->full[r][n++] = (Dsv41Plane){(uint64_t)(uintptr_t)m->comp_sc[r][o], q * 16, 0};
+            m->full[r][n++] = (Dsv41Plane){(uint64_t)(uintptr_t)m->comp_kv[r][o], q * dsv41_comp_row_bytes(), 0};
+            m->full[r][n++] = (Dsv41Plane){(uint64_t)(uintptr_t)m->comp_sc[r][o], q * dsv41_comp_sc_bytes(), 0};
             m->full[r][n++] = (Dsv41Plane){(uint64_t)(uintptr_t)m->idx_k[r][o], q * 64, 0};
             m->full[r][n++] = (Dsv41Plane){(uint64_t)(uintptr_t)m->idx_ks[r][o], q * 4, 0};
         }

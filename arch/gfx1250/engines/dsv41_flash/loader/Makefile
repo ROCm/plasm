@@ -8,7 +8,7 @@ ROOT_AGY = ..
 E24A_DIR = $(ROOT_AGY)/e24a
 E24B_DIR = $(ROOT_AGY)/e24b
 MOE_DIR  = $(ROOT_AGY)/kernels
-CDE_PLAN ?= ../plan
+CDE_PLAN ?= ../host/plan
 CDX_E    ?= ..
 
 INC_LOADER = -I. -I$(ROOT_AGY) -I$(E24B_DIR) -I$(E24A_DIR) -I$(MOE_DIR) -I$(CDE_PLAN) -I$(CDX_E)
@@ -16,7 +16,7 @@ CFLAGS     = -O2 -std=c11 -Wall -Wextra -Werror $(INC_LOADER)
 FREE_FLAGS = -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin \
              -I$(CDE_PLAN) -I$(E24A_DIR) -I$(MOE_DIR) -I$(CDX_E) -I$(E24B_DIR)
 
-LOADER_OBJS = dsv41_model_loader.o dsv41_weights.o dsv41_engram_host.o
+LOADER_OBJS = dsv41_model_loader.o gu_pack.o dn_pack.o dsv41_weights.o dsv41_engram_host.o
 PLAN_OBJS   = plan_step.o plan_kargs.o cdx_draft_bind.o cdx_index.o cdx_index_plan.o cdx_compression.o
 MOE_REF_OBJ = dsv41_moe_dispatch.o
 
@@ -26,7 +26,7 @@ BWRAP_CPU_ONLY = bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- tas
 
 all: libdsv41_model_loader.a test_dsv41_model_loader test_loader_real_math
 
-dsv41_model_loader.o: dsv41_model_loader.c dsv41_model_loader.h $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h $(E24B_DIR)/dsv41_engram_abi.h
+dsv41_model_loader.o: dsv41_model_loader.c dsv41_model_loader.h dense_plane_pack.h $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h $(E24B_DIR)/dsv41_engram_abi.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 dsv41_weights.o: $(ROOT_AGY)/dsv41_weights.c $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h

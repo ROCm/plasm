@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Stable byte-radix selection for 16-token Plasm pages. The 8192-way tree
-// follows the execution pattern in ATOM v4.1 mono/gfx1250/kernels/topk.py.
+// Stable byte-radix selection for 16-token Plasm pages with an 8192-way tree.
 // Each task consumes a single ordered row. There is no inter-group wait.
 #include "../dsv41_select.h"
 
@@ -136,17 +135,81 @@ extern "C" GROUP void k_dsv41_select(const Dsv41SelectTask DSV41_GLOBAL *tasks,U
         keys[i]=row+i<count?key:0;
     }
     U prefix=0, prefix_mask=0, need=a.k;
+#ifndef DSV41_SELECT_WIDE
+    #pragma unroll
+    for(U w=0;w<8;w++)local.histogram[w][tid]=0;
+    sync_threads();
+    // The first four scores only estimate a magnitude. Move the
+    // exponent window with the input to avoid a fixed-scale assumption.
+    U pivot=0;
+    #pragma unroll
+    for(U t=0;t<4;t++){
+        U m=a.scores[base+t]&0x7fffffffu;
+        pivot=m>pivot?m:pivot;
+    }
+    pivot>>=18;
+    U start=least(8064u,pivot>80?pivot-80:0u);
+    // 8192 splits the ordered key space by sign. The negative
+    // window mirrors the positive window.
+    U positive=8192u+start,negative=8064u-start;
+    // Preserve order on both sides of zero, saturating the tails
+    // independently. A saturated bin triggers a full radix restart.
+    #pragma unroll
+    for(U i=0;i<32;i++){
+        U hi=keys[i]>>18;
+        U side=(keys[i]>>31)*128;
+        U origin=side ? positive : negative;
+        U bucket=side+least(127u,hi>origin?hi-origin:0u);
+        if(row+i<count) bump(local.histogram[tid>>5][255-bucket]);
+    }
+    sync_threads();
+    {
+        U size=0;
+        {
+            #pragma unroll
+            for(U w=0;w<WAVES;w++){
+                size+=local.histogram[w][tid];
+                // The reader is the sole owner of these bins after the
+                // preceding barrier. Clear before the scan barrier.
+                local.histogram[w][tid]=0;
+            }
+        }
+        U initial_prior=before(local,size,tid);
+        if(initial_prior<need && need<=initial_prior+size){
+            U b=255-tid;
+            local.prefix=((b>=128 ? positive : negative)+(b&127))<<18;
+            // When the entire bucket is required, its lower bound is
+            // sufficient. All exact ties at that bound must be kept.
+            local.need=need==initial_prior+size?~0u:need-initial_prior;
+        }
+        sync_threads();
+        prefix=local.prefix;
+        need=local.need;
+#ifndef DSV41_TEST_CPU
+        // All waves observe the same unique winner after the barrier.
+        need=__builtin_amdgcn_readfirstlane(need);
+#endif
+    }
+    U bin=(prefix>>18)-((prefix>>31)?positive:negative);
+#ifndef DSV41_TEST_CPU
+    bin=__builtin_amdgcn_readfirstlane(bin);
+#endif
+    bool edge=bin==0 || bin==127;
+    if(edge){prefix=0;need=a.k;} else prefix_mask=0xfffc0000u;
+    // An interior bucket fixes bits 31..18. Next use bits 17..10,
+    // 9..2, then 7..0. The six overlapping bits are already fixed.
+    if(need!=~0u){
+    #pragma clang loop unroll(disable)
+    for(U pass=edge?0:1;pass<4;pass++){
+        U bit=(edge || pass==3)?24-8*pass:18-8*pass;
+#else
     #pragma clang loop unroll(disable)
     for(U pass=0;pass<4;pass++){
         U bit=24-8*pass;
-#ifdef DSV41_SELECT_WIDE
         #pragma unroll
         for(U w=0;w<8;w++)local.histogram[2*w+tid/256][tid%256]=0;
-#else
-        #pragma unroll
-        for(U w=0;w<8;w++)local.histogram[w][tid]=0;
-#endif
         sync_threads();
+#endif
         #pragma unroll
         for(U i=0;i<32;i++){
             U key=keys[i];
@@ -160,18 +223,39 @@ extern "C" GROUP void k_dsv41_select(const Dsv41SelectTask DSV41_GLOBAL *tasks,U
 #endif
         {
             #pragma unroll
-            for(U w=0;w<WAVES;w++) size+=local.histogram[w][tid];
+            for(U w=0;w<WAVES;w++){
+                size+=local.histogram[w][tid];
+#ifndef DSV41_SELECT_WIDE
+                // Only this reader owns bin tid after the preceding barrier.
+                // Finish the clears before the scan barrier.
+                if(pass<3) local.histogram[w][tid]=0;
+#endif
+            }
         }
         U prior=before(local,size,tid);
         if(prior<need && need<=prior+size){
             local.prefix=prefix|((255-tid)<<bit);
+#ifdef DSV41_SELECT_WIDE
             local.need=need-prior;
+#else
+            // If this whole bucket wins, accept all ties at its lower bound.
+            local.need=need==prior+size?~0u:need-prior;
+#endif
         }
         sync_threads();
         prefix=local.prefix;
         need=local.need;
+#ifndef DSV41_SELECT_WIDE
+#ifndef DSV41_TEST_CPU
+        need=__builtin_amdgcn_readfirstlane(need);
+#endif
+        if(need==~0u) break;
+#endif
         prefix_mask|=255u<<bit;
     }
+#ifndef DSV41_SELECT_WIDE
+    }
+#endif
     U greater=0,equal=0;
     #pragma unroll
     for(U i=0;i<32;i++){

@@ -51,7 +51,7 @@ static int index_expand(const Dsv41Plan *src,Dsv41Plan *dst,const Dsv41IndexBoun
             *a=*l;
             /* First token, ratio 2: prefix_ptr is all zeros and the mapped
              * list has no producer or reader in this phase. */
-            if (k==K_ATTN && dsv41_layer_ratio(l->layer)==2 && !v->plans[0].size.prefix) {
+            if ((k==K_ATTN || k==K_ATTN_INV) && dsv41_layer_ratio(l->layer)==2 && !v->plans[0].size.prefix) {
                 unsigned n=0;
                 for (int j=0;j<l->n_rd;j++) if (l->rd[j]!=B_TOPK) a->rd[n++]=l->rd[j];
                 a->n_rd=(uint16_t)n;

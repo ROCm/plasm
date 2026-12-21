@@ -34,7 +34,13 @@ MOE_BINS := \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh.bin \
 	$(BUILD)/k_dsv41_moe_gu_w4a8_sh_pipe.bin \
 	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_pipe.bin \
-	$(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4.bin
+	$(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_tile.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4_tile.bin \
+	$(BUILD)/k_dsv41_moe_gu_w4a8_big_tile.bin \
+	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_tile.bin \
+	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_tile.bin \
+	$(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin
 
 MOE_CASES_DIR := $(BUILD)/moe_cases
 MOE_CASE_BINS := \
@@ -118,6 +124,24 @@ $(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_pipe.bin: kernels/k_dsv41_moe_dn_w4a8.asm k
 
 $(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4.bin: kernels/k_dsv41_moe_gu_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
 	$(NASM_301) $(KFLAGS) -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_K4=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_K4_FAST=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_gu_w4a8_tile.bin: kernels/k_dsv41_moe_gu_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_W13_TILE=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_gu_w4a8_sh_k4_tile.bin: kernels/k_dsv41_moe_gu_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_K4=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_K4_FAST=1 -DDSV41_MOE_W13_TILE=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_gu_w4a8_big_tile.bin: kernels/k_dsv41_moe_gu_w4a8_big_tile.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_dn_w4a8_k640_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_W2_TILE=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_dn_w4a8_k640_sh_tile.bin: kernels/k_dsv41_moe_dn_w4a8.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_DN_K640=1 -DDSV41_MOE_PIPE=1 -DDSV41_MOE_CACHED=1 -DDSV41_MOE_DN_FAST=1 -DDSV41_MOE_SHARED_FP8=1 -DDSV41_MOE_SH_FIRST=1 -DDSV41_MOE_W2_TILE=1 -DDSV41_MOE_DN_NOWB=1 $< -o $@
+
+$(BUILD)/k_dsv41_moe_dn_w4a8_k640_big_tile.bin: kernels/k_dsv41_moe_dn_w4a8_k640_big_tile.asm kernels/dsv41_w4a8_isa.inc kernels/dsv41_moe_abi.inc | $(BUILD)
+	$(NASM_301) $(KFLAGS) -DDSV41_MOE_CACHED=1 $< -o $@
 
 # Verify dsv41_consts.inc & all 8 W4A8 MoE kernels assemble cleanly & byte-identically under BOTH NASM 2.16.03 and NASM 3.01
 nasm-check: dsv41_consts.inc tests/check_consts.asm $(MOE_BINS) | $(BUILD)

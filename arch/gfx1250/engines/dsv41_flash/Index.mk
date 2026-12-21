@@ -47,7 +47,7 @@ $(BUILD)/$(S).co: $(BUILD)/$(S).o
 	$(LLVM_BIN)/ld.lld -shared $< -o $@
 
 $(BUILD)/$(S).bin: $(BUILD)/$(S).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
-	python3 -B $(TESTS)/check_select_barriers.py $< --objdump $(LLVM_BIN)/llvm-objdump
+	python3 -B $(TESTS)/check_select_barriers.py $< --count 8 --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S) $(BUILD)/$(S).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
 
 select-check: select

@@ -10,7 +10,7 @@
 //
 // Silicon safety invariants:
 //   - Every workgroup barrier uses explicit release/acquire workgroup fences
-//     so s_wait_dscnt 0 precedes every s_barrier_signal.
+//     so a zero DS count wait precedes every s_barrier_signal.
 //   - Zero scratch memory (private_segment_fixed_size == 0).
 //   - Zero function calls (no s_call / s_swappc).
 //   - Zero 0xFF UE8M0 scales (active blocks use unified 1e-4f amax floor ->
@@ -98,8 +98,7 @@ E24A_DEV float apply_gptj_rope_block(float y, int blk_idx, int lane, const float
 }
 
 // 1x32 MXFP8 quantizer (E4M3FN + UE8M0, NEVER 0xFF):
-//   - Unified active-block floor (matches ref/inference/kernel.py act_quant,
-//     @cde hc_seam, @cdx E1 golden_math.py, DSpark):
+//   - Unified active-block floor for all quantizers.
 //       v = max(amax, 1e-4f) / 448.0f  (all-zero active block -> code 105 + 0x00)
 //       e = ((bits(v) >> 23) & 0xFF) + ((bits(v) & 0x7FFFFF) != 0)
 //       code = clamp(e, 1, 254)
@@ -122,6 +121,144 @@ E24A_DEV void quant_wave32_store(float val, uint8_t* dst_fp8, uint8_t* dst_sc, i
     }
 }
 
+// Each group of eight lanes quantizes one 32-element block, four values per lane.
+E24A_DEV float4 ld_f32x4(const float* p) {
+    float4 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+E24A_DEV void st_f32x4(float* p, float4 v) {
+    __builtin_memcpy(p, &v, sizeof(v));
+}
+
+E24A_DEV uint2 ld_bf16x4_raw(const uint16_t* p) {
+    uint2 v;
+    __builtin_memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+E24A_DEV float4 unpack_bf16x4(uint2 pk) {
+    float4 r;
+    r.x = __builtin_bit_cast(float, (pk.x & 0xFFFFu) << 16);
+    r.y = __builtin_bit_cast(float, pk.x & 0xFFFF0000u);
+    r.z = __builtin_bit_cast(float, (pk.y & 0xFFFFu) << 16);
+    r.w = __builtin_bit_cast(float, pk.y & 0xFFFF0000u);
+    return r;
+}
+
+E24A_DEV float dpp_xor1_f32(float v) {
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    uint32_t r = __builtin_amdgcn_mov_dpp(u, 0xB1, 0xF, 0xF, true);
+    return __builtin_bit_cast(float, r);
+}
+
+E24A_DEV float dpp_xor2_f32(float v) {
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    uint32_t r = __builtin_amdgcn_mov_dpp(u, 0x4E, 0xF, 0xF, true);
+    return __builtin_bit_cast(float, r);
+}
+
+E24A_DEV float dpp_xor4_f32(float v) {
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    // dpp8:[4,5,6,7,0,1,2,3] swaps halves inside each 8-lane subgroup
+    constexpr unsigned sel = 4u | (5u << 3) | (6u << 6) | (7u << 9) |
+                             (0u << 12) | (1u << 15) | (2u << 18) | (3u << 21);
+    uint32_t r = __builtin_amdgcn_mov_dpp8(u, sel);
+    return __builtin_bit_cast(float, r);
+}
+
+// Pure VALU/SALU wave32 sum (0 ds_bpermute, 0 s_wait_dscnt)
+E24A_DEV float wave_sum_f32_fast(float v) {
+    v += dpp_xor1_f32(v);
+    v += dpp_xor2_f32(v);
+    v += dpp_xor4_f32(v);
+    uint32_t u = __builtin_bit_cast(uint32_t, v);
+    float s0 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(u, 0));
+    float s1 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(u, 8));
+    float s2 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(u, 16));
+    float s3 = __builtin_bit_cast(float, __builtin_amdgcn_readlane(u, 24));
+    return (s0 + s1) + (s2 + s3);
+}
+
+// Quantize 4 consecutive elements per lane across 8-lane subgroups (4 blocks/wave = 128 elems):
+// Returns packed 4 FP8 bytes in uint32_t and sets out_code to the subgroup's UE8M0 code.
+E24A_DEV uint32_t quant_subgroup8_pack4(float4 y, uint32_t& out_code) {
+    float m = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+    m = fmaxf(m, dpp_xor1_f32(m));
+    m = fmaxf(m, dpp_xor2_f32(m));
+    m = fmaxf(m, dpp_xor4_f32(m));
+    const float a = fmaxf(m, DSV41_E24A_MXFP8_AMAX_FLOOR_F32);
+    const uint32_t bits = __builtin_bit_cast(uint32_t, a);
+    // Exact ceil(log2(a / 448.0f)) + 127: 448 = 1.75 * 2^8, mant(1.75) = 0x600000
+    // For finite a >= 1e-4f, ((bits + 0x1fffff) >> 23) - 8 equals (bits - 0x03e00001) >> 23.
+    const uint32_t code = (bits >= 0x7F800000u) ? 254u : ((bits - 0x03E00001u) >> 23);
+    const uint32_t inv_bits = (code == 254u) ? 0x00400000u : ((254u - code) << 23);
+    const float inv = __builtin_bit_cast(float, inv_bits);
+
+    const float s0 = fminf(fmaxf(y.x * inv, -448.0f), 448.0f);
+    const float s1 = fminf(fmaxf(y.y * inv, -448.0f), 448.0f);
+    const float s2 = fminf(fmaxf(y.z * inv, -448.0f), 448.0f);
+    const float s3 = fminf(fmaxf(y.w * inv, -448.0f), 448.0f);
+
+    uint32_t pk = __builtin_amdgcn_cvt_pk_fp8_f32(s0, s1, 0u, false);
+    pk = __builtin_amdgcn_cvt_pk_fp8_f32(s2, s3, pk, true);
+    out_code = code;
+    return pk;
+}
+
+E24A_DEV void store_wave4_mxfp8(
+    float4 y,
+    uint32_t* __restrict__ dst_fp8_u32,
+    uint32_t* __restrict__ dst_sc_u32,
+    int lane
+) {
+    uint32_t code;
+    const uint32_t pk = quant_subgroup8_pack4(y, code);
+    dst_fp8_u32[lane] = pk;
+    const uint32_t c0 = __builtin_amdgcn_readlane(code, 0);
+    const uint32_t c1 = __builtin_amdgcn_readlane(code, 8);
+    const uint32_t c2 = __builtin_amdgcn_readlane(code, 16);
+    const uint32_t c3 = __builtin_amdgcn_readlane(code, 24);
+    if (lane == 0) {
+        *dst_sc_u32 = (c0 & 0xFFu) | ((c1 & 0xFFu) << 8) | ((c2 & 0xFFu) << 16) | ((c3 & 0xFFu) << 24);
+    }
+}
+
+// In-register GPT-J RoPE on 2 consecutive (even, odd) pairs held by a single lane.
+E24A_DEV float4 apply_gptj_rope_2pairs(float4 y, float4 cs) {
+    float4 r;
+    r.x = bfr(y.x * cs.x - y.y * cs.y);
+    r.y = bfr(y.x * cs.y + y.y * cs.x);
+    r.z = bfr(y.z * cs.z - y.w * cs.w);
+    r.w = bfr(y.z * cs.w + y.w * cs.z);
+    return r;
+}
+
+// Clamped SwiGLU uses one expf(-|gc|) and a reciprocal of 1 + expf(-|gc|).
+E24A_DEV float swiglu_elem_fast(float g, float u, float lim) {
+    const float gc = fminf(g, lim);
+    const float uc = fminf(fmaxf(u, -lim), lim);
+    const float a = fabsf(gc);
+    const float e = expf(-a);
+    const float d = 1.0f + e;
+    const float num = (gc >= 0.0f) ? 1.0f : e;
+    // Refine the reciprocal once for d in [1, 2].
+    const float r0 = __builtin_amdgcn_rcpf(d);
+    const float q0 = num * r0;
+    const float sig = fmaf(fmaf(-d, q0, num), r0, q0);
+    return bfr((gc * sig) * uc);
+}
+
+E24A_DEV float4 swiglu_vec4(float4 g, float4 u, float lim) {
+    float4 r;
+    r.x = swiglu_elem_fast(g.x, u.x, lim);
+    r.y = swiglu_elem_fast(g.y, u.y, lim);
+    r.z = swiglu_elem_fast(g.z, u.z, lim);
+    r.w = swiglu_elem_fast(g.w, u.w, lim);
+    return r;
+}
+
 // ============================================================================
 // 1. k_dsv41_dual_qkv_prep
 //    grid_x = 2 * M, block_x = 128 (4 waves x 32 lanes)
@@ -140,88 +277,155 @@ void k_dsv41_dual_qkv_prep(Dsv41DualQkvPrepArgs a) {
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
     const uint32_t ld_in = a.ld_in ? a.ld_in : DSV41_E24A_QKV_A_DIM;
     const bool zero_src = ((a.flags & DSV41_E24A_FLAG_ZERO_SRC) != 0u) && (a.in_bf16 == 0u);
-    float* wqkv_f32 = const_cast<float*>(reinterpret_cast<const float*>(a.wqkv_a_out));
 
     if (wg < a.M) {
-        // Branch A: q_lora [0:1280] (40 blocks = 10 blocks/wave)
+        // Branch A: q_lora [0:1280] = 10 wave-groups of 128 elems
+        // Wave w owns groups: g0 = w, g1 = w + 4, and (if w < 2) g2 = w + 8
         const uint32_t m = wg;
         const size_t row_off = (size_t)m * ld_in;
+        const uint32_t g0 = (uint32_t)wave;
+        const uint32_t g1 = (uint32_t)wave + 4u;
+        const uint32_t g2 = (uint32_t)wave + 8u;
+        const uint32_t idx0 = (g0 << 5) + (uint32_t)lane;
+        const uint32_t idx1 = (g1 << 5) + (uint32_t)lane;
+        const uint32_t idx2 = (g2 << 5) + (uint32_t)lane;
 
-        float local_sq = 0.0f;
-#pragma unroll 2
-        for (int k = 0; k < 10; ++k) {
-            const uint32_t b = (uint32_t)(wave + (k << 2));
-            const uint32_t d = (b << 5) + (uint32_t)lane;
-            const float x = load_elem(a.wqkv_a_out, row_off + d, a.in_bf16);
-            local_sq += x * x;
+        float4 x0, x1, x2;
+        float* in_f32 = const_cast<float*>(reinterpret_cast<const float*>(a.wqkv_a_out) + row_off);
+        if (a.in_bf16 == 0u) {
+            x0 = ld_f32x4(in_f32 + (idx0 << 2));
+            x1 = ld_f32x4(in_f32 + (idx1 << 2));
+            if (wave < 2) x2 = ld_f32x4(in_f32 + (idx2 << 2));
+        } else {
+            const uint16_t* __restrict__ in_bf16 = reinterpret_cast<const uint16_t*>(a.wqkv_a_out) + row_off;
+            const uint2 p0 = ld_bf16x4_raw(in_bf16 + (idx0 << 2));
+            const uint2 p1 = ld_bf16x4_raw(in_bf16 + (idx1 << 2));
+            uint2 p2 = {0u, 0u};
+            if (wave < 2) p2 = ld_bf16x4_raw(in_bf16 + (idx2 << 2));
+            x0 = unpack_bf16x4(p0);
+            x1 = unpack_bf16x4(p1);
+            if (wave < 2) x2 = unpack_bf16x4(p2);
         }
-        const float w_sq = wave_sum_f32(local_sq, lane);
+
+        // Consume the input values before clearing the source.
+        float local_sq = (x0.x * x0.x + x0.y * x0.y) + (x0.z * x0.z + x0.w * x0.w);
+        local_sq += (x1.x * x1.x + x1.y * x1.y) + (x1.z * x1.z + x1.w * x1.w);
+        if (wave < 2) {
+            local_sq += (x2.x * x2.x + x2.y * x2.y) + (x2.z * x2.z + x2.w * x2.w);
+        }
+
+        if (zero_src) {
+            const float4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            st_f32x4(in_f32 + (idx0 << 2), z4);
+            st_f32x4(in_f32 + (idx1 << 2), z4);
+            if (wave < 2) st_f32x4(in_f32 + (idx2 << 2), z4);
+        }
+
+        const float w_sq = wave_sum_f32_fast(local_sq);
         if (lane == 0) sm[wave] = w_sq;
         wg_barrier();
+
+        // Issue q_norm_w loads right after barrier to overlap with inv_rms sqrt+div,
+        // without keeping weights live across the barrier.
+        const uint16_t* __restrict__ qw_bf = a.q_norm_w;
+        const uint2 wp0 = ld_bf16x4_raw(qw_bf + (idx0 << 2));
+        const uint2 wp1 = ld_bf16x4_raw(qw_bf + (idx1 << 2));
+        uint2 wp2 = {0u, 0u};
+        if (wave < 2) wp2 = ld_bf16x4_raw(qw_bf + (idx2 << 2));
 
         const float tot_sq = (sm[0] + sm[1]) + (sm[2] + sm[3]);
         const float inv_rms = 1.0f / sqrtf(tot_sq * (1.0f / 1280.0f) + DSV41_E24A_RMS_EPS_F32);
 
-        uint8_t* dst_x  = a.qr_x  + (size_t)m * 1280u;
-        uint8_t* dst_xs = a.qr_xs + (size_t)m * 40u;
+        uint32_t* __restrict__ dst_x  = reinterpret_cast<uint32_t*>(a.qr_x  + (size_t)m * 1280u);
+        uint32_t* __restrict__ dst_xs = reinterpret_cast<uint32_t*>(a.qr_xs + (size_t)m * 40u);
 
-#pragma unroll 2
-        for (int k = 0; k < 10; ++k) {
-            const uint32_t b = (uint32_t)(wave + (k << 2));
-            const uint32_t d = (b << 5) + (uint32_t)lane;
-            const float x = load_elem(a.wqkv_a_out, row_off + d, a.in_bf16);
-            const float w = bf2f(a.q_norm_w[d]);
-            const float y = bfr((x * inv_rms) * w);
-            quant_wave32_store(y, dst_x + (b << 5), dst_xs + b, lane);
-            if (zero_src) {
-                wqkv_f32[row_off + d] = 0.0f;
-            }
+        {
+            const float4 w0 = unpack_bf16x4(wp0);
+            float4 y0;
+            y0.x = bfr((x0.x * inv_rms) * w0.x);
+            y0.y = bfr((x0.y * inv_rms) * w0.y);
+            y0.z = bfr((x0.z * inv_rms) * w0.z);
+            y0.w = bfr((x0.w * inv_rms) * w0.w);
+            store_wave4_mxfp8(y0, dst_x + (g0 << 5), dst_xs + g0, lane);
+        }
+        {
+            const float4 w1 = unpack_bf16x4(wp1);
+            float4 y1;
+            y1.x = bfr((x1.x * inv_rms) * w1.x);
+            y1.y = bfr((x1.y * inv_rms) * w1.y);
+            y1.z = bfr((x1.z * inv_rms) * w1.z);
+            y1.w = bfr((x1.w * inv_rms) * w1.w);
+            store_wave4_mxfp8(y1, dst_x + (g1 << 5), dst_xs + g1, lane);
+        }
+        if (wave < 2) {
+            const float4 w2 = unpack_bf16x4(wp2);
+            float4 y2;
+            y2.x = bfr((x2.x * inv_rms) * w2.x);
+            y2.y = bfr((x2.y * inv_rms) * w2.y);
+            y2.z = bfr((x2.z * inv_rms) * w2.z);
+            y2.w = bfr((x2.w * inv_rms) * w2.w);
+            store_wave4_mxfp8(y2, dst_x + (g2 << 5), dst_xs + g2, lane);
         }
     } else {
-        // Branch B: kv_pre [1280:1792] (16 blocks = 4 blocks/wave)
+        // Four waves each cover 128 elements of kv_pre[1280:1792].
         const uint32_t m = wg - a.M;
         const size_t row_off = (size_t)m * ld_in + 1280u;
 
-        float xv[4];
-        float local_sq = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const uint32_t b = (uint32_t)(wave + (k << 2));
-            const uint32_t d = (b << 5) + (uint32_t)lane;
-            const float x = load_elem(a.wqkv_a_out, row_off + d, a.in_bf16);
-            xv[k] = x;
-            local_sq += x * x;
+        // Read the position and physical row before storing the output.
+        const uint32_t* __restrict__ pos_p = a.pos;
+        const uint32_t* __restrict__ pids_p = a.swa_pids;
+        const uint32_t pos_m = pos_p[m];
+        const uint32_t phys_row = (a.flags & DSV41_E24A_FLAG_DIRECT_PHYS_ROW)
+                                      ? pids_p[m]
+                                      : (pids_p[pos_m >> 4] * 16u + (pos_m & 15u));
+
+        float4 xv;
+        float* in_f32 = const_cast<float*>(reinterpret_cast<const float*>(a.wqkv_a_out) + row_off);
+        if (a.in_bf16 == 0u) {
+            xv = ld_f32x4(in_f32 + (tid << 2));
+        } else {
+            const uint16_t* __restrict__ in_bf16 = reinterpret_cast<const uint16_t*>(a.wqkv_a_out) + row_off;
+            xv = unpack_bf16x4(ld_bf16x4_raw(in_bf16 + (tid << 2)));
         }
-        const float w_sq = wave_sum_f32(local_sq, lane);
+
+        // Overlap the kv_norm_w load with the RMS reduction and barrier.
+        const uint2 wp = ld_bf16x4_raw(a.kv_norm_w + (tid << 2));
+
+        // Consume the input values before clearing the source.
+        const float local_sq = (xv.x * xv.x + xv.y * xv.y) + (xv.z * xv.z + xv.w * xv.w);
+        if (zero_src) {
+            const float4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            st_f32x4(in_f32 + (tid << 2), z4);
+        }
+        const float w_sq = wave_sum_f32_fast(local_sq);
         if (lane == 0) sm[wave] = w_sq;
         wg_barrier();
 
         const float tot_sq = (sm[0] + sm[1]) + (sm[2] + sm[3]);
         const float inv_rms = 1.0f / sqrtf(tot_sq * (1.0f / 512.0f) + DSV41_E24A_RMS_EPS_F32);
 
-        const uint32_t pos_m = a.pos[m];
-        const float* rot_row = a.rot + (size_t)pos_m * 64u;
-        const uint32_t phys_row = (a.flags & DSV41_E24A_FLAG_DIRECT_PHYS_ROW)
-                                      ? a.swa_pids[m]
-                                      : (a.swa_pids[pos_m >> 4] * 16u + (pos_m & 15u));
+        const float4 w = unpack_bf16x4(wp);
+        float4 y;
+        y.x = bfr((xv.x * inv_rms) * w.x);
+        y.y = bfr((xv.y * inv_rms) * w.y);
+        y.z = bfr((xv.z * inv_rms) * w.z);
+        y.w = bfr((xv.w * inv_rms) * w.w);
 
-        uint8_t* dst_kv = a.swa_kv_ptr    + (size_t)phys_row * 512u;
-        uint8_t* dst_sc = a.swa_kv_sc_ptr + (size_t)phys_row * 16u;
-
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int b = wave + (k << 2);
-            const uint32_t d = (uint32_t)(b << 5) + (uint32_t)lane;
-            const float w = bf2f(a.kv_norm_w[d]);
-            float y = bfr((xv[k] * inv_rms) * w);
-            if (b >= 14) {
-                y = apply_gptj_rope_block(y, b, lane, rot_row, false);
-            }
-            quant_wave32_store(y, dst_kv + (b << 5), dst_sc + b, lane);
-            if (zero_src) {
-                wqkv_f32[row_off + d] = 0.0f;
+        // Only wave 3 lanes 16..31 cover trailing RoPE dims [448:512]
+        if (wave == 3) {
+            const float* __restrict__ rot_row = a.rot + (size_t)pos_m * 64u;
+            if (lane >= 16) {
+                const float4 cs = ld_f32x4(rot_row + ((lane - 16) << 2));
+                y = apply_gptj_rope_2pairs(y, cs);
             }
         }
+
+        uint32_t* __restrict__ dst_kv =
+            reinterpret_cast<uint32_t*>(a.swa_kv_ptr + (size_t)phys_row * 512u) + (wave << 5);
+        uint32_t* __restrict__ dst_sc =
+            reinterpret_cast<uint32_t*>(a.swa_kv_sc_ptr + (size_t)phys_row * 16u) + wave;
+
+        store_wave4_mxfp8(y, dst_kv, dst_sc, lane);
     }
 }
 
@@ -376,40 +580,73 @@ void k_dsv41_csa2_compress(Dsv41Csa2CompressArgs a) {
 //    -> 1x32 MXFP8 token-major wo_a_x [M, 2, 4096] + wo_a_xs [M, 2, 128].
 //    Zero LDS, zero barriers.
 // ============================================================================
+// Each lane owns a quartet. Only the last 16 lanes of wave 3 rotate pairs.
+// Keep both BF16 rounding points and disable contraction for the rotation.
+struct InvQuartet { float x[4]; };
+
+E24A_DEV InvQuartet inv_unpack(const Dsv41InvRopePackArgs& a, uint32_t m,
+                              uint32_t h, uint32_t heads, uint32_t t) {
+    InvQuartet v;
+    const size_t off = size_t(m) * (a.ld_in_m ? a.ld_in_m : heads * 512u) + h * 512u + t * 4u;
+    if (a.in_f32) {
+        __builtin_memcpy(v.x, static_cast<const float*>(a.attn_out) + off, 16);
+#pragma unroll
+        for (int i = 0; i < 4; i++) v.x[i] = bfr(v.x[i]);
+    } else {
+        uint16_t raw[4];
+        __builtin_memcpy(raw, static_cast<const uint16_t*>(a.attn_out) + off, 8);
+#pragma unroll
+        for (int i = 0; i < 4; i++) v.x[i] = bf2f(raw[i]);
+    }
+    if (t >= 112u) {
+        const float* p = a.rot + size_t(a.pos[m]) * 64 + (t - 112u) * 4;
+#pragma unroll
+        for (int i = 0; i < 4; i += 2) {
+            float x = v.x[i], y = v.x[i + 1], c = p[i], s = p[i + 1];
+            v.x[i] = bfr(x * c + y * s);
+            v.x[i + 1] = bfr(-x * s + y * c);
+        }
+    }
+    return v;
+}
+
+E24A_DEV uint32_t inv_pack4(InvQuartet v, uint32_t code) {
+    float inv = __builtin_bit_cast(float, (254u - code) << 23);
+#pragma unroll
+    for (int i = 0; i < 4; i++) v.x[i] *= inv;
+    uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v.x[0], v.x[1], 0u, false);
+    return __builtin_amdgcn_cvt_pk_fp8_f32(v.x[2], v.x[3], lo, true);
+}
+
+E24A_DEV void inv_output(const Dsv41InvRopePackArgs& a, uint32_t m, uint32_t h, uint32_t t,
+                         InvQuartet v, float hi) {
+    // 448 = 1.75 * 2^8. Carry only above 1.75 and keep the active scale floor at 105.
+    uint32_t e = (__builtin_bit_cast(uint32_t, hi) + 0x1fffffu) >> 23;
+    uint32_t code = (e < 113u ? 113u : e) - 8u;
+    size_t q = size_t(m) * 8192 + h * 512 + t * 4;
+    uint32_t packed = inv_pack4(v, code);
+    __builtin_memcpy(a.wo_a_x + q, &packed, 4);
+    if ((t & 7) == 0) a.wo_a_xs[q / 32] = uint8_t(code);
+}
+
+template<int I> E24A_DEV float inv_pair_max(float x) {
+    uint32_t v = __builtin_amdgcn_mov_dpp(__builtin_bit_cast(uint32_t, x), 0x160 + I, 15, 15, false);
+    return fmaxf(x, __builtin_bit_cast(float, v));
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void k_dsv41_inv_rope_pack(Dsv41InvRopePackArgs a) {
-    const uint32_t H = a.H ? a.H : DSV41_E24A_TP4_HEADS;
-    const uint32_t wg = blockIdx.x;
-    if (wg >= a.M * H) return;
-
-    const uint32_t m = wg / H;
-    const uint32_t h = wg - m * H;
-    const int tid = threadIdx.x;
-    const int lane = tid & 31;
-    const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
-
-    const uint32_t ld_in_m = a.ld_in_m ? a.ld_in_m : (H * 512u);
-    const size_t in_base = (size_t)m * ld_in_m + (size_t)h * 512u;
-    const uint32_t pos_m = a.pos[m];
-    const float* rot_row = a.rot + (size_t)pos_m * 64u;
-
-    // h = 0..7 -> g = 0, h = 8..15 -> g = 1; token-major [M, 2, 4096]
-    const uint32_t g = h >> 3;
-    const uint32_t hg = h & 7u;
-    uint8_t* dst_x  = a.wo_a_x  + ((size_t)m * 2u + g) * 4096u + (size_t)hg * 512u;
-    uint8_t* dst_xs = a.wo_a_xs + ((size_t)m * 2u + g) * 128u  + (size_t)hg * 16u;
-
-#pragma unroll
-    for (int k = 0; k < 4; ++k) {
-        const int b = wave + (k << 2);
-        const uint32_t d = (uint32_t)(b << 5) + (uint32_t)lane;
-        float y = load_elem(a.attn_out, in_base + d, a.in_f32 ? 0u : 1u);
-        if (a.in_f32) y = bfr(y);
-        if (b >= 14) {
-            y = apply_gptj_rope_block(y, b, lane, rot_row, true);
-        }
-        quant_wave32_store(y, dst_x + (b << 5), dst_xs + b, lane);
+    uint32_t heads = a.H ? a.H : 16, idx = blockIdx.x;
+    if (idx >= a.M * heads) return;
+    uint32_t m = idx >> 4, h = idx & 15u, t = threadIdx.x;
+    if (heads != 16) {
+        m = idx / heads;
+        h = idx - m * heads;
     }
+    InvQuartet v = inv_unpack(a, m, h, heads, t);
+    float hi = fmaxf(fmaxf(fabsf(v.x[0]), fabsf(v.x[1])), fmaxf(fabsf(v.x[2]), fabsf(v.x[3])));
+    hi = inv_pair_max<4>(inv_pair_max<2>(inv_pair_max<1>(hi)));
+    inv_output(a, m, h, t, v, hi);
 }
 
 // ============================================================================
@@ -431,46 +668,83 @@ void k_dsv41_shared_swiglu_pad(Dsv41SharedSwigluPadArgs a) {
     const uint32_t ld_in = a.ld_in ? a.ld_in : 1152u;
     const uint32_t up_off = a.up_offset ? a.up_offset : 576u;
     const float lim = (a.swiglu_limit > 0.0f) ? a.swiglu_limit : DSV41_E24A_SWIGLU_LIMIT_F32;
-
     const size_t row_in = (size_t)m * ld_in;
-    uint8_t* dst_fp8 = a.out_fp8 + (size_t)m * 640u;
-    uint8_t* dst_sc  = a.out_sc  + (size_t)m * 20u;
-    const bool zero_src = ((a.flags & DSV41_E24A_FLAG_ZERO_SRC) != 0u) && (a.in_bf16 == 0u);
-    float* in_f32 = const_cast<float*>(reinterpret_cast<const float*>(a.in_ptr));
-    float* up_f32 = const_cast<float*>(reinterpret_cast<const float*>(a.up_ptr));
 
-    // 20 blocks across 4 waves = 5 blocks per wave (blocks 0..17 active, 18..19 neutral pad)
-#pragma unroll
-    for (int k = 0; k < 5; ++k) {
-        const int b = wave + (k << 2);
-        const uint32_t c = (uint32_t)(b << 5) + (uint32_t)lane;
-        if (b < 18) {
-            const float g = load_elem(a.in_ptr, row_in + c, a.in_bf16);
-            const float u = a.up_ptr
-                                ? load_elem(a.up_ptr, row_in + c, a.in_bf16)
-                                : load_elem(a.in_ptr, row_in + up_off + c, a.in_bf16);
-            const float gc = fminf(g, lim);
-            const float uc = fminf(fmaxf(u, -lim), lim);
-            float sig;
-            if (gc >= 0.0f) {
-                sig = 1.0f / (1.0f + expf(-gc));
-            } else {
-                const float eg = expf(gc);
-                sig = eg / (1.0f + eg);
-            }
-            const float y = bfr((gc * sig) * uc);
-            quant_wave32_store(y, dst_fp8 + (b << 5), dst_sc + b, lane);
-            if (zero_src) {
-                in_f32[row_in + c] = 0.0f;
-                if (up_f32) {
-                    up_f32[row_in + c] = 0.0f;
-                } else {
-                    in_f32[row_in + up_off + c] = 0.0f;
+    uint32_t* __restrict__ dst_fp8 = reinterpret_cast<uint32_t*>(a.out_fp8 + (size_t)m * 640u);
+    uint32_t* __restrict__ dst_sc  = reinterpret_cast<uint32_t*>(a.out_sc  + (size_t)m * 20u);
+
+    if (a.in_bf16 == 0u) {
+        const bool zero_src = (a.flags & DSV41_E24A_FLAG_ZERO_SRC) != 0u;
+        float* g_f32 = const_cast<float*>(reinterpret_cast<const float*>(a.in_ptr) + row_in);
+        float* u_f32 = a.up_ptr
+                           ? const_cast<float*>(reinterpret_cast<const float*>(a.up_ptr) + row_in)
+                           : (g_f32 + up_off);
+
+        // Pass 0: all 4 waves cover cols [0..511] (16 active blocks = 4 blocks/wave)
+        const float4 gv = ld_f32x4(g_f32 + (tid << 2));
+        const float4 uv = ld_f32x4(u_f32 + (tid << 2));
+        const float4 y = swiglu_vec4(gv, uv, lim);
+        store_wave4_mxfp8(y, dst_fp8 + (wave << 5), dst_sc + wave, lane);
+        if (zero_src) {
+            const float4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+            st_f32x4(g_f32 + (tid << 2), z4);
+            st_f32x4(u_f32 + (tid << 2), z4);
+        }
+
+        // Pass 1: wave 0 handles blocks 16..17 (lanes 0..15) + pad blocks 18..19 (lanes 16..31)
+        if (wave == 0) {
+            uint32_t pk = 0u;
+            uint32_t code = DSV41_E24A_E8M0_ZERO_CODE;
+            if (lane < 16) {
+                const uint32_t c_off = (128u + (uint32_t)lane) << 2;
+                const float4 gv1 = ld_f32x4(g_f32 + c_off);
+                const float4 uv1 = ld_f32x4(u_f32 + c_off);
+                const float4 y1 = swiglu_vec4(gv1, uv1, lim);
+                pk = quant_subgroup8_pack4(y1, code);
+                if (zero_src) {
+                    const float4 z4 = {0.0f, 0.0f, 0.0f, 0.0f};
+                    st_f32x4(g_f32 + c_off, z4);
+                    st_f32x4(u_f32 + c_off, z4);
                 }
             }
-        } else {
-            dst_fp8[c] = 0u;
-            if (lane == 0) dst_sc[b] = 127u;
+            dst_fp8[128u + (uint32_t)lane] = pk;
+            const uint32_t c0 = __builtin_amdgcn_readlane(code, 0);
+            const uint32_t c1 = __builtin_amdgcn_readlane(code, 8);
+            if (lane == 0) {
+                dst_sc[4] = (c0 & 0xFFu) | ((c1 & 0xFFu) << 8) |
+                            (DSV41_E24A_E8M0_ZERO_CODE << 16) | (DSV41_E24A_E8M0_ZERO_CODE << 24);
+            }
+        }
+    } else {
+        const uint16_t* __restrict__ g_bf = reinterpret_cast<const uint16_t*>(a.in_ptr) + row_in;
+        const uint16_t* __restrict__ u_bf = a.up_ptr
+                                                ? (reinterpret_cast<const uint16_t*>(a.up_ptr) + row_in)
+                                                : (g_bf + up_off);
+
+        // Pass 0: all 4 waves cover cols [0..511]
+        const float4 gv = unpack_bf16x4(ld_bf16x4_raw(g_bf + (tid << 2)));
+        const float4 uv = unpack_bf16x4(ld_bf16x4_raw(u_bf + (tid << 2)));
+        const float4 y = swiglu_vec4(gv, uv, lim);
+        store_wave4_mxfp8(y, dst_fp8 + (wave << 5), dst_sc + wave, lane);
+
+        // Pass 1: wave 0 handles blocks 16..17 + pad 18..19
+        if (wave == 0) {
+            uint32_t pk = 0u;
+            uint32_t code = DSV41_E24A_E8M0_ZERO_CODE;
+            if (lane < 16) {
+                const uint32_t c_off = (128u + (uint32_t)lane) << 2;
+                const float4 gv1 = unpack_bf16x4(ld_bf16x4_raw(g_bf + c_off));
+                const float4 uv1 = unpack_bf16x4(ld_bf16x4_raw(u_bf + c_off));
+                const float4 y1 = swiglu_vec4(gv1, uv1, lim);
+                pk = quant_subgroup8_pack4(y1, code);
+            }
+            dst_fp8[128u + (uint32_t)lane] = pk;
+            const uint32_t c0 = __builtin_amdgcn_readlane(code, 0);
+            const uint32_t c1 = __builtin_amdgcn_readlane(code, 8);
+            if (lane == 0) {
+                dst_sc[4] = (c0 & 0xFFu) | ((c1 & 0xFFu) << 8) |
+                            (DSV41_E24A_E8M0_ZERO_CODE << 16) | (DSV41_E24A_E8M0_ZERO_CODE << 24);
+            }
         }
     }
 }

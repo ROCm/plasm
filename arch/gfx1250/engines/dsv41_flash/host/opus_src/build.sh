@@ -16,3 +16,11 @@ $CLANG -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-
 quiet env NASM=$NASM python3 -I ../../../tools/co2plasm.py "$OUT/a8w8_16mx1.co" \
     opus_mla_v41_prefill_a8w8_16mx1_16nx4_kernel "$OUT/k_dsv41_attn_a8w8_h16.asm" \
     --blob "$OUT/k_dsv41_attn_a8w8_h16.bin" --header opus_build/header_a8w8.txt --verify
+# H16 attention with the inverse rotation and the MXFP8 pack fused into the output stage
+# (k_dsv41_attn_a8w8_h16_inv, DSV41_ATTN_INV_MIN_M): forward pass generated from the header above.
+python3 -B opus_src/dsv41_attn_inv_emit.py "$OUT/attn_inv"
+$CLANG -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib \
+    -D__HIPCC_RTC__ -mllvm -amdgpu-expert-scheduling-mode -mllvm -amdgpu-sched-strategy=coexec -DPKMAX=1 -DKV4=0 \
+    -Iopus_src -Iopus_src/inc -o "$OUT/attn_inv.co" "$OUT/attn_inv/dsv41_attn_inv.cu"
+quiet env NASM=$NASM python3 -I ../../../tools/co2plasm.py "$OUT/attn_inv.co" k_attn_inv \
+    "$OUT/k_dsv41_attn_a8w8_h16_inv.asm" --blob "$OUT/k_dsv41_attn_a8w8_h16_inv.bin" --verify

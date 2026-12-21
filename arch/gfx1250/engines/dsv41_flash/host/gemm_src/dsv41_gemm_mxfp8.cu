@@ -104,9 +104,15 @@ __device__ inline void gemm_body(const dsv41_gemm_kargs& a) {
         i32x16 bw[NT];
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
+#ifdef GEMM_PLANAR
+            const i32x4* p = reinterpret_cast<const i32x4*>(wp + ((long long)t * steps + s) * 2048 + lane * 16);
+            const i32x4 q0 = __builtin_nontemporal_load(p + 0), q1 = __builtin_nontemporal_load(p + 32);
+            const i32x4 q2 = __builtin_nontemporal_load(p + 64), q3 = __builtin_nontemporal_load(p + 96);
+#else
             const i32x4* p = reinterpret_cast<const i32x4*>(wp + ((long long)t * steps + s) * 2048 + lane * 64);
             const i32x4 q0 = __builtin_nontemporal_load(p + 0), q1 = __builtin_nontemporal_load(p + 1);
             const i32x4 q2 = __builtin_nontemporal_load(p + 2), q3 = __builtin_nontemporal_load(p + 3);
+#endif
             bw[t] = i32x16{q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3],
                            q2[0], q2[1], q2[2], q2[3], q3[0], q3[1], q3[2], q3[3]};
         }

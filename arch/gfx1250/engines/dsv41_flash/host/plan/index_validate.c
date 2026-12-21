@@ -85,7 +85,7 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
     assert(k.n_tasks_ptr==V(B_TASKS)+208*t && k.n_tasks==t);
     assert(k.mid_scale==V(B_MOE_ACT)+16ull*a.max_tasks*640);
     assert(k.w2_fp4==w[L][W_MOE_DN].a);
-    if(flags&4){
+    if((flags&4) && l->M<=16){   /* M > 16: mode 2 + K_AR_PUSH */
       assert(k.out_mode==3 && k.push_n_dst==4 && k.push_M==l->M && k.push_counters_ptr==V(B_COUNTERS)+512);
       assert(k.push_add2_ptr==V(B_SH_OUT)&&k.push_err_ptr==V(B_LAMPORT_ERR));
       for(int rank2=0;rank2<4;rank2++)assert(k.push_dst[rank2]==b.arena_va[rank2]+a.off[B_INBOX0+l->lamport_slot]+rank*10240ull*max);

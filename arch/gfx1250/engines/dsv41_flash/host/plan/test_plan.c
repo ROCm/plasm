@@ -138,9 +138,9 @@ int main(int argc, char **argv) {
         i = find(&Q, K_MOE_GU_SH, 5);
         Q.l[i].grid_wgs -= 18;                                 /* forgets one shared chunk */
         ok &= expect_reject("fuse-shared: GU grid misses a shared task", &A, "MoE grid does not match the task bound");
-        memcpy(&Q, &P, sizeof(P));
+        dsv41_plan_step(&Q, 16, F | PL_FUSE_SHARED);
         i = find(&Q, K_MOE_DN_SH, 9);
-        Q.l[i].lamport_slot = 0xFFFF; Q.l[i].n_wr = 1;           /* DN_SH no longer pushes */
+        Q.l[i].lamport_slot = 0xFFFF; Q.l[i].n_wr = 1;           /* DN_SH M<=16 no longer pushes */
         ok &= expect_reject("fuse-shared: DN_SH without its push", &A, NULL);
     }
     /* PL_SEED_HEAD: K_SEED_HEAD (grid 2020) + compact exchange for M > 16; the dense head16 at M <= 16 */
@@ -325,6 +325,41 @@ int main(int argc, char **argv) {
                          && n2[3] > 0 && n2[3] < n2[2] && n1[3] + n2[3] == n2[2];
         printf("seam tg opt-ins: %u seam launches; tg1 only %u on tg1; tg2 only %u on tg2; both %u tg1 + %u tg2: %s\n",
                seams[0], n1[1], n2[2], n1[3], n2[3], good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* seam tg8: with tg1, tg2, tg16 and tg8 on, a seam launch takes tg1 for M <= 16, tg8 for
+     * lo < M <= hi, tg2 up to 64 below that, tg16 above 96 outside the tg8 range, else tg4; grid ceil(M / tg) x 10;
+     * a custom range moves exactly those launches; off again = the old plan */
+    {
+        uint32_t n8 = 0, n16 = 0, nseam = 0, bad = 0;
+        const uint32_t rng[2][2] = {{PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M}, {16, 1024}};
+        for (int rr = 0; rr < 2 && !bad; ++rr) {
+            const uint32_t lo = rng[rr][0], hi = rng[rr][1];
+            dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg16(1);
+            dsv41_kernels_use_seam_tg8(1, lo, hi);
+            for (uint32_t M = 1; M <= PL_MAX_M_BIG && !bad; M += M < 130 ? 1 : 61) {
+                const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+                if (dsv41_plan_step(&P, M, f)) continue;
+                for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                    const Dsv41Launch *l = &P.l[i];
+                    const int seam = dsv41_kernel_has_tg1(l->kernel);
+                    const uint32_t want = !seam ? 4 : l->M <= PL_SEAM_TG1_MAX_M ? 1 : l->M > lo && l->M <= hi ? 8
+                                        : l->M > PL_SEAM_TG16_MIN_M ? 16 : l->M <= PL_SEAM_TG2_MAX_M ? 2 : 4;
+                    if (dsv41_launch_seam_tg(l) != want || dsv41_launch_tg8(l) != (want == 8) || dsv41_launch_tg16(l) != (want == 16)
+                        || dsv41_launch_tg1(l) != (want == 1) || dsv41_launch_tg2(l) != (want == 2)) bad = 1;
+                    if (seam) {
+                        ++nseam; n8 += want == 8; n16 += want == 16;
+                        if (l->grid_wgs != (l->M + want - 1) / want * 10) bad = 2;
+                    }
+                    if (bad) printf("  seam tg8: range %u..%u M %u launch %u kernel %u grid %u (%s)\n", lo, hi, M, i,
+                                    l->kernel, l->grid_wgs, bad == 1 ? "variant" : "grid");
+                }
+            }
+        }
+        dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
+        const int good = !bad && n8 > 100 && n16 > 10 && nseam > n8 + n16;
+        printf("seam tg8: %u seam launches, %u tg8, %u tg16 over 2 ranges: %s\n", nseam, n8, n16, good ? "PASS" : "FAIL");
         ok &= good;
     }
     /* big plain decode steps (C512_PLAN.md): logits on every row, K_HEAD (48-row tiles) + exchange _big, no DSpark */
