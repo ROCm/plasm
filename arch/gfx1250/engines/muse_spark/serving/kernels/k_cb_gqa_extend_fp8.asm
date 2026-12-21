@@ -1107,6 +1107,18 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      20, 20, R_IMM(1)
     R4_S_BRANCH          .div_lp
 .div_done:
+%ifdef P7X_LPT
+    ; [E2(i)-a] longest-first: causal work grows with the group index, so give the CP the heaviest groups first.
+    ; group' = n_groups - 1 - group with n_groups = ceil((n_tiles - tile_base) / T): a bijection on [0, n_groups).
+    R4_S_SUB_CO_U32      30, 15, 87                 ; tiles in this dispatch
+    R4_S_ADD_CO_U32      30, 30, R_IMM(P7X_T - 1)
+    R4_S_LSHR_B32        30, 30, R_IMM(P7X_LOG2T)   ; s30 = n_groups
+    R4_S_CMP_LT_U32      20, 30
+    R4_S_CBRANCH_SCC0    .lpt_keep
+    R4_S_SUB_CO_U32      20, 30, 20
+    R4_S_SUB_CO_U32      20, 20, R_IMM(1)           ; s20 = n_groups - 1 - group
+.lpt_keep:
+%endif
 
     ; group's first tile s96 = tile_base + group * T; my tile = s96 + (wave >> 2); head pair s95 = wave & 3
     R4_S_LSHL_B32        96, 20, R_IMM(P7X_LOG2T)
