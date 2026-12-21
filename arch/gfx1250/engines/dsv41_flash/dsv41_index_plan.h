@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #ifndef DSV41_INDEX_PLAN_H
 #define DSV41_INDEX_PLAN_H
+#include "dsv41_rows.h"
 #include "dsv41_index.h"
 #include "dsv41_select.h"
 #include "dsv41_index_key.h"
@@ -10,7 +11,7 @@ enum {
     DSV41_INDEX_RATIO2=0,       /* layers 2,8,14 */
     DSV41_INDEX_SOURCE=1,       /* layer 20 */
     DSV41_INDEX_REINDEX=2,      /* layers 24,28,32,36 */
-    DSV41_BATCH_ROWS=96,
+    DSV41_BATCH_ROWS=DSV41_ROWS,   /* dsv41_rows.h (was 96) */
     DSV41_INDEX_LEVELS=3
 };
 
@@ -18,6 +19,11 @@ typedef struct {
     const uint32_t *pids;       /* readable full page table on the host */
     const uint32_t *device_pids;/* null means the same address */
     uint32_t n_pages, first_position, rows;
+    /* persistent dense tiles (the engine's per-slot tile cache). 1 + offset into the setup's tile array
+     * for the ratio-2 / ratio-1 tile list of this run, already filled for n_keys = (first_position+rows)/ratio;
+     * 0 = build packed tiles as before. */
+    uint32_t cache_r2, cache_r1;
+    uint32_t checked_pages;     /* pids[0, checked_pages) already range-checked and unchanged (cache) */
 } Dsv41IndexRun;
 
 typedef struct {
@@ -43,6 +49,8 @@ typedef struct {
     uint32_t pages;                     /* number of physical full pages */
     uint8_t *q, *qs, *key, *ks;
     float *weights;
+    const Dsv41IndexTile *tile_base;    /* base for Dsv41IndexRun.cache_r2/r1 (0 = no cached runs) */
+    uint32_t tile_total;                /* tiles readable from tile_base */
 } Dsv41IndexBuffers;
 
 typedef struct {

@@ -64,7 +64,7 @@ static void test(const std::vector<Input>& cases,bool ratio2){
     U off=0,ratio=ratio2?2:1,span=16/ratio;
     for(Input in:cases){
         U count=(in.first+in.rows+15)/16;
-        runs.push_back({pages.data()+off,nullptr,count,in.first,in.rows});
+        runs.push_back({pages.data()+off,nullptr,count,in.first,in.rows,0,0,0});
         for(U j=0;j<in.rows;j++){
             U end=in.first+j+1;
             ends.push_back(end/ratio);
@@ -89,7 +89,7 @@ static void test(const std::vector<Input>& cases,bool ratio2){
         Guard<unsigned char> q(z.rows*2048),qs(z.rows*128),key(64),ks(4);
         Guard<float> weights(z.rows*32);
         Dsv41IndexBuffers buf={tiles.p,scratch.p,out.p,candidates.p,z,page_count,
-                              q.p,qs.p,key.p,ks.p,weights.p};
+                              q.p,qs.p,key.p,ks.p,weights.p,nullptr,0};
         alignas(64) Dsv41IndexPlan p;
         auto plan=[&](){return dsv41_index_plan(runs.data(),runs.size(),phase,&buf,&p);};
         for(auto f:{&Dsv41IndexSize::words,&Dsv41IndexSize::tiles,&Dsv41IndexSize::prefix,

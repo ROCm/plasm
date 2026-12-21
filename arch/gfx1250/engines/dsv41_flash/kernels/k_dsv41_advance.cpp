@@ -4,6 +4,9 @@
 // SWA CSR are built and checked by the host before target dispatch.
 #include "../dsv41_advance.h"
 #include "dsv41_index_ops.h"
+#ifdef DSV41_P2
+#include "dsv41_draft_ops.h"
+#endif
 
 static inline U window(U count){return count<128?count:128;}
 static inline U keep(Dsv41Advance p,Dsv41DraftRun r){
@@ -17,6 +20,25 @@ static inline U keep(Dsv41Advance p,Dsv41DraftRun r){
     return n;
 }
 extern "C" IQ_ENTRY void k_dsv41_advance(Dsv41Advance p){
+#ifdef DSV41_P2
+    static IQ_LDS float cuts[16];
+    U b=iq_group(),t=iq_tid();
+    if(b>=p.batch || p.batch>192 || !p.rows || p.rows>1024)return;
+    // Each workgroup reconstructs the offsets independently. Low 16
+    // bits count previous SWA entries (<=191*128). High bits carry this
+    // run's accepted length. Every partial sum is an integer below 2^19
+    // and hence exactly representable in the existing FP32 reduction.
+    U part=0;
+    if(t<=b){
+        Dsv41DraftRun q=p.runs[t];
+        U k=keep(p,q);
+        part=t==b?k<<16:window(q.position+k);
+    }
+    U packed=U(sum256(float(part),t,cuts));
+    Dsv41DraftRun r=p.runs[b];
+    U n=packed>>16,last=r.first+n-1,end=r.position+n;
+    U len=window(end),row=b*5,base=5*(packed&65535u);
+#else
     static IQ_LDS U cuts[16];
     U b=iq_group(),t=iq_tid();
     if(b>=p.batch || p.batch>16 || !p.rows || p.rows>96)return;
@@ -32,6 +54,7 @@ extern "C" IQ_ENTRY void k_dsv41_advance(Dsv41Advance p){
     U base=0;
     #pragma unroll 1
     for(U i=0;i<b;i++)base+=5*window(p.runs[i].position+cuts[i]);
+#endif
     if(!t){
         p.accepted[b]=n;
         if(!b){p.prefix_ptr[0]=0;p.extend_ptr[0]=0;}

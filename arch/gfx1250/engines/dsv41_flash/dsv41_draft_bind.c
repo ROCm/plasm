@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "dsv41_rows.h"
 #include "dsv41_draft_bind.h"
 #include <stdint.h>
 
@@ -7,7 +8,7 @@ static int aligned(const void *p,unsigned n){
 }
 
 static unsigned head_groups(unsigned rows){
-    return DSV41_HEAD_TILES*(rows<=48?1:2);
+    return DSV41_HEAD_TILES*((rows+47)/48);   /* 48-row tiles, same as 1 / 2 up to 96 rows; big plain steps */
 }
 
 static void exchange(Dsv41TopExchange *out,const Dsv41DraftShape *s,
@@ -28,13 +29,13 @@ int dsv41_draft_bind(const Dsv41DraftShape *s,const Dsv41DraftWeights *w,
 }
 int dsv41_draft_bind_rows(const Dsv41DraftShape *s,const Dsv41DraftWeights *w,
                      const Dsv41DraftBuffers *b,Dsv41DraftDispatch *o,unsigned v){
-    if(!s || !w || !b || !o || !s->rows || s->rows>96 || s->rank>3 ||
+    if(!s || !w || !b || !o || !s->rows || s->rows>DSV41_ROWS || s->rank>3 ||
        s->parity>1 || s->zero_src>1 || s->seed_only>1 || !s->capacity ||
-       s->capacity>0x7fffffffu || !s->batch || s->batch>16 || s->batch>s->rows)
+       s->capacity>0x7fffffffu || !s->batch || s->batch>DSV41_DRAFT_MAX || s->batch>s->rows)
         return -1;
     unsigned m=s->rows,n=s->batch,k=5*n;
-    if(s->seed_only?v!=0:(v<n || v>m || v>6*n || (v<m && n==16)))return -1;
-    if(s->max_m>96 || s->max_m<m || (!s->seed_only && s->max_m<k))return -1;
+    if(s->seed_only?v!=0:(v<n || v>m || v>6*n || (v<m && n==DSV41_DRAFT_MAX)))return -1;
+    if(s->max_m>DSV41_ROWS || s->max_m<m || (!s->seed_only && s->max_m<k) || (!s->seed_only && m>DSV41_DRAFT_VERIFY_M))return -1;
     if(!aligned(w->embed,16) || !aligned(w->head,32) || !aligned(w->main_norm,16) ||
        !aligned(w->kv_norm,16) || !aligned(b->tokens,4) || !aligned(b->xn,32) ||
        !aligned(b->partial,16) || !aligned(b->top,8) || !aligned(b->top_ids,4) ||

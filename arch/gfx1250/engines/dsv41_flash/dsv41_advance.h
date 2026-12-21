@@ -30,7 +30,7 @@ typedef struct {
     int DS_HEAD_PTR *prefix_ids;            // capacity >=640*batch
     int DS_HEAD_PTR *extend_ptr;            // [5*batch+1]
     int DS_HEAD_PTR *extend_ids;            // [25*batch]
-    unsigned batch,rows;                   // 1..16 requests, 1..96 target rows
+    unsigned batch,rows;                   // 1..DSV41_DRAFT_MAX requests, 1..DSV41_DRAFT_VERIFY_M target rows (16 / 96)
 } Dsv41Advance;
 typedef char dsv41_advance_abi[(sizeof(Dsv41Advance)==112)?1:-1];
 

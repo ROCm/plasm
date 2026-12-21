@@ -26,7 +26,7 @@ static void prepare(const Dsv41IndexRun *r,U count,U phase){
     assert(!dsv41_index_plan(r,count,phase,&b,&index_plan));
 }
 static void one(U first,U rows,U prior_slot,U verify){
-    Dsv41IndexRun r={pages[0],0,32,first,rows};
+    Dsv41IndexRun r={pages[0],0,32,first,rows,0,0,0};
     U prior=first&1?prior_slot:DSV41_NO_TAIL;
     U writes=verify?(rows+1-(first&1))/2:((first+rows)&1);
     U slots=writes+(first&1);
@@ -68,7 +68,7 @@ static void one(U first,U rows,U prior_slot,U verify){
     plans++;
 }
 static void batch(int order){
-    Dsv41IndexRun r[2]={{pages[0],0,32,15,6},{pages[1],0,32,126,6}};
+    Dsv41IndexRun r[2]={{pages[0],0,32,15,6,0,0,0},{pages[1],0,32,126,6,0,0,0}};
     Dsv41TailState state[2]={{0,4,2,1},{4,4,DSV41_NO_TAIL,1}};
     prepare(r,2,DSV41_INDEX_RATIO2);
     assert(!dsv41_compression_plan(r,2,&index_plan,state,8,&p));
