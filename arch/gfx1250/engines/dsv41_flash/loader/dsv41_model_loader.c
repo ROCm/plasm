@@ -16,6 +16,7 @@
 
 #include "dsv41_consts.h"
 #include "dsv41_weights.h"
+#include "dense_plane_pack.h"
 
 /* Prototype from e24b/dsv41_engram_host.c (avoid macro clash with dsv41_consts.h) */
 extern void dsv41_engram_premultiply_gw(const uint16_t *q_w,
@@ -236,7 +237,7 @@ done:
     return mask;
 }
 
-/* ---- Index Scratch Sizing (exact match to cdx dsv41_index_plan.c) ---- */
+/* ---- Index Scratch Sizing (exact match to dsv41_index_plan.c) ---- */
 
 static inline uint32_t idx_div_up(uint32_t a, uint32_t b) {
     return (a + b - 1u) / b;
@@ -310,6 +311,11 @@ enum {
     DRAFT_SLOT_COUNT
 };
 
+extern void gu_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
+                        uint8_t *restrict data_out, uint8_t *restrict scales_out);
+extern int  dn_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
+                        uint8_t *restrict out, uint8_t *restrict out_scales, unsigned rank);
+
 typedef struct LoadCtx {
     Dsv41Model          *m;
     const Dsv41LoadConfig *cfg;
@@ -318,6 +324,8 @@ typedef struct LoadCtx {
     size_t               err_cap;
     uint64_t             layer_mask;
     int                  incl_sh8;
+    int                  tile_moe_gu;
+    int                  tile_moe_dn;
 
     /* Per-slot handles (ptr + va + bytes) for writing during shard streaming */
     BufHandle w_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][W_COUNT][4];
@@ -878,6 +886,11 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
             return rc;
         }
 
+        /* Replicas and W_DKV share the GEMM layout. IQW uses the old layout. */
+        if (ctx->cfg->plane_gemm && wt != W_INDEX_Q) {
+            rc = dense_plane_pack(ctx->pack_w_buf, (size_t)info.dst_w_bytes);
+            if (rc != 0) return rc;
+        }
         if (layer_on) {
             for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
                 rc = vram_write(ctx, r, &ctx->w_buf[r][layer][wt][0], w_dst_off,
@@ -929,6 +942,10 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
             return rc;
         }
 
+        if (ctx->cfg->plane_gemm && wt != W_INDEX_Q) {
+            rc = dense_plane_pack(ctx->pack_w_buf, (size_t)info.dst_w_bytes);
+            if (rc != 0) return rc;
+        }
         rc = vram_write(ctx, r, &ctx->w_buf[r][layer][wt][0], w_dst_off,
                         ctx->pack_w_buf, (size_t)info.dst_w_bytes);
         if (rc != 0) return rc;
@@ -1047,10 +1064,31 @@ static int load_mxfp4_expert_pair(LoadCtx *ctx, int fd, uint64_t data_off,
         const uint32_t k_off = is_w2 ? (uint32_t)r * k_len : 0U;
 
         /* E2-1 gfx1250 kernels execute V_PERM_B32(0x03010200) in-register -> RAW scale order */
-        rc = dsv41_repack_mxfp4_expert(ctx->io_buf_a, ctx->io_buf_b,
-                                       n_full, k_full, n_off, n_len, k_off, k_len, k_pad,
-                                       DSV41_MXFP4_SCALE_RAW,
-                                       ctx->pack_w_buf, ctx->pack_s_buf);
+        if (!is_w2 && ctx->tile_moe_gu) {
+            if (n_len != 576U || k_len != 5120U || k_pad != 5120U || k_off != 0U) {
+                set_err(ctx->err_buf, ctx->err_cap,
+                        "tile_moe_gu requires n_len=576 k_len=k_pad=5120 k_off=0 for %s", tp_w->name);
+                return -EINVAL;
+            }
+            gu_pack_tp4(ctx->io_buf_a + (size_t)n_off * 2560U,
+                        ctx->io_buf_b + (size_t)n_off * 160U,
+                        ctx->pack_w_buf, ctx->pack_s_buf);
+            rc = 0;
+        } else if (is_w2 && ctx->tile_moe_dn) {
+            if (n_full != 5120U || k_full != 2304U || n_len != 5120U ||
+                k_len != 576U || k_pad != 640U || n_off != 0U) {
+                set_err(ctx->err_buf, ctx->err_cap,
+                        "tile_moe_dn requires 5120x2304 -> 5120x640 for %s", tp_w->name);
+                return -EINVAL;
+            }
+            rc = dn_pack_tp4(ctx->io_buf_a, ctx->io_buf_b,
+                             ctx->pack_w_buf, ctx->pack_s_buf, (unsigned)r);
+        } else {
+            rc = dsv41_repack_mxfp4_expert(ctx->io_buf_a, ctx->io_buf_b,
+                                           n_full, k_full, n_off, n_len, k_off, k_len, k_pad,
+                                           DSV41_MXFP4_SCALE_RAW,
+                                           ctx->pack_w_buf, ctx->pack_s_buf);
+        }
         if (rc != 0) {
             set_err(ctx->err_buf, ctx->err_cap,
                     "repack_mxfp4_expert failed for %s rank %d: %d", tp_w->name, r, rc);
@@ -1097,6 +1135,10 @@ static int load_compressor_bf16(LoadCtx *ctx, int fd, uint64_t data_off,
         return rc;
     }
 
+    if (ctx->cfg->plane_gemm) {
+        rc = dense_plane_pack(ctx->pack_w_buf, dst_w_bytes);
+        if (rc != 0) return rc;
+    }
     const size_t w_off = (size_t)group_idx * dst_w_bytes;
     const size_t s_off = (size_t)group_idx * dst_s_bytes;
     for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
@@ -1613,6 +1655,8 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
     ctx->err_cap = err_cap;
     ctx->layer_mask = out->layer_mask;
     ctx->incl_sh8 = !cfg->skip_fused_shared_fp8;
+    ctx->tile_moe_gu = cfg->tile_moe_gu ? 1 : 0;
+    ctx->tile_moe_dn = cfg->tile_moe_dn ? 1 : 0;
 
     dsv41_index_t idx;
     memset(&idx, 0, sizeof(idx));

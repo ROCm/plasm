@@ -16,7 +16,7 @@
  *     202.76 GB L1+L14 Engram tables shared across all 4 ranks + per-rank VRAM
  *     FP32 pre-multiplied gw[2] = q_weight * k_weight).
  *   - Allocates per-rank Index scratch (idx_score_va[4] + idx_cand_va[4])
- *     sized for (max_m, max_ctx) matching cdx dsv41_index_plan.h.
+ *     sized for (max_m, max_ctx) matching dsv41_index_plan.h.
  *   - Rejects ANY 0xFF (OCP UE8M0 NaN) scale byte in all weights & Engram
  *     scales and any non-finite BF16 in quantized/pre-multiplied weights.
  *
@@ -77,6 +77,9 @@ typedef struct Dsv41LoadConfig {
     int         skip_engram_tables;     /* 1 => skip 202.76 GB host-pinned embed.{weight,scale} */
     int         skip_global_weights;    /* 1 => skip global embed/head/final/markov/conf weights */
     int         skip_fused_shared_fp8;  /* 1 => omit raw W_SH8_GU / W_SH8_DN (default 0: load both) */
+    int         tile_moe_gu;            /* 1 => repack routed W1/W3 into 16xK128 tiles (DSV41_MOE_GU_TILE=1) */
+    int         plane_gemm;             /* 1 selects contiguous 16-byte lane loads for dense GEMM */
+    int         tile_moe_dn;            /* 1 => repack routed W2 into 16xK128 tiles (DSV41_MOE_DN_TILE=1) */
     int         skip_header_verify;     /* 1 => skip full dsv41_verify_shard_headers_ex (not recommended) */
 
     /* Per-rank Index scratch sizing (0 => skip index scratch allocation) */
@@ -144,7 +147,7 @@ uint32_t dsv41_model_expected_wref_fields(int layer,
                                           uint64_t out_sizes[4]);
 
 /* Compute exact worst-case B_IDX_SCORE scratch bytes (and u32 words) for
- * (max_m, max_ctx) matching cdx dsv41_index_size(). */
+ * (max_m, max_ctx) matching dsv41_index_size(). */
 size_t dsv41_model_calc_idx_score_bytes(uint32_t max_m,
                                         uint32_t max_ctx,
                                         uint32_t *out_words);
