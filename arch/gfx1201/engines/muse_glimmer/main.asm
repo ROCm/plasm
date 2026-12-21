@@ -1465,7 +1465,7 @@ dflash_draft_block:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov dword [r9+0x1C],DF_BLOCK_SIZE
-    mov eax,DF_CONV_PROJ_DIM * ((DF_BLOCK_SIZE + 15) >> 4) * 32
+    mov eax,(DF_CONV_PROJ_DIM / 8) * ((DF_BLOCK_SIZE + 7) >> 3) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
 
     ; 3c. attn_conv side=0 + inline Q8_1 -> ACT_X_Q8
@@ -1605,7 +1605,7 @@ dflash_draft_block:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_CONV_PROJ_DIM
     mov dword [r9+0x1C],DF_BLOCK_SIZE
-    mov eax,DF_CONV_PROJ_DIM * ((DF_BLOCK_SIZE + 15) >> 4) * 32
+    mov eax,(DF_CONV_PROJ_DIM / 8) * ((DF_BLOCK_SIZE + 7) >> 3) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
 
     ; 3k. ffn_conv side=0 + inline Q8_1 -> ACT_X_Q8
@@ -1701,7 +1701,7 @@ dflash_draft_block:
     mov [r9+0x10],rax
     mov dword [r9+0x18],DF_SEL_RANK
     mov dword [r9+0x1C],DF_N_DRAFT
-    mov eax,DF_SEL_RANK * ((DF_N_DRAFT + 15) >> 4) * 32
+    mov eax,(DF_SEL_RANK / 8) * ((DF_N_DRAFT + 7) >> 3) * 32
     ENQ_REG KSLOT_DF_BF16_MM, eax, 32, 0, 1
 
     ; 6. Shared target LM head (202048 x 6656 Q4_K via WMMA) -> ACT_DF_LOGITS
