@@ -27,6 +27,7 @@ bits 64
 %include "gfx1250_strict.inc"
 
 %macro G1250_GLOBAL_STORE_B128 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE074000 | ((%3) & 0x7F))
     dd (((%2) & 0xFF) << 23)
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
@@ -69,6 +70,7 @@ times (256 - 64) db 0
 
     ; Load 8 F32s (32B) per thread
     R4_V_LSHLREV_B32_E32 1, R_IMM(5), 0
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_GLOBAL_LOAD_B128  8, 1, 6, 16
     R4_S_WAIT_LOADCNT    0
@@ -148,6 +150,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; tid * 16
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     G1250_GLOBAL_STORE_B128 1, 4, 4, 0
@@ -216,6 +219,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; tid * 16
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     G1250_GLOBAL_STORE_B128 1, 4, 4, 0

@@ -335,6 +335,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 10, R_IMM(6),  2
     R4_V_ADD_NC_U32_E32  9,  R_VSRC(9), 10
 
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128 64, 9, 6, 0
     R4_GLOBAL_LOAD_B128 68, 9, 6, 16
     R4_GLOBAL_LOAD_B128 72, 9, 6, 32
@@ -496,6 +497,7 @@ times (256 - 64) db 0
     R4_V_CMP_GT_U32_E32  24, 11
     R4_S_AND_SAVEEXEC_B32 46, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .kv_ring_own
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  48, 12, 16, 0
 %ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  52, 12, 16, 16
@@ -507,6 +509,7 @@ times (256 - 64) db 0
 .kv_ring_own:
     R4_S_XOR_B32         S_EXEC_LO, 46, S_EXEC_LO
     R4_S_CBRANCH_EXECZ   .kv_ring_done
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  48, 12, 12, 0
 %ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  52, 12, 12, 16
@@ -527,8 +530,10 @@ times (256 - 64) db 0
 
     R4_S_SUB_CO_U32      29, R_IMM(0), 33
     R4_V_ADD_NC_U32_E32  11, 29, 9
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_LSHLREV_B32_E32 12, R_IMM(9), 11           ; 512 B/tok (BF16 TP4 / F32 TP8)
     R4_V_ADD_NC_U32_E32  12, R_VSRC(12), 10
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  48, 12, 8,  0
 %ifndef MS_SPX_TP4
     R4_GLOBAL_LOAD_B128  52, 12, 8,  16
@@ -550,7 +555,9 @@ times (256 - 64) db 0
     %endrep
 %endif
 
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_STORE_B128     5, 48, K_LDS_BASE
+    G1250_S_WAIT_ALU 0x3f9f   ; gfx1250 hazard: va_vdst(3)
     R4_DS_STORE_B128     5, 56, V_LDS_BASE
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
@@ -783,6 +790,7 @@ times (256 - 64) db 0
 
     R4_V_LSHLREV_B32_E32 11, R_IMM(6), 1
     R4_V_ADD_NC_U32_E32  11, 38, 11
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128      56, 11, 0
     R4_DS_LOAD_B128      60, 11, 16
     R4_S_WAIT_DSCNT      0
@@ -846,6 +854,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5,  5,  R_IMM(0)
 
     R4_V_LSHLREV_B32_E32 10, R_IMM(2), 1            ; v10 = lane_row * 4 (F32 offset)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     %assign _m 0
     %rep 8
@@ -871,13 +880,16 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      64, 64, 29
     R4_S_ADD_CO_CI_U32   65, 65, R_IMM(0)
 
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     10, R_IMM(0)
     %assign _m 0
     %rep 8
     R4_V_MOV_B32_E32     12, (48 + _m)
     R4_V_MOV_B32_E32     13, (56 + _m)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  10, 12, 64, (_m * 64 + 0)
     R4_GLOBAL_STORE_B32  10, 13, 64, (_m * 64 + 4)
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     %assign _m _m + 1
     %endrep
 
