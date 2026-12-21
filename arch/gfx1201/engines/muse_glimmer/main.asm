@@ -2626,7 +2626,7 @@ run_cb_server:
     ; Build batch up to MG_MAX_B (16) rows (Prefill-First continuous batching):
     ;   1. Pack chunked prefill tokens from SLOT_PREFILL slots up to MG_MAX_B
     ;      (prevents decode slots from starving new prefills to 1 tok/step!)
-    ;   2. Fill remaining rows (up to MG_MAX_B) with SLOT_DECODE slots (parallel decode!)
+    ;   2. Otherwise fill the batch with every SLOT_DECODE slot (parallel decode, <= DF_MAX_B rows)
     xor r12d,r12d               ; B = total rows
     xor r13d,r13d               ; n_lm_rows
     xor r14d,r14d               ; single_lm_row
@@ -2698,7 +2698,7 @@ run_cb_server:
 .pf_added:
     ; Pure Prefill-First batch invariance: if any prefill tokens were packed (r12d > 0),
     ; run a pure prefill batch with k_gqa_wmma_pf (never mix decode tokens into prefill!).
-    ; Otherwise run a pure decode batch (up to MG_MAX_B = 16) with untouched k_gqa_gate_q8!
+    ; Otherwise run a pure decode batch (every decoding slot, up to DF_MAX_B rows).
     test r12d,r12d
     jz .pure_decode
     mov dword [g_is_prefill],1
@@ -2708,13 +2708,14 @@ run_cb_server:
     mov dword [g_is_prefill],0
     mov eax,[g_df_enabled]
     mov [g_save_taps],eax
-    ; Pass 2: DECODE slots (parallel decode, up to MG_MAX_B = 16!)
+    ; Pass 2: DECODE slots (parallel decode: all of them, capped at the DF_MAX_B = 64 rows of
+    ; the multi-row LM head; more slots than that need MG_MAX_SLOTS > 64)
     xor ecx,ecx                 ; slot idx
     lea rbp,[cb_slots]
 .add_dec:
     cmp ecx,MG_MAX_SLOTS
     jae .dec_added
-    cmp r12d,MG_MAX_B
+    cmp r12d,DF_MAX_B
     jae .dec_added
     cmp dword [rbp+CBSlot.state],SLOT_DECODE
     jne .next_dec
