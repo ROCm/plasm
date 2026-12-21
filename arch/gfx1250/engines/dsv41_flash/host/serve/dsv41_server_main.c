@@ -324,7 +324,7 @@ int main(int argc, char **argv) {
     const char *gu_big = getenv("DSV41_MOE_GU_BIG");
     if (gu_big && !strcmp(gu_big, "1")) {
         dsv41_kernels_use_gu_big(1);
-        fprintf(stderr, "server: routed GU M > %u runs k_dsv41_moe_gu_w4a8_big.bin (block %u)\n",
+        fprintf(stderr, "server: routed GU M > %u runs k_dsv41_moe_gu_w4a8_big_tile.bin (block %u)\n",
                 (unsigned)PL_MAX_M, PL_GU_BIG_BLOCK);
     }
     const char *gu_tile_env = getenv("DSV41_MOE_GU_TILE");

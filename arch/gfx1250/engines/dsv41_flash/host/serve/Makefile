@@ -71,7 +71,7 @@ conf_test/cs_cli: conf_test/cs_cli.c dsv41_conf_sched.h
 LDR = ../../loader
 SRV_SRC = dsv41_server_main.c dsv41_http.c dsv41_serve.c dsv41_offload.c $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/dsv41_kvmem.c \
           ../offload/dsv41_kv_xfer.c ../offload/dsv41_restore_fit.c $(LDR)/dsv41_model_loader.c $(LDR)/gu_pack.c $(LDR)/dn_pack.c
-SRV_DEPS = $(SRV_SRC) dsv41_http.h dsv41_serve.h $(LDR)/dsv41_model_loader.h $(ENG)/dsv41_kvmem.h dsv41_weights.o \
+SRV_DEPS = $(SRV_SRC) dsv41_http.h dsv41_serve.h $(LDR)/dsv41_model_loader.h $(LDR)/dense_plane_pack.h $(ENG)/dsv41_kvmem.h dsv41_weights.o \
            $(SCHED_OBJS) http_epoll.o $(ENG)/text_objs.o $(PLAN)/plan_all.o
 SRV_FLAGS = $(CFLAGS) -D_DEFAULT_SOURCE -I. -I$(ENG) -I$(LDR) -I../offload -no-pie
 

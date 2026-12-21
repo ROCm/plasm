@@ -23,19 +23,26 @@ OBJS = $(PLAN)/plan_all.o
 test: test_engine test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16
 	./test_text_window
 	./test_engine $(BLOBS)
-	DSV41_SEAM_PUSH=1 ./test_engine $(BLOBS) | grep -E "seam push|^ENGINE_OK"
-	! DSV41_SEAM_PUSH=1 ./test_engine nopush $(NOHC) > push_missing.log 2>&1 && grep -q "seam push blobs not loaded" push_missing.log && echo "push on without the _push blobs: caught PASS"
-	DSV41_SEAM_PUSH=1 DSV41_SEAM_TG16=1 ./test_engine $(BLOBS) | grep -E "seam push|seam tg16|^ENGINE_OK"
-	! DSV41_SEAM_PUSH=1 DSV41_SEAM_TG16=1 ./test_engine notg16 $(NOHC) > tg16_missing.log 2>&1 && grep -q "seam tg16 blob not loaded" tg16_missing.log && echo "tg16 on without the _tg16_push blob: caught PASS"
-	! DSV41_SEAM_TG16=1 ./test_engine $(BLOBS) > tg16_nopush.log 2>&1 && grep -q "seam tg16 blob not loaded" tg16_nopush.log && echo "tg16 on without push: caught PASS"
-	DSV41_KV4=1 ./test_kvmem $(BLOBS) | grep -E "kv4|KVMEM"
+	DSV41_SEAM_PUSH=1 ./test_engine $(BLOBS) > push.log 2>&1
+	grep -x "ENGINE_OK" push.log
+	rc=0; DSV41_SEAM_PUSH=1 ./test_engine nopush $(NOHC) > push_missing.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fxq "  FAIL seam push blobs not loaded" push_missing.log && echo "push on without the _push blobs: caught PASS"
+	DSV41_SEAM_PUSH=1 DSV41_SEAM_TG16=1 ./test_engine $(BLOBS) > tg16.log 2>&1
+	grep -x "ENGINE_OK" tg16.log
+	rc=0; DSV41_SEAM_PUSH=1 DSV41_SEAM_TG16=1 ./test_engine notg16 $(NOHC) > tg16_missing.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fxq "  FAIL seam tg16 blob not loaded" tg16_missing.log && echo "tg16 on without the _tg16_push blob: caught PASS"
+	rc=0; DSV41_SEAM_PUSH=0 DSV41_SEAM_TG16=1 ./test_engine $(BLOBS) > tg16_nopush.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fxq "  FAIL seam tg16 blob not loaded" tg16_nopush.log && grep -Fxq "  FAIL seam tg16 without push" tg16_nopush.log && echo "tg16 on without push: caught PASS"
+	DSV41_KV4=1 ./test_kvmem $(BLOBS) > kv4.log 2>&1
+	grep -x "KVMEM_OK" kv4.log
 	DSV41_EARLY_KICK=7 ./test_engine $(BLOBS) > early_kick.log
 	grep -q "^ENGINE_OK" early_kick.log && grep "early kick checked" early_kick.log
 	./test_kvmem $(BLOBS)
 	./test_engine_text $(LUT) $(BLOBS)
 	ENGINE_THREADS=1 ./test_engine_text $(LUT) $(BLOBS)
 	ENGINE_READBACK=1 ENGINE_THREADS=1 ./test_engine_text $(LUT) $(BLOBS)
-	! ENGINE_READBACK=1 RB_MUTATE=1 ./test_engine_text $(LUT) $(BLOBS) > rb_mutate.log 2>&1 && grep -q FAIL rb_mutate.log && echo "mutation readback copies not run: caught PASS"
+	rc=0; ENGINE_READBACK=1 RB_MUTATE=1 ./test_engine_text $(LUT) $(BLOBS) > rb_mutate.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -q "^ENGINE_TEXT_FAIL (" rb_mutate.log && echo "mutation readback copies not run: caught PASS"
 	./test_engine_l0_dry $(FIX) $(BLOBS) --dry
 
 nopush notg16: $(wildcard ../../hc/hc_build/*.bin)

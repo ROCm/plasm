@@ -336,7 +336,7 @@ static void test1_full_dry_plan_and_kargs_closure(const char *model_dir) {
         for (uint32_t i = 0; i < 65536; ++i) dummy_pids[i] = i;
         Dsv41IndexRun runs16[16];
         for (int q = 0; q < 16; ++q) {
-            runs16[q] = (Dsv41IndexRun){dummy_pids, dummy_pids, 4096U, 65530U, 6U};
+            runs16[q] = (Dsv41IndexRun){dummy_pids, dummy_pids, 4096U, 65530U, 6U, 0, 0, 0};
         }
         for (uint32_t ph = 0; ph < 3; ++ph) {
             Dsv41IndexSize z;
@@ -346,7 +346,7 @@ static void test1_full_dry_plan_and_kargs_closure(const char *model_dir) {
         uint32_t w_1m = 0;
         size_t b_1m = dsv41_model_calc_idx_score_bytes(96, 1048576, &w_1m);
         for (int q = 0; q < 16; ++q) {
-            runs16[q] = (Dsv41IndexRun){dummy_pids, dummy_pids, 65536U, 1048570U, 6U};
+            runs16[q] = (Dsv41IndexRun){dummy_pids, dummy_pids, 65536U, 1048570U, 6U, 0, 0, 0};
         }
         for (uint32_t ph = 0; ph < 3; ++ph) {
             Dsv41IndexSize z;
@@ -450,7 +450,7 @@ static void test1_full_dry_plan_and_kargs_closure(const char *model_dir) {
             Dsv41IndexRun runs[4];
             Dsv41TailState states[4];
             for (uint32_t q = 0; q < test_B; ++q) {
-                runs[q] = (Dsv41IndexRun){pids_tbl[q], pids_tbl[q], 4096U, 20001U + q * 2U, 6U};
+                runs[q] = (Dsv41IndexRun){pids_tbl[q], pids_tbl[q], 4096U, 20001U + q * 2U, 6U, 0, 0, 0};
                 states[q] = (Dsv41TailState){4U * q, 4U, 4U * q, 1U};
             }
             Dsv41IndexSetup iset;

@@ -157,6 +157,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
         if (!b && rt_v3) { *why = "missing k_dsv41_router_v3.bin"; return -2; }
         if (!b && rt_v2) { *why = "missing k_dsv41_router_big_v2.bin"; return -2; }
+        if (!b && big && k == K_MOE_GU) { *why = "missing k_dsv41_moe_gu_w4a8_big_tile.bin"; return -2; }
         if (!b && big && k == K_MOE_DN) { *why = "missing k_dsv41_moe_dn_w4a8_k640_big_tile.bin"; return -2; }
         if (!b && plane) { *why = "missing dense GEMM plane blob"; return -2; }
         if (!b && tg8) { *why = "missing seam tg8 blob (k_dsv41_hc_seam*_tg8_push.bin)"; return -2; }
@@ -200,6 +201,15 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
     if (!e || !blob_dirs) { *why = "null argument"; return -1; }
     memset(e, 0, sizeof *e);
     if (n_gpu != EN_RANKS && n_gpu != 1) { *why = "n_gpu must be 4 (TP4) or 1 (4 virtual ranks)"; return -1; }
+    /* Only the in-register M1 and big2d M6 variants have the corresponding plane layout. */
+    if (g_gemm_plane && (!g_gemm_m16_inreg || !g_gemm_big2d)) {
+        *why = "DSV41_GEMM_PLANE=1 requires DSV41_GEMM_M16_INREG=1 and DSV41_GEMM_BIG2D=1";
+        return -2;
+    }
+    if (dsv41_kernel_needs_big(K_MOE_GU) && !g_gu_tile) {
+        *why = "DSV41_MOE_GU_BIG=1 requires DSV41_MOE_GU_TILE=1";
+        return -2;
+    }
     const int n_rank = EN_RANKS;   /* plan and builders are written for TP4 */
     e->n_rank = n_rank; e->n_gpu = n_gpu; e->max_m = max_m; e->flags = flags; e->max_pos = max_pos; e->allow_missing = allow_missing;
     if (dsv41_arena_init(&e->arena, max_m, dsv41_moe_tasks_bound(max_m))) { *why = "arena"; return -2; }
