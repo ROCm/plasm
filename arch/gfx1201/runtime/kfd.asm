@@ -11,6 +11,7 @@
 ;   kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
 ;   kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
 ;               edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
+;               -> rax (0 queued, -1 nothing queued: ring full and the GPU does not consume it)
 ;   kfd_kick() -> void
 ;   kfd_sync() -> rax (0 ok, -1 timeout)
 ;   kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
@@ -33,6 +34,20 @@
 ; COMPUTE_PGM_LO/HI and RSRC1/2 whenever the descriptor or the LDS size changes,
 ; and kfd_sync forgets the cached values, so the first dispatch of every batch
 ; programs all of them.
+;
+; Ring space. The producer never overwrites a dword the command processor has not
+; read. wptr_val counts dwords written, ring_floor is the position a completed
+; fence proved the command processor to have passed (kfd_sync sets it: when the
+; RELEASE_MEM value arrives, everything in front of that packet was fetched and
+; executed). Every packet group, wrap padding and the fence and cache-flush
+; packets included, is placed by kfd_ring_take, which refuses a group unless
+;     (wptr_val - ring_floor) + padding + group + reserve <= ring - 1
+; so one dword always stays between the producer and unread packets, and room for
+; a fence always remains. When a group does not fit, the caller puts that fence
+; behind everything queued and waits for it (bounded, 15 s); the whole ring is
+; free afterwards. If the GPU does not answer, nothing is written and the call
+; fails. The read-pointer report at va_ptrs+0x40 is not used to grant space: it
+; is written by firmware in blocks and lags, a completed fence is exact.
 ; ============================================================================
 
 bits 64
@@ -40,20 +55,30 @@ default rel
 
 %include "kfd_consts.inc"
 
+%ifndef KFD_RING_SIZE
 %define KFD_RING_SIZE       0x80000             ; 512 KiB = 131,072 dwords
+%endif
 %define KFD_RING_DWORDS     (KFD_RING_SIZE / 4) ; 131,072 dwords
 %define KFD_RING_MASK_DW    (KFD_RING_DWORDS - 1)
+%define KFD_RING_CHUNK      64                  ; a packet group: at most this many dwords, never across the ring end
+%define KFD_RING_RESERVE    (2 * KFD_RING_CHUNK) ; kept free behind every other group for the fence that reclaims
+                                                ; the ring: its wrap padding and its own group
+%if (KFD_RING_SIZE & (KFD_RING_SIZE - 1)) != 0 || KFD_RING_SIZE < 0x1000 || KFD_RING_SIZE > 0x100000
+%error "kfd.asm: KFD_RING_SIZE must be a power of two from 4 KiB to 1 MiB"
+%endif
 %define KFD_CWSR_ALLOC_SZ   0x1d57000
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
 %define KFD_HDP_VA_OFF      0x02200000          ; HDP flush page VA: free range below the user cursor
 
 ; KSYS is `syscall`. A -DKFD_SIM build (CPU-only tests, see arch/gfx1201/tests/hotswap) routes
-; system calls and two events to a device model instead: nothing else differs.
+; system calls and a few events to a device model instead, and checks the stack alignment at
+; every exported entry point: nothing else differs.
 %ifdef KFD_SIM
 extern kfd_sim_syscall
 %define KFD_SIM_EV_DOORBELL 0x51D00001
 %define KFD_SIM_EV_HDP      0x51D00002
+%define KFD_SIM_EV_MISALIGNED 0x51D00100        ; + id of the entry point
 %macro KSYS 0
     call kfd_sim_syscall
 %endmacro
@@ -63,13 +88,40 @@ extern kfd_sim_syscall
     call kfd_sim_syscall
     pop rax
 %endmacro
+; KFD_ENTRY id - first thing in an exported routine: rsp + 8 is 16-byte aligned (SysV x86-64).
+; Preserves every register.
+%macro KFD_ENTRY 1
+    push rax
+    lea rax,[rsp+16]
+    test al,15
+    pop rax
+    jz %%aligned
+    push rcx
+    push r11
+    KFD_SIM_EVENT (KFD_SIM_EV_MISALIGNED + %1)
+    pop r11
+    pop rcx
+%%aligned:
+%endmacro
 %else
 %macro KSYS 0
     syscall
 %endmacro
 %macro KFD_SIM_EVENT 1
 %endmacro
+%macro KFD_ENTRY 1
+%endmacro
 %endif
+%define KFD_ENTRY_INIT          1
+%define KFD_ENTRY_ALLOC         2
+%define KFD_ENTRY_DISPATCH      3
+%define KFD_ENTRY_ENQUEUE       4
+%define KFD_ENTRY_KICK          5
+%define KFD_ENTRY_SYNC          6
+%define KFD_ENTRY_PGM_RESET     7
+%define KFD_ENTRY_CACHE_FLUSH   8
+%define KFD_ENTRY_HDP_FLUSH     9
+%define KFD_ENTRY_FINI          10
 
 section .rodata
 p_kfd:              db '/dev/kfd',0
@@ -100,12 +152,16 @@ va_sig:         resq 1
 va_cwsr:        resq 1
 doorbell_ptr:   resq 1
 wptr_val:       resq 1          ; monotonic 64-bit dword write pointer
-fence_seq:      resq 1          ; monotonic 64-bit RELEASE_MEM fence counter
+ring_floor:     resq 1          ; monotonic: a completed fence proved every dword below it read
+fence_wptr:     resq 1          ; wptr_val right behind the last fence packet written
+fence_seq:      resq 1          ; monotonic 64-bit RELEASE_MEM fence counter (last fence written)
 last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
 kfd_large_bar:  resd 1          ; 1 = heap_type FB_PUBLIC: all VRAM is CPU-visible
+ring_stalled:   resd 1          ; 1 = the last fence timed out: a full ring fails at once, without waiting again
+                resd 3          ; (the block stays a multiple of 16 bytes)
 
 h_ring:         resq 1
 h_eop:          resq 1
@@ -437,6 +493,7 @@ kfd_alloc_at:
 ; kfd_init() -> rax (0 on success, negative stage code on failure)
 ; ----------------------------------------------------------------------------
 kfd_init:
+    KFD_ENTRY KFD_ENTRY_INIT
     push rbx
     push rbp
     push r12
@@ -709,7 +766,10 @@ kfd_init:
     mov ecx,4096 / 8
     rep stosq
     mov qword [wptr_val],0
+    mov qword [ring_floor],0
+    mov qword [fence_wptr],0
     mov qword [fence_seq],0
+    mov dword [ring_stalled],0
     mov qword [last_desc_va],0
     mov dword [last_lds_bytes],0xFFFFFFFF
     mov dword [last_block_x],0
@@ -856,6 +916,7 @@ kfd_init:
 ; kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
 ; ----------------------------------------------------------------------------
 kfd_alloc:
+    KFD_ENTRY KFD_ENTRY_ALLOC
     push rbx
     push r12
     push r13
@@ -908,47 +969,135 @@ kfd_alloc:
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
+    KFD_ENTRY KFD_ENTRY_DISPATCH
+    sub rsp,8
     mov r9d,2
     call kfd_enqueue
+    add rsp,8
+    test rax,rax
+    js .not_queued
     jmp kfd_sync
+.not_queued:
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_ring_take(edx = dwords to keep free behind this group) -> rax
+;   rax = 0:  rbx -> where the group goes, r10 = producer position there (the caller
+;             adds the dwords it wrote and stores wptr_val)
+;   rax = -1: no room; nothing was written
+; One packet group is at most KFD_RING_CHUNK dwords and never straddles the ring end:
+; when fewer than that remain, the tail is filled with one-dword NOPs first. The
+; group, its padding and the reserve are counted against ring_floor (see the head
+; of this file), with one dword to spare, so no dword the command processor has
+; not read is overwritten.
+; Preserves rdi, rsi, rcx, r8, r9, rbp, r12..r15. Clobbers rdx, r11.
+; ----------------------------------------------------------------------------
+kfd_ring_take:
+    mov r10,[wptr_val]
+    mov eax,r10d
+    and eax,KFD_RING_MASK_DW            ; position in the ring
+    xor r11d,r11d                       ; dwords of padding to the ring end
+    cmp eax,(KFD_RING_DWORDS - KFD_RING_CHUNK)
+    jbe .sized
+    mov r11d,KFD_RING_DWORDS
+    sub r11d,eax
+.sized:
+    mov edx,edx
+    lea rdx,[rdx + r11 + KFD_RING_CHUNK]
+    add rdx,r10
+    sub rdx,[ring_floor]                ; dwords in use once the group is written, plus the reserve
+    cmp rdx,KFD_RING_DWORDS - 1
+    ja .full
+    mov rbx,[va_ring]
+    test r11d,r11d
+    jz .place
+    lea rdx,[rbx + rax*4]
+    add r10,r11
+.pad:
+    mov dword [rdx],PM4_NOP_1DW
+    add rdx,4
+    dec r11d
+    jnz .pad
+    xor eax,eax                         ; the group starts at the first dword of the ring
+.place:
+    lea rbx,[rbx + rax*4]
+    xor eax,eax
+    ret
+.full:
+    mov rax,-1
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_ring_reclaim() -> rax (0 the ring has room again, -1 the GPU does not consume it)
+; Bounded backpressure for a full ring: a fence behind everything queued, and a wait
+; for it (kfd_sync: 15 s at most). After a timeout the ring counts as stalled: later
+; calls only look whether that fence has arrived meanwhile and otherwise fail at once.
+; Preserves rdi, rsi, rcx, r8, r9 (the arguments of kfd_enqueue) and rbp, r12..r15.
+; ----------------------------------------------------------------------------
+kfd_ring_reclaim:
+    push rdi
+    push rsi
+    push rcx
+    push r8
+    push r9
+    cmp dword [ring_stalled],0
+    je .fence
+    mov rax,[va_sig]
+    mov rax,[rax]
+    cmp rax,[fence_seq]
+    mov rax,-1
+    jb .out                             ; still not there
+    ; The fence came in: everything in front of it was read. Groups queued behind it meanwhile
+    ; are not proved finished, so the batch state (queued_disps, the SH register cache) stays
+    ; as it is: the next dispatch keeps the barrier its caller asked for.
+    mov rax,[fence_wptr]
+    mov [ring_floor],rax
+    mov dword [ring_stalled],0
+    xor eax,eax
+    jmp .out
+.fence:
+    call kfd_sync
+.out:
+    pop r9
+    pop r8
+    pop rcx
+    pop rsi
+    pop rdi
+    ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
 ;             edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
-; Direct PM4 compute dispatch into 512 KiB ring with SH register caching.
+;             -> rax (0 queued, -1 nothing queued)
+; Direct PM4 compute dispatch into the ring with SH register caching.
 ;   barrier_flag:
 ;     0 = NOBAR (zero flush/acquire)
-;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM GLV|GLK|LOWER_WB)
-;     2 = SYS   (ACQUIRE_MEM +GL2_WB|GL2_INV|GLI_INV; also used on queued_disps==0)
+;     1 = BAR   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_BAR_GFX12: vector and scalar data caches)
+;     2 = SYS   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_SYS_GFX12: L2, metadata, L1, vector,
+;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
+; -1: the ring is full and a fence behind everything queued did not come back within
+; kfd_sync's timeout. Nothing was written; packets that are queued are untouched.
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
+    KFD_ENTRY KFD_ENTRY_ENQUEUE
     push rbx
     push rbp
     push r12
 
     mov r12d,edx                ; save grid_x
 
-    ; Ring wrap guard: ensure >= 64 contiguous dwords before ring end
-    mov r10,[wptr_val]
-    mov eax,r10d
-    and eax,KFD_RING_MASK_DW
-    cmp eax,(KFD_RING_DWORDS - 64)
-    jbe .ring_ok
-    mov r11d,KFD_RING_DWORDS
-    sub r11d,eax                ; remaining dwords to end of ring
-    add r10,r11
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
-.pad_lp:
-    mov dword [rbx],PM4_NOP_1DW
-    add rbx,4
-    dec r11d
-    jnz .pad_lp
-    xor eax,eax
+    ; Room for one packet group (at most 33 dwords here), wrap padding included
+.take:
+    mov edx,KFD_RING_RESERVE
+    call kfd_ring_take
+    test rax,rax
+    jz .ring_ok
+    call kfd_ring_reclaim       ; fence + bounded wait; frees the whole ring
+    test rax,rax
+    jz .take
+    jmp .out                    ; rax = -1
 .ring_ok:
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]       ; rbx = current PM4 ring write ptr
     xor ebp,ebp                 ; ebp = dwords emitted
 
     ; Barrier / Acquire logic
@@ -1083,7 +1232,8 @@ kfd_enqueue:
     sfence
     KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
 .no_kick:
-
+    xor eax,eax
+.out:
     pop r12
     pop rbp
     pop rbx
@@ -1094,6 +1244,7 @@ kfd_enqueue:
 ; Publishes wptr_val (dwords) and rings BAR2 doorbell without waiting.
 ; ----------------------------------------------------------------------------
 kfd_kick:
+    KFD_ENTRY KFD_ENTRY_KICK
     mov r10,[wptr_val]
     sfence
     mov rax,[va_ptrs]
@@ -1109,45 +1260,33 @@ kfd_kick:
 ; kfd_sync() -> rax (0 ok, -1 timeout)
 ; Appends CS_PARTIAL_FLUSH + RELEASE_MEM (64-bit monotonic fence_seq write to
 ; va_sig in coherent GTT), publishes wptr & rings BAR2 doorbell, spins until
-; [va_sig] >= fence_seq, and resets queued_disps = 0.
+; [va_sig] >= fence_seq, and resets queued_disps = 0. When the fence arrives,
+; every dword in front of it was read: ring_floor moves up to it.
 ; ----------------------------------------------------------------------------
 kfd_sync:
+    KFD_ENTRY KFD_ENTRY_SYNC
     push rbx
     push r12
     push r13
     push r14
     sub rsp,40                  ; [rsp+0] = ts_start (16B), [rsp+16] = ts_now (16B)
 
+    ; Room for the fence group (10 dwords). It may use the reserve every other group leaves.
+    xor edx,edx
+    call kfd_ring_take
+    test rax,rax
+    jnz .no_room
+
     mov r12,[fence_seq]
     inc r12
     mov [fence_seq],r12
-
-    ; Ring wrap guard (need 10 dwords)
-    mov r10,[wptr_val]
-    mov eax,r10d
-    and eax,KFD_RING_MASK_DW
-    cmp eax,(KFD_RING_DWORDS - 64)
-    jbe .ring_ok
-    mov r11d,KFD_RING_DWORDS
-    sub r11d,eax
-    add r10,r11
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
-.pad_lp:
-    mov dword [rbx],PM4_NOP_1DW
-    add rbx,4
-    dec r11d
-    jnz .pad_lp
-    xor eax,eax
-.ring_ok:
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
 
     ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE (2 dw)
     mov dword [rbx + 0*4], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + 1*4], PM4_CS_PARTIAL_FLUSH_OFFLD
 
-    ; RELEASE_MEM (8 dw): EOP_TS + GL2_WB|GL2_INV + 64-bit immediate write to va_sig
+    ; RELEASE_MEM (8 dw): end-of-pipe timestamp event with an L2 write-back (PM4_RELEASE_MEM_DW1)
+    ; and a 64-bit immediate write of the fence number to va_sig
     mov dword [rbx + 2*4], PM4_RELEASE_MEM_HDR
     mov dword [rbx + 3*4], PM4_RELEASE_MEM_DW1
     mov dword [rbx + 4*4], PM4_RELEASE_MEM_DW2
@@ -1163,6 +1302,14 @@ kfd_sync:
 
     add r10,10
     mov [wptr_val],r10
+    mov [fence_wptr],r10
+    jmp .publish
+.no_room:
+    ; A ring this full ends with a fence: every other group leaves room for one. So everything
+    ; queued is already in front of the last fence written, and that is the one to wait for.
+    mov r12,[fence_seq]
+    mov r10,[wptr_val]
+.publish:
     sfence
     mov rax,[va_ptrs]
     mov [rax],r10
@@ -1216,10 +1363,13 @@ kfd_sync:
     mov rdi,r12
     call kfd_print_hex64
     call kfd_pgm_cache_reset
+    mov dword [ring_stalled],1
     mov rax,-1
     jmp .ret
 .done:
     lfence
+    mov [ring_floor],r13        ; the fence behind everything queued arrived: the ring is free
+    mov dword [ring_stalled],0
     mov dword [queued_disps],0
     ; The queue is drained: code and descriptors may change before the next batch.
     ; Forget the cached COMPUTE_PGM_* state, so the next dispatch programs it again.
@@ -1239,6 +1389,7 @@ kfd_sync:
 ; programmed with. Clobbers nothing but flags.
 ; ----------------------------------------------------------------------------
 kfd_pgm_cache_reset:
+    KFD_ENTRY KFD_ENTRY_PGM_RESET
     mov qword [last_desc_va],0
     mov dword [last_lds_bytes],0xFFFFFFFF
     mov dword [last_block_x],0
@@ -1246,31 +1397,25 @@ kfd_pgm_cache_reset:
 
 ; ----------------------------------------------------------------------------
 ; kfd_cache_flush() -> rax (0 ok, -1 timeout)
-; Queues a system-scope ACQUIRE_MEM (instruction cache, L2, vector and scalar data
-; caches) behind everything already queued and waits for it with kfd_sync. Use it
-; after kernel code changed and before the first dispatch that runs the new code.
+; Queues a system-scope ACQUIRE_MEM (PM4_GCR_SYS_GFX12: instruction, L1, L2, metadata,
+; vector and scalar data caches) behind everything already queued and waits for it
+; with kfd_sync. Use it after kernel code changed and before the first dispatch that
+; runs the new code.
 ; ----------------------------------------------------------------------------
 kfd_cache_flush:
+    KFD_ENTRY KFD_ENTRY_CACHE_FLUSH
     push rbx
-    mov r10,[wptr_val]
-    mov eax,r10d
-    and eax,KFD_RING_MASK_DW
-    cmp eax,(KFD_RING_DWORDS - 64)
-    jbe .ring_ok
-    mov r11d,KFD_RING_DWORDS
-    sub r11d,eax                ; remaining dwords to end of ring
-    add r10,r11
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
-.pad_lp:
-    mov dword [rbx],PM4_NOP_1DW
-    add rbx,4
-    dec r11d
-    jnz .pad_lp
-    xor eax,eax
+.take:
+    mov edx,KFD_RING_RESERVE
+    call kfd_ring_take
+    test rax,rax
+    jz .ring_ok
+    call kfd_ring_reclaim
+    test rax,rax
+    jz .take
+    pop rbx
+    ret                         ; rax = -1: the ring is full and the GPU does not consume it
 .ring_ok:
-    mov rbx,[va_ring]
-    lea rbx,[rbx + rax*4]
     xor ecx,ecx
     cmp dword [queued_disps],0
     je .acquire
@@ -1304,6 +1449,7 @@ kfd_cache_flush:
 ; but flags.
 ; ----------------------------------------------------------------------------
 kfd_hdp_flush:
+    KFD_ENTRY KFD_ENTRY_HDP_FLUSH
     push rax
     sfence
     mov rax,[kfd_hdp_ptr]
@@ -1501,6 +1647,7 @@ kfd_vm_fence:
 ; kfd_fini() -> void
 ; ----------------------------------------------------------------------------
 kfd_fini:
+    KFD_ENTRY KFD_ENTRY_FINI
     lea rdx,[ioc_buf]
     mov eax,[queue_id]
     mov [rdx+0],eax

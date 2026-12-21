@@ -51,3 +51,14 @@ kfd_sim_syscall:
     mov rsp,rbp
     pop rbp
     ret
+
+; kfd_sim_call_misaligned(rdi = routine): call a routine the way the SysV convention forbids
+; (rsp + 8 not a multiple of 16 at its entry). Only for the test of the entry check itself.
+global kfd_sim_call_misaligned
+kfd_sim_call_misaligned:
+    push rbx
+    sub rsp,8
+    call rdi
+    add rsp,8
+    pop rbx
+    ret

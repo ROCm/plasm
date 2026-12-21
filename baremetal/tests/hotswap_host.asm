@@ -13,6 +13,16 @@
 ; bm_test_main() runs amd_m2_init: MEC/HQD bring-up, the M2 self tests, GPUVM setup
 ; and then amd_hotswap_run. Returns the number of failed hot-swap checks (0 = pass,
 ; -2 = the hot-swap test never ran).
+;
+; For the ring tests, after bm_test_main:
+;   bm_ring_flood(edi=packets, esi=kick every n, 0 = never) -> eax = packets appended
+;       appends numbered WRITE_DATA packets of varying length through amd_m2_ring_append,
+;       the routine under test, until one is refused. bm_flood_data != 0: every packet has
+;       that many data dwords (1..60) instead
+;   bm_ring_sync() -> eax (1 fence arrived, 0 timeout)       amd_m2_fence_kick_wait
+;   bm_hs_flood(edi=dispatches) -> eax = dispatches queued; bm_hs_status = status of the last call
+;       hs_enqueue of the published golden, without a sync in between
+;   bm_hs_sync() -> rax                                       hs_sync
 ; ============================================================================
 
 bits 64
@@ -45,7 +55,7 @@ global bm_hook
 bm_hook:        dq 0                        ; long hook(long event, long arg)
 
 section .text
-global bm_test_main
+global bm_test_main, bm_ring_flood, bm_ring_sync, bm_hs_flood, bm_hs_sync
 
 ; bm_event(edi=event, rsi=arg): preserves every register
 bm_event:
@@ -247,18 +257,148 @@ amd_fw_blob_ptr:                            ; no firmware bundle here: the calle
 %endif
 
 bm_test_main:
+    sub rsp,8
     mov dword [hsbm_result],-2
     call amd_m2_init
     mov eax,[hsbm_result]
+    add rsp,8
+    ret
+
+; bm_ring_flood(edi=packets, esi=kick interval) -> eax = packets appended before the first refusal
+; Packet k: WRITE_DATA of 1 + (k % 7) dwords (or of bm_flood_data dwords, when that is set) to the
+; M2 WRITE_DATA page, every data dword = BM_FLOOD_MARK | sequence number, so the device model can
+; tell that each packet ran once, in order and unchanged.
+%define BM_FLOOD_MARK   0x5EC00000
+%define BM_FLOOD_MAX    60                  ; data dwords: with the 4 header dwords one 64-dword packet
+bm_ring_flood:
+    push rbx
+    push r12
+    push r13
+    push r14
+    sub rsp,264                             ; one packet: 4 header dwords + up to BM_FLOOD_MAX data dwords
+    mov r12d,edi
+    mov r13d,esi
+    xor ebx,ebx
+.next:
+    cmp ebx,r12d
+    jae .done
+    mov eax,[bm_flood_seq]
+    xor edx,edx
+    mov ecx,7
+    div ecx
+    lea r14d,[rdx+1]                        ; data dwords of this packet
+    mov eax,[bm_flood_data]
+    test eax,eax
+    jz .sized
+    mov r14d,BM_FLOOD_MAX
+    cmp eax,r14d
+    cmovb r14d,eax
+.sized:
+    lea eax,[r14+2]                         ; PACKET3 count = body dwords - 1 = (3 + data) - 1
+    shl eax,16
+    or eax,0xC0003700
+    mov [rsp],eax
+    mov dword [rsp+4],((5 << 8) | (1 << 20)) ; destination memory, confirm the write
+    mov rax,[amd_fb_start]
+    add rax,M2_VRAM_WDATA_OFF
+    mov [rsp+8],eax
+    shr rax,32
+    mov [rsp+12],eax
+    mov eax,[bm_flood_seq]
+    or eax,BM_FLOOD_MARK
+    xor ecx,ecx
+.data:
+    mov [rsp+16+rcx*4],eax
+    inc ecx
+    cmp ecx,r14d
+    jb .data
+    mov rsi,rsp
+    lea ecx,[r14+4]
+    call amd_m2_ring_append
+    test eax,eax
+    jnz .done                               ; refused: the ring is full and the GPU does not consume it
+    inc dword [bm_flood_seq]
+    inc ebx
+    test r13d,r13d
+    jz .next
+    mov eax,ebx
+    xor edx,edx
+    div r13d
+    test edx,edx
+    jnz .next
+    call amd_m2_ring_kick
+    jmp .next
+.done:
+    mov eax,ebx
+    add rsp,264
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+bm_ring_sync:
+    sub rsp,8
+    mov edi,3000
+    call amd_m2_fence_kick_wait
+    add rsp,8
+    ret
+
+; bm_hs_flood(edi=dispatches) -> eax = dispatches queued before the first refusal
+bm_hs_flood:
+    push rbx
+    push r12
+    sub rsp,8
+    mov r12d,edi
+    xor ebx,ebx
+.next:
+    cmp ebx,r12d
+    jae .done
+    lea rdi,[ht_ctx]
+    mov esi,HT_SLOT
+    mov rdx,[ht_kernarg_gpu]
+    mov ecx,1                               ; one element: one workgroup
+    mov r8d,HS_BAR_DEFAULT
+    xor r9d,r9d
+    call hs_enqueue
+    mov [bm_hs_status],rax
+    test rax,rax
+    jnz .done
+    inc ebx
+    jmp .next
+.done:
+    mov eax,ebx
+    add rsp,8
+    pop r12
+    pop rbx
+    ret
+
+bm_hs_sync:
+    sub rsp,8
+    lea rdi,[ht_ctx]
+    call hs_sync
+    add rsp,8
     ret
 
 section .bss align=64
-global gpu_bar0, gpu_bar1, amd_fb_start, bm_gc_regs
+global gpu_bar0, gpu_bar1, amd_fb_start, bm_gc_regs, bm_hs_status, amd_m2_wptr, amd_m2_rfloor, bm_flood_data
     HSBM_BSS
 gpu_bar0:           resq 1
 gpu_bar1:           resq 1
 amd_fb_start:       resq 1
+bm_hs_status:       resq 1
+bm_flood_seq:       resd 1
+bm_flood_data:      resd 1                  ; 0, or the data dwords of every flood packet
+                    resd 1
+; the M2 queue state of efi/state.inc
 amd_m2_wptr:        resq 1
 amd_m2_fence_seq:   resq 1
 amd_m2_pkt_buf:     resd 64
+amd_m2_rfloor:      resq 1
+amd_m2_mark_seq:    resq 1
+amd_m2_mark_wptr:   resq 1
+amd_m2_force_seq:   resq 1
+amd_m2_force_wptr:  resq 1
+amd_m2_ring_dead:   resd 1
+                    resd 1
 bm_gc_regs:         resd 2 * 0x10000        ; GC registers, [segment][dword offset]

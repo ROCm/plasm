@@ -7,21 +7,31 @@
 ;   flush writes   sfence + HDP flush (kfd_hdp_flush; a no-op for system memory)
 ;   drain          kfd_sync: RELEASE_MEM fence behind everything queued
 ;   invalidate     kfd_pgm_cache_reset: forget the cached COMPUTE_PGM_* state
-;   flush icache   kfd_cache_flush: fenced system-scope ACQUIRE_MEM (GLI, GL2, GLV, GLK)
+;   flush icache   kfd_cache_flush: fenced system-scope ACQUIRE_MEM (instruction, L1, L2,
+;                  metadata, vector and scalar data caches)
 ;   enqueue        kfd_enqueue with the bundle address as the kernel descriptor;
-;                  kfd_enqueue programs PGM_LO/HI and RSRC1/2/3 from the bundle
+;                  kfd_enqueue programs PGM_LO/HI and RSRC1/2/3 from the bundle, with the
+;                  LDS size of the launch in RSRC2
 ;
 ; A bundle address is a kernel descriptor address, and CPU address == GPU address
 ; under KFD, so a bundle is dispatched exactly like a legacy kernel blob.
+;
+; Capabilities. The descriptor states what this backend always provides: a direct PM4
+; queue, RSRC3 from each image, the LDS size of each launch. It provisions no scratch
+; memory (COMPUTE_TMPRING_SIZE stays 0), so images with a private segment are refused.
+; Two more depend on what an open obtained and are passed to hs_init per context:
+;   HSB_CAP_HDP       the HDP flush page is mapped (kfd_hdp_ptr)
+;   HSB_CAP_CODE_RO   the code regions were allocated without GPU write permission
 ;
 ; Exports:
 ;   kfd_hs_backend                      backend descriptor (HSB_*)
 ;   kfd_hs_open(rdi=ctx, rsi=params) -> rax (0 ok, HS_E_BACKEND: no memory of that kind
 ;                                            (VRAM also needs the HDP flush page), or the
 ;                                            status of hs_init)
-;       Allocates the golden region and the staging arena and calls hs_init.
-;       params (KHO_*, kfd_hotswap.inc): placement, slots, region sizes, policy; on return
-;       KHO_CODE_RO tells whether the GPU can write to the code regions.
+;       Allocates the golden region and the staging arena as ONE buffer, so that both
+;       have the same access rights, and calls hs_init. params (KHO_*, kfd_hotswap.inc):
+;       placement, slots, region sizes, policy; on return KHO_CODE_RO tells whether the
+;       GPU can write to the code regions (the context's HSX_CAPS says the same).
 ; ============================================================================
 
 bits 64
@@ -47,9 +57,9 @@ global kfd_hs_open
 align 16, db 0
 kfd_hs_backend:
     dd HSB_ID_GFX1201_KFD_PM4
-    dd HSB_CAP_RSRC3 | HSB_CAP_HDP
+    dd HSB_CAP_RSRC3 | HSB_CAP_LDS_DYN
     dd KB_TGT_GFX1201
-    dd 0
+    dd KB_Q_PM4
     HSB_OP kfd_hs_backend, kfd_hs_flush_writes
     HSB_OP kfd_hs_backend, kfd_hs_drain
     HSB_OP kfd_hs_backend, kfd_hs_invalidate
@@ -59,6 +69,8 @@ kfd_hs_backend:
     HSB_OP kfd_hs_backend, kfd_hs_drain     ; sync
     dq 0                                    ; protect: access rights are fixed when the region is allocated
 
+; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes) and leaves
+; by a jump, so the runtime routine is entered in the same state: no misaligned nested call.
 kfd_hs_flush_writes:
     sfence
     jmp kfd_hdp_flush
@@ -73,15 +85,14 @@ kfd_hs_flush_icache:
     jmp kfd_cache_flush
 
 ; (rdi=backend ctx, rsi=launch record, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier)
+;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue: ring full, the GPU does not consume it)
 kfd_hs_enqueue:
     mov rdi,[rsi+HSE_BUNDLE_VA]             ; kernel descriptor == bundle
     mov eax,[rsi+HSE_WG_SIZE]
     mov rsi,rdx                             ; kernarg
     mov edx,ecx                             ; grid_x
     mov ecx,eax                             ; block_x
-    call kfd_enqueue                        ; r8d = lds_bytes, r9d = barrier
-    xor eax,eax
-    ret
+    jmp kfd_enqueue                         ; r8d = lds_bytes, r9d = barrier
 
 ; ----------------------------------------------------------------------------
 ; kfd_hs_open(rdi=ctx, rsi=params) -> rax
@@ -92,7 +103,7 @@ kfd_hs_open:
     push r13
     push r14
     push r15
-    sub rsp,HSI_BYTES + 8
+    sub rsp,HSI_BYTES
     mov rbx,rdi
     mov r12,rsi
 
@@ -106,46 +117,38 @@ kfd_hs_open:
 .flags:
     mov dword [r12+KHO_CODE_RO],1
     cmp dword [r12+KHO_CODE_RW],0
-    je .golden
+    je .alloc
     mov dword [r12+KHO_CODE_RO],0
     or r13d,KFD_MEM_WRITABLE
-.golden:
-
-    ; golden region: first without GPU write permission, then (older kernels) with
-    mov rdi,[r12+KHO_GOLD_BYTES]
+.alloc:
+    ; one buffer for both code regions: first without GPU write permission, then (kernels that
+    ; refuse such a mapping) with it, unless the caller insists on read-only code
+    mov r15,[r12+KHO_GOLD_BYTES]
+    mov rax,r15
+    or rax,[r12+KHO_STAGE_BYTES]
+    test rax,4095
+    jnz .no_memory                          ; both regions are whole pages
+    mov rdi,r15
+    add rdi,[r12+KHO_STAGE_BYTES]
     mov esi,r13d
     call kfd_alloc
     test rax,rax
-    jnz .golden_ok
+    jnz .allocated
     test r13d,KFD_MEM_WRITABLE
+    jnz .no_memory
+    test dword [r12+KHO_POLICY],HS_POL_REQUIRE_CODE_RO
     jnz .no_memory
     mov dword [r12+KHO_CODE_RO],0
     or r13d,KFD_MEM_WRITABLE
-    mov rdi,[r12+KHO_GOLD_BYTES]
+    mov rdi,r15
+    add rdi,[r12+KHO_STAGE_BYTES]
     mov esi,r13d
     call kfd_alloc
     test rax,rax
     jz .no_memory
-.golden_ok:
-    mov r14,rax
-
-    ; staging arena: same rights as the golden region
-    mov rdi,[r12+KHO_STAGE_BYTES]
-    mov esi,r13d
-    call kfd_alloc
-    test rax,rax
-    jnz .stage_ok
-    test r13d,KFD_MEM_WRITABLE
-    jnz .no_memory
-    mov dword [r12+KHO_CODE_RO],0
-    or r13d,KFD_MEM_WRITABLE
-    mov rdi,[r12+KHO_STAGE_BYTES]
-    mov esi,r13d
-    call kfd_alloc
-    test rax,rax
-    jz .no_memory
-.stage_ok:
-    mov r15,rax
+.allocated:
+    mov r14,rax                             ; golden region
+    add r15,rax                             ; staging arena, right behind it
     mov [r12+KHO_GOLD_VA],r14
     mov [r12+KHO_STAGE_VA],r15
 
@@ -166,8 +169,20 @@ kfd_hs_open:
     mov [rsp+HSI_NSLOTS],eax
     mov eax,[r12+KHO_POLICY]
     mov [rsp+HSI_POLICY],eax
-    mov rax,[r12+KHO_VERIFIER_HASH]
-    mov [rsp+HSI_VERIFIER_HASH],rax
+    mov rax,[r12+KHO_RULESET]
+    mov [rsp+HSI_RULESET],rax
+    ; what this open obtained, beyond what the backend always provides
+    xor eax,eax
+    cmp qword [kfd_hdp_ptr],0
+    je .no_hdp
+    or eax,HSB_CAP_HDP
+.no_hdp:
+    cmp dword [r12+KHO_CODE_RO],0
+    je .caps
+    or eax,HSB_CAP_CODE_RO
+.caps:
+    mov [rsp+HSI_CAPS],eax
+    mov dword [rsp+HSI_CAPS+4],0
     mov rdi,rbx
     mov rsi,rsp
     call hs_init
@@ -175,7 +190,7 @@ kfd_hs_open:
 .no_memory:
     mov rax,HS_E_BACKEND
 .out:
-    add rsp,HSI_BYTES + 8
+    add rsp,HSI_BYTES
     pop r15
     pop r14
     pop r13

@@ -13,23 +13,34 @@
 ;     `%define HS_FLAT`; the including file supplies bits 64 / default rel.
 ;
 ; Exports (SysV x86-64; preserve rbx, rbp, r12..r15; status in rax, 0 = ok):
-;   hs_init(rdi=ctx, rsi=cfg)                          -> status
-;   hs_golden(rdi=ctx, esi=slot, rdx=src, rcx=bytes)   -> image GPU address, or status < 0
-;   hs_seal(rdi=ctx)                                   -> status
-;   hs_stage(rdi=ctx, esi=slot, rdx=src, rcx=bytes)    -> image GPU address, or status < 0
-;   hs_commit(rdi=ctx, esi=slot, rdx=image)            -> status
-;   hs_rollback(rdi=ctx, esi=slot)                     -> status
-;   hs_rollback_all(rdi=ctx)                           -> status
-;   hs_release(rdi=ctx, rsi=image)                     -> status
-;   hs_enqueue(rdi=ctx, esi=slot, rdx=kernarg, ecx=n, r8d=barrier) -> status
-;   hs_sync(rdi=ctx)                                   -> status
+;   hs_init(rdi=ctx, rsi=cfg)                                      -> status
+;   hs_golden(rdi=ctx, esi=slot, rdx=src, rcx=bytes, r8=receipt)   -> image GPU address, or status < 0
+;   hs_seal(rdi=ctx)                                               -> status
+;   hs_stage(rdi=ctx, esi=slot, rdx=src, rcx=bytes, r8=receipt)    -> image GPU address, or status < 0
+;   hs_commit(rdi=ctx, esi=slot, rdx=image)                        -> status
+;   hs_rollback(rdi=ctx, esi=slot)                                 -> status
+;   hs_rollback_all(rdi=ctx)                                       -> status
+;   hs_quiesce(rdi=ctx)                                            -> status
+;   hs_release(rdi=ctx, rsi=image)                                 -> status
+;   hs_enqueue(rdi=ctx, esi=slot, rdx=kernarg, ecx=n, r8d=barrier, r9d=lds_bytes) -> status
+;   hs_sync(rdi=ctx)                                               -> status
 ;   hs_entry(rdi=ctx, esi=slot)                        -> rax = published launch record, 0 if none
-;   hs_validate_image(rdi=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=KB_F_GOLDEN|KB_F_CANDIDATE) -> status
+;   hs_validate_image(rdi=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=KB_F_GOLDEN|KB_F_CANDIDATE,
+;                     r9=receipt)                                  -> status
 ;   hs_image_crc(rdi=image, rsi=bundle_bytes)          -> eax = CRC-32C with the CRC field as zero
+;   hs_sha256(rdi=data, rsi=bytes, rdx=out[32])
 ;
-; One control thread calls everything except hs_enqueue / hs_entry / hs_sync;
-; those may run on the dispatch thread and read only HSX_ACTIVE and the table it
-; points to.
+; `receipt` is the host's static-gate receipt for the image (KR_*, kbundle.inc), or 0. It is
+; required, and must match the image byte for byte, under HS_POL_REQUIRE_VERIFIED. `src` and
+; `receipt` are host memory that does not change during the call.
+;
+; Threads: one control thread calls everything except hs_enqueue and hs_sync; those may run
+; on any number of dispatch threads. The admission gate described in hotswap.inc keeps a
+; dispatch out of a swap and serializes every backend operation.
+;
+; Test builds only (never in an engine or in the UEFI image):
+;   -DHS_TEST_HOOKS     calls [hs_test_hook](edi = HS_TP_*, rsi = ctx) at the marked points
+;   -DHS_TEST_UNGATED   removes the admission gate, to show what the concurrency tests detect
 ; ============================================================================
 
 %include "hotswap.inc"
@@ -43,13 +54,20 @@ global %1
 %1:
 %endmacro
 %else
+%ifdef HS_TEST_HOOKS
+%error "hotswap_core.asm: HS_TEST_HOOKS is for the unit-test build, not for a flat image"
+%endif
+%ifdef HS_TEST_UNGATED
+%error "hotswap_core.asm: HS_TEST_UNGATED is for the unit-test build, not for a flat image"
+%endif
 %macro HS_FN 1
 %1:
 %endmacro
 %endif
 
 ; HS_BCALL op - call a mandatory backend operation. rbx = ctx; rsi.. = arguments.
-; Every use sits at a 16-byte aligned stack (SysV), which test_hotswap_core.py checks.
+; Every use sits at a 16-byte aligned stack (SysV), which test_hotswap_core.py checks,
+; and inside the admission gate.
 %macro HS_BCALL 1
     mov r11,[rbx+HSX_BACKEND]
     mov rax,[r11+%1]
@@ -65,6 +83,104 @@ global %1
     or rax,rdx
     mov %1,rax
 %endmacro
+
+; ----------------------------------------------------------------------------
+; Admission gate (protocol: hotswap.inc). rbx = ctx. Clobber eax (ENTER only).
+;   HS_DISPATCH_ENTER / _LEAVE   one dispatch: stays out while a control operation
+;                                waits or runs, then holds the gate
+;   HS_CTL_ENTER / _LEAVE        a control operation: closes admission, waits until
+;                                the dispatch inside has left, holds the gate
+; ----------------------------------------------------------------------------
+%ifndef HS_TEST_UNGATED
+%macro HS_DISPATCH_ENTER 0
+%%wait:
+    cmp dword [rbx+HSX_CLOSING],0
+    je %%take
+    pause
+    jmp %%wait
+%%take:
+    mov eax,1
+    xchg [rbx+HSX_GATE],eax
+    test eax,eax
+    jz %%inside
+    pause
+    jmp %%wait
+%%inside:
+%endmacro
+%macro HS_DISPATCH_LEAVE 0
+    mov dword [rbx+HSX_GATE],0
+%endmacro
+%macro HS_CTL_ENTER 0
+    lock inc dword [rbx+HSX_CLOSING]
+%%take:
+    mov eax,1
+    xchg [rbx+HSX_GATE],eax
+    test eax,eax
+    jz %%inside
+%%wait:
+    pause
+    cmp dword [rbx+HSX_GATE],0
+    jne %%wait
+    jmp %%take
+%%inside:
+%endmacro
+%macro HS_CTL_LEAVE 0
+    mov dword [rbx+HSX_GATE],0
+    lock dec dword [rbx+HSX_CLOSING]
+%endmacro
+%else
+%macro HS_DISPATCH_ENTER 0
+%endmacro
+%macro HS_DISPATCH_LEAVE 0
+%endmacro
+%macro HS_CTL_ENTER 0
+%endmacro
+%macro HS_CTL_LEAVE 0
+%endmacro
+%endif
+
+; HS_TEST_POINT id - unit-test build: report that execution reached a marked point.
+; Preserves every register and the flags the code after it uses (none).
+%define HS_TP_ENQUEUE_LOADED 1              ; hs_enqueue has loaded HSX_ACTIVE
+%define HS_TP_VALIDATE_SIZED 2              ; hs_validate has read and checked the sizes of the image
+%ifdef HS_TEST_HOOKS
+extern hs_test_hook
+%macro HS_TEST_POINT 1
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push rbp
+    mov rax,[hs_test_hook]
+    test rax,rax
+    jz %%none
+    mov rbp,rsp
+    and rsp,-16
+    mov edi,%1
+    mov rsi,rbx
+    call rax
+    mov rsp,rbp
+%%none:
+    pop rbp
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+%endmacro
+%else
+%macro HS_TEST_POINT 1
+%endmacro
+%endif
 
 ; ----------------------------------------------------------------------------
 ; hs_crc_update(rdi=ptr, rsi=bytes, eax=crc state) -> eax, rdi = ptr + bytes
@@ -113,9 +229,227 @@ HS_FN hs_image_crc
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_validate_image(rdi=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=kind) -> status
-; kind = KB_F_GOLDEN or KB_F_CANDIDATE. Reads only host memory; changes nothing.
-; A candidate is also checked against the golden image of its slot.
+; hs_sha256(rdi=data, rsi=bytes, rdx=out) : out[0..31] = SHA-256(data[0..bytes))
+; Plain FIPS 180-4, scalar. Frame (rbp): W[64] at 0, last block(s) at 256,
+; state at 384, out pointer at 416, byte count at 424.
+; ----------------------------------------------------------------------------
+%define HS_SHA_W        0
+%define HS_SHA_TAIL     256
+%define HS_SHA_H        384
+%define HS_SHA_OUT      416
+%define HS_SHA_LEN      424
+%define HS_SHA_FRAME    440
+
+HS_FN hs_sha256
+    push rbx
+    push rbp
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp,HS_SHA_FRAME
+    mov rbp,rsp
+    mov [rbp+HS_SHA_OUT],rdx
+    mov [rbp+HS_SHA_LEN],rsi
+    mov dword [rbp+HS_SHA_H+0],0x6a09e667
+    mov dword [rbp+HS_SHA_H+4],0xbb67ae85
+    mov dword [rbp+HS_SHA_H+8],0x3c6ef372
+    mov dword [rbp+HS_SHA_H+12],0xa54ff53a
+    mov dword [rbp+HS_SHA_H+16],0x510e527f
+    mov dword [rbp+HS_SHA_H+20],0x9b05688c
+    mov dword [rbp+HS_SHA_H+24],0x1f83d9ab
+    mov dword [rbp+HS_SHA_H+28],0x5be0cd19
+    mov r12,rdi                 ; cursor
+    mov r13,rsi                 ; bytes left
+.whole:
+    cmp r13,64
+    jb .last
+    mov rsi,r12
+    call hs_sha256_block
+    add r12,64
+    sub r13,64
+    jmp .whole
+.last:
+    ; the rest, 0x80, zeros, and the bit count in the last 8 bytes of a block
+    lea rdi,[rbp+HS_SHA_TAIL]
+    mov rsi,r12
+    mov rcx,r13
+    rep movsb
+    mov byte [rdi],0x80
+    inc rdi
+    lea rcx,[rbp+HS_SHA_TAIL+128]
+    sub rcx,rdi
+    xor eax,eax
+    rep stosb
+    mov rax,[rbp+HS_SHA_LEN]
+    shl rax,3
+    bswap rax
+    cmp r13,56
+    jae .two
+    mov [rbp+HS_SHA_TAIL+56],rax
+    lea rsi,[rbp+HS_SHA_TAIL]
+    call hs_sha256_block
+    jmp .emit
+.two:
+    mov [rbp+HS_SHA_TAIL+120],rax
+    lea rsi,[rbp+HS_SHA_TAIL]
+    call hs_sha256_block
+    lea rsi,[rbp+HS_SHA_TAIL+64]
+    call hs_sha256_block
+.emit:
+    mov rdi,[rbp+HS_SHA_OUT]
+    xor ecx,ecx
+.word:
+    mov eax,[rbp+HS_SHA_H+rcx*4]
+    bswap eax
+    mov [rdi+rcx*4],eax
+    inc ecx
+    cmp ecx,8
+    jb .word
+    add rsp,HS_SHA_FRAME
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbp
+    pop rbx
+    ret
+
+; hs_sha256_block: rsi = one 64-byte block, rbp = frame. Preserves rbp, r12, r13.
+hs_sha256_block:
+    push r12
+    push r13
+    xor ecx,ecx
+.load:
+    mov eax,[rsi+rcx*4]
+    bswap eax
+    mov [rbp+HS_SHA_W+rcx*4],eax
+    inc ecx
+    cmp ecx,16
+    jb .load
+.schedule:
+    mov eax,[rbp+HS_SHA_W+rcx*4-8]      ; W[i-2]
+    mov edx,eax
+    mov ebx,eax
+    ror eax,17
+    ror edx,19
+    shr ebx,10
+    xor eax,edx
+    xor eax,ebx
+    add eax,[rbp+HS_SHA_W+rcx*4-28]     ; W[i-7]
+    mov edx,[rbp+HS_SHA_W+rcx*4-60]     ; W[i-15]
+    mov ebx,edx
+    mov edi,edx
+    ror edx,7
+    ror ebx,18
+    shr edi,3
+    xor edx,ebx
+    xor edx,edi
+    add eax,edx
+    add eax,[rbp+HS_SHA_W+rcx*4-64]     ; W[i-16]
+    mov [rbp+HS_SHA_W+rcx*4],eax
+    inc ecx
+    cmp ecx,64
+    jb .schedule
+
+    mov r8d,[rbp+HS_SHA_H+0]            ; a
+    mov r9d,[rbp+HS_SHA_H+4]            ; b
+    mov r10d,[rbp+HS_SHA_H+8]           ; c
+    mov r11d,[rbp+HS_SHA_H+12]          ; d
+    mov r14d,[rbp+HS_SHA_H+16]          ; e
+    mov r15d,[rbp+HS_SHA_H+20]          ; f
+    mov esi,[rbp+HS_SHA_H+24]           ; g
+    mov edi,[rbp+HS_SHA_H+28]           ; h
+    lea r12,[hs_k256]
+    xor ecx,ecx
+.round:
+    mov eax,r14d
+    mov edx,r14d
+    mov ebx,r14d
+    ror eax,6
+    ror edx,11
+    ror ebx,25
+    xor eax,edx
+    xor eax,ebx                         ; S1(e)
+    add eax,edi                         ; + h
+    mov edx,r15d
+    xor edx,esi
+    and edx,r14d
+    xor edx,esi                         ; Ch(e,f,g)
+    add eax,edx
+    add eax,[r12+rcx*4]                 ; + K[i]
+    add eax,[rbp+HS_SHA_W+rcx*4]        ; + W[i]   = T1
+    mov edx,r8d
+    mov ebx,r8d
+    mov r13d,r8d
+    ror edx,2
+    ror ebx,13
+    ror r13d,22
+    xor edx,ebx
+    xor edx,r13d                        ; S0(a)
+    mov ebx,r8d
+    or ebx,r9d
+    and ebx,r10d
+    mov r13d,r8d
+    and r13d,r9d
+    or ebx,r13d                         ; Maj(a,b,c)
+    add edx,ebx                         ; T2
+    mov edi,esi                         ; h = g
+    mov esi,r15d                        ; g = f
+    mov r15d,r14d                       ; f = e
+    lea r14d,[r11+rax]                  ; e = d + T1
+    mov r11d,r10d                       ; d = c
+    mov r10d,r9d                        ; c = b
+    mov r9d,r8d                         ; b = a
+    lea r8d,[rax+rdx]                   ; a = T1 + T2
+    inc ecx
+    cmp ecx,64
+    jb .round
+    add [rbp+HS_SHA_H+0],r8d
+    add [rbp+HS_SHA_H+4],r9d
+    add [rbp+HS_SHA_H+8],r10d
+    add [rbp+HS_SHA_H+12],r11d
+    add [rbp+HS_SHA_H+16],r14d
+    add [rbp+HS_SHA_H+20],r15d
+    add [rbp+HS_SHA_H+24],esi
+    add [rbp+HS_SHA_H+28],edi
+    pop r13
+    pop r12
+    ret
+
+; ----------------------------------------------------------------------------
+; hs_receipt_match(rdi=image, rsi=bundle bytes, rdx=receipt) -> rax
+; 0 when the receipt's digest is the SHA-256 of exactly these bytes, else
+; HS_E_UNVERIFIED. The digest is computed here, never taken from the image.
+; ----------------------------------------------------------------------------
+hs_receipt_match:
+    push rbx
+    sub rsp,KR_DIGEST_BYTES
+    mov rbx,rdx
+    mov rdx,rsp
+    call hs_sha256
+    mov rax,[rsp]
+    xor rax,[rbx+KR_DIGEST]
+    mov rcx,[rsp+8]
+    xor rcx,[rbx+KR_DIGEST+8]
+    or rax,rcx
+    mov rcx,[rsp+16]
+    xor rcx,[rbx+KR_DIGEST+16]
+    or rax,rcx
+    mov rcx,[rsp+24]
+    xor rcx,[rbx+KR_DIGEST+24]
+    or rax,rcx
+    jz .out                     ; rax = 0
+    mov rax,HS_E_UNVERIFIED
+.out:
+    add rsp,KR_DIGEST_BYTES
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; hs_validate_image(rdi=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=kind, r9=receipt) -> status
+; kind = KB_F_GOLDEN or KB_F_CANDIDATE (anything else: HS_E_ARG). Reads only host memory;
+; changes nothing. A candidate is also checked against the golden image of its slot.
 ; ----------------------------------------------------------------------------
 HS_FN hs_validate_image
     push rbx
@@ -123,6 +457,12 @@ HS_FN hs_validate_image
     mov rax,HS_E_STATE
     cmp dword [rbx+HSX_STATE],HS_ST_NONE
     je .out
+    mov rax,HS_E_ARG
+    cmp r8d,KB_F_GOLDEN
+    je .kind_ok
+    cmp r8d,KB_F_CANDIDATE
+    jne .out
+.kind_ok:
     mov rax,HS_E_SLOT
     cmp ecx,[rbx+HSX_NSLOTS]
     jae .out
@@ -140,13 +480,22 @@ HS_FN hs_validate_image
     pop rbx
     ret
 
-; hs_validate: rbx=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=kind -> rax
+; hs_validate: rbx=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=kind (KB_F_GOLDEN or KB_F_CANDIDATE),
+;              r9=receipt -> rax; when rax = 0 also rdx = bundle bytes, rcx = guard bytes
+; The two sizes are read from the source once, checked, and kept in the frame ([rsp+0] bundle
+; bytes, [rsp+8] guard bytes): the checksum and the digest here, and the copy the caller makes
+; with the returned values, all use those, whatever the source holds later.
 hs_validate:
     push r12
     push r13
     push r14
     push r15
+    push rbp
+    sub rsp,16
+    mov qword [rsp+0],0
+    mov qword [rsp+8],0
     mov r12,rsi                 ; image in host memory
+    mov rbp,r9                  ; receipt (host-owned), or 0
     mov r9,rdx                  ; bytes available at src
     mov r14d,ecx                ; slot
     mov r15d,r8d                ; kind
@@ -164,7 +513,7 @@ hs_validate:
     cmp word [r12+KB_HDR_SIZE],KB_HDR_BYTES
     jne .out
 
-    ; built for this target: id, wave size, queue kind, kernel_code_properties
+    ; built for this target and for the queue kind of this backend
     mov rax,HS_E_TARGET
     mov cx,[r12+KB_TARGET]
     cmp cx,[r13+KBT_ID]
@@ -172,8 +521,8 @@ hs_validate:
     mov cl,[r12+KB_WAVE]
     cmp cl,[r13+KBT_WAVE]
     jne .out
-    mov cl,[r12+KB_QUEUE]
-    cmp cl,[r13+KBT_QUEUE]
+    movzx ecx,byte [r12+KB_QUEUE]
+    cmp ecx,[rbx+HSX_QUEUE]
     jne .out
     mov cx,[r12+KB_KCP]
     cmp cx,[r13+KBT_KCP]
@@ -196,18 +545,23 @@ hs_validate:
     jnz .out
 .flags_ok:
 
-    ; static-gate receipt
+    ; static-gate receipt: a host-owned record, passed beside the image. Nothing inside the
+    ; image counts. Its digest is compared with these bytes at the end.
     test dword [rbx+HSX_POLICY],HS_POL_REQUIRE_VERIFIED
-    jz .verified_ok
+    jz .receipt_ok
     mov rax,HS_E_UNVERIFIED
-    test ecx,KB_F_VERIFIED
+    test rbp,rbp
     jz .out
-    mov rdx,[rbx+HSX_VERIFIER_HASH]
-    test rdx,rdx
-    jz .verified_ok
-    cmp rdx,[r12+KB_VERIFIER_HASH]
+    cmp dword [rbp+KR_MAGIC_OFF],KR_MAGIC
     jne .out
-.verified_ok:
+    cmp dword [rbp+KR_VERSION_OFF],KR_VERSION
+    jne .out
+    mov rdx,[rbx+HSX_RULESET]
+    test rdx,rdx
+    jz .receipt_ok
+    cmp rdx,[rbp+KR_RULESET]
+    jne .out
+.receipt_ok:
 
     ; generation 0 is the golden image and only that
     mov rax,HS_E_GENERATION
@@ -222,7 +576,7 @@ hs_validate:
     jz .out
 .gen_ok:
 
-    ; sizes
+    ; sizes (read once: see the head of this routine)
     mov rax,HS_E_SIZE
     mov ecx,[r12+KB_BUNDLE_BYTES]
     cmp rcx,r9
@@ -240,10 +594,26 @@ hs_validate:
     jb .out
     test edx,KB_PAGE - 1
     jnz .out
+    mov [rsp+0],rcx
+    mov [rsp+8],rdx
+    HS_TEST_POINT HS_TP_VALIDATE_SIZED
 
-    ; the header repeats the kernel descriptor exactly
+    ; the header repeats the kernel descriptor exactly; the descriptor uses none of its reserved
+    ; bytes and preloads nothing beyond what kernel_code_properties names
     mov rax,HS_E_DESC
     cmp qword [r12+KD_ENTRY_OFF],KB_CODE_OFF
+    jne .out
+    cmp dword [r12+KD_RSVD0],0
+    jne .out
+    cmp qword [r12+KD_RSVD1],0
+    jne .out
+    cmp qword [r12+KD_RSVD1+8],0
+    jne .out
+    cmp dword [r12+KD_RSVD1+16],0
+    jne .out
+    cmp word [r12+KD_KERNARG_PRELOAD],0
+    jne .out
+    cmp dword [r12+KD_RSVD3],0
     jne .out
     mov ecx,[r12+KD_LDS_BYTES]
     cmp ecx,[r12+KB_LDS_BYTES]
@@ -263,20 +633,31 @@ hs_validate:
     mov cx,[r12+KD_KCP]
     cmp cx,[r12+KB_KCP]
     jne .out
-    ; RSRC2: on a PM4 target the header value has the static LDS size folded in,
-    ; on an AQL target it is the descriptor value
+    ; RSRC2: a PM4 backend programs the header value, which has the static LDS size folded in
+    ; (in the target's unit; a size that does not fit the field is refused, never truncated). On
+    ; an AQL queue the command processor reads the descriptor and derives LDS_SIZE itself: the
+    ; field is zero there, and the header repeats the descriptor.
     mov edx,[r12+KD_RSRC2]
-    cmp byte [r13+KBT_QUEUE],KB_Q_PM4
-    jne .rsrc2_cmp
+    mov r11d,[r13+KBT_LDS_FIELD_MASK]
+    cmp dword [rbx+HSX_QUEUE],KB_Q_PM4
+    je .rsrc2_fold
+    movzx ecx,byte [r13+KBT_LDS_FIELD_SHIFT]
+    shl r11d,cl
+    test edx,r11d
+    jnz .out
+    jmp .rsrc2_cmp
+.rsrc2_fold:
     mov r10d,[r12+KB_LDS_BYTES]
     movzx ecx,byte [r13+KBT_LDS_UNIT_LOG2]
-    mov r11d,1
-    shl r11d,cl
-    dec r11d
-    add r10d,r11d
-    shr r10d,cl                 ; LDS units, rounded up
-    mov r11d,[r13+KBT_LDS_FIELD_MASK]
-    and r10d,r11d
+    mov eax,1
+    shl rax,cl
+    dec rax
+    add r10,rax
+    shr r10,cl                  ; LDS units, rounded up
+    mov rax,HS_E_LDS
+    cmp r10,r11
+    ja .out                     ; more than RSRC2.LDS_SIZE holds
+    mov rax,HS_E_DESC
     movzx ecx,byte [r13+KBT_LDS_FIELD_SHIFT]
     shl r10d,cl
     shl r11d,cl
@@ -286,6 +667,15 @@ hs_validate:
 .rsrc2_cmp:
     cmp edx,[r12+KB_RSRC2]
     jne .out
+
+    ; no priority, privilege, debug, trap, exception or reserved bit, in a golden or a candidate
+    mov rax,HS_E_MODE
+    mov ecx,[r12+KB_RSRC1]
+    test ecx,[r13+KBT_RSRC1_DENY]
+    jnz .out
+    mov ecx,[r12+KB_RSRC2]
+    test ecx,[r13+KBT_RSRC2_DENY]
+    jnz .out
 
     ; RSRC3: the right kind for the target, only the bits it defines, and a value
     ; the backend can actually program
@@ -298,16 +688,16 @@ hs_validate:
     not edx
     test ecx,edx
     jnz .out
-    cmp byte [r13+KBT_QUEUE],KB_Q_AQL
+    cmp dword [rbx+HSX_QUEUE],KB_Q_AQL
     je .rsrc3_ok                ; the command processor reads RSRC3 from the descriptor
-    mov r10,[rbx+HSX_BACKEND]
-    test dword [r10+HSB_CAPS],HSB_CAP_RSRC3
+    test dword [rbx+HSX_CAPS],HSB_CAP_RSRC3
     jnz .rsrc3_ok
     cmp ecx,[r13+KBT_RSRC3_LEGACY]
     jne .out                    ; this host programs one RSRC3 value for every kernel
 .rsrc3_ok:
 
-    ; registers: declared <= allocated by RSRC1 <= what the target has
+    ; registers: declared <= allocated by RSRC1 <= what the target has. (That the code uses
+    ; no register above the declared count is a rule of the static gate, which decodes it.)
     mov rax,HS_E_REGS
     movzx ecx,word [r12+KB_VGPRS]
     test ecx,ecx
@@ -318,31 +708,99 @@ hs_validate:
     cmp ecx,edx
     ja .out
     mov edx,[r12+KB_RSRC1]
-    and edx,0x3F
+    and edx,KD_RSRC1_VGPRS_MASK
     inc edx
     movzx r10d,byte [r13+KBT_VGPR_GRANULE]
-    imul edx,r10d
+    imul edx,r10d                           ; vector registers RSRC1 allocates
     cmp ecx,edx
     ja .out
-    movzx ecx,word [r12+KB_SGPRS]
+    movzx r10d,word [r13+KBT_VGPR_MAX]
+    cmp edx,r10d
+    ja .out                                 ; more allocated than the target has
+    ; accumulation registers (CDNA): one register file, VGPRs below RSRC3's accumulation
+    ; offset and the accumulation registers from there to the end of the allocation
+    movzx r10d,word [r12+KB_AGPRS]
+    cmp byte [r13+KBT_RSRC3_KIND],KB_R3_ACCUM
+    je .accum
+    test r10d,r10d
+    jnz .out                                ; the target has no accumulation registers
+    jmp .agpr_ok
+.accum:
+    mov r11d,[r12+KB_RSRC3]
+    and r11d,0x3F
+    inc r11d
+    shl r11d,2                              ; first accumulation register
+    movzx ecx,word [r12+KB_VGPRS]
+    cmp ecx,r11d
+    ja .out
+    add r11d,r10d
+    cmp r11d,edx
+    ja .out
+.agpr_ok:
+    movzx ecx,word [r12+KB_SGPRS]           ; declared SGPRs
     movzx edx,word [r13+KBT_SGPR_MAX]
     cmp ecx,edx
     ja .out
+    mov r10d,[r12+KB_RSRC1]
+    shr r10d,KD_RSRC1_SGPRS_SHIFT
+    and r10d,KD_RSRC1_SGPRS_MASK            ; RSRC1.SGPRS
+    movzx r11d,byte [r13+KBT_SGPR_GRANULE]
+    test r11d,r11d
+    jnz .sgpr_blocks
+    test r10d,r10d                          ; not encoded on this target: the field is 0 and
+    jnz .out                                ; every addressable SGPR is allocated
+    jmp .sgpr_ok
+.sgpr_blocks:
+    inc r10d
+    imul r10d,r11d                          ; SGPRs RSRC1 allocates
+    lea r9d,[rcx+KB_SGPR_RESERVED]          ; the kernel's own and the reserved ones above them
+    cmp r9d,r10d
+    ja .out                                 ; more than are allocated
+    sub r10d,r11d
+    add edx,KB_SGPR_RESERVED
+    cmp r10d,edx
+    jae .out                                ; allocation beyond the target's last block
+.sgpr_ok:
+    ; user SGPRs: the header repeats RSRC2.USER_SGPR; the contract preloads the kernarg
+    ; segment pointer and nothing else; the preloaded registers are among the declared ones
+    mov edx,[r12+KB_RSRC2]
+    shr edx,KD_RSRC2_USER_SGPR_SHIFT
+    and edx,KD_RSRC2_USER_SGPR_MASK
+    movzx r10d,word [r12+KB_USER_SGPRS]
+    cmp r10d,edx
+    jne .out
+    cmp r10d,KB_USER_SGPRS_KERNARG
+    jne .out
+    cmp r10d,ecx
+    ja .out
 
-    ; LDS
+    ; LDS: static size within the target; a larger per-launch size only where the backend
+    ; programs the LDS size of each launch
     mov rax,HS_E_LDS
     mov ecx,[r12+KB_LDS_BYTES]
     mov edx,[r13+KBT_LDS_MAX]
     cmp ecx,edx
     ja .out
     mov r10d,[r12+KB_LDS_DYN_MAX]
-    cmp r10d,edx
-    ja .out
     test r10d,r10d
     jz .lds_ok
+    cmp r10d,edx
+    ja .out
     cmp r10d,ecx
     jb .out
+    test dword [rbx+HSX_CAPS],HSB_CAP_LDS_DYN
+    jz .out
 .lds_ok:
+
+    ; scratch: only where the backend provisions it
+    mov rax,HS_E_SCRATCH
+    test dword [rbx+HSX_CAPS],HSB_CAP_SCRATCH
+    jnz .scratch_ok
+    cmp dword [r12+KB_SCRATCH_BYTES],0
+    jne .out
+    test dword [r12+KB_RSRC2],KD_RSRC2_SCRATCH_EN
+    jnz .out
+.scratch_ok:
 
     ; launch record
     mov rax,HS_E_LAUNCH
@@ -373,7 +831,7 @@ hs_validate:
 
     ; a candidate keeps the slot's contract and may change only what a kernel owns:
     ; register counts in RSRC1, LDS_SIZE in RSRC2, RSRC3. Every other RSRC bit
-    ; (privilege, debug, traps, float mode, user SGPRs, ...) is pinned to the golden.
+    ; (privilege, debug, traps, float mode, user SGPRs, scratch, ...) is pinned to the golden.
     cmp r15d,KB_F_CANDIDATE
     jne .crc
     mov ecx,r14d
@@ -407,13 +865,24 @@ hs_validate:
 
 .crc:
     mov rdi,r12
-    mov esi,[r12+KB_BUNDLE_BYTES]
+    mov rsi,[rsp+0]
     call hs_image_crc
     cmp eax,[r12+KB_CRC]
     mov rax,HS_E_CRC
     jne .out
+    ; the receipt was issued for exactly these bytes
     xor eax,eax
+    test dword [rbx+HSX_POLICY],HS_POL_REQUIRE_VERIFIED
+    jz .out
+    mov rdi,r12
+    mov rsi,[rsp+0]
+    mov rdx,rbp
+    call hs_receipt_match
 .out:
+    mov rdx,[rsp+0]
+    mov rcx,[rsp+8]
+    add rsp,16
+    pop rbp
     pop r15
     pop r14
     pop r13
@@ -422,57 +891,64 @@ hs_validate:
 
 ; ----------------------------------------------------------------------------
 ; hs_install: rbx=ctx, rdi=destination (CPU mapping of GPU-visible memory),
-;             rsi=image in host memory, rdx=bundle bytes -> rax
+;             rsi=image in host memory, rdx=bundle bytes, ecx=guard bytes,
+;             r8=receipt -> rax
 ; Writes the image and its executable guard, makes the writes visible to the GPU
-; and reads the image back through the same mapping.
+; and checks the installed copy through the same mapping: its checksum, and under
+; HS_POL_REQUIRE_VERIFIED that it is byte for byte what the receipt was issued for.
+; The sizes are the caller's, read once and checked against the cell: nothing here
+; depends on a second read of the source header.
 ; ----------------------------------------------------------------------------
 hs_install:
     push r12
     push r13
     push r14
+    push r15
+    sub rsp,8                   ; the backend operation is called with a 16-byte aligned stack
     mov r12,rdi
-    mov r13,rsi
     mov r14,rdx
+    mov r15,r8
+    mov r13d,ecx                ; guard bytes
     mov rcx,rdx
     rep movsb                   ; descriptor + header + code
     ; from the end of the code to the end of its page, then the guard: s_endpgm
     lea rcx,[r14+KB_PAGE-1]
     and rcx,-KB_PAGE
     sub rcx,r14
-    mov eax,[r13+KB_GUARD]
-    add rcx,rax
+    add rcx,r13
     shr rcx,2
     mov r8,[rbx+HSX_TARGET]
     mov eax,[r8+KBT_ENDPGM]
     rep stosd
     sfence
+    HS_CTL_ENTER                ; a backend operation: never beside a dispatch
     HS_BCALL HSB_FLUSH_WRITES
+    HS_CTL_LEAVE
     mov rdi,r12
     mov rsi,r14
     call hs_image_crc
-    cmp eax,[r13+KB_CRC]
+    cmp eax,[r12+KB_CRC]
     mov rax,HS_E_READBACK
     jne .out
     xor eax,eax
+    test dword [rbx+HSX_POLICY],HS_POL_REQUIRE_VERIFIED
+    jz .out
+    mov rdi,r12
+    mov rsi,r14
+    mov rdx,r15
+    call hs_receipt_match
+    test rax,rax
+    jz .out
+    mov rax,HS_E_READBACK       ; what was installed is not what was verified
 .out:
+    add rsp,8
+    pop r15
     pop r14
     pop r13
     pop r12
     ret
 
-; hs_image_span: rsi=image in host memory -> rax = bytes an installed image occupies
-; (code rounded up to a page, plus the guard). Clobbers nothing else.
-hs_image_span:
-    mov eax,[rsi+KB_BUNDLE_BYTES]
-    add rax,KB_PAGE-1
-    and rax,-KB_PAGE
-    push rcx
-    mov ecx,[rsi+KB_GUARD]
-    add rax,rcx
-    pop rcx
-    ret
-
-; hs_fill_entry: rdi=launch record, rsi=image in host memory, rdx=GPU address, ecx=cell
+; hs_fill_entry: rdi=launch record, rsi=installed image (CPU mapping), rdx=GPU address, ecx=cell
 hs_fill_entry:
     mov [rdi+HSE_BUNDLE_VA],rdx
     mov rax,[rsi+KB_GENERATION]
@@ -499,11 +975,30 @@ hs_fill_entry:
     mov [rdi+HSE_FLAGS],ax
     mov eax,[rsi+KB_KERNARG_BYTES]
     mov [rdi+HSE_KERNARG_BYTES],eax
-    mov eax,[rsi+KB_CRC]
-    mov [rdi+HSE_CRC],eax
+    mov eax,[rsi+KB_SCRATCH_BYTES]
+    mov [rdi+HSE_SCRATCH_BYTES],eax
     mov [rdi+HSE_CELL],ecx
     mov eax,[rsi+KB_LDS_DYN_MAX]
     mov [rdi+HSE_LDS_DYN_MAX],eax
+    ret
+
+; hs_promote_draining: rbx=ctx. A drain and a cache invalidate have completed with admission
+; closed: nothing can refer to an unpublished image any more. Clobbers rax, rcx, rdx.
+hs_promote_draining:
+    cmp dword [rbx+HSX_DRAINING],0
+    je .done
+    mov ecx,[rbx+HSX_NCELLS]
+    lea rdx,[rbx+HSX_CELLS]
+.cell:
+    cmp dword [rdx+HSC_STATE],HSC_DRAINING
+    jne .next
+    mov dword [rdx+HSC_STATE],HSC_RETIRED
+.next:
+    add rdx,HSC_BYTES
+    dec ecx
+    jnz .cell
+    mov dword [rbx+HSX_DRAINING],0
+.done:
     ret
 
 ; ----------------------------------------------------------------------------
@@ -530,6 +1025,16 @@ HS_FN hs_init
     lea r8,[kb_targets]
     add r8,rcx
     mov [rbx+HSX_TARGET],r8
+    ; the backend drives one queue kind, and it is one this target is qualified for
+    mov ecx,[rdx+HSB_QUEUE]
+    cmp ecx,KB_Q_PM4
+    je .queue_named
+    cmp ecx,KB_Q_AQL
+    jne .out
+.queue_named:
+    test cl,[r8+KBT_QUEUES]
+    jz .out
+    mov [rbx+HSX_QUEUE],ecx
     ; every mandatory operation is provided (rebind and protect are optional)
     cmp qword [rdx+HSB_FLUSH_WRITES],0
     je .out
@@ -546,6 +1051,22 @@ HS_FN hs_init
     mov [rbx+HSX_BACKEND],rdx
     mov rcx,[r12+HSI_BCTX]
     mov [rbx+HSX_BCTX],rcx
+    ; capabilities in effect: the backend's, plus the per-context ones its opener obtained
+    mov ecx,[r12+HSI_CAPS]
+    test ecx,~HSB_CAP_RUNTIME
+    jnz .out
+    or ecx,[rdx+HSB_CAPS]
+    mov [rbx+HSX_CAPS],ecx
+    mov r9d,[r12+HSI_POLICY]
+    test r9d,~(HS_POL_REQUIRE_VERIFIED | HS_POL_REQUIRE_CODE_RO)
+    jnz .out
+    test r9d,HS_POL_REQUIRE_CODE_RO
+    jz .policy_ok
+    mov rax,HS_E_BACKEND
+    test ecx,HSB_CAP_CODE_RO
+    jz .out                     ; the GPU could write to the code regions
+    mov rax,HS_E_ARG
+.policy_ok:
 
     mov ecx,[r12+HSI_NSLOTS]
     test ecx,ecx
@@ -609,8 +1130,8 @@ HS_FN hs_init
 
     mov ecx,[r12+HSI_POLICY]
     mov [rbx+HSX_POLICY],ecx
-    mov rcx,[r12+HSI_VERIFIER_HASH]
-    mov [rbx+HSX_VERIFIER_HASH],rcx
+    mov rcx,[r12+HSI_RULESET]
+    mov [rbx+HSX_RULESET],rcx
     mov dword [rbx+HSX_STATE],HS_ST_INIT
     xor eax,eax
 .out:
@@ -619,8 +1140,9 @@ HS_FN hs_init
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_golden(rdi=ctx, esi=slot, rdx=src, rcx=bytes) -> image GPU address / status < 0
+; hs_golden(rdi=ctx, esi=slot, rdx=src, rcx=bytes, r8=receipt) -> image GPU address / status < 0
 ; Installs the reviewed baseline image of a slot into the golden region.
+; Frame: [rsp+0] bundle bytes, [rsp+8] guard bytes (as hs_validate read and checked them).
 ; ----------------------------------------------------------------------------
 HS_FN hs_golden
     push rbx
@@ -628,10 +1150,13 @@ HS_FN hs_golden
     push r13
     push r14
     push r15
+    push rbp
+    sub rsp,24
     mov rbx,rdi
     mov r12d,esi
     mov r13,rdx
     mov r14,rcx
+    mov rbp,r8                  ; receipt
     mov rax,HS_E_STATE
     cmp dword [rbx+HSX_STATE],HS_ST_INIT
     jne .out
@@ -648,46 +1173,59 @@ HS_FN hs_golden
     mov rdx,r14
     mov ecx,r12d
     mov r8d,KB_F_GOLDEN
+    mov r9,rbp
     call hs_validate
     test rax,rax
     jnz .reject
 
-    mov rsi,r13
-    call hs_image_span
-    mov r14,rax                 ; bytes this image occupies
+    ; the sizes hs_validate checked; every later step uses these copies
+    mov [rsp+0],rdx
+    mov [rsp+8],rcx
+    mov rax,rdx
+    add rax,KB_PAGE-1
+    and rax,-KB_PAGE
+    add rax,rcx
+    mov r14,rax                 ; bytes this image occupies: code rounded up to a page + guard
     add rax,[rbx+HSX_GOLD_USED]
     cmp rax,[rbx+HSX_GOLD_BYTES]
-    mov rax,HS_E_NOSPACE
-    ja .reject
+    mov rdx,HS_E_NOSPACE
+    ja .reject_rdx
 
     mov rdi,[rbx+HSX_GOLD_CPU]
     add rdi,[rbx+HSX_GOLD_USED]
     mov rsi,r13
-    mov edx,[r13+KB_BUNDLE_BYTES]
+    mov rdx,[rsp+0]
+    mov ecx,[rsp+8]
+    mov r8,rbp
     call hs_install
     test rax,rax
     jnz .reject
 
+    mov rsi,[rbx+HSX_GOLD_CPU]
+    add rsi,[rbx+HSX_GOLD_USED] ; the installed image
     mov rdx,[rbx+HSX_GOLD_GPU]
-    add rdx,[rbx+HSX_GOLD_USED] ; GPU address of the image
+    add rdx,[rbx+HSX_GOLD_USED] ; its GPU address
     add [rbx+HSX_GOLD_USED],r14
     mov [r15+HSR_GOLDEN_VA],rdx
-    mov eax,[r13+KB_CONTRACT]
+    mov eax,[rsi+KB_CONTRACT]
     mov [r15+HSR_CONTRACT],eax
     mov dword [r15+HSR_ACTIVE_CELL],HS_CELL_GOLDEN
     mov ecx,r12d
     shl rcx,HSE_SHIFT
     lea rdi,[rbx+HSX_TBL_GOLDEN+HST_ENTRIES]
     add rdi,rcx
-    mov rsi,r13
     mov ecx,HS_CELL_GOLDEN
     call hs_fill_entry
     mov rax,[r15+HSR_GOLDEN_VA]
     jmp .out
+.reject_rdx:
+    mov rax,rdx
 .reject:
     inc dword [r15+HSR_REJECTS]
     inc qword [rbx+HSX_STAT_REJECTS]
 .out:
+    add rsp,24
+    pop rbp
     pop r15
     pop r14
     pop r13
@@ -708,6 +1246,7 @@ HS_FN hs_seal
     cmp dword [rbx+HSX_STATE],HS_ST_INIT
     jne .out
 
+    HS_CTL_ENTER
     mov r11,[rbx+HSX_BACKEND]
     mov rax,[r11+HSB_PROTECT]
     test rax,rax
@@ -720,18 +1259,18 @@ HS_FN hs_seal
     call rax
     test rax,rax
     mov rax,HS_E_BACKEND
-    js .out
+    js .leave
 .no_protect:
     HS_BCALL HSB_FLUSH_WRITES
     HS_BCALL HSB_DRAIN
     test rax,rax
     mov rax,HS_E_DRAIN
-    js .out
+    js .leave
     HS_BCALL HSB_INVALIDATE
     HS_BCALL HSB_FLUSH_ICACHE
     test rax,rax
     mov rax,HS_E_ICACHE
-    js .out
+    js .leave
 
     lea rsi,[rbx+HSX_TBL_GOLDEN]
     lea rdi,[rbx+HSX_TBL_A]
@@ -747,15 +1286,18 @@ HS_FN hs_seal
     sfence
     mov [rbx+HSX_ACTIVE],rax    ; first publication
     xor eax,eax
+.leave:
+    HS_CTL_LEAVE
 .out:
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_stage(rdi=ctx, esi=slot, rdx=src, rcx=bytes) -> image GPU address / status < 0
+; hs_stage(rdi=ctx, esi=slot, rdx=src, rcx=bytes, r8=receipt) -> image GPU address / status < 0
 ; Validates a candidate and writes it into a free staging cell. Nothing is
 ; published and nothing that is live is touched. The returned address identifies
 ; the image for hs_commit / hs_release.
+; Frame: [rsp+0] receipt, [rsp+8] bundle bytes, [rsp+16] guard bytes, [rsp+24] TSC at entry.
 ; ----------------------------------------------------------------------------
 HS_FN hs_stage
     push rbx
@@ -764,12 +1306,14 @@ HS_FN hs_stage
     push r14
     push r15
     push rbp
-    sub rsp,8                   ; backend operations are called with a 16-byte aligned stack
+    sub rsp,40                  ; backend operations are called with a 16-byte aligned stack
     mov rbx,rdi
     mov r12d,esi
     mov r13,rdx
     mov r14,rcx
+    mov [rsp+0],r8
     HS_TSC rbp
+    mov [rsp+24],rbp
     mov rax,HS_E_STATE
     cmp dword [rbx+HSX_STATE],HS_ST_LIVE
     jne .out
@@ -786,15 +1330,21 @@ HS_FN hs_stage
     mov rdx,r14
     mov ecx,r12d
     mov r8d,KB_F_CANDIDATE
+    mov r9,[rsp+0]
     call hs_validate
     test rax,rax
     jnz .reject
 
-    mov rsi,r13
-    call hs_image_span
+    ; the sizes hs_validate checked; every later step uses these copies
+    mov [rsp+8],rdx
+    mov [rsp+16],rcx
+    mov rax,rdx
+    add rax,KB_PAGE-1
+    and rax,-KB_PAGE
+    add rax,rcx                 ; code rounded up to a page + guard
     cmp rax,[rbx+HSX_CELL_BYTES]
-    mov rax,HS_E_TOOBIG
-    ja .reject
+    mov rdx,HS_E_TOOBIG
+    ja .reject_rdx
 
     ; next-fit over the cells: the address used longest ago is reused first
     mov ecx,[rbx+HSX_NCELLS]
@@ -818,10 +1368,13 @@ HS_FN hs_stage
     mov r14d,edx                ; cell index
     mov rax,[rbx+HSX_CELL_BYTES]
     imul rax,r14
-    mov rdi,[rbx+HSX_STAGE_CPU]
-    add rdi,rax
+    mov rbp,[rbx+HSX_STAGE_CPU]
+    add rbp,rax                 ; CPU mapping of the cell
+    mov rdi,rbp
     mov rsi,r13
-    mov edx,[r13+KB_BUNDLE_BYTES]
+    mov rdx,[rsp+8]
+    mov ecx,[rsp+16]
+    mov r8,[rsp+0]
     call hs_install
     test rax,rax
     jnz .reject                 ; the cell stays free
@@ -839,7 +1392,7 @@ HS_FN hs_stage
     imul rdx,r14
     add rdx,[rbx+HSX_STAGE_GPU] ; GPU address of the image
     lea rdi,[r15+HSC_ENTRY]
-    mov rsi,r13
+    mov rsi,rbp                 ; the installed image
     mov ecx,r14d
     call hs_fill_entry
     lea eax,[r14+1]
@@ -848,15 +1401,17 @@ HS_FN hs_stage
     cmovae eax,edx
     mov [rbx+HSX_NEXT_CELL],eax
     HS_TSC rcx
-    sub rcx,rbp
+    sub rcx,[rsp+24]
     mov [rbx+HSX_LAST_STAGE_TSC],rcx
     mov rax,[r15+HSC_ENTRY+HSE_BUNDLE_VA]
     jmp .out
+.reject_rdx:
+    mov rax,rdx
 .reject:
     inc dword [r15+HSR_REJECTS]
     inc qword [rbx+HSX_STAT_REJECTS]
 .out:
-    add rsp,8
+    add rsp,40
     pop rbp
     pop r15
     pop r14
@@ -890,7 +1445,8 @@ hs_cell_of:
 ; ----------------------------------------------------------------------------
 ; hs_commit(rdi=ctx, esi=slot, rdx=image) -> status
 ; The swap. `image` is an address returned by hs_stage for this slot (staged, or
-; retired and not released: a pointer-only flip), or the slot's golden address.
+; unpublished and not released: a pointer-only flip), or the slot's golden address.
+; Admission is closed from before the drain until after the publication.
 ; ----------------------------------------------------------------------------
 HS_FN hs_commit
     push rbx
@@ -915,7 +1471,7 @@ HS_FN hs_commit
     cmp qword [r15+HSR_GOLDEN_VA],0
     je .out
 
-    ; already published: nothing to do
+    ; already published: nothing to do (only this thread writes tables and HSX_ACTIVE)
     mov rax,[rbx+HSX_ACTIVE]
     mov ecx,r12d
     shl rcx,HSE_SHIFT
@@ -941,7 +1497,9 @@ HS_FN hs_commit
     cmp dword [rcx+HSC_STATE],HSC_STAGED
     je .state_ok
     cmp dword [rcx+HSC_STATE],HSC_RETIRED
-    jne .out
+    je .state_ok
+    cmp dword [rcx+HSC_STATE],HSC_DRAINING
+    jne .out                    ; free, or published in another slot's name
 .state_ok:
     cmp [rcx+HSC_SLOT],r12d
     jne .out
@@ -950,18 +1508,21 @@ HS_FN hs_commit
 .resolved:
     HS_TSC rbp
 
+    ; 0. no dispatch is between its load of HSX_ACTIVE and the ring, and none starts
+    HS_CTL_ENTER
     ; 1. host writes to code memory are with the GPU (hs_stage flushed and read back already)
     HS_BCALL HSB_FLUSH_WRITES
     ; 2. prove idle  3. drop host caches  4. system-scope cache invalidate, completed
     HS_BCALL HSB_DRAIN
     test rax,rax
     mov rax,HS_E_DRAIN
-    js .out
+    js .leave
     HS_BCALL HSB_INVALIDATE
     HS_BCALL HSB_FLUSH_ICACHE
     test rax,rax
     mov rax,HS_E_ICACHE
-    js .out
+    js .leave
+    call hs_promote_draining    ; the queue was proved idle: earlier rollbacks are settled too
 
     ; 5. next epoch: the published table with this slot's record replaced
     mov rdi,[rbx+HSX_SPARE]
@@ -993,7 +1554,7 @@ HS_FN hs_commit
     call rax
     test rax,rax
     mov rax,HS_E_REBIND
-    js .out
+    js .leave
 
 .publish:
     ; 7. the swap: one atomic 64-bit store
@@ -1008,7 +1569,8 @@ HS_FN hs_commit
     cmove rax,rcx
     mov [rbx+HSX_SPARE],rax
 
-    ; control-plane bookkeeping
+    ; control-plane bookkeeping. The outgoing image was drained with admission closed and no
+    ; dispatch can load its epoch again: it is retired, and releasable.
     mov eax,[r15+HSR_ACTIVE_CELL]
     cmp eax,HS_CELL_GOLDEN
     je .old_done
@@ -1031,6 +1593,10 @@ HS_FN hs_commit
     HS_TSC rcx
     sub rcx,rbp
     mov [rbx+HSX_LAST_SWAP_TSC],rcx
+    xor eax,eax
+.leave:
+    HS_CTL_LEAVE
+    jmp .out
 .ok:
     xor eax,eax
 .out:
@@ -1066,12 +1632,20 @@ HS_FN hs_rollback
 
 ; ----------------------------------------------------------------------------
 ; hs_rollback_all(rdi=ctx) -> status
-; Instant rollback of every slot: publishes the immutable golden table with one
-; store, before anything else. Goldens were never rewritten, so no cache can hold
-; stale code for them and the store is safe at any time; dispatches queued before
-; it still ran the previous epoch. Afterwards the queue is drained and the caches
-; are invalidated; the status says whether that completed (the golden table is
-; published in either case).
+; Instant rollback of every slot: with admission closed, the immutable golden table
+; is published with one store, before anything else. Goldens were never rewritten,
+; so no cache can hold stale code for them and the store is safe at any time, also
+; when the GPU does not answer; dispatches queued before it still run the previous
+; epoch. The images it unpublishes become DRAINING: resident, not releasable. Then
+; the queue is drained and the caches are invalidated; only when both completed are
+; those images RETIRED. The status says whether they did (HS_E_DRAIN / HS_E_ICACHE:
+; the golden table is published, the images stay DRAINING until hs_quiesce or a
+; later commit proves the queue idle). A backend with baked streams re-records them
+; for the golden table before admission reopens; HS_E_REBIND: the golden table is
+; published and the queue was proved idle, but the backend could not do that.
+; The store waits for the dispatch that is inside the gate, so for at most one
+; backend operation (which is bounded: a full ring or a fence that does not arrive
+; ends with an error after the backend's timeout).
 ; ----------------------------------------------------------------------------
 HS_FN hs_rollback_all
     push rbx
@@ -1081,16 +1655,18 @@ HS_FN hs_rollback_all
     mov rax,HS_E_STATE
     cmp dword [rbx+HSX_STATE],HS_ST_LIVE
     jne .out
+    HS_CTL_ENTER
     HS_TSC rbp
     lea rax,[rbx+HSX_TBL_GOLDEN]
     sfence
     xchg [rbx+HSX_ACTIVE],rax   ; the rollback
+    mov r12,rax                 ; the table that was published
     inc qword [rbx+HSX_EPOCH_SEQ]
     HS_TSC rcx
     sub rcx,rbp
     mov [rbx+HSX_LAST_SWAP_TSC],rcx
 
-    ; every evolved image is retired; it stays resident until released
+    ; every evolved image is unpublished. Packets queued before the store may still run it.
     mov ecx,[rbx+HSX_NSLOTS]
     lea rdx,[rbx+HSX_REG]
 .slot:
@@ -1100,7 +1676,8 @@ HS_FN hs_rollback_all
     cmp qword [rdx+HSR_GOLDEN_VA],0
     je .next
     shl rax,HSC_SHIFT
-    mov dword [rbx+HSX_CELLS+rax+HSC_STATE],HSC_RETIRED
+    mov dword [rbx+HSX_CELLS+rax+HSC_STATE],HSC_DRAINING
+    inc dword [rbx+HSX_DRAINING]
     mov dword [rdx+HSR_ACTIVE_CELL],HS_CELL_GOLDEN
     inc dword [rdx+HSR_ROLLBACKS]
 .next:
@@ -1110,15 +1687,35 @@ HS_FN hs_rollback_all
     inc qword [rbx+HSX_STAT_ROLLBACKS]
 
     HS_BCALL HSB_INVALIDATE
+    ; baked streams are derived from an epoch: re-recorded for the golden table, never patched
+    xor ebp,ebp                 ; status of the rebind
+    lea rdx,[rbx+HSX_TBL_GOLDEN]
+    cmp r12,rdx
+    je .rebound                 ; the golden table was published already
+    mov r11,[rbx+HSX_BACKEND]
+    mov rax,[r11+HSB_REBIND]
+    test rax,rax
+    jz .rebound
+    add rax,r11
+    mov rdi,[rbx+HSX_BCTX]
+    mov rsi,r12
+    call rax
+    test rax,rax
+    jns .rebound
+    mov rbp,HS_E_REBIND
+.rebound:
     HS_BCALL HSB_DRAIN
     test rax,rax
     mov rax,HS_E_DRAIN
-    js .out
+    js .leave
     HS_BCALL HSB_FLUSH_ICACHE
     test rax,rax
     mov rax,HS_E_ICACHE
-    js .out
-    xor eax,eax
+    js .leave
+    call hs_promote_draining
+    mov rax,rbp
+.leave:
+    HS_CTL_LEAVE
 .out:
     pop r12
     pop rbp
@@ -1126,8 +1723,41 @@ HS_FN hs_rollback_all
     ret
 
 ; ----------------------------------------------------------------------------
+; hs_quiesce(rdi=ctx) -> status
+; Proves the queue idle with admission closed (drain + cache invalidate) and, when
+; that completed, retires the images an earlier hs_rollback_all left DRAINING.
+; Publishes nothing. HS_E_DRAIN / HS_E_ICACHE: nothing changed.
+; ----------------------------------------------------------------------------
+HS_FN hs_quiesce
+    push rbx
+    mov rbx,rdi
+    mov rax,HS_E_STATE
+    cmp dword [rbx+HSX_STATE],HS_ST_LIVE
+    jne .out
+    HS_CTL_ENTER
+    HS_BCALL HSB_FLUSH_WRITES
+    HS_BCALL HSB_DRAIN
+    test rax,rax
+    mov rax,HS_E_DRAIN
+    js .leave
+    HS_BCALL HSB_INVALIDATE
+    HS_BCALL HSB_FLUSH_ICACHE
+    test rax,rax
+    mov rax,HS_E_ICACHE
+    js .leave
+    call hs_promote_draining
+    xor eax,eax
+.leave:
+    HS_CTL_LEAVE
+.out:
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; hs_release(rdi=ctx, rsi=image) -> status
-; Gives the cell of a staged or retired image back to the allocator.
+; Gives the cell of a staged or retired image back to the allocator. A published
+; image is HS_E_BUSY; one that hs_rollback_all unpublished and that has not been
+; proved idle since is HS_E_PENDING (hs_quiesce).
 ; ----------------------------------------------------------------------------
 HS_FN hs_release
     push rbx
@@ -1146,6 +1776,9 @@ HS_FN hs_release
     mov rax,HS_E_BUSY
     cmp edx,HSC_ACTIVE
     je .out
+    mov rax,HS_E_PENDING
+    cmp edx,HSC_DRAINING
+    je .out
     mov dword [rcx+HSC_STATE],HSC_FREE
     mov qword [rcx+HSC_ENTRY+HSE_BUNDLE_VA],0
     xor eax,eax
@@ -1155,6 +1788,7 @@ HS_FN hs_release
 
 ; ----------------------------------------------------------------------------
 ; hs_entry(rdi=ctx, esi=slot) -> rax = launch record in the published epoch, or 0
+; Control thread only: the record is valid until its next commit or rollback.
 ; ----------------------------------------------------------------------------
 HS_FN hs_entry
     mov rax,[rdi+HSX_ACTIVE]
@@ -1173,24 +1807,45 @@ HS_FN hs_entry
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_enqueue(rdi=ctx, esi=slot, rdx=kernarg, ecx=n, r8d=barrier) -> status
+; hs_enqueue(rdi=ctx, esi=slot, rdx=kernarg, ecx=n, r8d=barrier, r9d=lds_bytes) -> status
 ; Dispatches the image published for `slot`. n is the contract dimension; the
 ; launch shape comes from the image:
 ;   threads = ceil(n * grid_mul / 2^grid_shr), grid_x = threads rounded up to a workgroup
-; barrier = HS_BAR_* (HS_BAR_DEFAULT: the class recorded in the image).
-; HSX_ACTIVE is loaded exactly once.
+; barrier   = HS_BAR_* (HS_BAR_DEFAULT: the class recorded in the image).
+; lds_bytes = HS_LDS_STATIC (0): the image's static LDS; otherwise the LDS of this
+;             launch, static <= lds_bytes <= the image's dynamic maximum (HS_E_LDS).
+; The whole body runs inside the admission gate: HSX_ACTIVE is loaded once, and the
+; packets that name the image are in the ring before a swap can begin.
+; HS_E_NOROOM: the ring is full and the GPU does not consume it; nothing was queued.
 ; ----------------------------------------------------------------------------
 HS_FN hs_enqueue
-    mov rax,[rdi+HSX_ACTIVE]
+    push rbx
+    mov rbx,rdi
+    HS_DISPATCH_ENTER
+    mov rax,[rbx+HSX_ACTIVE]
+    HS_TEST_POINT HS_TP_ENQUEUE_LOADED
     test rax,rax
     jz .e_state
     cmp esi,[rax+HST_NSLOTS]
     jae .e_slot
-    mov r10d,esi
-    shl r10,HSE_SHIFT
-    lea rsi,[rax+HST_ENTRIES+r10]       ; launch record
+    mov esi,esi
+    shl rsi,HSE_SHIFT
+    lea rsi,[rax+HST_ENTRIES+rsi]       ; launch record
     cmp qword [rsi+HSE_BUNDLE_VA],0
     je .e_empty
+    ; LDS of this launch
+    mov r11d,[rsi+HSE_LDS_BYTES]
+    test r9d,r9d
+    jz .have_lds                        ; HS_LDS_STATIC
+    cmp r9d,r11d
+    jb .e_lds                           ; less than the image needs
+    mov eax,[rsi+HSE_LDS_DYN_MAX]
+    cmp eax,r11d
+    cmovb eax,r11d                      ; an image without dynamic LDS takes its static size only
+    cmp r9d,eax
+    ja .e_lds
+    mov r11d,r9d
+.have_lds:
     mov r9d,r8d
     cmp r9d,HS_BAR_DEFAULT
     jne .have_barrier
@@ -1201,10 +1856,10 @@ HS_FN hs_enqueue
     mov eax,[rsi+HSE_GRID_MUL]
     imul rax,r10
     mov ecx,[rsi+HSE_GRID_SHR]
-    mov r11d,1
-    shl r11,cl
-    dec r11
-    add rax,r11
+    mov edx,1
+    shl rdx,cl
+    dec rdx
+    add rax,rdx
     shr rax,cl                          ; threads
     mov r10d,[rsi+HSE_WG_SIZE]
     lea rax,[rax+r10-1]
@@ -1217,36 +1872,70 @@ HS_FN hs_enqueue
     test ecx,ecx
     jz .e_launch
     mov rdx,r8
-    mov r8d,[rsi+HSE_LDS_BYTES]
-    mov r11,[rdi+HSX_BACKEND]
+    mov r8d,r11d
+    mov r11,[rbx+HSX_BACKEND]
     mov rax,[r11+HSB_ENQUEUE]
     add rax,r11
-    mov rdi,[rdi+HSX_BCTX]
-    jmp rax
+    mov rdi,[rbx+HSX_BCTX]
+    call rax
+    test rax,rax
+    mov rax,HS_E_NOROOM
+    js .leave
+    xor eax,eax
+.leave:
+    HS_DISPATCH_LEAVE
+    pop rbx
+    ret
 .e_state:
     mov rax,HS_E_STATE
-    ret
+    jmp .leave
 .e_slot:
     mov rax,HS_E_SLOT
-    ret
+    jmp .leave
 .e_empty:
     mov rax,HS_E_EMPTY
-    ret
+    jmp .leave
+.e_lds:
+    mov rax,HS_E_LDS
+    jmp .leave
 .e_launch:
     mov rax,HS_E_LAUNCH
-    ret
+    jmp .leave
 
 ; ----------------------------------------------------------------------------
-; hs_sync(rdi=ctx) -> status: kick and wait for everything queued.
+; hs_sync(rdi=ctx) -> status: kick and wait for everything queued (HS_E_DRAIN: it
+; did not complete; HS_E_STATE: hs_init has not set this context up). A backend
+; operation, so inside the admission gate.
 ; ----------------------------------------------------------------------------
 HS_FN hs_sync
-    mov r11,[rdi+HSX_BACKEND]
-    mov rax,[r11+HSB_SYNC]
-    add rax,r11
-    mov rdi,[rdi+HSX_BCTX]
-    jmp rax
+    push rbx
+    mov rbx,rdi
+    HS_DISPATCH_ENTER
+    mov rax,HS_E_STATE
+    cmp dword [rbx+HSX_STATE],HS_ST_NONE
+    je .leave
+    HS_BCALL HSB_SYNC
+    test rax,rax
+    mov rax,HS_E_DRAIN
+    js .leave
+    xor eax,eax
+.leave:
+    HS_DISPATCH_LEAVE
+    pop rbx
+    ret
 
-; Read-only target facts, kept next to the code so that the core needs no relocation.
+; Read-only data, kept next to the code so that the core needs no relocation.
+align 16, db 0
+hs_k256:
+    dd 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
+    dd 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174
+    dd 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da
+    dd 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967
+    dd 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85
+    dd 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070
+    dd 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3
+    dd 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+
 %ifndef HS_FLAT
 global kb_targets
 %endif

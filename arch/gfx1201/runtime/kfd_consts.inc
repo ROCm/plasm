@@ -82,13 +82,53 @@
 %define PM4_EVENT_WRITE_CS_FLUSH    0xC0004600
 %define PM4_CS_PARTIAL_FLUSH_OFFLD  0x80000407
 %define PM4_ACQUIRE_MEM_HDR         0xC0065800
-%define PM4_GCR_BAR_GFX12           0x000101C0  ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
-%define PM4_GCR_SYS_GFX12           0x0001C1C1  ; +GL2_WB|GL2_INV|GLI_INV
 %define PM4_RELEASE_MEM_HDR         0xC0064900
-%define PM4_RELEASE_MEM_DW1         0x06600514  ; EOP_TS + GL2_WB|GL2_INV
-%define PM4_RELEASE_MEM_DW2         0x40000000  ; 64-bit immediate write to mem
 %define PM4_DISPATCH_DIRECT_SC      0xC0031502  ; ShaderCompute bit=1
 %define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN|FORCE_START|WAVE32
+
+; ACQUIRE_MEM dword 7, GCR_CNTL [18:0]: one bit per cache operation
+; (Linux drivers/gpu/drm/amd/amdgpu/nvd.h, PACKET3_ACQUIRE_MEM_GCR_CNTL_*).
+%define GCR_GLI_INV_ALL             (1 << 0)    ; [1:0] = 1: invalidate the whole instruction cache
+%define GCR_GLM_WB                  (1 << 4)    ; metadata cache: write back
+%define GCR_GLM_INV                 (1 << 5)    ;                 invalidate
+%define GCR_GLK_WB                  (1 << 6)    ; scalar data cache: write back
+%define GCR_GLK_INV                 (1 << 7)    ;                    invalidate
+%define GCR_GLV_INV                 (1 << 8)    ; vector data cache: invalidate
+%define GCR_GL1_INV                 (1 << 9)    ; L1: invalidate
+%define GCR_GL2_INV                 (1 << 14)   ; L2: invalidate
+%define GCR_GL2_WB                  (1 << 15)   ;     write back
+%define GCR_SEQ_FORWARD             (1 << 16)   ; [17:16] = 1 (FORWARD): the operations are sequenced, not parallel
+
+; What the Linux gfx12 driver requests to make memory consistent for the commands that follow
+; (gfx_v12_0_emit_mem_sync): L2, metadata, L1, vector, scalar and instruction caches. 0x0000C3B1.
+%define PM4_GCR_MEM_SYNC_GFX12      (GCR_GL2_INV | GCR_GL2_WB | GCR_GLM_INV | GCR_GLM_WB | GCR_GL1_INV | \
+                                     GCR_GLV_INV | GCR_GLK_INV | GCR_GLI_INV_ALL)
+; System-scope acquire of this runtime: every bit of the above, plus the two bits its barriers
+; have always carried on this hardware (forward sequencing and the scalar-cache write-back), so
+; that it is a superset of both. Used at the start of every batch, for the SYS barrier class and
+; by kfd_cache_flush after kernel code changed. 0x0001C3F1.
+%define PM4_GCR_SYS_GFX12           (PM4_GCR_MEM_SYNC_GFX12 | GCR_SEQ_FORWARD | GCR_GLK_WB)
+; Agent-scope barrier between dispatches of one batch: the data caches a kernel writes. 0x000101C0.
+%define PM4_GCR_BAR_GFX12           (GCR_SEQ_FORWARD | GCR_GLV_INV | GCR_GLK_INV | GCR_GLK_WB)
+
+; RELEASE_MEM dword 1 (nvd.h PACKET3_RELEASE_MEM_*), the fence of gfx_v12_0_ring_emit_fence:
+; a timestamp event at the end of the pipe that writes L2 back. It invalidates nothing; the
+; invalidation after a fence is the ACQUIRE_MEM in front of the next dispatch. 0x06600514.
+%define RELEASE_MEM_EVENT_CACHE_FLUSH_AND_INV_TS 0x14   ; [5:0]  event type
+%define RELEASE_MEM_EVENT_INDEX_EOP (5 << 8)    ; [11:8] event index 5
+%define RELEASE_MEM_GCR_GL2_WB      (1 << 21)   ; L2: write back
+%define RELEASE_MEM_GCR_SEQ         (1 << 22)   ; sequence the cache operations
+%define RELEASE_MEM_CACHE_POLICY_BYPASS (3 << 25)
+%define PM4_RELEASE_MEM_DW1         (RELEASE_MEM_GCR_SEQ | RELEASE_MEM_GCR_GL2_WB | RELEASE_MEM_CACHE_POLICY_BYPASS | \
+                                     RELEASE_MEM_EVENT_INDEX_EOP | RELEASE_MEM_EVENT_CACHE_FLUSH_AND_INV_TS)
+%define PM4_RELEASE_MEM_DW2         0x40000000  ; DATA_SEL = 2: write the 64-bit value; no interrupt
+
+%if PM4_GCR_MEM_SYNC_GFX12 != 0x0000C3B1 || PM4_GCR_SYS_GFX12 != 0x0001C3F1 || PM4_GCR_BAR_GFX12 != 0x000101C0
+%error "kfd_consts.inc: a GCR_CNTL mask is not the reviewed value"
+%endif
+%if PM4_RELEASE_MEM_DW1 != 0x06600514
+%error "kfd_consts.inc: RELEASE_MEM dword 1 is not the reviewed value"
+%endif
 
 ; --- DRM ioctls that fence the graphics VM before AMDKFD_IOC_ACQUIRE_VM on a large-BAR GPU ---
 %define KFD_DRM_SYNCOBJ_CREATE      0xC00864BF

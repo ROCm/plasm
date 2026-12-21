@@ -22,10 +22,18 @@
 ;   flush writes   sfence + HDP flush (amd_hdp_flush)
 ;   drain / sync   CS_PARTIAL_FLUSH + RELEASE_MEM fence, kick, wait (bounded)
 ;   invalidate     forget which bundle / workgroup size the queue was programmed with
-;   flush icache   ACQUIRE_MEM with GLI_INV | GL2_INV | GL2_WB | GLV_INV | GLK_INV, fenced
-;   enqueue        fresh PM4 from the published launch record: PGM_LO/HI, RSRC1/2/3,
-;                  USER_DATA, NUM_THREAD_X, DISPATCH_DIRECT. Nothing queued is edited.
-;   protect        clear the write (code) or execute (data) bit of the GPU PTEs
+;   flush icache   system-scope ACQUIRE_MEM (HSBM_GCR_SYSTEM: instruction, L1, L2, metadata,
+;                  vector and scalar data caches), fenced
+;   enqueue        fresh PM4 from the published launch record: PGM_LO/HI, RSRC1/2/3 (the
+;                  LDS size of the launch in RSRC2), USER_DATA, NUM_THREAD_X,
+;                  DISPATCH_DIRECT. Nothing queued is edited; if the ring is full and
+;                  the GPU does not consume it, nothing is queued and the call fails.
+;   protect        clear the write (code) or execute (data) bit of the GPU PTEs, then
+;                  invalidate the TLB; fails when the invalidate is not acknowledged
+;
+; Capabilities: a direct PM4 queue, RSRC3 from each image, the LDS size of each launch,
+; an HDP flush, code regions the GPU cannot write. No scratch memory is provisioned
+; (COMPUTE_TMPRING_SIZE stays 0), so the core refuses images with a private segment.
 ; ============================================================================
 
 %ifdef HAVE_QWEN4
@@ -52,8 +60,39 @@
 
 %define HSBM_TLB_REQ        0x00F80001              ; GCVM_INVALIDATE_ENG0_REQ: VMID 0, legacy flush, L2 PTEs,
                                                     ; L2 PDE0..PDE2 and L1 PTEs
-%define HSBM_GCR_SYSTEM     0x0001C1C1              ; SEQ_FORWARD|GL2_WB|GL2_INV|GLV_INV|GLK_INV|GLK_WB|GLI_INV
-%define HSBM_GCR_AGENT      0x000101C0              ; SEQ_FORWARD|GLV_INV|GLK_INV|GLK_WB
+%define HSBM_TLB_SPIN       2000                    ; polls of the acknowledge bit before sleeping
+%define HSBM_TLB_TIMEOUT_MS 100                     ; then 1 ms sleeps (the Linux driver waits 100 ms for it)
+
+; ACQUIRE_MEM dword 7, GCR_CNTL: one bit per cache operation (Linux nvd.h, PACKET3_ACQUIRE_MEM_GCR_CNTL_*)
+%define HSBM_GCR_GLI_INV_ALL (1 << 0)               ; [1:0] = 1: the whole instruction cache
+%define HSBM_GCR_GLM_WB     (1 << 4)                ; metadata cache: write back
+%define HSBM_GCR_GLM_INV    (1 << 5)                ;                 invalidate
+%define HSBM_GCR_GLK_WB     (1 << 6)                ; scalar data cache: write back
+%define HSBM_GCR_GLK_INV    (1 << 7)                ;                    invalidate
+%define HSBM_GCR_GLV_INV    (1 << 8)                ; vector data cache: invalidate
+%define HSBM_GCR_GL1_INV    (1 << 9)                ; L1: invalidate
+%define HSBM_GCR_GL2_INV    (1 << 14)               ; L2: invalidate
+%define HSBM_GCR_GL2_WB     (1 << 15)               ;     write back
+%define HSBM_GCR_SEQ_FORWARD (1 << 16)              ; [17:16] = 1 (FORWARD): the operations are sequenced
+; what the Linux gfx12 driver requests to make memory consistent (gfx_v12_0_emit_mem_sync): 0x0000C3B1
+%define HSBM_GCR_MEM_SYNC   (HSBM_GCR_GL2_INV | HSBM_GCR_GL2_WB | HSBM_GCR_GLM_INV | HSBM_GCR_GLM_WB | \
+                             HSBM_GCR_GL1_INV | HSBM_GCR_GLV_INV | HSBM_GCR_GLK_INV | HSBM_GCR_GLI_INV_ALL)
+; system scope: every bit of that, plus forward sequencing and the scalar-cache write-back that the
+; barriers of the gfx1201 runtimes have always carried. 0x0001C3F1
+%define HSBM_GCR_SYSTEM     (HSBM_GCR_MEM_SYNC | HSBM_GCR_SEQ_FORWARD | HSBM_GCR_GLK_WB)
+; agent scope, between dispatches of one batch: the data caches a kernel writes. 0x000101C0
+%define HSBM_GCR_AGENT      (HSBM_GCR_SEQ_FORWARD | HSBM_GCR_GLV_INV | HSBM_GCR_GLK_INV | HSBM_GCR_GLK_WB)
+; RELEASE_MEM dword 1, the fence of gfx_v12_0_ring_emit_fence: event type 0x14 (cache flush and
+; invalidate timestamp), event index 5, GCR sequence + L2 WRITE-BACK (bits 22, 21), cache policy 3
+; (bypass). It invalidates no cache: that is the ACQUIRE_MEM in front of the next dispatch.
+%define HSBM_FENCE_DW1      ((1 << 22) | (1 << 21) | (3 << 25) | (5 << 8) | 0x14)
+%define HSBM_FENCE_DW2      0x40000000              ; DATA_SEL 2: write the 64-bit value; no interrupt
+%if HSBM_GCR_MEM_SYNC != 0x0000C3B1 || HSBM_GCR_SYSTEM != 0x0001C3F1 || HSBM_GCR_AGENT != 0x000101C0
+%error "amd_hotswap.inc: a GCR_CNTL mask is not the reviewed value"
+%endif
+%if HSBM_FENCE_DW1 != 0x06600514
+%error "amd_hotswap.inc: RELEASE_MEM dword 1 is not the reviewed value"
+%endif
 
 %macro HSBM_BSS 0
 alignb 64
@@ -76,9 +115,9 @@ hsbm_result:        resd 1
 align 16, db 0
 amd_hs_backend:
     dd HSB_ID_GFX1201_UEFI_PM4
-    dd HSB_CAP_RSRC3 | HSB_CAP_HDP | HSB_CAP_CODE_RO
+    dd HSB_CAP_RSRC3 | HSB_CAP_HDP | HSB_CAP_CODE_RO | HSB_CAP_LDS_DYN
     dd KB_TGT_GFX1201
-    dd 0
+    dd KB_Q_PM4
     HSB_OP amd_hs_backend, amd_hs_flush_writes
     HSB_OP amd_hs_backend, amd_hs_sync
     HSB_OP amd_hs_backend, amd_hs_invalidate
@@ -99,7 +138,7 @@ amd_hs_invalidate:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_sync() -> rax (0 ok, -1 timeout)
+; amd_hs_sync() -> rax (0 ok, -1 timeout, or no room in the ring for the fence)
 ; Fences everything queued since the last fence and waits for it. With nothing
 ; queued the queue is already idle.
 ; ----------------------------------------------------------------------------
@@ -118,9 +157,9 @@ amd_hs_sync:
     lea rdi,[amd_m2_pkt_buf]
     mov dword [rdi+0*4],0xC0004600
     mov dword [rdi+1*4],0x80000407                  ; CS_PARTIAL_FLUSH | OFFLOAD_ENABLE
-    mov dword [rdi+2*4],0xC0064900                  ; RELEASE_MEM
-    mov dword [rdi+3*4],0x06600514                  ; EOP_TS + GL2_WB|GL2_INV
-    mov dword [rdi+4*4],0x40000000                  ; 64-bit immediate to memory
+    mov dword [rdi+2*4],0xC0064900                  ; RELEASE_MEM: the gfx12 fence
+    mov dword [rdi+3*4],HSBM_FENCE_DW1              ; end-of-pipe timestamp event, L2 write-back
+    mov dword [rdi+4*4],HSBM_FENCE_DW2              ; 64-bit immediate to memory
     mov rax,[amd_fb_start]
     add rax,M2_VRAM_FENCE_OFF
     mov [rdi+5*4],eax
@@ -134,6 +173,8 @@ amd_hs_sync:
     mov rsi,rdi
     mov ecx,10
     call amd_m2_submit
+    test eax,eax
+    jnz .timeout                                    ; the ring is full and the GPU does not consume it
 
     mov rbx,[gpu_bar0]
     add rbx,M2_VRAM_FENCE_OFF
@@ -152,6 +193,7 @@ amd_hs_sync:
     call amd_delay_ms
     dec r13d
     jnz .sleep
+.timeout:
     mov rax,-1
     jmp .out
 .done:
@@ -188,14 +230,20 @@ amd_hs_flush_icache:
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
-    inc dword [hsbm_queued]
     pop rbp
     pop rbx
+    test eax,eax
+    jnz .full
+    inc dword [hsbm_queued]
     jmp amd_hs_sync
+.full:
+    mov rax,-1
+    ret
 
 ; ----------------------------------------------------------------------------
 ; amd_hs_enqueue(rdi=ctx, rsi=launch record, rdx=kernarg, ecx=grid_x,
-;                r8d=lds_bytes, r9d=barrier) -> rax = 0
+;                r8d=lds_bytes, r9d=barrier) -> rax (0 queued, -1 nothing queued: ring full)
+; lds_bytes is the LDS of this launch: the image's static size, or what the launch asked for.
 ; ----------------------------------------------------------------------------
 amd_hs_enqueue:
     push rbx
@@ -248,10 +296,8 @@ amd_hs_enqueue:
     HSBM_DW eax
     shr rax,32
     HSBM_DW eax
-    ; RSRC2 of the image has its static LDS folded in; a larger dynamic request replaces it
+    ; RSRC2: the image's value with the LDS size of this launch in LDS_SIZE (512-byte units)
     mov ecx,[r12+HSE_RSRC2]
-    cmp r15d,[r12+HSE_LDS_BYTES]
-    jbe .rsrc
     mov eax,r15d
     add eax,511
     shr eax,9
@@ -259,7 +305,6 @@ amd_hs_enqueue:
     shl eax,15
     and ecx,~(0x1FF << 15)
     or ecx,eax
-.rsrc:
     mov eax,[r12+HSE_RSRC1]
     HSBM_DW 0xC0027602
     HSBM_DW SH_COMPUTE_PGM_RSRC1
@@ -295,8 +340,16 @@ amd_hs_enqueue:
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
+    test eax,eax
+    jnz .full
     inc dword [hsbm_queued]
     xor eax,eax
+    jmp .out
+.full:
+    ; nothing was queued: the next dispatch programs everything again
+    call amd_hs_invalidate
+    mov rax,-1
+.out:
     pop r15
     pop r14
     pop r13
@@ -306,7 +359,8 @@ amd_hs_enqueue:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_sh_init(): compute state that no kernel owns, programmed once.
+; amd_hs_sh_init() -> rax (0 ok, -1 ring full): compute state that no kernel owns, programmed once.
+; COMPUTE_TMPRING_SIZE = 0: no scratch memory (the backend does not have HSB_CAP_SCRATCH).
 ; ----------------------------------------------------------------------------
 amd_hs_sh_init:
     push rbx
@@ -337,18 +391,29 @@ amd_hs_sh_init:
     mov rsi,rbx
     mov ecx,ebp
     call amd_m2_ring_append
+    movsxd rbp,eax
+    test eax,eax
+    jnz .out
     inc dword [hsbm_queued]
+.out:
     call amd_hs_invalidate
+    mov rax,rbp
     pop rbp
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_tlb_flush(): invalidate the VMID 0 TLB. Same sequence as the GPUVM setup, with
-; the request the Linux driver uses: every cached PTE and PDE level, not only the VMID.
+; amd_hs_tlb_flush() -> rax (0 acknowledged, -1 no acknowledge within HSBM_TLB_TIMEOUT_MS)
+; Invalidates the VMID 0 TLB: same sequence as the GPUVM setup, with the request the
+; Linux driver uses (every cached PTE and PDE level, not only the VMID), and it waits
+; for the invalidate engine to acknowledge. Without the acknowledge the GPU may still
+; translate through the old entries: the caller must not treat the new access rights
+; as in effect.
 ; ----------------------------------------------------------------------------
 amd_hs_tlb_flush:
     push rbx
+    push r12
+    sub rsp,8
     call amd_hdp_flush
     mov edi,REG_GCVM_INV_ENG0_RNG_LO
     mov esi,0xFFFFFFFF
@@ -362,24 +427,43 @@ amd_hs_tlb_flush:
     mov edi,REG_GCVM_INV_ENG0_REQ
     mov esi,HSBM_TLB_REQ
     call amd_gc0_w
-    mov ebx,100
-.ack:
+    xor r12d,r12d                                   ; status: acknowledged
+    mov ebx,HSBM_TLB_SPIN
+.spin:
     mov edi,REG_GCVM_INV_ENG0_ACK
     call amd_gc0_r
     test eax,1
-    jnz .acked
+    jnz .release
     dec ebx
-    jnz .ack
-.acked:
+    jnz .spin
+    mov ebx,HSBM_TLB_TIMEOUT_MS
+.sleep:
+    mov edi,1
+    call amd_delay_ms
+    mov edi,REG_GCVM_INV_ENG0_ACK
+    call amd_gc0_r
+    test eax,1
+    jnz .release
+    dec ebx
+    jnz .sleep
+    mov r12,-1                                      ; the invalidate engine never acknowledged
+    lea rdi,[k_hsbm_tlb_timeout]
+    call ht_puts
+.release:
     mov edi,REG_GCVM_INV_ENG0_SEM
     xor esi,esi
     call amd_gc0_w
     call amd_hdp_flush
+    mov rax,r12
+    add rsp,8
+    pop r12
     pop rbx
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_protect(rdi=ctx, rsi=GPU address, rdx=bytes, ecx=HS_PROT_*) -> rax (0 ok, -1 bad range)
+; amd_hs_protect(rdi=ctx, rsi=GPU address, rdx=bytes, ecx=HS_PROT_*) -> rax
+;   0 the new rights are in effect; -1 bad range, or the TLB invalidate was not acknowledged
+;   (the page-table entries are changed, but the GPU may still use the old translations)
 ; HS_PROT_RX clears the GPU write bit, HS_PROT_RW the GPU execute bit, of every
 ; 4 KiB PTE in the range. The CPU keeps writing through BAR0.
 ; ----------------------------------------------------------------------------
@@ -423,8 +507,7 @@ amd_hs_protect:
     dec r13
     jnz .pte
     sfence
-    call amd_hs_tlb_flush
-    xor eax,eax
+    call amd_hs_tlb_flush                           ; rax = 0, or -1 without the acknowledge
 .out:
     pop r13
     pop r12
@@ -503,7 +586,7 @@ ht_open:
     ret
 .vram:
     push rbx
-    sub rsp,HSI_BYTES + 8
+    sub rsp,HSI_BYTES
     mov rbx,rdi
     cmp dword [hsbm_ready],0
     jne .config
@@ -521,6 +604,8 @@ ht_open:
     test rax,rax
     js .failed
     call amd_hs_sh_init
+    test rax,rax
+    js .failed
     mov dword [hsbm_ready],1
 .config:
     lea rax,[amd_hs_backend]
@@ -540,9 +625,11 @@ ht_open:
     mov qword [rsp+HSI_STAGE_BYTES],HSBM_STAGE_BYTES
     mov qword [rsp+HSI_CELL_BYTES],HSBM_CELL_BYTES
     mov dword [rsp+HSI_NSLOTS],HS_SLOT_CAP
-    mov dword [rsp+HSI_POLICY],HS_POL_REQUIRE_VERIFIED
-    mov rax,KB_VERIFIER_HASH_V1
-    mov [rsp+HSI_VERIFIER_HASH],rax
+    ; every image needs the receipt of the static gate; the GPU must not be able to write code
+    mov dword [rsp+HSI_POLICY],HS_POL_REQUIRE_VERIFIED | HS_POL_REQUIRE_CODE_RO
+    mov rax,KB_RULESET_HASH
+    mov [rsp+HSI_RULESET],rax
+    mov qword [rsp+HSI_CAPS],0                      ; nothing beyond what the backend always provides
     mov rdi,rbx
     mov rsi,rsp
     call hs_init
@@ -550,7 +637,7 @@ ht_open:
 .failed:
     mov rax,HS_E_BACKEND
 .out:
-    add rsp,HSI_BYTES + 8
+    add rsp,HSI_BYTES
     pop rbx
     ret
 
@@ -596,9 +683,10 @@ amd_hotswap_run:
 
 k_hsbm_banner:  db 'HOTSWAP-GFX1201: bare-metal live kernel hot-swap (pure x86-64 NASM host, AMDGPU assembly kernels, direct MEC queue)',10
                 db 'HOTSWAP-GFX1201: [vram] code regions: GPU read + execute; kernarg and output: GPU read + write, no execute',10,0
-k_hsbm_pass:    db '*** HOTSWAP-GFX1201 BARE-METAL PASS: live hot-swap gen0 -> gen1 -> gen2 -> golden verified ***',10,0
+k_hsbm_pass:    db '*** HOTSWAP-GFX1201 BARE-METAL PASS: live hot-swap gen0 -> gen1 -> gen2 -> gen3 -> golden verified ***',10,0
 k_hsbm_fail:    db '*** HOTSWAP-GFX1201 BARE-METAL FAIL: failed checks: ',0
 k_hsbm_stars:   db ' ***',10,0
+k_hsbm_tlb_timeout: db 'HOTSWAP-GFX1201: the GPU TLB invalidate was not acknowledged; the new page access rights are NOT in effect',10,0
 
 align 64, db 0
 ht_gen0:
@@ -612,4 +700,23 @@ align 64, db 0
 ht_gen2:
     incbin "k_hs_gen2.kbn"
 ht_gen2_end:
+align 64, db 0
+ht_gen3:
+    incbin "k_hs_gen3.kbn"
+ht_gen3_end:
+; The receipts kbundle.py wrote when its static gate accepted each bundle: part of this image,
+; beside the bundles and not inside them.
+align 16, db 0
+ht_rc0:
+    incbin "k_hs_gen0.rcpt"
+ht_rc1:
+    incbin "k_hs_gen1.rcpt"
+ht_rc2:
+    incbin "k_hs_gen2.rcpt"
+ht_rc3:
+    incbin "k_hs_gen3.rcpt"
+ht_rc_end:
+%if (ht_rc_end - ht_rc0) != 4 * KR_BYTES
+%error "amd_hotswap.inc: a receipt file is not KR_BYTES long"
+%endif
 align 4, db 0

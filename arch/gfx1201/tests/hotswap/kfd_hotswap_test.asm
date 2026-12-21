@@ -2,15 +2,18 @@
 ; arch/gfx1201/tests/hotswap/kfd_hotswap_test.asm - live kernel hot-swap on an R9700
 ;
 ; Zero-libc, zero-ROCm static ELF: pure x86-64 NASM host (kfd.asm, kfd_hotswap.asm,
-; hotswap_core.asm) and three AMDGPU-assembly kernels (k_hs_gen0/1/2.s) packed as
-; sealed kernel bundles. Runs the shared sequence of hotswap/tests/hs_e2e.inc in
-; ONE process on ONE /dev/kfd queue, once per code placement:
+; hotswap_core.asm) and four AMDGPU-assembly kernels (k_hs_gen0..3.s) packed as
+; sealed kernel bundles, each with the static-gate receipt the build wrote for it.
+; Runs the shared sequence of hotswap/tests/hs_e2e.inc in ONE process on ONE
+; /dev/kfd queue, once per code placement:
 ;
 ;   gtt    code in executable system memory          (every node)
 ;   vram   code in CPU-visible VRAM behind the BAR   (large-BAR nodes; writes pass the HDP)
 ;
-; Usage: kfd_hotswap_test [swap-loop iterations, default 200] [rw]
+; Usage: kfd_hotswap_test [swap-loop iterations, default 200] [rw | ro]
 ;        `rw` maps the code regions GPU-writable instead of read + execute only.
+;        `ro` insists on read + execute only: no writable fallback where the kernel
+;             refuses such a mapping (the placement then fails).
 ; Exit status: 0 = every check passed, 1 = a check failed, 2 = no GPU / setup failed.
 ; ============================================================================
 
@@ -27,6 +30,8 @@ default rel
 %define HT_CELLS            61                      ; prime: reuse of a cell does not line up with the generations
 %define HT_STAGE_BYTES      (HT_CELLS * HT_CELL_BYTES)
 %define HT_DATA_BYTES       0x10000                 ; kernarg page + output buffer
+%define HT_MODE_RW          1                       ; second argument `rw`
+%define HT_MODE_RO          2                       ; second argument `ro`
 
 extern kfd_init
 extern kfd_alloc
@@ -60,6 +65,25 @@ align 64
 ht_gen2:
     incbin "build/k_hs_gen2.kbn"
 ht_gen2_end:
+align 64
+ht_gen3:
+    incbin "build/k_hs_gen3.kbn"
+ht_gen3_end:
+; The receipts kbundle.py wrote when its static gate accepted each bundle. They are this
+; program's own read-only data, beside the bundles and not inside them.
+align 16
+ht_rc0:
+    incbin "build/k_hs_gen0.rcpt"
+ht_rc1:
+    incbin "build/k_hs_gen1.rcpt"
+ht_rc2:
+    incbin "build/k_hs_gen2.rcpt"
+ht_rc3:
+    incbin "build/k_hs_gen3.rcpt"
+ht_rc_end:
+%if (ht_rc_end - ht_rc0) != 4 * KR_BYTES
+%error "kfd_hotswap_test.asm: a receipt file is not KR_BYTES long"
+%endif
 
 m_banner:       db 'HOTSWAP-GFX1201: live kernel hot-swap (pure x86-64 NASM host, AMDGPU assembly kernels, /dev/kfd PM4)',10,0
 m_node:         db 'HOTSWAP-GFX1201: BAR ',0
@@ -78,7 +102,7 @@ m_skip:         db '  SKIP  this placement does not exist here (it needs CPU-vis
 m_init_fail:    db 'HOTSWAP-GFX1201 FAIL: kfd_init stage ',0
 m_alloc_fail:   db 'HOTSWAP-GFX1201 FAIL: data buffer allocation',10,0
 m_none_ran:     db 'HOTSWAP-GFX1201 FAIL: no placement could run',10,0
-m_pass:         db '*** HOTSWAP-GFX1201 PASS: live hot-swap gen0 -> gen1 -> gen2 -> golden verified, placements run: ',0
+m_pass:         db '*** HOTSWAP-GFX1201 PASS: live hot-swap gen0 -> gen1 -> gen2 -> gen3 -> golden verified, placements run: ',0
 m_fail:         db '*** HOTSWAP-GFX1201 FAIL: failed checks: ',0
 m_stars:        db ' ***',10,0
 m_0x:           db '0x',0
@@ -86,6 +110,11 @@ m_nl:           db 10,0
 
 section .text
 global hs_test_main
+%ifdef KFD_SIM
+; the device-model tests also drive the core directly, on this program's context and bundles
+global ht_ctx, ht_open, ht_kernarg_cpu, ht_out_cpu
+global ht_gen0, ht_gen1, ht_gen2, ht_gen3, ht_rc0, ht_rc1, ht_rc2, ht_rc3
+%endif
 
 %include "hs_e2e.inc"
 
@@ -141,10 +170,16 @@ ht_open:
     mov qword [r12+KHO_GOLD_BYTES],HT_GOLD_BYTES
     mov qword [r12+KHO_STAGE_BYTES],HT_STAGE_BYTES
     mov qword [r12+KHO_CELL_BYTES],HT_CELL_BYTES
-    mov dword [r12+KHO_POLICY],HS_POL_REQUIRE_VERIFIED
-    mov rax,KB_VERIFIER_HASH_V1
-    mov [r12+KHO_VERIFIER_HASH],rax
-    mov eax,[ht_code_rw]
+    mov eax,HS_POL_REQUIRE_VERIFIED
+    mov ecx,HS_POL_REQUIRE_VERIFIED | HS_POL_REQUIRE_CODE_RO
+    cmp dword [ht_mode],HT_MODE_RO
+    cmove eax,ecx
+    mov [r12+KHO_POLICY],eax
+    mov rax,KB_RULESET_HASH
+    mov [r12+KHO_RULESET],rax
+    xor eax,eax
+    cmp dword [ht_mode],HT_MODE_RW
+    sete al
     mov [r12+KHO_CODE_RW],eax
     mov rdi,rbx
     mov rsi,r12
@@ -173,8 +208,8 @@ ht_open:
     call ht_puthex
     lea rdi,[m_ro]
     lea rax,[m_rw]
-    cmp dword [r12+KHO_CODE_RO],0
-    cmove rdi,rax
+    test dword [rbx+HSX_CAPS],HSB_CAP_CODE_RO   ; what the context reports is what was obtained
+    cmovz rdi,rax
     call kfd_print_str
     xor eax,eax
 .out:
@@ -184,7 +219,7 @@ ht_open:
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_test_main(edi = swap-loop iterations, 0 = default; esi = 1: GPU-writable code regions)
+; hs_test_main(edi = swap-loop iterations, 0 = default; esi = 0 | HT_MODE_RW | HT_MODE_RO)
 ;   -> eax = exit status
 ; ----------------------------------------------------------------------------
 hs_test_main:
@@ -194,7 +229,7 @@ hs_test_main:
     push r14
     push r15
     mov r12d,edi
-    mov [ht_code_rw],esi
+    mov [ht_mode],esi
     test r12d,r12d
     jnz .have_loops
     mov r12d,HT_LOOPS_DEFAULT
@@ -310,7 +345,7 @@ hs_test_main:
 
 %ifndef KFD_SIM
 ; ----------------------------------------------------------------------------
-; Process entry: argv[1] = swap-loop iterations (optional), argv[2] = `rw` (optional)
+; Process entry: argv[1] = swap-loop iterations (optional), argv[2] = `rw` or `ro` (optional)
 ; ----------------------------------------------------------------------------
 global _start
 _start:
@@ -334,8 +369,13 @@ _start:
     jb .run
     mov rdx,[rsp+24]                        ; argv[2]
     cmp word [rdx],'rw'
+    jne .not_rw
+    mov esi,HT_MODE_RW
+    jmp .run
+.not_rw:
+    cmp word [rdx],'ro'
     jne .run
-    mov esi,1
+    mov esi,HT_MODE_RO
 .run:
     and rsp,-16
     call hs_test_main
@@ -347,5 +387,5 @@ _start:
 section .bss align=64
     HT_BSS
 ht_kho:         resb KHO_BYTES
-ht_code_rw:     resd 1
+ht_mode:        resd 1
 ht_dec:         resb 32

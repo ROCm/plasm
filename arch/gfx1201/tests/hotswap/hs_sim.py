@@ -3,31 +3,43 @@
 
 The shared object under test is the real pure-NASM host (kfd.asm, kfd_hotswap.asm,
 hotswap_core.asm, kfd_hotswap_test.asm) assembled with -DKFD_SIM, which only replaces every
-`syscall` by a call into this script. The script plays /dev/kfd, the DRM render node, sysfs and
-the GPU: buffer objects are real shared memory mapped at the addresses the driver asks for, and
-the PM4 the driver queues is executed by hotswap/tests/gfx12_model.py (stale instruction cache
-until GLI_INV, HDP shadow for BAR-mapped VRAM, RSRC1/2 allocation checks, page permissions).
+`syscall` by a call into this script and checks the stack alignment at the runtime's entry points.
+The script plays /dev/kfd, the DRM render node, sysfs and the GPU: buffer objects are real shared
+memory mapped at the addresses the driver asks for, and the PM4 the driver queues is executed by
+hotswap/tests/gfx12_model.py (instruction cache, L1 and L2 that stay stale until each is
+invalidated, HDP shadow for BAR-mapped VRAM, RSRC1/2 allocation checks, page permissions).
 
 Scenarios (each in its own process; all must end as stated):
   e2e/*            the whole end-to-end test of hs_e2e.inc on a large-BAR and a small-BAR node, with
                    the queue executed at every doorbell and only when the host waits, on an old kernel
                    (no GEM_VA syncobj, no HDP page), where read-only code mappings are refused, and
-                   with the `rw` option of the test
+                   with the `rw` and `ro` options of the test
   rewrite          runtime regression: a kernel rewritten in place at the same address with other
                    RSRC1/2/3 runs with its own resources after kfd_sync (the stale SH-register cache)
-  control/*        negative controls: with the instruction-cache invalidate or the HDP flush made
-                   ineffective in the model, the end-to-end test must FAIL
+  packets/*        every field of every ACQUIRE_MEM and RELEASE_MEM the runtime queues, against the
+                   Linux gfx12 definitions (hotswap/tests/gfx12_pm4.py)
+  ring/*           the PM4 producer against a consumer that is held behind: it never overwrites a
+                   published dword, over many laps of the ring; a consumer that never comes back
+                   makes the producer stop with an error instead
+  concurrent/*     a dispatch thread and a control thread in the core at the same time
+  abi/*            the stack-alignment check at the runtime's entry points reports a misaligned call
+  control/*        negative controls: with the instruction-cache, L1 or L2 invalidate or the HDP flush
+                   made ineffective in the model, the end-to-end test must FAIL; setup failures are
+                   reported and not skipped; a dead queue ends the run at its first timeout
 
-Usage: hs_sim.py --lib build/sim/libkfd_hotswap_sim.so [--objdump llvm-objdump] [--scenario NAME] [--loops N]
+Usage: hs_sim.py --lib build/sim/libkfd_hotswap_sim.so --ring-lib build/sim/libkfd_hotswap_ring16k.so
+                 [--objdump llvm-objdump] [--scenario NAME] [--loops N]
 """
 
 import argparse
 import ctypes
 import mmap
 import os
+import random
 import struct
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -37,6 +49,7 @@ sys.path.insert(0, str(ROOT / "hotswap" / "tests"))
 sys.path.insert(0, str(ROOT / "toolchain" / "verify"))
 import amdgpu
 import gfx12_model as gm
+import gfx12_pm4 as pm4
 
 U64 = 0xFFFFFFFFFFFFFFFF
 PAGE = 4096
@@ -50,7 +63,9 @@ SYS_READ, SYS_WRITE, SYS_CLOSE, SYS_MMAP, SYS_IOCTL, SYS_EXIT, SYS_CLOCK_GETTIME
     228,
     257,
 )
-EV_DOORBELL, EV_HDP = 0x51D00001, 0x51D00002
+EV_DOORBELL, EV_HDP, EV_MISALIGNED = 0x51D00001, 0x51D00002, 0x51D00100
+ENTRIES = ("?", "kfd_init", "kfd_alloc", "kfd_dispatch", "kfd_enqueue", "kfd_kick", "kfd_sync",
+           "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini")  # fmt: skip
 ENOENT, EINVAL, ENOMEM, EFAULT = 2, 22, 12, 14
 
 IOC_ACQUIRE_VM, IOC_ALLOC, IOC_MAP, IOC_CREATE_QUEUE, IOC_DESTROY_QUEUE = (
@@ -60,15 +75,27 @@ DRM_GEM_CREATE, DRM_GEM_VA, DRM_GEM_CLOSE = 0xC0206440, 0x40406448, 0x40086409
 
 MEM_VRAM, MEM_GTT, MEM_MMIO_REMAP = 0x1, 0x2, 0x10
 MEM_PUBLIC, MEM_EXECUTABLE, MEM_WRITABLE = 0x20000000, 0x40000000, 0x80000000
+ALLOC_GTT_COHERENT, ALLOC_GTT_EXEC = 0xA6000002, 0xE6000002
 MAP_SHARED, MAP_FIXED, MAP_FIXED_NOREPLACE = 0x01, 0x10, 0x100000
 FD_KFD, FD_DRM, FD_FILE0 = 40, 41, 50
 BACKING_BYTES = 512 << 20
 NODE, GPU_ID, RENDER_MINOR = 1, 45678, 128
+VA_SIG = 0x0000001000300000  # kfd.asm: the fence value page
+HS_E_DRAIN, HS_E_NOROOM, HS_E_LDS = -23, -30, -16
+KHO_GTT, HT_MODE_RW, HT_MODE_RO = 0, 1, 2
+# (RSRC1, RSRC2, RSRC3, threads per workgroup) each test generation must be launched with
+RESOURCES = {
+    0: (0xE00F0000, 0x84, 0x10, 256),
+    1: (0xE00F0005, 0x8084, 0x20, 64),
+    2: (0xE00F0002, 0x40084, 0x30, 128),
+    3: (0xE00F0001, 0x80084, 0x40, 64),  # 8192 bytes of LDS: asked for by the launch, not in its descriptor
+}
 
 
 class KfdSim:
     def __init__(self, lib_path, objdump, *, large_bar=True, syncobj=True, hdp_page=True, ro_code=True, eager=True,
-                 honour_gli_inv=True, honour_hdp=True, quiet=False, no_code_in=0, dead_after=None):  # fmt: skip
+                 honour_gli_inv=True, honour_gl1_inv=True, honour_gl2_inv=True, honour_hdp=True, quiet=False,
+                 no_code_in=0, dead_after=None):  # fmt: skip
         self.large_bar, self.syncobj, self.hdp_page, self.ro_code = large_bar, syncobj, hdp_page, ro_code
         self.eager, self.honour_hdp, self.quiet = eager, honour_hdp, quiet
         self.no_code_in = no_code_in  # MEM_GTT or MEM_VRAM: executable buffers of that kind cannot be allocated
@@ -89,14 +116,16 @@ class KfdSim:
         self.backing = mmap.mmap(self.memfd, BACKING_BYTES)
         self.next_off = 0
         self.mem = gm.Memory()
-        self.model = gm.Gfx12Model(self.mem, objdump, amdgpu.wrap_amdgpu_elf, honour_gli_inv=honour_gli_inv)
+        self.model = gm.Gfx12Model(self.mem, objdump, amdgpu.wrap_amdgpu_elf, honour_gli_inv=honour_gli_inv,
+                                   honour_gl1_inv=honour_gl1_inv, honour_gl2_inv=honour_gl2_inv)  # fmt: skip
         self.bos, self.files, self.next_handle, self.next_fd = {}, {}, 1, FD_FILE0
         self.queue = None
         self.pending = []  # ring snapshots queued by a doorbell, not executed yet (lazy mode)
         self.executed = 0  # ring dwords executed so far
+        self.max_behind = 0  # most dwords the consumer was ever behind the published write pointer
         self.hdp_addr = 0
         self.vm = {"syncobj": 0, "gem": 0, "signalled": False, "mapped": False, "fenced": False}
-        self.output, self.errors, self.events = b"", [], []
+        self.output, self.errors, self.events, self.misaligned = b"", [], [], []
         self.lib = ctypes.CDLL(str(lib_path))
         self.hook = ctypes.CFUNCTYPE(ctypes.c_long, *([ctypes.c_long] * 7))(self.syscall)
         ctypes.c_void_p.in_dll(self.lib, "kfd_sim_hook").value = ctypes.cast(self.hook, ctypes.c_void_p).value
@@ -119,6 +148,10 @@ class KfdSim:
             self.events.append("hdp")
             if self.honour_hdp:
                 self.mem.hdp_flush()
+            return 0
+        if EV_MISALIGNED <= nr < EV_MISALIGNED + len(ENTRIES):
+            self.misaligned.append(ENTRIES[nr - EV_MISALIGNED])
+            self.errors.append(f"{ENTRIES[nr - EV_MISALIGNED]} was entered with a misaligned stack (SysV x86-64)")
             return 0
         if nr == SYS_WRITE:
             data = ctypes.string_at(a2, a3)
@@ -305,28 +338,50 @@ class KfdSim:
 
     # --- the pretend GPU ------------------------------------------------------------------------------------------
     def ring_dwords(self, start, end):
+        """Ring dwords at the monotonic positions [start, end), as the GPU sees them now."""
         q = self.queue
-        out = []
-        for pos in range(start, end):
-            out.append(self.mem.read(q["ring"] + 4 * (pos % q["dwords"]), 4))
-        return list(struct.unpack(f"<{len(out)}I", b"".join(out)))
+        raw, pos = b"", start
+        while pos < end:
+            at = pos % q["dwords"]
+            take = min(end - pos, q["dwords"] - at)
+            raw += self.mem.read(q["ring"] + 4 * at, 4 * take)
+            pos += take
+        return list(struct.unpack(f"<{end - start}I", raw))
 
     def is_dead(self):
         return self.dead_after is not None and len(self.model.dispatches) >= self.dead_after
 
+    def published(self):
+        (wptr,) = struct.unpack("<Q", self.mem.read(self.queue["wptr"], 8))
+        return wptr
+
     def on_doorbell(self):
         if self.queue is None:
             raise gm.ModelError("doorbell without a queue")
-        if self.is_dead():
-            return 0
-        (wptr,) = struct.unpack("<Q", self.mem.read(self.queue["wptr"], 8))
+        wptr = self.published()
         queued = self.pending[-1][1] if self.pending else self.executed
-        if wptr > queued:
+        # The producer must stay behind the dwords the consumer has not read: one lap and it overwrites them.
+        behind = wptr - self.executed
+        self.max_behind = max(self.max_behind, behind)
+        if behind > self.queue["dwords"] - 1:
+            self.errors.append(
+                f"the producer lapped the consumer: write pointer {wptr}, read pointer {self.executed}, "
+                f"ring of {self.queue['dwords']} dwords"
+            )
+        if wptr > queued:  # also for a queue that stopped answering: what was published must be left alone
             self.pending.append((queued, wptr, self.ring_dwords(queued, wptr)))
         self.events.append("doorbell")
         if self.eager:
             self.run_pending()
         return 0
+
+    def check_published(self):
+        """Every published dword the consumer has not executed is still what it was at its doorbell."""
+        for start, end, snapshot in self.pending:
+            if self.ring_dwords(start, end) != snapshot:
+                self.errors.append(f"queued PM4 dwords {start}..{end} changed after the doorbell")
+                return False
+        return True
 
     def run_pending(self):
         while self.pending and not self.is_dead():
@@ -343,7 +398,7 @@ class KfdSim:
                     self.model.run_pm4(snapshot[tail[-1] :])
             self.executed = end
             if self.queue is not None:
-                self.mem.write(self.queue["rptr"], struct.pack("<Q", end))
+                self.mem.write(self.queue["rptr"], struct.pack("<Q", end % self.queue["dwords"]))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -352,18 +407,64 @@ def expected(gen, i, base):
     if gen == 0:
         return (i * 3 + base) & m
 
-    def t(j):
-        return ((j ^ 0xA5A5A5) * 7 + base) & m
+    def t(j, key=0xA5A5A5, mul=7):
+        return ((j ^ key) * mul + base) & m
 
     if gen == 1:
         return (t(i) + 2 * t(i ^ 63)) & m
+    if gen == 3:
+        return (t(i, 0x3C3C3C, 5) + 3 * t(i ^ 63, 0x3C3C3C, 5)) & m
     return (i * 0x9E3779B1 + ((i >> 2) ^ 127 ^ 0x5A5A5A5A) + base) & m
 
 
-def scenario_e2e(args, name, *, expect_fail=False, placements=2, force_rw=False, **sim_kw):
+def bind(lib):
+    """Prototypes of the runtime and core routines the scenarios call directly."""
+    u64, u32, i64, vp = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64, ctypes.c_void_p
+    for name, args in {
+        "kfd_init": (), "kfd_sync": (), "kfd_cache_flush": (), "kfd_enqueue": (u64, u64, u32, u32, u32, u32),
+        "kfd_dispatch": (u64, u64, u32, u32, u32), "hs_golden": (vp, u32, vp, u64, vp), "hs_seal": (vp,),
+        "hs_stage": (vp, u32, vp, u64, vp), "hs_commit": (vp, u32, u64), "hs_rollback": (vp, u32),
+        "hs_rollback_all": (vp,), "hs_release": (vp, u64), "hs_sync": (vp,), "hs_quiesce": (vp,),
+        "hs_enqueue": (vp, u32, u64, u32, ctypes.c_int32, u32), "ht_open": (vp, u32),
+    }.items():  # fmt: skip
+        getattr(lib, name).argtypes = args
+        getattr(lib, name).restype = i64
+    lib.kfd_alloc.argtypes, lib.kfd_alloc.restype = (u64, u64), u64
+    lib.kfd_kick.argtypes, lib.kfd_kick.restype = (), None
+    lib.hs_test_main.argtypes, lib.hs_test_main.restype = (u32, u32), ctypes.c_int
+    lib.kfd_sim_call_misaligned.argtypes, lib.kfd_sim_call_misaligned.restype = (vp,), None
+    return lib
+
+
+def bundle(gen):
+    return (HERE / "build" / f"k_hs_gen{gen}.kbn").read_bytes()
+
+
+def check_stream(sim) -> list[str]:
+    """Every ACQUIRE_MEM and RELEASE_MEM the runtime queued, field by field (gfx12_pm4.py).
+
+    An acquire is the system-scope or the agent-scope one, exactly; every fence writes the next
+    64-bit sequence number to the fence page and is preceded by a CS_PARTIAL_FLUSH.
+    """
+    errors, seq, packets = [], 0, sim.model.packets
+    for i, (opcode, hdr, body) in enumerate(packets):
+        if opcode == gm.OP_ACQUIRE_MEM:
+            as_system = pm4.check_acquire_mem(hdr, list(body), pm4.GCR_SYSTEM)
+            if as_system and pm4.check_acquire_mem(hdr, list(body), pm4.GCR_AGENT):
+                errors += [f"packet {i}: {e}" for e in as_system]
+        elif opcode == gm.OP_RELEASE_MEM:
+            seq += 1
+            errors += [f"packet {i}: {e}" for e in pm4.check_fence(hdr, list(body), VA_SIG, seq)]
+            if i == 0 or packets[i - 1][0] != gm.OP_EVENT_WRITE:
+                errors.append(f"packet {i}: fence without a CS_PARTIAL_FLUSH in front of it")
+        elif opcode == gm.OP_EVENT_WRITE and (hdr != 0xC0004600 or body != (0x80000407,)):
+            errors.append(f"packet {i}: EVENT_WRITE 0x{hdr:08x} {body} is not CS_PARTIAL_FLUSH with offload")
+    return errors
+
+
+def scenario_e2e(args, name, *, expect_fail=False, placements=2, mode=0, **sim_kw):
     sim = KfdSim(args.lib, args.objdump, quiet=not args.verbose, **sim_kw)
-    sim.lib.hs_test_main.argtypes, sim.lib.hs_test_main.restype = (ctypes.c_uint32, ctypes.c_uint32), ctypes.c_int
-    rc = sim.lib.hs_test_main(args.loops, int(force_rw))
+    rc = bind(sim.lib).hs_test_main(args.loops, mode)
     out = sim.output.decode()
     d = sim.model.dispatches
     stale = [x for x in d if x["stale"]]
@@ -371,7 +472,7 @@ def scenario_e2e(args, name, *, expect_fail=False, placements=2, force_rw=False,
     summary = (f"rc={rc} dispatches={len(d)} icache invalidates={sim.model.stats['icache_invalidate']} "
                f"hdp flushes={sim.events.count('hdp')} model errors={len(sim.errors)}")  # fmt: skip
     if expect_fail:
-        ok = rc == 1 and "FAIL" in out and (sim.errors or stale)
+        ok = rc == 1 and "FAIL" in out and (sim.errors or stale) and not sim.misaligned
         why = "" if ok else " (the planted fault was NOT detected)"
     else:
         ok = (rc == 0 and not sim.errors and not stale and not missing and out.count("SUMMARY") == placements
@@ -381,22 +482,29 @@ def scenario_e2e(args, name, *, expect_fail=False, placements=2, force_rw=False,
         if ok:
             # every generation ran with its own resources, and code regions honour the mapping that was granted
             rsrc = {(x["rsrc1"], x["rsrc2"], x["rsrc3"], x["threads"]) for x in d}
-            want = {(0xE00F0000, 0x84, 0x10, 256), (0xE00F0005, 0x8084, 0x20, 64), (0xE00F0002, 0x40084, 0x30, 128)}
-            ok = rsrc == want
+            ok = rsrc == set(RESOURCES.values())
             why = "" if ok else f" resources seen {sorted(rsrc)}"
-            ro = "(GPU access: read + execute)" in out
-            ok = ok and ro == (sim.ro_code and not force_rw)
+            want_ro = sim.ro_code and mode != HT_MODE_RW
+            ro = "(GPU access: read + execute)" in out and "(GPU access: read + write + execute)" not in out
+            rw = "(GPU access: read + write + execute)" in out and "(GPU access: read + execute)" not in out
+            ok = ok and (ro if want_ro else rw)
+            # what the context reports is what the driver granted: no code buffer is GPU-writable when it says so
+            code = [bo for bo in sim.bos.values() if bo["flags"] & MEM_EXECUTABLE and bo["va"] >= 0x1002400000]
+            ok = ok and len(code) == placements and all(bool(bo["flags"] & MEM_WRITABLE) != want_ro for bo in code)
+        if ok:
+            packet_errors = check_stream(sim)
+            ok = not packet_errors
+            why = "" if ok else f" packets: {packet_errors[:3]}"
     print(f"  {'ok  ' if ok else 'FAIL'} {name}: {summary}{why}")
     if not ok and not args.verbose:
         print(out[-2500:])
     return ok
 
 
-def scenario_refused(args, name, *, want, absent, max_dead_polls=0, **sim_kw):
+def scenario_refused(args, name, *, want, absent, max_dead_polls=0, mode=0, **sim_kw):
     """Failures of the machine: the test reports them, does not hide them and does not hang on them."""
     sim = KfdSim(args.lib, args.objdump, quiet=not args.verbose, **sim_kw)
-    sim.lib.hs_test_main.argtypes, sim.lib.hs_test_main.restype = (ctypes.c_uint32, ctypes.c_uint32), ctypes.c_int
-    rc = sim.lib.hs_test_main(args.loops, 0)
+    rc = bind(sim.lib).hs_test_main(args.loops, mode)
     out = sim.output.decode()
     ok = rc == 1 and all(w in out for w in want) and not any(a in out for a in absent) and not sim.errors
     ok = ok and "HOTSWAP-GFX1201 FAIL: failed checks" in out and sim.dead_polls <= max_dead_polls
@@ -410,27 +518,22 @@ def scenario_refused(args, name, *, want, absent, max_dead_polls=0, **sim_kw):
 def scenario_rewrite(args, name):
     """A kernel rewritten in place at one address, with other resources, after a drained batch."""
     sim = KfdSim(args.lib, args.objdump, quiet=not args.verbose)
-    lib = sim.lib
-    u64 = ctypes.c_uint64
-    lib.kfd_init.restype = ctypes.c_int64
-    lib.kfd_alloc.argtypes, lib.kfd_alloc.restype = (u64, u64), u64
-    lib.kfd_enqueue.argtypes = (u64, u64, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)
-    lib.kfd_sync.restype = lib.kfd_cache_flush.restype = ctypes.c_int64
+    lib = bind(sim.lib)
     assert lib.kfd_init() == 0, "kfd_init"
-    arena = lib.kfd_alloc(0x40000, 0xE6000002)  # KFD_ALLOC_GTT_EXEC: one address for descriptor and code
+    arena = lib.kfd_alloc(0x40000, ALLOC_GTT_EXEC)  # one address for descriptor and code
     assert arena, "kfd_alloc"
     n, ok = 1000, True
     kernarg, out = arena + 0x10000, arena + 0x20000
     for step, (gen, block, base) in enumerate(((0, 256, 0x100), (1, 64, 0x200), (0, 256, 0x300), (2, 128, 0x400))):
-        bundle = (HERE / "build" / f"k_hs_gen{gen}.kbn").read_bytes()
-        ctypes.memmove(arena, bundle + struct.pack("<I", 0xBFB00000) * 64, len(bundle) + 256)
+        image = bundle(gen)
+        ctypes.memmove(arena, image + struct.pack("<I", 0xBFB00000) * 64, len(image) + 256)
         ctypes.memmove(kernarg, struct.pack("<QII", out, base, n), 16)
         ctypes.memset(out, 0xEE, 4 * n)
         if step:
             assert lib.kfd_cache_flush() == 0  # new code at an address that already ran
         threads = (n + 3) // 4 if gen == 2 else n
         grid = (threads + block - 1) // block * block
-        lib.kfd_enqueue(arena, kernarg, grid, block, 0, 1)  # same descriptor address, same lds_bytes every time
+        assert lib.kfd_enqueue(arena, kernarg, grid, block, 0, 1) == 0  # same descriptor address and lds_bytes
         assert lib.kfd_sync() == 0
         got = struct.unpack(f"<{n}I", ctypes.string_at(out, 4 * n))
         good = all(got[i] == expected(gen, i, base) for i in range(n))
@@ -442,54 +545,442 @@ def scenario_rewrite(args, name):
     d = sim.model.dispatches
     ok = ok and [x["rsrc1"] for x in d] == [0xE00F0000, 0xE00F0005, 0xE00F0000, 0xE00F0002]
     ok = ok and [x["rsrc3"] for x in d] == [0x10, 0x20, 0x10, 0x30] and all(not x["stale"] for x in d)
+    ok = ok and not check_stream(sim)
     print(f"  {'ok  ' if ok else 'FAIL'} {name}: in-place rewrite at one address: RSRC1 seen "
           f"{[hex(x['rsrc1']) for x in d]} RSRC3 {[hex(x['rsrc3']) for x in d]}")  # fmt: skip
     return ok
 
 
+class Flood:
+    """One-wave dispatches of generation 0, each with a kernarg of its own: dispatch j writes j to out[j].
+
+    So a dispatch that was lost, repeated or corrupted in the ring shows in the output, and the
+    model's dispatch count says how many ran.
+    """
+
+    def __init__(self, args, lib_path, count, **sim_kw):
+        self.sim = KfdSim(lib_path, args.objdump, quiet=True, **sim_kw)
+        self.lib, self.count, self.queued = bind(self.sim.lib), count, 0
+        assert self.lib.kfd_init() == 0, "kfd_init"
+        self.code = self.lib.kfd_alloc(0x10000, ALLOC_GTT_EXEC)
+        image = bundle(0)
+        ctypes.memmove(self.code, image + struct.pack("<I", 0xBFB00000) * 64, len(image) + 256)
+        self.kernargs = self.lib.kfd_alloc(16 * count, ALLOC_GTT_COHERENT)
+        self.out = self.lib.kfd_alloc(4 * count, ALLOC_GTT_COHERENT)
+        assert self.code and self.kernargs and self.out, "kfd_alloc"
+        ctypes.memmove(
+            self.kernargs, b"".join(struct.pack("<QII", self.out + 4 * j, j, 1) for j in range(count)), 16 * count
+        )
+        ctypes.memset(self.out, 0xEE, 4 * count)
+        self.ring = self.sim.queue["dwords"]
+
+    def enqueue(self, barrier):
+        rc = self.lib.kfd_enqueue(self.code, self.kernargs + 16 * self.queued, 32, 32, 0, barrier)
+        self.queued += rc == 0
+        return rc
+
+    def wrong(self, upto):
+        got = struct.unpack(f"<{upto}I", ctypes.string_at(self.out, 4 * upto))
+        return [j for j in range(upto) if got[j] != j]
+
+    def laps(self):
+        return self.sim.published() / self.ring
+
+
+def scenario_ring(args, name, *, lib_path, count, mixed, **sim_kw):
+    """The consumer runs only when the host waits for a fence, over several laps of the ring."""
+    f = Flood(args, lib_path, count, eager=False, **sim_kw)
+    sim, lib, rng, calls = f.sim, f.lib, random.Random(1201), 0
+    for j in range(count):
+        if f.enqueue(rng.choice((0, 1, 1, 2)) if mixed else 1):
+            print(f"  FAIL {name}: kfd_enqueue {j} was refused {sim.errors[:2]}")
+            return False
+        if mixed:  # the other writers of the ring, in between: kick, fence, cache flush
+            roll = rng.random()
+            if roll < 0.004:
+                assert lib.kfd_sync() == 0
+                calls += 1
+            elif roll < 0.008:
+                assert lib.kfd_cache_flush() == 0
+                calls += 1
+            elif roll < 0.03:
+                lib.kfd_kick()
+    ok = lib.kfd_sync() == 0
+    wrong = f.wrong(count)
+    fences = sim.model.fences
+    ok = ok and not wrong and not sim.errors and len(sim.model.dispatches) == count and not sim.pending
+    # the producer was stopped by the ring, more than once, and never came closer than one dword
+    ok = ok and f.laps() >= 3 and sim.max_behind <= f.ring - 1 and sim.max_behind >= 0.9 * f.ring
+    forced = fences - calls - 1
+    # (where the test itself fences now and then, the ring fills up less often)
+    ok = ok and forced >= (3 if mixed else int(f.laps()) - 1) and not check_stream(sim)
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: {count} dispatches over {f.laps():.1f} laps of a {f.ring}-dword "
+          f"ring, consumer up to {sim.max_behind} dwords behind, {forced} fences forced by a full ring, "
+          f"wrong outputs={len(wrong)} model errors={len(sim.errors)} {sim.errors[:2]}")  # fmt: skip
+    return ok
+
+
+def scenario_ring_dead(args, name, *, lib_path):
+    """A consumer that never reads: the producer stops with an error, before it reaches a published dword."""
+    count = 9000
+    f = Flood(args, lib_path, count, eager=False, dead_after=0)
+    sim, lib, why = f.sim, f.lib, []
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    while f.queued < count and f.enqueue(1) == 0:
+        pass
+    refused_at, polls = f.queued, sim.dead_polls
+    need(0 < refused_at < count and f.laps() < 1, f"refused at {refused_at} after {f.laps():.2f} laps")
+    need(0.9 * f.ring <= sim.max_behind <= f.ring - 1, f"the ring was {sim.max_behind}/{f.ring} dwords full")
+    # the ring is full and its fence timed out: every writer refuses, at once, and nothing published changes
+    need(all(f.enqueue(1) == -1 for _ in range(40)), "a dispatch was accepted into a full ring")
+    need(lib.kfd_cache_flush() == -1, "kfd_cache_flush did not fail on a full ring")
+    need(lib.kfd_dispatch(f.code, f.kernargs, 32, 32, 0) == -1, "kfd_dispatch did not fail on a full ring")
+    need(sim.dead_polls == polls, f"a full, stalled ring was waited for again ({sim.dead_polls - polls} polls)")
+    need(lib.kfd_sync() == -1 and lib.kfd_sync() == -1, "kfd_sync did not time out")
+    need(f.queued == refused_at and len(sim.model.dispatches) == 0, "something ran or was queued")
+    need(
+        sim.check_published() and sim.max_behind <= f.ring - 1 and not sim.errors,
+        f"published packets: {sim.errors[:2]}",
+    )
+    # the consumer comes back: everything that was queued runs, exactly once, and the ring is usable again
+    sim.dead_after = None
+    need(lib.kfd_sync() == 0, "kfd_sync after the consumer came back")
+    need(len(sim.model.dispatches) == refused_at and not f.wrong(refused_at), "the queued dispatches did not all run")
+    while f.queued < count and f.enqueue(1) == 0:
+        pass
+    need(f.queued == count and lib.kfd_sync() == 0, f"only {f.queued} of {count} could be queued afterwards")
+    need(not f.wrong(count) and len(sim.model.dispatches) == count and f.laps() > 1, "outputs after the recovery")
+    need(not sim.errors and not check_stream(sim), f"model errors {sim.errors[:2]}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: producer refused dispatch {refused_at} with the ring "
+          f"{sim.max_behind}/{f.ring} dwords full, 42 more calls refused without waiting, nothing published was "
+          f"touched; after the consumer came back all {count} ran {why[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_ring_late_fence(args, name, *, lib_path):
+    """A fence times out, more dispatches are queued behind it, the ring fills up, and then the fence arrives.
+
+    The producer takes the room in front of that fence and no more, and the next dispatch keeps the barrier its
+    caller asked for: what is queued behind the fence has not been proved finished.
+    """
+    f = Flood(args, lib_path, 16000, eager=False, dead_after=0)
+    sim, lib, why = f.sim, f.lib, []
+    count = max(9000, f.ring // 9)  # more than two laps: the producer comes round to what was unread
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    front = f.ring // 40  # dispatches in front of the fence: about half of the ring
+    need(all(f.enqueue(1) == 0 for _ in range(front)), "the ring was full too early")
+    need(lib.kfd_sync() == -1, "the fence of a consumer that does not read did not time out")
+    while f.queued < count and f.enqueue(1) == 0:  # behind the fence, until the ring is full
+        pass
+    behind, polls = f.queued - front, sim.dead_polls
+    need(behind > 20 and f.laps() < 1, f"{behind} dispatches behind the fence after {f.laps():.2f} laps")
+    need(f.enqueue(1) == -1 and sim.dead_polls == polls, "a full ring behind a late fence was waited for again")
+    # the consumer comes back and reads what was published; the host has not waited for anything yet
+    sim.dead_after = None
+    sim.run_pending()
+    need(0 < len(sim.model.dispatches) < f.queued, f"the consumer ran {len(sim.model.dispatches)} of {f.queued}")
+    lib.kfd_kick()
+    start, fences = sim.published(), sim.model.fences
+    need(f.enqueue(1) == 0, "the room in front of the fence that came in was not taken")
+    lib.kfd_kick()
+    group = [d for d in sim.ring_dwords(start, sim.published()) if d != 0xFFFF1000]
+    need(group[:2] == [0xC0004600, 0x80000407] and not pm4.check_acquire_mem(group[2], group[3:10], pm4.GCR_AGENT),
+         f"the dispatch lost its barrier: {[hex(d) for d in group[:10]]}")  # fmt: skip
+    need(sim.model.fences == fences and sim.dead_polls == polls, "the producer fenced or waited again")
+    need(sim.max_behind <= f.ring - 1 and not sim.errors, f"published packets: {sim.errors[:2]}")
+    while f.queued < count and f.enqueue(1) == 0:
+        pass
+    need(f.queued == count and lib.kfd_sync() == 0, f"only {f.queued} of {count} could be queued afterwards")
+    need(not f.wrong(count) and len(sim.model.dispatches) == count and f.laps() > 1, "outputs after the recovery")
+    need(not sim.errors and not check_stream(sim), f"model errors {sim.errors[:2]}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: fence behind {front} dispatches timed out, {behind} more queued "
+          f"behind it until the {f.ring}-dword ring was full; when it came in, the next dispatch took the room in "
+          f"front of it and kept its barrier; all {count} ran {why[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_ring_edges(args, name, *, lib_path, ring):
+    """The corners of the ring accounting: a fence that needs wrap padding, a full ring met by the cache flush,
+    and a ring so full of fences that timed out that not even one more fits."""
+    sweep = 72 if ring <= 4096 else 0  # part 4, on the small ring: rounds of up to two fills each
+    f = Flood(args, lib_path, (3 + 2 * sweep) * (ring // 19 + 64) + ring // 8 + 64, eager=False)
+    assert f.ring == ring, f"the library has a ring of {f.ring} dwords"
+    sim, lib, why = f.sim, f.lib, []
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    def position():
+        lib.kfd_kick()
+        return sim.published()
+
+    # 1. a fence written where fewer than 64 dwords remain before the ring end: padding, then the fence at 0
+    while not f.ring - 64 < position() % f.ring < f.ring:
+        need(f.enqueue(1) == 0, "refused while walking to the ring end")
+    need(lib.kfd_sync() == 0 and sim.published() % f.ring == 10, f"fence at {sim.published() % f.ring}, not at 0..10")
+    # 2. the cache flush meets a ring without room for it: it fences, waits, and then goes in (with a fence
+    #    of its own)
+    floor = sim.published()
+    while position() - floor <= f.ring - 193:
+        need(f.enqueue(1) == 0, "refused while filling the ring")
+    fences = sim.model.fences
+    need(lib.kfd_cache_flush() == 0 and sim.model.fences == fences + 2, f"{sim.model.fences - fences} fences")
+    need(not f.wrong(f.queued) and len(sim.model.dispatches) == f.queued, "outputs after the cache flush")
+    # 3. the consumer stops; the ring fills; every further fence times out, until no fence fits any more.
+    #    The host then waits for the last fence it wrote, and for no other
+    sim.dead_after = 0
+    while f.enqueue(1) == 0:
+        pass
+    refused_at, no_room = f.queued, 0
+    for _ in range(30):
+        before = sim.published()
+        need(lib.kfd_sync() == -1, "kfd_sync on a queue that does not answer")
+        no_room += sim.published() == before
+    need(no_room >= 15, f"only {no_room} of 30 fences found the ring too full for them")
+    polls = sim.dead_polls
+    need(f.enqueue(1) == -1 and lib.kfd_cache_flush() == -1 and sim.dead_polls == polls, "a full, stalled ring")
+    # every fence but the last one arrives: nothing behind that one is proved read
+    newest = sim.pending.pop()
+    sim.dead_after = None
+    sim.run_pending()
+    sim.pending.append(newest)
+    sim.dead_after = 0
+    need(lib.kfd_sync() == -1 and f.enqueue(1) == -1, "the ring counted as free before its last fence arrived")
+    need(sim.check_published() and sim.max_behind <= f.ring - 1 and not sim.errors, f"published: {sim.errors[:2]}")
+    sim.dead_after = None
+    need(lib.kfd_sync() == 0 and len(sim.model.dispatches) == f.queued == refused_at, "after the consumer came back")
+    while f.queued < refused_at + f.ring // 8 and f.enqueue(1) == 0:  # two more laps
+        pass
+    need(lib.kfd_sync() == 0 and f.queued == refused_at + f.ring // 8, f"{f.queued - refused_at} more queued")
+    need(not f.wrong(f.queued) and len(sim.model.dispatches) == f.queued, "outputs after the recovery")
+
+    # 4. (small ring) such a pile of timed-out fences at many distances from the ring end: where a fence
+    #    needs padding, the padding counts against the room like the fence itself. The pile starts about
+    #    190 dwords in front of the last fence the consumer answered, so that fence is put a little behind
+    #    the ring start: `a` dispatches and `b` fences after the wrap.
+    floors, piles = set(), set()
+    for a, b in ((a, b) for a in range(6 if sweep else 0) for b in range(1, 13)):
+        need(lib.kfd_sync() == 0, "fence between two rounds")
+        while not f.ring - 64 < position() % f.ring < f.ring:
+            need(f.enqueue(1) == 0, "refused while walking to the ring end")
+        need(all(f.enqueue(1) == 0 for _ in range(a)) and all(lib.kfd_sync() == 0 for _ in range(b)), "the floor")
+        floors.add(position() % f.ring)
+        sim.dead_after = 0
+        while f.enqueue(1) == 0:
+            pass
+        piles.add(position() % f.ring)
+        need(all(lib.kfd_sync() == -1 for _ in range(14)), "kfd_sync on a queue that does not answer")
+        need(sim.max_behind <= f.ring - 1 and sim.check_published() and not sim.errors,
+             f"floor at {max(floors)}: consumer {sim.max_behind} dwords behind {sim.errors[:1]}")  # fmt: skip
+        sim.dead_after = None
+        if why:
+            break
+    if sweep:
+        need(lib.kfd_sync() == 0 and len(floors) > 40 and len(piles) > 40, f"{len(floors)} floors, {len(piles)} piles")
+        need(not f.wrong(f.queued) and len(sim.model.dispatches) == f.queued, "outputs after the sweep")
+    need(not sim.errors and not check_stream(sim), f"model errors {sim.errors[:2]}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: fence with wrap padding, forced fence inside kfd_cache_flush, and "
+          f"{no_room} of 30 timed-out fences on a {f.ring}-dword ring too full for one more (the host waits for "
+          f"the last one written, also when all the others arrive)"
+          + (f", such a pile at {len(piles)} distances from the ring end" if sweep else "")
+          + f"; {f.queued} dispatches ran once each {why[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_packets(args, name):
+    """One batch with every barrier class, a fence and two cache flushes: each packet field by field."""
+    sim = KfdSim(args.lib, args.objdump, quiet=True)
+    lib = bind(sim.lib)
+    assert lib.kfd_init() == 0, "kfd_init"
+    arena = lib.kfd_alloc(0x40000, ALLOC_GTT_EXEC)
+    image = bundle(0)
+    ctypes.memmove(arena, image + struct.pack("<I", 0xBFB00000) * 64, len(image) + 256)
+    kernarg, out = arena + 0x10000, arena + 0x20000
+    ctypes.memmove(kernarg, struct.pack("<QII", out, 7, 64), 16)
+    for barrier in (0, 0, 1, 2):  # the first dispatch of a batch always gets the system acquire
+        assert lib.kfd_enqueue(arena, kernarg, 256, 256, 0, barrier) == 0
+    assert lib.kfd_sync() == 0 and lib.kfd_cache_flush() == 0
+    assert lib.kfd_enqueue(arena, kernarg, 256, 256, 0, 1) == 0 and lib.kfd_cache_flush() == 0
+    acquires = [(hdr, list(body)) for op, hdr, body in sim.model.packets if op == gm.OP_ACQUIRE_MEM]
+    want = [
+        pm4.GCR_SYSTEM,
+        pm4.GCR_SYSTEM,
+        pm4.GCR_AGENT,
+        pm4.GCR_SYSTEM,
+        pm4.GCR_SYSTEM,
+        pm4.GCR_SYSTEM,
+        pm4.GCR_SYSTEM,
+    ]  # kfd_init, batch start, agent barrier, system barrier, flush, batch start, flush
+    errors = [] if len(acquires) == len(want) else [f"{len(acquires)} ACQUIRE_MEM packets, expected {len(want)}"]
+    for i, ((hdr, body), fields) in enumerate(zip(acquires, want)):
+        errors += [f"acquire {i}: {e}" for e in pm4.check_acquire_mem(hdr, body, fields)]
+    gcr = [body[6] for _hdr, body in acquires]
+    errors += check_stream(sim)
+    fences = [body for op, _hdr, body in sim.model.packets if op == gm.OP_RELEASE_MEM]
+    if [b[4] for b in fences] != [1, 2, 3] or any(b[0] != 0x06600514 for b in fences):
+        errors.append(f"fences {[(hex(b[0]), b[4]) for b in fences]}")
+    # the reference set of the Linux driver is contained in every system acquire, bit by bit
+    reference = pm4.encode(pm4.GCR_FIELDS, pm4.GCR_MEM_SYNC)
+    if any(g & reference != reference for g in gcr if g != pm4.encode(pm4.GCR_FIELDS, pm4.GCR_AGENT)):
+        errors.append("a system acquire lacks a bit of gfx_v12_0_emit_mem_sync")
+    ok = not errors and not sim.errors and gcr == [0x1C3F1, 0x1C3F1, 0x101C0, 0x1C3F1, 0x1C3F1, 0x1C3F1, 0x1C3F1]
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: {len(acquires)} ACQUIRE_MEM (GCR_CNTL {[hex(g) for g in gcr]}) and "
+          f"{len(fences)} RELEASE_MEM fences match the Linux gfx12 definitions field by field {errors[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_alignment(args, name):
+    """The entry check of the -DKFD_SIM build reports a call that breaks the SysV stack alignment."""
+    sim = KfdSim(args.lib, args.objdump, quiet=True)
+    lib = bind(sim.lib)
+    assert lib.kfd_init() == 0 and not sim.misaligned, sim.errors
+    flagged = []
+    for routine in ("kfd_pgm_cache_reset", "kfd_hdp_flush", "kfd_kick"):
+        lib.kfd_sim_call_misaligned(ctypes.cast(getattr(lib, routine), ctypes.c_void_p))
+        flagged.append(sim.misaligned[-1:] == [routine])
+        getattr(lib, routine)()  # the same routine, called properly, is not reported
+    ok = all(flagged) and len(sim.misaligned) == 3
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: 3 misaligned calls reported by name, 3 aligned calls not "
+          f"(the end-to-end scenarios fail on any such report) {sim.misaligned}")  # fmt: skip
+    return ok
+
+
+def scenario_concurrent(args, name, swaps=120):
+    """A dispatch thread (hs_enqueue + hs_sync) while the control thread stages, commits, rolls back, releases."""
+    sim = KfdSim(args.lib, args.objdump, quiet=True)
+    lib = bind(sim.lib)
+    assert lib.kfd_init() == 0, "kfd_init"
+    data = lib.kfd_alloc(0x10000, ALLOC_GTT_COHERENT)
+    kernarg, out, n = data, data + PAGE, 1003
+    ctx = ctypes.addressof(ctypes.c_char.in_dll(lib, "ht_ctx"))
+    image = {g: (ctypes.addressof(ctypes.c_char.in_dll(lib, f"ht_gen{g}")), len(bundle(g)),
+                 ctypes.addressof(ctypes.c_char.in_dll(lib, f"ht_rc{g}"))) for g in range(3)}  # fmt: skip
+    assert lib.ht_open(ctx, KHO_GTT) == 0, sim.output.decode()
+    assert lib.hs_golden(ctx, 0, *image[0]) > 0 and lib.hs_seal(ctx) == 0
+    stop, seen, problems = threading.Event(), {0: 0, 1: 0, 2: 0}, []
+
+    def dispatcher():
+        base = 0x5000
+        while not stop.is_set() and not problems:
+            base += 0x01000193
+            ctypes.memmove(kernarg, struct.pack("<QII", out, base & 0xFFFFFFFF, n), 16)
+            ctypes.memset(out, 0xEE, 4 * n)
+            rc = lib.hs_enqueue(ctx, 0, kernarg, n, -1, 0) or lib.hs_sync(ctx)
+            got = struct.unpack(f"<{n}I", ctypes.string_at(out, 4 * n))
+            gens = [
+                g for g in range(3) if all(got[i] == expected(g, i, base & 0xFFFFFFFF) for i in (0, 1, 63, 64, n - 1))
+            ]
+            gens = [g for g in gens if all(got[i] == expected(g, i, base & 0xFFFFFFFF) for i in range(n))]
+            if rc or len(gens) != 1:
+                problems.append(f"dispatch status {rc}, output matches generations {gens}")
+            else:
+                seen[gens[0]] += 1
+
+    disp = threading.Thread(target=dispatcher)
+    disp.start()
+    prev, done = 0, 0
+    try:
+        for i in range(swaps):
+            if problems:
+                break
+            staged = lib.hs_stage(ctx, 0, *image[1 + i % 2])
+            if staged <= 0 or lib.hs_commit(ctx, 0, staged) or (prev and lib.hs_release(ctx, prev)):
+                problems.append(f"swap {i} failed (staged 0x{staged & U64:x})")
+                break
+            prev = staged
+            if i % 5 == 4:
+                rc = lib.hs_rollback_all(ctx) if i % 2 else lib.hs_rollback(ctx, 0)
+                if rc or lib.hs_release(ctx, prev):
+                    problems.append(f"rollback {i} failed ({rc})")
+                    break
+                prev = 0
+            done += 1
+    finally:
+        stop.set()
+        disp.join(120)
+    d = sim.model.dispatches
+    stale = [x for x in d if x["stale"]]
+    resources = {(x["rsrc1"], x["rsrc2"], x["rsrc3"], x["threads"]) for x in d}
+    ok = not problems and not sim.errors and not stale and not disp.is_alive() and done == swaps
+    ok = ok and all(seen.values()) and resources == {RESOURCES[g] for g in range(3)} and not check_stream(sim)
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: {done} swaps beside {sum(seen.values())} dispatches "
+          f"(generation 0/1/2: {seen[0]}/{seen[1]}/{seen[2]}), every output exact for one generation, "
+          f"model errors={len(sim.errors)} {problems[:2]} {sim.errors[:2]}")  # fmt: skip
+    return ok
+
+
+def e2e(**kw):
+    return lambda a, n: scenario_e2e(a, n, **kw)
+
+
+def refused(**kw):
+    return lambda a, n: scenario_refused(a, n, **kw)
+
+
+DEAD_QUEUE_OUTPUT = ("ABORT the queue stopped answering", "SUMMARY", "FATAL setup failed")
 SCENARIOS = {
-    "e2e/large-bar": lambda a, n: scenario_e2e(a, n),
-    "e2e/large-bar-lazy": lambda a, n: scenario_e2e(a, n, eager=False),
-    "e2e/small-bar": lambda a, n: scenario_e2e(a, n, large_bar=False, placements=1),
-    "e2e/old-kernel": lambda a, n: scenario_e2e(a, n, syncobj=False, hdp_page=False, placements=1),
-    "e2e/no-readonly-code": lambda a, n: scenario_e2e(a, n, ro_code=False),
-    "e2e/writable-code-option": lambda a, n: scenario_e2e(a, n, force_rw=True),
+    "e2e/large-bar": e2e(),
+    "e2e/large-bar-lazy": e2e(eager=False),
+    "e2e/small-bar": e2e(large_bar=False, placements=1),
+    "e2e/old-kernel": e2e(syncobj=False, hdp_page=False, placements=1),
+    "e2e/no-readonly-code": e2e(ro_code=False),
+    "e2e/writable-code-option": e2e(mode=HT_MODE_RW),
+    "e2e/readonly-code-required": e2e(mode=HT_MODE_RO),
     "rewrite": scenario_rewrite,
-    "control/no-icache-invalidate": lambda a, n: scenario_e2e(a, n, expect_fail=True, honour_gli_inv=False),
-    "control/no-hdp-flush": lambda a, n: scenario_e2e(a, n, expect_fail=True, honour_hdp=False),
+    "packets/gfx12-fields": scenario_packets,
+    # the ring: 512 KiB as shipped (three laps), and the same code with a 16 KiB ring (dozens of laps,
+    # every writer of the ring mixed in)
+    "ring/multi-wrap": lambda a, n: scenario_ring(a, n, lib_path=a.lib, count=22000, mixed=False),
+    "ring/multi-wrap-16k": lambda a, n: scenario_ring(a, n, lib_path=a.ring_lib, count=7000, mixed=True),
+    "ring/dead-consumer": lambda a, n: scenario_ring_dead(a, n, lib_path=a.lib),
+    "ring/dead-consumer-16k": lambda a, n: scenario_ring_dead(a, n, lib_path=a.ring_lib),
+    "ring/late-fence": lambda a, n: scenario_ring_late_fence(a, n, lib_path=a.lib),
+    "ring/late-fence-16k": lambda a, n: scenario_ring_late_fence(a, n, lib_path=a.ring_lib),
+    "ring/edges": lambda a, n: scenario_ring_edges(a, n, lib_path=a.lib, ring=0x80000 // 4),
+    "ring/edges-16k": lambda a, n: scenario_ring_edges(a, n, lib_path=a.ring_lib, ring=0x4000 // 4),
+    "concurrent/dispatch-vs-swap": scenario_concurrent,
+    "abi/entry-alignment": scenario_alignment,
+    "control/no-icache-invalidate": e2e(expect_fail=True, honour_gli_inv=False),
+    "control/no-l1-invalidate": e2e(expect_fail=True, honour_gl1_inv=False),
+    "control/no-l2-invalidate": e2e(expect_fail=True, honour_gl2_inv=False),
+    "control/no-hdp-flush": e2e(expect_fail=True, honour_hdp=False),
     # a code region that cannot be allocated is a failed run, never a skipped placement
-    "control/no-code-memory-gtt": lambda a, n: scenario_refused(
-        a, n, no_code_in=MEM_GTT, want=("FATAL setup failed", "SUMMARY"), absent=("SKIP", "ABORT")
+    "control/no-code-memory-gtt": refused(
+        no_code_in=MEM_GTT, want=("FATAL setup failed", "SUMMARY"), absent=("SKIP", "ABORT")
     ),
-    "control/no-code-memory-vram": lambda a, n: scenario_refused(
-        a, n, no_code_in=MEM_VRAM, want=("FATAL setup failed", "SUMMARY"), absent=("SKIP", "ABORT")
+    "control/no-code-memory-vram": refused(
+        no_code_in=MEM_VRAM, want=("FATAL setup failed", "SUMMARY"), absent=("SKIP", "ABORT")
+    ),
+    # `ro` on a kernel that refuses read-only code mappings: no silent fallback to writable code
+    "control/readonly-code-refused": refused(
+        ro_code=False, mode=HT_MODE_RO, want=("FATAL setup failed",), absent=("SKIP", "ABORT", "PASS  generation")
     ),
     # a queue that stops answering: one timeout ends the placement and the next placement fails at its first
     # fence (a timeout costs two or three polls of the clock; waiting in every later step would cost dozens).
     # Noticed by the drain of a commit (after 7 dispatches) and by the sync of a dispatch (after 6).
-    "control/dead-queue-commit": lambda a, n: scenario_refused(
-        a,
-        n,
-        dead_after=7,
-        max_dead_polls=8,
-        want=("ABORT the queue stopped answering", "SUMMARY", "FATAL setup failed"),
-        absent=("SKIP",),
-    ),
-    "control/dead-queue-dispatch": lambda a, n: scenario_refused(
-        a,
-        n,
-        dead_after=6,
-        max_dead_polls=8,
-        want=("ABORT the queue stopped answering", "SUMMARY", "FATAL setup failed"),
-        absent=("SKIP",),
-    ),
+    "control/dead-queue-commit": refused(dead_after=7, max_dead_polls=8, absent=("SKIP",), want=DEAD_QUEUE_OUTPUT),
+    "control/dead-queue-dispatch": refused(dead_after=6, max_dead_polls=8, absent=("SKIP",), want=DEAD_QUEUE_OUTPUT),
 }
-QUICK = ("e2e/large-bar", "e2e/small-bar", "rewrite", "control/no-icache-invalidate")
+QUICK = ("e2e/large-bar", "e2e/small-bar", "rewrite", "packets/gfx12-fields", "ring/multi-wrap-16k",
+         "control/no-icache-invalidate")  # fmt: skip
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--lib", type=Path, required=True)
+    ap.add_argument("--ring-lib", type=Path, required=True, help="the same host code built with a 16 KiB ring")
     ap.add_argument("--objdump", default="/opt/rocm/llvm/bin/llvm-objdump")
     ap.add_argument("--scenario", help="run one scenario in this process")
     ap.add_argument("--loops", type=int, default=130, help="swap-loop iterations (two laps of the 61 staging cells)")
@@ -502,8 +993,8 @@ def main():
     print(f"gfx1201 hot-swap, host code against the device model ({len(names)} scenarios, {args.loops} swaps each):")
     failed = 0
     for name in names:  # one process per scenario: the driver maps buffers at fixed addresses
-        cmd = [sys.executable, "-B", __file__, "--lib", str(args.lib), "--objdump", args.objdump, "--scenario", name,
-               "--loops", str(args.loops)] + (["--verbose"] if args.verbose else [])  # fmt: skip
+        cmd = [sys.executable, "-B", __file__, "--lib", str(args.lib), "--ring-lib", str(args.ring_lib), "--objdump",
+               args.objdump, "--scenario", name, "--loops", str(args.loops)] + (["--verbose"] if args.verbose else [])  # fmt: skip
         failed += subprocess.run(cmd, check=False).returncode != 0
     print(
         f"hot-swap device-model test {'PASS' if not failed else 'FAIL'} ({len(names) - failed}/{len(names)} scenarios)"

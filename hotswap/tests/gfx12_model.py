@@ -5,14 +5,18 @@ It executes the PM4 stream a host driver queues (SET_SH_REG, ACQUIRE_MEM, DISPAT
 RELEASE_MEM, ...) and interprets the dispatched kernels from their machine code, decoded with
 llvm-objdump. Where real hardware may or may not show a host bug, the model always shows it:
 
-  * instruction cache: code bytes are cached per page at first fetch and reused until an
-    ACQUIRE_MEM with GLI_INV; rewriting code without that invalidate runs the old code
+  * instruction caches: code bytes are cached per page at first fetch, in the instruction cache
+    and in the L1 and L2 behind it, and each level keeps them until an ACQUIRE_MEM names that
+    level (GLI_INV, GL1_INV, GL2_INV): an instruction cache that was invalidated refills from a
+    stale L1, an L1 from a stale L2. Rewriting code without all three runs the old code. A
+    RELEASE_MEM fence invalidates nothing
   * host data path: CPU writes to BAR-mapped VRAM reach the GPU only at an HDP flush
   * command-processor registers keep their value until programmed again, and a dispatch
     with a register that was never programmed is an error
   * register and LDS use beyond what RSRC1 / RSRC2 allocate is an error
   * page permissions: fetch needs execute, stores need write, everything needs a mapping
   * a queued PM4 packet that changes before it is executed is an error
+  * a packet whose length does not fit its opcode is an error
 
 Only the instructions the test kernels use are implemented; anything else raises ModelError,
 so a kernel is never silently mis-executed. This is a test fixture, not an emulator of Navi 48.
@@ -45,8 +49,13 @@ PER_KERNEL_REGS = (SH_PGM_LO, SH_PGM_HI, SH_PGM_RSRC1, SH_PGM_RSRC2, SH_PGM_RSRC
 OP_NOP, OP_DISPATCH_DIRECT, OP_WRITE_DATA, OP_EVENT_WRITE = 0x10, 0x15, 0x37, 0x46
 OP_RELEASE_MEM, OP_ACQUIRE_MEM, OP_SET_SH_REG = 0x49, 0x58, 0x76
 
-GCR_GLI_INV = 0x3
+GCR_GLI_INV = 0x3  # field [1:0]; 1 = the whole instruction cache
+GCR_GLI_ALL = 0x1
+GCR_GL1_INV = 1 << 9
 GCR_GL2_INV = 1 << 14
+# body dwords (after the header) of the packets with a fixed shape
+PACKET_BODY = {OP_ACQUIRE_MEM: 7, OP_RELEASE_MEM: 7, OP_DISPATCH_DIRECT: 4, OP_EVENT_WRITE: 1}
+TRACED = (OP_ACQUIRE_MEM, OP_RELEASE_MEM, OP_EVENT_WRITE, OP_WRITE_DATA, OP_DISPATCH_DIRECT)
 
 INSN_RE = re.compile(r"^\s*(?P<text>\S.*?)\s*//\s*(?P<off>[0-9A-Fa-f]+):\s*(?P<words>[0-9A-Fa-f ]+?)(\s*<.*>)?\s*$")
 
@@ -413,14 +422,17 @@ _VCMP = {
 class Gfx12Model:
     """Command processor + shader model. Feed it PM4 dwords with run_pm4()."""
 
-    def __init__(self, mem, objdump, wrap_elf, *, honour_gli_inv=True, code_window=2 * PAGE):
+    def __init__(self, mem, objdump, wrap_elf, *, honour_gli_inv=True, honour_gl1_inv=True, honour_gl2_inv=True,
+                 code_window=2 * PAGE):  # fmt: skip
         self.mem, self.decoder = mem, Decoder(objdump, wrap_elf)
-        self.honour_gli_inv, self.code_window = honour_gli_inv, code_window
+        self.honour = {"gli": honour_gli_inv, "gl1": honour_gl1_inv, "gl2": honour_gl2_inv}
+        self.code_window = code_window
         self.regs = {}
         self.programmed = set()  # SH registers written since the last fence
-        self.icache = {}
+        self.gli, self.gl1, self.gl2 = {}, {}, {}  # code pages held by the instruction cache, L1 and L2
         self.stats = Counter()
         self.dispatches = []  # one record per DISPATCH_DIRECT
+        self.packets = []  # (opcode, header, body) of every ACQUIRE_MEM, RELEASE_MEM, EVENT_WRITE, WRITE_DATA, dispatch
         self.fences = 0
 
     # --- PM4 ------------------------------------------------------------------------------------------------
@@ -446,6 +458,12 @@ class Gfx12Model:
 
     def packet(self, opcode, body, hdr):
         self.stats[f"pm4_0x{opcode:02x}"] += 1
+        if opcode in PACKET_BODY and len(body) != PACKET_BODY[opcode]:
+            raise ModelError(
+                f"PM4 packet 0x{hdr:08x}: {len(body)} body dwords, opcode 0x{opcode:02x} has {PACKET_BODY[opcode]}"
+            )
+        if opcode in TRACED:
+            self.packets.append((opcode, hdr, tuple(body)))
         if opcode == OP_NOP or opcode == OP_EVENT_WRITE:
             return
         if opcode == OP_SET_SH_REG:
@@ -455,9 +473,13 @@ class Gfx12Model:
             return
         if opcode == OP_ACQUIRE_MEM:
             gcr = body[6]
-            if gcr & GCR_GLI_INV and self.honour_gli_inv:
-                self.icache.clear()
+            if gcr & GCR_GLI_INV == GCR_GLI_ALL and self.honour["gli"]:
+                self.gli.clear()
                 self.stats["icache_invalidate"] += 1
+            if gcr & GCR_GL1_INV and self.honour["gl1"]:
+                self.gl1.clear()
+            if gcr & GCR_GL2_INV and self.honour["gl2"]:
+                self.gl2.clear()
             return
         if opcode == OP_RELEASE_MEM:
             if (body[1] >> 29) & 7 != 2:
@@ -478,14 +500,18 @@ class Gfx12Model:
 
     # --- dispatch ---------------------------------------------------------------------------------------------
     def fetch(self, va, n):
-        """Instruction bytes through the (deliberately sticky) instruction cache."""
+        """Instruction bytes through the (deliberately sticky) instruction cache, L1 and L2."""
         out = b""
         page = va & -PAGE
         while page < va + n:
-            if page not in self.icache:
-                self.icache[page] = self.mem.read(page, PAGE, "x")
-                self.stats["icache_fill"] += 1
-            out += self.icache[page]
+            if page not in self.gli:
+                if page not in self.gl1:
+                    if page not in self.gl2:
+                        self.gl2[page] = self.mem.read(page, PAGE, "x")
+                        self.stats["icache_fill"] += 1
+                    self.gl1[page] = self.gl2[page]
+                self.gli[page] = self.gl1[page]
+            out += self.gli[page]
             page += PAGE
         return out[va & (PAGE - 1) :][:n]
 
@@ -516,7 +542,7 @@ class Gfx12Model:
         written = self.mem.host_view(code_va, self.code_window)
         stale = []
         if cached != visible:
-            stale.append("instruction cache")
+            stale.append("instruction cache, L1 or L2")
         if visible != written:
             stale.append("host data path (write not flushed)")
         insns = self.decoder.decode(cached)

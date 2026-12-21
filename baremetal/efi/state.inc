@@ -160,6 +160,14 @@ alignb 64
 amd_m2_wptr:        resq 1
 amd_m2_fence_seq:   resq 1
 amd_m2_pkt_buf:     resd 64
+; ring space accounting of amd_m2_ring_append (amd_m2.inc)
+amd_m2_rfloor:      resq 1          ; ring position the command processor is known to have passed
+amd_m2_mark_seq:    resq 1          ; a fence number, and the ring position its packet lies at or behind
+amd_m2_mark_wptr:   resq 1
+amd_m2_force_seq:   resq 1          ; the fence the ring writer queued itself (0 = none out)
+amd_m2_force_wptr:  resq 1          ; ring position right behind it
+amd_m2_ring_dead:   resd 1          ; 1 = that fence timed out: a full ring fails at once
+                    resd 1
 
 %ifdef QWEN4_EXL3_INT8_B16
 ; 64-core Zen 5 SMP BSS (baremetal/efi/smp.inc)

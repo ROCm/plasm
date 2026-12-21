@@ -21,17 +21,23 @@ EXL3_KOUT := $(BUILD)/qwen4_exl3_k
 RDNA_PY  := $(ROOT)/toolchain/verify/amdgpu.py
 RDNA_INC := $(ROOT)/toolchain/isa/rdna4_gfx12.inc
 
-# Live kernel hot-swap test image: three AMDGPU-assembly kernels packed as sealed kernel bundles
+# Live kernel hot-swap test image: four AMDGPU-assembly kernels packed as sealed kernel bundles, each
+# with the receipt the packer writes once its static gate has accepted the bundle
 LLVM     ?= /opt/rocm/llvm/bin
 HS_DIR   := $(ROOT)/hotswap
 HS_KDIR  := $(ROOT)/arch/gfx1201/tests/hotswap
 HS_KOUT  := $(BUILD)/hotswap_k
 HS_INC   := -I$(HS_DIR)/ -I$(HS_DIR)/tests/ -I$(HS_KOUT)/
 KBUNDLE  := $(PYTHON) $(ROOT)/toolchain/verify/kbundle.py --objdump $(LLVM)/llvm-objdump
-HS_BUNDLES := $(HS_KOUT)/k_hs_gen0.kbn $(HS_KOUT)/k_hs_gen1.kbn $(HS_KOUT)/k_hs_gen2.kbn
+HS_GENS  := 0 1 2 3
+HS_BUNDLES := $(patsubst %,$(HS_KOUT)/k_hs_gen%.kbn,$(HS_GENS))
+HS_RECEIPTS := $(patsubst %,$(HS_KOUT)/k_hs_gen%.rcpt,$(HS_GENS))
+# the backend the bundles are sealed for: direct PM4 queue, RSRC3 from each image, per-launch LDS, no scratch
+HS_BACKEND := --queue pm4 --backend-caps rsrc3,lds-dyn
 HS_PACK_0 := --golden --wg-size 256
 HS_PACK_1 := --generation 1 --wg-size 64
 HS_PACK_2 := --generation 2 --wg-size 128 --grid-shr 2
+HS_PACK_3 := --generation 3 --wg-size 64 --lds-dyn-max 8192
 HS_SRCS  := drivers/amd_gfx12/amd_hotswap.inc $(HS_DIR)/hotswap_core.asm $(HS_DIR)/hotswap.inc \
 	$(HS_DIR)/kbundle.inc $(HS_DIR)/tests/hs_e2e.inc
 
@@ -146,9 +152,10 @@ $(BUILD) $(Q4_KOUT) $(DF_KOUT) $(EXL3_KOUT) $(HS_KOUT):
 $(HS_KOUT)/k_hs_gen%.o: $(HS_KDIR)/k_hs_gen%.s | $(HS_KOUT)
 	$(LLVM)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1201 -filetype=obj $< -o $@
 
-$(HS_KOUT)/k_hs_gen%.kbn: $(HS_KOUT)/k_hs_gen%.o $(ROOT)/toolchain/verify/kbundle.py $(RDNA_PY)
-	$(KBUNDLE) pack --target gfx1201 --elf $< --symbol k_hs_gen$* --slot any --contract 0x48530001 \
-		--isa-id "$$($(LLVM)/llvm-mc --version | grep -m1 version)" $(HS_PACK_$*) -o $@
+$(HS_KOUT)/k_hs_gen%.kbn $(HS_KOUT)/k_hs_gen%.rcpt: $(HS_KOUT)/k_hs_gen%.o $(ROOT)/toolchain/verify/kbundle.py $(RDNA_PY)
+	$(KBUNDLE) pack --target gfx1201 $(HS_BACKEND) --elf $< --symbol k_hs_gen$* --slot any --contract 0x48530001 \
+		--isa-id "$$($(LLVM)/llvm-mc --version | grep -m1 version)" $(HS_PACK_$*) \
+		-o $(HS_KOUT)/k_hs_gen$*.kbn --receipt $(HS_KOUT)/k_hs_gen$*.rcpt
 
 $(Q4_KOUT)/%.bin: $(Q4_KDIR)/%.asm $(RDNA_INC) | $(Q4_KOUT)
 	$(NASM) $(NASM_INC) -I $(Q4_KDIR)/ -f bin -o $@ $<
@@ -235,16 +242,18 @@ $(BUILD)/BOOTX64_QWEN4_EXL3_INT8_B16.EFI: $(EFI_SRCS) efi/smp.inc drivers/amd_gf
 	$(NASM) $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DQWEN4_EXL3_INT8_B16 -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
-$(BUILD)/BOOTX64_HOTSWAP.EFI: $(EFI_SRCS) $(HS_SRCS) $(HS_BUNDLES) | $(BUILD)
+$(BUILD)/BOOTX64_HOTSWAP.EFI: $(EFI_SRCS) $(HS_SRCS) $(HS_BUNDLES) $(HS_RECEIPTS) | $(BUILD)
 	$(NASM) $(NASM_INC) $(HS_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel-dword -DHOTSWAP_TEST -f bin -o $@ efi/entry.asm
 	@echo "Built $@ ($$(stat -c%s $@) bytes)"
 
-verify-hotswap-kernels: $(HS_BUNDLES)
-	@for b in $(HS_BUNDLES); do \
-		$(KBUNDLE) check --target gfx1201 "$$b" >/dev/null || exit 1; \
-		$(PYTHON) $(RDNA_PY) --strict --objdump $(LLVM)/llvm-objdump --skip-desc 256 "$$b" >/dev/null || exit 1; \
+verify-hotswap-kernels: $(HS_BUNDLES) $(HS_RECEIPTS)
+	@for g in $(HS_GENS); do \
+		$(KBUNDLE) check --target gfx1201 $(HS_BACKEND) --receipt $(HS_KOUT)/k_hs_gen$$g.rcpt \
+			$(HS_KOUT)/k_hs_gen$$g.kbn >/dev/null || exit 1; \
+		$(PYTHON) $(RDNA_PY) --strict --objdump $(LLVM)/llvm-objdump --skip-desc 256 \
+			$(HS_KOUT)/k_hs_gen$$g.kbn >/dev/null || exit 1; \
 	done; \
-	echo "kbundle.py check + amdgpu.py --strict (hotswap): 3/3 PASS"
+	echo "kbundle.py check (bundle + receipt) + amdgpu.py --strict (hotswap): 4/4 PASS"
 
 hotswap-efi: verify-hotswap-kernels $(BUILD)/BOOTX64_HOTSWAP.EFI
 
@@ -262,7 +271,7 @@ test-gpuvm:
 	$(PYTHON) tests/test_amd_gpuvm.py
 
 # CPU-only: the bare-metal M2 bring-up and hot-swap code against the device model
-test-hotswap: $(HS_BUNDLES)
+test-hotswap: $(HS_BUNDLES) $(HS_RECEIPTS)
 	$(PYTHON) tests/test_hotswap_bm.py --nasm $(NASM) --objdump $(LLVM)/llvm-objdump --build $(BUILD)
 
 clean:

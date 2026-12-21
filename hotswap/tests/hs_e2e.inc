@@ -8,14 +8,19 @@
 ;
 ;   1. generation 0 (golden) loads, dispatches and produces the exact output,
 ;      through the first, the 86th and the last slot of the table
-;   2. images that break a rule are refused and change nothing
+;   2. images that break a rule are refused and change nothing: a damaged or
+;      altered image, one without the host's static-gate receipt for its exact
+;      bytes, one for another target, queue kind or contract, one that declares
+;      registers it does not have, one that needs scratch memory
 ;   3. a live swap to generation 1 (other computation, other RSRC1/2/3, LDS and
 ;      workgroup size) produces the exact generation-1 output: no stale
 ;      instruction cache, no stale resource registers
 ;   4. a live swap to generation 2 (third computation, footprint and launch shape)
 ;   5. pointer-only flips between resident images, rollback of one slot, and the
 ;      instant rollback of all slots, each back to the exact expected output
-;   6. a swap loop: every iteration stages a fresh copy in the next cell (cells
+;   6. generation 3 needs more LDS than its descriptor allocates: the launch asks
+;      for it, within the bundle's dynamic maximum; requests outside are refused
+;   7. a swap loop: every iteration stages a fresh copy in the next cell (cells
 ;      are reused with other code after one lap), commits, dispatches, verifies
 ;
 ; Every dispatch uses a new `base`, a poisoned output buffer and canaries on both
@@ -26,14 +31,20 @@
 ;   ht_now_ns() -> rax                                                monotonic nanoseconds
 ;   ht_open(rdi=ctx, esi=placement) -> rax                            code regions + hs_init: 0 ok, < 0 failed,
 ;                                                                     1 = this machine has no such placement
-;   ht_gen0/ht_gen0_end, ht_gen1/ht_gen1_end, ht_gen2/ht_gen2_end    the sealed bundles
+;   ht_gen0/ht_gen0_end .. ht_gen3/ht_gen3_end                        the sealed bundles
+;   ht_rc0 .. ht_rc3                                                  their static-gate receipts (KR_BYTES each),
+;                                                                     as kbundle.py wrote them when the gate passed:
+;                                                                     host-owned data, not part of a bundle
 ;   HT_BSS in its zero-initialised data, and ht_kernarg_cpu/gpu and ht_out_cpu/gpu set
 ;   to GPU-writable memory: 64 bytes of kernarg, HT_OUT_BYTES of output.
+; Every call into the core is made with a 16-byte aligned stack (SysV x86-64): the
+; core passes that on to the backend operations.
 ;
 ; Entry: ht_run(edi=placement, esi=swap-loop iterations) -> eax = failed checks,
 ;        -1 when the placement does not exist on this machine (nothing ran).
-; A fence that times out ends the run of the placement at once (one failed check):
-; every later step would only wait for the same timeout again.
+; A fence that times out, or a ring the GPU no longer consumes, ends the run of the
+; placement at once (one failed check): every later step would only wait for the
+; same timeout again.
 ; ============================================================================
 
 %define HT_N                5003            ; elements per dispatch (not a multiple of any workgroup size)
@@ -45,6 +56,7 @@
 %define HT_POISON           0xDEADC0DE
 %define HT_CANARY           0xC0FFEE00
 %define HT_ROLLBACK_EVERY   8               ; the swap loop rolls back to the golden every 8th iteration
+%define HT_GEN3_LDS         8192            ; LDS a launch of generation 3 asks for (it needs 6400, allocates 512)
 
 %macro HT_BSS 0
 ht_ctx:             resb HSX_BYTES
@@ -54,6 +66,7 @@ ht_out_cpu:         resq 1
 ht_out_gpu:         resq 1
 ht_img1:            resq 1
 ht_img2:            resq 1
+ht_img3:            resq 1
 ht_last_stage_ns:   resq 1
 ht_last_commit_ns:  resq 1
 ht_stat_stage:      resq 4                  ; min, max, sum, count (nanoseconds)
@@ -63,6 +76,8 @@ ht_checks:          resd 1
 ht_fails:           resd 1
 ht_base:            resd 1
 ht_loop_rollbacks:  resd 1
+ht_lds:             resd 1                  ; LDS request of the next ht_check (HS_LDS_STATIC unless set)
+                    resd 1
 ht_abort_sp:        resq 1                  ; stack pointer of ht_run, for ht_lost
 ht_scratch:         resb 4096
 %endmacro
@@ -88,11 +103,24 @@ ht_scratch:         resb 4096
     call ht_status
 %endmacro
 
+%macro HT_REFUSED_LDS 3                     ; label, slot, LDS request: the dispatch must be refused, HS_E_LDS
+    lea rdi,[ht_ctx]
+    mov esi,%2
+    mov rdx,[ht_kernarg_gpu]
+    mov ecx,HT_N
+    mov r8d,HS_BAR_DEFAULT
+    mov r9d,%3
+    call hs_enqueue
+    HT_STATUS %1, HS_E_LDS
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; ht_expect(edi=generation, esi=i) -> eax = out[i] the kernel of that generation
 ; must write for the current base. Clobbers ecx.
 ; ----------------------------------------------------------------------------
 ht_expect:
+    cmp edi,3
+    je .gen3
     cmp edi,1
     je .gen1
     ja .gen2
@@ -120,6 +148,19 @@ ht_expect:
     xor ecx,0x5A5A5A5A
     add eax,ecx
     add eax,[ht_base]
+    ret
+.gen3:                                      ; gen 3: t(i) + 3 * t(i ^ 63), t(j) = (j ^ 0x3C3C3C) * 5 + base
+    mov eax,esi
+    xor eax,0x003C3C3C
+    lea eax,[rax+rax*4]
+    add eax,[ht_base]
+    mov ecx,esi
+    xor ecx,63                              ; mirror thread of the 64-thread workgroup
+    xor ecx,0x003C3C3C
+    lea ecx,[rcx+rcx*4]
+    add ecx,[ht_base]
+    lea ecx,[rcx+rcx*2]
+    add eax,ecx
     ret
 
 ; ----------------------------------------------------------------------------
@@ -254,7 +295,8 @@ ht_result:
 
 ; ----------------------------------------------------------------------------
 ; ht_check(rdi=label, esi=slot, edx=generation, ecx=quiet) -> eax = 0 pass, 1 fail
-; Dispatches `slot` through the published epoch and compares every output word.
+; Dispatches `slot` through the published epoch (LDS request: [ht_lds]) and compares
+; every output word.
 ; ----------------------------------------------------------------------------
 ht_check:
     push rbx
@@ -273,7 +315,10 @@ ht_check:
     mov rdx,[ht_kernarg_gpu]
     mov ecx,HT_N
     mov r8d,HS_BAR_DEFAULT
+    mov r9d,[ht_lds]
     call hs_enqueue
+    cmp rax,HS_E_NOROOM
+    je ht_lost                              ; the ring is full and the GPU does not consume it
     test rax,rax
     jnz .dispatch_failed
     mov rdi,rbx
@@ -284,9 +329,9 @@ ht_check:
     call ht_verify
     jmp .report
 .dispatch_failed:
-    push rax
+    mov r13,rax
     HT_SAY ht_s_dispatch
-    pop rdi
+    mov rdi,r13
     call ht_puthex
     HT_SAY ht_s_nl
     mov eax,1
@@ -386,14 +431,16 @@ ht_alive:
     je ht_lost
     cmp rax,HS_E_ICACHE
     je ht_lost
+    cmp rax,HS_E_NOROOM
+    je ht_lost
     ret
 ht_lost:
     mov rsp,[ht_abort_sp]
     jmp ht_run.lost
 
 ; ----------------------------------------------------------------------------
-; ht_stage_gen(esi=generation 1|2) -> rax = image address / status < 0
-; Stages the bundle of that generation into the next free cell; timed.
+; ht_stage_gen(esi=generation 1|2|3) -> rax = image address / status < 0
+; Stages the bundle of that generation, with its receipt, into the next free cell; timed.
 ; ----------------------------------------------------------------------------
 ht_stage_gen:
     push rbx
@@ -404,10 +451,17 @@ ht_stage_gen:
     mov r13,rax
     lea rdx,[ht_gen1]
     mov ecx,ht_gen1_end - ht_gen1
+    lea r8,[ht_rc1]
     cmp r12d,1
     je .stage
     lea rdx,[ht_gen2]
     mov ecx,ht_gen2_end - ht_gen2
+    lea r8,[ht_rc2]
+    cmp r12d,2
+    je .stage
+    lea rdx,[ht_gen3]
+    mov ecx,ht_gen3_end - ht_gen3
+    lea r8,[ht_rc3]
 .stage:
     lea rdi,[ht_ctx]
     mov esi,HT_SLOT
@@ -477,8 +531,9 @@ ht_scratch_gen1:
     rep movsb
     ret
 
-; ht_scratch_stage(eax=1: seal the copy first) -> rax = status of hs_stage for the copy
+; ht_scratch_stage(eax=1: seal the copy first, r8=receipt) -> rax = status of hs_stage for the copy
 ht_scratch_stage:
+    push r8
     test eax,eax
     jz .stage
     lea rdi,[ht_scratch]
@@ -486,58 +541,99 @@ ht_scratch_stage:
     call hs_image_crc
     mov [ht_scratch+KB_CRC],eax
 .stage:
+    pop r8
     lea rdi,[ht_ctx]
     mov esi,HT_SLOT
     lea rdx,[ht_scratch]
     mov ecx,ht_gen1_end - ht_gen1
     jmp hs_stage
 
+%macro HT_REFUSE 3                          ; label, wanted status, seal first (0|1); the receipt of generation 1
+    mov eax,%3
+    lea r8,[ht_rc1]
+    call ht_scratch_stage
+    HT_STATUS %1, %2
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; ht_refusals(): images that break a rule are refused with the right status.
 ; ----------------------------------------------------------------------------
 ht_refusals:
+    sub rsp,8
     ; a flipped code bit under the old seal
     call ht_scratch_gen1
     xor dword [ht_scratch+KB_CODE_OFF+4],0x00010000
-    xor eax,eax
-    call ht_scratch_stage
-    HT_STATUS ht_l_ref_crc, HS_E_CRC
-    ; no static-gate receipt
+    HT_REFUSE ht_l_ref_crc, HS_E_CRC, 0
+    ; the receipt is the host's, and for exactly these bytes. Without one:
     call ht_scratch_gen1
-    and dword [ht_scratch+KB_FLAGS],~KB_F_VERIFIED
-    mov eax,1
+    xor eax,eax
+    xor r8d,r8d
     call ht_scratch_stage
     HT_STATUS ht_l_ref_unverified, HS_E_UNVERIFIED
+    ; with the receipt of another image:
+    call ht_scratch_gen1
+    xor eax,eax
+    lea r8,[ht_rc2]
+    call ht_scratch_stage
+    HT_STATUS ht_l_ref_other_receipt, HS_E_UNVERIFIED
+    ; changed after the gate and sealed again (a valid CRC), with the receipt of the original:
+    call ht_scratch_gen1
+    xor byte [ht_scratch+KB_NAME],0x20
+    HT_REFUSE ht_l_ref_resealed, HS_E_UNVERIFIED, 1
     ; another kernarg contract
     call ht_scratch_gen1
     inc dword [ht_scratch+KB_CONTRACT]
-    mov eax,1
-    call ht_scratch_stage
-    HT_STATUS ht_l_ref_contract, HS_E_CONTRACT
+    HT_REFUSE ht_l_ref_contract, HS_E_CONTRACT, 1
     ; a privileged-mode bit in RSRC1 (descriptor and header agree, the seal is valid)
     call ht_scratch_gen1
     or dword [ht_scratch+KD_RSRC1],0x00100000
     or dword [ht_scratch+KB_RSRC1],0x00100000
-    mov eax,1
-    call ht_scratch_stage
-    HT_STATUS ht_l_ref_pinned, HS_E_PINNED
+    HT_REFUSE ht_l_ref_mode, HS_E_MODE, 1
+    ; a launch bit the golden does not set (the workgroup id in Y)
+    call ht_scratch_gen1
+    or dword [ht_scratch+KD_RSRC2],0x00000100
+    or dword [ht_scratch+KB_RSRC2],0x00000100
+    HT_REFUSE ht_l_ref_pinned, HS_E_PINNED, 1
+    ; a descriptor that has the dispatcher preload kernel arguments into more registers
+    call ht_scratch_gen1
+    mov word [ht_scratch+KD_KERNARG_PRELOAD],4
+    HT_REFUSE ht_l_ref_preload, HS_E_DESC, 1
     ; built for another GPU
     call ht_scratch_gen1
     mov word [ht_scratch+KB_TARGET],KB_TGT_GFX1250
-    mov eax,1
-    call ht_scratch_stage
-    HT_STATUS ht_l_ref_target, HS_E_TARGET
+    HT_REFUSE ht_l_ref_target, HS_E_TARGET, 1
+    ; sealed for an AQL queue: this backend drives a direct PM4 queue
+    call ht_scratch_gen1
+    mov byte [ht_scratch+KB_QUEUE],KB_Q_AQL
+    HT_REFUSE ht_l_ref_queue, HS_E_TARGET, 1
     ; header says more VGPRs than RSRC1 allocates
     call ht_scratch_gen1
     mov word [ht_scratch+KB_VGPRS],200
-    mov eax,1
-    call ht_scratch_stage
-    HT_STATUS ht_l_ref_regs, HS_E_REGS
+    HT_REFUSE ht_l_ref_regs, HS_E_REGS, 1
+    ; RSRC1 allocates more VGPRs than the target has
+    call ht_scratch_gen1
+    or dword [ht_scratch+KD_RSRC1],0x0000003F
+    or dword [ht_scratch+KB_RSRC1],0x0000003F
+    HT_REFUSE ht_l_ref_alloc, HS_E_REGS, 1
+    ; header says more SGPRs than the target has
+    call ht_scratch_gen1
+    mov word [ht_scratch+KB_SGPRS],200
+    HT_REFUSE ht_l_ref_sgprs, HS_E_REGS, 1
+    ; header says other user SGPRs than RSRC2 preloads
+    call ht_scratch_gen1
+    mov word [ht_scratch+KB_USER_SGPRS],3
+    HT_REFUSE ht_l_ref_user_sgprs, HS_E_REGS, 1
+    ; a kernel with a private segment: this backend provisions no scratch memory
+    call ht_scratch_gen1
+    mov dword [ht_scratch+KD_SCRATCH_BYTES],64
+    mov dword [ht_scratch+KB_SCRATCH_BYTES],64
+    HT_REFUSE ht_l_ref_scratch, HS_E_SCRATCH, 1
     ; a golden image cannot be staged as a candidate
     lea rdi,[ht_ctx]
     mov esi,HT_SLOT
     lea rdx,[ht_gen0]
     mov ecx,ht_gen0_end - ht_gen0
+    lea r8,[ht_rc0]
     call hs_stage
     HT_STATUS ht_l_ref_flags, HS_E_FLAGS
     ; an address that is not an image
@@ -546,6 +642,9 @@ ht_refusals:
     mov edx,0x1000
     call hs_commit
     HT_STATUS ht_l_ref_image, HS_E_BADIMAGE
+    ; the golden has no dynamic LDS: a launch cannot ask for any
+    HT_REFUSED_LDS ht_l_ref_lds_static, HT_SLOT, 512
+    add rsp,8
     ret
 
 ; ----------------------------------------------------------------------------
@@ -558,7 +657,7 @@ ht_run:
     push r13
     push r14
     push r15
-    sub rsp,8
+    sub rsp,24                              ; [rsp+0] generation, [rsp+8] image of a loop iteration, [rsp+16] status
     mov [ht_abort_sp],rsp
     mov r12d,edi
     mov r13d,esi
@@ -567,6 +666,7 @@ ht_run:
     mov [ht_checks],eax
     mov [ht_fails],eax
     mov [ht_loop_rollbacks],eax
+    mov [ht_lds],eax
     mov dword [ht_base],0x00001000
     lea rdi,[ht_stat_stage]
     mov ecx,12
@@ -588,6 +688,7 @@ ht_run:
     mov esi,HT_SLOT
     lea rdx,[ht_gen0]
     mov ecx,ht_gen0_end - ht_gen0
+    lea r8,[ht_rc0]
     call hs_golden
     test rax,rax
     js .fatal
@@ -595,6 +696,7 @@ ht_run:
     mov esi,HT_SLOT_MID
     lea rdx,[ht_gen0]
     mov ecx,ht_gen0_end - ht_gen0
+    lea r8,[ht_rc0]
     call hs_golden
     test rax,rax
     js .fatal
@@ -602,6 +704,7 @@ ht_run:
     mov esi,HT_SLOT_TOP
     lea rdx,[ht_gen0]
     mov ecx,ht_gen0_end - ht_gen0
+    lea r8,[ht_rc0]
     call hs_golden
     test rax,rax
     js .fatal
@@ -697,10 +800,39 @@ ht_run:
     call hs_release
     HT_STATUS ht_l_release2, HS_OK
 
+    ; --- generation 3: the launch asks for the LDS the kernel needs ----------------------------
+    mov esi,3
+    call ht_stage_gen
+    test rax,rax
+    js .fatal
+    mov [ht_img3],rax
+    mov rsi,[ht_img3]
+    call ht_commit_timed
+    HT_STATUS ht_l_commit3, HS_OK
+    call ht_print_swap
+    mov dword [ht_lds],HT_GEN3_LDS
+    HT_CHECK ht_l_g3, HT_SLOT, 3
+    mov dword [ht_lds],HS_LDS_STATIC
+    HT_REFUSED_LDS ht_l_ref_lds_over, HT_SLOT, HT_GEN3_LDS + 1
+    HT_REFUSED_LDS ht_l_ref_lds_under, HT_SLOT, 256
+    mov dword [ht_lds],HT_GEN3_LDS
+    HT_CHECK ht_l_g3_again, HT_SLOT, 3      ; the refused requests queued nothing and changed nothing
+    mov dword [ht_lds],HS_LDS_STATIC
+    mov rdi,rbx
+    mov esi,HT_SLOT
+    call hs_rollback
+    HT_STATUS ht_l_rollback3, HS_OK
+    HT_CHECK ht_l_g0_after3, HT_SLOT, 0
+    mov rdi,rbx
+    mov rsi,[ht_img3]
+    call hs_release
+    HT_STATUS ht_l_release3, HS_OK
+
     ; --- swap loop ---------------------------------------------------------------------------------
-    ; iteration i: generation 1 if i % 3 == 0, else 2 (so a reused cell gets other code),
-    ; staged into the next cell, committed, dispatched, verified; the image it replaced is
-    ; released. Every HT_ROLLBACK_EVERY-th iteration ends with a rollback to the golden.
+    ; iteration i: generation 3 if i % 5 == 4, else 1 if i % 3 == 0, else 2 (so a reused cell
+    ; gets other code, and the LDS request changes from one launch to the next), staged into
+    ; the next cell, committed, dispatched, verified; the image it replaced is released.
+    ; Every HT_ROLLBACK_EVERY-th iteration ends with a rollback to the golden.
     xor r14d,r14d                           ; i
     xor r15d,r15d                           ; previous image (0 = none)
     mov ebp,[ht_fails]                      ; failures before the loop
@@ -713,19 +845,27 @@ ht_run:
     div ecx
     mov esi,2
     test edx,edx
-    jnz .loop_gen
+    jnz .loop_fifth
     mov esi,1
+.loop_fifth:
+    mov eax,r14d
+    xor edx,edx
+    mov ecx,5
+    div ecx
+    cmp edx,4
+    jne .loop_gen
+    mov esi,3
 .loop_gen:
     mov [rsp],esi                           ; generation of this iteration
     call ht_stage_gen
     test rax,rax
     js .loop_broken
-    push rax
+    mov [rsp+8],rax
     mov rsi,rax
     call ht_commit_timed
-    pop rcx
     test rax,rax
     jnz .loop_broken
+    mov rcx,[rsp+8]
     xchg r15,rcx                            ; r15 = image now published, rcx = the one it replaced
     test rcx,rcx
     jz .loop_check
@@ -735,11 +875,17 @@ ht_run:
     test rax,rax
     jnz .loop_broken
 .loop_check:
+    xor eax,eax
+    mov ecx,HT_GEN3_LDS
+    cmp dword [rsp],3
+    cmove eax,ecx
+    mov [ht_lds],eax                        ; generation 3 is launched with the LDS it needs
     lea rdi,[ht_l_loop_step]
     mov esi,HT_SLOT
     mov edx,[rsp]
     mov ecx,1
     call ht_check
+    mov dword [ht_lds],HS_LDS_STATIC
     lea eax,[r14+1]
     xor edx,edx
     mov ecx,HT_ROLLBACK_EVERY
@@ -768,12 +914,12 @@ ht_run:
     jmp .loop
 .loop_broken:
     call ht_alive
-    push rax
+    mov [rsp+16],rax
     HT_SAY ht_s_loop_broken
     mov edi,r14d
     call ht_putdec
     HT_SAY ht_s_loop_status
-    pop rdi
+    mov rdi,[rsp+16]
     call ht_puthex
     HT_SAY ht_s_nl
     inc dword [ht_fails]
@@ -833,21 +979,19 @@ ht_run:
     mov eax,[ht_fails]
     jmp .out
 .lost:
-    ; ht_lost: a fence timed out. rax = status; no other register survived the unwind.
+    ; ht_lost: the queue does not answer. rax = status; no other register survived the unwind.
     lea rbx,[ht_ctx]
-    push rax
-    push rax
+    mov [rsp+16],rax
     HT_SAY ht_s_lost
-    pop rdi
-    pop rax
+    mov rdi,[rsp+16]
     call ht_puthex
     HT_SAY ht_s_lost_tail
     inc dword [ht_fails]
     jmp .summary
 .fatal:
-    push rax
+    mov [rsp+16],rax
     HT_SAY ht_s_fatal
-    pop rdi
+    mov rdi,[rsp+16]
     call ht_puthex
     HT_SAY ht_s_nl
     mov eax,[ht_fails]
@@ -856,7 +1000,7 @@ ht_run:
 .unavailable:
     mov eax,-1
 .out:
-    add rsp,8
+    add rsp,24
     pop r15
     pop r14
     pop r13
@@ -889,7 +1033,7 @@ ht_s_loop_status:       db ', status ',0
 ht_s_loop_count:        db '        swaps ',0
 ht_s_loop_rollbacks:    db ', rollbacks to the golden ',0
 ht_s_fatal:             db 10,'  FATAL setup failed, status ',0
-ht_s_lost:              db 10,'  ABORT the queue stopped answering (fence timeout), status ',0
+ht_s_lost:              db 10,'  ABORT the queue stopped answering (fence timeout or full ring), status ',0
 ht_s_lost_tail:         db ': the remaining checks of this placement are skipped',10,0
 ht_s_sum_checks:        db '  SUMMARY checks=',0
 ht_s_sum_failed:        db ' failed=',0
@@ -907,10 +1051,22 @@ ht_l_g0_mid:            db 'generation 0 in slot 85: exact output',0
 ht_l_g0_top:            db 'generation 0 in the last slot of the table: exact output',0
 ht_l_ref_crc:           db 'refused: code changed under the seal (CRC)',0
 ht_l_ref_unverified:    db 'refused: no static-gate receipt',0
+ht_l_ref_other_receipt: db 'refused: the receipt of another image',0
+ht_l_ref_resealed:      db 'refused: changed after the gate, sealed again, receipt of the original',0
 ht_l_ref_contract:      db 'refused: another kernarg contract',0
-ht_l_ref_pinned:        db 'refused: privileged RSRC1 bit (pinned to the golden)',0
+ht_l_ref_mode:          db 'refused: privileged RSRC1 bit',0
+ht_l_ref_pinned:        db 'refused: launch bit the golden does not set (pinned to the golden)',0
+ht_l_ref_preload:       db 'refused: descriptor preloads kernel arguments',0
+ht_l_ref_alloc:         db 'refused: RSRC1 allocates more VGPRs than the target has',0
 ht_l_ref_target:        db 'refused: built for another GPU target',0
+ht_l_ref_queue:         db 'refused: sealed for an AQL queue (this backend is direct PM4)',0
 ht_l_ref_regs:          db 'refused: declares more VGPRs than RSRC1 allocates',0
+ht_l_ref_sgprs:         db 'refused: declares more SGPRs than the target has',0
+ht_l_ref_user_sgprs:    db 'refused: user SGPR count differs from RSRC2',0
+ht_l_ref_scratch:       db 'refused: needs scratch memory (the backend provisions none)',0
+ht_l_ref_lds_static:    db 'refused: LDS request for an image without dynamic LDS',0
+ht_l_ref_lds_over:      db 'refused: LDS request above the dynamic maximum of the image',0
+ht_l_ref_lds_under:     db 'refused: LDS request below the static size of the image',0
 ht_l_ref_flags:         db 'refused: a golden image staged as a candidate',0
 ht_l_ref_image:         db 'refused: commit of an address that is not an image',0
 ht_l_g0_refused:        db 'generation 0 still exact after the refusals',0
@@ -933,6 +1089,12 @@ ht_l_g0_rollback_all:   db 'generation 0 after the instant rollback: exact outpu
 ht_l_g0_top_again:      db 'last slot after the instant rollback: exact output',0
 ht_l_release1:          db 'generation 1 image released',0
 ht_l_release2:          db 'generation 2 image released',0
+ht_l_commit3:           db 'live swap to generation 3 committed',0
+ht_l_g3:                db 'generation 3: exact output (launched with the LDS it asks for)',0
+ht_l_g3_again:          db 'generation 3 after the refused requests: exact output',0
+ht_l_rollback3:         db 'rollback of slot 0 from generation 3',0
+ht_l_g0_after3:         db 'generation 0 after generation 3: exact output',0
+ht_l_release3:          db 'generation 3 image released',0
 ht_l_loop_step:         db 'swap loop: output after a swap',0
 ht_l_loop_golden:       db 'swap loop: output after a rollback',0
 ht_l_loop:              db 'swap loop: every swap and rollback produced the exact output',0
