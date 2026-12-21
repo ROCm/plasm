@@ -41,6 +41,7 @@ opens: PLASM_GPU_BASE=k selects physical GPU k. Every krun call has a timeout (e
 
 import argparse
 import math
+import os
 import re
 import resource
 import shutil
@@ -364,6 +365,8 @@ def scenario(kind, rng):
         )
     if kind == "verify448":  # c64 x 7 verify rows, the production decode step
         return [(int(c), 7) for c in rng.integers(200, 3000, 64)]
+    if kind == "verify16long":  # AgentX c32 verify: 16 requests x 7 rows at long contexts
+        return [(int(c), 7) for c in rng.integers(20000, 100000, 16)]
     if kind == "prefill200":  # fresh prompt from position 0
         return [(0, 200)]
     if kind == "long8":  # long global contexts: the engine's n_splits 64 regime
@@ -621,6 +624,11 @@ def merge_args(out, O, ml, total_heads, ns):
 
 
 ATT_K, MRG_K = "k_cb_gqa_mixed_splitkv_fp8_ergo", "k_cb_gqa_splitkv_merge_bf16_ergo"
+# ATT_KERN / ATT_BLOCK / ATT_LDS: test another kernel of the same 112 B ABI (e.g. pairv: 128 / 18432,
+# verify: 32 / 56832, decodev: 32 / 4608); grid = n_tiles * kv_heads * max(n_splits, 1) as the engine.
+ATT_K = os.environ.get("ATT_KERN", ATT_K)
+ATT_BLOCK = int(os.environ.get("ATT_BLOCK", 256))
+ATT_LDS = int(os.environ.get("ATT_LDS", 36864))
 
 
 def check_partials(tag, got_O, got_ml, rO, rml, sel=None):
@@ -691,9 +699,9 @@ def test_attn(a, rng, kind, window, ns_big):
         sp.dispatch(
             a,
             ATT_K,
-            256,
+            ATT_BLOCK,
             nt * NKV * max(ns, 1),
-            36864,
+            ATT_LDS,
             112,
             attn_args(Ob, "q", "kp", "vp", mlb, b.mpr, nt, window, M, ns, "bt", "tiles", "ks", "vs"),
         )
@@ -2113,7 +2121,7 @@ def main():
     if "attn" in want:
         for kind in a.attn.split(","):
             for window in (512, 0):
-                ns = 64 if kind in ("long8", "decode1") and window == 0 else 4
+                ns = 64 if kind in ("long8", "decode1", "verify16long") and window == 0 else 4
                 run(f"attn_{kind}_w{window}", test_attn, a, rng, kind, window, ns)
     if "moe" in want:
         W = MoeWeights(a, rng, a.moe_experts)
