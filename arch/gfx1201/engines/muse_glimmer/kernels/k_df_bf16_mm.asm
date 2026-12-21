@@ -23,6 +23,14 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
+; Conservative build (make KDEFS=-DMG_SAFE_LOADCNT): every partial s_wait_loadcnt becomes 0,
+; for use if in-order load completion is ever in doubt. Outputs are identical either way.
+%ifdef MG_SAFE_LOADCNT
+%define SAFE_CNT(n) 0
+%else
+%define SAFE_CNT(n) (n)
+%endif
+
 %define BM_R        8                   ; rows per wave
 %define BM_T        8                   ; tokens per chunk
 %define BM_D        4                   ; pipeline depth (iterations in flight + 1)
@@ -85,7 +93,7 @@ times (256 - 64) db 0
     R4_S_CMP_LT_U32      15, 21
     R4_S_CBRANCH_SCC0    %%last
     ISSUE_IT             (((%1) + BM_D - 1) % BM_D)
-    R4_S_WAIT_LOADCNT    ((BM_D - 1) * BM_LOADS)
+    R4_S_WAIT_LOADCNT    SAFE_CNT((BM_D - 1) * BM_LOADS)
     R4_S_BRANCH          %%ready
 %%last:
     R4_S_WAIT_LOADCNT    0

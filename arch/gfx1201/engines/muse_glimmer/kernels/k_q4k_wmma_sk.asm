@@ -21,6 +21,14 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
+; Conservative build (make KDEFS=-DMG_SAFE_LOADCNT): every partial s_wait_loadcnt becomes 0,
+; for use if in-order load completion is ever in doubt. Outputs are identical either way.
+%ifdef MG_SAFE_LOADCNT
+%define SAFE_CNT(n) 0
+%else
+%define SAFE_CNT(n) (n)
+%endif
+
 %macro R4_V_WMMA_I32_16X16X16_I8 4
     dd (0xCC444000 | ((%1) & 0xFF))
     dd (0x78000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
@@ -273,7 +281,7 @@ bits 64
 %endmacro
 
 %macro WMMA_Q4K_GROUP_PF 3                  ; g (0..3), qs base VGPR, loadcnt to wait for
-    R4_S_WAIT_LOADCNT    %3
+    R4_S_WAIT_LOADCNT    SAFE_CNT(%3)
     R4_V_AND_B32_E32     44, 26, ((%2) + 0)
     R4_V_AND_B32_E32     45, 26, ((%2) + 1)
     R4_V_AND_B32_E32     46, 26, ((%2) + 2)
@@ -640,7 +648,7 @@ times (256 - 64) db 0
     ; 12 group 1..3 qs loads (issued last) in flight. Waves without tokens only loaded X.
     R4_S_CMP_EQ_U32      15, R_IMM(0)
     R4_S_CBRANCH_SCC1    .top_wait_all
-    R4_S_WAIT_LOADCNT    12
+    R4_S_WAIT_LOADCNT    SAFE_CNT(12)
     R4_S_BRANCH          .top_waited
 .top_wait_all:
     R4_S_WAIT_LOADCNT    0

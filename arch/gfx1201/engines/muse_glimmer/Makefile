@@ -29,7 +29,7 @@ $(BUILD):
 	mkdir -p $@
 
 $(BUILD)/%.bin: kernels/%.asm $(wildcard kernels/*.inc) $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
-	nasm $(NASM_INC) -Wall -Werror -I kernels -f bin $< -o $@
+	nasm $(NASM_INC) -Wall -Werror $(KDEFS) -I kernels -f bin $< -o $@
 
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
