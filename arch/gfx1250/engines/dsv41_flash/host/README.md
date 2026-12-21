@@ -36,6 +36,27 @@ Opt-in environment variables:
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_INDEX_STAGE=1` and `DSV41_TILE_CACHE=1`: staged index publish and the per-slot index tile cache.
 
+### Lamport overlap (TP4, off by default)
+
+With `DSV41_SEAM_PUSH=1`, set `DSV41_LAMPORT_OVERLAP=11` to overlap a WO_B
+or AR_PUSH with the immediately following HC_SEAM or HC_POST that reads its
+inbox. Only the consumer drops the queue barrier. Both AGENT fences remain.
+The first dispatch keeps its SYSTEM acquire. The kernels, slot protocol,
+timeouts and error flag are unchanged.
+
+The decimal mask selects WO_B (1) and AR_PUSH (2). Add 8 to admit TG8
+consumers. For example, 11 enables WO_B and AR_PUSH for TG1, TG2 and TG8.
+Shared DN always retains its queue barrier.
+Unset the variable or use 0 for the normal schedule. A nonzero mask needs the
+updated runtime, complete kernel loading and four physical GPUs. Leave it
+unset for CPU simulations.
+
+Matching stops at range boundaries and excludes changed grids, mismatched
+slots, unexpected buffer sharing, M > 96, seed-head and mid-prefill plans.
+Profiling, KTIME and broad overlap also disable matching. A short prompt
+using an ordinary plan can still qualify. Check the Lamport error flag and
+outputs when evaluating a new workload.
+
 ## Kernel timings (gfx1250, one GPU, `gemm_test/test_gemm_gpu --bench 200`)
 
 | GEMM | Time | Bandwidth |
