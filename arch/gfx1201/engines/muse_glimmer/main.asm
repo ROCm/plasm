@@ -47,7 +47,11 @@ default rel
 %define KSLOT_LOGIT_SAMPLE      0x54000
 %define KSLOT_GQA_DEC_S1        0x58000
 %define KSLOT_GQA_DEC_S2        0x5C000
-%define KSLOT_CODE_SIZE         0x60000         ; 384 KiB (24 slots x 16 KiB)
+%define KSLOT_Q4K_WMMA_SK       0x60000
+%define KSLOT_CODE_SIZE         0x64000         ; 400 KiB (25 slots x 16 KiB)
+%ifndef MG_B16_MAX_B
+%define MG_B16_MAX_B            0               ; B <= this: k_q4k_wmma_b16 + k_swiglu_q8 path
+%endif
 %define KSLOT_ARENA_SIZE        0x200000        ; 2 MiB
 %define KA_STRIDE               96
 
@@ -171,6 +175,7 @@ INCBIN_K bk_gqa_splitkv_s1,   "build/k_gqa_splitkv_s1.bin"
 INCBIN_K bk_gqa_splitkv_s2,   "build/k_gqa_splitkv_s2.bin"
 INCBIN_K bk_q4k_wmma_pf_gu,   "build/k_q4k_wmma_pf_gu.bin"
 INCBIN_K bk_embed_q4k,        "build/k_embed_q4k.bin"
+INCBIN_K bk_q4k_wmma_sk,      "build/k_q4k_wmma_sk.bin"
 INCBIN_K bk_logit_sample,     "build/k_logit_sample.bin"
 INCBIN_K bk_gqa_dec_s1,       "build/k_gqa_dec_sk_s1.bin"
 INCBIN_K bk_gqa_dec_s2,       "build/k_gqa_dec_sk_s2.bin"
@@ -413,14 +418,27 @@ fail_exit:
 %endmacro
 
 ; dispatch_q4k_mm(rdi=y, rsi=W, rdx=x_q8, ecx=M, r8d=K, r10d=B)
-;   B <= 16 (decode & DFlash-2 verify): k_q4k_wmma_b16 (BN=64, BM=16, 5120 B LDS)
-;   B >  16 (prefill up to PF_C=256)  : k_q4k_wmma_pf  (BN=64, BM=64, 20480 B LDS)
+;   B <= MG_B16_MAX_B (default 0)     : k_q4k_wmma_b16 (BN=64, BM=16, 5120 B LDS)
+;   B <= 64 (decode, DFlash-2 rows)   : k_q4k_wmma_sk  (BN=128, BM=64, one B-tile, deep W prefetch)
+;   B >  64 (prefill chunks)          : k_q4k_wmma_pf  (BN=128, BM=64, 21504 B LDS)
+;   All three share the FP32 accumulation order (bit-identical per output).
 ; dispatch_q4k_mm_nb: identical to dispatch_q4k_mm with AQL barrier=0 (concurrent with prior disjoint Q4_K!)
+; dispatch_q4k_mm_pf: dispatch_q4k_mm that never takes the b16 GEMM (the target forward;
+;   sk at B <= 64, pf above)
+; dispatch_q4k_mm_pf_ks: dispatch_q4k_mm_pf with split-K, r11d = 1 | (log2_parts << 8):
+;   part p is written to y + p * B * M * 4; the consumer sums the parts in order.
 dispatch_q4k_mm_nb:
     push rbx
     xor ebx,ebx
+    xor r11d,r11d
     jmp dispatch_q4k_mm_common
 dispatch_q4k_mm:
+    xor r11d,r11d
+    jmp dispatch_q4k_mm_bar
+dispatch_q4k_mm_pf:
+    mov r11d,1
+dispatch_q4k_mm_pf_ks:
+dispatch_q4k_mm_bar:
     push rbx
     mov ebx,1
 dispatch_q4k_mm_common:
@@ -440,12 +458,21 @@ dispatch_q4k_mm_common:
     shr eax,5
     imul eax,eax,40             ; x_stride_bytes = (K/32)*40
     mov [r9+0x28],eax
-    mov dword [r9+0x2C],0
+    mov eax,r11d
+    shr eax,8
+    mov [r9+0x2C],eax           ; log2_ksplit (pf path only)
+    mov eax,r12d
+    imul eax,r10d
+    shl eax,2
+    mov [r9+0x30],eax           ; part_stride = B * M * 4
 
-    cmp r10d,MG_MAX_B
+    test r11d,r11d
+    jnz .use_pf
+    cmp r10d,MG_B16_MAX_B
     ja .use_pf
 
-    ; B <= 16: untouched hardware WMMA Q4_K decode/verify kernel (0% decode regression!)
+    ; B <= 16: hardware WMMA Q4_K decode/verify kernel
+    mov dword [r9+0x2C],0
     mov rdi,[g_code_vram]
     add rdi,KSLOT_Q4K_WMMA_B16
     mov rsi,r9
@@ -468,8 +495,16 @@ dispatch_q4k_mm_common:
     shr edx,7                   ; n_mtiles = ceil(M / 128)
     shl edx,8                   ; n_mtiles * 256
     imul edx,eax                ; grid_x = ceil(M / 128) * n_btiles * 256
+    mov ecx,r11d
+    shr ecx,8
+    shl edx,cl                  ; * split-K parts
     mov rdi,[g_code_vram]
     add rdi,KSLOT_Q4K_WMMA_PF
+    cmp r10d,64
+    ja .pf_slot_ok
+    ; One B-tile (DFlash-2 draft/verify rows): same tile and FP32 order, deeper W prefetch
+    add rdi,(KSLOT_Q4K_WMMA_SK - KSLOT_Q4K_WMMA_PF)
+.pf_slot_ok:
     mov rsi,r9
     mov ecx,256
     mov r8d,21504
@@ -661,7 +696,7 @@ muse_forward_cb:
     mov ecx,MG_QKVG_DIM
     mov r8d,MG_D_MODEL
     mov r10d,r12d
-    call dispatch_q4k_mm
+    call dispatch_q4k_mm_pf
 
     ; 3b. QK-RMSNorm + conditional RoPE (SWA) + Multi-Slot F16 KV store
     ALLOC_KA r9
@@ -822,20 +857,21 @@ muse_forward_cb:
     ENQ_REG KSLOT_GQA_WMMA_PF, eax, 256, 16384, 1
 .gqa_done:
 
-    ; 3d. O_proj (6656 x 4096)
-    lea rdi,[r15 + ACT_SUB]
+    ; 3d. O_proj (6656 x 4096), split-K partials into the free ACT_FFN_GU scratch
+    lea rdi,[r15 + ACT_FFN_GU]
     mov rsi,[rbp + MGLayer.attn_o]
     lea rdx,[r15 + ACT_ATTN_Q8]
     mov ecx,MG_D_MODEL
     mov r8d,MG_Q_DIM
     mov r10d,r12d
-    call dispatch_q4k_mm
+    mov r11d,1 | (MG_O_LOG2_KSPLIT << 8)
+    call dispatch_q4k_mm_pf_ks
 
     ; 3e. Post-Attn RMSNorm (1e-8) + Residual + Pre-FFN RMSNorm (1e-5) + inline Q8_1
     ALLOC_KA r9
     lea rax,[r15 + ACT_X]
     mov [r9+0x00],rax
-    lea rax,[r15 + ACT_SUB]
+    lea rax,[r15 + ACT_FFN_GU]
     mov [r9+0x08],rax
     mov rax,[rbp + MGLayer.post_attn_norm]
     mov [r9+0x10],rax
@@ -844,33 +880,15 @@ muse_forward_cb:
     lea rax,[r15 + ACT_X_Q8]
     mov [r9+0x20],rax
     mov qword [r9+0x28],0
+    mov dword [r9+0x30],1 << MG_O_LOG2_KSPLIT
+    imul eax,r12d,MG_D_MODEL * 4
+    mov [r9+0x34],eax
     mov eax,r12d
     shl eax,8
     ENQ_REG KSLOT_POSTNORM_RES, eax, 256, 32, 1
 
-    ; 3f+3g. FFN Gate + Up (39936 x 6656) + SwiGLU + inline Q8_1
-    cmp r12d,MG_MAX_B
-    ja .ffn_gu_fused_pf
-    lea rdi,[r15 + ACT_FFN_GU]
-    mov rsi,[rbp + MGLayer.ffn_gu]
-    lea rdx,[r15 + ACT_X_Q8]
-    mov ecx,MG_GU_DIM
-    mov r8d,MG_D_MODEL
-    mov r10d,r12d
-    call dispatch_q4k_mm
-
-    ALLOC_KA r9
-    lea rax,[r15 + ACT_FFN_Q8]
-    mov [r9+0x00],rax
-    lea rax,[r15 + ACT_FFN_GU]
-    mov [r9+0x08],rax
-    mov eax,r12d
-    imul eax,eax,78 * 256       ; B * 78 * 256 (exact 8-wave SwiGLU, 0% empty WGs!)
-    ENQ_REG KSLOT_SWIGLU_Q8, eax, 256, 0, 1
-    jmp .ffn_gu_done
-
-.ffn_gu_fused_pf:
-    ; B > 16: ZERO-EXTRA-LDS Fused FFN Gate+Up + SwiGLU + Q8_1 -> ACT_FFN_Q8 directly!
+    ; 3f+3g. FFN Gate + Up (39936 x 6656) + SwiGLU + inline Q8_1 (fused pf GEMM at every B)
+    ; ZERO-EXTRA-LDS Fused FFN Gate+Up + SwiGLU + Q8_1 -> ACT_FFN_Q8 directly!
     ALLOC_KA r9
     lea rax,[r15 + ACT_FFN_Q8]
     mov [r9+0x00],rax           ; out_q8
@@ -890,20 +908,21 @@ muse_forward_cb:
     ENQ_REG KSLOT_Q4K_WMMA_PF_GU, eax, 256, 21504, 1
 .ffn_gu_done:
 
-    ; 3h. FFN Down (6656 x 19968)
-    lea rdi,[r15 + ACT_SUB]
+    ; 3h. FFN Down (6656 x 19968), split-K partials into ACT_FFN_GU (unused by the fused GU)
+    lea rdi,[r15 + ACT_FFN_GU]
     mov rsi,[rbp + MGLayer.ffn_down]
     lea rdx,[r15 + ACT_FFN_Q8]
     mov ecx,MG_D_MODEL
     mov r8d,MG_D_FF
     mov r10d,r12d
-    call dispatch_q4k_mm
+    mov r11d,1 | (MG_DOWN_LOG2_KSPLIT << 8)
+    call dispatch_q4k_mm_pf_ks
 
     ; 3i. Post-FFN RMSNorm (1e-8) + Residual + Next Pre-Norm + Q8_1
     ALLOC_KA r9
     lea rax,[r15 + ACT_X]
     mov [r9+0x00],rax
-    lea rax,[r15 + ACT_SUB]
+    lea rax,[r15 + ACT_FFN_GU]
     mov [r9+0x08],rax
     mov rax,[rbp + MGLayer.post_ffn_norm]
     mov [r9+0x10],rax
@@ -949,6 +968,9 @@ muse_forward_cb:
     lea rax,[r15 + ACT_TAPS + 4 * MG_TAP_STRIDE]
 .tap_set:
     mov [r9+0x28],rax
+    mov dword [r9+0x30],1 << MG_DOWN_LOG2_KSPLIT
+    imul eax,r12d,MG_D_MODEL * 4
+    mov [r9+0x34],eax
     mov eax,r12d
     shl eax,8
     ENQ_REG KSLOT_POSTNORM_RES, eax, 256, 32, 1
@@ -1044,7 +1066,7 @@ muse_forward_cb:
     mov ecx,MG_VOCAB
     mov r8d,MG_D_MODEL
     mov r10d,r12d
-    call dispatch_q4k_mm
+    call dispatch_q4k_mm_pf
 
     cmp dword [g_want_logits],0
     jne .lm_multi_sample
@@ -3375,6 +3397,7 @@ _start:
     COPY_K KSLOT_LOGIT_SAMPLE,      bk_logit_sample
     COPY_K KSLOT_GQA_DEC_S1,        bk_gqa_dec_s1
     COPY_K KSLOT_GQA_DEC_S2,        bk_gqa_dec_s2
+    COPY_K KSLOT_Q4K_WMMA_SK,       bk_q4k_wmma_sk
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC

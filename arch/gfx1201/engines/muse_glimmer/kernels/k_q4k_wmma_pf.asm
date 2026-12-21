@@ -22,9 +22,14 @@
 ;   +0x20: u32 B              (1..512+, dispatched for B > 16)
 ;   +0x24: u32 y_stride_bytes (e.g. M * 4)
 ;   +0x28: u32 x_stride_bytes (e.g. (K / 32) * 40)
-;   +0x2C: u32 pad
-; Launch: block_x = 256, grid_x = (M / 128) * ceil(B / 64) * 256 (= M * 2 * n_btiles),
+;   +0x2C: u32 log2_ksplit    (0 = no split-K)
+;   +0x30: u32 part_stride    (bytes between split-K partial outputs; read iff log2_ksplit > 0)
+; Launch: block_x = 256, grid_x = (M / 128) * ceil(B / 64) * 256 * 2^log2_ksplit,
 ;         lds_bytes = 21504
+;
+; Split-K (log2_ksplit = L > 0): tgid = tile * 2^L + part; part p sums superblocks
+; [p * nsb >> L, (p + 1) * nsb >> L) and stores its partial Y at y + p * part_stride.
+; The consumer adds the 2^L partials in part order (fixed per shape, so batch-invariant).
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
@@ -303,7 +308,7 @@ bits 64
 %endmacro
 
 ; 21,504 B LDS (3 WGs/CU x 8 waves = 24 waves/CU), 128 VGPRs (12 w/SIMD = 24 waves/CU)!
-RDNA4_KERNEL_DESC 256, 48, 21504, 128, 0, 0x80
+RDNA4_KERNEL_DESC 256, 56, 21504, 128, 0, 0x80
 times (256 - 64) db 0
 
     ; --- Load kernargs ---
@@ -311,6 +316,23 @@ times (256 - 64) db 0
     R4_S_LOAD_B256       4, 0, 0
     R4_S_LOAD_B128       12, 0, 32
     R4_S_WAIT_KMCNT      0
+
+    ; --- Split-K: s34 = L, s35 = part = tgid & (2^L - 1), tgid >>= L, y += part * part_stride ---
+    R4_S_MOV_B32         34, 15
+    R4_S_MOV_B32         35, R_IMM(0)
+    R4_S_CMP_EQ_U32      34, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .no_ksplit
+    R4_S_LOAD_B32        36, 0, 48
+    R4_S_MOV_B32         35, R_IMM(1)
+    R4_S_LSHL_B32        35, 35, 34
+    R4_S_SUB_CO_U32      35, 35, R_IMM(1)
+    R4_S_AND_B32         35, 2, 35
+    R4_S_LSHR_B32        2, 2, 34
+    R4_S_WAIT_KMCNT      0
+    R4_S_MUL_I32         36, 35, 36
+    R4_S_ADD_CO_U32      4, 4, 36
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+.no_ksplit:
 
     ; --- Decompose 1D tgid_x -> (wg_m = s2, wg_b = s24) ---
     R4_S_ADD_CO_U32      28, 12, R_IMM(63)
@@ -438,7 +460,20 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      32, 4, R_IMM(64)
     R4_S_ADD_CO_CI_U32   33, 5, R_IMM(0)
 
-    R4_S_MOV_B32         18, R_IMM(0)
+    ; Superblock range [s18, s17) of this split-K part (whole K when L = 0); W0/W1/X += lo * stride
+    R4_S_MUL_I32         18, 35, 17
+    R4_S_LSHR_B32        18, 18, 34
+    R4_S_ADD_CO_U32      28, 35, R_IMM(1)
+    R4_S_MUL_I32         28, 28, 17
+    R4_S_LSHR_B32        17, 28, 34
+    R4_S_MUL_I32         28, 18, 19
+    R4_S_ADD_CO_U32      6, 6, 28
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_ADD_CO_U32      30, 30, 28
+    R4_S_ADD_CO_CI_U32   31, 31, R_IMM(0)
+    R4_S_MUL_I32         28, 18, 20
+    R4_S_ADD_CO_U32      8, 8, 28
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
     R4_S_MOV_B32_LIT     25, 0x3F3F3F3F
     R4_S_MOV_B32_LIT     26, 0x0F0F0F0F
     R4_S_MOV_B32_LIT     27, 0x30303030

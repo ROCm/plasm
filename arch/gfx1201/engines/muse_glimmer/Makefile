@@ -12,7 +12,7 @@ KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_lmhead_q4k_argmax k_argmax_partials k_gqa_dec_sk_s1 k_gqa_dec_sk_s2 \
            k_df_concat_q8 k_df_bf16_mm k_df_dyn_conv_q8 \
            k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2 \
-           k_logit_sample
+           k_logit_sample k_q4k_wmma_sk
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS) -DDF_B=$(DF_B) $(EXTRA_DEFS)
