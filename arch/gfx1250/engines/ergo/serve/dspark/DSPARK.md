@@ -1,0 +1,175 @@
+# DSpark drafter for the Ergo TP4 serving engine
+
+State 2026-12-18 (CPU-only port; nothing here has run on a GPU). Everything assembles, the 7 kernel
+images this directory builds pass `amdgpu.py`, and the runner + loader link against the engine
+objects (`make linkcheck`: all symbols resolve).
+
+## Files
+
+| File | What |
+| --- | --- |
+| `dspark_consts.inc` | geometry (config.json), `DSparkLayer` (same offsets as Muse's `DFlashLayer`), ring layout, workspace and GTT offsets, `CbDsArgs` step ABI (`CbDfArgs` + extensions) |
+| `safetensors_dspark.asm` | loader: mechanical fork of `safetensors_dflash2.asm` (`df_` -> `dsp_`), DSpark tensor names, TP4 sharding (header lists it) |
+| `dspark_runner.asm` | `ergo_cb_dspark_init`, `ergo_cb_dspark_step` (Phase A / Phase B / Markov + sampling), `ergo_cb_dspark_step_df` (drop-in for `ergo_cb_dflash2_step`), `ergo_cb_dspark_capture` (tap capture) |
+| `kernels/k_dsp_qkv_rope_ring.asm` | generated: Muse `k_cb_df_qkv_rope_ring` with eps 1e-12, theta 1e6, ring mask 32767 |
+| `kernels/k_dsp_gqa_splitkv.asm` | generated: Muse `k_cb_df_gqa_128_wmma_splitkv` with window 32768, `n_blk` live block keys (kernarg +0x58) and a causal block mask |
+| `kernels/k_dsp_markov_bias.asm` | new: Markov head, `logits[r] += W2_shard . W1[prev_r]` (`v_fma_mix_f32_bf16`, W1 rows gathered in-kernel) |
+| `tools/gen_kernels.py` | regenerates the two patched kernels from the Muse sources |
+| `tools/dspark_ref_step.py` | numpy reference of one draft step on the real checkpoints (target taps from `../tools/ergo_ref_layers.py`) |
+| `tools/ref_data/taps_{france6,rep27}.npy` | cached target taps (BF16-valued F32 [n, 40960]) of the two reference contexts: skip the ~5-15 min CPU target run |
+| `Makefile` | `all`, `verify`, `linkcheck`, `install`, `gen`; DSP_WINDOW=4096 for a smaller v1 window |
+
+Reused unchanged (built here from the Muse sources with `-DMS_SPX_TP4`): `k_cb_df_taps_pack` (mode 0
+capture, mode 2 = GPU g's 10240-column fc slice), `k_cb_df_gqa_splitkv_merge_fp8` (BF16 out),
+`k_df_dyn_conv_res_rmsnorm` (used as residual add + RMSNorm through an identity conv: base[1][0] = 1.0,
+everything else 0, so acc = 1 * x_t + 0 * x_{t-1} exactly), `k_df_swiglu_gu_bf16` (stacked gate;up,
+split_k = 1). From the engine's build: `k_cb_lmhead_sample_topk_ergo`, `k_cb_embed_lookup`. GEMMs and
+the all-reduce are the engine's `cb_disp_gemm_bf16_opt` / `cb_ar_8k_bf16_to_f32`. The tep4 gluon
+drafter kernels (`ergo_qkv_draft_bf16kv_p64`, `ergo_dense_draft_gateup/down`) are not used: they
+assume their own preshuffled weight layouts and page-64 KV, while the Muse batch path here already has
+the per-request ring, split-KV attention and GEMM dispatch the serve layer is built around.
+
+## Math (checked against SGLang/vLLM DSpark sources in ~/plasm_work/ref/dspark_src)
+
+- taps: Ergo residual `res` after layers 1, 16, 31, 46, 61, as BF16, concatenated -> [n, 40960]
+- ctx = hidden_norm(fc(taps)); per layer K = RoPE_neox(k_norm(k_proj(ctx))), V = v_proj(ctx) at the
+  tokens' absolute positions (no input_layernorm on the context path), kept in a per-request ring
+- `sample_from_anchor` = True (not in config.json, SGLang default): the block is K rows
+  [anchor, mask(4) x (K-1)] at positions p .. p+K-1 (p = seq_len = the anchor's position); row i
+  predicts the token at p+i+1. Attention over ring + block keys is **causal inside the block**
+  (row i sees block rows 0..i): config.json has no `is_causal` and all layers are
+  `sliding_attention`, which SGLang (`_get_dflash_layer_attention_params`, default DECODER) and vLLM
+  (`_dflash_layer_causal`) both run causally. Muse's DFlash2 sets `is_causal=false`, so the Muse
+  attention kernel was patched (k_dsp_gqa_splitkv: -inf for block key j > row m). The reference
+  agrees: causal gives clearly higher confidence-head outputs (below). Window: keys from
+  ring_end - 32768 for every row (per-row windows differ by <= 7 positions at the edge; ignored).
+- 5 Qwen3 layers (64 q / 8 kv heads x 128, q/k RMSNorm, eps 1e-12, theta 1e6, SwiGLU 16384), final
+  norm, then the target LM head (TP4 shard) -> base logits
+- Markov (vanilla, rank 256), sequential: logits_s = base_s + markov_w2 . markov_w1[prev_s],
+  prev_0 = anchor, prev_s = draft_{s-1}; draft_s sampled from logits_s (temperature / top-p) or argmax
+- confidence = sigmoid(proj([hidden_s ; markov_w1[prev_s]]) + bias) (reference only, see open issues)
+
+## Engine layout (per GPU, TP4)
+
+- 8-row slot per drafting request (the checkpoint's block_size); K (1..8, default 6) live rows.
+  Rows K..7 are computed by the GEMMs but are never attention keys (`n_blk = K`) or sampled.
+- rings: BF16 [slot][pos & 32767][2 kv heads][128], 16 MiB per (layer, K|V, slot): 10 GiB/GPU for
+  64 slots at window 32768 (1.25 GiB at `DSP_WINDOW=4096`). Donor-slot prefix sharing (radix hits)
+  is the Muse kernel's (`req_slots` lo8 = slot, bits 8..15 = donor, hi32 = prefix_len).
+- workspace 635 MiB/GPU, taps buffer 320 MiB/GPU (4096 rows x 40960 BF16), BF16 copy of the
+  target's F32 embedding: 4 GiB on GPU 0 mapped to all GPUs (built at init, RNE like HF's cast).
+- weights 1.5 GiB/GPU (+128 MiB replicated markov_w1, +32 MiB W2 shard).
+
+## Integration steps (ergo_batch.asm / ergo_serve.asm / ergo_serve_main.asm / Makefile)
+
+The serve layer (`ergo_serve.asm`) already contains Muse's whole batched drafting flow behind
+`g_dflash2_dir != 0`: tap capture flag, `CbDfArgs` building (`.do_dflash2`, ~line 4671), the draft
+copy into `SchedReq.draft_toks`, verification and the per-request rings' donor search. So:
+
+1. **ergo_batch.asm: export the helpers** the runner calls (exactly what `make linkcheck` injects):
+   `global cb_get_ws, cb_alloc_ka, cb_disp_gemm_bf16_opt, cb_ar_8k_bf16_to_f32, cb_p2p_a`.
+   (`cb_df_overlap_fn` is already global; the runner calls it once before its first sync, like Muse.)
+   Keep `ERGO_WS_BR_F32` in dspark_runner.asm equal to `CbGpuWs.br_f32` (0x30 today).
+2. **ergo_batch.asm: drafter entry.** Replace the -38 stub at the end:
+   ```
+   extern ergo_cb_dspark_step_df
+   ergo_cb_dflash2_step:
+   muse_cb_dflash2_step:
+       jmp     ergo_cb_dspark_step_df
+   ```
+3. **ergo_batch.asm: tap capture.** In `ergo_cb_forward`, at `.layer_next` (after the FFN tail
+   blend of layer r14d has been enqueued, before the kick), add:
+   ```
+   mov     rax, [rsp + 0]                      ; CbFwdArgs*
+   cmp     dword [rax + CbFwdArgs.capture_taps], 0
+   je      .no_tap
+   mov     edi, r14d
+   mov     esi, [rsp + 8]                      ; M
+   call    ergo_cb_dspark_capture              ; no-op off the 5 tap layers
+   .no_tap:
+   ```
+   It packs x_hidden (the F32 residual after layer il) into `g_dsp_taps[g]` rows 0..M-1;
+   `CbDfArgs.ctx_src_idx` then indexes those rows (the serve layer already builds it this way).
+   `capture_taps` must also be honoured with `ergo_cb_debug_layers` < 62 (taps missing -> garbage).
+4. **ergo_serve_main.asm: CLI + init.** `--dspark <dir>` (default off): after `ergo_cb_init`, call
+   `ergo_cb_dspark_init(dir)`, then set `g_dflash2_dir = dir` (the serve layer's drafting switch) and
+   `g_dsp_k = K` (`--spec-k`, default 6). Init cost: ~2-4 s for the 2.1G-element embedding cast plus
+   the 6.1 GB checkpoint read.
+5. **ergo_serve.asm: draft_b.** `SchedConfig.default_draft_b` is hard-coded 8 at ~4842 / ~4901: set it
+   to K + 1 (7 for K = 6; verify rows = anchor + K drafts). `out_draft_ids` keeps Muse's layout:
+   [anchor, draft_0 .. draft_{K-1}, mask fill], so `SchedReq.draft_toks` and the verify loop
+   (~4462: accept while target pred == draft) work unchanged.
+   The legacy single-request path (~2479, `df_draft_b8`, a stub in ergo_serve_main.asm) must stay
+   unused (it is only reached outside the continuous-batching loop) or be pointed at the CB path.
+6. **Makefile:** add `dspark/build/dspark_runner.o dspark/build/safetensors_dspark.o` to
+   `ENGINE_OBJS`, build the dspark kernels (`make -C dspark kernels install`, or fold the dspark
+   rules in), and add the 9 drafter kernels to `check-kernels`.
+7. **Acceptance.** v1 = the serve layer's existing rule: accept while the sampled target token ==
+   draft. With the target sampled from its own RNG stream this is exact for any draft distribution
+   (drafts sampled at temperature here use the RNG domain `seed ^ DSP_DRAFT_SEED_XOR`, pos =
+   ring_end + s, so they are independent of the target's samples). It is not min(1, p/q) block
+   rejection: AMD's recipe's acceptance with probabilistic drafting is higher. For throughput runs
+   with synthetic acceptance (golden AL) the acceptance rule does not matter; for the real-AL gate
+   the q-based rule needs `out_draft_logp` (TODO below).
+
+## First GPU tests (after integration)
+
+```
+make -C arch/gfx1250/engines/ergo/serve/dspark all verify install
+# 1. drafter alone vs the numpy reference: engine on the 27-token context (DSPARK.md results),
+#    greedy temps, anchor 9997: drafts must be 251334 1120 5339 544 8630 593
+T="2 1120 5339 544 8630 593 9997 251334 1120 5339 544 8630 593 9997 251334 1120 5339 544 8630 593 9997 251334 1120 5339 544 8630 593"
+python3 dspark/tools/dspark_ref_step.py --tokens $T --anchor 9997 --K 6 \
+    --taps-cache dspark/tools/ref_data/taps_rep27.npy --dump-dir /tmp/dsp_ref   # 3 s with the cached taps
+# 2. AL gate: real verification, temperature 1.0 / top_p 0.99, SPEED-Bench coding prompts, c=64
+```
+
+## Numpy reference result (2026-12-18, real checkpoints, CPU, greedy, K = 6, causal)
+
+`tools/dspark_ref_step.py` (target taps from the CPU target reference, ~5 s/layer for 6 tokens).
+
+27-token context `2 [1120 5339 544 8630 593 9997 251334] x3 1120 5339 544 8630 593`
+("The capital of France is Paris." x3 + "The capital of France is"), anchor 9997 (`▁Paris`):
+```
+step 0: prev 9997   -> 251334 (logit 26.39 = base 15.30 + markov 11.09)  conf 0.983
+step 1: prev 251334 -> 1120   (24.46 = 23.13 + 1.33)                     conf 0.814
+step 2: prev 1120   -> 5339   (23.72 = 19.32 + 4.40)                     conf 0.846
+step 3: prev 5339   -> 544    (28.11 = 16.16 + 11.95)                    conf 0.778
+step 4: prev 544    -> 8630   (25.75 = 19.93 + 5.82)                     conf 0.657
+step 5: prev 8630   -> 593    (24.85 = 11.57 + 13.28)                    conf 0.803
+drafts: 251334 1120 5339 544 8630 593     = ". The capital of France is" (all 6 correct)
+```
+Non-causal block attention gives the same drafts with lower confidence (0.918 0.685 0.618 0.455
+0.490 0.447) and smaller margins -> causal is the checkpoint's mode.
+
+6-token context "The capital of France is" (`2 1120 5339 544 8630 593`), anchor 9997:
+drafts `251334 108 1120 5339 5569 8630`, confidence `0.736 0.382 0.401 0.233 0.135 0.124`; draft 0
+(`.`) matches the target's next token. On this short context the backbone's base logits alone are
+weak (the Markov bias carries the drafts); on the 27-token context the base logits are sharp (step 1
+base argmax = the draft). Tap offset -1 / +1, GPT-J RoPE and shifted positions were tried on the
+short context and are not better than the configured mapping.
+
+Engine test target: run the engine's drafter on the 27-token context with greedy temps and compare
+drafts (exact) and, via `--dump-dir`, ctx / ctx_k{l} / ctx_v{l} / hidden (relative L2 ~1e-2 expected:
+the engine keeps the drafter residual in F32, HF in BF16).
+
+## Open issues
+
+1. Causal mask in k_dsp_gqa_splitkv is new code (-inf for block keys j > m in the S tile right
+   after WMMA; fully masked splits rely on -inf keeping p = 0 and l = 0, and on the merge weighting
+   l = 0 splits by exp(-1e30 - M) = 0). Check it on GPU against the numpy reference first, including
+   a split boundary inside the block (short ring, n_splits >= 4).
+2. Confidence head not on the GPU (reference only); `out_conf` = 0. Only needed for adaptive K.
+3. `out_draft_logp` = 0: q-based block rejection needs log q of each draft (cand/stats already in
+   GTT: log q = y_sel - m - log Z merged over GPUs, renormalised over the top-p nucleus).
+4. All 8 slot rows go through the GEMMs and the LM head (K = 6 live): ~25% extra LM-head rows;
+   compact the live rows (embed_lookup gather) once it runs.
+5. Drafter KV is not in the radix cache or the host-offload tier: a resumed session re-commits only
+   what it prefills; donor-slot sharing covers live sessions only. Prefill must capture taps for the
+   whole prompt (n_ctx <= 4096 per step, chunked prefill already is 1024-token chunks).
+6. Markov kernel cost: 256 `v_fma_mix` per (row, column) step: ~27 us/step at c = 64 (estimate);
+   W2 read once/step (32 MiB/GPU). LDS 64 KiB/WG.
+7. The patched attention uses s79 for `n_blk`; Muse's kernel used SGPRs up to s78 (checked by
+   grep). Hand-verify on GPU with n_blk = 8 against the Muse kernel first.
+8. `k_df_dyn_conv_res_rmsnorm` / `k_df_swiglu_gu_bf16` headers say B = 8 or 16; both are one WG per
+   row with 32-bit row offsets, used here up to B = 4096 (ctx) / 512 (draft): verify on GPU.
