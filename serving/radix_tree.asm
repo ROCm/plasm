@@ -27,6 +27,9 @@ default rel
 
 extern kv_pool_retain
 extern kv_pool_release
+%ifdef PLASM_KV_HOST_TIER
+extern kv_pool_alloc
+%endif
 
 section .text
 
@@ -36,6 +39,12 @@ global radix_insert
 global radix_pin_path
 global radix_unpin_path
 global radix_evict_lru
+%ifdef PLASM_KV_HOST_TIER
+global radix_tier_init
+global radix_tier_attach
+global radix_tier_xfer_done
+global radix_probe_prefix
+%endif
 
 ; ============================================================================
 ; Internal Helpers
@@ -474,6 +483,11 @@ radix_init:
     mov     dword [r11 + rax + RadixNode.pid_swa], RADIX_NULL
     mov     dword [r11 + rax + RadixNode.ref_cnt], 0
     mov     dword [r11 + rax + RadixNode.child_cnt], 0
+%ifdef PLASM_KV_HOST_TIER
+    mov     dword [r11 + rax + RN_HOST_SLOT], RADIX_NULL
+    mov     dword [r11 + rax + RN_DEV_CHILD], 0
+    mov     dword [r11 + rax + RN_SWA_DIST], RADIX_NULL
+%endif
     inc     r8d
     dec     r9d
     cmp     r8d, esi
@@ -556,10 +570,29 @@ radix_match_prefix:
     cmp     eax, RADIX_NULL
     je      .done                           ; prefix mismatch -> stop
 
+%ifdef PLASM_KV_HOST_TIER
+    mov     [rsp + 0x24], r14d              ; last matched node (restored if page-in fails)
+%endif
     mov     r14d, eax                       ; parent_idx = node_idx
     mov     rcx, rax
     shl     rcx, 6
     add     rcx, [r12 + RadixTree.nodes]    ; rcx = &nodes[node_idx]
+%ifdef PLASM_KV_HOST_TIER
+    test    dword [rcx + RadixNode.flags], RADIX_NODE_HOST
+    jz      .resident
+    mov     rdi, r12
+    mov     esi, r14d
+    call    rt_page_in                      ; fresh device page(s) + queued page-in
+    test    eax, eax
+    jns     .paged_in
+    mov     r14d, [rsp + 0x24]              ; no device page / list full: stop the match here
+    jmp     .done
+.paged_in:
+    mov     rcx, r14
+    shl     rcx, 6
+    add     rcx, [r12 + RadixTree.nodes]
+.resident:
+%endif
 
     ; Write out_full_pages[p] if non-NULL
     mov     rdx, [rsp + 0x00]
@@ -589,6 +622,19 @@ radix_match_prefix:
     jmp     .match_loop
 
 .done:
+%ifdef PLASM_KV_HOST_TIER
+    cmp     qword [r12 + RT_TIER], 0        ; guard only with the tier attached
+    je      .guard_done
+    cmp     qword [r12 + RadixTree.swa_pool], 0
+    je      .guard_done
+    mov     rdi, r12
+    mov     esi, r14d
+    mov     edx, ebx
+    call    rt_swa_guard                    ; hit -> longest prefix with SWA KV in its window
+    mov     ebx, eax
+    mov     r14d, edx
+.guard_done:
+%endif
     add     [r12 + RadixTree.stat_hits], rbx
     mov     rdx, [rsp + 0x10]
     test    rdx, rdx
@@ -679,6 +725,22 @@ radix_insert:
     add     rbp, [r12 + RadixTree.nodes]    ; rbp = &nodes[node_idx]
     mov     rax, [rsp + 0x10]
     mov     [rbp + RadixNode.last_access_step], rax
+%ifdef PLASM_KV_HOST_TIER
+    ; Host-resident node: adopt the caller's freshly computed page (children of a
+    ; host node must be host nodes, so a node we may extend has to be on device).
+    test    dword [rbp + RadixNode.flags], RADIX_NODE_HOST
+    jz      .existing_resident
+    mov     rdx, [rsp + 0x00]
+    test    rdx, rdx
+    jz      .fail
+    mov     edx, [rdx + rbx*4]
+    cmp     edx, RADIX_NULL
+    je      .fail
+    mov     rdi, r12
+    mov     esi, r14d
+    call    rt_adopt
+.existing_resident:
+%endif
 
     ; Hybrid SWA refill: if node has pid_swa == RADIX_NULL and caller provides a live swa page
     mov     rdx, [rsp + 0x08]
@@ -708,7 +770,24 @@ radix_insert:
     ; Pop a free RadixNode index
     mov     eax, [r12 + RadixTree.node_free_top]
     test    eax, eax
+%ifdef PLASM_KV_HOST_TIER
+    jnz     .have_node
+    ; Out of nodes: really drop the host-LRU tail (never on this device path) and retry.
+    mov     rcx, [r12 + RT_TIER]
+    test    rcx, rcx
+    jz      .fail
+    mov     eax, [rcx + RadixHostTier.hlru_tail]
+    cmp     eax, RADIX_NULL
+    je      .fail                           ; out of nodes!
+    mov     rdx, [rcx + RadixHostTier.slot_owner]
+    mov     esi, [rdx + rax*4]
+    mov     rdi, r12
+    call    rt_drop_host
+    jmp     .alloc_new
+.have_node:
+%else
     jz      .fail                           ; out of nodes!
+%endif
     dec     eax
     mov     [r12 + RadixTree.node_free_top], eax
     mov     rcx, [r12 + RadixTree.node_free_stack]
@@ -758,7 +837,13 @@ radix_insert:
     or      ecx, RADIX_NODE_SWA_LIVE
 .set_flags:
     mov     [rbp + RadixNode.flags], ecx
+%ifdef PLASM_KV_HOST_TIER
+    mov     dword [rbp + RN_HOST_SLOT], RADIX_NULL
+    mov     dword [rbp + RN_DEV_CHILD], 0
+    mov     dword [rbp + RN_SWA_DIST], RADIX_NULL
+%else
     mov     dword [rbp + RadixNode._pad], 0
+%endif
 
     ; Copy 16 tokens (64 bytes) into tok_arena[new_node_idx]
     mov     rdi, rdx
@@ -798,6 +883,9 @@ radix_insert:
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
     inc     dword [rax + RadixNode.child_cnt]
+%ifdef PLASM_KV_HOST_TIER
+    inc     dword [rax + RN_DEV_CHILD]      ; new nodes are device-resident
+%endif
     ; Parent is no longer a leaf -> unlink from LRU if present
     mov     rdi, r12
     mov     esi, r14d
@@ -925,7 +1013,11 @@ radix_unpin_path:
     jnz     .next_parent
 
     ; ref_cnt reached 0 -> if leaf (child_cnt == 0) and not PINNED_SYS, push to LRU
+%ifdef PLASM_KV_HOST_TIER
+    cmp     dword [rax + RN_DEV_CHILD], 0   ; device leaf (host children do not count)
+%else
     cmp     dword [rax + RadixNode.child_cnt], 0
+%endif
     jne     .next_parent
     test    dword [rax + RadixNode.flags], RADIX_NODE_PINNED_SYS
     jnz     .next_parent
@@ -969,6 +1061,9 @@ radix_evict_lru:
     mov     r13d, esi                       ; need_full_pages
     mov     r14d, edx                       ; need_swa_pages
     xor     r15d, r15d                      ; evicted_nodes = 0
+%ifdef PLASM_KV_HOST_TIER
+    mov     dword [rsp], 0                  ; busy skips (bounded by lru_count)
+%endif
 
 .evict_loop:
     ; Check if full_pool has enough free pages
@@ -990,6 +1085,39 @@ radix_evict_lru:
     cmp     ebx, RADIX_NULL
     je      .done                           ; no evictable unpinned leaves left
 
+%ifdef PLASM_KV_HOST_TIER
+    cmp     qword [r12 + RT_TIER], 0
+    je      .drop_device                    ; tier detached: original behaviour
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_page_out                     ; eax: 0 = paged out, 1 = drop u, 2 = busy, -1 = stop
+    test    eax, eax
+    js      .done
+    jz      .paged_out
+    cmp     eax, 2
+    jne     .drop_leaf_only
+    ; busy: an active request still holds u's page (evicting frees nothing) -> MRU, bounded
+    mov     eax, [rsp]
+    inc     eax
+    mov     [rsp], eax
+    cmp     eax, [r12 + RadixTree.lru_count]
+    ja      .done
+    mov     rdi, r12
+    mov     esi, ebx
+    call    radix_lru_touch
+    jmp     .evict_loop
+.paged_out:
+    inc     r15d
+    jmp     .evict_loop
+.drop_leaf_only:
+    ; Cannot page out: really drop u, but only if it has no (host) children.
+    mov     rax, rbx
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    cmp     dword [rax + RadixNode.child_cnt], 0
+    jne     .done
+.drop_device:
+%endif
     ; 1. Unlink u from LRU
     mov     rdi, r12
     mov     esi, ebx
@@ -1035,6 +1163,10 @@ radix_evict_lru:
     mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
     mov     dword [rbp + RadixNode.ref_cnt], 0
     mov     dword [rbp + RadixNode.child_cnt], 0
+%ifdef PLASM_KV_HOST_TIER
+    mov     dword [rbp + RN_HOST_SLOT], RADIX_NULL
+    mov     dword [rbp + RN_DEV_CHILD], 0
+%endif
 
     mov     eax, [r12 + RadixTree.node_free_top]
     mov     rdx, [r12 + RadixTree.node_free_stack]
@@ -1052,8 +1184,14 @@ radix_evict_lru:
     mov     rax, rcx
     shl     rax, 6
     add     rax, [r12 + RadixTree.nodes]
+%ifdef PLASM_KV_HOST_TIER
+    dec     dword [rax + RadixNode.child_cnt]
+    dec     dword [rax + RN_DEV_CHILD]
+    jnz     .evict_loop                     ; parent still has device children
+%else
     dec     dword [rax + RadixNode.child_cnt]
     jnz     .evict_loop                     ; parent still has other children
+%endif
 
     cmp     dword [rax + RadixNode.ref_cnt], 0
     jne     .evict_loop                     ; parent is pinned!
@@ -1075,5 +1213,935 @@ radix_evict_lru:
     pop     rbp
     pop     rbx
     ret
+
+%ifdef PLASM_KV_HOST_TIER
+%define RT_SWA_W ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE)
+; ============================================================================
+; Host-DRAM KV tier (PLASM_KV_HOST_TIER). Internal helpers preserve rbx, rbp,
+; r12-r15 (System V) and may clobber rax, rcx, rdx, rsi, rdi, r8-r11.
+; ============================================================================
+
+; ----------------------------------------------------------------------------
+; void rt_hlru_add(RadixTree *tree [rdi], u32 node [esi])
+; Pushes the node's host slot on the host-LRU MRU head (no-op if IN_HLRU).
+; ----------------------------------------------------------------------------
+rt_hlru_add:
+    mov     r8, [rdi + RadixTree.nodes]
+    mov     eax, esi
+    shl     rax, 6
+    add     r8, rax                         ; r8 = &nodes[node]
+    test    dword [r8 + RadixNode.flags], RADIX_NODE_IN_HLRU | RADIX_NODE_XFER_PEND
+    jnz     .ret                            ; listed already / protected (page-in in progress)
+    or      dword [r8 + RadixNode.flags], RADIX_NODE_IN_HLRU
+    mov     r9, [rdi + RT_TIER]
+    mov     eax, [r8 + RN_HOST_SLOT]        ; slot
+    mov     r10, [r9 + RadixHostTier.slot_prev]
+    mov     r11, [r9 + RadixHostTier.slot_next]
+    mov     dword [r10 + rax*4], RADIX_NULL
+    mov     ecx, [r9 + RadixHostTier.hlru_head]
+    mov     [r11 + rax*4], ecx
+    cmp     ecx, RADIX_NULL
+    je      .was_empty
+    mov     [r10 + rcx*4], eax
+    jmp     .finish
+.was_empty:
+    mov     [r9 + RadixHostTier.hlru_tail], eax
+.finish:
+    mov     [r9 + RadixHostTier.hlru_head], eax
+    inc     dword [r9 + RadixHostTier.hlru_count]
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; void rt_hlru_del(RadixTree *tree [rdi], u32 node [esi])
+; Unlinks the node's host slot from the host LRU (no-op if not IN_HLRU).
+; ----------------------------------------------------------------------------
+rt_hlru_del:
+    mov     r8, [rdi + RadixTree.nodes]
+    mov     eax, esi
+    shl     rax, 6
+    add     r8, rax
+    test    dword [r8 + RadixNode.flags], RADIX_NODE_IN_HLRU
+    jz      .ret
+    and     dword [r8 + RadixNode.flags], ~RADIX_NODE_IN_HLRU
+    mov     r9, [rdi + RT_TIER]
+    mov     eax, [r8 + RN_HOST_SLOT]
+    mov     r10, [r9 + RadixHostTier.slot_prev]
+    mov     r11, [r9 + RadixHostTier.slot_next]
+    mov     ecx, [r10 + rax*4]              ; prev
+    mov     edx, [r11 + rax*4]              ; next
+    cmp     ecx, RADIX_NULL
+    je      .unlink_head
+    mov     [r11 + rcx*4], edx
+    jmp     .check_next
+.unlink_head:
+    mov     [r9 + RadixHostTier.hlru_head], edx
+.check_next:
+    cmp     edx, RADIX_NULL
+    je      .unlink_tail
+    mov     [r10 + rdx*4], ecx
+    jmp     .finish
+.unlink_tail:
+    mov     [r9 + RadixHostTier.hlru_tail], ecx
+.finish:
+    mov     dword [r10 + rax*4], RADIX_NULL
+    mov     dword [r11 + rax*4], RADIX_NULL
+    dec     dword [r9 + RadixHostTier.hlru_count]
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; void rt_slot_release(RadixHostTier *tier [rdi], u32 slot [esi])
+; Clobbers rax, rcx
+; ----------------------------------------------------------------------------
+rt_slot_release:
+    mov     rcx, [rdi + RadixHostTier.slot_owner]
+    mov     dword [rcx + rsi*4], RADIX_NULL
+    mov     eax, [rdi + RadixHostTier.free_top]
+    mov     rcx, [rdi + RadixHostTier.slot_free_stack]
+    mov     [rcx + rax*4], esi
+    inc     eax
+    mov     [rdi + RadixHostTier.free_top], eax
+    ret
+
+; ----------------------------------------------------------------------------
+; void rt_cancel_out(RadixTree *tree [rdi], u32 node [esi])
+; The node's host slot is about to be freed (drop / adopt) while its page-out
+; is still queued: neutralize that entry (both pages RADIX_NULL: the copy
+; kernel skips every layer) so a later page-out of the same flush that reuses
+; the slot is the only writer (pairs of one dispatch run concurrently).
+; Linear in n_out; only reached for nodes with RADIX_NODE_OUT_PEND.
+; Clobbers rax, rcx, rdx, r8, r9.
+; ----------------------------------------------------------------------------
+rt_cancel_out:
+    mov     r8, [rdi + RadixTree.nodes]
+    mov     eax, esi
+    shl     rax, 6
+    add     r8, rax
+    test    dword [r8 + RadixNode.flags], RADIX_NODE_OUT_PEND
+    jz      .ret
+    and     dword [r8 + RadixNode.flags], ~RADIX_NODE_OUT_PEND
+    mov     r9, [rdi + RT_TIER]
+    mov     rdx, [r9 + RadixHostTier.out_list]
+    mov     ecx, [r9 + RadixHostTier.n_out]
+.lp:
+    test    ecx, ecx
+    jz      .ret
+    cmp     [rdx + KvXfer.node], esi
+    jne     .next
+    mov     dword [rdx + KvXfer.dev_full], RADIX_NULL
+    mov     dword [rdx + KvXfer.dev_swa], RADIX_NULL
+    mov     dword [rdx + KvXfer.node], RADIX_NULL
+.next:
+    add     rdx, KvXfer_size
+    dec     ecx
+    jmp     .lp
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; void rt_drop_host(RadixTree *tree [rdi], u32 node [esi])
+; Really drops a host node with child_cnt == 0: hash delete, slot + node freed.
+; A parent left childless joins the host LRU if it is a host node (a device
+; parent is already a device leaf: dev_child_cnt is unaffected).
+; ----------------------------------------------------------------------------
+rt_drop_host:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     ebx, esi
+    mov     r13, rbx
+    shl     r13, 6
+    add     r13, [r12 + RadixTree.nodes]    ; r13 = &nodes[node]
+
+    call    rt_hlru_del
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_cancel_out
+
+    mov     rdi, r12
+    mov     esi, [r13 + RadixNode.parent_idx]
+    mov     rdx, [r13 + RadixNode.block_hash]
+    mov     ecx, ebx
+    call    radix_hash_delete
+
+    mov     rdi, [r12 + RT_TIER]
+    mov     esi, [r13 + RN_HOST_SLOT]
+    call    rt_slot_release
+    inc     qword [rdi + RadixHostTier.stat_host_drops]
+
+    mov     ecx, [r13 + RadixNode.parent_idx]
+    mov     dword [r13 + RadixNode.flags], 0
+    mov     dword [r13 + RadixNode.parent_idx], RADIX_NULL
+    mov     dword [r13 + RadixNode.pid_full], RADIX_NULL
+    mov     dword [r13 + RadixNode.pid_swa], RADIX_NULL
+    mov     dword [r13 + RadixNode.ref_cnt], 0
+    mov     dword [r13 + RadixNode.child_cnt], 0
+    mov     dword [r13 + RN_HOST_SLOT], RADIX_NULL
+    mov     dword [r13 + RN_DEV_CHILD], 0
+
+    mov     eax, [r12 + RadixTree.node_free_top]
+    mov     rdx, [r12 + RadixTree.node_free_stack]
+    mov     [rdx + rax*4], ebx
+    inc     eax
+    mov     [r12 + RadixTree.node_free_top], eax
+    dec     dword [r12 + RadixTree.live_nodes]
+
+    cmp     ecx, RADIX_NULL
+    je      .ret
+    mov     rax, rcx
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    dec     dword [rax + RadixNode.child_cnt]
+    jnz     .ret
+    test    dword [rax + RadixNode.flags], RADIX_NODE_HOST
+    jz      .ret
+    mov     rdi, r12
+    mov     esi, ecx
+    call    rt_hlru_add
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; u32 rt_slot_acquire(RadixTree *tree [rdi]) -> eax = slot or RADIX_NULL
+; Pops a free host slot; when none is free, really drops host-LRU tail nodes.
+; ----------------------------------------------------------------------------
+rt_slot_acquire:
+    push    rbx
+    mov     rbx, rdi
+.try:
+    mov     r9, [rbx + RT_TIER]
+    mov     eax, [r9 + RadixHostTier.free_top]
+    test    eax, eax
+    jz      .reclaim
+    dec     eax
+    mov     [r9 + RadixHostTier.free_top], eax
+    mov     rcx, [r9 + RadixHostTier.slot_free_stack]
+    mov     eax, [rcx + rax*4]
+    pop     rbx
+    ret
+.reclaim:
+    mov     eax, [r9 + RadixHostTier.hlru_tail]
+    cmp     eax, RADIX_NULL
+    je      .none
+    mov     rcx, [r9 + RadixHostTier.slot_owner]
+    mov     esi, [rcx + rax*4]
+    mov     rdi, rbx
+    call    rt_drop_host
+    jmp     .try
+.none:
+    mov     eax, RADIX_NULL
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; i32 rt_page_out(RadixTree *tree [rdi], u32 node [esi])
+; node = device-LRU tail (ref_cnt == 0, dev_child_cnt == 0). Moves its KV to a
+; host slot: queues KvXfer{pid_full, pid_swa, slot, node} on out_list, releases
+; the device pages, marks the node HOST. Returns 0 = paged out, 1 = caller
+; should really drop it (no slot / out_list full), 2 = busy (an active request
+; still holds pid_full: paging out would free nothing; caller moves it to MRU),
+; -1 = stop evicting (a page-in into this node is still queued).
+; ----------------------------------------------------------------------------
+rt_page_out:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    sub     rsp, 16                         ; [rsp] = dist
+    mov     r12, rdi
+    mov     ebx, esi
+    mov     rbp, rbx
+    shl     rbp, 6
+    add     rbp, [r12 + RadixTree.nodes]    ; rbp = &nodes[node]
+    mov     r13, [r12 + RT_TIER]
+
+    test    dword [rbp + RadixNode.flags], RADIX_NODE_XFER_PEND
+    jnz     .stop
+    ; busy: full page also held by an active request (ref_cnt > 1) -> nothing to gain
+    mov     esi, [rbp + RadixNode.pid_full]
+    cmp     esi, RADIX_NULL
+    je      .not_busy
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .not_busy
+    cmp     esi, [rdi + KvPool.num_pages]
+    jae     .not_busy
+    mov     rax, [rdi + KvPool.ref_cnt]
+    cmp     word [rax + rsi*2], 1
+    ja      .busy
+.not_busy:
+    mov     eax, [r13 + RadixHostTier.n_out]
+    cmp     eax, [r13 + RadixHostTier.max_xfer]
+    jae     .refuse
+    mov     rdi, r12
+    call    rt_slot_acquire                 ; may drop host-LRU nodes (never this one)
+    cmp     eax, RADIX_NULL
+    je      .refuse
+    mov     r14d, eax
+
+    mov     rdi, r12
+    mov     esi, ebx
+    call    radix_lru_unlink
+
+    ; SWA layers only read the last W pages before a match end. With
+    ; -DRT_SWA_DROP_FAR the SWA copy is kept only within W pages of a leaf /
+    ; branch point below (dist < W) and dropped elsewhere (fewer bytes per
+    ; page-out; rt_swa_guard keeps matches ending in such a region correct).
+    ; Default keeps it: measured (Ergo window 512, AgentX-like sessions) the drop
+    ; saves ~22% of page-out bytes but costs 10 points of radix hit rate.
+    xor     eax, eax                        ; dist = 0 (leaf or branch point)
+    cmp     dword [rbp + RadixNode.child_cnt], 1
+    jne     .have_dist
+    mov     eax, [rbp + RN_SWA_DIST]        ; pass-through: from its paged-out child
+.have_dist:
+    mov     [rsp], eax
+%ifndef RT_SWA_DROP_FAR
+    jmp     .swa_keep                       ; default: always keep the SWA copy (A/B in KV_TIER.md)
+%endif
+    cmp     eax, RT_SWA_W
+    jb      .swa_keep
+    mov     esi, [rbp + RadixNode.pid_swa]
+    cmp     esi, RADIX_NULL
+    je      .swa_keep
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    mov     rdi, [r12 + RadixTree.swa_pool]
+    test    rdi, rdi
+    jz      .swa_keep
+    call    kv_pool_release
+.swa_keep:
+    ; parent.swa_dist = min(parent.swa_dist, dist + 1) (saturating)
+    mov     eax, [rsp]
+    cmp     eax, RADIX_NULL
+    je      .dist_parent_done
+    inc     eax
+    mov     ecx, [rbp + RadixNode.parent_idx]
+    cmp     ecx, RADIX_NULL
+    je      .dist_parent_done
+    shl     rcx, 6
+    add     rcx, [r12 + RadixTree.nodes]
+    cmp     eax, [rcx + RN_SWA_DIST]
+    jae     .dist_parent_done
+    mov     [rcx + RN_SWA_DIST], eax
+.dist_parent_done:
+
+    mov     eax, [r13 + RadixHostTier.n_out]
+    lea     ecx, [eax + 1]
+    mov     [r13 + RadixHostTier.n_out], ecx
+    shl     rax, 4
+    add     rax, [r13 + RadixHostTier.out_list]
+    mov     ecx, [rbp + RadixNode.pid_full]
+    mov     [rax + KvXfer.dev_full], ecx
+    mov     ecx, [rbp + RadixNode.pid_swa]
+    mov     [rax + KvXfer.dev_swa], ecx
+    mov     [rax + KvXfer.host_slot], r14d
+    mov     [rax + KvXfer.node], ebx
+
+    mov     rcx, [r13 + RadixHostTier.slot_owner]
+    mov     [rcx + r14*4], ebx
+    mov     [rbp + RN_HOST_SLOT], r14d
+
+    mov     eax, [rbp + RadixNode.flags]
+    and     eax, ~(RADIX_NODE_SWA_LIVE | RADIX_NODE_HOST_SWA)
+    or      eax, RADIX_NODE_HOST | RADIX_NODE_OUT_PEND
+    cmp     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    je      .set_flags
+    or      eax, RADIX_NODE_HOST_SWA
+.set_flags:
+    mov     [rbp + RadixNode.flags], eax
+
+    mov     esi, [rbp + RadixNode.pid_full]
+    cmp     esi, RADIX_NULL
+    je      .rel_swa
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .rel_swa
+    call    kv_pool_release
+.rel_swa:
+    mov     esi, [rbp + RadixNode.pid_swa]
+    cmp     esi, RADIX_NULL
+    je      .rel_done
+    mov     rdi, [r12 + RadixTree.swa_pool]
+    test    rdi, rdi
+    jz      .rel_done
+    call    kv_pool_release
+.rel_done:
+    mov     dword [rbp + RadixNode.pid_full], RADIX_NULL
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    inc     qword [r13 + RadixHostTier.stat_pageouts]
+    inc     qword [r12 + RadixTree.stat_evictions]
+
+    cmp     dword [rbp + RadixNode.child_cnt], 0
+    jne     .parent
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_hlru_add
+.parent:
+    mov     ecx, [rbp + RadixNode.parent_idx]
+    cmp     ecx, RADIX_NULL
+    je      .ok
+    mov     rax, rcx
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    dec     dword [rax + RN_DEV_CHILD]
+    jnz     .ok
+    cmp     dword [rax + RadixNode.ref_cnt], 0
+    jne     .ok
+    test    dword [rax + RadixNode.flags], RADIX_NODE_PINNED_SYS
+    jnz     .ok
+    mov     rdi, r12
+    mov     esi, ecx
+    call    radix_lru_push_head
+.ok:
+    xor     eax, eax
+    jmp     .ret
+.refuse:
+    inc     qword [r13 + RadixHostTier.stat_xfer_full]
+    mov     eax, 1
+    jmp     .ret
+.busy:
+    mov     eax, 2
+    jmp     .ret
+.stop:
+    mov     eax, -1
+.ret:
+    add     rsp, 16
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; i32 rt_page_in(RadixTree *tree [rdi], u32 node [esi])
+; node is HOST. Allocates a fresh full page (and an SWA page if the host copy
+; has one) WITHOUT evicting, queues KvXfer{dev_full, dev_swa, slot, node} on
+; in_list, makes the node device-resident with XFER_PEND set. The host slot is
+; freed by radix_tier_xfer_done (so no page-out of this step can reuse it).
+; Returns 0, or -1 if no free device page / in_list full (node unchanged).
+; ----------------------------------------------------------------------------
+rt_page_in:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     ebx, esi
+    mov     rbp, rbx
+    shl     rbp, 6
+    add     rbp, [r12 + RadixTree.nodes]
+    mov     r13, [r12 + RT_TIER]
+
+    mov     eax, [r13 + RadixHostTier.n_in]
+    cmp     eax, [r13 + RadixHostTier.max_xfer]
+    jae     .fail
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .fail
+    call    kv_pool_alloc
+    test    eax, eax
+    jns     .got_full
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_make_room                    ; evict (page out) one node, matched path pinned
+    test    eax, eax
+    jnz     .fail
+    mov     rdi, [r12 + RadixTree.full_pool]
+    call    kv_pool_alloc
+    test    eax, eax
+    js      .fail
+.got_full:
+    mov     r14d, eax
+    mov     r15d, RADIX_NULL
+    test    dword [rbp + RadixNode.flags], RADIX_NODE_HOST_SWA
+    jz      .queue
+    mov     rdi, [r12 + RadixTree.swa_pool]
+    test    rdi, rdi
+    jz      .queue
+    call    kv_pool_alloc
+    test    eax, eax
+    jns     .got_swa
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_make_room
+    test    eax, eax
+    jnz     .fail_rel_full
+    mov     rdi, [r12 + RadixTree.swa_pool]
+    call    kv_pool_alloc
+    test    eax, eax
+    jns     .got_swa
+.fail_rel_full:
+    mov     rdi, [r12 + RadixTree.full_pool]
+    mov     esi, r14d
+    call    kv_pool_release
+    jmp     .fail
+.got_swa:
+    mov     r15d, eax
+.queue:
+    mov     eax, [r13 + RadixHostTier.n_in]
+    lea     ecx, [eax + 1]
+    mov     [r13 + RadixHostTier.n_in], ecx
+    shl     rax, 4
+    add     rax, [r13 + RadixHostTier.in_list]
+    mov     [rax + KvXfer.dev_full], r14d
+    mov     [rax + KvXfer.dev_swa], r15d
+    mov     ecx, [rbp + RN_HOST_SLOT]
+    mov     [rax + KvXfer.host_slot], ecx
+    mov     [rax + KvXfer.node], ebx
+
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_hlru_del
+
+    mov     [rbp + RadixNode.pid_full], r14d
+    mov     [rbp + RadixNode.pid_swa], r15d
+    mov     dword [rbp + RN_HOST_SLOT], RADIX_NULL
+    mov     eax, [rbp + RadixNode.flags]
+    and     eax, ~(RADIX_NODE_HOST | RADIX_NODE_HOST_SWA | RADIX_NODE_SWA_LIVE)
+    or      eax, RADIX_NODE_XFER_PEND
+    cmp     r15d, RADIX_NULL
+    je      .set_flags
+    or      eax, RADIX_NODE_SWA_LIVE
+.set_flags:
+    mov     [rbp + RadixNode.flags], eax
+
+    mov     ecx, [rbp + RadixNode.parent_idx]
+    cmp     ecx, RADIX_NULL
+    je      .self
+    mov     rax, rcx
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    inc     dword [rax + RN_DEV_CHILD]
+    mov     rdi, r12
+    mov     esi, ecx
+    call    radix_lru_unlink                ; parent is no longer a device leaf
+.self:
+    cmp     dword [rbp + RN_DEV_CHILD], 0
+    jne     .ok
+    cmp     dword [rbp + RadixNode.ref_cnt], 0
+    jne     .ok
+    test    dword [rbp + RadixNode.flags], RADIX_NODE_PINNED_SYS
+    jnz     .ok
+    mov     rdi, r12
+    mov     esi, ebx
+    call    radix_lru_push_head
+.ok:
+    inc     qword [r13 + RadixHostTier.stat_pageins]
+    xor     eax, eax
+    jmp     .ret
+.fail:
+    inc     qword [r13 + RadixHostTier.stat_xfer_full]
+    mov     eax, -1
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; i32 rt_make_room(RadixTree *tree [rdi], u32 node [esi])
+; node is HOST and about to be paged in but a pool is empty. Pins the matched
+; path above it (its parent chain), protects the node itself from the host-LRU
+; drop (XFER_PEND, out of the host LRU), runs radix_evict_lru(1, 1) (pages one
+; node out; its device page is read by the page-out before the page-in that
+; reuses it), then undoes the protection. Returns 0 if something was evicted.
+; ----------------------------------------------------------------------------
+rt_make_room:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     ebx, esi
+    mov     rbp, rbx
+    shl     rbp, 6
+    add     rbp, [r12 + RadixTree.nodes]
+    call    rt_hlru_del
+    or      dword [rbp + RadixNode.flags], RADIX_NODE_XFER_PEND
+    mov     esi, [rbp + RadixNode.parent_idx]
+    cmp     esi, RADIX_NULL
+    je      .evict
+    mov     rdi, r12
+    call    radix_pin_path
+.evict:
+    mov     rdi, r12
+    mov     esi, 1
+    mov     edx, 1
+    call    radix_evict_lru
+    mov     r13d, eax
+    mov     esi, [rbp + RadixNode.parent_idx]
+    cmp     esi, RADIX_NULL
+    je      .unprotect
+    mov     rdi, r12
+    call    radix_unpin_path
+.unprotect:
+    and     dword [rbp + RadixNode.flags], ~RADIX_NODE_XFER_PEND
+    cmp     dword [rbp + RadixNode.child_cnt], 0
+    jne     .ret
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_hlru_add
+.ret:
+    xor     eax, eax
+    test    r13d, r13d
+    jnz     .out
+    mov     eax, -1
+.out:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; void rt_adopt(RadixTree *tree [rdi], u32 node [esi], u32 full_page [edx])
+; radix_insert met an existing HOST node: take the caller's (freshly computed)
+; full page instead (retained for the tree), free the host slot now (a HOST
+; node never has a queued page-in), node becomes a device node. pid_swa is left
+; RADIX_NULL so radix_insert's SWA refill retains the caller's SWA page.
+; ----------------------------------------------------------------------------
+rt_adopt:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    sub     rsp, 8
+    mov     r12, rdi
+    mov     ebx, esi
+    mov     r13d, edx
+    mov     rbp, rbx
+    shl     rbp, 6
+    add     rbp, [r12 + RadixTree.nodes]
+
+    call    rt_hlru_del
+    mov     rdi, r12
+    mov     esi, ebx
+    call    rt_cancel_out
+    mov     rdi, [r12 + RT_TIER]
+    mov     esi, [rbp + RN_HOST_SLOT]
+    call    rt_slot_release
+    inc     qword [rdi + RadixHostTier.stat_adopts]
+    mov     dword [rbp + RN_HOST_SLOT], RADIX_NULL
+    and     dword [rbp + RadixNode.flags], ~(RADIX_NODE_HOST | RADIX_NODE_HOST_SWA | RADIX_NODE_SWA_LIVE)
+    mov     [rbp + RadixNode.pid_full], r13d
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .parent
+    mov     esi, r13d
+    call    kv_pool_retain
+.parent:
+    mov     ecx, [rbp + RadixNode.parent_idx]
+    cmp     ecx, RADIX_NULL
+    je      .self
+    mov     rax, rcx
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    inc     dword [rax + RN_DEV_CHILD]
+    mov     rdi, r12
+    mov     esi, ecx
+    call    radix_lru_unlink
+.self:
+    cmp     dword [rbp + RN_DEV_CHILD], 0
+    jne     .ret
+    cmp     dword [rbp + RadixNode.ref_cnt], 0
+    jne     .ret
+    test    dword [rbp + RadixNode.flags], RADIX_NODE_PINNED_SYS
+    jnz     .ret
+    mov     rdi, r12
+    mov     esi, ebx
+    call    radix_lru_push_head
+.ret:
+    add     rsp, 8
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; (u32 h [eax], u32 last [edx]) rt_swa_guard(RadixTree *tree [rdi], u32 last [esi], u32 hit [edx])
+; SWA hit guard. A request resuming at token h*16 has its SWA layers read the
+; pages [h - W, h), W = ceil(KV_SWA_WINDOW_DEFAULT / 16). Nodes committed after
+; kv_hybrid_evict_swa_window carry pid_swa == RADIX_NULL, so a match that ends
+; earlier than the committing request did (tail evicted, shorter prompt) can
+; have SWA holes in its window (a pre-existing serving-core issue). Returns the
+; largest h <= hit whose window is hole-free and the node at index h-1
+; (RADIX_NULL if h == 0). A node has SWA KV iff pid_swa != RADIX_NULL (device)
+; or RADIX_NODE_HOST_SWA (host). Clobbers rax, rcx, rdx, rsi, r8-r10.
+; ----------------------------------------------------------------------------
+rt_swa_guard:
+    mov     r8, [rdi + RadixTree.nodes]
+    mov     eax, edx                        ; h = hit
+    mov     r9d, esi                        ; result last
+    mov     ecx, edx
+    dec     ecx                             ; i = hit - 1 (signed)
+    mov     r10d, esi                       ; u = last
+.lp:
+    cmp     r10d, RADIX_NULL
+    je      .out
+    mov     edx, eax
+    sub     edx, RT_SWA_W                   ; h - W (signed)
+    cmp     ecx, edx
+    jl      .out                            ; window of h fully checked
+    mov     rdx, r10
+    shl     rdx, 6
+    add     rdx, r8                         ; &nodes[u]
+    mov     esi, [rdx + RadixNode.flags]
+    test    esi, RADIX_NODE_HOST
+    jz      .dev
+    test    esi, RADIX_NODE_HOST_SWA
+    jnz     .ok
+    jmp     .hole
+.dev:
+    cmp     dword [rdx + RadixNode.pid_swa], RADIX_NULL
+    jne     .ok
+.hole:
+    mov     eax, ecx                        ; h = i
+    mov     r9d, [rdx + RadixNode.parent_idx]
+.ok:
+    mov     r10d, [rdx + RadixNode.parent_idx]
+    dec     ecx
+    jmp     .lp
+.out:
+    mov     edx, r9d
+    test    eax, eax
+    jnz     .ret
+    mov     edx, RADIX_NULL
+.ret:
+    ret
+
+; ----------------------------------------------------------------------------
+; i32 radix_tier_init(RadixHostTier *tier [rdi], u32 n_slots [esi],
+;                     u32 max_xfer [edx], void *arena [rcx])
+; Arena bytes: n_slots * 16 + max_xfer * 32. Returns 0, or -1 if max_xfer == 0.
+; n_slots may be 0 (tier then never pages out: eviction drops as before).
+; ----------------------------------------------------------------------------
+radix_tier_init:
+    test    edx, edx
+    jz      .bad
+    mov     eax, esi
+    shl     rax, 2                          ; n_slots * 4
+    mov     [rdi + RadixHostTier.slot_free_stack], rcx
+    lea     r8, [rcx + rax]
+    mov     [rdi + RadixHostTier.slot_owner], r8
+    lea     r9, [r8 + rax]
+    mov     [rdi + RadixHostTier.slot_prev], r9
+    lea     r10, [r9 + rax]
+    mov     [rdi + RadixHostTier.slot_next], r10
+    lea     r11, [r10 + rax]
+    mov     [rdi + RadixHostTier.out_list], r11
+    mov     eax, edx
+    shl     rax, 4
+    add     rax, r11
+    mov     [rdi + RadixHostTier.in_list], rax
+    mov     [rdi + RadixHostTier.n_slots], esi
+    mov     [rdi + RadixHostTier.free_top], esi
+    mov     dword [rdi + RadixHostTier.hlru_head], RADIX_NULL
+    mov     dword [rdi + RadixHostTier.hlru_tail], RADIX_NULL
+    mov     dword [rdi + RadixHostTier.hlru_count], 0
+    mov     [rdi + RadixHostTier.max_xfer], edx
+    mov     dword [rdi + RadixHostTier.n_out], 0
+    mov     dword [rdi + RadixHostTier.n_in], 0
+    xor     eax, eax
+    mov     [rdi + RadixHostTier.stat_pageouts], rax
+    mov     [rdi + RadixHostTier.stat_pageins], rax
+    mov     [rdi + RadixHostTier.stat_host_drops], rax
+    mov     [rdi + RadixHostTier.stat_adopts], rax
+    mov     [rdi + RadixHostTier.stat_xfer_full], rax
+    mov     [rdi + RadixHostTier._pad], rax
+    ; free_stack[i] = n_slots - 1 - i (slot 0 popped first); owner/prev/next = NULL
+    xor     eax, eax
+    mov     edx, esi
+.init_lp:
+    cmp     eax, esi
+    jae     .ok
+    dec     edx
+    mov     [rcx + rax*4], edx
+    mov     dword [r8 + rax*4], RADIX_NULL
+    mov     dword [r9 + rax*4], RADIX_NULL
+    mov     dword [r10 + rax*4], RADIX_NULL
+    inc     eax
+    jmp     .init_lp
+.ok:
+    xor     eax, eax
+    ret
+.bad:
+    mov     eax, -1
+    ret
+
+; ----------------------------------------------------------------------------
+; void radix_tier_attach(RadixTree *tree [rdi], RadixHostTier *tier [rsi])
+; tier = NULL detaches (eviction drops, match never pages in).
+; ----------------------------------------------------------------------------
+radix_tier_attach:
+    mov     [rdi + RT_TIER], rsi
+    ret
+
+; ----------------------------------------------------------------------------
+; void radix_tier_xfer_done(RadixTree *tree [rdi])
+; Call once the queued copies of out_list then in_list are ENQUEUED on every
+; GPU's in-order queue ahead of the next forward (or completed). Frees the
+; page-in source slots, clears XFER_PEND, empties both lists.
+; ----------------------------------------------------------------------------
+radix_tier_xfer_done:
+    push    rbx
+    push    r12
+    push    r13
+    mov     r12, rdi
+    mov     r13, [r12 + RT_TIER]
+    test    r13, r13
+    jz      .ret
+    xor     ebx, ebx
+.lp:
+    cmp     ebx, [r13 + RadixHostTier.n_in]
+    jae     .clear
+    mov     rax, rbx
+    shl     rax, 4
+    add     rax, [r13 + RadixHostTier.in_list]
+    mov     ecx, [rax + KvXfer.node]
+    mov     esi, [rax + KvXfer.host_slot]
+    shl     rcx, 6
+    add     rcx, [r12 + RadixTree.nodes]
+    and     dword [rcx + RadixNode.flags], ~RADIX_NODE_XFER_PEND
+    mov     rdi, r13
+    call    rt_slot_release
+    inc     ebx
+    jmp     .lp
+.clear:
+    xor     ebx, ebx
+.out_lp:
+    cmp     ebx, [r13 + RadixHostTier.n_out]
+    jae     .lists_done
+    mov     rax, rbx
+    shl     rax, 4
+    add     rax, [r13 + RadixHostTier.out_list]
+    mov     ecx, [rax + KvXfer.node]
+    cmp     ecx, RADIX_NULL
+    je      .out_next                       ; cancelled entry
+    shl     rcx, 6
+    add     rcx, [r12 + RadixTree.nodes]
+    and     dword [rcx + RadixNode.flags], ~RADIX_NODE_OUT_PEND
+.out_next:
+    inc     ebx
+    jmp     .out_lp
+.lists_done:
+    mov     dword [r13 + RadixHostTier.n_in], 0
+    mov     dword [r13 + RadixHostTier.n_out], 0
+.ret:
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; u32 radix_probe_prefix(RadixTree *tree [rdi], const u32 *tokens [rsi],
+;                        u32 n_tokens [edx], u32 *out_host_pages [rcx])
+; Side-effect-free longest prefix match (no LRU touch, no stats, no page-in).
+; Returns matched pages; *out_host_pages (if non-NULL) = host-resident ones
+; among them (each needs a fresh device page at admission).
+; ----------------------------------------------------------------------------
+radix_probe_prefix:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
+    ; [rsp + 0x00] = out_host_pages, [rsp + 0x08] = n_pages, [rsp + 0x0C] = host count
+    mov     [rsp + 0x00], rcx
+    mov     r12, rdi
+    mov     r13, rsi
+    shr     edx, KV_PAGE_SHIFT
+    mov     [rsp + 0x08], edx
+    mov     dword [rsp + 0x0C], 0
+    mov     r14d, RADIX_NULL
+    mov     r15, RADIX_FNV_OFFSET
+    xor     ebx, ebx
+.lp:
+    cmp     ebx, [rsp + 0x08]
+    jae     .done
+    mov     rbp, rbx
+    shl     rbp, 6
+    add     rbp, r13
+    mov     rdi, r15
+    mov     rsi, rbp
+    call    radix_hash_block
+    mov     r15, rax
+    mov     rdi, r12
+    mov     esi, r14d
+    mov     rdx, r15
+    mov     rcx, rbp
+    call    radix_hash_find
+    cmp     eax, RADIX_NULL
+    je      .done
+    mov     r14d, eax
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    test    dword [rax + RadixNode.flags], RADIX_NODE_HOST
+    jz      .next
+    inc     dword [rsp + 0x0C]
+.next:
+    inc     ebx
+    jmp     .lp
+.done:
+    cmp     qword [r12 + RT_TIER], 0
+    je      .count_done
+    cmp     qword [r12 + RadixTree.swa_pool], 0
+    je      .count_done
+    mov     rdi, r12
+    mov     esi, r14d
+    mov     edx, ebx
+    call    rt_swa_guard
+    mov     ebx, eax
+    ; recount host nodes on the (possibly truncated) path
+    mov     dword [rsp + 0x0C], 0
+    mov     ecx, ebx
+.recount:
+    test    ecx, ecx
+    jz      .count_done
+    mov     rax, rdx
+    shl     rax, 6
+    add     rax, [r12 + RadixTree.nodes]
+    test    dword [rax + RadixNode.flags], RADIX_NODE_HOST
+    jz      .rc_next
+    inc     dword [rsp + 0x0C]
+.rc_next:
+    mov     edx, [rax + RadixNode.parent_idx]
+    dec     ecx
+    jmp     .recount
+.count_done:
+    mov     rdx, [rsp + 0x00]
+    test    rdx, rdx
+    jz      .ret
+    mov     eax, [rsp + 0x0C]
+    mov     [rdx], eax
+.ret:
+    mov     eax, ebx
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+%endif ; PLASM_KV_HOST_TIER
 
 section .note.GNU-stack noalloc noexec nowrite progbits

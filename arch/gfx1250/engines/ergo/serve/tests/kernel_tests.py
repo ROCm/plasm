@@ -20,6 +20,17 @@ Tests (in default order, simplest / least risky first; persistent MoE GEMMs last
                512 and 0, n_splits 0 (fused bf16), 1 (intermediates) and 4 or 64 (+ merge)
   moe          k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo -> k_cb_moe_dn_mxfp4_persist_tk512_ergo,
                64 local experts, top-8 over 256 (EP4 rank), k_cb_moe_bucket_fast tile layout
+  t4shuffle    CPU only (also in --dry-run): serve/ergo_moe_shuffle.inc, the -DERGO_MOE_TEP4 loader's x86 expert
+               weight relayout, == the tep4 numpy preshuffle / scale swizzle (built with nasm + ld, called via ctypes)
+  moe_tep4     the -DERGO_MOE_TEP4 engine MoE chain (MOE_TEP4.md): k_cb_quant_mxfp8_bf16_ergo -> k_cb_moe_bucket_fast
+               (BM 16, pack_valid 0) or k_cb_moe_bucket_m32_ergo (BM 32) -> tep4 ergo_moe_up/dn_m{BM}_n128_k512_b2
+               (A8W4, weights in the loader's layout) -> k_cb_ergo_moe_norm_scatter_y16_ergo; each stage checked on
+               the GPU's own inputs. --t4-bm auto (engine rule: BM 32 from M >= 256) | 16 | 32 | both
+  kvcopy       k_kv_page_copy_ergo (host-DRAM KV tier, PLASM_KV_HOST_TIER): page-out VRAM -> host
+               arena then page-in host -> other VRAM pages, all 64 layers (K, V, scales), NULL SWA
+               pages and cancelled pairs skipped, bytes outside the copied pages untouched. The arena
+               is GTT (krun 'bufgtt') unless --kvcopy-vram. With --time also a bandwidth case
+               (1024 pages each way, GB/s printed).
 
 Each GPU test writes its inputs and a krun spec to a work directory, runs krun once per spec, reads
 the dumps back and compares them with (a) a numpy reference that applies the kernel's own
@@ -1333,6 +1344,329 @@ def test_moe(a, rng, M, W):
     return bool(ok and pad_ok)
 
 
+# ------------------------------------------------------------------ tep4 A8W4 MoE path (MOE_TEP4.md)
+# Engine with -DERGO_MOE_TEP4: k_cb_quant_mxfp8_bf16_ergo -> k_cb_moe_bucket_fast (BM 16, pack_valid 0) or
+# k_cb_moe_bucket_m32_ergo (BM 32) -> tep4 ergo_moe_up_m{BM}_n128_k512_b2 -> ergo_moe_dn_m{BM}_n128_k512_b2 ->
+# k_cb_ergo_moe_norm_scatter_y16_ergo. Weights: the loader's host relayout (serve/ergo_moe_shuffle.inc).
+T4_KERNELS = ERGO / "tep4" / "kernels"
+T4_M32_MIN_M = 256  # ergo_batch.asm ERGO_T4_M32_MIN_M
+
+
+def t4_iface(name):
+    """Launch geometry and kernarg offsets of a tep4 image from its hsaco2plasm interface file."""
+    txt = (T4_KERNELS / f"{name}.inc").read_text()
+    pre = name.upper() + "_"
+    return {
+        m.group(1)[len(pre) :]: int(m.group(2))
+        for m in re.finditer(r"^%define\s+(\w+)\s+(\d+)", txt, re.MULTILINE)
+        if m.group(1).startswith(pre)
+    }
+
+
+def t4_max_tiles(M, bm):
+    """ergo_batch.asm [rsp+64]: min((P + 64 (BM-1)) >> log2 BM, 64 ceil(M / BM), P), P = 8M."""
+    P = 8 * M
+    return min((P + 64 * (bm - 1)) // bm, 64 * ((M + bm - 1) // bm), P)
+
+
+def mx_scale_e(amax):
+    """vLLM Ergo MXFP8 rule (tep4 ergo_ag_consume_mx): scale = ceil_pow2(amax / 448), code >= 1."""
+    u = (np.asarray(amax, np.float32) * f32c(0x3B124925)).astype(np.float32).view(np.uint32)
+    e = (u >> 23) & 255
+    e = np.where(((u & 0x7FFFFF) != 0) & (e < 254), e + 1, e)
+    return np.maximum(e, 1).astype(np.uint8)
+
+
+def mxfp8_quant(v):
+    """f32 [r, c] -> (e4m3 [r, c], e8m0 [r, c/32]); q = e4m3_rne(v * 2^(127 - e))."""
+    v = np.asarray(v, np.float32)
+    r, c = v.shape
+    g = v.reshape(r, c // 32, 32)
+    e = mx_scale_e(np.abs(g).max(-1))
+    q = e4m3_encode(g.astype(np.float64) * np.exp2(127.0 - e.astype(np.float64))[..., None])
+    return q.reshape(r, c), e
+
+
+def mxfp8_dequant(q, e):
+    r, c = q.shape
+    return (E4M3[q].reshape(r, c // 32, 32) * np.exp2(e.astype(np.float64) - 127.0)[..., None]).reshape(r, c)
+
+
+def t4_shuffle_w(wb):
+    """[E, N, K/2] -> [E, N/16, K/2/16, 16, 16] (tep4 hwtest shuffle_w)."""
+    E, N, KB = wb.shape
+    return np.ascontiguousarray(wb.reshape(E, N // 16, 16, KB // 16, 16).transpose(0, 1, 3, 2, 4))
+
+
+def t4_shuffle_ws(ws):
+    """[E, N, K/32] -> [E, N/32, K/32/4, 32, 4] (tep4 hwtest shuffle_ws, GFX1250 n32k4)."""
+    E, N, KS = ws.shape
+    return np.ascontiguousarray(ws.reshape(E, N // 32, 32, KS // 4, 4).transpose(0, 1, 3, 2, 4))
+
+
+def bucket_bm(loc, bm, max_tiles, n_local=64):
+    """k_cb_moe_bucket_fast / _m32_ergo with pack_valid = 0: tile_local_e = e (-1 past the last tile)."""
+    M = loc.shape[0]
+    te = np.full(max_tiles, -1, np.int32)
+    tt = np.full(max_tiles * bm, -1, np.int32)
+    slot = np.full(loc.shape, -1, np.int32)
+    n = 0
+    for e in range(n_local):
+        mm, kk = np.nonzero(loc == e)
+        for i in range(0, len(mm), bm):
+            v = min(bm, len(mm) - i)
+            te[n] = e
+            tt[n * bm : n * bm + v] = mm[i : i + v]
+            slot[mm[i : i + v], kk[i : i + v]] = n * bm + np.arange(v)
+            n += 1
+    assert n <= max_tiles, (n, max_tiles)
+    return te, tt, slot, n
+
+
+class T4Weights:
+    """The MoeWeights expert weights in the tep4 layout (what the -DERGO_MOE_TEP4 loader writes to VRAM)."""
+
+    def __init__(self, a, W):
+        d = Path(a.work) / "moe_weights"
+        d.mkdir(parents=True, exist_ok=True)
+        t0 = _time.time()
+        self.paths = {}
+        for nm, fn in (("wu", t4_shuffle_w), ("wus", t4_shuffle_ws), ("wd", t4_shuffle_w), ("wds", t4_shuffle_ws)):
+            arr = fn(getattr(W, nm))
+            p = d / f"{nm}_t4.in"
+            arr.tofile(p)
+            self.paths[nm] = (p, arr.nbytes)
+            del arr
+        print(f"  tep4-layout expert weights written in {_time.time() - t0:.1f} s")
+
+
+def build_shuffle_lib(a):
+    """serve/ergo_moe_shuffle.inc (the loader's host relayout) as a shared object for ctypes, or None."""
+    nasm = shutil.which("nasm") or str(Path.home() / "plasm_work/tools/nasm/usr/bin/nasm")
+    if not Path(nasm).exists() or not shutil.which("ld"):
+        return None
+    d = Path(a.work) / "t4shuffle"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "wrap.asm").write_text(
+        "bits 64\ndefault rel\nsection .text\nglobal ergo_shuffle_w16\nglobal ergo_shuffle_ws\n"
+        '%include "ergo_moe_shuffle.inc"\n'
+    )
+    subprocess.run([nasm, "-f", "elf64", "-Wall", "-Werror", f"-I{SERVE}/", str(d / "wrap.asm"), "-o", str(d / "s.o")], check=True)
+    subprocess.run(["ld", "-shared", "-z", "noexecstack", "-o", str(d / "libshuf.so"), str(d / "s.o")], check=True)
+    return d / "libshuf.so"
+
+
+def test_t4shuffle(a, rng):
+    """CPU only (runs in --dry-run): the loader's x86 relayout == the tep4 hwtest numpy relayout."""
+    import ctypes
+
+    so = build_shuffle_lib(a)
+    if so is None:
+        print("  SKIP t4shuffle: nasm or ld not found")
+        return True
+    lib = ctypes.CDLL(str(so))
+    V, U = ctypes.c_void_p, ctypes.c_uint64
+    ok = True
+    for nm, fn, ref, shp in (
+        ("W up (K/2 = 4096)", lib.ergo_shuffle_w16, t4_shuffle_w, (2, 4096, 4096)),
+        ("W down (K/2 = 2048)", lib.ergo_shuffle_w16, t4_shuffle_w, (3, 8192, 2048)),
+        ("scales up (K/32 = 256)", lib.ergo_shuffle_ws, t4_shuffle_ws, (2, 4096, 256)),
+        ("scales down (K/32 = 128)", lib.ergo_shuffle_ws, t4_shuffle_ws, (3, 8192, 128)),
+    ):
+        src = rng.integers(0, 256, shp, dtype=np.uint8)
+        dst = np.zeros_like(src)
+        t0 = _time.time()
+        fn(V(dst.ctypes.data), V(src.ctypes.data), U(src.nbytes), U(shp[2]))
+        dt = _time.time() - t0
+        good = bool(np.array_equal(dst.reshape(-1), ref(src).reshape(-1)))
+        print(f"  {'PASS' if good else 'FAIL'} loader relayout {nm}: {src.nbytes / 2**20:.0f} MiB, {src.nbytes / dt / 1e9:.1f} GB/s host")
+        ok &= good
+    return ok
+
+
+def t4_scatter_ref(y16, slot, w, en, te, bm):
+    """k_cb_ergo_moe_norm_scatter_y16_ergo in float64: sum_k w * RMSNorm(y[slot]) * exp_norm[e]."""
+    y = bf16_decode(y16)
+    ref = np.zeros((slot.shape[0], HID))
+    for m in range(slot.shape[0]):
+        for k in range(TOPK):
+            s = int(slot[m, k])
+            if s >= 0:
+                ref[m] += float(w[m, k]) * rms_norm(y[s], en[te[s // bm]])
+    return ref
+
+
+def t4_kname(a, k):
+    """A tep4 image from --build if the patched Makefile put it there, else from ergo/tep4/build."""
+    return k if (Path(a.build) / f"{k}.bin").exists() else str(ERGO / "tep4" / "build" / k)
+
+
+def test_moe_tep4(a, rng, M, W, T4, bm):
+    """Engine MoE chain on the tep4 kernels: quant -> bucket -> up -> down -> norm/scatter, each stage checked on
+    the GPU's own inputs (isolates the stage), plus a float64 report of the chain."""
+    loc, w = route(M, rng, W.n)
+    xf = (rng.standard_normal((M, HID)) * np.exp(rng.standard_normal((M, 1)) * 0.3)).astype(F32)
+    xb = bf16_encode(xf)  # x_bf16, the engine's normed layer input
+    max_tiles = t4_max_tiles(M, bm)
+    te, tt, slot, n = bucket_bm(loc, bm, max_tiles, W.n)
+    rows = max_tiles * bm
+    en = (1 + 0.2 * rng.standard_normal((64, HID))).astype(F32)  # expert_output_norm.scale
+    up_k, dn_k = f"ergo_moe_up_m{bm}_n128_k512_b2", f"ergo_moe_dn_m{bm}_n128_k512_b2"
+    ui, di = t4_iface(up_k), t4_iface(dn_k)
+    live = sorted(set(te[:n].tolist()))
+    tag = f"moe_tep4_M{M}_bm{bm}"
+    print(
+        f"  M={M} BM={bm}: {int((loc >= 0).sum())} local routes over {len(live)} experts -> {n} tiles "
+        f"(max_tiles {max_tiles}: {max_tiles * (INTER // 128)} up / {max_tiles * (HID // 128)} down workgroups)"
+    )
+    sp = Spec(a.work, tag)
+    for nm, (p, nb) in T4.paths.items():
+        sp.buf(nm, path=p, nbytes=nb)
+    sp.buf("xb", xb)
+    sp.buf("topk", loc.astype(np.int32))
+    sp.buf("tw", w.astype(F32))
+    sp.buf("en", en)
+    sp.buf("xq", nbytes=M * HID, fill=0x7F)
+    sp.buf("xs", nbytes=M * HID // 32, fill=0xFF)
+    sp.buf("te", nbytes=max_tiles * 4, fill=0x5A)
+    sp.buf("tt", nbytes=rows * 4, fill=0x5A)
+    sp.buf("slot", nbytes=M * TOPK * 4, fill=0x5A)
+    sp.buf("meta", nbytes=64, fill=0x5A)
+    sp.buf("inter", nbytes=rows * INTER, fill=0x7F)  # e4m3 NaN: unwritten rows show
+    sp.buf("inter_s", nbytes=rows * INTER // 32, fill=0xFF)
+    sp.buf("y", nbytes=rows * HID * 2, fill=0xFF)
+    sp.buf("out", nbytes=M * HID * 2, u16=0x7FC0)
+    sp.dispatch(
+        a, "k_cb_quant_mxfp8_bf16_ergo", 256, M, 0, 32,
+        [(0x00, "ptr", "xq"), (0x08, "ptr", "xs"), (0x10, "ptr", "xb"), (0x18, "u32", M), (0x1C, "u32", 0)],
+    )
+    sp.dispatch(
+        a, "k_cb_moe_bucket_fast" if bm == 16 else "k_cb_moe_bucket_m32_ergo", 256, 64, 2048, 64,
+        [
+            (0x00, "ptr", "topk"), (0x08, "ptr", "te"), (0x10, "ptr", "tt"), (0x18, "ptr", "slot"),
+            (0x20, "ptr", "meta"), (0x28, "u32", M), (0x2C, "u32", max_tiles), (0x30, "u32", 0),
+            (0x34, "u32", 0), (0x38, "null", 0),
+        ],
+    )
+    common = lambda k: [  # noqa: E731
+        (k["KA_TILEE"], "ptr", "te"), (k["KA_TILETOK"], "ptr", "tt"), (k["KA_META"], "ptr", "meta"),
+        (k["KA_MAX_TILES"], "u32", max_tiles), (k["KA_N_X_ROWS"], "u32", M),
+        (k["KA_GLOBAL_SCRATCH"], "null", 0), (k["KA_PROFILE_SCRATCH"], "null", 0),
+    ]
+    sp.dispatch(
+        a, t4_kname(a, up_k), ui["BLOCK_X"], max_tiles * (INTER // 128), ui["LDS"], ui["KARG_SIZE"],
+        [
+            (ui["KA_Y"], "ptr", "inter"), (ui["KA_YS"], "ptr", "inter_s"), (ui["KA_X"], "ptr", "xq"),
+            (ui["KA_XS"], "ptr", "xs"), (ui["KA_W"], "ptr", "wu"), (ui["KA_WS"], "ptr", "wus"),
+        ] + common(ui),
+    )
+    sp.dispatch(
+        a, t4_kname(a, dn_k), di["BLOCK_X"], max_tiles * (HID // 128), di["LDS"], di["KARG_SIZE"],
+        [
+            (di["KA_Y"], "ptr", "y"), (di["KA_X"], "ptr", "inter"), (di["KA_XS"], "ptr", "inter_s"),
+            (di["KA_W"], "ptr", "wd"), (di["KA_WS"], "ptr", "wds"),
+        ] + common(di),
+    )
+    sp.dispatch(
+        a, "k_cb_ergo_moe_norm_scatter_y16_ergo", 256, M, 64, 64,
+        [
+            (0x00, "ptr", "out"), (0x08, "ptr", "y"), (0x10, "ptr", "slot"), (0x18, "ptr", "tw"),
+            (0x20, "ptr", "en"), (0x28, "ptr", "te"), (0x30, "u32", M), (0x34, "f32", 1e-12),
+            (0x38, "u32", bm.bit_length() - 1), (0x3C, "u32", 0),
+        ],
+    )
+    for nm, dt, sh in (
+        ("xq", np.uint8, (M, HID)), ("xs", np.uint8, (M, HID // 32)), ("te", np.int32, (max_tiles,)),
+        ("tt", np.int32, (rows,)), ("slot", np.int32, (M, TOPK)), ("meta", np.int32, (16,)),
+        ("inter", np.uint8, (rows, INTER)), ("inter_s", np.uint8, (rows, INTER // 32)),
+        ("y", np.uint16, (rows, HID)), ("out", np.uint16, (M, HID)),
+    ):
+        sp.dump(nm, dt, sh)
+    wb = len(live) * (INTER * HID // 2 + INTER * HID // 32)
+    print(f"  weight bytes a GEMM {wb / 1e9:.2f} GB: HBM floor {wb / 16.5e12 * 1e6:.0f} us at 16.5 TB/s")
+    out = sp.run(a)
+
+    rq, rs = mxfp8_quant(bf16_decode(xb).astype(F32))
+    slots = pick_slots(te, n, a.full, rng=rng) if n else []
+    if out is None and a.mock:  # references fed back as dumps (exercises the comparisons)
+        out = dict(xq=rq, xs=rs, te=te, tt=tt.copy(), slot=slot, meta=np.array([n] + [0x5A5A5A5A] * 15, np.int32))
+        out["inter"] = np.full((rows, INTER), 0x7F, np.uint8)
+        out["inter_s"] = np.full((rows, INTER // 32), 0xFF, np.uint8)
+        out["y"] = np.zeros((rows, HID), np.uint16)
+        xd = mxfp8_dequant(rq, rs)
+        for t in range(n):
+            v = int((tt[t * bm : (t + 1) * bm] >= 0).sum())
+            toks = tt[t * bm : t * bm + v]
+            out["inter"][t * bm : (t + 1) * bm] = 0
+            h = np.maximum(xd[toks] @ W.deq("up", int(te[t])).T.astype(np.float64), 0) ** 2
+            q, s = mxfp8_quant(h.astype(F32))
+            out["inter"][t * bm : t * bm + v], out["inter_s"][t * bm : t * bm + v] = q, s
+            out["y"][t * bm : t * bm + v] = bf16_encode(mxfp8_dequant(q, s) @ W.deq("dn", int(te[t])).T.astype(np.float64))
+        out["out"] = bf16_encode(t4_scatter_ref(out["y"], slot, w, en, te, bm))
+    if out is None:
+        print(f"  (dry run) {n} tiles; checks would cover {len(slots)} of them")
+        return True
+    out = mock_out(a, out) if a.mock else out
+    ok = True
+    # 1. quant: codes and scales exact
+    dq = int((out["xq"] != rq).sum())
+    ds = int((out["xs"] != rs).sum())
+    near = int((np.abs(e4m3_rank(out["xq"]) - e4m3_rank(rq)) > 1).sum())
+    okq = dq == 0 and ds == 0
+    print(f"  {'PASS' if okq else 'FAIL'} {tag} MXFP8 quant: code mismatches {dq} (>1 step {near}), scale mismatches {ds}")
+    ok &= okq
+    # 2. bucket tables
+    gm = int(out["meta"][0])
+    okb = gm == n and np.array_equal(out["te"], te) and np.array_equal(out["slot"], slot)
+    okb &= bool(np.array_equal(out["tt"][: n * bm], tt[: n * bm]))
+    print(f"  {'PASS' if okb else 'FAIL'} {tag} bucket BM={bm}: meta {gm} (ref {n}), tile_local_e / tile_tok_ids / tok_tile_slot")
+    ok &= okb
+    if not okb:
+        return False
+    # 3. up / down per sampled tile on the GPU's own inputs
+    xd = mxfp8_dequant(out["xq"], out["xs"])
+    t0 = _time.time()
+    errs_f, nb_up, nb_dn = [], 0, 0
+    for t in slots:
+        e = int(te[t])
+        v = int((tt[t * bm : (t + 1) * bm] >= 0).sum())
+        toks = tt[t * bm : t * bm + v]
+        r0, r1 = t * bm, t * bm + v
+        wu = W.deq("up", e)
+        ref_up = np.maximum(xd[toks] @ wu.T.astype(np.float64), 0.0) ** 2
+        gs = out["inter_s"][r0:r1]
+        gup = mxfp8_dequant(out["inter"][r0:r1], gs)
+        sub = np.repeat(np.exp2(gs.astype(np.float64) - 127.0), 32, -1) * 2.0**-10
+        oku = check(f"{tag} up tile {t} (e{e}, {v} rows)", gup, ref_up, sub * 1.01, 0.0626, quiet=True)
+        ref_s = mx_scale_e(np.abs(ref_up.reshape(v, -1, 32)).max(-1))
+        oku &= check(f"{tag} up tile {t} scales (+-1 binade)", gs.astype(np.int32), ref_s.astype(np.int32), 1, 0, quiet=True)
+        pad_rows = out["inter"][r1 : (t + 1) * bm]
+        oku &= bool(((pad_rows & 0x7F) == 0).all())  # pad rows: relu^2(0) -> +-0 codes
+        wd = W.deq("dn", e)
+        ref_dn = gup @ wd.T.astype(np.float64)
+        rms = np.sqrt((ref_dn**2).mean()) + 1e-30
+        okd = check(f"{tag} down tile {t} (e{e})", bf16_decode(out["y"][r0:r1]), ref_dn, 1e-3 * rms, 0.01, quiet=True)
+        nb_up += not oku
+        nb_dn += not okd
+        ok &= oku and okd
+        h_f = np.maximum(xf[toks].astype(np.float64) @ wu.T.astype(np.float64), 0) ** 2
+        f_chain = h_f @ wd.T.astype(np.float64)
+        errs_f.append(np.linalg.norm(bf16_decode(out["y"][r0:r1]) - f_chain) / max(np.linalg.norm(f_chain), 1e-30))
+        if not ok and not a.full:
+            break
+    print(
+        f"  {'PASS' if nb_up == 0 and nb_dn == 0 else 'FAIL'} {tag} up / down on {len(slots)}/{n} tiles "
+        f"({nb_up} up, {nb_dn} down tiles failed; references {_time.time() - t0:.1f} s)"
+    )
+    if errs_f:
+        print(f"  INFO {tag} down tile rows vs float64 chain (bf16 x, no activation quant): rel_L2 mean {np.mean(errs_f):.3g}")
+    # 4. norm / weighted scatter on the GPU's BF16 tile rows
+    ref = t4_scatter_ref(out["y"], slot, w, en, te, bm)
+    rr = np.sqrt((ref**2).mean(1, keepdims=True)) + 1e-30
+    ok &= check(f"{tag} norm_scatter_y16 (tile_shift {bm.bit_length() - 1})", bf16_decode(out["out"]), ref, 2e-3 * rr, 8e-3)
+    return bool(ok)
+
+
 # ------------------------------------------------------------------ LM head top-K sampling
 def sample_ref(logits, temps, off, K, s_override=None):
     R = logits.shape[0]
@@ -1582,7 +1916,118 @@ def selfcheck(a, rng):
 
 
 # ------------------------------------------------------------------ main
-ALL = "selfcheck,sample,blend,normacc,normscatter,qkv,merge,attn,moe"
+ALL = "selfcheck,sample,blend,normacc,normscatter,qkv,merge,attn,moe,t4shuffle,moe_tep4,kvcopy"
+
+
+# ------------------------------------------------------------------ host-tier KV page copy
+KVC_K = "k_kv_page_copy_ergo"
+KVC_L, KVC_PAGE, KVC_SC, KVC_SC_ALLOC = 64, 4096, 128, 256
+KVC_LHB = 2 * KVC_PAGE + 2 * KVC_SC  # 8448 host bytes per layer
+KVC_SLOT = KVC_L * KVC_LHB  # 540,672
+KVC_MASK = 0x8888888888888888  # (il + 1) % 4 == 0 -> full attention (bt_full page)
+KVC_NULL = 0xFFFFFFFF
+
+
+def kvc_full(l):
+    return (KVC_MASK >> l) & 1
+
+
+def kvc_args(kv, sc, host, pairs, n_pool, n_pairs, d):
+    return [
+        (0x00, "ptr", kv),
+        (0x08, "ptr", sc),
+        (0x10, "ptr", host),
+        (0x18, "ptr", pairs),
+        (0x20, "u64", n_pool * KVC_PAGE),
+        (0x28, "u32", n_pool * KVC_SC_ALLOC),
+        (0x2C, "u32", KVC_SLOT),
+        (0x30, "u64", KVC_MASK),
+        (0x38, "u32", n_pairs),
+        (0x3C, "u32", 6),
+        (0x40, "u32", d),
+        (0x44, "u32", 0),
+    ]
+
+
+def test_kvcopy(a, rng, n_pairs, n_pool, bw=False):
+    """Page-out pool A -> host slots, then page-in host -> pool B at other pages; numpy reference of both."""
+    n_slots = n_pairs + 4
+    kvA = rng.integers(0, 256, (KVC_L, 2, n_pool, KVC_PAGE), dtype=np.uint8)
+    scA = rng.integers(0, 256, (KVC_L, 2, n_pool * KVC_SC_ALLOC), dtype=np.uint8)
+    pf = rng.permutation(n_pool)[:n_pairs].astype(np.uint32)
+    ps = rng.permutation(n_pool)[:n_pairs].astype(np.uint32)
+    slots = rng.permutation(n_slots)[:n_pairs].astype(np.uint32)
+    if not bw:
+        ps[1] = KVC_NULL  # host copy without SWA layers
+        pf[2] = ps[2] = KVC_NULL  # cancelled pair: skipped entirely
+    outp = np.stack([pf, ps, slots, np.arange(n_pairs, dtype=np.uint32)], 1).astype(np.uint32)
+    qf = rng.permutation(n_pool)[:n_pairs].astype(np.uint32)  # page-in destinations
+    qs = rng.permutation(n_pool)[:n_pairs].astype(np.uint32)
+    qs[ps == KVC_NULL] = KVC_NULL
+    qf[pf == KVC_NULL] = KVC_NULL
+    inp = np.stack([qf, qs, slots, np.arange(n_pairs, dtype=np.uint32)], 1).astype(np.uint32)
+    host0 = np.full((n_slots, KVC_L, KVC_LHB), 0xA5, np.uint8)
+    kvB0 = np.full_like(kvA, 0x5A)
+    scB0 = np.full_like(scA, 0x3C)
+
+    # references
+    host = host0.copy()
+    for (f, w, sl, _) in outp:
+        for l in range(KVC_L):
+            pg = f if kvc_full(l) else w
+            if pg == KVC_NULL:
+                continue
+            host[sl, l, 0:4096] = kvA[l, 0, pg]
+            host[sl, l, 4096:8192] = kvA[l, 1, pg]
+            host[sl, l, 8192:8320] = scA[l, 0, pg * KVC_SC : pg * KVC_SC + KVC_SC]
+            host[sl, l, 8320:8448] = scA[l, 1, pg * KVC_SC : pg * KVC_SC + KVC_SC]
+    kvB, scB = kvB0.copy(), scB0.copy()
+    for (f, w, sl, _) in inp:
+        for l in range(KVC_L):
+            pg = f if kvc_full(l) else w
+            if pg == KVC_NULL:
+                continue
+            kvB[l, 0, pg] = host[sl, l, 0:4096]
+            kvB[l, 1, pg] = host[sl, l, 4096:8192]
+            scB[l, 0, pg * KVC_SC : pg * KVC_SC + KVC_SC] = host[sl, l, 8192:8320]
+            scB[l, 1, pg * KVC_SC : pg * KVC_SC + KVC_SC] = host[sl, l, 8320:8448]
+
+    sp = Spec(a.work, f"kvcopy_{n_pairs}")
+    sp.buf("kvA", kvA)
+    sp.buf("scA", scA)
+    sp.buf("kvB", kvB0)
+    sp.buf("scB", scB0)
+    sp.buf("outp", outp)
+    sp.buf("inp", inp)
+    if a.kvcopy_vram:
+        sp.buf("host", host0)
+    else:
+        p = sp.dir / "host.in"
+        host0.tofile(p)
+        sp.lines.append(f"bufgtt host {host0.nbytes} file {p}")
+    grid = n_pairs * KVC_L
+    sp.dispatch(a, KVC_K, 32, grid, 0, 72, kvc_args("kvA", "scA", "host", "outp", n_pool, n_pairs, 0), timed=bw)
+    sp.dispatch(a, KVC_K, 32, grid, 0, 72, kvc_args("kvB", "scB", "host", "inp", n_pool, n_pairs, 1), timed=bw)
+    sp.dump("host", np.uint8, host0.shape)
+    sp.dump("kvB", np.uint8, kvB0.shape)
+    sp.dump("scB", np.uint8, scB0.shape)
+    out = sp.run(a)
+    if out is None and a.mock:
+        out = dict(host=host, kvB=kvB, scB=scB)
+    out = mock_out(a, out)
+    if out is None:
+        return True
+    ok = True
+    for name, got, ref in (("page-out host arena", out["host"], host), ("page-in KV pool", out["kvB"], kvB),
+                           ("page-in scale pool", out["scB"], scB)):
+        bad = int(np.count_nonzero(got != ref))
+        print(f"  {'ok ' if bad == 0 else 'BAD'} kvcopy {name}: {bad} mismatching bytes of {ref.size}")
+        ok &= bad == 0
+    if bw:
+        nsw = int(np.count_nonzero(ps != KVC_NULL))
+        b = n_pairs * 16 * KVC_LHB + nsw * 48 * KVC_LHB
+        print(f"  kvcopy_bw: {b / 2**20:.0f} MiB a direction ({n_pairs} pages x 64 layers); GB/s = MiB*1.048576/(us/1000) from the TIME lines above")
+    return ok
 
 
 def main():
@@ -1598,6 +2043,7 @@ def main():
     )
     ap.add_argument("--moe-experts", type=int, default=64, help="local experts with real weights (64 = production)")
     ap.add_argument("--full", action="store_true", help="MoE: check every tile (default samples ~8 experts at large M)")
+    ap.add_argument("--t4-bm", default="auto", help="moe_tep4 tile rows: auto (engine rule) | 16 | 32 | both")
     ap.add_argument("--time", action="store_true", help="also time each re-runnable dispatch (after the checks)")
     ap.add_argument("--time-warmup", type=int, default=3)
     ap.add_argument("--time-iters", type=int, default=20)
@@ -1605,6 +2051,7 @@ def main():
     ap.add_argument("--keep", help="work directory to keep (default: temporary, removed)")
     ap.add_argument("--dry-run", action="store_true", help="inputs, references and specs only (no GPU)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--kvcopy-vram", action="store_true", help="kvcopy: host arena in VRAM (krun without bufgtt)")
     ap.add_argument(
         "--mock-corrupt", action="store_true", help="with --mock: damage one element of each dump (checks must FAIL)"
     )
@@ -1669,6 +2116,20 @@ def main():
         W = MoeWeights(a, rng, a.moe_experts)
         for M in rows:
             run(f"moe_M{M}", test_moe, a, rng, M, W)
+    if "t4shuffle" in want:
+        run("t4shuffle", test_t4shuffle, a, rng)
+    if "moe_tep4" in want:
+        if "moe" not in want:
+            W = MoeWeights(a, rng, a.moe_experts)
+        T4 = T4Weights(a, W)
+        for M in rows:
+            bms = {"auto": [32 if M >= T4_M32_MIN_M else 16], "16": [16], "32": [32], "both": [16, 32]}[a.t4_bm]
+            for bm in bms:
+                run(f"moe_tep4_M{M}_bm{bm}", test_moe_tep4, a, rng, M, W, T4, bm)
+    if "kvcopy" in want:
+        run("kvcopy", test_kvcopy, a, rng, 12, 48)
+        if a.time:
+            run("kvcopy_bw", test_kvcopy, a, rng, 1024, 2048, True)
     if not a.keep:
         shutil.rmtree(a.work, ignore_errors=True)
     bad = [k for k, v in res.items() if not v]

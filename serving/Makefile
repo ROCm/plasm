@@ -20,7 +20,13 @@ PREEMPT_TEST := test_scheduler_preempt
 SWA_MATCH_TEST := test_radix_swa_match
 STALL_TEST := test_http_write_stall
 
-.PHONY: all objs test verify-zero-libc clean
+.PHONY: all objs test verify-zero-libc clean test-tier
+
+# Host-DRAM KV tier (PLASM_KV_HOST_TIER): separate objects in tier_build/ so the
+# default (flag-off, Muse) objects above are never affected.
+TIER_DIR  := tier_build
+TIER_NASM := $(NASMFLAGS) -DPLASM_KV_HOST_TIER
+TIER_OBJS := $(TIER_DIR)/paged_kv.o $(TIER_DIR)/radix_tree.o $(TIER_DIR)/scheduler.o
 
 all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST)
 
@@ -73,5 +79,40 @@ verify-zero-libc: $(CORE_OBJS)
 	done
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 
+$(TIER_DIR):
+	mkdir -p $@
+
+$(TIER_OBJS): $(TIER_DIR)/%.o: %.asm serving_consts.inc scheduler_consts.inc | $(TIER_DIR)
+	$(NASM) $(NASM_INC) $(TIER_NASM) $< -o $@
+
+$(TIER_DIR)/test_kv_host_tier: test_kv_host_tier.c $(TIER_OBJS)
+	$(CC) $(CFLAGS) $< $(TIER_OBJS) -o $@
+
+# Existing suites relinked against the tier objects (tier detached => must pass unchanged).
+$(TIER_DIR)/$(TARGET): test_serving_phase1.c $(TIER_DIR)/paged_kv.o $(TIER_DIR)/radix_tree.o
+	$(CC) $(CFLAGS) $< $(TIER_DIR)/paged_kv.o $(TIER_DIR)/radix_tree.o -o $@
+$(TIER_DIR)/$(EVICT_TEST): test_scheduler_evict.c $(TIER_OBJS)
+	$(CC) $(CFLAGS) $< $(TIER_OBJS) -o $@
+$(TIER_DIR)/$(PREEMPT_TEST): test_scheduler_preempt.c $(TIER_OBJS)
+	$(CC) $(CFLAGS) $< $(TIER_OBJS) -o $@
+
+# Ergo-configured variant (TP4 scheduler sizes, SWA window 512): tier test only.
+TIER_E_DIR  := tier_build_ergo
+TIER_E_OBJS := $(TIER_E_DIR)/paged_kv.o $(TIER_E_DIR)/radix_tree.o $(TIER_E_DIR)/scheduler.o
+$(TIER_E_DIR):
+	mkdir -p $@
+$(TIER_E_OBJS): $(TIER_E_DIR)/%.o: %.asm serving_consts.inc scheduler_consts.inc | $(TIER_E_DIR)
+	$(NASM) $(NASM_INC) $(TIER_NASM) -DMS_SPX_TP4 -DKV_SWA_WINDOW_DEFAULT=512 $< -o $@
+$(TIER_E_DIR)/test_kv_host_tier: test_kv_host_tier.c $(TIER_E_OBJS)
+	$(CC) $(CFLAGS) -DE_SWA_WIN=512u $< $(TIER_E_OBJS) -o $@
+
+test-tier: $(TIER_E_DIR)/test_kv_host_tier $(TIER_DIR)/test_kv_host_tier $(TIER_DIR)/$(TARGET) $(TIER_DIR)/$(EVICT_TEST) $(TIER_DIR)/$(PREEMPT_TEST)
+	./$(TIER_DIR)/test_kv_host_tier
+	./$(TIER_E_DIR)/test_kv_host_tier
+	./$(TIER_DIR)/$(TARGET)
+	./$(TIER_DIR)/$(EVICT_TEST)
+	./$(TIER_DIR)/$(PREEMPT_TEST)
+
 clean:
 	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST)
+	rm -rf $(TIER_DIR) $(TIER_E_DIR)
