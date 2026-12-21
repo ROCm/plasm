@@ -274,7 +274,8 @@ default rel
 %define CK_NORM_ADD_BF16        45  ; engine_kernels/k_cb_ergo_norm_add_bf16_rows (token-parallel shared expert)
 %define CK_ERGO_GQA_VERIFY      46  ; kernels/k_cb_gqa_verify_fp8_ergo (tiles <= 8 rows, 1 wave of 1024 VGPRs a WG)
 %define GQA_VERIFY_LDS          56832           ; its LDS (generator --nst 3)
-%define CK_DG_BASE              47  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_EMBED_F32            47  ; engine_kernels/k_cb_ergo_embed_gather_f32 (VRAM embedding row gather)
+%define CK_DG_BASE              48  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -439,6 +440,7 @@ kn_43: db 'ergo_moe_dn_m64_n256_k256_b2_w4m2.bin',0
 kn_44: db 'k_cb_moe_bucket_m64_ergo.bin',0
 kn_45: db 'k_cb_ergo_norm_add_bf16_rows.bin',0
 kn_46: db 'k_cb_gqa_verify_fp8_ergo.bin',0
+kn_47: db 'k_cb_ergo_embed_gather_f32.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -449,7 +451,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46
+    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -470,6 +472,9 @@ global ergo_shtp_min_m, ergo_attn_verify
 ; 1: verify / multi-row decode tiles of the 16 global layers through k_cb_gqa_verify_fp8_ergo (K/V read
 ; once a (tile, KV head, split); 3x pairv at 16 x 7 rows, 95K context); 0: pairv (SWA layers always pairv)
 ergo_attn_verify:   dd 1
+global ergo_embed_gpu
+; 1: F32 embedding table in VRAM on every GPU (8 GiB each) + k_cb_ergo_embed_gather_f32; 0: host gather
+ergo_embed_gpu:     dd 1
 ; Token-parallel shared expert from this M up (0 = off): GPU r runs the whole shared expert on its quarter
 ; of the rows and adds the normed output into its routed partials, so the FFN all-reduce is M rows, not 2M.
 %ifdef ERGO_SHARED_TOKPAR
@@ -538,6 +543,8 @@ cb_4wg_enabled:     resd 1           ; 1 = fused 1-hop AR for M <= 32 (Muse defa
 cb_meta_dev:        resq CB_MAX_GPUS     ; VRAM, CB_SM_SIZE each (CB_SM_* layout)
 cb_bt_full_dev:     resq CB_MAX_GPUS     ; VRAM mirror of the scheduler's bt_full (same row stride)
 cb_bt_swa_dev:      resq CB_MAX_GPUS     ; VRAM mirror of bt_swa
+cb_embed_dev:       resq CB_MAX_GPUS     ; VRAM F32 tok_embeddings [vocab, 8192] (0: host gather)
+cb_ids_dev:         resq CB_MAX_GPUS     ; CPU-visible VRAM u32[CB_MAX_M]: the step's token ids
 cb_bt_need:         resd CB_MAX_REQS     ; this step: pages read per request slot (0 = not in the batch)
 cb_bt_sync_blocks:  resq 1               ; 32-byte blocks written to the mirrors (all steps, diagnostics)
 alignb 4096
@@ -1346,6 +1353,31 @@ muse_cb_init:
     xor     eax, eax
     mov     ecx, CB_BT_BYTES / 8
     rep     stosq
+    ; F32 embedding table in VRAM (+ the ids buffer); any failure keeps the host gather
+    mov     qword [cb_embed_dev + rbx*8], 0
+    cmp     dword [ergo_embed_gpu], 0
+    je      .dm_next
+    cmp     qword [g_ergo_embed_host], 0
+    je      .dm_next
+    mov     edi, ebx
+    mov     rsi, (CB_MAX_M * 4)
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .dm_next
+    mov     [cb_ids_dev + rbx*8], rax
+    mov     edi, ebx
+    mov     rsi, (MS_VOCAB * MS_HIDDEN * 4)
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .dm_next
+    mov     [cb_embed_dev + rbx*8], rax
+    mov     rdi, rax
+    mov     rsi, [g_ergo_embed_host]
+    mov     rcx, (MS_VOCAB * MS_HIDDEN * 4 / 8)
+    rep     movsq
+.dm_next:
     inc     ebx
     jmp     .dm_g
 .dm_oom:
@@ -3130,6 +3162,16 @@ muse_cb_forward_816b:
 .emb_g:
     cmp     ebx, [g_n_gpus]
     jge     .emb_done
+    mov     rdi, [cb_embed_dev + rbx*8]
+    test    rdi, rdi
+    jz      .emb_host
+    mov     rdi, [cb_ids_dev + rbx*8]     ; VRAM table: the host writes only the ids (gather kernel below)
+    mov     r12, [rsp + 0]
+    mov     rsi, [r12 + CbFwdArgs.tok_ids]
+    mov     ecx, [rsp + 8]
+    rep     movsd
+    jmp     .emb_next_g
+.emb_host:
     mov     edi, ebx
     call    cb_get_ws
     mov     r8, [rax + CbGpuWs.x_hidden]
@@ -3158,6 +3200,42 @@ muse_cb_forward_816b:
     sfence
 
     call    cb_reset_ka
+
+    ; VRAM embedding gather (first kernel of the step: system-scope acquire sees the ids)
+    xor     ebx, ebx
+.embk_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .embk_done
+    cmp     qword [cb_embed_dev + rbx*8], 0
+    je      .embk_next
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     r12, rax
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rdx, [rax + CbGpuWs.x_hidden]
+    mov     [r12 + 0x00], rdx
+    mov     rdx, [cb_embed_dev + rbx*8]
+    mov     [r12 + 0x08], rdx
+    mov     rdx, [cb_ids_dev + rbx*8]
+    mov     [r12 + 0x10], rdx
+    mov     qword [r12 + 0x18], 0
+    mov     edi, ebx
+    mov     esi, CK_EMBED_F32
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 8]
+    shl     ecx, 8
+    mov     edi, ebx
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+.embk_next:
+    inc     ebx
+    jmp     .embk_g
+.embk_done:
 
     ; --- Stage 1: 64 layers ---
     xor     r14d, r14d              ; il
