@@ -621,6 +621,9 @@ alignb 4096
 q4_vtable:          resq 262144 * 2
 q4_vstrings:        resb 4 * 1024 * 1024
 q4_mtable:          resq 262144 * 2
+%elifdef HOTSWAP_TEST
+; Live kernel hot-swap test state (drivers/amd_gfx12/amd_hotswap.inc)
+    HSBM_BSS
 %else
 ; M3-AMD Qwen3-0.6B Engine State (amd_m3.inc)
 alignb 64

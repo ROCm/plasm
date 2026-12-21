@@ -2,7 +2,8 @@
 #
 #   make verify     assemble every kernel, run the static ISA verifier (toolchain/verify), link every
 #                   engine and check that it is static with a non-executable stack
-#   make test-cpu   the tests that run on the CPU
+#   make test-cpu   the tests that run on the CPU (includes the kernel hot-swap host code, Linux and
+#                   bare metal, against a device model: docs/HOTSWAP.md)
 #   make gfx1151    gfx1151 port: translate the gfx1201 kernels and build the qwen4 engine
 #                   (ROCm LLVM >= 20; some kernels do not round-trip with newer LLVM)
 #   make gfx1100    RDNA3 port (gfx1100, gfx1101, gfx1102): translate the gfx1201 kernels and build the
@@ -102,6 +103,7 @@ verify-gfx1201:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 all verify
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e all cpu verify
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 all cpu int8 int8_cpu int8_b16 int8_b16_cpu verify
+	$(MAKE) -C $(G1201)/tests/hotswap all verify
 
 # gfx1030 (RDNA2): arch/gfx1030 (ported from arch/gfx1201). The EXL3 INT8 variants need WMMA, which RDNA2 lacks.
 verify-gfx1030:
@@ -145,11 +147,16 @@ verify-serving:
 	$(MAKE) -C serving all verify-zero-libc
 
 verify-baremetal:
-	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi
+	$(MAKE) -C baremetal all qwen4-exl3-int8-b16-efi hotswap-efi
 
 test-cpu:
 	$(MAKE) -C serving test
 	$(MAKE) -C baremetal test-gpuvm
+	python3 -I toolchain/verify/tests/test_amdgpu_verify.py
+	python3 -I toolchain/verify/tests/test_kbundle.py
+	python3 -I hotswap/tests/test_hotswap_core.py
+	$(MAKE) -C $(G1201)/tests/hotswap test
+	$(MAKE) -C baremetal test-hotswap
 	cd $(G1151)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 	cd $(G1100)/tests/qwen4ctx && for t in test_*_cpu.py; do python3 -I $$t || exit 1; done
 
@@ -176,6 +183,8 @@ clean:
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2 -f Makefile_e2e clean
 	$(MAKE) -C $(G1201)/engines/qwen4-dflash2/cpu_drafter clean
 	$(MAKE) -C $(G1201)/engines/qwen4-exl3 -f Makefile_exl3 clean
+	$(MAKE) -C $(G1201)/tests/hotswap clean
+	rm -rf hotswap/build
 	$(MAKE) -C $(G1030)/tests/smoke clean
 	$(MAKE) -C $(G1030)/engines/dense clean
 	$(MAKE) -C $(G1030)/engines/qwen4 clean

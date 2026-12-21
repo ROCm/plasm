@@ -1,7 +1,7 @@
 ; ============================================================================
 ; arch/gfx1201/runtime/kfd_consts.inc - Linux 7.0 AMDKFD ioctl ABI & HSA AQL Layout
 ;
-; Verified directly against /usr/include/linux/kfd_ioctl.h on shark-a.
+; Verified directly against /usr/include/linux/kfd_ioctl.h on the development host.
 ; ============================================================================
 
 ; --- Linux x86-64 syscall numbers ---
@@ -43,6 +43,7 @@
 %define KFD_MEM_VRAM            0x00000001
 %define KFD_MEM_GTT             0x00000002
 %define KFD_MEM_DOORBELL        0x00000008
+%define KFD_MEM_MMIO_REMAP      0x00000010      ; the HDP flush register page (kfd_hdp_flush)
 %define KFD_MEM_UNCACHED        0x02000000
 %define KFD_MEM_COHERENT        0x04000000
 %define KFD_MEM_AQL_QUEUE       0x08000000
@@ -56,6 +57,10 @@
 %define KFD_ALLOC_GTT_EXEC      (KFD_ALLOC_GTT_COHERENT | KFD_MEM_EXECUTABLE)
 %define KFD_ALLOC_VRAM          (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_NO_SUBSTITUTE)
 %define KFD_ALLOC_VRAM_PUBLIC   (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE)
+; Kernel code the GPU may execute but not write (no KFD_MEM_WRITABLE: the GPU page-table entries
+; get no write bit; the CPU mapping stays writable for the loader). Used for hot-swap bundles.
+%define KFD_ALLOC_VRAM_CODE_RO  (KFD_MEM_VRAM | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE | KFD_MEM_EXECUTABLE)
+%define KFD_ALLOC_GTT_CODE_RO   (KFD_MEM_GTT | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED | KFD_MEM_EXECUTABLE)
 
 ; --- KFD_IOC_QUEUE_TYPE ---
 %define KFD_QUEUE_TYPE_COMPUTE      0
@@ -84,6 +89,15 @@
 %define PM4_RELEASE_MEM_DW2         0x40000000  ; 64-bit immediate write to mem
 %define PM4_DISPATCH_DIRECT_SC      0xC0031502  ; ShaderCompute bit=1
 %define PM4_DISPATCH_INIT_WAVE32    0x00008005  ; COMPUTE_SHADER_EN|FORCE_START|WAVE32
+
+; --- DRM ioctls that fence the graphics VM before AMDKFD_IOC_ACQUIRE_VM on a large-BAR GPU ---
+%define KFD_DRM_SYNCOBJ_CREATE      0xC00864BF
+%define KFD_DRM_SYNCOBJ_DESTROY     0xC00864C0
+%define KFD_DRM_SYNCOBJ_WAIT        0xC02864C3
+%define KFD_DRM_GEM_CREATE          0xC0206440
+%define KFD_DRM_GEM_VA              0x40406448
+%define KFD_DRM_GEM_CLOSE           0x40086409
+%define KFD_HEAP_FB_PUBLIC          1           ; mem_banks heap_type: all VRAM is CPU-visible (large BAR)
 
 ; --- Legacy HSA AQL constants (kept for source compatibility) ---
 %define AQL_HDR_KERNEL_DISPATCH         0x0B02

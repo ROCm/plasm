@@ -1210,7 +1210,10 @@ amd_m2_init:
     call amd_field_reg
     call nl
 
-%ifdef HAVE_QWEN4
+%ifdef HOTSWAP_TEST
+    ; Queue and GPUVM are up: run the live kernel hot-swap test (amd_hotswap.inc)
+    call amd_hotswap_run
+%elifdef HAVE_QWEN4
     ; Proceed directly into Bare-Metal Qwen4-35B-A3B Inference if GGUF shards loaded!
     call amd_qwen4_run
 %else

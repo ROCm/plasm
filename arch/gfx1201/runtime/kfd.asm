@@ -18,6 +18,21 @@
 ;   kfd_fini() -> void
 ;   kfd_print_str(rdi = zstr) -> void
 ;   kfd_print_hex64(rdi = val) -> void
+;
+; Exports for code that is written or replaced after kfd_init (hot-swap):
+;   kfd_hdp_flush() -> void            make CPU writes to BAR-mapped VRAM visible to the GPU
+;                                      (no-op when kfd_hdp_ptr is 0); preserves all registers
+;   kfd_pgm_cache_reset() -> void      forget the cached COMPUTE_PGM_* / NUM_THREAD_X state, so
+;                                      the next kfd_enqueue programs them again from its descriptor
+;   kfd_cache_flush() -> rax (0 ok, -1 timeout)
+;                                      system-scope ACQUIRE_MEM (instruction cache + L2 invalidate),
+;                                      fenced: complete when the call returns
+;   kfd_hdp_ptr (qword), kfd_large_bar (dword, 1 = all VRAM is CPU-visible)
+;
+; COMPUTE_PGM_RSRC3 is programmed from the descriptor (+0x2C) together with
+; COMPUTE_PGM_LO/HI and RSRC1/2 whenever the descriptor or the LDS size changes,
+; and kfd_sync forgets the cached values, so the first dispatch of every batch
+; programs all of them.
 ; ============================================================================
 
 bits 64
@@ -31,6 +46,30 @@ default rel
 %define KFD_CWSR_ALLOC_SZ   0x1d57000
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
+%define KFD_HDP_VA_OFF      0x02200000          ; HDP flush page VA: free range below the user cursor
+
+; KSYS is `syscall`. A -DKFD_SIM build (CPU-only tests, see arch/gfx1201/tests/hotswap) routes
+; system calls and two events to a device model instead: nothing else differs.
+%ifdef KFD_SIM
+extern kfd_sim_syscall
+%define KFD_SIM_EV_DOORBELL 0x51D00001
+%define KFD_SIM_EV_HDP      0x51D00002
+%macro KSYS 0
+    call kfd_sim_syscall
+%endmacro
+%macro KFD_SIM_EVENT 1
+    push rax
+    mov eax,%1
+    call kfd_sim_syscall
+    pop rax
+%endmacro
+%else
+%macro KSYS 0
+    syscall
+%endmacro
+%macro KFD_SIM_EVENT 1
+%endmacro
+%endif
 
 section .rodata
 p_kfd:              db '/dev/kfd',0
@@ -43,6 +82,8 @@ k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
 k_env_render_node:  db 'PLASM_RENDER_NODE=',0
 k_prop_gfx_ver:     db 'gfx_target_version ',0
 k_prop_drm_minor:   db 'drm_render_minor ',0
+p_suf_membank:      db '/mem_banks/0/properties',0
+k_prop_heap_type:   db 'heap_type ',0
 
 section .bss
 align 16
@@ -64,7 +105,7 @@ last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
-_pad0:          resd 1
+kfd_large_bar:  resd 1          ; 1 = heap_type FB_PUBLIC: all VRAM is CPU-visible
 
 h_ring:         resq 1
 h_eop:          resq 1
@@ -80,6 +121,7 @@ path_buf:       resb 128
 render_path_buf:resb 128
 props_buf:      resb 4096
 env_buf:        resb 8192
+kfd_hdp_ptr:    resq 1          ; HDP_MEM_FLUSH_CNTL mapping (0 = none)
 
 section .text
 global kfd_init
@@ -91,6 +133,11 @@ global kfd_sync
 global kfd_fini
 global kfd_print_str
 global kfd_print_hex64
+global kfd_hdp_flush
+global kfd_pgm_cache_reset
+global kfd_cache_flush
+global kfd_hdp_ptr
+global kfd_large_bar
 
 ; ----------------------------------------------------------------------------
 ; Minimal zero-libc print helpers
@@ -107,7 +154,7 @@ kfd_print_str:
     mov rsi,rdi
     mov edi,1
     mov eax,SYS_write
-    syscall
+    KSYS
     pop rdi
     ret
 
@@ -159,7 +206,7 @@ kfd_read_file:
     mov edx,O_RDONLY
     xor r10d,r10d
     mov eax,SYS_openat
-    syscall
+    KSYS
     test rax,rax
     js .err
     mov r12,rax                 ; fd
@@ -171,7 +218,7 @@ kfd_read_file:
     mov rdi,r12
     lea rsi,[r13 + r15]
     mov eax,SYS_read
-    syscall
+    KSYS
     test rax,rax
     jle .rd_done
     add r15,rax
@@ -180,7 +227,7 @@ kfd_read_file:
     mov byte [r13 + r15],0
     mov rdi,r12
     mov eax,SYS_close
-    syscall
+    KSYS
     mov rax,r15
     jmp .out
 .err:
@@ -336,7 +383,7 @@ kfd_alloc_at:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
     mov eax,SYS_ioctl
-    syscall
+    KSYS
     test rax,rax
     js .err
 
@@ -353,7 +400,7 @@ kfd_alloc_at:
     mov r10d,MAP_SHARED | MAP_FIXED
     mov r8d,[fd_drm]
     mov eax,SYS_mmap
-    syscall
+    KSYS
     cmp rax,r12
     jne .mmap_err
 
@@ -369,7 +416,7 @@ kfd_alloc_at:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_MAP_MEMORY_TO_GPU
     mov eax,SYS_ioctl
-    syscall
+    KSYS
     test rax,rax
     js .err
 
@@ -396,7 +443,7 @@ kfd_init:
     push r13
     push r14
     push r15
-    sub rsp,32
+    sub rsp,48
     ; Stack locals:
     ;   [rsp+0]  qword env_len
     ;   [rsp+8]  dword node_end
@@ -404,6 +451,8 @@ kfd_init:
     ;   [rsp+16] dword found_minor
     ;   [rsp+20] dword fallback_gpu_id
     ;   [rsp+24] dword fallback_minor
+    ;   [rsp+28] dword found_node
+    ;   [rsp+32] dword fallback_node
 
     ; 1. Read /proc/self/environ for optional PLASM_KFD_NODE / PLASM_RENDER_NODE
     lea rdi,[p_environ]
@@ -496,12 +545,14 @@ kfd_init:
     jne .save_fallback
     mov [rsp+12],r13d           ; found_gpu_id
     mov [rsp+16],r14d           ; found_minor
+    mov [rsp+28],r12d           ; found_node
     jmp .node_done
 .save_fallback:
     cmp dword [rsp+20],0
     jne .node_next
     mov [rsp+20],r13d           ; fallback_gpu_id
     mov [rsp+24],r14d           ; fallback_minor
+    mov [rsp+32],r12d           ; fallback_node
 .node_next:
     inc r12d
     jmp .node_lp
@@ -509,14 +560,18 @@ kfd_init:
 .node_done:
     mov eax,[rsp+12]
     mov r14d,[rsp+16]
+    mov r15d,[rsp+28]
     test eax,eax
     jnz .have_node
     mov eax,[rsp+20]
     mov r14d,[rsp+24]
+    mov r15d,[rsp+32]
     test eax,eax
     jz .e1
 .have_node:
     mov [gpu_id],eax
+    mov edi,r15d
+    call kfd_probe_bar          ; kfd_large_bar: is all VRAM CPU-visible on this node?
 
     ; 2. Open /dev/kfd
     mov edi,AT_FDCWD
@@ -524,7 +579,7 @@ kfd_init:
     mov edx,O_RDWR | O_CLOEXEC
     xor r10d,r10d
     mov eax,SYS_openat
-    syscall
+    KSYS
     test rax,rax
     js .e2
     mov [fd_kfd],eax
@@ -549,10 +604,20 @@ kfd_init:
     mov edx,O_RDWR | O_CLOEXEC
     xor r10d,r10d
     mov eax,SYS_openat
-    syscall
+    KSYS
     test rax,rax
     js .e3
     mov [fd_drm],eax
+
+    ; 3b. Large BAR: the kernel switches this VM to CPU page-table updates in ACQUIRE_VM,
+    ;     and its implicit wait can miss the fence of the initial page-table root clear;
+    ;     queue start then faults now and then. Fence a temporary map and unmap first.
+    ;     Best effort: a kernel without the GEM_VA sync-object output still gets the map and
+    ;     the unmap, only without the wait, and init goes on.
+    cmp dword [kfd_large_bar],0
+    je .vm_ready
+    call kfd_vm_fence
+.vm_ready:
 
     ; 4. AMDKFD_IOC_ACQUIRE_VM
     lea rdx,[ioc_buf]
@@ -563,7 +628,7 @@ kfd_init:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_ACQUIRE_VM
     mov eax,SYS_ioctl
-    syscall
+    KSYS
     test rax,rax
     js .e4
 
@@ -680,7 +745,7 @@ kfd_init:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_CREATE_QUEUE
     mov eax,SYS_ioctl
-    syscall
+    KSYS
     test rax,rax
     js .e10
 
@@ -699,11 +764,14 @@ kfd_init:
     mov r10d,MAP_SHARED
     mov r8d,[fd_kfd]
     mov eax,SYS_mmap
-    syscall
+    KSYS
     test rax,rax
     js .e11
     add rax,r12
     mov [doorbell_ptr],rax
+
+    ; 11b. HDP flush page (optional; kfd_hdp_ptr stays 0 when the kernel does not offer it)
+    call kfd_map_hdp
 
     ; 12. Emit invariant GFX12 SH compute registers ONCE at init
     ;     (SH_COMPUTE_PGM_RSRC3=0x10, TMPRING_SIZE=0, RESTART_X/Y/Z=0,
@@ -775,7 +843,7 @@ kfd_init:
       jmp .ret
 .e12: mov rax,-12
 .ret:
-    add rsp,32
+    add rsp,48
     pop r15
     pop r14
     pop r13
@@ -955,6 +1023,14 @@ kfd_enqueue:
     mov dword [rbx + rbp*4 + 12], r11d
     add ebp,4
 
+    ; COMPUTE_PGM_RSRC3 belongs to the kernel as much as RSRC1/2: take it from the
+    ; descriptor too (0x10 in every blob built with RDNA4_KERNEL_DESC)
+    mov eax,[rdi + 0x2C]        ; compute_pgm_rsrc3
+    mov dword [rbx + rbp*4 +  0], 0xC0017602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC3
+    mov dword [rbx + rbp*4 +  8], eax
+    add ebp,3
+
 .same_pgm:
     ; COMPUTE_USER_DATA_0/1 = kernarg_va (rsi)
     mov dword [rbx + rbp*4 +  0], 0xC0027602
@@ -1005,6 +1081,7 @@ kfd_enqueue:
     mov rax,[doorbell_ptr]
     mov [rax],r10
     sfence
+    KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
 .no_kick:
 
     pop r12
@@ -1025,6 +1102,7 @@ kfd_kick:
     mov rax,[doorbell_ptr]
     mov [rax],r10
     sfence
+    KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
     ret
 
 ; ----------------------------------------------------------------------------
@@ -1092,13 +1170,14 @@ kfd_sync:
     mov rax,[doorbell_ptr]
     mov [rax],r10
     sfence
+    KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
 
     mov rbx,[va_sig]
     mov r13,r10                 ; preserve wptr_val across syscalls
     mov edi,CLOCK_MONOTONIC
     lea rsi,[rsp]               ; &ts_start
     mov eax,SYS_clock_gettime
-    syscall
+    KSYS
     xor r14d,r14d               ; spin counter
 .wait:
     cmp qword [rbx],r12
@@ -1110,7 +1189,7 @@ kfd_sync:
     mov edi,CLOCK_MONOTONIC
     lea rsi,[rsp+16]            ; &ts_now
     mov eax,SYS_clock_gettime
-    syscall
+    KSYS
     mov rax,[rsp+16]            ; ts_now.tv_sec
     sub rax,[rsp]               ; - ts_start.tv_sec
     cmp rax,15
@@ -1121,6 +1200,7 @@ kfd_sync:
     mov rax,[doorbell_ptr]
     mov [rax],r13
     sfence
+    KFD_SIM_EVENT KFD_SIM_EV_DOORBELL
 .spin_pause:
     pause
     jmp .wait
@@ -1135,16 +1215,284 @@ kfd_sync:
     call kfd_print_hex64
     mov rdi,r12
     call kfd_print_hex64
+    call kfd_pgm_cache_reset
     mov rax,-1
     jmp .ret
 .done:
     lfence
     mov dword [queued_disps],0
+    ; The queue is drained: code and descriptors may change before the next batch.
+    ; Forget the cached COMPUTE_PGM_* state, so the next dispatch programs it again.
+    call kfd_pgm_cache_reset
     xor eax,eax
 .ret:
     add rsp,40
     pop r14
     pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_pgm_cache_reset() -> void
+; Forgets which kernel descriptor, LDS size and workgroup size the queue was last
+; programmed with. Clobbers nothing but flags.
+; ----------------------------------------------------------------------------
+kfd_pgm_cache_reset:
+    mov qword [last_desc_va],0
+    mov dword [last_lds_bytes],0xFFFFFFFF
+    mov dword [last_block_x],0
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_cache_flush() -> rax (0 ok, -1 timeout)
+; Queues a system-scope ACQUIRE_MEM (instruction cache, L2, vector and scalar data
+; caches) behind everything already queued and waits for it with kfd_sync. Use it
+; after kernel code changed and before the first dispatch that runs the new code.
+; ----------------------------------------------------------------------------
+kfd_cache_flush:
+    push rbx
+    mov r10,[wptr_val]
+    mov eax,r10d
+    and eax,KFD_RING_MASK_DW
+    cmp eax,(KFD_RING_DWORDS - 64)
+    jbe .ring_ok
+    mov r11d,KFD_RING_DWORDS
+    sub r11d,eax                ; remaining dwords to end of ring
+    add r10,r11
+    mov rbx,[va_ring]
+    lea rbx,[rbx + rax*4]
+.pad_lp:
+    mov dword [rbx],PM4_NOP_1DW
+    add rbx,4
+    dec r11d
+    jnz .pad_lp
+    xor eax,eax
+.ring_ok:
+    mov rbx,[va_ring]
+    lea rbx,[rbx + rax*4]
+    xor ecx,ecx
+    cmp dword [queued_disps],0
+    je .acquire
+    mov dword [rbx + 0], PM4_EVENT_WRITE_CS_FLUSH
+    mov dword [rbx + 4], PM4_CS_PARTIAL_FLUSH_OFFLD
+    mov ecx,2
+.acquire:
+    mov dword [rbx + rcx*4 +  0], PM4_ACQUIRE_MEM_HDR
+    mov dword [rbx + rcx*4 +  4], 0
+    mov dword [rbx + rcx*4 +  8], 0xFFFFFFFF
+    mov dword [rbx + rcx*4 + 12], 0x00FFFFFF
+    mov dword [rbx + rcx*4 + 16], 0
+    mov dword [rbx + rcx*4 + 20], 0
+    mov dword [rbx + rcx*4 + 24], 10
+    mov dword [rbx + rcx*4 + 28], PM4_GCR_SYS_GFX12
+    add ecx,8
+    add r10,rcx
+    mov [wptr_val],r10
+    pop rbx
+    jmp kfd_sync
+
+; ----------------------------------------------------------------------------
+; kfd_hdp_flush() -> void
+; CPU writes to VRAM through the PCI BAR pass the host data path. A write to
+; HDP_MEM_FLUSH_CNTL (offset 0 of the remap page) makes the GPU see them before
+; it runs anything queued afterwards. The register is write-only for us: the
+; Linux driver stopped reading the remapped register back because that read
+; faults on some platforms. mfence puts the write on the bus ahead of every
+; later load and store, and PCIe keeps it ahead of the doorbell write and of
+; reads through the BAR. A no-op when the page is not mapped. Clobbers nothing
+; but flags.
+; ----------------------------------------------------------------------------
+kfd_hdp_flush:
+    push rax
+    sfence
+    mov rax,[kfd_hdp_ptr]
+    test rax,rax
+    jz .r
+    mov dword [rax],1
+    mfence                      ; no posting read (see above)
+    KFD_SIM_EVENT KFD_SIM_EV_HDP
+.r:
+    pop rax
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_map_hdp(): allocate the MMIO remap page (KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP)
+; and mmap it through /dev/kfd. Silent: kfd_hdp_ptr stays 0 on any failure.
+; ----------------------------------------------------------------------------
+kfd_map_hdp:
+    mov qword [kfd_hdp_ptr],0
+    lea rdi,[ioc_buf]
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+    lea rdx,[ioc_buf]
+    mov rax,[gpuvm_base]
+    add rax,KFD_HDP_VA_OFF
+    mov [rdx+0],rax             ; va_addr (GPUVM range; the CPU maps the page elsewhere)
+    mov qword [rdx+8],4096
+    mov eax,[gpu_id]
+    mov [rdx+32],eax
+    mov dword [rdx+36],KFD_MEM_MMIO_REMAP | KFD_MEM_WRITABLE | KFD_MEM_COHERENT
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    KSYS
+    test rax,rax
+    js .none
+    mov r9,[ioc_buf+24]         ; mmap_offset
+    xor edi,edi
+    mov esi,4096
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_SHARED
+    mov r8d,[fd_kfd]
+    mov eax,SYS_mmap
+    KSYS
+    cmp rax,-4096
+    ja .none
+    mov [kfd_hdp_ptr],rax
+.none:
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_probe_bar(edi = topology node): kfd_large_bar = 1 when the node's first
+; memory bank is HSA_HEAPTYPE_FRAME_BUFFER_PUBLIC (all VRAM behind the BAR).
+; Preserves r12..r15.
+; ----------------------------------------------------------------------------
+kfd_probe_bar:
+    push rbx
+    mov ebx,edi
+    mov dword [kfd_large_bar],0
+    lea rdi,[path_buf]
+    lea rsi,[p_kfd_nodes_pfx]
+    call kfd_copy_str
+    mov rdi,rax
+    mov esi,ebx
+    call kfd_fmt_u32
+    mov rdi,rax
+    lea rsi,[p_suf_membank]
+    call kfd_copy_str
+    lea rdi,[path_buf]
+    lea rsi,[props_buf]
+    mov edx,4095
+    call kfd_read_file
+    test rax,rax
+    jle .r
+    lea rdi,[props_buf]
+    lea rsi,[k_prop_heap_type]
+    call kfd_parse_prop_u32
+    cmp rax,KFD_HEAP_FB_PUBLIC
+    jne .r
+    mov dword [kfd_large_bar],1
+.r:
+    pop rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; kfd_vm_fence() -> rax (0 ok, -1 not available)
+; Maps and unmaps one GTT page in the render file's VM, each with an output
+; syncobj, and waits for both: the page-table root is then initialised before
+; AMDKFD_IOC_ACQUIRE_VM. ioc_buf layout: +0 drm_amdgpu_gem_create / gem_va /
+; drm_gem_close, +48 drm_syncobj_create (overlays gem_va.vm_timeline_syncobj_out),
+; +64 drm_syncobj_wait.
+; ----------------------------------------------------------------------------
+kfd_vm_fence:
+    push rbx
+    push r12
+    sub rsp,24                  ; [rsp+0] timespec
+    mov r12,-1
+    lea rbx,[ioc_buf]
+    mov rdi,rbx
+    xor eax,eax
+    mov ecx,13                  ; 104 bytes
+    rep stosq
+
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_SYNCOBJ_CREATE
+    lea rdx,[rbx+48]
+    mov eax,SYS_ioctl
+    KSYS
+    test rax,rax
+    js .out
+
+    mov dword [rbx+0],4096      ; bo_size
+    mov dword [rbx+8],4096      ; alignment
+    mov dword [rbx+16],2        ; AMDGPU_GEM_DOMAIN_GTT
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_GEM_CREATE
+    mov rdx,rbx
+    mov eax,SYS_ioctl
+    KSYS
+    test rax,rax
+    js .drop_syncobj
+
+    ; drm_amdgpu_gem_va: handle (+0) is the object just created
+    mov dword [rbx+4],0
+    mov dword [rbx+8],1         ; operation = AMDGPU_VA_OP_MAP
+    mov dword [rbx+12],2        ; flags = AMDGPU_VM_PAGE_READABLE
+    mov qword [rbx+16],0x10000  ; va_address
+    mov qword [rbx+24],0        ; offset_in_bo
+    mov qword [rbx+32],4096     ; map_size
+    mov qword [rbx+40],0        ; vm_timeline_point
+    mov qword [rbx+56],0        ; no input fences (+48 syncobj out, +52 count 0)
+
+    ; drm_syncobj_wait: one handle, absolute CLOCK_MONOTONIC deadline 15 s from now
+    lea rax,[rbx+48]
+    mov [rbx+64],rax
+    mov edi,CLOCK_MONOTONIC
+    mov rsi,rsp
+    mov eax,SYS_clock_gettime
+    KSYS
+    imul rax,[rsp],1000000000
+    add rax,[rsp+8]
+    mov rcx,15000000000
+    add rax,rcx
+    mov [rbx+72],rax            ; timeout_nsec
+    mov dword [rbx+80],1        ; count_handles
+    mov dword [rbx+84],0        ; flags
+
+    xor r12d,r12d               ; assume success from here on
+.op:
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_GEM_VA
+    mov rdx,rbx
+    mov eax,SYS_ioctl
+    KSYS
+    test rax,rax
+    js .op_failed
+.wait:
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_SYNCOBJ_WAIT
+    lea rdx,[rbx+64]
+    mov eax,SYS_ioctl
+    KSYS
+    cmp rax,-4                  ; EINTR
+    je .wait
+    test rax,rax
+    jns .next_op
+    mov r12,-1                  ; no fence: still unmap below
+.next_op:
+    inc dword [rbx+8]
+    cmp dword [rbx+8],2         ; AMDGPU_VA_OP_UNMAP
+    jbe .op
+    jmp .close
+.op_failed:
+    mov r12,-1
+.close:
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_GEM_CLOSE
+    mov rdx,rbx
+    mov eax,SYS_ioctl
+    KSYS
+.drop_syncobj:
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_SYNCOBJ_DESTROY
+    lea rdx,[rbx+48]
+    mov eax,SYS_ioctl
+    KSYS
+.out:
+    mov rax,r12
+    add rsp,24
     pop r12
     pop rbx
     ret
@@ -1159,12 +1507,12 @@ kfd_fini:
     mov edi,[fd_kfd]
     mov esi,AMDKFD_IOC_DESTROY_QUEUE
     mov eax,SYS_ioctl
-    syscall
+    KSYS
 
     mov edi,[fd_drm]
     mov eax,SYS_close
-    syscall
+    KSYS
     mov edi,[fd_kfd]
     mov eax,SYS_close
-    syscall
+    KSYS
     ret
