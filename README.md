@@ -49,7 +49,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full technical breakdow
 
 ```text
 plasm/
-├── Makefile                    # make verify | test-cpu | gfx1151 | clean (no GPU needed)
+├── Makefile                    # make verify | test-cpu | gfx1151 | gfx1100 | gfx1103 | clean (no GPU needed)
 ├── toolchain/
 │   ├── isa/                    # Pure NASM ISA macros (rdna4_gfx12.inc, gfx1250_strict.inc, cdna4_gfx950.inc)
 │   └── verify/                 # Disassembler/static verifiers (amdgpu.py, cdna4_verify.py)
@@ -69,12 +69,14 @@ plasm/
 │   │   ├── tests/              # smoke/ (/dev/kfd smoke test), tok/ (tokenizer parity)
 │   │   └── bench/dflash-fp4/   # FP4 cosine evaluation tools
 │   ├── gfx1250/                # MI455X: runtime/ (+ multi-GPU), engines/ (muse_spark, ergo, glm53_*, kimi_k3, minimax_m31), tests/smoke/, tools/
-│   └── gfx1151/                # Strix Halo (RDNA 3.5)
-│       ├── runtime/            # Raw /dev/kfd + PM4 compute queue driver (kfd.asm)
-│       ├── engines/qwen4ctx/   # QSA long-context, chunked-prefill & WMMA GEMM kernels
-│       ├── translate/          # gfx1201 -> gfx1151 source-to-source ISA kernel translator
-│       ├── tests/              # qwen4ctx/, p1/, p3/, ctx/ CPU and GPU verification
-│       └── tools/              # mkblob.py, build_qwen4.sh, serve/ (OpenAI HTTP front)
+│   ├── gfx1100/                # RX 7900 XTX class (RDNA3 dGPU): gfx1201→gfx11.0 translator, qwen4ctx, runtime, tests, tools
+│   ├── gfx1151/                # Strix Halo (RDNA 3.5)
+│   │   ├── runtime/            # Raw /dev/kfd + PM4 compute queue driver (kfd.asm)
+│   │   ├── engines/qwen4ctx/   # QSA long-context, chunked-prefill & WMMA GEMM kernels
+│   │   ├── translate/          # gfx1201 -> gfx1151 source-to-source ISA kernel translator
+│   │   ├── tests/              # qwen4ctx/, p1/, p3/, ctx/ CPU and GPU verification
+│   │   └── tools/              # mkblob.py, build_qwen4.sh, serve/ (OpenAI HTTP front)
+│   └── gfx1103/                # Radeon 780M (RDNA3 APU): fork of gfx1100, GTT-only 12-CU platform
 ├── serving/                    # Arch- & model-agnostic zero-libc serving core (http_epoll, paged_kv, radix_tree, scheduler, OpenAI HTTP/SSE)
 ├── baremetal/
 │   ├── efi/                    # Clean-room AMD-only PIC PE32+ UEFI scaffold (entry, pci_acpi, runtime, console, state)
@@ -96,7 +98,8 @@ make -j verify   # assemble & statically verify every kernel, link & check every
 make test-cpu    # CPU tests: serving, GPUVM unit test, gfx1151 QSA reference checks
 ```
 Needs NASM >= 3.0, GNU binutils, gcc >= 14 and python3 with numpy, plus ROCm LLVM
-for gfx950, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default).
+for gfx950, gfx1100, gfx1103, gfx1151 and gfx1250 (`LLVM=/opt/rocm/llvm/bin`, the default;
+for gfx1103 a ready build/test image is in `arch/gfx1103/tools/docker/`).
 
 ### Bare-Metal UEFI (`BOOTX64_QWEN4_DFLASH2.EFI` & `BOOTX64_QWEN4.EFI`)
 ```bash
@@ -121,6 +124,12 @@ cd arch/gfx1201/engines/qwen4-exl3 && make -f Makefile_exl3 -j all cpu verify
 ### AMD Strix Halo (`gfx1151`, RDNA 3.5)
 The Qwen4-35B-A3B engine also runs on the Radeon 8060S iGPU, with context up to 1,048,576 tokens, chunked
 prefill and an OpenAI-style serve mode. It is a separate, opt-in build; see [arch/gfx1151/README.md](arch/gfx1151/README.md).
+
+### AMD Phoenix (`gfx1103`, RDNA 3 APU — Radeon 760M / 780M)
+The same engine runs on the RDNA3 iGPU of Ryzen 7040/8040 (`gfx1103`, GC 11.0.3): the gfx11.0 ISA and WMMA
+are identical to `gfx1100`, the platform is a GTT-only 12-CU APU. `arch/gfx1103` is a fork of `arch/gfx1100`
+with a four-target identical-decode gate; build and test in Docker, no ROCm on the host; see
+[arch/gfx1103/README.md](arch/gfx1103/README.md).
 
 ---
 
