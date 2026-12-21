@@ -3,7 +3,7 @@ NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/t
 BUILD := build
 MAX_SEQ ?= 32768
 MAX_SLOTS ?= 16
-DF_B ?= 24
+DF_B ?= 16
 OBJDUMP ?= $(if $(wildcard /opt/rocm/llvm/bin/llvm-objdump),/opt/rocm/llvm/bin/llvm-objdump,$(if $(wildcard /usr/lib/llvm-21/bin/llvm-objdump),/usr/lib/llvm-21/bin/llvm-objdump,$(shell command -v llvm-objdump-21 || command -v llvm-objdump)))
 
 KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \

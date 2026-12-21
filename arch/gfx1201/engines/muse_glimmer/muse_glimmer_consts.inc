@@ -144,7 +144,7 @@ endstruc
 %define DF_N_LAYER          5
 %define DF_MAX_B            64
 %ifndef DF_B
-%define DF_B                24
+%define DF_B                16
 %endif
 %if DF_B < 2 || DF_B > DF_MAX_B
 %fatal "DF_B must be in [2, DF_MAX_B (64)]"
