@@ -90,42 +90,53 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      20, 4, 22
     R4_S_ADD_CO_CI_U32   21, 5, R_IMM(0)
 
-    ; --- Pass 1: count all 64 local experts ---
-    R4_S_MOV_B32         4, 20
-    R4_S_MOV_B32         5, 21
-    R4_V_MOV_B32_E32     1,  R_IMM(0)
-    R4_V_MOV_B32_E32     11, R_IMM(0)
+    ; --- Pass 1: this wave's count of each local expert over its token chunk ---
+    ; Vector loads (one token's 8 ids a lane, 32 tokens a round) + LDS atomics into the wave's
+    ; 64 counters at [wave * 256 + e * 4] (the layout the reduction below reads). Was one
+    ; s_load_b256 per token, 4 tokens a round trip: 32 serial scalar-cache round trips a wave
+    ; at M = 1024 (~27 us a call in the engine, 12-21).
+    R4_S_LSHL_B32        22, 16, R_IMM(8)           ; s22 = wave * 256
+    R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12
+    R4_V_ADD_NC_U32_E32  15, 22, 14                 ; v15 = wave * 256 + lane * 4
+    R4_V_MOV_B32_E32     1, R_IMM(0)
+    R4_V_MOV_B32_E32     6, R_IMM(1)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    R4_DS_STORE_B32      15, 1, 0
+    R4_DS_STORE_B32      15, 1, 128
     R4_S_MOV_B32         24, 18
-    R4_S_MOV_B32_LIT     30, 128
-.p1_lp4:
-    R4_S_ADD_CO_U32      23, 24, R_IMM(4)
-    R4_S_CMP_GE_U32      19, 23
-    R4_S_CBRANCH_SCC0    .p1_lp1
-    R4_S_LOAD_B256       32, 4, 0
-    R4_S_LOAD_B256       40, 4, 32
-    R4_S_LOAD_B256       48, 4, 64
-    R4_S_LOAD_B256       56, 4, 96
-    R4_S_ADD_CO_U32      4, 4, 30
-    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_WAIT_KMCNT      0
-    P1_COUNT_TOK_64      32
-    P1_COUNT_TOK_64      40
-    P1_COUNT_TOK_64      48
-    P1_COUNT_TOK_64      56
-    R4_S_ADD_CO_U32      24, 24, R_IMM(4)
-    R4_S_BRANCH          .p1_lp4
-
-.p1_lp1:
+.p1_lp:
     R4_S_CMP_LT_U32      24, 19
     R4_S_CBRANCH_SCC0    .p1_done
-    R4_S_LOAD_B256       32, 4, 0
-    R4_S_ADD_CO_U32      4, 4, R_IMM(32)
-    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
-    R4_S_WAIT_KMCNT      0
-    P1_COUNT_TOK_64      32
-    R4_S_ADD_CO_U32      24, 24, R_IMM(1)
-    R4_S_BRANCH          .p1_lp1
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
+    R4_V_ADD_NC_U32_E32  2, 24, 12                  ; m = s24 + lane
+    R4_V_CMP_GT_U32_E32  19, 2                      ; m < m_end
+    R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
+    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 2             ; m * 32
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    R4_GLOBAL_LOAD_B128  16, 3, 64, 0
+    R4_GLOBAL_LOAD_B128  20, 3, 64, 16
+    R4_S_WAIT_LOADCNT    0
+    %assign _k 0
+    %rep 8
+    R4_V_CMP_GT_U32_E32  R_IMM(64), (16 + _k)       ; local id (-1 = another rank's expert)
+    R4_S_AND_SAVEEXEC_B32 31, S_VCC_LO
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
+    R4_V_LSHLREV_B32_E32 4, R_IMM(2), (16 + _k)
+    R4_V_ADD_NC_U32_E32  4, 22, 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
+    dd 0xD8000000                                   ; ds_add_u32 v4, v6
+    dd ((6 << 8) | 4)
+    R4_S_MOV_B32         S_EXEC_LO, 31
+    %assign _k _k + 1
+    %endrep
+    R4_S_MOV_B32         S_EXEC_LO, 28
+    R4_S_ADD_CO_U32      24, 24, R_IMM(32)
+    R4_S_BRANCH          .p1_lp
 .p1_done:
+    R4_S_WAIT_DSCNT      0
+    R4_DS_LOAD_B32       1, 15, 0                   ; v1 = count of expert lane, v11 = of lane + 32
+    R4_DS_LOAD_B32       11, 15, 128
+    R4_S_WAIT_DSCNT      0
 
     R4_S_LSHL_B32        22, 16, R_IMM(8)
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12
