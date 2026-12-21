@@ -197,11 +197,25 @@ amd_gc1_r:
 ;     once the fence cell reaches the number, everything below the position was read.
 ;   * if that is not enough, the writer queues a fence of its own behind everything
 ;     (amd_m2_ring_reclaim), kicks, and waits for it, M2_RING_WAIT_MS at most.
-; If the GPU does not answer, nothing is written and the append fails with -1; the
-; next ones fail at once until that fence arrives.
+; If the GPU does not answer, nothing is written and the append fails with -1.
+;
+; Lost packets. A packet that was refused is missing from its batch, and a batch is
+; judged by the fence that ends it, which is appended here like every other packet.
+; So the refusal is latched (amd_m2_batch_err): from then on every append fails at
+; once and writes nothing, the fence of the batch included, also when the GPU has
+; caught up and the writer's own fence has arrived. Nothing is queued behind a hole,
+; and no fence can turn the batch into a success: amd_m2_submit and
+; amd_m2_fence_kick_wait fail with the append. The latch is not cleared by any of
+; them. The owner of the queue ends the lost batch with amd_m2_batch_reset, once it
+; has taken note of the failure and the ring is drained.
 ; Preserves every register except rax, rdx and rsi (advanced past the dwords).
 ; ----------------------------------------------------------------------------
+amd_m2_ring_refused:
+    mov eax,-1
+    ret
 amd_m2_ring_append:
+    cmp dword [amd_m2_batch_err],0
+    jne amd_m2_ring_refused     ; the batch lost a packet: nothing more goes in
     mov edx,M2_RING_RESERVE
 ; amd_m2_ring_put(rsi, ecx, edx = dwords to keep free behind the packet) -> eax
 ; edx = 0 is for the reclaiming fence itself: it may use the reserve, and it does not reclaim.
@@ -253,6 +267,10 @@ amd_m2_ring_put:
     test eax,eax
     jz .again
 .full:
+    test ebp,ebp
+    jz .refused                 ; the reclaiming fence: the append it was to make room for reports
+    mov dword [amd_m2_batch_err],1      ; a packet of the batch is not in the ring
+.refused:
     mov eax,-1
     jmp .out
 
@@ -429,6 +447,43 @@ amd_m2_ring_reclaim:
     ret
 
 ; ----------------------------------------------------------------------------
+; amd_m2_batch_reset() -> eax (0 the ring takes packets again, -1 not yet)
+; Ends a batch that lost a packet to a full ring (amd_m2_batch_err, see
+; amd_m2_ring_append). For the owner of the queue, once it has taken note of the
+; failure. It only succeeds when nothing queued is unread: the fence the ring writer
+; put behind everything it had queued has arrived (it was the last packet to go in),
+; so the next batch starts on an empty ring. It looks and does not wait. Otherwise
+; -1, and the latch stays. Clobbers rax, rdx.
+; ----------------------------------------------------------------------------
+amd_m2_batch_reset:
+    cmp dword [amd_m2_batch_err],0
+    je .clear
+    mov rax,[amd_m2_force_seq]
+    test rax,rax
+    jz .floor
+    mov rdx,[gpu_bar0]
+    cmp [rdx+M2_VRAM_FENCE_OFF],rax
+    jb .unread
+    mov rax,[amd_m2_force_wptr]         ; as in amd_m2_ring_reclaim: everything below that fence was read
+    cmp rax,[amd_m2_rfloor]
+    jbe .kept
+    mov [amd_m2_rfloor],rax
+.kept:
+    mov qword [amd_m2_force_seq],0
+    mov dword [amd_m2_ring_dead],0
+.floor:
+    mov rax,[amd_m2_wptr]
+    cmp rax,[amd_m2_rfloor]
+    jne .unread
+    mov dword [amd_m2_batch_err],0
+.clear:
+    xor eax,eax
+    ret
+.unread:
+    mov eax,-1
+    ret
+
+; ----------------------------------------------------------------------------
 ; amd_m2_ring_kick() - Flush HDP + update WPTR MMIO & Doorbell BAR2
 ; ----------------------------------------------------------------------------
 amd_m2_ring_kick:
@@ -465,7 +520,8 @@ amd_m2_ring_kick:
     pop r12
     ret
 
-; amd_m2_submit(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended and kicked, -1 ring full)
+; amd_m2_submit(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended and kicked, -1 not appended:
+; the ring is full, or the batch lost a packet before)
 amd_m2_submit:
     call amd_m2_ring_append
     test eax,eax
@@ -622,8 +678,9 @@ amd_m2_queue_dispatch:
     pop rbx
     ret
 
-; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout, or the ring is full and the
-; GPU does not consume it: then there is no fence to wait for)
+; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout, or the fence was not queued: the
+; ring is full and the GPU does not consume it, or the batch lost a packet before. Then there is no
+; fence to wait for, and the batch has failed)
 ; Increments amd_m2_fence_seq, appends RELEASE_MEM, kicks ring, polls fence!
 amd_m2_fence_kick_wait:
     push rbx
@@ -862,6 +919,7 @@ amd_m2_activate_hqd:
     mov qword [amd_m2_force_seq],0
     mov qword [amd_m2_force_wptr],0
     mov dword [amd_m2_ring_dead],0
+    mov dword [amd_m2_batch_err],0
 
     ; Populate v12_compute_mqd in VRAM
     lea rbx,[r12+M2_VRAM_MQD_OFF]

@@ -6,6 +6,8 @@
 ;
 ;   flush writes   sfence + HDP flush (kfd_hdp_flush; a no-op for system memory)
 ;   drain          kfd_sync: RELEASE_MEM fence behind everything queued
+;   sync           the same for the dispatch side, which also ends a batch that lost a dispatch
+;                  (kfd_batch_reset) once the core has the failure to report
 ;   invalidate     kfd_pgm_cache_reset: forget the cached COMPUTE_PGM_* state
 ;   flush icache   kfd_cache_flush: fenced system-scope ACQUIRE_MEM (instruction, L1, L2,
 ;                  metadata, vector and scalar data caches)
@@ -44,6 +46,7 @@ default rel
 extern kfd_alloc
 extern kfd_enqueue
 extern kfd_sync
+extern kfd_batch_reset
 extern kfd_hdp_flush
 extern kfd_hdp_ptr
 extern kfd_pgm_cache_reset
@@ -66,17 +69,36 @@ kfd_hs_backend:
     HSB_OP kfd_hs_backend, kfd_hs_flush_icache
     dq 0                                    ; rebind: this runtime bakes no command streams
     HSB_OP kfd_hs_backend, kfd_hs_enqueue
-    HSB_OP kfd_hs_backend, kfd_hs_drain     ; sync
+    HSB_OP kfd_hs_backend, kfd_hs_sync
     dq 0                                    ; protect: access rights are fixed when the region is allocated
 
-; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes) and leaves
-; by a jump, so the runtime routine is entered in the same state: no misaligned nested call.
+; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes). All but sync
+; leave by a jump, so the runtime routine is entered in the same state: no misaligned nested call.
+; Sync makes two calls and re-aligns the stack for them.
 kfd_hs_flush_writes:
     sfence
     jmp kfd_hdp_flush
 
+; drain (control plane): fails while its fence does not arrive, and for as long as the queue holds a
+; batch that lost a dispatch to a full ring. It does not end that batch: nothing is published over it.
 kfd_hs_drain:
     jmp kfd_sync
+
+; sync (dispatch side, hs_sync). kfd_enqueue refused a dispatch of this batch when the ring was full and
+; the GPU did not consume it (-1: the core's HS_E_NOROOM); from then on the runtime queues nothing more
+; and kfd_sync fails, with its fence in or not. The core reports that failure to the caller of hs_sync
+; (HS_E_DRAIN), who owns the batch, and with that report the batch is over: kfd_batch_reset hands the
+; queue back, which it does only once everything that was queued has been executed.
+kfd_hs_sync:
+    sub rsp,8
+    call kfd_sync
+    test rax,rax
+    jns .out
+    call kfd_batch_reset
+    mov rax,-1
+.out:
+    add rsp,8
+    ret
 
 kfd_hs_invalidate:
     jmp kfd_pgm_cache_reset
@@ -85,7 +107,8 @@ kfd_hs_flush_icache:
     jmp kfd_cache_flush
 
 ; (rdi=backend ctx, rsi=launch record, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier)
-;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue: ring full, the GPU does not consume it)
+;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue: ring full and the GPU does not consume it, or
+;      a dispatch of this batch was refused before and hs_sync has not ended the batch yet)
 kfd_hs_enqueue:
     mov rdi,[rsi+HSE_BUNDLE_VA]             ; kernel descriptor == bundle
     mov eax,[rsi+HSE_WG_SIZE]

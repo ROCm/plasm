@@ -11,11 +11,13 @@
 ;   kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
 ;   kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
 ;               edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
-;               -> rax (0 queued, -1 nothing queued: ring full and the GPU does not consume it)
+;               -> rax (0 queued, -1 nothing queued: ring full and the GPU does not consume it,
+;                       or the batch already lost a dispatch that way)
 ;   kfd_kick() -> void
-;   kfd_sync() -> rax (0 ok, -1 timeout)
+;   kfd_sync() -> rax (0 ok, -1 timeout, or the batch lost a dispatch)
 ;   kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
-;                edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout)
+;                edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout or not queued)
+;   kfd_batch_reset() -> rax (0 the queue is drained and takes dispatches again, -1 not drained)
 ;   kfd_fini() -> void
 ;   kfd_print_str(rdi = zstr) -> void
 ;   kfd_print_hex64(rdi = val) -> void
@@ -25,7 +27,7 @@
 ;                                      (no-op when kfd_hdp_ptr is 0); preserves all registers
 ;   kfd_pgm_cache_reset() -> void      forget the cached COMPUTE_PGM_* / NUM_THREAD_X state, so
 ;                                      the next kfd_enqueue programs them again from its descriptor
-;   kfd_cache_flush() -> rax (0 ok, -1 timeout)
+;   kfd_cache_flush() -> rax (0 ok, -1 timeout, ring full, or the batch lost a dispatch)
 ;                                      system-scope ACQUIRE_MEM (instruction cache + L2 invalidate),
 ;                                      fenced: complete when the call returns
 ;   kfd_hdp_ptr (qword), kfd_large_bar (dword, 1 = all VRAM is CPU-visible)
@@ -48,6 +50,20 @@
 ; free afterwards. If the GPU does not answer, nothing is written and the call
 ; fails. The read-pointer report at va_ptrs+0x40 is not used to grant space: it
 ; is written by firmware in blocks and lags, a completed fence is exact.
+;
+; Lost dispatches. A group that was refused is missing from its batch, and most
+; callers queue a whole batch without looking at the status of each kfd_enqueue:
+; they decide on the kfd_sync that ends it. So the refusal is latched (batch_err)
+; where it is decided, in kfd_ring_reclaim. While the latch is set
+;   * kfd_enqueue and kfd_cache_flush return -1 at once and write nothing, also
+;     when the GPU has caught up and the fence that was to reclaim the ring has
+;     arrived: nothing is queued behind a hole;
+;   * kfd_sync still fences and waits, so that what was queued is drained, and
+;     returns -1 also when that fence arrives; kfd_dispatch returns -1.
+; No call clears the latch by itself: a batch that lost a dispatch cannot end in
+; success, however often it is synced. Its owner ends it with kfd_batch_reset,
+; which clears the latch only once a fence has proved everything queued to be
+; executed (kfd_sync's fence came back and nothing was written since).
 ; ============================================================================
 
 bits 64
@@ -122,6 +138,7 @@ extern kfd_sim_syscall
 %define KFD_ENTRY_CACHE_FLUSH   8
 %define KFD_ENTRY_HDP_FLUSH     9
 %define KFD_ENTRY_FINI          10
+%define KFD_ENTRY_BATCH_RESET   11
 
 section .rodata
 p_kfd:              db '/dev/kfd',0
@@ -161,7 +178,8 @@ last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
 kfd_large_bar:  resd 1          ; 1 = heap_type FB_PUBLIC: all VRAM is CPU-visible
 ring_stalled:   resd 1          ; 1 = the last fence timed out: a full ring fails at once, without waiting again
-                resd 3          ; (the block stays a multiple of 16 bytes)
+batch_err:      resd 1          ; 1 = a group was refused by a full ring: the batch lost it (kfd_batch_reset)
+                resd 2          ; (the block stays a multiple of 16 bytes)
 
 h_ring:         resq 1
 h_eop:          resq 1
@@ -192,6 +210,7 @@ global kfd_print_hex64
 global kfd_hdp_flush
 global kfd_pgm_cache_reset
 global kfd_cache_flush
+global kfd_batch_reset
 global kfd_hdp_ptr
 global kfd_large_bar
 
@@ -770,6 +789,7 @@ kfd_init:
     mov qword [fence_wptr],0
     mov qword [fence_seq],0
     mov dword [ring_stalled],0
+    mov dword [batch_err],0
     mov qword [last_desc_va],0
     mov dword [last_lds_bytes],0xFFFFFFFF
     mov dword [last_block_x],0
@@ -967,6 +987,8 @@ kfd_alloc:
 ; kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
 ;              edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout)
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
+; -1 without a wait when the dispatch was not queued: the ring is full and the GPU does not
+; consume it, or the batch lost a dispatch before (see "Lost dispatches" at the head of this file).
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
     KFD_ENTRY KFD_ENTRY_DISPATCH
@@ -1032,6 +1054,8 @@ kfd_ring_take:
 ; Bounded backpressure for a full ring: a fence behind everything queued, and a wait
 ; for it (kfd_sync: 15 s at most). After a timeout the ring counts as stalled: later
 ; calls only look whether that fence has arrived meanwhile and otherwise fail at once.
+; -1 means the group of the caller is refused: the batch has lost it, and batch_err is
+; set for kfd_enqueue, kfd_cache_flush and kfd_sync to see until kfd_batch_reset.
 ; Preserves rdi, rsi, rcx, r8, r9 (the arguments of kfd_enqueue) and rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_ring_reclaim:
@@ -1045,8 +1069,7 @@ kfd_ring_reclaim:
     mov rax,[va_sig]
     mov rax,[rax]
     cmp rax,[fence_seq]
-    mov rax,-1
-    jb .out                             ; still not there
+    jb .lost                            ; still not there
     ; The fence came in: everything in front of it was read. Groups queued behind it meanwhile
     ; are not proved finished, so the batch state (queued_disps, the SH register cache) stays
     ; as it is: the next dispatch keeps the barrier its caller asked for.
@@ -1057,6 +1080,11 @@ kfd_ring_reclaim:
     jmp .out
 .fence:
     call kfd_sync
+    test rax,rax
+    jz .out
+.lost:
+    mov dword [batch_err],1             ; the group is not queued: its batch cannot succeed any more
+    mov rax,-1
 .out:
     pop r9
     pop r8
@@ -1076,11 +1104,15 @@ kfd_ring_reclaim:
 ;     2 = SYS   (CS_PARTIAL_FLUSH + ACQUIRE_MEM PM4_GCR_SYS_GFX12: L2, metadata, L1, vector,
 ;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
 ; -1: the ring is full and a fence behind everything queued did not come back within
-; kfd_sync's timeout. Nothing was written; packets that are queued are untouched.
+; kfd_sync's timeout. Nothing was written; packets that are queued are untouched. The
+; batch has lost this dispatch: every later kfd_enqueue is refused the same way, at once,
+; and its kfd_sync fails, until kfd_batch_reset (see "Lost dispatches").
 ; Preserves rbx, rbp, r12..r15.
 ; ----------------------------------------------------------------------------
 kfd_enqueue:
     KFD_ENTRY KFD_ENTRY_ENQUEUE
+    cmp dword [batch_err],0
+    jne kfd_refused             ; nothing is queued behind a dispatch that was refused
     push rbx
     push rbp
     push r12
@@ -1239,6 +1271,11 @@ kfd_enqueue:
     pop rbx
     ret
 
+; kfd_enqueue and kfd_cache_flush leave here while the batch has lost a dispatch (batch_err)
+kfd_refused:
+    mov rax,-1
+    ret
+
 ; ----------------------------------------------------------------------------
 ; kfd_kick() -> void
 ; Publishes wptr_val (dwords) and rings BAR2 doorbell without waiting.
@@ -1257,11 +1294,14 @@ kfd_kick:
     ret
 
 ; ----------------------------------------------------------------------------
-; kfd_sync() -> rax (0 ok, -1 timeout)
+; kfd_sync() -> rax (0 ok, -1 timeout, or the batch lost a dispatch)
 ; Appends CS_PARTIAL_FLUSH + RELEASE_MEM (64-bit monotonic fence_seq write to
 ; va_sig in coherent GTT), publishes wptr & rings BAR2 doorbell, spins until
 ; [va_sig] >= fence_seq, and resets queued_disps = 0. When the fence arrives,
 ; every dword in front of it was read: ring_floor moves up to it.
+; A batch that lost a dispatch to a full ring (batch_err) is drained the same way,
+; and the call returns -1 also when its fence arrives: what the batch was to compute
+; is not there. That stays so for every later call, until kfd_batch_reset.
 ; ----------------------------------------------------------------------------
 kfd_sync:
     KFD_ENTRY KFD_ENTRY_SYNC
@@ -1375,6 +1415,9 @@ kfd_sync:
     ; Forget the cached COMPUTE_PGM_* state, so the next dispatch programs it again.
     call kfd_pgm_cache_reset
     xor eax,eax
+    cmp dword [batch_err],0
+    je .ret
+    mov rax,-1                  ; drained, but a dispatch of this batch was refused: not a success
 .ret:
     add rsp,40
     pop r14
@@ -1396,14 +1439,16 @@ kfd_pgm_cache_reset:
     ret
 
 ; ----------------------------------------------------------------------------
-; kfd_cache_flush() -> rax (0 ok, -1 timeout)
+; kfd_cache_flush() -> rax (0 ok, -1 timeout, ring full, or the batch lost a dispatch)
 ; Queues a system-scope ACQUIRE_MEM (PM4_GCR_SYS_GFX12: instruction, L1, L2, metadata,
 ; vector and scalar data caches) behind everything already queued and waits for it
 ; with kfd_sync. Use it after kernel code changed and before the first dispatch that
-; runs the new code.
+; runs the new code. Like a dispatch, it is not queued into a batch that lost one.
 ; ----------------------------------------------------------------------------
 kfd_cache_flush:
     KFD_ENTRY KFD_ENTRY_CACHE_FLUSH
+    cmp dword [batch_err],0
+    jne kfd_refused
     push rbx
 .take:
     mov edx,KFD_RING_RESERVE
@@ -1436,6 +1481,28 @@ kfd_cache_flush:
     mov [wptr_val],r10
     pop rbx
     jmp kfd_sync
+
+; ----------------------------------------------------------------------------
+; kfd_batch_reset() -> rax (0 the queue takes dispatches again, -1 not yet)
+; Ends a batch that lost a dispatch to a full ring (batch_err, see "Lost dispatches" at
+; the head of this file). For the owner of the queue, once it has taken note of the
+; failure: no call of this file does it on the caller's behalf. It only succeeds on a
+; drained queue: a kfd_sync whose fence arrived, and nothing written since. Then nothing
+; of the failed batch is left in the ring and the next batch starts like any other
+; (queued_disps is 0: its first dispatch gets the system acquire). Otherwise -1, and the
+; latch stays: kfd_sync first. Clobbers nothing but rax and flags.
+; ----------------------------------------------------------------------------
+kfd_batch_reset:
+    KFD_ENTRY KFD_ENTRY_BATCH_RESET
+    mov rax,[wptr_val]
+    cmp rax,[ring_floor]
+    jne .unread
+    mov dword [batch_err],0
+    xor eax,eax
+    ret
+.unread:
+    mov rax,-1
+    ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_hdp_flush() -> void

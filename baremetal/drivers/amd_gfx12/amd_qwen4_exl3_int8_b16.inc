@@ -1634,6 +1634,27 @@ q4_tok_print:
 ; 4. Direct MEC HQD Batched PM4 Dispatch + EXL3-INT8 / GEMV / HC Helpers
 ; ============================================================================
 
+; q4_ring_put(rsi = PM4 dwords, ecx = count) and q4_ring_submit (the same, and kick): amd_m2_ring_append
+; and amd_m2_submit for this engine. The ring refuses a packet when it is full and the GPU does not
+; consume it (amd_m2.inc): the packet is then not queued, and nothing may be built on it - no dispatch
+; count, no register cache, no fence behind the hole whose arrival would pass the batch off as complete.
+; So a refused packet ends the run, like a fence that does not arrive: they do not return then.
+; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
+q4_ring_put:
+    call amd_m2_ring_append
+    test eax,eax
+    jnz q4_ring_lost
+    ret
+q4_ring_submit:
+    call amd_m2_submit
+    test eax,eax
+    jnz q4_ring_lost
+    ret
+q4_ring_lost:
+    mov edi,[q4_queued_disps]
+    or edi,0xE0FE0000
+    jmp q4_fatal
+
 q4_flush_ring:
     cmp dword [q4_queued_disps],0
     je .ret
@@ -1671,7 +1692,7 @@ q4_flush_ring:
 
     mov rsi,rdi
     mov ecx,10
-    call amd_m2_submit
+    call q4_ring_submit                 ; (a fence that is not queued is not polled for)
 
     mov rbx,[gpu_bar0]
     add rbx,M2_VRAM_FENCE_OFF
@@ -1818,7 +1839,7 @@ q4_init_sh_state:
 
     mov rsi,rbx
     mov ecx,ebp
-    call amd_m2_ring_append
+    call q4_ring_put
     pop rbp
     pop rbx
     ret
@@ -1857,7 +1878,6 @@ q4_dispatch_b:
 .no_bar:
     cmp edi,[q4_last_kid]
     je .same_kid
-    mov [q4_last_kid],edi
     mov eax,edi
     shl rax,4
     lea r10,[q4_k_meta]
@@ -1895,7 +1915,6 @@ q4_dispatch_b:
 
     cmp ecx,[q4_last_block_x]
     je .same_bx
-    mov [q4_last_block_x],ecx
     Q4_DW 0xC0017602
     Q4_DW SH_COMPUTE_NUM_THREAD_X
     mov [rbx + rbp*4], ecx
@@ -1910,9 +1929,16 @@ q4_dispatch_b:
 
     cmp dword [q4_ib_rec_mode],0
     jne .ib_append
+    ; Nothing of this dispatch is committed before its packet is in the ring (q4_ring_put does not
+    ; return for a packet the ring refuses): only then is the queue programmed with this kernel and
+    ; workgroup size (q4_last_kid, q4_last_block_x), and the dispatch counted (q4_queued_disps).
     mov rsi,rbx
+    push rcx                            ; block_x
     mov ecx,ebp
-    call amd_m2_ring_append
+    call q4_ring_put
+    pop rax
+    mov [q4_last_block_x],eax
+    mov [q4_last_kid],edi
     inc dword [q4_queued_disps]
     mov eax,[q4_queued_disps]
     and eax,31
@@ -1921,6 +1947,9 @@ q4_dispatch_b:
     call amd_m2_ring_kick
     jmp .disp_ret
 .ib_append:
+    ; recorded into an indirect buffer, not queued: the register state is that of the recording
+    mov [q4_last_kid],edi
+    mov [q4_last_block_x],ecx
     push rdi
     push rsi
     push rcx
@@ -3166,7 +3195,7 @@ q4_verify_b8:
     mov [rdi+3*4], ecx                  ; ib_dw_cnt | (1 << 23)
     mov rsi,rdi
     mov ecx,4
-    call amd_m2_ring_append
+    call q4_ring_put
 
     mov dword [q4_queued_disps],1
     mov dword [q4_last_kid],-1
@@ -4274,7 +4303,7 @@ q4_gdn_sparse_replay:
     mov dword [rdi+9*4], 0x000101C0     ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
     mov rsi,rdi
     mov ecx,10
-    call amd_m2_submit
+    call q4_ring_submit
     jmp .rep_done
 .rep_sync_wait:
     call q4_flush_ring
@@ -4603,7 +4632,7 @@ df_draft_b8:
     mov dword [rdi+9*4], 0x000101C0     ; SEQ_FORWARD|GLV_INV|GLK_INV|LOWER_WB
     mov rsi,rdi
     mov ecx,10
-    call amd_m2_ring_append
+    call q4_ring_put
 .df_ib_no_prebar:
     pop rax                             ; mode (0..4)
     lea r8,[df_ib_dw_cnt]
@@ -4622,7 +4651,7 @@ df_draft_b8:
     mov [rdi+3*4], ecx                  ; ib_dw_cnt | (1 << 23)
     mov rsi,rdi
     mov ecx,4
-    call amd_m2_ring_append
+    call q4_ring_put
 
     mov dword [q4_queued_disps],1
     mov dword [q4_last_kid],-1
@@ -5285,7 +5314,7 @@ df_gpu_lmhead_only:
     mov [rdi+3*4], ecx
     mov rsi,rdi
     mov ecx,4
-    call amd_m2_ring_append
+    call q4_ring_put
     mov dword [q4_queued_disps],1
     mov dword [q4_last_kid],-1
     mov dword [q4_last_block_x],0

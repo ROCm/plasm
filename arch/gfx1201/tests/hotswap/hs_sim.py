@@ -20,7 +20,11 @@ Scenarios (each in its own process; all must end as stated):
                    Linux gfx12 definitions (hotswap/tests/gfx12_pm4.py)
   ring/*           the PM4 producer against a consumer that is held behind: it never overwrites a
                    published dword, over many laps of the ring; a consumer that never comes back
-                   makes the producer stop with an error instead
+                   makes the producer stop with an error instead, and the batch that lost a dispatch
+                   that way stays failed until its owner ends it (also through hs_enqueue / hs_sync)
+  engine/*         the batch pattern of the existing engines (kfd_enqueue for every dispatch, no status
+                   looked at, one kfd_sync whose status decides) while the consumer stalls and comes
+                   back late: the kfd_sync fails, the step never looks complete
   concurrent/*     a dispatch thread and a control thread in the core at the same time
   abi/*            the stack-alignment check at the runtime's entry points reports a misaligned call
   control/*        negative controls: with the instruction-cache, L1 or L2 invalidate or the HDP flush
@@ -65,7 +69,7 @@ SYS_READ, SYS_WRITE, SYS_CLOSE, SYS_MMAP, SYS_IOCTL, SYS_EXIT, SYS_CLOCK_GETTIME
 )
 EV_DOORBELL, EV_HDP, EV_MISALIGNED = 0x51D00001, 0x51D00002, 0x51D00100
 ENTRIES = ("?", "kfd_init", "kfd_alloc", "kfd_dispatch", "kfd_enqueue", "kfd_kick", "kfd_sync",
-           "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini")  # fmt: skip
+           "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini", "kfd_batch_reset")  # fmt: skip
 ENOENT, EINVAL, ENOMEM, EFAULT = 2, 22, 12, 14
 
 IOC_ACQUIRE_VM, IOC_ALLOC, IOC_MAP, IOC_CREATE_QUEUE, IOC_DESTROY_QUEUE = (
@@ -421,7 +425,8 @@ def bind(lib):
     """Prototypes of the runtime and core routines the scenarios call directly."""
     u64, u32, i64, vp = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64, ctypes.c_void_p
     for name, args in {
-        "kfd_init": (), "kfd_sync": (), "kfd_cache_flush": (), "kfd_enqueue": (u64, u64, u32, u32, u32, u32),
+        "kfd_init": (), "kfd_sync": (), "kfd_cache_flush": (), "kfd_batch_reset": (),
+        "kfd_enqueue": (u64, u64, u32, u32, u32, u32),
         "kfd_dispatch": (u64, u64, u32, u32, u32), "hs_golden": (vp, u32, vp, u64, vp), "hs_seal": (vp,),
         "hs_stage": (vp, u32, vp, u64, vp), "hs_commit": (vp, u32, u64), "hs_rollback": (vp, u32),
         "hs_rollback_all": (vp,), "hs_release": (vp, u64), "hs_sync": (vp,), "hs_quiesce": (vp,),
@@ -641,15 +646,19 @@ def scenario_ring_dead(args, name, *, lib_path):
     need(lib.kfd_dispatch(f.code, f.kernargs, 32, 32, 0) == -1, "kfd_dispatch did not fail on a full ring")
     need(sim.dead_polls == polls, f"a full, stalled ring was waited for again ({sim.dead_polls - polls} polls)")
     need(lib.kfd_sync() == -1 and lib.kfd_sync() == -1, "kfd_sync did not time out")
+    need(lib.kfd_batch_reset() == -1, "the lost batch was ended while packets of it were unread")
     need(f.queued == refused_at and len(sim.model.dispatches) == 0, "something ran or was queued")
     need(
         sim.check_published() and sim.max_behind <= f.ring - 1 and not sim.errors,
         f"published packets: {sim.errors[:2]}",
     )
-    # the consumer comes back: everything that was queued runs, exactly once, and the ring is usable again
+    # the consumer comes back: everything that was queued runs, exactly once. The batch lost dispatches, so
+    # its sync keeps failing, with its fence in, and nothing more is queued, until the owner ends the batch
     sim.dead_after = None
-    need(lib.kfd_sync() == 0, "kfd_sync after the consumer came back")
+    need(lib.kfd_sync() == -1 and lib.kfd_sync() == -1, "kfd_sync succeeded for a batch that lost dispatches")
     need(len(sim.model.dispatches) == refused_at and not f.wrong(refused_at), "the queued dispatches did not all run")
+    need(f.enqueue(1) == -1 and f.queued == refused_at, "a dispatch was accepted into the lost batch")
+    need(lib.kfd_batch_reset() == 0 and lib.kfd_sync() == 0, "the ring is not usable after kfd_batch_reset")
     while f.queued < count and f.enqueue(1) == 0:
         pass
     need(f.queued == count and lib.kfd_sync() == 0, f"only {f.queued} of {count} could be queued afterwards")
@@ -658,15 +667,17 @@ def scenario_ring_dead(args, name, *, lib_path):
     ok = not why
     print(f"  {'ok  ' if ok else 'FAIL'} {name}: producer refused dispatch {refused_at} with the ring "
           f"{sim.max_behind}/{f.ring} dwords full, 42 more calls refused without waiting, nothing published was "
-          f"touched; after the consumer came back all {count} ran {why[:3]}")  # fmt: skip
+          f"touched; when the consumer came back kfd_sync still failed until kfd_batch_reset, then all {count} "
+          f"ran {why[:3]}")  # fmt: skip
     return ok
 
 
 def scenario_ring_late_fence(args, name, *, lib_path):
-    """A fence times out, more dispatches are queued behind it, the ring fills up, and then the fence arrives.
+    """A fence times out, more dispatches are queued behind it until the ring is full, and then the fence arrives.
 
-    The producer takes the room in front of that fence and no more, and the next dispatch keeps the barrier its
-    caller asked for: what is queued behind the fence has not been proved finished.
+    The producer takes the room in front of that fence and no more, without a fence of its own and without
+    waiting, and the next dispatch keeps the barrier its caller asked for: what is queued behind the fence has
+    not been proved finished. No dispatch is refused on the way, so the batch is whole.
     """
     f = Flood(args, lib_path, 16000, eager=False, dead_after=0)
     sim, lib, why = f.sim, f.lib, []
@@ -676,18 +687,31 @@ def scenario_ring_late_fence(args, name, *, lib_path):
         if not cond:
             why.append(what)
 
+    def room():
+        """Whether one more dispatch fits: the rule of kfd_ring_take, with nothing proved read yet (floor 0).
+
+        The write pointer is read off a kick that the consumer is not shown: it stays where it was.
+        """
+        seen = len(sim.pending)
+        lib.kfd_kick()
+        del sim.pending[seen:]
+        at = sim.published() % f.ring
+        padding = f.ring - at if at > f.ring - 64 else 0
+        return sim.published() + padding + 64 + 128 <= f.ring - 1
+
     front = f.ring // 40  # dispatches in front of the fence: about half of the ring
     need(all(f.enqueue(1) == 0 for _ in range(front)), "the ring was full too early")
     need(lib.kfd_sync() == -1, "the fence of a consumer that does not read did not time out")
-    while f.queued < count and f.enqueue(1) == 0:  # behind the fence, until the ring is full
-        pass
+    # behind the fence, as long as one more fits. The next one is not tried here: a refused dispatch fails
+    # the batch for good (ring/dead-consumer, engine/lost-dispatch)
+    while f.queued < count and not why and room():
+        need(f.enqueue(1) == 0, f"dispatch {f.queued} was refused although the ring has room for it")
     behind, polls = f.queued - front, sim.dead_polls
-    need(behind > 20 and f.laps() < 1, f"{behind} dispatches behind the fence after {f.laps():.2f} laps")
-    need(f.enqueue(1) == -1 and sim.dead_polls == polls, "a full ring behind a late fence was waited for again")
+    need(behind > 20 and f.laps() < 1 and f.queued < count, f"{behind} behind the fence after {f.laps():.2f} laps")
     # the consumer comes back and reads what was published; the host has not waited for anything yet
     sim.dead_after = None
     sim.run_pending()
-    need(0 < len(sim.model.dispatches) < f.queued, f"the consumer ran {len(sim.model.dispatches)} of {f.queued}")
+    need(0 < len(sim.model.dispatches) <= f.queued, f"the consumer ran {len(sim.model.dispatches)} of {f.queued}")
     lib.kfd_kick()
     start, fences = sim.published(), sim.model.fences
     need(f.enqueue(1) == 0, "the room in front of the fence that came in was not taken")
@@ -705,7 +729,7 @@ def scenario_ring_late_fence(args, name, *, lib_path):
     ok = not why
     print(f"  {'ok  ' if ok else 'FAIL'} {name}: fence behind {front} dispatches timed out, {behind} more queued "
           f"behind it until the {f.ring}-dword ring was full; when it came in, the next dispatch took the room in "
-          f"front of it and kept its barrier; all {count} ran {why[:3]}")  # fmt: skip
+          f"front of it and kept its barrier; all {count} ran, none refused {why[:3]}")  # fmt: skip
     return ok
 
 
@@ -757,9 +781,13 @@ def scenario_ring_edges(args, name, *, lib_path, ring):
     sim.pending.append(newest)
     sim.dead_after = 0
     need(lib.kfd_sync() == -1 and f.enqueue(1) == -1, "the ring counted as free before its last fence arrived")
+    need(lib.kfd_batch_reset() == -1, "the ring counted as drained before its last fence arrived")
     need(sim.check_published() and sim.max_behind <= f.ring - 1 and not sim.errors, f"published: {sim.errors[:2]}")
+    # the consumer comes back. Dispatches were refused, so the sync that drains the ring still fails; the
+    # owner ends that batch, and the ring is free
     sim.dead_after = None
-    need(lib.kfd_sync() == 0 and len(sim.model.dispatches) == f.queued == refused_at, "after the consumer came back")
+    need(lib.kfd_sync() == -1 and len(sim.model.dispatches) == f.queued == refused_at, "after the consumer came back")
+    need(lib.kfd_batch_reset() == 0 and lib.kfd_sync() == 0, "the ring is not usable after kfd_batch_reset")
     while f.queued < refused_at + f.ring // 8 and f.enqueue(1) == 0:  # two more laps
         pass
     need(lib.kfd_sync() == 0 and f.queued == refused_at + f.ring // 8, f"{f.queued - refused_at} more queued")
@@ -784,6 +812,7 @@ def scenario_ring_edges(args, name, *, lib_path, ring):
         need(sim.max_behind <= f.ring - 1 and sim.check_published() and not sim.errors,
              f"floor at {max(floors)}: consumer {sim.max_behind} dwords behind {sim.errors[:1]}")  # fmt: skip
         sim.dead_after = None
+        need(lib.kfd_sync() == -1 and lib.kfd_batch_reset() == 0, "the batch that lost a dispatch, drained")
         if why:
             break
     if sweep:
@@ -796,6 +825,142 @@ def scenario_ring_edges(args, name, *, lib_path, ring):
           f"the last one written, also when all the others arrive)"
           + (f", such a pile at {len(piles)} distances from the ring end" if sweep else "")
           + f"; {f.queued} dispatches ran once each {why[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_engine_batch(args, name, *, lib_path):
+    """The batch pattern of the existing gfx1201 engines while the consumer stalls and comes back late.
+
+    An engine queues the dispatches of one step with kfd_enqueue, looks at the status of none of them, and
+    decides on the status of the kfd_sync that ends the step: ENQ ... `call kfd_sync` / `js .disp_err` in
+    qwen4/main.asm, the absorb and verify loops of qwen4-dflash2 and qwen4-exl3, pf_enq / pf_sync of the
+    prefill. A dispatch the ring refused must therefore fail that kfd_sync, also when the consumer has caught
+    up by then, the fence that was to reclaim the ring has arrived and the fence of the sync arrives too.
+    """
+    probe = 400  # dispatches of a step that fits
+    f = Flood(args, lib_path, 3 * probe + 20000, eager=False)
+    sim, lib, why = f.sim, f.lib, []
+    big = f.ring // 12  # dispatches of a step the ring cannot hold (19 dwords each)
+    assert big + 3 * probe <= f.count, "kernargs"
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    def enqueue(j):
+        return lib.kfd_enqueue(f.code, f.kernargs + 16 * j, 32, 32, 0, 1)
+
+    def written():
+        lib.kfd_kick()
+        return sim.published()
+
+    def out(first, n):
+        return struct.unpack(f"<{n}I", ctypes.string_at(f.out + 4 * first, 4 * n))
+
+    # 1. a step with the consumer at work: every dispatch queued, the sync succeeds, the outputs are there
+    need(not any(enqueue(j) for j in range(probe)) and lib.kfd_sync() == 0, "a step that fits failed")
+    need(list(out(0, probe)) == list(range(probe)), "outputs of the first step")
+
+    # 2. the consumer stalls. The step goes on as the engines write it: no status is looked at. After `late`
+    #    refused dispatches the consumer comes back and reads everything that was published, the fence that
+    #    was to reclaim the ring included; the engine queues the rest of its step
+    sim.dead_after, polls, late, first = len(sim.model.dispatches), sim.dead_polls, 25, probe
+    status, refused, at_refusal, waited = [], 0, None, None
+    for j in range(first, first + big):
+        status.append(enqueue(j))
+        refused += status[-1] != 0
+        if refused == 1 and at_refusal is None:
+            at_refusal, waited = written(), sim.dead_polls - polls
+        if refused == late and sim.dead_after is not None:
+            sim.dead_after = None
+            sim.run_pending()
+    accepted = status.index(-1) if -1 in status else len(status)
+    need(0 < accepted < big - 2 * late, f"{accepted} of {big} dispatches were accepted")
+    need(waited in (2, 3) and sim.dead_polls - polls == waited, f"the full ring was waited for {waited} polls")
+    need(set(status[accepted:]) == {-1},
+         f"{status[accepted:].count(0)} dispatches were accepted after one of the step was refused")  # fmt: skip
+    need(sim.dead_after is None and not sim.pending, "the consumer did not come back during the step")
+    need(written() == at_refusal, "a refused dispatch wrote to the ring")
+    ran = len(sim.model.dispatches)
+    need(ran == first + accepted, f"{ran - first} dispatches of the step ran, {accepted} were queued")
+    # 3. the sync that ends the step: its fence arrives (the consumer is back), and it fails all the same
+    rc = lib.kfd_sync()
+    need(rc == -1, f"kfd_sync returned {rc} for a step that lost {big - accepted} of its {big} dispatches")
+    need(not sim.pending and len(sim.model.dispatches) == ran, "the queue is not drained")
+    need(list(out(first, accepted)) == list(range(first, first + accepted)), "outputs of the dispatches that ran")
+    need(set(out(first + accepted, big - accepted)) == {0xEEEEEEEE}, "a refused dispatch ran")
+    # 4. it stays failed: another sync, a dispatch, a cache flush, a blocking dispatch. Nothing is written
+    #    but the fences of the syncs
+    behind_sync = written()
+    need(lib.kfd_sync() == -1 and enqueue(first + accepted) == -1 and lib.kfd_cache_flush() == -1, "sticky")
+    need(lib.kfd_dispatch(f.code, f.kernargs + 16 * (first + accepted), 32, 32, 0) == -1, "kfd_dispatch")
+    need(written() - behind_sync <= 10 + 63 and len(sim.model.dispatches) == ran, "something was queued")
+    # 5. the owner ends the batch; the lost dispatches are queued again and the next step is complete
+    need(lib.kfd_batch_reset() == 0, "kfd_batch_reset on a drained queue")
+    redo = range(first + accepted, first + accepted + 2 * probe)
+    need(not any(enqueue(j) for j in redo) and lib.kfd_sync() == 0, "the step after kfd_batch_reset failed")
+    need(list(out(redo[0], len(redo))) == list(redo) and len(sim.model.dispatches) == ran + len(redo), "its outputs")
+    need(sim.max_behind <= f.ring - 1 and not sim.errors and not check_stream(sim), f"model errors {sim.errors[:2]}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: engine step of {big} dispatches, no enqueue status looked at: "
+          f"{accepted} queued, the next refused after one bounded wait, the consumer back {late} dispatches "
+          f"later; the other {big - accepted - 1} stayed refused and kfd_sync failed with its fence in; complete "
+          f"again after kfd_batch_reset {why[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_ring_dead_core(args, name, *, lib_path):
+    """The same through the hot-swap core and its Linux backend: hs_enqueue into a ring nobody reads."""
+    sim = KfdSim(lib_path, args.objdump, quiet=True, eager=False)
+    lib, why = bind(sim.lib), []
+    assert lib.kfd_init() == 0, "kfd_init"
+    data = lib.kfd_alloc(0x10000, ALLOC_GTT_COHERENT)
+    kernarg, out, n = data, data + PAGE, 40
+    ctx = ctypes.addressof(ctypes.c_char.in_dll(lib, "ht_ctx"))
+    golden = (ctypes.addressof(ctypes.c_char.in_dll(lib, "ht_gen0")), len(bundle(0)),
+              ctypes.addressof(ctypes.c_char.in_dll(lib, "ht_rc0")))  # fmt: skip
+    assert lib.ht_open(ctx, KHO_GTT) == 0, sim.output.decode()
+    assert lib.hs_golden(ctx, 0, *golden) > 0 and lib.hs_seal(ctx) == 0
+    ctypes.memmove(kernarg, struct.pack("<QII", out, 0x700, n), 16)
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    def flood(limit):
+        queued = 0
+        while queued < limit and lib.hs_enqueue(ctx, 0, kernarg, n, -1, 0) == 0:
+            queued += 1
+        return queued
+
+    need(flood(3) == 3 and lib.hs_sync(ctx) == 0, "a batch with the consumer at work")
+    ran, ring = len(sim.model.dispatches), sim.queue["dwords"]
+    sim.dead_after, polls = ran, sim.dead_polls
+    first = flood(ring // 8)
+    need(0 < first < ring // 8 and sim.dead_polls - polls in (2, 3), f"{first} dispatches were accepted")
+    polls = sim.dead_polls
+    refused = [lib.hs_enqueue(ctx, 0, kernarg, n, -1, 0) for _ in range(20)]
+    need(set(refused) == {HS_E_NOROOM} and sim.dead_polls == polls, f"hs_enqueue into a full ring: {set(refused)}")
+    need(lib.hs_sync(ctx) == HS_E_DRAIN, "hs_sync succeeded on a queue that does not answer")
+    need(lib.hs_enqueue(ctx, 0, kernarg, n, -1, 0) == HS_E_NOROOM, "hs_enqueue after the failed hs_sync")
+    need(len(sim.model.dispatches) == ran and sim.check_published() and not sim.errors, f"{sim.errors[:2]}")
+    # the consumer comes back and reads what was published. The batch lost dispatches: the sync that drains
+    # the queue reports that once more, the backend ends the batch with it, and the queue is usable again
+    sim.dead_after = None
+    sim.run_pending()
+    need(lib.hs_enqueue(ctx, 0, kernarg, n, -1, 0) == HS_E_NOROOM, "hs_enqueue once the reclaim fence was in")
+    need(lib.hs_sync(ctx) == HS_E_DRAIN, "hs_sync succeeded for a batch that lost dispatches")
+    need(len(sim.model.dispatches) == ran + first and not sim.pending, "the queued dispatches did not all run")
+    need(lib.hs_sync(ctx) == 0 and flood(300) == 300 and lib.hs_sync(ctx) == 0, "the queue is not usable again")
+    need(len(sim.model.dispatches) == ran + first + 300, "dispatches after the recovery")
+    got = struct.unpack(f"<{n}I", ctypes.string_at(out, 4 * n))
+    need(all(got[i] == expected(0, i, 0x700) for i in range(n)), "output")
+    need(all(not x["stale"] for x in sim.model.dispatches) and sim.max_behind <= ring - 1, "stale dispatch")
+    need(not sim.errors and not sim.misaligned and not check_stream(sim), f"model errors {sim.errors[:2]}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: hs_enqueue refused (HS_E_NOROOM) after {first} with the "
+          f"{ring}-dword ring full, 21 more at once; hs_sync HS_E_DRAIN while the queue did not answer and once "
+          f"more when it was drained, then the batch was over: 300 more dispatches ran {why[:3]}")  # fmt: skip
     return ok
 
 
@@ -950,6 +1115,10 @@ SCENARIOS = {
     "ring/late-fence-16k": lambda a, n: scenario_ring_late_fence(a, n, lib_path=a.ring_lib),
     "ring/edges": lambda a, n: scenario_ring_edges(a, n, lib_path=a.lib, ring=0x80000 // 4),
     "ring/edges-16k": lambda a, n: scenario_ring_edges(a, n, lib_path=a.ring_lib, ring=0x4000 // 4),
+    "ring/dead-consumer-hs-enqueue": lambda a, n: scenario_ring_dead_core(a, n, lib_path=a.ring_lib),
+    # the existing engines: kfd_enqueue without a look at its status, kfd_sync at the end of the step
+    "engine/lost-dispatch": lambda a, n: scenario_engine_batch(a, n, lib_path=a.lib),
+    "engine/lost-dispatch-16k": lambda a, n: scenario_engine_batch(a, n, lib_path=a.ring_lib),
     "concurrent/dispatch-vs-swap": scenario_concurrent,
     "abi/entry-alignment": scenario_alignment,
     "control/no-icache-invalidate": e2e(expect_fail=True, honour_gli_inv=False),

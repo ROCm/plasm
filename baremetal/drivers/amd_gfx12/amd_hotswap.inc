@@ -20,7 +20,9 @@
 ;
 ; Backend operations:
 ;   flush writes   sfence + HDP flush (amd_hdp_flush)
-;   drain / sync   CS_PARTIAL_FLUSH + RELEASE_MEM fence, kick, wait (bounded)
+;   drain / sync   CS_PARTIAL_FLUSH + RELEASE_MEM fence, kick, wait (bounded). Both fail for a batch
+;                  that lost a dispatch to a full ring; sync (the dispatch side) also ends that batch,
+;                  once the ring is drained (amd_m2_batch_reset)
 ;   invalidate     forget which bundle / workgroup size the queue was programmed with
 ;   flush icache   system-scope ACQUIRE_MEM (HSBM_GCR_SYSTEM: instruction, L1, L2, metadata,
 ;                  vector and scalar data caches), fenced
@@ -119,7 +121,7 @@ amd_hs_backend:
     dd KB_TGT_GFX1201
     dd KB_Q_PM4
     HSB_OP amd_hs_backend, amd_hs_flush_writes
-    HSB_OP amd_hs_backend, amd_hs_sync
+    HSB_OP amd_hs_backend, amd_hs_drain
     HSB_OP amd_hs_backend, amd_hs_invalidate
     HSB_OP amd_hs_backend, amd_hs_flush_icache
     dq 0                                            ; rebind: this test bakes no indirect buffers
@@ -138,14 +140,45 @@ amd_hs_invalidate:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_sync() -> rax (0 ok, -1 timeout, or no room in the ring for the fence)
+; amd_hs_drain() -> rax: the drain of the control plane. amd_hs_sync, except that it
+; leaves a batch that lost a dispatch as it is: it fails, and nothing is published
+; over that batch until the dispatch side has been told (amd_hs_sync).
+; ----------------------------------------------------------------------------
+amd_hs_drain:
+    cmp dword [amd_m2_batch_err],0
+    je amd_hs_sync
+    mov rax,-1
+    ret
+
+; ----------------------------------------------------------------------------
+; amd_hs_sync() -> rax (0 ok, -1 timeout, no room in the ring for the fence, or the
+; batch lost a dispatch)
 ; Fences everything queued since the last fence and waits for it. With nothing
 ; queued the queue is already idle.
+; A batch one of whose packets the ring refused (amd_hs_enqueue returned -1: the
+; core's HS_E_NOROOM; amd_m2_batch_err) fails here, whatever has arrived since: the
+; ring takes no fence for it. The core reports that to the caller of hs_sync
+; (HS_E_DRAIN), who owns the batch, and with that report the batch is over:
+; amd_m2_batch_reset hands the ring back once all that was queued has been read, and
+; the next dispatch starts a batch like any other.
 ; ----------------------------------------------------------------------------
 amd_hs_sync:
+    cmp dword [amd_m2_batch_err],0
+    jne .lost
     cmp dword [hsbm_queued],0
     jne .fence
     xor eax,eax
+    ret
+.lost:
+    sub rsp,8
+    call amd_m2_batch_reset
+    test eax,eax
+    jnz .lost_out                                   ; packets of the batch are still unread
+    mov dword [hsbm_queued],0
+    call amd_hs_invalidate
+.lost_out:
+    add rsp,8
+    mov rax,-1
     ret
 .fence:
     push rbx

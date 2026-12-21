@@ -167,7 +167,7 @@ amd_m2_mark_wptr:   resq 1
 amd_m2_force_seq:   resq 1          ; the fence the ring writer queued itself (0 = none out)
 amd_m2_force_wptr:  resq 1          ; ring position right behind it
 amd_m2_ring_dead:   resd 1          ; 1 = that fence timed out: a full ring fails at once
-                    resd 1
+amd_m2_batch_err:   resd 1          ; 1 = an append was refused: the batch lost a packet (amd_m2_batch_reset)
 
 %ifdef QWEN4_EXL3_INT8_B16
 ; 64-core Zen 5 SMP BSS (baremetal/efi/smp.inc)

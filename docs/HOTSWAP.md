@@ -173,7 +173,11 @@ the source once; the checksum, the digest and the copy all use those values.
 `hs_enqueue(ctx, slot, kernarg, n, barrier, lds_bytes)` takes the launch shape from the image.
 `lds_bytes` is 0 for the image's static LDS, or the LDS of this launch: at least the static size and
 at most the image's dynamic maximum, otherwise `HS_E_LDS`. It returns `HS_E_NOROOM` when the command
-ring is full and the GPU does not consume it; nothing is queued then.
+ring is full and the GPU does not consume it; nothing is queued then. That batch has a hole, and the
+backend keeps it from ending as a success: every later `hs_enqueue` returns `HS_E_NOROOM` and
+`hs_sync` returns `HS_E_DRAIN`, also when the GPU has caught up in the meantime. The `hs_sync` that
+finds the queue drained reports the failure one last time and ends the batch; the next dispatch
+starts a new one. Until then control operations fail with `HS_E_DRAIN` and publish nothing.
 
 ### Dispatch admission and reclamation
 
@@ -283,8 +287,10 @@ same access rights, and calls `hs_init`. The buffer is requested without
 refuse such an allocation get a writable one, unless the caller insists (`HS_POL_REQUIRE_CODE_RO`).
 What was obtained is reported: `HSB_CAP_CODE_RO` in the context's capabilities (and `KHO_CODE_RO`),
 `HSB_CAP_HDP` when the flush page is mapped. Placement is system memory (`KHO_GTT`) or CPU-visible
-VRAM (`KHO_VRAM`, only with the HDP flush page mapped). Every operation of the backend leaves by a
-jump into the runtime routine, so that routine is entered with the stack the core provided.
+VRAM (`KHO_VRAM`, only with the HDP flush page mapped). Every operation of the backend but `sync`
+leaves by a jump into the runtime routine, so that routine is entered with the stack the core
+provided; `sync` makes two calls with the stack re-aligned (`kfd_sync`, and `kfd_batch_reset` when
+that failed, see "Lost dispatches" below). The control plane's `drain` is `kfd_sync` alone.
 
 Changes to the runtime itself (`kfd.asm`), which also benefit the existing engines:
 
@@ -299,13 +305,25 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
   `(wptr - floor) + padding + group + reserve <= ring - 1`: one dword always stays between the
   producer and unread packets, and room for a fence always remains. When a group does not fit, the
   producer puts that fence behind everything queued and waits for it (15 s at most); the whole ring
-  is free afterwards. If the GPU does not answer, nothing is written and `kfd_enqueue` returns -1;
-  later calls fail at once until the fence arrives. When it arrives late, the producer takes the
-  room in front of it and no more, and leaves the batch state alone: dispatches queued behind that
-  fence are not proved finished, so the next one keeps the barrier its caller asked for. A ring so
-  full of timed-out fences that not even one more fits waits for the last fence written. The
-  firmware's read-pointer report is not used to grant space: it is written in blocks and lags, a
-  completed fence is exact.
+  is free afterwards. If the GPU does not answer, nothing is written and `kfd_enqueue` returns -1.
+  When a fence that timed out in `kfd_sync` arrives late, with dispatches queued behind it, the
+  producer takes the room in front of it and no more, and leaves the batch state alone: dispatches
+  queued behind that fence are not proved finished, so the next one keeps the barrier its caller
+  asked for. A ring so full of timed-out fences that not even one more fits waits for the last
+  fence written. The firmware's read-pointer report is not used to grant space: it is written in
+  blocks and lags, a completed fence is exact.
+- **Lost dispatches.** A group that was refused is missing from its batch, and the existing engines
+  queue a whole batch without looking at the status of each `kfd_enqueue`: they decide on the
+  `kfd_sync` that ends it. So the refusal is latched (`batch_err`, set in `kfd_ring_reclaim`, where
+  it is decided). While the latch is set, `kfd_enqueue` and `kfd_cache_flush` return -1 at once and
+  write nothing, also when the GPU has caught up and the fence that was to reclaim the ring has
+  arrived: nothing is queued behind a hole. `kfd_sync` still fences and waits, so that what was
+  queued is drained, and returns -1 also when its fence arrives; `kfd_dispatch` returns -1. No call
+  clears the latch by itself, so such a batch cannot end in success, however often it is synced.
+  Its owner ends it with `kfd_batch_reset`, which succeeds only once a fence has proved everything
+  queued to be executed. The engines never call it: they stop at the failed `kfd_sync`, as they do
+  for a fence timeout. The hot-swap backend calls it in its `sync` operation, after the failed
+  `kfd_sync` that the core reports to the dispatch side as `HS_E_DRAIN`.
 - `kfd_cache_flush`: system-scope `ACQUIRE_MEM`, fenced. `PM4_GCR_SYS_GFX12` is `0x0001C3F1`: every
   bit the Linux gfx12 driver requests in `gfx_v12_0_emit_mem_sync` (`0xC3B1`: L2 write-back and
   invalidate, metadata write-back and invalidate, L1, vector, scalar and instruction invalidate),
@@ -344,6 +362,17 @@ same system and agent `ACQUIRE_MEM` masks as the Linux runtime. Image `BOOTX64_H
   number, so once the fence cell reaches that number everything below the position was read. If
   that is not enough, the writer queues a fence of its own behind everything, kicks, and waits for
   it (15 s at most). If the GPU does not answer, the append returns -1 and writes nothing.
+- **Lost packets.** On this queue the fence that ends a batch is appended like every other packet,
+  so the refusal is latched in the writer (`amd_m2_batch_err`): every later append fails at once,
+  the fence included, also when the GPU has caught up. `amd_m2_submit` and `amd_m2_fence_kick_wait`
+  fail with it, so no fence can pass a batch with a hole off as complete. `amd_m2_batch_reset` ends
+  the lost batch once the ring is drained; the hot-swap backend's `sync` calls it when it has the
+  failure to report (`HS_E_DRAIN`), its `drain` does not. The other engines treat a refused packet
+  as the end of the run, like a fence that does not arrive: `amd_m3_forward` returns its error
+  without queuing a fence behind the missing stream, and the four Qwen4 engines append through
+  `q4_ring_put` / `q4_ring_submit`, which go to `q4_fatal`. `q4_dispatch_b` writes its register
+  cache (`q4_last_kid`, `q4_last_block_x`) and counts the dispatch (`q4_queued_disps`) only after
+  the packet is in the ring, and `q4_flush_ring` polls only for a fence that was queued.
 
 ## Static gate (Gate 1)
 
@@ -485,8 +514,13 @@ host code queues is compared with them field by field.
 
 Scenarios beyond the end-to-end runs: the ring over several laps with the consumer held behind (the
 512 KiB ring as shipped, the same code with a 16 KiB ring, and the bare-metal ring), a consumer that
-never comes back (the producer stops with an error, nothing published changes, and all of it runs
-once the consumer returns), a fence that arrives late with dispatches queued behind it, a fence
+never comes back (the producer stops with an error, nothing published changes, all of it runs
+once the consumer returns, and the batch that lost a dispatch stays failed until its owner ends it:
+directly and through `hs_enqueue` / `hs_sync`, on both runtimes), the batch pattern of the existing
+engines while the consumer stalls and comes back late (Linux: `kfd_enqueue` for a whole step
+without a look at its status, then `kfd_sync`, which must fail; bare metal: the dispatch queue of
+`amd_qwen4.inc` and `amd_m3_forward` of `amd_m3.inc`, assembled from the engine sources into the
+hosted test), a fence that arrives late with dispatches queued behind it, a fence
 that needs wrap padding, a full ring met by the cache flush, a ring too full of timed-out fences
 for one more, a dispatch thread beside a swapping control thread on the real backend,
 the entry-alignment check, and negative controls that must fail in the expected way: each cache
