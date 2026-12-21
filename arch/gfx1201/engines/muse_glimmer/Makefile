@@ -15,7 +15,7 @@ KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_logit_sample
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
-DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS) -DDF_B=$(DF_B)
+DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS) -DDF_B=$(DF_B) $(EXTRA_DEFS)
 
 .PHONY: all serve kernels verify-kernels verify clean
 

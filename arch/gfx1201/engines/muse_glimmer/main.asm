@@ -117,6 +117,7 @@ m_slots:        db 'S:',0
 m_ready:        db 'READY',10,0
 m_tok:          db 'T:',0
 m_spec:         db 'R:',0
+m_margin:       db 'M:',0
 m_done:         db 'D:',0
 m_pf_ms:        db 'Prefill time (ms): ',0
 m_dec_tok:      db 'Decoded tokens: ',0
@@ -1962,6 +1963,42 @@ cb_emit_tok:
     pop r12
     ret
 
+%ifdef MG_DEBUG_MARGIN
+; emit_margin(edi = req_id, esi = top1 f32, edx = top2 f32, ecx = top2 id) -> "M:<rid>:<t1>:<t2>:<id2>\n"
+cb_emit_margin:
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12d,edi
+    mov r13d,esi
+    mov r14d,edx
+    mov r15d,ecx
+    lea rdi,[m_margin]
+    call kfd_print_str
+    mov edi,r12d
+    call print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,r13d
+    call print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,r14d
+    call print_hex32
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov edi,r15d
+    call print_hex32
+    lea rdi,[m_nl]
+    call kfd_print_str
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    ret
+%endif
+
 ; emit_spec(rdi = CBSlot* slot) -> "R:<rid>:<att>:<acc>:<dft>\n" iff df_attempts > 0
 cb_emit_spec:
     mov eax,[rdi+CBSlot.df_attempts]
@@ -2725,6 +2762,30 @@ run_cb_server:
     cmp r10d,MG_TOK_EOT
     je .finish_slot
 
+%ifdef MG_DEBUG_MARGIN
+    ; Debug build: "M:<rid>:<top1 f32>:<top2 f32>" from the multi-row greedy top-16
+    cmp r13d,2
+    jb .no_margin
+    cmp r12d,DF_MAX_B
+    ja .no_margin
+    push rbx
+    push rbp
+    push r10
+    push r10
+    mov edi,[rbp+CBSlot.req_id]
+    mov eax,ebx
+    shl eax,6
+    mov r10,[g_arena]
+    mov esi,[r10 + ARENA_DF_UNARY + rax]
+    mov edx,[r10 + ARENA_DF_UNARY + rax + 4]
+    mov ecx,[r10 + ARENA_DF_CAND + rax + 4]
+    call cb_emit_margin
+    pop r10
+    pop r10
+    pop rbp
+    pop rbx
+.no_margin:
+%endif
     ; Emit token!
     mov edi,[rbp+CBSlot.req_id]
     mov esi,r10d
