@@ -61,6 +61,9 @@ DEV void choose(const Dsv41RouterArgs& a,RtRows R,int tid,RtShared& sh){
     for(int i=0;i<N;i++)bias[i]=a.bias[first+i];
     for(int t0=tid/32;t0<R.n;t0+=8*RT_CHOOSE_U){
         float raw[RT_CHOOSE_U][N],scores[RT_CHOOSE_U][N];
+#if RT_MAX_M == 16
+        bool duplicate=false;
+#endif
         int own_id[RT_CHOOSE_U];
         float own_weight[RT_CHOOSE_U],sum[RT_CHOOSE_U];
         #pragma unroll
@@ -112,6 +115,9 @@ DEV void choose(const Dsv41RouterArgs& a,RtRows R,int tid,RtShared& sh){
                 #pragma unroll
                 for(int i=0;i<N;i++)if(first+i==e)scores[u][i]=-__builtin_inff();
                 sum[u]+=w;
+#if RT_MAX_M == 16
+                duplicate |= k>lane && own_id[u]==e;
+#endif
                 if(k==lane){own_id[u]=e;own_weight[u]=w;}
             }
         }
@@ -126,6 +132,10 @@ DEV void choose(const Dsv41RouterArgs& a,RtRows R,int tid,RtShared& sh){
                 a.topk_ids[R.m0*K+p]=own_id[u];
                 a.topk_w[R.m0*K+p]=w;
                 lds_or(&sh.u.b.mask[own_id[u]][p>>5],1u<<(p&31));
+#if RT_MAX_M == 16
+                lds_or(&sh.u.b.ntask[own_id[u]>>5],1u<<(own_id[u]&31));
+                if (duplicate) lds_or(&sh.u.b.toff[12],1u);
+#endif
             }
         }
     }
@@ -200,3 +210,61 @@ DEV void rt_phase7(const Dsv41RouterArgs& a,int tid,RtShared& sh){
         tk->pick_indices[slot]=p;
     }
 }
+
+#if RT_MAX_M == 16
+static_assert(RT_MAX_PICKS <= RT_THREADS, "rt_live emits one pick per thread");
+static_assert(RT_MAX_M <= 16, "rt_live requires one task per expert");
+static_assert(RT_MAX_E == 384, "rt_live uses twelve live words and toff[12]");
+// Each expert occurs at most once per token on the fast path. Repeated
+// selections from degenerate scores take the full scan. No task ABI change.
+template<int Words>
+DEV void rt_live_emit(const Dsv41RouterArgs& a,int tid,RtShared& sh){
+    if (tid >= a.M*a.top_k) return;
+    int expert=sh.u.b.ids[tid];
+    uint32_t total=0, offset=0;
+    #pragma unroll
+    for(int w=0;w<Words;w++){
+        uint32_t live=sh.u.b.ntask[w];
+        uint32_t before=w<(expert>>5)?~0u:w==(expert>>5)?(1u<<(expert&31))-1u:0u;
+        total+=popc(live);
+        offset+=popc(live&before);
+    }
+    if (!tid) *a.n_tasks=total<=uint32_t(a.max_tasks)?total:~0u;
+    if(total>uint32_t(a.max_tasks))return;
+    for(int p=tid;p<a.M*a.top_k;p+=RT_THREADS){
+        int e=sh.u.b.ids[p];
+        uint32_t rank=0,c=0;
+        #pragma unroll
+        for(int w=0;w<RT_MASKW;w++){
+            uint32_t mask=sh.u.b.mask[e][w];
+            uint32_t count=popc(mask);
+            c+=count;
+            if(w<(p>>5))rank+=count;
+        }
+        rank+=popc(sh.u.b.mask[e][p>>5]&((1u<<(p&31))-1u));
+        uint32_t at=offset,slot=rank;
+        Dsv41RouterTask *tk=a.tasks+at;
+        uint32_t token=p/a.top_k;
+        if(slot==0){
+            uint32_t live=c-rank<16?c-rank:16;
+            tk->expert_id=e;
+            tk->n_toks=live;
+            tk->slot_id=at;
+            tk->flags=0;
+            for(uint32_t i=live;i<16;i++){
+                tk->tok_indices[i]=token;
+                tk->tok_weights[i]=0.f;
+                tk->pick_indices[i]=0;
+            }
+        }
+        tk->tok_indices[slot]=token;
+        tk->tok_weights[slot]=sh.u.b.wt[p];
+        tk->pick_indices[slot]=p;
+    }
+}
+
+DEV void rt_live(const Dsv41RouterArgs& a,int tid,RtShared& sh) {
+    if(a.E==384) rt_live_emit<12>(a,tid,sh);
+    else rt_live_emit<4>(a,tid,sh);
+}
+#endif

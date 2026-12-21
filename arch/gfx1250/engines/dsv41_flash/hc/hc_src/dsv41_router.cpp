@@ -81,7 +81,7 @@ DEV float sqrt_softplus(float x) {
 // first M x E floats of the scratch). The last workgroup copies them into its LDS and runs the
 // unchanged tail. Units = (E/16) x ceil(M/32) <= E/16 x 3 < the (E/32) x 8 workgroups of the
 // launch grid, so the grid, kernargs, scratch and LDS are those of the scalar version; spare
-// workgroups only count in. D layout (gfx1250 wave32): D[i][j] -> lane (i/8)*16 + j, element i&7.
+// workgroups exit before the counter. D layout (gfx1250 wave32): D[i][j] -> lane (i/8)*16 + j, element i&7.
 #define RT_KW (RT_DIM / 8)                  // 640 columns per wave
 #define RT_KSTEPS (RT_KW / 32)              // 20 WMMA k-steps
 DEV int rt_units(const Dsv41RouterArgs& a) { return (a.E / 16) * ((a.M + 31) / 32); }
@@ -114,6 +114,27 @@ DEV rt_bf16x16 rt_frag(const uint16_t* p, bool valid) {
 DEV void rt_mma_unit(const Dsv41RouterArgs& a, int et, int mb, int tid, RtShared& sh) {
     const int wave = tid >> 5, l = tid & 31;
     const RtLane L = rt_lane(a, et, mb, wave, l);
+#if RT_MAX_M == 16
+    // M16 has no second tile. For unused columns L.x0 points to row zero.
+    // Those outputs are independent of all live columns and never consumed.
+    rt_f32x8 c0 = {};
+    constexpr int batch = 10;
+    static_assert(RT_KSTEPS % batch == 0);
+#pragma clang loop unroll(disable)
+    for (int k = 0; k < RT_KSTEPS; k += batch) {
+        rt_bf16x16 wf[batch], x0[batch];
+#pragma unroll
+        for (int j = 0; j < batch; ++j) {
+            wf[j] = rt_frag(L.w + 32 * (k+j), true);
+            x0[j] = rt_frag(L.x0 + 32 * (k+j), true);
+        }
+        __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+        for (int j = 0; j < batch; ++j)
+            c0 = __builtin_amdgcn_wmma_f32_16x16x32_bf16(false, wf[j], false, x0[j], (short)0, c0, false, false);
+    }
+    for (int v = 0; v < 8; ++v) sh.u.red[wave][0][l][v] = c0[v];
+#else
     const bool two = mb * 32 + 16 < a.M;   // uniform: the second M tile has rows
     rt_f32x8 c0 = {}, c1 = {};
     if (two) {
@@ -132,6 +153,7 @@ DEV void rt_mma_unit(const Dsv41RouterArgs& a, int et, int mb, int tid, RtShared
         }
     }
     for (int v = 0; v < 8; ++v) { sh.u.red[wave][0][l][v] = c0[v]; sh.u.red[wave][1][l][v] = c1[v]; }
+#endif
 }
 #else
 // CPU model of the same lanes: gather each lane's fragments from its own addresses, multiply as
@@ -147,7 +169,7 @@ static void rt_mma_unit_cpu(const Dsv41RouterArgs& a, int et, int mb, RtShared& 
                 for (int k = 0; k < 16; ++k) {
                     const int col = (l >> 4) * 16 + k;
                     A[l & 15][col] = bf2f(L.w[32 * s + k]);
-                    Bm[0][l & 15][col] = L.v0 ? bf2f(L.x0[32 * s + k]) : 0.f;
+                    Bm[0][l & 15][col] = (RT_MAX_M == 16 || L.v0) ? bf2f(L.x0[32 * s + k]) : 0.f;
                     Bm[1][l & 15][col] = L.v1 ? bf2f(L.x1[32 * s + k]) : 0.f;
                 }
             }
@@ -168,12 +190,20 @@ static void rt_mma_unit_cpu(const Dsv41RouterArgs& a, int et, int mb, RtShared& 
 
 // Sum the 8 wave partials in wave order; rows < M write their final score to part[row][e].
 DEV void rt_mma_reduce(const Dsv41RouterArgs& a, int et, int mb, int tid, RtShared& sh) {
-    for (int o = tid; o < 512; o += RT_THREADS) {
+    for (int o = tid; o < (RT_MAX_M == 16 ? 256 : 512); o += RT_THREADS) {
         const int t = o >> 8, l = (o >> 3) & 31, v = o & 7;
         float s = 0.f;
         for (int w = 0; w < 8; ++w) s += sh.u.red[w][t][l][v];
         const int row = mb * 32 + t * 16 + (l & 15), e = et * 16 + (l >> 4) * 8 + v;
+#if RT_MAX_M == 16 && !defined(RT_CPU)
+        if (row < a.M) {
+            // The only global writes before election are device-scope stores.
+            float* dst = a.part + (long long)row * a.E + e;
+            __hip_atomic_store(dst, sqrt_softplus(s / a.gate_temp), __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+#else
         if (row < a.M) a.part[(long long)row * a.E + e] = sqrt_softplus(s / a.gate_temp);
+#endif
     }
 }
 
@@ -347,6 +377,8 @@ DEV bool rt_fast_pair(const Dsv41RouterArgs& a) {
 // Tail start: model pairs only clear the masks (choose reads part); others copy the scores to LDS.
 DEV void rt_tail_start(const Dsv41RouterArgs& a, RtRows R, int tid, RtShared& sh) {
 #if RT_MAX_M == 16
+    if (tid < 12) sh.u.b.ntask[tid] = 0;
+    if (tid == 0) sh.u.b.toff[12] = 0;  // 12 live words and one duplicate flag
     (void)rt_fast_pair;                       // m16: every pair reads the LDS copy (RT_CHOOSE_LDS)
     rt_phase4_scores(a, R, tid, sh);
 #else
@@ -442,12 +474,13 @@ extern "C" void dsv41_router_cpu(const Dsv41RouterArgs* ap, int seed) {
         RT_RUN(rt_phase7(a, tid, g_rsh));
 #else
         const RtRows R = {0, a.M};
-        if (b < rt_units(a)) {
-            const int et = b % (a.E / 16), mb = b / (a.E / 16);
+        if (b >= a.E / 16) continue;
+        {
+            const int et = b, mb = 0;
             rt_mma_unit_cpu(a, et, mb, g_rsh);
             RT_RUN(rt_mma_reduce(a, et, mb, tid, g_rsh));
         }
-        if ((*a.counter)++ != (uint32_t)nwg - 1) continue;
+        if ((*a.counter)++ != (uint32_t)(a.E / 16) - 1) continue;
         ++dsv41_router_cpu_reductions;
         RT_RUN(rt_tail_start(a, R, tid, g_rsh));
         wave_args = &a; wave_rows = R;
@@ -455,12 +488,16 @@ extern "C" void dsv41_router_cpu(const Dsv41RouterArgs* ap, int seed) {
             for (wave_base = 0; wave_base < RT_THREADS; wave_base += 32) wave::execute(run_choose);
         else
             RT_RUN(rt_phase5_generic(a, R, tid, g_rsh));
-        RT_RUN(rt_phase6(a, tid, g_rsh));
-        if (rt_fast_pair(a))
-            wave::execute(run_offsets);
-        else
-            RT_RUN(rt_phase6b_generic(a, tid, g_rsh));
-        RT_RUN(rt_phase7(a, tid, g_rsh));
+        if (rt_fast_pair(a) && !g_rsh.u.b.toff[12]) {
+            RT_RUN(rt_live(a, tid, g_rsh));
+        } else {
+            RT_RUN(rt_phase6(a, tid, g_rsh));
+            if (rt_fast_pair(a))
+                wave::execute(run_offsets);
+            else
+                RT_RUN(rt_phase6b_generic(a, tid, g_rsh));
+            RT_RUN(rt_phase7(a, tid, g_rsh));
+        }
         *a.counter = 0;
 #endif
     }
@@ -573,19 +610,21 @@ extern "C" __global__ __launch_bounds__(RT_THREADS) void dsv41_router(Dsv41Route
     WG_SYNC();
     rt_phase7(a, tid, sh);
 #else
-    const uint32_t nwg = (uint32_t)(a.E / RT_EPW) * RT_KS;
+    // One workgroup per 16 experts. Extra workgroups exit uniformly.
+    const uint32_t nwg = (uint32_t)(a.E / 16);
+    if ((uint32_t)u >= nwg) return;
     const RtRows R = {0, a.M};
-    if (u < rt_units(a)) {                     // uniform per workgroup
-        const int et = u % (a.E / 16), mb = u / (a.E / 16);
-        rt_mma_unit(a, et, mb, tid, sh);
-        WG_SYNC();
-        rt_mma_reduce(a, et, mb, tid, sh);
-    }
+    rt_mma_unit(a, u, 0, tid, sh);
+    WG_SYNC();
+    rt_mma_reduce(a, u, 0, tid, sh);
     if (RT_TIME_VARIANT == 2) return;
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
-    __builtin_amdgcn_s_barrier();
+    // gfx1250 only. Drain each wave's SCOPE_DEV score writes before
+    // the entire CTA elects one lane to increment the device counter.
+    // Retain the acquire on every wave of the last CTA before part loads.
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    WG_SYNC();
     if (tid == 0)
-        sh.last = __hip_atomic_fetch_add(a.counter, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) == nwg - 1;
+        sh.last = __hip_atomic_fetch_add(a.counter, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) == nwg - 1;
     WG_SYNC();
     if (!sh.last) return;
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
@@ -595,12 +634,16 @@ extern "C" __global__ __launch_bounds__(RT_THREADS) void dsv41_router(Dsv41Route
     if (rt_fast_pair(a)) rt_phase5_fast(a, R, tid, sh);
     else rt_phase5_generic(a, R, tid, sh);
     WG_SYNC();
-    rt_phase6(a, tid, sh);
-    WG_SYNC();
-    if (rt_fast_pair(a)) rt_phase6b_fast(a, tid, sh);
-    else rt_phase6b_generic(a, tid, sh);
-    WG_SYNC();
-    rt_phase7(a, tid, sh);
+    if (rt_fast_pair(a) && !sh.u.b.toff[12]) {
+        rt_live(a, tid, sh);
+    } else {
+        rt_phase6(a, tid, sh);
+        WG_SYNC();
+        if (rt_fast_pair(a)) rt_phase6b_fast(a, tid, sh);
+        else rt_phase6b_generic(a, tid, sh);
+        WG_SYNC();
+        rt_phase7(a, tid, sh);
+    }
     if (tid == 0) __hip_atomic_store(a.counter, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
 #endif
 }
