@@ -737,7 +737,7 @@ DEV void phase4(const Dsv41HcSeamArgs& a, int g, int tid, Shared& sh) {
 
 
 #if HC_BIG
-static_assert((HC_TG == 16 || HC_TG == 8) && HC_PUSH, "big build: 16 (or 8, 12-19 v2e) tokens per group, v10 push tail");
+static_assert((HC_TG == 16 || HC_TG == 8) && HC_PUSH, "big build: 16 (or 8) tokens per group, v10 push tail");
 static_assert(HC_TG * 26 <= 2 * HC_THREADS, "two chunk values per thread");
 // Lamport receive of 4 tokens t0..t0+3 (the v9 receive with a token base): every load first, then
 // poll only the empty words (bounded: 2^20 rounds, then lamport_err), then re-arm.
@@ -1772,7 +1772,7 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
 #if HC_CLUSTER
     // a plain dispatch has no cluster: flag it and leave (never touch the cluster barrier)
-    // and a cluster of any other size (dispatch-uniform too): 12-19 review
+    // and a cluster of any other size (dispatch-uniform too)
     if (__builtin_amdgcn_s_getreg(0x199c) == 0 || __builtin_amdgcn_cluster_workgroup_max_id_x() != HC_NCH - 1) {
         if (tid == 0 && a.lamport_err) __hip_atomic_store(a.lamport_err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         return;
@@ -1788,7 +1788,7 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
-    {   // every chunk needs rms; only the tail writes coef_out (one writer per word, 12-19 review)
+    {   // every chunk needs rms; only the tail writes coef_out (one writer per word)
         Dsv41HcSeamArgs b = a;
         if (ch != HC_NCH - 1) b.fn = nullptr;
         HC_PHASE3(b, g, tid, sh);

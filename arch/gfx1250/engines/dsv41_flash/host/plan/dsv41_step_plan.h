@@ -219,7 +219,7 @@ int dsv41_gemm_k4_enabled(void);
 /* opt-in (DSV41_GEMM_M16_INREG=1, requires DSV41_GEMM_PLANE=1): K_GEMM_M1 runs
  * k_dsv41_gemm_mxfp8_m16x32_inreg.bin (16x32, 4 waves = 128 thr, LDS 8196) with ks=1 on fused epi. */
 void dsv41_kernels_use_gemm_m16_inreg(int on);
-/* 12-20 (DSV41_GEMM_K8=mask, needs DSV41_GEMM_PLANE=1): M <= 16 GEMMs of the masked weights run the
+/* (DSV41_GEMM_K8=mask, needs DSV41_GEMM_PLANE=1): M <= 16 GEMMs of the masked weights run the
  * 8-wave in-LDS split-K blobs, ks=1, block 256: bit0 W_WO_A, bit1 W_WO_B, bit2 W_WQ_B (fused epilogues) on
  * k_dsv41_gemm_mxfp8_m16x32_k8.bin (grid G*N/32, LDS 16384); bit3 W_WQKV_A, bit4 W_COMP (EPI_NONE) on
  * k_dsv41_gemm_mxfp8_m16x16_k8.bin (grid G*N/16, LDS 8192). */
@@ -257,19 +257,19 @@ int dsv41_launch_big(const Dsv41Launch *l);
  * With both on: M <= 16 TG 1, 17..64 TG 2, above TG 4 (GPU sweep: each tier fastest in its range). */
 #define PL_SEAM_TG2_MAX_M 64u
 #define PL_SEAM_TG2_LDS   54284u
-/* opt-in (DSV41_SEAM_TG16=1, needs DSV41_SEAM_PUSH=1; 12-19): seam launches with M > PL_SEAM_TG16_MIN_M (prefill)
+/* opt-in (DSV41_SEAM_TG16=1, needs DSV41_SEAM_PUSH=1): seam launches with M > PL_SEAM_TG16_MIN_M (prefill)
  * run "<stem>_tg16_push.bin", the HC_BIG build (16-token groups, WMMA mixes, push tail: grid ceil(M/16) x 10,
  * no counters, LDS PL_SEAM_TG16_LDS; same kernargs; S and xb bit-identical, mixes in another f32 order). */
 #define PL_SEAM_TG16_MIN_M 96u
 #define PL_SEAM_TG16_LDS   100932u
 void dsv41_kernels_use_seam_tg16(int on);
 int dsv41_launch_tg16(const Dsv41Launch *l);
-/* opt-in (DSV41_SEAM_TG8=1, needs DSV41_SEAM_PUSH=1; 12-19 v2g): seam launches with min < M <= max run
+/* opt-in (DSV41_SEAM_TG8=1, needs DSV41_SEAM_PUSH=1): seam launches with min < M <= max run
  * "<stem>_tg8_push.bin", the HC_BIG build with 8-token groups and wide phase 1 (grid ceil(M/8) x 10, no counters,
  * LDS PL_SEAM_TG8_LDS; same kernargs; outputs bit-identical to the tg16 build). The range wins over tg2 / tg16;
  * tg1 keeps M <= PL_SEAM_TG1_MAX_M. Defaults below; DSV41_SEAM_TG8_MIN / _MAX override (validated). */
 #define PL_SEAM_TG8_MIN_M  64u
-#define PL_SEAM_TG8_MAX_M  256u   /* 12-19 crossover: TG8 beats tg2 at 64 (by 0.8 us, kept tg2), tg4 at 80..96, tg16 at 200; tg16 wins at 512 */
+#define PL_SEAM_TG8_MAX_M  256u   /* crossover: TG8 beats tg2 at 64 (by 0.8 us, kept tg2), tg4 at 80..96, tg16 at 200; tg16 wins at 512 */
 #define PL_SEAM_TG8_LDS    50980u
 void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m);
 int dsv41_launch_tg8(const Dsv41Launch *l);

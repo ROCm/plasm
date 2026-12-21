@@ -103,7 +103,7 @@ typedef struct {
     Dsv41EngineKernel kern_tg1[K_COUNT];   /* seam 1-token-group variants (dsv41_launch_tg1) */
     Dsv41EngineKernel kern_tg2[K_COUNT];   /* seam 2-token-group variants (dsv41_launch_tg2) */
     Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
-    Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only; 12-19) */
+    Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only) */
     Dsv41EngineKernel kern_tg16[K_COUNT];  /* seam 16-token-group prefill variants (dsv41_launch_tg16, push only) */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
