@@ -271,7 +271,8 @@ default rel
 %define CB_AR2_NWG              512             ; its workgroups (256 threads, rows strided): min(M, this)
 ; Dense BF16 GEMM images (kernels/k_cb_dense_*_ergo.asm: the TEP4 Gluon core tep4/gluon/dense_gemm.py,
 ; compiled by gluon/build_dense.py) dispatched by cb_disp_dense; geometry in cb_dg_geom, M ranges in cb_dg_sel_*
-%define CK_DG_BASE              45  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_NORM_ADD_BF16        45  ; engine_kernels/k_cb_ergo_norm_add_bf16_rows (token-parallel shared expert)
+%define CK_DG_BASE              46  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -434,6 +435,7 @@ kn_41: db 'k_cb_lamp_ar2_fused_tp4_ergo.bin',0
 kn_42: db 'ergo_moe_up_m64_n256_k256_b2_w4m2.bin',0
 kn_43: db 'ergo_moe_dn_m64_n256_k256_b2_w4m2.bin',0
 kn_44: db 'k_cb_moe_bucket_m64_ergo.bin',0
+kn_45: db 'k_cb_ergo_norm_add_bf16_rows.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -444,7 +446,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44
+    dq kn_41, kn_42, kn_43, kn_44, kn_45
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -461,6 +463,14 @@ ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_f
 %endif
 cb_ar2_fused_on:    dd CB_AR2_FUSED_DEFAULT ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
 global ergo_dense_gl
+global ergo_shtp_min_m
+; Token-parallel shared expert from this M up (0 = off): GPU r runs the whole shared expert on its quarter
+; of the rows and adds the normed output into its routed partials, so the FFN all-reduce is M rows, not 2M.
+%ifdef ERGO_SHARED_TOKPAR
+ergo_shtp_min_m:    dd ERGO_SHTP_MIN_M
+%else
+ergo_shtp_min_m:    dd 0
+%endif
 ergo_dense_gl:      dd 1                ; 1: dense GEMMs through cb_disp_dense's Gluon images; 0: cb_disp_gemm_bf16_opt only
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
                     dd 0
@@ -4081,9 +4091,19 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     esi, r14d
     call    ergo_get_layer
-    mov     dword [rsp + 64], 0     ; 1 = shared expert folded into the routed all-reduce
+    mov     dword [rsp + 64], 0     ; 1 = shared expert folded into the routed all-reduce, 2 = token-parallel
     cmp     dword [rax + ErgoLayer.is_dense], 0
     jne     .ffn_ar_one
+    mov     ecx, [ergo_shtp_min_m]
+    test    ecx, ecx
+    jz      .no_shtp
+    cmp     [rsp + 8], ecx
+    jb      .no_shtp
+    cmp     qword [rax + ErgoLayer.shared_dn_full], 0
+    je      .no_shtp
+    mov     dword [rsp + 64], 2
+    jmp     .sh_g
+.no_shtp:
     cmp     dword [rsp + 8], CB_FOLD_SH_MAX_M
     ja      .ffn_ar_one
     mov     dword [rsp + 64], 1
@@ -4114,6 +4134,8 @@ muse_cb_forward_816b:
     mov     esi, r14d
     call    ergo_get_layer
     mov     [rsp + 24], rax
+    cmp     dword [rsp + 64], 2
+    je      .shtp_g
 
     mov     r10, [rax + ErgoLayer.shared_up]
     mov     eax, [rsp + 8]
@@ -4133,7 +4155,77 @@ muse_cb_forward_816b:
     inc     ebx
     jmp     .sh_g
 
+.shtp_g:
+    ; Token-parallel shared expert: GPU ebx owns rows r0 .. r0 + n - 1, q = ceil(M / 4),
+    ; r0 = min(M, ebx q), n = min(M - r0, q); whole shared weights (L0-shaped GEMMs, 8192 x 8192)
+    mov     eax, [rsp + 8]
+    add     eax, 3
+    shr     eax, 2
+    mov     ecx, eax
+    imul    ecx, ebx
+    mov     edx, [rsp + 8]
+    cmp     ecx, edx
+    cmova   ecx, edx
+    sub     edx, ecx
+    cmp     edx, eax
+    cmova   edx, eax
+    mov     r12d, ecx               ; r0
+    mov     r13d, edx               ; n
+    test    r13d, r13d
+    jz      .shtp_next
+    mov     rcx, [rbp + CbGpuWs.x_bf16]
+    mov     eax, r12d
+    shl     rax, 14                 ; BF16 row = 16 KiB
+    add     rcx, rax
+    mov     r8, [rsp + 24]
+    mov     r10, [r8 + ErgoLayer.shared_up_full]
+    CB_DENSE DG_L0UP, ebx, [rbp + CbGpuWs.ffn_mid_bf16], rcx, r10, r13d   ; relu(y)^2 -> bf16 [n, 8192]
+    KSTAG   PH_SH_DN
+    mov     r8, [rsp + 24]
+    mov     r10, [r8 + ErgoLayer.shared_dn_full]
+    CB_DENSE DG_L0DN, ebx, [rbp + CbGpuWs.sh_f32], [rbp + CbGpuWs.ffn_mid_bf16], r10, r13d   ; bf16 [n, 8192]
+    KSTAG   PH_NORM_ACC
+    ; routed partial rows r0.. (cb_p2p_a, BF16) += RMSNorm(shared rows) * shared_expert_output_norm
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     ecx, r12d
+    shl     rcx, 14
+    add     rdx, rcx
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.sh_f32]
+    mov     [rax + 0x08], rdx
+    mov     r8, [rsp + 24]
+    mov     rdx, [r8 + ErgoLayer.shared_out_norm]
+    mov     [rax + 0x10], rdx
+    mov     dword [rax + 0x18], MS_F32_ONE
+    mov     dword [rax + 0x1C], MS_HIDDEN
+    mov     r12, rax
+    mov     edi, ebx
+    mov     esi, CK_NORM_ADD_BF16
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, r13d
+    shl     ecx, 8
+    mov     edi, ebx
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue
+.shtp_next:
+    inc     ebx
+    jmp     .sh_g
+
 .sh_ar:
+    cmp     dword [rsp + 64], 2
+    jne     .sh_ar_fold
+    KSTAG   PH_AR_FFN
+    mov     edi, [rsp + 8]          ; one all-reduce of M rows: routed + normed shared -> br_f32
+    mov     esi, CbGpuWs.br_f32
+    call    cb_ar_8k_bf16_to_f32
+    jmp     .ffn_tail
+.sh_ar_fold:
     cmp     dword [rsp + 64], 0
     je      .sh_ar_sep
     KSTAG   PH_AR_FFN

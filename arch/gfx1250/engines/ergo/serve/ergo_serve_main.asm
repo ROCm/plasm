@@ -44,6 +44,7 @@ extern ergo_kstamp_period
 extern ergo_kstamp_path
 extern ergo_attn_pf
 extern ergo_dense_gl
+extern ergo_shtp_min_m
 extern ergo_cb_dspark_init
 extern g_dsp_k
 extern ergo_lamp_err_read
@@ -111,6 +112,7 @@ s_kstamp:       db '--kstamp',0
 s_fault_lamp:   db '--fault-lamp-skip',0
 s_attn_pf:      db '--attn-pf',0
 s_dense_gl:     db '--dense-gl',0
+s_shtp:         db '--shtp-min-m',0
 s_dspark:       db '--dspark',0
 s_spec_k:       db '--spec-k',0
 s_spec_al:      db '--spec-al',0
@@ -902,13 +904,27 @@ _start:
     lea     rsi, [s_dense_gl]
     call    streq
     test    eax, eax
-    jz      .f_dspark
+    jz      .f_shtp
     inc     rbx                     ; --dense-gl <0|1>: dense GEMMs through the Gluon images (default 1)
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
     mov     [ergo_dense_gl], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_shtp:
+    mov     rdi, r14
+    lea     rsi, [s_shtp]
+    call    streq
+    test    eax, eax
+    jz      .f_dspark
+    inc     rbx                     ; --shtp-min-m <M>: token-parallel shared expert from M rows up (0 = off)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_shtp_min_m], eax
     inc     rbx
     jmp     .arg_lp
 .f_dspark:

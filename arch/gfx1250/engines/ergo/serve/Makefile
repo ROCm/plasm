@@ -29,6 +29,13 @@ DEFS      := -DMS_SPX_TP4 -DKV_SWA_WINDOW_DEFAULT=$(SWA_WINDOW) $(EXTRA_DEFS)
 ifeq ($(MOE_TEP4),1)
 DEFS      += -DERGO_MOE_TEP4
 endif
+# Token-parallel shared expert (whole shared weights on every GPU, +14 GB a GPU) from SHTP_MIN_M rows up;
+# SHARED_TOKPAR=0 builds without it (TP4 shared expert only). --shtp-min-m <M> overrides at run time (0 = off).
+SHARED_TOKPAR ?= 1
+SHTP_MIN_M    ?= 192
+ifeq ($(SHARED_TOKPAR),1)
+DEFS      += -DERGO_SHARED_TOKPAR -DERGO_SHTP_MIN_M=$(SHTP_MIN_M)
+endif
 OBJFLAGS  := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 # Fork includes first (ergo/serve, then ergo/ for ergo_consts.inc), then Muse serving.
 ENG_INC   := -I./ -I$(ERGO)/ $(NASM_INC)
@@ -67,6 +74,7 @@ ERGO_REF_KERNELS := \
 ENGINE_KERNELS := \
 	k_cb_ergo_blend_norm_rows \
 	k_cb_ergo_norm_accum_rows \
+	k_cb_ergo_norm_add_bf16_rows \
 	k_cb_ergo_moe_norm_scatter_bf16 \
 	k_cb_ergo_tstamp
 # Ergo kernel variants owned by the kernel/sampling agents (ergo/serve/kernels/*.asm):
