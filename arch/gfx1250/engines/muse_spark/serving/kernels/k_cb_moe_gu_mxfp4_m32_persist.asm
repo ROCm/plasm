@@ -717,42 +717,18 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     5, R_IMM(8), 5
     R4_V_AND_B32_E32     4, 29, 3
 
-    R4_V_MOV_B32_E32     6, R_IMM(0)
-
-    R4_S_MOV_B32_LIT     65, 0x3E800000
+    ; Biased-integer FP4 bin selection (78a304d, 100% bit-exact):
+    R4_S_MOV_B32_LIT     65, 0xC11FFFFF             ; -0x3EE00001
+    R4_V_ADD_NC_U32_E32  6, 65, 4
+    R4_V_LSHRREV_B32_E32 6, R_IMM(22), 6
+    dd (0xD6210000 | 6)                             ; v_med3_u32 v6, 2, 7, v6
+    dd ((R_VSRC(6) << 18) | (R_IMM(7) << 9) | R_IMM(2))
+    R4_S_MOV_B32_LIT     65, 0x3F400000             ; 0.75f
     R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(1)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
-
-    R4_S_MOV_B32_LIT     65, 0x3F400000
+    R4_V_CNDMASK_B32_E32 6, R_IMM(1), 6
+    R4_S_MOV_B32_LIT     65, 0x3E800000             ; 0.25f
     R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(2)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
-
-    R4_S_MOV_B32_LIT     65, 0x3FA00000
-    R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(3)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
-
-    R4_S_MOV_B32_LIT     65, 0x3FE00000
-    R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(4)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
-
-    R4_S_MOV_B32_LIT     65, 0x40200000
-    R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(5)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
-
-    R4_S_MOV_B32_LIT     65, 0x40600000
-    R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(6)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
-
-    R4_S_MOV_B32_LIT     65, 0x40A00000
-    R4_V_CMP_LT_F32_E32  65, 4
-    R4_V_MOV_B32_E32     7, R_IMM(7)
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), 7
+    R4_V_CNDMASK_B32_E32 6, R_IMM(0), 6
 
     R4_V_OR_B32_E32      6, R_VSRC(5), 6
 

@@ -216,7 +216,7 @@ def descriptor(blob):
     kcp = struct.unpack_from("<H", blob, 0x38)[0]
     nuser = (rsrc2 >> 1) & 0x1F
     sysx = [b for b in (7, 8, 9, 10) if rsrc2 >> b & 1]
-    vgpr_alloc = ((rsrc1 & 0x3F) + 1) * 8
+    vgpr_alloc = ((rsrc1 & 0x3F) + 1) * (16 if (kcp & (1 << 10)) else 8)
     return dict(
         lds=lds, scratch=scratch, kernarg=kas, entry=entry, rsrc1=rsrc1, rsrc2=rsrc2, rsrc3=rsrc3, kcp=kcp,
         nuser=nuser, sys_bits=sysx, vgpr_alloc=vgpr_alloc,
