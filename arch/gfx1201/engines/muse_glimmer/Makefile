@@ -4,6 +4,11 @@ BUILD := build
 MAX_SEQ ?= 32768
 MAX_SLOTS ?= 16
 DF_B ?= 16
+# DFlash-2 block size of the TP engines: verify all-reduce traffic grows with the
+# block, and 8 measured best on 4x R9700 (greedy code/prose, 512 tokens).
+TP_DF_B ?= 8
+# Concurrent requests of a TP server replica
+TP_SLOTS ?= 16
 OBJDUMP ?= $(if $(wildcard /opt/rocm/llvm/bin/llvm-objdump),/opt/rocm/llvm/bin/llvm-objdump,$(if $(wildcard /usr/lib/llvm-21/bin/llvm-objdump),/usr/lib/llvm-21/bin/llvm-objdump,$(shell command -v llvm-objdump-21 || command -v llvm-objdump)))
 
 KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
@@ -17,9 +22,17 @@ KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS) -DDF_B=$(DF_B) $(EXTRA_DEFS)
 
-.PHONY: all serve kernels verify-kernels verify clean
+# Tensor-parallel engines: muse_glimmer_tp<N> drives N GPUs in one process.
+TP_SIZES := 1 2 4 8
+TP_KERNELS := k_qk_norm_rope_kv k_gqa_gate_q8 k_swiglu_q8 k_gqa_splitkv_s1 k_gqa_splitkv_s2
+TP_ENGINES := $(patsubst %,$(BUILD)/muse_glimmer_tp%,$(TP_SIZES)) $(patsubst %,$(BUILD)/muse_glimmer_tp%_serve,$(TP_SIZES))
+HOST_FLAGS := $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -I. -Ikernels -f elf64
 
-all: $(BUILD)/muse_glimmer_kfd $(BUILD)/muse_glimmer_kfd_cb
+.PHONY: all serve tp kernels verify-kernels verify clean
+
+all: $(BUILD)/muse_glimmer_kfd $(BUILD)/muse_glimmer_kfd_cb $(TP_ENGINES)
+
+tp: $(TP_ENGINES)
 
 serve: $(BUILD)/muse_glimmer_kfd_cb
 
@@ -55,11 +68,54 @@ $(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtim
 $(BUILD)/muse_glimmer_kfd: $(BUILD)/main.o $(BUILD)/gguf_muse_cli.o $(BUILD)/gguf_dflash2_cli.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
+$(BUILD)/muse_glimmer_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_muse.o $(BUILD)/gguf_dflash2.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $@ $^
+
+$(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1201/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
+
 # k_ar_sandwich_q8 includes the llama3 engine's all-reduce stripe macros
 $(BUILD)/k_ar_sandwich_q8.bin: ../llama3/kernels/k_lamport_ar_res.asm
 
-$(BUILD)/muse_glimmer_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_muse.o $(BUILD)/gguf_dflash2.o $(BUILD)/kfd.o
-	ld -static -nostdlib -z noexecstack -o $@ $^
+$(BUILD)/sample_tp.o: sample_tp.asm muse_glimmer_consts.inc | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(TP_DF_B) $< -o $@
+
+define TP_RULES
+$(BUILD)/dflash_tp$(1).o: dflash_tp.asm muse_tp.inc muse_glimmer_consts.inc $(KERNEL_BINS) $(BUILD)/tp$(1)/k_swiglu_q8.bin | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(TP_DF_B) $$< -o $$@
+
+$(BUILD)/gguf_dflash2_tp$(1).o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(TP_DF_B) -DDF_MGPU $$< -o $$@
+
+$(BUILD)/tp$(1)/%.bin: kernels/%.asm $(wildcard kernels/*.inc) $(ROOT)/toolchain/isa/rdna4_gfx12.inc
+	mkdir -p $$(@D)
+	nasm $(NASM_INC) -Wall -Werror -I kernels -DMG_TP=$(1) -f bin $$< -o $$@
+
+$(BUILD)/main_tp$(1).o: main_tp.asm muse_tp.inc muse_glimmer_consts.inc kernels/mg_tp.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(TP_KERNELS:%=$(BUILD)/tp$(1)/%.bin)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(TP_DF_B) $$< -o $$@
+
+$(BUILD)/main_tp$(1)_serve.o: main_tp.asm serve_tp.inc muse_tp.inc muse_glimmer_consts.inc kernels/mg_tp.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(TP_KERNELS:%=$(BUILD)/tp$(1)/%.bin)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DTP_SERVE -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(TP_SLOTS) -DDF_B=$(TP_DF_B) $$< -o $$@
+
+$(BUILD)/gguf_tp$(1)_s.o: gguf_tp.asm muse_tp.inc muse_glimmer_consts.inc kernels/mg_tp.inc | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(TP_SLOTS) -DDF_B=$(TP_DF_B) $$< -o $$@
+
+$(BUILD)/dflash_tp$(1)_s.o: dflash_tp.asm muse_tp.inc muse_glimmer_consts.inc $(KERNEL_BINS) $(BUILD)/tp$(1)/k_swiglu_q8.bin | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(TP_SLOTS) -DDF_B=$(TP_DF_B) $$< -o $$@
+
+$(BUILD)/gguf_dflash2_tp$(1)_s.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(TP_SLOTS) -DDF_B=$(TP_DF_B) -DDF_MGPU $$< -o $$@
+
+$(BUILD)/muse_glimmer_tp$(1)_serve: $(BUILD)/main_tp$(1)_serve.o $(BUILD)/gguf_tp$(1)_s.o $(BUILD)/sample_tp.o $(BUILD)/dflash_tp$(1)_s.o $(BUILD)/gguf_dflash2_tp$(1)_s.o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $$@ $$^
+
+$(BUILD)/gguf_tp$(1).o: gguf_tp.asm muse_tp.inc muse_glimmer_consts.inc kernels/mg_tp.inc | $(BUILD)
+	nasm $(HOST_FLAGS) -DMG_TP=$(1) -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(TP_DF_B) $$< -o $$@
+
+$(BUILD)/muse_glimmer_tp$(1): $(BUILD)/main_tp$(1).o $(BUILD)/gguf_tp$(1).o $(BUILD)/sample_tp.o $(BUILD)/dflash_tp$(1).o $(BUILD)/gguf_dflash2_tp$(1).o $(BUILD)/kfd_mgpu.o $(BUILD)/kfd.o
+	ld -static -nostdlib -z noexecstack -o $$@ $$^
+endef
+$(foreach n,$(TP_SIZES),$(eval $(call TP_RULES,$(n))))
 
 verify-kernels: $(KERNEL_BINS)
 	@for k in $(KERNELS); do \
