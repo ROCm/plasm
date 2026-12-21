@@ -21,6 +21,7 @@
 bits 64
 %include "rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
+%include "mg_tp.inc"
 
 RDNA4_KERNEL_DESC 256, 40, 0, 24, 0, 0x80
 times (256 - 64) db 0
@@ -30,19 +31,19 @@ times (256 - 64) db 0
     R4_S_LOAD_B64        12, 0, 32                  ; s12=B, s13=n_splits
     R4_S_WAIT_KMCNT      0
 
-    R4_S_LSHR_B32        14, 2, R_IMM(5)            ; s14 = row (0..B-1)
-    R4_S_AND_B32         15, 2, R_IMM(31)           ; s15 = h (0..31)
+    R4_S_LSHR_B32        14, 2, R_IMM(MG_L_QSH)     ; s14 = row (0..B-1)
+    R4_S_AND_B32         15, 2, R_IMM(MG_LNQ - 1)   ; s15 = h (0..31)
 
     ; out_q8 += row * 5120
-    R4_S_MOV_B32_LIT     16, 5120
+    R4_S_MOV_B32_LIT     16, MG_L_ATTN_Q8_STRIDE
     R4_S_MUL_I32         16, 14, 16
     R4_S_ADD_CO_U32      4, 4, 16
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 
     ; Gate ptr (s[6:7]) = qkvg + row * 34816 + 18432 + h * 512
-    R4_S_MOV_B32_LIT     16, 34816
+    R4_S_MOV_B32_LIT     16, MG_L_QKVG_STRIDE
     R4_S_MUL_I32         16, 14, 16
-    R4_S_MOV_B32_LIT     17, 18432
+    R4_S_MOV_B32_LIT     17, MG_L_G_OFF
     R4_S_ADD_CO_U32      16, 16, 17
     R4_S_LSHL_B32        17, 15, R_IMM(9)           ; h * 512
     R4_S_ADD_CO_U32      16, 16, 17
