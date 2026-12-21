@@ -406,8 +406,8 @@ sv_tok_bufs_ptr:    resq 1          ; mmap 256 * 1064960 * 4B (demand-paged)
 sv_cb_full_arena_p: resq 1          ; mmap SV_CB_KV_POOL_PAGES * 6 + 64
 sv_cb_swa_arena_p:  resq 1          ; mmap SV_CB_KV_POOL_PAGES * 6 + 64
 sv_cb_radix_arena_p:resq 1          ; mmap RadixTree arena (82 MiB)
-sv_cb_bt_full_p:    resq 1          ; kfd_mgpu_alloc_shared (16.25 MiB zero-copy GTT!)
-sv_cb_bt_swa_p:     resq 1          ; kfd_mgpu_alloc_shared (16.25 MiB zero-copy GTT!)
+sv_cb_bt_full_p:    resq 1          ; host block table (16.25 MiB), mirrored per GPU by ergo_batch
+sv_cb_bt_swa_p:     resq 1          ; host block table (16.25 MiB), mirrored per GPU by ergo_batch
 sv_cb_tmp_full_p:   resq 1          ; mmap SV_SCHED_MAX_PAGES_REQ * 4
 sv_cb_tmp_swa_p:    resq 1          ; mmap SV_SCHED_MAX_PAGES_REQ * 4
 %else
@@ -5304,12 +5304,13 @@ sv_ensure_arenas:
     mov     rdi, (SV_SCHED_MAX_PAGES_REQ * 4 + 64)
     call    sv_mmap_anon
     mov     [sv_cb_tmp_swa_p], rax
-    ; Zero-copy GPU-coherent GTT block tables (mapped to all 4 GPUs!)
+    ; Block tables: the scheduler's, in plain cached host memory. Kernels read per-GPU VRAM mirrors that
+    ; ergo_cb_forward syncs from these each step (cb_publish_meta); the CPU reads rows here too (ring tracker).
     mov     rdi, (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ * 4)
-    call    kfd_mgpu_alloc_shared
+    call    sv_mmap_anon
     mov     [sv_cb_bt_full_p], rax
     mov     rdi, (SV_SCHED_MAX_REQS * SV_SCHED_MAX_PAGES_REQ * 4)
-    call    kfd_mgpu_alloc_shared
+    call    sv_mmap_anon
     mov     [sv_cb_bt_swa_p], rax
     mov     dword [sv_arenas_inited], 1
 .ea_ret:

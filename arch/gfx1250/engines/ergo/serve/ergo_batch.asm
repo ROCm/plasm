@@ -135,6 +135,7 @@ default rel
 
 ; Offsets inside the coherent GTT metadata slab (cb_shared_meta), TP4 layout
 %define CB_SM_SIZE              524288          ; 512 KiB
+%define CB_BT_BYTES             (CB_MAX_REQS * CB_MAX_PAGES_REQ * 4)   ; one block table
 %define CB_SM_TOK_IDS           0x00000         ; u32[4096] (16 KiB)
 %define CB_SM_TOK_META          0x04000         ; u64[4096] (32 KiB)
 %define CB_SM_ATTN_TILES        0x0C000         ; AttnTileDesc[576] (9 KiB, 16 KiB slot)
@@ -369,6 +370,7 @@ cb_kname_tbl:
 section .data
 global ergo_kstamp_period, ergo_kstamp_path
 global ergo_attn_pf
+global cb_bt_sync_blocks
 global cb_get_ws, cb_alloc_ka, cb_disp_gemm_bf16_opt, cb_ar_8k_bf16_to_f32, cb_p2p_a  ; DSpark runner
 ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_fp8_ergo (32-token tiles); 0: pairv
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
@@ -425,8 +427,18 @@ ergo_fault_lamp_skip: resd 1         ; test only (--fault-lamp-skip N): rank 3 w
 cb_fault_ar_calls:  resd 1
 cb_fault_skip_now:  resd 1
 cb_4wg_enabled:     resd 1           ; 1 = fused 1-hop AR for M <= 32 (Muse default on TP4)
-cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer
-cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer
+; Per-step metadata and block tables live in each GPU's VRAM (CPU-visible), not in host memory: kernels read
+; them every layer. Metadata is staged in cb_meta_host and written to every GPU's copy each step; block-table
+; rows are synced as deltas against cb_bt_*_shadow (what the mirrors hold), for the rows this step reads.
+cb_meta_dev:        resq CB_MAX_GPUS     ; VRAM, CB_SM_SIZE each (CB_SM_* layout)
+cb_bt_full_dev:     resq CB_MAX_GPUS     ; VRAM mirror of the scheduler's bt_full (same row stride)
+cb_bt_swa_dev:      resq CB_MAX_GPUS     ; VRAM mirror of bt_swa
+cb_bt_need:         resd CB_MAX_REQS     ; this step: pages read per request slot (0 = not in the batch)
+cb_bt_sync_blocks:  resq 1               ; 32-byte blocks written to the mirrors (all steps, diagnostics)
+alignb 4096
+cb_meta_host:       resb CB_SM_SIZE      ; host staging of the CB_SM_* layout
+cb_bt_full_shadow:  resb CB_BT_BYTES     ; copy of what every GPU's bt_full mirror holds
+cb_bt_swa_shadow:   resb CB_BT_BYTES
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles
 cb_n_pf_tiles:      resd 1           ; > 0: this step's prefill tiles (CB_SM_ATTN_PF_TILES) go to k_cb_gqa_pf
 cb_n_dec_tiles:     resd 1           ; with them, the single-tile requests (CB_SM_ATTN_DEC_TILES): decodev / pairv
@@ -1193,6 +1205,50 @@ muse_cb_init:
     test    rax, rax
     jz      .fail_oom
     mov     [cb_shared_meta], rax
+
+    ; Per-GPU VRAM (CPU-visible): step metadata + block-table mirrors, zeroed to match the zero shadow
+    push    rbx
+    xor     ebx, ebx
+.dm_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .dm_done
+    mov     edi, ebx
+    mov     rsi, CB_SM_SIZE
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .dm_oom
+    mov     [cb_meta_dev + rbx*8], rax
+    mov     edi, ebx
+    mov     rsi, CB_BT_BYTES
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .dm_oom
+    mov     [cb_bt_full_dev + rbx*8], rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, CB_BT_BYTES / 8
+    rep     stosq
+    mov     edi, ebx
+    mov     rsi, CB_BT_BYTES
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .dm_oom
+    mov     [cb_bt_swa_dev + rbx*8], rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, CB_BT_BYTES / 8
+    rep     stosq
+    inc     ebx
+    jmp     .dm_g
+.dm_oom:
+    pop     rbx
+    jmp     .fail_oom
+.dm_done:
+    pop     rbx
+    sfence
 
     ; Sticky Lamport poll-timeout word (lamp_err.inc): one u32 in coherent GTT, all GPUs
     ; store / read it at system scope; only a process restart clears it.
@@ -2551,7 +2607,7 @@ muse_cb_forward_816b:
     call    cb_kstamp_begin         ; sampled steps: arm per-kernel stamps (preserves all)
 
     ; Upload tok_ids, tok_meta, attn_tiles (+ LM row map) -> coherent GTT slab
-    mov     r13, [cb_shared_meta]
+    lea     r13, [cb_meta_host]     ; host staging; cb_publish_meta writes each GPU's VRAM copy
     mov     [rsp + 40], r13
 
     lea     rdi, [r13 + CB_SM_TOK_IDS]
@@ -2699,11 +2755,13 @@ muse_cb_forward_816b:
 .msp_done:
     mov     [cb_max_seq_pos], edx
 
-    ; Zero-copy block tables (allocated in coherent GTT by the serve layer)
-    mov     rax, [r12 + CbFwdArgs.bt_full]
-    mov     [cb_cur_bt_full], rax
-    mov     rax, [r12 + CbFwdArgs.bt_swa]
-    mov     [cb_cur_bt_swa], rax
+    ; Publish this step's metadata and block-table rows into every GPU's VRAM. GPUs are idle here; the
+    ; step's first kernel is enqueued with a system-scope acquire, so no stale L2 lines of them survive.
+    mov     rdi, r12
+    mov     esi, [rsp + 8]          ; M
+    mov     edx, [rsp + 12]         ; n_tiles
+    mov     ecx, [rsp + 48]         ; n_lm (row-map entries)
+    call    cb_publish_meta
     sfence
 
     ; --- Stage 0: F32 embedding rows -> x_hidden (host gather into CPU-visible VRAM) ---
@@ -2834,14 +2892,14 @@ muse_cb_forward_816b:
     mov     r10, CB_KV_FP8_PLANE_B
     add     r9, r10
     mov     [rax + 0x20], r9        ; v_pool[il]
-    mov     rdx, [rsp + 40]
+    mov     rdx, [cb_meta_dev + rbx*8]
     lea     r10, [rdx + CB_SM_TOK_META]
     mov     [rax + 0x28], r10
     mov     ecx, [r8 + ErgoLayer.is_full_attn]
-    mov     r10, [cb_cur_bt_swa]
+    mov     r10, [cb_bt_swa_dev + rbx*8]
     test    ecx, ecx
     jz      .qkv_bt_ok
-    mov     r10, [cb_cur_bt_full]
+    mov     r10, [cb_bt_full_dev + rbx*8]
 .qkv_bt_ok:
     mov     [rax + 0x30], r10
     mov     edx, [rsp + 8]
@@ -3000,13 +3058,13 @@ muse_cb_forward_816b:
     mov     dword [rax + 0x3C], 0xFFFFFFFF
     mov     edx, [rsp + 8]
     mov     [rax + 0x40], edx       ; M_total
-    mov     r10, [cb_cur_bt_swa]
+    mov     r10, [cb_bt_swa_dev + rbx*8]
     test    ecx, ecx
     jz      .gqa_bt_ok
-    mov     r10, [cb_cur_bt_full]
+    mov     r10, [cb_bt_full_dev + rbx*8]
 .gqa_bt_ok:
     mov     [rax + 0x48], r10
-    mov     rdx, [rsp + 40]
+    mov     rdx, [cb_meta_dev + rbx*8]
     lea     r10, [rdx + CB_SM_ATTN_TILES]
     mov     [rax + 0x50], r10
     mov     r9, [cb_kv_scale_base + rbx*8]
@@ -3060,7 +3118,7 @@ muse_cb_forward_816b:
     test    ecx, ecx
     jz      .gqa_pf_main
     mov     [r12 + 0x2C], ecx
-    mov     rdx, [rsp + 40]
+    mov     rdx, [cb_meta_dev + rbx*8]
     lea     r10, [rdx + CB_SM_ATTN_DEC_TILES]
     mov     [r12 + 0x50], r10
     KSTAG   PH_ATTN_DEC
@@ -3114,7 +3172,7 @@ muse_cb_forward_816b:
     mov     [rax + 0x30], rdx       ; v_scale_pool[il]
     mov     rdx, [r12 + 0x48]
     mov     [rax + 0x38], rdx       ; block table
-    mov     rdx, [rsp + 40]
+    mov     rdx, [cb_meta_dev + rbx*8]
     lea     rdx, [rdx + CB_SM_ATTN_PF_TILES]
     mov     [rax + 0x40], rdx       ; prefill tiles
     mov     dword [rax + 0x48], CB_KV_POOL_PAGES
@@ -3699,7 +3757,7 @@ muse_cb_forward_816b:
     mov     [rax + 0x00], rdx
     mov     rdx, [rbp + CbGpuWs.x_bf16]
     mov     [rax + 0x08], rdx
-    mov     rdx, [rsp + 40]
+    mov     rdx, [cb_meta_dev + rbx*8]
     add     rdx, CB_SM_LM_ROWS
     mov     [rax + 0x10], rdx
     mov     dword [rax + 0x18], MS_HIDDEN
@@ -3821,6 +3879,166 @@ muse_cb_forward_816b:
     pop     r12
     pop     rbp
     pop     rbx
+    ret
+
+
+; ============================================================================
+; cb_publish_meta(rdi = CbFwdArgs*, esi = M, edx = n_tiles, ecx = n_lm)
+; Writes this step's GPU-read metadata from cb_meta_host into every GPU's cb_meta_dev (tok_meta, the tile
+; lists, the LM row map), then syncs the block-table rows the step reads into every GPU's VRAM mirrors:
+; for each request slot in the batch, entries [0, pages needed) of bt_full and bt_swa are compared in
+; 32-byte blocks against the shadow, and only changed blocks are written (to the shadow and every mirror).
+; The scheduler's tables are plain host memory; nothing on the GPU reads them.
+; ============================================================================
+cb_publish_meta:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24
+    mov     r12, rdi
+    mov     [rsp + 0], esi          ; M
+    mov     [rsp + 4], edx          ; n_tiles
+    mov     [rsp + 8], ecx          ; n_lm
+
+    ; 1. metadata, every GPU
+    xor     ebx, ebx
+.pm_g:
+    cmp     ebx, [g_n_gpus]
+    jge     .pm_bt
+    mov     rbp, [cb_meta_dev + rbx*8]
+    lea     rsi, [cb_meta_host + CB_SM_TOK_META]
+    lea     rdi, [rbp + CB_SM_TOK_META]
+    mov     ecx, [rsp + 0]          ; M u64
+    rep     movsq
+    lea     rsi, [cb_meta_host + CB_SM_ATTN_TILES]
+    lea     rdi, [rbp + CB_SM_ATTN_TILES]
+    mov     ecx, [rsp + 4]
+    shl     ecx, 1                  ; 16 B a tile
+    rep     movsq
+    mov     ecx, [cb_n_pf_tiles]
+    test    ecx, ecx
+    jz      .pm_lm
+    lea     rsi, [cb_meta_host + CB_SM_ATTN_PF_TILES]
+    lea     rdi, [rbp + CB_SM_ATTN_PF_TILES]
+    shl     ecx, 1
+    rep     movsq
+    mov     ecx, [cb_n_dec_tiles]
+    lea     rsi, [cb_meta_host + CB_SM_ATTN_DEC_TILES]
+    lea     rdi, [rbp + CB_SM_ATTN_DEC_TILES]
+    shl     ecx, 1
+    rep     movsq
+.pm_lm:
+    cmp     qword [r12 + CbFwdArgs.lm_row_idx], 0
+    je      .pm_g_next
+    mov     ecx, [rsp + 8]
+    test    ecx, ecx
+    jle     .pm_g_next
+    lea     rsi, [cb_meta_host + CB_SM_LM_ROWS]
+    lea     rdi, [rbp + CB_SM_LM_ROWS]
+    rep     movsd
+.pm_g_next:
+    inc     ebx
+    jmp     .pm_g
+
+    ; 2. block tables: pages needed per slot = max over its tiles of (seq_pos + tile_m - 1) / 16 + 1
+.pm_bt:
+    lea     rdi, [cb_bt_need]
+    xor     eax, eax
+    mov     ecx, CB_MAX_REQS
+    rep     stosd
+    mov     rsi, [r12 + CbFwdArgs.attn_tiles]
+    mov     ecx, [rsp + 4]
+.pm_need:
+    test    ecx, ecx
+    jz      .pm_rows
+    mov     edx, [rsi + 8]          ; req_slot
+    cmp     edx, CB_MAX_REQS
+    jae     .pm_need_next
+    mov     eax, [rsi + 4]          ; seq_pos
+    add     eax, [rsi + 12]         ; + tile_m
+    dec     eax
+    shr     eax, 4
+    inc     eax                     ; pages
+    add     eax, 7
+    and     eax, -8                 ; whole 32-byte blocks
+    cmp     eax, [r12 + CbFwdArgs.max_pages_req]
+    jbe     .pm_need_cap
+    mov     eax, [r12 + CbFwdArgs.max_pages_req]
+.pm_need_cap:
+    cmp     eax, [cb_bt_need + rdx*4]
+    jbe     .pm_need_next
+    mov     [cb_bt_need + rdx*4], eax
+.pm_need_next:
+    add     rsi, 16
+    dec     ecx
+    jmp     .pm_need
+.pm_rows:
+    xor     r13d, r13d              ; slot
+.pm_slot:
+    cmp     r13d, CB_MAX_REQS
+    jge     .pm_done
+    mov     r14d, [cb_bt_need + r13*4]
+    test    r14d, r14d
+    jz      .pm_slot_next
+    mov     eax, r13d
+    imul    eax, [r12 + CbFwdArgs.max_pages_req]
+    shl     rax, 2
+    mov     r15, rax                ; row byte offset
+    mov     rdi, [r12 + CbFwdArgs.bt_full]
+    lea     rsi, [cb_bt_full_shadow]
+    lea     rdx, [cb_bt_full_dev]
+    call    cb_sync_bt_row
+    mov     rdi, [r12 + CbFwdArgs.bt_swa]
+    lea     rsi, [cb_bt_swa_shadow]
+    lea     rdx, [cb_bt_swa_dev]
+    call    cb_sync_bt_row
+.pm_slot_next:
+    inc     r13d
+    jmp     .pm_slot
+.pm_done:
+    vzeroupper
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; cb_sync_bt_row(rdi = source table, rsi = shadow, rdx = &mirror pointers[gpu]; r15 = row byte offset,
+; r14d = entries to sync, a multiple of 8). Clobbers rax, rcx, r8-r11, ymm0-1.
+cb_sync_bt_row:
+    add     rdi, r15
+    add     rsi, r15
+    xor     ecx, ecx                ; byte offset in the row
+    lea     r8d, [r14d * 4]
+.sb_lp:
+    cmp     ecx, r8d
+    jae     .sb_ret
+    vmovdqu ymm0, [rdi + rcx]
+    vpcmpeqd ymm1, ymm0, [rsi + rcx]
+    vpmovmskb eax, ymm1
+    cmp     eax, -1
+    je      .sb_next
+    vmovdqu [rsi + rcx], ymm0
+    inc     qword [cb_bt_sync_blocks]
+    xor     r9d, r9d
+.sb_g:
+    cmp     r9d, [g_n_gpus]
+    jge     .sb_next
+    mov     r10, [rdx + r9*8]
+    add     r10, r15
+    vmovdqu [r10 + rcx], ymm0
+    inc     r9d
+    jmp     .sb_g
+.sb_next:
+    add     ecx, 32
+    jmp     .sb_lp
+.sb_ret:
     ret
 
 ; ============================================================================
