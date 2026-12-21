@@ -1,0 +1,1211 @@
+; ============================================================================
+; arch/gfx1250/engines/ergo/serve/ergo_serve_main.asm
+; Entry point of ergo_serve_kfd: Ergo (Amazon-FMR/Ergo) TP4/EP4 serving on
+; 4x gfx1250 through the forked Muse Spark continuous-batching engine.
+;
+; Usage (Muse-compatible positional layout):
+;   ergo_serve_kfd <model_dir> [n_shards=65] [n_gpus=4] [--serve <port>]
+;                  [--kern-dir <dir>] [--load-only]
+;   model_dir default /mnt/data/models/Ergo. n_shards is accepted for CLI
+;   compatibility (safetensors_ergo.asm opens model-0000N-of-00065 itself).
+;   n_gpus must be 4 (TP4/EP4 only). --kern-dir: directory holding every
+;   kernel .bin the engine loads (default: directory of this executable,
+;   i.e. ergo/serve/build/). Without --serve the process loads the model,
+;   initialises the engine and exits (smoke test).
+;
+; Flow: kfd_mgpu_init(4) -> ergo_load_model (safetensors_ergo.asm: TP4/EP4
+; split, wqkv per-rank slicing, transposes) -> per-layer residual
+; coefficients bc = sigmoid(s), rc = sqrt(1 - bc^2) in place
+; (k_ergo_init_res_coeff, as ergo_main.asm) -> ergo_cb_init -> muse_serve_loop
+; (ergo_serve.asm) with g_dflash2_dir = 0 (no drafter).
+;
+; Also provides the symbols the forked serve layer references from Muse's
+; muse_main.asm: g_n_gpus, g_dflash2_dir, g_kern_dir, g_vocab_per_gpu,
+; g_argmax_vals/ids, g_draft_len, muse_print_*, and stubs for the c=1 /
+; legacy chunked-prefill / DFlash2 entry points (never reached on the TP4 CB
+; path; they return -38 so a stray call fails loudly instead of corrupting).
+; ============================================================================
+bits 64
+default rel
+
+%include "kfd_consts.inc"
+%include "ergo_serve_consts.inc"
+%include "scheduler_consts.inc"
+%include "ergo_batch_consts.inc"
+
+extern kfd_mgpu_init
+extern kfd_mgpu_alloc_shared
+extern kfd_mgpu_enqueue
+extern kfd_mgpu_sync_all
+extern kfd_mgpu_fini
+extern ergo_fault_lamp_skip
+extern sv_slog_fd
+extern ergo_kstamp_period
+extern ergo_kstamp_path
+extern ergo_attn_pf
+extern ergo_cb_dspark_init
+extern g_dsp_k
+extern ergo_lamp_err_read
+extern ergo_load_model
+extern ergo_get_layer
+extern g_ergo_vram_per_gpu
+extern g_ergo_embed_host
+extern ergo_cb_init
+extern ergo_cb_forward
+extern ergo_cb_get_hidden
+extern ergo_cb_debug_layers
+extern muse_serve_loop
+
+%define SYS_readlink        89
+%ifndef SYS_open
+%define SYS_open            2
+%endif
+%ifndef SYS_close
+%define SYS_close           3
+%endif
+%define SYS_madvise         28
+%define MADV_WILLNEED       3
+%define SYS_nanosleep       35
+%define SYS_clock_gettime   228
+%define CLOCK_MONOTONIC     1
+%define ST_MAX_PROMPT       2048            ; selftest prompt cap (tokens)
+%define ST_PAGES_REQ        4096            ; selftest block table: 4096 pages = 65536 tokens
+
+global _start
+global g_n_gpus
+global g_dflash2_dir
+global g_kern_dir
+global g_vocab_per_gpu
+global g_argmax_vals
+global g_argmax_ids
+global g_draft_len
+global g_spec_al100
+global g_spec_debug
+global muse_print_str
+global muse_print_hex64
+global muse_print_dec
+global muse_forward_token
+global muse_forward_b8
+global muse_serve_reset_lamport
+global muse_serve_get_logits_local
+global df_draft_b8
+global muse_prefill_init
+global muse_prefill_chunked_816b
+global muse_prefill_set_df_committed_pos
+
+section .rodata
+msg_banner:     db '[ERGO-SERVE] Ergo 1.1T-A55B MXFP4, 4x gfx1250 TP4/EP4, continuous batching (forked Muse Spark engine)',10,0
+msg_usage:      db 'usage: ergo_serve_kfd <model_dir> [n_shards=65] [n_gpus=4] [--serve <port>] [--kern-dir <dir>] [--load-only]',10
+                db '       [--layers N] [--dump <file>] [--selftest <n_gen> <tok0> [tok1 ...]]  (must be last)',10,0
+msg_st_pf:      db '[ERGO-SELFTEST] prefill M=',0
+msg_st_tok:     db 'TOK ',0
+msg_st_us:      db ' us=',0
+msg_st_sp:      db ' ',0
+msg_st_err:     db '[ERGO-SELFTEST] ergo_cb_forward failed err=-',0
+msg_st_dump:    db '[ERGO-SELFTEST] wrote GPU0 x_hidden F32 [M, 8192] of the prefill to ',0
+msg_st_done:    db '[ERGO-SELFTEST] done',10,0
+s_layers:       db '--layers',0
+s_step_log:     db '--step-log',0
+s_kstamp:       db '--kstamp',0
+s_fault_lamp:   db '--fault-lamp-skip',0
+s_attn_pf:      db '--attn-pf',0
+s_dspark:       db '--dspark',0
+s_spec_k:       db '--spec-k',0
+s_spec_al:      db '--spec-al',0
+s_spec_dbg:     db '--spec-debug',0
+msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
+msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0
+msg_dsp_err:    db '[ERGO-SERVE] ERR: ergo_cb_dspark_init failed',10,0
+msg_dsp_k:      db '[ERGO-SERVE] ERR: --spec-k must be 1..7, --spec-al 1.00..K+1',10,0
+msg_st_lamp:    db ' lamport_err=',0   ; test only: rank 3 skips its N-th fused 1-hop all-reduce
+s_dump:         db '--dump',0
+s_selftest:     db '--selftest',0
+msg_ngpu:       db '[ERGO-SERVE] ERR: n_gpus must be 4 (TP4/EP4)',10,0
+msg_kfd_err:    db '[ERGO-SERVE] ERR: kfd_mgpu_init(4) failed',10,0
+msg_load_err:   db '[ERGO-SERVE] ERR: ergo_load_model failed',10,0
+msg_load_ok:    db '[ERGO-SERVE] weights loaded',10,0
+msg_vram_1:     db '[ERGO-SERVE] GPU',0
+msg_vram_2:     db ' weights_MiB=',0
+msg_res_err:    db '[ERGO-SERVE] ERR: residual-coefficient init failed',10,0
+msg_cb_err:     db '[ERGO-SERVE] ERR: ergo_cb_init failed',10,0
+msg_kdir:       db '[ERGO-SERVE] kernel dir: ',0
+msg_ready:      db '[ERGO-SERVE] engine ready',10,0
+msg_noserve:    db '[ERGO-SERVE] no --serve <port>: load + init smoke test done',10,0
+msg_serve_err:  db '[ERGO-SERVE] serve loop init error',10,0
+msg_serve_hold: db '[ERGO-SERVE] serve loop: GPU wait failed; holding idle for inspection',10,0
+msg_drain:      db '[ERGO-SERVE] serve loop drained cleanly',10,0
+msg_stub:       db '[ERGO-SERVE] FATAL: Muse-only entry point called (not ported): ',0
+s_fwd_tok:      db 'muse_forward_token',10,0
+s_fwd_b8:       db 'muse_forward_b8',10,0
+s_df_b8:        db 'df_draft_b8',10,0
+s_pf_chunk:     db 'muse_prefill_chunked_816b',10,0
+msg_nl:         db 10,0
+s_serve:        db '--serve',0
+s_kdir:         db '--kern-dir',0
+s_loadonly:     db '--load-only',0
+s_proc_exe:     db '/proc/self/exe',0
+def_model_dir:  db '/mnt/data/models/Ergo',0
+hex_digits:     db '0123456789abcdef'
+
+align 16
+bin_init_res:
+    incbin "build/k_ergo_init_res_coeff.bin"
+bin_init_res_end:
+
+section .data
+align 8
+g_n_gpus:           dd 4
+g_draft_len:        dd 1                ; no drafter: 1 token per decode step; DSpark: K + 1 verify rows
+g_spec_al100:       dd 0                ; > 0: synthetic acceptance at AL = g_spec_al100 / 100 (--spec-al)
+g_dsp_dir_arg:      dq 0                ; --dspark <dir>
+g_spec_debug:       dd 0                ; --spec-debug: print draft blocks
+                    dd 0
+g_spec_k_arg:       dd 6                ; --spec-k (draft tokens a step)
+                    dd 0
+g_vocab_per_gpu:    dd MS_VOCAB_PER_GPU
+                    dd 0
+g_dflash2_dir:      dq 0                ; 0 = no drafter (draft_b = 1)
+g_kern_dir:         dq 0
+g_argmax_vals:      dq 0                ; c=1 path buffers (unused on the CB path)
+g_argmax_ids:       dq 0
+
+section .bss
+alignb 8
+g_model_dir:        resq 1
+g_serve_port:       resd 1
+g_load_only:        resd 1
+g_kdesc_init_res:   resq 1
+g_res_ka:           resq 1
+g_exe_dir:          resb 4096
+g_num_buf:          resb 32
+g_selftest:         resd 1
+g_st_ngen:          resd 1
+g_st_nprompt:       resd 1
+g_dump_path:        resq 1
+g_st_bt_full:       resq 1
+g_st_bt_swa:        resq 1
+g_st_ts:            resq 4
+g_st_rc:            resd 1      ; run_selftest result: 0 ok, -22 setup, other < 0 GPU failure
+alignb 16
+g_st_args:          resb CbFwdArgs_size
+g_st_prompt:        resd ST_MAX_PROMPT
+g_st_tok_ids:       resd ST_MAX_PROMPT
+g_st_tok_meta:      resq ST_MAX_PROMPT
+g_st_tiles:         resb (16 * (ST_MAX_PROMPT / 8))
+g_st_out:           resd ST_MAX_PROMPT
+
+section .text
+
+; muse_print_str(rdi = zero-terminated string) -> stdout
+muse_print_str:
+    push    rsi
+    push    rdx
+    push    rcx
+    push    r11
+    push    rax
+    push    rdi
+    mov     rsi, rdi
+    xor     edx, edx
+.lp:
+    cmp     byte [rsi + rdx], 0
+    je      .wr
+    inc     rdx
+    jmp     .lp
+.wr:
+    mov     eax, SYS_write
+    mov     edi, 1
+    syscall
+    pop     rdi
+    pop     rax
+    pop     r11
+    pop     rcx
+    pop     rdx
+    pop     rsi
+    ret
+
+; muse_print_dec(rdi = u64)
+muse_print_dec:
+    push    rbx
+    push    rcx
+    push    rdx
+    push    rax
+    push    rdi
+    lea     rbx, [g_num_buf + 31]
+    mov     byte [rbx], 0
+    mov     rax, rdi
+    test    rax, rax
+    jnz     .lp
+    dec     rbx
+    mov     byte [rbx], '0'
+    jmp     .pr
+.lp:
+    xor     edx, edx
+    mov     rcx, 10
+    div     rcx
+    add     dl, '0'
+    dec     rbx
+    mov     [rbx], dl
+    test    rax, rax
+    jnz     .lp
+.pr:
+    mov     rdi, rbx
+    call    muse_print_str
+    pop     rdi
+    pop     rax
+    pop     rdx
+    pop     rcx
+    pop     rbx
+    ret
+
+; muse_print_hex64(rdi = u64) -> "0x" + 16 hex digits
+muse_print_hex64:
+    push    rbx
+    push    rcx
+    push    rdx
+    push    rax
+    push    rdi
+    lea     rbx, [g_num_buf]
+    mov     byte [rbx], '0'
+    mov     byte [rbx + 1], 'x'
+    mov     rax, rdi
+    mov     ecx, 2                  ; output position 2..17
+.lp:
+    mov     rdx, rax
+    shr     rdx, 60
+    lea     r8, [hex_digits]
+    mov     dl, [r8 + rdx]
+    mov     [rbx + rcx], dl
+    shl     rax, 4
+    inc     ecx
+    cmp     ecx, 18
+    jb      .lp
+    mov     byte [rbx + 18], 0
+    mov     rdi, rbx
+    call    muse_print_str
+    pop     rdi
+    pop     rax
+    pop     rdx
+    pop     rcx
+    pop     rbx
+    ret
+
+atoi_u32:
+    xor     eax, eax
+.lp:
+    movzx   edx, byte [rdi]
+    cmp     dl, '0'
+    jb      .ret
+    cmp     dl, '9'
+    ja      .ret
+    imul    eax, eax, 10
+    sub     edx, '0'
+    add     eax, edx
+    inc     rdi
+    jmp     .lp
+.ret:
+    ret
+
+; parse_x100(rdi = "3.96" | "4" | "3.9") -> eax = value * 100 (two decimals, rest ignored)
+parse_x100:
+    push    rbx
+    call    atoi_u32                ; integer part; rdi left at the first non-digit
+    imul    ebx, eax, 100
+    cmp     byte [rdi], '.'
+    jne     .px_done
+    inc     rdi
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .px_done
+    imul    eax, eax, 10
+    add     ebx, eax
+    inc     rdi
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .px_done
+    add     ebx, eax
+.px_done:
+    mov     eax, ebx
+    pop     rbx
+    ret
+
+; streq(rdi, rsi) -> eax = 1 if equal
+streq:
+.lp:
+    mov     al, [rdi]
+    cmp     al, [rsi]
+    jne     .ne
+    test    al, al
+    jz      .eq
+    inc     rdi
+    inc     rsi
+    jmp     .lp
+.eq:
+    mov     eax, 1
+    ret
+.ne:
+    xor     eax, eax
+    ret
+
+; --- Stubs for Muse-only entry points referenced by the forked serve layer ---
+stub_fail:
+    push    rdi
+    lea     rdi, [msg_stub]
+    call    muse_print_str
+    pop     rdi
+    call    muse_print_str
+    mov     eax, -38
+    ret
+
+muse_forward_token:
+    lea     rdi, [s_fwd_tok]
+    jmp     stub_fail
+muse_forward_b8:
+    lea     rdi, [s_fwd_b8]
+    jmp     stub_fail
+df_draft_b8:
+    lea     rdi, [s_df_b8]
+    jmp     stub_fail
+muse_prefill_chunked_816b:
+    lea     rdi, [s_pf_chunk]
+    jmp     stub_fail
+muse_prefill_init:
+    xor     eax, eax                ; legacy chunked prefill: nothing to initialise
+    ret
+muse_prefill_set_df_committed_pos:
+    ret
+muse_serve_reset_lamport:
+    ret                             ; c=1 Lamport inboxes do not exist in this engine
+muse_serve_get_logits_local:
+    xor     eax, eax
+    ret
+
+; init_res_coeffs -> eax = 0 or < 0
+; For every layer and GPU: (bc, rc) = f(scale) in place: the loader put the raw
+; post_*_residual.scale in .attn_res_bc / .ffn_res_bc and allocated .*_res_rc.
+init_res_coeffs:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    ; kernel image in coherent GTT (+32 KiB guard added by kfd_mgpu_alloc_shared)
+    mov     rdi, (bin_init_res_end - bin_init_res)
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .fail
+    mov     [g_kdesc_init_res], rax
+    mov     rdi, rax
+    lea     rsi, [bin_init_res]
+    mov     rcx, (bin_init_res_end - bin_init_res)
+    rep     movsb
+    ; kernargs: 4 GPUs x 2 x 32 B per layer, one layer at a time
+    mov     rdi, 4096
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .fail
+    mov     [g_res_ka], rax
+    sfence
+
+    xor     r12d, r12d              ; layer
+.lay_lp:
+    xor     ebx, ebx                ; gpu
+.gpu_lp:
+    mov     edi, ebx
+    mov     esi, r12d
+    call    ergo_get_layer
+    mov     r13, rax
+    xor     r15d, r15d              ; 0 = attn, 1 = ffn
+.half_lp:
+    ; ka = g_res_ka + (gpu * 2 + half) * 64
+    lea     eax, [rbx * 2 + r15]
+    shl     eax, 6
+    mov     r14, [g_res_ka]
+    add     r14, rax
+    mov     rcx, [r13 + ErgoLayer.attn_res_bc]
+    mov     rdx, [r13 + ErgoLayer.attn_res_rc]
+    test    r15d, r15d
+    jz      .h_ok
+    mov     rcx, [r13 + ErgoLayer.ffn_res_bc]
+    mov     rdx, [r13 + ErgoLayer.ffn_res_rc]
+.h_ok:
+    test    rcx, rcx
+    jz      .fail
+    test    rdx, rdx
+    jz      .fail
+    mov     [r14 + 0x00], rcx       ; bc_out
+    mov     [r14 + 0x08], rdx       ; rc_out
+    mov     [r14 + 0x10], rcx       ; scale_in (in place)
+    mov     dword [r14 + 0x18], MS_HIDDEN
+    mov     dword [r14 + 0x1C], 0
+    sfence
+    mov     edi, ebx
+    mov     rsi, [g_kdesc_init_res]
+    mov     rdx, r14
+    mov     ecx, MS_HIDDEN
+    mov     r8d, 64
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+    inc     r15d
+    cmp     r15d, 2
+    jl      .half_lp
+    inc     ebx
+    cmp     ebx, 4
+    jl      .gpu_lp
+    call    kfd_mgpu_sync_all       ; kernargs are reused by the next layer
+    test    rax, rax
+    js      .gpu_fail
+    inc     r12d
+    cmp     r12d, MS_N_LAYER
+    jl      .lay_lp
+    xor     eax, eax
+    jmp     .ret
+.gpu_fail:
+    mov     eax, -2                 ; GPU work may still be queued: caller must not tear down
+    jmp     .ret
+.fail:
+    mov     eax, -1
+.ret:
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+
+; ----------------------------------------------------------------------------
+; run_selftest: one request (slot 0) through ergo_cb_forward without the HTTP
+; layer. Prefill the prompt (LM row = last token), then n_gen-1 greedy decode
+; steps. Prints "TOK <i> <id> us=<step us>". --layers N runs only layers
+; 0..N-1; --dump <file> writes GPU0 x_hidden F32 [M, 8192] after the prefill
+; (compare with tools/ergo_ref_layers.py).
+; ----------------------------------------------------------------------------
+st_now_us:
+    mov     eax, SYS_clock_gettime
+    mov     edi, CLOCK_MONOTONIC
+    lea     rsi, [g_st_ts]
+    syscall
+    mov     rax, [g_st_ts]
+    imul    rax, rax, 1000000
+    mov     rcx, rax
+    mov     rax, [g_st_ts + 8]
+    xor     edx, edx
+    mov     r8d, 1000
+    div     r8
+    add     rax, rcx
+    ret
+
+run_selftest:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    ; zero-copy block tables in coherent GTT: identity pages for slot 0
+    mov     rdi, (ST_PAGES_REQ * 4)
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .fail
+    mov     [g_st_bt_full], rax
+    mov     rdi, (ST_PAGES_REQ * 4)
+    call    kfd_mgpu_alloc_shared
+    test    rax, rax
+    jz      .fail
+    mov     [g_st_bt_swa], rax
+    xor     ecx, ecx
+.bt_lp:
+    mov     rdx, [g_st_bt_full]
+    mov     [rdx + rcx*4], ecx
+    mov     rdx, [g_st_bt_swa]
+    mov     [rdx + rcx*4], ecx
+    inc     ecx
+    cmp     ecx, ST_PAGES_REQ
+    jl      .bt_lp
+    sfence
+
+    ; ---- prefill ----
+    mov     r12d, [g_st_nprompt]        ; M
+    xor     ecx, ecx
+.pf_fill:
+    lea     rdx, [g_st_prompt]
+    mov     eax, [rdx + rcx*4]
+    lea     rdx, [g_st_tok_ids]
+    mov     [rdx + rcx*4], eax
+    lea     rdx, [g_st_tok_meta]
+    mov     qword [rdx + rcx*8], rcx    ; seq_pos = i, req_slot = 0
+    inc     ecx
+    cmp     ecx, r12d
+    jl      .pf_fill
+    ; tiles of 8: {tok_offset, seq_pos, req_slot, tile_m}
+    xor     ecx, ecx                    ; tok offset
+    xor     r13d, r13d                  ; n_tiles
+.pf_tiles:
+    cmp     ecx, r12d
+    jge     .pf_tiles_done
+    mov     eax, r13d
+    shl     eax, 4
+    lea     rdx, [g_st_tiles]
+    add     rdx, rax
+    mov     [rdx + 0], ecx
+    mov     [rdx + 4], ecx
+    mov     dword [rdx + 8], 0
+    mov     eax, r12d
+    sub     eax, ecx
+    cmp     eax, 8
+    jbe     .tm_ok
+    mov     eax, 8
+.tm_ok:
+    mov     [rdx + 12], eax
+    add     ecx, 8
+    inc     r13d
+    jmp     .pf_tiles
+.pf_tiles_done:
+    lea     rdi, [msg_st_pf]
+    call    muse_print_str
+    mov     edi, r12d
+    call    muse_print_dec
+    lea     rdi, [msg_nl]
+    call    muse_print_str
+
+    lea     rbx, [g_st_args]
+    lea     rax, [g_st_tok_ids]
+    mov     [rbx + CbFwdArgs.tok_ids], rax
+    lea     rax, [g_st_tok_meta]
+    mov     [rbx + CbFwdArgs.tok_meta], rax
+    lea     rax, [g_st_tiles]
+    mov     [rbx + CbFwdArgs.attn_tiles], rax
+    mov     rax, [g_st_bt_full]
+    mov     [rbx + CbFwdArgs.bt_full], rax
+    mov     rax, [g_st_bt_swa]
+    mov     [rbx + CbFwdArgs.bt_swa], rax
+    lea     rax, [g_st_out]
+    mov     [rbx + CbFwdArgs.out_preds], rax
+    mov     [rbx + CbFwdArgs.M], r12d
+    mov     [rbx + CbFwdArgs.n_tiles], r13d
+    mov     dword [rbx + CbFwdArgs.max_reqs], 1
+    mov     dword [rbx + CbFwdArgs.max_pages_req], ST_PAGES_REQ
+    mov     dword [rbx + CbFwdArgs.capture_taps], 0
+    lea     eax, [r12d - 1]
+    mov     [rbx + CbFwdArgs.lm_start_tok], eax
+    mov     qword [rbx + CbFwdArgs.n_decode_reqs], 0
+    mov     qword [rbx + CbFwdArgs.lm_row_idx], 0
+    mov     dword [rbx + CbFwdArgs.n_lm], 0
+
+    call    st_now_us
+    mov     r14, rax
+    mov     rdi, rbx
+    call    ergo_cb_forward
+    test    eax, eax
+    js      .fwd_err
+    call    st_now_us
+    sub     rax, r14
+    mov     r15, rax
+    mov     ebp, [g_st_out]             ; next token
+    xor     r14d, r14d                  ; emitted
+    call    .print_tok
+
+    ; optional dump of GPU0 x_hidden [M, 8192] F32
+    cmp     qword [g_dump_path], 0
+    je      .dec_start
+    mov     eax, SYS_open
+    mov     rdi, [g_dump_path]
+    mov     esi, 0x241                  ; O_WRONLY | O_CREAT | O_TRUNC
+    mov     edx, 0o644
+    syscall
+    test    eax, eax
+    js      .dec_start
+    mov     [rsp], rax
+    xor     edi, edi
+    call    ergo_cb_get_hidden
+    mov     rsi, rax
+    mov     rdx, r12
+    shl     rdx, 15                     ; M * 32768 B
+    mov     rdi, [rsp]
+    mov     eax, SYS_write
+    syscall
+    mov     rdi, [rsp]
+    mov     eax, SYS_close
+    syscall
+    lea     rdi, [msg_st_dump]
+    call    muse_print_str
+    mov     rdi, [g_dump_path]
+    call    muse_print_str
+    lea     rdi, [msg_nl]
+    call    muse_print_str
+
+    ; ---- greedy decode ----
+.dec_start:
+    mov     r13d, r12d                  ; pos of the next token
+.dec_lp:
+    inc     r14d
+    cmp     r14d, [g_st_ngen]
+    jge     .done
+    cmp     r13d, (ST_PAGES_REQ * 16 - 1)
+    jge     .done
+    mov     [g_st_tok_ids], ebp
+    mov     eax, r13d
+    mov     [g_st_tok_meta], rax        ; seq_pos, slot 0
+    mov     [g_st_tiles + 0], dword 0
+    mov     [g_st_tiles + 4], r13d
+    mov     dword [g_st_tiles + 8], 0
+    mov     dword [g_st_tiles + 12], 1
+    lea     rbx, [g_st_args]
+    mov     dword [rbx + CbFwdArgs.M], 1
+    mov     dword [rbx + CbFwdArgs.n_tiles], 1
+    mov     dword [rbx + CbFwdArgs.lm_start_tok], 0
+    mov     qword [rbx + CbFwdArgs.n_decode_reqs], 1
+    call    st_now_us
+    mov     r15, rax
+    mov     rdi, rbx
+    call    ergo_cb_forward
+    test    eax, eax
+    js      .fwd_err
+    call    st_now_us
+    sub     rax, r15
+    mov     r15, rax
+    mov     ebp, [g_st_out]
+    call    .print_tok
+    inc     r13d
+    jmp     .dec_lp
+
+.print_tok:                             ; prints "TOK <r14d> <ebp> us=<r15>"
+    lea     rdi, [msg_st_tok]
+    call    muse_print_str
+    mov     edi, r14d
+    call    muse_print_dec
+    lea     rdi, [msg_st_sp]
+    call    muse_print_str
+    mov     edi, ebp
+    call    muse_print_dec
+    lea     rdi, [msg_st_us]
+    call    muse_print_str
+    mov     rdi, r15
+    call    muse_print_dec
+    lea     rdi, [msg_nl]
+    call    muse_print_str
+    ret
+
+.fwd_err:
+    mov     [g_st_rc], eax
+    neg     eax
+    push    rax
+    lea     rdi, [msg_st_err]
+    call    muse_print_str
+    pop     rdi
+    call    muse_print_dec
+    lea     rdi, [msg_st_lamp]
+    call    muse_print_str
+    call    ergo_lamp_err_read
+    mov     edi, eax
+    call    muse_print_dec
+    lea     rdi, [msg_nl]
+    call    muse_print_str
+    jmp     .ret
+.done:
+    mov     dword [g_st_rc], 0
+    lea     rdi, [msg_st_done]
+    call    muse_print_str
+    jmp     .ret
+.fail:
+    mov     dword [g_st_rc], -22
+.ret:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; set_default_kern_dir: g_kern_dir = dirname(readlink(/proc/self/exe))
+set_default_kern_dir:
+    mov     eax, SYS_readlink
+    lea     rdi, [s_proc_exe]
+    lea     rsi, [g_exe_dir]
+    mov     edx, 4095
+    syscall
+    test    rax, rax
+    jle     .none
+    lea     rsi, [g_exe_dir]
+    mov     byte [rsi + rax], 0
+.find:
+    dec     rax
+    js      .none
+    cmp     byte [rsi + rax], '/'
+    jne     .find
+    mov     byte [rsi + rax], 0     ; strip "/ergo_serve_kfd"
+    mov     [g_kern_dir], rsi
+    ret
+.none:
+    mov     qword [g_kern_dir], 0   ; engine falls back to ./build/
+    ret
+
+_start:
+    mov     r12, [rsp]              ; argc
+    lea     r13, [rsp + 8]          ; argv
+
+    lea     rax, [def_model_dir]
+    mov     [g_model_dir], rax
+    call    set_default_kern_dir
+
+    ; positional: model_dir, n_shards (ignored), n_gpus; then flags
+    mov     ebx, 1                  ; argv index
+    xor     r15d, r15d              ; positional count
+.arg_lp:
+    cmp     rbx, r12
+    jge     .args_done
+    mov     r14, [r13 + rbx*8]
+    cmp     byte [r14], '-'
+    je      .flag
+    cmp     r15d, 0
+    jne     .pos1
+    mov     [g_model_dir], r14
+    jmp     .pos_next
+.pos1:
+    cmp     r15d, 2
+    jne     .pos_next               ; n_shards: accepted, ignored
+    mov     rdi, r14
+    call    atoi_u32
+    cmp     eax, 4
+    jne     .bad_ngpu
+.pos_next:
+    inc     r15d
+    inc     rbx
+    jmp     .arg_lp
+.flag:
+    mov     rdi, r14
+    lea     rsi, [s_serve]
+    call    streq
+    test    eax, eax
+    jz      .f_kdir
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [g_serve_port], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_kdir:
+    mov     rdi, r14
+    lea     rsi, [s_kdir]
+    call    streq
+    test    eax, eax
+    jz      .f_lo
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [g_kern_dir], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_lo:
+    mov     rdi, r14
+    lea     rsi, [s_layers]
+    call    streq
+    test    eax, eax
+    jz      .f_dump
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_cb_debug_layers], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_dump:
+    mov     rdi, r14
+    lea     rsi, [s_dump]
+    call    streq
+    test    eax, eax
+    jz      .f_fault
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [g_dump_path], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_fault:
+    mov     rdi, r14
+    lea     rsi, [s_step_log]
+    call    streq
+    test    eax, eax
+    jz      .f_fault2
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rsi, [r13 + rbx*8]      ; open(path, O_WRONLY|O_CREAT|O_TRUNC, 0644)
+    mov     edi, -100               ; AT_FDCWD
+    mov     edx, 0x241
+    mov     r10d, 0644o
+    mov     eax, 257                ; SYS_openat
+    syscall
+    mov     [sv_slog_fd], eax       ; < 0: stays off
+    inc     rbx
+    jmp     .arg_lp
+.f_fault2:
+    mov     rdi, r14
+    lea     rsi, [s_kstamp]
+    call    streq
+    test    eax, eax
+    jz      .f_fault3
+    lea     rax, [rbx + 2]          ; --kstamp <file> <period>
+    cmp     rax, r12
+    jge     .usage
+    inc     rbx
+    mov     rax, [r13 + rbx*8]
+    mov     [ergo_kstamp_path], rax
+    inc     rbx
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_kstamp_period], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_fault3:
+    mov     rdi, r14
+    lea     rsi, [s_fault_lamp]
+    call    streq
+    test    eax, eax
+    jz      .f_attnpf
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_fault_lamp_skip], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_attnpf:
+    mov     rdi, r14
+    lea     rsi, [s_attn_pf]
+    call    streq
+    test    eax, eax
+    jz      .f_dspark
+    inc     rbx                     ; --attn-pf <0|1>: prefill tiles through k_cb_gqa_pf (default 1)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_attn_pf], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_dspark:
+    mov     rdi, r14
+    lea     rsi, [s_dspark]
+    call    streq
+    test    eax, eax
+    jz      .f_speck
+    inc     rbx                     ; --dspark <dir>: DSpark speculative decoding
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [g_dsp_dir_arg], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_speck:
+    mov     rdi, r14
+    lea     rsi, [s_spec_k]
+    call    streq
+    test    eax, eax
+    jz      .f_specal
+    inc     rbx                     ; --spec-k <1..7>
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [g_spec_k_arg], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_specal:
+    mov     rdi, r14
+    lea     rsi, [s_spec_al]
+    call    streq
+    test    eax, eax
+    jz      .f_specdbg
+    inc     rbx                     ; --spec-al <AL> (e.g. 3.96): synthetic acceptance, 0 = real verify
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_x100
+    mov     [g_spec_al100], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_specdbg:
+    mov     rdi, r14
+    lea     rsi, [s_spec_dbg]
+    call    streq
+    test    eax, eax
+    jz      .f_st
+    mov     dword [g_spec_debug], 1
+    inc     rbx
+    jmp     .arg_lp
+.f_st:
+    mov     rdi, r14
+    lea     rsi, [s_selftest]
+    call    streq
+    test    eax, eax
+    jz      .f_lo2
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [g_st_ngen], eax
+    inc     rbx
+    xor     ecx, ecx
+.st_tok_lp:
+    cmp     rbx, r12
+    jge     .st_tok_done
+    cmp     ecx, ST_MAX_PROMPT
+    jge     .st_tok_done
+    push    rcx
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    pop     rcx
+    lea     rdx, [g_st_prompt]
+    mov     [rdx + rcx*4], eax
+    inc     ecx
+    inc     rbx
+    jmp     .st_tok_lp
+.st_tok_done:
+    test    ecx, ecx
+    jz      .usage
+    mov     [g_st_nprompt], ecx
+    mov     dword [g_selftest], 1
+    jmp     .arg_lp
+.f_lo2:
+    mov     rdi, r14
+    lea     rsi, [s_loadonly]
+    call    streq
+    test    eax, eax
+    jz      .usage                  ; unknown flag
+    mov     dword [g_load_only], 1
+    inc     rbx
+    jmp     .arg_lp
+
+.bad_ngpu:
+    lea     rdi, [msg_ngpu]
+    call    muse_print_str
+.usage:
+    lea     rdi, [msg_usage]
+    call    muse_print_str
+    mov     edi, 64
+    jmp     .exit
+
+.args_done:
+    lea     rdi, [msg_banner]
+    call    muse_print_str
+    lea     rdi, [msg_kdir]
+    call    muse_print_str
+    mov     rdi, [g_kern_dir]
+    test    rdi, rdi
+    jnz     .kd_pr
+    lea     rdi, [s_kdir]           ; (unset: ./build/ fallback)
+.kd_pr:
+    call    muse_print_str
+    lea     rdi, [msg_nl]
+    call    muse_print_str
+
+    mov     edi, 4
+    call    kfd_mgpu_init
+    test    rax, rax
+    jns     .kfd_ok
+    lea     rdi, [msg_kfd_err]
+    call    muse_print_str
+    mov     edi, 1
+    jmp     .exit
+.kfd_ok:
+
+    mov     rdi, [g_model_dir]
+    call    ergo_load_model
+    test    rax, rax
+    jns     .load_ok
+    lea     rdi, [msg_load_err]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 2
+    jmp     .exit
+.load_ok:
+    lea     rdi, [msg_load_ok]
+    call    muse_print_str
+    xor     ebx, ebx
+.vram_lp:
+    lea     rdi, [msg_vram_1]
+    call    muse_print_str
+    mov     edi, ebx
+    call    muse_print_dec
+    lea     rdi, [msg_vram_2]
+    call    muse_print_str
+    lea     rax, [g_ergo_vram_per_gpu]
+    mov     rdi, [rax + rbx*8]
+    shr     rdi, 20
+    call    muse_print_dec
+    lea     rdi, [msg_nl]
+    call    muse_print_str
+    inc     ebx
+    cmp     ebx, 4
+    jl      .vram_lp
+
+    ; Read-ahead the F32 embedding table (8 GiB, kept mmapped by the loader):
+    ; the engine gathers token rows from it on the host every step.
+    mov     rdi, [g_ergo_embed_host]
+    test    rdi, rdi
+    jz      .no_emb
+    mov     rax, rdi
+    and     rdi, ~4095
+    sub     rax, rdi
+    mov     rsi, (MS_VOCAB * MS_HIDDEN * 4)
+    add     rsi, rax
+    mov     edx, MADV_WILLNEED
+    mov     eax, SYS_madvise
+    syscall
+.no_emb:
+
+    call    init_res_coeffs
+    test    eax, eax
+    jns     .res_ok
+    lea     rdi, [msg_res_err]
+    call    muse_print_str
+    cmp     eax, -2
+    je      .gpu_hold               ; failed sync: no teardown of busy queues
+    call    kfd_mgpu_fini
+    mov     edi, 3
+    jmp     .exit
+.res_ok:
+
+    call    ergo_cb_init
+    test    eax, eax
+    jns     .cb_ok
+    lea     rdi, [msg_cb_err]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 4
+    jmp     .exit
+.cb_ok:
+    ; DSpark drafter (--dspark): load + allocate after the target engine, then turn on the serve
+    ; layer's drafting flow (g_dflash2_dir) with K + 1 verify rows.
+    mov     rax, [g_dsp_dir_arg]
+    test    rax, rax
+    jz      .dsp_done
+    mov     eax, [g_spec_k_arg]
+    test    eax, eax
+    jz      .dsp_bad_k
+    cmp     eax, 7
+    ja      .dsp_bad_k
+    mov     ecx, [g_spec_al100]
+    test    ecx, ecx
+    jz      .dsp_k_ok
+    cmp     ecx, 100
+    jb      .dsp_bad_k
+    imul    edx, eax, 100
+    add     edx, 100
+    cmp     ecx, edx
+    ja      .dsp_bad_k
+.dsp_k_ok:
+    mov     [g_dsp_k], eax
+    inc     eax
+    mov     [g_draft_len], eax
+    mov     rdi, [g_dsp_dir_arg]
+    call    ergo_cb_dspark_init
+    test    eax, eax
+    js      .dsp_fail
+    mov     rax, [g_dsp_dir_arg]
+    mov     [g_dflash2_dir], rax
+    lea     rdi, [msg_dsp_ok]
+    call    muse_print_str
+    cmp     dword [g_spec_al100], 0
+    je      .dsp_done
+    lea     rdi, [msg_dsp_syn]
+    call    muse_print_str
+    jmp     .dsp_done
+.dsp_bad_k:
+    lea     rdi, [msg_dsp_k]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 2
+    jmp     .exit
+.dsp_fail:
+    lea     rdi, [msg_dsp_err]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 4
+    jmp     .exit
+.dsp_done:
+    lea     rdi, [msg_ready]
+    call    muse_print_str
+
+    cmp     dword [g_load_only], 0
+    jne     .no_serve
+    cmp     dword [g_selftest], 0
+    je      .chk_serve
+    call    run_selftest
+    mov     eax, [g_st_rc]
+    test    eax, eax
+    jz      .st_ok
+    cmp     eax, -22
+    je      .st_bad                 ; setup / validation failure: no GPU work pending
+    cmp     eax, -71
+    je      .st_lamp                ; Lamport timeout recorded after a successful sync: queues drained
+    jmp     .gpu_hold               ; GPU failure: hold without teardown
+.st_lamp:
+    call    kfd_mgpu_fini
+    mov     edi, 6
+    jmp     .exit
+.st_bad:
+    call    kfd_mgpu_fini
+    mov     edi, 5
+    jmp     .exit
+.st_ok:
+    call    kfd_mgpu_fini
+    xor     edi, edi
+    jmp     .exit
+.chk_serve:
+    cmp     dword [g_serve_port], 0
+    je      .no_serve
+
+    ; Return codes: 0 = clean drain, 1 = init error, 2 = GPU wait failed (hold idle)
+    mov     edi, [g_serve_port]
+    call    muse_serve_loop
+    test    eax, eax
+    jz      .drain_ok
+    cmp     eax, 1
+    je      .serve_err
+.gpu_hold:
+    lea     rdi, [msg_serve_hold]
+    call    muse_print_str
+    sub     rsp, 16
+.hold:
+    mov     qword [rsp + 0], 1
+    mov     qword [rsp + 8], 0
+    mov     rdi, rsp
+    xor     esi, esi
+    mov     eax, SYS_nanosleep
+    syscall
+    jmp     .hold
+.serve_err:
+    lea     rdi, [msg_serve_err]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 1
+    jmp     .exit
+.drain_ok:
+    call    kfd_mgpu_fini
+    lea     rdi, [msg_drain]
+    call    muse_print_str
+    xor     edi, edi
+    jmp     .exit
+
+.no_serve:
+    lea     rdi, [msg_noserve]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    xor     edi, edi
+.exit:
+    mov     eax, SYS_exit
+    syscall

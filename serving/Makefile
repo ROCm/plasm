@@ -20,6 +20,8 @@ SCHED_TEST_OBJS := paged_kv.o radix_tree.o scheduler.o
 TARGET    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
+SWA_MATCH_TEST := test_radix_swa_match
+STALL_TEST := test_http_write_stall
 BIG_TEST := test_scheduler_big
 RR_TEST := test_scheduler_512
 SWA_COMMIT_TEST := test_scheduler_swa_commit
@@ -36,7 +38,7 @@ OFFLOAD_TEST_OBJS := $(HOST_TIER_TEST_OBJS) kv_offload_w128.o
 
 .PHONY: all objs test verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(BIG_TEST) $(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST)
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST)
 
 objs: $(LIB_OBJS)
 
@@ -70,6 +72,12 @@ $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
 $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
+$(SWA_MATCH_TEST): test_radix_swa_match.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) -DWIN=2048u $< $(SCHED_TEST_OBJS) -o $@
+
+$(STALL_TEST): test_http_write_stall.c http_epoll.o
+	$(CC) $(CFLAGS) $< http_epoll.o -lpthread -o $@
+
 $(BIG_TEST): test_scheduler_big.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
@@ -94,12 +102,14 @@ scheduler_pressure_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
 $(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(BIG_TEST) $(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST)
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST)
 	./$(TARGET)
 	./$(HOST_TIER_TEST)
 	./$(OFFLOAD_TEST)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
+	./$(SWA_MATCH_TEST)
+	./$(STALL_TEST)
 	./$(BIG_TEST)
 	./$(RR_TEST)
 	./$(SWA_COMMIT_TEST)
@@ -116,4 +126,4 @@ verify-zero-libc: $(CORE_OBJS)
 	@echo "ZERO_LIBC_OK: $(CORE_OBJS)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(BIG_TEST) $(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) $(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o
+	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) $(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o

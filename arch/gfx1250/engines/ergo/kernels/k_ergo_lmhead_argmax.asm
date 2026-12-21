@@ -38,6 +38,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 8, R_IMM(4), 0             ; v8 = lane * 16 (B128 byte off)
 
 .chunk_lp:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 8, 8, 0
     R4_S_WAIT_LOADCNT    0
 
@@ -72,6 +73,7 @@ times (256 - 64) db 0
     %rep 5
     R4_V_XOR_B32_E32     10, R_IMM(_xor), 0
     R4_V_LSHLREV_B32_E32 10, R_IMM(2), 10
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   11, 10, 2                  ; peer_val
     R4_DS_BPERMUTE_B32   12, 10, 3                  ; peer_idx
     R4_S_WAIT_DSCNT      0
@@ -88,6 +90,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  3, 11, 3                   ; global_idx = vocab_offset + best_idx
     R4_S_LSHL_B32        12, 2, R_IMM(2)            ; tok * 4
     R4_V_MOV_B32_E32     1, 12
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 2, 4, 0
     R4_GLOBAL_STORE_B32  1, 3, 6, 0
     R4_S_WAIT_STORECNT   0

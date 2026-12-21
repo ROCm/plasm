@@ -26,6 +26,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; tid * 16B
     R4_V_ADD_NC_U32_E32  1, 10, 1
 
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
 
@@ -39,9 +40,13 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     6, R_VSRC(6), 6
     R4_V_MUL_F32_E32     7, R_VSRC(7), 7
 
+    G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
     R4_GLOBAL_STORE_B32  1, 4, 4, 0
+    G1250_S_WAIT_ALU 0x2f9f  ; gfx1250 hazard: va_vdst(2)
     R4_GLOBAL_STORE_B32  1, 5, 4, 4
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 6, 4, 8
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 7, 4, 12
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
