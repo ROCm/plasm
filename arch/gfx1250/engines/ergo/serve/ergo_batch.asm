@@ -475,6 +475,10 @@ ergo_attn_verify:   dd 1
 global ergo_embed_gpu
 ; 1: F32 embedding table in VRAM on every GPU (8 GiB each) + k_cb_ergo_embed_gather_f32; 0: host gather
 ergo_embed_gpu:     dd 1
+global ergo_blend_f32
+global ergo_pf_overlap
+ergo_pf_overlap:    dd 1                ; 1: k_cb_gqa_pf without the barrier bit after decode/verify tiles
+ergo_blend_f32:     dd 0                ; 1: blend_norm also writes x_norm F32 (no reader on the TEP4 path)
 ; Token-parallel shared expert from this M up (0 = off): GPU r runs the whole shared expert on its quarter
 ; of the rows and adds the normed output into its routed partials, so the FFN all-reduce is M rows, not 2M.
 %ifdef ERGO_SHARED_TOKPAR
@@ -2622,6 +2626,12 @@ cb_disp_blend:
     mov     [rax + 0x20], r14
     mov     [rax + 0x28], r15
     mov     rdx, [rbp + CbGpuWs.x_norm]
+%ifdef ERGO_MOE_TEP4
+    cmp     dword [ergo_blend_f32], 0   ; TEP4: every reader of the normed input takes x_bf16
+    jne     .bl_f32
+    xor     edx, edx
+.bl_f32:
+%endif
     mov     [rax + 0x30], rdx
     mov     rdx, [rbp + CbGpuWs.x_bf16]
     mov     [rax + 0x38], rdx
@@ -3628,6 +3638,15 @@ muse_cb_forward_816b:
 .gqa_pf_dec_done:
     KSTAG   PH_ATTN
 .gqa_pf_main:
+    ; kernarg on its own 128 B line: with --pf-overlap the dispatch has no acquire fence
+    mov     eax, ebx
+    imul    rax, rax, CbGpuWs_size
+    test    qword [cb_ws + rax + CbGpuWs.ka_cursor], 64
+    jz      .pf_ka_al
+    mov     edi, ebx
+    mov     esi, 64
+    call    cb_alloc_ka
+.pf_ka_al:
     mov     edi, ebx
     mov     esi, CB_PF_KA
     call    cb_alloc_ka
@@ -3674,6 +3693,16 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, CB_PF_LDS
+    ; With decode/verify tiles dispatched just before (barrier + agent acquire, after the rope/KV
+    ; write), the prefill tiles need nothing from them (disjoint rows of the partials / output):
+    ; no barrier bit, so they start while the verify kernel runs. The merge keeps its barrier.
+    cmp     dword [cb_n_dec_tiles], 0
+    je      .pf_bar
+    cmp     dword [ergo_pf_overlap], 0
+    je      .pf_bar
+    call    kfd_mgpu_enqueue_nobar
+    jmp     .gqa_disp_done
+.pf_bar:
     call    kfd_mgpu_enqueue
 .gqa_disp_done:
 
