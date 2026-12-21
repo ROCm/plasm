@@ -9,8 +9,9 @@
 #   link: link_check.sh (CPU: every gfx1151 engine configuration it lists assembles and links), gfx1201_ident.sh
 #        (the gfx1201 engines are byte-identical to BASE) and gfx1100_ident.sh (upstream's gfx1100 engine, PF=0 /
 #        SERVE=1 / PF=1, built from the shared sources, byte-identical to BASE; skipped without a gfx1100 tree)
-#   2. unit:  QSA kernel tests, prefill harness, pf_gemm pf_gpu (each against float64 or bit-exact references,
-#        with planted failures); tokenizer vs llama.cpp (not in "pr")
+#   2. unit:  QSA kernel tests, decode kernel tests (small kernels, MoE down, HC Q8), prefill harness, pf_gemm pf_gpu,
+#        q4gemv (each against float64 or bit-exact references, with planted failures);
+#        tokenizer vs llama.cpp (not in "pr")
 #   ids: idcheck.py: b-pf greedy ids on REF's 4 prompts (pN.ids.json) identical to REF's plasm.pN.r0.json
 #   3. gates: for N in 1024 4096 16384: llama.cpp greedy ids (p3_ctx.sh, same GGUF), then Plasm b-pf on the same
 #             prompt ids, timed (timed_serve.py): identical prefix, prefill tok/s, decode tok/s; per-token b-tok
