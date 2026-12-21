@@ -4,6 +4,7 @@
 #   make -C arch/gfx1250/engines/ergo/serve          # build/ergo_serve_kfd + every kernel .bin
 #   make -C arch/gfx1250/engines/ergo/serve verify   # amdgpu.py verify of every kernel + static ELF check
 #   make -C arch/gfx1250/engines/ergo/serve check-kernels   # list kernels the engine loads that are missing
+#   make ... MOE_TEP4=0      # A4W4 serve MoE kernels + raw expert weights (default 1: tep4 A8W4, MOE_TEP4.md)
 #
 # Everything is built into build/ (the engine loads kernels from the directory of
 # the executable by default, or --kern-dir). Muse objects are never touched: the
@@ -20,9 +21,14 @@ NASM      ?= nasm
 OBJDUMP   ?= /opt/rocm/llvm/bin/llvm-objdump
 ARCH      ?= gfx1250
 SWA_WINDOW ?= 512
+# 1: routed experts on the tep4 A8W4 GEMMs (MXFP8 activations, preshuffled weights; MOE_TEP4.md)
+MOE_TEP4  ?= 1
 
 NASM_INC  := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(TOP_SERVE)/
 DEFS      := -DMS_SPX_TP4 -DKV_SWA_WINDOW_DEFAULT=$(SWA_WINDOW) $(EXTRA_DEFS)
+ifeq ($(MOE_TEP4),1)
+DEFS      += -DERGO_MOE_TEP4
+endif
 OBJFLAGS  := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 # Fork includes first (ergo/serve, then ergo/ for ergo_consts.inc), then Muse serving.
 ENG_INC   := -I./ -I$(ERGO)/ $(NASM_INC)
@@ -66,6 +72,9 @@ ENGINE_KERNELS := \
 # Ergo kernel variants owned by the kernel/sampling agents (ergo/serve/kernels/*.asm):
 # every .asm there is built; the ones the engine requires are listed for check-kernels.
 AGENT_KERNELS_REQUIRED := \
+	k_cb_quant_mxfp8_bf16_ergo \
+	k_cb_moe_bucket_m32_ergo \
+	k_cb_ergo_moe_norm_scatter_y16_ergo \
 	k_cb_qkv_rope_paged_kv_fp8_ergo \
 	k_cb_gqa_mixed_splitkv_fp8_ergo \
 	k_cb_gqa_splitkv_merge_bf16_ergo \
@@ -74,10 +83,16 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo \
 	k_cb_moe_dn_mxfp4_persist_tk512_ergo
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))
+# tep4 A8W4 expert GEMMs, assembled from ergo/tep4/kernels (Gluon imports, xcnt-fixed; MOE_TEP4.md)
+TEP4_KERNELS := \
+	ergo_moe_up_m16_n128_k512_b2 \
+	ergo_moe_dn_m16_n128_k512_b2 \
+	ergo_moe_up_m32_n128_k512_b2 \
+	ergo_moe_dn_m32_n128_k512_b2
 
-ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS)
+ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
-REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED))
+REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS))
 
 # --- Host objects ---
 SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree.o $(BUILD)/scheduler.o
@@ -91,6 +106,7 @@ DSPARK_OBJS := dspark/build/dspark_runner.o dspark/build/safetensors_dspark.o
 ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
 	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
 FORK_INCS := ergo_batch_consts.inc ergo_serve_consts.inc $(ERGO)/ergo_consts.inc $(wildcard *.inc) \
+	$(patsubst %,$(ERGO)/tep4/kernels/%.inc,$(TEP4_KERNELS)) \
 	$(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 
 .PHONY: all kernels check-kernels verify clean
@@ -125,6 +141,10 @@ $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS)): $(BUILD)/%.bin: $(MUSE)/se
 $(patsubst %,$(BUILD)/%.bin,$(MUSE_KERNELS)): $(BUILD)/%.bin: $(MUSE)/kernels/%.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(NASM_INC) $(KFLAGS) $< -o $@
 
+# tep4 images: the same flags as ergo/tep4/Makefile (byte-identical to tep4/build/*.bin)
+$(patsubst %,$(BUILD)/%.bin,$(TEP4_KERNELS)): $(BUILD)/%.bin: $(ERGO)/tep4/kernels/%.asm $(ROOT)/toolchain/isa/gfx1250_ext.inc | $(BUILD)
+	$(NASM) -I$(ROOT)/toolchain/isa/ -Wall -Werror -f bin $< -o $@
+
 check-kernels:
 	@missing=0; for b in $(REQUIRED_BINS); do \
 		if [ ! -f $$b ]; then echo "MISSING KERNEL (engine init will fail): $$b"; missing=1; fi; \
@@ -143,8 +163,8 @@ $(BUILD)/ergo_serve_main.o: ergo_serve_main.asm $(FORK_INCS) $(BUILD)/k_ergo_ini
 $(EXTRA_OBJS): $(BUILD)/%.o: %.asm $(FORK_INCS) Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
-$(BUILD)/safetensors_ergo.o: $(ERGO)/safetensors_ergo.asm $(ERGO)/ergo_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
-	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $< -o $@
+$(BUILD)/safetensors_ergo.o: $(ERGO)/safetensors_ergo.asm $(ERGO)/ergo_consts.inc ergo_moe_shuffle.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
 
 $(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(BUILD)
 	$(NASM) $(DEPF) $(NASM_INC) $(OBJFLAGS) $< -o $@

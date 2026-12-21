@@ -62,6 +62,20 @@
 ;   B7 k_cb_ergo_moe_norm_scatter_bf16: per route RMSNorm *
 ;      expert_output_norm.scale[e] * topk_w, summed per token -> BF16 cb_p2p_a[g];
 ;      AR -> br_f32 (routed sum over all 256 experts)
+;   B3-B7 with -DERGO_MOE_TEP4 (Makefile MOE_TEP4=1, the default; MOE_TEP4.md):
+;      A8W4 tep4 expert GEMMs instead of the A4W4 kernels above:
+;   B3t k_cb_quant_mxfp8_bf16_ergo: x_bf16 -> moe_pre_q4 as e4m3 [M, 8192] +
+;      moe_pre_sc e8m0 [M, 256] (vLLM Ergo MXFP8 rule)
+;   B4t BM-row tiles, BM = 16 (M < ERGO_T4_M32_MIN_M: k_cb_moe_bucket_fast,
+;      pack_valid 0) or 32 (k_cb_moe_bucket_m32_ergo); max_tiles = the bound
+;      min((8M + 64 (BM-1)) / BM, 64 ceil(M / BM), 8M) ([rsp+64])
+;   B5t tep4 ergo_moe_up_m{BM}_n128_k512_b2: TDM gather of the tile rows,
+;      preshuffled MXFP4 up (loader relayout), relu^2 -> MXFP8 tile_mid_q4
+;      [max_tiles*BM, 4096] + tile_mid_sc [.., 128]; grid max_tiles * 32
+;   B6t tep4 ergo_moe_dn_m{BM}_n128_k512_b2 -> BF16 tile rows in tile_dn_f32
+;      [max_tiles*BM, 8192]; grid max_tiles * 64
+;   B7t k_cb_ergo_moe_norm_scatter_y16_ergo: B7 on the BF16 tile rows,
+;      tile = slot >> log2(BM)
 ;   B8 shared expert: up GEMM shared_up[2048,8192] -> relu^2 -> BF16 -> down
 ;      GEMM shared_dn[8192,2048] -> BF16 cb_p2p_a[g]; AR -> sh_f32
 ;   B9 k_cb_ergo_norm_accum_rows: br_f32 += RMSNorm(sh_f32) * shared_out_norm
@@ -167,6 +181,29 @@ default rel
 %define ERGO_GQA_LDS            36864
 %endif
 
+; tep4 A8W4 expert GEMMs (MOE_TEP4.md): launch geometry and kernarg offsets come
+; from the hsaco2plasm interface files next to the images (ergo/tep4/kernels).
+%include "tep4/kernels/ergo_moe_up_m16_n128_k512_b2.inc"
+%include "tep4/kernels/ergo_moe_dn_m16_n128_k512_b2.inc"
+%include "tep4/kernels/ergo_moe_up_m32_n128_k512_b2.inc"
+%include "tep4/kernels/ergo_moe_dn_m32_n128_k512_b2.inc"
+%define T4U(f)                  ERGO_MOE_UP_M16_N128_K512_B2_ %+ f
+%define T4D(f)                  ERGO_MOE_DN_M16_N128_K512_B2_ %+ f
+%if (ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_UP_M32_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_DN_M32_N128_K512_B2_KARG_SIZE)
+    %error "tep4 m16 / m32 expert GEMM kernarg layouts differ"
+%endif
+%if (ERGO_MOE_UP_M16_N128_K512_B2_KA_MAX_TILES != ERGO_MOE_UP_M32_N128_K512_B2_KA_MAX_TILES) || (ERGO_MOE_DN_M16_N128_K512_B2_KA_N_X_ROWS != ERGO_MOE_DN_M32_N128_K512_B2_KA_N_X_ROWS)
+    %error "tep4 m16 / m32 expert GEMM kernarg layouts differ"
+%endif
+%if (ERGO_MOE_UP_M16_N128_K512_B2_BLOCK_X != 128) || (ERGO_MOE_UP_M32_N128_K512_B2_BLOCK_X != 128) || (ERGO_MOE_DN_M16_N128_K512_B2_BLOCK_X != 128) || (ERGO_MOE_DN_M32_N128_K512_B2_BLOCK_X != 128)
+    %error "tep4 expert GEMMs: expected 128-thread workgroups"
+%endif
+%define T4_UP_NB                (MS_MOE_INTER / 128)    ; 32 N blocks (BLOCK_N 128)
+%define T4_DN_NB                (MS_HIDDEN / 128)       ; 64 N blocks
+%ifndef ERGO_T4_M32_MIN_M
+%define ERGO_T4_M32_MIN_M       256             ; M >= this: 32-row expert tiles
+%endif
+
 ; ---------------------------------------------------------------------------
 ; Kernel indices. All binaries are loaded from g_kern_dir (set by
 ; ergo_serve_main: --kern-dir, default = directory of the executable, i.e.
@@ -206,7 +243,14 @@ default rel
 %define CK_ERGO_GQA_DECODEV     31  ; kernels/k_cb_gqa_decodev_fp8_ergo (tiles <= 2 rows, 32 thr)
 %define CK_ERGO_TSTAMP          32  ; engine_kernels/k_cb_ergo_tstamp (sampled per-kernel timing)
 %define CK_ERGO_GQA_PF          33  ; kernels/k_cb_gqa_pf_fp8_ergo (32-token query tiles, 128 thr, Gluon import)
-%define CK_COUNT                34
+%define CK_T4_UP_M16            34  ; tep4/kernels/ergo_moe_up_m16_n128_k512_b2 (A8W4, relu^2 -> MXFP8)
+%define CK_T4_DN_M16            35  ; tep4/kernels/ergo_moe_dn_m16_n128_k512_b2 (A8W4 -> BF16 tile rows)
+%define CK_T4_UP_M32            36  ; tep4/kernels/ergo_moe_up_m32_n128_k512_b2
+%define CK_T4_DN_M32            37  ; tep4/kernels/ergo_moe_dn_m32_n128_k512_b2
+%define CK_QUANT_MXFP8          38  ; kernels/k_cb_quant_mxfp8_bf16_ergo
+%define CK_BUCKET_M32           39  ; kernels/k_cb_moe_bucket_m32_ergo (32-row tiles)
+%define CK_NORM_SCAT_Y16        40  ; kernels/k_cb_ergo_moe_norm_scatter_y16_ergo (BF16 tile rows)
+%define CK_COUNT                41
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
@@ -259,15 +303,15 @@ struc CbGpuWs
     .router_logits:     resq 1          ; f32[M, 256]
     .topk_ids:          resq 1          ; i32[M, 8]     local expert id or -1
     .topk_weights:      resq 1          ; f32[M, 8]
-    .moe_pre_q4:        resq 1          ; u8[M, 4096]   MXFP4 x_norm
+    .moe_pre_q4:        resq 1          ; u8[M, 4096]   MXFP4 x_norm (TEP4: u8[M, 8192] e4m3 x_bf16)
     .moe_pre_sc:        resq 1          ; u8[M, 256]
     .tile_local_e:      resq 1          ; i32[CB_MAX_TILES]
     .tile_tok_ids:      resq 1          ; i32[CB_MAX_TILES * 16]
     .tok_tile_slot:     resq 1          ; i32[CB_MAX_M * 8]
     .meta:              resq 1          ; u32[16]
-    .tile_mid_q4:       resq 1          ; u8[CB_MAX_TILES*16, 2048]
+    .tile_mid_q4:       resq 1          ; u8[CB_MAX_TILES*16, 2048] (TEP4: e4m3 [max_tiles*BM, 4096])
     .tile_mid_sc:       resq 1          ; u8[CB_MAX_TILES*16, 128]
-    .tile_dn_f32:       resq 1          ; f32[CB_MAX_TILES*16, 8192]
+    .tile_dn_f32:       resq 1          ; f32[CB_MAX_TILES*16, 8192] (TEP4: bf16 [max_tiles*BM, 8192])
     .ffn_mid:           resq 1          ; f32[M, 8192]  dense-L0 / shared-expert up output
     .ffn_mid_bf16:      resq 1          ; bf16[M, 8192]
     .logits:            resq 1          ; f32[CB_MAX_LM_ROWS, 65536]
@@ -356,13 +400,20 @@ kn_30: db 'k_cb_gqa_pairv_fp8_ergo.bin',0
 kn_31: db 'k_cb_gqa_decodev_fp8_ergo.bin',0
 kn_32: db 'k_cb_ergo_tstamp.bin',0
 kn_33: db 'k_cb_gqa_pf_fp8_ergo.bin',0
+kn_34: db 'ergo_moe_up_m16_n128_k512_b2.bin',0
+kn_35: db 'ergo_moe_dn_m16_n128_k512_b2.bin',0
+kn_36: db 'ergo_moe_up_m32_n128_k512_b2.bin',0
+kn_37: db 'ergo_moe_dn_m32_n128_k512_b2.bin',0
+kn_38: db 'k_cb_quant_mxfp8_bf16_ergo.bin',0
+kn_39: db 'k_cb_moe_bucket_m32_ergo.bin',0
+kn_40: db 'k_cb_ergo_moe_norm_scatter_y16_ergo.bin',0
 
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
-    dq kn_30, kn_31, kn_32, kn_33
+    dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -1356,13 +1407,13 @@ muse_cb_init:
     CB_SLICE router_logits,  (  4 * 1024 * 1024)
     CB_SLICE topk_ids,       (128 * 1024)
     CB_SLICE topk_weights,   (128 * 1024)
-    CB_SLICE moe_pre_q4,     ( 16 * 1024 * 1024)
+    CB_SLICE moe_pre_q4,     ( 32 * 1024 * 1024)    ; TEP4 MXFP8: 4096 x 8192
     CB_SLICE moe_pre_sc,     (  1 * 1024 * 1024)
     CB_SLICE tile_local_e,   ( 16 * 1024)
     CB_SLICE tile_tok_ids,   (256 * 1024)
     CB_SLICE tok_tile_slot,  (128 * 1024)
     CB_SLICE meta,           (  4 * 1024)
-    CB_SLICE tile_mid_q4,    ( 72 * 1024 * 1024)
+    CB_SLICE tile_mid_q4,    (136 * 1024 * 1024)    ; TEP4 MXFP8: <= 34816 rows x 4096
     CB_SLICE tile_mid_sc,    (  6 * 1024 * 1024)
     CB_SLICE tile_dn_f32,    (1056 * 1024 * 1024)
     CB_SLICE ffn_mid,        (128 * 1024 * 1024)
@@ -2517,7 +2568,7 @@ muse_cb_forward_816b:
     push    r13
     push    r14
     push    r15
-    sub     rsp, 72
+    sub     rsp, 88
     ; Stack locals:
     ; [rsp+0]  = CbFwdArgs*
     ; [rsp+8]  = M
@@ -2530,6 +2581,8 @@ muse_cb_forward_816b:
     ; [rsp+48] = n_lm
     ; [rsp+52] = lm_start_tok
     ; [rsp+56] = next-norm weight (FFN tail) / scratch
+    ; [rsp+64] = shared expert folded into the routed all-reduce (1) / 0
+    ; [rsp+72] = tep4 log2(BM), [rsp+76] = tep4 max_tiles (ERGO_MOE_TEP4)
     mov     [rsp + 0], rdi
 
     call    ergo_cb_init
@@ -2568,6 +2621,34 @@ muse_cb_forward_816b:
     cmp     ecx, CB_MAX_TILES
     ja      .err_inval
     mov     [rsp + 16], ecx
+%ifdef ERGO_MOE_TEP4
+    ; tep4 expert tiles: [rsp+72] = log2(BM) (5 from ERGO_T4_M32_MIN_M rows, else 4),
+    ; [rsp+76] = max_tiles = min((P + 64 (BM-1)) >> log2 BM, 64 ceil(M / BM), P), P = 8M
+    ; (tiles = sum over <= 64 hit experts of ceil(rows / BM); rows <= M an expert; >= 1 a tile)
+    mov     eax, [rsp + 8]
+    mov     ecx, 4
+    cmp     eax, ERGO_T4_M32_MIN_M
+    jb      .t4_bm_ok
+    mov     ecx, 5
+.t4_bm_ok:
+    mov     [rsp + 72], ecx
+    mov     r9d, 1
+    shl     r9d, cl
+    lea     r10d, [r9d - 1]         ; BM - 1
+    lea     r11d, [eax * 8]         ; P
+    mov     edx, r10d
+    shl     edx, 6
+    add     edx, r11d
+    shr     edx, cl                 ; T1
+    lea     esi, [eax + r10d]
+    shr     esi, cl
+    shl     esi, 6                  ; T2
+    cmp     edx, esi
+    cmova   edx, esi
+    cmp     edx, r11d
+    cmova   edx, r11d
+    mov     [rsp + 76], edx
+%endif
 
     ; LM row count (validated before any GPU work)
     mov     dword [rsp + 48], 0
@@ -3350,6 +3431,200 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue
 
     KSTAG   PH_QUANT
+%ifdef ERGO_MOE_TEP4
+    ; B3t. MXFP8 of x_bf16 [M, 8192] -> moe_pre_q4 (e4m3 [M, 8192]) + moe_pre_sc (e8m0 [M, 256])
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     rdx, [rbp + CbGpuWs.moe_pre_q4]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_sc]
+    mov     [rax + 0x08], rdx
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [rax + 0x10], rdx
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x18], ecx
+    mov     dword [rax + 0x1C], 0
+    mov     r12, rax
+    mov     edi, ebx
+    mov     esi, CK_QUANT_MXFP8
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 8]
+    shl     ecx, 8                  ; M workgroups x 256
+    mov     edi, ebx
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+
+    ; B4t. BM-row tiles (plain local ids: pack_valid 0), max_tiles = [rsp+64]
+    mov     edi, ebx
+    mov     esi, 64
+    call    cb_alloc_ka
+    mov     rdx, [rbp + CbGpuWs.topk_ids]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0x08], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0x18], rdx
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [rax + 0x20], rdx
+    mov     ecx, [rsp + 8]
+    mov     [rax + 0x28], ecx
+    mov     ecx, [rsp + 76]
+    mov     [rax + 0x2C], ecx       ; max_tiles
+    mov     dword [rax + 0x30], 0   ; pack_valid 0: tile_local_e = local expert
+    mov     dword [rax + 0x34], 0
+    mov     qword [rax + 0x38], 0
+    mov     r12, rax
+    mov     esi, CK_MOE_BUCKET_FAST
+    cmp     dword [rsp + 72], 5
+    jne     .t4_bk_k
+    mov     esi, CK_BUCKET_M32
+.t4_bk_k:
+    mov     edi, ebx
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, (64 * 256)
+    mov     edi, ebx
+    mov     r8d, 256
+    mov     r9d, 2048
+    call    kfd_mgpu_enqueue
+
+    ; B5t. tep4 expert up (TDM row gather, relu^2 -> MXFP8 tile rows)
+    mov     edi, ebx
+    mov     esi, T4U(KARG_SIZE)
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.tile_mid_q4]
+    mov     [rax + T4U(KA_Y)], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_mid_sc]
+    mov     [rax + T4U(KA_YS)], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_q4]
+    mov     [rax + T4U(KA_X)], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_sc]
+    mov     [rax + T4U(KA_XS)], rdx
+    mov     rdx, [r8 + ErgoLayer.exp_up_w]
+    mov     [rax + T4U(KA_W)], rdx              ; preshuffled [64, 4096/16, 4096*16]
+    mov     rdx, [r8 + ErgoLayer.exp_up_s]
+    mov     [rax + T4U(KA_WS)], rdx             ; swizzled [64, 4096/32, 256*32]
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + T4U(KA_TILEE)], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [rax + T4U(KA_TILETOK)], rdx
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [rax + T4U(KA_META)], rdx
+    mov     ecx, [rsp + 76]
+    mov     [rax + T4U(KA_MAX_TILES)], ecx
+    mov     ecx, [rsp + 8]
+    mov     [rax + T4U(KA_N_X_ROWS)], ecx
+    mov     qword [rax + T4U(KA_GLOBAL_SCRATCH)], 0
+    mov     qword [rax + T4U(KA_PROFILE_SCRATCH)], 0
+    mov     r12, rax
+    mov     esi, CK_T4_UP_M16
+    mov     r13d, ERGO_MOE_UP_M16_N128_K512_B2_LDS
+    cmp     dword [rsp + 72], 5
+    jne     .t4_up_k
+    mov     esi, CK_T4_UP_M32
+    mov     r13d, ERGO_MOE_UP_M32_N128_K512_B2_LDS
+.t4_up_k:
+    mov     edi, ebx
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 76]
+    imul    ecx, ecx, (T4_UP_NB * 128)  ; max_tiles * 32 workgroups x 128
+    mov     edi, ebx
+    mov     r8d, 128
+    mov     r9d, r13d
+    call    kfd_mgpu_enqueue
+
+    ; B6t. tep4 expert down -> BF16 tile rows (in tile_dn_f32)
+    mov     edi, ebx
+    mov     esi, T4D(KARG_SIZE)
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + T4D(KA_Y)], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_mid_q4]
+    mov     [rax + T4D(KA_X)], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_mid_sc]
+    mov     [rax + T4D(KA_XS)], rdx
+    mov     rdx, [r8 + ErgoLayer.exp_dn_w]
+    mov     [rax + T4D(KA_W)], rdx              ; preshuffled [64, 8192/16, 2048*16]
+    mov     rdx, [r8 + ErgoLayer.exp_dn_s]
+    mov     [rax + T4D(KA_WS)], rdx             ; swizzled [64, 8192/32, 128*32]
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + T4D(KA_TILEE)], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [rax + T4D(KA_TILETOK)], rdx
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [rax + T4D(KA_META)], rdx
+    mov     ecx, [rsp + 76]
+    mov     [rax + T4D(KA_MAX_TILES)], ecx
+    mov     ecx, [rsp + 8]
+    mov     [rax + T4D(KA_N_X_ROWS)], ecx
+    mov     qword [rax + T4D(KA_GLOBAL_SCRATCH)], 0
+    mov     qword [rax + T4D(KA_PROFILE_SCRATCH)], 0
+    mov     r12, rax
+    mov     esi, CK_T4_DN_M16
+    mov     r13d, ERGO_MOE_DN_M16_N128_K512_B2_LDS
+    cmp     dword [rsp + 72], 5
+    jne     .t4_dn_k
+    mov     esi, CK_T4_DN_M32
+    mov     r13d, ERGO_MOE_DN_M32_N128_K512_B2_LDS
+.t4_dn_k:
+    mov     edi, ebx
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 76]
+    imul    ecx, ecx, (T4_DN_NB * 128)  ; max_tiles * 64 workgroups x 128
+    mov     edi, ebx
+    mov     r8d, 128
+    mov     r9d, r13d
+    call    kfd_mgpu_enqueue
+
+    ; B7t. per-route expert_output_norm * topk weight, summed -> BF16 cb_p2p_a[g]
+    mov     edi, ebx
+    mov     esi, 64
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + 0x08], rdx       ; BF16 tile rows
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [rax + 0x18], rdx
+    mov     rdx, [r8 + ErgoLayer.exp_out_norm]
+    mov     [rax + 0x20], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0x28], rdx
+    mov     edx, [rsp + 8]
+    mov     [rax + 0x30], edx
+    mov     dword [rax + 0x34], MS_RMS_EPS_F32
+    mov     edx, [rsp + 72]
+    mov     [rax + 0x38], edx       ; tile_shift = log2(BM)
+    mov     dword [rax + 0x3C], 0
+    mov     r12, rax
+    mov     edi, ebx
+    mov     esi, CK_NORM_SCAT_Y16
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 8]
+    shl     ecx, 8
+    mov     edi, ebx
+    mov     r8d, 256
+    mov     r9d, 64
+    call    kfd_mgpu_enqueue
+%else
     ; B3. MXFP4 quant of x_norm [M, 8192] -> moe_pre_q4 [M, 4096 B] + moe_pre_sc [M, 256]
     mov     edi, ebx
     mov     esi, 32
@@ -3531,6 +3806,7 @@ muse_cb_forward_816b:
     mov     r8d, 256
     mov     r9d, 64                 ; agy kernels: 2 x 32 B reduction slots
     call    kfd_mgpu_enqueue
+%endif
 
 .ffn_next_g:
     inc     ebx
@@ -3872,7 +4148,7 @@ muse_cb_forward_816b:
     mov     eax, -22
 .ret:
     call    cb_kstamp_end           ; disarm; write the step's stamps if eax >= 0 (preserves all)
-    add     rsp, 72
+    add     rsp, 88
     pop     r15
     pop     r14
     pop     r13

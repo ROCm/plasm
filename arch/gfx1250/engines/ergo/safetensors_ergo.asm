@@ -13,6 +13,12 @@
 ;   g_ergo_final_norm[4]    u64 (F32 [8192])
 ;   g_ergo_embed_host       u64 (host mmap ptr to F32 [262144, 8192])
 ;   g_ergo_vram_per_gpu[4]  u64
+;
+; -DERGO_MOE_TEP4 (ergo/serve MOE_TEP4=1): the routed-expert weights and
+; scales are relayouted on the host while copying (serve/ergo_moe_shuffle.inc):
+; W 16x16 byte-tile preshuffle, scales GFX1250 n32k4 swizzle, the layouts of
+; the tep4 A8W4 expert GEMMs (serve/MOE_TEP4.md). Without it they are copied
+; as stored (the A4W4 serve kernels and ergo_kfd read the raw layout).
 ; ============================================================================
 bits 64
 default rel
@@ -140,6 +146,10 @@ g_job_quit:         resq 1
 g_job_dst:          resq 4
 g_job_src:          resq 4
 g_job_len:          resq 4
+%ifdef ERGO_MOE_TEP4
+g_job_kind:         resq 1          ; 0 = memcpy, 1 = ergo_shuffle_w16, 2 = ergo_shuffle_ws
+g_job_rowb:         resq 1          ; source row bytes (KB or KS) for kinds 1, 2
+%endif
 alignb 4096
 g_wstack_1:         resb 16384
 g_wstack_2:         resb 16384
@@ -260,6 +270,28 @@ memcpy_fast:
     pop     rcx
     ret
 
+%ifdef ERGO_MOE_TEP4
+; --- copy_job(rdi=dst, rsi=src, rdx=bytes): g_job_kind 0 memcpy, 1 W preshuffle, 2 scale swizzle ---
+copy_job:
+    mov     rax, [g_job_kind]
+    test    rax, rax
+    jz      memcpy_fast
+    mov     rcx, [g_job_rowb]
+    cmp     rax, 1
+    je      ergo_shuffle_w16
+    jmp     ergo_shuffle_ws
+
+%include "ergo_moe_shuffle.inc"
+
+; --- load_ep4_layer_field_kind(rdi, rsi, edx, ecx as load_ep4_layer_field; r8d = kind, r9d = row bytes) ---
+load_ep4_layer_field_kind:
+    mov     [g_job_rowb], r9
+    mov     [g_job_kind], r8
+    call    load_ep4_layer_field
+    mov     qword [g_job_kind], 0
+    ret
+%endif
+
 ; --- 4-GPU parallel copy worker thread (r12 = worker_id in 1..3) ---
 worker_entry:
     xor     r13, r13                        ; seen_gen = 0
@@ -278,7 +310,11 @@ worker_entry:
     mov     rsi, [rcx + r12*8]
     lea     rcx, [g_job_len]
     mov     rdx, [rcx + r12*8]
+%ifdef ERGO_MOE_TEP4
+    call    copy_job
+%else
     call    memcpy_fast
+%endif
     lock inc qword [g_job_done]
     jmp     .wait_lp
 .w_exit:
@@ -372,7 +408,11 @@ load_ep4_layer_field:
     mov     rdi, [g_job_dst]
     mov     rsi, [g_job_src]
     mov     rdx, [g_job_len]
+%ifdef ERGO_MOE_TEP4
+    call    copy_job
+%else
     call    memcpy_fast
+%endif
 
     ; 3. Wait for workers 1..3
 .wait_done:
@@ -947,7 +987,13 @@ dispatch_tensor:
     mov     rsi, r15
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_up_w
+%ifdef ERGO_MOE_TEP4
+    mov     r8d, 1
+    mov     r9d, (ERGO_HIDDEN / 2)
+    call    load_ep4_layer_field_kind
+%else
     call    load_ep4_layer_field
+%endif
     jmp     .d_done
 
 .d_exp_up_s:
@@ -955,7 +1001,13 @@ dispatch_tensor:
     mov     rsi, r15
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_up_s
+%ifdef ERGO_MOE_TEP4
+    mov     r8d, 2
+    mov     r9d, (ERGO_HIDDEN / 32)
+    call    load_ep4_layer_field_kind
+%else
     call    load_ep4_layer_field
+%endif
     jmp     .d_done
 
 .d_exp_dn_w:
@@ -963,7 +1015,13 @@ dispatch_tensor:
     mov     rsi, r15
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_dn_w
+%ifdef ERGO_MOE_TEP4
+    mov     r8d, 1
+    mov     r9d, (ERGO_MOE_INTER / 2)
+    call    load_ep4_layer_field_kind
+%else
     call    load_ep4_layer_field
+%endif
     jmp     .d_done
 
 .d_exp_dn_s:
@@ -971,7 +1029,13 @@ dispatch_tensor:
     mov     rsi, r15
     mov     edx, r13d
     mov     ecx, ErgoLayer.exp_dn_s
+%ifdef ERGO_MOE_TEP4
+    mov     r8d, 2
+    mov     r9d, (ERGO_MOE_INTER / 32)
+    call    load_ep4_layer_field_kind
+%else
     call    load_ep4_layer_field
+%endif
     jmp     .d_done
 
 .d_exp_out_norm:
