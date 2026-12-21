@@ -135,6 +135,8 @@ def import_kernel(hsaco, meta, out_dir, name, objdump):
     rsrc3, rsrc1, rsrc2 = struct.unpack_from("<III", kd, 44)
     lds = max(grp, int(md.get("shared", 0)))
     m = md["meta"]
+    if preload:
+        errs.append(f"kernarg preload 0x{preload:04x} (plasm does not fill preloaded SGPRs; compile_util turns it off)")
     if priv or m.get("private_segment_fixed_size", "0") != "0":
         errs.append(f"private segment {priv} B (kernel spills or uses scratch)")
     if m.get("uses_dynamic_stack") == "true":

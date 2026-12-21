@@ -145,7 +145,27 @@ def summarize(asm):
     return count, groups
 
 
+def _no_kernarg_preload():
+    """Newer Triton AMD backends mark every kernel argument inreg (kernarg preload into user SGPRs, descriptor
+    bytes 0x3A-0x3B). plasm's dispatch does not fill preloaded SGPRs: such a kernel reads garbage arguments (12-20:
+    CPF page fault at 0x10000000000, GPU timeout). Turn it off so the kernel s_loads its arguments."""
+    try:
+        from triton.backends.amd import compiler as amdc
+    except ImportError:  # pragma: no cover
+        return
+    if hasattr(amdc, "amd") and hasattr(amdc.amd, "set_all_fn_arg_inreg"):
+        try:
+            amdc.amd.set_all_fn_arg_inreg = lambda fn: None
+        except (AttributeError, TypeError):  # extension module attribute is read-only: shadow the module
+            import types
+
+            shim = types.SimpleNamespace(**{n: getattr(amdc.amd, n) for n in dir(amdc.amd) if not n.startswith("__")})
+            shim.set_all_fn_arg_inreg = lambda fn: None
+            amdc.amd = shim
+
+
 def compile_kernel(fn, args, num_warps=4, out_dir=None, tag=None, waves_per_eu=0, **options):
+    _no_kernarg_preload()
     sig, constexprs, attrs = _build(fn, args)
     is_gluon = isinstance(fn, GluonJITFunction) if GluonJITFunction else False
     src_cls = GluonASTSource if is_gluon else ASTSource
