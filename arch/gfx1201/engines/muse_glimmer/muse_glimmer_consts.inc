@@ -44,6 +44,12 @@
 ; Maximum batch rows for decode/verify & prefill chunk size (WMMA BM=32xBN=128 + BQ=8 Flash-GQA)
 %define MG_MAX_B            16
 %define MG_PF_CHUNK         512
+; Split-KV decode attention: positions per KV chunk (fixed -> batch-invariant partition)
+; and the ml_part offset inside the ACT_FFN_GU scratch (O_part uses the space below it).
+%ifndef MG_DEC_LOG2_CHUNK
+%define MG_DEC_LOG2_CHUNK   9
+%endif
+%define MG_DEC_ML_OFF       0x4C00000
 %define MG_TAP_STRIDE       (MG_PF_CHUNK * MG_D_MODEL * 4)      ; 13,631,488 B (0xD00000)
 %ifndef MG_MAX_SLOTS
 %define MG_MAX_SLOTS        16

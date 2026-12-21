@@ -45,7 +45,9 @@ default rel
 %define KSLOT_Q4K_WMMA_PF_GU    0x4C000
 %define KSLOT_EMBED_Q4K         0x50000
 %define KSLOT_LOGIT_SAMPLE      0x54000
-%define KSLOT_CODE_SIZE         0x58000         ; 352 KiB (22 slots x 16 KiB)
+%define KSLOT_GQA_DEC_S1        0x58000
+%define KSLOT_GQA_DEC_S2        0x5C000
+%define KSLOT_CODE_SIZE         0x60000         ; 384 KiB (24 slots x 16 KiB)
 %define KSLOT_ARENA_SIZE        0x200000        ; 2 MiB
 %define KA_STRIDE               96
 
@@ -170,6 +172,8 @@ INCBIN_K bk_gqa_splitkv_s2,   "build/k_gqa_splitkv_s2.bin"
 INCBIN_K bk_q4k_wmma_pf_gu,   "build/k_q4k_wmma_pf_gu.bin"
 INCBIN_K bk_embed_q4k,        "build/k_embed_q4k.bin"
 INCBIN_K bk_logit_sample,     "build/k_logit_sample.bin"
+INCBIN_K bk_gqa_dec_s1,       "build/k_gqa_dec_sk_s1.bin"
+INCBIN_K bk_gqa_dec_s2,       "build/k_gqa_dec_sk_s2.bin"
 
 align 8
 samp_zero:      dq 0x0000000000000000       ; 0.0
@@ -475,6 +479,109 @@ dispatch_q4k_mm_common:
     pop rbx
     ret
 
+; ----------------------------------------------------------------------------
+; dispatch_dec_attn: per-row Split-KV GQA decode attention for the current layer
+;   (k_gqa_dec_sk_s1 + k_gqa_dec_sk_s2). Each row's KV range is cut into fixed
+;   (1 << MG_DEC_LOG2_CHUNK)-position chunks on the absolute position grid, so a
+;   row's result does not depend on the other rows in the batch.
+; In: rbp = MGLayer*, r12d = B, r15 = g_act. Preserves rbx, rbp, r12..r15.
+; ----------------------------------------------------------------------------
+dispatch_dec_attn:
+    push rbx
+    push r13
+    ; r13d = n_splits = max over rows of chunks spanned by [t_start, pos]
+    mov r10,[g_arena]
+    add r10,ARENA_ROW_META
+    mov r11d,[rbp + MGLayer.is_swa]
+    xor r13d,r13d
+    xor ecx,ecx
+.ns_lp:
+    cmp ecx,r12d
+    jae .ns_done
+    mov eax,[r10 + rcx*8]
+    xor edx,edx
+    test r11d,r11d
+    jz .ns_ts
+    cmp eax,MG_SWA_WINDOW
+    jb .ns_ts
+    lea edx,[eax - (MG_SWA_WINDOW - 1)]
+.ns_ts:
+    shr eax,MG_DEC_LOG2_CHUNK
+    shr edx,MG_DEC_LOG2_CHUNK
+    sub eax,edx
+    inc eax
+    cmp eax,r13d
+    cmova r13d,eax
+    inc ecx
+    jmp .ns_lp
+.ns_done:
+    ; ebx = log2_rows = ceil(log2(B))
+    xor ebx,ebx
+.l2_lp:
+    mov eax,1
+    mov ecx,ebx
+    shl eax,cl
+    cmp eax,r12d
+    jae .l2_done
+    inc ebx
+    jmp .l2_lp
+.l2_done:
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_FFN_GU]
+    mov [r9+0x00],rax           ; O_part
+    lea rax,[r15 + ACT_QKVG]
+    mov [r9+0x08],rax
+    mov rax,[rbp + MGLayer.k_cache]
+    mov [r9+0x10],rax
+    mov rax,[rbp + MGLayer.v_cache]
+    mov [r9+0x18],rax
+    mov rax,[g_arena]
+    add rax,ARENA_ROW_META
+    mov [r9+0x20],rax
+    mov [r9+0x28],r11d
+    mov edx,MG_FULL_SLOT_BYTES
+    test r11d,r11d
+    jz .sb_set
+    mov edx,MG_SWA_SLOT_BYTES
+.sb_set:
+    mov [r9+0x2C],edx
+    mov [r9+0x30],r12d
+    mov dword [r9+0x34],MG_DEC_LOG2_CHUNK
+    lea rax,[r15 + ACT_FFN_GU + MG_DEC_ML_OFF]
+    mov [r9+0x38],rax           ; ml_part
+    mov [r9+0x40],ebx           ; log2_rows
+    xor eax,eax
+    cmp r13d,1
+    sete al
+    mov [r9+0x44],eax           ; finalize in stage 1 iff one split
+    lea rax,[r15 + ACT_ATTN_Q8]
+    mov [r9+0x48],rax
+    lea ecx,[ebx + 6]
+    mov eax,r13d
+    shl eax,cl                  ; n_splits * (1 << log2_rows) * 2 * 32
+    ENQ_REG KSLOT_GQA_DEC_S1, eax, 32, 4096, 1
+    cmp r13d,1
+    je .done
+
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_ATTN_Q8]
+    mov [r9+0x00],rax
+    lea rax,[r15 + ACT_QKVG]
+    mov [r9+0x08],rax
+    lea rax,[r15 + ACT_FFN_GU]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_FFN_GU + MG_DEC_ML_OFF]
+    mov [r9+0x18],rax
+    mov [r9+0x20],r12d
+    mov [r9+0x24],r13d
+    mov eax,r12d
+    shl eax,12                  ; B * 32 * 128
+    ENQ_REG KSLOT_GQA_DEC_S2, eax, 128, 0, 1
+.done:
+    pop r13
+    pop rbx
+    ret
+
 ; ============================================================================
 ; muse_forward_cb(edi = B (1..16), esi = n_lm_rows (0..B), edx = single_lm_row)
 ;
@@ -590,42 +697,18 @@ muse_forward_cb:
     ;     (8x KV DRAM reuse + up to 128 WGs across CUs -> ~2x 16K-128K decode!)
     ;   - Prefill (g_is_prefill != 0): Split-KV (n_splits=4) on global layers >= 4096,
     ;     else single-pass BQ=8 cooperative k_gqa_wmma_pf!
-    ;   - Multi-slot / B=1 decode (both 0): untouched k_gqa_gate_q8!
+    ;   - Multi-slot / B=1 decode (both 0) and verify at pos0 < 512: per-row Split-KV
+    ;     GQA decode (k_gqa_dec_sk_s1/_s2, chunk partition fixed by position)
     cmp dword [g_is_df_verify],0
     jne .gqa_df_verify
     cmp dword [g_is_prefill],0
     jne .gqa_pf_dispatch
-
-    ALLOC_KA r9
-    lea rax,[r15 + ACT_ATTN_Q8]
-    mov [r9+0x00],rax
-    lea rax,[r15 + ACT_QKVG]
-    mov [r9+0x08],rax
-    mov rax,[rbp + MGLayer.k_cache]
-    mov [r9+0x10],rax
-    mov rax,[rbp + MGLayer.v_cache]
-    mov [r9+0x18],rax
-    mov rax,[g_arena]
-    add rax,ARENA_ROW_META
-    mov [r9+0x20],rax
-    mov eax,[rbp + MGLayer.is_swa]
-    mov [r9+0x28],eax
-    mov edx,MG_FULL_SLOT_BYTES
-    test eax,eax
-    jz .sb_set2
-    mov edx,MG_SWA_SLOT_BYTES
-.sb_set2:
-    mov [r9+0x2C],edx
-    mov [r9+0x30],r12d
-    mov dword [r9+0x34],0
-    mov eax,r12d
-    shl eax,10                  ; B * 32 * 32 (decode: untouched k_gqa_gate_q8!)
-    ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
+    call dispatch_dec_attn
     jmp .gqa_done
 
 .gqa_df_verify:
     ; Single-slot B=16 contiguous verify:
-    ;   - pos0 < 512: k_gqa_gate_q8 (0 merge overhead + 100% bit-exact CB parity on short prompts!)
+    ;   - pos0 < 512: per-row Split-KV GQA decode (same kernels as CB decode -> CB parity)
     ;   - pos0 >= 512: WMMA BQ=8 + XOR-swizzle + Split-KV (n_splits = 8/16/32 -> ~2x 16K-128K decode!)
     mov rax,[g_arena]
     mov eax,[rax + ARENA_ROW_META]  ; pos0
@@ -640,31 +723,7 @@ muse_forward_cb:
     jmp .gqa_do_splitkv
 
 .gqa_use_scalar_dec:
-    ALLOC_KA r9
-    lea rax,[r15 + ACT_ATTN_Q8]
-    mov [r9+0x00],rax
-    lea rax,[r15 + ACT_QKVG]
-    mov [r9+0x08],rax
-    mov rax,[rbp + MGLayer.k_cache]
-    mov [r9+0x10],rax
-    mov rax,[rbp + MGLayer.v_cache]
-    mov [r9+0x18],rax
-    mov rax,[g_arena]
-    add rax,ARENA_ROW_META
-    mov [r9+0x20],rax
-    mov eax,[rbp + MGLayer.is_swa]
-    mov [r9+0x28],eax
-    mov edx,MG_FULL_SLOT_BYTES
-    test eax,eax
-    jz .sb_set_sdec
-    mov edx,MG_SWA_SLOT_BYTES
-.sb_set_sdec:
-    mov [r9+0x2C],edx
-    mov [r9+0x30],r12d
-    mov dword [r9+0x34],0
-    mov eax,r12d
-    shl eax,10
-    ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
+    call dispatch_dec_attn
     jmp .gqa_done
 
 .gqa_pf_dispatch:
@@ -3314,6 +3373,8 @@ _start:
     COPY_K KSLOT_Q4K_WMMA_PF_GU,    bk_q4k_wmma_pf_gu
     COPY_K KSLOT_EMBED_Q4K,         bk_embed_q4k
     COPY_K KSLOT_LOGIT_SAMPLE,      bk_logit_sample
+    COPY_K KSLOT_GQA_DEC_S1,        bk_gqa_dec_s1
+    COPY_K KSLOT_GQA_DEC_S2,        bk_gqa_dec_s2
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
