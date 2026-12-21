@@ -56,6 +56,11 @@ section .data
 align 4
 global sched_max_run
 sched_max_run:   dd 0
+global sched_decode_cap, sched_mixed_budget
+sched_mixed_budget: dd 0                ; batch rows while any request decodes (0 = token_budget): caps the
+                                        ; prefill added to an iteration with decode, to bound TPOT
+sched_decode_cap: dd 0                  ; decode rows per batch (0 = token_budget): with a large token_budget
+                                        ; for big prefill chunks, decode stays at the engine's verify step size
 
 %ifdef CB_H1
 %ifndef MS_SPX_TP4
@@ -104,6 +109,7 @@ section .text
 global sched_init
 global sched_submit_req
 global sched_build_batch
+global sched_build_batch_rr
 global sched_step_complete
 global sched_preempt_req
 global sched_reap_finished
@@ -761,6 +767,14 @@ sched_reap_finished:
 ; returns eax = M_total.
 ; ----------------------------------------------------------------------------
 sched_build_batch:
+    xor     edx, edx
+    xor     ecx, ecx
+; u32 sched_build_batch_rr(s, batch, u32 *next_slot, u32 min_tail)
+; A zero-initialized caller-owned cursor names the first slot to visit.
+; On the first decode skipped for budget, save its slot for next time.
+; With min_tail > 0 a partial final draft of at least that size can run.
+; The ordinary entry keeps the fixed scan and never clips a width.
+sched_build_batch_rr:
     push    rbx
     push    rbp
     push    r12
@@ -779,6 +793,11 @@ sched_build_batch:
 
     mov     r12, rdi                        ; s
     mov     r13, rsi                        ; batch
+    ; These scratch slots are reused for block table pointers in pass 2.
+    mov     [rsp + 0x10], rdx               ; cursor, NULL for fixed order
+    mov     [rsp + 0x18], ecx               ; minimum partial width
+    mov     eax, [r12 + Scheduler.max_reqs]
+    mov     [rsp + 0x24], eax               ; visits remaining
 
     ; Reset batch output counters (preserving caller buffer pointers at +0x28..+0x47)
     xor     eax, eax
@@ -809,10 +828,15 @@ sched_build_batch:
     ; ========================================================================
     ; PASS 1: Schedule active DECODING requests (batched DFlash2 B=1..8)
     ; ========================================================================
-    xor     ebx, ebx                        ; slot r = 0
+    xor     ebx, ebx
+    mov     rdx, [rsp + 0x10]
+    test    rdx, rdx
+    jz      .dec_loop
+    mov     eax, [rdx]
+    cmp     eax, [r12 + Scheduler.max_reqs]
+    cmovb   ebx, eax
+    mov     dword [rdx], 0                  ; all fit: return to normal order
 .dec_loop:
-    cmp     ebx, [r12 + Scheduler.max_reqs]
-    jae     .pass2_admit
 
     mov     rbp, rbx
     shl     rbp, 7
@@ -824,8 +848,32 @@ sched_build_batch:
     mov     r14d, [rbp + SchedReq.draft_b]  ; b_req (1..8)
     mov     eax, [rsp + 0x00]               ; M_total
     add     eax, r14d
-    cmp     eax, [r12 + Scheduler.token_budget]
-    ja      .dec_next                       ; budget full for this decode req
+    mov     ecx, [r12 + Scheduler.token_budget]
+    mov     edx, [sched_decode_cap]
+    test    edx, edx
+    jz      .dec_cap_ok
+    cmp     edx, ecx
+    cmovb   ecx, edx                        ; decode budget = min(token_budget, sched_decode_cap)
+.dec_cap_ok:
+    cmp     eax, ecx
+    jbe     .dec_budget_ok
+    mov     rdx, [rsp + 0x10]
+    test    rdx, rdx
+    jz      .dec_next
+    sub     ecx, [rsp + 0x00]
+    cmp     dword [rsp + 0x18], 0
+    je      .dec_save
+    cmp     ecx, [rsp + 0x18]
+    jb      .dec_save
+    mov     r14d, ecx                       ; clip this attempt only
+    jmp     .dec_budget_ok
+.dec_save:
+    mov     [rdx], ebx
+    mov     qword [rsp + 0x10], 0           ; keep the first skipped slot
+    test    ecx, ecx
+    jz      .pass2_admit
+    jmp     .dec_next
+.dec_budget_ok:
 
     ; target_pages = (seq_len + b_req + 15) >> 4
     mov     edx, [rbp + SchedReq.seq_len]
@@ -924,7 +972,12 @@ sched_build_batch:
     add     [r13 + SchedBatch.n_lmhead_toks], r14d
 
 .dec_next:
+    dec     dword [rsp + 0x24]
+    jz      .pass2_admit
     inc     ebx
+    cmp     ebx, [r12 + Scheduler.max_reqs]
+    jb      .dec_loop
+    xor     ebx, ebx
     jmp     .dec_loop
 
     ; ========================================================================
@@ -1199,6 +1252,14 @@ sched_build_batch:
 %endif
 .p3_bud_ok:
 %endif
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    je      .p3_mix_ok
+    mov     edx, [sched_mixed_budget]
+    test    edx, edx
+    jz      .p3_mix_ok
+    cmp     edx, ecx
+    cmovb   ecx, edx                        ; eff budget = min(eff budget, sched_mixed_budget)
+.p3_mix_ok:
     mov     eax, [rsp + 0x00]               ; M_total
     cmp     eax, ecx
     jae     .finalize
