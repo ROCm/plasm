@@ -252,7 +252,7 @@ default rel
 %define CK_NORM_SCAT_Y16        40  ; kernels/k_cb_ergo_moe_norm_scatter_y16_ergo (BF16 tile rows)
 %define CK_LAMP_AR2_FUSED       41  ; kernels/k_cb_lamp_ar2_fused_tp4_ergo (one-dispatch two-hop AR, TP4)
 %define CK_COUNT                42
-%define CB_AR2_NWG              256             ; its workgroups (256 threads, rows strided): min(M, this)
+%define CB_AR2_NWG              512             ; its workgroups (256 threads, rows strided): min(M, this)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112

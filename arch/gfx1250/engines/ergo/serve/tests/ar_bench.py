@@ -44,7 +44,7 @@ def new_mode(M, onehop_max):
 def new_wg(M, mode, wg):
     if wg:
         return wg
-    return min(M, 256) if mode == 2 else min(M * 4, 512)
+    return min(M, 512) if mode == 2 else min(M * 4, 512)
 
 
 def main():
