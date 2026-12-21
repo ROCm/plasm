@@ -126,7 +126,7 @@ static void setup(int rank) {
     Bd.w = (const Dsv41WRef (*)[W_COUNT])W;
 }
 
-static int fails, checks;
+static int fails, checks, kv4_attn, kv4_csa2;
 static const char *ctx_name;
 static uint32_t ctx_i;
 static void bad(const char *what, const char *field) {
@@ -263,6 +263,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, s->fn, 24ull * 20480 * 4, "fn", 4 * l->wt + 0); chk(l, s->norm_w, 10240, "norm_w", 4 * l->wt + 3);
         chk(l, s->xb, M * 10240, "xb", -1); chk(l, s->part, M * 10 * 26 * 4, "part", -1);
         chk(l, s->xq, M * 5120, "xq", -1); chk(l, s->xs, M * 160, "xs", -1); chk(l, s->xn, M * 10240, "xn", -1);
+        chk(l, s->lamport_err, 4, "lamport_err", -1);   /* push builds report a part slot timeout here */
         counter_range(l, s->counters, dsv41_seam_groups(M) * 4, M > PL_MAX_M ? KC_SEAM_BIG : KC_SEAM, M > PL_MAX_M ? KC_GEMM_BIG : KC_ROUTER, "counters");
         break;
     }
@@ -330,6 +331,14 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, t->kv_indptr_extend, 4, "indptr_w", -1); chk(l, t->kv_indices_extend, 4, "indices_w", -1);
         checks++;
         if (dsv41_layer_ratio(l->layer) && (uint64_t)(uintptr_t)t->unified_kv_ptr != Bd.pool[l->layer].comp_kv) bad("ratio layer without its compressed pool", "unified");
+        {   /* KV4: FP4 rows (256 + 32) exactly on the compressed ratio layers below 40, MXFP8 (512 + 16) elsewhere */
+            const int k4 = dsv41_kv4() && l->layer < 40 && dsv41_layer_ratio(l->layer);
+            EQ(dsv41_launch_kv4(l), k4, "kv4 launch");
+            EQ(t->stride_unified_kv_page, k4 ? 256 : 512, "unified kv stride");
+            EQ(t->stride_unified_kv_scale_page, k4 ? 32 : 16, "unified scale stride");
+            EQ(t->stride_kv_page, 512, "kv stride"); EQ(t->stride_kv_scale_page, 16, "kv scale stride");
+            kv4_attn += k4;
+        }
         break;
     }
     case K_MOE_GU: {
@@ -383,13 +392,18 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
     case K_MOE_DN_SH: {
         const Dsv41MoeDnSharedArgs *d = (const Dsv41MoeDnSharedArgs *)k;
         const uint64_t T = dsv41_moe_tasks_bound(l->M), S = T + (M + 15) / 16, Smax = A.max_tasks + (A.max_m + 15) / 16;
-        EQ(d->sh_M, M, "sh_M"); EQ(d->base.n_tasks, T, "n_tasks"); EQ(d->base.out_mode, DSV41_MOE_DN_OUT_ATOMIC_F32_PUSH, "out_mode");
-        EQ(d->base.push_n_dst, 4, "push_n_dst"); EQ(d->base.push_M, M, "push_M"); EQ(d->base.push_add2_ptr, 0, "add2 (shared is inside moe_out)");
-        EQ(d->base.push_flags, DSV41_MOE_DN_PUSH_FLAG_ZERO_AFTER, "push_flags");
-        chk(l, P2(d->base.push_counters_ptr), 80 * 4, "push_counters", -1);
-        counter_range(l, P2(d->base.push_counters_ptr), 80 * 4, KC_MOE, KC_GEMM, "push_counters");
-        chk(l, P2(d->base.push_err_ptr), 4, "push_err", -1);
-        for (int q = 0; q < 4; ++q) chk(l, P2(d->base.push_dst[q]), M * 5120 * 2, "push_dst", -1);
+        EQ(d->sh_M, M, "sh_M"); EQ(d->base.n_tasks, T, "n_tasks");
+        if (l->epi == 3) {
+            EQ(d->base.out_mode, DSV41_MOE_DN_OUT_ATOMIC_F32_PUSH, "out_mode");
+            EQ(d->base.push_n_dst, 4, "push_n_dst"); EQ(d->base.push_M, M, "push_M"); EQ(d->base.push_add2_ptr, 0, "add2 (shared is inside moe_out)");
+            EQ(d->base.push_flags, DSV41_MOE_DN_PUSH_FLAG_ZERO_AFTER, "push_flags");
+            chk(l, P2(d->base.push_counters_ptr), 80 * 4, "push_counters", -1);
+            counter_range(l, P2(d->base.push_counters_ptr), 80 * 4, KC_MOE, KC_GEMM, "push_counters");
+            chk(l, P2(d->base.push_err_ptr), 4, "push_err", -1);
+            for (int q = 0; q < 4; ++q) chk(l, P2(d->base.push_dst[q]), M * 5120 * 2, "push_dst", -1);
+        } else {
+            EQ(d->base.out_mode, DSV41_MOE_DN_OUT_ATOMIC_F32, "out_mode");
+        }
         chk(l, P2(d->base.mid_fp8), S * 16 * 640, "mid", -1); chk(l, P2(d->base.mid_scale), S * 16 * 20, "mid_s", -1);
         checks++;
         if (d->base.mid_scale != d->base.mid_fp8 + 16ull * Smax * 640) bad("shared mid scales not after max_tasks + shared slots", "mid_s");
@@ -414,6 +428,8 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         checks++;
         if (st->n_tails && (t->prev_v_out != t->prev_v_in || t->prev_g_out != t->prev_g_in)) bad("CSA2 state must be one persistent plane", "prev");
         chk(l, t->comp_norm_w, 1024, "norm", 4 * W_COMP + 2);
+        EQ(t->flags, dsv41_kv4() ? 4u : 0u, "CSA2 flags (KV4 writer mode)");   /* every CSA2 owner is a compressed layer < 40 */
+        kv4_csa2 += dsv41_kv4() && t->flags == 4u;
         chk(l, t->rot, MAXPOS * 256ull, "rot", -1);
         if (st->n_emit) chk(l, t->emit_table, 16ull * st->n_emit, "emit", -1);
         if (st->n_tails) chk(l, t->tail_table, 8ull * st->n_tails, "tail", -1);
@@ -499,6 +515,9 @@ int main(void) {
     /* DSV41_SEAM_TG1=1: the same checks with the seam's 1-token groups (counters M u32 at M <= 16) */
     if (getenv("DSV41_SEAM_TG1")) { dsv41_kernels_use_seam_tg1(1); printf("seam tg1 on\n"); }
     if (getenv("DSV41_SEAM_TG2")) { dsv41_kernels_use_seam_tg2(1); printf("seam tg2 on\n"); }
+    if (getenv("DSV41_KV4")) { dsv41_kernels_use_kv4(1); printf("kv4 on\n"); }
+    if (getenv("DSV41_SEAM_TG16")) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 on\n"); }
+    if (getenv("DSV41_SEAM_TG8")) { dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); printf("seam tg8 on\n"); }
     wsizes();
     for (uint32_t flags = 0; flags <= (PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED); ++flags)
         for (uint32_t M = 1; M <= PL_MAX_M; ++M)
@@ -568,10 +587,11 @@ int main(void) {
     ok &= expect_fail("seam weights of the wrong sublayer");   /* same-size swap: caught by seam_order */
     RESET(); { uint64_t t = Bd.rot[0]; Bd.rot[0] = Bd.rot[1]; Bd.rot[1] = t; }   /* tables swapped */
     ok &= expect_fail("RoPE tables swapped (theta 1e4 vs YaRN 1.6e5)");
-    dsv41_plan_step(&Q, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE);
+    dsv41_plan_step(&Q, 16, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE);
     RESET(); for (i = 0; i < (int)P.n && P.l[i].kernel != K_MOE_DN; ++i) {}
     P.l[i].rd[2] = B_SH_GU;                                        /* planner declares the wrong add2 */
     ok &= expect_fail("fused MoE push declares sh_gu instead of sh_out");
+    dsv41_plan_step(&Q, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE);
     {   /* builder guards: CSA2 tables longer than the step, ratio-1 tails */
         const char *why = "";
         uint32_t ub;
@@ -594,6 +614,11 @@ int main(void) {
         printf("mutation %-40s %s\n", "shared DN with the GU FP8 weight id", r1 ? "caught PASS" : "missed FAIL");
         ok &= r1 != 0;
     }
+    if (dsv41_kv4()) {   /* the KV4 strides must have been checked on real launches */
+        printf("kv4 attention launches with FP4 strides: %d, CSA2 in FP4 writer mode: %d %s\n", kv4_attn, kv4_csa2,
+               kv4_attn && kv4_csa2 ? "PASS" : "FAIL");
+        ok &= kv4_attn > 0 && kv4_csa2 > 0;
+    } else ok &= kv4_attn == 0;
     printf(ok ? "KARGS_OK\n" : "KARGS_FAIL\n");
     return ok ? 0 : 1;
 }

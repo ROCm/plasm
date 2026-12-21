@@ -146,7 +146,7 @@ CASES = {
     'wo_a_g2_m6':    (3, 6, 1024, 4096, 2, True),    # 2 groups per rank
     'wo_b_m12':      (4, 12, 5120, 2048, 1, False),  # split-K partial (all-reduce after)
     'sh_gu_m6':      (5, 6, 1152, 5120, 1, False),   # shared gate + up
-    'sh_dn_m12':     (6, 12, 5120, 576, 1, False),   # K 576 -> 640 (ATOM's ragged-K case)
+    'sh_dn_m12':     (6, 12, 5120, 576, 1, False),   # K 576 -> 640 (ragged-K case)
     'sh_dn_m24':     (7, 24, 5120, 576, 1, False),
     'qkv_a_m48':     (8, 48, 1792, 5120, 1, False),
     'wo_b_m96':      (9, 96, 5120, 2048, 1, True),

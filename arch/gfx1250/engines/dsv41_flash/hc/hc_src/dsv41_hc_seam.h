@@ -59,7 +59,7 @@ typedef struct {
     const float*    scale;               // [3]
     const uint16_t* norm_w;              // bf16 [5120]
     uint16_t*       xb;                  // bf16 [M][5120] scratch (pre-norm xB)
-    float*          part;                // [M][10][26] scratch
+    float*          part;                // [M][10][26] scratch (HC_PUSH: slots, HC_PART_EMPTY between launches)
     uint32_t*       counters;            // [ceil(M/4)] zero before first use; reset by the kernel
     uint8_t*        xq;                  // e4m3 [M][5120]
     uint8_t*        xs;                  // e8m0 [M][160]
@@ -73,6 +73,10 @@ typedef struct {
 } Dsv41HcSeamArgs;
 
 #define HC_LAMPORT_EMPTY 0x80008000u
+// HC_PUSH builds (v10): part is a Lamport slot array. Every word holds HC_PART_EMPTY between launches
+// (the host fills it once); the group's last chunk polls the other chunks' words, then re-arms them.
+// counters is then not used.
+#define HC_PART_EMPTY    0xffffffffu
 #define HC_SRC_LAMPORT   1   // src_kind bit: sources are Lamport inbox slots (else f32 partials)
 #define HC_SRC_IDENTITY  2   // src_kind bit: S = R, no sources and no hc_post (Engram HC_MIX)
 

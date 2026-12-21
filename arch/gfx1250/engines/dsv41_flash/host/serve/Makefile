@@ -28,6 +28,8 @@ test: test_serve test_http test_http_asan test_offload conf_test/cs_cli
 	! OFFLOAD_MUTATE=1 timeout 120 ./test_offload $(LUT) $(BLOBS) > offload_mutate.log 2>&1
 	grep -q "FAIL" offload_mutate.log && echo "mutation no idle kick: caught PASS"
 	./test_http $(LUT) $(BLOBS)
+	DSV41_HTTP_READ_BUDGET=2097152 ./test_http $(LUT) $(BLOBS)
+	DSV41_HTTP_READ_BUDGET=1 ./test_http $(LUT) $(BLOBS)
 	ASAN_OPTIONS=detect_leaks=1 ./test_http_asan $(LUT) $(BLOBS)
 	! SERVE_MUTATE=1 ./test_serve $(LUT) $(BLOBS) > mutate.log 2>&1
 	grep -q "request 3" mutate.log && echo "mutation model wrong once for request 3: caught PASS"
@@ -68,7 +70,7 @@ conf_test/cs_cli: conf_test/cs_cli.c dsv41_conf_sched.h
 # ---- server: E0 loader + engine + kvmem + serve + http
 LDR = ../../loader
 SRV_SRC = dsv41_server_main.c dsv41_http.c dsv41_serve.c dsv41_offload.c $(ENG)/dsv41_engine.c $(ENG)/dsv41_engine_text.c $(ENG)/dsv41_kvmem.c \
-          ../offload/dsv41_kv_xfer.c ../offload/dsv41_restore_fit.c $(LDR)/dsv41_model_loader.c
+          ../offload/dsv41_kv_xfer.c ../offload/dsv41_restore_fit.c $(LDR)/dsv41_model_loader.c $(LDR)/gu_pack.c $(LDR)/dn_pack.c
 SRV_DEPS = $(SRV_SRC) dsv41_http.h dsv41_serve.h $(LDR)/dsv41_model_loader.h $(ENG)/dsv41_kvmem.h dsv41_weights.o \
            $(SCHED_OBJS) http_epoll.o $(ENG)/text_objs.o $(PLAN)/plan_all.o
 SRV_FLAGS = $(CFLAGS) -D_DEFAULT_SOURCE -I. -I$(ENG) -I$(LDR) -I../offload -no-pie

@@ -1,6 +1,6 @@
 /* DSpark confidence-scheduled verification (DSpark paper Algorithm 1, the "Hardware-Aware Prefix
- * Scheduler"). Port of ATOM spec_decode/dspark_scheduler.py schedule_prefix_lengths_tensor (early stop on,
- * the ATOM default), host-side, header only, no allocation.
+ * Scheduler"): prefix lengths from the calibrated confidences (early stop on, the paper's default),
+ * host-side, header only, no allocation.
  *
  * Input: per-request confidence logits z[r][j] for draft positions j = 0..4 (B_DCONF of a verify step).
  * c = clamp(sigmoid(z / T_j), 1e-6, 1 - 1e-6); survival a[r][j] = prod_{i<=j} c[r][i]. Admit the global
@@ -26,8 +26,8 @@ static inline void cs_sps_model(float *sps, uint32_t n, double fixed_us, double 
     }
 }
 
-/* From calibrated probabilities c[R][CS_GAMMA] (ATOM's input after calibrate_confidence). base: other rows
- * expected in the same step (prefill), so B = base + R + m; base 0 is exactly ATOM. Returns 0, or -1 on bad
+/* From calibrated probabilities c[R][CS_GAMMA] (after confidence calibration). base: other rows
+ * expected in the same step (prefill), so B = base + R + m; base 0 is the plain schedule. Returns 0, or -1 on bad
  * arguments. */
 static inline int cs_schedule_probs(const float *cp, uint32_t R, uint32_t base, const float *sps, uint32_t sps_n,
                                     uint32_t *ell) {

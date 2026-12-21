@@ -42,6 +42,30 @@ static void ix_copy_compression(Dsv41CompressionPlan *o, const Dsv41CompressionP
     memcpy(o->after, p->after, p->start[p->n_runs] * sizeof p->after[0]);   /* per row, not per run */
 }
 
+/* DSV41_LOCAL_PIDS=1. Only a select root reads pids. A cached ratio-two
+ * tile is eight adjacent full-page IDs, including the last partial page
+ * when at least one compressed key on it is visible. Keep the original
+ * table for ambiguous runs and custom device tables. No new transfers. */
+static int ix_local_pids = -1;  /* main thread sets before worker publish */
+static const uint32_t *ix_local_table(const Dsv41IndexSetup *in, const uint32_t *pids, int f) {
+    _Static_assert(sizeof(Dsv41IndexTile) == 8 * sizeof(uint32_t) && !offsetof(Dsv41IndexTile, gid), "page layout");
+    if (in->count > 16) return pids;  /* bound the pointer scan to the current DSpark batch */
+    const Dsv41IndexRun *one = NULL;
+    for (unsigned j = 0; j < in->count; ++j) {
+        const Dsv41IndexRun *run = &in->runs[j];
+        if ((run->device_pids ? run->device_pids : run->pids) != pids) continue;
+        if (one || !run->cache_r2 || run->pids != pids) return pids;
+        one = run;
+    }
+    if (!one) return pids;
+    const uint32_t end = one->first_position + one->rows;
+    /* R1 includes the first token of a new page before R2 has a key on it. */
+    if ((f && end % 16 == 1) || end < 2) return pids;
+    const uint32_t off = one->cache_r2 - 1, need = (end / 2 + 63) / 64;
+    if (off < in->tile_count || (uint64_t)off + need > (uint64_t)in->tile_count + in->cache_tiles) return pids;
+    return in->tiles[off].gid;
+}
+
 static int ix_publish(Dsv41Engine *e, int r) {
     Dsv41Bind *b = e->bind + r;
     const Dsv41IndexSetup *in = e->index_in[r];
@@ -102,6 +126,7 @@ static int ix_publish(Dsv41Engine *e, int r) {
                 w->other[j-1][i] = y;
             }
         }
+        const uint32_t *prior = NULL, *local = NULL;
         for (int l = 0; l < 3; l++) for (unsigned i = 0; i < a->select_count[l]; i++) {
             Dsv41SelectTask t = a->tasks[l][i];
             /* LIFT reads candidate IDs only at the leaves. BLOCKS loses
@@ -113,6 +138,13 @@ static int ix_publish(Dsv41Engine *e, int r) {
             REBASE(ids_out, l == 2 ? dc : ds);
             REBASE(mapped_out, t.k == 2048 ? dc : dp);
 #undef REBASE
+            if (ix_local_pids > 0 && e->tcache && t.pids) {
+                if (t.pids != prior) {
+                    prior = t.pids;
+                    local = ix_local_table(in, prior, f);
+                }
+                t.pids = local;
+            }
             u->tasks[l][i] = t;
         }
         if (f < 2) {
@@ -215,6 +247,15 @@ static int ix_check_rank(Dsv41Engine *e, int r, const char **why) {   /* thread-
         if (dsv41_index_expand_checked_template(&e->tmpl, tmp, &e->arena, &bc, e->index_in[r], e->index_out[r])) {
             *why = "index check: direct expansion failed"; return -12;
         }
+        /* Match the direct reference to the rank's cached table. tc_check_rank
+         * independently checked those IDs against a fresh page-table build. */
+        if (ix_local_pids > 0 && e->tcache) for (int f = 0; f < 3; ++f) {
+            Dsv41IndexPlan *z = &e->index_out[r]->plans[f];
+            for (unsigned i = 0; i < z->select_count[2]; ++i) {
+                Dsv41SelectTask *t = &z->tasks[2][i];
+                if (t->pids) t->pids = ix_local_table(e->index_in[r], t->pids, f);
+            }
+        }
         ix_digest(e->index_out[r], b);
         for (int k = 0; k < 8; k++)
             if (a[k] != b[k]) {
@@ -306,6 +347,10 @@ static int ix_fanout(Dsv41Engine *e, const char **why) {
     }
     if (dsv41_plan_check(p, &e->arena, why)) { if (e->tcache) e->tcache->broken = 1; return -3; }
     if (ix_check_on < 0) { const char *c = getenv("DSV41_INDEX_CHECK"); ix_check_on = c && c[0] == '1'; }   /* main thread */
+    if (ix_local_pids < 0) {
+        const char *opt = getenv("DSV41_LOCAL_PIDS");
+        ix_local_pids = opt && !strcmp(opt, "1");
+    }
     e->ix_publish_pending = 1;   /* ix_publish_rank in each rank's kargs job (parallel with the pool) */
     return 0;
 }

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Stable byte-radix selection for 16-token Plasm pages. The 8192-way tree
-// follows the execution pattern in ATOM v4.1 mono/gfx1250/kernels/topk.py.
+// Stable byte-radix selection for 16-token Plasm pages with an 8192-way tree.
 // Each task consumes a single ordered row. There is no inter-group wait.
 #include "../dsv41_select.h"
 

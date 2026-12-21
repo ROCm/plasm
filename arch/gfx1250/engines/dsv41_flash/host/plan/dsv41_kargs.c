@@ -168,6 +168,7 @@ static int build_hc_mix(const B *c, uint8_t *out) {
     k.xq = P(va(c, B_XQ)); k.xs = P(sc(c, B_XQ, DIM)); k.xn = P(va(c, B_XN));
     k.src_ld = DIM; k.n_src = 0; k.M = (int)l->M;
     k.norm_eps = 1e-20f; k.hc_eps = 1e-6f; k.sinkhorn_iters = 20; k.src_kind = HC_SRC_IDENTITY;
+    k.lamport_err = P(va(c, B_LAMPORT_ERR));    /* push builds: a part slot poll that runs out reports here */
     put(out, &k, sizeof k);
     return 0;
 }
@@ -366,7 +367,7 @@ static int build_csa2(const B *c, uint8_t *out, uint32_t *grid) {
     k.latent_bf16 = P(va(c, B_LATENT));
     k.comp_kv_ptr = P(pl->comp_kv); k.comp_kv_sc_ptr = P(pl->comp_sc);
     k.n_emit = st->n_emit; k.n_tails = st->n_tails; k.ratio = (uint32_t)ratio;
-    k.v_in_bf16 = 0; k.g_in_bf16 = 0; k.flags = 0;
+    k.v_in_bf16 = 0; k.g_in_bf16 = 0; k.flags = dsv41_launch_kv4(l) ? PL_CSA2_FLAG_FP4 : 0;
     put(out, &k, sizeof k);
     *grid = st->n_emit + st->n_tails;
     return 0;
@@ -399,8 +400,13 @@ static int build_attn(const B *c, uint8_t *out) {
     k.stride_q_n = (int)QB_N; k.stride_q_h = (int)HDIM; k.stride_q_scale_n = (int)(QB_N / 32); k.stride_q_scale_h = 16;
     k.stride_o_n = (int)QB_N; k.stride_o_h = (int)HDIM;
     k.stride_unified_kv_page = (int)HDIM; k.stride_unified_kv_scale_page = 16; k.stride_kv_page = (int)HDIM; k.stride_kv_scale_page = 16;
+    if (dsv41_launch_kv4(l)) { k.stride_unified_kv_page = (int)PL_KV4_ROW; k.stride_unified_kv_scale_page = (int)PL_KV4_SC; }
     k.softmax_scale = 0.04419417382415922f;   /* 512^-0.5 */
-    put(out, &k, sizeof k);
+    if (l->kernel == K_ATTN_INV) {
+        k.out_ptr = P(va(c, B_WO_A_X));
+        AttnInvKargs f = {k, P(rot(c)), P(va(c, L>=40 ? B_DPOS : B_POS)), P(sc(c, B_WO_A_X, QB_N))};
+        put(out, &f, sizeof f);
+    } else put(out, &k, sizeof k);
     return 0;
 }
 
@@ -413,9 +419,10 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE:
     case K_MARKOV: case K_CONFIDENCE:
         return b && b->draft;                 /* DSpark / step-level inputs bound */
-    case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6:
+    case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
+    case K_GEMM_K8: case K_GEMM_K16:
     case K_HC_SEAM: case K_HC_POST: case K_HC_MIX: case K_AR_PUSH: case K_ROUTER: case K_ROUTER_M16:
-    case K_DUAL_QKV: case K_Q_ROPE: case K_INV_ROPE: case K_TO_MXFP8: case K_ATTN: case K_SWIGLU: case K_CSA2:
+    case K_DUAL_QKV: case K_Q_ROPE: case K_INV_ROPE: case K_TO_MXFP8: case K_ATTN: case K_ATTN_INV: case K_SWIGLU: case K_CSA2:
         return 1;
     case K_MOE_GU: return dsv41_kernels[K_MOE_GU].karg_size == sizeof(Dsv41MoeGuArgs);
     case K_MOE_DN: return dsv41_kernels[K_MOE_DN].karg_size == sizeof(Dsv41MoeDnArgs);
@@ -453,12 +460,12 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         if (l->wt >= W_COUNT || l->wl > (decode ? 43 : PL_LAYERS) || l->layer > (decode ? 43 : PL_LAYERS) || l->wl != l->layer) { *why = "bad weight id"; return -1; }
         if (l->wt != W_NONE && !b->w) { *why = "no weight table"; return -1; }
         const B c = {a, b, l, draft};
-        if ((l->kernel==K_ATTN || l->kernel==K_DUAL_QKV || l->kernel==K_Q_ROPE ||
+        if ((l->kernel==K_ATTN || l->kernel==K_ATTN_INV || l->kernel==K_DUAL_QKV || l->kernel==K_Q_ROPE ||
              l->kernel==K_INV_ROPE || l->kernel==K_ROUTER || l->kernel==K_ROUTER_M16)
             && l->layer>=40 && (!decode || l->layer>42 || l->M!=draft->draft_embed.rows)) {
             *why="bad draft stage"; return -1;
         }
-        if ((l->kernel==K_ATTN || l->kernel==K_DUAL_QKV || l->kernel==K_HC_SEAM || l->kernel==K_MOE_GU || l->kernel==K_MOE_DN || l->kernel==K_MOE_GU_SH || l->kernel==K_MOE_DN_SH ||
+        if ((l->kernel==K_ATTN || l->kernel==K_ATTN_INV || l->kernel==K_DUAL_QKV || l->kernel==K_HC_SEAM || l->kernel==K_MOE_GU || l->kernel==K_MOE_DN || l->kernel==K_MOE_GU_SH || l->kernel==K_MOE_DN_SH ||
              l->kernel==K_ROUTER || l->kernel==K_ROUTER_M16) && l->wt==W_NONE) {
             *why="missing stage weight"; return -1;
         }
@@ -478,7 +485,8 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             if (!draft) { ++nb; g = 0; break; }
             if (build_draft(&c,dst,decode,ks)) { *why="bad draft launch"; return -1; }
             break;
-        case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6:
+        case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
+        case K_GEMM_K8: case K_GEMM_K16:
             if (!l->g_g || !l->g_n || !l->g_kp || !l->g_ks || l->wt == W_NONE) { *why = "GEMM launch without shape or weights"; return -1; }
             if (l->epi == EPI_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push epilogue without a slot"; return -1; }
             build_gemm(&c, dst);
@@ -501,7 +509,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         case K_Q_ROPE: build_q_rope(&c, dst); break;
         case K_INV_ROPE: build_inv_rope(&c, dst); break;
         case K_TO_MXFP8: build_to_mxfp8(&c, dst); break;
-        case K_ATTN: build_attn(&c, dst); break;
+        case K_ATTN: case K_ATTN_INV: build_attn(&c, dst); break;
         case K_SWIGLU: build_swiglu(&c, dst); break;
         case K_CSA2:
             {
@@ -527,7 +535,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             break;
         case K_MOE_DN_SH:
             if (ks != sizeof(Dsv41MoeDnSharedArgs)) { ++nb; g = 0; break; }
-            if (l->epi != 3 || l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "shared MoE DN without its push slot"; return -1; }
+            if (l->epi == 3 && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "shared MoE DN without its push slot"; return -1; }
             if (l->wt2 != W_SH8_DN) { *why = "shared MoE DN without its FP8 weights"; return -1; }
             build_moe_dn_sh(&c, dst);
             break;

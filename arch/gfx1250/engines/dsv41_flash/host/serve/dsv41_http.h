@@ -12,6 +12,7 @@
 
 #define HT_CONNS   1024     /* > SV_MAX_REQS: streams + queued + new connections */
 #define HT_REQ_MAX (1u << 24)      /* request bytes (prompt ids as text): a 1M-token prompt is ~7 MB (AgentX mean 219K) */
+#define HT_READS_PER_POLL 16    /* reads of one connection per poll: 64 KiB doubling reaches HT_REQ_MAX in 10 */
 #define HT_REQ_START (1u << 16)    /* first buffer of a connection; doubles up to HT_REQ_MAX as the request arrives */
 #define HT_OUT_MAX (1u << 16)
 
@@ -36,6 +37,10 @@ typedef struct {
     uint64_t      next_id;
     uint32_t     *ids;             /* parse scratch */
     uint64_t      served, rejected, hangups, queued, qseq;   /* served: streams delivered to a connected client */
+    uint32_t      max_poll_reads;   /* most body reads one connection got in one poll (test: big bodies in few polls) */
+    uint64_t      read_budget;      /* extra body bytes per poll, shared by all connections (0: one read per connection
+                                     * per poll, the old behaviour). Opt-in (DSV41_HTTP_READ_BUDGET): helps TTFT spread
+                                     * of big-prompt bursts, can cost X; keep off until measured. */
 } Dsv41Http;
 
 int  dsv41_http_init(Dsv41Http *h, Dsv41Serve *sv, uint16_t port, const char **why);

@@ -51,6 +51,14 @@ typedef struct {
     int stride_unified_kv_page, stride_unified_kv_scale_page, stride_kv_page, stride_kv_scale_page;
     float softmax_scale;
 } AttnKargs;
+typedef struct {
+    AttnKargs attn;
+    const float *rot;
+    const uint32_t *pos;
+    uint8_t *scale;
+} AttnInvKargs;
+_Static_assert(sizeof(AttnInvKargs)==184 && offsetof(AttnInvKargs,rot)==160 &&
+               offsetof(AttnInvKargs,pos)==168 && offsetof(AttnInvKargs,scale)==176, "H16 fused ABI");
 _Static_assert(sizeof(AttnKargs) == 160 && offsetof(AttnKargs, softmax_scale) == 152, "attn kernarg layout");
 
 _Static_assert(sizeof(Dsv41HcSeamArgs) == 216, "seam kernarg layout");

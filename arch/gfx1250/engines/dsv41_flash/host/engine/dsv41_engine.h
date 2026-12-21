@@ -102,6 +102,9 @@ typedef struct {
     Dsv41EngineKernel kern_big[K_COUNT];
     Dsv41EngineKernel kern_tg1[K_COUNT];   /* seam 1-token-group variants (dsv41_launch_tg1) */
     Dsv41EngineKernel kern_tg2[K_COUNT];   /* seam 2-token-group variants (dsv41_launch_tg2) */
+    Dsv41EngineKernel kern_kv4[K_COUNT];   /* FP4 compressed-pool variants of attention and CSA2 (dsv41_launch_kv4) */
+    Dsv41EngineKernel kern_tg8[K_COUNT];   /* seam 8-token-group variants (dsv41_launch_tg8, push only; 12-19) */
+    Dsv41EngineKernel kern_tg16[K_COUNT];  /* seam 16-token-group prefill variants (dsv41_launch_tg16, push only) */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
     int               ix_publish_pending;      /* staged index: each rank publishes at the start of its kargs job */     /* "<stem>_big.bin" of dsv41_kernel_needs_big kernels: launches with M > PL_MAX_M */
@@ -137,6 +140,15 @@ void dsv41_rope_table(float *out, uint32_t max_pos, int yarn);
  * blob (a consumer of an unwritten buffer, e.g. attention on an unwritten top-k, can fault on a GPU).
  * Always: every rank must have the same grid for every launch.
  * Returns 0, or a negative stage code (*why). */
+/* seam push builds: load k_dsv41_hc_seam{,_tg1,_tg2}_push.bin for the seam family (before init) */
+void dsv41_engine_use_seam_push(int on);
+void dsv41_engine_use_gu_tile(int on);
+void dsv41_engine_use_dn_tile(int on);
+void dsv41_engine_use_gemm_plane(int on);
+void dsv41_engine_use_gemm_big2d(int on);
+void dsv41_engine_use_router_big_v2(int on);
+void dsv41_engine_use_router_v3(int on);
+void dsv41_engine_use_gemm_m16_inreg(int on);
 int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags, uint32_t max_pos,
                       const char *const *blob_dirs, int allow_missing, const char **why);
 /* host pointer of an arena buffer of a rank (step inputs, debugging) */
@@ -144,6 +156,10 @@ void *dsv41_engine_buf(Dsv41Engine *e, int rank, int buf);
 /* plan + kernargs + enqueue + doorbell (no sync). One step in flight: the caller calls kfd_mgpu_sync_all
  * before the next step (the kernarg blocks and the AQL ring are reused). 0 or negative (*why). */
 int dsv41_engine_step(Dsv41Engine *e, uint32_t M, const char **why);
+/* Optional worker copy. The source lives through this synchronous submission.
+ * One writer per rank. No copy may depend on another rank or affect preparation. */
+typedef int (*Dsv41RankCopy)(const void *src, int rank);
+int dsv41_engine_step_copy(Dsv41Engine *e, uint32_t M, const char **why, Dsv41RankCopy copy, const void *src);
 /* the same for plan launches [first, last) only (bring-up tests); the unbuilt check covers the range */
 int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t last, const char **why);
 /* plan + per-rank index materialization + checks, no kernargs and no enqueue (also used by step) */

@@ -171,6 +171,8 @@ int main(int argc, char **argv) {
     }
     sv.wait = device;
     if (dsv41_http_init(&hs, &sv, 0, &why)) { printf("http init: %s\nHTTP_FAIL\n", why); return 1; }
+    const char *rb = getenv("DSV41_HTTP_READ_BUDGET");   /* opt-in extra reads per poll (bytes) */
+    hs.read_budget = rb ? strtoull(rb, NULL, 0) : 0;
     http_emit = sv.emit; sv.emit = count_emit;
     fflush(stdout);
     const pid_t pid = fork();
@@ -195,6 +197,11 @@ int main(int argc, char **argv) {
     /* one refusal: the 300K-id prompt does not fit this test server (it must be parsed, then refused) */
     CHECK(hs.queued >= 2 && hs.rejected == 1, "burst: %llu queued, %llu refused", (unsigned long long)hs.queued, (unsigned long long)hs.rejected);
     CHECK(hs.hangups == 1, "hang-ups %llu", (unsigned long long)hs.hangups);
+    /* the 2.1 MB body: several reads in one poll, not one 64 KiB..1 MiB buffer per engine step */
+    /* each extra read takes at least 1 byte of the budget: a 1-byte budget reaches 2 reads, 2+ bytes reach 3 */
+    if (hs.read_budget) CHECK(hs.max_poll_reads >= (hs.read_budget >= 2 ? 3u : 2u) && hs.max_poll_reads <= HT_READS_PER_POLL, "reads per poll %u", hs.max_poll_reads);
+    else CHECK(hs.max_poll_reads == 1, "budget 0 must keep one read per poll, got %u", hs.max_poll_reads);
+    printf("http: up to %u body reads of one connection in one poll\n", hs.max_poll_reads);
     /* request 3 ran 4 times in full (first set + 3 in the burst) and once until its client hung up:
      * the dropped one must stop early */
     CHECK(toks_of[3] < 5 * gen[3] - 20, "dropped request kept generating: %u tokens for request 3", toks_of[3]);

@@ -1,5 +1,5 @@
-# Differential test: C cs_schedule_probs vs a numpy transcription of ATOM
-# spec_decode/dspark_scheduler.py schedule_prefix_lengths_tensor (early_stop=True, sts None).
+# Differential test: C cs_schedule_probs vs a numpy reference of the DSpark prefix scheduler
+# (early_stop=True, no STS).
 import struct, subprocess, sys
 import numpy as np
 f32 = np.float32
@@ -40,7 +40,7 @@ for t in range(6000):
     elif t % 3 == 1: sps = sps_model(n, float(rng.uniform(50, 3000)), float(rng.uniform(1, 30)))
     else: sps = np.sort(rng.uniform(0.1, 1, n)).astype(f32)[::-1].copy()
     base = 0 if t % 2 == 0 else int(rng.integers(0, 400))   # odd cases: prefill rows already in the step
-    # B = base + R + m equals ATOM with the table shifted by base (clamped to its last entry)
+    # B = base + R + m equals the plain schedule with the table shifted by base (clamped to its last entry)
     shifted = sps[np.minimum(np.arange(n) + base, n - 1)]
     ref = atom_ref(np.nan_to_num(conf, nan=0.0) if kind == 3 else conf, shifted)   # C maps NaN to 1e-6 like 0
     cases.append(struct.pack('<II', R, base) + conf.tobytes() + struct.pack('<I', n) + sps.tobytes()); refs.append(ref)

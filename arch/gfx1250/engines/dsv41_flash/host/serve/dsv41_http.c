@@ -194,6 +194,7 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
     busy |= sc[16] != 0 || sc[17] != 0;
     busy |= h->sv->ofl && (h->sv->ofl->n_def || h->sv->ofl->eng.ops_count);   /* restores / copies in flight */
     Ev evs[64];
+    uint64_t extra = h->read_budget;   /* bytes left for reads after a connection's first in this poll */
     const int64_t n = plasm_sys_epoll_wait(h->epfd, evs, 64, busy ? 0 : timeout_ms);
     for (int64_t k = 0; k < n; ++k) {
         if (evs[k].data == (uint64_t)-1) {
@@ -220,21 +221,30 @@ int dsv41_http_poll(Dsv41Http *h, int timeout_ms, const char **why) {
             if (r == 0 || fatal(r)) hang_up(h, c);
             continue;
         }
-        if (c->n_in == c->cap_in && c->cap_in < HT_REQ_MAX) {   /* grow: a long prompt arrives in pieces */
-            const uint32_t cap = c->cap_in * 2 < HT_REQ_MAX ? c->cap_in * 2 : HT_REQ_MAX;
-            char *in = realloc(c->in, (size_t)cap + 1);
-            if (!in) { reply(c, "503 Service Unavailable", "{\"error\":\"out of memory\"}"); conn_free(h, c); continue; }
-            c->in = in; c->cap_in = cap;
+        /* read what is waiting now, not one buffer per engine step: a 0.9 MB prompt took ~5 steps and its request
+         * missed admission behind the others. Stop on EAGAIN (socket
+         * drained), EOF, an error, a whole request, or after HT_READS_PER_POLL reads (bounded; the rest waits for the next poll). */
+        for (int rd = 0; rd < HT_READS_PER_POLL && (rd == 0 || extra > 0); ++rd) {
+            if (c->n_in == c->cap_in && c->cap_in < HT_REQ_MAX) {   /* grow: a long prompt arrives in pieces */
+                const uint32_t cap = c->cap_in * 2 < HT_REQ_MAX ? c->cap_in * 2 : HT_REQ_MAX;
+                char *in = realloc(c->in, (size_t)cap + 1);
+                if (!in) { reply(c, "503 Service Unavailable", "{\"error\":\"out of memory\"}"); conn_free(h, c); break; }
+                c->in = in; c->cap_in = cap;
+            }
+            uint32_t room = c->cap_in - c->n_in;
+            if (rd > 0 && room > extra) room = (uint32_t)extra;      /* extra reads stay inside the shared budget */
+            const int64_t r = plasm_sys_read(c->fd, c->in + c->n_in, room);
+            if (r == 0 || fatal(r)) { conn_free(h, c); break; }
+            if (r < 0) break;
+            c->n_in += (uint32_t)r;
+            c->in[c->n_in] = 0;
+            if (rd > 0) extra -= (uint64_t)r;
+            if ((uint32_t)rd + 1 > h->max_poll_reads) h->max_poll_reads = (uint32_t)rd + 1;
+            const int done = complete(c);
+            if (done < 0) { reply(c, "400 Bad Request", "{\"error\":\"bad content length\"}"); conn_free(h, c); break; }
+            if (done) { request(h, c); break; }
+            if (c->n_in >= HT_REQ_MAX) { reply(c, "413 Payload Too Large", "{\"error\":\"too large\"}"); conn_free(h, c); break; }
         }
-        const int64_t r = plasm_sys_read(c->fd, c->in + c->n_in, c->cap_in - c->n_in);
-        if (r == 0 || fatal(r)) { conn_free(h, c); continue; }
-        if (r < 0) continue;
-        c->n_in += (uint32_t)r;
-        c->in[c->n_in] = 0;
-        const int done = complete(c);
-        if (done < 0) { reply(c, "400 Bad Request", "{\"error\":\"bad content length\"}"); conn_free(h, c); }
-        else if (done) request(h, c);
-        else if (c->n_in >= HT_REQ_MAX) { reply(c, "413 Payload Too Large", "{\"error\":\"too large\"}"); conn_free(h, c); }
     }
     /* queued requests, oldest first, until one still does not fit */
     for (;;) {

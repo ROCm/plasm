@@ -114,7 +114,7 @@ void dsv41_serve_big(uint32_t rows);
  * bounds the prefill that a decode step waits for (TPOT). Call before init. */
 void dsv41_serve_big_mixed(uint32_t rows);
 void dsv41_serve_plain(uint32_t on);
-/* DSpark confidence-scheduled verify widths (DSpark Algorithm 1, as ATOM confidence_schedule) with
+/* DSpark confidence-scheduled verify widths (DSpark Algorithm 1) with
  * SPS(B) = 1e6 / (fixed_us + expert_us * distinct_experts(B)); fixed_us <= 0 turns it off. Any time. */
 void dsv41_serve_conf_sched(double fixed_us, double expert_us);
 void dsv41_serve_conf_lone(uint32_t on);   /* 1 (default): a lone verify request keeps the full width */
