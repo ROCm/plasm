@@ -80,8 +80,79 @@ path_buf:       resb 128
 render_path_buf:resb 128
 props_buf:      resb 4096
 env_buf:        resb 8192
+align 16
+vmf_args:       resb 112        ; GEM_CREATE/GEM_VA @0, syncobj @48, SYNCOBJ_WAIT @64
 
 section .text
+; ----------------------------------------------------------------------------
+; kfd_fence_render_vm() -> rax = 0 or negative errno.
+; Map and unmap a 4 KiB GTT BO on fd_drm with a GEM_VA output syncobj and wait
+; on it (15 s deadline). Same sequence as fence_render_vm in kfd_mgpu.asm.
+; ----------------------------------------------------------------------------
+; DRM ioctls used by the fence (drm.h / amdgpu_drm.h)
+%define KFD_DRM_SYNCOBJ_CREATE      0xC00864BF
+%define KFD_DRM_SYNCOBJ_DESTROY     0xC00864C0
+%define KFD_DRM_SYNCOBJ_WAIT        0xC02864C3
+%define KFD_DRM_GEM_CREATE          0xC0206440
+%define KFD_DRM_GEM_VA              0x40406448
+%define KFD_DRM_GEM_CLOSE           0x40086409
+%macro VMF_IOCTL 2
+    mov edi,[fd_drm]
+    mov esi,KFD_DRM_%1
+    lea rdx,[rbx+%2]
+%%retry:
+    mov eax,SYS_ioctl
+    syscall
+%ifidni %1,SYNCOBJ_WAIT
+    cmp rax,-4
+    je %%retry
+%endif
+    test rax,rax
+    js .out
+%endmacro
+kfd_fence_render_vm:
+    push rbx
+    sub rsp,16
+    lea rbx,[vmf_args]
+    mov rdi,rbx
+    xor eax,eax
+    mov ecx,112 / 8
+    rep stosq
+    VMF_IOCTL SYNCOBJ_CREATE, 48
+    mov dword [rbx],4096                ; bo_size
+    mov dword [rbx+8],4096              ; alignment
+    mov dword [rbx+16],2                ; AMDGPU_GEM_DOMAIN_GTT
+    VMF_IOCTL GEM_CREATE, 0             ; handle -> [rbx]
+    mov dword [rbx+8],1                 ; AMDGPU_VA_OP_MAP
+    mov dword [rbx+12],2                ; AMDGPU_VM_PAGE_READABLE
+    mov qword [rbx+16],0x10000          ; va_address
+    mov dword [rbx+32],4096             ; map_size
+    lea rax,[rbx+48]
+    mov [rbx+64],rax                    ; wait.handles -> syncobj
+    mov edi,CLOCK_MONOTONIC
+    mov rsi,rsp
+    mov eax,SYS_clock_gettime
+    syscall
+    mov rax,[rsp]
+    add rax,15
+    imul rax,rax,1000000000
+    add rax,[rsp+8]
+    mov [rbx+72],rax                    ; absolute timeout (ns)
+    mov dword [rbx+80],1                ; count_handles
+.update:
+    VMF_IOCTL GEM_VA, 0
+    VMF_IOCTL SYNCOBJ_WAIT, 64
+    inc dword [rbx+8]
+    cmp dword [rbx+8],2                 ; MAP then UNMAP
+    jbe .update
+    VMF_IOCTL GEM_CLOSE, 0
+    VMF_IOCTL SYNCOBJ_DESTROY, 48
+    xor eax,eax
+.out:
+    add rsp,16
+    pop rbx
+    ret
+
 global kfd_init
 global kfd_alloc
 global kfd_dispatch
@@ -553,6 +624,12 @@ kfd_init:
     test rax,rax
     js .e3
     mov [fd_drm],eax
+
+    ; 3b. Fence the render file's initial VM update before ACQUIRE_VM. On
+    ; large-BAR R9700s the first dispatch otherwise times out (see
+    ; kfd_mgpu.asm: the SDMA root clear's BOOKKEEP fence can be missed).
+    ; A failure here keeps the old behaviour (no fence).
+    call kfd_fence_render_vm
 
     ; 4. AMDKFD_IOC_ACQUIRE_VM
     lea rdx,[ioc_buf]
