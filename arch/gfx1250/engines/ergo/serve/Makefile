@@ -84,14 +84,22 @@ SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree
 # Extra host sources other agents add here (e.g. ergo_sample_host.asm) are linked automatically.
 EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm,$(wildcard *.asm))
 EXTRA_OBJS := $(patsubst %.asm,$(BUILD)/%.o,$(EXTRA_SRCS))
+# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 7 kernel images are installed into build/.
+DSPARK_OBJS := dspark/build/dspark_runner.o dspark/build/safetensors_dspark.o
 ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
-	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS)
+	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
 FORK_INCS := ergo_batch_consts.inc ergo_serve_consts.inc $(ERGO)/ergo_consts.inc $(wildcard *.inc) \
 	$(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
 
 .PHONY: all kernels check-kernels verify clean
 
-all: kernels $(BUILD)/ergo_serve_kfd check-kernels
+all: kernels dspark $(BUILD)/ergo_serve_kfd check-kernels
+
+# The drafter's own Makefile builds its objects and kernels; install copies the images into build/.
+.PHONY: dspark
+dspark: | $(BUILD)
+	$(MAKE) -C dspark all install NASM=$(NASM)
+$(DSPARK_OBJS): dspark
 
 kernels: $(KERNEL_BINS)
 

@@ -142,6 +142,9 @@ extern g_kern_dir
 extern g_vocab_per_gpu
 extern muse_print_str
 extern muse_print_dec
+extern g_draft_len                  ; verify rows (K + 1 with a drafter)
+extern g_spec_al100                 ; synthetic acceptance AL x 100 (0 = real verify)
+extern g_spec_debug                 ; --spec-debug: print every draft block
 %ifdef ERGO_SERVE_MUSE_LEGACY
 extern g_argmax_vals
 extern g_argmax_ids
@@ -284,10 +287,16 @@ s_http_flush_ok:    db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',
 s_http_v1_models:   db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 57',13,10,13,10,'{"object":"list","data":[{"id":"ergo","object":"model"}]}',0
 s_http_model_info:  db 'HTTP/1.1 200 OK',13,10,'Content-Type: application/json',13,10,'Connection: close',13,10,'Content-Length: 42',13,10,13,10,'{"model_path":"ergo","is_generation":true}',0
 
+s_dsp_dbg:          db 'DSPARK-DRAFT ',0
+s_dsp_colon:        db ': ',0
+s_dsp_sp:           db ' ',0
+s_dsp_nl:           db 10,0
 s_health_p1:        db '{"status":"ok","model":"ergo","tp":',0
 s_health_p2:        db ',"dflash2":',0
 s_health_p3:        db ',"sampling":',0
 s_health_p4:        db ',"radix_hits":',0
+s_health_p6:        db ',"spec_steps":',0
+s_health_p7:        db ',"spec_accepted_drafts":',0
 s_health_p5:        db '}',0
 s_true:             db 'true',0
 s_false:            db 'false',0
@@ -486,15 +495,34 @@ sv_cb_df_slots:     resd CB_MAX_REQS
 sv_cb_df_base_pos:  resd CB_MAX_REQS
 %endif
 sv_cb_df_drafts:    resd (CB_MAX_REQS * 8)
+sv_spec_syn_acc:    resd SV_SCHED_MAX_REQS      ; synthetic acceptance error-diffusion residue (x100)
+sv_spec_steps:      resq 1                      ; verify steps (cnt > 1), real or synthetic acceptance
+sv_spec_drafts:     resq 1                      ; drafts accepted in them
 
 ; DFlash2 per-slot ring prefix tracker (zero-copy shared donor prefix on warm Radix hits!)
-%define SV_DF_MAX_TRACK_PAGES   128             ; 128 * 16 = 2048 tokens (exact DFlash2 ring capacity)
+; Drafter ring capacity = the DSpark context window (dspark_consts.inc DSP_WINDOW, default 32768); was
+; Muse DFlash2's 2048. The tracker covers the whole ring: one entry per 16-token page.
+%ifndef DSP_WINDOW
+%define DSP_WINDOW              32768
+%endif
+%define SV_DF_RING_TOK          DSP_WINDOW
+%define SV_DF_MAX_TRACK_PAGES   (SV_DF_RING_TOK / 16)
+%define SV_DF_PAGE_MASK         (SV_DF_MAX_TRACK_PAGES - 1)
+%if SV_DF_RING_TOK == 32768
+%define SV_DF_TRACK_SHIFT       13              ; log2(2048 pages * 4 B)
+%elif SV_DF_RING_TOK == 4096
+%define SV_DF_TRACK_SHIFT       10
+%elif SV_DF_RING_TOK == 2048
+%define SV_DF_TRACK_SHIFT       9
+%else
+%error "unsupported DSP_WINDOW"
+%endif
 alignb 64
 sv_df_ring_valid_lo:    resd SV_SCHED_MAX_REQS  ; lowest un-overwritten seq_pos in ring slot
 sv_df_ring_valid_hi:    resd SV_SCHED_MAX_REQS  ; highest valid prefix seq_pos+1 in ring slot
-sv_df_ring_n_pages:     resd SV_SCHED_MAX_REQS  ; number of valid tracked 16-tok full pages (<= 128)
+sv_df_ring_n_pages:     resd SV_SCHED_MAX_REQS  ; number of valid tracked 16-tok full pages (<= SV_DF_MAX_TRACK_PAGES)
 sv_df_ring_evict_gen:   resq SV_SCHED_MAX_REQS  ; sv_cb_radix.stat_evictions at last record
-sv_df_ring_pages:       resd (SV_SCHED_MAX_REQS * SV_DF_MAX_TRACK_PAGES) ; 32 KiB
+sv_df_ring_pages:       resd (SV_SCHED_MAX_REQS * SV_DF_MAX_TRACK_PAGES) ; 512 KiB at 32768
 %ifndef MS_SPX_TP4
 sv_cb_tmp_full:         resd SV_SCHED_MAX_PAGES_REQ ; scratch for c=1->CB radix_match_prefix probe
 sv_cb_tmp_swa:          resd SV_SCHED_MAX_PAGES_REQ ; scratch for c=1->CB radix_match_prefix probe
@@ -1562,6 +1590,18 @@ sv_send_health:
     call    sv_append_str
     mov     rdi, rax
     mov     rsi, [sv_sched + Scheduler.stat_radix_hits]
+    call    sv_append_u64
+    mov     rdi, rax
+    lea     rsi, [s_health_p6]
+    call    sv_append_str
+    mov     rdi, rax
+    mov     rsi, [sv_spec_steps]
+    call    sv_append_u64
+    mov     rdi, rax
+    lea     rsi, [s_health_p7]
+    call    sv_append_str
+    mov     rdi, rax
+    mov     rsi, [sv_spec_drafts]
     call    sv_append_u64
     mov     rdi, rax
     lea     rsi, [s_health_p5]
@@ -3120,7 +3160,7 @@ sv_cb_admit_queued:
     mov     rdx, r15
     mov     ecx, [rbp + ConnMeta.prompt_len]
     mov     r8d, [rbp + ConnMeta.max_tokens]
-    mov     r9d, 8
+    mov     r9d, [g_draft_len]      ; verify rows = K + 1 (1 without a drafter)
     cmp     qword [g_dflash2_dir], 0
     jne     .chk_fsm
     mov     r9d, 1
@@ -3801,7 +3841,7 @@ sv_df_ring_on_write:
 %endif
     ; rbp = &sv_df_ring_pages[slot * SV_DF_MAX_TRACK_PAGES]
     mov     rax, r12
-    shl     rax, 9                  ; * 128 * 4 = 512
+    shl     rax, SV_DF_TRACK_SHIFT  ; * SV_DF_MAX_TRACK_PAGES * 4
     lea     rbp, [sv_df_ring_pages + rax]
 
     ; Case 1: cold write starting at seq_pos == 0 OR full-ring write (w_end - w_start >= 2048) -> replace slot tracking!
@@ -3809,13 +3849,13 @@ sv_df_ring_on_write:
     jz      .ow_case1
     mov     eax, r14d
     sub     eax, r13d
-    cmp     eax, 2048
+    cmp     eax, SV_DF_RING_TOK
     jl      .ow_cont
 .ow_case1:
     xor     eax, eax
-    cmp     r14d, 2048
+    cmp     r14d, SV_DF_RING_TOK
     jle     .ow_c1_lo
-    lea     eax, [r14d - 2048]
+    lea     eax, [r14d - SV_DF_RING_TOK]
 .ow_c1_lo:
     mov     [sv_df_ring_valid_lo + r12*4], eax
     mov     [sv_df_ring_valid_hi + r12*4], r14d
@@ -3834,7 +3874,7 @@ sv_df_ring_on_write:
     cmp     ecx, edx
     jae     .ow_ret
     mov     r8d, ecx
-    and     r8d, 127
+    and     r8d, SV_DF_PAGE_MASK
     mov     r9d, [rbx + rcx*4]
     mov     [rbp + r8*4], r9d
     inc     ecx
@@ -3852,9 +3892,9 @@ sv_df_ring_on_write:
 
 .ow_gen_ok:
     ; Handle hardware ring wraparound (ring size = 2048)
-    cmp     r14d, 2048
+    cmp     r14d, SV_DF_RING_TOK
     jle     .ow_no_wrap
-    lea     eax, [r14d - 2048]
+    lea     eax, [r14d - SV_DF_RING_TOK]
     cmp     eax, [sv_df_ring_valid_lo + r12*4]
     jle     .ow_no_wrap
     mov     [sv_df_ring_valid_lo + r12*4], eax
@@ -3874,7 +3914,7 @@ sv_df_ring_on_write:
     jae     .ow_ov_mismatch
 .ow_ov_cmp:
     mov     r8d, ecx
-    and     r8d, 127
+    and     r8d, SV_DF_PAGE_MASK
     mov     r9d, [rbp + r8*4]
     cmp     r9d, [rbx + rcx*4]
     jne     .ow_ov_mismatch
@@ -3901,7 +3941,7 @@ sv_df_ring_on_write:
     jae     .ow_chk_empty
 .ow_ext_cmp:
     mov     r8d, ecx
-    and     r8d, 127
+    and     r8d, SV_DF_PAGE_MASK
     mov     r9d, [rbp + r8*4]
     cmp     r9d, [rbx + rcx*4]
     jne     .ow_chk_empty
@@ -3926,7 +3966,7 @@ sv_df_ring_on_write:
     cmp     ecx, edx
     jae     .ow_ext_hi
     mov     r8d, ecx
-    and     r8d, 127
+    and     r8d, SV_DF_PAGE_MASK
     mov     r9d, [rbx + rcx*4]
     mov     [rbp + r8*4], r9d
     inc     ecx
@@ -3993,9 +4033,9 @@ sv_df_find_donor:
     mov     r14d, r13d
     shr     r14d, KV_PAGE_SHIFT     ; skip_pages (e.g. 63 for 1k, 511 for 8k)
     xor     r10d, r10d              ; need_lo = max(0, skip_toks - 2048)
-    cmp     r13d, 2048
+    cmp     r13d, SV_DF_RING_TOK
     jle     .fd_nlo_ok
-    lea     r10d, [r13d - 2048]
+    lea     r10d, [r13d - SV_DF_RING_TOK]
 .fd_nlo_ok:
     imul    rax, r12, (SV_SCHED_MAX_PAGES_REQ * 4)
 %ifdef MS_SPX_TP4
@@ -4033,11 +4073,11 @@ sv_df_find_donor:
 
     ; Compare sv_df_ring_pages[d, (p & 127)] vs bt_req[p] for p = p_start .. skip_pages - 1
     mov     rdx, rbp
-    shl     rdx, 9
+    shl     rdx, SV_DF_TRACK_SHIFT
     lea     rdi, [sv_df_ring_pages + rdx]
 .fd_cmp_lp:
     mov     esi, ecx
-    and     esi, 127
+    and     esi, SV_DF_PAGE_MASK
     mov     r11d, [rdi + rsi*4]
     cmp     r11d, [rbx + rcx*4]
     jne     .fd_next
@@ -4589,16 +4629,16 @@ sv_cb_run_engine:
     jne     .proc_decode
 
     ; --- 5a. Prefill request ---
-    ; Only the newest 2048 positions fit in a slot's DFlash2 ring.
+    ; Only the newest SV_DF_RING_TOK positions fit in a slot's DFlash2 ring.
     ; Keep the original source rows and the full logical write range.
     cmp     qword [g_dflash2_dir], 0
     je      .pf_chk_final
     mov     ecx, [rsp + 8]          ; n_ctx
     xor     edx, edx
 %ifdef MS_SPX_TP4
-    ; k = max(cnt - 2048, 0). Avoid two workgroups writing p & 2047.
+    ; k = max(cnt - SV_DF_RING_TOK, 0). Avoid two workgroups writing the same ring row.
     mov     eax, [rsp + 24]
-    sub     eax, 2048
+    sub     eax, SV_DF_RING_TOK
     cmova   edx, eax
 %endif
     mov     r8d, [rsp + 20]         ; t0
@@ -4741,10 +4781,16 @@ sv_cb_run_engine:
     ; Verify: accept k = 0..cnt-2 while preds[pred_base + k] == draft_toks[k + 1].
     ; preds are sampled targets (ergo_sample_hook; RNG keyed on (seed, seq_pos))
     ; and drafts are one-hot, so this is exact speculative sampling.
+    ; g_spec_al100 > 0 (--spec-al, AgentX throughput mode): synthetic acceptance at the golden mean
+    ; AL instead (vLLM's minimum-variance schedule: floor(AL - 1) drafts always, the next one at rate
+    ; frac(AL - 1), here by per-request error diffusion); accepted positions emit the real drafts.
     xor     r15d, r15d              ; accepted = 0
     cmp     r9d, 1
     jle     .dec_ver_done
     lea     r10d, [r9d - 1]         ; max_accept = cnt - 1
+    mov     eax, [g_spec_al100]
+    test    eax, eax
+    jnz     .dec_ver_syn
 .dec_ver_lp:
     cmp     r15d, r10d
     jge     .dec_ver_done
@@ -4755,7 +4801,28 @@ sv_cb_run_engine:
     inc     r15d
     jmp     .dec_ver_lp
 
+.dec_ver_syn:
+    sub     eax, 100                ; 100 * (AL - 1)
+    xor     edx, edx
+    mov     ecx, 100
+    div     ecx                     ; eax = floor(AL - 1), edx = 100 * frac
+    add     edx, [sv_spec_syn_acc + r13*4]
+    cmp     edx, 100
+    jb      .dec_syn_keep
+    sub     edx, 100
+    inc     eax
+.dec_syn_keep:
+    mov     [sv_spec_syn_acc + r13*4], edx
+    cmp     eax, r10d
+    cmovg   eax, r10d
+    mov     r15d, eax
+
 .dec_ver_done:
+    cmp     dword [rsp + 24], 1     ; cnt > 1: a verify step (AL = 1 + drafts / steps)
+    jle     .dec_ver_cnt
+    add     qword [sv_spec_steps], 1
+    add     qword [sv_spec_drafts], r15
+.dec_ver_cnt:
     mov     eax, [rbx + CbReqState.emitted]
     mov     [rsp + 44], eax         ; emitted before this step, inside the 56-byte frame
     mov     dword [rsp + 28], 0     ; is_done = 0
@@ -4788,6 +4855,12 @@ sv_cb_run_engine:
     sub     eax, [rsp + 4]
     add     eax, r12d
     mov     eax, [sv_cb_preds + rax*4]
+    cmp     dword [g_spec_al100], 0 ; synthetic acceptance: accepted positions emit the drafts
+    je      .dec_tok_ok
+    cmp     r12d, r15d
+    jge     .dec_tok_ok
+    mov     eax, [rbp + SchedReq.draft_toks + r12*4 + 4]
+.dec_tok_ok:
 
     mov     rdi, [rbp + SchedReq.tok_buf_ptr]
     mov     ecx, [rbp + SchedReq.prompt_len]
@@ -5006,6 +5079,29 @@ sv_cb_run_engine:
     lea     rsi, [sv_cb_df_drafts + rax*4]
     mov     ecx, 8
     rep     movsd
+    cmp     dword [g_spec_debug], 0
+    je      .cp_dr_next
+    lea     rdi, [s_dsp_dbg]        ; DSPARK-DRAFT <slot>: anchor d0 .. d7
+    call    muse_print_str
+    mov     edi, r13d
+    call    muse_print_dec
+    lea     rdi, [s_dsp_colon]
+    call    muse_print_str
+    xor     r14d, r14d
+.cp_dbg_lp:
+    mov     eax, r12d
+    shl     eax, 3
+    add     eax, r14d
+    mov     edi, [sv_cb_df_drafts + rax*4]
+    call    muse_print_dec
+    lea     rdi, [s_dsp_sp]
+    call    muse_print_str
+    inc     r14d
+    cmp     r14d, 8
+    jb      .cp_dbg_lp
+    lea     rdi, [s_dsp_nl]
+    call    muse_print_str
+.cp_dr_next:
     inc     r12d
     jmp     .cp_dr
 

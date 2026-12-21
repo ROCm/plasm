@@ -43,6 +43,8 @@ extern sv_slog_fd
 extern ergo_kstamp_period
 extern ergo_kstamp_path
 extern ergo_attn_pf
+extern ergo_cb_dspark_init
+extern g_dsp_k
 extern ergo_lamp_err_read
 extern ergo_load_model
 extern ergo_get_layer
@@ -77,6 +79,8 @@ global g_vocab_per_gpu
 global g_argmax_vals
 global g_argmax_ids
 global g_draft_len
+global g_spec_al100
+global g_spec_debug
 global muse_print_str
 global muse_print_hex64
 global muse_print_dec
@@ -105,6 +109,14 @@ s_step_log:     db '--step-log',0
 s_kstamp:       db '--kstamp',0
 s_fault_lamp:   db '--fault-lamp-skip',0
 s_attn_pf:      db '--attn-pf',0
+s_dspark:       db '--dspark',0
+s_spec_k:       db '--spec-k',0
+s_spec_al:      db '--spec-al',0
+s_spec_dbg:     db '--spec-debug',0
+msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
+msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0
+msg_dsp_err:    db '[ERGO-SERVE] ERR: ergo_cb_dspark_init failed',10,0
+msg_dsp_k:      db '[ERGO-SERVE] ERR: --spec-k must be 1..7, --spec-al 1.00..K+1',10,0
 msg_st_lamp:    db ' lamport_err=',0   ; test only: rank 3 skips its N-th fused 1-hop all-reduce
 s_dump:         db '--dump',0
 s_selftest:     db '--selftest',0
@@ -143,7 +155,13 @@ bin_init_res_end:
 section .data
 align 8
 g_n_gpus:           dd 4
-g_draft_len:        dd 1                ; no drafter: 1 token per decode step
+g_draft_len:        dd 1                ; no drafter: 1 token per decode step; DSpark: K + 1 verify rows
+g_spec_al100:       dd 0                ; > 0: synthetic acceptance at AL = g_spec_al100 / 100 (--spec-al)
+g_dsp_dir_arg:      dq 0                ; --dspark <dir>
+g_spec_debug:       dd 0                ; --spec-debug: print draft blocks
+                    dd 0
+g_spec_k_arg:       dd 6                ; --spec-k (draft tokens a step)
+                    dd 0
 g_vocab_per_gpu:    dd MS_VOCAB_PER_GPU
                     dd 0
 g_dflash2_dir:      dq 0                ; 0 = no drafter (draft_b = 1)
@@ -285,6 +303,31 @@ atoi_u32:
     inc     rdi
     jmp     .lp
 .ret:
+    ret
+
+; parse_x100(rdi = "3.96" | "4" | "3.9") -> eax = value * 100 (two decimals, rest ignored)
+parse_x100:
+    push    rbx
+    call    atoi_u32                ; integer part; rdi left at the first non-digit
+    imul    ebx, eax, 100
+    cmp     byte [rdi], '.'
+    jne     .px_done
+    inc     rdi
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .px_done
+    imul    eax, eax, 10
+    add     ebx, eax
+    inc     rdi
+    movzx   eax, byte [rdi]
+    sub     eax, '0'
+    cmp     eax, 9
+    ja      .px_done
+    add     ebx, eax
+.px_done:
+    mov     eax, ebx
+    pop     rbx
     ret
 
 ; streq(rdi, rsi) -> eax = 1 if equal
@@ -843,13 +886,63 @@ _start:
     lea     rsi, [s_attn_pf]
     call    streq
     test    eax, eax
-    jz      .f_st
+    jz      .f_dspark
     inc     rbx                     ; --attn-pf <0|1>: prefill tiles through k_cb_gqa_pf (default 1)
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
     mov     [ergo_attn_pf], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_dspark:
+    mov     rdi, r14
+    lea     rsi, [s_dspark]
+    call    streq
+    test    eax, eax
+    jz      .f_speck
+    inc     rbx                     ; --dspark <dir>: DSpark speculative decoding
+    cmp     rbx, r12
+    jge     .usage
+    mov     rax, [r13 + rbx*8]
+    mov     [g_dsp_dir_arg], rax
+    inc     rbx
+    jmp     .arg_lp
+.f_speck:
+    mov     rdi, r14
+    lea     rsi, [s_spec_k]
+    call    streq
+    test    eax, eax
+    jz      .f_specal
+    inc     rbx                     ; --spec-k <1..7>
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [g_spec_k_arg], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_specal:
+    mov     rdi, r14
+    lea     rsi, [s_spec_al]
+    call    streq
+    test    eax, eax
+    jz      .f_specdbg
+    inc     rbx                     ; --spec-al <AL> (e.g. 3.96): synthetic acceptance, 0 = real verify
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    parse_x100
+    mov     [g_spec_al100], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_specdbg:
+    mov     rdi, r14
+    lea     rsi, [s_spec_dbg]
+    call    streq
+    test    eax, eax
+    jz      .f_st
+    mov     dword [g_spec_debug], 1
     inc     rbx
     jmp     .arg_lp
 .f_st:
@@ -995,6 +1088,55 @@ _start:
     mov     edi, 4
     jmp     .exit
 .cb_ok:
+    ; DSpark drafter (--dspark): load + allocate after the target engine, then turn on the serve
+    ; layer's drafting flow (g_dflash2_dir) with K + 1 verify rows.
+    mov     rax, [g_dsp_dir_arg]
+    test    rax, rax
+    jz      .dsp_done
+    mov     eax, [g_spec_k_arg]
+    test    eax, eax
+    jz      .dsp_bad_k
+    cmp     eax, 7
+    ja      .dsp_bad_k
+    mov     ecx, [g_spec_al100]
+    test    ecx, ecx
+    jz      .dsp_k_ok
+    cmp     ecx, 100
+    jb      .dsp_bad_k
+    imul    edx, eax, 100
+    add     edx, 100
+    cmp     ecx, edx
+    ja      .dsp_bad_k
+.dsp_k_ok:
+    mov     [g_dsp_k], eax
+    inc     eax
+    mov     [g_draft_len], eax
+    mov     rdi, [g_dsp_dir_arg]
+    call    ergo_cb_dspark_init
+    test    eax, eax
+    js      .dsp_fail
+    mov     rax, [g_dsp_dir_arg]
+    mov     [g_dflash2_dir], rax
+    lea     rdi, [msg_dsp_ok]
+    call    muse_print_str
+    cmp     dword [g_spec_al100], 0
+    je      .dsp_done
+    lea     rdi, [msg_dsp_syn]
+    call    muse_print_str
+    jmp     .dsp_done
+.dsp_bad_k:
+    lea     rdi, [msg_dsp_k]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 2
+    jmp     .exit
+.dsp_fail:
+    lea     rdi, [msg_dsp_err]
+    call    muse_print_str
+    call    kfd_mgpu_fini
+    mov     edi, 4
+    jmp     .exit
+.dsp_done:
     lea     rdi, [msg_ready]
     call    muse_print_str
 

@@ -62,6 +62,12 @@ the per-request ring, split-KV attention and GEMM dispatch the serve layer is bu
 
 ## Integration steps (ergo_batch.asm / ergo_serve.asm / ergo_serve_main.asm / Makefile)
 
+**Done 2026-12-21 (CPU only; first GPU run pending):** `--dspark <dir> [--spec-k K] [--spec-al AL] [--spec-debug]`
+on `ergo_serve_kfd`. Steps 1-6 below are in; the serve layer's ring tracker is sized by `DSP_WINDOW`
+(was Muse's 2048); verify tiles (K + 1 rows) go to pairv in mixed steps; `--spec-al` = AgentX synthetic
+acceptance (vLLM's minimum-variance schedule, accepted positions emit the real drafts); `/health` reports
+`spec_steps` / `spec_accepted_drafts` (AL = 1 + drafts / steps). Tests: ~/plasm_work/exp/spec_1221/spec_run.sh.
+
 The serve layer (`ergo_serve.asm`) already contains Muse's whole batched drafting flow behind
 `g_dflash2_dir != 0`: tap capture flag, `CbDfArgs` building (`.do_dflash2`, ~line 4671), the draft
 copy into `SchedReq.draft_toks`, verification and the per-request rings' donor search. So:

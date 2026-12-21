@@ -369,6 +369,7 @@ cb_kname_tbl:
 section .data
 global ergo_kstamp_period, ergo_kstamp_path
 global ergo_attn_pf
+global cb_get_ws, cb_alloc_ka, cb_disp_gemm_bf16_opt, cb_ar_8k_bf16_to_f32, cb_p2p_a  ; DSpark runner
 ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_fp8_ergo (32-token tiles); 0: pairv
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
                     dd 0
@@ -428,7 +429,8 @@ cb_cur_bt_full:     resq 1           ; zero-copy GPU-coherent bt_full pointer
 cb_cur_bt_swa:      resq 1           ; zero-copy GPU-coherent bt_swa pointer
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles
 cb_n_pf_tiles:      resd 1           ; > 0: this step's prefill tiles (CB_SM_ATTN_PF_TILES) go to k_cb_gqa_pf
-cb_n_dec_tiles:     resd 1           ; with them, the <= 2-row tiles (CB_SM_ATTN_DEC_TILES) go to decodev
+cb_n_dec_tiles:     resd 1           ; with them, the single-tile requests (CB_SM_ATTN_DEC_TILES): decodev / pairv
+cb_dec_maxm:        resd 1           ; max rows of those tiles (> 2: pairv)
 alignb 64
 cb_ws:              resb (CB_MAX_GPUS * CbGpuWs_size)
 alignb 64
@@ -2568,12 +2570,14 @@ muse_cb_forward_816b:
     shl     ecx, 1                  ; 16B = 2 qwords per AttnTileDesc
     rep     movsq
 
-    ; Prefill attention tiles: when the step has any tile of more than 2 rows, runs of the same request's
-    ; consecutive 8-row tiles merge into tiles of up to CB_PF_TILE_Q tokens (k_cb_gqa_pf_fp8_ergo); the
-    ; <= 2-row tiles (decodes) go to a second list for decodev. Decode-only steps keep the single list.
-    ; Scratch: rbx/r14/r15 are set again before their next use (emb loop, layer loop).
+    ; Prefill attention tiles: a request with more than one 8-row tile (a prefill chunk) has its tiles
+    ; merged into tiles of up to CB_PF_TILE_Q tokens for k_cb_gqa_pf_fp8_ergo. Single-tile requests
+    ; (decodes: 1 row; speculative verify: K + 1 rows) go to a second list for decodev (all <= 2 rows)
+    ; or pairv (cb_dec_maxm > 2). Steps without a multi-tile request keep the single list.
+    ; Scratch: rbx/r14 are set again before their next use (emb loop, layer loop).
     mov     dword [cb_n_pf_tiles], 0
     mov     dword [cb_n_dec_tiles], 0
+    mov     dword [cb_dec_maxm], 0
     cmp     dword [ergo_attn_pf], 0
     je      .pf_split_done
     mov     eax, [rsp + 8]
@@ -2586,39 +2590,73 @@ muse_cb_forward_816b:
     xor     r9d, r9d                ; n_pf
     xor     r10d, r10d              ; n_dec
     xor     r11d, r11d              ; open pf tile rows (0 = none)
+    mov     rdx, rsi                ; first tile (no predecessor)
 .pf_lp:
-    mov     eax, [rsi + 12]         ; tile_m
-    cmp     eax, 2
-    ja      .pf_big
-    mov     rdx, [rsi]              ; <= 2 rows -> decode list
+    ; continues the previous tile (same request, contiguous tokens)?
+    cmp     rsi, rdx
+    je      .pf_chk_next
+    mov     eax, [rsi - 16 + 8]
+    cmp     eax, [rsi + 8]
+    jne     .pf_chk_next
+    mov     eax, [rsi - 16]
+    add     eax, [rsi - 16 + 12]
+    cmp     eax, [rsi]
+    je      .pf_big
+.pf_chk_next:
+    ; continued by the next tile?
+    cmp     ecx, 1
+    jbe     .pf_small
+    mov     eax, [rsi + 16 + 8]
+    cmp     eax, [rsi + 8]
+    jne     .pf_small
+    mov     eax, [rsi]
+    add     eax, [rsi + 12]
+    cmp     eax, [rsi + 16]
+    je      .pf_big
+.pf_small:
+    push    rdx
+    mov     rdx, [rsi]              ; single-tile request -> decode / verify list
     mov     [r8], rdx
     mov     rdx, [rsi + 8]
     mov     [r8 + 8], rdx
+    pop     rdx
+    mov     eax, [rsi + 12]
+    cmp     eax, [cb_dec_maxm]
+    jbe     .pf_small_m
+    mov     [cb_dec_maxm], eax
+.pf_small_m:
     add     r8, 16
     inc     r10d
     xor     r11d, r11d
     jmp     .pf_next
 .pf_big:
+    mov     eax, [rsi + 12]         ; tile_m
     test    r11d, r11d
     jz      .pf_new
+    push    rdx
     mov     edx, [rsi + 8]          ; same request, contiguous tokens, fits
     cmp     edx, r14d
-    jne     .pf_new
+    jne     .pf_new_pop
     mov     edx, [rsi]
     cmp     edx, ebx
-    jne     .pf_new
+    jne     .pf_new_pop
     lea     edx, [r11d + eax]
     cmp     edx, CB_PF_TILE_Q
-    ja      .pf_new
+    ja      .pf_new_pop
     mov     r11d, edx
     mov     [rdi - 4], edx          ; open tile's tile_m
     add     ebx, eax
+    pop     rdx
     jmp     .pf_next
+.pf_new_pop:
+    pop     rdx
 .pf_new:
+    push    rdx
     mov     rdx, [rsi]
     mov     [rdi], rdx
     mov     rdx, [rsi + 8]
     mov     [rdi + 8], rdx
+    pop     rdx
     add     rdi, 16
     inc     r9d
     mov     r11d, eax               ; open rows
@@ -2870,11 +2908,14 @@ muse_cb_forward_816b:
     mov     r9d, 4096               ; decode-only: decodev is 1 wave a WG (cdx 12-18: 32 splits at 64 reqs)
     jmp     .sp_tgt_ok
 .sp_mixed:
-    mov     edx, [cb_n_dec_tiles]   ; k_cb_gqa_pf step with decode tiles: size the splits for decodev
-    test    edx, edx                ; (1 wave a WG; 4 splits left it at 1 ms a layer, 12-20), the
-    jz      .sp_tgt_ok              ; prefill kernel takes the same n_splits
-    mov     r9d, 4096
+    mov     edx, [cb_n_dec_tiles]   ; k_cb_gqa_pf step with decode tiles: size the splits for them
+    test    edx, edx                ; (decodev is 1 wave a WG; 4 splits left it at 1 ms a layer, 12-20),
+    jz      .sp_tgt_ok              ; the prefill kernel takes the same n_splits
     lea     r8d, [edx * 2]
+    mov     r9d, 4096
+    cmp     dword [cb_dec_maxm], 2
+    jbe     .sp_tgt_ok
+    mov     r9d, 1024               ; verify tiles: pairv, 4 waves a WG
 .sp_tgt_ok:
     lea     eax, [r9d + r8d - 1]
     xor     edx, edx
@@ -3023,6 +3064,8 @@ muse_cb_forward_816b:
     lea     r10, [rdx + CB_SM_ATTN_DEC_TILES]
     mov     [r12 + 0x50], r10
     KSTAG   PH_ATTN_DEC
+    cmp     dword [cb_dec_maxm], 2
+    ja      .gqa_pf_dec_pairv
     mov     edi, ebx
     mov     esi, CK_ERGO_GQA_DECODEV
     call    cb_get_kern
@@ -3035,6 +3078,21 @@ muse_cb_forward_816b:
     mov     r8d, 32
     mov     r9d, 4608
     call    kfd_mgpu_enqueue
+    jmp     .gqa_pf_dec_done
+.gqa_pf_dec_pairv:
+    mov     edi, ebx                ; speculative verify tiles (K + 1 rows)
+    mov     esi, CK_ERGO_GQA_PAIRV
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [cb_n_dec_tiles]
+    imul    ecx, [rsp + 32]
+    imul    ecx, ecx, (MS_KV_PER_GPU * 128)
+    mov     edi, ebx
+    mov     r8d, 128
+    mov     r9d, 18432
+    call    kfd_mgpu_enqueue
+.gqa_pf_dec_done:
     KSTAG   PH_ATTN
 .gqa_pf_main:
     mov     edi, ebx
@@ -3594,6 +3652,14 @@ muse_cb_forward_816b:
     jmp     .tail_g
 
 .layer_next:
+    ; DSpark taps: pack this layer's residual into the drafter's tap buffer (no-op off the 5 tap layers)
+    mov     rax, [rsp + 0]
+    cmp     dword [rax + CbFwdArgs.capture_taps], 0
+    je      .no_tap
+    mov     edi, r14d
+    mov     esi, [rsp + 8]
+    call    ergo_cb_dspark_capture
+.no_tap:
     ; Kick GPUs after layer 0 and every 4 layers to overlap host enqueue with GPU execution
     mov     eax, r14d
     and     eax, 3
@@ -3758,11 +3824,11 @@ muse_cb_forward_816b:
     ret
 
 ; ============================================================================
-; i32 ergo_cb_dflash2_step(rdi = const CbDfArgs *) -> -38 (ENOSYS)
-; DSpark drafting is not ported yet: the serve layer must run with
-; g_dflash2_dir == 0 (draft_b = 1), which never calls this.
+; i32 ergo_cb_dflash2_step(rdi = const CbDfArgs *): the serve layer's drafting entry -> DSpark
+; (dspark/dspark_runner.asm; -38 until ergo_cb_dspark_init has run).
 ; ============================================================================
+extern ergo_cb_dspark_step_df
+extern ergo_cb_dspark_capture
 ergo_cb_dflash2_step:
 muse_cb_dflash2_step:
-    mov     eax, -38
-    ret
+    jmp     ergo_cb_dspark_step_df
