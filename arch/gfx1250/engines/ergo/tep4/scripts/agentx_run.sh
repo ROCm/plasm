@@ -35,7 +35,7 @@ for _ in $(seq 60); do
 done
 curl -sf --max-time 3 "http://127.0.0.1:$PROXY_PORT/v1/models" > /dev/null || { echo "proxy did not come up"; exit 1; }
 
-docker run --rm --name "vgokhale_aiperf_$$" --network host -v /data:/data -v "$MODEL_DIR:$MODEL_DIR:ro" --entrypoint bash "$IMAGE" -lc "
+docker run --rm --name "vgokhale_aiperf_$$" --network host -e HF_HUB_OFFLINE= -e HF_DATASETS_OFFLINE= -e TRANSFORMERS_OFFLINE= -e HF_HOME=/data/agentx/.hf -v /data:/data -v "$MODEL_DIR:$MODEL_DIR:ro" --entrypoint bash "$IMAGE" -lc "
   aiperf profile --scenario inferencex-agentx-mvp \
     --url http://127.0.0.1:$PROXY_PORT \
     --endpoint /v1/chat/completions --endpoint-type chat --streaming \

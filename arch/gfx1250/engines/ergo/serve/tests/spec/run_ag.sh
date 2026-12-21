@@ -22,7 +22,9 @@ OUT=/data/agentx/ergo_$(basename "$E")_c32_$(date +%m%d_%H%M)
 echo "$OUT" > "$E/out_dir"
 cd "$SERVE/../tep4" && MODEL_DIR="$MODEL" ERGO_ENGINE_PORT=18080 CONC=32 DURATION=480 WARMUP_GRACE=120 EXTRA_AIPERF=--unsafe-override \
     OUT=$OUT scripts/agentx_run.sh > "$E/agentx.log" 2>&1
+rc=$?
 kill -INT $SPID
 for _ in $(seq 1 30); do kill -0 $SPID 2>/dev/null || break; sleep 2; done
 kill -0 $SPID 2>/dev/null && kill -TERM $SPID
-echo "done $(TZ=America/Chicago date +%H:%M) -> $OUT"
+echo "done $(TZ=America/Chicago date +%H:%M) rc=$rc -> $OUT"
+[ $rc = 0 ] || { echo "AgentX client failed (rc=$rc): $E/agentx.log"; exit $rc; }

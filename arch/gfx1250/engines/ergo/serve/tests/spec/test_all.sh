@@ -18,7 +18,12 @@ mkdir -p "$OUT"
 # START_AT="08:30:30" (US Central) waits until then; unset runs now
 if [ -n "${START_AT:-}" ]; then now=$(date +%s); tgt=$(TZ=America/Chicago date -d "today $START_AT" +%s); [ "$tgt" -gt "$now" ] && sleep $((tgt - now)); fi
 echo "=== preflight $(TZ=America/Chicago date +%H:%M:%S)"
-for c in $(docker ps --format '{{.Names}}' | grep -v '^vgokhale_'); do echo "stopping foreign container $c"; docker stop "$c" > /dev/null; done
+# Shared hosts: never stop other users' containers unless STOP_FOREIGN=1 (the old e15-06 behaviour).
+foreign=$(docker ps --format '{{.Names}}' | grep -v '^vgokhale_' | tr '\n' ' ')
+if [ -n "$foreign" ]; then
+    if [ "${STOP_FOREIGN:-0}" = 1 ]; then for c in $foreign; do echo "stopping foreign container $c"; docker stop "$c" > /dev/null; done
+    else echo "foreign containers running: $foreign-> not starting (STOP_FOREIGN=1 stops them)"; exit 3; fi
+fi
 others=$(for p in $(sudo fuser /dev/kfd 2>/dev/null); do ps -o user= -p "$p"; done | grep -v '^vigokhal$' | sort -u | tr '\n' ' ')
 if [ -n "$others" ]; then echo "GPUs held by: $others -> not starting"; exit 3; fi
 sudo sh -c 'echo 0 > /proc/sys/kernel/numa_balancing'

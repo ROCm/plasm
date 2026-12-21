@@ -33,7 +33,7 @@ start() {   # start <log> <engine args...>
 }
 stop() {
     kill -INT $PID 2>/dev/null
-    for _ in $(seq 1 30); do kill -0 $PID 2>/dev/null || return; sleep 2; done
+    for _ in $(seq 1 30); do kill -0 $PID 2>/dev/null || return 0; sleep 2; done
     kill -TERM $PID 2>/dev/null; sleep 5
 }
 
