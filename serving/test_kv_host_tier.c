@@ -1,782 +1,853 @@
 /*
  * serving/test_kv_host_tier.c
- * CPU tests for the host-DRAM KV tier (radix_tree.asm built with
- * -DPLASM_KV_HOST_TIER): evict -> host -> match -> page-in cycles, host-arena
- * exhaustion (host LRU drop), refcounts/pins, insert adoption, probe, XFER_PEND
- * eviction fence, and a randomized soak with an emulated device/host memory
- * that executes the queued copies exactly as the engine must (page-outs, then
- * page-ins) and checks every matched page's content.
+ * CPU tests for the host-memory KV offload tier (kv_host_tier.asm) and its
+ * radix hook (radix_evict_lru_ex in radix_tree.asm).
  *
- * Pure CPU test, zero GPU access. Link with paged_kv.o + radix_tree.o built
- * with -DPLASM_KV_HOST_TIER (make -C serving test-tier).
+ * Pure CPU test: no GPU access. Copies are simulated with memcpy between a
+ * fake "HBM" page array and the host arena.
  */
 #include <assert.h>
-#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #define RADIX_NULL 0xFFFFFFFFu
-#define RADIX_NODE_VALID      1u
-#define RADIX_NODE_PINNED_SYS 2u
-#define RADIX_NODE_SWA_LIVE   4u
-#define RADIX_NODE_IN_LRU     8u
-#define RADIX_NODE_HOST       16u
-#define RADIX_NODE_HOST_SWA   32u
-#define RADIX_NODE_IN_HLRU    64u
-#define RADIX_NODE_XFER_PEND  128u
-#define RADIX_NODE_OUT_PEND   256u
+#define RADIX_FNV_OFFSET 0xCBF29CE484222325ULL
+#define PAGE_TOKS 16u
 
-typedef struct { uint32_t *free_stack; uint16_t *ref_cnt; uint32_t num_pages, free_top, alloc_count, _pad; } KvPool;
+typedef struct {
+    uint32_t *free_stack;
+    uint16_t *ref_cnt;
+    uint32_t  num_pages, free_top, alloc_count, _pad;
+} KvPool;
+
 typedef struct {
     uint64_t block_hash;
     uint32_t parent_idx, pid_full, pid_swa, ref_cnt, child_cnt, tok_arena_off;
-    uint32_t lru_full_prev, lru_full_next;
-    uint32_t dev_child_cnt;   /* lru_swa_prev in the flag-off layout */
-    uint32_t lru_swa_next;
+    uint32_t lru_full_prev, lru_full_next, lru_swa_prev, lru_swa_next;
     uint64_t last_access_step;
-    uint32_t flags;
-    uint32_t host_slot;       /* _pad in the flag-off layout */
+    uint32_t flags, _pad;
 } RadixNode;
-typedef struct { uint64_t block_hash; uint32_t parent_idx, node_idx; } RadixHashSlot;
-typedef struct RadixHostTier RadixHostTier;
+
 typedef struct {
-    RadixNode *nodes; RadixHashSlot *hash_tbl; uint32_t *tok_arena; uint32_t *node_free_stack;
-    KvPool *full_pool, *swa_pool;
-    uint32_t max_nodes, hash_cap, hash_mask, node_free_top, live_nodes, lru_head, lru_tail, lru_count;
-    uint64_t access_step; uint32_t hash_tombstones, hash_entries;
-    uint64_t stat_hits, stat_lookups, stat_evictions;
-    RadixHostTier *tier;      /* _pad in the flag-off layout */
+    RadixNode *nodes;
+    void      *hash_tbl;
+    uint32_t  *tok_arena;
+    uint32_t  *node_free_stack;
+    KvPool    *full_pool, *swa_pool;
+    uint32_t   max_nodes, hash_cap, hash_mask, node_free_top, live_nodes;
+    uint32_t   lru_head, lru_tail, lru_count;
+    uint64_t   access_step;
+    uint32_t   hash_tombstones, hash_entries;
+    uint64_t   stat_hits, stat_lookups, stat_evictions;
+    uint32_t   lru_swa_head, lru_swa_tail;
 } RadixTree;
-typedef struct { uint32_t dev_full, dev_swa, host_slot, node; } KvXfer;
-struct RadixHostTier {
-    uint32_t *slot_free_stack, *slot_owner, *slot_prev, *slot_next;
-    KvXfer *out_list, *in_list;
-    uint32_t n_slots, free_top, hlru_head, hlru_tail, hlru_count, max_xfer, n_out, n_in;
-    uint64_t stat_pageouts, stat_pageins, stat_host_drops, stat_adopts, stat_xfer_full, _pad;
-};
+
+typedef struct {
+    uint64_t block_hash;
+    uint32_t pid_full, pid_swa;
+    uint32_t tok[16];
+} RadixDemoteRec;
+
+typedef struct {
+    void     *tbl, *meta;
+    uint32_t *toks;
+    KvPool   *pool;
+    uint8_t  *arena;
+    uint64_t  page_bytes;
+    uint32_t  cap, mask, entries, num_pages;
+    uint32_t  lru_head, lru_tail, lru_count, _pad;
+    uint64_t  stat_puts, stat_lookups, stat_hits, stat_evictions, stat_dups, stat_put_fail;
+} HostTier;
+
+_Static_assert(sizeof(KvPool) == 32, "KvPool");
 _Static_assert(sizeof(RadixNode) == 64, "RadixNode");
-_Static_assert(offsetof(RadixNode, dev_child_cnt) == 0x28, "dev_child_cnt");
-_Static_assert(offsetof(RadixNode, host_slot) == 0x3C, "host_slot");
 _Static_assert(sizeof(RadixTree) == 128, "RadixTree");
-_Static_assert(offsetof(RadixTree, tier) == 0x78, "tier");
-_Static_assert(sizeof(RadixHostTier) == 128, "RadixHostTier");
-_Static_assert(offsetof(RadixHostTier, n_slots) == 0x30, "n_slots");
-_Static_assert(offsetof(RadixHostTier, stat_pageouts) == 0x50, "stats");
-_Static_assert(sizeof(KvXfer) == 16, "KvXfer");
+_Static_assert(sizeof(RadixDemoteRec) == 80, "RadixDemoteRec");
+_Static_assert(sizeof(HostTier) == 128, "HostTier");
 
-extern void     kv_pool_init(KvPool *pool, uint32_t num_pages, void *mem_arena);
-extern int32_t  kv_pool_alloc(KvPool *pool);
-extern void     kv_pool_retain(KvPool *pool, uint32_t page_id);
-extern int32_t  kv_pool_release(KvPool *pool, uint32_t page_id);
-extern uint32_t kv_pool_free_count(const KvPool *pool);
-extern int32_t  radix_init(RadixTree *, uint32_t, uint32_t, void *, KvPool *, KvPool *);
-extern uint32_t radix_match_prefix(RadixTree *, const uint32_t *, uint32_t, uint32_t *, uint32_t *, uint32_t *);
-extern int32_t  radix_insert(RadixTree *, const uint32_t *, uint32_t, const uint32_t *, const uint32_t *);
-extern void     radix_pin_path(RadixTree *, uint32_t);
-extern void     radix_unpin_path(RadixTree *, uint32_t);
-extern uint32_t radix_evict_lru(RadixTree *, uint32_t, uint32_t);
-extern int32_t  radix_tier_init(RadixHostTier *, uint32_t n_slots, uint32_t max_xfer, void *arena);
-extern void     radix_tier_attach(RadixTree *, RadixHostTier *);
-extern void     radix_tier_xfer_done(RadixTree *);
-extern uint32_t radix_probe_prefix(RadixTree *, const uint32_t *, uint32_t, uint32_t *);
+extern void     kv_pool_init(KvPool *p, uint32_t n, void *arena);
+extern int32_t  kv_pool_alloc(KvPool *p);
+extern int32_t  kv_pool_release(KvPool *p, uint32_t pid);
+extern uint32_t kv_pool_free_count(const KvPool *p);
+extern int32_t  radix_init(RadixTree *t, uint32_t max_nodes, uint32_t hash_cap,
+                           void *arena, KvPool *full, KvPool *swa);
+extern uint32_t radix_match_prefix(RadixTree *t, const uint32_t *toks, uint32_t n_toks,
+                                   uint32_t *out_full, uint32_t *out_swa, uint32_t *out_last);
+extern int32_t  radix_insert(RadixTree *t, const uint32_t *toks, uint32_t n_toks,
+                             const uint32_t *full_pages, const uint32_t *swa_pages);
+extern uint32_t radix_evict_lru(RadixTree *t, uint32_t need_full, uint32_t need_swa);
+extern uint32_t radix_evict_lru_ex(RadixTree *t, uint32_t need_full, uint32_t need_swa,
+                                   RadixDemoteRec *out, uint32_t out_cap, uint32_t *out_n);
+extern uint64_t radix_hash_block(uint64_t parent, const uint32_t *tok16);
 
-#define CHECK(c) do { if (!(c)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); exit(1); } } while (0)
+extern int32_t  host_tier_init(HostTier *ht, void *mem, uint32_t cap, KvPool *pool,
+                               void *arena, uint64_t page_bytes);
+extern int32_t  host_tier_find(HostTier *ht, uint64_t hash);
+extern int32_t  host_tier_put_begin(HostTier *ht, uint64_t hash, const uint32_t *tok16);
+extern void     host_tier_put_end(HostTier *ht, uint32_t pid);
+extern void     host_tier_put_abort(HostTier *ht, uint32_t pid);
+extern uint32_t host_tier_lookup_run(HostTier *ht, uint64_t parent_hash, const uint32_t *toks,
+                                     uint32_t n_pages, uint32_t *out_pids);
+extern void     host_tier_unpin(HostTier *ht, const uint32_t *pids, uint32_t n);
+extern uint32_t host_tier_evict(HostTier *ht, uint32_t need_free);
+extern void    *host_tier_page_ptr(HostTier *ht, uint32_t pid);
+extern void     host_tier_pin(HostTier *ht, uint32_t pid);
+extern int32_t  host_tier_drop(HostTier *ht, uint32_t pid);
 
-/* ---------------- fixture + emulated memory ---------------- */
-#define MAXP 4096
-#define MAXS 4096
 typedef struct {
-    KvPool full, swa; RadixTree tree; RadixHostTier tier;
-    void *fa, *sa, *ra, *ta;
-    uint64_t dev_full[MAXP], dev_swa[MAXP];   /* emulated device KV (signature per page) */
-    uint64_t host_full[MAXS], host_swa[MAXS]; /* emulated host arena */
-    uint32_t npages, nslots;
-} Fx;
+    RadixTree *tree;
+    HostTier  *host_full, *host_swa;
+    const uint32_t *tokens;
+    uint32_t  *nodes, *host_pids;
+    uint64_t  *hashes;
+    uint32_t   n_tokens, min_load_tokens, approx_rewind, _pad0;
+    int32_t   *swa_src;
+    uint32_t  *swa_hbm;
+} OffloadPlanReq;
 
-static void fx_init(Fx *f, uint32_t npages, uint32_t nslots, uint32_t max_xfer, uint32_t max_nodes) {
-    memset(f, 0, sizeof(*f));
-    f->npages = npages; f->nslots = nslots;
-    f->fa = calloc(npages, 6); f->sa = calloc(npages, 6);
-    kv_pool_init(&f->full, npages, f->fa);
-    kv_pool_init(&f->swa, npages, f->sa);
-    uint32_t hc = 1; while (hc < 2 * max_nodes) hc <<= 1;
-    f->ra = calloc((size_t)max_nodes * 132 + (size_t)hc * 16, 1);
-    CHECK(radix_init(&f->tree, max_nodes, hc, f->ra, &f->full, &f->swa) == 0);
-    f->ta = calloc((size_t)nslots * 16 + (size_t)max_xfer * 32 + 16, 1);
-    CHECK(radix_tier_init(&f->tier, nslots, max_xfer, f->ta) == 0);
-    radix_tier_attach(&f->tree, &f->tier);
-}
-static void fx_free(Fx *f) { free(f->fa); free(f->sa); free(f->ra); free(f->ta); }
-
-/* Engine emulation of ergo_kv_tier_flush: page-outs, then page-ins, then done. */
-/* Pairs of one copy dispatch run concurrently: no two live entries of a list may
- * share a destination (page-out: host slot; page-in: device pages). Cancelled
- * entries (both pages RADIX_NULL) are skipped by the kernel. */
-static void check_list_disjoint(const KvXfer *l, uint32_t n, int out_dir, uint32_t nslots, uint32_t npages) {
-    uint8_t *seen_s = calloc(nslots ? nslots : 1, 1), *seen_f = calloc(npages, 1), *seen_w = calloc(npages, 1);
-    for (uint32_t i = 0; i < n; i++) {
-        const KvXfer *x = &l[i];
-        if (x->dev_full == RADIX_NULL && x->dev_swa == RADIX_NULL) { CHECK(x->node == RADIX_NULL); continue; }
-        CHECK(x->host_slot < nslots);
-        if (out_dir) { CHECK(!seen_s[x->host_slot]); seen_s[x->host_slot] = 1; }
-        else {
-            CHECK(!seen_f[x->dev_full]); seen_f[x->dev_full] = 1;
-            if (x->dev_swa != RADIX_NULL) { CHECK(!seen_w[x->dev_swa]); seen_w[x->dev_swa] = 1; }
-        }
-    }
-    free(seen_s); free(seen_f); free(seen_w);
-}
-
-static void apply_xfers(Fx *f) {
-    RadixHostTier *t = &f->tier;
-    check_list_disjoint(t->out_list, t->n_out, 1, f->nslots, f->npages);
-    check_list_disjoint(t->in_list, t->n_in, 0, f->nslots, f->npages);
-    for (uint32_t i = 0; i < t->n_out; i++) {
-        KvXfer *x = &t->out_list[i];
-        if (x->dev_full == RADIX_NULL && x->dev_swa == RADIX_NULL) continue;   /* cancelled */
-        CHECK(x->dev_full < f->npages && x->host_slot < f->nslots);
-        f->host_full[x->host_slot] = f->dev_full[x->dev_full];
-        f->host_swa[x->host_slot] = (x->dev_swa != RADIX_NULL) ? f->dev_swa[x->dev_swa] : 0;
-    }
-    for (uint32_t i = 0; i < t->n_in; i++) {
-        KvXfer *x = &t->in_list[i];
-        CHECK(x->dev_full < f->npages && x->host_slot < f->nslots);
-        f->dev_full[x->dev_full] = f->host_full[x->host_slot];
-        if (x->dev_swa != RADIX_NULL) f->dev_swa[x->dev_swa] = f->host_swa[x->host_slot];
-    }
-    radix_tier_xfer_done(&f->tree);
-    CHECK(t->n_in == 0 && t->n_out == 0);
-}
-
-static uint64_t sig(const uint32_t *tok, uint32_t p, uint32_t salt) {
-    uint64_t h = 1469598103934665603ull ^ salt;
-    for (uint32_t i = 0; i < (p + 1) * 16; i++) { h ^= tok[i]; h *= 1099511628211ull; }
-    return h | 1;
-}
-
-/* Invariant checker over the whole tree + tier + pools.
- * req_full_refs[page] = extra refs held by "requests" outside the tree. */
-static void check_invariants(Fx *f, const uint16_t *req_full_refs, const uint16_t *req_swa_refs) {
-    RadixTree *T = &f->tree; RadixHostTier *H = &f->tier;
-    uint32_t mx = T->max_nodes;
-    uint32_t *nchild = calloc(mx, 4), *ndev = calloc(mx, 4);
-    uint16_t *fref = calloc(f->npages, 2), *sref = calloc(f->npages, 2);
-    uint8_t *slot_used = calloc(f->nslots ? f->nslots : 1, 1);
-    uint32_t live = 0, hosts = 0;
-    for (uint32_t i = 0; i < mx; i++) {
-        RadixNode *n = &T->nodes[i];
-        if (!(n->flags & RADIX_NODE_VALID)) continue;
-        live++;
-        if (n->parent_idx != RADIX_NULL) {
-            CHECK(T->nodes[n->parent_idx].flags & RADIX_NODE_VALID);
-            nchild[n->parent_idx]++;
-            if (!(n->flags & RADIX_NODE_HOST)) {
-                ndev[n->parent_idx]++;
-            }
-        }
-        if (n->flags & RADIX_NODE_HOST) {
-            hosts++;
-            CHECK(n->pid_full == RADIX_NULL && n->pid_swa == RADIX_NULL);
-            CHECK(n->host_slot < f->nslots);
-            CHECK(H->slot_owner[n->host_slot] == i);
-            CHECK(!slot_used[n->host_slot]); slot_used[n->host_slot] = 1;
-            CHECK(n->ref_cnt == 0);
-            CHECK(!(n->flags & (RADIX_NODE_IN_LRU | RADIX_NODE_XFER_PEND)));
-            if (H->n_out == 0) CHECK(!(n->flags & RADIX_NODE_OUT_PEND));
-            if (n->parent_idx != RADIX_NULL && (T->nodes[n->parent_idx].flags & RADIX_NODE_HOST)) { /* ok */ }
-        } else {
-            CHECK(n->pid_full != RADIX_NULL);
-            CHECK(n->host_slot == RADIX_NULL);
-            CHECK(!(n->flags & RADIX_NODE_IN_HLRU));
-            fref[n->pid_full]++;
-            if (n->pid_swa != RADIX_NULL) sref[n->pid_swa]++;
-            /* a device node's parent is a device node */
-            if (n->parent_idx != RADIX_NULL) CHECK(!(T->nodes[n->parent_idx].flags & RADIX_NODE_HOST));
-        }
-    }
-    CHECK(live == T->live_nodes);
-    for (uint32_t i = 0; i < mx; i++) {
-        RadixNode *n = &T->nodes[i];
-        if (!(n->flags & RADIX_NODE_VALID)) continue;
-        CHECK(n->child_cnt == nchild[i]);
-        CHECK(n->dev_child_cnt == ndev[i]);
-        int host = !!(n->flags & RADIX_NODE_HOST);
-        int want_lru = !host && n->ref_cnt == 0 && n->dev_child_cnt == 0 && !(n->flags & RADIX_NODE_PINNED_SYS);
-        CHECK(!!(n->flags & RADIX_NODE_IN_LRU) == want_lru);
-        int want_hlru = host && n->child_cnt == 0;
-        CHECK(!!(n->flags & RADIX_NODE_IN_HLRU) == want_hlru);
-    }
-    /* device LRU list walk */
-    uint32_t cnt = 0, prev = RADIX_NULL;
-    for (uint32_t u = T->lru_head; u != RADIX_NULL; u = T->nodes[u].lru_full_next) {
-        CHECK(T->nodes[u].flags & RADIX_NODE_IN_LRU);
-        CHECK(T->nodes[u].lru_full_prev == prev); prev = u; cnt++; CHECK(cnt <= mx);
-    }
-    CHECK(prev == T->lru_tail && cnt == T->lru_count);
-    /* host LRU list walk */
-    cnt = 0; prev = RADIX_NULL;
-    for (uint32_t s = H->hlru_head; s != RADIX_NULL; s = H->slot_next[s]) {
-        CHECK(H->slot_prev[s] == prev); prev = s; cnt++;
-        uint32_t o = H->slot_owner[s];
-        CHECK(o != RADIX_NULL && (T->nodes[o].flags & RADIX_NODE_IN_HLRU) && T->nodes[o].host_slot == s);
-        CHECK(cnt <= f->nslots);
-    }
-    CHECK(prev == H->hlru_tail && cnt == H->hlru_count);
-    /* slot accounting (between flushes: no deferred slots) */
-    if (H->n_in == 0) CHECK(H->free_top + hosts == H->n_slots);
-    /* pool refcounts == tree refs + request refs */
-    for (uint32_t p = 0; p < f->npages; p++) {
-        uint32_t wf = fref[p] + (req_full_refs ? req_full_refs[p] : 0);
-        uint32_t ws = sref[p] + (req_swa_refs ? req_swa_refs[p] : 0);
-        CHECK(f->full.ref_cnt[p] == wf);
-        CHECK(f->swa.ref_cnt[p] == ws);
-    }
-    free(nchild); free(ndev); free(fref); free(sref); free(slot_used);
-}
-
-/* Request emulation (what scheduler pass 2 + commit do): match (pages in),
- * retain + pin, allocate the tail with eviction, flush the copies, verify the
- * matched content, "forward" the tail (write signatures), commit, release. */
-typedef struct { uint32_t full[512], swa[512]; uint32_t n, hit, last; } Req;
-static uint16_t g_req_fref[MAXP], g_req_sref[MAXP];
-
-static int req_alloc_page(Fx *f, KvPool *pool) {
-    int32_t p = kv_pool_alloc(pool);
-    if (p < 0) { radix_evict_lru(&f->tree, 1, 1); p = kv_pool_alloc(pool); }
-    return p;
-}
-
-static uint32_t run_request(Fx *f, const uint32_t *tok, uint32_t npages, uint32_t salt, int verify) {
-    Req r; memset(&r, 0, sizeof r);
-    r.last = RADIX_NULL;
-    r.hit = radix_match_prefix(&f->tree, tok, npages * 16,
-                               r.full, r.swa, &r.last);
-    for (uint32_t p = 0; p < r.hit; p++) {
-        kv_pool_retain(&f->full, r.full[p]); g_req_fref[r.full[p]]++;
-        if (r.swa[p] != RADIX_NULL) { kv_pool_retain(&f->swa, r.swa[p]); g_req_sref[r.swa[p]]++; }
-    }
-    if (r.last != RADIX_NULL) radix_pin_path(&f->tree, r.last);
-    uint32_t n = r.hit;
-    for (; n < npages; n++) {
-        int32_t a = req_alloc_page(f, &f->full);
-        if (a < 0) break;
-        int32_t b = req_alloc_page(f, &f->swa);
-        if (b < 0) { kv_pool_release(&f->full, (uint32_t)a); break; }
-        r.full[n] = (uint32_t)a; r.swa[n] = (uint32_t)b;
-        g_req_fref[a]++; g_req_sref[b]++;
-    }
-    apply_xfers(f);                         /* before the forward */
-    if (verify) for (uint32_t p = 0; p < r.hit; p++) {
-        CHECK(f->dev_full[r.full[p]] == sig(tok, p, salt));
-        if (r.swa[p] != RADIX_NULL) CHECK(f->dev_swa[r.swa[p]] == (sig(tok, p, salt) ^ 0x5A5Au));
-    }
-    for (uint32_t p = r.hit; p < n; p++) {  /* forward writes the tail */
-        f->dev_full[r.full[p]] = sig(tok, p, salt);
-        f->dev_swa[r.swa[p]] = sig(tok, p, salt) ^ 0x5A5Au;
-    }
-    if (n) CHECK(radix_insert(&f->tree, tok, n * 16, r.full, r.swa) >= 0);
-    if (r.last != RADIX_NULL) radix_unpin_path(&f->tree, r.last);
-    for (uint32_t p = 0; p < n; p++) {
-        kv_pool_release(&f->full, r.full[p]); g_req_fref[r.full[p]]--;
-        if (r.swa[p] != RADIX_NULL) { kv_pool_release(&f->swa, r.swa[p]); g_req_sref[r.swa[p]]--; }
-    }
-    return r.hit;
-}
-
-static void make_seq(uint32_t *tok, uint32_t npages, uint32_t base) {
-    for (uint32_t i = 0; i < npages * 16; i++) tok[i] = base * 100003u + i * 7u + 1u;
-}
-
-/* ---------------- tests ---------------- */
-static void test_basic_cycle(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 64, 32, 64, 256);
-    uint32_t tok[8 * 16]; make_seq(tok, 8, 1);
-    CHECK(run_request(f, tok, 8, 0, 1) == 0);
-    check_invariants(f, g_req_fref, g_req_sref);
-    CHECK(kv_pool_free_count(&f->full) == 64 - 8);
-
-    /* probe on a device-resident prefix */
-    uint32_t hp = 99;
-    CHECK(radix_probe_prefix(&f->tree, tok, 8 * 16, &hp) == 8 && hp == 0);
-
-    /* evict everything -> 8 page-outs, deepest first */
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);
-    CHECK(f->tier.n_out == 8);
-    CHECK(kv_pool_free_count(&f->full) == 64 && kv_pool_free_count(&f->swa) == 64);
-    CHECK(f->tree.live_nodes == 8);
-    for (uint32_t i = 0; i < 8; i++) {
-        KvXfer *x = &f->tier.out_list[i];
-        RadixNode *n = &f->tree.nodes[x->node];
-        CHECK((n->flags & (RADIX_NODE_HOST | RADIX_NODE_HOST_SWA)) == (RADIX_NODE_HOST | RADIX_NODE_HOST_SWA));
-        CHECK(n->host_slot == x->host_slot);
-    }
-    CHECK(f->tree.nodes[f->tier.out_list[0].node].child_cnt == 0);   /* leaf first */
-    apply_xfers(f);
-    check_invariants(f, g_req_fref, g_req_sref);
-    CHECK(radix_probe_prefix(&f->tree, tok, 8 * 16, &hp) == 8 && hp == 8);
-    CHECK(f->tier.n_in == 0);                                          /* probe has no side effects */
-
-    /* match again -> 8 page-ins with correct data */
-    CHECK(run_request(f, tok, 8, 0, 1) == 8);
-    CHECK(f->tier.stat_pageins == 8 && f->tier.stat_pageouts == 8);
-    check_invariants(f, g_req_fref, g_req_sref);
-    CHECK(f->tier.free_top == 32);
-
-    /* XFER_PEND fence: a queued page-in blocks device eviction of that node */
-    uint32_t out[8], outs[8], last;
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);
-    apply_xfers(f);
-    CHECK(radix_match_prefix(&f->tree, tok, 8 * 16, out, outs, &last) == 8);
-    CHECK(f->tier.n_in == 8);
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 0);                    /* fenced */
-    apply_xfers(f);
-    for (int p = 0; p < 8; p++) CHECK(f->dev_full[out[p]] == sig(tok, p, 0));
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);                    /* fence lifted */
-    apply_xfers(f);
-    check_invariants(f, g_req_fref, g_req_sref);
-    fx_free(f); free(f);
-    printf("  [OK] basic evict->host->match->page-in cycle, probe, XFER_PEND fence\n");
-}
-
-static void test_branch_partial(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 64, 32, 64, 256);
-    uint32_t a[8 * 16], b[8 * 16]; make_seq(a, 8, 2); memcpy(b, a, sizeof a);
-    for (uint32_t i = 4 * 16; i < 8 * 16; i++) b[i] ^= 0xABCDu;      /* diverge at page 4 */
-    run_request(f, a, 8, 0, 1);
-    CHECK(run_request(f, b, 8, 0, 1) == 4);
-    CHECK(f->tree.live_nodes == 12);
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 12);
-    apply_xfers(f);
-    check_invariants(f, g_req_fref, g_req_sref);
-    CHECK(run_request(f, b, 8, 0, 1) == 8);                           /* shared 4 + b's 4 paged in */
-    check_invariants(f, g_req_fref, g_req_sref);
-    uint32_t hp; CHECK(radix_probe_prefix(&f->tree, a, 8 * 16, &hp) == 8 && hp == 4);
-    CHECK(run_request(f, a, 8, 0, 1) == 8);
-    check_invariants(f, g_req_fref, g_req_sref);
-    fx_free(f); free(f);
-    printf("  [OK] shared prefix + branch: partial host residency, dev_child_cnt\n");
-}
-
-static void test_host_exhaustion(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 64, 4, 64, 256);                                      /* 4 host slots only */
-    uint32_t tok[8 * 16]; make_seq(tok, 8, 3);
-    run_request(f, tok, 8, 0, 1);
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);
-    CHECK(f->tier.stat_host_drops == 4);
-    CHECK(f->tree.live_nodes == 4);
-    apply_xfers(f);                                                   /* slot reuse within one flush */
-    check_invariants(f, g_req_fref, g_req_sref);
-    CHECK(run_request(f, tok, 8, 0, 1) == 4);                         /* pages 0..3 back from host */
-    check_invariants(f, g_req_fref, g_req_sref);
-    /* zero-slot tier == plain drop */
-    Fx *g = calloc(1, sizeof(Fx));
-    fx_init(g, 64, 0, 16, 256);
-    run_request(g, tok, 8, 0, 1);
-    CHECK(radix_evict_lru(&g->tree, 64, 64) == 8);
-    CHECK(g->tree.live_nodes == 0 && g->tier.n_out == 0);
-    check_invariants(g, g_req_fref, g_req_sref);
-    /* out_list full -> leaf drop fallback, then stop at an interior node with host children */
-    Fx *h = calloc(1, sizeof(Fx));
-    fx_init(h, 64, 32, 2, 256);
-    run_request(h, tok, 8, 0, 1);
-    uint32_t ev = radix_evict_lru(&h->tree, 64, 64);
-    CHECK(h->tier.n_out == 2 && ev == 2);                             /* page-out 7, 6; 5 has host child -> stop */
-    apply_xfers(h);
-    check_invariants(h, g_req_fref, g_req_sref);
-    fx_free(f); free(f); fx_free(g); free(g); fx_free(h); free(h);
-    printf("  [OK] host-arena exhaustion: host-LRU drop, zero-slot tier, out_list full\n");
-}
-
-static void test_refcounts_pins(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 16, 32, 64, 256);
-    uint32_t tok[8 * 16]; make_seq(tok, 8, 4);
-    run_request(f, tok, 8, 0, 1);
-    uint32_t out[8], outs[8], last;
-    CHECK(radix_match_prefix(&f->tree, tok, 8 * 16, out, outs, &last) == 8);
-    radix_pin_path(&f->tree, last);
-    CHECK(radix_evict_lru(&f->tree, 16, 16) == 0);                    /* pinned: nothing moves */
-    /* a request still holding the leaf's page: paging it out frees nothing -> skipped (busy) */
-    kv_pool_retain(&f->full, out[7]); g_req_fref[out[7]]++;
-    radix_unpin_path(&f->tree, last);
-    CHECK(radix_evict_lru(&f->tree, 16, 16) == 0);
-    CHECK(f->tier.n_out == 0);
-    check_invariants(f, g_req_fref, g_req_sref);
-    kv_pool_release(&f->full, out[7]); g_req_fref[out[7]]--;
-    CHECK(radix_evict_lru(&f->tree, 16, 16) == 8);
-    CHECK(kv_pool_free_count(&f->full) == 16);
-    apply_xfers(f);
-    check_invariants(f, g_req_fref, g_req_sref);
-    fx_free(f); free(f);
-    printf("  [OK] refcounts + pins: pinned never paged out, request-held (busy) page never copied\n");
-}
-
-static void test_partial_device_pool(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 16, 32, 64, 256);
-    uint32_t tok[8 * 16]; make_seq(tok, 8, 5);
-    run_request(f, tok, 8, 0, 1);
-    CHECK(radix_evict_lru(&f->tree, 16, 16) == 8);
-    apply_xfers(f);
-    int32_t hold[16]; for (int i = 0; i < 13; i++) { hold[i] = kv_pool_alloc(&f->full); g_req_fref[hold[i]]++; }
-    uint32_t out[8], outs[8], last = 77;
-    CHECK(radix_match_prefix(&f->tree, tok, 8 * 16, out, outs, &last) == 3);   /* 3 free full pages */
-    CHECK(last != RADIX_NULL && f->tree.nodes[last].pid_full == out[2]);
-    CHECK(f->tier.n_in == 3);
-    apply_xfers(f);
-    for (int p = 0; p < 3; p++) CHECK(f->dev_full[out[p]] == sig(tok, p, 0));
-    check_invariants(f, g_req_fref, g_req_sref);
-    for (int i = 0; i < 13; i++) { kv_pool_release(&f->full, (uint32_t)hold[i]); g_req_fref[hold[i]]--; }
-    CHECK(run_request(f, tok, 8, 0, 1) == 8);
-    check_invariants(f, g_req_fref, g_req_sref);
-    fx_free(f); free(f);
-    printf("  [OK] device pool short: partial page-in, last_node = last paged-in node\n");
-}
-
-static void test_adopt(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 64, 32, 64, 256);
-    uint32_t tok[12 * 16]; make_seq(tok, 12, 6);
-    run_request(f, tok, 8, 0, 1);
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);
-    apply_xfers(f);
-    /* a request that computed the same 8 pages itself (never matched) commits them */
-    uint32_t full[12], swa[12];
-    for (int p = 0; p < 12; p++) {
-        full[p] = (uint32_t)kv_pool_alloc(&f->full); swa[p] = (uint32_t)kv_pool_alloc(&f->swa);
-        g_req_fref[full[p]]++; g_req_sref[swa[p]]++;
-        f->dev_full[full[p]] = sig(tok, p, 0); f->dev_swa[swa[p]] = sig(tok, p, 0) ^ 0x5A5Au;
-    }
-    CHECK(radix_insert(&f->tree, tok, 12 * 16, full, swa) >= 0);
-    CHECK(f->tier.stat_adopts == 8 && f->tier.free_top == 32);
-    CHECK(f->tree.live_nodes == 12);
-    check_invariants(f, g_req_fref, g_req_sref);
-    for (int p = 0; p < 12; p++) {
-        kv_pool_release(&f->full, full[p]); g_req_fref[full[p]]--;
-        kv_pool_release(&f->swa, swa[p]); g_req_sref[swa[p]]--;
-    }
-    check_invariants(f, g_req_fref, g_req_sref);
-    CHECK(run_request(f, tok, 12, 0, 1) == 12);
-    check_invariants(f, g_req_fref, g_req_sref);
-    fx_free(f); free(f);
-    printf("  [OK] radix_insert adopts the caller's page for host nodes (+ extends below)\n");
-}
-
-static uint64_t rng = 0x9E3779B97F4A7C15ull;
-static uint32_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return (uint32_t)rng; }
-
-static void test_soak(void) {
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 160, 96, 512, 1024);
-    enum { NS = 24, MAXPG = 24 };
-    static uint32_t seqs[NS][MAXPG * 16];
-    uint32_t len[NS];
-    /* sessions share system-prompt prefixes (agentic: multi-turn, growing context) */
-    for (int s = 0; s < NS; s++) {
-        make_seq(seqs[s], MAXPG, 1000 + (uint32_t)s);
-        uint32_t shared = (s % 3) * 4;   /* 0, 4 or 8 shared pages with session 0 */
-        memcpy(seqs[s], seqs[0], shared * 16 * 4);
-        len[s] = 4 + rnd() % 4;
-    }
-    uint64_t hits = 0, total = 0;
-    for (int it = 0; it < 20000; it++) {
-        int s = (int)(rnd() % NS);
-        uint32_t h = run_request(f, seqs[s], len[s], 0, 1);
-        hits += h; total += len[s];
-        if (len[s] < MAXPG && (rnd() & 1)) len[s]++;               /* next turn grows */
-        if ((rnd() % 17) == 0) { radix_evict_lru(&f->tree, 40 + rnd() % 120, 40 + rnd() % 120); apply_xfers(f); }
-        if ((it % 97) == 0) check_invariants(f, g_req_fref, g_req_sref);
-    }
-    check_invariants(f, g_req_fref, g_req_sref);
-    printf("  [OK] soak 20000 requests: hit %.1f%%, page-outs %llu, page-ins %llu, host drops %llu, adopts %llu, refused %llu\n",
-           100.0 * (double)hits / (double)total,
-           (unsigned long long)f->tier.stat_pageouts, (unsigned long long)f->tier.stat_pageins,
-           (unsigned long long)f->tier.stat_host_drops, (unsigned long long)f->tier.stat_adopts,
-           (unsigned long long)f->tier.stat_xfer_full);
-    CHECK(f->tier.stat_pageins > 0 && f->tier.stat_host_drops > 0);
-    fx_free(f); free(f);
-}
-
-static void test_node_reclaim(void) {
-    /* 12-node tree: 8 host nodes + a new 8-page sequence -> insert reclaims host nodes */
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 64, 32, 64, 12);
-    uint32_t a[8 * 16], b[8 * 16]; make_seq(a, 8, 8); make_seq(b, 8, 9);
-    run_request(f, a, 8, 0, 1);
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);
-    apply_xfers(f);
-    CHECK(run_request(f, b, 8, 0, 1) == 0);
-    CHECK(f->tree.live_nodes == 12);
-    CHECK(f->tier.stat_host_drops == 4);
-    uint32_t hp; CHECK(radix_probe_prefix(&f->tree, b, 8 * 16, &hp) == 8 && hp == 0);
-    CHECK(radix_probe_prefix(&f->tree, a, 8 * 16, &hp) == 4 && hp == 4);
-    check_invariants(f, g_req_fref, g_req_sref);
-    /* (with all 12 nodes on device an insert cannot reclaim: -1, as in the baseline) */
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);                   /* b0..b7 to host (a0..a3 already there) */
-    apply_xfers(f);
-    CHECK(run_request(f, a, 8, 0, 1) == 4);                           /* a0..a3 paged in, tail reclaims b nodes */
-    CHECK(f->tier.stat_host_drops == 8);
-    CHECK(radix_probe_prefix(&f->tree, a, 8 * 16, &hp) == 8 && hp == 0);
-    check_invariants(f, g_req_fref, g_req_sref);
-    fx_free(f); free(f);
-    printf("  [OK] node pool exhausted: radix_insert reclaims host-LRU nodes\n");
-}
-
-static void test_detached(void) {
-    /* tier build, tier detached: eviction drops like the flag-off build */
-    Fx *f = calloc(1, sizeof(Fx));
-    fx_init(f, 64, 32, 64, 256);
-    radix_tier_attach(&f->tree, NULL);
-    uint32_t tok[8 * 16]; make_seq(tok, 8, 7);
-    run_request(f, tok, 8, 0, 1);
-    CHECK(radix_evict_lru(&f->tree, 64, 64) == 8);
-    CHECK(f->tree.live_nodes == 0 && f->tier.n_out == 0);
-    CHECK(kv_pool_free_count(&f->full) == 64);
-    fx_free(f); free(f);
-    printf("  [OK] tier detached: plain drop\n");
-}
-
-
-/* =====================================================================
- * End-to-end through the real scheduler (scheduler.asm): AgentX-like
- * multi-turn sessions (shared system prompt, growing context, short
- * outputs, think time). Emulated KV: every forward writes, per scheduled
- * token, val(stream, pos) into its full page (and SWA page) slot; copies are
- * applied (page-outs, then page-ins) after sched_build_batch and before the
- * "forward"; every position a scheduled token attends to is checked.
- * ===================================================================== */
-#define SCHED_MAX_REQS 128u
-#define REQ_STATE_FREE 0u
-#define REQ_STATE_WAITING 1u
-#define REQ_STATE_PREFILLING 2u
-#define REQ_STATE_DECODING 3u
-#define REQ_STATE_FINISHED 4u
-typedef struct { uint32_t tok_offset, seq_pos, req_slot, tile_m; } AttnTileDesc;
 typedef struct {
-    void *reqs, *bt_full, *bt_swa; KvPool *full_pool, *swa_pool; RadixTree *radix;
-    uint32_t max_reqs, max_pages_req, token_budget, default_draft_b;
-} SchedConfig;
-typedef struct {
-    uint64_t req_id;
-    uint32_t state, slot_idx, prompt_len, prefill_done, seq_len, max_new_toks;
-    uint32_t gen_toks, draft_b, radix_tail_node, radix_hit_pages, n_pages_alloc;
-    uint32_t pending_toks, last_tok_start, flags;
-    uint32_t *tok_buf_ptr; uint64_t admit_step; uint32_t draft_toks[8];
-    uint32_t committed_pages; uint32_t _pad[3];
-} SchedReq;
-typedef struct {
-    uint32_t M_total, M_pad16, n_decode_reqs, n_prefill_reqs;
-    uint32_t n_decode_toks, n_prefill_toks, n_lmhead_toks, n_attn_tiles;
-    uint32_t preempted_count, _pad0;
-    uint64_t *tok_meta_ptr; AttnTileDesc *attn_tiles_ptr; uint32_t *q_offsets_ptr; uint32_t *seq_lens_ptr;
-    uint32_t req_slots[SCHED_MAX_REQS], req_tok_start[SCHED_MAX_REQS], req_tok_count[SCHED_MAX_REQS];
-} SchedBatch;
-typedef struct {
-    SchedReq *reqs; uint32_t *bt_full, *bt_swa; KvPool *full_pool, *swa_pool; RadixTree *radix;
-    uint32_t max_reqs, max_pages_req, token_budget, default_draft_b;
-    uint32_t n_active, n_waiting, n_finished_total, n_preemptions;
-    uint64_t step_counter, stat_radix_hits, stat_prefill_toks, stat_decode_toks, stat_swa_evicted, stat_radix_commits;
-} Scheduler;
-_Static_assert(sizeof(SchedReq) == 128, "SchedReq");
-_Static_assert(sizeof(Scheduler) == 128, "Scheduler");
-extern int32_t  sched_init(Scheduler *, const SchedConfig *);
-extern int32_t  sched_submit_req(Scheduler *, uint64_t, const uint32_t *, uint32_t, uint32_t, uint32_t);
-extern uint32_t sched_build_batch(Scheduler *, SchedBatch *);
-extern int32_t  sched_step_complete(Scheduler *, uint32_t, uint32_t, uint32_t);
-extern void     sched_reap_finished(Scheduler *, uint32_t);
+    uint32_t walk_pages, reuse_hbm_pages, host_pages, resume_pages, approx;
+    uint32_t last_node, replay_from_tok, n_tokens, win_first, swa_n;
+} OffloadPlan;
 
-#define E_PAGES   2048u          /* device pool: 32K tokens */
-#define E_MAXP    512u           /* pages per request (8192 tokens) */
-#define E_NSESS   12u            /* ~12 x 5K-token contexts > device pool */
-#define E_STREAM  (E_MAXP * 16u)
-#ifndef E_SWA_WIN
-#define E_SWA_WIN 2048u          /* KV_SWA_WINDOW_DEFAULT of the objects under test */
+_Static_assert(sizeof(OffloadPlanReq) == 88, "OffloadPlanReq");
+_Static_assert(sizeof(OffloadPlan) == 40, "OffloadPlan");
+#define PLAN_SWA_HBM  (-1)
+#define PLAN_SWA_NONE (-2)
+#ifndef WIN_PAGES
+#error "build with -DWIN_PAGES matching KV_SWA_WINDOW_DEFAULT / 16"
 #endif
+
+extern uint32_t radix_swa_trim(RadixTree *t, uint32_t last_node, uint32_t keep_pages);
+extern uint32_t radix_match_walk(RadixTree *t, const uint32_t *toks, uint32_t n_pages, uint32_t *out_nodes);
+extern uint32_t kv_offload_plan_restore(const OffloadPlanReq *req, OffloadPlan *plan);
+extern void     kv_offload_plan_release(const OffloadPlanReq *req, const OffloadPlan *plan);
+
+#define PAGE_BYTES 256u
+
+static size_t ht_mem_bytes(uint32_t cap, uint32_t n) { return (size_t)cap * 16u + (size_t)n * 96u; }
+
 typedef struct {
-    uint32_t stream[E_STREAM];
-    uint32_t ctx;                /* tokens committed by previous turns */
-    int32_t  slot;               /* -1 = thinking */
-    uint32_t think, turns, sid, prompt;
-} Sess;
-static uint64_t edev_full[E_PAGES * 16], edev_swa[E_PAGES * 16];
-static uint64_t ehost_full[8192 * 16], ehost_swa[8192 * 16];
-static uint64_t e_swa_holes, e_idle, e_turns, e_out_total, e_out_swa, e_out_cancelled;
-static uint64_t eval_tok(uint32_t t, uint32_t pos) { return ((uint64_t)t << 32) | (pos + 1u); }
+    KvPool   pool;
+    HostTier ht;
+    uint8_t *pool_arena, *mem, *arena;
+} HostRig;
 
-static void e_apply(RadixTree *T, RadixHostTier *H) {
-    if (!T->tier) return;
-    check_list_disjoint(H->out_list, H->n_out, 1, H->n_slots, E_PAGES);
-    check_list_disjoint(H->in_list, H->n_in, 0, H->n_slots, E_PAGES);
-    for (uint32_t i = 0; i < H->n_out; i++) {
-        KvXfer *x = &H->out_list[i];
-        if (x->dev_full == RADIX_NULL && x->dev_swa == RADIX_NULL) { e_out_cancelled++; continue; }
-        memcpy(&ehost_full[x->host_slot * 16], &edev_full[x->dev_full * 16], 128);
-        e_out_total++;
-        if (x->dev_swa != RADIX_NULL) { e_out_swa++; memcpy(&ehost_swa[x->host_slot * 16], &edev_swa[x->dev_swa * 16], 128); }
-        else memset(&ehost_swa[x->host_slot * 16], 0, 128);
-    }
-    for (uint32_t i = 0; i < H->n_in; i++) {
-        KvXfer *x = &H->in_list[i];
-        memcpy(&edev_full[x->dev_full * 16], &ehost_full[x->host_slot * 16], 128);
-        if (x->dev_swa != RADIX_NULL) memcpy(&edev_swa[x->dev_swa * 16], &ehost_swa[x->host_slot * 16], 128);
-    }
-    radix_tier_xfer_done(T);
+static void host_rig_init(HostRig *r, uint32_t pages, uint32_t cap) {
+    r->pool_arena = calloc(1, (size_t)pages * 6u);
+    r->mem = calloc(1, ht_mem_bytes(cap, pages));
+    r->arena = calloc(pages, PAGE_BYTES);
+    kv_pool_init(&r->pool, pages, r->pool_arena);
+    assert(host_tier_init(&r->ht, r->mem, cap, &r->pool, r->arena, PAGE_BYTES) == 0);
 }
 
-static void e_new_session(Sess *s, uint32_t sid) {
-    s->sid = sid; s->ctx = 0; s->slot = -1; s->turns = 0; s->think = rnd() % 8;
-    for (uint32_t i = 0; i < E_STREAM; i++)
-        s->stream[i] = (i < 512) ? (7u + i * 13u) : (sid * 2654435761u + i * 40503u) | 1u;  /* shared 512-tok system prompt */
+static void host_rig_free(HostRig *r) { free(r->pool_arena); free(r->mem); free(r->arena); }
+
+static void make_toks(uint32_t *t, uint32_t n, uint32_t seed) {
+    for (uint32_t i = 0; i < n; i++) t[i] = seed * 100003u + i * 7u + 1u;
 }
 
-/* Returns the radix-hit fraction of prompt tokens. */
-static double e_run(uint32_t nslots, int attach, uint32_t steps, uint64_t *pageins_out) {
-    static KvPool full, swa; static RadixTree tree; static RadixHostTier tier;
-    static uint8_t fa[E_PAGES * 6], sa[E_PAGES * 6];
-    static uint8_t ra[16384 * 132 + 32768 * 16];
-    static uint8_t ta[8192 * 16 + 4096 * 32];
-    static SchedReq reqs[4]; static uint32_t bt_full[4 * E_MAXP], bt_swa[4 * E_MAXP];
-    static Sess sess[E_NSESS];
-    static uint64_t tok_meta[1024]; static AttnTileDesc tiles[256]; static SchedBatch batch;
-    memset(edev_full, 0, sizeof edev_full); memset(edev_swa, 0, sizeof edev_swa);
-    kv_pool_init(&full, E_PAGES, fa); kv_pool_init(&swa, E_PAGES, sa);
-    CHECK(radix_init(&tree, 16384, 32768, ra, &full, &swa) == 0);
-    CHECK(radix_tier_init(&tier, nslots, 4096, ta) == 0);
-    if (attach) radix_tier_attach(&tree, &tier);
-    SchedConfig cfg = { reqs, bt_full, bt_swa, &full, &swa, &tree, 4, E_MAXP, 512, 1 };
-    Scheduler sch; CHECK(sched_init(&sch, &cfg) == 0);
-    memset(&batch, 0, sizeof batch);
-    batch.tok_meta_ptr = tok_meta; batch.attn_tiles_ptr = tiles;
-    uint32_t next_sid = 1;
-    for (uint32_t i = 0; i < E_NSESS; i++) e_new_session(&sess[i], next_sid++);
-    uint64_t prompt_toks = 0, checked = 0;
-    for (uint32_t step = 0; step < steps; step++) {
-        /* sessions whose think time ran out start their next turn */
-        for (uint32_t i = 0; i < E_NSESS; i++) {
-            Sess *s = &sess[i];
-            if (s->slot >= 0) continue;
-            if (s->think) { s->think--; continue; }
-            uint32_t add = 200 + rnd() % 900;
-            if (s->turns == 0) add += 512;
-            uint32_t prompt = s->ctx + add;
-            uint32_t gen = 4 + rnd() % 28;
-            if (prompt + gen + 16 > E_STREAM || s->turns >= 8) { e_new_session(s, next_sid++); continue; }
-            int32_t sl = sched_submit_req(&sch, s->sid, s->stream, prompt, gen, 1);
-            if (sl < 0) continue;
-            s->slot = sl; s->prompt = prompt; prompt_toks += prompt;
+/* Walk the LRU from head; returns count and checks prev/next symmetry. */
+static uint32_t lru_walk(const HostTier *ht, uint32_t *order, uint32_t max) {
+    const uint8_t *meta = ht->meta;
+    uint32_t n = 0, prev = RADIX_NULL, cur = ht->lru_head;
+    while (cur != RADIX_NULL) {
+        const uint32_t *m = (const uint32_t *)(meta + (size_t)cur * 32u);
+        assert(m[2] == prev);                 /* lru_prev */
+        assert(m[4] == 0);                    /* pin == 0 for LRU members */
+        if (n < max) order[n] = cur;
+        n++;
+        prev = cur;
+        cur = m[3];                           /* lru_next */
+    }
+    assert(prev == ht->lru_tail);
+    assert(n == ht->lru_count);
+    return n;
+}
+
+static void test1_init_args(void) {
+    printf("[TEST 1] host_tier_init argument checks...\n");
+    KvPool pool;
+    uint8_t pa[8 * 6];
+    uint8_t mem[64 * 16 + 8 * 96];
+    HostTier ht;
+    kv_pool_init(&pool, 8, pa);
+    assert(host_tier_init(&ht, mem, 12, &pool, NULL, PAGE_BYTES) == -1);   /* not pow2 */
+    assert(host_tier_init(&ht, mem, 8, &pool, NULL, PAGE_BYTES) == -1);    /* cap <= pages */
+    assert(host_tier_init(&ht, mem, 16, NULL, NULL, PAGE_BYTES) == -1);    /* no pool */
+    assert(host_tier_init(&ht, mem, 16, &pool, NULL, PAGE_BYTES) == 0);
+    assert(ht.num_pages == 8 && ht.entries == 0 && ht.lru_head == RADIX_NULL);
+    printf("  -> PASSED\n");
+}
+
+static void test2_put_find_lru_evict(void) {
+    printf("[TEST 2] put/find/dup/LRU order/eviction/abort...\n");
+    HostRig r;
+    host_rig_init(&r, 4, 8);
+    uint32_t tok[16];
+    int32_t pid[6];
+    for (uint32_t i = 0; i < 4; i++) {
+        make_toks(tok, 16, i);
+        pid[i] = host_tier_put_begin(&r.ht, 1000u + i, tok);
+        assert(pid[i] >= 0);
+        assert(host_tier_find(&r.ht, 1000u + i) == -1);   /* WRITING: invisible */
+        assert(r.ht.lru_count == i);          /* pinned pages stay out of LRU */
+        host_tier_put_end(&r.ht, (uint32_t)pid[i]);
+        assert(host_tier_find(&r.ht, 1000u + i) == pid[i]);
+    }
+    assert(kv_pool_free_count(&r.pool) == 0);
+    uint32_t order[8];
+    assert(lru_walk(&r.ht, order, 8) == 4);
+    assert(order[0] == (uint32_t)pid[3] && order[3] == (uint32_t)pid[0]);
+
+    /* duplicate hash */
+    make_toks(tok, 16, 2);
+    assert(host_tier_put_begin(&r.ht, 1002u, tok) == -2);
+    assert(r.ht.stat_dups == 1);
+
+    /* full: next put evicts the LRU tail (hash 1000) */
+    make_toks(tok, 16, 9);
+    pid[4] = host_tier_put_begin(&r.ht, 2000u, tok);
+    assert(pid[4] == pid[0]);
+    assert(host_tier_find(&r.ht, 1000u) == -1);
+    assert(r.ht.stat_evictions == 1);
+
+    /* pid[4] is pinned (no put_end): abort drops it from the tier */
+    host_tier_put_abort(&r.ht, (uint32_t)pid[4]);
+    assert(host_tier_find(&r.ht, 2000u) == -1);
+    assert(kv_pool_free_count(&r.pool) == 1);
+    assert(r.ht.entries == 3);
+
+    /* explicit eviction to 4 free pages */
+    assert(host_tier_evict(&r.ht, 4) == 3);
+    assert(kv_pool_free_count(&r.pool) == 4 && r.ht.entries == 0 && r.ht.lru_count == 0);
+
+    /* with every page pinned, put_begin returns -1 */
+    for (uint32_t i = 0; i < 4; i++) {
+        make_toks(tok, 16, 50 + i);
+        assert(host_tier_put_begin(&r.ht, 3000u + i, tok) >= 0);
+    }
+    make_toks(tok, 16, 99);
+    assert(host_tier_put_begin(&r.ht, 4000u, tok) == -1);
+    assert(r.ht.stat_put_fail == 1);
+    host_rig_free(&r);
+    printf("  -> PASSED\n");
+}
+
+/* Backward-shift deletion keeps every remaining key reachable. */
+static void test3_map_churn(void) {
+    printf("[TEST 3] map churn with colliding home slots (backward shift)...\n");
+    HostRig r;
+    host_rig_init(&r, 64, 128);
+    uint32_t tok[16];
+    uint64_t live[64];
+    int32_t livepid[64];
+    uint32_t nlive = 0;
+    uint64_t rng = 0x12345678ULL;
+    for (uint32_t it = 0; it < 20000; it++) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        if (nlive < 64 && (rng & 3) != 0) {
+            /* hashes share low bits often: force clustering in a 128-slot map */
+            uint64_t h = ((rng >> 8) << 7) | (rng & 0x7) | 2u;
+            int dup = 0;
+            for (uint32_t k = 0; k < nlive; k++) dup |= (live[k] == h);
+            make_toks(tok, 16, (uint32_t)rng);
+            int32_t p = host_tier_put_begin(&r.ht, h, tok);
+            if (dup) { assert(p == -2); continue; }
+            assert(p >= 0);
+            host_tier_put_end(&r.ht, (uint32_t)p);
+            live[nlive] = h; livepid[nlive] = p; nlive++;
+        } else if (nlive) {
+            uint32_t k = (uint32_t)(rng % nlive);
+            host_tier_put_abort(&r.ht, (uint32_t)livepid[k]);       /* READY: no-op */
+            assert(host_tier_find(&r.ht, live[k]) == livepid[k]);
+            assert(host_tier_drop(&r.ht, (uint32_t)livepid[k]) == 0);
+            live[k] = live[nlive - 1]; livepid[k] = livepid[nlive - 1]; nlive--;
         }
-        uint32_t m = sched_build_batch(&sch, &batch);
-        e_apply(&tree, &tier);                       /* engine: ergo_kv_tier_flush */
-        if (m == 0) { e_idle++; continue; }
-        uint32_t nr = batch.n_decode_reqs + batch.n_prefill_reqs;
-        for (uint32_t k = 0; k < nr; k++) {
-            uint32_t sl = batch.req_slots[k];
-            SchedReq *r = &reqs[sl];
-            uint32_t t0 = batch.req_tok_start[k], tc = batch.req_tok_count[k];
-            CHECK(tc > 0);
-            uint32_t start = (uint32_t)tok_meta[t0];
-            const uint32_t *st = r->tok_buf_ptr;
-            /* attention context: full layers see [0, start), SWA layers the last window */
-            for (uint32_t p = 0; p < start; p++) {
-                uint32_t pg = bt_full[sl * E_MAXP + (p >> 4)];
-                CHECK(pg < E_PAGES);
-                CHECK(edev_full[pg * 16 + (p & 15)] == eval_tok(st[p], p));
-                checked++;
-            }
-            uint32_t w0 = start > E_SWA_WIN ? ((start - E_SWA_WIN + 15) & ~15u) : 0;
-            for (uint32_t p = w0; p < start; p++) {
-                uint32_t pg = bt_swa[sl * E_MAXP + (p >> 4)];
-                if (pg >= E_PAGES) {           /* pre-existing serving-core issue (no guard without tier) */
-                    CHECK(!attach);
-                    e_swa_holes++;
-                    break;
-                }
-                CHECK(edev_swa[pg * 16 + (p & 15)] == eval_tok(st[p], p));
-            }
-            /* forward: write this step's tokens */
-            for (uint32_t j = 0; j < tc; j++) {
-                uint32_t p = (uint32_t)tok_meta[t0 + j];
-                CHECK((uint32_t)(tok_meta[t0 + j] >> 32) == sl);
-                uint32_t pf = bt_full[sl * E_MAXP + (p >> 4)], ps = bt_swa[sl * E_MAXP + (p >> 4)];
-                CHECK(pf < E_PAGES && ps < E_PAGES);
-                edev_full[pf * 16 + (p & 15)] = eval_tok(st[p], p);
-                edev_swa[ps * 16 + (p & 15)] = eval_tok(st[p], p);
-            }
-        }
-        for (uint32_t k = 0; k < nr; k++) {
-            uint32_t sl = batch.req_slots[k];
-            int32_t stt = sched_step_complete(&sch, sl, reqs[sl].state == REQ_STATE_DECODING ? 1 : 0, 0);
-            if (stt == (int32_t)REQ_STATE_FINISHED) {
-                for (uint32_t i = 0; i < E_NSESS; i++) if (sess[i].slot == (int32_t)sl) {
-                    sess[i].ctx = reqs[sl].seq_len; sess[i].slot = -1;
-                    sess[i].turns++; sess[i].think = 2 + rnd() % 40; e_turns++;
-                }
-                sched_reap_finished(&sch, sl);
-            }
-        }
-        if (attach && (step % 50) == 0) {
-            /* tree/tier invariants (request refs unknown here: skip the pool check) */
-            RadixTree *T = &tree; uint32_t hosts = 0;
-            for (uint32_t i = 0; i < T->max_nodes; i++) {
-                RadixNode *n = &T->nodes[i];
-                if (!(n->flags & RADIX_NODE_VALID)) continue;
-                if (n->flags & RADIX_NODE_HOST) { hosts++; CHECK(tier.slot_owner[n->host_slot] == i); }
-                else CHECK(n->pid_full != RADIX_NULL && full.ref_cnt[n->pid_full] > 0);
-            }
-            CHECK(tier.free_top + hosts == tier.n_slots);
+        if ((it & 255) == 0) {
+            assert(r.ht.entries == nlive);
+            for (uint32_t k = 0; k < nlive; k++) assert(host_tier_find(&r.ht, live[k]) == livepid[k]);
         }
     }
-    CHECK(checked > 0);
-    if (getenv("KVT_DEBUG"))
-        fprintf(stderr, "    page-outs with an SWA page: %llu / %llu (cancelled in-flush: %llu)\n", (unsigned long long)e_out_swa,
-                (unsigned long long)e_out_total, (unsigned long long)e_out_cancelled),
-        fprintf(stderr, "    idle steps %llu turns %llu waiting %u active %u decode %llu\n", (unsigned long long)e_idle,
-                (unsigned long long)e_turns, sch.n_waiting, sch.n_active, (unsigned long long)sch.stat_decode_toks);
-    e_idle = e_turns = 0;
-    if (getenv("KVT_DEBUG"))
-        fprintf(stderr, "    run(nslots=%u attach=%d): hits %llu/%llu prefill %llu commits %llu preempt %u | out %llu in %llu drops %llu adopts %llu refused %llu live %u free_full %u\n",
-                nslots, attach, (unsigned long long)sch.stat_radix_hits, (unsigned long long)prompt_toks,
-                (unsigned long long)sch.stat_prefill_toks, (unsigned long long)sch.stat_radix_commits, sch.n_preemptions,
-                (unsigned long long)tier.stat_pageouts, (unsigned long long)tier.stat_pageins,
-                (unsigned long long)tier.stat_host_drops, (unsigned long long)tier.stat_adopts,
-                (unsigned long long)tier.stat_xfer_full, tree.live_nodes, kv_pool_free_count(&full));
-    if (pageins_out) *pageins_out = tier.stat_pageins;
-    return (double)sch.stat_radix_hits / (double)prompt_toks;
+    host_rig_free(&r);
+    printf("  -> PASSED\n");
 }
 
-static void test_sched_agentic(void) {
-    uint64_t pi = 0;
-    e_swa_holes = 0;
-    double off = e_run(0, 0, 6000, NULL);
-    uint64_t holes = e_swa_holes;
-    double zero = e_run(0, 1, 6000, NULL);
-    double on = e_run(8192, 1, 6000, &pi);
-    printf("  [OK] scheduler-driven AgentX sessions, KV content verified every step:\n"
-           "       radix hit (prompt tokens): no tier %.1f%%, tier w/ 0 slots %.1f%%, host tier %.1f%% (page-ins %llu)\n",
-           100 * off, 100 * zero, 100 * on, (unsigned long long)pi);
-    printf("       baseline (no tier, no SWA guard): %llu request-steps attended an SWA page that was\n"
-           "       never kept (bt_swa = RADIX_NULL inside the window) -> pre-existing issue, see KV_TIER.md\n",
-           (unsigned long long)holes);
-    CHECK(on > zero);
+/*
+ * End to end with the real radix tree: insert a 12-page sequence, evict
+ * with demotion, copy fake HBM bytes to host, release HBM, then restore
+ * the run with host_tier_lookup_run and check bytes, tokens and order.
+ */
+static void test4_radix_demote_restore(void) {
+    printf("[TEST 4] radix_evict_lru_ex -> host tier -> lookup_run restore...\n");
+    const uint32_t N_HBM = 16, MAX_NODES = 64, HASH_CAP = 128, NP = 12;
+    uint8_t *fa = calloc(1, N_HBM * 6u), *ra = calloc(1, MAX_NODES * 132u + HASH_CAP * 16u);
+    uint8_t *hbm = calloc(N_HBM, PAGE_BYTES);
+    KvPool full;
+    RadixTree tree;
+    kv_pool_init(&full, N_HBM, fa);
+    assert(radix_init(&tree, MAX_NODES, HASH_CAP, ra, &full, NULL) == 0);
+
+    uint32_t toks[NP * PAGE_TOKS], pages[NP], swa[NP];
+    make_toks(toks, NP * PAGE_TOKS, 7);
+    for (uint32_t p = 0; p < NP; p++) {
+        pages[p] = (uint32_t)kv_pool_alloc(&full);
+        swa[p] = RADIX_NULL;
+        memset(hbm + (size_t)pages[p] * PAGE_BYTES, (int)(0x40 + p), PAGE_BYTES);
+    }
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, pages, swa) >= 0);
+    for (uint32_t p = 0; p < NP; p++) assert(kv_pool_release(&full, pages[p]) == 0);
+    assert(kv_pool_free_count(&full) == N_HBM - NP);
+
+    HostRig r;
+    host_rig_init(&r, 32, 64);
+
+    /* Ask for all 16 pages free: the whole chain is evicted leaf-first. */
+    RadixDemoteRec recs[16];
+    uint32_t n = 0;
+    uint32_t ev = radix_evict_lru_ex(&tree, N_HBM, 0, recs, 16, &n);
+    assert(ev == NP && n == NP);
+    /* references moved to us: nothing released yet */
+    assert(kv_pool_free_count(&full) == N_HBM - NP);
+    assert(tree.live_nodes == 0);
+
+    /* records are leaf-first: rec[0] is page NP-1 */
+    uint64_t h = RADIX_FNV_OFFSET, hashes[NP];
+    for (uint32_t p = 0; p < NP; p++) { h = radix_hash_block(h, toks + p * PAGE_TOKS); hashes[p] = h; }
+    for (uint32_t i = 0; i < NP; i++) {
+        uint32_t p = NP - 1 - i;
+        assert(recs[i].block_hash == hashes[p]);
+        assert(recs[i].pid_full == pages[p]);
+        assert(recs[i].pid_swa == RADIX_NULL);
+        assert(memcmp(recs[i].tok, toks + p * PAGE_TOKS, 64) == 0);
+    }
+
+    /* demote: put_begin, "D2H", put_end, release HBM */
+    for (uint32_t i = 0; i < n; i++) {
+        int32_t hp = host_tier_put_begin(&r.ht, recs[i].block_hash, recs[i].tok);
+        assert(hp >= 0);
+        memcpy(host_tier_page_ptr(&r.ht, (uint32_t)hp), hbm + (size_t)recs[i].pid_full * PAGE_BYTES, PAGE_BYTES);
+        host_tier_put_end(&r.ht, (uint32_t)hp);
+        assert(kv_pool_release(&full, recs[i].pid_full) == 1);
+    }
+    assert(kv_pool_free_count(&full) == N_HBM);
+    assert(r.ht.entries == NP && r.ht.lru_count == NP);
+
+    /* HBM has nothing: radix match is 0, host run covers all 12 pages */
+    uint32_t last = RADIX_NULL;
+    assert(radix_match_prefix(&tree, toks, NP * PAGE_TOKS, NULL, NULL, &last) == 0);
+    uint32_t hp[NP];
+    uint32_t run = host_tier_lookup_run(&r.ht, RADIX_FNV_OFFSET, toks, NP, hp);
+    assert(run == NP);
+    assert(r.ht.lru_count == 0);              /* all pinned during restore */
+    for (uint32_t p = 0; p < NP; p++) {
+        const uint8_t *src = host_tier_page_ptr(&r.ht, hp[p]);
+        for (uint32_t b = 0; b < PAGE_BYTES; b++) assert(src[b] == (uint8_t)(0x40 + p));
+    }
+    /* pinned pages survive an eviction request */
+    assert(host_tier_evict(&r.ht, 32) == 0);
+    assert(r.ht.entries == NP);
+
+    /* restore into fresh HBM pages and re-insert (radix_insert_resume path in the engine) */
+    uint32_t np2[NP];
+    for (uint32_t p = 0; p < NP; p++) {
+        np2[p] = (uint32_t)kv_pool_alloc(&full);
+        memcpy(hbm + (size_t)np2[p] * PAGE_BYTES, host_tier_page_ptr(&r.ht, hp[p]), PAGE_BYTES);
+    }
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, np2, swa) >= 0);
+    for (uint32_t p = 0; p < NP; p++) assert(kv_pool_release(&full, np2[p]) == 0);
+    host_tier_unpin(&r.ht, hp, NP);
+    uint32_t order[NP];
+    assert(lru_walk(&r.ht, order, NP) == NP);
+    assert(order[0] == hp[0] && order[NP - 1] == hp[NP - 1]);   /* ancestors MRU */
+    uint32_t outf[NP];
+    assert(radix_match_prefix(&tree, toks, NP * PAGE_TOKS, outf, NULL, &last) == NP);
+    for (uint32_t p = 0; p < NP; p++) assert(outf[p] == np2[p]);
+
+    /* lookup that continues past an HBM prefix: parent = last HBM node hash */
+    uint32_t run2 = host_tier_lookup_run(&r.ht, hashes[5], toks + 6 * PAGE_TOKS, NP - 6, hp);
+    assert(run2 == NP - 6);
+    host_tier_unpin(&r.ht, hp, run2);
+
+    /* a different suffix stops the run at the first differing page */
+    uint32_t alt[NP * PAGE_TOKS];
+    memcpy(alt, toks, sizeof(alt));
+    alt[8 * PAGE_TOKS + 3] ^= 0x55u;
+    uint32_t run3 = host_tier_lookup_run(&r.ht, RADIX_FNV_OFFSET, alt, NP, hp);
+    assert(run3 == 8);
+    host_tier_unpin(&r.ht, hp, run3);
+
+    /* stored-token check: corrupt page 4's stored tokens -> run stops at 4 */
+    int32_t p4 = host_tier_find(&r.ht, hashes[4]);
+    assert(p4 >= 0);
+    r.ht.toks[(size_t)p4 * 16u + 0] ^= 1u;
+    uint32_t run4 = host_tier_lookup_run(&r.ht, RADIX_FNV_OFFSET, toks, NP, hp);
+    assert(run4 == 4);
+    host_tier_unpin(&r.ht, hp, run4);
+    r.ht.toks[(size_t)p4 * 16u + 0] ^= 1u;
+
+    /* plain radix_evict_lru (no out list) still releases pages itself */
+    uint32_t ev2 = radix_evict_lru(&tree, N_HBM, 0);
+    assert(ev2 == NP && kv_pool_free_count(&full) == N_HBM);
+
+    host_rig_free(&r);
+    free(fa); free(ra); free(hbm);
+    printf("  -> PASSED\n");
+}
+
+/* out_cap smaller than the eviction: the rest are released normally. */
+static void test5_out_cap_overflow(void) {
+    printf("[TEST 5] radix_evict_lru_ex with out_cap < evictions...\n");
+    const uint32_t N_HBM = 16, NP = 10;
+    uint8_t *fa = calloc(1, N_HBM * 6u), *ra = calloc(1, 64u * 132u + 128u * 16u);
+    KvPool full;
+    RadixTree tree;
+    kv_pool_init(&full, N_HBM, fa);
+    assert(radix_init(&tree, 64, 128, ra, &full, NULL) == 0);
+    uint32_t toks[NP * PAGE_TOKS], pages[NP], swa[NP];
+    make_toks(toks, NP * PAGE_TOKS, 3);
+    for (uint32_t p = 0; p < NP; p++) { pages[p] = (uint32_t)kv_pool_alloc(&full); swa[p] = RADIX_NULL; }
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, pages, swa) >= 0);
+    for (uint32_t p = 0; p < NP; p++) kv_pool_release(&full, pages[p]);
+
+    RadixDemoteRec recs[3];
+    uint32_t n = 99;
+    /* need 6 + 3 pending...: free=6, need 12 -> evict until free+pending >= 12 */
+    /* a full list stops the eviction: no page is released without a record */
+    uint32_t ev = radix_evict_lru_ex(&tree, 12, 0, recs, 3, &n);
+    assert(n == 3);
+    assert(ev == 3);
+    assert(kv_pool_free_count(&full) == 6);
+    for (uint32_t i = 0; i < n; i++) kv_pool_release(&full, recs[i].pid_full);
+    assert(kv_pool_free_count(&full) == 9);
+    /* the caller drains and calls again for the rest */
+    ev = radix_evict_lru_ex(&tree, 12, 0, recs, 3, &n);
+    assert(n == 3 && ev == 3);
+    for (uint32_t i = 0; i < n; i++) kv_pool_release(&full, recs[i].pid_full);
+    assert(kv_pool_free_count(&full) == 12);
+    assert(tree.live_nodes == NP - 6);
+    /* demoted deepest first: records are the leaf-most pages */
+    ev = radix_evict_lru_ex(&tree, 12, 0, recs, 3, &n);
+    assert(n == 0 && ev == 0);
+    free(fa); free(ra);
+    printf("  -> PASSED\n");
+}
+
+/* page pin count, read from HostPageMeta */
+static uint32_t page_pin(const HostTier *ht, uint32_t pid) {
+    return ((const uint32_t *)((const uint8_t *)ht->meta + (size_t)pid * 32u))[4];
+}
+
+/*
+ * Planner sweep. NP pages (+extra tokens). Pages [0, hbm) are in the radix
+ * tree, each with or without a live SWA page. Host full pages and host SWA
+ * pages exist at random, some still WRITING (invisible). A C oracle of the
+ * spec gives the expected plan. For exact plans, the restore is applied with
+ * radix_insert and radix_match_prefix must then return exactly k.
+ */
+#define SW_NP 24u
+static uint64_t sw_rng;
+static uint32_t sw_rand(uint32_t n) {
+    sw_rng ^= sw_rng << 13; sw_rng ^= sw_rng >> 7; sw_rng ^= sw_rng << 17;
+    return (uint32_t)(sw_rng % n);
+}
+
+typedef struct {
+    uint32_t hbm, extra_tok, min_load, approx;
+    uint8_t hbm_swa[SW_NP], hfull[SW_NP], hswa[SW_NP];   /* 0 none, 1 READY, 2 WRITING */
+} SweepCase;
+
+static int sw_ok(const SweepCase *c, uint32_t W, uint32_t p) {
+    return (p < W && c->hbm_swa[p]) || c->hswa[p] == 1;
+}
+static uint32_t sw_exact_le(const SweepCase *c, uint32_t W, uint32_t L) {
+    for (;; L--) {
+        uint32_t lo = L > WIN_PAGES ? L - WIN_PAGES : 0, p;
+        for (p = lo; p < L && sw_ok(c, W, p); p++) {}
+        if (p == L) return L;               /* L = 0 always returns */
+    }
+}
+
+static uint32_t sw_counts[4];
+
+static void run_sweep_case(const SweepCase *c) {
+    const uint32_t N_HBM = 96;
+    uint8_t *fa = calloc(1, N_HBM * 6u), *sa = calloc(1, N_HBM * 6u);
+    uint8_t *ra = calloc(1, 128u * 132u + 256u * 16u);
+    KvPool full, swap;
+    RadixTree tree;
+    kv_pool_init(&full, N_HBM, fa);
+    kv_pool_init(&swap, N_HBM, sa);
+    assert(radix_init(&tree, 128, 256, ra, &full, &swap) == 0);
+    uint32_t ntok = SW_NP * PAGE_TOKS + c->extra_tok;
+    uint32_t toks[SW_NP * PAGE_TOKS + 8], fp[SW_NP], spg[SW_NP];
+    make_toks(toks, ntok, 17);
+    uint64_t h = RADIX_FNV_OFFSET, hashes[SW_NP];
+    for (uint32_t p = 0; p < SW_NP; p++) { h = radix_hash_block(h, toks + p * PAGE_TOKS); hashes[p] = h; }
+    if (c->hbm) {
+        for (uint32_t p = 0; p < c->hbm; p++) {
+            fp[p] = (uint32_t)kv_pool_alloc(&full);
+            spg[p] = c->hbm_swa[p] ? (uint32_t)kv_pool_alloc(&swap) : RADIX_NULL;
+        }
+        assert(radix_insert(&tree, toks, c->hbm * PAGE_TOKS, fp, spg) >= 0);
+        for (uint32_t p = 0; p < c->hbm; p++) {
+            kv_pool_release(&full, fp[p]);
+            if (spg[p] != RADIX_NULL) kv_pool_release(&swap, spg[p]);
+        }
+    }
+    HostRig hf, hs;
+    host_rig_init(&hf, 64, 128);
+    host_rig_init(&hs, 64, 128);
+    int32_t hfp[SW_NP], hsp[SW_NP];
+    uint32_t ready_f = 0, ready_s = 0;
+    for (uint32_t p = 0; p < SW_NP; p++) {
+        hfp[p] = hsp[p] = -1;
+        if (c->hfull[p]) {
+            hfp[p] = host_tier_put_begin(&hf.ht, hashes[p], toks + p * PAGE_TOKS);
+            assert(hfp[p] >= 0);
+            if (c->hfull[p] == 1) { host_tier_put_end(&hf.ht, (uint32_t)hfp[p]); ready_f++; }
+        }
+        if (c->hswa[p]) {
+            hsp[p] = host_tier_put_begin(&hs.ht, hashes[p], toks + p * PAGE_TOKS);
+            assert(hsp[p] >= 0);
+            if (c->hswa[p] == 1) { host_tier_put_end(&hs.ht, (uint32_t)hsp[p]); ready_s++; }
+        }
+    }
+
+    /* ---- oracle ---- */
+    uint32_t nfull = (ntok - 1) / PAGE_TOKS;
+    uint32_t W = c->hbm < nfull ? c->hbm : nfull, r = 0;
+    while (W + r < nfull && c->hfull[W + r] == 1) r++;
+    uint32_t T = W + r, best = sw_exact_le(c, W, T), approx = 0;
+    if (c->approx && T > c->approx && best < T - c->approx) { best = T - c->approx; approx = 1; }
+    if (best > W && (best - W) * PAGE_TOKS < c->min_load) {
+        uint32_t alt = sw_exact_le(c, W, W);
+        if ((best - alt) * PAGE_TOKS <= c->min_load) { best = alt; approx = 0; }
+    }
+    uint32_t k = best, host_pages = k > W ? k - W : 0;
+
+    /* ---- planner ---- */
+    uint32_t nodes[SW_NP], pids[SW_NP];
+    uint64_t scratch[SW_NP];
+    int32_t src[WIN_PAGES];
+    uint32_t hbm_ref[WIN_PAGES];
+    OffloadPlanReq req = {&tree, &hf.ht, &hs.ht, toks, nodes, pids, scratch,
+                          ntok, c->min_load, c->approx, 0, src, hbm_ref};
+    OffloadPlan plan;
+    memset(&plan, 0xAB, sizeof(plan));
+    uint32_t got = kv_offload_plan_restore(&req, &plan);
+    if (got != k || plan.approx != approx || plan.host_pages != host_pages || plan.walk_pages != W) {
+        fprintf(stderr, "sweep: hbm=%u extra=%u min_load=%u w=%u -> k=%u approx=%u host=%u W=%u"
+                " (want %u %u %u %u)\n", c->hbm, c->extra_tok, c->min_load, c->approx, got,
+                plan.approx, plan.host_pages, plan.walk_pages, k, approx, host_pages, W);
+        assert(0);
+    }
+    sw_counts[k == 0 ? 0 : approx ? 3 : host_pages ? 2 : 1]++;
+    assert(plan.resume_pages == k && plan.replay_from_tok == k * PAGE_TOKS && plan.n_tokens == ntok);
+    assert(plan.reuse_hbm_pages == (W < k ? W : k));
+    uint32_t swn = k < WIN_PAGES ? k : WIN_PAGES;
+    assert(plan.swa_n == swn && plan.win_first == k - swn);
+    if (plan.reuse_hbm_pages) {
+        uint32_t lastp = plan.reuse_hbm_pages - 1;
+        const uint8_t *nd = (const uint8_t *)tree.nodes + (size_t)plan.last_node * 64u;
+        assert(*(const uint64_t *)nd == hashes[lastp]);
+    } else {
+        assert(plan.last_node == RADIX_NULL);
+    }
+    for (uint32_t i = 0; i < host_pages; i++) {
+        assert(pids[i] == (uint32_t)hfp[W + i] && page_pin(&hf.ht, pids[i]) == 1);
+    }
+    assert(hf.ht.lru_count == ready_f - host_pages);
+    uint32_t swa_pinned = 0;
+    for (uint32_t i = 0; i < WIN_PAGES; i++) {
+        if (i >= swn) { assert(src[i] == PLAN_SWA_NONE); continue; }
+        uint32_t p = plan.win_first + i;
+        int32_t want = (p < W && c->hbm_swa[p]) ? PLAN_SWA_HBM
+                     : c->hswa[p] == 1 ? hsp[p] : PLAN_SWA_NONE;
+        assert(src[i] == want);
+        if (!approx) assert(want != PLAN_SWA_NONE);
+        if (want >= 0) { assert(page_pin(&hs.ht, (uint32_t)want) == 1); swa_pinned++; }
+        if (want == PLAN_SWA_HBM) {
+            /* the plan holds its own reference to the node's live SWA page */
+            uint32_t pid = tree.nodes[nodes[p]].pid_swa;
+            assert(hbm_ref[i] == pid && swap.ref_cnt[pid] == 2);
+        } else {
+            assert(hbm_ref[i] == RADIX_NULL);
+        }
+    }
+    for (uint32_t i = swn; i < WIN_PAGES; i++) assert(hbm_ref[i] == RADIX_NULL);
+    assert(hs.ht.lru_count == ready_s - swa_pinned);
+
+    /* another request trims SWA on the pinned path while the
+     * restore copies. The plan's own SWA references survive the trim. */
+    if (plan.reuse_hbm_pages && sw_rand(2)) radix_swa_trim(&tree, plan.last_node, 0);
+
+    /* ---- apply the restore (as restore_finish does); the radix hit must
+     * then be exactly k ---- */
+    if (k) {
+        uint32_t nf[SW_NP], ns[SW_NP];
+        for (uint32_t p = 0; p < k; p++) {
+            nf[p] = p < W ? RADIX_NULL : (uint32_t)kv_pool_alloc(&full);
+            ns[p] = RADIX_NULL;
+            if (p >= plan.win_first && src[p - plan.win_first] >= 0) ns[p] = (uint32_t)kv_pool_alloc(&swap);
+            if (p >= plan.win_first && src[p - plan.win_first] == PLAN_SWA_HBM) ns[p] = hbm_ref[p - plan.win_first];
+        }
+        assert(radix_insert(&tree, toks, k * PAGE_TOKS, nf, ns) >= 0);
+        for (uint32_t p = 0; p < k; p++) {
+            if (nf[p] != RADIX_NULL) kv_pool_release(&full, nf[p]);
+            if (ns[p] != RADIX_NULL && src[p - plan.win_first] >= 0) kv_pool_release(&swap, ns[p]);
+        }
+    }
+    uint32_t last = RADIX_NULL;
+    uint32_t m = radix_match_prefix(&tree, toks, nfull * PAGE_TOKS, NULL, NULL, &last);
+    if (approx) assert(m < k); else assert(m == k);
+
+    /* the plan pinned the HBM path [0, min(W, k)): nothing there can be evicted */
+    if (plan.reuse_hbm_pages) {
+        uint32_t live = tree.live_nodes;
+        radix_evict_lru(&tree, N_HBM, 0);
+        assert(radix_match_walk(&tree, toks, plan.reuse_hbm_pages, nodes) == plan.reuse_hbm_pages);
+        (void)live;
+    }
+    kv_offload_plan_release(&req, &plan);
+    assert(hf.ht.lru_count == ready_f && hs.ht.lru_count == ready_s);
+    /* after release the whole tree is evictable again */
+    radix_evict_lru(&tree, N_HBM, N_HBM);
+    assert(tree.live_nodes == 0);
+    host_rig_free(&hf); host_rig_free(&hs);
+    free(fa); free(sa); free(ra);
+}
+
+static void sweep_fill(SweepCase *c, uint32_t pswa, uint32_t phf, uint32_t phs) {
+    static const uint32_t ml[] = {0, 64, 160, 8192};
+    static const uint32_t ap[] = {0, 0, 3, 8, 30};
+    static const uint32_t ex[] = {0, 1, 5};
+    c->hbm = sw_rand(SW_NP + 1);
+    c->extra_tok = ex[sw_rand(3)];
+    c->min_load = ml[sw_rand(4)];
+    c->approx = ap[sw_rand(5)];
+    uint32_t gap = sw_rand(4) ? SW_NP : c->hbm + sw_rand(SW_NP + 1 - c->hbm);
+    for (uint32_t p = 0; p < SW_NP; p++) {
+        c->hbm_swa[p] = p < c->hbm && sw_rand(100) < pswa;
+        c->hfull[p] = (p >= c->hbm || sw_rand(4) == 0) && p != gap && sw_rand(100) < phf
+                    ? (sw_rand(16) ? 1 : 2) : 0;
+        c->hswa[p] = sw_rand(100) < phs ? (sw_rand(16) ? 1 : 2) : 0;
+    }
+}
+
+static void test6_restore_planner(void) {
+    printf("[TEST 6] kv_offload_plan_restore sweep vs oracle (window %u pages)...\n", WIN_PAGES);
+    /* named cases from the red team */
+    SweepCase c;
+    memset(&c, 0, sizeof(c));
+    /* deep HBM image, short host part, only a far exact point below:
+     * the rewind is bounded by min_load, so the host part is loaded */
+    c.hbm = 16; c.min_load = 64; c.extra_tok = 1;
+    for (uint32_t p = 0; p < 16; p++) c.hbm_swa[p] = p < 1;
+    for (uint32_t p = 16; p < SW_NP; p++) { c.hfull[p] = 1; c.hswa[p] = p >= 16; }
+    run_sweep_case(&c);
+    /* exact point in range must beat approx at the same depth */
+    memset(&c, 0, sizeof(c));
+    c.hbm = 1; c.hbm_swa[0] = 1; c.approx = 8; c.min_load = 8192; c.extra_tok = 1;
+    for (uint32_t p = 1; p < SW_NP; p++) c.hfull[p] = 1;
+    for (uint32_t p = 0; p < 4; p++) c.hswa[p] = 1;
+    run_sweep_case(&c);
+    /* random sweep at several densities */
+    static const uint32_t dens[][3] = {{100, 100, 100}, {90, 95, 60}, {60, 90, 30}, {30, 80, 10}, {0, 70, 50}};
+    sw_rng = 0x9E3779B97F4A7C15ULL;
+    uint32_t n = 0;
+    for (uint32_t d = 0; d < 5; d++)
+        for (uint32_t i = 0; i < 4000; i++, n++) {
+            sweep_fill(&c, dens[d][0], dens[d][1], dens[d][2]);
+            run_sweep_case(&c);
+        }
+    printf("  -> PASSED (%u random + 2 named; cold %u, hbm-only %u, host %u, approx %u)\n",
+           n, sw_counts[0], sw_counts[1], sw_counts[2], sw_counts[3]);
+    assert(sw_counts[0] && sw_counts[1] && sw_counts[2] && sw_counts[3]);
+}
+
+/* SWA hand-off: shared pages are demoted but not counted
+ * as pending; live SWA pages are handed off with their full page. */
+static void test8_demote_shared_and_swa(void) {
+    printf("[TEST 8] radix_evict_lru_ex: shared pages, SWA hand-off, bad hashes...\n");
+    const uint32_t N = 16, NP = 4;
+    uint8_t *fa = calloc(1, N * 6u), *sa = calloc(1, N * 6u), *ra = calloc(1, 64u * 132u + 128u * 16u);
+    KvPool full, swap;
+    RadixTree tree;
+    kv_pool_init(&full, N, fa);
+    kv_pool_init(&swap, N, sa);
+    assert(radix_init(&tree, 64, 128, ra, &full, &swap) == 0);
+    uint32_t toks[NP * PAGE_TOKS], fp[NP], spg[NP];
+    make_toks(toks, NP * PAGE_TOKS, 29);
+    for (uint32_t p = 0; p < NP; p++) { fp[p] = (uint32_t)kv_pool_alloc(&full); spg[p] = (uint32_t)kv_pool_alloc(&swap); }
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, fp, spg) >= 0);
+    /* pages 2 and 3 stay referenced by a live request (refcount 2) */
+    for (uint32_t p = 0; p < 2; p++) { kv_pool_release(&full, fp[p]); kv_pool_release(&swap, spg[p]); }
+    assert(kv_pool_free_count(&full) == N - NP);
+    RadixDemoteRec recs[8];
+    uint32_t n = 0;
+    /* need 2 more free full pages: 3 and 2 free nothing, so 1 and 0 go too */
+    uint32_t ev = radix_evict_lru_ex(&tree, N - NP + 2, 0, recs, 8, &n);
+    assert(ev == NP && n == NP);
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t p = NP - 1 - i;
+        assert(recs[i].pid_full == fp[p] && recs[i].pid_swa == spg[p]);
+    }
+    assert(kv_pool_free_count(&swap) == N - NP);    /* SWA handed off, not released */
+    for (uint32_t i = 0; i < n; i++) { kv_pool_release(&full, recs[i].pid_full); kv_pool_release(&swap, recs[i].pid_swa); }
+    assert(kv_pool_free_count(&full) == N - 2 && kv_pool_free_count(&swap) == N - 2);
+    /* reserved hashes and a NULL token pointer are refused */
+    HostRig r;
+    host_rig_init(&r, 4, 8);
+    assert(host_tier_put_begin(&r.ht, 0, toks) == -1);
+    assert(host_tier_put_begin(&r.ht, 1, toks) == -1);
+    assert(host_tier_put_begin(&r.ht, 12345, NULL) == -1);
+    assert(r.ht.entries == 0 && r.ht.stat_evictions == 0);
+    /* radix_match_walk ignores SWA state and does not touch stats */
+    uint32_t fp2[NP], sp2[NP], nodes[NP];
+    for (uint32_t p = 0; p < NP; p++) { fp2[p] = (uint32_t)kv_pool_alloc(&full); sp2[p] = RADIX_NULL; }
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, fp2, sp2) >= 0);
+    uint64_t lookups = tree.stat_lookups;
+    assert(radix_match_walk(&tree, toks, NP, nodes) == NP);
+    assert(tree.stat_lookups == lookups);
+    uint32_t last;
+    assert(radix_match_prefix(&tree, toks, NP * PAGE_TOKS, NULL, NULL, &last) == 0);  /* no live SWA */
+    host_rig_free(&r);
+    free(fa); free(sa); free(ra);
+    printf("  -> PASSED\n");
+}
+
+/* WRITING pages are invisible; abort/put_end/unpin act only on the right state */
+static void test7_writing_vs_ready(void) {
+    printf("[TEST 7] WRITING vs READY page states...\n");
+    HostRig r;
+    host_rig_init(&r, 8, 16);
+    uint32_t toks[2 * PAGE_TOKS];
+    make_toks(toks, 2 * PAGE_TOKS, 5);
+    uint64_t h0 = radix_hash_block(RADIX_FNV_OFFSET, toks);
+    uint64_t h1 = radix_hash_block(h0, toks + PAGE_TOKS);
+    int32_t p0 = host_tier_put_begin(&r.ht, h0, toks);
+    int32_t p1 = host_tier_put_begin(&r.ht, h1, toks + PAGE_TOKS);
+    assert(p0 >= 0 && p1 >= 0);
+    uint32_t out[2];
+    /* both WRITING: invisible to find, lookup, pin; dup still suppressed */
+    assert(host_tier_find(&r.ht, h0) == -1);
+    assert(host_tier_lookup_run(&r.ht, RADIX_FNV_OFFSET, toks, 2, out) == 0);
+    assert(host_tier_put_begin(&r.ht, h0, toks) == -2);
+    host_tier_pin(&r.ht, (uint32_t)p0);
+    assert(page_pin(&r.ht, (uint32_t)p0) == 1);              /* writer pin only */
+    host_tier_unpin(&r.ht, (const uint32_t *)&p0, 1);        /* reader unpin ignores WRITING */
+    assert(page_pin(&r.ht, (uint32_t)p0) == 1);
+    /* p0 READY, p1 still WRITING: the run stops at p1 */
+    host_tier_put_end(&r.ht, (uint32_t)p0);
+    assert(host_tier_find(&r.ht, h0) == p0 && page_pin(&r.ht, (uint32_t)p0) == 0);
+    assert(host_tier_lookup_run(&r.ht, RADIX_FNV_OFFSET, toks, 2, out) == 1 && out[0] == (uint32_t)p0);
+    /* a second put_end on a READY page must not steal the reader's pin */
+    host_tier_put_end(&r.ht, (uint32_t)p0);
+    assert(page_pin(&r.ht, (uint32_t)p0) == 1);
+    /* abort on a READY (pinned) page is a no-op */
+    host_tier_put_abort(&r.ht, (uint32_t)p0);
+    assert(host_tier_find(&r.ht, h0) == p0);
+    /* abort the WRITING page: removed, pool page returned */
+    uint32_t free_before = kv_pool_free_count(&r.pool);
+    host_tier_put_abort(&r.ht, (uint32_t)p1);
+    assert(kv_pool_free_count(&r.pool) == free_before + 1);
+    assert(host_tier_put_begin(&r.ht, h1, toks + PAGE_TOKS) >= 0);   /* hash reusable */
+    /* drop refuses a pinned page and a WRITING page */
+    assert(host_tier_drop(&r.ht, (uint32_t)p0) == -1);
+    /* pinned reader page survives eviction, then unpins into the LRU */
+    assert(host_tier_evict(&r.ht, 8) == 0);
+    host_tier_unpin(&r.ht, out, 1);
+    assert(page_pin(&r.ht, (uint32_t)p0) == 0 && r.ht.lru_count == 1);
+    assert(host_tier_drop(&r.ht, (uint32_t)p0) == 0 && host_tier_find(&r.ht, h0) == -1);
+    assert(r.ht.lru_count == 0);
+    host_rig_free(&r);
+    printf("  -> PASSED\n");
+}
+
+/* injected state mismatches must not give an exact plan */
+static void test9_state_mismatch(void) {
+    printf("[TEST 9] node without a full page; stale tokens on a host SWA page...\n");
+    const uint32_t NP = 12, N_HBM = 64;
+    uint8_t *fa = calloc(1, N_HBM * 6u), *sa = calloc(1, N_HBM * 6u);
+    uint8_t *ra = calloc(1, 64u * 132u + 128u * 16u);
+    KvPool full, swap;
+    RadixTree tree;
+    kv_pool_init(&full, N_HBM, fa);
+    kv_pool_init(&swap, N_HBM, sa);
+    assert(radix_init(&tree, 64, 128, ra, &full, &swap) == 0);
+    HostRig hf, hs;
+    host_rig_init(&hf, 32, 64);
+    host_rig_init(&hs, 32, 64);
+    uint32_t toks[NP * PAGE_TOKS + 1], nf[NP], ns[NP], nodes[NP], pids[NP], hbm_ref[WIN_PAGES];
+    uint64_t scratch[NP];
+    int32_t src[WIN_PAGES];
+    make_toks(toks, NP * PAGE_TOKS + 1, 41);
+    /* (1) page 2 inserted without a full page, every SWA page live */
+    for (uint32_t p = 0; p < NP; p++) {
+        nf[p] = p == 2 ? RADIX_NULL : (uint32_t)kv_pool_alloc(&full);
+        ns[p] = (uint32_t)kv_pool_alloc(&swap);
+    }
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, nf, ns) >= 0);
+    assert(radix_match_prefix(&tree, toks, NP * PAGE_TOKS, NULL, NULL, NULL) == 2);
+    assert(radix_match_walk(&tree, toks, NP, nodes) == 2);
+    OffloadPlanReq req = {&tree, &hf.ht, &hs.ht, toks, nodes, pids, scratch,
+                          NP * PAGE_TOKS + 1, 0, 0, 0, src, hbm_ref};
+    OffloadPlan plan;
+    assert(kv_offload_plan_restore(&req, &plan) == 2 && plan.walk_pages == 2);
+    kv_offload_plan_release(&req, &plan);
+    /* a restore that supplies the page refills the node; the hit is whole */
+    uint32_t fill[NP], none[NP];
+    for (uint32_t p = 0; p < NP; p++) { fill[p] = RADIX_NULL; none[p] = RADIX_NULL; }
+    fill[2] = (uint32_t)kv_pool_alloc(&full);
+    assert(radix_insert(&tree, toks, NP * PAGE_TOKS, fill, none) >= 0);
+    kv_pool_release(&full, fill[2]);
+    assert(full.ref_cnt[fill[2]] == 1);
+    assert(radix_match_prefix(&tree, toks, NP * PAGE_TOKS, NULL, NULL, NULL) == NP);
+    for (uint32_t p = 0; p < NP; p++) {
+        if (nf[p] != RADIX_NULL) kv_pool_release(&full, nf[p]);
+        kv_pool_release(&swap, ns[p]);
+    }
+    radix_evict_lru(&tree, N_HBM, N_HBM);
+    assert(tree.live_nodes == 0);
+
+    /* (2) everything on the host; the last window page's host SWA copy has
+     * the right key but stale tokens */
+    uint64_t h = RADIX_FNV_OFFSET;
+    for (uint32_t p = 0; p < NP; p++) {
+        h = radix_hash_block(h, toks + p * PAGE_TOKS);
+        int32_t a = host_tier_put_begin(&hf.ht, h, toks + p * PAGE_TOKS);
+        assert(a >= 0);
+        host_tier_put_end(&hf.ht, (uint32_t)a);
+        uint32_t bad[16];
+        memcpy(bad, toks + p * PAGE_TOKS, sizeof(bad));
+        if (p == NP - 1) bad[7] ^= 1;
+        a = host_tier_put_begin(&hs.ht, h, bad);
+        assert(a >= 0);
+        host_tier_put_end(&hs.ht, (uint32_t)a);
+    }
+    uint32_t k = kv_offload_plan_restore(&req, &plan);
+    assert(k < NP && plan.approx == 0);
+    for (uint32_t i = 0; i < plan.swa_n; i++) assert(src[i] >= 0);
+    kv_offload_plan_release(&req, &plan);
+    assert(hf.ht.lru_count == NP && hs.ht.lru_count == NP);
+    host_rig_free(&hf); host_rig_free(&hs);
+    free(fa); free(sa); free(ra);
+    printf("  -> PASSED (k=%u of %u)\n", k, NP);
 }
 
 int main(void) {
-    printf("test_kv_host_tier (PLASM_KV_HOST_TIER)\n");
-    test_basic_cycle();
-    test_branch_partial();
-    test_host_exhaustion();
-    test_refcounts_pins();
-    test_partial_device_pool();
-    test_adopt();
-    test_node_reclaim();
-    test_detached();
-    test_soak();
-    test_sched_agentic();
+    test1_init_args();
+    test2_put_find_lru_evict();
+    test3_map_churn();
+    test4_radix_demote_restore();
+    test5_out_cap_overflow();
+    test6_restore_planner();
+    test7_writing_vs_ready();
+    test9_state_mismatch();
+    test8_demote_shared_and_swa();
     printf("ALL KV HOST TIER TESTS PASSED\n");
     return 0;
 }

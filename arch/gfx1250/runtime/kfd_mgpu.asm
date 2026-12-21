@@ -105,6 +105,9 @@ default rel
 %define AMD_SIG_START_TS        0x20                    ; u64 dispatch start (profiling queues)
 %define AMD_SIG_END_TS          0x28                    ; u64 dispatch end
 %define AMDKFD_IOC_GET_CLOCK_COUNTERS 0xc0284b05        ; _IOWR('K', 0x05, 40 B)
+%define KFD_MEM_CONTIGUOUS      0x00800000              ; KFD_IOC_ALLOC_MEM_FLAGS_CONTIGUOUS (1 << 23)
+%define VRAM_CONTIG_MIN         0x00200000              ; 2 MiB
+%define VRAM_CONTIG_MAX         0x20000000              ; 512 MiB (excludes 3 GiB ws & 124 GiB KV)
 
 ; Per-GPU state record (256 bytes per GPU)
 struc GpuCtx
@@ -191,9 +194,12 @@ m_sysfs_buf:        resb 2048
 m_render_path:      resb 32
 m_ioc_buf:          resb 128
 alignb 64
-g_desc_cache:       resq (1024 * 2)     ; Host cache: {desc_va, (priv<<32)|group} to avoid VRAM MMIO reads
+g_desc_cache:       resq (MGPU_MAX_GPUS * 1024 * 2)     ; Host cache: {desc_va, (priv<<32)|group} to avoid VRAM MMIO reads
 kp_want:            resd 1              ; prof_init said profiling is requested
 kp_qprop:           resd 1              ; set ENABLE_PROFILING in amd_queue_t (default 1)
+g_va_2m:            resd 1              ; 1 by default (0 if PLASM_VA_2M=0)
+g_va_log:           resd 1              ; 1 if PLASM_VA_2M is present in env (log >=2 MiB VRAM allocs)
+g_vram_contig:      resd 1              ; 1 by default (0 if PLASM_VRAM_CONTIG=0)
 kp_sig_bases:       resq MGPU_MAX_GPUS  ; per-GPU VRAM signal rings (default)
 alignb 8
 kp_clk_args:        resq 5              ; kfd_ioctl_get_clock_counters_args
@@ -235,6 +241,10 @@ kp_backend:                             ; ProfBackend (plasm_prof.inc)
 kp_backend_name:    db 'gfx1250-kfd-aql',0
 kp_env_sig:         db 'PLASM_KPROF_SIG=',0
 kp_env_qprop:       db 'PLASM_KPROF_QPROP=',0
+env_va_2m:          db 'PLASM_VA_2M=',0
+env_vram_contig:    db 'PLASM_VRAM_CONTIG=',0
+msg_vram_contig:    db '[VRAM_CONTIG] enabled=1 range=2M..512M',10
+msg_vram_contig_len equ ($ - msg_vram_contig)
 kp_n_ib_copy:       db 'ib_copy',0
 kp_n_kick:          db 'doorbell',0
 kp_n_wait:          db 'sync_wait',0
@@ -265,6 +275,7 @@ global kfd_mgpu_stamp_init
 global kfd_mgpu_stamp_set_kernel
 global kfd_mgpu_stamp_arm
 global kfd_mgpu_stamp_disarm
+global g_vram_contig
 
 m_parse_u32:
     xor eax,eax
@@ -381,7 +392,27 @@ m_alloc_one:
     mov eax,SYS_ioctl
     syscall
     test rax,rax
+    jns .alloc_ok
+    test r14d,KFD_MEM_CONTIGUOUS
+    jz .err
+    and r14d,~KFD_MEM_CONTIGUOUS
+    lea rdi,[m_ioc_buf]
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+    lea rdx,[m_ioc_buf]
+    mov [rdx+0],r12
+    mov [rdx+8],r13
+    mov eax,[rbp + GpuCtx.gpu_id]
+    mov [rdx+32],eax
+    mov [rdx+36],r14d
+    mov edi,[g_fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
     js .err
+.alloc_ok:
 
     lea rdx,[m_ioc_buf]
     mov rax,[rdx+16]
@@ -463,11 +494,41 @@ kfd_mgpu_init:
     jne .kp_opts_done
     mov dword [kp_qprop],0
 .kp_opts_done:
+    mov dword [g_va_2m],1
+    mov dword [g_va_log],0
+    lea rsi,[env_va_2m]
+    call pp_env_find
+    test rax,rax
+    jz .va2m_done
+    mov dword [g_va_log],1
+    cmp byte [rax],'0'
+    jne .va2m_done
+    mov dword [g_va_2m],0
+.va2m_done:
+    mov dword [g_vram_contig],1
+    lea rsi,[env_vram_contig]
+    call pp_env_find
+    test rax,rax
+    jz .vram_contig_log
+    cmp byte [rax],'0'
+    jne .vram_contig_log
+    cmp byte [rax+1],0
+    jne .vram_contig_log
+    mov dword [g_vram_contig],0
+.vram_contig_log:
+    cmp dword [g_vram_contig],0
+    je .vram_contig_done
+    mov edi,2
+    lea rsi,[msg_vram_contig]
+    mov edx,msg_vram_contig_len
+    mov eax,SYS_write
+    syscall
+.vram_contig_done:
 
     ; Zero host-side kernel descriptor cache
     lea rdi,[g_desc_cache]
     xor eax,eax
-    mov ecx,(1024 * 2)
+    mov ecx,(MGPU_MAX_GPUS * 1024 * 2)
     rep stosq
 
     ; Open /dev/kfd once
@@ -884,6 +945,129 @@ kfd_mgpu_init:
     ret
 
 ; ----------------------------------------------------------------------------
+; m_va_alloc_step(rbp = GpuCtx*, r12 = size_4k_aligned) -> rbx = va (clobbers rax)
+; When g_va_2m != 0 and size >= 2 MiB: start VA at 2 MiB boundary and advance
+; cursor by a 2 MiB multiple. Otherwise preserve legacy 64 KiB cursor stride.
+; ----------------------------------------------------------------------------
+m_va_alloc_step:
+    mov rbx,[rbp + GpuCtx.va_cursor]
+    cmp dword [g_va_2m],0
+    je .s64k
+    cmp r12,0x200000
+    jb .s64k
+    add rbx,0x1FFFFF
+    and rbx,-0x200000
+    mov rax,r12
+    add rax,0x1FFFFF
+    and rax,-0x200000
+    add rax,rbx
+    mov [rbp + GpuCtx.va_cursor],rax
+    ret
+.s64k:
+    mov rax,r12
+    add rax,0xFFFF
+    and rax,-0x10000
+    add rax,rbx
+    mov [rbp + GpuCtx.va_cursor],rax
+    ret
+
+; m_put_hex64(rdi = dst, rax = val) -> rdi += 16 (clobbers rax, rcx, rdx)
+m_put_hex64:
+    mov ecx,16
+.lp:
+    rol rax,4
+    mov edx,eax
+    and edx,0xF
+    cmp edx,10
+    jb .d
+    add edx,('a' - 10)
+    jmp .s
+.d:
+    add edx,'0'
+.s:
+    mov [rdi],dl
+    inc rdi
+    dec ecx
+    jnz .lp
+    ret
+
+; m_va_log_large(edi = gpu, rsi = va, rdx = size, ecx = p2p) — preserves all regs
+m_va_log_large:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r13
+    push r14
+    push r15
+    sub rsp,128
+
+    mov r13,rsi                 ; va
+    mov r14,rdx                 ; size
+    mov r15d,edi                ; gpu
+    mov ebx,ecx                 ; p2p
+    mov rdi,rsp
+
+    ; "[VA_2M] g=X p2p=Y va=0x... sz=0x... al=0x...\n"
+    mov dword [rdi],0x5F41565B  ; "[VA_"
+    mov dword [rdi+4],0x205D4D32 ; "2M] "
+    mov word  [rdi+8],0x3D67    ; "g="
+    lea eax,[r15d + '0']
+    mov [rdi+10],al
+    mov dword [rdi+11],0x70327020 ; " p2p"
+    mov byte  [rdi+15],'='
+    lea eax,[ebx + '0']
+    mov [rdi+16],al
+    mov dword [rdi+17],0x3D617620 ; " va="
+    mov word  [rdi+21],0x7830   ; "0x"
+    add rdi,23
+    mov rax,r13
+    call m_put_hex64
+    mov dword [rdi],0x3D7A7320  ; " sz="
+    mov word  [rdi+4],0x7830    ; "0x"
+    add rdi,6
+    mov rax,r14
+    call m_put_hex64
+    mov dword [rdi],0x3D6C6120  ; " al="
+    mov word  [rdi+4],0x7830    ; "0x"
+    add rdi,6
+    mov rax,r13
+    neg rax
+    and rax,r13                 ; exact power-of-2 VA alignment
+    call m_put_hex64
+    mov byte [rdi],10
+    inc rdi
+
+    mov rdx,rdi
+    sub rdx,rsp
+    mov rsi,rsp
+    mov edi,2                   ; stderr
+    mov eax,SYS_write
+    syscall
+
+    add rsp,128
+    pop r15
+    pop r14
+    pop r13
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; ----------------------------------------------------------------------------
 ; kfd_mgpu_alloc_vram(edi = gpu, rsi = size, edx = flags) -> rax = va (0 fail)
 ; ----------------------------------------------------------------------------
 kfd_mgpu_alloc_vram:
@@ -892,6 +1076,7 @@ kfd_mgpu_alloc_vram:
     push r12
     sub rsp,16
 
+    mov [rsp+8],edi
     shl edi,8
     lea rbp,[g_gpus]
     add rbp,rdi
@@ -900,12 +1085,18 @@ kfd_mgpu_alloc_vram:
     and rsi,-4096
     mov r12,rsi
 
-    mov rbx,[rbp + GpuCtx.va_cursor]
-    mov rax,r12
-    add rax,0xFFFF
-    and rax,-0x10000
-    add rax,rbx
-    mov [rbp + GpuCtx.va_cursor],rax
+    call m_va_alloc_step
+
+    cmp dword [g_vram_contig],0
+    je .no_contig
+    test edx,KFD_MEM_VRAM
+    jz .no_contig
+    cmp r12,VRAM_CONTIG_MIN
+    jb .no_contig
+    cmp r12,VRAM_CONTIG_MAX
+    ja .no_contig
+    or edx,KFD_MEM_CONTIGUOUS
+.no_contig:
 
     xor r9d,r9d
     test edx,KFD_MEM_PUBLIC
@@ -920,6 +1111,16 @@ kfd_mgpu_alloc_vram:
     call m_alloc_one
     test rax,rax
     js .fail
+    cmp dword [g_va_log],0
+    je .ok_vram
+    cmp r12,0x200000
+    jb .ok_vram
+    mov edi,[rsp+8]
+    mov rsi,rbx
+    mov rdx,r12
+    xor ecx,ecx
+    call m_va_log_large
+.ok_vram:
     mov rax,rbx
     jmp .out
 .fail:
@@ -945,6 +1146,7 @@ kfd_mgpu_alloc_vram_p2p:
     cmp edi,[g_n_gpus]
     jae .fail
 
+    mov [rsp+8],edi
     mov eax,edi
     shl eax,8
     lea rbp,[g_gpus]
@@ -954,12 +1156,7 @@ kfd_mgpu_alloc_vram_p2p:
     and rsi,-4096
     mov r12,rsi
 
-    mov rbx,[rbp + GpuCtx.va_cursor]
-    mov rax,r12
-    add rax,0xFFFF
-    and rax,-0x10000
-    add rax,rbx
-    mov [rbp + GpuCtx.va_cursor],rax
+    call m_va_alloc_step
 
     lea rdi,[m_ioc_buf]
     xor eax,eax
@@ -970,14 +1167,43 @@ kfd_mgpu_alloc_vram_p2p:
     mov [rdx+8],r12
     mov eax,[rbp + GpuCtx.gpu_id]
     mov [rdx+32],eax
-    mov dword [rdx+36],KFD_ALLOC_VRAM_PUBLIC
+    mov ecx,KFD_ALLOC_VRAM_PUBLIC
+    cmp dword [g_vram_contig],0
+    je .p2p_no_contig
+    cmp r12,VRAM_CONTIG_MIN
+    jb .p2p_no_contig
+    cmp r12,VRAM_CONTIG_MAX
+    ja .p2p_no_contig
+    or ecx,KFD_MEM_CONTIGUOUS
+.p2p_no_contig:
+    mov [rdx+36],ecx
 
     mov edi,[g_fd_kfd]
     mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
     mov eax,SYS_ioctl
     syscall
     test rax,rax
+    jns .p2p_alloc_ok
+    lea rdx,[m_ioc_buf]
+    test dword [rdx+36],KFD_MEM_CONTIGUOUS
+    jz .fail
+    lea rdi,[m_ioc_buf]
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+    lea rdx,[m_ioc_buf]
+    mov [rdx+0],rbx
+    mov [rdx+8],r12
+    mov eax,[rbp + GpuCtx.gpu_id]
+    mov [rdx+32],eax
+    mov dword [rdx+36],KFD_ALLOC_VRAM_PUBLIC
+    mov edi,[g_fd_kfd]
+    mov esi,AMDKFD_IOC_ALLOC_MEMORY_OF_GPU
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
     js .fail
+.p2p_alloc_ok:
 
     lea rdx,[m_ioc_buf]
     mov rax,[rdx+16]
@@ -1012,6 +1238,16 @@ kfd_mgpu_alloc_vram_p2p:
     test rax,rax
     js .fail
 
+    cmp dword [g_va_log],0
+    je .ok_p2p
+    cmp r12,0x200000
+    jb .ok_p2p
+    mov edi,[rsp+8]
+    mov rsi,rbx
+    mov rdx,r12
+    mov ecx,1
+    call m_va_log_large
+.ok_p2p:
     mov rax,rbx
     jmp .out
 .fail:
@@ -1216,6 +1452,37 @@ kfd_mgpu_enqueue:
     mov [rbp + GpuCtx.ib_dw_count],r10d
 
 .emit_pkt:
+    ; r8d bits 16..23 = cluster size in workgroups (0 / 1: plain dispatch). > 1: 64-byte
+    ; hsa_amd_ext_kernel_dispatch_packet_t (vendor type 0, amd_format 3), grid counted in clusters.
+    ; The caller guarantees grid_x % (block_x * cluster) == 0 and cluster <= 16.
+    mov r10d,r8d
+    shr r10d,16
+    and r8d,0xFFFF
+    cmp r10d,1
+    jbe .plain_pkt
+    and r11d,0xFF00                     ; packet type 0 = HSA_PACKET_TYPE_VENDOR_SPECIFIC
+    mov word  [rbx + 0x02],0x0103       ; amd_format = 3 (EXT_KERNEL_DISPATCH), setup = 1 (1D)
+    mov word  [rbx + 0x04],r8w          ; workgroup_size_x
+    mov word  [rbx + 0x06],1
+    mov word  [rbx + 0x08],1
+    mov word  [rbx + 0x0A],0            ; reserved0
+    push rdx
+    push r10                            ; cluster size
+    mov eax,r8d
+    imul eax,r10d                       ; work-items per cluster
+    mov r10d,eax
+    mov eax,ecx
+    xor edx,edx
+    div r10d                            ; eax = clusters
+    mov dword [rbx + 0x0C],eax          ; cluster_count_x
+    pop rax                             ; cluster size
+    pop rdx
+    mov word  [rbx + 0x10],1            ; cluster_count_y
+    mov word  [rbx + 0x12],1            ; cluster_count_z
+    or eax,0x00010100                   ; cluster_size_x | y = 1 | z = 1 | perf_hint = 0
+    mov dword [rbx + 0x14],eax
+    jmp .pkt_desc
+.plain_pkt:
     ; Fill 64-byte aql_dispatch_pkt_t at [rbx]; write header LAST!
     mov word  [rbx + 0x04],r8w          ; workgroup_size_x = block_x
     mov word  [rbx + 0x06],1            ; workgroup_size_y = 1
@@ -1232,6 +1499,7 @@ kfd_mgpu_enqueue:
     mov r10d,3
     cmova eax,r10d                      ; ... or 3 when y or z > 1
     mov word  [rbx + 0x02],ax
+.pkt_desc:
     ; Host-cached lookup of desc[0..7] = {group_segment_fixed_size, private_segment_fixed_size}
     mov rax,rsi
     shr rax,12
@@ -1239,6 +1507,11 @@ kfd_mgpu_enqueue:
     shr r10,22
     xor rax,r10
     and eax,1023
+    ; The 512 GiB rank stride disappears in the low 32 bits of this hash.
+    ; Give each rank 1024 entries and keep comparing the full descriptor VA.
+    mov r10d,edi
+    shl r10d,10
+    or eax,r10d
     shl rax,4
     lea r10,[g_desc_cache]
     add r10,rax
@@ -1293,6 +1566,8 @@ kfd_mgpu_enqueue:
     pop rdx
     jmp .prof_back
 .prof_rec:
+    cmp byte [rbx + 0x02],3             ; ext (cluster) packet: +0x30 is dep_signal, never a tag
+    je .prof_back
     mov eax,[g_prof_tag]
     mov [rbx + 0x30],rax
     jmp .prof_back

@@ -100,25 +100,27 @@ bits 64
 
     R4_S_WAIT_LOADCNT    0
 
-    ; Check all 16 dwords for 0x8000 sentinel (branchless VCC accumulation -> 1 branch!)
-    R4_S_MOV_B32         54, R_IMM(0)
+    ; Check all received BF16 words for 0x8000 (-32768) sentinel via packed v_pk_min_i16
+    R4_V_MOV_B32_E32     36, R_IMM(0)
+    R4_V_MOV_B32_E32     37, R_IMM(0)
     %assign _i 0
     %rep 4
     R4_S_CMP_EQ_U32      22, R_IMM((%1) + _i)
     R4_S_CBRANCH_SCC1    .chk_ok_%1_%[_i]
-    %assign _d 0
-    %rep 4
-    R4_V_LSHLREV_B32_E32 36, R_IMM(16), (12 + _i * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  31, 36
-    R4_S_OR_B32          54, 54, S_VCC_LO
-    R4_V_AND_B32_E32     36, 29, (12 + _i * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  31, 36
-    R4_S_OR_B32          54, 54, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
+    dd 0xcc084000 | (36), 0x1a020100 | (36) | ((12 + _i * 4 + 0) << 9)
+    dd 0xcc084000 | (37), 0x1a020100 | (37) | ((12 + _i * 4 + 1) << 9)
+    dd 0xcc084000 | (36), 0x1a020100 | (36) | ((12 + _i * 4 + 2) << 9)
+    dd 0xcc084000 | (37), 0x1a020100 | (37) | ((12 + _i * 4 + 3) << 9)
 .chk_ok_%1_%[_i]:
     %assign _i _i + 1
     %endrep
+    dd 0xcc084000 | (36), 0x1a020100 | (37) | ((36) << 9)
+    R4_V_LSHLREV_B32_E32 37, R_IMM(16), 36
+    R4_V_AND_B32_E32     36, 29, 36
+    R4_V_CMP_EQ_U32_E32  31, 37
+    R4_S_MOV_B32         54, S_VCC_LO
+    R4_V_CMP_EQ_U32_E32  31, 36
+    R4_S_OR_B32          54, 54, S_VCC_LO
     R4_S_CMP_EQ_U32      54, R_IMM(0)
     R4_S_CBRANCH_SCC0    .dly_grp_%1
 

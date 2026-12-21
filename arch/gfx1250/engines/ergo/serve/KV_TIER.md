@@ -1,3 +1,7 @@
+> **Status (12-21 merge of main into PR #85):** not built. This tier extended `serving/radix_tree.asm` with a
+> `radix_tier_*` API; main merged a different host KV offload tier (#109, `serving/kv_host_tier.asm`,
+> `kv_offload.asm`). Port `ergo_kv_tier.asm` to that API before enabling it.
+
 # Host-DRAM KV tier for the Ergo engine (`PLASM_KV_HOST_TIER`)
 
 Status 2026-12-18: CPU-complete and CPU-tested. **Not yet run on a GPU.** Not wired

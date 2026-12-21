@@ -63,6 +63,7 @@ sv_sched: resb Scheduler_size
 sv_cb_sched: resb Scheduler_size
 sv_cb_req_st: resb CbReqState_size
 sv_cb_reserved_pages: resd 1
+sv_cb_reserved_swa_pages: resd 1
 sv_epfd: resd 1
 closed_other: resd 1
 resets: resd 1
@@ -79,10 +80,14 @@ _start:
     mov dword [sv_cb_active_cnt], 1
     mov dword [sv_cb_reserved_pages], 2
     mov dword [sv_cb_req_st + CbReqState.reserved_pages], 2
+    mov dword [sv_cb_reserved_swa_pages], 1
+    mov dword [sv_cb_req_st + CbReqState.reserved_swa_pages], 1
     lea r13, [sv_cb_req_st]
     xor r14d, r14d
     call finish_broken
     cmp dword [closed_other], 1
+    jne fail
+    cmp dword [sv_cb_reserved_swa_pages], 0
     jne fail
     cmp dword [sv_cb_reserved_pages], 0
     jne fail

@@ -167,8 +167,9 @@ int main(void) {
     assert(radix_insert(&t, tokC, WIN, fullC, swaC) >= 0);
     check(&t, tokC, 300, 300 / KV_PAGE_SIZE);
     check(&t, tokC, WIN, WPAGES);
-    /* 6. No SWA output array: only full pages matter. */
-    assert(radix_match_prefix_swa(&t, tokB, LA, of, NULL, NULL) == 250);
+    /* 6. No SWA output array: no extra cut. Since main's radix_match_prefix (merged 12-21) stops at the tree's
+          live SWA window itself, the result equals its raw match. */
+    assert(radix_match_prefix_swa(&t, tokB, LA, of, NULL, NULL) == radix_match_prefix(&t, tokB, LA, of2, NULL, NULL));
     printf("  cuts %llu, pages cut %llu\n", (unsigned long long)radix_swa_cuts, (unsigned long long)radix_swa_cut_pages);
     printf("[radix_match_prefix_swa] PASS\n");
     return 0;

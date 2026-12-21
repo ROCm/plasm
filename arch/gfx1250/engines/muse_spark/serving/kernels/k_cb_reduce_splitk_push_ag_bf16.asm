@@ -54,7 +54,7 @@ bits 64
     R4_V_OR_B32_E32      (%1), R_VSRC(%1), 25
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 112, 0, 32, 0, 0x80
+GFX1250_KERNEL_DESC 256, 112, 0, 48, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = m*2 + c
@@ -168,6 +168,55 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      18, 18, 26
     R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
     R4_S_MOV_B32         27, R_IMM(1)
+
+    ; Fast 3-slice burst (overlaps slices 1,2,3 behind slice 0's wait on first iter!)
+    R4_S_CMP_GE_U32      21, R_IMM(4)
+    R4_S_CBRANCH_SCC0    .sk_wait0
+    %assign _bi 0
+    %rep 3
+    R4_GLOBAL_LOAD_B128  (16 + _bi * 8),     1, 18, 0
+    R4_GLOBAL_LOAD_B128  (16 + _bi * 8 + 4), 1, 18, 16
+    R4_S_ADD_CO_U32      18, 18, 26
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _bi 0
+    %rep 3
+    %assign _j 0
+    %rep 8
+    R4_V_ADD_F32_E32     (4 + _j), R_VSRC(4 + _j), (16 + _bi * 8 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_MOV_B32         27, R_IMM(4)
+.sk_b3_lp:
+    R4_S_ADD_CO_U32      46, 27, R_IMM(2)
+    R4_S_CMP_LT_U32      46, 21
+    R4_S_CBRANCH_SCC0    .sk_lp
+    %assign _bi 0
+    %rep 3
+    R4_GLOBAL_LOAD_B128  (16 + _bi * 8),     1, 18, 0
+    R4_GLOBAL_LOAD_B128  (16 + _bi * 8 + 4), 1, 18, 16
+    R4_S_ADD_CO_U32      18, 18, 26
+    R4_S_ADD_CO_CI_U32   19, 19, R_IMM(0)
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _bi 0
+    %rep 3
+    %assign _j 0
+    %rep 8
+    R4_V_ADD_F32_E32     (4 + _j), R_VSRC(4 + _j), (16 + _bi * 8 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _bi _bi + 1
+    %endrep
+    R4_S_ADD_CO_U32      27, 27, R_IMM(3)
+    R4_S_BRANCH          .sk_b3_lp
+
+.sk_wait0:
     R4_S_WAIT_LOADCNT    0
 
 .sk_lp:

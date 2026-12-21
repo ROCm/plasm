@@ -26,7 +26,9 @@
 %define REQ_FLAG_RADIX_COMMIT   2               ; bit 1: committed to RadixTree
 
 ; --- Scheduler Capacity Constants ---
-%define SCHED_MAX_REQS          128             ; supports c=1..64+ concurrent requests
+%ifndef SCHED_MAX_REQS
+%define SCHED_MAX_REQS          128             ; supports c=1..64+ concurrent requests (DSv4.1: -DSCHED_MAX_REQS=512)
+%endif
 %ifdef MS_SPX_TP4
 %define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks!)
 %define SCHED_MAX_ATTN_TILES    576             ; max 8-token attention tiles per iteration

@@ -21,6 +21,8 @@ section .data
 g_dflash2_dir: dq 1
 section .text
 global perform
+sv_synth_draw:
+    ud2  ; synthetic acceptance must stay off in output tests
 sv_df_ring_on_write:
     sub edx,esi
     mov [queued],edx

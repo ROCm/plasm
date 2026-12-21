@@ -27,7 +27,7 @@
 ; +0x48: f32 eps (1e-5f)
 ; +0x4C: u32 _pad
 ;
-; Launch: block_x = 256, grid_x = M * 256, lds_bytes = 32, vgprs = 128
+; Launch: block_x = 256, grid_x = M * 256, lds_bytes = 32, vgprs = 64
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -59,34 +59,35 @@ bits 64
 .sk_sum_%1:
     R4_S_MOV_B32         S_EXEC_LO, 36
     R4_S_BARRIER
-    R4_DS_LOAD_B128 48,7,0
-    R4_DS_LOAD_B128 52,7,16
-    R4_S_WAIT_DSCNT 0
-    R4_V_ADD_F32_E32 48, R_VSRC(48),49
-    R4_V_ADD_F32_E32 50, R_VSRC(50),51
-    R4_V_ADD_F32_E32 52, R_VSRC(52),53
-    R4_V_ADD_F32_E32 54, R_VSRC(54),55
-    R4_V_ADD_F32_E32 48, R_VSRC(48),50
-    R4_V_ADD_F32_E32 52, R_VSRC(52),54
-    R4_V_ADD_F32_E32 4, R_VSRC(48),52
+    R4_DS_LOAD_B32       4,  7, 0
+    R4_DS_LOAD_B32       8,  7, 4
+    R4_DS_LOAD_B32       9,  7, 8
+    R4_DS_LOAD_B32       10, 7, 12
+    R4_DS_LOAD_B32       11, 7, 16
+    R4_DS_LOAD_B32       12, 7, 20
+    R4_DS_LOAD_B32       13, 7, 24
+    R4_DS_LOAD_B32       14, 7, 28
+    R4_S_WAIT_DSCNT      0
+    R4_V_ADD_F32_E32     4,  R_VSRC(4),  8
+    R4_V_ADD_F32_E32     9,  R_VSRC(9),  10
+    R4_V_ADD_F32_E32     11, R_VSRC(11), 12
+    R4_V_ADD_F32_E32     13, R_VSRC(13), 14
+    R4_V_ADD_F32_E32     4,  R_VSRC(4),  9
+    R4_V_ADD_F32_E32     11, R_VSRC(11), 13
+    R4_V_ADD_F32_E32     4,  R_VSRC(4),  11
 %endmacro
 
 ; WG max reduction of v4 across 256 threads
 %macro WG_REDUCE_MAX_V4 1 ; tag
     %assign _xor 16
+    %rep 5
     R4_V_XOR_B32_E32     8, R_IMM(_xor), 5
     R4_V_LSHLREV_B32_E32 8, R_IMM(2), 8
     R4_DS_BPERMUTE_B32   9, 8, 4
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 9
-    dd 0x7e1202fa, 0xff016804
-    R4_V_MAX_NUM_F32_E32 4,R_VSRC(4),9
-    dd 0x7e1202fa, 0xff016404
-    R4_V_MAX_NUM_F32_E32 4,R_VSRC(4),9
-    dd 0x7e1202fa, 0xff016204
-    R4_V_MAX_NUM_F32_E32 4,R_VSRC(4),9
-    dd 0x7e1202fa, 0xff016104
-    R4_V_MAX_NUM_F32_E32 4,R_VSRC(4),9
+    %assign _xor _xor >> 1
+    %endrep
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 5
     R4_S_AND_SAVEEXEC_B32 36, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .sk_max_%1
@@ -95,19 +96,25 @@ bits 64
 .sk_max_%1:
     R4_S_MOV_B32         S_EXEC_LO, 36
     R4_S_BARRIER
-    R4_DS_LOAD_B128 48,7,0
-    R4_DS_LOAD_B128 52,7,16
-    R4_S_WAIT_DSCNT 0
-    R4_V_MAX_NUM_F32_E32 48, R_VSRC(48),49
-    R4_V_MAX_NUM_F32_E32 50, R_VSRC(50),51
-    R4_V_MAX_NUM_F32_E32 52, R_VSRC(52),53
-    R4_V_MAX_NUM_F32_E32 54, R_VSRC(54),55
-    R4_V_MAX_NUM_F32_E32 48, R_VSRC(48),50
-    R4_V_MAX_NUM_F32_E32 52, R_VSRC(52),54
-    R4_V_MAX_NUM_F32_E32 4, R_VSRC(48),52
+    R4_DS_LOAD_B32       4,  7, 0
+    R4_DS_LOAD_B32       8,  7, 4
+    R4_DS_LOAD_B32       9,  7, 8
+    R4_DS_LOAD_B32       10, 7, 12
+    R4_DS_LOAD_B32       11, 7, 16
+    R4_DS_LOAD_B32       12, 7, 20
+    R4_DS_LOAD_B32       13, 7, 24
+    R4_DS_LOAD_B32       14, 7, 28
+    R4_S_WAIT_DSCNT      0
+    R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  8
+    R4_V_MAX_NUM_F32_E32 9,  R_VSRC(9),  10
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 12
+    R4_V_MAX_NUM_F32_E32 13, R_VSRC(13), 14
+    R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  9
+    R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 13
+    R4_V_MAX_NUM_F32_E32 4,  R_VSRC(4),  11
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 80, 32, 128, 0, 0x80
+GFX1250_KERNEL_DESC 256, 80, 32, 64, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tok (0..M-1)
@@ -189,251 +196,68 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
 
 .conv_start:
+    ; Load all 8 chunks of tap 0 in 2 parallel 4-chunk batches -> v[16..47]
     %assign _c 0
     %rep 8
     R4_GLOBAL_LOAD_B128  (16 + _c * 4), 1, 26, (_c * 4096)
     %assign _c _c + 1
     %endrep
 
-    R4_GLOBAL_LOAD_B64 48,2,12,0
-    R4_GLOBAL_LOAD_B32 64,3,10,0
-    R4_GLOBAL_LOAD_B64 50,2,12,2048
-    R4_GLOBAL_LOAD_B32 65,3,10,256
-    R4_GLOBAL_LOAD_B64 52,2,12,4096
-    R4_GLOBAL_LOAD_B32 66,3,10,512
-    R4_GLOBAL_LOAD_B64 54,2,12,6144
-    R4_GLOBAL_LOAD_B32 67,3,10,768
-    R4_GLOBAL_LOAD_B64 56,2,12,8192
-    R4_GLOBAL_LOAD_B32 68,3,10,1024
-    R4_GLOBAL_LOAD_B64 58,2,12,10240
-    R4_GLOBAL_LOAD_B32 69,3,10,1280
-    R4_GLOBAL_LOAD_B64 60,2,12,12288
-    R4_GLOBAL_LOAD_B32 70,3,10,1536
-    R4_GLOBAL_LOAD_B64 62,2,12,14336
-    R4_GLOBAL_LOAD_B32 71,3,10,1792
-    R4_S_WAIT_LOADCNT 0
-    R4_S_CMP_EQ_U32 28,R_IMM(0)
-    R4_S_CBRANCH_SCC1 .current
-    R4_GLOBAL_LOAD_B128 72,1,8,0
-    R4_GLOBAL_LOAD_B64 104,2,12,16384
-    R4_GLOBAL_LOAD_B32 120,3,10,2048
-    R4_GLOBAL_LOAD_B128 76,1,8,4096
-    R4_GLOBAL_LOAD_B64 106,2,12,18432
-    R4_GLOBAL_LOAD_B32 121,3,10,2304
-    R4_GLOBAL_LOAD_B128 80,1,8,8192
-    R4_GLOBAL_LOAD_B64 108,2,12,20480
-    R4_GLOBAL_LOAD_B32 122,3,10,2560
-    R4_GLOBAL_LOAD_B128 84,1,8,12288
-    R4_GLOBAL_LOAD_B64 110,2,12,22528
-    R4_GLOBAL_LOAD_B32 123,3,10,2816
-    R4_GLOBAL_LOAD_B128 88,1,8,16384
-    R4_GLOBAL_LOAD_B64 112,2,12,24576
-    R4_GLOBAL_LOAD_B32 124,3,10,3072
-    R4_GLOBAL_LOAD_B128 92,1,8,20480
-    R4_GLOBAL_LOAD_B64 114,2,12,26624
-    R4_GLOBAL_LOAD_B32 125,3,10,3328
-    R4_GLOBAL_LOAD_B128 96,1,8,24576
-    R4_GLOBAL_LOAD_B64 116,2,12,28672
-    R4_GLOBAL_LOAD_B32 126,3,10,3584
-    R4_GLOBAL_LOAD_B128 100,1,8,28672
-    R4_GLOBAL_LOAD_B64 118,2,12,30720
-    R4_GLOBAL_LOAD_B32 127,3,10,3840
-.current:
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),48
-    R4_V_AND_B32_E32 9,31,48
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),49
-    R4_V_AND_B32_E32 11,31,49
-    R4_V_ADD_F32_E32 8,R_VSRC(8),64
-    R4_V_ADD_F32_E32 9,R_VSRC(9),64
-    R4_V_ADD_F32_E32 10,R_VSRC(10),64
-    R4_V_ADD_F32_E32 11,R_VSRC(11),64
-    R4_V_MUL_F32_E32 16,R_VSRC(16),8
-    R4_V_MUL_F32_E32 17,R_VSRC(17),9
-    R4_V_MUL_F32_E32 18,R_VSRC(18),10
-    R4_V_MUL_F32_E32 19,R_VSRC(19),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),50
-    R4_V_AND_B32_E32 9,31,50
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),51
-    R4_V_AND_B32_E32 11,31,51
-    R4_V_ADD_F32_E32 8,R_VSRC(8),65
-    R4_V_ADD_F32_E32 9,R_VSRC(9),65
-    R4_V_ADD_F32_E32 10,R_VSRC(10),65
-    R4_V_ADD_F32_E32 11,R_VSRC(11),65
-    R4_V_MUL_F32_E32 20,R_VSRC(20),8
-    R4_V_MUL_F32_E32 21,R_VSRC(21),9
-    R4_V_MUL_F32_E32 22,R_VSRC(22),10
-    R4_V_MUL_F32_E32 23,R_VSRC(23),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),52
-    R4_V_AND_B32_E32 9,31,52
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),53
-    R4_V_AND_B32_E32 11,31,53
-    R4_V_ADD_F32_E32 8,R_VSRC(8),66
-    R4_V_ADD_F32_E32 9,R_VSRC(9),66
-    R4_V_ADD_F32_E32 10,R_VSRC(10),66
-    R4_V_ADD_F32_E32 11,R_VSRC(11),66
-    R4_V_MUL_F32_E32 24,R_VSRC(24),8
-    R4_V_MUL_F32_E32 25,R_VSRC(25),9
-    R4_V_MUL_F32_E32 26,R_VSRC(26),10
-    R4_V_MUL_F32_E32 27,R_VSRC(27),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),54
-    R4_V_AND_B32_E32 9,31,54
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),55
-    R4_V_AND_B32_E32 11,31,55
-    R4_V_ADD_F32_E32 8,R_VSRC(8),67
-    R4_V_ADD_F32_E32 9,R_VSRC(9),67
-    R4_V_ADD_F32_E32 10,R_VSRC(10),67
-    R4_V_ADD_F32_E32 11,R_VSRC(11),67
-    R4_V_MUL_F32_E32 28,R_VSRC(28),8
-    R4_V_MUL_F32_E32 29,R_VSRC(29),9
-    R4_V_MUL_F32_E32 30,R_VSRC(30),10
-    R4_V_MUL_F32_E32 31,R_VSRC(31),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),56
-    R4_V_AND_B32_E32 9,31,56
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),57
-    R4_V_AND_B32_E32 11,31,57
-    R4_V_ADD_F32_E32 8,R_VSRC(8),68
-    R4_V_ADD_F32_E32 9,R_VSRC(9),68
-    R4_V_ADD_F32_E32 10,R_VSRC(10),68
-    R4_V_ADD_F32_E32 11,R_VSRC(11),68
-    R4_V_MUL_F32_E32 32,R_VSRC(32),8
-    R4_V_MUL_F32_E32 33,R_VSRC(33),9
-    R4_V_MUL_F32_E32 34,R_VSRC(34),10
-    R4_V_MUL_F32_E32 35,R_VSRC(35),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),58
-    R4_V_AND_B32_E32 9,31,58
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),59
-    R4_V_AND_B32_E32 11,31,59
-    R4_V_ADD_F32_E32 8,R_VSRC(8),69
-    R4_V_ADD_F32_E32 9,R_VSRC(9),69
-    R4_V_ADD_F32_E32 10,R_VSRC(10),69
-    R4_V_ADD_F32_E32 11,R_VSRC(11),69
-    R4_V_MUL_F32_E32 36,R_VSRC(36),8
-    R4_V_MUL_F32_E32 37,R_VSRC(37),9
-    R4_V_MUL_F32_E32 38,R_VSRC(38),10
-    R4_V_MUL_F32_E32 39,R_VSRC(39),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),60
-    R4_V_AND_B32_E32 9,31,60
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),61
-    R4_V_AND_B32_E32 11,31,61
-    R4_V_ADD_F32_E32 8,R_VSRC(8),70
-    R4_V_ADD_F32_E32 9,R_VSRC(9),70
-    R4_V_ADD_F32_E32 10,R_VSRC(10),70
-    R4_V_ADD_F32_E32 11,R_VSRC(11),70
-    R4_V_MUL_F32_E32 40,R_VSRC(40),8
-    R4_V_MUL_F32_E32 41,R_VSRC(41),9
-    R4_V_MUL_F32_E32 42,R_VSRC(42),10
-    R4_V_MUL_F32_E32 43,R_VSRC(43),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),62
-    R4_V_AND_B32_E32 9,31,62
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),63
-    R4_V_AND_B32_E32 11,31,63
-    R4_V_ADD_F32_E32 8,R_VSRC(8),71
-    R4_V_ADD_F32_E32 9,R_VSRC(9),71
-    R4_V_ADD_F32_E32 10,R_VSRC(10),71
-    R4_V_ADD_F32_E32 11,R_VSRC(11),71
-    R4_V_MUL_F32_E32 44,R_VSRC(44),8
-    R4_V_MUL_F32_E32 45,R_VSRC(45),9
-    R4_V_MUL_F32_E32 46,R_VSRC(46),10
-    R4_V_MUL_F32_E32 47,R_VSRC(47),11
+    %assign _b 0
+    %rep 2
+        %assign _k 0
+        %rep 4
+        %assign _c (_b * 4 + _k)
+        R4_GLOBAL_LOAD_B64   (48 + _k * 2), 2, 12, (_c * 2048)
+        R4_GLOBAL_LOAD_B32   (56 + _k),     3, 10, (_c * 256)
+        %assign _k _k + 1
+        %endrep
+        R4_S_WAIT_LOADCNT    0
+        %assign _k 0
+        %rep 4
+        %assign _c (_b * 4 + _k)
+        R4_V_LSHLREV_B32_E32 60, R_IMM(16), (48 + _k * 2)
+        R4_V_AND_B32_E32     61, 31,        (48 + _k * 2)
+        R4_V_LSHLREV_B32_E32 62, R_IMM(16), (49 + _k * 2)
+        R4_V_AND_B32_E32     63, 31,        (49 + _k * 2)
+        R4_V_ADD_F32_E32     60, R_VSRC(60), (56 + _k)
+        R4_V_ADD_F32_E32     61, R_VSRC(61), (56 + _k)
+        R4_V_ADD_F32_E32     62, R_VSRC(62), (56 + _k)
+        R4_V_ADD_F32_E32     63, R_VSRC(63), (56 + _k)
+        R4_V_MUL_F32_E32     (16 + _c * 4 + 0), R_VSRC(16 + _c * 4 + 0), 60
+        R4_V_MUL_F32_E32     (16 + _c * 4 + 1), R_VSRC(16 + _c * 4 + 1), 61
+        R4_V_MUL_F32_E32     (16 + _c * 4 + 2), R_VSRC(16 + _c * 4 + 2), 62
+        R4_V_MUL_F32_E32     (16 + _c * 4 + 3), R_VSRC(16 + _c * 4 + 3), 63
+        %assign _k _k + 1
+        %endrep
+        %assign _b _b + 1
+    %endrep
+
+    ; Tap 1 if pos_in_blk > 0
     R4_S_CMP_EQ_U32      28, R_IMM(0)
     R4_S_CBRANCH_SCC1    .conv_done
-    R4_S_WAIT_LOADCNT 0
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),104
-    R4_V_AND_B32_E32 9,31,104
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),105
-    R4_V_AND_B32_E32 11,31,105
-    R4_V_ADD_F32_E32 8,R_VSRC(8),120
-    R4_V_ADD_F32_E32 9,R_VSRC(9),120
-    R4_V_ADD_F32_E32 10,R_VSRC(10),120
-    R4_V_ADD_F32_E32 11,R_VSRC(11),120
-    R4_V_FMAC_F32_E32 16,R_VSRC(72),8
-    R4_V_FMAC_F32_E32 17,R_VSRC(73),9
-    R4_V_FMAC_F32_E32 18,R_VSRC(74),10
-    R4_V_FMAC_F32_E32 19,R_VSRC(75),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),106
-    R4_V_AND_B32_E32 9,31,106
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),107
-    R4_V_AND_B32_E32 11,31,107
-    R4_V_ADD_F32_E32 8,R_VSRC(8),121
-    R4_V_ADD_F32_E32 9,R_VSRC(9),121
-    R4_V_ADD_F32_E32 10,R_VSRC(10),121
-    R4_V_ADD_F32_E32 11,R_VSRC(11),121
-    R4_V_FMAC_F32_E32 20,R_VSRC(76),8
-    R4_V_FMAC_F32_E32 21,R_VSRC(77),9
-    R4_V_FMAC_F32_E32 22,R_VSRC(78),10
-    R4_V_FMAC_F32_E32 23,R_VSRC(79),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),108
-    R4_V_AND_B32_E32 9,31,108
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),109
-    R4_V_AND_B32_E32 11,31,109
-    R4_V_ADD_F32_E32 8,R_VSRC(8),122
-    R4_V_ADD_F32_E32 9,R_VSRC(9),122
-    R4_V_ADD_F32_E32 10,R_VSRC(10),122
-    R4_V_ADD_F32_E32 11,R_VSRC(11),122
-    R4_V_FMAC_F32_E32 24,R_VSRC(80),8
-    R4_V_FMAC_F32_E32 25,R_VSRC(81),9
-    R4_V_FMAC_F32_E32 26,R_VSRC(82),10
-    R4_V_FMAC_F32_E32 27,R_VSRC(83),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),110
-    R4_V_AND_B32_E32 9,31,110
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),111
-    R4_V_AND_B32_E32 11,31,111
-    R4_V_ADD_F32_E32 8,R_VSRC(8),123
-    R4_V_ADD_F32_E32 9,R_VSRC(9),123
-    R4_V_ADD_F32_E32 10,R_VSRC(10),123
-    R4_V_ADD_F32_E32 11,R_VSRC(11),123
-    R4_V_FMAC_F32_E32 28,R_VSRC(84),8
-    R4_V_FMAC_F32_E32 29,R_VSRC(85),9
-    R4_V_FMAC_F32_E32 30,R_VSRC(86),10
-    R4_V_FMAC_F32_E32 31,R_VSRC(87),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),112
-    R4_V_AND_B32_E32 9,31,112
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),113
-    R4_V_AND_B32_E32 11,31,113
-    R4_V_ADD_F32_E32 8,R_VSRC(8),124
-    R4_V_ADD_F32_E32 9,R_VSRC(9),124
-    R4_V_ADD_F32_E32 10,R_VSRC(10),124
-    R4_V_ADD_F32_E32 11,R_VSRC(11),124
-    R4_V_FMAC_F32_E32 32,R_VSRC(88),8
-    R4_V_FMAC_F32_E32 33,R_VSRC(89),9
-    R4_V_FMAC_F32_E32 34,R_VSRC(90),10
-    R4_V_FMAC_F32_E32 35,R_VSRC(91),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),114
-    R4_V_AND_B32_E32 9,31,114
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),115
-    R4_V_AND_B32_E32 11,31,115
-    R4_V_ADD_F32_E32 8,R_VSRC(8),125
-    R4_V_ADD_F32_E32 9,R_VSRC(9),125
-    R4_V_ADD_F32_E32 10,R_VSRC(10),125
-    R4_V_ADD_F32_E32 11,R_VSRC(11),125
-    R4_V_FMAC_F32_E32 36,R_VSRC(92),8
-    R4_V_FMAC_F32_E32 37,R_VSRC(93),9
-    R4_V_FMAC_F32_E32 38,R_VSRC(94),10
-    R4_V_FMAC_F32_E32 39,R_VSRC(95),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),116
-    R4_V_AND_B32_E32 9,31,116
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),117
-    R4_V_AND_B32_E32 11,31,117
-    R4_V_ADD_F32_E32 8,R_VSRC(8),126
-    R4_V_ADD_F32_E32 9,R_VSRC(9),126
-    R4_V_ADD_F32_E32 10,R_VSRC(10),126
-    R4_V_ADD_F32_E32 11,R_VSRC(11),126
-    R4_V_FMAC_F32_E32 40,R_VSRC(96),8
-    R4_V_FMAC_F32_E32 41,R_VSRC(97),9
-    R4_V_FMAC_F32_E32 42,R_VSRC(98),10
-    R4_V_FMAC_F32_E32 43,R_VSRC(99),11
-    R4_V_LSHLREV_B32_E32 8,R_IMM(16),118
-    R4_V_AND_B32_E32 9,31,118
-    R4_V_LSHLREV_B32_E32 10,R_IMM(16),119
-    R4_V_AND_B32_E32 11,31,119
-    R4_V_ADD_F32_E32 8,R_VSRC(8),127
-    R4_V_ADD_F32_E32 9,R_VSRC(9),127
-    R4_V_ADD_F32_E32 10,R_VSRC(10),127
-    R4_V_ADD_F32_E32 11,R_VSRC(11),127
-    R4_V_FMAC_F32_E32 44,R_VSRC(100),8
-    R4_V_FMAC_F32_E32 45,R_VSRC(101),9
-    R4_V_FMAC_F32_E32 46,R_VSRC(102),10
-    R4_V_FMAC_F32_E32 47,R_VSRC(103),11
+
+    %assign _c 0
+    %rep 8
+    R4_GLOBAL_LOAD_B128  48, 1, 8,  (_c * 4096)
+    R4_GLOBAL_LOAD_B64   52, 2, 12, (16384 + _c * 2048)
+    R4_GLOBAL_LOAD_B32   54, 3, 10, (2048  + _c * 256)
+    R4_S_WAIT_LOADCNT    0
+    R4_V_LSHLREV_B32_E32 60, R_IMM(16), 52
+    R4_V_AND_B32_E32     61, 31,        52
+    R4_V_LSHLREV_B32_E32 62, R_IMM(16), 53
+    R4_V_AND_B32_E32     63, 31,        53
+    R4_V_ADD_F32_E32     60, R_VSRC(60), 54
+    R4_V_ADD_F32_E32     61, R_VSRC(61), 54
+    R4_V_ADD_F32_E32     62, R_VSRC(62), 54
+    R4_V_ADD_F32_E32     63, R_VSRC(63), 54
+    R4_V_FMAC_F32_E32    (16 + _c * 4 + 0), R_VSRC(48), 60
+    R4_V_FMAC_F32_E32    (16 + _c * 4 + 1), R_VSRC(49), 61
+    R4_V_FMAC_F32_E32    (16 + _c * 4 + 2), R_VSRC(50), 62
+    R4_V_FMAC_F32_E32    (16 + _c * 4 + 3), R_VSRC(51), 63
+    %assign _c _c + 1
+    %endrep
+
 .conv_done:
     ; If mode == 0: skip residual & RMSNorm -> go straight to FP8 quant!
     R4_S_CMP_EQ_U32      20, R_IMM(0)
@@ -441,23 +265,18 @@ times (256 - 64) db 0
 
     ; Mode 1: Add residual x_hidden, store updated x_hidden, accumulate sum_sq in v4!
     R4_V_MOV_B32_E32     4, R_IMM(0)
-    R4_GLOBAL_LOAD_B128 48,1,14,0
-    R4_GLOBAL_LOAD_B128 52,1,14,4096
-    R4_GLOBAL_LOAD_B128 56,1,14,8192
-    R4_GLOBAL_LOAD_B128 60,1,14,12288
-    R4_GLOBAL_LOAD_B128 64,1,14,16384
-    R4_GLOBAL_LOAD_B128 68,1,14,20480
-    R4_GLOBAL_LOAD_B128 72,1,14,24576
-    R4_GLOBAL_LOAD_B128 76,1,14,28672
-    %assign _c 0
-    %rep 8
-    R4_GLOBAL_LOAD_B64   (80 + _c * 2), 2, 18, (_c * 2048)
-    %assign _c _c + 1
-    %endrep
-    R4_S_WAIT_LOADCNT 0
+    %assign _b 0
+    %rep 2
         %assign _k 0
-        %rep 8
-        %assign _c _k
+        %rep 4
+        %assign _c (_b * 4 + _k)
+        R4_GLOBAL_LOAD_B128  (48 + _k * 4), 1, 14, (_c * 4096)
+        %assign _k _k + 1
+        %endrep
+        R4_S_WAIT_LOADCNT    0
+        %assign _k 0
+        %rep 4
+        %assign _c (_b * 4 + _k)
         R4_V_ADD_F32_E32     (16 + _c * 4 + 0), R_VSRC(16 + _c * 4 + 0), (48 + _k * 4 + 0)
         R4_V_ADD_F32_E32     (16 + _c * 4 + 1), R_VSRC(16 + _c * 4 + 1), (48 + _k * 4 + 1)
         R4_V_ADD_F32_E32     (16 + _c * 4 + 2), R_VSRC(16 + _c * 4 + 2), (48 + _k * 4 + 2)
@@ -469,6 +288,8 @@ times (256 - 64) db 0
         R4_V_FMAC_F32_E32    4, R_VSRC(16 + _c * 4 + 3), (16 + _c * 4 + 3)
         %assign _k _k + 1
         %endrep
+        %assign _b _b + 1
+    %endrep
     R4_S_BRANCH          .do_rmsnorm
 
 .mode2_load:
@@ -476,11 +297,6 @@ times (256 - 64) db 0
     %assign _c 0
     %rep 8
     R4_GLOBAL_LOAD_B128  (16 + _c * 4), 1, 26, (_c * 4096)
-    %assign _c _c + 1
-    %endrep
-    %assign _c 0
-    %rep 8
-    R4_GLOBAL_LOAD_B64   (80 + _c * 2), 2, 18, (_c * 2048)
     %assign _c _c + 1
     %endrep
     R4_S_WAIT_LOADCNT    0
@@ -498,13 +314,21 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     10, 22, 10                 ; + eps
     R4_V_RSQ_F32_E32     10, R_VSRC(10)             ; inv_rms
 
+    ; Load all 8 chunks of norm_w_bf16 (16 dwords -> v[48..63]) in ONE parallel batch!
+    %assign _c 0
+    %rep 8
+    R4_GLOBAL_LOAD_B64   (48 + _c * 2), 2, 18, (_c * 2048)
+    %assign _c _c + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+
     ; Multiply v[16..47] *= inv_rms * w (standard post-scaled RMSNorm!)
     %assign _c 0
     %rep 8
-    R4_V_LSHLREV_B32_E32 11, R_IMM(16), (80 + _c * 2)
-    R4_V_AND_B32_E32     12, 31,        (80 + _c * 2)
-    R4_V_LSHLREV_B32_E32 13, R_IMM(16), (81 + _c * 2)
-    R4_V_AND_B32_E32     14, 31,        (81 + _c * 2)
+    R4_V_LSHLREV_B32_E32 11, R_IMM(16), (48 + _c * 2)
+    R4_V_AND_B32_E32     12, 31,        (48 + _c * 2)
+    R4_V_LSHLREV_B32_E32 13, R_IMM(16), (49 + _c * 2)
+    R4_V_AND_B32_E32     14, 31,        (49 + _c * 2)
     R4_V_MUL_F32_E32     (16 + _c * 4 + 0), R_VSRC(16 + _c * 4 + 0), 10
     R4_V_MUL_F32_E32     (16 + _c * 4 + 1), R_VSRC(16 + _c * 4 + 1), 10
     R4_V_MUL_F32_E32     (16 + _c * 4 + 2), R_VSRC(16 + _c * 4 + 2), 10
@@ -530,7 +354,8 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     4, R_IMM(0)
     %assign _i 16
     %rep 32
-    dd 0xd5160204, (0x02000104 | ((256+_i)<<9)) ; v_max_num_f32 v4,v4,|v_i|
+    R4_V_AND_B32_E32     8, 32, _i
+    R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
     %assign _i _i + 1
     %endrep
 

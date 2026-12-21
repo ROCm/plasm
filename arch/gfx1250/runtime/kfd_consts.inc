@@ -84,3 +84,6 @@
 %define PM4_INDIRECT_BUFFER_HDR     0xC0023F00  ; TYPE3(IT_INDIRECT_BUFFER=0x3F, count=2 -> 4 dws)
 %define PM4_IB_SIZE_MASK            0x000FFFFF  ; bits [19:0] = IB_SIZE in dwords
 %define PM4_IB_VALID                0x00800000  ; bit 23 = INDIRECT_BUFFER_VALID (GFX12/1250 MEC)
+
+; --- Distinct negative error code for GPU wait/sync timeout (outside Linux -errno [-4095..-1]) ---
+%define KFD_ERR_WAIT_TIMEOUT        -4097

@@ -24,6 +24,7 @@
 %ifndef KV_SWA_MAX_PAGES_DEFAULT
 %define KV_SWA_MAX_PAGES_DEFAULT ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE + 1)
 %endif
+%define KV_SWA_WINDOW_PAGES     (KV_SWA_WINDOW_DEFAULT / KV_PAGE_SIZE) ; 128 pages (2048 tokens)
 
 ; --- RadixAttention Constants ---
 %define RADIX_NULL              0xFFFFFFFF      ; sentinel index (u32)
@@ -37,7 +38,8 @@
 %define RADIX_NODE_VALID        1               ; bit 0: node is live in tree
 %define RADIX_NODE_PINNED_SYS   2               ; bit 1: permanently pinned (never evicted)
 %define RADIX_NODE_SWA_LIVE     4               ; bit 2: pid_swa is valid & retained
-%define RADIX_NODE_IN_LRU       8               ; bit 3: currently linked in intrusive LRU list
+%define RADIX_NODE_IN_LRU       8               ; bit 3: currently linked in intrusive full leaf LRU list
+%define RADIX_NODE_IN_SWA_LRU   16              ; bit 4: currently linked in intrusive SWA LRU list
 
 ; --- Chained Block Hash Constants (FNV-1a 64 + SplitMix64) ---
 %define RADIX_FNV_OFFSET        0xCBF29CE484222325
@@ -73,10 +75,10 @@ struc RadixNode
     .tok_arena_off:     resd 1      ; +0x1C index into tok_arena (64 bytes per node = u32[16])
     .lru_full_prev:     resd 1      ; +0x20 intrusive doubly-linked LRU prev (towards MRU head)
     .lru_full_next:     resd 1      ; +0x24 intrusive doubly-linked LRU next (towards LRU tail)
-    .lru_swa_prev:      resd 1      ; +0x28 intrusive doubly-linked SWA LRU prev (reserved)
-    .lru_swa_next:      resd 1      ; +0x2C intrusive doubly-linked SWA LRU next (reserved)
+    .lru_swa_prev:      resd 1      ; +0x28 intrusive doubly-linked SWA LRU prev (towards MRU head)
+    .lru_swa_next:      resd 1      ; +0x2C intrusive doubly-linked SWA LRU next (towards LRU tail)
     .last_access_step:  resq 1      ; +0x30 monotonic scheduler access counter
-    .flags:             resd 1      ; +0x38 bit0=VALID, bit1=PINNED_SYS, bit2=SWA_LIVE, bit3=IN_LRU
+    .flags:             resd 1      ; +0x38 bit0=VALID, bit1=PINNED_SYS, bit2=SWA_LIVE, bit3=IN_LRU, bit4=IN_SWA_LRU
     ._pad:              resd 1      ; +0x3C exact 64B cache line
 endstruc
 
@@ -119,71 +121,20 @@ struc RadixTree
     .stat_hits:         resq 1      ; +0x60 cumulative matched pages
     .stat_lookups:      resq 1      ; +0x68 cumulative queried pages
     .stat_evictions:    resq 1      ; +0x70 cumulative evicted nodes
-    ._pad:              resq 1      ; +0x78 padding to 128 bytes
+    .lru_swa_head:      resd 1      ; +0x78 MRU head of unpinned live-SWA nodes (RADIX_NULL if empty)
+    .lru_swa_tail:      resd 1      ; +0x7C LRU tail of unpinned live-SWA nodes (tombstone from here)
 endstruc
 
-%ifdef PLASM_KV_HOST_TIER
 ; ============================================================================
-; Host-DRAM KV tier (build flag PLASM_KV_HOST_TIER; default off).
-; A device-evicted radix node keeps its tree position and moves its KV page to
-; a host-arena slot ("page-out"); a later match allocates a fresh device page
-; and queues a "page-in". The engine executes the queued copies (page-outs
-; first, then page-ins) before the next forward, then calls
-; radix_tier_xfer_done. See arch/gfx1250/engines/ergo/serve/KV_TIER.md.
-;
-; Invariants (tier build):
-; - device-resident  <=> !(flags & RADIX_NODE_HOST); host nodes have
-;   pid_full == pid_swa == RADIX_NULL and a valid host_slot.
-; - children of a host node are host nodes (page-in walks root->leaf, insert
-;   adopts the caller's page for an existing host node).
-; - device LRU (lru_head/lru_tail) holds device nodes with ref_cnt == 0,
-;   dev_child_cnt == 0, not PINNED_SYS ("device leaves").
-; - host LRU (RadixHostTier.hlru_*) holds host nodes with child_cnt == 0;
-;   evicting from it really drops the node.
+; RadixDemoteRec (80 bytes): one page handed from radix_evict_lru_ex to the
+; host offload tier (kv_host_tier.asm). The caller owns pid_full's reference.
 ; ============================================================================
-%define RADIX_NODE_HOST         16              ; bit 4: KV lives in host slot RN_HOST_SLOT
-%define RADIX_NODE_HOST_SWA     32              ; bit 5: host copy includes the SWA-layer page
-%define RADIX_NODE_IN_HLRU      64              ; bit 6: linked in the host LRU
-%define RADIX_NODE_XFER_PEND    128             ; bit 7: page-in queued, not flushed (never device-evict)
-%define RADIX_NODE_OUT_PEND     256             ; bit 8: page-out queued, not flushed (drop/adopt cancels it)
-
-%define RN_HOST_SLOT            RadixNode._pad          ; u32 host slot (RADIX_NULL if none)
-%define RN_DEV_CHILD            RadixNode.lru_swa_prev  ; u32 device-resident child count
-%define RN_SWA_DIST             RadixNode.lru_swa_next  ; u32 min distance (pages) from a paged-out
-                                                        ; child to a leaf/branch below it (RADIX_NULL = none)
-%define RT_TIER                 RadixTree._pad          ; RadixHostTier* (0 = tier detached)
-
-; One queued copy (16 B). The same layout is the k_kv_page_copy_ergo pair list.
-struc KvXfer
-    .dev_full:          resd 1      ; +0x00 device page (full-attention layers)
-    .dev_swa:           resd 1      ; +0x04 device page (SWA layers) or RADIX_NULL
-    .host_slot:         resd 1      ; +0x08 host arena slot
-    .node:              resd 1      ; +0x0C radix node (host bookkeeping only)
+struc RadixDemoteRec
+    .block_hash:        resq 1      ; +0x00 chained block hash of the evicted node
+    .pid_full:          resd 1      ; +0x08 full-pool page (reference owned by caller)
+    .pid_swa:           resd 1      ; +0x0C live SWA page (reference owned by caller) or RADIX_NULL
+    .tok:               resd 16     ; +0x10 the node's 16 tokens
 endstruc
 
-; RadixHostTier (128 bytes). Arena: n_slots * 16 + max_xfer * 32 bytes.
-struc RadixHostTier
-    .slot_free_stack:   resq 1      ; +0x00 u32[n_slots]
-    .slot_owner:        resq 1      ; +0x08 u32[n_slots] node index (RADIX_NULL = free)
-    .slot_prev:         resq 1      ; +0x10 u32[n_slots] host LRU prev (towards MRU head)
-    .slot_next:         resq 1      ; +0x18 u32[n_slots] host LRU next (towards LRU tail)
-    .out_list:          resq 1      ; +0x20 KvXfer[max_xfer] pending page-outs (device -> host)
-    .in_list:           resq 1      ; +0x28 KvXfer[max_xfer] pending page-ins (host -> device)
-    .n_slots:           resd 1      ; +0x30
-    .free_top:          resd 1      ; +0x34
-    .hlru_head:         resd 1      ; +0x38 host LRU MRU slot
-    .hlru_tail:         resd 1      ; +0x3C host LRU LRU slot (drop from here)
-    .hlru_count:        resd 1      ; +0x40
-    .max_xfer:          resd 1      ; +0x44 capacity of each list
-    .n_out:             resd 1      ; +0x48
-    .n_in:              resd 1      ; +0x4C
-    .stat_pageouts:     resq 1      ; +0x50 cumulative page-outs (nodes)
-    .stat_pageins:      resq 1      ; +0x58 cumulative page-ins (nodes)
-    .stat_host_drops:   resq 1      ; +0x60 host nodes really dropped
-    .stat_adopts:       resq 1      ; +0x68 host nodes refilled by radix_insert
-    .stat_xfer_full:    resq 1      ; +0x70 page-out/page-in refused (list full / no page)
-    ._pad:              resq 1      ; +0x78
-endstruc
-%endif ; PLASM_KV_HOST_TIER
 
 %endif ; SERVING_CONSTS_INC

@@ -3,21 +3,30 @@
 ; (wm = w % BIG_WM, wn = w / BIG_WM) with exactly the AB kernel's per-wave WMMA sequence, fragment layout
 ; and K order, so C is bit-identical to k_cb_gemm_bf16_m64_n64_ab for the same split_k.
 ; The waves share LDS panels: per K=64 stage there are BIG_WM A panels and 2 B panels of 64 rows x 144 B;
-; wave w < BIG_WM + 2 issues the TDM load of panel w. Three stages, one workgroup barrier per stage
-; (it publishes stage s and retires all reads of stage s-1 before that buffer is refilled with stage s+2).
+; wave w < BIG_WM + 2 issues the TDM load of panel w. NSTAGE-deep TDM ring (default 4; prefetch distance
+; NSTAGE-1), one workgroup barrier per stage (it publishes stage s and retires all reads of stage s-1 before
+; that buffer is refilled with stage s+NSTAGE-1). The ring depth changes only when loads are issued and waited
+; for, never the per-wave WMMA sequence or K order, so C is the same bits at any NSTAGE.
 ; Same 48-byte arguments as k_cb_gemm_bf16_m64_n64_ab, flags = 0 only (F32 out / split-K partials).
 ; N % 128 == 0, M > 0, K / split_k >= 128 and a multiple of 64.
-; Launch ceil(M / (64*BIG_WM)) * (N / 128) * split_k workgroups of 64*BIG_WM threads, LDS_BYTES of LDS.
+; Launch ceil(M / (64*BIG_WM)) * (N / 128) * split_k workgroups of 64*BIG_WM threads, LDS_BYTES of LDS
+; (BIG_WM=2: 147456 at NSTAGE=4, 110592 at NSTAGE=3).
 bits 64
 %include "gfx1250_strict.inc"
 
 %ifndef BIG_WM
-%define BIG_WM 2                        ; 2 -> 128x128 (4 waves, 108 KiB), 4 -> 256x128 (8 waves, 162 KiB)
+%define BIG_WM 2                        ; 2 -> 128x128 (4 waves), 4 -> 256x128 (8 waves)
+%endif
+%ifndef NSTAGE
+%define NSTAGE 4                        ; TDM ring depth; was 3 (110592 B LDS at BIG_WM=2)
+%endif
+%if NSTAGE < 3 || NSTAGE > 4
+%error "NSTAGE must be 3 or 4"
 %endif
 %define NPANEL      (BIG_WM + 2)
 %define PANEL_BYTES (64 * 144)
 %define STAGE_BYTES (NPANEL * PANEL_BYTES)
-%define LDS_BYTES   (3 * STAGE_BYTES)
+%define LDS_BYTES   (NSTAGE * STAGE_BYTES)
 %define ACC         80      ; v16:47 = A, v48:79 = B, v80:207 = 16 accumulators
 %if BIG_WM == 2
 %define TILE_M_SHIFT 7
@@ -43,11 +52,11 @@ bits 64
     R4_S_MOV_B32       47, R_IMM(0)
 %endmacro
 
-; This wave's panel of stage %1 (s48+%1 = LDS destination); s53 = 1 if this wave loads.
+; This wave's panel of stage %1 (s72+%1 = LDS destination); s53 = 1 if this wave loads.
 %macro PREFETCH 1
     R4_S_CMP_EQ_U32     53, R_IMM(0)
     R4_S_CBRANCH_SCC1   %%skip
-    R4_S_MOV_B32        33, (48 + %1)
+    R4_S_MOV_B32        33, (72 + %1)
     G1250_TENSOR_LOAD_TO_LDS 32,40
     R4_S_ADD_CO_U32      34, 34, 51
     R4_S_ADD_CO_CI_U32   35, 35, R_IMM(0)
@@ -56,8 +65,8 @@ bits 64
 
 ; Identical to the AB kernel's DOT except that the A and B panels have separate bases (v0 = A, v3 = B).
 %macro DOT 1
-    R4_V_ADD_NC_U32_E32 0, (56+2*%1), 4
-    R4_V_ADD_NC_U32_E32 3, (57+2*%1), 4
+    R4_V_ADD_NC_U32_E32 0, (76+2*%1), 4
+    R4_V_ADD_NC_U32_E32 3, (77+2*%1), 4
     %assign half 0
     %rep 2
         %assign row 0
@@ -193,20 +202,22 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      6, 6, 24
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
 
-    ; LDS: load destination of stage p = p*STAGE + w*PANEL (s48..50);
-    ; DOT bases: A = p*STAGE + wm*PANEL (s56/58/60), B = p*STAGE + (BIG_WM + wn)*PANEL (s57/59/61).
+    ; LDS: load destination of stage p = p*STAGE + w*PANEL (s72 + p);
+    ; DOT bases: A = p*STAGE + wm*PANEL (s76 + 2p), B = p*STAGE + (BIG_WM + wn)*PANEL (s77 + 2p).
+    ; (s72.. / s76..: the old s48.. / s56.. would collide with the s51/s52 temps at NSTAGE=4.)
     R4_S_MOV_B32_LIT     20, PANEL_BYTES
-    R4_S_MUL_I32         48, 29, 20
-    R4_S_MUL_I32         56, 30, 20
+    R4_S_MUL_I32         72, 29, 20
+    R4_S_MUL_I32         76, 30, 20
     R4_S_ADD_CO_U32      21, 31, R_IMM(BIG_WM)
-    R4_S_MUL_I32         57, 21, 20
+    R4_S_MUL_I32         77, 21, 20
     R4_S_MOV_B32_LIT     20, STAGE_BYTES
-    R4_S_ADD_CO_U32      49, 48, 20
-    R4_S_ADD_CO_U32      58, 56, 20
-    R4_S_ADD_CO_U32      59, 57, 20
-    R4_S_ADD_CO_U32      50, 49, 20
-    R4_S_ADD_CO_U32      60, 58, 20
-    R4_S_ADD_CO_U32      61, 59, 20
+    %assign b 1
+    %rep (NSTAGE - 1)
+    R4_S_ADD_CO_U32      (72 + b), (71 + b), 20
+    R4_S_ADD_CO_U32      (76 + 2*b), (74 + 2*b), 20
+    R4_S_ADD_CO_U32      (77 + 2*b), (75 + 2*b), 20
+    %assign b b+1
+    %endrep
 
     R4_S_MOV_B32_LIT     51, 0x01ffffff
     R4_S_MOV_B32_LIT     52, 0x80000000
@@ -227,35 +238,61 @@ times (256 - 64) db 0
         R4_V_MOV_B32_E32 reg, R_IMM(0)
         %assign reg reg+1
     %endrep
-    PREFETCH 1
-    ; s23 = stages remaining including the current one (>= 2).
+    ; s23 = stages remaining including the current one (>= 2). Prefetch stages 1 .. NSTAGE-2; with only b < NSTAGE-1
+    ; stages in total, stop after b of them and run tail b (never load past the K slice).
+    %assign b 1
+    %rep (NSTAGE - 2)
+    %if b >= 2
+    R4_S_CMP_EQ_U32 23, R_IMM(b)
+    R4_S_CBRANCH_SCC1 .tail_%[b]
+    %endif
+    PREFETCH b
+    %assign b b+1
+    %endrep
+    ; Steady state: NSTAGE-1 stages in flight; step j waits for stage j (NSTAGE-2 may stay in flight),
+    ; then refills the buffer of stage j-1 with stage j+NSTAGE-1.
 .loop:
-    R4_S_CMP_GE_U32 23, R_IMM(5)
+    R4_S_CMP_GE_U32 23, R_IMM(2*NSTAGE-1)
     R4_S_CBRANCH_SCC0 .tail
-    STEP 0, 1, 2
-    STEP 1, 1, 0
-    STEP 2, 1, 1
-    R4_S_SUB_CO_U32 23, 23, R_IMM(3)
+    %assign j 0
+    %rep NSTAGE
+    STEP j, (NSTAGE-2), ((j+NSTAGE-1) % NSTAGE)
+    %assign j j+1
+    %endrep
+    R4_S_SUB_CO_U32 23, 23, R_IMM(NSTAGE)
     R4_S_BRANCH .loop
 .tail:
-    R4_S_CMP_EQ_U32 23, R_IMM(2)
-    R4_S_CBRANCH_SCC1 .last2
-    R4_S_CMP_EQ_U32 23, R_IMM(3)
-    R4_S_CBRANCH_SCC1 .last3
-    ; 4 remaining
-    STEP 0, 1, 2
-    STEP 1, 1, 0
-    STEP 2, 1, -1
-    STEP 0, 0, -1
+    %assign r (NSTAGE-1)
+    %rep NSTAGE
+    R4_S_CMP_EQ_U32 23, R_IMM(r)
+    R4_S_CBRANCH_SCC1 .tail_%[r]
+    %assign r r+1
+    %endrep
     R4_S_BRANCH .done
-.last3:
-    STEP 0, 1, 2
-    STEP 1, 1, -1
-    STEP 2, 0, -1
+    ; Tail r (r stages left, 2 <= r <= 2*NSTAGE-2): step j may leave min(NSTAGE-2, r-1-j) loads in flight
+    ; and prefetches only while a stage remains to be loaded (j < r-NSTAGE+1).
+    %assign r 2
+    %rep (2*NSTAGE-3)
+.tail_%[r]:
+    %assign j 0
+    %rep r
+        %assign w (r-1-j)
+        %if w > (NSTAGE-2)
+            %assign w (NSTAGE-2)
+        %endif
+        %if j < (r-NSTAGE+1)
+            %assign pf ((j+NSTAGE-1) % NSTAGE)
+        %else
+            %assign pf -1
+        %endif
+    STEP (j % NSTAGE), w, pf
+        %assign j j+1
+    %endrep
+    %if r < (2*NSTAGE-2)
     R4_S_BRANCH .done
-.last2:
-    STEP 0, 1, -1
-    STEP 1, 0, -1
+    %endif
+    %assign r r+1
+    %endrep
 .done:
     ; This wave's sub-tile origin.
     R4_S_LSHL_B32 20, 30, R_IMM(6)

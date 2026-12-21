@@ -82,7 +82,9 @@ REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERN
 # --- Host objects ---
 SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree.o $(BUILD)/scheduler.o
 # Extra host sources other agents add here (e.g. ergo_sample_host.asm) are linked automatically.
-EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm,$(wildcard *.asm))
+# ergo_kv_tier.asm (host-DRAM KV tier, unreviewed 12-21 agent work) targets a radix_tier_* API that main's host
+# KV offload tier (#109) replaced; not built until it is ported (see KV_TIER.md).
+EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm ergo_kv_tier.asm,$(wildcard *.asm))
 EXTRA_OBJS := $(patsubst %.asm,$(BUILD)/%.o,$(EXTRA_SRCS))
 # DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 7 kernel images are installed into build/.
 DSPARK_OBJS := dspark/build/dspark_runner.o dspark/build/safetensors_dspark.o

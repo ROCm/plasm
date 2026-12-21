@@ -438,16 +438,17 @@ times (256 - 64) db 0
 .ag_spin:
     G1250_GLOBAL_LOAD_B128_SYS 44, 13, 4, 0
     R4_S_WAIT_LOADCNT    0
-    ; Reduce only the received BF16 words. Signed minimum -32768 is the sentinel.
-    dd 0xcc084000 | (56), 0x1a020100 | (44) | ((45) << 9)  ; v_pk_min_i16
-    dd 0xcc084000 | (57), 0x1a020100 | (46) | ((47) << 9)  ; v_pk_min_i16
-    dd 0xcc084000 | (56), 0x1a020100 | (57) | ((56) << 9)  ; v_pk_min_i16
-    R4_V_LSHLREV_B32_E32 57, R_IMM(16), 56
-    R4_V_AND_B32_E32     56, 31, 56
-    R4_V_CMP_EQ_U32_E32  35, 57
-    R4_S_MOV_B32         38, S_VCC_LO
+    R4_S_MOV_B32         38, R_IMM(0)
+    %assign _d 0
+    %rep 4
+    R4_V_LSHLREV_B32_E32 56, R_IMM(16), (44 + _d)
     R4_V_CMP_EQ_U32_E32  35, 56
     R4_S_OR_B32          38, 38, S_VCC_LO
+    R4_V_AND_B32_E32     56, 31, (44 + _d)
+    R4_V_CMP_EQ_U32_E32  35, 56
+    R4_S_OR_B32          38, 38, S_VCC_LO
+    %assign _d _d + 1
+    %endrep
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC1    .ag_clr
     R4_S_NOP             15

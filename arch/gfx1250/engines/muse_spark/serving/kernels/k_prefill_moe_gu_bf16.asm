@@ -53,7 +53,7 @@ bits 64
 %include "muse_batch_consts.inc"
 
 %ifndef TDM_FLAGS
-%define TDM_FLAGS       TDM_FLAG_TH_NT
+%define TDM_FLAGS       TDM_FLAG_DEFAULT
 %endif
 
 %define WAVES_PER_WG    4

@@ -29,6 +29,7 @@ def test_watchdog(tmp_path, mode, mirror):
 bits 64
 default rel
 %include "scheduler_consts.inc"
+%include "{ROOT}/arch/gfx1250/runtime/kfd_consts.inc"
 %define SV_SCHED_MAX_REQS 1
 {cb}
 extern sched_step_complete, sched_reap_finished, sched_cancel_req
@@ -37,6 +38,7 @@ section .bss
 sv_cb_sched: resb Scheduler_size
 sv_cb_req_st: resb CbReqState_size
 closed: resd 1
+sv_gpu_fault: resd 1
 section .text
 watchdog:
     push r12
