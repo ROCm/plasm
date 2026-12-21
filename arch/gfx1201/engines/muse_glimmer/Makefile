@@ -9,7 +9,7 @@ OBJDUMP ?= $(if $(wildcard /opt/rocm/llvm/bin/llvm-objdump),/opt/rocm/llvm/bin/l
 KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_q4k_wmma_pf_gu k_embed_q4k k_qk_norm_rope_kv k_gqa_gate_q8 k_gqa_wmma_pf \
            k_gqa_splitkv_s1 k_gqa_splitkv_s2 k_swiglu_q8 \
-           k_lmhead_q4k_argmax k_argmax_partials k_gqa_dec_sk_s1 k_gqa_dec_sk_s2 k_gather_rows \
+           k_lmhead_q4k_argmax k_argmax_partials k_gqa_dec_sk_s1 k_gqa_dec_sk_s2 k_gather_rows k_row_nll \
            k_df_concat_q8 k_df_bf16_mm k_df_dyn_conv_q8 \
            k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2 \
            k_logit_sample k_q4k_wmma_sk

@@ -49,7 +49,8 @@ default rel
 %define KSLOT_GQA_DEC_S2        0x5C000
 %define KSLOT_Q4K_WMMA_SK       0x60000
 %define KSLOT_GATHER_ROWS       0x64000
-%define KSLOT_CODE_SIZE         0x68000         ; 416 KiB (26 slots x 16 KiB)
+%define KSLOT_ROW_NLL           0x68000
+%define KSLOT_CODE_SIZE         0x6C000         ; 432 KiB (27 slots x 16 KiB)
 %ifndef MG_B16_MAX_B
 %define MG_B16_MAX_B            0               ; B <= this: k_q4k_wmma_b16 + k_swiglu_q8 path
 %endif
@@ -115,6 +116,8 @@ rel_gguf:       db 'muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',0
 rel_df_gguf:    db 'muse-glimmer-1.5-30b/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',0
 opt_ids_file:   db '--ids-file',0
 opt_no_dflash:  db '--no-dflash',0
+opt_tf:         db '--tf',0
+m_tf:           db 'F:',0
 m_banner:       db '=== MUSE-GLIMMER-1.5-30B PURE-NASM ZERO-LIBC /dev/kfd ENGINE ===',10,0
 m_fail:         db 'MUSE-KFD FAIL code=0x',0
 m_nl:           db 10,0
@@ -181,6 +184,7 @@ INCBIN_K bk_logit_sample,     "build/k_logit_sample.bin"
 INCBIN_K bk_gqa_dec_s1,       "build/k_gqa_dec_sk_s1.bin"
 INCBIN_K bk_gqa_dec_s2,       "build/k_gqa_dec_sk_s2.bin"
 INCBIN_K bk_gather_rows,      "build/k_gather_rows.bin"
+INCBIN_K bk_row_nll,          "build/k_row_nll.bin"
 
 align 8
 samp_zero:      dq 0x0000000000000000       ; 0.0
@@ -265,6 +269,7 @@ next_tok_buf:   resd 1
 
 cli_ids_path:   resq 1
 cli_max_new:    resd 1
+cli_tf_n:       resd 1          ; --tf N: last N ids of --ids-file are teacher-forced
 _pad_bss:       resd 1
 
 %include "model_paths.inc"
@@ -3232,6 +3237,8 @@ run_cli_request:
 .pf_done_inj:
     mov dword [g_save_taps],0
     mov ebx,r12d
+    cmp dword [cli_tf_n],0
+    jne .tf_run
 
     mov edi,CLOCK_MONOTONIC
     lea rsi,[ts_t1]
@@ -3490,6 +3497,120 @@ run_cli_request:
     call print_dec
     lea rdi,[m_nl]
     call kfd_print_str
+    jmp .cli_ret
+
+    ; Teacher forcing (--tf N): run the forced ids through the DFlash-2 verify forward in
+    ; 16-row blocks; per row print "F:<argmax>:<top1 logit f32>:<top2 logit f32>:<lse f32>:
+    ; <logit of the next forced id f32>" (hex; NLL of the next forced id = lse - logit).
+    ; Row i predicts the token after forced id i. The first line is the prefill argmax.
+.tf_run:
+    lea rdi,[m_tf]
+    call kfd_print_str
+    mov edi,r14d
+    call kfd_print_hex64
+    lea rdi,[m_colon]
+    call kfd_print_str
+    xor edi,edi
+    call kfd_print_hex64
+    lea rdi,[m_colon]
+    call kfd_print_str
+    xor edi,edi
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+    xor r15d,r15d               ; forced ids consumed
+.tf_lp:
+    lea eax,[r15d + 16]
+    cmp eax,[cli_tf_n]
+    ja .cli_ret
+    mov rbp,[g_arena]
+    add rbp,ARENA_ROW_META
+    xor ecx,ecx
+.tf_fill:
+    cmp ecx,16
+    jae .tf_fwd
+    lea edx,[ebx + r15d]
+    add edx,ecx                 ; position of forced id
+    mov [rbp + rcx*8 + 0],edx
+    mov dword [rbp + rcx*8 + 4],0
+    mov eax,[prompt_ids + rdx*4]
+    mov [b_tok_ids + rcx*4],eax
+    inc ecx
+    jmp .tf_fill
+.tf_fwd:
+    mov dword [g_is_df_verify],1
+    mov edi,16
+    mov esi,16
+    xor edx,edx
+    call muse_forward_cb
+    mov dword [g_is_df_verify],0
+    ; NLL of the next forced id per row: targets -> ARENA_LM_ROW_IDX, {lse, logit} -> +0x100
+    mov rbp,[g_arena]
+    xor ecx,ecx
+.tf_tgt:
+    lea edx,[ebx + r15d + 1]
+    add edx,ecx
+    mov eax,[prompt_ids + rdx*4]
+    mov [rbp + ARENA_LM_ROW_IDX + rcx*4],eax
+    inc ecx
+    cmp ecx,16
+    jb .tf_tgt
+    mov rax,[g_arena]
+    add rax,ARENA_KA_BASE
+    mov [g_ka_ptr],rax
+    ALLOC_KA r9
+    mov r10,[g_act]
+    lea rax,[r10 + ACT_DF_LOGITS]
+    mov [r9+0x00],rax
+    lea rax,[rbp + ARENA_LM_ROW_IDX]
+    mov [r9+0x08],rax
+    lea rax,[rbp + ARENA_LM_ROW_IDX + 0x100]
+    mov [r9+0x10],rax
+    mov dword [r9+0x18],MG_VOCAB
+    mov dword [r9+0x1C],0
+    ENQ_REG KSLOT_ROW_NLL, 16 * 256, 256, 1040, 1
+    call kfd_kick
+    call kfd_sync
+    xor r13d,r13d
+.tf_pr:
+    cmp r13d,16
+    jae .tf_next
+    lea rdi,[m_tf]
+    call kfd_print_str
+    mov rax,[g_arena]
+    mov edi,[rax + ARENA_OUT_IDS + r13*4]
+    call kfd_print_hex64
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov rax,[g_arena]
+    mov ecx,r13d
+    shl ecx,6
+    mov edi,[rax + rcx + ARENA_DF_UNARY]
+    call kfd_print_hex64
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov rax,[g_arena]
+    mov ecx,r13d
+    shl ecx,6
+    mov edi,[rax + rcx + ARENA_DF_UNARY + 4]
+    call kfd_print_hex64
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov rax,[g_arena]
+    mov edi,[rax + ARENA_LM_ROW_IDX + 0x100 + r13*8]
+    call kfd_print_hex64
+    lea rdi,[m_colon]
+    call kfd_print_str
+    mov rax,[g_arena]
+    mov edi,[rax + ARENA_LM_ROW_IDX + 0x104 + r13*8]
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+    inc r13d
+    jmp .tf_pr
+.tf_next:
+    add r15d,16
+    jmp .tf_lp
 .cli_ret:
 
     pop r15
@@ -3510,6 +3631,7 @@ _start:
     mov qword [cli_ids_path],0
     mov dword [cli_max_new],64
     mov dword [cli_no_dflash],0
+    mov dword [cli_tf_n],0
     mov dword [g_save_taps],0
 
     mov rbx,1
@@ -3551,6 +3673,20 @@ _start:
     inc rbx
     jmp .arg_lp
 .chk_num:
+    mov rdi,[r13 + rbx*8]
+    lea rsi,[opt_tf]
+    call mp_str_eq
+    test eax,eax
+    jz .chk_num2
+    inc rbx
+    cmp rbx,r12
+    jae .e_args
+    mov rdi,[r13 + rbx*8]
+    call parse_u32_zstr
+    mov [cli_tf_n],eax
+    inc rbx
+    jmp .arg_lp
+.chk_num2:
     mov rdi,[r13 + rbx*8]
     call parse_u32_zstr
     test eax,eax
@@ -3620,6 +3756,7 @@ _start:
     COPY_K KSLOT_GQA_DEC_S2,        bk_gqa_dec_s2
     COPY_K KSLOT_Q4K_WMMA_SK,       bk_q4k_wmma_sk
     COPY_K KSLOT_GATHER_ROWS,       bk_gather_rows
+    COPY_K KSLOT_ROW_NLL,           bk_row_nll
 
     mov rdi,ACT_TOTAL_BYTES
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
@@ -3693,6 +3830,8 @@ _start:
     mov r12d,1
 .cli_go:
     mov edi,r12d
+    sub edi,[cli_tf_n]
+    jbe .e_ids
     mov esi,[cli_max_new]
     call run_cli_request
     call kfd_fini
