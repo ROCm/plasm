@@ -1,5 +1,5 @@
 ROOT := ../../../..
-NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/
+NASM_INC := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1201/runtime/ -I$(ROOT)/tools/prof/ -I$(ROOT)/serving/ -I../llama3/kernels/
 BUILD := build
 MAX_SEQ ?= 32768
 MAX_SLOTS ?= 16
@@ -12,7 +12,7 @@ KERNELS := k_rmsnorm_q8 k_postnorm_res_prenorm_q8 k_q4k_wmma_b16 k_q4k_wmma_pf \
            k_lmhead_q4k_argmax k_argmax_partials k_gqa_dec_sk_s1 k_gqa_dec_sk_s2 k_gather_rows k_row_nll \
            k_df_concat_q8 k_df_bf16_mm k_df_dyn_conv_q8 \
            k_df_qk_rope_kv k_df_noncausal_gqa_q8 k_df_topk16_s1 k_df_topk16_s2 \
-           k_logit_sample k_q4k_wmma_sk
+           k_logit_sample k_ar_sandwich_q8 k_q4k_wmma_sk
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(KERNELS))
 
 DEFS := -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=$(MAX_SLOTS) -DDF_B=$(DF_B) $(EXTRA_DEFS)
@@ -54,6 +54,9 @@ $(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtim
 
 $(BUILD)/muse_glimmer_kfd: $(BUILD)/main.o $(BUILD)/gguf_muse_cli.o $(BUILD)/gguf_dflash2_cli.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^
+
+# k_ar_sandwich_q8 includes the llama3 engine's all-reduce stripe macros
+$(BUILD)/k_ar_sandwich_q8.bin: ../llama3/kernels/k_lamport_ar_res.asm
 
 $(BUILD)/muse_glimmer_kfd_cb: $(BUILD)/main_cb.o $(BUILD)/gguf_muse.o $(BUILD)/gguf_dflash2.o $(BUILD)/kfd.o
 	ld -static -nostdlib -z noexecstack -o $@ $^

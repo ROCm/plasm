@@ -42,6 +42,11 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
+; Byte offset of the second B128 per lane in fused builds (H=8192 here).
+%ifndef AR_STRIPE
+%define AR_STRIPE 16384
+%endif
+
 %macro AR_ADD 2
 %assign elem 0
 %rep 4
@@ -113,7 +118,7 @@ bits 64
 %ifdef AR_NORM_Q8
     R4_S_CMP_EQ_U32             35, R_IMM(0)
     R4_S_CBRANCH_SCC1           .loaded_%[peer]
-    R4_COLL_GLOBAL_LOAD_B128_SYS 76+4*peer, 48+peer, 8, 16384
+    R4_COLL_GLOBAL_LOAD_B128_SYS 76+4*peer, 48+peer, 8, AR_STRIPE
 %endif
 .loaded_%[peer]:
 %assign peer peer+1
