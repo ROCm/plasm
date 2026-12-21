@@ -742,13 +742,18 @@ muse_forward_cb:
     jmp .gqa_done
 
 .gqa_df_verify:
-    ; Single-slot B=16 contiguous verify:
-    ;   - pos0 < 512: per-row Split-KV GQA decode (same kernels as CB decode -> CB parity)
-    ;   - pos0 >= 512: WMMA BQ=8 + XOR-swizzle + Split-KV (n_splits = 8/16/32 -> ~2x 16K-128K decode!)
+    ; Single-slot contiguous verify rows use the per-row Split-KV GQA decode kernels at every
+    ; position, exactly like CB / B=1 decode, so DFlash-2 greedy output equals the no-DFlash
+    ; output and N=1 equals N>1. (MG_VERIFY_COOP_MIN_POS re-enables the shared-KV BQ=8 coop
+    ; Split-KV path from that pos0 on, which breaks those equalities.)
+%ifdef MG_VERIFY_COOP_MIN_POS
     mov rax,[g_arena]
     mov eax,[rax + ARENA_ROW_META]  ; pos0
-    cmp eax,512
+    cmp eax,MG_VERIFY_COOP_MIN_POS
     jb .gqa_use_scalar_dec
+%else
+    jmp .gqa_use_scalar_dec
+%endif
     mov ecx,4                   ; n_splits = 16 (64 WGs -> 100% R9700 CUs!) for SWA >= 512 or global 512..8191
     cmp dword [rbp + MGLayer.is_swa],0
     jne .gqa_do_splitkv
