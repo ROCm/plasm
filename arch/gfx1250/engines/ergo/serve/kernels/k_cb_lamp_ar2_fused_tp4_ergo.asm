@@ -34,6 +34,13 @@
 ; +0x6C: u32 spin limit (polls a row before timing out; 0 = 0x04000000)
 ;
 ; Launch: block_x = 256, grid_x = nwg * 256 (nwg <= M, all resident: <= 1024), lds 0, vgprs 112
+;
+; Transport experiments (not built by the Makefile; tests/ar_bench.py --kernel): -DAR2_EXP_PUSH_ONLY
+; (phase A only), -DAR2_EXP_ONE_PEER (push to rank ^ 1 only), -DAR2_EXP_PLAIN (plain pushes),
+; -DAR2_EXP_PULL (remote loads instead of pushes), -DAR2_EXP_MIX (push one peer + pull another).
+; MI455X 12-21: CU-driven xGMI tops out at ~240 GB/s a GPU whatever the peer count (push 3 peers
+; 239 GB/s, 1 peer 234; pull 3 peers 143, 1 peer 210; push+pull 185); this kernel reaches 228-231
+; GB/s at M >= 1024, so large-M all-reduces are transport-bound.
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
@@ -264,6 +271,78 @@ times (256 - 64) db 0
 
     ; ======================= Phase A: RS push ======================================
     R4_S_MOV_B32         56, 2
+%ifdef AR2_EXP_MIX
+.y_row:
+    ROW_BASES
+    R4_S_XOR_B32         60, 36, R_IMM(1)           ; push peer
+    R4_S_ADD_CO_U32      61, 36, R_IMM(2)
+    R4_S_AND_B32         61, 61, R_IMM(3)           ; pull peer
+    G1250_S_WAIT_ALU     0x0f9f
+    %assign _r 0
+    %rep 4
+    R4_S_CMP_EQ_U32      60, R_IMM(_r)
+    R4_S_CBRANCH_SCC0    .y_l1_%[_r]
+    R4_GLOBAL_LOAD_B128  (8 + 4 * _r), 1, 48, (_r * 4096)
+.y_l1_%[_r]:
+    R4_S_CMP_EQ_U32      61, R_IMM(_r)
+    R4_S_CBRANCH_SCC0    .y_l2_%[_r]
+    G1250_GLOBAL_LOAD_B128_SYS (8 + 4 * _r), 3, (16 + 2 * _r), 0
+.y_l2_%[_r]:
+    %assign _r _r + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _r 0
+    %rep 4
+    R4_S_CMP_EQ_U32      60, R_IMM(_r)
+    R4_S_CBRANCH_SCC0    .y_s1_%[_r]
+    G1250_GLOBAL_STORE_B128_SYS 3, (8 + 4 * _r), (16 + 2 * _r), 0
+.y_s1_%[_r]:
+    R4_S_CMP_EQ_U32      61, R_IMM(_r)
+    R4_S_CBRANCH_SCC0    .y_s2_%[_r]
+    ST128                1, (8 + 4 * _r), 50, (_r * 4096)
+.y_s2_%[_r]:
+    %assign _r _r + 1
+    %endrep
+    R4_S_ADD_CO_U32      56, 56, 40
+    R4_S_CMP_LT_U32      56, 37
+    R4_S_CBRANCH_SCC1    .y_row
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+%endif
+%ifdef AR2_EXP_PULL
+.x_row:
+    ROW_BASES
+    G1250_S_WAIT_ALU     0x0f9f
+    %assign _r 0
+    %rep 4
+    IF_PEER              _r, .x_ld_sk_%[_r]
+%ifdef AR2_EXP_ONE_PEER
+    R4_S_XOR_B32         58, 36, R_IMM(1)
+    R4_S_CMP_EQ_U32      58, R_IMM(_r)
+    R4_S_CBRANCH_SCC0    .x_ld_sk_%[_r]
+%endif
+%ifdef AR2_EXP_PLAIN
+    R4_GLOBAL_LOAD_B128  (8 + 4 * _r), 3, (16 + 2 * _r), 0
+%else
+    G1250_GLOBAL_LOAD_B128_SYS (8 + 4 * _r), 3, (16 + 2 * _r), 0
+%endif
+.x_ld_sk_%[_r]:
+    %assign _r _r + 1
+    %endrep
+    R4_S_WAIT_LOADCNT    0
+    %assign _r 0
+    %rep 4
+    IF_PEER              _r, .x_st_sk_%[_r]
+    ST128                1, (8 + 4 * _r), 50, (_r * 4096)
+.x_st_sk_%[_r]:
+    %assign _r _r + 1
+    %endrep
+    R4_S_ADD_CO_U32      56, 56, 40
+    R4_S_CMP_LT_U32      56, 37
+    R4_S_CBRANCH_SCC1    .x_row
+    R4_S_WAIT_STORECNT   0
+    R4_S_ENDPGM
+%endif
 .a_row:
     ROW_BASES
     G1250_S_WAIT_ALU     0x0f9f                     ; va_vdst(0)

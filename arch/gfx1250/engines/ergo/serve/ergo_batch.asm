@@ -428,7 +428,10 @@ global ergo_attn_pf
 global cb_bt_sync_blocks
 global cb_get_ws, cb_alloc_ka, cb_disp_gemm_bf16_opt, cb_ar_8k_bf16_to_f32, cb_p2p_a  ; DSpark runner
 ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_fp8_ergo (32-token tiles); 0: pairv
-cb_ar2_fused_on:    dd 1                ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
+%ifndef CB_AR2_FUSED_DEFAULT
+%define CB_AR2_FUSED_DEFAULT 1
+%endif
+cb_ar2_fused_on:    dd CB_AR2_FUSED_DEFAULT ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
                     dd 0
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
