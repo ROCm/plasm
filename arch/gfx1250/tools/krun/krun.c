@@ -31,7 +31,7 @@
  *   run                                  dispatch once and wait
  *   time <warmup> <iters>                back-to-back dispatches (iters <= 4000), then wait;
  *                                        prints wall time a dispatch (includes dispatch overhead)
- *   dump <name> <path>                   write a buffer to a file
+ *   dump <name> <path> [<off> <bytes>]   write a buffer (or a byte range of it) to a file
  *   rotate <off> <buf> <buf> ...         ptr arg at <off> cycles through the buffers, one per
  *                                        dispatch of 'time' (defeats the MALL for weight streams);
  *                                        cleared by 'kargs'
@@ -440,7 +440,9 @@ int main(int argc, char **argv) {
         } else if (!strcmp(d, "dump")) {
             if (nt < 3) die("dump needs <name> <path>", NULL);
             struct buf *b = find_buf(tok[1]);
-            write_file(tok[2], b->va, b->size);
+            uint64_t off = nt > 4 ? parse_u64(tok[3]) : 0, n = nt > 4 ? parse_u64(tok[4]) : b->size;
+            if (off > b->size || n > b->size - off) die("dump range outside the buffer", tok[1]);
+            write_file(tok[2], (const uint8_t *)b->va + off, n);
         } else {
             die("unknown directive", d);
         }

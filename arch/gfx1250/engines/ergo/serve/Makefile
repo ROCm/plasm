@@ -81,7 +81,8 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_gqa_pairv_fp8_ergo \
 	k_cb_gqa_decodev_fp8_ergo \
 	k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo \
-	k_cb_moe_dn_mxfp4_persist_tk512_ergo
+	k_cb_moe_dn_mxfp4_persist_tk512_ergo \
+	k_cb_lamp_ar2_fused_tp4_ergo
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))
 # tep4 A8W4 expert GEMMs, assembled from ergo/tep4/kernels (Gluon imports, xcnt-fixed; MOE_TEP4.md)
 TEP4_KERNELS := \

@@ -250,7 +250,9 @@ default rel
 %define CK_QUANT_MXFP8          38  ; kernels/k_cb_quant_mxfp8_bf16_ergo
 %define CK_BUCKET_M32           39  ; kernels/k_cb_moe_bucket_m32_ergo (32-row tiles)
 %define CK_NORM_SCAT_Y16        40  ; kernels/k_cb_ergo_moe_norm_scatter_y16_ergo (BF16 tile rows)
-%define CK_COUNT                41
+%define CK_LAMP_AR2_FUSED       41  ; kernels/k_cb_lamp_ar2_fused_tp4_ergo (one-dispatch two-hop AR, TP4)
+%define CK_COUNT                42
+%define CB_AR2_NWG              256             ; its workgroups (256 threads, rows strided): min(M, this)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
@@ -407,6 +409,7 @@ kn_37: db 'ergo_moe_dn_m32_n128_k512_b2.bin',0
 kn_38: db 'k_cb_quant_mxfp8_bf16_ergo.bin',0
 kn_39: db 'k_cb_moe_bucket_m32_ergo.bin',0
 kn_40: db 'k_cb_ergo_moe_norm_scatter_y16_ergo.bin',0
+kn_41: db 'k_cb_lamp_ar2_fused_tp4_ergo.bin',0
 
 align 8
 cb_kname_tbl:
@@ -414,6 +417,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
+    dq kn_41
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -424,6 +428,7 @@ global ergo_attn_pf
 global cb_bt_sync_blocks
 global cb_get_ws, cb_alloc_ka, cb_disp_gemm_bf16_opt, cb_ar_8k_bf16_to_f32, cb_p2p_a  ; DSpark runner
 ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_fp8_ergo (32-token tiles); 0: pairv
+cb_ar2_fused_on:    dd 1                ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
                     dd 0
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
@@ -2340,6 +2345,72 @@ cb_ar_8k_bf16_to_f32:
 %endif
     call    cb_next_ag_slot
     mov     [rsp + 4], eax          ; ag_slot_off
+%ifdef MS_SPX_TP4
+    ; One-dispatch two-hop AR (RS push, RS reduce + AG push, AG consume in one persistent grid);
+    ; same inboxes, slots, BF16 rounding and 0..3 order as the three-kernel path below.
+    cmp     dword [cb_ar2_fused_on], 0
+    je      .df_2hop_3k
+    xor     ebx, ebx
+.ar2_lp:
+    cmp     ebx, [g_n_gpus]
+    jge     .done
+    mov     edi, ebx
+    call    cb_get_ws
+    mov     rbp, rax
+    cmp     dword [cb_fault_skip_now], 0
+    je      .ar2_go
+    cmp     ebx, 3
+    jne     .ar2_go
+    inc     ebx                     ; injected fault: rank 3 skips this collective
+    jmp     .ar2_lp
+.ar2_go:
+    mov     edi, ebx
+    mov     esi, CK_LAMP_AR2_FUSED
+    call    cb_get_kern
+    mov     r14, rax
+
+    mov     edi, ebx
+    mov     esi, 112
+    call    cb_alloc_ka
+    xor     ecx, ecx
+.ar2_cp:
+    mov     rdx, [cb_lamp_rs + rcx*8]
+    mov     [rax + rcx*8], rdx              ; rs_inbox[0..3]
+    mov     rdx, [cb_lamp_ag + rcx*8]
+    mov     [rax + 0x20 + rcx*8], rdx       ; ag_inbox[0..3]
+    inc     ecx
+    cmp     ecx, 4
+    jl      .ar2_cp
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     [rax + 0x40], rdx       ; local_in (bf16[M, 8192])
+    mov     rdx, [rbp + r13]
+    mov     [rax + 0x48], rdx       ; dst_out (f32[M, 8192])
+    mov     [rax + 0x50], ebx       ; my_rank
+    mov     [rax + 0x54], r12d      ; M
+    mov     edx, [rsp + 0]
+    mov     [rax + 0x58], edx       ; rs_slot_off
+    mov     edx, [rsp + 4]
+    mov     [rax + 0x5C], edx       ; ag_slot_off
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x60], rdx       ; lamp_err
+    mov     ecx, r12d
+    cmp     ecx, CB_AR2_NWG
+    jbe     .ar2_nwg
+    mov     ecx, CB_AR2_NWG
+.ar2_nwg:
+    mov     [rax + 0x68], ecx       ; nwg = min(M, CB_AR2_NWG)
+    mov     dword [rax + 0x6C], 0   ; spin limit: kernel default
+    shl     ecx, 8                  ; nwg * 256 threads
+    mov     edi, ebx
+    mov     rsi, r14
+    mov     rdx, rax
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+    inc     ebx
+    jmp     .ar2_lp
+.df_2hop_3k:
+%endif
 
     mov     edi, r12d
     mov     esi, 1                  ; col_shift = 1 (1024/GPU, 8K)
