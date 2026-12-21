@@ -1,7 +1,8 @@
 #!/bin/bash
 # build_pf.sh - generate, assemble, link and pack the qwen4 prefill kernels (pf_*) for gfx1151.
 # CPU only (llvm-mc, ld.lld, llvm-objdump, python3); any x86-64 Linux with LLVM >= 20.
-# Usage: build_pf.sh [CMAX list, default 128,256,512,1024,2048,4096]
+# Usage: build_pf.sh [CMAX list, default 128,256,512,1024,2048,4096] [pfgen.py experiment flags: --shx-tm=N,
+#        --gm-sweep=a,b; the generator reads no environment variables]
 # Env: LLVM (dir with llvm-mc, ld.lld, llvm-objdump), MKBLOB (arch/gfx1151/tools/mkblob.py)
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -10,10 +11,10 @@ MKBLOB=${MKBLOB:-$HERE/../../../tools/mkblob.py}
 CM=${1:-128,256,512,1024,2048,4096}
 OUT=$HERE/build
 mkdir -p "$OUT/src" "$OUT/obj" "$OUT/bin"
-python3 -I "$HERE/gen/pfgen.py" "$OUT/src" "$CM" > "$OUT/gen.log"
-# pf_abi.inc (the host path's constants, build_qwen4.sh copies it) is committed: at the default CMAX list it must
-# equal the generator's output (a stale copy, or a stray PF_* environment variable, fails here)
-if [ "$CM" = "128,256,512,1024,2048,4096" ]; then
+python3 -I "$HERE/gen/pfgen.py" "$OUT/src" "$CM" "${@:2}" > "$OUT/gen.log"
+# pf_abi.inc (the host path's constants, build_qwen4.sh copies it) is committed: at the default CMAX list and with no
+# generator flags it must equal the generator's output (a stale copy fails here)
+if [ "$CM" = "128,256,512,1024,2048,4096" ] && [ $# -le 1 ]; then
   cmp -s "$OUT/src/pf_abi.inc" "$HERE/pf_abi.inc" || { echo "pf_abi.inc differs from gen/pfgen.py output (regenerate and commit it)" >&2; exit 1; }
 fi
 n=0
