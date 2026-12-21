@@ -352,14 +352,22 @@ dsp_load_kern:
 .g:
     cmp     ebx, [g_n_gpus]
     jge     .done
-    lea     rsi, [r13 + 16384 + 4095]
+    ; +32 KiB zeroed guard, as cb_load_kern_one: instruction prefetch reads past s_endpgm (a 4 KiB guard
+    ; faulted at code + 20 KiB on 12-17) and two of these images are unpadded
+    lea     rsi, [r13 + 32768 + 4095]
     and     rsi, ~4095
+    mov     [rsp + 0], rsi
     mov     edi, ebx
     mov     edx, (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
     call    kfd_mgpu_alloc_vram
     test    rax, rax
     jz      .err
     mov     r14, rax
+    lea     rdi, [r14 + r13]        ; zero [size, alloc)
+    mov     rcx, [rsp + 0]
+    sub     rcx, r13
+    xor     eax, eax
+    rep     stosb
     ; pread the whole file into the image (lseek-free: reopen offset via pread64 = 17)
     mov     rdi, rbp
     mov     rsi, r14
@@ -369,6 +377,7 @@ dsp_load_kern:
     syscall
     cmp     rax, r13
     jne     .err
+    sfence
     imul    eax, ebx, DSK_COUNT
     add     eax, r15d
     lea     rcx, [dsp_kern]
@@ -732,8 +741,8 @@ ergo_cb_dspark_step:
     jnz     .k_set
     mov     eax, DSP_K_DEFAULT
 .k_set:
-    cmp     eax, DSP_K_MAX
-    ja      .einval
+    cmp     eax, DSP_BLOCK_SLOT - 1 ; out_draft_ids rows hold [anchor, K drafts]: K <= 7 (K = 8 overran
+    ja      .einval                 ; into the next request's anchor; agy 12-21)
     mov     [rsp + L_K], eax
     mov     eax, [rsp + L_NCTX]
     or      eax, [rsp + L_C]

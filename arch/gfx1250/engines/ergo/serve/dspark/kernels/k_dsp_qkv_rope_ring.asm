@@ -32,7 +32,7 @@
 ; DSpark drafter q/k RMSNorm (d=128, eps 1e-12) + NeoX RoPE (theta 1e6) + context-KV ring commit.
 ; Constant patch of muse_spark/serving/kernels/k_cb_df_qkv_rope_ring.asm (code, kernarg ABI and
 ; launch unchanged): eps 1e-5 -> 1e-12, -log2(theta)/64 for theta 5e5 -> 1e6 (0xBE9F73DA; the
-; theta comments below still say 500000), ring mask 2047 -> DSP_WINDOW-1.
+; theta comments below still say 500000), ring mask 2047 -> DSP_WINDOW-1, v_fract range reduction before v_cos / v_sin.
 ; Build with -DMS_SPX_TP4 (BF16 rings, 64-bit req_base_pos). Ring stride kernarg = DSP_RING_STRIDE.
 ; Mode 1 positions: ring_end + (tok & 7): one 8-row slot per request (DSP_BLOCK_SLOT).
 ; ============================================================================
@@ -42,6 +42,10 @@
 %define DSP_WINDOW_MASK (DSP_WINDOW - 1)
 %define DSP_EPS_LIT  0x2B8CBCCC
 %define DSP_ROPE_LIT 0xBE9F73DA
+; v_fract_f32 vdst, vsrc (VOP1 op 0x20)
+%macro DSP_V_FRACT_F32 2
+    dd (0x7E000000 | (((%1) & 0xFF) << 17) | (0x20 << 9) | (256 + ((%2) & 0xFF)))
+%endmacro
 bits 64
 %include "gfx1250_strict.inc"
 
@@ -202,6 +206,7 @@ times (256 - 64) db 0
     R4_V_CVT_F32_U32_E32 11, 28                     ; (float)seq_pos
     R4_V_MUL_F32_E32     10, R_VSRC(10), 11
     R4_V_MUL_F32_E32     10, R_INV2PI, 10
+    DSP_V_FRACT_F32      10, 10                ; revolutions mod 1
     R4_V_COS_F32_E32     12, R_VSRC(10)
     R4_V_SIN_F32_E32     13, R_VSRC(10)
     R4_V_MUL_F32_E32     14, R_VSRC(2), 12
@@ -218,6 +223,7 @@ times (256 - 64) db 0
     R4_V_EXP_F32_E32     10, R_VSRC(10)
     R4_V_MUL_F32_E32     10, R_VSRC(10), 11
     R4_V_MUL_F32_E32     10, R_INV2PI, 10
+    DSP_V_FRACT_F32      10, 10                ; revolutions mod 1
     R4_V_COS_F32_E32     12, R_VSRC(10)
     R4_V_SIN_F32_E32     13, R_VSRC(10)
     R4_V_MUL_F32_E32     14, R_VSRC(3), 12

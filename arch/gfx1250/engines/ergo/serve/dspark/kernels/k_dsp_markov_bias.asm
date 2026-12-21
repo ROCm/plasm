@@ -115,6 +115,7 @@ times (256 - 64) db 0
 .row:
     R4_S_CMP_LT_U32      12, 10
     R4_S_CBRANCH_SCC1    .row_go
+    R4_S_WAIT_STORECNT   0                          ; drain the last row's stores before exit
     R4_S_ENDPGM
 .row_go:
     G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
