@@ -122,7 +122,8 @@ default rel
 ; Paged FP8 KV pool (Ergo TP4: 2 KV heads x 128 per GPU; same bytes as Muse TP4)
 %define CB_KV_FP8_PAGE_B        4096            ; 16 toks * 2 KV heads * 128 * 1 B
 %define CB_KV_FP8_SC_PAGE_B     256             ; 16 toks * 2 heads * 4 B = 128 used (Muse stride kept)
-%define CB_SK_ML_OFF            (96 * 1024 * 1024)
+%define CB_SK_ML_OFF            (512 * 1024 * 1024)    ; attention O_part budget; ml after it
+%define CB_SK_ATT_ROWS          (CB_SK_ML_OFF / (MS_Q_PER_GPU * 128 * 4))  ; n_splits * M <= this
 %define CB_KV_FP8_PLANE_B       (CB_KV_POOL_PAGES * CB_KV_FP8_PAGE_B)
 %define CB_KV_FP8_LAYER_B       (2 * CB_KV_FP8_PLANE_B)
 %define CB_KV_FP8_SC_PLANE_B    (CB_KV_POOL_PAGES * CB_KV_FP8_SC_PAGE_B)
@@ -1309,7 +1310,7 @@ muse_cb_init:
     CB_SLICE ffn_mid,        (128 * 1024 * 1024)
     CB_SLICE ffn_mid_bf16,   ( 64 * 1024 * 1024)
     CB_SLICE logits,         (512 * 1024 * 1024)
-    CB_SLICE sk_partials,    (128 * 1024 * 1024)
+    CB_SLICE sk_partials,    (640 * 1024 * 1024)
     CB_SLICE sk_tile_done,   ( 64 * 1024)
     CB_SLICE ssq_scratch,    (  8 * 1024)
     %unmacro CB_SLICE 2
@@ -2865,8 +2866,15 @@ muse_cb_forward_816b:
     mov     r11d, 64
     mov     edx, [rsp + 8]
     cmp     edx, [rsp + 12]
-    jne     .sp_tgt_ok              ; any tile > 1 row: pairv, 4 waves a WG
+    jne     .sp_mixed               ; any tile > 1 row
     mov     r9d, 4096               ; decode-only: decodev is 1 wave a WG (cdx 12-18: 32 splits at 64 reqs)
+    jmp     .sp_tgt_ok
+.sp_mixed:
+    mov     edx, [cb_n_dec_tiles]   ; k_cb_gqa_pf step with decode tiles: size the splits for decodev
+    test    edx, edx                ; (1 wave a WG; 4 splits left it at 1 ms a layer, 12-20), the
+    jz      .sp_tgt_ok              ; prefill kernel takes the same n_splits
+    mov     r9d, 4096
+    lea     r8d, [edx * 2]
 .sp_tgt_ok:
     lea     eax, [r9d + r8d - 1]
     xor     edx, edx
@@ -2880,8 +2888,8 @@ muse_cb_forward_816b:
     jbe     .sp_mu_ok
     mov     r13d, r10d
 .sp_mu_ok:
-    ; O_part budget: n_splits * M * 16 heads * 128 * 4 B <= 96 MiB  ->  n_splits <= 12288 / M
-    mov     eax, 12288
+    ; O_part budget: n_splits * M * 16 heads * 128 * 4 B <= CB_SK_ML_OFF  ->  n_splits <= CB_SK_ATT_ROWS / M
+    mov     eax, CB_SK_ATT_ROWS
     xor     edx, edx
     mov     ecx, [rsp + 8]
     div     ecx
