@@ -217,7 +217,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
                          (0x5C, "u32", M), (0x60, "u32", 0 if dump else slot), (0x64, "u32", tshift(M)), (0x68, "u32", r0),
                          (0x6C, "u32", n)] + ([(0x70, "ptr", f"dbg{g}", M * 512)] if prof else []))
             else:
-                S.stage(g, KD / "k_cb_ergo_moe_norm_scatter_y16_ergo.bin", 256, M, 64, 64,
+                S.stage(g, KD / "k_cb_ergo_moe_norm_scatter_y16_ergo.bin", 256, M, 256, 64,
                         [(0, "ptr", f"a{g}_{l}"), (8, "ptr", f"y{g}"), (16, "ptr", f"slot{g}"), (24, "ptr", f"tw{g}"),
                          (32, "ptr", f"en{g}_{l}"), (40, "ptr", f"te{g}"), (48, "u32", M), (52, "f32", 1e-12),
                          (56, "u32", tshift(M) if seq == "ffnb" else 4), (60, "u32", 0)])

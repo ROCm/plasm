@@ -1606,7 +1606,7 @@ def test_moe_tep4(a, rng, M, W, T4, bm):
         ] + common(di),
     )
     sp.dispatch(
-        a, "k_cb_ergo_moe_norm_scatter_y16_ergo", 256, M, 64, 64,
+        a, "k_cb_ergo_moe_norm_scatter_y16_ergo", 256, M, 256, 64,
         [
             (0x00, "ptr", "out"), (0x08, "ptr", "y"), (0x10, "ptr", "slot"), (0x18, "ptr", "tw"),
             (0x20, "ptr", "en"), (0x28, "ptr", "te"), (0x30, "u32", M), (0x34, "f32", 1e-12),
