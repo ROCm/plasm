@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Unit tests for ci/check_comment_slop.py: python3 -m unittest discover -s ci -p 'test_*.py'"""
 
 import io
@@ -216,6 +219,15 @@ class EndToEnd(unittest.TestCase):
         rc, out = self.run_main("--from-ref", "main")
         self.assertEqual(rc, 1)
         self.assertIn("k.asm:2: mechanism claim", out)
+
+    def test_push_to_the_upstream_branch_checks_the_pushed_range(self):
+        # on main, origin/main and HEAD are the same; the pushed range must still be read
+        before = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.commit("k.asm", "; hides the latency\n")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        rc, out = self.run_main("--from-ref", before)
+        self.assertEqual(rc, 1)
+        self.assertIn("mechanism claim", out)
 
     def test_bad_ref_is_an_error_not_a_pass(self):
         self.assertEqual(self.run_main("--from-ref", "no-such-ref")[0], 2)
