@@ -327,7 +327,9 @@ default rel
 %define CK_AR1W_NORM            62  ; the same source with AR_NORM
 %define CK_DG_BASE              63  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
-%define CK_COUNT                (CK_DG_BASE + CK_DG_N)
+%define CK_QKV_FUSED            (CK_DG_BASE + CK_DG_N)  ; kernels/k_cb_qkv_fused_rNN_ergo (QKV GEMM + norm + RoPE + KV write),
+%define CK_QKV_FUSED_N          14                      ;   NN = ceil(M / 16) = 1..14
+%define CK_COUNT                (CK_QKV_FUSED + CK_QKV_FUSED_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
@@ -399,6 +401,7 @@ struc CbGpuWs
     .sk_partials:       resq 1          ; 128 MiB split-K / split-KV partials
     .sk_tile_done:      resq 1          ; 64 KiB self-resetting split-K tile counters
     .ssq_scratch:       resq 1          ; 8 KiB (Muse 4-WG sum_sq ring; kept for the fused AR kernels)
+    .qkv_cnt:           resq 1          ; 4 KiB arrival counters of CK_QKV_FUSED (its alone, zeroed at init)
 endstruc
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
@@ -527,6 +530,11 @@ kn_60: db 'k_cb_ar_norm_tp4_ergo.bin',0
 kn_61: db 'k_cb_ar1w_tail_tp4_ergo.bin',0
 kn_62: db 'k_cb_ar1w_norm_tp4_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
+%assign qf_i 1
+%rep CK_QKV_FUSED_N
+kn_qf_ %+ qf_i: db 'k_cb_qkv_fused_r', '0' + qf_i / 10, '0' + (qf_i - qf_i / 10 * 10), '_ergo.bin', 0
+%assign qf_i qf_i + 1
+%endrep
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
 
@@ -538,9 +546,26 @@ cb_kname_tbl:
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
+%assign qf_i 1
+%rep CK_QKV_FUSED_N
+    dq kn_qf_ %+ qf_i
+%assign qf_i qf_i + 1
+%endrep
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
+; LDS bytes of k_cb_qkv_fused_rNN: min(11, 327680 / stage) stages of 18432 + 2304 NN bytes
+cb_qkvf_lds:
+%assign qf_i 1
+%rep CK_QKV_FUSED_N
+%assign qf_st 18432 + 2304 * qf_i
+%assign qf_r 327680 / qf_st
+%if qf_r > 11
+%assign qf_r 11
+%endif
+    dd qf_r * qf_st
+%assign qf_i qf_i + 1
+%endrep
 
 section .data
 global ergo_kstamp_period, ergo_kstamp_path
@@ -570,6 +595,8 @@ global ergo_pf16
 global ergo_attn_bf16
 global ergo_attn_bf16kv
 ergo_ar_ov:         dd 0                ; 1 (needs the second AQL queue): shared expert + FFN all-reduce in 4 row chunks, AR on queue B
+global ergo_qkv_fused
+ergo_qkv_fused:     dd 0                ; 1: steps of up to 16 * CK_QKV_FUSED_N rows run A2 and A3 as one kernel (CK_QKV_FUSED)
 global ergo_sh_q2, ergo_shq2_max
 extern kfd_mgpu_signal_nobar
 ergo_sh_q2:         dd 1                ; 1 (needs the second AQL queue): token-parallel steps run the shared expert on queue B, beside
@@ -1758,12 +1785,17 @@ muse_cb_init:
     CB_SLICE sk_partials,    (640 * 1024 * 1024)
     CB_SLICE sk_tile_done,   ( 64 * 1024)
     CB_SLICE ssq_scratch,    (  8 * 1024)
+    CB_SLICE qkv_cnt,        (  4 * 1024)
     %unmacro CB_SLICE 2
 
     ; Zero self-resetting sk_tile_done[16384] once at init (CPU-mapped VRAM)
     mov     rdi, [rbp + CbGpuWs.sk_tile_done]
     xor     eax, eax
     mov     ecx, (64 * 1024 / 8)
+    rep stosq
+
+    mov     rdi, [rbp + CbGpuWs.qkv_cnt]
+    mov     ecx, (4 * 1024 / 8)
     rep stosq
 
     ; ssq_scratch[2048] = 0x80000000 (-0.0f sentinel of the fused 1-hop AR kernels)
@@ -4557,6 +4589,74 @@ muse_cb_forward_816b:
 .a1_skip:
 
     KSTAG   PH_QKV
+    cmp     dword [ergo_qkv_fused], 0
+    je      .qkv_two
+    mov     eax, [rsp + 8]
+    dec     eax
+    cmp     eax, 16 * CK_QKV_FUSED_N        ; 1..224 rows
+    jae     .qkv_two
+    ; A2 + A3 in one kernel: x_bf16, wqkv -> q_rot + KV pages of layer il (contract: gen/gen_qkv_fused.py)
+    mov     edi, ebx
+    mov     esi, 128
+    call    cb_alloc_ka
+    mov     r12, rax
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [r12 + 0x00], rdx
+    mov     rdx, [r8 + ErgoLayer.wqkv]
+    mov     [r12 + 0x08], rdx
+    mov     rdx, [rbp + CbGpuWs.qkv_out]    ; its partial sums: at most 26.3 MiB of the 40
+    mov     [r12 + 0x10], rdx
+    mov     edx, [rsp + 8]
+    mov     [r12 + 0x18], edx               ; M
+    mov     ecx, [r8 + ErgoLayer.is_full_attn]
+    mov     [r12 + 0x1C], ecx               ; 1 = NoPE
+    mov     rdx, [cb_meta_dev + rbx*8]
+    add     rdx, CB_SM_TOK_META
+    mov     [r12 + 0x20], rdx
+    mov     rdx, [cb_bt_swa_dev + rbx*8]
+    test    ecx, ecx
+    jz      .qf_bt_ok
+    mov     rdx, [cb_bt_full_dev + rbx*8]
+.qf_bt_ok:
+    mov     [r12 + 0x28], rdx
+    mov     edx, [rsp + 20]
+    mov     [r12 + 0x30], edx               ; max_pages_req
+    mov     dword [r12 + 0x34], MS_F32_ONE  ; q_scale
+    mov     rdx, [rbp + CbGpuWs.q_rot]
+    mov     [r12 + 0x38], rdx
+    CB_KV_LPTR r9
+    mov     rdx, [r9 + 0]
+    mov     [r12 + 0x40], rdx               ; k_pool[il]
+    mov     rdx, [r9 + 8]
+    mov     [r12 + 0x48], rdx               ; v_pool[il]
+    mov     rdx, [r9 + 16]
+    mov     [r12 + 0x50], rdx               ; k_scale_pool[il], 0: BF16 pools
+    mov     rdx, [r9 + 24]
+    mov     [r12 + 0x58], rdx               ; v_scale_pool[il]
+    mov     rdx, [r8 + ErgoLayer.q_norm]
+    mov     [r12 + 0x60], rdx
+    mov     rdx, [r8 + ErgoLayer.k_norm]
+    mov     [r12 + 0x68], rdx
+    mov     rdx, [rbp + CbGpuWs.qkv_cnt]
+    mov     [r12 + 0x70], rdx
+    mov     qword [r12 + 0x78], 0
+    mov     esi, [rsp + 8]
+    add     esi, 15
+    shr     esi, 4                          ; image
+    lea     rcx, [cb_qkvf_lds]
+    mov     r9d, [rcx + rsi*4 - 4]
+    add     esi, CK_QKV_FUSED - 1
+    mov     edi, ebx
+    call    cb_get_kern                     ; clobbers rax, rdx
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, 240 * 128
+    mov     edi, ebx
+    mov     r8d, 128
+    call    kfd_mgpu_enqueue
+    jmp     .qkv_done
+.qkv_two:
     ; A2. QKV GEMM: [M, 8192] x wqkv[2560, 8192]^T -> qkv_out (F32)
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.wqkv]
@@ -4619,6 +4719,7 @@ muse_cb_forward_816b:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
+.qkv_done:
     ; A4'. Global layer with work maps (balanced splits)
     mov     r8, [rsp + 24]
     cmp     dword [cb_gw_on], 0
