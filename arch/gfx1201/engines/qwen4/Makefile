@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 Q4CTX := $(ROOT)/arch/gfx1151/engines/qwen4ctx
 BUILD := build
@@ -197,13 +200,22 @@ $(BUILD)/main_serve.o: main.asm dflash2_qwen4.asm sampling_qwen4.asm qwen4_const
 $(BUILD)/qwen4_kfd_serve: $(BUILD)/main_serve.o $(BUILD)/gguf_qwen4.o $(BUILD)/tokenizer_qwen4.o $(BUILD)/kfd.o $(PF_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^
 
+# The rope kernels of the QSA build end with their frequency table (qsa_rope_tab.inc) behind s_endpgm. The
+# verifier takes it as data only when it is declared with its size, as build_qsa.sh does when it builds them.
+QSA_ROPE_BINS := $(patsubst qsa_%.s,$(BUILD)/k_qsa_%.bin,$(notdir $(shell grep -l 'qsa_rope_tab\.inc' $(Q4CTX)/qsa_*.s)))
+QSA_ROPE_TAB_BYTES := $(shell expr 4 \* `grep -c '^ *\.long' $(Q4CTX)/qsa_rope_tab.inc`)
+
+# A kernel the verifier rejects stops the target: its exit status is taken before the listing is cut to one line.
 verify: cb-vram-check $(KERNEL_BINS) $(EXTRA_BINS) $(BUILD)/qwen4_kfd $(BUILD)/qwen4_kfd_cb
 	@for k in $(KERNELS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 $(BUILD)/$$k.bin | tail -n 1 || exit 1; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 $(BUILD)/$$k.bin) || exit 1; \
+		echo "$$out" | tail -n 1; \
 	done
 ifeq ($(PF),1)
 	@for b in $(EXTRA_BINS); do \
-		python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 $$b | tail -n 1 || exit 1; \
+		tab=0; case " $(QSA_ROPE_BINS) " in *" $$b "*) tab=$(QSA_ROPE_TAB_BYTES);; esac; \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py $(OBJDUMP_FLAG) --skip-desc 256 --data-tail $$tab $$b) || exit 1; \
+		echo "$$out" | tail -n 1; \
 	done
 endif
 	! readelf -lW $(BUILD)/qwen4_kfd | grep -q INTERP
