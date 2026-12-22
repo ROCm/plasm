@@ -357,7 +357,7 @@ def run_http_hardening(server_py, cb_path, gguf, udata, model_dir, port, short_p
         s.sendall(req)
         got = s.recv(512)
         assert b"200" in got, f"expected 200 SSE start, got {got[:120]!r}"
-        s.close()  # abrupt disconnect mid-stream!
+        s.close()  # abrupt disconnect mid-stream
         time.sleep(0.5)
         # Verify healthy request works cleanly immediately after disconnect
         probe_body = json.dumps(
@@ -685,7 +685,7 @@ def main():
             rid, tid = int(rh, 16), int(th, 16)
             toks_tr[rid].append(tid)
             if stage == 1 and len(toks_tr[r0]) >= 8:
-                # Join 2nd request -> enters N=2 RR-MTP!
+                # Join 2nd request -> enters N=2 RR-MTP
                 r1 = rid_gen
                 rid_gen += 1
                 cb.send_add(r1, short_ids[1], 48)
@@ -694,7 +694,7 @@ def main():
                 exp_tr[r1] = n1_ref[1][:48]
                 stage = 2
             elif stage == 2 and len(toks_tr[r0]) >= 20:
-                # Join 2 more -> enters N=4 B=4 parallel CB!
+                # Join 2 more -> enters N=4 B=4 parallel CB
                 for k in (2, 3):
                     rk = rid_gen
                     rid_gen += 1
@@ -704,7 +704,7 @@ def main():
                     exp_tr[rk] = n1_ref[k][:36]
                 stage = 4
             elif stage == 4 and n8 and len(toks_tr[r0]) >= 32:
-                # Join 4 more -> enters N=8 B=8 parallel CB!
+                # Join 4 more -> enters N=8 B=8 parallel CB
                 for k in (4, 5, 6, 7):
                     rk = rid_gen
                     rid_gen += 1
