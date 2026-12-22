@@ -443,7 +443,7 @@ int main(int argc, char **argv) {
     if (mid_env && *mid_env) {
         char *end;
         const unsigned long v = strtoul(mid_env, &end, 10);
-        if (*end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
+        if (strspn(mid_env, "0123456789") != strlen(mid_env) || *end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
         if (!(m32_env && !strcmp(m32_env, "1")) && !(k4_env && !strcmp(k4_env, "1"))) {
             fprintf(stderr, "server: DSV41_GEMM_MID_MIN requires DSV41_GEMM_M32X64=1 or DSV41_GEMM_K4=1\n"); return 2;
         }
@@ -454,10 +454,10 @@ int main(int argc, char **argv) {
     if (mid_a_env && *mid_a_env) {
         char *end;
         const unsigned long v = strtoul(mid_a_env, &end, 10);
-        if (*end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN_WQKV_A, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
+        if (strspn(mid_a_env, "0123456789") != strlen(mid_a_env) || *end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN_WQKV_A, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
         if (!(k4_env && !strcmp(k4_env, "1"))) { fprintf(stderr, "server: DSV41_GEMM_MID_MIN_WQKV_A requires DSV41_GEMM_K4=1\n"); return 2; }
         dsv41_kernels_set_gemm_mid_min_wqkv_a((uint32_t)v);
-        fprintf(stderr, "server: the K4 GEMM build runs wqkv_a above M = %lu\n", v);
+        fprintf(stderr, "server: additional WQKV_A K4 minimum %lu (requires mask bit 2 and M above both limits)\n", v);
     }
     const char *m16_env = getenv("DSV41_GEMM_M16_INREG");
     if (m16_env && !strcmp(m16_env, "1")) {
@@ -527,7 +527,7 @@ int main(int argc, char **argv) {
         if (dn_max_env && *dn_max_env) {
             char *end;
             dn_max = strtoul(dn_max_env, &end, 10);
-            if (*end || !dn_max || dn_max > PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP_MAX, need 1..%u\n", (unsigned)PL_MAX_M); return 2; }
+            if (strspn(dn_max_env, "0123456789") != strlen(dn_max_env) || *end || !dn_max || dn_max > PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_MOE_DN_DEEP_MAX, need 1..%u\n", (unsigned)PL_MAX_M); return 2; }
         }
         dsv41_engine_use_dn_deep(dn_deep_mode);
         dsv41_engine_set_dn_deep_max((uint32_t)dn_max);

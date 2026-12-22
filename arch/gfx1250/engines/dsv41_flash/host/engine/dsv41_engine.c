@@ -121,6 +121,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     }
     if (g_dn_deep < 0 || g_dn_deep > 2) { *why = "invalid DSV41_MOE_DN_DEEP mode (want 0, 1, or 2)"; return -2; }
     if (g_dn_deep && !g_dn_tile) { *why = "DSV41_MOE_DN_DEEP requires DSV41_MOE_DN_TILE=1"; return -2; }
+    if (g_dn_deep && (!g_dn_deep_max || g_dn_deep_max > PL_MAX_M)) { *why = "invalid deep DN row limit"; return -2; }
     e->dn_deep_max = g_dn_deep ? g_dn_deep_max : 0;
     for (int kv = 0; kv < 8 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8, 7 deep DN */
         const int k = kv % K_COUNT, var = kv / K_COUNT, big = var == 1, tg1 = var == 2, tg2 = var == 3, kv4 = var == 4, tg16 = var == 5,
@@ -191,7 +192,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         if (!b && rt_fast) { *why = k == K_ROUTER_M16 ? "missing k_dsv41_router_fast_m16.bin" : "missing k_dsv41_router_fast.bin"; return -2; }
         if (!b && g_gu_bn96 && !var && k == K_MOE_GU_SH) { *why = "missing k_dsv41_moe_gu_w4a8_sh_k4_tile.bin (M > 16 fallback for BN96)"; return -2; }
-        if (!b && g_dn_deep && !var && k == K_MOE_DN_SH) { *why = "missing k_dsv41_moe_dn_w4a8_k640_sh_tile.bin (rows above the deep DN limit)"; return -2; }
+        /* Shared tasks are disabled above PL_MAX_M. */
+        if (!b && g_dn_deep && !var && k == K_MOE_DN_SH && e->dn_deep_max < PL_MAX_M && e->dn_deep_max < e->max_m) {
+            *why = "missing k_dsv41_moe_dn_w4a8_k640_sh_tile.bin (rows above the deep DN limit)"; return -2;
+        }
         if (!b && dn_deep) { *why = g_dn_deep == 2 ? "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin"
                                                    : "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin"; return -2; }
         if (!b && rt_v3) { *why = "missing k_dsv41_router_v3.bin"; return -2; }
