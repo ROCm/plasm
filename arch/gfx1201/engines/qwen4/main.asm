@@ -5216,7 +5216,7 @@ qwen4_forward_cb:
 %else
     ; Non-QSA dense KV: zero blk.40 (layer 10) K and V rows at (pos - 1)
     mov r15,[cb_batch_ctx + r12*8]
-    mov rax,(10 * KV_LAYER_STRIDE)
+    mov rax,(10 * 0x00400000)   ; layer 10 * 4 MiB (2048 * 2048 B)
     add r15,rax
     mov rax,r14
     shl rax,11                  ; (pos - 1) * 2048
@@ -5228,7 +5228,7 @@ qwen4_forward_cb:
     mov rax,r14
     shl rax,11                  ; reload (pos - 1) * 2048 (ENQ clobbers rax!)
     ALLOC_KA r9
-    mov rdx,KV_V_OFF
+    mov rdx,CB_KV_HALF_BYTES
     add rdx,r15
     add rdx,rax                 ; V row
     mov [r9+0x00],rdx

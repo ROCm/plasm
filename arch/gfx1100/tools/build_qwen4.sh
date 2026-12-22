@@ -91,7 +91,7 @@ ld -static -nostdlib -z noexecstack -o build/qwen4_kfd build/main.o build/gguf_q
 # Plasm's own unit test (test_unit.asm + verify_unit.py oracle)
 "$NASM" $W -I.. -I. -f elf64 test_unit.asm -o build/test_unit.o
 ld -static -nostdlib -z noexecstack -o build/test_unit build/test_unit.o build/kfd.o
-if readelf -lW build/qwen4_kfd | grep -q INTERP; then echo "not static" >&2; exit 1; fi
+if grep -q INTERP < <(readelf -lW build/qwen4_kfd); then echo "not static" >&2; exit 1; fi
 sha256sum build/qwen4_kfd build/test_unit
 [ "$PLACEHOLDER" = 1 ] && echo "LINK CHECK ONLY: placeholder blobs, do not run" >&2
 echo BUILD OK "$B/qwen4/build" "Q4_MAX_SEQ=$MAX_SEQ"

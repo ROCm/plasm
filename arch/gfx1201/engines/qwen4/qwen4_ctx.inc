@@ -47,7 +47,7 @@
 ;   K, V: F16. Indexer raw keys and pooled keys: F16 (one F16[256] row per cell: raw | pooled).
 ; Stored by Plasm here:
 ;   Default (F32 KV): K, V F32 (2048 B/pos each; 4416 B/pos/layer, 48,576 B/pos across 11 layers).
-;   With -DQSA_KV_F16 (default for gfx1201): K, V F16 RNE (1024 B/pos each; 2368 B/pos/layer,
+;   With -DQSA_KV_F16 (default for gfx1201, gfx1151, gfx1100): K, V F16 RNE (1024 B/pos each; 2368 B/pos/layer,
 ;   26,048 B/pos across 11 layers — matching llama.cpp default cache_type_k=f16, cache_type_v=f16
 ;   while keeping Q and softmax weights in F32 via v_fma_mix_f32).
 ;   Indexer raw and pooled keys are always F16 (f32 -> f16 RNE at store).
