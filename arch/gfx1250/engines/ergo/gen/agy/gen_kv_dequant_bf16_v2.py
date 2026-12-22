@@ -41,8 +41,8 @@ def cvt_bf16(vd, a, b):
 
 # VGPR map (32 VGPRs total! rsrc1 = 0xe00f0001 -> 2x occupancy!):
 #   v[0]     : tid (0..255)
-#   v[1]     : src byte offset (src_page * 4096 + 16*t)
-#   v[2]     : scale byte offset (src_page * 128 + 64*kvh + 4*row)
+#   v[1]     : src byte offset in the page (16*t)
+#   v[2]     : scale byte offset in the page (64*kvh + 4*row)
 #   v[3]     : dst byte offset (j * 8192 + 32*t)
 #   v[4:7]   : K FP8 (16 bytes)
 #   v[8:11]  : V FP8 (16 bytes)
@@ -99,10 +99,14 @@ e(f"    R4_S_LSHL_B32 {S_T0}, {S_J}, R_IMM(13)")
 e("    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 0")
 e(f"    R4_V_ADD_NC_U32_E32 3, {S_T0}, 3")
 e("    R4_S_WAIT_KMCNT 0")
-e(f"    R4_S_LSHL_B32 {S_T0}, {S_SRC}, R_IMM(12)")
-e(f"    R4_V_ADD_NC_U32_E32 1, {S_T0}, 1")
-e(f"    R4_S_LSHL_B32 {S_T0}, {S_SRC}, R_IMM(7)")
-e(f"    R4_V_ADD_NC_U32_E32 2, {S_T0}, 2")
+# The page offset goes into the 64-bit scalar bases: a vector register offset is a SIGNED 32-bit value on gfx1250, so
+# page * 4096 in v1 read 4 GiB below the pool for pages >= 524,288.
+for base, sh in ((S_KP, 12), (S_VP, 12), (S_KS, 7), (S_VS, 7)):
+    if base in (S_KP, S_KS):
+        e(f"    R4_S_LSHL_B32 {S_T0}, {S_SRC}, R_IMM({sh})")
+        e(f"    R4_S_LSHR_B32 {S_T1}, {S_SRC}, R_IMM({32 - sh})")
+    e(f"    R4_S_ADD_CO_U32    {base}, {base}, {S_T0}")
+    e(f"    R4_S_ADD_CO_CI_U32 {base + 1}, {base + 1}, {S_T1}")
 e("    G1250_S_WAIT_ALU 0x0f9f")
 # Issue K + ks FIRST, then V + vs (so s_wait_loadcnt 2 lets K start while V streams!)
 e(f"    G1250_GLOBAL_LOAD_B128 4, 1, {S_KP}, 0, 0x08")

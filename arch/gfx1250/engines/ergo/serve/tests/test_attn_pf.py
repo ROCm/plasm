@@ -240,6 +240,22 @@ def window_bt(b):
     return bt
 
 
+def pool_buf(sp, name, arr, ib):
+    """Pool plane whose page 0 of the test is page `ib` of the pool (--idbase): the data sits 4 GiB into a sparse file, so a kernel
+    that mishandles large page offsets reads zeros instead of faulting. Returns the pool's base pointer."""
+    if not ib:
+        sp.buf(name, arr)
+        return name
+    guard, page_b = 1 << 32, arr[0].nbytes
+    p = sp.dir / f"{name}.in"
+    with open(p, "wb") as f:
+        f.truncate(guard)
+        f.seek(guard)
+        np.ascontiguousarray(arr).tofile(f)
+    sp.buf(name, path=p, nbytes=guard + arr.nbytes)
+    return (name, guard - ib * page_b)
+
+
 def check_case(a, rng, name, reqs, window, ns_big=4):
     bq, tn, nw = cfg_of(a.kernel)
     b = PfBatch(reqs, rng, window, bq)
@@ -253,30 +269,33 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     kvp = bf16kv_pools(pool) if MATH == "bf16kv" else pool
     dq = MATH == "bf16kv" and a.dq
     bt_att = "bt"
+    ib = a.idbase                                   # page ids start here (0: small pool)
+    bt_dev = np.where(bt == 0xFFFFFFFF, bt, bt + np.uint32(ib)).astype(np.uint32)
     if dq:
         # engine path: FP8 pool -> k_cb_kv_dequant_bf16_ergo -> scratch pages + bt2 -> the bf16kv kernel
         npg = [-(-(c + n) // PAGE) for c, n in reqs]
         base = np.concatenate([[0], np.cumsum(npg)[:-1]]).astype(np.int64)
         tot = int(sum(npg))
         lst = np.array([[r, npg[r], base[r], 0] for r in range(len(reqs))], np.uint32)
-        for k_, v_ in (("q", q), ("kp8", pool["kc"]), ("vp8", pool["vc"]), ("ks", pool["ks"]), ("vs", pool["vs"]),
-                       ("bt", bt), ("tiles", b.tiles_arr), ("dql", lst)):
+        for k_, v_ in (("q", q), ("bt", bt_dev), ("tiles", b.tiles_arr), ("dql", lst)):
             sp.buf(k_, v_)
+        Pkc, Pvc, Pks, Pvs = (pool_buf(sp, n_, pool[k_], ib) for n_, k_ in (("kp8", "kc"), ("vp8", "vc"), ("ks", "ks"), ("vs", "vs")))
         sp.buf("kp", nbytes=tot * PAGE * NKV * HD * 2, fill=0xFF)
         sp.buf("vp", nbytes=tot * PAGE * NKV * HD * 2, fill=0xFF)
         sp.buf("bt2", np.full_like(bt, 0xFFFFFFFF))
         sp.dispatch(a, "k_cb_kv_dequant_bf16_ergo", 256, tot, 0, 80,
-                    [(0, "ptr", "bt"), (8, "ptr", "dql"), (16, "ptr", "kp8"), (24, "ptr", "vp8"), (32, "ptr", "ks"),
-                     (40, "ptr", "vs"), (48, "ptr", "kp"), (56, "ptr", "vp"), (64, "ptr", "bt2"),
+                    [(0, "ptr", "bt"), (8, "ptr", "dql"), (16, "ptr", Pkc), (24, "ptr", Pvc), (32, "ptr", Pks),
+                     (40, "ptr", Pvs), (48, "ptr", "kp"), (56, "ptr", "vp"), (64, "ptr", "bt2"),
                      (72, "u32", len(reqs)), (76, "u32", b.mpr)])
         sp.dump("kp", np.uint16, (tot, PAGE, NKV, HD))
         sp.dump("vp", np.uint16, (tot, PAGE, NKV, HD))
         sp.dump("bt2", np.uint32, bt.shape)
         bt_att = "bt2"
+        Pkp, Pvp = "kp", "vp"
     else:
-        for k_, v_ in (("q", q), ("kp", kvp["kc"]), ("vp", kvp["vc"]), ("ks", pool["ks"]), ("vs", pool["vs"]),
-                       ("bt", bt), ("tiles", b.tiles_arr)):
+        for k_, v_ in (("q", q), ("bt", bt_dev), ("tiles", b.tiles_arr)):
             sp.buf(k_, v_)
+        Pkp, Pvp, Pks, Pvs = (pool_buf(sp, n_, v_, ib) for n_, v_ in (("kp", kvp["kc"]), ("vp", kvp["vc"]), ("ks", pool["ks"]), ("vs", pool["vs"])))
     sp.buf("out0", nbytes=M * NQ * HD * 2, u16=0x7FC0)
     sp.buf("O1", nbytes=M * NQ * HD * 4, fill=0xFF)
     sp.buf("ml1", nbytes=M * NQ * 8, fill=0xFF)
@@ -286,7 +305,7 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     lds = lds_of(a, a.kernel)
     for ns, Ob, mlb in ((1, "O1", "ml1"), (0, "out0", None), (ns_big, "ON", "mlN")):
         sp.dispatch(a, a.kernel, 32 * nw, nt * NKV * max(ns, 1), lds, 112,
-                    pf_args(Ob, mlb, "q", "kp", "vp", "ks", "vs", bt_att, "tiles", b.n_pool, b.mpr, window, M, ns))
+                    pf_args(Ob, mlb, "q", Pkp, Pvp, Pks, Pvs, bt_att, "tiles", b.n_pool, b.mpr, window, M, ns))
     sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("outN", "ON", "mlN", M * NQ, ns_big))
     # work map: a split count per tile (some above the tile's 128-key chunk count), entries in random order; merge by row table
     ns_t = rng.integers(1, 8, nt)
@@ -300,7 +319,7 @@ def check_case(a, rng, name, reqs, window, ns_big=4):
     sp.buf("mlW", nbytes=nsm * M * NQ * 8, fill=0xFF)
     sp.buf("outW", nbytes=M * NQ * HD * 2, u16=0x7FC0)
     sp.dispatch(a, a.kernel, 32 * nw, len(ents), lds, 112,
-                pf_args("OW", "mlW", "q", "kp", "vp", "ks", "vs", bt_att, "tiles", b.n_pool, b.mpr, window, M, nsm, "map"))
+                pf_args("OW", "mlW", "q", Pkp, Pvp, Pks, Pvs, bt_att, "tiles", b.n_pool, b.mpr, window, M, nsm, "map"))
     sp.dispatch(a, kt.MRG_K, 32, M * NQ, 0, 48, kt.merge_args("outW", "OW", "mlW", M * NQ, nsm, "tab"))
     sp.dump("outW", np.uint16, (M, NQ, HD))
     sp.dump("O1", np.float32, (1, M, NQ, HD))
@@ -597,6 +616,7 @@ def main():
     ap.add_argument("--ctx", default="70000,100000,140000")
     ap.add_argument("--chunk", type=int, default=986)
     ap.add_argument("--decodes", type=int, default=0)
+    ap.add_argument("--idbase", type=int, default=0, help="check: first page id of the test's pages (ids of a large pool)")
     ap.add_argument("--dq", action="store_true", help="bf16kv: FP8 pool through k_cb_kv_dequant_bf16_ergo first")
     ap.add_argument("--ver-rows", type=int, default=7)
     ap.add_argument("--ver-window", type=int, default=0)
