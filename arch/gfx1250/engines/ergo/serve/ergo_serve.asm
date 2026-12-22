@@ -180,6 +180,7 @@ extern ergo_cb_init
 extern ergo_cb_sample_hook
 ; --- Externs from ergo_sample_host.o ---
 extern ergo_sample_init
+extern ergo_fast_topk
 extern ergo_sample_hook
 extern ergo_cb_forward
 extern ergo_cb_dflash2_step
@@ -242,6 +243,7 @@ m_sv_nl:            db 10,0
 m_sv_shutdown:      db 'PLASM-SERVE-816B: clean shutdown requested.',10,0
 m_sv_sig_err:       db 'PLASM-SERVE-816B ERR: rt_sigaction failed',10,0
 m_sv_sample_ok:     db 'ERGO-SERVE: sampling enabled (temperature/top_p/seed, k_cb_lmhead_sample_topk_ergo)',10,0
+m_sv_sample_hist:   db 'ERGO-SERVE: sampling enabled (temperature/top_p/seed, k_cb_lmhead_topk_hist_ergo)',10,0
 m_sv_sample_warn:   db 'ERGO-SERVE WARNING: k_cb_lmhead_sample_topk_ergo.bin not loaded: every request is served GREEDY',10,0
 m_sv_cb_err:        db 'PLASM-SERVE-816B ERR: ergo_cb_init failed',10,0
 m_sv_gpu_fault:     db 'PLASM-SERVE-816B FATAL: GPU wait failed; holding process idle without teardown.',10,0
@@ -5555,6 +5557,10 @@ muse_serve_loop:
     lea     rax, [ergo_sample_hook]
     mov     [ergo_cb_sample_hook], rax
     lea     rdi, [m_sv_sample_ok]
+    cmp     dword [ergo_fast_topk], 0
+    je      .sample_msg
+    lea     rdi, [m_sv_sample_hist]
+.sample_msg:
     call    muse_print_str
     jmp     .sample_done
 .sample_warn:

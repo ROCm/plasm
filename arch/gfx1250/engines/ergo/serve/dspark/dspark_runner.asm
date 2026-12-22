@@ -76,7 +76,6 @@ default rel
 %define DSP_MAX_GPUS            8
 %define DSP_DRAFT_SEED_XOR      0x5D5A9C0F3B1E7D29 ; draft RNG domain (differs from target sampling)
 %define DSP_ROW_BYTES           (DSP_VOCAB_PER_GPU * 4)          ; 262144
-%define DSP_SLOT_ROW_STRIDE     (DSP_BLOCK_SLOT * DSP_ROW_BYTES) ; 2 MiB
 %define DSP_EMBED_BYTES         (DSP_VOCAB * DSP_HIDDEN * 2)     ; 4 GiB
 %define DSP_SM_PREV             DSP_SM_E_ROWS   ; u32[8 steps][64] Markov prev ids
 %define DSP_SM_SPLITS_MAX       32
@@ -91,10 +90,13 @@ default rel
 %define DSK_MARKOV_BIAS         6
 %define DSK_SAMPLE_TOPK         7
 %define DSK_EMBED_LOOKUP        8
-%define DSK_REQUIRED            9               ; the ids below are always loaded, the rest only for --dsp-attn2 1
+%define DSK_REQUIRED            9               ; ids below: always loaded; the others with their switch
 %define DSK_ATTN2               9
 %define DSK_ATTN2_MERGE         10
-%define DSK_COUNT               11
+%define DSK_MARKOV_WMMA         11
+%define DSK_FINAL_NORM          12
+%define DSK_TRUNK_NORM          13
+%define DSK_COUNT               14
 
 ; --dsp-attn2 (dsp_build_map)
 %define DSP_AT_WG               1024            ; attention workgroups a step, at most
@@ -118,6 +120,7 @@ extern g_ergo_output_w
 extern g_ergo_embed_host
 extern muse_print_str
 extern ergo_sample_merge_host
+extern ergo_fast_topk
 extern dsp_st_load_model_dir
 extern dsp_st_get_layer
 extern g_dsp_fc
@@ -147,16 +150,22 @@ dk_07: db 'k_cb_lmhead_sample_topk_ergo.bin',0
 dk_08: db 'k_cb_embed_lookup.bin',0
 dk_09: db 'k_dsp_attn_bf16.bin',0
 dk_10: db 'k_dsp_attn_merge_bf16.bin',0
+dk_11: db 'k_dsp_markov_wmma.bin',0
+dk_12: db 'k_dsp_final_norm.bin',0
+dk_13: db 'k_dsp_trunk_norm.bin',0
+dk_07_hist: db 'k_cb_lmhead_topk_hist_ergo.bin',0
 align 8
-dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08, dk_09, dk_10
-global g_dsp_kern_n
-g_dsp_kern_n:  dd DSK_COUNT             ; entries a GPU in dsp_kern (kernel stamps)
+dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08, dk_09, dk_10, dk_11, dk_12, dk_13
+dsp_opt_tbl:   dq g_dsp_fast_markov, DSK_MARKOV_WMMA    ; switch, the image it needs
+               dq g_dsp_lm_rows, DSK_FINAL_NORM
+               dq g_dsp_fast_norm, DSK_TRUNK_NORM
+               dq 0
 s_dsp_dir2:    db 'build/',0
 m_dsp_ok:      db 'DSPARK: drafter ready (5 layers, window ', DSP_WINDOW_TEXT, ', TP4)',10,0
 m_dsp_kerr:    db 'DSPARK FATAL: missing kernel: ',0
-m_dsp_kopt:    db 'DSPARK: missing kernel: ',0
 m_dsp_a2on:    db 'DSPARK: attention by k_dsp_attn_bf16 (--dsp-attn2)',10,0
 m_dsp_a2off:   db 'DSPARK: --dsp-attn2 has no effect, its kernels did not load',10,0
+m_dsp_kwarn:   db 'DSPARK WARNING: kernel not loaded, its switch is off: ',0
 m_dsp_err:     db 'DSPARK FATAL: init failed',10,0
 m_dsp_nl:      db 10,0
 
@@ -201,6 +210,20 @@ g_dsp_smd_on:      dd 1
 ; at init (loads the kernels) and at every step.
 global g_dsp_attn2
 g_dsp_attn2:       dd 0
+; 1: k_dsp_markov_wmma adds the Markov bias, 0: k_dsp_markov_bias. Read by ergo_cb_dspark_init, which
+; clears it when the image is missing.
+global g_dsp_fast_markov
+g_dsp_fast_markov: dd 0
+; 1: the final norm and the LM head run on the K drafted rows of a request, packed; the logit rows of a
+; request are then K rows apart. 0: on all 8 slot rows. Cleared like g_dsp_fast_markov.
+global g_dsp_lm_rows
+g_dsp_lm_rows:     dd 0
+; 1: dsp_norm runs k_dsp_trunk_norm, 0: k_df_dyn_conv_res_rmsnorm. Same bits. Cleared like g_dsp_fast_markov.
+global g_dsp_fast_norm
+g_dsp_fast_norm:   dd 0
+dsp_topk_lds:      dd 1536                      ; LDS bytes of the DSK_SAMPLE_TOPK image
+global dsp_kern_count
+dsp_kern_count:    dd DSK_COUNT                 ; dsp_kern entries a GPU, for the kernel stamps
 
 section .text
 
@@ -281,6 +304,8 @@ dsp_norm:
     mov     r14, rcx
     mov     r15, r8
     mov     ebp, r9d
+    cmp     dword [g_dsp_fast_norm], 0
+    jne     .trunk
     mov     esi, 96
     call    dsp_ka
     mov     [rax + 0x00], r12
@@ -294,8 +319,9 @@ dsp_norm:
     mov     [rax + 0x30], r15
     mov     [rax + 0x38], ebp
     mov     dword [rax + 0x3C], DSP_RMS_EPS_F32
-    mov     edi, ebx
     mov     esi, DSK_RES_RMSNORM
+.enq:
+    mov     edi, ebx
     mov     rdx, rax
     mov     ecx, ebp
     shl     ecx, 8                  ; B * 256
@@ -310,6 +336,16 @@ dsp_norm:
     pop     r12
     pop     rbx
     ret
+.trunk:
+    mov     esi, 48
+    call    dsp_ka
+    mov     [rax + 0x00], r12
+    mov     [rax + 0x08], r13
+    mov     [rax + 0x10], r14
+    mov     [rax + 0x18], r15
+    mov     dword [rax + 0x28], DSP_RMS_EPS_F32
+    mov     esi, DSK_TRUNK_NORM
+    jmp     .enq
 
 ; dsp_br(edi = g) -> rax = Ergo ws br_f32 of GPU g (all-reduce destination)
 dsp_br:
@@ -378,13 +414,32 @@ dsp_load_kern:
     mov     r15d, edi
     lea     rax, [dsp_kname_tbl]
     mov     r12, [rax + rdi*8]
+    cmp     edi, DSK_SAMPLE_TOPK
+    jne     .open
+    cmp     dword [ergo_fast_topk], 0
+    je      .open
+    mov     r14, r12
+    lea     r12, [dk_07_hist]
+    call    dsp_open_kern
+    mov     dword [dsp_topk_lds], ERGO_TOPK_HIST_LDS
+    test    rax, rax
+    jns     .opened
+    lea     rdi, [m_dsp_kwarn]
+    call    muse_print_str
+    mov     rdi, r12
+    call    muse_print_str
+    lea     rdi, [m_dsp_nl]
+    call    muse_print_str
+    mov     dword [dsp_topk_lds], 1536      ; the table's image has the same interface
+    mov     r12, r14
+.open:
     call    dsp_open_kern
     test    rax, rax
     jns     .opened
     lea     rdi, [m_dsp_kerr]
-    lea     rcx, [m_dsp_kopt]
+    lea     rax, [m_dsp_kwarn]
     cmp     r15d, DSK_REQUIRED
-    cmovae  rdi, rcx
+    cmovae  rdi, rax
     call    muse_print_str
     mov     rdi, r12
     call    muse_print_str
@@ -499,7 +554,7 @@ ergo_cb_dspark_init:
     je      .k2_done
 %if DSP_KV_PER_GPU == 2 && DSP_Q_PER_GPU == 16
 .k2:
-    cmp     ebx, DSK_COUNT
+    cmp     ebx, DSK_ATTN2_MERGE + 1
     jge     .k2_ok
     mov     edi, ebx
     call    dsp_load_kern
@@ -517,6 +572,22 @@ ergo_cb_dspark_init:
 .k2_msg:
     call    muse_print_str
 .k2_done:
+    lea     rbx, [dsp_opt_tbl]
+.k_opt:
+    mov     rbp, [rbx]
+    test    rbp, rbp
+    jz      .k_opt_done
+    cmp     dword [rbp], 0
+    je      .k_next
+    mov     edi, [rbx + 8]
+    call    dsp_load_kern
+    test    eax, eax
+    jns     .k_next
+    mov     dword [rbp], 0
+.k_next:
+    add     rbx, 16
+    jmp     .k_opt
+.k_opt_done:
 
     ; metadata block (coherent GTT, all GPUs)
     mov     rdi, DSP_SM_TOTAL
@@ -943,7 +1014,9 @@ dsp_build_map_end:
 %define L_TMP       40      ; q
 %define L_A2T       48      ; d  tiles a split
 %define L_A2NW      52      ; d  waves a merge workgroup
-%define L_SIZE      56
+%define L_LM_M      56      ; d  rows of the LM head
+%define L_LM_STRIDE 60      ; d  bytes between the logit rows of two requests
+%define L_SIZE      72
 
 ergo_cb_dspark_step:
     push    rbx
@@ -979,6 +1052,13 @@ ergo_cb_dspark_step:
     cmp     eax, DSP_BLOCK_SLOT - 1 ; out_draft_ids rows hold [anchor, K drafts]: K <= 7 (K = 8 overran
     ja      .einval                 ; into the next request's anchor; agy 12-21)
     mov     [rsp + L_K], eax
+    mov     ecx, DSP_BLOCK_SLOT
+    cmp     dword [g_dsp_lm_rows], 0
+    cmovne  ecx, eax                ; rows of a request in HID_BF16 and LOGITS
+    imul    eax, ecx, DSP_ROW_BYTES
+    mov     [rsp + L_LM_STRIDE], eax
+    imul    ecx, [rsp + L_C]
+    mov     [rsp + L_LM_M], ecx
     mov     eax, [rsp + L_NCTX]
     or      eax, [rsp + L_C]
     jz      .ok
@@ -1576,7 +1656,39 @@ ergo_cb_dspark_step:
     jb      .tail_next_ln
     lea     r13, [rbp + DSP_WS_HID_BF16]
     mov     r15, [g_dsp_final_norm + rbx*8]
-    jmp     .tail_w
+    cmp     dword [g_dsp_lm_rows], 0
+    je      .tail_w
+    DTAG    19
+    mov     edi, ebx
+    mov     esi, 48
+    call    dsp_ka
+    mov     [rsp + L_TMP], rax
+    mov     edi, ebx
+    call    dsp_br
+    mov     r9, [rsp + L_TMP]
+    mov     [r9 + 0x00], r13
+    mov     [r9 + 0x08], rax
+    lea     rdx, [rbp + DSP_WS_X_F32]               ; not updated: it has no reader after the last layer
+    mov     [r9 + 0x10], rdx
+    mov     [r9 + 0x18], r15
+    mov     ecx, [rsp + L_K]
+    mov     [r9 + 0x20], ecx
+    mov     eax, 65535
+    xor     edx, edx
+    div     ecx
+    inc     eax
+    mov     [r9 + 0x24], eax                        ; ceil(65536 / K)
+    mov     dword [r9 + 0x28], DSP_RMS_EPS_F32
+    mov     edi, ebx
+    mov     esi, DSK_FINAL_NORM
+    mov     rdx, r9
+    mov     ecx, [rsp + L_LM_M]
+    shl     ecx, 8                                  ; a 256-thread workgroup a row
+    mov     r8d, 256
+    mov     r9d, 32
+    call    dsp_enq
+    inc     ebx
+    jmp     .tail_g
 .tail_next_ln:
     mov     edi, ebx
     call    dsp_st_get_layer
@@ -1610,7 +1722,7 @@ ergo_cb_dspark_step:
     lea     rsi, [rbp + DSP_WS_LOGITS]
     lea     rdx, [rbp + DSP_WS_HID_BF16]
     mov     rcx, [g_ergo_output_w + rbx*8]
-    mov     r8d, [rsp + L_M]
+    mov     r8d, [rsp + L_LM_M]
     mov     r9d, DSP_VOCAB_PER_GPU
     mov     r10d, DSP_HIDDEN
     xor     r11d, r11d
@@ -1664,6 +1776,10 @@ ergo_cb_dspark_step:
     mov     rbp, [g_dsp_ws + rbx*8]
     mov     edi, ebx
     mov     esi, 40
+    cmp     dword [g_dsp_fast_markov], 0
+    je      .mk_ka
+    mov     esi, 288                                ; + u32[64] prev ids
+.mk_ka:
     call    dsp_ka
     mov     ecx, [rsp + L_STEP]
     imul    rcx, rcx, DSP_ROW_BYTES
@@ -1677,9 +1793,12 @@ ergo_cb_dspark_step:
     mov     [rax + 0x10], rdx
     mov     ecx, [rsp + L_C]
     mov     [rax + 0x18], ecx
-    mov     dword [rax + 0x1C], DSP_SLOT_ROW_STRIDE
+    mov     ecx, [rsp + L_LM_STRIDE]
+    mov     [rax + 0x1C], ecx
     mov     ecx, [rsp + L_STEP]
     shl     ecx, 8                                  ; step * 64 * 4
+    cmp     dword [g_dsp_fast_markov], 0
+    jne     .mk_wmma
     cmp     dword [g_dsp_smd_on], 0
     je      .mkp_m
     mov     r11, rax                                ; this step's prev ids -> the VRAM mirror
@@ -1705,6 +1824,22 @@ ergo_cb_dspark_step:
     mov     r8d, 256
     mov     r9d, 65536
     call    dsp_enq_sys
+    jmp     .mk_topk
+.mk_wmma:
+    mov     rsi, [g_dsp_sm]
+    lea     rsi, [rsi + rcx + DSP_SM_PREV]          ; this step's prev ids, 0 from entry c on
+    lea     rdi, [rax + 0x20]
+    mov     ecx, 32
+    rep     movsq
+    DTAG    21
+    mov     edi, ebx
+    mov     esi, DSK_MARKOV_WMMA
+    mov     rdx, rax
+    mov     ecx, 4096 * 32                          ; one wave per 16 columns
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    dsp_enq_sys
+.mk_topk:
     ; shard sampling prologue over the c corrected rows
     DTAG    22
     mov     edi, ebx
@@ -1724,7 +1859,8 @@ ergo_cb_dspark_step:
     shl     ecx, 9
     lea     rcx, [rdx + rcx + DSP_SM_STATS]
     mov     [rax + 0x18], rcx
-    mov     dword [rax + 0x20], DSP_SLOT_ROW_STRIDE
+    mov     ecx, [rsp + L_LM_STRIDE]
+    mov     [rax + 0x20], ecx
     mov     dword [rax + 0x24], DSP_VOCAB_PER_GPU
     mov     ecx, ebx
     shl     ecx, 16
@@ -1737,7 +1873,7 @@ ergo_cb_dspark_step:
     mov     esi, DSK_SAMPLE_TOPK
     mov     rdx, rax
     mov     r8d, 1024
-    mov     r9d, 1536
+    mov     r9d, [dsp_topk_lds]
     call    dsp_enq
     inc     ebx
     jmp     .mk_g
