@@ -61,14 +61,14 @@ APPROVED = (
 LINE_RE = re.compile(r"^\t(?P<text>\S.*?)\s*// [0-9A-F]{12}:(?: [0-9A-F]{8})+(?P<tail>.*)$")
 
 
-def verify(words, arch, strict=False):
+def verify(words, arch, strict=False, data_tail=0):
     """(exit status, text printed) of amdgpu.verify_bin for a code stream given as dwords."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "k.bin"
         path.write_bytes(struct.pack(f"<{len(words)}I", *words))
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-            rc = amdgpu.verify_bin(path, OBJDUMP, arch, 0, strict)
+            rc = amdgpu.verify_bin(path, OBJDUMP, arch, 0, strict, data_tail)
     return rc, out.getvalue()
 
 
@@ -130,6 +130,28 @@ def main():
         # --strict also wants s_endpgm to be the last instruction
         assert verify([end, NOP], arch)[0] == 0 and verify([end, NOP], arch, strict=True)[0] == 1, arch
         checks += 2
+        # a constant table behind the code is data only when it is declared (--data-tail), with its exact
+        # size, and the instructions end with s_endpgm right in front of it
+        table = [0x3F800000, 0x38F22CE1, 0xDEADBEEF]
+        tail = 4 * len(table)
+        rc, text = verify([NOP, end, *table], arch, data_tail=tail)
+        assert rc == 0 and f"{tail} bytes of declared data" in text, f"{arch}: a declared table\n{text[-400:]}"
+        assert "deadbeef" not in text.lower(), f"{arch}: the table is listed as instructions"
+        refused = (
+            ("the table, not declared", [NOP, end, *table], 0, False),
+            ("a raw word in front of the table", [NOP, 0xDEADBEEF, end, *table], tail, False),
+            ("an instruction between s_endpgm and the table", [NOP, end, NOP, *table], tail, False),
+            ("no s_endpgm in front of the table", [NOP, NOP, *table], tail, False),
+            ("a table declared one word short", [NOP, end, *table], tail - 4, False),
+            ("a table declared one word long", [NOP, end, *table], tail + 4, False),
+            ("a table that is the whole stream", table, tail, False),
+            ("a size that is not a multiple of 4", [NOP, end, *table], tail - 1, False),
+            ("a table with --strict", [NOP, end, *table], tail, True),
+        )
+        for what, words, size, strict in refused:
+            rc, text = verify(words, arch, strict, data_tail=size)
+            assert rc == 1 and "VERIFY FAIL" in text and "VERIFY PASS" not in text, f"{arch}: {what}\n{text[-400:]}"
+        checks += 2 + len(refused)
 
     # --- nothing in a listing is skipped -----------------------------------------------------------------------
     # s_setpc_b64 with the odd register s3 as its 64-bit operand: llvm-objdump prints `s[2:3]` and a note

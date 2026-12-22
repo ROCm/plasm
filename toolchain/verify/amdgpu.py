@@ -36,6 +36,11 @@ waived.
 `--strict` (used for hot-swap bundles) accepts no waiver, no note and no
 `v_illegal` anywhere, and requires the stream to end with `s_endpgm`.
 
+A kernel that keeps a constant table behind its code declares it: `--data-tail BYTES`
+takes the last BYTES bytes of the stream as data. Those bytes are not judged; the
+instructions in front of them are, and they must end with `s_endpgm`, so that nothing
+runs into the table. Not with --strict: a hot-swap bundle carries no data.
+
 Every kernel must also contain an `s_endpgm` terminator.
 """
 
@@ -427,10 +432,16 @@ def verify_gfx1030_invariants(raw: bytes, disasm: str, skip_desc: int) -> list[s
     return errors
 
 
-def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int, strict: bool = False) -> int:
+def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int, strict: bool = False, data_tail: int = 0) -> int:
     raw = path.read_bytes()
     code = raw[skip_desc:]
     assert len(code) > 0 and len(code) % 4 == 0, f"bad code length {len(code)}"
+    if data_tail:
+        if strict or data_tail < 0 or data_tail % 4 or data_tail >= len(code):
+            why = "--strict takes no data" if strict else f"not a multiple of 4 inside the {len(code)} code bytes"
+            print(f"VERIFY FAIL ({arch}): --data-tail {data_tail}: {why}", file=sys.stderr)
+            return 1
+        code = code[:-data_tail]
     out, clean, bad, waived = decode_checked(code, objdump, arch, strict, path.stem)
     print(out)
     if bad:
@@ -442,8 +453,9 @@ def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int, strict: bool
     if not any(text.split()[0] == "s_endpgm" for _off, text in insns):
         print(f"VERIFY FAIL ({arch}): missing s_endpgm terminator in kernel instruction stream", file=sys.stderr)
         return 1
-    if strict and insns[-1][1].split()[0] != "s_endpgm":
-        print(f"VERIFY FAIL ({arch}): --strict requires the stream to end with s_endpgm", file=sys.stderr)
+    if (strict or data_tail) and insns[-1][1].split()[0] != "s_endpgm":
+        what = "--strict requires the stream" if strict else "the instructions in front of --data-tail have"
+        print(f"VERIFY FAIL ({arch}): {what} to end with s_endpgm", file=sys.stderr)
         return 1
     if arch == "gfx1030":
         errors = verify_gfx1030_invariants(raw, clean, skip_desc)
@@ -469,7 +481,8 @@ def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int, strict: bool
             f"({len(code)} bytes, 0 invalid instructions, strict invariants OK on {arch})"
         )
         return 0
-    print(f"RDNA VERIFY PASS: {path.name} ({len(code)} bytes, 0 invalid instructions on {arch})")
+    data = f"; {data_tail} bytes of declared data behind them, not judged" if data_tail else ""
+    print(f"RDNA VERIFY PASS: {path.name} ({len(code)} bytes, 0 invalid instructions on {arch}{data})")
     return 0
 
 
@@ -485,8 +498,16 @@ def main():
         help="accept no non-canonical encoding, no note of the disassembler and no v_illegal, and require the "
         "stream to end with s_endpgm",
     )
+    ap.add_argument(
+        "--data-tail",
+        type=int,
+        default=0,
+        metavar="BYTES",
+        help="the last BYTES bytes of the stream are a constant table: not judged, and the instructions in front "
+        "of them must end with s_endpgm (not with --strict)",
+    )
     args = ap.parse_args()
-    sys.exit(verify_bin(args.bin_file, args.objdump, args.arch, args.skip_desc, args.strict))
+    sys.exit(verify_bin(args.bin_file, args.objdump, args.arch, args.skip_desc, args.strict, args.data_tail))
 
 
 if __name__ == "__main__":

@@ -467,6 +467,13 @@ without a remark, is never waived. The list was checked against every verifier c
 target in the tree and against every kernel source assembled with its default options: none changes
 its result.
 
+A kernel may keep a constant table behind its code; the two rope kernels of the gfx1201 Qwen4 engine
+end with 32 frequencies behind their last `s_endpgm`. Every word of a stream is judged as an
+instruction, so such a table is declared with its size: `--data-tail BYTES`. Those bytes are not
+judged; the instructions in front of them are, and they must end with `s_endpgm`, so that nothing
+runs into the table. A table that is not declared, or declared with another size, fails as raw data
+does anywhere else, and `--strict` takes no table: a hot-swap bundle is code only.
+
 `--strict` accepts no waiver, no note and no `v_illegal`, and requires the stream to end with
 `s_endpgm`.
 
