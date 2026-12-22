@@ -749,6 +749,7 @@ int main(int argc, char **argv) {
 #endif
     char err[512] = "";
     if (dsv41_model_load(&lc, &ops, &model, err, sizeof err) < 0) { fprintf(stderr, "server: model load: %s\n", err); return 1; }
+    if (model.ep_experts) { fprintf(stderr, "server: expert-parallel weights (ep_experts) need expert-parallel MoE kernels; this build has the TP4 ones\n"); return 2; }
     fprintf(stderr, "server: weights %.2f GB + scratch %.2f GB per rank, Engram host %.2f GB, %u tensors\n",
             model.weight_vram_per_rank[0] / 1e9, model.scratch_vram_per_rank[0] / 1e9, model.total_host_engram_bytes / 1e9,
             model.tensors_loaded ? model.tensors_loaded : model.tensors_verified);
@@ -793,6 +794,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < EN_RANKS; ++r) {
         Dsv41Bind *b = &e.bind[r];
         b->w = (const Dsv41WRef (*)[W_COUNT])model.w[r];
+        b->ep_experts = model.ep_experts;
         b->ws_n32k4 = dsv41_gemm_tdm_mask() ? (const uint64_t (*)[4])model.ws_n32k4[r] : NULL;
         b->ext[B_IDX_SCORE] = model.idx_score_va[r];
         x.d[r].weights = model.draft_weights[r];

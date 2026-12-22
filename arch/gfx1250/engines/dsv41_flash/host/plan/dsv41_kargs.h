@@ -77,6 +77,8 @@ typedef struct {
     const Dsv41EngramBind *engram;
     const uint64_t (*ws_n32k4)[4];        /* [PL_LAYERS + 4][ws_n32k4_slot]: n32k4 weight scales, 0 = not loaded.
                                              Needed only by the K_GEMM_TDM launches (dsv41_ws_n32k4.h). */
+    int             ep_experts;           /* W_MOE_GU / W_MOE_DN hold whole experts (Dsv41Model.ep_experts): the TP4 MoE
+                                             kernels read another layout, so dsv41_kargs_build refuses */
 } Dsv41Bind;
 
 #define KARGS_ALIGN 64u

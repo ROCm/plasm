@@ -445,6 +445,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
     if (!why || !p || !a || !b || !out || !off) return -1;
     if (!p->n || p->n > PL_MAX_LAUNCH || !a->max_m || a->max_m > PL_MAX_M_BIG) { *why="bad plan size"; return -1; }
     if (b->rank < 0 || b->rank > 3 || !a->max_m) { *why = "bad bind or arena"; return -1; }
+    if (b->ep_experts) { *why = "expert-parallel weights with the TP4 MoE kernels"; return -1; }
     Dsv41DraftDispatch args, *draft = 0;
     const int last = p->l[p->n-1].kernel;
     const int decode = last==K_CONFIDENCE;

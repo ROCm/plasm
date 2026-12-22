@@ -710,6 +710,17 @@ int main(void) {
         printf("mutation %-40s %s\n", "CSA2 tables longer than M / ratio-1 tails", r1 && r2 ? "caught PASS" : "missed FAIL");
         ok &= r1 && r2;
     }
+    {   /* expert-parallel weights are refused: every MoE kernel here reads the TP4 layout */
+        const char *why = "";
+        uint32_t ub;
+        RESET(); Bd.ep_experts = 1;
+        const int r1 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+        const int hit = r1 && !strcmp(why, "expert-parallel weights with the TP4 MoE kernels");
+        Bd.ep_experts = 0;
+        const int r2 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+        printf("mutation %-40s %s\n", "expert-parallel weights", hit && !r2 ? "caught PASS" : "missed FAIL");
+        ok &= hit && !r2;
+    }
     {   /* PL_FUSE_SHARED: shared weights of another layer are caught; a missing FP8 weight id is refused */
         dsv41_plan_step(&Q, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED);
         RESET(); FIND(K_MOE_GU_SH); for (++i; i < (int)P.n && P.l[i].kernel != K_MOE_GU_SH; ++i) {}
