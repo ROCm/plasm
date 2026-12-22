@@ -5,10 +5,12 @@
 the pair it replaces: k_cb_attn_bf16kvw_q8_ergo with 4 KV splits and k_cb_gqa_splitkv_merge_bf16_ergo.
 
   python3 tests/attn_swa_fused_test.py --krun KRUN --work DIR [--wrap "CMD ARGS"] [--build build] [--check] [--big-pages]
-      [--time] [--cold] [--images p4,p6] [--tiles 1,3,6,10,14,20]
+      [--chain] [--time] [--cold] [--images p4,p6] [--tiles 1,3,6,10,14,20]
 
 --check      tiles of 1 to 8 rows, contexts from 0 tokens to the end of the block table, every alignment of the window start to a page
 --big-pages  the same with page ids up to 131,071 (byte offsets of 1 GiB)
+--chain      k_cb_qkv_fused_rNN_ergo, then this kernel over the pages it has just written, four layers with different inputs in one
+             submission, against the same chain of the current kernels
 --time       tiles of 7 rows, 12 layers back to back; --cold: as in qkv_fused_test.py
 """
 import argparse
@@ -18,6 +20,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import qkv_fused_test as Q
 from qkv_fused_test import F32, Spec, cold_copy, dec, enc
 
 WIN, MPR, ML = 512, 512, 512 << 20
@@ -99,7 +102,7 @@ def check(a, big):
     cases += [("table end", [8], [MPR * 16 - 8]), ("table end", [7, 7, 1], [MPR * 16 - 24, MPR * 16 - 8, MPR * 16 - 1])]
     cases += [(f"{t} x 7 rows", [7] * t, rng.integers(520, 8000, t)) for t in (1, 3, 6, 10, 14, 20, 28, 32)]
     cases += [("window start", [8] * 16, 512 + np.arange(16)), ("window start", [7] * 16, 528 + np.arange(16)),
-              ("window filling", [8] * 16, 496 + np.arange(16)), ("short", [7] * 16, 9 * np.arange(16))]
+              ("32 x 8 rows", [8] * 32, 490 + np.arange(32)), ("window filling", [8] * 16, 496 + np.arange(16)), ("short", [7] * 16, 9 * np.arange(16))]
     cases += [("mixed", rng.integers(1, 9, t), rng.integers(0, 1200, t)) for t in (2, 9, 25, 32)]
     out = []
     for i, (name, ms, pos) in enumerate(cases):
@@ -130,6 +133,50 @@ def check(a, big):
                 ok &= good and not stray
                 line[-1] += "" if good and not stray else "   BAD"
         print(f"{name:15s} M {M:3d}, {c['nt']:2d} tiles, positions {min(pos)}..{max(pos)}: error max / mean " + "; ".join(line))
+    print("ALL OK" if ok else "FAILED")
+    return ok
+
+
+def chain(a):
+    ok, NL = True, 4
+    for ms, pos in (([7] * 6, [0, 3, 20, 600, 777, 900]), ([7, 1, 4, 8, 7, 2], [0, 9, 1, 503, 511, 40]),
+                    ([7] * 20, [37 * i % 950 for i in range(20)])):
+        rng, M, nt = np.random.default_rng(5), sum(ms), len(ms)
+        s, ids = Spec(a, "achain"), np.arange(NPAGE)
+        c = make_case(rng, np.array(ms), np.array(pos), ids)
+        for n in ("kp", "vp"):
+            s.arr(n, enc(rng.standard_normal((NPAGE, 16, 2, 128)).astype(F32)))
+        for i in range(NL):
+            s.arr(f"A{i}", enc((rng.standard_normal((M, 8192)) * 0.5).astype(F32)))
+            s.buf(f"cur{i}", M * 4096), s.buf(f"new{i}", M * 4096)
+        s.arr("B", enc((rng.standard_normal((2560, 8192)) / 90).astype(F32)))
+        for n, z in (("C", M * 10240), ("part", 640 << 20), ("tdone", 65536), ("qrot", M * 8192), ("ks", 4096), ("vs", 4096),
+                     ("cnt", 4096), ("cnt2", 8192)):
+            s.buf(n, z)
+        meta = np.zeros(M + 240, np.uint64)
+        for t0, p0, slot, m in c["tiles"].tolist():
+            meta[t0:t0 + m] = np.arange(p0, p0 + m, dtype=np.uint64) | np.uint64(slot << 32)
+        s.arr("meta", meta), s.arr("bt", c["bt"]), s.arr("tiles", c["tiles"])
+        for n in ("qn", "kn"):
+            s.arr(n, (1 + 0.3 * rng.standard_normal(128)).astype(F32))
+        im, f = "p4" if M <= 104 else "p6", {}
+        for ver in ("cur", "new"):
+            s.L.append("stage clear")
+            for i in range(NL):
+                seq = Q.current(M, 0, 0, MPR) + current(M, nt) if ver == "cur" else Q.fused(M, 0, 0, MPR) + fused(nt, im)
+                for d in seq:
+                    at = "attn" in d["k"] or "merge" in d["k"]
+                    s.kern(d, {"q": "qrot", "cnt": "cnt2", "out": f"{ver}{i}"} if at else {"A": f"A{i}"})
+                    s.L.append("stage")
+            s.L.append("timestaged 1 5")
+            f[ver] = (len(s.L), [s.dump(f"{ver}{i}", 0, M * 4096) for i in range(NL)])
+        t = s.go()
+        x, y = [np.stack([dec(np.fromfile(p, np.uint16)).reshape(M, 16, 128) for p in f[v][1]]) for v in ("cur", "new")]
+        e, o = [float((np.abs(z - x).max(-1) / np.abs(x).max(-1)).max()) for z in (y, np.roll(x, 1, 0))]
+        good = np.isfinite(y).all() and e < 2e-2
+        ok &= bool(good)
+        print(f"chain M {M:3d}, {nt} tiles: new to current {e:.1e} (one layer to the next {o:.1e}); a layer {t[f['cur'][0]] / NL:.2f} -> "
+              f"{t[f['new'][0]] / NL:.2f} us" + ("" if good else "   BAD"))
     print("ALL OK" if ok else "FAILED")
     return ok
 
@@ -173,7 +220,7 @@ def main():
     p.add_argument("--images", default="p4,p6", type=lambda x: x.split(","))
     p.add_argument("--tiles", default="1,3,6,10,14,20,28,32", help="tile counts of --time")
     p.add_argument("--tile-rows", type=int, default=7)
-    for f in ("check", "big-pages", "time", "cold"):
+    for f in ("check", "big-pages", "chain", "time", "cold"):
         p.add_argument("--" + f, action="store_true")
     a = p.parse_args()
     os.makedirs(a.work, exist_ok=True)
@@ -182,6 +229,8 @@ def main():
         ok &= check(a, False)
     if a.big_pages:
         ok &= check(a, True)
+    if a.chain:
+        ok &= chain(a)
     if a.time:
         timing(a)
     sys.exit(0 if ok else 1)
