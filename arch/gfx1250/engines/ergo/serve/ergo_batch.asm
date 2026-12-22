@@ -593,7 +593,7 @@ ergo_ar1_max:       dd 64               ; plain all-reduces of up to this many r
 ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms in one kernel (CK_AR2_TAIL), and in small steps the
                                         ;    shared expert's all-reduce + norm (CK_AR2_NORM) beside the expert up GEMM; 0: separate kernels
 cb_ar_tail_now:     dd 0                ; this step takes that path
-ergo_ar1w_max:      dd 0                ; those of up to this many rows take the one-hop single-wave kernels (CK_AR1W_*)
+ergo_ar1w_max:      dd 21               ; those of up to this many rows take the one-hop single-wave kernels (CK_AR1W_*; no gain above)
 global ergo_ar_tail, ergo_ar1w_max
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
