@@ -41,7 +41,7 @@ test: test_lamport test_engine test_engine_tdm test_engine_l0_dry test_engine_te
 	grep -Fq "init failed: seam tg1 v2 needs the push builds" tg1v2_nopush.log && echo "tg1 v2 on without push: caught PASS"
 	cp -r notg1v2 swapv2 && cp ../../hc/hc_build/k_dsv41_hc_seam_tg1_push.bin swapv2/k_dsv41_hc_seam_tg1_v2_push.bin
 	rc=0; DSV41_SEAM_PUSH=1 DSV41_SEAM_TG1_V2=1 ./test_engine swapv2 $(NOHC) > tg1v2_swap.log 2>&1 || rc=$$?; rm -rf swapv2; test "$$rc" -eq 1
-	grep -Fq "FAIL seam tg1 code is not" tg1v2_swap.log && echo "the old blob under the v2 name: caught PASS"
+	grep -Fq "init failed: wrong seam tg1 v2 image" tg1v2_swap.log && echo "the old blob under the v2 name: caught PASS"
 	./test_lp_gate
 	DSV41_KV4=1 ./test_kvmem $(BLOBS) > kv4.log 2>&1
 	grep -x "KVMEM_OK" kv4.log

@@ -210,6 +210,16 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                     big && k == K_MOE_GU ? PL_GU_BIG_LDS :
                     big && k == K_MOE_DN ? PL_DN_BIG_LDS : ki->lds) || karg != ki->karg_size) { free(b); *why = "blob header differs from the kernel table"; return -2; }
         if (priv || entry != 256 || kprops != 0x0408) { free(b); *why = "blob descriptor: scratch, entry or properties unexpected"; return -2; }
+        /* Old push and plain tg1 images also satisfy the descriptor checks. Pin the
+         * opt-in build to the reviewed image. Refresh its byte count and FNV-1a
+         * with k_dsv41_hc_seam_tg1_v2_push.asm when that image changes. */
+        if (tg1_v2) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != 29796u || tag != UINT64_C(0x33e490c0f15112e9)) {
+                free(b); *why = "wrong seam tg1 v2 image"; return -2;
+            }
+        }
         ek->lds = lds;
         ek->karg = karg;
         const size_t csz = (n + 8191) & ~(size_t)4095;
