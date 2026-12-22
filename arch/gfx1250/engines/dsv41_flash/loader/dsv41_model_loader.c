@@ -18,6 +18,7 @@
 #include "dsv41_weights.h"
 #include "dense_plane_pack.h"
 #include "dsv41_ws_n32k4.h"
+#include "dsv41_head64.h"
 
 /* Prototype from e24b/dsv41_engram_host.c (avoid macro clash with dsv41_consts.h) */
 extern void dsv41_engram_premultiply_gw(const uint16_t *q_w,
@@ -338,6 +339,7 @@ enum {
     DRAFT_SLOT_MARKOV_EMBED,
     DRAFT_SLOT_MARKOV_HEAD,
     DRAFT_SLOT_CONF,
+    DRAFT_SLOT_HEAD64,      /* tiled copy of DRAFT_SLOT_HEAD, only with cfg->tile_head */
     DRAFT_SLOT_COUNT
 };
 
@@ -636,10 +638,12 @@ static int allocate_all_buffers(LoadCtx *ctx) {
             [DRAFT_SLOT_MARKOV_EMBED] = (size_t)DSV41_VOCAB * DSV41_DSPARK_MARKOV_RANK * 2U,
             [DRAFT_SLOT_MARKOV_HEAD]  = (size_t)DSV41_TP4_VOCAB * DSV41_DSPARK_MARKOV_RANK * 2U,
             [DRAFT_SLOT_CONF]         = (size_t)DSV41_DSPARK_CONF_IN * 2U,
+            [DRAFT_SLOT_HEAD64]       = (size_t)DSV41_TP4_VOCAB * DSV41_HIDDEN * 2U,
         };
-        static const uint32_t draft_ep[DRAFT_SLOT_COUNT] = {1u, 1u, 1u, 3u, 1u, 1u, 1u};
+        static const uint32_t draft_ep[DRAFT_SLOT_COUNT] = {1u, 1u, 1u, 3u, 1u, 1u, 1u, 1u};
 
         for (int s = 0; s < DRAFT_SLOT_COUNT; ++s) {
+            if (s == DRAFT_SLOT_HEAD64 && !ctx->cfg->tile_head) continue;
             ctx->exp_draft_parts[s] = draft_ep[s];
             for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
                 int rc = alloc_vram_buf(ctx, r, draft_sz[s], 0, &ctx->draft_buf[r][s]);
@@ -653,6 +657,7 @@ static int allocate_all_buffers(LoadCtx *ctx) {
             m->draft_weights[r].kv_norm      = (const unsigned short *)(uintptr_t)ctx->draft_buf[r][DRAFT_SLOT_KV_NORM].va;
             m->draft_weights[r].markov_embed = (const unsigned short *)(uintptr_t)ctx->draft_buf[r][DRAFT_SLOT_MARKOV_EMBED].va;
             m->draft_weights[r].markov_head  = (const unsigned short *)(uintptr_t)ctx->draft_buf[r][DRAFT_SLOT_MARKOV_HEAD].va;
+            m->draft_weights[r].head64       = (const unsigned short *)(uintptr_t)ctx->draft_buf[r][DRAFT_SLOT_HEAD64].va;
             m->draft_weights[r].confidence   = (const unsigned short *)(uintptr_t)ctx->draft_buf[r][DRAFT_SLOT_CONF].va;
         }
     }
@@ -835,6 +840,32 @@ static int stream_contiguous_tensor(LoadCtx *ctx, int fd, uint64_t data_off,
         }
     }
     return 0;
+}
+
+/* The head of every rank in the tiled layout of dsv41_head64_index(): 64 rows make one 640 KiB block. */
+_Static_assert(DSV41_TP4_VOCAB == DSV41_HEAD64_GROUPS * 64 && DSV41_HIDDEN == 5120, "head64 shape");
+static void head64_pack(const uint8_t *restrict src, uint8_t *restrict dst) {
+    for (unsigned c = 0; c < 64; ++c)
+        for (unsigned k = 0; k < DSV41_HIDDEN; k += 8)
+            memcpy(dst + 2 * dsv41_head64_index(c, k), src + 2 * ((size_t)c * DSV41_HIDDEN + k), 16);
+}
+static int stream_head64(LoadCtx *ctx, int fd, uint64_t data_off, const dsv41_tensor_plan_t *tp) {
+    const size_t block = (size_t)64 * DSV41_HIDDEN * 2, chunk = 24 * block;
+    int rc = ensure_buf(&ctx->io_buf_a, &ctx->io_cap_a, 2 * chunk);
+    for (int r = 0; !rc && r < (int)DSV41_MODEL_TP_RANKS; ++r) {
+        const uint64_t base = data_off + tp->hdr_data_offset + tp->rank[r].row_start * (uint64_t)DSV41_HIDDEN * 2;
+        const size_t len = (size_t)tp->rank[r].src_bytes;
+        if (len != DSV41_HEAD64_GROUPS * block) { set_err(ctx->err_buf, ctx->err_cap, "unexpected head shard for %s", tp->name); return -EINVAL; }
+        for (size_t done = 0; !rc && done < len; done += chunk) {
+            const size_t step = len - done < chunk ? len - done : chunk;
+            uint8_t *src = ctx->io_buf_a, *dst = src + chunk;
+            rc = pread_exact(fd, src, step, base + done);
+            if (rc) { set_err(ctx->err_buf, ctx->err_cap, "pread failed for %s rank %d: %d", tp->name, r, rc); return rc; }
+            for (size_t b = 0; b < step; b += block) head64_pack(src + b, dst + b);
+            rc = vram_write(ctx, r, &ctx->draft_buf[r][DRAFT_SLOT_HEAD64], done, dst, step);
+        }
+    }
+    return rc;
 }
 
 /* Stream host-pinned Engram table (98 GB weight or 3 GB scale) in 64 MB chunks directly into host RAM.
@@ -1429,6 +1460,10 @@ static int process_tensor(LoadCtx *ctx,
                 rc = stream_contiguous_tensor(ctx, fd, data_off, tp, dst4, 1);
             }
             if (rc == 0) ctx->got_draft_parts[DRAFT_SLOT_HEAD]++;
+            if (rc == 0 && ctx->cfg->tile_head) {
+                if (!dry) rc = stream_head64(ctx, fd, data_off, tp);
+                if (rc == 0) ctx->got_draft_parts[DRAFT_SLOT_HEAD64]++;
+            }
             break;
         case DSV41_TK_FINAL_NORM:
             if (!dry) {

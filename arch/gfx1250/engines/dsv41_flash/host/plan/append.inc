@@ -65,7 +65,8 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     }
     c.layer=43;
     seam(&c,&st,slot,0,1);
-    emit(&c,c.M<=16?K_BASE16:K_BASE,2020*cdiv(c.M,c.M<=16?16:48),
+    const int h64=g_head64 && c.M<=16;
+    emit(&c,h64?K_BASE64:c.M<=16?K_BASE16:K_BASE,h64?PL_HEAD64_WGS:2020*cdiv(c.M,c.M<=16?16:48),
          RD(B_XN),WR(B_DLOGITS));
 
     // Round j consumes prior IDs and mutates only column j of the base

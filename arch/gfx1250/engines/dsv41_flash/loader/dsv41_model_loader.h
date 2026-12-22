@@ -77,6 +77,7 @@ typedef struct Dsv41LoadConfig {
     int         skip_engram_tables;     /* 1 => skip 202.76 GB host-pinned embed.{weight,scale} */
     int         skip_global_weights;    /* 1 => skip global embed/head/final/markov/conf weights */
     int         skip_fused_shared_fp8;  /* 1 => omit raw W_SH8_GU / W_SH8_DN (default 0: load both) */
+    int         tile_head;              /* 1 => also build draft_weights.head64, a tiled copy of the head (DSV41_HEAD64=2|3) */
     int         tile_moe_gu;            /* 1 => repack routed W1/W3 into 16xK128 tiles (DSV41_MOE_GU_TILE=1) */
     int         plane_gemm;             /* 1 selects contiguous 16-byte lane loads for dense GEMM */
     int         ws_n32k4;               /* mask (bit = ws_n32k4_slot): also load the n32k4 weight scales of these

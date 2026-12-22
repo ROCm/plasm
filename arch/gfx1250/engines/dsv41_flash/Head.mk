@@ -39,6 +39,10 @@ $(BUILD)/dsv41_draft_bind.o: dsv41_draft_bind.c dsv41_draft_bind.h dsv41_draft.h
 $(BUILD)/dsv41_advance.o: dsv41_advance.c dsv41_advance.h dsv41_head.h | $(BUILD)
 	$(CC) $(DRAFT_CFLAGS) -c $< -o $@
 .PHONY: draft-bind-check
+head-check: head64-check
+head64-check:
+	python3 -B $(TESTS)/test_head64_cpu.py
+
 head-check: draft-bind-check
 draft-bind-check: $(BUILD)/dsv41_draft_bind.o $(BUILD)/dsv41_advance.o
 	$(CC) -std=c11 -Wall -Wextra -Werror -O2 $(TESTS)/test_draft_bind.c $^ -o $(BUILD)/draft_bind
@@ -72,6 +76,13 @@ draft-dry: head $(BUILD)/draft_dry
 	$(BUILD)/draft_dry $(BUILD)
 
 draft-adapter: head $(BUILD)/draft_adapter
+
+# 64-column LM head for up to 16 rows (opt-in, checked by the engine): top and base, three load shapes.
+HEAD64 := $(foreach o,top base,$(foreach v,rows tiled tiled_nt,k_dsv41_$(o)_head64_$(v)))
+.PHONY: head64
+head64: $(foreach k,$(HEAD64),$(BUILD)/$(k).bin)
+$(foreach k,$(HEAD64),$(BUILD)/$(k).s): kernels/k_dsv41_head64.cpp dsv41_head64.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) $(if $(findstring _top_,$@),-DDS_GREEDY) $(if $(findstring _tiled,$@),-DDS_TILED) $(if $(findstring _nt,$@),-DDS_NT) -S $< -o $@
 
 # Optional seed-only LM head. The standard head targets are unchanged.
 .PHONY: seed-head

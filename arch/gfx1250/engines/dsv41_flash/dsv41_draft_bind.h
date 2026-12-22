@@ -14,6 +14,7 @@ typedef struct {
     const unsigned short *main_norm,*kv_norm;          // [5120], [3,512]
     const unsigned short *markov_embed,*markov_head;   // replicated, local
     const unsigned short *confidence;                  // [5376]
+    const unsigned short *head64;                      // tiled copy of head (dsv41_head64_index), or null
 } Dsv41DraftWeights;
 
 typedef struct {

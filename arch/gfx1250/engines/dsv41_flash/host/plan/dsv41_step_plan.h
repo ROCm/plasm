@@ -62,6 +62,8 @@ typedef enum {
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
     K_SELECT1,        /* k_dsv41_select1: all K_SELECT rounds of an index layer in one launch (index planner) */
+    K_HEAD64,         /* k_dsv41_top_head64_*: K_HEAD16 with 64 columns per workgroup (DSV41_HEAD64) */
+    K_BASE64,         /* k_dsv41_base_head64_*: K_BASE16 the same way */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -242,6 +244,12 @@ int  dsv41_launch_gu_mid(const Dsv41Launch *l);
 void dsv41_kernels_use_moe_mono(int on);
 int  dsv41_moe_mono_enabled(void);
 int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
+/* opt-in (DSV41_HEAD64): heads of up to 16 rows run K_HEAD64 / K_BASE64. mode 1: the row-major head weights;
+ * 2 and 3: Dsv41DraftWeights.head64 (tiled), 3 with non-temporal loads. Set before loading kernels and planning. */
+#define PL_HEAD64_WGS 505u
+#define PL_HEAD64_LDS 32768u
+int  dsv41_kernels_use_head64(int mode);   /* 0..3, else -1 */
+int  dsv41_head64_mode(void);
 /* opt-in (DSV41_SELECT1=1): the index planner replaces the K_SELECT rounds of a layer by one K_SELECT1 launch where
  * dsv41_select1_plan() accepts the step. The template keeps K_SELECT. The workgroups wait for each other, so the
  * launch needs its queue barrier. Set before dsv41_arena_init. */

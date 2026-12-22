@@ -37,7 +37,7 @@ static void setup(void){
  }
  for(int i=0;i<3;i++){x.kv[i]=0xc00000000ull+0x2000000*i;x.ks[i]=x.kv[i]+0x1000000;}
  b.csr[0].indptr_extend=0x900000000;b.csr[0].indices_extend=0x900010000;
- x.weights=(Dsv41DraftWeights){(void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x40000,(void*)0x50000,(void*)0x60000,(void*)0x70000};
+ x.weights=(Dsv41DraftWeights){(void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x40000,(void*)0x50000,(void*)0x60000,(void *)0x70000, 0};
  rot=calloc(LIM,64*sizeof(float));assert(rot);
  in.rot=rot;in.rot_rows=LIM;in.pages=16*65536;in.runs=runs;in.tiles=tiles;
  in.states=states;in.slots=64;

@@ -266,6 +266,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_WQB_IN && !dsv41_wqb_in_enabled()) continue;
         if (k == K_MOE_MONO && !dsv41_moe_mono_enabled()) continue;
         if (k == K_SELECT1 && !dsv41_select1_enabled()) continue;
+        if ((k == K_HEAD64 || k == K_BASE64) && !dsv41_head64_mode()) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (dsv41_kernel_is_c512(k)) {
             const int cm = dsv41_gemm_c512_mask();
@@ -345,6 +346,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_K8) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_k8.bin"; return -2; }
         if (!b && k == K_GEMM_C8) { *why = "missing k_dsv41_gemm_mxfp8_c8.bin"; return -2; }
         if (!b && k == K_WQB_IN) { *why = "missing k_dsv41_wqb_in.bin"; return -2; }
+        if (!b && (k == K_HEAD64 || k == K_BASE64)) { *why = "missing head64 blob"; return -2; }
         if (!b && k == K_SELECT1) { *why = "missing k_dsv41_select1.bin"; return -2; }
         if (!b && k == K_MOE_MONO) { *why = "missing k_dsv41_moe_mono_m16_e384.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
@@ -434,6 +436,20 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             if (n != 29796u || tag != UINT64_C(0x33e490c0f15112e9)) {
                 free(b); *why = "wrong seam tg1 v2 image"; return -2;
             }
+        }
+        if (k == K_HEAD64 || k == K_BASE64) {   /* reviewed builds of kernels/k_dsv41_head64.cpp: rows, tiled, tiled_nt */
+            static const struct { size_t n; uint64_t tag; } pin[6] = {
+                {4820u, UINT64_C(0x90c4b202d02a479a)},   /* top rows */
+                {4792u, UINT64_C(0x81ea2f9a72e49761)},   /* top tiled */
+                {4792u, UINT64_C(0xa8ae6e0b4fa8afc1)},   /* top tiled_nt */
+                {4472u, UINT64_C(0xe12181aa55c9a56a)},   /* base rows */
+                {4484u, UINT64_C(0x7fa9162fe2597f8e)},   /* base tiled */
+                {4484u, UINT64_C(0x7bc3c8d5b0db3c8e)},   /* base tiled_nt */
+            };
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            const int v = dsv41_head64_mode() - 1 + (k == K_BASE64 ? 3 : 0);
+            if (n != pin[v].n || tag != pin[v].tag) { free(b); *why = "wrong head64 image"; return -2; }
         }
         /* Refresh the byte count and FNV-1a after a reviewed rebuild of kernels/k_dsv41_select1.cpp. */
         if (k == K_SELECT1) {

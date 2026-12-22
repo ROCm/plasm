@@ -727,6 +727,12 @@ int main(int argc, char **argv) {
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
         fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
     }
+    const char *h64 = getenv("DSV41_HEAD64");
+    if (h64 && strcmp(h64, "0")) {
+        if (strcmp(h64, "1") && strcmp(h64, "2") && strcmp(h64, "3")) { fprintf(stderr, "server: DSV41_HEAD64=%s: want 0, 1, 2 or 3\n", h64); return 2; }
+        dsv41_kernels_use_head64(*h64 - '0');
+        fprintf(stderr, "server: heads of up to 16 rows run %s and %s\n", dsv41_kernels[K_HEAD64].blob, dsv41_kernels[K_BASE64].blob);
+    }
     const char *sel1 = getenv("DSV41_SELECT1");
     if (sel1 && strcmp(sel1, "0")) {
         const char *pair = getenv("DSV41_PAIR_OVERLAP");
@@ -906,6 +912,7 @@ int main(int argc, char **argv) {
     lc.model_dir = model_dir; lc.max_m = big ? big : PL_MAX_M; lc.max_ctx = max_pos;   /* <= 2^20 (ctx limit above) */
     lc.skip_fused_shared_fp8 = !(flags & PL_FUSE_SHARED);
     lc.tile_moe_gu = gu_tile_on;
+    lc.tile_head = dsv41_head64_mode() > 1;
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
     lc.ws_n32k4 = dsv41_gemm_tdm_mask();

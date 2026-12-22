@@ -69,7 +69,7 @@ static void setup(void) {
     }
     for (int i = 0; i < 3; ++i) { X.kv[i] = 0xc00000000ull + 0x2000000ull * (uint64_t)i; X.ks[i] = X.kv[i] + 0x1000000; }
     for (int c = 0; c < 3; ++c) { B.csr[c].indptr_extend = 0x900000000; B.csr[c].indices_extend = 0x900010000; B.csr[c].total_tokens = 8192; }
-    X.weights = (Dsv41DraftWeights){(void *)0x10000, (void *)0x20000, (void *)0x30000, (void *)0x40000, (void *)0x50000, (void *)0x60000, (void *)0x70000};
+    X.weights = (Dsv41DraftWeights){(void *)0x10000, (void *)0x20000, (void *)0x30000, (void *)0x40000, (void *)0x50000, (void *)0x60000, (void *)0x70000, 0};
 }
 
 static int slot_on(int mask, int wt) { const int s = ws_n32k4_slot(wt); return s >= 0 && ((mask >> s) & 1); }

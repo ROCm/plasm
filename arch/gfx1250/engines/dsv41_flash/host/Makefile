@@ -18,7 +18,7 @@ deps:
 	$(MAKE) -C $(FLASH)/e24a kernels NASM_216=$(NASM)
 	$(MAKE) -C $(FLASH)/e24b kernels NASM_216=$(NASM)
 	cd $(FLASH) && $(MAKE) -f Index.mk index select select-pack select1 query query-weights index-key NASM=$(NASM)
-	cd $(FLASH) && $(MAKE) -f Head.mk head seed-head NASM=$(NASM)
+	cd $(FLASH) && $(MAKE) -f Head.mk head seed-head head64 NASM=$(NASM)
 	$(MAKE) -C ../hc/hc_test blobs NASM=$(NASM)
 
 # this tree: GEMM and attention from the committed asm, the offload copy kernel, the _big variants
