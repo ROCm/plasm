@@ -367,6 +367,7 @@ default rel
 %define CK_DGP_BASE             73  ; 73..76: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
 %define CK_DG_BASE              77  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
+%include "kernels/k_cb_moe_fused_m64_ergo.inc"
 %define CK_QKV_FUSED            (CK_DG_BASE + CK_DG_N)  ; kernels/k_cb_qkv_fused_rNN_ergo (QKV GEMM + norm + RoPE + KV write),
 %define CK_QKV_FUSED_N          14                      ;   NN = ceil(M / 16) = 1..14
 %define CK_SWA_FUSED            (CK_QKV_FUSED + CK_QKV_FUSED_N) ; kernels/k_cb_attn_swa_fused_p4_ergo, _p6: one-dispatch SWA
@@ -374,7 +375,8 @@ default rel
 %define SWF_P6_WAVES            12
 %define SWF_P4_ROWS             104             ; steps of more rows take _p6 (fewer waves), unless the tiles have 4 rows or less
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
-%define CK_REQUIRED             (CK_SWA_FUSED + 2)      ; ids below: always loaded
+%define CK_MOE_FUSED            (CK_SWA_FUSED + 2)      ; kernels/k_cb_moe_fused_m64_ergo (expert up + down in one dispatch, --moe-fused)
+%define CK_REQUIRED             (CK_MOE_FUSED + 1)      ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -622,6 +624,7 @@ kn_qf_ %+ qf_i: db 'k_cb_qkv_fused_r', '0' + qf_i / 10, '0' + (qf_i - qf_i / 10 
 kn_sf_4: db 'k_cb_attn_swa_fused_p4_ergo.bin',0
 kn_sf_6: db 'k_cb_attn_swa_fused_p6_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
+kn_moe_fused: db 'k_cb_moe_fused_m64_ergo.bin',0
 kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
 kn_lm_dense: db 'ergo_dense_lmhead.bin',0
 align 8
@@ -648,6 +651,7 @@ cb_kname_tbl:
 %assign qf_i qf_i + 1
 %endrep
     dq kn_sf_4, kn_sf_6
+    dq kn_moe_fused
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -705,6 +709,10 @@ ergo_sh_q2:         dd 1                ; 1 (needs the second AQL queue): token-
 ergo_shq2_max:      dd 2048             ; ... in steps of up to this many rows (larger ones are no faster)
 cb_shq2_now:        dd 0                ; this step takes that path
 ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/down images (CK_T4_UP_V3 / DN_V3)
+global ergo_moe_fused
+ergo_moe_fused:     dd 0                ; > 0: steps of at least this many rows run the expert up and down GEMMs in 64-row tiles as one
+                                        ;    dispatch (CK_MOE_FUSED); 0: never
+cb_mf_now:          dd 0                ; this step takes that path
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
 cb_moe_epoch:       times CB_MAX_GPUS dd 0      ; ... its flag value: a new one for every layer of every step
@@ -3524,6 +3532,81 @@ cb_disp_router_fused:
     pop     rbx
     ret
 
+; cb_disp_moe_fused(edi = g, esi = M, edx = max_tiles, rcx = ErgoLayer*): expert up + down GEMM of the 64-row tiles as one
+; dispatch (gen/gen_moe_fused.py), with the barrier bit. moe_pre_q4 / sc + buckets -> tile_mid_q4 / sc, tile_dn_f32
+cb_disp_moe_fused:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     ebx, edi
+    mov     r13d, esi
+    mov     r14d, edx
+    mov     r15, rcx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, MOE_FUSED_M64_KARG_SIZE
+    call    cb_alloc_ka
+    mov     r12, rax
+    mov     rdx, [rbp + CbGpuWs.tile_mid_q4]
+    mov     [r12 + 0x00], rdx
+    mov     [r12 + 0x70], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_mid_sc]
+    mov     [r12 + 0x08], rdx
+    mov     [r12 + 0x78], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_q4]
+    mov     [r12 + 0x10], rdx
+    mov     rdx, [rbp + CbGpuWs.moe_pre_sc]
+    mov     [r12 + 0x18], rdx
+    mov     rdx, [r15 + ErgoLayer.exp_up_w]
+    mov     [r12 + 0x20], rdx
+    mov     rdx, [r15 + ErgoLayer.exp_up_s]
+    mov     [r12 + 0x28], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [r12 + 0x30], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [r12 + 0x38], rdx
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [r12 + 0x40], rdx
+    imul    r14d, r14d, 48                  ; workgroups = tasks: 16 up + 32 down a tile
+    mov     [r12 + 0x48], r14d
+    mov     [r12 + 0x4C], r13d
+    mov     rdx, [rbp + CbGpuWs.moe_flags]
+    mov     [r12 + 0x50], rdx
+    inc     dword [cb_moe_epoch + rbx*4]
+    mov     edx, [cb_moe_epoch + rbx*4]
+    mov     [r12 + 0x58], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [r12 + 0x60], rdx
+    mov     qword [r12 + 0x68], 0
+    mov     rdx, [r15 + ErgoLayer.exp_dn_w]
+    mov     [r12 + 0x80], rdx
+    mov     rdx, [r15 + ErgoLayer.exp_dn_s]
+    mov     [r12 + 0x88], rdx
+    mov     edi, ebx
+    mov     esi, CK_MOE_FUSED
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, r14d
+    shl     ecx, 7
+    mov     edi, ebx
+    mov     r8d, MOE_FUSED_M64_BLOCK_X
+    mov     r9d, MOE_FUSED_M64_LDS
+    call    kfd_mgpu_enqueue
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; cb_ka_align128(edi = g): the next cb_alloc_ka of GPU g starts a 128 B line
 cb_ka_align128:
     mov     eax, edi
@@ -4768,6 +4851,20 @@ muse_cb_forward_816b:
     mov     edx, ERGO_T4_DF_M32_MIN_M
     mov     esi, ERGO_T4_DF_M64_MIN_M
 .t4_bm_lim:
+    mov     dword [cb_mf_now], 0
+    mov     ecx, [ergo_moe_fused]   ; fused up + down: from this many rows, always in 64-row tiles; not beside the fused router
+    test    ecx, ecx                ; (which has no 64-row buckets) or in the steps that overlap the shared expert with the up pass
+    jz      .t4_bm_mf
+    cmp     dword [cb_sm_ov_now], 0
+    jne     .t4_bm_mf
+    cmp     eax, CB_RF_MAX_M
+    jbe     .t4_bm_mf
+    cmp     eax, ecx
+    jb      .t4_bm_mf
+    mov     dword [cb_mf_now], 1
+    mov     edx, eax                ; both limits <= M
+    mov     esi, eax
+.t4_bm_mf:
     mov     ecx, 4
     cmp     eax, edx
     jb      .t4_bm_ok
@@ -6152,6 +6249,15 @@ muse_cb_forward_816b:
 .sh_ar_done:
 .rf_tiles:
 
+    cmp     dword [cb_mf_now], 0
+    je      .mf_no
+    mov     edi, ebx                ; B5t and B6t in one dispatch
+    mov     esi, [rsp + 8]
+    mov     edx, [rsp + 76]
+    mov     rcx, [rsp + 24]
+    call    cb_disp_moe_fused
+    jmp     .t4_dn_done
+.mf_no:
     ; B5t. tep4 expert up (TDM row gather, relu^2 -> MXFP8 tile rows)
     mov     edi, ebx
     mov     esi, T4U(KARG_SIZE)
