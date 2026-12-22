@@ -523,9 +523,9 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     %endrep
     ; While the producer runs: one lane of the wave looks at one dword of each partial (little traffic) until the
     ; first one shows up
-    WAIT_VA_VDST
-    R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
 .spin_p:
+    WAIT_VA_VDST                                    ; also: no load may overwrite a VGPR that a queued VALU still reads
+    R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
     %assign _r 0
     %rep 4
     G1250_GLOBAL_LOAD_B32 (VT + _r), 1, (24 + 2 * _r), 0, (M_SCOPE_SYS | M_TH(3))
@@ -551,8 +551,8 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     STAMP 3
 
-    WAIT_VA_VDST
 .spin_a:                                            ; (the first poll returns after the norm vectors)
+    WAIT_VA_VDST                                    ; (as in .spin_p)
     %assign _r 0
     %rep 4
     R4_S_CMP_EQ_U32      (44 + _r), R_IMM(0)
