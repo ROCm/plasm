@@ -718,6 +718,14 @@ int main(int argc, char **argv) {
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
         fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
     }
+    const char *sel1 = getenv("DSV41_SELECT1");
+    if (sel1 && strcmp(sel1, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (strcmp(sel1, "1")) { fprintf(stderr, "server: DSV41_SELECT1=%s: want 0 or 1\n", sel1); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_SELECT1=1 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_select1(1);
+        fprintf(stderr, "server: index selection of steps up to 7 rows runs k_dsv41_select1.bin (one launch per layer)\n");
+    }
     const char *select_pack = getenv("DSV41_SELECT_PACK");
     if (dsv41_engine_use_select_pack(select_pack)) {
         fprintf(stderr, "server: DSV41_SELECT_PACK must be 0 or 1\n"); return 2;
@@ -1100,6 +1108,12 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
     if (sv.ofl) dsv41_serve_offload_fini(&ofl);
+    if (dsv41_select1_enabled()) {
+        uint64_t scans;
+        const uint32_t stuck = dsv41_engine_select1_slow(&e, &scans);
+        fprintf(stderr, "server: index selection: %llu single launches, %llu full scans, %u slots stuck on the slow scan%s\n",
+                (unsigned long long)e.select1_launches, (unsigned long long)scans, stuck, stuck ? " (a workgroup was lost: restart)" : "");
+    }
 #ifdef SV_DRY
     fprintf(stderr, "server: dry: at most %llu launches skipped (no builder or blob), %llu unbuilt per step\n",
             (unsigned long long)dry_skipped_max, (unsigned long long)dry_unbuilt_max);

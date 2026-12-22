@@ -99,6 +99,7 @@ typedef struct {
     uint8_t    enq_bar[PL_MAX_LAUNCH];       /* parallel enqueue: per launch 0 skip, 1 barrier, 2 no barrier, 3 Lamport */
     unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
     uint64_t   kdiff_lines[K_COUNT];         /* changed kernarg lines per kernel id, steps with the same template (stats) */
+    uint64_t   select1_launches;             /* K_SELECT1 launches so far (stats) */
     uint64_t   tmpl_builds, tmpl_builds_seen, kdiff_steps_same, kdiff_steps_rebuilt;
     float     *rot[EN_RANKS][2];
     float     *first_coef[EN_RANKS];
@@ -160,6 +161,9 @@ void dsv41_engine_use_gu_mid(int on);
 void dsv41_engine_use_dn_tile(int on);
 /* Parse DSV41_CODE_COPIES before init. Unset or empty gives one copy. */
 int dsv41_engine_use_code_copies(const char *value);
+/* DSV41_SELECT1: rows that needed the full scan since init, and the task slots of all ranks that scan always
+ * because a workgroup was lost once (exact but slow until a restart). Reads device memory: not in a step. */
+uint32_t dsv41_engine_select1_slow(Dsv41Engine *e, uint64_t *full_scans);
 /* Parse DSV41_SELECT_PACK before init. Unset, empty or 0 uses the standard selector. */
 int dsv41_engine_use_select_pack(const char *value);
 /* rows up to which K_MOE_DN_SH runs the deep build (more registers, fewer waves per CU); above: the normal tiled build */

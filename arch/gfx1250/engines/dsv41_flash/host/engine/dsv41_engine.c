@@ -261,6 +261,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_C8 && !dsv41_gemm_c8_mask()) continue;
         if (k == K_WQB_IN && !dsv41_wqb_in_enabled()) continue;
         if (k == K_MOE_MONO && !dsv41_moe_mono_enabled()) continue;
+        if (k == K_SELECT1 && !dsv41_select1_enabled()) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (dsv41_kernel_is_c512(k)) {
             const int cm = dsv41_gemm_c512_mask();
@@ -340,6 +341,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_K8) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_k8.bin"; return -2; }
         if (!b && k == K_GEMM_C8) { *why = "missing k_dsv41_gemm_mxfp8_c8.bin"; return -2; }
         if (!b && k == K_WQB_IN) { *why = "missing k_dsv41_wqb_in.bin"; return -2; }
+        if (!b && k == K_SELECT1) { *why = "missing k_dsv41_select1.bin"; return -2; }
         if (!b && k == K_MOE_MONO) { *why = "missing k_dsv41_moe_mono_m16_e384.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
         if (!b && k == K_GEMM_TDM5) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"; return -2; }
@@ -427,6 +429,14 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
             if (n != 29796u || tag != UINT64_C(0x33e490c0f15112e9)) {
                 free(b); *why = "wrong seam tg1 v2 image"; return -2;
+            }
+        }
+        /* Refresh the byte count and FNV-1a after a reviewed rebuild of kernels/k_dsv41_select1.cpp. */
+        if (k == K_SELECT1) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != 41416u || tag != UINT64_C(0xfa8a02f62da5e99a)) {
+                free(b); *why = "wrong select1 image"; return -2;
             }
         }
         /* Pin the opt-in single-launch MoE to the reviewed image. Refresh byte count and FNV-1a
@@ -668,6 +678,19 @@ const void *dsv41_engine_result(Dsv41Engine *e, int r, int buf) {
     if (e->rb_stage[0] && buf > B_NONE && buf < B_COUNT && e->rb_soff[buf] != UINT64_MAX && r >= 0 && r < e->n_rank)
         return e->rb_stage[r] + e->rb_soff[buf];
     return dsv41_engine_buf(e, r, buf);
+}
+
+uint32_t dsv41_engine_select1_slow(Dsv41Engine *e, uint64_t *full_scans) {
+    uint32_t stuck = 0;
+    *full_scans = 0;
+    for (int r = 0; r < e->n_rank; ++r) {
+        const volatile uint64_t *s = dsv41_engine_buf(e, r, B_SEL_SYNC);
+        for (uint32_t t = 0; s && t < DSV41_SELECT1_TASKS; ++t) {
+            const uint64_t v = s[t * DSV41_SELECT1_SYNC];   /* bit 0: a workgroup was lost; high word: full scans */
+            stuck += (uint32_t)(v & 1); *full_scans += v >> 32;
+        }
+    }
+    return stuck;
 }
 
 void *dsv41_engine_buf(Dsv41Engine *e, int rank, int buf) {
@@ -1054,6 +1077,7 @@ int dsv41_engine_threads(Dsv41Engine *e, int on) {
 int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t last, const char **why) {
     static const char *sink;
     if (!why) why = &sink;
+    if (e && e->overlap && dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -2; }
     if (e && e->overlap && dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -2; }
     const int rc = dsv41_engine_prepare(e, M, why);
     if (rc) return rc;
@@ -1096,6 +1120,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         int built = 1;
         for (int r = 0; r < e->n_rank; ++r) built &= dsv41_kargs_built(&e->bind[r], l->kernel);
         unb_range += !built;
+        e->select1_launches += l->kernel == K_SELECT1;
         for (int r = 0; r < e->n_rank; ++r) {
             const int g = dsv41_engine_gpu(e, r);
             if (e->grid[r][i] != e->grid[0][i]) { *why = "ranks disagree on a launch grid"; return -8; }

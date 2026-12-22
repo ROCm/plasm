@@ -19,7 +19,7 @@ static Dsv41Bind b;
 static Dsv41DraftInputs x;
 static Dsv41WRef w[44][W_COUNT];
 static _Alignas(64) unsigned char out[512*1024];
-static uint32_t off[PL_MAX_LAUNCH],nb,checks,zero_skips;
+static uint32_t off[PL_MAX_LAUNCH],nb,checks,zero_skips,ones;
 static const char *why;
 static float *rot;
 #define V(id) ((uintptr_t)dsv41_buf_va(&a,&b,b.rank,(id)))
@@ -112,7 +112,7 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
     assert(A(k.kv_indices_extend)==b.csr[0].indices_extend&&k.total_tokens==8192);
     assert(k.total_pages==(int)(in.pages*(f?16:8)));attn++;
   }
-  if(l->kernel!=K_INDEX_KEY&&l->kernel!=K_INDEX_IQW&&l->kernel!=K_INDEX_H32&&l->kernel!=K_SELECT)continue;
+  if(l->kernel!=K_INDEX_KEY&&l->kernel!=K_INDEX_IQW&&l->kernel!=K_INDEX_H32&&l->kernel!=K_SELECT&&l->kernel!=K_SELECT1)continue;
   unsigned ix=0;
   while(ix<8&&layers[ix]!=L)ix++;
   assert(ix<8&&l->grid_wgs>0&&l->M==m);
@@ -153,6 +153,28 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
       if(rr[u].blocks)assert(f==2&&rr[u].blocks>=A(in.candidates)&&rr[u].blocks<A(in.candidates+in.candidate_count));
     }
     mask[ix]|=4;
+  }else if(l->kernel==K_SELECT1){
+    /* one task per root, with its outputs and page table, on the leaf scores; groups and scratch do not overlap */
+    D(Dsv41Select1Args);
+    const unsigned roots=ip->select_count[2];
+    assert(k.tasks==bound.one[f]&&m<=7&&roots&&roots<=DSV41_SELECT1_TASKS&&k.count_a<=roots&&g<=DSV41_SELECT1_WGS);
+    assert(g==k.count_a*k.groups_a+(roots-k.count_a)*k.groups_b&&bound.one_groups[f]==g);
+    unsigned used=0;
+    for(unsigned u=0;u<roots;u++){
+      const Dsv41Select1Task *t=k.tasks+u;
+      assert(t->groups==(u<k.count_a?k.groups_a:k.groups_b)&&(t->k==512)==(u<k.count_a)&&t->n>t->k);
+      assert(A(t->sync)==V(B_SEL_SYNC)+8ull*DSV41_SELECT1_SYNC*u&&A(t->pairs)==V(B_SEL_PAIRS)+8ull*DSV41_SELECT1_PAIRS*u);
+      assert((t->groups<<t->cap_shift)<=DSV41_SELECT1_PAIRS&&t->groups+1<=DSV41_SELECT1_SYNC);
+      assert(A(t->scores)>=V(B_IDX_SCORE)&&A(t->scores)+4ull*t->n<=V(B_IDX_SCORE)+4ull*in.words);
+      for(unsigned r=0;r<roots;r++){
+        const Dsv41SelectTask *o=ip->tasks[2]+r;
+        if(o->mapped_out!=t->mapped_out)continue;
+        assert(!(used>>r&1)&&o->k==t->k&&o->ids_out==t->ids_out&&o->pids==t->pids);
+        used|=1u<<r;
+      }
+    }
+    assert(used==(1u<<roots)-1);
+    mask[ix]|=64;ones++;
   }else{
     D(Dsv41SelectArgs);
     assert(l->round<=2&&k.tasks==ip->tasks[l->round]);
@@ -164,7 +186,8 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
  for(unsigned ix=0;ix<8;ix++){
    Dsv41IndexPlan *ip=&bound.plans[ix<3?0:ix==3?1:2];
    unsigned want=(!!ip->size.appends)|(ip->size.scored?6u:0u);
-   for(unsigned lev=0;lev<3;lev++)if(ip->select_count[lev])want|=8u<<lev;
+   if(bound.one_groups[ix<3?0:ix==3?1:2])want|=64;
+   else for(unsigned lev=0;lev<3;lev++)if(ip->select_count[lev])want|=8u<<lev;
    assert(mask[ix]==want);
    if(!want)zero_skips++;
    unsigned row=0,pre=0,app=0;
@@ -184,6 +207,7 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
 }
 int main(void){
  if(getenv("DSV41_WQB_IN")){dsv41_kernels_use_gemm_k8_mask(31);dsv41_kernels_use_wqb_in(1);}
+ if(getenv("DSV41_SELECT1"))dsv41_kernels_use_select1(1);
  setup();
  unsigned pos[]={0,1,509,511,512,513,1022,1023,1024,8191,8192,16381,16383,16384,16385,65537,131070,LIM-6};
  for(unsigned i=0;i<sizeof pos/sizeof *pos;i++){
@@ -204,6 +228,26 @@ int main(void){
  for(unsigned j=0;j<p.n;j++)if(p.l[j].kernel==K_SELECT){
    p.l[j].round=3;assert(bind());break;
  }
+ if(dsv41_select1_enabled()){
+   assert(ones>200);
+   cases(1,65537,6,0,1,7);
+   unsigned at=p.n;
+   for(unsigned j=0;j<p.n;j++)if(p.l[j].kernel==K_SELECT1&&p.l[j].layer==24)at=j;
+   assert(at<p.n&&!dsv41_plan_check(&p,&a,&why)&&!bind());
+   Dsv41Launch keep=p.l[at];
+#define BAD(edit,msg) do{Dsv41Launch *l=p.l+at;edit;assert(dsv41_plan_check(&p,&a,&why)&&!strcmp(why,msg));p.l[at]=keep;}while(0)
+   BAD(l->grid_wgs=253,"select1 block, LDS, grid or cluster differs from blob");
+   BAD(l->lds=0,"select1 block, LDS, grid or cluster differs from blob");
+   BAD(l->cluster=8,"select1 block, LDS, grid or cluster differs from blob");
+   BAD(l->epi_zero=0,"select1 layer or zero flags");
+   BAD(l->layer=25,"select1 layer or zero flags");
+   BAD(l->n_rd=1,"select1 buffers");
+   BAD(l->wr[1]=B_IDX_MERGE0,"select1 buffers");
+   BAD(l->kernel=K_SELECT,"select1 buffer used by another kernel");
+   p.l[at].grid_wgs--;assert(bind());p.l[at]=keep;
+   dsv41_kernels_use_select1(0);assert(dsv41_plan_check(&p,&a,&why)&&!strcmp(why,"select1 launch with the switch off"));dsv41_kernels_use_select1(1);
+   printf("SELECT1_PLAN_OK %u single launches\n",ones);
+ }else assert(!ones);
  free(rot);
  printf("E3_INDEX_OK %u shapes M1..96 ctx1..1048576, %u empty phases skipped, bound=%zu B\n",checks,zero_skips,sizeof bound);
  return 0;

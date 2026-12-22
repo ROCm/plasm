@@ -28,6 +28,25 @@ static void check(const char *value, const uint8_t *expected, size_t n, const ch
     }
 }
 
+static void check1(int on, const uint8_t *expected, size_t n, const char *failure) {
+    static Dsv41Engine e;
+    memset(&e, 0, sizeof e);
+    e.n_rank = e.n_gpu = EN_RANKS;
+    e.code_copies = 1;
+    assert(!dsv41_engine_use_select_pack("0"));
+    dsv41_kernels_use_select1(on);
+    const char *why = "";
+    int rc = load_kernels(&e, dirs, &why);
+    if (failure) assert(rc == -2 && !strcmp(why, failure));
+    else assert(!rc && (!on || (e.kern[K_SELECT1].lds == PL_SEL1_LDS && e.kern[K_SELECT1].karg == sizeof(Dsv41Select1Args))));
+    for (int r = 0; r < EN_RANKS; ++r) {
+        void *p = e.kern[K_SELECT1].code[r];
+        assert(on && !failure ? p && !memcmp(p, expected, n) : !p);
+        free(p); free(e.kern[K_SELECT].code[r]);
+    }
+    dsv41_kernels_use_select1(0);
+}
+
 int main(void) {
     size_t na, nb;
     uint8_t *a = slurp("../../build/index/k_dsv41_select.bin", &na);
@@ -57,6 +76,37 @@ int main(void) {
     assert(!unlink(base));
     check("1", b, nb, NULL);
     assert(dsv41_engine_use_select_pack("2") && dsv41_engine_use_select_pack("1x"));
+    /* the single-launch selector is loaded only with its switch, and only the reviewed image */
+    size_t n1;
+    uint8_t *c = slurp("../../build/index/k_dsv41_select1.bin", &n1);
+    char one[80];
+    snprintf(one, sizeof one, "%s/k_dsv41_select1.bin", dir);
+    assert(c && n1 > 256);
+    put(base, a, na);
+    put(one, c, n1);
+    check1(0, c, n1, NULL);
+    check1(1, c, n1, NULL);
+    c[n1 / 2] ^= 1;
+    put(one, c, n1);
+    check1(1, c, n1, "wrong select1 image");
+    c[n1 / 2] ^= 1;
+    put(one, c, n1 - 4);
+    check1(1, c, n1, "wrong select1 image");
+    assert(!unlink(one));
+    check1(1, c, n1, "missing k_dsv41_select1.bin");
+    check1(0, c, n1, NULL);
+    free(c);
+    static Dsv41Engine z;   /* the status line's counters */
+    static uint64_t sync[EN_RANKS][PL_SEL1_SYNC / 8];
+    uint64_t scans = 7;
+    z.n_rank = EN_RANKS;
+    assert(!dsv41_engine_select1_slow(&z, &scans) && !scans);
+    z.arena.size[B_SEL_SYNC] = PL_SEL1_SYNC;
+    for (int r = 0; r < EN_RANKS; ++r) z.arena_va[r] = (uint8_t *)sync[r];
+    assert(!dsv41_engine_select1_slow(&z, &scans) && !scans);
+    sync[1][0] = 5ull << 32; sync[2][13 * DSV41_SELECT1_SYNC] = (3ull << 32) | 1; sync[3][1] = 1;   /* [1]: a header, not a state */
+    assert(dsv41_engine_select1_slow(&z, &scans) == 1 && scans == 8);
+    assert(!unlink(base));
     assert(!unlink(pack) && !rmdir(dir));
     free(a); free(b);
     kfd_mgpu_fini();

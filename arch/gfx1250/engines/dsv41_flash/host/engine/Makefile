@@ -208,7 +208,7 @@ test_select_pack: test_select_pack.c fake_kfd.c fake_kfd.h $(ENGINE)
 
 .PHONY: test-select-pack
 test-select-pack: test_select_pack
-	$(MAKE) -C ../.. -f Index.mk select select-pack
+	$(MAKE) -C ../.. -f Index.mk select select-pack select1
 	./test_select_pack
 
 $(FIX):

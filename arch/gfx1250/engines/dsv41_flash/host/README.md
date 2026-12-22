@@ -84,6 +84,10 @@ Opt-in environment variables:
   Build both with `make blobs`. A missing or mismatched packed image fails engine initialization
   when enabled. Update its byte count and FNV-1a in `engine/dsv41_engine.c` after a reviewed rebuild.
   The separate 512-thread wide build is unchanged.
+- `DSV41_SELECT1=1` runs the two or three selection rounds of an index layer as one launch of up to
+  252 workgroups, for steps of up to 7 rows where every row needs a selection of at most 262,144 scores.
+  Other steps keep the separate rounds. Work groups wait for each other, so the queue barriers must be on
+  (no overlap mode). Same results as the separate rounds. The engine checks the image identity.
 
 - `DSV41_GEMM_C8=<mask>` (1 WO_A, 2 WQKV_A, 3 both; needs `DSV41_GEMM_PLANE=1`): at 2 <= M <= 16 these GEMMs split K over an
   8-workgroup hardware cluster (`k_dsv41_gemm_mxfp8_c8.bin`), with 1 MiB of partial sums in the arena.

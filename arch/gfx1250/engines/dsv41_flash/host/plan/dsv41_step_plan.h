@@ -61,6 +61,7 @@ typedef enum {
     K_MOE_GU_SH,      /* routed GU + implicit shared chunks (tasks n_tasks..n_tasks+ceil(M/16)-1, FP8 weights) */
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
+    K_SELECT1,        /* k_dsv41_select1: all K_SELECT rounds of an index layer in one launch (index planner) */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -110,6 +111,8 @@ typedef enum {
     B_GEMM_PART,      /* K_GEMM_C8 partial sums; size 0 (not in the arena) while the opt-in is off */
     B_QKV_F,          /* WQKV_A output [16][1792] f32 for K_WQB_IN: overwritten, never accumulated, never zeroed */
     B_MOE_SYNC,       /* K_MOE_MONO counters + error word: zero between launches; size 0 while the opt-in is off */
+    B_SEL_SYNC,       /* K_SELECT1 handshake: zero between launches; size 0 while the opt-in is off */
+    B_SEL_PAIRS,      /* K_SELECT1 scratch */
     B_COUNT
 } Dsv41Buf;
 
@@ -239,6 +242,16 @@ int  dsv41_launch_gu_mid(const Dsv41Launch *l);
 void dsv41_kernels_use_moe_mono(int on);
 int  dsv41_moe_mono_enabled(void);
 int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
+/* opt-in (DSV41_SELECT1=1): the index planner replaces the K_SELECT rounds of a layer by one K_SELECT1 launch where
+ * dsv41_select1_plan() accepts the step. The template keeps K_SELECT. The workgroups wait for each other, so the
+ * launch needs its queue barrier. Set before dsv41_arena_init. */
+#define PL_SEL1_BLOCK 256u
+#define PL_SEL1_LDS   87360u
+#define PL_SEL1_WGS   252u
+#define PL_SEL1_SYNC  8064u      /* bytes: 14 tasks x 72 u64 */
+#define PL_SEL1_PAIRS 688128u    /* bytes: 14 tasks x 6144 u64 */
+void dsv41_kernels_use_select1(int on);
+int  dsv41_select1_enabled(void);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u
 #define PL_GU_BIG_LDS   12288u
