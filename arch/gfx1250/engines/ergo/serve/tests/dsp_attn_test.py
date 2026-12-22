@@ -8,8 +8,12 @@ k_dsp_gqa_splitkv + k_cb_df_gqa_splitkv_merge_fp8, on random rings, through krun
   dsp_attn_test.py time  (same)  [--reqs 1,3,6] [--layers 5] [--iters 40]
   dsp_attn_test.py map --obj dspark/build/dspark_runner.o
 
-check: every case is run with both kernel pairs; prints the error of each against the reference. time: the whole sequence
-(attention + merge) of --layers layers with their own rings, so no ring is still in a cache. DIR holds the .bin images.
+check: every case is run with both kernel pairs; prints the error of each against the reference. Then once more with zero queries
+and values of +-1: every key weighs 1, so an output times the number of keys is a whole number that a missing, extra or wrong
+key changes ("keys"). Small cases run a third time with NaN and Inf in every ring entry and block row that no request may
+read: not a bit of the output may change ("outside"). time: the whole sequence
+(attention + merge) of --layers layers with their own rings, so no ring is still in a cache; old and new take turns --rep times,
+fastest .. slowest. DIR holds the .bin images.
 map: runs dsp_build_map of the engine's object file on the CPU (no GPU) against build_map below, on random requests."""
 import argparse
 import ctypes
@@ -106,24 +110,25 @@ class Spec:
         self.l += [f"arg {o} " + (f"ptr {v}" if isinstance(v, str) else f"u32 {v}") for o, v in args] + [go]
 
 
-def new_pair(sp, d, c, K, mp, T, wg, nmax, tag, layer, go):
+def new_pair(sp, d, c, K, mp, T, wg, nmax, tag, layer, go, q="Q", vb="VB", vr="VR"):
     nw = min(8, -(-nmax // 20))
+    vr = f"{vr}{layer}"
     sp.disp(f"{d}/k_dsp_attn_bf16.bin", 32, wg, 0, 80,
-            [(0, "OPN"), (8, "MLN"), (16, "Q"), (24, "KB"), (32, "VB"), (40, f"KR{layer}"), (48, f"VR{layer}"), (56, f"MAP{tag}"),
+            [(0, "OPN"), (8, "MLN"), (16, q), (24, "KB"), (32, vb), (40, f"KR{layer}"), (48, vr), (56, "MAP"),
              (64, c), (68, T), (72, K), (76, RSTR)],
-            {"OPN": wg * 32768, "MLN": wg * 512, "Q": c * 65536, "KB": (c - 1) * 4096 + 16384, "VB": (c - 1) * 4096 + 16384,
-             f"KR{layer}": (int((mp[:c, 2] & 255).max()) + 1) * RSTR, f"VR{layer}": (int((mp[:c, 2] >> 8).max()) + 1) * RSTR,
-             f"MAP{tag}": 2048}, go)
+            {"OPN": wg * 32768, "MLN": wg * 512, q: c * 65536, "KB": (c - 1) * 4096 + 16384, vb: (c - 1) * 4096 + 16384,
+             f"KR{layer}": (int((mp[:c, 2] & 255).max()) + 1) * RSTR, vr: (int((mp[:c, 2] >> 8).max()) + 1) * RSTR,
+             "MAP": 2048}, go)
     sp.disp(f"{d}/k_dsp_attn_merge_bf16.bin", 32 * nw, c * 64, 0, 48,
-            [(0, f"NEW{tag}"), (8, "OPN"), (16, "MLN"), (24, f"MAP{tag}"), (32, c), (36, nw)],
+            [(0, f"NEW{tag}"), (8, "OPN"), (16, "MLN"), (24, "MAP"), (32, c), (36, nw)],
             {f"NEW{tag}": c * 32768, "OPN": wg * 32768}, go)
 
 
-def old_pair(sp, d, c, K, ns, tag, layer, go, slots):
+def old_pair(sp, d, c, K, ns, tag, layer, go, slots, q="Q", vb="VB", vr="VR"):
     sp.disp(f"{d}/k_dsp_gqa_splitkv.bin", 256, c * 2 * ns, 12800, 96,
-            [(0, "OPO"), (8, "Q"), (16, "KB"), (24, "VB"), (32, f"KR{layer}"), (40, f"VR{layer}"), (48, f"SL{tag}"), (56, f"BP{tag}"),
+            [(0, "OPO"), (8, q), (16, "KB"), (24, vb), (32, f"KR{layer}"), (40, f"{vr}{layer}"), (48, f"SL{tag}"), (56, f"BP{tag}"),
              (64, c), (68, 16), (72, RSTR), (76, ns), (80, "MLO"), (88, K)],
-            {"OPO": c * 2 * ns * 32768, "MLO": c * 2 * ns * 512, "Q": c * 65536, f"KR{layer}": slots * RSTR}, go)
+            {"OPO": c * 2 * ns * 32768, "MLO": c * 2 * ns * 512, q: c * 65536, f"KR{layer}": slots * RSTR}, go)
     sp.disp(f"{d}/k_cb_df_gqa_splitkv_merge_fp8.bin", 512, c * 8, 64, 48,
             [(0, f"OLD{tag}"), (16, "OPO"), (24, "MLO"), (32, c * 8), (36, ns)], {f"OLD{tag}": c * 32768}, go)
 
@@ -133,8 +138,11 @@ def meta(sp, a, tag, reqs, mp):
     np.array([[r.slot | r.donor << 8, r.prefix] for r in reqs], np.uint32).tofile(f + ".sl")
     np.array([[r.end, r.begin] for r in reqs], np.uint32).tofile(f + ".bp")
     mp.tofile(f + ".map")
-    for n, x in (("SL", "sl"), ("BP", "bp"), ("MAP", "map")):
+    for n, x in (("SL", "sl"), ("BP", "bp")):
         sp.buf(f"{n}{tag}", 4096, f"file {f}.{x}")
+    if "MAP" not in sp.size:
+        sp.buf("MAP", 4096)
+    sp.l.append(f"load MAP {f}.map")                            # one address for every case, like the engine's steps
     sp.buf(f"NEW{tag}", len(reqs) * 32768, "fill 0x7f")
     sp.buf(f"OLD{tag}", len(reqs) * 32768, "fill 0x7f")
 
@@ -160,6 +168,46 @@ def data(a, slots, cmax):
     for n, x in (("kr", kr), ("vr", vr), ("kb", kb), ("vb", vb), ("q", q)):
         x.tofile(f"{a.work}/{n}.dat")
     return kr, vr, kb, vb, q
+
+
+def key_sums(reqs, kblk, vr, vb):
+    """whole-number result of a run with zero queries and values +-1 (int8): sums over the keys, number of keys"""
+    tot, num = np.zeros((len(reqs) * 8, 2, 128), np.int64), np.zeros((len(reqs) * 8, 1, 1), np.int64)
+    for i, r in enumerate(reqs):
+        pos = np.arange(r.lo, r.end)
+        ring = vr[np.where(pos < r.b, r.donor, r.slot), pos % W].sum(0, dtype=np.int64)
+        for m in range(8):
+            n = min(m + 1, kblk)
+            tot[i * 8 + m] = ring + vb[i * 8:i * 8 + n].sum(0, dtype=np.int64)
+            num[i * 8 + m] = len(pos) + n
+    return tot, num
+
+
+def same_keys(out, tot, num):
+    """out [rows, 2, 8, 128] times the number of keys is tot, in every row. BF16 rounds by up to 2^-8 of the value, so only
+    sums up to 120 tell a difference of 1; about half of the 128 are that small in the longest rings"""
+    small = np.broadcast_to(np.abs(tot[:, :, None]) <= 120, out.shape)
+    good = np.abs(out * num[..., None] - tot[:, :, None]) < 0.5
+    return bool((small.sum(-1) >= 16).all() and good[small].all())
+
+
+def poison(reqs, kblk, x, blk):
+    """x [slot, W, ..] and the block rows blk with NaN / Inf wherever no request has a key"""
+    bad = np.array([0x7FC1, 0xFFFF, 0x7F80, 0xFF80], np.uint16)
+    used = np.zeros(x.shape[:2], bool)
+    ub = np.zeros(len(blk), bool)
+    for i, r in enumerate(reqs):
+        used[r.donor, np.arange(r.lo, r.b) % W] = True
+        used[r.slot, np.arange(r.b, r.end) % W] = True
+        ub[i * 8:i * 8 + kblk] = True
+    fill = lambda n: bad[np.arange(n * 256) % 4].reshape(n, 2, 128)
+    x, blk = x.copy(), blk.copy()
+    x[~used] = fill(int((~used).sum()))
+    blk[~ub] = fill(int((~ub).sum()))
+    return x, blk
+
+
+POISONED = ("one_short", "tiny", "mixed", "wrap", "begin", "donor", "k1", "k7")
 
 
 def cases():
@@ -190,6 +238,15 @@ def check(a):
     sp = Spec()
     for n, x in (("KR0", "kr"), ("VR0", "vr"), ("KB", "kb"), ("VB", "vb"), ("Q", "q")):
         sp.buf(n, os.path.getsize(f"{a.work}/{x}.dat"), f"file {a.work}/{x}.dat")
+    rng = np.random.default_rng(11)
+    vr1 = rng.integers(0, 2, (slots, W, 2, 128), np.int8) * 2 - 1
+    vb1 = rng.integers(0, 2, (cmax * 8 + 32, 2, 128), np.int8) * 2 - 1
+    for n, x in (("vr1", vr1), ("vb1", vb1)):
+        np.where(x > 0, np.uint16(0x3F80), np.uint16(0xBF80)).tofile(f"{a.work}/{n}.dat")
+    for n, x in (("ONE0", "vr1"), ("ONEB", "vb1")):
+        sp.buf(n, os.path.getsize(f"{a.work}/{x}.dat"), f"file {a.work}/{x}.dat")
+    sp.buf("Q0", cmax * 65536)
+    ones = {"q": "Q0", "vb": "ONEB", "vr": "ONE"}
     maps = {k: build_map(rs, a.tmin) for k, (rs, _) in cs.items()}
     ow = max(len(rs) * 2 * old_splits(rs) for rs, _ in cs.values())
     nw = max(m[2] for m in maps.values())
@@ -203,9 +260,23 @@ def check(a):
             old_pair(sp, a.old, len(rs), K, old_splits(rs), k, 0, "run", slots)
         new_pair(sp, a.new, len(rs), K, mp, T, wg, nmax, k, 0, "run")
         sp.l += [f"dump NEW{k} {a.work}/new_{k}.out", f"dump OLD{k} {a.work}/old_{k}.out"]
+        if not a.new_only:
+            old_pair(sp, a.old, len(rs), K, old_splits(rs), k, 0, "run", slots, **ones)
+        new_pair(sp, a.new, len(rs), K, mp, T, wg, nmax, k, 0, "run", **ones)
+        sp.l += [f"dump NEW{k} {a.work}/new_{k}.one", f"dump OLD{k} {a.work}/old_{k}.one"]
+        if k in POISONED:
+            for n, x, b in (("K", kr, kb), ("V", vr, vb)):
+                for f, y in zip((f"{n}R0", f"{n}B"), poison(rs, K, x, b)):
+                    y.tofile(f"{a.work}/{k}_{f}.bad")
+                    sp.l.append(f"load {f} {a.work}/{k}_{f}.bad")
+            if not a.new_only:
+                old_pair(sp, a.old, len(rs), K, old_splits(rs), k, 0, "run", slots)
+            new_pair(sp, a.new, len(rs), K, mp, T, wg, nmax, k, 0, "run")
+            sp.l += [f"dump NEW{k} {a.work}/new_{k}.bad", f"dump OLD{k} {a.work}/old_{k}.bad"]
+            sp.l += [f"load {n} {a.work}/{f}.dat" for n, f in (("KR0", "kr"), ("VR0", "vr"), ("KB", "kb"), ("VB", "vb"))]
     run(a, sp, "check")
     bad = 0
-    print(f"{'case':10s} reqs   T  wgs  splits | new: rms rel err  worst row  max abs | old: rms rel err  worst row  max abs | new - old max")
+    print(f"{'case':10s} reqs   T  wgs  splits | new: rms rel err  worst row  max abs | old: rms rel err  worst row  max abs | new - old max | keys new old | outside new old")
     for k, (rs, K) in cs.items():
         ref = reference(rs, K, q, kr, vr, kb, vb)
         res = [from_bf16(np.fromfile(f"{a.work}/{w}_{k}.out", np.uint16)).astype(np.float64).reshape(ref.shape) for w in ("new", "old")]
@@ -215,11 +286,26 @@ def check(a):
             nr = np.sqrt((ref ** 2).sum(-1))
             row = np.sqrt((d ** 2).sum(-1)) / nr
             st.append((np.sqrt((d ** 2).sum() / (ref ** 2).sum()), row.max(), np.abs(d).max()))
-        ok = np.isfinite(st[0]).all() and (a.new_only or (st[0][0] <= 1.5 * st[1][0] and st[0][1] <= 2.5 * st[1][1]))
+        tot, num = key_sums(rs, K, vr1, vb1)
+        keys = []
+        for w in ("new", "old"):
+            o = from_bf16(np.fromfile(f"{a.work}/{w}_{k}.one", np.uint16)).astype(np.float64).reshape(-1, 2, 8, 128)
+            keys.append(same_keys(o, tot, num))
+        for i, r in enumerate(rs if keys[0] else []):           # the test itself must notice one missing key
+            if r.lo < r.end:
+                t1, n1 = tot.copy(), num.copy()
+                t1[i * 8:i * 8 + 8] -= vr1[r.donor if r.lo < r.b else r.slot, r.lo % W]
+                n1[i * 8:i * 8 + 8] -= 1
+                assert not same_keys(from_bf16(np.fromfile(f"{a.work}/new_{k}.one", np.uint16)).astype(np.float64)
+                                     .reshape(-1, 2, 8, 128), t1, n1), (k, i)
+        same = [open(f"{a.work}/{w}_{k}.bad", "rb").read() == open(f"{a.work}/{w}_{k}.out", "rb").read() for w in ("new", "old")] \
+            if k in POISONED else []
+        ok = np.isfinite(st[0]).all() and keys[0] and all(same[:1]) and (a.new_only or (st[0][0] <= 1.5 * st[1][0] and st[0][1] <= 2.5 * st[1][1]))
         bad += not ok
         print(f"{k:10s} {len(rs):4d} {maps[k][1]:3d} {maps[k][2]:4d} {maps[k][3]:6d}  | " +
               " | ".join(f"{x:13.2e} {y:12.2e} {z:9.2e}" for x, y, z in st) +
-              f" | {np.abs(res[0] - res[1]).max():9.2e} {'ok' if ok else 'FAIL'}")
+              f" | {np.abs(res[0] - res[1]).max():9.2e} | " + " ".join("exact" if x else "WRONG" for x in keys) +
+              " | " + (" ".join("same" if x else "CHANGED" for x in same) or "-") + f" {'ok' if ok else 'FAIL'}")
     sys.exit(bad != 0)
 
 
@@ -242,26 +328,22 @@ def time_(a):
             sp.buf(f"OP{n}", w * 32768)
             sp.buf(f"ML{n}", w * 512)
         meta(sp, a, "t", rs, mp)
-        what = []
-        for which in ("old", "new"):
-            for part in ("both", "attn"):
-                if which == "old" and a.new_only:
-                    continue
-                sp.l.append("stage clear")
-                n0 = len(sp.l)
-                for l in range(a.layers):
-                    old_pair(sp, a.old, c, 6, ns, "t", l, "stage", c) if which == "old" else \
-                        new_pair(sp, a.new, c, 6, mp, T, wg, nmax, "t", l, "stage")
-                if part == "attn":              # drop the merge's dispatch
-                    st = [i for i in range(n0, len(sp.l)) if sp.l[i] == "stage"]
-                    for i in st[1::2]:
-                        sp.l[i] = "# stage"
-                sp.l += [f"timestaged 3 {a.iters}"] * a.rep
-                what.append((which, part))
-        t = [float(x) / a.layers for x in re.findall(r"timestaged line \d+: ([\d.]+) us", run(a, sp, "time"))]
-        t = [min(t[i * a.rep:(i + 1) * a.rep]) for i in range(len(what))]
-        print(f"requests {c:2d} T {T} workgroups {wg} splits {nmax}: " + "  ".join(f"{w} {p} {x:.1f}" for (w, p), x in zip(what, t)) +
-              "  us a layer", flush=True)
+        what = [(w, p) for w in ("new", "old")[:1 if a.new_only else 2] for p in ("both", "attn")]
+        for which, part in what[-1:] + what * a.rep:            # the first one only warms the GPU up
+            sp.l.append("stage clear")
+            n0 = len(sp.l)
+            for l in range(a.layers):
+                old_pair(sp, a.old, c, 6, ns, "t", l, "stage", c) if which == "old" else \
+                    new_pair(sp, a.new, c, 6, mp, T, wg, nmax, "t", l, "stage")
+            if part == "attn":              # drop the merge's dispatch
+                st = [i for i in range(n0, len(sp.l)) if sp.l[i] == "stage"]
+                for i in st[1::2]:
+                    sp.l[i] = "# stage"
+            sp.l.append(f"timestaged {a.warm} {a.iters}")
+        t = [float(x) / a.layers for x in re.findall(r"timestaged line \d+: ([\d.]+) us", run(a, sp, "time"))][1:]
+        t = [t[i::len(what)] for i in range(len(what))]
+        print(f"requests {c:2d} T {T} workgroups {wg} splits {nmax}: " +
+              "  ".join(f"{w} {p} {min(x):.1f} .. {max(x):.1f}" for (w, p), x in zip(what, t)) + "  us a layer", flush=True)
 
 
 def host_map(obj):
@@ -334,7 +416,8 @@ ap.add_argument("--fills", default="")
 ap.add_argument("--reqs", default="1,3,6,10,14,20,32")
 ap.add_argument("--layers", type=int, default=5)
 ap.add_argument("--iters", type=int, default=40)
-ap.add_argument("--rep", type=int, default=2)
+ap.add_argument("--rep", type=int, default=5)
+ap.add_argument("--warm", type=int, default=10)
 ap.add_argument("--tmin", type=int, default=8)
 ap.add_argument("--wmax", type=int, default=1024)
 ap.add_argument("--new-only", action="store_true")

@@ -15,8 +15,8 @@ m is any reference near the row's maximum: it is set by the first tile and moved
 it (2^32 is far inside the BF16 / F32 range), so O is almost never rescaled.
 
 Keys of a tile come from the ring (K and V rows of 256 B, 512 B apart) by TDM into a 4-stage LDS ring, up to 4 tiles ahead. Tiles
-are aligned to 32 absolute positions, so none crosses the ring's end. Keys outside the split's range are masked. The live
-block rows (K_blk / V_blk, causal inside the block) are a split of their own.
+are aligned to 32 absolute positions, so none crosses the ring's end. Keys outside the split's range are masked: score -inf,
+V row 0. The live block rows (K_blk / V_blk, causal inside the block) are a split of their own.
 
 Work map, 32 B a request (built by the host, dsp_build_map in dspark_runner.asm):
   +0 u32 first workgroup of the request (0xFFFFFFFF past the last request; 32 or 64 entries are read)
@@ -501,6 +501,7 @@ def gen_attn():
             s(f"G1250_S_WAIT_TENSORCNT {cnt[r]}")
         a.label(f".in_{tag}")
 
+    V_LEFT = [0, 2, 4, 6, 7]                                    # once V of this tile has landed
     AH = 4                                                      # fragments loaded ahead
 
     def feed(n_frag, load, use):
@@ -545,6 +546,26 @@ def gen_attn():
     s(f"G1250_S_CMP_LT_I32 {HIR}, R_IMM(32)")
     a.br("R4_S_CBRANCH_SCC0 .no_mask")
     a.label(".mask")
+    # ring entries outside the range may hold anything, and p = 0 does not hide a NaN: their V rows become 0 in LDS
+    wait_part(V_LEFT, "z")
+    zero, ad, vk, t = FR[0], FR[1], FR[1] + 1, FR[1] + 2
+    for i in range(4):
+        a.v1("R4_V_MOV_B32_E32", zero + i, "R_IMM(0)")
+    a.smov(T2, ROWB)
+    a.v3("R4_V_MUL_LO_U32", ad, V(H), T2)
+    a.v2("R4_V_LSHLREV_B32_E32", vk, "R_IMM(4)", C)
+    a.v2("R4_V_ADD_NC_U32_E32", ad, V(ad), vk)
+    a.sadd(T2, STB, PART)
+    a.v2("R4_V_ADD_NC_U32_E32", ad, T2, ad)
+    s(f"R4_S_SUB_CO_U32 {T2}, R_IMM(0), {LOR}")
+    a.v2("R4_V_ADD_NC_U32_E32", vk, T2, H)                      # key - first key of the range
+    s(f"R4_S_SUB_CO_U32 {T3}, {HIR}, {LOR}")                    # keys of the range
+    for i in range(TN // 2):                                    # a store covers two rows
+        a.v2("R4_V_ADD_NC_U32_E32", t, f"R_IMM({2 * i})", vk)
+        a.cmp("R4_V_CMP_LE_U32_E32", T3, t)
+        s("R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO")
+        a.ds_store(ad, zero, 2 * i * ROWB)
+        s("R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
     a.smov(T1, 0xFF800000)
     a.v1("R4_V_MOV_B32_E32", NINF, T1)
     for b in range(4):
@@ -633,7 +654,7 @@ def gen_attn():
         for b in range(4):
             a.wmma(O_[b] + 8 * dt, r, S_[b], O_[b] + 8 * dt)
 
-    wait_part([0, 2, 4, 6, 7], "v")
+    wait_part(V_LEFT, "v")
     a.v2("R4_V_ADD_NC_U32_E32", VA, STB, VO)
     feed(8, v_load, v_use)
     s(f"R4_S_CMP_LT_U32 R_IMM({NST - 1}), {R}")
