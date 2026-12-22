@@ -176,6 +176,8 @@ def cases():
     c["k7"] = ([Req(0, 1000), Req(1, 40000)], 7)
     c["six_full"] = ([Req(i, 40000 + 1017 * i) for i in range(6)], 6)
     c["fourteen"] = ([Req(i, 50000 + 777 * i) for i in range(14)], 6)
+    for n in (3, 10, 20, 32, 33, 64):
+        c[f"full_{n}"] = ([Req(i % 14, 32768 + 1999 * i) for i in range(n)], 6)
     c["many"] = ([Req(i % 14, 200 + 131 * i, 0, (i + 3) % 14, 97 * (i % 5)) for i in range(40)], 6)
     return c
 

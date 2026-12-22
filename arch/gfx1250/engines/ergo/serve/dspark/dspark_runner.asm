@@ -1107,7 +1107,10 @@ ergo_cb_dspark_step:
     rep     movsq
     cmp     dword [rsp + L_A2WG], 0
     je      .smd_nx
-    mov     ecx, DSP_MAX_REQS * 32 / 8
+    mov     ecx, 32 * 32 / 8                ; the records the kernel reads
+    mov     eax, DSP_MAX_REQS * 32 / 8
+    cmp     dword [rsp + L_C], 32
+    cmova   ecx, eax
     lea     rsi, [r9 + DSP_SM_DMAP]
     lea     rdi, [r10 + DSP_SM_DMAP]
     rep     movsq
