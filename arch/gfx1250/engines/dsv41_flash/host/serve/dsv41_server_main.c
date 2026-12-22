@@ -346,7 +346,8 @@ int main(int argc, char **argv) {
         if (v && *v && !(on && *on && strcmp(on, "0"))) fprintf(stderr, "server: %s has no effect without %s\n", sub_of[i][0], sub_of[i][1]);
     }
     const char *gu_k4 = getenv("DSV41_MOE_GU_SH_K4");   /* opt-in: 4-wave shared GU blob (A/B) */
-    if (gu_k4 && !strcmp(gu_k4, "1")) { dsv41_kernels_use_gu_sh_k4(); fprintf(stderr, "server: K_MOE_GU_SH = %s (block 128)\n", dsv41_kernels[K_MOE_GU_SH].blob); }
+    const int gu_k4_on = gu_k4 && !strcmp(gu_k4, "1");
+    if (gu_k4_on) { dsv41_kernels_use_gu_sh_k4(); fprintf(stderr, "server: K_MOE_GU_SH = %s (block 128)\n", dsv41_kernels[K_MOE_GU_SH].blob); }
     const char *gu_big = getenv("DSV41_MOE_GU_BIG");
     if (gu_big && !strcmp(gu_big, "1")) {
         dsv41_kernels_use_gu_big(1);
@@ -356,6 +357,8 @@ int main(int argc, char **argv) {
     const char *gu_tile_env = getenv("DSV41_MOE_GU_TILE");
     const int gu_tile_on = gu_tile_env && !strcmp(gu_tile_env, "1");
     if (gu_tile_on) {
+        /* the shared-expert GU (PL_FUSE_SHARED) has a tiled build only with 4 waves */
+        if ((flags & PL_FUSE_SHARED) && !gu_k4_on) { fprintf(stderr, "server: DSV41_MOE_GU_TILE=1 with --flags %u requires DSV41_MOE_GU_SH_K4=1\n", flags); return 2; }
         dsv41_engine_use_gu_tile(1);
         fprintf(stderr, "server: routed MoE GU uses 16xK128 tiled layout (*_tile.bin + loader gu_pack_tp4)\n");
     }
