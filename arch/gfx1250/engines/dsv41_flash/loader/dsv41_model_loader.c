@@ -238,6 +238,35 @@ done:
     return mask;
 }
 
+/* ---- Expert-parallel placement of the routed experts ---- */
+
+static uint32_t ep_per_rank(int layer) {
+    return (layer >= 40 ? (uint32_t)DSV41_DSPARK_N_EXPERTS : (uint32_t)DSV41_N_ROUTED_EXPERTS)
+           / DSV41_MODEL_TP_RANKS;
+}
+
+int dsv41_model_ep_owner(int layer, uint32_t e, uint32_t *rank, uint32_t *local) {
+    if (layer < 0 || layer > 42 || !rank || !local) return -1;
+    const uint32_t per = ep_per_rank(layer);
+    if (e >= per * DSV41_MODEL_TP_RANKS) return -1;
+    *rank = e / per;
+    *local = e % per;
+    return 0;
+}
+
+uint32_t dsv41_model_ep_wref_fields(int layer, Dsv41Weight wt, int include_fused_shared_fp8, uint64_t out_sizes[4]) {
+    uint64_t sz[4];
+    const uint32_t mask = dsv41_model_expected_wref_fields(layer, wt, include_fused_shared_fp8, sz);
+    if (mask && (wt == W_MOE_GU || wt == W_MOE_DN)) {   /* whole experts: 2304 x 5120, no K pad */
+        const uint64_t elems = (uint64_t)ep_per_rank(layer) * DSV41_MOE_INTER * DSV41_HIDDEN;
+        sz[0] = elems / 2U;
+        sz[1] = elems / 32U;
+        if (wt == W_MOE_GU) { sz[2] = sz[0]; sz[3] = sz[1]; }
+    }
+    if (out_sizes) for (int j = 0; j < 4; ++j) out_sizes[j] = mask ? sz[j] : 0;
+    return mask;
+}
+
 /* ---- Index Scratch Sizing (exact match to dsv41_index_plan.c) ---- */
 
 static inline uint32_t idx_div_up(uint32_t a, uint32_t b) {
@@ -314,6 +343,8 @@ enum {
 
 extern void gu_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
                         uint8_t *restrict data_out, uint8_t *restrict scales_out);
+extern int  dn_pack_ep(const uint8_t *restrict src, const uint8_t *restrict scales,
+                       uint8_t *restrict out, uint8_t *restrict out_scales);
 extern int  dn_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
                         uint8_t *restrict out, uint8_t *restrict out_scales, unsigned rank);
 
@@ -537,7 +568,8 @@ static int allocate_all_buffers(LoadCtx *ctx) {
             if (!active) continue;
 
             uint64_t sz[4] = {0, 0, 0, 0};
-            uint32_t fmask = dsv41_model_expected_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz);
+            uint32_t fmask = m->ep_experts ? dsv41_model_ep_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz)
+                                           : dsv41_model_expected_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz);
             if (!fmask) continue;
 
             for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
@@ -1038,6 +1070,36 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
     return 0;
 }
 
+/* Whole routed expert to its owner rank only. The checkpoint tensors are in io_buf_a (codes) and io_buf_b
+ * (scales, already checked). GU: the four 576-row slices of the TP4 tiling, one after another. */
+static int load_mxfp4_expert_ep(LoadCtx *ctx, const dsv41_tensor_plan_t *tp_w, const dsv41_tensor_plan_t *tp_s,
+                                int is_w2) {
+    const size_t w_bytes = (size_t)DSV41_MOE_INTER * DSV41_HIDDEN / 2U, s_bytes = w_bytes / 16U;
+    uint32_t rank, local;
+    if ((size_t)tp_w->hdr_bytes != w_bytes || (size_t)tp_s->hdr_bytes != s_bytes || tp_w->expert_idx < 0 ||
+        dsv41_model_ep_owner(tp_w->layer_idx, (uint32_t)tp_w->expert_idx, &rank, &local) != 0) {
+        set_err(ctx->err_buf, ctx->err_cap, "ep_experts: unexpected shape or expert index for %s", tp_w->name);
+        return -EINVAL;
+    }
+    int rc = ensure_buf(&ctx->pack_w_buf, &ctx->pack_w_cap, w_bytes);
+    if (rc != 0) return rc;
+    rc = ensure_buf(&ctx->pack_s_buf, &ctx->pack_s_cap, s_bytes);
+    if (rc != 0) return rc;
+    if (is_w2) {
+        rc = dn_pack_ep(ctx->io_buf_a, ctx->io_buf_b, ctx->pack_w_buf, ctx->pack_s_buf);
+        if (rc != 0) return rc;
+    } else {
+        for (size_t q = 0; q < 4U; ++q)
+            gu_pack_tp4(ctx->io_buf_a + q * (w_bytes / 4U), ctx->io_buf_b + q * (s_bytes / 4U),
+                        ctx->pack_w_buf + q * (w_bytes / 4U), ctx->pack_s_buf + q * (s_bytes / 4U));
+    }
+    const int f = tp_w->kind == DSV41_TK_EXPERT_W3 ? 2 : 0;
+    BufHandle *dst = ctx->w_buf[rank][tp_w->layer_idx][is_w2 ? W_MOE_DN : W_MOE_GU];
+    rc = vram_write(ctx, (int)rank, &dst[f], (size_t)local * w_bytes, ctx->pack_w_buf, w_bytes);
+    if (rc != 0) return rc;
+    return vram_write(ctx, (int)rank, &dst[f + 1], (size_t)local * s_bytes, ctx->pack_s_buf, s_bytes);
+}
+
 /* Repack routed MXFP4 expert (w1/w3 or w2) + validate zero 0xFF scales */
 static int load_mxfp4_expert_pair(LoadCtx *ctx, int fd, uint64_t data_off,
                                   const dsv41_tensor_plan_t *tp_w,
@@ -1072,6 +1134,7 @@ static int load_mxfp4_expert_pair(LoadCtx *ctx, int fd, uint64_t data_off,
     }
 
     const int is_w2 = (tp_w->kind == DSV41_TK_EXPERT_W2);
+    if (ctx->m->ep_experts) return load_mxfp4_expert_ep(ctx, tp_w, tp_s, is_w2);
     const uint32_t n_full = is_w2 ? (uint32_t)DSV41_HIDDEN : (uint32_t)DSV41_MOE_INTER;
     const uint32_t k_full = is_w2 ? (uint32_t)DSV41_MOE_INTER : (uint32_t)DSV41_HIDDEN;
     const uint32_t n_len  = is_w2 ? (uint32_t)DSV41_HIDDEN : (uint32_t)DSV41_TP4_MOE_INTER;
@@ -1664,6 +1727,10 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
         set_err(err_buf, err_cap, "cfg.ws_n32k4=%d: want a mask 0..%d, with plane_gemm", cfg->ws_n32k4, WS_N32K4_MASK);
         return -EINVAL;
     }
+    if (cfg->ep_experts && (!cfg->tile_moe_gu || !cfg->tile_moe_dn)) {
+        set_err(err_buf, err_cap, "ep_experts needs tile_moe_gu and tile_moe_dn");
+        return -EINVAL;
+    }
     if (cfg->max_m > 1024u) {
         set_err(err_buf, err_cap, "cfg.max_m=%u exceeds 1024", cfg->max_m);
         return -EINVAL;
@@ -1678,6 +1745,7 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
     out->layer_mask = (cfg->layer_mask == 0ULL) ? DSV41_LAYER_MASK_ALL
                                                 : (cfg->layer_mask & DSV41_LAYER_MASK_ALL);
     out->dry_plan_only = cfg->dry_plan_only ? 1 : 0;
+    out->ep_experts = cfg->ep_experts ? 1 : 0;
     out->skip_engram_tables = cfg->skip_engram_tables ? 1 : 0;
 
     LoadCtx *ctx = (LoadCtx *)calloc(1, sizeof(LoadCtx));

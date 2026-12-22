@@ -22,7 +22,7 @@ MOE_REF_OBJ = dsv41_moe_dispatch.o
 
 BWRAP_CPU_ONLY = bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- taskset -c 128-255 nice -n 15
 
-.PHONY: all test test-real-math nm_check clean
+.PHONY: all test test-real-math test-ep nm_check clean
 
 all: libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math
 
@@ -87,5 +87,12 @@ test-real-math: nm_check test_loader_real_math
 	fi
 	$(BWRAP_CPU_ONLY) ./test_loader_real_math
 
+# whole routed experts (ep_experts): real checkpoint layers 3 and 41 against the raw tensors, and the TP4 path unchanged
+libep_shim.so: ep_load_shim.c dsv41_model_loader.c dsv41_model_loader.h gu_pack.c dn_pack.c $(ROOT_AGY)/dsv41_weights.c $(E24B_DIR)/dsv41_engram_host.c
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -fPIC -shared -fvisibility=hidden $(INC_LOADER) -o $@ $(filter %.c,$^) -lm
+
+test-ep: libep_shim.so
+	python3 test_ep_experts.py ./libep_shim.so $(EP_LAYERS)
+
 clean:
-	rm -f $(LOADER_OBJS) $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math
+	rm -f libep_shim.so $(LOADER_OBJS) $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math
