@@ -48,6 +48,18 @@ default rel
 %define KFD_VM_FENCE_VA             0x0000001000000000  ; free until kfd_init maps the ring here
 %define KFD_VM_FENCE_TIMEOUT_S      15                  ; as kfd_sync
 
+; Optional per-dispatch GPU timestamp profiler (PLASM_KPROF_OUT=<file>).
+; After every dispatch a RELEASE_MEM(BOTTOM_OF_PIPE_TS, data_sel=timestamp) is
+; appended; kfd_sync appends one record batch to the file:
+;   header {u32 'KPRO', u32 n, u64 host_ns_enter, u64 host_ns_done, u64 ts_start}
+;   n x    {u64 kernel_desc_va, u32 grid_x, u32 block_x, u64 ts_end}
+; The timestamp packet waits for all prior work, so it serialises barrier=0
+; dispatches; leave it unset for performance runs.
+%define KPROF_MAX           8192
+%define KPROF_REC           24
+%define PM4_RELEASE_MEM_TS_DW1 0x00000528   ; BOTTOM_OF_PIPE_TS, EOP index, no GCR
+%define PM4_RELEASE_MEM_TS_DW2 0x60000000   ; data_sel = 64-bit GPU clock
+
 section .rodata
 p_kfd:              db '/dev/kfd',0
 p_environ:          db '/proc/self/environ',0
@@ -57,6 +69,7 @@ p_suf_gpu_id:       db '/gpu_id',0
 p_render_pfx:       db '/dev/dri/renderD',0
 k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
 k_env_render_node:  db 'PLASM_RENDER_NODE=',0
+k_env_kprof:        db 'PLASM_KPROF_OUT=',0
 k_prop_gfx_ver:     db 'gfx_target_version ',0
 k_prop_drm_minor:   db 'drm_render_minor ',0
 
@@ -80,6 +93,11 @@ last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
+kprof_ts:       resq 1          ; GTT VA of u64 timestamps [KPROF_MAX + 1] (0 = profiler off)
+kprof_fd:       resd 1
+kprof_n:        resd 1          ; records in the current batch
+kprof_hdr:      resq 4
+kprof_rec:      resb KPROF_MAX * KPROF_REC
 _pad0:          resd 1
 
 h_ring:         resq 1
@@ -900,6 +918,33 @@ kfd_init:
     mov qword [wptr_val], 32
     sfence
 
+    ; Optional dispatch profiler
+    lea rdi,[env_buf]
+    mov rsi,[rsp+0]
+    lea rdx,[k_env_kprof]
+    call kfd_find_env
+    test rax,rax
+    jz .kprof_off
+    mov edi,AT_FDCWD
+    mov rsi,rax
+    mov edx,0x241               ; O_WRONLY | O_CREAT | O_TRUNC
+    mov r10d,0644o
+    mov eax,SYS_openat
+    syscall
+    test eax,eax
+    js .kprof_off
+    mov [kprof_fd],eax
+    mov rdi,(KPROF_MAX + 1) * 8
+    mov rsi,KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    mov [kprof_ts],rax
+    test rax,rax
+    jnz .kprof_off
+    ; No timestamp buffer: the profiler stays off, so close its output file
+    mov edi,[kprof_fd]
+    mov eax,SYS_close
+    syscall
+.kprof_off:
     xor eax,eax
     jmp .ret
 
@@ -1035,6 +1080,16 @@ kfd_enqueue:
     lea rbx,[rbx + rax*4]       ; rbx = current PM4 ring write ptr
     xor ebp,ebp                 ; ebp = dwords emitted
 
+    ; Profiler: batch start timestamp
+    cmp qword [kprof_ts],0
+    je .kp_nostart
+    cmp dword [queued_disps],0
+    jne .kp_nostart
+    mov dword [kprof_n],0
+    mov r11,[kprof_ts]
+    call kfd_emit_ts
+.kp_nostart:
+
     ; Barrier / Acquire logic
     cmp dword [queued_disps],0
     je .emit_sys_acq
@@ -1138,6 +1193,23 @@ kfd_enqueue:
     mov dword [rbx + rbp*4 + 16], PM4_DISPATCH_INIT_WAVE32
     add ebp,5
 
+    ; Profiler: end-of-dispatch timestamp + host record
+    cmp qword [kprof_ts],0
+    je .kp_noend
+    mov eax,[kprof_n]
+    cmp eax,KPROF_MAX
+    jae .kp_noend
+    inc dword [kprof_n]
+    mov r11,[kprof_ts]
+    lea r11,[r11 + rax*8 + 8]
+    imul eax,eax,KPROF_REC
+    lea rdx,[kprof_rec]
+    mov [rdx + rax],rdi
+    mov [rdx + rax + 8],r12d
+    mov [rdx + rax + 12],ecx
+    call kfd_emit_ts
+.kp_noend:
+
     add r10,rbp
     mov [wptr_val],r10
     mov eax,[queued_disps]
@@ -1161,6 +1233,76 @@ kfd_enqueue:
 
     pop r12
     pop rbp
+    pop rbx
+    ret
+
+; kfd_emit_ts: append RELEASE_MEM(timestamp -> [r11]) at ring dword rbx+ebp*4.
+; Clobbers rax; advances ebp by 8.
+kfd_emit_ts:
+    mov dword [rbx + rbp*4 +  0], PM4_RELEASE_MEM_HDR
+    mov dword [rbx + rbp*4 +  4], PM4_RELEASE_MEM_TS_DW1
+    mov dword [rbx + rbp*4 +  8], PM4_RELEASE_MEM_TS_DW2
+    mov dword [rbx + rbp*4 + 12], r11d
+    mov rax,r11
+    shr rax,32
+    mov dword [rbx + rbp*4 + 16], eax
+    mov dword [rbx + rbp*4 + 20], 0
+    mov dword [rbx + rbp*4 + 24], 0
+    mov dword [rbx + rbp*4 + 28], 0
+    add ebp,8
+    ret
+
+; kfd_prof_dump: called by kfd_sync after the fence; [rsp+8] (caller frame) holds
+; the host timespec taken right after the doorbell. Clobbers caller-saved regs.
+kfd_prof_dump:
+    push rbx
+    push r12
+    sub rsp,24
+    mov r12,rdi                 ; &ts_enter
+    mov edi,CLOCK_MONOTONIC
+    mov rsi,rsp
+    mov eax,SYS_clock_gettime
+    syscall
+    lea rbx,[kprof_hdr]
+    mov dword [rbx],0x4F52504B
+    mov eax,[kprof_n]
+    mov [rbx+4],eax
+    mov rax,[r12]
+    imul rax,rax,1000000000
+    add rax,[r12+8]
+    mov [rbx+8],rax
+    mov rax,[rsp]
+    imul rax,rax,1000000000
+    add rax,[rsp+8]
+    mov [rbx+16],rax
+    mov rsi,[kprof_ts]
+    mov rax,[rsi]
+    mov [rbx+24],rax
+    xor ecx,ecx
+    lea rdx,[kprof_rec]
+.cp:
+    cmp ecx,[kprof_n]
+    jae .cp_done
+    mov rax,[rsi + rcx*8 + 8]
+    imul r8d,ecx,KPROF_REC
+    mov [rdx + r8 + 16],rax
+    inc ecx
+    jmp .cp
+.cp_done:
+    mov edi,[kprof_fd]
+    mov rsi,rbx
+    mov edx,32
+    mov eax,SYS_write
+    syscall
+    mov edi,[kprof_fd]
+    lea rsi,[kprof_rec]
+    mov edx,[kprof_n]
+    imul edx,edx,KPROF_REC
+    mov eax,SYS_write
+    syscall
+    mov dword [kprof_n],0
+    add rsp,24
+    pop r12
     pop rbx
     ret
 
@@ -1292,6 +1434,13 @@ kfd_sync:
 .done:
     lfence
     mov dword [queued_disps],0
+    cmp qword [kprof_ts],0
+    je .no_prof
+    cmp dword [kprof_n],0
+    je .no_prof
+    lea rdi,[rsp]
+    call kfd_prof_dump
+.no_prof:
     xor eax,eax
 .ret:
     add rsp,40
@@ -1313,6 +1462,13 @@ kfd_fini:
     mov eax,SYS_ioctl
     syscall
 
+    ; Profiler output file (open iff the profiler is on)
+    cmp qword [kprof_ts],0
+    je .no_kprof
+    mov edi,[kprof_fd]
+    mov eax,SYS_close
+    syscall
+.no_kprof:
     mov edi,[fd_drm]
     mov eax,SYS_close
     syscall
