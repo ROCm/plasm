@@ -713,11 +713,16 @@ ergo_sample_hook:
     lea     rax, [r14 + ES_OFF_TEMPS]
     cmp     dword [ergo_fast_topk], 0
     je      .ka_set
-    mov     edi, r15d                       ; kernargs, then the temps, in VRAM
-    lea     esi, [r12*4 + 64]
+    ; kernargs, then the temps, in VRAM; in 128-byte cache lines of their own, so that no other
+    ; kernel's kernarg load can bring them into L2 before they are written
+    mov     edi, r15d
+    lea     esi, [r12*4 + 64 + 127]
+    and     esi, ~127
+    add     esi, 64                         ; cb_alloc_ka aligns to 64
     call    cb_alloc_ka
-    mov     rbp, rax
-    lea     rdi, [rax + 64]
+    lea     rbp, [rax + 127]
+    and     rbp, ~127
+    lea     rdi, [rbp + 64]
     lea     rsi, [s_rows]
     mov     edx, r12d
     call    ergo_sample_fill_temps

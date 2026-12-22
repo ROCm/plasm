@@ -26,7 +26,8 @@ static float *logits[G];
 static const char *want_image;
 static uint32_t want_lds;
 static int bad, launches, vram_ka;
-static char pool[G][65536] __attribute__((aligned(64)));
+static char pool[G][65536] __attribute__((aligned(128)));
+static uint32_t ka_bytes;
 
 #define CHECK(c) do { if (!(c)) { bad++; printf("FAIL line %d: %s\n", __LINE__, #c); } } while (0)
 void *kfd_mgpu_alloc_vram(int g, uint64_t n, uint32_t f) { (void)g; (void)f; return aligned_alloc(4096, (n + 4095) & ~4095ull); }
@@ -34,7 +35,14 @@ void *kfd_mgpu_alloc_shared(uint64_t n) { return calloc(1, n); }
 void kfd_mgpu_set_inst_pref(void *va, uint64_t n) { (void)va; (void)n; }
 int64_t kfd_mgpu_sync_all(void) { return 0; }
 void *ergo_cb_get_logits(int g) { return logits[g]; }
-void *cb_alloc_ka(int g, uint32_t n) { vram_ka++; memset(pool[g], 0xEE, sizeof pool[g]); CHECK(n <= sizeof pool[g]); return pool[g]; }
+void *cb_alloc_ka(int g, uint32_t n)
+{
+    vram_ka++;
+    ka_bytes = n;
+    CHECK(n + 64 <= sizeof pool[g]);
+    memset(pool[g], 0xEE, sizeof pool[g]);
+    return pool[g] + 64;                    /* the least aligned block it may return */
+}
 static int by_y(const void *a, const void *b)
 {
     const Cand *p = a, *q = b;
@@ -49,6 +57,11 @@ int64_t kfd_mgpu_enqueue(int g, void *kern, void *kav, uint32_t grid, uint32_t b
     CHECK(f && fread(img, 1, sizeof img, f) == sizeof img && !memcmp(img, kern, sizeof img));
     if (f) fclose(f);
     launches++;
+    if (vram_ka) {                          /* whole cache lines inside the allocation */
+        const char *k = kav, *end = k + 64 + 4 * R, *a = pool[g] + 64;
+        CHECK((uintptr_t)k % 128 == 0 && k >= a && k + (end - k + 127) / 128 * 128 <= a + ka_bytes);
+        CHECK((const char *)ka->p[1] == k + 64);
+    }
     CHECK(block == 1024 && grid == R * 1024 && lds == want_lds && ka->rows == R && ka->k == K);
     CHECK(ka->stride == V * 4 && ka->vloc == V && ka->voff == (uint32_t)g * V && (void *)ka->p[0] == (void *)logits[g]);
     for (int r = 0; r < R; r++) {
