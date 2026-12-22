@@ -375,7 +375,8 @@ default rel
 %define SWF_P4_ROWS             104             ; steps of more rows take _p6 (fewer waves), unless the tiles have 4 rows or less
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
 %define CK_SWA_WAVE             (CK_SWA_FUSED + 2)      ; kernels/k_cb_attn_swa_w16_ergo, _w32: SWA of large steps, no key splits
-%define SWW_W16_TILES           32              ; steps of more tiles take _w32 (32 rows a wave)
+%define SWW_W16_TILES           32              ; more tiles take _w32 (32 rows a wave)
+%define SWW_MAX_TILES           192             ; steps of more tiles: only the decode tiles, _q16 is faster on the prefill tiles
 %define CK_QKV_TILES            (CK_SWA_WAVE + 2)       ; kernels/k_cb_qkv_tiles_mNNN_sS_ergo: QKV GEMM + norm + RoPE + KV write of large
 %define CK_QKV_TILES_N          9                       ;   steps, images in the order of CB_QKT_IMAGES
 %define CB_QKT_MAX              4096                    ; rows (cb_qkt_tbl)
@@ -4338,7 +4339,8 @@ cb_kv_dequant_disp:
 ; ecx = n_tiles, r8d = n_splits (0 = fused BF16 out), r9d = bit 0: q16 (16-token tiles) else q8, bit 1: no barrier,
 ; bit 2: bf16kv (the cb_dq_kv_dev scratch and bt2 that k_cb_kv_dequant_bf16_ergo wrote): bit 3: 16-token tiles
 ; (k_cb_attn_bf16kv_q16_ergo), else 32-token tiles (_q32_ergo). bit 5: work map [cb_gw_map] (then ecx * r8d = half the
-; map's workgroups and the splits come from the map).
+; map's workgroups and the splits come from the map). bit 6: k_cb_attn_swa_w16_ergo / _w32_ergo (the same kernarg; tiles of at
+; most 8 rows, a window, BF16 pools, r8d = 0).
 cb_attn_bf16_disp:
     push    rbx
     push    rbp
@@ -4420,6 +4422,24 @@ cb_attn_bf16_disp:
 .ka_done:
     mov     r12, rax
     mov     edi, ebx
+    test    ebp, 64
+    jz      .kw_no
+    mov     esi, CK_SWA_WAVE
+    shl     r14d, 8                 ; 2 KV heads x 4 waves of 32
+    cmp     r14d, SWW_W16_TILES << 8
+    jbe     .kw_go
+    inc     esi
+    shr     r14d, 1                 ; 2 waves
+.kw_go:
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, r14d
+    mov     r8d, 32
+    xor     r9d, r9d
+    mov     edi, ebx
+    jmp     .gdone
+.kw_no:
     mov     esi, CK_ATTN_BF16W_Q8
     test    ebp, 16
     jz      .kpool8
@@ -5507,6 +5527,8 @@ muse_cb_forward_816b:
     je      .sww_no
     cmp     dword [cb_tile_maxm], 8
     ja      .sww_no
+    cmp     dword [rsp + 12], SWW_MAX_TILES
+    ja      .sww_no                         ; (its decode tiles: see .gqa_pf_dec_q8)
     mov     r8, [rsp + 24]
     cmp     dword [r8 + ErgoLayer.is_full_attn], 0
     jne     .sww_no
@@ -5860,6 +5882,19 @@ muse_cb_forward_816b:
     mov     ecx, [r12 + 0x2C]       ; cb_n_dec_tiles
     mov     r8d, [r12 + 0x44]
     xor     r9d, r9d
+    mov     eax, [rsp + 8]          ; --swa-wave: k_cb_attn_swa_w16_ergo / _w32 instead (no splits, BF16 pools, a window)
+    cmp     eax, [ergo_swa_wave]
+    ja      .gqa_pf_dec_q8
+    test    r8d, r8d
+    jnz     .gqa_pf_dec_q8
+    cmp     dword [cb_dec_maxm], 8
+    ja      .gqa_pf_dec_q8
+    cmp     dword [r12 + 0x30], 0
+    je      .gqa_pf_dec_q8
+    cmp     qword [r12 + 0x58], 0
+    jne     .gqa_pf_dec_q8
+    mov     r9d, 64
+.gqa_pf_dec_q8:
     call    cb_attn_bf16_disp
     jmp     .gqa_pf_dec_done
 .gqa_pf_dec_fp8:

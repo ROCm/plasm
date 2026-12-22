@@ -29,7 +29,8 @@ Large steps have one-dispatch kernels as well, both off by default (the switches
   240 workgroups for the 256 CUs (480 above 1,024 rows).
 - `k_cb_attn_swa_w16_ergo` and `_w32_ergo` (`--swa-wave N`; `../../gen/gen_attn_swa_wave.py`, `../tests/attn_swa_wave_test.py`):
   sliding-window attention of all tiles, decode and prefill. A wave takes 16 or 32 rows and their whole window, so there are no key
-  splits and no merge.
+  splits and no merge. Steps of more than 192 tiles use them for the decode tiles only, beside `k_cb_attn_bf16kvw_q16_ergo` over the
+  prefill tiles.
 
 ## Build
 

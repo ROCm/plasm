@@ -3,10 +3,11 @@
 # SPDX-License-Identifier: MIT
 """k_cb_attn_swa_wNN_ergo (sliding-window attention of a large step, one dispatch) against a numpy reference and against the
 kernels it replaces: k_cb_attn_bf16kvw_q8_ergo over the decode tiles and k_cb_attn_bf16kvw_q16_ergo over the prefill tiles, one KV
-split each.
+split each. "split": w16 over the decode tiles, then q16 over the prefill tiles (the engine, without a barrier between them, in steps of
+more than 192 tiles).
 
   python3 tests/attn_swa_wave_test.py --krun KRUN --work DIR [--wrap "CMD ARGS"] [--build build] [--check] [--big-pages]
-      [--time] [--cold] [--images w16,w32] [--rows 256,512,998,1024,2042]
+      [--time] [--cold] [--images w16,w32,split] [--rows 256,512,998,1024,2042]
 
 --check      edge cases (tiles of 1 to 8 rows, short contexts, every alignment of the window start, the end of the block table) and
              steps of --rows rows: 6 decode tiles of 7 rows and 1 to 4 prefill requests, or prefill only; two runs, the same bits
@@ -65,8 +66,11 @@ def current(c, which=("q8", "q16")):
 
 
 def new(c, im):
+    if im == "split":
+        return (new(dict(c, nt=c["nd"]), "w16 dq") if c["nd"] else []) + current(c, ("q16",))
+    im, lst = im.split() if " " in im else (im, "tiles")
     a = [(0, "ptr", "out"), (8, "null", None), (16, "ptr", "q"), (24, "ptr", "kp"), (32, "ptr", "vp"), (40, "null", None),
-         (56, "ptr", "bt"), (64, "ptr", "tiles"), (76, "u32", MPR), (80, "u32", WIN)]
+         (56, "ptr", "bt"), (64, "ptr", lst), (76, "u32", MPR), (80, "u32", WIN)]
     return [dict(k=f"k_cb_attn_swa_{im}_ergo", block=32, grid=c["nt"] * 2 * WAVES[im], lds=0, kargs=96, args=a)]
 
 
@@ -152,7 +156,7 @@ def timing(a):
                     continue
                 s.L.append("stage clear")
                 for i in range(NL):
-                    for d in new(c, ver) if ver in WAVES else current(c, ver.split()[:1] if "alone" in ver else ("q8", "q16")):
+                    for d in new(c, ver) if ver in a.images else current(c, ver.split()[:1] if "alone" in ver else ("q8", "q16")):
                         s.kern(d, dict(sub, kp=f"kp{i}", vp=f"vp{i}"), cold_copy(a, d["k"], i) if a.cold else None)
                         s.L.append("stage")
                 s.L.append("timestaged 3 40")
@@ -171,7 +175,7 @@ def main():
     p.add_argument("--dry", action="store_true", help="write the specs, run nothing")
     p.add_argument("--wrap", default="", help="command in front of krun (GPU selection, lock)")
     p.add_argument("--build", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "build"))
-    p.add_argument("--images", default="w16,w32", type=lambda x: x.split(","))
+    p.add_argument("--images", default="w16,w32,split", type=lambda x: x.split(","))
     p.add_argument("--rows", default="256,512,998,1024,2042", type=lambda x: [int(i) for i in x.split(",") if i])
     p.add_argument("--steps-only", action="store_true", help="--check without the edge cases")
     for f in ("check", "big-pages", "time", "cold"):
