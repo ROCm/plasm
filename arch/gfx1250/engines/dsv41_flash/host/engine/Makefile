@@ -20,7 +20,8 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_engine test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16
+test: test_lamport test_engine test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16
+	./test_lamport
 	./test_text_window
 	./test_engine $(BLOBS)
 	DSV41_SEAM_PUSH=1 ./test_engine $(BLOBS) > push.log 2>&1
@@ -61,6 +62,9 @@ $(PLAN)/plan_all.o:
 
 ../smoke/kfd_mgpu.o:
 	$(MAKE) -C ../smoke kfd_mgpu.o
+
+test_lamport: test_lamport.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -o $@ test_lamport.c fake_kfd.c $(OBJS) -lm -lpthread
 
 test_engine: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
 	$(CC) $(CFLAGS) -o $@ test_engine.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread

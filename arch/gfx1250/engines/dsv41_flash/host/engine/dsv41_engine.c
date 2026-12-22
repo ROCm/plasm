@@ -83,6 +83,8 @@ static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l
     return dsv41_launch_big(l) ? &e->kern_big[l->kernel] : &e->kern[l->kernel];
 }
 
+/* Optional runtime entry point. An old runtime is valid only with the feature off. */
+extern void kfd_mgpu_enqueue_lamport(int, void *, void *, uint32_t, uint32_t, uint32_t) __attribute__((weak));
 /* seam push builds (HC_PUSH, v10): the seam family (HC_SEAM / POST / MIX, every group size) loads the
  * *_push.bin blobs, never the counter builds: the two protocols leave part in different states, so a
  * server must not mix them. Off by default. */
@@ -194,6 +196,20 @@ static void free_shadows(Dsv41Engine *e) {
     for (int r = 0; r < EN_RANKS; ++r) for (int t = 0; t < 2; ++t) { free(e->kshadow[r][t]); e->kshadow[r][t] = NULL; }
 }
 
+/* Decimal bits: WO_B 1, AR_PUSH 2. Add 8 to admit TG8 consumers. */
+static int en_lp_config(Dsv41Engine *e, const char *lm, int n_gpu, int allow_missing, const char **why) {
+    e->lamport_mask = 0;
+    if (!lm || !*lm || !strcmp(lm, "0")) return 0;
+    unsigned long mask = strtoul(lm, NULL, 10);
+    if (lm[strspn(lm, "0123456789")] || !(mask & 3) || (mask & ~11ul) || !kfd_mgpu_enqueue_lamport ||
+        n_gpu != EN_RANKS || allow_missing || !g_seam_push) {
+        *why = "DSV41_LAMPORT_OVERLAP needs 1..3 or 9..11, TP4, all blobs, push seams, Lamport runtime";
+        return -1;
+    }
+    e->lamport_mask = (unsigned)mask;
+    return 0;
+}
+
 int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags, uint32_t max_pos,
                       const char *const *blob_dirs, int allow_missing, const char **why) {
     static const char *sink;
@@ -201,6 +217,9 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
     if (!e || !blob_dirs) { *why = "null argument"; return -1; }
     memset(e, 0, sizeof *e);
     if (n_gpu != EN_RANKS && n_gpu != 1) { *why = "n_gpu must be 4 (TP4) or 1 (4 virtual ranks)"; return -1; }
+    if (en_lp_config(e, getenv("DSV41_LAMPORT_OVERLAP"), n_gpu, allow_missing, why)) return -1;
+    if (e->lamport_mask)
+        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8)\n", e->lamport_mask);
     /* Only the in-register M1 and big2d M6 variants have the corresponding plane layout. */
     if (g_gemm_plane && (!g_gemm_m16_inreg || !g_gemm_big2d)) {
         *why = "DSV41_GEMM_PLANE=1 requires DSV41_GEMM_M16_INREG=1 and DSV41_GEMM_BIG2D=1";
@@ -336,6 +355,64 @@ int dsv41_engine_needs_barrier(const Dsv41Launch *l, uint8_t rd[B_COUNT], uint8_
     if (need) for (int b = 0; b < B_COUNT; ++b) rd[b] = wr[b] = 0;
     for (int b = 0; b < B_COUNT; ++b) { rd[b] |= R[b]; wr[b] |= W[b]; }
     return need;
+}
+
+/* DSV41_LAMPORT_OVERLAP is independent of broad overlap. With it enabled,
+ * the producer always has a barrier. Only its adjacent consumer can lose
+ * one. All later packets wait again, including the next producer. */
+enum { LP_WO = 1, LP_AR = 2, LP_WIDE = 8 };
+_Static_assert(PL_LAMPORT_SLOTS == 3 && B_INBOX2 == B_INBOX0 + 2, "slot layout");
+_Static_assert(KC_SEAM + 32u*4u <= KC_ROUTER && KC_ROUTER + 4u <= KC_MOE &&
+               KC_MOE + 80u*4u <= KC_GEMM && KC_GEMM + 160u*4u <= 4096u, "decode counter regions");
+
+/* The slot is polled and rearmed at SYS scope, including the local rank.
+ * Reject even read/read aliases beyond the expected mailbox, counter
+ * regions and sticky flag. This also covers fused zero-after-read (zrd). */
+static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask) {
+    if (!mask || (s->kernel != K_HC_SEAM && s->kernel != K_HC_POST)) return 0;
+    if (!p || p + 1 != s || !s->M || s->M > PL_MAX_M || s->M != p->M ||
+        p->lamport_slot >= PL_LAMPORT_SLOTS || s->lamport_slot != p->lamport_slot ||
+        !p->grid_wgs || p->cluster || !s->grid_wgs || s->grid_wgs != 10u*dsv41_seam_groups(s->M) ||
+        p->n_rd > PL_MAX_RW || p->n_wr > PL_MAX_RW || s->n_wr > PL_MAX_RW ||
+        (s->n_rd != 4 && (s->kernel != K_HC_SEAM || s->n_rd != 2)) || s->zrd) return 0;
+    const unsigned tg = dsv41_launch_seam_tg(s);
+    if ((tg != 1 && tg != 2 && !(tg == 8 && (mask & LP_WIDE))) ||
+        (s->cluster && (tg != 1 || s->cluster != 10))) return 0;
+    const int ib = B_INBOX0 + p->lamport_slot;
+    if (s->rd[0] != ib || s->rd[s->n_rd-1] != B_COUNTERS || !s->n_wr ||
+        s->wr[s->n_wr-1] != B_LAMPORT_ERR) return 0;
+    unsigned kind;
+    if (p->kernel == K_AR_PUSH) {
+        if (!p->n_rd || p->n_rd > 2 || p->n_wr != 1 || p->wr[0] != ib ||
+            (p->rd[0] != B_PARTIAL && p->rd[0] != B_MOE_OUT) ||
+            (p->n_rd == 2 && p->rd[1] != B_SH_OUT) || p->grid_wgs != 10u*p->M) return 0;
+        kind = LP_AR;
+    } else {
+        if (!((p->kernel >= K_GEMM_M1 && p->kernel <= K_GEMM_M6) ||
+              p->kernel == K_GEMM_K4 || p->kernel == K_GEMM_M32 || p->kernel == K_GEMM_K8) ||
+            p->wt != W_WO_B || p->epi != 1 || p->g_n != 5120 || p->g_g != 1 || p->g_kp != 2048 ||
+            !p->g_ks || p->n_rd != 2 || p->rd[0] != B_WO_B_X || p->rd[1] != B_COUNTERS ||
+            p->n_wr != 2 || p->wr[0] != B_PARTIAL || p->wr[1] != ib) return 0;
+        kind = LP_WO;
+    }
+    if (!(kind & mask)) return 0;
+    for (int j = 0; j < s->n_rd + s->n_wr; ++j) {
+        if (j == 0 || j == s->n_rd-1 || j == s->n_rd+s->n_wr-1) continue;
+        const int b = j < s->n_rd ? s->rd[j] : s->wr[j-s->n_rd];
+        if (b <= B_NONE || b >= B_COUNT || b == B_COUNTERS || b == B_LAMPORT_ERR ||
+            (b >= B_INBOX0 && b <= B_INBOX2)) return 0;
+        for (int k = 0; k < p->n_rd; ++k) if (p->rd[k] == b) return 0;
+        for (int k = 0; k < p->n_wr; ++k) if (p->wr[k] == b) return 0;
+    }
+    return (int)kind;
+}
+
+/* A skipped plan row, a range boundary or a dynamic grid change breaks a pair. */
+static int en_lp_at(const Dsv41Plan *plan, const uint32_t *grid, uint32_t i,
+                    uint32_t first, unsigned mask) {
+    if (!mask || i <= first || grid[i] != plan->l[i].grid_wgs ||
+        grid[i-1] != plan->l[i-1].grid_wgs) return 0;
+    return en_lp_pair(&plan->l[i-1], &plan->l[i], mask);
 }
 
 /* the schedule every rank must share: collectives (pushes, seams, top exchange) pair up by position */
@@ -514,7 +591,7 @@ static int kargs_rank(Dsv41Engine *e, int r, int same_tmpl, EnRankJob *j) {
 }
 
 /* rank r's packets in plan order on its own GPU's queue (TP4: one rank per GPU), with the per-launch
- * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier). kfd_mgpu keeps all enqueue state
+ * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). kfd_mgpu keeps all enqueue state
  * per GPU (GpuCtx, descriptor cache slice gpu << 10), so the 4 GPUs can be filled in parallel. */
 static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, EnRankJob *j) {
     const Dsv41Plan *P0 = &e->plan[0];
@@ -531,6 +608,7 @@ static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, E
         const uint32_t blk = l->block | (l->cluster > 1 ? (uint32_t)l->cluster << 16 : 0u);   /* runtime: bits 16..23 */
         if (first_pkt) kfd_mgpu_enqueue_sys(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
         else if (e->enq_bar[i] == 1) kfd_mgpu_enqueue(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
+        else if (e->enq_bar[i] == 3) kfd_mgpu_enqueue_lamport(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
         else kfd_mgpu_enqueue_nobar(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
         first_pkt = 0;
         j->enq++;
@@ -697,14 +775,18 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
     uint8_t hz_rd[B_COUNT] = {0}, hz_wr[B_COUNT] = {0};
     EnPool *ep = e->pool;
     static int ktime_on = -1; if (ktime_on < 0) { const char *c = getenv("DSV41_KTIME"); ktime_on = c && atoi(c) > 0; }
+    const unsigned lp_mask = e->lamport_mask && !overlap && e->n_gpu == EN_RANKS &&
+        !e->allow_missing && !ktime_on && !prof_attached() &&
+        !(P0->flags & (PL_SEED_HEAD | PL_MID_PREFILL)) && M <= PL_MAX_M ? e->lamport_mask : 0;
     if (ep && e->par_enqueue && e->n_gpu == EN_RANKS && !prof_attached() && !ktime_on) {
         /* decide barriers once (same schedule on every rank, checked above), then fill the 4 queues */
         int any = 0;
         for (uint32_t i = first; i < last; ++i) {
             const Dsv41Launch *l = &P0->l[i];
             if (!e->grid[0][i] || !ekern(e, l)->code[0]) { e->enq_bar[i] = 0; continue; }
-            const int bar = !overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any;
-            e->enq_bar[i] = bar ? 1 : 2;
+            const int lp = lp_mask && any && en_lp_at(P0, e->grid[0], i, first, lp_mask);
+            const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any);
+            e->enq_bar[i] = bar ? 1 : lp ? 3 : 2;
             bars += bar; any = 1;
         }
         ep->job = 1; ep->first = first; ep->last = last;
@@ -745,7 +827,8 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         const Dsv41Launch *l = &P0->l[i];
         const Dsv41EngineKernel *k = ekern(e, l);
         if (!e->grid[0][i] || !k->code[0]) { skip += e->n_rank; continue; }   /* same on all ranks (checked) */
-        const int bar = !overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || first_pkt[0];
+        const int lp = lp_mask && !first_pkt[0] && en_lp_at(P0, e->grid[0], i, first, lp_mask);
+        const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || first_pkt[0]);
         bars += bar;
         for (int r = 0; r < e->n_rank; ++r) {
             const uint32_t g = e->grid[r][i];
@@ -755,6 +838,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
             const uint32_t blk = l->block | (l->cluster > 1 ? (uint32_t)l->cluster << 16 : 0u);
             if (first_pkt[gpu]) kfd_mgpu_enqueue_sys(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
             else if (bar) kfd_mgpu_enqueue(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
+            else if (lp) kfd_mgpu_enqueue_lamport(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
             else kfd_mgpu_enqueue_nobar(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
             first_pkt[gpu] = 0;
             ++enq;
