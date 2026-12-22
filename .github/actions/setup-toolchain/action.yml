@@ -36,6 +36,7 @@ runs:
           sudo apt-get install -y --no-install-recommends --no-upgrade "${missing[@]}"
         fi
         echo "CC=gcc-14" >> "$GITHUB_ENV"
+        echo "PLASM_CPU_MARCH=znver4" >> "$GITHUB_ENV"
 
     - name: Cache NASM
       id: nasm-cache
