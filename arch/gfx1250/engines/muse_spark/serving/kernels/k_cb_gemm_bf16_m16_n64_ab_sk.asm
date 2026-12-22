@@ -2,7 +2,7 @@
 ; serving/kernels/k_cb_gemm_bf16_m16_n64_ab_sk.asm
 ; Single-Pass Self-Reducing Atomic Split-K Small-M BF16 GEMM (gfx1250)
 ; One Wave32 owns a 16 x 64 tile, with three wave-private 11.25 KiB LDS stages
-; (34,560 B LDS, 96 VGPRs).
+; (34,560 B LDS, 192 VGPRs for 4-in-flight bit-exact split-K reduction).
 ;
 ; Eliminates the separate k_cb_reduce_splitk dispatch and AQL barrier when
 ; split_k > 1:
@@ -41,16 +41,22 @@ bits 64
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
-%macro G1250_GLOBAL_STORE_B32_DEV 4 ; vaddr, vdata, saddr, offset
-    dd (0xEE068000 | ((%3) & 0x7F))
+%macro G1250_GLOBAL_STORE_B128_DEV 4 ; vaddr, vdata, saddr, offset
+    dd (0xEE074000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
-%macro G1250_GLOBAL_LOAD_B32_DEV 4 ; vdst, vaddr, saddr, offset
-    dd (0xEE050000 | ((%3) & 0x7F))
+%macro G1250_GLOBAL_LOAD_B128_DEV 4 ; vdst, vaddr, saddr, offset
+    dd (0xEE05C000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro G1250_GLOBAL_STORE_B32_DEV 4 ; vaddr, vdata, saddr, offset
+    dd (0xEE068000 | ((%3) & 0x7F))
+    dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro G1250_GLOBAL_ATOMIC_ADD_U32_RTN_DEV 5 ; vdst, vaddr, vdata, saddr, offset
@@ -118,7 +124,23 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 64, LDS_BYTES, 96, 0, 0x80
+%macro LOAD_SLICE_B128 2 ; dst_vbase, slice_byte_off (0, 4096, 8192, 12288)
+    %assign q 0
+    %rep 8
+        G1250_GLOBAL_LOAD_B128_DEV ((%1) + 4 * q), 21, 78, ((%2) + 512 * q)
+        %assign q q+1
+    %endrep
+%endmacro
+
+%macro ADD_SLICE_32 1 ; src_vbase
+    %assign k 0
+    %rep 32
+        R4_V_ADD_F32_E32 (ACC + k), R_VSRC(ACC + k), ((%1) + k)
+        %assign k k+1
+    %endrep
+%endmacro
+
+GFX1250_KERNEL_DESC 256, 64, LDS_BYTES, 192, 0, 0x80
 times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=C_out, s[6:7]=A, s[8:9]=B, s10=M, s11=N
@@ -291,29 +313,25 @@ times (256 - 64) db 0
     R4_S_LOAD_B128       72, 0, 48                  ; s[72:73]=sk_partials, s[74:75]=tile_done
     R4_S_WAIT_KMCNT      0
 
-    ; 1. Store this K-slice's F32 partials with SCOPE_DEV into sk_partials[k_slice]
-    R4_S_MUL_I32         76, 28, 53                 ; k_slice * slice_bytes
-    R4_S_ADD_CO_U32      78, 72, 76
-    R4_S_ADD_CO_CI_U32   79, 73, R_IMM(0)           ; s[78:79] = &sk_partials[k_slice]
+    ; 1. Store this K-slice's F32 partials with SCOPE_DEV into private lane-contiguous
+    ;    [mn_wg][slice][quad 0..7][lane 0..31][4 F32] layout (4096B/slice, 8x coalesced b128 stores!).
+    ;    Reconstruct lane_id * 16 = (v2 << 8) + (v1 << 4) in v21.
+    R4_V_LSHLREV_B32_E32 20, R_IMM(8), 2            ; v20 = lane_half * 256
+    R4_V_LSHLREV_B32_E32 21, R_IMM(4), 1            ; v21 = lane_row * 16
+    R4_V_ADD_NC_U32_E32  21, R_VSRC(20), 21         ; v21 = lane_id * 16 (0..496)
 
-    R4_V_MOV_B32_E32     20, R_VSRC(10)             ; v20 = row cursor
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 13           ; v21 = byte offset cursor
-    R4_S_LSHL_B32        36, 11, R_IMM(2)           ; s36 = N * 4
-    %assign i 0
+    R4_S_LSHL_B32        76, 55, 26                 ; s76 = mn_wg * split_k
+    R4_S_LSHL_B32        76, 76, R_IMM(12)          ; s76 = mn_wg * split_k * 4096
+    R4_S_ADD_CO_U32      72, 72, 76
+    R4_S_ADD_CO_CI_U32   73, 73, R_IMM(0)           ; s[72:73] = &sk_partials[mn_wg][0]
+
+    R4_S_LSHL_B32        76, 28, R_IMM(12)          ; k_slice * 4096
+    R4_S_ADD_CO_U32      78, 72, 76
+    R4_S_ADD_CO_CI_U32   79, 73, R_IMM(0)           ; s[78:79] = &sk_partials[mn_wg][k_slice]
+    %assign q 0
     %rep 8
-        R4_V_CMP_GT_U32_E32   10, 20                ; s10 (M) > v20 (row)
-        R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
-        %assign col 0
-        %rep 4
-            G1250_GLOBAL_STORE_B32_DEV 21, (ACC + 8 * col + i), 78, (64 * col)
-            %assign col col+1
-        %endrep
-        R4_S_MOV_B32          S_EXEC_LO, 38
-        %if i < 7
-            R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
-            R4_V_ADD_NC_U32_E32 21, 36, 21
-        %endif
-        %assign i i+1
+        G1250_GLOBAL_STORE_B128_DEV 21, (ACC + 4 * q), 78, (512 * q)
+        %assign q q+1
     %endrep
     R4_S_WAIT_STORECNT   0
 
@@ -346,86 +364,85 @@ times (256 - 64) db 0
     G1250_GLOBAL_INV_DEV
     R4_S_WAIT_LOADCNT    0
 
-    ; 4. Batched deterministic 0..(split_k-1) reduction (1 wait per slice, fixed order!)
-    ; Slice 0 loads directly into ACC (v56..v87); slices 1..split_k-1 burst-load into v24..v55!
+    ; 4. Batched deterministic 0..(split_k-1) reduction (P1 b128: 4 slices = 32 loads << 63 LOADCNT,
+    ;    1 wait per 4 slices, EXACT fixed 0, 1, 2, ... F32 add order -> 100% bit-exact!)
+    ;    Staging VGPRs: slice0/s+0 -> ACC (v56..v87) or v24..v55; s+1 -> v88..v119;
+    ;                   s+2 -> v120..v151; s+3 -> v152..v183.
     R4_S_MOV_B32         77, R_IMM(0)               ; s77 = slice index s (0..split_k-1)
-.red_sl_lp:
-    R4_S_CMP_LT_U32      77, 13
-    R4_S_CBRANCH_SCC0    .store_final
+.red_sl_lp4:
+    R4_S_ADD_CO_U32      76, 77, R_IMM(4)
+    R4_S_CMP_GE_U32      13, 76                     ; split_k >= s + 4 ?
+    R4_S_CBRANCH_SCC0    .red_sl_rem
 
-    R4_S_MUL_I32         76, 77, 53
+    R4_S_LSHL_B32        76, 77, R_IMM(12)          ; s * 4096
     R4_S_ADD_CO_U32      78, 72, 76
-    R4_S_ADD_CO_CI_U32   79, 73, R_IMM(0)           ; s[78:79] = &sk_partials[s]
+    R4_S_ADD_CO_CI_U32   79, 73, R_IMM(0)           ; s[78:79] = &sk_partials[mn_wg][s]
 
     R4_S_CMP_EQ_U32      77, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .red_sl_add
+    R4_S_CBRANCH_SCC0    .red_sl4_add
 
-    ; Slice 0: issue all 32 SCOPE_DEV loads directly into ACC (v56..v87), then 1 wait!
-    R4_V_MOV_B32_E32     20, R_VSRC(10)
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 13
-    %assign i 0
-    %rep 8
-        R4_V_CMP_GT_U32_E32   10, 20
-        R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
-        %assign col 0
-        %rep 4
-            G1250_GLOBAL_LOAD_B32_DEV (ACC + 8 * col + i), 21, 78, (64 * col)
-            %assign col col+1
-        %endrep
-        R4_S_MOV_B32          S_EXEC_LO, 38
-        %if i < 7
-            R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
-            R4_V_ADD_NC_U32_E32 21, 36, 21
-        %endif
-        %assign i i+1
-    %endrep
+    ; First 4 slices (0..3): issue all 32 SCOPE_DEV b128 loads (<< 63 LOADCNT), 1 wait, add 1, 2, 3!
+    LOAD_SLICE_B128      ACC, 0
+    LOAD_SLICE_B128      88,  4096
+    LOAD_SLICE_B128      120, 8192
+    LOAD_SLICE_B128      152, 12288
     R4_S_WAIT_LOADCNT    0
-    R4_S_BRANCH          .red_sl_next
+    ADD_SLICE_32         88
+    ADD_SLICE_32         120
+    ADD_SLICE_32         152
+    R4_S_ADD_CO_U32      77, 77, R_IMM(4)
+    R4_S_BRANCH          .red_sl_lp4
 
-.red_sl_add:
-    ; Slices 1..split_k-1: issue all 32 loads into v[24..55], 1 wait, then 32 F32 adds!
-    R4_V_MOV_B32_E32     20, R_VSRC(10)
-    R4_V_LSHLREV_B32_E32 21, R_IMM(2), 13
-    %assign i 0
-    %rep 8
-        R4_V_CMP_GT_U32_E32   10, 20
-        R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
-        %assign col 0
-        %rep 4
-            G1250_GLOBAL_LOAD_B32_DEV (24 + 8 * col + i), 21, 78, (64 * col)
-            %assign col col+1
-        %endrep
-        R4_S_MOV_B32          S_EXEC_LO, 38
-        %if i < 7
-            R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
-            R4_V_ADD_NC_U32_E32 21, 36, 21
-        %endif
-        %assign i i+1
-    %endrep
+.red_sl4_add:
+    ; Subsequent 4-slice groups (4..7, 8..11, 12..15): 32 b128 loads, 1 wait, add s+0..s+3 in order!
+    LOAD_SLICE_B128      24,  0
+    LOAD_SLICE_B128      88,  4096
+    LOAD_SLICE_B128      120, 8192
+    LOAD_SLICE_B128      152, 12288
     R4_S_WAIT_LOADCNT    0
+    ADD_SLICE_32         24
+    ADD_SLICE_32         88
+    ADD_SLICE_32         120
+    ADD_SLICE_32         152
+    R4_S_ADD_CO_U32      77, 77, R_IMM(4)
+    R4_S_BRANCH          .red_sl_lp4
 
-    R4_V_MOV_B32_E32     20, R_VSRC(10)
-    %assign i 0
-    %rep 8
-        R4_V_CMP_GT_U32_E32   10, 20
-        R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
-        %assign col 0
-        %rep 4
-            %assign dst (ACC + 8 * col + i)
-            %assign tmp (24 + 8 * col + i)
-            R4_V_ADD_F32_E32  dst, R_VSRC(dst), tmp
-            %assign col col+1
-        %endrep
-        R4_S_MOV_B32          S_EXEC_LO, 38
-        %if i < 7
-            R4_V_ADD_NC_U32_E32 20, R_IMM(1), 20
-        %endif
-        %assign i i+1
-    %endrep
+.red_sl_rem:
+    ; Remainder (< 4 slices left): fast 2-in-flight path for split_k == 2, else 1-slice tail
+    R4_S_CMP_LT_U32      77, 13
+    R4_S_CBRANCH_SCC0    .store_final
+    R4_S_CMP_EQ_U32      77, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .red_sl_tail
+    R4_S_CMP_EQ_U32      13, R_IMM(2)
+    R4_S_CBRANCH_SCC0    .red_sl_tail
 
-.red_sl_next:
+    ; split_k == 2: load slices 0 and 1 in flight (16 b128 loads), 1 wait, add slice 1!
+    R4_S_MOV_B32         78, 72
+    R4_S_MOV_B32         79, 73
+    LOAD_SLICE_B128      ACC, 0
+    LOAD_SLICE_B128      88,  4096
+    R4_S_WAIT_LOADCNT    0
+    ADD_SLICE_32         88
+    R4_S_BRANCH          .store_final
+
+.red_sl_tail:
+    R4_S_CMP_LT_U32      77, 13
+    R4_S_CBRANCH_SCC0    .store_final
+    R4_S_LSHL_B32        76, 77, R_IMM(12)
+    R4_S_ADD_CO_U32      78, 72, 76
+    R4_S_ADD_CO_CI_U32   79, 73, R_IMM(0)
+    R4_S_CMP_EQ_U32      77, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .red_sl_tail_add
+    LOAD_SLICE_B128      ACC, 0
+    R4_S_WAIT_LOADCNT    0
     R4_S_ADD_CO_U32      77, 77, R_IMM(1)
-    R4_S_BRANCH          .red_sl_lp
+    R4_S_BRANCH          .red_sl_tail
+.red_sl_tail_add:
+    LOAD_SLICE_B128      24, 0
+    R4_S_WAIT_LOADCNT    0
+    ADD_SLICE_32         24
+    R4_S_ADD_CO_U32      77, 77, R_IMM(1)
+    R4_S_BRANCH          .red_sl_tail
 
 .store_final:
     R4_S_AND_B32         54, 54, R_IMM(1)

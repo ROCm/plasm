@@ -11,6 +11,76 @@
 bits 64
 %include "gfx1250_strict.inc"
 
+; One group of eight normalized values becomes one dword, low column first.
+; Scratch v40:47 = magnitudes, v48:55 = codes, v56:63 = shifted signs.
+; s29 = abs mask, s40 = .25, s41 = .75, s42 = -0x3ee00001, v11 = inverse scale.
+; FP32 magnitudes 1.25, 1.75, 2.5, 3.5, 5 have encodings 0x00400000 apart.
+; Add the bias modulo 2^32, then shift and clamp. Each tie keeps the lower
+; code. Ordered compares resolve the bottom two intervals and NaNs.
+%macro GU_PACK_FP4_8 2                    ; dst, first input VGPR (consumed)
+    %assign %%j 0
+    %rep 8
+        R4_V_MUL_F32_E32     (%2 + %%j), R_VSRC(11), (%2 + %%j)
+        %assign %%j %%j + 1
+    %endrep
+    %assign %%j 0
+    %rep 8
+        R4_V_AND_B32_E32     (40 + %%j), 29, (%2 + %%j)
+        R4_V_LSHRREV_B32_E32 (56 + %%j), R_IMM(28), (%2 + %%j)
+        %assign %%j %%j + 1
+    %endrep
+    %assign %%j 0
+    %rep 8
+        R4_V_ADD_NC_U32_E32  (48 + %%j), 42, (40 + %%j)
+        %assign %%j %%j + 1
+    %endrep
+    %assign %%j 0
+    %rep 8
+        R4_V_LSHRREV_B32_E32 (48 + %%j), R_IMM(22), (48 + %%j)
+        %assign %%j %%j + 1
+    %endrep
+    %assign %%j 0
+    %rep 8
+        ; v_med3_u32 code, 2, 7, code
+        dd (0xD6210000 | (48 + %%j))
+        dd ((R_VSRC(48 + %%j) << 18) | (R_IMM(7) << 9) | R_IMM(2))
+        %assign %%j %%j + 1
+    %endrep
+    %assign %%j 0
+    %rep 8
+        R4_V_CMP_LT_F32_E32  41, (40 + %%j)
+        R4_V_CNDMASK_B32_E32 (48 + %%j), R_IMM(1), (48 + %%j)
+        R4_V_CMP_LT_F32_E32  40, (40 + %%j)
+        R4_V_CNDMASK_B32_E32 (48 + %%j), R_IMM(0), (48 + %%j)
+        %assign %%j %%j + 1
+    %endrep
+    %assign %%j 0
+    %rep 8
+        ; v_and_or_b32 code, sign, 8, code
+        dd (0xD6570000 | (48 + %%j))
+        dd ((R_VSRC(48 + %%j) << 18) | (R_IMM(8) << 9) | R_VSRC(56 + %%j))
+        %assign %%j %%j + 1
+    %endrep
+
+    ; Combine adjacent nibbles, then bytes, then halves.
+    %assign %%width 1
+    %rep 3
+        %assign %%j 0
+        %rep (4 / %%width)
+            %if %%width == 4
+                %assign %%dest %1
+            %else
+                %assign %%dest (48 + %%j)
+            %endif
+            ; v_lshl_or_b32 dest, higher, shift, lower
+            dd (0xD6560000 | %%dest)
+            dd ((R_VSRC(48 + %%j) << 18) | (R_IMM(4 * %%width) << 9) | R_VSRC(48 + %%j + %%width))
+            %assign %%j (%%j + 2 * %%width)
+        %endrep
+        %assign %%width (%%width * 2)
+    %endrep
+%endmacro
+
 %define TDM_FLAGS           TDM_FLAG_DEFAULT
 %define TDM_SCALE_FLAGS     TDM_FLAG_DEFAULT
 %define WAVES_PER_WG        2
@@ -57,6 +127,42 @@ bits 64
 
 %define EP_RS               144
 
+; The preceding matrix stage has consumed v36:43. Run eight independent
+; SwiGLU chains in parallel while keeping each lane's FP32 operation order.
+; %1 is the first gate register. The corresponding up values start at %1 + 8.
+%macro GU_SWIGLU_8 1
+    %assign %%i 0
+    %rep 8
+        R4_V_MUL_F32_E32     (36 + %%i), 28, (%1 + %%i)
+        %assign %%i %%i + 1
+    %endrep
+    %assign %%i 0
+    %rep 8
+        R4_V_EXP_F32_E32     (36 + %%i), R_VSRC(36 + %%i)
+        %assign %%i %%i + 1
+    %endrep
+    %assign %%i 0
+    %rep 8
+        R4_V_ADD_F32_E32     (36 + %%i), R_F1, (36 + %%i)
+        %assign %%i %%i + 1
+    %endrep
+    %assign %%i 0
+    %rep 8
+        R4_V_RCP_F32_E32     (36 + %%i), R_VSRC(36 + %%i)
+        %assign %%i %%i + 1
+    %endrep
+    %assign %%i 0
+    %rep 8
+        R4_V_MUL_F32_E32     (36 + %%i), R_VSRC(%1 + %%i), (36 + %%i)
+        %assign %%i %%i + 1
+    %endrep
+    %assign %%i 0
+    %rep 8
+        R4_V_MUL_F32_E32     (%1 + %%i), R_VSRC(36 + %%i), (%1 + 8 + %%i)
+        %assign %%i %%i + 1
+    %endrep
+%endmacro
+
 ; EP2_ROWS_PASS row0 : lane l quantizes row (row0 + l) of the 32-col wave tile (if < valid_rows) from the LDS buffer at s68.
 ;   Same ops as the old per-row loop: amax via v_max_num over |x|; e = max(amax_exp,3) - 2; x * 2^(127-e); FP4 code = #thresholds < |x|
 %macro EP2_ROWS_PASS 1
@@ -80,16 +186,7 @@ bits 64
     R4_S_MOV_B32_LIT     30, 254
     R4_S_MOV_B32_LIT     40, 0x3E800000
     R4_S_MOV_B32_LIT     41, 0x3F400000
-    R4_S_MOV_B32_LIT     42, 0x3FA00000
-    R4_S_MOV_B32_LIT     43, 0x3FE00000
-    R4_S_MOV_B32_LIT     44, 0x40200000
-    R4_S_MOV_B32_LIT     45, 0x40600000
-    R4_S_MOV_B32_LIT     46, 0x40A00000
-    %assign _k 1
-    %rep 7
-    R4_V_MOV_B32_E32     (99 + _k), R_IMM(_k)
-    %assign _k _k + 1
-    %endrep
+    R4_S_MOV_B32_LIT     42, 0xC11FFFFF
     R4_V_MUL_LO_U32      20, R_VSRC(17), 25         ; row * N/2
     R4_V_MUL_LO_U32      21, R_VSRC(17), 26         ; row * N/32
     R4_S_WAIT_DSCNT      0
@@ -108,29 +205,10 @@ bits 64
     R4_V_SUB_NC_U32_E32  10, R_VSRC(10), 7
     R4_V_SUB_NC_U32_E32  11, 30, 10
     R4_V_LSHLREV_B32_E32 11, R_IMM(23), 11
-    %assign _j 0
-    %rep 32
-    R4_V_MUL_F32_E32     3, R_VSRC(11), (64 + _j)
-    R4_V_LSHRREV_B32_E32 5, R_IMM(28), 3
-    R4_V_AND_B32_E32     5, R_IMM(8), 5
-    R4_V_AND_B32_E32     4, 29, 3
-    R4_V_CMP_LT_F32_E32  40, 4
-    R4_V_CNDMASK_B32_E32 6, R_IMM(0), 100
-    %assign _k 2
-    %rep 6
-    R4_V_CMP_LT_F32_E32  (39 + _k), 4
-    R4_V_CNDMASK_B32_E32 6, R_VSRC(6), (99 + _k)
-    %assign _k _k + 1
-    %endrep
-    R4_V_OR_B32_E32      6, R_VSRC(5), 6
-%if (_j % 8) == 0
-    R4_V_MOV_B32_E32     (108 + _j / 8), R_VSRC(6)
-%else
-    R4_V_LSHLREV_B32_E32 7, R_IMM(4 * (_j % 8)), 6
-    R4_V_OR_B32_E32      (108 + _j / 8), R_VSRC(108 + _j / 8), 7
-%endif
-    %assign _j _j + 1
-    %endrep
+    GU_PACK_FP4_8        108, 64
+    GU_PACK_FP4_8        109, 72
+    GU_PACK_FP4_8        110, 80
+    GU_PACK_FP4_8        111, 88
     R4_GLOBAL_STORE_B32  20, 108, 4, 0
     R4_GLOBAL_STORE_B32  20, 109, 4, 4
     R4_GLOBAL_STORE_B32  20, 110, 4, 8
@@ -1047,390 +1125,14 @@ times (256 - 64) db 0
     CONSUME_TDM_STAGE_4  1, 0, 0
 .k_done64:
     R4_S_MOV_B32_LIT     28, 0xBFB8AA3B
-    R4_V_MUL_F32_E32     7, 28, 128
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(128), 7
-    R4_V_MUL_F32_E32     128, R_VSRC(7), 136
-    R4_V_MUL_F32_E32     7, 28, 144
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(144), 7
-    R4_V_MUL_F32_E32     144, R_VSRC(7), 152
-    R4_V_MUL_F32_E32     7, 28, 129
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(129), 7
-    R4_V_MUL_F32_E32     129, R_VSRC(7), 137
-    R4_V_MUL_F32_E32     7, 28, 145
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(145), 7
-    R4_V_MUL_F32_E32     145, R_VSRC(7), 153
-    R4_V_MUL_F32_E32     7, 28, 130
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(130), 7
-    R4_V_MUL_F32_E32     130, R_VSRC(7), 138
-    R4_V_MUL_F32_E32     7, 28, 146
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(146), 7
-    R4_V_MUL_F32_E32     146, R_VSRC(7), 154
-    R4_V_MUL_F32_E32     7, 28, 131
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(131), 7
-    R4_V_MUL_F32_E32     131, R_VSRC(7), 139
-    R4_V_MUL_F32_E32     7, 28, 147
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(147), 7
-    R4_V_MUL_F32_E32     147, R_VSRC(7), 155
-    R4_V_MUL_F32_E32     7, 28, 132
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(132), 7
-    R4_V_MUL_F32_E32     132, R_VSRC(7), 140
-    R4_V_MUL_F32_E32     7, 28, 148
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(148), 7
-    R4_V_MUL_F32_E32     148, R_VSRC(7), 156
-    R4_V_MUL_F32_E32     7, 28, 133
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(133), 7
-    R4_V_MUL_F32_E32     133, R_VSRC(7), 141
-    R4_V_MUL_F32_E32     7, 28, 149
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(149), 7
-    R4_V_MUL_F32_E32     149, R_VSRC(7), 157
-    R4_V_MUL_F32_E32     7, 28, 134
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(134), 7
-    R4_V_MUL_F32_E32     134, R_VSRC(7), 142
-    R4_V_MUL_F32_E32     7, 28, 150
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(150), 7
-    R4_V_MUL_F32_E32     150, R_VSRC(7), 158
-    R4_V_MUL_F32_E32     7, 28, 135
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(135), 7
-    R4_V_MUL_F32_E32     135, R_VSRC(7), 143
-    R4_V_MUL_F32_E32     7, 28, 151
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(151), 7
-    R4_V_MUL_F32_E32     151, R_VSRC(7), 159
-    R4_V_MUL_F32_E32     7, 28, 160
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(160), 7
-    R4_V_MUL_F32_E32     160, R_VSRC(7), 168
-    R4_V_MUL_F32_E32     7, 28, 176
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(176), 7
-    R4_V_MUL_F32_E32     176, R_VSRC(7), 184
-    R4_V_MUL_F32_E32     7, 28, 161
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(161), 7
-    R4_V_MUL_F32_E32     161, R_VSRC(7), 169
-    R4_V_MUL_F32_E32     7, 28, 177
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(177), 7
-    R4_V_MUL_F32_E32     177, R_VSRC(7), 185
-    R4_V_MUL_F32_E32     7, 28, 162
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(162), 7
-    R4_V_MUL_F32_E32     162, R_VSRC(7), 170
-    R4_V_MUL_F32_E32     7, 28, 178
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(178), 7
-    R4_V_MUL_F32_E32     178, R_VSRC(7), 186
-    R4_V_MUL_F32_E32     7, 28, 163
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(163), 7
-    R4_V_MUL_F32_E32     163, R_VSRC(7), 171
-    R4_V_MUL_F32_E32     7, 28, 179
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(179), 7
-    R4_V_MUL_F32_E32     179, R_VSRC(7), 187
-    R4_V_MUL_F32_E32     7, 28, 164
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(164), 7
-    R4_V_MUL_F32_E32     164, R_VSRC(7), 172
-    R4_V_MUL_F32_E32     7, 28, 180
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(180), 7
-    R4_V_MUL_F32_E32     180, R_VSRC(7), 188
-    R4_V_MUL_F32_E32     7, 28, 165
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(165), 7
-    R4_V_MUL_F32_E32     165, R_VSRC(7), 173
-    R4_V_MUL_F32_E32     7, 28, 181
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(181), 7
-    R4_V_MUL_F32_E32     181, R_VSRC(7), 189
-    R4_V_MUL_F32_E32     7, 28, 166
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(166), 7
-    R4_V_MUL_F32_E32     166, R_VSRC(7), 174
-    R4_V_MUL_F32_E32     7, 28, 182
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(182), 7
-    R4_V_MUL_F32_E32     182, R_VSRC(7), 190
-    R4_V_MUL_F32_E32     7, 28, 167
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(167), 7
-    R4_V_MUL_F32_E32     167, R_VSRC(7), 175
-    R4_V_MUL_F32_E32     7, 28, 183
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(183), 7
-    R4_V_MUL_F32_E32     183, R_VSRC(7), 191
-    R4_V_MUL_F32_E32     7, 28, 192
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(192), 7
-    R4_V_MUL_F32_E32     192, R_VSRC(7), 200
-    R4_V_MUL_F32_E32     7, 28, 208
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(208), 7
-    R4_V_MUL_F32_E32     208, R_VSRC(7), 216
-    R4_V_MUL_F32_E32     7, 28, 193
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(193), 7
-    R4_V_MUL_F32_E32     193, R_VSRC(7), 201
-    R4_V_MUL_F32_E32     7, 28, 209
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(209), 7
-    R4_V_MUL_F32_E32     209, R_VSRC(7), 217
-    R4_V_MUL_F32_E32     7, 28, 194
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(194), 7
-    R4_V_MUL_F32_E32     194, R_VSRC(7), 202
-    R4_V_MUL_F32_E32     7, 28, 210
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(210), 7
-    R4_V_MUL_F32_E32     210, R_VSRC(7), 218
-    R4_V_MUL_F32_E32     7, 28, 195
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(195), 7
-    R4_V_MUL_F32_E32     195, R_VSRC(7), 203
-    R4_V_MUL_F32_E32     7, 28, 211
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(211), 7
-    R4_V_MUL_F32_E32     211, R_VSRC(7), 219
-    R4_V_MUL_F32_E32     7, 28, 196
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(196), 7
-    R4_V_MUL_F32_E32     196, R_VSRC(7), 204
-    R4_V_MUL_F32_E32     7, 28, 212
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(212), 7
-    R4_V_MUL_F32_E32     212, R_VSRC(7), 220
-    R4_V_MUL_F32_E32     7, 28, 197
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(197), 7
-    R4_V_MUL_F32_E32     197, R_VSRC(7), 205
-    R4_V_MUL_F32_E32     7, 28, 213
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(213), 7
-    R4_V_MUL_F32_E32     213, R_VSRC(7), 221
-    R4_V_MUL_F32_E32     7, 28, 198
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(198), 7
-    R4_V_MUL_F32_E32     198, R_VSRC(7), 206
-    R4_V_MUL_F32_E32     7, 28, 214
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(214), 7
-    R4_V_MUL_F32_E32     214, R_VSRC(7), 222
-    R4_V_MUL_F32_E32     7, 28, 199
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(199), 7
-    R4_V_MUL_F32_E32     199, R_VSRC(7), 207
-    R4_V_MUL_F32_E32     7, 28, 215
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(215), 7
-    R4_V_MUL_F32_E32     215, R_VSRC(7), 223
-    R4_V_MUL_F32_E32     7, 28, 224
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(224), 7
-    R4_V_MUL_F32_E32     224, R_VSRC(7), 232
-    R4_V_MUL_F32_E32     7, 28, 240
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(240), 7
-    R4_V_MUL_F32_E32     240, R_VSRC(7), 248
-    R4_V_MUL_F32_E32     7, 28, 225
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(225), 7
-    R4_V_MUL_F32_E32     225, R_VSRC(7), 233
-    R4_V_MUL_F32_E32     7, 28, 241
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(241), 7
-    R4_V_MUL_F32_E32     241, R_VSRC(7), 249
-    R4_V_MUL_F32_E32     7, 28, 226
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(226), 7
-    R4_V_MUL_F32_E32     226, R_VSRC(7), 234
-    R4_V_MUL_F32_E32     7, 28, 242
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(242), 7
-    R4_V_MUL_F32_E32     242, R_VSRC(7), 250
-    R4_V_MUL_F32_E32     7, 28, 227
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(227), 7
-    R4_V_MUL_F32_E32     227, R_VSRC(7), 235
-    R4_V_MUL_F32_E32     7, 28, 243
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(243), 7
-    R4_V_MUL_F32_E32     243, R_VSRC(7), 251
-    R4_V_MUL_F32_E32     7, 28, 228
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(228), 7
-    R4_V_MUL_F32_E32     228, R_VSRC(7), 236
-    R4_V_MUL_F32_E32     7, 28, 244
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(244), 7
-    R4_V_MUL_F32_E32     244, R_VSRC(7), 252
-    R4_V_MUL_F32_E32     7, 28, 229
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(229), 7
-    R4_V_MUL_F32_E32     229, R_VSRC(7), 237
-    R4_V_MUL_F32_E32     7, 28, 245
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(245), 7
-    R4_V_MUL_F32_E32     245, R_VSRC(7), 253
-    R4_V_MUL_F32_E32     7, 28, 230
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(230), 7
-    R4_V_MUL_F32_E32     230, R_VSRC(7), 238
-    R4_V_MUL_F32_E32     7, 28, 246
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(246), 7
-    R4_V_MUL_F32_E32     246, R_VSRC(7), 254
-    R4_V_MUL_F32_E32     7, 28, 231
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(231), 7
-    R4_V_MUL_F32_E32     231, R_VSRC(7), 239
-    R4_V_MUL_F32_E32     7, 28, 247
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(247), 7
-    R4_V_MUL_F32_E32     247, R_VSRC(7), 255
+    GU_SWIGLU_8          128
+    GU_SWIGLU_8          144
+    GU_SWIGLU_8          160
+    GU_SWIGLU_8          176
+    GU_SWIGLU_8          192
+    GU_SWIGLU_8          208
+    GU_SWIGLU_8          224
+    GU_SWIGLU_8          240
 
     R4_S_MOV_B32_LIT     29, (8 * EP_RS)
     R4_V_MUL_LO_U32      16, R_VSRC(2), 29
@@ -1507,23 +1209,8 @@ times (256 - 64) db 0
     ; ========================================================================
     ; In-Register SwiGLU for M0 (always) & M1 (only if valid_rows > 16!)
     R4_S_MOV_B32_LIT     28, 0xBFB8AA3B
-    %assign _i 0
-    %rep 8
-    R4_V_MUL_F32_E32     7, 28, (64 + _i)
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(64 + _i), 7
-    R4_V_MUL_F32_E32     (64 + _i), R_VSRC(7), (72 + _i)
-
-    R4_V_MUL_F32_E32     7, 28, (80 + _i)
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(80 + _i), 7
-    R4_V_MUL_F32_E32     (80 + _i), R_VSRC(7), (88 + _i)
-    %assign _i _i + 1
-    %endrep
+    GU_SWIGLU_8          64
+    GU_SWIGLU_8          80
 
     ; ---- EP2 (Agent C 12-16): row-per-lane MXFP4 quant epilogue, bit-identical math to the per-row loop ----
     ; LDS transpose buffer at s68: row stride EP_RS=144 B (bank-spread for per-lane row reads)
@@ -1543,24 +1230,8 @@ times (256 - 64) db 0
     R4_S_CMP_GE_U32      S_WTAB_OFF, R_IMM(17)
     R4_S_CBRANCH_SCC0    .m1_ep_skip
 
-    %assign _i 0
-    %rep 8
-    R4_V_MUL_F32_E32     7, 28, (96 + _i)
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(96 + _i), 7
-    R4_V_MUL_F32_E32     (96 + _i), R_VSRC(7), (104 + _i)
-
-    R4_V_MUL_F32_E32     7, 28, (112 + _i)
-    R4_V_EXP_F32_E32     7, R_VSRC(7)
-    R4_V_ADD_F32_E32     7, R_F1, 7
-    R4_V_RCP_F32_E32     7, R_VSRC(7)
-    R4_V_MUL_F32_E32     7, R_VSRC(112 + _i), 7
-    R4_V_MUL_F32_E32     (112 + _i), R_VSRC(7), (120 + _i)
-    %assign _i _i + 1
-    %endrep
-
+    GU_SWIGLU_8          96
+    GU_SWIGLU_8          112
 
     %assign _r 0
     %rep 8

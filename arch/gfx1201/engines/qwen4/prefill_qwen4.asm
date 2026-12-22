@@ -1045,8 +1045,10 @@ pf_pg_dense:
     mov r9d,r8d
     xor r8d,r8d                             ; LDS from the descriptor
     jmp pf_enq
+%endif
 
 ; pf_rowcopy(rdi = dst, rsi = src, edx = dst_stride, ecx = src_stride, r8d = n16, r10d = barrier), rows r12d
+; (also in PF_GEMV_FALLBACK builds: the DFlash2 tap capture of qwen4_prefill_chunk uses it)
 pf_rowcopy:
     PF_KA r9
     mov [r9+0x00],rdi
@@ -1062,6 +1064,7 @@ pf_rowcopy:
     mov r9d,r10d
     jmp pf_enq
 
+%ifndef PF_GEMV_FALLBACK
 ; pf_gemm MoE kernel entry by GGML type: eax = type, ecx = 0 gate/up, 1 down -> edi = PFK entry
 pf_pg_moe_kernel:
     test ecx,ecx

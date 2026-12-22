@@ -235,6 +235,16 @@ endstruc
 %define ACT_HEAD_VER_VAL    0x22D34000  ; f32[8 * 64]        (2 KiB)
 %define ACT_HEAD_VER_IDX    0x22D35000  ; u32[8 * 64]        (2 KiB)
 %define LM_W2BIT_SIZE       0x080E0000  ; 1940 * 69632 = 135,086,080 B aligned to 64 KiB
+%ifdef LMH_SCREEN
+; -DLMH_SCREEN (gfx1151 build): the MTP draft head through a 2-bit screen (lmh_screen.inc, run_draft_lmh,
+; arch/gfx1151/engines/qwen4ctx/gen_lmh.py). Region 0x22D40000..0x22D82000, above the B=8 logits and the
+; head_screen buffers.
+%define LMH_DRAFT_ROWS      65536       ; the draft head: the first 64K rows of output.weight (g_draft_output_q4)
+%define ACT_LMH_T           0x22D40000  ; float[65536] screen scores (256 KiB)
+%define ACT_LMH_CM          0x22D80000  ; float[512]   per-128-row screen maxima (2 KiB)
+%define ACT_LMH_SYNC        0x22D81000  ; u32[2]       workgroup counter (0 between launches) + threshold key
+%define LMH_K               64          ; candidates: rows >= the 64th largest per-128-row screen maximum
+%endif
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
@@ -355,6 +365,17 @@ endstruc
 %define DF_KSLOT_TOPK16_S2      0xB6000
 %define KSLOT_HEAD_PICK_4X64    0xB8000     ; 8 KiB (zero-barrier 64x4 top-256 candidate picker)
 %define KSLOT_QSA_SAMP_TOPK     0xBA000     ; 8 KiB (exact Top-512 radix logit+idx collector for sampling)
+%ifdef GFX1151_DEC
+; native gfx1151 decode kernels (-DGFX1151_DEC, set by arch/gfx1151/tools/build_qwen4.sh; needs QSA_CTX), 4 KiB slots
+%define KSLOT_DEC_ROUTER_DEDUP  0xBF000     ; router softmax/top-8 + expert dedup, one dispatch
+%define KSLOT_DEC_SLOT_SIZE     0x1000
+%endif
+%ifdef LMH_SCREEN
+; LM-head screen kernels (-DLMH_SCREEN, set by arch/gfx1151/tools/build_qwen4.sh; needs QSA_CTX; gfx1151 LLVM asm,
+; arch/gfx1151/engines/qwen4ctx/gen_lmh.py). Region 0xBC000..0xBF000.
+%define KSLOT_LMH_SCREEN_B1     0xBC000     ; 8 KiB
+%define KSLOT_LMH_PICK          0xBE000     ; 4 KiB
+%endif
 %define KSLOT_CODE_SIZE         0xC0000     ; 768 KiB code arena
 ; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
 %define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)

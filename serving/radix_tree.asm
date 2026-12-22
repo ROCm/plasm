@@ -43,6 +43,9 @@ global radix_insert
 global radix_pin_path
 global radix_unpin_path
 global radix_evict_lru
+global radix_evict_lru_ex
+global radix_hash_block
+global radix_match_walk
 global radix_swa_trim
 
 ; ============================================================================
@@ -676,6 +679,66 @@ radix_init:
     ret
 
 ; ----------------------------------------------------------------------------
+; u32 radix_match_walk(RadixTree *tree [rdi], const u32 *tokens [rsi],
+;                      u32 n_pages [edx], u32 *out_nodes [rcx])
+; Read-only walk: returns the number of leading pages present in the tree
+; with a full page (SWA liveness ignored), and writes their node ids. No
+; stats, no LRU change.
+; ----------------------------------------------------------------------------
+radix_match_walk:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; 6 pushes + 24B -> 16B aligned
+    mov     r12, rdi
+    mov     r13, rsi
+    mov     [rsp + 0x00], rcx
+    mov     [rsp + 0x08], edx
+    mov     r14d, RADIX_NULL                ; parent_idx
+    mov     r15, RADIX_FNV_OFFSET           ; parent_hash
+    xor     ebx, ebx
+.walk:
+    cmp     ebx, [rsp + 0x08]
+    jae     .wdone
+    mov     rbp, rbx
+    shl     rbp, 6
+    add     rbp, r13
+    mov     rdi, r15
+    mov     rsi, rbp
+    call    radix_hash_block
+    mov     r15, rax
+    mov     rdi, r12
+    mov     esi, r14d
+    mov     rdx, r15
+    mov     rcx, rbp
+    call    radix_hash_find
+    cmp     eax, RADIX_NULL
+    je      .wdone
+    mov     rdx, rax
+    shl     rdx, 6
+    add     rdx, [r12 + RadixTree.nodes]
+    cmp     dword [rdx + RadixNode.pid_full], RADIX_NULL
+    je      .wdone                          ; no full KV page: stop
+    mov     r14d, eax
+    mov     rcx, [rsp + 0x00]
+    mov     [rcx + rbx*4], eax
+    inc     ebx
+    jmp     .walk
+.wdone:
+    mov     eax, ebx
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
 ; u32 radix_match_prefix(RadixTree *tree [rdi], const u32 *tokens [rsi],
 ; u32 n_tokens [edx], u32 *out_full_pages [rcx],
 ; u32 *out_swa_pages [r8], u32 *out_last_node [r9])
@@ -746,10 +809,12 @@ radix_match_prefix:
     cmp     eax, RADIX_NULL
     je      .done                           ; prefix mismatch -> stop
 
-    mov     r14d, eax                       ; parent_idx = node_idx
     mov     rcx, rax
     shl     rcx, 6
     add     rcx, [r12 + RadixTree.nodes]    ; rcx = &nodes[node_idx]
+    cmp     dword [rcx + RadixNode.pid_full], RADIX_NULL
+    je      .done                           ; no full KV page -> not a hit
+    mov     r14d, eax                       ; parent_idx = node_idx
 
     ; Write out_full_pages[p] if non-NULL
     mov     rdx, [rsp + 0x00]
@@ -1002,6 +1067,21 @@ radix_insert_resume:
     mov     rax, [rsp + 0x10]
     mov     [rbp + RadixNode.last_access_step], rax
 
+    ; Full refill: a node without a full page takes the caller's page
+    cmp     dword [rbp + RadixNode.pid_full], RADIX_NULL
+    jne     .full_present
+    mov     rdx, [rsp + 0x00]
+    test    rdx, rdx
+    jz      .full_present
+    mov     esi, [rdx + rbx*4]
+    cmp     esi, RADIX_NULL
+    je      .full_present
+    mov     [rbp + RadixNode.pid_full], esi
+    mov     rdi, [r12 + RadixTree.full_pool]
+    test    rdi, rdi
+    jz      .full_present
+    call    kv_pool_retain
+.full_present:
     ; Hybrid SWA refill: if node has pid_swa == RADIX_NULL and caller provides a live swa page
     mov     rdx, [rsp + 0x08]
     test    rdx, rdx
@@ -1403,13 +1483,42 @@ radix_unpin_path:
 ; Returns eax = number of evicted nodes.
 ; ----------------------------------------------------------------------------
 radix_evict_lru:
+    xor     ecx, ecx                        ; out = NULL (no demotion)
+    xor     r8d, r8d
+    xor     r9d, r9d
+    ; fall through
+
+; ----------------------------------------------------------------------------
+; u32 radix_evict_lru_ex(RadixTree *tree [rdi], u32 need_full_pages [esi],
+;                        u32 need_swa_pages [edx], RadixDemoteRec *out [rcx],
+;                        u32 out_cap [r8d], u32 *out_n [r9])
+; Same as radix_evict_lru, but while out_n < out_cap each evicted node that
+; holds a full page writes a RadixDemoteRec {block_hash, pid_full, tok[16]}
+; and keeps its full-pool reference: the page is NOT released here. Its
+; ownership moves to the caller, which copies it to the host tier and then
+; calls kv_pool_release. Pending demoted pages count toward need_full_pages.
+; When out != NULL and the list is full, eviction stops (the caller drains
+; the records and calls again); no page is released without a record.
+; *out_n receives the number of records written (if out_n != NULL).
+; ----------------------------------------------------------------------------
+radix_evict_lru_ex:
     push    rbx
     push    rbp
     push    r12
     push    r13
     push    r14
     push    r15
-    sub     rsp, 8                          ; 6 pushes + 8B -> 16B aligned!
+    sub     rsp, 40                         ; 6 pushes + 40B -> 16B aligned
+    ; [rsp+0x00] out  [rsp+0x08] out_n ptr  [rsp+0x10] out_cap (u32)
+    ; [rsp+0x14] n written (u32)  [rsp+0x18] pending full pages (u32)
+    ; [rsp+0x1C] pending SWA pages (u32). A handed-off page counts as pending
+    ; only if the tree holds its last reference (the caller's release frees it).
+    mov     [rsp + 0x00], rcx
+    mov     [rsp + 0x08], r9
+    mov     [rsp + 0x10], r8d
+    mov     dword [rsp + 0x14], 0
+    mov     dword [rsp + 0x18], 0
+    mov     dword [rsp + 0x1C], 0
 
     mov     r12, rdi                        ; tree
     mov     r13d, esi                       ; need_full_pages
@@ -1421,10 +1530,20 @@ radix_evict_lru:
     mov     rax, [r12 + RadixTree.full_pool]
     test    rax, rax
     jz      .swa_tombstone_loop
-    cmp     [rax + KvPool.free_top], r13d
+    mov     ecx, [rax + KvPool.free_top]
+    add     ecx, [rsp + 0x18]               ; free + pending demotions
+    cmp     ecx, r13d
     jae     .swa_tombstone_loop
 
 .do_evict:
+    ; a full demote list stops the eviction: the caller drains and calls again
+    ; (releasing more pages here would drop shallow pages of a recorded branch)
+    cmp     qword [rsp + 0x00], 0
+    je      .do_evict_go
+    mov     eax, [rsp + 0x14]
+    cmp     eax, [rsp + 0x10]
+    jae     .done
+.do_evict_go:
     mov     ebx, [r12 + RadixTree.lru_tail] ; u = lru_tail
     cmp     ebx, RADIX_NULL
     je      .swa_tombstone_loop             ; no evictable unpinned leaves left
@@ -1449,13 +1568,59 @@ radix_evict_lru:
     mov     ecx, ebx
     call    radix_hash_delete
 
-    ; 3. Release pid_full
+    ; 3. Release pid_full, or hand it to the demote list
     mov     esi, [rbp + RadixNode.pid_full]
     cmp     esi, RADIX_NULL
     je      .rel_swa
     mov     rdi, [r12 + RadixTree.full_pool]
     test    rdi, rdi
     jz      .rel_swa
+    mov     rax, [rsp + 0x00]
+    test    rax, rax
+    jz      .rel_full
+    mov     ecx, [rsp + 0x14]
+    cmp     ecx, [rsp + 0x10]
+    jae     .rel_full
+    ; rec = out + n * RadixDemoteRec_size
+    imul    ecx, ecx, RadixDemoteRec_size
+    add     rax, rcx
+    mov     rdx, [rbp + RadixNode.block_hash]
+    mov     [rax + RadixDemoteRec.block_hash], rdx
+    mov     [rax + RadixDemoteRec.pid_full], esi
+    mov     rdx, [rdi + KvPool.ref_cnt]
+    cmp     word [rdx + rsi*2], 1
+    jne     .rec_full_shared
+    inc     dword [rsp + 0x18]              ; caller's release will free it
+.rec_full_shared:
+    mov     esi, [rbp + RadixNode.pid_swa]
+    mov     [rax + RadixDemoteRec.pid_swa], esi
+    cmp     esi, RADIX_NULL
+    je      .rec_tok
+    mov     rdi, [r12 + RadixTree.swa_pool]
+    test    rdi, rdi
+    jnz     .rec_swa_ref
+    mov     dword [rax + RadixDemoteRec.pid_swa], RADIX_NULL
+    jmp     .rec_tok
+.rec_swa_ref:
+    mov     rdx, [rdi + KvPool.ref_cnt]
+    cmp     word [rdx + rsi*2], 1
+    jne     .rec_tok
+    inc     dword [rsp + 0x1C]
+.rec_tok:
+    mov     rdx, rbx
+    shl     rdx, 6
+    add     rdx, [r12 + RadixTree.tok_arena]
+    xor     ecx, ecx
+.copy_demote_tok:
+    mov     rdi, [rdx + rcx*8]
+    mov     [rax + RadixDemoteRec.tok + rcx*8], rdi
+    inc     ecx
+    cmp     ecx, 8
+    jb      .copy_demote_tok
+    inc     dword [rsp + 0x14]
+    mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL   ; SWA reference handed off too
+    jmp     .rel_swa
+.rel_full:
     call    kv_pool_release
 
 .rel_swa:
@@ -1522,9 +1687,17 @@ radix_evict_lru:
     mov     rax, [r12 + RadixTree.swa_pool]
     test    rax, rax
     jz      .done
-    cmp     [rax + KvPool.free_top], r14d
+    mov     ecx, [rax + KvPool.free_top]
+    add     ecx, [rsp + 0x1C]               ; free + pending SWA demotions
+    cmp     ecx, r14d
     jae     .done
 
+    cmp     qword [rsp + 0x00], 0
+    je      .swa_go
+    mov     eax, [rsp + 0x14]
+    cmp     eax, [rsp + 0x10]
+    jae     .done                           ; demote list full: stop
+.swa_go:
     mov     ebx, [r12 + RadixTree.lru_swa_tail]
     cmp     ebx, RADIX_NULL
     je      .done
@@ -1543,12 +1716,49 @@ radix_evict_lru:
     mov     dword [rbp + RadixNode.pid_swa], RADIX_NULL
     and     dword [rbp + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
     mov     rdi, [r12 + RadixTree.swa_pool]
+    ; hand the SWA page to the caller (record with pid_full = RADIX_NULL)
+    mov     rax, [rsp + 0x00]
+    test    rax, rax
+    jz      .tomb_rel
+    mov     ecx, [rsp + 0x14]
+    cmp     ecx, [rsp + 0x10]
+    jae     .tomb_rel
+    imul    ecx, ecx, RadixDemoteRec_size
+    add     rax, rcx
+    mov     rdx, [rbp + RadixNode.block_hash]
+    mov     [rax + RadixDemoteRec.block_hash], rdx
+    mov     dword [rax + RadixDemoteRec.pid_full], RADIX_NULL
+    mov     [rax + RadixDemoteRec.pid_swa], esi
+    mov     rdx, [rdi + KvPool.ref_cnt]
+    cmp     word [rdx + rsi*2], 1
+    jne     .tomb_tok
+    inc     dword [rsp + 0x1C]              ; caller's release will free it
+.tomb_tok:
+    mov     rdx, rbx
+    shl     rdx, 6
+    add     rdx, [r12 + RadixTree.tok_arena]
+    xor     ecx, ecx
+.tomb_copy:
+    mov     rdi, [rdx + rcx*8]
+    mov     [rax + RadixDemoteRec.tok + rcx*8], rdi
+    inc     ecx
+    cmp     ecx, 8
+    jb      .tomb_copy
+    inc     dword [rsp + 0x14]
+    jmp     .swa_tombstone_loop
+.tomb_rel:
     call    kv_pool_release
     jmp     .swa_tombstone_loop
 
 .done:
+    mov     rcx, [rsp + 0x08]
+    test    rcx, rcx
+    jz      .no_out_n
+    mov     edx, [rsp + 0x14]
+    mov     [rcx], edx
+.no_out_n:
     mov     eax, r15d
-    add     rsp, 8
+    add     rsp, 40
     pop     r15
     pop     r14
     pop     r13

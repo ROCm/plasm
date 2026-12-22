@@ -37,6 +37,38 @@ default rel
 %endif
 %endif
 
+; gfx1151 (-DGFX1151_DEC): the verify step routes and deduplicates its experts in one dispatch (k_dec_router_dedup,
+; up to 4 tokens); 0 = Plasm's k_router_dedup_b8. SERVE_CB stays on k_router_dedup_b8: it lists the experts in
+; ascending order (k_dec_router_dedup: order of first appearance), which keeps a token's MoE sum the same in
+; qwen4_forward_batch4 and in the B=8 pass of qwen4_forward_cb, whichever one decodes the slot.
+%ifdef GFX1151_DEC
+%if B_VERIFY <= 4
+%ifdef SERVE_CB
+%define B4_DEC_RTR      0
+%else
+%define B4_DEC_RTR      1
+%endif
+%else
+%define B4_DEC_RTR      0
+%endif
+%else
+%define B4_DEC_RTR      0
+%endif
+
+; gfx1151 (-DPLE_B4; arch/gfx1151/tools/build_qwen4.sh also replaces k_gemv_bf16 with the gfx1151 kernel): the
+; batched BF16 GEMVs of the verify step (router, PLE key / value, QSA indexer) run on k_gemv_bf16, as the B=1
+; path does; 0 = k_gemv_bf16_b8_fast when K % 1024 == 0. SERVE_CB stays on k_gemv_bf16_b8_fast, the kernel of
+; its B=8 pass (as for B4_DEC_RTR).
+%ifdef PLE_B4
+%ifdef SERVE_CB
+%define B4_BF16_GEMV    0
+%else
+%define B4_BF16_GEMV    1
+%endif
+%else
+%define B4_BF16_GEMV    0
+%endif
+
 ; Most prompt + output tokens: one MTP verify step writes MTP_K + 1 positions from its base.
 %define Q4_MAX_TOTAL    (Q4_MAX_SEQ - MTP_K - 1)
 
@@ -71,6 +103,9 @@ extern g_mtp_hc_norm
 extern g_mtp_hc_down
 extern g_mtp_hc_up
 extern g_draft_output_q4
+%ifdef LMH_SCREEN
+extern g_lmh_screen
+%endif
 
 extern tok_init
 extern tok_encode_chat_prompt
@@ -243,6 +278,21 @@ INCBIN_K bk_qsa_attn_pf, "k_qsa_attn_pf.bin"
 INCBIN_K bk_qsa_pack_w2bit,"k_qsa_pack_w2bit.bin"
 INCBIN_K bk_qsa_samp_topk,"k_qsa_samp_topk.bin"
 %endif
+%ifdef GFX1151_DEC
+%ifndef QSA_CTX
+%error "GFX1151_DEC (native gfx1151 decode kernels) needs -DQSA_CTX"
+%endif
+; native gfx1151 decode kernels (LLVM asm, arch/gfx1151/engines/qwen4ctx/build_dec.sh)
+INCBIN_K bk_dec_router_dedup, "k_dec_router_dedup.bin"
+%endif
+%ifdef LMH_SCREEN
+%ifndef QSA_CTX
+%error "LMH_SCREEN (LM-head screen kernels) needs -DQSA_CTX"
+%endif
+; LM-head screen kernels (gfx1151 LLVM asm, arch/gfx1151/engines/qwen4ctx/build_lmh.sh)
+INCBIN_K bk_lmh_screen_b1, "k_lmh_screen_b1.bin"
+INCBIN_K bk_lmh_pick,      "k_lmh_pick.bin"
+%endif
 
 section .bss
 align 16
@@ -359,6 +409,83 @@ print_u64:
     mov r9d,(%5)
     call kfd_enqueue
 %endmacro
+
+%ifdef LMH_SCREEN
+; run_draft_lmh: the MTP draft head's argmax (first LMH_DRAFT_ROWS rows of output.weight) for the token in
+; ACT_CUR_Q8 -> KSLOT_HOST_ARGMAX[0], through the 2-bit screen (lmh_screen.inc): k_lmh_screen_b1 (screen scores,
+; threshold = LMH_K-th largest per-128-row maximum), k_lmh_pick (exact Q4_0 scores of the candidates, 256 partials),
+; k_argmax_partials. The draft only proposes tokens; the verify head (exact Q4_0) decides every output token, so a
+; screen miss can cost acceptance but never changes the generated ids. rbx = g_state; preserves rbx, r12..r15.
+run_draft_lmh:
+    ALLOC_KA r9
+    lea rax,[rbx+ACT_LMH_T]
+    mov [r9+0x00],rax
+    lea rax,[rbx+ACT_LMH_CM]
+    mov [r9+0x08],rax
+    mov rax,[g_lmh_screen]
+    mov [r9+0x10],rax
+    lea rax,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rax
+    mov dword [r9+0x20],LMH_DRAFT_ROWS
+    mov dword [r9+0x24],LMH_K
+    lea rax,[rbx+ACT_LMH_SYNC]
+    mov [r9+0x28],rax
+    mov dword [r9+0x30],((LMH_DRAFT_ROWS / 128) * 4608)   ; group stride of the screen
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_LMH_SCREEN_B1
+    mov rsi,r9
+    mov edx,LMH_DRAFT_ROWS      ; grid: M / 128 workgroups of 128
+    mov ecx,128
+    mov r8d,128
+    mov r9d,1
+    call kfd_enqueue
+
+    ALLOC_KA r9
+    lea rax,[rbx+ACT_ARGMAX_VAL]
+    mov [r9+0x00],rax
+    lea rax,[rbx+ACT_ARGMAX_IDX]
+    mov [r9+0x08],rax
+    mov rax,[g_draft_output_q4]
+    mov [r9+0x10],rax
+    lea rax,[rbx+ACT_CUR_Q8]
+    mov [r9+0x18],rax
+    lea rax,[rbx+ACT_LMH_T]
+    mov [r9+0x20],rax
+    lea rax,[rbx+ACT_LMH_CM]
+    mov [r9+0x28],rax
+    mov dword [r9+0x30],LMH_DRAFT_ROWS
+    mov dword [r9+0x34],(LMH_DRAFT_ROWS / 128)
+    lea rax,[rbx+ACT_LMH_SYNC]
+    mov [r9+0x38],rax
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_LMH_PICK
+    mov rsi,r9
+    mov edx,(256 * 32)          ; 256 workgroups of 32
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,1
+    call kfd_enqueue
+
+    mov rax,[g_arena]
+    ALLOC_KA r9
+    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_ARGMAX_VAL]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_ARGMAX_IDX]
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],256
+    mov dword [r9+0x1C],0
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_ARGMAX_PARTIALS
+    mov rsi,r9
+    mov edx,256                 ; one workgroup of 256
+    mov ecx,256
+    mov r8d,2048
+    mov r9d,1
+    call kfd_enqueue
+    ret
+%endif
 
 ; Helper: quantize FP32 vector -> Q8_1 (rdi=out_q8_1, rsi=in_f32, edx=K, r9d=barrier)
 run_quant_q8_1:
@@ -538,6 +665,7 @@ run_gemv_bf16_b4:
     mov edx,ecx
     mov rdi,[g_code_vram]
     mov rsi,r11
+%if B4_BF16_GEMV == 0
     test r8d,1023
     jnz .bf16b4_slow
     shl edx,7                   ; M * 128 (4 Wave32s, b128, K%1024==0, bit-exact w/ B=8!)
@@ -546,6 +674,7 @@ run_gemv_bf16_b4:
     mov r8d,128
     jmp kfd_enqueue
 .bf16b4_slow:
+%endif
     shl edx,5
     add rdi,KSLOT_GEMV_BF16
     mov ecx,32
@@ -580,6 +709,22 @@ run_gemv_q4_0_b4:
 .q4_chk2048:
     cmp r8d,2048
     jb .q4_slow
+%ifdef Q4GEMV_ROWS_LOG2
+    ; gfx1151 port: the gfx1151 kernel (arch/gfx1151/engines/qwen4ctx/gen_q4gemv.py) does 2^Q4GEMV_ROWS_LOG2
+    ; rows per 64-thread workgroup at K = 2048, 2^Q4GEMV_ROWS_LOG2_K4096 at K = 4096: grid = ceil(M / rows).
+    ; It handles only K = 2048 and 4096; any other K takes the k_gemv_q4_0_b4 path.
+    mov ecx,Q4GEMV_ROWS_LOG2
+    cmp r8d,2048
+    je .q4_rows
+    mov ecx,Q4GEMV_ROWS_LOG2_K4096
+    cmp r8d,4096
+    jne .q4_slow
+.q4_rows:
+    mov eax,1
+    shl eax,cl
+    lea edx,[edx+eax-1]
+    shr edx,cl
+%endif
     shl edx,6                   ; M * 64 (2 Wave32s, b128, 0 K-loop for K=2048!)
     add rdi,KSLOT_GEMV_Q4_0_B4_FAST
     mov ecx,64
@@ -2018,6 +2163,11 @@ qwen4_mtp_step:
     mov [r9+0x08],rdx
     lea rdx,[rbx+ACT_ROUTER_LOGITS]
     mov [r9+0x10],rdx
+%ifdef GFX1151_DEC
+    mov qword [r9+0x18],0       ; no dedup
+    mov dword [r9+0x30],1       ; one token
+    ENQ KSLOT_DEC_ROUTER_DEDUP, 32, 32, 0, 1
+%else
     lea rdx,[rbx+ACT_UNIQ_IDS]
     mov [r9+0x18],rdx
     lea rdx,[rbx+ACT_UNIQ_MASK]
@@ -2027,6 +2177,7 @@ qwen4_mtp_step:
     mov dword [r9+0x30],1
     mov dword [r9+0x34],0
     ENQ KSLOT_RTR_DEDUP_B8, 256, 256, 256, 1
+%endif
 
     ALLOC_KA r9
     lea rdx,[rbx+ACT_SHEXP_G]
@@ -2157,6 +2308,10 @@ qwen4_mtp_step:
     mov ecx,256
     call run_hc_mix_q5k
 
+%ifdef LMH_SCREEN
+    ; 64K draft head through its 2-bit screen + exact Q4_0 scores of the candidates (drafts only: run_draft_lmh)
+    call run_draft_lmh
+%else
     ; B3: Chunked R=128 64K Q4_0 Draft LM Head (512 WGs, 603 GB/s = 98.4% roofline!) + Stage-2 Argmax!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
@@ -2183,6 +2338,7 @@ qwen4_mtp_step:
     mov dword [r9+0x18],512
     mov dword [r9+0x1C],0
     ENQ KSLOT_ARGMAX_PARTIALS, 256, 256, 2048, 1
+%endif
 
 .mtp_sync:
     call kfd_sync
@@ -2359,6 +2515,29 @@ hc_b4_body:
     mov r10d,10240
     call run_gemv_q8_b4
 
+%ifdef HC_UP_MIX
+%if B_VERIFY != 4 || Q4_HC_DIM != 8192 || Q4_HC_LR != 256
+%error "HC_UP_MIX: the gfx1151 k_gemv_q8_b4_k256 is built for 4 tokens, hc_up 8192 x 256"
+%endif
+    ; 3+4+5. ACT_CUR / ACT_CUR_Q8 = pre_mix(ACT_XN, up_w @ Q8_1(silu(0.25 * ACT_HC_LO_INJ))) for all
+    ; B_VERIFY tokens in one dispatch: the gfx1151 k_gemv_q8_b4_k256 does k_scale_silu and k_hc_pre_mix
+    ; itself (same results bit for bit; the gate stays in LDS)
+    ALLOC_KA r9
+    mov [r9+0x08],r14           ; up_w
+    lea rdx,[rbx+ACT_HC_LO_INJ]
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],Q4_HC_DIM
+    mov dword [r9+0x1C],Q4_HC_LR
+    mov dword [r9+0x24],2048    ; lo row stride (ACT_HC_LO_INJ)
+    mov dword [r9+0x28],B_VERIFY
+    lea rdx,[rbx+ACT_XN]
+    mov [r9+0x30],rdx
+    lea rdx,[rbx+ACT_CUR]
+    mov [r9+0x38],rdx
+    lea rdx,[rbx+ACT_CUR_Q8]
+    mov [r9+0x40],rdx
+    ENQ KSLOT_GEMV_Q8_B4_K256, ((Q4_N_EMBD / 32) * 256), 256, 0, 1
+%else
     ; 3. ONE batched k_scale_silu (B_VERIFY workgroups -> ACT_LO_Q8[0..B-1]!)
     ALLOC_KA r9
     lea rdx,[rbx+ACT_LO_Q8]
@@ -2390,6 +2569,7 @@ hc_b4_body:
     lea rdx,[rbx+ACT_CUR_Q8]
     mov [r9+0x18],rdx
     ENQ KSLOT_HC_PRE_MIX, (B_VERIFY*Q4_N_EMBD), 256, 0, 1
+%endif
 
     pop r15
     pop r14
@@ -2436,8 +2616,12 @@ qwen4_forward_batch4:
     lea esi,[r13d+r14d]
     mov rdx,r14
     shl rdx,13
+%ifdef PLE_B4
+    lea rdx,[rbx+rdx+ACT_PLE_EMB] ; VRAM: the GEMVs below read it from every wave (L2-cached)
+%else
     add rdx,[g_arena]
     add rdx,KSLOT_HOST_PLE
+%endif
     call qwen4_ple_lookup
 
     inc r14d
@@ -2479,6 +2663,31 @@ qwen4_forward_batch4:
     cmp r14d,1
     jne .b4_skip_ple
 
+%ifdef PLE_B4
+    ; ple_key / ple_val for all B_VERIFY tokens: the batched BF16 GEMV reads each weight once
+    ; (32 + 8 MiB) instead of once per token; per-token arithmetic is identical to the B=1 path.
+    ; x = the PLE lookups the CPU wrote to ACT_PLE_EMB (VRAM) before this batch, not to the
+    ; uncached host arena: every wave of the GEMV reads all of x.
+    lea rdi,[rbx+ACT_PLE_KEY]
+    mov rsi,[g_ple_key]
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov ecx,Q4_HC_DIM
+    mov r8d,Q4_N_EMBD
+    mov r9d,1
+    mov eax,32768               ; y row stride (ACT_PLE_KEY)
+    mov r10d,8192               ; x row stride (ACT_PLE_EMB)
+    call run_gemv_bf16_b4
+
+    lea rdi,[rbx+ACT_PLE_VAL]
+    mov rsi,[g_ple_val]
+    lea rdx,[rbx+ACT_PLE_EMB]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_EMBD
+    xor r9d,r9d
+    mov eax,8192                ; y row stride (ACT_PLE_VAL)
+    mov r10d,8192
+    call run_gemv_bf16_b4
+%else
     lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
     mov rdx,[g_arena]
@@ -2500,6 +2709,7 @@ qwen4_forward_batch4:
     mov eax,8192
     mov r10d,8192
     call run_gemv_bf16_b4
+%endif
 
 %assign _t 0
 %rep B_VERIFY
@@ -2929,6 +3139,46 @@ qwen4_forward_batch4:
     mov r10d,8192
     call run_gemv_f32_b4
 
+%if B4_DEC_RTR
+    ; gfx1151: Shexp SwiGLU->Q8_1 + ONE-dispatch Router Top-8 + Dedup (k_dec_router_dedup) IN PARALLEL;
+    ; Shexp Down waits for both (BAR), so the deduplicated MoE Gate+Up needs no barrier of its own.
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_SHEXP_G]
+    mov [r9+0x00],rdx
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_SHEXP_U]
+    mov [r9+0x10],rdx
+    mov dword [r9+0x18],(B_VERIFY*Q4_N_FF_SHEXP)
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov [r9+0x20],rdx
+    ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 1
+
+    ALLOC_KA r9
+    lea rdx,[rbx+ACT_TOPK_IDS]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+ACT_TOPK_W]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+ACT_ROUTER_LOGITS]
+    mov [r9+0x10],rdx
+    lea rdx,[rbx+ACT_UNIQ_IDS]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+ACT_UNIQ_MASK]
+    mov [r9+0x20],rdx
+    lea rdx,[rbx+ACT_UNIQ_SLOTS]
+    mov [r9+0x28],rdx
+    mov dword [r9+0x30],B_VERIFY
+    ENQ KSLOT_DEC_ROUTER_DEDUP, (B_VERIFY*32), (B_VERIFY*32), 0, 0
+
+    lea rdi,[rbx+ACT_SHEXP_OUT]
+    mov rsi,[r15+Q4Layer.ffn_down_shexp]
+    lea rdx,[rbx+ACT_SHEXP_G_Q8]
+    mov ecx,Q4_N_EMBD
+    mov r8d,Q4_N_FF_SHEXP
+    mov r9d,1
+    mov eax,8192
+    mov r10d,640
+    call run_gemv_q4_0_b4
+%else
     ; ONE Fused Router Softmax + Sorted 64-Elem Dedup (kills 40 dispatches + 40 barriers!)
     ; + Shexp SwiGLU->Q8_1 IN PARALLEL!
     ALLOC_KA r9
@@ -2959,6 +3209,8 @@ qwen4_forward_batch4:
     mov [r9+0x20],rdx
     ENQ KSLOT_SWIGLU, (B_VERIFY*Q4_N_FF_SHEXP), 256, 0, 0
 
+%endif
+
     ; ONE Deduplicated Fused MoE Gate+Up+SwiGLU + Shexp Down IN PARALLEL!
     ALLOC_KA r9
     lea rdx,[rbx+ACT_EXP_GATE]
@@ -2981,9 +3233,11 @@ qwen4_forward_batch4:
     mov rsi,r9
     mov eax,[r15+Q4Layer.t_gate_exps]
     mov edx,(B_VERIFY * Q4_N_EXPERT_USED * Q4_N_FF_EXP * 32)
-    mov r9d,1
+    mov r9d,(1 - B4_DEC_RTR)
     call run_moe_gu_by_type
 
+    ; (B4_DEC_RTR has queued the Shexp Down above, before the MoE Gate+Up)
+%if B4_DEC_RTR == 0
     lea rdi,[rbx+ACT_SHEXP_OUT]
     mov rsi,[r15+Q4Layer.ffn_down_shexp]
     lea rdx,[rbx+ACT_SHEXP_G_Q8]
@@ -2993,6 +3247,7 @@ qwen4_forward_batch4:
     mov eax,8192
     mov r10d,640
     call run_gemv_q4_0_b4
+%endif
 
     ; Quantize ACT_EXP_GATE -> ACT_EXP_G_Q8
     lea rdi,[rbx+ACT_EXP_G_Q8]
@@ -6526,14 +6781,56 @@ _start:
     mov [g_code_vram],rax
     mov rbx,rax
 
+; LOAD_K slot, blob [, slot bytes = 4096]: copy a kernel blob into its code slot and record the slot for
+; KSLOT_CHECK.
+%assign KS_N 0
 %macro LOAD_K 2-3 4096
     %if %2_SZ > %3
         %error "kernel binary exceeds its KSLOT size"
     %endif
+%assign KS_AT%[KS_N] (%1)
+%xdefine KS_BLOB%[KS_N] %2
+%assign KS_N KS_N + 1
     lea rdi,[rbx+%1]
     lea rsi,[%2]
     mov ecx,%2_SZ
     rep movsb
+%endmacro
+
+; KSLOT_CHECK, after the last LOAD_K: a code slot ends where the next loaded slot (or the code arena) starts.
+; Two blobs loaded at the same offset stop the assembly with %error. A blob larger than its slot stops it
+; with "label `bk_..._SZ' inconsistently redefined": KS_FIT redefines bk_..._SZ as its size, plus 1 if the
+; blob does not fit, so the check names the blob and adds no symbol and no byte.
+%macro KS_FIT 3                 ; blob, slot, slot end
+[warning push]
+[warning -label-redef]
+%1_SZ equ (%1_end - %1) + ((%1_end - %1) > ((%3) - (%2)))
+[warning pop]
+%endmacro
+%macro KSLOT_CHECK 0
+%assign %%i 0
+%rep KS_N
+%assign %%end KSLOT_CODE_SIZE
+%assign %%j 0
+%rep KS_N
+%if %%j != %%i && KS_AT%[%%j] == KS_AT%[%%i]
+%if %%j > %%i
+%defstr %%a KS_BLOB%[%%i]
+%defstr %%b KS_BLOB%[%%j]
+%error code slot conflict: %%a and %%b both load at %hex(KS_AT%[%%i])
+%endif
+%elif KS_AT%[%%j] > KS_AT%[%%i] && KS_AT%[%%j] < %%end
+%assign %%end KS_AT%[%%j]
+%endif
+%assign %%j %%j + 1
+%endrep
+%if KS_AT%[%%i] >= KSLOT_CODE_SIZE
+%defstr %%a KS_BLOB%[%%i]
+%error %%a loads at %hex(KS_AT%[%%i]), outside the code arena (KSLOT_CODE_SIZE %hex(KSLOT_CODE_SIZE))
+%endif
+    KS_FIT KS_BLOB%[%%i], KS_AT%[%%i], %%end
+%assign %%i %%i + 1
+%endrep
 %endmacro
 
     LOAD_K KSLOT_GEMV_Q8,      bk_gemv_q8
@@ -6637,8 +6934,13 @@ _start:
     LOAD_K KSLOT_HEAD_PICK_4X64,   bk_head_pick_4x64,   8192
 
 %ifdef QSA_CTX
-; QSA blobs: each must fit its 8 KiB slot (checked at load: fatal 0xE043)
+; QSA blobs: each must fit its 8 KiB slot (checked at load: fatal 0xE043; KSLOT_CHECK also checks the map
+; at assembly time). Same instructions as before KSLOT_CHECK, so the QSA_CTX builds of other targets
+; (gfx1100) keep their bytes.
 %macro LOAD_QSA 2
+%assign KS_AT%[KS_N] (%1)
+%xdefine KS_BLOB%[KS_N] %2
+%assign KS_N KS_N + 1
     mov ecx,%2_SZ
     cmp ecx,KSLOT_QSA_SLOT_SIZE
     ja .e_slot
@@ -6656,6 +6958,14 @@ _start:
     LOAD_QSA KSLOT_QSA_PACK_W2BIT, bk_qsa_pack_w2bit
     LOAD_QSA KSLOT_QSA_SAMP_TOPK,  bk_qsa_samp_topk
 %endif
+%ifdef GFX1151_DEC
+    LOAD_K KSLOT_DEC_ROUTER_DEDUP, bk_dec_router_dedup, KSLOT_DEC_SLOT_SIZE
+%endif
+%ifdef LMH_SCREEN
+    LOAD_K KSLOT_LMH_SCREEN_B1, bk_lmh_screen_b1, 8192
+    LOAD_K KSLOT_LMH_PICK,      bk_lmh_pick
+%endif
+    KSLOT_CHECK
 
     ; Allocate 512 MiB VRAM state + activation + 5-slot checkpoint ring
     mov rdi,ST_TOTAL_SIZE
@@ -6687,6 +6997,13 @@ _start:
     xor eax,eax
     mov rcx,0x04000000 / 8      ; zero GDN state + GDN conv + PLE conv (first 64 MiB)
     rep stosq
+%ifdef LMH_SCREEN
+    mov rdi,[g_state]
+    add rdi,ACT_LMH_SYNC        ; screen workgroup counter starts at 0 (the last workgroup resets it)
+    xor eax,eax
+    mov ecx,8
+    rep stosd
+%endif
 
 %ifdef SERVE_CB
     ; Zero activation scratch region (ACT_RES_HC .. ACT_ARGMAX_OUT) so dummy B=4 rows are clean 0.0f
@@ -7594,6 +7911,27 @@ _start:
     syscall
 
 .e_init:
+%ifdef KFD_START_RC
+    ; gfx1151 runtime: kfd_init starts the queue and returns KFD_E_QSTART_* (-16..-18) when the start
+    ; fails (the cause is already on stderr). Exit 3 for those, the "restart me" status the serve unit
+    ; and the test scripts retry on; "QWEN4-KFD FAIL code=0xE110..E112" on stdout as for other errors.
+    lea rdx,[rax+18]
+    cmp rdx,2
+    ja .e_init_other
+    mov rdi,0xE100
+    sub rdi,rax
+    push rdi
+    lea rdi,[m_fail]
+    call kfd_print_str
+    pop rdi
+    call kfd_print_hex64
+    lea rdi,[m_nl]
+    call kfd_print_str
+    mov edi,3
+    mov eax,SYS_exit
+    syscall
+.e_init_other:
+%endif
     mov rdi,0xE100
     jmp fatal
 %ifdef SERVE_STDIN

@@ -1,31 +1,31 @@
 #!/usr/bin/env python3
-"""plasm_openai.py: OpenAI-compatible HTTP front for Plasm's persistent serve engine (qwen4_kfd built with
-build_qwen4.sh SERVE=1). Python stdlib only.
+"""plasm_openai.py: Unified OpenAI-compatible HTTP front for Plasm persistent serve engines
+(Qwen4-35B-A3B and Muse Glimmer 1.5 30B; both SERVE_STDIN and concurrent SERVE_CB).
+Python stdlib only.
 
-  plasm_openai.py --engine B/qwen4/build/qwen4_kfd --gguf SHARD1.gguf --udata unicode-data.cpp
+Model selection (--arch auto|qwen4|muse-glimmer, default auto):
+  Peeks general.architecture in --gguf:
+    - 'muse-glimmer' -> Muse Glimmer profile (GPT-4o BPE tokenizer, ATEM template, reasoning/content split)
+    - otherwise      -> Qwen4 profile (tokref.py tokenizer via --udata, Qwen4 ChatML template)
+
+Usage:
+  # Qwen4 (backwards compatible with plasm-qwen4.service):
+  plasm_openai.py --engine B/qwen4/build/qwen4_kfd --gguf SHARD1.gguf --udata unicode-data.cpp \\
                   [--host 127.0.0.1] [--port 18563] [--model-id qwen4-35b-a3b-plasm]
-  The engine inherits the environment: set PLASM_MODEL_DIR (the directory that holds qwen4-35b-a3b/).
 
-Engine wire protocol (stdin/stdout of qwen4_kfd, persistent serve build):
-  engine -> "C:<16 hex>"   once after the model load: the most tokens per request (prompt + output) = MAX_SEQ - MTP_K - 1
-  engine -> "READY"        before every request
-  front  -> u32 n_prompt, u32 max_new, n_prompt x u32 token ids (little-endian); 1 <= n_prompt,
-            1 <= max_new, n_prompt + max_new <= C. Anything else ends the engine (QWEN4-KFD FAIL code=0xE031/0xE032).
-  engine -> "T:<16 hex>"   one line per output token (greedy, MTP=3), then its stats lines, then "READY" again.
-            It stops at <|im_end|>, <|endoftext|> or the PLE EOS id (not printed) or after max_new tokens.
-  front closes stdin       the engine exits 0 at the next request boundary.
+  # Muse Glimmer 1.5 30B (auto-detected from GGUF, no --udata needed):
+  plasm_openai.py --engine build/muse_glimmer_kfd_cb --gguf Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \\
+                  --model-dir ~/plasm-work/models [--host 127.0.0.1] [--port 18565]
 
-The front renders the GGUF chat template (Qwen4, reasoning effort "off": the system line "Reasoning effort is set to
-off.", assistant turns as <think></think>content) and tokenizes it with tokref.py (a port of llama.cpp v1.1.1's
-tokenizer for this vocabulary; parse_special as llama-server does). Output ids are decoded with the GGUF vocabulary
-(byte-level BPE; control tokens give no text). One request at a time; others wait. Greedy only: sampling fields are
-accepted and ignored (temperature 0 is what the engine does).
-
-Endpoints: GET /health, GET /v1/models, POST /v1/chat/completions (stream or not), POST /v1/completions (prompt
-string, no template; stream or not). 400 when the prompt plus max_tokens does not fit the context.
+Endpoints (OpenAI-compatible, no custom routes):
+  GET  /health
+  GET  /v1/models
+  POST /v1/chat/completions   (stream or non-stream)
+  POST /v1/completions        (stream or non-stream)
 """
 
 import argparse
+import array
 import atexit
 import contextlib
 import json
@@ -43,6 +43,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TOKDIR = os.path.join(HERE, "..", "..", "..", "gfx1201", "tests", "tok")
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import muse_glimmer_profile as mgp
 
 SYSTEM_OFF = "Reasoning effort is set to off."
 
@@ -69,8 +73,8 @@ def content_text(c):
     return json.dumps(c)
 
 
-def render_chat(messages):
-    """The GGUF template (chat_template.jinja) with enable_thinking=false, no tools, add_generation_prompt."""
+def render_chat_qwen4(messages):
+    """The Qwen4 GGUF template (chat_template.jinja) with enable_thinking=false, no tools."""
     if not isinstance(messages, list) or not messages:
         raise BadRequest("messages must be a non-empty list")
     s = ["<|im_start|>system\n" + SYSTEM_OFF + "<|im_end|>\n"]
@@ -105,12 +109,12 @@ class Vocab:
         u2b = {v.decode("utf-8"): b for b, v in self.ref.b2u.items()}
         self.piece = []
         for t, ty in zip(self.ref.tokens, self.ref.ttype):
-            if ty in (1, 4, 6):  # NORMAL, USER_DEFINED (text), BYTE: byte-level text
+            if ty in (1, 4, 6):
                 try:
                     self.piece.append(bytes(u2b[ch] for ch in t.decode("utf-8")))
                 except (KeyError, UnicodeDecodeError):
                     self.piece.append(t)
-            else:  # CONTROL, UNKNOWN, UNUSED: no text (llama-server with special=false)
+            else:
                 self.piece.append(b"")
 
     def encode(self, text):
@@ -146,10 +150,27 @@ class Utf8Stream:
         return s
 
 
+class PlainTokenParser:
+    """Token-by-token UTF-8 stream decoder yielding ('', content_delta)."""
+
+    def __init__(self, vocab):
+        self.vocab = vocab
+        self.u8 = Utf8Stream()
+
+    def feed(self, tid):
+        return "", self.u8.push(self.vocab.decode([tid]))
+
+    def finish(self):
+        return "", self.u8.flush()
+
+
 class Engine:
-    def __init__(self, path, model_dir=""):
+    def __init__(self, path, model_dir="", qwen4_stats=True):
         self.path = path
         self.model_dir = model_dir
+        # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
+        # Glimmer engine uses R: lines and prints M: / F: lines that mean something else.
+        self.qwen4_stats = qwen4_stats
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
         self.map_lock = threading.Lock()
@@ -160,6 +181,8 @@ class Engine:
         self.slot_sem = None
         self.next_id = 1
         self.queues = {}
+        self.spec_stats = {}
+        self.mtp_stats = {}
         self.ready = False
         self.start()
 
@@ -187,7 +210,7 @@ class Engine:
                 self.max_slots = int(line.removeprefix("S:"), 16)
             elif line == "READY":
                 break
-            elif "FAIL" in line:
+            elif line:  # the engine's load log (stderr is merged): upload progress, warnings, KFD diagnostics
                 print("engine:", line, file=sys.stderr, flush=True)
         else:
             raise RuntimeError("engine exited during load rc=%s" % self.p.wait())
@@ -220,26 +243,49 @@ class Engine:
                             q = self.queues.get(rid)
                         if q is not None:
                             q.put(("tok", tid))
-                elif line.startswith("M:"):
+                elif self.qwen4_stats and line.startswith("M:"):
                     parts = line.split(":")
                     if len(parts) in (4, 5):
                         rid = int(parts[1], 16)
-                        self.mtp_stats[rid] = ("mtp3", int(parts[2], 16), int(parts[3], 16), 3)
-                elif line.startswith("F:"):
+                        with self.map_lock:
+                            self.mtp_stats[rid] = ("mtp3", int(parts[2], 16), int(parts[3], 16), 3)
+                elif self.qwen4_stats and line.startswith("F:"):
                     parts = line.split(":")
                     if len(parts) in (4, 5):
                         rid = int(parts[1], 16)
                         df_k = int(parts[4], 16) if len(parts) == 5 else 5
-                        self.mtp_stats[rid] = ("dflash2", int(parts[2], 16), int(parts[3], 16), df_k)
+                        with self.map_lock:
+                            self.mtp_stats[rid] = ("dflash2", int(parts[2], 16), int(parts[3], 16), df_k)
+                elif line.startswith("R:"):
+                    parts = line.split(":")
+                    if len(parts) == 5:
+                        rid = int(parts[1], 16)
+                        att = int(parts[2], 16)
+                        acc = int(parts[3], 16)
+                        dft = int(parts[4], 16)
+                        if att > 0:
+                            with self.map_lock:
+                                self.spec_stats[rid] = (att, acc, dft)
+                            print(
+                                "[spec-stats] mode=dflash2 attempts=%d accepts=%d drafted=%d" % (att, acc, dft),
+                                file=sys.stderr,
+                                flush=True,
+                            )
                 elif line.startswith("D:"):
                     parts = line.split(":")
                     if len(parts) == 3:
                         rid, cnt = int(parts[1], 16), int(parts[2], 16)
-                        mode, ms, ma, mk = self.mtp_stats.pop(rid, ("mtp3", 0, 0, 3))
                         with self.map_lock:
                             q = self.queues.pop(rid, None)
+                            spec = self.spec_stats.pop(rid, None)
+                            mode, ms, ma, mk = self.mtp_stats.pop(rid, ("mtp3", 0, 0, 3))
                         if q is not None:
-                            q.put(("end", {"decoded": cnt, "mode": mode, "steps": ms, "accepts": ma, "draft_k": mk}))
+                            end_info = {"decoded": cnt}
+                            if spec is not None:
+                                end_info["spec"] = spec
+                            elif self.qwen4_stats:
+                                end_info.update({"mode": mode, "steps": ms, "accepts": ma, "draft_k": mk})
+                            q.put(("end", end_info))
                         self.slot_sem.release()
                 elif "FAIL" in line:
                     print("engine:", line, file=sys.stderr, flush=True)
@@ -249,8 +295,12 @@ class Engine:
                 for q in self.queues.values():
                     q.put(("err", "engine exited"))
                 self.queues.clear()
-            for _ in range(max(self.max_slots, 1)):
+                self.spec_stats.clear()
+                self.mtp_stats.clear()
+            for _ in range(self.max_slots):
                 self.slot_sem.release()
+            with contextlib.suppress(Exception):
+                self.p.wait(timeout=1)
 
     def submit_cb(self, ids, max_new, sampling=None):
         if not self.ready:
@@ -279,16 +329,16 @@ class Engine:
             )
         else:
             hdr = struct.pack("<IIII", 1, rid, len(ids), max_new)
-        frame = hdr + struct.pack("<%dI" % len(ids), *ids)
+        frame = hdr + array.array("I", ids).tobytes()
         try:
             with self.stdin_lock:
                 self.p.stdin.write(frame)
                 self.p.stdin.flush()
-        except BrokenPipeError:
+        except OSError:
             with self.map_lock:
                 self.queues.pop(rid, None)
             self.slot_sem.release()
-            raise RuntimeError("engine stdin broken pipe")
+            raise RuntimeError("engine stdin write failed")
         return rid, q
 
     def cancel_cb(self, rid):
@@ -313,7 +363,7 @@ class Engine:
     def generate(self, ids, max_new):
         """Yields ('tok', id) per token, then ('end', stats dict). Caller holds self.lock."""
         try:
-            self.p.stdin.write(struct.pack("<II", len(ids), max_new) + struct.pack("<%dI" % len(ids), *ids))
+            self.p.stdin.write(struct.pack("<II", len(ids), max_new) + array.array("I", ids).tobytes())
             self.p.stdin.flush()
         except BrokenPipeError:
             self.restart()
@@ -339,6 +389,8 @@ class Engine:
                     stats["decode_ms"] = int(line.split("Decode time (ms): ")[1].split()[0])
                 if "FAIL" in line:
                     stats["fail"] = line
+                if line.startswith("KFD ") or "WARNING" in line or "FATAL" in line or "FAIL" in line:
+                    print("engine:", line, file=sys.stderr, flush=True)  # runtime diagnostics to the journal
         rc = self.p.wait()
         self.restart()
         raise RuntimeError("engine exited during a request rc=%s %s" % (rc, stats.get("fail", "")))
@@ -364,45 +416,81 @@ class Engine:
         self.start()
 
 
+def resolve_arch(arch_arg, gguf_path, model_id):
+    if arch_arg in ("qwen4", "muse-glimmer"):
+        return arch_arg
+    g_arch = mgp.detect_gguf_arch(gguf_path).lower()
+    if g_arch.startswith("muse"):
+        return "muse-glimmer"
+    if g_arch:
+        return "qwen4"
+    if model_id and "muse" in model_id.lower():
+        return "muse-glimmer"
+    return "qwen4"
+
+
 class App:
     def __init__(self, a):
         self.a = a
-        self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine, getattr(a, "model_dir", ""))
+        self.arch = resolve_arch(a.arch, a.gguf, a.model_id)
+        if not a.model_id:
+            a.model_id = "muse-glimmer-1.5-30b-plasm" if self.arch == "muse-glimmer" else "qwen4-35b-a3b-plasm"
+        if self.arch == "muse-glimmer":
+            t0 = time.monotonic()
+            self.vocab = mgp.MuseTokenizer(a.gguf)
+            print(
+                "loaded muse-glimmer vocab (%d tokens) in %.2f s" % (len(self.vocab.tokens), time.monotonic() - t0),
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            if not a.udata:
+                raise SystemExit("--udata is required when serving qwen4 models")
+            self.vocab = Vocab(a.gguf, a.udata)
+        self.eng = Engine(a.engine, getattr(a, "model_dir", ""), qwen4_stats=self.arch == "qwen4")
+
+    def make_parser(self, chat):
+        if self.arch == "muse-glimmer" and chat:
+            return mgp.AtemStreamParser(self.vocab)
+        return PlainTokenParser(self.vocab)
 
     def prepare(self, body, chat):
-        ids = None
         if chat:
-            text = render_chat(body.get("messages"))
-        else:
-            raw_p = body.get("prompt")
-            if isinstance(raw_p, list) and raw_p and all(isinstance(x, int) and not isinstance(x, bool) for x in raw_p):
-                n_vocab = len(self.vocab.piece)
-                if any(x < 0 or x >= n_vocab for x in raw_p):
-                    raise BadRequest("prompt token id out of range")
-                ids = list(raw_p)
-                text = None
+            if self.arch == "muse-glimmer":
+                effort = body.get("reasoning_effort", "xhigh")
+                text = mgp.render_muse_chat(body.get("messages"), reasoning_effort=effort, bad_req_cls=BadRequest)
             else:
-                text = raw_p
-                if isinstance(text, list) and len(text) == 1:
-                    text = text[0]
-                if not isinstance(text, str):
-                    raise BadRequest("prompt must be a string or list of token IDs")
-        if body.get("tools"):
-            raise BadRequest("tools are not supported")
-        if ids is None:
+                if body.get("tools"):
+                    raise BadRequest("tools are not supported")
+                text = render_chat_qwen4(body.get("messages"))
             ids = self.vocab.encode(text)
+        else:
+            prompt = body.get("prompt")
+            if isinstance(prompt, list) and prompt and isinstance(prompt[0], int) and not isinstance(prompt[0], bool):
+                n_vocab = len(self.vocab.piece)
+                for tok_id in prompt:
+                    if type(tok_id) is not int or tok_id < 0 or tok_id >= n_vocab:
+                        raise BadRequest("prompt token ids must be integers in [0, %d)" % n_vocab)
+                ids = prompt
+            else:
+                if isinstance(prompt, list) and len(prompt) == 1:
+                    prompt = prompt[0]
+                if not isinstance(prompt, str):
+                    raise BadRequest("prompt must be a string or list of token ids")
+                ids = self.vocab.encode(prompt)
+        stream_opts = body.get("stream_options")
+        if stream_opts is not None and not isinstance(stream_opts, dict):
+            raise BadRequest("stream_options must be an object or null")
         if not ids:
             raise BadRequest("the prompt has no tokens")
-        if len(ids) >= self.eng.max_total:
-            raise BadRequest(
-                "the prompt is %d tokens; this engine holds %d tokens per request (prompt + output)"
-                % (len(ids), self.eng.max_total)
-            )
         room = self.eng.max_total - len(ids)
-        mt = body.get("max_completion_tokens", body.get("max_tokens"))
+        if room <= 0:
+            raise BadRequest("the prompt is %d tokens; exceeds engine max_ctx %d" % (len(ids), self.eng.max_total))
+        mt = body.get("max_completion_tokens")
         if mt is None:
-            mt = room
+            mt = body.get("max_tokens")
+        if mt is None:
+            mt = min(1024, room) if self.arch == "muse-glimmer" else room
         if isinstance(mt, bool) or not isinstance(mt, int) or mt < 1:
             raise BadRequest("max_tokens must be a positive integer")
         if len(ids) + mt > self.eng.max_total:
@@ -410,55 +498,79 @@ class App:
                 "the prompt is %d tokens and max_tokens is %d; this engine holds %d tokens per request "
                 "(prompt + output)" % (len(ids), mt, self.eng.max_total)
             )
-        # Sampling parameters (canonical protocol shared with Muse Glimmer PR #103)
-        temp = body.get("temperature", 0.0)
-        if temp is None:
-            temp = 0.0
-        if isinstance(temp, bool) or not isinstance(temp, (int, float)) or not math.isfinite(temp) or temp < 0.0:
-            raise BadRequest("temperature must be a finite number >= 0")
-        temp = float(temp)
+        st_raw = body.get("stop")
+        if st_raw is None:
+            stops = []
+        elif isinstance(st_raw, str):
+            stops = [st_raw] if st_raw else []
+        elif isinstance(st_raw, list):
+            stops = []
+            for x in st_raw:
+                if not isinstance(x, str):
+                    raise BadRequest("stop entries must be strings")
+                if x:
+                    stops.append(x)
+        else:
+            raise BadRequest("stop must be a string or list of strings")
 
-        top_p = body.get("top_p", 1.0)
-        if top_p is None:
-            top_p = 1.0
+        temp_raw = body.get("temperature", 0.0)
+        if temp_raw is None:
+            temp_raw = 0.0
         if (
-            isinstance(top_p, bool)
-            or not isinstance(top_p, (int, float))
-            or not math.isfinite(top_p)
-            or top_p <= 0.0
-            or top_p > 1.0
+            isinstance(temp_raw, bool)
+            or not isinstance(temp_raw, (int, float))
+            or math.isnan(temp_raw)
+            or math.isinf(temp_raw)
+            or temp_raw < 0.0
+        ):
+            raise BadRequest("temperature must be a finite number >= 0")
+        temp = float(temp_raw)
+
+        top_p_raw = body.get("top_p", 1.0)
+        if top_p_raw is None:
+            top_p_raw = 1.0
+        if (
+            isinstance(top_p_raw, bool)
+            or not isinstance(top_p_raw, (int, float))
+            or math.isnan(top_p_raw)
+            or math.isinf(top_p_raw)
+            or top_p_raw <= 0.0
+            or top_p_raw > 1.0
         ):
             raise BadRequest("top_p must be a finite number in (0, 1]")
-        top_p = float(top_p)
+        top_p = float(top_p_raw)
 
-        top_k = body.get("top_k", 0)
-        if top_k is None:
-            top_k = 0
-        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 0:
-            raise BadRequest("top_k must be an integer >= 0")
+        top_k_raw = body.get("top_k", 0)
+        if top_k_raw is None:
+            top_k_raw = 0
+        if isinstance(top_k_raw, bool) or not isinstance(top_k_raw, int) or top_k_raw < 0 or top_k_raw > 0xFFFFFFFF:
+            raise BadRequest("top_k must be a non-negative 32-bit integer")
+        top_k = int(top_k_raw)
 
-        min_p = body.get("min_p", 0.0)
-        if min_p is None:
-            min_p = 0.0
+        min_p_raw = body.get("min_p", 0.0)
+        if min_p_raw is None:
+            min_p_raw = 0.0
         if (
-            isinstance(min_p, bool)
-            or not isinstance(min_p, (int, float))
-            or not math.isfinite(min_p)
-            or min_p < 0.0
-            or min_p >= 1.0
+            isinstance(min_p_raw, bool)
+            or not isinstance(min_p_raw, (int, float))
+            or math.isnan(min_p_raw)
+            or math.isinf(min_p_raw)
+            or min_p_raw < 0.0
+            or min_p_raw >= 1.0
         ):
             raise BadRequest("min_p must be a finite number in [0, 1)")
-        min_p = float(min_p)
+        min_p = float(min_p_raw)
 
-        seed = body.get("seed")
-        if seed is not None:
-            if isinstance(seed, bool) or not isinstance(seed, int):
-                raise BadRequest("seed must be an integer")
-            seed = seed & 0xFFFFFFFFFFFFFFFF
-        elif temp > 0.0:
-            seed = int.from_bytes(os.urandom(8), "little")
+        seed_raw = body.get("seed")
+        if seed_raw is None:
+            seed = int.from_bytes(os.urandom(8), "little") if temp > 0.0 else 0
         else:
-            seed = 0
+            if isinstance(seed_raw, bool) or not isinstance(seed_raw, int):
+                raise BadRequest("seed must be an integer or null")
+            seed = seed_raw & 0xFFFFFFFFFFFFFFFF
+
+        if temp > 0.0 and not self.eng.is_cb:
+            raise BadRequest("stochastic sampling (temperature > 0) requires a continuous-batching engine")
 
         sampling = {
             "temperature": temp,
@@ -467,24 +579,56 @@ class App:
             "min_p": min_p,
             "seed": seed,
         }
-        stop = body.get("stop") or []
-        if isinstance(stop, str):
-            stop = [stop]
-        return ids, mt, [s for s in stop if s], sampling
+        return ids, mt, stops, sampling
 
-    def run(self, ids, mt, stop, sampling=None):
-        """Yields text deltas; returns (finish_reason, n_tokens, timings) via StopIteration value."""
+    def run(self, ids, mt, stops, chat, sampling=None):
+        """Yields (reasoning_delta, content_delta); returns (finish_reason, n_tokens, timings)."""
         t0 = time.monotonic()
         t_first = None
         n = 0
-        u8 = Utf8Stream()
-        text = ""
+        parser = self.make_parser(chat)
+        max_stop = max((len(s) for s in stops), default=0)
+        c_pend = ""
         stopped = False
         closed = False
         stats = {}
+
+        def _process_token(tid, cancel_fn):
+            nonlocal c_pend, stopped
+            r_d, c_d = parser.feed(tid)
+            emit_c = ""
+            if c_d:
+                if stops:
+                    c_pend += c_d
+                    hit_idx = -1
+                    for st in stops:
+                        pos = c_pend.find(st)
+                        if pos >= 0 and (hit_idx < 0 or pos < hit_idx):
+                            hit_idx = pos
+                    if hit_idx >= 0:
+                        emit_c = c_pend[:hit_idx]
+                        c_pend = ""
+                        stopped = True
+                        if cancel_fn is not None:
+                            cancel_fn()
+                    elif len(c_pend) > max_stop - 1:
+                        cut = len(c_pend) - (max_stop - 1)
+                        emit_c = c_pend[:cut]
+                        c_pend = c_pend[cut:]
+                else:
+                    emit_c = c_d
+            return r_d, emit_c
+
         if self.eng.is_cb:
             cancel_box = [None]
             cancelled = False
+
+            def do_cancel():
+                nonlocal cancelled
+                if not cancelled and cancel_box[0] is not None:
+                    self.eng.cancel_cb(cancel_box[0])
+                    cancelled = True
+
             for kind, v in self.eng.generate_cb(ids, mt, cancel_box, sampling=sampling):
                 if kind == "end":
                     stats = v
@@ -494,29 +638,16 @@ class App:
                     t_first = time.monotonic()
                 if stopped:
                     continue
-                d = u8.push(self.vocab.decode([v]))
-                if stop and d:
-                    cut = None
-                    full = text + d
-                    for s in stop:
-                        i = full.find(s, max(0, len(text) - len(s)))
-                        if i >= 0 and (cut is None or i < cut):
-                            cut = i
-                    if cut is not None:
-                        d = full[len(text) : cut] if cut > len(text) else ""
-                        stopped = True
-                        if not cancelled and cancel_box[0] is not None:
-                            self.eng.cancel_cb(cancel_box[0])
-                            cancelled = True
-                text += d
-                if d and not closed:
+                r_d, emit_c = _process_token(v, do_cancel)
+                if (r_d or emit_c) and not closed:
                     try:
-                        yield d
+                        yield r_d, emit_c
                     except GeneratorExit:
                         closed = True
-                        if not cancelled and cancel_box[0] is not None:
-                            self.eng.cancel_cb(cancel_box[0])
-                            cancelled = True
+                        do_cancel()
+                        return None
+                if stopped:
+                    break
         else:
             with self.eng.lock:
                 for kind, v in self.eng.generate(ids, mt):
@@ -527,58 +658,68 @@ class App:
                     if t_first is None:
                         t_first = time.monotonic()
                     if stopped:
-                        continue  # drain: the engine has no cancel; keep the protocol in step
-                    d = u8.push(self.vocab.decode([v]))
-                    if stop and d:
-                        cut = None
-                        full = text + d
-                        for s in stop:
-                            i = full.find(s, max(0, len(text) - len(s)))
-                            if i >= 0 and (cut is None or i < cut):
-                                cut = i
-                        if cut is not None:
-                            d = full[len(text) : cut] if cut > len(text) else ""
-                            stopped = True
-                    text += d
-                    if d and not closed:
+                        continue
+                    r_d, emit_c = _process_token(v, None)
+                    if (r_d or emit_c) and not closed:
                         try:
-                            yield d
+                            yield r_d, emit_c
                         except GeneratorExit:
-                            closed = True  # the handler went away: drain the engine, yield nothing more
+                            closed = True
         if closed:
             return None
         if not stopped:
-            d = u8.flush()
-            if d:
-                yield d
+            r_d, c_d = parser.finish()
+            c_tail = c_pend + c_d
+            c_pend = ""
+            if stops and c_tail:
+                hit_idx = -1
+                for st in stops:
+                    pos = c_tail.find(st)
+                    if pos >= 0 and (hit_idx < 0 or pos < hit_idx):
+                        hit_idx = pos
+                if hit_idx >= 0:
+                    c_tail = c_tail[:hit_idx]
+                    stopped = True
+            if r_d or c_tail:
+                yield r_d, c_tail
         t_end = time.monotonic()
         finish = "stop" if (stopped or n < mt) else "length"
-        steps = stats.get("df_steps", 0) or stats.get("steps", 0)
         dec = stats.get("decoded", n)
-        is_df = stats.get("df_steps", 0) > 0 or stats.get("mode") == "dflash2"
-        spec_mode = "dflash2" if is_df else "mtp3"
-        draft_k = stats.get("draft_k", (stats.get("df_b", 6) - 1) if is_df else 3)
-        drafted = max(1, draft_k) * steps
-        if is_df:
-            accepts = stats.get("df_accepts", stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0))
+        spec = stats.get("spec")
+        if spec or self.arch != "qwen4":
+            # the engine's R: line (attempts, accepts, drafted; the read loop logged it), or MTP=3 step counts
+            steps = stats.get("steps", 0)
+            drafted = spec[2] if spec else 3 * steps
+            accepts = spec[1] if spec else (max(0, dec - steps) if steps else 0)
         else:
-            accepts = stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0)
-        if steps > 0:
-            print(
-                f"[spec-stats] mode={spec_mode} attempts={steps} accepts={accepts} drafted={drafted}",
-                file=sys.stderr,
-                flush=True,
-            )
+            # Qwen4: M: / F: lines of the SERVE_CB engine, or the stats lines of the SERVE_STDIN engine
+            steps = stats.get("df_steps", 0) or stats.get("steps", 0)
+            is_df = stats.get("df_steps", 0) > 0 or stats.get("mode") == "dflash2"
+            spec_mode = "dflash2" if is_df else "mtp3"
+            draft_k = stats.get("draft_k", (stats.get("df_b", 6) - 1) if is_df else 3)
+            drafted = max(1, draft_k) * steps
+            if is_df:
+                accepts = stats.get("df_accepts", stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0))
+            else:
+                accepts = stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0)
+            if steps > 0:
+                print(
+                    f"[spec-stats] mode={spec_mode} attempts={steps} accepts={accepts} drafted={drafted}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         timings = {
             "prompt_n": len(ids),
             "prompt_ms": round(1000 * ((t_first or t_end) - t0), 3),
             "predicted_n": n,
             "predicted_ms": round(1000 * (t_end - (t_first or t_end)), 3),
             "mtp_steps": steps,
-            # each verify step checks 3 drafts; it emits its first token plus the accepted drafts
+            # each verify step checks its drafts; it emits its first token plus the accepted drafts
             "draft_n": drafted,
             "draft_n_accepted": accepts,
         }
+        if spec:
+            timings["spec_attempts"] = spec[0]
         return finish, n, timings
 
 
@@ -618,7 +759,7 @@ class Handler(BaseHTTPRequestHandler):
                             "object": "model",
                             "created": int(time.time()),
                             "owned_by": "plasm",
-                            "meta": {"n_ctx": self.app.eng.max_total},
+                            "meta": {"n_ctx": self.app.eng.max_total, "arch": self.app.arch},
                         }
                     ],
                 },
@@ -632,17 +773,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.err(404, "not found")
         try:
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n) or b"{}")
+            if n < 0 or n > 64 * 1024 * 1024:
+                raise BadRequest("request body size out of bounds")
+            raw = self.rfile.read(n) if n > 0 else b"{}"
+            body = json.loads(raw.decode("utf-8"))
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
-            ids, mt, stop, sampling = self.app.prepare(body, chat)
-        except (BadRequest, ValueError) as e:
+            ids, mt, stops, sampling = self.app.prepare(body, chat)
+        except (BadRequest, ValueError, UnicodeDecodeError) as e:
             return self.err(400, str(e))
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         model = self.app.a.model_id
         obj = "chat.completion" if chat else "text_completion"
-        gen = self.app.run(ids, mt, stop, sampling=sampling)
+        gen = self.app.run(ids, mt, stops, chat, sampling=sampling)
         if body.get("stream"):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -658,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     self.wfile.write(b"data: " + json.dumps(o).encode() + b"\n\n")
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
                     alive[0] = False
 
             def chunk(delta, finish=None):
@@ -676,21 +820,30 @@ class Handler(BaseHTTPRequestHandler):
 
             if chat:
                 ev(chunk({"role": "assistant", "content": ""}))
+                if not alive[0]:
+                    return
             try:
                 while True:
-                    d = next(gen)
-                    ev(chunk({"content": d}))
+                    r_d, c_d = next(gen)
+                    delta = {}
+                    if r_d:
+                        delta["reasoning_content"] = r_d
+                    if c_d:
+                        delta["content"] = c_d
+                    if delta:
+                        ev(chunk(delta))
                     if not alive[0]:
                         gen.close()
                         return
             except StopIteration as si:
+                if si.value is None:
+                    return
                 finish, ntok, timings = si.value
             except RuntimeError as e:
                 ev({"error": {"message": str(e), "type": "server_error"}})
-                ev_done = b"data: [DONE]\n\n"
                 if alive[0]:
-                    with contextlib.suppress(BrokenPipeError, ConnectionResetError):
-                        self.wfile.write(ev_done)
+                    with contextlib.suppress(OSError):
+                        self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
                 return
             ev(chunk({}, finish))
@@ -711,23 +864,28 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 )
             if alive[0]:
-                try:
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
                     self.wfile.write(b"data: [DONE]\n\n")
                     self.wfile.flush()
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
             return
-        parts = []
+        r_parts, c_parts = [], []
         try:
             while True:
-                parts.append(next(gen))
+                r_d, c_d = next(gen)
+                if r_d:
+                    r_parts.append(r_d)
+                if c_d:
+                    c_parts.append(c_d)
         except StopIteration as si:
             finish, ntok, timings = si.value
         except RuntimeError as e:
             return self.err(500, str(e), "server_error")
-        text = "".join(parts)
+        text = "".join(c_parts)
         if chat:
-            choice = {"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": finish}
+            msg = {"role": "assistant", "content": text}
+            if r_parts:
+                msg["reasoning_content"] = "".join(r_parts)
+            choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
         self.send_json(
@@ -753,12 +911,20 @@ class PlasmHTTPServer(ThreadingHTTPServer):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", required=True)
-    ap.add_argument("--gguf", required=True, help="shard 1 of the UD-Q4_K_M GGUF (tokenizer metadata)")
-    ap.add_argument("--udata", required=True, help="llama.cpp v1.1.1 src/unicode-data.cpp (Unicode classes)")
+    ap.add_argument("--gguf", required=True, help="GGUF file with tokenizer metadata (shard 1 for sharded models)")
+    ap.add_argument(
+        "--udata", default="", help="llama.cpp src/unicode-data.cpp (required for qwen4; unused for muse-glimmer)"
+    )
+    ap.add_argument(
+        "--arch",
+        default="auto",
+        choices=("auto", "qwen4", "muse-glimmer"),
+        help="model profile (default: auto from GGUF)",
+    )
     ap.add_argument("--model-dir", default=os.environ.get("PLASM_MODEL_DIR", ""))
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=18563)
-    ap.add_argument("--model-id", default="qwen4-35b-a3b-plasm")
+    ap.add_argument("--model-id", default="", help="served model id (default: auto from arch)")
     a = ap.parse_args()
     Handler.app = App(a)
     atexit.register(Handler.app.eng.stop)
@@ -768,7 +934,11 @@ def main():
         threading.Thread(target=srv.shutdown, daemon=True).start()
 
     signal.signal(signal.SIGTERM, _on_term)
-    print("listening on %s:%d" % (a.host, a.port), file=sys.stderr, flush=True)
+    print(
+        "listening on %s:%d (arch=%s, model=%s)" % (a.host, a.port, Handler.app.arch, a.model_id),
+        file=sys.stderr,
+        flush=True,
+    )
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
