@@ -43,6 +43,12 @@ Opt-in environment variables:
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).
 - `DSV41_INDEX_STAGE=1` and `DSV41_TILE_CACHE=1`: staged index publish and the per-slot index tile cache.
+- `DSV41_SELECT_PACK=1` uses the packed 256-thread index selector for all selection rounds.
+  Unset, empty or `0` keeps the standard selector. Other values fail startup.
+  The packed build uses the same task list, order, 8,232-byte LDS and 16-byte arguments.
+  Build both with `make blobs`. A missing or mismatched packed image fails engine initialization
+  when enabled. Update its byte count and FNV-1a in `engine/dsv41_engine.c` after a reviewed rebuild.
+  The separate 512-thread wide build is unchanged.
 
 ### Lamport overlap (TP4, off by default)
 

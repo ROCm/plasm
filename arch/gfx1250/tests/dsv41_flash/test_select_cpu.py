@@ -30,6 +30,8 @@ def compile_cpu(folder):
     src=Path(__file__).resolve().with_name('select_cpu.cpp')
     lib=Path(folder)/'select.so'
     flags=['-DDSV41_SELECT_WIDE'] if WIDE else []
+    if os.environ.get('DSV41_SELECT_PACK')=='1' and not WIDE:
+        flags.append('-DDSV41_SELECT_PACK')
     subprocess.run([os.environ.get('CXX','c++'),*flags,'-std=c++17','-O2','-Wall','-Wextra','-Werror',
                     '-Wno-unknown-pragmas','-fPIC','-shared',src,'-o',lib],check=True)
     run=ct.CDLL(str(lib)).select_cpu

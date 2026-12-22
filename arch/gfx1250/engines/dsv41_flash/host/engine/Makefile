@@ -116,6 +116,14 @@ test_engine_l0_dry: test_engine_l0.c fake_kfd.c fake_kfd.h $(ENGINE)
 test_engine_l0: test_engine_l0.c $(ENGINE) ../smoke/kfd_mgpu.o
 	$(CC) $(CFLAGS) -no-pie -o $@ test_engine_l0.c dsv41_engine.c ../smoke/kfd_mgpu.o $(OBJS) -lm -lpthread
 
+test_select_pack: test_select_pack.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -o $@ test_select_pack.c fake_kfd.c $(OBJS) -lm -lpthread
+
+.PHONY: test-select-pack
+test-select-pack: test_select_pack
+	$(MAKE) -C ../.. -f Index.mk select select-pack
+	./test_select_pack
+
 $(FIX):
 	$(MAKE) -C ../smoke cases/l0_attn.bin
 

@@ -543,6 +543,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: routed DN M > %u runs k_dsv41_moe_dn_w4a8_k640_big_tile.bin (block %u, LDS %u)\n",
                 (unsigned)PL_MAX_M, PL_DN_BIG_BLOCK, PL_DN_BIG_LDS);
     }
+    const char *select_pack = getenv("DSV41_SELECT_PACK");
+    if (dsv41_engine_use_select_pack(select_pack)) {
+        fprintf(stderr, "server: DSV41_SELECT_PACK must be 0 or 1\n"); return 2;
+    }
+    if (select_pack && !strcmp(select_pack, "1"))
+        fprintf(stderr, "server: index selection uses k_dsv41_select_pack.bin\n");
     const char *amin = getenv("DSV41_ATTN_INV_MIN_M");
     if (amin && *amin) {
         char *end;

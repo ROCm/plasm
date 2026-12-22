@@ -94,6 +94,21 @@ static int g_seam_push, g_gu_tile, g_dn_tile, g_gu_bn96, g_dn_deep;
 void dsv41_engine_use_seam_push(int on) { g_seam_push = on != 0; }
 void dsv41_engine_use_gu_tile(int on) { g_gu_tile = on != 0; }
 void dsv41_engine_use_gu_bn96(int on) { g_gu_bn96 = on != 0; }
+static int g_select_pack;
+int dsv41_engine_use_select_pack(const char *value) {
+    g_select_pack = value && !strcmp(value, "1");
+    return !value || !*value || g_select_pack || !strcmp(value, "0") ? 0 : -1;
+}
+
+/* Both selectors have the same ABI. Check the reviewed image before any rank gets it.
+ * Refresh the byte count and FNV-1a when changing the packed build. */
+static int select_pack_image(const uint8_t *p, size_t n) {
+    if (n != 14696u) return 0;
+    uint64_t tag = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < n; ++i) tag = (tag ^ p[i]) * UINT64_C(1099511628211);
+    return tag == UINT64_C(0x81bdb19c0cba3115);
+}
+
 static int g_gemm_plane, g_gemm_big2d, g_gemm_m16_inreg, g_router_big_v2, g_router_v3, g_router_fast;
 void dsv41_engine_use_gemm_plane(int on) { g_gemm_plane = on != 0; }
 void dsv41_engine_use_gemm_big2d(int on) { g_gemm_big2d = on != 0; }
@@ -151,7 +166,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         const int dn_deep = var == 7;
         if (dn_deep && (!g_dn_deep || k != K_MOE_DN_SH)) continue;
         const int plane = g_gemm_plane && k >= K_GEMM_M1 && k <= K_GEMM_M6;
-        if (big2d) {
+        const int select_pack = g_select_pack && !var && k == K_SELECT;
+        if (select_pack) {
+            snprintf(name, sizeof name, "k_dsv41_select_pack.bin");
+        } else if (big2d) {
             snprintf(name, sizeof name, "k_dsv41_gemm_mxfp8_big2d.bin");
         } else if (m16_inreg) {
             snprintf(name, sizeof name, "k_dsv41_gemm_mxfp8_m16x32_inreg.bin");
@@ -179,6 +197,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             snprintf(p, sizeof p, "%s/%s", dirs[d], name);
             b = slurp(p, &n);
         }
+        if (select_pack && !b) { *why = "missing k_dsv41_select_pack.bin"; return -2; }
+        if (select_pack && !select_pack_image(b, n)) { free(b); *why = "wrong select_pack image"; return -2; }
         if (!b && big2d) { *why = "missing k_dsv41_gemm_mxfp8_big2d.bin"; return -2; }
         if (!b && m16_inreg) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_inreg.bin"; return -2; }
         if (!b && k == K_GEMM_M32) { *why = "missing k_dsv41_gemm_mxfp8_m32x64.bin"; return -2; }

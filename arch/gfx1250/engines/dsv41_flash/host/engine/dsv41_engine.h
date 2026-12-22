@@ -149,6 +149,8 @@ void dsv41_engine_use_seam_push(int on);
 void dsv41_engine_use_gu_tile(int on);
 void dsv41_engine_use_gu_bn96(int on);
 void dsv41_engine_use_dn_tile(int on);
+/* Parse DSV41_SELECT_PACK before init. Unset, empty or 0 uses the standard selector. */
+int dsv41_engine_use_select_pack(const char *value);
 /* rows up to which K_MOE_DN_SH runs the deep build (more registers, fewer waves per CU); above: the normal tiled build */
 #define EN_DN_DEEP_MAX_M 16u
 void dsv41_engine_set_dn_deep_max(uint32_t max_m);
