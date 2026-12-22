@@ -6418,7 +6418,7 @@ muse_cb_forward_816b:
     shl     ecx, 8
     mov     edi, ebx
     mov     r8d, 256
-    mov     r9d, 64
+    mov     r9d, 256
     call    kfd_mgpu_enqueue
 %else
     ; B3. MXFP4 quant of x_norm [M, 8192] -> moe_pre_q4 [M, 4096 B] + moe_pre_sc [M, 256]

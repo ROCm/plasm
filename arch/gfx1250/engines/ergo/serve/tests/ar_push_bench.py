@@ -179,7 +179,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
                         [(0x38, "ptr", f"part{g}"), (0x40, "ptr", f"cnt{g}"), (0x48, "u32", M), (0x4C, "u32", M),
                          (0x50, "u64", 0), (0x58, "u64", 0)])
             else:
-                S.stage(g, KD / "k_cb_ergo_moe_norm_scatter_y16_ergo.bin", 256, M, 64, 64,
+                S.stage(g, KD / "k_cb_ergo_moe_norm_scatter_y16_ergo.bin", 256, M, 256, 64,
                         [(0, "ptr", f"a{g}_{l}"), (8, "ptr", f"y{g}"), (16, "ptr", f"slot{g}"), (24, "ptr", f"tw{g}"),
                          (32, "ptr", f"en{g}_{l}"), (40, "ptr", f"te{g}"), (48, "u32", M), (52, "f32", 1e-12),
                          (56, "u32", 4), (60, "u32", 0)])
