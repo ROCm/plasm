@@ -42,6 +42,14 @@ MAX_BLOCK_LINES = 12
 MAX_HEADER_LINES = 40
 DENSITY_WARN_PCT = 50
 
+# A licence notice is legal text: it cannot be reworded ("substantial portions of the Software").
+LICENSE_RE = re.compile(
+    r"Permission is hereby granted|THE SOFTWARE IS PROVIDED|portions of the Software|copyright notice|"
+    r"SPDX-License-Identifier|Copyright\s*(?:\(C\)|©)|"
+    r"Licensed under the Apache",
+    re.IGNORECASE,
+)
+
 TEST_PATH_RE = re.compile(r"(^|/)tests?(/|_|\.)|(^|/)testing(/|_)|_tests?\.|(^|/)test_")
 # The same kernel ported to several arch/<gfx>/ trees carries the same header in each port.
 ARCH_RE = re.compile(r"^arch/[^/]+/")
@@ -480,7 +488,7 @@ def find_claims(block):
     """[(category, advice, line, matched text)] for every claim rule the block trips, once per
     rule. A block that cites its evidence makes no unsupported claims."""
     text = block.text
-    if CITATION_RE.search(text):
+    if CITATION_RE.search(text) or LICENSE_RE.search(text):
         return []
     found = []
     for category, advice, pattern in CLAIM_RULES:
@@ -504,6 +512,7 @@ def find_duplicates(blocks):
         and not b.header
         and len(b.terms) >= SHARED_TERMS_THRESHOLD
         and not TEST_PATH_RE.search(b.path)
+        and not LICENSE_RE.search(b.text)
         and not re.search(r"\bsee\s+\S", b.text, re.IGNORECASE)
     ]
     groups = []  # [members, terms common to every member]

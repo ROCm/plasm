@@ -151,6 +151,13 @@ class Shape(unittest.TestCase):
         diff = "".join(diff_of(f"a/k{i}.asm", [text], start=10 * i + 1) for i in range(3))
         self.assertEqual(len(slop.find_duplicates(slop.collect(diff)[0])), 1)
 
+    def test_licence_headers_are_not_repeated_explanations(self):
+        hdr = ["; Copyright (C) 2026 Advanced Micro Devices, Inc.", "; SPDX-License-Identifier: MIT"]
+        diff = "".join(diff_of(f"a/k{i}.asm", hdr, start=1) for i in range(5))
+        self.assertEqual(slop.find_duplicates(slop.collect(diff)[0]), [])
+        alone = "".join(diff_of(f"a/k{i}.asm", hdr[:1], start=1) for i in range(5))
+        self.assertEqual(slop.find_duplicates(slop.collect(alone)[0]), [])
+
     def test_arch_ports_are_one_site(self):
         text = "; prefetch superblock headers into scalar registers group"
         diff = "".join(diff_of(f"arch/gfx{g}/k.asm", [text]) for g in (1100, 1151, 1201))
