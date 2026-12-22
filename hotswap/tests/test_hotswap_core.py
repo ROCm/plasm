@@ -178,6 +178,7 @@ class Fixture:
         ctypes.c_uint64.in_dll(self.lib, "hs_mock_log_len").value = 0
         ctypes.memset(ctypes.addressof(ctypes.c_char.in_dll(self.lib, "hs_mock_ret")), 0, 16 * 8)
         ctypes.c_uint64.in_dll(self.lib, "hs_mock_corrupt").value = 0
+        ctypes.c_uint64.in_dll(self.lib, "hs_mock_scribble").value = 0
         (ctypes.c_uint64 * 3).in_dll(self.lib, "hs_mock_replace")[0] = 0
 
     def fail(self, op: str, status: int = -1):
@@ -584,9 +585,25 @@ def main() -> None:
     cpuinfo = Path("/proc/cpuinfo")
     if cpuinfo.exists():
         flags = cpuinfo.read_text().split("flags", 1)[-1].split("\n", 1)[0].split()
-        assert bool(cpu & L["HS_CPU_SHA"]) == ({"sha_ni", "ssse3", "sse4_1"} <= set(flags)), (
+        assert bool(cpu & L["HS_CPU_SHA"]) == ({"sha_ni", "ssse3", "sse4_1", "sse4_2"} <= set(flags)), (
             "hs_cpu_features disagrees with the kernel about the SHA extensions"
         )
+        assert bool(cpu & L["HS_CPU_SSE42"]) == ({"sse4_1", "sse4_2"} <= set(flags)), (
+            "hs_cpu_features disagrees with the kernel about SSE4.1 / SSE4.2"
+        )
+    # The loader needs crc32 and movntdqa: hs_init refuses a processor without them, with a status, before
+    # anything executes one. (The unit-test build can mask what hs_cpu_features reports.)
+    assert cpu & L["HS_CPU_SSE42"], "this test needs a host with SSE4.2"
+    test_cpu = ctypes.c_uint32.in_dll(lib, "hs_test_cpu")
+    for mask in (0, L["HS_CPU_SHA"]):
+        test_cpu.value = mask
+        assert lib.hs_cpu_features() == cpu & mask
+        assert Fixture(lib).init() == E["CPU"], "hs_init accepted a processor without SSE4.2"
+    test_cpu.value = L["HS_CPU_SSE42"]  # no SHA extensions: the scalar rounds, found by hs_init itself
+    plain = Fixture(lib)
+    assert plain.init() == 0 and plain.d(L["HSX_CPU"]) == L["HS_CPU_SSE42"]
+    test_cpu.value = 0xFFFFFFFF
+    assert lib.hs_cpu_features() == cpu
     sha_ways = sorted({0, cpu & L["HS_CPU_SHA"]})
     for n in (0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 1000, 4097):
         data, out = os.urandom(n), ctypes.create_string_buffer(32)
@@ -1133,7 +1150,7 @@ def main() -> None:
     golden_of = {slot: mt.entry(slot)["va"] for slot in slots}
     pool = [gen(1 + i % 3, generation=100 + i) for i in range(6)]
     published, resident, gen_of = dict(golden_of), {slot: [] for slot in slots}, {}
-    whole_copies, steps = 0, 4000
+    whole_copies, scribbled, steps = 0, 0, 4000
 
     def table_is_the_model(what):
         base = mt.active() - mt.ctx_p
@@ -1196,9 +1213,17 @@ def main() -> None:
             failing = rng.choice(("drain", "icache", "rebind"))
             before = (mt.active(), mt.q(L["HSX_EPOCH_SEQ"]))
             mt.fail(failing)
+            if failing == "rebind" and rng.random() < 0.5:
+                # a backend that fails half-way: it has overwritten the record of another slot in the table it
+                # was given. That table was never published, and nothing of it may be published later.
+                other = rng.choice([s for s in slots if s != slot])
+                ctypes.c_uint64.in_dll(lib, "hs_mock_scribble").value = other + 1
+                scribbled += 1
             assert mt.commit(slot, resident[slot][0]) == E[failing.upper()], failing
             mt.reset_mock()
             assert (mt.active(), mt.q(L["HSX_EPOCH_SEQ"])) == before, "a failed commit published"
+            if failing == "rebind":
+                assert mt.d(L["HSX_SPARE_DIFF"]) == L["HS_SPARE_UNSYNCED"], "the table of a failed rebind is kept"
         elif roll < 0.92 and resident[slot]:
             assert mt.release(resident[slot].pop()) == 0
         else:
@@ -1209,6 +1234,7 @@ def main() -> None:
         assert mt.enqueue(probe) == 0 and mt.last_record()["va"] == published[probe], (step, probe)
         if step % 7 == 0:
             assert lib.hs_sync(mt.ctx_p) == 0
+    assert scribbled > 20, f"{scribbled} failed rebinds overwrote a record"
     assert 0 < whole_copies < steps // 4, f"{whole_copies} commits copied the whole table"
     counted = {name: mt.counter(name) for name in COUNTERS}
     assert mt.stale() == 0 and counted["hs_mock_unproved"] == 0 and counted["hs_mock_overlap"] == 0, counted

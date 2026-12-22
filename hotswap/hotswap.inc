@@ -174,6 +174,7 @@
 %define HS_E_NOROOM         -30             ; command queue full and the GPU does not consume it: nothing was queued
 %define HS_E_SCRATCH        -31             ; image needs scratch memory, which the backend does not provision
 %define HS_E_MODE           -32             ; RSRC1/RSRC2 set a priority, privilege, debug, trap or exception bit
+%define HS_E_CPU            -33             ; hs_init: the host processor lacks SSE4.2 or SSE4.1 (HS_CPU_SSE42)
 
 ; --- life-cycle states ------------------------------------------------------------
 %define HS_ST_NONE          0
@@ -184,8 +185,12 @@
 %define HS_POL_REQUIRE_VERIFIED 0x1         ; refuse images without a static-gate receipt (KR_*) for their exact bytes
 %define HS_POL_REQUIRE_CODE_RO  0x2         ; refuse a context whose code regions the GPU can write
 
-; --- processor extensions the core uses when they are there (HSX_CPU, hs_cpu_features) -----
+; --- host processor (HSX_CPU, hs_cpu_features) ----------------------------------------------
+; The loader needs SSE4.2 and SSE4.1: crc32 for the image checksum, movntdqa for the read-back
+; of an installed image. hs_init refuses a processor without them (HS_E_CPU). Everything else
+; is used when it is there.
 %define HS_CPU_SHA          0x1             ; SHA-256 rounds in hardware (SHA, with SSSE3 and SSE4.1)
+%define HS_CPU_SSE42        0x2             ; SSE4.2 and SSE4.1: required
 
 ; --- barrier classes of a dispatch (same values as kfd_enqueue's barrier_flag) ---------
 %define HS_BAR_NONE         0
@@ -331,7 +336,10 @@
                                             ;   takes effect before any instruction of a later dispatch is fetched:
                                             ;   completed, or queued ahead of the next dispatch. Called on a drained
                                             ;   queue, after HSB_FLUSH_WRITES, with admission closed.
-%define HSB_REBIND          0x30            ; (rsi=old table, rdx=new table) -> status    optional
+%define HSB_REBIND          0x30            ; (rsi=old table, rdx=new table) -> status    optional. Re-record what
+                                            ;   the backend derived from an epoch. The new table is not published
+                                            ;   yet: the backend reads its launch records and does not change
+                                            ;   them. When it fails, that table is discarded as a whole.
 %define HSB_ENQUEUE         0x38            ; (rsi=&HSE, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier) -> status:
                                             ;   0 queued; < 0 nothing queued (queue full and the GPU does not consume it)
 %define HSB_SYNC            0x40            ; () -> status             kick and wait for everything queued

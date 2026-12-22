@@ -51,13 +51,15 @@ default rel
 section .bss
 global hs_mock_log, hs_mock_log_len, hs_mock_ret, hs_mock_last, hs_mock_corrupt, hs_mock_misaligned, hs_test_hook
 global hs_mock_stale, hs_mock_replace, hs_mock_overlap, hs_mock_midseq, hs_mock_loop_failures
-global hs_mock_unproved, hs_mock_marked, hs_mock_mark_ctx
+global hs_mock_unproved, hs_mock_marked, hs_mock_mark_ctx, hs_mock_scribble
 hs_mock_log:        resq MOCK_LOG_CAP * 4   ; { op, HSX_ACTIVE at the time of the call, HSE_BUNDLE_VA (enqueue), 0 }
 hs_mock_log_len:    resq 1
 hs_mock_ret:        resq 16                 ; status returned by operation n (0 = ok)
 hs_mock_last:       resq 16                 ; last dispatch: entry, kernarg, grid_x, lds, barrier; rebind old, new;
                                             ; protect va; then a copy of the launch record the dispatch was given
 hs_mock_corrupt:    resq 1                  ; if set: flush_writes flips the low bit of this byte once
+hs_mock_scribble:   resq 1                  ; if set (slot + 1): the next rebind first overwrites the launch record of
+                                            ; that slot in the table it is given (a backend that fails half-way)
 hs_mock_misaligned: resq 1                  ; bit n: operation n was called with a stack that is not 16-byte aligned
 hs_test_hook:       resq 1                  ; 0 or void hook(int point, void *ctx)
 hs_mock_stale:      resq 1                  ; dispatches of an image that was not published when it was queued
@@ -273,6 +275,15 @@ mock_rebind:
     lea r8,[hs_mock_last]
     mov [r8+40],rsi
     mov [r8+48],rdx
+    mov rax,[hs_mock_scribble]
+    test rax,rax
+    jz .kept
+    mov qword [hs_mock_scribble],0
+    dec rax
+    shl rax,HSE_SHIFT
+    not qword [rdx+HST_ENTRIES+rax+HSE_BUNDLE_VA]
+    not dword [rdx+HST_ENTRIES+rax+HSE_GENERATION]
+.kept:
     mov eax,MOCK_OP_REBIND
     xor esi,esi
     call mock_append
@@ -463,6 +474,9 @@ __SECT__
 %endmacro
 
 section .data
+global hs_test_cpu
+hs_test_cpu:        dd 0xFFFFFFFF           ; HS_CPU_* that hs_cpu_features of the unit-test build may report
+                    dd 0
 global hs_layout
 hs_layout:
     LAYOUT 'HS_SLOT_CAP', HS_SLOT_CAP
@@ -486,6 +500,7 @@ hs_layout:
     LAYOUT 'HSX_EVOLVED', HSX_EVOLVED
     LAYOUT 'HS_SPARE_UNSYNCED', HS_SPARE_UNSYNCED
     LAYOUT 'HS_CPU_SHA', HS_CPU_SHA
+    LAYOUT 'HS_CPU_SSE42', HS_CPU_SSE42
     LAYOUT 'HSX_SPARE', HSX_SPARE
     LAYOUT 'HSX_STAT_STAGES', HSX_STAT_STAGES
     LAYOUT 'HSX_STAT_COMMITS', HSX_STAT_COMMITS
@@ -648,6 +663,7 @@ hs_layout:
     LAYOUT 'HS_E_NOROOM', HS_E_NOROOM
     LAYOUT 'HS_E_SCRATCH', HS_E_SCRATCH
     LAYOUT 'HS_E_MODE', HS_E_MODE
+    LAYOUT 'HS_E_CPU', HS_E_CPU
     LAYOUT 'KD_RSRC1_DENY', KD_RSRC1_DENY
     LAYOUT 'KD_RSRC1_DENY_GFX9', KD_RSRC1_DENY_GFX9
     LAYOUT 'KD_RSRC2_DENY', KD_RSRC2_DENY

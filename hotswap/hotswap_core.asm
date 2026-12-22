@@ -147,6 +147,7 @@ global %1
 %define HS_TP_VALIDATE_SIZED 2              ; hs_validate has read and checked the sizes of the image
 %ifdef HS_TEST_HOOKS
 extern hs_test_hook
+extern hs_test_cpu                          ; u32: HS_CPU_* the unit test leaves on (hs_cpu_features)
 %macro HS_TEST_POINT 1
     push rax
     push rcx
@@ -287,15 +288,19 @@ HS_FN hs_image_crc
 HS_FN hs_cpu_features
     push rbx
     xor r8d,r8d
+    mov eax,1
+    cpuid
+    mov r9d,ecx
+    and ecx,(1 << 19) | (1 << 20)       ; SSE4.1 (movntdqa, pblendw) and SSE4.2 (crc32)
+    cmp ecx,(1 << 19) | (1 << 20)
+    jne .done
+    or r8d,HS_CPU_SSE42                 ; what the loader itself needs
+    test r9d,1 << 9                     ; SSSE3 (pshufb, palignr)
+    jz .done
     xor eax,eax
     cpuid
     cmp eax,7
     jb .done
-    mov eax,1
-    cpuid
-    and ecx,(1 << 9) | (1 << 19)        ; SSSE3 (pshufb, palignr) and SSE4.1 (pblendw)
-    cmp ecx,(1 << 9) | (1 << 19)
-    jne .done
     mov eax,7
     xor ecx,ecx
     cpuid
@@ -303,6 +308,9 @@ HS_FN hs_cpu_features
     jz .done
     or r8d,HS_CPU_SHA
 .done:
+%ifdef HS_TEST_HOOKS
+    and r8d,[hs_test_cpu]               ; unit-test build: the features the test leaves on
+%endif
     mov eax,r8d
     pop rbx
     ret
@@ -1296,6 +1304,9 @@ HS_FN hs_init
     rep stosq
     call hs_cpu_features
     mov [rbx+HSX_CPU],eax
+    test eax,HS_CPU_SSE42               ; the image checksum and the read-back use crc32 and movntdqa
+    mov rax,HS_E_CPU
+    jz .out
 
     mov rax,HS_E_ARG
     mov rdx,[r12+HSI_BACKEND]
@@ -1861,8 +1872,12 @@ HS_FN hs_commit
     mov rdx,[rbx+HSX_SPARE]
     call rax
     test rax,rax
+    jns .publish
+    ; the backend had the new table in its hands and failed: nothing of that table is relied
+    ; on again, the next commit copies the published one as a whole
+    mov dword [rbx+HSX_SPARE_DIFF],HS_SPARE_UNSYNCED
     mov rax,HS_E_REBIND
-    js .leave
+    jmp .leave
 
 .publish:
     ; 7. the swap: one atomic 64-bit store
