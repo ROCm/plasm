@@ -242,15 +242,17 @@ answers: it waits only for the dispatch that is inside the gate, that is for one
 and those are bounded (a full ring or a fence that does not arrive ends with an error after the
 backend's timeout). The cells it unpublishes are not `RETIRED` but `DRAINING`: still resident, **not
 releasable** (`HS_E_PENDING`), because packets queued before the rollback may still run them. They
-become `RETIRED` when a quiescence proof completes: the drain and cache invalidate of
-`hs_rollback_all` itself, of a later `hs_commit`, or of `hs_quiesce`. If the proof fails
+become `RETIRED` when a quiescence proof succeeds: the drain, and the cache invalidate (completed,
+or ordered ahead of the next dispatch), of `hs_rollback_all` itself, of a later `hs_commit`, or of
+`hs_quiesce`. If the proof fails
 (`HS_E_DRAIN`, `HS_E_ICACHE`), the golden table is published and the cells stay `DRAINING`. A backend
 with baked streams is asked to re-record them for the golden table before admission reopens;
 `HS_E_REBIND` then means the rollback stands and the queue was proved idle, but the streams were not
 re-recorded.
 
-**Rule for reclamation: a cell becomes releasable only through a completed drain and cache
-invalidate that ran with admission closed.**
+**Rule for reclamation: a cell becomes releasable only through a completed drain and a cache
+invalidate that is in effect for the next dispatch (completed, or ordered ahead of it), both with
+admission closed.**
 
 `hs_entry` returns a pointer into the published table; it is for the control thread, which is the
 only writer of tables. A backend operation must not call back into the core.

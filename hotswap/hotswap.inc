@@ -164,7 +164,7 @@
 %define HS_E_READBACK       -21             ; image in GPU-visible memory differs from the verified source
 %define HS_E_BADIMAGE       -22             ; not a resident image of this slot
 %define HS_E_DRAIN          -23             ; queue did not drain
-%define HS_E_ICACHE         -24             ; cache invalidate did not complete
+%define HS_E_ICACHE         -24             ; cache invalidate is not in effect for the next dispatch
 %define HS_E_REBIND         -25             ; backend could not re-record its baked streams (hs_commit: nothing was
                                             ; published; hs_rollback_all: the golden table is published)
 %define HS_E_EMPTY          -26             ; slot has no image
@@ -344,7 +344,7 @@
                                             ;   hs_rollback_all calls it AFTER the golden table (rdx) was
                                             ;   published: when it fails, the golden table stays published, and
                                             ;   the call returns HS_E_REBIND if the drain and the cache
-                                            ;   invalidate behind it completed (HS_E_DRAIN or HS_E_ICACHE if
+                                            ;   invalidate behind it succeeded (HS_E_DRAIN or HS_E_ICACHE if
                                             ;   one of them failed as well: those come first).
 %define HSB_ENQUEUE         0x38            ; (rsi=&HSE, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier) -> status:
                                             ;   0 queued; < 0 nothing queued (queue full and the GPU does not consume it)

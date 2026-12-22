@@ -1968,8 +1968,9 @@ HS_FN hs_rollback
 ; so no cache can hold stale code for them and the store is safe at any time, also
 ; when the GPU does not answer; dispatches queued before it still run the previous
 ; epoch. The images it unpublishes become DRAINING: resident, not releasable. Then
-; the queue is drained and the caches are invalidated; only when both completed are
-; those images RETIRED. The status says whether they did (HS_E_DRAIN / HS_E_ICACHE:
+; the queue is drained and the cache invalidate is put into effect for the next
+; dispatch (completed, or ordered ahead of it); only when both succeeded are those
+; images RETIRED. The status says whether they did (HS_E_DRAIN / HS_E_ICACHE:
 ; the golden table is published, the images stay DRAINING until hs_quiesce or a
 ; later commit proves the queue idle). A backend with baked streams re-records them
 ; for the golden table before admission reopens; HS_E_REBIND: the golden table is
@@ -2066,7 +2067,7 @@ HS_FN hs_rollback_all
 ; ----------------------------------------------------------------------------
 ; hs_quiesce(rdi=ctx) -> status
 ; Proves the queue idle with admission closed (drain + cache invalidate) and, when
-; that completed, retires the images an earlier hs_rollback_all left DRAINING.
+; that succeeded, retires the images an earlier hs_rollback_all left DRAINING.
 ; Publishes nothing. HS_E_DRAIN / HS_E_ICACHE: nothing changed.
 ; ----------------------------------------------------------------------------
 HS_FN hs_quiesce
