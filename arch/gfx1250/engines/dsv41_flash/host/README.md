@@ -140,9 +140,12 @@ inbox. Only the consumer drops the queue barrier. Both AGENT fences remain.
 The first dispatch keeps its SYSTEM acquire. The kernels, slot protocol,
 timeouts and error flag are unchanged.
 
-The decimal mask selects WO_B (1) and AR_PUSH (2). Add 8 to admit TG8
+The decimal mask selects WO_B (1), AR_PUSH (2), shared MoE DN (4) and the single-launch MoE (64). Add 8 to admit TG8
 consumers. For example, 11 enables WO_B and AR_PUSH for TG1, TG2 and TG8.
-Shared DN always retains its queue barrier.
+Bit 4 needs `DSV41_MOE_DN_TILE=1` and applies to the DN that pushes itself (at most 16 rows).
+Bit 64 needs `DSV41_MONO_MOE=1`. This kernel reads B_XN and B_XQ, which the seam behind it writes. The order comes from the inbox:
+it pushes a row only after its last read of that row, and the seam stores a row only after it got it. No other pair may share a buffer.
+Use 15 for the separate MoE kernels, 79 for the single launch. Both bits are off unless set.
 Add 16 (use 27) to also start the seam behind the cluster build of WO_B (`DSV41_GEMM_C512` with bit 64, 65 to 96 rows).
 Without it that build keeps its barrier, and a step of 96 rows loses the early start of the 40 seams behind WO_B in the main layers.
 The server prints how many seams started early.

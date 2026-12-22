@@ -615,14 +615,16 @@ static void free_shadows(Dsv41Engine *e) {
     for (int r = 0; r < EN_RANKS; ++r) for (int t = 0; t < 2; ++t) { free(e->kshadow[r][t]); e->kshadow[r][t] = NULL; }
 }
 
-/* Decimal bits: WO_B 1, AR_PUSH 2. Add 8 to admit TG8 and TG4C consumers, 16 (with 1 and 8) for the cluster WO_B. */
+/* Decimal bits: WO_B 1, AR_PUSH 2, shared MoE DN 4, single-launch MoE 64. Add 8 to admit TG8 and TG4C consumers, 16 (with 1 and 8)
+ * for the cluster WO_B. */
 static int en_lp_config(Dsv41Engine *e, const char *lm, int n_gpu, int allow_missing, const char **why) {
     e->lamport_mask = 0;
     if (!lm || !*lm || !strcmp(lm, "0")) return 0;
     unsigned long mask = strtoul(lm, NULL, 10);
-    if (lm[strspn(lm, "0123456789")] || !(mask & 3) || (mask & ~27ul) || ((mask & 16) && (mask & 9) != 9) || !kfd_mgpu_enqueue_lamport ||
-        n_gpu != EN_RANKS || allow_missing || !g_seam_push) {
-        *why = "DSV41_LAMPORT_OVERLAP needs 1..3, 9..11, 25 or 27, TP4, all blobs, push seams, Lamport runtime";
+    if (lm[strspn(lm, "0123456789")] || !(mask & 71) || (mask & ~95ul) || ((mask & 16) && (mask & 9) != 9) || !kfd_mgpu_enqueue_lamport ||
+        n_gpu != EN_RANKS || allow_missing || !g_seam_push || ((mask & 4) && !g_dn_tile) || ((mask & 64) && !dsv41_moe_mono_enabled())) {
+        *why = "DSV41_LAMPORT_OVERLAP: bits 1, 2, 4, 64, with them 8, with 1 and 8 also 16. Needs TP4, all blobs, push seams, Lamport runtime, "
+               "for 4 DSV41_MOE_DN_TILE=1, for 64 DSV41_MONO_MOE=1";
         return -1;
     }
     e->lamport_mask = (unsigned)mask;
@@ -640,7 +642,7 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
     for (unsigned i = 0; i < PL_LAYERS + 4; ++i) e->code_slot[i] = (uint8_t)(i % e->code_copies);
     if (en_lp_config(e, getenv("DSV41_LAMPORT_OVERLAP"), n_gpu, allow_missing, why)) return -1;
     if (e->lamport_mask)
-        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8 / tg4c, +16 allow the cluster WO_B)\n", e->lamport_mask);
+        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, 4 shared DN, 64 single-launch MoE, +8 allow tg8 / tg4c, +16 allow the cluster WO_B)\n", e->lamport_mask);
     /* Only the in-register M1 and big2d M6 variants have the corresponding plane layout. */
     if (g_gemm_plane && (!g_gemm_m16_inreg || !g_gemm_big2d)) {
         *why = "DSV41_GEMM_PLANE=1 requires DSV41_GEMM_M16_INREG=1 and DSV41_GEMM_BIG2D=1";
@@ -806,7 +808,7 @@ int dsv41_engine_needs_barrier(const Dsv41Launch *l, uint8_t rd[B_COUNT], uint8_
 /* DSV41_LAMPORT_OVERLAP is independent of broad overlap. With it enabled,
  * the producer always has a barrier. Only its adjacent consumer can lose
  * one. All later packets wait again, including the next producer. */
-enum { LP_WO = 1, LP_AR = 2, LP_WIDE = 8, LP_CLUSTER = 16 };
+enum { LP_WO = 1, LP_AR = 2, LP_DN = 4, LP_WIDE = 8, LP_CLUSTER = 16, LP_MONO = 64 };
 _Static_assert(PL_LAMPORT_SLOTS == 3 && B_INBOX2 == B_INBOX0 + 2, "slot layout");
 _Static_assert(KC_SEAM + 32u*4u <= KC_ROUTER && KC_ROUTER + 4u <= KC_MOE &&
                KC_MOE + 80u*4u <= KC_GEMM && KC_GEMM + 160u*4u <= 4096u, "decode counter regions");
@@ -818,6 +820,21 @@ _Static_assert(KC_SEAM + 32u*4u <= KC_ROUTER && KC_ROUTER + 4u <= KC_MOE &&
 static int en_lp_cluster(const Dsv41Launch *p, unsigned mask) {
     return (mask & LP_CLUSTER) && (mask & LP_WIDE) && p->kernel == K_GEMM_C512_0 && p->cluster == 8 && p->block == PL_GEMM_C512_BLOCK &&
            p->lds == PL_GEMM_C512_LDS_32 && p->grid_wgs == 320 && p->M >= PL_GEMM_C512_WOB_MID_MIN_M && p->M <= PL_MAX_M && p->g_ks == 1;
+}
+
+/* The single-launch MoE (k_dsv41_moe_mono_m16_e384) in front of a one-token seam. Both use B_XN and B_XQ: the producer reads
+ * them, the seam writes the next sublayer's values. The inbox words order this. The producer pushes a word of row t only
+ * after all router groups have read xn (router counter of the row), after the shared gate/up groups have read xq of every row
+ * (shared counter 18 M) and after all gate/up groups of row t have read xq of row t (row counter). The seam stores row t only
+ * after it has that word from this GPU too. After a time-out the zero words break this order, but then the error word is set
+ * and the step is void. The 256 workgroups wait for each other: they are all placed before a seam workgroup, on the GPU
+ * that the producer's own barrier has emptied. */
+static int en_lp_mono(const Dsv41Launch *p, const Dsv41Launch *s) {
+    return p->kernel == K_MOE_MONO && p->layer < PL_LAYERS && p->M <= PL_MOE_MONO_MAX_M && p->cluster <= 1 &&
+           p->grid_wgs == PL_MOE_MONO_WGS && p->block == PL_MOE_MONO_BLOCK && p->lds == PL_MOE_MONO_LDS && p->wt == W_ROUTER && p->wt2 == W_MOE_GU &&
+           !p->epi && !p->zrd && p->n_rd == 2 && p->rd[0] == B_XN && p->rd[1] == B_XQ && p->n_wr == 7 && p->wr[0] == B_MOE_SYNC &&
+           p->wr[1] == B_ROUTER_PART && p->wr[2] == B_TOPK_IDS && p->wr[3] == B_TOPK_W && p->wr[4] == B_MOE_ACT &&
+           p->wr[5] == B_INBOX0 + p->lamport_slot && p->wr[6] == B_LAMPORT_ERR && dsv41_launch_seam_tg(s) == 1;
 }
 
 /* The slot is polled and rearmed at SYS scope, including the local rank.
@@ -845,6 +862,16 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
             (p->rd[0] != B_PARTIAL && p->rd[0] != B_MOE_OUT) ||
             (p->n_rd == 2 && p->rd[1] != B_SH_OUT) || p->grid_wgs != 10u*p->M) return 0;
         kind = LP_AR;
+    } else if (p->kernel == K_MOE_DN_SH) {
+        /* Its workgroups do not wait for each other. It has read B_XQ in the launch before it, not here. The error word is only
+         * set to nonzero, by both, and read after the step. */
+        if (p->epi != 3 || p->wt != W_MOE_DN || p->wt2 != W_SH8_DN || p->M > 16 ||
+            p->n_rd != 3 || p->rd[0] != B_MOE_ACT || p->rd[1] != B_TASKS || p->rd[2] != B_COUNTERS ||
+            p->n_wr != 3 || p->wr[0] != B_MOE_OUT || p->wr[1] != ib || p->wr[2] != B_LAMPORT_ERR) return 0;
+        kind = LP_DN;
+    } else if (p->kernel == K_MOE_MONO) {
+        if (!en_lp_mono(p, s)) return 0;
+        kind = LP_MONO;
     } else {
         if (!((p->kernel >= K_GEMM_M1 && p->kernel <= K_GEMM_M6) ||
               p->kernel == K_GEMM_K4 || p->kernel == K_GEMM_M32 || p->kernel == K_GEMM_K8 || en_lp_cluster(p, mask) ||
@@ -860,7 +887,8 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
         const int b = j < s->n_rd ? s->rd[j] : s->wr[j-s->n_rd];
         if (b <= B_NONE || b >= B_COUNT || b == B_COUNTERS || b == B_LAMPORT_ERR ||
             (b >= B_INBOX0 && b <= B_INBOX2)) return 0;
-        for (int k = 0; k < p->n_rd; ++k) if (p->rd[k] == b) return 0;
+        const int row_ordered = kind == LP_MONO && j >= s->n_rd && (b == B_XN || b == B_XQ);   /* see en_lp_mono */
+        for (int k = 0; k < p->n_rd; ++k) if (p->rd[k] == b && !row_ordered) return 0;
         for (int k = 0; k < p->n_wr; ++k) if (p->wr[k] == b) return 0;
     }
     return (int)kind;

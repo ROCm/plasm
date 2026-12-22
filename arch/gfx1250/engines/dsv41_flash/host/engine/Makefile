@@ -33,7 +33,7 @@ STEP_ENVS = A=1 DSV41_SPLIT_LAYER=1 DSV41_SPLIT_LAYER=2 DSV41_EARLY_KICK=40
 # DSV41_PAR: bit 4 is refused with the split at layer 1, so that combination uses 3
 PAR_ENVS = "DSV41_SPLIT_LAYER=1 DSV41_PAR=3" "DSV41_SPLIT_LAYER=2 DSV41_PAR=7" "DSV41_EARLY_KICK=40 DSV41_PAR=7" "DSV41_PAR=1" "DSV41_PAR=2" "DSV41_PAR=4"
 test_steps: test_split
-	set -e; for v in $(STEP_ENVS); do for p in B=1 "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_WORKER_SPIN_US=500 DSV41_LAMPORT_OVERLAP=11" \
+	set -e; for v in $(STEP_ENVS); do for p in B=1 "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_WORKER_SPIN_US=500 DSV41_LAMPORT_OVERLAP=11" "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_LAMPORT_OVERLAP=15" \
 	  "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_SELECT1=1 DSV41_DRAFT_LOOP=1 DSV41_CODE_COPIES=4"; do \
 	  env $$v $$p ./test_split $(LUT) $(BLOBS) > split.log 2>&1 && grep -q "^SPLIT_OK" split.log; \
 	  env $$v $$p SPLIT_STEPS=200 ./test_split_tsan $(LUT) $(BLOBS) > split_tsan.log 2>&1 && ! grep -q "data race" split_tsan.log; done; done
