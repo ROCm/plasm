@@ -90,6 +90,8 @@ typedef struct Dsv41Serve {
      * chunk runs in big mid-prefill steps (no logits, <= big rows, <= 16 runs) except the last row of a
      * prompt-final chunk, which joins the decode rows in the normal step (decode capped at SV_BUDGET) */
     uint32_t  big;
+    uint32_t ride;                   /* dsv41_serve_ride */
+    uint64_t ride_steps, ride_rows;  /* big mixed steps, and their prefill rows */
     /* verify group limits (dsv41_serve_wide_decode before init): 16 runs / SV_BUDGET rows unless raised */
     uint32_t  vruns, vrows;
     /* plain decode (dsv41_serve_plain before init): no DSpark. Every request runs as seed runs, a decoder as one
@@ -122,6 +124,11 @@ void dsv41_serve_plain(uint32_t on);
  * rows, 16 (default) <= runs <= DSV41_DRAFT_MAX, so above 16 only in the phase-2 build. Mid-prefill groups
  * hold as many runs. 0 on success, -1 if the build does not support it. Call before init. */
 int dsv41_serve_wide_decode(uint32_t runs);
+/* On: a batch with decode and prefill above the normal step (SV_BUDGET rows, 16 runs) runs as one mixed step
+ * instead of a prefill step and a decode step. Needs big steps, DSpark, and a build with DSV41_DRAFT_VERIFY_M at
+ * least the big step rows (the wide decode build). Batches with no verify, with DSV41_DRAFT_MAX verifies, or with
+ * more runs than that are split as before. */
+void dsv41_serve_ride(uint32_t on);
 /* DSpark confidence-scheduled verify widths (DSpark Algorithm 1) with
  * SPS(B) = 1e6 / (fixed_us + expert_us * distinct_experts(B)); fixed_us <= 0 turns it off. Any time. */
 void dsv41_serve_conf_sched(double fixed_us, double expert_us);

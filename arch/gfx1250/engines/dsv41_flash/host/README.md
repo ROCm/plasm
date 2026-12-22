@@ -73,6 +73,9 @@ Opt-in environment variables:
 - `DSV41_PREFILL_SHORT=n` (1..1024, not with `--batch-prefill` / `--burst-prefill`): prefill rows go to the request with the
   fewest remaining prompt rows first, less n rows for every step since its admission, so a long prompt is delayed but
   not starved. Unset: slot order.
+- `DSV41_RIDE=1` (wide decode build, `--big-prefill`): when an iteration has decode and prefill rows and does not fit a
+  normal step, both run as one mixed step of up to the big step rows. Unset: a prefill step, then a decode step.
+  The target head then runs on the prefill rows too, so use it with `DSV41_HEAD_WIDE=1`.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_MOE_GU_MID=1`: the 8-wave GU kernel for 17 to 96 rows. It needs `DSV41_MOE_GU_TILE=1` and `DSV41_MOE_GU_SH_K4=1`.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).

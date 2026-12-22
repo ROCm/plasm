@@ -148,5 +148,18 @@ server-dry-test-p2: dsv41_server_dry_p2 p2/test_wide_plan
 	bash ./server_dry_p2.sh $(DRY_BLOBS) $(LUT)
 p2/test_head_wide: $(PLAN)/test_head_wide.c p2/host_objs.o
 	$(CC) $(CFLAGS) $(P2) -o $@ $^ -lm
+# mutant: the mixed step taken at DSV41_DRAFT_MAX verifies, which the plan refuses
+p2/dsv41_serve_ride170.c: dsv41_serve.c
+	mkdir -p p2
+	sed 's/nv < DSV41_DRAFT_MAX \&\& n <= DSV41_DRAFT_MAX/1/' $< > $@
+	! cmp -s $< $@
+p2/dry_p2_ride170: p2/dsv41_serve_ride170.c $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/host_objs.o
+	$(call P2_MUT,$(subst dsv41_serve.c,$<,$(SRV_SRC)))
+server-dry-test-ride: dsv41_server_dry_p2 p2/test_head_wide p2/dry_p2_ride170
+	./p2/test_head_wide
+	bash ./server_dry_ride.sh $(DRY_BLOBS) $(LUT)
+	SHORT=1 TAG=_short CFGS="64 32 900 60 1024 --synthetic-al 3.51|64 64 1500 40 1024 --big-prefill-mixed 512" bash ./server_dry_ride.sh $(DRY_BLOBS) $(LUT)
+	! BIN=./p2/dry_p2_ride170 TAG=_mut RIDES=1 CFGS="260 0 20 900 1024" bash ./server_dry_ride.sh $(DRY_BLOBS) $(LUT) > p2/ride170_run.log 2>&1
+	grep -qE "step failed: (DSpark append|text prepare|plan)" p2/ride170_run.log && echo "mutant mixed step at the batch limit: caught PASS"
 server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

@@ -298,6 +298,15 @@ int main(int argc, char **argv) {
         sched_prefill_short = (uint32_t)v;
         fprintf(stderr, "server: prefill serves the shortest remaining prompt first, %lu rows of credit per step waited\n", v);
     }
+    const char *ride_env = getenv("DSV41_RIDE");
+    if (ride_env && strcmp(ride_env, "0")) {
+        if (strcmp(ride_env, "1")) { fprintf(stderr, "server: DSV41_RIDE=%s: want 0 or 1\n", ride_env); return 2; }
+        if (!big || plain || big > DSV41_DRAFT_VERIFY_M) {
+            fprintf(stderr, "server: DSV41_RIDE=1 needs --big-prefill, DSpark decode and the wide decode build\n"); return 2;
+        }
+        dsv41_serve_ride(1);
+        fprintf(stderr, "server: prefill and decode of one iteration share one step of up to %u rows\n", big);
+    }
     /* DSV41_WIDE_DECODE=runs: verify steps of up to that many requests (17..DSV41_DRAFT_MAX, phase-2 build).
      * Unset, 0 or 16: steps of <= 16 requests and <= 96 rows. */
     uint32_t wide = 16;
@@ -1136,6 +1145,9 @@ int main(int argc, char **argv) {
     if (sv.big_steps)
         fprintf(stderr, "server: big prefill steps %llu, %.1f rows each\n", (unsigned long long)sv.big_steps,
                 (double)sv.big_rows / (double)sv.big_steps);
+    if (sv.ride)
+        fprintf(stderr, "server: big mixed steps %llu, %.1f prefill rows each\n", (unsigned long long)sv.ride_steps,
+                sv.ride_steps ? (double)sv.ride_rows / (double)sv.ride_steps : 0.0);
     if (sv.steps)
         fprintf(stderr, "server: host us per step: batch %.1f, prepare %.1f, engine step %.1f, wait %.1f, finish %.1f\n",
                 sv.ns_batch / 1e3 / sv.steps, sv.ns_prepare / 1e3 / sv.steps, sv.ns_step / 1e3 / sv.steps,
