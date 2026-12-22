@@ -44,5 +44,23 @@ while read -r bin chk name args; do
     echo "PLANT NOT CAUGHT $name"; cat "$D/$name.plants.txt"; fail=1
   fi
 done < <(cat "$HERE"/cases_attn.txt "$HERE"/cases_rope.txt "$HERE"/cases_select.txt "$HERE"/cases_lmh.txt)
+# k_qsa_qk_rope at prefill sizes (one launch of up to 16384 rows == 8-row launches, bit for bit)
+if [ -z "$F" ] || [[ ropebig == *"$F"* ]]; then
+  gpu_run 300 "$T/gpu_test_ropebig" "$B"
+  rc=$?
+  [ $rc -eq 75 ] && echo "LOCK TIMEOUT ropebig (GPU lock busy > ${LOCK_WAIT:-3600} s; not run)"
+  [ $rc -ne 0 ] && [ $rc -ne 75 ] && echo "RUN FAIL ropebig rc=$rc ($(gpu_rc_text $rc))"
+  [ $rc -ne 0 ] && fail=1
+fi
+# k_qsa_iprep / k_qsa_score batched launches (chunked prefill) == 8-row launches, bit for bit; plants caught
+if [ -z "$F" ] || [[ qsabatch == *"$F"* ]]; then
+  gpu_run 300 "$T/gpu_test_qsabatch" "$B"
+  rc=$?
+  [ $rc -ne 0 ] && { echo "RUN FAIL qsabatch rc=$rc ($(gpu_rc_text $rc))"; fail=1; }
+  out=$(gpu_run 300 "$T/gpu_test_qsabatch" "$B" --plant 2048:1024 16000:9 2>&1)
+  rc=$?
+  echo "$out" | tail -1
+  { [ $rc -eq 0 ] && echo "$out" | grep -q '^QSABATCH PLANTS CAUGHT'; } || { echo "PLANT NOT CAUGHT qsabatch (rc=$rc)"; fail=1; }
+fi
 [ $fail -eq 0 ] && echo "ALL QSA GPU TESTS PASS" || echo "QSA GPU TESTS FAILED"
 exit $fail

@@ -96,6 +96,14 @@ m_nl:           db 10,0
 m_pid:          db 'P:',0
 ; gfx1151 port, serve build (-DSERVE_STDIN): persistent; requests on stdin, token ids on stdout.
 m_ready:        db 'READY',10,0
+%ifdef DUMP_PF_LOGITS
+%ifdef PF_CHUNK
+%assign PFLOGITS_BYTES Q4_N_VOCAB * 4
+%defstr PFLOGITS_STR PFLOGITS_BYTES
+m_pflogits:     db 'PFLOGITS ',PFLOGITS_STR,10
+m_pflogits_len  equ $ - m_pflogits
+%endif
+%endif
 m_ctx:          db 'C:',0
 m_tok:          db 'T:',0
 
@@ -2162,7 +2170,7 @@ hc_b4_body:
 
 %ifdef HC_UP_MIX
 %if B_VERIFY != 4 || Q4_HC_DIM != 8192 || Q4_HC_LR != 256
-%error "HC_UP_MIX: the gfx1151 k_gemv_q8_b4_k256 is built for 4 tokens, hc_up 8192 x 256"
+%error "HC_UP_MIX: the gfx1151 k_gemv_q8_b4_k256 is built for 4 tokens (MTP_K = 3), hc_up 8192 x 256"
 %endif
     ; 3+4+5. ACT_CUR / ACT_CUR_Q8 = pre_mix(ACT_XN, up_w @ Q8_1(silu(0.25 * ACT_HC_LO_INJ))) for all
     ; B_VERIFY tokens in one dispatch: the gfx1151 k_gemv_q8_b4_k256 does k_scale_silu and k_hc_pre_mix
@@ -3628,7 +3636,11 @@ _start:
 %ifdef PF_CHUNK
     ; gfx1151 port, chunked prefill (prefill_qwen4.asm): PF_C prompt tokens per call; the call also
     ; writes the blk.40 KV of its positions and, on the last chunk, ACT_H_MTP and the next token.
+    ; (gfx1151 prefill overlay: PF_MOE_C prompt tokens per call.)
 %include "prefill_qwen4.inc"
+%ifndef PF_MOE_C
+%define PF_MOE_C        PF_C
+%endif
     extern qwen4_prefill_chunk
     global g_state, g_code_vram, g_arena, g_ka_ptr, g_gdn_cur, g_conv_cur, g_ple_cur
 %ifdef PF_QSA
@@ -3637,9 +3649,9 @@ _start:
 .pf_chunk_lp:
     mov esi,r13d
     sub esi,r14d                ; tokens left
-    cmp esi,PF_C
+    cmp esi,PF_MOE_C
     jbe .pf_chunk_n
-    mov esi,PF_C
+    mov esi,PF_MOE_C
 .pf_chunk_n:
     lea rdi,[tok_hist]
     mov edx,r14d                ; pos0
@@ -3671,6 +3683,34 @@ _start:
     cmp r14,r13
     jb .pf_lp
 .pf_done:
+%ifdef DUMP_PF_LOGITS
+%ifdef PF_CHUNK
+    ; A/B accuracy check (gfx1151 build option DUMP_PF_LOGITS=1, chunked prefill): the f32 logits of the first
+    ; generated token (ACT_LOGITS row 0 after the prompt) to stderr, after a line "PFLOGITS <bytes>\n"
+    ; (bytes = Q4_N_VOCAB * 4). Each write is repeated until complete; it stops on an error other than EINTR.
+%macro PF_WRITE_ALL 0           ; write(2, rsi, rdx) until done
+%%lp:
+    mov eax,1
+    mov edi,2
+    syscall
+    cmp rax,-4                  ; EINTR: retry
+    je %%lp
+    test rax,rax
+    jle %%done                  ; error or nothing written: give up
+    add rsi,rax
+    sub rdx,rax
+    jnz %%lp
+%%done:
+%endmacro
+    lea rsi,[m_pflogits]
+    mov edx,m_pflogits_len
+    PF_WRITE_ALL
+    mov rsi,[g_state]
+    add rsi,ACT_LOGITS
+    mov edx,PFLOGITS_BYTES
+    PF_WRITE_ALL
+%endif
+%endif
 
     mov qword [mtp_steps],0
     mov rax,[g_state]

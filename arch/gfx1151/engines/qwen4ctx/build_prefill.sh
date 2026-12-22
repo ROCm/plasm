@@ -1,5 +1,5 @@
 #!/bin/bash
-# arch/gfx1151/engines/qwen4ctx/build_prefill.sh - assemble the chunked-prefill kernels (pf_gdn_*, pf_conv_*, pf_misc_*)
+# arch/gfx1151/engines/qwen4ctx/build_prefill.sh - assemble the chunked-prefill kernels (pf_gdn_*, pf_conv_*, pf_misc_*, pf_hc_*)
 # for gfx1151 and pack them as Plasm blobs (descriptor at 0, code at 256; arch/gfx1151/tools/mkblob.py).
 # CPU only (llvm-mc, ld.lld, python3): any x86-64 Linux with LLVM >= 20. No GPU.
 #   LLVM=<dir with llvm-mc, ld.lld, llvm-objdump>  OUT=<blob dir> (default: ./build)
@@ -9,11 +9,14 @@ PORT="${PORT:-$(cd "$HERE/../../../.." && pwd)}"
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
 OUT="${OUT:-$HERE/build-prefill}"
 mkdir -p "$OUT"
-KERNELS="pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy"
-# The .s files are generated (gen_pf.py) and committed; regenerate and fail if they drift.
+KERNELS="pf_gdn_scan pf_gdn_scan_h pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy pf_qsa_fattn pf_hc_cn pf_hc_silu pf_moe_topk pf_moe_group"
+# The .s files are generated (gen_pf.py, gen_pf_qsa_fattn.py, gen_pf_hc.py, gen_pf_route.py) and committed; regenerate and fail if they drift.
 python3 -I "$HERE/gen_pf.py" "$OUT" >/dev/null
+python3 -I "$HERE/gen_pf_qsa_fattn.py" "$OUT/pf_qsa_fattn.s"
+python3 -I "$HERE/gen_pf_hc.py" "$OUT" >/dev/null
+python3 -I "$HERE/gen_pf_route.py" "$OUT" >/dev/null
 for k in $KERNELS; do
-  cmp -s "$OUT/$k.s" "$HERE/$k.s" || { echo "$k.s differs from gen_pf.py output: run gen_pf.py" >&2; exit 1; }
+  cmp -s "$OUT/$k.s" "$HERE/$k.s" || { echo "$k.s differs from its generator (gen_pf.py, gen_pf_qsa_fattn.py, gen_pf_hc.py, gen_pf_route.py) output" >&2; exit 1; }
 done
 printf '%-20s %8s %6s %6s %7s %s\n' kernel code_B vgpr sgpr lds rsrc1/rsrc2
 for k in $KERNELS; do
@@ -36,6 +39,6 @@ EOF
   code=$(echo "$info" | sed -n 's/.*code \([0-9]*\) B.*/\1/p')
   printf '%-20s %8s %6s %6s %7s %s/%s\n' "$k" "$code" "$vg" "$sg" "$lds" "$rsrc1" "$rsrc2"
   # round trip: the disassembly must parse (catches encodings llvm-mc accepted but cannot print back)
-  "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$OUT/$k.o" | grep -q 's_endpgm' || { echo "$k: no s_endpgm in disassembly" >&2; exit 1; }
+  "$LLVM/llvm-objdump" -d --mcpu=gfx1151 "$OUT/$k.o" | grep 's_endpgm' > /dev/null || { echo "$k: no s_endpgm in disassembly" >&2; exit 1; }
 done
 echo "PF KERNELS OK $OUT"

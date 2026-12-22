@@ -15,14 +15,13 @@ Kernels (shapes are Qwen4-35B-A3B constants; one prefill chunk = n <= PF_C rows)
   pf_misc_mtp_pack    MTP [e_q8(t), h_q8(t, c)] rows for the blk.40 eh_proj GEMM
   pf_misc_rowcopy     strided row copy (pf_gemm [C][N] outputs -> Plasm / QSA row layouts)
 
-Why pf_gdn_scan is a register-resident sequential scan and not the WY/UT chunk form (shape review):
-the state and the math stay f32 (no bf16/f16 rounding of q, k, v: Plasm's precision), so WMMA does
-not apply. In f32 the WY form costs ~11 MFLOP per head per 64 tokens (K K^T, Q K^T, T solve, U, W,
-W S0, Q S0, masked P V, K^T V) = ~172 KFLOP per head-token, against 65 KFLOP (4 x 128 x 128) for the
-recurrence. The recurrence's time dependency is hidden by 4096 independent state columns (32 heads x
-128), and the state is read and written once per chunk either way. Per token per layer: ~470 VALU
-instructions per wave x 128 waves -> ~0.32 us on 40 CUs at 2.9 GHz, against a 0.24 us bandwidth
-floor (53.5 KB of rows + 8 KB of state per token at PF_C = 512): VALU-bound, ~65% of the floor.
+Why pf_gdn_scan is a register-resident sequential scan and not the WY/UT chunk form: the state and the math
+stay f32 (Plasm's precision). Measured on gfx1151: the WY form with f16 hi/lo (x3) WMMA
+products is 2.8x the scan's state error vs float64, because WMMA's f32 accumulation is ~8x less exact than an
+f32 FMA chain; with its state-update products in f32 VALU it reaches parity but is only ~17% faster than this
+kernel was, and plain f16 is ~3000x off. This kernel stays bit-exact instead.
+The per-token cost is ~450 VALU FMAs per wave. A DPP row_share FMA costs ~2.2 cycles on gfx1151 against 1 for a
+plain one, so k[i] and q[i] reach the FMAs as SGPR operands (two FMAs per VOPD), not by DPP broadcast.
 
 Every kernel: wave32, kernarg pointer in s[0:1], workgroup id x in s2 (Plasm's dispatch ABI),
 FP32 denormals kept and IEEE mode off (Plasm's descriptor bits). gfx1151 hazards: data dependencies
@@ -115,6 +114,135 @@ def wave_sum(k, x, t, sel0, sel1):
     k("v_add_f32_e32 v%d, v%d, v%d" % (x, x, t))
 
 
+def wave_sum4(k, xs, ts, sel0, sel1):
+    """wave_sum on several registers at once (each register's order is wave_sum's)."""
+    for dpp in ("quad_perm:[1,0,3,2]", "quad_perm:[2,3,0,1]", "row_ror:4", "row_ror:8"):
+        for x in xs:
+            k("v_add_f32_dpp v%d, v%d, v%d %s row_mask:0xf bank_mask:0xf" % (x, x, x, dpp))
+    for x, t in zip(xs, ts):
+        k("v_permlanex16_b32 v%d, v%d, s%d, s%d" % (t, x, sel0, sel1))
+    for x, t in zip(xs, ts):
+        k("v_add_f32_e32 v%d, v%d, v%d" % (x, x, t))
+
+
+def q8_1_block4(k, vals, lane, xaddr, vts, sbases, s_first, s_nb):
+    """q8_1_block on 4 tokens at once (each token's instruction sequence is q8_1_block's), one LDS wait per
+    step instead of one per token. Token i = s_first + i stores only if it is below s_nb."""
+    n = range(len(vals))
+    T = [dict(a=vt, u=vt + 1, inv=vt + 2, q=vt + 3, qi=vt + 4, d=vt + 5, s=vt + 6, p0=vt + 7, ad=vt + 8) for vt in vts]
+    for i in n:
+        k("v_and_b32_e32 v%d, 0x7fffffff, v%d" % (T[i]["a"], vals[i]))
+    for st in range(5):
+        for i in n:
+            k("ds_bpermute_b32 v%d, v%d, v%d" % (T[i]["u"], xaddr + st, T[i]["a"]))
+        k("s_waitcnt lgkmcnt(0)")
+        for i in n:
+            k("v_max_f32_e32 v%d, v%d, v%d" % (T[i]["a"], T[i]["a"], T[i]["u"]))
+    for i in n:
+        t = T[i]
+        k("v_mul_f32_e32 v%d, 0x3c010204, v%d" % (t["d"], t["a"]))  # d = amax / 127
+        k("v_rcp_f32_e32 v%d, v%d" % (t["inv"], t["a"]))
+        k("v_mul_f32_e32 v%d, 0x42fe0000, v%d" % (t["inv"], t["inv"]))
+        k("v_cmp_lt_f32_e32 vcc_lo, 0, v%d" % t["a"])
+        k("v_cndmask_b32_e32 v%d, 0, v%d, vcc_lo" % (t["inv"], t["inv"]))
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (t["q"], vals[i], t["inv"]))
+        k("v_rndne_f32_e32 v%d, v%d" % (t["q"], t["q"]))
+        k("v_min_f32_e32 v%d, 0x42fe0000, v%d" % (t["q"], t["q"]))
+        k("v_max_f32_e32 v%d, 0xc2fe0000, v%d" % (t["q"], t["q"]))
+        k("v_cvt_i32_f32_e32 v%d, v%d" % (t["qi"], t["q"]))
+        k("v_mov_b32_e32 v%d, v%d" % (t["s"], t["q"]))
+    for st in range(5):
+        for i in n:
+            k("ds_bpermute_b32 v%d, v%d, v%d" % (T[i]["u"], xaddr + st, T[i]["s"]))
+        k("s_waitcnt lgkmcnt(0)")
+        for i in n:
+            k("v_add_f32_e32 v%d, v%d, v%d" % (T[i]["s"], T[i]["s"], T[i]["u"]))
+    for i in n:
+        t = T[i]
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (t["s"], t["d"], t["s"]))
+        k("v_and_b32_e32 v%d, 0xff, v%d" % (t["qi"], t["qi"]))
+        k("v_lshlrev_b32_e32 v%d, 4, v%d" % (t["p0"], lane))
+        k("v_add_nc_u32_e32 v%d, 4, v%d" % (t["a"], t["p0"]))
+        k("v_add_nc_u32_e32 v%d, 8, v%d" % (t["inv"], t["p0"]))
+        k("v_add_nc_u32_e32 v%d, 12, v%d" % (t["q"], t["p0"]))
+        k("ds_bpermute_b32 v%d, v%d, v%d" % (t["p0"], t["p0"], t["qi"]))
+        k("ds_bpermute_b32 v%d, v%d, v%d" % (t["a"], t["a"], t["qi"]))
+        k("ds_bpermute_b32 v%d, v%d, v%d" % (t["inv"], t["inv"], t["qi"]))
+        k("ds_bpermute_b32 v%d, v%d, v%d" % (t["q"], t["q"], t["qi"]))
+    k("s_waitcnt lgkmcnt(0)")
+    for i in n:
+        t = T[i]
+        k("v_lshlrev_b32_e32 v%d, 8, v%d" % (t["a"], t["a"]))
+        k("v_or_b32_e32 v%d, v%d, v%d" % (t["p0"], t["p0"], t["a"]))
+        k("v_lshlrev_b32_e32 v%d, 16, v%d" % (t["inv"], t["inv"]))
+        k("v_or_b32_e32 v%d, v%d, v%d" % (t["p0"], t["p0"], t["inv"]))
+        k("v_lshlrev_b32_e32 v%d, 24, v%d" % (t["q"], t["q"]))
+        k("v_or_b32_e32 v%d, v%d, v%d" % (t["p0"], t["p0"], t["q"]))
+        k("v_lshlrev_b32_e32 v%d, 2, v%d" % (t["ad"], lane))
+    for i in n:
+        t, sb = T[i], sbases[i]
+        skip = k.lab("q8s")
+        k("s_add_u32 s51, %s, %d" % (s_first, i))
+        k("s_cmp_lt_u32 s51, %s" % s_nb)
+        k("s_cbranch_scc0 %s" % skip)
+        k("s_mov_b32 exec_lo, 0xff")
+        k("global_store_b32 v%d, v%d, s[%d:%d] offset:8" % (t["ad"], t["p0"], sb, sb + 1))
+        k("s_mov_b32 exec_lo, 1")
+        k("global_store_b32 v%d, v%d, s[%d:%d]" % (t["ad"], t["d"], sb, sb + 1))
+        k("global_store_b32 v%d, v%d, s[%d:%d] offset:4" % (t["ad"], t["s"], sb, sb + 1))
+        k("s_mov_b32 exec_lo, -1")
+        k.label(skip)
+
+
+def q8_1_block4_dpp(k, vals, lane, vts, sbases, s_first, s_nb, sel0, sel1):
+    """q8_1_block4 with the 32-lane max and integer-sum reductions done by DPP + permlanex16 instead of ds_bpermute,
+    and the quants stored as bytes: the same bytes (max is exact in any order; the quants are integers, so their f32
+    sum is exact in any order), no LDS round trips. Temps per token: vt .. vt+5 (vt+4, vt+5 an aligned pair)."""
+    n = range(len(vals))
+    T = [dict(a=vt, u=vt + 1, inv=vt + 2, q=vt + 3, d=vt + 4, s=vt + 5) for vt in vts]
+
+    def red(op, regs, tmps):
+        for dpp in ("quad_perm:[1,0,3,2]", "quad_perm:[2,3,0,1]", "row_ror:4", "row_ror:8"):
+            for x in regs:
+                k("v_%s_f32_dpp v%d, v%d, v%d %s row_mask:0xf bank_mask:0xf" % (op, x, x, x, dpp))
+        for x, t in zip(regs, tmps):
+            k("v_permlanex16_b32 v%d, v%d, s%d, s%d" % (t, x, sel0, sel1))
+        for x, t in zip(regs, tmps):
+            k("v_%s_f32_e32 v%d, v%d, v%d" % (op, x, x, t))
+
+    for i in n:
+        k("v_and_b32_e32 v%d, 0x7fffffff, v%d" % (T[i]["a"], vals[i]))
+    red("max", [T[i]["a"] for i in n], [T[i]["u"] for i in n])
+    for i in n:
+        t = T[i]
+        k("v_mul_f32_e32 v%d, 0x3c010204, v%d" % (t["d"], t["a"]))  # d = amax / 127
+        k("v_rcp_f32_e32 v%d, v%d" % (t["inv"], t["a"]))
+        k("v_mul_f32_e32 v%d, 0x42fe0000, v%d" % (t["inv"], t["inv"]))
+        k("v_cmp_lt_f32_e32 vcc_lo, 0, v%d" % t["a"])
+        k("v_cndmask_b32_e32 v%d, 0, v%d, vcc_lo" % (t["inv"], t["inv"]))
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (t["q"], vals[i], t["inv"]))
+        k("v_rndne_f32_e32 v%d, v%d" % (t["q"], t["q"]))
+        k("v_min_f32_e32 v%d, 0x42fe0000, v%d" % (t["q"], t["q"]))
+        k("v_max_f32_e32 v%d, 0xc2fe0000, v%d" % (t["q"], t["q"]))
+        k("v_mov_b32_e32 v%d, v%d" % (t["s"], t["q"]))
+    red("add", [T[i]["s"] for i in n], [T[i]["u"] for i in n])
+    for i in n:
+        t = T[i]
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (t["s"], t["d"], t["s"]))
+        k("v_cvt_i32_f32_e32 v%d, v%d" % (t["q"], t["q"]))
+    for i in n:
+        t, sb = T[i], sbases[i]
+        skip = k.lab("q8s")
+        k("s_add_u32 s51, %s, %d" % (s_first, i))
+        k("s_cmp_lt_u32 s51, %s" % s_nb)
+        k("s_cbranch_scc0 %s" % skip)
+        k("global_store_b8 v%d, v%d, s[%d:%d] offset:8" % (lane, t["q"], sb, sb + 1))
+        k("s_mov_b32 exec_lo, 1")
+        k("global_store_b64 v%d, v[%d:%d], s[%d:%d]" % (lane, t["d"], t["s"], sb, sb + 1))
+        k("s_mov_b32 exec_lo, -1")
+        k.label(skip)
+
+
 def sigmoid(k, d, s):
     """d = 1 / (1 + exp2(s * -log2e)) (Plasm's instruction sequence)."""
     k("v_mul_f32_e32 v%d, %s, v%d" % (d, NLOG2E, s))
@@ -181,52 +309,74 @@ def q8_1_block(k, val, lane, xaddr, vt, sbase):
 GDN_TB = 16  # tokens per LDS block
 GDN_QN, GDN_KN, GDN_VL, GDN_OL = 0x0000, 0x2000, 0x4000, 0x6000
 GDN_GB, GDN_RED = 0x8000, 0x8100
-GDN_LDS = 0x8200
+GDN_ZL = 0x8200  # z rows of the block (phase C2)
+GDN_LDS = 0xA200
 S0 = 128  # S[i] (row i of this lane's column j) lives in v[128 + i]
 
 
-def gen_gdn_scan():
-    k = K("pf_gdn_scan")
+def gen_gdn_scan(h16=False):
+    """h16: pf_gdn_scan_h, the same kernel reading f16 QKVZ rows (24576 B per token: Q | K | V | z halves; the
+    conv state stays f32). Every value is converted to f32 exactly on load, so the arithmetic is unchanged."""
+    k = K("pf_gdn_scan_h" if h16 else "pf_gdn_scan")
+    RS = 0x6000 if h16 else 0xC000  # QKVZ row stride
+    # header fields: the QKVZ rows' element type and size; z = values 8192.. of the 12288-value row
+    hdr = {"name": k.name, "ft": "f16" if h16 else "f32", "rs": RS, "z": RS // 3 * 2, "lds": GDN_LDS}
     doc = (
         """
-pf_gdn_scan - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
+%(name)s - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
 
 One workgroup per v-head hv (32 WGs x 128 threads = 4 waves). Thread tid owns state column j = tid:
 S[hv][i][j] for i = 0..127 sits in v[128..255] for the whole chunk, so the 64 KiB head state is read
 and written once per chunk. Per token t (Plasm's k_delta128 math, same instruction sequence):
-  q, k = qkv_conv[t] head hk = hv & 15 (GGUF tiled order); q <- q * rsq(sum q^2 + 1e-6) / sqrt(128),
+  q, k, v = silu(conv4(QKVZ rows t-3..t)) (pf_conv_c's per-channel sequence; rows before the chunk from
+  the conv state), head hk = hv & 15 (GGUF tiled order); q <- q * rsq(sum q^2 + 1e-6) / sqrt(128),
   k <- k * rsq(sum k^2 + 1e-6); b = sigmoid(beta[hv]); g = exp(ssm_a * softplus(alpha + dt_bias)),
   softplus threshold 20; kv = sum_i S[i][j] k[i]; delta = (v[j] - g * kv) * b;
   S[i][j] = S[i][j] * g + k[i] * delta; o[j] = sum_i S[i][j] q[i];
   y[j] = o[j] * rsq(sum_j o^2 / 128 + 1e-6) * ssm_norm[j] * sigmoid(z[hv][j]) -> Q8_1 (40 B / 32).
-k[i] and q[i] reach every lane by DPP row_share from a 16-lane copy (lane r holds elements 8r..8r+7),
-so the per-token loop is 128 DPP FMAs (kv) + 64 VOPD muls + 256 DPP FMAs (update, o) and no LDS traffic
-beyond 5 broadcast loads. Sums use 4 partial accumulators (float reassociation vs k_delta128).
-Phases per block of 16 tokens: A (q/k L2 norms, g/b, v into LDS), B (sequential scan), C (RMSNorm,
-gate, Q8_1). End: S written back in place (the slot decode reads next).
+k[i] and q[i] reach the FMAs as SGPR operands, two FMAs per VOPD: per token 12 batches of 32 values (kv: k,
+S += k delta: k, o: q). Even batches are scalar loads of the token's [q | k] row, which phase A writes to a
+16 KiB-per-head global scratch, issued one batch early. Odd batches are v_readlane from the 16-lane LDS copies
+(lane r holds elements 8r..8r+7). Per element the FMAs are the DPP form's in the same order (4 partial
+accumulators, i ascending), so the bits are the same (a DPP row_share FMA costs ~2.2 cycles on gfx1151).
+Phases per block of 16 tokens: A (conv + SiLU, q/k L2 norms, g/b, v into LDS), B (sequential scan), C (RMSNorm,
+gate, Q8_1). End: S written back in place (the slot decode reads next). The next block's q rows/weights and v
+rows/weights are loaded during the current block's phases B and C (v64..v126; block 0 loads its own), z goes
+through LDS, and the k rows load while q and v are computed. C2's Q8_1 reductions are DPP + permlanex16 (max and
+an integer sum: exact in any order) with byte stores. 1024 tokens on a Strix Halo system: 1.20 -> 0.92 ms, same bits.
+Phase A also runs the depthwise conv + SiLU (the former pf_conv_c mode 0) from the raw QKVZ rows; the conv-state
+update (pf_conv_c mode 1) runs after this kernel, which reads the old state.
 
-Kernarg (72 B):
+Kernarg (96 B):
   +0x00 u64 out_q8    Q8_1 rows, 5120 B per token (4096 values)
-  +0x08 u64 qkv_conv  f32 rows, 32768 B per token: Q[2048] | K[2048] | V[4096]
-  +0x10 u64 z         f32, 49152 B per token (pass QKVZ + 32768)
+  +0x08 u64 qkvz      %(ft)s rows, %(rs)d B per token: conv input Q[2048] | K[2048] | V[4096], then z
+  +0x10 u64 z         %(ft)s, %(rs)d B per token (pass QKVZ + %(z)d)
   +0x18 u64 ba        f32 rows, 256 B per token: beta[32] | alpha[32]
   +0x20 u64 state     f32 [32][128][128] (in place)
   +0x28 u64 dt_bias   f32[32]
   +0x30 u64 ssm_a     f32[32]
   +0x38 u64 ssm_norm  f32[128]
   +0x40 u32 n_tok     1 .. PF_C; rows up to ceil16(n) must be addressable (read, values unused)
-Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
+  +0x48 u64 conv_st   f32 [3][8192] conv state, row stride 0x8000 (oldest first; read only)
+  +0x50 u64 conv_w    f32 [8192][4] conv weights
+  +0x58 u64 qk_rows   scratch, 32 x 16 KiB (per v-head: [16 tokens][q 128 | k 128] f32)
+Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %(lds)d
 """
-        % GDN_LDS
+        % hdr
     )
     k("s_load_b256 s[4:11], s[0:1], 0x0")
     k("s_load_b256 s[12:19], s[0:1], 0x20")
     k("s_load_b32 s20, s[0:1], 0x40")
+    k("s_load_b128 s[64:67], s[0:1], 0x48")  # conv state, conv weights
+    k("s_load_b64 s[104:105], s[0:1], 0x58")  # q/k scratch
     k("v_and_b32_e32 v1, 31, v0")  # lane
     k("v_lshlrev_b32_e32 v2, 2, v0")  # j * 4
     k("v_and_b32_e32 v3, 15, v0")
     k("v_lshlrev_b32_e32 v3, 5, v3")  # (lane & 15) * 32: 16-lane copy offset
     k("v_lshlrev_b32_e32 v4, 4, v1")  # lane * 16
+    if h16:
+        k("v_lshlrev_b32_e32 v13, 3, v1")  # lane * 8: 4 halves
+        k("v_lshlrev_b32_e32 v14, 1, v0")  # j * 2
     k("v_lshrrev_b32_e32 v6, 5, v0")
     k("v_readfirstlane_b32 s29, v6")  # wave id w
     k("s_and_b32 s21, s2, 15")
@@ -244,6 +394,8 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k("global_load_b32 v5, v2, s[18:19]")  # ssm_norm[j]
     k("s_lshl_b32 s30, s2, 16")
     add64(k, 12, 12, "s30")  # state head base
+    k("s_lshl_b32 s30, s2, 14")
+    add64(k, 104, 104, "s30")  # this v-head's q/k scratch: [16 tokens][q 128 | k 128] f32
     k("s_mov_b32 s32, s12")
     k("s_mov_b32 s33, s13")
     for i in range(128):
@@ -259,67 +411,200 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k.label(".Lgdn_blk")
     k("s_sub_u32 s27, s20, s26")
     k("s_min_u32 s27, s27, %d" % GDN_TB)  # nb
-    # ---- phase A: q/k L2 norms, wave w handles u = w, w+4, w+8, w+12
-    for kk in range(4):
-        skip = ".Lgdn_pa%d" % kk
-        k("s_add_u32 s28, s29, %d" % (4 * kk))
-        k("s_cmp_ge_u32 s28, s27")
-        k("s_cbranch_scc1 %s" % skip)
-        k("s_add_u32 s50, s26, s28")  # t
-        k("s_lshl_b32 s30, s50, 15")
-        k("s_add_u32 s30, s30, s21")
-        add64(k, 32, 6, "s30")  # q row (head hk)
-        add64(k, 34, 32, "0x2000")  # k row
-        k("global_load_b128 v[64:67], v4, s[32:33]")
-        k("global_load_b128 v[68:71], v4, s[34:35]")
-        k("s_waitcnt vmcnt(0)")
-        k("v_mul_f32_e32 v72, v64, v64")
-        k("v_fmac_f32_e32 v72, v65, v65")
-        k("v_fmac_f32_e32 v72, v66, v66")
-        k("v_fmac_f32_e32 v72, v67, v67")
-        k("v_mul_f32_e32 v73, v68, v68")
-        k("v_fmac_f32_e32 v73, v69, v69")
-        k("v_fmac_f32_e32 v73, v70, v70")
-        k("v_fmac_f32_e32 v73, v71, v71")
-        wave_sum(k, 72, 74, 38, 39)
-        wave_sum(k, 73, 75, 38, 39)
-        k("v_add_f32_e32 v72, %s, v72" % EPS)
-        k("v_rsq_f32_e32 v72, v72")
-        k("v_mul_f32_e32 v72, %s, v72" % QSCALE)
-        k("v_add_f32_e32 v73, %s, v73" % EPS)
-        k("v_rsq_f32_e32 v73, v73")
-        for c in range(4):
-            k("v_mul_f32_e32 v%d, v%d, v72" % (64 + c, 64 + c))
-            k("v_mul_f32_e32 v%d, v%d, v73" % (68 + c, 68 + c))
-        k("s_lshl_b32 s31, s28, 9")
-        k("v_add_nc_u32_e32 v74, s31, v4")
-        k("ds_store_b128 v74, v[64:67] offset:%d" % GDN_QN)
-        k("ds_store_b128 v74, v[68:71] offset:%d" % GDN_KN)
-        k.label(skip)
-    # v[t][hv][j] for the 16 tokens of the block (rows past n are read, never used)
-    k("s_lshl_b32 s30, s26, 15")
-    k("s_add_u32 s30, s30, s22")
-    add64(k, 32, 6, "s30")
-    add64(k, 32, 32, "0x4000")  # V part of the row
+    # ---- phase A: the depthwise conv (k = 4) + SiLU of q/k/v (pf_conv_c's per-channel instruction sequence),
+    # then q/k L2 norms, into LDS. Wave w makes the q/k of tokens 4w..4w+3 from QKVZ rows 4w-3..4w+3 (rows before
+    # the chunk come from the conv state); thread j makes v of channel 4096 + 128 hv + j for the 16 tokens from
+    # rows -3..15. Loads: [wave 0: beta/alpha], v rows + weights, q rows + weights, z (kept for C2), one wait;
+    # then the k rows + weights while v and q compute. Rows up to ceil16(n) must be addressable.
+    QR, QW, VR, VW, CY, CS = 64, 92, 108, 60, 39, 45  # q rows/weights and v rows/weights: prefetched (v64..v126)
+
+    def row_src(sdst, s_t, chan, ld_row=None, ld_state=None):
+        """s[sdst:sdst+1] = address of conv input row s_t (signed, chunk-relative) + scalar channel offset chan
+        (an SGPR name, f32 bytes): QKVZ row s_t, or conv-state row 3 + s_t when s_t < 0. With ld_row/ld_state
+        (h16), the row is f16 (channel offset chan / 2) and each branch issues its own load."""
+        lab_st, lab_dn = k.lab("cst"), k.lab("cdn")
+        k("s_cmp_lt_i32 %s, 0" % s_t)
+        k("s_cbranch_scc1 %s" % lab_st)
+        k("s_mul_i32 s30, %s, 0x%x" % (s_t, RS))
+        if h16:
+            k("s_lshr_b32 s31, %s, 1" % chan)
+            k("s_add_u32 s30, s30, s31")
+        else:
+            k("s_add_u32 s30, s30, %s" % chan)
+        add64(k, sdst, 6, "s30")
+        if ld_row:
+            ld_row()
+        k("s_branch %s" % lab_dn)
+        k.label(lab_st)
+        k("s_add_u32 s30, %s, 3" % s_t)
+        k("s_lshl_b32 s30, s30, 15")
+        k("s_add_u32 s30, s30, %s" % chan)
+        add64(k, sdst, 64, "s30")
+        if ld_state:
+            ld_state()
+        k.label(lab_dn)
+
+    def cvt_row(s_t, regs, check):
+        """f16 -> f32 in place for the loaded halves (h16): regs = list of f32 destinations; the halves sit in
+        the upper dwords (4 values: regs[2], regs[3]; 1 value: regs[0] low half). check: skip when s_t < 0."""
+        lab = k.lab("cvt")
+        if check:
+            k("s_cmp_lt_i32 %s, 0" % s_t)
+            k("s_cbranch_scc1 %s" % lab)
+        if len(regs) == 1:
+            k("v_cvt_f32_f16_e64 v%d, v%d" % (regs[0], regs[0]))
+        else:
+            a, b = regs[2], regs[3]
+            k("v_cvt_f32_f16_e64 v%d, v%d" % (regs[0], a))
+            k("v_lshrrev_b32_e32 v%d, 16, v%d" % (regs[1], a))
+            k("v_cvt_f32_f16_e64 v%d, v%d" % (regs[1], regs[1]))
+            k("v_cvt_f32_f16_e64 v%d, v%d" % (regs[2], b))  # a is consumed: regs[2] free
+            k("v_lshrrev_b32_e32 v%d, 16, v%d" % (regs[3], b))
+            k("v_cvt_f32_f16_e64 v%d, v%d" % (regs[3], regs[3]))
+        k.label(lab)
+
+    def qk_loads(koff, base="s26"):
+        # q (koff 0) or k (koff 0x2000) rows of tokens 4w-3 .. 4w+3, lane's 4 channels; weights of the 4 channels
+        k("s_add_u32 s51, s21, %d" % koff)  # channel byte offset of head hk
+        k("s_lshl_b32 s52, s29, 2")
+        k("s_add_u32 s52, s52, %s" % base)  # t0 + 4w
+        for r in range(7):
+            k("s_add_i32 s53, s52, %d" % (r - 3))
+            ld32 = lambda r=r: k("global_load_b128 v[%d:%d], v4, s[32:33]" % (QR + 4 * r, QR + 4 * r + 3))
+            if h16:
+                row_src(32, "s53", "s51", lambda r=r: k("global_load_b64 v[%d:%d], v13, s[32:33]" % (QR + 4 * r + 2, QR + 4 * r + 3)), ld32)
+            else:
+                row_src(32, "s53", "s51")
+                ld32()
+        # weights: conv_w + (koff/4 + hk*128 + 4 lane) * 16 = conv_w + 4 koff + 4 * (hk*512) + 64 lane
+        k("s_lshl_b32 s30, s51, 2")
+        add64(k, 32, 66, "s30")
+        k("v_lshlrev_b32_e32 v44, 2, v4")  # lane * 64
+        for i in range(4):
+            k("global_load_b128 v[%d:%d], v44, s[32:33] offset:%d" % (QW + 4 * i, QW + 4 * i + 3, 16 * i))
+
+    def conv_silu(dst, w, xs):
+        """dst = silu(w0 x0 + w1 x1 + w2 x2 + w3 x3) (pf_conv_c order); dst may alias xs[0]."""
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (CY, w, xs[0]))
+        for d in range(1, 4):
+            k("v_fmac_f32_e32 v%d, v%d, v%d" % (CY, w + d, xs[d]))
+        sigmoid(k, CS, CY)
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (dst, CY, CS))
+
+    def qk_compute(off):
+        if h16:
+            k("s_lshl_b32 s52, s29, 2")
+            k("s_add_u32 s52, s52, s26")
+            for r in range(7):
+                k("s_add_i32 s53, s52, %d" % (r - 3))
+                cvt_row("s53", [QR + 4 * r + i for i in range(4)], r < 3)
+        # tokens kk = 0..3 of this wave; token kk reads rows kk..kk+3; its output overwrites row kk
+        for kk in range(4):
+            for i in range(4):
+                conv_silu(QR + 4 * kk + i, QW + 4 * i, [QR + 4 * (kk + d) + i for d in range(4)])
+        for kk in range(4):
+            q0, sq, tq = QR + 4 * kk, 40, 42
+            k("v_mul_f32_e32 v%d, v%d, v%d" % (sq, q0, q0))
+            for c in range(1, 4):
+                k("v_fmac_f32_e32 v%d, v%d, v%d" % (sq, q0 + c, q0 + c))
+            wave_sum(k, sq, tq, 38, 39)
+            k("v_add_f32_e32 v%d, %s, v%d" % (sq, EPS, sq))
+            k("v_rsq_f32_e32 v%d, v%d" % (sq, sq))
+            if off == GDN_QN:
+                k("v_mul_f32_e32 v%d, %s, v%d" % (sq, QSCALE, sq))
+            for c in range(4):
+                k("v_mul_f32_e32 v%d, v%d, v%d" % (q0 + c, q0 + c, sq))
+            k("s_lshl_b32 s31, s29, 2")
+            k("s_add_u32 s31, s31, %d" % kk)
+            k("s_lshl_b32 s31, s31, 9")
+            k("v_add_nc_u32_e32 v44, s31, v4")
+            k("ds_store_b128 v44, v[%d:%d] offset:%d" % (q0, q0 + 3, off))
+            k("s_lshl_b32 s31, s31, 1")  # token * 1024
+            k("v_add_nc_u32_e32 v44, s31, v4")
+            k("global_store_b128 v44, v[%d:%d], s[104:105] offset:%d" % (q0, q0 + 3, 0 if off == GDN_QN else 512))
+
+    def v_loads(base):
+        # v rows -3 .. 15 of channel 4096 + 128 hv + j (relative to block row s[base]), and its weights
+        k("s_add_u32 s51, s22, 0x4000")
+        for r in range(GDN_TB + 3):
+            k("s_add_i32 s53, %s, %d" % (base, r - 3))
+            ld32 = lambda r=r: k("global_load_b32 v%d, v2, s[32:33]" % (VR + r))
+            if h16:
+                row_src(32, "s53", "s51", lambda r=r: k("global_load_u16 v%d, v14, s[32:33]" % (VR + r)), ld32)
+            else:
+                row_src(32, "s53", "s51")
+                ld32()
+        k("s_lshl_b32 s30, s51, 2")
+        add64(k, 32, 66, "s30")
+        k("v_lshlrev_b32_e32 v44, 2, v2")  # j * 16
+        k("global_load_b128 v[%d:%d], v44, s[32:33]" % (VW, VW + 3))
+
+    # g, b inputs: wave 0, lane u < nb
+    k("s_cmp_lg_u32 s29, 0")
+    k("s_cbranch_scc1 .Lgdn_gbl_done")
+    k("v_cmp_gt_u32_e32 vcc_lo, s27, v1")
+    k("s_and_saveexec_b32 s31, vcc_lo")
+    k("s_lshl_b32 s30, s26, 8")
+    add64(k, 32, 10, "s30")
+    k("v_lshlrev_b32_e32 v48, 8, v1")
+    k("v_add_nc_u32_e32 v48, s23, v48")
+    k("global_load_b32 v46, v48, s[32:33]")  # beta
+    k("global_load_b32 v47, v48, s[32:33] offset:128")  # alpha
+    k("s_mov_b32 exec_lo, s31")
+    k.label(".Lgdn_gbl_done")
+    # q rows + weights (v64..v107) and v rows + weights (v108..v126, v60..v63): prefetched during the previous
+    # block's phases B and C, except for block 0
+    k("s_cmp_lg_u32 s26, 0")
+    k("s_cbranch_scc1 .Lgdn_qv_prefetched")
+    qk_loads(0)
+    v_loads("s26")
+    k.label(".Lgdn_qv_prefetched")
+    # z[t][hv][j] for the 16 tokens -> v16..v31 -> LDS (phase C2)
+    k("s_mul_i32 s30, s26, 0x%x" % RS)
+    if h16:
+        k("s_lshr_b32 s31, s22, 1")
+        k("s_add_u32 s30, s30, s31")
+    else:
+        k("s_add_u32 s30, s30, s22")
+    add64(k, 32, 8, "s30")
     for u in range(GDN_TB):
-        k("global_load_b32 v%d, v2, s[32:33]" % (64 + u))
-        add64(k, 32, 32, "0x8000")
+        if h16:
+            k("global_load_u16 v%d, v14, s[32:33]" % (16 + u))
+        else:
+            k("global_load_b32 v%d, v2, s[32:33]" % (16 + u))
+        add64(k, 32, 32, "0x%x" % RS)
+    # block 0: wait for the q loads (issued first); later blocks: they completed during phase C
+    k("s_cmp_lg_u32 s26, 0")
+    k("s_cbranch_scc1 .Lgdn_q_ready")
+    k("s_waitcnt vmcnt(%d)" % (GDN_TB + 3 + 1 + GDN_TB))  # v rows + v weights + z issued after the q loads
+    k.label(".Lgdn_q_ready")
+    qk_compute(GDN_QN)
+    k("s_waitcnt lgkmcnt(0)")  # the q stores have read their registers
+    qk_loads(0x2000)
+    k("s_waitcnt vmcnt(%d)" % (GDN_TB + 11))  # v rows, weights (z and k rows may be outstanding)
+    if h16:
+        for r in range(GDN_TB + 3):
+            k("s_add_i32 s53, s26, %d" % (r - 3))
+            cvt_row("s53", [VR + r], r < 3)
+    for u in range(GDN_TB):  # v: token u reads rows u..u+3, output overwrites row u
+        conv_silu(VR + u, VW, [VR + u + d for d in range(4)])
+        k("ds_store_b32 v2, v%d offset:%d" % (VR + u, GDN_VL + u * 512))
+    k("s_waitcnt vmcnt(11)")  # z (the k rows and weights may be outstanding)
+    if h16:
+        for u in range(GDN_TB):
+            k("v_cvt_f32_f16_e64 v%d, v%d" % (16 + u, 16 + u))  # z
+    for u in range(GDN_TB):
+        k("ds_store_b32 v2, v%d offset:%d" % (16 + u, GDN_ZL + u * 512))
     k("s_waitcnt vmcnt(0)")
-    for u in range(GDN_TB):
-        k("ds_store_b32 v2, v%d offset:%d" % (64 + u, GDN_VL + u * 512))
+    qk_compute(GDN_KN)
     # g, b per token: wave 0, lane u < nb
     k("s_cmp_lg_u32 s29, 0")
     k("s_cbranch_scc1 .Lgdn_gb_done")
     k("v_cmp_gt_u32_e32 vcc_lo, s27, v1")
     k("s_and_saveexec_b32 s31, vcc_lo")
     k("s_cbranch_execz .Lgdn_gb_exec")
-    k("s_lshl_b32 s30, s26, 8")
-    add64(k, 32, 10, "s30")
-    k("v_lshlrev_b32_e32 v64, 8, v1")
-    k("v_add_nc_u32_e32 v64, s23, v64")
-    k("global_load_b32 v65, v64, s[32:33]")  # beta
-    k("global_load_b32 v66, v64, s[32:33] offset:128")  # alpha
-    k("s_waitcnt vmcnt(0)")
+    k("v_mov_b32_e32 v65, v46")
+    k("v_mov_b32_e32 v66, v47")
     sigmoid(k, 67, 65)  # b
     k("v_add_f32_e32 v68, s24, v66")  # x = dt_bias + alpha
     k("v_mul_f32_e32 v69, %s, v68" % LOG2E)
@@ -342,47 +627,98 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k("s_mov_b32 exec_lo, s31")
     k.label(".Lgdn_gb_done")
     k("s_waitcnt lgkmcnt(0)")
+    k("s_waitcnt_vscnt null, 0x0")  # the q/k scratch rows are in L2 before any wave's scalar loads
     k("s_barrier")
-    # ---- phase B: sequential scan
+    # ---- phase B: sequential scan. k[i], q[i] reach the FMAs as SGPR operands (scalar loads of the scratch rows),
+    # two FMAs per VOPD; per element the same FMAs in the same order as the DPP form (row_share FMA: 2.2 cycles)
+    lab = k.lab("nopf")
+    k("s_add_u32 s34, s26, %d" % GDN_TB)
+    k("s_cmp_lt_u32 s34, s20")
+    k("s_cbranch_scc0 %s" % lab)
+    qk_loads(0, "s34")  # the next block's q rows + weights into v64..v107 (unused until its phase A)
+    v_loads("s34")  # and its v rows + weights into v108..v126, v60..v63
+    k.label(lab)
+    k("s_dcache_inv")  # scalar cache lines of the previous block's rows
+    k("buffer_gl1_inv")
     k("s_mov_b32 s28, 0")
     k.label(".Lgdn_scan")
-    k("s_lshl_b32 s48, s28, 9")
-    k("s_lshl_b32 s49, s28, 4")
-    k("v_add_nc_u32_e32 v6, s48, v3")
-    k("v_mov_b32_e32 v7, s49")
-    k("v_add_nc_u32_e32 v8, s48, v2")
+    k("s_lshl_b32 s34, s28, 10")
+    add64(k, 36, 104, "s34")  # this token's [q 128 | k 128]
+    k("s_lshl_b32 s34, s28, 9")
+    k("s_lshl_b32 s35, s28, 4")
+    k("v_mov_b32_e32 v7, s35")
+    k("v_add_nc_u32_e32 v8, s34, v2")
+    k("ds_load_b128 v[40:43], v7 offset:%d" % GDN_GB)
+    k("ds_load_b32 v45, v8 offset:%d" % GDN_VL)
+
+    # k[i], q[i] -> SGPR operands in 12 batches of 32 (kv: k, S += k delta: k, o: q). Even batches: scalar loads of the
+    # scratch row into s[72:103], issued one batch early (during the previous readlane batch, or the previous token's
+    # last batch); odd batches: v_readlane from the 16-lane LDS copies (lane r holds elements 8r .. 8r+7) into
+    # s[40:71]. Scalar loads complete out of order: the one outstanding batch is waited with lgkmcnt(0).
+    k("s_lshl_b32 s34, s28, 9")
+    k("v_add_nc_u32_e32 v6, s34, v3")
     k("ds_load_b128 v[16:19], v6 offset:%d" % GDN_KN)
     k("ds_load_b128 v[20:23], v6 offset:%d" % (GDN_KN + 16))
     k("ds_load_b128 v[24:27], v6 offset:%d" % GDN_QN)
     k("ds_load_b128 v[28:31], v6 offset:%d" % (GDN_QN + 16))
-    k("ds_load_b128 v[40:43], v7 offset:%d" % GDN_GB)
-    k("ds_load_b32 v45, v8 offset:%d" % GDN_VL)
     for a in range(32, 40):
         k("v_mov_b32_e32 v%d, 0" % a)
+    seq = [("kv", 32 * b) for b in range(4)] + [("up", 32 * b) for b in range(4)] + [("o", 32 * b) for b in range(4)]
+    OFF = {"kv": 512, "up": 512, "o": 0}
+
+    def sload32(pair, kind, i0):
+        off = OFF[kind] + 4 * i0
+        k("s_load_b512 s[72:87], s[%d:%d], 0x%x" % (pair, pair + 1, off))
+        k("s_load_b512 s[88:103], s[%d:%d], 0x%x" % (pair, pair + 1, off + 64))
+
+    lab_pf = k.lab("pf0")
+    k("s_cmp_eq_u32 s28, 0")  # token 0 of the block: batch 0 was not prefetched
+    k("s_cbranch_scc0 %s" % lab_pf)
+    sload32(36, "kv", 0)
+    k.label(lab_pf)
     k("s_waitcnt lgkmcnt(0)")
-    for i in range(128):  # kv = sum_i S[i] k[i]
-        k(
-            "v_fmac_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf"
-            % (32 + (i & 3), 16 + (i & 7), S0 + i, i >> 3)
-        )
-    k("v_add_f32_e32 v32, v32, v33")
-    k("v_add_f32_e32 v34, v34, v35")
-    k("v_add_f32_e32 v32, v32, v34")
-    k("v_mul_f32_e32 v44, v32, v40")  # g * kv
-    k("v_sub_f32_e32 v44, v45, v44")  # v - g * kv
-    k("v_mul_f32_e32 v44, v44, v42")  # delta
-    for gi in range(16):  # S = S * g + k * delta ; o += S * q
-        i0 = gi * 8
-        for p in range(4):
-            i = i0 + 2 * p
-            k("v_dual_mul_f32 v%d, v%d, v40 :: v_dual_mul_f32 v%d, v%d, v41" % (S0 + i, S0 + i, S0 + i + 1, S0 + i + 1))
-        for i in range(i0, i0 + 8):
-            k("v_fmac_f32_dpp v%d, v%d, v44 row_share:%d row_mask:0xf bank_mask:0xf" % (S0 + i, 16 + (i & 7), gi))
-        for i in range(i0, i0 + 8):
-            k(
-                "v_fmac_f32_dpp v%d, v%d, v%d row_share:%d row_mask:0xf bank_mask:0xf"
-                % (36 + (i & 3), 24 + (i & 7), S0 + i, gi)
-            )
+    for bi, (kind, i0) in enumerate(seq):
+        if bi & 1:
+            buf = 40
+            # prefetch the next even batch (this token's, or the next token's batch 0) during the readlanes
+            if bi + 1 < len(seq):
+                sload32(36, seq[bi + 1][0], seq[bi + 1][1])
+            else:
+                lab = k.lab("pfn")
+                k("s_add_u32 s34, s28, 1")
+                k("s_cmp_lt_u32 s34, s27")
+                k("s_cbranch_scc0 %s" % lab)
+                k("s_add_u32 s34, s36, 1024")
+                k("s_addc_u32 s35, s37, 0")
+                sload32(34, "kv", 0)
+                k.label(lab)
+            src = 24 if kind == "o" else 16
+            for i in range(i0, i0 + 32):
+                k("v_readlane_b32 s%d, v%d, %d" % (buf + i - i0, src + (i & 7), i >> 3))
+        else:
+            buf = 72
+            if bi:
+                k("s_waitcnt lgkmcnt(0)")
+        for i in range(i0, i0 + 32, 2):
+            sa, sb = buf + i - i0, buf + i - i0 + 1
+            if kind == "kv":
+                k("v_dual_fmac_f32 v%d, s%d, v%d :: v_dual_fmac_f32 v%d, s%d, v%d"
+                  % (32 + (i & 3), sa, S0 + i, 32 + ((i + 1) & 3), sb, S0 + i + 1))
+            elif kind == "up":
+                k("v_dual_fmac_f32 v%d, s%d, v44 :: v_dual_fmac_f32 v%d, s%d, v45" % (S0 + i, sa, S0 + i + 1, sb))
+            else:
+                k("v_dual_fmac_f32 v%d, s%d, v%d :: v_dual_fmac_f32 v%d, s%d, v%d"
+                  % (36 + (i & 3), sa, S0 + i, 36 + ((i + 1) & 3), sb, S0 + i + 1))
+        if kind == "kv" and i0 == 96:
+            k("v_add_f32_e32 v32, v32, v33")
+            k("v_add_f32_e32 v34, v34, v35")
+            k("v_add_f32_e32 v32, v32, v34")
+            k("v_mul_f32_e32 v44, v32, v40")  # g * kv
+            k("v_sub_f32_e32 v44, v45, v44")  # v - g * kv
+            k("v_mul_f32_e32 v44, v44, v42")  # delta
+            k("v_mov_b32_e32 v45, v44")  # second copy in another VGPR bank (VOPD src1; v is consumed)
+            for i in range(0, 128, 2):  # S = S * g
+                k("v_dual_mul_f32 v%d, v%d, v40 :: v_dual_mul_f32 v%d, v%d, v41" % (S0 + i, S0 + i, S0 + i + 1, S0 + i + 1))
     k("v_add_f32_e32 v36, v36, v37")
     k("v_add_f32_e32 v38, v38, v39")
     k("v_add_f32_e32 v36, v36, v38")
@@ -390,61 +726,70 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k("s_add_u32 s28, s28, 1")
     k("s_cmp_lt_u32 s28, s27")
     k("s_cbranch_scc1 .Lgdn_scan")
-    # ---- phase C1: per-wave partial sum of o^2 per token
+    # ---- phase C1: per-wave partial sum of o^2 per token, 4 tokens per step (slots past nb: unused)
+    k("s_load_b128 s[64:67], s[0:1], 0x48")  # conv state, weights for the next phase A (B used s[40:103])
     k("s_mov_b32 s28, 0")
     k.label(".Lgdn_c1")
     k("s_lshl_b32 s48, s28, 9")
     k("v_add_nc_u32_e32 v8, s48, v2")
-    k("ds_load_b32 v9, v8 offset:%d" % GDN_OL)
+    for i in range(4):
+        k("ds_load_b32 v%d, v8 offset:%d" % (16 + i, GDN_OL + 512 * i))
     k("s_waitcnt lgkmcnt(0)")
-    k("v_mul_f32_e32 v9, v9, v9")
-    wave_sum(k, 9, 10, 38, 39)
+    for i in range(4):
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (16 + i, 16 + i, 16 + i))
+    wave_sum4(k, [16, 17, 18, 19], [20, 21, 22, 23], 38, 39)
     k("s_lshl_b32 s30, s28, 4")
     k("s_lshl_b32 s31, s29, 2")
     k("s_add_u32 s30, s30, s31")
     k("v_mov_b32_e32 v10, s30")
     k("s_mov_b32 exec_lo, 1")
-    k("ds_store_b32 v10, v9 offset:%d" % GDN_RED)
+    for i in range(4):
+        k("ds_store_b32 v10, v%d offset:%d" % (16 + i, GDN_RED + 16 * i))
     k("s_mov_b32 exec_lo, -1")
-    k("s_add_u32 s28, s28, 1")
+    k("s_add_u32 s28, s28, 4")
     k("s_cmp_lt_u32 s28, s27")
     k("s_cbranch_scc1 .Lgdn_c1")
     k("s_waitcnt lgkmcnt(0)")
     k("s_barrier")
-    # ---- phase C2: RMSNorm * ssm_norm * sigmoid(z) -> Q8_1
+    # ---- phase C2: RMSNorm * ssm_norm * sigmoid(z) -> Q8_1, 4 tokens per step (stores only for t < nb)
+    k("s_waitcnt vmcnt(0)")  # the next block's prefetched rows (issued before phase B)
     k("s_mov_b32 s28, 0")
     k.label(".Lgdn_c2")
     k("s_lshl_b32 s48, s28, 9")
     k("s_lshl_b32 s49, s28, 4")
     k("v_add_nc_u32_e32 v8, s48, v2")
     k("v_mov_b32_e32 v7, s49")
-    k("ds_load_b32 v9, v8 offset:%d" % GDN_OL)
-    k("ds_load_b128 v[10:13], v7 offset:%d" % GDN_RED)
-    k("s_add_u32 s50, s26, s28")
-    k("s_mul_i32 s30, s50, 0xc000")
-    k("s_add_u32 s30, s30, s22")
-    add64(k, 32, 8, "s30")
-    k("global_load_b32 v14, v2, s[32:33]")  # z[t][hv][j]
+    VAL, RED, ZV = [16, 17, 18, 19], [20, 24, 28, 32], [9, 10, 11, 12]  # v64..v107: next block's q rows
+    TMPS = [36, 42, 48, 54]
+    for i in range(4):
+        k("ds_load_b32 v%d, v8 offset:%d" % (VAL[i], GDN_OL + 512 * i))
+        k("ds_load_b128 v[%d:%d], v7 offset:%d" % (RED[i], RED[i] + 3, GDN_RED + 16 * i))
+    for i in range(4):
+        k("ds_load_b32 v%d, v8 offset:%d" % (ZV[i], GDN_ZL + 512 * i))  # z of token s28 + i
     k("s_waitcnt lgkmcnt(0)")
-    k("v_add_f32_e32 v10, v10, v11")
-    k("v_add_f32_e32 v10, v10, v12")
-    k("v_add_f32_e32 v10, v10, v13")
-    k("v_mul_f32_e32 v10, 0x3c000000, v10")  # / 128
-    k("v_add_f32_e32 v10, %s, v10" % EPS)
-    k("v_rsq_f32_e32 v10, v10")
-    k("v_mul_f32_e32 v9, v9, v10")
-    k("v_mul_f32_e32 v9, v9, v5")
-    k("s_waitcnt vmcnt(0)")
-    sigmoid(k, 14, 14)
-    k("v_mul_f32_e32 v9, v9, v14")
-    k("s_mul_i32 s30, s50, 0x1400")  # t * 5120
+    for i in range(4):
+        r = RED[i]
+        k("v_add_f32_e32 v%d, v%d, v%d" % (r, r, r + 1))
+        k("v_add_f32_e32 v%d, v%d, v%d" % (r, r, r + 2))
+        k("v_add_f32_e32 v%d, v%d, v%d" % (r, r, r + 3))
+        k("v_mul_f32_e32 v%d, 0x3c000000, v%d" % (r, r))  # / 128
+        k("v_add_f32_e32 v%d, %s, v%d" % (r, EPS, r))
+        k("v_rsq_f32_e32 v%d, v%d" % (r, r))
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (VAL[i], VAL[i], r))
+        k("v_mul_f32_e32 v%d, v%d, v5" % (VAL[i], VAL[i]))
+        sigmoid(k, ZV[i], ZV[i])
+        k("v_mul_f32_e32 v%d, v%d, v%d" % (VAL[i], VAL[i], ZV[i]))
     k("s_lshl_b32 s31, s2, 2")
     k("s_add_u32 s31, s31, s29")
     k("s_mul_i32 s31, s31, 40")  # Q8_1 block (hv*4 + w)
-    k("s_add_u32 s30, s30, s31")
-    add64(k, 40, 4, "s30")
-    q8_1_block(k, 9, 1, 46, 51, 40)
-    k("s_add_u32 s28, s28, 1")
+    for i in range(4):
+        k("s_add_u32 s50, s26, s28")
+        k("s_add_u32 s50, s50, %d" % i)
+        k("s_mul_i32 s30, s50, 0x1400")  # t * 5120
+        k("s_add_u32 s30, s30, s31")
+        add64(k, 52 + 2 * i, 4, "s30")
+    q8_1_block4_dpp(k, VAL, 1, TMPS, [52, 54, 56, 58], "s28", "s27", 38, 39)
+    k("s_add_u32 s28, s28, 4")
     k("s_cmp_lt_u32 s28, s27")
     k("s_cbranch_scc1 .Lgdn_c2")
     k("s_barrier")  # LDS reuse by the next block
@@ -458,7 +803,7 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
         k("global_store_b32 v2, v%d, s[32:33] offset:%d" % (S0 + i, (i % 8) * 512))
         if i % 8 == 7 and i != 127:
             add64(k, 32, 32, "0x1000")
-    return k.text(72, GDN_LDS, 256, 56, doc)
+    return k.text(96, GDN_LDS, 256, 106, doc)
 
 
 # ------------------------------------------------------------------------------------------------
@@ -475,6 +820,8 @@ comes from the state rows (state[3 + t - d]). One b128 load per row per thread; 
 the cache. Grid n * 2048 threads (8 WGs per token).
 mode 1 (state): thread cg loads the 3 old state rows, then writes state[k] = x[n-3+k] (or the old
 row n+k when n-3+k < 0). Grid 2048 threads. Run after mode 0 (barrier): the state decode reads next.
+mode 2 (state, f16 rows): mode 1 for f16 QKVZ rows (24576 B per token, the pf_gemm_h16o_gdn_in output); the
+f16 values convert to f32 exactly.
 
 Kernarg (40 B):
   +0x00 u64 out     f32 rows, 32768 B per token (qkv_conv)
@@ -537,40 +884,59 @@ Launch: block_x = 256, grid_x = n * 2048 (mode 0) or 2048 (mode 1), lds 0
     k.label(".Lconv_state")
     k("s_cmp_ge_u32 s2, 8")
     k("s_cbranch_scc1 .Lconv_end")
-    k("global_load_b128 v[20:23], v2, s[8:9]")
-    add64(k, 18, 8, "0x8000")
-    k("global_load_b128 v[24:27], v2, s[18:19]")
-    add64(k, 18, 8, "0x10000")
-    k("global_load_b128 v[28:31], v2, s[18:19]")
-    k("s_waitcnt vmcnt(0)")
-    # new row kk: idx = n - 3 + kk >= 0 ? qkvz[idx] : old[n + kk]
-    for kk in range(3):
-        lab_old, lab_dn = k.lab("old"), k.lab("dn")
-        dst = 32 + 4 * kk
-        k("s_add_u32 s16, s12, %d" % kk)
-        k("s_cmp_lt_u32 s16, 3")
-        k("s_cbranch_scc1 %s" % lab_old)
-        k("s_sub_u32 s16, s16, 3")
-        k("s_mul_i32 s16, s16, 0xc000")
-        add64(k, 18, 6, "s16")
-        k("global_load_b128 v[%d:%d], v2, s[18:19]" % (dst, dst + 3))
-        k("s_branch %s" % lab_dn)
-        k.label(lab_old)
-        # old row index n + kk (< 3): select from v[20..31] by scalar branch
-        for o in range(3):
-            lab_no = k.lab("no")
-            k("s_cmp_lg_u32 s16, %d" % o)
-            k("s_cbranch_scc1 %s" % lab_no)
-            for c in range(4):
-                k("v_mov_b32_e32 v%d, v%d" % (dst + c, 20 + 4 * o + c))
-            k.label(lab_no)
-        k.label(lab_dn)
-    k("s_waitcnt vmcnt(0)")
-    k("global_store_b128 v2, v[32:35], s[8:9]")
-    add64(k, 18, 8, "0x8000")
-    k("global_store_b128 v2, v[36:39], s[18:19]")
-    add64(k, 18, 8, "0x10000")
-    k("global_store_b128 v2, v[40:43], s[18:19]")
+    k("v_lshlrev_b32_e32 v44, 3, v1")  # cg * 8: 4 halves (mode 2)
+    k("s_cmp_eq_u32 s13, 2")
+    k("s_cbranch_scc1 .Lconv_state_h")
+    for h16 in (False, True):
+        if h16:
+            k.label(".Lconv_state_h")
+        k("global_load_b128 v[20:23], v2, s[8:9]")
+        add64(k, 18, 8, "0x8000")
+        k("global_load_b128 v[24:27], v2, s[18:19]")
+        add64(k, 18, 8, "0x10000")
+        k("global_load_b128 v[28:31], v2, s[18:19]")
+        k("s_waitcnt vmcnt(0)")
+        # new row kk: idx = n - 3 + kk >= 0 ? qkvz[idx] : old[n + kk]
+        for kk in range(3):
+            lab_old, lab_dn = k.lab("old"), k.lab("dn")
+            dst = 32 + 4 * kk
+            k("s_add_u32 s16, s12, %d" % kk)
+            k("s_cmp_lt_u32 s16, 3")
+            k("s_cbranch_scc1 %s" % lab_old)
+            k("s_sub_u32 s16, s16, 3")
+            if h16:  # f16 rows, 24576 B per token: halves into the upper dwords, exact f32 after the wait
+                k("s_mul_i32 s16, s16, 0x6000")
+                add64(k, 18, 6, "s16")
+                k("global_load_b64 v[%d:%d], v44, s[18:19]" % (dst + 2, dst + 3))
+                k("s_waitcnt vmcnt(0)")
+                k("v_cvt_f32_f16_e64 v%d, v%d" % (dst, dst + 2))
+                k("v_lshrrev_b32_e32 v%d, 16, v%d" % (dst + 1, dst + 2))
+                k("v_cvt_f32_f16_e64 v%d, v%d" % (dst + 1, dst + 1))
+                k("v_cvt_f32_f16_e64 v%d, v%d" % (dst + 2, dst + 3))
+                k("v_lshrrev_b32_e32 v%d, 16, v%d" % (dst + 3, dst + 3))
+                k("v_cvt_f32_f16_e64 v%d, v%d" % (dst + 3, dst + 3))
+            else:
+                k("s_mul_i32 s16, s16, 0xc000")
+                add64(k, 18, 6, "s16")
+                k("global_load_b128 v[%d:%d], v2, s[18:19]" % (dst, dst + 3))
+            k("s_branch %s" % lab_dn)
+            k.label(lab_old)
+            # old row index n + kk (< 3): select from v[20..31] by scalar branch
+            for o in range(3):
+                lab_no = k.lab("no")
+                k("s_cmp_lg_u32 s16, %d" % o)
+                k("s_cbranch_scc1 %s" % lab_no)
+                for c in range(4):
+                    k("v_mov_b32_e32 v%d, v%d" % (dst + c, 20 + 4 * o + c))
+                k.label(lab_no)
+            k.label(lab_dn)
+        k("s_waitcnt vmcnt(0)")
+        k("global_store_b128 v2, v[32:35], s[8:9]")
+        add64(k, 18, 8, "0x8000")
+        k("global_store_b128 v2, v[36:39], s[18:19]")
+        add64(k, 18, 8, "0x10000")
+        k("global_store_b128 v2, v[40:43], s[18:19]")
+        k("s_branch .Lconv_end")
     k.label(".Lconv_end")
     return k.text(40, 0, 48, 24, doc)
 
@@ -1038,6 +1404,7 @@ def check_vopd(text):
 
 GEN = {
     "pf_gdn_scan": gen_gdn_scan,
+    "pf_gdn_scan_h": lambda: gen_gdn_scan(True),
     "pf_conv_c": gen_conv_c,
     "pf_misc_ple_gate": gen_ple_gate,
     "pf_misc_ple_conv": gen_ple_conv,
