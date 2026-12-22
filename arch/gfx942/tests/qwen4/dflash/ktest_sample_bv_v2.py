@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ktest_sample_bv_v2.py - Verify k_sample_bv_v2 against a CPU oracle and benchmark on MI300X."""
 
 import sys

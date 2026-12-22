@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Mirage ROCjitsu tests for the DSpark persistent TP4 Markov + confidence head kernels
 (single-sequence k_dspark_markov_conf.bin and 1..8-sequence batched k_dspark_markov_conf_t4.bin):
   - Bit-exact single-sequence vs batched parity AND independent NumPy FP32 Markov/confidence oracle

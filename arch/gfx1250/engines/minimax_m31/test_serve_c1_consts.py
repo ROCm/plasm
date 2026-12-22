@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU check: the C1 HTTP server and the engine agree on the sequence limit,
 vocabulary and EOS ID in every build mode.
 

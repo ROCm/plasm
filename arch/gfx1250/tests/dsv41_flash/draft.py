@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """DSpark CPU oracle. State is separate from the backbone Cache."""
 from dataclasses import dataclass, field

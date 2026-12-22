@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Generate binary 1-GPU test fixtures (.bin) for DeepSeek-V4.1-Flash E2-1 TP4
 Routed MoE W4A8 small-M kernels:

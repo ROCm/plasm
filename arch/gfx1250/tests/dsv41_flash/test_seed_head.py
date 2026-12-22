@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Simulate prompt-tail and dense BF16 heads with the same WMMA model."""
 from test_head_cpu import Head, keys, build, pack_bf, ct, np, V, D, TILES

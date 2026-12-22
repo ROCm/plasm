@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Benchmark & verify Ergo elementwise kernels (ag_consume, ag_consume_mx, boundary_attn,
 boundary_moe, moe_combine_m32, moe_combine_m32_ns) across small, med, and large M on gfx1250.
 

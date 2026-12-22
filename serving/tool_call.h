@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/tool_call.h - Qwen4 tool calling and reasoning for the OpenAI-compatible fronts (C11, libc only).
  *

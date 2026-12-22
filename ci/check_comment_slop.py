@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ci/check_comment_slop.py - flag comment slop in a diff.
 
 Two kinds of slop are flagged:

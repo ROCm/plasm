@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Mirage ROCjitsu tests for BF16 head, parallel argmax, GemmaRMSNorm, embed, and F32 GEMV."""
 import os
 import struct

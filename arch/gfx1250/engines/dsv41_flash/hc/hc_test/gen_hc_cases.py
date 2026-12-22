@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """GPU fixtures for k_dsv41_hc_seam: inputs + reference outputs (test_hc_seam.reference).
 Format DSV4HCS1: u32 M, n_src, has_fn, src_kind; then src f32 [n_src][M][5120] (src_kind 1:

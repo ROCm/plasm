@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Require a zero DS count on all incoming paths of each workgroup barrier."""
 from pathlib import Path

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/test_openai_serve_conn.c - the connection state machine of plasm_openai_serve.c with the raw
  * syscalls of http_epoll.o mocked: lingering close, combined EPOLLIN|EPOLLOUT events and request-line checks.

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """dbu_fix.py (Agent T) - lean def-before-use checker: per-basic-block bitset fixpoint, NO path enumeration, NO symbolic facts.
 
   dbu_fix.py [--json OUT] [--max-per-kernel N] [--mem-gb G] [--fail-undef-all] BIN_OR_DIR [...]

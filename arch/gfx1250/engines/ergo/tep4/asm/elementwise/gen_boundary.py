@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Hand-written gfx1250 ASM generator for ergo_boundary_attn & ergo_boundary_moe.
 
   python3 gen_boundary.py HAS_SHARED BLOCK [NAME] [OUT_DIR]

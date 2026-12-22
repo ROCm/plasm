@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Check ownership after the service watchdog drops a blocked request."""
 import platform
 import shutil

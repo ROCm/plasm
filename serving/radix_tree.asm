@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/radix_tree.asm
 ; Zero-Libc Arena-Allocated RadixAttention Prefix Tree (16-Token Page Granularity)

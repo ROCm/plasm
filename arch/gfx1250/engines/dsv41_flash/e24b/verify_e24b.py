@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Static ISA, AMDHSA descriptor, dual-NASM, co2plasm, and CFG barrier verifier
 for DeepSeek-V4.1-Flash E2-4b Engram kernels (gfx1250, wave32).

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Hand-written gfx1250 ASM generator for ergo_moe_combine_m32 & ergo_moe_combine_m32_ns.
 
   python3 gen_moe_combine.py HAS_SHARED BLOCK [NAME] [OUT_DIR]

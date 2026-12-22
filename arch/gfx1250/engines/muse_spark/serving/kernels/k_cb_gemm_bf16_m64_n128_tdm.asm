@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_gemm_bf16_m64_n128_tdm.asm
 ; GFX1250 TDM Async DMA High-AI Wide-M/N (M_TILE=64, N_TILE=128, K_TILE=64 BF16)

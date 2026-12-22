@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Exercise the actual flush handler with in-memory connections and a reset spy."""
 import json
 import platform

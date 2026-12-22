@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """TP4 shared BF16 vocabulary head tests. CPU only."""
 import ctypes as ct

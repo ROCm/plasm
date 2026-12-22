@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Mirage ROCjitsu tests for DSpark draft backbone kernels:
   - k_aux_capture_bf16 (FP32 -> BF16 RNE ring capture + seq_slot == -1 guard)
   - k_dspark_fc_bf16 (BF16 WMMA FC GEMM, contiguous & indirect row pointers)

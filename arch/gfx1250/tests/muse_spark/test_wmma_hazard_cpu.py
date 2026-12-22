@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Build real gfx1250 images in fresh directories to avoid stale TP flags."""
 import hashlib
 import os

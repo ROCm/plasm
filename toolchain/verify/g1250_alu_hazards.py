@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx1250 VALU <-> memory VGPR hazard checker for plasm kernel images.
 
 gfx1250 does not interlock VGPRs between the VALU and the memory pipes (verified on MI455X 12-17; the

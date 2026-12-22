@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """GPU fixtures for k_dsv41_router. Format DSV4RTR1: u32 M, E, top_k, max_tasks; xn bf16 [M][5120],
 w bf16 [E][5120], bias f32 [E]; expected ids i32 [M][top_k], weights f32 [M][top_k], u32 n_tasks,

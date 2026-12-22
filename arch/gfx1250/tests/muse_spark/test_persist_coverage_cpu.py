@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Check the real TP4 loop bounds without dispatching any kernels."""
 import os
 import re

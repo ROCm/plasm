@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """check_lmh.py [--plant] <dump> - check a gpu_test_lmh dump (LM-head screen + exact candidate rescoring).
 
 1. Screen bytes EXACTLY equal to this file's build from the Q4_0 rows (layout of gen_lmh.py; the GPU test built

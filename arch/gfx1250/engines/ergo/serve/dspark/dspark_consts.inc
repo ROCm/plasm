@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/dspark/dspark_consts.inc
 ; Ergo DSpark drafter (Ergo-dspark, DSparkDraftModel, model_type qwen3, pure BF16) constants,

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Hardware repeatability regression for Muse serving on four gfx1250 devices.
 
 Depends on PR #28 (safe SIGINT/SIGTERM drain before teardown).

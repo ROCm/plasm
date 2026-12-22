@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # run_cpu_checks.sh - every CPU-side check of the pf_gemm kernels (any x86-64 Linux; no GPU).
 #   1. build_pf.sh: generate, assemble (llvm-mc gfx1100), mkblob, verify gfx1100/1101/1102, register/LDS budget
 #   2. pf_selftest: float64 references == llama.cpp's own dequantize_row_* (needs GGML_DIR with ggml-quants.c

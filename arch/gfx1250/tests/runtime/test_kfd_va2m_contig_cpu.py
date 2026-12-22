@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only unit tests for gfx1250 2 MiB VA alignment and contiguous VRAM allocation.
 
 Tests the live assembly in arch/gfx1250/runtime/kfd_mgpu.asm and kfd_consts.inc

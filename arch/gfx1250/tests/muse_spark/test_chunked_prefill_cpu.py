@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Check the four BF16 dependency sites in the single-request prefill image."""
 import os
 import shutil

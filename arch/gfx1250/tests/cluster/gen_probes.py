@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx1250 probes for kernarg preload, workgroup clusters and TDM multicast (emits plasm .asm files).
 
   python3 gen_probes.py <outdir>     then nasm each <outdir>/*.asm (see Makefile), run with run_probes.py

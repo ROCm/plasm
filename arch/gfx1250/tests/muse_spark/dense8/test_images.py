@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Check the four descriptors and the three-stage tensor pipeline offline."""
 import re
 import shutil

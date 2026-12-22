@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_gqa_splitkv_merge_bf16_ergo.asm
 ; Ergo (head_dim 128) FlashDecoding split-KV LSE merge -> RNE BF16. Merge only:

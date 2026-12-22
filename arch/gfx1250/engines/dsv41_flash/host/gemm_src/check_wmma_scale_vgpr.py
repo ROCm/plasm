@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """ISA rule check for generated Plasm asm (co2plasm comments): every v_wmma_scale* instruction must take
 both scale operands (the last two) from VGPRs. On gfx1250 an SGPR scaleA (e.g. from readfirstlane) gives

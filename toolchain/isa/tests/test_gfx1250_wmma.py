@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Static gfx1250 WMMA checks for Plasm flat kernel images (256-byte header)."""
 import re
 import subprocess

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Exercise the legacy TP8 host dispatch without linking a device runtime."""
 import platform
 import re
