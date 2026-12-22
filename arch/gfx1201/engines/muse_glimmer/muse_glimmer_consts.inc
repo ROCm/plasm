@@ -44,6 +44,31 @@
 ; Maximum batch rows for decode/verify & prefill chunk size (WMMA BM=32xBN=128 + BQ=8 Flash-GQA)
 %define MG_MAX_B            16
 %define MG_PF_CHUNK         512
+; CB: prefill rows per step while other slots are decoding (mixed prefill + decode steps)
+%ifndef MG_MIX_PF_ROWS
+%define MG_MIX_PF_ROWS      256
+%endif
+; Split-KV decode attention: positions per KV chunk (fixed -> batch-invariant partition)
+; and the ml_part offset inside the ACT_FFN_GU scratch (O_part uses the space below it).
+%ifndef MG_DEC_LOG2_CHUNK
+%define MG_DEC_LOG2_CHUNK   9
+%endif
+%if MG_DEC_LOG2_CHUNK < 4
+%fatal "MG_DEC_LOG2_CHUNK must be >= 4 (k_gqa_dec_sk_s1 reads the KV range in 16-position tiles)"
+%endif
+%define MG_DEC_ML_OFF       0x4C00000
+; Split-K (log2 parts) of the 6656-row target GEMMs (O-proj K=4096, FFN down K=19968), which
+; have too few waves to saturate memory; parts land in ACT_FFN_GU and are summed in part
+; order by k_postnorm_res_prenorm_q8. Fixed per shape, so results are batch-invariant.
+; Prefill (B = 512) with 4 parts uses 54.5 MB of the 78 MB ACT_FFN_GU. Default off: with
+; k_q4k_wmma_sk's whole-superblock prefetch the unsplit GEMMs are faster at B = 16
+; (O 31 + down 128 us vs 2 x 84.5 us split), and unsplit stays bit-exact with b16/pf.
+%ifndef MG_O_LOG2_KSPLIT
+%define MG_O_LOG2_KSPLIT    0
+%endif
+%ifndef MG_DOWN_LOG2_KSPLIT
+%define MG_DOWN_LOG2_KSPLIT 0
+%endif
 %define MG_TAP_STRIDE       (MG_PF_CHUNK * MG_D_MODEL * 4)      ; 13,631,488 B (0xD00000)
 %ifndef MG_MAX_SLOTS
 %define MG_MAX_SLOTS        16
@@ -121,12 +146,13 @@ endstruc
 %define ACT_DF_TOPK_PI      0xF5F0000       ; U32 [64, 1024]   =    262,144 B (0x0040000)
 %define ACT_DF_LOGITS       0xF630000       ; F32 [64, 202048] = 51,724,288 B (0x3160000)
 %define ACT_TOTAL_BYTES     0x12800000      ; 296 MiB total
+%define ACT_FFN_GU_BYTES    (ACT_FFN_Q8 - ACT_FFN_GU)   ; 0x4E00000 (78 MiB)
 
 ; DFlash-2 constants & per-layer descriptor (128 bytes x 5 layers)
 %define DF_N_LAYER          5
 %define DF_MAX_B            64
 %ifndef DF_B
-%define DF_B                24
+%define DF_B                16
 %endif
 %if DF_B < 2 || DF_B > DF_MAX_B
 %fatal "DF_B must be in [2, DF_MAX_B (64)]"
@@ -138,6 +164,40 @@ endstruc
 %define DF_SEL_RANK         256
 %define DF_TOP_K            16
 %define DF_KV_SLOT_BYTES    (2048 * 2048)   ; 4 MiB per slot per layer (2048 pos * 8 KV * 128 * 2B)
+
+; Compile-time bounds of the ACT_FFN_GU scratch.
+; Split-K GEMM partials: 2^log2 parts of F32 [MG_PF_CHUNK, MG_D_MODEL] (13 MiB each), so
+; log2 <= 2 (4 parts, 52 MiB) fits and 3 (104 MiB) does not.
+%if ((MG_PF_CHUNK * MG_D_MODEL * 4) << MG_O_LOG2_KSPLIT) > ACT_FFN_GU_BYTES
+%fatal "MG_O_LOG2_KSPLIT must be <= 2: its split-K partials must fit in ACT_FFN_GU"
+%endif
+%if ((MG_PF_CHUNK * MG_D_MODEL * 4) << MG_DOWN_LOG2_KSPLIT) > ACT_FFN_GU_BYTES
+%fatal "MG_DOWN_LOG2_KSPLIT must be <= 2: its split-K partials must fit in ACT_FFN_GU"
+%endif
+; Per-row Split-KV decode attention (dispatch_dec_attn; not used by -DGFX1151 builds):
+; O partials = n_splits * rows * 2 KV heads * 8 KiB at ACT_FFN_GU, ml partials = n_splits * rows
+; * 256 B at ACT_FFN_GU + MG_DEC_ML_OFF. Worst case: n_splits = every chunk of [0, MG_MAX_SEQ)
+; (a global layer at the last position); rows = one per decoding slot (CB, capped at DF_MAX_B),
+; DF_B (DFlash-2 verify) or MG_MAX_B (--tf blocks).
+%ifndef GFX1151
+%assign MG_DEC_MAX_SPLITS   (((MG_MAX_SEQ - 1) >> MG_DEC_LOG2_CHUNK) + 1)
+%assign MG_DEC_MAX_ROWS     MG_MAX_B
+%if DF_B > MG_DEC_MAX_ROWS
+%assign MG_DEC_MAX_ROWS     DF_B
+%endif
+%if MG_MAX_SLOTS > MG_DEC_MAX_ROWS
+%assign MG_DEC_MAX_ROWS     MG_MAX_SLOTS
+%endif
+%if MG_DEC_MAX_ROWS > DF_MAX_B
+%assign MG_DEC_MAX_ROWS     DF_MAX_B
+%endif
+%if MG_DEC_MAX_SPLITS * MG_DEC_MAX_ROWS * 2 * 8192 > MG_DEC_ML_OFF
+%fatal "Split-KV decode O partials do not fit below MG_DEC_ML_OFF: raise MG_DEC_LOG2_CHUNK"
+%endif
+%if MG_DEC_ML_OFF + MG_DEC_MAX_SPLITS * MG_DEC_MAX_ROWS * 256 > ACT_FFN_GU_BYTES
+%fatal "Split-KV decode ml partials do not fit in ACT_FFN_GU: raise MG_DEC_LOG2_CHUNK"
+%endif
+%endif
 
 struc DFLayer
     .attn_norm:         resq 1      ; F32 [6656]
