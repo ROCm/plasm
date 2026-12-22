@@ -55,6 +55,11 @@ Opt-in environment variables:
   and packed activations. Token choices may change.
 - `DSV41_GEMM_MID_MIN=n`: first row count (exclusive, 32..95) of the M32X64 / K4 GEMMs, default 64. WQKV_A keeps its own
   limit, `DSV41_GEMM_MID_MIN_WQKV_A`, default 64; the larger of the two counts.
+- `DSV41_GEMM_TDM5=<mask>` (`1` WO_A, `2` WQKV_A, `3` both; default off; requires `DSV41_GEMM_PLANE=1`, and `PL_FUSE_EPI` for WO_A):
+  runs `k_dsv41_gemm_mxfp8_m32x32_tdm5.bin` (5-stage TDM, 32x32, 4 waves, LDS 168960, ks=1) for `17 <= M <= 96` using
+  native compact weight scales. It takes priority over K4 at those row counts. The normal dispatch applies outside that range.
+  Set `DSV41_GEMM_TDM=10` and `DSV41_GEMM_TDM5=3` to select all four weights. Only WQ_B and WO_B need expanded scales.
+  Rebuild with `sh gemm_src/build_tdm5.sh OUT`. Startup checks the image size and FNV-1a checksum.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).
 - `DSV41_INDEX_STAGE=1` and `DSV41_TILE_CACHE=1`: staged index publish and the per-slot index tile cache.

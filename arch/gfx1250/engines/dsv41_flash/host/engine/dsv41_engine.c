@@ -126,6 +126,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (dsv41_gemm_m32_enabled() && !g_gemm_plane) { *why = "gemm_m32x64 requires gemm_plane"; return -2; }
     if (dsv41_gemm_k4_enabled() && !g_gemm_plane) { *why = "gemm_k4 requires gemm_plane"; return -2; }
     if (dsv41_gemm_tdm_mask() && !g_gemm_plane) { *why = "gemm_tdm requires gemm_plane"; return -2; }
+    if (dsv41_gemm_tdm5_mask() && !g_gemm_plane) { *why = "gemm_tdm5 requires gemm_plane"; return -2; }
     if (g_gemm_m16_inreg && !g_gemm_plane) { *why = "gemm_m16_inreg requires gemm_plane"; return -2; }
     if (g_router_v3 && g_router_big_v2) { *why = "router_v3 and router_big_v2 are mutually exclusive"; return -2; }
     if (g_router_fast != dsv41_router_fast_enabled()) { *why = "router_fast mismatch between planner and engine"; return -2; }
@@ -148,6 +149,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_K4 && !dsv41_gemm_k4_enabled()) continue;
         if (k == K_GEMM_K8 && !(dsv41_gemm_k8_mask() & 7)) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
+        if (k == K_GEMM_TDM5 && !dsv41_gemm_tdm5_mask()) continue;
         if ((tg16 || tg8) && !g_seam_push) continue;    /* the tg16 / tg8 builds exist only with the push protocol */
         if (tg8 && !dsv41_seam_tg8_enabled()) continue; /* tg8 blobs only with DSV41_SEAM_TG8 */
         if (kv4 && (!dsv41_kv4() || !dsv41_kernel_has_kv4(k))) continue;   /* KV4 blobs only with DSV41_KV4 */
@@ -205,6 +207,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_K4) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_k4.bin"; return -2; }
         if (!b && k == K_GEMM_K8) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_k8.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
+        if (!b && k == K_GEMM_TDM5) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"; return -2; }
         if (!b && dsv41_kernel_is_tdm(k)) {   /* even with missing blobs allowed: the table names only enabled rows */
             static char msg[300];
             snprintf(msg, sizeof msg, "missing %s (DSV41_GEMM_TDM)", name);
@@ -273,6 +276,15 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                 if (n != 9624u || tag != UINT64_C(0x60c344bc70b1f4a0)) {
                     free(b); *why = "wrong WQ_B TDM image"; return -2;
                 }
+            }
+        }
+        /* Pin the opt-in TDM5 blob to the reviewed image (sha256 8bd3cc32ded9).
+         * Refresh byte count and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_m32x32_tdm5.asm. */
+        if (k == K_GEMM_TDM5) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != 9976u || tag != UINT64_C(0xf2755e2a2675151d)) {
+                free(b); *why = "wrong gemm tdm5 image"; return -2;
             }
         }
         ek->lds = lds;

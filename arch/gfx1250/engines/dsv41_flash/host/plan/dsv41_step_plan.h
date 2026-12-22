@@ -66,6 +66,7 @@ typedef enum {
     K_GEMM_K4,        /* 8-wave 32x32 in-LDS split-K MXFP8 GEMM (M in 65..96 by default, ks=1) */
     K_GEMM_K8,        /* 8-wave 16x32 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, any epilogue) */
     K_GEMM_K16,       /* 8-wave 16x16 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, EPI_NONE / EPI_PUSH) */
+    K_GEMM_TDM5,      /* 4-wave 32x32 5-stage TDM MXFP8 GEMM (M in 17..96, ks=1, native compact ws) */
     K_GEMM_TDM0,      /* n32k4-scale GEMMs: K_GEMM_TDM0 + row of dsv41_gemm_tdm (M in 17..96, ks=1) */
     K_GEMM_TDM_END = K_GEMM_TDM0 + 8,   /* PL_TDM_ROWS */
     K_COUNT = K_GEMM_TDM_END
@@ -240,6 +241,18 @@ void dsv41_kernels_use_gemm_m16_inreg(int on);
 #define PL_GEMM_K16_LDS     8192u
 void dsv41_kernels_use_gemm_k8_mask(int mask);
 int dsv41_gemm_k8_mask(void);
+/* opt-in (DSV41_GEMM_TDM5=mask, needs DSV41_GEMM_PLANE=1): 5-stage TDM MXFP8 GEMM for M in 17..96
+ * (32x32 tile, 4 waves = 128 thr, LDS 168960, ks=1, native compact ws; zero loader change).
+ * bit0 (1) = W_WO_A (EPI_MXFP8, needs PL_FUSE_EPI), bit1 (2) = W_WQKV_A (EPI_NONE), 3 = both.
+ * Mutually exclusive per weight with DSV41_GEMM_TDM (bit0=W_WQKV_A, bit2=W_WO_A).
+ * Returns 0 on success, -1 on bad mask, -2 on weight conflict with DSV41_GEMM_TDM. */
+#define PL_GEMM_TDM5_BLOCK  128u
+#define PL_GEMM_TDM5_LDS    168960u
+#define PL_GEMM_TDM5_MIN_M  17u
+#define PL_GEMM_TDM5_MAX_M  PL_MAX_M
+#define PL_GEMM_TDM5_MASK   3u
+int dsv41_kernels_use_gemm_tdm5_mask(int mask);
+int dsv41_gemm_tdm5_mask(void);
 /* opt-in (DSV41_GEMM_TDM=mask, needs DSV41_GEMM_PLANE=1): GEMMs of the masked weights that read the n32k4
  * weight scales (dsv41_ws_n32k4.h). bit0 W_WQKV_A, bit1 W_WQ_B, bit2 W_WO_A, bit3 W_WO_B.
  * One table row = one blob with its packet shape and M range. To plug a kernel in, edit only its row (or

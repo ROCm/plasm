@@ -500,6 +500,42 @@ int main(int argc, char **argv) {
                         t->wt, t->min_m, t->max_m, t->blob, t->m_tile, t->n_tile, t->block, t->cluster > 1 ? t->cluster : 1u, t->lds);
         }
     }
+    const char *tdm5_env = getenv("DSV41_GEMM_TDM5"); /* mask: 1 WO_A, 2 WQKV_A, 3 both; M 17..96, native compact ws */
+    if (tdm5_env && *tdm5_env && strcmp(tdm5_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(tdm5_env, &end, 10);
+        if (strspn(tdm5_env, "0123456789") != strlen(tdm5_env) || *end || v == 0 || v > PL_GEMM_TDM5_MASK) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_TDM5 (want 0 or mask 1..%u: 1=WO_A, 2=WQKV_A, 3=both)\n",
+                    (unsigned)PL_GEMM_TDM5_MASK);
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_TDM5 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if ((v & 1u) && !(flags & PL_FUSE_EPI)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5 bit 0 (WO_A) requires PL_FUSE_EPI (%u) in --flags\n",
+                    (unsigned)PL_FUSE_EPI);
+            return 2;
+        }
+        const int tdm_mask = dsv41_gemm_tdm_mask();
+        if ((v & 1u) && (tdm_mask & 4)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5=%lu conflicts with DSV41_GEMM_TDM=%d on WO_A (DSV41_GEMM_TDM bit 2)\n",
+                    v, tdm_mask);
+            return 2;
+        }
+        if ((v & 2u) && (tdm_mask & 1)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5=%lu conflicts with DSV41_GEMM_TDM=%d on WQKV_A (DSV41_GEMM_TDM bit 0)\n",
+                    v, tdm_mask);
+            return 2;
+        }
+        if (dsv41_kernels_use_gemm_tdm5_mask((int)v)) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM5=%lu rejected by planner\n", v);
+            return 2;
+        }
+        fprintf(stderr, "server: GEMM %s%s%s, %u <= M <= %u runs k_dsv41_gemm_mxfp8_m32x32_tdm5.bin "
+                        "(32x32, block %u, LDS %u, ks=1, native compact ws)\n",
+                (v & 1u) ? "WO_A" : "", (v == 3u) ? "+" : "", (v & 2u) ? "WQKV_A" : "",
+                (unsigned)PL_GEMM_TDM5_MIN_M, (unsigned)PL_GEMM_TDM5_MAX_M,
+                PL_GEMM_TDM5_BLOCK, PL_GEMM_TDM5_LDS);
+    }
     const char *dn_tile_env = getenv("DSV41_MOE_DN_TILE");
     const int dn_tile_on = dn_tile_env && !strcmp(dn_tile_env, "1");
     if (dn_tile_on) {

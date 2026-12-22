@@ -84,6 +84,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_GEMM_K4]   = {256, 16384, 216, PL_GEMM_K4_WIDE_LIMIT, "k_dsv41_gemm_mxfp8_m32x32_k4.bin"},
     [K_GEMM_K8]   = {256, 16384, 216, 16, "k_dsv41_gemm_mxfp8_m16x32_k8.bin"},
     [K_GEMM_K16]  = {256, 8192, 216, 16, "k_dsv41_gemm_mxfp8_m16x16_k8.bin"},
+    [K_GEMM_TDM5] = {PL_GEMM_TDM5_BLOCK, PL_GEMM_TDM5_LDS, 216, PL_GEMM_TDM5_MAX_M, "k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
 };
 
@@ -151,7 +152,25 @@ int dsv41_gemm_tdm_check(const Dsv41GemmTdm *t, const char **why) {
     return 0;
 }
 
-static int g_gemm_tdm;
+static int g_gemm_tdm, g_gemm_tdm5;
+static int tdm5_conflicts_tdm(int tdm5_mask, int tdm_mask) {
+    /* tdm5: bit0=W_WO_A, bit1=W_WQKV_A. tdm (ws_n32k4): bit0=W_WQKV_A, bit2=W_WO_A. */
+    return ((tdm5_mask & 1) && (tdm_mask & 4)) || ((tdm5_mask & 2) && (tdm_mask & 1));
+}
+int dsv41_gemm_tdm5_mask(void) { return g_gemm_tdm5; }
+int dsv41_kernels_use_gemm_tdm5_mask(int mask) {
+    g_gemm_tdm5 = 0;
+    if (mask < 0 || mask > (int)PL_GEMM_TDM5_MASK) return -1;
+    if (tdm5_conflicts_tdm(mask, g_gemm_tdm)) return -2;
+    g_gemm_tdm5 = mask;
+    return 0;
+}
+static int tdm5_runs(int wt, uint32_t M) {
+    if (M < PL_GEMM_TDM5_MIN_M || M > PL_GEMM_TDM5_MAX_M) return 0;
+    if (wt == W_WO_A)   return (g_gemm_tdm5 & 1) != 0;
+    if (wt == W_WQKV_A) return (g_gemm_tdm5 & 2) != 0;
+    return 0;
+}
 int dsv41_gemm_tdm_mask(void) { return g_gemm_tdm; }
 int dsv41_gemm_tdm_apply(const Dsv41GemmTdm *t, int mask) {
     const char *why;
@@ -163,6 +182,7 @@ int dsv41_gemm_tdm_apply(const Dsv41GemmTdm *t, int mask) {
     for (int i = 0; i < PL_TDM_ROWS; ++i)
         if (t[i].wt != W_NONE) have |= 1 << ws_n32k4_slot(t[i].wt);
     if (mask & ~have) return -1;
+    if (tdm5_conflicts_tdm(g_gemm_tdm5, mask)) return -1;
     for (int i = 0; i < PL_TDM_ROWS; ++i)
         if (t[i].wt != W_NONE && ((mask >> ws_n32k4_slot(t[i].wt)) & 1))
             dsv41_kernels[K_GEMM_TDM0 + i] = (Dsv41KernelInfo){t[i].block, t[i].lds, 216, t[i].max_m, t[i].blob};
@@ -466,6 +486,17 @@ static Dsv41Launch *gemm_k4(Ctx *c, int wt, uint32_t G, uint32_t N, uint32_t Kp,
     return l;
 }
 
+static Dsv41Launch *gemm_tdm5(Ctx *c, int wt, uint32_t G, uint32_t N, uint32_t Kp, int x, int y) {
+    const uint32_t M = c->M;
+    if ((N % 32u) != 0u || (Kp % 512u) != 0u || Kp < 2048u) { c->err = -4; return 0; }
+    const uint32_t wgs = (G * (N / 32u)) * cdiv(M, 32u);
+    Dsv41Launch *l = emit(c, K_GEMM_TDM5, wgs, RD((uint8_t)x), WR((uint8_t)y));
+    if (!l) return 0;
+    l->wt = (uint8_t)wt;
+    l->g_g = (uint16_t)G; l->g_n = N; l->g_kp = Kp; l->g_ks = 1;
+    return l;
+}
+
 static uint32_t tdm_grid(const Dsv41GemmTdm *t, uint32_t G, uint32_t N, uint32_t M) {
     return G * (N / t->n_tile) * cdiv(M, t->m_tile) * (t->cluster > 1 ? t->cluster : 1u);
 }
@@ -495,6 +526,8 @@ static Dsv41Launch *gemm_epi(Ctx *c, int wt, int mode, uint32_t G, uint32_t N, u
     const int tdm = tdm_row(c, wt);
     Dsv41Launch *l = tdm >= 0
         ? gemm_tdm(c, tdm, G, N, Kp, x, y)
+        : (wt == W_WO_A && tdm5_runs(W_WO_A, c->M))
+        ? gemm_tdm5(c, wt, G, N, Kp, x, y)
         : ((wt == W_WO_A || wt == W_WQ_B) && k4_runs(wt, c->M) && (N % 32u) == 0u)
         ? gemm_k4(c, wt, G, N, Kp, x, y)
         : ((g_gemm_m32 & m32_bit) && c->M > g_gemm_mid_min && c->M <= PL_MAX_M && (N % 64u) == 0u)
@@ -585,6 +618,8 @@ static void attention(Ctx *c, int L) {
     const int tdm_a = tdm_row(c, W_WQKV_A), tdm_o = tdm_row(c, W_WO_B);
     if (tdm_a >= 0)
         gemm_tdm(c, tdm_a, 1, QKV_A, DIM, B_XQ, B_QKV_A);
+    else if (tdm5_runs(W_WQKV_A, M))
+        gemm_tdm5(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else if (k4_runs(W_WQKV_A, M))
         gemm_k4(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else
@@ -913,6 +948,17 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (l->block != t->block || l->lds != t->lds || l->cluster != (t->cluster > 1 ? t->cluster : 0)) { *why = "gemm_tdm block, LDS or cluster differs from the table"; return (int)i + 1; }
             if (!tdm_io_ok(l)) { *why = "gemm_tdm buffers, weight layer, slot or zero flags"; return (int)i + 1; }
             if (l->grid_wgs != tdm_grid(t, l->g_g, l->g_n, l->M)) { *why = "gemm_tdm grid mismatch"; return (int)i + 1; }
+        }
+        if (l->kernel == K_GEMM_TDM5) {
+            if (!tdm5_runs(l->wt, l->M)) { *why = "gemm_tdm5 unexpected M, weight or disabled"; return (int)i + 1; }
+            if (l->g_n != tdm_n(l->wt) || l->g_g != (l->wt == W_WO_A ? WOA_G : 1u) ||
+                l->g_kp != (l->wt == W_WQKV_A ? DIM : WOA_K) || l->g_ks != 1u || l->g_flags || l->acc || l->cluster) {
+                *why = "gemm_tdm5 shape, ks, cluster or layout flags"; return (int)i + 1;
+            }
+            if (l->epi != (l->wt == W_WO_A ? 2u : 0u)) { *why = "gemm_tdm5 epilogue differs from its weight"; return (int)i + 1; }
+            if (l->block != PL_GEMM_TDM5_BLOCK || l->lds != PL_GEMM_TDM5_LDS) { *why = "gemm_tdm5 block or LDS differs from blob"; return (int)i + 1; }
+            if (!tdm_io_ok(l)) { *why = "gemm_tdm5 buffers, weight layer, slot or zero flags"; return (int)i + 1; }
+            if (l->grid_wgs != (l->g_g * (l->g_n / 32u)) * cdiv(l->M, 32u)) { *why = "gemm_tdm5 grid mismatch"; return (int)i + 1; }
         }
         if (l->kernel == K_GEMM_K4) {
             if (!k4_runs(l->wt, l->M)) { *why = "gemm_k4 unexpected M, weight or disabled"; return (int)i + 1; }
