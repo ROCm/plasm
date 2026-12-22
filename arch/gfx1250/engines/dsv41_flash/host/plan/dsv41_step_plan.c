@@ -33,7 +33,7 @@ const char *const dsv41_buf_names[B_COUNT] = {
     "inbox0", "inbox1", "inbox2", "logit_top", "top_ids", "eng_part", "eng_x", "eng_kv", "tap_x",
     "drun","dkeep","dnext","ddest","dpos","dmap","dproj","dx","dkv",
     "drope","dmain","ddirect","dnoise","dlogits","dconf","dtbox","derr","eng_ids","idx_merge0","idx_merge1","idx_cand",
-    "gemm_part","qkv_f",
+    "gemm_part","qkv_f","moe_sync",
 };
 
 /* block, LDS, kernarg bytes, max M rows; LDS and kernarg as in the blob headers */
@@ -80,6 +80,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_CONFIDENCE]= {256,32,48,DSV41_DRAFT_MAX,"k_dsv41_confidence.bin"},
     [K_MOE_GU_SH] = {32, 2048, 160, PL_MAX_M, "k_dsv41_moe_gu_w4a8_sh.bin"},    /* E2-1 v4 Dsv41MoeGuSharedArgs */
     [K_MOE_DN_SH] = {32, 0, 208, PL_MAX_M, "k_dsv41_moe_dn_w4a8_k640_sh.bin"},  /* Dsv41MoeDnSharedArgs */
+    [K_MOE_MONO]  = {PL_MOE_MONO_BLOCK, PL_MOE_MONO_LDS, 272, PL_MOE_MONO_MAX_M, "k_dsv41_moe_mono_m16_e384.bin"},  /* Dsv41MoeMonoArgs */
     [K_SEED_HEAD] = {256, 8192, 48, PL_MAX_M, "k_dsv41_seed_head.bin"},     /* Dsv41SeedHead, grid 2020 */
     [K_GEMM_M32]  = {128, 9476, 216, 96, "k_dsv41_gemm_mxfp8_m32x64.bin"},
     [K_GEMM_K4]   = {256, 16384, 216, PL_GEMM_K4_WIDE_LIMIT, "k_dsv41_gemm_mxfp8_m32x32_k4.bin"},
@@ -115,6 +116,13 @@ void dsv41_kernels_use_gu_mid(int on) { g_gu_mid = on != 0; }
 int  dsv41_gu_mid_enabled(void) { return g_gu_mid; }
 int  dsv41_launch_gu_mid(const Dsv41Launch *l) {
     return g_gu_mid && l->kernel == K_MOE_GU_SH && l->M >= PL_GU_MID_MIN_M && l->M <= PL_MAX_M;
+}
+static int g_moe_mono;
+void dsv41_kernels_use_moe_mono(int on) { g_moe_mono = on != 0; }
+int  dsv41_moe_mono_enabled(void) { return g_moe_mono; }
+int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags) {
+    const uint32_t need = PL_FUSE_MOE | PL_FUSE_SHARED;
+    return g_moe_mono && layer >= 0 && layer < PL_LAYERS && (flags & need) == need && M <= PL_MOE_MONO_MAX_M && ((PL_MOE_MONO_ROWS >> M) & 1u);
 }
 static int g_gemm_big2d, g_gemm_m32, g_gemm_k4, g_gemm_m16_inreg, g_router_big_v2, g_router_v3, g_router_fast;
 void dsv41_kernels_use_gemm_big2d(int on) { g_gemm_big2d = on != 0; }
@@ -486,6 +494,7 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
     if (g_gemm_c8) sz[B_GEMM_PART] = (uint64_t)PL_GEMM_C8_TILES * PL_GEMM_C8_PART;
     sz[B_DCONF]=4ull*5*b;
     if (g_wqb_in) sz[B_QKV_F] = 4ull * (m < PL_WQB_IN_MAX_M ? m : PL_WQB_IN_MAX_M) * QKV_A;   /* last: other offsets do not move */
+    if (g_moe_mono) sz[B_MOE_SYNC] = PL_MOE_MONO_SYNC;
     /* index scores are sized by the index planner per step (context dependent); KV pools and the
      * RoPE table live outside the step arena */
     uint64_t off = 0;
@@ -494,6 +503,7 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
         a->size[i] = sz[i];
         off += al(sz[i]);
     }
+    if (g_moe_mono) a->off[B_LAMPORT_ERR] = a->off[B_MOE_SYNC] + 4ull * PL_MOE_MONO_ERR;   /* one error word for the step */
     a->total = off;
     return 0;
 }
@@ -868,6 +878,17 @@ static void attention(Ctx *c, int L) {
 static int moe(Ctx *c) {
     const uint32_t M = c->M, E = c->layer>=40?128:E_ROUTED;
     const uint32_t max_tasks=c->layer>=40?draft_tasks(M):dsv41_moe_tasks_bound(M);
+    if (dsv41_moe_mono_runs(M, c->layer, c->p->flags)) {
+        /* B_MOE_SYNC: accumulated from zero, zero again when the launch ends. B_MOE_OUT stays untouched (zero). */
+        const int slot = (int)(c->p->n_allreduce++ % PL_LAMPORT_SLOTS);
+        Dsv41Launch *l = emit(c, K_MOE_MONO, PL_MOE_MONO_WGS, RD(B_XN, B_XQ),
+                              WR(B_MOE_SYNC, B_ROUTER_PART, B_TOPK_IDS, B_TOPK_W, B_MOE_ACT, (uint8_t)(B_INBOX0 + slot), B_LAMPORT_ERR));
+        if (!l) return -1;
+        l->wt = W_ROUTER; l->wt2 = W_MOE_GU;     /* + W_MOE_DN, W_SH8_GU, W_SH8_DN of the layer (kernarg builder) */
+        l->acc = 1; l->epi_zero = 1;
+        l->lamport_slot = (uint16_t)slot;
+        return slot;
+    }
     const int fast_rt   = g_router_fast && M <= PL_MAX_M;
     const int big_rt_v3 = g_router_v3 && M > PL_MAX_M;
     const int big_rt_v2 = !big_rt_v3 && g_router_big_v2 && M > PL_MAX_M;
@@ -958,6 +979,7 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
     p->flags = flags;
     for (int i = 0; i < B_COUNT; ++i) p->zero_at_init[i] = 0;
     p->zero_at_init[B_LOGIT_TOP] = 1;    /* the greedy head accumulates; the exchange clears it */
+    p->zero_at_init[B_MOE_SYNC] = (uint8_t)g_moe_mono;
     if (flags & PL_FUSE_ZERO) {          /* decided up front: a consumer must know before the producer runs */
         static const uint8_t acc_bufs[] = {B_QKV_A, B_Q_B, B_WO_A_OUT, B_PARTIAL, B_SH_GU, B_SH_OUT, B_MOE_OUT};
         for (unsigned i = 0; i < sizeof acc_bufs; ++i) p->zero_at_init[acc_bufs[i]] = 1;
@@ -1000,7 +1022,7 @@ static int is_pool(int b) { return b >= B_SWA_KV && b <= B_CSA2_PREV; }
 static int is_inbox(int b) { return b >= B_INBOX0 && b <= B_INBOX2; }
 static int is_external(int b) { return b==B_IDX_MERGE0 || b==B_IDX_MERGE1 || b==B_IDX_CAND || b==B_ENG_IDS || b==B_DRUN || b==B_DROPE || b==B_DMAIN || b==B_DDIRECT || is_pool(b) || is_input(b) || b == B_ROT || b == B_IDX_SCORE || b == B_ATTN_IDX; }
 static int is_pusher(const Dsv41Launch *l) {
-    return l->kernel == K_AR_PUSH || ((l->kernel == K_MOE_DN || l->kernel == K_MOE_DN_SH) && l->lamport_slot != 0xFFFF) ||
+    return l->kernel == K_AR_PUSH || ((l->kernel == K_MOE_DN || l->kernel == K_MOE_DN_SH || l->kernel == K_MOE_MONO) && l->lamport_slot != 0xFFFF) ||
            (l->lamport_slot != 0xFFFF && ((l->kernel >= K_GEMM_M1 && l->kernel <= K_GEMM_M6) || l->kernel == K_GEMM_M32 || l->kernel == K_GEMM_K4 ||
                                          l->kernel == K_GEMM_K8 || l->kernel == K_GEMM_K16 || dsv41_kernel_is_tdm(l->kernel) ||
                                          dsv41_kernel_is_c512(l->kernel)));
@@ -1065,6 +1087,16 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         if (l->n_rd > PL_MAX_RW || l->n_wr > PL_MAX_RW) { *why = "bad buffer count"; return (int)i + 1; }
         if (l->lamport_slot != 0xFFFF && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "bad Lamport slot"; return (int)i + 1; }
         if (l->kernel == K_AR_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push without a slot"; return (int)i + 1; }
+        if (l->kernel == K_MOE_MONO) {
+            if (!dsv41_moe_mono_runs(l->M, l->layer, p->flags)) { *why = "moe_mono disabled, or a row count, layer or flags it was not checked for"; return (int)i + 1; }
+            if (l->block != PL_MOE_MONO_BLOCK || l->lds != PL_MOE_MONO_LDS || l->grid_wgs != PL_MOE_MONO_WGS || l->cluster > 1) { *why = "moe_mono block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
+            if (l->lamport_slot >= PL_LAMPORT_SLOTS || !l->acc || !l->epi_zero || l->zrd || l->epi || l->g_flags) { *why = "moe_mono slot or zero flags"; return (int)i + 1; }
+            if (l->wl != l->layer || l->wt != W_ROUTER || l->wt2 != W_MOE_GU || l->n_rd != 2 || l->rd[0] != B_XN || l->rd[1] != B_XQ || l->n_wr != 7 ||
+                l->wr[0] != B_MOE_SYNC || l->wr[1] != B_ROUTER_PART || l->wr[2] != B_TOPK_IDS || l->wr[3] != B_TOPK_W || l->wr[4] != B_MOE_ACT ||
+                l->wr[5] != B_INBOX0 + l->lamport_slot || l->wr[6] != B_LAMPORT_ERR) { *why = "moe_mono weights or buffers"; return (int)i + 1; }
+            if (a && (a->size[B_MOE_SYNC] < PL_MOE_MONO_SYNC || a->off[B_LAMPORT_ERR] != a->off[B_MOE_SYNC] + 4ull * PL_MOE_MONO_ERR)) { *why = "moe_mono sync block or error word not in the arena"; return (int)i + 1; }
+        } else for (int j = 0; j < l->n_rd + l->n_wr; ++j)
+            if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_MOE_SYNC) { *why = "moe_mono sync block used by another kernel"; return (int)i + 1; }
         if (l->kernel == K_MOE_GU || l->kernel == K_MOE_DN || l->kernel == K_MOE_GU_SH || l->kernel == K_MOE_DN_SH) {
             /* early-exit grids must cover every task the router can emit (+ the shared tasks), and the arena must hold them */
             const int sh = l->kernel == K_MOE_GU_SH || l->kernel == K_MOE_DN_SH;

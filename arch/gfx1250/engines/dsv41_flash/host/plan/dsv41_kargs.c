@@ -379,6 +379,36 @@ static int build_moe_dn_sh(const B *c, uint8_t *out) {
     return 0;
 }
 
+/* one launch for the whole target MoE. The mid scratch (112 slots) lies at the start of B_MOE_ACT. */
+_Static_assert(MM_SYNC_BYTES == PL_MOE_MONO_SYNC && MM_ERR_WORD == PL_MOE_MONO_ERR && MM_WGS == PL_MOE_MONO_WGS &&
+               MM_THREADS == PL_MOE_MONO_BLOCK && MM_H == DIM && MM_I == MOE_I && MM_K == MOE_KP, "moe_mono shape");
+#define MONO_MIDS 112u
+static int build_moe_mono(const B *c, uint8_t *out) {
+    const Dsv41Launch *l = c->l;
+    const Dsv41WRef *w = c->b->w[l->wl], *gu = &w[W_MOE_GU], *dn = &w[W_MOE_DN], *sg = &w[W_SH8_GU], *sd = &w[W_SH8_DN];
+    if (c->a->size[B_MOE_SYNC] < MM_SYNC_BYTES || c->a->size[B_MOE_ACT] < (uint64_t)MONO_MIDS * (MOE_KP + MOE_KP / 32) ||
+        va(c, B_LAMPORT_ERR) != va(c, B_MOE_SYNC) + 4ull * MM_ERR_WORD) return -1;
+    if (!w[W_ROUTER].a || !w[W_ROUTER].b || !gu->a || !gu->b || !gu->c || !gu->d || !dn->a || !dn->b ||
+        !sg->a || !sg->b || !sg->c || !sg->d || !sd->a || !sd->b) return -1;
+    Dsv41MoeMonoArgs k;
+    zfill((uint8_t *)&k, sizeof k);
+    k.xn = P(va(c, B_XN)); k.rw = P(w[W_ROUTER].a); k.bias = P(w[W_ROUTER].b); k.part = P(va(c, B_ROUTER_PART));
+    k.x = P(va(c, B_XQ)); k.xs = P(sc(c, B_XQ, DIM));
+    k.w1 = P(gu->a); k.w1s = P(gu->b); k.w3 = P(gu->c); k.w3s = P(gu->d);
+    k.sw1 = P(sg->a); k.sw1s = P(sg->b); k.sw3 = P(sg->c); k.sw3s = P(sg->d);
+    k.w2 = P(dn->a); k.w2s = P(dn->b); k.sw2 = P(sd->a); k.sw2s = P(sd->b);
+    k.mid = P(va(c, B_MOE_ACT)); k.mids = P(va(c, B_MOE_ACT) + (uint64_t)MONO_MIDS * MOE_KP);
+    k.sync = P(va(c, B_MOE_SYNC));
+    k.topk_ids = P(va(c, B_TOPK_IDS)); k.topk_w = P(va(c, B_TOPK_W));
+    for (int q = 0; q < 4; ++q) k.dst[q] = inbox(c, q, l->lamport_slot, c->b->rank);
+    k.M = l->M; k.E = 384; k.top_k = 6; k.out_mode = MM_OUT_PUSH;
+    k.gate_temp = 1.0f; k.route_scale = 1.5f;      /* as the separate router */
+    k.n_dst = 4; k.dst_ld = DIM;
+    k.timeout_ticks = 10000000u;                   /* 100 ms at 100 MHz: a traced or slow first launch must not trip it */
+    put(out, &k, sizeof k);
+    return 0;
+}
+
 static int build_swiglu(const B *c, uint8_t *out) {
     const Dsv41Launch *l = c->l;
     Dsv41SharedSwigluPadArgs k;
@@ -475,6 +505,7 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     case K_MOE_DN: return dsv41_kernels[K_MOE_DN].karg_size == sizeof(Dsv41MoeDnArgs);
     case K_MOE_GU_SH: return dsv41_kernels[K_MOE_GU_SH].karg_size == sizeof(Dsv41MoeGuSharedArgs);
     case K_MOE_DN_SH: return dsv41_kernels[K_MOE_DN_SH].karg_size == sizeof(Dsv41MoeDnSharedArgs);
+    case K_MOE_MONO: return dsv41_kernels[K_MOE_MONO].karg_size == sizeof(Dsv41MoeMonoArgs);
     default: return 0;
     }
 }
@@ -636,6 +667,12 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             if (l->epi == 3 && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "shared MoE DN without its push slot"; return -1; }
             if (l->wt2 != W_SH8_DN) { *why = "shared MoE DN without its FP8 weights"; return -1; }
             build_moe_dn_sh(&c, dst);
+            break;
+        case K_MOE_MONO:
+            if (ks != sizeof(Dsv41MoeMonoArgs)) { ++nb; g = 0; break; }
+            if (l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "moe_mono without its push slot"; return -1; }
+            if (l->wt != W_ROUTER || !dsv41_moe_mono_runs(l->M, l->layer, p->flags)) { *why = "moe_mono launch the kernel was not checked for"; return -1; }
+            if (build_moe_mono(&c, dst)) { *why = "moe_mono without its weights, sync block or scratch"; return -1; }
             break;
         default: ++nb; g = 0; break;   /* builder not written yet: zero block, grid 0 (never launched) */
         }

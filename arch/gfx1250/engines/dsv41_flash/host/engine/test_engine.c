@@ -14,6 +14,7 @@
 
 #include "dsv41_engine.h"
 #include "fake_kfd.h"
+#include "../gemm_src/dsv41_moe_mono_abi.h"
 extern void kfd_mgpu_enqueue_sys(int, void *, void *, uint32_t, uint32_t, uint32_t);
 
 static int fails;
@@ -597,6 +598,81 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0); dsv41_engine_use_gu_tile(0);
         dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
         printf("gu_mid guards + build by M: %s\n", fails ? "FAIL" : "PASS");
+    }
+    /* moe_mono: guards, image pin, then the build by M with the separate launches' switches on */
+    {
+        static Dsv41Engine em;
+        const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        const char *const *dirs = (const char *const *)argv + 1;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        const char *sp = getenv("DSV41_SEAM_PUSH");
+        const int push = sp && !strcmp(sp, "1");
+        dsv41_kernels_use_gu_sh_k4(); dsv41_kernels_use_moe_mono(1);
+#define MONO_REFUSED(fl, want) do { why = ""; const int rc_ = dsv41_engine_init(&em, 4, max_m, fl, 4096, dirs, 1, &why); CHECK(rc_ == -2 && strstr(why, want), "moe_mono: rc %d, \"%s\", want \"%s\"", rc_, why, want); } while (0)
+        dsv41_engine_use_gu_tile(1); dsv41_engine_use_dn_tile(1);
+        dsv41_kernels_use_router_fast(1); dsv41_engine_use_router_fast(1); dsv41_engine_use_seam_push(1);
+        MONO_REFUSED(PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, "PL_FUSE_SHARED");
+        dsv41_engine_use_gu_tile(0); MONO_REFUSED(f, "tiled routed weights"); dsv41_engine_use_gu_tile(1);
+        dsv41_engine_use_dn_tile(0); MONO_REFUSED(f, "tiled routed weights"); dsv41_engine_use_dn_tile(1);
+        dsv41_kernels_use_router_fast(0); dsv41_engine_use_router_fast(0); MONO_REFUSED(f, "router_fast");
+        dsv41_kernels_use_router_fast(1); dsv41_engine_use_router_fast(1);
+        dsv41_engine_use_seam_push(0); MONO_REFUSED(f, "push seams"); dsv41_engine_use_seam_push(1);
+        dsv41_kernels_use_gu_mid(1); dsv41_engine_use_gu_mid(1); dsv41_kernels_use_gu_bn96(1); dsv41_engine_use_gu_bn96(1); dsv41_engine_use_dn_deep(1);
+        const int rc = dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why);
+        CHECK(rc == 0, "moe_mono engine_init: %s", why);
+        if (!rc) {
+            CHECK(em.kern[K_MOE_MONO].code[0] && em.kern[K_MOE_MONO].lds == 32768u && em.kern[K_MOE_MONO].karg == 272u, "moe_mono blob");
+            fill_bind(&em, dummy);
+            static const uint32_t ms[] = {1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 15, 16, 17, 42, 96};
+            for (unsigned i = 0; i < sizeof ms / sizeof *ms; ++i) {
+                const uint32_t n0 = fake_n, M = ms[i], on = M == 1 || M == 2 || M == 5 || M == 6 || M == 7 || M == 12 || M == 16;
+                uint32_t nm = 0, sep = 0;
+                step_and_check(&em, M, 0, 0, 0, 0, 9999);
+                for (uint32_t q = n0; q < fake_n; ++q) {
+                    const int g = fake_log[q].gpu;
+                    const void *c = fake_log[q].desc;
+                    if (c == em.kern[K_MOE_MONO].code[g]) {
+                        ++nm;
+                        CHECK(fake_log[q].block_x == 256u && fake_log[q].grid_x == 65536u && fake_log[q].lds == 32768u && fake_log[q].sys != 2, "moe_mono packet");
+                        const Dsv41MoeMonoArgs *a = fake_log[q].karg;
+                        CHECK((const uint8_t *)a->sync + 6400 == (const uint8_t *)dsv41_engine_buf(&em, g, B_LAMPORT_ERR) && a->M == M, "moe_mono error word or M");
+                    }
+                    sep += c == em.kern_gu_bn96.code[g] || c == em.kern_gu_mid.code[g] || c == em.kern[K_MOE_GU_SH].code[g] || c == em.kern_dn_deep.code[g] ||
+                           c == em.kern[K_MOE_DN_SH].code[g] || c == em.kern[K_ROUTER_M16].code[g] || c == em.kern[K_ROUTER].code[g];
+                }
+                CHECK(nm == (on ? 160u : 0u) && sep == (on ? 0u : 480u), "moe_mono M=%u: %u single, %u separate launches", M, nm, sep);
+            }
+            em.overlap = 1; why = "";
+            CHECK(dsv41_engine_step(&em, 6, &why) != 0 && strstr(why, "overlap"), "moe_mono with the overlap mode: %s", why);
+            dsv41_engine_fini(&em);
+        }
+        {   /* a missing or changed image is refused */
+            char dir[] = "mono_bad_XXXXXX", path[64];
+            CHECK(mkdtemp(dir) != NULL, "mkdtemp");
+            const char *alone[] = {dir, NULL}, *first[24] = {dir};
+            int nd = 1; for (int i = 0; dirs[i] && nd < 23; ++i) first[nd++] = dirs[i];
+            (void)alone;
+            snprintf(path, sizeof path, "%s/k_dsv41_moe_mono_m16_e384.bin", dir);
+            FILE *in = fopen("../gemm_build/k_dsv41_moe_mono_m16_e384.bin", "rb"), *o = fopen(path, "wb");
+            static uint8_t img[1 << 16];
+            const size_t n = in ? fread(img, 1, sizeof img, in) : 0;
+            CHECK(n == 30532, "moe_mono image %zu bytes", n);
+            img[n / 2] ^= 1;
+            if (o) { fwrite(img, 1, n, o); fclose(o); }
+            if (in) fclose(in);
+            why = ""; CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, first, 1, &why) == -2 && strstr(why, "wrong moe_mono image"), "changed moe_mono image: %s", why);
+            remove(path); remove(dir);
+            const char *none[24]; int nn = 0;
+            for (int i = 0; dirs[i] && nn < 23; ++i) if (!strstr(dirs[i], "gemm_build")) none[nn++] = dirs[i];
+            none[nn] = NULL;
+            dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0);
+            if (!c8) { why = ""; CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, none, 1, &why) == -2 && strstr(why, "missing k_dsv41_moe_mono"), "missing moe_mono image: %s", why); }
+        }
+        dsv41_kernels_use_moe_mono(0); dsv41_engine_use_dn_deep(0); dsv41_engine_use_seam_push(push);
+        dsv41_kernels_use_gu_mid(0); dsv41_engine_use_gu_mid(0); dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0);
+        dsv41_kernels_use_router_fast(0); dsv41_engine_use_router_fast(0); dsv41_engine_use_gu_tile(0); dsv41_engine_use_dn_tile(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("moe_mono guards + build by M: %s\n", fails ? "FAIL" : "PASS");
     }
     free(dummy);
     if (getenv("DSV41_EARLY_KICK")) {

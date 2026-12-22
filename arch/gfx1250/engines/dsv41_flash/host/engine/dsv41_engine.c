@@ -210,6 +210,12 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (g_gu_mid && (!g_gu_tile || dsv41_kernels[K_MOE_GU_SH].block != 128u)) {
         *why = "DSV41_MOE_GU_MID=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1"; return -2;
     }
+    if (dsv41_moe_mono_enabled()) {
+        if ((e->flags & (PL_FUSE_MOE | PL_FUSE_SHARED)) != (PL_FUSE_MOE | PL_FUSE_SHARED)) { *why = "moe_mono requires PL_FUSE_MOE and PL_FUSE_SHARED"; return -2; }
+        if (!g_gu_tile || !g_dn_tile) { *why = "moe_mono requires the tiled routed weights (gu_tile and dn_tile)"; return -2; }
+        if (!g_router_fast) { *why = "moe_mono requires router_fast for the other row counts"; return -2; }
+        if (!g_seam_push) { *why = "moe_mono requires the push seams"; return -2; }
+    }
     if (g_dn_deep < 0 || g_dn_deep > 2) { *why = "invalid DSV41_MOE_DN_DEEP mode (want 0, 1, or 2)"; return -2; }
     if (g_dn_deep && !g_dn_tile) { *why = "DSV41_MOE_DN_DEEP requires DSV41_MOE_DN_TILE=1"; return -2; }
     if (g_dn_deep && (!g_dn_deep_max || g_dn_deep_max > PL_MAX_M)) { *why = "invalid deep DN row limit"; return -2; }
@@ -229,6 +235,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_K8 && !(dsv41_gemm_k8_mask() & 7)) continue;
         if (k == K_GEMM_C8 && !dsv41_gemm_c8_mask()) continue;
         if (k == K_WQB_IN && !dsv41_wqb_in_enabled()) continue;
+        if (k == K_MOE_MONO && !dsv41_moe_mono_enabled()) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (dsv41_kernel_is_c512(k)) {
             const int cm = dsv41_gemm_c512_mask();
@@ -307,6 +314,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_K8) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_k8.bin"; return -2; }
         if (!b && k == K_GEMM_C8) { *why = "missing k_dsv41_gemm_mxfp8_c8.bin"; return -2; }
         if (!b && k == K_WQB_IN) { *why = "missing k_dsv41_wqb_in.bin"; return -2; }
+        if (!b && k == K_MOE_MONO) { *why = "missing k_dsv41_moe_mono_m16_e384.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
         if (!b && k == K_GEMM_TDM5) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"; return -2; }
         if (!b && dsv41_kernel_is_c512(k)) {
@@ -389,6 +397,15 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
             if (n != 29796u || tag != UINT64_C(0x33e490c0f15112e9)) {
                 free(b); *why = "wrong seam tg1 v2 image"; return -2;
+            }
+        }
+        /* Pin the opt-in single-launch MoE to the reviewed image. Refresh byte count and FNV-1a
+         * with gemm_build/k_dsv41_moe_mono_m16_e384.asm. */
+        if (k == K_MOE_MONO) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != 30532u || tag != UINT64_C(0x44f5ec8a895ca614)) {
+                free(b); *why = "wrong moe_mono image"; return -2;
             }
         }
         if (dsv41_kernel_is_tdm(k)) {
@@ -994,6 +1011,7 @@ int dsv41_engine_threads(Dsv41Engine *e, int on) {
 int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t last, const char **why) {
     static const char *sink;
     if (!why) why = &sink;
+    if (e && e->overlap && dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -2; }
     const int rc = dsv41_engine_prepare(e, M, why);
     if (rc) return rc;
     const Dsv41Plan *P0 = &e->plan[0];

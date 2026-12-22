@@ -11,7 +11,7 @@ MOE_INC = ../../kernels
 E24B_INC = ../../e24b
 FLASH_DIR = ../..
 FREE = -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC)
-KARGS_DEPS = $(MOE_INC)/dsv41_moe_abi.h dsv41_kargs.h dsv41_kargs_abi.h dsv41_step_plan.h ../gemm_src/dsv41_gemm_epi.h \
+KARGS_DEPS = $(MOE_INC)/dsv41_moe_abi.h dsv41_kargs.h dsv41_kargs_abi.h dsv41_step_plan.h ../gemm_src/dsv41_gemm_epi.h ../gemm_src/dsv41_moe_mono_abi.h \
              ../../hc/hc_src/dsv41_hc_seam.h ../../hc/hc_src/dsv41_router.h $(E24A_INC)/dsv41_e24a_abi.h \
              dsv41_index_step.h dsv41_ws_n32k4.h index_glue.inc draft_glue.inc append.inc
 FLASH_OBJS = draft_bind.o index.o index_plan.o compression.o
@@ -34,6 +34,8 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	DSV41_WQB_IN=1 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 ./test_kargs
 	DSV41_WQB_IN=1 DSV41_GEMM_C8=2 ./test_kargs
 	DSV41_WQB_IN=1 DSV41_GEMM_C8=3 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
+	DSV41_MONO_MOE=1 ./test_kargs
+	DSV41_MONO_MOE=1 DSV41_WQB_IN=1 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 ./test_kargs
 	DSV41_GEMM_C8=1 ./test_kargs
 	DSV41_GEMM_C8=2 ./test_kargs
 	DSV41_GEMM_C8=3 DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs

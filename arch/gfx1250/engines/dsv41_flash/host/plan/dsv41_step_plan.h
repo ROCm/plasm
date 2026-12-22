@@ -60,6 +60,7 @@ typedef enum {
     K_ADVANCE,K_DNORM,K_DKV,K_BASE16,K_BASE,K_MARKOV,K_CONFIDENCE,
     K_MOE_GU_SH,      /* routed GU + implicit shared chunks (tasks n_tasks..n_tasks+ceil(M/16)-1, FP8 weights) */
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
+    K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -107,6 +108,7 @@ typedef enum {
     B_DROPE,B_DMAIN,B_DDIRECT,B_DNOISE,B_DLOGITS,B_DCONF,B_DTBOX,B_DERR,B_ENG_IDS,B_IDX_MERGE0,B_IDX_MERGE1,B_IDX_CAND,
     B_GEMM_PART,      /* K_GEMM_C8 partial sums; size 0 (not in the arena) while the opt-in is off */
     B_QKV_F,          /* WQKV_A output [16][1792] f32 for K_WQB_IN: overwritten, never accumulated, never zeroed */
+    B_MOE_SYNC,       /* K_MOE_MONO counters + error word: zero between launches; size 0 while the opt-in is off */
     B_COUNT
 } Dsv41Buf;
 
@@ -219,6 +221,23 @@ int  dsv41_launch_gu_bn96(const Dsv41Launch *l);
 void dsv41_kernels_use_gu_mid(int on);
 int  dsv41_gu_mid_enabled(void);
 int  dsv41_launch_gu_mid(const Dsv41Launch *l);
+/* opt-in (DSV41_MONO_MOE=1): with PL_FUSE_MOE and PL_FUSE_SHARED, target layers (E 384, top 6) of a step with M in
+ * PL_MOE_MONO_ROWS run k_dsv41_moe_mono_m16_e384.bin instead of router + K_MOE_GU_SH + K_MOE_DN_SH: one launch of 256
+ * workgroups x 256 threads that also pushes the rows. PL_MOE_MONO_ROWS (bit M) holds the row counts the blob was checked
+ * at on the GPU; every other M and the draft layers keep the separate launches. The routed weights must be in the
+ * 16 x K128 tile layout. The workgroups wait for each other, so the launch needs its queue barrier.
+ * B_LAMPORT_ERR moves onto the error word of B_MOE_SYNC: one sticky word for the step, read back as before.
+ * Set before dsv41_arena_init. */
+#define PL_MOE_MONO_ROWS   (1u << 1 | 1u << 2 | 1u << 5 | 1u << 6 | 1u << 7 | 1u << 12 | 1u << 16)
+#define PL_MOE_MONO_MAX_M  16u
+#define PL_MOE_MONO_WGS    256u
+#define PL_MOE_MONO_BLOCK  256u
+#define PL_MOE_MONO_LDS    32768u
+#define PL_MOE_MONO_SYNC   8192u    /* bytes; the error word is u32 PL_MOE_MONO_ERR */
+#define PL_MOE_MONO_ERR    1600u
+void dsv41_kernels_use_moe_mono(int on);
+int  dsv41_moe_mono_enabled(void);
+int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u
 #define PL_GU_BIG_LDS   12288u

@@ -8,6 +8,7 @@
 
 #define GEMM_EPI_ABI_ONLY 1
 #include "../gemm_src/dsv41_gemm_epi.h"
+#include "../gemm_src/dsv41_moe_mono_abi.h"
 #include "../../hc/hc_src/dsv41_hc_seam.h"
 #include "../../hc/hc_src/dsv41_router.h"
 #include "dsv41_e24a_abi.h"            /* E2-4a (include path from the Makefile) */

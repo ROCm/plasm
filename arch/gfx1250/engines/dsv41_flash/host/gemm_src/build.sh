@@ -56,3 +56,9 @@ stem=$OUT/k_dsv41_wqb_in
 "$CLANG" -x hip -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib \
     -D__HIPCC_RTC__ -Igemm_src -o "$stem.co" gemm_src/dsv41_wqb_in.cu
 quiet env NASM="$NASM" python3 -I ../../../tools/co2plasm.py "$stem.co" dsv41_wqb_in "$stem.asm" --blob "$stem.bin" --verify
+
+# target MoE at small M in one launch: router, routed and shared experts, push
+sym=dsv41_moe_mono_m16_e384
+"$CLANG" -x hip -std=c++20 -O3 --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib \
+    -D__HIPCC_RTC__ -DMM_SHAPE=384 -DMM_NAME=$sym -Igemm_src -o "$OUT/$sym.co" gemm_src/dsv41_moe_mono_m16.cpp
+quiet env NASM="$NASM" python3 -I ../../../tools/co2plasm.py "$OUT/$sym.co" "$sym" "$OUT/k_$sym.asm" --blob "$OUT/k_$sym.bin" --verify

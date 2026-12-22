@@ -10,6 +10,7 @@
 #include "dsv41_rows.h"   /* DSV41_DRAFT_MAX (launch_big test) */
 
 static const char *knames[K_COUNT] = {
+    [K_MOE_MONO] = "moe_mono",
     [K_EMBED] = "embed", [K_AR_PUSH] = "ar_push", [K_HC_SEAM] = "hc_seam", [K_HC_POST] = "hc_post",
     [K_HC_MIX] = "hc_mix", [K_ENGRAM_GATHER] = "engram_gather", [K_ENGRAM_PREP] = "engram_prep",
     [K_ENGRAM_GATE] = "engram_gate", [K_GEMM_M1] = "gemm_m1", [K_GEMM_M2] = "gemm_m2", [K_GEMM_M4] = "gemm_m4",
@@ -705,6 +706,83 @@ int main(int argc, char **argv) {
         const int good = !bad && n_mid > 6000 && n_draft > 100 && n_rest > 1000;
         printf("gu_mid opt-in: %u mid launches (%u draft), %u other launches unchanged, plan_check %s -> %s\n",
                n_mid, n_draft, n_rest, why[0] ? why : "ok", good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* DSV41_MONO_MOE: at the checked row counts each target layer's router + GU + DN become one launch (80 launches fewer per
+     * step; also the zero launch of moe_out without PL_FUSE_ZERO). Every other launch, M, flag set and the draft layers stay. */
+    {
+        static const uint8_t set[33] = {[1] = 1, [2] = 1, [5] = 1, [6] = 1, [7] = 1, [12] = 1, [16] = 1};
+        Dsv41Arena A0, A1;
+        const char *why = "";
+        uint32_t n_mono = 0, n_same = 0, n_draft = 0;
+        int bad = 0;
+        dsv41_kernels_use_moe_mono(0);
+        bad |= dsv41_arena_init(&A0, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        dsv41_kernels_use_moe_mono(1);
+        bad |= dsv41_arena_init(&A1, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        bad |= A0.size[B_MOE_SYNC] != 0 || A1.size[B_MOE_SYNC] != 8192 || A1.total != A0.total + 8192 || (A1.off[B_MOE_SYNC] & 255);
+        bad |= A1.off[B_LAMPORT_ERR] != A1.off[B_MOE_SYNC] + 6400 || A1.size[B_LAMPORT_ERR] != 4;
+        for (int b = 0; b < B_COUNT; ++b) if (b != B_MOE_SYNC && b != B_LAMPORT_ERR) bad |= A0.size[b] != A1.size[b] || A0.off[b] != A1.off[b];
+        if (bad) printf("moe_mono: arena\n");
+        for (uint32_t f = 0; f < 32 && !bad; ++f) for (uint32_t M = 1; M <= PL_MAX_M && !bad; M += M < 33 ? 1 : 9) for (int d = 0; d < 2 && !bad; ++d) {
+            const int on = (f & 12) == 12 && M <= 32 && set[M];
+            if ((f & 12) == 8) continue;                       /* PL_FUSE_SHARED needs PL_FUSE_MOE */
+            int rc[2];
+            for (int s = 0; s < 2; ++s) {
+                dsv41_kernels_use_moe_mono(s);
+                rc[s] = dsv41_plan_step(s ? &P : &Q, M, f);
+                if (d) rc[s] |= dsv41_append_draft_rows(s ? &P : &Q, M, 1, (f & PL_SEED_HEAD) ? 0 : M < 6 ? M : 6);
+            }
+            if (rc[0] != rc[1]) bad = 1;
+            if (rc[0] || rc[1]) continue;
+            bad |= dsv41_plan_check(&P, &A1, &why) != 0 || P.n_allreduce != Q.n_allreduce;
+            const uint32_t less = on ? 40u * ((f & PL_FUSE_ZERO) ? 2u : 3u) : 0u;
+            if (Q.n - P.n != less) { printf("moe_mono: M=%u flags=%u: %u -> %u launches\n", M, f, Q.n, P.n); bad = 1; }
+            uint32_t i = 0, j = 0, here = 0;
+            while (i < P.n && j < Q.n && !bad) {
+                const Dsv41Launch *l = &P.l[i], *o = &Q.l[j];
+                if (l->kernel != K_MOE_MONO) { bad |= memcmp(l, o, sizeof *l) != 0; n_same++; n_draft += l->layer >= 40 && l->layer < 43 && l->kernel == K_ROUTER_M16; ++i; ++j; continue; }
+                const uint32_t k = (f & PL_FUSE_ZERO) ? 3 : 4;
+                bad |= !on || l->layer != here || j + k > Q.n || o->kernel != K_ROUTER_M16 || o[1].kernel != K_MOE_GU_SH || o[k - 1].kernel != K_MOE_DN_SH ||
+                       (k == 4 && o[2].kernel != K_ZERO) || o->layer != here || o[k - 1].layer != here || o[k - 1].lamport_slot != l->lamport_slot || l->M != M ||
+                       l->grid_wgs != 256 || l->block != 256 || l->lds != 32768 || l->cluster > 1;
+                ++here; ++n_mono; ++i; j += k;
+            }
+            bad |= i != P.n || j != Q.n || here != (on ? 40u : 0u);
+            if (bad) printf("moe_mono: M=%u flags=%u draft=%d launch %u differs (%s)\n", M, f, d, i, why);
+        }
+        const uint32_t F = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        printf("moe_mono launches per step (off/on):");
+        for (uint32_t M = 1; M <= 32; ++M) {
+            dsv41_kernels_use_moe_mono(0); bad |= dsv41_plan_step(&Q, M, F) != 0;
+            dsv41_kernels_use_moe_mono(1); bad |= dsv41_plan_step(&P, M, F) != 0;
+            printf(" %u:%u/%u", M, Q.n, P.n);
+            bad |= Q.n - P.n != (set[M] ? 80u : 0u);
+        }
+        printf("\n");
+        if (!bad) {
+#define MONO_MUT(name, edit, msg) do { dsv41_plan_step(&P, 6, F); memcpy(&Q, &P, sizeof P); i = find(&Q, K_MOE_MONO, 7); edit; ok &= expect_reject("moe_mono " name, &A1, msg); } while (0)
+            MONO_MUT("row count not checked", Q.l[i].M = 4, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("draft layer", Q.l[i].layer = 41, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("without the shared flag", Q.flags = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+            MONO_MUT("wrong grid", Q.l[i].grid_wgs = 255, "moe_mono block, LDS, grid or cluster differs from blob");
+            MONO_MUT("wrong LDS", Q.l[i].lds = 0, "moe_mono block, LDS, grid or cluster differs from blob");
+            MONO_MUT("cluster packet", Q.l[i].cluster = 8, "moe_mono block, LDS, grid or cluster differs from blob");
+            MONO_MUT("without its slot", Q.l[i].lamport_slot = 0xFFFF, "moe_mono slot or zero flags");
+            MONO_MUT("slot of another push", Q.l[i].lamport_slot = (uint16_t)((Q.l[i].lamport_slot + 1) % PL_LAMPORT_SLOTS), "moe_mono weights or buffers");
+            MONO_MUT("counters not declared zero", Q.l[i].epi_zero = 0, "moe_mono slot or zero flags");
+            MONO_MUT("error word not declared", Q.l[i].n_wr = 6, "moe_mono weights or buffers");
+            MONO_MUT("weights of another layer", Q.l[i].wl = 3, "moe_mono weights or buffers");
+            MONO_MUT("sync block shared", Q.l[i + 1].wr[Q.l[i + 1].n_wr - 1] = B_MOE_SYNC, "moe_mono sync block used by another kernel");
+            dsv41_plan_step(&P, 6, F); memcpy(&Q, &P, sizeof P);
+            ok &= expect_reject("moe_mono arena of the switch off", &A0, NULL);
+            dsv41_kernels_use_moe_mono(0);
+            ok &= expect_reject("moe_mono plan with the switch off", &A1, "moe_mono disabled, or a row count, layer or flags it was not checked for");
+        }
+        dsv41_kernels_use_moe_mono(0);
+        const int good = !bad && n_mono > 1000 && n_same > 10000 && n_draft > 100;
+        printf("moe_mono opt-in: %u single launches, %u other launches unchanged (%u draft routers), plan_check %s -> %s\n",
+               n_mono, n_same, n_draft, why[0] ? why : "ok", good ? "PASS" : "FAIL");
         ok &= good;
     }
     ok &= check_blobs(argc, argv);

@@ -668,6 +668,21 @@ int main(int argc, char **argv) {
                 dn_deep_mode == 2 ? "k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin (5-bank deep + SCOPE_DEV noinv)"
                                   : "k_dsv41_moe_dn_w4a8_k640_sh_deep_tile.bin (5-bank deep)");
     }
+    const char *mono_env = getenv("DSV41_MONO_MOE");
+    if (mono_env && strcmp(mono_env, "0")) {
+        if (strcmp(mono_env, "1")) { fprintf(stderr, "server: DSV41_MONO_MOE=%s: want 0 or 1\n", mono_env); return 2; }
+        const uint32_t need = PL_FUSE_MOE | PL_FUSE_SHARED;
+        if ((flags & need) != need) { fprintf(stderr, "server: DSV41_MONO_MOE=1 needs PL_FUSE_MOE and PL_FUSE_SHARED (%u) in --flags\n", need); return 2; }
+        if (!gu_tile_on || !dn_tile_on) { fprintf(stderr, "server: DSV41_MONO_MOE=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_DN_TILE=1\n"); return 2; }
+        const char *rf = getenv("DSV41_ROUTER_FAST"), *sp = getenv("DSV41_SEAM_PUSH"), *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (!rf || strcmp(rf, "1")) { fprintf(stderr, "server: DSV41_MONO_MOE=1 requires DSV41_ROUTER_FAST=1 (the other row counts)\n"); return 2; }
+        if (!sp || strcmp(sp, "1")) { fprintf(stderr, "server: DSV41_MONO_MOE=1 requires DSV41_SEAM_PUSH=1\n"); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_MONO_MOE=1 conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        dsv41_kernels_use_moe_mono(1);
+        fprintf(stderr, "server: target MoE at M =");
+        for (uint32_t m = 1; m <= PL_MOE_MONO_MAX_M; ++m) if (dsv41_moe_mono_runs(m, 0, flags)) fprintf(stderr, " %u", m);
+        fprintf(stderr, " runs k_dsv41_moe_mono_m16_e384.bin (router BF16, one launch)\n");
+    }
     const char *dn_big_env = getenv("DSV41_MOE_DN_BIG");
     const int dn_big_on = dn_big_env && !strcmp(dn_big_env, "1");
     if (dn_big_on) {

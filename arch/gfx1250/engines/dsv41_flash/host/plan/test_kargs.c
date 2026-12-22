@@ -126,7 +126,7 @@ static void setup(int rank) {
     Bd.w = (const Dsv41WRef (*)[W_COUNT])W;
 }
 
-static int fails, checks, kv4_attn, kv4_csa2, c8_seen[2];
+static int fails, checks, kv4_attn, kv4_csa2, c8_seen[2], mono_seen;
 static const char *ctx_name;
 static uint32_t ctx_i;
 static void bad(const char *what, const char *field) {
@@ -166,7 +166,7 @@ static void chk(const Dsv41Launch *l, const void *ptr, uint64_t n, const char *f
             return;
         }
         if (r->kind == R_W) {
-            if (wfield < 0 || r->rank != wfield || r->layer != l->wl || (r->id != l->wt && !(l->wt2 && r->id == l->wt2))) { bad("wrong weight entry", field); return; }
+            if (wfield < 0 || r->rank != wfield || r->layer != l->wl || (l->kernel != K_MOE_MONO && r->id != l->wt && !(l->wt2 && r->id == l->wt2))) { bad("wrong weight entry", field); return; }
             if (p != r->lo || n != r->hi - r->lo) { bad("weight size mismatch", field); return; }
             return;
         }
@@ -435,6 +435,33 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, P2(d->base.task_list), 208 * T, "tasks", -1); chk(l, P2(d->base.out_ptr), M * 5120 * 4, "out", -1);
         break;
     }
+    case K_MOE_MONO: {
+        const Dsv41MoeMonoArgs *m = (const Dsv41MoeMonoArgs *)k;
+        const uint64_t base = Bd.arena_va[Bd.rank];
+        EQ(m->M, M, "M"); EQ(m->E, 384, "E"); EQ(m->top_k, 6, "top_k"); EQ(m->out_mode, 1, "out_mode"); EQ(m->n_dst, 4, "n_dst"); EQ(m->dst_ld, 5120, "dst_ld");
+        EQ(m->timeout_ticks, 10000000, "timeout_ticks"); EQ(m->flags, 0, "flags"); EQ(m->out != 0, 0, "out"); EQ(m->add2 != 0, 0, "add2");
+        checks++;
+        if (m->gate_temp != 1.0f || m->route_scale != 1.5f) bad("router scalars", "gate_temp");
+        chk(l, m->xn, M * 5120 * 2, "xn", -1); chk(l, m->x, M * 5120, "x", -1); chk(l, m->xs, M * 160, "xs", -1);
+        EQ((uint64_t)(uintptr_t)m->xs, base + A.off[B_XQ] + 5120ull * A.max_m, "xs");
+        chk(l, m->rw, 384ull * 5120 * 2, "rw", 4 * W_ROUTER); chk(l, m->bias, 384 * 4, "bias", 4 * W_ROUTER + 1);
+        chk(l, m->w1, 384ull * 576 * 2560, "w1", 4 * W_MOE_GU); chk(l, m->w1s, 384ull * 576 * 160, "w1s", 4 * W_MOE_GU + 1);
+        chk(l, m->w3, 384ull * 576 * 2560, "w3", 4 * W_MOE_GU + 2); chk(l, m->w3s, 384ull * 576 * 160, "w3s", 4 * W_MOE_GU + 3);
+        chk(l, m->sw1, 576ull * 5120, "sw1", 4 * W_SH8_GU); chk(l, m->sw1s, 18 * 160, "sw1s", 4 * W_SH8_GU + 1);
+        chk(l, m->sw3, 576ull * 5120, "sw3", 4 * W_SH8_GU + 2); chk(l, m->sw3s, 18 * 160, "sw3s", 4 * W_SH8_GU + 3);
+        chk(l, m->w2, 384ull * 5120 * 320, "w2", 4 * W_MOE_DN); chk(l, m->w2s, 384ull * 5120 * 20, "w2s", 4 * W_MOE_DN + 1);
+        chk(l, m->sw2, 5120ull * 640, "sw2", 4 * W_SH8_DN); chk(l, m->sw2s, 160 * 20, "sw2s", 4 * W_SH8_DN + 1);
+        chk(l, m->part, M * 384 * 4, "part", -1); chk(l, m->topk_ids, M * 24, "topk_ids", -1); chk(l, m->topk_w, M * 24, "topk_w", -1);
+        chk(l, m->mid, 112 * 640, "mid", -1); chk(l, m->mids, 112 * 20, "mids", -1); chk(l, m->sync, 8192, "sync", -1);
+        EQ((uint64_t)(uintptr_t)m->mid, base + A.off[B_MOE_ACT], "mid"); EQ((const uint8_t *)m->mids - m->mid, 112 * 640, "mids after mid");
+        EQ((uint64_t)(uintptr_t)m->sync, base + A.off[B_MOE_SYNC], "sync"); EQ((uint64_t)(uintptr_t)(m->sync + 1600), base + A.off[B_LAMPORT_ERR], "error word");
+        for (int q = 0; q < 4; ++q) {
+            chk(l, P2(m->dst[q]), M * 5120 * 2, "dst", -1);
+            EQ(m->dst[q], Bd.arena_va[q] + A.off[B_INBOX0 + l->lamport_slot] + (uint64_t)Bd.rank * dsv41_inbox_sub(&A), "dst rank");
+        }
+        mono_seen++;
+        break;
+    }
     case K_CSA2: {
         const Dsv41Csa2CompressArgs *t = (const Dsv41Csa2CompressArgs *)k;
         const int r2 = dsv41_layer_ratio(l->layer) == 2;
@@ -475,7 +502,8 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
 }
 
 static const char *const knames[K_COUNT] = {
-    "embed", "ar_push", "hc_seam", "hc_post", "hc_mix", "eng_gather", "eng_prep", "eng_gate", "gemm_m1", "gemm_m2",
+    [K_MOE_MONO] = "moe_mono",
+    [K_EMBED] = "embed", "ar_push", "hc_seam", "hc_post", "hc_mix", "eng_gather", "eng_prep", "eng_gate", "gemm_m1", "gemm_m2",
     "gemm_m4", "gemm_m6", "comp_proj", "dual_qkv", "q_rope", "csa2", "index_key", "index_iqw", "index_h32", "select",
     "attn", "inv_rope", "to_mxfp8", "router", "router_m16", "swiglu", "moe_gu", "moe_dn", "head", "head16",
     "top_exchange", "tap", "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in",
@@ -561,6 +589,7 @@ int main(void) {
     if (c8) { dsv41_kernels_use_gemm_c8_mask(atoi(c8)); printf("gemm c8 mask %d\n", dsv41_gemm_c8_mask()); }
     if (getenv("DSV41_KV4")) { dsv41_kernels_use_kv4(1); printf("kv4 on\n"); }
     if (getenv("DSV41_WQB_IN")) { dsv41_kernels_use_gemm_k8_mask(31); dsv41_kernels_use_wqb_in(1); printf("wqb_in on\n"); }
+    if (getenv("DSV41_MONO_MOE")) { dsv41_kernels_use_moe_mono(1); printf("moe_mono on\n"); }
     if (getenv("DSV41_SEAM_TG16")) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 on\n"); }
     if (getenv("DSV41_SEAM_WIDE")) { dsv41_kernels_use_seam_wide(1); printf("seam wide on\n"); }
     if (getenv("DSV41_SEAM_TG4C")) { dsv41_kernels_use_seam_tg4c(1); printf("seam tg4c on\n"); }
@@ -809,6 +838,41 @@ int main(void) {
         const int r1 = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
         printf("mutation %-40s %s\n", "wqb_in without its norms", r1 ? "caught PASS" : "missed FAIL");
         ok &= r1 != 0;
+    }
+    if (dsv41_moe_mono_enabled()) {
+        const char *why = "";
+        uint32_t ub;
+        int miss = 0, n = 0;
+        dsv41_plan_step(&Q, 6, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED);
+        for (int m = 0; m < 13; ++m) {
+            RESET(); FIND(K_MOE_MONO);
+            const Dsv41Arena sA = A;
+            Dsv41WRef sw[W_COUNT]; const int L = P.l[i].layer;
+            memcpy(sw, W[L], sizeof sw);
+            switch (m) {
+            case 0: P.l[i].M = 4; break;
+            case 1: P.l[i].M = 17; break;
+            case 2: P.l[i].lamport_slot = 0xFFFF; break;
+            case 3: P.l[i].wt = W_MOE_GU; break;
+            case 4: P.flags &= ~PL_FUSE_SHARED; break;
+            case 5: A.size[B_MOE_SYNC] = 4096; break;
+            case 6: A.off[B_LAMPORT_ERR] -= 4; break;
+            case 7: A.size[B_MOE_ACT] = 65536; break;
+            case 8: W[L][W_ROUTER].b = 0; break;
+            case 9: W[L][W_MOE_GU].d = 0; break;
+            case 10: W[L][W_MOE_DN].a = 0; break;
+            case 11: W[L][W_SH8_GU].c = 0; break;
+            case 12: W[L][W_SH8_DN].b = 0; break;
+            }
+            const int r = dsv41_kargs_build(&P, &A, &Bd, K, sizeof K, OFF, GRID, &ub, &why);
+            ++n; if (!r) { ++miss; printf("  moe_mono builder accepted case %d\n", m); }
+            A = sA; memcpy(W[L], sw, sizeof sw);
+        }
+        RESET(); FIND(K_MOE_MONO); P.l[i].wr[4] = B_SH_ACT;
+        { const int f0 = fails, rc = run(6, P.flags, 1, 1); ++n; if (!(rc < 0 || fails > f0)) { ++miss; printf("  moe_mono scratch not declared: missed\n"); } fails = f0; }
+        RESET(); if (run(6, P.flags, 1, 1)) { ok = 0; printf("  moe_mono clean plan fails\n"); }
+        printf("moe_mono: %d blocks checked, %d of %d wrong launches refused: %s\n", mono_seen, n - miss, n, !miss && mono_seen > 1000 ? "PASS" : "FAIL");
+        ok &= !miss && mono_seen > 1000;
     }
     if (dsv41_kv4()) {   /* the KV4 strides must have been checked on real launches */
         printf("kv4 attention launches with FP4 strides: %d, CSA2 in FP4 writer mode: %d %s\n", kv4_attn, kv4_csa2,
