@@ -106,7 +106,7 @@
 %define M2_RING_RESERVE             32          ; dwords every append leaves free for the fence that reclaims the
                                                 ; ring (its padding to the ring end, at most 9, and its 10 dwords)
 %define M2_RING_SPIN                20000       ; polls of that fence before sleeping
-%define M2_RING_WAIT_MS             15000       ; then 1 ms sleeps: how long a full ring waits for the GPU
+%define M2_RING_WAIT_MS             15000       ; then one-millisecond sleeps: how long a full ring waits for its fence
 %define M2_DOORBELL_IDX             0x006       ; DOORBELL_MEC_RING_START
 
 ; GPUVM virtual address space base (flat 2 GiB VRAM window at +0x0200_0000)
@@ -184,30 +184,13 @@ amd_gc1_r:
 ; amd_m2_ring_append(rsi = pm4_dwords_ptr, ecx = num_dwords) -> eax (0 appended, -1 ring full)
 ; Appends PM4 dwords to the ring with a TYPE-3 NOP wrap-pad guard, so that a packet
 ; never straddles the end of the ring. Does NOT kick the doorbell.
-;
-; Ring space. The writer never overwrites a dword the command processor has not read.
-; amd_m2_wptr counts dwords written; amd_m2_rfloor is a position a completed fence
-; proved the command processor to have passed. An append is placed only if
+; An append is placed only if
 ;     (wptr - rfloor) + padding + dwords + M2_RING_RESERVE <= ring - 1
-; so one dword always stays between the writer and unread packets, and room for one
-; fence always remains. The floor moves in two ways, both proved by the fence cell:
-;   * every engine numbers its fences from amd_m2_fence_seq and adds one before it
-;     appends the packet. The writer notes the ring position at which it first sees
-;     a number (amd_m2_mark_*): the packet with that number lies at or behind it, so
-;     once the fence cell reaches the number, everything below the position was read.
-;   * if that is not enough, the writer queues a fence of its own behind everything
-;     (amd_m2_ring_reclaim), kicks, and waits for it, M2_RING_WAIT_MS at most.
-; If the GPU does not answer, nothing is written and the append fails with -1.
-;
-; Lost packets. A packet that was refused is missing from its batch, and a batch is
-; judged by the fence that ends it, which is appended here like every other packet.
-; So the refusal is latched (amd_m2_batch_err): from then on every append fails at
-; once and writes nothing, the fence of the batch included, also when the GPU has
-; caught up and the writer's own fence has arrived. Nothing is queued behind a hole,
-; and no fence can turn the batch into a success: amd_m2_submit and
-; amd_m2_fence_kick_wait fail with the append. The latch is not cleared by any of
-; them. The owner of the queue ends the lost batch with amd_m2_batch_reset, once it
-; has taken note of the failure and the ring is drained.
+; where amd_m2_rfloor is a position a completed fence proved read (amd_m2_mark_*, or a
+; fence of the writer's own: amd_m2_ring_reclaim, M2_RING_WAIT_MS at most). A refused
+; append writes nothing and latches amd_m2_batch_err: every later append fails, the
+; fence of the batch included, until amd_m2_batch_reset. The whole rule: see
+; docs/HOTSWAP.md, "Bare-metal UEFI" (Ring space, Lost packets).
 ; Preserves every register except rax, rdx and rsi (advanced past the dwords).
 ; ----------------------------------------------------------------------------
 amd_m2_ring_refused:
@@ -678,9 +661,8 @@ amd_m2_queue_dispatch:
     pop rbx
     ret
 
-; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout, or the fence was not queued: the
-; ring is full and the GPU does not consume it, or the batch lost a packet before. Then there is no
-; fence to wait for, and the batch has failed)
+; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout, or the fence was not queued:
+; amd_m2_ring_append refused it. Then there is no fence to wait for, and the batch has failed)
 ; Increments amd_m2_fence_seq, appends RELEASE_MEM, kicks ring, polls fence!
 amd_m2_fence_kick_wait:
     push rbx

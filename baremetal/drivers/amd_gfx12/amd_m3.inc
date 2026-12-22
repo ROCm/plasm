@@ -653,8 +653,8 @@ amd_m3_forward:
     lea rsi,[amd_m3_pm4_buf]
     mov ecx,r13d
     call amd_m2_ring_append
-    ; A stream the ring refused (full, and the GPU does not consume it) is not queued: no fence is
-    ; put behind the hole, and what the state page holds is not this token's result.
+    ; A stream the ring refused is not queued: no fence is put behind the hole, and what the
+    ; state page holds is not this token's result.
     test eax,eax
     jnz .err
 

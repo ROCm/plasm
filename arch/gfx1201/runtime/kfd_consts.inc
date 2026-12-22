@@ -62,7 +62,7 @@
 %define KFD_ALLOC_VRAM_CODE_RO  (KFD_MEM_VRAM | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE | KFD_MEM_EXECUTABLE)
 %define KFD_ALLOC_GTT_CODE_RO   (KFD_MEM_GTT | KFD_MEM_PUBLIC | KFD_MEM_COHERENT | KFD_MEM_UNCACHED | KFD_MEM_EXECUTABLE)
 
-; --- program record of kfd_enqueue_pgm: what a dispatch needs from a kernel descriptor, in host memory ---
+; --- KFD_PGM_*: the program record of kfd_enqueue_pgm ---
 %define KFD_PGM_CODE_VA         0x00            ; u64 GPU address of the first instruction (a multiple of 256);
                                                 ;     it identifies the program to the SH-register cache
 %define KFD_PGM_RSRC1           0x08            ; u32 compute_pgm_rsrc1

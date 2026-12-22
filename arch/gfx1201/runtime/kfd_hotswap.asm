@@ -11,18 +11,13 @@
 ;   sync           kfd_sync for the dispatch side, which also ends a batch that lost a dispatch
 ;                  (kfd_batch_reset) once the core has the failure to report
 ;   invalidate     kfd_pgm_cache_reset: forget the cached COMPUTE_PGM_* state
-;   flush icache   kfd_cache_flush_next: the system-scope ACQUIRE_MEM (instruction, L1, L2,
-;                  metadata, vector and scalar data caches) is ordered in the ring in front of
-;                  the next dispatch; no fence of its own
+;   flush icache   kfd_cache_flush_next: the system-scope ACQUIRE_MEM is ordered in the ring in
+;                  front of the next dispatch; no fence of its own
 ;   enqueue        kfd_enqueue_pgm with the published launch record: PGM_LO/HI and RSRC1/2/3
 ;                  are programmed from host memory, with the LDS size of the launch in RSRC2.
-;                  The bundle in GPU-visible memory is not read on the dispatch path (in VRAM
-;                  every such read is a bus read through the BAR)
+;                  The bundle in GPU-visible memory is not read on the dispatch path
 ;
-; A bundle address is a kernel descriptor address, and CPU address == GPU address
-; under KFD, so a bundle can also be dispatched exactly like a legacy kernel blob
-; (kfd_enqueue): the launch record holds the same values, read once from the installed
-; copy when the image was staged.
+; Design and measurements: docs/HOTSWAP.md, "Linux /dev/kfd" and "Latency".
 ;
 ; Capabilities. The descriptor states what this backend always provides: a direct PM4
 ; queue, RSRC3 from each image, the LDS size of each launch. It provisions no scratch
@@ -81,29 +76,24 @@ kfd_hs_backend:
     HSB_OP kfd_hs_backend, kfd_hs_sync
     dq 0                                    ; protect: access rights are fixed when the region is allocated
 
-; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes). Most leave by a
-; jump, so the runtime routine is entered in the same state: no misaligned nested call. Sync and
-; enqueue make calls of their own and keep the stack aligned for them.
-; rdi = backend context: KFD_HS_BCTX_HDP when the code regions of this context are in VRAM. Writes to
-; system memory need no HDP flush, and the flush is a register write of 0.17 us.
+; The core calls every operation with rsp + 8 aligned to 16 bytes. Most leave by a jump, so the
+; runtime routine is entered in the same state; sync and enqueue call, and re-align for it.
+; rdi = backend context: KFD_HS_BCTX_HDP when the code regions of this context are in VRAM. Only
+; those writes pass the HDP (see docs/HOTSWAP.md, "Linux /dev/kfd").
 kfd_hs_flush_writes:
     sfence
     test edi,KFD_HS_BCTX_HDP
     jnz kfd_hdp_flush
     ret
 
-; drain (control plane): fails while its fence does not arrive, and for as long as the queue holds a
-; batch that lost a dispatch to a full ring. It does not end that batch: nothing is published over it.
-; A queue that a completed fence already proved idle is not fenced again (kfd_drain): a swap at a
-; batch boundary costs no round trip to the GPU.
+; drain (control plane): kfd_drain. It fails while its fence does not arrive and while the queue
+; holds a batch that lost a dispatch, which it does not end (see docs/HOTSWAP.md, "Lost dispatches").
 kfd_hs_drain:
     jmp kfd_drain
 
-; sync (dispatch side, hs_sync). kfd_enqueue refused a dispatch of this batch when the ring was full and
-; the GPU did not consume it (-1: the core's HS_E_NOROOM); from then on the runtime queues nothing more
-; and kfd_sync fails, with its fence in or not. The core reports that failure to the caller of hs_sync
-; (HS_E_DRAIN), who owns the batch, and with that report the batch is over: kfd_batch_reset hands the
-; queue back, which it does only once everything that was queued has been executed.
+; sync (dispatch side, hs_sync). A failed kfd_sync is reported by the core to the caller of hs_sync
+; (HS_E_DRAIN), who owns the batch; with that report the batch is over, so kfd_batch_reset hands
+; the queue back (see docs/HOTSWAP.md, "Lost dispatches").
 kfd_hs_sync:
     sub rsp,8
     call kfd_sync
@@ -118,15 +108,14 @@ kfd_hs_sync:
 kfd_hs_invalidate:
     jmp kfd_pgm_cache_reset
 
-; flush icache: the core calls this on a drained queue, with admission closed, before it publishes.
-; The invalidate does not have to be complete by then. It has to take effect before the first
-; instruction of the next dispatch is fetched, and the ring is executed in order.
+; flush icache: called on a drained queue with admission closed, before the publication. An
+; acquire ordered in front of the next dispatch satisfies it (see docs/HOTSWAP.md, hs_commit step 4).
 kfd_hs_flush_icache:
     jmp kfd_cache_flush_next
 
 ; (rdi=backend ctx, rsi=launch record, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier)
-;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue_pgm: ring full and the GPU does not consume it,
-;      or a dispatch of this batch was refused before and hs_sync has not ended the batch yet)
+;   -> rax = 0 queued, -1 nothing queued (as kfd_enqueue_pgm: no room in the ring, or a dispatch
+;      of this batch was refused before and hs_sync has not ended the batch yet)
 ; The program record of the runtime is built on the stack from the launch record, which the core
 ; filled from the installed image and keeps in host memory: the code starts KB_CODE_OFF behind the
 ; bundle (hs_stage refuses any other entry offset), RSRC1/2/3 and the static LDS are the header's.

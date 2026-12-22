@@ -293,7 +293,7 @@ def main():
             lambda b=b, o=other: kbundle.check_bundle(b, OBJDUMP, o.name),
         )
 
-    # the two lists name nothing LLVM does not know (a misspelt entry would allow or refuse nothing)
+    # the two lists name nothing unknown to LLVM (a misspelt entry would allow or refuse nothing)
     listed = set(kbundle.SCALAR_ALLOWED) | {n for _why, group in kbundle.SCALAR_REFUSED for n in group}
     assert listed == seen_scalar, f"not scalar mnemonics of any target: {sorted(listed - seen_scalar)}"
     assert not set(kbundle.SCALAR_ALLOWED) & {n for _why, group in kbundle.SCALAR_REFUSED for n in group}
@@ -653,7 +653,7 @@ def main():
         desc, code = assemble(t, kernel_source(t, uses_s20, sgprs=24))  # RSRC1 allocates 32: 24 + 6, in blocks of 8
         ok = pack(t, desc, code)
         assert kbundle.parse_header(ok)["sgprs"] == 21 and kbundle.check_bundle(ok, OBJDUMP, name)
-        # a sealed image whose declaration was changed afterwards
+        # a sealed image with a declaration edited afterwards
         checks += rejects(f"{name}: declaration lowered under a fresh seal", "uses s20, the bundle declares 8 SGPRs",
                           lambda b=ok: kbundle.check_bundle(resealed(b, (hdr_off("sgprs"), "<H", 8)), OBJDUMP))  # fmt: skip
         checks += rejects(f"{name}: declaration raised past the allocation", "40 SGPRs declared and 6 reserved",
@@ -697,7 +697,7 @@ def main():
     checks += rejects("accumulation registers declared on gfx1201", "has no accumulation registers",
                       lambda: pack(g, *assemble(g, kernel_source(g)), agprs=1))  # fmt: skip
 
-    # --- 6. a sealed image that changed no longer checks --------------------------------------------------------
+    # --- 6. a sealed image that changed fails its check ---------------------------------------------------------
     for what, off, needle in (("code byte", 0x100, "CRC mismatch"), ("descriptor byte", 0x30, "CRC mismatch"),
                               ("header byte", 0x90, "CRC mismatch")):  # fmt: skip
         bad = bytearray(good)

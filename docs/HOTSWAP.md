@@ -371,8 +371,11 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
 - `kfd_drain`: `kfd_sync` for a caller that needs the queue idle and not a fence of its own. When
   the last fence arrived, nothing was written behind it, no dispatch is counted against the batch, no
   fence is overdue and no dispatch was lost, it returns at once; in every other state it is
-  `kfd_sync`. A fence that arrived proves every dispatch in front of it finished (it is an
-  end-of-pipe event behind a `CS_PARTIAL_FLUSH`), so there is nothing a second fence could add.
+  `kfd_sync`. A fence that arrived proves every dword in front of it fetched and every dispatch in
+  front of it finished (it is an end-of-pipe event behind a `CS_PARTIAL_FLUSH`), so there is nothing
+  a second fence could add. The cached `COMPUTE_PGM_*` state needs no reset on that path either: it
+  was dropped when the fence arrived, and only `kfd_enqueue` sets it again, which also moves the
+  write pointer.
 - `kfd_cache_flush_next`: the system-scope `ACQUIRE_MEM` without a round trip. It is owed to the next
   dispatch: `kfd_enqueue` writes it in front of that dispatch, behind a `CS_PARTIAL_FLUSH` when
   dispatches of the same batch are queued before it, and it stays owed while a dispatch is refused.
@@ -392,9 +395,14 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
 - `kfd_hdp_flush`: host-data-path flush through the MMIO remap page (`kfd_hdp_ptr`; absent on old
   kernels, where the call is a no-op). The register is written and not read back, as in the Linux
   driver, which dropped that read because it faults on some platforms; `mfence` orders the write.
-- On GPUs whose BAR covers all of VRAM, `kfd_init` waits for the render-node VM to be idle (GEM VA
-  map/unmap with a sync object) before it hands the VM to KFD. Without this the first queue start
-  can stall on such systems.
+- `kfd_init` waits for the page-table updates of the render node's VM before it hands the VM to
+  KFD (`kfd_fence_render_vm`, #127: a GEM VA map and unmap, each waited for through a sync object).
+  The device model refuses `ACQUIRE_VM` without it whenever the kernel returns that fence.
+- The dispatch profiler (`PLASM_KPROF_OUT`, #125) writes its timestamp packets into the packet group
+  of the dispatch they belong to: 33 dwords at most without it, 49 with both of them, of the 64 a
+  group may hold, so `kfd_ring_take` accounts for them like every other dword. A dispatch through
+  `kfd_enqueue_pgm` is recorded under its code address with bit 0 set, the key it has in the
+  register cache.
 - With `-DKFD_SIM` every system call goes to `kfd_sim_syscall` and every exported routine checks at
   its entry that the stack is aligned as the SysV convention requires (CPU-only tests). A normal
   build contains the plain `syscall` instructions and no check.

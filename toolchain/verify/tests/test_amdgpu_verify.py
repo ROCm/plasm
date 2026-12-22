@@ -155,8 +155,8 @@ def main():
 
     # --- nothing in a listing is skipped -----------------------------------------------------------------------
     # s_setpc_b64 with the odd register s3 as its 64-bit operand: llvm-objdump prints `s[2:3]` and a note
-    # that the register is not aligned. The line used to be dropped, and the word was never judged. It is
-    # an instruction; with --strict, where register use is read from the operands, the note is an error.
+    # that the register is not aligned. The line is an instruction like any other and its word is
+    # judged; with --strict, where register use is read from the operands, the note is an error.
     setpc_s3 = {"gfx1030": 0xBE802003, "gfx950": 0xBE801D03, "gfx942": 0xBE801D03, "gfx90a": 0xBE801D03}
     for arch, end in ENDPGM.items():
         modern = arch not in ("gfx950", "gfx942", "gfx90a")  # gfx10 and later: the all-zero word is v_illegal
@@ -245,8 +245,8 @@ def main():
         checks += 1
 
     # --- a word LLVM decodes with an invalid operand is an error, never a waiver ---------------------------
-    # v_cndmask_b32_e64 v1, s1, s2, <inline constant 0 where a mask register is required>: the rewrite
-    # that used to clear "unused" VOP3 source fields turned it into a valid instruction with another mask.
+    # v_cndmask_b32_e64 v1, s1, s2, <inline constant 0 where a mask register is required>: clearing
+    # its "unused" VOP3 source field would turn it into a valid instruction with another mask.
     for arch in ("gfx1201", "gfx1250"):
         end = ENDPGM[arch]
         for words in ([0xD5010001, 0x02000401, end], [NOP, 0xD5010001, 0x02000401, NOP, end]):
@@ -370,7 +370,7 @@ def main():
     # look-alikes that no entry covers stay errors
     fp8 = [0xD7690030, 0x02025328]
     not_covered = (
-        ("gfx1201", [0xD7FF0030, 0x02025328]),  # VOP3 with the 0x80 filler but an opcode LLVM does not know
+        ("gfx1201", [0xD7FF0030, 0x02025328]),  # VOP3 with the 0x80 filler but an opcode unknown to LLVM
         ("gfx1201", [0xD7690030, 0x04025328]),  # another value in the unused field
         ("gfx1250", [0xD0710001, 0x7B000000, 0x7C7C1000]),  # tensor_load_to_lds with another filler byte
         ("gfx1201", [0xD0710001, 0x7C000000, 0x7C7C1000]),  # the gfx1250 entry does not apply to gfx1201

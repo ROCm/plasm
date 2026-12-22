@@ -1642,10 +1642,7 @@ q4_tok_print:
 ; ============================================================================
 
 ; q4_ring_put(rsi = PM4 dwords, ecx = count) and q4_ring_submit (the same, and kick): amd_m2_ring_append
-; and amd_m2_submit for this engine. The ring refuses a packet when it is full and the GPU does not
-; consume it (amd_m2.inc): the packet is then not queued, and nothing may be built on it - no dispatch
-; count, no register cache, no fence behind the hole whose arrival would pass the batch off as complete.
-; So a refused packet ends the run, like a fence that does not arrive: they do not return then.
+; and amd_m2_submit for this engine; a refused packet ends the run (see q4_ring_put in amd_qwen4.inc).
 ; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
 q4_ring_put:
     call amd_m2_ring_append
@@ -1936,9 +1933,8 @@ q4_dispatch_b:
 
     cmp dword [q4_ib_rec_mode],0
     jne .ib_append
-    ; Nothing of this dispatch is committed before its packet is in the ring (q4_ring_put does not
-    ; return for a packet the ring refuses): only then is the queue programmed with this kernel and
-    ; workgroup size (q4_last_kid, q4_last_block_x), and the dispatch counted (q4_queued_disps).
+    ; q4_last_kid, q4_last_block_x and q4_queued_disps change only once the packet is in the ring
+    ; (see q4_dispatch_b in amd_qwen4.inc).
     mov rsi,rbx
     push rcx                            ; block_x
     mov ecx,ebp
@@ -1954,7 +1950,7 @@ q4_dispatch_b:
     call amd_m2_ring_kick
     jmp .disp_ret
 .ib_append:
-    ; recorded into an indirect buffer, not queued: the register state is that of the recording
+    ; not queued (see .ib_append in amd_qwen4_dflash2.inc)
     mov [q4_last_kid],edi
     mov [q4_last_block_x],ecx
     push rdi

@@ -162,7 +162,7 @@ def self_test() -> int:
     assert check_acquire_mem(0xC0065800, full + [0x0001C3F1], GCR_SYSTEM) == []
     assert check_acquire_mem(0xC0065800, full + [0x0000C3B1], GCR_MEM_SYNC) == []
     assert check_acquire_mem(0xC0065800, full + [0x000101C0], GCR_AGENT) == []
-    # the mask this runtime used to emit as "system": three reference bits are missing, each named
+    # 0x0001C1C1 as "system": three reference bits are missing, each named
     old = check_acquire_mem(0xC0065800, full + [0x0001C1C1], GCR_SYSTEM)
     assert sorted(e.split(": ")[1].split(" ")[0] for e in old) == ["GL1_INV", "GLM_INV", "GLM_WB"], old
     # one bit at a time: dropping any bit of the system mask, or adding any other, is reported

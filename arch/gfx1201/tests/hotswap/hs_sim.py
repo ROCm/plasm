@@ -263,7 +263,7 @@ class KfdSim:
                 ctypes.memmove(arg + 16, struct.pack("<QQ", 0xFFFF, 2 << 40), 16)
                 return 0
             if flags & MEM_VRAM and flags & MEM_PUBLIC and not self.large_bar:
-                return -EINVAL  # small BAR: VRAM cannot be CPU-visible
+                return -EINVAL  # small BAR: no CPU-visible VRAM
             if flags & MEM_EXECUTABLE and not flags & MEM_WRITABLE and not self.ro_code:
                 return -EINVAL  # this pretend kernel refuses read-only executable mappings
             if flags & MEM_EXECUTABLE and flags & self.no_code_in and self.queue is not None:
@@ -1204,8 +1204,8 @@ def scenario_round_trips(args, name, **sim_kw):
     need(sim.model.fences == fences + 1, "the dispatch after the swap was fenced more than once")
     s.dispatch(1, 0, "the slot that was rolled back")
 
-    # 2. dispatches queued and not synced: the commit fences once, they run the image published when they
-    #    were queued, and the image the commit replaced is releasable when it returns
+    # 2. dispatches queued and not synced: hs_commit fences once, they run the image published when they
+    #    were queued, and the image it replaced is releasable when it returns
     g3 = s.stage(0, 3)
     s.prepare()
     ran, fences = len(sim.model.dispatches), sim.model.fences
@@ -1232,7 +1232,7 @@ def scenario_round_trips(args, name, **sim_kw):
     need(lib.hs_release(ctx, g3) == 0, "the image hs_rollback_all unpublished is not releasable after its proof")
     s.dispatch(0, 0, "after hs_rollback_all in flight")
 
-    # 4. a queue that stops answering with dispatches in flight: the commit fails, nothing is published
+    # 4. a queue that stops answering with dispatches in flight: hs_commit fails, nothing is published
     g1 = s.stage(0, 1)
     s.prepare()
     need(all(s.enqueue(0, 0) == 0 for _ in range(2)), "hs_enqueue before the queue stopped")
@@ -1247,9 +1247,9 @@ def scenario_round_trips(args, name, **sim_kw):
     )
     s.dispatch(0, 0, "the published image after the failed commit")
 
-    # 5. a queue that stops answering while it is idle: the commit touches no packet, so it cannot notice;
-    #    the first sync behind it does, and the dispatch runs the image the commit published once the
-    #    queue answers again
+    # 5. a queue that stops answering while it is idle: hs_commit touches no packet, so it cannot notice;
+    #    the first sync behind it does, and the dispatch runs the image it published once the queue
+    #    answers again
     g2 = s.stage(0, 2)
     sim.dead_after = len(d)
     s.quiet(lambda: lib.hs_commit(ctx, 0, g2), "hs_commit on an idle queue that stopped answering")
@@ -1402,7 +1402,7 @@ SCENARIOS = {
     ),
     # a queue that stops answering: one timeout ends the placement and the next placement fails at its first
     # fence (a timeout costs two or three polls of the clock; waiting in every later step would cost dozens).
-    # Noticed by the sync of the dispatch behind a commit (after 7 dispatches: the commit itself finds the
+    # Noticed by the sync of the dispatch behind a commit (after 7 dispatches: hs_commit itself finds the
     # queue proved idle and waits for nothing) and by the sync of a dispatch in front of one (after 6). A
     # commit with dispatches in flight notices it itself: swap/round-trips.
     "control/dead-queue-commit": refused(dead_after=7, max_dead_polls=8, absent=("SKIP",), want=DEAD_QUEUE_OUTPUT),

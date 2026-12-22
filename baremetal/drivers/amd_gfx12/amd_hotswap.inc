@@ -13,10 +13,9 @@
 ;   HSBM_STAGE_OFF   staging arena   GPU: read + execute   one cell per staged image
 ;   HSBM_DATA_OFF    kernarg + out   GPU: read + write     never executable
 ;
-; The CPU writes code through the BAR0 mapping; the GPU never gets write access
-; to a page it can execute, and never gets execute access to a page it can write.
-; A kernel, golden or candidate, therefore cannot change any kernel, and rolling
-; back to the golden table is one pointer store.
+; The CPU writes code through the BAR0 mapping. No page is both writable and
+; executable for the GPU (amd_hs_protect), so a kernel, golden or candidate, cannot
+; change any kernel, and rolling back to the golden table is one pointer store.
 ;
 ; Backend operations:
 ;   flush writes   sfence + HDP flush (amd_hdp_flush)
@@ -29,13 +28,13 @@
 ;                  dispatch: no packet and no fence of its own
 ;   enqueue        fresh PM4 from the published launch record: PGM_LO/HI, RSRC1/2/3 (the
 ;                  LDS size of the launch in RSRC2), USER_DATA, NUM_THREAD_X,
-;                  DISPATCH_DIRECT. Nothing queued is edited; if the ring is full and
-;                  the GPU does not consume it, nothing is queued and the call fails.
+;                  DISPATCH_DIRECT. Nothing queued is edited; when the ring has no
+;                  room (amd_m2_ring_append), nothing is queued and the call fails.
 ;   protect        clear the write (code) or execute (data) bit of the GPU PTEs, then
 ;                  invalidate the TLB; fails when the invalidate is not acknowledged
 ;
 ; Capabilities: a direct PM4 queue, RSRC3 from each image, the LDS size of each launch,
-; an HDP flush, code regions the GPU cannot write. No scratch memory is provisioned
+; an HDP flush, code regions without GPU write access. No scratch memory is provisioned
 ; (COMPUTE_TMPRING_SIZE stays 0), so the core refuses images with a private segment.
 ; ============================================================================
 
@@ -57,14 +56,14 @@
 %define HSBM_WINDOW_LO      0x02000000              ; VRAM offsets mapped with 4 KiB PTEs (PTB pool)
 %define HSBM_WINDOW_HI      0x62000000
 %define HSBM_LOOPS          200                     ; swap-loop iterations
-%define HSBM_SPIN           20000                   ; fence polls before falling back to 1 ms sleeps
+%define HSBM_SPIN           20000                   ; fence polls before falling back to one-millisecond sleeps
 %define HSBM_TIMEOUT_MS     3000
 %define HSBM_VRAM           1                       ; the one code placement on bare metal
 
 %define HSBM_TLB_REQ        0x00F80001              ; GCVM_INVALIDATE_ENG0_REQ: VMID 0, legacy flush, L2 PTEs,
                                                     ; L2 PDE0..PDE2 and L1 PTEs
 %define HSBM_TLB_SPIN       2000                    ; polls of the acknowledge bit before sleeping
-%define HSBM_TLB_TIMEOUT_MS 100                     ; then 1 ms sleeps (the Linux driver waits 100 ms for it)
+%define HSBM_TLB_TIMEOUT_MS 100                     ; then one-millisecond sleeps (the bound: see docs/HOTSWAP.md, protect)
 
 ; ACQUIRE_MEM dword 7, GCR_CNTL: one bit per cache operation (Linux nvd.h, PACKET3_ACQUIRE_MEM_GCR_CNTL_*)
 %define HSBM_GCR_GLI_INV_ALL (1 << 0)               ; [1:0] = 1: the whole instruction cache
@@ -85,9 +84,8 @@
 %define HSBM_GCR_SYSTEM     (HSBM_GCR_MEM_SYNC | HSBM_GCR_SEQ_FORWARD | HSBM_GCR_GLK_WB)
 ; agent scope, between dispatches of one batch: the data caches a kernel writes. 0x000101C0
 %define HSBM_GCR_AGENT      (HSBM_GCR_SEQ_FORWARD | HSBM_GCR_GLV_INV | HSBM_GCR_GLK_INV | HSBM_GCR_GLK_WB)
-; RELEASE_MEM dword 1, the fence of gfx_v12_0_ring_emit_fence: event type 0x14 (cache flush and
-; invalidate timestamp), event index 5, GCR sequence + L2 WRITE-BACK (bits 22, 21), cache policy 3
-; (bypass). It invalidates no cache: that is the ACQUIRE_MEM in front of the next dispatch.
+; RELEASE_MEM dword 1: PM4_RELEASE_MEM_DW1 of arch/gfx1201/runtime/kfd_consts.inc, see there
+; (event type 0x14, event index 5, bits 22 and 21, cache policy 3).
 %define HSBM_FENCE_DW1      ((1 << 22) | (1 << 21) | (3 << 25) | (5 << 8) | 0x14)
 %define HSBM_FENCE_DW2      0x40000000              ; DATA_SEL 2: write the 64-bit value; no interrupt
 %if HSBM_GCR_MEM_SYNC != 0x0000C3B1 || HSBM_GCR_SYSTEM != 0x0001C3F1 || HSBM_GCR_AGENT != 0x000101C0
@@ -142,8 +140,8 @@ amd_hs_invalidate:
 
 ; ----------------------------------------------------------------------------
 ; amd_hs_drain() -> rax: the drain of the control plane. amd_hs_sync, except that it
-; leaves a batch that lost a dispatch as it is: it fails, and nothing is published
-; over that batch until the dispatch side has been told (amd_hs_sync).
+; fails for a batch that lost a dispatch and leaves it for amd_hs_sync to end
+; (see docs/HOTSWAP.md, "Lost packets").
 ; ----------------------------------------------------------------------------
 amd_hs_drain:
     cmp dword [amd_m2_batch_err],0
@@ -155,13 +153,9 @@ amd_hs_drain:
 ; amd_hs_sync() -> rax (0 ok, -1 timeout, no room in the ring for the fence, or the
 ; batch lost a dispatch)
 ; Fences everything queued since the last fence and waits for it. With nothing
-; queued the queue is already idle.
-; A batch one of whose packets the ring refused (amd_hs_enqueue returned -1: the
-; core's HS_E_NOROOM; amd_m2_batch_err) fails here, whatever has arrived since: the
-; ring takes no fence for it. The core reports that to the caller of hs_sync
-; (HS_E_DRAIN), who owns the batch, and with that report the batch is over:
-; amd_m2_batch_reset hands the ring back once all that was queued has been read, and
-; the next dispatch starts a batch like any other.
+; queued the queue is already idle. With amd_m2_batch_err set it fails and, the core
+; having the failure to report, ends that batch with amd_m2_batch_reset
+; (see docs/HOTSWAP.md, "Lost packets").
 ; ----------------------------------------------------------------------------
 amd_hs_sync:
     cmp dword [amd_m2_batch_err],0
@@ -208,7 +202,7 @@ amd_hs_sync:
     mov ecx,10
     call amd_m2_submit
     test eax,eax
-    jnz .timeout                                    ; the ring is full and the GPU does not consume it
+    jnz .timeout                                    ; no room in the ring: the fence was not queued
 
     mov rbx,[gpu_bar0]
     add rbx,M2_VRAM_FENCE_OFF
@@ -241,17 +235,10 @@ amd_hs_sync:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_flush_icache() -> rax (0): the system-scope cache invalidate is owed to the next
-; dispatch. Kernel code changed (or may have): amd_hs_enqueue puts the system-scope
-; ACQUIRE_MEM in front of the next dispatch it queues, behind a CS_PARTIAL_FLUSH when
-; packets of the same batch are queued before it. The MEC executes the ring in order, so
-; every instruction of that dispatch and of all later ones is fetched after the
-; instruction cache, L1 and L2 were invalidated, and after every host write that was
-; flushed before this call. Nothing is queued and nothing is waited for here: a round
-; trip to the GPU for an invalidate that only the next dispatch needs is a wake-up of
-; the command processor that buys nothing. (The first dispatch behind a fence gets that
-; acquire anyway; this states the requirement instead of relying on the convention, and
-; it holds when packets are queued.)
+; amd_hs_flush_icache() -> rax (0): sets hsbm_flush_next, and amd_hs_enqueue puts the
+; system-scope ACQUIRE_MEM in front of the next dispatch it queues. Nothing is queued
+; and nothing is waited for here (the same rule as kfd_cache_flush_next: see
+; docs/HOTSWAP.md, "Bare-metal UEFI").
 ; ----------------------------------------------------------------------------
 amd_hs_flush_icache:
     mov dword [hsbm_flush_next],1
@@ -260,7 +247,7 @@ amd_hs_flush_icache:
 
 ; ----------------------------------------------------------------------------
 ; amd_hs_enqueue(rdi=ctx, rsi=launch record, rdx=kernarg, ecx=grid_x,
-;                r8d=lds_bytes, r9d=barrier) -> rax (0 queued, -1 nothing queued: ring full)
+;                r8d=lds_bytes, r9d=barrier) -> rax (0, or -1: amd_m2_ring_append refused the packets)
 ; lds_bytes is the LDS of this launch: the image's static size, or what the launch asked for.
 ; ----------------------------------------------------------------------------
 amd_hs_enqueue:

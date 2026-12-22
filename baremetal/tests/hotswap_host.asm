@@ -5,7 +5,6 @@
 ; sources (amd_gpuvm.asm, amd_m2.inc, amd_hotswap.inc with the flat hot-swap core
 ; and hs_e2e.inc), exactly as BOOTX64_HOTSWAP.EFI does, and replaces only what
 ; touches hardware:
-;
 ;   BAR0 (VRAM), BAR2 (doorbell)   memory the test allocates (gpu_bar0, gpu_bar1)
 ;   MMIO register access           a table (bm_gc_regs); TLB invalidate requests reach the hook
 ;   HDP flush, delays, console     events to the Python device model (bm_hook)
@@ -334,7 +333,7 @@ bm_ring_flood:
     lea ecx,[r14+4]
     call amd_m2_ring_append
     test eax,eax
-    jnz .done                               ; refused: the ring is full and the GPU does not consume it
+    jnz .done                               ; refused: no room in the ring
     inc dword [bm_flood_seq]
     inc ebx
     test r13d,r13d

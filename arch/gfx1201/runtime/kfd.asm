@@ -11,16 +11,14 @@
 ;   kfd_alloc(rdi = size, rsi = flags) -> rax = va (0 on fail), rdx = handle
 ;   kfd_enqueue(rdi = kernel_desc_va, rsi = kernarg_va,
 ;               edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
-;               -> rax (0 queued, -1 nothing queued: ring full and the GPU does not consume it,
-;                       or the batch already lost a dispatch that way)
+;               -> rax (0 queued, -1 nothing queued)
 ;   kfd_enqueue_pgm(rdi = program record (KFD_PGM_*, host memory), rsi .. r9d as kfd_enqueue) -> rax
-;               kfd_enqueue for a caller that keeps the program state of a kernel in host memory:
-;               the descriptor in GPU-visible memory is not read
+;               the same from a record in host memory: the descriptor in GPU-visible memory is not read
 ;   kfd_kick() -> void
 ;   kfd_sync() -> rax (0 ok, -1 timeout, or the batch lost a dispatch)
 ;   kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
 ;                edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout or not queued)
-;   kfd_batch_reset() -> rax (0 the queue is drained and takes dispatches again, -1 not drained)
+;   kfd_batch_reset() -> rax (0 ok, -1 the ring is not drained)
 ;   kfd_fini() -> void
 ;   kfd_print_str(rdi = zstr) -> void
 ;   kfd_print_hex64(rdi = val) -> void
@@ -28,61 +26,14 @@
 ; Exports for code that is written or replaced after kfd_init (hot-swap):
 ;   kfd_hdp_flush() -> void            make CPU writes to BAR-mapped VRAM visible to the GPU
 ;                                      (no-op when kfd_hdp_ptr is 0); preserves all registers
-;   kfd_pgm_cache_reset() -> void      forget the cached COMPUTE_PGM_* / NUM_THREAD_X state, so
-;                                      the next kfd_enqueue programs them again from its descriptor
-;   kfd_cache_flush() -> rax (0 ok, -1 timeout, ring full, or the batch lost a dispatch)
-;                                      system-scope ACQUIRE_MEM (instruction cache + L2 invalidate),
-;                                      fenced: complete when the call returns
-;   kfd_cache_flush_next() -> rax (0)  the same invalidate without a round trip: it is owed to the
-;                                      next dispatch, which is preceded by it in the ring
-;   kfd_drain() -> rax (as kfd_sync)   kfd_sync, without the round trip when a completed fence
-;                                      already covers everything that was written
+;   kfd_pgm_cache_reset() -> void      forget the cached COMPUTE_PGM_* / NUM_THREAD_X state
+;   kfd_cache_flush() -> rax           system-scope ACQUIRE_MEM, fenced (0 ok, -1 as kfd_enqueue or kfd_sync)
+;   kfd_cache_flush_next() -> rax (0)  the same acquire, owed to the next dispatch and not fenced
+;   kfd_drain() -> rax (as kfd_sync)   kfd_sync, skipped when a completed fence covers all that was written
 ;   kfd_hdp_ptr (qword), kfd_large_bar (dword, 1 = all VRAM is CPU-visible)
 ;
-; COMPUTE_PGM_RSRC3 is programmed from the descriptor (+0x2C) together with
-; COMPUTE_PGM_LO/HI and RSRC1/2 whenever the descriptor or the LDS size changes,
-; and kfd_sync forgets the cached values, so the first dispatch of every batch
-; programs all of them.
-;
-; Ring space. The producer never overwrites a dword the command processor has not
-; read. wptr_val counts dwords written, ring_floor is the position a completed
-; fence proved the command processor to have passed (kfd_sync sets it: when the
-; RELEASE_MEM value arrives, everything in front of that packet was fetched and
-; executed). Every packet group, wrap padding and the fence and cache-flush
-; packets included, is placed by kfd_ring_take, which refuses a group unless
-;     (wptr_val - ring_floor) + padding + group + reserve <= ring - 1
-; so one dword always stays between the producer and unread packets, and room for
-; a fence always remains. When a group does not fit, the caller puts that fence
-; behind everything queued and waits for it (bounded, 15 s); the whole ring is
-; free afterwards. If the GPU does not answer, nothing is written and the call
-; fails. The read-pointer report at va_ptrs+0x40 is not used to grant space: it
-; is written by firmware in blocks and lags, a completed fence is exact.
-;
-; Round trips. A fence costs one wake-up of the command processor, about 10 us on
-; an R9700 and ten times that after a millisecond of idling, whatever is queued
-; with it; work that reaches a processor that is awake costs under a microsecond.
-; So nothing here waits for the GPU unless the caller needs the answer:
-;   * kfd_drain proves the queue idle from what a fence already proved: the last
-;     fence arrived (ring_floor) and nothing was written behind it. Only otherwise
-;     is it a kfd_sync.
-;   * kfd_cache_flush_next orders a system-scope ACQUIRE_MEM in front of the next
-;     dispatch instead of fencing one now. The ring is executed in order, so the
-;     invalidate takes effect after everything queued before and before every
-;     instruction fetched afterwards, which is all that changed code needs.
-;
-; Lost dispatches. A group that was refused is missing from its batch, and most
-; callers queue a whole batch without looking at the status of each kfd_enqueue:
-; they decide on the kfd_sync that ends it. So the refusal is latched (batch_err)
-; where it is decided, in kfd_ring_reclaim. While the latch is set
-;   * kfd_enqueue and kfd_cache_flush return -1 at once and write nothing, also
-;     when the GPU has caught up and the fence that was to reclaim the ring has
-;     arrived: nothing is queued behind a hole;
-;   * kfd_sync still fences and waits, so that what was queued is drained, and
-;     returns -1 also when that fence arrives; kfd_dispatch returns -1.
-; No call clears the latch by itself: a batch that lost a dispatch cannot end in
-; success, however often it is synced. Its owner ends it with kfd_batch_reset,
-; which clears the latch only once a fence has proved everything queued to be
-; executed (kfd_sync's fence came back and nothing was written since).
+; Ring space (ring_floor, kfd_ring_take), fences that are not sent, and the latch for a batch
+; that lost a dispatch (batch_err): see docs/HOTSWAP.md, "Linux /dev/kfd".
 ; ============================================================================
 
 bits 64
@@ -1204,7 +1155,7 @@ kfd_alloc:
 ;              edx = grid_x, ecx = block_x, r8d = lds_bytes) -> rax (0 ok, -1 timeout)
 ; Blocking single-kernel dispatch with full SYS cache acquire + RELEASE_MEM.
 ; -1 without a wait when the dispatch was not queued: the ring is full and the GPU does not
-; consume it, or the batch lost a dispatch before (see "Lost dispatches" at the head of this file).
+; consume it, or the batch lost a dispatch before (see docs/HOTSWAP.md, "Lost dispatches").
 ; ----------------------------------------------------------------------------
 kfd_dispatch:
     KFD_ENTRY KFD_ENTRY_DISPATCH
@@ -1286,9 +1237,8 @@ kfd_ring_reclaim:
     mov rax,[rax]
     cmp rax,[fence_seq]
     jb .lost                            ; still not there
-    ; The fence came in: everything in front of it was read. Groups queued behind it meanwhile
-    ; are not proved finished, so the batch state (queued_disps, the SH register cache) stays
-    ; as it is: the next dispatch keeps the barrier its caller asked for.
+    ; The late fence proves only what is in front of it: queued_disps and the SH register cache
+    ; stay, so the next dispatch keeps its barrier (see docs/HOTSWAP.md, "Ring space").
     mov rax,[fence_wptr]
     mov [ring_floor],rax
     mov dword [ring_stalled],0
@@ -1321,19 +1271,14 @@ kfd_ring_reclaim:
 ;                scalar and instruction caches; the first dispatch of a batch gets the same acquire)
 ;   Whatever the flag, a dispatch gets the SYS class when kfd_cache_flush_next asked for it.
 ; -1: the ring is full and a fence behind everything queued did not come back within
-; kfd_sync's timeout. Nothing was written; packets that are queued are untouched. The
-; batch has lost this dispatch: every later kfd_enqueue is refused the same way, at once,
-; and its kfd_sync fails, until kfd_batch_reset (see "Lost dispatches").
+; kfd_sync's timeout. Nothing was written, and the batch stays failed until kfd_batch_reset
+; (see docs/HOTSWAP.md, "Lost dispatches").
 ; Preserves rbx, rbp, r12..r15.
 ;
 ; kfd_enqueue_pgm(rdi = program record, rsi .. r9d as above) -> rax
-; The same dispatch from a program record in host memory (KFD_PGM_*, kfd_consts.inc):
-; code address, RSRC1, RSRC2, RSRC3 and the static LDS size, i.e. what kfd_enqueue reads
-; from the kernel descriptor. The descriptor is not touched. That matters where it lives
-; in VRAM: a load through the BAR mapping is a bus read of more than a microsecond, and
-; kfd_enqueue makes five of them whenever it programs a kernel. The record is the
-; caller's and is only read during the call. The packets are the ones kfd_enqueue
-; writes for a descriptor with the same values.
+; The same dispatch, with the same packets, from a KFD_PGM_* record (kfd_consts.inc) in
+; place of the kernel descriptor, which is not read. The record is the caller's and is
+; only read during the call. What it is for: see docs/HOTSWAP.md, "Linux /dev/kfd".
 ; ----------------------------------------------------------------------------
 ; KFD_EMIT_PGM base, lds, rsrc1, rsrc2, rsrc3: COMPUTE_PGM_LO/HI from rax (code address >> 8), then
 ; RSRC1, RSRC2 with the LDS size of this launch (max(r8d, static), 512-byte units) and RSRC3, from
@@ -1659,10 +1604,8 @@ kfd_kick:
 ; Appends CS_PARTIAL_FLUSH + RELEASE_MEM (64-bit monotonic fence_seq write to
 ; va_sig in coherent GTT), publishes wptr & rings BAR2 doorbell, spins until
 ; [va_sig] >= fence_seq, and resets queued_disps = 0. When the fence arrives,
-; every dword in front of it was read: ring_floor moves up to it.
-; A batch that lost a dispatch to a full ring (batch_err) is drained the same way,
-; and the call returns -1 also when its fence arrives: what the batch was to compute
-; is not there. That stays so for every later call, until kfd_batch_reset.
+; ring_floor moves up to it. With batch_err set the call still drains and returns -1
+; (see docs/HOTSWAP.md, "Lost dispatches").
 ; ----------------------------------------------------------------------------
 kfd_sync:
     KFD_ENTRY KFD_ENTRY_SYNC
@@ -1686,8 +1629,7 @@ kfd_sync:
     mov dword [rbx + 0*4], PM4_EVENT_WRITE_CS_FLUSH
     mov dword [rbx + 1*4], PM4_CS_PARTIAL_FLUSH_OFFLD
 
-    ; RELEASE_MEM (8 dw): end-of-pipe timestamp event with an L2 write-back (PM4_RELEASE_MEM_DW1)
-    ; and a 64-bit immediate write of the fence number to va_sig
+    ; RELEASE_MEM (8 dw, PM4_RELEASE_MEM_DW1): writes the 64-bit fence number to va_sig
     mov dword [rbx + 2*4], PM4_RELEASE_MEM_HDR
     mov dword [rbx + 3*4], PM4_RELEASE_MEM_DW1
     mov dword [rbx + 4*4], PM4_RELEASE_MEM_DW2
@@ -1807,11 +1749,9 @@ kfd_pgm_cache_reset:
     ret
 
 ; ----------------------------------------------------------------------------
-; kfd_cache_flush() -> rax (0 ok, -1 timeout, ring full, or the batch lost a dispatch)
-; Queues a system-scope ACQUIRE_MEM (PM4_GCR_SYS_GFX12: instruction, L1, L2, metadata,
-; vector and scalar data caches) behind everything already queued and waits for it
-; with kfd_sync. Use it after kernel code changed and before the first dispatch that
-; runs the new code. Like a dispatch, it is not queued into a batch that lost one.
+; kfd_cache_flush() -> rax (0 ok, -1 as kfd_enqueue or kfd_sync)
+; Queues a system-scope ACQUIRE_MEM (PM4_GCR_SYS_GFX12) behind everything already queued
+; and waits for it with kfd_sync. For kernel code that was rewritten in place.
 ; ----------------------------------------------------------------------------
 kfd_cache_flush:
     KFD_ENTRY KFD_ENTRY_CACHE_FLUSH
@@ -1827,7 +1767,7 @@ kfd_cache_flush:
     test rax,rax
     jz .take
     pop rbx
-    ret                         ; rax = -1: the ring is full and the GPU does not consume it
+    ret                         ; rax = -1: the ring is full and its fence did not come back
 .ring_ok:
     xor ecx,ecx
     cmp dword [queued_disps],0
@@ -1853,19 +1793,10 @@ kfd_cache_flush:
 
 ; ----------------------------------------------------------------------------
 ; kfd_cache_flush_next() -> rax (0)
-; kfd_cache_flush without the round trip. Kernel code changed (or may have): the
-; next dispatch, whenever it is queued, is preceded in the ring by the system-scope
-; ACQUIRE_MEM (PM4_GCR_SYS_GFX12), behind a CS_PARTIAL_FLUSH when dispatches of the
-; same batch are queued in front of it. The command processor executes the ring in
-; order, so every instruction of that dispatch and of all later ones is fetched
-; after the instruction cache, L1 and L2 were invalidated, and the invalidate comes
-; after every write to code memory that preceded this call (flush host writes
-; first: kfd_hdp_flush). Nothing is queued and nothing is waited for here; the
-; acquire is written by kfd_enqueue (or by kfd_cache_flush, if that comes first),
-; and stays owed while a dispatch is refused.
-; A batch starts with that acquire anyway, so on a drained queue this call adds no
-; packet at all: it states the requirement instead of relying on the convention.
-; Clobbers nothing but rax and flags.
+; kfd_cache_flush without the fence: it sets flush_next, and kfd_enqueue (or kfd_cache_flush,
+; if that comes first) writes the system-scope ACQUIRE_MEM in front of the next dispatch.
+; Flush host writes first (kfd_hdp_flush). Why an ordered acquire is enough: see
+; docs/HOTSWAP.md, "Linux /dev/kfd". Clobbers nothing but rax and flags.
 ; ----------------------------------------------------------------------------
 kfd_cache_flush_next:
     KFD_ENTRY KFD_ENTRY_FLUSH_NEXT
@@ -1875,15 +1806,9 @@ kfd_cache_flush_next:
 
 ; ----------------------------------------------------------------------------
 ; kfd_drain() -> rax (0 everything queued has been executed; -1 as kfd_sync)
-; kfd_sync for a caller that needs the queue idle and not a fence of its own. When
-; the last fence arrived (ring_floor) and nothing was written behind it, when no
-; dispatch is counted against the batch, no fence is overdue and no dispatch was
-; lost, there is nothing left that a new fence could prove: the call returns at
-; once. In every other state it is kfd_sync, with all of its effects and results.
-; (A fence that arrived proves every dword in front of it fetched and every
-; dispatch in front of it finished: it is an end-of-pipe event behind a
-; CS_PARTIAL_FLUSH. The cached COMPUTE_PGM_* state was dropped when it arrived, and
-; only kfd_enqueue sets it again, which also moves wptr_val.)
+; kfd_sync, except that it returns at once when the last fence arrived (ring_floor), nothing
+; was written behind it, no dispatch is counted, no fence is overdue and none was lost.
+; What that state proves: see docs/HOTSWAP.md, "Linux /dev/kfd".
 ; ----------------------------------------------------------------------------
 kfd_drain:
     KFD_ENTRY KFD_ENTRY_DRAIN
@@ -1898,8 +1823,8 @@ kfd_drain:
 
 ; ----------------------------------------------------------------------------
 ; kfd_batch_reset() -> rax (0 the queue takes dispatches again, -1 not yet)
-; Ends a batch that lost a dispatch to a full ring (batch_err, see "Lost dispatches" at
-; the head of this file). For the owner of the queue, once it has taken note of the
+; Ends a batch that lost a dispatch to a full ring (batch_err, see docs/HOTSWAP.md,
+; "Lost dispatches"). For the owner of the queue, once it has taken note of the
 ; failure: no call of this file does it on the caller's behalf. It only succeeds on a
 ; drained queue: a kfd_sync whose fence arrived, and nothing written since. Then nothing
 ; of the failed batch is left in the ring and the next batch starts like any other

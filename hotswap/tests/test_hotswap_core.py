@@ -1140,7 +1140,7 @@ def main() -> None:
     rb.log()
 
     # --- 11c. epoch tables against a model. A commit brings the spare table up to date with one record (it was
-    #          the published table before); only behind hs_seal, hs_rollback_all and the commit after one is the
+    #          the published table before); only behind hs_seal, hs_rollback_all and the hs_commit after one is the
     #          table copied whole. Whatever the order of swaps, flips, rollbacks, refused and failed commits, the
     #          published table is exactly: the image the model has for every slot, nothing in any other slot -----
     rng = random.Random(1201)
@@ -1251,7 +1251,7 @@ def main() -> None:
     tiny_cells = Fixture(lib, cell_bytes=2 * PAGE)
     assert tiny_cells.init() == 0 and tiny_cells.golden_add(0, g0) > 0 and tiny_cells.seal() == 0
     assert tiny_cells.stage_add(0, big) > 0
-    huge = bytearray(big + b"\0" * 2 * PAGE)  # code longer than one page: image + guard no longer fits a 2-page cell
+    huge = bytearray(big + b"\0" * 2 * PAGE)  # code longer than one page: image + guard does not fit a 2-page cell
     huge[256 + len(big) - 256 - 4 : 256 + len(big) - 256] = b"\0\0\x80\xbf"
     struct.pack_into("<II", huge, K["KB_BUNDLE_BYTES"], len(huge), len(huge) - 256)
     assert tiny_cells.stage_add(0, reseal(huge)) == E["TOOBIG"]
@@ -1347,7 +1347,7 @@ def main() -> None:
                             (1, E["REGS"])):  # fmt: skip
             assert f64.validate(mut(gold, K["KB_SGPRS"], "<H", sgprs), 3, kbundle.KB_F_GOLDEN) == want, (name, sgprs)
         # RSRC1 itself: 14 blocks (112 registers) are what the assembler allocates for all 102; with 13 the
-        # reserved ones no longer fit above them, and 15 reach past the target's last register
+        # reserved ones do not fit above them, and 15 reach past the target's last register
         for blocks, want in ((14, 0), (13, E["REGS"]), (15, E["REGS"]), (16, E["REGS"])):
             r1 = (rsrc1 & ~(0xF << 6)) | ((blocks - 1) << 6)
             wide = mut(mut2(gold, 0x30, "KB_RSRC1", "<I", r1), K["KB_SGPRS"], "<H", 102)

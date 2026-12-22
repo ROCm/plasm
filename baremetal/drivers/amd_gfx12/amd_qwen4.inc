@@ -1976,10 +1976,10 @@ q4_tok_print:
 ; ============================================================================
 
 ; q4_ring_put(rsi = PM4 dwords, ecx = count) and q4_ring_submit (the same, and kick): amd_m2_ring_append
-; and amd_m2_submit for this engine. The ring refuses a packet when it is full and the GPU does not
-; consume it (amd_m2.inc): the packet is then not queued, and nothing may be built on it - no dispatch
-; count, no register cache, no fence behind the hole whose arrival would pass the batch off as complete.
-; So a refused packet ends the run, like a fence that does not arrive: they do not return then.
+; and amd_m2_submit for this engine. A packet the ring refuses (amd_m2.inc) is not queued, and nothing
+; may be built on it - no dispatch count, no register cache, no fence behind the hole whose arrival
+; would pass the batch off as complete. So a refused packet ends the run, like a fence that does not
+; arrive: they do not return then.
 ; They preserve what amd_m2_ring_append preserves (everything but rax, rdx and rsi).
 q4_ring_put:
     call amd_m2_ring_append

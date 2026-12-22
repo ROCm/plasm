@@ -5,12 +5,9 @@
 ; the staging cells and the epoch tables, and publishes a swap with one atomic
 ; 64-bit store. Everything device-specific goes through the backend descriptor
 ; (hotswap/hotswap.inc). No libc, no C, no system calls, no writable static data:
-; all state lives in the caller's context.
-;
-; Two ways to build:
-;   * as an ELF64 object (Linux engines):   nasm -f elf64 hotswap_core.asm
-;   * %included into a flat position-independent image (bare-metal UEFI), after
-;     `%define HS_FLAT`; the including file supplies bits 64 / default rel.
+; all state lives in the caller's context. Builds as an ELF64 object (nasm -f elf64,
+; Linux engines), or %included into a flat position-independent image after
+; `%define HS_FLAT` (bare-metal UEFI; the including file supplies bits 64 / default rel).
 ;
 ; Exports (SysV x86-64; preserve rbx, rbp, r12..r15; status in rax, 0 = ok):
 ;   hs_init(rdi=ctx, rsi=cfg)                                      -> status
@@ -28,17 +25,14 @@
 ;   hs_validate_image(rdi=ctx, rsi=src, rdx=bytes, ecx=slot, r8d=KB_F_GOLDEN|KB_F_CANDIDATE,
 ;                     r9=receipt)                                  -> status
 ;   hs_image_crc(rdi=image, rsi=bundle_bytes)          -> eax = CRC-32C with the CRC field as zero
-;   hs_sha256(rdi=data, rsi=bytes, rdx=out[32])
-;   hs_sha256_x(rdi=data, rsi=bytes, rdx=out[32], ecx=HS_CPU_*)    hs_sha256 with these extensions only
+;   hs_sha256(rdi=data, rsi=bytes, rdx=out[32]), hs_sha256_x(.., ecx=HS_CPU_*: these extensions only)
 ;   hs_cpu_features()                                  -> eax = HS_CPU_* of this processor
 ;
 ; `receipt` is the host's static-gate receipt for the image (KR_*, kbundle.inc), or 0. It is
 ; required, and must match the image byte for byte, under HS_POL_REQUIRE_VERIFIED. `src` and
-; `receipt` are host memory that does not change during the call.
-;
-; Threads: one control thread calls everything except hs_enqueue and hs_sync; those may run
-; on any number of dispatch threads. The admission gate described in hotswap.inc keeps a
-; dispatch out of a swap and serializes every backend operation.
+; `receipt` are host memory that does not change during the call. Threads: one control
+; thread, any number of dispatch threads (hs_enqueue, hs_sync); the admission gate is
+; described in docs/HOTSWAP.md, "Dispatch admission and reclamation".
 ;
 ; Test builds only (never in an engine or in the UEFI image):
 ;   -DHS_TEST_HOOKS     calls [hs_test_hook](edi = HS_TP_*, rsi = ctx) at the marked points
@@ -232,42 +226,22 @@ HS_FN hs_image_crc
     ret
 
 ; ----------------------------------------------------------------------------
-; SHA-256 (FIPS 180-4), and the read-back of an installed image.
-;
-;   hs_sha256(rdi=data, rsi=bytes, rdx=out)              out[0..31] = SHA-256(data[0..bytes))
-;   hs_sha256_x(rdi=data, rsi=bytes, rdx=out, ecx=HS_CPU_*)   the same, with the instruction-set
-;                                                        extensions named in ecx and no others
-;   hs_cpu_features() -> eax = HS_CPU_*                  what this processor has (CPUID). hs_init
-;                                                        asks once and keeps the answer in HSX_CPU
-;
-; hs_digest(rdi=data, rsi=bytes, rdx=out, ecx=flags, r8=header copy) -> eax       (internal)
-;   HS_CPU_SHA       compress with the SHA extensions (sha256rnds2) instead of the scalar rounds:
-;                    the same digest, about a tenth of the time
-;   HS_DG_READBACK   `data` is an installed image in GPU-visible memory (64-byte aligned, at least
-;                    KB_CODE_OFF + 4 bytes, in a cell that is filled up to the end of its last
-;                    line). Every line is fetched ONCE, with streaming loads, into the frame; the
-;                    digest and the image checksum are both computed from that copy, and the
-;                    descriptor and the header also go to r8 (KB_CODE_OFF bytes).
-;                    eax = the CRC-32C of the image with the header's CRC field as zero
-;   HS_DG_NOSHA      no digest (out is not written)
-;
-; Why the read-back is built this way. In VRAM the CPU mapping is the write-combined PCI BAR.
-; An ordinary load from it is a bus read of its own, and such loads are serialized: 1.1 to 1.7 us
-; each on an R9700, whatever their width. Checking an image with one 8-byte load per CRC step
-; and one 4-byte load per SHA-256 word took 200 to 360 us for 400 to 600 bytes. Streaming loads
-; (movntdqa, SSE4.1: every processor that has the crc32 instruction has it) from such a mapping
-; overlap on the bus, as long as nothing waits for their data in between: a window of lines is
-; fetched in one tight loop (0.06 to 0.2 us per line) and hashed afterwards. Fetching one line
-; and hashing it before the next is fetched keeps the loads apart again (1.5 us per line,
-; measured). What is hashed is still what the mapping returned, byte for byte, read after the
-; writes were flushed. In ordinary memory a streaming load is a plain load.
-;
-; Frame (rbp):
+; SHA-256 (FIPS 180-4), and the read-back of an installed image (see docs/HOTSWAP.md, "Latency").
+;   hs_sha256(rdi=data, rsi=bytes, rdx=out)                 out[0..31] = SHA-256(data[0..bytes))
+;   hs_sha256_x(rdi=data, rsi=bytes, rdx=out, ecx=HS_CPU_*) the same, with these extensions only
+;   hs_cpu_features() -> eax = HS_CPU_*                     CPUID; hs_init keeps it in HSX_CPU
+;   hs_digest(rdi=data, rsi=bytes, rdx=out, ecx=flags, r8=header copy) -> eax       (internal)
+;     HS_CPU_SHA       sha256rnds2 in place of the scalar rounds: the same digest
+;     HS_DG_READBACK   `data` is an installed image (64-byte aligned, at least KB_CODE_OFF + 4
+;                      bytes, its cell filled to the end of the last line): each line is fetched
+;                      once; the digest, the CRC-32C (eax) and the header copy at r8 use that copy
+;     HS_DG_NOSHA      no digest (out is not written)
 ; ----------------------------------------------------------------------------
 %define HS_DG_READBACK  0x100
 %define HS_DG_NOSHA     0x200
 %define HS_WIN_LINES    64              ; lines fetched ahead of the hashing: one page
 
+; frame of hs_digest (rbp)
 %define HS_SHA_W        0               ; message schedule W[64] of the scalar rounds
 %define HS_SHA_TAIL     256             ; the last block(s): rest of the data, 0x80, zeros, bit count
 %define HS_SHA_H        384             ; state a..h
@@ -439,8 +413,8 @@ hs_digest:
 ; hs_window_line: r12 = a line of the image (GPU-visible memory), r13 = bytes of the image from
 ; there on, rbp = frame -> rsi = the copy of that line in the frame.
 ; When the line is not in the window, the window is refilled from it: up to HS_WIN_LINES lines,
-; as far as the image goes, in one loop of streaming loads and nothing else, so that the loads
-; overlap. The first window holds the descriptor and the header (an image is longer than
+; as far as the image goes, in one loop of streaming loads and nothing else (see docs/HOTSWAP.md,
+; "Latency"). The first window holds the descriptor and the header (an image is longer than
 ; KB_CODE_OFF bytes): they also go to the caller's copy. Clobbers rax, rcx, rdi, xmm0..xmm3.
 hs_window_line:
     cmp r12,[rbp+HS_SHA_WEND]
@@ -810,8 +784,8 @@ hs_validate:
     jnz .out
 .flags_ok:
 
-    ; static-gate receipt: a host-owned record, passed beside the image. Nothing inside the
-    ; image counts. Its digest is compared with these bytes at the end.
+    ; static-gate receipt: a host-owned record, passed beside the image. Nothing inside the image
+    ; counts (see docs/HOTSWAP.md, "Trust boundary: the receipt"). Its digest is compared at the end.
     test dword [rbx+HSX_POLICY],HS_POL_REQUIRE_VERIFIED
     jz .receipt_ok
     mov rax,HS_E_UNVERIFIED
@@ -1161,11 +1135,9 @@ hs_validate:
 ; Writes the image and its executable guard, makes the writes visible to the GPU
 ; and checks the installed copy through the same mapping: its checksum, and under
 ; HS_POL_REQUIRE_VERIFIED that it is byte for byte what the receipt was issued for.
-; The installed copy is read back once (hs_digest, HS_DG_READBACK); its descriptor
-; and header, as they were read back, are left in the caller's header copy, so the
-; launch record is filled from what is installed without another read of it.
-; The sizes are the caller's, read once and checked against the cell: nothing here
-; depends on a second read of the source header.
+; The copy is read back once (see hs_digest, HS_DG_READBACK); its descriptor and header
+; are left in the caller's header copy, from which the launch record is filled.
+; The sizes are the caller's, read once and checked against the cell.
 ; Frame: [rsp+0] digest of the installed copy.
 ; ----------------------------------------------------------------------------
 hs_install:
@@ -1592,9 +1564,9 @@ HS_FN hs_seal
 
 ; ----------------------------------------------------------------------------
 ; hs_stage(rdi=ctx, esi=slot, rdx=src, rcx=bytes, r8=receipt) -> image GPU address / status < 0
-; Validates a candidate and writes it into a free staging cell. Nothing is
-; published and nothing that is live is touched. The returned address identifies
-; the image for hs_commit / hs_release.
+; Validates a candidate (see hs_validate) and writes it into a free staging cell.
+; Nothing is published and nothing that is live is touched. The returned address
+; identifies the image for hs_commit / hs_release.
 ; Frame: [rsp+0] receipt, [rsp+8] bundle bytes, [rsp+16] guard bytes, [rsp+24] TSC at entry,
 ;        [rsp+40] descriptor + header of the installed image, as read back (KB_CODE_OFF bytes).
 ; ----------------------------------------------------------------------------
@@ -1830,8 +1802,8 @@ HS_FN hs_commit
 
     ; 5. next epoch: the published table with this slot's record replaced. The spare is the
     ;    table that was published before this one, so it lacks one record (HSX_SPARE_DIFF: the
-    ;    slot the last commit changed); only behind hs_seal and hs_rollback_all, or the commit
-    ;    that follows one, is it copied as a whole. Its header is written either way.
+    ;    slot the last hs_commit changed); only behind hs_seal and hs_rollback_all, or the
+    ;    hs_commit that follows one, is it copied as a whole. Its header is written either way.
     mov rdi,[rbx+HSX_SPARE]
     mov rsi,[rbx+HSX_ACTIVE]
     mov eax,[rbx+HSX_SPARE_DIFF]
@@ -1964,20 +1936,13 @@ HS_FN hs_rollback
 ; ----------------------------------------------------------------------------
 ; hs_rollback_all(rdi=ctx) -> status
 ; Instant rollback of every slot: with admission closed, the immutable golden table
-; is published with one store, before anything else. Goldens were never rewritten,
-; so no cache can hold stale code for them and the store is safe at any time, also
-; when the GPU does not answer; dispatches queued before it still run the previous
-; epoch. The images it unpublishes become DRAINING: resident, not releasable. Then
-; the queue is drained and the cache invalidate is put into effect for the next
-; dispatch (completed, or ordered ahead of it); only when both succeeded are those
-; images RETIRED. The status says whether they did (HS_E_DRAIN / HS_E_ICACHE:
-; the golden table is published, the images stay DRAINING until hs_quiesce or a
-; later commit proves the queue idle). A backend with baked streams re-records them
-; for the golden table before admission reopens; HS_E_REBIND: the golden table is
-; published and the queue was proved idle, but the backend could not do that.
-; The store waits for the dispatch that is inside the gate, so for at most one
-; backend operation (which is bounded: a full ring or a fence that does not arrive
-; ends with an error after the backend's timeout).
+; is published with one store, before anything else. The images it unpublishes become
+; DRAINING; the queue is then drained and the cache invalidate put into effect, and
+; only when both succeeded are they RETIRED (HS_E_DRAIN / HS_E_ICACHE otherwise: the
+; golden table is published, the images stay DRAINING). A backend with baked streams
+; re-records them before admission reopens (HS_E_REBIND when it cannot). Why the store
+; is safe at any time and what bounds its wait: see docs/HOTSWAP.md, "Dispatch
+; admission and reclamation".
 ; ----------------------------------------------------------------------------
 HS_FN hs_rollback_all
     push rbx
@@ -2157,7 +2122,7 @@ HS_FN hs_entry
 ;             launch, static <= lds_bytes <= the image's dynamic maximum (HS_E_LDS).
 ; The whole body runs inside the admission gate: HSX_ACTIVE is loaded once, and the
 ; packets that name the image are in the ring before a swap can begin.
-; HS_E_NOROOM: the ring is full and the GPU does not consume it; nothing was queued.
+; HS_E_NOROOM: the backend's enqueue had no room in its ring; nothing was queued.
 ; ----------------------------------------------------------------------------
 HS_FN hs_enqueue
     push rbx

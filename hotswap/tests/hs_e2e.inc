@@ -1,20 +1,16 @@
 ; ============================================================================
 ; hotswap/tests/hs_e2e.inc - end-to-end live hot-swap test body (pure x86-64 NASM)
-;
 ; One test sequence for every runtime: it is %included by the Linux /dev/kfd test
 ; (arch/gfx1201/tests/hotswap/kfd_hotswap_test.asm) and by the bare-metal UEFI
 ; image (baremetal/drivers/amd_gfx12/amd_hotswap.inc). On a real R9700 it proves,
 ; in one live process and one queue:
-;
 ;   1. generation 0 (golden) loads, dispatches and produces the exact output,
 ;      through the first, the 86th and the last slot of the table
-;   2. images that break a rule are refused and change nothing: a damaged or
-;      altered image, one without the host's static-gate receipt for its exact
-;      bytes, one for another target, queue kind or contract, one that declares
-;      registers it does not have, one that needs scratch memory
-;   3. a live swap to generation 1 (other computation, other RSRC1/2/3, LDS and
-;      workgroup size) produces the exact generation-1 output: no stale
-;      instruction cache, no stale resource registers
+;   2. images that break a rule are refused and change nothing: damaged or altered, without
+;      the receipt for the exact bytes, for another target, queue kind or contract, with
+;      registers it does not have, with scratch memory
+;   3. a live swap to generation 1 (other computation, other RSRC1/2/3, LDS and workgroup
+;      size) produces the exact generation-1 output: no stale code, no stale resources
 ;   4. a live swap to generation 2 (third computation, footprint and launch shape)
 ;   5. pointer-only flips between resident images, rollback of one slot, and the
 ;      instant rollback of all slots, each back to the exact expected output
@@ -22,7 +18,6 @@
 ;      for it, within the bundle's dynamic maximum; requests outside are refused
 ;   7. a swap loop: every iteration stages a fresh copy in the next cell (cells
 ;      are reused with other code after one lap), commits, dispatches, verifies
-;
 ; Every dispatch uses a new `base`, a poisoned output buffer and canaries on both
 ; sides, so stale output, a missed dispatch or an out-of-bounds write cannot pass.
 ;
@@ -32,19 +27,16 @@
 ;   ht_open(rdi=ctx, esi=placement) -> rax                            code regions + hs_init: 0 ok, < 0 failed,
 ;                                                                     1 = this machine has no such placement
 ;   ht_gen0/ht_gen0_end .. ht_gen3/ht_gen3_end                        the sealed bundles
-;   ht_rc0 .. ht_rc3                                                  their static-gate receipts (KR_BYTES each),
-;                                                                     as kbundle.py wrote them when the gate passed:
-;                                                                     host-owned data, not part of a bundle
+;   ht_rc0 .. ht_rc3                                                  their static-gate receipts (KR_BYTES each)
+;                                                                     as kbundle.py wrote them: host-owned data
 ;   HT_BSS in its zero-initialised data, and ht_kernarg_cpu/gpu and ht_out_cpu/gpu set
 ;   to GPU-writable memory: 64 bytes of kernarg, HT_OUT_BYTES of output.
-; Every call into the core is made with a 16-byte aligned stack (SysV x86-64): the
-; core passes that on to the backend operations.
+; Every call into the core is made with a 16-byte aligned stack (SysV x86-64).
 ;
 ; Entry: ht_run(edi=placement, esi=swap-loop iterations) -> eax = failed checks,
 ;        -1 when the placement does not exist on this machine (nothing ran).
-; A fence that times out, or a ring the GPU no longer consumes, ends the run of the
-; placement at once (one failed check): every later step would only wait for the
-; same timeout again.
+; A fence that times out, or a ring that is not consumed, ends the run of the placement
+; at once (one failed check): every later step would only wait for the same timeout.
 ; ============================================================================
 
 %define HT_N                5003            ; elements per dispatch (not a multiple of any workgroup size)
@@ -318,7 +310,7 @@ ht_check:
     mov r9d,[ht_lds]
     call hs_enqueue
     cmp rax,HS_E_NOROOM
-    je ht_lost                              ; the ring is full and the GPU does not consume it
+    je ht_lost                              ; no room in the ring: nothing was queued
     test rax,rax
     jnz .dispatch_failed
     mov rdi,rbx

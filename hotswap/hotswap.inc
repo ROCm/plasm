@@ -29,93 +29,13 @@
 ;   hs_rollback      publish the golden image of one slot again
 ;   hs_rollback_all  publish the golden table itself with one store, before anything
 ;                    else; then prove the queue idle and order the cache invalidate
-;   hs_quiesce       prove the queue idle and order the cache invalidate (after a rollback
-;                    whose proof failed)
+;   hs_quiesce       the same proof and invalidate, after a rollback whose proof failed
 ;   hs_release       give a staged or retired cell back
 ;   hs_enqueue       dispatch a slot through the published epoch
 ;   hs_sync          kick and wait for everything queued
 ;
-; ---------------------------------------------------------------------------
-; Dispatch admission and reclamation protocol
-;
-; Threads. One control thread calls hs_init .. hs_release. Any number of dispatch
-; threads call hs_enqueue and hs_sync. A backend is not re-entrant: it has one
-; command ring and one write pointer.
-;
-; The admission gate (HSX_GATE, HSX_CLOSING) makes these mutually exclusive:
-;   (a) the read side of a dispatch: from the load of HSX_ACTIVE, through every read
-;       of the launch record, to the return of the backend's enqueue (the packets
-;       that name the image are in the ring by then),
-;   (b) every backend operation, on either kind of thread,
-;   (c) a control operation from its quiescence fence to the publication and the
-;       bookkeeping that follows it.
-; hs_enqueue and hs_sync take the gate for their whole body. A control operation
-; closes admission first (HSX_CLOSING != 0 keeps new dispatches out, so a stream of
-; dispatches cannot starve it), waits until the dispatch that is inside has left,
-; and reopens admission only after it has published.
-;
-; What follows from that, for hs_commit (and hs_rollback, which is a commit):
-;   * the drain runs with admission closed, so it is a real boundary: every packet
-;     that names the outgoing image is in front of the fence, and the fence proves
-;     the GPU finished them;
-;   * no dispatch can hold the outgoing epoch across the publication: a reader is
-;     either completely before the drain or loads HSX_ACTIVE after the store;
-;   * an epoch table is rewritten only as the spare of a later commit, again with
-;     admission closed, so a dispatch never reads a table that is being rebuilt
-;     (no A -> B -> A reuse under a reader);
-;   * therefore the cell of the outgoing image is RETIRED with nothing left that
-;     can refer to it, on the GPU or on a CPU, and hs_release may reuse it at once.
-;
-; hs_rollback_all publishes first and proves afterwards: the golden table is
-; immutable and always valid, so the store is safe at any time, also when the GPU
-; no longer answers (it waits only for the dispatch that is inside the gate, and a
-; backend operation is bounded). The cells it unpublishes are not RETIRED but
-; DRAINING: still resident, not releasable (HS_E_PENDING), because packets queued
-; before the rollback may still run them. They become RETIRED when a later
-; quiescence proof succeeds: the drain + cache invalidate of hs_rollback_all
-; itself, of a later hs_commit, or of hs_quiesce.
-;
-; Rule for reclamation: a cell is made releasable only by a completed drain that
-; ran with admission closed. Nothing else changes a cell to RETIRED.
-;
-; hs_entry returns a pointer into the published table; it is for the control
-; thread, which is the only writer of tables (the pointer is valid until its next
-; commit or rollback). Dispatch threads use hs_enqueue.
-; ---------------------------------------------------------------------------
-;
-; Commit sequence (hs_commit), in order; any failure leaves the published epoch
-; untouched:
-;   0. close admission  no dispatch is between its load of HSX_ACTIVE and the ring
-;   1. writes flushed   host writes to code memory are visible to the GPU (HDP). Nothing to do
-;                       here: hs_golden and hs_stage flush what they write, before they read it
-;                       back, and nothing else writes code memory
-;   2. drain            every queued dispatch has retired (backend fence)
-;   3. invalidate       host-side caches keyed on a code object are dropped
-;   4. flush icache     a system-scope instruction/L1/L2 invalidate is in effect for everything
-;                       dispatched from here on (completed, or ordered ahead of it in the queue)
-;   5. build            spare table := published table with the slot's record replaced (the
-;                       spare is the table that was published before: one record brings it up
-;                       to date, HSX_SPARE_DIFF; a whole copy only after hs_seal or hs_rollback_all)
-;   6. rebind           backend re-records baked streams for the new table (optional)
-;   7. publish          sfence; xchg [HSX_ACTIVE], spare; then reopen admission
-; The image itself was written, flushed to the GPU and read back by hs_stage before.
-;
-; What costs time. On the queues Plasm drives, a round trip to the GPU is a wake-up of
-; its command processor: about 10 us on an R9700, whatever is queued. The sequence
-; above needs none of its own when the queue is already proved idle, which is the
-; normal case (a swap between two batches):
-;   * step 2 asks the backend whether everything queued has retired. A backend that
-;     knows it (its last fence arrived and nothing was queued since) says so at once;
-;     only otherwise does it fence and wait.
-;   * step 4 does not need the invalidate to be complete at the publication. It needs
-;     the GPU to execute it before it fetches the first instruction of the next
-;     dispatch. A command queue is executed in order, so the backend may put the
-;     invalidate in the queue ahead of that dispatch instead of waiting for it now.
-; Neither changes what a caller observes: when hs_commit returns 0 every dispatch
-; queued before it has retired, the image it replaced is releasable, and the next
-; dispatch runs the new image with freshly fetched code. What a commit on an idle
-; queue no longer does is notice a GPU that stopped answering: the next hs_sync
-; reports that.
+; The admission gate, the rule for reclaiming a cell, the sequence of hs_commit step by step
+; and what a swap costs: docs/HOTSWAP.md ("Life cycle", "Dispatch admission and reclamation").
 ; ============================================================================
 
 %ifndef PLASM_HOTSWAP_INC
@@ -171,7 +91,7 @@
 %define HS_E_BUSY           -27             ; image is published
 %define HS_E_BACKEND        -28             ; backend operation failed
 %define HS_E_PENDING        -29             ; image was unpublished, but the queue has not been proved idle since
-%define HS_E_NOROOM         -30             ; command queue full and the GPU does not consume it: nothing was queued
+%define HS_E_NOROOM         -30             ; command queue full and not being consumed: nothing was queued
 %define HS_E_SCRATCH        -31             ; image needs scratch memory, which the backend does not provision
 %define HS_E_MODE           -32             ; RSRC1/RSRC2 set a priority, privilege, debug, trap or exception bit
 %define HS_E_CPU            -33             ; hs_init: the host processor lacks SSE4.2 or SSE4.1 (HS_CPU_SSE42)
@@ -339,15 +259,11 @@
 %define HSB_REBIND          0x30            ; (rsi=old table, rdx=new table) -> status    optional. Re-record what
                                             ;   the backend derived from an epoch. The backend reads the launch
                                             ;   records of the two tables and does not change them. hs_commit
-                                            ;   calls it BEFORE the new table is published: when it fails,
-                                            ;   nothing is published and that table is discarded as a whole.
-                                            ;   hs_rollback_all calls it AFTER the golden table (rdx) was
-                                            ;   published: when it fails, the golden table stays published, and
-                                            ;   the call returns HS_E_REBIND if the drain and the cache
-                                            ;   invalidate behind it succeeded (HS_E_DRAIN or HS_E_ICACHE if
-                                            ;   one of them failed as well: those come first).
+                                            ;   calls it BEFORE the new table is published, hs_rollback_all AFTER
+                                            ;   the golden table (rdx) was. What a failure leaves behind in each
+                                            ;   case: see docs/HOTSWAP.md, "Dispatch admission and reclamation".
 %define HSB_ENQUEUE         0x38            ; (rsi=&HSE, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier) -> status:
-                                            ;   0 queued; < 0 nothing queued (queue full and the GPU does not consume it)
+                                            ;   0 queued; < 0 nothing queued (the queue has no room)
 %define HSB_SYNC            0x40            ; () -> status             kick and wait for everything queued
 %define HSB_PROTECT         0x48            ; (rsi=gpu va, rdx=bytes, ecx=HS_PROT_*) -> status    optional
 %define HSB_BYTES           0x50

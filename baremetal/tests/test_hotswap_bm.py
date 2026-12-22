@@ -181,7 +181,7 @@ class BareMetalSim:
         # TLB invalidate engine: it acknowledges a request after `ack_after` sleeps of the driver (0 = at
         # once), and never from request number `ack_from` on
         self.ack_after, self.ack_from, self.ack_wait, self.full_requests = ack_after, ack_from, None, 0
-        self.rewarm = ack_from is not None  # the GPU keeps touching the regions between the invalidates
+        self.rewarm = ack_from is not None  # the regions are touched again between the invalidates
         self.vram = mmap.mmap(-1, VRAM_BYTES)
         self.doorbell = mmap.mmap(-1, 2 * PAGE)
         self.lib = ctypes.CDLL(str(lib_path))
@@ -410,7 +410,7 @@ def scenario(args, name, *, expect_fail=False, **kw):
     info = (f"rc={rc} dispatches={len(d)} icache invalidates={sim.model.stats['icache_invalidate']} "
             f"hdp flushes={sim.events.count('hdp')} tlb flushes={sim.mem.tlb_flushes} model errors={len(sim.errors)}")  # fmt: skip
     if kw.get("dead_after") is not None:
-        # one fence timeout (3000 polls of 1 ms) ends the run; it must not be waited for again and again
+        # one fence timeout (HSBM_TIMEOUT_MS one-millisecond polls) ends the run; it must not be waited for again and again
         ok = rc == 1 and "ABORT the queue stopped answering" in text and text.count("SUMMARY") == 1
         ok = ok and "BARE-METAL FAIL" in text and not sim.errors and 2900 <= sim.dead_polls <= 3100
         info += f" timeout polls={sim.dead_polls}"
@@ -669,7 +669,7 @@ def scenario_round_trips(args, name):
          "a dispatch in flight did not run generation 3")  # fmt: skip
     need(lib.hs_release(ctx, g3) == 0, "the image hs_rollback_all unpublished is not releasable after its proof")
     dispatch(0, "after hs_rollback_all in flight")
-    # 4. a queue that stops answering with dispatches in flight: the commit fails, nothing is published
+    # 4. a queue that stops answering with dispatches in flight: hs_commit fails, nothing is published
     g1 = stage(1)
     prepare()
     need(all(enqueue(0) == 0 for _ in range(2)), "hs_enqueue before the queue stopped")
@@ -918,7 +918,7 @@ def scenario_m3_lost_stream(args, name):
     fill = engine_fill(sim, stream // 2)
     need(fill > 0, "the flood was refused")
     # 3. the next token. Its stream is refused after the ring writer's bounded wait. The consumer comes back
-    #    200 ms after that: late for the stream, in time for a fence queued behind the hole
+    #    200 sleeps after that: late for the stream, in time for a fence queued behind the hole
     delays, seq, sim.revive_at = sim.delays, fence_seq.value, sim.delays + 15000 + 200
     got = forward(1003, 2)
     waited = sim.delays - delays
