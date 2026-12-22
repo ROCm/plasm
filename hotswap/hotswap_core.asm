@@ -29,6 +29,8 @@
 ;                     r9=receipt)                                  -> status
 ;   hs_image_crc(rdi=image, rsi=bundle_bytes)          -> eax = CRC-32C with the CRC field as zero
 ;   hs_sha256(rdi=data, rsi=bytes, rdx=out[32])
+;   hs_sha256_x(rdi=data, rsi=bytes, rdx=out[32], ecx=HS_CPU_*)    hs_sha256 with these extensions only
+;   hs_cpu_features()                                  -> eax = HS_CPU_* of this processor
 ;
 ; `receipt` is the host's static-gate receipt for the image (KR_*, kbundle.inc), or 0. It is
 ; required, and must match the image byte for byte, under HS_POL_REQUIRE_VERIFIED. `src` and
@@ -229,18 +231,97 @@ HS_FN hs_image_crc
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_sha256(rdi=data, rsi=bytes, rdx=out) : out[0..31] = SHA-256(data[0..bytes))
-; Plain FIPS 180-4, scalar. Frame (rbp): W[64] at 0, last block(s) at 256,
-; state at 384, out pointer at 416, byte count at 424.
+; SHA-256 (FIPS 180-4), and the read-back of an installed image.
+;
+;   hs_sha256(rdi=data, rsi=bytes, rdx=out)              out[0..31] = SHA-256(data[0..bytes))
+;   hs_sha256_x(rdi=data, rsi=bytes, rdx=out, ecx=HS_CPU_*)   the same, with the instruction-set
+;                                                        extensions named in ecx and no others
+;   hs_cpu_features() -> eax = HS_CPU_*                  what this processor has (CPUID). hs_init
+;                                                        asks once and keeps the answer in HSX_CPU
+;
+; hs_digest(rdi=data, rsi=bytes, rdx=out, ecx=flags, r8=header copy) -> eax       (internal)
+;   HS_CPU_SHA       compress with the SHA extensions (sha256rnds2) instead of the scalar rounds:
+;                    the same digest, about a tenth of the time
+;   HS_DG_READBACK   `data` is an installed image in GPU-visible memory (64-byte aligned, at least
+;                    KB_CODE_OFF + 4 bytes, in a cell that is filled up to the end of its last
+;                    line). Every line is fetched ONCE, with streaming loads, into the frame; the
+;                    digest and the image checksum are both computed from that copy, and the
+;                    descriptor and the header also go to r8 (KB_CODE_OFF bytes).
+;                    eax = the CRC-32C of the image with the header's CRC field as zero
+;   HS_DG_NOSHA      no digest (out is not written)
+;
+; Why the read-back is built this way. In VRAM the CPU mapping is the write-combined PCI BAR.
+; An ordinary load from it is a bus read of its own, and such loads are serialized: 1.1 to 1.7 us
+; each on an R9700, whatever their width. Checking an image with one 8-byte load per CRC step
+; and one 4-byte load per SHA-256 word took 200 to 360 us for 400 to 600 bytes. Streaming loads
+; (movntdqa, SSE4.1: every processor that has the crc32 instruction has it) from such a mapping
+; overlap on the bus, as long as nothing waits for their data in between: a window of lines is
+; fetched in one tight loop (0.06 to 0.2 us per line) and hashed afterwards. Fetching one line
+; and hashing it before the next is fetched keeps the loads apart again (1.5 us per line,
+; measured). What is hashed is still what the mapping returned, byte for byte, read after the
+; writes were flushed. In ordinary memory a streaming load is a plain load.
+;
+; Frame (rbp):
 ; ----------------------------------------------------------------------------
-%define HS_SHA_W        0
-%define HS_SHA_TAIL     256
-%define HS_SHA_H        384
+%define HS_DG_READBACK  0x100
+%define HS_DG_NOSHA     0x200
+%define HS_WIN_LINES    64              ; lines fetched ahead of the hashing: one page
+
+%define HS_SHA_W        0               ; message schedule W[64] of the scalar rounds
+%define HS_SHA_TAIL     256             ; the last block(s): rest of the data, 0x80, zeros, bit count
+%define HS_SHA_H        384             ; state a..h
 %define HS_SHA_OUT      416
 %define HS_SHA_LEN      424
-%define HS_SHA_FRAME    440
+%define HS_SHA_HDR      432             ; where the descriptor and the header are copied to, or 0
+%define HS_SHA_BASE     440             ; start of the data
+%define HS_SHA_WBASE    448             ; the window: the lines of the image from here ...
+%define HS_SHA_WEND     456             ; ... up to here are in HS_SHA_WIN
+%define HS_SHA_FLAGS    464
+%define HS_SHA_CRC      468             ; CRC-32C state of the read-back
+%define HS_SHA_WIN      480             ; HS_WIN_LINES lines fetched from GPU-visible memory
+%define HS_SHA_FRAME    (HS_SHA_WIN + HS_WIN_LINES * 64 + 8)
+%if (HS_SHA_FRAME + 56) % 16 != 0       ; six pushes and the return address
+%error "hotswap_core.asm: the frame of hs_digest does not keep the stack aligned"
+%endif
+
+HS_FN hs_cpu_features
+    push rbx
+    xor r8d,r8d
+    xor eax,eax
+    cpuid
+    cmp eax,7
+    jb .done
+    mov eax,1
+    cpuid
+    and ecx,(1 << 9) | (1 << 19)        ; SSSE3 (pshufb, palignr) and SSE4.1 (pblendw)
+    cmp ecx,(1 << 9) | (1 << 19)
+    jne .done
+    mov eax,7
+    xor ecx,ecx
+    cpuid
+    test ebx,1 << 29                    ; SHA
+    jz .done
+    or r8d,HS_CPU_SHA
+.done:
+    mov eax,r8d
+    pop rbx
+    ret
 
 HS_FN hs_sha256
+    push rdi
+    push rsi
+    push rdx
+    call hs_cpu_features
+    mov ecx,eax
+    pop rdx
+    pop rsi
+    pop rdi
+    ; falls through
+HS_FN hs_sha256_x
+    and ecx,HS_CPU_SHA
+    xor r8d,r8d
+    ; falls through
+hs_digest:
     push rbx
     push rbp
     push r12
@@ -251,6 +332,12 @@ HS_FN hs_sha256
     mov rbp,rsp
     mov [rbp+HS_SHA_OUT],rdx
     mov [rbp+HS_SHA_LEN],rsi
+    mov [rbp+HS_SHA_HDR],r8
+    mov [rbp+HS_SHA_BASE],rdi
+    mov [rbp+HS_SHA_WBASE],rdi
+    mov [rbp+HS_SHA_WEND],rdi   ; nothing fetched yet
+    mov [rbp+HS_SHA_FLAGS],ecx
+    mov dword [rbp+HS_SHA_CRC],0xFFFFFFFF
     mov dword [rbp+HS_SHA_H+0],0x6a09e667
     mov dword [rbp+HS_SHA_H+4],0xbb67ae85
     mov dword [rbp+HS_SHA_H+8],0x3c6ef372
@@ -265,14 +352,37 @@ HS_FN hs_sha256
     cmp r13,64
     jb .last
     mov rsi,r12
-    call hs_sha256_block
+    test dword [rbp+HS_SHA_FLAGS],HS_DG_READBACK
+    jz .compress
+    call hs_window_line         ; rsi = the line, in the frame
+    test dword [rbp+HS_SHA_FLAGS],HS_DG_NOSHA
+    jnz .crc
+    call hs_sha256_compress     ; the bytes as they were fetched ...
+.crc:
+    mov ecx,64
+    call hs_crc_line            ; ... then the checksum, which takes its own field as zero
+    jmp .next
+.compress:
+    call hs_sha256_compress
+.next:
     add r12,64
     sub r13,64
     jmp .whole
 .last:
+    mov rsi,r12
+    test dword [rbp+HS_SHA_FLAGS],HS_DG_READBACK
+    jz .tail
+    test r13,r13
+    jz .tail
+    call hs_window_line         ; a whole line: behind the image it holds the fill of the cell
+    mov ecx,r13d
+    call hs_crc_line
+    call hs_window_line         ; rsi = the line again (it is in the window)
+.tail:
+    test dword [rbp+HS_SHA_FLAGS],HS_DG_NOSHA
+    jnz .done
     ; the rest, 0x80, zeros, and the bit count in the last 8 bytes of a block
     lea rdi,[rbp+HS_SHA_TAIL]
-    mov rsi,r12
     mov rcx,r13
     rep movsb
     mov byte [rdi],0x80
@@ -288,14 +398,14 @@ HS_FN hs_sha256
     jae .two
     mov [rbp+HS_SHA_TAIL+56],rax
     lea rsi,[rbp+HS_SHA_TAIL]
-    call hs_sha256_block
+    call hs_sha256_compress
     jmp .emit
 .two:
     mov [rbp+HS_SHA_TAIL+120],rax
     lea rsi,[rbp+HS_SHA_TAIL]
-    call hs_sha256_block
+    call hs_sha256_compress
     lea rsi,[rbp+HS_SHA_TAIL+64]
-    call hs_sha256_block
+    call hs_sha256_compress
 .emit:
     mov rdi,[rbp+HS_SHA_OUT]
     xor ecx,ecx
@@ -306,6 +416,9 @@ HS_FN hs_sha256
     inc ecx
     cmp ecx,8
     jb .word
+.done:
+    mov eax,[rbp+HS_SHA_CRC]
+    not eax
     add rsp,HS_SHA_FRAME
     pop r15
     pop r14
@@ -313,6 +426,147 @@ HS_FN hs_sha256
     pop r12
     pop rbp
     pop rbx
+    ret
+
+; hs_window_line: r12 = a line of the image (GPU-visible memory), r13 = bytes of the image from
+; there on, rbp = frame -> rsi = the copy of that line in the frame.
+; When the line is not in the window, the window is refilled from it: up to HS_WIN_LINES lines,
+; as far as the image goes, in one loop of streaming loads and nothing else, so that the loads
+; overlap. The first window holds the descriptor and the header (an image is longer than
+; KB_CODE_OFF bytes): they also go to the caller's copy. Clobbers rax, rcx, rdi, xmm0..xmm3.
+hs_window_line:
+    cmp r12,[rbp+HS_SHA_WEND]
+    jb .have
+    lea rcx,[r13+63]
+    shr rcx,6                   ; lines left, the last one whole
+    mov eax,HS_WIN_LINES
+    cmp rcx,rax
+    cmova rcx,rax
+    mov [rbp+HS_SHA_WBASE],r12
+    mov rax,rcx
+    shl rax,6
+    add rax,r12
+    mov [rbp+HS_SHA_WEND],rax
+    mov rsi,r12
+    lea rdi,[rbp+HS_SHA_WIN]
+.fetch:
+    movntdqa xmm0,[rsi]
+    movntdqa xmm1,[rsi+16]
+    movntdqa xmm2,[rsi+32]
+    movntdqa xmm3,[rsi+48]
+    movdqu [rdi],xmm0
+    movdqu [rdi+16],xmm1
+    movdqu [rdi+32],xmm2
+    movdqu [rdi+48],xmm3
+    add rsi,64
+    add rdi,64
+    dec rcx
+    jnz .fetch
+    mov rdi,[rbp+HS_SHA_HDR]
+    test rdi,rdi
+    jz .have
+    cmp r12,[rbp+HS_SHA_BASE]
+    jne .have
+    lea rsi,[rbp+HS_SHA_WIN]
+    mov ecx,KB_CODE_OFF / 8
+    rep movsq                   ; descriptor + header, as they were read back
+.have:
+    mov rsi,r12
+    sub rsi,[rbp+HS_SHA_WBASE]
+    lea rsi,[rbp+HS_SHA_WIN+rsi]
+    ret
+
+; hs_crc_line: ecx = bytes of the line at r12 that belong to the image; the line is in the
+; window. Updates the read-back checksum; the header's CRC field counts as zero (it is cleared in
+; the window's copy: call this after the line was hashed). Clobbers rax, rcx, rsi, rdi.
+hs_crc_line:
+    mov rdi,r12
+    sub rdi,[rbp+HS_SHA_WBASE]
+    lea rdi,[rbp+HS_SHA_WIN+rdi]
+    mov rax,r12
+    sub rax,[rbp+HS_SHA_BASE]
+    cmp rax,KB_CRC & -64
+    jne .update
+    mov dword [rdi+(KB_CRC & 63)],0
+.update:
+    mov esi,ecx
+    mov eax,[rbp+HS_SHA_CRC]
+    call hs_crc_update
+    mov [rbp+HS_SHA_CRC],eax
+    ret
+
+; hs_sha256_compress: rsi = one 64-byte block, rbp = frame. Preserves rbp, r12, r13.
+hs_sha256_compress:
+    test dword [rbp+HS_SHA_FLAGS],HS_CPU_SHA
+    jz hs_sha256_block
+    ; falls through
+
+; hs_sha256_block_ni: the same compression with the SHA extensions. xmm1/xmm2 = state as
+; ABEF / CDGH, xmm3..xmm6 = the message schedule, four words each. Clobbers rax, xmm0..xmm10.
+; HS_NI_QUAD Ma, Mb, Md, k, schedule: rounds k..k+3, with W[k..k+3] in Ma.
+;   schedule & 1: Mb = W[k+4..k+7]  (from Mb, Md and Ma)      schedule & 2: Md gets its sigma0 terms
+%macro HS_NI_QUAD 5
+    movdqa xmm0,%1
+    movdqu xmm7,[rax+(%4)*4]
+    paddd xmm0,xmm7
+    sha256rnds2 xmm2,xmm1
+%if (%5) & 1
+    movdqa xmm7,%1
+    palignr xmm7,%3,4
+    paddd %2,xmm7
+    sha256msg2 %2,%1
+%endif
+    pshufd xmm0,xmm0,0x0E
+    sha256rnds2 xmm1,xmm2
+%if (%5) & 2
+    sha256msg1 %3,%1
+%endif
+%endmacro
+hs_sha256_block_ni:
+    lea rax,[hs_k256]
+    movdqu xmm8,[hs_sha_bswap]
+    movdqu xmm7,[rbp+HS_SHA_H]          ; d c b a
+    movdqu xmm2,[rbp+HS_SHA_H+16]       ; h g f e
+    pshufd xmm7,xmm7,0xB1               ; c d a b
+    pshufd xmm2,xmm2,0x1B               ; e f g h
+    movdqa xmm1,xmm7
+    palignr xmm1,xmm2,8                 ; a b e f
+    pblendw xmm2,xmm7,0xF0              ; c d g h
+    movdqa xmm9,xmm1
+    movdqa xmm10,xmm2
+    movdqu xmm3,[rsi]
+    movdqu xmm4,[rsi+16]
+    movdqu xmm5,[rsi+32]
+    movdqu xmm6,[rsi+48]
+    pshufb xmm3,xmm8
+    pshufb xmm4,xmm8
+    pshufb xmm5,xmm8
+    pshufb xmm6,xmm8
+    HS_NI_QUAD xmm3,xmm3,xmm3,0,0
+    HS_NI_QUAD xmm4,xmm4,xmm3,4,2
+    HS_NI_QUAD xmm5,xmm5,xmm4,8,2
+    HS_NI_QUAD xmm6,xmm3,xmm5,12,3
+    HS_NI_QUAD xmm3,xmm4,xmm6,16,3
+    HS_NI_QUAD xmm4,xmm5,xmm3,20,3
+    HS_NI_QUAD xmm5,xmm6,xmm4,24,3
+    HS_NI_QUAD xmm6,xmm3,xmm5,28,3
+    HS_NI_QUAD xmm3,xmm4,xmm6,32,3
+    HS_NI_QUAD xmm4,xmm5,xmm3,36,3
+    HS_NI_QUAD xmm5,xmm6,xmm4,40,3
+    HS_NI_QUAD xmm6,xmm3,xmm5,44,3
+    HS_NI_QUAD xmm3,xmm4,xmm6,48,3
+    HS_NI_QUAD xmm4,xmm5,xmm3,52,1
+    HS_NI_QUAD xmm5,xmm6,xmm4,56,1
+    HS_NI_QUAD xmm6,xmm6,xmm6,60,0
+    paddd xmm1,xmm9
+    paddd xmm2,xmm10
+    pshufd xmm7,xmm1,0x1B               ; f e b a
+    pshufd xmm2,xmm2,0xB1               ; d c h g
+    movdqa xmm1,xmm7
+    pblendw xmm1,xmm2,0xF0              ; d c b a
+    palignr xmm2,xmm7,8                 ; h g f e
+    movdqu [rbp+HS_SHA_H],xmm1
+    movdqu [rbp+HS_SHA_H+16],xmm2
     ret
 
 ; hs_sha256_block: rsi = one 64-byte block, rbp = frame. Preserves rbp, r12, r13.
@@ -418,32 +672,35 @@ hs_sha256_block:
     ret
 
 ; ----------------------------------------------------------------------------
-; hs_receipt_match(rdi=image, rsi=bundle bytes, rdx=receipt) -> rax
+; hs_receipt_match(rdi=image, rsi=bundle bytes, rdx=receipt) -> rax; rbx = ctx
 ; 0 when the receipt's digest is the SHA-256 of exactly these bytes, else
 ; HS_E_UNVERIFIED. The digest is computed here, never taken from the image.
 ; ----------------------------------------------------------------------------
 hs_receipt_match:
-    push rbx
+    push r12
     sub rsp,KR_DIGEST_BYTES
-    mov rbx,rdx
+    mov r12,rdx
     mov rdx,rsp
-    call hs_sha256
+    mov ecx,[rbx+HSX_CPU]
+    and ecx,HS_CPU_SHA
+    xor r8d,r8d
+    call hs_digest
     mov rax,[rsp]
-    xor rax,[rbx+KR_DIGEST]
+    xor rax,[r12+KR_DIGEST]
     mov rcx,[rsp+8]
-    xor rcx,[rbx+KR_DIGEST+8]
+    xor rcx,[r12+KR_DIGEST+8]
     or rax,rcx
     mov rcx,[rsp+16]
-    xor rcx,[rbx+KR_DIGEST+16]
+    xor rcx,[r12+KR_DIGEST+16]
     or rax,rcx
     mov rcx,[rsp+24]
-    xor rcx,[rbx+KR_DIGEST+24]
+    xor rcx,[r12+KR_DIGEST+24]
     or rax,rcx
     jz .out                     ; rax = 0
     mov rax,HS_E_UNVERIFIED
 .out:
     add rsp,KR_DIGEST_BYTES
-    pop rbx
+    pop r12
     ret
 
 ; ----------------------------------------------------------------------------
@@ -892,22 +1149,28 @@ hs_validate:
 ; ----------------------------------------------------------------------------
 ; hs_install: rbx=ctx, rdi=destination (CPU mapping of GPU-visible memory),
 ;             rsi=image in host memory, rdx=bundle bytes, ecx=guard bytes,
-;             r8=receipt -> rax
+;             r8=receipt, r9=header copy (KB_CODE_OFF bytes of host memory) -> rax
 ; Writes the image and its executable guard, makes the writes visible to the GPU
 ; and checks the installed copy through the same mapping: its checksum, and under
 ; HS_POL_REQUIRE_VERIFIED that it is byte for byte what the receipt was issued for.
+; The installed copy is read back once (hs_digest, HS_DG_READBACK); its descriptor
+; and header, as they were read back, are left in the caller's header copy, so the
+; launch record is filled from what is installed without another read of it.
 ; The sizes are the caller's, read once and checked against the cell: nothing here
 ; depends on a second read of the source header.
+; Frame: [rsp+0] digest of the installed copy.
 ; ----------------------------------------------------------------------------
 hs_install:
     push r12
     push r13
     push r14
     push r15
-    sub rsp,8                   ; the backend operation is called with a 16-byte aligned stack
+    push rbp
+    sub rsp,KR_DIGEST_BYTES     ; the backend operation is called with a 16-byte aligned stack
     mov r12,rdi
     mov r14,rdx
     mov r15,r8
+    mov rbp,r9
     mov r13d,ecx                ; guard bytes
     mov rcx,rdx
     rep movsb                   ; descriptor + header + code
@@ -924,31 +1187,49 @@ hs_install:
     HS_CTL_ENTER                ; a backend operation: never beside a dispatch
     HS_BCALL HSB_FLUSH_WRITES
     HS_CTL_LEAVE
+    ; read the installed copy back, once
     mov rdi,r12
     mov rsi,r14
-    call hs_image_crc
-    cmp eax,[r12+KB_CRC]
+    mov rdx,rsp
+    mov r8,rbp
+    mov ecx,[rbx+HSX_CPU]
+    and ecx,HS_CPU_SHA
+    or ecx,HS_DG_READBACK
+    test dword [rbx+HSX_POLICY],HS_POL_REQUIRE_VERIFIED
+    jnz .read
+    or ecx,HS_DG_NOSHA
+.read:
+    call hs_digest
+    cmp eax,[rbp+KB_CRC]
     mov rax,HS_E_READBACK
     jne .out
     xor eax,eax
     test dword [rbx+HSX_POLICY],HS_POL_REQUIRE_VERIFIED
     jz .out
-    mov rdi,r12
-    mov rsi,r14
-    mov rdx,r15
-    call hs_receipt_match
-    test rax,rax
-    jz .out
+    mov rax,[rsp]
+    xor rax,[r15+KR_DIGEST]
+    mov rcx,[rsp+8]
+    xor rcx,[r15+KR_DIGEST+8]
+    or rax,rcx
+    mov rcx,[rsp+16]
+    xor rcx,[r15+KR_DIGEST+16]
+    or rax,rcx
+    mov rcx,[rsp+24]
+    xor rcx,[r15+KR_DIGEST+24]
+    or rax,rcx
+    jz .out                     ; rax = 0
     mov rax,HS_E_READBACK       ; what was installed is not what was verified
 .out:
-    add rsp,8
+    add rsp,KR_DIGEST_BYTES
+    pop rbp
     pop r15
     pop r14
     pop r13
     pop r12
     ret
 
-; hs_fill_entry: rdi=launch record, rsi=installed image (CPU mapping), rdx=GPU address, ecx=cell
+; hs_fill_entry: rdi=launch record, rsi=descriptor + header of the installed image as hs_install read
+;                them back (host memory), rdx=GPU address, ecx=cell
 hs_fill_entry:
     mov [rdi+HSE_BUNDLE_VA],rdx
     mov rax,[rsi+KB_GENERATION]
@@ -1013,6 +1294,8 @@ HS_FN hs_init
     mov ecx,HSX_BYTES / 8
     xor eax,eax
     rep stosq
+    call hs_cpu_features
+    mov [rbx+HSX_CPU],eax
 
     mov rax,HS_E_ARG
     mov rdx,[r12+HSI_BACKEND]
@@ -1143,8 +1426,10 @@ HS_FN hs_init
 ; ----------------------------------------------------------------------------
 ; hs_golden(rdi=ctx, esi=slot, rdx=src, rcx=bytes, r8=receipt) -> image GPU address / status < 0
 ; Installs the reviewed baseline image of a slot into the golden region.
-; Frame: [rsp+0] bundle bytes, [rsp+8] guard bytes (as hs_validate read and checked them).
+; Frame: [rsp+0] bundle bytes, [rsp+8] guard bytes (as hs_validate read and checked them),
+;        [rsp+24] descriptor + header of the installed image, as read back (KB_CODE_OFF bytes).
 ; ----------------------------------------------------------------------------
+%define HS_GOLDEN_FRAME (24 + KB_CODE_OFF)
 HS_FN hs_golden
     push rbx
     push r12
@@ -1152,7 +1437,7 @@ HS_FN hs_golden
     push r14
     push r15
     push rbp
-    sub rsp,24
+    sub rsp,HS_GOLDEN_FRAME
     mov rbx,rdi
     mov r12d,esi
     mov r13,rdx
@@ -1198,12 +1483,12 @@ HS_FN hs_golden
     mov rdx,[rsp+0]
     mov ecx,[rsp+8]
     mov r8,rbp
+    lea r9,[rsp+24]
     call hs_install
     test rax,rax
     jnz .reject
 
-    mov rsi,[rbx+HSX_GOLD_CPU]
-    add rsi,[rbx+HSX_GOLD_USED] ; the installed image
+    lea rsi,[rsp+24]            ; descriptor + header of the installed image
     mov rdx,[rbx+HSX_GOLD_GPU]
     add rdx,[rbx+HSX_GOLD_USED] ; its GPU address
     add [rbx+HSX_GOLD_USED],r14
@@ -1225,7 +1510,7 @@ HS_FN hs_golden
     inc dword [r15+HSR_REJECTS]
     inc qword [rbx+HSX_STAT_REJECTS]
 .out:
-    add rsp,24
+    add rsp,HS_GOLDEN_FRAME
     pop rbp
     pop r15
     pop r14
@@ -1298,8 +1583,13 @@ HS_FN hs_seal
 ; Validates a candidate and writes it into a free staging cell. Nothing is
 ; published and nothing that is live is touched. The returned address identifies
 ; the image for hs_commit / hs_release.
-; Frame: [rsp+0] receipt, [rsp+8] bundle bytes, [rsp+16] guard bytes, [rsp+24] TSC at entry.
+; Frame: [rsp+0] receipt, [rsp+8] bundle bytes, [rsp+16] guard bytes, [rsp+24] TSC at entry,
+;        [rsp+40] descriptor + header of the installed image, as read back (KB_CODE_OFF bytes).
 ; ----------------------------------------------------------------------------
+%define HS_STAGE_FRAME (40 + KB_CODE_OFF)
+%if (HS_STAGE_FRAME + 56) % 16 != 0 || (HS_GOLDEN_FRAME + 56) % 16 != 0
+%error "hotswap_core.asm: hs_stage / hs_golden would call a backend operation with a misaligned stack"
+%endif
 HS_FN hs_stage
     push rbx
     push r12
@@ -1307,7 +1597,7 @@ HS_FN hs_stage
     push r14
     push r15
     push rbp
-    sub rsp,40                  ; backend operations are called with a 16-byte aligned stack
+    sub rsp,HS_STAGE_FRAME      ; backend operations are called with a 16-byte aligned stack
     mov rbx,rdi
     mov r12d,esi
     mov r13,rdx
@@ -1376,6 +1666,7 @@ HS_FN hs_stage
     mov rdx,[rsp+8]
     mov ecx,[rsp+16]
     mov r8,[rsp+0]
+    lea r9,[rsp+40]
     call hs_install
     test rax,rax
     jnz .reject                 ; the cell stays free
@@ -1393,7 +1684,7 @@ HS_FN hs_stage
     imul rdx,r14
     add rdx,[rbx+HSX_STAGE_GPU] ; GPU address of the image
     lea rdi,[r15+HSC_ENTRY]
-    mov rsi,rbp                 ; the installed image
+    lea rsi,[rsp+40]            ; descriptor + header of the installed image
     mov ecx,r14d
     call hs_fill_entry
     lea eax,[r14+1]
@@ -1412,7 +1703,7 @@ HS_FN hs_stage
     inc dword [r15+HSR_REJECTS]
     inc qword [rbx+HSX_STAT_REJECTS]
 .out:
-    add rsp,40
+    add rsp,HS_STAGE_FRAME
     pop rbp
     pop r15
     pop r14
@@ -1927,6 +2218,8 @@ HS_FN hs_sync
 
 ; Read-only data, kept next to the code so that the core needs no relocation.
 align 16, db 0
+hs_sha_bswap:                           ; pshufb mask: the four big-endian words of a block quarter
+    db 3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12
 hs_k256:
     dd 0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5
     dd 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174

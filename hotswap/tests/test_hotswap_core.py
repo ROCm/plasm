@@ -76,6 +76,8 @@ def build_lib(tag: str, defines: tuple = ()) -> ctypes.CDLL:
     lib.hs_entry.argtypes, lib.hs_entry.restype = (vp, u32), u64
     lib.hs_image_crc.argtypes, lib.hs_image_crc.restype = (vp, u64), u32
     lib.hs_sha256.argtypes, lib.hs_sha256.restype = (ctypes.c_char_p, u64, ctypes.c_char_p), None
+    lib.hs_sha256_x.argtypes, lib.hs_sha256_x.restype = (ctypes.c_char_p, u64, ctypes.c_char_p, u32), None
+    lib.hs_cpu_features.argtypes, lib.hs_cpu_features.restype = (), u32
     arr = (u64 * 800).in_dll(lib, "hs_layout")
     lib.L = {}
     i = 0
@@ -575,10 +577,24 @@ def main() -> None:
     assert [L[f"HSB_CAP_{n}"] for n in ("RSRC3", "HDP", "CODE_RO", "LDS_DYN", "SCRATCH")] == [
         kbundle.CAP_RSRC3, kbundle.CAP_HDP, kbundle.CAP_CODE_RO, kbundle.CAP_LDS_DYN, kbundle.CAP_SCRATCH]  # fmt: skip
     assert L["KB_USER_SGPRS_KERNARG"] == kbundle.KB_USER_SGPRS_KERNARG
-    for n in (0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 1000, 4097):  # hs_sha256 against hashlib
+    # hs_sha256 against hashlib: as the processor allows, and both ways of compressing a block by name (the
+    # scalar rounds, and the SHA extensions where this processor has them)
+    cpu = lib.hs_cpu_features()
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.exists():
+        flags = cpuinfo.read_text().split("flags", 1)[-1].split("\n", 1)[0].split()
+        assert bool(cpu & L["HS_CPU_SHA"]) == ({"sha_ni", "ssse3", "sse4_1"} <= set(flags)), (
+            "hs_cpu_features disagrees with the kernel about the SHA extensions"
+        )
+    sha_ways = sorted({0, cpu & L["HS_CPU_SHA"]})
+    for n in (0, 1, 55, 56, 63, 64, 65, 119, 120, 127, 128, 1000, 4097):
         data, out = os.urandom(n), ctypes.create_string_buffer(32)
         lib.hs_sha256(data, n, out)
         assert out.raw == hashlib.sha256(data).digest(), f"SHA-256 of {n} bytes: asm != python"
+        for way in sha_ways:
+            ctypes.memset(out, 0, 32)
+            lib.hs_sha256_x(data, n, out, way)
+            assert out.raw == hashlib.sha256(data).digest(), f"SHA-256 of {n} bytes, extensions {way}: asm != python"
 
     # --- bundles of the test generations (gfx1201) -----------------------------------------------------------
     def gen(n: int, **kw) -> bytes:
@@ -1037,6 +1053,75 @@ def main() -> None:
     free_cell = lax.d(L["HSX_NEXT_CELL"])
     ctypes.c_uint64.in_dll(lib, "hs_mock_corrupt").value = lax.stage_cpu + free_cell * lax.cell_bytes + 0x108
     assert lax.stage_add(0, g2, receipt=None) == E["READBACK"] and lax.cell_state(free_cell) == C["FREE"]
+
+    # --- 11b. the read-back is one pass over the installed copy: every line of it is hashed and summed, the
+    #          launch record comes from the lines that were read back, and both ways of hashing agree -------------
+    # images of every length modulo a line (the code is a multiple of 4 bytes): the last line is whole, or
+    # any part of one
+    desc, code = assemble(g1201, tiny_kernel(g1201), "k_tiny", BUILD / "k_tail_gold.o")
+    tail_common = {"slot": 0, "contract": 9, "wg_size": 64, "name": "k_tail"}
+    tail_gold = kbundle.pack_bundle(g1201, desc, code, OBJDUMP, golden=True, generation=0, **tail_common)
+    tails = {}
+    for nops in range(1, 18):
+        body = "\n        ".join(["s_nop 0"] * nops)
+        desc, code = assemble(g1201, tiny_kernel(g1201, body=body), "k_tiny", BUILD / f"k_tail_{nops}.o")
+        image = kbundle.pack_bundle(g1201, desc, code, OBJDUMP, golden=False, generation=nops, **tail_common)
+        tails[len(image) % 64] = image
+    assert sorted(tails) == list(range(0, 64, 4)), sorted(tails)
+    for policy in (1, 0):
+        for way in sha_ways:
+            rb = Fixture(lib, policy=policy, cells=4)
+            assert rb.init() == 0 and rb.d(L["HSX_CPU"]) == cpu
+            struct.pack_into("<I", rb.ctx, L["HSX_CPU"], way)  # what hs_init found, or nothing: the scalar rounds
+            keep = None if policy == 0 else AUTO
+            assert rb.golden_add(0, tail_gold, receipt=keep) > 0 and rb.seal() == 0
+            for image in tails.values():
+                h = kbundle.parse_header(image)
+                cell = rb.d(L["HSX_NEXT_CELL"])
+                at = rb.stage_cpu + cell * rb.cell_bytes
+                # one flipped bit anywhere in the installed copy is seen: descriptor, header, the checksum
+                # field itself, the first and the last code byte (whole lines and the part of the last one)
+                for off in (0x00, 0x30, 0x3F, 0x40, 0x90, 0xFC, 0xFF, 0x100, len(image) - 1):
+                    ctypes.c_uint64.in_dll(lib, "hs_mock_corrupt").value = at + off
+                    got = rb.stage_add(0, image, receipt=keep)
+                    assert got == E["READBACK"] and rb.cell_state(cell) == C["FREE"], (policy, way, len(image), off)
+                # the fill behind the image is not part of it: the last line is read whole, and only the
+                # bytes of the image are hashed
+                staged = rb.stage_add(0, image, receipt=keep)
+                assert staged == rb.cell_va(cell), (policy, way, len(image), staged)
+                assert rb.stage_mem(cell, len(image)) == image
+                assert rb.commit(0, staged) == 0
+                e = rb.entry(0)
+                assert (e["va"], e["generation"], e["rsrc1"], e["rsrc2"], e["rsrc3"], e["wg"], e["cell"]) == (
+                    staged, h["generation"], h["rsrc1"], h["rsrc2"], h["rsrc3"], h["wg_size"], cell
+                ), "the launch record is not the header that was read back"  # fmt: skip
+                assert lib.hs_rollback(rb.ctx_p, 0) == 0 and rb.release(staged) == 0
+            rb.log()
+    # images of more than one read-back window (64 lines), up to the largest a 4-page cell takes: a window
+    # that ends with the image, one line more, a part of a line more, three whole windows
+    rb = Fixture(lib, cells=2)
+    assert rb.init() == 0 and rb.golden_add(0, tail_gold) > 0 and rb.seal() == 0
+    for size in (4096, 4100, 4160, 8192, 9004, 3 * PAGE):
+        body = "\n        ".join(["s_nop 0"] * ((size - 256) // 4 - 1))
+        desc, code = assemble(g1201, tiny_kernel(g1201, body=body), "k_tiny", BUILD / f"k_big_{size}.o")
+        image = kbundle.pack_bundle(g1201, desc, code, OBJDUMP, golden=False, generation=size, **tail_common)
+        assert len(image) == size
+        cell = rb.d(L["HSX_NEXT_CELL"])
+        at = rb.stage_cpu + cell * rb.cell_bytes
+        for off in sorted({0x30, 0xFC, 0x100, 4095, 4096 % size, (size - 1) // 2, size - 65, size - 1}):
+            ctypes.c_uint64.in_dll(lib, "hs_mock_corrupt").value = at + off
+            assert rb.stage_add(0, image) == E["READBACK"] and rb.cell_state(cell) == C["FREE"], (size, off)
+        staged = rb.stage_add(0, image)
+        assert staged == rb.cell_va(cell) and rb.stage_mem(cell, size) == image, size
+        guard = rb.stage_mem(cell, ((size + PAGE - 1) & -PAGE) + PAGE)[size:]
+        assert guard == struct.pack("<I", g1201.endpgm) * (len(guard) // 4), "the guard behind a large image"
+        assert rb.commit(0, staged) == 0 and rb.entry(0)["generation"] == size
+        assert lib.hs_rollback(rb.ctx_p, 0) == 0 and rb.release(staged) == 0
+    too_big = bytearray(image + b"\0" * 4)  # one instruction more than the cell takes with its guard
+    too_big[-8:] = struct.pack("<II", 0xBF800000, g1201.endpgm)  # s_nop 0, s_endpgm
+    struct.pack_into("<II", too_big, L["KB_BUNDLE_BYTES"], len(too_big), len(too_big) - 256)
+    assert rb.stage_add(0, reseal(too_big), receipt=receipt_for(reseal(too_big))) == E["TOOBIG"]
+    rb.log()
 
     # --- 12. staging arena: exhaustion, release, an address is reused as late as possible -------------------------
     imgs = [fb.stage_add(0, gen(1, generation=10 + i)) for i in range(3)]

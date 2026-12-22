@@ -180,6 +180,9 @@
 %define HS_POL_REQUIRE_VERIFIED 0x1         ; refuse images without a static-gate receipt (KR_*) for their exact bytes
 %define HS_POL_REQUIRE_CODE_RO  0x2         ; refuse a context whose code regions the GPU can write
 
+; --- processor extensions the core uses when they are there (HSX_CPU, hs_cpu_features) -----
+%define HS_CPU_SHA          0x1             ; SHA-256 rounds in hardware (SHA, with SSSE3 and SSE4.1)
+
 ; --- barrier classes of a dispatch (same values as kfd_enqueue's barrier_flag) ---------
 %define HS_BAR_NONE         0
 %define HS_BAR_AGENT        1
@@ -278,6 +281,7 @@
 %define HSX_LAST_SWAP_TSC   0x0E8           ; u64 TSC ticks spent in the last hs_commit / hs_rollback*
 %define HSX_QUEUE           0x0F0           ; u32 KB_Q_* of the backend
 %define HSX_DRAINING        0x0F4           ; u32 cells in state HSC_DRAINING
+%define HSX_CPU             0x0F8           ; u32 HS_CPU_*: extensions of this processor the core uses (hs_init)
 %define HSX_REG             0x100
 %define HSX_CELLS           (HSX_REG + HS_SLOT_CAP * HSR_BYTES)
 %define HSX_TBL_GOLDEN      (HSX_CELLS + HS_CELL_CAP * HSC_BYTES)
