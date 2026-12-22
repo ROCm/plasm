@@ -1,10 +1,13 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-exl3/exl3_loader.asm - Pure Zero-Libc EXL3 Flat Binary + Engram Loader
 ;
 ; Loads:
 ;   1. qwen4_exl3_v3.bin (18.50 GiB VRAM payload -> contiguous 1 GiB KFD BOs +
 ;      0.95 GiB host-RAM BF16 embed_tokens mmap)
-;   2. Shard 1 GGUF header ONLY (for tokenizer_qwen4.asm & PLE metadata via gg_meta)
+;   2. Shard 1 GGUF header only (for tokenizer_qwen4.asm & PLE metadata via gg_meta)
 ;   3. Shard 2 GGUF (11.5 GiB IQ4_NL Engram PLE table mmap'd in host RAM)
 ;
 ; Exports exact symbols expected by tokenizer_qwen4.asm and df_cpu_bridge.c:
@@ -245,7 +248,7 @@ exl3_load_models:
     shr rcx,30                  ; n_chunks (19 chunks for 18.50 GiB)
     push rcx                    ; [rsp] = n_chunks
     xor ebp,ebp
-    push rbp                    ; [rsp] = chunk idx (keep stack aligned!)
+    push rbp                    ; [rsp] = chunk idx (keep stack aligned)
     pop rbp
     xor r12d,r12d               ; chunk idx
 .alloc_vram:
@@ -315,7 +318,7 @@ exl3_load_models:
     dec ecx
     jnz .reloc_lyr
 
-    ; 5. mmap Shard 1 GGUF header ONLY (metadata for tokenizer_qwen4.asm + PLE hash params)
+    ; 5. mmap Shard 1 GGUF header only (metadata for tokenizer_qwen4.asm + PLE hash params)
     mov rdi,r13
     call mmap_ro_file
     mov [s1_base],rax

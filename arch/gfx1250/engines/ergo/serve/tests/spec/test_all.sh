@@ -1,11 +1,14 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # GPU tests of the 12-20/21 changes (prefill attention, mixed-step splits, DSpark speculative decoding, VRAM
 # block tables). Logs in $OUT (default ~/plasm_work/exp/spec_<mmdd>).
 #   A  selftest, no drafter: tokens must equal the 12-19/12-20 reference (VRAM block tables + metadata path)
 #   1  drafter vs numpy reference (rep27 greedy drafts)
 #   2  greedy A/B without / with the drafter (prefix agreement)
 #   3  real acceptance length, temperature 1.0 top_p 0.99, conc 32
-#   E  AgentX c32 8 min, no drafter (split fix c73af38 + VRAM tables; vs 561 tok/s ag_pf1)
+#   E  AgentX c32 8 min, no drafter (split fix c73af38 + VRAM tables)
 #   4  AgentX c32 8 min, DSpark K 6, synthetic AL 3.96
 # Stops at the first step whose engine cannot start or whose selftest tokens differ.
 set -u

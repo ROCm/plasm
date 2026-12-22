@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_reduce_qkvg_rope_kv_bf16.asm
 ; Stage-11c Fused Split-K Reduction + Q/K RMSNorm + RoPE + BF16 KV Cache Write
@@ -179,7 +182,7 @@ times (256 - 64) db 0
 
     ; ------------------------------------------------------------------------
     ; Q or K head: per-head weightless RMSNorm (head_dim=64, eps=1e-5=0x3727C5AC)
-    ; 1 Wave32 = 32 lanes x 2 elements (x0=v2, x1=v3) = all 64 head dims, zero LDS!
+    ; 1 Wave32 = 32 lanes x 2 elements (x0=v2, x1=v3) = all 64 head dims, zero LDS
     ; ------------------------------------------------------------------------
     R4_V_MUL_F32_E32     4, R_VSRC(2), 2            ; v4 = x0 * x0
     R4_V_FMAC_F32_E32    4, R_VSRC(3), 3            ; v4 = x0*x0 + x1*x1

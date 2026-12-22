@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_moe_gu_iq4xs.asm - RDNA4 (gfx1201) Deduplicated B=4 IQ4_XS
 ; Same 64-byte kernarg ABI as k_moe_gu_q4k.asm.
@@ -8,7 +11,7 @@ bits 64
 RDNA4_KERNEL_DESC 256, 64, 0, 48, 0, 0x80
 times (256 - 64) db 0
 
-; Unpack IQ4_XS dl & i8x4 weights into (dl_v, w_v) ONCE for all active tokens!
+; Unpack IQ4_XS dl & i8x4 weights into (dl_v, w_v) ONCE for all active tokens
 %macro IQ4XS_UNPACK_ONE 6           ; qs_v, d_v, sh_s, sl_s, half_idx, dst_dl_v (dst_w_v = dst_dl_v+1)
     %if (%5) == 0
         R4_V_MOV_B32_E32 9, %4

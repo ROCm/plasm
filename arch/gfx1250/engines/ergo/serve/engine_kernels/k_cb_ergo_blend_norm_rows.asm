@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_cb_ergo_blend_norm_rows.asm
 ; Tuned & hazard-fixed gfx1250 row-batched Ergo sub-layer tail (dim = 8192):
@@ -6,21 +9,20 @@
 ;   3. out_f32[row] = RMSNorm(res_io[row], next_w, 1e-12)
 ;   4. out_bf16[row] = bf16_rne(out_f32[row])
 ;
-; Changes from baseline (static analysis):
-;   - CRITICAL FIX: Added 16 KB s_nop instruction-prefetch guard at end of image.
-;   - CRITICAL FIX: Added gfx1250 s_wait_alu depctr_va_vdst(0) / depctr_va_sdst(0)
+; Implementation notes:
+;   - 16 KB s_nop instruction-prefetch guard at end of image.
+;   - gfx1250 s_wait_alu depctr_va_vdst(0) / depctr_va_sdst(0)
 ;     before all VMEM/DS ops reading VALU-written VGPRs/SGPRs.
-;   - PERF (3-pass -> 1-pass in-register): Each thread holds all 32 floats of br_in
+;   - 1 pass, in registers: each thread holds all 32 floats of br_in
 ;     (v[16:47]) and res_io (v[48:79]) across the 8 chunks (VGPRs=96, full occupancy).
-;     Eliminates Pass 2 re-read of br_in, Pass 3 re-read of res_new, and the
-;     mid-kernel s_wait_storecnt 0 stall! All 8 global_load_b128 per tensor issue
-;     in parallel to hide HBM latency.
-;   - PERF (2 barriers -> 1 barrier per reduction): All waves load the 8 wave sums
-;     from LDS and reduce locally (eliminates thread-0 bottleneck + 2nd barrier).
-;   - PERF: Replaced 24-op manual BF16 RNE bit-packing with G1250_V_CVT_PK_BF16_F32
-;     and replaced 4x B32 / 2x B32 stores with G1250_GLOBAL_STORE_B128 / B64.
+;     br_in and res_new are read once, with no mid-kernel s_wait_storecnt 0.
+;     All 8 global_load_b128 per tensor issue before the first wait.
+;   - 1 barrier per reduction: all waves load the 8 wave sums
+;     from LDS and reduce locally.
+;   - BF16 RNE packing with G1250_V_CVT_PK_BF16_F32;
+;     G1250_GLOBAL_STORE_B128 / B64 stores.
 ;
-; Kernarg (64B, unchanged ABI):
+; Kernarg (64B):
 ;   +0x00: u64 res_io    (f32[M, 8192])
 ;   +0x08: u64 br_in     (f32[M, 8192])
 ;   +0x10: u64 post_w    (f32[8192])
@@ -37,8 +39,8 @@ bits 64
 %define WAIT_VA_VDST    G1250_S_WAIT_ALU 0x0f9f
 %define WAIT_VA_SDST    G1250_S_WAIT_ALU 0xf19f
 
-; Proper gfx1250 16-VGPR granularity: 112 VGPRs -> (7-1)=6 -> rsrc1=0xc00f0006 (4 WGs/CU!)
-; Note: G1250_KERNEL_DESC_FULL already emits the full 256-byte descriptor!
+; Proper gfx1250 16-VGPR granularity: 112 VGPRs -> (7-1)=6 -> rsrc1=0xc00f0006 (4 WGs/CU)
+; Note: G1250_KERNEL_DESC_FULL already emits the full 256-byte descriptor
 G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x0000
 
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=res, s[6:7]=br, s[8:9]=post_w, s[10:11]=bc
@@ -77,7 +79,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     %assign _i _i + 1
     %endrep
 
-    ; Wait for br_in (8 res_io loads remain in flight while we reduce br_in!)
+    ; Wait for br_in (8 res_io loads remain in flight while we reduce br_in)
     R4_S_WAIT_LOADCNT    8
     R4_V_MOV_B32_E32     4, R_IMM(0)
     %assign _j 0
@@ -121,7 +123,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
 
     ; === Blend res_new in registers v[48:79], store res_new, accumulate sum_sq(res_new) in v14 ===
     ; Double-buffer (post_w, bc, rc) across chunks _i and _i+1 using v[80:91] and v[92:103]
-    ; so all 8 chunks overlap L2/HBM loads with VALU blend & B128 stores!
+    ; so all 8 chunks overlap L2/HBM loads with VALU blend & B128 stores
     R4_V_MOV_B32_E32     14, R_IMM(0)
     R4_GLOBAL_LOAD_B128  80, 1, 8,  0               ; chunk 0: post_w
     R4_GLOBAL_LOAD_B128  84, 1, 10, 0               ; chunk 0: bc
@@ -152,7 +154,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     %assign _i _i + 1
     %endrep
 
-    ; 1-barrier reduction -> inv_rms_res in s28 (LDS slot 32: no 2nd barrier needed vs slot 0!)
+    ; 1-barrier reduction -> inv_rms_res in s28 (LDS slot 32: no 2nd barrier needed vs slot 0)
     R4_WAVE32_SUM_F32    14, 5
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 3
     R4_S_AND_SAVEEXEC_B32 29, S_VCC_LO
@@ -185,7 +187,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     R4_V_READFIRSTLANE_B32 28, 4                    ; s28 = inv_rms_res
     WAIT_VA_SDST
 
-    ; === Load all 8 chunks of next_w in parallel into v[16:47] (free!) ===
+    ; === Load all 8 chunks of next_w in parallel into v[16:47] (free) ===
     %assign _i 0
     %rep 8
     R4_GLOBAL_LOAD_B128  (16 + 4*_i), 1, 14, (4096 * _i)
@@ -193,7 +195,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     %endrep
     R4_S_WAIT_LOADCNT    0
 
-    ; Ensure prior res_io stores have read v[48:79] before we overwrite them!
+    ; Ensure prior res_io stores have read v[48:79] before we overwrite them
     G1250_S_WAIT_ALU     0xff83                     ; depctr_vm_vsrc(0)
 
     ; === Compute out_f32 (in v[48:79]) & out_bf16 (in v[16:31]) and store B128 + B64 ===

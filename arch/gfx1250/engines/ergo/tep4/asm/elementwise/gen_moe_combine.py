@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Hand-written gfx1250 ASM generator for ergo_moe_combine_m32 & ergo_moe_combine_m32_ns.
 
   python3 gen_moe_combine.py HAS_SHARED BLOCK [NAME] [OUT_DIR]
@@ -40,11 +43,11 @@ LDS = NWAVES * 4          # 64 B for 16 waves, 32 B for 8 waves
 
 # VGPR map (for BLOCK=512: <= 72 VGPRs; for BLOCK=256: <= 128 VGPRs)
 V_TID = 0
-V_OFF16 = 1      # tid * (EPT * 2)  -> wait: contiguous 8 bf16 per b128!
+V_OFF16 = 1      # tid * (EPT * 2)  -> wait: contiguous 8 bf16 per b128
                  # Let's use coalesced layout: b128 #k at offset tid*16 + k*(BLOCK*16) for bf16,
                  # and fp32 #k*2, #k*2+1 at offset tid*32 + k*(BLOCK*32) + {0, 16}!
                  # Wait: for bf16 b128, 1 thread loads 8 contiguous bf16 (16 B).
-                 # For fp32, those SAME 8 elements are 2 x b128 (32 B): offset tid*32 + 0 and tid*32 + 16!
+                 # For fp32, those SAME 8 elements are 2 x b128 (32 B): offset tid*32 + 0 and tid*32 + 16
 V_OFF_BF16 = 1   # tid * 16
 V_OFF_F32  = 2   # tid * 32
 V_WAVE_OFF = 3   # (tid >> 5) * 4 (LDS offset for wave reduction)
@@ -66,11 +69,11 @@ S_ESC   = 12     # s[12:13]
 S_SH    = 14     # s[14:15] (if HAS_SHARED)
 S_T     = 16     # token id (pid)
 S_O     = 17     # owner rank (0..3)
-S_R     = 18     # s[18:19] rows_per_rank, eps (2-SGPR aligned for s_load_b64!)
+S_R     = 18     # s[18:19] rows_per_rank, eps (2-SGPR aligned for s_load_b64)
 S_EPS   = 19     # eps (f32)
 S_ROW   = 20     # r = t - o * R
-S_SLOTS = 24     # s[24:31] = 8 slots (4-SGPR aligned for s_load_b256!)
-S_TW    = 32     # s[32:39] = 8 topk weights (4-SGPR aligned for s_load_b256!)
+S_SLOTS = 24     # s[24:31] = 8 slots (4-SGPR aligned for s_load_b256)
+S_TW    = 32     # s[32:39] = 8 topk weights (4-SGPR aligned for s_load_b256)
 S_INB   = 40     # s[40:41] = Inbox[o] + r * 16384
 S_SINB  = 42     # s[42:43] = SInbox[o] + r * 16384
 S_YROW  = 44     # s[44:45] = Y + slot * 16384
@@ -134,7 +137,7 @@ e(f"    R4_V_LSHLREV_B32_E32 {V_OFF_F32}, R_IMM(5), {V_TID}")
 e(f"    R4_V_LSHRREV_B32_E32 {V_T0}, R_IMM(5), {V_TID}")
 e(f"    R4_V_READFIRSTLANE_B32 {S_WAVE}, {V_T0}")
 e(f"    R4_V_LSHLREV_B32_E32 {V_WAVE_OFF}, R_IMM(2), {V_T0}")
-# Zero accumulators while kernargs load!
+# Zero accumulators while kernargs load
 for i in range(EPT):
     e(f"    R4_V_MOV_B32_E32 {V_ACC + i}, R_IMM(0)")
 e("    G1250_S_WAIT_KMCNT 0")
@@ -148,7 +151,7 @@ e(f"    R4_S_ADD_CO_U32 {S_T2}, {S_TOPKW}, {S_T0}")
 e(f"    R4_S_ADD_CO_CI_U32 {S_T3}, {S_TOPKW + 1}, R_IMM(0)")
 e(f"    G1250_S_LOAD_B256 {S_TW}, {S_T2}, 0, S_NULL")
 
-# Compute owner rank o = t // R, r = t - o * R (o in 0..3) while slots load!
+# Compute owner rank o = t // R, r = t - o * R (o in 0..3) while slots load
 e(f"    R4_S_MOV_B32 {S_O}, R_IMM(0)")
 e(f"    R4_S_MOV_B32 {S_ROW}, {S_T}")
 for _ in range(3):
@@ -178,7 +181,7 @@ if HAS_SHARED:
     e(f"    R4_S_ADD_CO_U32 {S_SINB}, {S_SINB}, {S_T0}")
     e(f"    R4_S_ADD_CO_CI_U32 {S_SINB + 1}, {S_SINB + 1}, {S_T1}")
 
-# --- Main loop over TOPK=8 picks (skip remote picks slot < 0!) ---
+# --- Main loop over TOPK=8 picks (skip remote picks slot < 0) ---
 stride_bf16 = BLOCK * 16
 stride_f32  = BLOCK * 32
 
@@ -193,16 +196,16 @@ for k in range(8):
     e(f"    R4_S_ADD_CO_U32 {S_T2}, {S_TILEE}, {S_T0}")
     e(f"    R4_S_ADD_CO_CI_U32 {S_T3}, {S_TILEE + 1}, R_IMM(0)")
     e(f"    G1250_S_LOAD_B32 {S_E}, {S_T2}, 0, S_NULL")
-    # Y_row = Y + slot * 16384 (64-bit) while TileE loads!
+    # Y_row = Y + slot * 16384 (64-bit) while TileE loads
     e(f"    R4_S_LSHR_B32 {S_T1}, {sl}, R_IMM(18)")
     e(f"    R4_S_LSHL_B32 {S_T0}, {sl}, R_IMM(14)")
     e(f"    R4_S_ADD_CO_U32 {S_YROW}, {S_Y}, {S_T0}")
     e(f"    R4_S_ADD_CO_CI_U32 {S_YROW + 1}, {S_Y + 1}, {S_T1}")
-    # Issue Y loads IMMEDIATELY (before waiting for TileE!)
+    # Issue Y loads IMMEDIATELY (before waiting for TileE)
     for j in range(NB128_BF16):
         e(f"    G1250_GLOBAL_LOAD_B128 {V_X + 4 * j}, {V_OFF_BF16}, {S_YROW}, {j * stride_bf16}")
     e("    G1250_S_WAIT_KMCNT 0")
-    # W_row = EScale + e * 32768 (e << 15, 64-bit) -> issue EScale loads IN PARALLEL with Y!
+    # W_row = EScale + e * 32768 (e << 15, 64-bit) -> issue EScale loads IN PARALLEL with Y
     e(f"    R4_S_LSHR_B32 {S_T1}, {S_E}, R_IMM(17)")
     e(f"    R4_S_LSHL_B32 {S_T0}, {S_E}, R_IMM(15)")
     e(f"    R4_S_ADD_CO_U32 {S_WROW}, {S_ESC}, {S_T0}")
@@ -210,7 +213,7 @@ for k in range(8):
     for j in range(NB128_BF16):
         e(f"    G1250_GLOBAL_LOAD_B128 {V_W + 8 * j},     {V_OFF_F32}, {S_WROW}, {j * stride_f32}")
         e(f"    G1250_GLOBAL_LOAD_B128 {V_W + 8 * j + 4}, {V_OFF_F32}, {S_WROW}, {j * stride_f32 + 16}")
-    # Wait ONLY for Y loads to land (NB128_F32 EScale loads still in flight!)
+    # Wait only for Y loads to land (NB128_F32 EScale loads still in flight)
     e(f"    G1250_S_WAIT_LOADCNT {NB128_F32}")
     # Unpack EPT bf16 -> V_F[0..EPT-1] and accumulate sum(x^2) in V_T0
     e(f"    R4_V_MOV_B32_E32 {V_T0}, R_IMM(0)")
@@ -230,7 +233,7 @@ for k in range(8):
     e(f"    R4_V_MOV_B32_E32 {V_T1}, R_VSRC({V_T0})")
     e(f"    G1250_V_PERMLANE16_SWAP_B32_E32 {V_T1}, R_VSRC({V_T0})")
     e(f"    G1250_V_ADD_F32_E32 {V_T0}, R_VSRC({V_T0}), {V_T1}")
-    # Cross-wave LDS reduction (hidden behind EScale HBM loads!)
+    # Cross-wave LDS reduction (hidden behind EScale HBM loads)
     e(WAIT_VA_VDST0)
     e(f"    R4_DS_STORE_B32 {V_WAVE_OFF}, {V_T0}, 0")
     e("    R4_S_WAIT_DSCNT 0")
@@ -248,7 +251,7 @@ for k in range(8):
     e(f"    G1250_V_MUL_F32_E32 {V_T0}, S_LIT32, {V_T0}, 0x39000000")
     e(f"    G1250_V_ADD_F32_E32 {V_T0}, {S_EPS}, {V_T0}")
     e(f"    G1250_V_RSQ_F32_E32 {V_T0}, R_VSRC({V_T0})")
-    # Now wait for EScale loads to finish!
+    # Now wait for EScale loads to finish
     e("    G1250_S_WAIT_LOADCNT 0")
     # Compute y = bf16(x * rstd * EScale) -> fp32, acc += y * tw
     for i in range(0, EPT, 2):
@@ -263,7 +266,7 @@ for k in range(8):
         e(f"    G1250_V_FMA_F32 {V_ACC + i + 1}, R_VSRC({V_T1}), {tw}, R_VSRC({V_ACC + i + 1})")
     e(f".skip_k{k}:")
 
-# If HAS_SHARED: issue SharedPart[t, col] loads RIGHT NOW (overlap with routed acc pack + store!)
+# If HAS_SHARED: issue SharedPart[t, col] loads RIGHT NOW (overlap with routed acc pack + store)
 if HAS_SHARED:
     e(f"    R4_S_LSHR_B32 {S_T1}, {S_T}, R_IMM(18)")
     e(f"    R4_S_LSHL_B32 {S_T0}, {S_T}, R_IMM(14)")

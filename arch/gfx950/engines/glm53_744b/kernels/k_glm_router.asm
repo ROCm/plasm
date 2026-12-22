@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; gfx950/glm53_744b/kernels/k_glm_router.asm - CDNA4 256-Expert Sigmoid Top-8
 ;
 ; Exact GLM-5.3 router (scoring_func=sigmoid, noaux_tc + e_score_correction_bias,
 ; norm_topk_prob=true, routed_scaling_factor=2.5f).
-; 1 Wave64 (64 lanes x 4 experts/lane = 256 experts), ZERO LDS!
+; 1 Wave64 (64 lanes x 4 experts/lane = 256 experts), zero LDS
 ;
 ; Kernarg (40B):
 ;   +0x00: u64 ids_out      (i32[8])

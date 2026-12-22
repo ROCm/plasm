@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """
 pack_exl3.py - Offline Packer for Qwen4-35B-A3B-EXL3-4.36bpw-v3 -> qwen4_exl3_v3.bin
 
@@ -559,7 +562,7 @@ def main():
 
         # Token Mixer
         if not is_full:
-            # GDN: permute 32 V-heads in qkv (V-part), z, out_proj, conv1d (V-part), a/b, dt_bias, A_log!
+            # GDN: permute 32 V-heads in qkv (V-part), z, out_proj, conv1d (V-part), a/b, dt_bias, A_log
             qkv_tr_mv, _, _ = sr.get_view(f"{pfx}.linear_attn.in_proj_qkv.trellis")
             qkv_sv_mv, _, _ = sr.get_view(f"{pfx}.linear_attn.in_proj_qkv.svh")
             off_mq_tr = bw.write_blob(permute_trellis_n_vheads(qkv_tr_mv, 128, 512, 256, 256))
@@ -609,7 +612,7 @@ def main():
             ssm_a = [-math.exp(alog_raw[GDN_PERM[h]]) for h in range(32)]
             off_aux3 = bw.write_blob(struct.pack("<32f", *ssm_a))
 
-            # ssm_norm: NO +1.0!
+            # ssm_norm: NO +1.0
             ssm_norm = sr.get_f32_list(f"{pfx}.linear_attn.norm.weight")
             off_aux4 = bw.write_blob(struct.pack(f"<{len(ssm_norm)}f", *ssm_norm))
         else:

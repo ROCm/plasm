@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_gdn_conv_delta_b4.asm - CDNA4 (gfx950)
 ; Fused B=4 verify GDN: Conv1d(k=4)+SiLU (k_conv4_silu_b4) + gated delta rule
@@ -15,8 +18,7 @@
 ;   out_t = rq_t (gamma_t S_in^T q_t + sum_{s<=t} D(s,t) (k_s.q_t) u_s)
 ; So the only reductions over the 128 state rows are the 8 vectors
 ; S_in^T k_t, S_in^T q_t (one pass) and the Gram products k_s.k_t, k_s.q_t,
-; |q_t|^2, |k_t|^2 (from the conv outputs). 2 barriers in total (the old
-; kernel: 9, plus 8 serial wave reductions).
+; |q_t|^2, |k_t|^2 (from the conv outputs). 2 barriers in total.
 ;
 ; WG = hv * 8 + tile (16 V columns), 4 waves; wave w owns rows 32w .. 32w+31.
 ; Lane L = 16 rho + c: column c (tile*16 + c), rows 32w + 8 rho + i (i = 0..7).
@@ -203,7 +205,7 @@ times (256 - 64) db 0
     C4_S_ADD_U32         20, 20, 49
     C4_S_WAITCNT_LGKMCNT 0
 %if %isdef(B8) && %isdef(F32OUT)
-    C4_S_MOV_B32         100, R_IMM(0)              ; s100 = pass (s[4:5] is out_f32!)
+    C4_S_MOV_B32         100, R_IMM(0)              ; s100 = pass (s[4:5] is out_f32)
     C4_S_MOV_B32         101, 20                    ; s101 = saved S tile offset
 %elifdef B8
     C4_S_MOV_B32         5, R_IMM(0)                ; s5 = pass (out_q8 is unused)
@@ -622,7 +624,7 @@ times (256 - 64) db 0
 
 %ifdef F32OUT
     ; Fused F32OUT path: compute u_0..3 and out_0..3 FIRST, store pre-norm out (4 tiny SC1 stores)
-    ; and signal the per-head last-arriver atomic BEFORE the 32 heavy S_out stores!
+    ; and signal the per-head last-arriver atomic BEFORE the 32 heavy S_out stores
     ; That way the 8th tile's norm+gate overlaps with S_out writeback and never stalls on S_out.
 %assign _t 0
 %rep 4
@@ -657,7 +659,7 @@ times (256 - 64) db 0
     C4_V_MUL_F32         (V_O + _t), (S_RQ + _t), (V_O + _t)
 %assign _t (_t + 1)
 %endrep
-    ; Wave 0 stores the 4 pre-norm outputs (SC1) and signals per-head last-arriver BEFORE S_out stores!
+    ; Wave 0 stores the 4 pre-norm outputs (SC1) and signals per-head last-arriver BEFORE S_out stores
     C4_S_CMP_LG_U32      48, R_IMM(0)
     C4_S_CBRANCH_SCC1    .f32_s_upd
     C4_V_CMP_GT_U32      R_IMM(16), 9
@@ -693,7 +695,7 @@ times (256 - 64) db 0
     C4_DS_WRITE_B32      V_M, V_R, 0                ; LDS[0] = old & 7
     C4_S_MOV_B64         S_EXEC, 94
 .f32_s_upd:
-    ; Now update and store all 4 S_out[t] checkpoints across all 4 waves!
+    ; Now update and store all 4 S_out[t] checkpoints across all 4 waves
 %assign _t 0
 %rep 4
 %assign _i 0

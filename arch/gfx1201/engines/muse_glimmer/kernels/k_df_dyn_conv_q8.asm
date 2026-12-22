@@ -1,7 +1,10 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_glimmer/kernels/k_df_dyn_conv_q8.asm
 ; Muse Glimmer DFlash-2 Dynamic 2-Tap Grouped Conv (D=6656, group=16, 416 groups)
-; + optional residual add + optional F32 output + optional inline Q8_1!
+; + optional residual add + optional F32 output + optional inline Q8_1
 ;
 ; For t in 0..B-1, c in 0..6655, g = c >> 4 (0..415):
 ;   y[t, c] = (base[side, 0, c] + dyn[t, side, 0, g]) * x[t, c]
@@ -42,7 +45,7 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 .blk_ok:
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_f32, s[6:7]=x, s[8:9]=dyn, s[10:11]=base
-    R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=res, s[14:15]=out_q8, s16=side, s17=B (clobbers s18..s19!)
+    R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=res, s[14:15]=out_q8, s16=side, s17=B (clobbers s18..s19)
     R4_S_WAIT_KMCNT      0
 
     ; c = blk * 32 + lane -> v1; c * 4 -> v2; g * 4 = (c >> 4) * 4 -> v4
@@ -99,7 +102,7 @@ times (256 - 64) db 0
 
     R4_GLOBAL_LOAD_B32   6, 2, 24, 0                ; x[t-1, c]
     R4_GLOBAL_LOAD_B32   7, 2, 26, 0                ; base[side, 1, c]
-    R4_GLOBAL_LOAD_B32   8, 4, 8, 1664              ; dyn[t, side, 1, g] (1664 <= 4095!)
+    R4_GLOBAL_LOAD_B32   8, 4, 8, 1664              ; dyn[t, side, 1, g] (1664 <= 4095)
     R4_S_WAIT_LOADCNT    0
 
     R4_V_ADD_F32_E32     7, R_VSRC(7), 8

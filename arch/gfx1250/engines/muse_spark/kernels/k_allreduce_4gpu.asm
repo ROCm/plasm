@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_allreduce_4gpu.asm - Zero-RCCL 4-GPU F32 AllReduce
 ;
@@ -5,9 +8,9 @@
 ; out[i] = p0[i] + p1[i] + p2[i] + p3[i]
 ;
 ; Works on BOTH PCIe/host-memory gfx1250 nodes (like h21-18, where RCCL P2P
-; fails) and XGMI P2P nodes with zero RCCL / HIP overhead!
+; fails) and XGMI P2P nodes with zero RCCL / HIP overhead
 ; 1 WG = 64 threads, each thread processes 4 F32s (GLOBAL_LOAD_B128 = 256 F32/WG).
-; For hidden=8192 (B=1): 32 WGs -> single-digit microsecond AllReduce!
+; For hidden=8192 (B=1): 32 WGs -> single-digit microsecond AllReduce
 ;
 ; Kernarg (48B):
 ; +0x00: u64 out_ptr (f32[N])

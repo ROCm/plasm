@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Offline unit test for AMD GFX12 4-level GPUVM & GART page-table builder.
 
 Verifies every PDE/PTE bitfield against Linux drivers/gpu/drm/amd/amdgpu/amdgpu_vm.h
@@ -71,7 +74,7 @@ def main():
     assert lib.amd_gpuvm_init(ctx) == 1
     assert ctx[3] == 1, f"expected used_pages=1, got {ctx[3]}"
 
-    # 2. Map 2 MiB VRAM huge page (MTYPE_NC, executable=1)
+    # 2. Map 2 MiB VRAM page (MTYPE_NC, executable=1)
     va_2m = 0x0000_0001_0020_0000  # 4 GiB + 2 MiB
     pa_2m = 0x0000_0000_0400_0000  # 64 MiB VRAM
     assert lib.amd_gpuvm_map(ctx, va_2m, pa_2m, 21, 0, MTYPE_NC | 4) == 1

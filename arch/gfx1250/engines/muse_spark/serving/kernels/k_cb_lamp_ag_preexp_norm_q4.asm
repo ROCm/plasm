@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_lamp_ag_preexp_norm_q4.asm
 ; Zero-Barrier Lamport 8-GPU BF16 AllGather (512 -> 4096) + Self-Clear
@@ -353,7 +356,7 @@ times (256 - 64) db 0
 
     R4_GLOBAL_STORE_B32  3, 14, 8, (_c * 128)
 
-    ; Coalesce 4 scale bytes (lanes +0, +4, +8, +12) -> 1x B32 store on lanes 0 and 16!
+    ; Coalesce 4 scale bytes (lanes +0, +4, +8, +12) -> 1x B32 store on lanes 0 and 16
     R4_DS_BPERMUTE_B32   45, 57, 12
     R4_DS_BPERMUTE_B32   46, 58, 12
     R4_DS_BPERMUTE_B32   47, 59, 12

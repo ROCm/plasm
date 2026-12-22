@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Comprehensive verification & 6-column benchmark for Qwen4 seeded card sampling
 and exact maximal-coupling speculative rejection sampling (DFlash2 + MTP=3 + CB).
 """
@@ -280,7 +283,7 @@ def main():
             flush=True,
         )
 
-        # Gate 4: N=4 concurrent card batch invariance (all 4 seed=1234 == N=1 seed=1234) + mixed greedy/card batch!
+        # Gate 4: N=4 concurrent card batch invariance (all 4 seed=1234 == N=1 seed=1234) + mixed greedy/card batch
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
             futs = [ex.submit(srv.stream_chat, short_msgs, 96, drm_card, seed=1234, **card_params) for _ in range(4)]
             res_n4 = [f.result() for f in futs]

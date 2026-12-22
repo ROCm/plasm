@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_lmhead_sample_topk_ergo.asm
 ; Ergo LM-head sampling prologue: per-row shard softmax normalizer + top-K
@@ -28,7 +31,7 @@
 ;   +0x10 u64 out_cand    {f32,u32}[R][K]
 ;   +0x18 u64 out_stats   {f32 m, f32 Z}[R]
 ;   +0x20 u32 row_stride  bytes between logit rows (>= 262144, multiple of 16)
-;   +0x24 u32 vocab_local MUST be 65536 (else the WG exits without writing)
+;   +0x24 u32 vocab_local must be 65536 (else the WG exits without writing)
 ;   +0x28 u32 vocab_offset tp_rank * 65536
 ;   +0x2C u32 R           rows
 ;   +0x30 u32 K           1..64 (else the WG exits without writing)
@@ -66,9 +69,8 @@
 ; (s_wait_dscnt 0) before their data VGPRs are rewritten. The image is padded
 ; with 16 KiB of s_nop after s_endpgm (instruction prefetch reads past the end).
 ;
-; Cost (estimate, not measured): ~1500 cycles/round dominated by two
-; 5-step bpermute butterflies + 1 barrier -> ~45 us/row for K = 64; rows run
-; on separate CUs. Faster follow-up: DPP/permlane max on sortable keys.
+; Per round: two 5-step bpermute butterflies + 1 barrier; rows run
+; on separate CUs. Follow-up: DPP/permlane max on sortable keys.
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"

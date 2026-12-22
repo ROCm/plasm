@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-exl3/kernels/k_exl3_i8_moe_dn_k4_b8.asm - RDNA4 (gfx1201) Single-Read
 ; Deduplicated MoE Down-Reduce (EXL3-INT8 K=4, mul24 = 0x00DCD12D,
@@ -27,7 +30,7 @@ bits 64
 RDNA4_KERNEL_DESC 256, 96, 4096, 48, 0, 0x80
 times (256 - 64) db 0
 
-; Decode Quad 0 -> v24 and extract Quad 1 states (v29,v28,v30,v31). After this, v_w0 & v_w1 are dead!
+; Decode Quad 0 -> v24 and extract Quad 1 states (v29,v28,v30,v31). After this, v_w0 & v_w1 are dead
 ; Uses: s24 = 0x00DCD12D, s42 = 515, s46 = 0x00000400, s47 = 0x05040100, s51 = 0xFFFF
 %macro DECODE_K4_HEAD 2             ; v_w0, v_w1
     R4_V_ALIGNBIT_B32    28, R_VSRC(%1), R_VSRC(%2), R_IMM(12)
@@ -171,7 +174,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     22, 16384                  ; k_stride_bytes = 128 * 128
     R4_S_MOV_B32_LIT     28, 256
     R4_S_MOV_B32_LIT     29, 512
-    R4_S_MOV_B32_LIT     42, 515                    ; 3 + (128 << 2) -> direct i8 in low byte!
+    R4_S_MOV_B32_LIT     42, 515                    ; 3 + (128 << 2) -> direct i8 in low byte
     R4_S_MOV_B32_LIT     43, 0x7FFFFFFF             ; abs mask
     R4_S_MOV_B32_LIT     44, 0x42FDFF7D             ; 126.999f
     R4_S_MOV_B32_LIT     45, 0x2B8CBCCC             ; 1e-12f
@@ -455,7 +458,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  29, 21, 40
     R4_DS_LOAD_B128      24, 29, 0
 
-    ; Prefetch svh_fp16 & topk_w BEFORE FWHT128 so global load overlaps with FWHT!
+    ; Prefetch svh_fp16 & topk_w BEFORE FWHT128 so global load overlaps with FWHT
     R4_S_LOAD_B64        4,  0, 24
     R4_S_LOAD_B64        10, 0, 40
     R4_S_WAIT_KMCNT      0

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; Multi-WG Split-K D3 TP4 BF16 projection for 1..8 rows. One N16 tile per K-group.
 ; D3_MODE: pre+router=0, QKVG=1, O=2, post=3. FP32 output only.
 ; D3_KG:   workgroups per N16 tile (power of 2: 1, 2, 4, 8, 16; <= SPLITS).
@@ -97,8 +100,8 @@ bits 64
     dd 0                                      ; +0x0C: reserved
     dq (%1)                                   ; +0x10: kernel_code_entry_byte_offset
     times 20 db 0                             ; +0x18..+0x2B: reserved
-    dd ((((.end - .entry) + 127) / 128) << 4) ; +0x2C: compute_pgm_rsrc3 (pref_full!)
-    dd (0xE00F0000 | (((%4) - 1) / 16))       ; +0x30: compute_pgm_rsrc1 (gfx1250 gran=16!)
+    dd ((((.end - .entry) + 127) / 128) << 4) ; +0x2C: compute_pgm_rsrc3 (pref_full)
+    dd (0xE00F0000 | (((%4) - 1) / 16))       ; +0x30: compute_pgm_rsrc1 (gfx1250 gran=16)
     dd (0x00000004 | (%6))                    ; +0x34: compute_pgm_rsrc2
     dw 0x0408                                 ; +0x38: kernel_code_properties (kernarg+wave32)
     times 6 db 0                              ; +0x3A..+0x3F: reserved

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* ============================================================================
  * arch/gfx1250/engines/dsv41_flash/tests/test_dsv41_loader.c
  * CPU-Only Unit & Integration Test Suite for DeepSeek-V4.1-Flash Loader/Plan
@@ -12,7 +15,7 @@
  *      - 96,085 / 96,085 classified, 96 backbone / 32 DSpark experts per rank
  *      - Exact per-rank HBM totals matching capacity analysis
  *   4. Real .safetensors header verification across all present shards in
- *      /mnt/data/models/DeepSeek-V4.1-Flash/ (zero body reads!)
+ *      /mnt/data/models/DeepSeek-V4.1-Flash/ (zero body reads)
  *   5. Bit-exact MXFP4 expert repack + inverse unpack round-trip across
  *      backbone & DSpark shapes (TP4 w1/w3 576x5120, TP4 w2 5120x576->640 pad,
  *      EP4 whole-expert 2304x5120 & 5120x2304, RAW & WMMA_PRESWAP scales)
@@ -424,7 +427,7 @@ static void test_mxfp4_repacker(void) {
     run_repack_case("TP4 w1/w3 PRESWAP [2304x5120 -> r3 576x5120]",
                     2304, 5120, 3 * 576, 576, 0, 5120, 5120, DSV41_MXFP4_SCALE_WMMA_PRESWAP);
 
-    /* Backbone & DSpark TP4 row-split w2: [5120, 2304] -> rank 1 slice [5120, 576] (unpadded & 640-padded!) */
+    /* Backbone & DSpark TP4 row-split w2: [5120, 2304] -> rank 1 slice [5120, 576] (unpadded & 640-padded) */
     run_repack_case("TP4 w2 RAW unpadded [5120x2304 -> r1 5120x576]",
                     5120, 2304, 0, 5120, 1 * 576, 576, 576, DSV41_MXFP4_SCALE_RAW);
     run_repack_case("TP4 w2 RAW WMMA-pad [5120x2304 -> r1 5120x640]",
@@ -650,7 +653,7 @@ static void test_header_verification_regressions(void) {
           plan.tensors[0].header_verified, plan.tensors[1].header_verified);
 
     /* (e) Partial second scan IMMEDIATELY after valid first scan on SAME plan:
-     * must clear stale header_verified=1 & hdr_* on absent shard's tensor! */
+     * must clear stale header_verified=1 & hdr_* on absent shard's tensor */
     CHECK(make_dir_checked(dir_partial) == 0, "mkdir partial");
     snprintf(fa, sizeof(fa), "%s/a.safetensors", dir_partial);
     CHECK(write_synth_safetensors(fa, hdr_t0_ok, 10240) == 0, "write partial/a");
@@ -1654,7 +1657,7 @@ static void test_bf16_quant_pack_dense_fp8_wmma(void) {
         CHECK(bf16 && dst_w && dst_s && rec_w && rec_s, "BF16 quant test alloc");
         if (bf16 && dst_w && dst_s && rec_w && rec_s) {
             /* Block (0, 0): ALL ZEROS -> must emit 0x00 data + scale 127.
-             * Block (0, 1): amax = 448.0 -> e = 0 -> scale = 127, test exact RNE ties!
+             * Block (0, 1): amax = 448.0 -> e = 0 -> scale = 127, test exact RNE ties
              *   - 448.0       -> 0x7E (max finite)
              *   - -448.0      -> 0xFE
              *   - 1.0625      -> halfway between 1.0 (0x38, even) and 1.125 (0x39, odd) -> ties-to-even 0x38

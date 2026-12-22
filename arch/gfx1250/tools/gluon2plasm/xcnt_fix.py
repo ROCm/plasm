@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Find and fix gfx1250 xcnt WAR hazards the compiler leaves after async-to-LDS loads.
 
 Triton 3.8 and 3.9 (AMD LLVM 24) emit global_load_async_to_lds followed by a VALU write to its address
@@ -50,7 +53,7 @@ def check(path, fix):
             op, args = t.group(1), t.group(2)
             if op == "s_wait_xcnt" or (op in ("s_wait_loadcnt", "s_wait_asynccnt") and args.startswith("0x0")):
                 break
-            if "s_set_vgpr_msb" in op:  # bank switch: register numbers no longer comparable
+            if "s_set_vgpr_msb" in op:  # bank switch: register numbers not comparable across it
                 break
             if dst_regs(op, args) & addr:
                 hits.append((i, j))

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; df_fp8_arena.asm  FP8 drafter arena: the 31 P4 FP8 drafter slabs in one 2 MiB-aligned BO (bit-exact)
 ; %included at the end of dflash2_runner.asm. Init code only: df_quant_all_weights calls df_arena_begin /
@@ -15,8 +18,8 @@
 ;   Only the W/scale pointers change; the quantisation kernel, its inputs and N/K are unchanged, so the
 ;   FP8 bytes and every result are bit-identical.
 ; Why: with one BO per slab (N*K + N*4 bytes = MiB + <=64 KiB, VA at a 64 KiB phase mod 2 MiB) a process
-; could land in a SLOW state (+1.5/+3.5 us per FP8 GEMM dispatch on even/odd GPUs, ~+0.1 ms per c4 decode
-; step, random per process); with the arena 0 of 6 processes were SLOW vs 3 of 4 controls (REST Phase 3b).
+; could land in a SLOW state (every FP8 GEMM dispatch slow, by different amounts on even/odd GPUs,
+; random per process). The arena puts all 31 slabs in one 2 MiB-aligned BO instead.
 ; PLASM_DF_FP8_ARENA=0: one /proc/self/environ read at the first GPU, no log line, and df_quant_mat_fp8
 ; takes its original path (allocations and enqueues identical to the engine without this file).
 ; Log, stderr, one line per GPU:

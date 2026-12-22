@@ -1,8 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/http_epoll.asm
 ; Serving RFC Phase 5: Zero-Libc x86-64 Raw Linux Syscall TCP + epoll Layer
 ;
-; ZERO undefined libc symbols (`nm -u http_epoll.o` is completely empty).
+; zero undefined libc symbols (`nm -u http_epoll.o` is completely empty).
 ; All socket/bind/listen/accept4/epoll_create1/epoll_ctl/epoll_wait/read/write/
 ; close/shutdown/getsockname/connect calls invoke the Linux x86-64 syscall ABI directly.
 ; ============================================================================
@@ -273,7 +276,7 @@ plasm_http_listen_tcp4:
 ; PLASM_HTTP_WRITE_STALL_MS without progress; then it shuts the socket down
 ; (later writes fail at once; epoll reports the hang-up, so the server's normal
 ; cancel path frees the request) and returns -EAGAIN. A reader that stopped
-; reading can no longer stall the single-threaded serve loop indefinitely.
+; reading cannot stall the single-threaded serve loop indefinitely.
 ; Returns total bytes written on success, negative -errno on fatal error.
 ; ============================================================================
 plasm_http_write_all:

@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; glm53_flash/kernels/k_glm_rmsnorm_bf16w.asm - gfx1250-strict RMSNorm
 ;
 ; Computes y_f32[i] = x_f32[i] * rsqrt(mean(x^2) + eps) * w[i]
 ;   - If w_bf16 != 0: w[i] = bf16_to_f32(w_bf16[i])
-;   - If w_bf16 == 0: unweighted RMSNorm (w[i] = 1.0f, used for mHC input_norm!)
+;   - If w_bf16 == 0: unweighted RMSNorm (w[i] = 1.0f, used for mHC input_norm)
 ; Supports any dim multiple of 256 (512, 1536, 4096, 16384).
 ;
 ; Kernarg (32B):

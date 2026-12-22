@@ -1,12 +1,15 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_glimmer/kernels/k_logit_sample.asm - RDNA4 (gfx1201) Exact Top-256..512
 ; Logit Candidate Extractor for Seeded Stochastic Sampling (100% atomic-free,
-; zero pigeonhole risk, mechanically translatable to gfx1151!)
+; zero pigeonhole risk, mechanically translatable to gfx1151)
 ;
 ; Processes R rows (1..64) in ONE dispatch (1 WG of 256 threads per row):
 ;   Pass 1: Full-vocab scan -> exact (row_max, row_argmax, row_min) via LDS tree.
 ;   Pass 2: 4-ary float-key binary search -> exact threshold tau where
-;           count(val > tau) in [256..511] (or diff <= 1 on massive float tie).
+;           count(val > tau) in [256..511] (or diff <= 1 on a wide float tie).
 ;   Pass 3a: Count per-thread (val > tau) and (val == tau) + race-free
 ;            Hillis-Steele LDS prefix sum -> deterministic output offsets.
 ;   Pass 3b: Coalesced write of all qualifying (val, idx) up to 512 entries
@@ -84,7 +87,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     35, 512
     R4_S_MOV_B32_LIT     36, 256
     R4_S_MOV_B32_LIT     37, 0x7FFFFFFF
-    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 0             ; v6 = tid * 4 (constant!)
+    R4_V_LSHLREV_B32_E32 6, R_IMM(2), 0             ; v6 = tid * 4 (constant)
 
     ; =========================================================================
     ; PASS 1: Full-vocab scan -> exact (row_max, row_argmax, row_min)
@@ -264,7 +267,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .chk_c2
     R4_S_CMP_LT_U32      26, 35
     R4_S_CBRANCH_SCC0    .go_hi3
-    R4_S_MOV_B32         20, 23                     ; tau = f3!
+    R4_S_MOV_B32         20, 23                     ; tau = f3
     R4_S_BRANCH          .bs_found
 .go_hi3:
     ; c3 >= 512 -> narrow to [q3, hi]
@@ -278,7 +281,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .chk_c1
     R4_S_CMP_LT_U32      25, 35
     R4_S_CBRANCH_SCC0    .go_q2q3
-    R4_S_MOV_B32         20, 22                     ; tau = f2!
+    R4_S_MOV_B32         20, 22                     ; tau = f2
     R4_S_BRANCH          .bs_found
 .go_q2q3:
     ; c2 >= 512 and c3 < 256 -> narrow to [q2, q3]
@@ -293,7 +296,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC0    .go_lo1
     R4_S_CMP_LT_U32      24, 35
     R4_S_CBRANCH_SCC0    .go_q1q2
-    R4_S_MOV_B32         20, 21                     ; tau = f1!
+    R4_S_MOV_B32         20, 21                     ; tau = f1
     R4_S_BRANCH          .bs_found
 .go_q1q2:
     ; c1 >= 512 and c2 < 256 -> narrow to [q1, q2]
@@ -312,7 +315,7 @@ times (256 - 64) db 0
 
 .bs_fallback:
     ; If lo_moved == 1: count(val > lo_key) >= 512 and hi - lo <= 1 => tau = k2f(hi_key)
-    ; If lo_moved == 0: lo is still row_min (massive tie at row_min) => tau = row_min (s16)
+    ; If lo_moved == 0: lo is still row_min (tie at row_min) => tau = row_min (s16)
     R4_S_CMP_EQ_U32      38, R_IMM(0)
     R4_S_CBRANCH_SCC1    .bs_fb_min
     S_K2F                20, 19
@@ -322,7 +325,7 @@ times (256 - 64) db 0
 
 .bs_found:
     ; =========================================================================
-    ; PASS 3a: Count per-thread (val > tau) and (val == tau), then prefix sum!
+    ; PASS 3a: Count per-thread (val > tau) and (val == tau), then prefix sum
     ; =========================================================================
     R4_V_MOV_B32_E32     1, R_IMM(0)                ; v1 = my_gt
     R4_V_MOV_B32_E32     2, R_IMM(0)                ; v2 = my_eq
@@ -341,7 +344,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  7, R_IMM(1), 1
     R4_V_CNDMASK_B32_E32 1, R_VSRC(1), 7
 
-    ; eq: abs(tau - val) == 0 (handles +-0.0 and rejects NaN!)
+    ; eq: abs(tau - val) == 0 (handles +-0.0 and rejects NaN)
     R4_V_SUB_F32_E32     8, 20, 5
     R4_V_AND_B32_E32     8, 37, 8
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 8
@@ -402,7 +405,7 @@ times (256 - 64) db 0
     R4_V_CMP_LT_U32_E32  R_IMM(0), 0                ; 0 < tid?
     R4_S_AND_SAVEEXEC_B32 17, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .exc_z
-    R4_V_ADD_NC_U32_E32  7, 30, 0                   ; tid + (-1) = tid - 1 (s30 = 0xFFFFFFFF!)
+    R4_V_ADD_NC_U32_E32  7, 30, 0                   ; tid + (-1) = tid - 1 (s30 = 0xFFFFFFFF)
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
     R4_DS_LOAD_B32       1, 7, 0
     R4_DS_LOAD_B32       2, 7, 1024

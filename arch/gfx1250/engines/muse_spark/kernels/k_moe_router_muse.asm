@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_moe_router_muse.asm - Muse Spark 256-Expert Top-8 Router
 ;
@@ -10,7 +13,7 @@
 ; - EP8/EP4 local-expert mask (outputs local expert IDs 0..epg-1 & renormalized
 ; weights for this rank, or -1 & 0.0f for remote experts).
 ;
-; 1 Wave32 (block_x=32) per token, ZERO LDS:
+; 1 Wave32 (block_x=32) per token, zero LDS:
 ; - Each lane owns 8 experts: e = lane + 32*j (j = 0..7) in v[8:15]
 ; - Scaled sigmoid activation -> optional bias add into v[24:31]
 ; - 8 rounds of Wave32 argmax via DS_BPERMUTE XOR tree + winning-slot mask

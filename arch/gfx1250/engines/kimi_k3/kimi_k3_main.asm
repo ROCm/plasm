@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/kimi_k3/kimi_k3_main.asm
 ; Zero-libc, Zero-ROCm Static ELF64 Host Engine for Kimi K3 + RadixArk DSpark
@@ -668,7 +671,7 @@ _start:
     cmp ecx, 8
     jb .ar_ptrs
     mov dword [r14 + 0x48], 128
-    ; Launch on all 8 GPUs simultaneously to test 8-GPU DPX dispatch!
+    ; Launch on all 8 GPUs simultaneously to test 8-GPU DPX dispatch
     xor r12d, r12d
 .ar_gpu_lp:
     cmp r12d, K3_TP_SIZE

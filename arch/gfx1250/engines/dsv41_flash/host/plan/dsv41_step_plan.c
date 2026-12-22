@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * DSv4.1 Flash step planner (E3). See dsv41_step_plan.h. Freestanding C.
  */
 #include "dsv41_step_plan.h"
@@ -551,7 +552,7 @@ static int moe(Ctx *c) {
         if (g) { g->wt = W_MOE_GU; g->wt2 = W_SH8_GU; }
         if (!(c->p->flags & PL_FUSE_ZERO)) zero(c, B_MOE_OUT, 4u * M * DIM);
         if (M > 16) {
-            /* M > 16: Mode 2 atomic f32 + K_AR_PUSH avoids Mode 3 serial 1-row push (~30 us vs 289 us at M=96) */
+            /* M > 16: Mode 2 atomic f32 + K_AR_PUSH instead of the Mode 3 serial 1-row push */
             Dsv41Launch *l = emit(c, K_MOE_DN_SH, t * 80, RD(B_MOE_ACT, B_TASKS), WR(B_MOE_OUT));
             if (!l) return -1;
             l->acc = 1; l->wt = W_MOE_DN; l->wt2 = W_SH8_DN;

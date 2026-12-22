@@ -1,8 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/kernels/k_ergo_lmhead_argmax.asm - Ergo Raw FP32 Local Argmax (No Softcap)
 ;
 ; Computes Wave32 argmax over TP4-sharded vocab (65536 F32 logits/GPU, exact
-; multiple of 128) using B128 loads (128 logits/iter, 512 iters -> ~2 us).
+; multiple of 128) using B128 loads (128 logits/iter, 512 iters).
 ;
 ; Kernarg (32B):
 ;   +0x00: u64 out_val      (f32[B])

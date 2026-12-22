@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Fixture generator and E1 golden_math.py cross-checker for DSv4.1-Flash E2-4a.
 
@@ -542,8 +543,8 @@ def main() -> int:
         ('csa2_r2_m1_tailonly', 301, 1, 2, 0, 0, 2,
          [], [(0, 0)], 16, -1),
         ('csa2_r2_m6_carry_tail', 302, 6, 2, 0, 0, 3,
-         # req0: had prev slot 0 + tok 0 -> emit (idx0=-1, idx1=0, cpos=10, pr=5); then tok 1 saved to slot 0!
-         # req1: tok 2 + tok 3 -> emit (2, 3, cpos=40, pr=19); tok 4 saved to slot 1!
+         # req0: had prev slot 0 + tok 0 -> emit (idx0=-1, idx1=0, cpos=10, pr=5); then tok 1 saved to slot 0
+         # req1: tok 2 + tok 3 -> emit (2, 3, cpos=40, pr=19); tok 4 saved to slot 1
          # req2: had prev slot 2 + tok 5 -> emit (-3, 5, cpos=128, pr=33)
          [(-1, 0, 10, 5), (2, 3, 40, 19), (-3, 5, 128, 33)],
          [(1, 0), (4, 1)], 48, 1),

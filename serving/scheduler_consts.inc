@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/scheduler_consts.inc
 ; Shared Constants & NASM 2.16+ Structure Definitions for plasm-serve Phase 3:
@@ -30,7 +33,7 @@
 %define SCHED_MAX_REQS          128             ; supports c=1..64+ concurrent requests (DSv4.1: -DSCHED_MAX_REQS=512)
 %endif
 %ifdef MS_SPX_TP4
-%define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks!)
+%define SCHED_MAX_BATCH_TOKS    4096            ; max ragged tokens per iteration (4x prefill chunks)
 %define SCHED_MAX_ATTN_TILES    576             ; max 8-token attention tiles per iteration
 %else
 %define SCHED_MAX_BATCH_TOKS    2048            ; max ragged tokens per iteration

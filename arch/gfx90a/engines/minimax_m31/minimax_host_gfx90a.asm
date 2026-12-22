@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx90a/engines/minimax_m31/minimax_host_gfx90a.asm
 ; Zero-libc Static ELF64 CDNA2 (gfx90a) Host Engine for MiniMax M3.1 Flash
@@ -22,7 +25,7 @@ extern kfd_print_str
 %define KSLOT_SIZE              0x1000
 %define N_KERNELS               11
 %define KCODE_TOTAL             (N_KERNELS * KSLOT_SIZE)
-%define KCODE_ALLOC             (KCODE_TOTAL + 4096) ; +4096 B executable guard pad!
+%define KCODE_ALLOC             (KCODE_TOTAL + 4096) ; +4096 B executable guard pad
 
 section .rodata
 align 64

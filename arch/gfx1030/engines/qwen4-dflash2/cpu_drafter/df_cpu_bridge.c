@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 #define _GNU_SOURCE
 #include "dflash2_cpu.h"
 #include "df_lmhead_kbin.h"
@@ -50,7 +53,7 @@ static df_bridge_lmhead_topk16_fn g_lmhead_hook = NULL;
 static bool     g_bridge_ready = false;
 static bool     g_gpu_lm_ready = false;
 
-// 64B-aligned host scratch buffers (zero per-call malloc!)
+// 64B-aligned host scratch buffers (zero per-call malloc)
 static alignas(64) float g_mask_emb[DF_CPU_HIDDEN_SIZE];
 static alignas(64) float g_emb_b8[DF_CPU_BLOCK_SIZE * DF_CPU_HIDDEN_SIZE];
 static alignas(64) float g_taps_host[DF_CPU_BLOCK_SIZE * DF_CPU_TAPS_DIM];
@@ -157,7 +160,7 @@ static int init_gpu_lmhead(void) {
     memcpy((void *)(g_gpu_code_va + 0x2000), k_df_topk16_s2_r128_bin,
            sizeof(k_df_topk16_s2_r128_bin));
 
-    // Pre-populate static kernarg packets (only g_gpu_xq8_va contents change per step!)
+    // Pre-populate static kernarg packets (only g_gpu_xq8_va contents change per step)
     uint64_t ka_s1 = g_gpu_io_va + 0x800;
     *(uint64_t *)(ka_s1 + 0x00) = g_gpu_pv_va;
     *(uint64_t *)(ka_s1 + 0x08) = g_gpu_pi_va;
@@ -191,7 +194,7 @@ static int run_gpu_lmhead_topk16(const float *h_out_7x2048,
     memcpy((void *)g_gpu_xq8_va, tmp_q8, sizeof(tmp_q8));
     __builtin_ia32_sfence();
 
-    /* barrier=2 (acq=SYSTEM) invalidates GL2 once so all 1940 WGs read fresh VRAM x_q8 from L2/MALL! */
+    /* barrier=2 (acq=SYSTEM) invalidates GL2 once so all 1940 WGs read the fresh x_q8 */
     kfd_enqueue(g_gpu_code_va + 0x0000, g_gpu_io_va + 0x800,
                 DF_LMHEAD_N_CHUNKS * 64, 64, 8448, 2);
     kfd_enqueue(g_gpu_code_va + 0x2000, g_gpu_io_va + 0x900,
@@ -311,7 +314,7 @@ int df_cpu_draft_b8(
     }
     if (rc < 0) return rc;
 
-    // 6. Exact CPU CandidateSelector greedy bigram lattice walk (< 1 us)
+    // 6. Exact CPU CandidateSelector greedy bigram lattice walk
     return df_cpu_select_tokens(g_hp_out, g_top16_ids, g_top16_logits,
                                 anchor_tok, draft_out_7);
 }

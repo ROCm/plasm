@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; LANDING CANDIDATE: P7X T=2 — FP8-KV extend attention for full-attn layers.
 ; Standalone copy of serving/p7r/k_p7x.asm (-DP7X_T=2, p7r_isa.inc inlined); byte-identical to the t0c-tested
 ; k_p7x2g.bin. Bit-exact vs k_cb_gqa_mixed_splitkv_fp8 on the tiles it covers (O_part/ml_part bits identical).
@@ -13,7 +16,7 @@
 %ifdef P7X_K64
 %define P7X_T 4                                     ; K64 (Agent T): 64-key softmax steps, waves 8-15 load keys 32-63
 ; Agent T (extend 2x, step 1) K64 default = O^T PV (P7X_OT) + bit-exact reschedule (P7X_RS) + s_delay_alu hints (P7X_DA):
-; bit-exact vs the first K64 landing (4b1965c3); y2 T0 -15% at 2048-row chunks over 16K-160K. -DP7X_K64_V1 builds the
+; bit-exact vs the first K64 landing (4b1965c3). -DP7X_K64_V1 builds the
 ; first K64 landing (A/B); P7X_OT / P7X_RS / P7X_DA can then be added one by one.
 %ifndef P7X_K64_V1
 %define P7X_OT
@@ -21,12 +24,10 @@
 %define P7X_DA
 ; Agent T (extend 2x, step 2) K64 default = P7X_M2 (8 waves x two 16-row M-tiles, 256 VGPRs) + P7X_BAL (balanced loader: each
 ; wave loads 1/8 of every chunk from one KV page; page id prefetched a chunk ahead) + P7X_VP (V^T LDS rows padded to 80 B) +
-; P7X_OOL (partial-chunk loader / causal mask / O rescale out of line): bit-exact vs step 1 (e1e9078, b2dd8f40); T0 @2048-row
-; chunks -23% (8K) .. -28% (160K).
+; P7X_OOL (partial-chunk loader / causal mask / O rescale out of line): bit-exact vs step 1 (e1e9078, b2dd8f40).
 ; Agent T (extend 2x, step 3) + P7X_AS (K / V / scales global -> LDS with global_load_async_to_lds into a 4-buffer ring, prefetch
 ; distance 2, split barrier; V row-major in LDS, V^T WMMA operand via ds_load_tr8_b64) + P7X_AS_HP (rows of keys 32-63 at +128 B)
-; + P7X_RC (single-compare own-chunk / interior checks) + P7X_LS (lean per-step loader SALU): bit-exact vs step 1 and step 2;
-; T0 @2048-row chunks a further -10% (8K) .. -11% (160K) vs step 2.
+; + P7X_RC (single-compare own-chunk / interior checks) + P7X_LS (lean per-step loader SALU): bit-exact vs step 1 and step 2.
 ; Launch: block 256, grid ceil(n/4) * kv_heads_pg * n_splits * 256, LDS 113792 (step 2 with -DP7X_NO_AS: LDS 91264; step 4 LS2: 135296; -DP7X_FOLD opt-in experimental, NOT default).
 ; -DP7X_NO_M2 builds the step-1 kernel (block 512, LDS 89216) for A/B.
 %ifndef P7X_NO_M2
@@ -40,15 +41,15 @@
 %define P7X_RC
 %define P7X_LS
 ; Agent T (extend 2x, step 4) P7X_LS2 (fewer loader SALU per wave-step: ring offsets by add+and with KVBUF padded to 16384, issue chunk
-; kept in s103, u64 adds via s[54:55]): BIT-EXACT vs step 3, T0 -0.9..-1.6%; LDS 135296. -DP7X_NO_LS2 builds step 3 (LDS 113792).
+; kept in s103, u64 adds via s[54:55]): BIT-EXACT vs step 3; LDS 135296. -DP7X_NO_LS2 builds step 3 (LDS 113792).
 %ifndef P7X_NO_LS2
 %define P7X_LS2
 %endif
 %endif
 ; Agent T (extend 2x, step 4) P7X_FOLD (EQUIV-class, NOT bit-exact): q_scale moves from the per-key S*(ks*qs) multiplies into the exp
 ; argument (S*ks fused with qs and -m_new in one v_pk_fma), m_chunk = qs*max(S*ks): -32 v_pk_mul +2 v_mul per wave-step. EQUIV gate:
-; FP64 REF p99/max/relL2 ratio 1.00000 vs LS2 over 36 cells, BUT e2e CB-path NLL (nlx4, 840 cuts / 20 docs) +0.57 % [CI95 -0.35, +1.83] with 360/840
-; per-cut logprobs changed (max |dlp| 1.59): EQUIV item 4 FAIL (|delta| > 0.2 %). OPT-IN ONLY (-DP7X_FOLD), not a default.
+; FP64 REF p99/max/relL2 ratio 1.00000 vs LS2 over 36 cells, BUT e2e CB-path NLL (nlx4, 840 cuts / 20 docs) changed, with 360/840
+; per-cut logprobs changed (max |dlp| 1.59): EQUIV item 4 FAIL (|delta| > 0.2 %). OPT-in only (-DP7X_FOLD), not a default.
 %endif
 %endif
 %endif
@@ -63,8 +64,8 @@
 %ifndef P7X_NO_DPPB
 %define P7X_DPPB
 %endif
-; Agent T (PK4) default: P7X_PK = packed-FP32 VALU (v_pk_mul/add/fma_f32) + QK WMMA C=inline 0; bit-exact (p1: 56/56 EXACT,
-; -18% with T=4 at chunk 2048 x 32K-160K). Opt out with -DP7X_NO_PK; -DP7X_T=2 for the 2-tile layout (dispatch must match).
+; Agent T (PK4) default: P7X_PK = packed-FP32 VALU (v_pk_mul/add/fma_f32) + QK WMMA C=inline 0; bit-exact (p1: 56/56 EXACT
+; with T=4 at chunk 2048 x 32K-160K). Opt out with -DP7X_NO_PK; -DP7X_T=2 for the 2-tile layout (dispatch must match).
 %ifndef P7X_NO_PK
 %define P7X_PK
 %endif
@@ -173,7 +174,7 @@ bits 64
 %endif
 ; P7X_DA (Agent T): s_delay_alu instid0(VALU_DEP_n = 1-4 / TRANS32_DEP_k = 5-7) before VALU instructions that read a result
 ; of one of the previous 4 VALU (3 transcendental) instructions. Without it a dependent VALU stalls the whole SIMD; with it
-; the SQ issues other waves meanwhile (u4: dependent chains of 4 waves/SIMD 2.0-2.1x faster). Hint only: the hardware
+; the SQ issues other waves meanwhile. Hint only: the hardware
 ; interlock still orders the data, so results are bit-identical. Placed with ext/tools/place_da.py (delay_alu.py model).
 %macro P7_DA 1
 %ifdef P7X_DA
@@ -211,9 +212,9 @@ bits 64
 %define P7X_NWV P7X_NW
 %endif
 %define V_ROW_STRIDE    68                          ; 64B FP8 + 4B bank-pad
-%define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue!)
+%define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue)
 %define WAVE_LDS        (2 * V_WAVE_STRIDE)         ; 4352 B/wave: V staging; epilogue head A | head B
-%define LDS_BYTES       (4 * WAVE_LDS)              ; 17408 B total (zero barriers!)
+%define LDS_BYTES       (4 * WAVE_LDS)              ; 17408 B total (zero barriers)
 
 %macro G1250_V_READLANE_B32_IMM 3 ; sdst, vsrc, lane_imm (0..31)
     dd (0xD7600000 | ((%1) & 0x7F))
@@ -1208,7 +1209,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   43, 43, R_IMM(0)
 
     ; FP8 KV strides & constants
-    R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride!)
+    R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride)
     R4_S_LSHL_B32        41, 18, R_IMM(10)          ; s41 = page_bytes = 16 * kv_stride (2048B for TP8)
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
     R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
@@ -1695,7 +1696,7 @@ times (256 - 64) db 0
 
     R4_S_CMP_EQ_U32      97, R_IMM(0)
     R4_S_CBRANCH_SCC1    .wave_init_done
-    ; Initialize per-wave softmax & O accumulators (m = -1e30f for NaN-free empty-row safety!)
+    ; Initialize per-wave softmax & O accumulators (m = -1e30f for NaN-free empty-row safety)
     R4_V_MOV_B32_LIT     8, 0xF149F2CA              ; m = -1e30f
     R4_V_MOV_B32_E32     9, R_IMM(0)                ; l = 0.0f
     %assign _r 32
@@ -1880,7 +1881,7 @@ times (256 - 64) db 0
     P7_DAP 1
     R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 11         ; v15 = inv_q_scale
 
-    ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs!)
+    ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs)
     P7_DA 1
     %assign _p 0
     %rep 8
@@ -4211,7 +4212,7 @@ times (256 - 64) db 0
     %endrep
 %endif
 
-    ; Sum P (unscaled!) -> update l = l * alpha + l_tile
+    ; Sum P (unscaled) -> update l = l * alpha + l_tile
     R4_V_ADD_F32_E32     14, R_VSRC(64), 65
     R4_V_ADD_F32_E32     15, R_VSRC(66), 67
     R4_V_ADD_F32_E32     11, R_VSRC(68), 69
@@ -4283,7 +4284,7 @@ times (256 - 64) db 0
 %endif
 
 
-    ; Compute per-row pv_max across all 32 keys (Pv >= 0 always!) -> p_scale[0..7] in s[32:39]
+    ; Compute per-row pv_max across all 32 keys (Pv >= 0 always) -> p_scale[0..7] in s[32:39]
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(64), 65
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(66), 67
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(68), 69
@@ -4352,7 +4353,7 @@ times (256 - 64) db 0
     %endrep
 %endif
 
-    ; Quantize Pv -> FP8 E4M3 in v[64:71] (lane_half=0 holds all 32 keys, lane_half=1 zeroed!)
+    ; Quantize Pv -> FP8 E4M3 in v[64:71] (lane_half=0 holds all 32 keys, lane_half=1 zeroed)
 %ifdef P7X_PK
     %assign _r 0
     %rep 4
@@ -4454,7 +4455,7 @@ times (256 - 64) db 0
     PV_ACC_T             56, 96
 %endif
 %else
-    ; Pipelined 4 d-tiles: overlap next PV_LOAD_DT between WMMA and FMAC (hides WMMA RAW + LDS latency!)
+    ; Pipelined 4 d-tiles: next PV_LOAD_DT issued between WMMA and FMAC
     PV_LOAD_DT           0
     R4_S_WAIT_DSCNT      0
     PV_PERM_WMMA
@@ -4473,7 +4474,7 @@ times (256 - 64) db 0
 
     R4_S_WAIT_DSCNT      0
     PV_PERM_WMMA
-    ; (WMMA -> VALU guard: v_nop at the end of PV_PERM_WMMA replaces the former 2x s_nop 15 here)
+    ; (WMMA -> VALU guard: the v_nop at the end of PV_PERM_WMMA)
     PV_ACC               56
 %endif
 

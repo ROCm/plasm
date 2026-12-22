@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; baremetal/efi/pe32plus.inc - Clean-Room Minimal PE32+ EFI_APPLICATION Header
 ;
@@ -41,7 +44,7 @@ _pe_opt_hdr:
     dw 0, 0                         ; Subsystem version
     dd 0                            ; Win32VersionValue
     dd _pe_image_size               ; SizeOfImage
-    dd 0x1000                       ; SizeOfHeaders (matches VirtualAddress so all align 4096 are exact!)
+    dd 0x1000                       ; SizeOfHeaders (matches VirtualAddress so all align 4096 are exact)
     dd 0                            ; CheckSum
     dw 10                           ; Subsystem: EFI_APPLICATION
     dw 0x0000                       ; DllCharacteristics

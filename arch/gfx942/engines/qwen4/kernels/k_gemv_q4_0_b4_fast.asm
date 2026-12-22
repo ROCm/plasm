@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_gemv_q4_0_b4_fast.asm - CDNA3 (gfx942) B=4 Q4_0 x Q8_1 GEMV,
 ; K = 2048 or 4096 (perf pass: 4 virtual rows per wave64, reduce-scatter).
@@ -11,7 +14,7 @@
 ;   - 16 partials P[tok*4 + k] -> reduce-scatter (XOR 32/16 shuffles, bank-
 ;     masked DPP row_ror 8/4, quad allreduce): lane L holds vrow (L >> 2) & 3
 ;     of token L >> 4. K = 4096: odd quads add the even quad (vrow pair = row).
-;   - x is read once per 4 vrows (was once per row): 4x less L2 traffic.
+;   - x is read once per 4 vrows.
 ;   Same per-block math as before (dot4, cvt, fma(dx, -8 sx), * d_w); only the
 ;   cross-lane summation order differs.
 ;

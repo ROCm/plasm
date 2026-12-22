@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; baremetal/tests/test_prompt_lookup.asm - Standalone Linux x86-64 Unit Test
 ; for drivers/amd_gfx12/prompt_lookup.inc (pl_draft_tokens)
@@ -14,7 +17,7 @@
 ;   4. Boundary 3-gram at m=2 (exact minimum hist_len = n_draft + 3)
 ;   5. Miss fallback on 2048 unique tokens (returns 0)
 ;   6. Edge cases (short history, n_draft=0, NULL pointers)
-;   7. Latency benchmark (RDTSC + CLOCK_MONOTONIC) asserting < 2 us
+;   7. Latency benchmark (RDTSC + CLOCK_MONOTONIC) asserting under 2000 nanoseconds
 ; ============================================================================
 
 bits 64
@@ -319,7 +322,7 @@ _start:
     ; Test 7: Latency benchmark on 2048-token edit history (worst-case hit at idx 16)
     ; ========================================================================
     ; Place matching 4-gram at indices 16..19 with continuation 20..26,
-    ; matching suffix at indices 2044..2047 (forces ~2020-token backward scan!)
+    ; matching suffix at indices 2044..2047 (forces ~2020-token backward scan)
     lea rbx,[bench_hist]
     mov dword [rbx+16*4],90001
     mov dword [rbx+17*4],90002
@@ -387,7 +390,7 @@ _start:
     lea rdi,[msg_bench2]
     call write_zstr
 
-    ; Assert < 2000 ns (2 us)
+    ; Assert under 2000 nanoseconds
     cmp r12,2000
     jae .t7_slow
 

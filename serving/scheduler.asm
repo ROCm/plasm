@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/scheduler.asm
 ; Zero-Libc Continuous Batching Iteration-Level Scheduler (Phase 3)
@@ -8,7 +11,7 @@
 ; - radix_tree.asm (RadixAttention prefix match, pin/unpin, incremental insert, LRU evict)
 ; - Request lifecycle: FREE -> WAITING -> PREFILLING -> DECODING -> FINISHED
 ; - Iteration-level mixed-batch planner: packs batched DFlash2 (B=1..8) decode/verify
-; tokens + chunked prefill tokens into M_TILE=16 padded ragged GPU batches with
+; tokens + chunked prefill tokens into M_TILE=16 padded ragged batches for the GPU with
 ; tok_meta_ptr, AttnTileDesc[], q_offsets, seq_lens, and VRAM pressure preemption.
 ;
 ; Exports:
@@ -988,7 +991,7 @@ sched_build_batch_rr:
     jmp     .dec_loop
 
     ; ========================================================================
-    ; PASS 2: Admit WAITING requests -> PREFILLING (with RadixAttention hit!)
+    ; PASS 2: Admit WAITING requests -> PREFILLING (with RadixAttention hit)
     ; ========================================================================
 .pass2_admit:
     mov     eax, [rsp + 0x00]
@@ -1050,7 +1053,7 @@ sched_build_batch_rr:
     jne     .admit_next
 .admit_have_slot:
 
-    ; Ensure at least 1 free page in both pools before admitting (backpressure!)
+    ; Ensure at least 1 free page in both pools before admitting (backpressure)
     mov     rdi, [r12 + Scheduler.full_pool]
     call    kv_pool_free_count
     mov     r14d, eax
@@ -1098,7 +1101,7 @@ sched_build_batch_rr:
     add     edx, [rbp + SchedReq.gen_toks]  ; replay excludes the pending input token
     cmp     edx, KV_PAGE_SIZE
     jbe     .admit_done_match               ; need > 16 tokens to leave >= 1 uncached token
-    dec     edx                             ; match up to replay end - 1 so final token runs!
+    dec     edx                             ; match up to replay end - 1 so final token runs
     mov     rcx, [rsp + 0x10]               ; out_full_pages
     mov     r8,  [rsp + 0x18]               ; out_swa_pages
     lea     r9,  [rsp + 0x08]               ; &last_node
@@ -1250,7 +1253,7 @@ sched_build_batch_rr:
 .pd_go:
 %endif
     xor     ebx, ebx                        ; slot r = 0
-    ; The decoders no longer use the visit count. A zero quantum
+    ; The decoders do not use the visit count. A zero quantum
     ; selects the original scan and its original grant policy.
     mov     dword [rsp + 0x20], 0
 %ifdef CB_H1
@@ -1445,7 +1448,7 @@ sched_build_batch_rr:
 %endif
     mov     rdi, r12
     mov     esi, ebx
-    xor     ecx, ecx                        ; allow_preempt = 0 (shrink chunk instead!)
+    xor     ecx, ecx                        ; allow_preempt = 0 (shrink chunk instead)
     mov     r8, r13
     call    sched_ensure_pages
     test    eax, eax
@@ -1562,7 +1565,7 @@ sched_build_batch_rr:
     inc     dword [r13 + SchedBatch.n_prefill_reqs]
     add     [r13 + SchedBatch.n_prefill_toks], r14d
 
-    ; Selective LM head: only if this chunk completes the prompt!
+    ; Selective LM head: only if this chunk completes the prompt
     mov     edx, [rbp + SchedReq.prefill_done]
     add     edx, r14d
     mov     eax, [rbp + SchedReq.prompt_len]
@@ -1943,7 +1946,7 @@ sched_cancel_req:
 
 ; Internal helper. Same ABI as radix_insert, plus rbp = current request.
 ; The cursor starts empty even for cached admissions: a first full walk
-; handles any SWA refill. Previously inserted tokens never change, and
+; handles any SWA refill. Tokens already inserted never change, and
 ; earlier BT entries can only go from live to absent until slot release.
 sched_radix_append:
     push    rbx

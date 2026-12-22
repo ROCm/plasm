@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU-only static ISA, AMDHSA descriptor, dual-NASM, and Category-0 WMMA
 hazard verification for DeepSeek-V4.1-Flash TP4 Routed MoE W4A8 kernels.
@@ -194,7 +195,7 @@ def disassemble_llvm_mc(code: bytes, llvm_mc: str, name: str) -> dict[int, str]:
 def disassemble_llvm_objdump(code: bytes, llvm_objdump: str, name: str) -> int:
     """Wrap raw gfx1250 machine code into a minimal ELF64 AMDGPU object and
     verify llvm-objdump -d --mcpu=gfx1250 decodes every byte with 0 errors."""
-    # Minimal 64-bit little-endian ELF64 relocatable object (EM_AMDGPU=224, EF_AMDGPU_MACH_AMDGCN_GFX1250=0x48? No, --mcpu overrides!)
+    # Minimal 64-bit little-endian ELF64 relocatable object (EM_AMDGPU=224, EF_AMDGPU_MACH_AMDGCN_GFX1250=0x48? No, --mcpu overrides)
     shstrtab = b'\x00.text\x00.shstrtab\x00'
     text_off = 64
     shstr_off = text_off + len(code)

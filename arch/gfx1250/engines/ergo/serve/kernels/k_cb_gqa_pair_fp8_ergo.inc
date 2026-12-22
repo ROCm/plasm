@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_cb_gqa_pair_fp8_ergo.asm
 ; Ergo (head_dim 128) FP8 WMMA (v_wmma_f32_16x16x64_fp8_fp8) split-KV mixed-batch
@@ -875,7 +878,7 @@ times (256 - 64) db 0
     %assign _r _r + 1
     %endrep
 
-    ; Two independent accumulator groups eliminate WMMA -> VALU bubbles.
+    ; Two independent accumulator groups.
     %assign _dt 0
     %rep 4
 %ifdef EARLY_V

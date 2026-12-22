@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx90a/tests/ktest/ktest.asm - one-arena test runner for MI250 / MI210 (gfx90a)
 ;
@@ -175,7 +178,7 @@ _start:
     syscall
 
     ; kernarg pointer fix-ups of ALL launches first: with the arena in VRAM each
-    ; fix-up is a read-modify-write through the BAR (~1-2 us), which would else
+    ; fix-up is a read-modify-write through the BAR, which would else
     ; sit between queued launches and in the WALL_NS time
     xor r15d,r15d
 .fx_lp:

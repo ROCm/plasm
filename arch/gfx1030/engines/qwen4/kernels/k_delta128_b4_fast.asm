@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_delta128_b4_fast.asm - RDNA4 (gfx1201) 256-WG GDN Recurrence
 ;
@@ -5,7 +8,7 @@
 ;   - 256 WGs (32 heads x 8 V-tiles), block_x = 32 (1 Wave32/WG) -> 100% of
 ;     all 64 CUs active (4 WGs/CU) vs 50% idle GPU in k_delta128_b4 (32 WGs).
 ;   - 0 B LDS & 0 s_barrier (pure Wave32 DPP quad-broadcast + cross-lane sum).
-;   - 16x global_load_b128 + 16x global_store_b128/tok (8x fewer mem ops).
+;   - 16x global_load_b128 + 16x global_store_b128/tok.
 ;   - Independent paired MUL and FMAC operations in Pass A & Pass B.
 ;   - 96 VGPRs (vs 168 VGPRs -> 2x occupancy), 4 checkpoints S_out[0..3] kept.
 ;
@@ -25,14 +28,14 @@
 ;   +0x58: u64 S_out[3]        (post-t3 state)
 ;
 ; Launch: block_x = 32, grid_x = 256 * 32 (8192), lds_bytes = 0
-; Followed by 128-WG epilogue k_gdn_norm_gate_q8 with the exact same kernarg!
+; Followed by 128-WG epilogue k_gdn_norm_gate_q8 with the exact same kernarg
 ; ============================================================================
 bits 64
 %include "rdna2_gfx1030.inc"
 
 ; Reduce 4 VGPRs (v_base..v_base+3) across 8 lane_k values (bits 2,3,4 of lane)
 ; using row_xmask:4, row_xmask:8, and ds_bpermute(v4=(lane^16)*4).
-; Clobbers v28..v31. Result broadcast to all 8 lane_k lanes!
+; Clobbers v28..v31. Result broadcast to all 8 lane_k lanes
 %macro REDUCE_8K_4V 1
     R4_V_ADD_F32_DPP     (%1+0), (%1+0), (%1+0), 0x0164
     R4_V_ADD_F32_DPP     (%1+1), (%1+1), (%1+1), 0x0164
@@ -118,7 +121,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      51, 51, 33                 ; + tile * 64
     R4_S_WAIT_KMCNT      0
 
-    ; --- Issue ENTIRE 16-row x 4-col S_in tile load (16x b128) — overlapped with t=0 b/g! ---
+    ; --- Issue ENTIRE 16-row x 4-col S_in tile load (16x b128) — overlapped with t=0 b/g ---
 %assign _r 0
 %rep 16
     R4_GLOBAL_LOAD_B128  (32 + _r*4), 1, 12, (_r * 512)
@@ -128,12 +131,12 @@ times (256 - 64) db 0
     R4_S_MOV_B32         47, R_IMM(0)               ; t = 0..3
 
 .tok_loop:
-    ; 1. Load b_raw, a_raw (overlapped with S_in loads on t=0!)
+    ; 1. Load b_raw, a_raw (overlapped with S_in loads on t=0)
     R4_S_LOAD_B32        27, 10, 0                  ; s27 = b_raw[hv]
     R4_S_LOAD_B32        28, 10, 128                ; s28 = a_raw[hv]
     R4_S_WAIT_KMCNT      0
 
-    ; Compute b (v6) and g (v5) while S_in loads are in flight on t=0!
+    ; Compute b (v6) and g (v5) while S_in loads are in flight on t=0
     R4_V_MOV_B32_E32     6, 27
     R4_V_MUL_F32_LIT     6, 0xBFB8AA3B, 6           ; -log2(e)
     R4_V_EXP_F32_E32     6, R_VSRC(6)
@@ -154,7 +157,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_LIT     5, 0x3FB8AA3B, 5           ; * log2(e)
     R4_V_EXP_F32_E32     5, R_VSRC(5)               ; v5 = g
 
-    ; Wait for ALL S_in loads to complete (safe against OOO L2-hit returns!)
+    ; Wait for ALL S_in loads to complete (safe against OOO L2-hit returns)
     R4_S_WAIT_LOADCNT    0
 
     ; Issue q[hk, 0..127], k[hk, 0..127], v[hv, tile*16..+15] loads now ->
@@ -179,7 +182,7 @@ times (256 - 64) db 0
     ; Wait for q, k, v loads
     R4_S_WAIT_LOADCNT    0
 
-    ; 2. L2-normalize q (v12..v15, scaled by 1/sqrt(128)) and k (v16..v19) via Wave32 DPP!
+    ; 2. L2-normalize q (v12..v15, scaled by 1/sqrt(128)) and k (v16..v19) via Wave32 DPP
     R4_V_MUL_F32_E32     7, R_VSRC(12), 12
     R4_V_FMAC_F32_E32    7, R_VSRC(13), 13
     R4_V_FMAC_F32_E32    7, R_VSRC(14), 14
@@ -206,7 +209,7 @@ times (256 - 64) db 0
     R4_V_DUAL_MUL_F32    18, R_VSRC(7), 18, 19, R_VSRC(7), 19
 
     ; 3. Pass A: kv_mem[0..3] (v24..v27) = sum_{r=0..15} S[r, 0..3] * k_norm[i]
-    ; Ping-pong k_i across v8 / v10 to hide DPP-to-FMAC latency.
+    ; Ping-pong k_i across v8 / v10 (DPP writes one while the FMAC reads the other).
     R4_V_MOV_B32_E32     24, R_IMM(0)
     R4_V_MOV_B32_E32     25, R_IMM(0)
     R4_V_MOV_B32_E32     26, R_IMM(0)
@@ -227,7 +230,7 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
-    ; Reduce kv_mem[0..3] across 8 lane_k values (ZERO LDS!)
+    ; Reduce kv_mem[0..3] across 8 lane_k values (zero LDS)
     REDUCE_8K_4V         24
 
     ; delta[0..3] = (v[0..3] - kv_mem[0..3]) * b -> v20..v23
@@ -239,7 +242,7 @@ times (256 - 64) db 0
     R4_V_DUAL_MUL_F32    22, R_VSRC(6), 22, 23, R_VSRC(6), 23
 
     ; 4. Pass B: S[r] += k_norm[i] * delta; store S_out[t] (b128); out += S[r] * q_norm[i]
-    ; Ping-pong k_i (v8/v10) and q_i (v9/v11) to hide DPP-to-FMAC latency.
+    ; Ping-pong k_i (v8/v10) and q_i (v9/v11) (DPP writes one while the FMAC reads the other).
     R4_V_MOV_B32_E32     24, R_IMM(0)
     R4_V_MOV_B32_E32     25, R_IMM(0)
     R4_V_MOV_B32_E32     26, R_IMM(0)
@@ -268,10 +271,10 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
-    ; Reduce out[0..3] across 8 lane_k values (ZERO LDS!)
+    ; Reduce out[0..3] across 8 lane_k values (zero LDS)
     REDUCE_8K_4V         24
 
-    ; Lanes 0..3 (lane_k == 0) write pre-norm out[t, hv, tile*16..+15] in-place over v!
+    ; Lanes 0..3 (lane_k == 0) write pre-norm out[t, hv, tile*16..+15] in-place over v
     R4_V_CMP_GT_U32_E32  R_IMM(4), 0                ; vcc = (4 > lane) -> lanes 0..3
     R4_S_AND_SAVEEXEC_B32 36, S_VCC_LO
     R4_GLOBAL_STORE_B128 3, 24, 34, 0

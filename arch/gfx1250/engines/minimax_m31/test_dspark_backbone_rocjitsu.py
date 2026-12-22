@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Mirage ROCjitsu tests for DSpark draft backbone kernels:
   - k_aux_capture_bf16 (FP32 -> BF16 RNE ring capture + seq_slot == -1 guard)
   - k_dspark_fc_bf16 (BF16 WMMA FC GEMM, contiguous & indirect row pointers)
@@ -233,7 +236,7 @@ def test_dspark_rope_ring_ctx_and_query():
         b_kr.write_array(np.full((ring_slots, n_kv, d), 0xDEAD, dtype=np.uint16))
         b_vr.write_array(np.full((ring_slots, n_kv, d), 0xDEAD, dtype=np.uint16))
 
-        # Mode 0: context KV ring update (pos 16 wraps to slot 0, overwriting pos 0!)
+        # Mode 0: context KV ring update (pos 16 wraps to slot 0, overwriting pos 0)
         ka0 = struct.pack(
             "<11Q6I",
             0, b_kr.va, b_vr.va, 0, b_ki.va, b_vi.va, 0, b_kw.va,

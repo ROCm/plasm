@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; df_host.inc - DFlash2 block drafter (gfx942) host side: load + enqueue.
 ; Build mode -DDRAFT_DF2 (make MTP_K=7 DF2=1; MTP_K=3 DF2=1 verifies only d0..d2 with B=4): main.asm includes this file
@@ -132,8 +135,8 @@ alignb 8
 g_df_w:         resq 1          ; VRAM blob (df_pack.py layout)
 g_df_st:        resq 1          ; VRAM state (DF_ST_*)
 %ifdef FP8
-g_df_w_mfma:    resq 1          ; 100% lossless MFMA_Q8_128 shadow repack of DFlash2 Q8_0 matrices (boot 0.25 ms)
-g_df_lm_w_fp8:  resq 1          ; 248K MFMA-packed FP8 E4M3FNUZ draft-only LM head (target g_output_w untouched BF16!)
+g_df_w_mfma:    resq 1          ; 100% lossless MFMA_Q8_128 shadow repack of DFlash2 Q8_0 matrices (built at boot)
+g_df_lm_w_fp8:  resq 1          ; 248K MFMA-packed FP8 E4M3FNUZ draft-only LM head (target g_output_w untouched BF16)
 g_df_lm_w_sc:   resq 1          ; per-128-K BF16 scales [248320][16]
 %endif
 g_df_off:       resq 68         ; blob offset table (host copy)
@@ -292,7 +295,7 @@ df_init:
     mov dword [r9+0x18],DF_V
     mov dword [r9+0x1C],Q4_N_EMBD
     ENQ DF_KS_REPACK_FP8, ((DF_V / 4) * 256), 256, 8192, 1
-    ; Allocate & GPU-repack all 33 DFlash2 Q8_0 matrices into 100% lossless MFMA_Q8_128 layout (0.256 ms!)
+    ; Allocate & GPU-repack all 33 DFlash2 Q8_0 matrices into 100% lossless MFMA_Q8_128 layout
     mov rdi,[df_stat+48]
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
@@ -431,7 +434,7 @@ df_enq_absorb:
     mov r13d,esi
     push rdx
 %ifdef FP8
-    ; 1-dispatch DFlash2 Turbo v3 absorb: fused TAPS f32->Q8_1 + fc_proj + norm + abs_kv + XCD-local KV ring!
+    ; 1-dispatch DFlash2 Turbo v3 absorb: fused TAPS f32->Q8_1 + fc_proj + norm + abs_kv + XCD-local KV ring
     ALLOC_KA r9
     DF_P  0x00, rbx+DF_ST_KR
     DF_P  0x08, rbx+DF_ST_VR
@@ -484,7 +487,7 @@ df_enq_draft:
     mov r14,rsi                 ; anchor ptr
     lea r13d,[rdi - 2048]       ; ring_begin (k_df_attn: max(0, .))
 %ifdef FP8
-    ; DFlash2 Turbo v3 15-dispatch 5-layer pipeline (fused anchor BF16 embed + XCC swizzle + full-VGPR W_gu prefetch!)
+    ; DFlash2 Turbo v3 15-dispatch 5-layer pipeline (fused anchor BF16 embed + XCC swizzle + full-VGPR W_gu prefetch)
     ; 1. Fused anchor BF16 embed + emb_norm + pre_attn_L0 (dyn + conv0 + qkv) -> DF_ST_QKV, DF_ST_DYN, DF_ST_H, DF_ST_X, DF_ST_XQ
     ALLOC_KA r9
     DF_P  0x00, rbx+DF_ST_QKV
@@ -576,7 +579,7 @@ df_enq_draft:
     ENQ DF_KS_DN_PRE_V2, (256 * 512), 512, 10240, 1
 %assign _i _i + 1
 %endrep
-    ; 3. 1-dispatch 248K FP8 E4M3FNUZ Draft LM Head + Fused Exact Top-16 (DF_ST_HP already computed by L=4 tm=2!)
+    ; 3. 1-dispatch 248K FP8 E4M3FNUZ Draft LM Head + Fused Exact Top-16 (DF_ST_HP already computed by L=4 tm=2)
     ALLOC_KA r9
     DF_P 0x00, rbx+DF_ST_TV
     DF_P 0x08, rbx+DF_ST_TI

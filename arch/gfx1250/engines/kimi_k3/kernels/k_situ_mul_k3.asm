@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; kimi_k3/kernels/k_situ_mul_k3.asm - gfx1250-strict Kimi K3 SituAndMul Activation
 ;
@@ -7,7 +10,7 @@
 ;   out[i] = situ_a * up_t
 ; where:
 ;   tanh(z)    = (1 - exp(-2z)) / (1 + exp(-2z)) = 1 - 2 / (1 + exp(2z))
-;              = 2 * sigmoid(2z) - 1  (numerically stable for all z!)
+;              = 2 * sigmoid(2z) - 1  (numerically stable for all z)
 ;   sigmoid(z) = 1 / (1 + exp2(-z * log2(e)))
 ;
 ; Kernarg (40B):

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; baremetal/efi/entry_smp_test.asm - Standalone 64-Core Bare-Metal UEFI SMP Test
 ;
@@ -79,12 +82,12 @@ efi_main:
     and rsp,~15
     sub rsp,8
 
-    ; 4. Calibrate TSC frequency (MHz) over 10 ms ACPI PM timer window
+    ; 4. Calibrate TSC frequency (MHz) over a 10-millisecond smp_delay_us window
     rdtsc
     shl rdx,32
     or rax,rdx
     mov r12,rax
-    mov edi,10000                   ; 10,000 us = 10 ms
+    mov edi,10000                   ; 10 milliseconds
     call smp_delay_us
     rdtsc
     shl rdx,32
@@ -189,7 +192,7 @@ efi_main:
     mov r13,rax
 
     say k_disp_bench
-    ; ns/dispatch = (ticks * 10000) / tsc_ticks_10ms  (since 10ms = 10,000,000 ns and /1000 iters => *10000)
+    ; ns/dispatch = (ticks * 10000) / tsc_ticks_10ms  (the window is ten million ns; /1000 iters => *10000)
     mov rax,r13
     mov rcx,10000
     mul rcx

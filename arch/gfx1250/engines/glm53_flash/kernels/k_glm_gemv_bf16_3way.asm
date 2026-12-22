@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; glm53_flash/kernels/k_glm_gemv_bf16_3way.asm - gfx1250-strict
 ;   Fused 2-Way / 3-Way High-BW 4-Row/Wave B128 BF16 GEMV
@@ -7,7 +10,7 @@
 ; Used for:
 ;   - KDA q_proj + k_proj + v_proj (3-way, N=4096, K=4096, x0=x1=x2=x_norm)
 ;   - KDA f_b + g_b                (2-way, N=4096, K=128,  x0=kda_fa, x1=kda_ga)
-; Eliminates 102 dispatches & barriers per token!
+; Eliminates 102 dispatches & barriers per token
 ;
 ; Kernarg (80B):
 ;   +0x00: u64 y0       +0x08: u64 x0       +0x10: u64 W0

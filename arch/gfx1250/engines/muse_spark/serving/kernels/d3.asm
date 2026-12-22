@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; D3 TP4 BF16 projection for 1..8 rows. One N16 tile per workgroup.
 ; D3_MODE: pre+router=0, QKVG=1, O=2, post=3. FP32 output only.
 ; D3_WIDE: 0=K64 TDM strips (144 B LDS stride), 1=K128 wide TDM strips (272 B LDS stride).
@@ -63,7 +66,7 @@ bits 64
 %else
     dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3
 %endif
-    dd (0xE00F0000 | (((%4) - 1) / 16))     ; +0x30: compute_pgm_rsrc1 (gfx1250 gran=16!)
+    dd (0xE00F0000 | (((%4) - 1) / 16))     ; +0x30: compute_pgm_rsrc1 (gfx1250 gran=16)
     dd (0x00000004 | (%6))                  ; +0x34: compute_pgm_rsrc2
     dw 0x0408                               ; +0x38: kernel_code_properties (kernarg+wave32)
     times 6 db 0                            ; +0x3A..+0x3F: reserved

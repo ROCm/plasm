@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """ci/check_comment_slop.py - flag comment slop in a diff.
 
 Two kinds of slop are flagged:
@@ -17,6 +20,7 @@ tools/check_comment_slop.py.
 Usage:
     python3 ci/check_comment_slop.py                            # staged diff
     python3 ci/check_comment_slop.py --from-ref origin/main     # what HEAD adds over main
+    python3 ci/check_comment_slop.py --all-files                # claims anywhere in the tree
 As a pre-push hook, pre-commit passes the pushed range in PRE_COMMIT_FROM_REF/PRE_COMMIT_TO_REF.
 """
 
@@ -38,6 +42,16 @@ MAX_BLOCK_LINES = 12
 # hand-written assembly is the reference a reader needs, so it gets a larger budget.
 MAX_HEADER_LINES = 40
 DENSITY_WARN_PCT = 50
+
+# Third-party sources kept verbatim; their comments are upstream's, not ours to rewrite.
+VENDORED_RE = re.compile(r"(^|/)opus_src/inc/")
+# A licence notice is legal text: it cannot be reworded ("substantial portions of the Software").
+LICENSE_RE = re.compile(
+    r"Permission is hereby granted|THE SOFTWARE IS PROVIDED|portions of the Software|copyright notice|"
+    r"SPDX-License-Identifier|Copyright\s*(?:\(C\)|©)|"
+    r"Licensed under the Apache",
+    re.IGNORECASE,
+)
 
 TEST_PATH_RE = re.compile(r"(^|/)tests?(/|_|\.)|(^|/)testing(/|_)|_tests?\.|(^|/)test_")
 # The same kernel ported to several arch/<gfx>/ trees carries the same header in each port.
@@ -110,7 +124,7 @@ CLAIM_RULES = [
         "hype",
         "state the fact plainly",
         re.compile(
-            r"(?i:\b(?:massive(?:ly)?|huge(?:ly)?|dramatic(?:ally)?|significant(?:ly)?|substantial(?:ly)?|"
+            r"(?i:\b(?:massive(?:ly)?|huge(?:ly)?(?![- ]pages?)|dramatic(?:ally)?|significant(?:ly)?(?!\s+(?:digits?|bits?|figures?))|substantial(?:ly)?|"
             r"blazing(?:ly)?|insanely|crucial(?:ly)?|game[- ]chang\w+|perfect(?:ly)?|seamless(?:ly)?|"
             r"elegant(?:ly)?|state[- ]of[- ]the[- ]art|best[- ]in[- ]class|world[- ]class)\b)"
             # emphasis by exclamation or by shouting a plain word
@@ -127,7 +141,7 @@ CLAIM_RULES = [
             r"(?:this|the)\s+(?:fix|patch|commit)\b|fix(?:es|ed)?\s+(?:the\s+|a\s+)?(?:bug|regression)|"
             r"replac(?:es|ed|ing)\s+(?:the\s+)?(?:old|previous|former|\d+\s?(?:x|×)\b)|"
             r"(?:the\s+)?(?:old|previous|former)\s+(?:code|path|version|kernel|approach|implementation)|"
-            r"(?:before|after)\s+this\s+(?:change|pr|patch|commit))\b",
+            r"(?:before|after)\s+this\s+(?:change|pr|patch|commit)|fix(?:es|ed)?\b[^.;]{0,30}\bbug)\b",
             re.IGNORECASE,
         ),
     ),
@@ -135,7 +149,7 @@ CLAIM_RULES = [
 
 # A claim that points at its evidence is not slop: the reader can go and check it.
 CITATION_RE = re.compile(
-    r"\bsee\s+\S|https?://|\b(?:PR|pull|issue)\s*#?\d+|(?<![\w&])#\d{1,6}\b|§|"
+    r"\bsee\s+\S|https?://|\b(?:PR|pull|issue)\s*#?\d+|\(#\d{1,6}\)|§|"
     r"\b(?:section|table|figure)\s+\d|\bISA\b[^.;]{0,30}\d+\.\d+",
     re.IGNORECASE,
 )
@@ -148,6 +162,16 @@ class Block:
     lines: list = field(default_factory=list)
     trailing: bool = False  # a comment after code on the same line
     header: bool = False  # the first comment of a file the diff creates
+    removed: list = field(default_factory=list)  # lines the same hunk removed
+
+    @property
+    def edited(self):
+        """A rewording of a comment the hunk removed, no longer than it: the shape it has (its size,
+        a concept it repeats elsewhere) was already there, so only its claims are this change's."""
+        if self.trailing or len(self.lines) > len(self.removed):
+            return False
+        old = Block(self.path, 0, self.removed).terms
+        return 2 * len(self.terms & old) >= len(self.terms)
 
     @property
     def text(self):
@@ -389,13 +413,14 @@ HUNK_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 def added_lines(diff):
-    """Yield (path, lineno, text, new_file) for every added line.
+    """Yield (path, lineno, text, new_file, removed) for every added line; `removed` holds the lines
+    its hunk removed so far (a unified diff lists a hunk's removals before its additions).
 
     The @@ header declares how many lines the hunk body holds, and exactly that many are
     consumed: telling body from header by prefix cannot be correct, since an added `++i;`
     arrives as `+++i;` and a removed `-- x` as `--- x`.
     """
-    path, new_file, lineno, old_left, new_left = None, False, 0, 0, 0
+    path, new_file, lineno, old_left, new_left, removed = None, False, 0, 0, 0, []
     for raw in diff.splitlines():
         # A bare @@ or `diff --git` can only be a header; resyncing on one confines a hunk whose
         # counts do not match its body to that hunk.
@@ -412,15 +437,17 @@ def added_lines(diff):
                 old_left = int(m.group(1) or 1)
                 lineno = int(m.group(2))
                 new_left = int(m.group(3) or 1)
+                removed = []
             continue
         if raw.startswith("\\"):  # "\ No newline at end of file"
             continue
         if raw.startswith("+"):
             if path:
-                yield path, lineno, raw[1:], new_file
+                yield path, lineno, raw[1:], new_file, removed
             lineno += 1
             new_left -= 1
         elif raw.startswith("-"):
+            removed.append(raw[1:])
             old_left -= 1
         else:
             lineno += 1
@@ -432,17 +459,17 @@ def collect(diff):
     """Group added full-line comments into contiguous blocks; trailing comments become one-line
     blocks of their own. Returns (blocks, number of added code lines)."""
     by_file = {}
-    for path, lineno, text, new_file in added_lines(diff):
-        if dialect_of(path):
-            by_file.setdefault(path, []).append((lineno, text, new_file))
+    for path, lineno, text, new_file, removed in added_lines(diff):
+        if dialect_of(path) and not VENDORED_RE.search(path):
+            by_file.setdefault(path, []).append((lineno, text, new_file, removed))
 
     blocks, code = [], 0
     for path, rows in by_file.items():
         dialect = dialect_of(path)
         if dialect == "inc":
-            dialect = inc_dialect([t for _, t, _ in rows])
+            dialect = inc_dialect([r[1] for r in rows])
         current, in_block, expected, seen_comment = None, False, None, False
-        for lineno, text, new_file in rows:
+        for lineno, text, new_file, removed in rows:
             # Whether a line sits inside /* */ depends on the lines before it, which is only
             # known across contiguous added lines; over a gap the comment may have closed.
             if expected != lineno:
@@ -457,7 +484,7 @@ def collect(diff):
                     current.lines.append(stripped)
                 else:
                     header = new_file and not seen_comment and lineno <= 3
-                    current = Block(path, lineno, [stripped], header=header)
+                    current = Block(path, lineno, [stripped], header=header, removed=removed)
                     blocks.append(current)
                 seen_comment = True
                 continue
@@ -477,7 +504,7 @@ def find_claims(block):
     """[(category, advice, line, matched text)] for every claim rule the block trips, once per
     rule. A block that cites its evidence makes no unsupported claims."""
     text = block.text
-    if CITATION_RE.search(text):
+    if CITATION_RE.search(text) or LICENSE_RE.search(text):
         return []
     found = []
     for category, advice, pattern in CLAIM_RULES:
@@ -499,6 +526,8 @@ def find_duplicates(blocks):
         # A family of new kernels shares its file headers' vocabulary (engine, layout, grid).
         if not b.trailing
         and not b.header
+        and not b.edited
+        and not LICENSE_RE.search(b.text)
         and len(b.terms) >= SHARED_TERMS_THRESHOLD
         and not TEST_PATH_RE.search(b.path)
         and not re.search(r"\bsee\s+\S", b.text, re.IGNORECASE)
@@ -540,22 +569,26 @@ def resolve_base(from_ref, to_ref):
     return best
 
 
-def check(diff, out=None):
-    """Print the findings for a diff; return the number of problems."""
+def check(diff, out=None, shape=True):
+    """Print the findings for a diff; return the number of problems.
+
+    `shape` checks how a change adds comments (repeats, block size, density); over a whole tree
+    every file restates its own context, so --all-files runs the claim rules only.
+    """
     out = out or sys.stdout
     blocks, code = collect(diff)
     problems = 0
 
-    for group, shared in find_duplicates(blocks):
+    for group, shared in find_duplicates(blocks) if shape else ():
         problems += 1
         print(f"This concept is explained at {len(group)} sites ({', '.join(shared[:5])}):", file=out)
         for b in group:
             print(f"    {b.path}:{b.line}: {b.text[:70]}", file=out)
         print("    Explain it once, where the surprising thing happens; point at that site from the others.", file=out)
 
-    for b in blocks:
+    for b in blocks if shape else ():
         limit = MAX_HEADER_LINES if b.header else MAX_BLOCK_LINES
-        if len(b.lines) > limit:
+        if len(b.lines) > limit and not b.edited:
             problems += 1
             print(f"{b.path}:{b.line}: {len(b.lines)}-line comment block (limit {limit}).", file=out)
             print("    Design notes belong in the PR description or docs/, not the source.", file=out)
@@ -566,8 +599,8 @@ def check(diff, out=None):
             print(f'{b.path}:{line}: {category}: "{snippet[:60]}"', file=out)
             print(f"    {advice}.", file=out)
 
-    comment_lines = sum(len(b.lines) for b in blocks if not b.trailing)
-    if code and comment_lines:
+    comment_lines = sum(len(b.lines) for b in blocks if not b.trailing and not b.edited)
+    if shape and code and comment_lines:
         density = comment_lines * 100 // (comment_lines + code)
         if density > DENSITY_WARN_PCT:
             print(f"note: {comment_lines} added comment lines to {code} of code ({density}%).", file=out)
@@ -585,6 +618,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--from-ref", help="diff what --to-ref adds over its merge-base with this ref")
     p.add_argument("--to-ref", default="HEAD")
+    p.add_argument("--all-files", action="store_true", help="check the claims in every file of --to-ref")
     p.add_argument("filenames", nargs="*", help="ignored; pre-commit passes these")
     args = p.parse_args(argv)
 
@@ -593,14 +627,17 @@ def main(argv=None):
     to_ref = os.environ.get("PRE_COMMIT_TO_REF") or args.to_ref
     diff_opts = ["--no-color", "--no-ext-diff", "--find-renames", "--unified=0"]
     try:
-        if from_ref:
+        if args.all_files:
+            empty_tree = git("hash-object", "-t", "tree", "/dev/null").strip()
+            diff = git("diff", *diff_opts, empty_tree, to_ref)
+        elif from_ref:
             diff = git("diff", *diff_opts, resolve_base(from_ref, to_ref), to_ref)
         else:
             diff = git("diff", "--cached", *diff_opts)
     except GitError as e:
         print(f"check_comment_slop: {e}", file=sys.stderr)
         return 2
-    return 1 if check(diff) else 0
+    return 1 if check(diff, shape=not args.all_files) else 0
 
 
 if __name__ == "__main__":

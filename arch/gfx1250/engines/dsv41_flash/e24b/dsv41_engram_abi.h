@@ -1,16 +1,17 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * ============================================================================
  * arch/gfx1250/engines/dsv41_flash/e24b/dsv41_engram_abi.h
  * DeepSeek-V4.1-Flash E2-4b Engram (Layers 1 & 14) Host Hasher, Speculative
  * history[3] Planner, GPU UVA/Pinned Gather & Fused Signed-Sqrt Sigmoid Gate ABI
  *
- * Covers 2 gfx1250 Plasm kernels (wave32, ZERO conv1d):
+ * Covers 2 gfx1250 Plasm kernels (wave32, zero conv1d):
  *   1. k_dsv41_engram_gather (grid_x = M * 24, block_x = 64, LDS = 0 B)
  *        Gathers [M, 24] rows from single-copy host-pinned UVA (or VRAM)
  *        MXFP8 Engram table [N_emb, 256] E4M3 + [N_emb, 8] UE8M0 into
  *        out_x [M, 6144] E4M3 + out_xs [M, 192] UE8M0.
  *        Dead/OOB row_id (< 0 or >= total_rows) emits 0x00 data + 127 scale
- *        without dereferencing the table (NEVER 0xFF).
+ *        without dereferencing the table (never 0xFF).
  *   2. k_dsv41_engram_gate   (grid_x = M * 4, block_x = 256, LDS = 96 B)
  *        Fused RMS-normalized dot product + signed-sqrt sigmoid gate + residual
  *        update: s_out[m, k, d] = bf16(s_in[m, k, d] + gate[m, k] * val[m, d]).
@@ -104,7 +105,7 @@ DSV41_ENGRAM_STATIC_ASSERT(offsetof(Dsv41EngramSpec, mult) == 384, engram_spec_m
 DSV41_ENGRAM_STATIC_ASSERT(offsetof(Dsv41EngramSpec, total_rows) == 416, engram_spec_total_rows_off);
 DSV41_ENGRAM_STATIC_ASSERT(offsetof(Dsv41EngramSpec, pad_id) == 428, engram_spec_pad_id_off);
 
-/* ---- Per-Request Speculative Lookback State (zero GPU state!) ---- */
+/* ---- Per-Request Speculative Lookback State (no GPU state) ---- */
 typedef struct Dsv41EngramState {
     int32_t  history[3];    /* chronological [t_{pos-3}, t_{pos-2}, t_{pos-1}]; {-1,-1,-1} at pos=0 */
     int32_t  _pad;

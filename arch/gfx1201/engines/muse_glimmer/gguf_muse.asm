@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/gguf_muse.asm
 ; Zero-Libc GGUF v3 Loader + Contiguous VRAM Upload + Host Embedding Dequant
@@ -389,7 +392,7 @@ muse_load_model:
     add rax,[file_base]
     mov [data_base],rax
 
-    ; Find token_embd.weight -> keep host mmap AND include in contiguous GPU VRAM upload!
+    ; Find token_embd.weight -> keep host mmap AND include in contiguous GPU VRAM upload
     lea rdi,[t_tok_embd]
     call gg_find_tensor_req
     mov rbx,[rax+GGTensor.offset]
@@ -504,7 +507,7 @@ muse_load_model:
     mov [rbp+%2],rax
 %endmacro
 
-    ; attn_q, attn_k, attn_v, attn_gate: verify exact contiguity!
+    ; attn_q, attn_k, attn_v, attn_gate: verify exact contiguity
     mov edi,ebx
     lea rsi,[s_attn_q]
     call build_blk_name
@@ -542,7 +545,7 @@ muse_load_model:
     cmp rdx,rcx
     jne .bad_contig
 
-    ; ffn_gate, ffn_up: verify exact contiguity!
+    ; ffn_gate, ffn_up: verify exact contiguity
     mov edi,ebx
     lea rsi,[s_ffn_gate]
     call build_blk_name

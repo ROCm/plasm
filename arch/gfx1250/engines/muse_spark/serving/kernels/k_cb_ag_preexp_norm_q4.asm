@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_ag_preexp_norm_q4.asm
 ; Fused 8-GPU BF16 AllGather (preexp_local [M, 512]/GPU)
@@ -12,8 +15,8 @@
 ; chunk 0: d_local = l * 8 .. l * 8 + 7 (256 elems = 8 groups of 32)
 ; chunk 1: d_local = 256 + l * 8 .. + 7 (256 elems = 8 groups of 32)
 ; - Every 4 consecutive lanes (4g .. 4g+3) own 32 consecutive elements =
-; 1 exact OCP MXFP4 block! 2-step ds_bpermute XOR (xor 1, xor 2) finds
-; block max_abs with ZERO LDS and ZERO barriers!
+; 1 exact OCP MXFP4 block 2-step ds_bpermute XOR (xor 1, xor 2) finds
+; block max_abs with zero LDS and zero barriers
 ;
 ; Kernarg (112B):
 ; +0x00..+0x3F: u64 p2p_in[0..7] (bf16[M, 512] per peer)
@@ -65,7 +68,7 @@ bits 64
     R4_V_AND_B32_E32     44, 33, 44                 ; |scaled|
     R4_V_MOV_B32_E32     45, R_IMM(0)               ; mag = 0
     R4_V_CMP_LT_F32_E32  34, 44                     ; > 0.25f
-    R4_V_CNDMASK_B32_E32 45, R_VSRC(45), 40         ; 1 (Wait: use lit? No, s34..s40 hold thresholds!)
+    R4_V_CNDMASK_B32_E32 45, R_VSRC(45), 40         ; 1 (Wait: use lit? No, s34..s40 hold thresholds)
 %endmacro
 
 GFX1250_KERNEL_DESC 256, 112, 32, 48, 0, 0x80
@@ -282,7 +285,7 @@ times (256 - 64) db 0
     %assign _k _k + 1
     %endrep
 
-    ; Store 4 bytes of FP4 nibbles (coalesced 128B transaction!)
+    ; Store 4 bytes of FP4 nibbles (coalesced 128B transaction)
     R4_GLOBAL_STORE_B32  3, 14, 8, (_c * 128)
 
     ; Lane (l & 3) == 0 stores 1 byte E8M0 scale

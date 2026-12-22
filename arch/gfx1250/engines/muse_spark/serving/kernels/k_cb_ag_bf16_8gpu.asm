@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/kernels/k_cb_ag_bf16_8gpu.asm
 ; Row-Strided 8-GPU XGMI P2P BF16 AllGather (64 threads/WG = 512 BF16s = 1024 B)
 ;
 ; Gathers p2p_in[0..7] (each bf16[M, 512]) -> dst_out (bf16[M, 4096])
-; using B128 loads + B128 stores!
+; using B128 loads + B128 stores
 ;
 ; Kernarg (96B):
 ; +0x00..+0x3F: u64 p2p_in[0..7] (bf16[M, 512])

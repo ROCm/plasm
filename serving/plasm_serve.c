@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/plasm_serve.c
  *
@@ -221,9 +224,9 @@ typedef struct __attribute__((packed)) {
 
 /* --- JSON Object FSM Grammar (Deterministic Byte-Level DFA) ---
  * Produces strictly valid JSON objects: {"ok":1,"engine":"plasm"}
- * Every step builds a real u32[SERVE_V_WORDS] bitmask where ONLY the
+ * Every step builds a real u32[SERVE_V_WORDS] bitmask where only the
  * grammatically valid next ASCII tokens have bit=1, and k_lmhead_reduce_softcap_argmax_fsm
- * selects the top-scoring allowed token in hardware!
+ * selects the top-scoring allowed token in hardware
  */
 typedef enum {
     FSM_NONE = 0,
@@ -461,7 +464,7 @@ static size_t extract_prompt_text(const char *body, int is_chat, char *dst, size
 }
 
 /* Deterministic byte-level tokenizer (so identical prefixes map 1:1 to identical
- * 16-token RadixAttention pages!). Minimum 16 tokens if non-empty. */
+ * 16-token RadixAttention pages). Minimum 16 tokens if non-empty. */
 static uint32_t tokenize_prompt(const char *text, uint32_t *out_toks, uint32_t max_toks) {
     size_t len = strlen(text);
     uint32_t n = 0;
@@ -715,7 +718,7 @@ static void read_conn_data(PlasmServer *srv, int idx) {
 }
 
 /* Deterministic synthetic logits for a decode step (high-scoring ASCII chars + noise
- * so unconstrained produces readable text and FSM-masked produces strictly valid JSON!) */
+ * so unconstrained produces readable text and FSM-masked produces strictly valid JSON) */
 static void fill_step_logits(float *sk0, float *sk1, uint32_t b, uint32_t B,
                              uint64_t req_id, uint32_t step, int is_fsm_json) {
     const char *free_msg = "Plasm zero-libc serving OK! ";
@@ -729,8 +732,8 @@ static void fill_step_logits(float *sk0, float *sk1, uint32_t b, uint32_t B,
             base = 12.0f;
         }
         if (is_fsm_json) {
-            /* Give non-JSON characters huge logits (20.0f) to PROVE the GPU FSM
-             * bitmask actively suppresses them to -inf! */
+            /* Give some non-JSON characters the highest logits, so the output shows
+             * whether the GPU FSM bitmask suppresses them to -inf */
             if (v == (uint32_t)'!' || v == (uint32_t)'?' || v == (uint32_t)'@') base = 25.0f;
             if (v == (uint32_t)(unsigned char)json_hint[step % 8u]) base = 8.0f;
         }

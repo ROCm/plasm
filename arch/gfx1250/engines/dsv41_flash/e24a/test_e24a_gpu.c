@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * ============================================================================
  * arch/gfx1250/engines/dsv41_flash/e24a/test_e24a_gpu.c
  * 1-GPU Validation & Microbenchmark Harness for DeepSeek-V4.1-Flash E2-4a
@@ -16,7 +17,7 @@
  *
  * Safety discipline:
  *   - Default mode is --dry: audits all 6 kernel descriptors, parses every
- *     fixture, enforces ZERO 0xFF E8M0 scale bytes, checks exact alignment
+ *     fixture, enforces zero 0xFF E8M0 scale bytes, checks exact alignment
  *     contracts (rot >=8B, fp8 >=16B, scale >=4B, latent_bf16 >=32B), builds
  *     virtual kernarg structs & 4 KiB guard bounds, and exits 0 with
  *     E24A_DRY_OK WITHOUT ever opening /dev/kfd.
@@ -439,7 +440,7 @@ static int parse_and_audit_case(const char *path, E24aCase *c) {
         return 0;
     }
 
-    /* Audit expected section sizes, ZERO 0xFF active scales, grid_x, and alignments */
+    /* Audit expected section sizes, no 0xFF active scales, grid_x, and alignments */
     uint32_t wgs = 0;
     switch (h->kind) {
     case E24A_K_DUAL_QKV_PREP: {

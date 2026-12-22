@@ -1,10 +1,13 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4-dflash2/kernels/k_head_verify_topk16_q4_0_b7.asm - RDNA4 (gfx1201)
 ; Exact Q4_0 Candidate Row Verifier + Exact Top-16 Extractor (B=7 draft slots)
 ;
 ; Pairs with k_head_screen_2bit_b8 + k_head_pick_top4x64 (256 candidates/tok)
-; to replace full 286 MB Q4_0 draft LM head (783 us) with 2-bit screen +
-; 256-row exact Q4_0 Top-16 (~435 us total -> -350 us/step)!
+; in place of the full 286 MB Q4_0 draft LM head: 2-bit screen +
+; 256-row exact Q4_0 Top-16
 ;
 ; Grid: 7 WGs (1 per draft slot t=0..6), block_x = 64 (2 Wave32s),
 ;       32 VGPRs, 2304 B LDS:
@@ -219,7 +222,7 @@ times (256 - 64) db 0
     R4_V_CNDMASK_B32_E32 8, R_VSRC(8), 7
     R4_V_CNDMASK_B32_E32 9, R_VSRC(9), 23
 
-    ; Wave32 argmax reduction (5 bpermute steps, ZERO barriers!)
+    ; Wave32 argmax reduction (5 bpermute steps, zero barriers)
     WAVE32_ARGMAX_STEP   64
     WAVE32_ARGMAX_STEP   32
     WAVE32_ARGMAX_STEP   16

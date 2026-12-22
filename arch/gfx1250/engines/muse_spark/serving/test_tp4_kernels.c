@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 #define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
@@ -301,7 +304,7 @@ static int test_df_gqa(void) {
         Kb[i] = f32_to_bf16_rne(cosf((float)i * 0.023f) * 0.5f);
         Vb[i] = f32_to_bf16_rne(sinf((float)i * 0.017f) * 0.5f);
     }
-    /* Include >65535 seq_pos (123456) to verify 64-bit req_base_pos ring wrapping! */
+    /* Include >65535 seq_pos (123456) to verify 64-bit req_base_pos ring wrapping */
     uint32_t rbegin[4] = {0, 0, 0, 123456 - 65};
     uint32_t rend[4]   = {20, 48, 0, 123456};
     for (uint32_t r = 0; r < c_act; r++) {
@@ -793,7 +796,7 @@ static int test_lamport_all(void) {
         int errs = 0;
         for (int g = 1; g < NG; g++)
             if (memcmp(dst[0], dst[g], M * 4096 * 2) != 0) errs++;
-        /* Check across 4 GPUs: each token has exactly 8 local hits total across g=0..3! */
+        /* Check across 4 GPUs: each token has exactly 8 local hits total across g=0..3 */
         for (uint32_t m = 0; m < M; m++) {
             int loc_cnt = 0;
             for (int g = 0; g < NG; g++) {
@@ -923,7 +926,7 @@ static int test_lamport_all(void) {
             uint64_t *ka = alloc_ka(g, 128);
             ka[0] = (uint64_t)p2p_a[g]; ka[1] = (uint64_t)extra1[g]; ka[2] = (uint64_t)extra2[g];
             ((uint32_t *)ka)[6] = M64; ((uint32_t *)ka)[7] = N8K; ((uint32_t *)ka)[8] = K;
-            ((uint32_t *)ka)[9] = 1; ((uint32_t *)ka)[10] = 2; /* flags=2 fused RS push! */
+            ((uint32_t *)ka)[9] = 1; ((uint32_t *)ka)[10] = 2; /* flags=2 fused RS push */
             for (int p = 0; p < NG; p++) ka[6 + p] = (uint64_t)rs_in[p];
             ((uint32_t *)ka)[28] = g; ((uint32_t *)ka)[29] = slot;
             kfd_mgpu_enqueue(g, k_gemm64[g], ka, (1u << 13), 64, 27648);
@@ -1047,12 +1050,12 @@ static int test_fp8_gqa_fused(void) {
     *(uint32_t *)(kam + 0x24) = 1;
     kfd_mgpu_enqueue(0, k_mrg[0], kam, M * q_h * 32, 32, 0);
 
-    // 2. Fused single-split (n_splits=0 -> direct out_bf16 with gate in ml_part slot!)
+    // 2. Fused single-split (n_splits=0 -> direct out_bf16 with gate in ml_part slot)
     uint8_t *ka2 = (uint8_t *)alloc_ka(0, 112);
     memcpy(ka2, ka1, 112);
     *(uint64_t *)(ka2 + 0x00) = (uint64_t)out_fus;
     *(uint64_t *)(ka2 + 0x20) = (uint64_t)gate;
-    *(uint32_t *)(ka2 + 0x44) = 0; // fused!
+    *(uint32_t *)(ka2 + 0x44) = 0; // fused
     kfd_mgpu_enqueue(0, k_gqa[0], ka2, n_tiles * kv_h * 256, 256, 17408);
     kfd_mgpu_sync_all();
 
@@ -1080,7 +1083,7 @@ static int test_moe_dn_m32_m16spec(void) {
     void *k_dn[NG];
     load_kern_4("k_cb_moe_dn_mxfp4_m32_persist.bin", k_dn);
 
-    // 4 active slots with valid_rows = 7, 16 (M16 fast path!) and 17, 32 (M32 path!)
+    // 4 active slots with valid_rows = 7, 16 (M16 fast path) and 17, 32 (M32 path)
     const uint32_t n_act = 4, M = 32, N = 4096, K = 4096;
     const uint32_t a_slot_b  = M * (K / 2);
     const uint32_t as_slot_b = M * (K / 32);
@@ -1106,7 +1109,7 @@ static int test_moe_dn_m32_m16spec(void) {
     for (uint32_t s = 0; s < 4; s++) {
         uint32_t e = s & 1;
         eloc_var[s]  = e | (vrs[s] << 8);
-        eloc_full[s] = e | (32u << 8); // forces M32 path for reference comparison!
+        eloc_full[s] = e | (32u << 8); // forces M32 path for reference comparison
     }
     nact_v[0] = n_act;
     memset(C_m16, 0, (size_t)n_act * M * N * 4);
@@ -1165,7 +1168,7 @@ static int test_lamp_ar1hop(void) {
     load_kern_4("k_cb_lamp_ar1hop_8k_f32.bin", k_ar_f32);
     load_kern_4("k_cb_lamp_ar1hop_attn_tail_bf16.bin", k_ar_tail);
 
-    const uint32_t M = 64; // max 1-hop M!
+    const uint32_t M = 64; // max 1-hop M
     void *rs_in[NG], *p2p_a[NG], *out_f32[NG], *xhid[NG], *xbf16[NG], *w1[NG], *w2[NG];
     for (int g = 0; g < NG; g++) {
         rs_in[g]   = kfd_mgpu_alloc_vram_p2p(g, 192ULL << 20);
@@ -1192,7 +1195,7 @@ static int test_lamp_ar1hop(void) {
             for (uint32_t m = 0; m < M; m++)
                 for (uint32_t c = 0; c < 8192; c++) {
                     uint16_t v = f32_to_bf16_rne(0.25f * (float)(g + 1) + 0.01f * sinf((float)(m * 13 + c)));
-                    if ((m + c) % 97 == 0) v = 0x8000u; // test -0.0 sanitization!
+                    if ((m + c) % 97 == 0) v = 0x8000u; // test -0.0 sanitization
                     in[m * 8192 + c] = v;
                 }
         }
@@ -1233,7 +1236,7 @@ static int test_lamp_ar1hop(void) {
                 if (e > 1e-5f) errs++;
             }
         }
-        // Verify EVERY byte written to rs_in[g][slot][p][0..M*16384) was self-cleared back to 0x80008000!
+        // Verify EVERY byte written to rs_in[g][slot][p][0..M*16384) was self-cleared back to 0x80008000
         for (int g = 0; g < NG; g++) {
             uint8_t *base = (uint8_t *)rs_in[g] + slot;
             for (int p = 0; p < NG; p++) {
@@ -1309,7 +1312,7 @@ static int test_lamp_ar1hop(void) {
             for (uint32_t c = 0; c < 8192; c++) {
                 float s = 0.0f;
                 for (int p = 0; p < NG; p++) s += bf16_to_f32(bf16_san(((uint16_t *)p2p_a[p])[m * 8192 + c]));
-                y[c] = s; // 1-hop reduces directly in F32 (no intermediate BF16 quantization!)
+                y[c] = s; // 1-hop reduces directly in F32 (no intermediate BF16 quantization)
                 ssq += y[c] * y[c];
             }
             float irms = 1.0f / sqrtf(ssq / 8192.0f + 1e-8f);
@@ -1550,8 +1553,8 @@ static int test_wave7_kernels(int only) {
             Wu[i] = (uint8_t)(((i * 43) & 0x77) | 0x13);
         }
         for (size_t i = 0; i < (size_t)N * (K / 32); i++) { Wgs[i] = 127; Wus[i] = 127; }
-        el1[0] = 0u | (1u << 8); /* valid_rows = 1 -> singleton fast path! */
-        el2[0] = 0u | (2u << 8); /* valid_rows = 2 -> standard LDS path! */
+        el1[0] = 0u | (1u << 8); /* valid_rows = 1 -> singleton fast path */
+        el2[0] = 0u | (2u << 8); /* valid_rows = 2 -> standard LDS path */
         meta[0] = 1;
         memset(out1, 0, (size_t)M * (N / 2)); memset(sc1, 0, (size_t)M * (N / 32));
         memset(out2, 0, (size_t)M * (N / 2)); memset(sc2, 0, (size_t)M * (N / 32));
@@ -2017,7 +2020,7 @@ static int test_wave7_kernels(int only) {
                 }
             for (int si = 0; si < 4; si++) {
                 uint32_t sk = sks[si];
-                /* Run 2 back-to-back iterations (F32 then BF16) WITHOUT clearing tdone! */
+                /* Run 2 back-to-back iterations (F32 then BF16) WITHOUT clearing tdone */
                 for (int flg = 0; flg < 2; flg++) {
                     reset_ka();
                     uint8_t *ka = (uint8_t *)alloc_ka(0, 64);
@@ -2076,7 +2079,7 @@ static int test_wave7_kernels(int only) {
         for (uint32_t i = 0; i < N; i++) scB[i] = 0.03f + 0.001f * (float)(i & 15);
         __sync_synchronize();
 
-        /* Baseline sk=1 -> C1 (keep immutable host template outside reset_ka arena!) */
+        /* Baseline sk=1 -> C1 (keep immutable host template outside reset_ka arena) */
         uint8_t ka_tmpl[80];
         memset(ka_tmpl, 0, sizeof(ka_tmpl));
         *(uint64_t *)(ka_tmpl + 0x00) = (uint64_t)C1; *(uint64_t *)(ka_tmpl + 0x08) = (uint64_t)A; *(uint64_t *)(ka_tmpl + 0x10) = (uint64_t)B;
@@ -2566,7 +2569,7 @@ static int test_wave7_kernels(int only) {
             uint32_t rs_off = sl << 26;
             for (int g = 0; g < NG; g++) {
                 for (size_t i = 0; i < (size_t)M * H8; i++) {
-                    if ((i & 31) == 0) loc[g][i] = 0x8000u; /* -0.0 sentinel stress test! */
+                    if ((i & 31) == 0) loc[g][i] = 0x8000u; /* -0.0 sentinel stress test */
                     else loc[g][i] = f32_to_bf16_rne(0.2f * sinf((float)(i + g * 29 + ci * 7) * 0.005f));
                 }
             }
@@ -2870,7 +2873,7 @@ static int test_wave7_kernels(int only) {
         *(uint32_t *)(ka1 + 0x5C) = 0; *(uint64_t *)(ka1 + 0x60) = (uint64_t)meta;
         *(uint64_t *)(ka1 + 0x68) = 0;
 
-        /* Direct Indirect-Gather GU (no gather kernel!) */
+        /* Direct Indirect-Gather GU (no gather kernel) */
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
         memcpy(ka2, ka1, 128);
         *(uint64_t *)(ka2 + 0x00) = (uint64_t)out2;  *(uint64_t *)(ka2 + 0x08) = (uint64_t)sc2;

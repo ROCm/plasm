@@ -1,9 +1,12 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_m2.inc - M2-AMD Direct MEC HQD + 2 GiB GPUVM + k_smoke
 ;
 ; Upgraded for M3-AMD multi-dispatch LLM inference:
 ;   - 64 KiB PM4 compute ring (16,384 dwords) with TYPE-3 NOP wrap-pad guard
-;   - 2 GiB contiguous flat VRAM GPUVM (PDB2->PDB1->2xPDB0 2 MiB huge pages)
+;   - 2 GiB contiguous flat VRAM GPUVM (PDB2->PDB1->2xPDB0 2 MiB pages)
 ;     at VA 0x2000_0200_0000 .. 0x2000_7FFF_FFFF (CPU = BAR0 + (VA - 0x2000_0000_0000))
 ;   - Batched PM4 dispatch helpers (amd_m2_emit_acquire, amd_m2_queue_dispatch,
 ;     amd_m2_fence_kick_wait) for single-kick full-token LLM execution
@@ -98,7 +101,7 @@
 %define M2_VRAM_CODE_OFF            0x01060000  ; 4 KiB k_smoke shader code
 %define M2_VRAM_KERNARG_OFF         0x01061000  ; 4 KiB k_smoke kernarg
 %define M2_VRAM_OUT_OFF             0x01062000  ; 4 KiB k_smoke output
-%define M2_VRAM_PTB_POOL_OFF        0x01100000  ; 768 x 4 KiB PTBs (3 MiB -> maps 1.5 GiB VRAM!)
+%define M2_VRAM_PTB_POOL_OFF        0x01100000  ; 768 x 4 KiB PTBs (3 MiB -> maps 1.5 GiB VRAM)
 
 %define M2_RING_SIZE                262144      ; 256 KiB = 65,536 dwords (QUEUE_SIZE = 15)
 %define M2_RING_DWORDS              (M2_RING_SIZE / 4)
@@ -110,7 +113,7 @@
 %define M2_VA_CODE                  0x0000200000000000
 %define M2_VA_KERNARG               0x0000200000001000
 %define M2_VA_OUT                   0x0000200000002000
-%define M3_AMD_VRAM_VA_START        0x0000200002000000  ; 2 GiB flat huge-page VRAM arena!
+%define M3_AMD_VRAM_VA_START        0x0000200002000000  ; 2 GiB flat 2 MiB-page VRAM arena
 
 ; PM4 SH_REG offsets relative to PACKET3_SET_SH_REG_START (0x2C00, GC base0 = 0x1260)
 %define SH_COMPUTE_START_X          0x0204
@@ -442,7 +445,7 @@ amd_m2_queue_dispatch:
     ret
 
 ; amd_m2_fence_kick_wait(edi = timeout_ms) -> eax (1=ok, 0=timeout)
-; Increments amd_m2_fence_seq, appends RELEASE_MEM, kicks ring, polls fence!
+; Increments amd_m2_fence_seq, appends RELEASE_MEM, kicks ring, polls fence
 amd_m2_fence_kick_wait:
     push rbx
     push r12
@@ -847,10 +850,10 @@ amd_m2_activate_hqd:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_m2_setup_compute_gpuvm() - 4-Level GFXHUB GPUVM with 2 GiB VRAM Huge Pages
+; amd_m2_setup_compute_gpuvm() - 4-Level GFXHUB GPUVM with 2 GiB VRAM in 2 MiB Pages
 ;   - VA 0x2000_0000_0000..+0x2FFF: 4 KiB leaves for k_smoke (PTB[0..2])
-;   - VA 0x2000_0200_0000..0x2000_7FFF_FFFF: 1,008 x 2 MiB VRAM huge pages
-;     mapping 0-based VRAM offsets 0x0200_0000 .. 0x7FFF_FFFF directly!
+;   - VA 0x2000_0200_0000..0x2000_7FFF_FFFF: 1,008 x 2 MiB VRAM pages
+;     mapping 0-based VRAM offsets 0x0200_0000 .. 0x7FFF_FFFF directly
 ; ----------------------------------------------------------------------------
 amd_m2_setup_compute_gpuvm:
     push rbx
@@ -912,11 +915,11 @@ amd_m2_setup_compute_gpuvm:
 
 %ifdef HAVE_QWEN4
     ; Map 26 GiB of contiguous flat VRAM (0x0200_0000 .. 0x6_7FFF_FFFF) via
-    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB huge-page leaves
+    ; 26 x 4 KiB PDB0 pages at M2_VRAM_PTB_POOL_OFF using 2 MiB page leaves
     ; (AMDGPU_PDE_PTE_GFX12 | FRAG(9) | MTYPE_NC(0) | VALID|EXEC|READ|WRITE).
     ;   - PDB0[0][0]       -> M2_VRAM_PTB_OFF (4 KiB leaves for k_smoke)
-    ;   - PDB0[0][16..511] -> 496 x 2 MiB huge pages (0x0200_0000 .. 0x3FFF_FFFF)
-    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB huge pages (0x4000_0000 .. 0x6_7FFF_FFFF)
+    ;   - PDB0[0][16..511] -> 496 x 2 MiB pages (0x0200_0000 .. 0x3FFF_FFFF)
+    ;   - PDB0[1..25][0..511] -> 25 * 512 x 2 MiB pages (0x4000_0000 .. 0x6_7FFF_FFFF)
     push rdx
     push rsi
     push rdi
@@ -927,7 +930,7 @@ amd_m2_setup_compute_gpuvm:
     mov ecx,(26 * 4096) / 8
     rep stosq
 
-    ; r8 = 2 MiB huge-page leaf flags (rbx | FRAG(9))
+    ; r8 = 2 MiB page leaf flags (rbx | FRAG(9))
     mov r8,rbx
     or r8,(9 << AMD_PTE_FRAG_SHIFT)
 
@@ -949,7 +952,7 @@ amd_m2_setup_compute_gpuvm:
     ; PDB0[0][0] -> 4 KiB PTB for k_smoke
     mov rax,(M2_VRAM_PTB_OFF | AMD_PTE_VALID)
     mov [rdi],rax
-    mov ecx,16                          ; start huge pages at 32 MiB (0x0200_0000)
+    mov ecx,16                          ; start 2 MiB pages at 32 MiB (0x0200_0000)
 .q4_ent_lp:
     cmp ecx,512
     jae .q4_gib_next
@@ -981,7 +984,7 @@ amd_m2_setup_compute_gpuvm:
     mov [r12 + M2_VRAM_PDB0_0_OFF + 0*8],rax
 
     ; Map 1.5 GiB of flat VRAM (0x0200_0000 .. 0x61FF_FFFF = 768 x 2 MiB) via
-    ; 768 x 4 KiB PTB pages at M2_VRAM_PTB_POOL_OFF (100%-proven 4 KiB GFX12 PTEs!)
+    ; 768 x 4 KiB PTB pages at M2_VRAM_PTB_POOL_OFF (100%-proven 4 KiB GFX12 PTEs)
     ;   - 496 PTBs under PDB0_0[16..511] (992 MiB: 0x0200_0000 .. 0x3FFF_FFFF)
     ;   - 272 PTBs under PDB0_1[0..271]  (544 MiB: 0x4000_0000 .. 0x61FF_FFFF)
     push rdx
@@ -1211,10 +1214,10 @@ amd_m2_init:
     call nl
 
 %ifdef HAVE_QWEN4
-    ; Proceed directly into Bare-Metal Qwen4-35B-A3B Inference if GGUF shards loaded!
+    ; Proceed directly into Bare-Metal Qwen4-35B-A3B Inference if GGUF shards loaded
     call amd_qwen4_run
 %else
-    ; Proceed directly into M3-AMD Bare-Metal Qwen3-0.6B Inference if MODEL.DAT loaded!
+    ; Proceed directly into M3-AMD Bare-Metal Qwen3-0.6B Inference if MODEL.DAT loaded
     call amd_m3_run
 %endif
     jmp .done

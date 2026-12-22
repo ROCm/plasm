@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Ergo attention QKV projection for gfx1250 (Gluon): the dense BF16 GEMM of dense_gemm.py with the
 attention prologue math fused into its epilogue. One 128-column tile is one head of this rank's
 [16 q | 2 k | 2 v] x 128 output (TP4 shard of wqkv's 64 q, 8 k, 8 v heads, in that order).
@@ -223,8 +226,8 @@ def _ergo_qkv_gemm(
         gl.store(QOut + rows.to(gl.int64)[:, None] * (HQ * D) + hd * D + cols[None, :], y.to(gl.bfloat16), mask=mask)
     elif STAGE_KV:
         # k, v heads -> the token-major staging rows KVStage [S, 2 * HK, D] (bf16); ergo_kv_scatter (kv_scatter.py)
-        # writes them into the paged caches. Writing the shuffled pages from here cost 7.5-9 us: 192 scattered
-        # 2-8 byte stores a thread on the 16 workgroups that finish last (MI455X 2026-12-17)
+        # writes them into the paged caches (writing the shuffled pages from here would be 192 scattered
+        # 2-8 byte stores a thread)
         gl.store(
             KCache + rows.to(gl.int64)[:, None] * (2 * HK * D) + (hd - HQ) * D + cols[None, :],
             y.to(gl.bfloat16),

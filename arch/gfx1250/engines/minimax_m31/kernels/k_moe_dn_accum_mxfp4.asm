@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; minimax_m31/kernels/k_moe_dn_accum_mxfp4.asm
 ; gfx1250 GPU-Indirect EP4/EP8 Routed Experts Down + Weighted Accumulate (OCP MXFP4)
@@ -7,7 +10,7 @@
 ;     e = local_ids[slot]; if e >= MM_EXPERTS_PER_GPU (unsigned, rejects -1): skip
 ;     total += local_w[slot] * dot(dequant_mxfp4(W_down[e, m]), h_in[slot, :])
 ;   If any local expert was active: y_io[m] += total (RMW into shared expert partial).
-;   If zero local experts active on this GPU: exits immediately without touching y_io!
+;   If zero local experts active on this GPU: exits immediately without touching y_io
 ;
 ; Kernarg (48B):
 ;   +0x00: u64 y_io      (act[6144], read-modify-write += routed experts)

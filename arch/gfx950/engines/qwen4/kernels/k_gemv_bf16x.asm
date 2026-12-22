@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_gemv_bf16x.asm - CDNA4 (gfx950) BF16 dense GEMV for the FP8
 ; build (make FP8=1): y[t] = W (M x K, BF16 row-major [out][in]) . bf16(x[t]).
@@ -60,7 +63,7 @@ bits 64
 %elifdef CC2
 %define CC      2
 %define KUL     10
-%define NI      4               ; 4 staging chunks per pass (32 VGPRs -> NVGPR=128 = 2x occ!)
+%define NI      4               ; 4 staging chunks per pass (32 VGPRs -> NVGPR=128 = 2x occ)
 %else
 %define CC      4
 %define KUL     11
@@ -459,7 +462,7 @@ times (256 - 64) db 0
     C4_S_ADD_U32_LIT     99, 98, (NI * WG_TH)
     C4_S_CMP_LT_U32      99, 84
     C4_S_CBRANCH_SCC1    .st_mid_wait
-    ; Last pass: issue first two W units now so they fly while x converts!
+    ; Last pass: issue first two W units now so they fly while x converts
     C4_S_CMP_EQ_U32      73, R_IMM(0)
     C4_S_CBRANCH_SCC1    .pre_w0
     C4_S_MOV_B32         77, R_IMM(0)

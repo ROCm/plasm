@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_spark/kernels/k_router_gemv_b8.asm - gfx1250-strict B=8 F32 Router GEMV
 ;
@@ -5,7 +8,7 @@
 ; logits[b, m] = dot(W_f32[m, :], x_f32[b, :]) for m = 0..M-1, b = 0..7
 ; Cuts router HBM4 weight traffic by 8x and eliminates 434 dispatches/step.
 ;
-; Parallelism: 1 Wave32 (32 lanes) per output row m = tgid_x, ZERO LDS.
+; Parallelism: 1 Wave32 (32 lanes) per output row m = tgid_x, zero LDS.
 ; Each iteration processes 128 floats (4 floats/lane via GLOBAL_LOAD_B128):
 ; - Loads W[m, k..k+3] into v[4:7] once
 ; - Loads x[0..3] and x[4..7] via GLOBAL_LOAD_B128 (4-way overlapped)

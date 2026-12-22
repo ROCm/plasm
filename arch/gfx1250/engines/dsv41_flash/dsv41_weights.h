@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* ============================================================================
  * arch/gfx1250/engines/dsv41_flash/dsv41_weights.h
  * DeepSeek-V4.1-Flash Safetensors Index/Header Parser, TP4/EP4+DPA Shard Plan,
@@ -285,7 +288,7 @@ int dsv41_classify_tensor(const char *name, dsv41_parallel_mode_t mode, dsv41_te
 int dsv41_load_index(const char *index_path, dsv41_parallel_mode_t mode, dsv41_index_t *out);
 void dsv41_free_index(dsv41_index_t *idx);
 
-/* Parse ONLY the JSON header of a .safetensors file (never reads tensor payload). */
+/* Parse only the JSON header of a .safetensors file (never reads tensor payload). */
 int  dsv41_parse_safetensors_header(const char *shard_path, dsv41_st_hdr_t *out_hdr);
 void dsv41_free_safetensors_header(dsv41_st_hdr_t *hdr);
 
@@ -370,7 +373,7 @@ int dsv41_unpack_mxfp4_expert(const uint8_t             *w_repacked,
  *           for tile=0..N/16-1, row=0..15, step=0..Kp/128-1, c=0..3, half=0..1, j=0..15
  *           matching gen_gemm_case.py:pack_w byte-for-byte.
  *   dst_s : [N/32][Kp/32]  uint8_t UE8M0    (keeps K/32 real scales; appends (Kp-K)/32
- *           neutral 127 = 0x7F = 2^0 bytes per row, NEVER 0xFF).
+ *           neutral 127 = 0x7F = 2^0 bytes per row, never 0xFF).
  * ============================================================================ */
 
 typedef struct dsv41_dense_fp8_wmma_info {
@@ -486,7 +489,7 @@ int dsv41_unpack_dense_fp8_wmma(const uint8_t *packed_w,
  *     mutating dst_w or dst_s.
  *   - All-zero 32x32 block (amax == 0): emits 0x00 data + neutral scale 127.
  *   - Non-zero block: e = clamp(ceil_log2(amax / 448.0), -127, 127),
- *     scale = (uint8_t)(e + 127) in [0, 254] (NEVER 0xFF), E4M3FN RNE ties-to-even.
+ *     scale = (uint8_t)(e + 127) in [0, 254] (never 0xFF), E4M3FN RNE ties-to-even.
  *   - K-padding tail (k in [K, Kp)): 0x00 data bytes + neutral 127 (0x7F) scales.
  *
  * Output buffers must not alias src_bf16 or each other.

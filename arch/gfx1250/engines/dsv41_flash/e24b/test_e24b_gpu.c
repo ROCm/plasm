@@ -1,4 +1,5 @@
-/* SPDX-License-Identifier: MIT
+/* Copyright (C) 2026 Advanced Micro Devices, Inc.
+ * SPDX-License-Identifier: MIT
  * ============================================================================
  * arch/gfx1250/engines/dsv41_flash/e24b/test_e24b_gpu.c
  * 1-GPU Validation & Microbenchmark Harness for DeepSeek-V4.1-Flash E2-4b Engram
@@ -13,7 +14,7 @@
  * Safety discipline:
  *   - Default mode is --dry: audits both kernel descriptors, parses every
  *     fixture, verifies CPU host hasher/rollback/gather/gate contracts, enforces
- *     ZERO 0xFF E8M0 scale bytes, verifies alignment contracts & virtual
+ *     zero 0xFF E8M0 scale bytes, verifies alignment contracts & virtual
  *     kernarg structs, and exits 0 with E24B_DRY_OK WITHOUT ever opening /dev/kfd.
  *   - --gpu DEV: allocates 512-slot 4 KiB 0xA5-guarded buffers (logging stderr
  *     when full), uses host-pinned UVA (kfd_mgpu_alloc_shared) for Engram tables,
@@ -391,7 +392,7 @@ static int run_gpu_case(int dev, const E24bCase *c, int bench) {
     int ok = 1;
 
     if (h->kind == E24B_K_ENGRAM_GATHER) {
-        /* Host-pinned UVA single-copy table (kfd_mgpu_alloc_shared) -> VRAM output! */
+        /* Host-pinned UVA single-copy table (kfd_mgpu_alloc_shared) -> VRAM output */
         uint8_t *d_rids = (uint8_t *)guarded_alloc(dev, 0, "gath.rids", h->sec_bytes[0]);
         uint8_t *h_tw   = (uint8_t *)guarded_alloc(dev, 1, "gath.uva_table_w", h->sec_bytes[1]);
         uint8_t *h_ts   = (uint8_t *)guarded_alloc(dev, 1, "gath.uva_table_s", h->sec_bytes[2]);
@@ -465,7 +466,7 @@ static int run_gpu_case(int dev, const E24bCase *c, int bench) {
             uint16_t gv = d_sout[i];
             uint16_t rv = ref_u16[i];
             if (has_mask && c->sec[3][m] == 0U) {
-                /* Masked token MUST be bit-identical to s_in! */
+                /* Masked token must be bit-identical to s_in */
                 if (gv != in_u16[i]) bad++;
                 continue;
             }

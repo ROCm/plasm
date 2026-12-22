@@ -1,12 +1,15 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_gdn_norm_gate_q8.asm - RDNA4 (gfx1201) 128-WG Epilogue for k_delta128_b4_fast
 ;
 ; Reads pre-norm out[t, hv, 0..127] written in-place by k_delta128_b4_fast into
 ; qkv_conv_base + t*32768 + 16384 + hv*512, applies:
 ;   y[j] = RMSNorm(out, ssm_norm)[j] * sigmoid(z[t, hv, j])
-; and quantizes 4x32 floats -> Q8_1 at gdn_out_q8_base + t*5120!
+; and quantizes 4x32 floats -> Q8_1 at gdn_out_q8_base + t*5120
 ;
-; Exact same 96B kernarg ABI as k_delta128_b4.asm & k_delta128_b4_fast.asm!
+; Exact same 96B kernarg ABI as k_delta128_b4.asm & k_delta128_b4_fast.asm
 ; Launch: block_x = 32, grid_x = 128 * 32 (4096), lds_bytes = 0
 ; ============================================================================
 bits 64
@@ -65,7 +68,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   13, 1, 8, 384
     R4_S_WAIT_LOADCNT    0
 
-    ; RMSNorm across all 128 V-dims of head hv (pure Wave32 DPP, 0 LDS!)
+    ; RMSNorm across all 128 V-dims of head hv (pure Wave32 DPP, 0 LDS)
     R4_V_MUL_F32_E32     14, R_VSRC(2), 2
     R4_V_FMAC_F32_E32    14, R_VSRC(3), 3
     R4_V_FMAC_F32_E32    14, R_VSRC(4), 4

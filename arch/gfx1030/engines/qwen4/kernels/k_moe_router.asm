@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; qwen4/kernels/k_moe_router.asm - RDNA4 (gfx1201) MoE Softmax + Top-8 Norm
 ;
@@ -60,7 +63,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     4, R_IMM(0)
     R4_DS_LOAD_B32       5, 4, 0x400                ; v5 = max_logit
     R4_S_WAIT_DSCNT      0
-    R4_S_BARRIER                                    ; all waves must read LDS[0x400] before wave 0 overwrites it!
+    R4_S_BARRIER                                    ; all waves must read LDS[0x400] before wave 0 overwrites it
 
     ; 2. exp(logit - max) & sum reduction
     R4_V_SUB_F32_E32     2, R_VSRC(2), 5

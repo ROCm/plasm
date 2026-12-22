@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; SPX GQA. One wave evaluates all 16 query heads for one KV head
 ; and a causal split of at most 32 tokens. Use the chunk GQA arguments
 ; and the existing FP32 [row, split, head, 132] partial layout.
@@ -54,7 +57,7 @@ times (256-64) db 0
     R4_V_READFIRSTLANE_B32 34, 6                    ; s34 = score_blocks
     R4_V_READFIRSTLANE_B32 35, 7                    ; s35 = n_splits
 
-    ; Padded rows carry seq_slot = -1: exit BEFORE any block_table / KV read!
+    ; Padded rows carry seq_slot = -1: exit BEFORE any block_table / KV read
     R4_S_CMP_EQ_U32      33, R_NEG(1)
     R4_S_CBRANCH_SCC0    .slot_ok
     R4_S_ENDPGM
@@ -334,7 +337,7 @@ times (256-64) db 0
     %endrep
     R4_S_CMP_EQ_U32 40, R_IMM(0)
     R4_S_CBRANCH_SCC1 .store
-    ; Each lane now reads one channel across 16 consecutive tokens.
+    ; TR16: each lane reads one channel across 16 consecutive tokens.
     TR16 32, 9, 0
     TR16 36, 9, 512
     R4_V_ADD_NC_U32_E32 9, 56, 9

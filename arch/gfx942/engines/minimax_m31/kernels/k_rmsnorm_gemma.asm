@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; gfx950/minimax_m31/kernels/k_rmsnorm_gemma.asm - CDNA4 Wave64 GemmaRMSNorm
 ; y[i] = x[i] * rsqrt(mean(x^2) + eps) * (1.0f + w_bf16[i])
@@ -25,7 +28,7 @@ times (256 - 64) db 0
     C4_S_MOV_B32         19, 7                      ; save x_hi
 
 .ss_lp:
-    C4_GLOBAL_LOAD_DWORDX4 4, 1, 6, 0, 0            ; v[4:7] even!
+    C4_GLOBAL_LOAD_DWORDX4 4, 1, 6, 0, 0            ; v[4:7] even
     C4_S_WAITCNT_VMCNT   0
     C4_V_FMAC_F32        2, R_VSRC(4), 4
     C4_V_FMAC_F32        2, R_VSRC(5), 5

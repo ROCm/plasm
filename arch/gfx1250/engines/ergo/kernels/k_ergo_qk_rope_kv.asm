@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/kernels/k_ergo_qk_rope_kv.asm - Ergo hd=128 QK-Norm + Interleaved RoPE + KV Store
 ;
@@ -9,7 +12,7 @@
 ;   - Global layers (is_full_attn == 1): NoPE bypass
 ;   - V heads: copy directly to kv_cache_v
 ;
-; 1 Wave32 (block_x=32) per head, ZERO LDS:
+; 1 Wave32 (block_x=32) per head, zero LDS:
 ;   - Lane l (0..31) owns 2 interleaved rotary pairs:
 ;       Pair A = (2*l, 2*l + 1)         at byte offset l*8       (pair_idx = l)
 ;       Pair B = (64 + 2*l, 64 + 2*l+1) at byte offset l*8 + 256 (pair_idx = l + 32)

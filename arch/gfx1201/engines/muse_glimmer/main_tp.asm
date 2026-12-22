@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/main_tp.asm
 ; Tensor-parallel Muse-Glimmer-1.5-30B engine: one process drives MG_TP GPUs
@@ -2191,7 +2194,7 @@ ar_setup:
     cmp dword [cli_ar],2
     je .gtt_inbox
     cmp dword [cli_ar],3
-    jne .done                   ; default: two-shot through GTT (P2P one-shot measured slower at TP4)
+    jne .done                   ; default: two-shot through GTT
     ; P2P needs a link from every rank to every other rank
     xor ebx,ebx
 .from:
