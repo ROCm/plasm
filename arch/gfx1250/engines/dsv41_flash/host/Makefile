@@ -42,6 +42,7 @@ loader/engram_lut.u32: loader/make_engram_lut.py
 
 test:
 	$(MAKE) -C plan test
+	$(MAKE) -C $(FLASH)/loader test-pack
 	cd $(FLASH) && $(MAKE) -f Index.mk plan-check compression-check select-pack-check select-wide-check NASM=$(NASM)
 	$(MAKE) -C offload test NASM=$(NASM)
 	$(MAKE) -C engine test test-select-pack

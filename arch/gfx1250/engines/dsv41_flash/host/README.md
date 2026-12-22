@@ -54,6 +54,10 @@ Opt-in environment variables:
   Draft layers use 40 through 42 and their final launches use 43. Readback and offload stay single-copy.
   With multiple copies the startup log reports executable bytes per GPU including padding and guards.
   Compare whole steps across batch sizes, including host enqueue time, before changing the default.
+- `DSV41_WEIGHT_PACK=1|2` (default 0): small weights share pages of 2 MB instead of a 64 KB step each, so a launch needs fewer
+  address translations. 1: the two seams of every layer, one page each. 2: every weight below 2 MB, grouped by kernel in the order of
+  the launches. Same bytes, other addresses; the routed experts and all weights from 2 MB on do not move. Not with `PLASM_VA_2M=0`.
+  The startup log reports the number of pages. Rules and planner: `../loader/dsv41_weight_pack.h`.
 - `DSV41_SEAM_TG1=1` and `DSV41_SEAM_TG2=1`: small-M seam builds, from `../hc`.
 - `DSV41_SEAM_TG1_V2=1`: the tg1 clusters run the second-flow build. Needs `DSV41_SEAM_TG1=1`, `DSV41_SEAM_PUSH=1` and
   `DSV41_SEAM_CLUSTER=1`. Default off. With it, `DSV41_SEAM_TG1_MAX` accepts 16..96 instead of 16..64.

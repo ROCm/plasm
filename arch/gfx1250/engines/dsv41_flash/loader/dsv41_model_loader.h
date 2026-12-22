@@ -87,6 +87,8 @@ typedef struct Dsv41LoadConfig {
                                          * local expert e % (E / 4) (96 of 384 target, 32 of 128 draft). Tiled GU
                                          * [2304, 5120] and DN [5120, 2304]; needs tile_moe_gu and tile_moe_dn.
                                          * All other weights keep the TP4 layout. */
+    int         weight_pack;            /* small weights share 2 MB pages (dsv41_weight_pack.h): 1 the seams, 2 all below
+                                         * 2 MB. alloc_vram must then put a request of 2 MB on a 2 MB border (default 0) */
     int         skip_header_verify;     /* 1 => skip full dsv41_verify_shard_headers_ex (not recommended) */
 
     /* Per-rank Index scratch sizing (0 => skip index scratch allocation) */
@@ -140,6 +142,7 @@ typedef struct Dsv41Model {
     uint32_t           tensors_skipped_vision;
     uint32_t           shards_verified;
     uint32_t           wref_slots_populated;
+    uint32_t           weight_pack_pages;   /* shared 2 MB pages per rank, included in weight_vram_per_rank */
 
     /* Internal allocation ledger (freed by dsv41_model_free) */
     Dsv41MemOps        mem_ops;

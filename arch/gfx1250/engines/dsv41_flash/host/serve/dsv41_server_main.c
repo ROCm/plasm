@@ -62,8 +62,15 @@ static void dry_note(void *p, uint64_t n) {
     if (dry_nreg < (1u << 18)) { dry_reg[dry_nreg].a = (uintptr_t)p; dry_reg[dry_nreg++].n = n; }
 }
 static void *lazy(size_t n) {
-    void *p = mmap(NULL, (n + 4095) & ~(size_t)4095, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    const size_t z = (n + 4095) & ~(size_t)4095, big = z >= (2u << 20) ? 2u << 20 : 0;   /* the runtime starts 2 MB and more on a 2 MB border */
+    uint8_t *p = mmap(NULL, z + big, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
     if (p == MAP_FAILED) return NULL;
+    if (big) {
+        const size_t lead = -(uintptr_t)p & (big - 1);
+        if (lead) munmap(p, lead);
+        p += lead;
+        munmap(p + z, big - lead);
+    }
     dry_note(p, n);
     return p;
 }
@@ -768,6 +775,12 @@ int main(int argc, char **argv) {
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
         fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
     }
+    const char *wpk = getenv("DSV41_WEIGHT_PACK");
+    if (wpk && strcmp(wpk, "0")) {
+        if (strcmp(wpk, "1") && strcmp(wpk, "2")) { fprintf(stderr, "server: DSV41_WEIGHT_PACK=%s: want 0, 1 or 2\n", wpk); return 2; }
+        const char *v2m = getenv("PLASM_VA_2M");
+        if (v2m && !strcmp(v2m, "0")) { fprintf(stderr, "server: DSV41_WEIGHT_PACK=%s conflicts with PLASM_VA_2M=0 (the shared pages need 2 MB borders)\n", wpk); return 2; }
+    }
     const char *h64 = getenv("DSV41_HEAD64");
     if (h64 && strcmp(h64, "0")) {
         if (strcmp(h64, "1") && strcmp(h64, "2") && strcmp(h64, "3")) { fprintf(stderr, "server: DSV41_HEAD64=%s: want 0, 1, 2 or 3\n", h64); return 2; }
@@ -992,6 +1005,7 @@ int main(int argc, char **argv) {
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
     lc.ws_n32k4 = dsv41_gemm_tdm_mask();
+    lc.weight_pack = wpk ? atoi(wpk) : 0;
 #ifdef SV_DRY
     lc.dry_plan_only = 1;
 #endif
@@ -1001,6 +1015,8 @@ int main(int argc, char **argv) {
     fprintf(stderr, "server: weights %.2f GB + scratch %.2f GB per rank, Engram host %.2f GB, %u tensors\n",
             model.weight_vram_per_rank[0] / 1e9, model.scratch_vram_per_rank[0] / 1e9, model.total_host_engram_bytes / 1e9,
             model.tensors_loaded ? model.tensors_loaded : model.tensors_verified);
+    if (lc.weight_pack)
+        fprintf(stderr, "server: %s share %u pages of 2 MB per rank\n", lc.weight_pack == 1 ? "seam weights" : "weights below 2 MB", model.weight_pack_pages);
     if (lc.ws_n32k4) {   /* every GEMM weight of a selected kind must have both scale layouts */
         static const int kind[WS_N32K4_WEIGHTS] = {W_WQKV_A, W_WQ_B, W_WO_A, W_WO_B};
         for (int r = 0; r < EN_RANKS; ++r) for (int L = 0; L < (int)DSV41_MODEL_LAYERS; ++L) for (int s = 0; s < WS_N32K4_WEIGHTS; ++s)

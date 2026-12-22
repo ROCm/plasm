@@ -25,9 +25,12 @@ early-11|dry|16|16|300|1000||@base DSV41_LAMPORT_OVERLAP=11
 early-27|dry|16|16|300|1000||@base DSV41_SEAM_TG4C=1 DSV41_GEMM_C512=64 DSV41_LAMPORT_OVERLAP=27
 headwide-1|p2|32|32|300|600|--big-prefill 1024|DSV41_WIDE_DECODE=32 DSV41_HEAD_WIDE=1
 headwide-2|dry|16|16|300|1000||DSV41_HEAD_WIDE=2
+pack-1|dry|7|7|300|600||DSV41_WEIGHT_PACK=1
+pack-2|dry|7|7|300|600||DSV41_WEIGHT_PACK=2
 short|dry|16|16|300|1000||DSV41_PREFILL_SHORT=16
 ride|p2|64|32|900|600|--big-prefill 1024|DSV41_WIDE_DECODE=32 DSV41_RIDE=1
 c1-1|dry|1|1|17000|200|--ctx 20480 --host-threads 1 --par-enqueue 1|@c1
+c1-1-pack|dry|1|1|900|200|--host-threads 1 --par-enqueue 1|@c1 DSV41_WEIGHT_PACK=2
 c1-7|dry|7|7|900|600|--host-threads 1 --par-enqueue 1|@c1
 c16-16|dry|16|16|300|1000|--host-threads 1 --par-enqueue 1|@c16
 c16-16-long|dry|16|16|12000|6000|--ctx 20480 --host-threads 1 --par-enqueue 1 --synthetic-al 1.20|@c16

@@ -22,11 +22,11 @@ MOE_REF_OBJ = dsv41_moe_dispatch.o
 
 BWRAP_CPU_ONLY = bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- taskset -c 128-255 nice -n 15
 
-.PHONY: all test test-head64 test-real-math test-ep nm_check clean
+.PHONY: all test test-pack test-head64 test-real-math test-ep nm_check clean
 
-all: libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math test_head64
+all: libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math test_head64 test_weight_pack
 
-dsv41_model_loader.o: dsv41_model_loader.c dsv41_model_loader.h dense_plane_pack.h $(CDE_PLAN)/dsv41_ws_n32k4.h $(CDE_PLAN)/dsv41_step_plan.h $(CDE_PLAN)/dsv41_kargs.h $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h $(E24B_DIR)/dsv41_engram_abi.h
+dsv41_model_loader.o: dsv41_model_loader.c dsv41_model_loader.h dense_plane_pack.h dsv41_weight_pack.h $(CDE_PLAN)/dsv41_ws_n32k4.h $(CDE_PLAN)/dsv41_step_plan.h $(CDE_PLAN)/dsv41_kargs.h $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h $(E24B_DIR)/dsv41_engram_abi.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 dsv41_weights.o: $(ROOT_AGY)/dsv41_weights.c $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h
@@ -75,6 +75,12 @@ test_head64: test_head64.c libdsv41_model_loader.a
 test-head64: test_head64
 	./test_head64 $(MODEL)
 
+# small weights in shared 2 MB pages (weight_pack): the planner alone, or with MODEL=<checkpoint dir> also the loads
+test_weight_pack: test_weight_pack.c dsv41_weight_pack.h libdsv41_model_loader.a
+	$(CC) $(CFLAGS) -o $@ test_weight_pack.c libdsv41_model_loader.a -lm
+test-pack: test_weight_pack
+	./test_weight_pack $(MODEL)
+
 nm_check: dsv41_model_loader.o
 	@echo "=== nm -u dsv41_model_loader.o (verifying ZERO GPU/KFD/HIP/DRM symbols) ==="
 	@nm -u dsv41_model_loader.o
@@ -83,7 +89,7 @@ nm_check: dsv41_model_loader.o
 	fi
 	@echo "NM_CLEAN_OK (zero GPU/KFD/HIP/DRM symbols)"
 
-test: nm_check test_dsv41_model_loader test_ws_n32k4
+test: nm_check test_dsv41_model_loader test_ws_n32k4 test-pack
 	./test_dsv41_model_loader
 	./test_ws_n32k4
 
@@ -101,4 +107,4 @@ test-ep: libep_shim.so
 	python3 test_ep_experts.py ./libep_shim.so $(EP_LAYERS)
 
 clean:
-	rm -f libep_shim.so $(LOADER_OBJS) $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math test_head64
+	rm -f libep_shim.so $(LOADER_OBJS) $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math test_head64 test_weight_pack

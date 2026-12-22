@@ -17,6 +17,7 @@
 #include "dsv41_consts.h"
 #include "dsv41_weights.h"
 #include "dense_plane_pack.h"
+#include "dsv41_weight_pack.h"
 #include "dsv41_ws_n32k4.h"
 #include "dsv41_head64.h"
 
@@ -350,6 +351,8 @@ extern int  dn_pack_ep(const uint8_t *restrict src, const uint8_t *restrict scal
 extern int  dn_pack_tp4(const uint8_t *restrict src, const uint8_t *restrict scales,
                         uint8_t *restrict out, uint8_t *restrict out_scales, unsigned rank);
 
+#define ENGRAM_GW_BYTES ((size_t)DSV41_HC_MULT * DSV41_HIDDEN * sizeof(float))   /* pre-multiplied FP32 gw [4, 5120] */
+
 typedef struct LoadCtx {
     Dsv41Model          *m;
     const Dsv41LoadConfig *cfg;
@@ -549,6 +552,64 @@ static int validate_f32_buf_finite(const float *p, size_t n) {
     return 0;
 }
 
+/* ---- Shared 2 MB pages for the small weights (cfg->weight_pack, dsv41_weight_pack.h) ---- */
+
+typedef struct { BufHandle *h; size_t bytes; uint32_t group; } PackReq;
+
+/* Pages of one unit (a layer, or the step's own weights) on one rank. The handles then count as allocated. */
+static int pack_pages(LoadCtx *ctx, int rank, const PackReq *q, uint32_t n) {
+    WpItem it[W_COUNT * 4];
+    BufHandle pg[WP_MAX_PAGE];
+    if (!n) return 0;
+    if (n > W_COUNT * 4) return -EINVAL;
+    for (uint32_t i = 0; i < n; ++i) it[i] = (WpItem){(uint32_t)q[i].bytes, q[i].group, 0, 0};
+    const int np = wp_plan(it, n);
+    if (np < 0) {
+        set_err(ctx->err_buf, ctx->err_cap, "weight_pack: no placement for %u weights", n);
+        return -EINVAL;
+    }
+    for (int p = 0; p < np; ++p) {
+        int rc = alloc_vram_buf(ctx, rank, WP_PAGE, 0, &pg[p]);
+        if (rc != 0) return rc;
+        if (pg[p].va & (WP_PAGE - 1u)) {
+            set_err(ctx->err_buf, ctx->err_cap, "weight_pack: page at 0x%llx is not on a 2 MB border",
+                    (unsigned long long)pg[p].va);
+            return -EINVAL;
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) {
+        const BufHandle *b = &pg[it[i].page];
+        *q[i].h = (BufHandle){b->ptr ? (uint8_t *)b->ptr + it[i].off : NULL, b->va + it[i].off, q[i].bytes};
+    }
+    if (rank == 0) ctx->m->weight_pack_pages += (uint32_t)np;
+    return 0;
+}
+
+static int pack_layer(LoadCtx *ctx, int L) {
+    const int level = ctx->cfg->weight_pack;
+    for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
+        PackReq q[W_COUNT * 4];
+        uint32_t n = 0;
+        for (uint32_t k = 0; k < WP_KINDS; ++k) {
+            const uint32_t wt = WP_ORDER[k];
+            uint64_t sz[4];
+            if (!dsv41_model_expected_wref_fields(L, (Dsv41Weight)wt, ctx->incl_sh8, sz)) continue;
+            for (int j = 0; j < 4; ++j)
+                if (wp_moves(level, wt, sz[j])) q[n++] = (PackReq){&ctx->w_buf[r][L][wt][j], (size_t)sz[j], wt};
+            if (level == 2 && wt == W_ENG_WKV)   /* the gate beside its projection */
+                q[n++] = (PackReq){&ctx->engram_gw[r][ml_engram_slot(L)], ENGRAM_GW_BYTES, wt};
+        }
+        int rc = pack_pages(ctx, r, q, n);
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+/* a handle that has its place in a shared page needs no buffer of its own */
+static int own_vram_buf(LoadCtx *ctx, int rank, size_t bytes, BufHandle *out) {
+    return out->va ? 0 : alloc_vram_buf(ctx, rank, bytes, 0, out);
+}
+
 /* ---- Phase 1: Allocate all required VRAM & Host-Pinned Buffers Upfront ---- */
 
 static int allocate_all_buffers(LoadCtx *ctx) {
@@ -556,9 +617,27 @@ static int allocate_all_buffers(LoadCtx *ctx) {
     const uint64_t lmask = ctx->layer_mask;
     const int do_global = !ctx->cfg->skip_global_weights;
 
+    if (ctx->cfg->weight_pack == 2 && do_global) {   /* the step's own small weights: one page */
+        for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
+            const PackReq q[] = {
+                {&ctx->w_buf[r][40][W_FINAL][3], (size_t)DSV41_HIDDEN * 2U, 0},
+                {&ctx->w_buf[r][43][W_FINAL][3], (size_t)DSV41_HIDDEN * 2U, 1},
+                {&ctx->draft_buf[r][DRAFT_SLOT_MAIN_NORM], (size_t)DSV41_HIDDEN * 2U, 2},
+                {&ctx->draft_buf[r][DRAFT_SLOT_KV_NORM], (size_t)DSV41_N_MTP_LAYER * DSV41_HEAD_DIM * 2U, 2},
+                {&ctx->draft_buf[r][DRAFT_SLOT_CONF], (size_t)DSV41_DSPARK_CONF_IN * 2U, 3},
+            };
+            int rc = pack_pages(ctx, r, q, sizeof q / sizeof *q);
+            if (rc != 0) return rc;
+        }
+    }
+
     /* 1. Per-layer WRef allocations for selected layers */
     for (int L = 0; L < (int)DSV41_MODEL_LAYERS; ++L) {
         const int layer_on = ((lmask >> (unsigned)L) & 1ULL) != 0ULL;
+        if (ctx->cfg->weight_pack && layer_on) {
+            int rc = pack_layer(ctx, L);
+            if (rc != 0) return rc;
+        }
 
         for (int wt = 1; wt < (int)W_COUNT; ++wt) {
             /* W_FINAL at L40 & L43 are global step-level norms */
@@ -581,7 +660,7 @@ static int allocate_all_buffers(LoadCtx *ctx) {
                 };
                 for (int j = 0; j < 4; ++j) {
                     if (((fmask >> (unsigned)j) & 1u) == 0u) continue;
-                    int rc = alloc_vram_buf(ctx, r, (size_t)sz[j], 0, &ctx->w_buf[r][L][wt][j]);
+                    int rc = own_vram_buf(ctx, r, (size_t)sz[j], &ctx->w_buf[r][L][wt][j]);
                     if (rc != 0) return rc;
                     *fields[j] = ctx->w_buf[r][L][wt][j].va;
                 }
@@ -646,7 +725,7 @@ static int allocate_all_buffers(LoadCtx *ctx) {
             if (s == DRAFT_SLOT_HEAD64 && !ctx->cfg->tile_head) continue;
             ctx->exp_draft_parts[s] = draft_ep[s];
             for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
-                int rc = alloc_vram_buf(ctx, r, draft_sz[s], 0, &ctx->draft_buf[r][s]);
+                int rc = own_vram_buf(ctx, r, draft_sz[s], &ctx->draft_buf[r][s]);
                 if (rc != 0) return rc;
             }
         }
@@ -671,9 +750,8 @@ static int allocate_all_buffers(LoadCtx *ctx) {
         if (((lmask >> (unsigned)L) & 1ULL) == 0ULL) continue;
 
         /* Pre-multiplied FP32 gw [4, 5120] in VRAM per rank */
-        const size_t gw_bytes = (size_t)DSV41_HC_MULT * DSV41_HIDDEN * sizeof(float);
         for (int r = 0; r < (int)DSV41_MODEL_TP_RANKS; ++r) {
-            int rc = alloc_vram_buf(ctx, r, gw_bytes, 0, &ctx->engram_gw[r][j]);
+            int rc = own_vram_buf(ctx, r, ENGRAM_GW_BYTES, &ctx->engram_gw[r][j]);
             if (rc != 0) return rc;
             m->engram_base[r].gw[j] = ctx->engram_gw[r][j].va;
         }
@@ -1764,6 +1842,10 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
     }
     if (cfg->ep_experts && (!cfg->tile_moe_gu || !cfg->tile_moe_dn)) {
         set_err(err_buf, err_cap, "ep_experts needs tile_moe_gu and tile_moe_dn");
+        return -EINVAL;
+    }
+    if (cfg->weight_pack < 0 || cfg->weight_pack > 2) {
+        set_err(err_buf, err_cap, "cfg.weight_pack=%d: want 0, 1 or 2", cfg->weight_pack);
         return -EINVAL;
     }
     if (cfg->max_m > PL_MAX_M_BIG) {
