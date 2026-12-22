@@ -2,10 +2,17 @@
 ; arch/gfx1201/engines/qwen4/dflash2_qwen4.asm - Optional GPU DFlash2 (B=8)
 ; Speculative Decoding Module for Qwen4-35B-A3B (gfx1201 + gfx1151, QSA_CTX + PF_CHUNK)
 ;
-; Included from main.asm. Activated automatically when <model-dir>/qwen4-dflash2/
-; {dflash2_q8_0.bin, dflash2_codebooks.bin} exist (override via --dflash2 <dir>,
-; disable via --no-dflash2 or PLASM_DFLASH2=0). Falls back seamlessly to MTP=3
-; if absent or if optional VRAM allocation fails.
+; Included from main.asm. Opt-in: the default decode path is MTP=3, also when the
+; DFlash-2 files are present. DFlash-2 is loaded only when it is asked for:
+;   --dflash2 [<dir>]   <dir> holds dflash2_q8_0.bin and dflash2_codebooks.bin. The next
+;                       argument is taken as <dir> only if it names an existing directory
+;                       and does not start with "--"; otherwise it is left alone (it may
+;                       be the prompt) and the default <model-dir>/qwen4-dflash2/ is used.
+;   PLASM_DFLASH2=1     environment; the same, from the default directory unless
+;                       --dflash2 <dir> names another one.
+; --no-dflash2 and PLASM_DFLASH2=0 switch it off and win over both. Other values of
+; PLASM_DFLASH2 are ignored. If DFlash-2 is asked for but its files are absent or an
+; optional VRAM allocation fails, the engine says so and stays on MTP=3.
 ;
 ; Exports (to prefill_qwen4.asm):
 ;   g_df_enabled, g_pf_df_taps, df_absorb_from
@@ -21,10 +28,12 @@ rel_df_cb:      db 'qwen4-dflash2/dflash2_codebooks.bin',0
 s_opt_dflash2:  db '--dflash2',0
 s_opt_nodf:     db '--no-dflash2',0
 s_env_df:       db 'PLASM_DFLASH2=0',0
+s_env_df_on:    db 'PLASM_DFLASH2=1',0
 s_env_df_b:     db 'PLASM_DF_B=',0
 s_df_w_name:    db '/dflash2_q8_0.bin',0
 s_df_cb_name:   db '/dflash2_codebooks.bin',0
 m_df_on:        db '[DFlash2] Enabled (GPU drafter + 2-bit exact head_screen)',10,0
+m_df_unavail:   db '[DFlash2] Requested but not available (files not readable or VRAM allocation failed): using MTP=3',10,0
 m_df_b_hdr:     db '  DF_B: ',0
 m_df_stats_hdr: db '  DFlash2 steps: ',0
 m_df_acc_hdr:   db '  DFlash2 accepts: ',0
@@ -34,9 +43,10 @@ m_df_us_a:      db '  absorb_us/st: ',0
 
 section .bss
 align 16
-g_df_enabled:       resd 1          ; 1 if GPU DFlash2 loaded & active, 0 = MTP=3 fallback
-g_df_disabled:      resd 1          ; 1 if --no-dflash2 or PLASM_DFLASH2=0
+g_df_enabled:       resd 1          ; 1 if GPU DFlash2 loaded & active, 0 = MTP=3 (the default)
+g_df_disabled:      resd 1          ; 1 if --no-dflash2 or PLASM_DFLASH2=0 (wins over g_df_requested)
 g_df_dir_override:  resq 1          ; optional CLI --dflash2 <dir> pointer
+g_df_envp:          resq 1          ; envp of the process (set by _start), read by df_check_env
 g_df_weights:       resq 1          ; ~272 MiB DFlash2 Q8_0 weights BO
 g_df_state:         resq 1          ; 32 MiB DFlash2 KV ring + scratch + logits BO
 g_df_taps:          resq 1          ; 512 KiB VRAM_PUBLIC tap buffer BO (8 x 40960 B)
@@ -44,6 +54,7 @@ g_df_extra_slots:   resq 1          ; 128 MiB VRAM_PUBLIC (checkpoint slots 7 an
 g_pf_df_taps:       resq 1          ; PF_C * 40960 B VRAM_PUBLIC prefill tail tap buffer
 g_df_codebooks:     resq 1          ; 243 MiB host mmap of dflash2_codebooks.bin
 g_df_gemv_slot:     resq 1          ; DF_KSLOT_GEMV_Q8_B8 or DF_KSLOT_GEMV_Q4_B8
+g_df_requested:     resd 1          ; 1 if --dflash2 [<dir>] or PLASM_DFLASH2=1
 g_df_b:             resd 1          ; active draft block size B in 2..16 (default 8, PLASM_DF_B=)
 g_df_b_m1:          resd 1          ; B - 1 (number of drafted mask tokens)
 g_v_ntok:           resd 1          ; active token count (2..8) for qwen4_verify_b8
@@ -153,60 +164,42 @@ df_concat_path:
     pop rdi
     ret
 
-; df_check_env_disabled: scans /proc/self/environ for "PLASM_DFLASH2=0" and "PLASM_DF_B=<N>"
-df_check_env_disabled:
-    push rbx
-    push r12
+; df_check_env: reads "PLASM_DFLASH2=1" (opt in), "PLASM_DFLASH2=0" (off) and "PLASM_DF_B=<N>" from envp
+; (g_df_envp, saved by _start), wherever they sit in an environment of any size
+df_check_env:
     mov dword [g_df_b],6
     mov dword [g_df_b_m1],5
-    sub rsp,4096
-    mov edi,AT_FDCWD
-    lea rsi,[.proc_env]
-    xor edx,edx
-    xor r10d,r10d
-    mov eax,SYS_openat
-    syscall
-    test rax,rax
-    js .env_done
-    mov rbx,rax
-    mov edi,ebx
-    mov rsi,rsp
-    mov edx,4095
-    xor eax,eax
-    syscall
-    push rax
-    mov edi,ebx
-    mov eax,SYS_close
-    syscall
-    pop r12
-    test r12,r12
-    jle .env_done
-    mov byte [rsp+r12],0
-    xor ecx,ecx
+    mov r8,[g_df_envp]
+    test r8,r8
+    jz .env_done
 .env_lp:
-    cmp rcx,r12
-    jae .env_done
-    lea rdi,[rsp+rcx]
+    mov r9,[r8]                     ; next "NAME=value" string, NULL ends envp
+    test r9,r9
+    jz .env_done
+    add r8,8
+    mov rdi,r9
     lea rsi,[s_env_df]
-    push rcx
-    call df_str_eq
-    pop rcx
+    call df_str_eq                  ; preserves r8, r9
     test eax,eax
     jnz .env_set_dis
+    mov rdi,r9
+    lea rsi,[s_env_df_on]
+    call df_str_eq
+    test eax,eax
+    jnz .env_set_req
     ; Check prefix "PLASM_DF_B=" (11 bytes)
-    lea rdi,[rsp+rcx]
     lea rsi,[s_env_df_b]
     xor edx,edx
 .pfx_lp:
     mov al,[rsi+rdx]
     test al,al
     jz .parse_dfb
-    cmp al,[rdi+rdx]
-    jne .env_skip
+    cmp al,[r9+rdx]
+    jne .env_lp
     inc edx
     jmp .pfx_lp
 .parse_dfb:
-    add rdi,rdx
+    lea rdi,[r9+rdx]
     xor eax,eax
 .dig_lp:
     movzx edx,byte [rdi]
@@ -219,7 +212,7 @@ df_check_env_disabled:
     jmp .dig_lp
 .dig_done:
     cmp eax,2
-    jb .env_skip
+    jb .env_lp
     cmp eax,16
     jbe .dfb_ok
     mov eax,16
@@ -227,25 +220,15 @@ df_check_env_disabled:
     mov [g_df_b],eax
     dec eax
     mov [g_df_b_m1],eax
-    jmp .env_skip
+    jmp .env_lp
 .env_set_dis:
     mov dword [g_df_disabled],1
-.env_skip:
-    cmp rcx,r12
-    jae .env_done
-    cmp byte [rsp+rcx],0
-    je .env_next
-    inc rcx
-    jmp .env_skip
-.env_next:
-    inc rcx
+    jmp .env_lp
+.env_set_req:
+    mov dword [g_df_requested],1
     jmp .env_lp
 .env_done:
-    add rsp,4096
-    pop r12
-    pop rbx
     ret
-.proc_env: db '/proc/self/environ',0
 
 df_str_eq:
 .lp:
@@ -273,11 +256,13 @@ df_try_init:
     push r13
     push r14
     mov dword [g_df_enabled],0
-    call df_check_env_disabled
+    call df_check_env
     cmp dword [g_df_disabled],0
-    jne .skip
+    jne .skip                       ; --no-dflash2 / PLASM_DFLASH2=0 win over a request
+    cmp dword [g_df_requested],0
+    je .skip                        ; not asked for: MTP=3, no file probe, no VRAM
 
-    ; Resolve weights & codebooks paths
+    ; Resolve weights & codebooks paths (--dflash2 <dir>, else <model-dir>/qwen4-dflash2/)
     mov rsi,[g_df_dir_override]
     test rsi,rsi
     jz .use_default_paths
@@ -306,7 +291,7 @@ df_try_init:
     mov eax,SYS_openat
     syscall
     test rax,rax
-    js .skip
+    js .unavail
     mov r13,rax
     mov edi,r13d
     lea rsi,[df_statbuf]
@@ -317,7 +302,7 @@ df_try_init:
     mov eax,SYS_close
     syscall
     test r14,r14
-    jz .skip
+    jz .unavail
 
     ; Open & mmap codebooks in host RAM (243 MiB)
     mov edi,AT_FDCWD
@@ -327,7 +312,7 @@ df_try_init:
     mov eax,SYS_openat
     syscall
     test rax,rax
-    js .skip
+    js .unavail
     mov r13,rax
     mov edi,r13d
     lea rsi,[df_statbuf]
@@ -347,7 +332,7 @@ df_try_init:
     mov eax,SYS_close
     syscall
     cmp rbx,-4095
-    jae .skip
+    jae .unavail
     mov [g_df_codebooks],rbx
 
     ; Allocate VRAM BOs (gracefully bail to MTP=3 if any alloc fails)
@@ -355,21 +340,21 @@ df_try_init:
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax
-    jz .skip
+    jz .unavail
     mov [g_df_state],rax
 
     mov rdi,0x80000
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax
-    jz .skip
+    jz .unavail
     mov [g_df_taps],rax
 
     mov rdi,(2 * ST_SLOT_STRIDE)
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax
-    jz .skip
+    jz .unavail
     mov [g_df_extra_slots],rax
 
 %ifdef PF_CHUNK
@@ -379,7 +364,7 @@ df_try_init:
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax
-    jz .skip
+    jz .unavail
     mov [g_pf_df_taps],rax
 %endif
 
@@ -389,7 +374,7 @@ df_try_init:
     mov rsi,KFD_ALLOC_VRAM_PUBLIC
     call kfd_alloc
     test rax,rax
-    jz .skip
+    jz .unavail
     mov [g_df_weights],rax
 
     lea rdi,[path_df_w]
@@ -397,7 +382,7 @@ df_try_init:
     mov rdx,r14
     call df_read_file_all
     cmp rax,r14
-    jne .skip
+    jne .unavail
 
     mov rax,[g_df_weights]
     cmp dword [rax+0x0C],8          ; Q8_0
@@ -409,6 +394,11 @@ df_try_init:
 .q_ok:
     mov dword [g_df_enabled],1
     lea rdi,[m_df_on]
+    call kfd_print_str
+    jmp .skip
+.unavail:
+    ; Asked for, but a file is not readable or an optional allocation failed: say so, stay on MTP=3
+    lea rdi,[m_df_unavail]
     call kfd_print_str
 .skip:
     pop r14

@@ -8,6 +8,18 @@
 ;   +0x000..+0x7FF : u32 idx[512]
 ;   +0x800..+0xFFF : f32 val[512]
 ;
+; Candidate set (what top_k = 0 means here):
+;   - The host never sees the 248,320 logits of a row. The GPU collector
+;     (arch/gfx1151/engines/qwen4ctx/qsa_samp_topk.s) radix-selects the exact
+;     512 largest and writes only those, 4 KiB per row, to the coherent host
+;     buffer; reading back ~1 MiB of logits per row per step is what it avoids.
+;   - Every filter below (top_k, temperature softmax, min_p, top_p) and the final
+;     draw therefore work inside that top-512 set and renormalize over it. A token
+;     ranked 513th or lower is never sampled, whatever the parameters.
+;   - top_k = 0 (the "off" value of OpenAI-style APIs) and any top_k > 512 mean
+;     "all 512 candidates", i.e. an implicit top_k = 512, not the full vocabulary.
+;     The probability mass below rank 512 is dropped; it grows with temperature.
+;
 ; Exactness & Batch Invariance:
 ;   - Every emitted token consumes exactly 1 splitmix64 draw u in [0, 1) and
 ;     samples x = inverse_cdf(p_filtered, u).
@@ -235,6 +247,7 @@ samp_sample_row:
 .sort_done:
 
     ; 3. Apply top_k -> m in r12d (1..512)
+    ; top_k = 0 or >= 512 keeps all 512 candidates, never the full vocabulary (see the file header)
     mov r12d,512
     mov eax,[rbp+CBSlot.top_k]
     test eax,eax

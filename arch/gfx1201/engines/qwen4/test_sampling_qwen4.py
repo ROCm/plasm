@@ -203,7 +203,7 @@ def run_server(server_py, engine_bin, gguf, udata, model_dir, port, extra_env=No
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--cb", required=True, help="multi-slot CB binary (e.g. 32K x 8)")
+    ap.add_argument("--cb", required=True, help="multi-slot CB binary, 4 slots or more (e.g. 32K x 4 or 16K x 8)")
     ap.add_argument("--cb1", default="", help="optional 1-slot long-ctx CB binary (e.g. 136K/160K x 1)")
     ap.add_argument("--server", required=True, help="path to plasm_openai.py")
     ap.add_argument("--model-dir", required=True)
@@ -220,8 +220,16 @@ def main():
     print(f"=== Qwen4 Seeded Card Sampling & Speculative Verification (DRM={drm_card}) ===", flush=True)
 
     # --- Phase 1: Multi-slot CB (DFlash2 + N=4 Batch Invariance + Validation) ---
+    # DFlash2 is opt-in (the engine's default is MTP=3): PLASM_DFLASH2=1 reaches the engine through the server.
     with run_server(
-        args.server, args.cb, args.gguf, args.udata, args.model_dir, args.port, log_path="/tmp/q4_samp_cb.log"
+        args.server,
+        args.cb,
+        args.gguf,
+        args.udata,
+        args.model_dir,
+        args.port,
+        extra_env={"PLASM_DFLASH2": "1"},
+        log_path="/tmp/q4_samp_cb.log",
     ) as srv:
         # Gate 1: HTTP 400 validation on invalid sampling fields
         bad_cases = [
@@ -325,7 +333,14 @@ def main():
         rows = []
 
         with run_server(
-            args.server, bin_16k, args.gguf, args.udata, args.model_dir, args.port, log_path="/tmp/q4_samp_16k_df.log"
+            args.server,
+            bin_16k,
+            args.gguf,
+            args.udata,
+            args.model_dir,
+            args.port,
+            extra_env={"PLASM_DFLASH2": "1"},
+            log_path="/tmp/q4_samp_16k_df.log",
         ) as srv16:
             # Warmup
             srv16.stream_chat(short_msgs, 8, drm_card, temperature=0.0)

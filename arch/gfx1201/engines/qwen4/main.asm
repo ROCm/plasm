@@ -288,6 +288,8 @@ cb_active:      resd 1
 cb_eof:         resd 1
 cb_dec_rr:      resd 1
 cb_ring_owner:  resd 1          ; slot index currently owning g_state MTP ring, or -1 (none)
+cb_pf_tick:     resd 1          ; 1 = the previous scheduler tick ran prefill: decode gets the next tick
+cb_pf_pad:      resd 1          ; keeps the qword tables below 8-byte aligned
 cb_batch_n:     resd 1
 cb_pad_b:       resd 1          ; 4 when cb_batch_n <= 4, 8 when cb_batch_n > 4
 cb_batch_slots: resd 8
@@ -5336,7 +5338,7 @@ cb_poll_stdin:
 .samp_topp_def:
     mov dword [rbp+CBSlot.top_p],0x3F800000
 .samp_topp_done:
-    mov eax,[cb_frame+24]               ; top_k (0 = unlimited)
+    mov eax,[cb_frame+24]               ; top_k (0 = all of the top-512 candidates)
     mov [rbp+CBSlot.top_k],eax
     movss xmm0,[cb_frame+28]            ; min_p in [0.0, 1.0)
     xorps xmm1,xmm1
@@ -5372,6 +5374,10 @@ cb_poll_stdin:
 
 .reject_add:
     ; Drain r14 * 4 bytes from stdin so binary framing stays synchronized, then emit D:<req_id>:0
+    ; n_prompt > Q4_MAX_SEQ is never valid and its ids may not exist at all (0xFFFFFFFF would block here
+    ; on 16 GiB), so they are not drained: .reject_oversize
+    cmp r14d,Q4_MAX_SEQ
+    ja .reject_oversize
     mov rbx,r14
     shl rbx,2
 .drain_lp:
@@ -5395,6 +5401,12 @@ cb_poll_stdin:
     xor esi,esi
     call cb_emit_done
     jmp .poll_again
+.reject_oversize:
+    ; D:<req_id>:0 as for any rejected ADD, then the protocol error: the next frame boundary is unknown
+    mov edi,r13d
+    xor esi,esi
+    call cb_emit_done
+    jmp .proto_err
 
 .cmd_cancel:
     xor ecx,ecx
@@ -5438,13 +5450,14 @@ cb_poll_stdin:
     jmp fatal
 
 ; ============================================================================
-; run_cb_server - Prefill-First + N<=2 RR-MTP=3 + Parallel B=4/B=8 Continuous Batching
+; run_cb_server - Prefill/Decode-Interleaved + N<=2 RR-MTP=3 + Parallel B=4/B=8 Continuous Batching
 ; ============================================================================
 run_cb_server:
     mov dword [cb_active],0
     mov dword [cb_eof],0
     mov dword [cb_dec_rr],0
     mov dword [cb_ring_owner],-1
+    mov dword [cb_pf_tick],0
 
     ; Announce capabilities: C:<max_total>, S:<max_slots>, READY
     lea rdi,[m_ctx]
@@ -5480,7 +5493,27 @@ run_cb_server:
     jmp .cb_sched_loop
 
 .cb_have_work:
-    ; --- Pass 1: PREFILL-FIRST (any slot in SLOT_PREFILL runs before decode!) ---
+    ; --- Pass 1: PREFILL, interleaved 1:1 with decode ---
+    ; One tick = one prefill chunk (PF_CHUNK: up to PF_C prompt tokens; otherwise up to 32) or one decode
+    ; step; every tick returns to .cb_sched_loop, which polls stdin. After a prefill tick (cb_pf_tick) the
+    ; next tick goes to the decode passes if any slot is in SLOT_DECODE, so a long prompt does not stall
+    ; the streams that are already decoding; with no slot decoding, prefill runs back to back.
+    ; A prefill keeps its state in its slot's buffers, which .do_pf rebinds on every tick; outside the
+    ; slot it keeps only its tail window in the DFlash2 KV ring (see .do_pf).
+    cmp dword [cb_pf_tick],0
+    je .pf_scan
+    mov dword [cb_pf_tick],0
+    xor ecx,ecx
+    lea rbp,[cb_slots]
+.find_dec:
+    cmp ecx,Q4_MAX_SLOTS
+    jae .pf_scan
+    cmp dword [rbp+CBSlot.state],SLOT_DECODE
+    je .no_pf                   ; decode tick: Pass 1.5 / 2 / 3 below choose the slot(s) themselves
+    add rbp,CBSlot_size
+    inc ecx
+    jmp .find_dec
+.pf_scan:
     xor ecx,ecx
     lea rbp,[cb_slots]
 .find_pf:
@@ -5493,9 +5526,14 @@ run_cb_server:
     jmp .find_pf
 
 .do_pf:
+    mov dword [cb_pf_tick],1    ; the next tick is a decode tick if any slot is decoding
     ; Zero slot's 64 MiB GDN+Conv+PLE home state on first prefill chunk
     cmp dword [rbp+CBSlot.pf_pos],0
     jne .pf_not_first
+    ; A PF_CHUNK prefill writes the prompt's tail window into the one DFlash2 KV ring. While the slot
+    ; prefills, df_valid = 1 means "no request added since this chunk": .inv_df_lp clears it on every ADD,
+    ; and such a request may write the ring before this prompt is through. Read at .pf_df_set.
+    mov dword [rbp+CBSlot.df_valid],1
     mov rdi,[rbp+CBSlot.home_state_va]
     call cb_zero_slot_state
 .pf_not_first:
@@ -5611,6 +5649,8 @@ run_cb_server:
     jz .pf_df_set
     mov dword [rbp+CBSlot.mtp_valid],0
 %endif
+    ; DFlash2 only if no other prompt wrote the ring since this one's first chunk (the flag set in .do_pf)
+    and eax,[rbp+CBSlot.df_valid]
 .pf_df_set:
     mov [rbp+CBSlot.df_valid],eax
     jmp .cb_sched_loop
@@ -5816,6 +5856,7 @@ run_cb_server:
     ; Uses MTP=3 when 1 or 2 active slots are decoding and ALL active slots are MTP-eligible.
     ; Single-owner invariant (cb_ring_owner) flushes the 64 MiB MTP ring to home_state_va ONLY
     ; when switching slots (0.000 ms for N=1, ~0.2 ms for N=2; zero cross-slot clobbering!).
+    ; cb_active counts prefilling slots too: one decoding + one prefilling slot takes this path.
     cmp dword [cb_active],2
     ja .do_parallel_cb
 
@@ -6370,12 +6411,18 @@ _start:
     lea rdi,[m_banner]
     call kfd_print_str
 
-    ; CLI: [--model-dir <dir>] [prompt | @path] [max_new]
+    ; CLI: [--model-dir <dir>] [--dflash2 [<dir>] | --no-dflash2] [prompt | @path] [max_new]
     ;   prompt: the prompt text, or @path to read it from a file (argv strings stop at 128 KiB)
     ;   max_new: most new tokens (default 80). Both are bounded below (Q4_MAX_TOTAL).
+    ;   --dflash2 [<dir>]: opt in to the GPU DFlash-2 drafter (the default is MTP=3). The next argument is
+    ;     <dir> only if it names an existing directory; anything else is left as the prompt and the files
+    ;     come from <model-dir>/qwen4-dflash2/. PLASM_DFLASH2=1 also opts in; --no-dflash2 and
+    ;     PLASM_DFLASH2=0 switch it off (dflash2_qwen4.asm).
     lea r12,[def_prompt]
     xor ebx,ebx                 ; positional arg count
     mov r13,[rsp]               ; argc
+    lea rax,[rsp + 16 + r13*8]  ; envp = &argv[argc + 1], read by df_check_env
+    mov [g_df_envp],rax
     mov r14d,1                  ; i = 1
 .arg_lp:
     cmp r14,r13
@@ -6399,9 +6446,25 @@ _start:
     mov dword [g_df_disabled],1
     jmp .arg_next
 .arg_dflash2:
+    ; argv[i + 1] is <dir> only if it is not another option and names an existing directory
+    mov dword [g_df_requested],1
+    lea rax,[r14+1]
+    cmp rax,r13
+    jae .arg_next
+    mov rsi,[rsp + 16 + r14*8]  ; argv[i + 1]
+    cmp word [rsi],'--'
+    je .arg_next
+    mov edi,AT_FDCWD
+    mov edx,0x210000            ; O_PATH | O_DIRECTORY
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    js .arg_next                ; not a directory: a positional argument
+    mov edi,eax
+    mov eax,SYS_close
+    syscall
     inc r14
-    cmp r14,r13
-    jae .arg_bad_mdir
     mov rax,[rsp + 8 + r14*8]
     mov [g_df_dir_override],rax
     jmp .arg_next

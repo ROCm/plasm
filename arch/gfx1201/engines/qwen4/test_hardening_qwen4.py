@@ -8,7 +8,8 @@ Covers:
   3. 8/8 full-load immediate CANCEL (proves CANCEL is never starved when all 8 slots are active)
   4. Bad binary frames (n_prompt=0, max_new=0, n_prompt>max_ctx, bad vocab id) + 0xFFFFFFFF clamp
   5. 24-request slot churn (100% exact vs N=1)
-  6. State-migration transitions: Solo-MTP (N=1) -> N=2 RR-MTP -> N=4 CB -> N=8 CB (100% exact)
+  6. State-migration transitions: Solo-MTP (N=1) -> N=2 RR-MTP -> N=4 CB -> N=8 CB (100% exact;
+     the N=8 stage runs on builds with 8 slots)
   7. OpenAI HTTP server hardening (plasm_openai.py + qwen4_kfd_cb):
      - malformed JSON -> 400, invalid max_tokens -> 400
      - abrupt SSE client disconnect recovery
@@ -668,7 +669,8 @@ def main():
     )
 
     # --- Suite 6: Solo-MTP (N=1) -> N=2 RR-MTP -> N=4 CB -> N=8 CB Transitions ---
-    print("\n=== Suite 6: Solo-MTP -> N=2 RR-MTP -> N=4 CB -> N=8 CB Transitions ===", flush=True)
+    n8 = cb.max_slots >= 8  # the N=8 stage needs an 8-slot build (make Q4_MAX_SLOTS=8 MAX_SEQ=16384 cb)
+    print(f"\n=== Suite 6: Solo-MTP -> N=2 RR-MTP -> N=4 CB{' -> N=8 CB' if n8 else ''} Transitions ===", flush=True)
     r0 = rid_gen
     rid_gen += 1
     cb.send_add(r0, short_ids[0], 64)
@@ -701,7 +703,7 @@ def main():
                     toks_tr[rk] = []
                     exp_tr[rk] = n1_ref[k][:36]
                 stage = 4
-            elif stage == 4 and len(toks_tr[r0]) >= 32:
+            elif stage == 4 and n8 and len(toks_tr[r0]) >= 32:
                 # Join 4 more -> enters N=8 B=8 parallel CB!
                 for k in (4, 5, 6, 7):
                     rk = rid_gen
@@ -716,7 +718,11 @@ def main():
             pending.discard(int(rh, 16))
     for rid, exp in exp_tr.items():
         assert toks_tr[rid] == exp, f"transition parity mismatch for rid={rid}"
-    print("  N=1 -> N=2 RR-MTP -> N=4 B=4 -> N=8 B=8 transitions: 8/8 EXACT: PASS", flush=True)
+    print(
+        f"  N=1 -> N=2 RR-MTP -> N=4 B=4{' -> N=8 B=8' if n8 else ''} transitions: "
+        f"{len(exp_tr)}/{len(exp_tr)} EXACT: PASS",
+        flush=True,
+    )
 
     cb.close()
 
