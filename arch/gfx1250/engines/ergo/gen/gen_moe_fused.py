@@ -16,7 +16,8 @@ What is different:
   order    down tasks wait for their tile's up tasks by polling flags that hold the epoch (as gen_moe_df.py): every wave of
            an up task stores the epoch to F[4 * task + wave] behind its device-scope output stores. All up tasks are taken
            before any down task, so waiting cannot deadlock.
-Options (none of them in the committed image; the .inc tells the caller the tile group and the cluster size):
+Two images are committed: k_cb_moe_fused_m64_ergo (no options) and k_cb_moe_fused_m64_c4_ergo (--inter=2 --mc). Options (the .inc tells
+the caller the tile group and the cluster size):
   --inter=N  neighbouring workgroups take the same column block of 2^N consecutive tiles; the grid covers whole groups of tiles.
   --mc       with --inter: dispatch in clusters of 2^N workgroups. Wave 0 loads the weights with a multicast mask of the
              cluster's tiles that hold the same expert, so they share one read. Before each stage it waits on the cluster barrier
@@ -36,7 +37,7 @@ import sys
 
 ERGO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TOOL = os.path.abspath(os.path.join(ERGO, "../../../../toolchain"))
-NAME = "k_cb_moe_fused_m64_ergo"
+NAME = "moe_fused_m64"
 KARG = 144
 
 BM, BN, BK = 64, 256, 256
@@ -62,6 +63,8 @@ STAGE = max(NARROW.end, WIDE.end)
 CLAIM = "--claim" in sys.argv                           # workgroups stay and take task after task from a counter
 INTER = next((int(x[8:]) for x in sys.argv if x.startswith("--inter=")), 0)      # log2 of the tiles whose equal column blocks are neighbours
 MC = "--mc" in sys.argv                                 # clusters of 2^INTER workgroups: tiles of one expert share each weight read
+NAME += "" if not MC else f"_c{1 << INTER}"
+NAME, PFX = f"k_cb_{NAME}_ergo", NAME.upper()
 THW, THX = (next((x[6:] for x in sys.argv if x.startswith(f"--{k}=")), "DEFAULT") for k in ("thw", "thx"))    # cache hints of the loads
 BASE = 16 if CLAIM else 0                               # LDS word 0: the workgroup's next task
 LDS = BASE + 2 * STAGE
@@ -650,8 +653,8 @@ def main():
     p = arg[0] if arg else os.path.join(ERGO, "serve", "kernels", NAME)
     open(p + ".asm", "w").write("\n".join(out) + "\n")
     open(p + ".inc", "w").write("\n".join(head[:2] + [f"; {NAME}.inc - launch metadata (gen/gen_moe_fused.py)",
-        f"%define MOE_FUSED_M64_BLOCK_X 128", f"%define MOE_FUSED_M64_LDS {LDS}", f"%define MOE_FUSED_M64_KARG_SIZE {KARG}",
-        f"%define MOE_FUSED_M64_TILES_LOG2 {INTER}", f"%define MOE_FUSED_M64_CLUSTER {1 << INTER if MC else 1}"]) + "\n")
+        f"%define {PFX}_BLOCK_X 128", f"%define {PFX}_LDS {LDS}", f"%define {PFX}_KARG_SIZE {KARG}",
+        f"%define {PFX}_TILES_LOG2 {INTER}", f"%define {PFX}_CLUSTER {1 << INTER if MC else 1}"]) + "\n")
     subprocess.run([sys.executable, f"{TOOL}/verify/g1250_hazard_fix.py", p + ".asm", "--", f"-I{TOOL}/isa/"], check=True)
 
 

@@ -85,6 +85,8 @@ ENGINE_KERNELS := \
 # Ergo kernel variants owned by the kernel/sampling agents (ergo/serve/kernels/*.asm):
 # every .asm there is built; the ones the engine requires are listed for check-kernels.
 AGENT_KERNELS_REQUIRED := \
+	k_cb_moe_fused_m64_ergo \
+	k_cb_moe_fused_m64_c4_ergo \
 	k_cb_attn_bf16kvw_q16_ergo \
 	k_cb_attn_bf16kvw_q8_ergo \
 	k_cb_quant_mxfp8_bf16_ergo \

@@ -8,7 +8,7 @@ ergo_moe_{up,dn}_m64_n256_k256_df and a float64 reference.
                     [--time] [--g N[,N]] [--ref TILES] [--img NAME[,NAME]]
 
 Cases: ROWS_LAYER_GPU = a tile table dumped by the engine (--tables: m*, e*, t* files); sROWS[xSEED] = synthetic routing;
-eSEED = edge cases (tiles of 1 to 64 rows, one expert in many tiles, experts 0 and 63). Suffixes: :h / :l experts with the most /
+eSEED = edge cases (tiles of 1 to 64 rows, one expert in many tiles, experts 0 and 63); hSEED = five tiles of two experts. Suffixes: :h / :l experts with the most /
 fewest rows first, :x launch only the live tiles.
 Every case: y and mid of the live rows must be the same bytes as from the pair, twice; --ref tiles are checked against numpy.
 The pair runs with a barrier between its two dispatches here (krun has no barrier-free enqueue)."""
@@ -32,6 +32,7 @@ ap.add_argument("--g", default="0", help="workgroups of the fused dispatch (0: o
 ap.add_argument("--time", action="store_true")
 ap.add_argument("--iters", type=int, default=20, help="timed iterations of three layers each")
 ap.add_argument("--no-check", action="store_true")
+ap.add_argument("--once", action="store_true", help="check each image with one dispatch, not two")
 ap.add_argument("--ref", type=int, default=4)
 a = ap.parse_args()
 W = Path(a.work)
@@ -80,6 +81,9 @@ def table(case):
         c = [64, 1, 16, 17, 32, 33, 48, 49, 63, 15, 31, 47] + [64] * 9 + [7] + list(g.integers(1, 65, 30))
         ex = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 63] + [20] * 10 + list(np.sort(g.integers(21, 63, 30)))
         return [(e, np.sort(g.choice(998, n, replace=False))) for e, n in zip(ex, c)], 998
+    if case[0] == "h":                                  # five tiles, two experts
+        g = np.random.default_rng(int(case[1:]))
+        return [(e, np.sort(g.choice(998, n, replace=False))) for e, n in ((3, 64), (3, 64), (3, 10), (9, 64), (9, 5))], 998
     if case[0] == "s":
         q = case[1:].split("x")
         M, g = int(q[0]), np.random.default_rng(int(q[1]) if len(q) > 1 else 0)
@@ -156,11 +160,11 @@ def main():
         nonlocal ep
         ep += 1
         if im != "pair":
-            nwg = g or (mx + 15) // 16 * 16 * 48
-            o = [f"kernel {image(im)}", "block 128", f"grid {nwg}", f"cluster {meta(im, 'CLUSTER')}", f"lds {meta(im, 'LDS')}", f"kargs {KARG + 112}"]
+            nwg, cl = g or (mx + 15) // 16 * 16 * 48, meta(im, "CLUSTER")       # cl > 1 needs a krun with the cluster directive
+            o = [f"kernel {image(im)}", "block 128", f"grid {nwg}"] + ([f"cluster {cl}"] if cl > 1 else []) + [f"lds {meta(im, 'LDS')}", f"kargs {KARG + 112}"]
             ptr = ("mid", "mids", "x", "xs", "wu", "wus", f"te{k}", f"tt{k}", f"me{k}")
             o += [f"arg {8 * i} ptr {p}" for i, p in enumerate(ptr)] + [f"arg 72 u32 {nwg}", f"arg 76 u32 {M}", "arg 80 ptr fl", f"arg 88 u32 {ep}"]
-            return o + [f"arg {off} ptr {p}" for off, p in ((96, "y"), (112, "mid"), (120, "mids"), (128, "wd"), (136, "wds"))] + ["stage", "cluster 1"]
+            return o + [f"arg {off} ptr {p}" for off, p in ((96, "y"), (112, "mid"), (120, "mids"), (128, "wd"), (136, "wds"))] + ["stage"] + (["cluster 1"] if cl > 1 else [])
         o = []
         for nm, f, up in ((UP, ui, 1), (DN, di, 0)):
             o += [f"kernel {image(nm)}", "block 128", f"grid {mx * (16 if up else 32)}", f"lds {f['LDS']}", "kargs 128"]
@@ -189,7 +193,7 @@ def main():
             L.append(f"buf {nm}{k} {v.nbytes} file {W}/{nm}{k}.in")
         job = dict(case=c, tl=tl, M=M, mx=mx, dumps=[], t=len(jobs))
         if not a.no_check:
-            for j, (im, g) in enumerate(imgs + imgs[1:]):
+            for j, (im, g) in enumerate(imgs + ([] if a.once else imgs[1:])):
                 L += ["stage clear", f"load y {W}/zero.in", f"load mid {W}/zero.in"] + stage(im, g, k, M, mx, n) + ["timestaged 0 1"]
                 d = W / f"o{k}_{j}"
                 L += [f"dump y {d}y 0 {n * 64 * 16384}", f"dump mid {d}m 0 {n * 64 * 4096}", f"dump mids {d}s 0 {n * 64 * 128}"]
