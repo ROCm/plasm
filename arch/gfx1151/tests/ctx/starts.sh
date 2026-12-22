@@ -19,7 +19,8 @@
 #      GAP (idle seconds between starts, default 0), STOP_AFTER (see above), GPU_LOCK (lock file, default /tmp/qwen4-gpu.lock; only for testing this script).
 # Exit: 0 when every start is ok, 1 when there were transient failures only, 2 when persistent (or a hang), 3 when the
 # GPU lock stayed busy for LOCK_WAIT s (default 3600) before a start (not run; recorded as neither a hang nor a fault),
-# 4 when the COLD=1 eviction failed before a start (not run, not recorded).
+# 4 when the COLD=1 eviction failed before a start (not run, not recorded; takes precedence over transient exit 1,
+# while persistent failure or hang exit 2 remains more severe).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="$(cd "$HERE/../../../.." && pwd)"
@@ -96,5 +97,5 @@ sys.exit(2 if persistent else (1 if any(fail) else 0))
 PY
 rc=$?
 [ "${lockout:-0}" = 1 ] && [ $rc = 0 ] && rc=3   # not every start ran
-[ "${evictfail:-0}" = 1 ] && [ $rc = 0 ] && rc=4
+[ "${evictfail:-0}" = 1 ] && [ $rc != 2 ] && rc=4
 exit $rc
