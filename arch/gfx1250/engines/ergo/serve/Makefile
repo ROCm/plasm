@@ -104,7 +104,8 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_router_fused_ergo \
 	$(foreach n,01 02 03 04 05 06 07 08 09 10 11 12 13 14,k_cb_qkv_fused_r$(n)_ergo) \
 	k_cb_attn_swa_fused_p4_ergo k_cb_attn_swa_fused_p6_ergo \
-	k_cb_ar1p_tail_tp4_ergo
+	k_cb_ar1p_tail_tp4_ergo \
+	k_cb_ar2p_tail_tp4_ergo k_cb_scat_opush_ergo
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))
@@ -140,6 +141,12 @@ WO_PUSH_SRC := \
 	k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo \
 	k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo
 AR_PUSH_KERNELS := $(patsubst %,%_push,$(WO_PUSH_SRC)) k_cb_scat_ar1p_tail_tp4_ergo k_cb_ar1p_norm_tp4_ergo
+# Two-hop all-reduce whose first hop the producer does (k_cb_ar2p_tail_tp4_ergo): o_proj GEMMs built with k_cb_dense_opush.inc
+WO_OPUSH_SRC := \
+	k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo \
+	k_cb_dense_wo_e0_m128_n128_k64_b6_w4_s1_ergo \
+	k_cb_dense_wo_e0_m128_n128_k64_b4_w4_s1_ergo
+AR_PUSH_KERNELS += $(patsubst %,%_opush,$(WO_OPUSH_SRC))
 ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL) $(LM_M96_KERNEL) $(AR_PUSH_KERNELS)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
 REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS) k_cb_moe_bucket_m64_ergo $(AR_NORM_KERNEL) $(AR_PUSH_KERNELS))
@@ -209,6 +216,8 @@ $(BUILD)/k_cb_lmhead_m96_ergo.bin: kernels/k_cb_lmhead_m48_ergo.asm Makefile | $
 
 $(patsubst %,$(BUILD)/%_push.bin,$(WO_PUSH_SRC)): $(BUILD)/%_push.bin: kernels/%.asm kernels/k_cb_dense_push.inc Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -p kernels/k_cb_dense_push.inc $< -o $@
+$(patsubst %,$(BUILD)/%_opush.bin,$(WO_OPUSH_SRC)): $(BUILD)/%_opush.bin: kernels/%.asm kernels/k_cb_dense_opush.inc Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -p kernels/k_cb_dense_opush.inc $< -o $@
 $(BUILD)/k_cb_scat_ar1p_tail_tp4_ergo.bin: kernels/k_cb_ar1p_tail_tp4_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DSCAT $< -o $@
 $(BUILD)/k_cb_ar1p_norm_tp4_ergo.bin: kernels/k_cb_ar1p_tail_tp4_ergo.asm Makefile | $(BUILD)
