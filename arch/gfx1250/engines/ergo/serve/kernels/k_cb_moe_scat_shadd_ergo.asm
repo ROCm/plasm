@@ -72,6 +72,7 @@ _code:
     R4_S_MOV_B32         2, S_TTMP9
     R4_S_LOAD_B256       4, 0, 0
     R4_S_LOAD_B256       12, 0, 32
+    R4_S_LOAD_B128       S_SH, 0, 64                ; sh, sh_norm
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; tid * 16 (f32 b128 offset)
     R4_V_LSHLREV_B32_E32 2, R_IMM(3), 0             ; tid * 8  (bf16 b64 offset)
     R4_V_AND_B32_E32     3, R_IMM(31), 0
