@@ -5,12 +5,14 @@
 ; hotswap/hotswap_core.asm:
 ;
 ;   flush writes   sfence + HDP flush (kfd_hdp_flush; a no-op for system memory)
-;   drain          kfd_sync: RELEASE_MEM fence behind everything queued
-;   sync           the same for the dispatch side, which also ends a batch that lost a dispatch
+;   drain          kfd_drain: RELEASE_MEM fence behind everything queued, unless a fence that
+;                  arrived already covers everything written (then there is nothing to wait for)
+;   sync           kfd_sync for the dispatch side, which also ends a batch that lost a dispatch
 ;                  (kfd_batch_reset) once the core has the failure to report
 ;   invalidate     kfd_pgm_cache_reset: forget the cached COMPUTE_PGM_* state
-;   flush icache   kfd_cache_flush: fenced system-scope ACQUIRE_MEM (instruction, L1, L2,
-;                  metadata, vector and scalar data caches)
+;   flush icache   kfd_cache_flush_next: the system-scope ACQUIRE_MEM (instruction, L1, L2,
+;                  metadata, vector and scalar data caches) is ordered in the ring in front of
+;                  the next dispatch; no fence of its own
 ;   enqueue        kfd_enqueue with the bundle address as the kernel descriptor;
 ;                  kfd_enqueue programs PGM_LO/HI and RSRC1/2/3 from the bundle, with the
 ;                  LDS size of the launch in RSRC2
@@ -46,11 +48,12 @@ default rel
 extern kfd_alloc
 extern kfd_enqueue
 extern kfd_sync
+extern kfd_drain
 extern kfd_batch_reset
 extern kfd_hdp_flush
 extern kfd_hdp_ptr
 extern kfd_pgm_cache_reset
-extern kfd_cache_flush
+extern kfd_cache_flush_next
 extern hs_init
 
 section .text
@@ -81,8 +84,10 @@ kfd_hs_flush_writes:
 
 ; drain (control plane): fails while its fence does not arrive, and for as long as the queue holds a
 ; batch that lost a dispatch to a full ring. It does not end that batch: nothing is published over it.
+; A queue that a completed fence already proved idle is not fenced again (kfd_drain): a swap at a
+; batch boundary costs no round trip to the GPU.
 kfd_hs_drain:
-    jmp kfd_sync
+    jmp kfd_drain
 
 ; sync (dispatch side, hs_sync). kfd_enqueue refused a dispatch of this batch when the ring was full and
 ; the GPU did not consume it (-1: the core's HS_E_NOROOM); from then on the runtime queues nothing more
@@ -103,8 +108,11 @@ kfd_hs_sync:
 kfd_hs_invalidate:
     jmp kfd_pgm_cache_reset
 
+; flush icache: the core calls this on a drained queue, with admission closed, before it publishes.
+; The invalidate does not have to be complete by then. It has to take effect before the first
+; instruction of the next dispatch is fetched, and the ring is executed in order.
 kfd_hs_flush_icache:
-    jmp kfd_cache_flush
+    jmp kfd_cache_flush_next
 
 ; (rdi=backend ctx, rsi=launch record, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier)
 ;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue: ring full and the GPU does not consume it, or

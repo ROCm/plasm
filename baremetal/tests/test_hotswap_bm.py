@@ -26,6 +26,11 @@ Scenarios:
                    consumer that never comes back makes the writer refuse instead (also through
                    hs_enqueue: HS_E_NOROOM), and the batch that lost a packet that way stays failed,
                    also when the consumer comes back, until its owner ends it
+  swap/*           what a swap costs and what it still proves: on a queue that is proved idle, hs_commit,
+                   hs_rollback, hs_rollback_all and hs_quiesce write no packet and wait for nothing, and
+                   the next dispatch is preceded by the system-scope acquire; with dispatches queued they
+                   fence once, those dispatches run the image that was published when they were queued,
+                   and a queue that stopped answering fails the swap with nothing published
   engine/*         the queue routines of the existing engines, taken from their sources (the dispatch
                    queue of each of the four Qwen4 engines, amd_m3_forward of amd_m3.inc), while the
                    consumer is held and comes back late: a refused packet ends the batch (q4_fatal with
@@ -74,6 +79,7 @@ HDP_CODE_WINDOW = (GOLD_OFF, 0x00200000)  # golden region + staging arena
 BANNER = "HOTSWAP-GFX1201: bare-metal live kernel hot-swap"
 FLOOD_MARK = 0x5EC00000  # BM_FLOOD_MARK of hotswap_host.asm
 HS_E_NOROOM, HS_E_DRAIN = -30, -23
+HT_GEN3_LDS = 8192  # the LDS a launch of generation 3 asks for (hs_e2e.inc)
 M3_STATE_OFF = ENGINE_OFF + ENGINE_M3_STATE  # state page of the M3 scenario: token, position, next token
 # q4_fatal code for a packet the ring refused: 0xE0FE in amd_qwen4.inc, 0xE0FE0000 | q4_queued_disps in the
 # three engines that report their fence timeout as 0xE0FF0000 | q4_queued_disps
@@ -514,7 +520,7 @@ def scenario_ring_padding(args, name):
         total += got
         return got
 
-    for target in range(20, 110, 3):
+    for target in range(20, 131, 3):
         # large packets up to the ring end, small ones across it and on to `target` dwords behind the start
         to_end = RING_DWORDS - wptr.value % RING_DWORDS
         need(flood(max(0, (to_end - 96) // (big + 4)), big, 64) == max(0, (to_end - 96) // (big + 4)), "walk")
@@ -544,6 +550,144 @@ def scenario_ring_padding(args, name):
     print(f"  {'ok  ' if ok else 'FAIL'} {name}: {total} packets, 64-dword ones into a full ring that ends just in "
           f"front of the ring end, for {len(floors)} positions of the floor ({min(floors, default=0)}.."
           f"{max(floors, default=0)} dwords behind the ring start); never lapped, executed once each, in order {why[:3]}")  # fmt: skip
+    return ok
+
+
+def expected(gen, i, base):
+    """out[i] of the test kernel of generation `gen` (arch/gfx1201/tests/hotswap/k_hs_gen*.s)."""
+    m = 0xFFFFFFFF
+    if gen == 0:
+        return (i * 3 + base) & m
+
+    def t(j, key=0xA5A5A5, mul=7):
+        return ((j ^ key) * mul + base) & m
+
+    if gen == 1:
+        return (t(i) + 2 * t(i ^ 63)) & m
+    if gen == 3:
+        return (t(i, 0x3C3C3C, 5) + 3 * t(i ^ 63, 0x3C3C3C, 5)) & m
+    return (i * 0x9E3779B1 + ((i >> 2) ^ 127 ^ 0x5A5A5A5A) + base) & m
+
+
+def scenario_round_trips(args, name):
+    """A swap on an idle queue costs no round trip; one with dispatches queued costs one, and proves them retired.
+
+    Runs behind the end-to-end test, on its context (the golden table is published, the queue is idle).
+    """
+    sim = BareMetalSim(build(args), args.objdump, quiet=not args.verbose)
+    assert sim.lib.bm_test_main() == 0 and not sim.errors, sim.errors[:3]
+    lib, why, n, state = sim.lib, [], 1003, {"base": 0x7000}
+    u64, u32, i64, vp = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64, ctypes.c_void_p
+    for fn, argtypes in {"hs_stage": (vp, u32, vp, u64, vp), "hs_commit": (vp, u32, u64), "hs_rollback": (vp, u32),
+                         "hs_rollback_all": (vp,), "hs_quiesce": (vp,), "hs_release": (vp, u64), "hs_sync": (vp,),
+                         "hs_enqueue": (vp, u32, u64, u32, ctypes.c_int32, u32)}.items():  # fmt: skip
+        getattr(lib, fn).argtypes, getattr(lib, fn).restype = argtypes, i64
+    ctx = ctypes.addressof(ctypes.c_char.in_dll(lib, "ht_ctx"))
+    wptr, fence = u64.in_dll(lib, "amd_m2_wptr"), u64.in_dll(lib, "amd_m2_fence_seq")
+    kernarg, out = DATA_OFF, DATA_OFF + PAGE
+    d = sim.model.dispatches
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    def image(gen):
+        size = (args.build / "hotswap_k" / f"k_hs_gen{gen}.kbn").stat().st_size
+        return (ctypes.addressof(ctypes.c_char.in_dll(lib, f"ht_gen{gen}")), size,
+                ctypes.addressof(ctypes.c_char.in_dll(lib, f"ht_rc{gen}")))  # fmt: skip
+
+    def stage(gen):
+        got = lib.hs_stage(ctx, 0, *image(gen))
+        need(got > 0, f"hs_stage of generation {gen} returned {got}")
+        return got
+
+    def prepare():
+        state["base"] = (state["base"] + 0x01000193) & 0xFFFFFFFF
+        sim.vram[kernarg : kernarg + 16] = struct.pack("<QII", VA_BASE + out, state["base"], n)
+        sim.vram[out : out + 4 * n] = b"\xee" * (4 * n)
+
+    def enqueue(gen):
+        return lib.hs_enqueue(ctx, 0, VA_BASE + kernarg, n, -1, HT_GEN3_LDS if gen == 3 else 0)
+
+    def exact(gen):
+        got = struct.unpack(f"<{n}I", sim.vram[out : out + 4 * n])
+        return all(got[i] == expected(gen, i, state["base"]) for i in range(n))
+
+    def host_ring(start, end):
+        return [struct.unpack_from("<I", sim.vram, RING_OFF + 4 * (pos % RING_DWORDS))[0] for pos in range(start, end)]
+
+    def dispatch(gen, what):
+        prepare()
+        start = wptr.value
+        rc = enqueue(gen)
+        group = host_ring(start, wptr.value)
+        rc = rc or lib.hs_sync(ctx)
+        need(rc == 0 and exact(gen), f"{what}: status {rc}, output of generation {gen} exact: {exact(gen)}")
+        return group
+
+    def system_first(group):
+        return len(group) >= 8 and not pm4.check_acquire_mem(group[0], group[1:8], pm4.GCR_SYSTEM)
+
+    def quiet(call, what):
+        before = (wptr.value, fence.value, sim.delays, len(d))
+        rc = call()
+        after = (wptr.value, fence.value, sim.delays, len(d))
+        need(rc == 0 and after == before, f"{what}: status {rc}, ring/fence/sleeps/dispatches {before} -> {after}")
+
+    dispatch(0, "golden")
+    # 1. idle queue
+    g1 = stage(1)
+    quiet(lambda: lib.hs_commit(ctx, 0, g1), "hs_commit on an idle queue")
+    quiet(lambda: lib.hs_rollback(ctx, 0), "hs_rollback on an idle queue")
+    quiet(lambda: lib.hs_commit(ctx, 0, g1), "pointer-only hs_commit on an idle queue")
+    quiet(lambda: lib.hs_quiesce(ctx), "hs_quiesce on an idle queue")
+    fences = fence.value
+    group = dispatch(1, "first dispatch after the swap")
+    need(system_first(group), f"the dispatch after a swap does not start with the system acquire: "
+         f"{[hex(x) for x in group[:8]]}")  # fmt: skip
+    need(fence.value == fences + 1 and d[-1]["code_va"] == g1 + 256, "the dispatch after the swap")
+    # 2. dispatches queued and not synced: one fence, they run the image published when they were queued
+    g3 = stage(3)
+    prepare()
+    ran, fences = len(d), fence.value
+    need(all(enqueue(1) == 0 for _ in range(3)), "hs_enqueue of the three dispatches in flight")
+    need(lib.hs_commit(ctx, 0, g3) == 0, "hs_commit with dispatches in flight")
+    need(len(d) == ran + 3 and fence.value == fences + 1, f"{len(d) - ran} of 3 ran, {fence.value - fences} fences")
+    need(all(x["code_va"] == g1 + 256 for x in d[ran:]) and exact(1), "a dispatch in flight did not run generation 1")
+    need(lib.hs_release(ctx, g1) == 0, "the replaced image is not releasable after the commit")
+    group = dispatch(3, "first dispatch after the swap in flight")
+    need(system_first(group) and d[-1]["code_va"] == g3 + 256, "the dispatch after the swap in flight")
+    # 3. the rollback of every slot: one store on an idle queue, one fence with dispatches queued
+    quiet(lambda: lib.hs_rollback_all(ctx), "hs_rollback_all on an idle queue")
+    dispatch(0, "after hs_rollback_all")
+    quiet(lambda: lib.hs_commit(ctx, 0, g3), "pointer-only hs_commit of a resident image")
+    prepare()
+    ran, fences = len(d), fence.value
+    need(all(enqueue(3) == 0 for _ in range(2)), "hs_enqueue of the two dispatches in flight")
+    need(lib.hs_rollback_all(ctx) == 0 and fence.value == fences + 1, "hs_rollback_all with dispatches in flight")
+    need(len(d) == ran + 2 and all(x["code_va"] == g3 + 256 for x in d[ran:]) and exact(3),
+         "a dispatch in flight did not run generation 3")  # fmt: skip
+    need(lib.hs_release(ctx, g3) == 0, "the image hs_rollback_all unpublished is not releasable after its proof")
+    dispatch(0, "after hs_rollback_all in flight")
+    # 4. a queue that stops answering with dispatches in flight: the commit fails, nothing is published
+    g1 = stage(1)
+    prepare()
+    need(all(enqueue(0) == 0 for _ in range(2)), "hs_enqueue before the queue stopped")
+    sim.dead, ran, delays = True, len(d), sim.delays
+    need(lib.hs_commit(ctx, 0, g1) == HS_E_DRAIN, "hs_commit succeeded although its fence did not come back")
+    need(2900 <= sim.delays - delays <= 3100 and len(d) == ran, "the commit did not wait for exactly one timeout")
+    sim.dead = False
+    need(lib.hs_sync(ctx) == 0 and len(d) == ran + 2 and exact(0), "the dispatches in flight after the queue came back")
+    dispatch(0, "the published image after the failed commit")
+    quiet(lambda: lib.hs_commit(ctx, 0, g1), "hs_commit of the staged image once the queue is idle")
+    dispatch(1, "after the commit that succeeded")
+    stale = [x for x in d if x["stale"]]
+    need(not stale and not sim.errors and not check_stream(sim), f"stale={len(stale)} {sim.errors[:2]}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: commit, rollback, rollback of every slot and quiesce on an idle queue "
+          f"wrote no packet and waited for nothing; with dispatches in flight each fenced once and those "
+          f"dispatches ran the image published when they were queued; a dead queue failed the commit in flight "
+          f"(HS_E_DRAIN after one timeout, nothing published) {why[:3]}")  # fmt: skip
     return ok
 
 
@@ -812,6 +956,7 @@ SCENARIOS = {
     "ring/padding": scenario_ring_padding,
     "ring/dead-consumer": lambda a, n: scenario_ring_dead(a, n, through_core=False),
     "ring/dead-consumer-hs-enqueue": lambda a, n: scenario_ring_dead(a, n, through_core=True),
+    "swap/round-trips": scenario_round_trips,
     # the existing engines: their own queue routines, assembled from the engine sources
     "engine/qwen4-lost-dispatch": q4_engine("amd_qwen4.inc"),
     "engine/qwen4-dflash2-lost-dispatch": q4_engine("amd_qwen4_dflash2.inc"),

@@ -25,7 +25,8 @@
 ;                  once the ring is drained (amd_m2_batch_reset)
 ;   invalidate     forget which bundle / workgroup size the queue was programmed with
 ;   flush icache   system-scope ACQUIRE_MEM (HSBM_GCR_SYSTEM: instruction, L1, L2, metadata,
-;                  vector and scalar data caches), fenced
+;                  vector and scalar data caches), ordered in the ring in front of the next
+;                  dispatch: no packet and no fence of its own
 ;   enqueue        fresh PM4 from the published launch record: PGM_LO/HI, RSRC1/2/3 (the
 ;                  LDS size of the launch in RSRC2), USER_DATA, NUM_THREAD_X,
 ;                  DISPATCH_DIRECT. Nothing queued is edited; if the ring is full and
@@ -106,7 +107,7 @@ hsbm_last_block:    resd 1
 hsbm_last_lds:      resd 1
 hsbm_ready:         resd 1
 hsbm_result:        resd 1
-                    resd 1
+hsbm_flush_next:    resd 1                          ; a system-scope acquire is owed to the next dispatch
 %endmacro
 
 %macro HSBM_DW 1
@@ -240,37 +241,21 @@ amd_hs_sync:
     ret
 
 ; ----------------------------------------------------------------------------
-; amd_hs_flush_icache() -> rax: fenced system-scope cache invalidate
+; amd_hs_flush_icache() -> rax (0): the system-scope cache invalidate is owed to the next
+; dispatch. Kernel code changed (or may have): amd_hs_enqueue puts the system-scope
+; ACQUIRE_MEM in front of the next dispatch it queues, behind a CS_PARTIAL_FLUSH when
+; packets of the same batch are queued before it. The MEC executes the ring in order, so
+; every instruction of that dispatch and of all later ones is fetched after the
+; instruction cache, L1 and L2 were invalidated, and after every host write that was
+; flushed before this call. Nothing is queued and nothing is waited for here: a round
+; trip to the GPU for an invalidate that only the next dispatch needs is a wake-up of
+; the command processor that buys nothing. (The first dispatch behind a fence gets that
+; acquire anyway; this states the requirement instead of relying on the convention, and
+; it holds when packets are queued.)
 ; ----------------------------------------------------------------------------
 amd_hs_flush_icache:
-    push rbx
-    push rbp
-    lea rbx,[amd_m2_pkt_buf]
-    xor ebp,ebp
-    cmp dword [hsbm_queued],0
-    je .acquire
-    HSBM_DW 0xC0004600
-    HSBM_DW 0x80000407
-.acquire:
-    HSBM_DW 0xC0065800
-    HSBM_DW 0
-    HSBM_DW 0xFFFFFFFF
-    HSBM_DW 0x00FFFFFF
-    HSBM_DW 0
-    HSBM_DW 0
-    HSBM_DW 10
-    HSBM_DW HSBM_GCR_SYSTEM
-    mov rsi,rbx
-    mov ecx,ebp
-    call amd_m2_ring_append
-    pop rbp
-    pop rbx
-    test eax,eax
-    jnz .full
-    inc dword [hsbm_queued]
-    jmp amd_hs_sync
-.full:
-    mov rax,-1
+    mov dword [hsbm_flush_next],1
+    xor eax,eax
     ret
 
 ; ----------------------------------------------------------------------------
@@ -294,6 +279,8 @@ amd_hs_enqueue:
 
     cmp dword [hsbm_queued],0
     je .first
+    cmp dword [hsbm_flush_next],0
+    jne .system                                     ; amd_hs_flush_icache: this dispatch waits for a system acquire
     test r9d,r9d
     jz .program
     HSBM_DW 0xC0004600
@@ -301,8 +288,13 @@ amd_hs_enqueue:
     mov eax,HSBM_GCR_AGENT
     cmp r9d,HS_BAR_SYSTEM
     jne .acquire
+    jmp .first
+.system:
+    HSBM_DW 0xC0004600
+    HSBM_DW 0x80000407
 .first:
     mov eax,HSBM_GCR_SYSTEM                         ; first dispatch after a fence: instruction cache included
+    mov dword [hsbm_flush_next],0                   ; the acquire amd_hs_flush_icache ordered is this one
 .acquire:
     HSBM_DW 0xC0065800
     HSBM_DW 0
@@ -379,7 +371,9 @@ amd_hs_enqueue:
     xor eax,eax
     jmp .out
 .full:
-    ; nothing was queued: the next dispatch programs everything again
+    ; nothing was queued: the next dispatch programs everything again, behind a system acquire
+    ; (the one this group may have carried is not in the ring)
+    mov dword [hsbm_flush_next],1
     call amd_hs_invalidate
     mov rax,-1
 .out:

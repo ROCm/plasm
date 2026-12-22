@@ -25,11 +25,11 @@
 ;   hs_golden        install the reviewed baseline image of a slot      (before hs_seal)
 ;   hs_seal          make the goldens immutable and publish epoch 1
 ;   hs_stage         validate + copy a candidate into a fresh cell      (nothing published)
-;   hs_commit        drain, invalidate caches, publish                  (the swap)
+;   hs_commit        prove the queue idle, order the cache invalidate, publish   (the swap)
 ;   hs_rollback      publish the golden image of one slot again
 ;   hs_rollback_all  publish the golden table itself with one store, before anything
-;                    else; then prove the queue idle and invalidate the caches
-;   hs_quiesce       prove the queue idle and invalidate the caches (after a rollback
+;                    else; then prove the queue idle and order the cache invalidate
+;   hs_quiesce       prove the queue idle and order the cache invalidate (after a rollback
 ;                    whose proof failed)
 ;   hs_release       give a staged or retired cell back
 ;   hs_enqueue       dispatch a slot through the published epoch
@@ -89,11 +89,29 @@
 ;   1. flush writes     host writes to code memory are visible to the GPU (HDP)
 ;   2. drain            every queued dispatch has retired (backend fence)
 ;   3. invalidate       host-side caches keyed on a code object are dropped
-;   4. flush icache     system-scope instruction/L1/L2 invalidate, completed
+;   4. flush icache     a system-scope instruction/L1/L2 invalidate is in effect for everything
+;                       dispatched from here on (completed, or ordered ahead of it in the queue)
 ;   5. build            spare table := published table with the slot's record replaced
 ;   6. rebind           backend re-records baked streams for the new table (optional)
 ;   7. publish          sfence; xchg [HSX_ACTIVE], spare; then reopen admission
 ; The image itself was written, flushed to the GPU and read back by hs_stage before.
+;
+; What costs time. On the queues Plasm drives, a round trip to the GPU is a wake-up of
+; its command processor: about 10 us on an R9700, whatever is queued. The sequence
+; above needs none of its own when the queue is already proved idle, which is the
+; normal case (a swap between two batches):
+;   * step 2 asks the backend whether everything queued has retired. A backend that
+;     knows it (its last fence arrived and nothing was queued since) says so at once;
+;     only otherwise does it fence and wait.
+;   * step 4 does not need the invalidate to be complete at the publication. It needs
+;     the GPU to execute it before it fetches the first instruction of the next
+;     dispatch. A command queue is executed in order, so the backend may put the
+;     invalidate in the queue ahead of that dispatch instead of waiting for it now.
+; Neither changes what a caller observes: when hs_commit returns 0 every dispatch
+; queued before it has retired, the image it replaced is releasable, and the next
+; dispatch runs the new image with freshly fetched code. What a commit on an idle
+; queue no longer does is notice a GPU that stopped answering: the next hs_sync
+; reports that.
 ; ============================================================================
 
 %ifndef PLASM_HOTSWAP_INC
@@ -294,9 +312,13 @@
 %define HSB_TARGET_ID       0x08            ; u32 KB_TGT_*
 %define HSB_QUEUE           0x0C            ; u32 KB_Q_*: the queue kind this backend drives (one of the target's KBT_QUEUES)
 %define HSB_FLUSH_WRITES    0x10            ; ()                       host writes to code memory are visible to the GPU
-%define HSB_DRAIN           0x18            ; () -> status             every queued dispatch has retired
+%define HSB_DRAIN           0x18            ; () -> status             every queued dispatch has retired (no wait when
+                                            ;                          the backend has that proved already)
 %define HSB_INVALIDATE      0x20            ; ()                       drop host-side caches keyed on a code object
-%define HSB_FLUSH_ICACHE    0x28            ; () -> status             system-scope instruction/L1/L2 invalidate, completed
+%define HSB_FLUSH_ICACHE    0x28            ; () -> status             system-scope instruction/L1/L2 invalidate that
+                                            ;   takes effect before any instruction of a later dispatch is fetched:
+                                            ;   completed, or queued ahead of the next dispatch. Called on a drained
+                                            ;   queue, after HSB_FLUSH_WRITES, with admission closed.
 %define HSB_REBIND          0x30            ; (rsi=old table, rdx=new table) -> status    optional
 %define HSB_ENQUEUE         0x38            ; (rsi=&HSE, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier) -> status:
                                             ;   0 queued; < 0 nothing queued (queue full and the GPU does not consume it)

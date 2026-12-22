@@ -25,10 +25,19 @@ Scenarios (each in its own process; all must end as stated):
   engine/*         the batch pattern of the existing engines (kfd_enqueue for every dispatch, no status
                    looked at, one kfd_sync whose status decides) while the consumer stalls and comes
                    back late: the kfd_sync fails, the step never looks complete
+  swap/*           what a swap costs and what it still proves: on a queue that a fence already proved
+                   idle, hs_commit, hs_rollback, hs_rollback_all and hs_quiesce write no packet and wait
+                   for nothing, and the next dispatch is preceded by the system-scope acquire; with
+                   dispatches queued they fence once, those dispatches run the image that was published
+                   when they were queued, and a queue that stopped answering fails the swap with
+                   nothing published
+  runtime/*        kfd_drain and kfd_cache_flush_next of the runtime by themselves: code rewritten
+                   while a batch is open runs fresh behind the ordered acquire
   concurrent/*     a dispatch thread and a control thread in the core at the same time
   abi/*            the stack-alignment check at the runtime's entry points reports a misaligned call
   control/*        negative controls: with the instruction-cache, L1 or L2 invalidate or the HDP flush
-                   made ineffective in the model, the end-to-end test must FAIL; setup failures are
+                   made ineffective in the model, the end-to-end test must FAIL; without
+                   kfd_cache_flush_next the rewritten code of runtime/* runs stale; setup failures are
                    reported and not skipped; a dead queue ends the run at its first timeout
 
 Usage: hs_sim.py --lib build/sim/libkfd_hotswap_sim.so --ring-lib build/sim/libkfd_hotswap_ring16k.so
@@ -69,7 +78,8 @@ SYS_READ, SYS_WRITE, SYS_CLOSE, SYS_MMAP, SYS_IOCTL, SYS_EXIT, SYS_CLOCK_GETTIME
 )
 EV_DOORBELL, EV_HDP, EV_MISALIGNED = 0x51D00001, 0x51D00002, 0x51D00100
 ENTRIES = ("?", "kfd_init", "kfd_alloc", "kfd_dispatch", "kfd_enqueue", "kfd_kick", "kfd_sync",
-           "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini", "kfd_batch_reset")  # fmt: skip
+           "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini", "kfd_batch_reset", "kfd_drain",
+           "kfd_cache_flush_next")  # fmt: skip
 ENOENT, EINVAL, ENOMEM, EFAULT = 2, 22, 12, 14
 
 IOC_ACQUIRE_VM, IOC_ALLOC, IOC_MAP, IOC_CREATE_QUEUE, IOC_DESTROY_QUEUE = (
@@ -425,7 +435,8 @@ def bind(lib):
     """Prototypes of the runtime and core routines the scenarios call directly."""
     u64, u32, i64, vp = ctypes.c_uint64, ctypes.c_uint32, ctypes.c_int64, ctypes.c_void_p
     for name, args in {
-        "kfd_init": (), "kfd_sync": (), "kfd_cache_flush": (), "kfd_batch_reset": (),
+        "kfd_init": (), "kfd_sync": (), "kfd_cache_flush": (), "kfd_batch_reset": (), "kfd_drain": (),
+        "kfd_cache_flush_next": (),
         "kfd_enqueue": (u64, u64, u32, u32, u32, u32),
         "kfd_dispatch": (u64, u64, u32, u32, u32), "hs_golden": (vp, u32, vp, u64, vp), "hs_seal": (vp,),
         "hs_stage": (vp, u32, vp, u64, vp), "hs_commit": (vp, u32, u64), "hs_rollback": (vp, u32),
@@ -436,6 +447,7 @@ def bind(lib):
         getattr(lib, name).restype = i64
     lib.kfd_alloc.argtypes, lib.kfd_alloc.restype = (u64, u64), u64
     lib.kfd_kick.argtypes, lib.kfd_kick.restype = (), None
+    lib.kfd_pgm_cache_reset.argtypes, lib.kfd_pgm_cache_reset.restype = (), None
     lib.hs_test_main.argtypes, lib.hs_test_main.restype = (u32, u32), ctypes.c_int
     lib.kfd_sim_call_misaligned.argtypes, lib.kfd_sim_call_misaligned.restype = (vp,), None
     return lib
@@ -1086,6 +1098,252 @@ def scenario_concurrent(args, name, swaps=120):
     return ok
 
 
+class Swapper:
+    """The core and its Linux backend driven call by call: one context, generation 0 as the golden of slots 0 and 1."""
+
+    N = 1003
+
+    def __init__(self, args, *, placement=KHO_GTT, **sim_kw):
+        self.sim = KfdSim(args.lib, args.objdump, quiet=True, **sim_kw)
+        self.lib = lib = bind(self.sim.lib)
+        assert lib.kfd_init() == 0, "kfd_init"
+        data = lib.kfd_alloc(0x10000, ALLOC_GTT_COHERENT)
+        self.kernarg, self.out, self.base, self.why = data, data + PAGE, 0x9000, []
+        self.ctx = ctypes.addressof(ctypes.c_char.in_dll(lib, "ht_ctx"))
+        self.image = {g: (ctypes.addressof(ctypes.c_char.in_dll(lib, f"ht_gen{g}")), len(bundle(g)),
+                          ctypes.addressof(ctypes.c_char.in_dll(lib, f"ht_rc{g}"))) for g in range(4)}  # fmt: skip
+        assert lib.ht_open(self.ctx, placement) == 0, self.sim.output.decode()
+        assert lib.hs_golden(self.ctx, 0, *self.image[0]) > 0 and lib.hs_golden(self.ctx, 1, *self.image[0]) > 0
+        assert lib.hs_seal(self.ctx) == 0, "hs_seal"
+
+    def need(self, cond, what):
+        if not cond:
+            self.why.append(what)
+
+    def written(self):
+        """Dwords the runtime has written to the ring (a kick publishes its write pointer)."""
+        self.lib.kfd_kick()
+        return self.sim.published()
+
+    def prepare(self):
+        self.base = (self.base + 0x01000193) & 0xFFFFFFFF
+        ctypes.memmove(self.kernarg, struct.pack("<QII", self.out, self.base, self.N), 16)
+        ctypes.memset(self.out, 0xEE, 4 * self.N)
+
+    def enqueue(self, slot, gen):
+        return self.lib.hs_enqueue(self.ctx, slot, self.kernarg, self.N, -1, 8192 if gen == 3 else 0)
+
+    def exact(self, gen):
+        got = struct.unpack(f"<{self.N}I", ctypes.string_at(self.out, 4 * self.N))
+        return all(got[i] == expected(gen, i, self.base) for i in range(self.N))
+
+    def dispatch(self, slot, gen, what):
+        """One dispatch of `slot` and its sync; the output must be the one of `gen`. -> the packets it queued."""
+        self.prepare()
+        start = self.written()
+        rc = self.enqueue(slot, gen)
+        group = [d for d in self.sim.ring_dwords(start, self.written()) if d != 0xFFFF1000]
+        rc = rc or self.lib.hs_sync(self.ctx)
+        self.need(
+            rc == 0 and self.exact(gen), f"{what}: status {rc}, output of generation {gen} exact: {self.exact(gen)}"
+        )
+        return group
+
+    def stage(self, slot, gen):
+        image = self.lib.hs_stage(self.ctx, slot, *self.image[gen])
+        self.need(image > 0, f"hs_stage of generation {gen} returned {image}")
+        return image
+
+    def quiet(self, call, what):
+        """A control operation on a queue that is proved idle: status 0, no packet written, no fence, no wait."""
+        before = (self.written(), self.sim.model.fences, self.sim.events.count("doorbell"), len(self.sim.pending))
+        rc = call()
+        doorbells = self.sim.events.count("doorbell")  # before the kick of written()
+        after = (self.written(), self.sim.model.fences, doorbells, len(self.sim.pending))
+        self.need(
+            rc == 0 and after == before, f"{what}: status {rc}, ring/fences/doorbells/pending {before} -> {after}"
+        )
+
+    def finish(self):
+        sim = self.sim
+        stale = [x for x in sim.model.dispatches if x["stale"]]
+        self.need(not stale and not sim.errors and not sim.misaligned, f"stale={len(stale)} errors={sim.errors[:2]}")
+        self.need(not check_stream(sim), f"packets: {check_stream(sim)[:2]}")
+        return not self.why
+
+
+def starts_with_system_acquire(group, *, flushed=False):
+    """A packet group that begins with the system-scope ACQUIRE_MEM (behind a CS_PARTIAL_FLUSH when `flushed`)."""
+    if flushed:
+        if group[:2] != [0xC0004600, 0x80000407]:
+            return False
+        group = group[2:]
+    return len(group) >= 8 and not pm4.check_acquire_mem(group[0], group[1:8], pm4.GCR_SYSTEM)
+
+
+def scenario_round_trips(args, name, **sim_kw):
+    """A swap on an idle queue costs no round trip; one with dispatches queued costs one, and proves them retired."""
+    s = Swapper(args, **sim_kw)
+    sim, lib, ctx, need = s.sim, s.lib, s.ctx, s.need
+    need(sim.model.fences == 1, f"hs_seal fenced {sim.model.fences} times (the packets of kfd_init were pending)")
+    s.dispatch(0, 0, "golden")
+
+    # 1. idle queue: stage, commit, a commit of another slot right behind it, rollback, quiesce
+    g1 = s.stage(0, 1)
+    s.quiet(lambda: lib.hs_commit(ctx, 0, g1), "hs_commit on an idle queue")
+    g2 = s.stage(1, 2)
+    s.quiet(lambda: lib.hs_commit(ctx, 1, g2), "a second hs_commit without a dispatch in between")
+    s.quiet(lambda: lib.hs_rollback(ctx, 1), "hs_rollback on an idle queue")
+    s.quiet(lambda: lib.hs_quiesce(ctx), "hs_quiesce on an idle queue")
+    need(lib.hs_release(ctx, g2) == 0, "the image a rollback on an idle queue unpublished is not releasable")
+    fences = sim.model.fences
+    group = s.dispatch(0, 1, "first dispatch after the swap")
+    need(starts_with_system_acquire(group), f"the dispatch after a swap does not start with the system acquire: "
+         f"{[hex(d) for d in group[:8]]}")  # fmt: skip
+    need(sim.model.fences == fences + 1, "the dispatch after the swap was fenced more than once")
+    s.dispatch(1, 0, "the slot that was rolled back")
+
+    # 2. dispatches queued and not synced: the commit fences once, they run the image published when they
+    #    were queued, and the image the commit replaced is releasable when it returns
+    g3 = s.stage(0, 3)
+    s.prepare()
+    ran, fences = len(sim.model.dispatches), sim.model.fences
+    need(all(s.enqueue(0, 1) == 0 for _ in range(3)), "hs_enqueue of the three dispatches in flight")
+    need(lib.hs_commit(ctx, 0, g3) == 0, "hs_commit with dispatches in flight")
+    d = sim.model.dispatches
+    need(len(d) == ran + 3 and sim.model.fences == fences + 1 and not sim.pending,
+         f"{len(d) - ran} of 3 dispatches ran, {sim.model.fences - fences} fences, {len(sim.pending)} submissions pending")  # fmt: skip
+    need(all(x["code_va"] == g1 + 256 for x in d[ran:]) and s.exact(1), "a dispatch in flight did not run generation 1")
+    need(lib.hs_release(ctx, g1) == 0, "the replaced image is not releasable after the commit")
+    group = s.dispatch(0, 3, "first dispatch after the swap in flight")
+    need(starts_with_system_acquire(group) and d[-1]["code_va"] == g3 + 256, "the dispatch after the swap in flight")
+
+    # 3. the same for the rollback of every slot: one store on an idle queue, one fence with dispatches queued
+    s.quiet(lambda: lib.hs_rollback_all(ctx), "hs_rollback_all on an idle queue")
+    s.dispatch(0, 0, "after hs_rollback_all")
+    s.quiet(lambda: lib.hs_commit(ctx, 0, g3), "pointer-only hs_commit of a resident image")
+    s.prepare()
+    ran, fences = len(d), sim.model.fences
+    need(all(s.enqueue(0, 3) == 0 for _ in range(2)), "hs_enqueue of the two dispatches in flight")
+    need(lib.hs_rollback_all(ctx) == 0 and sim.model.fences == fences + 1, "hs_rollback_all with dispatches in flight")
+    need(len(d) == ran + 2 and all(x["code_va"] == g3 + 256 for x in d[ran:]) and s.exact(3),
+         "a dispatch in flight did not run generation 3")  # fmt: skip
+    need(lib.hs_release(ctx, g3) == 0, "the image hs_rollback_all unpublished is not releasable after its proof")
+    s.dispatch(0, 0, "after hs_rollback_all in flight")
+
+    # 4. a queue that stops answering with dispatches in flight: the commit fails, nothing is published
+    g1 = s.stage(0, 1)
+    s.prepare()
+    need(all(s.enqueue(0, 0) == 0 for _ in range(2)), "hs_enqueue before the queue stopped")
+    sim.dead_after, ran, polls = len(d), len(d), sim.dead_polls
+    need(lib.hs_commit(ctx, 0, g1) == HS_E_DRAIN, "hs_commit succeeded although its fence did not come back")
+    need(0 < sim.dead_polls - polls <= 3 and len(d) == ran, "the commit did not wait for exactly one timeout")
+    need(lib.hs_release(ctx, g1) == 0, "the image of the failed commit is not a staged image any more")
+    sim.dead_after = None
+    sim.run_pending()
+    need(
+        lib.hs_sync(ctx) == 0 and len(d) == ran + 2 and s.exact(0), "the dispatches in flight after the queue came back"
+    )
+    s.dispatch(0, 0, "the published image after the failed commit")
+
+    # 5. a queue that stops answering while it is idle: the commit touches no packet, so it cannot notice;
+    #    the first sync behind it does, and the dispatch runs the image the commit published once the
+    #    queue answers again
+    g2 = s.stage(0, 2)
+    sim.dead_after = len(d)
+    s.quiet(lambda: lib.hs_commit(ctx, 0, g2), "hs_commit on an idle queue that stopped answering")
+    s.prepare()
+    need(
+        s.enqueue(0, 2) == 0 and lib.hs_sync(ctx) == HS_E_DRAIN, "the sync behind that commit did not report the queue"
+    )
+    sim.dead_after = None
+    sim.run_pending()
+    need(lib.hs_sync(ctx) == 0 and s.exact(2) and d[-1]["code_va"] == g2 + 256, "the dispatch behind that commit")
+    ok = s.finish()
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: commit, rollback, rollback of every slot and quiesce on an idle queue "
+          f"wrote no packet and waited for nothing; with dispatches in flight each fenced once and those "
+          f"dispatches ran the image published when they were queued; a dead queue failed the commit in flight "
+          f"(HS_E_DRAIN, nothing published); {len(d)} dispatches, {sim.model.fences} fences {s.why[:3]}")  # fmt: skip
+    return ok
+
+
+def scenario_flush_next(args, name, *, flush=True):
+    """Code rewritten while a batch is open: kfd_cache_flush_next orders the system acquire in front of the next
+    dispatch, without a fence. Without it (flush=False, the negative control) that dispatch runs stale code.
+
+    The host may rewrite the code here because it saw the dispatch that ran it finish, by its output and
+    without a fence; the batch is still open. (Through the hot-swap core the invalidate is only ever ordered
+    on a drained queue, where the next dispatch opens a batch and gets the acquire anyway.)
+    """
+    sim = KfdSim(args.lib, args.objdump, quiet=True)
+    lib, why = bind(sim.lib), []
+    assert lib.kfd_init() == 0, "kfd_init"
+    arena = lib.kfd_alloc(0x40000, ALLOC_GTT_EXEC)
+    code, kernarg, out, n = arena, arena + 0x10000, arena + 0x20000, 1000
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    def enqueue(gen):
+        threads = (n + 3) // 4 if gen == 2 else n
+        block = RESOURCES[gen][3]
+        return lib.kfd_enqueue(code, kernarg, (threads + block - 1) // block * block, block, 0, 0)
+
+    def written():
+        lib.kfd_kick()
+        return sim.published()
+
+    def exact(gen):
+        got = struct.unpack(f"<{n}I", ctypes.string_at(out, 4 * n))
+        return all(got[i] == expected(gen, i, 0x4400) for i in range(n))
+
+    ctypes.memmove(kernarg, struct.pack("<QII", out, 0x4400, n), 16)
+    ctypes.memset(out, 0xEE, 4 * n)
+    image = bundle(1)
+    ctypes.memmove(code, image + struct.pack("<I", 0xBFB00000) * 64, len(image) + 256)
+    # kfd_drain: a fence only when something is not proved yet
+    fences = sim.model.fences
+    need(lib.kfd_drain() == 0 and sim.model.fences == fences + 1, "kfd_drain did not fence the packets of kfd_init")
+    at = written()
+    need(lib.kfd_drain() == 0 and sim.model.fences == fences + 1 and written() == at, "kfd_drain fenced an idle queue")
+    # a batch is opened with generation 1; the GPU runs it (the kick) and every cache level holds its code
+    need(enqueue(1) == 0, "the dispatch that opens the batch")
+    start = written()
+    need(exact(1) and sim.model.fences == fences + 1, "the first dispatch of the batch did not run at the kick")
+    # the same address gets generation 2, and is dispatched again in the same batch, without a barrier
+    image = bundle(2)
+    ctypes.memmove(code, image + struct.pack("<I", 0xBFB00000) * 64, len(image) + 256)
+    ctypes.memset(out, 0xEE, 4 * n)
+    lib.kfd_pgm_cache_reset()
+    if flush:
+        need(lib.kfd_cache_flush_next() == 0, "kfd_cache_flush_next")
+    need(enqueue(2) == 0, "the dispatch of the rewritten code")
+    middle = written()
+    need(enqueue(2) == 0, "a second dispatch of the rewritten code")
+    first = [d for d in sim.ring_dwords(start, middle) if d != 0xFFFF1000]
+    second = [d for d in sim.ring_dwords(middle, written()) if d != 0xFFFF1000]
+    need(starts_with_system_acquire(first, flushed=True) == flush, f"first group: {[hex(d) for d in first[:10]]}")
+    need(second[0] not in (0xC0004600, 0xC0065800), "the acquire was queued twice")
+    need(sim.model.fences == fences + 1, "kfd_cache_flush_next fenced")
+    need(lib.kfd_drain() == 0 and sim.model.fences == fences + 2, "kfd_drain behind dispatches")
+    stale = [x for x in sim.model.dispatches if x["stale"]]
+    if flush:
+        need(
+            exact(2) and not stale and not sim.errors and not check_stream(sim), f"stale={len(stale)} {sim.errors[:2]}"
+        )
+    else:
+        need(not exact(2) and (stale or sim.errors), f"the stale code was NOT detected: output exact={exact(2)}")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: code rewritten in an open batch "
+          + ("ran fresh behind CS_PARTIAL_FLUSH + the system acquire that kfd_cache_flush_next ordered, without a "
+             "fence; kfd_drain fenced only what was not proved" if flush else
+             f"ran from a stale cache without kfd_cache_flush_next: detected ({len(stale)} stale dispatches, "
+             f"{len(sim.errors)} model errors)")
+          + f" {why[:3]}")  # fmt: skip
+    return ok
+
+
 def e2e(**kw):
     return lambda a, n: scenario_e2e(a, n, **kw)
 
@@ -1119,12 +1377,17 @@ SCENARIOS = {
     # the existing engines: kfd_enqueue without a look at its status, kfd_sync at the end of the step
     "engine/lost-dispatch": lambda a, n: scenario_engine_batch(a, n, lib_path=a.lib),
     "engine/lost-dispatch-16k": lambda a, n: scenario_engine_batch(a, n, lib_path=a.ring_lib),
+    "swap/round-trips": scenario_round_trips,
+    "swap/round-trips-lazy": lambda a, n: scenario_round_trips(a, n, eager=False),
+    "swap/round-trips-vram": lambda a, n: scenario_round_trips(a, n, placement=1),
+    "runtime/flush-next": scenario_flush_next,
     "concurrent/dispatch-vs-swap": scenario_concurrent,
     "abi/entry-alignment": scenario_alignment,
     "control/no-icache-invalidate": e2e(expect_fail=True, honour_gli_inv=False),
     "control/no-l1-invalidate": e2e(expect_fail=True, honour_gl1_inv=False),
     "control/no-l2-invalidate": e2e(expect_fail=True, honour_gl2_inv=False),
     "control/no-hdp-flush": e2e(expect_fail=True, honour_hdp=False),
+    "control/no-flush-next": lambda a, n: scenario_flush_next(a, n, flush=False),
     # a code region that cannot be allocated is a failed run, never a skipped placement
     "control/no-code-memory-gtt": refused(
         no_code_in=MEM_GTT, want=("FATAL setup failed", "SUMMARY"), absent=("SKIP", "ABORT")
@@ -1138,7 +1401,9 @@ SCENARIOS = {
     ),
     # a queue that stops answering: one timeout ends the placement and the next placement fails at its first
     # fence (a timeout costs two or three polls of the clock; waiting in every later step would cost dozens).
-    # Noticed by the drain of a commit (after 7 dispatches) and by the sync of a dispatch (after 6).
+    # Noticed by the sync of the dispatch behind a commit (after 7 dispatches: the commit itself finds the
+    # queue proved idle and waits for nothing) and by the sync of a dispatch in front of one (after 6). A
+    # commit with dispatches in flight notices it itself: swap/round-trips.
     "control/dead-queue-commit": refused(dead_after=7, max_dead_polls=8, absent=("SKIP",), want=DEAD_QUEUE_OUTPUT),
     "control/dead-queue-dispatch": refused(dead_after=6, max_dead_polls=8, absent=("SKIP",), want=DEAD_QUEUE_OUTPUT),
 }

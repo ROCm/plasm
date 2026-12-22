@@ -24,6 +24,9 @@
 ;       hs_enqueue of the published golden, without a sync in between
 ;   bm_hs_sync() -> rax                                       hs_sync
 ;   bm_ring_reset() -> eax (0 the lost batch is over, -1 the ring is not drained)   amd_m2_batch_reset
+; and the core itself (hs_stage, hs_commit, hs_rollback, hs_rollback_all, hs_quiesce, hs_release,
+; hs_enqueue, hs_sync: SysV, as hotswap_core.asm documents them) on the context, the bundles and the
+; receipts of the end-to-end test (ht_ctx, ht_gen0..3, ht_rc0..3), for the swap/* scenarios.
 ;
 ; For the engine tests, after bm_test_main: the queue routines of the existing engines, taken from
 ; their sources (engine_paths.inc, written by test_hotswap_bm.py from amd_m3.inc and from one of
@@ -68,6 +71,8 @@ bm_hook:        dq 0                        ; long hook(long event, long arg)
 
 section .text
 global bm_test_main, bm_ring_flood, bm_ring_sync, bm_hs_flood, bm_hs_sync, bm_ring_reset
+global hs_stage, hs_commit, hs_rollback, hs_rollback_all, hs_quiesce, hs_release, hs_enqueue, hs_sync
+global ht_gen0, ht_gen1, ht_gen2, ht_gen3, ht_rc0, ht_rc1, ht_rc2, ht_rc3
 global bm_q4_start, bm_q4_batch, bm_q4_flush, bm_m3_forward
 
 ; bm_event(edi=event, rsi=arg): preserves every register
@@ -505,7 +510,7 @@ bm_m3_forward:
 
 section .bss align=64
 global gpu_bar0, gpu_bar1, amd_fb_start, bm_gc_regs, bm_hs_status, amd_m2_wptr, amd_m2_rfloor, bm_flood_data
-global amd_m2_fence_seq, amd_m2_batch_err, bm_q4_out_va, bm_q4_done
+global amd_m2_fence_seq, amd_m2_batch_err, bm_q4_out_va, bm_q4_done, ht_ctx
 global q4_ka_idx, q4_queued_disps, q4_last_kid, q4_last_block_x, q4_k_meta
 global m3_vocab_size, m3_max_seq, amd_m3_state_cpu, amd_m3_pm4_dec_dw, amd_m3_pm4_pref_dw, amd_m3_pm4_buf
     HSBM_BSS

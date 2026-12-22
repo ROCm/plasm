@@ -982,8 +982,9 @@ hs_fill_entry:
     mov [rdi+HSE_LDS_DYN_MAX],eax
     ret
 
-; hs_promote_draining: rbx=ctx. A drain and a cache invalidate have completed with admission
-; closed: nothing can refer to an unpublished image any more. Clobbers rax, rcx, rdx.
+; hs_promote_draining: rbx=ctx. With admission closed, the queue was proved idle and a cache
+; invalidate is in effect for whatever is dispatched next: nothing can refer to an unpublished
+; image any more, on the GPU or in a cache. Clobbers rax, rcx, rdx.
 hs_promote_draining:
     cmp dword [rbx+HSX_DRAINING],0
     je .done
@@ -1512,7 +1513,7 @@ HS_FN hs_commit
     HS_CTL_ENTER
     ; 1. host writes to code memory are with the GPU (hs_stage flushed and read back already)
     HS_BCALL HSB_FLUSH_WRITES
-    ; 2. prove idle  3. drop host caches  4. system-scope cache invalidate, completed
+    ; 2. prove idle  3. drop host caches  4. system-scope cache invalidate, in effect for the next dispatch
     HS_BCALL HSB_DRAIN
     test rax,rax
     mov rax,HS_E_DRAIN
