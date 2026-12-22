@@ -45,7 +45,8 @@ resd 2
 
 section .text
 
-; kp_alloc: once, before the queue exists. Clobbers caller-saved regs only.
+; kp_alloc: once, after the queue has started (kfd_queue_start_rc: a KFD mapping made before the queue
+; exists brings the queue-start fault back). Clobbers caller-saved regs only.
 kp_alloc:
     cmp qword [kp_ts_va],0
     jne .ok

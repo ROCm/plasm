@@ -32,7 +32,7 @@
 #      REF (dir with p{128,1024,4096,16384}.ids.json and the reference build's bench_qwen4.py plasm.pN.r0.json;
 #      default PLASM_GATES_REF, so a lab can set its current reference once in its environment),
 #      BASE (git rev for gfx1201_ident.sh and gfx1100_ident.sh; default: the merge base of HEAD and origin/main, which
-#      must differ from HEAD), G1100_REV (rev with arch/gfx1100, default upstream/main), PROMPTS (pN.ids.json for
+#      must differ from HEAD), G1100_REV (rev with arch/gfx1100, default BASE), PROMPTS (pN.ids.json for
 #      "ref"), NASM, LLVM.
 # Stages that run the engine (pr, ids, all, gates, soak, ref) first check that both GGUF shards exist.
 # Every build and GPU run holds the GPU lock (GPU_LOCK, default /tmp/qwen4-gpu.lock; LOCK_WAIT s, default 3600). Stop
@@ -73,34 +73,34 @@ else P1K=$WORK/p3ctx/g1024.ids.json; P16K=$WORK/p3ctx/g16384.ids.json; fi
 on pr ids && [ -z "${REF:-}" ] && { echo "stage $stage needs REF (dir with pN.ids.json and plasm.pN.r0.json; make one with: gates.sh ref <base rev>)" >&2; exit 2; }
 build_all() { # build_all PORT WORK: kernels and the two serve engines of the tree PORT into WORK
   local P=$1 W=$2
-  $L bash $P/arch/gfx1151/translate/build_kernels.sh -o $W/isa $P/arch/gfx1151/translate/lists/qwen4_mtp3.txt $P/arch/gfx1151/translate/lists/qwen4_other.txt > $O/b-isa.log 2>&1; res "build isa" $? ""
-  $L bash $P/arch/gfx1151/engines/qwen4ctx/build_qsa.sh > $O/b-qsa.log 2>&1; res "build qsa" $? ""
-  $L bash $P/arch/gfx1151/engines/qwen4ctx/build_lmh.sh > $O/b-lmh.log 2>&1; res "build lmh" $? ""
-  $L bash $P/arch/gfx1151/engines/qwen4ctx/build_prefill.sh > $O/b-prefill.log 2>&1; res "build prefill" $? ""
-  $L bash $P/arch/gfx1151/engines/qwen4ctx/pf_gemm/build_pf.sh > $O/b-pf.log 2>&1; res "build pf_gemm" $? ""
-  $L bash $P/arch/gfx1151/engines/qwen4ctx/build_dec.sh > $O/b-dec.log 2>&1; res "build dec" $? ""
-  $L bash $P/arch/gfx1151/engines/qwen4ctx/build_q4gemv.sh > $O/b-q4gemv.log 2>&1; res "build q4gemv" $? ""
-  $L env TEST=1 bash $P/arch/gfx1151/engines/qwen4ctx/gemv/build_gemv.sh > $O/b-gemv.log 2>&1; res "build gemv" $? ""
-  $L env WORK=$W B=$W/b-pf SERVE=1 PF=1 MAX_SEQ=32768 bash $P/arch/gfx1151/tools/build_qwen4.sh > $O/b-eng-pf.log 2>&1; res "build engine pf" $? ""
-  $L env WORK=$W B=$W/b-tok SERVE=1 MAX_SEQ=32768 bash $P/arch/gfx1151/tools/build_qwen4.sh > $O/b-eng-tok.log 2>&1; res "build engine tok" $? ""
+  $L bash "$P/arch/gfx1151/translate/build_kernels.sh" -o "$W/isa" "$P/arch/gfx1151/translate/lists/qwen4_mtp3.txt" "$P/arch/gfx1151/translate/lists/qwen4_other.txt" > "$O/b-isa.log" 2>&1; res "build isa" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_qsa.sh" > "$O/b-qsa.log" 2>&1; res "build qsa" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_lmh.sh" > "$O/b-lmh.log" 2>&1; res "build lmh" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_prefill.sh" > "$O/b-prefill.log" 2>&1; res "build prefill" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/pf_gemm/build_pf.sh" > "$O/b-pf.log" 2>&1; res "build pf_gemm" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_dec.sh" > "$O/b-dec.log" 2>&1; res "build dec" $? ""
+  $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_q4gemv.sh" > "$O/b-q4gemv.log" 2>&1; res "build q4gemv" $? ""
+  $L env TEST=1 bash "$P/arch/gfx1151/engines/qwen4ctx/gemv/build_gemv.sh" > "$O/b-gemv.log" 2>&1; res "build gemv" $? ""
+  $L env WORK="$W" B="$W/b-pf" SERVE=1 PF=1 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-pf.log" 2>&1; res "build engine pf" $? ""
+  $L env WORK="$W" B="$W/b-tok" SERVE=1 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-tok.log" 2>&1; res "build engine tok" $? ""
 }
 if on ref; then
   REV=${2:-}; [ -n "$REV" ] || { echo "usage: gates.sh ref <git rev>" >&2; exit 2; }
-  short=$(git -C $PORT rev-parse --short "$REV" 2>/dev/null) || { echo "gates.sh: unknown revision $REV" >&2; exit 2; }
-  src=$WORK/ref-src; R=$WORK/ref-$short
+  short=$(git -C "$PORT" rev-parse --short "$REV" 2>/dev/null) || { echo "gates.sh: unknown revision $REV" >&2; exit 2; }
+  src="$WORK/ref-src"; R="$WORK/ref-$short"
   [ -n "${PROMPTS:-}" ] || [ -n "${LL:-}" ] || { echo "gates.sh ref: set LL (llama.cpp bin dir, to tokenize) or PROMPTS" >&2; exit 2; }
-  rm -rf $src; mkdir -p $src $R
-  git -C $PORT archive "$REV" | tar -x -C $src; res "ref source $short" $? ""
+  rm -rf -- "$src"; mkdir -p "$src" "$R"
+  git -C "$PORT" archive "$REV" | tar -x -C "$src"; res "ref source $short" $? ""
   log "ref build start ($REV = $short)"
-  build_all $src $src/arch/gfx1151/build
-  if [ -n "${PROMPTS:-}" ]; then cp $PROMPTS/p{128,1024,4096,16384}.ids.json $R/; fi
-  python3 -I $PORT/arch/gfx1151/tools/bench/bench_qwen4.py --engine $src/arch/gfx1151/build/b-pf/qwen4/build/qwen4_kfd \
-    --ll ${LL:-/nonexistent} --models $PLASM_MODEL_DIR --configs plasm --lens 128,1024,4096,16384 --reps 1 --out $R \
-    > $O/ref.log 2>&1
-  rc=$?; for n in 128 1024 4096 16384; do [ -s $R/plasm.p$n.r0.json ] || rc=1; done
+  build_all "$src" "$src/arch/gfx1151/build"
+  if [ -n "${PROMPTS:-}" ]; then cp "$PROMPTS"/p{128,1024,4096,16384}.ids.json "$R/"; fi
+  python3 -I "$PORT/arch/gfx1151/tools/bench/bench_qwen4.py" --engine "$src/arch/gfx1151/build/b-pf/qwen4/build/qwen4_kfd" \
+    --ll "${LL:-/nonexistent}" --models "$PLASM_MODEL_DIR" --configs plasm --lens 128,1024,4096,16384 --reps 1 --out "$R" \
+    > "$O/ref.log" 2>&1
+  rc=$?; for n in 128 1024 4096 16384; do [ -s "$R/plasm.p$n.r0.json" ] || rc=1; done
   res "ref ids $short" $rc "$R"
   [ $rc = 0 ] && log "REF=$R"
-  REF=$R
+  REF="$R"
 fi
 if on all build pr; then
   log build start
@@ -134,7 +134,7 @@ fi
 if on all unit; then
   T=$PORT/arch/gfx1201/tests/tok
   python3 -I $T/gen_corpus.py $WORK/tok-corpus ${WORKLOADS:-} > $O/u-tok.log 2>&1
-  MODEL=$SHARD1 bash $T/llama_ids.sh $WORK/tok-corpus $WORK/tok-llama-ids >> $O/u-tok.log 2>&1; log "tokenizer llama ids rc=$?"
+  MODEL=$SHARD1 LOCK="${GPU_LOCK:-/tmp/qwen4-gpu.lock}" bash $T/llama_ids.sh $WORK/tok-corpus $WORK/tok-llama-ids >> $O/u-tok.log 2>&1; log "tokenizer llama ids rc=$?"
   UDATA=${UDATA:-/dev/null} bash $T/run_tests.sh $PORT/arch/gfx1201/engines/qwen4 $SHARD1 $WORK/tok-corpus $WORK/tok-llama-ids $WORK/tok-test >> $O/u-tok.log 2>&1
   res tokenizer $? "$(tail -1 $O/u-tok.log)"
 fi
