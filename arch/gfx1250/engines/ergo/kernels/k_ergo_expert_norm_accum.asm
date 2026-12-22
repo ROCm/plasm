@@ -39,6 +39,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     16, 4096
 
 .ss_lp:
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_FMAC_F32_E32    2, R_VSRC(4), 4
@@ -59,6 +60,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 20, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .skip_lds_st
     R4_V_LSHLREV_B32_E32 10, R_IMM(2), 9
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      10, 2, 0
     R4_S_WAIT_DSCNT      0
 .skip_lds_st:
@@ -70,6 +72,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 20, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .skip_t0
     R4_V_MOV_B32_E32     10, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       2,  10, 0
     R4_DS_LOAD_B32       3,  10, 4
     R4_DS_LOAD_B32       4,  10, 8
@@ -92,6 +95,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_LIT     2, 0x2B8CBCCC, 2           ; + 1e-12f
     R4_V_RSQ_F32_E32     2, R_VSRC(2)               ; inv_rms
     R4_V_MUL_F32_E32     2, 10, 2                   ; inv_rms * weight_f32
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      10, 2, 0
     R4_S_WAIT_DSCNT      0
 .skip_t0:
@@ -99,6 +103,7 @@ times (256 - 64) db 0
     R4_S_BARRIER
 
     R4_V_MOV_B32_E32     10, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       2, 10, 0
     R4_S_WAIT_DSCNT      0
     R4_V_READFIRSTLANE_B32 21, 2                    ; s21 = inv_rms * weight_f32
@@ -119,14 +124,19 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     6, 21, 6
     R4_V_MUL_F32_E32     7, 21, 7
 
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_FMAC_F32_E32    12, R_VSRC(4), 8
     R4_V_FMAC_F32_E32    13, R_VSRC(5), 9
     R4_V_FMAC_F32_E32    14, R_VSRC(6), 10
     R4_V_FMAC_F32_E32    15, R_VSRC(7), 11
 
+    G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
     R4_GLOBAL_STORE_B32  1, 12, 4, 0
+    G1250_S_WAIT_ALU 0x2f9f  ; gfx1250 hazard: va_vdst(2)
     R4_GLOBAL_STORE_B32  1, 13, 4, 4
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 14, 4, 8
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 15, 4, 12
 
     R4_S_ADD_CO_U32      4, 4, 16

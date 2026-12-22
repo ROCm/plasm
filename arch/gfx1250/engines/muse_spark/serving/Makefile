@@ -32,6 +32,12 @@ endif
 ifeq ($(CB_DECODE_KNOBS),1)
 EXTRA_NASM += -DCB_DECODE_KNOBS
 endif
+ifeq ($(CB_KV_SWA),98K)
+EXTRA_NASM += -DCB_KV_SWA_98K
+endif
+ifeq ($(CB_KV_SWA),128K)
+EXTRA_NASM += -DCB_KV_SWA_128K
+endif
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM += -DCB_PROFILE
@@ -124,6 +130,9 @@ CB_BINS   := \
 	$(BUILD)/k_cb_gemm_bf16_m64_n64_tdm.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_ab.bin \
 	$(BUILD)/k_cb_gemm_fp8_m64_n64_tdm.bin \
+	$(BUILD)/k_cb_gemm_fp8_m16_tdm.bin \
+	$(BUILD)/k_cb_gemm_fp8_m32_tdm.bin \
+	$(BUILD)/k_cb_gemm_fp8_m64_sa_tdm.bin \
 	$(BUILD)/k_cb_moe_bucket_m32.bin \
 	$(BUILD)/k_cb_moe_gu_mxfp4_m32_persist.bin \
 	$(BUILD)/k_cb_moe_dn_mxfp4_m32_persist.bin \
@@ -225,7 +234,9 @@ CB_BINS += \
 	$(BUILD)/k_cb_gemm_bf16_big_ab_rs.bin \
 	$(BUILD)/k_cb_gqa_decode_shkv_fp8.bin \
 	$(BUILD)/k_cb_gqa_splitkv_merge_par_bf16.bin \
-	$(BUILD)/k_cb_gqa_extend_fp8.bin
+	$(BUILD)/k_cb_gqa_extend_fp8.bin \
+	$(BUILD)/k_cb_gqa_extend_pk4_fp8.bin \
+	$(BUILD)/k_cb_gqa_extend_t2_fp8.bin
 endif
 
 PATCH_PREF  = python3 -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); b=bytearray(p.read_bytes()); b[44:48]=(min(255,(len(b)-256+127)//128)<<4).to_bytes(4,"little"); pathlib.Path(sys.argv[2]).write_bytes(b); p.unlink()'
@@ -347,6 +358,26 @@ $(BUILD)/k_cb_df_top1_fp8.bin: kernels/k_cb_gemm_fp8_m64_n128_tdm.asm kernels/df
 
 $(BUILD)/k_cb_df_top1_reduce.bin: kernels/k_cb_df_top1_reduce.asm kernels/df_top1_reduce.inc kernels/df_top1.inc | $(BUILD)
 	$(NASM) $(NASM_INC) $(KFLAGS) $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gemm_fp8_m16_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DFP8_MSUB=1 -DFP8_APF $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gemm_fp8_m32_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DFP8_MSUB=2 -DFP8_APF $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gemm_fp8_m64_sa_tdm.bin: kernels/k_cb_gemm_fp8_m64_n64_tdm.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DFP8_SA=1 $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gqa_extend_pk4_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_LPT $< -o $@.raw
+	$(PATCH_KDESC) $@.raw $@
+
+$(BUILD)/k_cb_gqa_extend_t2_fp8.bin: kernels/k_cb_gqa_extend_fp8.asm | $(BUILD)
+	$(NASM) $(NASM_INC) $(KFLAGS) -DP7X_NO_K64 -DP7X_T=2 -DP7X_LPT $< -o $@.raw
 	$(PATCH_KDESC) $@.raw $@
 
 $(BUILD)/k_cb_gqa_mixed_splitkv_fp8_swadirect.bin: kernels/k_cb_gqa_mixed_splitkv_fp8_swadirect.asm | $(BUILD)
