@@ -106,6 +106,7 @@ extern g_ergo_output_w
 extern g_ergo_embed_host
 extern muse_print_str
 extern ergo_sample_merge_host
+extern ergo_fast_topk
 extern dsp_st_load_model_dir
 extern dsp_st_get_layer
 extern g_dsp_fc
@@ -133,6 +134,7 @@ dk_05: db 'k_df_swiglu_gu_bf16.bin',0
 dk_06: db 'k_dsp_markov_bias.bin',0
 dk_07: db 'k_cb_lmhead_sample_topk_ergo.bin',0
 dk_08: db 'k_cb_embed_lookup.bin',0
+dk_07_hist: db 'k_cb_lmhead_topk_hist_ergo.bin',0
 align 8
 dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08
 s_dsp_dir2:    db 'build/',0
@@ -177,6 +179,7 @@ section .data
 ; from a per-GPU VRAM mirror the host fills over the BAR (DSP_WS_SMD); 0: from the GTT block, over
 ; PCIe. --dsp-smd 0|1.
 g_dsp_smd_on:      dd 1
+dsp_topk_lds:      dd 1536                      ; LDS bytes of the DSK_SAMPLE_TOPK image
 
 section .text
 
@@ -354,6 +357,19 @@ dsp_load_kern:
     mov     r15d, edi
     lea     rax, [dsp_kname_tbl]
     mov     r12, [rax + rdi*8]
+    cmp     edi, DSK_SAMPLE_TOPK
+    jne     .open
+    cmp     dword [ergo_fast_topk], 0
+    je      .open
+    mov     r14, r12
+    lea     r12, [dk_07_hist]
+    call    dsp_open_kern
+    mov     dword [dsp_topk_lds], ERGO_TOPK_HIST_LDS
+    test    rax, rax
+    jns     .opened
+    mov     dword [dsp_topk_lds], 1536      ; image missing: the table's one has the same interface
+    mov     r12, r14
+.open:
     call    dsp_open_kern
     test    rax, rax
     jns     .opened
@@ -1447,7 +1463,7 @@ ergo_cb_dspark_step:
     mov     esi, DSK_SAMPLE_TOPK
     mov     rdx, rax
     mov     r8d, 1024
-    mov     r9d, 1536
+    mov     r9d, [dsp_topk_lds]
     call    dsp_enq
     inc     ebx
     jmp     .mk_g

@@ -58,6 +58,7 @@ extern ergo_moe_v3
 extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
+extern ergo_fast_topk
 extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
@@ -166,6 +167,7 @@ s_ar1w_max:     db '--ar1w-max',0
 s_sh_q2:        db '--sh-q2',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
+s_fast_topk:    db '--fast-topk',0
 align 8
 int_flag_tbl:
     dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
@@ -186,6 +188,7 @@ int_flag_tbl:
     dq s_sh_q2,      ergo_sh_q2         ; 1: token-parallel steps run the shared expert on a second AQL queue, beside the experts
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
+    dq s_fast_topk,  ergo_fast_topk     ; 1: one-pass top-K sampling kernel for the target and the drafter
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0

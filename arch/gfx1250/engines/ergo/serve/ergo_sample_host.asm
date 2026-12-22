@@ -38,7 +38,8 @@
 ;   the same array serves all GPUs, so put it in coherent memory).
 ;
 ; i32 ergo_sample_init(rdi = const char *kern_dir or 0) -> eax = 0 or < 0
-;   Loads k_cb_lmhead_sample_topk_ergo.bin (kern_dir/, else build/) into
+;   Loads k_cb_lmhead_sample_topk_ergo.bin, or k_cb_lmhead_topk_hist_ergo.bin when
+;   ergo_fast_topk is set (kern_dir/, else build/), into
 ;   executable VRAM on each of g_n_gpus GPUs and allocates one coherent GTT
 ;   block for kernargs, temps, candidates and stats (~8.2 MiB). Call after
 ;   kfd_mgpu_init / ergo_cb_init, then install the hook:
@@ -94,6 +95,7 @@ extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_sync_all
 extern ergo_cb_get_logits
+extern cb_alloc_ka
 extern ergo_req_sampling
 
 section .rodata
@@ -108,7 +110,16 @@ c_one_d:        dq 0x3FF0000000000000          ; 1.0
 c_tgreedy:      dd ERGO_T_GREEDY_F32
 c_ninf_f:       dd 0xFF800000
 s_kname:        db 'k_cb_lmhead_sample_topk_ergo.bin',0
+s_kname_hist:   db 'k_cb_lmhead_topk_hist_ergo.bin',0
 s_kdir2:        db 'build/',0
+
+section .data
+align 4
+global ergo_fast_topk
+; read by ergo_sample_init and ergo_cb_dspark_init. 1: k_cb_lmhead_topk_hist_ergo finds the
+; candidates of target and drafter rows, 0: k_cb_lmhead_sample_topk_ergo
+ergo_fast_topk: dd 0
+s_kern_lds:     dd ES_KERN_LDS
 
 section .bss
 align 16
@@ -120,6 +131,7 @@ s_rows:         resb (ES_MAX_ROWS * ErgoSampleRow_size)
 s_args:         resb ErgoSampleArgs_size
 s_kern_va:      resq ERGO_SAMPLE_MAX_GPUS
 s_gtt:          resq 1
+s_kname_p:      resq 1                          ; image name to open
 s_path:         resb 1024
 s_stat:         resb 144
 global ergo_sample_stat_rows
@@ -497,7 +509,15 @@ ergo_sample_init:
     lea     ecx, [rax - 1]
     cmp     ecx, ERGO_SAMPLE_MAX_GPUS
     jae     .einval
+    lea     rax, [s_kname]
+    cmp     dword [ergo_fast_topk], 0
+    je      .named
+    lea     rax, [s_kname_hist]
+    mov     dword [s_kern_lds], ERGO_TOPK_HIST_LDS
+.named:
+    mov     [s_kname_p], rax
     ; path = kern_dir + '/' + name, else build/ + name
+.try_name:
     mov     r13d, 2                 ; attempts left
 .try_open:
     lea     rdi, [s_path]
@@ -521,7 +541,7 @@ ergo_sample_init:
     call    es_strcpy
 .name:
     mov     rdi, rax
-    lea     rsi, [s_kname]
+    mov     rsi, [s_kname_p]
     call    es_strcpy
     lea     rdi, [s_path]
     xor     esi, esi
@@ -532,6 +552,14 @@ ergo_sample_init:
     jns     .opened
     dec     r13d
     jnz     .try_open
+    cmp     dword [ergo_fast_topk], 0
+    je      .enoent
+    mov     dword [ergo_fast_topk], 0       ; image missing: the older one has the same interface
+    mov     dword [s_kern_lds], ES_KERN_LDS
+    lea     rax, [s_kname]
+    mov     [s_kname_p], rax
+    jmp     .try_name
+.enoent:
     mov     eax, -2                 ; ENOENT
     jmp     .ret
 .opened:
@@ -679,14 +707,26 @@ ergo_sample_hook:
 .g_lp:
     cmp     r15d, [g_n_gpus]
     jge     .g_done
-    mov     edi, r15d
-    call    ergo_cb_get_logits
     mov     ecx, r15d
     shl     ecx, 6
     lea     rbp, [r14 + ES_OFF_KA + rcx]    ; kernarg slot g
-    mov     [rbp + 0x00], rax               ; logits
     lea     rax, [r14 + ES_OFF_TEMPS]
+    cmp     dword [ergo_fast_topk], 0
+    je      .ka_set
+    mov     edi, r15d                       ; kernargs, then the temps, in VRAM
+    lea     esi, [r12*4 + 64]
+    call    cb_alloc_ka
+    mov     rbp, rax
+    lea     rdi, [rax + 64]
+    lea     rsi, [s_rows]
+    mov     edx, r12d
+    call    ergo_sample_fill_temps
+    lea     rax, [rbp + 64]
+.ka_set:
     mov     [rbp + 0x08], rax               ; temps
+    mov     edi, r15d
+    call    ergo_cb_get_logits
+    mov     [rbp + 0x00], rax               ; logits
     mov     eax, r15d
     imul    rax, rax, ES_CAND_STRIDE
     lea     rax, [r14 + ES_OFF_CAND + rax]
@@ -711,7 +751,7 @@ ergo_sample_hook:
     mov     ecx, r12d
     shl     ecx, 10                         ; n_lm * 1024 work-items
     mov     r8d, ES_KERN_BLOCK
-    mov     r9d, ES_KERN_LDS
+    mov     r9d, [s_kern_lds]
     call    kfd_mgpu_enqueue
     inc     r15d
     jmp     .g_lp
