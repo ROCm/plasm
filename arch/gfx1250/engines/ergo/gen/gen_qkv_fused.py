@@ -33,13 +33,9 @@ import os
 import sys
 
 OUT, NRB = sys.argv[1], int(sys.argv[2])     # one image a row-block count: M in 16 NRB - 15 .. 16 NRB
-S = int(os.environ.get("QF_S", "12"))        # K slices a head = workgroups a cluster
+S = 12                                       # K slices a head
 NRB_MAX = 14
-ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
-PRELOAD = int(os.environ.get("QF_PRELOAD", "0"))  # 1: 16 preloaded kernarg dwords; the kernarg memory must be mapped executable
-SYNC = os.environ.get("QF_SYNC", "spin")     # spin: slices meet on a counter; cluster: cluster barrier
 POLLS = int(os.environ.get("QF_POLLS", "4000"))   # polls before a wave leaves its rows to the last one (1: test builds)
-SCOPE = "M_SCOPE_DEV" if SYNC == "spin" else "M_SCOPE_SE"
 KST = 64                                     # K a stage: 128-byte TDM rows
 STR = 144                                    # LDS row stride
 NW = 4
@@ -154,8 +150,6 @@ DS = DSQ()
 
 
 def wmma(d, a, b):
-    if "nowmma" in ABL:
-        return
     need(d, a, b, d)
     e(f"    G1250_V_WMMA_F32_16X16X32_BF16 {lo(d)}, {lo(a)}, {lo(b)}, {lo(d)}")
 
@@ -207,31 +201,25 @@ e("    dq 256")
 e("    times 20 db 0")
 e("    dd 0x00000010")
 e(f"    dd 0x{0xE00F0000 | ((VGPRS - 1) // 16):08x}")
-e(f"    dd 0x{0x380 | ((2 + 16 * PRELOAD) << 1):08x}   ; user SGPRs: kernarg pointer (+ 16 preloaded dwords)")
+e("    dd 0x00000384   ; user SGPRs: kernarg pointer")
 e("    dw 0x0408")
-e(f"    dw {16 * PRELOAD}")
+e("    dw 0")
 e("    dd 0")
 e("    times (256 - 64) db 0")
 e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
-if not PRELOAD:                               # the same registers by scalar loads (s2 up to s17, s4 first: aligned groups)
-    e(f"    G1250_S_LOAD_B64 {S_X}, 0, 0")
-    e(f"    G1250_S_LOAD_B256 {S_W}, 0, 8")
-    e(f"    G1250_S_LOAD_B128 {S_BT}, 0, 40")
-    e(f"    G1250_S_LOAD_B64 {S_QOUT}, 0, 56")
-if SYNC == "cluster":
-    e(f"    R4_S_MOV_B32 {S_HEAD}, S_TTMP9                ; cluster = head")
-    e(f"    G1250_S_BFE_U32 {S_SLICE}, S_TTMP(6), 255, 0x40000   ; place in the cluster = K slice")
-else:
-    lit(T0, (2 ** 32 + S - 1) // S)
-    e(f"    G1250_S_MUL_HI_U32 {S_HEAD}, S_TTMP9, {T0}        ; workgroup / S")
-    e(f"    G1250_S_MUL_I32 {T1}, {S_HEAD}, S_LIT32, {S}")
-    e(f"    R4_S_SUB_CO_U32 {S_SLICE}, S_TTMP9, {T1}          ; K slice")
-    e(f"    G1250_S_LOAD_B64 {S_ST}, 0, 112")
+e(f"    G1250_S_LOAD_B64 {S_X}, 0, 0")
+e(f"    G1250_S_LOAD_B256 {S_W}, 0, 8")
+e(f"    G1250_S_LOAD_B128 {S_BT}, 0, 40")
+e(f"    G1250_S_LOAD_B64 {S_QOUT}, 0, 56")
+lit(T0, (2 ** 32 + S - 1) // S)
+e(f"    G1250_S_MUL_HI_U32 {S_HEAD}, S_TTMP9, {T0}        ; workgroup / S")
+e(f"    G1250_S_MUL_I32 {T1}, {S_HEAD}, S_LIT32, {S}")
+e(f"    R4_S_SUB_CO_U32 {S_SLICE}, S_TTMP9, {T1}          ; K slice")
+e(f"    G1250_S_LOAD_B64 {S_ST}, 0, 112")
 e(f"    G1250_S_BFE_U32 {S_WAVE}, S_TTMP(8), 255, 0x50019")
 e(f"    G1250_S_LOAD_B256 {S_KP}, 0, 64")
 e(f"    G1250_S_LOAD_B128 {S_QNW}, 0, 96")
-if not PRELOAD:
-    e("    R4_S_WAIT_KMCNT 0")
+e("    R4_S_WAIT_KMCNT 0")
 # rows of the epilogue: slice * 4 + wave + 4 S j
 e(f"    G1250_S_LSHL2_ADD_U32 {S_ROW}, {S_SLICE}, {S_WAVE}")
 for j in range(1, RMAX):
@@ -291,8 +279,6 @@ def nring(nrb):
 
 
 def tdm():
-    if "notdm" in ABL:
-        return
     e(f"    G1250_TENSOR_LOAD_TO_LDS {S_D0}, {S_D1}")
     e(f"    R4_S_ADD_CO_U32 {S_D0 + 1}, {S_D0 + 1}, {S_STG}")
     e(f"    G1250_S_ADD_NC_U64 {S_D0 + 2}, {S_D0 + 2}, S_LIT32, 128")
@@ -518,8 +504,6 @@ def emit_size(nrb):
         e(VA)
 
     def loads(p, kh):
-        if "nods" in ABL:
-            return
         for b in range(2):
             for q in range(2):
                 dsl(WBUF[kh] + 8 * b + 4 * q, V_AW[p], b * 16 * STR + kh * 64 + 16 * q, ("w", kh, b, q))
@@ -535,8 +519,7 @@ def emit_size(nrb):
                 wmma(ACC + 8 * (2 * r + b), XBUF[kh] + 8 * r, WBUF[kh] + 8 * b)
 
     def wait_stage(n):
-        if "notdm" not in ABL:
-            e(f"    G1250_S_WAIT_TENSORCNT {n}")
+        e(f"    G1250_S_WAIT_TENSORCNT {n}")
         e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
         e("    G1250_S_BARRIER_WAIT 0xffff")
 
@@ -599,20 +582,10 @@ def emit_size(nrb):
                 d = ACC + 8 * (2 * r + b) + i
                 # VGLOBAL vdata takes its bank from src1
                 need(None, V_ST, d)
-                e(f"    G1250_GLOBAL_STORE_B32 {V_ST}, {lo(d)}, {S_PARTP}, {(r * 16 + i) * 512 + b * 64}, {SCOPE}")
+                e(f"    G1250_GLOBAL_STORE_B32 {V_ST}, {lo(d)}, {S_PARTP}, {(r * 16 + i) * 512 + b * 64}, M_SCOPE_DEV")
     mode0()
     e("    R4_S_WAIT_STORECNT 0")
-    if SYNC == "cluster":
-        e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
-        e("    G1250_S_BARRIER_WAIT 0xffff")
-        if S > 1:
-            e(f"    R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)")
-            br(f"R4_S_CBRANCH_SCC0 .{P}_nosig")
-            e("    G1250_S_BARRIER_SIGNAL 0xC3                 ; cluster barrier: one signal a workgroup")
-            label(f".{P}_nosig")
-            e("    G1250_S_BARRIER_WAIT 0xfffd")
-    else:
-        arrive(P)
+    arrive(P)
     # ---- epilogue: this wave's rows
     label(f".{P}_rows")
     for j in range(rows):
@@ -623,7 +596,7 @@ def emit_size(nrb):
         for s in range(S):
             d = PRT + (j * S + s) * 4
             need(d, V_L16)
-            e(f"    G1250_GLOBAL_LOAD_B128 {lo(d)}, {V_L16}, {T2}, {s * mp * 512}, {SCOPE}")
+            e(f"    G1250_GLOBAL_LOAD_B128 {lo(d)}, {V_L16}, {T2}, {s * mp * 512}, M_SCOPE_DEV")
     label(f".{P}_ld")
     e("    R4_S_WAIT_LOADCNT 0")
     e("    R4_S_WAIT_KMCNT 0                           ; pages")
@@ -644,11 +617,7 @@ def emit_size(nrb):
                 e(f"    R4_V_MOV_B32_E32 {44 + i}, R_VSRC({V_ROPE + 4 * j + i})")
         epilogue(f"{P}_{j}", 44 if rows > 1 else V_ROPE)
     label(f".{P}_end")
-    if SYNC == "spin":
-        takeover(P, rows)
-    else:
-        e("    R4_S_WAIT_STORECNT 0")
-        e("    R4_S_ENDPGM")
+    takeover(P, rows)
 
 
 def epilogue(tag, c):
