@@ -377,6 +377,7 @@ default rel
 %define CK_DGP_BASE             73  ; 73..76: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
 %define CB_AR2P_MAX_M           2048            ; rows it takes, and where the own partial lies in the own rank's range of the RS inbox
 %define CB_AR2P_OWN_OFF         (8 << 20)       ;   (k_cb_ar1w_tail_tp4_ergo leaves its exchange records in front of that)
+%define CB_AR2P_SPIN            0x02000000      ; its poll limit: well before the host's 90 s
 %define CK_AR2P_TAIL            77  ; kernels/k_cb_ar2p_tail_tp4_ergo (second hop + tail of partials the producer pushed to their owners)
 %define CK_SCAT_OPUSH           78  ; kernels/k_cb_scat_opush_ergo (expert scatter + shared rows, pushed to the owners)
 %define CK_DGO_BASE             79  ; 79..81: owner-push builds of the site WO images CK_DG_9..CK_DG_11 (kernels/k_cb_dense_opush.inc)
@@ -3533,7 +3534,8 @@ cb_disp_ar2p:
     mov     [rax + 0x58], rdx               ; rs_slot_off, ag_slot_off
     mov     rdx, [ergo_lamp_err_va]
     mov     [rax + 0x60], rdx
-    mov     qword [rax + 0x68], 0           ; -, spin limit: kernel default
+    mov     dword [rax + 0x68], 0
+    mov     dword [rax + 0x6C], CB_AR2P_SPIN
     mov     rdx, [cb_at + CbAt.out]
     mov     [rax + 0x90], rdx
     mov     qword [rax + 0x98], 0
@@ -3576,11 +3578,14 @@ cb_disp_scat_opush:
     xor     ecx, ecx
 .cp:
     mov     rdx, [cb_lamp_rs + rcx*8]
+    cmp     ecx, ebx
+    jne     .cp_st
+    add     rdx, CB_AR2P_OWN_OFF            ; the own partial lies further back
+.cp_st:
     mov     [rax + rcx*8], rdx              ; rs_inbox[0..3]
     inc     ecx
     cmp     ecx, 4
     jb      .cp
-    add     qword [rax + rbx*8], CB_AR2P_OWN_OFF
     mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
     mov     [rax + 0x20], rdx               ; BF16 tile rows
     mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
@@ -4367,11 +4372,14 @@ cb_disp_dense:
 .push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24), the own one + CB_AR2P_OWN_OFF
     mov     rsi, [cb_lamp_rs + rcx*8]
     add     rsi, rdx
+    cmp     ecx, ebx
+    jne     .push_rs_st             ; (no read-modify-write of the kernarg: it is in VRAM)
+    add     rsi, CB_AR2P_OWN_OFF
+.push_rs_st:
     mov     [rax + 0x18 + rcx*8], rsi
     inc     ecx
     cmp     ecx, 4
     jb      .push_rs
-    add     qword [rax + 0x18 + rbx*8], CB_AR2P_OWN_OFF
     jmp     .no_push
 .push_all:
     add     edx, [cb_apa_slot]
