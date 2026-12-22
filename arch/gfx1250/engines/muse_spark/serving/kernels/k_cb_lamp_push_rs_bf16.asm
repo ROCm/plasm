@@ -114,7 +114,9 @@ times (256 - 64) db 0
     %assign _k 0
     %rep 3
     R4_S_MUL_I32         46, (56 + _k), 51
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  33, 46, 1
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  (4 + _k * 4), 33, 20, 0
     %assign _k _k + 1
     %endrep
@@ -126,6 +128,7 @@ times (256 - 64) db 0
     %assign _k 0
     %rep 3
     SANITIZE_B128_BF16   (4 + _k * 4)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 32, (4 + _k * 4), (32 + _k * 2), 0
     %assign _k _k + 1
     %endrep
@@ -185,7 +188,9 @@ times (256 - 64) db 0
     %assign _k 0
     %rep 7
     R4_S_MUL_I32         46, (56 + _k), 51
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  33, 46, 1
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  (4 + _k * 4), 33, 20, 0
     %assign _k _k + 1
     %endrep
@@ -197,6 +202,7 @@ times (256 - 64) db 0
     %assign _k 0
     %rep 7
     SANITIZE_B128_BF16   (4 + _k * 4)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 32, (4 + _k * 4), (32 + _k * 2), 0
     %assign _k _k + 1
     %endrep

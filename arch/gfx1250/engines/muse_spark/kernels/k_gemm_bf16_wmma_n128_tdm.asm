@@ -99,6 +99,7 @@ bits 64
     R4_V_ADD_NC_U32_E32  6, (48 + (%1)), 4          ; v6 = stage_base + v_B_lds_base
 
     ; Preload B[sub=0, kh=0] into B-Bank 0 (v[16:23])
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128      16, 6, 0
     R4_DS_LOAD_B128      20, 6, 16
 
@@ -411,10 +412,12 @@ times (256 - 64) db 0
             R4_V_CMP_GT_U32_E32  10, 12             ; vcc = (M > row)
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .skip_st_%[_s]_%[_i]
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             R4_GLOBAL_STORE_B32  13, (32 + 8 * _s + _i), 4, 0
 .skip_st_%[_s]_%[_i]:
             R4_S_MOV_B32         S_EXEC_LO, 38
             R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32  13, 36, 13
             %assign _i _i + 1
         %endrep

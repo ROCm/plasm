@@ -15,12 +15,14 @@
 ; +0x18: u32 my_rank (0..7)
 ; +0x1C: u32 M (1..1024)
 ; +0x20: u32 ag_slot_off (ag_slot << 24)
-; +0x24..+0x2F: u32 _pad[3]
+; +0x24: u32 _pad
+; +0x28: u64 lamp_err (NULL = no error word; see lamp_err.inc)
 ;
 ; Launch: block_x = 128, grid_x = 8 * M * 128, lds_bytes = 0, vgprs = 24
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/lamp_err.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -48,6 +50,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = m * 8 + peer
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=own_ag, s[6:7]=local_in, s[8:9]=dst_out, s10=rank, s11=M
     R4_S_LOAD_B32        12, 0, 32                  ; s12 = ag_slot_off
+    LAMP_ERR_LOAD_PTR    0x28                       ; s[64:65] = lamp_err (+0x28, NULL = none)
     R4_S_WAIT_KMCNT      0
 
     R4_S_AND_B32         14, 2, R_IMM(7)            ; s14 = peer (0..7)
@@ -78,6 +81,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      16, 16, 17
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_S_BRANCH          .unpack_store
@@ -99,6 +103,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        16, 15, R_IMM(11)
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_S_BRANCH          .unpack_store
@@ -116,6 +121,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     20, 0x04000000             ; spin-timeout guard
 
 .spin:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128_SYS 4, 2, 4, 0
     R4_S_WAIT_LOADCNT    0
     %assign _d 0
@@ -134,6 +140,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_LIT     9,  0x80008000
     R4_V_MOV_B32_LIT     10, 0x80008000
     R4_V_MOV_B32_LIT     11, 0x80008000
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 2, 8, 4, 0
 
 .unpack_store:
@@ -145,7 +152,9 @@ times (256 - 64) db 0
     %assign _d _d + 1
     %endrep
 
+    G1250_S_WAIT_ALU 0x4f9f  ; gfx1250 hazard: va_vdst(4)
     G1250_GLOBAL_STORE_B128 3, 12, 8, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128 3, 16, 8, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
@@ -153,7 +162,6 @@ times (256 - 64) db 0
 .delay:
     R4_S_NOP             15
     R4_S_SUB_CO_U32      20, 20, R_IMM(1)
-    R4_S_CMP_EQ_U32      20, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .spin
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    LAMP_POLL_TAIL       20, .spin
+
+    LAMP_ERR_EXITS       2, 10, 2, 20, 21

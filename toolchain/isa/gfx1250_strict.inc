@@ -17,10 +17,39 @@
 
 %include "rdna4_gfx12.inc"
 
+; gfx1250 override of rdna4_gfx12.inc R4_WAVE32_SUM_F32: the bpermute address VGPR is written by the
+; VALU right before it, which gfx1250 does not interlock (G1250_S_WAIT_ALU va_vdst(0) before the DS op).
+%unmacro R4_WAVE32_SUM_F32 2
+%macro R4_WAVE32_SUM_F32 2          ; vdst, vtmp
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x00B1         ; quad_perm:[1,0,3,2] (xor 1)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x004E         ; quad_perm:[2,3,0,1] (xor 2)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0164         ; row_xmask:4         (xor 4)
+    R4_V_ADD_F32_DPP     %1, %1, %1, 0x0168         ; row_xmask:8         (xor 8)
+    R4_V_MOV_B32_E32     %2, R_IMM(64)              ; lane 16 * 4 = 64
+    G1250_S_WAIT_ALU     0x0f9f                     ; va_vdst(0): %1 and %2 are VALU results
+    R4_DS_BPERMUTE_B32   %2, %2, %1                 ; lane 0 reads lane 16
+    R4_S_WAIT_DSCNT      0
+    R4_V_ADD_F32_E32     %1, R_VSRC(%1), %2
+%endmacro
+
 ; --- 64-byte HSA kernel_descriptor_t (gfx1250-strict / Wave32) ---
-; Same layout as RDNA4_KERNEL_DESC (entry_off=256, Wave32, 320 KiB max LDS).
+; Same layout as RDNA4_KERNEL_DESC (entry_off=256, Wave32, 320 KiB max LDS), except
+; COMPUTE_PGM_RSRC1[5:0]: gfx1250 allocates VGPRs in blocks of 16 (llvm-mc
+; --mcpu=gfx1250 encodes 96 -> 5, 256 -> 15, 1024 -> 63), not gfx12's 8. Encoding
+; (vgprs-1)/8 here reserved twice the VGPRs: half the occupancy, and 1024-thread
+; workgroups that could never be scheduled.
 %macro GFX1250_KERNEL_DESC 6
-    RDNA4_KERNEL_DESC %1, %2, %3, %4, %5, %6
+    dd (%3)                                 ; +0x00: group_segment_fixed_size (LDS)
+    dd 0                                    ; +0x04: private_segment_fixed_size
+    dd (%2)                                 ; +0x08: kernarg_size
+    dd 0                                    ; +0x0C: reserved
+    dq (%1)                                 ; +0x10: kernel_code_entry_byte_offset
+    times 20 db 0                           ; +0x18..+0x2B: reserved
+    dd 0x00000010                           ; +0x2C: compute_pgm_rsrc3
+    dd (0xE00F0000 | (((%4) - 1) / 16))     ; +0x30: compute_pgm_rsrc1 (VGPR granule 16)
+    dd (0x00000004 | (%6))                  ; +0x34: compute_pgm_rsrc2
+    dw 0x0408                               ; +0x38: kernel_code_properties (kernarg+wave32)
+    times 6 db 0                            ; +0x3A..+0x3F: reserved
 %endmacro
 
 ; ============================================================================
@@ -162,6 +191,14 @@
 ; Verified: s_wait_tensorcnt 0x0 -> 0xBFCB0000, 0xf -> 0xBFCB000F
 %macro G1250_S_WAIT_TENSORCNT 1 ; cnt
     dd (0xBFCB0000 | ((%1) & 0xFFFF))
+%endmacro
+
+; s_wait_alu simm16 (SOPP op 0x8). gfx1250 does not interlock VGPRs between the VALU and the memory
+; pipes: 0x0f9f | (k << 12) = depctr_va_vdst(k) before a VMEM/DS op reading a VGPR a VALU wrote
+; (k = VALU instructions issued after the writer); 0xff83 = depctr_vm_vsrc(0) before a VALU that
+; overwrites a VGPR an in-flight memory op reads. See toolchain/verify/g1250_alu_hazards.py.
+%macro G1250_S_WAIT_ALU 1 ; simm16
+    dd (0xBF880000 | ((%1) & 0xFFFF))
 %endmacro
 
 ; ds_load_b64 vdst[0:1], vaddr, offset16
