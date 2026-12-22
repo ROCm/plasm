@@ -62,6 +62,7 @@ extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
 extern ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail, ergo_ar1w_max
+extern ergo_ar_push_attn, ergo_ar_push_ffn
 extern g_q2_want
 extern ergo_cb_dspark_init
 extern g_dsp_k
@@ -163,6 +164,8 @@ s_gw_ord:       db '--attn-maps-order',0
 s_sm_ov:        db '--small-overlap',0
 s_ar_tail:      db '--ar-tail',0
 s_ar1w_max:     db '--ar1w-max',0
+s_ar_push_a:    db '--ar-push-attn',0
+s_ar_push_f:    db '--ar-push-ffn',0
 s_sh_q2:        db '--sh-q2',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
@@ -187,6 +190,8 @@ int_flag_tbl:
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
+    dq s_ar_push_a,  ergo_ar_push_attn  ; steps of up to this many rows: o_proj pushes its partials to all GPUs (0 = off)
+    dq s_ar_push_f,  ergo_ar_push_ffn   ; ... the expert scatter does, fused with the all-reduce and the tail (0 = off)
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
 msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0
