@@ -186,6 +186,13 @@ bits 64
     dd (0xBF870000 | (%1))
 %endif
 %endmacro
+; P7_DAP: s_delay_alu hints for the PK4 / T2 instruction stream (-DP7X_DAP; identical hints for T=4 and T=2; placed with place_da.py --macro P7_DAP on the LPT build,
+; conflict sites (hints differ per expansion) use per-site counters _DAC<line>). Hint only: the hardware interlock still orders the data.
+%macro P7_DAP 1
+%ifdef P7X_DAP
+    dd (0xBF870000 | (%1))
+%endif
+%endmacro
 %ifndef P7X_T
 %define P7X_T 4
 %endif
@@ -304,10 +311,24 @@ bits 64
 %macro ROW_BCAST8 3 ; vdst_base, vsrc, vtmp
     P7_V_MOV             (%3), (%2)
     R4_S_NOP             1
+    P7_DAP 1
     P7_V_MOV_DPP         (%3), (%2), 0x128, 0x2
     R4_S_NOP             1
     %assign _q 0
     %rep 8
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC311
+%assign _DAC311 0
+%endif
+%if _DAC311 == 0
+    P7_DAP 1
+%endif
+%if _DAC311 == 8
+    P7_DAP 1
+%endif
+%assign _DAC311 _DAC311 + 1
+%endif
     P7_V_MOV_DPP         ((%1) + _q), (%3), (0x150 + _q), 0xF
     %assign _q _q + 1
     %endrep
@@ -363,6 +384,19 @@ bits 64
 %macro PV_ACC_PK 2 ; o_vbase, O_tile base: O[o+q] += p_scale[104+q] * T[t+q]
     %assign _q 0
     %rep 4
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC366
+%assign _DAC366 0
+%endif
+%if _DAC366 == 0
+    P7_DAP 3
+%endif
+%if _DAC366 == 8
+    P7_DAP 3
+%endif
+%assign _DAC366 _DAC366 + 1
+%endif
     PK_FMA               ((%1) + _q), (104 + _q), ((%2) + _q), ((%1) + _q)
     %assign _q _q + 2
     %endrep
@@ -460,6 +494,16 @@ bits 64
     R4_S_ADD_CO_CI_U32   13, 83, R_IMM(0)
     R4_S_MOV_B32_LIT     30, ((%1) * V_WAVE_STRIDE)
     R4_S_ADD_CO_U32      84, 31, 30
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC463
+%assign _DAC463 0
+%endif
+%if _DAC463 == 0
+    P7_DAP 2
+%endif
+%assign _DAC463 _DAC463 + 1
+%endif
     R4_V_ADD_NC_U32_E32  17, 84, 1
     R4_V_MOV_B32_E32     18, 84
     R4_S_MOV_B32         37, R_IMM(0)
@@ -538,21 +582,27 @@ bits 64
     ; K / V row: key = t + kc, clamped to U_end - 1 (HEAD's clamp)
     R4_V_ADD_NC_U32_E32  26, 24, 27
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_LT_U32_E32  100, 26
     R4_V_MOV_B32_E32     25, 100
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 26, R_VSRC(26), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_LE_U32_E32  30, 26                     ; vcc = keyc >= t + 16 -> page p1
     R4_V_AND_B32_E32     26, R_IMM(15), 26
     R4_V_MOV_B32_E32     14, 44
     R4_V_MOV_B32_E32     15, 45
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
     R4_V_MUL_LO_U32      26, R_VSRC(26), 25         ; row * kv_stride
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 26
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 28         ; + 16 B column
     R4_S_CMP_EQ_U32      101, R_IMM(1)
     R4_S_CBRANCH_SCC1    .ci_v_%1
@@ -569,24 +619,31 @@ bits 64
     R4_V_ADD_NC_U32_E32  26, 24, 27
     %if _i > 0
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  26, R_IMM(_i), 26
     %endif
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_LT_U32_E32  100, 26
     R4_V_MOV_B32_E32     25, 100
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 26, R_VSRC(26), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_LE_U32_E32  30, 26
     R4_V_AND_B32_E32     26, R_IMM(15), 26
     R4_V_MOV_B32_E32     14, 44
     R4_V_MOV_B32_E32     15, 45
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
     R4_V_MUL_LO_U32      26, R_VSRC(26), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 26
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 28
     R4_GLOBAL_LOAD_B32   ((%2) + _i), 14, 10, 0
     %assign _i _i + 1
@@ -598,19 +655,24 @@ bits 64
     ; scale of key t + lane (clamped)
     R4_V_ADD_NC_U32_E32  26, 24, 0
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_LT_U32_E32  100, 26
     R4_V_MOV_B32_E32     25, 100
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 26, R_VSRC(26), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_LE_U32_E32  30, 26
     R4_V_AND_B32_E32     26, R_IMM(15), 26
     R4_V_MOV_B32_E32     14, 46
     R4_V_MOV_B32_E32     15, 50
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
     R4_V_LSHLREV_B32_E32 26, R_IMM(2), 26
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 26
     R4_S_CMP_EQ_U32      RW, R_IMM(1)
     R4_S_CBRANCH_SCC1    .ci_vs_%1
@@ -1073,6 +1135,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9
     R4_V_LSHRREV_B32_E32 1, R_IMM(5), 0
     P7_DA 1
+    P7_DAP 1
     R4_V_READFIRSTLANE_B32 3, 1                     ; s3 = wave 0 .. 4T-1
     R4_V_AND_B32_E32     0, R_IMM(31), 0
 
@@ -1107,6 +1170,18 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      20, 20, R_IMM(1)
     R4_S_BRANCH          .div_lp
 .div_done:
+%ifdef P7X_LPT
+    ; [E2(i)-a] longest-first: causal work grows with the group index, so give the CP the heaviest groups first.
+    ; group' = n_groups - 1 - group with n_groups = ceil((n_tiles - tile_base) / T): a bijection on [0, n_groups).
+    R4_S_SUB_CO_U32      30, 15, 87                 ; tiles in this dispatch
+    R4_S_ADD_CO_U32      30, 30, R_IMM(P7X_T - 1)
+    R4_S_LSHR_B32        30, 30, R_IMM(P7X_LOG2T)   ; s30 = n_groups
+    R4_S_CMP_LT_U32      20, 30
+    R4_S_CBRANCH_SCC0    .lpt_keep
+    R4_S_SUB_CO_U32      20, 30, 20
+    R4_S_SUB_CO_U32      20, 20, R_IMM(1)           ; s20 = n_groups - 1 - group
+.lpt_keep:
+%endif
 
     ; group's first tile s96 = tile_base + group * T; my tile = s96 + (wave >> 2); head pair s95 = wave & 3
     R4_S_LSHL_B32        96, 20, R_IMM(P7X_LOG2T)
@@ -1145,6 +1220,7 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 13, R_IMM(4), 0            ; v13 = lane_half (0..1)
     R4_V_XOR_B32_E32     1,  R_IMM(16), 0
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 1,  R_IMM(2), 1            ; v1  = (lane ^ 16) * 4
     R4_V_LSHLREV_B32_E32 28, R_IMM(5), 13           ; v28 = lane_half * 32 (bperm base for k/v scales)
 
@@ -1312,6 +1388,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_LIT     14, RNG
     R4_S_LSHL_B32        30, 3, R_IMM(3)
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, 30, 14
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
     R4_S_AND_SAVEEXEC_B32 36, S_VCC_LO
@@ -1322,9 +1399,11 @@ times (256 - 64) db 0
     R4_S_BARRIER
     R4_V_LSHLREV_B32_E32 14, R_IMM(3), 0
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_IMM(0), 14
     R4_S_MOV_B32_LIT     30, RNG
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, 30, 14
     R4_V_CMP_GT_U32_E32  R_IMM(P7X_NWV), 0
     R4_S_AND_SAVEEXEC_B32 36, S_VCC_LO
@@ -1453,9 +1532,11 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        30, 30, R_IMM(5)
     R4_V_ADD_NC_U32_E32  25, 30, 0                  ; tid within role (0..127)
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHRREV_B32_E32 27, R_IMM(2), 25           ; kc
     R4_V_AND_B32_E32     28, R_IMM(3), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 28, R_IMM(4), 28           ; col * 16
     R4_V_LSHLREV_B32_E32 30, R_IMM(2), 0            ; scale slot = lane * 4
     R4_S_MOV_B32_LIT     30, (KVB + KSOFF)
@@ -1477,18 +1558,22 @@ times (256 - 64) db 0
     ; V^T role: tid -> key group g = tid & 7 (keys 4g..4g+3), d group j = tid >> 3 (d 4j..4j+3)
     R4_V_AND_B32_E32     27, R_IMM(7), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 27, R_IMM(2), 27           ; v27 = 4g
     R4_V_LSHRREV_B32_E32 28, R_IMM(3), 25
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 28, R_IMM(2), 28           ; v28 = 4j (d byte in the V row)
     P7_DA 1
 %ifdef P7X_VP
     R4_S_MOV_B32_LIT     31, VTS
     R4_V_MUL_LO_U32      5, R_VSRC(28), 31          ; 4j * VTS
 %else
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 5, R_IMM(CHK_L2), 28       ; 4j * VT_STRIDE (VTS == CHK)
 %endif
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  5, R_VSRC(27), 5           ; + 4g
 %ifdef P7X_K64
     P7_DA 1
@@ -1501,15 +1586,18 @@ times (256 - 64) db 0
 %endif
     R4_S_MOV_B32_LIT     30, (KVB + VOFF)
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  5, 30, 5
     R4_S_BRANCH          .role_done
 .role_k:
     R4_S_MOV_B32_LIT     30, 80
     R4_V_MUL_LO_U32      5, R_VSRC(27), 30
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  5, R_VSRC(5), 28
     R4_S_MOV_B32_LIT     30, KVB
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  5, 30, 5
 %ifdef P7X_K64
     R4_S_MOV_B32_LIT     31, 80
@@ -1634,22 +1722,29 @@ times (256 - 64) db 0
     R4_S_SUB_CO_U32      31, 31, R_IMM(1)
     R4_V_AND_B32_E32     14, R_IMM(7), 12
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, 20, 14
     R4_V_MOV_B32_E32     15, 31
     P7_DA 2
+    P7_DAP 2
     R4_V_CMP_LT_U32_E32  31, 14
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15
     R4_S_LSHL_B32        30, 17, R_IMM(8)
     P7_DA 1
+    P7_DAP 1
     R4_V_MUL_LO_U32      14, R_VSRC(14), 30
     R4_V_LSHLREV_B32_E32 15, R_IMM(7), 13           ; lane_half * 128 (32 F32s)
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 15
     R4_V_LSHRREV_B32_E32 15, R_IMM(3), 12           ; head select = lane_row >> 3
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 15, R_IMM(8), 15           ; * 256 B (64 F32)
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 15
 
     R4_GLOBAL_LOAD_B128  64, 14, 6, 0
@@ -1674,9 +1769,11 @@ times (256 - 64) db 0
     R4_V_MUL_LO_U32      2, R_VSRC(12), 30
     R4_V_LSHLREV_B32_E32 15, R_IMM(5), 13
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  2, R_VSRC(2), 15
     R4_S_MOV_B32_LIT     30, KVB
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  2, 30, 2
     R4_S_MOV_B32_LIT     30, (KVB + KSOFF)
     R4_V_ADD_NC_U32_E32  3, 30, 15
@@ -1724,14 +1821,17 @@ times (256 - 64) db 0
 %endif
     R4_S_MOV_B32_LIT     30, (KVB + VOFF)
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  29, 30, 29
     ; v7 = perm_sel_lo = 0x00000400 + (lane_row & 3) * 0x00000101
     R4_V_AND_B32_E32     7, R_IMM(3), 12
     R4_S_MOV_B32_LIT     31, 0x00000101
     P7_DA 1
+    P7_DAP 1
     R4_V_MUL_LO_U32      7, R_VSRC(7), 31
     R4_S_MOV_B32_LIT     31, 0x00000400
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  7, 31, 7
 
     R4_S_MOV_B32_LIT     40, 0x3E38AA3B             ; (1/sqrt(64)) * log2(e)
@@ -1743,8 +1843,10 @@ times (256 - 64) db 0
     %rep 32
     R4_V_MUL_F32_E32     _qi, 40, _qi
     P7_DA 1
+    P7_DAP 1
     R4_V_AND_B32_E32     15, 63, _qi
     P7_DA 1
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
     %assign _qi _qi + 1
     %endrep
@@ -1757,33 +1859,50 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
 %endif
     P7_DA 1
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15         ; v14 = q_amax
 
     ; v24 = q_scale = (q_amax == 0) ? 1.0f : q_amax / 440.0f
     ; v15 = inv_q_scale = (q_amax == 0) ? 1.0f : 440.0f / q_amax
     P7_DA 1
+    P7_DAP 1
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 14
     R4_V_MUL_F32_E32     24, 27, 14
     R4_V_MOV_B32_E32     11, R_F1
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 24, R_VSRC(24), 11         ; v24 = q_scale
     R4_V_RCP_F32_E32     15, R_VSRC(14)
     P7_DA 5
+    P7_DAP 5
     R4_V_MUL_F32_E32     15, 26, 15
     P7_DA 1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 15, R_VSRC(15), 11         ; v15 = inv_q_scale
 
     ; Quantize Q -> FP8 E4M3 in v[16:23] (8 VGPRs!)
     P7_DA 1
     %assign _p 0
     %rep 8
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC1793
+%assign _DAC1793 0
+%endif
+%if _DAC1793 == 0
+    P7_DAP 1
+%endif
+%assign _DAC1793 _DAC1793 + 1
+%endif
     R4_V_MUL_F32_E32     (64 + 4*_p + 0), R_VSRC(64 + 4*_p + 0), 15
     R4_V_MUL_F32_E32     (64 + 4*_p + 1), R_VSRC(64 + 4*_p + 1), 15
     R4_V_MUL_F32_E32     (64 + 4*_p + 2), R_VSRC(64 + 4*_p + 2), 15
     R4_V_MUL_F32_E32     (64 + 4*_p + 3), R_VSRC(64 + 4*_p + 3), 15
     P7_DA 3
+    P7_DAP 3
     G1250_V_CVT_PK_FP8_F32_LO (16 + _p), (64 + 4*_p + 0), (64 + 4*_p + 1)
     P7_DA 2
+    P7_DAP 2
     G1250_V_CVT_PK_FP8_F32_HI (16 + _p), (64 + 4*_p + 2), (64 + 4*_p + 3)
     %assign _p _p + 1
     %endrep
@@ -2113,9 +2232,11 @@ times (256 - 64) db 0
     R4_V_PERM_B32        25, R_VSRC(115), R_VSRC(114), 105
     R4_V_PERM_B32        26, R_VSRC(115), R_VSRC(114), R_VSRC(118)
     P7_DA 2
+    P7_DAP 2
     R4_V_PERM_B32        112, R_VSRC(25), R_VSRC(10), 28            ; d+0
     R4_V_PERM_B32        113, R_VSRC(25), R_VSRC(10), R_VSRC(119)   ; d+1
     P7_DA 3
+    P7_DAP 3
     R4_V_PERM_B32        114, R_VSRC(26), R_VSRC(11), 28            ; d+2
     R4_V_PERM_B32        115, R_VSRC(26), R_VSRC(11), R_VSRC(119)   ; d+3
     R4_DS_STORE_B32      14, 112, 0
@@ -3825,6 +3946,7 @@ times (256 - 64) db 0
     %assign _r 0
     %rep 4
     PK_MUL               (80 + _r), 24, (80 + _r), 2
+    P7_DAP 1
     PK_MUL               (64 + _r), (64 + _r), (80 + _r), 3
     %assign _r _r + 2
     %endrep
@@ -3843,6 +3965,7 @@ times (256 - 64) db 0
     %assign _r 0
     %rep 4
     PK_MUL               (80 + _r), 24, (80 + _r), 2
+    P7_DAP 1
     PK_MUL               (88 + _r), (88 + _r), (80 + _r), 3
     %assign _r _r + 2
     %endrep
@@ -3865,6 +3988,7 @@ times (256 - 64) db 0
 
 .do_mask:
     R4_V_AND_B32_E32     10, R_IMM(7), 0
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  10, 47, 10                 ; v10 = v_qpos
     R4_V_MOV_B32_E32     11, R_IMM(0)               ; v11 = v_tstart = 0
     R4_S_CMP_EQ_U32      16, R_IMM(0)
@@ -3872,31 +3996,71 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     30, 2048
     R4_V_ADD_NC_U32_E32  14, R_IMM(1), 10
     R4_V_MOV_B32_E32     15, 30
+    P7_DAP 1
     R4_V_SUB_NC_U32_E32  15, R_VSRC(14), 15
     R4_V_CMP_LT_U32_E32  30, 14
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 11, R_VSRC(11), 15
 
 .mask_lp_prep:
     ; S0 (v[64..71]) has k_pos = t_cur + 8*lane_half + 0..7
     R4_V_LSHLREV_B32_E32 14, R_IMM(3), 13
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, 24, 14                 ; v14 = k_pos0
     R4_V_MOV_B32_E32     15, 29                     ; -inf
     %assign _j 0
     %rep 8
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC3898
+%assign _DAC3898 0
+%endif
+%if _DAC3898 == 0
+    P7_DAP 2
+%endif
+%if _DAC3898 == 1
+    P7_DAP 1
+%endif
+%if _DAC3898 == 2
+    P7_DAP 1
+%endif
+%if _DAC3898 == 3
+    P7_DAP 1
+%endif
+%if _DAC3898 == 4
+    P7_DAP 1
+%endif
+%if _DAC3898 == 5
+    P7_DAP 1
+%endif
+%if _DAC3898 == 6
+    P7_DAP 1
+%endif
+%if _DAC3898 == 7
+    P7_DAP 1
+%endif
+%assign _DAC3898 _DAC3898 + 1
+%endif
     R4_V_CMP_LT_U32_E32  R_VSRC(10), 14
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 (64 + _j), R_VSRC(64 + _j), 15
     R4_V_CMP_LT_U32_E32  R_VSRC(14), 11
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 (64 + _j), R_VSRC(64 + _j), 15
     R4_V_ADD_NC_U32_E32  14, R_IMM(1), 14
     %assign _j _j + 1
     %endrep
     ; S1 (v[88..95]) has k_pos = t_cur + 16 + 8*lane_half + 0..7
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_IMM(8), 14           ; v14 = k_pos0 + 16
     %assign _j 0
     %rep 8
+    P7_DAP 1
     R4_V_CMP_LT_U32_E32  R_VSRC(10), 14
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 (88 + _j), R_VSRC(88 + _j), 15
     R4_V_CMP_LT_U32_E32  R_VSRC(14), 11
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 (88 + _j), R_VSRC(88 + _j), 15
     R4_V_ADD_NC_U32_E32  14, R_IMM(1), 14
     %assign _j _j + 1
@@ -3908,17 +4072,24 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(66), 67
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(68), 69
     R4_V_MAX_NUM_F32_E32 10, R_VSRC(70), 71
+    P7_DAP 3
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
+    P7_DAP 2
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 10
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 15
 
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(88), 89
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(90), 91
     R4_V_MAX_NUM_F32_E32 10, R_VSRC(92), 93
+    P7_DAP 2
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(94), 95
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 10, R_VSRC(10), 15
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 10
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
 
 %ifdef P7F_SWAP
@@ -3928,16 +4099,30 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   14, 1, 11
     R4_S_WAIT_DSCNT      0
 %endif
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(8), 11          ; v11 = m_new
 
+    P7_DAP 1
     R4_V_SUB_F32_E32     10, R_VSRC(8), 11
+    P7_DAP 1
     R4_V_EXP_F32_E32     10, R_VSRC(10)             ; v10 = alpha
     R4_V_MOV_B32_E32     8,  R_VSRC(11)             ; m = m_new
 
 %ifdef P7X_PK
     %assign _j 0
     %rep 4
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC3953
+%assign _DAC3953 0
+%endif
+%if _DAC3953 == 0
+    P7_DAP 5
+%endif
+%assign _DAC3953 _DAC3953 + 1
+%endif
     PK_SUBB              (64 + _j), (64 + _j), 10
     PK_SUBB              (88 + _j), (88 + _j), 10
     %assign _j _j + 2
@@ -4030,18 +4215,25 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     14, R_VSRC(64), 65
     R4_V_ADD_F32_E32     15, R_VSRC(66), 67
     R4_V_ADD_F32_E32     11, R_VSRC(68), 69
+    P7_DAP 2
     R4_V_ADD_F32_E32     14, R_VSRC(14), 15
     R4_V_ADD_F32_E32     15, R_VSRC(70), 71
+    P7_DAP 1
     R4_V_ADD_F32_E32     11, R_VSRC(11), 15
+    P7_DAP 1
     R4_V_ADD_F32_E32     14, R_VSRC(14), 11
 
     R4_V_ADD_F32_E32     15, R_VSRC(88), 89
     R4_V_ADD_F32_E32     11, R_VSRC(90), 91
+    P7_DAP 1
     R4_V_ADD_F32_E32     15, R_VSRC(15), 11
     R4_V_ADD_F32_E32     11, R_VSRC(92), 93
+    P7_DAP 1
     R4_V_ADD_F32_E32     15, R_VSRC(15), 11
     R4_V_ADD_F32_E32     11, R_VSRC(94), 95
+    P7_DAP 1
     R4_V_ADD_F32_E32     15, R_VSRC(15), 11
+    P7_DAP 1
     R4_V_ADD_F32_E32     11, R_VSRC(14), 15
 
 %ifdef P7F_SWAP
@@ -4051,7 +4243,9 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   15, 1, 11
     R4_S_WAIT_DSCNT      0
 %endif
+    P7_DAP 1
     R4_V_ADD_F32_E32     11, R_VSRC(11), 15
+    P7_DAP 1
     R4_V_FMA_F32         9,  R_VSRC(9), R_VSRC(10), R_VSRC(11)
 
     ; v_scale for keys 8h..8h+7 (S0) and 16+8h.. (S1) straight from the shared LDS tile (== HEAD's bpermute values)
@@ -4094,17 +4288,24 @@ times (256 - 64) db 0
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(66), 67
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(68), 69
     R4_V_MAX_NUM_F32_E32 10, R_VSRC(70), 71
+    P7_DAP 3
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
+    P7_DAP 2
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(15), 10
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 15
 
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(88), 89
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(90), 91
     R4_V_MAX_NUM_F32_E32 10, R_VSRC(92), 93
+    P7_DAP 2
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 15
     R4_V_MAX_NUM_F32_E32 15, R_VSRC(94), 95
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 10, R_VSRC(10), 15
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 14, R_VSRC(14), 10
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14
 
 %ifdef P7F_SWAP
@@ -4114,17 +4315,23 @@ times (256 - 64) db 0
     R4_DS_BPERMUTE_B32   14, 1, 11
     R4_S_WAIT_DSCNT      0
 %endif
+    P7_DAP 1
     R4_V_MAX_NUM_F32_E32 11, R_VSRC(11), 14         ; v11 = pv_max
 
     ; pv_max < 2^-118 (bits <u 0x04800000; pv_max >= 0, incl. 0 and denormals) -> p_scale = inv_p = 1 (Agent T, pvden).
     ; inv_p = 440*rcp(pv_max) overflows f32 for pv_max < 440/FLT_MAX ~ 1.29e-36 -> inf, 0*inf = NaN in Pv -> O NaN.
+    ; [E2(i)-b] manual DA hint (literal-carrying instruction)
+    P7_DAP 1
     R4_V_CMP_GT_U32_E32  0xFF, 11                   ; vcc = 0x04800000 >u bits(pv_max)
     dd 0x04800000
     R4_V_MUL_F32_E32     10, 27, 11
     R4_V_MOV_B32_E32     15, R_F1
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 10, R_VSRC(10), 15         ; v10 = p_scale
     R4_V_RCP_F32_E32     14, R_VSRC(11)
+    P7_DAP 5
     R4_V_MUL_F32_E32     14, 26, 14
+    P7_DAP 1
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15         ; v14 = inv_p_scale
 
 %ifdef P7X_DPPB
@@ -4190,6 +4397,16 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     15, R_IMM(0)
     %assign _r 64
     %rep 8
+    ; [E2(i)-b] manual DA hint placement (place_da conflict site: hints differ per expansion; per-site counter)
+%ifdef P7X_DAP
+%ifndef _DAC4205
+%assign _DAC4205 0
+%endif
+%if _DAC4205 == 0
+    P7_DAP 1
+%endif
+%assign _DAC4205 _DAC4205 + 1
+%endif
     R4_V_CNDMASK_B32_E32 _r, R_VSRC(_r), 15
     %assign _r _r + 1
     %endrep
@@ -4204,6 +4421,7 @@ times (256 - 64) db 0
     R4_DS_LOAD_B128      88, 6, 512
     R4_DS_LOAD_B128      92, 6, 528
     R4_S_WAIT_DSCNT      0
+    P7_DAP 1
     P7_WMMA_FP8_C0       72, 64, 80
     P7_WMMA_FP8_C0       96, 64, 88
     dd 0x7E000000                                   ; v_nop: WMMA -> dependent VALU guard (see below)
@@ -4346,7 +4564,9 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     30, V_WAVE_STRIDE
     R4_V_MUL_LO_U32      15, R_VSRC(13), 30         ; lane_half * 2176
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12           ; lane_row * 4
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, R_VSRC(14), 15
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, 31, 14
     R4_S_MOV_B32_LIT     32, 256
     %assign _q 0
@@ -4356,6 +4576,7 @@ times (256 - 64) db 0
     R4_DS_STORE_B32      14, (48 + _q), 128
     R4_DS_STORE_B32      14, (56 + _q), 192
     %if _q < 7
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  14, 32, 14
     %endif
     %assign _q _q + 1
@@ -4369,13 +4590,17 @@ times (256 - 64) db 0
     R4_V_LSHRREV_B32_E32 15, R_IMM(3), 0
     R4_S_MOV_B32_LIT     30, V_WAVE_STRIDE
     P7_DA 1
+    P7_DAP 1
     R4_V_MUL_LO_U32      15, R_VSRC(15), 30
     R4_V_AND_B32_E32     14, R_IMM(7), 0
     P7_DA 1
+    P7_DAP 1
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 14
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  15, R_VSRC(15), 14
     P7_DA 1
+    P7_DAP 1
     R4_V_ADD_NC_U32_E32  15, 31, 15
     R4_DS_STORE_B32      15, 9, 2048                ; l at +2048
     R4_DS_STORE_B32      15, 8, 2080                ; m at +2080

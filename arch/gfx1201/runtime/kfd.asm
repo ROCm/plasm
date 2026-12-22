@@ -32,6 +32,34 @@ default rel
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
 
+; DRM render node ioctls for kfd_fence_render_vm (drm/drm.h, drm/amdgpu_drm.h)
+%define DRM_IOCTL_GEM_CLOSE         0x40086409  ; _IOW ('d', 0x09, struct drm_gem_close)
+%define DRM_IOCTL_SYNCOBJ_CREATE    0xc00864bf  ; _IOWR('d', 0xbf, struct drm_syncobj_create)
+%define DRM_IOCTL_SYNCOBJ_DESTROY   0xc00864c0  ; _IOWR('d', 0xc0, struct drm_syncobj_destroy)
+%define DRM_IOCTL_SYNCOBJ_WAIT      0xc02864c3  ; _IOWR('d', 0xc3, struct drm_syncobj_wait)
+%define DRM_IOCTL_AMDGPU_GEM_CREATE 0xc0206440  ; _IOWR('d', 0x40, union drm_amdgpu_gem_create)
+%define DRM_IOCTL_AMDGPU_GEM_VA     0x40406448  ; _IOW ('d', 0x48, struct drm_amdgpu_gem_va)
+%define AMDGPU_GEM_DOMAIN_GTT       0x2
+%define AMDGPU_VA_OP_MAP            1
+%define AMDGPU_VA_OP_UNMAP          2
+%define AMDGPU_VM_PAGE_READABLE     0x2
+%define EINTR                       4
+%define EINVAL                      22
+%define KFD_VM_FENCE_VA             0x0000001000000000  ; free until kfd_init maps the ring here
+%define KFD_VM_FENCE_TIMEOUT_S      15                  ; as kfd_sync
+
+; Optional per-dispatch GPU timestamp profiler (PLASM_KPROF_OUT=<file>).
+; After every dispatch a RELEASE_MEM(BOTTOM_OF_PIPE_TS, data_sel=timestamp) is
+; appended; kfd_sync appends one record batch to the file:
+;   header {u32 'KPRO', u32 n, u64 host_ns_enter, u64 host_ns_done, u64 ts_start}
+;   n x    {u64 kernel_desc_va, u32 grid_x, u32 block_x, u64 ts_end}
+; The timestamp packet waits for all prior work, so it serialises barrier=0
+; dispatches; leave it unset for performance runs.
+%define KPROF_MAX           8192
+%define KPROF_REC           24
+%define PM4_RELEASE_MEM_TS_DW1 0x00000528   ; BOTTOM_OF_PIPE_TS, EOP index, no GCR
+%define PM4_RELEASE_MEM_TS_DW2 0x60000000   ; data_sel = 64-bit GPU clock
+
 section .rodata
 p_kfd:              db '/dev/kfd',0
 p_environ:          db '/proc/self/environ',0
@@ -41,6 +69,7 @@ p_suf_gpu_id:       db '/gpu_id',0
 p_render_pfx:       db '/dev/dri/renderD',0
 k_env_kfd_node:     db 'PLASM_KFD_NODE=',0
 k_env_render_node:  db 'PLASM_RENDER_NODE=',0
+k_env_kprof:        db 'PLASM_KPROF_OUT=',0
 k_prop_gfx_ver:     db 'gfx_target_version ',0
 k_prop_drm_minor:   db 'drm_render_minor ',0
 
@@ -64,6 +93,11 @@ last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
+kprof_ts:       resq 1          ; GTT VA of u64 timestamps [KPROF_MAX + 1] (0 = profiler off)
+kprof_fd:       resd 1
+kprof_n:        resd 1          ; records in the current batch
+kprof_hdr:      resq 4
+kprof_rec:      resb KPROF_MAX * KPROF_REC
 _pad0:          resd 1
 
 h_ring:         resq 1
@@ -386,6 +420,135 @@ kfd_alloc_at:
     pop rbx
     ret
 
+; kfd_drm_ioctl(esi = request, rdx = arg) -> rax (>= 0 on success, <0 negative errno)
+; ioctl on fd_drm, restarted when a signal interrupts it.
+kfd_drm_ioctl:
+    mov edi,[fd_drm]
+.again:
+    mov eax,SYS_ioctl
+    syscall                     ; rdi, rsi, rdx survive
+    cmp rax,-EINTR
+    je .again
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: kfd_fence_render_vm() -> rax (0 on success, <0 negative errno)
+; Waits for the page-table clears that opening fd_drm queued on SDMA. Call it
+; between that open and AMDKFD_IOC_ACQUIRE_VM.
+;
+; With all VRAM CPU-visible (large BAR), ACQUIRE_VM switches the VM to CPU
+; page-table updates. amdgpu from Linux 6.16 until the 7.4 fix ("wait for
+; pending page table updates before switching a VM to CPU updates") does not
+; wait for those clears first: they are DMA_RESV_USAGE_BOOKKEEP fences and the
+; switch syncs up to READ. A clear that runs late wipes the entries KFD has
+; written by then: the ring and wptr/rptr pages are unmapped, the CP faults on
+; its first fetch and the first kfd_sync times out.
+;
+; Map and unmap one scratch page while the VM still updates through SDMA, and
+; wait each time for the update fence DRM_IOCTL_AMDGPU_GEM_VA puts into a
+; syncobj. VM updates run in submission order, so the clears are done once the
+; map is, and the unmap leaves nothing queued behind it. No fence in the
+; syncobj (the wait fails at once with EINVAL) means nothing to wait for:
+; before 6.16 GEM_VA returns none and ACQUIRE_VM itself still waits, and a VM
+; that is already updated from the CPU queued no clear.
+; ----------------------------------------------------------------------------
+kfd_fence_render_vm:
+    push rbx
+    push r12
+    sub rsp,24                  ; [rsp+0] = ts_now (16B)
+
+    ; ioc_buf: +0  drm_amdgpu_gem_va, first the drm_amdgpu_gem_create whose out.handle
+    ;              lands in gem_va.handle, last the drm_gem_close of that handle
+    ;          +48 gem_va.vm_timeline_syncobj_out / num_syncobj_handles = drm_syncobj_create
+    ;              and drm_syncobj_destroy {handle, 0}
+    ;          +64 drm_syncobj_wait
+    lea rbx,[ioc_buf]
+    mov rdi,rbx
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+
+    ; One absolute CLOCK_MONOTONIC deadline for both waits
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[rsp]               ; &ts_now
+    mov eax,SYS_clock_gettime
+    syscall
+    mov r12,rax
+    test rax,rax
+    js .out
+    mov rax,[rsp]               ; ts_now.tv_sec
+    add rax,KFD_VM_FENCE_TIMEOUT_S
+    imul rax,rax,1000000000
+    add rax,[rsp+8]             ; + ts_now.tv_nsec
+    mov [rbx+72],rax            ; syncobj_wait.timeout_nsec
+
+    mov esi,DRM_IOCTL_SYNCOBJ_CREATE
+    lea rdx,[rbx+48]
+    call kfd_drm_ioctl
+    mov r12,rax
+    test rax,rax
+    js .out
+
+    mov qword [rbx+0],4096      ; gem_create.in.bo_size
+    mov qword [rbx+8],4096      ; gem_create.in.alignment
+    mov qword [rbx+16],AMDGPU_GEM_DOMAIN_GTT
+    mov esi,DRM_IOCTL_AMDGPU_GEM_CREATE
+    mov rdx,rbx
+    call kfd_drm_ioctl
+    mov r12,rax
+    test rax,rax
+    js .destroy_syncobj
+
+    mov dword [rbx+8],AMDGPU_VA_OP_MAP          ; gem_va.operation
+    mov dword [rbx+12],AMDGPU_VM_PAGE_READABLE  ; gem_va.flags
+    mov rax,KFD_VM_FENCE_VA
+    mov [rbx+16],rax            ; gem_va.va_address
+    mov qword [rbx+24],0        ; gem_va.offset_in_bo
+    mov qword [rbx+32],4096     ; gem_va.map_size (vm_timeline_point stays 0)
+    lea rax,[rbx+48]
+    mov [rbx+64],rax            ; syncobj_wait.handles
+    mov dword [rbx+80],1        ; syncobj_wait.count_handles (flags stay 0)
+.update:
+    mov esi,DRM_IOCTL_AMDGPU_GEM_VA
+    mov rdx,rbx
+    call kfd_drm_ioctl
+    mov r12,rax
+    test rax,rax
+    js .close_bo
+    mov esi,DRM_IOCTL_SYNCOBJ_WAIT
+    lea rdx,[rbx+64]
+    call kfd_drm_ioctl
+    mov r12,rax
+    cmp rax,-EINVAL             ; no fence in the syncobj: nothing to wait for
+    je .updated
+    test rax,rax
+    js .close_bo
+.updated:
+    xor r12d,r12d
+    inc dword [rbx+8]           ; AMDGPU_VA_OP_MAP -> AMDGPU_VA_OP_UNMAP
+    cmp dword [rbx+8],AMDGPU_VA_OP_UNMAP
+    jbe .update
+
+    ; Release both handles on every path; the first error wins
+.close_bo:
+    mov esi,DRM_IOCTL_GEM_CLOSE
+    mov rdx,rbx
+    call kfd_drm_ioctl
+    test r12,r12
+    cmovns r12,rax
+.destroy_syncobj:
+    mov esi,DRM_IOCTL_SYNCOBJ_DESTROY
+    lea rdx,[rbx+48]
+    call kfd_drm_ioctl
+    test r12,r12
+    cmovns r12,rax
+.out:
+    mov rax,r12
+    add rsp,24
+    pop r12
+    pop rbx
+    ret
+
 ; ----------------------------------------------------------------------------
 ; kfd_init() -> rax (0 on success, negative stage code on failure)
 ; ----------------------------------------------------------------------------
@@ -553,6 +716,11 @@ kfd_init:
     test rax,rax
     js .e3
     mov [fd_drm],eax
+
+    ; 3b. Let the page-table clears queued by that open finish before ACQUIRE_VM
+    call kfd_fence_render_vm
+    test rax,rax
+    js .e5
 
     ; 4. AMDKFD_IOC_ACQUIRE_VM
     lea rdx,[ioc_buf]
@@ -750,6 +918,33 @@ kfd_init:
     mov qword [wptr_val], 32
     sfence
 
+    ; Optional dispatch profiler
+    lea rdi,[env_buf]
+    mov rsi,[rsp+0]
+    lea rdx,[k_env_kprof]
+    call kfd_find_env
+    test rax,rax
+    jz .kprof_off
+    mov edi,AT_FDCWD
+    mov rsi,rax
+    mov edx,0x241               ; O_WRONLY | O_CREAT | O_TRUNC
+    mov r10d,0644o
+    mov eax,SYS_openat
+    syscall
+    test eax,eax
+    js .kprof_off
+    mov [kprof_fd],eax
+    mov rdi,(KPROF_MAX + 1) * 8
+    mov rsi,KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    mov [kprof_ts],rax
+    test rax,rax
+    jnz .kprof_off
+    ; No timestamp buffer: the profiler stays off, so close its output file
+    mov edi,[kprof_fd]
+    mov eax,SYS_close
+    syscall
+.kprof_off:
     xor eax,eax
     jmp .ret
 
@@ -760,6 +955,8 @@ kfd_init:
 .e3:  mov rax,-3
       jmp .ret
 .e4:  mov rax,-4
+      jmp .ret
+.e5:  mov rax,-5
       jmp .ret
 .e6:  mov rax,-6
       jmp .ret
@@ -883,6 +1080,16 @@ kfd_enqueue:
     lea rbx,[rbx + rax*4]       ; rbx = current PM4 ring write ptr
     xor ebp,ebp                 ; ebp = dwords emitted
 
+    ; Profiler: batch start timestamp
+    cmp qword [kprof_ts],0
+    je .kp_nostart
+    cmp dword [queued_disps],0
+    jne .kp_nostart
+    mov dword [kprof_n],0
+    mov r11,[kprof_ts]
+    call kfd_emit_ts
+.kp_nostart:
+
     ; Barrier / Acquire logic
     cmp dword [queued_disps],0
     je .emit_sys_acq
@@ -986,6 +1193,23 @@ kfd_enqueue:
     mov dword [rbx + rbp*4 + 16], PM4_DISPATCH_INIT_WAVE32
     add ebp,5
 
+    ; Profiler: end-of-dispatch timestamp + host record
+    cmp qword [kprof_ts],0
+    je .kp_noend
+    mov eax,[kprof_n]
+    cmp eax,KPROF_MAX
+    jae .kp_noend
+    inc dword [kprof_n]
+    mov r11,[kprof_ts]
+    lea r11,[r11 + rax*8 + 8]
+    imul eax,eax,KPROF_REC
+    lea rdx,[kprof_rec]
+    mov [rdx + rax],rdi
+    mov [rdx + rax + 8],r12d
+    mov [rdx + rax + 12],ecx
+    call kfd_emit_ts
+.kp_noend:
+
     add r10,rbp
     mov [wptr_val],r10
     mov eax,[queued_disps]
@@ -1009,6 +1233,76 @@ kfd_enqueue:
 
     pop r12
     pop rbp
+    pop rbx
+    ret
+
+; kfd_emit_ts: append RELEASE_MEM(timestamp -> [r11]) at ring dword rbx+ebp*4.
+; Clobbers rax; advances ebp by 8.
+kfd_emit_ts:
+    mov dword [rbx + rbp*4 +  0], PM4_RELEASE_MEM_HDR
+    mov dword [rbx + rbp*4 +  4], PM4_RELEASE_MEM_TS_DW1
+    mov dword [rbx + rbp*4 +  8], PM4_RELEASE_MEM_TS_DW2
+    mov dword [rbx + rbp*4 + 12], r11d
+    mov rax,r11
+    shr rax,32
+    mov dword [rbx + rbp*4 + 16], eax
+    mov dword [rbx + rbp*4 + 20], 0
+    mov dword [rbx + rbp*4 + 24], 0
+    mov dword [rbx + rbp*4 + 28], 0
+    add ebp,8
+    ret
+
+; kfd_prof_dump: called by kfd_sync after the fence; [rsp+8] (caller frame) holds
+; the host timespec taken right after the doorbell. Clobbers caller-saved regs.
+kfd_prof_dump:
+    push rbx
+    push r12
+    sub rsp,24
+    mov r12,rdi                 ; &ts_enter
+    mov edi,CLOCK_MONOTONIC
+    mov rsi,rsp
+    mov eax,SYS_clock_gettime
+    syscall
+    lea rbx,[kprof_hdr]
+    mov dword [rbx],0x4F52504B
+    mov eax,[kprof_n]
+    mov [rbx+4],eax
+    mov rax,[r12]
+    imul rax,rax,1000000000
+    add rax,[r12+8]
+    mov [rbx+8],rax
+    mov rax,[rsp]
+    imul rax,rax,1000000000
+    add rax,[rsp+8]
+    mov [rbx+16],rax
+    mov rsi,[kprof_ts]
+    mov rax,[rsi]
+    mov [rbx+24],rax
+    xor ecx,ecx
+    lea rdx,[kprof_rec]
+.cp:
+    cmp ecx,[kprof_n]
+    jae .cp_done
+    mov rax,[rsi + rcx*8 + 8]
+    imul r8d,ecx,KPROF_REC
+    mov [rdx + r8 + 16],rax
+    inc ecx
+    jmp .cp
+.cp_done:
+    mov edi,[kprof_fd]
+    mov rsi,rbx
+    mov edx,32
+    mov eax,SYS_write
+    syscall
+    mov edi,[kprof_fd]
+    lea rsi,[kprof_rec]
+    mov edx,[kprof_n]
+    imul edx,edx,KPROF_REC
+    mov eax,SYS_write
+    syscall
+    mov dword [kprof_n],0
+    add rsp,24
+    pop r12
     pop rbx
     ret
 
@@ -1140,6 +1434,13 @@ kfd_sync:
 .done:
     lfence
     mov dword [queued_disps],0
+    cmp qword [kprof_ts],0
+    je .no_prof
+    cmp dword [kprof_n],0
+    je .no_prof
+    lea rdi,[rsp]
+    call kfd_prof_dump
+.no_prof:
     xor eax,eax
 .ret:
     add rsp,40
@@ -1161,6 +1462,13 @@ kfd_fini:
     mov eax,SYS_ioctl
     syscall
 
+    ; Profiler output file (open iff the profiler is on)
+    cmp qword [kprof_ts],0
+    je .no_kprof
+    mov edi,[kprof_fd]
+    mov eax,SYS_close
+    syscall
+.no_kprof:
     mov edi,[fd_drm]
     mov eax,SYS_close
     syscall

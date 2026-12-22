@@ -4,7 +4,9 @@
 
 ; --- Additional Linux x86-64 syscalls ---
 %define SYS_fstat               5
+%define SYS_poll                7
 %define SYS_clock_gettime       228
+%define POLLIN                  1
 %define PROT_NONE               0
 %define MAP_PRIVATE             0x02
 %define MAP_ANONYMOUS           0x20
@@ -121,6 +123,47 @@ endstruc
 %define B_VERIFY                (MTP_K + 1) ; 4, 5, or 6
 %define ST_N_SLOTS              7           ; 7-slot checkpoint ring (0ms rollback on k=0..5!)
 
+; --- Continuous Batching (SERVE_CB) Slot Configuration ---
+%ifndef Q4_MAX_SLOTS
+%define Q4_MAX_SLOTS            8           ; override with -DQ4_MAX_SLOTS=N (4..16)
+%endif
+%define SLOT_FREE               0
+%define SLOT_PREFILL            1
+%define SLOT_DECODE             2
+%define CB_KV_SLOT_BYTES        0x05800000  ; 88 MiB per slot (44 MiB K + 44 MiB V, non-QSA dense KV)
+%define CB_KV_HALF_BYTES        0x02C00000  ; 44 MiB (11 layers * 2048 * 2 * 256 * 4)
+
+struc CBSlot
+    .state:         resd 1      ; +0x00 SLOT_FREE / SLOT_PREFILL / SLOT_DECODE
+    .req_id:        resd 1      ; +0x04 client request ID
+    .n_prompt:      resd 1      ; +0x08 prompt token count
+    .max_new:       resd 1      ; +0x0C max completion tokens
+    .pf_pos:        resd 1      ; +0x10 prompt tokens prefilled so far
+    .pos:           resd 1      ; +0x14 current sequence position (where last_tok will be fed)
+    .emitted:       resd 1      ; +0x18 output tokens emitted so far
+    .last_tok:      resd 1      ; +0x1C last emitted token (stored at hist_ptr[pos])
+    .mtp_valid:     resd 1      ; +0x20 1 if blk.40 MTP KV + h_mtp are in sync with pos
+    .mtp_ring_idx:  resd 1      ; +0x24 g_cur_slot index when cur_state_va is inside g_state ring
+    .hist_ptr:      resq 1      ; +0x28 host u32[Q4_MAX_SEQ] token history / prompt buffer
+    .home_state_va: resq 1      ; +0x30 GPU VA of this slot's 64 MiB GDN+Conv+PLE home buffer
+    .cur_state_va:  resq 1      ; +0x38 GPU VA of active 64 MiB GDN+Conv+PLE (home or g_state MTP ring)
+    .h_mtp_va:      resq 1      ; +0x40 GPU VA of this slot's 32 KiB saved post-L39 h_mtp
+    .kv_or_ctx_va:  resq 1      ; +0x48 GPU VA of g_ctx_slots[s] (QSA_CTX) or K_cache base (dense KV)
+    .kv_v_va:       resq 1      ; +0x50 GPU VA of V_cache base (dense KV only)
+    .mtp_steps:     resd 1      ; +0x58 MTP=3 verify steps completed for this request
+    .mtp_accepts:   resd 1      ; +0x5C accepted draft tokens across MTP=3 verify steps
+    .df_valid:      resd 1      ; +0x60 1 if DFlash2 KV ring is in sync with this solo slot
+    .df_steps:      resd 1      ; +0x64 DFlash2 verify steps completed for this request
+    .df_accepts:    resd 1      ; +0x68 accepted draft tokens across DFlash2 verify steps
+    .df_pad:        resd 1      ; +0x6C
+    .temp:          resd 1      ; +0x70 f32 sampling temperature (0.0 = greedy fast path)
+    .top_p:         resd 1      ; +0x74 f32 nucleus probability cutoff (0 < top_p <= 1.0)
+    .top_k:         resd 1      ; +0x78 u32 top-k cutoff (0 = full top-512)
+    .min_p:         resd 1      ; +0x7C f32 min-p relative cutoff (0.0 <= min_p < 1.0)
+    .rng_state:     resq 1      ; +0x80 u64 per-request splitmix64 RNG state
+    .samp_pad:      resq 1      ; +0x88 align CBSlot to 16 bytes (0x90 = 144 B)
+endstruc
+
 ; --- GPU Runtime State & Activation Buffer Offsets (inside 640 MiB state BO) ---
 ; 7 x 64 MiB state slots (0..6) = 448 MiB for 0.000ms zero-copy MTP rollback on ANY k in 0..5!
 %define ST_SLOT_STRIDE      0x04000000  ; 64 MiB per state slot (GDN + Conv + PLE)
@@ -133,59 +176,75 @@ endstruc
 %endif
 ; -DQSA_CTX: K/V live in the context store g_ctx (qwen4_ctx.inc); 0x1C000000..0x22000000 holds the QSA scratch.
 
-; Activation scratch buffers (starting at +0x22000000, sized for up to B=6 batch!)
-%define ACT_RES_HC          0x22000000  ; float[6 * 8192]   (192 KiB)
-%define ACT_XN              0x22030000  ; float[6 * 8192]   (192 KiB)
-%define ACT_CUR             0x22060000  ; float[6 * 2048]   (48 KiB)
-%define ACT_HC_LO_INJ       0x22070000  ; float[6 * 512]    (12 KiB, stride 2048B)
-%define ACT_HC_GATE         0x22080000  ; float[6 * 8192]   (192 KiB)
-%define ACT_QKVZ            0x220B0000  ; float[6 * 12288]  (288 KiB)
-%define ACT_QKV_CONV        0x22100000  ; float[6 * 8192]   (192 KiB)
-%define ACT_BA              0x22130000  ; float[6 * 64]     (1.5 KiB)
-%define ACT_GDN_OUT         0x22134000  ; float[6 * 4096]   (96 KiB)
-%define ACT_ATTN_QFULL      0x22150000  ; float[6 * 8192]   (192 KiB)
-%define ACT_ATTN_Q          0x22180000  ; float[6 * 4096]   (96 KiB)
-%define ACT_ATTN_GATE       0x221A0000  ; float[6 * 4096]   (96 KiB)
-%define ACT_ATTN_K          0x221C0000  ; float[6 * 512]    (12 KiB)
-%define ACT_ATTN_V          0x221C4000  ; float[6 * 512]    (12 KiB)
-%define ACT_ATTN_OUT        0x221D0000  ; float[6 * 4096]   (96 KiB)
-%define ACT_BLOCK_OUT       0x221F0000  ; float[6 * 2048]   (48 KiB)
-%define ACT_PLE_EMB         0x22200000  ; float[6 * 2048]   (48 KiB)
-%define ACT_PLE_KEY         0x22210000  ; float[6 * 8192]   (192 KiB)
-%define ACT_PLE_VAL         0x22240000  ; float[6 * 2048]   (48 KiB)
-%define ACT_PLE_GATED       0x22250000  ; float[6 * 8192]   (192 KiB)
-%define ACT_PLE_NORMED      0x22280000  ; float[6 * 8192]   (192 KiB)
-%define ACT_ROUTER_LOGITS   0x222B0000  ; float[6 * 256]    (6 KiB)
-%define ACT_TOPK_IDS        0x222B4000  ; u32[6 * 8]
-%define ACT_TOPK_W          0x222B8000  ; float[6 * 8]
-%define ACT_UNIQ_IDS        0x222BC000  ; u32[48] (0xFFFFFFFF for unused)
-%define ACT_UNIQ_MASK       0x222BC100  ; u32[48] (6-bit token mask)
-%define ACT_UNIQ_SLOTS      0x222BC200  ; u32[48] (6 packed 4-bit slot nibbles)
-%define ACT_EXP_GATE        0x222C0000  ; float[6 * 8 * 512] (96 KiB)
-%define ACT_EXP_UP          0x222E0000  ; float[6 * 8 * 512] (96 KiB)
-%define ACT_MOE_OUT         0x22300000  ; float[6 * 2048]    (48 KiB)
-%define ACT_SHEXP_OUT       0x22310000  ; float[6 * 2048]    (48 KiB)
-%define ACT_SHEXP_GATE      0x22320000  ; float[6 * 4]
-%define ACT_SHEXP_G         0x22324000  ; float[6 * 512]     (12 KiB)
-%define ACT_SHEXP_U         0x22328000  ; float[6 * 512]     (12 KiB)
-; Q8_1 quantized activation scratch buffers (40 bytes / 32 elements, sized for B=6!)
-%define ACT_XN_Q8           0x22330000  ; Q8_1[6 * 8192]     (60 KiB)
-%define ACT_LO_Q8           0x22340000  ; Q8_1[6 * 256]      (1.92 KiB)
-%define ACT_CUR_Q8          0x22344000  ; Q8_1[6 * 2048]     (15 KiB)
-%define ACT_MIX_Q8          0x22348000  ; Q8_1[6 * 4096]     (30 KiB)
-%define ACT_SHEXP_G_Q8      0x22350000  ; Q8_1[6 * 512]      (3.84 KiB)
-%define ACT_EXP_G_Q8        0x22354000  ; Q8_1[6 * 8 * 512]  (30 KiB)
+; Activation scratch buffers (starting at +0x22000000, sized for up to B=8 batch!)
+%define ACT_RES_HC          0x22000000  ; float[8 * 8192]   (256 KiB)
+%define ACT_XN              0x22040000  ; float[8 * 8192]   (256 KiB)
+%define ACT_CUR             0x22080000  ; float[8 * 2048]   (64 KiB)
+%define ACT_HC_LO_INJ       0x22090000  ; float[8 * 512]    (16 KiB, stride 2048B)
+%define ACT_HC_GATE         0x220A0000  ; float[8 * 8192]   (256 KiB)
+%define ACT_QKVZ            0x220E0000  ; float[8 * 12288]  (384 KiB)
+%define ACT_QKV_CONV        0x22140000  ; float[8 * 8192]   (256 KiB)
+%define ACT_BA              0x22180000  ; float[8 * 64]     (2 KiB)
+%define ACT_GDN_OUT         0x22184000  ; float[8 * 4096]   (128 KiB)
+%define ACT_ATTN_QFULL      0x221B0000  ; float[8 * 8192]   (256 KiB)
+%define ACT_ATTN_Q          0x221F0000  ; float[8 * 4096]   (128 KiB)
+%define ACT_ATTN_GATE       0x22210000  ; float[8 * 4096]   (128 KiB)
+%define ACT_ATTN_K          0x22230000  ; float[8 * 512]    (16 KiB)
+%define ACT_ATTN_V          0x22234000  ; float[8 * 512]    (16 KiB)
+%define ACT_ATTN_OUT        0x22240000  ; float[8 * 4096]   (128 KiB)
+%define ACT_BLOCK_OUT       0x22260000  ; float[8 * 2048]   (64 KiB)
+%define ACT_PLE_EMB         0x22270000  ; float[8 * 2048]   (64 KiB)
+%define ACT_PLE_KEY         0x22280000  ; float[8 * 8192]   (256 KiB)
+%define ACT_PLE_VAL         0x222C0000  ; float[8 * 2048]   (64 KiB)
+%define ACT_PLE_GATED       0x222D0000  ; float[8 * 8192]   (256 KiB)
+%define ACT_PLE_NORMED      0x22310000  ; float[8 * 8192]   (256 KiB)
+%define ACT_ROUTER_LOGITS   0x22350000  ; float[8 * 256]    (8 KiB)
+%define ACT_TOPK_IDS        0x22354000  ; u32[8 * 8]
+%define ACT_TOPK_W          0x22358000  ; float[8 * 8]
+%define ACT_UNIQ_IDS        0x2235C000  ; u32[64] (0xFFFFFFFF for unused)
+%define ACT_UNIQ_MASK       0x2235C100  ; u32[64] (8-bit token mask)
+%define ACT_UNIQ_SLOTS      0x2235C200  ; u32[64] (8 packed 4-bit slot nibbles)
+%define ACT_EXP_GATE        0x22360000  ; float[8 * 8 * 512] (128 KiB)
+%define ACT_EXP_UP          0x22380000  ; float[8 * 8 * 512] (128 KiB)
+%define ACT_MOE_OUT         0x223A0000  ; float[8 * 2048]    (64 KiB)
+%define ACT_SHEXP_OUT       0x223B0000  ; float[8 * 2048]    (64 KiB)
+%define ACT_SHEXP_GATE      0x223C0000  ; float[8 * 4]
+%define ACT_SHEXP_G         0x223C4000  ; float[8 * 512]     (16 KiB)
+%define ACT_SHEXP_U         0x223C8000  ; float[8 * 512]     (16 KiB)
+; Q8_1 quantized activation scratch buffers (40 bytes / 32 elements, sized for B=8!)
+%define ACT_XN_Q8           0x223D0000  ; Q8_1[8 * 8192]     (80 KiB)
+%define ACT_LO_Q8           0x223E8000  ; Q8_1[8 * 256]      (2.56 KiB)
+%define ACT_CUR_Q8          0x223EC000  ; Q8_1[8 * 2048]     (20 KiB)
+%define ACT_MIX_Q8          0x223F4000  ; Q8_1[8 * 4096]     (40 KiB)
+%define ACT_SHEXP_G_Q8      0x22400000  ; Q8_1[8 * 512]      (5.12 KiB)
+%define ACT_EXP_G_Q8        0x22404000  ; Q8_1[8 * 8 * 512]  (40 KiB)
 ; MTP hidden-state & scratch buffers
-%define ACT_H_TRUNK         0x22360000  ; float[6 * 8192]   (192 KiB: saved post-L39 res_hc for B=6!)
-%define ACT_H_MTP           0x22390000  ; float[8192]       (32 KiB: current MTP h_prev/h_next)
-%define ACT_MTP_E_Q8        0x22398000  ; Q8_1[2048]        (2560 B)
-%define ACT_MTP_H_Q8        0x22399000  ; Q8_1[8192]        (10240 B)
-%define ACT_MTP_EH_Q8       0x2239C000  ; Q8_1[4 * 4096]    (20480 B)
-; Logits & Argmax (sized for B=6 tokens = 6 * 1 MiB = 6 MiB!)
-%define ACT_LOGITS          0x22400000  ; float[6 * 248320] (~6 MiB)
-%define ACT_ARGMAX_VAL      0x22A00000  ; float[6 * 2048] (48 KiB: holds 4x1940 R=128 LM head partials!)
-%define ACT_ARGMAX_IDX      0x22A10000  ; u32[6 * 2048]   (48 KiB)
-%define ACT_ARGMAX_OUT      0x22A20000  ; u32[6]
+%define ACT_H_TRUNK         0x22410000  ; float[8 * 8192]    (256 KiB)
+%define ACT_H_MTP           0x22450000  ; float[8192]        (32 KiB: current MTP h_prev/h_next)
+%define ACT_MTP_E_Q8        0x22458000  ; Q8_1[2048]         (2560 B)
+%define ACT_MTP_H_Q8        0x22459000  ; Q8_1[8192]         (10240 B)
+%define ACT_MTP_EH_Q8       0x2245C000  ; Q8_1[4 * 4096]     (20480 B)
+; Logits & Argmax (sized for B=8 tokens = 8 * 1 MiB = 8 MiB!)
+%define ACT_LOGITS          0x22500000  ; float[8 * 248320]  (~8 MiB)
+%define ACT_ARGMAX_VAL      0x22D00000  ; float[8 * 2048]    (64 KiB: holds 8x1940 R=128 LM head partials!)
+%define ACT_ARGMAX_IDX      0x22D10000  ; u32[8 * 2048]      (64 KiB)
+%define ACT_ARGMAX_OUT      0x22D20000  ; u32[8]
+; 2-bit Lloyd-Max head_screen candidate & verify buffers (inside g_state, up to H=256)
+%define ACT_HEAD_CHUNKS     0x22D30000  ; u32[8 * 256]       (8 KiB)
+%define ACT_HEAD_ROWS       0x22D32000  ; u32[8 * 256]       (8 KiB)
+%define ACT_HEAD_VER_VAL    0x22D34000  ; f32[8 * 64]        (2 KiB)
+%define ACT_HEAD_VER_IDX    0x22D35000  ; u32[8 * 64]        (2 KiB)
+%define LM_W2BIT_SIZE       0x080E0000  ; 1940 * 69632 = 135,086,080 B aligned to 64 KiB
+%ifdef LMH_SCREEN
+; -DLMH_SCREEN (gfx1151 build): the MTP draft head through a 2-bit screen (lmh_screen.inc, run_draft_lmh,
+; arch/gfx1151/engines/qwen4ctx/gen_lmh.py). Region 0x22D40000..0x22D82000, above the B=8 logits and the
+; head_screen buffers.
+%define LMH_DRAFT_ROWS      65536       ; the draft head: the first 64K rows of output.weight (g_draft_output_q4)
+%define ACT_LMH_T           0x22D40000  ; float[65536] screen scores (256 KiB)
+%define ACT_LMH_CM          0x22D80000  ; float[512]   per-128-row screen maxima (2 KiB)
+%define ACT_LMH_SYNC        0x22D81000  ; u32[2]       workgroup counter (0 between launches) + threshold key
+%define LMH_K               64          ; candidates: rows >= the 64th largest per-128-row screen maximum
+%endif
 %define ST_TOTAL_SIZE       0x28000000  ; 640 MiB
 
 ; --- Executable Kernel & Kernarg GTT Arena (256 KiB = 0x40000) ---
@@ -234,9 +293,9 @@ endstruc
 %define KSLOT_CONV4_SILU_B6 0x2A000     ; 4 KiB
 %define KSLOT_MOE_DEDUP_B6  0x2B000     ; 4 KiB (up to 48 pairs)
 %define KSLOT_DELTA128_B6   0x2C000     ; 16 KiB (168 VGPRs, 6 checkpoints)
-%define KSLOT_HOST_EMB      0x30000     ; float[6 * 2048] (48 KiB) written by CPU
-%define KSLOT_HOST_PLE      0x3C000     ; float[6 * 2048] (48 KiB) written by CPU
-%define KSLOT_HOST_ARGMAX   0x48000     ; u32[6] read by CPU
+%define KSLOT_HOST_EMB      0x00000     ; float[8 * 2048] (64 KiB) written by CPU in g_arena
+%define KSLOT_HOST_PLE      0x10000     ; float[8 * 2048] (64 KiB) written by CPU in g_arena
+%define KSLOT_HOST_ARGMAX   0x20000     ; u32[8] read by CPU in g_arena
 %define KSLOT_HC_UP_MIX_B4      0x49000     ; 4 KiB
 %define KSLOT_RTR_DEDUP_B4      0x4A000     ; 4 KiB
 %define KSLOT_MOE_GU_Q4K_B128   0x4C000     ; 4 KiB (B1: R=1 b128 Q4_K GU, 1.75x faster!)
@@ -254,7 +313,8 @@ endstruc
 %define KSLOT_GQA_GATE_FAST     0x58000     ; 4 KiB (VGPR-resident b128 GQA + sigmoid gate, 0 B LDS, 36 VGPRs)
 %define KSLOT_GEMV_Q8_B4_K256   0x59000     ; 4 KiB (4-row/Wave32 b128 Q8_0 B=4, K=256 hc_up, 0 B LDS)
 %define KSLOT_GEMV_Q8_B4_K8192  0x5A000     ; 4 KiB (8-wave b128 zero-K-loop Q8_0 B=4, K=8192 hc_dn, 128 B LDS)
-; QSA long-context kernels (-DQSA_CTX; gfx1151 LLVM asm, arch/gfx1151/engines/qwen4ctx), 8 KiB slots
+%define KSLOT_DELTA128_CB       0x5B000     ; 8 KiB (Parallel multi-slot GDN step for SERVE_CB, bit-exact w/ b4_fast)
+; QSA long-context kernels (-DQSA_CTX; LLVM asm, arch/gfx1151/engines/qwen4ctx), 8 KiB slots
 %define KSLOT_QSA_QK_ROPE       0x60000
 %define KSLOT_QSA_IPREP         0x62000
 %define KSLOT_QSA_SCORE         0x64000
@@ -262,12 +322,99 @@ endstruc
 %define KSLOT_QSA_ATTN          0x68000
 %define KSLOT_QSA_COMBINE       0x6A000
 %define KSLOT_QSA_SLOT_SIZE     0x2000
-%ifdef QSA_CTX
-%define KSLOT_CODE_SIZE         0x6C000     ; 432 KiB code arena
-%else
-%define KSLOT_CODE_SIZE         0x60000     ; 384 KiB code arena
+; True Single-Read B=8 CB Decode Kernels (0x6C000..0x90000 in g_code_vram)
+%define KSLOT_GEMV_Q4_0_B8_FAST 0x6C000     ; 4 KiB
+%define KSLOT_GEMV_Q4_0_B8      0x6D000     ; 4 KiB
+%define KSLOT_GEMV_Q8_B8_FAST   0x6E000     ; 4 KiB
+%define KSLOT_GEMV_Q8_B8_K8192  0x6F000     ; 4 KiB
+%define KSLOT_HC_UP_MIX_B8      0x70000     ; 8 KiB
+%define KSLOT_GEMV_BF16_B8      0x72000     ; 4 KiB
+%define KSLOT_GEMV_F32_B8       0x73000     ; 4 KiB
+%define KSLOT_MOE_GU_Q4K_B8_SR  0x74000     ; 16 KiB (inline Q8_1 quant!)
+%define KSLOT_MOE_GU_Q5K_B8_SR  0x78000     ; 16 KiB (inline Q8_1 quant!)
+%define KSLOT_MOE_GU_IQ4XS_B8_SR 0x7C000    ; 16 KiB (inline Q8_1 quant!)
+%define KSLOT_MOE_DN_Q5K_B8_PIPE 0x80000    ; 8 KiB
+%define KSLOT_MOE_DN_Q6K_B8_PIPE 0x82000    ; 8 KiB
+%define KSLOT_LMHEAD_B8_R128    0x84000     ; 8 KiB
+%define KSLOT_GEMV_BF16_B8_FAST 0x86000     ; 4 KiB (4-wave b128, K%1024==0)
+%define KSLOT_GEMV_Q4_0_B8_K512 0x87000     ; 4 KiB (2-row/wave, 0 LDS, K=512)
+%define KSLOT_GEMV_Q8_B8_K256   0x88000     ; 4 KiB (4-row/wave, 0 LDS, K=256)
+%define KSLOT_SHEXP_GU_Q4_0_B8  0x8A000     ; 8 KiB (fused shared-expert Gate+Up+SwiGLU B=8)
+%define KSLOT_RTR_DEDUP_B8      0x8C000     ; 16 KiB (fused B=1..8 router + sorted 64-elem dedup)
+%define KSLOT_QSA_ATTN_PF       0x90000     ; 8 KiB (non-split-K KV-head-major QSA prefill attention)
+%define KSLOT_QSA_PACK_W2BIT    0x92000     ; 8 KiB (startup Q4_0 -> 2-bit Lloyd-Max head_screen packer)
+; 2-bit Lloyd-Max head_screen + exact Q4_0 verify kernels (0x94000..0x9E000)
+%define KSLOT_HEAD_SCREEN_2BIT  0x94000     ; 8 KiB
+%define KSLOT_HEAD_PICK_TOPH    0x96000     ; 8 KiB
+%define KSLOT_HEAD_VERIFY_Q4    0x98000     ; 8 KiB
+%define KSLOT_HEAD_VERIFY_TOP16 0x9A000     ; 8 KiB (DFlash2 B=7 top-16 exact Q4_0 verify)
+; B=8 sequential verify kernels (0x9C000..0xAE000)
+%define KSLOT_CONV4_SILU_B8     0x9C000     ; 8 KiB
+%define KSLOT_PLE_CONV_ADD_B8   0x9E000     ; 8 KiB
+%define KSLOT_DELTA128_B8_FAST  0xA0000     ; 16 KiB (B=8 sequential GDN + 8 checkpoints)
+; GPU DFlash2 drafter kernels (0xA4000..0xC8000, 8 KiB each)
+%define DF_KSLOT_QUANT_Q8       0xA4000
+%define DF_KSLOT_SWIGLU         0xA6000
+%define DF_KSLOT_RMSNORM        0xA8000
+%define DF_KSLOT_DYN_CONV       0xAA000
+%define DF_KSLOT_QK_ROPE        0xAC000
+%define DF_KSLOT_CAUSAL_GQA     0xAE000
+%define DF_KSLOT_GEMV_Q8_B8     0xB0000
+%define DF_KSLOT_GEMV_Q4_B8     0xB2000
+%define DF_KSLOT_TOPK16_S1      0xB4000
+%define DF_KSLOT_TOPK16_S2      0xB6000
+%define KSLOT_HEAD_PICK_4X64    0xB8000     ; 8 KiB (zero-barrier 64x4 top-256 candidate picker)
+%define KSLOT_QSA_SAMP_TOPK     0xBA000     ; 8 KiB (exact Top-512 radix logit+idx collector for sampling)
+%ifdef GFX1151_DEC
+; native gfx1151 decode kernels (-DGFX1151_DEC, set by arch/gfx1151/tools/build_qwen4.sh; needs QSA_CTX), 4 KiB slots
+%define KSLOT_DEC_ROUTER_DEDUP  0xBF000     ; router softmax/top-8 + expert dedup, one dispatch
+%define KSLOT_DEC_SLOT_SIZE     0x1000
 %endif
-%define KSLOT_KERNARG           0x4B000
-%define KSLOT_KERNARG_BASE  0x50000     ; 5632 * 128B = 704 KiB kernarg ring for B=6 async AQL
-%define KSLOT_KERNARG_STRIDE 128
-%define KSLOT_ARENA_SIZE    0x100000    ; 1 MiB
+%ifdef LMH_SCREEN
+; LM-head screen kernels (-DLMH_SCREEN, set by arch/gfx1151/tools/build_qwen4.sh; needs QSA_CTX; gfx1151 LLVM asm,
+; arch/gfx1151/engines/qwen4ctx/gen_lmh.py). Region 0xBC000..0xBF000.
+%define KSLOT_LMH_SCREEN_B1     0xBC000     ; 8 KiB
+%define KSLOT_LMH_PICK          0xBE000     ; 4 KiB
+%endif
+%define KSLOT_CODE_SIZE         0xC0000     ; 768 KiB code arena
+; DFlash2 host exchange & state BO layout (optional, allocated only when --dflash2 enabled)
+%define HOST_DF_TOPK_VAL        0x20100     ; float[15 * 16] (960 B <= 1 KiB: 0x20100..0x204FF)
+%define HOST_DF_TOPK_IDX        0x20900     ; u32[15 * 16]   (960 B <= 1 KiB: 0x20900..0x20CFF, clear of 0x20800 & 0x21000)
+%define DF_ST_K_RING            0x0000000   ; 5 * 2 MiB = 10 MiB
+%define DF_ST_V_RING            0x0A00000   ; 5 * 2 MiB = 10 MiB
+%define DF_ST_TAPS_CTX          0x1400000   ; 8 * 10240 * 4 = 320 KiB
+%define DF_ST_TAPS_Q8           0x1480000   ; 8 * 320 * 40  = 100 KiB
+%define DF_ST_H                 0x14A0000   ; 16 * 8192 = 128 KiB
+%define DF_ST_H2                0x14C0000   ; 16 * 8192 = 128 KiB
+%define DF_ST_X                 0x14E0000   ; 16 * 8192 = 128 KiB
+%define DF_ST_X_Q8              0x1500000   ; 16 * 2560 = 40 KiB
+%define DF_ST_XIN_Q8            0x1510000   ; 16 * 2560 = 40 KiB
+%define DF_ST_DYN               0x1520000   ; 16 * 2048 = 32 KiB
+%define DF_ST_Q                 0x1530000   ; 16 * 8192 = 128 KiB
+%define DF_ST_K                 0x1550000   ; 16 * 1024 = 16 KiB
+%define DF_ST_V                 0x1560000   ; 16 * 1024 = 16 KiB
+%define DF_ST_ATT_Q8            0x1570000   ; 16 * 2560 = 40 KiB
+%define DF_ST_ATTN_OUT          0x1580000   ; 16 * 8192 = 128 KiB
+%define DF_ST_GATE              0x15A0000   ; 16 * 24576 = 384 KiB
+%define DF_ST_UP                0x1600000   ; 16 * 24576 = 384 KiB
+%define DF_ST_MLP_Q8            0x1660000   ; 16 * 7680 = 120 KiB
+%define DF_ST_DOWN              0x1680000   ; 16 * 8192 = 128 KiB
+%define DF_ST_HP                0x16A0000   ; 16 * 1024 = 16 KiB
+%define DF_ST_TH                0x16B0000   ; 8 * 8192 = 64 KiB
+%define DF_ST_THN               0x16C0000   ; 8 * 8192 = 64 KiB
+%define DF_ST_THN_Q8            0x16D0000   ; 8 * 2560 = 20 KiB
+%define DF_ST_TOPK_PVAL         0x16E0000   ; 16 * 1024 * 4 = 64 KiB
+%define DF_ST_TOPK_PIDX         0x16F0000   ; 16 * 1024 * 4 = 64 KiB
+%define DF_ST_GQA_PACC          0x1700000   ; 16 * 16 * 8 * 512 = 1 MiB
+%define DF_ST_GQA_PML           0x1800000   ; 16 * 16 * 8 * 8 = 16 KiB
+%define DF_ST_LOGITS            0x1810000   ; 8 * 248320 * 4 = 7.95 MiB (ends 0x1FA4000 < 32 MiB)
+%define DF_ST_TOTAL_SIZE        0x2000000   ; 32 MiB
+%define DF_MASK_TOK_ID          248077
+%define DF_RMS_EPS              0x358637BD  ; 1e-6f
+%define DF_LOG2_THETA           0x41BA0727  ; log2(1e7)
+%define DF_CB_STRIDE_BYTES      127139840   ; 248320 * 256 * 2 (BF16)
+%define KSLOT_KERNARG           0x20800
+%define KSLOT_KERNARG_BASE      0x21000     ; 7136 * 128B = 892 KiB kernarg ring in g_arena
+%define KSLOT_KERNARG_STRIDE    128
+%define HOST_SAMP_BUF           0x100000    ; 8 * 4096 B = 32 KiB coherent Top-512 (idx[512], val[512])
+%define KSLOT_ARENA_SIZE        0x110000    ; 1 MiB + 64 KiB

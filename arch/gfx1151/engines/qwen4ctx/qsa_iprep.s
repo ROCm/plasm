@@ -10,8 +10,10 @@
 //   The pooling path never reads an IK row this launch wrote (those come from LDS).
 // Lane l owns dims l, l+32, l+64, l+96 (rope pair (l, l+32) in-lane; CUDA rms_norm summation order).
 // Kernarg (KA_IP_*, 56 B): +0x00 iqk f32[rows][640]  +0x08 iq_out f32[rows][4][128]  +0x10 IK f16[pos][128]
-//   +0x18 IP f16[pos/4][128]  +0x20 q_norm f32[128]  +0x28 k_norm f32[128]  +0x30 u32 p0  +0x34 u32 nrows (1..8)
-// Launch: block 256, grid 256 (one workgroup), lds 4096.
+//   +0x18 IP f16[pos/4][128]  +0x20 q_norm f32[128]  +0x28 k_norm f32[128]  +0x30 u32 p0  +0x34 u32 nrows
+// Launch: block 256, lds 4096; nrows 1..8: grid 256 (one workgroup). nrows > 8 (batched, chunked prefill): grid
+//   ceil(nrows/8)*256, workgroup g runs rows 8g .. 8g+7 exactly as a launch of its own (p0 + 8g, its iqk / iq_out
+//   rows); only valid with p0 % 4 == 0, so every pooled block's members belong to one workgroup.
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .include "qsa_rope.inc"
 .text
@@ -37,7 +39,22 @@ k_qsa_iprep:
     v_lshlrev_b32   v20, 1, v1                    // l*2
     global_load_b32 v3, v2, s[28:29]              // freq[l]
     s_waitcnt       lgkmcnt(0)
-    s_mul_i32       s19, s17, 5                   // tasks = nrows*5
+    // Multi-WG batching: WG g owns rows [8g .. min(nrows, 8g+8)).
+    // Safe across WGs whenever (p0 & 3) == 0 (all 4 members of each pooled block live in one WG's 8 rows),
+    // or for single-WG decode (nrows <= 8, g = 0).
+    s_lshl_b32      s32, s2, 3                    // r0 = wg * 8
+    s_cmp_ge_u32    s32, s17
+    s_cbranch_scc1  .Lend
+    s_sub_u32       s17, s17, s32                 // rem = nrows - r0
+    s_min_u32       s17, s17, 8                   // local nrows (1..8)
+    s_add_u32       s16, s16, s32                 // local p0 = p0 + r0
+    s_mul_i32       s33, s32, 2560
+    s_add_u32       s4, s4, s33
+    s_addc_u32      s5, s5, 0                     // iqk += r0 * 2560
+    s_lshl_b32      s33, s32, 11
+    s_add_u32       s6, s6, s33
+    s_addc_u32      s7, s7, 0                     // iq_out += r0 * 2048
+    s_mul_i32       s19, s17, 5                   // tasks = local_nrows * 5
     s_mov_b32       s34, s18                      // task = wave id
 
 .Ltask:
