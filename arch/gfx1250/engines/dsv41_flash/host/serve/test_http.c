@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <signal.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/wait.h>
@@ -111,7 +112,15 @@ static int long_body(uint16_t port, U n, const char *want) {
     return bad;
 }
 
-static int client(uint16_t port) {
+/* The fake model can finish an entire stream in a single client scheduling
+ * interval. Synchronize the two timing-sensitive points after HTTP flush. */
+static int await_client(int fd, char want) {
+    struct pollfd p = {fd, POLLIN, 0};
+    char got;
+    return poll(&p, 1, 10000) == 1 && read(fd, &got, 1) == 1 && got == want;
+}
+
+static int client(uint16_t port, int ready) {
     enum { NC = 6 };
     int fd[NC], bad = 0;
     for (U q = 0; q < NC; ++q) if ((fd[q] = send_req(port, q)) < 0) return 10;
@@ -127,7 +136,7 @@ static int client(uint16_t port) {
     {
         const int f = send_req(port, 3);
         if (f < 0) return 11;
-        char b[4096];
+        char b[4096] = {0};
         size_t n = 0;
         while (n < sizeof b - 1) {
             const ssize_t r = read(f, b + n, sizeof b - 1 - n);
@@ -135,9 +144,11 @@ static int client(uint16_t port) {
             n += (size_t)r; b[n] = 0;
             if (strstr(b, "data: {")) break;
         }
+        if (!strstr(b, "data: {")) return 14;
         close(f);
         const int g = send_req(port, 4);
         if (g < 0) return 12;
+        if (write(ready, "D", 1) != 1) return 15;   /* dropped and replacement sent */
         bad |= check_stream(g, 4);
     }
     /* a burst above the request slots (16): the extra requests wait in FIFO order, none is refused */
@@ -145,6 +156,7 @@ static int client(uint16_t port) {
         enum { NB = 18 };
         int b[NB];
         for (U q = 0; q < NB; ++q) if ((b[q] = send_req(port, q % 6)) < 0) return 13;
+        if (write(ready, "B", 1) != 1) return 16;   /* all 18 fit in the listen backlog */
         for (U q = 0; q < NB; ++q) bad |= check_stream(b[q], q % 6);
     }
     return bad;
@@ -175,8 +187,13 @@ int main(int argc, char **argv) {
     hs.read_budget = rb ? strtoull(rb, NULL, 0) : 0;
     http_emit = sv.emit; sv.emit = count_emit;
     fflush(stdout);
+    int ready[2], phase = 0;
+    if (pipe(ready)) { perror("pipe"); return 1; }
     const pid_t pid = fork();
-    if (pid == 0) { const int rc = client(hs.port); fflush(stdout); _exit(rc); }
+    if (pid < 0) { perror("fork"); return 1; }
+    if (pid == 0) { close(ready[0]); const int rc = client(hs.port, ready[1]); fflush(stdout); _exit(rc); }
+    close(ready[1]);
+    signal(SIGPIPE, SIG_IGN);   /* as in dsv41_server_main, a client can close during flush */
     int status = -1, polls = 0;
     for (; polls < 200000; ++polls) {
         if (dsv41_http_poll(&hs, 5, &why) < 0) {
@@ -184,12 +201,25 @@ int main(int argc, char **argv) {
             kill(pid, SIGKILL); waitpid(pid, &status, 0);   /* never leave the client blocked */
             break;
         }
+        /* Stop after the first event of the second request 3 and again after
+         * the replacement stream closes. Do not advance the fake scheduler
+         * until the client has closed the socket or sent the entire burst. */
+        if ((!phase && toks_of[3] > gen[3]) || (phase == 1 && hs.served == 7)) {
+            if (!await_client(ready[0], phase ? 'B' : 'D')) {
+                printf("  client synchronization failed at phase %d\n", phase); ++fails;
+                kill(pid, SIGKILL); waitpid(pid, &status, 0);
+                break;
+            }
+            ++phase;
+        }
         if (waitpid(pid, &status, WNOHANG) == pid) {
             for (int k = 0; k < 64; ++k) if (dsv41_http_poll(&hs, 1, &why) < 0) break;   /* drain the dropped request */
             break;
         }
     }
     if (polls == 200000) { kill(pid, SIGKILL); waitpid(pid, &status, 0); printf("  client timed out\n"); ++fails; }
+    close(ready[0]);
+    CHECK(phase == 2, "client phases completed %d", phase);
     CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0, "client status %d", status);
     printf("http: port %u, %d polls, %llu streams served, %llu steps, acceptance %.2f\n", hs.port, polls,
            (unsigned long long)hs.served, (unsigned long long)sv.steps, sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0);
