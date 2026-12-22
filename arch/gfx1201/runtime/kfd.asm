@@ -32,6 +32,22 @@ default rel
 %define KFD_CWSR_SIZE       0x1d47000
 %define KFD_CTL_STACK_SZ    0x7000
 
+; DRM render node ioctls for kfd_fence_render_vm (drm/drm.h, drm/amdgpu_drm.h)
+%define DRM_IOCTL_GEM_CLOSE         0x40086409  ; _IOW ('d', 0x09, struct drm_gem_close)
+%define DRM_IOCTL_SYNCOBJ_CREATE    0xc00864bf  ; _IOWR('d', 0xbf, struct drm_syncobj_create)
+%define DRM_IOCTL_SYNCOBJ_DESTROY   0xc00864c0  ; _IOWR('d', 0xc0, struct drm_syncobj_destroy)
+%define DRM_IOCTL_SYNCOBJ_WAIT      0xc02864c3  ; _IOWR('d', 0xc3, struct drm_syncobj_wait)
+%define DRM_IOCTL_AMDGPU_GEM_CREATE 0xc0206440  ; _IOWR('d', 0x40, union drm_amdgpu_gem_create)
+%define DRM_IOCTL_AMDGPU_GEM_VA     0x40406448  ; _IOW ('d', 0x48, struct drm_amdgpu_gem_va)
+%define AMDGPU_GEM_DOMAIN_GTT       0x2
+%define AMDGPU_VA_OP_MAP            1
+%define AMDGPU_VA_OP_UNMAP          2
+%define AMDGPU_VM_PAGE_READABLE     0x2
+%define EINTR                       4
+%define EINVAL                      22
+%define KFD_VM_FENCE_VA             0x0000001000000000  ; free until kfd_init maps the ring here
+%define KFD_VM_FENCE_TIMEOUT_S      15                  ; as kfd_sync
+
 section .rodata
 p_kfd:              db '/dev/kfd',0
 p_environ:          db '/proc/self/environ',0
@@ -386,6 +402,135 @@ kfd_alloc_at:
     pop rbx
     ret
 
+; kfd_drm_ioctl(esi = request, rdx = arg) -> rax (>= 0 on success, <0 negative errno)
+; ioctl on fd_drm, restarted when a signal interrupts it.
+kfd_drm_ioctl:
+    mov edi,[fd_drm]
+.again:
+    mov eax,SYS_ioctl
+    syscall                     ; rdi, rsi, rdx survive
+    cmp rax,-EINTR
+    je .again
+    ret
+
+; ----------------------------------------------------------------------------
+; Internal: kfd_fence_render_vm() -> rax (0 on success, <0 negative errno)
+; Waits for the page-table clears that opening fd_drm queued on SDMA. Call it
+; between that open and AMDKFD_IOC_ACQUIRE_VM.
+;
+; With all VRAM CPU-visible (large BAR), ACQUIRE_VM switches the VM to CPU
+; page-table updates. amdgpu from Linux 6.16 until the 7.4 fix ("wait for
+; pending page table updates before switching a VM to CPU updates") does not
+; wait for those clears first: they are DMA_RESV_USAGE_BOOKKEEP fences and the
+; switch syncs up to READ. A clear that runs late wipes the entries KFD has
+; written by then: the ring and wptr/rptr pages are unmapped, the CP faults on
+; its first fetch and the first kfd_sync times out.
+;
+; Map and unmap one scratch page while the VM still updates through SDMA, and
+; wait each time for the update fence DRM_IOCTL_AMDGPU_GEM_VA puts into a
+; syncobj. VM updates run in submission order, so the clears are done once the
+; map is, and the unmap leaves nothing queued behind it. No fence in the
+; syncobj (the wait fails at once with EINVAL) means nothing to wait for:
+; before 6.16 GEM_VA returns none and ACQUIRE_VM itself still waits, and a VM
+; that is already updated from the CPU queued no clear.
+; ----------------------------------------------------------------------------
+kfd_fence_render_vm:
+    push rbx
+    push r12
+    sub rsp,24                  ; [rsp+0] = ts_now (16B)
+
+    ; ioc_buf: +0  drm_amdgpu_gem_va, first the drm_amdgpu_gem_create whose out.handle
+    ;              lands in gem_va.handle, last the drm_gem_close of that handle
+    ;          +48 gem_va.vm_timeline_syncobj_out / num_syncobj_handles = drm_syncobj_create
+    ;              and drm_syncobj_destroy {handle, 0}
+    ;          +64 drm_syncobj_wait
+    lea rbx,[ioc_buf]
+    mov rdi,rbx
+    xor eax,eax
+    mov ecx,16
+    rep stosq
+
+    ; One absolute CLOCK_MONOTONIC deadline for both waits
+    mov edi,CLOCK_MONOTONIC
+    lea rsi,[rsp]               ; &ts_now
+    mov eax,SYS_clock_gettime
+    syscall
+    mov r12,rax
+    test rax,rax
+    js .out
+    mov rax,[rsp]               ; ts_now.tv_sec
+    add rax,KFD_VM_FENCE_TIMEOUT_S
+    imul rax,rax,1000000000
+    add rax,[rsp+8]             ; + ts_now.tv_nsec
+    mov [rbx+72],rax            ; syncobj_wait.timeout_nsec
+
+    mov esi,DRM_IOCTL_SYNCOBJ_CREATE
+    lea rdx,[rbx+48]
+    call kfd_drm_ioctl
+    mov r12,rax
+    test rax,rax
+    js .out
+
+    mov qword [rbx+0],4096      ; gem_create.in.bo_size
+    mov qword [rbx+8],4096      ; gem_create.in.alignment
+    mov qword [rbx+16],AMDGPU_GEM_DOMAIN_GTT
+    mov esi,DRM_IOCTL_AMDGPU_GEM_CREATE
+    mov rdx,rbx
+    call kfd_drm_ioctl
+    mov r12,rax
+    test rax,rax
+    js .destroy_syncobj
+
+    mov dword [rbx+8],AMDGPU_VA_OP_MAP          ; gem_va.operation
+    mov dword [rbx+12],AMDGPU_VM_PAGE_READABLE  ; gem_va.flags
+    mov rax,KFD_VM_FENCE_VA
+    mov [rbx+16],rax            ; gem_va.va_address
+    mov qword [rbx+24],0        ; gem_va.offset_in_bo
+    mov qword [rbx+32],4096     ; gem_va.map_size (vm_timeline_point stays 0)
+    lea rax,[rbx+48]
+    mov [rbx+64],rax            ; syncobj_wait.handles
+    mov dword [rbx+80],1        ; syncobj_wait.count_handles (flags stay 0)
+.update:
+    mov esi,DRM_IOCTL_AMDGPU_GEM_VA
+    mov rdx,rbx
+    call kfd_drm_ioctl
+    mov r12,rax
+    test rax,rax
+    js .close_bo
+    mov esi,DRM_IOCTL_SYNCOBJ_WAIT
+    lea rdx,[rbx+64]
+    call kfd_drm_ioctl
+    mov r12,rax
+    cmp rax,-EINVAL             ; no fence in the syncobj: nothing to wait for
+    je .updated
+    test rax,rax
+    js .close_bo
+.updated:
+    xor r12d,r12d
+    inc dword [rbx+8]           ; AMDGPU_VA_OP_MAP -> AMDGPU_VA_OP_UNMAP
+    cmp dword [rbx+8],AMDGPU_VA_OP_UNMAP
+    jbe .update
+
+    ; Release both handles on every path; the first error wins
+.close_bo:
+    mov esi,DRM_IOCTL_GEM_CLOSE
+    mov rdx,rbx
+    call kfd_drm_ioctl
+    test r12,r12
+    cmovns r12,rax
+.destroy_syncobj:
+    mov esi,DRM_IOCTL_SYNCOBJ_DESTROY
+    lea rdx,[rbx+48]
+    call kfd_drm_ioctl
+    test r12,r12
+    cmovns r12,rax
+.out:
+    mov rax,r12
+    add rsp,24
+    pop r12
+    pop rbx
+    ret
+
 ; ----------------------------------------------------------------------------
 ; kfd_init() -> rax (0 on success, negative stage code on failure)
 ; ----------------------------------------------------------------------------
@@ -553,6 +698,11 @@ kfd_init:
     test rax,rax
     js .e3
     mov [fd_drm],eax
+
+    ; 3b. Let the page-table clears queued by that open finish before ACQUIRE_VM
+    call kfd_fence_render_vm
+    test rax,rax
+    js .e5
 
     ; 4. AMDKFD_IOC_ACQUIRE_VM
     lea rdx,[ioc_buf]
@@ -760,6 +910,8 @@ kfd_init:
 .e3:  mov rax,-3
       jmp .ret
 .e4:  mov rax,-4
+      jmp .ret
+.e5:  mov rax,-5
       jmp .ret
 .e6:  mov rax,-6
       jmp .ret
