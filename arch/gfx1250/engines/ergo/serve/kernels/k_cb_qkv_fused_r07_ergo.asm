@@ -9,7 +9,7 @@ bits 64
     times 20 db 0
     dd 0x00000010
     dd 0xe00f003f
-    dd 0x00000384   ; user SGPRs: kernarg pointer (+ 16 preloaded dwords)
+    dd 0x00000384   ; user SGPRs: kernarg pointer
     dw 0x0408
     dw 0
     dd 0
