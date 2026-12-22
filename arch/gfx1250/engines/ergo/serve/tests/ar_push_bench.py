@@ -200,7 +200,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
         if only != "tail" and not (push and seq == "ffn") and not (fault and g == 3):
             if seq == "attn":
                 _, img, bm, nn, sk, lds = next(w for w in WO if M <= w[0])
-                if own and "-" in impl: _, img, bm, nn, sk, lds = OPUSH[impl.split("-")[1]]
+                if "-" in impl: _, img, bm, nn, sk, lds = OPUSH[impl.split("-")[1]]
                 base = f"rs{{}} {slot + (g << 24)}" if own else f"ag{{}} {slot + (g << 24)}" if push else f"a{g}_{l}"
                 ib = [(0x18 + 8 * p, "ptr", *base.format(p).split()) for p in range(4)]
                 S.stage(g, KD / f"{img + ('_push' if push else '_opush' if own else '')}.bin", 128, -(-M // bm) * nn * sk, lds, 96,
@@ -302,12 +302,15 @@ def check(M, seq, impls, wd, seed, res):
     data(M, seq, wd, 1, seed, True)
     S = Spec(); NL = len(impls) + 1; bufs(S, M, seq, wd, NL)
     layer(S, M, seq, "cur2", NL - 1, only="prod"); S.add("timestaged 0 1", "stage clear")
+    own = [l for l, im in enumerate(impls) if im.startswith("own")]
+    for l in own:                                               # the partials of the plain build of the same GEMM image
+        layer(S, M, seq, impls[l].replace("own", "plain"), l, only="prod"); S.add("timestaged 0 1", "stage clear")
     for l, im in enumerate(impls):
         for q in range(4): layer(S, M, seq, im, l, sl=q % 3)    # four passes on one residual: every slot, slot 0 twice
         S.add("timestaged 0 1")                                 # (each dispatch has its own epoch)
         S.add("stage clear")
     for g in range(4):
-        S.add(f"dump a{g}_{NL - 1} {wd}/a{g}.o")
+        S.add(f"dump a{g}_{NL - 1} {wd}/a{g}.o", *[f"dump a{g}_{l} {wd}/a{g}_{l}.o" for l in own])
         for l in range(len(impls)): S.add(f"dump res{g}_{l} {wd}/r{g}_{l}.o", f"dump out{g}_{l} {wd}/o{g}_{l}.o")
         for l, im in enumerate(impls):
             for r in range(12):
@@ -361,7 +364,8 @@ def evaluate(M, seq, impls, wd, res):
         same = all(np.array_equal(r[0], q) for q in r[1:]) and all(np.array_equal(o[0], q) for q in o[1:])
         got = r[0].view(np.float32).astype(np.float64); br = br0.copy(); taken = 0
         if seq == "attn" and two_hop(im):                       # the F32 sum in rank order, rounded once
-            q = [x.astype(np.float32) for x in P]; br = b2f(san(f2b(((q[0] + q[1]) + q[2]) + q[3]))).astype(np.float64)
+            q = [b2f(san(rd(f"a{g}_{l}.o", np.uint16))).reshape(M, H) for g in range(4)] if im != "cur2" else [x.astype(np.float32) for x in P]
+            br = b2f(san(f2b(((q[0] + q[1]) + q[2]) + q[3]))).astype(np.float64)
         ref = passes(br)
         # an element near a midpoint may have gone to the other neighbour: take it if that explains the result better.
         # Afterwards everything has to agree: no other element, and no row norm, may be off
