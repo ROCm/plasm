@@ -19,7 +19,7 @@
 ; It waits for nothing on another GPU.
 ;
 ; Kernarg (112 B; -DPROF: +0x70 u64 stamps):
-; +0x00 u64 rs_inbox[0..3]
+; +0x00 u64 rs_inbox[0..3]  (the own one + 8 MiB: OWN_OFF of k_cb_ar2p_tail_tp4_ergo)
 ; +0x20 u64 tile_y bf16[tiles * BM, 8192], tok_tile_slot i32[M, 8], topk_weights f32[M, 8], exp_norm f32[64, 8192]
 ; +0x40 u64 tile_local_e i32[tiles], x_sh bf16[n, 8192], sh_norm f32[8192]
 ; +0x58 u32 rank, M

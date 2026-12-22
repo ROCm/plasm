@@ -5,7 +5,7 @@
 ; inbox of GPU r only, as rows of 4 KiB, for k_cb_ar2p_tail_tp4_ergo.
 ;
 ; Kernarg +0x18 .. +0x37 (Inbox0..3, unused by the plain images) = where this GPU's partial starts in the inbox of GPU
-; 0..3 (the own one included); +0x00 (Y) must be 0, so that the image's 64-bit store addresses are byte offsets
+; 0..3 (the own one included, at OWN_OFF of k_cb_ar2p_tail_tp4_ergo); +0x00 (Y) must be 0, so that the image's 64-bit store addresses are byte offsets
 ; row * 16 KiB + 2 * column. A workgroup's columns (BLOCK_N = 128, 256 bytes) lie in one quarter, so all its lanes have
 ; one destination. The address pair is recomputed by the image before every store: it is changed in place here.
 ; The plain images take a column block's row tiles one after the other. Here the row tiles come first: the workgroups that run

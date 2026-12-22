@@ -44,6 +44,7 @@ KD = Path(os.environ.get("AR_KDIR", HERE.parent / "build"))
 KRUN = shlex.split(os.environ.get("AR_KRUN", str(HERE.parent.parent / "tep4/build/krun")))
 WORK = Path(os.environ.get("AR_WORK", "ar_work"))
 H = 8192
+OWN_OFF = 8 << 20                                               # k_cb_ar2p_tail_tp4_ergo: the own partial in the RS inbox
 INBOX = 192 << 20
 LDS_SCAT = 200000                                               # one workgroup a CU (see the kernel's header)
 NEAR = 4                                                        # see exact_partials
@@ -203,6 +204,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
                 if "-" in impl: _, img, bm, nn, sk, lds = OPUSH[impl.split("-")[1]]
                 base = f"rs{{}} {slot + (g << 24)}" if own else f"ag{{}} {slot + (g << 24)}" if push else f"a{g}_{l}"
                 ib = [(0x18 + 8 * p, "ptr", *base.format(p).split()) for p in range(4)]
+                if own: ib[g] = (0x18 + 8 * g, "ptr", f"rs{g}", slot + (g << 24) + OWN_OFF)
                 S.stage(g, KD / f"{img + ('_push' if push else '_opush' if own else '')}.bin", 128, -(-M // bm) * nn * sk, lds, 96,
                         [(0, "null") if push or own else (0, "ptr", f"a{g}_{l}"), (8, "ptr", f"x{g}"), (16, "ptr", f"w{g}_{l}")] + ib +
                         [(0x38, "ptr", f"part{g}"), (0x40, "ptr", f"cnt{g}"), (0x48, "u32", M), (0x4C, "u32", M),
@@ -210,7 +212,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
             elif own:
                 r0, n = shrows(M, g); dump = only == "dump"     # dump: the four quarters to a local buffer
                 S.stage(g, timg("k_cb_scat_opush_ergo"), 256, M, 128, 128,
-                        [(8 * p, "ptr", f"pd{g}", p * M * 4096) if dump else (8 * p, "ptr", f"rs{p}") for p in range(4)] +
+                        [(8 * p, "ptr", f"pd{g}", p * M * 4096) if dump else (8 * p, "ptr", f"rs{p}", OWN_OFF * (p == g)) for p in range(4)] +
                         [(0x20, "ptr", f"y{g}"), (0x28, "ptr", f"slot{g}"), (0x30, "ptr", f"tw{g}"), (0x38, "ptr", f"en{g}_{l}"),
                          (0x40, "ptr", f"te{g}"), (0x48, "ptr", f"xs{g}"), (0x50, "ptr", f"sn{g}"), (0x58, "u32", 0 if dump else g),
                          (0x5C, "u32", M), (0x60, "u32", 0 if dump else slot), (0x64, "u32", tshift(M)), (0x68, "u32", r0),
@@ -254,7 +256,7 @@ def check_ffnb(M, impls, wd, seed, res):
         for g in range(4):
             for r in range(12):
                 o = ((r >> 2) << 26) + ((r & 3) << 24)
-                S.add(*[f"dump {b}{g} {wd}/{b}{g}_{l}_{r}.o {o} {M * 4096}" for b in ("rs", "ag") if b == "ag" or im != "cur2" or r & 3 != g])
+                S.add(*[f"dump {b}{g} {wd}/{b}{g}_{l}_{r}.o {o + OWN_OFF * (b == 'rs' and r & 3 == g)} {M * 4096}" for b in ("rs", "ag") if b == "ag" or im != "cur2" or r & 3 != g])
     for f in wd.glob("*.o"): f.unlink()
     S.queue(wd, "check", lambda out: evaluate_ffnb(M, impls, wd, res))
 
@@ -315,8 +317,8 @@ def check(M, seq, impls, wd, seed, res):
         for l, im in enumerate(impls):
             for r in range(12):
                 o = ((r >> 2) << 26) + ((r & 3) << 24)
-                if im.startswith("own") or im != "new" and r & 3 != g:                  # (own rank: unused, or k_cb_ar1w's exchange records)
-                    S.add(f"dump rs{g} {wd}/rs{g}_{l}_{r}.o {o} {M * (4096 if two_hop(im) else 16384)}")
+                if im.startswith("own") or im != "new" and r & 3 != g:      # (own rank: unused, or k_cb_ar1w's exchange records)
+                    S.add(f"dump rs{g} {wd}/rs{g}_{l}_{r}.o {o + OWN_OFF * (r & 3 == g)} {M * (4096 if two_hop(im) else 16384)}")
                 if im != "cur1": S.add(f"dump ag{g} {wd}/ag{g}_{l}_{r}.o {o} {M * (4096 if two_hop(im) else 16384)}")
     for f in wd.glob("*.o"): f.unlink()
     S.queue(wd, "check", lambda out: evaluate(M, seq, impls, wd, res))

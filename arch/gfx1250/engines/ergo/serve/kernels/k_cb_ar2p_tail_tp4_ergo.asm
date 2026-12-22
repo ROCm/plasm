@@ -24,7 +24,9 @@
 ; In both kinds lane l of a wave has columns 256 j + 8 l .. + 7 (j = 0..7) of its quarter: every load and store
 ; instruction moves 512 contiguous bytes of BF16.
 ;
-; Inboxes as in k_cb_ar_tail_tp4_ergo: [slot << 26][rank << 24][row], rows of 4 KiB, 0x8000 = not arrived.
+; Inboxes as in k_cb_ar_tail_tp4_ergo: [slot << 26][rank << 24][row], rows of 4 KiB, 0x8000 = not arrived; but the own
+; partial of the first hop lies at [slot << 26][rank << 24] + OWN_OFF: k_cb_ar1w_tail_tp4_ergo leaves its exchange records at the
+; start of the own rank's range of the reduce-scatter inbox and does not clear them. Hence M <= 2048.
 ; No deadlock, for any M: producers wait for nothing, reduce waves for producers, tails for reduce waves. A queue hands out the
 ; workgroups of a dispatch, and of successive dispatches, in this order, so when a tail holds a slot, everything it waits for
 ; on its GPU has had one. On another GPU the producer has the barrier bit: it starts when the collective before it is complete,
@@ -39,7 +41,7 @@
 ; +0x00 u64 rs_inbox[0..3]      +0x20 u64 ag_inbox[0..3]
 ; +0x40 u64 -
 ; +0x48 u64 res_io    f32[M, 8192]
-; +0x50 u32 rank, M (<= 4096), rs_slot_off, ag_slot_off
+; +0x50 u32 rank, M (<= 2048), rs_slot_off, ag_slot_off
 ; +0x60 u64 lamp_err (lamp_err.inc, id 15; the low 16 bits hold the row)
 ; +0x68 u32 -, spin limit (0 = 0x04000000)
 ; +0x70 u64 post_w, bc, rc, next_w  f32[8192]
@@ -51,6 +53,7 @@ bits 64
 %include "../../muse_spark/serving/kernels/lamp_err.inc"
 
 %define AR_ERR_ID       15
+%define OWN_OFF         (8 << 20)
 %define WAIT_VA_VDST    G1250_S_WAIT_ALU 0x0f9f
 %define WAIT_VM_VSRC    G1250_S_WAIT_ALU 0xff83
 %define SYS_NT          (M_SCOPE_SYS | M_TH(3))
@@ -285,6 +288,9 @@ G1250_KERNEL_DESC_FULL 64, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x000003F0, 0x040
     %assign _r 0
     %rep 4
     R4_S_MOV_B32_LIT     59, (_r << 24)
+    IF_SELF              _r, .off_%[_r]
+    R4_S_MOV_B32_LIT     59, ((_r << 24) + OWN_OFF)
+.off_%[_r]:
     SADD64               (84 + 2 * _r), 42, 59
     SADD64               (24 + 2 * _r), (24 + 2 * _r), 58
     R4_S_MOV_B32         (44 + _r), R_NEG(1)
