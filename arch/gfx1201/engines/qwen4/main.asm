@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; arch/gfx1201/engines/qwen4/main.asm - Zero-Libc Qwen4-35B-A3B RDNA4 (/dev/kfd) Engine
 ;
@@ -35,6 +39,16 @@ default rel
 %endif
 %endif
 %endif
+%endif
+
+; The sampling collector k_qsa_samp_topk (cmd=3 of SERVE_CB) is one of the QSA kernels. A SERVE_CB engine
+; without QSA_CTX (PF=0) carries it as well; the other builds without QSA_CTX take no sampled request.
+%ifdef QSA_CTX
+%define SAMP_TOPK       1
+%elifdef SERVE_CB
+%define SAMP_TOPK       1
+%else
+%define SAMP_TOPK       0
 %endif
 
 ; gfx1151 (-DGFX1151_DEC): the verify step routes and deduplicates its experts in one dispatch (k_dec_router_dedup,
@@ -284,6 +298,8 @@ INCBIN_K bk_qsa_attn,    "k_qsa_attn.bin"
 INCBIN_K bk_qsa_combine, "k_qsa_combine.bin"
 INCBIN_K bk_qsa_attn_pf, "k_qsa_attn_pf.bin"
 INCBIN_K bk_qsa_pack_w2bit,"k_qsa_pack_w2bit.bin"
+INCBIN_K bk_qsa_samp_topk,"k_qsa_samp_topk.bin"
+%elif SAMP_TOPK
 INCBIN_K bk_qsa_samp_topk,"k_qsa_samp_topk.bin"
 %endif
 %ifdef GFX1151_DEC
@@ -1876,7 +1892,7 @@ qwen4_forward_token:
     call run_gemv_q4_0
 
     ; 6. Exact Top-512 Sampling Collector (temp > 0) OR 2-Stage Vocab Argmax -> KSLOT_HOST_ARGMAX
-%ifdef QSA_CTX
+%if SAMP_TOPK
     cmp dword [g_samp_active],0
     je .fwd_greedy_am
     mov edi,1
@@ -3380,7 +3396,7 @@ qwen4_forward_batch4:
     call run_hc_mix_b4_after_norm
 
     ; 5. Sampling path (temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
-%ifdef QSA_CTX
+%if SAMP_TOPK
     cmp dword [g_samp_active],0
     je .b4_lm_greedy
     lea rdi,[rbx+ACT_LOGITS]
@@ -5059,7 +5075,7 @@ qwen4_forward_cb:
     call run_hc_mix_cb_after_norm
 
     ; 5. Sampling path (any slot temp > 0): exact full 248K Q4_0 logits -> exact Top-512 radix collector!
-%ifdef QSA_CTX
+%if SAMP_TOPK
     cmp dword [g_samp_active],0
     je .cb_lm_greedy
     lea rdi,[rbx+ACT_LOGITS]
@@ -5655,7 +5671,6 @@ cb_poll_stdin:
     mov dword [rbp+CBSlot.df_steps],0
     mov dword [rbp+CBSlot.df_accepts],0
     ; Sanitize & store sampling parameters + deterministic splitmix64 RNG state
-%ifdef QSA_CTX
     movss xmm0,[cb_frame+16]            ; temp
     xorps xmm1,xmm1
     ucomiss xmm0,xmm1
@@ -5665,9 +5680,6 @@ cb_poll_stdin:
 .samp_temp_pos:
     movss [rbp+CBSlot.temp],xmm0
 .samp_temp_done:
-%else
-    mov dword [rbp+CBSlot.temp],0
-%endif
     movss xmm0,[cb_frame+20]            ; top_p in (0.0, 1.0]
     xorps xmm1,xmm1
     ucomiss xmm0,xmm1
@@ -7045,6 +7057,8 @@ _start:
     LOAD_QSA KSLOT_QSA_ATTN_PF,    bk_qsa_attn_pf
     LOAD_QSA KSLOT_QSA_PACK_W2BIT, bk_qsa_pack_w2bit
     LOAD_QSA KSLOT_QSA_SAMP_TOPK,  bk_qsa_samp_topk
+%elif SAMP_TOPK
+    LOAD_K KSLOT_QSA_SAMP_TOPK, bk_qsa_samp_topk, KSLOT_QSA_SLOT_SIZE
 %endif
 %ifdef GFX1151_DEC
     LOAD_K KSLOT_DEC_ROUTER_DEDUP, bk_dec_router_dedup, KSLOT_DEC_SLOT_SIZE
