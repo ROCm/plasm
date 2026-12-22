@@ -30,6 +30,6 @@ run_failed k8192 $rc || { [ $rc -eq 0 ] && tail -1 <<<"$out" | grep -q "TEST PAS
 out=$(run "${b[@]}" --plant); rc=$?
 run_failed "k8192 --plant" $rc || { [ $rc -eq 0 ] && tail -1 <<<"$out" | grep -q "PLANTS CAUGHT"; } ||
   { echo "PLANT NOT CAUGHT k8192"; fail=1; }
-if [ $# -gt 0 ]; then out=$(run "${b[@]}" "$@"); rc=$?; run_failed "k8192 $*" $rc || grep "us," <<<"$out"; fi
+if [ $# -gt 0 ]; then out=$(run "${b[@]}" "$@"); rc=$?; run_failed "k8192 $*" $rc || { [ $rc -eq 0 ] && grep "us," <<<"$out"; } || fail=1; fi
 [ $fail -eq 0 ] && echo "ALL Q8HC GPU TESTS PASS" || echo "Q8HC GPU TESTS FAILED"
 exit $fail
