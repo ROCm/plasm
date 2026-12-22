@@ -378,7 +378,7 @@ default rel
 %define SWW_W16_TILES           32              ; more tiles take _w32 (32 rows a wave)
 %define SWW_MAX_TILES           192             ; steps of more tiles: only the decode tiles, _q16 is faster on the prefill tiles
 %define CK_QKV_TILES            (CK_SWA_WAVE + 2)       ; kernels/k_cb_qkv_tiles_mNNN_sS_ergo: QKV GEMM + norm + RoPE + KV write of large
-%define CK_QKV_TILES_N          9                       ;   steps, images in the order of CB_QKT_IMAGES
+%define CK_QKV_TILES_N          15                      ;   steps, images in the order of CB_QKT_IMAGES
 %define CB_QKT_MAX              4096                    ; rows (cb_qkt_tbl)
 %define CK_REQUIRED             (CK_QKV_TILES + CK_QKV_TILES_N) ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
@@ -638,7 +638,8 @@ kn_qt_ %+ qt_i: db 'k_cb_qkv_tiles_m', %1, '_s', %2, '_ergo.bin', 0
 %rotate 2
 %endrep
 %endmacro
-    CB_QKT_IMAGES '128','6', '160','6', '192','6', '224','6', '128','3', '160','3', '192','3', '224','3', '256','3'
+    CB_QKT_IMAGES '128','6', '160','6', '192','6', '224','6', '128','3', '160','3', '192','3', '224','3', '256','3', \
+        '288','3', '320','3', '256','2', '288','2', '320','2', '352','2'
 %if qt_i != CK_QKV_TILES_N
     %error "CB_QKT_IMAGES length"
 %endif
@@ -680,7 +681,7 @@ cb_kname_tbl:
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
 ; k_cb_qkv_tiles_*: up to that many rows; image, rows a tile, threads a tile, LDS bytes: min(8, 327680 / stage) stages of
-; 18432 + 144 * rows. 12 / K slices tiles, so 240 workgroups; above 1,024 rows twice that and more
+; 18432 + 144 * rows. 12 / K slices tiles, so at most 240 workgroups for the 256 CUs, up to 2,112 rows
 %macro CB_QKT 4                         ; rows, image, rows a tile, K slices
 %assign qt_st 18432 + 144 * %3
 %assign qt_r 327680 / qt_st
@@ -699,10 +700,13 @@ cb_qkt_tbl:
     CB_QKT 768, 6, 192, 3
     CB_QKT 896, 7, 224, 3
     CB_QKT 1024, 8, 256, 3
-    CB_QKT 1280, 5, 160, 3
-    CB_QKT 1536, 6, 192, 3
-    CB_QKT 1792, 7, 224, 3
-    CB_QKT CB_QKT_MAX, 8, 256, 3
+    CB_QKT 1152, 9, 288, 3
+    CB_QKT 1280, 10, 320, 3
+    CB_QKT 1536, 11, 256, 2
+    CB_QKT 1728, 12, 288, 2
+    CB_QKT 1920, 13, 320, 2
+    CB_QKT 2112, 14, 352, 2
+    CB_QKT CB_QKT_MAX, 8, 256, 3            ; more than 240 workgroups: two rounds and more
 ; LDS bytes of k_cb_qkv_fused_rNN: min(11, 327680 / stage) stages of 18432 + 2304 NN bytes
 cb_qkvf_lds:
 %assign qf_i 1

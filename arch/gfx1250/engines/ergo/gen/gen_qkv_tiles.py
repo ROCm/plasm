@@ -3,13 +3,13 @@
 # SPDX-License-Identifier: MIT
 """gen_qkv_tiles.py: k_cb_qkv_tiles_mNNN_sS_ergo, the QKV GEMM, q/k RMSNorm, RoPE and paged KV write of a large step in one dispatch.
 
-Usage: gen_qkv_tiles.py <out.asm> <rows a tile NNN: 128, 160, .. 256> <K slices S: 3 or 6>
+Usage: gen_qkv_tiles.py <out.asm> <rows a tile NNN: 128, 160, .. 352> <K slices S: 2, 3 or 6>
 
 Replaces the QKV GEMM (128-row tiles, one workgroup a tile and head: 160 workgroups for 256 CUs at 1,000 rows) and
 k_cb_qkv_rope_paged_kv_fp8_ergo; the math is theirs. gen_qkv_fused.py does the same for up to 224 rows.
 
 Launch: grid ceil(M / NNN) * 20 * S workgroups, block 128 (4 waves of 1,024 VGPRs), LDS min(8, 327680 / stage) * stage bytes with
-stage = 18432 + 144 NNN. Best with 240 workgroups or a multiple of it: S = 12 / tiles. Kernarg, 128 bytes, as in gen_qkv_fused.py:
+stage = 18432 + 144 NNN. Best with 240 workgroups: S = 12 / tiles. Kernarg, 128 bytes, as in gen_qkv_fused.py:
   +0x00 u64 x             bf16 [M, 8192]
   +0x08 u64 w             bf16 [2560, 8192]: 16 Q, 2 K and 2 V heads of 128
   +0x10 u64 partials      scratch, workgroups * NNN * 512 bytes
@@ -49,7 +49,8 @@ NHEAD, NQ, NSTU = 20, 16, 128                # heads, Q heads, stages over all o
 NSMAX = -(-NSTU // S)
 NWH = 4 * S                                  # waves a head
 NG = -(-(MT // 4) // NWH)                    # groups of 4 rows a wave has in the epilogue
-assert MT % 32 == 0 and 128 <= MT <= 256 and NWH <= 48 and NSTU // S >= NSMAX - 1 and 4 <= RING < NSMAX - 3 and 2 <= NG <= 8
+NSET = -(-NG // 8)                           # registers of 32 lanes for its rows
+assert MT % 32 == 0 and 128 <= MT <= 352 and NWH <= 48 and NSTU // S >= NSMAX - 1 and 4 <= RING < NSMAX - 3 and 2 <= NG <= 16
 
 # SGPRs
 S_X, S_W, S_PART, S_M, S_FULL, S_META, S_BT, S_MPR, S_QSC, S_QOUT = 2, 4, 6, 8, 9, 10, 12, 14, 15, 16
@@ -69,14 +70,14 @@ S_POOL, S_SPOOL = 88, 90                     # the head's pool and scale pool
 # VGPRs
 V_L, V_R, V_H, V_BW, V_BX, V_ST, V_L16, V_L4, V_L2, V_Z, V_SG = 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11
 V_AW, V_AX = [12, 13], [14, 15]
-V_ROW, V_PG, V_POS, V_PF = 16, 17, 18, 20    # of the wave's rows, 4 lanes a group: row, page, (position, slot), position in f32
+V_PG, V_PF, V_POS = [16, 21], [17, 22], [18, 34]          # of the wave's rows, 4 lanes a group: page, position in f32, (position, slot)
 V_NW, V_FQ = 24, 28                          # norm weight and RoPE frequency of a column: 4 registers of 32 columns
-V_T = 32                                     # scratch 32..63
+V_T = 36                                     # scratch 36..63
 BUF = 64                                     # 4 buffers of a half stage: 4 weight and R2 activation fragments
 NBUF = 8 * (B2 + R2)
 ACC = [i for i in range(BUF + 4 * NBUF, 1024, 8) if not 512 <= i < 576][:R2 * B2]     # clear of the address registers in g1250_alu_hazards.py
 PRT = 64                                     # epilogue, over the buffers: S * 16 a group, then the sums, 16 a group
-assert PRT + 16 * S * NG <= 512
+assert PRT + 16 * S * NG <= 512 and ACC[-1] + 8 <= 1024 and len(ACC) == R2 * B2
 
 
 def WR(p, kh, b): return BUF + NBUF * (2 * p + kh) + 8 * b
@@ -219,22 +220,26 @@ def rows_setup(P):
     a.smov(T1, 4 * NWH)
     a.v2("R4_V_LSHRREV_B32_E32", V_T, "R_IMM(2)", V_L)
     a.v3("G1250_V_MUL_LO_U32", V_T, V(V_T), T1)
-    a.v2("R4_V_AND_B32_E32", V_ROW, "R_IMM(3)", V_L)
-    a.v2("R4_V_ADD_NC_U32_E32", V_ROW, V(V_ROW), V_T)
-    a.v2("R4_V_ADD_NC_U32_E32", V_ROW, T0, V_ROW)
+    a.v2("R4_V_AND_B32_E32", V_T + 1, "R_IMM(3)", V_L)
+    a.v2("R4_V_ADD_NC_U32_E32", V_T, V(V_T + 1), V_T)
     s(f"R4_S_SUB_CO_U32 {T1}, {S_M}, R_IMM(1)")
-    a.v2("G1250_V_MIN_U32_E32", V_ROW, T1, V_ROW)            # past the end: the last row (unused)
-    a.v2("R4_V_LSHLREV_B32_E32", V_ROW, "R_IMM(3)", V_ROW)
-    a.load(V_POS, V_ROW, S_META, 0, ("meta",), n=2)
-    a.need(("meta",))
-    a.v1("R4_V_CVT_F32_U32_E32", V_PF, V(V_POS))
+    for i in range(NSET):
+        a.v2("R4_V_ADD_NC_U32_E32", V_T + 2 + i, T0, V_T)
+        a.v2("G1250_V_MIN_U32_E32", V_T + 2 + i, T1, V_T + 2 + i)            # past the end: the last row (unused)
+        a.v2("R4_V_LSHLREV_B32_E32", V_T + 2 + i, "R_IMM(3)", V_T + 2 + i)
+        a.load(V_POS[i], V_T + 2 + i, S_META, 0, ("meta", i), n=2)
+        a.sadd(T0, T0, 32 * NWH)
+    a.need(("meta", NSET - 1))
+    for i in range(NSET):
+        a.v1("R4_V_CVT_F32_U32_E32", V_PF[i], V(V_POS[i]))
     s(f"R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ})")
     a.br(f"R4_S_CBRANCH_SCC0 .nopg_{P}")
-    a.v3("G1250_V_MUL_LO_U32", V_T, V(V_POS + 1), S_MPR)
-    a.v2("R4_V_LSHRREV_B32_E32", V_T + 1, "R_IMM(4)", V_POS)
-    a.v2("R4_V_ADD_NC_U32_E32", V_T, V(V_T), V_T + 1)
-    a.v2("R4_V_LSHLREV_B32_E32", V_T, "R_IMM(2)", V_T)
-    a.load(V_PG, V_T, S_BT, 0, ("pg",), n=1)
+    for i in range(NSET):
+        a.v3("G1250_V_MUL_LO_U32", V_T + i, V(V_POS[i] + 1), S_MPR)
+        a.v2("R4_V_LSHRREV_B32_E32", V_T + 2, "R_IMM(4)", V_POS[i])
+        a.v2("R4_V_ADD_NC_U32_E32", V_T + i, V(V_T + i), V_T + 2)
+        a.v2("R4_V_LSHLREV_B32_E32", V_T + i, "R_IMM(2)", V_T + i)
+        a.load(V_PG[i], V_T + i, S_BT, 0, ("pg",), n=1)
     a.lq.clear()                             # waited for with the partials, before its first use
     a.label(f".nopg_{P}")
 
@@ -542,7 +547,7 @@ a.br("R4_S_CBRANCH_SCC0 .nr")
 for k in range(4):                           # column c: x cos -+ (its partner c ^ 1) sin
     an, co, si, w = t + 8, t + 12, t + 16, t + 20
     s(f"R4_S_ADD_CO_U32 {T1}, {S_LN}, R_IMM({k})")
-    a.rlane(T0, V_PF, T1)
+    a.rlane(T0, V_PF[0], T1)
     for g in range(4):
         a.v2("R4_V_MUL_F32_E32", an + g, T0, V_FQ + g)
     for g in range(4):
@@ -627,8 +632,8 @@ for k in range(4):
         s(f"R4_S_CMP_LT_U32 {T1}, {S_END}")
         a.br("R4_S_CBRANCH_SCC0 .next")
     s(f"R4_S_ADD_CO_U32 {T0}, {S_LN}, R_IMM({k})")
-    a.rlane(T2, V_PG, T0)
-    a.rlane(T1, V_POS, T0)
+    a.rlane(T2, V_PG[0], T0)
+    a.rlane(T1, V_POS[0], T0)
     s(f"G1250_S_CMP_EQ_U32 {T2}, R_NEG(1)")
     a.br(f"R4_S_CBRANCH_SCC1 .kvn{k}")
     s(f"R4_S_AND_B32 {S_E15}, {T1}, R_IMM(15)")
@@ -675,6 +680,12 @@ s(f"R4_S_CMP_LT_U32 {S_RJ}, {S_END}")
 a.br("R4_S_CBRANCH_SCC0 .end")
 for i in range(16 * (NG - 1)):
     a.v1("R4_V_MOV_B32_E32", PRT + i, V(PRT + 16 + i))
+if NSET > 1:                                 # after 8 groups: the second registers
+    s(f"R4_S_CMP_LT_U32 {S_LN}, R_IMM(32)")
+    a.br("R4_S_CBRANCH_SCC1 .group")
+    s(f"R4_S_MOV_B32 {S_LN}, R_IMM(0)")
+    for x, y in ((V_PG[0], V_PG[1]), (V_PF[0], V_PF[1]), (V_POS[0], V_POS[1])):
+        a.v1("R4_V_MOV_B32_E32", x, V(y))
 a.br("R4_S_BRANCH .group")
 a.label(".end")
 # the last wave goes on with the rows of a wave that left
