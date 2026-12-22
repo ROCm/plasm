@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT
- * K_GEMM_TDM in the executor (fake kfd, nothing runs on a GPU): real WQ_B and stand-ins for the other blobs in WORK_DIR,
+ * K_GEMM_TDM in the executor (fake kfd, nothing runs on a GPU): real WQ_B and WO_B and stand-ins for the other blobs in WORK_DIR,
  * then load rules, packets (cluster field included) and refusals.
  *   test_engine_tdm WORK_DIR BLOB_DIR... */
 #define _POSIX_C_SOURCE 200809L
@@ -29,11 +29,13 @@ static void write_named(const char *dir, const char *name, uint32_t lds, uint32_
 }
 static void write_blob(const char *dir, int row, uint32_t lds, uint32_t karg) { write_named(dir, dsv41_gemm_tdm[row].blob, lds, karg); }
 
-/* Copy the real build to the private test directory. A one-bit change keeps the entire header. */
-static void install_wq_b(const char *dst, int flip) {
+/* Copy a real build to the private test directory. A one-bit change keeps the entire header. */
+static void install_image(const char *dst, const char *name, int flip) {
     uint8_t image[16384];
-    FILE *f = fopen("../gemm_build/k_dsv41_gemm_tdm_wq_b.bin", "rb");
-    if (!f) { perror("WQ_B image"); exit(2); }
+    char src[4096];
+    snprintf(src, sizeof src, "../gemm_build/%s", name);
+    FILE *f = fopen(src, "rb");
+    if (!f) { perror(src); exit(2); }
     size_t n = fread(image, 1, sizeof image, f);
     if (n <= 256 || !feof(f) || ferror(f) || fclose(f)) exit(2);
     if (flip) image[256] ^= 1;
@@ -117,9 +119,14 @@ int main(int argc, char **argv) {
         write_blob(dir, i, dsv41_gemm_tdm[i].lds, 216);
         if (dsv41_gemm_tdm[i].wt == W_WQ_B) {
             refuse("WQ_B header only", only, "wrong WQ_B TDM image");
-            install_wq_b(p, 1);
+            install_image(p, dsv41_gemm_tdm[i].blob, 1);
             refuse("WQ_B one-bit mutation", only, "wrong WQ_B TDM image");
-            install_wq_b(p, 0);
+            install_image(p, dsv41_gemm_tdm[i].blob, 0);
+        } else if (dsv41_gemm_tdm[i].wt == W_WO_B) {
+            refuse("WO_B header only", only, "wrong WO_B TDM image");
+            install_image(p, dsv41_gemm_tdm[i].blob, 1);
+            refuse("WO_B one-bit mutation", only, "wrong WO_B TDM image");
+            install_image(p, dsv41_gemm_tdm[i].blob, 0);
         }
     }
     static Dsv41Engine e;
@@ -149,6 +156,22 @@ int main(int argc, char **argv) {
                 for (uint32_t q = before; q < fake_n; ++q)
                     if (fake_log[q].karg == e.kargs[r] + e.off[r][i]) {
                         ++pk;
+                        if (l->wt == W_WO_B) {
+                            GemmKargs a;
+                            memcpy(&a, fake_log[q].karg, sizeof a);
+                            CHECK(Ms[m] >= 17 && Ms[m] <= 64 && blk == 128 && t->lds == 204800 && !t->lamport_overlap &&
+                                  fake_log[q].grid_x == (Ms[m] <= 32 ? 10240u : 20480u), "WO_B plain packet");
+                            CHECK(a.M == (int)Ms[m] && a.N == 5120 && a.Kp == 2048 && a.groups == 1 &&
+                                  a.ldx == 2048 && a.kslices == 1 && a.xs_g == 64 && a.ws_g == 327680 &&
+                                  (uintptr_t)a.ws == ES[r][l->wl][3], "WO_B TDM scales");
+                            CHECK(a.epi.mode == EPI_PUSH && a.epi.zero_after && !a.epi.add2 &&
+                                  a.epi.n_dst == 4 && a.epi.dst_ld == 5120, "WO_B push");
+                            for (int d = 0; d < 4; ++d) {
+                                uint64_t dst = e.bind[r].arena_va[d] + e.arena.off[B_INBOX0 + l->lamport_slot] +
+                                               (uint64_t)r * dsv41_inbox_sub(&e.arena);
+                                CHECK(!(dst & 15) && (uintptr_t)a.epi.dst[d] == dst, "WO_B inbox rank %d to %d", r, d);
+                            }
+                        }
                         if (l->wt == W_WQ_B) {
                             GemmKargs a;
                             memcpy(&a, fake_log[q].karg, sizeof a);
@@ -164,7 +187,7 @@ int main(int argc, char **argv) {
                               fake_log[q].grid_x == l->grid_wgs * t->block, "M=%u launch %u rank %d packet", Ms[m], i, r);
                     }
         }
-        CHECK(sel == (Ms[m] >= 17 ? 160u : 0u) && pk == sel * EN_RANKS, "M=%u: %u selected launches, %u packets", Ms[m], sel, pk);
+        CHECK(sel == (Ms[m] < 17 ? 0u : Ms[m] <= 64 ? 160u : 120u) && pk == sel * EN_RANKS, "M=%u: %u selected launches, %u packets", Ms[m], sel, pk);
         printf("step M=%-3u %u table launches per rank, %u packets checked\n", Ms[m], sel, pk);
     }
     printf(fails ? "ENGINE_TDM_FAIL (%d)\n" : "ENGINE_TDM_OK\n", fails);

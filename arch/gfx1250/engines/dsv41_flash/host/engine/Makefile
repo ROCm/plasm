@@ -90,7 +90,10 @@ test_engine: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
 ../gemm_build/k_dsv41_gemm_tdm_wq_b.bin: ../gemm_build/k_dsv41_gemm_tdm_wq_b.asm
 	$(MAKE) -C .. gemm_build/k_dsv41_gemm_tdm_wq_b.bin
 
-test_engine_tdm: test_engine_tdm.c fake_kfd.c fake_kfd.h $(ENGINE) $(PLAN)/dsv41_kargs_abi.h ../gemm_build/k_dsv41_gemm_tdm_wq_b.bin
+../gemm_build/k_dsv41_gemm_tdm_wo_b.bin: ../gemm_build/k_dsv41_gemm_tdm_wo_b.asm
+	$(MAKE) -C .. gemm_build/k_dsv41_gemm_tdm_wo_b.bin
+
+test_engine_tdm: test_engine_tdm.c fake_kfd.c fake_kfd.h $(ENGINE) $(PLAN)/dsv41_kargs_abi.h ../gemm_build/k_dsv41_gemm_tdm_wq_b.bin ../gemm_build/k_dsv41_gemm_tdm_wo_b.bin
 	$(CC) $(CFLAGS) -o $@ test_engine_tdm.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
 
 text_objs.o: $(TEXT_SRC) text/dsv41_text.h $(PLAN)/dsv41_kargs.h $(PLAN)/dsv41_step_plan.h

@@ -99,7 +99,7 @@ static int compare(int mask, uint32_t M, uint32_t flags, uint32_t batch) {
         while (j < P1.n && P1.l[j].kernel == K_ZERO) ++j;
         if (i >= P0.n || j >= P1.n) break;
         const Dsv41Launch *a = &P0.l[i], *b = &P1.l[j];
-        const int want = is_gemm(a->kernel) && slot_on(mask, a->wt) && b->M >= 17 && b->M <= 96 && (a->wt == W_WQKV_A || (flags & PL_FUSE_EPI));
+        const int want = is_gemm(a->kernel) && slot_on(mask, a->wt) && b->M >= 17 && b->M <= (a->wt == W_WO_B ? 64u : 96u) && (a->wt == W_WQKV_A || (flags & PL_FUSE_EPI));
         CHECK(dsv41_kernel_is_tdm(b->kernel) == want, "mask %d M=%u launch %u wt %d: selected %d, want %d", mask, M, j, a->wt, !want, want);
         if (!want) {
             const uint32_t ks = dsv41_kernels[b->kernel].karg_size;
@@ -165,6 +165,20 @@ int main(void) {
     /* the same on top of the M32X64 / K4 builds: the table wins, the other weights keep them */
     dsv41_kernels_use_gemm_m32_mask(7); dsv41_kernels_use_gemm_k4_mask(15); dsv41_kernels_set_gemm_mid_min(32);
     for (int mask = 1; mask <= 15; ++mask) for (uint32_t M = 16; M <= PL_MAX_M; M += 8) compare(mask, M, 7, 0);
+    /* WO_B switches back to K4 above 64, even when the other TDM bits stay active. */
+    for (int mask = 8; mask <= 15; ++mask) {
+        for (uint32_t m = 64; m <= 65; ++m) {
+            compare(mask, m, 7, 0);
+            unsigned hits = 0;
+            for (uint32_t j = 0; j < P1.n; ++j) {
+                const Dsv41Launch *l = &P1.l[j];
+                if (l->wt != W_WO_B || !is_gemm(l->kernel)) continue;
+                ++hits;
+                CHECK(m == 64 ? dsv41_kernel_is_tdm(l->kernel) : l->kernel == K_GEMM_K4, "WO_B boundary M=%u", m);
+            }
+            CHECK(hits == 40, "WO_B count M=%u", m);
+        }
+    }
     dsv41_kernels_use_gemm_m32_mask(0); dsv41_kernels_use_gemm_k4_mask(0); dsv41_kernels_set_gemm_mid_min(PL_GEMM_MID_MIN_M);
     /* DSpark steps: the draft layers 40..42 have 5 x batch rows of their own */
     B.draft = &X;
@@ -179,7 +193,7 @@ int main(void) {
     dsv41_arena_init(&A, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M));
 
     /* ---- refusals */
-    compare(15, 96, 7, 0);
+    compare(15, 64, 7, 0);
     Q = P1;
     int i = first_tdm(W_WQ_B);
     Q.l[i].cluster = 0;             reject("cluster dropped", "gemm_tdm block, LDS or cluster differs from the table");

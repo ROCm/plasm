@@ -252,15 +252,24 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         if (dsv41_kernel_is_tdm(k)) {
             const Dsv41GemmTdm *t = &dsv41_gemm_tdm[k - K_GEMM_TDM0];
-            if (t->wt == W_WQ_B) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t i = 0; i < n; ++i) tag = (tag ^ b[i]) * UINT64_C(1099511628211);
+            if (t->wt == W_WO_B) {
+                /* Four waves push BF16 directly. Keep the consumer barrier. */
+                if (t->block != 128 || t->cluster || t->lamport_overlap || t->m_tile != 32 || t->n_tile != 64 ||
+                    t->min_m < 17 || t->max_m > 64 || lds != 204800) {
+                    free(b); *why = "wrong WO_B TDM packet shape"; return -2;
+                }
+                if (n != 5188u || tag != UINT64_C(0x8755f7f07dd13b23)) {
+                    free(b); *why = "wrong WO_B TDM image"; return -2;
+                }
+            } else if (t->wt == W_WQ_B) {
                 /* Only this packet shape is valid for the reviewed fused WQ_B image.
                  * The raw test kernel has the same ABI. Pin the length and FNV-1a. */
                 if (t->block != 64 || t->cluster != 4 || t->m_tile != 64 || t->n_tile != 256 ||
                     t->min_m < 17 || t->max_m > 96 || lds != 274416) {
                     free(b); *why = "wrong WQ_B TDM packet shape"; return -2;
                 }
-                uint64_t tag = UINT64_C(14695981039346656037);
-                for (size_t i = 0; i < n; ++i) tag = (tag ^ b[i]) * UINT64_C(1099511628211);
                 if (n != 9624u || tag != UINT64_C(0x60c344bc70b1f4a0)) {
                     free(b); *why = "wrong WQ_B TDM image"; return -2;
                 }

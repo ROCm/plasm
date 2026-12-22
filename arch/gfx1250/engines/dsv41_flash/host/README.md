@@ -32,6 +32,13 @@ make server NASM=<nasm>         # serve/dsv41_server
 The server's blob search path is `BLOB_DIRS` in `Makefile`.
 
 Opt-in environment variables:
+- `DSV41_GEMM_TDM=8` selects WO_B with fused BF16 push for 17..64 rows.
+  Use the same prerequisites as WQ_B below. The switch keeps the consumer barrier.
+  For 65..96 rows existing choices apply, including K4 when enabled for WO_B above its threshold.
+  The expanded WO_B scales add 14,090,240 bytes per rank for 43 layers.
+  Set the mask to 10 to enable both WO_B and WQ_B. Both default to off.
+  Rebuild WO_B offline with `sh gemm_src/build_tdm_wo_b.sh OUT` and compare with
+  `gemm_build/k_dsv41_gemm_tdm_wo_b.bin` after `make blobs`.
 - `DSV41_GEMM_TDM=2` selects the WQ_B cluster kernel with fused QRoPE for 17..96 rows.
   Enable `DSV41_GEMM_PLANE=1`, `DSV41_GEMM_M16_INREG=1` and `DSV41_GEMM_BIG2D=1` with fused epilogues.
   The switch defaults to off. Smaller and larger steps retain their existing dispatch.

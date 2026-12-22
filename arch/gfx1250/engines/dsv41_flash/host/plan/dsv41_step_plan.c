@@ -125,7 +125,7 @@ const Dsv41GemmTdm dsv41_gemm_tdm[PL_TDM_ROWS] = {
      .blob = "k_dsv41_gemm_tdm_wq_b.bin"},
     {.wt = W_WO_A, .block = 128, .m_tile = 32, .n_tile = 32, .min_m = 17, .max_m = 96, .lds = 171504,
      .blob = "k_dsv41_gemm_tdm_wo_a.bin"},
-    {.wt = W_WO_B, .block = 64, .m_tile = 32, .n_tile = 64, .min_m = 17, .max_m = 96, .lds = 255984,
+    {.wt = W_WO_B, .block = 128, .m_tile = 32, .n_tile = 64, .min_m = 17, .max_m = 64, .lds = 204800,
      .blob = "k_dsv41_gemm_tdm_wo_b.bin"},
 };
 _Static_assert(PL_TDM_ROWS == K_GEMM_TDM_END - K_GEMM_TDM0, "one kernel id per table row");
