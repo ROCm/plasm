@@ -60,13 +60,14 @@ plasm/
 │   │   ├── tests/              # smoke/, ktest/ (GPU kernel test runner), qwen4/ (kernel tests)
 │   │   └── bench/              # synthetic benchmarks
 │   ├── gfx1201/                # RDNA4 (Radeon AI PRO R9700)
-│   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm)
+│   │   ├── runtime/            # Raw zero-libc Linux /dev/kfd ioctl & Direct PM4 ring driver (kfd.asm, multi-GPU kfd_mgpu.asm)
 │   │   ├── engines/
 │   │   │   ├── qwen4/          # Qwen4-35B-A3B engine + 55 native Wave32 kernels
 │   │   │   ├── qwen4-dflash2/  # DFlash2 GPU & AVX-512 CPU speculative drafter engines
 │   │   │   ├── qwen4-exl3/     # EXL3 QTIP 4-bit trellis engine (8 native RDNA4 kernels)
+│   │   │   ├── llama3/         # Llama-3 Q8_0 GGUF engine with tensor parallelism over PCIe
 │   │   │   └── dense/          # Dense Qwen3-0.6B /dev/kfd engine
-│   │   ├── tests/              # smoke/ (/dev/kfd smoke test), tok/ (tokenizer parity)
+│   │   ├── tests/              # smoke/ (/dev/kfd single- and multi-GPU smoke tests), tok/ (tokenizer parity)
 │   │   └── bench/dflash-fp4/   # FP4 cosine evaluation tools
 │   ├── gfx1250/                # MI455X: runtime/ (+ multi-GPU), engines/ (muse_spark, ergo, glm53_*, kimi_k3, minimax_m31), tests/smoke/, tools/
 │   └── gfx1151/                # Strix Halo (RDNA 3.5)
@@ -116,6 +117,9 @@ cd arch/gfx1201/engines/qwen4-dflash2 && make -f Makefile_e2e -j all cpu verify
 
 # EXL3 QTIP 4-bit Trellis Engine
 cd arch/gfx1201/engines/qwen4-exl3 && make -f Makefile_exl3 -j all cpu verify
+
+# Llama-3 Q8_0 GGUF engine, tensor parallel over 1, 2, 4 or 8 GPUs on PCIe
+cd arch/gfx1201/engines/llama3 && make -j all verify
 ```
 
 ### AMD Strix Halo (`gfx1151`, RDNA 3.5)

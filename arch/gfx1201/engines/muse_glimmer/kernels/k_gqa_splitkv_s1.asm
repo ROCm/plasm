@@ -19,11 +19,15 @@
 ;   +0x30: u32 B
 ;   +0x34: u32 log2_splits  (1, 2, 3, or 4 -> n_splits = 2, 4, 8, or 16)
 ;   +0x38: u64 ml_part      (float2[n_splits, B, 32], split_stride = B * 256 B)
+;   TP builds (68B): +0x40 u32 flags (bit 0: no cooperative 8-row blocks: every row takes
+;   the per-row path). With 64 splits a per-row split covers max(4, ceil(n_tiles/64))
+;   tiles of that row, so its result does not depend on the other rows.
 ; Launch: block_x = 256, grid_x = ((B + 7) >> 3) * 2 * (1 << log2_splits) * 256,
 ;         lds_bytes = 16384
 ; ============================================================================
 bits 64
 %include "rdna4_gfx12.inc"
+%include "mg_tp.inc"
 
 %macro R4_V_WMMA_F32_16X16X16_F16 4         ; vdst(8), src0(4), src1(4), src2(8 or R_IMM(0))
     dd (0xCC404000 | ((%1) & 0xFF))
@@ -178,13 +182,20 @@ bits 64
     R4_S_MOV_B32         30, R_IMM(0)
 %endmacro
 
+%ifdef MG_TP
+RDNA4_KERNEL_DESC 256, 68, 16384, 128, 0, 0x80      ; + u32 flags at +0x40
+%else
 RDNA4_KERNEL_DESC 256, 64, 16384, 128, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=O_part, s[6:7]=qkvg, s[8:9]=Kc, s[10:11]=Vc
     R4_S_LOAD_B128       12, 0, 32                  ; s[12:13]=row_meta, s14=is_swa, s15=slot_bytes
     R4_S_LOAD_B128       56, 0, 48                  ; s56=B, s57=log2_splits, s[58:59]=ml_part
+%ifdef MG_TP
+    R4_S_LOAD_B32        67, 0, 64                  ; s67 = flags (bit 0: no cooperative blocks)
+%endif
     R4_S_WAIT_KMCNT      0
 
     R4_S_MOV_B32         38, 56                     ; s38 = B
@@ -194,9 +205,14 @@ times (256 - 64) db 0
     R4_S_AND_B32         61, 2, 61                  ; s61 = split_id (0 .. n_splits-1)
     R4_S_LSHR_B32        2,  2, 57                  ; s2 = base_tgid
 
+%if MG_LNKV == 2
     R4_S_LSHR_B32        39, 2, R_IMM(1)
     R4_S_LSHL_B32        39, 39, R_IMM(3)           ; s39 = r0 = row_blk * 8 (BQ=8!)
     R4_S_AND_B32         18, 2, R_IMM(1)            ; s18 = kvh (0 or 1)
+%else
+    R4_S_LSHL_B32        39, 2, R_IMM(3)            ; s39 = r0 = row_blk * 8 (one local KV head)
+    R4_S_MOV_B32         18, R_IMM(0)               ; s18 = kvh = 0
+%endif
 
     ; wave_id = tid >> 5 -> s17 (0..7); row = r0 + wave_id -> s16
     R4_V_LSHRREV_B32_E32 112, R_IMM(5), 0
@@ -205,6 +221,11 @@ times (256 - 64) db 0
 
     ; Cooperative eligibility check (8 consecutive rows in 1 slot, span <= 15)
     R4_S_MOV_B32         40, R_IMM(0)
+%ifdef MG_TP
+    R4_S_AND_B32         19, 67, R_IMM(1)
+    R4_S_CMP_EQ_U32      19, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .coop_chk_done
+%endif
     R4_S_ADD_CO_U32      19, 39, R_IMM(7)
     R4_S_CMP_LT_U32      19, 38
     R4_S_CBRANCH_SCC0    .coop_chk_done
@@ -280,9 +301,13 @@ times (256 - 64) db 0
     ; Fast empty-split exit for fallback splits with split_id > 0!
     R4_S_CMP_EQ_U32      40, R_IMM(0)
     R4_S_CBRANCH_SCC0    .chk_coop_split
+%ifdef MG_TP
+    R4_S_BRANCH          .need_compute              ; TP: every split takes a tile range
+%else
     R4_S_CMP_EQ_U32      61, R_IMM(0)
     R4_S_CBRANCH_SCC1    .need_compute
     R4_S_BRANCH          .store_empty_ml
+%endif
 
 .chk_coop_split:
     ; Compute t_wg_start -> s24 (0 if global, else max(0, p0 - 2047))
@@ -341,7 +366,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
 
     ; Offset qkvg += row * 34816 + kvh * 8192
-    R4_S_MOV_B32_LIT     19, 34816
+    R4_S_MOV_B32_LIT     19, MG_L_QKVG_STRIDE
     R4_S_MUL_I32         19, 16, 19
     R4_S_LSHL_B32        32, 18, R_IMM(13)
     R4_S_ADD_CO_U32      19, 19, 32
@@ -462,7 +487,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .coop_nowrap
     R4_V_AND_B32_E32     112, 27, 112
 .coop_nowrap:
-    R4_V_LSHLREV_B32_E32 112, R_IMM(9), 112
+    R4_V_LSHLREV_B32_E32 112, R_IMM(MG_L_KV_SH), 112
     R4_V_AND_B32_E32     113, R_IMM(15), 0
     R4_V_LSHLREV_B32_E32 113, R_IMM(4), 113
     R4_V_ADD_NC_U32_E32  116, R_VSRC(112), 113
@@ -588,6 +613,45 @@ times (256 - 64) db 0
     ; Align t_blk to fixed 16-pos grid (same phase as coop path!)
     R4_S_LSHR_B32        24, 26, R_IMM(4)
     R4_S_LSHL_B32        24, 24, R_IMM(4)
+%ifdef MG_TP
+    ; TP: split this row's 16-pos tiles across the n_splits WGs like the coop path.
+    ; s66 = last position of this split (loop bound instead of cur_pos).
+    R4_S_SUB_CO_U32      62, 20, 24
+    R4_S_LSHR_B32        62, 62, R_IMM(4)
+    R4_S_ADD_CO_U32      62, 62, R_IMM(1)           ; n_tiles
+    R4_S_CMP_EQ_U32      57, R_IMM(6)
+    R4_S_CBRANCH_SCC0    .tps_even
+    ; 64 splits: tiles per split from the row's own span (max(4, ceil(n/64))),
+    ; so a row's partition and merge order do not depend on the batch
+    R4_S_ADD_CO_U32      63, 62, R_IMM(63)
+    R4_S_LSHR_B32        63, 63, R_IMM(6)
+    R4_S_CMP_LT_U32      63, R_IMM(4)
+    R4_S_CBRANCH_SCC0    .tps_ok
+    R4_S_MOV_B32         63, R_IMM(4)
+    R4_S_BRANCH          .tps_ok
+.tps_even:
+    R4_S_ADD_CO_U32      63, 62, 60
+    R4_S_SUB_CO_U32      63, 63, R_IMM(1)
+    R4_S_LSHR_B32        63, 63, 57                 ; tiles per split
+.tps_ok:
+    R4_S_MUL_I32         64, 61, 63                 ; tile_lo
+    R4_S_CMP_LT_U32      64, 62
+    R4_S_CBRANCH_SCC0    .store_empty_ml
+    R4_S_ADD_CO_U32      65, 64, 63
+    R4_S_CMP_LT_U32      65, 62
+    R4_S_CBRANCH_SCC1    .fb_thi_ok
+    R4_S_MOV_B32         65, 62
+.fb_thi_ok:
+    R4_S_LSHL_B32        65, 65, R_IMM(4)
+    R4_S_ADD_CO_U32      66, 24, 65
+    R4_S_SUB_CO_U32      66, 66, R_IMM(1)           ; t_al + tile_hi*16 - 1
+    R4_S_CMP_LT_U32      66, 20
+    R4_S_CBRANCH_SCC1    .fb_tend_ok
+    R4_S_MOV_B32         66, 20
+.fb_tend_ok:
+    R4_S_LSHL_B32        64, 64, R_IMM(4)
+    R4_S_ADD_CO_U32      24, 24, 64                 ; t_blk = t_al + tile_lo*16
+%endif
     R4_S_LSHL_B32        32, 17, R_IMM(11)
     R4_V_AND_B32_E32     112, R_IMM(16), 0
     R4_V_LSHRREV_B32_E32 112, R_IMM(4), 112
@@ -614,7 +678,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .fb_nowrap
     R4_V_AND_B32_E32     124, 27, 124
 .fb_nowrap:
-    R4_V_LSHLREV_B32_E32 124, R_IMM(9), 124
+    R4_V_LSHLREV_B32_E32 124, R_IMM(MG_L_KV_SH), 124
     R4_V_LSHLREV_B32_E32 118, R_IMM(1), 7
     R4_V_ADD_NC_U32_E32  124, R_VSRC(124), 118
 
@@ -695,7 +759,11 @@ times (256 - 64) db 0
     WMMA_PV_PAIR_128     6, 7, 2
 
     R4_S_ADD_CO_U32      24, 24, R_IMM(16)
+%ifdef MG_TP
+    R4_S_CMP_GE_U32      66, 24
+%else
     R4_S_CMP_GE_U32      20, 24
+%endif
     R4_S_CBRANCH_SCC1    .fb_loop
 
     ; =========================================================================
