@@ -32,7 +32,7 @@ DEFS      := -DMS_SPX_TP4 -DDSP_WINDOW=$(DSP_WINDOW)
 OBJFLAGS  := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -DMS_SPX_TP4 -DDSP_WINDOW=$(DSP_WINDOW)
 
-DSPARK_LOCAL_KERNELS := k_dsp_qkv_rope_ring k_dsp_gqa_splitkv k_dsp_markov_bias
+DSPARK_LOCAL_KERNELS := k_dsp_qkv_rope_ring k_dsp_gqa_splitkv k_dsp_markov_bias k_dsp_markov_wmma
 DSPARK_MUSE_SERVING_KERNELS := k_cb_df_taps_pack k_cb_df_gqa_splitkv_merge_fp8
 DSPARK_MUSE_DF_KERNELS := k_df_dyn_conv_res_rmsnorm k_df_swiglu_gu_bf16
 # also loaded by the runner, built by ../Makefile: k_cb_lmhead_sample_topk_ergo k_cb_embed_lookup
