@@ -361,7 +361,10 @@ default rel
 %define CK_T4_UP_DF             63  ; tep4/kernels/ergo_moe_up_m16_n128_k512_df, then m32_n256_k256_df, m64_n256_k256_df
 %define CK_T4_DN_DF             66  ; tep4/kernels/ergo_moe_dn_*_df, same order
 %define CK_ROUTER_FUSED         69  ; kernels/k_cb_router_fused_ergo (router GEMM + top-8 + 16-row buckets, small steps)
-%define CK_DG_BASE              70  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_AR1P_TAIL            70  ; kernels/k_cb_ar1p_tail_tp4_ergo (one-hop AR + tail of partials the producer pushed)
+%define CK_SCAT_AR1P            71  ; the same source with SCAT (expert scatter, push, AR and tail in one dispatch)
+%define CK_DGP_BASE             72  ; 72..75: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
+%define CK_DG_BASE              76  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_QKV_FUSED            (CK_DG_BASE + CK_DG_N)  ; kernels/k_cb_qkv_fused_rNN_ergo (QKV GEMM + norm + RoPE + KV write),
 %define CK_QKV_FUSED_N          14                      ;   NN = ceil(M / 16) = 1..14
@@ -602,6 +605,12 @@ kn_66: db 'ergo_moe_dn_m16_n128_k512_df.bin',0
 kn_67: db 'ergo_moe_dn_m32_n256_k256_df.bin',0
 kn_68: db 'ergo_moe_dn_m64_n256_k256_df.bin',0
 kn_69: db 'k_cb_router_fused_ergo.bin',0
+kn_70: db 'k_cb_ar1p_tail_tp4_ergo.bin',0
+kn_71: db 'k_cb_scat_ar1p_tail_tp4_ergo.bin',0
+kn_72: db 'k_cb_dense_wo_e0_m16_n128_k64_b4_w4_s4_wn2_ergo_push.bin',0     ; CK_DG_6
+kn_73: db 'k_cb_dense_wo_e0_m32_n128_k64_b6_w4_s2_wn2_ergo_push.bin',0     ; CK_DG_7
+kn_74: db 'k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo_push.bin',0      ; CK_DG_8
+kn_75: db 'k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo_push.bin',0         ; CK_DG_9
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 %assign qf_i 1
 %rep CK_QKV_FUSED_N
@@ -629,7 +638,7 @@ cb_kname_tbl:
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
-    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68, kn_69
+    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68, kn_69, kn_70, kn_71, kn_72, kn_73, kn_74, kn_75
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %assign qf_i 1
 %rep CK_QKV_FUSED_N
@@ -715,6 +724,18 @@ ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms
 cb_ar_tail_now:     dd 0                ; this step takes that path
 ergo_ar1w_max:      dd 21               ; those of up to this many rows take the one-hop single-wave kernels (CK_AR1W_*; no gain above)
 global ergo_ar_tail, ergo_ar1w_max
+; All-reduces whose BF16 partials the producer pushes into the AG inboxes of all four GPUs (0 = off):
+ergo_ar_push_attn:  dd 0                ; steps of up to this many rows (at most 256): o_proj through a CK_DGP_BASE image, then
+                                        ;    CK_AR1P_TAIL without a barrier
+ergo_ar_push_ffn:   dd 0                ; small steps (cb_sm_ov_now) of up to this many rows: CK_SCAT_AR1P in place of the expert
+                                        ;    scatter and the FFN all-reduce + tail
+cb_ar_pa_now:       dd 0                ; this step's attention takes that path
+cb_ar_pf_now:       dd 0                ; ... its routed FFN layers
+cb_dg_push:         dd 0                ; cb_disp_dense, site WO: the output goes into the AG inboxes (slot cb_apa_slot)
+cb_apa_slot:        dd 0                ; AG inbox slot of the attention push
+cb_apf_slot:        dd 0                ; ... of the FFN push
+cb_apf_shift:       dd 0                ; log2 of the expert tiles' rows (CK_SCAT_AR1P)
+global ergo_ar_push_attn, ergo_ar_push_ffn
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
@@ -839,6 +860,7 @@ cb_bt_swa_shadow:   resb CB_BT_BYTES
 cb_max_seq_pos:     resd 1           ; max seq_pos across active attn_tiles
 alignb 8
 cb_at:              resb CbAt_size   ; cb_disp_ar_tail's arguments
+cb_atp:             resb CbAt_size   ; cb_disp_ar1p's in the FFN: its GPU loop also runs the shared expert's all-reduce with cb_at
 cb_ar_row0:         resd 1           ; cb_ar_8k_bf16_to_f32 (fused 2-hop): first row of the call (row-chunked AR)
 cb_sig_cur:         resd 8           ; per-GPU index into the signal ring
 cb_sig_pool:        resq 1           ; amd_signal_t ring: 4 GPUs x CB_SIG_N x 64 B (coherent GTT)
@@ -3202,6 +3224,101 @@ cb_disp_ar_tail:
     pop     rbx
     ret
 
+; cb_disp_ar1p(edi = g, esi = CK_AR1P_TAIL | CK_SCAT_AR1P, edx = M, ecx = AG inbox slot, r9 = CbAt* (.in, .rs, .ag, .epoch
+; unused); CK_SCAT_AR1P also: rbp = CbGpuWs*, r8 = ErgoLayer*, [cb_apf_shift])
+; CK_AR1P_TAIL has no barrier bit: it starts beside the push build of o_proj in front of it and waits for the partials.
+; CK_SCAT_AR1P is its own producer and has one. Slots: see the header of k_cb_ar1p_tail_tp4_ergo.asm. It asks that a
+; producer starts after the previous collective of its GPU: o_proj and CK_SCAT_AR1P have the barrier bit, and every
+; all-reduce of these steps is on the same queue.
+cb_disp_ar1p:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    push    r9
+    sub     rsp, 8                  ; [rsp + 8] = CbAt*
+    mov     ebx, edi
+    mov     r13d, esi
+    mov     r12d, edx
+    mov     r14d, ecx
+    mov     r15, r8
+    cmp     r13d, CK_AR1P_TAIL
+    jne     .ka
+    call    cb_ka_align128          ; no acquire fence: nothing else may be written on the kernarg's 128 B lines
+.ka:
+    mov     edi, ebx
+    mov     esi, 256
+    call    cb_alloc_ka
+    mov     r9, [rsp + 8]
+    xor     ecx, ecx
+.ib:
+    mov     rdx, [cb_lamp_ag + rcx*8]
+    mov     [rax + rcx*8], rdx              ; inbox[0..3]
+    inc     ecx
+    cmp     ecx, 4
+    jb      .ib
+    mov     rdx, [r9 + CbAt.res]
+    mov     [rax + 0x48], rdx
+    mov     [rax + 0x50], ebx               ; rank
+    mov     [rax + 0x54], r12d              ; M
+    mov     [rax + 0x58], r14d              ; slot_off
+    mov     dword [rax + 0x5C], 0
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x60], rdx
+    mov     qword [rax + 0x68], 0           ; -, spin limit: kernel default
+    vmovdqu ymm0, [r9 + CbAt.pw]            ; post_w, bc, rc, next_w
+    vmovdqu xmm1, [r9 + CbAt.out]           ; out_bf16, addend
+    vmovdqu [rax + 0x70], ymm0
+    vmovdqu [rax + 0x90], xmm1
+    vzeroupper
+    mov     r14, rax
+    shl     r12d, 10                        ; one 1,024-thread workgroup a row
+    mov     r9d, 512
+    cmp     r13d, CK_AR1P_TAIL
+    je      .kern
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + 0xB0], rdx               ; BF16 tile rows
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0xB8], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [rax + 0xC0], rdx
+    mov     rdx, [r15 + ErgoLayer.exp_out_norm]
+    mov     [rax + 0xC8], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0xD0], rdx
+    mov     edx, [cb_apf_shift]
+    mov     [rax + 0xD8], edx               ; tile_shift
+    mov     dword [rax + 0xDC], 0
+    lea     r12d, [r12 + r12*2]             ; and two scatter workgroups a row
+    mov     r9d, 200000                     ; LDS: one workgroup a CU (see the kernel's header)
+.kern:
+    mov     r15d, r9d
+    mov     edi, ebx
+    mov     esi, r13d
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r14
+    mov     ecx, r12d
+    mov     r8d, 1024
+    mov     r9d, r15d
+    mov     edi, ebx
+    cmp     r13d, CK_AR1P_TAIL
+    je      .nobar
+    call    kfd_mgpu_enqueue
+    jmp     .ret
+.nobar:
+    call    kfd_mgpu_enqueue_nobar
+.ret:
+    add     rsp, 8
+    pop     r9
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; Ergo row-kernel dispatch helpers (all use ws of GPU edi; M rows)
 ; ============================================================================
@@ -3469,6 +3586,7 @@ cb_disp_quant_x:
 
 ; cb_disp_dense(edi = g, esi = site DG_*, rdx = Y, rcx = X_bf16, r8 = W_bf16, r9d = M)
 ; cb_dg_nobar = 1: no barrier bit (starts beside the previous dispatch; Gluon images only); cb_dg_alt = 1: second scratch area
+; cb_dg_push = 1 (site WO, M <= 256, ergo_dense_gl): push build, Y is not written
 ; Y[M, N] = X[M, K] W[N, K]^T for one Ergo dense GEMM site (N, K, epilogue fixed per site, ergo_dense_sel.inc):
 ; the site's M ranges pick a Gluon image (one dispatch: split-K fixup and epilogue in-kernel, relu(y)^2 -> bf16 on
 ; the relu2 sites), or -1 = cb_disp_gemm_bf16_opt (relu2 sites: GEMM f32 into ws.ffn_mid, relu2, f32 -> bf16 into Y,
@@ -3522,6 +3640,21 @@ cb_disp_dense:
     mov     [rax + 0x20], r12
     mov     [rax + 0x28], r12
     mov     [rax + 0x30], r12
+    cmp     dword [cb_dg_push], 0
+    je      .no_push
+    mov     qword [rax + 0x00], 0   ; push build: Y = 0, Inbox p = AG inbox of GPU p + slot + (g << 24)
+    mov     edx, ebx
+    shl     edx, 24
+    add     edx, [cb_apa_slot]
+    xor     ecx, ecx
+.push_ib:
+    mov     rsi, [cb_lamp_ag + rcx*8]
+    add     rsi, rdx
+    mov     [rax + 0x18 + rcx*8], rsi
+    inc     ecx
+    cmp     ecx, 4
+    jb      .push_ib
+.no_push:
     mov     edi, ebx
     call    cb_get_ws
     mov     rdx, [rax + CbGpuWs.sk_partials]
@@ -3554,6 +3687,10 @@ cb_disp_dense:
     mov     r15d, eax
     mov     edi, ebx
     mov     esi, [rsp + 8]
+    cmp     dword [cb_dg_push], 0
+    je      .kid_ok
+    add     esi, CK_DGP_BASE - CK_DG_6      ; (M <= 256: CK_DG_6..9)
+.kid_ok:
     call    cb_get_kern
     mov     rsi, rax
     mov     edi, ebx
@@ -4522,6 +4659,27 @@ muse_cb_forward_816b:
 .at_set:
 %endif
     mov     [cb_ar_tail_now], edx
+    xor     ecx, ecx                ; pushed partials: part of the fused path, and not with the fault injection (it withholds
+    mov     [cb_ar_pa_now], ecx     ; the tail of rank 3 only)
+    mov     [cb_ar_pf_now], ecx
+    test    edx, edx
+    jz      .push_set
+    cmp     dword [ergo_fault_lamp_skip], 0
+    jne     .push_set
+    cmp     dword [ergo_dense_gl], 0
+    je      .pa_set
+    cmp     eax, 256                ; CK_DG_6..9: the o_proj images with a push build
+    ja      .pa_set
+    cmp     eax, [ergo_ar_push_attn]
+    ja      .pa_set
+    mov     dword [cb_ar_pa_now], 1
+.pa_set:
+    cmp     dword [cb_sm_ov_now], 0 ; the shared expert's normed rows come as an addend (sh_f32)
+    je      .push_set
+    cmp     eax, [ergo_ar_push_ffn]
+    ja      .push_set
+    mov     dword [cb_ar_pf_now], 1
+.push_set:
     mov     ecx, [r12 + CbFwdArgs.n_tiles]
     test    ecx, ecx
     jle     .err_inval
@@ -5681,12 +5839,21 @@ muse_cb_forward_816b:
 .gqa_done:
 
     KSTAG   PH_OPROJ
-    ; A5. o_proj: [M, 2048] x wo[8192, 2048]^T -> BF16 partial into cb_p2p_a[g]
+    ; A5. o_proj: [M, 2048] x wo[8192, 2048]^T -> BF16 partial into cb_p2p_a[g], or into the AG inboxes of all GPUs
+    cmp     dword [cb_ar_pa_now], 0
+    je      .op_std
+    mov     dword [cb_dg_push], 1
+    test    ebx, ebx
+    jnz     .op_std
+    call    cb_next_ag_slot         ; same slot on every GPU
+    mov     [cb_apa_slot], eax
+.op_std:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.wo]
     mov     r11, [cb_p2p_a + rbx*8]
     mov     eax, [rsp + 8]
     CB_DENSE DG_WO, ebx, r11, [rbp + CbGpuWs.attn_out_bf16], r10, eax
+    mov     dword [cb_dg_push], 0
 
     inc     ebx
     jmp     .attn_g
@@ -5697,7 +5864,10 @@ muse_cb_forward_816b:
     je      .attn_ar_sep
     ; A6 + A7 in one kernel: br = sum of the partials; x_hidden = bc*RMSNorm(br)*post_attention_norm + rc*x_hidden;
     ; x = RMSNorm(x_hidden)*ffn_norm
+    cmp     dword [cb_ar_pa_now], 0
+    jne     .attn_at_go             ; the slot was taken with o_proj
     call    cb_ar_begin
+.attn_at_go:
     xor     ebx, ebx
 .attn_at_g:
     mov     edi, ebx
@@ -5722,9 +5892,18 @@ muse_cb_forward_816b:
     mov     [cb_at + CbAt.out], rdx
     mov     qword [cb_at + CbAt.add], 0
     mov     edi, ebx
-    mov     esi, CK_AR2_TAIL
     mov     edx, [rsp + 8]
+    cmp     dword [cb_ar_pa_now], 0
+    jne     .attn_at_push
+    mov     esi, CK_AR2_TAIL
     call    cb_disp_ar_tail
+    jmp     .attn_at_next
+.attn_at_push:
+    mov     esi, CK_AR1P_TAIL
+    mov     ecx, [cb_apa_slot]
+    lea     r9, [cb_at]
+    call    cb_disp_ar1p
+.attn_at_next:
     inc     ebx
     cmp     ebx, [g_n_gpus]
     jb      .attn_at_g
@@ -6100,6 +6279,48 @@ muse_cb_forward_816b:
     call    kfd_mgpu_enqueue_nobar  ; beside the shared all-reduce
 .t4_dn_done:
 
+    cmp     dword [cb_ar_pf_now], 0
+    je      .t4_scat
+    KSTAG   PH_AR_FFN
+    ; B7t, all-reduce and FFN tail in one dispatch (small steps; as .ffn_at with sh_f32 added)
+    test    ebx, ebx
+    jnz     .t4_p_slot
+    call    cb_next_ag_slot         ; same slot on every GPU
+    mov     [cb_apf_slot], eax
+.t4_p_slot:
+    lea     eax, [r14d + 1]
+    mov     rdx, [g_ergo_final_norm + rbx*8]
+    cmp     eax, MS_N_LAYER
+    jae     .t4_p_nw
+    mov     edi, ebx
+    mov     esi, eax
+    call    ergo_get_layer
+    mov     rdx, [rax + ErgoLayer.attn_norm]
+.t4_p_nw:
+    mov     [cb_atp + CbAt.nw], rdx
+    mov     r8, [rsp + 24]
+    mov     rdx, [rbp + CbGpuWs.x_hidden]
+    mov     [cb_atp + CbAt.res], rdx
+    mov     rdx, [r8 + ErgoLayer.post_ffn_norm]
+    mov     [cb_atp + CbAt.pw], rdx
+    mov     rdx, [r8 + ErgoLayer.ffn_res_bc]
+    mov     [cb_atp + CbAt.bc], rdx
+    mov     rdx, [r8 + ErgoLayer.ffn_res_rc]
+    mov     [cb_atp + CbAt.rc], rdx
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [cb_atp + CbAt.out], rdx
+    mov     rdx, [rbp + CbGpuWs.sh_f32]
+    mov     [cb_atp + CbAt.add], rdx
+    mov     edx, [rsp + 72]
+    mov     [cb_apf_shift], edx
+    mov     edi, ebx
+    mov     esi, CK_SCAT_AR1P
+    mov     edx, [rsp + 8]
+    mov     ecx, [cb_apf_slot]
+    lea     r9, [cb_atp]
+    call    cb_disp_ar1p
+    jmp     .ffn_next_g
+.t4_scat:
     ; B7t. per-route expert_output_norm * topk weight, summed -> BF16 cb_p2p_a[g]
     mov     edi, ebx
     mov     esi, 64
@@ -6334,6 +6555,11 @@ muse_cb_forward_816b:
     mov     esi, r14d
     call    ergo_get_layer
     mov     dword [rsp + 64], 0     ; 1 = shared expert folded into the routed all-reduce, 2 = token-parallel
+    cmp     dword [cb_ar_pf_now], 0
+    je      .ffn_ar_np
+    cmp     dword [rax + ErgoLayer.is_dense], 0
+    je      .layer_next             ; CK_SCAT_AR1P did the all-reduce and the tail
+.ffn_ar_np:
     cmp     dword [cb_ar_tail_now], 0
     je      .ffn_ar_sep
     cmp     dword [rax + ErgoLayer.is_dense], 0
