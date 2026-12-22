@@ -290,7 +290,7 @@ G1250_KERNEL_DESC_FULL 64, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x000003F0, 0x040
     R4_S_MOV_B32         (44 + _r), R_NEG(1)
     %assign _r _r + 1
     %endrep
-    ; While the producer runs: one lane looks at one dword of each partial (little traffic) until the first one shows up
+    ; While the producer runs: one lane looks at one dword of each partial (little traffic) until all four have begun
     WAIT_VA_VDST
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
 .spin_p:
@@ -301,16 +301,13 @@ G1250_KERNEL_DESC_FULL 64, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x000003F0, 0x040
     %assign _r _r + 1
     %endrep
     R4_S_WAIT_LOADCNT    0
+    R4_S_MOV_B32         58, R_IMM(1)
     %assign _r 0
     %rep 4
-    R4_V_XOR_B32_E32     (VT + _r), R_VSRC(VS), (VT + _r)
+    R4_V_CMP_NE_U32_E32  R_VSRC(VS), (VT + _r)
+    R4_S_AND_B32         58, 58, S_VCC_LO
     %assign _r _r + 1
     %endrep
-    R4_V_OR_B32_E32      (VT + 0), R_VSRC(VT + 0), (VT + 1)
-    R4_V_OR_B32_E32      (VT + 2), R_VSRC(VT + 2), (VT + 3)
-    R4_V_OR_B32_E32      (VT + 0), R_VSRC(VT + 0), (VT + 2)
-    R4_V_CMP_NE_U32_E32  R_IMM(0), (VT + 0)
-    R4_S_AND_B32         58, S_VCC_LO, R_IMM(1)
     R4_S_CMP_EQ_U32      58, R_IMM(0)
     R4_S_CBRANCH_SCC0    .seen
     R4_S_NOP             15

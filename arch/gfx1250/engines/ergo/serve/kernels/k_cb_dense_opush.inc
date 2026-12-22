@@ -8,11 +8,37 @@
 ; 0..3 (the own one included); +0x00 (Y) must be 0, so that the image's 64-bit store addresses are byte offsets
 ; row * 16 KiB + 2 * column. A workgroup's columns (BLOCK_N = 128, 256 bytes) lie in one quarter, so all its lanes have
 ; one destination. The address pair is recomputed by the image before every store: it is changed in place here.
+; The plain images take a column block's row tiles one after the other. Here the row tiles come first: the workgroups that run
+; at once complete whole rows, and the second hop of those rows overlaps with the rest of the GEMM. Each XCD keeps its 8
+; column blocks (and their weights).
 ; x + 0.0 turns -0.0 into +0.0: 0x8000 means "not arrived" in the inbox. s[80:89] and m0 are free in these images.
 %ifndef K_CB_DENSE_OPUSH_INC
 %define K_CB_DENSE_OPUSH_INC
 %define G1250_S_LOAD_B32        DGP_S_LOAD_B32
 %define G1250_GLOBAL_STORE_B128 DGP_GLOBAL_STORE_B128
+
+%ifndef DGP_COLS_FIRST
+%define G1250_S_MUL_I32         DGP_S_MUL_I32
+%define G1250_S_LSHL3_ADD_U32   DGP_S_LSHL3_ADD_U32
+; the image: num_m = ceil(M / BLOCK_M), x = tgid % 8 (the XCD), i = tgid / 8; s_mul_i32 a, x, num_m; s_lshl3_add_u32 id, a, i
+; id = 8 num_m x + i -> column block id / num_m, row tile id % num_m. i -> (i % 8) * num_m + i / 8: row tile i / 8
+%macro DGP_S_MUL_I32 3-4 0
+%ifndef DGP_NM
+%xdefine DGP_NM %3
+%endif
+    G1250_ENC_SOP2 0x2c, %1, %2, %3, %4
+%endmacro
+%macro DGP_S_LSHL3_ADD_U32 3-4 0
+%ifndef DGP_ORDER
+%define DGP_ORDER
+    R4_S_AND_B32         88, (%3), R_IMM(7)
+    R4_S_MUL_I32         88, 88, DGP_NM
+    R4_S_LSHR_B32        (%3), (%3), R_IMM(3)
+    R4_S_ADD_CO_U32      (%3), (%3), 88
+%endif
+    G1250_ENC_SOP2 0x10, %1, %2, %3, %4
+%endmacro
+%endif
 
 %macro DGP_S_LOAD_B32 3-5 S_NULL, 0
 %ifndef DGP_BASES

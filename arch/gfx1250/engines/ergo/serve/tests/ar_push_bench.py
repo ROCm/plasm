@@ -426,7 +426,18 @@ def timing(M, seq, impls, wd, seed, iters, NL, only, prof):
             own = im.startswith("own"); nr = -(-M // 4)         # nr reduce workgroups, then M tails, 4 waves each
             n = 32 * 3 * M if fused else 4 * (nr + M) if own else prof
             d = np.fromfile(wd / f"dbg_{im}.o", np.uint32).reshape(-1, 16)[:n, :12].astype(np.int64)
-            t0 = d[:, 0].min(); start = d[:, 0] - t0; d = (d - d[:, :1]) & 0xFFFFFFFF
+            t0 = d[:, 0].min()
+            if own:                                             # one time line: us after the first wave (2.2 GHz), 0 / 10 / 50 / 90 / 100 %
+                ka = np.fromfile(wd / f"dbg_{im}.o", np.uint32).reshape(-1, 16)
+                parts = [("reduce", d[:M], ("start", None, "first seen", "all in", "pushed")),
+                         ("tail", d[4 * nr:], ("start", None, "ready", "first seen", "all in", "barrier", "done"))]
+                if seq == "ffnb": parts.insert(0, ("scatter", ka[M * 8:M * 16, :6].astype(np.int64), ("start", None, "loaded", "norms", "pushed")))
+                t0 = min(p[1][:, 0].min() for p in parts)
+                for nm, q, names in parts:
+                    print(f"  {im} {nm}: " + "; ".join(f"{t} " + "/".join(f"{x:.1f}" for x in np.percentile(q[:, i] - t0, (0, 10, 50, 90, 100)) / 2200)
+                                                       for i, t in enumerate(names) if t))
+                continue
+            start = d[:, 0] - t0; d = (d - d[:, :1]) & 0xFFFFFFFF
             grp = [("scatter", slice(0, 64 * M)), ("tail", slice(64 * M, None))] if fused else \
                 [("reduce", slice(0, M)), ("tail", slice(4 * nr, None))] if own else [("", slice(None))]
             for nm, q in grp:
