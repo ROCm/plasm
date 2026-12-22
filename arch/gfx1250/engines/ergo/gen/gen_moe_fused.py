@@ -5,8 +5,8 @@
 
 Same math as ergo_moe_{up,dn}_m64_n256_k256_df (MXFP4 weights, MXFP8 activations, relu^2 -> MXFP8, BF16 down output).
 What is different:
-  tasks    task t < 16 n is column block t % 16 of the up pass of tile t / 16, task 16 n + t is column block t % 32 of the
-           down pass of tile t / 32 (n = tiles, from meta[0]). Workgroup i of G runs tasks i, i + G, i + 2 G, ...
+  tasks    a workgroup runs one task: column block c of tile t, first the up pass of all tiles (16 blocks), then the down pass
+           (32 blocks). n = tiles, from meta[0]; workgroups past the last task end at once.
   rows     the rows of a tile are packed; a tile with 1, 2 or 3 blocks of 16 rows costs 1/4, 2/4 or 3/4 of the WMMAs:
              4 blocks  every wave 32 rows x 128 columns
              3 blocks  two waves 32 x 128, two waves 16 x 128 (which two: alternates with the column block)
@@ -16,6 +16,14 @@ What is different:
   order    down tasks wait for their tile's up tasks by polling flags that hold the epoch (as gen_moe_df.py): every wave of
            an up task stores the epoch to F[4 * task + wave] behind its device-scope output stores. All up tasks are taken
            before any down task, so waiting cannot deadlock.
+Options (none of them in the committed image; the .inc tells the caller the tile group and the cluster size):
+  --inter=N  neighbouring workgroups take the same column block of 2^N consecutive tiles; the grid covers whole groups of tiles.
+  --mc       with --inter: dispatch in clusters of 2^N workgroups. Wave 0 loads the weights with a multicast mask of the
+             cluster's tiles that hold the same expert, so they share one read. Before each stage it waits on the cluster barrier
+             (nobody reads that stage any more), and once more at the end (no load into this LDS is left).
+  --thw=, --thx=  cache hint of the weight and activation loads (TH_NT, TH_HT).
+  --wide     two tiles of one expert run as 128 rows x 128 columns (slower than two tasks where measured).
+  --claim    workgroups take task after task from a counter in F (not wired).
 The caller's rules are those of gen_moe_df.py: the epoch differs from every value left in F, and a full barrier with an
 acquire lies between the last reads of the up output (the layer before) and this dispatch.
 
@@ -53,6 +61,8 @@ NARROW, WIDE = Lay(64, 256), Lay(128, 128)
 STAGE = max(NARROW.end, WIDE.end)
 CLAIM = "--claim" in sys.argv                           # workgroups stay and take task after task from a counter
 INTER = next((int(x[8:]) for x in sys.argv if x.startswith("--inter=")), 0)      # log2 of the tiles whose equal column blocks are neighbours
+MC = "--mc" in sys.argv                                 # clusters of 2^INTER workgroups: tiles of one expert share each weight read
+THW, THX = (next((x[6:] for x in sys.argv if x.startswith(f"--{k}=")), "DEFAULT") for k in ("thw", "thx"))    # cache hints of the loads
 BASE = 16 if CLAIM else 0                               # LDS word 0: the workgroup's next task
 LDS = BASE + 2 * STAGE
 
@@ -70,6 +80,7 @@ T0, T1, T2, T3 = 72, 73, 74, 75
 S_ROWB, S_COLB = 78, 3
 S_IDX, S_F, S_EPOCH, S_RB = 80, 96, 98, 99
 S_XSN, S_XON, S_CB = 79, 104, 105
+S_SH, S_MASK, S_WL = 22, 102, 103                       # wave 0 of a cluster that shares reads; workgroups that share mine; I load weights
 S_IDX2 = (8, 12, 16, 100)                               # wide up tasks: row ids 16..31 of the wave (over used-up pointers)
 
 VA0 = "    G1250_S_WAIT_ALU 0x0f9f"
@@ -110,6 +121,14 @@ def desc_shape(d, dw0, row, rows, width):
         lit(d + i, v)
 
 
+def cluster_signal():
+    e("G1250_S_BARRIER_SIGNAL 0xC3")
+
+
+def cluster_wait():
+    e("G1250_S_BARRIER_WAIT 0xfffd")
+
+
 def claim(skip):
     """Wave 0, lane 0: v127 = F[counter]++ (not waited for)."""
     e(f"R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)", f"R4_S_CBRANCH_SCC0 {skip}", f"R4_S_ADD_CO_U32 {T2}, {S_F}, {S_STEP}",
@@ -139,12 +158,20 @@ class Pass:
     def tdm(self, st, tag, poll=False):
         skip = f".{self.p}_xs{tag}{st}"
         lit(T0, BASE + st * STAGE)
-        e(f"R4_S_ADD_CO_U32 {S_DW0 + 1}, {S_LW}, {T0}", f"G1250_TENSOR_LOAD_TO_LDS {S_DW0}, {S_DW1}")
+        if MC:                                              # nobody in the cluster reads stage st any more
+            e(f"R4_S_CMP_EQ_U32 {S_SH}, R_IMM(0)", f"R4_S_CBRANCH_SCC1 .{self.p}_cb{tag}{st}")
+            cluster_signal()
+            cluster_wait()
+            e(f".{self.p}_cb{tag}{st}:", f"R4_S_CMP_EQ_U32 {S_WL}, R_IMM(0)", f"R4_S_CBRANCH_SCC1 .{self.p}_nw{tag}{st}")
+        e(f"R4_S_ADD_CO_U32 {S_DW0 + 1}, {S_LW}, {T0}", f"G1250_TENSOR_LOAD_TO_LDS {S_DW0}, {S_DW1}, TDM_FLAG_{THW}")
         lit(T1, PK_W)
         add64(S_DW0 + 2, S_DW0 + 2, T1)
         lit(T1, BK)
-        e(f"R4_S_ADD_CO_U32 {S_DS0 + 1}, {S_LWS}, {T0}", f"G1250_TENSOR_LOAD_TO_LDS {S_DS0}, {S_DS1}")
+        e(f"R4_S_ADD_CO_U32 {S_DS0 + 1}, {S_LWS}, {T0}", f"G1250_TENSOR_LOAD_TO_LDS {S_DS0}, {S_DS1}, TDM_FLAG_{THW}")
         add64(S_DS0 + 2, S_DS0 + 2, T1)
+        if MC:
+            e(f".{self.p}_nw{tag}{st}:")
+            lit(T1, BK)
         if poll:
             self.poll()
         e(f"R4_S_CMP_EQ_U32 {S_XON}, R_IMM(0)", f"R4_S_CBRANCH_SCC1 {skip}")      # no rows for this wave to load
@@ -155,9 +182,9 @@ class Pass:
                 if k:
                     lit(T3, 8 * X_STR)
                     e(f"R4_S_ADD_CO_U32 {S_DX0 + 1}, {S_DX0 + 1}, {T3}")
-                e(f"G1250_TENSOR_LOAD_TO_LDS_D4 {S_DX0}, {S_DX1}, {idx[k]}, {idx[k + 1]}")
+                e(f"G1250_TENSOR_LOAD_TO_LDS_D4 {S_DX0}, {S_DX1}, {idx[k]}, {idx[k + 1]}, TDM_FLAG_{THX}")
         else:
-            e(f"G1250_TENSOR_LOAD_TO_LDS {S_DX0}, {S_DX1}")
+            e(f"G1250_TENSOR_LOAD_TO_LDS {S_DX0}, {S_DX1}, TDM_FLAG_{THX}")
         add64(S_DX0 + 2, S_DX0 + 2, T1)
         e(f"R4_S_CMP_LT_U32 {S_WAVE}, {S_XSN}", f"R4_S_CBRANCH_SCC0 {skip}")
         e(f"R4_V_ADD_NC_U32_E32 11, {T0}, 7", VA0, "G1250_GLOBAL_LOAD_ASYNC_TO_LDS_B64 11, 8, S_NULL, 0", VM0,
@@ -181,8 +208,11 @@ class Pass:
         lnb = nb.bit_length() - 1
         e(f".{d}_task:", f"R4_S_LSHR_B32 {S_PID}, {T0}, R_IMM({INTER})", f"R4_S_AND_B32 {S_PID}, {S_PID}, R_IMM({nb - 1})",
           f"R4_S_LSHR_B32 {S_TILE}, {T0}, R_IMM({lnb + INTER})", f"R4_S_LSHL_B32 {S_TILE}, {S_TILE}, R_IMM({INTER})",
-          f"R4_S_AND_B32 {T0}, {T0}, R_IMM({(1 << INTER) - 1})", f"R4_S_ADD_CO_U32 {S_TILE}, {S_TILE}, {T0}",
-          f"R4_S_CMP_LT_U32 {S_TILE}, {S_N}", "R4_S_CBRANCH_SCC0 .next")
+          f"R4_S_AND_B32 {T0}, {T0}, R_IMM({(1 << INTER) - 1})", *((f"R4_S_MOV_B32 76, {S_TILE}",) if MC else ()),
+          f"R4_S_ADD_CO_U32 {S_TILE}, {S_TILE}, {T0}")
+        if MC:
+            self.cluster()
+        e(f"R4_S_CMP_LT_U32 {S_TILE}, {S_N}", f"R4_S_CBRANCH_SCC0 {f'.{d}_idle' if MC else '.next'}")
         if up:                                              # its flags
             e(f"R4_S_LSHL_B32 {S_TASK}, {S_TILE}, R_IMM({lnb})", f"R4_S_ADD_CO_U32 {S_TASK}, {S_TASK}, {S_PID}")
         e(f"R4_S_LOAD_B256 {S_Y}, 0, {0 if up else 0x60}", f"R4_S_LOAD_B128 {S_W}, 0, {0x20 if up else 0x80}", f"R4_S_LOAD_B128 {S_TILEE}, 0, 0x30",
@@ -191,8 +221,36 @@ class Pass:
         e(f"R4_S_LOAD_B32 {S_EXPT}, {T2}, 0", f"R4_S_LSHL_B32 {T0}, {S_PATH}, R_IMM(2)")
         add64(T2, S_TILEE, T0)
         e(f"R4_S_LOAD_B32 76, {T2}, 0", "R4_S_WAIT_KMCNT 0")
+        if MC:                                              # mask of the tiles in the cluster with my expert, 0 if only mine
+            e(f"R4_S_MOV_B32 {S_MASK}, R_IMM(0)")
+            for j in reversed(range(1 << INTER)):
+                e(f"R4_S_LSHL_B32 {S_MASK}, {S_MASK}, R_IMM(1)", f"R4_S_CMP_EQ_U32 {S_IDX + j}, {S_EXPT}", f"R4_S_ADD_CO_CI_U32 {S_MASK}, {S_MASK}, R_IMM(0)")
+            e(f"R4_S_SUB_CO_U32 {T0}, {S_MASK}, R_IMM(1)", f"R4_S_AND_B32 {T0}, {T0}, {S_MASK}", f"G1250_S_CSELECT_B32 {S_MASK}, {S_MASK}, R_IMM(0)",
+              f"R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)", f"G1250_S_CSELECT_B32 {S_WL}, R_IMM(1), R_IMM(0)", f"R4_S_CMP_EQ_U32 {S_MASK}, R_IMM(0)",
+              f"G1250_S_CSELECT_B32 {S_WL}, R_IMM(1), {S_WL}")
         if wide_label:
             e(f"R4_S_CMP_LT_U32 {S_PATH}, {S_N}", f"R4_S_CBRANCH_SCC0 .{d}n_setup", f"R4_S_CMP_EQ_U32 76, {S_EXPT}", f"R4_S_CBRANCH_SCC1 .{d}w_setup")
+
+    def cluster(self):
+        """s[S_IDX..] = experts of the cluster's tiles (from tile s76), S_SH != 0 in wave 0 if two of them are equal. A workgroup
+        without a tile takes part in the cluster barriers of a cluster that shares reads."""
+        C = 1 << INTER
+        e(f"R4_S_LOAD_B128 {S_TILEE}, 0, 0x30", "R4_S_WAIT_KMCNT 0", f"R4_S_LSHL_B32 {T0}, 76, R_IMM(2)")
+        add64(T2, S_TILEE, T0)
+        e(f"R4_S_LOAD_B{32 * C} {S_IDX}, {T2}, 0", "R4_S_WAIT_KMCNT 0", f"R4_S_MOV_B32 {S_SH}, R_IMM(0)")
+        for j in range(C):
+            e(f"R4_S_ADD_CO_U32 {T0}, 76, R_IMM({j})", f"R4_S_CMP_LT_U32 {T0}, {S_N}", f"G1250_S_CSELECT_B32 {S_IDX + j}, {S_IDX + j}, R_NEG({j + 1})")
+        for j in range(1, C):
+            for k in range(j):
+                e(f"R4_S_CMP_EQ_U32 {S_IDX + j}, {S_IDX + k}", f"R4_S_ADD_CO_CI_U32 {S_SH}, {S_SH}, R_IMM(0)")
+        e(f"R4_S_CMP_EQ_U32 {S_WAVE}, R_IMM(0)", f"G1250_S_CSELECT_B32 {S_SH}, {S_SH}, R_IMM(0)")
+
+    def idle(self):
+        d = self.d
+        e(f".{d}_idle:", f"R4_S_CMP_EQ_U32 {S_SH}, R_IMM(0)", "R4_S_CBRANCH_SCC1 .end", f"R4_S_MOV_B32 {S_KI}, R_IMM({self.NK + 1})", f".{d}_idle_k:")
+        cluster_signal()
+        cluster_wait()
+        e(f"R4_S_SUB_CO_U32 {S_KI}, {S_KI}, R_IMM(1)", f"R4_S_CMP_EQ_U32 {S_KI}, R_IMM(0)", f"R4_S_CBRANCH_SCC0 .{d}_idle_k", "R4_S_BRANCH .end")
 
     # ---- rows, wave roles, descriptors, LDS addresses
     def setup(self):
@@ -256,6 +314,13 @@ class Pass:
         lit(T0, lay.wsw * WS_STR)
         lit(T1, lay.ws)
         e(f"R4_S_MUL_I32 {S_LWS}, {S_WAVE}, {T0}", f"R4_S_ADD_CO_U32 {S_LWS}, {S_LWS}, {T1}")
+        if MC:                                              # wave 0 loads the whole stage for the workgroups in the mask
+            e(f"R4_S_CMP_EQ_U32 {S_MASK}, R_IMM(0)", f"R4_S_CBRANCH_SCC1 .{p}_own", f"R4_S_MOV_B32 {S_DW1}, {S_MASK}",
+              f"R4_S_OR_B32 {S_DS1}, {S_DS1}, {S_MASK}")
+            for dd, row, rows in ((S_DW1, self.K * 8, 4 * lay.pw), (S_DS1, self.K, 4 * lay.wsw)):
+                lit(dd + 2, rows << 16 | row >> 16)
+                lit(dd + 4, rows)
+            e(f".{p}_own:")
         # activations
         lit(T0, lay.xw * X_STR)
         lit(T1, lay.x)
@@ -373,7 +438,12 @@ class Pass:
             self.tdm(1 - st, path)
             if CLAIM and st == 0:
                 self.early_claim(path)
-            e(f".{p}_no{st}:")
+            if MC:                                          # last stage: every load of this workgroup has landed
+                e(f"R4_S_BRANCH .{p}_go{st}", f".{p}_no{st}:", f"R4_S_CMP_EQ_U32 {S_SH}, R_IMM(0)", f"R4_S_CBRANCH_SCC1 .{p}_go{st}")
+                cluster_signal()
+                e(f".{p}_go{st}:")
+            else:
+                e(f".{p}_no{st}:")
             if mi:
                 (self.stage2 if mi == 2 else self.stage1)(st, nj)
             self.end_stage(path)
@@ -549,14 +619,23 @@ def main():
         e(f"R4_S_OR_B32 {T0}, {S_TASK}, {S_WAVE}", f"R4_S_CMP_EQ_U32 {T0}, R_IMM(0)", "R4_S_CBRANCH_SCC0 .task", "R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)",
           "R4_V_MOV_B32_E32 126, 99", "R4_V_MOV_B32_E32 127, R_IMM(0)", VA0, f"G1250_GLOBAL_STORE_B32 126, 127, {S_F}, 0, M_SCOPE_DEV",
           "R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
-    e("R4_S_WAIT_KMCNT 0", ".task:", f"R4_S_ADD_CO_U32 {T1}, {S_N}, R_IMM({(1 << INTER) - 1})", f"R4_S_LSHR_B32 {T1}, {T1}, R_IMM({INTER})",
+    if MC:                                              # ttmp9 = cluster, ttmp6[3:0] = place in it
+        e(f"G1250_S_BFE_U32 {T0}, S_TTMP(6), S_LIT32, 0x40000", f"R4_S_LSHL_B32 {S_TASK}, {S_TASK}, R_IMM({INTER})",
+          f"R4_S_ADD_CO_U32 {S_TASK}, {S_TASK}, {T0}")
+    e("R4_S_WAIT_KMCNT 0", *((f"R4_S_MOV_B32 {S_SH}, R_IMM(0)",) if MC else ()), ".task:", f"R4_S_ADD_CO_U32 {T1}, {S_N}, R_IMM({(1 << INTER) - 1})", f"R4_S_LSHR_B32 {T1}, {T1}, R_IMM({INTER})",
       f"R4_S_LSHL_B32 {T1}, {T1}, R_IMM({4 + INTER})", f"R4_S_MOV_B32 {T0}, {S_TASK}", f"R4_S_CMP_LT_U32 {S_TASK}, {T1}",
       "R4_S_CBRANCH_SCC1 .u_task", f"R4_S_SUB_CO_U32 {T0}, {S_TASK}, {T1}", f"R4_S_LSHL_B32 {T1}, {T1}, R_IMM(1)",
-      f"R4_S_CMP_LT_U32 {T0}, {T1}", "R4_S_CBRANCH_SCC1 .d_task", *(() if CLAIM else (".next:",)), "R4_S_ENDPGM")
+      f"R4_S_CMP_LT_U32 {T0}, {T1}", "R4_S_CBRANCH_SCC1 .d_task", *(() if CLAIM else (".next:",)))
+    if MC:                                              # stay until no workgroup of the cluster loads into this LDS any more
+        e(f"R4_S_CMP_EQ_U32 {S_SH}, R_IMM(0)", "R4_S_CBRANCH_SCC1 .end")
+        cluster_wait()
+        e(".end:")
+    e("R4_S_ENDPGM")
     out[0:0] = head
     out[len(head)] = "bits 64"
     out[len(head) + 1] = '%include "gfx1250_ext.inc"'
     wide = "--wide" in sys.argv
+    assert not MC or (1 <= INTER <= 3 and not wide and not CLAIM)
     for up in (True, False):
         Pass(up, NARROW).enter(wide)
         Pass(up, NARROW).emit()
@@ -564,12 +643,15 @@ def main():
             Pass(up, WIDE).emit()
         if up:
             Pass(up, NARROW).flag()
+        if MC:
+            Pass(up, NARROW).idle()
     e("times 4096 dd 0xBF800000")
     arg = [x for x in sys.argv[1:] if x[0] != "-"]
     p = arg[0] if arg else os.path.join(ERGO, "serve", "kernels", NAME)
     open(p + ".asm", "w").write("\n".join(out) + "\n")
     open(p + ".inc", "w").write("\n".join(head[:2] + [f"; {NAME}.inc - launch metadata (gen/gen_moe_fused.py)",
-        f"%define MOE_FUSED_M64_BLOCK_X 128", f"%define MOE_FUSED_M64_LDS {LDS}", f"%define MOE_FUSED_M64_KARG_SIZE {KARG}"]) + "\n")
+        f"%define MOE_FUSED_M64_BLOCK_X 128", f"%define MOE_FUSED_M64_LDS {LDS}", f"%define MOE_FUSED_M64_KARG_SIZE {KARG}",
+        f"%define MOE_FUSED_M64_TILES_LOG2 {INTER}", f"%define MOE_FUSED_M64_CLUSTER {1 << INTER if MC else 1}"]) + "\n")
     subprocess.run([sys.executable, f"{TOOL}/verify/g1250_hazard_fix.py", p + ".asm", "--", f"-I{TOOL}/isa/"], check=True)
 
 
