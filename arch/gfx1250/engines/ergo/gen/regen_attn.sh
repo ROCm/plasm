@@ -1,0 +1,11 @@
+#!/bin/bash
+# regen_attn.sh [OUT]: regenerate the BF16 attention kernels (keeps each .asm file's header comment). Default OUT = serve/kernels.
+set -eu; cd "$(dirname "$0")/.."; O=${1:-serve/kernels}; T=$(mktemp -d); P=${PYTHON:-python3}
+g() { local n=$1 s=$2; shift 2; env "$@" $P gen/agy/$s $T $n > /dev/null; { grep '^;' serve/kernels/$n.asm | grep -v ' - gfx1250 \| - Red-team '; grep -v '^;' $T/$n.asm; } > $T/$n.new; mv $T/$n.new $O/$n.asm; }
+g k_cb_attn_bf16_q8_ergo gen_attn_pf_bf16_r32.py BQ=8 NST=2
+g k_cb_attn_bf16_q16_ergo gen_attn_pf_bf16_r32.py BQ=16 NST=3
+g k_cb_attn_bf16kv_q16_ergo gen_attn_bf16kv_q16_2wg.py
+g k_cb_attn_bf16kv_q32_ergo gen_attn_pf_bf16kv.py
+g k_cb_attn_bf16kvw_q8_ergo gen_attn_pf_bf16kv.py BQ=8
+g k_cb_attn_bf16kvw_q16_ergo gen_attn_pf_bf16kv.py BQ=16
+rm -rf $T

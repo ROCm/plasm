@@ -39,8 +39,18 @@
 %define CB_FOLD_SH_MAX_M        (CB_MAX_M / 2)  ; shared expert rides in the routed all-reduce up to here (2M rows <= CB_MAX_M)
 %define CB_MAX_TILES            2112            ; covers M=4096 M16 tiles: (4096*8)/16 + 64 experts
 %define CB_MAX_ATTN_TILES       576             ; 512 prefill tiles (4096/8) + 64 decode tiles
-%ifndef CB_KV_POOL_PAGES
-%define CB_KV_POOL_PAGES        393216          ; 393,216 * 16 = 6,291,456 tokens (204 GiB/GPU FP8 KV + scales, 64 layers)
+; Split KV page pools (16 tokens a page). Global layers: FP8, 4096 B + 128 B of scales a plane; sliding-window layers:
+; BF16, 8192 B a plane (AgentX precision policy for Ergo: sliding-window KV is BF16 only). The 16 global layers index
+; CB_KV_FULL_PAGES-page planes by bt_full, the 48 sliding-window layers CB_KV_SWA_PAGES-page planes by bt_swa.
+; A cached sequence keeps every global page but only its last sched_swa_trim_keep SWA pages (window 512 = 32).
+%ifndef CB_KV_FULL_PAGES
+%define CB_KV_FULL_PAGES        1048576         ; 16,777,216 tokens, 132 GiB/GPU. Max: page << 12 is a u32 in the kernels
+%endif
+%ifndef CB_KV_SWA_PAGES
+%define CB_KV_SWA_PAGES         131072          ; BF16: 96 GiB/GPU
+%endif
+%if CB_KV_FULL_PAGES > 1048576 || CB_KV_SWA_PAGES > 1048576
+%error "KV planes over 4 GiB: the kernels compute page << 12 in 32 bits"
 %endif
 %define CB_MAX_PAGES_REQ        66560           ; 66,560 * 16 = 1,064,960 tokens/req
 %define CB_DF_RING_STRIDE       0x00100000      ; 1 MiB/req/layer TP4 BF16 rings (2048 * 2 * 128 * 2)

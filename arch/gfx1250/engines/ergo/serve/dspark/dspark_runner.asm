@@ -111,6 +111,7 @@ extern g_dsp_final_norm
 extern g_dsp_markov_w1
 extern g_dsp_markov_w2
 extern kfd_mgpu_alloc_vram
+extern kfd_mgpu_set_inst_pref
 extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
@@ -395,6 +396,9 @@ dsp_load_kern:
     syscall
     cmp     rax, r13
     jne     .err
+    mov     rdi, r14
+    mov     rsi, r13
+    call    kfd_mgpu_set_inst_pref
     sfence
     imul    eax, ebx, DSK_COUNT
     add     eax, r15d

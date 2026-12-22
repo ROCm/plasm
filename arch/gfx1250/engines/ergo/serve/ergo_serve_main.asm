@@ -53,6 +53,13 @@ extern ergo_pf_overlap
 extern ergo_pf_split_cap
 extern ergo_moe_v3
 extern ergo_pf16
+extern ergo_attn_bf16
+extern ergo_attn_bf16kv
+extern ergo_ar_ov
+extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
+extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
+extern ergo_gw, ergo_gw_tgt, ergo_gw_pf_tgt, ergo_gw_ord, ergo_sm_ov, ergo_ar_tail
+extern g_q2_want
 extern ergo_cb_dspark_init
 extern g_dsp_k
 extern ergo_lamp_err_read
@@ -129,10 +136,47 @@ s_pf_ovl:       db '--pf-overlap',0
 s_pf_cap:       db '--pf-split-cap',0
 s_moe_v3:       db '--moe-v3',0
 s_pf16:         db '--pf16',0
+s_attn_bf16:    db '--attn-bf16',0
+s_attn_bf16kv:  db '--attn-bf16kv',0
+s_ar_ov:        db '--ar-ov',0
 s_dspark:       db '--dspark',0
 s_spec_k:       db '--spec-k',0
 s_spec_al:      db '--spec-al',0
 s_spec_dbg:     db '--spec-debug',0
+; --flag <u32>: stored as is (int_flag_tbl)
+s_fast_radix:   db '--fast-radix',0
+s_sched_h1:     db '--sched-h1',0
+s_h1_limit:     db '--h1-limit',0
+s_mixed_cap:    db '--mixed-cap',0
+s_pd_int:       db '--pd-interval',0
+s_swa_keep:     db '--swa-keep',0
+s_swa_ckpt:     db '--swa-ckpt',0
+s_swa_cf:       db '--swa-commit-first',0
+s_evict_b:      db '--evict-batch',0
+s_gw:           db '--attn-maps',0
+s_gw_tgt:       db '--attn-maps-wg',0
+s_gw_pf_tgt:    db '--attn-maps-pf-wg',0
+s_gw_ord:       db '--attn-maps-order',0
+s_sm_ov:        db '--small-overlap',0
+s_ar_tail:      db '--ar-tail',0
+align 8
+int_flag_tbl:
+    dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
+    dq s_sched_h1,   sched_h1           ; 1: prefill shortest-remaining-first with aging, 0: slot order
+    dq s_h1_limit,   sched_h1_limit     ; steps a prefill may be passed over before it goes first
+    dq s_mixed_cap,  sched_mixed_cap    ; rows of a step while any request decodes
+    dq s_pd_int,     sched_pd_interval  ; decode-only steps after a prefill step (0 = none)
+    dq s_swa_keep,   sched_swa_trim_keep ; SWA pages kept before a cached prompt end (0 = all)
+    dq s_swa_ckpt,   sched_swa_ckpt     ; strict SWA trim with a kept window in front of every N-th page (power of two), 0: legacy trim
+    dq s_swa_cf,     sched_swa_radix_commit_first ; 1: commit a prefill's SWA pages before eviction (needed by --swa-ckpt)
+    dq s_evict_b,    sched_evict_batch  ; extra pages every eviction frees
+    dq s_gw,         ergo_gw            ; 1: balanced splits on the global layers (work maps), 0: one split count for all tiles
+    dq s_gw_tgt,     ergo_gw_tgt        ; workgroups of the decode / verify tiles
+    dq s_gw_pf_tgt,  ergo_gw_pf_tgt     ; workgroups of the prefill tiles
+    dq s_gw_ord,     ergo_gw_ord        ; prefill map order: 0 = tile by tile, 1 = split by split
+    dq s_sm_ov,      ergo_sm_ov         ; 1: small steps overlap the shared expert with the router
+    dq s_ar_tail,    ergo_ar_tail       ; 1: all-reduce, residual blend and norms in one kernel, 0: separate kernels
+    dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
 msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0
 msg_dsp_err:    db '[ERGO-SERVE] ERR: ergo_cb_dspark_init failed',10,0
@@ -772,6 +816,14 @@ _start:
     lea     rax, [def_model_dir]
     mov     [g_model_dir], rax
     call    set_default_kern_dir
+    ; Ergo defaults of the shared scheduler's options (flags below override)
+    mov     dword [sched_fast_radix], 1
+    mov     dword [sched_h1], 1
+    mov     dword [sched_h1_limit], 200
+    mov     dword [sched_swa_trim_keep], (KV_SWA_WINDOW_DEFAULT / 16 + 64) ; window + 64-page margin
+    mov     dword [sched_swa_ckpt], 256         ; a resume point every 4096 tokens of a cached prompt
+    mov     dword [sched_swa_radix_commit_first], 1
+    mov     dword [sched_evict_batch], 1024
 
     ; positional: model_dir, n_shards (ignored), n_gpus; then flags
     mov     ebx, 1                  ; argv index
@@ -1046,7 +1098,7 @@ _start:
     lea     rsi, [s_pf16]
     call    streq
     test    eax, eax
-    jz      .f_dspark
+    jz      .f_abf16
     inc     rbx                     ; --pf16 <0|1>: prefill attention in 16-token tiles, k_cb_gqa_pf16 (default 1)
     cmp     rbx, r12
     jge     .usage
@@ -1055,7 +1107,76 @@ _start:
     mov     [ergo_pf16], eax
     inc     rbx
     jmp     .arg_lp
+.f_abf16:
+    mov     rdi, r14
+    lea     rsi, [s_attn_bf16]
+    call    streq
+    test    eax, eax
+    jz      .f_abf16kv
+    inc     rbx                     ; --attn-bf16 <0|1>: BF16-compute attention (AgentX rule, default 1); 0: FP8 kernels
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+%ifndef ERGO_SWA_KV_FP8
+    test    eax, eax
+    jz      .usage                  ; the FP8 attention kernels cannot read the BF16 sliding-window pool
+%endif
+    mov     [ergo_attn_bf16], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_abf16kv:
+    mov     rdi, r14
+    lea     rsi, [s_attn_bf16kv]
+    call    streq
+    test    eax, eax
+    jz      .f_arov
+    inc     rbx                     ; --attn-bf16kv <0|1>: global prefill tiles via dequant + bf16kv (default 1)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_attn_bf16kv], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_arov:
+    mov     rdi, r14
+    lea     rsi, [s_ar_ov]
+    call    streq
+    test    eax, eax
+    jz      .f_dspark
+    inc     rbx                     ; --ar-ov <0|1>: second AQL queue; FFN all-reduce overlaps the shared expert
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_ar_ov], eax
+    mov     [g_q2_want], eax
+    inc     rbx
+    jmp     .arg_lp
 .f_dspark:
+    lea     rbp, [int_flag_tbl]
+.it_lp:
+    mov     rsi, [rbp]
+    test    rsi, rsi
+    jz      .f_dspark_s
+    mov     rdi, r14
+    call    streq
+    test    eax, eax
+    jnz     .it_hit
+    add     rbp, 16
+    jmp     .it_lp
+.it_hit:
+    inc     rbx
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     rcx, [rbp + 8]
+    mov     [rcx], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_dspark_s:
     mov     rdi, r14
     lea     rsi, [s_dspark]
     call    streq

@@ -86,6 +86,7 @@ default rel
 
 extern g_n_gpus
 extern kfd_mgpu_alloc_vram
+extern kfd_mgpu_set_inst_pref
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
 extern kfd_mgpu_sync_all
@@ -576,6 +577,9 @@ ergo_sample_init:
     mov     rdi, rbx
     mov     eax, SYS_close
     syscall
+    mov     rdi, [s_kern_va]
+    mov     rsi, r14
+    call    kfd_mgpu_set_inst_pref
     sfence
     ; replicate to GPUs 1..n-1
     mov     ebx, 1
