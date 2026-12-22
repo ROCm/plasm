@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1201/engines/muse_glimmer/main.asm
 ; Zero-Libc Muse-Glimmer-1.5-30B /dev/kfd Engine (gfx1201 + gfx1151)
@@ -52,16 +55,52 @@ default rel
 %define KSLOT_ROW_NLL           0x68000
 %define KSLOT_CODE_SIZE         0x6C000         ; 432 KiB (27 slots x 16 KiB)
 ; -DGFX1151 (arch/gfx1151/tools/build_muse_glimmer.sh): gfx1151 has no k_q4k_wmma_sk,
-; k_gqa_dec_sk_s1/_s2, k_gather_rows or k_row_nll (their slots stay empty). It keeps the forward
-; of its own kernels: b16 GEMM + k_swiglu_q8 up to MG_MAX_B rows and pf above, k_gqa_gate_q8
-; decode attention, coop Split-KV verify from pos0 512, the unpacked LM head and, with it,
-; unmixed CB batches (a mixed step packs its LM rows with k_gather_rows). --tf is not built.
+; k_gqa_dec_sk_s1/_s2, k_gather_rows or k_row_nll. Two of those slots hold its generated kernels
+; (arch/gfx1151/engines/muse_glimmer): k_q4k_dot, the GEMM for B <= MG_DOT_MAX_B and the B = 1 LM
+; head, and k_gqa_dsk_s1, decode attention merged by k_gqa_splitkv_s2. Above MG_DOT_MAX_B: b16 GEMM +
+; k_swiglu_q8 up to MG_MAX_B rows, pf above; coop Split-KV verify from pos0 MG_VERIFY_COOP_MIN_POS;
+; the unpacked LM head and, with it, unmixed CB batches (a mixed step packs its LM rows with
+; k_gather_rows). --tf is not built.
 %ifdef GFX1151
 %ifndef MG_B16_MAX_B
 %define MG_B16_MAX_B            MG_MAX_B
 %endif
+%define KSLOT_Q4K_DOT           KSLOT_Q4K_WMMA_SK       ; k_q4k_dot takes the slot of k_q4k_wmma_sk
+%define KSLOT_GQA_DSK_S1        KSLOT_GQA_DEC_S1        ; k_gqa_dsk_s1 takes the slot of k_gqa_dec_sk_s1
+%define MG_DSK_LOG2_CHUNK       8                       ; decode attention chunk: 256 positions
+%ifndef MG_DOT_MAX_B
+%define MG_DOT_MAX_B            4               ; B <= this: k_q4k_dot
+%endif
+%if MG_DOT_MAX_B < 1 || MG_DOT_MAX_B > 32
+%fatal "MG_DOT_MAX_B must be in [1, 32] (k_q4k_dot keeps 32 accumulators)"
+%endif
+; LDS requested above what a kernel uses, to cap the workgroups resident per CU (README: GEMM residency)
+%ifndef MG_DOT_LDS
+%define MG_DOT_LDS              65536           ; k_q4k_dot
+%endif
+%define MG_B16_CAP_LDS          16384           ; k_q4k_wmma_b16 (uses 5120)
+%define MG_B16_CAP_LDS_WIDE     32768           ; k_q4k_wmma_b16, M >= MG_CAP_WIDE_M
+%ifndef MG_PF_CAP_LDS
+%define MG_PF_CAP_LDS           43008           ; pf / pf_gu at B <= 64, M >= MG_CAP_WIDE_M (they use 21504)
+%endif
+%define MG_CAP_WIDE_M           32768           ; GU and LM head GEMMs
+%if MG_PF_CAP_LDS < 21504 || MG_DOT_LDS > 65536 || MG_PF_CAP_LDS > 65536
+%fatal "MG_PF_CAP_LDS must be in [21504, 65536], MG_DOT_LDS <= 65536"
+%endif
 %ifndef MG_VERIFY_COOP_MIN_POS
 %define MG_VERIFY_COOP_MIN_POS  512
+%endif
+; k_gqa_dsk_s1 partials in ACT_FFN_GU: O (16 KiB per split, row) below 64 MiB, {m, l} (256 B) above.
+; Decode rows (<= MG_MAX_SLOTS) span the whole context; verify rows (DF_B) only below MG_VERIFY_COOP_MIN_POS.
+%assign MG_DSK_DEC_RS   MG_MAX_SLOTS * (((MG_MAX_SEQ - 1) >> MG_DSK_LOG2_CHUNK) + 1)
+%assign MG_DSK_VER_RS   DF_B * (((MG_VERIFY_COOP_MIN_POS + DF_B - 2) >> MG_DSK_LOG2_CHUNK) + 1)
+%assign MG_DSK_RS       MG_DSK_DEC_RS
+%if MG_DSK_VER_RS > MG_DSK_RS
+%assign MG_DSK_RS       MG_DSK_VER_RS
+%endif
+%define MG_DSK_ML_OFF           0x4000000       ; ml_part offset in ACT_FFN_GU (as the verify Split-KV path)
+%if MG_DSK_RS * 16384 > MG_DSK_ML_OFF || MG_DSK_ML_OFF + MG_DSK_RS * 256 > ACT_FFN_GU_BYTES
+%fatal "k_gqa_dsk_s1 partials do not fit in ACT_FFN_GU: raise MG_DSK_LOG2_CHUNK"
 %endif
 %ifndef MG_CB_NO_MIXED
 %define MG_CB_NO_MIXED
@@ -200,6 +239,9 @@ INCBIN_K bk_q4k_wmma_pf_gu,   "build/k_q4k_wmma_pf_gu.bin"
 INCBIN_K bk_embed_q4k,        "build/k_embed_q4k.bin"
 %ifndef GFX1151
 INCBIN_K bk_q4k_wmma_sk,      "build/k_q4k_wmma_sk.bin"
+%else
+INCBIN_K bk_q4k_dot,          "build/k_q4k_dot.bin"
+INCBIN_K bk_gqa_dsk_s1,       "build/k_gqa_dsk_s1.bin"
 %endif
 INCBIN_K bk_logit_sample,     "build/k_logit_sample.bin"
 %ifndef GFX1151
@@ -459,6 +501,7 @@ fail_exit:
 ;   B <= 64 (decode, DFlash-2 rows)   : k_q4k_wmma_sk  (BN=128, BM=64, one B-tile, deep W prefetch)
 ;   B >  64 (prefill chunks)          : k_q4k_wmma_pf  (BN=128, BM=64, 21504 B LDS)
 ;   All three share the FP32 accumulation order (bit-identical per output).
+; -DGFX1151: B <= MG_DOT_MAX_B takes k_q4k_dot (same order) at every entry.
 ; dispatch_q4k_mm_nb: identical to dispatch_q4k_mm with AQL barrier=0 (concurrent with prior disjoint Q4_K!)
 ; dispatch_q4k_mm_pf: dispatch_q4k_mm that never takes the b16 GEMM (the target forward;
 ;   sk at B <= 64, pf above)
@@ -508,6 +551,24 @@ dispatch_q4k_mm_common:
 %ifndef GFX1151                 ; gfx1151: the _pf entries take b16 up to MG_B16_MAX_B rows too
     test r11d,r11d
     jnz .use_pf
+%else
+    cmp r10d,MG_DOT_MAX_B
+    ja .not_dot
+    ; B <= MG_DOT_MAX_B: k_q4k_dot (arch/gfx1151/engines/muse_glimmer/gen_q4k_dot.py), one lane per row,
+    ; 128 rows per workgroup, same results as b16 / pf; MG_DOT_LDS caps its residency.
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_Q4K_DOT
+    mov rsi,r9
+    lea edx,[r12d + 127]
+    and edx,~127                ; ceil(M / 128) * 128 threads
+    mov ecx,128
+    mov r8d,MG_DOT_LDS
+    mov r9d,ebx
+    call kfd_enqueue
+    pop r12
+    pop rbx
+    ret
+.not_dot:
 %endif
     cmp r10d,MG_B16_MAX_B
     ja .use_pf
@@ -520,7 +581,15 @@ dispatch_q4k_mm_common:
     mov edx,r12d
     shl edx,1                   ; (M / 64) * 128 = M * 2
     mov ecx,128
+%ifndef GFX1151
     mov r8d,5120
+%else
+    mov r8d,MG_B16_CAP_LDS
+    cmp r12d,MG_CAP_WIDE_M
+    jb .b16_lds
+    mov r8d,MG_B16_CAP_LDS_WIDE
+.b16_lds:
+%endif
     mov r9d,ebx
     call kfd_enqueue
     pop r12
@@ -551,6 +620,15 @@ dispatch_q4k_mm_common:
     mov rsi,r9
     mov ecx,256
     mov r8d,21504
+%ifdef GFX1151
+    ; decode / verify rows (one B-tile) of the GU / LM head GEMMs: residency cap
+    cmp r10d,64
+    ja .pf_lds
+    cmp r12d,MG_CAP_WIDE_M
+    jb .pf_lds
+    mov r8d,MG_PF_CAP_LDS
+.pf_lds:
+%endif
     mov r9d,ebx
     call kfd_enqueue
     pop r12
@@ -565,39 +643,88 @@ dispatch_q4k_mm_common:
 ; In: rbp = MGLayer*, r12d = B, r15 = g_act, [g_dec_row0] = first row (rows row0..B-1 are
 ;     attended; 0 except for the decode rows of a mixed prefill + decode batch).
 ; Preserves rbx, rbp, r12..r15.
-; -DGFX1151: the same rows through k_gqa_gate_q8 (one wave per (row, Q head), no scratch).
+; -DGFX1151: the same partition through k_gqa_dsk_s1 + k_gqa_splitkv_s2 (chunks of 1 << MG_DSK_LOG2_CHUNK).
 ; ----------------------------------------------------------------------------
 dispatch_dec_attn:
 %ifdef GFX1151
-    mov ecx,[g_dec_row0]
+    ; k_gqa_dsk_s1 (arch/gfx1151/engines/muse_glimmer/gen_gqa_dsk.py) + k_gqa_splitkv_s2: each row's visible
+    ; range in fixed (1 << MG_DSK_LOG2_CHUNK)-position chunks of the absolute position grid, so a row's result
+    ; does not depend on the batch; partials in ACT_FFN_GU as for the verify Split-KV path.
+    push rbx
+    push r12
+    mov ebx,[g_dec_row0]
+    sub r12d,ebx                ; rows row0..B-1
+    ; ecx = n_splits = max over rows of (pos >> LC) - (t_start >> LC) + 1
+    mov r10,[g_arena]
+    lea r10,[r10 + ARENA_ROW_META + rbx*8]
+    mov r11d,[rbp + MGLayer.is_swa]
+    xor ecx,ecx
+    xor edx,edx
+.dsk_ns:
+    cmp edx,r12d
+    jae .dsk_ns_done
+    mov eax,[r10 + rdx*8]       ; pos
+    mov r8d,eax
+    shr r8d,MG_DSK_LOG2_CHUNK
+    test r11d,r11d
+    jz .dsk_ns_g
+    sub eax,MG_SWA_WINDOW - 1   ; t_start = pos - 2047 (0 when pos <= 2047)
+    jbe .dsk_ns_g
+    shr eax,MG_DSK_LOG2_CHUNK
+    sub r8d,eax
+.dsk_ns_g:
+    inc r8d
+    cmp r8d,ecx
+    cmova ecx,r8d
+    inc edx
+    jmp .dsk_ns
+.dsk_ns_done:
+    push rcx
     ALLOC_KA r9
-    imul rdx,rcx,MG_Q_Q8_BYTES
-    lea rax,[r15 + ACT_ATTN_Q8 + rdx]
-    mov [r9+0x00],rax
-    imul rdx,rcx,MG_QKVG_DIM * 4
+    lea rax,[r15 + ACT_FFN_GU]
+    mov [r9+0x00],rax           ; O_part
+    imul rdx,rbx,MG_QKVG_DIM * 4
     lea rax,[r15 + ACT_QKVG + rdx]
-    mov [r9+0x08],rax
+    mov [r9+0x08],rax           ; qkvg (row0)
     mov rax,[rbp + MGLayer.k_cache]
     mov [r9+0x10],rax
     mov rax,[rbp + MGLayer.v_cache]
     mov [r9+0x18],rax
-    mov rax,[g_arena]
-    lea rax,[rax + ARENA_ROW_META + rcx*8]
-    mov [r9+0x20],rax
-    mov eax,[rbp + MGLayer.is_swa]
-    mov [r9+0x28],eax
+    mov [r9+0x20],r10           ; row_meta (row0)
+    mov [r9+0x28],r11d
     mov edx,MG_FULL_SLOT_BYTES
-    test eax,eax
-    jz .sb_set_gate
+    test r11d,r11d
+    jz .dsk_sb
     mov edx,MG_SWA_SLOT_BYTES
-.sb_set_gate:
+.dsk_sb:
     mov [r9+0x2C],edx
+    mov [r9+0x30],r12d
+    mov dword [r9+0x34],MG_DSK_LOG2_CHUNK
+    lea rax,[r15 + ACT_FFN_GU + MG_DSK_ML_OFF]
+    mov [r9+0x38],rax           ; ml_part
     mov eax,r12d
-    sub eax,ecx                 ; rows row0..B-1
-    mov [r9+0x30],eax
-    mov dword [r9+0x34],0
-    shl eax,10                  ; rows * 32 Q heads * 32 lanes
-    ENQ_REG KSLOT_GQA_GATE_Q8, eax, 32, 0, 1
+    imul eax,ecx
+    shl eax,8                   ; n_splits * rows * 2 kv heads * 128 threads
+    ENQ_REG KSLOT_GQA_DSK_S1, eax, 128, 0, 1
+    pop rcx
+    ALLOC_KA r9
+    imul rdx,rbx,MG_Q_Q8_BYTES
+    lea rax,[r15 + ACT_ATTN_Q8 + rdx]
+    mov [r9+0x00],rax           ; out_q8 (row0)
+    imul rdx,rbx,MG_QKVG_DIM * 4
+    lea rax,[r15 + ACT_QKVG + rdx]
+    mov [r9+0x08],rax           ; qkvg (row0)
+    lea rax,[r15 + ACT_FFN_GU]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_FFN_GU + MG_DSK_ML_OFF]
+    mov [r9+0x18],rax
+    mov [r9+0x20],r12d
+    mov [r9+0x24],ecx
+    mov eax,r12d
+    shl eax,12                  ; rows * 32 * 128
+    ENQ_REG KSLOT_GQA_SPLITKV_S2, eax, 128, 0, 1
+    pop r12
+    pop rbx
     ret
 %else
     push rbx
@@ -822,7 +949,8 @@ muse_forward_cb:
     ;   - Prefill (g_is_prefill != 0): Split-KV (n_splits=4) on global layers >= 4096,
     ;     else single-pass BQ=8 cooperative k_gqa_wmma_pf!
     ;   - Multi-slot / B=1 decode (both 0) and verify at pos0 < 512: per-row Split-KV
-    ;     GQA decode (k_gqa_dec_sk_s1/_s2, chunk partition fixed by position)
+    ;     GQA decode (k_gqa_dec_sk_s1/_s2; gfx1151: k_gqa_dsk_s1 + k_gqa_splitkv_s2), chunk partition
+    ;     fixed by position
     cmp dword [g_is_df_verify],0
     jne .gqa_df_verify
     cmp dword [g_is_prefill],0
@@ -1038,6 +1166,13 @@ muse_forward_cb:
     lea eax,[r12d + 63]
     shr eax,6                   ; n_btiles = ceil(B / 64)
     imul eax,eax,(MG_GU_DIM / 128) * 256 ; 312 * 256 * n_btiles
+%ifdef GFX1151
+    cmp r12d,64
+    ja .ffn_gu_pf_wide
+    ENQ_REG KSLOT_Q4K_WMMA_PF_GU, eax, 256, MG_PF_CAP_LDS, 1   ; residency cap, as dispatch_q4k_mm
+    jmp .ffn_gu_done
+.ffn_gu_pf_wide:
+%endif
     ENQ_REG KSLOT_Q4K_WMMA_PF_GU, eax, 256, 21504, 1
 .ffn_gu_done:
 
@@ -1223,6 +1358,45 @@ muse_forward_cb:
     mov eax,r14d
     imul rax,rax,MG_D_Q8_BYTES
     lea rdx,[r15 + ACT_X_Q8 + rax]
+%ifdef GFX1151
+    ; gfx1151: the k_q4k_dot GEMM (the same logits as the multi-row LM head) + the multi-row top-16
+    ; argmax for one row, in place of the translated fused GEMV + argmax
+    lea rdi,[r15 + ACT_DF_LOGITS]
+    mov rsi,[g_output_w]
+    mov ecx,MG_VOCAB
+    mov r8d,MG_D_MODEL
+    mov r10d,1
+    call dispatch_q4k_mm
+    ALLOC_KA r9
+    lea rax,[r15 + ACT_DF_TOPK_PV]
+    mov [r9+0x00],rax
+    lea rax,[r15 + ACT_DF_TOPK_PI]
+    mov [r9+0x08],rax
+    lea rax,[r15 + ACT_DF_LOGITS]
+    mov [r9+0x10],rax
+    mov dword [r9+0x18],MG_VOCAB
+    mov dword [r9+0x1C],0
+    ENQ_REG KSLOT_DF_TOPK16_S1, 1 << 14, 256, 6144, 1
+    ALLOC_KA r9
+    mov rbx,[g_arena]
+    lea rax,[rbx + ARENA_DF_UNARY]
+    mov [r9+0x00],rax
+    lea rax,[rbx + ARENA_DF_CAND]
+    mov [r9+0x08],rax
+    lea rax,[r15 + ACT_DF_TOPK_PV]
+    mov [r9+0x10],rax
+    lea rax,[r15 + ACT_DF_TOPK_PI]
+    mov [r9+0x18],rax
+    ENQ_REG KSLOT_DF_TOPK16_S2, 256, 256, 10240, 1
+    call kfd_kick
+    call kfd_sync
+    test rax,rax
+    js fatal_sync
+    mov rbx,[g_arena]
+    mov eax,[rbx + ARENA_DF_CAND]
+    mov [rbx + ARENA_OUT_IDS + r14*4],eax
+    jmp .fwd_ret
+%endif
 
     ALLOC_KA r9
     lea rax,[r15 + ACT_LM_PVAL]
@@ -3866,6 +4040,10 @@ _start:
     COPY_K KSLOT_Q4K_WMMA_PF_GU,    bk_q4k_wmma_pf_gu
     COPY_K KSLOT_EMBED_Q4K,         bk_embed_q4k
     COPY_K KSLOT_LOGIT_SAMPLE,      bk_logit_sample
+%ifdef GFX1151
+    COPY_K KSLOT_Q4K_DOT,           bk_q4k_dot
+    COPY_K KSLOT_GQA_DSK_S1,        bk_gqa_dsk_s1
+%endif
 %ifndef GFX1151
     COPY_K KSLOT_GQA_DEC_S1,        bk_gqa_dec_s1
     COPY_K KSLOT_GQA_DEC_S2,        bk_gqa_dec_s2
