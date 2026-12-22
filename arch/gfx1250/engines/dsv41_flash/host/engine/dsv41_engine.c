@@ -130,6 +130,35 @@ void dsv41_engine_use_dn_deep(int mode) { g_dn_deep = mode; }
 static uint32_t g_dn_deep_max = EN_DN_DEEP_MAX_M;
 void dsv41_engine_set_dn_deep_max(uint32_t max_m) { g_dn_deep_max = max_m; }
 
+static uint32_t g_code_copies = 1;
+int dsv41_engine_use_code_copies(const char *value) {
+    if (!value || !*value) { g_code_copies = 1; return 0; }
+    const unsigned long n = strtoul(value, NULL, 10);
+    if (value[strspn(value, "0123456789")] || !n || n > PL_LAYERS) return -1;
+    g_code_copies = (uint32_t)n;
+    return 0;
+}
+
+/* Upload the checked blob once per slot, descriptor included. Keep a zeroed
+ * 4 KiB guard after each image and the original allocation when copies = 1. */
+static int upload_code(Dsv41Engine *e, Dsv41EngineKernel *ek, const uint8_t *b, size_t n, const char **why) {
+    const size_t stride = (n + 8191) & ~(size_t)4095;
+    if (stride < n || stride > (SIZE_MAX - e->code_bytes) / e->code_copies) {
+        *why = "code allocation size overflow"; return -3;
+    }
+    const size_t bytes = stride * e->code_copies;
+    for (int g = 0; g < e->n_gpu; ++g) {
+        uint8_t *c = kfd_mgpu_alloc_vram(g, bytes, KFD_ALLOC_VRAM_EXEC);
+        if (!c) { *why = "code allocation failed"; return -3; }
+        memset(c, 0, bytes);
+        for (uint32_t i = 0; i < e->code_copies; ++i) memcpy(c + i * stride, b, n);
+        ek->code[g] = c;
+    }
+    ek->code_stride = stride;
+    e->code_bytes += bytes;
+    return 0;
+}
+
 /* one extra K_MOE_GU_SH build (BN96 or mid): its own LDS, the same kernargs */
 static int load_gu(Dsv41Engine *e, const char *const *dirs, const char *name, const char *missing, uint32_t want_lds,
                    Dsv41EngineKernel *ek, const char **why) {
@@ -164,16 +193,9 @@ static int load_gu(Dsv41Engine *e, const char *const *dirs, const char *name, co
     }
     ek->lds = lds;
     ek->karg = karg;
-    const size_t csz = (n + 8191) & ~(size_t)4095;
-    for (int g = 0; g < e->n_gpu; ++g) {
-        uint8_t *c = kfd_mgpu_alloc_vram(g, csz, KFD_ALLOC_VRAM_EXEC);
-        if (!c) { free(b); *why = "code allocation failed"; return -3; }
-        memset(c, 0, csz);
-        memcpy(c, b, n);
-        ek->code[g] = c;
-    }
+    const int rc = upload_code(e, ek, b, n, why);
     free(b);
-    return 0;
+    return rc;
 }
 
 static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **why) {
@@ -490,15 +512,9 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         ek->lds = lds;
         ek->karg = karg;
-        const size_t csz = (n + 8191) & ~(size_t)4095;
-        for (int g = 0; g < e->n_gpu; ++g) {
-            uint8_t *c = kfd_mgpu_alloc_vram(g, csz, KFD_ALLOC_VRAM_EXEC);
-            if (!c) { free(b); *why = "code allocation failed"; return -3; }
-            memset(c, 0, csz);
-            memcpy(c, b, n);
-            ek->code[g] = c;
-        }
+        const int rc = upload_code(e, ek, b, n, why);
         free(b);
+        if (rc) return rc;
     }
     if (g_gu_bn96) {
         const int rc = load_gu(e, dirs, "k_dsv41_moe_gu_m16_bn96_k8.bin", "missing k_dsv41_moe_gu_m16_bn96_k8.bin", PL_GU_BN96_LDS, &e->kern_gu_bn96, why);
@@ -536,6 +552,8 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
     if (!e || !blob_dirs) { *why = "null argument"; return -1; }
     memset(e, 0, sizeof *e);
     if (n_gpu != EN_RANKS && n_gpu != 1) { *why = "n_gpu must be 4 (TP4) or 1 (4 virtual ranks)"; return -1; }
+    e->code_copies = g_code_copies;
+    for (unsigned i = 0; i < PL_LAYERS + 4; ++i) e->code_slot[i] = (uint8_t)(i % e->code_copies);
     if (en_lp_config(e, getenv("DSV41_LAMPORT_OVERLAP"), n_gpu, allow_missing, why)) return -1;
     if (e->lamport_mask)
         fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8 / tg4c)\n", e->lamport_mask);
@@ -915,6 +933,13 @@ static int kargs_rank(Dsv41Engine *e, int r, int same_tmpl, EnRankJob *j) {
     return j->rc = 0;
 }
 
+/* Target prologue and epilogue use layer 40. Draft uses 40..43.
+ * Keep the modulo rule for any extended caller-supplied plan as well. */
+static inline size_t code_offset(const Dsv41Engine *e, const Dsv41EngineKernel *k, const Dsv41Launch *l) {
+    if (e->code_copies <= 1) return 0;
+    return k->code_stride * (l->layer < PL_LAYERS + 4 ? e->code_slot[l->layer] : l->layer % e->code_copies);
+}
+
 /* rank r's packets in plan order on its own GPU's queue (TP4: one rank per GPU), with the per-launch
  * barrier decisions of e->enq_bar (0 skip, 1 barrier, 2 no barrier, 3 Lamport with both fences). kfd_mgpu keeps all enqueue state
  * per GPU (GpuCtx, descriptor cache slice gpu << 10), so the 4 GPUs can be filled in parallel. */
@@ -931,10 +956,11 @@ static void enqueue_rank(Dsv41Engine *e, int r, uint32_t first, uint32_t last, E
         void *ka = e->kargs[r] + e->off[r][i];
         if (!k->code[gpu]) { j->skip++; continue; }
         const uint32_t blk = l->block | (l->cluster > 1 ? (uint32_t)l->cluster << 16 : 0u);   /* runtime: bits 16..23 */
-        if (first_pkt) kfd_mgpu_enqueue_sys(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
-        else if (e->enq_bar[i] == 1) kfd_mgpu_enqueue(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
-        else if (e->enq_bar[i] == 3) kfd_mgpu_enqueue_lamport(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
-        else kfd_mgpu_enqueue_nobar(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
+        void *code = (uint8_t *)k->code[gpu] + code_offset(e, k, l);
+        if (first_pkt) kfd_mgpu_enqueue_sys(gpu, code, ka, g * l->block, blk, k->lds);
+        else if (e->enq_bar[i] == 1) kfd_mgpu_enqueue(gpu, code, ka, g * l->block, blk, k->lds);
+        else if (e->enq_bar[i] == 3) kfd_mgpu_enqueue_lamport(gpu, code, ka, g * l->block, blk, k->lds);
+        else kfd_mgpu_enqueue_nobar(gpu, code, ka, g * l->block, blk, k->lds);
         first_pkt = 0;
         j->enq++;
     }
@@ -1160,16 +1186,18 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
         const int lp = lp_mask && !first_pkt[0] && en_lp_at(P0, e->grid[0], i, first, lp_mask);
         const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || first_pkt[0]);
         bars += bar;
+        const size_t off = code_offset(e, k, l);
         for (int r = 0; r < e->n_rank; ++r) {
             const uint32_t g = e->grid[r][i];
             const int gpu = dsv41_engine_gpu(e, r);
             void *ka = e->kargs[r] + e->off[r][i];
             if (!k->code[gpu]) { ++skip; continue; }   /* fake-kfd tests only (GPU mode refused it above) */
             const uint32_t blk = l->block | (l->cluster > 1 ? (uint32_t)l->cluster << 16 : 0u);
-            if (first_pkt[gpu]) kfd_mgpu_enqueue_sys(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
-            else if (bar) kfd_mgpu_enqueue(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
-            else if (lp) kfd_mgpu_enqueue_lamport(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
-            else kfd_mgpu_enqueue_nobar(gpu, k->code[gpu], ka, g * l->block, blk, k->lds);
+            void *code = (uint8_t *)k->code[gpu] + off;
+            if (first_pkt[gpu]) kfd_mgpu_enqueue_sys(gpu, code, ka, g * l->block, blk, k->lds);
+            else if (bar) kfd_mgpu_enqueue(gpu, code, ka, g * l->block, blk, k->lds);
+            else if (lp) kfd_mgpu_enqueue_lamport(gpu, code, ka, g * l->block, blk, k->lds);
+            else kfd_mgpu_enqueue_nobar(gpu, code, ka, g * l->block, blk, k->lds);
             first_pkt[gpu] = 0;
             ++enq;
         }

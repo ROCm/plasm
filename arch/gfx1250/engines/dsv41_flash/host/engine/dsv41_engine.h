@@ -24,6 +24,7 @@
 typedef struct {
     uint32_t lds, karg;           /* from the blob header */
     void    *code[EN_RANKS];      /* code object copy on every GPU (index = gpu) */
+    size_t   code_stride;         /* bytes per image including padding and guard */
 } Dsv41EngineKernel;
 
 /* Optional caller-owned, zero-initialized CPU staging. Only the launch
@@ -62,6 +63,9 @@ typedef struct {
                                      launch-major order, so every push lands before its seam;
                                      layer ranges only: a whole step exceeds half the AQL ring) */
     uint32_t   max_m, flags, max_pos;
+    uint32_t   code_copies;       /* images per kernel on each GPU, fixed at init */
+    uint8_t    code_slot[PL_LAYERS + 4];  /* layer modulo code_copies, including draft and head */
+    size_t     code_bytes;        /* total executable allocation per GPU for plan kernels */
     int        allow_missing;     /* CPU tests only: skip hooks and unbuilt launches instead of failing */
     int        overlap;           /* TP4 only, off by default until validated on GPU: a launch with no
                                      hazard against the launches since the last barrier is enqueued
@@ -154,6 +158,8 @@ void dsv41_engine_use_gu_tile(int on);
 void dsv41_engine_use_gu_bn96(int on);
 void dsv41_engine_use_gu_mid(int on);
 void dsv41_engine_use_dn_tile(int on);
+/* Parse DSV41_CODE_COPIES before init. Unset or empty gives one copy. */
+int dsv41_engine_use_code_copies(const char *value);
 /* Parse DSV41_SELECT_PACK before init. Unset, empty or 0 uses the standard selector. */
 int dsv41_engine_use_select_pack(const char *value);
 /* rows up to which K_MOE_DN_SH runs the deep build (more registers, fewer waves per CU); above: the normal tiled build */

@@ -715,6 +715,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: routed DN M > %u runs k_dsv41_moe_dn_w4a8_k640_big_tile.bin (block %u, LDS %u)\n",
                 (unsigned)PL_MAX_M, PL_DN_BIG_BLOCK, PL_DN_BIG_LDS);
     }
+    if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) {
+        fprintf(stderr, "server: DSV41_CODE_COPIES needs 1..%u\n", (unsigned)PL_LAYERS); return 2;
+    }
     const char *select_pack = getenv("DSV41_SELECT_PACK");
     if (dsv41_engine_use_select_pack(select_pack)) {
         fprintf(stderr, "server: DSV41_SELECT_PACK must be 0 or 1\n"); return 2;
@@ -852,6 +855,9 @@ int main(int argc, char **argv) {
     if (dsv41_engine_init(&e, EN_RANKS, big ? big : PL_MAX_M, flags, max_pos, dirs, allow_missing, &why)) {
         fprintf(stderr, "server: engine init: %s\n", why); return 1;
     }
+    if (e.code_copies > 1)
+        fprintf(stderr, "server: %u code copies by layer, %zu bytes per GPU (+%zu)\n",
+                e.code_copies, e.code_bytes, e.code_bytes - e.code_bytes / e.code_copies);
     if (dsv41_attn_inv_enabled() && (!e.kern[K_ATTN_INV].code[0] ||
         (dsv41_kv4() && !e.kern_kv4[K_ATTN_INV].code[0]))) {
         fprintf(stderr, "missing selected H16 fused attention blob\n"); return 2;

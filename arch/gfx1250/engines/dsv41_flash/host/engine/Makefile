@@ -20,7 +20,7 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
+test: test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
 	$(MAKE) test_engine_tg4c test_engine_wide test_tg4c_oldrt test_router_tdm test_router_private
 	./test_router_private ok $(BLOBS)
 	./test_router_private nofast $(BLOBS)
@@ -50,6 +50,7 @@ test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512
 	  cp ../../hc/hc_build/$$file "$$tmp/"; printf 'x' >> "$$tmp/$$file"; $$prog "$$tmp" $(NOHC); \
 	  cp ../../hc/hc_build/$$file "$$tmp/"; \
 	done
+	set -e; for n in 1 3 4 40; do ./test_code_copies $$n $(BLOBS); done
 	./test_lamport
 	./test_text_window
 	./test_engine $(BLOBS)
@@ -86,6 +87,7 @@ test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512
 	./test_engine_text $(LUT) $(BLOBS)
 	ENGINE_THREADS=1 ./test_engine_text $(LUT) $(BLOBS)
 	ENGINE_READBACK=1 ENGINE_THREADS=1 ./test_engine_text $(LUT) $(BLOBS)
+	DSV41_CODE_COPIES=4 ENGINE_READBACK=1 ENGINE_THREADS=1 ./test_engine_text $(LUT) $(BLOBS)
 	rc=0; ENGINE_READBACK=1 RB_MUTATE=1 ./test_engine_text $(LUT) $(BLOBS) > rb_mutate.log 2>&1 || rc=$$?; test "$$rc" -eq 1
 	grep -q "^ENGINE_TEXT_FAIL (" rb_mutate.log && echo "mutation readback copies not run: caught PASS"
 	./test_engine_l0_dry $(FIX) $(BLOBS) --dry
@@ -130,6 +132,9 @@ $(PLAN)/plan_all.o:
 
 ../smoke/kfd_mgpu.o:
 	$(MAKE) -C ../smoke kfd_mgpu.o
+
+test_code_copies: test_code_copies.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -o $@ test_code_copies.c fake_kfd.c $(OBJS) -lm -lpthread
 
 test_lamport: test_lamport.c fake_kfd.c fake_kfd.h $(ENGINE)
 	$(CC) $(CFLAGS) -o $@ test_lamport.c fake_kfd.c $(OBJS) -lm -lpthread

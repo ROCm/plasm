@@ -147,7 +147,9 @@ static int step(U n, U seed, U width, U it, int bad_rank, int expect_ok) {
             while (q < fake_n && fake_log[q].gpu != r) ++q;
             if (q >= fake_n) { bad = 1; break; }
             const FakeEnq *z = &fake_log[q++];
-            bad |= z->karg != e.kargs[r] + e.off[r][i] || z->grid_x != e.grid[r][i] * l->block || z->desc != e.kern[l->kernel].code[r] ||
+            const Dsv41EngineKernel *k = &e.kern[l->kernel];
+            const uint8_t *code = (const uint8_t *)k->code[r] + (l->layer % e.code_copies) * k->code_stride;
+            bad |= z->karg != e.kargs[r] + e.off[r][i] || z->grid_x != e.grid[r][i] * l->block || z->desc != code ||
                    (first ? z->sys != 1 : e.overlap ? z->sys == 1 : z->sys != 0);
             first = 0; ++nq;
         }
@@ -224,6 +226,7 @@ int main(int argc, char **argv) {
     if (!f || fread(lut, sizeof lut, 1, f) != 1) { printf("no LUT\nENGINE_TEXT_FAIL\n"); return 1; }
     fclose(f);
     const char *why = "";
+    if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) return 2;
     if (dsv41_engine_init(&e, EN_RANKS, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_SEED_HEAD, 4096, (const char *const *)argv + 2, 1, &why)) {
         printf("init: %s\nENGINE_TEXT_FAIL\n", why); return 1;
     }

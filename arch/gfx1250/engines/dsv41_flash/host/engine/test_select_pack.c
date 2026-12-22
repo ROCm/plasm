@@ -13,6 +13,7 @@ static void put(const char *path, const uint8_t *p, size_t n) {
 static void check(const char *value, const uint8_t *expected, size_t n, const char *failure) {
     static Dsv41Engine e;
     memset(&e, 0, sizeof e);
+    e.code_copies = 1;   /* set by dsv41_engine_init, which this test skips */
     e.n_rank = e.n_gpu = EN_RANKS;
     assert(!dsv41_engine_use_select_pack(value));
     const char *why = "";

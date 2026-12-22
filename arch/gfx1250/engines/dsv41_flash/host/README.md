@@ -47,6 +47,13 @@ Opt-in environment variables:
   `make blobs` assembles the checked-in image. To regenerate from source, run
   `sh gemm_src/build_tdm_wq_b.sh OUT` and compare with `gemm_build/k_dsv41_gemm_tdm_wq_b.bin`.
   Update the image size and FNV-1a in `engine/dsv41_engine.c` on a reviewed rebuild.
+- `DSV41_CODE_COPIES=n` accepts 1 through 40. The default is 1. Try 4 to test instruction fetch
+  on repeated layers. Each GPU holds n identical images of every loaded plan kernel, including
+  optional variants. Each image includes its descriptor, page padding and a zeroed 4 KiB guard.
+  Both enqueue paths use the plan layer modulo n. Target prologue and epilogue use layer 40.
+  Draft layers use 40 through 42 and their final launches use 43. Readback and offload stay single-copy.
+  With multiple copies the startup log reports executable bytes per GPU including padding and guards.
+  Compare whole steps across batch sizes, including host enqueue time, before changing the default.
 - `DSV41_SEAM_TG1=1` and `DSV41_SEAM_TG2=1`: small-M seam builds, from `../hc`.
 - `DSV41_SEAM_TG1_V2=1`: the tg1 clusters run the second-flow build. Needs `DSV41_SEAM_TG1=1`, `DSV41_SEAM_PUSH=1` and
   `DSV41_SEAM_CLUSTER=1`. Default off. With it, `DSV41_SEAM_TG1_MAX` accepts 16..96 instead of 16..64.
