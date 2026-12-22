@@ -383,6 +383,7 @@ def arrive(P):
     br(f"R4_S_CBRANCH_SCC1 .{P}_last")
     lit(S_CNT, POLLS)
     label(f".{P}_poll")
+    e(VA)                                     # the load writes what the last v_readfirstlane reads
     e(f"    G1250_GLOBAL_LOAD_B32 {V_T + 2}, {V_Z}, {S_ST}, 0, M_SCOPE_DEV")
     e("    R4_S_WAIT_LOADCNT 0")
     e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 2}")
@@ -432,6 +433,7 @@ def takeover(P, rows):
     e("    R4_S_WAIT_STORECNT 0")
     e("    R4_S_ENDPGM")
     label(f".{P}_take")
+    e(VA)                                     # the next loads write what the last sums read
     e(VS)
     e(f"    dd 0x{0xBE800900 | (S_ROW << 16) | S_TODO:08x}   ; s_ctz_i32_b64")
     e(f"    dd 0x{0xBE801100 | (S_TODO << 16) | S_ROW:08x}   ; s_bitset0_b64")
@@ -503,8 +505,11 @@ def emit_size(nrb):
             e(f"    G1250_S_CSELECT_B32 {S_SLOT}, R_IMM(0), {S_SLOT}")
         e(VA)
 
-    def loads(p, kh):
+    def loads(p, kh, busy=False):
+        """busy: the last two instructions, both matrix multiplies, read WBUF[kh] + 8 b: wait for them before writing it"""
         for b in range(2):
+            if busy:
+                e(f"    G1250_S_WAIT_ALU 0x{1 - b}f9f")
             for q in range(2):
                 dsl(WBUF[kh] + 8 * b + 4 * q, V_AW[p], b * 16 * STR + kh * 64 + 16 * q, ("w", kh, b, q))
         for r in range(nrb):
@@ -537,7 +542,7 @@ def emit_size(nrb):
         addr(p ^ 1)
         loads(p ^ 1, 0)
         mul(1)
-        loads(p ^ 1, 1)
+        loads(p ^ 1, 1, busy=True)
 
     def start(x):
         DS.q = []
