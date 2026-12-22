@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_qwen4.inc - Zero-Linux Bare-Metal Qwen4-35B-A3B Engine
 ;

@@ -1,6 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; drivers/amd_gfx12/amd_hotswap.inc - bare-metal live kernel hot-swap (gfx1201)
-;
 ; Pure x86-64 NASM, no OS. Plugs the direct MEC queue of amd_m2.inc into the
 ; hot-swap core (hotswap/hotswap_core.asm, built flat into this image) and runs
 ; the shared end-to-end sequence of hotswap/tests/hs_e2e.inc right after the M2

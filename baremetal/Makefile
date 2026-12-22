@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # ============================================================================
 # baremetal/Makefile - Plasm (pl.asm) Bare-Metal AMD RDNA4 (gfx1201) UEFI Build
 # ============================================================================

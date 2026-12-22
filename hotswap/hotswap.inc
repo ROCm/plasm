@@ -1,6 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; hotswap/hotswap.inc - live kernel hot-swap: slot table, epochs, backend contract
-;
 ; Pure x86-64 NASM, no libc, no C. The same core (hotswap/hotswap_core.asm) runs
 ; in the zero-libc Linux /dev/kfd engines and in the bare-metal UEFI image; a
 ; runtime plugs in through a backend descriptor (HSB_*): six operations plus two

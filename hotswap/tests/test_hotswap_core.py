@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only unit test of the hot-swap core (hotswap/hotswap_core.asm).
 
 Links the core with a mock backend (hs_mock.asm) into a shared object and drives it with

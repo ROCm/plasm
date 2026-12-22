@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; qwen4-dflash2/bench_dflash2.asm - Zero-Libc gfx1201 DFlash2 Validator & Benchmark
 ;

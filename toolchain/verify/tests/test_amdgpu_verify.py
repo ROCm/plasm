@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Tests of toolchain/verify/amdgpu.py: raw words and a missing s_endpgm fail on every architecture.
 
 CPU-only; needs llvm-objdump (LLVM=<dir>, default /opt/rocm/llvm/bin). With NASM available it also

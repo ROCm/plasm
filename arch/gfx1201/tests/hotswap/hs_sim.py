@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """hs_sim.py - run the gfx1201 hot-swap host code without a GPU, against a device model.
 
 The shared object under test is the real pure-NASM host (kfd.asm, kfd_hotswap.asm,

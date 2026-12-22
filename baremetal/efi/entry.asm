@@ -1,3 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+; See LICENSE in the repository root.
+
 ; ============================================================================
 ; baremetal/efi/entry.asm - Plasm (pl.asm) Clean-Room AMD-Only UEFI Entry Point
 ;

@@ -1,3 +1,5 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
 // ============================================================================
 // arch/gfx1201/tests/hotswap/k_hs_gen2.s - hot-swap test kernel, generation 2
 //

@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/tests/hotswap/kfd_hotswap_test.asm - live kernel hot-swap on an R9700
 ;

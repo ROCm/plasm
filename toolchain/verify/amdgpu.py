@@ -1,4 +1,8 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+# See LICENSE in the repository root.
+
 """amdgpu.py - RDNA2 (gfx1030), RDNA4 (gfx1201) & CDNA/GFX1250 machine-code verifier.
 
 Wraps raw assembled AMDGPU code bytes (or extracts a symbol from an ELF .o)

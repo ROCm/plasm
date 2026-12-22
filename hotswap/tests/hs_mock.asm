@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; hotswap/tests/hs_mock.asm - CPU-only test fixture for hotswap/hotswap_core.asm
 ;

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx12_model.py - a pessimistic CPU model of a gfx1201 compute queue, for tests without a GPU.
 
 It executes the PM4 stream a host driver queues (SET_SH_REG, ACQUIRE_MEM, DISPATCH_DIRECT,

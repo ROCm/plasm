@@ -1,6 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; hotswap/hotswap_core.asm - live kernel hot-swap core (pure x86-64 NASM)
-;
 ; Target- and runtime-agnostic: validates kernel bundles, owns the slot registry,
 ; the staging cells and the epoch tables, and publishes a swap with one atomic
 ; 64-bit store. Everything device-specific goes through the backend descriptor
@@ -33,7 +34,6 @@
 ; `receipt` are host memory that does not change during the call. Threads: one control
 ; thread, any number of dispatch threads (hs_enqueue, hs_sync); the admission gate is
 ; described in docs/HOTSWAP.md, "Dispatch admission and reclamation".
-;
 ; Test builds only (never in an engine or in the UEFI image):
 ;   -DHS_TEST_HOOKS     calls [hs_test_hook](edi = HS_TP_*, rsi = ctx) at the marked points
 ;   -DHS_TEST_UNGATED   removes the admission gate, to show what the concurrency tests detect

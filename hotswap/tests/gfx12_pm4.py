@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx12_pm4.py - the gfx12 PM4 packet fields the hot-swap backends emit, as the Linux driver defines them.
 
 Reference, transcribed field by field (Linux drivers/gpu/drm/amd/amdgpu):

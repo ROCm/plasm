@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; hotswap/tests/hs_e2e.inc - end-to-end live hot-swap test body (pure x86-64 NASM)
 ; One test sequence for every runtime: it is %included by the Linux /dev/kfd test
@@ -20,7 +22,6 @@
 ;      are reused with other code after one lap), commits, dispatches, verifies
 ; Every dispatch uses a new `base`, a poisoned output buffer and canaries on both
 ; sides, so stale output, a missed dispatch or an out-of-bounds write cannot pass.
-;
 ; The including file provides (SysV x86-64, preserving rbx, rbp, r12..r15):
 ;   ht_puts(rdi=zstr), ht_puthex(rdi=value), ht_putdec(rdi=value)   console output
 ;   ht_now_ns() -> rax                                                monotonic nanoseconds
@@ -32,7 +33,6 @@
 ;   HT_BSS in its zero-initialised data, and ht_kernarg_cpu/gpu and ht_out_cpu/gpu set
 ;   to GPU-writable memory: 64 bytes of kernarg, HT_OUT_BYTES of output.
 ; Every call into the core is made with a 16-byte aligned stack (SysV x86-64).
-;
 ; Entry: ht_run(edi=placement, esi=swap-loop iterations) -> eax = failed checks,
 ;        -1 when the placement does not exist on this machine (nothing ran).
 ; A fence that times out, or a ring that is not consumed, ends the run of the placement

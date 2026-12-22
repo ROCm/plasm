@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/tests/hotswap/kfd_sim_glue.asm - system-call hook for the CPU-only test
 ;

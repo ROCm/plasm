@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only test of the bare-metal live hot-swap path (drivers/amd_gfx12/amd_hotswap.inc).
 
 Assembles tests/hotswap_host.asm, which %includes the real bare-metal sources of

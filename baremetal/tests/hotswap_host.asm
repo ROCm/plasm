@@ -1,6 +1,7 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; baremetal/tests/hotswap_host.asm - host the bare-metal hot-swap path in a Linux process
-;
 ; CPU-only test fixture for test_hotswap_bm.py. It %includes the real bare-metal
 ; sources (amd_gpuvm.asm, amd_m2.inc, amd_hotswap.inc with the flat hot-swap core
 ; and hs_e2e.inc), exactly as BOOTX64_HOTSWAP.EFI does, and replaces only what
@@ -12,7 +13,6 @@
 ; bm_test_main() runs amd_m2_init: MEC/HQD bring-up, the M2 self tests, GPUVM setup
 ; and then amd_hotswap_run. Returns the number of failed hot-swap checks (0 = pass,
 ; -2 = the hot-swap test never ran).
-;
 ; For the ring tests, after bm_test_main:
 ;   bm_ring_flood(edi=packets, esi=kick every n, 0 = never) -> eax = packets appended
 ;       appends numbered WRITE_DATA packets of varying length through amd_m2_ring_append,

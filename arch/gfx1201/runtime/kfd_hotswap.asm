@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; arch/gfx1201/runtime/kfd_hotswap.asm - Linux /dev/kfd backend of the hot-swap core
 ;

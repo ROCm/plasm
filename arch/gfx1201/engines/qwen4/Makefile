@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 ROOT := ../../../..
 Q4CTX := $(ROOT)/arch/gfx1151/engines/qwen4ctx
 BUILD := build

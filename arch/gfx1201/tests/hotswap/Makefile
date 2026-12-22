@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1201/tests/hotswap/Makefile - live kernel hot-swap test for the R9700 (gfx1201)
 #
 #   make            assemble the four AMDGPU kernels, pack them as sealed kernel bundles (each with the

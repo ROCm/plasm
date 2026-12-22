@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Tests of toolchain/verify/kbundle.py: target table, packing, the static gate, the sealed image.
 
 CPU-only; needs llvm-mc, llvm-objdump and llc (LLVM=<dir>, default /opt/rocm/llvm/bin).

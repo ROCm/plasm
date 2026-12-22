@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """kbundle.py - build, statically check and seal Plasm kernel bundles (all eight GPU targets).
 
 A kernel bundle is one immutable, self-describing code object (layout: hotswap/kbundle.inc):
