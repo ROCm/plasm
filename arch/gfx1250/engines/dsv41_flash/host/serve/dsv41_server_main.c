@@ -478,7 +478,7 @@ int main(int argc, char **argv) {
     const char *tdm_env = getenv("DSV41_GEMM_TDM");   /* one mask: loads the n32k4 weight scales and selects the kernels */
     if (tdm_env && *tdm_env && strcmp(tdm_env, "0")) {
         char *end = NULL;
-        const unsigned long v = strtoul(tdm_env, &end, 0);
+        const unsigned long v = strtoul(tdm_env, &end, 10);
         if (strspn(tdm_env, "0123456789") != strlen(tdm_env) || *end || v == 0 || v > WS_N32K4_MASK) {
             fprintf(stderr, "server: invalid DSV41_GEMM_TDM (want 2 = WQ_B, 8 = WO_B or 10 = both)\n"); return 2;
         }
