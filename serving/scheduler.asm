@@ -63,6 +63,13 @@ global radix_swa_cuts, radix_swa_cut_pages
 radix_swa_cuts:      dq 0           ; prefix hits shortened by radix_match_prefix_swa
 radix_swa_cut_pages: dq 0           ; pages dropped by those cuts
 align 4
+global sched_prefill_short
+sched_prefill_short: dd 0               ; 0 = slot order. Else prefill rows go to the smallest key first: remaining rows
+                                        ; minus this value x steps since admission (so a long prompt is not starved),
+                                        ; ties to the lower slot. Only with sched_batch_prefill 0.
+align 8
+sched_short_seen: times (SCHED_MAX_REQS + 63) / 64 dq 0   ; slots tried in the current batch
+align 4
 global sched_decode_cap, sched_mixed_budget
 sched_mixed_budget: dd 0                ; batch rows while any request decodes (0 = token_budget): caps the
                                         ; prefill added to an iteration with decode, to bound TPOT
@@ -1258,6 +1265,17 @@ sched_build_batch_rr:
     cmp     dword [rsp + 0x08], 0
     jne     .pref_loop
 %endif
+%ifndef CB_H1
+    cmp     dword [sched_prefill_short], 0
+    je      .short_ready
+    cmp     dword [sched_batch_prefill], 0
+    jne     .short_ready
+    lea     rdi, [sched_short_seen]         ; slots already tried in this batch
+    mov     ecx, (SCHED_MAX_REQS + 63) / 64
+    xor     eax, eax
+    rep     stosq
+.short_ready:
+%endif
     cmp     dword [sched_batch_prefill], 2
     jne     .pref_loop
     cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
@@ -1366,6 +1384,44 @@ sched_build_batch_rr:
     je      .finalize
     bts     qword [rsp + 0x10], rbx
 .h1_selected:
+%else
+    cmp     dword [sched_prefill_short], 0
+    je      .short_selected
+    cmp     dword [sched_batch_prefill], 0
+    jne     .short_selected
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    mov     ebx, -1
+    mov     r10, 0x7fffffffffffffff         ; best key (signed)
+.short_scan:
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jae     .short_done
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .short_next
+    bt      [sched_short_seen], r9
+    jc      .short_next
+    mov     r11d, [r8 + SchedReq.prompt_len]
+    add     r11d, [r8 + SchedReq.gen_toks]
+    sub     r11d, [r8 + SchedReq.prefill_done]
+    jbe     .short_next
+    mov     rax, [r12 + Scheduler.step_counter]
+    sub     rax, [r8 + SchedReq.admit_step]
+    mov     edx, [sched_prefill_short]
+    imul    rax, rdx
+    sub     r11, rax                        ; remaining rows - age
+    cmp     r11, r10
+    jge     .short_next
+    mov     r10, r11
+    mov     ebx, r9d
+.short_next:
+    add     r8, SchedReq_size
+    inc     r9d
+    jmp     .short_scan
+.short_done:
+    cmp     ebx, -1
+    je      .finalize
+    bts     [sched_short_seen], rbx
+.short_selected:
 %endif
     cmp     ebx, [r12 + Scheduler.max_reqs]
     jae     .finalize

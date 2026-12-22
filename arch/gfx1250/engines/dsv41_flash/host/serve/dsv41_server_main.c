@@ -202,7 +202,7 @@ static uint32_t pages_for(uint64_t tokens) { return (uint32_t)((tokens + SV_PAGE
 
 /* Keep all submitted requests in the scheduler, with a separate FIFO
  * limit on active prefill and decode sequences. Zero leaves it uncapped. */
-extern uint32_t sched_max_run, sched_batch_prefill;
+extern uint32_t sched_max_run, sched_batch_prefill, sched_prefill_short;
 
 int main(int argc, char **argv) {
     const char *model_dir = NULL, *lut_path = NULL;
@@ -288,6 +288,15 @@ int main(int argc, char **argv) {
     if (sched_max_run > max_reqs) {
         fprintf(stderr, "server: --max-running exceeds --max-reqs\n");
         return 2;
+    }
+    const char *short_env = getenv("DSV41_PREFILL_SHORT");
+    if (short_env && strcmp(short_env, "0")) {
+        char *end;
+        const unsigned long v = strtoul(short_env, &end, 10);
+        if (*short_env < '1' || *short_env > '9' || *end || v > 1024) { fprintf(stderr, "server: DSV41_PREFILL_SHORT=%s: want 0..1024 rows per step\n", short_env); return 2; }
+        if (sched_batch_prefill) { fprintf(stderr, "server: DSV41_PREFILL_SHORT conflicts with --batch-prefill and --burst-prefill\n"); return 2; }
+        sched_prefill_short = (uint32_t)v;
+        fprintf(stderr, "server: prefill serves the shortest remaining prompt first, %lu rows of credit per step waited\n", v);
     }
     /* DSV41_WIDE_DECODE=runs: verify steps of up to that many requests (17..DSV41_DRAFT_MAX, phase-2 build).
      * Unset, 0 or 16: steps of <= 16 requests and <= 96 rows. */
