@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "dsv41_conf_sched.h"
 #include "dsv41_serve.h"
+#include "dsv41_rows.h"   /* DSV41_DRAFT_MAX, DSV41_DRAFT_VERIFY_M */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +28,7 @@ _Static_assert(__builtin_offsetof(SvSchedReq, draft_toks) == 0x50, "SchedReq.dra
 
 extern uint32_t sched_fast_radix, sched_swa_trim_keep, sched_swa_pressure;
 
-static uint32_t g_big, g_big_mixed, g_plain;
+static uint32_t g_big, g_big_mixed, g_plain, g_vruns = 16;
 /* DSpark confidence-scheduled verify widths (off unless dsv41_serve_conf_sched): SPS(B) table of the model */
 static int g_conf, g_conf_has_t, g_conf_lone = 1;
 static float g_conf_sps[CS_SPS_N], g_conf_t[CS_GAMMA];
@@ -45,6 +46,11 @@ void dsv41_serve_conf_lone(uint32_t on) { g_conf_lone = !!on; }
 void dsv41_serve_big(uint32_t rows) { g_big = rows; }
 void dsv41_serve_plain(uint32_t on) { g_plain = !!on; }
 void dsv41_serve_big_mixed(uint32_t rows) { g_big_mixed = rows; }
+int dsv41_serve_wide_decode(uint32_t runs) {
+    if (runs < 16 || runs > DSV41_DRAFT_MAX) return -1;
+    g_vruns = runs;
+    return 0;
+}
 extern uint32_t sched_decode_cap, sched_mixed_budget;
 
 int dsv41_serve_init(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const Dsv41TextConfig *cfg,
@@ -73,8 +79,11 @@ int dsv41_serve_init2(Dsv41Serve *s, Dsv41Engine *e, Dsv41EngineText *x, const D
     if (g_big_mixed && (!s->big || g_big_mixed < SV_BUDGET || g_big_mixed > s->big)) {
         *why = "big mixed rows need big steps and SV_BUDGET <= rows <= the big step rows"; return -1;
     }
-    /* DSpark decode keeps the verify step size: SV_BUDGET today, DSV41_DRAFT_VERIFY_M with the phase-2 kernels */
-    sched_decode_cap = s->big && !s->plain ? (DSV41_DRAFT_VERIFY_M < s->big ? DSV41_DRAFT_VERIFY_M : s->big) : 0;
+    /* DSpark decode keeps the verify step size: 16 runs / SV_BUDGET rows, or the wide decode limits */
+    s->vruns = g_vruns;
+    s->vrows = g_vruns <= 16 ? SV_BUDGET : 6 * g_vruns < DSV41_DRAFT_VERIFY_M ? 6 * g_vruns : DSV41_DRAFT_VERIFY_M;
+    if (s->vruns > 16 && (!s->big || s->plain)) { *why = "wide decode steps need big steps and DSpark"; return -1; }
+    sched_decode_cap = s->big && !s->plain ? (s->vrows < s->big ? s->vrows : s->big) : 0;
     sched_mixed_budget = g_big_mixed;           /* decode rows + prefill rows of an iteration with decode */
     s->e = e; s->x = x; s->cfg = *cfg; s->eos = eos;
     const char *rr = getenv("DSV41_DECODE_RR");
@@ -403,7 +412,8 @@ int dsv41_serve_iteration(Dsv41Serve *s, const char **why) {
         s->ns_batch += now_ns() - tb;
         for (uint32_t g = 0; g < nb; ) {
             uint32_t k = 0, m = 0;
-            while (g + k < nb && k < 16 && m + big[g + k].rows <= s->big) m += big[g + k++].rows;
+            /* no logits, so the seed head's 16 run ends do not bound these: as many runs as a verify group */
+            while (g + k < nb && k < s->vruns && m + big[g + k].rows <= s->big) m += big[g + k++].rows;
             if (!k) { *why = "big prefill chunk above the big step"; return -1; }
             const int rc = run_group(s, big + g, k, 0, why);
             if (rc < 0) return rc;
@@ -418,11 +428,11 @@ int dsv41_serve_iteration(Dsv41Serve *s, const char **why) {
     /* Scheduler already capped the sum of all widths at SV_BUDGET (decode at SV_BUDGET with big steps).
      * Only the final group of verifies can have room for seed runs. */
     memcpy(ver + nv, seed, ns * sizeof *seed);
-    /* groups of <= DSV41_DRAFT_MAX runs and <= DSV41_DRAFT_VERIFY_M rows (phase 2; 16 / 96 today, where the
-     * scheduler's row budget makes this the old fixed groups of 16) */
+    /* groups of <= vruns runs and <= vrows rows (16 / 96 without wide decode, where the scheduler's row
+     * budget makes this fixed groups of 16) */
     /* both also fit the engine arena: verify rows <= max_m, draft rows 5B <= max_m */
-    const uint32_t mm = s->e->max_m, vrows = DSV41_DRAFT_VERIFY_M < mm ? DSV41_DRAFT_VERIFY_M : mm,
-                   vruns = DSV41_DRAFT_MAX < mm / 5 ? DSV41_DRAFT_MAX : mm / 5;
+    const uint32_t mm = s->e->max_m, vrows = s->vrows < mm ? s->vrows : mm,
+                   vruns = s->vruns < mm / 5 ? s->vruns : mm / 5;
     for (uint32_t g = 0; g < nn; ) {
         uint32_t k = 0, v = 0, m = 0;
         const uint32_t cap = g < nv ? vruns : 16;   /* seed-only steps: the seed head serves <= 16 run ends */

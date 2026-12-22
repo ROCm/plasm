@@ -90,6 +90,8 @@ typedef struct Dsv41Serve {
      * chunk runs in big mid-prefill steps (no logits, <= big rows, <= 16 runs) except the last row of a
      * prompt-final chunk, which joins the decode rows in the normal step (decode capped at SV_BUDGET) */
     uint32_t  big;
+    /* verify group limits (dsv41_serve_wide_decode before init): 16 runs / SV_BUDGET rows unless raised */
+    uint32_t  vruns, vrows;
     /* plain decode (dsv41_serve_plain before init): no DSpark. Every request runs as seed runs, a decoder as one
      * row (its pending anchor), all in one logits step of <= the budget rows (big rows if set, else SV_BUDGET)
      * and <= DSV41_MAX_RUNS runs. For high concurrency (C512_PLAN.md). */
@@ -114,6 +116,10 @@ void dsv41_serve_big(uint32_t rows);
  * bounds the prefill that a decode step waits for (TPOT). Call before init. */
 void dsv41_serve_big_mixed(uint32_t rows);
 void dsv41_serve_plain(uint32_t on);
+/* wide DSpark decode steps: verify groups of up to `runs` requests and min(6 * runs, DSV41_DRAFT_VERIFY_M)
+ * rows, 16 (default) <= runs <= DSV41_DRAFT_MAX, so above 16 only in the phase-2 build. Mid-prefill groups
+ * hold as many runs. 0 on success, -1 if the build does not support it. Call before init. */
+int dsv41_serve_wide_decode(uint32_t runs);
 /* DSpark confidence-scheduled verify widths (DSpark Algorithm 1) with
  * SPS(B) = 1e6 / (fixed_us + expert_us * distinct_experts(B)); fixed_us <= 0 turns it off. Any time. */
 void dsv41_serve_conf_sched(double fixed_us, double expert_us);

@@ -98,3 +98,34 @@ server-dry-test: dsv41_server_dry
 
 ../offload/seg_copy_cpu.o:
 	$(MAKE) -C ../offload seg_copy_cpu.o
+
+# Wide DSpark decode (DSV41_WIDE_DECODE): the whole host path (plan, draft bind, text, engine, serve) built for
+# up to 170 verify runs / 1024 verify rows per step. The B > 16 kernels are the _big blobs of ../big_build.
+P2 = -DDSV41_DRAFT_MAX=170 -DDSV41_DRAFT_VERIFY_M=1024
+P2_FREE = -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin $(P2) -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR)
+P2_SRC = $(PLAN)/dsv41_step_plan.c $(PLAN)/dsv41_kargs.c $(FLASH_DIR)/dsv41_draft_bind.c $(FLASH_DIR)/dsv41_index.c \
+         $(FLASH_DIR)/dsv41_index_plan.c $(FLASH_DIR)/dsv41_compression.c \
+         $(ENG)/text/dsv41_text.c $(FLASH_DIR)/dsv41_advance.c $(FLASH_DIR)/dsv41_attention_rows.c $(E24B)/dsv41_engram_host.c
+p2/host_objs.o: $(P2_SRC) $(wildcard $(PLAN)/*.inc $(PLAN)/*.h $(FLASH_DIR)/*.h) $(ENG)/text/dsv41_text.h
+	mkdir -p p2
+	for f in $(P2_SRC); do $(CC) $(P2_FREE) -c $$f -o p2/$$(basename $$f .c).o || exit 1; done
+	ld -r $(addprefix p2/,$(notdir $(P2_SRC:.c=.o))) -o $@
+dsv41_server_dry_p2: $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/host_objs.o
+	$(CC) $(SRV_FLAGS) $(P2) -DSV_DRY -o $@ $(SRV_SRC) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o -lstdc++ dsv41_weights.o p2/host_objs.o \
+	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
+# the device server with wide decode available; without DSV41_WIDE_DECODE it groups steps like dsv41_server
+dsv41_server_p2: $(SRV_DEPS) ../smoke/kfd_mgpu.o p2/host_objs.o
+	$(CC) $(SRV_FLAGS) $(P2) -o $@ $(SRV_SRC) ../smoke/kfd_mgpu.o dsv41_weights.o p2/host_objs.o \
+	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
+# mutant: mid-prefill groups back at 16 runs; the c512 test must see more big prefill steps
+p2/dsv41_serve_mut16.c: dsv41_serve.c
+	mkdir -p p2
+	sed 's/k < s->vruns \&\& m + big/k < 16 \&\& m + big/' $< > $@
+	grep -q 'k < 16 && m + big' $@
+p2/dry_p2_mut16: $(SRV_DEPS) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o p2/host_objs.o p2/dsv41_serve_mut16.c
+	$(CC) $(SRV_FLAGS) $(P2) -DSV_DRY -o $@ $(subst dsv41_serve.c,p2/dsv41_serve_mut16.c,$(SRV_SRC)) $(ENG)/fake_kfd.c ../offload/seg_copy_cpu.o -lstdc++ dsv41_weights.o p2/host_objs.o \
+	    $(SCHED_OBJS) http_epoll.o -lm -lpthread
+server-dry-test-p2: dsv41_server_dry_p2
+	bash ./server_dry_p2.sh $(DRY_BLOBS) $(LUT)
+server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16
+	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

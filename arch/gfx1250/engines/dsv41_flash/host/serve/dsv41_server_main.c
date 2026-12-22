@@ -273,8 +273,26 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: --max-running exceeds --max-reqs\n");
         return 2;
     }
-    if (sched_batch_prefill && (!sched_max_run || sched_max_run > 16)) {
-        fprintf(stderr, "server: batch or burst prefill needs --max-running 1..16 for one verify group\n");
+    /* DSV41_WIDE_DECODE=runs: verify steps of up to that many requests (17..DSV41_DRAFT_MAX, phase-2 build).
+     * Unset, 0 or 16: steps of <= 16 requests and <= 96 rows. */
+    uint32_t wide = 16;
+    const char *wide_env = getenv("DSV41_WIDE_DECODE");
+    if (wide_env && *wide_env && strcmp(wide_env, "0")) {
+        char *end;
+        const unsigned long v = strtoul(wide_env, &end, 10);
+        if (*end || v < 16 || v > DSV41_DRAFT_MAX || dsv41_serve_wide_decode((uint32_t)v)) {
+            fprintf(stderr, "server: DSV41_WIDE_DECODE must be 0 or 16..%u in this build\n", (unsigned)DSV41_DRAFT_MAX);
+            return 2;
+        }
+        wide = (uint32_t)v;
+        if (wide > 16 && (!big || plain)) {
+            fprintf(stderr, "server: DSV41_WIDE_DECODE above 16 needs --big-prefill and DSpark decode\n");
+            return 2;
+        }
+        if (wide > 16) fprintf(stderr, "server: verify steps of up to %u requests\n", wide);
+    }
+    if (sched_batch_prefill && (!sched_max_run || sched_max_run > wide)) {
+        fprintf(stderr, "server: batch or burst prefill needs --max-running 1..%u for one verify group\n", wide);
         return 2;
     }
     if (sched_batch_prefill == 2)
