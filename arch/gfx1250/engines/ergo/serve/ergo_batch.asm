@@ -374,7 +374,13 @@ default rel
 %define SWF_P6_WAVES            12
 %define SWF_P4_ROWS             104             ; steps of more rows take _p6 (fewer waves), unless the tiles have 4 rows or less
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
-%define CK_REQUIRED             (CK_SWA_FUSED + 2)      ; ids below: always loaded
+%define CK_SH8                  (CK_SWA_FUSED + 2)      ; kernels/k_cb_sh8_up_ergo, _dn, _conv: token-parallel shared expert in MXFP8
+%define SH8_LDS                 319488
+%define SH8_WG                  256             ; workgroups a 256 rows, of 128 threads
+%define SH8_CODES_B             (8192 * 8192)
+%define SH8_SCALES_B            (8192 * 256)
+%define SH8_CNT_B               (32 * 1024)     ; arrival counters of up, then of down
+%define CK_REQUIRED             (CK_SH8 + 3)    ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -621,6 +627,9 @@ kn_qf_ %+ qf_i: db 'k_cb_qkv_fused_r', '0' + qf_i / 10, '0' + (qf_i - qf_i / 10 
 %endrep
 kn_sf_4: db 'k_cb_attn_swa_fused_p4_ergo.bin',0
 kn_sf_6: db 'k_cb_attn_swa_fused_p6_ergo.bin',0
+kn_sh8_u: db 'k_cb_sh8_up_ergo.bin',0
+kn_sh8_d: db 'k_cb_sh8_dn_ergo.bin',0
+kn_sh8_c: db 'k_cb_sh8_conv_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
 kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
 kn_lm_dense: db 'ergo_dense_lmhead.bin',0
@@ -648,6 +657,7 @@ cb_kname_tbl:
 %assign qf_i qf_i + 1
 %endrep
     dq kn_sf_4, kn_sf_6
+    dq kn_sh8_u, kn_sh8_d, kn_sh8_c
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -704,6 +714,14 @@ ergo_sh_q2:         dd 1                ; 1 (needs the second AQL queue): token-
                                         ;    the router, the expert buckets and the routed experts of queue A
 ergo_shq2_max:      dd 2048             ; ... in steps of up to this many rows (larger ones are no faster)
 cb_shq2_now:        dd 0                ; this step takes that path
+global ergo_sh8
+ergo_sh8:           dd 0                ; 1: at start the whole shared-expert weights of every GPU become MXFP8 in place of BF16, and
+                                        ;    token-parallel steps compute the shared expert in MXFP8 (cb_disp_sh8)
+align 8
+cb_sh8_scale_off:   dq (32 << 20), 0, (96 << 20), (64 << 20)    ; see cb_sh8_init
+m_cb_sh8:           db 'ERGO-CB: token-parallel shared expert in MXFP8',10,0
+m_cb_sh8_oom:       db 'ERGO-CB: no VRAM for --sh8, shared expert stays BF16',10,0
+align 4
 ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/down images (CK_T4_UP_V3 / DN_V3)
 global ergo_moe_df
 ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
@@ -814,6 +832,7 @@ cb_argmax_vals:     resq 1          ; coherent GTT, 2048 f32 per GPU
 cb_argmax_ids:      resq 1          ; coherent GTT, 2048 u32 per GPU
 alignb 64
 cb_kern_va:         resq (CB_MAX_GPUS * CK_COUNT)
+cb_sh8_buf:         resq CB_MAX_GPUS    ; one matrix of MXFP8 weights, then the arrival counters
 cb_p2p_a:           resq CB_MAX_GPUS ; 64 MiB/GPU P2P slab A (BF16 [M, 8192] AR source)
 cb_p2p_b:           resq CB_MAX_GPUS ; 64 MiB/GPU P2P slab B
 cb_lamp_rs:         resq CB_MAX_GPUS ; 192 MiB/GPU P2P 3-slot Lamport RS inbox
@@ -1995,6 +2014,9 @@ muse_cb_init:
     jmp     .gpu_lp
 
 .init_ok:
+    call    cb_sh8_init
+    test    eax, eax
+    js      .fail
     call    cb_kstamp_init          ; no-op unless ergo_kstamp_period > 0
     mov     dword [cb_inited], 1
     lea     rdi, [m_cb_init_ok]
@@ -3594,6 +3616,242 @@ cb_disp_quant_x:
     pop     rbx
     ret
 
+; cb_sh8_init -> eax < 0: GPU failure. --sh8 1: converts the whole shared-expert weights of every MoE layer to MXFP8
+; (k_cb_sh8_conv_ergo), without more memory than one matrix a GPU: every result goes where an earlier source was. The BF16
+; quarter of shared up that .shared_up points to (32 MiB at g * 32 MiB, small steps) stays.
+cb_sh8_init:
+    xor     eax, eax
+%ifdef ERGO_MOE_TEP4
+    cmp     dword [ergo_sh8], 0
+    je      .ret
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    xor     ebx, ebx
+.al:
+    mov     edi, ebx
+    mov     rsi, (SH8_CODES_B + SH8_SCALES_B + 2 * SH8_CNT_B)
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .oom
+    mov     [cb_sh8_buf + rbx*8], rax
+    lea     rdi, [rax + SH8_CODES_B + SH8_SCALES_B]
+    xor     eax, eax
+    mov     ecx, (2 * SH8_CNT_B / 8)
+    rep stosq
+    inc     ebx
+    cmp     ebx, [g_n_gpus]
+    jb      .al
+    xor     ebx, ebx
+.g:
+    mov     r12, [cb_sh8_buf + rbx*8]           ; next target: codes, scales
+    lea     r13, [r12 + SH8_CODES_B]
+    xor     ebp, ebp
+.l:
+    mov     edi, ebx
+    mov     esi, ebp
+    call    ergo_get_layer
+    mov     r14, rax
+    cmp     dword [r14 + ErgoLayer.is_dense], 0
+    jne     .next
+    mov     r15, [r14 + ErgoLayer.shared_dn_full]
+    test    r15, r15
+    jz      .next
+    cmp     qword [r14 + ErgoLayer.shared_up_full], 0
+    je      .next
+    mov     [r14 + ErgoLayer.shared_dn_full], r12
+    mov     [r14 + ErgoLayer.sh8_dn_s], r13
+    call    .conv
+    mov     r12, r15
+    lea     r13, [r15 + SH8_CODES_B]
+    mov     r15, [r14 + ErgoLayer.shared_up_full]
+    mov     [r14 + ErgoLayer.shared_up_full], r12
+    mov     [r14 + ErgoLayer.sh8_up_s], r13
+    call    .conv
+    lea     rax, [cb_sh8_scale_off]
+    mov     r13, [rax + rbx*8]
+    add     r13, r15
+    mov     r12, r15
+    cmp     ebx, 2
+    jae     .next                               ; GPUs 2, 3: codes in the lower half, 0, 1: in the upper one
+    add     r12, SH8_CODES_B
+.next:
+    inc     ebp
+    cmp     ebp, MS_N_LAYER
+    jb      .l
+    inc     ebx
+    cmp     ebx, [g_n_gpus]
+    jb      .g
+    call    kfd_mgpu_sync_all
+    test    eax, eax
+    js      .out
+    lea     rdi, [m_cb_sh8]
+    call    muse_print_str
+    xor     eax, eax
+    jmp     .out
+.oom:
+    mov     dword [ergo_sh8], 0
+    lea     rdi, [m_cb_sh8_oom]
+    call    muse_print_str
+    xor     eax, eax
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+.ret:
+    ret
+.conv:                                          ; BF16 matrix r15 -> codes r12, scales r13 on GPU ebx, behind the last one
+    mov     edi, ebx
+    mov     esi, 24
+    call    cb_alloc_ka
+    mov     [rax + 0x00], r12
+    mov     [rax + 0x08], r13
+    mov     [rax + 0x10], r15
+    push    rax
+    mov     edi, ebx
+    mov     esi, CK_SH8 + 2
+    call    cb_get_kern
+    mov     rsi, rax
+    pop     rdx
+    mov     edi, ebx
+    mov     ecx, (512 * 32)
+    mov     r8d, 32
+    xor     r9d, r9d
+    sub     rsp, 8
+    call    kfd_mgpu_enqueue
+    add     rsp, 8
+%endif
+    ret
+
+%ifdef ERGO_MOE_TEP4
+; cb_disp_sh8(edi = g, rsi = CbGpuWs*, rdx = ErgoLayer*, ecx = r0, r8d = n (1..1024), r9d = 1: quantize the rows here, 0: moe_pre_q4 /
+; moe_pre_sc hold them): shared expert of rows r0 .. r0 + n - 1 in MXFP8, up then down -> sh_f32, bf16 [n, 8192]
+; Scratch in ffn_mid_bf16 (64 MiB): up output, codes at 0, scales at 16 MiB; quantized rows at 24 MiB, scales at 32 MiB.
+cb_disp_sh8:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     ebx, edi
+    mov     rbp, rsi
+    mov     r15, rdx
+    mov     r12d, ecx
+    mov     r13d, r8d
+    test    r9d, r9d
+    jnz     .quant
+    mov     r14, r12
+    shl     r14, 13
+    add     r14, [rbp + CbGpuWs.moe_pre_q4]
+    shl     r12, 8
+    add     r12, [rbp + CbGpuWs.moe_pre_sc]
+    jmp     .up
+.quant:
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     r14, [rbp + CbGpuWs.ffn_mid_bf16]
+    add     r14, (24 << 20)
+    shl     r12, 14                 ; BF16 row = 16 KiB
+    add     r12, [rbp + CbGpuWs.x_bf16]
+    mov     [rax + 0x00], r14
+    mov     [rax + 0x10], r12
+    lea     r12, [r14 + (8 << 20)]
+    mov     [rax + 0x08], r12
+    mov     [rax + 0x18], r13d
+    mov     dword [rax + 0x1C], 0
+    mov     [rsp], rax
+    mov     edi, ebx
+    mov     esi, CK_QUANT_MXFP8
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, [rsp]
+    mov     edi, ebx
+    mov     ecx, r13d
+    shl     ecx, 8
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+.up:                                ; r14 codes, r12 scales
+    mov     edi, ebx
+    mov     esi, 72
+    call    cb_alloc_ka
+    mov     rcx, [rbp + CbGpuWs.ffn_mid_bf16]
+    mov     [rax + 0x00], rcx
+    add     rcx, (16 << 20)
+    mov     [rax + 0x08], rcx
+    mov     [rax + 0x10], r14
+    mov     [rax + 0x18], r12
+    mov     rcx, [r15 + ErgoLayer.shared_up_full]
+    mov     [rax + 0x20], rcx
+    mov     rcx, [r15 + ErgoLayer.sh8_up_s]
+    mov     [rax + 0x28], rcx
+    xor     esi, esi
+    call    .go
+    mov     byte [g_stamp_tag], PH_SH_DN    ; (KSTAG; the layer is set)
+    mov     edi, ebx
+    mov     esi, 72
+    call    cb_alloc_ka
+    mov     rcx, [rbp + CbGpuWs.sh_f32]
+    mov     [rax + 0x00], rcx
+    mov     qword [rax + 0x08], 0
+    mov     rcx, [rbp + CbGpuWs.ffn_mid_bf16]
+    mov     [rax + 0x10], rcx
+    add     rcx, (16 << 20)
+    mov     [rax + 0x18], rcx
+    mov     rcx, [r15 + ErgoLayer.shared_dn_full]
+    mov     [rax + 0x20], rcx
+    mov     rcx, [r15 + ErgoLayer.sh8_dn_s]
+    mov     [rax + 0x28], rcx
+    mov     esi, 1
+    call    .go
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+.go:                                ; rax = kernarg, esi = 0 up, 1 down: the common part, enqueue with a barrier
+    mov     rcx, [rbp + CbGpuWs.sk_partials]
+    add     rcx, CB_DG_ALT_PART
+    mov     [rax + 0x30], rcx
+    mov     ecx, esi
+    imul    ecx, ecx, SH8_CNT_B
+    add     rcx, [cb_sh8_buf + rbx*8]
+    add     rcx, SH8_CODES_B + SH8_SCALES_B
+    mov     [rax + 0x38], rcx
+    mov     [rax + 0x40], r13d
+    push    rax
+    mov     edi, ebx
+    add     esi, CK_SH8
+    call    cb_get_kern
+    mov     rsi, rax
+    pop     rdx
+    mov     edi, ebx
+    lea     ecx, [r13 + 255]
+    shr     ecx, 8
+    imul    ecx, ecx, SH8_WG * 128
+    mov     r8d, 128
+    mov     r9d, SH8_LDS
+    sub     rsp, 8
+    call    kfd_mgpu_enqueue
+    add     rsp, 8
+    ret
+%endif
+
 ; cb_disp_dense(edi = g, esi = site DG_*, rdx = Y, rcx = X_bf16, r8 = W_bf16, r9d = M)
 ; cb_dg_nobar = 1: no barrier bit (starts beside the previous dispatch; Gluon images only); cb_dg_alt = 1: second scratch area
 ; cb_dg_push = 1 (site WO, M <= 256, ergo_dense_gl): push build, Y is not written
@@ -4531,6 +4789,19 @@ cb_shq2_start:
     mov     edi, ebx
     mov     rsi, r14
     call    kfd_mgpu_wait_sig
+%ifdef ERGO_MOE_TEP4
+    cmp     qword [r15 + ErgoLayer.sh8_dn_s], 0
+    je      .bf16
+    mov     edi, ebx
+    mov     rsi, rbp
+    mov     rdx, r15
+    mov     ecx, r12d
+    mov     r8d, r13d
+    mov     r9d, 1                  ; queue A's quantization may not have run yet
+    call    cb_disp_sh8
+    jmp     .sig
+.bf16:
+%endif
     mov     dword [cb_dg_alt], 1    ; own split-K scratch (the router GEMM runs beside)
     mov     rcx, [rbp + CbGpuWs.x_bf16]
     mov     eax, r12d
@@ -4541,6 +4812,7 @@ cb_shq2_start:
     mov     r10, [r15 + ErgoLayer.shared_dn_full]
     CB_DENSE DG_L0DN, ebx, [rbp + CbGpuWs.sh_f32], [rbp + CbGpuWs.ffn_mid_bf16], r10, r13d   ; bf16 [n, 8192]
     mov     dword [cb_dg_alt], 0
+.sig:
     mov     edi, ebx
     call    cb_ov_next_sig
     mov     [cb_ov_sig + rbx*8], rax
@@ -6728,6 +7000,19 @@ muse_cb_forward_816b:
     call    kfd_mgpu_wait_sig
     jmp     .shtp_add
 .shtp_gemm:
+%ifdef ERGO_MOE_TEP4
+    mov     rdx, [rsp + 24]
+    cmp     qword [rdx + ErgoLayer.sh8_dn_s], 0
+    je      .shtp_bf16
+    mov     edi, ebx
+    mov     rsi, rbp
+    mov     ecx, r12d
+    mov     r8d, r13d
+    xor     r9d, r9d
+    call    cb_disp_sh8
+    jmp     .shtp_add
+.shtp_bf16:
+%endif
     mov     rcx, [rbp + CbGpuWs.x_bf16]
     mov     eax, r12d
     shl     rax, 14                 ; BF16 row = 16 KiB
@@ -6821,6 +7106,19 @@ muse_cb_forward_816b:
     mov     r13d, edx               ; n
     test    r13d, r13d
     jz      .shov_sig
+%ifdef ERGO_MOE_TEP4
+    mov     rdx, [rsp + 24]
+    cmp     qword [rdx + ErgoLayer.sh8_dn_s], 0
+    je      .shov_bf16
+    mov     edi, ebx
+    mov     rsi, rbp
+    mov     ecx, r12d
+    mov     r8d, r13d
+    xor     r9d, r9d
+    call    cb_disp_sh8
+    jmp     .shov_add
+.shov_bf16:
+%endif
     mov     rcx, [rbp + CbGpuWs.x_bf16]
     mov     eax, r12d
     shl     rax, 14                 ; BF16 row = 16 KiB
@@ -6832,6 +7130,7 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn_full]
     CB_DENSE DG_L0DN, ebx, [rbp + CbGpuWs.sh_f32], [rbp + CbGpuWs.ffn_mid_bf16], r10, r13d   ; bf16 [n, 8192]
+.shov_add:
     KSTAG   PH_NORM_ACC
     ; routed partial rows r0.. (cb_p2p_a, BF16) += RMSNorm(shared rows) * shared_expert_output_norm
     mov     edi, ebx

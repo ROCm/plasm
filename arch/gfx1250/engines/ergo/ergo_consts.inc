@@ -109,7 +109,9 @@ struc ErgoLayer
     .shared_up_full:            resq 1          ; +0xD8 BF16 [8192, 8192] whole shared up (token-parallel shared expert;
                                                 ;       .shared_up = this GPU's 2048-row slice of it), or 0
     .shared_dn_full:            resq 1          ; +0xE0 BF16 [8192, 8192] whole shared down (transposed), or 0
-    ._pad:                      resq 3          ; +0xE8..0xFF
+    .sh8_up_s:                  resq 1          ; +0xE8 --sh8 1: scales of the MXFP8 shared up; .shared_up_full then points to its codes
+    .sh8_dn_s:                  resq 1          ; +0xF0 ... of the MXFP8 shared down (0: .shared_*_full are BF16)
+    ._pad:                      resq 1          ; +0xF8..0xFF
 endstruc
 ; ErgoLayer_size == 256
 
