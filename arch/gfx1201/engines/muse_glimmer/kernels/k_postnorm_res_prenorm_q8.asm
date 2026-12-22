@@ -33,6 +33,14 @@ bits 64
 %include "rdna4_gfx12.inc"
 %include "q8_1_inline.inc"
 
+; Conservative build (make KDEFS=-DMG_SAFE_LOADCNT): every partial s_wait_loadcnt becomes 0,
+; for use if in-order load completion is ever in doubt. Outputs are identical either way.
+%ifdef MG_SAFE_LOADCNT
+%define SAFE_CNT(n) 0
+%else
+%define SAFE_CNT(n) (n)
+%endif
+
 RDNA4_KERNEL_DESC 256, 56, 32, 192, 0, 0x80
 times (256 - 64) db 0
 
@@ -216,7 +224,7 @@ times (256 - 64) db 0
 
     ; --- Pass 1: ss1 = sum(sub_in^2) over the cached v[32..57] (same order as before) ---
     R4_V_MOV_B32_E32     4, R_IMM(0)
-    R4_S_WAIT_LOADCNT    52                         ; sub_in landed (x, post_w in flight)
+    R4_S_WAIT_LOADCNT    SAFE_CNT(52)               ; sub_in landed (x, post_w in flight)
     R4_GLOBAL_LOAD_B32   128, 1, 10, 0
     R4_GLOBAL_LOAD_B32   129, 1, 10, 1024
     R4_GLOBAL_LOAD_B32   130, 1, 10, 2048
@@ -306,7 +314,7 @@ times (256 - 64) db 0
 
     ; --- Pass 2: x_new = x + sub * rstd_post * post_w -> v[32..57], store x_inout (+ tap_out), ss2 ---
     R4_V_MOV_B32_E32     4, R_IMM(0)                ; v4 = ss2
-    R4_S_WAIT_LOADCNT    26
+    R4_S_WAIT_LOADCNT    SAFE_CNT(26)
     R4_V_MUL_F32_E32     32, R_VSRC(32), 6
     R4_V_FMAC_F32_E32    64, R_VSRC(32), 96
     R4_V_MOV_B32_E32     32, R_VSRC(64)

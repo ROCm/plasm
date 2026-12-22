@@ -28,28 +28,45 @@ kernels: $(KERNEL_BINS)
 $(BUILD):
 	mkdir -p $@
 
-$(BUILD)/%.bin: kernels/%.asm $(wildcard kernels/*.inc) $(ROOT)/toolchain/isa/rdna4_gfx12.inc | $(BUILD)
+# Make does not track changes in NASM flags. Each stamp holds the flags of the last build; when
+# this invocation's differ, the stamp is remade and everything that depends on it rebuilds, so
+# `make KDEFS=-DMG_SAFE_LOADCNT` after a default build rebuilds the kernels, and a new MAX_SEQ /
+# MAX_SLOTS / DF_B / EXTRA_DEFS the engine objects, without `make clean`.
+KDEFS_STAMP := $(BUILD)/.kdefs.stamp
+DEFS_STAMP := $(BUILD)/.defs.stamp
+ifneq ($(strip $(KDEFS)),$(strip $(shell cat $(KDEFS_STAMP) 2>/dev/null)))
+.PHONY: $(KDEFS_STAMP)
+endif
+ifneq ($(strip $(DEFS)),$(strip $(shell cat $(DEFS_STAMP) 2>/dev/null)))
+.PHONY: $(DEFS_STAMP)
+endif
+$(KDEFS_STAMP): | $(BUILD)
+	@printf '%s\n' '$(KDEFS)' > $@
+$(DEFS_STAMP): | $(BUILD)
+	@printf '%s\n' '$(DEFS)' > $@
+
+$(BUILD)/%.bin: kernels/%.asm $(wildcard kernels/*.inc) $(ROOT)/toolchain/isa/rdna4_gfx12.inc $(KDEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror $(KDEFS) -I kernels -f bin $< -o $@
 
 $(BUILD)/kfd.o: $(ROOT)/arch/gfx1201/runtime/kfd.asm $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-reloc-rel -w-reloc-abs -I$(ROOT)/arch/gfx1201/runtime -f elf64 $< -o $@
 
-$(BUILD)/gguf_muse.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+$(BUILD)/gguf_muse.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/gguf_muse_cli.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+$(BUILD)/gguf_muse_cli.o: gguf_muse.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) $(EXTRA_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/gguf_dflash2.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+$(BUILD)/gguf_dflash2.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/gguf_dflash2_cli.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc | $(BUILD)
+$(BUILD)/gguf_dflash2_cli.o: gguf_dflash2.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) $(EXTRA_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/main.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) | $(BUILD)
+$(BUILD)/main.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DMG_MAX_SEQ=$(MAX_SEQ) -DMG_MAX_SLOTS=1 -DDF_B=$(DF_B) $(EXTRA_DEFS) -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
-$(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) | $(BUILD)
+$(BUILD)/main_cb.o: main.asm muse_glimmer_consts.inc $(ROOT)/arch/gfx1201/runtime/kfd_consts.inc $(ROOT)/arch/gfx1201/runtime/model_paths.inc $(KERNEL_BINS) $(DEFS_STAMP) | $(BUILD)
 	nasm $(NASM_INC) -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs $(DEFS) -DSERVE_CB -I$(ROOT)/arch/gfx1201/runtime -I. -f elf64 $< -o $@
 
 $(BUILD)/muse_glimmer_kfd: $(BUILD)/main.o $(BUILD)/gguf_muse_cli.o $(BUILD)/gguf_dflash2_cli.o $(BUILD)/kfd.o

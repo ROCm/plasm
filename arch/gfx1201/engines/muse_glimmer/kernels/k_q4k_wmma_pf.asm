@@ -28,7 +28,8 @@
 ;         lds_bytes = 21504
 ;
 ; Split-K (log2_ksplit = L > 0): tgid = tile * 2^L + part; part p sums superblocks
-; [p * nsb >> L, (p + 1) * nsb >> L) and stores its partial Y at y + p * part_stride.
+; [p * nsb >> L, (p + 1) * nsb >> L) and stores its partial Y at y + p * part_stride (zeros
+; for an empty range, which needs nsb < 2^L).
 ; The consumer adds the 2^L partials in part order (fixed per shape, so batch-invariant).
 ; ============================================================================
 bits 64
@@ -569,6 +570,12 @@ times (256 - 64) db 0
 %assign _r (_r + 1)
 %endrep
 
+    ; Empty split-K part (lo >= hi: fewer superblocks than parts): no loads and no pass through
+    ; the do-while superblock loop; the epilogue stores the zeroed accumulators. lo and hi are
+    ; the same for every wave of the WG, so the WG barriers stay matched.
+    R4_S_CMP_LT_U32      18, 17
+    R4_S_CBRANCH_SCC0    .sb_done
+
     ; Prologue: prefetch superblock 0's W0/W1 headers + group-0 qs (only if wave active!)
     R4_S_CMP_EQ_U32      15, R_IMM(0)
     R4_S_CBRANCH_SCC1    .prol_x
@@ -717,6 +724,7 @@ times (256 - 64) db 0
     ; =========================================================================
     ; Epilogue: guarded store of Y[wave_tok_base + 0..wave_n_tok-1, row_base + 0..31]
     ; =========================================================================
+.sb_done:
     R4_S_CMP_EQ_U32      15, R_IMM(0)
     R4_S_CBRANCH_SCC1    .epilogue_done
 
