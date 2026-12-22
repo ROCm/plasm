@@ -51,6 +51,8 @@ extern g_dsp_smd_on
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
+extern ergo_moe_v3
+extern ergo_pf16
 extern ergo_cb_dspark_init
 extern g_dsp_k
 extern ergo_lamp_err_read
@@ -125,6 +127,8 @@ s_dsp_smd:      db '--dsp-smd',0
 s_blend_f32:    db '--blend-f32',0
 s_pf_ovl:       db '--pf-overlap',0
 s_pf_cap:       db '--pf-split-cap',0
+s_moe_v3:       db '--moe-v3',0
+s_pf16:         db '--pf16',0
 s_dspark:       db '--dspark',0
 s_spec_k:       db '--spec-k',0
 s_spec_al:      db '--spec-al',0
@@ -1014,13 +1018,41 @@ _start:
     lea     rsi, [s_pf_cap]
     call    streq
     test    eax, eax
-    jz      .f_dspark
+    jz      .f_mv3
     inc     rbx                     ; --pf-split-cap <n>: mixed-step prefill attention splits (default 8, 0 = the step's)
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
     mov     [ergo_pf_split_cap], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_mv3:
+    mov     rdi, r14
+    lea     rsi, [s_moe_v3]
+    call    streq
+    test    eax, eax
+    jz      .f_pf16
+    inc     rbx                     ; --moe-v3 <0|1>: BM 64 MoE tier through the agy v3 images (default 1)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_moe_v3], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_pf16:
+    mov     rdi, r14
+    lea     rsi, [s_pf16]
+    call    streq
+    test    eax, eax
+    jz      .f_dspark
+    inc     rbx                     ; --pf16 <0|1>: prefill attention in 16-token tiles, k_cb_gqa_pf16 (default 1)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_pf16], eax
     inc     rbx
     jmp     .arg_lp
 .f_dspark:

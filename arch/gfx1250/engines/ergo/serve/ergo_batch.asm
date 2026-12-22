@@ -189,6 +189,8 @@ default rel
 %include "tep4/kernels/ergo_moe_dn_m32_n128_k512_b2.inc"
 %include "tep4/kernels/ergo_moe_up_m64_n256_k256_b2_w4m2.inc"   ; prefill tier (BM 64, BLOCK_N 256, 2x2 warps)
 %include "tep4/kernels/ergo_moe_dn_m64_n256_k256_b2_w4m2.inc"
+%include "tep4/kernels/ergo_moe_up_m64_n256_k256_v3_agy.inc"
+%include "tep4/kernels/ergo_moe_dn_m64_n256_k256_v3_agy.inc"
 %define T4U(f)                  ERGO_MOE_UP_M16_N128_K512_B2_ %+ f
 %define T4D(f)                  ERGO_MOE_DN_M16_N128_K512_B2_ %+ f
 %if (ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_UP_M32_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_DN_M32_N128_K512_B2_KARG_SIZE)
@@ -276,12 +278,16 @@ default rel
 %define GQA_VERIFY_LDS          56832           ; its LDS (generator --nst 3)
 %define CK_EMBED_F32            47  ; engine_kernels/k_cb_ergo_embed_gather_f32 (VRAM embedding row gather)
 %define CK_ZERO_B128            48  ; engine_kernels/k_cb_ergo_zero_b128 (split-KV m/l clear for the prefill split cap)
-%define CK_DG_BASE              49  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_T4_UP_V3             49  ; tep4/kernels/ergo_moe_up_m64_n256_k256_v3_agy (agy, 3 WGs/CU, drop-in for CK_T4_UP_M64)
+%define CK_T4_DN_V3             50  ; tep4/kernels/ergo_moe_dn_m64_n256_k256_v3_agy
+%define CK_ERGO_GQA_PF16        51  ; kernels/k_cb_gqa_pf16_fp8_ergo (agy: 16-token query tiles, 256 thr)
+%define CK_DG_BASE              52  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
+%define CB_PF16_LDS             113664          ; k_cb_gqa_pf16_fp8_ergo LDS (3 stages x 37888)
 
 ; Stamp tags (g_stamp_tag = layer << 8 | phase; layer 255 = after the layer loop)
 %define PH_EMBED        0
@@ -443,6 +449,9 @@ kn_45: db 'k_cb_ergo_norm_add_bf16_rows.bin',0
 kn_46: db 'k_cb_gqa_verify_fp8_ergo.bin',0
 kn_47: db 'k_cb_ergo_embed_gather_f32.bin',0
 kn_48: db 'k_cb_ergo_zero_b128.bin',0
+kn_49: db 'ergo_moe_up_m64_n256_k256_v3_agy.bin',0
+kn_50: db 'ergo_moe_dn_m64_n256_k256_v3_agy.bin',0
+kn_51: db 'k_cb_gqa_pf16_fp8_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -453,7 +462,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48
+    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -480,6 +489,10 @@ ergo_embed_gpu:     dd 1
 global ergo_blend_f32
 global ergo_pf_overlap
 global ergo_pf_split_cap
+global ergo_moe_v3
+global ergo_pf16
+ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/down images (CK_T4_UP_V3 / DN_V3)
+ergo_pf16:          dd 1                ; 1: prefill tiles of 16 tokens through k_cb_gqa_pf16_fp8_ergo; 0: 32 / k_cb_gqa_pf
 ergo_pf_split_cap:  dd 8                ; mixed steps: k_cb_gqa_pf runs at most this many splits (0 = the step's)
 cb_pf_nsp:          dd 0                ; this layer's k_cb_gqa_pf split count
 ergo_pf_overlap:    dd 1                ; 1: k_cb_gqa_pf without the barrier bit after decode/verify tiles
@@ -3102,8 +3115,13 @@ muse_cb_forward_816b:
     cmp     edx, ebx
     jne     .pf_new_pop
     lea     edx, [r11d + eax]
+    cmp     edx, (CB_PF_TILE_Q / 2)
+    jbe     .pf_fits
+    cmp     dword [ergo_pf16], 0
+    jne     .pf_new_pop             ; k_cb_gqa_pf16: 16-token tiles
     cmp     edx, CB_PF_TILE_Q
     ja      .pf_new_pop
+.pf_fits:
     mov     r11d, edx
     mov     [rdi - 4], edx          ; open tile's tile_m
     add     ebx, eax
@@ -3740,6 +3758,10 @@ muse_cb_forward_816b:
     mov     r12, rax
     mov     edi, ebx
     mov     esi, CK_ERGO_GQA_PF
+    cmp     dword [ergo_pf16], 0
+    je      .pf_k32
+    mov     esi, CK_ERGO_GQA_PF16
+.pf_k32:
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
@@ -3749,6 +3771,12 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, CB_PF_LDS
+    cmp     dword [ergo_pf16], 0
+    je      .pf_geo32
+    shl     ecx, 1                  ; 256 threads a workgroup
+    mov     r8d, 256
+    mov     r9d, CB_PF16_LDS
+.pf_geo32:
     ; With decode/verify tiles dispatched just before (barrier + agent acquire, after the rope/KV
     ; write), the prefill tiles need nothing from them (disjoint rows of the partials / output):
     ; no barrier bit, so they start while the verify kernel runs. The merge keeps its barrier.
@@ -4003,6 +4031,10 @@ muse_cb_forward_816b:
     mov     esi, CK_T4_UP_M64
     mov     r13d, ERGO_MOE_UP_M64_N256_K256_B2_W4M2_LDS
     mov     dword [rsp + 80], (MS_MOE_INTER / 256 * 128)   ; BLOCK_N 256: max_tiles * 16 workgroups x 128
+    cmp     dword [ergo_moe_v3], 0
+    je      .t4_up_k
+    mov     esi, CK_T4_UP_V3
+    mov     r13d, ERGO_MOE_UP_M64_N256_K256_V3_AGY_LDS
 .t4_up_k:
     mov     edi, ebx
     call    cb_get_kern
@@ -4054,6 +4086,10 @@ muse_cb_forward_816b:
     mov     esi, CK_T4_DN_M64
     mov     r13d, ERGO_MOE_DN_M64_N256_K256_B2_W4M2_LDS
     mov     dword [rsp + 80], (MS_HIDDEN / 256 * 128)      ; BLOCK_N 256: max_tiles * 32 workgroups x 128
+    cmp     dword [ergo_moe_v3], 0
+    je      .t4_dn_k
+    mov     esi, CK_T4_DN_V3
+    mov     r13d, ERGO_MOE_DN_M64_N256_K256_V3_AGY_LDS
 .t4_dn_k:
     mov     edi, ebx
     call    cb_get_kern
