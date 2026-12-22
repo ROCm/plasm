@@ -30,6 +30,8 @@
 %define SYS_getpid              39
 %define SYS_kill                62
 %define SYS_close_range         436
+%define SYS_prctl               157
+%define PR_SET_PDEATHSIG        1
 %define WNOHANG                 1
 %define WUNTRACED               2
 %define SIGKILL                 9

@@ -33,8 +33,8 @@ while read -r bin chk name args; do
   # caught = the checker ran and reported its own failure verdict (exit 1 + its FAIL marker); a traceback or any other
   # exit is a broken plant run, not a caught plant
   pout=$(python3 -I "$HERE/$chk" --plant "$dump" 2>&1); prc=$?
-  if ! { [ $prc -eq 1 ] && ! echo "$pout" | grep -q '^Traceback' \
-         && echo "$pout" | grep -qE '^(FAIL |CHECK FAILED|all [0-9]+ planted corruptions caught)'; }; then
+  if ! { [ $prc -eq 1 ] && ! grep -q '^Traceback' <<<"$pout" \
+         && grep -qE '^(FAIL |CHECK FAILED|all [0-9]+ planted corruptions caught)' <<<"$pout"; }; then
     echo "$pout" | tail -2; echo "PLANT NOT CAUGHT $name (rc=$prc)"; fail=1
   fi
 done < <(cat "$HERE"/cases_*.txt)

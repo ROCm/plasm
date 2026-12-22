@@ -13,10 +13,13 @@
 # A hang stops the run (report, never retry).
 # Env: WORK (default arch/gfx1151/build), IDS (prompt ids {"prompt": [...]}, default $WORK/p3ctx/g1024.ids.json from
 #      gates.sh; the first 128 are used), OUT (default $WORK/starts), PLASM_MODEL_DIR,
-#      COLD=1 (evict both model shards from the page cache before every start: cold_start.py --evict-only),
+#      COLD=1 (evict both model shards from the page cache before every start: cold_start.py --evict-only, run under
+#      the GPU lock so that it cannot drop the cache of another run that holds the lock; a failed eviction stops the
+#      run, since that start would not be cold),
 #      GAP (idle seconds between starts, default 0), STOP_AFTER (see above), GPU_LOCK (lock file, default /tmp/qwen4-gpu.lock; only for testing this script).
 # Exit: 0 when every start is ok, 1 when there were transient failures only, 2 when persistent (or a hang), 3 when the
-# GPU lock stayed busy for LOCK_WAIT s (default 3600) before a start (not run; recorded as neither a hang nor a fault).
+# GPU lock stayed busy for LOCK_WAIT s (default 3600) before a start (not run; recorded as neither a hang nor a fault),
+# 4 when the COLD=1 eviction failed before a start (not run, not recorded).
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="$(cd "$HERE/../../../.." && pwd)"
@@ -32,12 +35,17 @@ GPU_LOCK="${GPU_LOCK:-/tmp/qwen4-gpu.lock}"
 : > "$T"
 for i in $(seq 1 "$N"); do
   [ "$i" -gt 1 ] && sleep "${GAP:-0}"            # idle GPU between starts (outside the lock)
-  [ "${COLD:-0}" = 1 ] && python3 -I "$HERE/cold_start.py" --evict-only
   ts=$(date -u +%FT%TZ)
-  line=$(flock -E 75 -w "${LOCK_WAIT:-3600}" "${GPU_LOCK:-/tmp/qwen4-gpu.lock}" timeout -k 10 900 python3 -I "$HERE/start_once.py" "$ENG" "$IDS" 16 128 \
+  # One lock hold per start: the COLD=1 eviction (its failure ends the locked command with 76), then the start.
+  line=$(flock -E 75 -w "${LOCK_WAIT:-3600}" "${GPU_LOCK:-/tmp/qwen4-gpu.lock}" bash -c '
+           if [ "$4" = 1 ]; then python3 -I "$1/cold_start.py" --evict-only >&2 || exit 76; fi
+           exec timeout -k 10 900 python3 -I "$1/start_once.py" "$2" "$3" 16 128' starts "$HERE" "$ENG" "$IDS" "${COLD:-0}" \
          2> "$OUT/err.$i"); lrc=$?
   if [ $lrc = 75 ]; then   # the GPU lock wait ran out: no start happened (not a hang, not a fault)
     echo "GPU lock $GPU_LOCK busy for ${LOCK_WAIT:-3600} s before start $i: stopping (not run)"; lockout=1; break
+  fi
+  if [ $lrc = 76 ]; then   # COLD=1 and the eviction failed: no start happened (it would have been warm, not cold)
+    echo "COLD=1: page-cache eviction failed before start $i (see $OUT/err.$i): stopping (not run)"; evictfail=1; break
   fi
   [ -z "$line" ] && line="hang -1 - 0 0 - - - -"  # the client itself timed out
   [ -s "$OUT/err.$i" ] || rm -f "$OUT/err.$i"     # kept only for failed starts: the engine's last lines
@@ -88,4 +96,5 @@ sys.exit(2 if persistent else (1 if any(fail) else 0))
 PY
 rc=$?
 [ "${lockout:-0}" = 1 ] && [ $rc = 0 ] && rc=3   # not every start ran
+[ "${evictfail:-0}" = 1 ] && [ $rc = 0 ] && rc=4
 exit $rc
