@@ -39,7 +39,7 @@ runs:
       if: steps.nasm-cache.outputs.cache-hit != 'true'
       shell: bash
       run: |
-        curl -fsSL "https://www.nasm.us/pub/nasm/releasebuilds/${{ inputs.nasm-version }}/nasm-${{ inputs.nasm-version }}.tar.xz" | tar -xJ
+        curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 300 "https://www.nasm.us/pub/nasm/releasebuilds/${{ inputs.nasm-version }}/nasm-${{ inputs.nasm-version }}.tar.xz" | tar -xJ
         cd "nasm-${{ inputs.nasm-version }}"
         ./configure --prefix="$HOME/nasm" > /dev/null
         make -j"$(nproc)" > /dev/null
@@ -59,10 +59,13 @@ runs:
         # Stream the tarball and keep only what the build uses: the LLVM tools (llvm-mc, llvm-objdump,
         # ld.lld) with their shared libraries, and the HSA headers and runtime for hsa_ref.c.
         mkdir -p ~/rocm
-        curl -fsSL "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-${{ inputs.rocm-family }}-${{ inputs.rocm-version }}.tar.gz" \
-          | tar -xz -C ~/rocm --wildcards \
-              './lib/llvm/bin' './lib/llvm/lib/*.so*' './lib/rocm_sysdeps/lib' \
-              './include/hsa' './lib/libhsa-runtime64.so*' './lib/librocprofiler-register.so*'
+        # download to a file (retried, with timeouts) rather than piping, so a stalled connection fails fast
+        curl -fsSL --retry 4 --retry-all-errors --connect-timeout 20 --max-time 600 -o "$RUNNER_TEMP/rocm.tar.gz" \
+          "https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-${{ inputs.rocm-family }}-${{ inputs.rocm-version }}.tar.gz"
+        tar -xzf "$RUNNER_TEMP/rocm.tar.gz" -C ~/rocm --wildcards \
+          './lib/llvm/bin' './lib/llvm/lib/*.so*' './lib/rocm_sysdeps/lib' \
+          './include/hsa' './lib/libhsa-runtime64.so*' './lib/librocprofiler-register.so*'
+        rm -f "$RUNNER_TEMP/rocm.tar.gz"
 
     - name: Environment
       shell: bash
