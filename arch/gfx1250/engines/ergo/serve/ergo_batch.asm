@@ -330,12 +330,17 @@ default rel
 %include "ergo_dense_sel.inc"
 %define CK_REQUIRED             (CK_DG_BASE + CK_DG_N)  ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
-%define CK_LM_DENSE             (CK_REQUIRED + 1)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
-%define CK_COUNT                (CK_REQUIRED + 2)
+%define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
+%define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
+%define CK_COUNT                (CK_REQUIRED + 3)
 %define LM_M48_ROWS             48
 %define LM_M48_BLOCK            64
 %define LM_M48_GRID             (512 * LM_M48_BLOCK)
 %define LM_M48_LDS              126720
+%define LM_M96_ROWS             96
+%define LM_M96_BLOCK            256
+%define LM_M96_GRID             (256 * LM_M96_BLOCK)
+%define LM_M96_LDS              202752
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
@@ -537,6 +542,7 @@ kn_61: db 'k_cb_ar1w_tail_tp4_ergo.bin',0
 kn_62: db 'k_cb_ar1w_norm_tp4_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
+kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
 kn_lm_dense: db 'ergo_dense_lmhead.bin',0
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -549,7 +555,7 @@ cb_kname_tbl:
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
-    dq kn_lm_m48, kn_lm_dense
+    dq kn_lm_m48, kn_lm_m96, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -630,8 +636,8 @@ ergo_shtp_min_m:    dd 0
 %endif
 ergo_dense_gl:      dd 1                ; 1: dense GEMMs through cb_disp_dense's Gluon images; 0: cb_disp_gemm_bf16_opt only
 global ergo_lm_dense
-ergo_lm_dense:      dd 0                ; 1: LM heads (target and drafter) of 17..48 rows through k_cb_lmhead_m48_ergo, larger ones
-                                        ;    through ergo_dense_lmhead; ergo_cb_init clears it when an image is missing
+ergo_lm_dense:      dd 0                ; 1: LM heads (target and drafter) of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo,
+                                        ;    larger ones through ergo_dense_lmhead; ergo_cb_init clears it when an image is missing
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
 ergo_kstamp_dsp:    dd 0                ; 1: stamp the drafter's steps instead of the forwards
 global ergo_kstamp_dsp
@@ -1950,7 +1956,7 @@ cb_disp_gemm_bf16_opt:
     jne     .not_lm
     cmp     dword [rsp + 8], MS_HIDDEN
     jne     .not_lm
-    cmp     dword [rsp + 0], LM_M48_ROWS
+    cmp     dword [rsp + 0], LM_M96_ROWS
     ja      .lm_dense
     mov     edi, ebx
     mov     esi, 32
@@ -1962,14 +1968,24 @@ cb_disp_gemm_bf16_opt:
     mov     ecx, [rsp + 0]
     mov     [rax + 0x18], rcx       ; M
     mov     edi, ebx
+    cmp     ecx, LM_M48_ROWS
+    ja      .lm_m96
     mov     esi, CK_LM_M48
     call    cb_get_kern
-    mov     rsi, rax
-    mov     edi, ebx
-    mov     rdx, rbp
     mov     ecx, LM_M48_GRID
     mov     r8d, LM_M48_BLOCK
     mov     r9d, LM_M48_LDS
+    jmp     .lm_enq
+.lm_m96:
+    mov     esi, CK_LM_M96
+    call    cb_get_kern
+    mov     ecx, LM_M96_GRID
+    mov     r8d, LM_M96_BLOCK
+    mov     r9d, LM_M96_LDS
+.lm_enq:
+    mov     rsi, rax
+    mov     edi, ebx
+    mov     rdx, rbp
     call    kfd_mgpu_enqueue
     jmp     .opt_done
 .lm_dense:

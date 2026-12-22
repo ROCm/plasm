@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: MIT
 """Test the kernels of --lm-dense, --dsp-lm-rows and --dsp-fast-norm on one GPU.
 
-LM head: k_cb_lmhead_m48_ergo (up to 48 rows), ergo_dense_lmhead and the current
+LM head: k_cb_lmhead_m{48,96}_ergo (up to 48 / 96 rows), ergo_dense_lmhead and the current
 k_cb_gemm_bf16_m{16,64}_n64_ab against numpy (float64). The current image must be within 1e-4 of the
-float64 result, the others within twice the current one's largest error, and the output rows behind
-the last one must keep their bits.
+float64 result, ergo_dense_lmhead within twice the current one's largest error, the other two must give
+the current one's bits, and the output rows behind the last one must keep theirs.
 Norms: k_dsp_final_norm and k_dsp_trunk_norm must give the bits of k_df_dyn_conv_res_rmsnorm, in y and
 (trunk) in the updated res_x, also for signed zeros, denormals and values whose squares overflow.
 Same options as test_topk_hist_ergo.py; --time also times the drafter's norm + LM head and the target's
@@ -62,11 +62,13 @@ class LmHead(Bench):
                 f"arg 28 u32 {V}", f"arg 32 u32 {D}", "arg 36 u32 1"]
 
     def switched(self, m, x="x", y="y"):                # with --lm-dense 1
-        return (self.current if m <= 16 else self.m48 if m <= 48 else self.dense)(m, x, y)
+        return (self.current if m <= 16 else self.small if m <= 96 else self.dense)(m, x, y)
 
-    def m48(self, m, x="x", y="y"):
-        return [f"kernel {self.a.m48 or self.a.build + '/k_cb_lmhead_m48_ergo.bin'}", "block 64", "grid 512",
-                f"lds {self.a.m48_lds}", "kargs 32", f"arg 0 ptr {y}", f"arg 8 ptr {x}", "arg 16 ptr w", f"arg 24 u32 {m}"]
+    def small(self, m, x="x", y="y", bm=0):
+        bm = bm or (48 if m <= 48 else 96)
+        blk, grid, lds = {48: (64, 512, 126720), 96: (256, 256, 202752)}[bm]
+        return [f"kernel {self.a.build}/k_cb_lmhead_m{bm}_ergo.bin", f"block {blk}", f"grid {grid}", f"lds {lds}", "kargs 32",
+                f"arg 0 ptr {y}", f"arg 8 ptr {x}", "arg 16 ptr w", f"arg 24 u32 {m}"]
 
     def dense(self, m, x="x", y="y"):
         return [f"kernel {self.a.build}/ergo_dense_lmhead.bin", "block 128", f"grid {(m + 127) // 128 * 512}",
@@ -82,19 +84,19 @@ def test_gemm(a, ms):
         np.full(n * V, GUARD, np.uint32).tofile(b.path("guard"))
         L = b.bufs + [f"buf y {n * ROW} zero"]
         ks = {"cur": b.current(m), "dense": b.dense(m)}
-        if m <= 48:
-            ks["m48"] = b.m48(m)
+        ks |= {f"m{bm}": b.small(m, bm=bm) for bm in (48, 96) if m <= bm}
         for tag, k in ks.items():
             L += [f"load y {b.path('guard')}"] + k + ["run", f"dump y {b.path(tag)} 0 {n * ROW}"]
         b.run("lmhead", L)
-        ref, err = b.logits(m), {}
+        ref, err, bits = b.logits(m), {}, {}
         for tag in ks:
             y = np.fromfile(b.path(tag), np.float32).reshape(n, V)
             err[tag] = np.abs(y[:m] - ref).max()
+            bits[tag] = y[:m].tobytes()
             if (y[m:].view(np.uint32) != GUARD).any():
                 bad += 1
                 print(f"  FAIL rows {m}: {tag} image wrote behind the last row")
-        ok = err["cur"] < 1e-4 and all(e <= 2 * err["cur"] for e in err.values())   # false for nan too
+        ok = err["cur"] < 1e-4 and err["dense"] <= 2 * err["cur"] and all(bits[t] == bits["cur"] for t in ks if t[0] == "m")
         bad += not ok
         print(f"LM head, {m:3d} rows: largest error " + ", ".join(f"{t} {e:.2e}" for t, e in err.items()) +
               f" (logits up to {np.abs(ref).max():.1f}) {'ok' if ok else 'FAIL'}", flush=True)
@@ -215,8 +217,6 @@ def main():
     ap.add_argument("--work", required=True)
     ap.add_argument("--launch", default="")
     ap.add_argument("--rows", default="1,6,16,17,18,31,32,33,36,42,47,48,49,60,64,65,84,98,120,127,128,129,192,256")
-    ap.add_argument("--m48", default="", help="another build of k_cb_lmhead_m48_ergo")
-    ap.add_argument("--m48-lds", type=int, default=126720)
     ap.add_argument("--first", action="store_true", help="the first row count only")
     ap.add_argument("--norm", action="store_true", help="norms only")
     ap.add_argument("--lm", action="store_true", help="LM heads only")

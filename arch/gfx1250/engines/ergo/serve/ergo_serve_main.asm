@@ -196,7 +196,7 @@ int_flag_tbl:
     dq s_dsp_mk,     g_dsp_fast_markov  ; 1: the drafter's Markov bias on the matrix units
     dq s_dsp_lmr,    g_dsp_lm_rows      ; 1: the drafter's final norm and LM head run on the K drafted rows of a request, 0: on all 8
     dq s_dsp_fnorm,  g_dsp_fast_norm    ; 1: the drafter's residual add + norm with all loads in flight at once (same bits)
-    dq s_lm_dense,   ergo_lm_dense      ; 1: LM heads of 17..48 rows through k_cb_lmhead_m48_ergo, larger ones in 128-row tiles (ergo_dense_lmhead)
+    dq s_lm_dense,   ergo_lm_dense      ; 1: LM heads of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo, larger ones through ergo_dense_lmhead
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0

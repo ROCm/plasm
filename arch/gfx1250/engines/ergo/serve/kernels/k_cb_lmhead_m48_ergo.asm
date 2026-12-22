@@ -9,13 +9,15 @@
 ;   +0x08 u64 A   bf16[M, 8192]
 ;   +0x10 u64 B   bf16[65536, 8192]
 ;   +0x18 u32 M   1..BM
-; Launch: block 64, grid 512 workgroups, LDS_BYTES of LDS, 232 VGPRs (BM 48)
+; Two images, with LDS_BYTES of LDS a workgroup:
+;   k_cb_lmhead_m48_ergo  BM 48, block 64, 512 workgroups:  2 waves of 64 columns, 232 VGPRs
+;   k_cb_lmhead_m96_ergo  BM 96, block 256, 256 workgroups: 8 waves of 32 columns, 248 VGPRs
 ;
-; Two waves with 64 columns each share the rows of A. TDM loads fill a ring of NST LDS stages of 64 K
-; elements: BM rows of A (each wave loads half of the M rows), then the 64 rows of B of either wave,
-; each row 128 B with 16 B of padding. A stage is read as two blocks of 32 K elements into two register
-; sets, the next block while the matrix instructions work on the current one. One barrier a stage: both
-; waves have read the stage that is refilled next, and all rows of the following one are there.
+; The NW waves share the rows of A. TDM loads fill a ring of NST LDS stages of 64 K elements: BM rows of
+; A (each wave loads a part of the M rows), then the rows of B of every wave, each row 128 B with 16 B
+; of padding. A stage is read as two blocks of 32 K elements into two register sets, the next block
+; while the matrix instructions work on the current one. One barrier a stage: all waves have read the
+; stage that is refilled next, and all rows of the following one are there.
 ; Operand layout: lane 16 h + r holds bytes 32h .. 32h+31 of row r's block. Result: lane 16 h + n,
 ; register i = row 8h + i, column n.
 bits 64
@@ -24,20 +26,29 @@ bits 64
 %ifndef BM
 %define BM              48
 %endif
-%ifndef NST
-%define NST             5
+%if BM <= 48
+%define NCF             4                           ; 16-column fragments of a wave
+%define NCF_LOG2        2
+%define NW_LOG2         1
+%define NST             5                           ; stages of the ring
+%else
+%define NCF             2
+%define NCF_LOG2        1
+%define NW_LOG2         3
+%define NST             4
 %endif
+%define NW              (1 << NW_LOG2)              ; waves of a workgroup
 %define NK              128                         ; stages in K = 8192
 %define BMT             (BM / 16)
 %define A_BYTES         (BM * 144)
-%define B_BYTES         (64 * 144)
-%define STAGE_BYTES     (A_BYTES + 2 * B_BYTES)
+%define B_BYTES         (16 * NCF * 144)
+%define STAGE_BYTES     (A_BYTES + NW * B_BYTES)
 %define LDS_BYTES       (NST * STAGE_BYTES)
-%define NFRAG           (BMT + 4)                   ; 16-row fragments of a block
+%define NFRAG           (BMT + NCF)                 ; 16-row fragments of a block
 %define SET_REGS        (8 * NFRAG)
 %define ROW_LOG2        18                          ; bytes of a C row
-%if LDS_BYTES * 2 > 327680
-%error "two workgroups must fit in the LDS of a CU"
+%if LDS_BYTES * (16 / (NCF * NW)) > 327680
+%error "256 columns must fit in the LDS of a CU"
 %endif
 
 %define WAIT_VA         G1250_S_WAIT_ALU 0x019f     ; va_vdst(0) va_sdst(0)
@@ -47,8 +58,8 @@ bits 64
 %define V_H8            (V_T + 1)                   ; 8 h
 %define V_LOFF          (V_T + 2)                   ; 8 h rows + column n
 %define V_SET           24                          ; [2 sets][NFRAG][8]
-%define V_ACC           (V_SET + 2 * SET_REGS)      ; [BMT][4 column fragments][8]
-%define N_VGPR          (V_ACC + 32 * BMT)
+%define V_ACC           (V_SET + 2 * SET_REGS)      ; [BMT][NCF][8]
+%define N_VGPR          (V_ACC + 8 * NCF * BMT)
 %if N_VGPR > 256
 %error "BM too large for two register sets"
 %endif
@@ -59,8 +70,8 @@ bits 64
 %define S_WAVE          15
 %define S_DA            32                          ; TDM descriptors: s32:35 / s40:47 for A,
 %define S_DB            36                          ; s36:39 / s64:71 for B
-%define S_ROWP          24                          ; [8 * BMT] pairs: C row pointers (after the K loop)
-%define S_MASK          72                          ; [8 * BMT] lanes whose row is < M
+%define S_ROWP          24                          ; [3] pairs: C rows 0, 32, 64 (after the K loop)
+%define S_MASK          40                          ; [8 * BMT] lanes whose row is < M (after the K loop)
 
 %macro DESC 4 ; pointer descriptor, shape descriptor, pointer, SGPR with the number of rows
     R4_S_MOV_B32         %1, R_IMM(1)
@@ -102,10 +113,10 @@ bits 64
 
 %macro DOT 1 ; register set
     %assign _c 0
-    %rep 4
+    %rep NCF
     %assign _r 0
     %rep BMT
-    %assign _d V_ACC + 8 * (4 * _r + _c)
+    %assign _d V_ACC + 8 * (NCF * _r + _c)
     G1250_V_WMMA_F32_16X16X32_BF16 _d, V_SET + (%1) * SET_REGS + 8 * _r, V_SET + (%1) * SET_REGS + 8 * (BMT + _c), _d
     %assign _r _r + 1
     %endrep
@@ -149,7 +160,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 3, R_IMM(5), 2
     R4_V_ADD_NC_U32_E32  V_ADDR, R_VSRC(1), 3       ; 144 r + 32 h
     WAIT_VA
-    R4_S_LSHL_B32        2, S_TTMP9, R_IMM(1)
+    R4_S_LSHL_B32        2, S_TTMP9, R_IMM(NW_LOG2)
     R4_S_ADD_CO_U32      2, 2, S_WAVE               ; column tile
     R4_S_MOV_B32_LIT     S_LB, B_BYTES
     R4_S_MUL_I32         S_LB, S_LB, S_WAVE
@@ -165,23 +176,24 @@ times (256 - 64) db 0
     %endrep
     R4_S_WAIT_KMCNT      0
 
-    ; wave 0 loads the first S_NA rows of A, wave 1 the last: for an odd M both load the middle one
-    R4_S_ADD_CO_U32      S_NA, 10, R_IMM(1)
-    R4_S_LSHR_B32        S_NA, S_NA, R_IMM(1)
-    R4_S_SUB_CO_U32      20, 10, S_NA
-    R4_S_MUL_I32         20, 20, S_WAVE             ; first row
+    ; every wave loads ceil(M / NW) rows of A, the last waves the last ones: some rows are loaded twice
+    R4_S_ADD_CO_U32      S_NA, 10, R_IMM(NW - 1)
+    R4_S_LSHR_B32        S_NA, S_NA, R_IMM(NW_LOG2)
+    R4_S_SUB_CO_U32      21, 10, S_NA
+    R4_S_MUL_I32         20, S_NA, S_WAVE
+    G1250_S_MIN_U32      20, 20, 21                 ; first row
     R4_S_MOV_B32_LIT     21, 144
     R4_S_MUL_I32         S_LA, 20, 21
     R4_S_LSHL_B32        20, 20, R_IMM(14)
     R4_S_ADD_CO_U32      6, 6, 20
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_LSHL_B32        20, 2, R_IMM(20)           ; 64 rows of 16384 B, low half
-    R4_S_LSHR_B32        21, 2, R_IMM(12)
+    R4_S_LSHL_B32        20, 2, R_IMM(18 + NCF_LOG2) ; 16 * NCF rows of 16384 B, low half
+    R4_S_LSHR_B32        21, 2, R_IMM(14 - NCF_LOG2)
     R4_S_ADD_CO_U32      8, 8, 20
     R4_S_ADD_CO_CI_U32   9, 9, 21
     R4_S_MOV_B32_LIT     51, 0x01FFFFFF
     R4_S_MOV_B32_LIT     52, 0x80000000
-    R4_S_MOV_B32         22, R_IMM(64)
+    R4_S_MOV_B32         22, R_IMM(16 * NCF)
     DESC                 S_DA, 40, 6, S_NA
     DESC                 S_DB, 64, 8, 22
     R4_S_MOV_B32_LIT     51, 128
@@ -191,7 +203,7 @@ times (256 - 64) db 0
     %assign _s _s + 1
     %endrep
     %assign _i 0
-    %rep 32 * BMT
+    %rep 8 * NCF * BMT
     R4_V_MOV_B32_E32     V_ACC + _i, R_IMM(0)
     %assign _i _i + 1
     %endrep
@@ -230,16 +242,25 @@ times (256 - 64) db 0
     R4_V_AND_B32_E32     V_T, R_IMM(15), 0
     R4_V_LSHLREV_B32_E32 V_T, R_IMM(2), V_T
     R4_V_ADD_NC_U32_E32  V_LOFF, R_VSRC(V_LOFF), V_T
-    R4_S_LSHL_B32        20, 2, R_IMM(8)            ; 64 columns
-    R4_S_ADD_CO_U32      4, 4, 20
-    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_LSHL_B32        20, 2, R_IMM(6 + NCF_LOG2) ; 16 * NCF columns
+    R4_S_ADD_CO_U32      S_ROWP, 4, 20
+    R4_S_ADD_CO_CI_U32   S_ROWP + 1, 5, R_IMM(0)
+    R4_S_MOV_B32_LIT     20, 32 << ROW_LOG2
+    %assign _i 1
+    %rep 2
+    R4_S_ADD_CO_U32      S_ROWP + 2 * _i, S_ROWP + 2 * _i - 2, 20
+    R4_S_ADD_CO_CI_U32   S_ROWP + 2 * _i + 1, S_ROWP + 2 * _i - 1, R_IMM(0)
+    %assign _i _i + 1
+    %endrep
     %assign _i 0
     %rep 8 * BMT
     %assign _row 16 * (_i / 8) + _i % 8
-    R4_S_MOV_B32_LIT     20, _row << ROW_LOG2
-    R4_S_ADD_CO_U32      S_ROWP + 2 * _i, 4, 20
-    R4_S_ADD_CO_CI_U32   S_ROWP + 2 * _i + 1, 5, R_IMM(0)
+%if _row <= 64
     R4_V_ADD_NC_U32_E32  V_T, R_IMM(_row), V_H8
+%else
+    R4_S_MOV_B32_LIT     20, _row
+    R4_V_ADD_NC_U32_E32  V_T, 20, V_H8
+%endif
     G1250_V_CMP_GT_U32_E64 S_MASK + _i, 10, R_VSRC(V_T)
     %assign _i _i + 1
     %endrep
@@ -247,9 +268,12 @@ times (256 - 64) db 0
     %assign _i 0
     %rep 8 * BMT
     R4_S_MOV_B32         S_EXEC_LO, S_MASK + _i
+    %assign _row 16 * (_i / 8) + _i % 8
+    %assign _p S_ROWP + 2 * (_row / 32)
     %assign _c 0
-    %rep 4
-    R4_GLOBAL_STORE_B32  V_LOFF, V_ACC + 8 * (4 * (_i / 8) + _c) + _i % 8, S_ROWP + 2 * _i, 64 * _c
+    %rep NCF
+    %assign _o ((_row % 32) << ROW_LOG2) + 64 * _c
+    R4_GLOBAL_STORE_B32  V_LOFF, V_ACC + 8 * (NCF * (_i / 8) + _c) + _i % 8, _p, _o
     %assign _c _c + 1
     %endrep
     %assign _i _i + 1

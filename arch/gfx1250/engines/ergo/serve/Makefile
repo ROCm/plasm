@@ -120,7 +120,9 @@ TEP4_KERNELS := \
 BUCKET_BM_KERNELS := k_cb_moe_bucket_m64_ergo k_cb_moe_bucket_m128_ergo
 # k_cb_ar_tail_tp4_ergo.asm with AR_NORM: all-reduce + output RMSNorm only (shared expert, small steps)
 AR_NORM_KERNEL := k_cb_ar_norm_tp4_ergo k_cb_ar1w_norm_tp4_ergo
-ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL)
+# k_cb_lmhead_m48_ergo.asm with BM 96
+LM_M96_KERNEL := k_cb_lmhead_m96_ergo
+ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL) $(LM_M96_KERNEL)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
 REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS) k_cb_moe_bucket_m64_ergo $(AR_NORM_KERNEL))
 
@@ -184,6 +186,8 @@ $(BUILD)/k_cb_ar_norm_tp4_ergo.bin: kernels/k_cb_ar_tail_tp4_ergo.asm Makefile |
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DAR_NORM $< -o $@
 $(BUILD)/k_cb_ar1w_norm_tp4_ergo.bin: kernels/k_cb_ar1w_tail_tp4_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DAR_NORM $< -o $@
+$(BUILD)/k_cb_lmhead_m96_ergo.bin: kernels/k_cb_lmhead_m48_ergo.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DBM=96 $< -o $@
 
 check-kernels:
 	@missing=0; for b in $(REQUIRED_BINS); do \
