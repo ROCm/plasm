@@ -109,6 +109,7 @@ typedef struct {
     Dsv41EngineKernel kern_dn_deep;        /* K_MOE_DN_SH deep build, M <= dn_deep_max */
     uint32_t   dn_deep_max;                /* 0 = off */
     Dsv41EngineKernel kern_gu_bn96;        /* M<=16 wide-N MoE GU SH variant (dsv41_launch_gu_bn96) */
+    Dsv41EngineKernel kern_gu_mid;         /* M 17..96 MoE GU SH variant (dsv41_launch_gu_mid) */
     uint64_t          early_kicks;             /* DSV41_EARLY_KICK doorbells rung mid-range */
     Dsv41TileCache   *tcache;                  /* NULL: packed tiles every step (default) */
     int               ix_publish_pending;      /* staged index: each rank publishes at the start of its kargs job */     /* "<stem>_big.bin" of dsv41_kernel_needs_big kernels: launches with M > PL_MAX_M */
@@ -148,6 +149,7 @@ void dsv41_rope_table(float *out, uint32_t max_pos, int yarn);
 void dsv41_engine_use_seam_push(int on);
 void dsv41_engine_use_gu_tile(int on);
 void dsv41_engine_use_gu_bn96(int on);
+void dsv41_engine_use_gu_mid(int on);
 void dsv41_engine_use_dn_tile(int on);
 /* Parse DSV41_SELECT_PACK before init. Unset, empty or 0 uses the standard selector. */
 int dsv41_engine_use_select_pack(const char *value);

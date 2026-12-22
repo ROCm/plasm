@@ -347,7 +347,7 @@ int main(int argc, char **argv) {
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
-        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST",
+        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID",
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
         const char *v = getenv(sw01[i]);
@@ -556,6 +556,15 @@ int main(int argc, char **argv) {
         dsv41_engine_use_gu_bn96(1);
         fprintf(stderr, "server: MoE GU SH M <= %u runs k_dsv41_moe_gu_m16_bn96_k8.bin (block %u, LDS %u; M > %u keeps K4)\n",
                 PL_GU_BN96_MAX_M, PL_GU_BN96_BLOCK, PL_GU_BN96_LDS, PL_GU_BN96_MAX_M);
+    }
+    const char *gu_mid_env = getenv("DSV41_MOE_GU_MID");
+    if (gu_mid_env && !strcmp(gu_mid_env, "1")) {
+        if (!gu_tile_on || !gu_k4_on) { fprintf(stderr, "server: DSV41_MOE_GU_MID=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1\n"); return 2; }
+        if (!(flags & PL_FUSE_SHARED)) { fprintf(stderr, "server: DSV41_MOE_GU_MID=1 needs PL_FUSE_SHARED (%u) in --flags\n", (unsigned)PL_FUSE_SHARED); return 2; }
+        dsv41_kernels_use_gu_mid(1);
+        dsv41_engine_use_gu_mid(1);
+        fprintf(stderr, "server: MoE GU SH M %u..%u runs k_dsv41_moe_gu_w4a8_mid_tile.bin (block %u, LDS %u)\n",
+                PL_GU_MID_MIN_M, (unsigned)PL_MAX_M, PL_GU_MID_BLOCK, PL_GU_MID_LDS);
     }
     const char *dn_deep_env = getenv("DSV41_MOE_DN_DEEP");
     if (dn_deep_env && *dn_deep_env && strcmp(dn_deep_env, "0")) {

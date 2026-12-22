@@ -94,13 +94,18 @@ void dsv41_kernels_use_gu_sh_k4(void) {
     dsv41_kernels[K_MOE_GU_SH].blob = "k_dsv41_moe_gu_w4a8_sh_k4.bin";
 }
 
-static int g_gu_big, g_dn_big, g_gu_bn96;
+static int g_gu_big, g_dn_big, g_gu_bn96, g_gu_mid;
 void dsv41_kernels_use_gu_big(int on) { g_gu_big = on != 0; }
 void dsv41_kernels_use_dn_big(int on) { g_dn_big = on != 0; }
 void dsv41_kernels_use_gu_bn96(int on) { g_gu_bn96 = on != 0; }
 int  dsv41_gu_bn96_enabled(void) { return g_gu_bn96; }
 int  dsv41_launch_gu_bn96(const Dsv41Launch *l) {
     return g_gu_bn96 && l->kernel == K_MOE_GU_SH && l->M <= PL_GU_BN96_MAX_M;
+}
+void dsv41_kernels_use_gu_mid(int on) { g_gu_mid = on != 0; }
+int  dsv41_gu_mid_enabled(void) { return g_gu_mid; }
+int  dsv41_launch_gu_mid(const Dsv41Launch *l) {
+    return g_gu_mid && l->kernel == K_MOE_GU_SH && l->M >= PL_GU_MID_MIN_M && l->M <= PL_MAX_M;
 }
 static int g_gemm_big2d, g_gemm_m32, g_gemm_k4, g_gemm_m16_inreg, g_router_big_v2, g_router_v3, g_router_fast;
 void dsv41_kernels_use_gemm_big2d(int on) { g_gemm_big2d = on != 0; }
@@ -707,11 +712,13 @@ static int moe(Ctx *c) {
         const uint32_t sh_t = dsv41_shared_tasks(M);
         const uint32_t t = max_tasks + sh_t;
         const int bn96 = g_gu_bn96 && M <= PL_GU_BN96_MAX_M;
-        const uint32_t gu_wgs = bn96 ? (sh_t * 18u + max_tasks * 6u) : (t * 18u);
+        const int mid = g_gu_mid && M >= PL_GU_MID_MIN_M && M <= PL_MAX_M;
+        const uint32_t gu_wgs = bn96 || mid ? (sh_t * 18u + max_tasks * 6u) : (t * 18u);
         Dsv41Launch *g = emit(c, K_MOE_GU_SH, gu_wgs, RD(B_XQ, B_TASKS), WR(B_MOE_ACT));
         if (g) {
             g->wt = W_MOE_GU; g->wt2 = W_SH8_GU;
             if (bn96) { g->block = PL_GU_BN96_BLOCK; g->lds = PL_GU_BN96_LDS; }
+            if (mid)  { g->block = PL_GU_MID_BLOCK;  g->lds = PL_GU_MID_LDS; }
         }
         if (!(c->p->flags & PL_FUSE_ZERO)) zero(c, B_MOE_OUT, 4u * M * DIM);
         if (M > 16) {
@@ -885,15 +892,15 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             const uint32_t tt = t + sh_t;
             const int big_gu = l->kernel == K_MOE_GU && dsv41_launch_big(l);
             const int big_dn = l->kernel == K_MOE_DN && dsv41_launch_big(l);
-            const int bn96_gu = dsv41_launch_gu_bn96(l);
+            const int bn96_gu = dsv41_launch_gu_bn96(l), mid_gu = dsv41_launch_gu_mid(l);
             if (l->kernel == K_MOE_GU &&
                 (l->block != (big_gu ? PL_GU_BIG_BLOCK : dsv41_kernels[K_MOE_GU].block) ||
                  l->lds != (big_gu ? PL_GU_BIG_LDS : dsv41_kernels[K_MOE_GU].lds))) {
                 *why = "MoE GU block or LDS differs from blob"; return (int)i + 1;
             }
             if (l->kernel == K_MOE_GU_SH &&
-                (l->block != (bn96_gu ? PL_GU_BN96_BLOCK : dsv41_kernels[K_MOE_GU_SH].block) ||
-                 l->lds != (bn96_gu ? PL_GU_BN96_LDS : dsv41_kernels[K_MOE_GU_SH].lds))) {
+                (l->block != (bn96_gu ? PL_GU_BN96_BLOCK : mid_gu ? PL_GU_MID_BLOCK : dsv41_kernels[K_MOE_GU_SH].block) ||
+                 l->lds != (bn96_gu ? PL_GU_BN96_LDS : mid_gu ? PL_GU_MID_LDS : dsv41_kernels[K_MOE_GU_SH].lds))) {
                 *why = "MoE GU SH block or LDS differs from blob"; return (int)i + 1;
             }
             if (l->kernel == K_MOE_DN &&
@@ -907,7 +914,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                  l->lds != dsv41_kernels[K_MOE_DN_SH].lds)) {
                 *why = "MoE DN SH block or LDS differs from blob"; return (int)i + 1;
             }
-            const uint32_t want_wgs = bn96_gu ? (sh_t * 18u + t * 6u) :
+            const uint32_t want_wgs = bn96_gu || mid_gu ? (sh_t * 18u + t * 6u) :
                 tt * (big_gu ? 3u : big_dn ? 10u : (l->kernel == K_MOE_GU || l->kernel == K_MOE_GU_SH ? 18u : 80u));
             if (l->grid_wgs != want_wgs) { *why = "MoE grid does not match the task bound"; return (int)i + 1; }
             if (a && t > a->max_tasks) { *why = "MoE tasks above the arena capacity"; return (int)i + 1; }

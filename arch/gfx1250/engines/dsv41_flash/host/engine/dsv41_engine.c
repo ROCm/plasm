@@ -76,6 +76,7 @@ static uint8_t *slurp(const char *path, size_t *n) {
 /* the code a launch runs: the big variant for M > PL_MAX_M where the kernel needs one */
 static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l) {
     if (dsv41_launch_gu_bn96(l)) return &e->kern_gu_bn96;
+    if (dsv41_launch_gu_mid(l)) return &e->kern_gu_mid;
     if (l->kernel == K_MOE_DN_SH && l->M <= e->dn_deep_max) return &e->kern_dn_deep;
     if (dsv41_launch_tg1(l)) return &e->kern_tg1[l->kernel];
     if (dsv41_launch_tg2(l)) return &e->kern_tg2[l->kernel];
@@ -90,10 +91,11 @@ extern void kfd_mgpu_enqueue_lamport(int, void *, void *, uint32_t, uint32_t, ui
 /* seam push builds (HC_PUSH, v10): the seam family (HC_SEAM / POST / MIX, every group size) loads the
  * *_push.bin blobs, never the counter builds: the two protocols leave part in different states, so a
  * server must not mix them. Off by default. */
-static int g_seam_push, g_gu_tile, g_dn_tile, g_gu_bn96, g_dn_deep;
+static int g_seam_push, g_gu_tile, g_dn_tile, g_gu_bn96, g_gu_mid, g_dn_deep;
 void dsv41_engine_use_seam_push(int on) { g_seam_push = on != 0; }
 void dsv41_engine_use_gu_tile(int on) { g_gu_tile = on != 0; }
 void dsv41_engine_use_gu_bn96(int on) { g_gu_bn96 = on != 0; }
+void dsv41_engine_use_gu_mid(int on) { g_gu_mid = on != 0; }
 static int g_select_pack;
 int dsv41_engine_use_select_pack(const char *value) {
     g_select_pack = value && !strcmp(value, "1");
@@ -121,6 +123,52 @@ void dsv41_engine_use_dn_deep(int mode) { g_dn_deep = mode; }
 static uint32_t g_dn_deep_max = EN_DN_DEEP_MAX_M;
 void dsv41_engine_set_dn_deep_max(uint32_t max_m) { g_dn_deep_max = max_m; }
 
+/* one extra K_MOE_GU_SH build (BN96 or mid): its own LDS, the same kernargs */
+static int load_gu(Dsv41Engine *e, const char *const *dirs, const char *name, const char *missing, uint32_t want_lds,
+                   Dsv41EngineKernel *ek, const char **why) {
+    uint8_t *b = NULL;
+    size_t n = 0;
+    char p[4096];
+    for (int d = 0; dirs[d] && !b; ++d) {
+        snprintf(p, sizeof p, "%s/%s", dirs[d], name);
+        b = slurp(p, &n);
+    }
+    if (!b) { *why = missing; return -2; }
+    if (n < 260) { free(b); *why = "blob shorter than descriptor + code"; return -2; }
+    uint32_t lds, priv, karg;
+    int64_t entry;
+    uint16_t kprops;
+    memcpy(&lds, b, 4); memcpy(&priv, b + 4, 4); memcpy(&karg, b + 8, 4);
+    memcpy(&entry, b + 16, 8); memcpy(&kprops, b + 56, 2);
+    if (lds != want_lds || karg != dsv41_kernels[K_MOE_GU_SH].karg_size) {
+        free(b); *why = "blob header differs from the kernel table"; return -2;
+    }
+    if (priv || entry != 256 || kprops != 0x0408) {
+        free(b); *why = "blob descriptor: scratch, entry or properties unexpected"; return -2;
+    }
+    /* Other 8-wave builds of this source can have the same size and descriptor.
+     * Pin the checked-in image before any rank receives it. */
+    if (ek == &e->kern_gu_mid) {
+        uint64_t tag = UINT64_C(14695981039346656037);
+        for (size_t i = 0; i < n; ++i) tag = (tag ^ b[i]) * UINT64_C(1099511628211);
+        if (n != 9616u || tag != UINT64_C(0xb0a58349284d7904)) {
+            free(b); *why = "wrong gu_mid image"; return -2;
+        }
+    }
+    ek->lds = lds;
+    ek->karg = karg;
+    const size_t csz = (n + 8191) & ~(size_t)4095;
+    for (int g = 0; g < e->n_gpu; ++g) {
+        uint8_t *c = kfd_mgpu_alloc_vram(g, csz, KFD_ALLOC_VRAM_EXEC);
+        if (!c) { free(b); *why = "code allocation failed"; return -3; }
+        memset(c, 0, csz);
+        memcpy(c, b, n);
+        ek->code[g] = c;
+    }
+    free(b);
+    return 0;
+}
+
 static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **why) {
     if (g_gemm_big2d && !g_gemm_plane) { *why = "gemm_big2d requires gemm_plane"; return -2; }
     if (dsv41_gemm_m32_enabled() && !g_gemm_plane) { *why = "gemm_m32x64 requires gemm_plane"; return -2; }
@@ -134,6 +182,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (g_gu_bn96 && !g_gu_tile) { *why = "DSV41_MOE_GU_BN96=1 requires DSV41_MOE_GU_TILE=1"; return -2; }
     if (g_gu_bn96 && (dsv41_kernels[K_MOE_GU_SH].block != 128u || dsv41_kernels[K_MOE_GU_SH].lds != 12288u)) {
         *why = "DSV41_MOE_GU_BN96=1 requires DSV41_MOE_GU_SH_K4=1 for M > 16 fallback"; return -2;
+    }
+    if (g_gu_mid != dsv41_gu_mid_enabled()) { *why = "gu_mid mismatch between planner and engine"; return -2; }
+    if (g_gu_mid && (!g_gu_tile || dsv41_kernels[K_MOE_GU_SH].block != 128u)) {
+        *why = "DSV41_MOE_GU_MID=1 requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1"; return -2;
     }
     if (g_dn_deep < 0 || g_dn_deep > 2) { *why = "invalid DSV41_MOE_DN_DEEP mode (want 0, 1, or 2)"; return -2; }
     if (g_dn_deep && !g_dn_tile) { *why = "DSV41_MOE_DN_DEEP requires DSV41_MOE_DN_TILE=1"; return -2; }
@@ -300,37 +352,12 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         free(b);
     }
     if (g_gu_bn96) {
-        uint8_t *b = NULL;
-        size_t n = 0;
-        char p[4096];
-        for (int d = 0; dirs[d] && !b; ++d) {
-            snprintf(p, sizeof p, "%s/k_dsv41_moe_gu_m16_bn96_k8.bin", dirs[d]);
-            b = slurp(p, &n);
-        }
-        if (!b) { *why = "missing k_dsv41_moe_gu_m16_bn96_k8.bin"; return -2; }
-        if (n < 260) { free(b); *why = "blob shorter than descriptor + code"; return -2; }
-        uint32_t lds, priv, karg;
-        int64_t entry;
-        uint16_t kprops;
-        memcpy(&lds, b, 4); memcpy(&priv, b + 4, 4); memcpy(&karg, b + 8, 4);
-        memcpy(&entry, b + 16, 8); memcpy(&kprops, b + 56, 2);
-        if (lds != PL_GU_BN96_LDS || karg != dsv41_kernels[K_MOE_GU_SH].karg_size) {
-            free(b); *why = "blob header differs from the kernel table"; return -2;
-        }
-        if (priv || entry != 256 || kprops != 0x0408) {
-            free(b); *why = "blob descriptor: scratch, entry or properties unexpected"; return -2;
-        }
-        e->kern_gu_bn96.lds = lds;
-        e->kern_gu_bn96.karg = karg;
-        const size_t csz = (n + 8191) & ~(size_t)4095;
-        for (int g = 0; g < e->n_gpu; ++g) {
-            uint8_t *c = kfd_mgpu_alloc_vram(g, csz, KFD_ALLOC_VRAM_EXEC);
-            if (!c) { free(b); *why = "code allocation failed"; return -3; }
-            memset(c, 0, csz);
-            memcpy(c, b, n);
-            e->kern_gu_bn96.code[g] = c;
-        }
-        free(b);
+        const int rc = load_gu(e, dirs, "k_dsv41_moe_gu_m16_bn96_k8.bin", "missing k_dsv41_moe_gu_m16_bn96_k8.bin", PL_GU_BN96_LDS, &e->kern_gu_bn96, why);
+        if (rc) return rc;
+    }
+    if (g_gu_mid) {
+        const int rc = load_gu(e, dirs, "k_dsv41_moe_gu_w4a8_mid_tile.bin", "missing k_dsv41_moe_gu_w4a8_mid_tile.bin", PL_GU_MID_LDS, &e->kern_gu_mid, why);
+        if (rc) return rc;
     }
     return 0;
 }
@@ -898,6 +925,7 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
             if (built && !e->grid[r][i] && l->kernel != K_CSA2) { *why = "built launch with grid 0"; return -12; }
             if (built && e->grid[r][i] && !ekern(e, l)->code[g] && !e->allow_missing) {
                 *why = dsv41_launch_gu_bn96(l) ? "MoE GU BN96 launch without k_dsv41_moe_gu_m16_bn96_k8.bin"
+                     : dsv41_launch_gu_mid(l) ? "MoE GU mid launch without k_dsv41_moe_gu_w4a8_mid_tile.bin"
                      : dsv41_launch_tg1(l) ? "seam tg1 launch without the _tg1 blob"
                      : dsv41_launch_tg2(l) ? "seam tg2 launch without the _tg2 blob"
                      : dsv41_launch_kv4(l) ? "KV4 launch without the _kv4 blob"

@@ -519,6 +519,53 @@ int main(int argc, char **argv) {
                n_bn96, n_k4, why[0] ? why : "ok", !bad && n_bn96 > 200 && n_k4 > 100 ? "PASS" : "FAIL");
         ok &= !bad && n_bn96 > 200 && n_k4 > 100;
     }
+    /* gu_mid opt-in: 17 <= l->M <= 96, target and draft layers -> block 256, LDS 49152, grid sh*18 + T*6; the rest unchanged */
+    {
+        const char *why = "";
+        int bad = 0;
+        uint32_t n_mid = 0, n_draft = 0, n_rest = 0;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        dsv41_kernels_use_gu_sh_k4();
+        for (int bn = 0; bn < 2; ++bn) for (uint32_t M = 1; M <= 96 && !bad; ++M) {
+            dsv41_kernels_use_gu_bn96(bn);
+            const uint32_t B = M / 6 < 16 ? M / 6 : 16;        /* draft rows 5 B: up to 80 */
+            for (int on = 0; on < 2; ++on) {
+                dsv41_kernels_use_gu_mid(on);
+                bad |= dsv41_plan_step(on ? &P : &Q, M, f) != 0;
+                if (B) bad |= dsv41_append_draft_rows(on ? &P : &Q, M, B, B > 6 ? 0 : 6) != 0;
+            }
+            bad |= dsv41_plan_check(&P, &A, &why) != 0 || P.n != Q.n;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                Dsv41Launch want = Q.l[i];
+                if (l->kernel == K_MOE_GU_SH && l->M >= 17 && l->M <= 96) {
+                    const uint32_t p3 = 3u * l->M, u3 = p3 < 128u ? p3 : 128u;
+                    const uint32_t t = l->layer >= 40 ? u3 + (p3 - u3) / 16u : dsv41_moe_tasks_bound(l->M);
+                    want.block = 256; want.lds = 49152; want.grid_wgs = 18u * ((l->M + 15u) / 16u) + 6u * t;
+                    ++n_mid; n_draft += l->layer >= 40;
+                    bad |= !dsv41_launch_gu_mid(l);
+                } else { ++n_rest; bad |= dsv41_launch_gu_mid(l); }
+                bad |= memcmp(l, &want, sizeof want) != 0;
+            }
+            if (bad) printf("gu_mid: M=%u bn96=%d differs (%s)\n", M, bn, why);
+        }
+        if (!bad) {
+            dsv41_plan_step(&P, 42, f);
+            memcpy(&Q, &P, sizeof P); Q.l[find(&Q, K_MOE_GU_SH, 0)].block = 128;
+            ok &= expect_reject("gu_mid wrong block", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P); Q.l[find(&Q, K_MOE_GU_SH, 0)].lds = 12288;
+            ok &= expect_reject("gu_mid wrong LDS", &A, "MoE GU SH block or LDS differs from blob");
+            memcpy(&Q, &P, sizeof P); Q.l[find(&Q, K_MOE_GU_SH, 0)].grid_wgs -= 6;
+            ok &= expect_reject("gu_mid grid one task short", &A, "MoE grid does not match the task bound");
+        }
+        dsv41_kernels_use_gu_mid(0); dsv41_kernels_use_gu_bn96(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        const int good = !bad && n_mid > 6000 && n_draft > 100 && n_rest > 1000;
+        printf("gu_mid opt-in: %u mid launches (%u draft), %u other launches unchanged, plan_check %s -> %s\n",
+               n_mid, n_draft, n_rest, why[0] ? why : "ok", good ? "PASS" : "FAIL");
+        ok &= good;
+    }
     ok &= check_blobs(argc, argv);
     printf(ok ? "PLAN_OK\n" : "PLAN_FAIL\n");
     return ok ? 0 : 1;

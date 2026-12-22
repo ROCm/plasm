@@ -198,6 +198,15 @@ void dsv41_kernels_use_gu_sh_k4(void);
 void dsv41_kernels_use_gu_bn96(int on);
 int  dsv41_gu_bn96_enabled(void);
 int  dsv41_launch_gu_bn96(const Dsv41Launch *l);
+/* opt-in (DSV41_MOE_GU_MID=1, requires DSV41_MOE_GU_TILE=1 and DSV41_MOE_GU_SH_K4=1): K_MOE_GU_SH launches with
+ * PL_GU_MID_MIN_M <= l->M <= PL_MAX_M run k_dsv41_moe_gu_w4a8_mid_tile.bin (block 256, LDS 49152,
+ * grid = sh * 18 + T * 6 WGs; same kernargs and output bytes as the K4 build). H 5120 and I_local 576 only. */
+#define PL_GU_MID_MIN_M 17u
+#define PL_GU_MID_BLOCK 256u
+#define PL_GU_MID_LDS   49152u
+void dsv41_kernels_use_gu_mid(int on);
+int  dsv41_gu_mid_enabled(void);
+int  dsv41_launch_gu_mid(const Dsv41Launch *l);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u
 #define PL_GU_BIG_LDS   12288u

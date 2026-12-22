@@ -90,6 +90,7 @@ static void fill_bind(Dsv41Engine *e, uint8_t *dummy) {
 static void *want_code(const Dsv41Engine *e, const Dsv41Launch *l, int gpu) {
     const int k = l->kernel;
     if (dsv41_launch_gu_bn96(l)) return e->kern_gu_bn96.code[gpu];
+    if (k == K_MOE_GU_SH && dsv41_gu_mid_enabled() && l->M >= 17 && l->M <= 96) return e->kern_gu_mid.code[gpu];
     if (k == K_MOE_DN_SH && l->M <= e->dn_deep_max) return e->kern_dn_deep.code[gpu];
     if (dsv41_kernel_has_tg1(k)) {
         const uint32_t t = dsv41_launch_seam_tg(l);
@@ -517,6 +518,54 @@ int main(int argc, char **argv) {
         dsv41_engine_use_dn_deep(0);
         dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
         printf("gu_bn96 + dn_deep(1/2) + router_fast combo + mixed draft: %s\n", fails ? "FAIL" : "PASS");
+    }
+    /* gu_mid: guards, then the build by M, alone and with BN96 */
+    {
+        static Dsv41Engine em;
+        const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED;
+        const char *const *dirs = (const char *const *)argv + 1;
+        const Dsv41KernelInfo saved_gu_sh = dsv41_kernels[K_MOE_GU_SH];
+        dsv41_kernels_use_gu_sh_k4();
+        dsv41_kernels_use_gu_mid(1); dsv41_engine_use_gu_mid(0); dsv41_engine_use_gu_tile(1);
+        CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid mismatch not rejected");
+        dsv41_engine_use_gu_mid(1); dsv41_engine_use_gu_tile(0);
+        CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid without gu_tile not rejected");
+        dsv41_engine_use_gu_tile(1); dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid without gu_sh_k4 not rejected");
+        dsv41_kernels_use_gu_sh_k4();
+        {
+            const char *none[] = {"/nonexistent_dir_for_gu_mid_test", NULL};
+            CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, none, 1, &why) == -2 && (dsv41_seam_tg1_v2() || strstr(why, "mid_tile")), "missing gu_mid blob: %s", why);   /* v2: its own missing blob comes first */
+        }
+        for (int bn = 0; bn < 2; ++bn) {
+            dsv41_kernels_use_gu_bn96(bn); dsv41_engine_use_gu_bn96(bn);
+            const int rc = dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why);
+            CHECK(rc == 0, "gu_mid engine_init: %s", why);
+            if (rc) continue;
+            CHECK(em.kern_gu_mid.lds == PL_GU_MID_LDS && em.kern_gu_mid.code[0], "gu_mid blob");
+            fill_bind(&em, dummy);
+            static const uint32_t ms[6] = {6, 16, 17, 42, 95, 96};
+            for (int i = 0; i < 6; ++i) {
+                const uint32_t n0 = fake_n, mid = ms[i] >= 17;
+                uint32_t nm = 0, nk = 0, nb = 0;
+                step_and_check(&em, ms[i], 0, 0, 0, 0, 9999);
+                for (uint32_t q = n0; q < fake_n; ++q) {
+                    const int g = fake_log[q].gpu;
+                    if (fake_log[q].desc == em.kern_gu_mid.code[g]) {
+                        ++nm;
+                        CHECK(fake_log[q].block_x == 256u && fake_log[q].lds == 49152u, "gu_mid packet: block %u LDS %u", fake_log[q].block_x, fake_log[q].lds);
+                    }
+                    nk += fake_log[q].desc == em.kern[K_MOE_GU_SH].code[g];
+                    nb += bn && fake_log[q].desc == em.kern_gu_bn96.code[g];
+                }
+                CHECK(nm == (mid ? 160u : 0u) && nb == (!mid && bn ? 160u : 0u) && nk == (!mid && !bn ? 160u : 0u), "M=%u bn96=%d: %u mid, %u bn96, %u k4", ms[i], bn, nm, nb, nk);
+            }
+            dsv41_engine_fini(&em);
+        }
+        dsv41_kernels_use_gu_mid(0); dsv41_engine_use_gu_mid(0);
+        dsv41_kernels_use_gu_bn96(0); dsv41_engine_use_gu_bn96(0); dsv41_engine_use_gu_tile(0);
+        dsv41_kernels[K_MOE_GU_SH] = saved_gu_sh;
+        printf("gu_mid guards + build by M: %s\n", fails ? "FAIL" : "PASS");
     }
     free(dummy);
     if (getenv("DSV41_EARLY_KICK")) {
