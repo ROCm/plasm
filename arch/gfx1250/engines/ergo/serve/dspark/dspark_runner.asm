@@ -209,18 +209,18 @@ g_dsp_smd_on:      dd 1
 ; 1: context attention by k_dsp_attn_bf16 + k_dsp_attn_merge_bf16, 0: by k_dsp_gqa_splitkv + its merge. --dsp-attn2 0|1, read
 ; at init (loads the kernels) and at every step.
 global g_dsp_attn2
-g_dsp_attn2:       dd 0
+g_dsp_attn2:       dd 1
 ; 1: k_dsp_markov_wmma adds the Markov bias, 0: k_dsp_markov_bias. Read by ergo_cb_dspark_init, which
 ; clears it when the image is missing.
 global g_dsp_fast_markov
-g_dsp_fast_markov: dd 0
+g_dsp_fast_markov: dd 1
 ; 1: the final norm and the LM head run on the K drafted rows of a request, packed; the logit rows of a
 ; request are then K rows apart. 0: on all 8 slot rows. Cleared like g_dsp_fast_markov.
 global g_dsp_lm_rows
-g_dsp_lm_rows:     dd 0
+g_dsp_lm_rows:     dd 1
 ; 1: dsp_norm runs k_dsp_trunk_norm, 0: k_df_dyn_conv_res_rmsnorm. Same bits. Cleared like g_dsp_fast_markov.
 global g_dsp_fast_norm
-g_dsp_fast_norm:   dd 0
+g_dsp_fast_norm:   dd 1
 dsp_topk_lds:      dd 1536                      ; LDS bytes of the DSK_SAMPLE_TOPK image
 global dsp_kern_count
 dsp_kern_count:    dd DSK_COUNT                 ; dsp_kern entries a GPU, for the kernel stamps

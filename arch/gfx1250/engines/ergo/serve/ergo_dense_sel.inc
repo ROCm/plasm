@@ -166,13 +166,13 @@ cb_dg_sel_router:                 ; (M_max, kid; -1 = cb_disp_gemm_bf16_opt)
 cb_dg_sel_l0up:                 ; (M_max, kid; -1 = cb_disp_gemm_bf16_opt)
     dd 0x20, CK_DG_20
     dd 0x40, CK_DG_21
-    dd 0x80, CK_DG_22
+    dd 0x80, CK_DG_23
     dd 0x100, CK_DG_23
     dd 0xffffffff, CK_DG_24
 cb_dg_sel_l0dn:                 ; (M_max, kid; -1 = cb_disp_gemm_bf16_opt)
     dd 0x20, CK_DG_25
     dd 0x40, CK_DG_26
-    dd 0x80, CK_DG_27
+    dd 0x80, CK_DG_28
     dd 0x100, CK_DG_28
     dd 0xffffffff, CK_DG_29
 %endmacro

@@ -118,7 +118,7 @@ align 4
 global ergo_fast_topk
 ; read by ergo_sample_init and ergo_cb_dspark_init. 1: k_cb_lmhead_topk_hist_ergo finds the
 ; candidates of target and drafter rows, 0: k_cb_lmhead_sample_topk_ergo
-ergo_fast_topk: dd 0
+ergo_fast_topk: dd 1
 s_kern_lds:     dd ES_KERN_LDS
 
 section .bss

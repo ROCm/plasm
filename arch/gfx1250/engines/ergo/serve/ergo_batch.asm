@@ -694,9 +694,9 @@ global ergo_attn_bf16
 global ergo_attn_bf16kv
 ergo_ar_ov:         dd 0                ; 1 (needs the second AQL queue): shared expert + FFN all-reduce in 4 row chunks, AR on queue B
 global ergo_qkv_fused
-ergo_qkv_fused:     dd 0                ; 1: steps of up to 16 * CK_QKV_FUSED_N rows run A2 and A3 as one kernel (CK_QKV_FUSED)
+ergo_qkv_fused:     dd 1                ; 1: steps of up to 16 * CK_QKV_FUSED_N rows run A2 and A3 as one kernel (CK_QKV_FUSED)
 global ergo_swa_fused
-ergo_swa_fused:     dd 0                ; 1: sliding-window layers of steps with up to SWF_MAX_TILES tiles, none of them prefill, run A4 and
+ergo_swa_fused:     dd 1                ; 1: sliding-window layers of steps with up to SWF_MAX_TILES tiles, none of them prefill, run A4 and
                                         ;    A4b as one kernel (CK_SWA_FUSED)
 global ergo_sh_q2, ergo_shq2_max
 extern kfd_mgpu_signal_nobar
@@ -727,11 +727,11 @@ cb_ar_tail_now:     dd 0                ; this step takes that path
 ergo_ar1w_max:      dd 21               ; those of up to this many rows take the one-hop single-wave kernels (CK_AR1W_*; no gain above)
 global ergo_ar_tail, ergo_ar1w_max
 ; All-reduces whose BF16 partials the producer pushes into the AG inboxes of all four GPUs (0 = off):
-ergo_ar_push_attn:  dd 0                ; steps of up to this many rows (at most 256): o_proj through a CK_DGP_BASE image, then
+ergo_ar_push_attn:  dd 128              ; steps of up to this many rows (at most 256): o_proj through a CK_DGP_BASE image, then
                                         ;    CK_AR1P_TAIL without a barrier
-ergo_ar_push_ffn:   dd 0                ; small steps (cb_sm_ov_now) of up to this many rows: CK_SCAT_AR1P in place of the expert
+ergo_ar_push_ffn:   dd 256              ; small steps (cb_sm_ov_now) of up to this many rows: CK_SCAT_AR1P in place of the expert
                                         ;    scatter and the FFN all-reduce + tail
-ergo_ar_push_sh:    dd 0                ; small steps (cb_sm_ov_now) of up to this many rows (at most 256): the shared expert's down
+ergo_ar_push_sh:    dd 256              ; small steps (cb_sm_ov_now) of up to this many rows (at most 256): the shared expert's down
                                         ;    projection through a CK_DGP_BASE image, then CK_AR1P_NORM without a barrier
 cb_ar_pa_now:       dd 0                ; this step's attention takes that path
 cb_ar_ps_now:       dd 0                ; ... its shared experts
@@ -744,7 +744,7 @@ global ergo_ar_push_attn, ergo_ar_push_ffn, ergo_ar_push_sh
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
-ergo_router_fused:  dd 0                ; 1: steps of up to CB_RF_MAX_M rows run router GEMM, top-8 and buckets as one dispatch
+ergo_router_fused:  dd 1                ; 1: steps of up to CB_RF_MAX_M rows run router GEMM, top-8 and buckets as one dispatch
                                         ;    (k_cb_router_fused_ergo); the shared expert then runs beside the expert GEMMs
 cb_rf_now:          dd 0                ; this step takes that path
 global ergo_router_fused
@@ -768,7 +768,7 @@ ergo_shtp_min_m:    dd 0
 %endif
 ergo_dense_gl:      dd 1                ; 1: dense GEMMs through cb_disp_dense's Gluon images; 0: cb_disp_gemm_bf16_opt only
 global ergo_lm_dense
-ergo_lm_dense:      dd 0                ; 1: LM heads (target and drafter) of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo,
+ergo_lm_dense:      dd 1                ; 1: LM heads (target and drafter) of 17..48 / 49..96 rows through k_cb_lmhead_m48 / m96_ergo,
                                         ;    larger ones through ergo_dense_lmhead; ergo_cb_init clears it when an image is missing
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
 ergo_kstamp_dsp:    dd 0                ; 1: stamp the drafter's steps instead of the forwards
