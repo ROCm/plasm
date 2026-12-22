@@ -36,6 +36,14 @@
 bits 64
 %include "rdna4_gfx12.inc"
 
+; Conservative build (make KDEFS=-DMG_SAFE_LOADCNT): every partial s_wait_loadcnt becomes 0,
+; for use if in-order load completion is ever in doubt. Outputs are identical either way.
+%ifdef MG_SAFE_LOADCNT
+%define SAFE_CNT(n) 0
+%else
+%define SAFE_CNT(n) (n)
+%endif
+
 %macro R4_V_WMMA_F32_16X16X16_F16 4         ; vdst(8), src0(4), src1(4), src2(8 or R_IMM(0))
     dd (0xCC404000 | ((%1) & 0xFF))
     dd (0x18000000 | (((%4) & 0x1FF) << 18) | (((%3) & 0x1FF) << 9) | ((%2) & 0x1FF))
@@ -421,7 +429,7 @@ times (256 - 64) db 0
 
     ; S^T = K x Q^T
     ; (Q = Q_hi + Q_lo in F16: near-F32 scores from the exact F16 K)
-    R4_S_WAIT_LOADCNT    8
+    R4_S_WAIT_LOADCNT    SAFE_CNT(8)
     R4_V_WMMA_F32_16X16X16_F16 72, R_VSRC(128), R_VSRC(192), R_IMM(0)
     R4_V_WMMA_F32_16X16X16_F16 72, R_VSRC(128), R_VSRC(80), R_VSRC(72)
 %assign _db 1

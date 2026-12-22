@@ -36,8 +36,8 @@ for k in $KERNELS; do
   cp "$KBIN/$k.bin" build/
 done
 
-W_CB=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs "-DMG_MAX_SEQ=$MAX_SEQ" "-DMG_MAX_SLOTS=$MAX_SLOTS" "-DDF_B=$DF_B")
-W_CLI=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs "-DMG_MAX_SEQ=$MAX_SEQ" -DMG_MAX_SLOTS=1 "-DDF_B=$DF_B")
+W_CB=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 "-DMG_MAX_SEQ=$MAX_SEQ" "-DMG_MAX_SLOTS=$MAX_SLOTS" "-DDF_B=$DF_B")
+W_CLI=(-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DGFX1151 "-DMG_MAX_SEQ=$MAX_SEQ" -DMG_MAX_SLOTS=1 "-DDF_B=$DF_B")
 "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" "${W_CB[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse.o
 "$NASM" "${W_CLI[@]}" -I.. -I. -f elf64 gguf_muse.asm -o build/gguf_muse_cli.o

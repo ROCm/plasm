@@ -865,6 +865,12 @@ kfd_init:
     mov rsi,KFD_ALLOC_GTT_COHERENT
     call kfd_alloc
     mov [kprof_ts],rax
+    test rax,rax
+    jnz .kprof_off
+    ; No timestamp buffer: the profiler stays off, so close its output file
+    mov edi,[kprof_fd]
+    mov eax,SYS_close
+    syscall
 .kprof_off:
     xor eax,eax
     jmp .ret
@@ -1381,6 +1387,13 @@ kfd_fini:
     mov eax,SYS_ioctl
     syscall
 
+    ; Profiler output file (open iff the profiler is on)
+    cmp qword [kprof_ts],0
+    je .no_kprof
+    mov edi,[kprof_fd]
+    mov eax,SYS_close
+    syscall
+.no_kprof:
     mov edi,[fd_drm]
     mov eax,SYS_close
     syscall
