@@ -3153,12 +3153,8 @@ cb_disp_router_fused:
     mov     ecx, 48
     div     ecx                             ; row tiles
     mov     [r12 + 0x7C], eax
-    mov     r14d, 512                       ; one tile: every second workgroup is idle (kernel header)
-    cmp     eax, 1
-    je      .grid
     mov     r14d, eax
     shl     r14d, 8
-.grid:
     inc     r14d
     shl     r14d, 5                         ; workgroups of 32 threads
     mov     edi, ebx

@@ -80,7 +80,7 @@ def bucket(M, t):
 prev = [0, 0]                                   # scratch buffer of the last fused dispatch, its rows
 def fused(M, r, wn, lo, t):
     nt = cd(M, 48); p, mp = prev; prev[:] = 1 - p, M
-    return head(a.image, 32, (nt * 256 if nt > 1 else 512) + 1, 16896, 144) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 ptr mail",
+    return head(a.image, 32, nt * 256 + 1, 16896, 144) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 ptr mail",
         f"arg 40 ptr ids{t}", f"arg 48 ptr wts{t}", f"arg 56 ptr te{t}", f"arg 64 ptr tt{t}", f"arg 72 ptr sl{t}", f"arg 80 ptr mt{t}", f"arg 88 u32 {M}",
         f"arg 92 u32 {max_tiles(M)}", f"arg 96 u32 {r}", f"arg 100 u32 {SCALE}", "arg 104 ptr err", f"arg 112 ptr {lo}" if lo else "arg 112 null",
         f"arg 120 u32 {a.spin}", f"arg 124 u32 {nt}", f"arg 128 ptr part{p}", f"arg 136 u32 {mp}", "arg 140 u32 0"]

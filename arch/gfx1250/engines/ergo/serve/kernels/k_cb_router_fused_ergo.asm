@@ -7,9 +7,7 @@
 ; Replaces k_cb_dense_router_* -> k_ergo_router -> k_cb_moe_bucket_fast (16-row tiles) for M <= 224.
 ; Same outputs: ids, weights, tile_local_e, tile_tok_ids, tok_tile_slot, meta[0], in the same order.
 ;
-; Launch: block 32 (one wave a workgroup), NT = ceil(M / 48), grid = NT * 256 + 1 workgroups, but 513
-; for NT = 1: there every second workgroup of an XCD ends at once (the dispatcher puts two in a row on
-; the same CU, and the loads of A are bound by its address unit).
+; Launch: block 32 (one wave a workgroup), NT = ceil(M / 48), grid = NT * 256 + 1 workgroups.
 ;   A  units g < NT * 256: 48 rows x 32 experts x 256 inputs. g = tile * 256 + n * 32 + s:
 ;      inputs s * 256 .. + 255, experts x + 32 j with x = 4n .. 4n + 3, j = 0..7.
 ;      Partial logits go to part[row][s][x][j].
@@ -154,25 +152,8 @@ _code:
     R4_S_MOV_B32_LIT     S_CNT, SPIN_LIMIT
     G1250_S_CSELECT_B32  S_CNT, S_CNT, S_SPIN
     R4_S_LSHL_B32        41, S_NT, R_IMM(8)
-    R4_S_CMP_EQ_U32      S_NT, R_IMM(1)
-    R4_S_CBRANCH_SCC0    .all_real
-    R4_S_LSHL_B32        41, 41, R_IMM(1)           ; one tile: only every second workgroup of an XCD works
     R4_S_CMP_LT_U32      S_G, 41
     R4_S_CBRANCH_SCC0    .tables
-    R4_S_AND_B32         38, S_G, R_IMM(8)
-    R4_S_CMP_EQ_U32      38, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .idle
-    R4_S_AND_B32         38, S_G, R_IMM(7)
-    R4_S_LSHR_B32        S_G, S_G, R_IMM(4)
-    R4_S_LSHL_B32        S_G, S_G, R_IMM(3)
-    R4_S_OR_B32          S_G, S_G, 38
-    R4_S_BRANCH          .unit
-.idle:
-    R4_S_ENDPGM
-.all_real:
-    R4_S_CMP_LT_U32      S_G, 41
-    R4_S_CBRANCH_SCC0    .tables
-.unit:
     R4_S_LSHR_B32        37, S_G, R_IMM(8)          ; t = row tile
     R4_S_LSHR_B32        40, S_G, R_IMM(5)
     R4_S_AND_B32         40, 40, R_IMM(7)           ; n
@@ -355,11 +336,10 @@ _code:
     MSB 0
 %endmacro
 .row:
-    R4_S_LSHL_B32        70, S_NT, R_IMM(3)         ; early polls only slow the writers down (measured)
-    R4_S_ADD_CO_U32      71, 70, R_IMM(24)
-    R4_S_CMP_LT_U32      S_M, R_IMM(32)
-    G1250_S_CSELECT_B32  70, 70, 71
-    dd 0xBE805800 | 70                              ; s_sleep_var s70: units of 64 clocks
+    R4_S_MUL_I32         70, S_M, R_IMM(5)          ; early polls only slow the writers down: sleep
+    R4_S_LSHR_B32        70, 70, R_IMM(4)           ; 8 + 5 M / 16 units of 64 clocks (tuned)
+    R4_S_ADD_CO_U32      70, 70, R_IMM(8)
+    dd 0xBE805800 | 70                              ; s_sleep_var s70
     R4_S_LSHL_B32        48, S_G, R_IMM(15)
     ADDR64               48, S_PART, 48
     R4_S_MOV_B32         76, R_IMM(0)
@@ -428,6 +408,12 @@ _code:
     %assign _g _g + 1
     %endrep
     R4_S_SUB_CO_U32      S_CNT, S_CNT, R_IMM(1)
+    R4_S_MOV_B32_LIT     69, 0x000003FF
+    R4_S_AND_B32         68, S_CNT, 69
+    R4_S_CMP_EQ_U32      68, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .row_more
+    R4_S_WAIT_LOADCNT    0                          ; both exits below: no loads in flight
+.row_more:
     LAMP_POLL_TAIL       S_CNT, .row_poll
 
 .row_in:
