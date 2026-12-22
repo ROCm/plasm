@@ -14,7 +14,7 @@ NASMFLAGS := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
 CFLAGS    := -O2 -Wall -Wextra -Werror -std=c11
 PYTHON    ?= python3
 
-CORE_OBJS := http_epoll.o paged_kv.o radix_tree.o scheduler.o
+CORE_OBJS := http_epoll.o paged_kv.o radix_tree.o scheduler.o kv_host_tier.o kv_offload.o
 LIB_OBJS  := $(CORE_OBJS) plasm_serve.o
 TEST_OBJS := paged_kv.o radix_tree.o
 SCHED_TEST_OBJS := paged_kv.o radix_tree.o scheduler.o
@@ -26,12 +26,27 @@ CONN_TEST := test_openai_serve_conn
 TARGET    := test_serving_phase1
 EVICT_TEST := test_scheduler_evict
 PREEMPT_TEST := test_scheduler_preempt
+SWA_MATCH_TEST := test_radix_swa_match
+STALL_TEST := test_http_write_stall
+BIG_TEST := test_scheduler_big
+RR_TEST := test_scheduler_512
 SWA_COMMIT_TEST := test_scheduler_swa_commit
+HOST_TIER_TEST := test_kv_host_tier
+SWA_PRESSURE_TEST := test_scheduler_swa_pressure
+# DSv4.1 window (128 tokens = 8 pages): the host tier, offload and SWA pressure tests link objects
+# built with that window (the DSv4.1 server's settings) so the planner and the radix hit rule agree.
+HOST_TIER_TEST_OBJS := paged_kv_w128.o radix_tree_w128.o kv_host_tier_w128.o
+OFFLOAD_TEST := test_kv_offload
+OFFLOAD_TEST_OBJS := $(HOST_TIER_TEST_OBJS) kv_offload_w128.o
+
+%_w128.o: %.asm serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
 
 .PHONY: all objs test test-sanitize verify-zero-libc clean
 
-all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) \
-     $(TOOL_TEST) $(CONN_TEST)
+all: $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+     $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
+     $(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) $(TOOL_TEST) $(CONN_TEST)
 
 objs: $(LIB_OBJS) $(TOOL_OBJS)
 
@@ -42,6 +57,12 @@ paged_kv.o: paged_kv.asm serving_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 radix_tree.o: radix_tree.asm serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
+
+kv_host_tier.o: kv_host_tier.asm serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
+
+kv_offload.o: kv_offload.asm serving_consts.inc
 	$(NASM) $(NASM_INC) $(NASMFLAGS) $< -o $@
 
 scheduler.o: scheduler.asm scheduler_consts.inc serving_consts.inc
@@ -84,14 +105,50 @@ $(EVICT_TEST): test_scheduler_evict.c $(SCHED_TEST_OBJS)
 $(PREEMPT_TEST): test_scheduler_preempt.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
+$(SWA_MATCH_TEST): test_radix_swa_match.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) -DWIN=2048u $< $(SCHED_TEST_OBJS) -o $@
+
+$(STALL_TEST): test_http_write_stall.c http_epoll.o
+	$(CC) $(CFLAGS) $< http_epoll.o -lpthread -o $@
+
+$(BIG_TEST): test_scheduler_big.c $(SCHED_TEST_OBJS)
+	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
+
+scheduler_512_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DSCHED_MAX_REQS=512 -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
+
+$(RR_TEST): test_scheduler_big.c paged_kv_w128.o radix_tree_w128.o scheduler_512_w128.o
+	$(CC) $(CFLAGS) -DSCHED_MAX_REQS=512 $^ -o $@
+
+$(HOST_TIER_TEST): test_kv_host_tier.c $(HOST_TIER_TEST_OBJS)
+	$(CC) $(CFLAGS) -DWIN_PAGES=8 $< $(HOST_TIER_TEST_OBJS) -o $@
+
+$(OFFLOAD_TEST): test_kv_offload.c $(OFFLOAD_TEST_OBJS)
+	$(CC) $(CFLAGS) -DWIN_PAGES=8 $< $(OFFLOAD_TEST_OBJS) -o $@
+
 $(SWA_COMMIT_TEST): test_scheduler_swa_commit.c $(SCHED_TEST_OBJS)
 	$(CC) $(CFLAGS) $< $(SCHED_TEST_OBJS) -o $@
 
-test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
+scheduler_pressure_w128.o: scheduler.asm scheduler_consts.inc serving_consts.inc
+	$(NASM) $(NASM_INC) $(NASMFLAGS) -DKV_SWA_WINDOW_DEFAULT=128 -DKV_SWA_MAX_PAGES_DEFAULT=8 $< -o $@
+
+$(SWA_PRESSURE_TEST): test_scheduler_swa_pressure.c paged_kv_w128.o radix_tree_w128.o scheduler_pressure_w128.o
+	$(CC) $(CFLAGS) $^ -o $@
+
+test: $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) $(RR_TEST) \
+      $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(OFFLOAD_TEST) \
+      $(TOOL_TEST) $(CONN_TEST) $(TOOL_LIB) $(SERVE_BIN)
 	./$(TARGET)
+	./$(HOST_TIER_TEST)
+	./$(OFFLOAD_TEST)
 	./$(EVICT_TEST)
 	./$(PREEMPT_TEST)
+	./$(SWA_MATCH_TEST)
+	./$(STALL_TEST)
+	./$(BIG_TEST)
+	./$(RR_TEST)
 	./$(SWA_COMMIT_TEST)
+	./$(SWA_PRESSURE_TEST)
 	./$(TOOL_TEST)
 	./$(CONN_TEST)
 	$(PYTHON) -I gen_qwen4_ucls.py --check
@@ -145,7 +202,7 @@ SERVE_LIBC := $(call NOSP,_exit|abort|calloc|free|malloc|realloc|clock_gettime|t
 
 verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 	@for f in $(CORE_OBJS); do \
-		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_|plasm_)' || true); \
+		ext=$$(nm -u "$$f" | awk '{print $$2}' | grep -Ev '^(kv_|radix_|sched_|plasm_|host_tier_)' || true); \
 		if [ -n "$$ext" ]; then \
 			echo "ERROR: $$f has unexpected external symbols: $$ext"; \
 			exit 1; \
@@ -167,6 +224,8 @@ verify-zero-libc: $(CORE_OBJS) $(TOOL_OBJS) plasm_openai_serve.o
 	@echo "LIBC_SUBSET_OK: $(TOOL_OBJS) plasm_openai_serve.o (network IO via http_epoll.o)"
 
 clean:
-	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_COMMIT_TEST) $(TOOL_OBJS) $(TOOL_LIB) \
-		$(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)
+	rm -f $(LIB_OBJS) $(TARGET) $(EVICT_TEST) $(PREEMPT_TEST) $(SWA_MATCH_TEST) $(STALL_TEST) $(BIG_TEST) \
+		$(RR_TEST) $(SWA_COMMIT_TEST) $(SWA_PRESSURE_TEST) $(HOST_TIER_TEST) $(HOST_TIER_TEST_OBJS) \
+		$(OFFLOAD_TEST) kv_offload_w128.o scheduler_pressure_w128.o scheduler_512_w128.o \
+		$(TOOL_OBJS) $(TOOL_LIB) $(SERVE_BIN) plasm_openai_serve.o $(TOOL_TEST) $(CONN_TEST)
 	rm -rf $(SAN_DIR)

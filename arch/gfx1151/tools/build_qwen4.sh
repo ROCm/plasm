@@ -1,7 +1,8 @@
 #!/bin/bash
 # arch/gfx1151/tools/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for gfx1151:
 # the arch/gfx1201/engines/qwen4 engine sources built with -DQSA_CTX + the host runtime (arch/gfx1151/runtime) + kernels from
-# the ISA translator (arch/gfx1151/translate) and the gfx1151 kernels in arch/gfx1151/engines/qwen4ctx.
+# the ISA translator (arch/gfx1151/translate) and the gfx1151 kernels in arch/gfx1151/engines/qwen4ctx (QSA, prefill,
+# and the decode small kernels of build_dec.sh, which replace their translated counterparts unless DEC=0).
 # Linux x86-64, CPU only (nasm, GNU ld): nothing here opens /dev/kfd.
 #
 # Layout it creates (nasm resolves "../kfd_consts.inc" and "build/k_*.bin" from the cwd, as Plasm's
@@ -15,31 +16,60 @@ B="${B:-$WORK/engine}"
 NASM="${NASM:-nasm}"
 KBIN="${KBIN:-$WORK/isa/bin}"                    # gfx1151 kernel blobs from arch/gfx1151/translate/build_kernels.sh
 KBIN_QSA="${KBIN_QSA:-$PORT/arch/gfx1151/engines/qwen4ctx/build}"  # QSA blobs from arch/gfx1151/engines/qwen4ctx/build_qsa.sh
+KBIN_GEMV="${KBIN_GEMV:-$PORT/arch/gfx1151/engines/qwen4ctx/gemv/build}"  # gfx1151 GEMVs from .../gemv/build_gemv.sh
+GEMV_KERNELS="k_gemv_bf16 k_gemv_q8_b4_k256"     # replace the translated blobs of the same name (k256: -DHC_UP_MIX)
+DEC="${DEC:-1}"                                  # 1: native gfx1151 small decode kernels (-DGFX1151_DEC; 0 = their translated
+                                                 # counterparts, A/B; the native BF16 / Q8 GEMVs stay)
+KBIN_DEC="${KBIN_DEC:-$PORT/arch/gfx1151/engines/qwen4ctx/build/dec}"  # dec blobs from arch/gfx1151/engines/qwen4ctx/build_dec.sh
 MAX_SEQ="${MAX_SEQ:-16384}"                      # Q4_MAX_SEQ (context positions; multiple of 1024)
 QSA_LEGACY="${QSA_LEGACY:-0}"                    # 1: Plasm's dense attention kernels (contexts <= 2048 only; A/B)
 PLACEHOLDER="${PLACEHOLDER:-0}"                  # 1: zero-filled blobs for missing kernels (link check only, never run)
 MTP_K="${MTP_K:-3}"
 PRINT_IDS="${PRINT_IDS:-0}"                      # 1: print [token id] before each piece (parity build)
 SERVE="${SERVE:-0}"                              # 1: serve build (one request on stdin, ids on stdout)
+KPROF="${KPROF:-0}"                              # 1: per-kernel GPU time to stderr at exit (runtime/kfd_kprof.inc)
 PF="${PF:-0}"                                    # 1: chunked prefill (prefill_qwen4.asm, arch/gfx1151/engines/qwen4ctx)
 PF_C="${PF_C:-512}"                              # prefill rows per chunk
 PF_KBIN="${PF_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/build-prefill}"  # pf_*.bin from arch/gfx1151/engines/qwen4ctx/build_prefill.sh
 PF_GEMM_KBIN="${PF_GEMM_KBIN:-$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/build/bin}"  # pf_gemm_*.bin (pf_gemm/build_pf.sh)
 PF_GEMV="${PF_GEMV:-0}"                          # 1: Plasm's one-row GEMV kernels instead of the pf_gemm GEMMs (A/B, PF_C any)
+KBIN_Q4GEMV="${KBIN_Q4GEMV:-$PORT/arch/gfx1151/engines/qwen4ctx/build-q4gemv}"  # k_gemv_q4_0_b4_fast.bin (build_q4gemv.sh)
+Q4GEMV_LEGACY="${Q4GEMV_LEGACY:-0}"              # 1: the translated gfx1201 k_gemv_q4_0_b4_fast instead of the gfx1151 one (A/B)
+LMH="${LMH:-1}"                                  # 1: MTP draft head through a 2-bit screen (-DLMH_SCREEN); 0: A/B
+KBIN_LMH="${KBIN_LMH:-$PORT/arch/gfx1151/engines/qwen4ctx/build}"  # k_lmh_*.bin from arch/gfx1151/engines/qwen4ctx/build_lmh.sh
 rm -rf "$B/qwen4"; mkdir -p "$B/qwen4/build"
 cp "$PORT/arch/gfx1151/runtime/kfd_consts.inc" "$B/kfd_consts.inc"
-cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$B/kfd.asm"
+cp "$PORT/arch/gfx1151/runtime/kfd.asm" "$PORT/arch/gfx1151/runtime/kfd_kprof.inc" "$B/"
 cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*.inc "$PORT"/arch/gfx1201/engines/qwen4/verify_unit.py "$B/qwen4/"
 cd "$B/qwen4"
 KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
 QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine"
-for k in $KERNELS $QSA_KERNELS; do
-  src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
+LMH_KERNELS=""
+[ "$LMH" = 1 ] && LMH_KERNELS="k_lmh_screen_b1 k_lmh_pick"
+for k in $KERNELS $QSA_KERNELS $LMH_KERNELS; do
+  src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; k_lmh_*) src="$KBIN_LMH/$k.bin" ;; esac
+  case " $GEMV_KERNELS " in *" $k "*) src="$KBIN_GEMV/$k.bin" ;; esac   # main.asm's KSLOT_CHECK checks it fits
+  [ "$k" = k_gemv_q4_0_b4_fast ] && [ "$Q4GEMV_LEGACY" != 1 ] && src="$KBIN_Q4GEMV/$k.bin"
   if [ -f "$src" ]; then cp "$src" build/
   elif [ "$PLACEHOLDER" = 1 ]; then head -c 512 /dev/zero > "build/$k.bin"; echo "placeholder $k.bin" >&2
   else echo "missing gfx1151 kernel $src" >&2; exit 1; fi
 done
+if [ "$DEC" = 1 ]; then
+  # Drop-in replacements (same kernarg, launch and results bit for bit; tests/qwen4ctx/run_dec_tests.sh) take the
+  # translated blob's name and code slot; k_dec_router_dedup has its own slot and call sites (-DGFX1151_DEC).
+  for p in hc_norm:4096 hc_comb_norm:8192 hc_pre_mix:4096 scale_silu:4096 quant_q8_1:1024 swiglu:4096 router_dedup:4096 \
+           moe_dn_q5k_b128:4096 moe_dn_q6k_b128:4096 q8hc_k8192:4096; do
+    k=${p%%:*}; slot=${p##*:}; src="$KBIN_DEC/k_dec_$k.bin"
+    [ -f "$src" ] || { echo "missing gfx1151 decode kernel $src (run build_dec.sh)" >&2; exit 1; }
+    [ "$(stat -c %s "$src")" -le "$slot" ] || { echo "$src does not fit its $slot-byte code slot" >&2; exit 1; }
+    case "$k" in
+      router_dedup) cp "$src" build/ ;;
+      q8hc_*) cp "$src" "build/k_gemv_q8_b4_${k#q8hc_}.bin" ;;
+      *) cp "$src" "build/k_$k.bin" ;;
+    esac
+  done
+fi
 if [ "$PF" = 1 ]; then
   for k in pf_gdn_scan pf_conv_c pf_misc_ple_gate pf_misc_ple_conv pf_misc_attn_dense pf_misc_rowdot pf_misc_mtp_pack pf_misc_rowcopy; do
     [ -f "$PF_KBIN/$k.bin" ] || { echo "missing prefill kernel $k.bin in $PF_KBIN (run build_prefill.sh)" >&2; exit 1; }
@@ -57,8 +87,23 @@ if [ "$PF" = 1 ]; then
     cp "$PF_GEMM_KBIN/pf_gemm_moe_combine.bin" build/
   fi
 fi
-W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DQ4_MAX_SEQ=$MAX_SEQ"
-"$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I.. -f elf64 ../kfd.asm -o build/kfd.o
+W="-Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs -DQSA_CTX -DKFD_START_RC -DPLE_RESIDENT -DPLE_B4 -DHC_UP_MIX -DQ4_MAX_SEQ=$MAX_SEQ"
+[ "$DEC" = 1 ] && W="$W -DGFX1151_DEC"
+[ "$LMH" = 1 ] && W="$W -DLMH_SCREEN"
+if [ "$Q4GEMV_LEGACY" != 1 ] && [ "$PLACEHOLDER" != 1 -o -f "$KBIN_Q4GEMV/k_gemv_q4_0_b4_fast.rows" ]; then
+  # the gfx1151 k_gemv_q4_0_b4_fast does 2^n rows per workgroup (K = 2048, K = 4096); the engine sizes its grid
+  # from the same n
+  read -r q4r2k q4r4k < "$KBIN_Q4GEMV/k_gemv_q4_0_b4_fast.rows"
+  log2() { case "$1" in 1) echo 0 ;; 2) echo 1 ;; 4) echo 2 ;; 8) echo 3 ;; 16) echo 4 ;; 32) echo 5 ;; *) echo bad ;; esac; }
+  n2k=$(log2 "$q4r2k"); n4k=$(log2 "${q4r4k:-x}")
+  if [ "$n2k" = bad ] || [ "$n2k" = 0 ] || [ "$n4k" = bad ]; then
+    echo "bad rows per workgroup '$q4r2k $q4r4k' in $KBIN_Q4GEMV/k_gemv_q4_0_b4_fast.rows" >&2; exit 1
+  fi
+  W="$W -DQ4GEMV_ROWS_LOG2=$n2k -DQ4GEMV_ROWS_LOG2_K4096=$n4k"
+fi
+RDEFS=()
+[ "$KPROF" = 1 ] && RDEFS+=(-DKFD_KPROF)
+"$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs "${RDEFS[@]}" -I.. -f elf64 ../kfd.asm -o build/kfd.o
 "$NASM" $W -I.. -I. -f elf64 gguf_qwen4.asm -o build/gguf_qwen4.o
 DEFS=()
 [ "$PRINT_IDS" = 1 ] && DEFS+=(-DPRINT_IDS)

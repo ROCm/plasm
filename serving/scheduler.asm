@@ -43,6 +43,8 @@ global sched_fast_radix
 sched_fast_radix: dd 0                 ; configure once before admission
 global sched_swa_radix_commit_first
 sched_swa_radix_commit_first: dd 0     ; opt-in prefill SWA commit-before-evict fix (0=legacy default, 1=fix)
+global sched_swa_pressure
+sched_swa_pressure: dd 0              ; opt in only for sliding-window callers with private page references
 global sched_swa_trim_keep
 sched_swa_trim_keep: dd 192            ; eager SWA trim keep window (0=off, or 128..65536; default 192 = 128+64 margin)
 extern radix_pin_path
@@ -52,8 +54,20 @@ extern radix_swa_trim
 
 section .data
 align 4
+global sched_batch_prefill
+sched_batch_prefill: dd 0  ; opt in with a finite sched_max_run
 global sched_max_run
 sched_max_run:   dd 0
+align 8
+global radix_swa_cuts, radix_swa_cut_pages
+radix_swa_cuts:      dq 0           ; prefix hits shortened by radix_match_prefix_swa
+radix_swa_cut_pages: dq 0           ; pages dropped by those cuts
+align 4
+global sched_decode_cap, sched_mixed_budget
+sched_mixed_budget: dd 0                ; batch rows while any request decodes (0 = token_budget): caps the
+                                        ; prefill added to an iteration with decode, to bound TPOT
+sched_decode_cap: dd 0                  ; decode rows per batch (0 = token_budget): with a large token_budget
+                                        ; for big prefill chunks, decode stays at the engine's verify step size
 
 %ifdef CB_H1
 %ifndef MS_SPX_TP4
@@ -102,6 +116,7 @@ section .text
 global sched_init
 global sched_submit_req
 global sched_build_batch
+global sched_build_batch_rr
 global sched_step_complete
 global sched_preempt_req
 global sched_reap_finished
@@ -346,6 +361,20 @@ sched_ensure_pages:
     call    kv_pool_free_count
     cmp     ebx, r15d
     jb      .try_preempt
+    cmp     eax, r15d
+    jae     .do_alloc
+
+    ; A full-path pin removes even unused SWA ancestors from the SWA LRU.
+    ; Only after ordinary eviction fails, drop singly owned cached SWA
+    ; pages. Live request windows have their own retained references.
+    cmp     dword [sched_swa_pressure], 1
+    jne     .try_preempt
+    mov     rdi, [r12 + Scheduler.radix]
+    mov     rdx, [r12 + Scheduler.swa_pool]
+    cmp     [rdi + RadixTree.swa_pool], rdx
+    jne     .try_preempt
+    mov     esi, r15d
+    call    sched_swa_reclaim
     cmp     eax, r15d
     jae     .do_alloc
 
@@ -745,6 +774,14 @@ sched_reap_finished:
 ; returns eax = M_total.
 ; ----------------------------------------------------------------------------
 sched_build_batch:
+    xor     edx, edx
+    xor     ecx, ecx
+; u32 sched_build_batch_rr(s, batch, u32 *next_slot, u32 min_tail)
+; A zero-initialized caller-owned cursor names the first slot to visit.
+; On the first decode skipped for budget, save its slot for next time.
+; With min_tail > 0 a partial final draft of at least that size can run.
+; The ordinary entry keeps the fixed scan and never clips a width.
+sched_build_batch_rr:
     push    rbx
     push    rbp
     push    r12
@@ -763,6 +800,11 @@ sched_build_batch:
 
     mov     r12, rdi                        ; s
     mov     r13, rsi                        ; batch
+    ; These scratch slots are reused for block table pointers in pass 2.
+    mov     [rsp + 0x10], rdx               ; cursor, NULL for fixed order
+    mov     [rsp + 0x18], ecx               ; minimum partial width
+    mov     eax, [r12 + Scheduler.max_reqs]
+    mov     [rsp + 0x24], eax               ; visits remaining
 
     ; Reset batch output counters (preserving caller buffer pointers at +0x28..+0x47)
     xor     eax, eax
@@ -793,10 +835,15 @@ sched_build_batch:
     ; ========================================================================
     ; PASS 1: Schedule active DECODING requests (batched DFlash2 B=1..8)
     ; ========================================================================
-    xor     ebx, ebx                        ; slot r = 0
+    xor     ebx, ebx
+    mov     rdx, [rsp + 0x10]
+    test    rdx, rdx
+    jz      .dec_loop
+    mov     eax, [rdx]
+    cmp     eax, [r12 + Scheduler.max_reqs]
+    cmovb   ebx, eax
+    mov     dword [rdx], 0                  ; all fit: return to normal order
 .dec_loop:
-    cmp     ebx, [r12 + Scheduler.max_reqs]
-    jae     .pass2_admit
 
     mov     rbp, rbx
     shl     rbp, 7
@@ -808,8 +855,32 @@ sched_build_batch:
     mov     r14d, [rbp + SchedReq.draft_b]  ; b_req (1..8)
     mov     eax, [rsp + 0x00]               ; M_total
     add     eax, r14d
-    cmp     eax, [r12 + Scheduler.token_budget]
-    ja      .dec_next                       ; budget full for this decode req
+    mov     ecx, [r12 + Scheduler.token_budget]
+    mov     edx, [sched_decode_cap]
+    test    edx, edx
+    jz      .dec_cap_ok
+    cmp     edx, ecx
+    cmovb   ecx, edx                        ; decode budget = min(token_budget, sched_decode_cap)
+.dec_cap_ok:
+    cmp     eax, ecx
+    jbe     .dec_budget_ok
+    mov     rdx, [rsp + 0x10]
+    test    rdx, rdx
+    jz      .dec_next
+    sub     ecx, [rsp + 0x00]
+    cmp     dword [rsp + 0x18], 0
+    je      .dec_save
+    cmp     ecx, [rsp + 0x18]
+    jb      .dec_save
+    mov     r14d, ecx                       ; clip this attempt only
+    jmp     .dec_budget_ok
+.dec_save:
+    mov     [rdx], ebx
+    mov     qword [rsp + 0x10], 0           ; keep the first skipped slot
+    test    ecx, ecx
+    jz      .pass2_admit
+    jmp     .dec_next
+.dec_budget_ok:
 
     ; target_pages = (seq_len + b_req + 15) >> 4
     mov     edx, [rbp + SchedReq.seq_len]
@@ -908,7 +979,12 @@ sched_build_batch:
     add     [r13 + SchedBatch.n_lmhead_toks], r14d
 
 .dec_next:
+    dec     dword [rsp + 0x24]
+    jz      .pass2_admit
     inc     ebx
+    cmp     ebx, [r12 + Scheduler.max_reqs]
+    jb      .dec_loop
+    xor     ebx, ebx
     jmp     .dec_loop
 
     ; ========================================================================
@@ -923,6 +999,12 @@ sched_build_batch:
 
     cmp     dword [sched_max_run], 0
     je      .admit_uncapped
+    ; Fill to the active limit during prefill. Once decoding starts,
+    ; let this batch finish before admitting further waiting requests.
+    cmp     dword [sched_batch_prefill], 0
+    je      .admit_capped_loop
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    jne     .pass3_prefill
 .admit_capped_loop:
     mov     eax, [r12 + Scheduler.n_active]
     cmp     eax, [sched_max_run]
@@ -1020,7 +1102,7 @@ sched_build_batch:
     mov     rcx, [rsp + 0x10]               ; out_full_pages
     mov     r8,  [rsp + 0x18]               ; out_swa_pages
     lea     r9,  [rsp + 0x08]               ; &last_node
-    call    radix_match_prefix
+    call    radix_match_prefix_swa          ; usable hit: live SWA window before the first new token
     mov     r14d, eax                       ; hit_pages
 
     ; Hybrid SWA window guard: ensure every trailing page in [max(0, hit-129) .. hit-1]
@@ -1064,7 +1146,18 @@ sched_build_batch:
     jmp     .swa_guard_lp
 .swa_guard_ok:
 
-    ; Retain every matched full/swa page for this request's own uniform refcount!
+    ; Retain the full path. A sliding-window request only reads the trailing
+    ; SWA window at a page-aligned resume. Earlier SWA references could keep
+    ; the whole pool busy before a single prefill gets a chance to run.
+    cmp     dword [sched_swa_pressure], 1
+    jne     .ret_hit_start
+    cmp     r14d, KV_SWA_MAX_PAGES_DEFAULT
+    jbe     .ret_hit_start
+    mov     rdi, [rsp + 0x18]
+    lea     ecx, [r14d - KV_SWA_MAX_PAGES_DEFAULT]
+    mov     eax, RADIX_NULL
+    rep stosd
+.ret_hit_start:
     xor     r15d, r15d                      ; p = 0
 .ret_hit_lp:
     mov     rcx, [rsp + 0x10]
@@ -1157,6 +1250,54 @@ sched_build_batch:
 .pd_go:
 %endif
     xor     ebx, ebx                        ; slot r = 0
+    ; The decoders no longer use the visit count. A zero quantum
+    ; selects the original scan and its original grant policy.
+    mov     dword [rsp + 0x20], 0
+%ifdef CB_H1
+    ; H1 uses a different slot-selection scheme and a visited mask.
+    cmp     dword [rsp + 0x08], 0
+    jne     .pref_loop
+%endif
+    cmp     dword [sched_batch_prefill], 2
+    jne     .pref_loop
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    jne     .pref_loop
+    ; Make one long contiguous chunk instead of rebuilding a page
+    ; map and issuing a small chunk for every active prompt. Start
+    ; with the longest remaining prompt. Break ties by slot number.
+    mov     r8, [r12 + Scheduler.reqs]
+    xor     r9d, r9d
+    xor     r10d, r10d
+.burst_scan:
+    cmp     dword [r8 + SchedReq.state], REQ_STATE_PREFILLING
+    jne     .burst_next
+    mov     eax, [r8 + SchedReq.prompt_len]
+    add     eax, [r8 + SchedReq.gen_toks]
+    sub     eax, [r8 + SchedReq.prefill_done]
+    jbe     .burst_next
+    cmp     eax, r10d
+    cmova   r10d, eax
+    cmova   ebx, r9d
+.burst_next:
+    add     r8, SchedReq_size
+    inc     r9d
+    cmp     r9d, [r12 + Scheduler.max_reqs]
+    jb      .burst_scan
+    mov     eax, [r12 + Scheduler.token_budget]
+    cmp     r10d, eax
+    ja      .burst_use
+    ; With less than a full budget remaining per prompt, two
+    ; half-sized grants retain locality. Share smaller tails evenly.
+    shr     eax, 1
+    jz      .burst_short
+    cmp     r10d, eax
+    ja      .burst_use
+.burst_short:
+    xor     ebx, ebx
+    jmp     .pref_loop
+.burst_use:
+    mov     [rsp + 0x24], r9d
+    mov     [rsp + 0x20], eax
 .pref_loop:
     mov     ecx, [r12 + Scheduler.token_budget]
 %ifdef MS_SPX_TP4
@@ -1172,6 +1313,14 @@ sched_build_batch:
 %endif
 .p3_bud_ok:
 %endif
+    cmp     dword [r13 + SchedBatch.n_decode_reqs], 0
+    je      .p3_mix_ok
+    mov     edx, [sched_mixed_budget]
+    test    edx, edx
+    jz      .p3_mix_ok
+    cmp     edx, ecx
+    cmovb   ecx, edx                        ; eff budget = min(eff budget, sched_mixed_budget)
+.p3_mix_ok:
     mov     eax, [rsp + 0x00]               ; M_total
     cmp     eax, ecx
     jae     .finalize
@@ -1235,6 +1384,32 @@ sched_build_batch:
 
     ; chunk = min(rem, eff_budget - M_total)
     sub     ecx, [rsp + 0x00]
+    ; Divide the remaining budget among the active prefills. When an
+    ; earlier prompt ends, give its unused share to later prompts.
+    ; Skipped decodes overestimate the denominator, never the grant.
+    cmp     dword [sched_batch_prefill], 0
+    je      .share_done
+    mov     edx, [rsp + 0x20]
+    test    edx, edx
+    jz      .equal_shares
+    cmp     ecx, edx
+    cmova   ecx, edx
+    jmp     .share_done
+.equal_shares:
+    mov     edi, [r12 + Scheduler.n_active]
+    sub     edi, [r13 + SchedBatch.n_decode_reqs]
+    jbe     .share_done
+    sub     edi, [r13 + SchedBatch.n_prefill_reqs]
+    jbe     .share_done
+    cmp     edi, 1
+    je      .share_done
+    mov     eax, ecx
+    xor     edx, edx
+    div     edi
+    cmp     edx, 1
+    sbb     eax, -1                       ; ceil(remaining / shares)
+    mov     ecx, eax
+.share_done:
     cmp     r14d, ecx
     jbe     .pref_chk_pages
 %ifdef CB_H1
@@ -1398,6 +1573,15 @@ sched_build_batch:
 
 .pref_next:
     inc     ebx
+    cmp     dword [rsp + 0x20], 0
+    je      .pref_loop
+    ; Wrap at most once, including when the preferred slot failed
+    ; an allocation. No prefill request can appear twice.
+    dec     dword [rsp + 0x24]
+    jz      .finalize
+    cmp     ebx, [r12 + Scheduler.max_reqs]
+    jb      .pref_loop
+    xor     ebx, ebx
     jmp     .pref_loop
 
     ; ========================================================================
@@ -1834,5 +2018,169 @@ sched_swa_advance:
     shl     eax, KV_PAGE_SHIFT
     sub     edx, eax
     jmp     kv_hybrid_evict_swa_window
+
+; Tree in rdi, desired free SWA count in esi. Bounded by max_nodes.
+; Keep the full page, tree links, pin and both LRU lists unchanged.
+sched_swa_reclaim:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     r12, [rdi + RadixTree.swa_pool]
+    mov     r13, [rdi + RadixTree.nodes]
+    mov     r14d, [rdi + RadixTree.max_nodes]
+    mov     r15d, esi
+    mov     rbx, [r12 + KvPool.ref_cnt]
+.loop:
+    test    r14d, r14d
+    jz      .done
+    mov     eax, [r13 + RadixNode.flags]
+    and     eax, RADIX_NODE_VALID | RADIX_NODE_SWA_LIVE | RADIX_NODE_PINNED_SYS | RADIX_NODE_IN_SWA_LRU
+    cmp     eax, RADIX_NODE_VALID | RADIX_NODE_SWA_LIVE
+    jne     .next
+    cmp     dword [r13 + RadixNode.ref_cnt], 0
+    je      .next
+    mov     esi, [r13 + RadixNode.pid_swa]
+    cmp     esi, [r12 + KvPool.num_pages]
+    jae     .next
+    cmp     word [rbx + rsi*2], 1
+    jne     .next
+    mov     dword [r13 + RadixNode.pid_swa], RADIX_NULL
+    and     dword [r13 + RadixNode.flags], ~RADIX_NODE_SWA_LIVE
+    mov     rdi, r12
+    call    kv_pool_release
+    cmp     [r12 + KvPool.free_top], r15d
+    jae     .done
+.next:
+    add     r13, RadixNode_size
+    dec     r14d
+    jmp     .loop
+.done:
+    mov     eax, [r12 + KvPool.free_top]
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; ----------------------------------------------------------------------------
+; u32 radix_match_prefix_swa(RadixTree *tree [rdi], const u32 *tokens [rsi], u32 n_tokens [edx],
+;                            u32 *out_full_pages [rcx], u32 *out_swa_pages [r8], u32 *out_last_node [r9])
+; radix_match_prefix, shortened to a hit the engine can resume from. The scheduler releases a
+; request's SWA pages outside the sliding window before radix_insert, so cached nodes keep a
+; RADIX_NULL pid_swa except near the end of each inserted sequence. The first new token at
+; position 16*H attends to SWA keys from 16*H - (window - 1), i.e. logical pages
+; H - SWA_WIN_PAGES .. H - 1: those must be live, and every full page 0 .. H - 1 must be live.
+; Otherwise attention reads page 0xffffffff (base - 4 KiB). Backs H off to the largest usable
+; length (each null page j inside the window forces H <= j), clears out_*[H .. hit) and re-matches
+; at H so *out_last_node is the node of page H - 1 (RADIX_NULL for H = 0). out_swa_pages NULL =
+; no SWA pool: only the full check applies. Counts cuts in radix_swa_cuts / radix_swa_cut_pages.
+; ----------------------------------------------------------------------------
+%define SCHED_SWA_WIN_PAGES ((KV_SWA_WINDOW_DEFAULT + KV_PAGE_SIZE - 1) / KV_PAGE_SIZE)
+global radix_match_prefix_swa
+radix_match_prefix_swa:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 24                         ; 16-byte aligned for the calls
+    mov     r12, rdi                        ; tree
+    mov     r13, rsi                        ; tokens
+    mov     r14, rcx                        ; out_full_pages
+    mov     r15, r8                         ; out_swa_pages
+    mov     [rsp + 0x00], r9                ; out_last_node
+    call    radix_match_prefix              ; same arguments
+    mov     ebx, eax                        ; h = raw hit pages
+    mov     ebp, eax                        ; H = usable hit pages
+
+    ; every full page live
+    test    r14, r14
+    jz      .swa
+    xor     ecx, ecx
+.full_lp:
+    cmp     ecx, ebp
+    jae     .swa
+    cmp     dword [r14 + rcx*4], RADIX_NULL
+    je      .full_cut
+    inc     ecx
+    jmp     .full_lp
+.full_cut:
+    mov     ebp, ecx
+
+.swa:
+    test    r15, r15
+    jz      .settle
+.win_lp:
+    test    ebp, ebp
+    jz      .settle
+    mov     ecx, ebp
+    sub     ecx, SCHED_SWA_WIN_PAGES        ; lo = max(0, H - window pages)
+    jae     .lo_ok
+    xor     ecx, ecx
+.lo_ok:
+    mov     edx, ebp
+.scan_lp:
+    dec     edx                             ; j = H - 1 .. lo
+    cmp     dword [r15 + rdx*4], RADIX_NULL
+    je      .win_cut
+    cmp     edx, ecx
+    ja      .scan_lp
+    jmp     .settle                         ; window live
+.win_cut:
+    mov     ebp, edx                        ; H = j, then check the new window
+    jmp     .win_lp
+
+.settle:
+    cmp     ebp, ebx
+    je      .ret
+    mov     ecx, ebp
+.clr_lp:
+    cmp     ecx, ebx
+    jae     .clr_done
+    test    r14, r14
+    jz      .clr_swa
+    mov     dword [r14 + rcx*4], RADIX_NULL
+.clr_swa:
+    test    r15, r15
+    jz      .clr_next
+    mov     dword [r15 + rcx*4], RADIX_NULL
+.clr_next:
+    inc     ecx
+    jmp     .clr_lp
+.clr_done:
+    inc     qword [radix_swa_cuts]
+    mov     eax, ebx
+    sub     eax, ebp
+    add     [radix_swa_cut_pages], rax
+    test    ebp, ebp
+    jnz     .rematch
+    mov     rax, [rsp + 0x00]
+    test    rax, rax
+    jz      .ret
+    mov     dword [rax], RADIX_NULL
+    jmp     .ret
+.rematch:
+    mov     rdi, r12
+    mov     rsi, r13
+    mov     edx, ebp
+    shl     edx, KV_PAGE_SHIFT
+    mov     rcx, r14
+    mov     r8, r15
+    mov     r9, [rsp + 0x00]
+    call    radix_match_prefix              ; exactly H pages: sets *out_last_node
+.ret:
+    mov     eax, ebp
+    add     rsp, 24
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits

@@ -22,6 +22,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  1, 8, 1
 
     R4_V_MOV_B32_E32     2, 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 2, 4, 0
     R4_GLOBAL_STORE_B32  1, 2, 4, 4
     R4_GLOBAL_STORE_B32  1, 2, 4, 8

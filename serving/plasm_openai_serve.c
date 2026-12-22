@@ -74,6 +74,32 @@ extern int64_t plasm_http_write_all(int fd, const void *buf, uint64_t len);
 
 /* ============================================================================ logging */
 
+/* stdout and stderr, written until done. plasm_http_write_all is the HTTP writer: it gives up after
+   PLASM_HTTP_WRITE_STALL_MS on a peer that stops draining and shuts the descriptor down, which is right for a
+   client socket and wrong here - a slow reader on fd 1 or 2 must not truncate the log or the --tokenize /
+   --render ids. EAGAIN (a descriptor the caller left non-blocking) is waited out, never a reason to stop.
+   Returns 0 when every byte was written, -1 on a fatal error. */
+static int write_fd_all(int fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    while (len) {
+        int64_t r = plasm_sys_write(fd, p, len);
+        if (r > 0) {
+            p += (size_t)r;
+            len -= (size_t)r;
+            continue;
+        }
+        if (r == -EINTR)
+            continue;
+        if (r == -EAGAIN) {
+            struct timespec ts = {0, 1000000}; /* 1 ms, so a behind reader costs no CPU */
+            nanosleep(&ts, NULL);
+            continue;
+        }
+        return -1;
+    }
+    return 0;
+}
+
 static void logf_(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void logf_(const char *fmt, ...) {
     char b[2048];
@@ -90,7 +116,7 @@ static void logf_(const char *fmt, ...) {
     if (n > sizeof(b) - 2)
         n = sizeof(b) - 2;
     b[n++] = '\n';
-    plasm_http_write_all(2, b, n);
+    write_fd_all(2, b, n);
 }
 
 static double now_s(void) {
@@ -1963,13 +1989,16 @@ static int read_all_stdin(PlasmBuf *b) {
     }
 }
 
-static void print_ids(const PlasmIds *ids) {
+/* 0 when the whole line reached stdout, -1 otherwise (the caller exits non-zero: truncated ids must not look
+   like a successful tokenization) */
+static int print_ids(const PlasmIds *ids) {
     PlasmBuf o = {0};
     for (size_t i = 0; i < ids->n; i++)
         plasm_buf_printf(&o, i ? " %d" : "%d", ids->v[i]);
     plasm_buf_putc(&o, '\n');
-    plasm_http_write_all(1, o.p, o.n);
+    int rc = write_fd_all(1, o.p, o.n);
     plasm_buf_free(&o);
+    return rc;
 }
 
 static void usage(void) {
@@ -1978,7 +2007,7 @@ static void usage(void) {
         "                          [--model qwen4-35b-a3b-plasm] [--model-dir DIR]\n"
         "       plasm_openai_serve --gguf GGUF_OR_DIR --tokenize [--special] < text\n"
         "       plasm_openai_serve --gguf GGUF_OR_DIR --render < chat-request.json\n";
-    plasm_http_write_all(2, u, sizeof(u) - 1);
+    write_fd_all(2, u, sizeof(u) - 1);
 }
 
 static int parse_ipv4(const char *s, uint32_t *out) {
@@ -2105,10 +2134,14 @@ int main(int argc, char **argv) {
             plasm_prompt_free(&p);
             plasm_json_free(d);
         }
-        print_ids(&ids);
+        int wrote = print_ids(&ids);
         plasm_ids_free(&ids);
         plasm_buf_free(&in);
         plasm_vocab_free(G.vocab);
+        if (wrote != 0) {
+            logf_("could not write the ids to stdout");
+            return 1;
+        }
         return 0;
     }
     logf_("vocabulary %s: %u tokens, eos %d, loaded in %.2f s", plasm_vocab_path(G.vocab), plasm_vocab_size(G.vocab),

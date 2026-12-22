@@ -116,6 +116,7 @@ bits 64
     R4_V_ADD_NC_U32_E32  0, (48 + (%1)), 4
 
     ; Preload B[sub=0, kh=0] -> v[16..23] and B[sub=1, kh=0] -> v[24..31]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128      16, 0, 0
     R4_DS_LOAD_B128      20, 0, 16
     R4_DS_LOAD_B128      24, 0, B_SUBTILE_BYTES
@@ -470,10 +471,12 @@ times (256 - 64) db 0
                 R4_V_CMP_GT_U32_E32  10, 12
                 R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
                 R4_S_CBRANCH_EXECZ   .skip_st32_%[_m]_%[_s]_%[_i]
+                G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
                 R4_GLOBAL_STORE_B32  13, (_acc_base + 8 * _s + _i), 4, 0
 .skip_st32_%[_m]_%[_s]_%[_i]:
                 R4_S_MOV_B32         S_EXEC_LO, 38
                 R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32  13, 36, 13
                 %assign _i _i + 1
             %endrep
@@ -521,6 +524,7 @@ times (256 - 64) db 0
             %rep 8
                 R4_V_LSHRREV_B32_E32 14, R_IMM(16), (_acc_base + 8 * _s + _i)
                 R4_V_AND_B32_E32     14, R_IMM(1), 14
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32  (16 + _i), 39, (_acc_base + 8 * _s + _i)
                 R4_V_ADD_NC_U32_E32  (16 + _i), R_VSRC(14), (16 + _i)
                 R4_V_LSHRREV_B32_E32 (16 + _i), R_IMM(16), (16 + _i)
@@ -548,6 +552,7 @@ times (256 - 64) db 0
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             %assign _i 0
             %rep 8
+                G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
                 R4_DS_STORE_B32      6, (16 + _i), (_m * 2048 + _s * 32 + _i * 128)
                 %assign _i _i + 1
             %endrep
@@ -628,6 +633,7 @@ times (256 - 64) db 0
     %rep 2
         %assign _r 0
         %rep 4
+            G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
             R4_DS_LOAD_B128 (16 + _r * 4), 11, ((_b * 4 + _r) * 1024)
             %assign _r _r + 1
         %endrep
@@ -637,10 +643,12 @@ times (256 - 64) db 0
             R4_V_CMP_GT_U32_E32  10, 13
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .sk_rb128_%[_b]_%[_r]
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             G1250_GLOBAL_STORE_B128_SYS 14, (16 + _r * 4), 4, 0
 .sk_rb128_%[_b]_%[_r]:
             R4_S_MOV_B32         S_EXEC_LO, 38
             R4_V_ADD_NC_U32_E32  13, R_IMM(8), 13
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32  14, 36, 14
             %assign _r _r + 1
         %endrep
@@ -665,6 +673,7 @@ times (256 - 64) db 0
     %rep 2
         %assign _r 0
         %rep 4
+            G1250_S_WAIT_ALU 0x3f9f  ; gfx1250 hazard: va_vdst(3)
             R4_DS_LOAD_B128 (16 + _r * 4), 11, ((_b * 4 + _r) * 1024)
             %assign _r _r + 1
         %endrep
@@ -674,10 +683,12 @@ times (256 - 64) db 0
             R4_V_CMP_GT_U32_E32  10, 13
             R4_S_AND_SAVEEXEC_B32 38, S_VCC_LO
             R4_S_CBRANCH_EXECZ   .sk_lb128_%[_b]_%[_r]
+            G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
             G1250_GLOBAL_STORE_B128 14, (16 + _r * 4), 4, 0
 .sk_lb128_%[_b]_%[_r]:
             R4_S_MOV_B32         S_EXEC_LO, 38
             R4_V_ADD_NC_U32_E32  13, R_IMM(8), 13
+            G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
             R4_V_ADD_NC_U32_E32  14, 36, 14
             %assign _r _r + 1
         %endrep
@@ -726,10 +737,12 @@ times (256 - 64) db 0
                 R4_V_ADD_NC_U32_E32  15, 39, (_acc_base + 8 * _s + _i)
                 R4_V_ADD_NC_U32_E32  15, R_VSRC(14), 15
                 R4_V_LSHRREV_B32_E32 15, R_IMM(16), 15
+                G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
                 G1250_GLOBAL_STORE_B16 13, 15, 4, 0
 .skip_st16_%[_m]_%[_s]_%[_i]:
                 R4_S_MOV_B32         S_EXEC_LO, 38
                 R4_V_ADD_NC_U32_E32  12, R_IMM(1), 12
+                G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
                 R4_V_ADD_NC_U32_E32  13, 36, 13
                 %assign _i _i + 1
             %endrep

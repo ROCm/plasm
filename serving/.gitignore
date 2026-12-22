@@ -1,8 +1,16 @@
 # CPU test and server binaries built by this Makefile
-plasm_openai_serve
-test_tool_call
+test_serving_phase1
 test_scheduler_evict
 test_scheduler_preempt
+test_scheduler_big
+test_scheduler_512
 test_scheduler_swa_commit
-san/
+test_scheduler_swa_pressure
+test_kv_host_tier
+test_kv_offload
+test_radix_swa_match
+test_http_write_stall
+test_tool_call
 test_openai_serve_conn
+plasm_openai_serve
+san/

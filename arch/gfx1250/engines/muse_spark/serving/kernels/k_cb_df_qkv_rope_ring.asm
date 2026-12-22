@@ -31,6 +31,7 @@ bits 64
 %include "gfx1250_strict.inc"
 
 %macro G1250_GLOBAL_STORE_B16 4 ; vaddr, vdata, saddr, offset
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE064000 | ((%3) & 0x7F))
     dd (((%2) & 0xFF) << 23)
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
@@ -78,6 +79,7 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      10, 10, 26
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = l * 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B32   2, 1, 10, 0
     R4_GLOBAL_LOAD_B32   3, 1, 10, 128
     R4_GLOBAL_LOAD_B32   4, 1, 10, 256
@@ -144,6 +146,7 @@ times (256 - 64) db 0
 
 .do_norm:
     R4_V_LSHLREV_B32_E32 10, R_IMM(1), 0
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_U16   6, 10, 12, 0
     R4_GLOBAL_LOAD_U16   7, 10, 12, 64
     R4_GLOBAL_LOAD_U16   8, 10, 12, 128
@@ -281,8 +284,10 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 .st_write:
     R4_GLOBAL_STORE_B32  1, 2, 4, 0
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 3, 4, 128
     R4_GLOBAL_STORE_B32  1, 4, 4, 256
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 5, 4, 384
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

@@ -108,6 +108,13 @@ s_idx_kn:       db '.indexer.k_norm.weight',0
 
 m_uploading:    db 'QWEN4-KFD: uploading 21.7 GiB weights to Navi 48 VRAM...',10,0
 m_uploaded:     db 'QWEN4-KFD: VRAM upload complete! Shard 2 Engram (11.5 GiB) mmap-ed in host RAM.',10,0
+%ifdef PLE_RESIDENT
+m_tok_notlast:  db 'QWEN4-KFD WARNING: PLE_RESIDENT: token_embd.weight is not the last tensor of shard 1; not copied (pre-faulted, not pinned)',10,0
+m_ple_warn:     db 'QWEN4-KFD WARNING: PLE_RESIDENT could not mlock a host table copy (RLIMIT_MEMLOCK; LimitMEMLOCK=infinity under systemd): pre-faulted, not pinned, decode may page-fault',10,0
+m_ple_nomap:    db 'QWEN4-KFD WARNING: PLE_RESIDENT could not map memory for a host table copy: pre-faulted, not pinned, decode may page-fault',10,0
+m_ple_nopop:    db 'QWEN4-KFD WARNING: MADV_POPULATE_READ refused (Linux < 5.14?): host table rows fault in on first use',10,0
+m_ple_read:     db 'QWEN4-KFD FATAL: read error copying a host table from the model file (I/O error or truncated GGUF)',10,0
+%endif
 m_err_gguf:     db 'QWEN4-KFD FATAL: GGUF load error code=0x',0
 m_nl:           db 10,0
 align 4
@@ -137,6 +144,9 @@ global g_mtp_hc_norm
 global g_mtp_hc_down
 global g_mtp_hc_up
 global g_draft_output_q4
+%ifdef LMH_SCREEN
+global g_lmh_screen
+%endif
 
 g_layers:           resb (Q4_N_LAYER + 1) * Q4Layer_size
 g_vram_weights:     resq 1
@@ -144,6 +154,9 @@ g_tok_embd_host:    resq 1
 g_ple_table_host:   resq 1
 g_output_w:         resq 1
 g_draft_output_q4:  resq 1
+%ifdef LMH_SCREEN
+g_lmh_screen:       resq 1      ; 2-bit screen of the draft head (lmh_screen.inc), 512 chunks x 576 B per row
+%endif
 g_out_hc_norm:      resq 1
 g_out_hc_down:      resq 1
 g_out_hc_up:        resq 1
@@ -197,6 +210,176 @@ gg_fatal:
     mov edi,1
     mov eax,SYS_exit
     syscall
+
+%ifdef PLE_RESIDENT
+; resident_copy(rdi = path, rsi = file offset, rdx = bytes) -> rax = an mlock-ed, read-only anonymous copy of the
+; file range, or a negative code (nothing is left mapped then): -1 the anonymous mapping failed, -2 mlock failed
+; (RLIMIT_MEMLOCK), -3 the file could not be opened or read (an I/O error or a short file: a read error, not the
+; SIGBUS a copy from the mapping would take). The range is read with pread in 1 GiB pieces; each piece's page cache
+; is dropped (POSIX_FADV_DONTNEED) right after, so the load never holds a table twice.
+resident_copy:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12,rdi                 ; path
+    mov r13,rsi                 ; file offset
+    mov r14,rdx                 ; bytes
+    xor edi,edi
+    mov rsi,r14
+    mov edx,PROT_READ | PROT_WRITE
+    mov r10d,MAP_PRIVATE | MAP_ANONYMOUS
+    mov r8,-1
+    xor r9d,r9d
+    mov eax,SYS_mmap
+    syscall
+    cmp rax,-4095
+    jae .e_map
+    mov r15,rax                 ; the copy
+    mov rdi,rax
+    mov rsi,r14
+    mov eax,149                 ; SYS_mlock: allocates and pins every page now
+    syscall
+    test rax,rax
+    jnz .e_lock
+    mov rsi,r12
+    mov edi,AT_FDCWD
+    mov edx,O_RDONLY
+    xor r10d,r10d
+    mov eax,SYS_openat
+    syscall
+    test rax,rax
+    js .e_read
+    mov rbx,rax                 ; fd
+    xor ecx,ecx                 ; bytes done
+.rd:
+    cmp rcx,r14
+    jae .rd_done
+    push rcx
+    mov edi,ebx
+    lea rsi,[r15+rcx]
+    mov rdx,r14
+    sub rdx,rcx
+    mov eax,1 << 30
+    cmp rdx,rax
+    cmova rdx,rax               ; at most 1 GiB per pread
+    lea r10,[r13+rcx]
+    mov eax,17                  ; SYS_pread64
+    syscall
+    pop rcx
+    cmp rax,-4                  ; EINTR: again
+    je .rd
+    test rax,rax
+    jle .e_read_fd              ; error, or end of file before the range ends
+    push rax
+    push rcx
+    mov edi,ebx                 ; drop this piece's page cache now (best effort: the copy holds the data)
+    lea rsi,[r13+rcx]
+    mov rdx,rax
+    mov r10d,4                  ; POSIX_FADV_DONTNEED
+    mov eax,221                 ; SYS_fadvise64
+    syscall
+    pop rcx
+    pop rax
+    add rcx,rax
+    jmp .rd
+.rd_done:
+    mov edi,ebx
+    mov eax,SYS_close
+    syscall
+    mov rdi,r15
+    mov rsi,r14
+    mov edx,PROT_READ
+    mov eax,10                  ; SYS_mprotect: the tables are never written. If it fails the copy only stays
+    syscall                     ; writable, so the result is not checked.
+    mov rax,r15
+    jmp .ret
+.e_read_fd:
+    mov edi,ebx
+    mov eax,SYS_close
+    syscall
+.e_read:
+    mov rbx,-3
+    jmp .unmap
+.e_lock:
+    mov rbx,-2
+.unmap:
+    mov rdi,r15
+    mov rsi,r14
+    mov eax,SYS_munmap
+    syscall
+    mov rax,rbx
+    jmp .ret
+.e_map:
+    mov rax,-1
+.ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ple_copy_fail(rdi = resident_copy's negative code): -3 is fatal (the model file cannot be read), -1 and -2 print
+; their warning and return, and the caller pre-faults the file mapping instead (not pinned).
+ple_copy_fail:
+    cmp rdi,-3
+    je .fatal
+    cmp rdi,-2
+    je .lock
+    lea rdi,[m_ple_nomap]
+    jmp kfd_print_str
+.lock:
+    lea rdi,[m_ple_warn]
+    jmp kfd_print_str
+.fatal:
+    lea rdi,[m_ple_read]
+    call kfd_print_str
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+
+; ple_populate(rdi = addr, rsi = bytes): MADV_POPULATE_READ on a file mapping, with a warning when the kernel refuses
+; it (EINVAL before Linux 5.14): the rows then fault in on first use.
+ple_populate:
+    mov edx,22                  ; MADV_POPULATE_READ
+    mov eax,28                  ; SYS_madvise
+    syscall
+    test rax,rax
+    jz .ok
+    lea rdi,[m_ple_nopop]
+    jmp kfd_print_str
+.ok:
+    ret
+
+; tok_embd_is_last() -> eax = 1 when no tensor of shard 1 starts after token_embd.weight (so [token_embd, s1_end)
+; holds token_embd only and may be copied and unmapped), else 0.
+tok_embd_is_last:
+    push rbx
+    lea rdi,[t_tok_embd]
+    call gg_find_tensor_req
+    mov rdx,[rax+GGTensor.offset]
+    mov rcx,[tensor_count]
+    lea rbx,[tensors]
+.lp:
+    test rcx,rcx
+    jz .yes
+    cmp [rbx+GGTensor.offset],rdx
+    ja .no
+    add rbx,GGTensor_size
+    dec rcx
+    jmp .lp
+.yes:
+    mov eax,1
+    pop rbx
+    ret
+.no:
+    xor eax,eax
+    pop rbx
+    ret
+
+%endif
 
 ; mmap_ro_file(rdi = path) -> rax = base, rdx = size
 mmap_ro_file:
@@ -600,6 +783,72 @@ qwen4_load_models:
     mov [s2_size],rdx
     add rax,0xc0                ; verified data_start of shard 2
     mov [g_ple_table_host],rax
+%ifdef PLE_RESIDENT
+    ; Decode reads one per_layer_token_embd row (shard 2) and one token_embd row (the ~0.33 GiB tail of shard 1,
+    ; not uploaded) per prompt and generated token. Copy both tables into mlock-ed anonymous memory, so a cold
+    ; or evicted page cache (or a network filesystem) never puts a page fault on the decode path. mlock on the
+    ; file mappings themselves returned 0 but did not hold under memory pressure (Linux 7.0: up to 20% of the
+    ; locked pages left again), while mlock-ed anonymous memory stayed resident. When the copy cannot be locked
+    ; (RLIMIT_MEMLOCK), print a warning and pre-fault the file mapping instead (MADV_POPULATE_READ, not pinned).
+    mov rdi,r13                 ; shard2_path, the whole file
+    xor esi,esi
+    mov rdx,[s2_size]
+    call resident_copy
+    test rax,rax
+    js .ple_file
+    add rax,0xc0                ; same data_start in the copy
+    mov [g_ple_table_host],rax
+    mov rdi,[s2_base]           ; the file mapping is no longer read (a failed munmap only leaves it mapped)
+    mov rsi,[s2_size]
+    mov eax,SYS_munmap
+    syscall
+    jmp .tok_copy
+.ple_file:
+    mov rdi,rax
+    call ple_copy_fail
+    mov rdi,[s2_base]
+    mov rsi,[s2_size]
+    call ple_populate
+.tok_copy:
+    call tok_embd_is_last       ; a GGUF with a tensor after token_embd: keep the file mapping (never unmap it)
+    test eax,eax
+    jnz .tok_last
+    lea rdi,[m_tok_notlast]
+    call kfd_print_str
+    jmp .tok_populate
+.tok_last:
+    mov rsi,[g_tok_embd_host]
+    and rsi,-4096
+    mov rdx,[s1_end]
+    sub rdx,rsi                 ; bytes: the page holding token_embd's start to the end of the file
+    sub rsi,[s1_base]           ; file offset (page aligned)
+    mov rdi,r12                 ; shard1_path
+    call resident_copy
+    test rax,rax
+    js .tok_file
+    mov rdx,[g_tok_embd_host]
+    and edx,4095
+    add rax,rdx
+    xchg rax,[g_tok_embd_host]  ; rax = the old pointer into the shard-1 mapping
+    add rax,4095                ; first page holding only token_embd (the page before may hold output.weight)
+    and rax,-4096
+    mov rdi,rax                 ; unmap the tail so its pages are not mapped twice (no tensor follows token_embd)
+    mov rsi,[s1_end]
+    sub rsi,rdi
+    mov eax,SYS_munmap
+    syscall
+    jmp .tok_done
+.tok_file:
+    mov rdi,rax
+    call ple_copy_fail
+.tok_populate:
+    mov rdi,[g_tok_embd_host]
+    and rdi,-4096
+    mov rsi,[s1_end]
+    sub rsi,rdi
+    call ple_populate
+.tok_done:
+%endif
 
     lea rdi,[m_uploaded]
     call kfd_print_str
@@ -829,6 +1078,20 @@ qwen4_load_models:
     mov [g_output_w],rdi
     mov rcx,(Q4_N_VOCAB * 64)
     call repack_q8_to_q4
+
+%ifdef LMH_SCREEN
+    ; 6c. 2-bit screen of the 64K-row Q4_0 draft head (36 MiB; run_draft_lmh in main.asm)
+    mov rdi,((LMH_DRAFT_ROWS / 128) * 73728)
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+    call kfd_alloc
+    test rax,rax
+    jz .bad_vram
+    mov [g_lmh_screen],rax
+    mov rdi,rax
+    mov rsi,[g_draft_output_q4]
+    mov edx,(LMH_DRAFT_ROWS / 128)
+    call build_lmh_screen
+%endif
 
     ; 7. Convert all 41 MoE routers (blk.0..40.ffn_gate_inp.weight: 256x2048 F32 -> BF16, 41 MiB)
     mov rdi,(41 * 256 * 2048 * 2)
@@ -1444,3 +1707,7 @@ qwen4_ple_lookup:
     pop r12
     pop rbx
     ret
+
+%ifdef LMH_SCREEN
+%include "lmh_screen.inc"
+%endif

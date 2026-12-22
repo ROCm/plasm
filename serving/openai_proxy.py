@@ -1597,6 +1597,12 @@ class _ProvenanceSandbox(_ProvenanceMixin, ImmutableSandboxedEnvironment):
         return None if f is None else (lambda *a, **kw: str(f(*a, **kw)))
 
 
+class _TemplateRaise(ValueError, jinja2.TemplateError):
+    """What a chat template's raise_exception() raises. Transformers raises jinja2.TemplateError there; the proxy
+    answers 400 on a ValueError from rendering, and render_chat's fallback catches what main's caught (a template
+    that needs parsed tool-call arguments raises, and gets them). Both, so neither behaviour is lost."""
+
+
 def _compile_chat_template(src, raise_exc, hf, hidden=None):
     """A chat template under provenance tracking. hf: Transformers' apply_chat_template environment (immutable
     sandbox, trim_blocks and lstrip_blocks); otherwise the proxy's historical BPE-path settings. A template reading
@@ -2648,11 +2654,21 @@ class BPETokenizer:
             n: self._lit_objs[g[0] if len({added[lit] for lit in g}) == 1 else self._norm_winner(n, g)]
             for n, g in groups.items()
         }
-        if self._norm_forms is None and (self._norm_lits or alias):
+        # The two things a normalizer is needed for here, each with what it needs:
+        # - a normalized added token is found by its normalized spelling inside the trusted regions and mapped back
+        #   to the characters it came from (_normalized_stage), which needs _NormMap's per-character provenance and
+        #   so the Unicode normalization forms themselves (_norm_forms);
+        # - an ordinary-vocabulary control (alias) is decided by the analysis right below, which only applies the
+        #   normalizer to whole literals - exact wherever _normalizer() is the tokenizer's own (_norm_exact).
+        if self._norm_lits and self._norm_forms is None:
             raise ValueError(
                 "incompatible tokenizer: its normalizer %r is not reproduced exactly, so where template markup spells "
-                "a normalized added token or an ordinary-vocabulary control cannot be told; not supported"
-                % (self._norm_cfg,)
+                "a normalized added token cannot be told; not supported" % (self._norm_cfg,)
+            )
+        if alias and not self._norm_exact():
+            raise ValueError(
+                "incompatible tokenizer: its normalizer %r is not reproduced exactly, so where template markup spells "
+                "an ordinary-vocabulary control cannot be told; not supported" % (self._norm_cfg,)
             )
         self._stage_re = (_literal_re([lit for lit, r in info.items() if not r[3]]), _literal_re(self._norm_lits))
         # an added literal whose match depends on its context: single_word, dropped with split_special_tokens, or
@@ -2726,7 +2742,7 @@ class BPETokenizer:
 
     @staticmethod
     def _raise_exc(msg):
-        raise ValueError(msg)
+        raise _TemplateRaise(msg)
 
     def _trusted_matches(self, rendered):
         """(text, its trusted spans, [(lo, a, b, hi, literal)]): the control literals of the rendered text, in order,
@@ -2845,6 +2861,14 @@ class BPETokenizer:
     def _normalizer(self):
         """the tokenizer's normalizer (normalized added tokens are matched after it; the identity: none)"""
         return _norm_fn(self._norm_forms)
+
+    def _norm_exact(self):
+        """whether _normalizer() applies the tokenizer's own normalizer. The BPE path reproduces the Unicode
+        normalization forms and nothing else (_norm_forms None: anything else, e.g. the Prepend + Replace a
+        SentencePiece conversion writes), so only those. This is weaker than _norm_forms, which is what _NormMap
+        needs for character-by-character provenance: a normalizer that is exact but not a normalization form keeps
+        _NormMap's conservative reading, where the text it changes is one unit."""
+        return self._norm_forms is not None
 
     def _matches(self, src, tid):
         """whether the tokenizer matches the normalized added token tid on the text src, which normalizes to its
@@ -2989,23 +3013,39 @@ class BPETokenizer:
 
     def render_chat(self, messages, tools=None, add_generation_prompt=True, reasoning_effort="off", extra=None):
         """The chat template over the request (unmodified), as apply_chat_template renders it: the special tokens
-        (markup), the template kwargs, the messages, tools and documents. Encode the result with encode_rendered()."""
+        (markup), the template kwargs, the messages, tools and documents. Encode the result with encode_rendered().
+
+        The messages are validated first (_normalize_messages: an unsupported role, a tool call without a function
+        name, malformed arguments are a 400, never silently {}), then rendered **as given**, as apply_chat_template
+        does - a template that prints a string tool-call argument keeps it verbatim, so the prompt is byte for byte
+        the one the model generated the turn with. Only a template that cannot render them so (it raises: the Qwen4
+        one does, on arguments that are not a mapping) is given the normalized copy, whose JSON-string arguments are
+        objects."""
 
         def markup(v):  # the special tokens, additional_special_tokens' items too
             return _trusted_token(v) if isinstance(v, str) else [markup(t) for t in v] if isinstance(v, list) else v
 
+        norm = _normalize_messages(messages)  # validation: whichever copy is rendered
         kwargs = {k: markup(v) for k, v in self._special_tokens().items()}
         for k in ("bos_token", "eos_token"):
             kwargs.setdefault(k, _trusted_token(getattr(self, k), self._pinned.get(k)))
         kwargs.update(extra or {})
         kwargs.update(
-            messages=_normalize_messages(messages),
+            messages=messages,
             tools=tools,
             documents=None,
             add_generation_prompt=add_generation_prompt,
             reasoning_effort=reasoning_effort,
         )
-        return self._template(tools).render(**kwargs)
+        tpl = self._template(tools)
+        if all(a is b for a, b in zip(norm, messages)):  # nothing to parse: the one render is the only one
+            return tpl.render(**kwargs)
+        try:
+            return tpl.render(**kwargs)
+        except (TypeError, AttributeError, jinja2.TemplateError):
+            pass
+        kwargs["messages"] = norm
+        return tpl.render(**kwargs)
 
     def _special_tokens(self):
         """Transformers' special_tokens_map: the special tokens a chat template sees"""
@@ -3087,6 +3127,7 @@ class CheckpointTokenizer(BPETokenizer):
         if self._offsets_tok is not None:
             self._check_history(tk, regs)
         self._reconcile_checkpoint()
+        self._fix_sentencepiece_bytes(model_dir)  # (after the last _index(): it rebuilds id_to_bytes)
         if v5 is not None:
             try:
                 self._check_v5(v5, before)
@@ -3222,6 +3263,12 @@ class CheckpointTokenizer(BPETokenizer):
         n = getattr(self._rust_tok, "normalizer", None)
         return n.normalize_str if n is not None else _identity
 
+    def _norm_exact(self):
+        """A checkpoint normalizes with the loaded tokenizer's own normalizer (_normalizer), so it is exact whatever
+        it is - the Prepend("▁") + Replace(" ", "▁") a SentencePiece conversion writes included, which the
+        BPE path cannot reproduce. Without a tokenizers Tokenizer to ask, the BPE path's rule stands."""
+        return self._rust_tok is not None or super()._norm_exact()
+
     @staticmethod
     def _offsets_copy(tk):
         """The loaded tokenizer without its post-processor, whose offset trimming would hide the whitespace a token
@@ -3310,6 +3357,25 @@ class CheckpointTokenizer(BPETokenizer):
             "incompatible tokenizer: added tokens %s share the normalized spelling %r and which one the tokenizer "
             "matches cannot be told; not supported" % (", ".join(map(repr, lits)), spelling)
         )
+
+    def _fix_sentencepiece_bytes(self, model_dir):
+        """SentencePiece-style vocabularies (decoder Replace "\u2581" -> " ", ByteFallback, Fuse; e.g. Ergo) are not
+        byte-level BPE: a piece's bytes are its text with \u2581 as a space, and <0xNN> pieces are raw bytes."""
+        try:
+            with open(os.path.join(model_dir, "tokenizer.json"), encoding="utf-8") as f:
+                dec = json.load(f).get("decoder") or {}
+        except (OSError, ValueError):
+            return
+        parts = dec.get("decoders", [dec])
+        if not any(d.get("type") == "ByteFallback" for d in parts):
+            return
+        byte_piece = re.compile(r"<0x([0-9A-Fa-f]{2})>")
+        for tid in list(self.id_to_bytes):
+            piece = self.hf.convert_ids_to_tokens(tid)
+            if piece is None:
+                continue
+            m = byte_piece.fullmatch(piece)
+            self.id_to_bytes[tid] = bytes([int(m.group(1), 16)]) if m else piece.replace("\u2581", " ").encode("utf-8")
 
     def _encode_rust_with_spans(self, text: str):
         # The Rust batch binding releases the GIL, even for one prompt.
@@ -3823,6 +3889,7 @@ class ProxyServer(ThreadingHTTPServer):
         self.backend_host = backend_host
         self.backend_port = backend_port
         self.backend_timeout = backend_timeout
+        self.gen_defaults = {}
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -4000,11 +4067,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "body must be a JSON object"})
             return
         try:
-            opts = _request_scalars(req_obj)
+            opts = _request_scalars(req_obj, self.server.gen_defaults)
         except (ValueError, TypeError, OverflowError) as e:
             self._send_json(400, {"error": str(e)})
             return
-        model, max_tokens, stream, ignore_eos, temperature, include_usage = opts
+        model, max_tokens, stream, ignore_eos, temperature, top_p, seed, include_usage = opts
         model = model or self.server.model_name
 
         tok = self.server.tok
@@ -4045,6 +4112,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     "stream": True,
                     "ignore_eos": ignore_eos,
                     "temperature": temperature,
+                    "top_p": top_p,
+                    **({"seed": seed} if seed is not None else {}),
                 }
             )
         except (ValueError, TypeError, OverflowError) as e:  # e.g. orjson and an integer beyond 64 bits
@@ -4290,9 +4359,11 @@ def _usage(n_prompt, n_completion, radix_hits):
     }
 
 
-def _request_scalars(req):
-    """(model, max_tokens, stream, ignore_eos, temperature, include_usage: True / False / None); ValueError ->
-    400."""
+def _request_scalars(req, gen=None):
+    """(model, max_tokens, stream, ignore_eos, temperature, top_p, seed, include_usage: True / False / None);
+    ValueError -> 400. gen: the model's generation_config.json sampling defaults, which a request that omits
+    temperature or top_p takes (as vLLM does); vLLM's own 1.0 where the checkpoint names neither."""
+    gen = gen or {}
     mt = req.get("max_completion_tokens")
     if mt is None:
         mt = req.get("max_tokens")
@@ -4302,15 +4373,27 @@ def _request_scalars(req):
         raise ValueError("max_tokens must be a positive integer")
     if mt > MAX_TOKEN_ID:  # the backend reads 32 bits; a context is far smaller anyway
         raise ValueError("max_tokens is larger than any context (at most %d)" % MAX_TOKEN_ID)
-    temperature = req.get("temperature", 0.0)
+    temperature = req.get("temperature")
     if temperature is None:
-        temperature = 0.0
+        temperature = gen.get("temperature", 1.0)
     if type(temperature) not in (int, float) or not (temperature >= 0.0) or temperature == float("inf"):
         raise ValueError("temperature must be a finite number >= 0")
     try:
         temperature = float(temperature)  # a 400-digit integer overflows here
     except OverflowError:
         raise ValueError("temperature must be a finite number >= 0") from None
+    top_p = req.get("top_p")
+    if top_p is None:
+        top_p = gen.get("top_p", 1.0)
+    if type(top_p) not in (int, float) or not (top_p == top_p) or top_p in (float("inf"), float("-inf")):
+        raise ValueError("top_p must be a finite number")
+    try:
+        top_p = float(top_p)
+    except OverflowError:
+        raise ValueError("top_p must be a finite number") from None
+    seed = req.get("seed")  # forwarded as given; the backend reads it as a 64-bit value
+    if seed is not None and type(seed) is not int:
+        raise ValueError("seed must be an integer")  # noqa: TRY004 - a 400
     for k in ("stream", "ignore_eos"):
         if req.get(k) is not None and not isinstance(req.get(k), bool):
             raise ValueError("%s must be a boolean" % k)
@@ -4328,6 +4411,8 @@ def _request_scalars(req):
         bool(req.get("stream", False)),
         bool(req.get("ignore_eos", False)),
         temperature,
+        top_p,
+        seed,
         include_usage,
     )
 
@@ -4474,6 +4559,12 @@ def main():
         args.backend_port,
         backend_timeout=args.backend_timeout,
     )
+    gc_path = os.path.join(args.model_dir, "generation_config.json")
+    if os.path.isfile(gc_path):
+        with open(gc_path, encoding="utf-8") as f:
+            gc = json.load(f)
+        srv.gen_defaults = {k: gc[k] for k in ("temperature", "top_p") if k in gc}
+    print(f"Sampling defaults for requests that omit them: {srv.gen_defaults or 'greedy'}", flush=True)
     print(
         f"OpenAI proxy listening on http://{args.host}:{args.port} -> {args.backend_host}:{args.backend_port}",
         flush=True,

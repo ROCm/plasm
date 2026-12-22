@@ -21,6 +21,13 @@ default rel
 %define SYS_getsockname     51
 %define SYS_setsockopt      54
 %define SYS_epoll_wait      232
+%define SYS_poll            7
+%define SYS_clock_gettime   228
+%define POLLOUT             4
+%define SHUT_RDWR           2
+%ifndef PLASM_HTTP_WRITE_STALL_MS
+%define PLASM_HTTP_WRITE_STALL_MS 2000   ; a client that reads nothing for this long is disconnected
+%endif
 %define SYS_epoll_ctl       233
 %define SYS_accept4         288
 %define SYS_epoll_create1   291
@@ -261,7 +268,12 @@ plasm_http_listen_tcp4:
 
 ; ============================================================================
 ; int64_t plasm_http_write_all(int fd, const void *buf, uint64_t len)
-; Loops SYS_write until len bytes are written (retries on -EAGAIN / -EINTR).
+; Loops SYS_write until len bytes are written (retries on -EINTR). On -EAGAIN
+; (socket buffer full) it waits in poll(POLLOUT) instead of spinning, for at most
+; PLASM_HTTP_WRITE_STALL_MS without progress; then it shuts the socket down
+; (later writes fail at once; epoll reports the hang-up, so the server's normal
+; cancel path frees the request) and returns -EAGAIN. A reader that stopped
+; reading can no longer stall the single-threaded serve loop indefinitely.
 ; Returns total bytes written on success, negative -errno on fatal error.
 ; ============================================================================
 plasm_http_write_all:
@@ -269,10 +281,12 @@ plasm_http_write_all:
     push    r12
     push    r13
     push    r14
+    push    r15
     mov     ebx, edi                ; fd
     mov     r12, rsi                ; cur ptr
     mov     r13, rdx                ; remaining
     xor     r14, r14                ; written
+    xor     r15d, r15d              ; stall deadline (ms), 0 = none
 
 .w_lp:
     test    r13, r13
@@ -291,21 +305,66 @@ plasm_http_write_all:
     ; fatal error
     jmp     .w_ret
 .w_retry:
-    pause
+    ; wait for POLLOUT, at most the time left before the stall deadline
+    test    r15, r15
+    jnz     .w_have_dl
+    call    .now_ms
+    lea     r15, [rax + PLASM_HTTP_WRITE_STALL_MS]  ; deadline (ms); reset on progress
+.w_have_dl:
+    call    .now_ms
+    mov     rdx, r15
+    sub     rdx, rax
+    jle     .w_stalled
+    sub     rsp, 16
+    mov     [rsp], ebx              ; pollfd.fd
+    mov     word [rsp + 4], POLLOUT ; pollfd.events
+    mov     word [rsp + 6], 0
+    mov     rdi, rsp
+    mov     esi, 1
+    mov     eax, SYS_poll           ; edx = timeout ms
+    syscall
+    add     rsp, 16
     jmp     .w_lp
+.w_stalled:
+    mov     edi, ebx
+    mov     esi, SHUT_RDWR
+    mov     eax, SYS_shutdown
+    syscall
+    mov     rax, -EAGAIN
+    jmp     .w_ret
 .w_adv:
     add     r12, rax
     add     r14, rax
     sub     r13, rax
+    xor     r15d, r15d              ; progress: restart the stall clock on the next EAGAIN
     jmp     .w_lp
 
 .w_done:
     mov     rax, r14
 .w_ret:
+    pop     r15
     pop     r14
     pop     r13
     pop     r12
     pop     rbx
+    ret
+
+; .now_ms -> rax = CLOCK_MONOTONIC in ms (clobbers rcx, rdx, rsi, rdi, r11)
+.now_ms:
+    sub     rsp, 24
+    mov     edi, 1                  ; CLOCK_MONOTONIC
+    mov     rsi, rsp
+    mov     eax, SYS_clock_gettime
+    syscall
+    mov     rax, [rsp]
+    imul    rax, rax, 1000
+    mov     rcx, rax
+    mov     rax, [rsp + 8]
+    xor     edx, edx
+    mov     esi, 1000000
+    div     rsi
+    add     rax, rcx
+    add     rsp, 24
     ret
 
 section .note.GNU-stack noalloc noexec nowrite progbits
