@@ -275,7 +275,8 @@ default rel
 %define CK_ERGO_GQA_VERIFY      46  ; kernels/k_cb_gqa_verify_fp8_ergo (tiles <= 8 rows, 1 wave of 1024 VGPRs a WG)
 %define GQA_VERIFY_LDS          56832           ; its LDS (generator --nst 3)
 %define CK_EMBED_F32            47  ; engine_kernels/k_cb_ergo_embed_gather_f32 (VRAM embedding row gather)
-%define CK_DG_BASE              48  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_ZERO_B128            48  ; engine_kernels/k_cb_ergo_zero_b128 (split-KV m/l clear for the prefill split cap)
+%define CK_DG_BASE              49  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -441,6 +442,7 @@ kn_44: db 'k_cb_moe_bucket_m64_ergo.bin',0
 kn_45: db 'k_cb_ergo_norm_add_bf16_rows.bin',0
 kn_46: db 'k_cb_gqa_verify_fp8_ergo.bin',0
 kn_47: db 'k_cb_ergo_embed_gather_f32.bin',0
+kn_48: db 'k_cb_ergo_zero_b128.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -451,7 +453,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47
+    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -477,6 +479,9 @@ global ergo_embed_gpu
 ergo_embed_gpu:     dd 1
 global ergo_blend_f32
 global ergo_pf_overlap
+global ergo_pf_split_cap
+ergo_pf_split_cap:  dd 8                ; mixed steps: k_cb_gqa_pf runs at most this many splits (0 = the step's)
+cb_pf_nsp:          dd 0                ; this layer's k_cb_gqa_pf split count
 ergo_pf_overlap:    dd 1                ; 1: k_cb_gqa_pf without the barrier bit after decode/verify tiles
 ergo_blend_f32:     dd 0                ; 1: blend_norm also writes x_norm F32 (no reader on the TEP4 path)
 ; Token-parallel shared expert from this M up (0 = off): GPU r runs the whole shared expert on its quarter
@@ -3583,9 +3588,56 @@ muse_cb_forward_816b:
 .gqa_pf:
     ; Mixed / prefill step with k_cb_gqa_pf: decodev over the <= 2-row tiles (this kernarg, list and count
     ; patched), then k_cb_gqa_pf over the prefill tiles; both write the same partials (or the fused BF16 out).
+    mov     eax, [rsp + 32]
+    mov     [cb_pf_nsp], eax
     mov     ecx, [cb_n_dec_tiles]
     test    ecx, ecx
     jz      .gqa_pf_main
+    ; The step's n_splits is sized for the decode/verify tiles (32 at c32); the prefill tiles alone fill the
+    ; GPU with fewer (8: 648 vs 709 us a global layer at 145K). They write splits [0, cap) of the same
+    ; [n_splits, M, 16] layout; the (m, l) of splits [cap, n_splits) are zeroed first (all rows, before the
+    ; verify kernel writes its own), and the merge skips l == 0 splits.
+    mov     edx, [ergo_pf_split_cap]
+    test    edx, edx
+    jz      .pfc_done
+    cmp     edx, eax
+    jae     .pfc_done
+    cmp     qword [r12 + 0x20], 0
+    je      .pfc_done
+    mov     [cb_pf_nsp], edx
+    mov     edi, ebx
+    mov     esi, 16
+    call    cb_alloc_ka
+    mov     ecx, [r12 + 0x40]       ; M_total
+    shl     ecx, 7                  ; bytes a split: M * 16 heads * (m, l) f32
+    mov     edx, [cb_pf_nsp]
+    imul    edx, ecx                ; offset of split cap
+    mov     r8, [r12 + 0x20]
+    add     r8, rdx
+    mov     [rax + 0x00], r8
+    mov     edx, [rsp + 32]
+    sub     edx, [cb_pf_nsp]
+    imul    edx, ecx
+    shr     edx, 4                  ; 16 B chunks
+    mov     [rax + 0x08], edx
+    mov     dword [rax + 0x0C], 0
+    mov     r8, rax
+    add     edx, 255
+    and     edx, ~255               ; grid threads
+    push    rdx
+    push    r8
+    mov     edi, ebx
+    mov     esi, CK_ZERO_B128
+    call    cb_get_kern
+    pop     rdx                     ; kernarg
+    pop     rcx                     ; grid
+    mov     rsi, rax
+    mov     edi, ebx
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+    mov     ecx, [cb_n_dec_tiles]
+.pfc_done:
     mov     [r12 + 0x2C], ecx
     mov     rdx, [cb_meta_dev + rbx*8]
     lea     r10, [rdx + CB_SM_ATTN_DEC_TILES]
@@ -3677,7 +3729,11 @@ muse_cb_forward_816b:
     mov     edx, [r12 + 0x40]
     mov     [rax + 0x54], edx       ; M_total
     mov     edx, [r12 + 0x44]
-    mov     [rax + 0x58], edx       ; n_splits (0 = fused)
+    test    edx, edx
+    jz      .pf_nsp_ok              ; fused: stays 0
+    mov     edx, [cb_pf_nsp]
+.pf_nsp_ok:
+    mov     [rax + 0x58], edx       ; n_splits (0 = fused; the prefill split cap in mixed steps)
     mov     dword [rax + 0x5C], 0
     mov     qword [rax + 0x60], 0   ; Triton scratch pointers
     mov     qword [rax + 0x68], 0
@@ -3688,7 +3744,7 @@ muse_cb_forward_816b:
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, [cb_n_pf_tiles]
-    imul    ecx, [rsp + 32]
+    imul    ecx, [cb_pf_nsp]
     imul    ecx, ecx, (MS_KV_PER_GPU * 128)
     mov     edi, ebx
     mov     r8d, 128

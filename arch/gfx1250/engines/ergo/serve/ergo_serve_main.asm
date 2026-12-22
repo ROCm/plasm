@@ -50,6 +50,7 @@ extern ergo_embed_gpu
 extern g_dsp_smd_on
 extern ergo_blend_f32
 extern ergo_pf_overlap
+extern ergo_pf_split_cap
 extern ergo_cb_dspark_init
 extern g_dsp_k
 extern ergo_lamp_err_read
@@ -123,6 +124,7 @@ s_embed_gpu:    db '--embed-gpu',0
 s_dsp_smd:      db '--dsp-smd',0
 s_blend_f32:    db '--blend-f32',0
 s_pf_ovl:       db '--pf-overlap',0
+s_pf_cap:       db '--pf-split-cap',0
 s_dspark:       db '--dspark',0
 s_spec_k:       db '--spec-k',0
 s_spec_al:      db '--spec-al',0
@@ -998,13 +1000,27 @@ _start:
     lea     rsi, [s_pf_ovl]
     call    streq
     test    eax, eax
-    jz      .f_dspark
+    jz      .f_pfc
     inc     rbx                     ; --pf-overlap <0|1>: prefill attention overlaps the verify tiles (default 1)
     cmp     rbx, r12
     jge     .usage
     mov     rdi, [r13 + rbx*8]
     call    atoi_u32
     mov     [ergo_pf_overlap], eax
+    inc     rbx
+    jmp     .arg_lp
+.f_pfc:
+    mov     rdi, r14
+    lea     rsi, [s_pf_cap]
+    call    streq
+    test    eax, eax
+    jz      .f_dspark
+    inc     rbx                     ; --pf-split-cap <n>: mixed-step prefill attention splits (default 8, 0 = the step's)
+    cmp     rbx, r12
+    jge     .usage
+    mov     rdi, [r13 + rbx*8]
+    call    atoi_u32
+    mov     [ergo_pf_split_cap], eax
     inc     rbx
     jmp     .arg_lp
 .f_dspark:
