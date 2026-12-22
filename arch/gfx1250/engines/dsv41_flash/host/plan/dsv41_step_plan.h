@@ -375,7 +375,8 @@ int dsv41_launch_tg16(const Dsv41Launch *l);
  * LDS PL_SEAM_TG8_LDS; same kernargs; outputs bit-identical to the tg16 build). The range wins over tg2 / tg16;
  * tg1 keeps M <= PL_SEAM_TG1_MAX_M. Defaults below; DSV41_SEAM_TG8_MIN / _MAX override (validated). */
 #define PL_SEAM_TG8_MIN_M  64u
-#define PL_SEAM_TG8_MAX_M  256u   /* crossover: TG8 beats tg2 at 64 (by 0.8 us, kept tg2), tg4 at 80..96, tg16 at 200; tg16 wins at 512 */
+#define PL_SEAM_TG8_MAX_M  768u   /* measured alone on a GPU: tg8 beats tg16 at 448..768 (38.2 / 45.1 us at 448, 49.5 / 50.8 at 768) and loses at 896
+                                      * (69.3 / 56.5); 769..895 not measured. At 64 tg2 stays ahead of tg8; at 80..96 tg8 beats tg4 */
 #define PL_SEAM_TG8_LDS    50980u
 void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m);
 int dsv41_launch_tg8(const Dsv41Launch *l);

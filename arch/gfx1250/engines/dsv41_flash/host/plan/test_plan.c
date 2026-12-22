@@ -356,6 +356,9 @@ int main(int argc, char **argv) {
                 }
             }
         }
+        /* the default upper limit: 768 rows run tg8 (96 groups), 769 run tg16 (49 groups) */
+        dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        if (dsv41_seam_groups(768) != 96 || dsv41_seam_groups(769) != 49) bad = 1;
         dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
         dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
         const int good = !bad && n8 > 100 && n16 > 10 && nseam > n8 + n16;
