@@ -1,0 +1,10 @@
+hc_build/*.bin
+hc_build/*.co
+hc_test/*.so
+hc_test/*.o
+hc_test/bitexact/*.so
+hc_test/cases/
+hc_test/test_hc_gpu
+hc_test/test_router_gpu
+hc_test/test_lamport_batch[124]
+__pycache__/
