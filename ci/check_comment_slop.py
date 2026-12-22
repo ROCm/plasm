@@ -45,6 +45,8 @@ DENSITY_WARN_PCT = 50
 TEST_PATH_RE = re.compile(r"(^|/)tests?(/|_|\.)|(^|/)testing(/|_)|_tests?\.|(^|/)test_")
 # The same kernel ported to several arch/<gfx>/ trees carries the same header in each port.
 ARCH_RE = re.compile(r"^arch/[^/]+/")
+# The AMD copyright + SPDX header every source file carries; boilerplate, not an explanation.
+LICENSE_HEADER_RE = re.compile(r"^\s*(Copyright\b.*Advanced Micro Devices|SPDX-License-Identifier:)", re.IGNORECASE)
 
 # ---------------------------------------------------------------------------------------------
 # Claim rules. Each is (category, advice, pattern); the pattern is matched against the text of
@@ -502,6 +504,7 @@ def find_duplicates(blocks):
         # A family of new kernels shares its file headers' vocabulary (engine, layout, grid).
         if not b.trailing
         and not b.header
+        and not LICENSE_HEADER_RE.match(b.text)
         and len(b.terms) >= SHARED_TERMS_THRESHOLD
         and not TEST_PATH_RE.search(b.path)
         and not re.search(r"\bsee\s+\S", b.text, re.IGNORECASE)
