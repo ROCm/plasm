@@ -8,13 +8,13 @@
 ; k_cb_moe_bucket_{fast,m32,m64,m128}. Same outputs: ids, weights, tile_local_e, tile_tok_ids, tok_tile_slot, meta[0], in
 ; the same order.
 ;
-; Launch: block 32 (one wave a workgroup), NT = ceil(M / 64), NC = ceil(M / 256), grid = NT * 64 + NC workgroups.
+; Launch: block 32 (one wave a workgroup), NT = ceil(M / 64), NC = ceil(M / (32 TC)), grid = NT * 64 + NC workgroups.
 ;   A  units g < NT * 64: 64 rows x 64 experts x 512 inputs. g = tile * 64 + n * 16 + s:
 ;      inputs s * 512 .. + 511, experts 64 n .. + 63. Partial logits go to part[row][s][expert].
 ;   B  unit g < M, after its part of A: adds the 16 partials of row g in a fixed order (all
 ;      ranks get the same bits), sigmoid, + bias, top-8, ids and weights, one mail entry.
 ;      Row g belongs to the tile of unit g, so B waits only for the 64 units launched with it.
-;   C  the last NC workgroups wait for the mail of all rows; each counts all rows and writes the slots of 256 of them.
+;   C  the last NC workgroups wait for the mail of all rows; each counts all rows and writes the slots of 32 TC of them.
 ; Hand-over: a word of part or mail that has not been written yet is 0xFFFFFFFF; a reader polls until
 ; no word has that value. A partial logit cannot have it (a WMMA NaN is not all ones). The host fills
 ; two scratch buffers once and swaps them every dispatch: each unit cleans its share of the
@@ -39,11 +39,18 @@ bits 64
 %define MAXM        2048
 %define MAIL_OFF    (MAXM * 16384)
 %define TBL_STRIDE  528                     ; LDS: 65 entries {first slot, row mask} a chunk of 32 rows
-%define LDS_BYTES   (3 * 2 * 64 * 144)      ; 3 stages of 64 + 64 rows of 64 inputs
+%define LDS_BYTES   (STAGES * 2 * 64 * 144) ; stages of 64 + 64 rows of 64 inputs
 %define SPIN_LIMIT  0x00200000
 %ifndef SLEEP_B
 %define SLEEP_B     24
 %endif
+%ifndef STAGES
+%define STAGES      3                       ; LDS slots of the GEMM: 18 KiB each
+%endif
+%ifndef TLOG
+%define TLOG        2                       ; log2 of the chunks of 32 rows a table unit writes (3: 256 rows)
+%endif
+%define TC          (1 << TLOG)
 
 %define S_X      4
 %define S_W      6
@@ -169,7 +176,7 @@ _code:
     R4_S_AND_B32         39, S_G, R_IMM(15)         ; s
 
 ; --- A: partial logits of 64 rows x 64 experts x 512 inputs --------------------
-; Stage p = inputs 64 p .. + 63 of the 64 rows and the 64 experts, by tensor load into LDS slot p % 3 (rows of 128 + 16 B).
+; Stage p = inputs 64 p .. + 63 of the 64 rows and the 64 experts, by tensor load into LDS slot p % STAGES (rows of 128 + 16 B).
 ; Fragment f = half a stage: v[16 + 64 (f % 3) ..] = 4 X tiles x 8, then 4 W tiles x 8. Accumulators v[384 ..].
 %define STAGE_B     (2 * 64 * 144)
 %define FR(f)       (16 + 64 * ((f) % 3))
@@ -209,8 +216,8 @@ _code:
     TDESC DW, 58, R_IMM(64)
     R4_S_MOV_B32_LIT     101, 128
 %macro TLOAD 1                              ; stage %1
-    R4_S_MOV_B32_LIT     (DX + 1), (STAGE_B * ((%1) % 3))
-    R4_S_MOV_B32_LIT     (DW + 1), (STAGE_B * ((%1) % 3) + STAGE_B / 2)
+    R4_S_MOV_B32_LIT     (DX + 1), (STAGE_B * ((%1) % STAGES))
+    R4_S_MOV_B32_LIT     (DW + 1), (STAGE_B * ((%1) % STAGES) + STAGE_B / 2)
     G1250_TENSOR_LOAD_TO_LDS DX, (DX + 4)
     G1250_TENSOR_LOAD_TO_LDS DW, (DW + 4)
     ADDR64               (DX + 2), (DX + 2), 101
@@ -219,8 +226,8 @@ _code:
 %macro FLOAD 1                              ; fragment %1 out of LDS
     %assign _r 0
     %rep 8
-    R4_DS_LOAD_B128      (FR(%1) + 8 * _r), 4, (STAGE_B * (((%1) / 2) % 3) + _r * 2304 + ((%1) & 1) * 64)
-    R4_DS_LOAD_B128      (FR(%1) + 8 * _r + 4), 4, (STAGE_B * (((%1) / 2) % 3) + _r * 2304 + ((%1) & 1) * 64 + 16)
+    R4_DS_LOAD_B128      (FR(%1) + 8 * _r), 4, (STAGE_B * (((%1) / 2) % STAGES) + _r * 2304 + ((%1) & 1) * 64)
+    R4_DS_LOAD_B128      (FR(%1) + 8 * _r + 4), 4, (STAGE_B * (((%1) / 2) % STAGES) + _r * 2304 + ((%1) & 1) * 64 + 16)
     %assign _r _r + 1
     %endrep
 %endmacro
@@ -241,9 +248,11 @@ _code:
     %endrep
     MSB 0
 %endmacro
-    TLOAD 0
-    TLOAD 1
-    TLOAD 2
+    %assign _p 0
+    %rep STAGES
+    TLOAD _p
+    %assign _p _p + 1
+    %endrep
     R4_S_CMP_LT_U32      S_G, S_M
     R4_S_CBRANCH_SCC0    .bias_done
     G1250_S_WAIT_ALU     0x0f9f
@@ -251,19 +260,19 @@ _code:
     G1250_GLOBAL_LOAD_B128 228, 11, S_BIAS, 512
 .bias_done:
     G1250_S_WAIT_ALU     0x0f9f
-    G1250_S_WAIT_TENSORCNT 4
+    G1250_S_WAIT_TENSORCNT (2 * (STAGES - 1))
     FLOAD 0
     %assign _f 0
     %rep 16
     %if _f < 15
     R4_S_WAIT_DSCNT      0
     FMUL _f, 0, 1
-    %if (_f & 1) && ((_f >> 1) + 3 < 8)
-    TLOAD ((_f >> 1) + 3)                           ; stage f / 2 has been read
+    %if (_f & 1) && ((_f >> 1) + STAGES < 8)
+    TLOAD ((_f >> 1) + STAGES)                        ; stage f / 2 has been read
     %endif
-    %if _f & 1                                      ; stage (f + 1) / 2: the loads of up to two later stages may be in flight
+    %if _f & 1                                      ; stage (f + 1) / 2: the loads of later stages may be in flight
     %assign _q (_f + 1) >> 1
-    %assign _last (_f >> 1) + 3
+    %assign _last (_f >> 1) + STAGES
     %if _last > 7
     %assign _last 7
     %endif
@@ -654,7 +663,7 @@ _code:
 
 ; --- C: tile tables ----------------------------------------------------------
 ; Unit u of NC. chunk c = rows 32 c + lane; mail of chunk c: v[256 + 4c ..] = {mask_lo, mask_hi, codes 0-3, codes 4-7}.
-; Own chunks: 8u .. 8u + 7. v[112 + 2k], v[113 + 2k] = row masks of own chunk k by expert (lane, lane + 32),
+; Own chunks: TC u .. TC u + TC - 1. v[112 + 2k], v[113 + 2k] = row masks of own chunk k by expert (lane, lane + 32),
 ; v[128 + 2k], v[129 + 2k] = its codes, v[64], v[65] = rows of the experts before own chunk 0.
 %macro ROR 3                                ; vdst, source, bits (VGPR)
     G1250_ENC_VOP3       0x216, %1, R_VSRC(%2), R_VSRC(%2), R_VSRC(%3), 0, 0
@@ -668,9 +677,11 @@ _code:
     SBFM_LO              S_BM1, 83
     R4_S_LSHL_B32        41, S_NT, R_IMM(6)
     R4_S_SUB_CO_U32      S_U, S_G, 41
-    R4_S_MOV_B32_LIT     42, 255
+    R4_S_MOV_B32_LIT     42, (32 * TC - 1)
     R4_S_ADD_CO_U32      S_NC, S_M, 42
-    R4_S_LSHR_B32        S_NC, S_NC, R_IMM(8)
+    R4_S_LSHR_B32        S_NC, S_NC, R_IMM(5 + TLOG)
+    R4_S_LSHR_B32        98, S_U, R_IMM(3 - TLOG)   ; own group of 8 chunks
+    R4_S_AND_B32         99, S_U, R_IMM(8 / TC - 1) ; own part of it
     R4_S_MOV_B32         46, 82                     ; M_prev
     R4_S_MOV_B32_LIT     41, MAIL_OFF
     ADDR64               44, 80, 41                 ; mail of the previous dispatch
@@ -719,10 +730,10 @@ _code:
     R4_S_CMP_EQ_U32      70, R_IMM(0)
     G1250_S_CSELECT_B32  62, R_NEG(1), 62           ; its lanes with a row
     ; s[90 + k] = lanes of own chunk k with a row
-    R4_S_LSHL_B32        47, S_U, R_IMM(8)          ; own first row
+    R4_S_LSHL_B32        47, S_U, R_IMM(5 + TLOG)   ; own first row
     R4_S_SUB_CO_U32      70, S_M, 47
     %assign _c 0
-    %rep 8
+    %rep TC
     SBFM_LO              (90 + _c), 70
     R4_S_SUB_CO_U32      71, 70, R_IMM(32)
     R4_S_CMP_GE_U32      70, R_IMM(32)
@@ -773,6 +784,7 @@ _code:
     LAMP_POLL_TAIL       S_CNT, .mail_poll
 
 .mail_in:
+    G1250_S_WAIT_ALU     0xff83                     ; v18 was a store address
     ; row masks by expert, 8 chunks at a time: v[16 + 2k] (experts 0-31), v[17 + 2k] (32-63), lane = expert
     R4_S_MOV_B32_LIT     55, 0x76543210
     R4_S_MOV_B32_LIT     56, 0xFEDCBA98
@@ -781,7 +793,7 @@ _code:
     %assign _g 0
     %rep 8
     %if _g
-    R4_S_CMP_LT_U32      R_IMM(_g), S_NC
+    R4_S_CMP_LT_U32      R_IMM(8 * _g), 59
     R4_S_CBRANCH_SCC0    .counted
     %endif
     MSB 0x01
@@ -819,23 +831,43 @@ _code:
     %endrep
     %assign _j _j + 1
     %endrep
-    R4_S_CMP_EQ_U32      R_IMM(_g), S_U
+    R4_S_CMP_EQ_U32      R_IMM(_g), 98
     R4_S_CBRANCH_SCC0    .not_own %+ _g
     R4_V_MOV_B32_E32     64, R_VSRC(80)
     R4_V_MOV_B32_E32     65, R_VSRC(81)
+    %assign _h 0
+    %rep 8 / TC
+    %if _h                                          ; the rows of the parts before
+    %assign _k (_h - 1) * TC
+    %rep TC
+    VBCNT                64, (16 + 2 * _k), 64
+    VBCNT                65, (17 + 2 * _k), 65
+    %assign _k _k + 1
+    %endrep
+    %endif
+    %if _h < 8 / TC - 1
+    R4_S_CMP_EQ_U32      R_IMM(_h), 99
+    R4_S_CBRANCH_SCC0    .not_part %+ _g %+ _ %+ _h
+    %endif
     %assign _k 0
-    %rep 16
-    R4_V_MOV_B32_E32     (112 + _k), R_VSRC(16 + _k)
+    %rep 2 * TC
+    R4_V_MOV_B32_E32     (112 + _k), R_VSRC(16 + 2 * TC * _h + _k)
     %assign _k _k + 1
     %endrep
     MSB 0x01
     %assign _k 0
-    %rep 8
-    R4_V_MOV_B32_E32     (128 + 2 * _k), R_VSRC(32 * _g + 4 * _k + 2)
-    R4_V_MOV_B32_E32     (129 + 2 * _k), R_VSRC(32 * _g + 4 * _k + 3)
+    %rep TC
+    R4_V_MOV_B32_E32     (128 + 2 * _k), R_VSRC(32 * _g + 4 * (TC * _h + _k) + 2)
+    R4_V_MOV_B32_E32     (129 + 2 * _k), R_VSRC(32 * _g + 4 * (TC * _h + _k) + 3)
     %assign _k _k + 1
     %endrep
     MSB 0
+    %if _h < 8 / TC - 1
+    R4_S_BRANCH          .not_own %+ _g
+.not_part %+ _g %+ _ %+ _h:
+    %endif
+    %assign _h _h + 1
+    %endrep
 .not_own %+ _g:
     %assign _k 0
     %rep 8
@@ -881,7 +913,7 @@ _code:
     R4_S_MOV_B32_LIT     62, 0x7F8
     ; table entries {slot of the chunk's first row, row mask}, then the slots of every row
     %assign _c 0
-    %rep 8
+    %rep TC
     R4_V_MOV_B32_E32     (152 + 4 * _c), R_VSRC(64)
     R4_V_MOV_B32_E32     (153 + 4 * _c), R_VSRC(112 + 2 * _c)
     R4_V_MOV_B32_E32     (154 + 4 * _c), R_VSRC(65)
@@ -906,14 +938,14 @@ _code:
     %endrep
     G1250_S_WAIT_ALU     0x0f9f
     %assign _c 0
-    %rep 8
+    %rep TC
     G1250_DS_STORE_B64   3, (152 + 4 * _c), (TBL_STRIDE * _c)
     G1250_DS_STORE_B64   3, (154 + 4 * _c), (TBL_STRIDE * _c + 256)
     %assign _c _c + 1
     %endrep
     MSB 0x40
     %assign _c 0
-    %rep 8
+    %rep TC
     %assign _k 0
     %rep 8
     R4_DS_LOAD_B64       (16 * _c + 2 * _k), (184 + 8 * _c + _k), (TBL_STRIDE * _c)
@@ -924,7 +956,7 @@ _code:
     MSB 0
     R4_V_ADD_NC_U32_E32  26, 47, 0                  ; row of own chunk 0; v[26 + c] of chunk c
     %assign _c 1
-    %rep 7
+    %rep TC - 1
     R4_V_ADD_NC_U32_E32  (26 + _c), R_IMM(32), (25 + _c)
     %assign _c _c + 1
     %endrep
@@ -932,7 +964,7 @@ _code:
     ADDR64               48, S_SLOT, 70             ; tok_tile_slot of the own rows
     R4_S_WAIT_DSCNT      0
     %assign _c 0
-    %rep 8
+    %rep TC
     MSB 0x01
     %assign _k 0
     %rep 8
@@ -955,7 +987,7 @@ _code:
     %endrep
     G1250_S_WAIT_ALU     0x0f9f
     %assign _c 0
-    %rep 8
+    %rep TC
     %if _c
     R4_S_CMP_EQ_U32      (90 + _c), R_IMM(0)
     R4_S_CBRANCH_SCC1    .placed
@@ -1083,9 +1115,9 @@ _code:
     ADDR64               50, 50, 71
     R4_S_BRANCH          .tail_loop
 
-.clean_mail:                                ; rows 256 u .. + 255 (and + 256 NC ..) of the previous mail, below M_prev
+.clean_mail:                                ; the own rows (and + 32 TC NC ..) of the previous mail, below M_prev
     G1250_S_WAIT_ALU     0x0f9f
-    R4_S_LSHL_B32        70, S_NC, R_IMM(8)
+    R4_S_LSHL_B32        70, S_NC, R_IMM(5 + TLOG)
     R4_S_MOV_B32         71, 47
 .cm_loop:
     R4_S_CMP_LT_U32      71, 46
@@ -1095,7 +1127,7 @@ _code:
     ADDR64               50, 44, 72
     R4_S_SUB_CO_U32      73, 46, 71                 ; rows left
     %assign _c 0
-    %rep 8
+    %rep TC
     R4_S_CMP_EQ_U32      73, R_IMM(0)
     R4_S_CBRANCH_SCC1    .c_end
     SBFM_LO              74, 73

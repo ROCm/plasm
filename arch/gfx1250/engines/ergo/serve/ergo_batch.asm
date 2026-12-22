@@ -480,7 +480,8 @@ endstruc
 %define CB_RB_MAX_M             2048            ; rows k_cb_router_big_ergo takes
 %define CB_RB_MIN_M             192             ; below: k_cb_router_fused_ergo or the separate kernels
 %define CB_RB_SCR_B             (CB_RB_MAX_M * (16384 + 16))    ; one scratch: partials, then mail
-%define CB_RB_LDS               55296
+%define CB_RB_LDS               55296           ; its STAGES * 18,432
+%define CB_RB_TLOG              7               ; log2 of the rows a table workgroup writes (its TLOG + 5)
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
 struc CbAt
@@ -3537,8 +3538,8 @@ cb_disp_router_big:
     shr     eax, 6                          ; row tiles
     mov     [r12 + 0x7C], eax
     shl     eax, 6
-    lea     ecx, [r13d + 255]
-    shr     ecx, 8                          ; table workgroups
+    lea     ecx, [r13d + (1 << CB_RB_TLOG) - 1]
+    shr     ecx, CB_RB_TLOG                 ; table workgroups
     add     eax, ecx
     shl     eax, 5                          ; workgroups of 32 threads
     mov     r14d, eax

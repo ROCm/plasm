@@ -45,7 +45,7 @@ def tables(M):                                  # 8 of 256 experts a row, rank 0
     return ids, sl, w, np.array(te + [-1], np.int32), t
 def krun(L, tag):
     p = wd / f"{tag}.txt"; p.write_text("\n".join(L) + "\n")
-    for _ in range(20):
+    for _ in range(3):
         r = subprocess.run(shlex.split(a.prefix) + [a.krun, str(p)], capture_output=True, text=True)
         if r.returncode != 75: break
     if r.returncode: sys.exit(f"krun exit {r.returncode}\n{r.stdout[-1500:]}\n{r.stderr[-1500:]}")
