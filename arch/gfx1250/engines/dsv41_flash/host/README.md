@@ -32,6 +32,13 @@ make server NASM=<nasm>         # serve/dsv41_server
 The server's blob search path is `BLOB_DIRS` in `Makefile`.
 
 Opt-in environment variables:
+- `DSV41_GEMM_TDM=2` selects the WQ_B cluster kernel with fused QRoPE for 17..96 rows.
+  Enable `DSV41_GEMM_PLANE=1`, `DSV41_GEMM_M16_INREG=1` and `DSV41_GEMM_BIG2D=1` with fused epilogues.
+  The switch defaults to off. Smaller and larger steps retain their existing dispatch.
+  It adds 14,090,240 bytes of expanded weight scales per rank for 43 layers.
+  `make blobs` assembles the checked-in image. To regenerate from source, run
+  `sh gemm_src/build_tdm_wq_b.sh OUT` and compare with `gemm_build/k_dsv41_gemm_tdm_wq_b.bin`.
+  Update the image size and FNV-1a in `engine/dsv41_engine.c` on a reviewed rebuild.
 - `DSV41_SEAM_TG1=1` and `DSV41_SEAM_TG2=1`: small-M seam builds, from `../hc`.
 - `DSV41_SEAM_TG1_V2=1`: the tg1 clusters run the second-flow build. Needs `DSV41_SEAM_TG1=1`, `DSV41_SEAM_PUSH=1` and
   `DSV41_SEAM_CLUSTER=1`. Default off. With it, `DSV41_SEAM_TG1_MAX` accepts 16..96 instead of 16..64.
