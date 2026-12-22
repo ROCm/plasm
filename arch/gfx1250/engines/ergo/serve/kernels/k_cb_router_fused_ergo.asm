@@ -329,7 +329,9 @@ _code:
     MSB 0x40
     %assign _s %1
     %rep 4
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     G1250_GLOBAL_LOAD_B128 (8 * _s), 10, 48, (1024 * _s), M_SCOPE_DEV
+    G1250_S_WAIT_ALU 0x3f9f   ; gfx1250 hazard: va_vdst(3)
     G1250_GLOBAL_LOAD_B128 (8 * _s + 4), 10, 48, (1024 * _s + 16), M_SCOPE_DEV
     %assign _s _s + 8
     %endrep
@@ -703,6 +705,7 @@ _code:
     %assign _c 0
     %rep MAXCH
     R4_S_MOV_B32         S_EXEC_LO, (90 + _c)
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     G1250_GLOBAL_LOAD_B128 (32 + 4 * _c), 11, S_MAIL, (512 * _c), M_SCOPE_DEV
     %assign _c _c + 1
     %endrep

@@ -71,6 +71,7 @@ bits 64
     R4_S_CMP_LT_U32 28, 25
     R4_S_CBRANCH_SCC0 .ml_out
     G1250_S_WAIT_ALU 0xaf9f
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     G1250_GLOBAL_LOAD_B64 16, 5, 8, 0
     G1250_S_ADD_NC_U64 8, 8, 32
     R4_S_ADD_CO_U32 28, 28, 13
@@ -192,7 +193,9 @@ bits 64
 .ml_out:
     R4_S_CMP_LT_U32 R_IMM(0), 29
     R4_S_CBRANCH_SCC0 .o_out
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     G1250_GLOBAL_LOAD_B128 56, 4, 6, 0
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128 60, 4, 6, 512
     G1250_S_ADD_NC_U64 6, 6, 30
     R4_S_CMP_LT_U32 R_IMM(1), 29

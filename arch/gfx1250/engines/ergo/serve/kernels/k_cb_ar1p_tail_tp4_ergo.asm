@@ -73,6 +73,7 @@ bits 64
 %define LAMP_MEM_MOD    0x003C0000
 
 %macro LD128S 4 ; vdst, vaddr, saddr, offset (scope SYS)
+    G1250_S_WAIT_ALU 0x5f9f   ; gfx1250 hazard: va_vdst(5)
     dd (0xEE05C000 | ((%3) & 0x7F))
     dd (LAMP_MEM_MOD | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
@@ -507,6 +508,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
 .spin_p:
     %assign _r 0
     %rep 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B32 (VT + _r), 1, (24 + 2 * _r), 0, (M_SCOPE_SYS | M_TH(3))
     %assign _r _r + 1
     %endrep
