@@ -4,7 +4,8 @@
 ; ============================================================================
 ; serve/kernels/k_cb_router_fused_ergo.asm - router GEMM + top-8 + expert buckets, one dispatch
 ;
-; Replaces k_cb_dense_router_* -> k_ergo_router -> k_cb_moe_bucket_fast (16-row tiles) for M <= 224.
+; Replaces k_cb_dense_router_* -> k_ergo_router -> k_cb_moe_bucket_fast (16-row tiles) or
+; k_cb_moe_bucket_m32_ergo (32-row tiles) for M <= 224.
 ; Same outputs: ids, weights, tile_local_e, tile_tok_ids, tok_tile_slot, meta[0], in the same order.
 ;
 ; Launch: block 32 (one wave a workgroup), NT = ceil(M / 48), grid = NT * 256 + 1 workgroups.
@@ -28,7 +29,7 @@
 ;   +0x38 tile_local_e        +0x40 tile_tok_ids           +0x48 tok_tile_slot      +0x50 meta
 ;   +0x58 u32 M   +0x5C u32 max_tiles   +0x60 u32 rank   +0x64 f32 scale   +0x68 lamp_err
 ;   +0x70 logits f32[M, 256] or NULL    +0x78 u32 poll limit (0 = default)  +0x7C u32 NT
-;   +0x80 part_prev                     +0x88 u32 M_prev
+;   +0x80 part_prev                     +0x88 u32 M_prev                +0x8C u32 log2 of the rows a tile (4, 5)
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
@@ -38,7 +39,8 @@ bits 64
 %define TBL_STRIDE  528                     ; LDS: 65 entries {first slot, row mask} a chunk
 %define LE_OFF      4096                    ; LDS image of tile_local_e
 %define IMG_OFF     5184                    ; LDS image of tile_tok_ids; the word before it takes the -1 slots
-%define LDS_BYTES   16896
+%define LDS_BYTES   20992                   ; tile_tok_ids: at most 236 x 16 entries (224 rows, 32-row tiles)
+%define IMG_LOADS   30                      ; ... = 30 loads of 8 x 16
 %define SPIN_LIMIT  0x00200000
 
 %define S_X      4
@@ -61,6 +63,8 @@ bits 64
 %define S_NT     35
 %define S_G      36
 %define S_CNT    60
+%define S_BM1    57                          ; C: rows a tile - 1
+%define S_BSH    63                          ; C: log2 of the rows a tile
 
 %assign _msb 0
 %macro MSB 1                                ; VGPR banks: src0 | src1 << 2 | src2 << 4 | dst << 6
@@ -135,7 +139,7 @@ _code:
     R4_S_LOAD_B256       12, 0, 32
     R4_S_LOAD_B256       20, 0, 64
     R4_S_LOAD_B256       28, 0, 96
-    R4_S_LOAD_B128       80, 0, 128                 ; s[80:81] = part_prev, s82 = M_prev
+    R4_S_LOAD_B128       80, 0, 128                 ; s[80:81] = part_prev, s82 = M_prev, s83 = log2 of the rows a tile
     R4_S_MOV_B32         S_G, S_TTMP9
     R4_V_AND_B32_E32     1, R_IMM(15), 0            ; i = lane & 15
     R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0             ; h = lane >> 4
@@ -406,6 +410,7 @@ _code:
     R4_S_CMP_EQ_U32      76, 77
     R4_S_CBRANCH_SCC1    .row_in
 .again %+ _g:
+    G1250_S_WAIT_ALU     0x0f9f                     ; the sums have read the registers the loads overwrite
     GLOAD _g
     %assign _g _g + 1
     %endrep
@@ -647,6 +652,8 @@ _code:
 ; --- C: tile tables ----------------------------------------------------------
 ; chunk c = rows 32 c + lane. v[32 + 4c ..] = mail {mask_lo, mask_hi, codes 0-3, codes 4-7}
 .tables:
+    R4_S_MOV_B32         S_BSH, 83
+    SBFM_LO              S_BM1, 83
     %assign _j 0
     %rep 4
     R4_V_MOV_B32_E32     (4 + _j), R_NEG(1)
@@ -700,8 +707,8 @@ _code:
     %endrep
     R4_S_ADD_CO_U32      59, S_M, R_IMM(31)
     R4_S_LSHR_B32        59, 59, R_IMM(5)           ; chunks in use
-    G1250_S_WAIT_ALU     0x0f9f
 .mail_poll:
+    G1250_S_WAIT_ALU     0x0f9f                     ; the last check has read the registers the loads overwrite
     %assign _c 0
     %rep MAXCH
     R4_S_MOV_B32         S_EXEC_LO, (90 + _c)
@@ -765,10 +772,10 @@ _code:
     %endrep
 .counted:
     ; tiles an expert, first tile (exclusive sum over the 64 experts)
-    R4_V_ADD_NC_U32_E32  82, R_IMM(15), 80
-    R4_V_ADD_NC_U32_E32  83, R_IMM(15), 81
-    R4_V_LSHRREV_B32_E32 82, R_IMM(4), 82
-    R4_V_LSHRREV_B32_E32 83, R_IMM(4), 83
+    R4_V_ADD_NC_U32_E32  82, S_BM1, 80
+    R4_V_ADD_NC_U32_E32  83, S_BM1, 81
+    R4_V_LSHRREV_B32_E32 82, S_BSH, 82
+    R4_V_LSHRREV_B32_E32 83, S_BSH, 83
     R4_V_MOV_B32_E32     84, R_VSRC(82)
     R4_V_MOV_B32_E32     85, R_VSRC(83)
     %assign _x 1
@@ -791,8 +798,8 @@ _code:
     R4_V_ADD_NC_U32_E32  85, 72, 85
     R4_V_SUB_NC_U32_E32  86, R_VSRC(84), 82         ; first tile
     R4_V_SUB_NC_U32_E32  87, R_VSRC(85), 83
-    R4_V_LSHLREV_B32_E32 88, R_IMM(4), 86           ; first slot
-    R4_V_LSHLREV_B32_E32 89, R_IMM(4), 87
+    R4_V_LSHLREV_B32_E32 88, S_BSH, 86              ; first slot
+    R4_V_LSHLREV_B32_E32 89, S_BSH, 87
     R4_V_LSHLREV_B32_E32 3, R_IMM(3), 0             ; table offset of expert lane
     R4_S_MOV_B32_LIT     62, 0x7F8
     ; table entries {slot of the chunk's first row, row mask}, then the slots of every row
@@ -879,8 +886,8 @@ _code:
     R4_V_LSHLREV_B32_E32 28, R_IMM(2), 86
     R4_V_LSHLREV_B32_E32 29, R_IMM(2), 87
     R4_V_ADD_NC_U32_E32  30, R_IMM(32), 0
-    R4_S_ADD_CO_U32      71, S_M, R_IMM(15)
-    R4_S_LSHR_B32        71, 71, R_IMM(4)           ; most tiles an expert can have
+    R4_S_ADD_CO_U32      71, S_M, S_BM1
+    R4_S_LSHR_B32        71, 71, S_BSH              ; most tiles an expert can have
     R4_S_MOV_B32         70, R_IMM(0)
 .te_loop:
     R4_V_CMP_LT_U32_E32  70, 82
@@ -900,7 +907,9 @@ _code:
     R4_S_CMP_LT_U32      70, 71
     R4_S_CBRANCH_SCC1    .te_loop
 
-    ; LDS images to memory: 32 experts a load, 8 tiles a load
+    ; LDS images to memory: 32 experts a load, 8 x 16 tile rows a load
+    R4_S_SUB_CO_U32      73, S_BSH, R_IMM(4)
+    R4_S_LSHL_B32        73, 61, 73                 ; 16-row pieces
     R4_V_LSHLREV_B32_E32 13, R_IMM(2), 0
     R4_V_MOV_B32_E32     14, 61
     R4_V_MOV_B32_E32     15, R_IMM(0)
@@ -914,13 +923,13 @@ _code:
     %assign _j _j + 1
     %endrep
     %assign _j 0
-    %rep 22
+    %rep IMG_LOADS
     %if _j
     R4_S_MOV_B32_LIT     70, (8 * _j)
-    R4_S_CMP_LT_U32      70, 61
+    R4_S_CMP_LT_U32      70, 73
     R4_S_CBRANCH_SCC0    .img_loaded
     %endif
-    R4_DS_LOAD_B128      (160 + 4 * _j), 11, (IMG_OFF + 512 * _j)
+    R4_DS_LOAD_B128      (128 + 4 * _j), 11, (IMG_OFF + 512 * _j)
     %assign _j _j + 1
     %endrep
 .img_loaded:
@@ -939,9 +948,9 @@ _code:
     %assign _j _j + 1
     %endrep
 .te_stored:
-    R4_S_LSHL_B32        70, 61, R_IMM(2)           ; 16 B pieces
+    R4_S_LSHL_B32        70, 73, R_IMM(2)           ; 16 B pieces
     %assign _j 0
-    %rep 22
+    %rep IMG_LOADS
     R4_S_CMP_EQ_U32      70, R_IMM(0)
     R4_S_CBRANCH_SCC1    .img_stored
     SBFM_LO              72, 70
@@ -949,7 +958,7 @@ _code:
     R4_S_CMP_GE_U32      70, R_IMM(32)
     G1250_S_CSELECT_B32  S_EXEC_LO, R_NEG(1), 72
     G1250_S_CSELECT_B32  70, 71, R_IMM(0)
-    G1250_GLOBAL_STORE_B128 11, (160 + 4 * _j), S_TTOK, (512 * _j)
+    G1250_GLOBAL_STORE_B128 11, (128 + 4 * _j), S_TTOK, (512 * _j)
     %assign _j _j + 1
     %endrep
 .img_stored:
