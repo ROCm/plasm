@@ -54,7 +54,7 @@ extern g_dsp_smd_on
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
-extern ergo_moe_v3
+extern ergo_moe_v3, ergo_moe_df
 extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
@@ -163,6 +163,7 @@ s_gw_ord:       db '--attn-maps-order',0
 s_sm_ov:        db '--small-overlap',0
 s_ar_tail:      db '--ar-tail',0
 s_ar1w_max:     db '--ar1w-max',0
+s_moe_df:       db '--moe-df',0
 s_sh_q2:        db '--sh-q2',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
@@ -187,6 +188,7 @@ int_flag_tbl:
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
+    dq s_moe_df,     ergo_moe_df        ; 1: expert down GEMM without a barrier behind the up GEMM (per-tile flags), 0: with one
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
 msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0

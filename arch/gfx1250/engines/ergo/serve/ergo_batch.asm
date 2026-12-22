@@ -212,6 +212,13 @@ default rel
 %include "tep4/kernels/ergo_moe_dn_m64_n256_k256_b2_w4m2.inc"
 %include "tep4/kernels/ergo_moe_up_m64_n256_k256_v3_agy.inc"
 %include "tep4/kernels/ergo_moe_dn_m64_n256_k256_v3_agy.inc"
+; barrier-free pairs (gen/gen_moe_df.py): the down pass waits for the up pass tile by tile
+%include "tep4/kernels/ergo_moe_up_m16_n128_k512_df.inc"
+%include "tep4/kernels/ergo_moe_dn_m16_n128_k512_df.inc"
+%include "tep4/kernels/ergo_moe_up_m32_n256_k256_df.inc"
+%include "tep4/kernels/ergo_moe_dn_m32_n256_k256_df.inc"
+%include "tep4/kernels/ergo_moe_up_m64_n256_k256_df.inc"
+%include "tep4/kernels/ergo_moe_dn_m64_n256_k256_df.inc"
 %define T4U(f)                  ERGO_MOE_UP_M16_N128_K512_B2_ %+ f
 %define T4D(f)                  ERGO_MOE_DN_M16_N128_K512_B2_ %+ f
 %if (ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_UP_M32_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_DN_M32_N128_K512_B2_KARG_SIZE)
@@ -232,6 +239,24 @@ default rel
 %if (ERGO_MOE_UP_M64_N256_K256_B2_W4M2_BLOCK_X != 128) || (ERGO_MOE_DN_M64_N256_K256_B2_W4M2_BLOCK_X != 128)
     %error "tep4 m64 expert GEMMs: expected 128-thread workgroups"
 %endif
+%macro T4_CHECK 3                                       ; image, reference image, KA field: same offset, 128-thread workgroups
+%if (%1_ %+ %3 != %2_ %+ %3) || (%1_BLOCK_X != 128)
+    %error "tep4 expert GEMM layouts differ"
+%endif
+%endmacro
+%macro T4_CHECK_DF 1                                    ; <tile>_<blocks>
+    T4_CHECK ERGO_MOE_UP_%1_DF, ERGO_MOE_UP_M16_N128_K512_B2, KARG_SIZE
+    T4_CHECK ERGO_MOE_UP_%1_DF, ERGO_MOE_UP_M16_N128_K512_B2, KA_MAX_TILES
+    T4_CHECK ERGO_MOE_UP_%1_DF, ERGO_MOE_UP_M16_N128_K512_B2, KA_GLOBAL_SCRATCH
+    T4_CHECK ERGO_MOE_UP_%1_DF, ERGO_MOE_UP_M16_N128_K512_B2, KA_PROFILE_SCRATCH
+    T4_CHECK ERGO_MOE_DN_%1_DF, ERGO_MOE_DN_M16_N128_K512_B2, KARG_SIZE
+    T4_CHECK ERGO_MOE_DN_%1_DF, ERGO_MOE_DN_M16_N128_K512_B2, KA_N_X_ROWS
+    T4_CHECK ERGO_MOE_DN_%1_DF, ERGO_MOE_DN_M16_N128_K512_B2, KA_GLOBAL_SCRATCH
+    T4_CHECK ERGO_MOE_DN_%1_DF, ERGO_MOE_DN_M16_N128_K512_B2, KA_PROFILE_SCRATCH
+%endmacro
+    T4_CHECK_DF M16_N128_K512
+    T4_CHECK_DF M32_N256_K256
+    T4_CHECK_DF M64_N256_K256
 %define T4_UP_NB                (MS_MOE_INTER / 128)    ; 32 N blocks (BLOCK_N 128)
 %define T4_DN_NB                (MS_HIDDEN / 128)       ; 64 N blocks
 %ifndef ERGO_T4_M32_MIN_M
@@ -239,6 +264,13 @@ default rel
 %endif
 %ifndef ERGO_T4_M64_MIN_M
 %define ERGO_T4_M64_MIN_M       640             ; M >= this: 64-row tiles, BLOCK_N 256
+%endif
+; the same limits for the barrier-free pairs (ergo_moe_df), where the 32-row tiles have BLOCK_N 256 too
+%ifndef ERGO_T4_DF_M32_MIN_M
+%define ERGO_T4_DF_M32_MIN_M    128
+%endif
+%ifndef ERGO_T4_DF_M64_MIN_M
+%define ERGO_T4_DF_M64_MIN_M    680
 %endif
 
 ; ---------------------------------------------------------------------------
@@ -325,7 +357,9 @@ default rel
 %define CK_AR2_NORM             60  ; the same source with AR_NORM (two-hop AR + output RMSNorm -> f32: the shared expert)
 %define CK_AR1W_TAIL            61  ; kernels/k_cb_ar1w_tail_tp4_ergo (small steps: one-hop AR + tail, 32 single-wave workgroups a row)
 %define CK_AR1W_NORM            62  ; the same source with AR_NORM
-%define CK_DG_BASE              63  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_T4_UP_DF             63  ; tep4/kernels/ergo_moe_up_m16_n128_k512_df, then m32_n256_k256_df, m64_n256_k256_df
+%define CK_T4_DN_DF             66  ; tep4/kernels/ergo_moe_dn_*_df, same order
+%define CK_DG_BASE              69  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -399,7 +433,10 @@ struc CbGpuWs
     .sk_partials:       resq 1          ; 128 MiB split-K / split-KV partials
     .sk_tile_done:      resq 1          ; 64 KiB self-resetting split-K tile counters
     .ssq_scratch:       resq 1          ; 8 KiB (Muse 4-WG sum_sq ring; kept for the fused AR kernels)
+    .moe_flags:         resq 1          ; u32[CB_MOE_FLAGS]: flags of the expert up pass (barrier-free pairs), a word a wave
 endstruc
+; the largest up pass of a barrier-free pair: 16-row tiles below ERGO_T4_DF_M32_MIN_M rows, else 16 workgroups a tile (all have 4 waves)
+%define CB_MOE_FLAGS            (4 * 32 * CB_MAX_TILES)
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
 struc CbAt
@@ -526,10 +563,22 @@ kn_59: db 'k_cb_ar_tail_tp4_ergo.bin',0
 kn_60: db 'k_cb_ar_norm_tp4_ergo.bin',0
 kn_61: db 'k_cb_ar1w_tail_tp4_ergo.bin',0
 kn_62: db 'k_cb_ar1w_norm_tp4_ergo.bin',0
+kn_63: db 'ergo_moe_up_m16_n128_k512_df.bin',0
+kn_64: db 'ergo_moe_up_m32_n256_k256_df.bin',0
+kn_65: db 'ergo_moe_up_m64_n256_k256_df.bin',0
+kn_66: db 'ergo_moe_dn_m16_n128_k512_df.bin',0
+kn_67: db 'ergo_moe_dn_m32_n256_k256_df.bin',0
+kn_68: db 'ergo_moe_dn_m64_n256_k256_df.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
+global cb_dg_geom                       ; benchmark hook
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
 
+align 4
+cb_t4df_geom:                           ; barrier-free expert GEMMs, 16 / 32 / 64-row tiles: up LDS, down LDS, up / down threads a tile
+    dd ERGO_MOE_UP_M16_N128_K512_DF_LDS, ERGO_MOE_DN_M16_N128_K512_DF_LDS, (MS_MOE_INTER / 128 * 128), (MS_HIDDEN / 128 * 128)
+    dd ERGO_MOE_UP_M32_N256_K256_DF_LDS, ERGO_MOE_DN_M32_N256_K256_DF_LDS, (MS_MOE_INTER / 256 * 128), (MS_HIDDEN / 256 * 128)
+    dd ERGO_MOE_UP_M64_N256_K256_DF_LDS, ERGO_MOE_DN_M64_N256_K256_DF_LDS, (MS_MOE_INTER / 256 * 128), (MS_HIDDEN / 256 * 128)
 align 8
 cb_kname_tbl:
     dq kn_00, kn_01, kn_02, kn_03, kn_04, kn_05, kn_06, kn_07, kn_08, kn_09
@@ -537,6 +586,7 @@ cb_kname_tbl:
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
+    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -577,6 +627,9 @@ ergo_sh_q2:         dd 1                ; 1 (needs the second AQL queue): token-
 ergo_shq2_max:      dd 2048             ; ... in steps of up to this many rows (larger ones are no faster)
 cb_shq2_now:        dd 0                ; this step takes that path
 ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/down images (CK_T4_UP_V3 / DN_V3)
+global ergo_moe_df
+ergo_moe_df:        dd 1                ; 1: expert down GEMM without a barrier behind the up GEMM (CK_T4_UP_DF / DN_DF)
+cb_moe_epoch:       times CB_MAX_GPUS dd 0      ; ... its flag value: a new one for every layer of every step
 cb_kern_count:      dd CK_COUNT
 ergo_swa_cap:       dd 4                ; max split-KV count of the sliding-window layers
 ergo_swa1_min:      dd 512              ; ... which take one split in steps of more rows than this (0 = never)
@@ -672,6 +725,7 @@ ergo_lamp_err_va:   resq 1           ; coherent GTT u32: sticky Lamport poll-tim
 cb_kv_base:         resq CB_MAX_GPUS ; FP8 paged KV pools (K, V planes of 64 layers; see cb_kv_lptr)
 alignb 32
 cb_kv_lptr:         resq (CB_MAX_GPUS * MS_N_LAYER * 4) ; [gpu][layer] {K plane, V plane, K scales, V scales}
+global cb_dq_kv_dev, cb_gw_dev          ; benchmark hooks
 cb_dq_kv_dev:       resq CB_MAX_GPUS ; bf16 scratch: K plane, V plane, bt2 (CB_DQ_BYTES; 0 = bf16kv off)
 cb_n_pf32_tiles:    resd 1
 cb_n_dq:            resd 1           ; > 0: this step's global prefill tiles go through the dequant + bf16kv kernels
@@ -1758,6 +1812,7 @@ muse_cb_init:
     CB_SLICE sk_partials,    (640 * 1024 * 1024)
     CB_SLICE sk_tile_done,   ( 64 * 1024)
     CB_SLICE ssq_scratch,    (  8 * 1024)
+    CB_SLICE moe_flags,      (CB_MOE_FLAGS * 4)
     %unmacro CB_SLICE 2
 
     ; Zero self-resetting sk_tile_done[16384] once at init (CPU-mapped VRAM)
@@ -1770,6 +1825,12 @@ muse_cb_init:
     mov     rdi, [rbp + CbGpuWs.ssq_scratch]
     mov     eax, 0x80000000
     mov     ecx, (8 * 1024 / 4)
+    rep stosd
+
+    ; moe_flags = 0: epochs start at 1
+    mov     rdi, [rbp + CbGpuWs.moe_flags]
+    xor     eax, eax
+    mov     ecx, CB_MOE_FLAGS
     rep stosd
 
     ; Local VRAM kernarg ring
@@ -4162,15 +4223,22 @@ muse_cb_forward_816b:
     ja      .err_inval
     mov     [rsp + 16], ecx
 %ifdef ERGO_MOE_TEP4
-    ; tep4 expert tiles: [rsp+72] = log2(BM) (5 from ERGO_T4_M32_MIN_M rows, else 4),
+    ; tep4 expert tiles: [rsp+72] = log2(BM) (5 from ERGO_T4_M32_MIN_M rows, 6 from ERGO_T4_M64_MIN_M, else 4),
     ; [rsp+76] = max_tiles = min((P + 64 (BM-1)) >> log2 BM, 64 ceil(M / BM), P), P = 8M
     ; (tiles = sum over <= 64 hit experts of ceil(rows / BM); rows <= M an expert; >= 1 a tile)
     mov     eax, [rsp + 8]
+    mov     edx, ERGO_T4_M32_MIN_M
+    mov     esi, ERGO_T4_M64_MIN_M
+    cmp     dword [ergo_moe_df], 0
+    je      .t4_bm_lim
+    mov     edx, ERGO_T4_DF_M32_MIN_M
+    mov     esi, ERGO_T4_DF_M64_MIN_M
+.t4_bm_lim:
     mov     ecx, 4
-    cmp     eax, ERGO_T4_M32_MIN_M
+    cmp     eax, edx
     jb      .t4_bm_ok
     mov     ecx, 5
-    cmp     eax, ERGO_T4_M64_MIN_M
+    cmp     eax, esi
     jb      .t4_bm_ok
     mov     ecx, 6
 .t4_bm_ok:
@@ -5409,9 +5477,22 @@ muse_cb_forward_816b:
     mov     [rax + T4U(KA_MAX_TILES)], ecx
     mov     ecx, [rsp + 8]
     mov     [rax + T4U(KA_N_X_ROWS)], ecx
-    mov     qword [rax + T4U(KA_GLOBAL_SCRATCH)], 0
-    mov     qword [rax + T4U(KA_PROFILE_SCRATCH)], 0
+    mov     rdx, [rbp + CbGpuWs.moe_flags]
+    mov     [rax + T4U(KA_GLOBAL_SCRATCH)], rdx         ; read by the barrier-free images only
+    inc     dword [cb_moe_epoch + rbx*4]
+    mov     edx, [cb_moe_epoch + rbx*4]
+    mov     [rax + T4U(KA_PROFILE_SCRATCH)], rdx
     mov     r12, rax
+    cmp     dword [ergo_moe_df], 0
+    je      .t4_up_plain
+    mov     eax, [rsp + 72]
+    lea     esi, [rax + CK_T4_UP_DF - 4]
+    shl     eax, 4
+    mov     r13d, [cb_t4df_geom + rax - 64]
+    mov     ecx, [cb_t4df_geom + rax - 64 + 8]
+    mov     [rsp + 80], ecx
+    jmp     .t4_up_k
+.t4_up_plain:
     mov     esi, CK_T4_UP_M16
     mov     r13d, ERGO_MOE_UP_M16_N128_K512_B2_LDS
     mov     dword [rsp + 80], (T4_UP_NB * 128)      ; max_tiles * 32 workgroups x 128
@@ -5471,9 +5552,33 @@ muse_cb_forward_816b:
     mov     [rax + T4D(KA_MAX_TILES)], ecx
     mov     ecx, [rsp + 8]
     mov     [rax + T4D(KA_N_X_ROWS)], ecx
-    mov     qword [rax + T4D(KA_GLOBAL_SCRATCH)], 0
-    mov     qword [rax + T4D(KA_PROFILE_SCRATCH)], 0
+    mov     rdx, [rbp + CbGpuWs.moe_flags]
+    mov     [rax + T4D(KA_GLOBAL_SCRATCH)], rdx
+    mov     edx, [cb_moe_epoch + rbx*4]
+    mov     [rax + T4D(KA_PROFILE_SCRATCH)], rdx
     mov     r12, rax
+    cmp     dword [ergo_moe_df], 0
+    je      .t4_dn_plain
+    ; No barrier: every workgroup waits for the up pass's flags of its own tile. The last reads of the up output (the layer
+    ; before) precede the barrier + acquire of this layer's bucket pass, so the down pass needs no cache invalidate.
+    mov     eax, [rsp + 72]
+    lea     esi, [rax + CK_T4_DN_DF - 4]
+    shl     eax, 4
+    mov     r13d, [cb_t4df_geom + rax - 64 + 4]
+    mov     ecx, [cb_t4df_geom + rax - 64 + 12]
+    imul    ecx, [rsp + 76]
+    mov     [rsp + 80], ecx
+    mov     edi, ebx
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 80]
+    mov     edi, ebx
+    mov     r8d, 128
+    mov     r9d, r13d
+    call    kfd_mgpu_enqueue_nobar
+    jmp     .t4_dn_done
+.t4_dn_plain:
     mov     esi, CK_T4_DN_M16
     mov     r13d, ERGO_MOE_DN_M16_N128_K512_B2_LDS
     mov     dword [rsp + 80], (T4_DN_NB * 128)      ; max_tiles * 64 workgroups x 128
@@ -5500,6 +5605,7 @@ muse_cb_forward_816b:
     mov     r8d, 128
     mov     r9d, r13d
     call    kfd_mgpu_enqueue
+.t4_dn_done:
 
     ; B7t. per-route expert_output_norm * topk weight, summed -> BF16 cb_p2p_a[g]
     mov     edi, ebx
