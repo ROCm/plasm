@@ -22,6 +22,15 @@ write in steps of up to 224 rows (`--qkv-fused 1`). `../../gen/gen_qkv_fused.py`
 and its merge in one dispatch, for steps of up to 32 tiles without prefill (`--swa-fused 1`; `../../gen/gen_attn_swa_fused.py`,
 `../tests/attn_swa_fused_test.py`). `_p4` serves steps of up to 104 rows, `_p6` larger ones.
 
+Large steps have one-dispatch kernels as well, both off by default (the switches take a row limit, 0 = never):
+
+- `k_cb_qkv_tiles_mNNN_sS_ergo` (`--qkv-tiles N`; `../../gen/gen_qkv_tiles.py`, `../tests/qkv_tiles_test.py`): the QKV GEMM, norms,
+  RoPE and KV write in tiles of NNN rows and S slices of K. `cb_qkt_tbl` in `../ergo_batch.asm` picks the image so that a step has
+  240 workgroups for the 256 CUs (480 above 1,024 rows).
+- `k_cb_attn_swa_w16_ergo` and `_w32_ergo` (`--swa-wave N`; `../../gen/gen_attn_swa_wave.py`, `../tests/attn_swa_wave_test.py`):
+  sliding-window attention of all tiles, decode and prefill. A wave takes 16 or 32 rows and their whole window, so there are no key
+  splits and no merge.
+
 ## Build
 
 ```
