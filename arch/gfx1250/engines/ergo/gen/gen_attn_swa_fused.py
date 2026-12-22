@@ -300,7 +300,7 @@ def arrive():
 
 
 # ------------------------------------------------------------------------------------------------ prologue
-S_UV = S_LOPG                                # this wave has a unit in phase 2 (set when S_LOPG is no longer needed)
+S_UV = S_LOPG                                # this wave has a unit in phase 2 (shares S_LOPG, whose last use is before that)
 
 
 def splits_below_nc(s, target):

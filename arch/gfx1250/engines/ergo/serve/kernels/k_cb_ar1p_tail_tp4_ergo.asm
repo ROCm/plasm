@@ -1,7 +1,6 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ; ============================================================================
-; ergo/serve/kernels/k_cb_ar1p_tail_tp4_ergo.asm
 ; One-hop 4-GPU all-reduce + sub-layer tail whose partials the PRODUCER pushes (small steps, dim 8192).
 ; Same job as k_cb_ar_tail_tp4_ergo:
 ;
@@ -10,31 +9,20 @@
 ;   res[m]   = rc * res[m] + inv * pb * br               (in place; pb = post_w * bc, inv = 1 / rms(br))
 ;   out[m]   = bf16_rne(res[m] / rms(res[m]) * next_w)
 ;
-; Builds: default  k_cb_ar1p_tail_tp4_ergo       the producer (a k_cb_dense_*_push GEMM) stores its BF16 output into the
-;                                                inbox of all four GPUs, its own included. This kernel is dispatched
-;                                                behind it WITHOUT a barrier: it loads the norm vectors and the residual
-;                                                while the producer runs, then takes the partials as they land.
-;         -DSCAT   k_cb_scat_ar1p_tail_tp4_ergo  the producer is fused in (k_cb_ergo_moe_norm_scatter_y16_ergo): the
-;                                                dispatch has 2 M scatter workgroups and M tails (see Launch).
-;                                                Scatter 2 m + p forms columns 4096 p .. + 4095 of row m's sum over its
-;                                                routes, w * RMSNorm(y) * exp_norm, and pushes them to all four inboxes
-;                                                (two CUs a row: one CU issues remote stores slowly). A scatter waits for
-;                                                nothing, and tails alone never fill the CUs (M < 192), so their polling
-;                                                cannot keep a scatter from running.
-;         -DAR_NORM k_cb_ar1p_norm_tp4_ergo     as the default build, but the output is the all-reduce's RMSNorm alone:
-;                                                res[m] = br / rms(br) * post_w in F32 (the shared expert, small steps)
+; Builds: default    the producer (a k_cb_dense_*_push GEMM) stores its BF16 output into the inbox of all four GPUs; this kernel
+;                    is dispatched behind it WITHOUT a barrier and takes the partials as they land
+;         -DSCAT     k_cb_scat_ar1p_tail_tp4_ergo: the producer (k_cb_ergo_moe_norm_scatter_y16_ergo) is fused in, 2 M scatter
+;                    workgroups (2 m + p: columns 4096 p .. + 4095 of row m) before the M tails. A scatter waits for nothing, and
+;                    tails alone never fill the CUs (M < 192), so their polling cannot keep a scatter from running
+;         -DAR_NORM  k_cb_ar1p_norm_tp4_ergo: res[m] = br / rms(br) * post_w in F32 only (the shared expert, small steps)
 ;
-; The tail: one workgroup of 32 waves a row; wave j owns columns 256 j .. + 255, a lane 8 of them. Sums over the row go through
-; LDS: a wave reduces its lanes, stores one record, and after a barrier every wave reduces the 32 records, so all
-; waves of all GPUs get the same bits. Both norms come from one exchange, with rr = rc * res and q = pb * br:
+; One workgroup of 32 waves a row, wave j owns columns 256 j .. + 255. Sums over the row go through LDS records that every wave
+; reduces, so all waves of all GPUs get the same bits. Both norms come from one exchange, with rr = rc * res and q = pb * br:
 ;   S0 = sum br^2, S1 = sum rr^2, S2 = sum rr * q, S3 = sum q^2,
 ;   inv = rsqrt(S0 / 8192 + 1e-12),  |res|^2 = S1 + 2 inv S2 + inv^2 S3,  inv2 = rsqrt(|res|^2 / 8192 + 1e-12).
-;
-; Inbox: [slot << 26][rank << 24][row], rows of 16 KiB (M <= 1024), 0x8000 = not arrived. Only this kernel reads its
-; GPU's inbox slot, and it restores the 0x8000 of each partial as soon as it has it. Slot reuse: on every GPU a producer
-; starts after the tail of the collective before it (barrier bit), and a tail ends only when all four partials have
-; arrived. So when a producer of collective n + 3 runs anywhere, every GPU has started its producer n + 1, hence has
-; finished its tail n, the only reader of that slot: three slots leave one whole collective of margin.
+; Inbox: [slot << 26][rank << 24][row], rows of 16 KiB (M <= 1024), 0x8000 = not arrived; restored as soon as a partial is taken.
+; Slot reuse: a producer starts after the tail before it (barrier bit), and a tail ends only when all four partials have arrived.
+; So when a producer of collective n + 3 runs anywhere, every GPU has finished its tail n, the only reader of that slot.
 ;
 ; Kernarg (160 B; SCAT 224 B; -DPROF: +0xA0 u64 stamps):
 ; +0x00 u64 inbox[0..3]
@@ -47,11 +35,8 @@
 ; +0x98 u64 addend    f32[M, 8192] or NULL
 ; SCAT: +0xB0 u64 tile_y bf16[tiles * BM, 8192], tok_tile_slot i32[M, 8], topk_weights f32[M, 8], exp_norm f32[64, 8192]
 ;       +0xD0 u64 tile_local_e i32[tiles]   +0xD8 u32 tile_shift (log2 BM), -
-; Launch: block_x = 1024, grid_x = M * 1024, lds 512. SCAT: grid_x = 3 * M * 1024, lds 200000, except for 86..102 rows: 1024.
-; A tail must not share a CU with a scatter: its loads would queue behind the remote stores, for round trips. 200000 B
-; (more than half of a CU's LDS) keep every workgroup alone, but with 3 M > 256 the last tails wait for a CU. For 86..102
-; rows two workgroups a CU are allowed and the numbering puts tails beside tails (98 rows: 11.8 us, alone 13.2, tails
-; beside scatters 14.7). Where a workgroup lands matters for the speed only.
+; Launch: block_x = 1024, grid_x = M * 1024, lds 512. SCAT: grid_x = 3 * M * 1024, lds 200000 (one workgroup a CU: a tail's loads
+; queue behind the remote stores of a scatter beside it), except for 86..102 rows: 1024 (tails beside tails).
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"

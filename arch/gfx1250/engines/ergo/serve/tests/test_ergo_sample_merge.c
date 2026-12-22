@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /* CPU test of ergo_sample_merge_host against a C reference + distribution checks.
  * nasm -f elf64 -DMS_SPX_TP4 -I.. -I../../../../runtime ../ergo_sample_host.asm -o esh.o
  * cc -O2 -no-pie test_ergo_sample_merge.c esh.o -lm   (stubs for the hook's externs below) */

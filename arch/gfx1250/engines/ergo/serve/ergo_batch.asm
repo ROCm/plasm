@@ -5644,7 +5644,7 @@ cb_shq2_start:
     call    cb_disp_ar1p
 %%done:
 %endmacro
-; eax = 1 when the expert down runs beside that all-reduce (fused router)
+; eax = 1 when that all-reduce has company
 %macro CB_RF_DN_BESIDE 0
     xor     eax, eax
     cmp     [cb_ar_ps_now], eax         ; (then no barrier separates it from the up pass)
