@@ -32,7 +32,9 @@ Scenarios (each in its own process; all must end as stated):
                    when they were queued, and a queue that stopped answering fails the swap with
                    nothing published
   runtime/*        kfd_drain and kfd_cache_flush_next of the runtime by themselves: code rewritten
-                   while a batch is open runs fresh behind the ordered acquire
+                   while a batch is open runs fresh behind the ordered acquire; the dispatch profiler
+                   (PLASM_KPROF_OUT) over many laps of the ring: its timestamp packets are counted
+                   like every other dword, and its file holds one record per dispatch
   concurrent/*     a dispatch thread and a control thread in the core at the same time
   abi/*            the stack-alignment check at the runtime's entry points reports a misaligned call
   control/*        negative controls: with the instruction-cache, L1 or L2 invalidate or the HDP flush
@@ -81,6 +83,7 @@ ENTRIES = ("?", "kfd_init", "kfd_alloc", "kfd_dispatch", "kfd_enqueue", "kfd_kic
            "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini", "kfd_batch_reset", "kfd_drain",
            "kfd_cache_flush_next", "kfd_enqueue_pgm")  # fmt: skip
 ENOENT, EINVAL, ENOMEM, EFAULT = 2, 22, 12, 14
+O_ACCMODE, O_WRONLY, O_CREAT, O_TRUNC = 3, 1, 0x40, 0x200
 
 IOC_ACQUIRE_VM, IOC_ALLOC, IOC_MAP, IOC_CREATE_QUEUE, IOC_DESTROY_QUEUE = (
     0x40084B15, 0xC0284B16, 0xC0184B18, 0xC0604B02, 0xC0084B03)  # fmt: skip
@@ -110,12 +113,14 @@ RESOURCES = {
 class KfdSim:
     def __init__(self, lib_path, objdump, *, large_bar=True, syncobj=True, hdp_page=True, ro_code=True, eager=True,
                  honour_gli_inv=True, honour_gl1_inv=True, honour_gl2_inv=True, honour_hdp=True, quiet=False,
-                 no_code_in=0, dead_after=None):  # fmt: skip
+                 no_code_in=0, dead_after=None, environ=b""):  # fmt: skip
         self.large_bar, self.syncobj, self.hdp_page, self.ro_code = large_bar, syncobj, hdp_page, ro_code
         self.eager, self.honour_hdp, self.quiet = eager, honour_hdp, quiet
         self.no_code_in = no_code_in  # MEM_GTT or MEM_VRAM: executable buffers of that kind cannot be allocated
         self.dead_after = dead_after  # the queue stops answering after this many dispatches
         self.dead_polls, self.clock_skew = 0, 0
+        self.environ = environ  # /proc/self/environ of the host
+        self.written = {}  # path -> bytearray of every file the host created
         self.libc = ctypes.CDLL(None, use_errno=True)
         self.libc.mmap.restype = ctypes.c_void_p
         self.libc.mmap.argtypes = (
@@ -168,6 +173,9 @@ class KfdSim:
             self.misaligned.append(ENTRIES[nr - EV_MISALIGNED])
             self.errors.append(f"{ENTRIES[nr - EV_MISALIGNED]} was entered with a misaligned stack (SysV x86-64)")
             return 0
+        if nr == SYS_WRITE and "out" in self.files.get(a1, ()):
+            self.files[a1]["out"] += ctypes.string_at(a2, a3)
+            return a3
         if nr == SYS_WRITE:
             data = ctypes.string_at(a2, a3)
             self.output += data
@@ -175,7 +183,7 @@ class KfdSim:
                 os.write(1, data)
             return a3
         if nr == SYS_OPENAT:
-            return self.sys_open(ctypes.string_at(a2).decode())
+            return self.sys_open(ctypes.string_at(a2).decode(), a3)
         if nr == SYS_READ:
             f = self.files.get(a1)
             if f is None:
@@ -203,10 +211,16 @@ class KfdSim:
             raise gm.ModelError(f"the host called exit({a1})")
         raise gm.ModelError(f"system call {nr} is not modelled")
 
-    def sys_open(self, path):
+    def sys_open(self, path, flags=0):
         nodes = "/sys/class/kfd/kfd/topology/nodes/"
+        if flags & O_ACCMODE == O_WRONLY:  # a file the host creates (the profile): kept in memory
+            if flags != O_WRONLY | O_CREAT | O_TRUNC:
+                return -EINVAL
+            self.next_fd += 1
+            self.files[self.next_fd] = {"out": self.written.setdefault(path, bytearray())}
+            return self.next_fd
         table = {
-            "/proc/self/environ": b"",
+            "/proc/self/environ": self.environ,
             f"{nodes}0/gpu_id": b"0\n",
             f"{nodes}{NODE}/gpu_id": f"{GPU_ID}\n".encode(),
             f"{nodes}{NODE}/properties": (
@@ -462,7 +476,8 @@ def check_stream(sim) -> list[str]:
     """Every ACQUIRE_MEM and RELEASE_MEM the runtime queued, field by field (gfx12_pm4.py).
 
     An acquire is the system-scope or the agent-scope one, exactly; every fence writes the next
-    64-bit sequence number to the fence page and is preceded by a CS_PARTIAL_FLUSH.
+    64-bit sequence number to the fence page and is preceded by a CS_PARTIAL_FLUSH; any other
+    RELEASE_MEM is the profiler's timestamp packet, exactly.
     """
     errors, seq, packets = [], 0, sim.model.packets
     for i, (opcode, hdr, body) in enumerate(packets):
@@ -470,6 +485,8 @@ def check_stream(sim) -> list[str]:
             as_system = pm4.check_acquire_mem(hdr, list(body), pm4.GCR_SYSTEM)
             if as_system and pm4.check_acquire_mem(hdr, list(body), pm4.GCR_AGENT):
                 errors += [f"packet {i}: {e}" for e in as_system]
+        elif opcode == gm.OP_RELEASE_MEM and pm4.is_timestamp(list(body)):
+            errors += [f"packet {i}: {e}" for e in pm4.check_timestamp(hdr, list(body))]
         elif opcode == gm.OP_RELEASE_MEM:
             seq += 1
             errors += [f"packet {i}: {e}" for e in pm4.check_fence(hdr, list(body), VA_SIG, seq)]
@@ -1345,6 +1362,67 @@ def scenario_flush_next(args, name, *, flush=True):
     return ok
 
 
+def scenario_kprof(args, name, *, lib_path):
+    """The dispatch profiler of the runtime (PLASM_KPROF_OUT) inside the ring accounting.
+
+    Every dispatch is followed by a timestamp packet, and the first of a batch is preceded by one,
+    over many laps of a ring whose consumer runs only when the host waits. The producer still never
+    overwrites a published dword, every dispatch runs once, every packet is a known one, and the
+    profile holds one record per dispatch with the clock values in the order of the ring.
+    """
+    count, path = 2500, "/kprof.out"
+    f = Flood(args, lib_path, count, eager=False, environ=f"PLASM_KPROF_OUT={path}".encode() + b"\0")
+    sim, lib, rng, why, syncs = f.sim, f.lib, random.Random(125), [], 0
+
+    def need(cond, what):
+        if not cond:
+            why.append(what)
+
+    need(path in sim.written and not sim.misaligned, f"the profiler did not start cleanly {sim.misaligned}")
+    for j in range(count):
+        need(f.enqueue(rng.choice((0, 1, 1, 2))) == 0, f"kfd_enqueue {j} was refused")
+        if rng.random() < 0.01:
+            need(lib.kfd_sync() == 0, "kfd_sync inside the run")
+            syncs += 1
+        if why:
+            break
+    need(lib.kfd_sync() == 0, "the last kfd_sync")
+    need(not f.wrong(count) and len(sim.model.dispatches) == count, "an output is missing or wrong")
+    need(not sim.errors and not sim.pending, f"model errors {sim.errors[:2]}")
+    need(f.laps() >= 10 and sim.max_behind <= f.ring - 1, f"{f.laps():.1f} laps, {sim.max_behind} dwords behind")
+    need(not check_stream(sim), f"packets: {check_stream(sim)[:2]}")
+    # the file: per batch {u32 'KPRO', u32 n, u64 host enter, u64 host done, u64 clock at the start},
+    # then n x {u64 kernel descriptor, u32 grid_x, u32 block_x, u64 clock at the end}
+    data, at, batches, records, clocks = bytes(sim.written.get(path, b"")), 0, 0, 0, []
+    while at + 32 <= len(data):
+        magic, n, enter, done, start = struct.unpack_from("<IIQQQ", data, at)
+        need(magic == 0x4F52504B and enter <= done and at + 32 + 24 * n <= len(data), f"batch header at {at}")
+        if magic != 0x4F52504B:
+            break
+        clocks.append(start)
+        for k in range(n):
+            desc, grid, block, end = struct.unpack_from("<QIIQ", data, at + 32 + 24 * k)
+            need((desc, grid, block) == (f.code, 32, 32), f"record {records + k}: {desc:#x} {grid} {block}")
+            clocks.append(end)
+        at, batches, records = at + 32 + 24 * n, batches + 1, records + n
+    need(at == len(data) and records == count, f"{records} records in {batches} batches, {len(data) - at} bytes left")
+    need(clocks == list(range(1, len(clocks) + 1)), "the clock values are not in the order of the ring")
+    need(sim.model.timestamps == count + batches, f"{sim.model.timestamps} timestamp packets")
+    # the timestamps went to the profiler's own buffer, and only there
+    stamps = {
+        b[2] | b[3] << 32 for op, _h, b in sim.model.packets if op == gm.OP_RELEASE_MEM and pm4.is_timestamp(list(b))
+    }
+    buffers = [bo for bo in sim.bos.values() if bo["va"] <= min(stamps, default=0) < bo["va"] + bo["size"]]
+    need(len(buffers) == 1 and max(stamps, default=0) < buffers[0]["va"] + buffers[0]["size"], "timestamp addresses")
+    forced = sim.model.fences - syncs - 1
+    need(forced >= 5, f"the ring filled up only {forced} times")
+    ok = not why
+    print(f"  {'ok  ' if ok else 'FAIL'} {name}: {count} profiled dispatches over {f.laps():.1f} laps of a {f.ring}-dword "
+          f"ring, {records} records in {batches} batches, {sim.model.timestamps} timestamp packets, {forced} fences "
+          f"forced by a full ring{'' if ok else ' ' + '; '.join(why[:4])}")  # fmt: skip
+    return ok
+
+
 def e2e(**kw):
     return lambda a, n: scenario_e2e(a, n, **kw)
 
@@ -1382,6 +1460,7 @@ SCENARIOS = {
     "swap/round-trips-lazy": lambda a, n: scenario_round_trips(a, n, eager=False),
     "swap/round-trips-vram": lambda a, n: scenario_round_trips(a, n, placement=1),
     "runtime/flush-next": scenario_flush_next,
+    "runtime/kprof-16k": lambda a, n: scenario_kprof(a, n, lib_path=a.ring_lib),
     "concurrent/dispatch-vs-swap": scenario_concurrent,
     "abi/entry-alignment": scenario_alignment,
     "control/no-icache-invalidate": e2e(expect_fail=True, honour_gli_inv=False),

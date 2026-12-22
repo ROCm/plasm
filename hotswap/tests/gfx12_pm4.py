@@ -87,6 +87,11 @@ CACHE_FLUSH_AND_INV_TS_EVENT = 0x14
 FENCE_DW1 = {"GCR_SEQ": 1, "GCR_GL2_WB": 1, "CACHE_POLICY": 3, "EVENT_TYPE": CACHE_FLUSH_AND_INV_TS_EVENT,
              "EVENT_INDEX": 5}  # fmt: skip
 FENCE_DW2 = {"DATA_SEL": 2, "INT_SEL": 0, "DST_SEL": 0}
+BOTTOM_OF_PIPE_TS_EVENT = 0x28
+# The dispatch profiler of kfd.asm (PLASM_KPROF_OUT): an end-of-pipe timestamp event without a cache
+# operation, DATA_SEL 3 (the 64-bit GPU clock goes to the address).
+TIMESTAMP_DW1 = {"EVENT_TYPE": BOTTOM_OF_PIPE_TS_EVENT, "EVENT_INDEX": 5}
+TIMESTAMP_DW2 = {"DATA_SEL": 3, "INT_SEL": 0, "DST_SEL": 0}
 
 
 def encode(fields: tuple, values: dict) -> int:
@@ -149,6 +154,24 @@ def check_fence(hdr: int, body: list[int], addr: int | None = None, seq: int | N
     return errors
 
 
+def is_timestamp(body: list[int]) -> bool:
+    """A RELEASE_MEM that stores the GPU clock (DATA_SEL 3), not a value of the sender: no fence."""
+    return len(body) == 7 and decode(RELEASE_DW2_FIELDS, body[1])[0]["DATA_SEL"] == 3
+
+
+def check_timestamp(hdr: int, body: list[int]) -> list[str]:
+    """Every difference between a RELEASE_MEM packet and the profiler's timestamp packet."""
+    if hdr & ~2 != packet3(PACKET3_RELEASE_MEM, 6) or len(body) != 7:
+        return [f"RELEASE_MEM: header 0x{hdr:08x} with {len(body)} body dwords, must be 0xC0064900 with 7"]
+    errors = _diff("RELEASE_MEM dword 1", RELEASE_DW1_FIELDS, body[0], TIMESTAMP_DW1)
+    errors += _diff("RELEASE_MEM dword 2", RELEASE_DW2_FIELDS, body[1], TIMESTAMP_DW2)
+    if (body[2] | body[3] << 32) & 7:
+        errors.append(f"RELEASE_MEM: address 0x{body[2] | body[3] << 32:x} of a 64-bit write is not qword aligned")
+    if any(body[4:]):
+        errors.append(f"RELEASE_MEM: data dwords {[hex(d) for d in body[4:]]} of a timestamp, must be 0")
+    return errors
+
+
 def self_test() -> int:
     """The definitions against the numbers of the reference emitters, and the checks against known-bad packets."""
     assert encode(GCR_FIELDS, GCR_MEM_SYNC) == 0x0000C3B1, hex(encode(GCR_FIELDS, GCR_MEM_SYNC))
@@ -186,7 +209,18 @@ def self_test() -> int:
         checks += 1
     # GL2_INV in a fence (what the old comments claimed): it is a different packet
     assert "GCR_GL2_INV" in check_fence(0xC0064900, [0x06700514, *fence[1:]], 0x80_0000_1000, 7)[0]
-    return checks + 8
+    # the profiler's timestamp packet (PM4_RELEASE_MEM_TS_DW1 / _DW2 of kfd.asm), and what is not one
+    assert encode(RELEASE_DW1_FIELDS, TIMESTAMP_DW1) == 0x00000528
+    assert encode(RELEASE_DW2_FIELDS, TIMESTAMP_DW2) == 0x60000000
+    stamp = [0x00000528, 0x60000000, 0x1008, 0x80, 0, 0, 0]
+    assert is_timestamp(stamp) and not is_timestamp(fence) and check_timestamp(0xC0064900, stamp) == []
+    for i, value in ((0, 0x00000514), (0, 0x00200528), (0, 0x00000428), (1, 0x61000000), (2, 0x100C), (4, 1), (6, 1)):
+        body = list(stamp)
+        body[i] = value
+        assert check_timestamp(0xC0064900, body), (i, hex(value))
+        checks += 1
+    assert check_fence(0xC0064900, stamp, 0x80_0000_1008, 0) and check_timestamp(0xC0064900, fence)
+    return checks + 13
 
 
 if __name__ == "__main__":

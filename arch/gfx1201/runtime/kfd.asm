@@ -49,6 +49,12 @@ default rel
 %define KFD_RING_CHUNK      64                  ; a packet group: at most this many dwords, never across the ring end
 %define KFD_RING_RESERVE    (2 * KFD_RING_CHUNK) ; kept free behind every other group for the fence that reclaims
                                                 ; the ring: its wrap padding and its own group
+%define KFD_GROUP_MAX       (33 + 2 * 8)        ; the largest group: a dispatch that programs everything (flush 2,
+                                                ; acquire 8, program 11, kernarg 4, threads 3, dispatch 5), with
+                                                ; the profiler's two timestamp packets
+%if KFD_GROUP_MAX > KFD_RING_CHUNK
+%error "kfd.asm: a dispatch with the profiler's packets does not fit one packet group"
+%endif
 %if (KFD_RING_SIZE & (KFD_RING_SIZE - 1)) != 0 || KFD_RING_SIZE < 0x1000 || KFD_RING_SIZE > 0x100000
 %error "kfd.asm: KFD_RING_SIZE must be a power of two from 4 KiB to 1 MiB"
 %endif

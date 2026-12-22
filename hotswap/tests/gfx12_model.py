@@ -434,6 +434,7 @@ class Gfx12Model:
         self.dispatches = []  # one record per DISPATCH_DIRECT
         self.packets = []  # (opcode, header, body) of every ACQUIRE_MEM, RELEASE_MEM, EVENT_WRITE, WRITE_DATA, dispatch
         self.fences = 0
+        self.clock, self.timestamps = 0, 0  # the GPU clock a timestamp packet stores, and how many did
 
     # --- PM4 ------------------------------------------------------------------------------------------------
     def run_pm4(self, dwords):
@@ -482,9 +483,14 @@ class Gfx12Model:
                 self.gl2.clear()
             return
         if opcode == OP_RELEASE_MEM:
+            addr = body[2] | (body[3] << 32)
+            if (body[1] >> 29) & 7 == 3:  # the 64-bit GPU clock: a timestamp, not a fence
+                self.clock += 1
+                self.mem.write(addr, struct.pack("<Q", self.clock))
+                self.timestamps += 1
+                return
             if (body[1] >> 29) & 7 != 2:
                 raise ModelError(f"RELEASE_MEM data_sel {(body[1] >> 29) & 7} is not modelled")
-            addr = body[2] | (body[3] << 32)
             self.mem.write(addr, struct.pack("<II", body[4], body[5]))
             self.fences += 1
             self.programmed = set()
