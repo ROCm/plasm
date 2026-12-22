@@ -26,6 +26,10 @@ test: test_plan test_kargs index_test index_validate index_resume_test test_inde
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 DSV41_SEAM_TG16=1 ./test_kargs
 	DSV41_KV4=1 ./test_kargs
+	DSV41_GEMM_MID_MIN=64 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_M32=0 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_K4=0 ./test_kargs
 	./index_test
 	./index_validate
 	./index_resume_test

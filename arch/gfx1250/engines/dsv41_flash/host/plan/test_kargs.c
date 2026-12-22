@@ -510,6 +510,17 @@ static int expect_fail(const char *name) {
     return caught;
 }
 
+/* build expected for one weight above the mid threshold: K_GEMM_K4, K_GEMM_M32 or -1 (neither) */
+static int mid_build(int wt, int fuse_epi, int k4, int m32) {
+    if (wt == W_WQKV_A) return k4 & 2 ? K_GEMM_K4 : -1;
+    if (wt == W_COMP) return k4 & 4 ? K_GEMM_K4 : -1;
+    if (!fuse_epi) return -1;
+    if (wt == W_WO_A) return k4 & 1 ? K_GEMM_K4 : m32 & 2 ? K_GEMM_M32 : -1;
+    if (wt == W_WO_B) return k4 & 8 ? K_GEMM_K4 : m32 & 4 ? K_GEMM_M32 : -1;
+    if (wt == W_WQ_B) return m32 & 1 ? K_GEMM_M32 : -1;
+    return -1;
+}
+
 int main(void) {
     int ok = 1;
     /* DSV41_SEAM_TG1=1: the same checks with the seam's 1-token groups (counters M u32 at M <= 16) */
@@ -518,12 +529,33 @@ int main(void) {
     if (getenv("DSV41_KV4")) { dsv41_kernels_use_kv4(1); printf("kv4 on\n"); }
     if (getenv("DSV41_SEAM_TG16")) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 on\n"); }
     if (getenv("DSV41_SEAM_TG8")) { dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); printf("seam tg8 on\n"); }
+    /* DSV41_GEMM_MID_MIN=n: the M32X64 / K4 GEMM builds (masks TEST_M32 / TEST_K4, default all) for n < M <= 96
+     * (M sweep only, no mutations) */
+    const char *mid = getenv("DSV41_GEMM_MID_MIN"), *t32 = getenv("TEST_M32"), *t4 = getenv("TEST_K4");
+    const int m32 = t32 ? atoi(t32) : 7, k4 = t4 ? atoi(t4) : 15;
+    if (mid) {
+        dsv41_kernels_use_gemm_m32_mask(m32); dsv41_kernels_use_gemm_k4_mask(k4);
+        dsv41_kernels_set_gemm_mid_min((uint32_t)atoi(mid)); printf("gemm m32x64 (mask %d) / k4 (mask %d) above M %s\n", m32, k4, mid);
+    }
     wsizes();
     for (uint32_t flags = 0; flags <= (PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED); ++flags)
         for (uint32_t M = 1; M <= PL_MAX_M; ++M)
             for (int rank = 0; rank < 4; ++rank) {
                 if ((flags & PL_FUSE_SHARED) && !(flags & PL_FUSE_MOE)) continue;
                 if (dsv41_arena_init(&A, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) || dsv41_plan_step(&P, M, flags)) return 1;
+                if (mid) {
+                    const char *why = "";
+                    unsigned seen = 0;
+                    if (dsv41_plan_check(&P, &A, &why)) { printf("plan check M=%u flags=%u: %s\n", M, flags, why); return 1; }
+                    for (uint32_t i = 0; i < P.n; ++i) {
+                        const int wt = P.l[i].wt, k = P.l[i].kernel, got = k == K_GEMM_K4 || k == K_GEMM_M32 ? k : -1;
+                        if (P.l[i].g_n == 0) continue;   /* not a GEMM */
+                        const int want = M > (uint32_t)atoi(mid) ? mid_build(wt, (flags & PL_FUSE_EPI) != 0, k4, m32) : -1;
+                        if (got != want) { printf("GEMM build choice M=%u flags=%u launch %u weight %d: kernel %d, want %d\n", M, flags, i, wt, k, want); return 1; }
+                        seen |= wt == W_WQKV_A ? 1u : wt == W_COMP ? 2u : wt == W_WO_A ? 4u : wt == W_WO_B ? 8u : wt == W_WQ_B ? 16u : 0u;
+                    }
+                    if (seen != 31u) { printf("GEMM weights seen M=%u flags=%u: %u\n", M, flags, seen); return 1; }
+                }
                 setup(rank);
                 if (run(M, flags, rank, !((M == 6 || M == 96) && rank == 1))) ok = 0;
             }
@@ -560,6 +592,7 @@ int main(void) {
     }
     printf("pointer checks: %d, failures: %d\n", checks, fails);
     if (fails) ok = 0;
+    if (mid) { printf(ok ? "GEMM_MID_OK\n" : "GEMM_MID_FAIL\n"); return !ok; }
 
     /* mutations: each must produce at least one failure */
     dsv41_arena_init(&A, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M));

@@ -62,8 +62,8 @@ typedef enum {
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
-    K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 fused epilogues, ks=1) */
-    K_GEMM_K4,        /* 8-wave 32x32 in-LDS split-K MXFP8 GEMM (M in 65..96, ks=1) */
+    K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
+    K_GEMM_K4,        /* 8-wave 32x32 in-LDS split-K MXFP8 GEMM (M in 65..96 by default, ks=1) */
     K_GEMM_K8,        /* 8-wave 16x32 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, any epilogue) */
     K_GEMM_K16,       /* 8-wave 16x16 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, EPI_NONE / EPI_PUSH) */
     K_COUNT
@@ -201,14 +201,14 @@ void dsv41_kernels_use_dn_big(int on);
 #define PL_GEMM_BIG2D_LDS   18960u
 void dsv41_kernels_use_gemm_big2d(int on);
 /* opt-in (DSV41_GEMM_M32X64=1, requires DSV41_GEMM_PLANE=1): fused-epilogue GEMMs (epi != 0)
- * with M in 65..96 run k_dsv41_gemm_mxfp8_m32x64.bin (32x64 tile, 4 waves = 128 thr, LDS 9476, ks=1).
+ * with M in 65..96 (see PL_GEMM_MID_MIN_M) run k_dsv41_gemm_mxfp8_m32x64.bin (32x64 tile, 4 waves = 128 thr, LDS 9476, ks=1).
  * Optional mask: bit0=W_WQ_B, bit1=W_WO_A, bit2=W_WO_B (default 7 = all). */
 #define PL_GEMM_M32_BLOCK   128u
 #define PL_GEMM_M32_LDS     9476u
 void dsv41_kernels_use_gemm_m32(int on);
 void dsv41_kernels_use_gemm_m32_mask(int mask);
 int dsv41_gemm_m32_enabled(void);
-/* opt-in (DSV41_GEMM_K4=1, requires DSV41_GEMM_PLANE=1): M in 65..96 selected GEMMs run
+/* opt-in (DSV41_GEMM_K4=1, requires DSV41_GEMM_PLANE=1): M in 65..96 (see PL_GEMM_MID_MIN_M) selected GEMMs run
  * k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32 tile, 8 waves = 256 thr, LDS 16384, ks=1).
  * Optional mask: bit0=W_WO_A, bit1=W_WQKV_A, bit2=W_COMP, bit3=W_WO_B (default 15 = all). */
 #define PL_GEMM_K4_BLOCK    256u
@@ -252,6 +252,10 @@ int dsv41_launch_big(const Dsv41Launch *l);
  * Call before dsv41_engine_init and before any plan is built. Off: the plan is unchanged. */
 #define PL_SEAM_TG1_MAX_M 16u
 #define PL_SEAM_TG1_LDS   27656u
+/* the M32X64 and K4 GEMM builds (when on) start above this M; DSV41_GEMM_MID_MIN overrides (32..95) */
+#define PL_GEMM_MID_MIN_M 64u
+void dsv41_kernels_set_gemm_mid_min(uint32_t m);
+
 /* opt-in (DSV41_SEAM_TG2=1): the remaining seam launches with M <= PL_SEAM_TG2_MAX_M run "<stem>_tg2.bin"
  * (HC_TG 2: grid ceil(M/2) x 10, ceil(M/2) counters <= 32 u32 = KC_SEAM's 128 bytes, LDS PL_SEAM_TG2_LDS).
  * With both on: M <= 16 TG 1, 17..64 TG 2, above TG 4 (GPU sweep: each tier fastest in its range). */
