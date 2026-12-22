@@ -198,5 +198,4 @@ times (256 - 64) db 0
     PASS                 32, 0
     R4_S_ENDPGM
 
-    ; instruction prefetch reads past s_endpgm
     times 4096 dd 0xBF800000

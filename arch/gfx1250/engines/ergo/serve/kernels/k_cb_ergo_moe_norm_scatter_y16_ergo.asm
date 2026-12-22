@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; kernels/k_cb_ergo_moe_norm_scatter_y16_ergo.asm
 ; Ergo serve, A8W4 (tep4) MoE path: per-route expert_output_norm RMSNorm * topk

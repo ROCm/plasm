@@ -572,5 +572,4 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .fb_loop
     R4_S_BRANCH          .out
 
-    ; instruction prefetch reads past s_endpgm
     times 4096 dd 0xBF800000
