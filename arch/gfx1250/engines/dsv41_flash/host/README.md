@@ -38,6 +38,8 @@ Opt-in environment variables:
   Startup checks the size and FNV-1a checksum of the reviewed V2 image. Update both in dsv41_engine.c on rebuild.
   When V2 replaces an 8- or 16-token reduction, rounding can change coefficients, normalized BF16 values,
   and packed activations. Token choices may change.
+- `DSV41_GEMM_MID_MIN=n`: first row count (exclusive, 32..95) of the M32X64 / K4 GEMMs, default 64. WQKV_A keeps its own
+  limit, `DSV41_GEMM_MID_MIN_WQKV_A`, default 64; the larger of the two counts.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_INDEX_STAGE=1` and `DSV41_TILE_CACHE=1`: staged index publish and the per-slot index tile cache.
 

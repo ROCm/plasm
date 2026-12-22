@@ -537,8 +537,12 @@ int main(void) {
     /* DSV41_GEMM_MID_MIN=n: the M32X64 / K4 GEMM builds (masks TEST_M32 / TEST_K4, default all) for n < M <= 96
      * (M sweep only, no mutations) */
     const char *mid = getenv("DSV41_GEMM_MID_MIN"), *t32 = getenv("TEST_M32"), *t4 = getenv("TEST_K4");
+    /* TEST_WQKV_MIN=n: start row of W_WQKV_A alone (default 64); the larger of the two limits counts */
+    const char *tq = getenv("TEST_WQKV_MIN");
+    const uint32_t qmin = tq ? (uint32_t)atoi(tq) : 64u;
     const int m32 = t32 ? atoi(t32) : 7, k4 = t4 ? atoi(t4) : 15;
     if (mid) {
+        if (tq) dsv41_kernels_set_gemm_mid_min_wqkv_a(qmin);
         dsv41_kernels_use_gemm_m32_mask(m32); dsv41_kernels_use_gemm_k4_mask(k4);
         dsv41_kernels_set_gemm_mid_min((uint32_t)atoi(mid)); printf("gemm m32x64 (mask %d) / k4 (mask %d) above M %s\n", m32, k4, mid);
     }
@@ -555,7 +559,8 @@ int main(void) {
                     for (uint32_t i = 0; i < P.n; ++i) {
                         const int wt = P.l[i].wt, k = P.l[i].kernel, got = k == K_GEMM_K4 || k == K_GEMM_M32 ? k : -1;
                         if (P.l[i].g_n == 0) continue;   /* not a GEMM */
-                        const int want = M > (uint32_t)atoi(mid) ? mid_build(wt, (flags & PL_FUSE_EPI) != 0, k4, m32) : -1;
+                        const uint32_t from = wt == W_WQKV_A && qmin > (uint32_t)atoi(mid) ? qmin : (uint32_t)atoi(mid);
+                        const int want = M > from ? mid_build(wt, (flags & PL_FUSE_EPI) != 0, k4, m32) : -1;
                         if (got != want) { printf("GEMM build choice M=%u flags=%u launch %u weight %d: kernel %d, want %d\n", M, flags, i, wt, k, want); return 1; }
                         seen |= wt == W_WQKV_A ? 1u : wt == W_COMP ? 2u : wt == W_WO_A ? 4u : wt == W_WO_B ? 8u : wt == W_WQ_B ? 16u : 0u;
                     }

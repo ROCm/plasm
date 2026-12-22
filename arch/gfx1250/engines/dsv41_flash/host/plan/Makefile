@@ -30,6 +30,8 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san index_test index_vali
 	DSV41_KV4=1 ./test_kargs
 	DSV41_GEMM_MID_MIN=64 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 ./test_kargs
+	DSV41_GEMM_MID_MIN=32 TEST_WQKV_MIN=32 ./test_kargs
+	DSV41_GEMM_MID_MIN=80 TEST_WQKV_MIN=40 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 TEST_M32=0 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 TEST_K4=0 ./test_kargs
 	./test_gemm_tdm

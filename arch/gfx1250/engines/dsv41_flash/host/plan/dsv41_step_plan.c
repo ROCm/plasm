@@ -187,6 +187,11 @@ int dsv41_kernel_needs_big(int k) {
 /* GEMM M32X64 / K4 builds run for g_gemm_mid_min < M <= PL_MAX_M (blobs: M 33..96) */
 static uint32_t g_gemm_mid_min = PL_GEMM_MID_MIN_M;
 void dsv41_kernels_set_gemm_mid_min(uint32_t m) { g_gemm_mid_min = m; }
+static uint32_t g_gemm_mid_min_wqkv_a = PL_GEMM_MID_MIN_WQKV_A_M;
+void dsv41_kernels_set_gemm_mid_min_wqkv_a(uint32_t m) { g_gemm_mid_min_wqkv_a = m; }
+static uint32_t mid_min(int wt) {
+    return wt == W_WQKV_A && g_gemm_mid_min_wqkv_a > g_gemm_mid_min ? g_gemm_mid_min_wqkv_a : g_gemm_mid_min;
+}
 static int g_seam_tg1, g_seam_tg2, g_seam_tg16, g_seam_tg8, g_seam_cluster;
 static uint32_t g_tg1_max = PL_SEAM_TG1_MAX_M;
 static int g_seam_tg1_v2;
@@ -568,7 +573,7 @@ static void attention(Ctx *c, int L) {
     const int tdm_a = tdm_row(c, W_WQKV_A), tdm_o = tdm_row(c, W_WO_B);
     if (tdm_a >= 0)
         gemm_tdm(c, tdm_a, 1, QKV_A, DIM, B_XQ, B_QKV_A);
-    else if ((g_gemm_k4 & 2) && M > g_gemm_mid_min && M <= PL_MAX_M)
+    else if ((g_gemm_k4 & 2) && M > mid_min(W_WQKV_A) && M <= PL_MAX_M)
         gemm_k4(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else
         gemm(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
@@ -898,7 +903,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         }
         if (l->kernel == K_GEMM_K4) {
             const int bit = l->wt == W_WO_A ? 1 : l->wt == W_WQKV_A ? 2 : l->wt == W_COMP ? 4 : l->wt == W_WO_B ? 8 : 0;
-            if (!(g_gemm_k4 & bit) || l->M <= g_gemm_mid_min || l->M > PL_MAX_M) { *why = "gemm_k4 unexpected M, weight or disabled"; return (int)i + 1; }
+            if (!(g_gemm_k4 & bit) || l->M <= mid_min(l->wt) || l->M > PL_MAX_M) { *why = "gemm_k4 unexpected M, weight or disabled"; return (int)i + 1; }
             if ((l->g_n % 32u) != 0u || l->g_ks != 1u) { *why = "gemm_k4 requires N % 32 == 0 and ks=1"; return (int)i + 1; }
             if ((l->wt == W_WO_A || l->wt == W_WO_B) && l->epi == 0u) { *why = "gemm_k4 WO_A/WO_B requires fused epi"; return (int)i + 1; }
             if ((l->wt == W_WQKV_A || l->wt == W_COMP) && l->epi != 0u) { *why = "gemm_k4 WQKV_A/W_COMP requires epi=0"; return (int)i + 1; }

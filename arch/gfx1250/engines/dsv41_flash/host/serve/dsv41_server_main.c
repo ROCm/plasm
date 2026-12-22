@@ -432,7 +432,16 @@ int main(int argc, char **argv) {
             fprintf(stderr, "server: DSV41_GEMM_MID_MIN requires DSV41_GEMM_M32X64=1 or DSV41_GEMM_K4=1\n"); return 2;
         }
         dsv41_kernels_set_gemm_mid_min((uint32_t)v);
-        fprintf(stderr, "server: the M32X64 / K4 GEMM builds run for %lu < M <= %u\n", v, (unsigned)PL_MAX_M);
+        fprintf(stderr, "server: the M32X64 / K4 GEMM builds run for %lu < M <= %u (wqkv_a: never below its own limit)\n", v, (unsigned)PL_MAX_M);
+    }
+    const char *mid_a_env = getenv("DSV41_GEMM_MID_MIN_WQKV_A");
+    if (mid_a_env && *mid_a_env) {
+        char *end;
+        const unsigned long v = strtoul(mid_a_env, &end, 10);
+        if (*end || v < 32 || v >= PL_MAX_M) { fprintf(stderr, "server: invalid DSV41_GEMM_MID_MIN_WQKV_A, need 32 <= min < %u\n", (unsigned)PL_MAX_M); return 2; }
+        if (!(k4_env && !strcmp(k4_env, "1"))) { fprintf(stderr, "server: DSV41_GEMM_MID_MIN_WQKV_A requires DSV41_GEMM_K4=1\n"); return 2; }
+        dsv41_kernels_set_gemm_mid_min_wqkv_a((uint32_t)v);
+        fprintf(stderr, "server: the K4 GEMM build runs wqkv_a above M = %lu\n", v);
     }
     const char *m16_env = getenv("DSV41_GEMM_M16_INREG");
     if (m16_env && !strcmp(m16_env, "1")) {

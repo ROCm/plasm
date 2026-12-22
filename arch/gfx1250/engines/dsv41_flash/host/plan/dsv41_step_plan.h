@@ -314,6 +314,10 @@ int dsv41_seam_tg1_v2(void);
 uint32_t dsv41_seam_tg1_cap(void);   /* largest DSV41_SEAM_TG1_MAX of the selected build: 16, 64 or 96 */
 uint32_t dsv41_seam_tg1_max(void);
 #define PL_SEAM_TG1_LDS   27656u
+/* W_WQKV_A has its own, later start: its K4 build is not faster than the 4-row build at M 42. The larger of this and
+ * the common limit below counts; DSV41_GEMM_MID_MIN_WQKV_A overrides (32..95) */
+#define PL_GEMM_MID_MIN_WQKV_A_M 64u
+void dsv41_kernels_set_gemm_mid_min_wqkv_a(uint32_t m);
 /* the M32X64 and K4 GEMM builds (when on) start above this M; DSV41_GEMM_MID_MIN overrides (32..95) */
 #define PL_GEMM_MID_MIN_M 64u
 void dsv41_kernels_set_gemm_mid_min(uint32_t m);
