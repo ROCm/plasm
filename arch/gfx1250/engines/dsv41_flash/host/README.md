@@ -93,6 +93,9 @@ Opt-in environment variables:
   Other steps keep the separate rounds. Work groups wait for each other, so the queue barriers must be on
   (no overlap mode). Same results as the separate rounds. The engine checks the image identity.
 
+- `DSV41_DRAFT_LOOP=1|2` runs the five draft sampling rounds and the confidence scores of up to 16 requests as one
+  launch instead of 11; same tokens and scores. The ranks exchange their keys inside the launch. 1: one workgroup
+  reads the peers' keys and wakes the others. 2: every workgroup reads them. Needs four GPUs, no overlap mode.
 - `DSV41_HEAD64=1|2|3` runs the target head and the draft base head of up to 16 rows with 64 columns per
   workgroup and a deep load window; same scores bit for bit. 1 keeps the weight layout. 2 reads a tiled copy of
   the head weights that the loader builds (331 MB more per rank). 3 is 2 with non-temporal weight loads.

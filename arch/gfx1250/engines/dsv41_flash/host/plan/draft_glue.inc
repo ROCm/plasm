@@ -100,6 +100,16 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
         if (r>=5) return -1;
         PACK(d->markov[r],b,253*((b+15)/16));   /* 253 per 16-request block (phase 2; 253 at B <= 16) */
     case K_CONFIDENCE: PACK(d->confidence,b,5*b);
+    case K_DRAFT_LOOP: {
+        const Dsv41Markov *k=d->markov;
+        Dsv41DraftLoop v;
+        if (!decode || !dsv41_draft_loop_mode() || b>16 || !c->a->size[B_DLOOP]) return -1;
+        zfill((uint8_t *)&v,sizeof v);
+        v.ids=P(dsv41_buf_va(c->a,c->b,c->b->rank,B_DNEXT)); v.e=k->e; v.w=k->w; v.logits=k->logits; v.hidden=d->confidence.hidden; v.cw=d->confidence.w;
+        v.scores=d->confidence.scores; v.error=d->exchange[0].error; v.batch=b; v.rank=k->rank;
+        for (int j=0;j<4;j++) v.peer[j]=P(dsv41_buf_va(c->a,c->b,j,B_DLOOP));
+        PACK(v,b,PL_DLOOP_WGS);
+    }
     default: return -1;
     }
 #undef PACK

@@ -47,6 +47,27 @@ static void check1(int on, const uint8_t *expected, size_t n, const char *failur
     dsv41_kernels_use_select1(0);
 }
 
+/* the draft loop is loaded only with its switch, and only the reviewed image of its mode */
+static void check_loop(int mode, int image_ok, const char *failure) {
+    static Dsv41Engine e;
+    memset(&e, 0, sizeof e);
+    e.n_rank = e.n_gpu = EN_RANKS;
+    e.code_copies = 1;
+    assert(!dsv41_engine_use_select_pack("0") && !dsv41_kernels_use_draft_loop(mode));
+    const char *why = "";
+    const int rc = load_kernels(&e, dirs, &why);
+    assert(failure ? rc == -2 && !strcmp(why, failure) : !rc);
+    assert(!e.kern[K_DRAFT_LOOP].code[0] == !image_ok);
+    if (image_ok) {
+        assert(e.kern[K_DRAFT_LOOP].lds == PL_DLOOP_LDS && e.kern[K_DRAFT_LOOP].karg == 104);
+        e.overlap = 1; assert(step_guard(&e, &why) && strstr(why, "overlap"));
+        e.overlap = 0; assert(!step_guard(&e, &why));
+        e.n_gpu = 1; assert(step_guard(&e, &why) && strstr(why, "four GPUs"));
+    }
+    for (int r = 0; r < EN_RANKS; ++r) { free(e.kern[K_DRAFT_LOOP].code[r]); free(e.kern[K_SELECT].code[r]); }
+    dsv41_kernels_use_draft_loop(0);
+}
+
 int main(void) {
     size_t na, nb;
     uint8_t *a = slurp("../../build/index/k_dsv41_select.bin", &na);
@@ -96,6 +117,26 @@ int main(void) {
     check1(1, c, n1, "missing k_dsv41_select1.bin");
     check1(0, c, n1, NULL);
     free(c);
+    for (int mode = 1; mode <= 2; ++mode) {
+        size_t nl;
+        char src[80];
+        snprintf(src, sizeof src, "../../build/head/k_dsv41_draft_loop%s.bin", mode == 2 ? "_direct" : "");
+        snprintf(one, sizeof one, "%s/k_dsv41_draft_loop%s.bin", dir, mode == 2 ? "_direct" : "");
+        uint8_t *v = slurp(src, &nl);
+        assert(v && nl > 256);
+        check_loop(mode, 0, "missing draft_loop blob");
+        put(one, v, nl);
+        check_loop(0, 0, NULL);
+        check_loop(mode, 1, NULL);
+        v[nl / 2] ^= 1;
+        put(one, v, nl);
+        check_loop(mode, 0, "wrong draft_loop image");
+        v[nl / 2] ^= 1;
+        put(one, v, nl - 4);
+        check_loop(mode, 0, "wrong draft_loop image");
+        assert(!unlink(one));
+        free(v);
+    }
     static Dsv41Engine z;   /* the status line's counters */
     static uint64_t sync[EN_RANKS][PL_SEL1_SYNC / 8];
     uint64_t scans = 7;

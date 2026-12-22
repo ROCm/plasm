@@ -18,6 +18,7 @@
 #define DSV41_KARGS_H
 #include "dsv41_step_plan.h"
 #include "dsv41_draft_bind.h"
+#include "dsv41_draft_loop.h"
 #include "dsv41_index_plan.h"
 struct Dsv41IndexBound;
 

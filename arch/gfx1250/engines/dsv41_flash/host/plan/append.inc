@@ -73,6 +73,11 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     // logits. Exchange writes column j+1 of next. No second local max
     // buffer is needed because the preceding exchange cleared LOGIT_TOP.
     c.M=batch;
+    if (g_draft_loop && batch<=16) {   /* the same rounds in one launch; the base logits stay as they are */
+        Dsv41Launch *l=emit(&c,K_DRAFT_LOOP,PL_DLOOP_WGS,RD(B_DLOGITS,B_DNEXT,B_XB),WR(B_DLOOP,B_DNEXT,B_DCONF,B_DERR));
+        if (l) l->acc=l->epi_zero=1;   /* the sync block is ready for the next launch at the end */
+        return c.err;
+    }
     for (uint16_t j=0;j<5;j++) {
         Dsv41Launch *l=emit(&c,K_MARKOV,253*cdiv(batch,16),RD(B_DLOGITS,B_DNEXT),WR(B_LOGIT_TOP));   /* 253 per 16-request block */
         if (l) {l->acc=1;l->round=j;}

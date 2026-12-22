@@ -61,6 +61,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_SELECT1]   = {PL_SEL1_BLOCK, PL_SEL1_LDS, 24, 4096, "k_dsv41_select1.bin"},   /* Dsv41Select1Args */
     [K_HEAD64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_top_head64_rows.bin"},
     [K_BASE64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_base_head64_rows.bin"},
+    [K_DRAFT_LOOP]= {256, PL_DLOOP_LDS, 104, 16, "k_dsv41_draft_loop.bin"},   /* Dsv41DraftLoop, M = verify runs */
     [K_ATTN]      = {128, 152576, 160, 4096, "k_dsv41_attn_a8w8_h16.bin"},
     [K_ATTN_INV]  = {128, 152576, 184, 4096, "k_dsv41_attn_a8w8_h16_inv.bin"},
     [K_INV_ROPE]  = {128, 0, 64, 4096, "k_dsv41_inv_rope_pack.bin"},
@@ -132,6 +133,14 @@ int dsv41_kernels_use_head64(int mode) {
     return 0;
 }
 int  dsv41_head64_mode(void) { return g_head64; }
+static int g_draft_loop;
+int dsv41_kernels_use_draft_loop(int mode) {
+    if (mode < 0 || mode > 2) return -1;
+    g_draft_loop = mode;
+    dsv41_kernels[K_DRAFT_LOOP].blob = mode == 2 ? "k_dsv41_draft_loop_direct.bin" : "k_dsv41_draft_loop.bin";
+    return 0;
+}
+int  dsv41_draft_loop_mode(void) { return g_draft_loop; }
 static int g_select1;
 void dsv41_kernels_use_select1(int on) { g_select1 = on != 0; }
 int  dsv41_select1_enabled(void) { return g_select1; }
@@ -520,6 +529,7 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
     if (g_wqb_in) sz[B_QKV_F] = 4ull * (m < PL_WQB_IN_MAX_M ? m : PL_WQB_IN_MAX_M) * QKV_A;   /* last: other offsets do not move */
     if (g_moe_mono) sz[B_MOE_SYNC] = PL_MOE_MONO_SYNC;
     if (g_select1) { sz[B_SEL_SYNC] = PL_SEL1_SYNC; sz[B_SEL_PAIRS] = PL_SEL1_PAIRS; }
+    if (g_draft_loop) sz[B_DLOOP] = PL_DLOOP_SYNC;
     /* index scores are sized by the index planner per step (context dependent); KV pools and the
      * RoPE table live outside the step arena */
     uint64_t off = 0;
@@ -1012,6 +1022,7 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
     p->zero_at_init[B_LOGIT_TOP] = 1;    /* the greedy head accumulates; the exchange clears it */
     p->zero_at_init[B_MOE_SYNC] = (uint8_t)g_moe_mono;
     p->zero_at_init[B_SEL_SYNC] = (uint8_t)g_select1;
+    p->zero_at_init[B_DLOOP] = (uint8_t)(g_draft_loop != 0);
     if (flags & PL_FUSE_ZERO) {          /* decided up front: a consumer must know before the producer runs */
         static const uint8_t acc_bufs[] = {B_QKV_A, B_Q_B, B_WO_A_OUT, B_PARTIAL, B_SH_GU, B_SH_OUT, B_MOE_OUT};
         for (unsigned i = 0; i < sizeof acc_bufs; ++i) p->zero_at_init[acc_bufs[i]] = 1;
@@ -1098,7 +1109,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
         if (l->kernel == K_SEED_HEAD &&
             (!(p->flags & PL_SEED_HEAD) || l->M <= 16 || l->grid_wgs != 2020 ||
              i+1 >= p->n || p->l[i+1].kernel != K_TOP_EXCHANGE || p->l[i+1].epi != 1 ||
-             p->l[i+1].M != l->M || p->l[p->n-1].kernel == K_CONFIDENCE)) {
+             p->l[i+1].M != l->M || dsv41_kernel_ends_decode(p->l[p->n-1].kernel))) {
             *why = "compact head requires a seed exchange"; return (int)i + 1;
         }
         if (l->kernel == K_TOP_EXCHANGE && l->epi &&
@@ -1124,6 +1135,14 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             (!g_head64 || l->block != 256u || l->lds != PL_HEAD64_LDS || l->grid_wgs != PL_HEAD64_WGS || l->cluster > 1)) {
             *why = "head64 disabled, or its block, LDS or grid differs from the blob"; return (int)i + 1;
         }
+        if (l->kernel == K_DRAFT_LOOP) {
+            if (!g_draft_loop || i + 1 != p->n) { *why = "draft loop disabled or not the last launch"; return (int)i + 1; }
+            if (l->block != 256u || l->lds != PL_DLOOP_LDS || l->grid_wgs != PL_DLOOP_WGS || l->cluster > 1) { *why = "draft loop block, LDS, grid or cluster differs from the blob"; return (int)i + 1; }
+            if (!l->acc || !l->epi_zero || l->zrd || l->round || l->lamport_slot != 0xFFFF || l->n_rd != 3 || l->rd[0] != B_DLOGITS ||
+                l->rd[1] != B_DNEXT || l->rd[2] != B_XB || l->n_wr != 4 || l->wr[0] != B_DLOOP || l->wr[1] != B_DNEXT || l->wr[2] != B_DCONF || l->wr[3] != B_DERR) { *why = "draft loop buffers"; return (int)i + 1; }
+            if (a && a->size[B_DLOOP] < PL_DLOOP_SYNC) { *why = "draft loop sync block not in the arena"; return (int)i + 1; }
+        } else for (int j = 0; j < l->n_rd + l->n_wr; ++j)
+            if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_DLOOP) { *why = "draft loop sync block used by another kernel"; return (int)i + 1; }
         if (l->kernel == K_SELECT1) {
             const int src20 = l->layer == 20;
             if (!g_select1) { *why = "select1 launch with the switch off"; return (int)i + 1; }
@@ -1335,7 +1354,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (st[b] != DATA) { *why = "read before write"; return (int)i + 1; }
             if (!is_external(b) && a && !a->size[b]) { *why = "buffer not in arena"; return (int)i + 1; }
             for (int w = 0; w < l->n_wr; ++w)
-                if (l->wr[w] == b && !is_pool(b) && !is_inbox(b)) { *why = "read and write of one buffer"; return (int)i + 1; }
+                if (l->wr[w] == b && !is_pool(b) && !is_inbox(b) && !(l->kernel == K_DRAFT_LOOP && b == B_DNEXT)) { *why = "read and write of one buffer"; return (int)i + 1; }
         }
         for (int w = 0; w < l->n_wr; ++w) {
             const int b = l->wr[w];

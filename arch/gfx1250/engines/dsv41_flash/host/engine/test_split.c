@@ -120,6 +120,7 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gemm_m32_mask(7); dsv41_kernels_use_gemm_k4_mask(15); dsv41_kernels_use_gemm_k8_mask(31);
     }
     if (getenv("DSV41_SELECT1")) dsv41_kernels_use_select1(1);
+    if (getenv("DSV41_DRAFT_LOOP") && dsv41_kernels_use_draft_loop(atoi(getenv("DSV41_DRAFT_LOOP")))) return 2;
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) return 2;
     if (dsv41_engine_init(&e, EN_RANKS, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_SEED_HEAD, 4096, (const char *const *)argv + 2, !prod, &why)) {
         printf("init: %s\nSPLIT_FAIL\n", why); return 1;

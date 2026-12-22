@@ -64,6 +64,7 @@ typedef enum {
     K_SELECT1,        /* k_dsv41_select1: all K_SELECT rounds of an index layer in one launch (index planner) */
     K_HEAD64,         /* k_dsv41_top_head64_*: K_HEAD16 with 64 columns per workgroup (DSV41_HEAD64) */
     K_BASE64,         /* k_dsv41_base_head64_*: K_BASE16 the same way */
+    K_DRAFT_LOOP,     /* k_dsv41_draft_loop*: the five K_MARKOV + K_TOP_EXCHANGE rounds and K_CONFIDENCE in one launch */
     K_SEED_HEAD,      /* k_dsv41_seed_head: pure seed steps, M > 16: top of each run's last row only */
     K_ATTN_INV,       /* nonsplit H16, packed output and inverse rotation */
     K_GEMM_M32,       /* 4-wave 32x64 2D-tiled MXFP8 GEMM (M in 65..96 by default, fused epilogues, ks=1) */
@@ -115,6 +116,7 @@ typedef enum {
     B_MOE_SYNC,       /* K_MOE_MONO counters + error word: zero between launches; size 0 while the opt-in is off */
     B_SEL_SYNC,       /* K_SELECT1 handshake: zero between launches; size 0 while the opt-in is off */
     B_SEL_PAIRS,      /* K_SELECT1 scratch */
+    B_DLOOP,          /* K_DRAFT_LOOP sync block, written by all ranks; size 0 while the opt-in is off */
     B_COUNT
 } Dsv41Buf;
 
@@ -250,6 +252,16 @@ int  dsv41_moe_mono_runs(uint32_t M, int layer, uint32_t flags);
 #define PL_HEAD64_LDS 32768u
 int  dsv41_kernels_use_head64(int mode);   /* 0..3, else -1 */
 int  dsv41_head64_mode(void);
+/* opt-in (DSV41_DRAFT_LOOP): verify steps of up to 16 runs end with K_DRAFT_LOOP. mode 1: one group reads the peers'
+ * keys and wakes the others; 2: every group reads them. The groups wait for each other and for the other ranks: the
+ * launch needs its queue barrier and four GPUs. Set before dsv41_arena_init. */
+#define PL_DLOOP_WGS  253u
+#define PL_DLOOP_LDS  10592u
+#define PL_DLOOP_SYNC 12288u     /* bytes; zero once at setup */
+int  dsv41_kernels_use_draft_loop(int mode);   /* 0..2, else -1 */
+int  dsv41_draft_loop_mode(void);
+/* last launch of a step with draft outputs */
+static inline int dsv41_kernel_ends_decode(int k) { return k == K_CONFIDENCE || k == K_DRAFT_LOOP; }
 /* opt-in (DSV41_SELECT1=1): the index planner replaces the K_SELECT rounds of a layer by one K_SELECT1 launch where
  * dsv41_select1_plan() accepts the step. The template keeps K_SELECT. The workgroups wait for each other, so the
  * launch needs its queue barrier. Set before dsv41_arena_init. */

@@ -733,6 +733,12 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_head64(*h64 - '0');
         fprintf(stderr, "server: heads of up to 16 rows run %s and %s\n", dsv41_kernels[K_HEAD64].blob, dsv41_kernels[K_BASE64].blob);
     }
+    const char *dloop = getenv("DSV41_DRAFT_LOOP");
+    if (dloop && strcmp(dloop, "0")) {
+        if (strcmp(dloop, "1") && strcmp(dloop, "2")) { fprintf(stderr, "server: DSV41_DRAFT_LOOP=%s: want 0, 1 or 2\n", dloop); return 2; }
+        dsv41_kernels_use_draft_loop(*dloop - '0');
+        fprintf(stderr, "server: draft sampling of up to 16 requests runs %s\n", dsv41_kernels[K_DRAFT_LOOP].blob);
+    }
     const char *sel1 = getenv("DSV41_SELECT1");
     if (sel1 && strcmp(sel1, "0")) {
         const char *pair = getenv("DSV41_PAIR_OVERLAP");

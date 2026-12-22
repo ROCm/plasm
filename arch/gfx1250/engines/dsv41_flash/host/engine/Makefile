@@ -31,7 +31,7 @@ test_split: test_split.c test_engine_text.c $(SPLIT_SRC) $(ENGINE)
 STEP_ENVS = A=1 DSV41_SPLIT_LAYER=1 DSV41_SPLIT_LAYER=2 DSV41_EARLY_KICK=40
 test_steps: test_split
 	set -e; for v in $(STEP_ENVS); do for p in B=1 "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_WORKER_SPIN_US=500 DSV41_LAMPORT_OVERLAP=11" \
-	  "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_SELECT1=1 DSV41_CODE_COPIES=4"; do \
+	  "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_SELECT1=1 DSV41_DRAFT_LOOP=1 DSV41_CODE_COPIES=4"; do \
 	  env $$v $$p ./test_split $(LUT) $(BLOBS) > split.log 2>&1 && grep -q "^SPLIT_OK" split.log; \
 	  env $$v $$p SPLIT_STEPS=200 ./test_split_tsan $(LUT) $(BLOBS) > split_tsan.log 2>&1 && ! grep -q "data race" split_tsan.log; done; done
 	for m in split_m1 split_m2 split_m3 split_m5; do rc=0; DSV41_SPLIT_LAYER=2 ./test_$$m $(LUT) $(BLOBS) > $$m.log 2>&1 || rc=$$?; test $$rc -eq 1 && grep -q "^SPLIT_FAIL" $$m.log || exit 1; done
@@ -227,6 +227,7 @@ test_select_pack: test_select_pack.c fake_kfd.c fake_kfd.h $(ENGINE)
 .PHONY: test-select-pack
 test-select-pack: test_select_pack
 	$(MAKE) -C ../.. -f Index.mk select select-pack select1
+	$(MAKE) -C ../.. -f Head.mk draft-loop
 	./test_select_pack
 
 $(FIX):

@@ -187,7 +187,7 @@ int dsv41_index_expand_checked_template(const Dsv41Plan *src,Dsv41Plan *dst,cons
     if (dsv41_compression_plan(in->runs,in->count,&out->plans[0],in->states,in->slots,&out->compression[0]) ||
         dsv41_compression_plan(in->runs,in->count,&out->plans[1],0,0,&out->compression[1])) return -1;
     unsigned prior=0, v=0, n=0;
-    if (src->l[src->n-1].kernel==K_CONFIDENCE) {
+    if (dsv41_kernel_ends_decode(src->l[src->n-1].kernel)) {
         v=src->l[src->n-1].M;
         if (!v || v>in->count) return -1;
         for (unsigned j=0;j<v;j++) {

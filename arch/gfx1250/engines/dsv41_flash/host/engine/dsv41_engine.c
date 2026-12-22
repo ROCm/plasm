@@ -267,6 +267,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_MOE_MONO && !dsv41_moe_mono_enabled()) continue;
         if (k == K_SELECT1 && !dsv41_select1_enabled()) continue;
         if ((k == K_HEAD64 || k == K_BASE64) && !dsv41_head64_mode()) continue;
+        if (k == K_DRAFT_LOOP && !dsv41_draft_loop_mode()) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (dsv41_kernel_is_c512(k)) {
             const int cm = dsv41_gemm_c512_mask();
@@ -347,6 +348,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_C8) { *why = "missing k_dsv41_gemm_mxfp8_c8.bin"; return -2; }
         if (!b && k == K_WQB_IN) { *why = "missing k_dsv41_wqb_in.bin"; return -2; }
         if (!b && (k == K_HEAD64 || k == K_BASE64)) { *why = "missing head64 blob"; return -2; }
+        if (!b && k == K_DRAFT_LOOP) { *why = "missing draft_loop blob"; return -2; }
         if (!b && k == K_SELECT1) { *why = "missing k_dsv41_select1.bin"; return -2; }
         if (!b && k == K_MOE_MONO) { *why = "missing k_dsv41_moe_mono_m16_e384.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
@@ -450,6 +452,14 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
             const int v = dsv41_head64_mode() - 1 + (k == K_BASE64 ? 3 : 0);
             if (n != pin[v].n || tag != pin[v].tag) { free(b); *why = "wrong head64 image"; return -2; }
+        }
+        if (k == K_DRAFT_LOOP) {   /* reviewed builds of kernels/k_dsv41_draft_loop.cpp: mode 1, mode 2 */
+            const int direct = dsv41_draft_loop_mode() == 2;
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != (direct ? 18756u : 18528u) || tag != (direct ? UINT64_C(0x4d6d0d20b4206034) : UINT64_C(0x774f122e612e13be))) {
+                free(b); *why = "wrong draft_loop image"; return -2;
+            }
         }
         /* Refresh the byte count and FNV-1a after a reviewed rebuild of kernels/k_dsv41_select1.cpp. */
         if (k == K_SELECT1) {
@@ -1149,7 +1159,9 @@ static void pool_enqueue(Dsv41Engine *e, uint32_t first, uint32_t last, int cont
 
 /* kernels whose workgroups wait for each other need their queue barriers */
 static int step_guard(const Dsv41Engine *e, const char **why) {
+    if (e && dsv41_draft_loop_mode() && e->n_gpu != EN_RANKS && !e->allow_missing) { *why = "the draft loop needs four GPUs"; return -1; }
     if (!e || !e->overlap) return 0;
+    if (dsv41_draft_loop_mode()) { *why = "the draft loop needs its queue barrier: the overlap mode must be off"; return -1; }
     if (dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -1; }
     if (dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -1; }
     return 0;

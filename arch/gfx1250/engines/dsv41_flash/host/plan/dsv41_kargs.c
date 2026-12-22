@@ -492,7 +492,7 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
         return b && b->index;                 /* bound by dsv41_index_step for this step */
     case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
     case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
-    case K_MARKOV: case K_CONFIDENCE:
+    case K_MARKOV: case K_CONFIDENCE: case K_DRAFT_LOOP:
         return b && b->draft;                 /* DSpark / step-level inputs bound */
     case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
     case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_C8: case K_GEMM_TDM5:
@@ -527,7 +527,7 @@ int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41
     if (b->ep_experts) { *why = "expert-parallel weights with the TP4 MoE kernels"; return -1; }
     Dsv41DraftDispatch args, *draft = 0;
     const int last = p->l[p->n-1].kernel;
-    const int decode = last==K_CONFIDENCE;
+    const int decode = dsv41_kernel_ends_decode(last);
     if (b->draft) {
         if (draft_args(p,a,b,&args,!decode)) { *why="bad draft inputs"; return -1; }
         draft=&args;
@@ -578,7 +578,7 @@ int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41
             break;
         case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
         case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
-        case K_MARKOV: case K_CONFIDENCE:
+        case K_MARKOV: case K_CONFIDENCE: case K_DRAFT_LOOP:
             if (!draft) { ++nb; g = 0; break; }
             if (build_draft(&c,dst,decode,ks)) { *why="bad draft launch"; return -1; }
             break;

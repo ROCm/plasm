@@ -19,7 +19,7 @@ $(BUILD)/%.co: $(BUILD)/%.s
 	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $(BUILD)/$*.o
 	$(LLVM_BIN)/ld.lld -shared $(BUILD)/$*.o -o $@
 $(BUILD)/%.bin: $(BUILD)/%.co $(CO2PLASM) $(TESTS)/check_select_barriers.py
-	python3 -B $(TESTS)/check_select_barriers.py $< --count $(if $(filter k_dsv41_embed k_dsv41_draft_tap,$*),0,1) --objdump $(LLVM_BIN)/llvm-objdump
+	python3 -B $(TESTS)/check_select_barriers.py $< --count $(if $(filter k_dsv41_embed k_dsv41_draft_tap,$*),0,$(if $(findstring draft_loop,$*),11,1)) --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $* $(BUILD)/$*.asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
 .SECONDARY:
 $(BUILD)/k_dsv41_top_head.s $(BUILD)/k_dsv41_top_head48.s: kernels/k_dsv41_head.cpp dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
@@ -76,6 +76,12 @@ draft-dry: head $(BUILD)/draft_dry
 	$(BUILD)/draft_dry $(BUILD)
 
 draft-adapter: head $(BUILD)/draft_adapter
+
+# Draft sampling rounds + confidence in one launch (opt-in, checked by the engine).
+.PHONY: draft-loop
+draft-loop: $(BUILD)/k_dsv41_draft_loop.bin $(BUILD)/k_dsv41_draft_loop_direct.bin
+$(BUILD)/k_dsv41_draft_loop.s $(BUILD)/k_dsv41_draft_loop_direct.s: kernels/k_dsv41_draft_loop.cpp dsv41_draft_loop.h dsv41_draft.h kernels/dsv41_draft_ops.h kernels/dsv41_top.h dsv41_head.h kernels/dsv41_index_ops.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDL_KERNEL=$(basename $(notdir $@)) $(if $(findstring direct,$@),-DDL_DIRECT) -S $< -o $@
 
 # 64-column LM head for up to 16 rows (opt-in, checked by the engine): top and base, three load shapes.
 HEAD64 := $(foreach o,top base,$(foreach v,rows tiled tiled_nt,k_dsv41_$(o)_head64_$(v)))
