@@ -36,7 +36,8 @@ Opt-in environment variables:
   Use the same prerequisites as WQ_B below. The switch keeps the consumer barrier.
   For 65..96 rows existing choices apply, including K4 when enabled for WO_B above its threshold.
   The expanded WO_B scales add 14,090,240 bytes per rank for 43 layers.
-  Set the mask to 10 to enable both WO_B and WQ_B. Both default to off.
+  Set the mask to 10 to enable both WO_B and WQ_B. Both default to off. Bits 1 (WQKV_A) and 4 (WO_A) have no kernel
+  here and fail startup, as does a mask without `PL_FUSE_EPI` in `--flags`.
   Rebuild WO_B offline with `sh gemm_src/build_tdm_wo_b.sh OUT` and compare with
   `gemm_build/k_dsv41_gemm_tdm_wo_b.bin` after `make blobs`.
 - `DSV41_GEMM_TDM=2` selects the WQ_B cluster kernel with fused QRoPE for 17..96 rows.

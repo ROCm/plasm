@@ -165,6 +165,22 @@ int main(void) {
     /* the same on top of the M32X64 / K4 builds: the table wins, the other weights keep them */
     dsv41_kernels_use_gemm_m32_mask(7); dsv41_kernels_use_gemm_k4_mask(15); dsv41_kernels_set_gemm_mid_min(32);
     for (int mask = 1; mask <= 15; ++mask) for (uint32_t M = 16; M <= PL_MAX_M; M += 8) compare(mask, M, 7, 0);
+    /* what the server can select, with every other dense GEMM switch on: each start of the M32X64 / K4 builds, every M */
+    dsv41_kernels_use_gemm_k4_mask(31); dsv41_kernels_set_gemm_k4_wide(384); dsv41_kernels_use_gemm_k8_mask(31);
+    dsv41_kernels_use_gemm_m16_inreg(1); dsv41_kernels_use_woa_ks1(1);
+    int won = 0;
+    for (int mask = 2; mask <= PL_TDM_BUILT; mask += mask == 2 ? 6 : 2)
+        for (uint32_t mm = 32; mm < PL_MAX_M; mm += 16) {
+            dsv41_kernels_set_gemm_mid_min(mm);
+            for (uint32_t M = 1; M <= PL_MAX_M; ++M) {
+                const int c = compare(mask, M, 7, 0), want = (mask & 2 && M >= 17 ? 40 : 0) + (mask & 8 && M >= 17 && M <= 64 ? 40 : 0);
+                CHECK(c == want, "mask %d mid_min %u M=%u: %d table launches, want %d", mask, mm, M, c, want);
+                won += c;
+            }
+        }
+    printf("masks 2, 8, 10 over M32X64 / K4 from M 33, 49, 65, 81: %d table launches\n", won);
+    dsv41_kernels_set_gemm_k4_wide(0); dsv41_kernels_use_gemm_k8_mask(0); dsv41_kernels_use_gemm_m16_inreg(0); dsv41_kernels_use_woa_ks1(0);
+    dsv41_kernels_use_gemm_k4_mask(15); dsv41_kernels_set_gemm_mid_min(32);
     /* WO_B switches back to K4 above 64, even when the other TDM bits stay active. */
     for (int mask = 8; mask <= 15; ++mask) {
         for (uint32_t m = 64; m <= 65; ++m) {

@@ -479,8 +479,15 @@ int main(int argc, char **argv) {
     if (tdm_env && *tdm_env && strcmp(tdm_env, "0")) {
         char *end = NULL;
         const unsigned long v = strtoul(tdm_env, &end, 0);
-        if (*end || v == 0 || v > WS_N32K4_MASK) { fprintf(stderr, "server: invalid DSV41_GEMM_TDM (want mask 1..%d)\n", WS_N32K4_MASK); return 2; }
+        if (strspn(tdm_env, "0123456789") != strlen(tdm_env) || *end || v == 0 || v > WS_N32K4_MASK) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_TDM (want 2 = WQ_B, 8 = WO_B or 10 = both)\n"); return 2;
+        }
+        if (v & ~(unsigned long)PL_TDM_BUILT) {
+            fprintf(stderr, "server: DSV41_GEMM_TDM=%lu: no kernel for mask bits %lu in this build (want 2 = WQ_B, 8 = WO_B or 10 = both)\n", v, v & ~(unsigned long)PL_TDM_BUILT);
+            return 2;
+        }
         if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_TDM requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_GEMM_TDM=%lu needs PL_FUSE_EPI (%u) in --flags\n", v, (unsigned)PL_FUSE_EPI); return 2; }
         if (dsv41_kernels_use_gemm_tdm_mask((int)v)) {
             const char *tw = "a selected weight has no table row";
             (void)dsv41_gemm_tdm_check(dsv41_gemm_tdm, &tw);

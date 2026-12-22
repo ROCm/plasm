@@ -249,6 +249,7 @@ int dsv41_gemm_k8_mask(void);
  * The weights with an epilogue need PL_FUSE_EPI; without it, and for M outside every row, the weight keeps
  * its other builds. An enabled row wins over the M32X64 / K4 builds. */
 #define PL_TDM_ROWS   8
+#define PL_TDM_BUILT  10         /* mask bits with a checked image in this tree: WQ_B 2, WO_B 8. The server refuses the others. */
 #define PL_TDM_MIN_M  17u
 #define PL_TDM_MAX_CLUSTER 16u   /* runtime limit of a cluster packet */
 typedef struct {
