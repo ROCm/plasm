@@ -1657,7 +1657,7 @@ bits 64
     R4_S_CBRANCH_SCC1 .fin
     R4_S_MOV_B32_LIT 56, 0xfa0
 .poll:
-    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
+    G1250_S_WAIT_ALU 0x0f9f
     G1250_GLOBAL_LOAD_B32 18, 7, 50, 0, M_SCOPE_DEV
     R4_S_WAIT_LOADCNT 0
     R4_V_READFIRSTLANE_B32 45, 18

@@ -255,6 +255,7 @@ def arrive():
     br("R4_S_CBRANCH_SCC1 .fin")
     lit(S_CNT, POLLS)
     label(".poll")
+    e(VA)                                     # the load writes what the last v_readfirstlane reads
     e(f"    G1250_GLOBAL_LOAD_B32 {V_T + 2}, {V_Z}, {S_ST}, 0, M_SCOPE_DEV")
     e("    R4_S_WAIT_LOADCNT 0")
     e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 2}")
