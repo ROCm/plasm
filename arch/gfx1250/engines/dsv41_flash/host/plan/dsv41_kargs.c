@@ -123,6 +123,26 @@ static int build_gemm(const B *c, uint8_t *out) {
     return 0;
 }
 
+/* cluster split-K GEMM: epi.cnt = the f32 partial buffer. The kernel gives no error on a case it does not support, so
+ * everything it relies on is checked on the built block. zero_after stays 0: it never writes y with an epilogue. */
+static int build_gemm_c8(const B *c, uint8_t *out) {
+    const Dsv41Launch *l = c->l;
+    GemmKargs k;
+    if (l->cluster != PL_GEMM_C8_CLUSTER || l->block != PL_GEMM_C8_BLOCK || !l->n_wr || l->wr[l->n_wr - 1] != B_GEMM_PART ||
+        l->grid_wgs != l->g_g * (l->g_n / 32u) * PL_GEMM_C8_CLUSTER ||
+        c->a->size[B_GEMM_PART] < (uint64_t)l->g_g * (l->g_n / 32u) * PL_GEMM_C8_PART) return -1;
+    build_gemm(c, out);
+    put((uint8_t *)&k, out, sizeof k);
+    k.epi.zero_after = 0;
+    k.epi.cnt = P(va(c, B_GEMM_PART));
+    const int qkv = l->wt == W_WQKV_A && l->epi == 0 && k.groups == 1 && k.N == 1792 && k.Kp == 5120;
+    const int woa = l->wt == W_WO_A && l->epi == EPI_MXFP8 && k.groups == 2 && k.N == 1024 && k.Kp == 4096 && k.epi.q && k.epi.qs;
+    if ((!qkv && !woa) || k.M < 2 || k.M > 16 || k.kslices != 1 || k.out_bf16 || k.epi.add2 || k.epi.n_dst || l->g_flags ||
+        !k.epi.cnt || ((uintptr_t)k.epi.cnt & 255) || !k.y) return -1;
+    put(out, &k, sizeof k);
+    return 0;
+}
+
 static int build_seam(const B *c, uint8_t *out) {
     const Dsv41Launch *l = c->l;
     const int first = l->n_rd == 2, final_ = l->wt == W_FINAL;   /* first: RD(inbox, counters) */
@@ -221,6 +241,25 @@ static int build_dual_qkv(const B *c, uint8_t *out) {
     k.swa_kv_ptr = P(pl->swa_kv); k.swa_kv_sc_ptr = P(pl->swa_sc);
     k.M = l->M; k.ld_in = 1792; k.in_bf16 = 0;
     k.flags = DSV41_E24A_FLAG_DIRECT_PHYS_ROW | (zsrc(c, 0) ? DSV41_E24A_FLAG_ZERO_SRC : 0);
+    put(out, &k, sizeof k);
+    return 0;
+}
+
+static int build_wqb_in(const B *c, uint8_t *out) {
+    const Dsv41Launch *l = c->l;
+    const Dsv41WRef *w = wref(c), *n = &c->b->w[l->wl][W_QKV_NORMS];
+    const int draft = l->layer >= 40, qr = l->n_wr == 4;
+    WqbInKargs k;
+    zfill((uint8_t *)&k, sizeof k);
+    k.in = P(va(c, B_QKV_F)); k.q_norm = P(n->a); k.kv_norm = P(n->b);
+    k.rot = P(rot(c)); k.pos = P(va(c, draft ? B_DPOS : B_POS)); k.row = P(va(c, draft ? B_DDIRECT : B_SWA_PIDS));
+    k.wp = P(w->a); k.ws = P(w->b);
+    k.q = P(va(c, B_Q8)); k.qs = P(sc(c, B_Q8, QB_N));
+    k.kv = P(draft ? va(c, B_DNOISE) : c->b->pool[l->layer].swa_kv);
+    k.kvs = P(draft ? sc(c, B_DNOISE, HDIM) : c->b->pool[l->layer].swa_sc);
+    k.qr_x = qr ? P(va(c, B_QR_X)) : 0; k.qr_xs = qr ? P(sc(c, B_QR_X, QLORA)) : 0;
+    k.status = P(va(c, B_LAMPORT_ERR));      /* sticky step error: written only on rejected arguments */
+    k.M = l->M; k.N = QB_N;
     put(out, &k, sizeof k);
     return 0;
 }
@@ -426,9 +465,9 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     case K_MARKOV: case K_CONFIDENCE:
         return b && b->draft;                 /* DSpark / step-level inputs bound */
     case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
-    case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_TDM5:
+    case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_C8: case K_GEMM_TDM5:
     case K_HC_SEAM: case K_HC_POST: case K_HC_MIX: case K_AR_PUSH: case K_ROUTER: case K_ROUTER_M16:
-    case K_DUAL_QKV: case K_Q_ROPE: case K_INV_ROPE: case K_TO_MXFP8: case K_ATTN: case K_ATTN_INV: case K_SWIGLU: case K_CSA2:
+    case K_DUAL_QKV: case K_Q_ROPE: case K_WQB_IN: case K_INV_ROPE: case K_TO_MXFP8: case K_ATTN: case K_ATTN_INV: case K_SWIGLU: case K_CSA2:
         return 1;
     case K_MOE_GU: return dsv41_kernels[K_MOE_GU].karg_size == sizeof(Dsv41MoeGuArgs);
     case K_MOE_DN: return dsv41_kernels[K_MOE_DN].karg_size == sizeof(Dsv41MoeDnArgs);
@@ -467,12 +506,12 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         if (l->wt >= W_COUNT || l->wl > (decode ? 43 : PL_LAYERS) || l->layer > (decode ? 43 : PL_LAYERS) || l->wl != l->layer) { *why = "bad weight id"; return -1; }
         if (l->wt != W_NONE && !b->w) { *why = "no weight table"; return -1; }
         const B c = {a, b, l, draft};
-        if ((l->kernel==K_ATTN || l->kernel==K_ATTN_INV || l->kernel==K_DUAL_QKV || l->kernel==K_Q_ROPE ||
+        if ((l->kernel==K_ATTN || l->kernel==K_ATTN_INV || l->kernel==K_DUAL_QKV || l->kernel==K_WQB_IN || l->kernel==K_Q_ROPE ||
              l->kernel==K_INV_ROPE || l->kernel==K_ROUTER || l->kernel==K_ROUTER_M16)
             && l->layer>=40 && (!decode || l->layer>42 || l->M!=draft->draft_embed.rows)) {
             *why="bad draft stage"; return -1;
         }
-        if ((l->kernel==K_ATTN || l->kernel==K_ATTN_INV || l->kernel==K_DUAL_QKV || l->kernel==K_HC_SEAM || l->kernel==K_MOE_GU || l->kernel==K_MOE_DN || l->kernel==K_MOE_GU_SH || l->kernel==K_MOE_DN_SH ||
+        if ((l->kernel==K_ATTN || l->kernel==K_ATTN_INV || l->kernel==K_DUAL_QKV || l->kernel==K_WQB_IN || l->kernel==K_HC_SEAM || l->kernel==K_MOE_GU || l->kernel==K_MOE_DN || l->kernel==K_MOE_GU_SH || l->kernel==K_MOE_DN_SH ||
              l->kernel==K_ROUTER || l->kernel==K_ROUTER_M16) && l->wt==W_NONE) {
             *why="missing stage weight"; return -1;
         }
@@ -513,6 +552,9 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             if (l->epi == EPI_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push epilogue without a slot"; return -1; }
             build_gemm(&c, dst);
             break;
+        case K_GEMM_C8:
+            if (l->wt == W_NONE || build_gemm_c8(&c, dst)) { *why = "gemm_c8 launch the cluster kernel does not support"; return -1; }
+            break;
         case K_HC_SEAM:
             if (l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "seam without a slot"; return -1; }
             build_seam(&c, dst);
@@ -528,6 +570,10 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             break;
         case K_ROUTER: case K_ROUTER_M16: build_router(&c, dst); break;
         case K_DUAL_QKV: build_dual_qkv(&c, dst); break;
+        case K_WQB_IN:
+            if (l->wt2 != W_QKV_NORMS || l->M > PL_WQB_IN_MAX_M) { *why = "wqb_in without its norms or M above 16"; return -1; }
+            build_wqb_in(&c, dst);
+            break;
         case K_Q_ROPE: build_q_rope(&c, dst); break;
         case K_INV_ROPE: build_inv_rope(&c, dst); break;
         case K_TO_MXFP8: build_to_mxfp8(&c, dst); break;

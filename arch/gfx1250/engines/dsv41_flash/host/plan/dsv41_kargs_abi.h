@@ -31,6 +31,14 @@ typedef struct {
 } GemmKargs;
 _Static_assert(sizeof(GemmKargs) == 216 && offsetof(GemmKargs, x_g) == 64, "gemm kernarg layout");
 
+/* dsv41_wqb_in.cu */
+typedef struct {
+    const void *in, *q_norm, *kv_norm, *rot, *pos, *row, *wp, *ws;
+    void *q, *qs, *kv, *kvs, *qr_x, *qr_xs, *status;
+    uint32_t M, N;
+} WqbInKargs;
+_Static_assert(sizeof(WqbInKargs) == 128 && offsetof(WqbInKargs, status) == 112, "wqb_in kernarg layout");
+
 /* dsv41_ar_push.cpp */
 typedef struct {
     const float *a, *b;

@@ -20,7 +20,7 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate
+test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
 	./test_lamport
 	./test_text_window
 	./test_engine $(BLOBS)
@@ -43,6 +43,12 @@ test: test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_l0_d
 	rc=0; DSV41_SEAM_PUSH=1 DSV41_SEAM_TG1_V2=1 ./test_engine swapv2 $(NOHC) > tg1v2_swap.log 2>&1 || rc=$$?; rm -rf swapv2; test "$$rc" -eq 1
 	grep -Fq "init failed: wrong seam tg1 v2 image" tg1v2_swap.log && echo "the old blob under the v2 name: caught PASS"
 	./test_lp_gate
+	DSV41_GEMM_C8=3 ./test_engine $(BLOBS) > c8.log 2>&1
+	grep -x "ENGINE_OK" c8.log && grep "gemm c8 mask" c8.log && grep "gemm c8 overlap" c8.log
+	rc=0; DSV41_GEMM_C8=3 ./test_engine noc8 $(filter-out ../gemm_build,$(BLOBS)) > c8_missing.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fxq "init failed: missing k_dsv41_gemm_mxfp8_c8.bin" c8_missing.log && echo "c8 on without its blob: caught PASS"
+	rc=0; DSV41_GEMM_C8=3 ./test_engine_oldrt $(BLOBS) > c8_oldrt.log 2>&1 || rc=$$?; test "$$rc" -eq 1
+	grep -Fxq "init failed: gemm_c8 requires a runtime with cluster packets" c8_oldrt.log && echo "c8 on a runtime without cluster packets: caught PASS"
 	DSV41_KV4=1 ./test_kvmem $(BLOBS) > kv4.log 2>&1
 	grep -x "KVMEM_OK" kv4.log
 	DSV41_EARLY_KICK=7 ./test_engine $(BLOBS) > early_kick.log
@@ -69,6 +75,9 @@ test_lp_gate: test_lp_gate.c fake_kfd.c $(ENGINE)
 nopush notg16: $(wildcard ../../hc/hc_build/*.bin)
 	rm -rf $@ && mkdir $@ && cp ../../hc/hc_build/*.bin $@/
 	if [ $@ = nopush ]; then rm -f $@/*_push.bin; else rm -f $@/*_tg16_push.bin; fi
+
+noc8: $(wildcard ../gemm_build/*.bin)
+	rm -rf $@ && mkdir $@ && cp ../gemm_build/*.bin $@/ && rm -f $@/k_dsv41_gemm_mxfp8_c8.bin
 
 dry: test_engine_l0_dry $(FIX)
 	./test_engine_l0_dry $(FIX) $(BLOBS) --dry
@@ -104,7 +113,11 @@ test_engine_tdm5: test_engine_tdm5.c fake_kfd.c fake_kfd.h $(ENGINE) ../gemm_bui
 ../gemm_build/k_dsv41_gemm_mxfp8_m32x32_tdm5.bin: ../gemm_build/k_dsv41_gemm_mxfp8_m32x32_tdm5.asm
 	$(MAKE) -C .. gemm_build/k_dsv41_gemm_mxfp8_m32x32_tdm5.bin
 
-text_objs.o: $(TEXT_SRC) text/dsv41_text.h $(PLAN)/dsv41_kargs.h $(PLAN)/dsv41_step_plan.h
+# the same test on a fake runtime from before the cluster packets
+test_engine_oldrt: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -DFAKE_NO_CLUSTER -o $@ test_engine.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
+
+text_objs.o: $(TEXT_SRC) text/dsv41_text.h $(wildcard $(PLAN)/*.h $(PLAN)/*.inc)
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c text/dsv41_text.c -o text_t.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c $(FLASH_DIR)/dsv41_advance.c -o text_a.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c $(FLASH_DIR)/dsv41_attention_rows.c -o text_r.o

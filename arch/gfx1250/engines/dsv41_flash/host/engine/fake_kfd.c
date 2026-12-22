@@ -41,6 +41,9 @@ static void log_enq(FakeEnq q) {
     if (i >= FAKE_MAX_ENQ) overflow();
     fake_log[i] = q;
 }
+#ifndef FAKE_NO_CLUSTER   /* like a runtime from before the cluster packets */
+void kfd_mgpu_cluster_packets(void) {}
+#endif
 void kfd_mgpu_enqueue(int gpu, void *desc, void *karg, uint32_t grid_x, uint32_t block_x, uint32_t lds) {
     log_enq((FakeEnq){gpu, desc, karg, grid_x, block_x, lds, 0});
 }

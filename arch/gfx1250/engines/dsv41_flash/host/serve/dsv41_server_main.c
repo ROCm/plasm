@@ -360,7 +360,7 @@ int main(int argc, char **argv) {
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
-        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID",
+        "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_WQB_IN",
     };
     for (size_t i = 0; i < sizeof sw01 / sizeof *sw01; ++i) {
         const char *v = getenv(sw01[i]);
@@ -548,6 +548,27 @@ int main(int argc, char **argv) {
                 (v & 1u) ? "WO_A" : "", (v == 3u) ? "+" : "", (v & 2u) ? "WQKV_A" : "",
                 (unsigned)PL_GEMM_TDM5_MIN_M, (unsigned)PL_GEMM_TDM5_MAX_M,
                 PL_GEMM_TDM5_BLOCK, PL_GEMM_TDM5_LDS);
+    }
+    const char *c8_env = getenv("DSV41_GEMM_C8");
+    if (c8_env && *c8_env && strcmp(c8_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(c8_env, &end, 10);
+        if (strspn(c8_env, "0123456789") != strlen(c8_env) || *end || v == 0 || v > 3) { fprintf(stderr, "server: invalid DSV41_GEMM_C8 (want 0 or mask 1..3)\n"); return 2; }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_C8 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if ((v & 1) && !(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_GEMM_C8 bit 0 (WO_A) requires fused epilogues (--flags with %u)\n", PL_FUSE_EPI); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_C8 conflicts with DSV41_PAIR_OVERLAP\n"); return 2;
+        }
+        dsv41_kernels_use_gemm_c8_mask((int)v);
+        fprintf(stderr, "server: GEMM M 2..16 mask %lu (1 WO_A, 2 WQKV_A) runs k_dsv41_gemm_mxfp8_c8.bin (8-workgroup clusters)\n", v);
+    }
+    const char *wqb_env = getenv("DSV41_WQB_IN");
+    if (wqb_env && !strcmp(wqb_env, "1")) {
+        if ((dsv41_gemm_k8_mask() & 12) != 12) { fprintf(stderr, "server: DSV41_WQB_IN=1 requires DSV41_GEMM_K8 with bits 4 (WQ_B) and 8 (WQKV_A)\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_WQB_IN=1 needs PL_FUSE_EPI\n"); return 2; }
+        dsv41_kernels_use_wqb_in(1);
+        fprintf(stderr, "server: attention M <= %u runs k_dsv41_wqb_in.bin (dual_qkv prep + WQ_B in one launch)\n", PL_WQB_IN_MAX_M);
     }
     const char *dn_tile_env = getenv("DSV41_MOE_DN_TILE");
     const int dn_tile_on = dn_tile_env && !strcmp(dn_tile_env, "1");

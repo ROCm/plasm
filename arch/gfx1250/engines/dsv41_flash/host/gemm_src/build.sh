@@ -35,12 +35,13 @@ for v in m2_kw4 m4_kw4 m6_kw4; do
         --verify
 done
 
-# Dedicated planar tiled GEMMs (big2d, m32x64, m32x32_k4, m16x32_inreg)
+# Dedicated planar tiled GEMMs (big2d, m32x64, m32x32_k4, m16x32_inreg, c8 = 8-workgroup clusters)
 for spec in \
     "big2d:dsv41_gemm_mxfp8_big2d_v3" \
     "m32x64:dsv41_gemm_mxfp8_m32x64_v2" \
     "m32x32_k4:dsv41_gemm_mxfp8_m32x32_k4" \
-    "m16x32_inreg:dsv41_gemm_mxfp8_m16x32_inreg"; do
+    "m16x32_inreg:dsv41_gemm_mxfp8_m16x32_inreg" \
+    "c8:dsv41_gemm_mxfp8_c8"; do
     name=${spec%%:*}
     sym=${spec#*:}
     stem=$OUT/k_dsv41_gemm_mxfp8_$name
@@ -49,3 +50,9 @@ for spec in \
     quiet env NASM="$NASM" python3 -I ../../../tools/co2plasm.py "$stem.co" "$sym" "$stem.asm" \
         --blob "$stem.bin" --verify
 done
+
+# attention input at M <= 16: dual_qkv prep and WQ_B in one launch
+stem=$OUT/k_dsv41_wqb_in
+"$CLANG" -x hip -std=c++20 -O3 -ffp-contract=off --offload-arch=gfx1250 --cuda-device-only --no-gpu-bundle-output -nogpulib \
+    -D__HIPCC_RTC__ -Igemm_src -o "$stem.co" gemm_src/dsv41_wqb_in.cu
+quiet env NASM="$NASM" python3 -I ../../../tools/co2plasm.py "$stem.co" dsv41_wqb_in "$stem.asm" --blob "$stem.bin" --verify

@@ -257,6 +257,7 @@ global kfd_mgpu_alloc_vram_p2p
 global kfd_mgpu_alloc_shared
 global kfd_mgpu_enqueue
 global kfd_mgpu_enqueue_sys
+global kfd_mgpu_cluster_packets      ; marker: every enqueue call understands block_x bits 16..23
 global kfd_mgpu_enqueue_lamport
 global kfd_mgpu_enqueue_nobar
 global kfd_mgpu_enqueue_norel
@@ -1418,6 +1419,8 @@ kfd_mgpu_enqueue_csbar:
     mov r11d,AQL_HDR_DISP_CSBAR
     jmp kfd_mgpu_enqueue.enq_common
 
+; Marker, never called: a caller tests this symbol to know that block_x bits 16..23 make a cluster packet.
+kfd_mgpu_cluster_packets:
 kfd_mgpu_enqueue:
     push rbx
     push rbp

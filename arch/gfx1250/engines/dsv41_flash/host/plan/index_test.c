@@ -129,6 +129,10 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
     }
     mask[ix]|=1;
   }else if(l->kernel==K_INDEX_IQW){
+    /* the last writer of qr_x is this layer's prep launch, before this one */
+    unsigned pw=j;while(pw&&!(p.l[pw-1].layer==L&&(p.l[pw-1].kernel==K_DUAL_QKV||p.l[pw-1].kernel==K_WQB_IN)))pw--;
+    assert(pw&&(p.l[pw-1].kernel==K_WQB_IN)==(dsv41_wqb_in_enabled()&&m<=16&&(p.flags&PL_FUSE_EPI)));
+    unsigned wr=0;for(int z=0;z<p.l[pw-1].n_wr;z++)wr|=p.l[pw-1].wr[z]==B_QR_X;assert(wr);
     D(uint64_t);assert(k==A(proj->queries)&&g%160==0&&g<=960);
     for(unsigned u=0;u<g/160;u++){
       Dsv41IndexQW *q=proj->queries+u;
@@ -179,6 +183,7 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
  checks++;
 }
 int main(void){
+ if(getenv("DSV41_WQB_IN")){dsv41_kernels_use_gemm_k8_mask(31);dsv41_kernels_use_wqb_in(1);}
  setup();
  unsigned pos[]={0,1,509,511,512,513,1022,1023,1024,8191,8192,16381,16383,16384,16385,65537,131070,LIM-6};
  for(unsigned i=0;i<sizeof pos/sizeof *pos;i++){

@@ -18,7 +18,7 @@ static const char *knames[K_COUNT] = {
     [K_SELECT] = "select", [K_ATTN] = "attn", [K_INV_ROPE] = "inv_rope", [K_TO_MXFP8] = "to_mxfp8",
     [K_ROUTER] = "router", [K_ROUTER_M16] = "router_m16", [K_SWIGLU] = "swiglu", [K_MOE_GU] = "moe_gu",
     [K_MOE_DN] = "moe_dn", [K_HEAD] = "head48", [K_HEAD16] = "head16", [K_TOP_EXCHANGE] = "top_exchange",
-    [K_TAP] = "tap", [K_ZERO] = "zero"};
+    [K_TAP] = "tap", [K_ZERO] = "zero", [K_GEMM_C8] = "gemm_c8", [K_WQB_IN] = "wqb_in"};
 
 static Dsv41Plan P, Q;
 
@@ -395,6 +395,84 @@ int main(int argc, char **argv) {
         const int good = !bad && moved > 100 && nseam > moved && top > 100;
         printf("seam tg1 max: %u seam launches, %u moved to tg1 clusters, %u of them above M 64 (v2 only): %s\n", nseam, moved, top, good ? "PASS" : "FAIL");
         ok &= good;
+    }
+    /* DSV41_GEMM_C8: only WO_A (bit 0, fused epilogue) and WQKV_A (bit 1) launches with M 2..16 change, drafts included; every
+     * other launch and the arena layout of the other buffers stay as they were. Then each guard must reject its case. */
+    {
+        static Dsv41Plan O;
+        Dsv41Arena A0, A1;
+        const char *why = "";
+        uint32_t moved[2] = {0, 0}, same = 0, dropped = 0, bad = 0;
+        dsv41_kernels_use_gemm_c8_mask(0);
+        bad |= dsv41_arena_init(&A0, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        dsv41_kernels_use_gemm_c8_mask(3);
+        bad |= dsv41_arena_init(&A1, PL_MAX_M, dsv41_moe_tasks_bound(PL_MAX_M)) != 0;
+        bad |= A0.size[B_GEMM_PART] != 0 || A1.size[B_GEMM_PART] != 1u << 20 || A1.total < A0.total + (1u << 20);
+        for (int b = 0; b < B_GEMM_PART; ++b) bad |= A0.size[b] != A1.size[b] || (A0.size[b] && A0.off[b] != A1.off[b]);
+        for (int k8 = 0; k8 < 3; ++k8) for (int mask = 0; mask <= 3; ++mask) for (uint32_t f = 0; f < 64; ++f) for (uint32_t M = 1; M <= PL_MAX_M && !bad; M += M < 20 ? 1 : 19) for (int d = 0; d < 2 && !bad; ++d) {
+            dsv41_kernels_use_gemm_k8_mask(k8 == 2 ? 31 : 0); dsv41_kernels_use_gemm_m16_inreg(k8 == 1);
+            int rc[2];
+            for (int on = 0; on < 2; ++on) {
+                dsv41_kernels_use_gemm_c8_mask(on ? mask : 0);
+                memset(&P, 0, sizeof P);
+                rc[on] = dsv41_plan_step(&P, M, f);
+                if (!rc[on] && d) rc[on] = dsv41_append_draft_rows(&P, M, M < 3 ? M : 3, 0);
+                if (!on) memcpy(&O, &P, sizeof P);
+            }
+            if (rc[0] != rc[1]) { bad = 1; break; }
+            if (rc[0]) continue;
+            if (dsv41_plan_check(&P, mask ? &A1 : &A0, &why)) { bad = 1; printf("  gemm_c8 mask %d flags %u M %u: %s\n", mask, f, M, why); break; }
+            uint32_t j = 0;   /* launch of the old plan; without PL_FUSE_ZERO its split-K GEMM has a zero launch before it, ours needs none */
+            for (uint32_t i = 0; i < P.n && !bad; ++i, ++j) {
+                const Dsv41Launch *l = &P.l[i], *o = &O.l[j];
+                if (l->kernel == K_GEMM_C8 && o->kernel == K_ZERO && !(f & PL_FUSE_ZERO) && o->wr[0] == l->wr[0]) { o = &O.l[++j]; ++dropped; }
+                const int bit = l->wt == W_WO_A ? 1 : l->wt == W_WQKV_A ? 2 : 0;
+                if ((mask & bit) && l->M >= 2 && l->M <= 16 && (bit == 2 || (f & PL_FUSE_EPI))) {
+                    const uint32_t tiles = bit == 1 ? 64 : 56;
+                    ++moved[bit - 1];
+                    bad |= l->kernel != K_GEMM_C8 || l->cluster != 8 || l->block != 64 || l->grid_wgs != tiles * 8 || l->g_ks != 1 ||
+                           l->rd[0] != o->rd[0] || l->n_rd != 1 || l->wr[0] != o->wr[0] || l->wr[l->n_wr - 1] != B_GEMM_PART ||
+                           l->epi != o->epi || l->M != o->M || l->layer != o->layer || l->wl != o->wl || l->wt != o->wt || (l->epi && l->wr[1] != o->wr[1]);
+                } else { ++same; bad |= memcmp(l, o, sizeof *l) != 0; }
+                if (bad) printf("  gemm_c8 mask %d flags %u M %u launch %u: kernel %d\n", mask, f, M, i, l->kernel);
+            }
+            if (!bad && j != O.n) { bad = 1; printf("  gemm_c8 mask %d flags %u M %u: launch lost\n", mask, f, M); }
+        }
+        const int good = !bad && moved[0] > 1000 && moved[1] > 1000 && same > 100000;
+        printf("gemm c8: %u WO_A and %u WQKV_A launches moved, %u zero launches not needed, %u launches unchanged: %s\n", moved[0], moved[1], dropped, same, good ? "PASS" : "FAIL");
+        ok &= good;
+        dsv41_kernels_use_gemm_c8_mask(3);
+        dsv41_plan_step(&P, 6, PL_FUSE_ZERO | PL_FUSE_EPI);
+        int q = -1, w = -1, other = -1;
+        for (uint32_t i = 0; i < P.n; ++i) {
+            if (P.l[i].kernel == K_GEMM_C8 && P.l[i].wt == W_WQKV_A && q < 0) q = (int)i;
+            if (P.l[i].kernel == K_GEMM_C8 && P.l[i].wt == W_WO_A && w < 0) w = (int)i;
+            if (P.l[i].wt == W_WQ_B && other < 0) other = (int)i;
+        }
+        if (q < 0 || w < 0 || other < 0) { printf("gemm c8 launches not found FAIL\n"); return 1; }
+#define MUT(name, edit, arena, want) do { memcpy(&Q, &P, sizeof P); edit; ok &= expect_reject(name, arena, want); } while (0)
+        MUT("c8 with a plain packet", Q.l[w].cluster = 0, &A1, "gemm_c8 needs 8-workgroup clusters");
+        MUT("c8 in clusters of 4", Q.l[q].cluster = 4, &A1, "gemm_c8 needs 8-workgroup clusters");
+        MUT("c8 at M 17", Q.l[q].M = 17, &A1, NULL);
+        MUT("c8 at M 1", Q.l[q].M = 1, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 with another N", Q.l[q].g_n = 1760, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 with another K", Q.l[q].g_kp = 4096, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 for WQ_B", Q.l[q].wt = W_WQ_B, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 WQKV_A with an epilogue", Q.l[q].epi = 2, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 WO_A without its epilogue", Q.l[w].epi = 0, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+        MUT("c8 with 2 K slices", Q.l[w].g_ks = 2, &A1, "gemm_c8 allows no K slices, layout flags, accumulation or push");
+        MUT("c8 with planar y", Q.l[w].g_flags = PL_G_PLANAR, &A1, "gemm_c8 allows no K slices, layout flags, accumulation or push");
+        MUT("c8 with a short grid", Q.l[w].grid_wgs = 64, &A1, "gemm_c8 grid mismatch");
+        MUT("c8 with block 128", Q.l[w].block = 128, &A1, "gemm_c8 block or LDS differs from blob");
+        MUT("c8 with less LDS", Q.l[w].lds = 16384, &A1, "gemm_c8 block or LDS differs from blob");
+        MUT("c8 hides its partial buffer", Q.l[q].n_wr = 1, &A1, "gemm_c8 must declare its partial buffer");
+        MUT("another kernel uses the partials", Q.l[other].wr[Q.l[other].n_wr++] = B_GEMM_PART, &A1, "gemm_c8 partial buffer used by another kernel");
+        MUT("cluster packet for a plain kernel", Q.l[other].cluster = 8, &A1, "cluster packet for a kernel without a cluster build");
+        MUT("c8 plan on an arena without the buffer", (void)0, &A0, "gemm_c8 partial buffer too small");
+        dsv41_kernels_use_gemm_c8_mask(1);
+        MUT("c8 WQKV_A while its bit is off", (void)0, &A1, "gemm_c8 unexpected M, weight, shape, epilogue or disabled");
+#undef MUT
+        dsv41_kernels_use_gemm_c8_mask(0); dsv41_kernels_use_gemm_k8_mask(0); dsv41_kernels_use_gemm_m16_inreg(0);
     }
     /* big plain decode steps (C512_PLAN.md): logits on every row, K_HEAD (48-row tiles) + exchange _big, no DSpark */
     {

@@ -66,7 +66,7 @@ test_http_asan: test_http.c test_serve.c dsv41_http.c dsv41_http.h dsv41_serve.c
 conf_test/cs_cli: conf_test/cs_cli.c dsv41_conf_sched.h
 	$(CC) -O2 -Wall -Wextra -Werror -o $@ conf_test/cs_cli.c -lm
 
-.PHONY: test $(PLAN)/plan_all.o ../smoke/kfd_mgpu.o
+.PHONY: test $(PLAN)/plan_all.o $(ENG)/text_objs.o ../smoke/kfd_mgpu.o
 
 # ---- server: E0 loader + engine + kvmem + serve + http
 LDR = ../../loader

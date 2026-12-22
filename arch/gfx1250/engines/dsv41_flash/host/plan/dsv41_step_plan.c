@@ -33,6 +33,7 @@ const char *const dsv41_buf_names[B_COUNT] = {
     "inbox0", "inbox1", "inbox2", "logit_top", "top_ids", "eng_part", "eng_x", "eng_kv", "tap_x",
     "drun","dkeep","dnext","ddest","dpos","dmap","dproj","dx","dkv",
     "drope","dmain","ddirect","dnoise","dlogits","dconf","dtbox","derr","eng_ids","idx_merge0","idx_merge1","idx_cand",
+    "gemm_part","qkv_f",
 };
 
 /* block, LDS, kernarg bytes, max M rows; LDS and kernarg as in the blob headers */
@@ -83,6 +84,8 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_GEMM_M32]  = {128, 9476, 216, 96, "k_dsv41_gemm_mxfp8_m32x64.bin"},
     [K_GEMM_K4]   = {256, 16384, 216, PL_GEMM_K4_WIDE_LIMIT, "k_dsv41_gemm_mxfp8_m32x32_k4.bin"},
     [K_GEMM_K8]   = {256, 16384, 216, 16, "k_dsv41_gemm_mxfp8_m16x32_k8.bin"},
+    [K_GEMM_C8]   = {PL_GEMM_C8_BLOCK, PL_GEMM_C8_LDS, 216, 16, "k_dsv41_gemm_mxfp8_c8.bin"},
+    [K_WQB_IN]    = {PL_WQB_IN_BLOCK, PL_WQB_IN_LDS, 128, PL_WQB_IN_MAX_M, "k_dsv41_wqb_in.bin"},
     [K_GEMM_K16]  = {256, 8192, 216, 16, "k_dsv41_gemm_mxfp8_m16x16_k8.bin"},
     [K_GEMM_TDM5] = {PL_GEMM_TDM5_BLOCK, PL_GEMM_TDM5_LDS, 216, PL_GEMM_TDM5_MAX_M, "k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
@@ -119,6 +122,19 @@ void dsv41_kernels_use_gemm_m16_inreg(int on) { g_gemm_m16_inreg = on != 0; }
 static int g_gemm_k8;
 void dsv41_kernels_use_gemm_k8_mask(int mask) { g_gemm_k8 = mask & 31; }
 int dsv41_gemm_k8_mask(void) { return g_gemm_k8; }
+static int g_gemm_c8;
+void dsv41_kernels_use_gemm_c8_mask(int mask) { g_gemm_c8 = mask & 3; }
+int dsv41_gemm_c8_mask(void) { return g_gemm_c8; }
+/* the two launches the cluster kernel is checked for, exact shapes; epi = the epilogue the launch gets */
+static int c8_shape(int wt, uint32_t M, uint32_t G, uint32_t N, uint32_t Kp, int epi) {
+    if (M < 2 || M > 16) return 0;
+    if (wt == W_WQKV_A) return (g_gemm_c8 & 2) && G == 1 && N == QKV_A && Kp == DIM && epi == 0;
+    if (wt == W_WO_A)   return (g_gemm_c8 & 1) && G == WOA_G && N == WOA_N && Kp == WOA_K && epi == 2;
+    return 0;
+}
+static int g_wqb_in;
+void dsv41_kernels_use_wqb_in(int on) { g_wqb_in = on != 0; }
+int dsv41_wqb_in_enabled(void) { return g_wqb_in; }
 static int k8_bit(int wt) {
     return wt == W_WO_A ? 1 : wt == W_WO_B ? 2 : wt == W_WQ_B ? 4 : wt == W_WQKV_A ? 8 : wt == W_COMP ? 16 : 0;
 }
@@ -378,7 +394,9 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
     if (DSV41_DRAFT_MAX > 16)   /* phase 2 exchange: 768 small + 8192 big target + 5 draft columns x [2][4][192] */
         sz[B_DTBOX]=8ull*16640;
     sz[B_DERR]=4;
+    if (g_gemm_c8) sz[B_GEMM_PART] = (uint64_t)PL_GEMM_C8_TILES * PL_GEMM_C8_PART;
     sz[B_DCONF]=4ull*5*b;
+    if (g_wqb_in) sz[B_QKV_F] = 4ull * (m < PL_WQB_IN_MAX_M ? m : PL_WQB_IN_MAX_M) * QKV_A;   /* last: other offsets do not move */
     /* index scores are sized by the index planner per step (context dependent); KV pools and the
      * RoPE table live outside the step arena */
     uint64_t off = 0;
@@ -449,6 +467,16 @@ static void zero(Ctx *c, int buf, uint32_t bytes) { emit(c, K_ZERO, cdiv(bytes, 
  * kslices > 1 the f32 output accumulates and must be zero first (a zero launch is emitted). */
 static Dsv41Launch *gemm_ks(Ctx *c, int wt, uint32_t G, uint32_t N, uint32_t Kp, int x, int y, uint32_t max_ks) {
     const uint32_t M = c->M;
+    /* cluster split-K. WO_A only with its fused epilogue (gemm_epi sets it: EPI_MXFP8); without it, the old kernel */
+    const int fused = wt == W_WO_A && (c->p->flags & PL_FUSE_EPI);
+    if (c8_shape(wt, M, G, N, Kp, fused ? 2 : 0)) {
+        Dsv41Launch *l = emit(c, K_GEMM_C8, G * (N / 32u) * PL_GEMM_C8_CLUSTER, RD((uint8_t)x), WR((uint8_t)y, B_GEMM_PART));
+        if (!l) return 0;
+        l->cluster = PL_GEMM_C8_CLUSTER;
+        l->wt = (uint8_t)wt;
+        l->g_g = (uint16_t)G; l->g_n = N; l->g_kp = Kp; l->g_ks = 1;
+        return l;
+    }
     /* 8-wave in-LDS split-K. The 16x32 weights (WO_A, WO_B, WQ_B) only on the fused-epilogue path
      * (PL_FUSE_EPI: gemm_epi / push_epi give them their epilogue); the 16x16 ones (WQKV_A, W_COMP) are plain. */
     const int k8b = k8_bit(wt) & g_gemm_k8 & ((c->p->flags & PL_FUSE_EPI) ? 31 : (8 | 16));
@@ -553,8 +581,13 @@ static Dsv41Launch *gemm_epi(Ctx *c, int wt, int mode, uint32_t G, uint32_t N, u
         ? gemm_ks(c, wt, G, N, Kp, x, y, 1)
         : gemm(c, wt, G, N, Kp, x, y);
     if (!l || l->n_wr >= PL_MAX_RW || l->n_rd + 1 > PL_MAX_RW) { c->err = -3; return 0; }
-    l->wr[l->n_wr++] = (uint8_t)out;
-    l->rd[l->n_rd++] = B_COUNTERS;
+    if (l->kernel == K_GEMM_C8) {      /* wr = {y, out, partials}; no counters */
+        l->wr[l->n_wr++] = l->wr[1];
+        l->wr[1] = (uint8_t)out;
+    } else {
+        l->wr[l->n_wr++] = (uint8_t)out;
+        l->rd[l->n_rd++] = B_COUNTERS;
+    }
     l->epi_zero = 1;
     l->epi = (uint8_t)mode;
     return l;
@@ -633,7 +666,11 @@ static void attention(Ctx *c, int L) {
     int draft=L>=40;
     uint8_t pos=draft?B_DPOS:B_POS, swa=draft?B_DNOISE:B_SWA_KV, ids=draft?B_DDIRECT:B_SWA_PIDS;
     const int tdm_a = tdm_row(c, W_WQKV_A), tdm_o = tdm_row(c, W_WO_B);
-    if (tdm_a >= 0)
+    /* both GEMMs of the pair in their one-slice builds (mask bits 4 and 8), else the separate launches */
+    const int wqb_in = g_wqb_in && M <= PL_WQB_IN_MAX_M && (g_gemm_k8 & 12) == 12 && (c->p->flags & PL_FUSE_EPI);
+    if (wqb_in)
+        gemm(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_F);
+    else if (tdm_a >= 0)
         gemm_tdm(c, tdm_a, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else if (tdm5_runs(W_WQKV_A, M))
         gemm_tdm5(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
@@ -652,10 +689,18 @@ static void attention(Ctx *c, int L) {
         if (cs) cs->wt = W_COMP;                 /* grid n_emit + n_tails: set by the builder per step */
         emit(c, K_INDEX_KEY, 0, RD(B_LATENT, B_ROT, pos), WR(B_INDEX_K));   /* ceil(n_emit/8) records */
     }
-    Dsv41Launch *dq = emit(c, K_DUAL_QKV, 2 * M, RD(B_QKV_A, pos, B_ROT, ids), WR(B_QR_X, swa));
-    if (dq) dq->wt = W_QKV_NORMS;
-    consume_zero(c, dq);
-    if (c->p->flags & PL_FUSE_EPI) {
+    if (wqb_in) {       /* K_INDEX_IQW below reads qr_x: it follows this launch */
+        Dsv41Launch *l = dsv41_layer_indexes(L)
+            ? emit(c, K_WQB_IN, QB_N / 32, RD(B_QKV_F, pos, B_ROT, ids), WR(B_Q8, swa, B_LAMPORT_ERR, B_QR_X))
+            : emit(c, K_WQB_IN, QB_N / 32, RD(B_QKV_F, pos, B_ROT, ids), WR(B_Q8, swa, B_LAMPORT_ERR));
+        if (l) { l->wt = W_WQ_B; l->wt2 = W_QKV_NORMS; }
+    } else {
+        Dsv41Launch *dq = emit(c, K_DUAL_QKV, 2 * M, RD(B_QKV_A, pos, B_ROT, ids), WR(B_QR_X, swa));
+        if (dq) dq->wt = W_QKV_NORMS;
+        consume_zero(c, dq);
+    }
+    if (wqb_in) {
+    } else if (c->p->flags & PL_FUSE_EPI) {
         Dsv41Launch *l = gemm_epi(c, W_WQ_B, 3, 1, QB_N, QLORA, B_QR_X, B_Q_B, B_Q8);   /* EPI_QROPE */
         if (l && l->n_rd + 2 <= PL_MAX_RW) { l->rd[l->n_rd++] = pos; l->rd[l->n_rd++] = B_ROT; }
     } else {
@@ -981,6 +1026,31 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (l->block != PL_GEMM_TDM5_BLOCK || l->lds != PL_GEMM_TDM5_LDS) { *why = "gemm_tdm5 block or LDS differs from blob"; return (int)i + 1; }
             if (!tdm_io_ok(l)) { *why = "gemm_tdm5 buffers, weight layer, slot or zero flags"; return (int)i + 1; }
             if (l->grid_wgs != (l->g_g * (l->g_n / 32u)) * cdiv(l->M, 32u)) { *why = "gemm_tdm5 grid mismatch"; return (int)i + 1; }
+        }
+        if (l->kernel == K_GEMM_C8) {
+            const int woa = l->wt == W_WO_A;
+            const uint32_t tiles = l->g_g * (l->g_n / 32u);
+            if (!c8_shape(l->wt, l->M, l->g_g, l->g_n, l->g_kp, l->epi)) { *why = "gemm_c8 unexpected M, weight, shape, epilogue or disabled"; return (int)i + 1; }
+            if (l->g_ks != 1u || l->g_flags || l->acc || l->zrd || l->lamport_slot != 0xFFFF) { *why = "gemm_c8 allows no K slices, layout flags, accumulation or push"; return (int)i + 1; }
+            if (l->cluster != PL_GEMM_C8_CLUSTER) { *why = "gemm_c8 needs 8-workgroup clusters"; return (int)i + 1; }
+            if (l->block != PL_GEMM_C8_BLOCK || l->lds != PL_GEMM_C8_LDS) { *why = "gemm_c8 block or LDS differs from blob"; return (int)i + 1; }
+            if (l->grid_wgs != tiles * PL_GEMM_C8_CLUSTER) { *why = "gemm_c8 grid mismatch"; return (int)i + 1; }
+            if (l->n_rd != 1 || l->n_wr != (woa ? 3 : 2) || l->wr[l->n_wr - 1] != B_GEMM_PART) { *why = "gemm_c8 must declare its partial buffer"; return (int)i + 1; }
+            if (a && a->size[B_GEMM_PART] < (uint64_t)tiles * PL_GEMM_C8_PART) { *why = "gemm_c8 partial buffer too small"; return (int)i + 1; }
+        } else {
+            if (l->cluster > 1 && !dsv41_kernel_has_tg1(l->kernel) && !dsv41_kernel_is_tdm(l->kernel)) { *why = "cluster packet for a kernel without a cluster build"; return (int)i + 1; }
+            for (int j = 0; j < l->n_rd + l->n_wr; ++j)
+                if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_GEMM_PART) { *why = "gemm_c8 partial buffer used by another kernel"; return (int)i + 1; }
+        }
+        if (l->kernel == K_WQB_IN) {
+            if (!g_wqb_in || l->M > PL_WQB_IN_MAX_M) { *why = "wqb_in disabled or M above 16"; return (int)i + 1; }
+            if (l->block != PL_WQB_IN_BLOCK || l->lds != PL_WQB_IN_LDS || l->grid_wgs != QB_N / 32u) { *why = "wqb_in block, LDS or grid differs from blob"; return (int)i + 1; }
+            if (l->wt != W_WQ_B || l->wt2 != W_QKV_NORMS || l->n_rd != 4 || l->rd[0] != B_QKV_F || l->wr[0] != B_Q8 ||
+                l->n_wr != (dsv41_layer_indexes(l->layer) ? 4 : 3) || (l->n_wr == 4 && l->wr[3] != B_QR_X)) { *why = "wqb_in weights or buffers"; return (int)i + 1; }
+            uint32_t j = i;
+            while (j && p->l[j-1].wr[0] != B_QKV_F) --j;
+            if (p->zero_at_init[B_QKV_F] || !j || (p->l[j-1].kernel != K_GEMM_K16 && p->l[j-1].kernel != K_GEMM_C8) || p->l[j-1].wt != W_WQKV_A ||
+                p->l[j-1].layer != l->layer || p->l[j-1].M != l->M) { *why = "wqb_in input is not this layer's one-slice W_WQKV_A output"; return (int)i + 1; }
         }
         if (l->kernel == K_GEMM_K4) {
             if (!k4_runs(l->wt, l->M)) { *why = "gemm_k4 unexpected M, weight or disabled"; return (int)i + 1; }

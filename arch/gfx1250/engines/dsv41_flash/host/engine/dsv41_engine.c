@@ -88,6 +88,8 @@ static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l
 
 /* Optional runtime entry point. An old runtime is valid only with the feature off. */
 extern void kfd_mgpu_enqueue_lamport(int, void *, void *, uint32_t, uint32_t, uint32_t) __attribute__((weak));
+/* Exported by a runtime that emits cluster packets. An older one drops the cluster size, and the c8 GEMM then writes nothing. */
+extern void kfd_mgpu_cluster_packets(void) __attribute__((weak));
 /* seam push builds (HC_PUSH, v10): the seam family (HC_SEAM / POST / MIX, every group size) loads the
  * *_push.bin blobs, never the counter builds: the two protocols leave part in different states, so a
  * server must not mix them. Off by default. */
@@ -175,6 +177,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (dsv41_gemm_k4_enabled() && !g_gemm_plane) { *why = "gemm_k4 requires gemm_plane"; return -2; }
     if (dsv41_gemm_tdm_mask() && !g_gemm_plane) { *why = "gemm_tdm requires gemm_plane"; return -2; }
     if (dsv41_gemm_tdm5_mask() && !g_gemm_plane) { *why = "gemm_tdm5 requires gemm_plane"; return -2; }
+    if (dsv41_gemm_c8_mask() && !g_gemm_plane) { *why = "gemm_c8 requires gemm_plane"; return -2; }
+    if (dsv41_gemm_c8_mask() && !kfd_mgpu_cluster_packets) { *why = "gemm_c8 requires a runtime with cluster packets"; return -2; }
+    if (dsv41_wqb_in_enabled() && (dsv41_gemm_k8_mask() & 12) != 12) { *why = "wqb_in requires gemm_k8 mask bits 4 and 8"; return -2; }
+    if (dsv41_wqb_in_enabled() && !g_gemm_plane) { *why = "wqb_in requires gemm_plane"; return -2; }
+    if (dsv41_wqb_in_enabled() && !(e->flags & PL_FUSE_EPI)) { *why = "wqb_in requires PL_FUSE_EPI"; return -2; }
     if (g_gemm_m16_inreg && !g_gemm_plane) { *why = "gemm_m16_inreg requires gemm_plane"; return -2; }
     if (g_router_v3 && g_router_big_v2) { *why = "router_v3 and router_big_v2 are mutually exclusive"; return -2; }
     if (g_router_fast != dsv41_router_fast_enabled()) { *why = "router_fast mismatch between planner and engine"; return -2; }
@@ -200,6 +207,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_M32 && !dsv41_gemm_m32_enabled()) continue;
         if (k == K_GEMM_K4 && !dsv41_gemm_k4_enabled()) continue;
         if (k == K_GEMM_K8 && !(dsv41_gemm_k8_mask() & 7)) continue;
+        if (k == K_GEMM_C8 && !dsv41_gemm_c8_mask()) continue;
+        if (k == K_WQB_IN && !dsv41_wqb_in_enabled()) continue;
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (k == K_GEMM_TDM5 && !dsv41_gemm_tdm5_mask()) continue;
         if ((tg16 || tg8) && !g_seam_push) continue;    /* the tg16 / tg8 builds exist only with the push protocol */
@@ -258,6 +267,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_M32) { *why = "missing k_dsv41_gemm_mxfp8_m32x64.bin"; return -2; }
         if (!b && k == K_GEMM_K4) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_k4.bin"; return -2; }
         if (!b && k == K_GEMM_K8) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_k8.bin"; return -2; }
+        if (!b && k == K_GEMM_C8) { *why = "missing k_dsv41_gemm_mxfp8_c8.bin"; return -2; }
+        if (!b && k == K_WQB_IN) { *why = "missing k_dsv41_wqb_in.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
         if (!b && k == K_GEMM_TDM5) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_tdm5.bin"; return -2; }
         if (!b && dsv41_kernel_is_tdm(k)) {   /* even with missing blobs allowed: the table names only enabled rows */

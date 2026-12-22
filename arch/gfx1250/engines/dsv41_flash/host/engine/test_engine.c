@@ -191,6 +191,14 @@ int main(int argc, char **argv) {
     }
     const char *s4 = getenv("DSV41_KV4");
     const int kv4 = s4 && !strcmp(s4, "1");
+    const char *c8 = getenv("DSV41_GEMM_C8");
+    if (c8) {   /* cluster GEMMs at M <= 16, with the plane-layout builds they need */
+        dsv41_kernels_use_gemm_c8_mask(atoi(c8)); dsv41_kernels_use_gemm_k8_mask(31);
+        dsv41_kernels_use_gemm_m16_inreg(1); dsv41_engine_use_gemm_m16_inreg(1); dsv41_kernels_use_gemm_big2d(1); dsv41_engine_use_gemm_big2d(1);
+        const char *wh = "";
+        if (dsv41_engine_init(&e, EN_RANKS, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, 4096, (const char *const *)argv + 1, 1, &wh) == 0) { printf("c8 without the plane layout accepted\nENGINE_FAIL\n"); return 1; }
+        dsv41_engine_use_gemm_plane(1); printf("gemm c8 mask %d on\n", dsv41_gemm_c8_mask());
+    }
     if (kv4) { dsv41_kernels_use_kv4(1); printf("kv4 (FP4 compressed pools) on\n"); }
     if (dsv41_engine_init(&e, EN_RANKS, max_m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE, max_pos,
                           (const char *const *)argv + 1, 1, &why)) {
@@ -235,6 +243,7 @@ int main(int argc, char **argv) {
         CHECK(sel == want && want == 38 && !dsv41_launch_kv4(&g) && dsv41_launch_kv4(&c), "kv4 selection (%d of %d layers)", sel, want);
         printf("kv4 blobs loaded: attn + csa2, %d attention layers on FP4\n", sel);
     } else CHECK(!e.kern_kv4[K_ATTN].code[0] && !e.kern_kv4[K_CSA2].code[0], "kv4 blob loaded with kv4 off");
+    CHECK((e.kern[K_GEMM_C8].code[0] != NULL) == (c8 != NULL) && (e.arena.size[B_GEMM_PART] != 0) == (c8 != NULL), "gemm c8 blob or buffer does not follow the switch");
     printf("kernels loaded %d of %d, arena %.2f MB/rank, device bytes/rank %.1f MB\n", loaded, K_COUNT,
            e.arena.total / 1e6, fake_bytes[0] / 1e6);
     /* arena init */
@@ -302,7 +311,7 @@ int main(int argc, char **argv) {
         e.allow_missing = 1;   /* whole step: unbuilt launches are skipped in fake mode */
         const uint32_t n1 = fake_n;
         CHECK(dsv41_engine_step(&e, 16, &why) == 0, "overlap step failed: %s", why);
-        uint32_t nobar = 0, hazards = 0, pkt = n1;
+        uint32_t nobar = 0, hazards = 0, pkt = n1, c8pkt = 0;
         uint8_t rdset[B_COUNT] = {0}, wrset[B_COUNT] = {0};
         const Dsv41Plan *p = &e.plan[0];
         for (uint32_t i = 0; i < p->n; ++i) {
@@ -310,6 +319,7 @@ int main(int argc, char **argv) {
             while (pkt < fake_n && fake_log[pkt].gpu != 0) ++pkt;
             const int nb = fake_log[pkt++].sys == 2;
             const Dsv41Launch *l = &p->l[i];
+            if (l->kernel == K_GEMM_C8) { ++c8pkt; CHECK(fake_log[pkt - 1].block_x == (64u | 8u << 16) && fake_log[pkt - 1].lds == PL_GEMM_C8_LDS, "c8 packet %u", i); }
             uint8_t W[B_COUNT] = {0}, R[B_COUNT] = {0};
             for (int j = 0; j < l->n_wr; ++j) W[l->wr[j]] = 1;
             for (int j = 0; j < l->n_rd; ++j) {
@@ -322,6 +332,26 @@ int main(int argc, char **argv) {
                 for (int b = 0; b < B_COUNT; ++b) hazards += (R[b] && wrset[b]) || (W[b] && (wrset[b] || rdset[b]));
             } else memset(rdset, 0, sizeof rdset), memset(wrset, 0, sizeof wrset);
             for (int b = 0; b < B_COUNT; ++b) { rdset[b] |= R[b]; wrset[b] |= W[b]; }
+        }
+        CHECK((c8pkt > 0) == (c8 != NULL), "overlap: %u c8 packets", c8pkt);
+        /* overlap rules: two c8 launches never run together (they share the partial buffer); the buffer adds no other barrier */
+        if (c8) {
+            uint32_t pairs = 0, extra = 0;
+            for (uint32_t m = 2; m <= 16; ++m) {
+                static Dsv41Plan q; uint8_t r1[B_COUNT] = {0}, w1[B_COUNT] = {0}, r2[B_COUNT] = {0}, w2[B_COUNT] = {0};
+                int open = 0;
+                CHECK(!dsv41_plan_step(&q, m, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE), "c8 overlap plan M %u", m);
+                for (uint32_t i = 0; i < q.n; ++i) {
+                    Dsv41Launch t = q.l[i];
+                    const int c = t.kernel == K_GEMM_C8, b1 = dsv41_engine_needs_barrier(&t, r1, w1);
+                    if (c) --t.n_wr;   /* the same launch without its partial buffer */
+                    const int b2 = dsv41_engine_needs_barrier(&t, r2, w2);
+                    if (b1) open = 0;
+                    CHECK(!(c && open), "M %u launch %u: two c8 launches without a barrier", m, i);
+                    open |= c; pairs += c; extra += b1 && !b2;
+                }
+            }
+            printf("gemm c8 overlap: %u launches at M 2..16 never overlap, %u barriers only for the partial buffer\n", pairs, extra);
         }
         CHECK(hazards == 0, "overlap: %u hazards on barrier-free packets", hazards);
         CHECK(nobar > 0 && nobar + e.last_barriers == e.last_enqueued / EN_RANKS, "overlap: barrier count %u + %u vs %u", nobar, e.last_barriers, e.last_enqueued / EN_RANKS);
@@ -534,7 +564,8 @@ int main(int argc, char **argv) {
         CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, dirs, 1, &why) == -2, "gu_mid without gu_sh_k4 not rejected");
         dsv41_kernels_use_gu_sh_k4();
         {
-            const char *none[] = {"/nonexistent_dir_for_gu_mid_test", NULL};
+            /* Keep the required plane GEMMs visible so this checks the missing GU image. */
+            const char *none[] = {c8 ? "../gemm_build" : "/nonexistent_dir_for_gu_mid_test", NULL};
             CHECK(dsv41_engine_init(&em, 4, max_m, f, 4096, none, 1, &why) == -2 && (dsv41_seam_tg1_v2() || strstr(why, "mid_tile")), "missing gu_mid blob: %s", why);   /* v2: its own missing blob comes first */
         }
         for (int bn = 0; bn < 2; ++bn) {

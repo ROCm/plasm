@@ -28,6 +28,13 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1_V2=1 DSV41_SEAM_TG1_MAX=96 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_KV4=1 ./test_kargs
+	DSV41_WQB_IN=1 ./test_kargs
+	DSV41_WQB_IN=1 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 ./test_kargs
+	DSV41_WQB_IN=1 DSV41_GEMM_C8=2 ./test_kargs
+	DSV41_WQB_IN=1 DSV41_GEMM_C8=3 DSV41_KV4=1 DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
+	DSV41_GEMM_C8=1 ./test_kargs
+	DSV41_GEMM_C8=2 ./test_kargs
+	DSV41_GEMM_C8=3 DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_GEMM_MID_MIN=64 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 TEST_WQKV_MIN=32 ./test_kargs
@@ -45,6 +52,8 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	./test_gemm_tdm5_san
 	./index_test
 	./index_validate
+	DSV41_WQB_IN=1 ./index_test
+	DSV41_WQB_IN=1 ./index_validate
 	./index_resume_test
 
 # index3 suites (index_test asserts grid 0 for unbuilt launches)

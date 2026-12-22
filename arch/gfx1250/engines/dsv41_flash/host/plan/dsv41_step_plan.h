@@ -69,7 +69,9 @@ typedef enum {
     K_GEMM_TDM5,      /* 4-wave 32x32 5-stage TDM MXFP8 GEMM (M in 17..96, ks=1, native compact ws) */
     K_GEMM_TDM0,      /* n32k4-scale GEMMs: K_GEMM_TDM0 + row of dsv41_gemm_tdm (M in 17..96, ks=1) */
     K_GEMM_TDM_END = K_GEMM_TDM0 + 8,   /* PL_TDM_ROWS */
-    K_COUNT = K_GEMM_TDM_END
+    K_GEMM_C8 = K_GEMM_TDM_END, /* 8-workgroup cluster 16x32 split-K MXFP8 GEMM (M 2..16, WQKV_A plain f32, WO_A EPI_MXFP8) */
+    K_WQB_IN,         /* k_dsv41_wqb_in: dual_qkv prep + WQ_B + q RoPE/MXFP8 in one launch (M <= 16) */
+    K_COUNT
 } Dsv41Kernel;
 
 typedef enum {
@@ -95,6 +97,8 @@ typedef enum {
     B_ENG_PART, B_ENG_X, B_ENG_KV, B_TAP_X,
     B_DRUN,B_DKEEP,B_DNEXT,B_DDEST,B_DPOS,B_DMAP,B_DPROJ,B_DX,B_DKV,
     B_DROPE,B_DMAIN,B_DDIRECT,B_DNOISE,B_DLOGITS,B_DCONF,B_DTBOX,B_DERR,B_ENG_IDS,B_IDX_MERGE0,B_IDX_MERGE1,B_IDX_CAND,
+    B_GEMM_PART,      /* K_GEMM_C8 partial sums; size 0 (not in the arena) while the opt-in is off */
+    B_QKV_F,          /* WQKV_A output [16][1792] f32 for K_WQB_IN: overwritten, never accumulated, never zeroed */
     B_COUNT
 } Dsv41Buf;
 
@@ -250,6 +254,30 @@ void dsv41_kernels_use_gemm_m16_inreg(int on);
 #define PL_GEMM_K16_LDS     8192u
 void dsv41_kernels_use_gemm_k8_mask(int mask);
 int dsv41_gemm_k8_mask(void);
+/* opt-in (DSV41_GEMM_C8=mask, needs DSV41_GEMM_PLANE=1 and the cluster-packet runtime): at 2 <= M <= 16 bit0 W_WO_A
+ * (EPI_MXFP8, PL_FUSE_EPI only) and bit1 W_WQKV_A (plain f32) run k_dsv41_gemm_mxfp8_c8.bin: one 8-workgroup hardware
+ * cluster per 16x32 tile, workgroup ks = K slice ks. Grid G*N/32*8 workgroups, block 64, LDS 32000, ks = 1. The slices
+ * exchange f32 partials through B_GEMM_PART (PL_GEMM_C8_PART bytes per tile, never cleared). The blob writes NOTHING on
+ * a plain dispatch, a null buffer or another shape, so every other case keeps the kernel it had, and plan_check, the
+ * kernarg builder and engine_init refuse a wrong launch. M = 1 is left out: its x loads would have one tensor row and
+ * one tile row with a zero dim 1 stride, a load descriptor that can hang. Set before engine_init (it sizes the arena) and planning. */
+#define PL_GEMM_C8_BLOCK    64u
+#define PL_GEMM_C8_LDS      32000u
+#define PL_GEMM_C8_CLUSTER  8u
+#define PL_GEMM_C8_PART     16384u     /* [16 rows][8 slices][32 columns] f32 */
+#define PL_GEMM_C8_TILES    64u        /* most tiles of one launch: WO_A 2 x 1024 / 32 (WQKV_A: 56) */
+void dsv41_kernels_use_gemm_c8_mask(int mask);
+int dsv41_gemm_c8_mask(void);
+/* opt-in (DSV41_WQB_IN=1, needs DSV41_GEMM_K8 with bits 2 (W_WQ_B) and 3 (W_WQKV_A)): attention with M <= 16 and
+ * fused epilogues runs k_dsv41_wqb_in.bin instead of K_DUAL_QKV + the W_WQ_B GEMM. W_WQKV_A (K_GEMM_K16, or
+ * K_GEMM_C8 with DSV41_GEMM_C8 bit 1 at M >= 2) then writes B_QKV_F
+ * (outside the zero-between-uses accumulators), so nothing has to be cleared. qr_x is written on index layers only.
+ * Set before dsv41_arena_init: the buffer has size 0 when off. */
+#define PL_WQB_IN_BLOCK     352u
+#define PL_WQB_IN_LDS       21120u
+#define PL_WQB_IN_MAX_M     16u
+void dsv41_kernels_use_wqb_in(int on);
+int dsv41_wqb_in_enabled(void);
 /* opt-in (DSV41_GEMM_TDM5=mask, needs DSV41_GEMM_PLANE=1): 5-stage TDM MXFP8 GEMM for M in 17..96
  * (32x32 tile, 4 waves = 128 thr, LDS 168960, ks=1, native compact ws; zero loader change).
  * bit0 (1) = W_WO_A (EPI_MXFP8, needs PL_FUSE_EPI), bit1 (2) = W_WQKV_A (EPI_NONE), 3 = both.
