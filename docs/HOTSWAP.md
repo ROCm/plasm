@@ -13,8 +13,11 @@ CPU-kernel swap of the RFC are not part of this deliverable.
 > **Verification status.** Everything below is built and tested on a CPU-only machine: unit tests of
 > the core (including several threads inside it at once), the static tools against `llvm-mc`,
 > `llvm-objdump` and `llc` for all eight targets, and the real host code of both runtimes executed
-> against a pessimistic device model. The hardware test is written and builds; it has **not yet been
-> run on an R9700**. See [Running on an R9700](#running-on-an-r9700).
+> against a pessimistic device model. The Linux runtime is also tested on an R9700, with the code in
+> system memory and in CPU-visible VRAM: the hardware test of
+> [Running on an R9700](#running-on-an-r9700), and the same test built with the instruction-cache or
+> the L1 and L2 invalidates taken out of the system-scope acquire, which fails there as it must. The
+> bare-metal runtime has been run against the device model only.
 
 ## The contract
 
@@ -53,7 +56,9 @@ image. Under `HS_POL_REQUIRE_VERIFIED` the core
   digest is not the SHA-256 of exactly these bytes (`HS_E_UNVERIFIED`); it computes the digest
   itself, in assembly (`hs_sha256`);
 - compares the digest again with the copy it installed in GPU-visible memory, so what runs is byte
-  for byte what the gate saw (`HS_E_READBACK` otherwise).
+  for byte what the gate saw (`HS_E_READBACK` otherwise). The installed copy is read back once, through
+  the same mapping it was written through and after the writes were flushed; its digest and its
+  checksum are computed from that one reading, and so is the launch record.
 
 A producer that changes an image and recomputes the CRC therefore gets nowhere: it has no receipt for
 the new bytes. The receipt is trusted because of where it comes from, never because of its content;
@@ -116,12 +121,15 @@ the core has no writable static data, makes no system call and needs no relocati
 
 - **Launch record** (64 bytes): bundle address, generation, RSRC1/2/3, static LDS and the largest a
   launch may ask for, workgroup size, grid rule, barrier class, wave size, kernarg and scratch size.
-  Everything a dispatch needs; it is filled from the installed copy of the image.
+  Everything a dispatch needs; it is filled from the installed copy of the image, as the loader read
+  it back, and lives in host memory: a dispatch never reads the image itself.
 - **Epoch table**: `HS_SLOT_CAP` launch records. The default is **256 slots**; the build refuses
   fewer than 128 and is tested at 512. The engines use up to 86 slots today.
 - **`HSX_ACTIVE`**: the one mutable word of the data plane, a pointer to the published epoch table.
 - Three tables per context: the **golden table** (written by `hs_seal`, never again) and an A/B
-  pair. A commit builds the complete next table in the spare buffer and publishes it.
+  pair. A commit builds the complete next table in the spare buffer and publishes it. The spare is
+  the table that was published before, so one record brings it up to date (`HSX_SPARE_DIFF`); it
+  is copied as a whole only behind `hs_seal`, `hs_rollback_all` and the commit after one.
 - The control plane (slot registry, staging-cell records, counters) is separate and is never read by
   a dispatch.
 
@@ -136,8 +144,8 @@ hs_stage         validate a candidate (with its receipt), copy it into a fresh s
 hs_commit        the swap (below)
 hs_rollback      publish the golden image of one slot again (same sequence as a commit)
 hs_rollback_all  publish the golden table: one store, before anything else; then prove the queue
-                 idle and invalidate the caches (a backend with baked streams re-records them)
-hs_quiesce       prove the queue idle and invalidate the caches (after a rollback whose proof failed)
+                 idle and order the cache invalidate (a backend with baked streams re-records them)
+hs_quiesce       prove the queue idle and order the cache invalidate (after a rollback whose proof failed)
 hs_release       give a staged or retired cell back
 hs_enqueue       dispatch a slot through the published epoch;  hs_sync  wait for the queue
 ```
@@ -146,18 +154,37 @@ hs_enqueue       dispatch a slot through the published epoch;  hs_sync  wait for
 
 0. **close admission**: no dispatch is between its load of `HSX_ACTIVE` and the command ring, and
    none starts until the swap is published.
-1. **flush writes**: host writes to code memory are visible to the GPU (HDP flush). The image
-   itself was already flushed and checked by `hs_stage`.
-2. **drain**: every queued dispatch has retired (backend fence).
+1. **writes flushed**: host writes to code memory are visible to the GPU (HDP flush). There is
+   nothing to do at a commit: `hs_golden` and `hs_stage` flush what they write, before they read
+   it back, and nothing else writes code memory.
+2. **drain**: every queued dispatch has retired. A backend fences and waits, unless a fence that
+   arrived already covers everything it queued: then the queue is proved idle and there is nothing
+   to wait for.
 3. **invalidate**: host-side caches keyed on a code object are dropped.
-4. **flush icache**: system-scope cache invalidate (instruction, L1, L2 and the data caches), fenced.
+4. **flush icache**: a system-scope cache invalidate (instruction, L1, L2 and the data caches) is in
+   effect for everything dispatched from here on. The backend may complete it now, or order it in
+   the queue ahead of the next dispatch: a command queue is executed in order, so the GPU runs the
+   invalidate before it fetches the first instruction of that dispatch.
 5. **build**: spare table := published table with the slot's launch record replaced.
 6. **rebind** (optional): a backend that bakes command streams records new ones for the new table.
+   It reads the table and does not change a launch record; if it fails, nothing is published and
+   that table is discarded as a whole (the next commit copies the published one again).
 7. **publish**: `sfence`, then `xchg [HSX_ACTIVE], spare`, one atomic 64-bit store; reopen admission.
 
 A retired image stays resident until it is released, so switching back to it is a pointer-only
 commit. Staging cells are handed out next-fit, so an address is reused as late as possible; address
 reuse is still safe because of step 4.
+
+**A swap between two batches costs no round trip to the GPU.** On an R9700 a fence is a wake-up of
+the command processor: about 10 us whatever is queued with it, ten times that after a millisecond of
+idling (see [Latency](#latency)). Steps 2 and 4 used to be one fence each. They are none when the
+queue is already proved idle, which is the normal case, and what a caller observes is the same: when
+`hs_commit` returns 0 every dispatch queued before it has retired, the image it replaced is
+releasable, and the next dispatch runs the new image from freshly fetched code. With dispatches
+queued and not yet synced, step 2 is one fence, and those dispatches run the image that was published
+when they were queued. One thing changes: a commit on an idle queue sends nothing to the GPU, so it
+cannot notice a GPU that stopped answering; the next `hs_sync` reports that. `hs_rollback`,
+`hs_rollback_all` and `hs_quiesce` behave the same way.
 
 `hs_stage` refuses, without side effects on the published epoch: a wrong magic, ABI, target, wave
 size or queue kind; inconsistent sizes; a CRC mismatch; a missing or foreign receipt; a header that
@@ -238,10 +265,10 @@ inside the admission gate.
 | Operation | Meaning |
 |---|---|
 | `flush_writes` | host writes to code memory are visible to the GPU (HDP flush where a BAR is involved) |
-| `drain` | everything queued has retired |
+| `drain` | everything queued has retired (no wait when the backend has that proved already) |
 | `invalidate` | drop host-side caches keyed on a code object |
-| `flush_icache` | system-scope instruction/L1/L2 invalidate, completed |
-| `rebind` (optional) | re-record baked command streams for a new epoch table (`hs_commit`: before the publication; `hs_rollback_all`: right after it) |
+| `flush_icache` | system-scope instruction/L1/L2 invalidate that takes effect before any instruction of a later dispatch is fetched: completed, or queued ahead of the next dispatch. Called on a drained queue |
+| `rebind` (optional) | re-record baked command streams for a new epoch table (`hs_commit`: before the publication; `hs_rollback_all`: right after it). The launch records of that table are read-only for the backend |
 | `enqueue` | dispatch one launch record with the LDS size of this launch; < 0: nothing queued |
 | `sync` | kick and wait |
 | `protect` (optional) | set GPU access rights of a region: read + execute, or read + write |
@@ -273,7 +300,7 @@ epoch.
 | Swap that patches live PM4 packets | Epoch tables published by one `xchg` at a drained boundary with admission closed; no queued packet is touched | device model compares every queued packet at execution with what was published |
 | `kfd_enqueue` kept `(descriptor address, LDS)` across `kfd_sync` and reused stale `COMPUTE_PGM_*` | `kfd_sync` and `kfd_pgm_cache_reset` drop the cache; RSRC3 is written with RSRC1/2 on every program change | `rewrite` scenario (the unfixed runtime runs the new code with the old RSRC1 there) |
 | No HDP flush on the gfx1201 Linux runtime | `kfd_hdp_flush` through the KFD MMIO remap page; `hs_stage` flushes and checks the installed copy | `control/no-hdp-flush` must fail |
-| No instruction-cache invalidate after a code change | `kfd_cache_flush` / `amd_hs_flush_icache`: fenced system-scope `ACQUIRE_MEM` before every publication | `control/no-icache-invalidate`, `no-l1-invalidate`, `no-l2-invalidate` must fail |
+| No instruction-cache invalidate after a code change | `kfd_cache_flush_next` / `amd_hs_flush_icache`: a system-scope `ACQUIRE_MEM` in the ring in front of the first dispatch after every publication (`kfd_cache_flush`: the same, fenced, for code rewritten in place) | `control/no-icache-invalidate`, `no-l1-invalidate`, `no-l2-invalidate`, `no-flush-next` must fail |
 | `amdgpu.py` accepted undecodable words (`.long`) on gfx1201, gfx1250 and gfx950 | Fatal on every target; see below | `test_amdgpu_verify.py` |
 | Bare metal: code, weights and scratch in one writable mapping | Code regions are mapped without GPU write permission, data without execute permission; rollback is one store | bare-metal model: GPU cannot write code or execute data |
 
@@ -287,13 +314,28 @@ same access rights, and calls `hs_init`. The buffer is requested without
 refuse such an allocation get a writable one, unless the caller insists (`HS_POL_REQUIRE_CODE_RO`).
 What was obtained is reported: `HSB_CAP_CODE_RO` in the context's capabilities (and `KHO_CODE_RO`),
 `HSB_CAP_HDP` when the flush page is mapped. Placement is system memory (`KHO_GTT`) or CPU-visible
-VRAM (`KHO_VRAM`, only with the HDP flush page mapped). Every operation of the backend but `sync`
-leaves by a jump into the runtime routine, so that routine is entered with the stack the core
-provided; `sync` makes two calls with the stack re-aligned (`kfd_sync`, and `kfd_batch_reset` when
-that failed, see "Lost dispatches" below). The control plane's `drain` is `kfd_sync` alone.
+VRAM (`KHO_VRAM`, only with the HDP flush page mapped). Most operations of the backend leave by a
+jump into the runtime routine, so that routine is entered with the stack the core provided; `sync`
+makes two calls with the stack re-aligned (`kfd_sync`, and `kfd_batch_reset` when that failed, see
+"Lost dispatches" below), `enqueue` one. The control plane's `drain` is `kfd_drain`: `kfd_sync`,
+or nothing at all on a queue that is proved idle. Its `flush_icache` is `kfd_cache_flush_next`.
+
+`flush_writes` flushes the HDP only for a context whose code is in VRAM (the backend context says
+which); writes to system memory do not pass the host data path, and the flush is a register write
+of 0.17 us.
+
+`enqueue` is `kfd_enqueue_pgm` with a program record built from the published launch record: code
+address, RSRC1/2/3 and the static LDS come from host memory, where the core put them when the
+image was staged (from the installed copy). The bundle in GPU-visible memory is not read on the
+dispatch path. For code in VRAM that matters: a load through the BAR mapping is a bus read of
+more than a microsecond, and `kfd_enqueue` makes five of them from the descriptor whenever it
+programs a kernel (12.8 us per batch at 62d4ffc, measured). It also means that what is programmed
+is what the loader verified, whatever the GPU-visible copy holds later.
 
 Changes to the runtime itself (`kfd.asm`), which also benefit the existing engines:
 
+- `kfd_enqueue_pgm` is `kfd_enqueue` with the program state in a caller's record (`KFD_PGM_*`)
+  instead of the kernel descriptor: the same packets, no read of GPU-visible memory.
 - `kfd_enqueue` writes `COMPUTE_PGM_RSRC3` from the descriptor together with `PGM_LO/HI` and
   `RSRC1/2`. Existing kernels keep their value: their descriptors hold `0x10`, which is what the
   runtime used to program once at init.
@@ -324,6 +366,18 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
   queued to be executed. The engines never call it: they stop at the failed `kfd_sync`, as they do
   for a fence timeout. The hot-swap backend calls it in its `sync` operation, after the failed
   `kfd_sync` that the core reports to the dispatch side as `HS_E_DRAIN`.
+- `kfd_drain`: `kfd_sync` for a caller that needs the queue idle and not a fence of its own. When
+  the last fence arrived, nothing was written behind it, no dispatch is counted against the batch, no
+  fence is overdue and no dispatch was lost, it returns at once; in every other state it is
+  `kfd_sync`. A fence that arrived proves every dispatch in front of it finished (it is an
+  end-of-pipe event behind a `CS_PARTIAL_FLUSH`), so there is nothing a second fence could add.
+- `kfd_cache_flush_next`: the system-scope `ACQUIRE_MEM` without a round trip. It is owed to the next
+  dispatch: `kfd_enqueue` writes it in front of that dispatch, behind a `CS_PARTIAL_FLUSH` when
+  dispatches of the same batch are queued before it, and it stays owed while a dispatch is refused.
+  The command processor executes the ring in order, so the invalidate runs after everything queued
+  before it and after every host write that was flushed before the call, and before the first
+  instruction of the next dispatch is fetched. (A batch starts with that acquire anyway. The call
+  states the requirement instead of relying on the convention, and it also holds inside a batch.)
 - `kfd_cache_flush`: system-scope `ACQUIRE_MEM`, fenced. `PM4_GCR_SYS_GFX12` is `0x0001C3F1`: every
   bit the Linux gfx12 driver requests in `gfx_v12_0_emit_mem_sync` (`0xC3B1`: L2 write-back and
   invalidate, metadata write-back and invalidate, L1, vector, scalar and instruction invalidate),
@@ -347,8 +401,11 @@ Changes to the runtime itself (`kfd.asm`), which also benefit the existing engin
 
 The same core is `%include`d into the flat image. The backend writes fresh PM4 for every dispatch
 from the launch record, fences with `RELEASE_MEM`, flushes the HDP after host writes, and uses the
-same system and agent `ACQUIRE_MEM` masks as the Linux runtime. Image `BOOTX64_HOTSWAP.EFI`
-(`-DHOTSWAP_TEST`) runs the end-to-end test after the M2 bring-up.
+same system and agent `ACQUIRE_MEM` masks as the Linux runtime. Its `drain` fences only when
+packets were queued since the last fence, and its `flush_icache` orders the system-scope acquire in
+front of the next dispatch (`hsbm_flush_next`), as on Linux: a swap on an idle queue sends nothing
+to the GPU. Image `BOOTX64_HOTSWAP.EFI` (`-DHOTSWAP_TEST`) runs the end-to-end test after the M2
+bring-up.
 
 - **`protect`** edits the GPU page-table entries of the compute VM (write bit cleared for the code
   regions, execute bit cleared for data) and then invalidates the TLB of the VM with the request the
@@ -451,6 +508,80 @@ candidate rests on the page permissions above and on the dry-run gate of the RFC
 buffers, bounded fence, queue reset), which is future work. A drain that times out makes `hs_commit`
 return `HS_E_DRAIN` with nothing published; recovering the queue is outside this deliverable.
 
+## Latency
+
+Why the swap path looks the way it does. The figures of this section are per-call timings on one
+R9700 (Linux `/dev/kfd`, the queue of `kfd.asm`, one CPU pinned, time-stamp counter; medians unless a
+column says otherwise), taken with timing programs that are not part of the tree. Where a figure is
+compared with the runtime before this change, both ran alternately in one job on the same GPU.
+`kfd_hotswap_test` prints the minimum, average and maximum of its own stage, commit and rollback
+calls. First, raw PM4 on the queue, 1000 samples per row:
+
+| One submission, 20 us of idle time before it | median | min |
+|---|---:|---:|
+| `CS_PARTIAL_FLUSH` + `RELEASE_MEM` (the fence) | 16.3 us | 12.1 us |
+| `RELEASE_MEM` alone, with or without the L2 write-back | 16.4 us | 11.9 us |
+| `ACQUIRE_MEM` (system scope) + `RELEASE_MEM` | 15.1 us | 11.4 us |
+| two complete fences | 16.5 us | 12.1 us |
+| a second fence, submitted while the first is in flight | +0.9 us | |
+
+| Idle time before a fence | median |
+|---|---:|
+| none (submitted the moment the previous one arrived) | 11.0 us |
+| 20 us | 16.2 us |
+| 1 ms | 121 us |
+
+A round trip is a wake-up of the command processor. Its cost does not depend on what is queued,
+only on how long the queue was idle, and work that reaches a processor that is awake is nearly free.
+A control operation is therefore fast exactly when it needs no answer from the GPU, and that is how
+the sequence above is built: the drain is taken from the last fence when that fence already covers
+everything queued, and the cache invalidate travels in the ring in front of the dispatch that needs
+it.
+
+Code in VRAM is written and read back through the PCI BAR, a write-combined mapping:
+
+| Access to CPU-visible VRAM | median |
+|---|---:|
+| one ordinary load, 4 to 64 bytes wide | 1.1 to 1.7 us |
+| 64 bytes with four `movntdqa` loads, many lines in one loop | 0.06 to 0.2 us per line |
+| 64 bytes with four `movntdqa` loads, each line hashed before the next is loaded | 1.5 us per line |
+| 4 KiB written (`rep movsb` / `rep stosd`), with the flush | 0.3 to 0.9 us |
+| 7 lines read, the path used within the last 15 us | 1.4 us |
+| 7 lines read after 20 us or more without an access | 15.2 us |
+| 7 lines read after 1 ms without an access | 23.9 us |
+
+Ordinary loads from such a mapping are bus reads, one after the other. The loader's read-back used
+8-byte loads for the checksum and 4-byte loads for SHA-256: about 160 bus reads for a 400-byte
+image, 250 us. It now fetches the lines of the image in one loop of streaming loads, which overlap
+on the bus, and hashes the copy: 2.3 us for the same image while the path is in use. What remains
+is the path itself: like the command processor it goes to sleep, and the first read after 20 us of
+silence waits about 14 us for it. `hs_stage` in VRAM therefore takes 2.3 us back to back, 8 us
+right behind a dispatch and 17 us from idle (in system memory 0.5 to 0.9 us, whatever came before).
+A 12 KiB image, about the largest a 16 KiB cell takes, is staged in 37 us in VRAM (6.8 ms with
+ordinary loads) and in 12 us in system memory: about 1 ns per byte for the two hash passes, and 1 to
+2 ns per byte more for the read through the BAR. The guard fill is not what costs: 0 or 7.8 KiB of
+fill differ by 0.2 us.
+
+SHA-256 uses the SHA extensions of the processor where it has them (`hs_cpu_features`, asked once
+by `hs_init`) and scalar rounds otherwise; both are tested against a reference.
+
+What a swap costs on the host once no round trip is left: the admission gate (two atomic
+operations to close, two to reopen), one launch record copied into the spare table, the header of
+that table, one `xchg`. On an R9700 host `hs_commit`, `hs_rollback`, `hs_rollback_all` and
+`hs_quiesce` take 30 to 60 ns on an idle queue when one call is timed, in either placement, and 256
+calls in a row average 23 ns for a commit and 12 ns for a quiesce. They took 22 to 31 us with a
+fence each.
+
+The first dispatch after a swap costs what any dispatch of that kernel costs (a 64-thread kernel
+with LDS: 21.3 us the first, 21.2 us the following ones; behind a swap between two resident images
+19.1 and 19.0 us). The wake-up of the command processor is now in that dispatch, where a fenced
+commit paid it once and left the processor awake for the dispatch behind it: the dispatch alone was
+2.8 us shorter then, the commit 30 us longer, and swap plus first result went from 43 us to 19 us
+(in VRAM from 314 us to 26 us for a new image, from 57 us to 17 us between resident ones). With
+dispatches queued a commit is one fence behind them: 30 us where it was 42 us. In VRAM the first
+dispatch of an image that was just written takes 1.0 to 1.5 us more than the following ones, as it
+did before; between resident images there is no such difference.
+
 ## Adding a target
 
 1. The row in `KB_TARGET_TABLE` and in `kbundle.py` already exists for all eight targets; adjust it
@@ -473,7 +604,9 @@ runs are open.
 
 Tools: NASM 3.0 or newer, `llvm-mc` and `llvm-objdump` with AMDGPU support (`LLVM=/opt/rocm/llvm/bin`
 by default), a linker and `readelf` (binutils, or `LD=$(LLVM)/ld.lld READELF=$(LLVM)/llvm-readelf`),
-`python3` 3.10 or newer (standard library only).
+`python3` 3.10 or newer (standard library only). The host needs SSE4.2 and SSE4.1 (`crc32` for the
+image checksum, `movntdqa` for the read-back): `hs_init` returns `HS_E_CPU` on a processor without
+them. The SHA extensions are used when CPUID reports them.
 
 CPU-only (no GPU needed):
 
@@ -522,11 +655,16 @@ without a look at its status, then `kfd_sync`, which must fail; bare metal: the 
 `amd_qwen4.inc` and `amd_m3_forward` of `amd_m3.inc`, assembled from the engine sources into the
 hosted test), a fence that arrives late with dispatches queued behind it, a fence
 that needs wrap padding, a full ring met by the cache flush, a ring too full of timed-out fences
-for one more, a dispatch thread beside a swapping control thread on the real backend,
+for one more, what a swap sends to the GPU (nothing on a queue that is proved idle, for commit,
+rollback, rollback of every slot and quiesce; one fence with dispatches queued, which then run the
+image that was published when they were queued; a queue that stops answering fails a swap in flight
+with nothing published; on both runtimes), code rewritten inside an open batch behind
+`kfd_cache_flush_next`, a dispatch thread beside a swapping control thread on the real backend,
 the entry-alignment check, and negative controls that must fail in the expected way: each cache
-invalidate removed, HDP flush removed, the TLB acknowledge withheld, no memory for a code region (a
-failed run, not a skipped placement), read-only code required where the kernel refuses it, and a
-queue that stops answering (the run ends at the first fence timeout).
+invalidate removed, the ordered acquire of `kfd_cache_flush_next` left out, HDP flush removed, the
+TLB acknowledge withheld, no memory for a code region (a failed run, not a skipped placement),
+read-only code required where the kernel refuses it, and a queue that stops answering (the run ends
+at the first fence timeout).
 
 ### Running on an R9700
 

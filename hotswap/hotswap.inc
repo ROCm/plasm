@@ -337,9 +337,15 @@
                                             ;   completed, or queued ahead of the next dispatch. Called on a drained
                                             ;   queue, after HSB_FLUSH_WRITES, with admission closed.
 %define HSB_REBIND          0x30            ; (rsi=old table, rdx=new table) -> status    optional. Re-record what
-                                            ;   the backend derived from an epoch. The new table is not published
-                                            ;   yet: the backend reads its launch records and does not change
-                                            ;   them. When it fails, that table is discarded as a whole.
+                                            ;   the backend derived from an epoch. The backend reads the launch
+                                            ;   records of the two tables and does not change them. hs_commit
+                                            ;   calls it BEFORE the new table is published: when it fails,
+                                            ;   nothing is published and that table is discarded as a whole.
+                                            ;   hs_rollback_all calls it AFTER the golden table (rdx) was
+                                            ;   published: when it fails, the golden table stays published, and
+                                            ;   the call returns HS_E_REBIND if the drain and the cache
+                                            ;   invalidate behind it completed (HS_E_DRAIN or HS_E_ICACHE if
+                                            ;   one of them failed as well: those come first).
 %define HSB_ENQUEUE         0x38            ; (rsi=&HSE, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier) -> status:
                                             ;   0 queued; < 0 nothing queued (queue full and the GPU does not consume it)
 %define HSB_SYNC            0x40            ; () -> status             kick and wait for everything queued
