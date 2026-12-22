@@ -6,14 +6,19 @@ k_dsp_gqa_splitkv + k_cb_df_gqa_splitkv_merge_fp8, on random rings, through krun
 
   dsp_attn_test.py check --krun KRUN --new DIR --old DIR --work DIR [--run "wrapper .."] [--cases a,b]
   dsp_attn_test.py time  (same)  [--reqs 1,3,6] [--layers 5] [--iters 40]
+  dsp_attn_test.py map --obj dspark/build/dspark_runner.o
 
 check: every case is run with both kernel pairs; prints the error of each against the reference. time: the whole sequence
-(attention + merge) of --layers layers with their own rings, so no ring is still in a cache. DIR holds the .bin images."""
+(attention + merge) of --layers layers with their own rings, so no ring is still in a cache. DIR holds the .bin images.
+map: runs dsp_build_map of the engine's object file on the CPU (no GPU) against build_map below, on random requests."""
 import argparse
+import ctypes
+import mmap
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import numpy as np
 
 W, RSTR = 32768, 32768 * 512
@@ -257,10 +262,70 @@ def time_(a):
               "  us a layer", flush=True)
 
 
+def host_map(obj):
+    """dsp_build_map of the object file as a function (requests, K) -> records, T, workgroups, NW"""
+    tool = lambda *c: subprocess.run(c, capture_output=True, text=True, check=True).stdout
+    sym = {f[2]: int(f[0], 16) for f in (x.split() for x in tool("nm", obj).splitlines()) if len(f) == 3}
+    lo, hi = sym["dsp_build_map"], sym["dsp_build_map_end"]
+    text = tool("objdump", "-r", "-j", ".text", obj)
+    assert not [x for x in re.findall(r"^([0-9a-f]{16}) R_", text, re.M) if lo <= int(x, 16) < hi], "relocations"
+    with tempfile.TemporaryDirectory() as d:
+        tool("objcopy", "-O", "binary", "-j", ".text", obj, f"{d}/t")
+        code = open(f"{d}/t", "rb").read()[lo:hi]
+    # push rdx; call code; pop r8; [r8] = eax, edx, ecx; ret
+    stub = bytes.fromhex("52e80f00000041584189004189500441894808c3").ljust(21, b"\x90")
+    m = mmap.mmap(-1, 1 << 16, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+    m.write(stub + code)
+    f = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(ctypes.addressof(ctypes.c_char.from_buffer(m)))
+
+    def call(reqs):
+        sl = np.array([[r.slot | r.donor << 8, r.prefix] for r in reqs] or [[0, 0]], np.uint32)
+        bp = np.array([[r.end, r.begin] for r in reqs] or [[0, 0]], np.uint32)
+        args = np.zeros(16, np.uint64)
+        args[3], args[4] = sl.ctypes.data, bp.ctypes.data       # CbDsArgs: req_slots, req_base_pos, c_draft
+        args.view(np.uint32)[13] = len(reqs)
+        mp, out = np.full((66, 8), 0x55555555, np.uint32), np.zeros(3, np.uint32)
+        f(args.ctypes.data, mp.ctypes.data, out.ctypes.data)
+        assert (mp[64:] == 0x55555555).all(), "write past the map"
+        return mp[:64], int(out[1]), int(out[0]), int(out[2])
+    call.code = m                                               # f holds only the address
+    return call
+
+
+def map_(a):
+    call, rng = host_map(a.obj), np.random.default_rng(3)
+    sets = [rs for rs, _ in cases().values()]
+    for c in range(1, 65):
+        sets += [[Req(i, 40000 + 1017 * i) for i in range(c)], [Req(i, 10 ** 6 + i, 0, i ^ 1, 10 ** 6 - 7) for i in range(c)]]
+    for _ in range(a.iters * 100):
+        rs = []
+        for _ in range(int(rng.integers(1, 65))):
+            end = int(rng.integers(0, [40, 3000, 33000, 70000, 1 << 20][rng.integers(5)]))
+            beg = int(rng.integers(0, end + 40)) if rng.random() < 0.5 else 0
+            pre = int(rng.integers(0, end + 40)) if rng.random() < 0.5 else 0
+            rs.append(Req(int(rng.integers(64)), end, beg, int(rng.integers(64)), pre))
+        sets.append(rs)
+    most = 0
+    for rs in sets:
+        mp, T, wg, nmax = build_map(rs, a.tmin, a.wmax)
+        hm, ht, hwg, hnw = call(rs)
+        n = 64 if len(rs) > 32 else 32
+        assert (ht, hwg, hnw) == (T, wg, min(8, -(-nmax // 20))), (ht, hwg, hnw, T, wg, nmax)
+        assert (hm[:len(rs), :6] == mp[:len(rs), :6]).all() and (hm[len(rs):n, 0] == 0xFFFFFFFF).all()
+        assert wg <= a.wmax
+        most = max(most, wg)
+        for r, m in zip(rs, hm):                                # the splits of a part cover its tiles, none is empty
+            assert max(0, r.end - W, r.begin) == r.lo or r.lo == r.end
+            for lo, hi, k in ((r.lo, r.b, int(m[1]) & 0xFFFF), (r.b, r.end, int(m[1]) >> 16)):
+                assert (k - 1) * T < tiles(lo, hi) <= k * T, (r.__dict__, k, T)
+    assert call([])[2] == 0 and call([Req(0, 5), Req(1, 0x80000000)])[2] == 0
+    print(f"map: {len(sets)} request sets equal, up to {most} workgroups")
+
+
 ap = argparse.ArgumentParser()
-ap.add_argument("mode", choices=("check", "time"))
-for o in ("krun", "new", "old", "work"):
-    ap.add_argument(f"--{o}", required=True)
+ap.add_argument("mode", choices=("check", "time", "map"))
+for o in ("krun", "new", "old", "work", "obj"):
+    ap.add_argument(f"--{o}", default="")
 ap.add_argument("--run", default="")
 ap.add_argument("--cases", default="")
 ap.add_argument("--fills", default="")
@@ -272,5 +337,9 @@ ap.add_argument("--tmin", type=int, default=8)
 ap.add_argument("--wmax", type=int, default=1024)
 ap.add_argument("--new-only", action="store_true")
 a = ap.parse_args()
-os.makedirs(a.work, exist_ok=True)
-{"check": check, "time": time_}[a.mode](a)
+need = ("obj",) if a.mode == "map" else ("krun", "new", "old", "work")
+if not all(getattr(a, o) for o in need):
+    ap.error(f"{a.mode} needs " + ", ".join(f"--{o}" for o in need))
+if a.work:
+    os.makedirs(a.work, exist_ok=True)
+{"check": check, "time": time_, "map": map_}[a.mode](a)

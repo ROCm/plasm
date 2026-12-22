@@ -51,6 +51,7 @@ extern ergo_shtp_min_m
 extern ergo_attn_verify
 extern ergo_embed_gpu
 extern g_dsp_smd_on
+extern g_dsp_attn2
 extern ergo_blend_f32
 extern ergo_pf_overlap
 extern ergo_pf_split_cap
@@ -166,6 +167,7 @@ s_ar1w_max:     db '--ar1w-max',0
 s_sh_q2:        db '--sh-q2',0
 s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
+s_dsp_attn2:    db '--dsp-attn2',0
 align 8
 int_flag_tbl:
     dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
@@ -187,6 +189,7 @@ int_flag_tbl:
     dq s_shq2_max,   ergo_shq2_max      ; ... in steps of up to this many rows
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
+    dq s_dsp_attn2,  g_dsp_attn2        ; 1: drafter attention by one-wave splits (k_dsp_attn_bf16), 0: k_dsp_gqa_splitkv
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0
 msg_dsp_syn:    db '[ERGO-SERVE] synthetic acceptance (--spec-al): accepted positions emit the drafts',10,0

@@ -1404,14 +1404,15 @@ cb_ks_harvest:
     mov     [r15 + 6], dx
     jmp     .ck_out
 .ck_done:
-    imul    r8d, ebx, 9                         ; the drafter's kernels (DSK_COUNT): 0x8000 + id
+    mov     r8d, ebx                            ; the drafter's kernels: 0x8000 + id
+    imul    r8d, [g_dsp_kern_n]
     xor     edx, edx
 .dk_lp:
     lea     r10d, [r8d + edx]
     cmp     rax, [dsp_kern + r10*8]
     je      .dk_hit
     inc     edx
-    cmp     edx, 9
+    cmp     edx, [g_dsp_kern_n]
     jb      .dk_lp
     jmp     .ck_out
 .dk_hit:
@@ -6581,6 +6582,7 @@ cb_sync_bt_row:
 extern ergo_cb_dspark_step_df
 extern ergo_cb_dspark_capture
 extern dsp_kern
+extern g_dsp_kern_n
 ergo_cb_dflash2_step:
 muse_cb_dflash2_step:
     cmp     dword [ergo_kstamp_dsp], 0
