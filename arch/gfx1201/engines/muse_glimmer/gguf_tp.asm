@@ -680,8 +680,15 @@ upload_rank:
     FIND s_ffn_up, h_fu
     FIND s_ffn_down, h_down
 
-    ; weights + norms + KV in one allocation
+    ; weights + norms + KV in one allocation: an SWA ring per slot on the local
+    ; layers, MG_MAX_SEQ positions per slot on the global ones (every fourth)
+    mov rsi,LAYER_W_BYTES + 2 * MG_MAX_SLOTS * TP_SWA_BYTES
+    mov eax,ebx
+    and eax,3
+    cmp eax,3
+    jne .kv_bytes
     mov rsi,LAYER_W_BYTES + 2 * MG_MAX_SLOTS * TP_FULL_BYTES
+.kv_bytes:
     call alloc_rank_vram
 
     ; attn_qkvg: Q rows of this rank's heads, its KV head's K and V rows, Gate rows

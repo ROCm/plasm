@@ -64,6 +64,7 @@ extern tp_sample
 extern splitmix64_mix
 extern samp_vals
 extern samp_ids
+extern tp_samp_max
 
 section .rodata
 rel_gguf:       db 'muse-glimmer-1.5-30b/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf',0
@@ -164,7 +165,7 @@ fw_lm_n:        resd 1
 fw_pf_rows:     resd 1          ; leading prompt rows of the next forward (cooperative attention)
 fw_pf_nseg:     resd 1          ; > 0: they form that many segments (one request each)
 fw_pf_end:      resd MG_MAX_SLOTS ; end row of each segment
-fw_nll:         resd 1          ; --tf: per-rank log-sum-exp + forced logit of the LM rows
+fw_nll:         resd 1          ; --tf: LM rows [0, fw_nll) get the per-rank log-sum-exp + forced logit
 fw_count:       resd 1
 cli_check:      resd 1
 cli_gemm:       resd 1          ; B <= 16 kernel choice: bit 0 qkvg, 1 o, 3 down -> k_q4k_wmma_sk; bit 2 gu -> fused pf_gu
@@ -799,7 +800,8 @@ emit_lm_sample:
     ret
 
 ; samp_merge_row(edi = row, rsi = params: f32 temp, top_p, u32 top_k, f32 min_p,
-; u64 rng) -> eax: merge the ranks' candidates of the row (global ids) and draw
+; u64 rng) -> eax: merge the ranks' candidates of the row (global ids, at most
+; SAMP_MAX_CAND per rank and TP_SAMP_MAX in total) and draw
 samp_merge_row:
     push rbx
     push rbp
@@ -838,6 +840,8 @@ samp_merge_row:
     xor r8d,r8d
 .cp:
     cmp r8d,ecx
+    jae .next
+    cmp ebp,[tp_samp_max]       ; samp_vals / samp_ids are full (TP_SAMP_MAX entries)
     jae .next
     mov eax,[r10+r8*4]
     mov r9,samp_vals
@@ -913,8 +917,8 @@ emit_lm_multi:
     ENQ k_topk2, 256, 10240
     cmp dword [fw_nll],0
     je .no_nll
-    ; per row: log-sum-exp over this rank's vocab rows and the logit of the
-    ; forced token (local index, 0 when another rank owns it)
+    ; rows [0, fw_nll): log-sum-exp over this rank's vocab rows and the logit of
+    ; the forced token (local index, 0 when another rank owns it)
     mov r13,[r12+TPRank.act]
     KA
     lea rax,[r13+TA_FFN_GU]
@@ -931,15 +935,17 @@ emit_lm_multi:
     shl eax,6
     mov [r9+0x18],eax
     mov dword [r9+0x1C],0
-    mov ecx,[fw_lm_n]
-    shl ecx,8
+    mov ecx,[fw_nll]
+    shl ecx,8                   ; one 256-thread WG per row
     ENQ k_row_nll, 256, 1040
 .no_nll:
     ret
 
 ; tp_ar_bases(edi = B, esi = AR calls per row) -> rax = GPU-visible u32[B]
 ; call bases for the next batch (double-buffered; each buffer is consumed by a
-; synchronized batch before it is rewritten)
+; synchronized batch before it is rewritten). A row's counter wraps at
+; 0xC0000000 = 3 * 2^30: the kernel's slot (call % 3) stays continuous across
+; the wrap, and base + call offset (< TP_AR_PER_FWD) never overflows u32.
 tp_ar_bases:
     mov rax,[g_sh]
     mov ecx,[fw_parity]
@@ -952,6 +958,10 @@ tp_ar_bases:
     mov eax,[rdx+rcx*4]
     mov [r8+rcx*4],eax
     add eax,esi
+    cmp eax,0xC0000000
+    jb .keep
+    sub eax,0xC0000000
+.keep:
     mov [rdx+rcx*4],eax
     inc ecx
     cmp ecx,edi
@@ -1999,20 +2009,29 @@ run_cli:
     ret
 
 
-    ; Teacher forcing (--tf N): the forced ids run through 16-row multi-row
-    ; forwards; per row "F:<argmax>:<top1 logit>:<top2 logit>" (hex), as the
-    ; single-GPU CLI prints. Row i predicts the token after forced id i; the first
-    ; line is the prefill argmax. (Part of run_cli: same stack frame and registers.)
+    ; Teacher forcing (--tf N): the forced ids run through multi-row forwards in
+    ; blocks of 16 rows (the last block holds the N % 16 remainder); per row
+    ; "F:<argmax>:<top1 logit>:<top2 logit>" (hex), as the single-GPU CLI prints,
+    ; then per rank ":<lse>:<logit of the next forced id>". Row i predicts the
+    ; token after forced id i; the first line is the prefill argmax. The last
+    ; forced id has no next id: its row ends after the top-2 logit, like the first
+    ; line. (Part of run_cli: same stack frame and registers.)
 run_cli_tf:
     mov edi,r14d
     xor esi,esi
     xor edx,edx
     call tf_line
-    xor r15d,r15d
+    xor r15d,r15d               ; forced ids consumed
 .tf_lp:
-    lea eax,[r15+16]
-    cmp eax,[cli_tf_n]
-    ja run_cli.ret
+    mov r12d,[cli_tf_n]
+    sub r12d,r15d               ; forced ids left
+    jbe run_cli.ret
+    lea r14d,[r12-1]            ; r14d = rows with a next forced id (all but the last forced id)
+    cmp r12d,16
+    jbe .tf_rows
+    mov r12d,16                 ; r12d = B = min(16, left)
+    mov r14d,16
+.tf_rows:
     mov rbp,[g_sh]
     xor ecx,ecx
 .tf_fill:
@@ -2024,10 +2043,12 @@ run_cli_tf:
     mov eax,[rax+rdx*4]
     mov [rbp+SH_TOK_IDS+rcx*4],eax
     inc ecx
-    cmp ecx,16
+    cmp ecx,r12d
     jb .tf_fill
-    ; forced next ids as per-rank local targets for k_row_nll
+    ; forced next ids of rows [0, r14d) as per-rank local targets for k_row_nll
     xor ecx,ecx
+    test r14d,r14d
+    jz .tf_fwd                  ; 1-row last block: no next forced id
 .tf_tgt:
     lea edx,[rbx+r15+1]
     add edx,ecx
@@ -2053,10 +2074,13 @@ run_cli_tf:
     cmp r10d,TP_N
     jb .tf_rk
     inc ecx
-    cmp ecx,16
+    cmp ecx,r14d
     jb .tf_tgt
-    mov dword [fw_nll],1
-    mov edi,16
+.tf_fwd:
+    ; B = 1..16 rows through the multi-row LM head (mode 2: logits + top-16 on
+    ; every row, also for B = 1), k_row_nll on the rows with a target
+    mov [fw_nll],r14d
+    mov edi,r12d
     mov esi,2
     xor edx,edx
     call tp_forward
@@ -2070,16 +2094,14 @@ run_cli_tf:
     lea rax,[out_v2]
     mov edx,[rax+r13*4]
     call tf_line_nn
+    cmp r13d,r14d
+    jae .tf_pr_nl               ; last forced id: no NLL fields
     ; per rank ":<lse>:<logit>" (logit 0xffffffff where the rank does not own the id)
-    lea edx,[rbx+r15+1]
-    add edx,r13d
-    lea rax,[prompt_ids]
-    mov r14d,[rax+rdx*4]        ; forced id (r14 is free in tf mode)
-    xor r12d,r12d
+    xor ebp,ebp
 .tf_rp:
     lea rdi,[m_colon]
     call kfd_print_str
-    mov eax,r12d
+    mov eax,ebp
     shl eax,13
     mov rcx,[g_sh]
     lea rcx,[rcx+SH_TOPK+0x1800+rax]
@@ -2087,32 +2109,36 @@ run_cli_tf:
     call kfd_print_hex64
     lea rdi,[m_colon]
     call kfd_print_str
-    imul rax,r12,TPRank_size
+    imul rax,rbp,TPRank_size
     lea r8,[tp_ranks]
     add r8,rax
-    mov eax,r14d
+    lea edx,[rbx+r15+1]
+    add edx,r13d
+    lea rax,[prompt_ids]
+    mov eax,[rax+rdx*4]         ; next forced id
     sub eax,[r8+TPRank.lm_first]
     mov ecx,[r8+TPRank.lm_groups]
     shl ecx,6
     mov edi,0xFFFFFFFF
     cmp eax,ecx
     jae .tf_nown
-    mov eax,r12d
+    mov eax,ebp
     shl eax,13
     mov rcx,[g_sh]
     lea rcx,[rcx+SH_TOPK+0x1800+rax]
     mov edi,[rcx+r13*8+4]
 .tf_nown:
     call kfd_print_hex64
-    inc r12d
-    cmp r12d,TP_N
+    inc ebp
+    cmp ebp,TP_N
     jb .tf_rp
+.tf_pr_nl:
     lea rdi,[m_nl]
     call kfd_print_str
     inc r13d
-    cmp r13d,16
+    cmp r13d,r12d
     jb .tf_pr
-    add r15d,16
+    add r15d,r12d
     jmp .tf_lp
 
 ; tf_line(edi = id, esi = top1 bits, edx = top2 bits); tf_line_nn: no newline
@@ -2516,6 +2542,7 @@ _start:
 %else
     mov edi,r12d
     sub edi,[cli_tf_n]
+    jbe .e_ids                  ; --tf N needs at least one prompt id before the forced ids
     mov esi,[cli_max_new]
     call run_cli
 %endif

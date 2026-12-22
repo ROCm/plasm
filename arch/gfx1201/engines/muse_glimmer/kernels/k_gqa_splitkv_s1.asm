@@ -19,7 +19,7 @@
 ;   +0x30: u32 B
 ;   +0x34: u32 log2_splits  (1, 2, 3, or 4 -> n_splits = 2, 4, 8, or 16)
 ;   +0x38: u64 ml_part      (float2[n_splits, B, 32], split_stride = B * 256 B)
-;   TP builds: +0x40 u32 flags (bit 0: no cooperative 8-row blocks: every row takes
+;   TP builds (68B): +0x40 u32 flags (bit 0: no cooperative 8-row blocks: every row takes
 ;   the per-row path). With 64 splits a per-row split covers max(4, ceil(n_tiles/64))
 ;   tiles of that row, so its result does not depend on the other rows.
 ; Launch: block_x = 256, grid_x = ((B + 7) >> 3) * 2 * (1 << log2_splits) * 256,
@@ -182,7 +182,11 @@ bits 64
     R4_S_MOV_B32         30, R_IMM(0)
 %endmacro
 
+%ifdef MG_TP
+RDNA4_KERNEL_DESC 256, 68, 16384, 128, 0, 0x80      ; + u32 flags at +0x40
+%else
 RDNA4_KERNEL_DESC 256, 64, 16384, 128, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid

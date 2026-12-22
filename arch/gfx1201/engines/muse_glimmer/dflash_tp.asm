@@ -926,10 +926,16 @@ dflash_draft_block:
     mov eax,DF_N_DRAFT * 256
     DENQ dk_topk_s2, eax, 256, 10240
 
-    call kfd_mgpu_kick_all
     inc dword [dft_rank]
     cmp dword [dft_rank],TP_N
     jb .draft_rank
+    ; This kick is redundant: kfd_mgpu_sync_all kicks every queue itself. It
+    ; does not start the ranks together either: kfd_mgpu_enqueue kicks a queue
+    ; on its own as it fills (at 16 queued dispatches and at every multiple of
+    ; 64), so a rank enqueued earlier can already be running; it then waits at
+    ; its first all-reduce, within the kernel's timeout, for the peers
+    ; enqueued after it.
+    call kfd_mgpu_kick_all
     call kfd_mgpu_sync_all
     test rax,rax
     js dft_fatal

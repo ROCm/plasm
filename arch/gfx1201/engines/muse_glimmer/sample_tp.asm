@@ -5,10 +5,12 @@
 ; merged per-rank k_logit_sample candidates.
 ;
 ;   tp_sample(edi = count, rsi = params, edx = argmax id) -> eax = token
-;     candidates in samp_vals / samp_ids [0 .. count-1] (count <= 2048);
+;     candidates in samp_vals / samp_ids [0 .. count-1] (count <= TP_SAMP_MAX);
 ;     params: f32 temp, f32 top_p, u32 top_k, f32 min_p, u64 rng_state.
 ;     They are sorted (value descending, id ascending), cut to SAMP_MAX_CAND,
 ;     then sampled exactly as cb_sample_row.
+;   tp_samp_max: u32 TP_SAMP_MAX, the capacity of samp_vals / samp_ids (the
+;     merge in main_tp.asm stops there)
 ;   splitmix64_mix(rdi) -> rax (seeding: state = mix(seed ^ 0x9E3779B97F4A7C15))
 ; ============================================================================
 bits 64
@@ -16,12 +18,13 @@ default rel
 %include "kfd_consts.inc"
 %include "muse_glimmer_consts.inc"
 
-%define TP_SAMP_MAX     2048
+%define TP_SAMP_MAX     (8 * SAMP_MAX_CAND)         ; SAMP_MAX_CAND per rank, up to 8 ranks
 
 global tp_sample
 global splitmix64_mix
 global samp_vals
 global samp_ids
+global tp_samp_max
 
 section .rodata
 align 8
@@ -39,6 +42,7 @@ samp_c7:        dq 0x3F2A01A01A01A01A       ; 1/5040
 samp_inv_2p53:  dq 0x3CA0000000000000       ; 2^-53
 samp_one_f32:   dd 0x3F800000               ; 1.0f
 samp_zero_f32:  dd 0x00000000               ; 0.0f
+tp_samp_max:    dd TP_SAMP_MAX              ; entries of samp_vals / samp_ids
 
 section .bss
 alignb 16
@@ -129,7 +133,7 @@ tp_sample:
     cmp dword [r12 + 8],1
     je .ret_argmax_rng
     ; Shell sort descending by samp_vals (f32), tie-break ascending by samp_ids (u32)
-    mov ebx,1024
+    mov ebx,TP_SAMP_MAX / 2
 .sh_gap:
     cmp ebx,r15d
     jae .sh_next_gap

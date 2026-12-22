@@ -65,6 +65,12 @@
 %define SH_SLOT_ROW     (3 * TP_N * MG_D_MODEL * 4) ; one row's three-slot ring
 %define SH_BYTES        (SH_SLOTS + TP_BMAX * SH_SLOT_ROW)
 
+; A forward has up to DF_B verify rows or MG_MAX_SLOTS decode rows. Two buffers
+; hold 32 of them: TA_ATT_O (64 splits of 16 KiB per row) and g_samp.
+%if DF_B > 32 || MG_MAX_SLOTS > 32
+%fatal "muse_tp.inc: DF_B and MG_MAX_SLOTS must be <= 32 (TA_ATT_O and g_samp hold 32 rows)"
+%endif
+
 struc TPRank
     .idx:           resd 1
     .lm_first:      resd 1          ; first vocab row
