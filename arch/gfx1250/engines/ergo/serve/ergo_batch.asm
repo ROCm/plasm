@@ -333,9 +333,9 @@ default rel
 %define CK_LM_DENSE             (CK_REQUIRED + 1)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
 %define CK_COUNT                (CK_REQUIRED + 2)
 %define LM_M48_ROWS             48
-%define LM_M48_BLOCK            32
-%define LM_M48_GRID             (1024 * LM_M48_BLOCK)
-%define LM_M48_LDS              80640
+%define LM_M48_BLOCK            64
+%define LM_M48_GRID             (512 * LM_M48_BLOCK)
+%define LM_M48_LDS              126720
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112

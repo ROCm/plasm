@@ -65,7 +65,7 @@ class LmHead(Bench):
         return (self.current if m <= 16 else self.m48 if m <= 48 else self.dense)(m, x, y)
 
     def m48(self, m, x="x", y="y"):
-        return [f"kernel {self.a.m48 or self.a.build + '/k_cb_lmhead_m48_ergo.bin'}", "block 32", "grid 1024",
+        return [f"kernel {self.a.m48 or self.a.build + '/k_cb_lmhead_m48_ergo.bin'}", "block 64", "grid 512",
                 f"lds {self.a.m48_lds}", "kargs 32", f"arg 0 ptr {y}", f"arg 8 ptr {x}", "arg 16 ptr w", f"arg 24 u32 {m}"]
 
     def dense(self, m, x="x", y="y"):
@@ -216,9 +216,10 @@ def main():
     ap.add_argument("--launch", default="")
     ap.add_argument("--rows", default="1,6,16,17,18,31,32,33,36,42,47,48,49,60,64,65,84,98,120,127,128,129,192,256")
     ap.add_argument("--m48", default="", help="another build of k_cb_lmhead_m48_ergo")
-    ap.add_argument("--m48-lds", type=int, default=80640)
+    ap.add_argument("--m48-lds", type=int, default=126720)
     ap.add_argument("--first", action="store_true", help="the first row count only")
     ap.add_argument("--norm", action="store_true", help="norms only")
+    ap.add_argument("--lm", action="store_true", help="LM heads only")
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--time-only", action="store_true")
     a = ap.parse_args()
@@ -226,7 +227,7 @@ def main():
     norms = [(1, 1)] + [(c, 1 + (c + 4) % 8) for c in range(1, 33)] + [(6, 6), (14, 6), (33, 3), (64, 7), (64, 8)]
     if a.time_only:
         return timing(a)
-    bad = test_norm(a, norms[:1] if a.first else norms)
+    bad = 0 if a.lm else test_norm(a, norms[:1] if a.first else norms)
     if not a.norm:
         bad += test_gemm(a, ms[:1] if a.first else ms)
     if a.time and not bad:

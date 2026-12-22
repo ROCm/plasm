@@ -14,7 +14,7 @@
 /* CbGpuWs (ergo_batch.asm): qwords a GPU and the fields the function reads */
 enum { WS_Q = 28, WS_KERNARGS = 23, WS_PART = 25, WS_DONE = 26, GPUS = 4 };
 /* launch of k_cb_lmhead_m48_ergo */
-enum { M48_BLOCK = 32, M48_GRID = 1024 * 32, M48_LDS = 80640 };
+enum { M48_BLOCK = 64, M48_GRID = 512 * 64, M48_LDS = 126720 };
 typedef struct { int g; uint64_t kern; uint32_t grid, block, lds; uint8_t ka[96]; } Disp;
 
 extern void cb_disp_gemm_bf16_opt(int g, void *C, const void *A, const void *B, uint32_t M, uint32_t N, uint64_t K, uint64_t bf16);
