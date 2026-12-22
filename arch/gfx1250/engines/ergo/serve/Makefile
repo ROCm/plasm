@@ -139,7 +139,7 @@ WO_PUSH_SRC := \
 	k_cb_dense_wo_e0_m32_n128_k64_b6_w4_s2_wn2_ergo \
 	k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo \
 	k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo
-AR_PUSH_KERNELS := $(patsubst %,%_push,$(WO_PUSH_SRC)) k_cb_scat_ar1p_tail_tp4_ergo
+AR_PUSH_KERNELS := $(patsubst %,%_push,$(WO_PUSH_SRC)) k_cb_scat_ar1p_tail_tp4_ergo k_cb_ar1p_norm_tp4_ergo
 ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL) $(LM_M96_KERNEL) $(AR_PUSH_KERNELS)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
 REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS) k_cb_moe_bucket_m64_ergo $(AR_NORM_KERNEL) $(AR_PUSH_KERNELS))
@@ -211,6 +211,8 @@ $(patsubst %,$(BUILD)/%_push.bin,$(WO_PUSH_SRC)): $(BUILD)/%_push.bin: kernels/%
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -p kernels/k_cb_dense_push.inc $< -o $@
 $(BUILD)/k_cb_scat_ar1p_tail_tp4_ergo.bin: kernels/k_cb_ar1p_tail_tp4_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DSCAT $< -o $@
+$(BUILD)/k_cb_ar1p_norm_tp4_ergo.bin: kernels/k_cb_ar1p_tail_tp4_ergo.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DAR_NORM $< -o $@
 
 check-kernels:
 	@missing=0; for b in $(REQUIRED_BINS); do \

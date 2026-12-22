@@ -363,8 +363,9 @@ default rel
 %define CK_ROUTER_FUSED         69  ; kernels/k_cb_router_fused_ergo (router GEMM + top-8 + 16-row buckets, small steps)
 %define CK_AR1P_TAIL            70  ; kernels/k_cb_ar1p_tail_tp4_ergo (one-hop AR + tail of partials the producer pushed)
 %define CK_SCAT_AR1P            71  ; the same source with SCAT (expert scatter, push, AR and tail in one dispatch)
-%define CK_DGP_BASE             72  ; 72..75: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
-%define CK_DG_BASE              76  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_AR1P_NORM            72  ; the same source with AR_NORM (one-hop AR + output RMSNorm -> f32 of pushed partials: the shared expert)
+%define CK_DGP_BASE             73  ; 73..76: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
+%define CK_DG_BASE              77  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_QKV_FUSED            (CK_DG_BASE + CK_DG_N)  ; kernels/k_cb_qkv_fused_rNN_ergo (QKV GEMM + norm + RoPE + KV write),
 %define CK_QKV_FUSED_N          14                      ;   NN = ceil(M / 16) = 1..14
@@ -607,10 +608,11 @@ kn_68: db 'ergo_moe_dn_m64_n256_k256_df.bin',0
 kn_69: db 'k_cb_router_fused_ergo.bin',0
 kn_70: db 'k_cb_ar1p_tail_tp4_ergo.bin',0
 kn_71: db 'k_cb_scat_ar1p_tail_tp4_ergo.bin',0
-kn_72: db 'k_cb_dense_wo_e0_m16_n128_k64_b4_w4_s4_wn2_ergo_push.bin',0     ; CK_DG_6
-kn_73: db 'k_cb_dense_wo_e0_m32_n128_k64_b6_w4_s2_wn2_ergo_push.bin',0     ; CK_DG_7
-kn_74: db 'k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo_push.bin',0      ; CK_DG_8
-kn_75: db 'k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo_push.bin',0         ; CK_DG_9
+kn_72: db 'k_cb_ar1p_norm_tp4_ergo.bin',0
+kn_73: db 'k_cb_dense_wo_e0_m16_n128_k64_b4_w4_s4_wn2_ergo_push.bin',0     ; CK_DG_6
+kn_74: db 'k_cb_dense_wo_e0_m32_n128_k64_b6_w4_s2_wn2_ergo_push.bin',0     ; CK_DG_7
+kn_75: db 'k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo_push.bin',0      ; CK_DG_8
+kn_76: db 'k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo_push.bin',0         ; CK_DG_9
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 %assign qf_i 1
 %rep CK_QKV_FUSED_N
@@ -638,7 +640,7 @@ cb_kname_tbl:
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
-    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68, kn_69, kn_70, kn_71, kn_72, kn_73, kn_74, kn_75
+    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68, kn_69, kn_70, kn_71, kn_72, kn_73, kn_74, kn_75, kn_76
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %assign qf_i 1
 %rep CK_QKV_FUSED_N
@@ -729,13 +731,16 @@ ergo_ar_push_attn:  dd 0                ; steps of up to this many rows (at most
                                         ;    CK_AR1P_TAIL without a barrier
 ergo_ar_push_ffn:   dd 0                ; small steps (cb_sm_ov_now) of up to this many rows: CK_SCAT_AR1P in place of the expert
                                         ;    scatter and the FFN all-reduce + tail
+ergo_ar_push_sh:    dd 0                ; small steps (cb_sm_ov_now) of up to this many rows (at most 256): the shared expert's down
+                                        ;    projection through a CK_DGP_BASE image, then CK_AR1P_NORM without a barrier
 cb_ar_pa_now:       dd 0                ; this step's attention takes that path
+cb_ar_ps_now:       dd 0                ; ... its shared experts
 cb_ar_pf_now:       dd 0                ; ... its routed FFN layers
 cb_dg_push:         dd 0                ; cb_disp_dense, site WO: the output goes into the AG inboxes (slot cb_apa_slot)
-cb_apa_slot:        dd 0                ; AG inbox slot of the attention push
+cb_apa_slot:        dd 0                ; AG inbox slot of the attention push and of the shared expert's (never both in flight)
 cb_apf_slot:        dd 0                ; ... of the FFN push
 cb_apf_shift:       dd 0                ; log2 of the expert tiles' rows (CK_SCAT_AR1P)
-global ergo_ar_push_attn, ergo_ar_push_ffn
+global ergo_ar_push_attn, ergo_ar_push_ffn, ergo_ar_push_sh
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
@@ -3224,7 +3229,7 @@ cb_disp_ar_tail:
     pop     rbx
     ret
 
-; cb_disp_ar1p(edi = g, esi = CK_AR1P_TAIL | CK_SCAT_AR1P, edx = M, ecx = AG inbox slot, r9 = CbAt* (.in, .rs, .ag, .epoch
+; cb_disp_ar1p(edi = g, esi = CK_AR1P_TAIL | CK_AR1P_NORM | CK_SCAT_AR1P, edx = M, ecx = AG inbox slot, r9 = CbAt* (.in, .rs, .ag, .epoch
 ; unused); CK_SCAT_AR1P also: rbp = CbGpuWs*, r8 = ErgoLayer*, [cb_apf_shift])
 ; CK_AR1P_TAIL has no barrier bit: it starts beside the push build of o_proj in front of it and waits for the partials.
 ; CK_SCAT_AR1P is its own producer and has one. Slots: see the header of k_cb_ar1p_tail_tp4_ergo.asm. It asks that a
@@ -3243,8 +3248,8 @@ cb_disp_ar1p:
     mov     r12d, edx
     mov     r14d, ecx
     mov     r15, r8
-    cmp     r13d, CK_AR1P_TAIL
-    jne     .ka
+    cmp     r13d, CK_SCAT_AR1P
+    je      .ka
     call    cb_ka_align128          ; no acquire fence: nothing else may be written on the kernarg's 128 B lines
 .ka:
     mov     edi, ebx
@@ -3275,8 +3280,8 @@ cb_disp_ar1p:
     mov     r14, rax
     shl     r12d, 10                        ; one 1,024-thread workgroup a row
     mov     r9d, 512
-    cmp     r13d, CK_AR1P_TAIL
-    je      .kern
+    cmp     r13d, CK_SCAT_AR1P
+    jne     .kern
     mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
     mov     [rax + 0xB0], rdx               ; BF16 tile rows
     mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
@@ -3303,8 +3308,8 @@ cb_disp_ar1p:
     mov     r8d, 1024
     mov     r9d, r15d
     mov     edi, ebx
-    cmp     r13d, CK_AR1P_TAIL
-    je      .nobar
+    cmp     r13d, CK_SCAT_AR1P
+    jne     .nobar
     call    kfd_mgpu_enqueue
     jmp     .ret
 .nobar:
@@ -4551,11 +4556,20 @@ cb_shq2_start:
     ret
 
 ; Pieces of the small-step MoE layer (ergo_cb_forward: ebx = g, rbp = CbGpuWs*, [rsp + 8] = M, [rsp + 24] = ErgoLayer*)
-; Shared down without a barrier -> rows M..2M-1 of the all-reduce input
+; Shared down without a barrier -> rows M..2M-1 of the all-reduce input, or (cb_ar_ps_now) the AG inboxes of all GPUs
 %macro CB_SH_DN_BESIDE 0
     KSTAG   PH_SH_DN
     mov     dword [cb_dg_nobar], 1
     mov     dword [cb_dg_alt], 1
+    mov     ecx, [cb_ar_ps_now]
+    mov     [cb_dg_push], ecx
+    test    ecx, ecx
+    jz      %%slot_ok
+    test    ebx, ebx
+    jnz     %%slot_ok
+    call    cb_next_ag_slot         ; same slot on every GPU
+    mov     [cb_apa_slot], eax
+%%slot_ok:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn]
     mov     r11, [cb_p2p_a + rbx*8]
@@ -4566,12 +4580,16 @@ cb_shq2_start:
     CB_DENSE DG_SHDN, ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax
     mov     dword [cb_dg_nobar], 0
     mov     dword [cb_dg_alt], 0
+    mov     dword [cb_dg_push], 0
 %endmacro
-; All-reduce of those rows + the shared expert's output RMSNorm -> sh_f32 (the FFN tail adds it), with a barrier
+; All-reduce of those rows + the shared expert's output RMSNorm -> sh_f32 (the FFN tail adds it): with a barrier, or without
+; one right behind the pushing down projection (cb_ar_ps_now)
 %macro CB_SH_AR_NORM 0
     KSTAG   PH_AR_SH
     test    ebx, ebx
     jnz     %%slot_ok
+    cmp     dword [cb_ar_ps_now], 0
+    jne     %%slot_ok
     call    cb_ar_begin             ; same inbox slots on every GPU
 %%slot_ok:
     mov     r8, [rsp + 24]
@@ -4584,15 +4602,28 @@ cb_shq2_start:
     mov     rdx, [r8 + ErgoLayer.shared_out_norm]
     mov     [cb_at + CbAt.pw], rdx
     mov     edi, ebx
-    mov     esi, CK_AR2_NORM
     mov     edx, [rsp + 8]
+    cmp     dword [cb_ar_ps_now], 0
+    jne     %%pushed
+    mov     esi, CK_AR2_NORM
     call    cb_disp_ar_tail
+    jmp     %%done
+%%pushed:
+    mov     esi, CK_AR1P_NORM
+    mov     ecx, [cb_apa_slot]
+    lea     r9, [cb_at]
+    call    cb_disp_ar1p
+%%done:
 %endmacro
 ; eax = 1 when the expert down runs beside that all-reduce (fused router)
 %macro CB_RF_DN_BESIDE 0
+    xor     eax, eax
+    cmp     [cb_ar_ps_now], eax         ; (then no barrier separates it from the up pass)
+    jne     %%ret
     mov     eax, [cb_rf_now]
     and     eax, [cb_sm_ov_now]
     and     eax, [cb_ar_tail_now]
+%%ret:
 %endmacro
 
 ; ============================================================================
@@ -4662,6 +4693,7 @@ muse_cb_forward_816b:
     xor     ecx, ecx                ; pushed partials: part of the fused path, and not with the fault injection (it withholds
     mov     [cb_ar_pa_now], ecx     ; the tail of rank 3 only)
     mov     [cb_ar_pf_now], ecx
+    mov     [cb_ar_ps_now], ecx
     test    edx, edx
     jz      .push_set
     cmp     dword [ergo_fault_lamp_skip], 0
@@ -4680,6 +4712,20 @@ muse_cb_forward_816b:
     ja      .push_set
     mov     dword [cb_ar_pf_now], 1
 .push_set:
+    cmp     dword [cb_sm_ov_now], 0
+    je      .ps_set
+    test    edx, edx
+    jz      .ps_set
+    cmp     dword [ergo_fault_lamp_skip], 0
+    jne     .ps_set
+    cmp     dword [ergo_dense_gl], 0
+    je      .ps_set
+    cmp     eax, 256                ; CK_DG_6..9 again
+    ja      .ps_set
+    cmp     eax, [ergo_ar_push_sh]
+    ja      .ps_set
+    mov     dword [cb_ar_ps_now], 1
+.ps_set:
     mov     ecx, [r12 + CbFwdArgs.n_tiles]
     test    ecx, ecx
     jle     .err_inval
@@ -6044,6 +6090,9 @@ muse_cb_forward_816b:
     cmp     dword [cb_sm_ov_now], 0
     je      .ov_dn_done
     CB_SH_DN_BESIDE                 ; small step: shared down beside the top-8
+    cmp     dword [cb_ar_ps_now], 0
+    je      .ov_dn_done
+    CB_SH_AR_NORM
 .ov_dn_done:
 
 %ifdef ERGO_MOE_TEP4
@@ -6091,6 +6140,8 @@ muse_cb_forward_816b:
     je      .sh_ar_done
     cmp     dword [cb_ar_tail_now], 0
     je      .sh_ar_done
+    cmp     dword [cb_ar_ps_now], 0
+    jne     .sh_ar_done
     CB_SH_AR_NORM                   ; the expert up GEMM starts beside it (no barrier)
 .sh_ar_done:
 .rf_tiles:
@@ -6165,6 +6216,8 @@ muse_cb_forward_816b:
     mov     r9d, r13d
     cmp     dword [cb_rf_now], 0
     jne     .t4_up_bar              ; behind the fused router
+    cmp     dword [cb_ar_ps_now], 0
+    jne     .t4_up_bar              ; behind the bucket pass
     mov     eax, [cb_sm_ov_now]
     and     eax, [cb_ar_tail_now]
     jnz     .t4_up_nb
@@ -6181,7 +6234,7 @@ muse_cb_forward_816b:
     CB_SH_DN_BESIDE                 ; beside the expert up
     cmp     dword [cb_ar_tail_now], 0
     je      .rf_sh_tag
-    CB_SH_AR_NORM                   ; its barrier waits for both; the expert down starts beside it
+    CB_SH_AR_NORM                   ; its barrier waits for both (cb_ar_ps_now: none); the expert down starts beside it
 .rf_sh_tag:
     KSTAG   PH_ROUTER
 .rf_sh_done:

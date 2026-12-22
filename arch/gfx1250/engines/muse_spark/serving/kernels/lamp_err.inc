@@ -25,7 +25,7 @@
 ;            3 k_cb_lamp_ar1hop_8k_f32,   4 k_cb_lamp_ar1hop_8k_f32_fused_tp4,
 ;            5 k_cb_lamp_ar2_fused_tp4_ergo (ergo/serve/kernels)
 ;            6 / 7 k_cb_ar_tail_tp4_ergo with one / two hops, 8 / 9 its norm-only build (AR_NORM)
-;            10 / 11 k_cb_ar1w_tail_tp4_ergo / its AR_NORM build, 12 / 13 k_cb_ar1p_tail_tp4_ergo / its SCAT build
+;            10 / 11 k_cb_ar1w_tail_tp4_ergo / its AR_NORM build, 12 / 13 / 14 k_cb_ar1p_tail_tp4_ergo / its SCAT / AR_NORM build
 ; SGPRs used: s[64:65] = lamp_err (loaded with the other kernargs), s68/s69 scratch
 ; (slow path only). The fast (arrived) path costs one extra kernarg load.
 ; ============================================================================

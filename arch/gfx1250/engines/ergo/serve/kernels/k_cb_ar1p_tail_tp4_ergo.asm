@@ -21,6 +21,8 @@
 ;                                                (two CUs a row: one CU issues remote stores slowly). A scatter waits for
 ;                                                nothing and scatters start before tails, so the tails' polling cannot
 ;                                                keep a scatter from running.
+;         -DAR_NORM k_cb_ar1p_norm_tp4_ergo     as the default build, but the output is the all-reduce's RMSNorm alone:
+;                                                res[m] = br / rms(br) * post_w in F32 (the shared expert, small steps)
 ;
 ; The tail: one workgroup of 32 waves a row; wave j owns columns 256 j .. + 255, a lane 8 of them. Sums over the row go through
 ; LDS: a wave reduces its lanes, stores one record, and after a barrier every wave reduces the 32 records, so all
@@ -38,7 +40,7 @@
 ; +0x00 u64 inbox[0..3]
 ; +0x48 u64 res_io    f32[M, 8192]
 ; +0x50 u32 rank, M, slot_off, -
-; +0x60 u64 lamp_err (lamp_err.inc; ids 12 / SCAT 13, the low 16 bits hold the row)
+; +0x60 u64 lamp_err (lamp_err.inc; ids 12 / SCAT 13 / AR_NORM 14, the low 16 bits hold the row)
 ; +0x68 u32 -, spin limit (0 = 0x04000000)
 ; +0x70 u64 post_w, bc, rc, next_w  f32[8192]
 ; +0x90 u64 out_bf16  bf16[M, 8192]
@@ -59,7 +61,11 @@ bits 64
 %define AR_LDS 1024
 %define INST_PREF 0x300
 %else
+%ifdef AR_NORM
+%define AR_ERR_ID 14
+%else
 %define AR_ERR_ID 12
+%endif
 %define AR_KARG 176
 %define AR_LDS 512
 %define INST_PREF 0x180
@@ -439,6 +445,13 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     SADD64               80, 80, 60                 ; out row
     ; the norm vectors, the residual and the addend: nothing of it depends on the partials
     LD_COL8              VPB, 72                    ; post_w
+%ifdef AR_NORM
+    %assign _i 0
+    %rep 8
+    R4_V_MOV_B32_E32     (VB + _i), R_IMM(0)
+    %assign _i _i + 1
+    %endrep
+%else
     LD_COL8              VV, 74                     ; bc
     LD_COL8              VR, 34
     LD_COL8              VNW, 76                    ; rc
@@ -456,6 +469,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     %assign _i _i + 1
     %endrep
 .ld_ok:
+%endif
 
 ; ============================================================================
 ; The all-reduce and the tail
@@ -490,6 +504,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
 
     R4_S_WAIT_LOADCNT    0
     STAMP 2
+%ifndef AR_NORM
     %assign _i 0
     %rep 4
     PK_MUL_F32           (VPB + 2 * _i), (VPB + 2 * _i), (VV + 2 * _i)      ; pb = post_w * bc
@@ -501,6 +516,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_V_MOV_B32_E32     (VNW + _i), R_VSRC(VV + 8 + _i)
     %assign _i _i + 1
     %endrep
+%endif
     ; While the producer runs: one lane of the wave looks at one dword of each partial (little traffic) until the
     ; first one shows up
     WAIT_VA_VDST
@@ -586,6 +602,42 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     %endrep
     %assign _r _r + 1
     %endrep
+%ifdef AR_NORM
+    PK_MUL_F32           VT, VB, VB                 ; S0 only
+    %assign _i 1
+    %rep 3
+    PK_FMA_F32           VT, (VB + 2 * _i), (VB + 2 * _i), VT
+    %assign _i _i + 1
+    %endrep
+    R4_V_ADD_F32_E32     VSM, R_VSRC(VT), (VT + 1)
+    RED                  VSM, 1, VT
+    R4_V_LSHRREV_B32_E32 (VT + 4), R_IMM(1), 0      ; lane 0: tid / 2 = 16 j
+    WAIT_VA_VDST
+    R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
+    R4_DS_STORE_B32      (VT + 4), VSM, 0
+    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
+    R4_S_WAIT_DSCNT      0
+    R4_S_BARRIER
+    STAMP 5
+    G1250_S_WAIT_ALU 0x0f9f                         ; v3 and VSM
+    R4_DS_LOAD_B32       VSM, 3, 0
+    R4_S_WAIT_DSCNT      0
+    RED                  VSM, 1, VT
+    STAMP 6
+    R4_V_MUL_F32_LIT     VI, 0x39000000, VSM        ; / 8192
+    R4_V_ADD_F32_LIT     VI, 0x2B8CBCCC, VI         ; + 1e-12
+    R4_V_RSQ_F32_E32     VI, R_VSRC(VI)
+    R4_V_MOV_B32_E32     (VI + 1), R_VSRC(VI)
+    %assign _i 0
+    %rep 4
+    PK_MUL_F32           (VB + 2 * _i), (VB + 2 * _i), VI
+    PK_MUL_F32           (VB + 2 * _i), (VB + 2 * _i), (VPB + 2 * _i)
+    %assign _i _i + 1
+    %endrep
+    WAIT_VA_VDST
+    G1250_GLOBAL_STORE_B128 2, VB, 34, 0
+    G1250_GLOBAL_STORE_B128 2, (VB + 4), 34, 16
+%else
     %assign _i 0
     %rep 4
     PK_MUL_F32           (VPB + 2 * _i), (VPB + 2 * _i), (VB + 2 * _i)      ; q = pb * br
@@ -662,6 +714,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     %endrep
     WAIT_VA_VDST
     G1250_GLOBAL_STORE_B128 1, VT, 80, 0
+%endif
     STAMP 7
 .finish:
 %ifdef PROF
