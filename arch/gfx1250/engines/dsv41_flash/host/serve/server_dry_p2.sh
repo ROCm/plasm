@@ -6,7 +6,7 @@
 B="$1"; LUT="$2"; M=/mnt/data/models/DeepSeek-V4.1-Flash; fail=0; mkdir -p p2
 for cfg in "256 1024 120 600 170" "160 256 120 40 42 --conf-sched 1" "256 1024 120 300 170 --conf-sched 1 --conf-model 7000,60"; do   # streams, big rows, gen, prompt, runs, extra
     set -- $cfg; REQS=$1; BIG=$2; GEN=$3; PLEN=$4; WIDE=$5; shift 5; EXTRA="$*"
-    PORT=$((18900 + RANDOM % 90)); LOG=p2/server_dry_p2_${BIG}_$WIDE$([ -n "$EXTRA" ] && echo _conf).log
+    PORT=$((${PORT_BASE:-18900} + RANDOM % 90)); LOG=p2/server_dry_p2_${BIG}_$WIDE$([ -n "$EXTRA" ] && echo _conf).log
     DSV41_WIDE_DECODE=$WIDE DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 ./dsv41_server_dry_p2 --model $M --lut "$LUT" --blobs "$B" --ctx 2048 --max-reqs $REQS \
         --pages 160000 --port $PORT --flags 55 --big-prefill $BIG $EXTRA > $LOG 2>&1 &
     PID=$!

@@ -161,5 +161,8 @@ server-dry-test-ride: dsv41_server_dry_p2 p2/test_head_wide p2/dry_p2_ride170
 	SHORT=1 TAG=_short CFGS="64 32 900 60 1024 --synthetic-al 3.51|64 64 1500 40 1024 --big-prefill-mixed 512" bash ./server_dry_ride.sh $(DRY_BLOBS) $(LUT)
 	! BIN=./p2/dry_p2_ride170 TAG=_mut RIDES=1 CFGS="260 0 20 900 1024" bash ./server_dry_ride.sh $(DRY_BLOBS) $(LUT) > p2/ride170_run.log 2>&1
 	grep -qE "step failed: (DSpark append|text prepare|plan)" p2/ride170_run.log && echo "mutant mixed step at the batch limit: caught PASS"
+# every opt-in switch alone and the switch sets of 1, 16, 64 and 512 clients, exact streams (PORT_BASE: first of 90 ports)
+server-dry-test-sets: dsv41_server_dry dsv41_server_dry_p2
+	bash ./server_dry_sets.sh $(DRY_BLOBS) $(LUT)
 server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

@@ -202,6 +202,22 @@ static uint32_t pages_for(uint64_t tokens) { return (uint32_t)((tokens + SV_PAGE
 
 /* Keep all submitted requests in the scheduler, with a separate FIFO
  * limit on active prefill and decode sequences. Zero leaves it uncapped. */
+static int cmp_name(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
+/* one line with every DSV41_* variable that is set and not 0, sorted */
+static void print_switches(void) {
+    extern char **environ;
+    char *on[256];
+    unsigned n = 0;
+    for (char **p = environ; *p && n < 256; ++p) {
+        const char *v = strncmp(*p, "DSV41_", 6) ? NULL : strchr(*p, '=');
+        if (v && v[1] && strcmp(v, "=0")) on[n++] = *p;
+    }
+    qsort(on, n, sizeof *on, cmp_name);
+    fprintf(stderr, "server: active switches:%s", n ? "" : " none");
+    for (unsigned i = 0; i < n; ++i) fprintf(stderr, " %s", on[i] + 6);
+    fputc('\n', stderr);
+}
+
 extern uint32_t sched_max_run, sched_batch_prefill, sched_prefill_short;
 
 int main(int argc, char **argv) {
@@ -934,6 +950,7 @@ int main(int argc, char **argv) {
     }
     const char *tg2 = getenv("DSV41_SEAM_TG2");
     if (tg2 && !strcmp(tg2, "1")) { dsv41_kernels_use_seam_tg2(1); fprintf(stderr, "server: seam M <= %u (above the tg1 range) runs k_dsv41_hc_seam_tg2.bin (2-token groups)\n", PL_SEAM_TG2_MAX_M); }
+    print_switches();
     if (dsv41_engine_init(&e, EN_RANKS, big ? big : PL_MAX_M, flags, max_pos, dirs, allow_missing, &why)) {
         fprintf(stderr, "server: engine init: %s\n", why); return 1;
     }
@@ -1139,7 +1156,7 @@ int main(int argc, char **argv) {
             sv.verify_runs ? (double)sv.accepted / sv.verify_runs : 0.0, (unsigned long long)hs.served,
             (unsigned long long)sv.radix_resumes);
     fprintf(stderr, "server: largest step %u rows, %u runs\n", sv.max_step_rows, sv.max_step_runs);
-    if (wide > 16)
+    if (!plain)
         fprintf(stderr, "server: largest verify %u rows, %u runs; steps with <= %u target rows and more draft rows: %llu\n",
                 sv.max_verify_rows, sv.max_verify_runs, SV_BUDGET, (unsigned long long)sv.narrow_wide_steps);
     if (conf_log) { dsv41_serve_conf_log(NULL); fclose(conf_log); }

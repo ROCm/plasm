@@ -8,7 +8,7 @@ CFGS=${CFGS:-"64 16 700 40 1024|64 32 900 60 1024 --synthetic-al 3.51|64 64 1500
 IFS="|" read -ra CFGA <<< "$CFGS"
 for cfg in "${CFGA[@]}"; do for ride in ${RIDES:-1 0}; do
     set -- $cfg; REQS=$1; RUN=$2; PLEN=$3; GEN=$4; BIG=$5; shift 5; EXTRA="$*"
-    PORT=$((18900 + RANDOM % 90)); LOG=p2/server_dry_ride_${REQS}_${RUN}_${BIG}_$ride$TAG.log
+    PORT=$((${PORT_BASE:-18900} + RANDOM % 90)); LOG=p2/server_dry_ride_${REQS}_${RUN}_${BIG}_$ride$TAG.log
     env DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1 DSV41_LOCAL_PIDS=1 DSV41_PAR_WIRE=1 DSV41_DECODE_RR=1 DSV41_EARLY_KICK=32 \
         DSV41_HEAD_WIDE=$((1 + ride)) DSV41_RIDE=$ride DSV41_WIDE_DECODE=$([ $RUN = 0 ] && echo 170 || { [ $RUN -gt 16 ] && echo $RUN || echo 0; }) DSV41_PREFILL_SHORT=${SHORT:-0} \
         $BIN --model $M --lut "$LUT" --blobs "$B" --ctx 4096 --max-reqs $REQS --max-running $RUN --pages 200000 --port $PORT --flags 63 \

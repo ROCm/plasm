@@ -9,7 +9,7 @@ ENVS="${XENV:-} DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1 DSV41
 IFS="|" read -ra CFGA <<< "$CFGS"
 for cfg in "${CFGA[@]}"; do   # streams, FIFO cap, prompt, gen, extra
     set -- $cfg; REQS=$1; RUN=$2; PLEN=$3; GEN=$4; shift 4; EXTRA="$*"
-    PORT=$((18900 + RANDOM % 90)); LOG=p2/server_dry_c512_${REQS}_${RUN}${TAG}.log
+    PORT=$((${PORT_BASE:-18900} + RANDOM % 90)); LOG=p2/server_dry_c512_${REQS}_${RUN}${TAG}.log
     env $ENVS DSV41_WIDE_DECODE=$([ $RUN -gt 16 ] && echo $RUN || echo 0) $BIN --model $M --lut "$LUT" --blobs "$B" --ctx 4096 --max-reqs $REQS --max-running $RUN \
         --batch-prefill --pages 200000 --port $PORT --flags 63 --big-prefill 1024 --host-threads 1 --par-enqueue 1 --readback 1 \
         $EXTRA > $LOG 2>&1 &

@@ -18,7 +18,7 @@ for mode in "23" "31 --synthetic-al 3.51" "55" "55 --big-prefill 1024" "55 --big
     case "$mode" in SEL1:*) sel1=1; ctx=20480; envs="DSV41_SELECT1=1 DSV41_INDEX_STAGE=1 DSV41_INDEX_CHECK=1 DSV41_TILE_CACHE=1 DSV41_LOCAL_PIDS=1 DSV41_MOE_GU_SH_K4=1 $split"; mode=${mode#SEL1:};; esac
     [ $sel1 = 0 ] || envs="$envs DSV41_HEAD64=2 DSV41_DRAFT_LOOP=1"
     case "$mode" in *par-enqueue*) envs="$envs DSV41_PAR=7";; esac
-    set -- $mode; PORT=$((18500 + $1 + ${#mode} + ${#envs})); LOG=$(mktemp)
+    set -- $mode; PORT=$((${PORT_BASE:-18500} + $1 + ${#mode} + ${#envs})); LOG=$(mktemp)
     env $envs ./dsv41_server_dry --model $M --lut "$LUT" --blobs "$B" --ctx $ctx --max-reqs 4 --port $PORT --flags $mode > $LOG 2>&1 &
     PID=$!
     for i in $(seq 1 90); do sleep 1; grep -q "listening" $LOG && break; kill -0 $PID 2>/dev/null || break; done
