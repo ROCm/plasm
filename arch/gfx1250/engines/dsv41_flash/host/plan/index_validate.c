@@ -43,7 +43,7 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
     assert(A(k.x)==V(B_TAP_X) && A(k.xs)==V(B_TAP_X)+15360*max); break; }
    case K_EMBED:{ D(Dsv41Embed);
     assert(k.rank_mode==(unsigned)(rank+4*d)&&A(k.partial)==V(B_PARTIAL)&&A(k.ids)==V(d?B_DNEXT:B_TOKENS));break; }
-   case K_HEAD16:case K_HEAD:{ D(Dsv41TopHead);assert(!h96||l->M<=16);
+   case K_HEAD16:case K_HEAD:case K_HEAD_WIDE:{ D(Dsv41TopHead);assert(l->kernel==K_HEAD_WIDE||!h96||l->M<=16);
     assert(A(k.top)==V(B_LOGIT_TOP)&&A(k.x)==V(B_XN)&&k.w==x.weights.head&&k.rank==(unsigned)rank);head++;break; }
    case K_HEAD64:{ D(Dsv41TopHead);
     assert(h64&&l->M<=16&&l->grid_wgs==505&&k.rows==l->M&&A(k.top)==V(B_LOGIT_TOP)&&A(k.x)==V(B_XN)&&k.rank==(unsigned)rank);
@@ -119,7 +119,7 @@ static void run(int m,int n,int seed,int rank,unsigned flags,int pad){
    case K_HC_SEAM:if(d){ D(Dsv41HcSeamArgs);
     int wt=mix==6?W_FINAL:mix%2?W_HC_FFN:W_HC_ATTN;
     assert(l->wt==wt&&A(k.norm_w)==w[L][wt].d&&L==40+(int)mix/2);mix++;}break;
-   case K_BASE16:case K_BASE:{ D(Dsv41Head);assert(!h96||l->M<=16);assert(A(k.logits)==V(B_DLOGITS)&&k.w==x.weights.head);head++;break;}
+   case K_BASE16:case K_BASE:case K_BASE_WIDE:{ D(Dsv41Head);assert(l->kernel==K_BASE_WIDE||!h96||l->M<=16);assert(A(k.logits)==V(B_DLOGITS)&&k.w==x.weights.head);head++;break;}
    case K_MARKOV:{ D(Dsv41Markov);assert(k.step==marks++ && A(k.ids)==V(B_DNEXT)&&A(k.logits)==V(B_DLOGITS));break;}
    case K_CONFIDENCE:{ D(Dsv41Confidence);assert(A(k.scores)==V(B_DCONF));break;}
    case K_DRAFT_LOOP:{ D(Dsv41DraftLoop);

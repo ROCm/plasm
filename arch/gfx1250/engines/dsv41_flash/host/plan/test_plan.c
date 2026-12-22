@@ -23,7 +23,8 @@ static const char *knames[K_COUNT] = {
     [K_GEMM_C512_0] = "gemm_c512_0", [K_GEMM_C512_1] = "gemm_c512_1",
     [K_GEMM_C512_2] = "gemm_c512_2", [K_GEMM_C512_3] = "gemm_c512_3",
     [K_GEMM_ENG_128] = "gemm_eng_128", [K_GEMM_ENG_256] = "gemm_eng_256",
-    [K_GEMM_WOB_128X160] = "gemm_wob_128x160"};
+    [K_GEMM_WOB_128X160] = "gemm_wob_128x160",
+    [K_HEAD_WIDE] = "head_wide", [K_BASE_WIDE] = "base_wide"};
 
 static Dsv41Plan P, Q;
 

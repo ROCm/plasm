@@ -92,7 +92,8 @@ dsv41_server: $(SRV_DEPS) ../smoke/kfd_mgpu.o
 
 # CPU: the dry server on the real checkpoint headers (read only) + 4 concurrent streams (mock device)
 DRY_BLOBS = ../big_build:../../hc/hc_build:../gemm_build:../opus_build:../../build:../../e24a/build:../../e24b/build:../../build/index:../../build/head
-switch-test: dsv41_server_dry
+switch-test: dsv41_server_dry p2/test_head_wide
+	./p2/test_head_wide
 	./test_switches.sh $(LUT)
 server-dry-test: dsv41_server_dry
 	./server_dry_test.sh $(DRY_BLOBS) $(LUT)
@@ -145,5 +146,7 @@ p2/test_wide_plan: $(PLAN)/test_wide_plan.c p2/host_objs.o
 server-dry-test-p2: dsv41_server_dry_p2 p2/test_wide_plan
 	./p2/test_wide_plan
 	bash ./server_dry_p2.sh $(DRY_BLOBS) $(LUT)
+p2/test_head_wide: $(PLAN)/test_head_wide.c p2/host_objs.o
+	$(CC) $(CFLAGS) $(P2) -o $@ $^ -lm
 server-dry-test-c512: dsv41_server_dry dsv41_server_dry_p2 p2/dry_p2_mut16 p2/dry_p2_cap96 p2/dry_p2_fuse
 	bash ./server_dry_c512.sh $(DRY_BLOBS) $(LUT)

@@ -281,6 +281,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         }
         if (dsv41_kernel_is_engram_bigm(k) && !dsv41_engram_bigm_enabled()) continue;
         if (k == K_GEMM_WOB_128X160 && !dsv41_wob_128x160_enabled()) continue;
+        if ((k == K_HEAD_WIDE || k == K_BASE_WIDE) && !dsv41_head_wide_mode()) continue;
         if (k == K_GEMM_TDM5 && !dsv41_gemm_tdm5_mask()) continue;
         if ((tg16 || tg8) && !g_seam_push) continue;    /* the tg16 / tg8 builds exist only with the push protocol */
         if (tg4c && !dsv41_seam_tg4c_enabled()) continue;
@@ -367,6 +368,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             snprintf(msg, sizeof msg, "missing %s (DSV41_ENGRAM_BIGM)", name);
             *why = msg; return -2;
         }
+        if (!b && (k == K_HEAD_WIDE || k == K_BASE_WIDE)) {
+            *why = k == K_HEAD_WIDE ? "missing k_dsv41_top_head_wide.bin (DSV41_HEAD_WIDE)" : "missing k_dsv41_base_head_wide.bin (DSV41_HEAD_WIDE)";
+            return -2;
+        }
         if (!b && k == K_GEMM_WOB_128X160) {
             *why = "missing k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (DSV41_GEMM_WOB_128X160)";
             return -2;
@@ -421,6 +426,14 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             if ((rt_kt == 64 && (n != 26092u || tag != UINT64_C(0x6db82edb4c34c5a2))) ||
                 (rt_kt == 128 && (n != 25660u || tag != UINT64_C(0x36949030a4b4b038)))) {
                 free(b); *why = "wrong router BF16 TDM image"; return -2;
+            }
+        }
+        /* Refresh the byte count and FNV-1a after a reviewed rebuild of kernels/k_dsv41_head_wide.cpp. */
+        if (k == K_HEAD_WIDE || k == K_BASE_WIDE) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != (k == K_HEAD_WIDE ? 28832u : 24928u) || tag != (k == K_HEAD_WIDE ? UINT64_C(0x9471665d004ea201) : UINT64_C(0x7c8dc6d49e87b0de))) {
+                free(b); *why = "wrong wide head image"; return -2;
             }
         }
         /* Catch stale wide builds even when their descriptors match the generic images. */

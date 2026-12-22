@@ -104,6 +104,8 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_GEMM_C512_3] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_128, 216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m128n128_k256_c4x2.bin"},
     [K_GEMM_ENG_128]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_128,  216, PL_ENG_BIGM_SPLIT_M, "k_dsv41_gemm_mxfp8_bigm_m128n416f.bin"},
     [K_GEMM_ENG_256]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_256,  216, PL_ENG_BIGM_MAX_M,   "k_dsv41_gemm_mxfp8_bigm_m256n416f.bin"},
+    [K_HEAD_WIDE] = {256, PL_HEAD_WIDE_LDS, 32, PL_HEAD_WIDE_MAX_M, "k_dsv41_top_head_wide.bin"},
+    [K_BASE_WIDE] = {256, PL_HEAD_WIDE_LDS, 32, 5*DSV41_DRAFT_MAX, "k_dsv41_base_head_wide.bin"},
     [K_GEMM_WOB_128X160] = {PL_WOB_128X160_BLOCK, PL_WOB_128X160_LDS, 216, PL_WOB_128X160_MAX_M, "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
 };
@@ -144,7 +146,7 @@ int dsv41_kernels_use_head96(int mode) {
     static const char *const blob[4][3] = {H96("top", "48"), H96("top", "96"), H96("base", "48"), H96("base", "96")};
 #undef H96
     static const int kernel[4] = {K_HEAD96M, K_HEAD96, K_BASE96M, K_BASE96};
-    if (mode < 0 || mode > 3) return -1;
+    if (mode < 0 || mode > 3 || (mode && dsv41_head_wide_mode() == 2)) return -1;   /* both would take 17..96 rows */
     g_head96 = mode;
     for (int i = 0; i < 4; i++) dsv41_kernels[kernel[i]].blob = blob[i][mode ? mode - 1 : 0];
     return 0;
@@ -357,6 +359,18 @@ static uint32_t router_fast_lds(const Dsv41Launch *l) {
 }
 void dsv41_kernels_use_router_fast(int on) { g_router_fast = on != 0; }
 int dsv41_router_fast_enabled(void) { return g_router_fast; }
+
+static int g_head_wide;
+int dsv41_kernels_use_head_wide(int mode) {
+    if (mode < 0 || mode > 2 || (mode == 2 && g_head96)) return -1;
+    g_head_wide = mode;
+    return 0;
+}
+int dsv41_head_wide_mode(void) { return g_head_wide; }
+int dsv41_head_wide_runs(uint32_t rows, int base) {
+    return g_head_wide && rows <= PL_HEAD_WIDE_MAX_M && rows > (g_head_wide == 2 ? 16u : base ? 80u : (uint32_t)PL_MAX_M);
+}
+uint32_t dsv41_head_wide_groups(uint32_t rows) { return PL_HEAD_WIDE_COLS * ((rows + PL_HEAD_WIDE_ROWS - 1) / PL_HEAD_WIDE_ROWS); }
 
 int dsv41_kernel_needs_big(int k) {
     if (k == K_MOE_GU) return g_gu_big;
@@ -1076,7 +1090,9 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
      * (score, id) key per row into LOGIT_TOP, which must start at zero */
     const int sh = (flags & PL_SEED_HEAD) && M > 16;   /* <= 16 run ends instead of M rows */
     const int h64 = !sh && g_head64 && M <= 16, h96 = !sh && g_head96 && M > 16 && M <= 96;
-    Dsv41Launch *h = emit(&c, h96 ? (M <= 48 ? K_HEAD96M : K_HEAD96) : h64 ? K_HEAD64 : sh ? K_SEED_HEAD : M <= 16 ? K_HEAD16 : K_HEAD, h96 ? PL_HEAD96_WGS : h64 ? PL_HEAD64_WGS : sh ? 2020u : 2020u * cdiv(M, M <= 16 ? 16 : 48),
+    const int hw = !sh && !h96 && dsv41_head_wide_runs(M, 0);
+    Dsv41Launch *h = emit(&c, hw ? K_HEAD_WIDE : h96 ? (M <= 48 ? K_HEAD96M : K_HEAD96) : h64 ? K_HEAD64 : sh ? K_SEED_HEAD : M <= 16 ? K_HEAD16 : K_HEAD,
+                          hw ? dsv41_head_wide_groups(M) : h96 ? PL_HEAD96_WGS : h64 ? PL_HEAD64_WGS : sh ? 2020u : 2020u * cdiv(M, M <= 16 ? 16 : 48),
                           RD(B_XN), WR(B_LOGIT_TOP));
     if (h) h->acc = 1;
     h = emit(&c, K_TOP_EXCHANGE, 1, RD(B_LOGIT_TOP), WR(B_TOP_IDS,B_DTBOX,B_DERR));       /* clears LOGIT_TOP */
@@ -1340,6 +1356,11 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                 l->grid_wgs != PL_ENG_BIGM_N_CLUST * want_cl) {
                 *why = "engram_bigm block, LDS, cluster or grid differs from blob"; return (int)i + 1;
             }
+        }
+        if ((l->kernel == K_HEAD_WIDE || l->kernel == K_BASE_WIDE) &&
+            (!dsv41_head_wide_runs(l->M, l->kernel == K_BASE_WIDE) || l->block != 256u || l->lds != PL_HEAD_WIDE_LDS ||
+             l->grid_wgs != dsv41_head_wide_groups(l->M) || l->cluster > 1)) {
+            *why = "wide head disabled, or its rows, block, LDS or grid differ from the blob"; return (int)i + 1;
         }
         if (l->kernel == K_GEMM_WOB_128X160) {
             if (!wob_128x160_runs(l->M, p->flags)) { *why = "wob_128x160 unexpected M, flags or disabled"; return (int)i + 1; }

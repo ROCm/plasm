@@ -52,6 +52,12 @@ static int build_draft(const B *c,uint8_t *out,int decode,unsigned bytes) {
     case K_HEAD16: case K_HEAD:
         if ((l->kernel==K_HEAD16)!=(m<=16)) return -1;
         PACK(d->target_head,m,d->top_groups);
+    case K_HEAD_WIDE:
+        if (!dsv41_head_wide_runs(m,0)) return -1;
+        PACK(d->target_head,m,dsv41_head_wide_groups(m));
+    case K_BASE_WIDE:
+        if (!decode || !dsv41_head_wide_runs(5*b,1)) return -1;
+        PACK(d->base,5*b,dsv41_head_wide_groups(5*b));
     case K_HEAD64: {
         Dsv41TopHead k=d->target_head;
         if (dsv41_head64_mode()>1) k.w=c->b->draft->weights.head64;

@@ -19,7 +19,7 @@ $(BUILD)/%.co: $(BUILD)/%.s
 	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $(BUILD)/$*.o
 	$(LLVM_BIN)/ld.lld -shared $(BUILD)/$*.o -o $@
 $(BUILD)/%.bin: $(BUILD)/%.co $(CO2PLASM) $(TESTS)/check_select_barriers.py
-	python3 -B $(TESTS)/check_select_barriers.py $< --count $(if $(filter k_dsv41_embed k_dsv41_draft_tap,$*),0,$(if $(findstring draft_loop,$*),11,1)) --objdump $(LLVM_BIN)/llvm-objdump
+	python3 -B $(TESTS)/check_select_barriers.py $< --count $(if $(filter k_dsv41_embed k_dsv41_draft_tap,$*),0,$(if $(findstring draft_loop,$*),11,$(if $(findstring _head_wide,$*),4,1))) --objdump $(LLVM_BIN)/llvm-objdump
 	NASM=$(NASM) python3 -B $(CO2PLASM) $< $* $(BUILD)/$*.asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
 .SECONDARY:
 $(BUILD)/k_dsv41_top_head.s $(BUILD)/k_dsv41_top_head48.s: kernels/k_dsv41_head.cpp dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
@@ -98,6 +98,12 @@ HEAD96 := $(foreach m,48 96,$(foreach o,top base,$(foreach v,rows tiled tiled_nt
 head96: $(foreach k,$(HEAD96),$(BUILD)/$(k).bin)
 $(foreach k,$(HEAD96),$(BUILD)/$(k).s): kernels/k_dsv41_head96.cpp dsv41_head96.h dsv41_head64.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
 	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) -DDS_RT=$(if $(findstring _48_,$@),3,6) $(if $(findstring _top_,$@),-DDS_GREEDY) $(if $(findstring _tiled,$@),-DDS_TILED) $(if $(findstring _nt,$@),-DDS_NT) -S $< -o $@
+
+# 128x64 LM head for steps of many rows (opt-in, checked by the engine): top and base.
+.PHONY: head-wide
+head-wide: $(BUILD)/k_dsv41_top_head_wide.bin $(BUILD)/k_dsv41_base_head_wide.bin
+$(BUILD)/k_dsv41_top_head_wide.s $(BUILD)/k_dsv41_base_head_wide.s: kernels/k_dsv41_head_wide.cpp dsv41_head_wide.h dsv41_head.h kernels/dsv41_index_ops.h kernels/dsv41_top.h dsv41_index_q.h | $(BUILD)
+	$(LLVM_BIN)/clang++ $(GPU_FLAGS) -DDS_HEAD_KERNEL=$(basename $(notdir $@)) $(if $(findstring _top_,$@),-DDS_GREEDY) -S $< -o $@
 
 # Optional seed-only LM head. The standard head targets are unchanged.
 .PHONY: seed-head

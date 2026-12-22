@@ -90,6 +90,8 @@ typedef enum {
     K_GEMM_ENG_256,   /* Engram LDS cluster TDM MXFP8 GEMM: m256n416f (M 513..1024) */
     K_GEMM_ENG_END = K_GEMM_ENG_128 + 2,
     K_GEMM_WOB_128X160 = K_GEMM_ENG_END, /* WO_B 128x160 K=256 cluster TDM c4x2 PUSH-only (M 513..1024) */
+    K_HEAD_WIDE,      /* k_dsv41_top_head_wide: K_HEAD with 128 rows x 64 columns per workgroup (DSV41_HEAD_WIDE) */
+    K_BASE_WIDE,      /* k_dsv41_base_head_wide: K_BASE the same way */
     K_COUNT
 } Dsv41Kernel;
 
@@ -498,6 +500,16 @@ static inline uint32_t dsv41_slabs(uint32_t M) { return M > PL_MAX_M ? (M + PL_S
 /* kernels whose code differs for M > PL_MAX_M: the engine runs "<blob stem>_big.bin" for them
  * (GEMM m6 row slabs, router_big, and the 96-row guards of embed / tap / draft norm / draft kv) */
 int dsv41_kernel_needs_big(int k);
+/* opt-in (DSV41_HEAD_WIDE): K_HEAD_WIDE / K_BASE_WIDE replace K_HEAD / K_BASE. mode 1: above 96 / 80 rows, where
+ * the _big builds run today; 2: above 16 rows. Same args and scores. Set before loading kernels and planning. */
+#define PL_HEAD_WIDE_ROWS 128u
+#define PL_HEAD_WIDE_COLS 505u      /* column tiles of 64 */
+#define PL_HEAD_WIDE_LDS  131072u
+#define PL_HEAD_WIDE_MAX_M 1024u    /* DSV41_HEADW_MAX: the kernel writes nothing above it; larger steps keep the normal head */
+int      dsv41_kernels_use_head_wide(int mode);   /* 0..2, else -1; 2 not together with head96 */
+int      dsv41_head_wide_mode(void);
+int      dsv41_head_wide_runs(uint32_t rows, int base);
+uint32_t dsv41_head_wide_groups(uint32_t rows);
 /* does this launch run the kernel's _big blob? Big steps (M > PL_MAX_M) for the kernels above, and the
  * phase-2 DSpark variants: advance B > 16 or N > 96, markov / confidence B > 16, base head
  * 5B > 80, draft embed 5B > 80, draft top exchange B > 16. At B <= 16 this equals the old M > PL_MAX_M rule. */

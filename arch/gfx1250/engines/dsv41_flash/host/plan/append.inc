@@ -114,7 +114,9 @@ int dsv41_append_draft_rows(Dsv41Plan *p,uint32_t M,uint32_t batch,uint32_t v) {
     seam(&c,&st,slot,0,1);
     const int h64=g_head64 && c.M<=16,h96=g_head96 && c.M>16 && c.M<=80;
     if (g_par && M<=16 && (p->flags & PL_FUSE_EPI) && !c.err && par_reorder(p)) return -4;
-    emit(&c,h96?(c.M<=48?K_BASE96M:K_BASE96):h64?K_BASE64:c.M<=16?K_BASE16:K_BASE,h96?PL_HEAD96_WGS:h64?PL_HEAD64_WGS:2020*cdiv(c.M,c.M<=16?16:48),
+    const int hw=!h96 && dsv41_head_wide_runs(c.M,1);
+    emit(&c,hw?K_BASE_WIDE:h96?(c.M<=48?K_BASE96M:K_BASE96):h64?K_BASE64:c.M<=16?K_BASE16:K_BASE,
+         hw?dsv41_head_wide_groups(c.M):h96?PL_HEAD96_WGS:h64?PL_HEAD64_WGS:2020*cdiv(c.M,c.M<=16?16:48),
          RD(B_XN),WR(B_DLOGITS));
 
     // Round j consumes prior IDs and mutates only column j of the base

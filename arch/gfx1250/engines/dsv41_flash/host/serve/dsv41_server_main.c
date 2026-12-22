@@ -627,6 +627,12 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: Engram W_ENG_WKV M %u..%u runs k_dsv41_gemm_mxfp8_bigm_m{128,256}n416f.bin (cluster TDM LDS)\n",
                 (unsigned)PL_ENG_BIGM_MIN_M, (unsigned)PL_ENG_BIGM_MAX_M);
     }
+    const char *hw_env = getenv("DSV41_HEAD_WIDE");
+    if (hw_env && strcmp(hw_env, "0")) {
+        if (strcmp(hw_env, "1") && strcmp(hw_env, "2")) { fprintf(stderr, "server: DSV41_HEAD_WIDE=%s: want 0, 1 or 2\n", hw_env); return 2; }
+        dsv41_kernels_use_head_wide(*hw_env - '0');
+        fprintf(stderr, "server: heads above %s rows run the 128x64 wide head\n", *hw_env == '2' ? "16" : "96 (draft 80)");
+    }
     const char *wob160_env = getenv("DSV41_GEMM_WOB_128X160");
     if (wob160_env && strcmp(wob160_env, "0")) {
         if (strcmp(wob160_env, "1")) {
@@ -737,7 +743,7 @@ int main(int argc, char **argv) {
     const char *h96 = getenv("DSV41_HEAD96");
     if (h96 && strcmp(h96, "0")) {
         if (strcmp(h96, "1") && strcmp(h96, "2") && strcmp(h96, "3")) { fprintf(stderr, "server: DSV41_HEAD96=%s: want 0, 1, 2 or 3\n", h96); return 2; }
-        dsv41_kernels_use_head96(*h96 - '0');
+        if (dsv41_kernels_use_head96(*h96 - '0')) { fprintf(stderr, "server: DSV41_HEAD96 conflicts with DSV41_HEAD_WIDE=2 (both take the heads of 17 to 96 rows): use DSV41_HEAD_WIDE=1\n"); return 2; }
         fprintf(stderr, "server: heads of 17 to 96 rows run in one pass, %s and %s\n", dsv41_kernels[K_HEAD96].blob, dsv41_kernels[K_BASE96].blob);
     }
     const char *dloop = getenv("DSV41_DRAFT_LOOP");

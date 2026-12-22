@@ -67,6 +67,9 @@ Opt-in environment variables:
   native compact weight scales. It takes priority over K4 at those row counts. The normal dispatch applies outside that range.
   Set `DSV41_GEMM_TDM=10` and `DSV41_GEMM_TDM5=3` to select all four weights. Only WQ_B and WO_B need expanded scales.
   Rebuild with `sh gemm_src/build_tdm5.sh OUT`. Startup checks the image size and FNV-1a checksum.
+- `DSV41_HEAD_WIDE=1|2`: the target head and the draft base head with 128 rows x 64 columns per workgroup
+  (`k_dsv41_top_head_wide.bin`, `k_dsv41_base_head_wide.bin`), same scores bit for bit. 1: above 96 target / 80 draft rows,
+  2: above 16 rows (not with `DSV41_HEAD96`). Steps above 1,024 rows keep the normal head. Startup checks the image size and FNV-1a checksum.
 - `DSV41_MOE_GU_SH_K4=1`: the 4-wave shared-expert GU kernel.
 - `DSV41_MOE_GU_MID=1`: the 8-wave GU kernel for 17 to 96 rows. It needs `DSV41_MOE_GU_TILE=1` and `DSV41_MOE_GU_SH_K4=1`.
 - `DSV41_MOE_DN_DEEP=1|2`: the deep shared-expert DN for steps of up to `DSV41_MOE_DN_DEEP_MAX` rows (default 16).

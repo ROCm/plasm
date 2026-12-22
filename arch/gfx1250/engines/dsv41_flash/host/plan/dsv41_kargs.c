@@ -492,7 +492,7 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
         return b && b->index;                 /* bound by dsv41_index_step for this step */
     case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
     case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
-    case K_HEAD96M: case K_HEAD96: case K_BASE96M: case K_BASE96:
+    case K_HEAD96M: case K_HEAD96: case K_BASE96M: case K_BASE96: case K_HEAD_WIDE: case K_BASE_WIDE:
     case K_MARKOV: case K_CONFIDENCE: case K_DRAFT_LOOP:
         return b && b->draft;                 /* DSpark / step-level inputs bound */
     case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
@@ -579,7 +579,7 @@ int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41
             break;
         case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
         case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
-    case K_HEAD96M: case K_HEAD96: case K_BASE96M: case K_BASE96:
+    case K_HEAD96M: case K_HEAD96: case K_BASE96M: case K_BASE96: case K_HEAD_WIDE: case K_BASE_WIDE:
         case K_MARKOV: case K_CONFIDENCE: case K_DRAFT_LOOP:
             if (!draft) { ++nb; g = 0; break; }
             if (build_draft(&c,dst,decode,ks)) { *why="bad draft launch"; return -1; }
