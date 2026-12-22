@@ -325,7 +325,8 @@ default rel
 %define CK_AR2_NORM             60  ; the same source with AR_NORM (two-hop AR + output RMSNorm -> f32: the shared expert)
 %define CK_AR1W_TAIL            61  ; kernels/k_cb_ar1w_tail_tp4_ergo (small steps: one-hop AR + tail, 32 single-wave workgroups a row)
 %define CK_AR1W_NORM            62  ; the same source with AR_NORM
-%define CK_DG_BASE              63  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_ROUTER_FUSED         63  ; kernels/k_cb_router_fused_ergo (router GEMM + top-8 + 16-row buckets, small steps)
+%define CK_DG_BASE              64  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -399,7 +400,15 @@ struc CbGpuWs
     .sk_partials:       resq 1          ; 128 MiB split-K / split-KV partials
     .sk_tile_done:      resq 1          ; 64 KiB self-resetting split-K tile counters
     .ssq_scratch:       resq 1          ; 8 KiB (Muse 4-WG sum_sq ring; kept for the fused AR kernels)
+    .rf_cur:            resq 1          ; k_cb_router_fused_ergo scratch (--router-fused 1): partials of the last dispatch
+    .rf_old:            resq 1          ; the other partial buffer, clean: the next dispatch takes it (they swap every time)
+    .rf_mail:           resq 1          ; 16 B a row
+    .rf_rows:           resq 1          ; rows of the last dispatch
 endstruc
+%define CB_RF_MAX_M             224             ; rows k_cb_router_fused_ergo takes
+%define CB_RF_PART_B            (CB_RF_MAX_M * 32768)
+%define CB_RF_BYTES             (2 * CB_RF_PART_B + 4096)
+%define CB_RF_LDS               16896
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
 struc CbAt
@@ -526,6 +535,7 @@ kn_59: db 'k_cb_ar_tail_tp4_ergo.bin',0
 kn_60: db 'k_cb_ar_norm_tp4_ergo.bin',0
 kn_61: db 'k_cb_ar1w_tail_tp4_ergo.bin',0
 kn_62: db 'k_cb_ar1w_norm_tp4_ergo.bin',0
+kn_63: db 'k_cb_router_fused_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -536,7 +546,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
+    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62, kn_63
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -598,6 +608,10 @@ global ergo_ar_tail, ergo_ar1w_max
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
+ergo_router_fused:  dd 0                ; 1: steps of up to CB_RF_MAX_M rows run router GEMM, top-8 and buckets as one dispatch
+                                        ;    (k_cb_router_fused_ergo); the shared expert then runs beside the expert GEMMs
+cb_rf_now:          dd 0                ; this step takes that path
+global ergo_router_fused
 cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the barrier bit
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
 ergo_attn_bf16:     dd 1                ; 1: all target attention in BF16 compute (AgentX rule; KV stays FP8):
@@ -1771,6 +1785,27 @@ muse_cb_init:
     mov     eax, 0x80000000
     mov     ecx, (8 * 1024 / 4)
     rep stosd
+
+    ; Fused router scratch, all 0xFF (the kernel's "not written yet"; it cleans up after itself)
+    cmp     dword [ergo_router_fused], 0
+    je      .rf_alloc_done
+    mov     edi, ebx
+    mov     rsi, CB_RF_BYTES
+    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    call    kfd_mgpu_alloc_vram
+    test    rax, rax
+    jz      .fail_oom
+    mov     [rbp + CbGpuWs.rf_cur], rax
+    mov     rdi, rax
+    add     rax, CB_RF_PART_B
+    mov     [rbp + CbGpuWs.rf_old], rax
+    add     rax, CB_RF_PART_B
+    mov     [rbp + CbGpuWs.rf_mail], rax
+    mov     qword [rbp + CbGpuWs.rf_rows], 0
+    mov     rax, -1
+    mov     ecx, (CB_RF_BYTES / 8)
+    rep stosq
+.rf_alloc_done:
 
     ; Local VRAM kernarg ring
     mov     edi, ebx
@@ -3056,6 +3091,94 @@ cb_disp_flat:
     pop     rbx
     ret
 
+; cb_disp_router_fused(edi = g, esi = M, edx = max_tiles, rcx = ErgoLayer*): router GEMM, top-8 and 16-row expert buckets in
+; one dispatch, with the barrier bit. x_bf16 -> topk_ids, topk_weights, tile_local_e, tile_tok_ids, tok_tile_slot, meta
+cb_disp_router_fused:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     ebx, edi
+    mov     r13d, esi
+    mov     r14d, edx
+    mov     r15, rcx
+    call    cb_get_ws
+    mov     rbp, rax
+    mov     edi, ebx
+    mov     esi, 144
+    call    cb_alloc_ka
+    mov     r12, rax
+    mov     rdx, [rbp + CbGpuWs.x_bf16]
+    mov     [r12 + 0x00], rdx
+    mov     rdx, [r15 + ErgoLayer.gate_kernel]
+    mov     [r12 + 0x08], rdx
+    mov     rdx, [r15 + ErgoLayer.router_bias]
+    mov     [r12 + 0x10], rdx
+    mov     rdx, [rbp + CbGpuWs.rf_old]     ; the clean partial buffer; the kernel cleans the other one
+    mov     rcx, [rbp + CbGpuWs.rf_cur]
+    mov     eax, [rbp + CbGpuWs.rf_rows]
+    mov     [r12 + 0x18], rdx
+    mov     [r12 + 0x80], rcx
+    mov     [r12 + 0x88], eax
+    mov     dword [r12 + 0x8C], 0
+    mov     [rbp + CbGpuWs.rf_cur], rdx
+    mov     [rbp + CbGpuWs.rf_old], rcx
+    mov     [rbp + CbGpuWs.rf_rows], r13
+    mov     rdx, [rbp + CbGpuWs.rf_mail]
+    mov     [r12 + 0x20], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_ids]
+    mov     [r12 + 0x28], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [r12 + 0x30], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [r12 + 0x38], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_tok_ids]
+    mov     [r12 + 0x40], rdx
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [r12 + 0x48], rdx
+    mov     rdx, [rbp + CbGpuWs.meta]
+    mov     [r12 + 0x50], rdx
+    mov     [r12 + 0x58], r13d
+    mov     [r12 + 0x5C], r14d
+    mov     [r12 + 0x60], ebx               ; ep_rank
+    mov     dword [r12 + 0x64], MS_ROUTED_SCALE_F32
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [r12 + 0x68], rdx
+    mov     qword [r12 + 0x70], 0           ; no logits copy
+    mov     dword [r12 + 0x78], 0           ; poll limit: kernel default
+    lea     eax, [r13d + 47]
+    xor     edx, edx
+    mov     ecx, 48
+    div     ecx                             ; row tiles
+    mov     [r12 + 0x7C], eax
+    mov     r14d, 512                       ; one tile: every second workgroup is idle (kernel header)
+    cmp     eax, 1
+    je      .grid
+    mov     r14d, eax
+    shl     r14d, 8
+.grid:
+    inc     r14d
+    shl     r14d, 5                         ; workgroups of 32 threads
+    mov     edi, ebx
+    mov     esi, CK_ROUTER_FUSED
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, r14d
+    mov     edi, ebx
+    mov     r8d, 32
+    mov     r9d, CB_RF_LDS
+    call    kfd_mgpu_enqueue
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; cb_ka_align128(edi = g): the next cb_alloc_ka of GPU g starts a 128 B line
 cb_ka_align128:
     mov     eax, edi
@@ -4072,6 +4195,51 @@ cb_shq2_start:
     pop     rbx
     ret
 
+; Pieces of the small-step MoE layer (ergo_cb_forward: ebx = g, rbp = CbGpuWs*, [rsp + 8] = M, [rsp + 24] = ErgoLayer*)
+; Shared down without a barrier -> rows M..2M-1 of the all-reduce input
+%macro CB_SH_DN_BESIDE 0
+    KSTAG   PH_SH_DN
+    mov     dword [cb_dg_nobar], 1
+    mov     dword [cb_dg_alt], 1
+    mov     r8, [rsp + 24]
+    mov     r10, [r8 + ErgoLayer.shared_dn]
+    mov     r11, [cb_p2p_a + rbx*8]
+    mov     eax, [rsp + 8]
+    shl     rax, 14                 ; BF16 row = 16 KiB
+    add     r11, rax
+    mov     eax, [rsp + 8]
+    CB_DENSE DG_SHDN, ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax
+    mov     dword [cb_dg_nobar], 0
+    mov     dword [cb_dg_alt], 0
+%endmacro
+; All-reduce of those rows + the shared expert's output RMSNorm -> sh_f32 (the FFN tail adds it), with a barrier
+%macro CB_SH_AR_NORM 0
+    KSTAG   PH_AR_SH
+    test    ebx, ebx
+    jnz     %%slot_ok
+    call    cb_ar_begin             ; same inbox slots on every GPU
+%%slot_ok:
+    mov     r8, [rsp + 24]
+    mov     eax, [rsp + 8]
+    shl     rax, 14                 ; BF16 row = 16 KiB
+    add     rax, [cb_p2p_a + rbx*8]
+    mov     [cb_at + CbAt.in], rax
+    mov     rdx, [rbp + CbGpuWs.sh_f32]
+    mov     [cb_at + CbAt.res], rdx
+    mov     rdx, [r8 + ErgoLayer.shared_out_norm]
+    mov     [cb_at + CbAt.pw], rdx
+    mov     edi, ebx
+    mov     esi, CK_AR2_NORM
+    mov     edx, [rsp + 8]
+    call    cb_disp_ar_tail
+%endmacro
+; eax = 1 when the expert down runs beside that all-reduce (fused router)
+%macro CB_RF_DN_BESIDE 0
+    mov     eax, [cb_rf_now]
+    and     eax, [cb_sm_ov_now]
+    and     eax, [cb_ar_tail_now]
+%endmacro
+
 ; ============================================================================
 ; i32 ergo_cb_forward(rdi = const CbFwdArgs *args) -> eax = 0 or < 0
 ; 64-layer ragged paged continuous-batching Ergo forward (TP4/EP4)
@@ -4230,6 +4398,22 @@ muse_cb_forward_816b:
     mov     esi, [rsp + 48]
     call    cb_kstamp_begin         ; sampled steps: arm per-kernel stamps (preserves all)
     call    cb_shq2_set             ; [cb_shq2_now] from M (r12 = CbFwdArgs)
+    xor     eax, eax                ; fused router: 16-row expert tiles, up to CB_RF_MAX_M rows, scratch allocated, and not
+%ifdef ERGO_MOE_TEP4                ; beside the second queue (which starts behind the router GEMM)
+    cmp     dword [ergo_router_fused], 0
+    je      .rf_set
+    cmp     dword [cb_shq2_now], 0
+    jne     .rf_set
+    cmp     dword [rsp + 8], CB_RF_MAX_M
+    ja      .rf_set
+    cmp     dword [rsp + 72], 4
+    jne     .rf_set
+    cmp     qword [cb_ws + CbGpuWs.rf_cur], 0
+    je      .rf_set
+    mov     eax, 1
+.rf_set:
+%endif
+    mov     [cb_rf_now], eax
     rdtsc
     shl     rdx, 32
     or      rax, rdx
@@ -5233,6 +5417,17 @@ muse_cb_forward_816b:
 
 .moe_layer:
     KSTAG   PH_ROUTER_GEMM
+    cmp     dword [cb_rf_now], 0
+    je      .rf_off
+    ; Fused router (B1 + B2 + B4t), beside it the shared up and the quantization; then [expert up, shared down], then
+    ; [shared all-reduce + norm, expert down]
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    mov     edx, [rsp + 76]
+    mov     rcx, r8
+    call    cb_disp_router_fused
+    jmp     .sq_no
+.rf_off:
     ; B1. Router logits: [M, 8192] x gate_kernel[256, 8192]^T -> F32 [M, 256]
     mov     r10, [r8 + ErgoLayer.gate_kernel]
     mov     eax, [rsp + 8]
@@ -5267,6 +5462,8 @@ muse_cb_forward_816b:
 %endif
 
     KSTAG   PH_ROUTER
+    cmp     dword [cb_rf_now], 0
+    jne     .rf_tiles
     ; B2. k_ergo_router: sigmoid + bias top-8, renorm * sqrt(8), EP4 local ids
     mov     edi, ebx
     mov     esi, 48
@@ -5300,19 +5497,7 @@ muse_cb_forward_816b:
 
     cmp     dword [cb_sm_ov_now], 0
     je      .ov_dn_done
-    KSTAG   PH_SH_DN                ; small step: shared down beside the top-8 -> rows M..2M-1 of the all-reduce input
-    mov     dword [cb_dg_nobar], 1
-    mov     dword [cb_dg_alt], 1
-    mov     r8, [rsp + 24]
-    mov     r10, [r8 + ErgoLayer.shared_dn]
-    mov     r11, [cb_p2p_a + rbx*8]
-    mov     eax, [rsp + 8]
-    shl     rax, 14                 ; BF16 row = 16 KiB
-    add     r11, rax
-    mov     eax, [rsp + 8]
-    CB_DENSE DG_SHDN, ebx, r11, [rbp + CbGpuWs.ffn_mid_bf16], r10, eax
-    mov     dword [cb_dg_nobar], 0
-    mov     dword [cb_dg_alt], 0
+    CB_SH_DN_BESIDE                 ; small step: shared down beside the top-8
 .ov_dn_done:
 
 %ifdef ERGO_MOE_TEP4
@@ -5360,27 +5545,9 @@ muse_cb_forward_816b:
     je      .sh_ar_done
     cmp     dword [cb_ar_tail_now], 0
     je      .sh_ar_done
-    KSTAG   PH_AR_SH
-    ; Small step: all-reduce of the shared expert's partials (cb_p2p_a rows M..2M-1, written beside the top-8) + its
-    ; output RMSNorm -> sh_f32; the expert up GEMM starts beside it (no barrier) and the FFN tail adds sh_f32.
-    test    ebx, ebx
-    jnz     .sh_slot_ok
-    call    cb_ar_begin             ; same inbox slots on every GPU
-.sh_slot_ok:
-    mov     r8, [rsp + 24]
-    mov     eax, [rsp + 8]
-    shl     rax, 14                 ; BF16 row = 16 KiB
-    add     rax, [cb_p2p_a + rbx*8]
-    mov     [cb_at + CbAt.in], rax
-    mov     rdx, [rbp + CbGpuWs.sh_f32]
-    mov     [cb_at + CbAt.res], rdx
-    mov     rdx, [r8 + ErgoLayer.shared_out_norm]
-    mov     [cb_at + CbAt.pw], rdx
-    mov     edi, ebx
-    mov     esi, CK_AR2_NORM
-    mov     edx, [rsp + 8]
-    call    cb_disp_ar_tail
+    CB_SH_AR_NORM                   ; the expert up GEMM starts beside it (no barrier)
 .sh_ar_done:
+.rf_tiles:
 
     ; B5t. tep4 expert up (TDM row gather, relu^2 -> MXFP8 tile rows)
     mov     edi, ebx
@@ -5437,18 +5604,39 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, r13d
+    cmp     dword [cb_rf_now], 0
+    jne     .t4_up_bar              ; behind the fused router
     mov     eax, [cb_sm_ov_now]
     and     eax, [cb_ar_tail_now]
     jnz     .t4_up_nb
+.t4_up_bar:
     call    kfd_mgpu_enqueue
     jmp     .t4_up_done
 .t4_up_nb:
     call    kfd_mgpu_enqueue_nobar  ; beside the shared all-reduce (whose barrier waited for the bucket pass)
 .t4_up_done:
+    cmp     dword [cb_rf_now], 0
+    je      .rf_sh_done
+    cmp     dword [cb_sm_ov_now], 0
+    je      .rf_sh_done
+    CB_SH_DN_BESIDE                 ; beside the expert up
+    cmp     dword [cb_ar_tail_now], 0
+    je      .rf_sh_tag
+    CB_SH_AR_NORM                   ; its barrier waits for both; the expert down starts beside it
+.rf_sh_tag:
+    KSTAG   PH_ROUTER
+.rf_sh_done:
 
     ; B6t. tep4 expert down -> BF16 tile rows (in tile_dn_f32)
-    mov     edi, ebx
+    CB_RF_DN_BESIDE
     mov     esi, T4D(KARG_SIZE)
+    test    eax, eax
+    jz      .t4_dn_ka
+    mov     edi, ebx
+    call    cb_ka_align128          ; no acquire fence: the kernarg needs its own 128 B lines
+    mov     esi, (T4D(KARG_SIZE) + 127) & ~127
+.t4_dn_ka:
+    mov     edi, ebx
     call    cb_alloc_ka
     mov     r8, [rsp + 24]
     mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
@@ -5499,7 +5687,14 @@ muse_cb_forward_816b:
     mov     edi, ebx
     mov     r8d, 128
     mov     r9d, r13d
+    CB_RF_DN_BESIDE
+    test    eax, eax
+    jnz     .t4_dn_nb
     call    kfd_mgpu_enqueue
+    jmp     .t4_dn_done
+.t4_dn_nb:
+    call    kfd_mgpu_enqueue_nobar  ; beside the shared all-reduce
+.t4_dn_done:
 
     ; B7t. per-route expert_output_norm * topk weight, summed -> BF16 cb_p2p_a[g]
     mov     edi, ebx
