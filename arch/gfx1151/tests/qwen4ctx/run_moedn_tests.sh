@@ -30,7 +30,7 @@ for t in q5k q6k; do
   out=$(run $t "${k[@]}" --plant); rc=$?
   run_failed "$t --plant" $rc || { [ $rc -eq 0 ] && tail -1 <<<"$out" | grep -q "PLANTS CAUGHT"; } ||
     { echo "PLANT NOT CAUGHT $t"; fail=1; }
-  if [ $# -gt 0 ]; then out=$(run $t "${k[@]}" "$@" 0); rc=$?; run_failed "$t $*" $rc || grep "us," <<<"$out"; fi
+  if [ $# -gt 0 ]; then out=$(run $t "${k[@]}" "$@" 0); rc=$?; run_failed "$t $*" $rc || { [ $rc -eq 0 ] && grep "us," <<<"$out"; } || fail=1; fi
 done
 [ $fail -eq 0 ] && echo "ALL MOEDN GPU TESTS PASS" || echo "MOEDN GPU TESTS FAILED"
 exit $fail
