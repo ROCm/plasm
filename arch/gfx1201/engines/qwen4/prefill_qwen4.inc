@@ -157,9 +157,10 @@
 %define PFK_G_MTP_HC_DN (26*8)
 %define PFK_G_MTP_HC_UP (27*8)
 %define PFK_G_MTP_QSA_IN (28*8)
-%define PF_NKERN        29
+%define PFK_G_GDN_BA    (29*8)
+%define PF_NKERN        30
 %define PF_CODE_SIZE    0x80000     ; 512 KiB (pf_gemm blobs ~400 KiB at one PF_C)
 
-%define PF_GDN_LDS      33280       ; pf_gdn_scan group segment (gen_pf.py GDN_LDS)
+%define PF_GDN_LDS      20736       ; pf_gdn_scan 64-WG group segment (gen_pf.py GDN_LDS = 0x5100)
 
 %endif

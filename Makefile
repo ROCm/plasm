@@ -4,7 +4,8 @@
 #                   engine and check that it is static with a non-executable stack
 #   make test-cpu   the tests that run on the CPU
 #   make gfx1151    gfx1151 port: translate the gfx1201 kernels, build the native gfx1151 kernels and the qwen4
-#                   serve engine with chunked prefill (arch/gfx1151/README.md; ROCm LLVM >= 20)
+#                   serve engine with chunked prefill (arch/gfx1151/README.md; ROCm LLVM >= 20; some kernels do
+#                   not round-trip with newer LLVM)
 #   make gfx1100    RDNA3 port (gfx1100, gfx1101, gfx1102): translate the gfx1201 kernels and build the
 #                   qwen4 engine
 #   make clean
@@ -131,9 +132,10 @@ verify-gfx1250-strict:
 
 G1151_LISTS := $(G1151)/translate/lists/qwen4_mtp3.txt $(G1151)/translate/lists/qwen4_other.txt
 
-# gfx1151 native kernels (CPU only): QSA, MTP-draft screen, chunked prefill, pf_gemm, decode, Q4_0 / BF16 / Q8 GEMVs
+# gfx1151 native kernels (CPU only): QSA (F32 for unit tests + F16 KV for engine), MTP-draft screen, chunked prefill, pf_gemm, decode, Q4_0 / BF16 / Q8 GEMVs
 gfx1151-kernels:
 	bash $(G1151)/engines/qwen4ctx/build_qsa.sh
+	QSA_KV_F16=1 OUT=$(CURDIR)/$(G1151)/engines/qwen4ctx/build-f16 bash $(G1151)/engines/qwen4ctx/build_qsa.sh
 	bash $(G1151)/engines/qwen4ctx/build_lmh.sh
 	bash $(G1151)/engines/qwen4ctx/build_prefill.sh
 	bash $(G1151)/engines/qwen4ctx/pf_gemm/build_pf.sh
@@ -153,6 +155,7 @@ verify-gfx1151: gfx1151-kernels
 
 verify-gfx1100:
 	bash $(G1100)/engines/qwen4ctx/build_qsa.sh
+	QSA_KV_F16=1 bash $(G1100)/engines/qwen4ctx/build_qsa.sh
 	bash $(G1100)/engines/qwen4ctx/build_prefill.sh
 	bash $(G1100)/engines/qwen4ctx/pf_gemm/build_pf.sh
 	bash $(G1100)/tests/qwen4ctx/build_gpu_tests.sh
@@ -178,7 +181,7 @@ gfx1151: gfx1151-kernels
 gfx1100:
 	bash $(G1100)/translate/build_kernels.sh -o $(CURDIR)/$(G1100)/build/isa \
 	     $(G1100)/translate/lists/qwen4_mtp3.txt $(G1100)/translate/lists/qwen4_other.txt
-	bash $(G1100)/engines/qwen4ctx/build_qsa.sh
+	QSA_KV_F16=1 bash $(G1100)/engines/qwen4ctx/build_qsa.sh
 	bash $(G1100)/tools/build_qwen4.sh
 
 clean:
@@ -208,7 +211,7 @@ clean:
 	$(MAKE) -C $(G1250)/engines/ergo clean
 	$(MAKE) -C serving clean
 	$(MAKE) -C baremetal clean
-	rm -rf $(G1151)/engines/qwen4ctx/build $(G1151)/engines/qwen4ctx/build-prefill \
+	rm -rf $(G1151)/engines/qwen4ctx/build $(G1151)/engines/qwen4ctx/build-f16 $(G1151)/engines/qwen4ctx/build-prefill \
 	       $(G1151)/engines/qwen4ctx/pf_gemm/build $(G1151)/build $(G1151)/tests/p1/build
-	rm -rf $(G1100)/engines/qwen4ctx/build $(G1100)/engines/qwen4ctx/build-prefill \
+	rm -rf $(G1100)/engines/qwen4ctx/build $(G1100)/engines/qwen4ctx/build-f16 $(G1100)/engines/qwen4ctx/build-prefill \
 	       $(G1100)/engines/qwen4ctx/pf_gemm/build $(G1100)/build $(G1100)/tests/p1/build

@@ -22,6 +22,10 @@
 // Launch: block 128, lds 0 (the host may pass more; it is not used). nrows 1..8: grid ceil(nv_max/128)*128 threads.
 // nrows > 8 (batched, chunked prefill, up to 512 rows): grid ceil(nv_max of all rows/128)*64*128; workgroup g is
 // column workgroup g >> 6 of the 8-row sub-group g & 63 (see the prologue); the kernarg nv_max is not used.
+// Built with QSA_SCORE_FLAT (build_qsa.sh sets it for MCPU=gfx1201) there is no batched mode: any nrows, grid
+// ceil(nv_max/128)*128, every workgroup runs all the rows. arch/gfx1201/engines/qwen4/prefill_qwen4.asm launches
+// its groups of up to QSA_B_MAX = 64 rows that way; the batched grid belongs to the gfx1151 prefill
+// (arch/gfx1151/engines/qwen4/prefill_qwen4.asm).
 .amdgcn_target "amdgcn-amd-amdhsa--gfx1151"
 .text
 .globl k_qsa_score
@@ -51,6 +55,7 @@ k_qsa_score:
     s_load_b256     s[4:11], s[0:1], 0x0        // s[4:5] iq, s[6:7] ip, s[8:9] scores, s10 pos0, s11 nrows
     s_load_b64      s[12:13], s[0:1], 0x20      // s12 stride, s13 nv_max
     s_waitcnt       lgkmcnt(0)
+.ifndef QSA_SCORE_FLAT
     // batched launch (nrows > 8, chunked prefill): workgroup g = column workgroup (g >> 6) of sub-group (g & 63),
     // rows 8 (g & 63) .. +7, each exactly as a launch of its own (its pos0, q / score rows, nv_max); sub-groups
     // whose rows are all dense (nv_max <= 512) write nothing, as the host never launched them
@@ -78,6 +83,9 @@ k_qsa_score:
     s_cbranch_scc1  .Lend
 .Lone:
     s_lshl_b32      s14, s88, 7
+.else
+    s_lshl_b32      s14, s2, 7
+.endif
     v_add_nc_u32    v1, s14, v0                 // v1 = c (block)
     v_cmp_gt_u32    vcc_lo, s13, v1             // c < nv_max
     s_and_saveexec_b32 s15, vcc_lo

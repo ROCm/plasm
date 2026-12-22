@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""gen_pf.py - generate the chunked-prefill kernels (gfx11.0 LLVM AMDGPU assembly).
+"""gen_pf.py - generate the chunked-prefill kernels (gfx1151 LLVM AMDGPU assembly).
 
 Usage: python3 -I gen_pf.py <out_dir>
-Writes one <name>.s per kernel. build_prefill.sh checks these against the committed files
-before applying the shared gfx11.0 rules to the expanded LLVM assembly.
+Writes one <name>.s per kernel. The generated .s files are committed next to this script, so a box
+build needs only llvm-mc, ld.lld and arch/gfx1151/tools/mkblob.py (build_prefill.sh).
 
 Kernels (shapes are Qwen4-35B-A3B constants; one prefill chunk = n <= PF_C rows):
   pf_gdn_scan         gated delta rule over n tokens, 32 v-heads x 128 x 128 f32 state held in VGPRs
@@ -21,11 +21,13 @@ not apply. In f32 the WY form costs ~11 MFLOP per head per 64 tokens (K K^T, Q K
 W S0, Q S0, masked P V, K^T V) = ~172 KFLOP per head-token, against 65 KFLOP (4 x 128 x 128) for the
 recurrence. The recurrence's time dependency is hidden by 4096 independent state columns (32 heads x
 128), and the state is read and written once per chunk either way. Per token per layer: ~470 VALU
-instructions per wave x 128 waves, 53.5 KB of rows + 8 KB of state per token at PF_C = 512.
+instructions per wave x 128 waves -> ~0.32 us on 40 CUs at 2.9 GHz, against a 0.24 us bandwidth
+floor (53.5 KB of rows + 8 KB of state per token at PF_C = 512): VALU-bound, ~65% of the floor.
 
-Every kernel: wave32, kernarg pointer in s[0:1], workgroup id X in s2 after the entry move,
-FP32 denormals kept and IEEE mode off. check_vopd() enforces operand parity on the generated
-text (isa-map.tsv hz_vopd_interlock). The build inserts TRANS-use waits and pads the user SGPRs.
+Every kernel: wave32, kernarg pointer in s[0:1], workgroup id x in s2 (Plasm's dispatch ABI),
+FP32 denormals kept and IEEE mode off (Plasm's descriptor bits). gfx1151 hazards: data dependencies
+are interlocked (isa-map.tsv hz_data_dep); the only rule these kernels can hit is the VOPD operand
+parity rule (hz_vopd_interlock), which check_vopd() enforces on the generated text.
 """
 
 import os
@@ -177,9 +179,8 @@ def q8_1_block(k, val, lane, xaddr, vt, sbase):
 # pf_gdn_scan
 # ------------------------------------------------------------------------------------------------
 GDN_TB = 16  # tokens per LDS block
-GDN_QN, GDN_KN, GDN_VL, GDN_OL = 0x0000, 0x2000, 0x4000, 0x6000
-GDN_GB, GDN_RED = 0x8000, 0x8100
-GDN_LDS = 0x8200
+GDN_QN, GDN_KN, GDN_VL, GDN_GB = 0x0000, 0x2000, 0x4000, 0x5000
+GDN_LDS = 0x5100  # 20,736 B (<= 32 KiB -> no R9700 1 WG/CU LDS cliff; 64 WGs fill all 64 CUs!)
 S0 = 128  # S[i] (row i of this lane's column j) lives in v[128 + i]
 
 
@@ -189,31 +190,24 @@ def gen_gdn_scan():
         """
 pf_gdn_scan - Qwen4 gated delta rule over one prefill chunk (n tokens), state resident in VGPRs.
 
-One workgroup per v-head hv (32 WGs x 128 threads = 4 waves). Thread tid owns state column j = tid:
+Two workgroups per v-head hv (64 WGs x 64 threads = 2 waves/WG; fills all 64 R9700 CUs, LDS 20,736 B):
+  hv = tgid >> 1 (0..31), half = tgid & 1 (0..1), column j = half*64 + tid (0..63 or 64..127).
 S[hv][i][j] for i = 0..127 sits in v[128..255] for the whole chunk, so the 64 KiB head state is read
-and written once per chunk. Per token t (Plasm's k_delta128 math, same instruction sequence):
-  q, k = qkv_conv[t] head hk = hv & 15 (GGUF tiled order); q <- q * rsq(sum q^2 + 1e-6) / sqrt(128),
-  k <- k * rsq(sum k^2 + 1e-6); b = sigmoid(beta[hv]); g = exp(ssm_a * softplus(alpha + dt_bias)),
-  softplus threshold 20; kv = sum_i S[i][j] k[i]; delta = (v[j] - g * kv) * b;
-  S[i][j] = S[i][j] * g + k[i] * delta; o[j] = sum_i S[i][j] q[i];
-  y[j] = o[j] * rsq(sum_j o^2 / 128 + 1e-6) * ssm_norm[j] * sigmoid(z[hv][j]) -> Q8_1 (40 B / 32).
-k[i] and q[i] reach every lane by DPP row_share from a 16-lane copy (lane r holds elements 8r..8r+7),
-so the per-token loop is 128 DPP FMAs (kv) + 64 VOPD muls + 256 DPP FMAs (update, o) and no LDS traffic
-beyond 5 broadcast loads. Sums use 4 partial accumulators (float reassociation vs k_delta128).
-Phases per block of 16 tokens: A (q/k L2 norms, g/b, v into LDS), B (sequential scan), C (RMSNorm,
-gate, Q8_1). End: S written back in place (the slot decode reads next).
+and written once per chunk. Writes pre-norm o[t][hv][j] in-place into qkv_conv[t] + 16384 + hv*512 + j*4
+(after loading V[t] into LDS for each 16-token block); followed by k_gdn_norm_gate_q8 for RMSNorm +
+ssm_norm * sigmoid(z) -> Q8_1 (matching Plasm's B=4/B=8 decode epilogue).
 
-Kernarg (72 B):
-  +0x00 u64 out_q8    Q8_1 rows, 5120 B per token (4096 values)
-  +0x08 u64 qkv_conv  f32 rows, 32768 B per token: Q[2048] | K[2048] | V[4096]
-  +0x10 u64 z         f32, 49152 B per token (pass QKVZ + 32768)
+Kernarg (72 B, shared with k_gdn_norm_gate_q8):
+  +0x00 u64 out_q8    Q8_1 rows, 5120 B per token (used by k_gdn_norm_gate_q8)
+  +0x08 u64 qkv_conv  f32 rows, 32768 B per token: Q[2048] | K[2048] | V[4096] (V overwritten with o)
+  +0x10 u64 z         f32, 49152 B per token (used by k_gdn_norm_gate_q8)
   +0x18 u64 ba        f32 rows, 256 B per token: beta[32] | alpha[32]
   +0x20 u64 state     f32 [32][128][128] (in place)
   +0x28 u64 dt_bias   f32[32]
   +0x30 u64 ssm_a     f32[32]
-  +0x38 u64 ssm_norm  f32[128]
+  +0x38 u64 ssm_norm  f32[128] (used by k_gdn_norm_gate_q8)
   +0x40 u32 n_tok     1 .. PF_C; rows up to ceil16(n) must be addressable (read, values unused)
-Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
+Launch: block_x = 64, grid_x = 64 * 64, lds_bytes = %d
 """
         % GDN_LDS
     )
@@ -221,26 +215,26 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k("s_load_b256 s[12:19], s[0:1], 0x20")
     k("s_load_b32 s20, s[0:1], 0x40")
     k("v_and_b32_e32 v1, 31, v0")  # lane
-    k("v_lshlrev_b32_e32 v2, 2, v0")  # j * 4
+    k("v_lshlrev_b32_e32 v5, 2, v0")  # tid * 4 (0..252, local V LDS col offset)
+    k("s_lshr_b32 s44, s2, 1")  # hv = tgid >> 1 (0..31)
+    k("s_and_b32 s45, s2, 1")  # half = tgid & 1 (0..1)
+    k("s_lshl_b32 s46, s45, 8")  # half * 256 bytes
+    k("v_add_nc_u32_e32 v2, s46, v5")  # j * 4 (0..252 or 256..508)
     k("v_and_b32_e32 v3, 15, v0")
     k("v_lshlrev_b32_e32 v3, 5, v3")  # (lane & 15) * 32: 16-lane copy offset
     k("v_lshlrev_b32_e32 v4, 4, v1")  # lane * 16
     k("v_lshrrev_b32_e32 v6, 5, v0")
-    k("v_readfirstlane_b32 s29, v6")  # wave id w
-    k("s_and_b32 s21, s2, 15")
+    k("v_readfirstlane_b32 s29, v6")  # wave id w (0..1)
+    k("s_and_b32 s21, s44, 15")
     k("s_lshl_b32 s21, s21, 9")  # hk * 512
-    k("s_lshl_b32 s22, s2, 9")  # hv * 512
-    k("s_lshl_b32 s23, s2, 2")  # hv * 4
+    k("s_lshl_b32 s22, s44, 9")  # hv * 512
+    k("s_lshl_b32 s23, s44, 2")  # hv * 4
     k("s_mov_b32 s38, 0x76543210")
     k("s_mov_b32 s39, 0xfedcba98")
-    for i, st in enumerate((16, 8, 4, 2, 1)):
-        k("v_xor_b32_e32 v%d, %d, v1" % (46 + i, st))
-        k("v_lshlrev_b32_e32 v%d, 2, v%d" % (46 + i, 46 + i))
     k("s_waitcnt lgkmcnt(0)")
     k("s_load_b32 s24, s[14:15], s23")  # dt_bias[hv]
     k("s_load_b32 s25, s[16:17], s23")  # ssm_a[hv]
-    k("global_load_b32 v5, v2, s[18:19]")  # ssm_norm[j]
-    k("s_lshl_b32 s30, s2, 16")
+    k("s_lshl_b32 s30, s44, 16")
     add64(k, 12, 12, "s30")  # state head base
     k("s_mov_b32 s32, s12")
     k("s_mov_b32 s33, s13")
@@ -257,10 +251,10 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k.label(".Lgdn_blk")
     k("s_sub_u32 s27, s20, s26")
     k("s_min_u32 s27, s27, %d" % GDN_TB)  # nb
-    # ---- phase A: q/k L2 norms, wave w handles u = w, w+4, w+8, w+12
-    for kk in range(4):
+    # ---- phase A: q/k L2 norms, 2 waves handle u = w, w+2, ..., w+14
+    for kk in range(8):
         skip = ".Lgdn_pa%d" % kk
-        k("s_add_u32 s28, s29, %d" % (4 * kk))
+        k("s_add_u32 s28, s29, %d" % (2 * kk))
         k("s_cmp_ge_u32 s28, s27")
         k("s_cbranch_scc1 %s" % skip)
         k("s_add_u32 s50, s26, s28")  # t
@@ -304,7 +298,7 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
         add64(k, 32, 32, "0x8000")
     k("s_waitcnt vmcnt(0)")
     for u in range(GDN_TB):
-        k("ds_store_b32 v2, v%d offset:%d" % (64 + u, GDN_VL + u * 512))
+        k("ds_store_b32 v5, v%d offset:%d" % (64 + u, GDN_VL + u * 256))
     # g, b per token: wave 0, lane u < nb
     k("s_cmp_lg_u32 s29, 0")
     k("s_cbranch_scc1 .Lgdn_gb_done")
@@ -341,14 +335,15 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k.label(".Lgdn_gb_done")
     k("s_waitcnt lgkmcnt(0)")
     k("s_barrier")
-    # ---- phase B: sequential scan
+    # ---- phase B: sequential scan -> writes pre-norm o in-place to qkv_conv[t] + 0x4000 + hv*512 + j*4
     k("s_mov_b32 s28, 0")
     k.label(".Lgdn_scan")
     k("s_lshl_b32 s48, s28, 9")
     k("s_lshl_b32 s49, s28, 4")
+    k("s_lshl_b32 s51, s28, 8")
     k("v_add_nc_u32_e32 v6, s48, v3")
     k("v_mov_b32_e32 v7, s49")
-    k("v_add_nc_u32_e32 v8, s48, v2")
+    k("v_add_nc_u32_e32 v8, s51, v5")
     k("ds_load_b128 v[16:19], v6 offset:%d" % GDN_KN)
     k("ds_load_b128 v[20:23], v6 offset:%d" % (GDN_KN + 16))
     k("ds_load_b128 v[24:27], v6 offset:%d" % GDN_QN)
@@ -384,67 +379,15 @@ Launch: block_x = 128, grid_x = 32 * 128, lds_bytes = %d
     k("v_add_f32_e32 v36, v36, v37")
     k("v_add_f32_e32 v38, v38, v39")
     k("v_add_f32_e32 v36, v36, v38")
-    k("ds_store_b32 v8, v36 offset:%d" % GDN_OL)
+    k("s_add_u32 s50, s26, s28")
+    k("s_lshl_b32 s30, s50, 15")
+    k("s_add_u32 s30, s30, s22")
+    add64(k, 32, 6, "s30")
+    add64(k, 32, 32, "0x4000")
+    k("global_store_b32 v2, v36, s[32:33]")
     k("s_add_u32 s28, s28, 1")
     k("s_cmp_lt_u32 s28, s27")
     k("s_cbranch_scc1 .Lgdn_scan")
-    # ---- phase C1: per-wave partial sum of o^2 per token
-    k("s_mov_b32 s28, 0")
-    k.label(".Lgdn_c1")
-    k("s_lshl_b32 s48, s28, 9")
-    k("v_add_nc_u32_e32 v8, s48, v2")
-    k("ds_load_b32 v9, v8 offset:%d" % GDN_OL)
-    k("s_waitcnt lgkmcnt(0)")
-    k("v_mul_f32_e32 v9, v9, v9")
-    wave_sum(k, 9, 10, 38, 39)
-    k("s_lshl_b32 s30, s28, 4")
-    k("s_lshl_b32 s31, s29, 2")
-    k("s_add_u32 s30, s30, s31")
-    k("v_mov_b32_e32 v10, s30")
-    k("s_mov_b32 exec_lo, 1")
-    k("ds_store_b32 v10, v9 offset:%d" % GDN_RED)
-    k("s_mov_b32 exec_lo, -1")
-    k("s_add_u32 s28, s28, 1")
-    k("s_cmp_lt_u32 s28, s27")
-    k("s_cbranch_scc1 .Lgdn_c1")
-    k("s_waitcnt lgkmcnt(0)")
-    k("s_barrier")
-    # ---- phase C2: RMSNorm * ssm_norm * sigmoid(z) -> Q8_1
-    k("s_mov_b32 s28, 0")
-    k.label(".Lgdn_c2")
-    k("s_lshl_b32 s48, s28, 9")
-    k("s_lshl_b32 s49, s28, 4")
-    k("v_add_nc_u32_e32 v8, s48, v2")
-    k("v_mov_b32_e32 v7, s49")
-    k("ds_load_b32 v9, v8 offset:%d" % GDN_OL)
-    k("ds_load_b128 v[10:13], v7 offset:%d" % GDN_RED)
-    k("s_add_u32 s50, s26, s28")
-    k("s_mul_i32 s30, s50, 0xc000")
-    k("s_add_u32 s30, s30, s22")
-    add64(k, 32, 8, "s30")
-    k("global_load_b32 v14, v2, s[32:33]")  # z[t][hv][j]
-    k("s_waitcnt lgkmcnt(0)")
-    k("v_add_f32_e32 v10, v10, v11")
-    k("v_add_f32_e32 v10, v10, v12")
-    k("v_add_f32_e32 v10, v10, v13")
-    k("v_mul_f32_e32 v10, 0x3c000000, v10")  # / 128
-    k("v_add_f32_e32 v10, %s, v10" % EPS)
-    k("v_rsq_f32_e32 v10, v10")
-    k("v_mul_f32_e32 v9, v9, v10")
-    k("v_mul_f32_e32 v9, v9, v5")
-    k("s_waitcnt vmcnt(0)")
-    sigmoid(k, 14, 14)
-    k("v_mul_f32_e32 v9, v9, v14")
-    k("s_mul_i32 s30, s50, 0x1400")  # t * 5120
-    k("s_lshl_b32 s31, s2, 2")
-    k("s_add_u32 s31, s31, s29")
-    k("s_mul_i32 s31, s31, 40")  # Q8_1 block (hv*4 + w)
-    k("s_add_u32 s30, s30, s31")
-    add64(k, 40, 4, "s30")
-    q8_1_block(k, 9, 1, 46, 51, 40)
-    k("s_add_u32 s28, s28, 1")
-    k("s_cmp_lt_u32 s28, s27")
-    k("s_cbranch_scc1 .Lgdn_c2")
     k("s_barrier")  # LDS reuse by the next block
     k("s_add_u32 s26, s26, %d" % GDN_TB)
     k("s_cmp_lt_u32 s26, s20")
@@ -1047,12 +990,28 @@ GEN = {
 
 
 def main():
-    out = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+    args = sys.argv[1:]
+    arch = "gfx1151"
+    if "--arch" in args:
+        i = args.index("--arch")
+        arch = args[i + 1]
+        del args[i : i + 2]
+    if arch not in ("gfx1151", "gfx1201"):
+        sys.exit(f"unsupported --arch {arch}")
+    out = args[0] if args else os.path.dirname(os.path.abspath(__file__))
+    os.makedirs(out, exist_ok=True)
+    if arch == "gfx1201":
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from gfx12_asm import translate_gfx11_to_gfx12
+    else:
+        translate_gfx11_to_gfx12 = None
     for name, fn in GEN.items():
         txt = fn()
         bad = check_vopd(txt)
         if bad:
             sys.exit("%s: VOPD parity violations: %s" % (name, bad[:3]))
+        if translate_gfx11_to_gfx12 is not None:
+            txt = translate_gfx11_to_gfx12(txt)
         with open(os.path.join(out, name + ".s"), "w") as f:
             f.write(txt)
         n = sum(1 for l in txt.split("\n") if l.startswith("    ") and not l.strip().startswith(("//", ".")))

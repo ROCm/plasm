@@ -103,6 +103,7 @@ extern g_ple_cur
 %ifdef PF_QSA
 extern g_ctx
 %endif
+extern g_samp_active
 
 global qwen4_prefill_chunk
 
@@ -128,7 +129,11 @@ PF_INCBIN pfb_attn_dense, "build/pf_misc_attn_dense.bin"
 PF_INCBIN pfb_rowdot,     "build/pf_misc_rowdot.bin"
 PF_INCBIN pfb_mtp_pack,   "build/pf_misc_mtp_pack.bin"
 PF_INCBIN pfb_rowcopy,    "build/pf_misc_rowcopy.bin"
+%ifdef QSA_KV_F16                       ; f16 K/V context store (qwen4_ctx.inc): the variant whose mode 1 reads f16
+PF_INCBIN pfb_qsa_fattn,  "build/pf_qsa_fattn_kv16.bin"
+%else
 PF_INCBIN pfb_qsa_fattn,  "build/pf_qsa_fattn.bin"
+%endif
 PF_INCBIN pfb_hc_cn,      "build/pf_hc_cn.bin"
 PF_INCBIN pfb_hc_silu,    "build/pf_hc_silu.bin"
 PF_INCBIN pfb_moe_topk,   "build/pf_moe_topk.bin"
@@ -208,6 +213,7 @@ align 16
 pf_bo:          resq 1          ; activation rows (PF_BO_SIZE)
 %ifdef PF_QSA
 pf_kvs:         resq 1          ; K/V f16 hi/lo split, PF_KVS_LAYERS x PF_KVS_STRIDE (prefill_qwen4.inc)
+pf_kvs_ctx:     resq 1          ; the context store (g_ctx) pf_kvs was converted from (PF_KVS_LAYERS > 1 only)
 pf_kvs_hw:      resd QSA_CTX_LAYERS ; complete blocks of the layer converted (PF_KVS_LAYERS > 1 only)
 %endif
 %if PF_MOE_C != PF_C
@@ -839,18 +845,21 @@ pf_attn:
 ; ----------------------------------------------------------------------------
 ; pf_qsa_groups(ecx = 1: attention too, 0: indexer keys only), r15 = layer, r12d rows, r13d pos0.
 ; QSA launch sequence (qwen4_ctx.inc section 4, c..f) for the chunk, with prefill scratch in the PF BO:
-;   c. k_qsa_iprep on every row, QSA_B_MAX rows per launch (its limit); the first launch waits for the
+;   c. k_qsa_iprep on every row, PF_QSA_SUB = 8 rows per launch (its workgroup); the first launch waits for the
 ;      indexer GEMV, the others run with it: with pos0 % 4 == 0 every pooled block lies inside one launch,
 ;      so no launch reads an IK row another one writes (else each launch waits for the previous one).
 ;      Indexer q rows -> PFA_QSA_IQ, raw/pooled keys -> IK/IP.
-;   d. per group of <= PF_QSA_G rows with a sparse row: k_qsa_score per QSA_B_MAX rows (sub-groups with a
+;   d. per group of <= PF_QSA_G rows with a sparse row: k_qsa_score per PF_QSA_SUB rows (sub-groups with a
 ;      sparse row only; top-k reads no scores for dense rows), then k_qsa_topk -> the group's PFA_QSA_SEL rows.
 ;      Each row's selection uses only keys of rows <= itself, all written by c., so grouping changes nothing.
 ;   e. pf_qsa_fattn mode 1: K/V of the blocks the chunk appends -> f16 hi/lo (pf_kvs, persistent per layer).
 ;   f. pf_qsa_fattn mode 0 on every row (WMMA, groups of 2 rows): attention + normalize + gate -> PFA_ATTN_OUT.
 ; Top-k ncols = llama's value for a ubatch ending at pos0 + rows (llama's prefill ubatch is 512 = PF_C);
 ; with PF_C > 512, for the 512-row ubatch holding the group (PF_QSA_G divides 512).
+; PF_QSA_SUB: rows of one k_qsa_iprep workgroup and of one k_qsa_score sub-group (their batched modes start above
+; it). Not QSA_B_MAX (qwen4_ctx.inc), the rows of one QSA launch of the decode and of the gfx1201 prefill (64).
 ; ----------------------------------------------------------------------------
+%define PF_QSA_SUB      8
 pf_qsa_groups:
     push rbx
     push rbp
@@ -877,7 +886,7 @@ pf_qsa_groups:
     mov r14,rax                             ; layer context store
     mov rbp,rbx                             ; activation block of the rows
     mov r12d,r12d
-    ; c. k_qsa_iprep, QSA_B_MAX rows per launch
+    ; c. k_qsa_iprep, PF_QSA_SUB rows per launch
     xor r10d,r10d
     mov [rsp+8],r10d                        ; first row of the launch
     mov dword [rsp+20],1                    ; barrier
@@ -918,7 +927,7 @@ pf_qsa_groups:
     mov eax,r12d
     sub eax,r10d
     jbe .ip_done
-    mov ecx,QSA_B_MAX
+    mov ecx,PF_QSA_SUB
     cmp eax,ecx
     cmova eax,ecx
     mov [rsp+12],eax                        ; rows of the launch
@@ -1011,7 +1020,7 @@ pf_qsa_groups:
     mov [r9+KA_SC_NV_MAX],edx
     add edx,127
     and edx,~127
-    cmp eax,QSA_B_MAX
+    cmp eax,PF_QSA_SUB
     jbe .sc_one
     shl edx,6                               ; x 64 sub-groups
 .sc_one:
@@ -1818,6 +1827,23 @@ qwen4_prefill_chunk:
     jne .inited
     call pf_init
 .inited:
+%ifdef PF_QSA
+%if PF_KVS_LAYERS > 1
+    ; pf_kvs holds the converted K/V of one context store. A SERVE_CB build has one store per slot (main.asm
+    ; cb_bind_slot sets g_ctx): when this call's store is not the one pf_kvs was converted from, nothing in it is
+    ; this store's, so every layer converts from block 0 again (pf_qsa_groups e.)
+    mov rax,[g_ctx]
+    cmp rax,[pf_kvs_ctx]
+    je .kvs_same
+    mov [pf_kvs_ctx],rax
+%assign _l 0
+%rep QSA_CTX_LAYERS
+    mov dword [pf_kvs_hw + _l*4],0
+%assign _l (_l + 1)
+%endrep
+.kvs_same:
+%endif
+%endif
     mov r12d,[pf_n]
     mov r13d,[pf_pos0]
     mov rbx,[pf_bo]
@@ -2971,6 +2997,26 @@ pf_lm_tail:
     mov dword [r9+0x1C],Q4_N_EMBD
     mov edx,(Q4_N_VOCAB*8)
     ENQM KSLOT_GEMV_Q4_0, 32, 0, 1
+%ifdef QSA_CTX
+    ; a sampling request (main.asm sets g_samp_active; SERVE_CB, temperature > 0): the top 512 logits of the row
+    ; into HOST_SAMP_BUF for samp_sample_row instead of the argmax, as the shared prefill_qwen4.asm does
+    cmp dword [g_samp_active],0
+    je .lm_greedy
+    mov rax,[g_arena]
+    PF_KA r9
+    lea rdx,[rbx+ACT_LOGITS]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+HOST_SAMP_BUF]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_N_VOCAB
+    mov dword [r9+0x14],1
+    mov qword [r9+0x18],0
+    mov edx,1024
+    ENQM KSLOT_QSA_SAMP_TOPK, 1024, 17920, 1
+    pop rbx
+    ret
+.lm_greedy:
+%endif
     PF_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx

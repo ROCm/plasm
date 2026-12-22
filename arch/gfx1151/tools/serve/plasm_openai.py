@@ -165,9 +165,12 @@ class PlainTokenParser:
 
 
 class Engine:
-    def __init__(self, path, model_dir=""):
+    def __init__(self, path, model_dir="", qwen4_stats=True):
         self.path = path
         self.model_dir = model_dir
+        # Qwen4 SERVE_CB engines report speculation per request as M: (MTP=3) or F: (DFlash-2) lines; the Muse
+        # Glimmer engine uses R: lines and prints M: / F: lines that mean something else.
+        self.qwen4_stats = qwen4_stats
         self.lock = threading.Lock()
         self.stdin_lock = threading.Lock()
         self.map_lock = threading.Lock()
@@ -179,6 +182,7 @@ class Engine:
         self.next_id = 1
         self.queues = {}
         self.spec_stats = {}
+        self.mtp_stats = {}
         self.ready = False
         self.start()
 
@@ -216,6 +220,7 @@ class Engine:
         if self.is_cb:
             self.slot_sem = threading.Semaphore(self.max_slots)
             self.queues = {}
+            self.mtp_stats = {}
             self.reader = threading.Thread(target=self._cb_read_loop, daemon=True)
             self.reader.start()
         print(
@@ -238,6 +243,19 @@ class Engine:
                             q = self.queues.get(rid)
                         if q is not None:
                             q.put(("tok", tid))
+                elif self.qwen4_stats and line.startswith("M:"):
+                    parts = line.split(":")
+                    if len(parts) in (4, 5):
+                        rid = int(parts[1], 16)
+                        with self.map_lock:
+                            self.mtp_stats[rid] = ("mtp3", int(parts[2], 16), int(parts[3], 16), 3)
+                elif self.qwen4_stats and line.startswith("F:"):
+                    parts = line.split(":")
+                    if len(parts) in (4, 5):
+                        rid = int(parts[1], 16)
+                        df_k = int(parts[4], 16) if len(parts) == 5 else 5
+                        with self.map_lock:
+                            self.mtp_stats[rid] = ("dflash2", int(parts[2], 16), int(parts[3], 16), df_k)
                 elif line.startswith("R:"):
                     parts = line.split(":")
                     if len(parts) == 5:
@@ -260,10 +278,13 @@ class Engine:
                         with self.map_lock:
                             q = self.queues.pop(rid, None)
                             spec = self.spec_stats.pop(rid, None)
+                            mode, ms, ma, mk = self.mtp_stats.pop(rid, ("mtp3", 0, 0, 3))
                         if q is not None:
                             end_info = {"decoded": cnt}
                             if spec is not None:
                                 end_info["spec"] = spec
+                            elif self.qwen4_stats:
+                                end_info.update({"mode": mode, "steps": ms, "accepts": ma, "draft_k": mk})
                             q.put(("end", end_info))
                         self.slot_sem.release()
                 elif "FAIL" in line:
@@ -275,6 +296,7 @@ class Engine:
                     q.put(("err", "engine exited"))
                 self.queues.clear()
                 self.spec_stats.clear()
+                self.mtp_stats.clear()
             for _ in range(self.max_slots):
                 self.slot_sem.release()
             with contextlib.suppress(Exception):
@@ -355,7 +377,12 @@ class Engine:
                 yield "end", stats
                 return
             else:
-                for key, name in (("Decoded tokens: ", "decoded"), ("MTP steps: ", "steps")):
+                for key, name in (
+                    ("Decoded tokens: ", "decoded"),
+                    ("MTP steps: ", "steps"),
+                    ("DFlash2 steps: ", "df_steps"),
+                    ("DFlash2 accepts: ", "df_accepts"),
+                ):
                     if key in line:
                         stats[name] = int(line.split(key)[1].split()[0])
                 if "Decode time (ms): " in line:
@@ -420,7 +447,7 @@ class App:
             if not a.udata:
                 raise SystemExit("--udata is required when serving qwen4 models")
             self.vocab = Vocab(a.gguf, a.udata)
-        self.eng = Engine(a.engine, getattr(a, "model_dir", ""))
+        self.eng = Engine(a.engine, getattr(a, "model_dir", ""), qwen4_stats=self.arch == "qwen4")
 
     def make_parser(self, chat):
         if self.arch == "muse-glimmer" and chat:
@@ -657,17 +684,39 @@ class App:
                 yield r_d, c_tail
         t_end = time.monotonic()
         finish = "stop" if (stopped or n < mt) else "length"
-        steps = stats.get("steps", 0)
         dec = stats.get("decoded", n)
         spec = stats.get("spec")
+        if spec or self.arch != "qwen4":
+            # the engine's R: line (attempts, accepts, drafted; the read loop logged it), or MTP=3 step counts
+            steps = stats.get("steps", 0)
+            drafted = spec[2] if spec else 3 * steps
+            accepts = spec[1] if spec else (max(0, dec - steps) if steps else 0)
+        else:
+            # Qwen4: M: / F: lines of the SERVE_CB engine, or the stats lines of the SERVE_STDIN engine
+            steps = stats.get("df_steps", 0) or stats.get("steps", 0)
+            is_df = stats.get("df_steps", 0) > 0 or stats.get("mode") == "dflash2"
+            spec_mode = "dflash2" if is_df else "mtp3"
+            draft_k = stats.get("draft_k", (stats.get("df_b", 6) - 1) if is_df else 3)
+            drafted = max(1, draft_k) * steps
+            if is_df:
+                accepts = stats.get("df_accepts", stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0))
+            else:
+                accepts = stats.get("accepts", max(0, max(0, dec - 1) - steps) if steps else 0)
+            if steps > 0:
+                print(
+                    f"[spec-stats] mode={spec_mode} attempts={steps} accepts={accepts} drafted={drafted}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         timings = {
             "prompt_n": len(ids),
             "prompt_ms": round(1000 * ((t_first or t_end) - t0), 3),
             "predicted_n": n,
             "predicted_ms": round(1000 * (t_end - (t_first or t_end)), 3),
             "mtp_steps": steps,
-            "draft_n": spec[2] if spec else 3 * steps,
-            "draft_n_accepted": spec[1] if spec else (max(0, dec - steps) if steps else 0),
+            # each verify step checks its drafts; it emits its first token plus the accepted drafts
+            "draft_n": drafted,
+            "draft_n_accepted": accepts,
         }
         if spec:
             timings["spec_attempts"] = spec[0]

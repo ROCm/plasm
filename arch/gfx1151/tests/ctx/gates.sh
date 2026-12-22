@@ -82,7 +82,7 @@ build_all() { # build_all PORT WORK: kernels and the two serve engines of the tr
   $L bash "$P/arch/gfx1151/engines/qwen4ctx/build_q4gemv.sh" > "$O/b-q4gemv.log" 2>&1; res "build q4gemv" $? ""
   $L env TEST=1 bash "$P/arch/gfx1151/engines/qwen4ctx/gemv/build_gemv.sh" > "$O/b-gemv.log" 2>&1; res "build gemv" $? ""
   $L env WORK="$W" B="$W/b-pf" SERVE=1 PF=1 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-pf.log" 2>&1; res "build engine pf" $? ""
-  $L env WORK="$W" B="$W/b-tok" SERVE=1 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-tok.log" 2>&1; res "build engine tok" $? ""
+  $L env WORK="$W" B="$W/b-tok" SERVE=1 PF=0 MAX_SEQ=32768 bash "$P/arch/gfx1151/tools/build_qwen4.sh" > "$O/b-eng-tok.log" 2>&1; res "build engine tok" $? ""
 }
 if on ref; then
   REV=${2:-}; [ -n "$REV" ] || { echo "usage: gates.sh ref <git rev>" >&2; exit 2; }
