@@ -25,6 +25,7 @@ static const char *const ENG_NAMES[2] = {
     "k_dsv41_gemm_mxfp8_bigm_m128n416f.bin",
     "k_dsv41_gemm_mxfp8_bigm_m256n416f.bin",
 };
+static const char *const WOB160_NAME = "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin";
 #ifndef FAKE_NO_CLUSTER
 static const uint32_t C512_LDS[4] = {
     PL_GEMM_C512_LDS_32, PL_GEMM_C512_LDS_64, PL_GEMM_C512_LDS_64, PL_GEMM_C512_LDS_128,
@@ -121,8 +122,8 @@ int main(int argc, char **argv) {
     char *only_work[2] = {argv[1], NULL};
 #endif
 
-    uint8_t *real_c[4] = {0}, *real_e[2] = {0};
-    size_t rsz_c[4] = {0}, rsz_e[2] = {0};
+    uint8_t *real_c[4] = {0}, *real_e[2] = {0}, *real_w = NULL;
+    size_t rsz_c[4] = {0}, rsz_e[2] = {0}, rsz_w = 0;
     for (int s = 0; s < 4; ++s) {
         for (int i = 2; i < argc && !real_c[s]; ++i) {
             char p[4096]; snprintf(p, sizeof p, "%s/%s", argv[i], C512_NAMES[s]);
@@ -137,6 +138,11 @@ int main(int argc, char **argv) {
         }
         CHECK(real_e[s] != NULL, "missing real %s in BLOBS", ENG_NAMES[s]);
     }
+    for (int i = 2; i < argc && !real_w; ++i) {
+        char p[4096]; snprintf(p, sizeof p, "%s/%s", argv[i], WOB160_NAME);
+        real_w = slurp(p, &rsz_w);
+    }
+    CHECK(real_w != NULL, "missing real %s in BLOBS", WOB160_NAME);
     if (fails) return 1;
 
     /* Minimal valid stub headers for non-c512 plane/big2d blobs so only_work isolates our 6 blobs */
@@ -152,6 +158,11 @@ int main(int argc, char **argv) {
     CHECK(!dsv41_kernels_use_gemm_c512_mask(0), "mask 0");
     dsv41_kernels_use_engram_bigm(1);
     refuse("engram_bigm without gemm_plane", f_fused, argv + 1, "engram_bigm requires gemm_plane");
+    dsv41_kernels_use_engram_bigm(0);
+    dsv41_kernels_use_wob_128x160(1);
+    refuse("wob_128x160 without gemm_plane", f_fused, argv + 1, "wob_128x160 requires gemm_plane");
+    dsv41_kernels_use_wob_128x160(0);
+    dsv41_kernels_use_engram_bigm(1);
 
     dsv41_engine_use_gemm_plane(1);
     dsv41_kernels_use_gemm_m16_inreg(1); dsv41_engine_use_gemm_m16_inreg(1);
@@ -160,10 +171,14 @@ int main(int argc, char **argv) {
 #ifdef FAKE_NO_CLUSTER
     refuse("engram_bigm no cluster rt", f_fused, argv + 1, "engram_bigm requires a runtime with cluster packets");
     dsv41_kernels_use_engram_bigm(0);
+    dsv41_kernels_use_wob_128x160(1);
+    refuse("wob_128x160 no cluster rt", f_fused, argv + 1, "wob_128x160 requires a runtime with cluster packets");
+    dsv41_kernels_use_wob_128x160(0);
     CHECK(!dsv41_kernels_use_gemm_c512_mask(127), "mask 127");
     refuse("c512 no cluster rt", f_fused, argv + 1, "gemm_c512 requires a runtime with cluster packets");
     for (int s = 0; s < 4; ++s) free(real_c[s]);
     for (int s = 0; s < 2; ++s) free(real_e[s]);
+    free(real_w);
     printf("ENGINE_C512_OLDRT_%s (fails=%d)\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 #else
@@ -215,8 +230,25 @@ int main(int argc, char **argv) {
     refuse("c512_1 swapped with c512_2", f_fused, only_work, "wrong gemm c512 image");
     write_file(dir, C512_NAMES[1], real_c[1], rsz_c[1]);
 
+    /* Enable wob_128x160 too: PL_FUSE_EPI, missing, wrong LDS, 1-bit flip */
+    dsv41_kernels_use_wob_128x160(1);
+    CHECK(!dsv41_kernels_use_gemm_c512_mask(0), "mask 0 for wob160 epi");
+    refuse("wob160 without PL_FUSE_EPI", f_noepi, argv + 1, "wob_128x160 requires PL_FUSE_EPI");
+    CHECK(!dsv41_kernels_use_gemm_c512_mask(127), "mask 127");
+    refuse("missing wob160 blob", f_fused, only_work, "missing k_dsv41_gemm_mxfp8_wob_m128n160");
+    write_hdr(dir, WOB160_NAME, PL_WOB_128X160_LDS + 4, 216);
+    refuse("wob160 wrong LDS", f_fused, only_work, "blob header differs");
+    uint8_t *wflip = malloc(rsz_w);
+    memcpy(wflip, real_w, rsz_w);
+    wflip[512] ^= 1u;
+    write_file(dir, WOB160_NAME, wflip, rsz_w);
+    free(wflip);
+    refuse("wob160 1-bit flip", f_fused, only_work, "wrong wob_128x160 image");
+    write_file(dir, WOB160_NAME, real_w, rsz_w);
+
     for (int s = 0; s < 4; ++s) free(real_c[s]);
     for (int s = 0; s < 2; ++s) free(real_e[s]);
+    free(real_w);
 
     /* Full fake-kfd init + steps across M=96, 128, 256, 383, 384, 512, 513, 1024 */
     static Dsv41Engine e;
@@ -231,6 +263,8 @@ int main(int argc, char **argv) {
         for (int g = 0; g < e.n_gpu; ++g) CHECK(e.kern[k].code[g] != NULL, "eng_%d not loaded", s);
         CHECK(e.kern[k].lds == ENG_LDS[s] && e.kern[k].karg == 216, "eng_%d hdr", s);
     }
+    for (int g = 0; g < e.n_gpu; ++g) CHECK(e.kern[K_GEMM_WOB_128X160].code[g] != NULL, "wob160 not loaded");
+    CHECK(e.kern[K_GEMM_WOB_128X160].lds == PL_WOB_128X160_LDS && e.kern[K_GEMM_WOB_128X160].karg == 216, "wob160 hdr");
 
     bind_all(&e);
     const uint32_t ms[] = {96u, 128u, 256u, 383u, 384u, 512u, 513u, 1024u};
@@ -238,7 +272,7 @@ int main(int argc, char **argv) {
         const uint32_t M = ms[mi];
         const uint32_t c_before = fake_n;
         CHECK(dsv41_engine_step(&e, M, &why) == 0, "step M=%u (%s)", M, why);
-        uint32_t sc[4] = {0, 0, 0, 0}, se[2] = {0, 0};
+        uint32_t sc[4] = {0, 0, 0, 0}, se[2] = {0, 0}, sw = 0;
         for (uint32_t i = c_before; i < fake_n; ++i) {
             const FakeEnq *fc = &fake_log[i];
             for (int s = 0; s < 4; ++s) {
@@ -261,25 +295,31 @@ int main(int argc, char **argv) {
                           fc->grid_x == 31u * cl * PL_ENG_BIGM_BLOCK, "eng pkt M=%u s=%d", M, s);
                 }
             }
+            if (fc->desc == e.kern[K_GEMM_WOB_128X160].code[fc->gpu]) {
+                sw++;
+                const uint32_t want_blk = PL_WOB_128X160_BLOCK | (PL_WOB_128X160_CLUSTER << 16);
+                CHECK(fc->block_x == want_blk && fc->lds == PL_WOB_128X160_LDS &&
+                      fc->grid_x == PL_WOB_128X160_WGS * PL_WOB_128X160_BLOCK, "wob160 pkt M=%u", M);
+            }
         }
         const uint32_t nr = (uint32_t)e.n_rank;
         if (M == 96u) {
             CHECK(sc[0] == nr * 2u * PL_LAYERS && sc[1] == 0 && sc[2] == 0 && sc[3] == 0, "M=96 sc %u,%u,%u,%u", sc[0], sc[1], sc[2], sc[3]);
-            CHECK(se[0] == 0 && se[1] == 0, "M=96 se");
+            CHECK(se[0] == 0 && se[1] == 0 && sw == 0, "M=96 se/sw");
         } else if (M == 128u) {
             CHECK(sc[0] == nr * 5u * PL_LAYERS && sc[1] == 0 && sc[2] == 0 && sc[3] == 0, "M=128 sc %u,%u,%u,%u", sc[0], sc[1], sc[2], sc[3]);
-            CHECK(se[0] == 0 && se[1] == 0, "M=128 se");
+            CHECK(se[0] == 0 && se[1] == 0 && sw == 0, "M=128 se/sw");
         } else if (M == 256u) {
             CHECK(sc[0] == nr * 3u * PL_LAYERS && sc[1] == nr * 2u * PL_LAYERS && sc[2] == 0 && sc[3] == 0, "M=256 sc %u,%u,%u,%u", sc[0], sc[1], sc[2], sc[3]);
-            CHECK(se[0] == 0 && se[1] == 0, "M=256 se");
+            CHECK(se[0] == 0 && se[1] == 0 && sw == 0, "M=256 se/sw");
         } else if (M <= 512u) {
             CHECK(sc[0] == nr * 3u * PL_LAYERS && sc[1] == 0 && sc[2] == 0 && sc[3] == nr * 2u * PL_LAYERS, "M=%u sc %u,%u,%u,%u", M, sc[0], sc[1], sc[2], sc[3]);
-            CHECK(se[0] == (M >= 384u ? nr * 2u : 0u) && se[1] == 0, "M=%u se %u,%u", M, se[0], se[1]);
+            CHECK(se[0] == (M >= 384u ? nr * 2u : 0u) && se[1] == 0 && sw == 0, "M=%u se/sw %u,%u,%u", M, se[0], se[1], sw);
         } else {
-            /* M > 512: WQ_B stays on PR_big2d -> sc[1]=1 (WO_A), sc[2]=2 (WQKV_A, SH_GU), sc[3]=1 (WO_B)! */
-            CHECK(sc[0] == 0 && sc[1] == nr * PL_LAYERS && sc[2] == nr * 2u * PL_LAYERS && sc[3] == nr * PL_LAYERS,
+            /* M > 512: WQ_B stays on PR_big2d, WO_B uses wob_128x160 -> sc[1]=1 (WO_A), sc[2]=2 (WQKV_A, SH_GU), sc[3]=0, sw=1 (WO_B)! */
+            CHECK(sc[0] == 0 && sc[1] == nr * PL_LAYERS && sc[2] == nr * 2u * PL_LAYERS && sc[3] == 0,
                   "M=%u sc %u,%u,%u,%u", M, sc[0], sc[1], sc[2], sc[3]);
-            CHECK(se[0] == 0 && se[1] == nr * 2u, "M=%u se %u,%u", M, se[0], se[1]);
+            CHECK(se[0] == 0 && se[1] == nr * 2u && sw == nr * PL_LAYERS, "M=%u se/sw %u,%u,%u", M, se[0], se[1], sw);
         }
     }
 

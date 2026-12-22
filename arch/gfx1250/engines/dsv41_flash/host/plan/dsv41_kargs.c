@@ -497,7 +497,7 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
     case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_C8: case K_GEMM_TDM5:
     case K_GEMM_C512_0: case K_GEMM_C512_1: case K_GEMM_C512_2: case K_GEMM_C512_3:
-    case K_GEMM_ENG_128: case K_GEMM_ENG_256:
+    case K_GEMM_ENG_128: case K_GEMM_ENG_256: case K_GEMM_WOB_128X160:
     case K_HC_SEAM: case K_HC_POST: case K_HC_MIX: case K_AR_PUSH: case K_ROUTER: case K_ROUTER_M16:
     case K_DUAL_QKV: case K_Q_ROPE: case K_WQB_IN: case K_INV_ROPE: case K_TO_MXFP8: case K_ATTN: case K_ATTN_INV: case K_SWIGLU: case K_CSA2:
         return 1;
@@ -577,7 +577,7 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
         case K_GEMM_M1: case K_GEMM_M2: case K_GEMM_M4: case K_GEMM_M6: case K_GEMM_M32: case K_GEMM_K4:
         case K_GEMM_K8: case K_GEMM_K16: case K_GEMM_TDM5:
         case K_GEMM_C512_0: case K_GEMM_C512_1: case K_GEMM_C512_2: case K_GEMM_C512_3:
-        case K_GEMM_ENG_128: case K_GEMM_ENG_256:
+        case K_GEMM_ENG_128: case K_GEMM_ENG_256: case K_GEMM_WOB_128X160:
             if (!l->g_g || !l->g_n || !l->g_kp || !l->g_ks || l->wt == W_NONE) { *why = "GEMM launch without shape or weights"; return -1; }
             if (l->kernel == K_GEMM_TDM5 && (l->g_ks != 1 || (l->g_n % 32u) || (l->g_kp % 512u) || l->g_kp < 2048u ||
                                              l->M < PL_GEMM_TDM5_MIN_M || l->M > PL_GEMM_TDM5_MAX_M ||
@@ -608,6 +608,14 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
                 if (l->wt != W_ENG_WKV || l->g_g != 1u || l->g_n != PL_ENG_BIGM_N || l->g_kp != PL_ENG_BIGM_KP ||
                     l->g_ks != 1 || l->g_flags || l->epi != 0u || l->M < lo || l->M > hi || l->cluster != cl) {
                     *why = "engram_bigm unsupported launch geometry"; return -1;
+                }
+            }
+            if (l->kernel == K_GEMM_WOB_128X160) {
+                if (l->wt != W_WO_B || l->g_g != 1u || l->g_n != DIM || l->g_kp != 2048u ||
+                    l->g_ks != 1 || l->g_flags || l->epi != 1u || l->lamport_slot >= PL_LAMPORT_SLOTS ||
+                    l->M < PL_WOB_128X160_MIN_M || l->M > PL_WOB_128X160_MAX_M ||
+                    l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS) {
+                    *why = "wob_128x160 unsupported launch geometry"; return -1;
                 }
             }
             if (l->epi == EPI_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push epilogue without a slot"; return -1; }

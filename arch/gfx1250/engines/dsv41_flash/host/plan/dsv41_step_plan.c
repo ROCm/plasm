@@ -95,6 +95,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_GEMM_C512_3] = {PL_GEMM_C512_BLOCK, PL_GEMM_C512_LDS_128, 216, PL_GEMM_C512_MAX_M, "k_dsv41_gemm_mxfp8_c512_m128n128_k256_c4x2.bin"},
     [K_GEMM_ENG_128]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_128,  216, PL_ENG_BIGM_SPLIT_M, "k_dsv41_gemm_mxfp8_bigm_m128n416f.bin"},
     [K_GEMM_ENG_256]= {PL_ENG_BIGM_BLOCK,  PL_ENG_BIGM_LDS_256,  216, PL_ENG_BIGM_MAX_M,   "k_dsv41_gemm_mxfp8_bigm_m256n416f.bin"},
+    [K_GEMM_WOB_128X160] = {PL_WOB_128X160_BLOCK, PL_WOB_128X160_LDS, 216, PL_WOB_128X160_MAX_M, "k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
 };
 
@@ -253,6 +254,12 @@ static uint32_t engram_bigm_cluster(int k, uint32_t M) {
 }
 static uint32_t engram_bigm_grid(int k, uint32_t M) {
     return PL_ENG_BIGM_N_CLUST * engram_bigm_cluster(k, M);
+}
+static int g_wob_128x160;
+void dsv41_kernels_use_wob_128x160(int on) { g_wob_128x160 = on != 0; }
+int  dsv41_wob_128x160_enabled(void) { return g_wob_128x160; }
+static int wob_128x160_runs(uint32_t M, uint32_t flags) {
+    return g_wob_128x160 && (flags & PL_FUSE_EPI) && M >= PL_WOB_128X160_MIN_M && M <= PL_WOB_128X160_MAX_M;
 }
 int dsv41_gemm_tdm_mask(void) { return g_gemm_tdm; }
 int dsv41_gemm_tdm_apply(const Dsv41GemmTdm *t, int mask) {
@@ -859,7 +866,13 @@ static void attention(Ctx *c, int L) {
         gemm(c, W_WO_A, WOA_G, WOA_N, WOA_K, B_WO_A_X, B_WO_A_OUT);
         consume_zero(c, emit(c, K_TO_MXFP8, M * 16, RD(B_WO_A_OUT), WR(B_WO_B_X)));
     }
-    if (tdm_o >= 0) {
+    if (wob_128x160_runs(M, c->p->flags)) {
+        Dsv41Launch *wl = emit(c, K_GEMM_WOB_128X160, PL_WOB_128X160_WGS, RD(B_WO_B_X), WR(B_PARTIAL));
+        if (wl) {
+            wl->cluster = PL_WOB_128X160_CLUSTER;
+            wl->wt = W_WO_B; wl->g_g = 1; wl->g_n = DIM; wl->g_kp = WOB_K; wl->g_ks = 1;
+        }
+    } else if (tdm_o >= 0) {
         gemm_tdm(c, tdm_o, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);                   /* push: in dsv41_plan_step */
     } else if (c512_o >= 0) {
         gemm_c512(c, c512_o, W_WO_B, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);          /* push: in dsv41_plan_step */
@@ -1025,7 +1038,7 @@ static int is_pusher(const Dsv41Launch *l) {
     return l->kernel == K_AR_PUSH || ((l->kernel == K_MOE_DN || l->kernel == K_MOE_DN_SH || l->kernel == K_MOE_MONO) && l->lamport_slot != 0xFFFF) ||
            (l->lamport_slot != 0xFFFF && ((l->kernel >= K_GEMM_M1 && l->kernel <= K_GEMM_M6) || l->kernel == K_GEMM_M32 || l->kernel == K_GEMM_K4 ||
                                          l->kernel == K_GEMM_K8 || l->kernel == K_GEMM_K16 || dsv41_kernel_is_tdm(l->kernel) ||
-                                         dsv41_kernel_is_c512(l->kernel)));
+                                         dsv41_kernel_is_c512(l->kernel) || l->kernel == K_GEMM_WOB_128X160));
 }
 static int is_consumer(const Dsv41Launch *l) { return l->lamport_slot != 0xFFFF && !is_pusher(l); }   /* sized elsewhere */
 
@@ -1198,7 +1211,7 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
                 l->n_wr != 7 || (l->wt != W_HC_ATTN && l->wt != W_HC_FFN))) {
                 *why = "seam wide needs the tg8 or tg16 grid and full mixes"; return (int)i + 1;
             }
-            if (l->cluster > 1 && !dsv41_kernel_has_tg1(l->kernel) && !dsv41_kernel_is_tdm(l->kernel) && !dsv41_kernel_is_c512(l->kernel) && !dsv41_kernel_is_engram_bigm(l->kernel)) { *why = "cluster packet for a kernel without a cluster build"; return (int)i + 1; }
+            if (l->cluster > 1 && !dsv41_kernel_has_tg1(l->kernel) && !dsv41_kernel_is_tdm(l->kernel) && !dsv41_kernel_is_c512(l->kernel) && !dsv41_kernel_is_engram_bigm(l->kernel) && l->kernel != K_GEMM_WOB_128X160) { *why = "cluster packet for a kernel without a cluster build"; return (int)i + 1; }
             for (int j = 0; j < l->n_rd + l->n_wr; ++j)
                 if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_GEMM_PART) { *why = "gemm_c8 partial buffer used by another kernel"; return (int)i + 1; }
         }
@@ -1234,6 +1247,17 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (l->block != PL_ENG_BIGM_BLOCK || l->lds != want_lds || l->cluster != want_cl ||
                 l->grid_wgs != PL_ENG_BIGM_N_CLUST * want_cl) {
                 *why = "engram_bigm block, LDS, cluster or grid differs from blob"; return (int)i + 1;
+            }
+        }
+        if (l->kernel == K_GEMM_WOB_128X160) {
+            if (!wob_128x160_runs(l->M, p->flags)) { *why = "wob_128x160 unexpected M, flags or disabled"; return (int)i + 1; }
+            if (l->wt != W_WO_B || l->g_g != 1u || l->g_n != DIM || l->g_kp != WOB_K ||
+                l->g_ks != 1u || l->g_flags || l->acc || l->zrd || l->epi != 1u || l->lamport_slot >= PL_LAMPORT_SLOTS) {
+                *why = "wob_128x160 shape, ks, epilogue or slot"; return (int)i + 1;
+            }
+            if (l->block != PL_WOB_128X160_BLOCK || l->lds != PL_WOB_128X160_LDS ||
+                l->cluster != PL_WOB_128X160_CLUSTER || l->grid_wgs != PL_WOB_128X160_WGS) {
+                *why = "wob_128x160 block, LDS, cluster or grid differs from blob"; return (int)i + 1;
             }
         }
         if (l->kernel == K_WQB_IN) {

@@ -245,6 +245,56 @@ int main(void) {
         CHECK(dsv41_plan_check(&Pm, &A, &why) != 0, "bad eng epi accepted");
     }
 
+    /* 9. Independent DSV41_GEMM_WOB_128X160=1 (M 513..1024, c4x2 only, both standalone and with c512=127) */
+    CHECK(dsv41_wob_128x160_enabled() == 0, "wob160 default off");
+    dsv41_kernels_use_engram_bigm(0);
+    dsv41_kernels_use_wob_128x160(1);
+    CHECK(dsv41_wob_128x160_enabled() == 1, "wob160 on");
+    for (int cm = 0; cm <= 127; cm += 127) {
+        CHECK(dsv41_kernels_use_gemm_c512_mask(cm) == 0, "wob160 cm=%d", cm);
+        const uint32_t wms[] = {512u, 513u, 640u, 768u, 900u, 1024u};
+        for (size_t mi = 0; mi < sizeof wms / sizeof *wms; ++mi) {
+            const uint32_t M = wms[mi];
+            CHECK(dsv41_plan_step(&P0, M, f_fused) == 0, "wob160 plan M=%u cm=%d", M, cm);
+            CHECK(dsv41_plan_check(&P0, &A, &why) == 0, "wob160 plan_check M=%u cm=%d (%s)", M, cm, why);
+            uint32_t nw = 0;
+            for (uint32_t i = 0; i < P0.n; ++i) {
+                const Dsv41Launch *l = &P0.l[i];
+                if (l->kernel == K_GEMM_WOB_128X160) {
+                    ++nw;
+                    CHECK(l->wt == W_WO_B && l->epi == 1u && l->block == 128u && l->cluster == 8u &&
+                          l->grid_wgs == 256u && l->lds == PL_WOB_128X160_LDS && l->lamport_slot < PL_LAMPORT_SLOTS,
+                          "wob160 pkt M=%u", M);
+                }
+            }
+            CHECK(nw == (M >= 513u ? PL_LAYERS : 0u), "wob160 M=%u cm=%d count=%u", M, cm, nw);
+            uint32_t unbuilt = 0;
+            CHECK(dsv41_kargs_build(&P0, &A, &B, KBUF, sizeof KBUF, KOFF, KGRID, &unbuilt, &why) == 0,
+                  "wob160 kargs M=%u cm=%d (%s)", M, cm, why);
+        }
+        /* Without PL_FUSE_EPI: wob160 never emits */
+        CHECK(dsv41_plan_step(&P0, 1024u, f_nofuse) == 0, "wob160 nofuse plan");
+        for (uint32_t i = 0; i < P0.n; ++i) CHECK(P0.l[i].kernel != K_GEMM_WOB_128X160, "wob160 emitted without epi");
+    }
+    /* Negative mutations for K_GEMM_WOB_128X160 */
+    CHECK(dsv41_plan_step(&P0, 1024u, f_fused) == 0, "wob160 mut plan");
+    int idx_w = -1;
+    for (uint32_t i = 0; i < P0.n; ++i) if (P0.l[i].kernel == K_GEMM_WOB_128X160) { idx_w = (int)i; break; }
+    CHECK(idx_w >= 0, "found wob160");
+    if (idx_w >= 0) {
+        Dsv41Plan Pm = P0; Pm.l[idx_w].cluster = 4;
+        CHECK(dsv41_plan_check(&Pm, &A, &why) != 0, "bad wob160 cluster accepted");
+        uint32_t unbuilt = 0;
+        CHECK(dsv41_kargs_build(&Pm, &A, &B, KBUF, sizeof KBUF, KOFF, KGRID, &unbuilt, &why) != 0, "bad wob160 kargs cluster accepted");
+        Pm = P0; Pm.l[idx_w].M = 512u;
+        CHECK(dsv41_plan_check(&Pm, &A, &why) != 0, "bad wob160 M=512 accepted");
+        CHECK(dsv41_kargs_build(&Pm, &A, &B, KBUF, sizeof KBUF, KOFF, KGRID, &unbuilt, &why) != 0, "bad wob160 kargs M=512 accepted");
+        Pm = P0; Pm.l[idx_w].grid_wgs = 320u;
+        CHECK(dsv41_plan_check(&Pm, &A, &why) != 0, "bad wob160 grid accepted");
+        CHECK(dsv41_kargs_build(&Pm, &A, &B, KBUF, sizeof KBUF, KOFF, KGRID, &unbuilt, &why) != 0, "bad wob160 kargs grid accepted");
+    }
+    dsv41_kernels_use_wob_128x160(0);
+
     printf("TEST_GEMM_C512_%s (fails=%d)\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }

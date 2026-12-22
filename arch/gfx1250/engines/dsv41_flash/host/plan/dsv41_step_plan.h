@@ -80,7 +80,8 @@ typedef enum {
     K_GEMM_ENG_128 = K_GEMM_C512_END, /* Engram LDS cluster TDM MXFP8 GEMM: m128n416f (M 384..512) */
     K_GEMM_ENG_256,   /* Engram LDS cluster TDM MXFP8 GEMM: m256n416f (M 513..1024) */
     K_GEMM_ENG_END = K_GEMM_ENG_128 + 2,
-    K_COUNT = K_GEMM_ENG_END
+    K_GEMM_WOB_128X160 = K_GEMM_ENG_END, /* WO_B 128x160 K=256 cluster TDM c4x2 PUSH-only (M 513..1024) */
+    K_COUNT
 } Dsv41Kernel;
 
 typedef enum {
@@ -358,6 +359,16 @@ static inline int dsv41_kernel_is_c512(int k) { return k >= K_GEMM_C512_0 && k <
 void dsv41_kernels_use_engram_bigm(int on);
 int  dsv41_engram_bigm_enabled(void);
 static inline int dsv41_kernel_is_engram_bigm(int k) { return k >= K_GEMM_ENG_128 && k < K_GEMM_ENG_END; }
+/* opt-in (DSV41_GEMM_WOB_128X160=1, needs DSV41_GEMM_PLANE=1, PL_FUSE_EPI and cluster packets):
+ * W_WO_B (5120 x 2048, EPI_PUSH) 128x160 K=256 c4x2 cluster TDM GEMM for M 513..1024 (256 WGs, cl=8). */
+#define PL_WOB_128X160_MIN_M   513u
+#define PL_WOB_128X160_MAX_M   PL_MAX_M_BIG
+#define PL_WOB_128X160_BLOCK   128u
+#define PL_WOB_128X160_CLUSTER 8u
+#define PL_WOB_128X160_WGS     256u
+#define PL_WOB_128X160_LDS     311616u
+void dsv41_kernels_use_wob_128x160(int on);
+int  dsv41_wob_128x160_enabled(void);
 /* opt-in (DSV41_GEMM_TDM=mask, needs DSV41_GEMM_PLANE=1): GEMMs of the masked weights that read the n32k4
  * weight scales (dsv41_ws_n32k4.h). bit0 W_WQKV_A, bit1 W_WQ_B, bit2 W_WO_A, bit3 W_WO_B.
  * One table row = one blob with its packet shape and M range. To plug a kernel in, edit only its row (or

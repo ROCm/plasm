@@ -189,6 +189,9 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if ((dsv41_gemm_c512_mask() & (int)PL_GEMM_C512_EPI_BITS) && !(e->flags & PL_FUSE_EPI)) { *why = "gemm_c512 fused-epilogue bits require PL_FUSE_EPI"; return -2; }
     if (dsv41_engram_bigm_enabled() && !g_gemm_plane) { *why = "engram_bigm requires gemm_plane"; return -2; }
     if (dsv41_engram_bigm_enabled() && !kfd_mgpu_cluster_packets) { *why = "engram_bigm requires a runtime with cluster packets"; return -2; }
+    if (dsv41_wob_128x160_enabled() && !g_gemm_plane) { *why = "wob_128x160 requires gemm_plane"; return -2; }
+    if (dsv41_wob_128x160_enabled() && !kfd_mgpu_cluster_packets) { *why = "wob_128x160 requires a runtime with cluster packets"; return -2; }
+    if (dsv41_wob_128x160_enabled() && !(e->flags & PL_FUSE_EPI)) { *why = "wob_128x160 requires PL_FUSE_EPI"; return -2; }
     if (dsv41_wqb_in_enabled() && (dsv41_gemm_k8_mask() & 12) != 12) { *why = "wqb_in requires gemm_k8 mask bits 4 and 8"; return -2; }
     if (dsv41_wqb_in_enabled() && !g_gemm_plane) { *why = "wqb_in requires gemm_plane"; return -2; }
     if (dsv41_wqb_in_enabled() && !(e->flags & PL_FUSE_EPI)) { *why = "wqb_in requires PL_FUSE_EPI"; return -2; }
@@ -246,6 +249,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             if (!need) continue;
         }
         if (dsv41_kernel_is_engram_bigm(k) && !dsv41_engram_bigm_enabled()) continue;
+        if (k == K_GEMM_WOB_128X160 && !dsv41_wob_128x160_enabled()) continue;
         if (k == K_GEMM_TDM5 && !dsv41_gemm_tdm5_mask()) continue;
         if ((tg16 || tg8) && !g_seam_push) continue;    /* the tg16 / tg8 builds exist only with the push protocol */
         if (tg4c && !dsv41_seam_tg4c_enabled()) continue;
@@ -326,6 +330,10 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             static char msg[300];
             snprintf(msg, sizeof msg, "missing %s (DSV41_ENGRAM_BIGM)", name);
             *why = msg; return -2;
+        }
+        if (!b && k == K_GEMM_WOB_128X160) {
+            *why = "missing k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (DSV41_GEMM_WOB_128X160)";
+            return -2;
         }
         if (!b && dsv41_kernel_is_tdm(k)) {   /* even with missing blobs allowed: the table names only enabled rows */
             static char msg[300];
@@ -469,6 +477,15 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
             if (n != eng_sz[s] || tag != eng_fnv[s]) {
                 free(b); *why = "wrong engram bigm image"; return -2;
+            }
+        }
+        /* Pin the opt-in WO_B 128x160 c4x2 cluster TDM blob to its reviewed image.
+         * Refresh byte count and FNV-1a with gemm_build/k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.asm. */
+        if (k == K_GEMM_WOB_128X160) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != 19852u || tag != UINT64_C(0xbede0052d1d3b46a)) {
+                free(b); *why = "wrong wob_128x160 image"; return -2;
             }
         }
         ek->lds = lds;

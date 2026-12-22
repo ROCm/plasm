@@ -617,6 +617,23 @@ int main(int argc, char **argv) {
         fprintf(stderr, "server: Engram W_ENG_WKV M %u..%u runs k_dsv41_gemm_mxfp8_bigm_m{128,256}n416f.bin (cluster TDM LDS)\n",
                 (unsigned)PL_ENG_BIGM_MIN_M, (unsigned)PL_ENG_BIGM_MAX_M);
     }
+    const char *wob160_env = getenv("DSV41_GEMM_WOB_128X160");
+    if (wob160_env && strcmp(wob160_env, "0")) {
+        if (strcmp(wob160_env, "1")) {
+            fprintf(stderr, "server: invalid DSV41_GEMM_WOB_128X160 (want 0 or 1)\n");
+            return 2;
+        }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_WOB_128X160 requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (!(flags & PL_FUSE_EPI)) { fprintf(stderr, "server: DSV41_GEMM_WOB_128X160 requires PL_FUSE_EPI\n"); return 2; }
+        const char *pair = getenv("DSV41_PAIR_OVERLAP");
+        if (pair && *pair && strcmp(pair, "0")) {
+            fprintf(stderr, "server: DSV41_GEMM_WOB_128X160 conflicts with DSV41_PAIR_OVERLAP\n");
+            return 2;
+        }
+        dsv41_kernels_use_wob_128x160(1);
+        fprintf(stderr, "server: W_WO_B M %u..%u runs k_dsv41_gemm_mxfp8_wob_m128n160_k256_c4x2.bin (256 WGs, cl=8, PUSH)\n",
+                (unsigned)PL_WOB_128X160_MIN_M, (unsigned)PL_WOB_128X160_MAX_M);
+    }
     const char *wqb_env = getenv("DSV41_WQB_IN");
     if (wqb_env && !strcmp(wqb_env, "1")) {
         if ((dsv41_gemm_k8_mask() & 12) != 12) { fprintf(stderr, "server: DSV41_WQB_IN=1 requires DSV41_GEMM_K8 with bits 4 (WQ_B) and 8 (WQKV_A)\n"); return 2; }
