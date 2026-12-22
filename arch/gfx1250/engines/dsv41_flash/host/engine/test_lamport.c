@@ -9,6 +9,7 @@ static Dsv41Engine engine;
 static unsigned ranges;
 static Dsv41Plan plan;
 static uint32_t grid[PL_MAX_LAUNCH];
+static int cluster_wo;   /* WO_B runs its cluster build: early only with bit 16 */
 
 /* Feed two adjacent launches from the planner to the real range executor.
  * The fake runtime only records arguments. Its per-rank order is stable
@@ -39,13 +40,14 @@ static void check_range(const Dsv41Launch *pair, unsigned kind) {
             k->lds = pair[i].lds;
         }
     }
-    const unsigned masks[] = {0, 1, 2, 3, 9, 10, 11};
+    const unsigned masks[] = {0, 1, 2, 3, 9, 10, 11, 25, 27};
     for (int par = 0; par <= 1; ++par) {
         fake_mt = e->par_enqueue = par;
         assert(!dsv41_engine_threads(e, par));
         for (unsigned j = 0; j < sizeof masks / sizeof *masks; ++j) {
             e->lamport_mask = masks[j];
-            const int match = (masks[j] & kind) && (pair->M <= 64 || (masks[j] & LP_WIDE));
+            const int match = (masks[j] & kind) && (pair->M <= 64 || (masks[j] & LP_WIDE)) &&
+                              (kind != LP_WO || !cluster_wo || (masks[j] & 16));
             for (unsigned first = 0; first <= 1; ++first) {
                 unsigned seen[EN_RANKS] = {0};
                 fake_n = 0;
@@ -91,8 +93,8 @@ static void check_pairs(unsigned batch) {
             else if (p->kernel == K_AR_PUSH) { ++ar; kind = LP_AR; }
             else if (p->kernel == K_MOE_DN_SH) { ++dn; }
         }
-        for (unsigned mask = 0; mask < 16; ++mask) {
-            const int expected = batch == 16 && !(mask & LP_WIDE) ? 0 : (int)(kind & mask);
+        for (unsigned mask = 0; mask < 32; ++mask) {
+            const int expected = (batch == 16 && !(mask & LP_WIDE)) || (kind == LP_WO && cluster_wo && !(mask & 16)) ? 0 : (int)(kind & mask);
             assert(en_lp_at(&plan, grid, i, 0, mask) == expected);
         }
         if (!kind) continue;
@@ -109,6 +111,18 @@ static void check_pairs(unsigned batch) {
         s->lamport_slot = (p->lamport_slot + 1) % PL_LAMPORT_SLOTS;
         assert(!en_lp_at(&plan, grid, i, 0, 15));
         *s = save;
+        if (kind == LP_WO && cluster_wo) {   /* only the reviewed packet: any other shape keeps its barrier */
+            assert(p->kernel == K_GEMM_C512_0 && p->cluster == 8 && p->grid_wgs == 320 && s->cluster == 10);
+            const Dsv41Launch sp = *p;
+#define KEEP(edit) do { edit; grid[i-1] = p->grid_wgs; assert(!en_lp_at(&plan, grid, i, 0, 27)); *p = sp; grid[i-1] = sp.grid_wgs; } while (0)
+            KEEP(p->cluster = 4); KEEP(p->cluster = 16); KEEP(p->kernel = K_GEMM_C512_1); KEEP(p->block = 256); KEEP(p->lds = PL_GEMM_C512_LDS_64);
+            KEEP(p->grid_wgs = 640); KEEP(p->g_ks = 2); KEEP(p->M = s->M = 64); *s = save; KEEP(p->wt = W_WO_A); KEEP(p->epi = 0); KEEP(p->wr[1] = B_INBOX0 + (p->lamport_slot + 1) % 3);
+            KEEP(p->kernel = K_GEMM_K4);   /* a cluster on a kernel that has none */
+#undef KEEP
+            assert(en_lp_at(&plan, grid, i, 0, 27) == LP_WO);
+            for (unsigned r = 0; r <= PL_MAX_M + 1; ++r) { p->M = r; assert(en_lp_cluster(p, 27) == (r >= 65 && r <= PL_MAX_M)); } *p = sp;
+            for (unsigned k = 0; k < 32; ++k) assert(en_lp_cluster(p, k) == ((k & 24) == 24));
+        }
         s->wr[0] = p->rd[0];
         assert(!en_lp_at(&plan, grid, i, 0, 15));
         *s = save;
@@ -126,7 +140,7 @@ int main(void) {
     dsv41_engine_use_seam_push(1);
     assert(en_lp_config(&engine, "11", 4, 1, &why));
     assert(en_lp_config(&engine, "11", 1, 0, &why));
-    const char *bad[] = {"4", "5", "6", "7", "8", "12", "13", "14", "15", "16", "-1", " 1", "1x", "4294967297"};
+    const char *bad[] = {"4", "5", "6", "7", "8", "12", "13", "14", "15", "16", "17", "18", "19", "24", "26", "28", "32", "-1", " 1", "1x", "4294967297"};
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
         assert(en_lp_config(&engine, bad[i], 4, 0, &why) && !engine.lamport_mask);
     assert(!en_lp_config(&engine, "11", 4, 0, &why) && engine.lamport_mask == 11);
@@ -137,6 +151,14 @@ int main(void) {
     dsv41_kernels_use_seam_cluster(1);
     check_pairs(1);
     check_pairs(16);
-    assert(ranges == 4 * 2 * 7 * 2);
+    /* the kernels of the 96-row step: 4-token cluster seam, cluster WO_B */
+    assert(!en_lp_config(&engine, "25", 4, 0, &why) && engine.lamport_mask == 25);
+    assert(!en_lp_config(&engine, "27", 4, 0, &why) && engine.lamport_mask == 27);
+    dsv41_kernels_use_seam_tg4c(1);
+    check_pairs(16);
+    assert(!dsv41_kernels_use_gemm_c512_mask(64));
+    cluster_wo = 1;
+    check_pairs(16);
+    assert(ranges == 8 * 2 * 9 * 2);
     puts("LAMPORT_OK");
 }

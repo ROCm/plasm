@@ -600,14 +600,14 @@ static void free_shadows(Dsv41Engine *e) {
     for (int r = 0; r < EN_RANKS; ++r) for (int t = 0; t < 2; ++t) { free(e->kshadow[r][t]); e->kshadow[r][t] = NULL; }
 }
 
-/* Decimal bits: WO_B 1, AR_PUSH 2. Add 8 to admit TG8 and TG4C consumers. */
+/* Decimal bits: WO_B 1, AR_PUSH 2. Add 8 to admit TG8 and TG4C consumers, 16 (with 1 and 8) for the cluster WO_B. */
 static int en_lp_config(Dsv41Engine *e, const char *lm, int n_gpu, int allow_missing, const char **why) {
     e->lamport_mask = 0;
     if (!lm || !*lm || !strcmp(lm, "0")) return 0;
     unsigned long mask = strtoul(lm, NULL, 10);
-    if (lm[strspn(lm, "0123456789")] || !(mask & 3) || (mask & ~11ul) || !kfd_mgpu_enqueue_lamport ||
+    if (lm[strspn(lm, "0123456789")] || !(mask & 3) || (mask & ~27ul) || ((mask & 16) && (mask & 9) != 9) || !kfd_mgpu_enqueue_lamport ||
         n_gpu != EN_RANKS || allow_missing || !g_seam_push) {
-        *why = "DSV41_LAMPORT_OVERLAP needs 1..3 or 9..11, TP4, all blobs, push seams, Lamport runtime";
+        *why = "DSV41_LAMPORT_OVERLAP needs 1..3, 9..11, 25 or 27, TP4, all blobs, push seams, Lamport runtime";
         return -1;
     }
     e->lamport_mask = (unsigned)mask;
@@ -625,7 +625,7 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
     for (unsigned i = 0; i < PL_LAYERS + 4; ++i) e->code_slot[i] = (uint8_t)(i % e->code_copies);
     if (en_lp_config(e, getenv("DSV41_LAMPORT_OVERLAP"), n_gpu, allow_missing, why)) return -1;
     if (e->lamport_mask)
-        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8 / tg4c)\n", e->lamport_mask);
+        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8 / tg4c, +16 allow the cluster WO_B)\n", e->lamport_mask);
     /* Only the in-register M1 and big2d M6 variants have the corresponding plane layout. */
     if (g_gemm_plane && (!g_gemm_m16_inreg || !g_gemm_big2d)) {
         *why = "DSV41_GEMM_PLANE=1 requires DSV41_GEMM_M16_INREG=1 and DSV41_GEMM_BIG2D=1";
@@ -791,10 +791,19 @@ int dsv41_engine_needs_barrier(const Dsv41Launch *l, uint8_t rd[B_COUNT], uint8_
 /* DSV41_LAMPORT_OVERLAP is independent of broad overlap. With it enabled,
  * the producer always has a barrier. Only its adjacent consumer can lose
  * one. All later packets wait again, including the next producer. */
-enum { LP_WO = 1, LP_AR = 2, LP_WIDE = 8 };
+enum { LP_WO = 1, LP_AR = 2, LP_WIDE = 8, LP_CLUSTER = 16 };
 _Static_assert(PL_LAMPORT_SLOTS == 3 && B_INBOX2 == B_INBOX0 + 2, "slot layout");
 _Static_assert(KC_SEAM + 32u*4u <= KC_ROUTER && KC_ROUTER + 4u <= KC_MOE &&
                KC_MOE + 80u*4u <= KC_GEMM && KC_GEMM + 160u*4u <= 4096u, "decode counter regions");
+
+/* A cluster producer: only the WO_B build of 65..96 rows (k_dsv41_gemm_mxfp8_c512_m32n64_k256_c4x2). Its 320 workgroups
+ * (352 VGPRs, LDS 105,792 B: at least 2 per CU) all fit at once on the GPU that its own barrier has emptied, so waiting
+ * seam workgroups cannot keep one of them out. It writes every inbox word once, after its last barrier, in 16-byte SYS
+ * stores of canonical BF16 (never the empty mark). With wrong arguments or a wrong packet it writes nothing. */
+static int en_lp_cluster(const Dsv41Launch *p, unsigned mask) {
+    return (mask & LP_CLUSTER) && (mask & LP_WIDE) && p->kernel == K_GEMM_C512_0 && p->cluster == 8 && p->block == PL_GEMM_C512_BLOCK &&
+           p->lds == PL_GEMM_C512_LDS_32 && p->grid_wgs == 320 && p->M >= PL_GEMM_C512_WOB_MID_MIN_M && p->M <= PL_MAX_M && p->g_ks == 1;
+}
 
 /* The slot is polled and rearmed at SYS scope, including the local rank.
  * Reject even read/read aliases beyond the expected mailbox, counter
@@ -803,7 +812,7 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
     if (!mask || (s->kernel != K_HC_SEAM && s->kernel != K_HC_POST)) return 0;
     if (!p || p + 1 != s || !s->M || s->M > PL_MAX_M || s->M != p->M ||
         p->lamport_slot >= PL_LAMPORT_SLOTS || s->lamport_slot != p->lamport_slot ||
-        !p->grid_wgs || p->cluster || !s->grid_wgs || s->grid_wgs != 10u*dsv41_seam_groups(s->M) ||
+        !p->grid_wgs || (p->cluster && !en_lp_cluster(p, mask)) || !s->grid_wgs || s->grid_wgs != 10u*dsv41_seam_groups(s->M) ||
         p->n_rd > PL_MAX_RW || p->n_wr > PL_MAX_RW || s->n_wr > PL_MAX_RW ||
         (s->n_rd != 4 && (s->kernel != K_HC_SEAM || s->n_rd != 2)) || s->zrd) return 0;
     const unsigned tg = dsv41_launch_seam_tg(s);
@@ -823,7 +832,7 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
         kind = LP_AR;
     } else {
         if (!((p->kernel >= K_GEMM_M1 && p->kernel <= K_GEMM_M6) ||
-              p->kernel == K_GEMM_K4 || p->kernel == K_GEMM_M32 || p->kernel == K_GEMM_K8 ||
+              p->kernel == K_GEMM_K4 || p->kernel == K_GEMM_M32 || p->kernel == K_GEMM_K8 || en_lp_cluster(p, mask) ||
               (dsv41_kernel_is_tdm(p->kernel) && dsv41_gemm_tdm[p->kernel - K_GEMM_TDM0].lamport_overlap)) ||
             p->wt != W_WO_B || p->epi != 1 || p->g_n != 5120 || p->g_g != 1 || p->g_kp != 2048 ||
             !p->g_ks || p->n_rd != 2 || p->rd[0] != B_WO_B_X || p->rd[1] != B_COUNTERS ||
@@ -1283,6 +1292,8 @@ static uint32_t step_bars(Dsv41Engine *e, uint32_t first, uint32_t last, int ove
             }
             e->par_launches += ov;
         }
+        e->lp_launches += lp != 0;
+        e->lp_cluster += lp && P0->l[i - 1].cluster > 1;
         const int bar = !lp && !ov && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any);
         e->enq_bar[i] = bar ? 1 : lp || ov ? 3 : 2;
         bars += bar; any = 1;

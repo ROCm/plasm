@@ -352,7 +352,8 @@ int main(int argc, char **argv) {
 
     const char *why = "";
 #ifdef SV_DRY
-    const int allow_missing = 1;
+    const char *lp_env = getenv("DSV41_LAMPORT_OVERLAP");   /* the overlap refuses a step with skipped launches: all blobs needed, as on the GPU */
+    const int allow_missing = !(lp_env && *lp_env && strcmp(lp_env, "0"));
 #else
     const int allow_missing = 0;
 #endif
@@ -1156,6 +1157,9 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
     if (sv.ofl) dsv41_serve_offload_fini(&ofl);
+    if (e.lamport_mask)
+        fprintf(stderr, "server: %llu seams started before their producer ended, %llu of them behind the cluster WO_B\n",
+                (unsigned long long)e.lp_launches, (unsigned long long)e.lp_cluster);
     if (dsv41_par_mask())
         fprintf(stderr, "server: %llu launches started beside the one before\n", (unsigned long long)e.par_launches);
     if (dsv41_select1_enabled() || dsv41_select96_enabled()) {

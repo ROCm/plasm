@@ -128,6 +128,9 @@ timeouts and error flag are unchanged.
 The decimal mask selects WO_B (1) and AR_PUSH (2). Add 8 to admit TG8
 consumers. For example, 11 enables WO_B and AR_PUSH for TG1, TG2 and TG8.
 Shared DN always retains its queue barrier.
+Add 16 (use 27) to also start the seam behind the cluster build of WO_B (`DSV41_GEMM_C512` with bit 64, 65 to 96 rows).
+Without it that build keeps its barrier, and a step of 96 rows loses the early start of the 40 seams behind WO_B in the main layers.
+The server prints how many seams started early.
 Unset the variable or use 0 for the normal schedule. A nonzero mask needs the
 updated runtime, complete kernel loading and four physical GPUs. Leave it
 unset for CPU simulations.
