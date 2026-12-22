@@ -1388,7 +1388,7 @@ muse_cb_init:
     ; Local VRAM kernarg ring
     mov     edi, ebx
     mov     rsi, CB_KA_POOL_SZ
-    mov     edx, KFD_ALLOC_VRAM_PUBLIC
+    mov     edx, KFD_ALLOC_KERNARG          ; executable: kernels may preload kernargs
     call    kfd_mgpu_alloc_vram
     test    rax, rax
     jz      .fail_oom

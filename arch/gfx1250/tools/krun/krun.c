@@ -22,6 +22,8 @@
  *   kernel <image.bin>                   select a kernel: 64 B descriptor, code at +256
  *   block <threads>                      workgroup size
  *   grid <gx> [<gy> [<gz>]]              grid in workgroups (y/z need kfd_mgpu_set_grid_yz)
+ *   cluster <cx> [<cy> [<cz>]]           workgroup cluster dims (default 1 1 1 = plain dispatch); the grid
+ *                                        must be a whole number of clusters on every axis
  *   lds <bytes>                          LDS a workgroup (the descriptor's value is the floor)
  *   kargs <bytes>                        kernarg segment size; clears the argument template
  *   arg <off> ptr <name> [<byte offset>] 8-byte buffer address
@@ -56,11 +58,15 @@ extern void *kfd_mgpu_alloc_vram_p2p(int owner_gpu, uint64_t size);
 extern int64_t kfd_mgpu_enqueue(int gpu, void *kern_va, void *ka_va, uint32_t grid_x, uint32_t block_x,
                                 uint32_t lds_bytes);
 extern void kfd_mgpu_set_grid_yz(uint32_t groups_y, uint32_t groups_z);
+extern void kfd_mgpu_set_cluster(uint32_t cx, uint32_t cy, uint32_t cz);
 extern int64_t kfd_mgpu_sync_all(void);
 extern void kfd_mgpu_fini(void);
 
 #define KFD_ALLOC_VRAM_PUBLIC 0xB0000001u
 #define KFD_ALLOC_VRAM_EXEC 0xF0000001u
+/* Kernargs: executable like code. With kernarg preload (descriptor +0x3A) the CP's fetch unit (CPF) reads
+ * the kernarg segment into SGPRs and takes a permission fault on a non-executable mapping. */
+#define KFD_ALLOC_KERNARG KFD_ALLOC_VRAM_EXEC
 #define MAX_BUFS 512
 #define MAX_KERNELS 256
 #define KA_ARENA (16u << 20) /* MAX_ITERS dispatches of KA_MAX bytes */
@@ -80,11 +86,11 @@ static int gpu = -1, line_no, n_open;
 static uint8_t *ka_arenas[MAX_GPUS];
 static uint8_t *ka_arena;
 static uint32_t ka_off;
-struct staged { int gpu; void *kern; uint32_t block_x, grid[3], lds, kargs; uint8_t ka[KA_MAX]; };
+struct staged { int gpu; void *kern; uint32_t block_x, grid[3], cluster[3], lds, kargs; uint8_t ka[KA_MAX]; };
 static struct staged stg[MAX_STAGED];
 static int n_stg;
 static void *cur_kern;
-static uint32_t block_x, grid[3] = {1, 1, 1}, lds, kargs;
+static uint32_t block_x, grid[3] = {1, 1, 1}, cluster[3] = {1, 1, 1}, lds, kargs;
 static uint8_t ka_tmpl[KA_MAX];
 #define MAX_ROT 4
 #define MAX_ROT_BUFS 64
@@ -208,6 +214,11 @@ static double now_us(void) {
     return ts.tv_sec * 1e6 + ts.tv_nsec * 1e-3;
 }
 
+static void check_cluster(const uint32_t *g, const uint32_t *c) {
+    for (int i = 0; i < 3; i++)
+        if (c[i] < 1 || c[i] > 16 || g[i] % c[i]) die("grid is not a whole number of clusters", NULL);
+}
+
 static void enqueue_one(uint64_t iter) {
     if (!cur_kern || !block_x) die("run before kernel/block", NULL);
     uint32_t sz = (kargs + 63) & ~63u;
@@ -230,8 +241,10 @@ static void enqueue_staged(void) {
         ka_off += sz;
         __sync_synchronize();
         kfd_mgpu_set_grid_yz(st->grid[1], st->grid[2]);
+        kfd_mgpu_set_cluster(st->cluster[0], st->cluster[1], st->cluster[2]);
         kfd_mgpu_enqueue(st->gpu, st->kern, ka, st->grid[0] * st->block_x, st->block_x, st->lds);
     }
+    kfd_mgpu_set_cluster(1, 1, 1);
 }
 
 static void wait_all(const char *what) {
@@ -314,7 +327,7 @@ int main(int argc, char **argv) {
         }
         open_gpu();
         if (!ka_arenas[gpu]) {
-            ka_arenas[gpu] = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_VRAM_PUBLIC);
+            ka_arenas[gpu] = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_KERNARG);
             if (!ka_arenas[gpu]) die("out of VRAM for kernargs", NULL);
         }
         ka_arena = ka_arenas[gpu];
@@ -354,7 +367,7 @@ int main(int argc, char **argv) {
             gpu = g;
             cur_kern = NULL; /* kernels are loaded per GPU: give 'kernel' again */
             if (!ka_arenas[gpu]) {
-                ka_arenas[gpu] = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_VRAM_PUBLIC);
+                ka_arenas[gpu] = kfd_mgpu_alloc_vram(gpu, KA_ARENA, KFD_ALLOC_KERNARG);
                 if (!ka_arenas[gpu]) die("out of VRAM for kernargs", NULL);
             }
             ka_arena = ka_arenas[gpu];
@@ -369,6 +382,8 @@ int main(int argc, char **argv) {
                 st->kern = cur_kern;
                 st->block_x = block_x;
                 memcpy(st->grid, grid, sizeof(grid));
+                check_cluster(grid, cluster);
+                memcpy(st->cluster, cluster, sizeof(cluster));
                 st->lds = lds;
                 st->kargs = kargs;
                 memcpy(st->ka, ka_tmpl, kargs);
@@ -398,6 +413,10 @@ int main(int argc, char **argv) {
             grid[0] = (uint32_t)parse_u64(nt > 1 ? tok[1] : NULL);
             grid[1] = nt > 2 ? (uint32_t)parse_u64(tok[2]) : 1;
             grid[2] = nt > 3 ? (uint32_t)parse_u64(tok[3]) : 1;
+        } else if (!strcmp(d, "cluster")) {
+            cluster[0] = (uint32_t)parse_u64(nt > 1 ? tok[1] : NULL);
+            cluster[1] = nt > 2 ? (uint32_t)parse_u64(tok[2]) : 1;
+            cluster[2] = nt > 3 ? (uint32_t)parse_u64(tok[3]) : 1;
         } else if (!strcmp(d, "lds")) {
             lds = (uint32_t)parse_u64(nt > 1 ? tok[1] : NULL);
         } else if (!strcmp(d, "kargs")) {
@@ -408,17 +427,22 @@ int main(int argc, char **argv) {
         } else if (!strcmp(d, "arg")) {
             set_arg(tok, nt);
         } else if (!strcmp(d, "run")) {
+            check_cluster(grid, cluster);
             kfd_mgpu_set_grid_yz(grid[1], grid[2]);
+            kfd_mgpu_set_cluster(cluster[0], cluster[1], cluster[2]);
             double t0 = now_us();
             enqueue_one(0);
             wait_all("run");
             kfd_mgpu_set_grid_yz(1, 1);
+            kfd_mgpu_set_cluster(1, 1, 1);
             printf("run line %d: grid %u x %u x %u, block %u: %.1f us (incl. dispatch + sync)\n", line_no,
                    grid[0], grid[1], grid[2], block_x, now_us() - t0);
         } else if (!strcmp(d, "time")) {
             uint64_t warm = parse_u64(nt > 1 ? tok[1] : NULL), iters = parse_u64(nt > 2 ? tok[2] : NULL);
             if (!iters || warm > MAX_ITERS || iters > MAX_ITERS) die("time iterations out of range", NULL);
+            check_cluster(grid, cluster);
             kfd_mgpu_set_grid_yz(grid[1], grid[2]);
+            kfd_mgpu_set_cluster(cluster[0], cluster[1], cluster[2]);
             for (uint64_t i = 0; i < warm; i++) enqueue_one(i);
             wait_all("warmup");
             double t0 = now_us();
@@ -426,6 +450,7 @@ int main(int argc, char **argv) {
             wait_all("time");
             double dt = now_us() - t0;
             kfd_mgpu_set_grid_yz(1, 1);
+            kfd_mgpu_set_cluster(1, 1, 1);
             printf("time line %d: %.2f us a dispatch over %llu back-to-back dispatches\n", line_no,
                    dt / (double)iters, (unsigned long long)iters);
         } else if (!strcmp(d, "rotate")) {
