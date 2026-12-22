@@ -16,7 +16,16 @@ bash "$PORT/arch/gfx1151/engines/qwen4ctx/build_q4gemv.sh" > /dev/null && OUT="$
 read -r R2K R4K < "$KB/k_gemv_q4_0_b4_fast.rows"   # rows per workgroup at K = 2048 / 4096 (the engine's grid)
 BIN="$KB/k_gemv_q4_0_b4_fast.bin"
 . "$HERE/gpu_run.sh"   # gpu_run: GPU lock, timeout, queue-start retry; exit-code convention
-run() { gpu_run 120 "$T/gpu_test_q4gemv" "$@"; }
+# run ARGS: gpu_test_q4gemv under gpu_run; returns its exit code. Exit 0 / 1 is the test's own verdict (it prints it).
+# Any other exit is reported (75: the GPU lock wait ran out, so the case did not run), and a hang (exit 4, or 124 / 137
+# from timeout) stops the runner with exit 4 before any further GPU run, as in run_dec_tests.sh.
+run() {
+  gpu_run 120 "$T/gpu_test_q4gemv" "$@"; local rc=$?
+  [ $rc -le 1 ] && return $rc
+  echo "RUN FAIL gpu_test_q4gemv $* rc=$rc ($(gpu_rc_text $rc))"
+  gpu_hung $rc && { echo "GPU hang: stop"; exit 4; }
+  return $rc
+}
 fail=0
 run --shapes 12288:2048,8192:2048,512:2048,1022:2048,2:2048 "$BIN" "$R2K" 64 || fail=1
 run --shapes 2048:4096,510:4096,1:4096 "$BIN" "$R4K" 64 || fail=1
