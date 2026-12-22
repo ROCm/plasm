@@ -7,7 +7,9 @@ k_cb_sh8_up_ergo    y = mxfp8(relu(x W^T)^2),  x MXFP8 [n, 8192], W MXFP8 [8192,
 k_cb_sh8_dn_ergo    y = bf16(x W^T)
 k_cb_sh8_conv_ergo  load time: BF16 [8192, 8192] -> the MXFP8 weight layout below
 
-Usage: gen_sh8.py <up|dn|conv> <out.asm>
+Usage: gen_sh8.py <up|dn|conv|bf16_up|bf16_dn> <out.asm>
+bf16_up, bf16_dn (k_cb_sh16_*): the same method in BF16, with the row-major BF16 weights [8192, 8192], x bf16 [n, 8192] and
+y bf16 [n, 8192]; the scale pointers are not used and LDS is 276,480. Kept for comparison, see serve/tests/sh8_test.py.
 
 MXFP8: E4M3 elements, one power-of-two scale (E8M0) per 32 elements along the summation dimension, the rule of
 k_cb_quant_mxfp8_bf16_ergo: scale = 2^ceil(log2(max / 448)), codes rounded to nearest even.
@@ -19,7 +21,7 @@ Weights, 64 MiB of codes and 2 MiB of scales, in the order the registers want th
 up / dn: grid 256 ceil(n / 256) workgroups, block 128 (4 waves of 1,024 VGPRs), LDS 319,488. Kernarg, 72 bytes:
   +0x00 u64 y         up: u8 [n, 8192]; dn: bf16 [n, 8192]
   +0x08 u64 y_scale   up: u8 [n, 256]
-  +0x10 u64 x, +0x18 u64 x_scale    (the scales are read up to the next multiple of 64 rows)
+  +0x10 u64 x, +0x18 u64 x_scale
   +0x20 u64 w, +0x28 u64 w_scale
   +0x30 u64 partials  scratch, 32 MiB a 256 rows
   +0x38 u64 counters  64 x 128 bytes a 256 rows: zero before the first dispatch, then used by nothing else
@@ -27,19 +29,20 @@ up / dn: grid 256 ceil(n / 256) workgroups, block 128 (4 waves of 1,024 VGPRs), 
 conv: grid 512, block 32, no LDS. Kernarg, 24 bytes: +0 u64 w, +8 u64 w_scale, +0x10 u64 src.
 
 Method: a workgroup owns 256 rows x 128 columns x one of 4 K slices, so each weight is read from memory once. A wave multiplies
-64 of the rows. Tensor loads fill a ring of 6 stages of 128 K in LDS. A wave stores its F32 sums and counts itself in; when the
-16 waves of the 128 columns have arrived, each of them adds up the 4 partials of 16 rows and writes the result. The slices of
-a column group are neighbours in dispatch order, so a waiting wave only waits for workgroups launched before or right after it.
+64 of the rows. Tensor loads fill a ring of 6 stages of 128 K in LDS. A wave stores its F32 sums and counts itself in; the last of
+the 4 slices to arrive adds up the partials of its 64 rows as (s, s ^ 1) + (s ^ 2, s ^ 3), so the result does not depend on which
+one that is, and writes them. No wave waits for another workgroup: safe beside kernels that do.
 """
 import os
 import subprocess
 import sys
 
 KIND, OUT = sys.argv[1], sys.argv[2]
-NAME = f"k_cb_sh8_{KIND}_ergo"
-NSTEP, NST = 16, 6
-WPART = 8 * 2048
+BF = KIND.startswith("bf16_")
+NAME = f"k_cb_sh16_{KIND[5:]}_ergo" if BF else f"k_cb_sh8_{KIND}_ergo"
+NSTEP, NST = (32, 5) if BF else (16, 6)      # K steps a slice, LDS stages
 XSTR = 144
+WPART = 128 * XSTR if BF else 8 * 2048
 STAGE = WPART + 256 * XSTR
 LDS = NST * STAGE
 
@@ -48,7 +51,7 @@ VS = "    G1250_S_WAIT_ALU 0xff83"
 
 # SGPRs
 S_Y, S_YS, S_X, S_XS, S_W, S_WS, S_PART, S_CNT = 4, 6, 8, 10, 12, 14, 16, 18
-S_WAVE, S_SL, S_NT, S_MT, S_GRP, S_RB, S_N = 20, 21, 22, 23, 24, 25, 26
+S_WAVE, S_SL, S_NT, S_MT, S_GRP, S_N = 20, 21, 22, 23, 24, 26
 DW0, DW1, DX0, DX1 = 28, 32, 40, 44
 S_LW, S_LX, S_R0, S_NR = 52, 53, 54, 55
 B0, B1 = 56, 58
@@ -56,15 +59,18 @@ S_OLD = 60
 T4, T5 = 62, 63
 T0, T1, T2, T3 = 72, 73, 74, 75
 X16L, X16H = 76, 77
+PB = [64, 66, 68]
 
 # VGPRs: bank 0 addresses, scales and the epilogue; bank 1 sums; bank 2 weights; bank 3 activations
-V_R, V_H, V_L16, V_XSA = 1, 2, 3, 4
+V_R, V_H, V_L16 = 1, 2, 3
+V_XSA = 40                              # 4: addresses of the activation scales, one a tile row
+V_0 = 26
 V_AW, V_AX = 8, 16                      # LDS addresses, one a slot
 XSR, WSR = 64, 128                      # 16 a row block / column pair: one a K step
 ACC = 256
 WB = [512, 640]
 XB = [768, 832]
-RED = 512                               # partials: 64 a slice
+RED = [[512, 576, 640], [704, 768, 832], [896, 960, 64], [512, 576, 640]]    # partials of 3 slices, 64 registers each, a tile row
 SUM = 128                               # reduced sums, 8 tiles
 
 out = []
@@ -165,8 +171,11 @@ def header(lds, vgprs, karg):
     e("; SPDX-License-Identifier: MIT")
     e(f"; {NAME}.asm: shared expert in MXFP8. Generated: python3 gen/gen_sh8.py {KIND} <this file> (contract and method: see there).")
     e("bits 64")
+    e("; instructions fetched before a wave starts, in 128 bytes: the whole code (at most 255)")
+    e("%define INST_PREF (((code_end - code_start + 127) / 128 > 255 ? 255 : (code_end - code_start + 127) / 128) << 4)")
     e('%include "gfx1250_ext.inc"')
-    e(f"    G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | (vgprs // 16 - 1):08x}, 0x00000384, 0x00000520, 0x0408, 0x0000")
+    e(f"    G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | (vgprs // 16 - 1):08x}, 0x00000384, INST_PREF, 0x0408, 0x0000")
+    e("code_start:")
 
 
 def quant32(r0, r1, dst):
@@ -285,7 +294,7 @@ def tdm(t):
     e(f"    G1250_TENSOR_LOAD_TO_LDS {DW0}, {DW1}")
     addlit(DX0 + 1, S_LX, (t % NST) * STAGE)
     e(f"    G1250_TENSOR_LOAD_TO_LDS {DX0}, {DX1}")
-    e(f"    G1250_S_ADD_NC_U64 {DW0 + 2}, {DW0 + 2}, S_LIT32, 2048")
+    e(f"    G1250_S_ADD_NC_U64 {DW0 + 2}, {DW0 + 2}, S_LIT32, {128 if BF else 2048}")
     e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
 
 
@@ -307,6 +316,12 @@ def desc(d0, d1, row, rows, stride, dw0):
 def ds_loads(t):
     """LDS loads of step t, in issue order"""
     p, sl, r = t & 1, t % NST, []
+    if BF:
+        for q in range(4):
+            r += [(XB[p] + 16 * i + 4 * q, V_AX + sl, i * 16 * XSTR + 64 * (q >> 1) + 16 * (q & 1)) for i in range(4)]
+        for q in range(4):
+            r += [(WB[p] + 16 * j + 4 * q, V_AW + sl, j * 16 * XSTR + 64 * (q >> 1) + 16 * (q & 1)) for j in range(8)]
+        return r
     for i in range(4):
         r += [(XB[p] + 16 * i + 4 * h, V_AX + sl, i * 16 * XSTR + 32 * h) for h in range(4)]
     for j in range(8):
@@ -323,6 +338,14 @@ def wmma_row(t, i):
     """8 products of row block i in step t, columns in snake order"""
     p = t & 1
     js = range(8) if i % 2 == 0 else range(7, -1, -1)
+    if BF:
+        for kh in range(2):
+            for j in js:
+                d, w, x = ACC + 8 * (8 * i + j), WB[p] + 16 * j + 8 * kh, XB[p] + 16 * i + 8 * kh
+                need(d, w, x, d)
+                e(f"    G1250_V_WMMA_F32_16X16X32_BF16 {lo(d)}, {lo(w)}, {lo(x)}, {lo(d)}")
+                yield
+        return
     for n, j in enumerate(js):
         d, w, x = ACC + 8 * (8 * i + j), WB[p] + 16 * j, XB[p] + 16 * i
         m = (["WS_A_SCALE_ROW1"] if j & 1 else []) + (["WS_B_REUSE"] if n < 7 else [])
@@ -339,8 +362,72 @@ def signal(t):
     e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
 
 
+def scales():
+    """scales of the whole slice"""
+    e(f"    R4_S_SUB_CO_U32 {T0}, {S_NR}, R_IMM(1)")
+    for i in range(4):                                  # only rows < n are read
+        e(f"    R4_V_ADD_NC_U32_E32 {V_XSA + i}, R_IMM({16 * i}), {V_R}")
+        e(f"    G1250_V_MIN_U32_E32 {V_XSA + i}, {T0}, {V_XSA + i}")
+        e(f"    R4_V_LSHLREV_B32_E32 {V_XSA + i}, R_IMM(8), {V_XSA + i}")
+    e(f"    R4_S_LSHL_B32 {T0}, {S_R0}, R_IMM(8)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(6)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(B0, S_XS, T0)
+    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM(15)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(11)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(B1, S_WS, T0)
+    e(VA)
+    for i in range(4):
+        for u in range(4):
+            e(f"    G1250_GLOBAL_LOAD_B128 {XSR + 16 * i + 4 * u}, {V_XSA + i}, {B0}, {u * 16}")
+    for jp in range(4):
+        for u in range(4):
+            e(f"    G1250_GLOBAL_LOAD_B128 {WSR + 16 * jp + 4 * u}, {V_L16}, {B1}, {jp * 8192 + u * 512}")
+
+
+def write_rows(up, mx, i):
+    """tile row i in SUM -> y (and scales); EXEC: the lanes of rows < n. Constants of quant_const, V_0 = 0"""
+    if mx:
+        for b in range(4):
+            r0, r1 = SUM + 16 * b, SUM + 16 * b + 8
+            for v in range(16):
+                maxnum(r0 + v, r0 + v, V_0)
+            for v in range(0, 16, 2):
+                pk_mul(r0 + v, r0 + v, r0 + v)
+            quant32(r0, r1, 40 + 4 * b)
+            if b == 0:
+                e("    R4_V_MOV_B32_E32 30, R_VSRC(33)")
+            else:
+                e(f"    R4_V_LSHLREV_B32_E32 34, R_IMM({8 * b}), 33")
+                e("    R4_V_OR_B32_E32 30, R_VSRC(30), 34")
+            e(VA)
+            e(f"    G1250_GLOBAL_STORE_B64 20, {40 + 4 * b}, {B1}, {i * 131072 + b * 32}, M_SCOPE_DEV")
+            e(f"    G1250_GLOBAL_STORE_B64 20, {42 + 4 * b}, {B1}, {i * 131072 + b * 32 + 16}, M_SCOPE_DEV")
+        e(f"    R4_S_MOV_B32 {T3}, S_EXEC_LO")
+        e(f"    R4_V_CMP_EQ_U32_E32 R_IMM(0), {V_H}")
+        e("    R4_S_AND_B32 S_EXEC_LO, S_EXEC_LO, S_VCC_LO")
+        e(VA)
+        e(f"    G1250_GLOBAL_STORE_B32 24, 30, {S_YS}, {i * 4096}, M_SCOPE_DEV")
+        e(f"    R4_S_MOV_B32 S_EXEC_LO, {T3}")
+        return
+    if up:
+        for v in range(SUM, SUM + 64):
+            maxnum(v, v, V_0)
+        for v in range(SUM, SUM + 64, 2):
+            pk_mul(v, v, v)
+    for j in range(8):
+        r = SUM + 8 * j
+        for v in range(4):
+            e(f"    G1250_V_CVT_PK_BF16_F32 {32 + 4 * j + v}, R_VSRC({r + 2 * v}), R_VSRC({r + 2 * v + 1})")
+    e(VA)
+    for j in range(8):
+        e(f"    G1250_GLOBAL_STORE_B128 20, {32 + 4 * j}, {B1}, {i * 262144 + j * 32}, M_SCOPE_DEV")
+
+
 def gemm():
-    up = KIND == "up"
+    up = KIND.endswith("up")
+    xb = 14 if BF else 13                               # log2 of an activation row's bytes
     header(LDS, 1024, 72)
     e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
     e("    R4_S_MOV_B32 2, S_TTMP9")
@@ -362,21 +449,21 @@ def gemm():
     e(f"    R4_S_SUB_CO_U32 {S_NR}, {S_N}, {S_R0}")
     e(f"    G1250_S_MIN_U32 {S_NR}, {S_NR}, R_IMM(64)")
     # weights: tiles 8 nt + 2 wave, + 1; K from 2048 slice
-    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM(20)")
-    e(f"    R4_S_LSHL_B32 {T1}, {S_WAVE}, R_IMM(18)")
+    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM({21 if BF else 20})")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_WAVE}, R_IMM({19 if BF else 18})")
     e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
-    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(15)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM({12 if BF else 15})")
     e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
     add64(DW0 + 2, S_W, T0)
-    e(f"    R4_S_MOV_B32 {T2}, R_IMM(2)")
-    desc(DW0, DW1, 2048, T2, 64 * 2048, 0)
+    e(f"    R4_S_MOV_B32 {T2}, R_IMM({32 if BF else 2})")
+    desc(DW0, DW1, *((128, T2, 16384, 0x07100000) if BF else (2048, T2, 64 * 2048, 0)))
     # activations: rows r0 .., K from 2048 slice
-    mul64(DX0 + 2, S_R0, 8192, T0)
+    mul64(DX0 + 2, S_R0, 1 << xb, T0)
     addr64(DX0 + 2, S_X)
-    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(11)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM({xb - 2})")
     add64(DX0 + 2, DX0 + 2, T1)
-    desc(DX0, DX1, 128, S_NR, 8192, 0x07100000)
-    e(f"    R4_S_LSHL_B32 {S_LW}, {S_WAVE}, R_IMM(12)")
+    desc(DX0, DX1, 128, S_NR, 1 << xb, 0x07100000)
+    e(f"    G1250_S_MUL_I32 {S_LW}, {S_WAVE}, S_LIT32, {WPART // 4}")
     e(f"    G1250_S_MUL_I32 {S_LX}, {S_WAVE}, S_LIT32, {64 * XSTR}")
     addlit(S_LX, S_LX, WPART)
     for t in range(NST):
@@ -385,29 +472,15 @@ def gemm():
     # LDS addresses
     lit(T0, XSTR)
     e(f"    G1250_V_MUL_LO_U32 5, R_VSRC({V_R}), {T0}")
-    e(f"    G1250_V_LSHL_ADD_U32 5, R_VSRC({V_H}), R_IMM(4), R_VSRC(5)")
+    e(f"    G1250_V_LSHL_ADD_U32 5, R_VSRC({V_H}), R_IMM({5 if BF else 4}), R_VSRC(5)")
+    e(f"    R4_V_MOV_B32_E32 6, R_VSRC({5 if BF else V_L16})")
     e(f"    R4_V_ADD_NC_U32_E32 5, {S_LX}, 5")
     for s in range(NST):
         lit(T0, s * STAGE)
-        e(f"    R4_V_ADD_NC_U32_E32 {V_AW + s}, {T0}, {V_L16}")
+        e(f"    R4_V_ADD_NC_U32_E32 {V_AW + s}, {T0}, 6")
         e(f"    R4_V_ADD_NC_U32_E32 {V_AX + s}, {T0}, 5")
-    # scales of the whole slice
-    e(f"    R4_V_LSHLREV_B32_E32 {V_XSA}, R_IMM(8), {V_R}")
-    e(f"    R4_S_LSHL_B32 {T0}, {S_R0}, R_IMM(8)")
-    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(6)")
-    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
-    add64(B0, S_XS, T0)
-    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM(15)")
-    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(11)")
-    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
-    add64(B1, S_WS, T0)
-    e(VA)
-    for i in range(4):
-        for u in range(4):
-            e(f"    G1250_GLOBAL_LOAD_B128 {XSR + 16 * i + 4 * u}, {V_XSA}, {B0}, {i * 4096 + u * 16}")
-    for jp in range(4):
-        for u in range(4):
-            e(f"    G1250_GLOBAL_LOAD_B128 {WSR + 16 * jp + 4 * u}, {V_L16}, {B1}, {jp * 8192 + u * 512}")
+    if not BF:
+        scales()
     for r in range(256):
         need(ACC + r)
         e(f"    R4_V_MOV_B32_E32 {r}, R_IMM(0)")
@@ -452,8 +525,10 @@ def gemm():
         e(f"    G1250_GLOBAL_STORE_B128 {V_L16}, {4 * k}, {B0}, {k * 512}, M_SCOPE_DEV")
     mode0()
     e("    R4_S_WAIT_STORECNT 0")
-    # ---- arrive: 16 waves a group; done when the count passes the next multiple of 16
+    # ---- count in: the last of the 4 slices of these 64 rows and 128 columns adds them up. No wave waits for another one
     e(f"    R4_S_LSHL_B32 {T0}, {S_GRP}, R_IMM(7)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_WAVE}, R_IMM(5)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
     add64(B1, S_CNT, T0)
     e("    R4_V_MOV_B32_E32 32, R_IMM(1)")
     e("    R4_V_MOV_B32_E32 33, R_IMM(0)")
@@ -462,41 +537,41 @@ def gemm():
     e(f"    G1250_GLOBAL_ATOMIC_ADD_U32 34, 33, 32, {B1}, 0, M_SCOPE_DEV|M_TH(1)")
     e("    R4_S_WAIT_LOADCNT 0")
     e(f"    R4_V_READFIRSTLANE_B32 {S_OLD}, 34")
-    # rows of the reduction, before the wait
-    e(f"    G1250_S_LSHL2_ADD_U32 {S_RB}, {S_SL}, {S_WAVE}")
+    e(f"    R4_S_AND_B32 {S_OLD}, {S_OLD}, R_IMM(3)")
+    e(f"    R4_S_CMP_EQ_U32 {S_OLD}, R_IMM(3)")
+    br("R4_S_CBRANCH_SCC0 .end")
     e(f"    R4_S_LSHL_B32 {T4}, {S_MT}, R_IMM(8)")
-    e(f"    R4_S_LSHL_B32 {T5}, {S_RB}, R_IMM(4)")
+    e(f"    R4_S_LSHL_B32 {T5}, {S_WAVE}, R_IMM(6)")
     e(f"    R4_S_ADD_CO_U32 {T4}, {T4}, {T5}               ; first row")
     e(f"    R4_S_CMP_LT_U32 {T4}, {S_N}")
     br("R4_S_CBRANCH_SCC0 .end")
-    e(f"    R4_S_AND_B32 {T0}, {S_OLD}, R_IMM(15)")
-    e(f"    R4_S_CMP_EQ_U32 {T0}, R_IMM(15)")
-    br("R4_S_CBRANCH_SCC1 .go")
-    label(".poll")
-    e(f"    G1250_GLOBAL_LOAD_B32 35, 33, {B1}, 0, M_SCOPE_DEV")
-    e("    R4_S_WAIT_LOADCNT 0")
-    e(f"    R4_V_READFIRSTLANE_B32 {T1}, 35")
-    e(f"    R4_S_XOR_B32 {T1}, {T1}, {S_OLD}")
-    e(f"    R4_S_CMP_LT_U32 {T1}, R_IMM(16)")
-    br("R4_S_CBRANCH_SCC1 .poll")
-    label(".go")
     e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
-    e(f"    R4_S_LSHL_B32 {T0}, {S_GRP}, R_IMM(19)")
-    e(f"    R4_S_LSHL_B32 {T1}, {S_RB}, R_IMM(13)")
-    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
-    add64(B0, S_PART, T0)
-    for s in range(4):
-        for k in range(16):
-            need(RED + 64 * s + 4 * k, V_L16)
-            e(f"    G1250_GLOBAL_LOAD_B128 {lo(RED + 64 * s + 4 * k)}, {V_L16}, {B0}, {s * 131072 + k * 512}, M_SCOPE_DEV")
-    mode0()
+    for q in range(3):                                  # the other slices: ours ^ 1, ^ 2, ^ 3
+        e(f"    R4_S_XOR_B32 {T0}, {S_SL}, R_IMM({q + 1})")
+        e(f"    G1250_S_LSHL2_ADD_U32 {T0}, {S_GRP}, {T0}")
+        e(f"    R4_S_LSHL_B32 {T0}, {T0}, R_IMM(17)")
+        e(f"    R4_S_LSHL_B32 {T1}, {S_WAVE}, R_IMM(15)")
+        e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+        add64(PB[q], S_PART, T0)
+
+    def fetch(i):
+        """partials of tile row i"""
+        for q in range(3):
+            for k in range(16):
+                need(RED[i][q] + 4 * k, V_L16)
+                e(f"    G1250_GLOBAL_LOAD_B128 {lo(RED[i][q] + 4 * k)}, {V_L16}, {PB[q]}, {(16 * i + k) * 512}, M_SCOPE_DEV")
+        mode0()
+
+    for i in range(3):
+        fetch(i)
     # output addresses
     e(f"    R4_S_SUB_CO_U32 {T5}, {S_N}, {T4}               ; rows left")
-    mul64(B1, T4, 8192 if up else 16384, T0)
+    mx = up and not BF                                  # MXFP8 output
+    mul64(B1, T4, 8192 if mx else 16384, T0)
     addr64(B1, S_Y)
-    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM({7 if up else 8})")
+    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM({7 if mx else 8})")
     add64(B1, B1, T0)
-    if up:
+    if mx:
         e(f"    R4_V_LSHLREV_B32_E32 20, R_IMM(13), {V_R}")
         e(f"    R4_V_LSHLREV_B32_E32 21, R_IMM(3), {V_H}")
         e("    R4_V_ADD_NC_U32_E32 20, R_VSRC(20), 21")
@@ -504,55 +579,39 @@ def gemm():
         e(f"    R4_S_LSHL_B32 {T0}, {T4}, R_IMM(8)")
         e(f"    G1250_S_LSHL2_ADD_U32 {T0}, {S_NT}, {T0}")
         add64(S_YS, S_YS, T0)
+        quant_const()
     else:
         e(f"    R4_V_LSHLREV_B32_E32 20, R_IMM(14), {V_R}")
         e(f"    R4_V_LSHLREV_B32_E32 21, R_IMM(4), {V_H}")
         e("    R4_V_ADD_NC_U32_E32 20, R_VSRC(20), 21")
-    e("    R4_S_WAIT_LOADCNT 0")
-    e(f"    R4_V_CMP_GT_U32_E32 {T5}, {V_R}               ; lanes of rows < n")
-    e("    R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO")
-    for v in range(0, 64, 2):
-        pk_add(SUM + v, RED + v, RED + 64 + v)
-    for s in range(2, 4):
+    e(f"    R4_V_MOV_B32_E32 {V_0}, R_IMM(0)")
+    for i in range(4):
+        e(f"    ; rows {16 * i} .. {16 * i + 15}")
+        e(f"    R4_S_WAIT_LOADCNT {(63, 63, 48, 0)[i]}             ; later tile rows may be on their way (the counter ends at 63)")
         for v in range(0, 64, 2):
-            pk_add(SUM + v, RED + 64 * s + v, SUM + v)
-    mode0()
-    if up:
-        quant_const()
-        e("    R4_V_MOV_B32_E32 60, R_IMM(0)")
-        for b in range(4):
-            r0, r1 = SUM + 16 * b, SUM + 16 * b + 8
-            for v in range(16):
-                maxnum(r0 + v, r0 + v, 60)
-            for v in range(0, 16, 2):
-                pk_mul(r0 + v, r0 + v, r0 + v)
-            quant32(r0, r1, 40 + 4 * b)
-            if b == 0:
-                e("    R4_V_MOV_B32_E32 30, R_VSRC(33)")
-            else:
-                e(f"    R4_V_LSHLREV_B32_E32 34, R_IMM({8 * b}), 33")
-                e("    R4_V_OR_B32_E32 30, R_VSRC(30), 34")
-            e(VA)
-            e(f"    G1250_GLOBAL_STORE_B64 20, {40 + 4 * b}, {B1}, {b * 32}, M_SCOPE_DEV")
-            e(f"    G1250_GLOBAL_STORE_B64 20, {42 + 4 * b}, {B1}, {b * 32 + 16}, M_SCOPE_DEV")
-        e(f"    R4_V_CMP_EQ_U32_E32 R_IMM(0), {V_H}")
-        e("    R4_S_AND_B32 S_EXEC_LO, S_EXEC_LO, S_VCC_LO")
-        e(VA)
-        e(f"    G1250_GLOBAL_STORE_B32 24, 30, {S_YS}, 0, M_SCOPE_DEV")
-    else:
-        for j in range(8):
-            r = SUM + 8 * j
-            for v in range(4):
-                e(f"    G1250_V_CVT_PK_BF16_F32 {32 + 4 * j + v}, R_VSRC({r + 2 * v}), R_VSRC({r + 2 * v + 1})")
-        e(VA)
-        for j in range(8):
-            e(f"    G1250_GLOBAL_STORE_B128 20, {32 + 4 * j}, {B1}, {j * 32}, M_SCOPE_DEV")
+            a, (r1, r2, r3) = ACC + 64 * i + v, RED[i]
+            pk_add(a, a, r1 + v)
+            pk_add(r2 + v, r2 + v, r3 + v)
+            pk_add(SUM + v, a, r2 + v)
+        mode0()
+        if i == 0:
+            fetch(3)
+        e(f"    R4_V_CMP_GT_U32_E32 {T5}, {V_R}               ; lanes of rows < n")
+        e("    R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO")
+        if i:
+            e(VS)
+        write_rows(up, mx, i)
+        if i < 3:
+            e(f"    R4_S_CMP_LT_U32 {T5}, R_IMM(17)")
+            br("R4_S_CBRANCH_SCC1 .end")
+            e(f"    R4_S_SUB_CO_U32 {T5}, {T5}, R_IMM(16)")
     label(".end")
     e("    R4_S_WAIT_STORECNT 0")
     e("    R4_S_ENDPGM")
 
 
 conv() if KIND == "conv" else gemm()
+e("code_end:")
 e("    times 4096 dd 0xBF800000")
 os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
 with open(OUT, "w") as f:

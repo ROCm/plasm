@@ -35,6 +35,7 @@ ap.add_argument("--layers", default="1")
 ap.add_argument("--runs", type=int, default=3)
 ap.add_argument("--warm", type=int, default=3)
 ap.add_argument("--iters", type=int, default=40)
+ap.add_argument("--bf16", action="store_true", help="also the BF16 images of the same method (k_cb_sh16_*, not in the build)")
 ap.add_argument("--nw", type=int, default=4)
 ap.add_argument("--build", default=str(HERE.parent / "build"))
 ap.add_argument("--krun", default=str(HERE.parent.parent / "tep4/build/krun"))
@@ -115,6 +116,12 @@ def sh8(k, n, y, ys, x, xs, w, ws):
         f"arg 40 ptr {ws}", "arg 48 ptr part", f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
 
 
+def sh16(k, n, y, x, w):
+    return head(f"k_cb_sh16_{k}_ergo", 128, -(-n // 256) * 256, 276480, 72) + [
+        f"arg 0 ptr {y}", "arg 8 null", f"arg 16 ptr {x}", "arg 24 null", f"arg 32 ptr {w}", "arg 40 null", "arg 48 ptr part",
+        f"arg 56 ptr cnt{k}", f"arg 64 u32 {n}"]
+
+
 def cur(k, n, y, x, w):
     """the BF16 image ergo_dense_sel.inc picks (sites L0UP, L0DN)"""
     t = "l0up_e1" if k == "up" else "l0dn_e0"
@@ -173,6 +180,9 @@ def check(layer):
             L += [f"dump {b}{t} {wd}/{b}{t}.bin" for b in ("h", "hs", "y")]
         L += [f"buf m{i} {NMAX * H * 2} zero", f"buf z{i} {NMAX * H * 2} zero"]
         L += cur("up", n, f"m{i}", "x", "wu") + ["run"] + cur("dn", n, f"z{i}", f"m{i}", "wd") + ["run", f"dump z{i} {wd}/z{i}.bin"]
+        if a.bf16:
+            L += [f"buf p{i} {NMAX * H * 2} zero", f"buf q{i} {NMAX * H * 2} zero"] + sh16("up", n, f"p{i}", "x", "wu") + ["run"]
+            L += sh16("dn", n, f"q{i}", f"p{i}", "wd") + ["run", f"dump m{i} {wd}/m{i}.bin", f"dump p{i} {wd}/p{i}.bin", f"dump q{i} {wd}/q{i}.bin"]
     krun(L, "check")
     bad = 0
     wq = {}
@@ -215,6 +225,13 @@ def check(layer):
         bad += bool(e)
         print(f"layer {layer} n {n}: {'; '.join(e) or 'ok'}; up max {off.max():.3f} steps, {flips} codes and {int((hs != rs).sum())} scales "
               f"off numpy's; down max err {d:.1e} of max; SQNR up + down {sqnr(y, yx[:n]):.1f} dB (BF16 images {sqnr(z, yx[:n]):.1f})")
+        if a.bf16:
+            g = {b: dec(np.fromfile(wd / f"{b}{i}.bin", np.uint16).reshape(NMAX, H)).astype(np.float64) for b in "mpq"}
+            du, dd = np.abs(g["p"] - g["m"]).max() / g["m"].max(), np.abs(g["q"][:n] - z).max() / np.abs(z).max()
+            ok = du < 5e-3 and dd < 5e-3 and not g["q"][n:].any()
+            bad += not ok
+            print(f"   BF16 of the same method: {'ok' if ok else 'WRONG'}; max difference from the current images {du:.1e} (up), {dd:.1e} "
+                  f"(up + down) of max; SQNR {sqnr(g['q'][:n], yx[:n]):.1f} dB")
     return bad
 
 
@@ -229,7 +246,8 @@ def timing():
         cu = [(cur("up", n, "m", "x", f"wu{i}"), cur("dn", n, "y", "m", f"wd{i}")) for i in range(a.nw)]
         nw = [(sh8("up", n, "m", "ms", "xq", "xs", f"cu{i}", f"su{i}"), sh8("dn", n, "y", None, "m", "ms", f"cd{i}", f"sd{i}"))
               for i in range(a.nw)]
-        for what, seq in (("current", cu), ("new", nw)):
+        nb = [(sh16("up", n, "m", "x", f"wu{i}"), sh16("dn", n, "y", "m", f"wd{i}")) for i in range(a.nw)]
+        for what, seq in (("current", cu), ("new", nw)) + ((("bf16 new", nb),) if a.bf16 else ()):
             for part, idx in (("up", (0,)), ("down", (1,)), ("up + down", (0, 1))):
                 L.append("stage clear")
                 for p in seq:
