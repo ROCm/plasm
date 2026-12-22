@@ -79,7 +79,7 @@ SYS_READ, SYS_WRITE, SYS_CLOSE, SYS_MMAP, SYS_IOCTL, SYS_EXIT, SYS_CLOCK_GETTIME
 EV_DOORBELL, EV_HDP, EV_MISALIGNED = 0x51D00001, 0x51D00002, 0x51D00100
 ENTRIES = ("?", "kfd_init", "kfd_alloc", "kfd_dispatch", "kfd_enqueue", "kfd_kick", "kfd_sync",
            "kfd_pgm_cache_reset", "kfd_cache_flush", "kfd_hdp_flush", "kfd_fini", "kfd_batch_reset", "kfd_drain",
-           "kfd_cache_flush_next")  # fmt: skip
+           "kfd_cache_flush_next", "kfd_enqueue_pgm")  # fmt: skip
 ENOENT, EINVAL, ENOMEM, EFAULT = 2, 22, 12, 14
 
 IOC_ACQUIRE_VM, IOC_ALLOC, IOC_MAP, IOC_CREATE_QUEUE, IOC_DESTROY_QUEUE = (

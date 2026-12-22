@@ -13,12 +13,15 @@
 ;   flush icache   kfd_cache_flush_next: the system-scope ACQUIRE_MEM (instruction, L1, L2,
 ;                  metadata, vector and scalar data caches) is ordered in the ring in front of
 ;                  the next dispatch; no fence of its own
-;   enqueue        kfd_enqueue with the bundle address as the kernel descriptor;
-;                  kfd_enqueue programs PGM_LO/HI and RSRC1/2/3 from the bundle, with the
-;                  LDS size of the launch in RSRC2
+;   enqueue        kfd_enqueue_pgm with the published launch record: PGM_LO/HI and RSRC1/2/3
+;                  are programmed from host memory, with the LDS size of the launch in RSRC2.
+;                  The bundle in GPU-visible memory is not read on the dispatch path (in VRAM
+;                  every such read is a bus read through the BAR)
 ;
 ; A bundle address is a kernel descriptor address, and CPU address == GPU address
-; under KFD, so a bundle is dispatched exactly like a legacy kernel blob.
+; under KFD, so a bundle can also be dispatched exactly like a legacy kernel blob
+; (kfd_enqueue): the launch record holds the same values, read once from the installed
+; copy when the image was staged.
 ;
 ; Capabilities. The descriptor states what this backend always provides: a direct PM4
 ; queue, RSRC3 from each image, the LDS size of each launch. It provisions no scratch
@@ -46,7 +49,7 @@ default rel
 %include "kfd_hotswap.inc"
 
 extern kfd_alloc
-extern kfd_enqueue
+extern kfd_enqueue_pgm
 extern kfd_sync
 extern kfd_drain
 extern kfd_batch_reset
@@ -75,9 +78,9 @@ kfd_hs_backend:
     HSB_OP kfd_hs_backend, kfd_hs_sync
     dq 0                                    ; protect: access rights are fixed when the region is allocated
 
-; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes). All but sync
-; leave by a jump, so the runtime routine is entered in the same state: no misaligned nested call.
-; Sync makes two calls and re-aligns the stack for them.
+; Every operation is entered by a call from the core (rsp + 8 aligned to 16 bytes). Most leave by a
+; jump, so the runtime routine is entered in the same state: no misaligned nested call. Sync and
+; enqueue make calls of their own and keep the stack aligned for them.
 kfd_hs_flush_writes:
     sfence
     jmp kfd_hdp_flush
@@ -115,15 +118,36 @@ kfd_hs_flush_icache:
     jmp kfd_cache_flush_next
 
 ; (rdi=backend ctx, rsi=launch record, rdx=kernarg, ecx=grid_x, r8d=lds_bytes, r9d=barrier)
-;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue: ring full and the GPU does not consume it, or
-;      a dispatch of this batch was refused before and hs_sync has not ended the batch yet)
+;   -> rax = 0 queued, -1 nothing queued (kfd_enqueue_pgm: ring full and the GPU does not consume it,
+;      or a dispatch of this batch was refused before and hs_sync has not ended the batch yet)
+; The program record of the runtime is built on the stack from the launch record, which the core
+; filled from the installed image and keeps in host memory: the code starts KB_CODE_OFF behind the
+; bundle (hs_stage refuses any other entry offset), RSRC1/2/3 and the static LDS are the header's.
+%define KFD_HS_ENQ_FRAME    (KFD_PGM_BYTES + 16)    ; record + padding: the call below is 16-byte aligned
+%if (KFD_HS_ENQ_FRAME + 8) % 16 != 0
+%error "kfd_hotswap.asm: the frame of kfd_hs_enqueue does not keep the stack aligned"
+%endif
 kfd_hs_enqueue:
-    mov rdi,[rsi+HSE_BUNDLE_VA]             ; kernel descriptor == bundle
+    sub rsp,KFD_HS_ENQ_FRAME
+    mov rax,[rsi+HSE_BUNDLE_VA]
+    add rax,KB_CODE_OFF
+    mov [rsp+KFD_PGM_CODE_VA],rax
+    mov eax,[rsi+HSE_RSRC1]
+    mov [rsp+KFD_PGM_RSRC1],eax
+    mov eax,[rsi+HSE_RSRC2]
+    mov [rsp+KFD_PGM_RSRC2],eax
+    mov eax,[rsi+HSE_RSRC3]
+    mov [rsp+KFD_PGM_RSRC3],eax
+    mov eax,[rsi+HSE_LDS_BYTES]
+    mov [rsp+KFD_PGM_LDS],eax
     mov eax,[rsi+HSE_WG_SIZE]
+    mov rdi,rsp                             ; program record
     mov rsi,rdx                             ; kernarg
     mov edx,ecx                             ; grid_x
     mov ecx,eax                             ; block_x
-    jmp kfd_enqueue                         ; r8d = lds_bytes, r9d = barrier
+    call kfd_enqueue_pgm                    ; r8d = lds_bytes, r9d = barrier
+    add rsp,KFD_HS_ENQ_FRAME
+    ret
 
 ; ----------------------------------------------------------------------------
 ; kfd_hs_open(rdi=ctx, rsi=params) -> rax

@@ -13,6 +13,9 @@
 ;               edx = grid_x, ecx = block_x, r8d = lds_bytes, r9d = barrier_flag)
 ;               -> rax (0 queued, -1 nothing queued: ring full and the GPU does not consume it,
 ;                       or the batch already lost a dispatch that way)
+;   kfd_enqueue_pgm(rdi = program record (KFD_PGM_*, host memory), rsi .. r9d as kfd_enqueue) -> rax
+;               kfd_enqueue for a caller that keeps the program state of a kernel in host memory:
+;               the descriptor in GPU-visible memory is not read
 ;   kfd_kick() -> void
 ;   kfd_sync() -> rax (0 ok, -1 timeout, or the batch lost a dispatch)
 ;   kfd_dispatch(rdi = kernel_desc_va, rsi = kernarg_va,
@@ -157,6 +160,7 @@ extern kfd_sim_syscall
 %define KFD_ENTRY_BATCH_RESET   11
 %define KFD_ENTRY_DRAIN         12
 %define KFD_ENTRY_FLUSH_NEXT    13
+%define KFD_ENTRY_ENQUEUE_PGM   14
 
 section .rodata
 p_kfd:              db '/dev/kfd',0
@@ -190,7 +194,7 @@ wptr_val:       resq 1          ; monotonic 64-bit dword write pointer
 ring_floor:     resq 1          ; monotonic: a completed fence proved every dword below it read
 fence_wptr:     resq 1          ; wptr_val right behind the last fence packet written
 fence_seq:      resq 1          ; monotonic 64-bit RELEASE_MEM fence counter (last fence written)
-last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA
+last_desc_va:   resq 1          ; SH reg cache: last kernel descriptor VA (kfd_enqueue_pgm: code VA | 1)
 last_lds_bytes: resd 1          ; SH reg cache: last dynamic LDS bytes
 last_block_x:   resd 1          ; SH reg cache: last COMPUTE_NUM_THREAD_X
 queued_disps:   resd 1          ; dispatches queued since last kfd_sync
@@ -221,6 +225,7 @@ global kfd_init
 global kfd_alloc
 global kfd_dispatch
 global kfd_enqueue
+global kfd_enqueue_pgm
 global kfd_kick
 global kfd_sync
 global kfd_fini
@@ -1131,7 +1136,67 @@ kfd_ring_reclaim:
 ; batch has lost this dispatch: every later kfd_enqueue is refused the same way, at once,
 ; and its kfd_sync fails, until kfd_batch_reset (see "Lost dispatches").
 ; Preserves rbx, rbp, r12..r15.
+;
+; kfd_enqueue_pgm(rdi = program record, rsi .. r9d as above) -> rax
+; The same dispatch from a program record in host memory (KFD_PGM_*, kfd_consts.inc):
+; code address, RSRC1, RSRC2, RSRC3 and the static LDS size, i.e. what kfd_enqueue reads
+; from the kernel descriptor. The descriptor is not touched. That matters where it lives
+; in VRAM: a load through the BAR mapping is a bus read of more than a microsecond, and
+; kfd_enqueue makes five of them whenever it programs a kernel. The record is the
+; caller's and is only read during the call. The packets are the ones kfd_enqueue
+; writes for a descriptor with the same values.
 ; ----------------------------------------------------------------------------
+; KFD_EMIT_PGM base, lds, rsrc1, rsrc2, rsrc3: COMPUTE_PGM_LO/HI from rax (code address >> 8), then
+; RSRC1, RSRC2 with the LDS size of this launch (max(r8d, static), 512-byte units) and RSRC3, from
+; the dwords at `base` + the given offsets. rbx/rbp = ring cursor. Clobbers rax, r11.
+%macro KFD_EMIT_PGM 5
+    mov dword [rbx + rbp*4 +  0], 0xC0027602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_LO
+    mov dword [rbx + rbp*4 +  8], eax
+    shr rax,32
+    mov dword [rbx + rbp*4 + 12], eax
+    add ebp,4
+
+    mov eax,[%1 + %2]           ; static LDS bytes
+    cmp r8d,eax
+    cmova eax,r8d
+    add eax,511
+    shr eax,9
+    and eax,0x1FF
+    shl eax,15
+    mov r11d,[%1 + %4]          ; compute_pgm_rsrc2
+    and r11d,~(0x1FF << 15)
+    or r11d,eax
+    mov eax,[%1 + %3]           ; compute_pgm_rsrc1
+    mov dword [rbx + rbp*4 +  0], 0xC0027602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC1
+    mov dword [rbx + rbp*4 +  8], eax
+    mov dword [rbx + rbp*4 + 12], r11d
+    add ebp,4
+
+    ; COMPUTE_PGM_RSRC3 belongs to the kernel as much as RSRC1/2 (0x10 in every blob built with
+    ; RDNA4_KERNEL_DESC)
+    mov eax,[%1 + %5]           ; compute_pgm_rsrc3
+    mov dword [rbx + rbp*4 +  0], 0xC0017602
+    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC3
+    mov dword [rbx + rbp*4 +  8], eax
+    add ebp,3
+%endmacro
+
+kfd_enqueue_pgm:
+    KFD_ENTRY KFD_ENTRY_ENQUEUE_PGM
+    cmp dword [batch_err],0
+    jne kfd_refused
+    push rbx
+    push rbp
+    push r12
+    push r13
+    sub rsp,8                   ; (calls below are made with a 16-byte aligned stack)
+    mov r13,rdi                 ; program record
+    mov rdi,[rdi+KFD_PGM_CODE_VA]
+    or rdi,1                    ; its key in the SH-register cache: no descriptor address is odd
+    jmp kfd_enqueue.keyed
+
 kfd_enqueue:
     KFD_ENTRY KFD_ENTRY_ENQUEUE
     cmp dword [batch_err],0
@@ -1139,7 +1204,10 @@ kfd_enqueue:
     push rbx
     push rbp
     push r12
-
+    push r13
+    sub rsp,8
+    xor r13d,r13d               ; no record: the program state is read from the descriptor at rdi
+.keyed:
     mov r12d,edx                ; save grid_x
 
     ; Room for one packet group (at most 33 dwords here), wrap padding included
@@ -1200,43 +1268,21 @@ kfd_enqueue:
 .emit_pgm:
     mov [last_desc_va],rdi
     mov [last_lds_bytes],r8d
+    test r13,r13
+    jnz .pgm_record
 
-    ; code_va = rdi + [rdi + 0x10] (kernel_code_entry_byte_offset)
+    ; from the kernel descriptor at rdi: code_va = rdi + [rdi + 0x10] (kernel_code_entry_byte_offset),
+    ; group_segment_fixed_size at +0x00, compute_pgm_rsrc3 / rsrc1 / rsrc2 at +0x2C / +0x30 / +0x34
     mov rax,[rdi + 0x10]
     add rax,rdi
     shr rax,8
-    mov dword [rbx + rbp*4 +  0], 0xC0027602
-    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_LO
-    mov dword [rbx + rbp*4 +  8], eax
-    shr rax,32
-    mov dword [rbx + rbp*4 + 12], eax
-    add ebp,4
-
-    ; rsrc2_lds = ([rdi+0x34] & ~(0x1FF << 15)) | (((max(r8d, [rdi+0x00]) + 511) >> 9) << 15)
-    mov eax,[rdi + 0x00]        ; static group_segment_fixed_size
-    cmp r8d,eax
-    cmova eax,r8d
-    add eax,511
-    shr eax,9
-    and eax,0x1FF
-    shl eax,15
-    mov r11d,[rdi + 0x34]       ; compute_pgm_rsrc2
-    and r11d,~(0x1FF << 15)
-    or r11d,eax
-    mov eax,[rdi + 0x30]        ; compute_pgm_rsrc1
-    mov dword [rbx + rbp*4 +  0], 0xC0027602
-    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC1
-    mov dword [rbx + rbp*4 +  8], eax
-    mov dword [rbx + rbp*4 + 12], r11d
-    add ebp,4
-
-    ; COMPUTE_PGM_RSRC3 belongs to the kernel as much as RSRC1/2: take it from the
-    ; descriptor too (0x10 in every blob built with RDNA4_KERNEL_DESC)
-    mov eax,[rdi + 0x2C]        ; compute_pgm_rsrc3
-    mov dword [rbx + rbp*4 +  0], 0xC0017602
-    mov dword [rbx + rbp*4 +  4], SH_COMPUTE_PGM_RSRC3
-    mov dword [rbx + rbp*4 +  8], eax
-    add ebp,3
+    KFD_EMIT_PGM rdi, 0x00, 0x30, 0x34, 0x2C
+    jmp .same_pgm
+.pgm_record:
+    ; the same values from the caller's record in host memory
+    mov rax,[r13 + KFD_PGM_CODE_VA]
+    shr rax,8
+    KFD_EMIT_PGM r13, KFD_PGM_LDS, KFD_PGM_RSRC1, KFD_PGM_RSRC2, KFD_PGM_RSRC3
 
 .same_pgm:
     ; COMPUTE_USER_DATA_0/1 = kernarg_va (rsi)
@@ -1292,12 +1338,14 @@ kfd_enqueue:
 .no_kick:
     xor eax,eax
 .out:
+    add rsp,8
+    pop r13
     pop r12
     pop rbp
     pop rbx
     ret
 
-; kfd_enqueue and kfd_cache_flush leave here while the batch has lost a dispatch (batch_err)
+; kfd_enqueue, kfd_enqueue_pgm and kfd_cache_flush leave here while the batch has lost a dispatch (batch_err)
 kfd_refused:
     mov rax,-1
     ret
