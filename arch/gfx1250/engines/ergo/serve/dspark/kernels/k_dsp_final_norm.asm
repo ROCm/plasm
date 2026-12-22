@@ -1,21 +1,22 @@
 ; Copyright (C) 2026 Advanced Micro Devices, Inc.
 ; SPDX-License-Identifier: MIT
 ;
-; DSpark residual add + final RMSNorm of the first K of the 8 slot rows of every request, packed:
-;   h = res_x[8 q + s] + x_ar[8 q + s]                         s < K
-;   y[K q + s] = bf16(h * w * rsqrt(mean(h^2) + eps))
-; res_x is not written back. The arithmetic and the order of the sums are those of
-; k_df_dyn_conv_res_rmsnorm with the identity convolution, so the rows have the same bits.
+; DSpark residual add + RMSNorm, one workgroup a row:
+;   h = res_x[t] + x_ar[t],   y[row] = bf16(h * w * rsqrt(mean(h^2) + eps))
+; k_dsp_final_norm:  the first K of the 8 slot rows of every request, packed: t = 8 (row / K) + row % K
+; k_dsp_trunk_norm (TRUNK defined): every row, t = row, and h is written back to res_x
+; Both give the bits of k_df_dyn_conv_res_rmsnorm with the identity convolution: same arithmetic, same
+; order of the sums, and its term 0 * x_ar[t - 1], which decides the sign of a zero h.
 ;
 ; Kernarg (48 B):
-;   +0x00 u64 y        bf16[c * K, 8192]
-;   +0x08 u64 x_ar     f32[c * 8, 8192]
-;   +0x10 u64 res_x    f32[c * 8, 8192]
+;   +0x00 u64 y        bf16[rows, 8192]
+;   +0x08 u64 x_ar     f32[.., 8192]
+;   +0x10 u64 res_x    f32[.., 8192]
 ;   +0x18 u64 w        bf16[8192]
-;   +0x20 u32 K        1..8
-;   +0x24 u32 rcp_k    ceil(65536 / K)
+;   +0x20 u32 K        1..8                 (final norm only)
+;   +0x24 u32 rcp_k    ceil(65536 / K)      (final norm only)
 ;   +0x28 u32 eps      f32
-; Launch: block 256, grid c * K workgroups (one a row), 32 B of LDS, 112 VGPRs
+; Launch: block 256, grid = rows, 32 B of LDS, 144 VGPRs
 bits 64
 %include "gfx1250_ext.inc"
 
@@ -29,6 +30,7 @@ bits 64
 %define V_H             32                          ; [8 chunks][4]
 %define V_RES           64                          ; [8 chunks][4]
 %define V_Y             96                          ; [8 chunks][2]
+%define V_XP            112                         ; [8 chunks][4]: row t - 1 of x_ar
 
 ; bf16 pair (round to nearest even): %1 = low half from %2, high half from %3
 %macro PACK_BF16 3
@@ -45,7 +47,7 @@ bits 64
     R4_V_OR_B32_E32      %1, R_VSRC(%1), V_T + 6
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 48, 32, 112, 0, 0x80
+GFX1250_KERNEL_DESC 256, 48, 32, 144, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_LOAD_B256       4, 0, 0                    ; s4:5 y, s6:7 x_ar, s8:9 res_x, s10:11 w
@@ -59,22 +61,46 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     19, 0x00007FFF
     R4_S_WAIT_KMCNT      0
 
+%ifdef TRUNK
+    R4_S_MOV_B32         2, S_TTMP9                 ; t
+%else
     R4_S_MUL_I32         2, S_TTMP9, 13
     R4_S_LSHR_B32        2, 2, R_IMM(16)            ; q = row / K
     R4_S_MUL_I32         3, 2, 12
     R4_S_SUB_CO_U32      3, S_TTMP9, 3              ; s = row - q * K
     R4_S_LSHL_B32        2, 2, R_IMM(3)
-    R4_S_ADD_CO_U32      2, 2, 3
-    R4_S_LSHL_B32        2, 2, R_IMM(15)            ; (8 q + s) * 32768
-    R4_S_ADD_CO_U32      6, 6, 2
+    R4_S_ADD_CO_U32      2, 2, 3                    ; t = 8 q + s
+%endif
+    R4_S_SUB_CO_U32      3, 2, R_IMM(1)
+    R4_S_LSHL_B32        3, 3, R_IMM(15)
+    R4_S_ADD_CO_U32      16, 6, 3                   ; x_ar[t - 1], not used for t = 0
+    R4_S_ADD_CO_CI_U32   17, 7, R_IMM(0)
+    R4_S_LSHL_B32        3, 2, R_IMM(15)            ; t * 32768
+    R4_S_ADD_CO_U32      6, 6, 3
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_ADD_CO_U32      8, 8, 2
+    R4_S_ADD_CO_U32      8, 8, 3
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
     R4_S_LSHL_B32        3, S_TTMP9, R_IMM(14)      ; row * 16384
     R4_S_ADD_CO_U32      4, 4, 3
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
 
     WAIT_VA
+    R4_S_CMP_EQ_U32      2, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .first_row
+    %assign _k 0
+    %rep 8
+    G1250_GLOBAL_LOAD_B128 V_XP + 4 * _k, V_OFF16, 16, 4096 * _k, M_SCOPE_DEV
+    %assign _k _k + 1
+    %endrep
+    R4_S_BRANCH          .loads
+.first_row:                                         ; no term: 0 * -1 = -0 leaves every x_ar as it is
+    R4_S_MOV_B32_LIT     3, 0xBF800000
+    %assign _k 0
+    %rep 32
+    R4_V_MOV_B32_E32     V_XP + _k, 3
+    %assign _k _k + 1
+    %endrep
+.loads:
     %assign _k 0
     %rep 8
     G1250_GLOBAL_LOAD_B128 V_H + 4 * _k, V_OFF16, 6, 4096 * _k, M_SCOPE_DEV
@@ -93,6 +119,11 @@ times (256 - 64) db 0
     R4_S_WAIT_LOADCNT    22 - 2 * _k
     %assign _e 0
     %rep 4
+    R4_V_FMAC_F32_E32    V_H + 4 * _k + _e, R_IMM(0), V_XP + 4 * _k + _e
+    %assign _e _e + 1
+    %endrep
+    %assign _e 0
+    %rep 4
     R4_V_ADD_F32_E32     V_H + 4 * _k + _e, R_VSRC(V_H + 4 * _k + _e), V_RES + 4 * _k + _e
     %assign _e _e + 1
     %endrep
@@ -103,6 +134,15 @@ times (256 - 64) db 0
     %endrep
     %assign _k _k + 1
     %endrep
+
+%ifdef TRUNK
+    WAIT_VA
+    %assign _k 0
+    %rep 8
+    G1250_GLOBAL_STORE_B128 V_OFF16, V_H + 4 * _k, 8, 4096 * _k
+    %assign _k _k + 1
+    %endrep
+%endif
 
     ; sum over the wave, then over the 8 waves
     R4_WAVE32_SUM_F32    V_SUM, V_T
@@ -135,6 +175,9 @@ times (256 - 64) db 0
     R4_V_FMA_F32         V_SUM, R_VSRC(V_SUM), R_VSRC(V_T), 14
     R4_V_RSQ_F32_E32     V_SUM, R_VSRC(V_SUM)
     R4_S_WAIT_LOADCNT    0
+%ifdef TRUNK
+    G1250_S_WAIT_ALU     0xff83                     ; vm_vsrc(0): the stores above read V_H
+%endif
 
     %assign _k 0
     %rep 8

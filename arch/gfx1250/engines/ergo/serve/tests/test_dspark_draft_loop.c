@@ -6,8 +6,9 @@
  * host memory: a hidden row is a tag (its slot row), a logit row a hash of the tag, the bias a hash of
  * the previous id. Every combination of the switches must draft the tokens computed directly.
  *   cc -O2 -no-pie test_dspark_draft_loop.c dspark_runner.o ergo_sample_host.o -lm
- *   ./a.out KERNEL_DIR MODE     (MODE: bit 0 --fast-topk, bit 1 --dsp-fast-markov, bit 2 --dsp-lm-rows;
- *                                needs 5 GiB of memory; run it from a directory without build/) */
+ *   ./a.out KERNEL_DIR MODE     (MODE: bit 0 --fast-topk, bit 1 --dsp-fast-markov, bit 2 --dsp-lm-rows,
+ *                                bit 3 --dsp-fast-norm; needs 5 GiB of memory; run it from a directory
+ *                                without build/) */
 #define _GNU_SOURCE
 #include <math.h>
 #include <stdint.h>
@@ -18,8 +19,8 @@
 #include <unistd.h>
 
 #define STUB __attribute__((force_align_arg_pointer))
-enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16, KCOUNT = 11 };   /* KCOUNT = DSK_COUNT */
-enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 9, K_FINAL_NORM = 10 };
+enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16, KCOUNT = 12 };   /* KCOUNT = DSK_COUNT */
+enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 9, K_FINAL_NORM = 10, K_TRUNK_NORM = 11 };
 typedef struct { float y; uint32_t id; } Cand;
 typedef struct { float t, top_p; uint64_t seed; } Req;
 typedef struct {
@@ -32,7 +33,7 @@ typedef struct { int g; char *C; const char *A; uint32_t M; int seq; } Gemm;
 
 extern int ergo_cb_dspark_init(const char *dir);
 extern int ergo_cb_dspark_step(const Args *);
-extern uint32_t ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows;
+extern uint32_t ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, g_dsp_fast_norm;
 extern void *dsp_kern[];
 uint32_t g_n_gpus = G, g_stamp_tag;
 const char *g_kern_dir;
@@ -40,7 +41,7 @@ void *g_ergo_output_w[8], *cb_p2p_a[8], *g_dsp_fc[8], *g_dsp_hidden_norm[8], *g_
 void *g_dsp_markov_w1[8], *g_dsp_markov_w2[8], *g_ergo_embed_host, *cb_df_overlap_fn;
 Req ergo_req_sampling[64];
 
-static int bad, seq, nq, ng, count[NKERN], lm_rows_seen, have_hist, have_wmma, have_norm;
+static int bad, seq, nq, ng, norm_rows, count[NKERN], lm_rows_seen, have_hist, have_wmma, have_norm, have_trunk;
 static Disp q[8192];
 static Gemm gm[256];
 static char *br[G], *ka_pool[G];
@@ -116,10 +117,12 @@ static void run_gemm(const Gemm *m)
 static void run(const Disp *d)
 {
     static Cand c[V];
-    if (d->kid == K_NORM) {                         /* tag = row of the all-reduce result */
-        uint64_t row = (U64(d, 0x10) - (uint64_t)br[d->g]) / 32768;
-        CHECK(d->grid == U32(d, 0x38) * 256 && U64(d, 0x30) != 0);
-        for (uint32_t r = 0; r < U32(d, 0x38); r++) *(uint64_t *)(U64(d, 0) + (uint64_t)r * HID) = row + r;
+    if (d->kid == K_NORM || d->kid == K_TRUNK_NORM) {       /* tag = row of the all-reduce result */
+        int old = d->kid == K_NORM;
+        uint32_t rows = d->grid / 256;
+        CHECK(U64(d, old ? 0x30 : 0x18) != 0 && U64(d, old ? 0x28 : 0x10) != 0 && U32(d, old ? 0x3C : 0x28) == 0x2B8CBCCC);
+        CHECK((!old || U32(d, 0x38) == rows) && rows == (uint32_t)norm_rows && d->block == 256 && d->lds == 32);
+        for (uint32_t r = 0; r < rows; r++) *(uint64_t *)(U64(d, 0) + (uint64_t)r * HID) = (U64(d, old ? 0x10 : 8) - (uint64_t)br[d->g]) / 32768 + r;
     } else if (d->kid == K_FINAL_NORM) {
         uint32_t k = U32(d, 0x20), rcp = U32(d, 0x24);
         CHECK(U64(d, 8) == (uint64_t)br[d->g] && U64(d, 0x10) != 0 && U64(d, 0x18) == (uint64_t)g_dsp_final_norm[d->g]);
@@ -178,6 +181,8 @@ int main(int argc, char **argv)
     have_wmma = (mode & 2) && !access(path, R_OK);
     snprintf(path, sizeof path, "%s/k_dsp_final_norm.bin", argv[1]);
     have_norm = (mode & 4) && !access(path, R_OK);
+    snprintf(path, sizeof path, "%s/k_dsp_trunk_norm.bin", argv[1]);
+    have_trunk = (mode & 8) && !access(path, R_OK);
     for (int g = 0; g < G; g++) {
         br[g] = zmap(512ull * 32768);
         ka_pool[g] = zmap((8 << 20) + 65536);
@@ -189,6 +194,7 @@ int main(int argc, char **argv)
     }
     g_ergo_embed_host = zmap(262144ull * 8192 * 4);
     ergo_fast_topk = mode & 1; g_dsp_fast_markov = mode >> 1 & 1; g_dsp_lm_rows = mode >> 2 & 1;
+    g_dsp_fast_norm = mode >> 3 & 1;
     CHECK(ergo_cb_dspark_init("") == 0);
     for (unsigned t = 0; t < sizeof shape / sizeof *shape; t++) {
         int c = shape[t].c, K = shape[t].K;
@@ -199,6 +205,7 @@ int main(int argc, char **argv)
             cur[r] = mix(r + 1000 * t) % (4 * V); slots[r] = r + 3; base[r] = 50 + 13 * r;
             seeds[r] = 77 + r; temps[r] = 0; top_p[r] = 1;
         }
+        norm_rows = 8 * c;
         memset(ka_at, 0, sizeof ka_at); memset(count, 0, sizeof count); memset(out, 0xFF, sizeof out);
         Args a = { .cur = cur, .slots = slots, .base = base, .out = out, .c = c, .K = K, .temps = temps, .top_p = top_p, .seeds = seeds };
         CHECK(ergo_cb_dspark_step(&a) == 0);
@@ -218,7 +225,7 @@ int main(int argc, char **argv)
         }
         CHECK(count[K_TOPK] == G * K && count[have_wmma ? K_MARKOV_WMMA : K_MARKOV] == G * K && count[have_wmma ? K_MARKOV : K_MARKOV_WMMA] == 0);
         CHECK(lm_rows_seen == (have_norm ? K : 8) * c && count[K_FINAL_NORM] == (have_norm ? G : 0));
-        CHECK(count[K_NORM] == G * (have_norm ? 10 : 11));
+        CHECK(count[have_trunk ? K_TRUNK_NORM : K_NORM] == G * (have_norm ? 10 : 11) && count[have_trunk ? K_NORM : K_TRUNK_NORM] == 0);
         printf("mode %d: %2d requests, K %d: LM head rows %d\n", mode, c, K, lm_rows_seen);
     }
     printf(bad ? "%d checks FAILED\n" : "PASSED\n", bad);

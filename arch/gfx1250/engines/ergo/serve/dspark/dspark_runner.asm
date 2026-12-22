@@ -93,7 +93,8 @@ default rel
 %define DSK_REQUIRED            9       ; ids below: always loaded; the others with their switch
 %define DSK_MARKOV_WMMA         9
 %define DSK_FINAL_NORM          10
-%define DSK_COUNT               11
+%define DSK_TRUNK_NORM          11
+%define DSK_COUNT               12
 
 extern cb_get_ws
 extern cb_alloc_ka
@@ -138,9 +139,14 @@ dk_07: db 'k_cb_lmhead_sample_topk_ergo.bin',0
 dk_08: db 'k_cb_embed_lookup.bin',0
 dk_09: db 'k_dsp_markov_wmma.bin',0
 dk_10: db 'k_dsp_final_norm.bin',0
+dk_11: db 'k_dsp_trunk_norm.bin',0
 dk_07_hist: db 'k_cb_lmhead_topk_hist_ergo.bin',0
 align 8
-dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08, dk_09, dk_10
+dsp_kname_tbl: dq dk_00, dk_01, dk_02, dk_03, dk_04, dk_05, dk_06, dk_07, dk_08, dk_09, dk_10, dk_11
+dsp_opt_tbl:   dq g_dsp_fast_markov, DSK_MARKOV_WMMA    ; switch, the image it needs
+               dq g_dsp_lm_rows, DSK_FINAL_NORM
+               dq g_dsp_fast_norm, DSK_TRUNK_NORM
+               dq 0
 s_dsp_dir2:    db 'build/',0
 m_dsp_ok:      db 'DSPARK: drafter ready (5 layers, window ', DSP_WINDOW_TEXT, ', TP4)',10,0
 m_dsp_kerr:    db 'DSPARK FATAL: missing kernel: ',0
@@ -192,6 +198,9 @@ g_dsp_fast_markov: dd 0
 ; request are then K rows apart. 0: on all 8 slot rows. Cleared like g_dsp_fast_markov.
 global g_dsp_lm_rows
 g_dsp_lm_rows:     dd 0
+; 1: dsp_norm runs k_dsp_trunk_norm, 0: k_df_dyn_conv_res_rmsnorm. Same bits. Cleared like g_dsp_fast_markov.
+global g_dsp_fast_norm
+g_dsp_fast_norm:   dd 0
 dsp_topk_lds:      dd 1536                      ; LDS bytes of the DSK_SAMPLE_TOPK image
 global dsp_kern_count
 dsp_kern_count:    dd DSK_COUNT                 ; dsp_kern entries a GPU, for the kernel stamps
@@ -275,6 +284,8 @@ dsp_norm:
     mov     r14, rcx
     mov     r15, r8
     mov     ebp, r9d
+    cmp     dword [g_dsp_fast_norm], 0
+    jne     .trunk
     mov     esi, 96
     call    dsp_ka
     mov     [rax + 0x00], r12
@@ -288,8 +299,9 @@ dsp_norm:
     mov     [rax + 0x30], r15
     mov     [rax + 0x38], ebp
     mov     dword [rax + 0x3C], DSP_RMS_EPS_F32
-    mov     edi, ebx
     mov     esi, DSK_RES_RMSNORM
+.enq:
+    mov     edi, ebx
     mov     rdx, rax
     mov     ecx, ebp
     shl     ecx, 8                  ; B * 256
@@ -304,6 +316,16 @@ dsp_norm:
     pop     r12
     pop     rbx
     ret
+.trunk:
+    mov     esi, 48
+    call    dsp_ka
+    mov     [rax + 0x00], r12
+    mov     [rax + 0x08], r13
+    mov     [rax + 0x10], r14
+    mov     [rax + 0x18], r15
+    mov     dword [rax + 0x28], DSP_RMS_EPS_F32
+    mov     esi, DSK_TRUNK_NORM
+    jmp     .enq
 
 ; dsp_br(edi = g) -> rax = Ergo ws br_f32 of GPU g (all-reduce destination)
 dsp_br:
@@ -508,21 +530,21 @@ ergo_cb_dspark_init:
     inc     ebx
     jmp     .k
 .k_done:
-    cmp     dword [g_dsp_fast_markov], 0
-    je      .k_norm
-    mov     edi, DSK_MARKOV_WMMA
+    lea     rbx, [dsp_opt_tbl]
+.k_opt:
+    mov     rbp, [rbx]
+    test    rbp, rbp
+    jz      .k_opt_done
+    cmp     dword [rbp], 0
+    je      .k_next
+    mov     edi, [rbx + 8]
     call    dsp_load_kern
     test    eax, eax
-    jns     .k_norm
-    mov     dword [g_dsp_fast_markov], 0
-.k_norm:
-    cmp     dword [g_dsp_lm_rows], 0
-    je      .k_opt_done
-    mov     edi, DSK_FINAL_NORM
-    call    dsp_load_kern
-    test    eax, eax
-    jns     .k_opt_done
-    mov     dword [g_dsp_lm_rows], 0
+    jns     .k_next
+    mov     dword [rbp], 0
+.k_next:
+    add     rbx, 16
+    jmp     .k_opt
 .k_opt_done:
 
     ; metadata block (coherent GTT, all GPUs)
