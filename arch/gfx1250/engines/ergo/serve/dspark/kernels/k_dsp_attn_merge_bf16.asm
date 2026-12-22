@@ -65,8 +65,8 @@ bits 64
     R4_S_ADD_CO_U32 34, 34, 37
     G1250_S_ADD_NC_U64 8, 8, 34
     R4_S_MOV_B32 28, 27
-    G1250_S_WAIT_ALU 0x0f9f
 .chunk:
+    G1250_S_WAIT_ALU 0x0f9f
     R4_S_MOV_B32 29, R_IMM(0)
     R4_S_CMP_LT_U32 28, 25
     R4_S_CBRANCH_SCC0 .ml_out

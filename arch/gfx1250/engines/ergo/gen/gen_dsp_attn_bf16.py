@@ -52,6 +52,7 @@ class Asm:
         self.slot = 0       # VALU slots, v_nop included
         self.nv = 0         # VALU instructions
         self.wr = {}        # VGPR -> number of the VALU instruction that wrote it last
+        self.ac = {}        # VGPR -> number of the VALU instruction that read or wrote it last
         self.rd = {}        # VGPR read by a memory op that may still be reading -> its counter
         self.wm = []        # recent WMMAs: (slot, D, A | B | C)
 
@@ -121,6 +122,8 @@ class Asm:
         self.wm = [w for w in self.wm if self.slot - w[0] - 1 < 5]
         for r in dst:
             self.wr[r] = self.nv
+        for r in src | dst:
+            self.ac[r] = self.nv
         self.nv += 1
 
     @staticmethod
@@ -182,20 +185,23 @@ class Asm:
                   ab=[*self.rng(va, 8), *self.rng(vb, 8)])
 
     # ---- memory
-    def _mem(self, src, kind):
+    def _mem(self, src, kind, dst=()):
+        """dst: VGPRs a load fills; a queued VALU instruction may still have to read or write them"""
         ages = [self.nv - self.wr[r] - 1 for r in src if r in self.wr]
+        ages += [self.nv - self.ac[r] - 1 for r in dst if r in self.ac]
         ages = [k for k in ages if k <= 15]
         if ages:
             k = min(*ages, 14)                      # 15 = no wait
             self.s(f"G1250_S_WAIT_ALU 0x{0x0F9F | (k << 12):04x}")
             self.wr = {r: n for r, n in self.wr.items() if self.nv - n - 1 < k}
+            self.ac = {r: n for r, n in self.ac.items() if self.nv - n - 1 < k}
         for r in src:
             self.rd[r] = kind
 
     def ds_load(self, vd, va, off, n=4, tr=False):
         vd, va = V(vd), V(va)
         self.bank(vd, va)
-        self._mem([va], "ds")
+        self._mem([va], "ds", range(vd, vd + n))
         op = {(4, False): 0xFF, (4, True): 0xFC, (2, False): 0x76}[(n, tr)]
         self.s(f"G1250_ENC_VDS 0x{op:x}, {vd & 255}, {va & 255}, 0, 0, {off & 255}, {off >> 8}")
 
@@ -208,7 +214,7 @@ class Asm:
     def g_load(self, vd, va, sb, off, n=4):
         vd, va = V(vd), V(va)
         self.bank(vd, va)
-        self._mem([va], "load")
+        self._mem([va], "load", range(vd, vd + n))
         self.s(f"G1250_GLOBAL_LOAD_B{32 * n} {vd & 255}, {va & 255}, {sb}, {off}")
 
     def g_store(self, va, vs, sb, off, n=4):
@@ -787,8 +793,8 @@ def gen_merge():
         a.label(f".sum_{tag}")
 
     # splits W, W + NW, ..: CH at a time
-    s("G1250_S_WAIT_ALU 0x0f9f")
     a.label(".chunk")
+    s("G1250_S_WAIT_ALU 0x0f9f")                    # VM8 / VO16 written; on the way back: the last chunk read
     a.smov(CNT, 0)
     for q in range(CH):
         s(f"R4_S_CMP_LT_U32 {J}, {N}")
