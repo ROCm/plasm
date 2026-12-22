@@ -44,6 +44,7 @@ KD = Path(os.environ.get("AR_KDIR", HERE.parent / "build"))
 KRUN = shlex.split(os.environ.get("AR_KRUN", str(HERE.parent.parent / "tep4/build/krun")))
 WORK = Path(os.environ.get("AR_WORK", "ar_work"))
 H = 8192
+OWN_OFF = 8 << 20                                               # k_cb_ar2p_tail_tp4_ergo: the own partial in the RS inbox
 INBOX = 192 << 20
 NEAR = 4                                                        # see exact_partials
 REPEAT = 7                                                      # timed repeats of --time N iterations
@@ -199,9 +200,10 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
         if only != "tail" and not (push and seq == "ffn") and not (fault and g == 3):
             if seq == "attn":
                 _, img, bm, nn, sk, lds = next(w for w in WO if M <= w[0])
-                if own and "-" in impl: _, img, bm, nn, sk, lds = OPUSH[impl.split("-")[1]]
+                if "-" in impl: _, img, bm, nn, sk, lds = OPUSH[impl.split("-")[1]]
                 base = f"rs{{}} {slot + (g << 24)}" if own else f"ag{{}} {slot + (g << 24)}" if push else f"a{g}_{l}"
                 ib = [(0x18 + 8 * p, "ptr", *base.format(p).split()) for p in range(4)]
+                if own: ib[g] = (0x18 + 8 * g, "ptr", f"rs{g}", slot + (g << 24) + OWN_OFF)
                 S.stage(g, KD / f"{img + ('_push' if push else '_opush' if own else '')}.bin", 128, -(-M // bm) * nn * sk, lds, 96,
                         [(0, "null") if push or own else (0, "ptr", f"a{g}_{l}"), (8, "ptr", f"x{g}"), (16, "ptr", f"w{g}_{l}")] + ib +
                         [(0x38, "ptr", f"part{g}"), (0x40, "ptr", f"cnt{g}"), (0x48, "u32", M), (0x4C, "u32", M),
@@ -209,7 +211,7 @@ def layer(S, M, seq, impl, l, only=None, prof=None, sl=None, fault=False):
             elif own:
                 r0, n = shrows(M, g); dump = only == "dump"     # dump: the four quarters to a local buffer
                 S.stage(g, timg("k_cb_scat_opush_ergo"), 256, M, 128, 128,
-                        [(8 * p, "ptr", f"pd{g}", p * M * 4096) if dump else (8 * p, "ptr", f"rs{p}") for p in range(4)] +
+                        [(8 * p, "ptr", f"pd{g}", p * M * 4096) if dump else (8 * p, "ptr", f"rs{p}", OWN_OFF * (p == g)) for p in range(4)] +
                         [(0x20, "ptr", f"y{g}"), (0x28, "ptr", f"slot{g}"), (0x30, "ptr", f"tw{g}"), (0x38, "ptr", f"en{g}_{l}"),
                          (0x40, "ptr", f"te{g}"), (0x48, "ptr", f"xs{g}"), (0x50, "ptr", f"sn{g}"), (0x58, "u32", 0 if dump else g),
                          (0x5C, "u32", M), (0x60, "u32", 0 if dump else slot), (0x64, "u32", tshift(M)), (0x68, "u32", r0),
@@ -253,7 +255,7 @@ def check_ffnb(M, impls, wd, seed, res):
         for g in range(4):
             for r in range(12):
                 o = ((r >> 2) << 26) + ((r & 3) << 24)
-                S.add(*[f"dump {b}{g} {wd}/{b}{g}_{l}_{r}.o {o} {M * 4096}" for b in ("rs", "ag") if b == "ag" or im != "cur2" or r & 3 != g])
+                S.add(*[f"dump {b}{g} {wd}/{b}{g}_{l}_{r}.o {o + OWN_OFF * (b == 'rs' and r & 3 == g)} {M * 4096}" for b in ("rs", "ag") if b == "ag" or im != "cur2" or r & 3 != g])
     for f in wd.glob("*.o"): f.unlink()
     S.queue(wd, "check", lambda out: evaluate_ffnb(M, impls, wd, res))
 
@@ -301,18 +303,21 @@ def check(M, seq, impls, wd, seed, res):
     data(M, seq, wd, 1, seed, True)
     S = Spec(); NL = len(impls) + 1; bufs(S, M, seq, wd, NL)
     layer(S, M, seq, "cur2", NL - 1, only="prod"); S.add("timestaged 0 1", "stage clear")
+    own = [l for l, im in enumerate(impls) if im.startswith("own")]
+    for l in own:                                               # the partials of the plain build of the same GEMM image
+        layer(S, M, seq, impls[l].replace("own", "plain"), l, only="prod"); S.add("timestaged 0 1", "stage clear")
     for l, im in enumerate(impls):
         for q in range(4): layer(S, M, seq, im, l, sl=q % 3)    # four passes on one residual: every slot, slot 0 twice
         S.add("timestaged 0 1")                                 # (each dispatch has its own epoch)
         S.add("stage clear")
     for g in range(4):
-        S.add(f"dump a{g}_{NL - 1} {wd}/a{g}.o")
+        S.add(f"dump a{g}_{NL - 1} {wd}/a{g}.o", *[f"dump a{g}_{l} {wd}/a{g}_{l}.o" for l in own])
         for l in range(len(impls)): S.add(f"dump res{g}_{l} {wd}/r{g}_{l}.o", f"dump out{g}_{l} {wd}/o{g}_{l}.o")
         for l, im in enumerate(impls):
             for r in range(12):
                 o = ((r >> 2) << 26) + ((r & 3) << 24)
-                if im.startswith("own") or im != "new" and r & 3 != g:                  # (own rank: unused, or k_cb_ar1w's exchange records)
-                    S.add(f"dump rs{g} {wd}/rs{g}_{l}_{r}.o {o} {M * (4096 if two_hop(im) else 16384)}")
+                if im.startswith("own") or im != "new" and r & 3 != g:      # (own rank: unused, or k_cb_ar1w's exchange records)
+                    S.add(f"dump rs{g} {wd}/rs{g}_{l}_{r}.o {o + OWN_OFF * (r & 3 == g)} {M * (4096 if two_hop(im) else 16384)}")
                 if im != "cur1": S.add(f"dump ag{g} {wd}/ag{g}_{l}_{r}.o {o} {M * (4096 if two_hop(im) else 16384)}")
     for f in wd.glob("*.o"): f.unlink()
     S.queue(wd, "check", lambda out: evaluate(M, seq, impls, wd, res))
@@ -360,7 +365,8 @@ def evaluate(M, seq, impls, wd, res):
         same = all(np.array_equal(r[0], q) for q in r[1:]) and all(np.array_equal(o[0], q) for q in o[1:])
         got = r[0].view(np.float32).astype(np.float64); br = br0.copy(); taken = set()
         if seq == "attn" and two_hop(im):                       # the F32 sum in rank order, rounded once
-            q = [x.astype(np.float32) for x in P]; br = b2f(san(f2b(((q[0] + q[1]) + q[2]) + q[3]))).astype(np.float64)
+            q = [b2f(san(rd(f"a{g}_{l}.o", np.uint16))).reshape(M, H) for g in range(4)] if im != "cur2" else [x.astype(np.float32) for x in P]
+            br = b2f(san(f2b(((q[0] + q[1]) + q[2]) + q[3]))).astype(np.float64)
         # a partial near a midpoint may have gone to the other neighbour: take that if it explains the result better (three
         # rounds: each choice moves its row's norm a little). Afterwards all has to agree: no other element, no row norm
         for _ in range(3) if not two_hop(im) else []:

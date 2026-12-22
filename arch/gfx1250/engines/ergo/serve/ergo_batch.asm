@@ -365,6 +365,8 @@ default rel
 %define CK_SCAT_AR1P            71  ; the same source with SCAT (expert scatter, push, AR and tail in one dispatch)
 %define CK_AR1P_NORM            72  ; the same source with AR_NORM (one-hop AR + output RMSNorm -> f32 of pushed partials: the shared expert)
 %define CK_DGP_BASE             73  ; 73..76: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
+%define CB_AR2P_MAX_M           2048            ; rows it takes, and where the own partial lies in the own rank's range of the RS inbox
+%define CB_AR2P_OWN_OFF         (8 << 20)       ;   (k_cb_ar1w_tail_tp4_ergo leaves its exchange records in front of that)
 %define CK_AR2P_TAIL            77  ; kernels/k_cb_ar2p_tail_tp4_ergo (second hop + tail of partials the producer pushed to their owners)
 %define CK_SCAT_OPUSH           78  ; kernels/k_cb_scat_opush_ergo (expert scatter + shared rows, pushed to the owners)
 %define CK_DGO_BASE             79  ; 79..81: owner-push builds of the site WO images CK_DG_9..CK_DG_11 (kernels/k_cb_dense_opush.inc)
@@ -835,7 +837,7 @@ cb_apf_shift:       dd 0                ; log2 of the expert tiles' rows (CK_SCA
 global ergo_ar_push_attn, ergo_ar_push_ffn, ergo_ar_push_sh
 ; All-reduces of larger steps whose producer pushes quarter r of its BF16 partials into the RS inbox of GPU r only; CK_AR2P_TAIL,
 ; dispatched behind it without a barrier, does the second hop and the tail (0 = off):
-ergo_ar_own_attn:   dd 0                ; steps of up to this many rows (that --ar-push-attn leaves): o_proj through a CK_DGO_BASE image
+ergo_ar_own_attn:   dd 0                ; (at most CB_AR2P_MAX_M) steps of up to this many rows (that --ar-push-attn leaves): o_proj through a CK_DGO_BASE image
 ergo_ar_own_ffn:    dd 0                ; token-parallel steps of up to this many rows: CK_SCAT_OPUSH in place of the expert scatter and
                                         ;    the addition of the shared expert's normed rows
 cb_ar_oa_now:       dd 0                ; this step's attention takes that path
@@ -3541,6 +3543,7 @@ cb_disp_scat_opush:
     inc     ecx
     cmp     ecx, 4
     jb      .cp
+    add     qword [rax + rbx*8], CB_AR2P_OWN_OFF
     mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
     mov     [rax + 0x20], rdx               ; BF16 tile rows
     mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
@@ -4249,13 +4252,14 @@ cb_disp_dense:
     cmp     dword [cb_dg_push], 2
     jne     .push_all
     add     edx, [cb_at + CbAt.rs]
-.push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24)
+.push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24), the own one + CB_AR2P_OWN_OFF
     mov     rsi, [cb_lamp_rs + rcx*8]
     add     rsi, rdx
     mov     [rax + 0x18 + rcx*8], rsi
     inc     ecx
     cmp     ecx, 4
     jb      .push_rs
+    add     qword [rax + 0x18 + rbx*8], CB_AR2P_OWN_OFF
     jmp     .no_push
 .push_all:
     add     edx, [cb_apa_slot]
@@ -5357,6 +5361,8 @@ muse_cb_forward_816b:
     mov     [cb_ar_of_now], ecx
     test    edx, edx
     jz      .own_set
+    cmp     eax, CB_AR2P_MAX_M
+    ja      .own_set
     cmp     dword [ergo_fault_lamp_skip], 0
     jne     .own_set
     cmp     dword [ergo_dense_gl], 0
