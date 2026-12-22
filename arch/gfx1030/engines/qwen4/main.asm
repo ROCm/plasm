@@ -33,6 +33,7 @@ extern kfd_sync
 extern kfd_fini
 extern kfd_print_str
 extern kfd_print_hex64
+extern kfd_hdp_ptr
 
 extern qwen4_load_models
 extern qwen4_embed_token
@@ -166,7 +167,7 @@ INCBIN_K bk_qsa_combine, "build/k_qsa_combine.bin"
 
 section .bss
 align 16
-g_arena:        resq 1          ; 1 MiB GTT_COHERENT kernarg + host exchange
+g_arena:        resq 1          ; 1 MiB kernarg ring + HOST_EMB/PLE: VRAM_PUBLIC with the HDP flush page, else GTT
 g_code_vram:    resq 1          ; 320 KiB cached executable VRAM for all kernel binaries
 g_ka_ptr:       resq 1          ; bump pointer inside kernarg ring (reset per token/batch)
 g_state:        resq 1          ; 640 MiB VRAM_PUBLIC state + activations (7 x 64 MiB slots)
@@ -190,6 +191,7 @@ srv_hdr:        resd 2          ; SERVE_STDIN request header: n_prompt, max_new 
 prompt_buf:     resb PROMPT_FILE_MAX
 path_s1:        resb 512
 path_s2:        resb 512
+g_argmax:       resq 1          ; 4 KiB GTT_COHERENT page for what the GPU writes and the host reads
 
 section .text
 global _start
@@ -980,7 +982,8 @@ qsa_attn_layer:
 %endif
 
 ; ============================================================================
-; qwen4_forward_token(edi = tok_id, esi = pos) -> eax = next_tok_id
+; qwen4_forward_token(edi = tok_id, esi = pos, edx = do_lm_head) -> eax = next_tok_id
+;   do_lm_head = 0 skips the output HC mix, LM head and argmax (eax is then undefined).
 ; ============================================================================
 qwen4_forward_token:
     push rbx
@@ -991,6 +994,7 @@ qwen4_forward_token:
 
     mov r12d,edi                ; tok_id
     mov r13d,esi                ; pos
+    push rdx                    ; [rsp] = do_lm_head
     mov rbx,[g_state]
 
     ; Reset per-token kernarg bump pointer
@@ -1476,6 +1480,10 @@ qwen4_forward_token:
     mov dword [r9+0x10],Q4_HC_DIM
     ENQ KSLOT_COPY_F32, (Q4_HC_DIM / 4), 256, 0, 1
 
+    ; Prefill needs the next-token prediction only after the last prompt token
+    cmp dword [rsp],0
+    je .tok_sync
+
     ; 4. Final Output HC Mix (replaces output_norm)
     mov rdi,[g_out_hc_norm]
     mov rsi,[g_out_hc_down]
@@ -1492,7 +1500,7 @@ qwen4_forward_token:
     mov r9d,1
     call run_gemv_q4_0
 
-    ; 6. 2-Stage Vocab Argmax -> KSLOT_HOST_ARGMAX
+    ; 6. 2-Stage Vocab Argmax -> g_argmax
     ALLOC_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx
@@ -1505,7 +1513,7 @@ qwen4_forward_token:
 
     mov rax,[g_arena]
     ALLOC_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov rdx,[g_argmax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x08],rdx
@@ -1513,14 +1521,16 @@ qwen4_forward_token:
     mov [r9+0x10],rdx
     ENQ KSLOT_ARGMAX_S2, 256, 256, 2048, 1
 
+.tok_sync:
     ; Single GPU sync per token!
     call kfd_sync
     test rax,rax
     js .disp_err
 
-    mov rax,[g_arena]
-    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    mov rax,[g_argmax]
+    mov eax,[rax]
 
+    pop rdx
     pop r15
     pop r14
     pop r13
@@ -1535,6 +1545,7 @@ qwen4_forward_token:
 ; ============================================================================
 ; qwen4_mtp_step(edi = tok_id, esi = pos, rdx = h_in_va, ecx = do_lm_head)
 ;   -> eax = predicted draft token id (also writes h_next -> ACT_H_MTP!)
+;   do_lm_head = 0 only stores the K/V rows of pos (no h_next, eax undefined).
 ; Runs 1-layer blk.40 (MTP / NextN) with its own KV cache (state_idx=10).
 ; ============================================================================
 qwen4_mtp_step:
@@ -1699,6 +1710,12 @@ qwen4_mtp_step:
     mov dword [r9+0x4C],Q4_ROPE_LOG2_THETA
     ENQ KSLOT_QK_NORM_ROPE, (18*256), 256, 1024, 1
 
+    ; KV only: the K/V rows are stored, and the rest of the layer only feeds h_next and the draft head
+    cmp dword [rsp],0
+    jne .mtp_attn
+    pop rcx
+    jmp .mtp_sync
+.mtp_attn:
     ; GQA decode + sigmoid(gate) + fused inline Q8_1 -> ACT_MIX_Q8!
     mov eax,[r15+Q4Layer.state_idx]
     shl rax,22
@@ -1943,7 +1960,7 @@ qwen4_mtp_step:
 
     mov rax,[g_arena]
     ALLOC_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov rdx,[g_argmax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x08],rdx
@@ -1958,8 +1975,8 @@ qwen4_mtp_step:
     test rax,rax
     js .mtp_err
 
-    mov rax,[g_arena]
-    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    mov rax,[g_argmax]
+    mov eax,[rax]
 
     pop r15
     pop r14
@@ -2071,7 +2088,7 @@ hc_b4_body:
 ;   - Reads ALL Q8_0 weights ONCE for 4 tokens via k_gemv_q8_b4!
 ;   - Double-buffers GDN/Conv/PLE state: reads *_cur, writes *_alt!
 ;   - Saves post-L39 ACT_RES_HC[0..3] -> ACT_H_TRUNK[0..3]!
-;   - Writes 4 predicted next tokens into [g_arena + KSLOT_HOST_ARGMAX] (u32[4])!
+;   - Writes 4 predicted next tokens into [g_argmax] (u32[4])!
 ; ============================================================================
 qwen4_forward_batch4:
     push rbx
@@ -2146,31 +2163,28 @@ qwen4_forward_batch4:
     cmp r14d,1
     jne .b4_skip_ple
 
-%assign _t 0
-%rep B_VERIFY
-    lea rdi,[rbx+ACT_PLE_KEY + _t*32768]
+    ; ONE batched ple_key GEMV + ONE batched ple_val GEMV (BF16 weights read ONCE for B_VERIFY tokens!)
+    lea rdi,[rbx+ACT_PLE_KEY]
     mov rsi,[g_ple_key]
     mov rdx,[g_arena]
-    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_HC_DIM
     mov r8d,Q4_N_EMBD
-    %if _t == 0
-        mov r9d,1
-    %else
-        xor r9d,r9d
-    %endif
-    call run_gemv_bf16
+    mov r9d,1
+    mov eax,32768
+    mov r10d,8192
+    call run_gemv_bf16_b4
 
-    lea rdi,[rbx+ACT_PLE_VAL + _t*8192]
+    lea rdi,[rbx+ACT_PLE_VAL]
     mov rsi,[g_ple_val]
     mov rdx,[g_arena]
-    add rdx,(KSLOT_HOST_PLE + _t*8192)
+    add rdx,KSLOT_HOST_PLE
     mov ecx,Q4_N_EMBD
     mov r8d,Q4_N_EMBD
     xor r9d,r9d
-    call run_gemv_bf16
-%assign _t (_t + 1)
-%endrep
+    mov eax,8192
+    mov r10d,8192
+    call run_gemv_bf16_b4
 
 %assign _t 0
 %rep B_VERIFY
@@ -2752,7 +2766,7 @@ qwen4_forward_batch4:
 
     mov rax,[g_arena]
     ALLOC_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX]
+    mov rdx,[g_argmax]
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x08],rdx
@@ -2772,7 +2786,7 @@ qwen4_forward_batch4:
     mov r10d,2560
     call run_gemv_q4_0_b4
 
-    ; 6. B_VERIFY parallel 2-Stage Argmax -> KSLOT_HOST_ARGMAX[0..B-1]
+    ; 6. B_VERIFY parallel 2-Stage Argmax -> g_argmax[0..B-1]
 %assign _t 0
 %rep B_VERIFY
     ALLOC_KA r9
@@ -2795,7 +2809,8 @@ qwen4_forward_batch4:
 %rep B_VERIFY
     mov rax,[g_arena]
     ALLOC_KA r9
-    lea rdx,[rax+KSLOT_HOST_ARGMAX + _t*4]
+    mov rdx,[g_argmax]
+    add rdx,_t*4
     mov [r9+0x00],rdx
     lea rdx,[rbx+ACT_ARGMAX_VAL + _t*1024]
     mov [r9+0x08],rdx
@@ -3048,13 +3063,29 @@ _start:
     test rax,rax
     js .e_init
 
-    ; Allocate 1 MiB coherent GTT arena for kernargs & host exchange (HOST_EMB/PLE/ARGMAX)
+    ; Allocate 1 MiB arena for kernargs & the host-written vectors (HOST_EMB/PLE)
+    ; With the runtime's HDP flush page the arena lives in CPU-visible VRAM (coherent GTT otherwise):
+    ; kernels load a kernarg per dispatch and the host vectors per token, and a GTT page is host memory
+    ; behind the bus. The host only writes it: the runtime flushes the writes (sfence + HDP) before each
+    ; doorbell and the first acquire of a batch invalidates the GPU caches.
     mov rdi,KSLOT_ARENA_SIZE
     mov rsi,KFD_ALLOC_GTT_COHERENT
+    cmp qword [kfd_hdp_ptr],0
+    je .arena_alloc
+    mov rsi,KFD_ALLOC_VRAM_PUBLIC
+.arena_alloc:
     call kfd_alloc
     test rax,rax
     jz .e_alloc
     mov [g_arena],rax
+
+    ; The argmax results, written by the GPU and read by the host, stay in coherent GTT
+    mov rdi,4096
+    mov rsi,KFD_ALLOC_GTT_COHERENT
+    call kfd_alloc
+    test rax,rax
+    jz .e_alloc
+    mov [g_argmax],rax
 
     ; Allocate 384 KiB cached executable VRAM for all kernel binaries
     mov rdi,KSLOT_CODE_SIZE
@@ -3340,7 +3371,7 @@ _start:
     ; writes the blk.40 KV of its positions and, on the last chunk, ACT_H_MTP and the next token.
 %include "prefill_qwen4.inc"
     extern qwen4_prefill_chunk
-    global g_state, g_code_vram, g_arena, g_ka_ptr, g_gdn_cur, g_conv_cur, g_ple_cur
+    global g_state, g_code_vram, g_arena, g_argmax, g_ka_ptr, g_gdn_cur, g_conv_cur, g_ple_cur
 %ifdef PF_QSA
     global g_ctx
 %endif
@@ -3364,6 +3395,10 @@ _start:
 .pf_lp:
     mov edi,[tok_hist+r14*4]
     mov esi,r14d
+    lea rax,[r14+1]
+    xor edx,edx
+    cmp rax,r13
+    setae dl                    ; do_lm_head = 1 on the last prompt token only
     call qwen4_forward_token
     mov r15d,eax                ; predicted next token
     ; Populate blk.40 MTP KV cache for prompt positions 0..n_prompt-2
@@ -3445,8 +3480,7 @@ _start:
     inc qword [mtp_steps]
 
     ; Count accepted drafts k (0..MTP_K) in ebx
-    mov r8,[g_arena]
-    add r8,KSLOT_HOST_ARGMAX
+    mov r8,[g_argmax]
     xor ebx,ebx
 %assign _d 0
 %rep MTP_K

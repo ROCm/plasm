@@ -10,12 +10,14 @@
 ; +0x18: u32 my_rank (0..3)
 ; +0x1C: u32 M (1..64)
 ; +0x20: u32 rs_slot_off (rs_slot << 26)
-; +0x24..+0x2F: u32 _pad[3]
+; +0x24: u32 _pad
+; +0x28: u64 lamp_err (NULL = no error word; see lamp_err.inc)
 ;
 ; Launch: block_x = 128, grid_x = (M * 8) * 128, lds_bytes = 0, vgprs = 48
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/lamp_err.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -43,6 +45,7 @@ times (256 - 64) db 0
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid = (m << 3) | w
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=own_rs, s[6:7]=local_in, s[8:9]=dst_out, s10=my_rank, s11=M
     R4_S_LOAD_B32        12, 0, 32                  ; s12=rs_slot_off
+    LAMP_ERR_LOAD_PTR    0x28                       ; s[64:65] = lamp_err (+0x28, NULL = none)
     R4_S_WAIT_KMCNT      0
 
     R4_S_LSHR_B32        14, 2, R_IMM(3)            ; s14 = m (0..M-1)
@@ -89,9 +92,11 @@ times (256 - 64) db 0
     %rep 4
     R4_S_CMP_EQ_U32      10, R_IMM(_p)
     R4_S_CBRANCH_SCC0    .ld_r_%[_p]
+    G1250_S_WAIT_ALU 0x9f9f  ; gfx1250 hazard: va_vdst(9)
     R4_GLOBAL_LOAD_B128  (12 + _p * 4), 1, 6, 0
     R4_S_BRANCH          .ld_d_%[_p]
 .ld_r_%[_p]:
+    G1250_S_WAIT_ALU 0x4f9f  ; gfx1250 hazard: va_vdst(4)
     G1250_GLOBAL_LOAD_B128_SYS (12 + _p * 4), (28 + _p), 4, 0
 .ld_d_%[_p]:
     %assign _p _p + 1
@@ -126,6 +131,7 @@ times (256 - 64) db 0
     %rep 4
     R4_S_CMP_EQ_U32      10, R_IMM(_p)
     R4_S_CBRANCH_SCC1    .clr_sk_%[_p]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS (28 + _p), 32, 4, 0
 .clr_sk_%[_p]:
     %assign _p _p + 1
@@ -135,10 +141,7 @@ times (256 - 64) db 0
 .dly:
     R4_S_NOP             15
     R4_S_SUB_CO_U32      22, 22, R_IMM(1)
-    R4_S_CMP_EQ_U32      22, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .spin
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    LAMP_POLL_TAIL       22, .spin
 
 .acc:
     ; Deterministic 0..3 F32 reduction -> v[4..11]
@@ -161,7 +164,11 @@ times (256 - 64) db 0
     %assign _p _p + 1
     %endrep
 
+    G1250_S_WAIT_ALU 0x8f9f  ; gfx1250 hazard: va_vdst(8)
     G1250_GLOBAL_STORE_B128 2, 4, 8, 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128 2, 8, 8, 16
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+    LAMP_ERR_EXITS       3, 10, 2, 44, 45

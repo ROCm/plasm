@@ -34,6 +34,12 @@ endif
 ifeq ($(CB_DECODE_KNOBS),1)
 EXTRA_NASM_FLAGS += -DCB_DECODE_KNOBS
 endif
+ifeq ($(CB_KV_SWA),98K)
+EXTRA_NASM_FLAGS += -DCB_KV_SWA_98K
+endif
+ifeq ($(CB_KV_SWA),128K)
+EXTRA_NASM_FLAGS += -DCB_KV_SWA_128K
+endif
 endif
 ifeq ($(CB_PROFILE),1)
 EXTRA_NASM_FLAGS += -DCB_PROFILE
@@ -225,7 +231,7 @@ $(MUSE_SERVE_OBJS): serving_objs
 	@:
 
 serving_objs:
-	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) CB_S3=$(CB_S3) CB_S4=$(CB_S4) CB_S7=$(CB_S7) CB_D3=$(CB_D3) CB_META_VRAM=$(CB_META_VRAM) CB_DECODE_KNOBS=$(CB_DECODE_KNOBS) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o atom_v16_bridge.o kernels
+	$(MAKE) -C serving ARCH=$(ARCH) SPX_TP4=$(SPX_TP4) CB_PROFILE=$(CB_PROFILE) CB_S3=$(CB_S3) CB_S4=$(CB_S4) CB_S7=$(CB_S7) CB_D3=$(CB_D3) CB_META_VRAM=$(CB_META_VRAM) CB_DECODE_KNOBS=$(CB_DECODE_KNOBS) CB_KV_SWA=$(CB_KV_SWA) muse_serve_816b.o muse_prefill_chunked.o muse_batch_816b.o atom_v16_bridge.o kernels
 
 $(BUILD)/muse_spark_kfd: $(BUILD)/muse_main.o $(BUILD)/safetensors_muse.o $(BUILD)/kfd_mgpu.o $(DFLASH2_OBJS) $(SERVE_OBJS)
 	ld -static -nostdlib -z noexecstack -o $@ $^

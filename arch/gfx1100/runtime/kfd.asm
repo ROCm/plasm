@@ -5,7 +5,8 @@
 ; scan to PLASM_KFD_NODE=<topology index>. PLASM_RENDER_NODE=<path> overrides its render path.
 ; Read the queue sizes from KFD topology, or derive them as KFD does on drivers that don't
 ; export them. PUBLIC VRAM is CPU-visible through the large BAR; allocations that don't fit
-; spill to host GTT at the same CPU/GPU virtual address. Linux citations: a05103f5.
+; spill to host GTT at the same CPU/GPU virtual address, whole weight chunks first so that the
+; buffers allocated after them stay in VRAM (kfd_alloc). Linux citations: a05103f5.
 ;
 ; Direct PM4 compute queue (KFD_QUEUE_TYPE_COMPUTE = 0), zero libc, raw syscalls.
 ;
@@ -79,7 +80,7 @@ k_ctl:          db 'ctl_stack_size',0
 k_simd:         db 'simd_count',0
 k_simd_cu:      db 'simd_per_cu',0
 k_xcc:          db 'num_xcc',0
-m_gtt:          db 'KFD: VRAM allocation failed; retrying in GTT',10
+m_gtt:          db 'KFD: VRAM is short; trying GTT',10
 m_gtt_len       equ $ - m_gtt
 m_qfail:        db 'KFD QUEUE START FAILED stage=',0
 m_qnl:          db 10,0
@@ -1002,6 +1003,44 @@ kfd_alloc:
     mov [va_cursor],rax
 
     mov qword [rsp],0
+    mov qword [rsp+8],0         ; the VRAM request of a chunk placed in GTT below
+
+    ; A coherent GTT buffer is the arena the host fills and every kernel's first scalar loads read:
+    ; its kernargs. On a dGPU those loads cross PCIe. Uncached PUBLIC VRAM is as coherent (MTYPE_UC
+    ; either way, gmc_v11_0.c:513-516) and the host writes it through the write-combined BAR,
+    ; flushed by the sfence that precedes every wptr update. Without VRAM, .gtt restores it.
+    cmp r13d,KFD_ALLOC_GTT_COHERENT
+    jne .placed
+    mov r13d,KFD_ALLOC_VRAM_COHERENT
+.placed:
+
+    ; A GPU read of GTT crosses PCIe, far slower than VRAM. On a board smaller than the engine the
+    ; allocations that would fail are the last ones, and an engine allocates its bulk data, in whole
+    ; KFD_BULK_BO_SIZE chunks, before the buffers every decode step reads in full (repacked weights,
+    ; routers). So such a chunk goes to GTT as soon as it would cut into KFD_VRAM_RESERVE. That is
+    ; a heuristic: it leaves the reserve to whatever is allocated next. AVAILABLE_MEMORY is KFD's
+    ; own accounting (kfd_chardev.c:1108-1128, amdgpu_amdkfd_gpuvm.c:1725-1736); without the
+    ; query (KFD < 1.9, kfd_ioctl.h:37) nothing changes.
+    test r13d,KFD_MEM_VRAM
+    jz .try
+    test r12,KFD_BULK_BO_SIZE - 1
+    jnz .try
+    lea rdx,[ioc_buf]
+    mov qword [rdx+0],0         ; available (out)
+    mov eax,[gpu_id]
+    mov [rdx+8],rax             ; gpu_id, pad = 0
+    mov edi,[fd_kfd]
+    mov esi,AMDKFD_IOC_AVAILABLE_MEMORY
+    mov eax,SYS_ioctl
+    syscall
+    test rax,rax
+    js .try
+    mov rax,r12
+    add rax,KFD_VRAM_RESERVE
+    cmp [ioc_buf],rax
+    jae .try
+    mov [rsp+8],r13
+    jmp .gtt
 .try:
     ; do_mmap_cpu = 1 if (flags & KFD_MEM_PUBLIC)
     xor r8d,r8d
@@ -1021,8 +1060,17 @@ kfd_alloc:
     ; handle contains the nonzero GPU ID (kfd_priv.h:758-762). Keep the same VA/size.
     cmp qword [rsp],0
     jne .fail
+    ; GTT refused a chunk that was placed there above: go back to its VRAM request, once.
+    mov rax,[rsp+8]
+    test rax,rax
+    jz .no_vram
+    mov qword [rsp+8],0
+    mov r13d,eax
+    jmp .try
+.no_vram:
     test r13d,KFD_MEM_VRAM
     jz .fail
+.gtt:
     ; GTT uses the same DRM mmap_offset (amdgpu_amdkfd_gpuvm.c:1778-1780,1855,1905-1906;
     ; kfd_chardev.c:1196-1200,1258-1259). Cached host pages are snooped (amdgpu_ttm.c:
     ; 1219-1222,1454-1461); SYS acquire and RELEASE_MEM bracket CPU/GPU ownership changes.

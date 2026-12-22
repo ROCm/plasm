@@ -43,6 +43,7 @@
 %define KFD_MEM_VRAM            0x00000001
 %define KFD_MEM_GTT             0x00000002
 %define KFD_MEM_DOORBELL        0x00000008
+%define KFD_MEM_MMIO_REMAP      0x00000010
 %define KFD_MEM_UNCACHED        0x02000000
 %define KFD_MEM_COHERENT        0x04000000
 %define KFD_MEM_AQL_QUEUE       0x08000000
