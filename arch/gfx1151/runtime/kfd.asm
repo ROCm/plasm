@@ -122,6 +122,7 @@ m_noevent:      db 'KFD WARNING: no memory-exception event, GPU VM faults will n
 m_allocq0:      db 'KFD ERROR: kfd_alloc before the queue start (runtime note 5); allocation refused',10,0
 m_h_fork:       db 'KFD start helper: fork failed; queue start continues without it',10,0
 m_h_tmo:        db 'KFD start helper: no progress within 2 s (child killed); queue start continues',10,0
+m_h_gone:       db 'KFD start helper: its KFD proc entry is still there after 2 s (child reaped); queue start continues',10,0
 m_h_wait:       db 'KFD start helper: wait4 failed; using a fixed 20 ms wait',10,0
 m_h_early:      db 'KFD start helper: child exited before stopping; using a fixed 20 ms wait',10,0
 m_h_nosys:      db 'KFD start helper: its KFD proc entry is not visible (PID namespace?); fixed 20 ms wait',10,0
@@ -1576,10 +1577,14 @@ kfd_fault_check:
 ; cannot hold the engine's stdout/stderr pipes), opens /dev/kfd and the render node, does ACQUIRE_VM and
 ; stops itself (SIGSTOP). Once it is stopped, the parent checks that KFD lists its process
 ; (/sys/class/kfd/kfd/proc/<pid>), kills it, reaps it, and polls until that entry is gone (KFD has torn
-; the process down, ~10 ms). Every wait is non-blocking against one budget of ~2 s; on expiry the child
-; is killed and the queue start goes on. If the entry is not visible (a PID namespace: KFD uses the
-; global pid) or a poll fails, a fixed 20 ms wait replaces the teardown poll. Any of these cases prints
-; one "KFD start helper: ..." line on stderr. Preserves rbx, r12, r13.
+; the process down, ~10 ms). Every poll is non-blocking against one budget of ~2 s. When it runs out
+; before the child is reaped, the child is killed and reaped with a blocking wait4 (no zombie, and it has
+; exited before the queue memory is allocated); when it runs out in the teardown poll, the child is
+; already reaped and nothing is killed. The queue start goes on in both cases. If the entry is not
+; visible (a PID namespace: KFD uses the global pid) or a poll fails, a fixed 20 ms wait replaces the
+; teardown poll. Any of these cases prints one "KFD start helper: ..." line on stderr. The helper's first
+; syscall is prctl(PR_SET_PDEATHSIG, SIGKILL): if the parent dies first, a stopped helper is killed
+; instead of being left behind. Preserves rbx, r12, r13.
 ; ----------------------------------------------------------------------------
 kfd_helper_run:
     push rbx
@@ -1680,7 +1685,9 @@ kfd_helper_run:
     call .sleep_1ms
     dec r12d
     jnz .w_gone
-    jmp .timeout
+    lea rdi,[m_h_gone]                        ; budget spent after the reap: the pid is gone, nothing to kill
+    call kfd_eprint_str
+    jmp .out
 .sysfs_failed:
     lea rdi,[m_h_sysfs]
     call kfd_eprint_str
@@ -1694,13 +1701,22 @@ kfd_helper_run:
     mov eax,SYS_nanosleep
     syscall
     jmp .out
-.timeout:
+.timeout:                                     ; from .w_stop / .w_exit: the child is not reaped yet
     mov edi,ebx
     mov esi,SIGKILL
     mov eax,SYS_kill
     syscall
     lea rdi,[m_h_tmo]
     call kfd_eprint_str
+.t_reap:                                      ; blocking: no zombie is left, and the helper has exited before
+    mov edi,ebx                               ; the queue memory is allocated. Only EINTR retries: the pid
+    lea rsi,[helper_status]                   ; ends the wait, and so does ECHILD (already reaped: SIGCHLD
+    xor edx,edx                               ; ignored by the host).
+    xor r10d,r10d
+    mov eax,SYS_wait4
+    syscall
+    cmp rax,-EINTR
+    je .t_reap
 .out:
     pop r13
     pop r12
@@ -1713,6 +1729,10 @@ kfd_helper_run:
     syscall
     ret
 .child:
+    mov edi,PR_SET_PDEATHSIG                  ; first syscall: SIGKILL when the parent dies, so a helper that
+    mov esi,SIGKILL                           ; has stopped itself is not orphaned if the parent dies before
+    mov eax,SYS_prctl                         ; killing it
+    syscall
     xor edi,edi                               ; close_range(0, ~0, 0): no inherited fds at all
     mov esi,-1
     xor edx,edx

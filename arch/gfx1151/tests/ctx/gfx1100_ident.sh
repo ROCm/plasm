@@ -3,7 +3,7 @@
 # (RDNA3) qwen4 engine byte-identical. gfx1100 has no engine sources of its own: arch/gfx1100/tools/build_qwen4.sh
 # builds the shared arch/gfx1201/engines/qwen4 sources (main.asm, prefill_qwen4.asm, ...) with its runtime and
 # kernels. This builds that engine twice, in three configurations (PF=0, SERVE=1, PF=1 SERVE=1), from one gfx1100
-# tree (arch/gfx1100 etc. of G1100_REV, default upstream/main) with arch/gfx1201/{engines/qwen4,runtime} taken
+# tree (arch/gfx1100 etc. of G1100_REV, default base-rev) with arch/gfx1201/{engines/qwen4,runtime} taken
 # from (a) this working tree and (b) base-rev (default BASE or origin/main), and compares the sha256 of every
 # build output. Kernel blobs are zero-filled placeholders (PLACEHOLDER=1, and for the PF=1 prefill blobs), so
 # only the engine's own code and data are compared; nothing here runs on a GPU.
@@ -17,10 +17,10 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="$(cd "$HERE/../../../.." && pwd)"
 WORK=${WORK:-$PORT/arch/gfx1151/build}
 BASE=${1:-${BASE:-origin/main}}
-G1100_REV=${G1100_REV:-upstream/main}
+G1100_REV=${G1100_REV:-$BASE}
 O=$WORK/gfx1100-ident; rm -rf "$O"; mkdir -p "$O"
 if ! git -C "$PORT" cat-file -e "$G1100_REV:arch/gfx1100/tools/build_qwen4.sh" 2>/dev/null; then
-  echo "GFX1100 IDENT SKIP: no arch/gfx1100 at $G1100_REV (git fetch upstream, or set G1100_REV)"; exit 0
+  echo "GFX1100 IDENT SKIP: no arch/gfx1100 at $G1100_REV (set G1100_REV to a revision that has it)"; exit 0
 fi
 git -C "$PORT" cat-file -e "$BASE:arch/gfx1201/engines/qwen4/main.asm" 2>/dev/null \
   || { echo "GFX1100 IDENT FAIL: no tree for $BASE"; exit 1; }
