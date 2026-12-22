@@ -376,6 +376,8 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
         p->n_rd > PL_MAX_RW || p->n_wr > PL_MAX_RW || s->n_wr > PL_MAX_RW ||
         (s->n_rd != 4 && (s->kernel != K_HC_SEAM || s->n_rd != 2)) || s->zrd) return 0;
     const unsigned tg = dsv41_launch_seam_tg(s);
+    /* Keep the producer barrier dependency for newly admitted TG1 clusters. */
+    if (s->cluster && s->M > PL_SEAM_TG1_MAX_M) return 0;
     if ((tg != 1 && tg != 2 && !(tg == 8 && (mask & LP_WIDE))) ||
         (s->cluster && (tg != 1 || s->cluster != 10))) return 0;
     const int ib = B_INBOX0 + p->lamport_slot;
