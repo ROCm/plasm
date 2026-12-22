@@ -114,6 +114,7 @@ bits 64
     G1250_V_WMMA_F32_16X16X32_BF16 112, 48, 16, 112
 
     ; B[sub=0, kh=0] done -> prefetch B[sub=0, kh=1] into v[16..23]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_DS_LOAD_B128      16, 0, 64
     R4_DS_LOAD_B128      20, 0, 80
 
@@ -125,6 +126,7 @@ bits 64
     G1250_V_WMMA_F32_16X16X32_BF16 120, 48, 24, 120
 
     ; All kh=0 WMMAs done (Bank 0 free!) -> prefetch next stage A[kh=0] + B[sub=1, kh=1]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
 %if (%2) != 0
     PREFETCH_A_KH0
 %endif

@@ -233,6 +233,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        27, 26, R_IMM(9)
     R4_S_ADD_CO_U32      40, 4, 27
     R4_S_ADD_CO_CI_U32   41, 5, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  2, 1, 40, 0                ; v[2:5] = x[4l .. 4l+3]
 
     R4_S_CMP_GE_U32      26, 28

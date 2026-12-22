@@ -177,6 +177,7 @@ times (256 - 64) db 0
     ; ascending FMA order and do not round the denominator contributions.
     %assign _half 0
     %rep 2
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): VALU still reads the group before
     %assign _k 0
     %rep 32
     G1250_V_READLANE_B32 (64+_k),R_VSRC(11+2*_half),R_IMM(_k)
@@ -268,6 +269,7 @@ times (256 - 64) db 0
     %endrep
     R4_S_MOV_B32         22, R_IMM(0)               ; group
 .grp_lp:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): VALU still reads the group before
     R4_V_SUB_F32_E32     10, R_VSRC(144), 3
     R4_V_MOV_B32_E32     11, R_VSRC(145)
     R4_V_EXP_F32_E32     10, R_VSRC(10)             ; w = 2^(m - m*), one split a lane
@@ -332,6 +334,7 @@ times (256 - 64) db 0
     R4_S_WAIT_KMCNT      0
     R4_S_CMP_EQ_U32      33, R_IMM(0)
     R4_S_CBRANCH_SCC1    .big_p2_nxt
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): VALU still reads the group before
     R4_GLOBAL_LOAD_B128  16, 1, 16, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_SUB_F32_E32     12, 32, 3

@@ -552,6 +552,7 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x00000300, 0x04
     ROW_BASES
     R4_S_MOV_B32         57, 41
 .spin_b:
+    G1250_S_WAIT_ALU 0x7f9f  ; gfx1250 hazard: va_vdst(7): VALU of the row before still reads these VGPRs
     %assign _r 0
     %rep 4
     IF_PEER              _r, .b_own_%[_r]
@@ -645,6 +646,7 @@ G1250_KERNEL_DESC_FULL 128, 0, AR_KARG, 0xe00f000f, 0x00000084, 0x00000300, 0x04
 %endif
     R4_S_MOV_B32         57, 41
 .spin_c:
+    G1250_S_WAIT_ALU 0x7f9f  ; gfx1250 hazard: va_vdst(7): VALU of the row before still reads these VGPRs
     %assign _r 0
     %rep 4
     LD128S               (VV + 4 * _r), (4 + _r), 54, 0

@@ -101,6 +101,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
 .p1_st_sk:
     R4_S_MOV_B32         S_EXEC_LO, 29
     R4_S_BARRIER
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_DS_LOAD_B32       4,  13, 0
     R4_DS_LOAD_B32       5,  13, 4
     R4_DS_LOAD_B32       6,  13, 8
@@ -168,6 +169,7 @@ G1250_KERNEL_DESC_FULL 64, 0, 64, 0xe00f0006, 0x00000084, 0x00000010, 0x0408, 0x
     R4_S_MOV_B32         S_EXEC_LO, 29
     R4_S_BARRIER
     R4_DS_LOAD_B32       4,  13, 32
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_DS_LOAD_B32       5,  13, 36
     R4_DS_LOAD_B32       6,  13, 40
     R4_DS_LOAD_B32       7,  13, 44

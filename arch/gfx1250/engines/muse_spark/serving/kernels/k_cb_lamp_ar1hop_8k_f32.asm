@@ -88,6 +88,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_LIT     35, 0x80008000
 
 .spin:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the check of the poll before
     %assign _p 0
     %rep 4
     R4_S_CMP_EQ_U32      10, R_IMM(_p)

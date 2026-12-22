@@ -550,17 +550,22 @@ bits 64
     R4_DS_LOAD_B128 36, 3, 32
     R4_DS_LOAD_B128 40, 3, 64
     R4_DS_LOAD_B128 44, 3, 96
+    G1250_S_WAIT_ALU 0xbf9f   ; gfx1250 hazard: va_vdst(11)
     R4_DS_LOAD_B128 64,     5, 0
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 68, 5, 16
     dd 0xBFB50001 ; s_setprio 1
     R4_DS_LOAD_B128 48, 3, 2304
     R4_DS_LOAD_B128 52, 3, 2336
     R4_DS_LOAD_B128 56, 3, 2368
     R4_DS_LOAD_B128 60, 3, 2400
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 72,     5, 64
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 76, 5, 80
     R4_S_WAIT_DSCNT 6
     dd 0xcc800080, 0x1a022120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 32, 3, 4608
     R4_DS_LOAD_B128 36, 3, 4640
     R4_DS_LOAD_B128 40, 3, 4672
@@ -569,6 +574,7 @@ bits 64
     R4_DS_LOAD_B128 84, 5, 144
     R4_S_WAIT_DSCNT 6
     dd 0xcc800088, 0x1a022130
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 48, 3, 6912
     R4_DS_LOAD_B128 52, 3, 6944
     R4_DS_LOAD_B128 56, 3, 6976
@@ -581,11 +587,14 @@ bits 64
     dd 0xcc284082, 0x1a028582
     dd 0xcc284084, 0x1a028984
     dd 0xcc284086, 0x1a028d86
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 32, 3, 9216
     R4_DS_LOAD_B128 36, 3, 9248
     R4_DS_LOAD_B128 40, 3, 9280
     R4_DS_LOAD_B128 44, 3, 9312
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 64,     5, 256
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 68, 5, 272
     R4_S_WAIT_DSCNT 6
     dd 0xcc800098, 0x1a022130
@@ -597,11 +606,14 @@ bits 64
     dd 0xd62a0075, 0x060f0575
     dd 0xd62a0076, 0x06170976
     dd 0xd62a0077, 0x061f0d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 3, 11520
     R4_DS_LOAD_B128 52, 3, 11552
     R4_DS_LOAD_B128 56, 3, 11584
     R4_DS_LOAD_B128 60, 3, 11616
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 72,     5, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 76, 5, 336
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a0, 0x1a022120
@@ -613,11 +625,14 @@ bits 64
     dd 0xd62a0075, 0x062f1575
     dd 0xd62a0076, 0x06371976
     dd 0xd62a0077, 0x063f1d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 32, 3, 13824
     R4_DS_LOAD_B128 36, 3, 13856
     R4_DS_LOAD_B128 40, 3, 13888
     R4_DS_LOAD_B128 44, 3, 13920
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 80,     5, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 5, 400
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a8, 0x1a022130
@@ -629,11 +644,14 @@ bits 64
     dd 0xd62a0075, 0x064f2575
     dd 0xd62a0076, 0x06572976
     dd 0xd62a0077, 0x065f2d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 3, 16128
     R4_DS_LOAD_B128 52, 3, 16160
     R4_DS_LOAD_B128 56, 3, 16192
     R4_DS_LOAD_B128 60, 3, 16224
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 88,     5, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 5, 464
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000b0, 0x1a022120
@@ -1143,7 +1161,9 @@ bits 64
     dd 0xd62a0009, 0x060f0509
     dd 0xd62a000a, 0x0617090a
     dd 0xd62a007d, 0x061f0d7d
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 80,     6, 128
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 6, 144
     R4_S_WAIT_DSCNT 2
     R4_V_EXP_F32_E32 136, R_VSRC(136)
@@ -1170,7 +1190,9 @@ bits 64
     dd 0xd62a0009, 0x062f1509
     dd 0xd62a000a, 0x0637190a
     dd 0xd62a007d, 0x063f1d7d
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 88,     6, 192
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 6, 208
     R4_S_WAIT_DSCNT 2
     R4_V_EXP_F32_E32 144, R_VSRC(144)
@@ -1197,7 +1219,9 @@ bits 64
     dd 0xd62a0009, 0x064f2509
     dd 0xd62a000a, 0x0657290a
     dd 0xd62a007d, 0x065f2d7d
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 80,     6, 256
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 6, 272
     R4_S_WAIT_DSCNT 2
     R4_V_EXP_F32_E32 152, R_VSRC(152)
@@ -1224,7 +1248,9 @@ bits 64
     dd 0xd62a0009, 0x066f3509
     dd 0xd62a000a, 0x0677390a
     dd 0xd62a007d, 0x067f3d7d
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 88,     6, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 6, 336
     R4_S_WAIT_DSCNT 2
     R4_V_EXP_F32_E32 160, R_VSRC(160)
@@ -1251,7 +1277,9 @@ bits 64
     dd 0xd62a0009, 0x068f4509
     dd 0xd62a000a, 0x0697490a
     dd 0xd62a007d, 0x069f4d7d
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 80,     6, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 6, 400
     R4_S_WAIT_DSCNT 2
     R4_V_EXP_F32_E32 168, R_VSRC(168)
@@ -1278,7 +1306,9 @@ bits 64
     dd 0xd62a0009, 0x06af5509
     dd 0xd62a000a, 0x06b7590a
     dd 0xd62a007d, 0x06bf5d7d
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 88,     6, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 6, 464
     R4_S_WAIT_DSCNT 2
     R4_V_EXP_F32_E32 176, R_VSRC(176)
@@ -1633,6 +1663,7 @@ bits 64
     R4_DS_LOAD_B128 76, 13, 80
     R4_S_WAIT_DSCNT 6
     dd 0xcc800080, 0x1a022120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 32, 11, 4608
     R4_DS_LOAD_B128 36, 11, 4640
     R4_DS_LOAD_B128 40, 11, 4672
@@ -1641,6 +1672,7 @@ bits 64
     R4_DS_LOAD_B128 84, 13, 144
     R4_S_WAIT_DSCNT 6
     dd 0xcc800088, 0x1a022130
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 48, 11, 6912
     R4_DS_LOAD_B128 52, 11, 6944
     R4_DS_LOAD_B128 56, 11, 6976
@@ -1653,11 +1685,14 @@ bits 64
     dd 0xcc284082, 0x1a028582
     dd 0xcc284084, 0x1a028984
     dd 0xcc284086, 0x1a028d86
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 32, 11, 9216
     R4_DS_LOAD_B128 36, 11, 9248
     R4_DS_LOAD_B128 40, 11, 9280
     R4_DS_LOAD_B128 44, 11, 9312
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 64,     13, 256
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 68, 13, 272
     R4_S_WAIT_DSCNT 6
     dd 0xcc800098, 0x1a022130
@@ -1669,11 +1704,14 @@ bits 64
     dd 0xd62a0075, 0x060f0575
     dd 0xd62a0076, 0x06170976
     dd 0xd62a0077, 0x061f0d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 11, 11520
     R4_DS_LOAD_B128 52, 11, 11552
     R4_DS_LOAD_B128 56, 11, 11584
     R4_DS_LOAD_B128 60, 11, 11616
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 72,     13, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 76, 13, 336
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a0, 0x1a022120
@@ -1685,11 +1723,14 @@ bits 64
     dd 0xd62a0075, 0x062f1575
     dd 0xd62a0076, 0x06371976
     dd 0xd62a0077, 0x063f1d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 32, 11, 13824
     R4_DS_LOAD_B128 36, 11, 13856
     R4_DS_LOAD_B128 40, 11, 13888
     R4_DS_LOAD_B128 44, 11, 13920
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 80,     13, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 13, 400
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a8, 0x1a022130
@@ -1701,11 +1742,14 @@ bits 64
     dd 0xd62a0075, 0x064f2575
     dd 0xd62a0076, 0x06572976
     dd 0xd62a0077, 0x065f2d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 11, 16128
     R4_DS_LOAD_B128 52, 11, 16160
     R4_DS_LOAD_B128 56, 11, 16192
     R4_DS_LOAD_B128 60, 11, 16224
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 88,     13, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 13, 464
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000b0, 0x1a022120
@@ -2281,7 +2325,9 @@ bits 64
     dd 0xdbf428a0, 0x2a000004
     dd 0xdbf43620, 0x2c000004
     dd 0xdbf43aa0, 0x2e000004
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 80,     14, 128
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 14, 144
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -2321,7 +2367,9 @@ bits 64
     dd 0xdbf428b0, 0x3a000004
     dd 0xdbf43630, 0x3c000004
     dd 0xdbf43ab0, 0x3e000004
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     14, 192
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 14, 208
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -2361,7 +2409,9 @@ bits 64
     dd 0xdbf428c0, 0x2a000004
     dd 0xdbf43640, 0x2c000004
     dd 0xdbf43ac0, 0x2e000004
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 80,     14, 256
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 14, 272
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -2401,7 +2451,9 @@ bits 64
     dd 0xdbf428d0, 0x3a000004
     dd 0xdbf43650, 0x3c000004
     dd 0xdbf43ad0, 0x3e000004
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     14, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 14, 336
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -2441,7 +2493,9 @@ bits 64
     dd 0xdbf428e0, 0x2a000004
     dd 0xdbf43660, 0x2c000004
     dd 0xdbf43ae0, 0x2e000004
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 80,     14, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 14, 400
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -2481,7 +2535,9 @@ bits 64
     dd 0xdbf428f0, 0x3a000004
     dd 0xdbf43670, 0x3c000004
     dd 0xdbf43af0, 0x3e000004
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     14, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 14, 464
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -2752,6 +2808,7 @@ bits 64
     R4_DS_LOAD_B128 76, 13, 80
     R4_S_WAIT_DSCNT 6
     dd 0xcc800080, 0x1a022120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 32, 11, 4608
     R4_DS_LOAD_B128 36, 11, 4640
     R4_DS_LOAD_B128 40, 11, 4672
@@ -2760,6 +2817,7 @@ bits 64
     R4_DS_LOAD_B128 84, 13, 144
     R4_S_WAIT_DSCNT 6
     dd 0xcc800088, 0x1a022130
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 48, 11, 6912
     R4_DS_LOAD_B128 52, 11, 6944
     R4_DS_LOAD_B128 56, 11, 6976
@@ -2772,11 +2830,14 @@ bits 64
     dd 0xcc284082, 0x1a028582
     dd 0xcc284084, 0x1a028984
     dd 0xcc284086, 0x1a028d86
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 32, 11, 9216
     R4_DS_LOAD_B128 36, 11, 9248
     R4_DS_LOAD_B128 40, 11, 9280
     R4_DS_LOAD_B128 44, 11, 9312
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 64,     13, 256
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 68, 13, 272
     R4_S_WAIT_DSCNT 6
     dd 0xcc800098, 0x1a022130
@@ -2788,11 +2849,14 @@ bits 64
     dd 0xd62a0075, 0x060f0575
     dd 0xd62a0076, 0x06170976
     dd 0xd62a0077, 0x061f0d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 11, 11520
     R4_DS_LOAD_B128 52, 11, 11552
     R4_DS_LOAD_B128 56, 11, 11584
     R4_DS_LOAD_B128 60, 11, 11616
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 72,     13, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 76, 13, 336
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a0, 0x1a022120
@@ -2804,11 +2868,14 @@ bits 64
     dd 0xd62a0075, 0x062f1575
     dd 0xd62a0076, 0x06371976
     dd 0xd62a0077, 0x063f1d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 32, 11, 13824
     R4_DS_LOAD_B128 36, 11, 13856
     R4_DS_LOAD_B128 40, 11, 13888
     R4_DS_LOAD_B128 44, 11, 13920
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 80,     13, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 13, 400
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a8, 0x1a022130
@@ -2820,11 +2887,14 @@ bits 64
     dd 0xd62a0075, 0x064f2575
     dd 0xd62a0076, 0x06572976
     dd 0xd62a0077, 0x065f2d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 11, 16128
     R4_DS_LOAD_B128 52, 11, 16160
     R4_DS_LOAD_B128 56, 11, 16192
     R4_DS_LOAD_B128 60, 11, 16224
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 88,     13, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 13, 464
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000b0, 0x1a022120
@@ -3400,7 +3470,9 @@ bits 64
     dd 0xdbf428a0, 0x2a00000c
     dd 0xdbf43620, 0x2c00000c
     dd 0xdbf43aa0, 0x2e00000c
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 80,     14, 128
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 14, 144
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -3440,7 +3512,9 @@ bits 64
     dd 0xdbf428b0, 0x3a00000c
     dd 0xdbf43630, 0x3c00000c
     dd 0xdbf43ab0, 0x3e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     14, 192
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 14, 208
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -3480,7 +3554,9 @@ bits 64
     dd 0xdbf428c0, 0x2a00000c
     dd 0xdbf43640, 0x2c00000c
     dd 0xdbf43ac0, 0x2e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 80,     14, 256
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 14, 272
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -3520,7 +3596,9 @@ bits 64
     dd 0xdbf428d0, 0x3a00000c
     dd 0xdbf43650, 0x3c00000c
     dd 0xdbf43ad0, 0x3e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     14, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 14, 336
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -3560,7 +3638,9 @@ bits 64
     dd 0xdbf428e0, 0x2a00000c
     dd 0xdbf43660, 0x2c00000c
     dd 0xdbf43ae0, 0x2e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 80,     14, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 14, 400
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -3600,7 +3680,9 @@ bits 64
     dd 0xdbf428f0, 0x3a00000c
     dd 0xdbf43670, 0x3c00000c
     dd 0xdbf43af0, 0x3e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     14, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 14, 464
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -3867,6 +3949,7 @@ bits 64
     R4_DS_LOAD_B128 76, 5, 80
     R4_S_WAIT_DSCNT 6
     dd 0xcc800080, 0x1a022120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 32, 3, 4608
     R4_DS_LOAD_B128 36, 3, 4640
     R4_DS_LOAD_B128 40, 3, 4672
@@ -3875,6 +3958,7 @@ bits 64
     R4_DS_LOAD_B128 84, 5, 144
     R4_S_WAIT_DSCNT 6
     dd 0xcc800088, 0x1a022130
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 48, 3, 6912
     R4_DS_LOAD_B128 52, 3, 6944
     R4_DS_LOAD_B128 56, 3, 6976
@@ -3887,11 +3971,14 @@ bits 64
     dd 0xcc284082, 0x1a028582
     dd 0xcc284084, 0x1a028984
     dd 0xcc284086, 0x1a028d86
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 32, 3, 9216
     R4_DS_LOAD_B128 36, 3, 9248
     R4_DS_LOAD_B128 40, 3, 9280
     R4_DS_LOAD_B128 44, 3, 9312
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 64,     5, 256
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B128 68, 5, 272
     R4_S_WAIT_DSCNT 6
     dd 0xcc800098, 0x1a022130
@@ -3903,11 +3990,14 @@ bits 64
     dd 0xd62a0075, 0x060f0575
     dd 0xd62a0076, 0x06170976
     dd 0xd62a0077, 0x061f0d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 3, 11520
     R4_DS_LOAD_B128 52, 3, 11552
     R4_DS_LOAD_B128 56, 3, 11584
     R4_DS_LOAD_B128 60, 3, 11616
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 72,     5, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 76, 5, 336
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a0, 0x1a022120
@@ -3919,11 +4009,14 @@ bits 64
     dd 0xd62a0075, 0x062f1575
     dd 0xd62a0076, 0x06371976
     dd 0xd62a0077, 0x063f1d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 32, 3, 13824
     R4_DS_LOAD_B128 36, 3, 13856
     R4_DS_LOAD_B128 40, 3, 13888
     R4_DS_LOAD_B128 44, 3, 13920
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 80,     5, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 5, 400
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000a8, 0x1a022130
@@ -3935,11 +4028,14 @@ bits 64
     dd 0xd62a0075, 0x064f2575
     dd 0xd62a0076, 0x06572976
     dd 0xd62a0077, 0x065f2d77
+    G1250_S_WAIT_ALU 0x8f9f   ; gfx1250 hazard: va_vdst(8)
     R4_DS_LOAD_B128 48, 3, 16128
     R4_DS_LOAD_B128 52, 3, 16160
     R4_DS_LOAD_B128 56, 3, 16192
     R4_DS_LOAD_B128 60, 3, 16224
+    G1250_S_WAIT_ALU 0x6f9f   ; gfx1250 hazard: va_vdst(6)
     R4_DS_LOAD_B128 88,     5, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 5, 464
     R4_S_WAIT_DSCNT 6
     dd 0xcc8000b0, 0x1a022120
@@ -4515,7 +4611,9 @@ bits 64
     dd 0xdbf428a0, 0x2a00000c
     dd 0xdbf43620, 0x2c00000c
     dd 0xdbf43aa0, 0x2e00000c
+    G1250_S_WAIT_ALU 0x9f9f   ; gfx1250 hazard: va_vdst(9)
     R4_DS_LOAD_B128 80,     6, 128
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 6, 144
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -4555,7 +4653,9 @@ bits 64
     dd 0xdbf428b0, 0x3a00000c
     dd 0xdbf43630, 0x3c00000c
     dd 0xdbf43ab0, 0x3e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     6, 192
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 6, 208
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -4595,7 +4695,9 @@ bits 64
     dd 0xdbf428c0, 0x2a00000c
     dd 0xdbf43640, 0x2c00000c
     dd 0xdbf43ac0, 0x2e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 80,     6, 256
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 6, 272
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -4635,7 +4737,9 @@ bits 64
     dd 0xdbf428d0, 0x3a00000c
     dd 0xdbf43650, 0x3c00000c
     dd 0xdbf43ad0, 0x3e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     6, 320
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 6, 336
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -4675,7 +4779,9 @@ bits 64
     dd 0xdbf428e0, 0x2a00000c
     dd 0xdbf43660, 0x2c00000c
     dd 0xdbf43ae0, 0x2e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 80,     6, 384
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 84, 6, 400
     R4_S_WAIT_DSCNT 10
     dd 0xcc800048, 0x1a02c130
@@ -4715,7 +4821,9 @@ bits 64
     dd 0xdbf428f0, 0x3a00000c
     dd 0xdbf43670, 0x3c00000c
     dd 0xdbf43af0, 0x3e00000c
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     R4_DS_LOAD_B128 88,     6, 448
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     R4_DS_LOAD_B128 92, 6, 464
     R4_S_WAIT_DSCNT 10
     dd 0xcc800040, 0x1a02c120
@@ -5008,6 +5116,7 @@ bits 64
     dd 0xdbf43a90, 0x3e000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc800040, 0x1a02c120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd 0xdbf40020, 0x20000004
     dd 0xdbf404a0, 0x22000004
     dd 0xdbf41220, 0x24000004
@@ -5234,6 +5343,7 @@ bits 64
     dd 0xdbf43a90, 0x3e00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc800040, 0x1a02c120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd 0xdbf40020, 0x2000000c
     dd 0xdbf404a0, 0x2200000c
     dd 0xdbf41220, 0x2400000c
@@ -5460,6 +5570,7 @@ bits 64
     dd 0xdbf43a90, 0x3e00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc800040, 0x1a02c120
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd 0xdbf40020, 0x2000000c
     dd 0xdbf404a0, 0x2200000c
     dd 0xdbf41220, 0x2400000c

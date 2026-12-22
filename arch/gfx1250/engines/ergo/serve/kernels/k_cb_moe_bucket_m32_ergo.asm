@@ -154,6 +154,7 @@ times (256 - 64) db 0
     R4_V_MOV_B32_E32     18, R_IMM(0)
     %assign _w 0
     %rep 8
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): v17, v19 of the step before
     R4_DS_LOAD_B32       17, 14, (_w * 256)
     R4_DS_LOAD_B32       19, 14, (_w * 256 + 128)
     R4_S_WAIT_DSCNT      0

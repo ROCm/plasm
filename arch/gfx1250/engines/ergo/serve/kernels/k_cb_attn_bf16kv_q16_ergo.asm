@@ -711,6 +711,7 @@ bits 64
     dd 0xcc622008, 0x1a022158
     dd 0xcc620048, 0x1a026158
     G1250_S_SET_VGPR_MSB 0x4000
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 192
     R4_DS_LOAD_B128 84, 3, 208
     R4_S_WAIT_DSCNT 8
@@ -718,6 +719,7 @@ bits 64
     dd 0xcc622000, 0x1c023160
     dd 0xcc620040, 0x1d027160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 4544
     R4_DS_LOAD_B128 92, 3, 4560
     R4_S_WAIT_DSCNT 8
@@ -725,6 +727,7 @@ bits 64
     dd 0xcc622008, 0x1c223168
     dd 0xcc620048, 0x1d227168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 8704
     R4_DS_LOAD_B128 100, 3, 8720
     R4_S_WAIT_DSCNT 8
@@ -732,6 +735,7 @@ bits 64
     dd 0xcc622000, 0x1c024170
     dd 0xcc620040, 0x1d028170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 13056
     R4_DS_LOAD_B128 108, 3, 13072
     R4_S_WAIT_DSCNT 8
@@ -739,6 +743,7 @@ bits 64
     dd 0xcc622008, 0x1c224178
     dd 0xcc620048, 0x1d228178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 3, 8768
     R4_DS_LOAD_B128 116, 3, 8784
     R4_S_WAIT_DSCNT 8
@@ -746,6 +751,7 @@ bits 64
     dd 0xcc622000, 0x1c025150
     dd 0xcc620040, 0x1d029150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 13120
     R4_DS_LOAD_B128 124, 3, 13136
     R4_S_WAIT_DSCNT 8
@@ -753,6 +759,7 @@ bits 64
     dd 0xcc622008, 0x1c225158
     dd 0xcc620048, 0x1d229158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 8832
     R4_DS_LOAD_B128 84, 3, 8848
     R4_S_WAIT_DSCNT 8
@@ -760,6 +767,7 @@ bits 64
     dd 0xcc622010, 0x1a022160
     dd 0xcc620050, 0x1a026160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 13184
     R4_DS_LOAD_B128 92, 3, 13200
     R4_S_WAIT_DSCNT 8
@@ -767,6 +775,7 @@ bits 64
     dd 0xcc622018, 0x1a022168
     dd 0xcc620058, 0x1a026168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 8896
     R4_DS_LOAD_B128 100, 3, 8912
     R4_S_WAIT_DSCNT 8
@@ -774,6 +783,7 @@ bits 64
     dd 0xcc622010, 0x1c423170
     dd 0xcc620050, 0x1d427170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 13248
     R4_DS_LOAD_B128 108, 3, 13264
     G1250_S_SET_VGPR_MSB 0x1055
@@ -805,6 +815,7 @@ bits 64
     dd 0xcc622010, 0x1c424150
     dd 0xcc620050, 0x1d428150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 21760
     R4_DS_LOAD_B128 124, 3, 21776
     R4_S_WAIT_DSCNT 8
@@ -812,6 +823,7 @@ bits 64
     dd 0xcc622018, 0x1c624158
     dd 0xcc620058, 0x1d628158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 17472
     R4_DS_LOAD_B128 84, 3, 17488
     R4_S_WAIT_DSCNT 8
@@ -819,6 +831,7 @@ bits 64
     dd 0xcc622010, 0x1c425160
     dd 0xcc620050, 0x1d429160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 21824
     R4_DS_LOAD_B128 92, 3, 21840
     R4_S_WAIT_DSCNT 8
@@ -826,6 +839,7 @@ bits 64
     dd 0xcc622018, 0x1c625168
     dd 0xcc620058, 0x1d629168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 17536
     R4_DS_LOAD_B128 100, 3, 17552
     R4_S_WAIT_DSCNT 8
@@ -833,6 +847,7 @@ bits 64
     dd 0xcc622020, 0x1a022170
     dd 0xcc620060, 0x1a026170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 21888
     R4_DS_LOAD_B128 108, 3, 21904
     R4_S_WAIT_DSCNT 8
@@ -840,6 +855,7 @@ bits 64
     dd 0xcc622028, 0x1a022178
     dd 0xcc620068, 0x1a026178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 3, 17600
     R4_DS_LOAD_B128 116, 3, 17616
     R4_S_WAIT_DSCNT 8
@@ -847,6 +863,7 @@ bits 64
     dd 0xcc622020, 0x1c823150
     dd 0xcc620060, 0x1d827150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 21952
     R4_DS_LOAD_B128 124, 3, 21968
     G1250_S_SET_VGPR_MSB 0x1055
@@ -878,6 +895,7 @@ bits 64
     dd 0xcc622020, 0x1c824160
     dd 0xcc620060, 0x1d828160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 30464
     R4_DS_LOAD_B128 92, 3, 30480
     R4_S_WAIT_DSCNT 8
@@ -885,6 +903,7 @@ bits 64
     dd 0xcc622028, 0x1ca24168
     dd 0xcc620068, 0x1da28168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 26176
     R4_DS_LOAD_B128 100, 3, 26192
     R4_S_WAIT_DSCNT 8
@@ -892,6 +911,7 @@ bits 64
     dd 0xcc622020, 0x1c825170
     dd 0xcc620060, 0x1d829170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 30528
     R4_DS_LOAD_B128 108, 3, 30544
     R4_S_WAIT_DSCNT 8
@@ -899,6 +919,7 @@ bits 64
     dd 0xcc622028, 0x1ca25178
     dd 0xcc620068, 0x1da29178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 3, 26240
     R4_DS_LOAD_B128 116, 3, 26256
     R4_S_WAIT_DSCNT 8
@@ -906,6 +927,7 @@ bits 64
     dd 0xcc622030, 0x1a022150
     dd 0xcc620070, 0x1a026150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 30592
     R4_DS_LOAD_B128 124, 3, 30608
     R4_S_WAIT_DSCNT 8
@@ -913,6 +935,7 @@ bits 64
     dd 0xcc622038, 0x1a022158
     dd 0xcc620078, 0x1a026158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 26304
     R4_DS_LOAD_B128 84, 3, 26320
     R4_S_WAIT_DSCNT 8
@@ -920,6 +943,7 @@ bits 64
     dd 0xcc622030, 0x1cc23160
     dd 0xcc620070, 0x1dc27160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 30656
     R4_DS_LOAD_B128 92, 3, 30672
     G1250_S_SET_VGPR_MSB 0x1055
@@ -2871,6 +2895,7 @@ bits 64
     dd 0xcc622008, 0x1a022158
     dd 0xcc620048, 0x1a026158
     G1250_S_SET_VGPR_MSB 0x4000
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 11, 192
     R4_DS_LOAD_B128 84, 11, 208
     R4_S_WAIT_DSCNT 8
@@ -2878,6 +2903,7 @@ bits 64
     dd 0xcc622000, 0x1c023160
     dd 0xcc620040, 0x1d027160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 11, 4544
     R4_DS_LOAD_B128 92, 11, 4560
     R4_S_WAIT_DSCNT 8
@@ -2885,6 +2911,7 @@ bits 64
     dd 0xcc622008, 0x1c223168
     dd 0xcc620048, 0x1d227168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 11, 8704
     R4_DS_LOAD_B128 100, 11, 8720
     R4_S_WAIT_DSCNT 8
@@ -2892,6 +2919,7 @@ bits 64
     dd 0xcc622000, 0x1c024170
     dd 0xcc620040, 0x1d028170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 11, 13056
     R4_DS_LOAD_B128 108, 11, 13072
     R4_S_WAIT_DSCNT 8
@@ -2899,6 +2927,7 @@ bits 64
     dd 0xcc622008, 0x1c224178
     dd 0xcc620048, 0x1d228178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 11, 8768
     R4_DS_LOAD_B128 116, 11, 8784
     R4_S_WAIT_DSCNT 8
@@ -2906,6 +2935,7 @@ bits 64
     dd 0xcc622000, 0x1c025150
     dd 0xcc620040, 0x1d029150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 11, 13120
     R4_DS_LOAD_B128 124, 11, 13136
     R4_S_WAIT_DSCNT 8
@@ -2913,6 +2943,7 @@ bits 64
     dd 0xcc622008, 0x1c225158
     dd 0xcc620048, 0x1d229158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 11, 8832
     R4_DS_LOAD_B128 84, 11, 8848
     R4_S_WAIT_DSCNT 8
@@ -2920,6 +2951,7 @@ bits 64
     dd 0xcc622010, 0x1a022160
     dd 0xcc620050, 0x1a026160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 11, 13184
     R4_DS_LOAD_B128 92, 11, 13200
     R4_S_WAIT_DSCNT 8
@@ -2927,6 +2959,7 @@ bits 64
     dd 0xcc622018, 0x1a022168
     dd 0xcc620058, 0x1a026168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 11, 8896
     R4_DS_LOAD_B128 100, 11, 8912
     R4_S_WAIT_DSCNT 8
@@ -2934,6 +2967,7 @@ bits 64
     dd 0xcc622010, 0x1c423170
     dd 0xcc620050, 0x1d427170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 11, 13248
     R4_DS_LOAD_B128 108, 11, 13264
     G1250_S_SET_VGPR_MSB 0x1055
@@ -2965,6 +2999,7 @@ bits 64
     dd 0xcc622010, 0x1c424150
     dd 0xcc620050, 0x1d428150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 11, 21760
     R4_DS_LOAD_B128 124, 11, 21776
     R4_S_WAIT_DSCNT 8
@@ -2972,6 +3007,7 @@ bits 64
     dd 0xcc622018, 0x1c624158
     dd 0xcc620058, 0x1d628158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 11, 17472
     R4_DS_LOAD_B128 84, 11, 17488
     R4_S_WAIT_DSCNT 8
@@ -2979,6 +3015,7 @@ bits 64
     dd 0xcc622010, 0x1c425160
     dd 0xcc620050, 0x1d429160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 11, 21824
     R4_DS_LOAD_B128 92, 11, 21840
     R4_S_WAIT_DSCNT 8
@@ -2986,6 +3023,7 @@ bits 64
     dd 0xcc622018, 0x1c625168
     dd 0xcc620058, 0x1d629168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 11, 17536
     R4_DS_LOAD_B128 100, 11, 17552
     R4_S_WAIT_DSCNT 8
@@ -2993,6 +3031,7 @@ bits 64
     dd 0xcc622020, 0x1a022170
     dd 0xcc620060, 0x1a026170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 11, 21888
     R4_DS_LOAD_B128 108, 11, 21904
     R4_S_WAIT_DSCNT 8
@@ -3000,6 +3039,7 @@ bits 64
     dd 0xcc622028, 0x1a022178
     dd 0xcc620068, 0x1a026178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 11, 17600
     R4_DS_LOAD_B128 116, 11, 17616
     R4_S_WAIT_DSCNT 8
@@ -3007,6 +3047,7 @@ bits 64
     dd 0xcc622020, 0x1c823150
     dd 0xcc620060, 0x1d827150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 11, 21952
     R4_DS_LOAD_B128 124, 11, 21968
     G1250_S_SET_VGPR_MSB 0x1055
@@ -3038,6 +3079,7 @@ bits 64
     dd 0xcc622020, 0x1c824160
     dd 0xcc620060, 0x1d828160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 11, 30464
     R4_DS_LOAD_B128 92, 11, 30480
     R4_S_WAIT_DSCNT 8
@@ -3045,6 +3087,7 @@ bits 64
     dd 0xcc622028, 0x1ca24168
     dd 0xcc620068, 0x1da28168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 11, 26176
     R4_DS_LOAD_B128 100, 11, 26192
     R4_S_WAIT_DSCNT 8
@@ -3052,6 +3095,7 @@ bits 64
     dd 0xcc622020, 0x1c825170
     dd 0xcc620060, 0x1d829170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 11, 30528
     R4_DS_LOAD_B128 108, 11, 30544
     R4_S_WAIT_DSCNT 8
@@ -3059,6 +3103,7 @@ bits 64
     dd 0xcc622028, 0x1ca25178
     dd 0xcc620068, 0x1da29178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 11, 26240
     R4_DS_LOAD_B128 116, 11, 26256
     R4_S_WAIT_DSCNT 8
@@ -3066,6 +3111,7 @@ bits 64
     dd 0xcc622030, 0x1a022150
     dd 0xcc620070, 0x1a026150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 11, 30592
     R4_DS_LOAD_B128 124, 11, 30608
     R4_S_WAIT_DSCNT 8
@@ -3073,6 +3119,7 @@ bits 64
     dd 0xcc622038, 0x1a022158
     dd 0xcc620078, 0x1a026158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 11, 26304
     R4_DS_LOAD_B128 84, 11, 26320
     R4_S_WAIT_DSCNT 8
@@ -3080,6 +3127,7 @@ bits 64
     dd 0xcc622030, 0x1cc23160
     dd 0xcc620070, 0x1dc27160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 11, 30656
     R4_DS_LOAD_B128 92, 11, 30672
     G1250_S_SET_VGPR_MSB 0x1055
@@ -4566,6 +4614,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e236158
     dd 0xcc6200c8, 0x1f23a158
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf000c0, 0x50000004
     dd 0xdbf012c0, 0x54000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4582,6 +4631,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e436160
     dd 0xcc6200d0, 0x1f43a160
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf000e0, 0x58000004
     dd 0xdbf012e0, 0x5c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4598,6 +4648,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622098, 0x1e636168
     dd 0xcc6200d8, 0x1f63a168
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02400, 0x60000004
     dd 0xdbf03600, 0x64000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4614,6 +4665,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a0, 0x1e836170
     dd 0xcc6200e0, 0x1f83a170
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02420, 0x68000004
     dd 0xdbf03620, 0x6c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4630,6 +4682,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a8, 0x1ea36178
     dd 0xcc6200e8, 0x1fa3a178
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02440, 0x70000004
     dd 0xdbf03640, 0x74000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4646,6 +4699,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220b0, 0x1ec36150
     dd 0xcc6200f0, 0x1fc3a150
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02460, 0x78000004
     dd 0xdbf03660, 0x7c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4661,6 +4715,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc6220b8, 0x1ee36158
     dd 0xcc6200f8, 0x1fe3a158
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02480, 0x50000004
     dd 0xdbf03680, 0x54000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4676,6 +4731,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc622080, 0x1e037160
     dd 0xcc6200c0, 0x1f03b160
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf024a0, 0x58000004
     dd 0xdbf036a0, 0x5c000004
     G1250_S_SET_VGPR_MSB 0x455
@@ -4691,6 +4747,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e237168
     dd 0xcc6200c8, 0x1f23b168
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf024c0, 0x60000004
     dd 0xdbf036c0, 0x64000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4710,6 +4767,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e437170
     dd 0xcc6200d0, 0x1f43b170
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf024e0, 0x68000004
     dd 0xdbf036e0, 0x6c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4729,6 +4787,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622098, 0x1e637178
     dd 0xcc6200d8, 0x1f63b178
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf04800, 0x70000004
     dd 0xdbf05a00, 0x74000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4747,6 +4806,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a0, 0x1e837150
     dd 0xcc6200e0, 0x1f83b150
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04820, 0x78000004
     dd 0xdbf05a20, 0x7c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4765,6 +4825,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a8, 0x1ea37158
     dd 0xcc6200e8, 0x1fa3b158
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04840, 0x50000004
     dd 0xdbf05a40, 0x54000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4783,6 +4844,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220b0, 0x1ec37160
     dd 0xcc6200f0, 0x1fc3b160
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04860, 0x58000004
     dd 0xdbf05a60, 0x5c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4800,6 +4862,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc6220b8, 0x1ee37168
     dd 0xcc6200f8, 0x1fe3b168
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04880, 0x60000004
     dd 0xdbf05a80, 0x64000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4817,6 +4880,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc622080, 0x1e038170
     dd 0xcc6200c0, 0x1f03c170
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf048a0, 0x68000004
     dd 0xdbf05aa0, 0x6c000004
     G1250_S_SET_VGPR_MSB 0x455
@@ -4832,6 +4896,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e238178
     dd 0xcc6200c8, 0x1f23c178
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf048c0, 0x70000004
     dd 0xdbf05ac0, 0x74000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4851,6 +4916,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e438150
     dd 0xcc6200d0, 0x1f43c150
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf048e0, 0x78000004
     dd 0xdbf05ae0, 0x7c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4870,6 +4936,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622098, 0x1e638158
     dd 0xcc6200d8, 0x1f63c158
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf06c00, 0x50000004
     dd 0xdbf07e00, 0x54000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4888,6 +4955,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a0, 0x1e838160
     dd 0xcc6200e0, 0x1f83c160
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c20, 0x58000004
     dd 0xdbf07e20, 0x5c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4906,6 +4974,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a8, 0x1ea38168
     dd 0xcc6200e8, 0x1fa3c168
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c40, 0x60000004
     dd 0xdbf07e40, 0x64000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4924,6 +4993,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220b0, 0x1ec38170
     dd 0xcc6200f0, 0x1fc3c170
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c60, 0x68000004
     dd 0xdbf07e60, 0x6c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4941,6 +5011,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc6220b8, 0x1ee38178
     dd 0xcc6200f8, 0x1fe3c178
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c80, 0x70000004
     dd 0xdbf07e80, 0x74000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4958,6 +5029,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc622080, 0x1e039150
     dd 0xcc6200c0, 0x1f03d150
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06ca0, 0x78000004
     dd 0xdbf07ea0, 0x7c000004
     G1250_S_SET_VGPR_MSB 0x455
@@ -4973,6 +5045,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e239158
     dd 0xcc6200c8, 0x1f23d158
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf06cc0, 0x50000004
     dd 0xdbf07ec0, 0x54000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -4992,6 +5065,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e439160
     dd 0xcc6200d0, 0x1f43d160
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf06ce0, 0x58000004
     dd 0xdbf07ee0, 0x5c000004
     G1250_S_SET_VGPR_MSB 0x445
@@ -5148,131 +5222,157 @@ bits 64
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e236158
     dd 0xcc6200c8, 0x1f23a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000c0, 0x50000004
     dd 0xdbf012c0, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e436160
     dd 0xcc6200d0, 0x1f43a160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000e0, 0x58000004
     dd 0xdbf012e0, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e636168
     dd 0xcc6200d8, 0x1f63a168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02400, 0x60000004
     dd 0xdbf03600, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e836170
     dd 0xcc6200e0, 0x1f83a170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02420, 0x68000004
     dd 0xdbf03620, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea36178
     dd 0xcc6200e8, 0x1fa3a178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02440, 0x70000004
     dd 0xdbf03640, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec36150
     dd 0xcc6200f0, 0x1fc3a150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02460, 0x78000004
     dd 0xdbf03660, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee36158
     dd 0xcc6200f8, 0x1fe3a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02480, 0x50000004
     dd 0xdbf03680, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e037160
     dd 0xcc6200c0, 0x1f03b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024a0, 0x58000004
     dd 0xdbf036a0, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e237168
     dd 0xcc6200c8, 0x1f23b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024c0, 0x60000004
     dd 0xdbf036c0, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e437170
     dd 0xcc6200d0, 0x1f43b170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024e0, 0x68000004
     dd 0xdbf036e0, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e637178
     dd 0xcc6200d8, 0x1f63b178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04800, 0x70000004
     dd 0xdbf05a00, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e837150
     dd 0xcc6200e0, 0x1f83b150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04820, 0x78000004
     dd 0xdbf05a20, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea37158
     dd 0xcc6200e8, 0x1fa3b158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04840, 0x50000004
     dd 0xdbf05a40, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec37160
     dd 0xcc6200f0, 0x1fc3b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04860, 0x58000004
     dd 0xdbf05a60, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee37168
     dd 0xcc6200f8, 0x1fe3b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04880, 0x60000004
     dd 0xdbf05a80, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e038170
     dd 0xcc6200c0, 0x1f03c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048a0, 0x68000004
     dd 0xdbf05aa0, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e238178
     dd 0xcc6200c8, 0x1f23c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048c0, 0x70000004
     dd 0xdbf05ac0, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e438150
     dd 0xcc6200d0, 0x1f43c150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048e0, 0x78000004
     dd 0xdbf05ae0, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e638158
     dd 0xcc6200d8, 0x1f63c158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c00, 0x50000004
     dd 0xdbf07e00, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e838160
     dd 0xcc6200e0, 0x1f83c160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c20, 0x58000004
     dd 0xdbf07e20, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea38168
     dd 0xcc6200e8, 0x1fa3c168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c40, 0x60000004
     dd 0xdbf07e40, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec38170
     dd 0xcc6200f0, 0x1fc3c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c60, 0x68000004
     dd 0xdbf07e60, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee38178
     dd 0xcc6200f8, 0x1fe3c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c80, 0x70000004
     dd 0xdbf07e80, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e039150
     dd 0xcc6200c0, 0x1f03d150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ca0, 0x78000004
     dd 0xdbf07ea0, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e239158
     dd 0xcc6200c8, 0x1f23d158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06cc0, 0x50000004
     dd 0xdbf07ec0, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e439160
     dd 0xcc6200d0, 0x1f43d160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ce0, 0x58000004
     dd 0xdbf07ee0, 0x5c000004
     R4_S_WAIT_DSCNT 8
@@ -5873,6 +5973,7 @@ bits 64
     dd 0xcc622008, 0x1a022158
     dd 0xcc620048, 0x1a026158
     G1250_S_SET_VGPR_MSB 0x4000
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 192
     R4_DS_LOAD_B128 84, 3, 208
     R4_S_WAIT_DSCNT 8
@@ -5880,6 +5981,7 @@ bits 64
     dd 0xcc622000, 0x1c023160
     dd 0xcc620040, 0x1d027160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 4544
     R4_DS_LOAD_B128 92, 3, 4560
     R4_S_WAIT_DSCNT 8
@@ -5887,6 +5989,7 @@ bits 64
     dd 0xcc622008, 0x1c223168
     dd 0xcc620048, 0x1d227168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 8704
     R4_DS_LOAD_B128 100, 3, 8720
     R4_S_WAIT_DSCNT 8
@@ -5894,6 +5997,7 @@ bits 64
     dd 0xcc622000, 0x1c024170
     dd 0xcc620040, 0x1d028170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 13056
     R4_DS_LOAD_B128 108, 3, 13072
     R4_S_WAIT_DSCNT 8
@@ -5901,6 +6005,7 @@ bits 64
     dd 0xcc622008, 0x1c224178
     dd 0xcc620048, 0x1d228178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 3, 8768
     R4_DS_LOAD_B128 116, 3, 8784
     R4_S_WAIT_DSCNT 8
@@ -5908,6 +6013,7 @@ bits 64
     dd 0xcc622000, 0x1c025150
     dd 0xcc620040, 0x1d029150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 13120
     R4_DS_LOAD_B128 124, 3, 13136
     R4_S_WAIT_DSCNT 8
@@ -5915,6 +6021,7 @@ bits 64
     dd 0xcc622008, 0x1c225158
     dd 0xcc620048, 0x1d229158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 8832
     R4_DS_LOAD_B128 84, 3, 8848
     R4_S_WAIT_DSCNT 8
@@ -5922,6 +6029,7 @@ bits 64
     dd 0xcc622010, 0x1a022160
     dd 0xcc620050, 0x1a026160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 13184
     R4_DS_LOAD_B128 92, 3, 13200
     R4_S_WAIT_DSCNT 8
@@ -5929,6 +6037,7 @@ bits 64
     dd 0xcc622018, 0x1a022168
     dd 0xcc620058, 0x1a026168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 8896
     R4_DS_LOAD_B128 100, 3, 8912
     R4_S_WAIT_DSCNT 8
@@ -5936,6 +6045,7 @@ bits 64
     dd 0xcc622010, 0x1c423170
     dd 0xcc620050, 0x1d427170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 13248
     R4_DS_LOAD_B128 108, 3, 13264
     G1250_S_SET_VGPR_MSB 0x1055
@@ -5967,6 +6077,7 @@ bits 64
     dd 0xcc622010, 0x1c424150
     dd 0xcc620050, 0x1d428150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 21760
     R4_DS_LOAD_B128 124, 3, 21776
     R4_S_WAIT_DSCNT 8
@@ -5974,6 +6085,7 @@ bits 64
     dd 0xcc622018, 0x1c624158
     dd 0xcc620058, 0x1d628158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 17472
     R4_DS_LOAD_B128 84, 3, 17488
     R4_S_WAIT_DSCNT 8
@@ -5981,6 +6093,7 @@ bits 64
     dd 0xcc622010, 0x1c425160
     dd 0xcc620050, 0x1d429160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 21824
     R4_DS_LOAD_B128 92, 3, 21840
     R4_S_WAIT_DSCNT 8
@@ -5988,6 +6101,7 @@ bits 64
     dd 0xcc622018, 0x1c625168
     dd 0xcc620058, 0x1d629168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 17536
     R4_DS_LOAD_B128 100, 3, 17552
     R4_S_WAIT_DSCNT 8
@@ -5995,6 +6109,7 @@ bits 64
     dd 0xcc622020, 0x1a022170
     dd 0xcc620060, 0x1a026170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 21888
     R4_DS_LOAD_B128 108, 3, 21904
     R4_S_WAIT_DSCNT 8
@@ -6002,6 +6117,7 @@ bits 64
     dd 0xcc622028, 0x1a022178
     dd 0xcc620068, 0x1a026178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 3, 17600
     R4_DS_LOAD_B128 116, 3, 17616
     R4_S_WAIT_DSCNT 8
@@ -6009,6 +6125,7 @@ bits 64
     dd 0xcc622020, 0x1c823150
     dd 0xcc620060, 0x1d827150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 21952
     R4_DS_LOAD_B128 124, 3, 21968
     G1250_S_SET_VGPR_MSB 0x1055
@@ -6040,6 +6157,7 @@ bits 64
     dd 0xcc622020, 0x1c824160
     dd 0xcc620060, 0x1d828160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 30464
     R4_DS_LOAD_B128 92, 3, 30480
     R4_S_WAIT_DSCNT 8
@@ -6047,6 +6165,7 @@ bits 64
     dd 0xcc622028, 0x1ca24168
     dd 0xcc620068, 0x1da28168
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 96, 3, 26176
     R4_DS_LOAD_B128 100, 3, 26192
     R4_S_WAIT_DSCNT 8
@@ -6054,6 +6173,7 @@ bits 64
     dd 0xcc622020, 0x1c825170
     dd 0xcc620060, 0x1d829170
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 104, 3, 30528
     R4_DS_LOAD_B128 108, 3, 30544
     R4_S_WAIT_DSCNT 8
@@ -6061,6 +6181,7 @@ bits 64
     dd 0xcc622028, 0x1ca25178
     dd 0xcc620068, 0x1da29178
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 112, 3, 26240
     R4_DS_LOAD_B128 116, 3, 26256
     R4_S_WAIT_DSCNT 8
@@ -6068,6 +6189,7 @@ bits 64
     dd 0xcc622030, 0x1a022150
     dd 0xcc620070, 0x1a026150
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 120, 3, 30592
     R4_DS_LOAD_B128 124, 3, 30608
     R4_S_WAIT_DSCNT 8
@@ -6075,6 +6197,7 @@ bits 64
     dd 0xcc622038, 0x1a022158
     dd 0xcc620078, 0x1a026158
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 80, 3, 26304
     R4_DS_LOAD_B128 84, 3, 26320
     R4_S_WAIT_DSCNT 8
@@ -6082,6 +6205,7 @@ bits 64
     dd 0xcc622030, 0x1cc23160
     dd 0xcc620070, 0x1dc27160
     G1250_S_SET_VGPR_MSB 0x5010
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     R4_DS_LOAD_B128 88, 3, 30656
     R4_DS_LOAD_B128 92, 3, 30672
     G1250_S_SET_VGPR_MSB 0x1055
@@ -7568,6 +7692,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e236158
     dd 0xcc6200c8, 0x1f23a158
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf000c0, 0x5000000c
     dd 0xdbf012c0, 0x5400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7584,6 +7709,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e436160
     dd 0xcc6200d0, 0x1f43a160
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf000e0, 0x5800000c
     dd 0xdbf012e0, 0x5c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7600,6 +7726,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622098, 0x1e636168
     dd 0xcc6200d8, 0x1f63a168
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02400, 0x6000000c
     dd 0xdbf03600, 0x6400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7616,6 +7743,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a0, 0x1e836170
     dd 0xcc6200e0, 0x1f83a170
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02420, 0x6800000c
     dd 0xdbf03620, 0x6c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7632,6 +7760,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a8, 0x1ea36178
     dd 0xcc6200e8, 0x1fa3a178
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02440, 0x7000000c
     dd 0xdbf03640, 0x7400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7648,6 +7777,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220b0, 0x1ec36150
     dd 0xcc6200f0, 0x1fc3a150
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02460, 0x7800000c
     dd 0xdbf03660, 0x7c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7663,6 +7793,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc6220b8, 0x1ee36158
     dd 0xcc6200f8, 0x1fe3a158
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf02480, 0x5000000c
     dd 0xdbf03680, 0x5400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7678,6 +7809,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc622080, 0x1e037160
     dd 0xcc6200c0, 0x1f03b160
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf024a0, 0x5800000c
     dd 0xdbf036a0, 0x5c00000c
     G1250_S_SET_VGPR_MSB 0x455
@@ -7693,6 +7825,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e237168
     dd 0xcc6200c8, 0x1f23b168
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf024c0, 0x6000000c
     dd 0xdbf036c0, 0x6400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7712,6 +7845,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e437170
     dd 0xcc6200d0, 0x1f43b170
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf024e0, 0x6800000c
     dd 0xdbf036e0, 0x6c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7731,6 +7865,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622098, 0x1e637178
     dd 0xcc6200d8, 0x1f63b178
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf04800, 0x7000000c
     dd 0xdbf05a00, 0x7400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7749,6 +7884,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a0, 0x1e837150
     dd 0xcc6200e0, 0x1f83b150
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04820, 0x7800000c
     dd 0xdbf05a20, 0x7c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7767,6 +7903,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a8, 0x1ea37158
     dd 0xcc6200e8, 0x1fa3b158
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04840, 0x5000000c
     dd 0xdbf05a40, 0x5400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7785,6 +7922,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220b0, 0x1ec37160
     dd 0xcc6200f0, 0x1fc3b160
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04860, 0x5800000c
     dd 0xdbf05a60, 0x5c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7802,6 +7940,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc6220b8, 0x1ee37168
     dd 0xcc6200f8, 0x1fe3b168
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf04880, 0x6000000c
     dd 0xdbf05a80, 0x6400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7819,6 +7958,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc622080, 0x1e038170
     dd 0xcc6200c0, 0x1f03c170
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf048a0, 0x6800000c
     dd 0xdbf05aa0, 0x6c00000c
     G1250_S_SET_VGPR_MSB 0x455
@@ -7834,6 +7974,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e238178
     dd 0xcc6200c8, 0x1f23c178
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf048c0, 0x7000000c
     dd 0xdbf05ac0, 0x7400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7853,6 +7994,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e438150
     dd 0xcc6200d0, 0x1f43c150
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf048e0, 0x7800000c
     dd 0xdbf05ae0, 0x7c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7872,6 +8014,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622098, 0x1e638158
     dd 0xcc6200d8, 0x1f63c158
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf06c00, 0x5000000c
     dd 0xdbf07e00, 0x5400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7890,6 +8033,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a0, 0x1e838160
     dd 0xcc6200e0, 0x1f83c160
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c20, 0x5800000c
     dd 0xdbf07e20, 0x5c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7908,6 +8052,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220a8, 0x1ea38168
     dd 0xcc6200e8, 0x1fa3c168
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c40, 0x6000000c
     dd 0xdbf07e40, 0x6400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7926,6 +8071,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc6220b0, 0x1ec38170
     dd 0xcc6200f0, 0x1fc3c170
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c60, 0x6800000c
     dd 0xdbf07e60, 0x6c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7943,6 +8089,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc6220b8, 0x1ee38178
     dd 0xcc6200f8, 0x1fe3c178
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06c80, 0x7000000c
     dd 0xdbf07e80, 0x7400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7960,6 +8107,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x4504
     dd 0xcc622080, 0x1e039150
     dd 0xcc6200c0, 0x1f03d150
+    G1250_S_WAIT_ALU 0xcf9f   ; gfx1250 hazard: va_vdst(12)
     dd 0xdbf06ca0, 0x7800000c
     dd 0xdbf07ea0, 0x7c00000c
     G1250_S_SET_VGPR_MSB 0x455
@@ -7975,6 +8123,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622088, 0x1e239158
     dd 0xcc6200c8, 0x1f23d158
+    G1250_S_WAIT_ALU 0xaf9f   ; gfx1250 hazard: va_vdst(10)
     dd 0xdbf06cc0, 0x5000000c
     dd 0xdbf07ec0, 0x5400000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -7994,6 +8143,7 @@ bits 64
     G1250_S_SET_VGPR_MSB 0x5504
     dd 0xcc622090, 0x1e439160
     dd 0xcc6200d0, 0x1f43d160
+    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
     dd 0xdbf06ce0, 0x5800000c
     dd 0xdbf07ee0, 0x5c00000c
     G1250_S_SET_VGPR_MSB 0x445
@@ -8150,131 +8300,157 @@ bits 64
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e236158
     dd 0xcc6200c8, 0x1f23a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000c0, 0x5000000c
     dd 0xdbf012c0, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e436160
     dd 0xcc6200d0, 0x1f43a160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000e0, 0x5800000c
     dd 0xdbf012e0, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e636168
     dd 0xcc6200d8, 0x1f63a168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02400, 0x6000000c
     dd 0xdbf03600, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e836170
     dd 0xcc6200e0, 0x1f83a170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02420, 0x6800000c
     dd 0xdbf03620, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea36178
     dd 0xcc6200e8, 0x1fa3a178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02440, 0x7000000c
     dd 0xdbf03640, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec36150
     dd 0xcc6200f0, 0x1fc3a150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02460, 0x7800000c
     dd 0xdbf03660, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee36158
     dd 0xcc6200f8, 0x1fe3a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02480, 0x5000000c
     dd 0xdbf03680, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e037160
     dd 0xcc6200c0, 0x1f03b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024a0, 0x5800000c
     dd 0xdbf036a0, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e237168
     dd 0xcc6200c8, 0x1f23b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024c0, 0x6000000c
     dd 0xdbf036c0, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e437170
     dd 0xcc6200d0, 0x1f43b170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024e0, 0x6800000c
     dd 0xdbf036e0, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e637178
     dd 0xcc6200d8, 0x1f63b178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04800, 0x7000000c
     dd 0xdbf05a00, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e837150
     dd 0xcc6200e0, 0x1f83b150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04820, 0x7800000c
     dd 0xdbf05a20, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea37158
     dd 0xcc6200e8, 0x1fa3b158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04840, 0x5000000c
     dd 0xdbf05a40, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec37160
     dd 0xcc6200f0, 0x1fc3b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04860, 0x5800000c
     dd 0xdbf05a60, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee37168
     dd 0xcc6200f8, 0x1fe3b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04880, 0x6000000c
     dd 0xdbf05a80, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e038170
     dd 0xcc6200c0, 0x1f03c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048a0, 0x6800000c
     dd 0xdbf05aa0, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e238178
     dd 0xcc6200c8, 0x1f23c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048c0, 0x7000000c
     dd 0xdbf05ac0, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e438150
     dd 0xcc6200d0, 0x1f43c150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048e0, 0x7800000c
     dd 0xdbf05ae0, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e638158
     dd 0xcc6200d8, 0x1f63c158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c00, 0x5000000c
     dd 0xdbf07e00, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e838160
     dd 0xcc6200e0, 0x1f83c160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c20, 0x5800000c
     dd 0xdbf07e20, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea38168
     dd 0xcc6200e8, 0x1fa3c168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c40, 0x6000000c
     dd 0xdbf07e40, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec38170
     dd 0xcc6200f0, 0x1fc3c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c60, 0x6800000c
     dd 0xdbf07e60, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee38178
     dd 0xcc6200f8, 0x1fe3c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c80, 0x7000000c
     dd 0xdbf07e80, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e039150
     dd 0xcc6200c0, 0x1f03d150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ca0, 0x7800000c
     dd 0xdbf07ea0, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e239158
     dd 0xcc6200c8, 0x1f23d158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06cc0, 0x5000000c
     dd 0xdbf07ec0, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e439160
     dd 0xcc6200d0, 0x1f43d160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ce0, 0x5800000c
     dd 0xdbf07ee0, 0x5c00000c
     R4_S_WAIT_DSCNT 8
@@ -8750,131 +8926,157 @@ bits 64
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e236158
     dd 0xcc6200c8, 0x1f23a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000c0, 0x50000004
     dd 0xdbf012c0, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e436160
     dd 0xcc6200d0, 0x1f43a160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000e0, 0x58000004
     dd 0xdbf012e0, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e636168
     dd 0xcc6200d8, 0x1f63a168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02400, 0x60000004
     dd 0xdbf03600, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e836170
     dd 0xcc6200e0, 0x1f83a170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02420, 0x68000004
     dd 0xdbf03620, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea36178
     dd 0xcc6200e8, 0x1fa3a178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02440, 0x70000004
     dd 0xdbf03640, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec36150
     dd 0xcc6200f0, 0x1fc3a150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02460, 0x78000004
     dd 0xdbf03660, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee36158
     dd 0xcc6200f8, 0x1fe3a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02480, 0x50000004
     dd 0xdbf03680, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e037160
     dd 0xcc6200c0, 0x1f03b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024a0, 0x58000004
     dd 0xdbf036a0, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e237168
     dd 0xcc6200c8, 0x1f23b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024c0, 0x60000004
     dd 0xdbf036c0, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e437170
     dd 0xcc6200d0, 0x1f43b170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024e0, 0x68000004
     dd 0xdbf036e0, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e637178
     dd 0xcc6200d8, 0x1f63b178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04800, 0x70000004
     dd 0xdbf05a00, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e837150
     dd 0xcc6200e0, 0x1f83b150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04820, 0x78000004
     dd 0xdbf05a20, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea37158
     dd 0xcc6200e8, 0x1fa3b158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04840, 0x50000004
     dd 0xdbf05a40, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec37160
     dd 0xcc6200f0, 0x1fc3b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04860, 0x58000004
     dd 0xdbf05a60, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee37168
     dd 0xcc6200f8, 0x1fe3b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04880, 0x60000004
     dd 0xdbf05a80, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e038170
     dd 0xcc6200c0, 0x1f03c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048a0, 0x68000004
     dd 0xdbf05aa0, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e238178
     dd 0xcc6200c8, 0x1f23c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048c0, 0x70000004
     dd 0xdbf05ac0, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e438150
     dd 0xcc6200d0, 0x1f43c150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048e0, 0x78000004
     dd 0xdbf05ae0, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e638158
     dd 0xcc6200d8, 0x1f63c158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c00, 0x50000004
     dd 0xdbf07e00, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e838160
     dd 0xcc6200e0, 0x1f83c160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c20, 0x58000004
     dd 0xdbf07e20, 0x5c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea38168
     dd 0xcc6200e8, 0x1fa3c168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c40, 0x60000004
     dd 0xdbf07e40, 0x64000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec38170
     dd 0xcc6200f0, 0x1fc3c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c60, 0x68000004
     dd 0xdbf07e60, 0x6c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee38178
     dd 0xcc6200f8, 0x1fe3c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c80, 0x70000004
     dd 0xdbf07e80, 0x74000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e039150
     dd 0xcc6200c0, 0x1f03d150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ca0, 0x78000004
     dd 0xdbf07ea0, 0x7c000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e239158
     dd 0xcc6200c8, 0x1f23d158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06cc0, 0x50000004
     dd 0xdbf07ec0, 0x54000004
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e439160
     dd 0xcc6200d0, 0x1f43d160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ce0, 0x58000004
     dd 0xdbf07ee0, 0x5c000004
     R4_S_WAIT_DSCNT 8
@@ -8922,131 +9124,157 @@ bits 64
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e236158
     dd 0xcc6200c8, 0x1f23a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000c0, 0x5000000c
     dd 0xdbf012c0, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e436160
     dd 0xcc6200d0, 0x1f43a160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf000e0, 0x5800000c
     dd 0xdbf012e0, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e636168
     dd 0xcc6200d8, 0x1f63a168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02400, 0x6000000c
     dd 0xdbf03600, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e836170
     dd 0xcc6200e0, 0x1f83a170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02420, 0x6800000c
     dd 0xdbf03620, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea36178
     dd 0xcc6200e8, 0x1fa3a178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02440, 0x7000000c
     dd 0xdbf03640, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec36150
     dd 0xcc6200f0, 0x1fc3a150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02460, 0x7800000c
     dd 0xdbf03660, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee36158
     dd 0xcc6200f8, 0x1fe3a158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf02480, 0x5000000c
     dd 0xdbf03680, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e037160
     dd 0xcc6200c0, 0x1f03b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024a0, 0x5800000c
     dd 0xdbf036a0, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e237168
     dd 0xcc6200c8, 0x1f23b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024c0, 0x6000000c
     dd 0xdbf036c0, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e437170
     dd 0xcc6200d0, 0x1f43b170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf024e0, 0x6800000c
     dd 0xdbf036e0, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e637178
     dd 0xcc6200d8, 0x1f63b178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04800, 0x7000000c
     dd 0xdbf05a00, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e837150
     dd 0xcc6200e0, 0x1f83b150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04820, 0x7800000c
     dd 0xdbf05a20, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea37158
     dd 0xcc6200e8, 0x1fa3b158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04840, 0x5000000c
     dd 0xdbf05a40, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec37160
     dd 0xcc6200f0, 0x1fc3b160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04860, 0x5800000c
     dd 0xdbf05a60, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee37168
     dd 0xcc6200f8, 0x1fe3b168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf04880, 0x6000000c
     dd 0xdbf05a80, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e038170
     dd 0xcc6200c0, 0x1f03c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048a0, 0x6800000c
     dd 0xdbf05aa0, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e238178
     dd 0xcc6200c8, 0x1f23c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048c0, 0x7000000c
     dd 0xdbf05ac0, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e438150
     dd 0xcc6200d0, 0x1f43c150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf048e0, 0x7800000c
     dd 0xdbf05ae0, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622098, 0x1e638158
     dd 0xcc6200d8, 0x1f63c158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c00, 0x5000000c
     dd 0xdbf07e00, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a0, 0x1e838160
     dd 0xcc6200e0, 0x1f83c160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c20, 0x5800000c
     dd 0xdbf07e20, 0x5c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220a8, 0x1ea38168
     dd 0xcc6200e8, 0x1fa3c168
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c40, 0x6000000c
     dd 0xdbf07e40, 0x6400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b0, 0x1ec38170
     dd 0xcc6200f0, 0x1fc3c170
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c60, 0x6800000c
     dd 0xdbf07e60, 0x6c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc6220b8, 0x1ee38178
     dd 0xcc6200f8, 0x1fe3c178
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06c80, 0x7000000c
     dd 0xdbf07e80, 0x7400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622080, 0x1e039150
     dd 0xcc6200c0, 0x1f03d150
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ca0, 0x7800000c
     dd 0xdbf07ea0, 0x7c00000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622088, 0x1e239158
     dd 0xcc6200c8, 0x1f23d158
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06cc0, 0x5000000c
     dd 0xdbf07ec0, 0x5400000c
     R4_S_WAIT_DSCNT 8
     dd 0xcc622090, 0x1e439160
     dd 0xcc6200d0, 0x1f43d160
+    G1250_S_WAIT_ALU 0x2f9f   ; gfx1250 hazard: va_vdst(2)
     dd 0xdbf06ce0, 0x5800000c
     dd 0xdbf07ee0, 0x5c00000c
     R4_S_WAIT_DSCNT 8

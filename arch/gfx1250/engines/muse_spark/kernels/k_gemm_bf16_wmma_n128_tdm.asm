@@ -117,6 +117,7 @@ bits 64
     R4_S_WAIT_LOADCNT    2
     R4_S_WAIT_DSCNT      2
     G1250_V_WMMA_F32_16X16X32_BF16 32, 8, 16, 32
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; Prefetch B[sub=0, kh=1] into B-Bank 0 (v[16:23])
     R4_DS_LOAD_B128      16, 6, 64
@@ -125,6 +126,7 @@ bits 64
     ; Consume B[sub=1, kh=0]
     R4_S_WAIT_DSCNT      2
     G1250_V_WMMA_F32_16X16X32_BF16 40, 8, 24, 40
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
 
     ; Prefetch B[sub=1, kh=1] into B-Bank 1 (v[24:31])
     R4_DS_LOAD_B128      24, 6, (B_SUBTILE_BYTES + 64)

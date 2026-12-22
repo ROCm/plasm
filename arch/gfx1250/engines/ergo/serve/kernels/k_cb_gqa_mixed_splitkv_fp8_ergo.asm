@@ -603,8 +603,10 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  100, 4, 10, 16
     R4_GLOBAL_LOAD_B128  104, 4, 10, 32
     R4_GLOBAL_LOAD_B128  108, 4, 10, 48
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  72,  4, 10, 64
     R4_GLOBAL_LOAD_B128  76,  4, 10, 80
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  152, 4, 10, 96
     R4_GLOBAL_LOAD_B128  156, 4, 10, 112
 
@@ -634,6 +636,7 @@ times (256 - 64) db 0
     ; S1 (v[88..95]) *= q_scale * k_scale[16 + 8*lane_half + 0..7]
     %assign _r 0
     %rep 8
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     G1250_DS_BPERMUTE_B32 (168 + _r), 28, 26, (64 + 4 * _r)
     %assign _r _r + 1
     %endrep
@@ -777,6 +780,7 @@ times (256 - 64) db 0
 
     %assign _r 0
     %rep 8
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     G1250_DS_BPERMUTE_B32 (168 + _r), 28, 27, (64 + 4 * _r)
     %assign _r _r + 1
     %endrep
@@ -868,6 +872,7 @@ times (256 - 64) db 0
     %rep 8
     %assign _kb 0
     %rep 4
+    G1250_S_WAIT_ALU 0xef9f   ; gfx1250 hazard: va_vdst(14)
     S4_TRANSPOSE (VB(_dt) + 2*_kb), 6, (_kb * 8 * V_ROW_STRIDE + 16 * _dt)
     %assign _kb _kb + 1
     %endrep
@@ -906,6 +911,8 @@ times (256 - 64) db 0
 
     LOOKUP_PAGED_TILE    nxt
     PV_ACC               OB(7)
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the VALU still reads or writes these VGPRs
     ISSUE_K_TILE
     R4_S_BRANCH          .tile_lp
 

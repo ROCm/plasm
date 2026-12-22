@@ -52,6 +52,7 @@ bits 64
 %endmacro
 
 %macro G1250_GLOBAL_LOAD_B128_DEV 4 ; vdst, vaddr, saddr, offset
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE05C000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))

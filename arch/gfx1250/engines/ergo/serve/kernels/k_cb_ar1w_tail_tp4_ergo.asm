@@ -422,6 +422,7 @@ G1250_KERNEL_DESC_FULL 0, 0, AR_KARG, 0xe00f0007, 0x00000084, 0x00000100, 0x0408
     STAMP 5
     R4_S_MOV_B32         57, 41
 .spin_s:
+    G1250_S_WAIT_ALU 0x4f9f  ; gfx1250 hazard: va_vdst(4): the check of the poll before
     LD128S               VSM, 3, 46, 0
     LD128S               (VSM + 4), 3, 46, 16
     R4_S_WAIT_LOADCNT    0

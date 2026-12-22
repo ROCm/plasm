@@ -45,6 +45,7 @@ bits 64
 %define LAMP_MEM_MOD 0x003C0000
 
 %macro G1250_GLOBAL_LOAD_B128_SYS 4 ; vdst, vaddr, saddr, offset
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     dd (0xEE05C000 | ((%3) & 0x7F))
     dd (LAMP_MEM_MOD | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))

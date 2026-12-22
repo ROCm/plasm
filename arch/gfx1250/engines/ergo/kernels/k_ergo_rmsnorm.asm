@@ -46,6 +46,7 @@ times (256 - 64) db 0
 
 .ss_lp:
     G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_FMAC_F32_E32    2, R_VSRC(4), 4

@@ -83,6 +83,7 @@ bits 64
     %endrep
 
 .spin_grp_%1:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the check of the poll before
     ; Issue all 4 loads in parallel!
     %assign _i 0
     %rep 4

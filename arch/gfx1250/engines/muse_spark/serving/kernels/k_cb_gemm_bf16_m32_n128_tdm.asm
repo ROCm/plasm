@@ -56,6 +56,7 @@ bits 64
 
 ; Prefetch A[m0, kh=0] -> v[8..15] and A[m1, kh=0] -> v[48..55]
 %macro PREFETCH_A_KH0 0
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_GLOBAL_LOAD_B128  8,  3, 6, 0
     R4_GLOBAL_LOAD_B128  12, 3, 6, 16
     R4_GLOBAL_LOAD_B128  48, 5, 6, 0
@@ -85,6 +86,7 @@ bits 64
     G1250_V_WMMA_F32_16X16X32_BF16 64, 48, 16, 64
 
     ; B[sub=0, kh=0] done -> prefetch B[sub=0, kh=1] into v[16..23]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_DS_LOAD_B128      16, 6, 64
     R4_DS_LOAD_B128      20, 6, 80
 
@@ -94,6 +96,7 @@ bits 64
     G1250_V_WMMA_F32_16X16X32_BF16 72, 48, 24, 72
 
     ; All kh=0 WMMAs done -> issue A[m0, kh=1], A[m1, kh=1], and B[sub=1, kh=1]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0): the matrix instructions still read this fragment
     R4_GLOBAL_LOAD_B128  8,  3, 6, 0
     R4_GLOBAL_LOAD_B128  12, 3, 6, 16
     R4_GLOBAL_LOAD_B128  48, 5, 6, 0

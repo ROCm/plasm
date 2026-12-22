@@ -378,6 +378,7 @@ times (256 - 64) db 0
 
     ; inv_rms = rsqrt(fma(sum_sq, 1.0f/8192.0f, eps))
     ; Overlap ALL 8 w_bf16 B64 loads into v[12:27] with inv_rms computation!
+    G1250_S_WAIT_ALU 0x3f9f   ; gfx1250 hazard: va_vdst(3)
     R4_GLOBAL_LOAD_B64   12, 3, 16, 0
     R4_GLOBAL_LOAD_B64   14, 3, 16, 2048
     R4_GLOBAL_LOAD_B64   16, 3, 16, 4096

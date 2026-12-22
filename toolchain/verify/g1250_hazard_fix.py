@@ -5,7 +5,7 @@
 
 Assembles SRC with a listing (nasm -f bin -l), runs the checker on that image, maps every hazard's
 code offset (+256 for the descriptor) to the top-level SRC line whose expansion emitted it, and inserts
-`G1250_S_WAIT_ALU imm  ; gfx1250 hazard` before that line (RAW: depctr_va_vdst(k) = 0x0f9f | k << 12;
+`G1250_S_WAIT_ALU imm  ; gfx1250 hazard` before that line (RAW, LOAD: depctr_va_vdst(k) = 0x0f9f | k << 12;
 WAR: depctr_vm_vsrc(0) = 0xff83). Waits are SALU-side instructions, so inserting them all from one
 checker run is safe: the VALU counts k do not change. A hazard whose instruction is not the first one
 its source line emits (inside a multi-instruction macro) is reported and left alone: fix it by hand.
@@ -82,10 +82,8 @@ def main():
         if first != o:
             manual.append((h, f"inside line {li + 1}: {src[li].strip()}"))
             continue
-        imm = (0x0F9F | (h["k"] << 12)) if h["kind"] == "RAW" else 0xFF83
-        prev = ins.get(li)
-        # two hazards on one line: RAW wants the smallest k (strictest); a WAR wait is separate
-        ins.setdefault(li, set()).add(imm if h["kind"] == "WAR" else ("RAW", h["k"]))
+        # several hazards on one line: va_vdst wants the smallest k (strictest); a WAR wait is separate
+        ins.setdefault(li, set()).add(0xFF83 if h["kind"] == "WAR" else ("VA", h["k"]))
     n = 0
     for li in sorted(ins, reverse=True):
         kinds = ins[li]
