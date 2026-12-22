@@ -100,7 +100,8 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_moe_dn_mxfp4_persist_tk512_ergo \
 	k_cb_lamp_ar2_fused_tp4_ergo \
 	k_cb_ar_tail_tp4_ergo \
-	k_cb_ar1w_tail_tp4_ergo
+	k_cb_ar1w_tail_tp4_ergo \
+	$(foreach n,01 02 03 04 05 06 07 08 09 10 11 12 13 14,k_cb_qkv_fused_r$(n)_ergo)
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))

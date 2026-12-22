@@ -14,6 +14,10 @@ and pass the gfx1250 decode check.
 | `k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo.bin` | `k_cb_moe_gu_mxfp4_persist_tk512` | relu², single W (the g and u streams read rows n and n+32), K 8192, N_TILE 64 |
 | `k_cb_moe_dn_mxfp4_persist_tk512_ergo.bin` | `k_cb_moe_dn_mxfp4_persist_tk512` | N 8192 (128 tasks per slot); everything else is verbatim |
 
+`k_cb_qkv_fused_r01_ergo` to `_r14_ergo` are not forks: one dispatch for the QKV GEMM, the q/k norm, RoPE and the paged KV
+write in steps of up to 224 rows (`--qkv-fused 1`). `../../gen/gen_qkv_fused.py` generates them and holds the contract,
+`../tests/qkv_fused_test.py` tests and times them against the kernels they replace.
+
 ## Build
 
 ```

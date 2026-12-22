@@ -1,19 +1,44 @@
 #!/usr/bin/env python3
 # Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
-"""gen_qkv_fused.py: QKV GEMM + q/k norm + RoPE + paged KV write in one dispatch (small steps, M <= 224).
+"""gen_qkv_fused.py: k_cb_qkv_fused_rNN_ergo, the QKV GEMM, q/k RMSNorm, RoPE and paged KV write in one dispatch (M <= 224).
 
-Usage: gen_qkv_fused.py <out.asm>
+Usage: gen_qkv_fused.py <out.asm> <row blocks NRB: 1..14>      (NN = NRB = ceil(M / 16))
+
+Replaces the QKV GEMM (with its split-K reduction) and k_cb_qkv_rope_paged_kv_fp8_ergo; the math is theirs. One image a
+row-block count, because the code of one size fits the 32 KB instruction prefetch: with all sizes in one image and a cold
+instruction cache the larger ones took twice as long.
+
+Launch: grid 240 workgroups, block 128 (4 waves of 1,024 VGPRs), LDS min(11, 327680 / stage) * stage bytes with
+stage = 18432 + 2304 NRB. Kernarg, 128 bytes:
+  +0x00 u64 x             bf16 [M, 8192]
+  +0x08 u64 w             bf16 [2560, 8192]: 16 Q, 2 K and 2 V heads of 128
+  +0x10 u64 partials      scratch, 1,966,080 NRB bytes
+  +0x18 u32 M
+  +0x1C u32 is_full_attn  0: RoPE
+  +0x20 u64 tok_meta      u64 [M]: seq_pos, req_slot (reads up to 48 ceil(NRB / 3) entries)
+  +0x28 u64 block_table   u32 [reqs, max_pages_req], 0xFFFFFFFF: no page, K and V of the row are not written
+  +0x30 u32 max_pages_req
+  +0x34 f32 q_scale
+  +0x38 u64 q_out         f32 [M, 16, 128]
+  +0x40 u64 k_pool, +0x48 u64 v_pool, +0x50 u64 k_scale_pool (0: BF16 pools), +0x58 u64 v_scale_pool
+  +0x60 u64 q_norm_w, +0x68 u64 k_norm_w     f32 [128]
+  +0x70 u64 counters      20 x 128 bytes: zero before the first dispatch, then used by nothing else
+
+Method: a workgroup computes one head over one of 12 K slices (10 or 11 stages of 64 K). All its loads (tensor loads to LDS)
+go out at once. Each wave multiplies 32 columns and stores f32 partial sums; when all slices of the head are in memory (see
+arrive()), the 48 waves of the head share its rows: sum of the 12 partials, norm, RoPE, output.
 """
 import os
 import sys
 
-OUT = sys.argv[1]
+OUT, NRB = sys.argv[1], int(sys.argv[2])     # one image a row-block count: M in 16 NRB - 15 .. 16 NRB
 S = int(os.environ.get("QF_S", "12"))        # K slices a head = workgroups a cluster
-NRB_MAX = int(os.environ.get("QF_NRB", "14"))
+NRB_MAX = 14
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
 PRELOAD = int(os.environ.get("QF_PRELOAD", "0"))  # 1: 16 preloaded kernarg dwords; the kernarg memory must be mapped executable
 SYNC = os.environ.get("QF_SYNC", "spin")     # spin: slices meet on a counter; cluster: cluster barrier
+POLLS = int(os.environ.get("QF_POLLS", "4000"))   # polls before a wave leaves its rows to the last one (1: test builds)
 SCOPE = "M_SCOPE_DEV" if SYNC == "spin" else "M_SCOPE_SE"
 KST = 64                                     # K a stage: 128-byte TDM rows
 STR = 144                                    # LDS row stride
@@ -43,6 +68,7 @@ S_A = 90              # 90..93 store addresses
 S_IDX, S_E15 = 94, 95
 S_ST = 96             # arrival counters
 S_OLD = 98
+S_TODO = 100         # 100, 101: waves whose rows the last one takes over
 
 # VGPRs
 V_R, V_H = 1, 2
@@ -57,9 +83,9 @@ V_NW = 84             # norm weight, 4
 XBUF = [256, 256 + 8 * NRB_MAX]
 ACC = 512
 PRT = 768             # partials of the epilogue: S * 4 a row
-RMAX = -(-NRB_MAX * 16 // (NW * S))
+RMAX = -(-NRB * 16 // (NW * S))               # rows a wave
 VGPRS = 1024
-assert XBUF[1] + 8 * NRB_MAX <= 512 and ACC + 16 * NRB_MAX <= 768 and PRT + RMAX * S * 4 <= 1024
+assert 1 <= NRB <= NRB_MAX and XBUF[1] + 8 * NRB_MAX <= 512 and ACC + 16 * NRB_MAX <= 768 and PRT + RMAX * S * 4 <= 1024
 
 out = []
 
@@ -172,8 +198,8 @@ def add64(d, a, b32):
 # ------------------------------------------------------------------------------------------------ prologue
 e("; Copyright (C) 2026 Advanced Micro Devices, Inc.")
 e("; SPDX-License-Identifier: MIT")
-e("; k_cb_qkv_fused_ergo.asm: QKV GEMM, q/k norm, RoPE and paged KV write in one dispatch, up to 224 rows. Generated:")
-e("; python3 gen/gen_qkv_fused.py kernels/k_cb_qkv_fused_ergo.asm (contract and method: see there).")
+e(f"; k_cb_qkv_fused_r{NRB:02d}_ergo.asm: QKV GEMM, q/k norm, RoPE and paged KV write in one dispatch, {16 * NRB - 15} to {16 * NRB} rows. Generated:")
+e(f"; python3 gen/gen_qkv_fused.py <this file> {NRB} (contract and method: see there).")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
 e(f"    dd 0, 0, 128, 0")
@@ -220,11 +246,8 @@ e(f"    G1250_S_MUL_HI_U32 {S_K0}, {T1}, {T0}")
 e(f"    G1250_S_ADD_CO_I32 {T1}, {T1}, S_LIT32, {NSTU}")
 e(f"    G1250_S_MUL_HI_U32 {S_NST}, {T1}, {T0}")
 e(f"    G1250_S_SUB_CO_I32 {S_NST}, {S_NST}, {S_K0}")
-# row blocks, stage size, ring length
-e(f"    R4_S_ADD_CO_U32 {T5}, {S_M}, R_IMM(15)")
-e(f"    R4_S_LSHR_B32 {T5}, {T5}, R_IMM(4)                 ; row blocks")
-e(f"    G1250_S_MUL_I32 {S_STG}, {T5}, S_LIT32, {16 * STR}")
-e(f"    G1250_S_ADD_CO_I32 {S_STG}, {S_STG}, S_LIT32, {WB}")
+e(f"    R4_S_MOV_B32 {T5}, R_IMM({NRB})                      ; row blocks")
+lit(S_STG, WB + NRB * 16 * STR)
 # TDM descriptors: waves 0, 1 the weights (64 rows each), waves 2, 3 the activations (half the row blocks each)
 e(f"    R4_S_MOV_B32 {S_D0}, R_IMM(1)")
 e(f"    G1250_S_MOV_B32 {S_D1}, S_LIT32, 0x07100000")
@@ -301,18 +324,6 @@ def setup(nrb):
     e(f"    R4_S_MOV_B32_LIT {S_I440}, 0x3B14F209")
 
 
-HOP = int(os.environ.get("QF_HOP", "9"))      # sizes >= HOP: second selection chain, in front of their code (16-bit branches)
-
-
-def select(lo_n, hi_n, last):
-    for n in range(lo_n, hi_n):
-        e(f"    R4_S_CMP_EQ_U32 {T5}, R_IMM({n})")
-        br(f"R4_S_CBRANCH_SCC1 .n{n}")
-    br(f"R4_S_BRANCH {last}")
-
-
-select(1, min(HOP, NRB_MAX), ".sel2" if NRB_MAX >= HOP else f".n{NRB_MAX}")
-
 FREQ = [0x3f800000, 0x3f4e4bad, 0x3f263de0, 0x3f05f6ee, 0x3ed7e89b, 0x3eadfd00, 0x3e8c3504, 0x3e61f836, 0x3e361888,
         0x3e12bd91, 0x3dec7fd7, 0x3dbe94c7, 0x3d99940e, 0x3d778513, 0x3d47763f, 0x3d20bc1f, 0x3d0186e3, 0x3cd0c1a7,
         0x3ca8398c, 0x3c879008, 0x3c5a7bf5, 0x3c301053, 0x3c0de12d, 0x3be4aa49, 0x3bb8449d, 0x3b947dae, 0x3b6f5211,
@@ -322,6 +333,135 @@ FREQ = [0x3f800000, 0x3f4e4bad, 0x3f263de0, 0x3f05f6ee, 0x3ed7e89b, 0x3eadfd00, 
         0x371148e4, 0x36ea273c, 0x36bcb0c0, 0x36980e06, 0x3675106b, 0x36457bae, 0x361f23ec, 0x36003dec, 0x35ceaf80,
         0x35a68e49]  # f32(1e6^(-2 i / 128)), as in k_cb_qkv_rope_paged_kv_fp8_ergo
 assert len(FREQ) == 64
+
+
+def pages(tag, rows):
+    """page ids of this wave's rows (K and V heads)"""
+    e(f"    R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ})")
+    br(f"R4_S_CBRANCH_SCC0 .{tag}_nopg")
+    for j in range(rows):
+        e(f"    R4_S_CMP_LT_U32 {S_ROW + j}, {S_M}")
+        br(f"R4_S_CBRANCH_SCC0 .{tag}_nopg")
+        e(f"    R4_S_LSHR_B32 {T0}, {S_POS + 2 * j}, R_IMM(4)")
+        e(f"    R4_S_MUL_I32 {T1}, {S_POS + 2 * j + 1}, {S_MPR}")
+        e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+        e(f"    R4_S_LSHL_B32 {T0}, {T0}, R_IMM(2)")
+        e(f"    G1250_S_LOAD_B32 {S_PG + j}, {S_BT}, 0, {T0}")
+    label(f".{tag}_nopg")
+
+
+def rope(rows):
+    """cos and sin of this wave's rows"""
+    for i in range(64):
+        e(f"    G1250_V_WRITELANE_B32 {V_T + (i & 1)}, 255, R_IMM({i >> 1}), 128, 0, {FREQ[i]:#x}")
+    for j in range(rows):
+        c = V_ROPE + 4 * j
+        e(f"    R4_V_CVT_F32_U32_E32 {V_T + 4}, {S_POS + 2 * j}")
+        for k in range(2):
+            e(f"    R4_V_MUL_F32_E32 {V_T + 2 + k}, R_VSRC({V_T + 4}), {V_T + k}")
+            e(f"    R4_V_MUL_F32_E32 {V_T + 2 + k}, R_INV2PI, {V_T + 2 + k}")
+            e(f"    G1250_ENC_VOP1 0x20, {V_T + 2 + k}, (256 + {V_T + 2 + k}), 0      ; v_fract_f32")
+            e(f"    R4_V_COS_F32_E32 {c + 2 * k}, R_VSRC({V_T + 2 + k})")
+            e(f"    R4_V_SIN_F32_E32 {c + 2 * k + 1}, R_VSRC({V_T + 2 + k})")
+
+
+def atomic64(vdst, vdata):
+    """64-bit add to the head's word; vdst None: no return value"""
+    e(f"    G1250_ENC_VGLOBAL 0x43, {vdst or 0}, {V_Z}, {vdata}, {S_ST}, 0, M_SCOPE_DEV{'|M_TH(1)' if vdst else ''}   ; global_atomic_add_u64")
+    e(VS)
+
+
+def arrive(P):
+    """The K slices of a head meet on one 64-bit word: bits 15:0 count arrivals (64 a dispatch, so bits 15:6 change when the
+    last wave has stored its partials), bit 16 + w says that wave w left. A wave that has polled POLLS times leaves; the last
+    one to arrive then does the rows of those as well. So the result does not depend on all workgroups running at once."""
+    extra = (64 - NW * S) // NW
+    assert NW * S <= 48 and extra * NW == 64 - NW * S
+    e(f"    R4_S_CMP_EQ_U32 {S_SLICE}, R_IMM(0)")
+    e(f"    G1250_S_CSELECT_B32 {T0}, R_IMM({1 + extra}), R_IMM(1)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_HEAD}, R_IMM(7)")
+    add64(S_ST, S_ST, T1)
+    e(f"    R4_S_MOV_B32 {S_TODO}, R_IMM(0)")
+    e(f"    R4_S_MOV_B32 {S_TODO + 1}, R_IMM(0)")
+    e(f"    R4_V_MOV_B32_E32 {V_T}, {T0}")
+    e(f"    R4_V_MOV_B32_E32 {V_T + 1}, R_IMM(0)")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
+    e(VA)
+    atomic64(V_T + 2, V_T)
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {S_OLD}, {V_T + 2}")
+    e(f"    R4_V_READFIRSTLANE_B32 {S_OLD + 1}, {V_T + 3}")
+    e(f"    R4_S_ADD_CO_U32 {T1}, {S_OLD}, {T0}")
+    e(f"    R4_S_XOR_B32 {T2}, {T1}, {S_OLD}")
+    e(f"    R4_S_CMP_GE_U32 {T2}, R_IMM(64)")
+    br(f"R4_S_CBRANCH_SCC1 .{P}_last")
+    lit(S_CNT, POLLS)
+    label(f".{P}_poll")
+    e(f"    G1250_GLOBAL_LOAD_B32 {V_T + 2}, {V_Z}, {S_ST}, 0, M_SCOPE_DEV")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 2}")
+    e(f"    R4_S_XOR_B32 {T1}, {T1}, {S_OLD}")
+    e(f"    G1250_S_AND_B32 {T1}, {T1}, S_LIT32, 0xffc0")
+    br(f"R4_S_CBRANCH_SCC1 .{P}_go")
+    e(f"    R4_S_SUB_CO_U32 {S_CNT}, {S_CNT}, R_IMM(1)")
+    e(f"    R4_S_CMP_EQ_U32 {S_CNT}, R_IMM(0)")
+    br(f"R4_S_CBRANCH_SCC0 .{P}_poll")
+    # leave, unless the last wave came in between (it did not see this bit then: take it back)
+    e(f"    R4_S_ADD_CO_U32 {T0}, {S_ROW}, R_IMM(16)")
+    e(f"    G1250_S_LSHL_B64 {T2}, R_IMM(1), {T0}")
+    e(f"    R4_V_MOV_B32_E32 {V_T}, {T2}")
+    e(f"    R4_V_MOV_B32_E32 {V_T + 1}, {T3}")
+    e(VA)
+    atomic64(V_T + 2, V_T)
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 2}")
+    e(f"    R4_S_XOR_B32 {T1}, {T1}, {S_OLD}")
+    e(f"    G1250_S_AND_B32 {T1}, {T1}, S_LIT32, 0xffc0")
+    br(f"R4_S_CBRANCH_SCC1 .{P}_neg")
+    e("    R4_S_ENDPGM")
+    # last wave: clear what it saw, keep the count within 7 bits
+    label(f".{P}_last")
+    e(f"    G1250_S_LSHR_B64 {S_TODO}, {S_OLD}, R_IMM(16)")
+    e(f"    G1250_S_AND_B32 {T2}, {S_OLD}, S_LIT32, 0xffff0000")
+    e(f"    G1250_S_AND_B32 {T1}, {T1}, S_LIT32, 128")
+    e(f"    R4_S_OR_B32 {T2}, {T2}, {T1}")
+    e(f"    R4_S_MOV_B32 {T3}, {S_OLD + 1}")
+    e(f"    R4_S_OR_B32 {T1}, {T2}, {T3}")
+    br(f"R4_S_CBRANCH_SCC0 .{P}_go")
+    label(f".{P}_neg")
+    e(f"    R4_S_SUB_CO_U32 {T2}, R_IMM(0), {T2}")
+    e(f"    dd 0x{0x82800000 | (T3 << 16) | (T3 << 8) | 0x80:08x}   ; s_sub_co_ci_u32 T3, 0, T3")
+    e(f"    R4_V_MOV_B32_E32 {V_T}, {T2}")
+    e(f"    R4_V_MOV_B32_E32 {V_T + 1}, {T3}")
+    e(VA)
+    atomic64(None, V_T)
+    label(f".{P}_go")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
+
+
+def takeover(P, rows):
+    """after a wave's own rows: the last wave goes on with the rows of a wave that left"""
+    e(f"    R4_S_OR_B32 {T0}, {S_TODO}, {S_TODO + 1}")
+    br(f"R4_S_CBRANCH_SCC1 .{P}_take")
+    e("    R4_S_WAIT_STORECNT 0")
+    e("    R4_S_ENDPGM")
+    label(f".{P}_take")
+    e(VS)
+    e(f"    dd 0x{0xBE800900 | (S_ROW << 16) | S_TODO:08x}   ; s_ctz_i32_b64")
+    e(f"    dd 0x{0xBE801100 | (S_TODO << 16) | S_ROW:08x}   ; s_bitset0_b64")
+    for j in range(rows):
+        if j:
+            e(f"    G1250_S_ADD_CO_I32 {S_ROW + j}, {S_ROW + j - 1}, S_LIT32, {NW * S}")
+        e(f"    R4_S_LSHL_B32 {T0}, {S_ROW + j}, R_IMM(3)")
+        e(f"    G1250_S_LOAD_B64 {S_POS + 2 * j}, {S_META}, 0, {T0}")
+    e("    R4_S_WAIT_KMCNT 0")
+    pages(P + "_t", rows)
+    e(f"    R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ + 2})")
+    br(f"R4_S_CBRANCH_SCC1 .{P}_rows")
+    e(f"    R4_S_CMP_EQ_U32 {S_FULL}, R_IMM(0)")
+    br(f"R4_S_CBRANCH_SCC0 .{P}_rows")
+    rope(rows)
+    br(f"R4_S_BRANCH .{P}_rows")
 
 
 def emit_size(nrb):
@@ -349,17 +489,7 @@ def emit_size(nrb):
     setup(nrb)
     # pages, norm weight
     e(f"    R4_S_WAIT_KMCNT 0")
-    e(f"    R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ})")
-    br(f"R4_S_CBRANCH_SCC0 .{P}_nopg")
-    for j in range(rows):
-        e(f"    R4_S_CMP_LT_U32 {S_ROW + j}, {S_M}")
-        br(f"R4_S_CBRANCH_SCC0 .{P}_nopg")
-        e(f"    R4_S_LSHR_B32 {T0}, {S_POS + 2 * j}, R_IMM(4)")
-        e(f"    R4_S_MUL_I32 {T1}, {S_POS + 2 * j + 1}, {S_MPR}")
-        e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
-        e(f"    R4_S_LSHL_B32 {T0}, {T0}, R_IMM(2)")
-        e(f"    G1250_S_LOAD_B32 {S_PG + j}, {S_BT}, 0, {T0}")
-    label(f".{P}_nopg")
+    pages(P, rows)
     e(f"    R4_S_CMP_GE_U32 {S_HEAD}, R_IMM({NQ + 2})")
     br(f"R4_S_CBRANCH_SCC1 .{P}_norope")
     e(f"    R4_S_CMP_LT_U32 {S_HEAD}, R_IMM({NQ})")
@@ -369,17 +499,7 @@ def emit_size(nrb):
     e(f"    R4_GLOBAL_LOAD_B128 {V_NW}, {V_L16}, {T0}, 0")
     e(f"    R4_S_CMP_EQ_U32 {S_FULL}, R_IMM(0)")
     br(f"R4_S_CBRANCH_SCC0 .{P}_norope")
-    for i in range(64):
-        e(f"    G1250_V_WRITELANE_B32 {V_T + (i & 1)}, 255, R_IMM({i >> 1}), 128, 0, {FREQ[i]:#x}")
-    for j in range(rows):
-        c = V_ROPE + 4 * j
-        e(f"    R4_V_CVT_F32_U32_E32 {V_T + 4}, {S_POS + 2 * j}")
-        for k in range(2):
-            e(f"    R4_V_MUL_F32_E32 {V_T + 2 + k}, R_VSRC({V_T + 4}), {V_T + k}")
-            e(f"    R4_V_MUL_F32_E32 {V_T + 2 + k}, R_INV2PI, {V_T + 2 + k}")
-            e(f"    G1250_ENC_VOP1 0x20, {V_T + 2 + k}, (256 + {V_T + 2 + k}), 0      ; v_fract_f32")
-            e(f"    R4_V_COS_F32_E32 {c + 2 * k}, R_VSRC({V_T + 2 + k})")
-            e(f"    R4_V_SIN_F32_E32 {c + 2 * k + 1}, R_VSRC({V_T + 2 + k})")
+    rope(rows)
     label(f".{P}_norope")
     for r in range(nrb * 16):
         need(ACC + r)
@@ -492,35 +612,9 @@ def emit_size(nrb):
             label(f".{P}_nosig")
             e("    G1250_S_BARRIER_WAIT 0xfffd")
     else:
-        # every wave adds to the head's counter once its partials are in memory; a dispatch adds 64 in all, so the counter's
-        # bits [31:6] change exactly when the last wave has arrived
-        extra = (64 - NW * S) // NW
-        assert NW * S <= 64 and extra * NW == 64 - NW * S
-        e(f"    R4_S_CMP_EQ_U32 {S_SLICE}, R_IMM(0)")
-        e(f"    G1250_S_CSELECT_B32 {T0}, R_IMM({1 + extra}), R_IMM(1)")
-        e(f"    R4_S_LSHL_B32 {T1}, {S_HEAD}, R_IMM(7)")
-        add64(S_ST, S_ST, T1)
-        e(f"    R4_V_MOV_B32_E32 {V_T}, {T0}")
-        e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
-        e(VA)
-        e(f"    G1250_GLOBAL_ATOMIC_ADD_U32 {V_T + 1}, {V_Z}, {V_T}, {S_ST}, 0, M_SCOPE_DEV|M_TH(1)")
-        e("    R4_S_WAIT_LOADCNT 0")
-        e(f"    R4_V_READFIRSTLANE_B32 {S_OLD}, {V_T + 1}")
-        e(f"    R4_S_ADD_CO_U32 {T1}, {S_OLD}, {T0}")
-        lit(S_CNT, 100000)
-        label(f".{P}_poll")
-        e(f"    R4_S_XOR_B32 {T1}, {T1}, {S_OLD}")
-        e(f"    R4_S_CMP_GE_U32 {T1}, R_IMM(64)")
-        br(f"R4_S_CBRANCH_SCC1 .{P}_go")
-        e(f"    G1250_GLOBAL_LOAD_B32 {V_T + 1}, {V_Z}, {S_ST}, 0, M_SCOPE_DEV")
-        e("    R4_S_WAIT_LOADCNT 0")
-        e(f"    R4_V_READFIRSTLANE_B32 {T1}, {V_T + 1}")
-        e(f"    R4_S_SUB_CO_U32 {S_CNT}, {S_CNT}, R_IMM(1)")
-        e(f"    R4_S_CMP_EQ_U32 {S_CNT}, R_IMM(0)")
-        br(f"R4_S_CBRANCH_SCC0 .{P}_poll                  ; bounded: never hang the GPU")
-        label(f".{P}_go")
-        e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
+        arrive(P)
     # ---- epilogue: this wave's rows
+    label(f".{P}_rows")
     for j in range(rows):
         e(f"    R4_S_CMP_LT_U32 {S_ROW + j}, {S_M}")
         br(f"R4_S_CBRANCH_SCC0 .{P}_ld")
@@ -550,8 +644,11 @@ def emit_size(nrb):
                 e(f"    R4_V_MOV_B32_E32 {44 + i}, R_VSRC({V_ROPE + 4 * j + i})")
         epilogue(f"{P}_{j}", 44 if rows > 1 else V_ROPE)
     label(f".{P}_end")
-    e("    R4_S_WAIT_STORECNT 0")
-    e("    R4_S_ENDPGM")
+    if SYNC == "spin":
+        takeover(P, rows)
+    else:
+        e("    R4_S_WAIT_STORECNT 0")
+        e("    R4_S_ENDPGM")
 
 
 def epilogue(tag, c):
@@ -676,12 +773,7 @@ def epilogue(tag, c):
     label(f".nx_{tag}")
 
 
-for n in range(1, NRB_MAX + 1):
-    if n == HOP:
-        label(".sel2")
-        select(HOP, NRB_MAX, f".n{NRB_MAX}")
-    emit_size(n)
+emit_size(NRB)
 e("    times 4096 dd 0xBF800000   ; prefetch pad")
 open(OUT, "w").write("\n".join(out) + "\n")
-print("S", S, "stages", NSMAX, "ring", [nring(n) for n in range(1, NRB_MAX + 1)], "lds",
-      [nring(n) * (WB + n * 16 * STR) for n in range(1, NRB_MAX + 1)])
+print("rows", 16 * NRB - 15, "to", 16 * NRB, "ring", nring(NRB), "lds", nring(NRB) * (WB + NRB * 16 * STR))
