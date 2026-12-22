@@ -33,7 +33,7 @@ cp "$PORT/arch/gfx1201/runtime/model_paths.inc" "$B/model_paths.inc"
 cp "$PORT"/arch/gfx1201/engines/qwen4/*.asm "$PORT"/arch/gfx1201/engines/qwen4/*.inc "$PORT"/arch/gfx1201/engines/qwen4/verify_unit.py "$B/qwen4/"
 cd "$B/qwen4"
 KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
-QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine"
+QSA_KERNELS="k_qsa_qk_rope k_qsa_iprep k_qsa_score k_qsa_topk k_qsa_attn k_qsa_combine k_qsa_attn_pf k_qsa_pack_w2bit k_qsa_samp_topk"
 for k in $KERNELS $QSA_KERNELS; do
   src="$KBIN/$k.bin"; case "$k" in k_qsa_*) src="$KBIN_QSA/$k.bin" ;; esac
   if [ -f "$src" ]; then cp "$src" build/
@@ -47,7 +47,7 @@ if [ "$PF" = 1 ]; then
   done
   if [ "$PF_GEMV" != 1 ]; then
     cp "$PORT/arch/gfx1100/engines/qwen4ctx/pf_gemm/pf_abi.inc" .
-    for k in gdn_in qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
+    for k in gdn_in gdn_ba qsa_in out hc_dn hc_up shexp_gu shexp_dn bf16_router bf16_ple bf16_indexer moe_group \
              moe_gu_q4k moe_gu_q5k moe_gu_iq4xs moe_dn_q5k moe_dn_q6k mtp_eh mtp_hc_dn mtp_hc_up mtp_qsa_in; do
       f="pf_gemm_${k}_c$PF_C.bin"
       [ -f "$PF_GEMM_KBIN/$f" ] || { echo "missing pf_gemm kernel $f in $PF_GEMM_KBIN (run pf_gemm/build_pf.sh; PF_C 128|256|512)" >&2; exit 1; }
