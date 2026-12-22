@@ -18,6 +18,10 @@ and pass the gfx1250 decode check.
 write in steps of up to 224 rows (`--qkv-fused 1`). `../../gen/gen_qkv_fused.py` generates them and holds the contract,
 `../tests/qkv_fused_test.py` tests and times them against the kernels they replace.
 
+`k_cb_attn_swa_fused_p4_ergo` and `_p6_ergo` do the same for sliding-window attention: `k_cb_attn_bf16kvw_q8_ergo` with split KV
+and its merge in one dispatch, for steps of up to 32 tiles without prefill (`--swa-fused 1`; `../../gen/gen_attn_swa_fused.py`,
+`../tests/attn_swa_fused_test.py`).
+
 ## Build
 
 ```
