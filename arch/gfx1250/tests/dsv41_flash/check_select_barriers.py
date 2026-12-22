@@ -9,7 +9,7 @@ def parse(dump):
     steps={}
     for line in dump.splitlines():
         if '//' not in line:continue
-        text,raw=line.split('//',1)
+        text,raw=line.rsplit('//',1)          # the text of registers above v255 ends in */ and may touch the //
         pc=int(raw.split(':')[0],16)
         tokens=text.strip().split()
         opcode,operand=tokens[0],tokens[1] if len(tokens)>1 else ''
