@@ -20,7 +20,7 @@ CFLAGS = -O2 -std=c11 -Wall -Wextra -Werror -I$(PLAN) -I$(E24A_INC) -I$(MOE_INC)
 ENGINE = dsv41_engine.c dsv41_engine.h $(PLAN)/plan_all.o
 OBJS = $(PLAN)/plan_all.o
 
-test: test_lamport test_engine test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16
+test: test_lamport test_engine test_engine_tdm test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16
 	./test_lamport
 	./test_text_window
 	./test_engine $(BLOBS)
@@ -45,6 +45,8 @@ test: test_lamport test_engine test_engine_l0_dry test_engine_text test_kvmem te
 	rc=0; ENGINE_READBACK=1 RB_MUTATE=1 ./test_engine_text $(LUT) $(BLOBS) > rb_mutate.log 2>&1 || rc=$$?; test "$$rc" -eq 1
 	grep -q "^ENGINE_TEXT_FAIL (" rb_mutate.log && echo "mutation readback copies not run: caught PASS"
 	./test_engine_l0_dry $(FIX) $(BLOBS) --dry
+	rm -rf tdm_blobs && mkdir tdm_blobs
+	./test_engine_tdm tdm_blobs $(BLOBS)
 
 nopush notg16: $(wildcard ../../hc/hc_build/*.bin)
 	rm -rf $@ && mkdir $@ && cp ../../hc/hc_build/*.bin $@/
@@ -69,7 +71,10 @@ test_lamport: test_lamport.c fake_kfd.c fake_kfd.h $(ENGINE)
 test_engine: test_engine.c fake_kfd.c fake_kfd.h $(ENGINE)
 	$(CC) $(CFLAGS) -o $@ test_engine.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
 
-text_objs.o: $(TEXT_SRC) text/dsv41_text.h
+test_engine_tdm: test_engine_tdm.c fake_kfd.c fake_kfd.h $(ENGINE)
+	$(CC) $(CFLAGS) -o $@ test_engine_tdm.c dsv41_engine.c fake_kfd.c $(OBJS) -lm -lpthread
+
+text_objs.o: $(TEXT_SRC) text/dsv41_text.h $(PLAN)/dsv41_kargs.h $(PLAN)/dsv41_step_plan.h
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c text/dsv41_text.c -o text_t.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c $(FLASH_DIR)/dsv41_advance.c -o text_a.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I$(PLAN) -I$(E24A_INC) -I$(E24B) -I$(MOE_INC) -I$(FLASH_DIR) -c $(FLASH_DIR)/dsv41_attention_rows.c -o text_r.o

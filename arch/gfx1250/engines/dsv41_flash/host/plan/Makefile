@@ -13,10 +13,10 @@ FLASH_DIR = ../..
 FREE = -O2 -std=c11 -Wall -Wextra -Werror -ffreestanding -fno-builtin -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC)
 KARGS_DEPS = $(MOE_INC)/dsv41_moe_abi.h dsv41_kargs.h dsv41_kargs_abi.h dsv41_step_plan.h ../gemm_src/dsv41_gemm_epi.h \
              ../../hc/hc_src/dsv41_hc_seam.h ../../hc/hc_src/dsv41_router.h $(E24A_INC)/dsv41_e24a_abi.h \
-             dsv41_index_step.h index_glue.inc draft_glue.inc append.inc
+             dsv41_index_step.h dsv41_ws_n32k4.h index_glue.inc draft_glue.inc append.inc
 FLASH_OBJS = draft_bind.o index.o index_plan.o compression.o
 
-test: test_plan test_kargs index_test index_validate index_resume_test test_index_tiles test_index_tiles_san
+test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san index_test index_validate index_resume_test test_index_tiles test_index_tiles_san
 	./test_index_tiles
 	./test_index_tiles_san
 	./test_plan $(BLOBS)
@@ -31,6 +31,8 @@ test: test_plan test_kargs index_test index_validate index_resume_test test_inde
 	DSV41_GEMM_MID_MIN=32 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 TEST_M32=0 ./test_kargs
 	DSV41_GEMM_MID_MIN=32 TEST_K4=0 ./test_kargs
+	./test_gemm_tdm
+	./test_gemm_tdm_san
 	./index_test
 	./index_validate
 	./index_resume_test
@@ -44,7 +46,7 @@ index_resume_test: index_resume_test.c index_test.c plan_all.o $(E24A_INC)/dsv41
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ index_resume_test.c plan_all.o $(E24A_INC)/dsv41_e24a_host.c -lm
 
 # the planner and the builders are freestanding: no libc symbols allowed
-plan.o: dsv41_step_plan.c dsv41_step_plan.h
+plan.o: dsv41_step_plan.c dsv41_step_plan.h dsv41_ws_n32k4.h
 	$(CC) $(FREE) -c -o $@ $<
 	sh nm_clean.sh $@
 
@@ -76,5 +78,12 @@ test_plan: test_plan.c plan_all.o
 
 test_kargs: test_kargs.c plan_all.o
 	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ $^
+
+test_gemm_tdm: test_gemm_tdm.c dsv41_ws_n32k4.h plan_all.o
+	$(CC) -O2 -std=c11 -Wall -Wextra -Werror -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) -o $@ test_gemm_tdm.c plan_all.o
+
+test_gemm_tdm_san: test_gemm_tdm.c dsv41_step_plan.c dsv41_kargs.c $(KARGS_DEPS) $(FLASH_OBJS)
+	$(CC) -O1 -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I. -I$(E24A_INC) -I$(MOE_INC) -I$(FLASH_DIR) -I$(E24B_INC) \
+	    -o $@ test_gemm_tdm.c dsv41_step_plan.c dsv41_kargs.c $(FLASH_OBJS)
 
 .PHONY: test

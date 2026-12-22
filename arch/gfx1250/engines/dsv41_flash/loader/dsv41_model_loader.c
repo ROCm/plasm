@@ -17,6 +17,7 @@
 #include "dsv41_consts.h"
 #include "dsv41_weights.h"
 #include "dense_plane_pack.h"
+#include "dsv41_ws_n32k4.h"
 
 /* Prototype from e24b/dsv41_engram_host.c (avoid macro clash with dsv41_consts.h) */
 extern void dsv41_engram_premultiply_gw(const uint16_t *q_w,
@@ -329,6 +330,7 @@ typedef struct LoadCtx {
 
     /* Per-slot handles (ptr + va + bytes) for writing during shard streaming */
     BufHandle w_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][W_COUNT][4];
+    BufHandle ws_e_buf[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][WS_N32K4_WEIGHTS];   /* n32k4 weight scales */
     BufHandle draft_buf[DSV41_MODEL_TP_RANKS][DRAFT_SLOT_COUNT];
     BufHandle engram_tw[DSV41_MODEL_ENGRAM_LAYERS];
     BufHandle engram_ts[DSV41_MODEL_ENGRAM_LAYERS];
@@ -359,6 +361,8 @@ typedef struct LoadCtx {
     size_t   pack_w_cap;
     uint8_t *pack_s_buf;
     size_t   pack_s_cap;
+    uint8_t *pack_e_buf;
+    size_t   pack_e_cap;
 } LoadCtx;
 
 static int ensure_buf(uint8_t **ptr, size_t *cap, size_t need) {
@@ -546,6 +550,13 @@ static int allocate_all_buffers(LoadCtx *ctx) {
                     int rc = alloc_vram_buf(ctx, r, (size_t)sz[j], 0, &ctx->w_buf[r][L][wt][j]);
                     if (rc != 0) return rc;
                     *fields[j] = ctx->w_buf[r][L][wt][j].va;
+                }
+                const int es = ws_n32k4_slot(wt);
+                if (es >= 0 && ((ctx->cfg->ws_n32k4 >> es) & 1)) {   /* 32 bytes per compact scale byte */
+                    int rc = alloc_vram_buf(ctx, r, (size_t)sz[1] * 32U, 0, &ctx->ws_e_buf[r][L][es]);
+                    if (rc != 0) return rc;
+                    m->ws_n32k4[r][L][es] = ctx->ws_e_buf[r][L][es].va;
+                    if (r == 0) m->ws_n32k4_vram_per_rank += sz[1] * 32U;
                 }
                 m->wref_slots_populated++;
             }
@@ -831,6 +842,24 @@ static int stream_engram_host_table(LoadCtx *ctx, int fd, uint64_t data_off,
     return 0;
 }
 
+/* Expand the packed scales in pack_s_buf into the n32k4 copy of (rank, layer, wt), if that copy is loaded.
+ * s_dst_off = offset of this tensor part in the compact buffer. */
+static int write_ws_n32k4(LoadCtx *ctx, int r, int layer, Dsv41Weight wt,
+                          const dsv41_dense_fp8_wmma_info_t *info, uint32_t n, size_t s_dst_off) {
+    const int es = ws_n32k4_slot(wt);
+    if (es < 0 || !((ctx->cfg->ws_n32k4 >> es) & 1)) return 0;
+    const uint32_t kp = (uint32_t)info->k_pad, rows32 = n / 32U;
+    if (n % 32U || kp % 128U || (uint64_t)rows32 * (kp / 32U) != (uint64_t)info->dst_s_bytes) {
+        set_err(ctx->err_buf, ctx->err_cap, "n32k4 scales: unexpected shape N=%u K=%u", n, kp);
+        return -EINVAL;
+    }
+    const size_t bytes = (size_t)info->dst_s_bytes * 32U;
+    int rc = ensure_buf(&ctx->pack_e_buf, &ctx->pack_e_cap, bytes);
+    if (rc != 0) return rc;
+    ws_n32k4_expand(ctx->pack_s_buf, ctx->pack_e_buf, rows32, kp);
+    return vram_write(ctx, r, &ctx->ws_e_buf[r][layer][es], s_dst_off * 32U, ctx->pack_e_buf, bytes);
+}
+
 /* Pack dense FP8 (weight + scale pair) for replicated or TP4 sharded destination */
 static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
                                const dsv41_tensor_plan_t *tp_w,
@@ -899,6 +928,8 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
                 rc = vram_write(ctx, r, &ctx->w_buf[r][layer][wt][1], s_dst_off,
                                 ctx->pack_s_buf, (size_t)info.dst_s_bytes);
                 if (rc != 0) return rc;
+                rc = write_ws_n32k4(ctx, r, layer, wt, &info, n_full, s_dst_off);
+                if (rc != 0) return rc;
             }
         }
         if (also_write_dkv) {
@@ -951,6 +982,8 @@ static int load_dense_fp8_pair(LoadCtx *ctx, int fd, uint64_t data_off,
         if (rc != 0) return rc;
         rc = vram_write(ctx, r, &ctx->w_buf[r][layer][wt][1], s_dst_off,
                         ctx->pack_s_buf, (size_t)info.dst_s_bytes);
+        if (rc != 0) return rc;
+        rc = write_ws_n32k4(ctx, r, layer, wt, &info, n_len, s_dst_off);
         if (rc != 0) return rc;
 
         /* Also populate raw row-major FP8 W_SH8_GU / W_SH8_DN for PL_FUSE_SHARED */
@@ -1627,6 +1660,10 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
         set_err(err_buf, err_cap, "skip_header_verify is only permitted in dry_plan_only mode");
         return -EINVAL;
     }
+    if ((cfg->ws_n32k4 & ~WS_N32K4_MASK) || (cfg->ws_n32k4 && !cfg->plane_gemm)) {
+        set_err(err_buf, err_cap, "cfg.ws_n32k4=%d: want a mask 0..%d, with plane_gemm", cfg->ws_n32k4, WS_N32K4_MASK);
+        return -EINVAL;
+    }
     if (cfg->max_m > 1024u) {
         set_err(err_buf, err_cap, "cfg.max_m=%u exceeds 1024", cfg->max_m);
         return -EINVAL;
@@ -1906,6 +1943,7 @@ int dsv41_model_load(const Dsv41LoadConfig *cfg,
     free(ctx->io_buf_b);
     free(ctx->pack_w_buf);
     free(ctx->pack_s_buf);
+    free(ctx->pack_e_buf);
     free(ctx);
     return 0;
 
@@ -1922,6 +1960,7 @@ fail:
     free(ctx->io_buf_b);
     free(ctx->pack_w_buf);
     free(ctx->pack_s_buf);
+    free(ctx->pack_e_buf);
     free(ctx);
     dsv41_model_free(out);
     return rc;

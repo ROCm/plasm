@@ -107,6 +107,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (g_gemm_big2d && !g_gemm_plane) { *why = "gemm_big2d requires gemm_plane"; return -2; }
     if (dsv41_gemm_m32_enabled() && !g_gemm_plane) { *why = "gemm_m32x64 requires gemm_plane"; return -2; }
     if (dsv41_gemm_k4_enabled() && !g_gemm_plane) { *why = "gemm_k4 requires gemm_plane"; return -2; }
+    if (dsv41_gemm_tdm_mask() && !g_gemm_plane) { *why = "gemm_tdm requires gemm_plane"; return -2; }
     if (g_gemm_m16_inreg && !g_gemm_plane) { *why = "gemm_m16_inreg requires gemm_plane"; return -2; }
     if (g_router_v3 && g_router_big_v2) { *why = "router_v3 and router_big_v2 are mutually exclusive"; return -2; }
     if (g_router_fast != dsv41_router_fast_enabled()) { *why = "router_fast mismatch between planner and engine"; return -2; }
@@ -176,6 +177,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && k == K_GEMM_K4) { *why = "missing k_dsv41_gemm_mxfp8_m32x32_k4.bin"; return -2; }
         if (!b && k == K_GEMM_K8) { *why = "missing k_dsv41_gemm_mxfp8_m16x32_k8.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
+        if (!b && dsv41_kernel_is_tdm(k)) {   /* even with missing blobs allowed: the table names only enabled rows */
+            static char msg[300];
+            snprintf(msg, sizeof msg, "missing %s (DSV41_GEMM_TDM)", name);
+            *why = msg; return -2;
+        }
         if (!b && rt_fast) { *why = k == K_ROUTER_M16 ? "missing k_dsv41_router_fast_m16.bin" : "missing k_dsv41_router_fast.bin"; return -2; }
         if (!b && g_gu_bn96 && !var && k == K_MOE_GU_SH) { *why = "missing k_dsv41_moe_gu_w4a8_sh_k4_tile.bin (M > 16 fallback for BN96)"; return -2; }
         if (!b && dn_deep) { *why = g_dn_deep == 2 ? "missing k_dsv41_moe_dn_w4a8_k640_sh_deep_noinv_tile.bin"
@@ -448,7 +454,8 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
         kind = LP_AR;
     } else {
         if (!((p->kernel >= K_GEMM_M1 && p->kernel <= K_GEMM_M6) ||
-              p->kernel == K_GEMM_K4 || p->kernel == K_GEMM_M32 || p->kernel == K_GEMM_K8) ||
+              p->kernel == K_GEMM_K4 || p->kernel == K_GEMM_M32 || p->kernel == K_GEMM_K8 ||
+              (dsv41_kernel_is_tdm(p->kernel) && dsv41_gemm_tdm[p->kernel - K_GEMM_TDM0].lamport_overlap)) ||
             p->wt != W_WO_B || p->epi != 1 || p->g_n != 5120 || p->g_g != 1 || p->g_kp != 2048 ||
             !p->g_ks || p->n_rd != 2 || p->rd[0] != B_WO_B_X || p->rd[1] != B_COUNTERS ||
             p->n_wr != 2 || p->wr[0] != B_PARTIAL || p->wr[1] != ib) return 0;

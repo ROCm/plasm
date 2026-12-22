@@ -75,6 +75,8 @@ typedef struct {
     const Dsv41DraftInputs *draft; /* required for dsv41_append_draft */
     const struct Dsv41IndexBound *index;
     const Dsv41EngramBind *engram;
+    const uint64_t (*ws_n32k4)[4];        /* [PL_LAYERS + 4][ws_n32k4_slot]: n32k4 weight scales, 0 = not loaded.
+                                             Needed only by the K_GEMM_TDM launches (dsv41_ws_n32k4.h). */
 } Dsv41Bind;
 
 #define KARGS_ALIGN 64u

@@ -24,9 +24,9 @@ BWRAP_CPU_ONLY = bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp -- tas
 
 .PHONY: all test test-real-math nm_check clean
 
-all: libdsv41_model_loader.a test_dsv41_model_loader test_loader_real_math
+all: libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math
 
-dsv41_model_loader.o: dsv41_model_loader.c dsv41_model_loader.h dense_plane_pack.h $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h $(E24B_DIR)/dsv41_engram_abi.h
+dsv41_model_loader.o: dsv41_model_loader.c dsv41_model_loader.h dense_plane_pack.h $(CDE_PLAN)/dsv41_ws_n32k4.h $(CDE_PLAN)/dsv41_step_plan.h $(CDE_PLAN)/dsv41_kargs.h $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h $(E24B_DIR)/dsv41_engram_abi.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 dsv41_weights.o: $(ROOT_AGY)/dsv41_weights.c $(ROOT_AGY)/dsv41_weights.h $(ROOT_AGY)/dsv41_consts.h
@@ -39,10 +39,10 @@ libdsv41_model_loader.a: $(LOADER_OBJS)
 	ar rcs $@ $(LOADER_OBJS)
 
 # Real E3 planner + E3-K kernarg builders + cdx index/draft binders (compiled locally for Test 1 closure)
-plan_step.o: $(CDE_PLAN)/dsv41_step_plan.c
+plan_step.o: $(CDE_PLAN)/dsv41_step_plan.c $(CDE_PLAN)/dsv41_step_plan.h $(CDE_PLAN)/dsv41_kargs.h $(CDE_PLAN)/dsv41_ws_n32k4.h
 	$(CC) $(FREE_FLAGS) -c -o $@ $<
 
-plan_kargs.o: $(CDE_PLAN)/dsv41_kargs.c
+plan_kargs.o: $(CDE_PLAN)/dsv41_kargs.c $(CDE_PLAN)/dsv41_step_plan.h $(CDE_PLAN)/dsv41_kargs.h $(CDE_PLAN)/dsv41_ws_n32k4.h
 	$(CC) $(FREE_FLAGS) -c -o $@ $<
 
 cdx_draft_bind.o: $(CDX_E)/dsv41_draft_bind.c
@@ -63,6 +63,9 @@ dsv41_moe_dispatch.o: $(MOE_DIR)/dsv41_moe_dispatch.c $(MOE_DIR)/dsv41_moe_abi.h
 test_dsv41_model_loader: test_dsv41_model_loader.c libdsv41_model_loader.a $(PLAN_OBJS)
 	$(CC) $(CFLAGS) -o $@ test_dsv41_model_loader.c $(PLAN_OBJS) libdsv41_model_loader.a -lm
 
+test_ws_n32k4: test_ws_n32k4.c libdsv41_model_loader.a
+	$(CC) $(CFLAGS) -o $@ test_ws_n32k4.c libdsv41_model_loader.a -lm
+
 test_loader_real_math: test_loader_real_math.c libdsv41_model_loader.a $(PLAN_OBJS) $(MOE_REF_OBJ)
 	$(CC) $(CFLAGS) -o $@ test_loader_real_math.c $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a -lm
 
@@ -74,8 +77,9 @@ nm_check: dsv41_model_loader.o
 	fi
 	@echo "NM_CLEAN_OK (zero GPU/KFD/HIP/DRM symbols)"
 
-test: nm_check test_dsv41_model_loader
+test: nm_check test_dsv41_model_loader test_ws_n32k4
 	./test_dsv41_model_loader
+	./test_ws_n32k4
 
 test-real-math: nm_check test_loader_real_math
 	@if nm -u test_loader_real_math | grep -iE 'kfd|hip|hsa|rocm|drm|amdgpu|ioctl'; then \
@@ -84,4 +88,4 @@ test-real-math: nm_check test_loader_real_math
 	$(BWRAP_CPU_ONLY) ./test_loader_real_math
 
 clean:
-	rm -f $(LOADER_OBJS) $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a test_dsv41_model_loader test_loader_real_math
+	rm -f $(LOADER_OBJS) $(PLAN_OBJS) $(MOE_REF_OBJ) libdsv41_model_loader.a test_dsv41_model_loader test_ws_n32k4 test_loader_real_math

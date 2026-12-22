@@ -66,7 +66,9 @@ typedef enum {
     K_GEMM_K4,        /* 8-wave 32x32 in-LDS split-K MXFP8 GEMM (M in 65..96 by default, ks=1) */
     K_GEMM_K8,        /* 8-wave 16x32 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, any epilogue) */
     K_GEMM_K16,       /* 8-wave 16x16 in-LDS split-K MXFP8 GEMM (M <= 16, ks=1, EPI_NONE / EPI_PUSH) */
-    K_COUNT
+    K_GEMM_TDM0,      /* n32k4-scale GEMMs: K_GEMM_TDM0 + row of dsv41_gemm_tdm (M in 17..96, ks=1) */
+    K_GEMM_TDM_END = K_GEMM_TDM0 + 8,   /* PL_TDM_ROWS */
+    K_COUNT = K_GEMM_TDM_END
 } Dsv41Kernel;
 
 typedef enum {
@@ -237,6 +239,37 @@ void dsv41_kernels_use_gemm_m16_inreg(int on);
 #define PL_GEMM_K16_LDS     8192u
 void dsv41_kernels_use_gemm_k8_mask(int mask);
 int dsv41_gemm_k8_mask(void);
+/* opt-in (DSV41_GEMM_TDM=mask, needs DSV41_GEMM_PLANE=1): GEMMs of the masked weights that read the n32k4
+ * weight scales (dsv41_ws_n32k4.h). bit0 W_WQKV_A, bit1 W_WQ_B, bit2 W_WO_A, bit3 W_WO_B.
+ * One table row = one blob with its packet shape and M range. To plug a kernel in, edit only its row (or
+ * add a second row for another M range of the same weight). The planner derives the grid
+ *     g_g * (N / n_tile) * ceil(M / m_tile) * cluster  workgroups
+ * and the fused epilogue from the weight: WQKV_A none, WQ_B EPI_QROPE, WO_A EPI_MXFP8, WO_B EPI_PUSH.
+ * The weights with an epilogue need PL_FUSE_EPI; without it, and for M outside every row, the weight keeps
+ * its other builds. An enabled row wins over the M32X64 / K4 builds. */
+#define PL_TDM_ROWS   8
+#define PL_TDM_MIN_M  17u
+#define PL_TDM_MAX_CLUSTER 16u   /* runtime limit of a cluster packet */
+typedef struct {
+    uint8_t     wt;              /* Dsv41Weight, W_NONE = unused row */
+    uint8_t     cluster;         /* workgroups per hardware cluster, 0 / 1 = plain packet, at most PL_TDM_MAX_CLUSTER */
+    uint8_t     lamport_overlap; /* W_WO_B only: 1 = the push may lose the barrier of its consumer
+                                    (DSV41_LAMPORT_OVERLAP); set it once that push is proven. Not with a cluster. */
+    uint16_t    block;           /* threads per workgroup */
+    uint16_t    m_tile, n_tile;  /* rows x outputs of one workgroup, or of one whole cluster */
+    uint16_t    min_m, max_m;    /* inclusive, inside [PL_TDM_MIN_M, PL_MAX_M] */
+    uint32_t    lds;             /* must equal the blob header */
+    const char *blob;
+} Dsv41GemmTdm;
+extern const Dsv41GemmTdm dsv41_gemm_tdm[PL_TDM_ROWS];
+/* 0, or -1 with *why: a row that cannot be planned, or two rows of one weight that overlap in M */
+int dsv41_gemm_tdm_check(const Dsv41GemmTdm *t, const char **why);
+/* 0 = set (mask 0 = off). -1 = bits outside 0..15, a bit without a row, or a bad table: the mask is then 0. */
+int dsv41_kernels_use_gemm_tdm_mask(int mask);
+/* the same with an explicit table, for tests of bad tables only (plans always use dsv41_gemm_tdm) */
+int dsv41_gemm_tdm_apply(const Dsv41GemmTdm *t, int mask);
+int dsv41_gemm_tdm_mask(void);
+static inline int dsv41_kernel_is_tdm(int k) { return k >= K_GEMM_TDM0 && k < K_GEMM_TDM_END; }
 int dsv41_gemm_m16_inreg_enabled(void);
 /* opt-in (DSV41_ROUTER_BIG_V2=1): K_ROUTER M > PL_MAX_M runs k_dsv41_router_big_v2.bin
  * (ceil(M/32) * (E/32) WGs, block 256, LDS 35332). */

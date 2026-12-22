@@ -79,6 +79,8 @@ typedef struct Dsv41LoadConfig {
     int         skip_fused_shared_fp8;  /* 1 => omit raw W_SH8_GU / W_SH8_DN (default 0: load both) */
     int         tile_moe_gu;            /* 1 => repack routed W1/W3 into 16xK128 tiles (DSV41_MOE_GU_TILE=1) */
     int         plane_gemm;             /* 1 selects contiguous 16-byte lane loads for dense GEMM */
+    int         ws_n32k4;               /* mask (bit = ws_n32k4_slot): also load the n32k4 weight scales of these
+                                         * weights (needs plane_gemm); the compact scales stay (default 0) */
     int         tile_moe_dn;            /* 1 => repack routed W2 into 16xK128 tiles (DSV41_MOE_DN_TILE=1) */
     int         skip_header_verify;     /* 1 => skip full dsv41_verify_shard_headers_ex (not recommended) */
 
@@ -99,6 +101,10 @@ typedef struct Dsv41AllocRec {
 typedef struct Dsv41Model {
     /* Per-rank, per-layer weight references: pass model.w[r] directly to Dsv41Bind.w */
     Dsv41WRef          w[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][W_COUNT];
+
+    /* n32k4 weight scales [rank][layer][ws_n32k4_slot], 0 = not loaded: pass ws_n32k4[r] to Dsv41Bind.ws_n32k4 */
+    uint64_t           ws_n32k4[DSV41_MODEL_TP_RANKS][DSV41_MODEL_LAYERS][4];
+    uint64_t           ws_n32k4_vram_per_rank;   /* bytes, included in weight_vram_per_rank */
 
     /* Per-rank DSpark / step-level weights: pass directly into Dsv41DraftInputs.weights */
     Dsv41DraftWeights  draft_weights[DSV41_MODEL_TP_RANKS];

@@ -5,6 +5,7 @@
 #include "dsv41_kargs.h"
 
 #include "dsv41_kargs_abi.h"
+#include "dsv41_ws_n32k4.h"
 #include "dsv41_index_step.h"
 #include "dsv41_engram_abi.h"
 #include "dsv41_seed_head.h"   /* */
@@ -100,6 +101,10 @@ static int build_gemm(const B *c, uint8_t *out) {
     if (l->g_flags & PL_G_PLANAR) { k.ldy = (int)N; k.y_g = (long long)c->a->max_m * N; }   /* [G][max_m][N] */
     else { k.ldy = (int)(G * N); k.y_g = N; }                                  /* [M][G * N] */
     k.kslices = l->g_ks; k.ldx = (int)row;
+    if (dsv41_kernel_is_tdm(l->kernel)) {   /* n32k4 scales: dsv41_kargs_build checked the slot and the address */
+        k.ws = P(c->b->ws_n32k4[l->wl][ws_n32k4_slot(l->wt)]);
+        k.ws_g = (long long)ws_n32k4_group_stride(N, Kp);
+    }
     if (l->epi) {
         k.epi.mode = l->epi;
         k.epi.zero_after = 1;
@@ -411,6 +416,7 @@ static int build_attn(const B *c, uint8_t *out) {
 }
 
 int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
+    if (dsv41_kernel_is_tdm(kernel)) return dsv41_kernels[kernel].blob != 0;
     switch (kernel) {
     case K_ENGRAM_GATE: case K_ENGRAM_GATHER: return b && b->engram;
     case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT:
@@ -470,6 +476,16 @@ int dsv41_kargs_build(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41Bind *
             *why="missing stage weight"; return -1;
         }
         if (l->wt==W_ENG_WKV && l->g_ks!=1) { *why="split Engram cannot write bf16"; return -1; }
+        if (dsv41_kernel_is_tdm(l->kernel)) {
+            const int slot = ws_n32k4_slot(l->wt);
+            if (ks != sizeof(GemmKargs)) { *why = "gemm_tdm launch of a disabled kernel"; return -1; }
+            if (slot < 0 || !l->g_g || !l->g_n || !l->g_kp || l->g_ks != 1) { *why = "GEMM launch without shape or weights"; return -1; }
+            if (l->epi == EPI_PUSH && l->lamport_slot >= PL_LAMPORT_SLOTS) { *why = "push epilogue without a slot"; return -1; }
+            if (!b->ws_n32k4 || !b->ws_n32k4[l->wl][slot]) { *why = "gemm_tdm launch without n32k4 weight scales"; return -1; }
+            build_gemm(&c, dst);
+            if (grid) grid[i] = g;
+            continue;
+        }
         switch (l->kernel) {
         case K_ENGRAM_GATHER: case K_ENGRAM_GATE:
             if (!b->engram) { ++nb; g=0; break; }

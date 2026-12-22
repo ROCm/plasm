@@ -26,6 +26,7 @@
 #include "dsv41_offload.h"
 #include "dsv41_restore_fit.h"
 #include "dsv41_model_loader.h"
+#include "dsv41_ws_n32k4.h"
 #include "dsv41_index_plan.h"
 #include "dsv41_serve.h"
 #ifdef SV_DRY
@@ -431,6 +432,24 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gemm_k8_mask((int)v);
         fprintf(stderr, "server: GEMM M <= 16 mask %lu runs the 8-wave in-LDS split-K blobs (m16x32_k8 / m16x16_k8)\n", v);
     }
+    const char *tdm_env = getenv("DSV41_GEMM_TDM");   /* one mask: loads the n32k4 weight scales and selects the kernels */
+    if (tdm_env && *tdm_env && strcmp(tdm_env, "0")) {
+        char *end = NULL;
+        const unsigned long v = strtoul(tdm_env, &end, 0);
+        if (*end || v == 0 || v > WS_N32K4_MASK) { fprintf(stderr, "server: invalid DSV41_GEMM_TDM (want mask 1..%d)\n", WS_N32K4_MASK); return 2; }
+        if (!plane_on) { fprintf(stderr, "server: DSV41_GEMM_TDM requires DSV41_GEMM_PLANE=1\n"); return 2; }
+        if (dsv41_kernels_use_gemm_tdm_mask((int)v)) {
+            const char *tw = "a selected weight has no table row";
+            (void)dsv41_gemm_tdm_check(dsv41_gemm_tdm, &tw);
+            fprintf(stderr, "server: DSV41_GEMM_TDM=%lu: %s\n", v, tw); return 2;
+        }
+        for (int i = 0; i < PL_TDM_ROWS; ++i) {
+            const Dsv41GemmTdm *t = &dsv41_gemm_tdm[i];
+            if (dsv41_kernels[K_GEMM_TDM0 + i].blob)
+                fprintf(stderr, "server: GEMM weight %d, %u <= M <= %u runs %s (%ux%u, block %u, cluster %u, LDS %u, n32k4 scales)\n",
+                        t->wt, t->min_m, t->max_m, t->blob, t->m_tile, t->n_tile, t->block, t->cluster > 1 ? t->cluster : 1u, t->lds);
+        }
+    }
     const char *dn_tile_env = getenv("DSV41_MOE_DN_TILE");
     const int dn_tile_on = dn_tile_env && !strcmp(dn_tile_env, "1");
     if (dn_tile_on) {
@@ -592,6 +611,7 @@ int main(int argc, char **argv) {
     lc.tile_moe_gu = gu_tile_on;
     lc.tile_moe_dn = dn_tile_on;
     lc.plane_gemm = plane_on;
+    lc.ws_n32k4 = dsv41_gemm_tdm_mask();
 #ifdef SV_DRY
     lc.dry_plan_only = 1;
 #endif
@@ -600,6 +620,15 @@ int main(int argc, char **argv) {
     fprintf(stderr, "server: weights %.2f GB + scratch %.2f GB per rank, Engram host %.2f GB, %u tensors\n",
             model.weight_vram_per_rank[0] / 1e9, model.scratch_vram_per_rank[0] / 1e9, model.total_host_engram_bytes / 1e9,
             model.tensors_loaded ? model.tensors_loaded : model.tensors_verified);
+    if (lc.ws_n32k4) {   /* every GEMM weight of a selected kind must have both scale layouts */
+        static const int kind[WS_N32K4_WEIGHTS] = {W_WQKV_A, W_WQ_B, W_WO_A, W_WO_B};
+        for (int r = 0; r < EN_RANKS; ++r) for (int L = 0; L < (int)DSV41_MODEL_LAYERS; ++L) for (int s = 0; s < WS_N32K4_WEIGHTS; ++s)
+            if (((lc.ws_n32k4 >> s) & 1) && model.w[r][L][kind[s]].b && !model.ws_n32k4[r][L][s]) {
+                fprintf(stderr, "server: n32k4 weight scales missing: rank %d layer %d weight %d\n", r, L, kind[s]); return 1;
+            }
+        fprintf(stderr, "server: n32k4 weight scales (mask %d): %llu bytes per rank\n", lc.ws_n32k4,
+                (unsigned long long)model.ws_n32k4_vram_per_rank);
+    }
     /* ---- KV memory: full pool `pages`, SWA pool the same page ids (the serving core shares them) */
     if (dsv41_kvmem_init(&km, &e, &x, pages, swa_pages, 4 * max_reqs, &why)) { fprintf(stderr, "server: kvmem: %s\n", why); return 1; }
     fprintf(stderr, "server: KV %u full + %u SWA pages (%u per request, %u requests) = %.2f GB per rank\n", pages, swa_pages,
@@ -632,6 +661,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < EN_RANKS; ++r) {
         Dsv41Bind *b = &e.bind[r];
         b->w = (const Dsv41WRef (*)[W_COUNT])model.w[r];
+        b->ws_n32k4 = dsv41_gemm_tdm_mask() ? (const uint64_t (*)[4])model.ws_n32k4[r] : NULL;
         b->ext[B_IDX_SCORE] = model.idx_score_va[r];
         x.d[r].weights = model.draft_weights[r];
         x.g[r] = model.engram_base[r];
