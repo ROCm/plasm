@@ -245,7 +245,7 @@ static int k4_runs(int wt, uint32_t M) {
         (wt == W_WQ_B && M > PL_GEMM_K4_WIDE_WQ_B)) return 0;
     return wt == W_SH_GU || (g_gemm_k4 & bit) != 0;
 }
-static int g_seam_tg1, g_seam_tg2, g_seam_tg16, g_seam_tg8, g_seam_cluster;
+static int g_seam_tg1, g_seam_tg2, g_seam_tg16, g_seam_tg8, g_seam_cluster, g_seam_tg4c, g_seam_wide;
 static uint32_t g_tg1_max = PL_SEAM_TG1_MAX_M;
 static int g_seam_tg1_v2;
 void dsv41_kernels_set_seam_tg1_max(uint32_t m) { g_tg1_max = m; }
@@ -260,7 +260,10 @@ void dsv41_kernels_use_seam_tg1(int on) { g_seam_tg1 = on != 0; }
 void dsv41_kernels_use_seam_tg2(int on) { g_seam_tg2 = on != 0; }
 void dsv41_kernels_use_seam_cluster(int on) { g_seam_cluster = on != 0; }
 int dsv41_kernel_has_tg1(int k) { return k == K_HC_SEAM || k == K_HC_POST || k == K_HC_MIX; }
+void dsv41_kernels_use_seam_tg4c(int on) { g_seam_tg4c = on != 0; }
+static int seam_tg4c(uint32_t M) { return g_seam_tg4c && M > PL_SEAM_TG4C_MIN_M && M <= PL_SEAM_TG4C_MAX_M; }
 static uint32_t seam_tg(uint32_t M) {
+    if (seam_tg4c(M)) return 4;  /* explicit 65..96 cluster range wins over other groups */
     if (g_seam_tg1 && M <= dsv41_seam_tg1_max()) return 1;  /* first: tg1 wins where a tg8 range overlaps it */
     if (g_seam_tg8 && M > g_tg8_min && M <= g_tg8_max) return 8;
     if (g_seam_tg16 && M > PL_SEAM_TG16_MIN_M) return 16;
@@ -274,6 +277,15 @@ int dsv41_launch_tg2(const Dsv41Launch *l) { return dsv41_launch_seam_tg(l) == 2
 int dsv41_launch_tg16(const Dsv41Launch *l) { return dsv41_launch_seam_tg(l) == 16; }
 int dsv41_launch_tg8(const Dsv41Launch *l) { return dsv41_launch_seam_tg(l) == 8; }
 int dsv41_seam_tg8_enabled(void) { return g_seam_tg8; }
+int dsv41_launch_tg4c(const Dsv41Launch *l) { return dsv41_kernel_has_tg1(l->kernel) && seam_tg4c(l->M); }
+int dsv41_seam_tg4c_enabled(void) { return g_seam_tg4c; }
+void dsv41_kernels_use_seam_wide(int on) { g_seam_wide = on != 0; }
+int dsv41_seam_wide_enabled(void) { return g_seam_wide; }
+int dsv41_launch_seam_wide(const Dsv41Launch *l) {
+    if (!g_seam_wide || l->kernel != K_HC_SEAM || l->wt == W_FINAL) return 0;
+    const uint32_t t = seam_tg(l->M);
+    return t == 8 || t == 16 ? (int)t : 0;
+}
 
 static int g_kv4;
 void dsv41_kernels_use_kv4(int on) { g_kv4 = on != 0; }
@@ -438,8 +450,8 @@ static Dsv41Launch *emit(Ctx *c, int k, uint32_t wgs, const uint8_t *rd, int nr,
     l->wt = W_NONE;
     l->epi = 0;
     l->g_flags = 0; l->wt2 = 0;
-    /* every TG 1 seam-family launch (seam, Engram post / mix) runs the cluster blob: 10 chunks per cluster */
-    l->cluster = (uint16_t)(g_seam_cluster && dsv41_kernel_has_tg1(k) && seam_tg(c->M) == 1 ? 10 : 0);
+    /* every TG 1 seam-family launch (seam, Engram post / mix) runs the cluster blob: 10 chunks per cluster; tg4c always */
+    l->cluster = (uint16_t)(dsv41_kernel_has_tg1(k) && ((g_seam_cluster && seam_tg(c->M) == 1) || seam_tg4c(c->M)) ? 10 : 0);
     l->wl = c->layer;
     l->g_n = l->g_kp = 0;
     l->g_g = l->g_ks = 0;
@@ -1038,6 +1050,13 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (l->n_rd != 1 || l->n_wr != (woa ? 3 : 2) || l->wr[l->n_wr - 1] != B_GEMM_PART) { *why = "gemm_c8 must declare its partial buffer"; return (int)i + 1; }
             if (a && a->size[B_GEMM_PART] < (uint64_t)tiles * PL_GEMM_C8_PART) { *why = "gemm_c8 partial buffer too small"; return (int)i + 1; }
         } else {
+            if (dsv41_launch_tg4c(l) && (l->cluster != 10 || l->block != 256 || l->grid_wgs != 10u*((l->M+3)/4))) {
+                *why = "seam tg4c requires ten 256-thread workgroups per four tokens"; return (int)i + 1;
+            }
+            if (dsv41_launch_seam_wide(l) && (l->cluster || l->block != 256 || l->grid_wgs != 10u*dsv41_seam_groups(l->M) ||
+                l->n_wr != 7 || (l->wt != W_HC_ATTN && l->wt != W_HC_FFN))) {
+                *why = "seam wide needs the tg8 or tg16 grid and full mixes"; return (int)i + 1;
+            }
             if (l->cluster > 1 && !dsv41_kernel_has_tg1(l->kernel) && !dsv41_kernel_is_tdm(l->kernel)) { *why = "cluster packet for a kernel without a cluster build"; return (int)i + 1; }
             for (int j = 0; j < l->n_rd + l->n_wr; ++j)
                 if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_GEMM_PART) { *why = "gemm_c8 partial buffer used by another kernel"; return (int)i + 1; }

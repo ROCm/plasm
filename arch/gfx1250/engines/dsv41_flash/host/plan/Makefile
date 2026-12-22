@@ -25,6 +25,8 @@ test: test_plan test_kargs test_gemm_tdm test_gemm_tdm_san test_gemm_tdm5 test_g
 	DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1=1 DSV41_SEAM_TG2=1 DSV41_SEAM_TG16=1 ./test_kargs
+	DSV41_SEAM_TG1=1 DSV41_SEAM_TG8=1 DSV41_SEAM_TG4C=1 ./test_kargs
+	DSV41_SEAM_TG1=1 DSV41_SEAM_TG8=1 DSV41_SEAM_TG16=1 DSV41_SEAM_WIDE=1 ./test_kargs
 	DSV41_SEAM_TG1_MAX=64 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_SEAM_TG1_V2=1 DSV41_SEAM_TG1_MAX=96 DSV41_SEAM_TG2=1 ./test_kargs
 	DSV41_KV4=1 ./test_kargs

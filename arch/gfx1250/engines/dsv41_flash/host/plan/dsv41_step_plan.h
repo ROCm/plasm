@@ -409,6 +409,23 @@ int dsv41_launch_tg16(const Dsv41Launch *l);
 void dsv41_kernels_use_seam_tg8(int on, uint32_t min_m, uint32_t max_m);
 int dsv41_launch_tg8(const Dsv41Launch *l);
 int dsv41_seam_tg8_enabled(void);
+/* opt-in (DSV41_SEAM_TG4C=1, needs DSV41_SEAM_PUSH=1 and the cluster-packet runtime): seam launches with
+ * PL_SEAM_TG4C_MIN_M < M <= PL_SEAM_TG4C_MAX_M run "<stem>_tg4c_push.bin" (HC_C4): 4-token groups, each group one
+ * hardware cluster of 10 workgroups (grid ceil(M/4) x 10, no counters, LDS PL_SEAM_TG4C_LDS; same kernargs; outputs
+ * bit-identical to the tg8 build). The range wins over tg8. */
+#define PL_SEAM_TG4C_MIN_M 64u
+#define PL_SEAM_TG4C_MAX_M 96u
+#define PL_SEAM_TG4C_LDS   29076u
+void dsv41_kernels_use_seam_tg4c(int on);
+int dsv41_launch_tg4c(const Dsv41Launch *l);
+int dsv41_seam_tg4c_enabled(void);
+/* opt-in (DSV41_SEAM_WIDE=1, needs DSV41_SEAM_PUSH=1): the ordinary seam launches (four Lamport sources, stream, mixes and
+ * norm: every K_HC_SEAM but the final one) of the tg8 / tg16 ranges run "<stem>_tg8w_push.bin" / "<stem>_tg16w_push.bin",
+ * builds of the same source without the other call shapes (code below 32,640 bytes, the launch prefetch). Same grid, LDS,
+ * kernargs and outputs. The final seam and the Engram launches keep the tg8 / tg16 blobs. Returns 8, 16 or 0. */
+void dsv41_kernels_use_seam_wide(int on);
+int dsv41_launch_seam_wide(const Dsv41Launch *l);
+int dsv41_seam_wide_enabled(void);
 /* opt-in (DSV41_KV4=1): the compressed pools of owners 2, 8, 14, 20 hold packed FP4
  * rows (PL_KV4_ROW B E2M1 + PL_KV4_SC B E4M3, one per 16 channels) instead of MXFP8 (512 + 16). Attention of the
  * compressed ratio layers (2..39) and CSA2 (the writer) run "<stem>_kv4.bin" with the same kernargs, strides from

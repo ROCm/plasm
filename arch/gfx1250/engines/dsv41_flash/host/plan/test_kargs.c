@@ -249,6 +249,7 @@ static void verify(const Dsv41Launch *l, const uint8_t *k) {
         chk(l, s->xq, M * 5120, "xq", -1); chk(l, s->xs, M * 160, "xs", -1); chk(l, s->xn, M * 10240, "xn", -1);
         chk(l, s->lamport_err, 4, "lamport_err", -1);
         (void)first;
+        if (dsv41_launch_seam_wide(l)) { checks++; if (!s->S || !s->fn || !s->norm_w || s->n_src != 4 || s->src_kind != 1) bad("wide blob: not an ordinary seam", "fn"); }
         break;
     }
     case K_HC_POST: {
@@ -558,6 +559,8 @@ int main(void) {
     if (getenv("DSV41_KV4")) { dsv41_kernels_use_kv4(1); printf("kv4 on\n"); }
     if (getenv("DSV41_WQB_IN")) { dsv41_kernels_use_gemm_k8_mask(31); dsv41_kernels_use_wqb_in(1); printf("wqb_in on\n"); }
     if (getenv("DSV41_SEAM_TG16")) { dsv41_kernels_use_seam_tg16(1); printf("seam tg16 on\n"); }
+    if (getenv("DSV41_SEAM_WIDE")) { dsv41_kernels_use_seam_wide(1); printf("seam wide on\n"); }
+    if (getenv("DSV41_SEAM_TG4C")) { dsv41_kernels_use_seam_tg4c(1); printf("seam tg4c on\n"); }
     if (getenv("DSV41_SEAM_TG8")) { dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M); printf("seam tg8 on\n"); }
     /* DSV41_GEMM_MID_MIN=n: the M32X64 / K4 GEMM builds (masks TEST_M32 / TEST_K4, default all) for n < M <= 96
      * (M sweep only, no mutations) */

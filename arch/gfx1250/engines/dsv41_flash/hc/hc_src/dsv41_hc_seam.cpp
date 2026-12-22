@@ -644,6 +644,9 @@ DEV void phase3_par(const Dsv41HcSeamArgs& a, int g, int tid, Shared& sh) {
     }
     const float rms = 1.f / sqrtf(xsq * (1.f / HC_DIM) + a.norm_eps);
     if (j == 0) sh.rms[tt] = rms;
+#if defined(HC_TIME_VARIANT) && HC_TIME_VARIANT == 5
+    asm volatile("" : : "v"(rms));
+#endif
     if (!a.fn) return;
     const float rs = 1.f / sqrtf(ssq * (1.f / HC_FLAT) + a.norm_eps);
     float* out = a.coef_out + (long long)t * HC_MIX;
@@ -657,7 +660,10 @@ DEV void phase3_par(const Dsv41HcSeamArgs& a, int g, int tid, Shared& sh) {
     const float mx = fmaxf(fmaxf(p3_quad<0>(x), p3_quad<1>(x)), fmaxf(p3_quad<2>(x), p3_quad<3>(x)));
     const float e = expf(x - mx);
     float cm = e * inv_pos(p3_rowsum(e)) + eps;
-    for (int it = 0; it < a.sinkhorn_iters; ++it) {
+#ifndef HC_TIME_VARIANT
+#define HC_TIME_VARIANT 0
+#endif
+    for (int it = 0; it < (HC_TIME_VARIANT == 7 ? 0 : a.sinkhorn_iters); ++it) {
         if (it > 0) cm = cm * inv_pos(p3_rowsum(cm) + eps);
         cm = cm * inv_pos(p3_colsum(cm) + eps);
     }
@@ -752,7 +758,9 @@ DEV void phase4(const Dsv41HcSeamArgs& a, int g, int tid, Shared& sh) {
 
 
 #if HC_BIG
+#if !defined(HC_C4) || !HC_C4
 static_assert((HC_TG == 16 || HC_TG == 8) && HC_PUSH, "big build: 16 (or 8) tokens per group, v10 push tail");
+#endif
 static_assert(HC_TG * 26 <= 2 * HC_THREADS, "two chunk values per thread");
 // Lamport receive of 4 tokens t0..t0+3 (the v9 receive with a token base): every load first, then
 // poll only the empty words (bounded: 2^20 rounds, then lamport_err), then re-arm.
@@ -1004,7 +1012,7 @@ DEV void phase1_big(const Dsv41HcSeamArgs& a, int g, int ch, int tid, Shared& sh
 #define HC_P1WIDE 0
 #endif
 #if HC_P1WIDE
-#if HC_P2PASS || HC_P1PRE || !HC_BIG || (HC_TG != 16 && HC_TG != 8)
+#if HC_P2PASS || HC_P1PRE || !HC_BIG || (HC_TG != 16 && HC_TG != 8 && !(defined(HC_C4) && HC_C4))
 #error "HC_P1WIDE: on top of v2c / v2e (TG 16 or 8, no P1PRE / P2PASS)"
 #endif
 struct W4 { uint32_t x[4]; };
@@ -1033,9 +1041,15 @@ DEV bool w4_empty(const W4& v) {
     for (int i = 0; i < 4; ++i) e |= (v.x[i] & 0xffffu) == 0x8000u || (v.x[i] >> 16) == 0x8000u;
     return e;
 }
+// HC_WIDEPRE (HC_WIDE builds): all phase 1 loads of the workgroup's tokens go out before the first wait
+#ifndef HC_WIDEPRE
+#define HC_WIDEPRE 0
+#endif
 // the lane's 8 Lamport columns of token t from every source: load all, poll the empty ones (bounded), re-arm
-DEV void lamport_take_w(const Dsv41HcSeamArgs& a, int t, int d0, W4 (&lw)[HC_MAX_SRC]) {
+// (have: the caller issued the first load of every source already; the poll below reloads the empty ones as before)
+DEV void lamport_take_w(const Dsv41HcSeamArgs& a, int t, int d0, W4 (&lw)[HC_MAX_SRC], bool have = false) {
 #ifdef HC_CPU
+    (void)have;
     for (int s = 0; s < HC_MAX_SRC; ++s) {
         if (s >= a.n_src) break;
         uint32_t* p = (uint32_t*)a.src[s] + (((long long)t * a.src_ld + d0) >> 1);
@@ -1045,11 +1059,14 @@ DEV void lamport_take_w(const Dsv41HcSeamArgs& a, int t, int d0, W4 (&lw)[HC_MAX
     const uint32_t off = (uint32_t)(((long long)t * a.src_ld + d0) * 2);   // bytes; a slot buffer is < 2 GB
 #pragma unroll
     for (int s = 0; s < HC_MAX_SRC; ++s) {
-        if (s >= a.n_src) break;
+        if (have || s >= a.n_src) break;
         lw[s] = w4_ld_sys(a.src[s], off);
     }
     for (uint32_t n = 0;; ++n) {
         bool pending = false;
+#if HC_WIDEPRE && !defined(HC_CPU)
+        asm volatile("" : : : "memory");                  // the reload below must not be taken for the first load again
+#endif
 #pragma unroll
         for (int s = 0; s < HC_MAX_SRC; ++s) {
             if (s >= a.n_src) break;
@@ -1080,7 +1097,23 @@ DEV void phase1_wide(const Dsv41HcSeamArgs& a, int g, int ch, int tid, Shared& s
     const int tid0 = col0 >> 1;
     const bool ident = (a.src_kind & HC_SRC_IDENTITY) != 0;
     const bool lam = (a.src_kind & HC_SRC_LAMPORT) && !ident;
+#if HC_WIDEPRE
+    // a dead token (t >= M) reads the last live token's words instead: a harmless read, no branch, values unused
+    W4 lwp[HC_TG / 4][HC_MAX_SRC], rwp[HC_TG / 4][HC_MULT];
+#pragma unroll
+    for (int it = 0; it < HC_TG / 4; ++it) {
+        const int t0 = g * HC_TG + it * 4 + ts, t = t0 < a.M ? t0 : a.M - 1;
+#pragma unroll
+        for (int j = 0; j < HC_MULT; ++j) rwp[it][j] = w4_ld(a.R + ((long long)t * HC_MULT + j) * HC_DIM + d0);
+#ifndef HC_CPU
+#pragma unroll
+        for (int s = 0; s < HC_MAX_SRC; ++s) lwp[it][s] = w4_ld_sys(a.src[s], (uint32_t)(((long long)t * a.src_ld + d0) * 2));
+#endif
+    }
+#pragma unroll
+#else
 #pragma unroll 1
+#endif
     for (int it = 0; it < HC_TG / 4; ++it) {
         const int tt = it * 4 + ts, t = g * HC_TG + tt;
         if (t >= a.M) {
@@ -1090,9 +1123,14 @@ DEV void phase1_wide(const Dsv41HcSeamArgs& a, int g, int ch, int tid, Shared& s
             continue;
         }
         const float* c = a.coef_in + (long long)t * HC_MIX;
+#if HC_WIDEPRE
+        W4 (&lw)[HC_MAX_SRC] = lwp[it], (&rw)[HC_MULT] = rwp[it];
+        lamport_take_w(a, t, d0, lw, true);
+#else
         W4 lw[HC_MAX_SRC], rw[HC_MULT];
         for (int j = 0; j < HC_MULT; ++j) rw[j] = w4_ld(a.R + ((long long)t * HC_MULT + j) * HC_DIM + d0);
         if (lam) lamport_take_w(a, t, d0, lw);
+#endif
         float fs[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};   // f32 partials: column sums in source order
         if (!lam && !ident) {                             // 2 x 16 bytes per source
             for (int s = 0; s < a.n_src; ++s) {
@@ -1387,6 +1425,488 @@ DEV void split4_phase4(const Dsv41HcSeamArgs& a, int g, int ch, int tid, const S
     }
 }
 #endif   // HC_SPLIT4
+// HC_C4: 4 tokens per 10-workgroup hardware cluster (grid ceil(M / 4) x 10 workgroups, cluster size HC_NCH), for
+// M 65..96. Every output is bit-identical to the TG 8 / TG 16 builds: same chunk, wave and WMMA K order, and a WMMA
+// row (= token) does not depend on the other rows.
+//   - A wave pair owns one token of the group from the first load to the last store: waves 2 i, 2 i + 1 = token i, a
+//     lane = 8 columns (the phase1_wide layout). Only the mixes product crosses tokens (S tile in LDS).
+//   - All loads of phase 1 are issued before the first wait; HC_C4_PRE of the 16 fn steps are in flight from then on.
+//   - Every chunk publishes its partials in its part slots, cluster barrier, every wave reads its token's words and
+//     computes the rms itself, cluster barrier (all reads done), re-arm, phase 4 on the wave's own columns. No wave
+//     waits for the Sinkhorn: it runs last, on one half wave per token of the tail chunk.
+//   - Receive (words, sentinel, scopes, poll bound, error flag, re-arm) as lamport_take_w.
+#ifndef HC_C4
+#define HC_C4 0
+#endif
+#if HC_C4
+static_assert(HC_TG == 4 && HC_BIG && HC_PUSH && HC_P1WIDE && HC_P3PAR && !HC_MXALIAS && !HC_SPLIT4 && !HC_P2PASS,
+              "HC_C4: TG 4 big push build of its own");
+#ifndef HC_C4_PRE
+#define HC_C4_PRE 8                                         // fn steps (of 16) in flight, 16 VGPRs each
+#endif
+#ifndef HC_C4_PRE_GEN
+#define HC_C4_PRE_GEN 2                                     // the same for the general flow
+#endif
+static_assert(HC_C4_PRE >= HC_C4_PRE_GEN && HC_C4_PRE_GEN >= 1 && HC_C4_PRE <= 16, "fn ring");
+struct C4F4 { float x[4]; };
+struct C4Fn { C4F4 x0, x1, y0, y1; };                       // one K step of 16: mix r (x), mix 16 + r % 8 (y)
+struct C4Regs { W4 nw, xbw; };
+struct C4Take { float ssq, xsq, sA, sB, base0, base1, scale[3]; };
+#ifdef HC_CPU
+#define C4_ORDER() ((void)0)
+#define C4_SCHED() ((void)0)
+DEV float c4_first(float v) { return v; }                   // the value is the same in all lanes of the wave
+#ifdef HC_TEST_POLL
+DEV void c4_err(const Dsv41HcSeamArgs& a) { if (a.lamport_err) __hip_atomic_store(a.lamport_err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+#endif
+DEV W4 c4_ld4(const void* p) { return w4_ld(p); }
+DEV C4F4 c4_ldf4(const float* p) { C4F4 v; __builtin_memcpy(&v, p, 16); return v; }
+DEV float c4_ldf(const float* p) { return *p; }
+DEV void c4_st4(void* p, const W4& v) { w4_st(p, v); }
+DEV void c4_st2(void* p, uint32_t v0, uint32_t v1) { const uint32_t v[2] = {v0, v1}; __builtin_memcpy(p, v, 8); }
+DEV void c4_st1b(uint8_t* p, uint8_t v) { *p = v; }
+DEV void c4_stf(float* p, float v) { *p = v; }
+#ifdef HC_TEST_POLL
+DEV W4 c4_lam_ld(const void* b, uint32_t off) { W4 v; for (int i = 0; i < 4; ++i) v.x[i] = lam_ld((uint32_t*)((char*)const_cast<void*>(b) + off) + i); return v; }
+DEV void c4_lam_arm(void* b, uint32_t off) { for (int i = 0; i < 4; ++i) __hip_atomic_store((uint32_t*)((char*)b + off) + i, HC_LAMPORT_EMPTY, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+#else
+DEV W4 c4_lam_ld(const void* b, uint32_t off) { return w4_ld((const char*)b + off); }
+DEV void c4_lam_arm(void* b, uint32_t off) { const W4 e = {{HC_LAMPORT_EMPTY, HC_LAMPORT_EMPTY, HC_LAMPORT_EMPTY, HC_LAMPORT_EMPTY}}; w4_st((char*)b + off, e); }
+#endif
+#else
+#define C4_G __attribute__((address_space(1)))
+// C4_ORDER: no load or store moves across it, in the compiler and in the scheduler. Required inside the poll loop: the
+// buffer load intrinsic is not volatile, so without it the compiler may take the reload for the first load again and
+// drop the loop. C4_SCHED: scheduling fence only (register pressure).
+#define C4_ORDER() asm volatile("" : : : "memory")
+#define C4_SCHED() __builtin_amdgcn_sched_barrier(0)
+DEV float c4_first(float v) { return __builtin_bit_cast(float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(uint32_t, v))); }
+DEV void c4_err(const Dsv41HcSeamArgs& a) { if (a.lamport_err) __hip_atomic_store((C4_G uint32_t*)a.lamport_err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM); }
+typedef float c4_v4f __attribute__((ext_vector_type(4)));
+typedef uint32_t c4_v2u __attribute__((ext_vector_type(2)));
+DEV W4 c4_ld4(const void* p) { const hc_w4v v = *(const C4_G hc_w4v*)p; W4 r = {{v[0], v[1], v[2], v[3]}}; return r; }
+DEV C4F4 c4_ldf4(const float* p) { const c4_v4f v = *(const C4_G c4_v4f*)p; C4F4 r = {{v[0], v[1], v[2], v[3]}}; return r; }
+DEV float c4_ldf(const float* p) { return *(const C4_G float*)p; }
+DEV void c4_st4(void* p, const W4& v) { *(C4_G hc_w4v*)p = hc_w4v{v.x[0], v.x[1], v.x[2], v.x[3]}; }
+DEV void c4_st2(void* p, uint32_t v0, uint32_t v1) { *(C4_G c4_v2u*)p = c4_v2u{v0, v1}; }
+DEV void c4_st1b(uint8_t* p, uint8_t v) { *(C4_G uint8_t*)p = v; }
+DEV void c4_stf(float* p, float v) { *(C4_G float*)p = v; }
+DEV W4 c4_lam_ld(const void* b, uint32_t off) { return w4_ld_sys(b, off); }
+DEV void c4_lam_arm(void* b, uint32_t off) { const W4 e = {{HC_LAMPORT_EMPTY, HC_LAMPORT_EMPTY, HC_LAMPORT_EMPTY, HC_LAMPORT_EMPTY}}; w4_st_sys(b, off, e); }
+#endif
+DEV bool c4_parts(const Dsv41HcSeamArgs& a) { return a.fn || a.norm_w; }     // dispatch-uniform; false: Engram post
+// The decode seam (4 Lamport sources, S, mixes, norm): its flow is compiled with these facts as constants (C = true),
+// so no branch splits the first burst of loads. Every other call (first / final seam, Engram post / mix, f32 sources)
+// takes the same code with run-time tests (C = false). Dispatch-uniform.
+DEV bool c4_common(const Dsv41HcSeamArgs& a) {
+    return a.n_src == 4 && (a.src_kind & HC_SRC_LAMPORT) && !(a.src_kind & HC_SRC_IDENTITY) && a.S && a.fn && a.norm_w;
+}
+
+// fn step q of the wave: stream w / 2, columns (w % 2) * 256 + q * 16 .. + 16 of the chunk (as mixes_wave)
+DEV void c4_fn_ld(const Dsv41HcSeamArgs& a, int ch, int w, int lane, int q, C4Fn& f) {
+    const int r = lane & 15, h = lane >> 4;
+    const long long col = (long long)(w >> 1) * HC_DIM + ch * HC_CHUNK + (w & 1) * 256 + 8 * h;
+    const float* p0 = a.fn + (long long)r * HC_FLAT + col;
+    const float* p1 = a.fn + (long long)(16 + (r & 7)) * HC_FLAT + col;
+    f.x0 = c4_ldf4(p0 + q * 16); f.x1 = c4_ldf4(p0 + q * 16 + 4);
+    f.y0 = c4_ldf4(p1 + q * 16); f.y1 = c4_ldf4(p1 + q * 16 + 4);   // lanes r >= 8 repeat mixes 16..23 (not stored)
+}
+
+// the four Lamport words of every source (n_src == 4): first round before, poll and re-arm after the other loads
+DEV void c4_lam_issue(const Dsv41HcSeamArgs& a, uint32_t off, W4 (&lw)[4]) {
+#pragma unroll
+    for (int s = 0; s < 4; ++s) lw[s] = c4_lam_ld(a.src[s], off);
+}
+DEV void c4_lam_finish(const Dsv41HcSeamArgs& a, uint32_t off, W4 (&lw)[4]) {
+    for (uint32_t n = 0;; ++n) {
+        bool pending = false;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) pending |= w4_empty(lw[s]);
+        if (!pending) break;
+#if defined(HC_CPU) && !defined(HC_TEST_POLL)
+        lamport_unfilled = 1;                               // the GPU would keep polling
+        if (a.lamport_err) *a.lamport_err = 1;
+        break;
+#else
+        if (n == (1u << 20)) {
+            c4_err(a);
+            break;
+        }
+        C4_ORDER();                                         // a new read, never the value of the round before
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+            if (w4_empty(lw[s])) lw[s] = c4_lam_ld(a.src[s], off);
+#endif
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) c4_lam_arm((void*)a.src[s], off);
+}
+
+// one source: load, poll (bound 2^20 per source), re-arm
+DEV W4 c4_lam_take1(const Dsv41HcSeamArgs& a, int s, uint32_t off) {
+    W4 v = c4_lam_ld(a.src[s], off);
+    for (uint32_t n = 0; w4_empty(v); ++n) {
+#if defined(HC_CPU) && !defined(HC_TEST_POLL)
+        lamport_unfilled = 1;
+        if (a.lamport_err) *a.lamport_err = 1;
+        break;
+#else
+        if (n == (1u << 20)) {
+            c4_err(a);
+            break;
+        }
+        C4_ORDER();
+        v = c4_lam_ld(a.src[s], off);
+#endif
+    }
+    c4_lam_arm((void*)a.src[s], off);
+    return v;
+}
+
+// Phase 1 of the wave's token: S and xB (the phase1_wide arithmetic), S tile and ssq / xsq rows in LDS.
+// A wave without a token (the last group of M % 4 != 0) loads row M - 1 instead, so that no branch splits the loads;
+// it never polls, re-arms or stores (the inbox load has no side effect).
+template <bool C, int P> DEV void c4_phase1(const Dsv41HcSeamArgs& a, int g, int ch, int tid, C4Regs& q, C4Fn (&ring)[P], Shared& sh) {
+    const int w = tid >> 5, lane = tid & 31, tt = w >> 1, tw = g * HC_TG + tt;
+    const bool live = tw < a.M;                             // uniform per wave
+    const int t = live ? tw : a.M - 1;
+    const int col0 = (w & 1) * 256 + lane * 8, d0 = ch * HC_CHUNK + col0, tid0 = col0 >> 1;
+    const bool ident = !C && (a.src_kind & HC_SRC_IDENTITY) != 0, lam = C || ((a.src_kind & HC_SRC_LAMPORT) && !ident);
+    const bool lam4 = C || (lam && a.n_src == 4), norm = C || a.norm_w, fn = C || a.fn;
+    const uint32_t off = (uint32_t)(((long long)t * a.src_ld + d0) * 2);
+    W4 rw[HC_MULT], lw[4]; C4F4 c[HC_MIX / 4];
+    const uint16_t* R = a.R + (long long)t * HC_MULT * HC_DIM + d0;
+#pragma unroll
+    for (int j = 0; j < HC_MULT; ++j) rw[j] = c4_ld4(R + j * HC_DIM);
+    const float* ci = a.coef_in + (long long)t * HC_MIX;
+#pragma unroll
+    for (int i = 0; i < HC_MIX / 4; ++i) c[i] = c4_ldf4(ci + 4 * i);
+    if (norm) q.nw = c4_ld4(a.norm_w + d0);
+    if (lam4) c4_lam_issue(a, off, lw);
+    C4_ORDER();                                             // the words S needs go first
+    if (fn) {                                               // all 8 waves: a wave's product covers all 4 tokens
+#pragma unroll
+        for (int i = 0; i < P; ++i) c4_fn_ld(a, ch, w, lane, i, ring[i]);
+    }
+    C4_ORDER();                                             // all of them before the first wait
+    if (!live) {
+        const W4 z = {{0u, 0u, 0u, 0u}};
+#pragma unroll
+        for (int k = 0; k < HC_MULT; ++k) w4_st(&sh.st[tt][k * HC_CHUNK + col0], z);
+#pragma unroll
+        for (int p = 0; p < 4; ++p) { HC_ROW(sh, tid0 + p)[2 * tt] = 0.f; HC_ROW(sh, tid0 + p)[2 * tt + 1] = 0.f; }
+        return;
+    }
+    float fs[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};       // column sums in source order
+    if (lam4) {
+        c4_lam_finish(a, off, lw);
+#pragma unroll
+        for (int s = 0; s < 4; ++s)
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                fs[2 * p] += bf2f((uint16_t)(lw[s].x[p] & 0xffffu));
+                fs[2 * p + 1] += bf2f((uint16_t)(lw[s].x[p] >> 16));
+            }
+    } else if (lam) {                                       // other source counts (not used by the planner): one source at a time
+        for (int s = 0; s < a.n_src; ++s) {
+            const W4 v = c4_lam_take1(a, s, off);
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                fs[2 * p] += bf2f((uint16_t)(v.x[p] & 0xffffu));
+                fs[2 * p + 1] += bf2f((uint16_t)(v.x[p] >> 16));
+            }
+        }
+    } else if (!ident) {
+        for (int s = 0; s < a.n_src; ++s) {
+            const float* v = a.src[s] + (long long)t * a.src_ld + d0;
+            const C4F4 u0 = c4_ldf4(v), u1 = c4_ldf4(v + 4);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { fs[e] += u0.x[e]; fs[4 + e] += u1.x[e]; }
+        }
+    }
+    float cs[HC_MIX];                                       // uniform per wave: scalar registers
+#pragma unroll
+    for (int i = 0; i < HC_MIX; ++i) cs[i] = c4_first(c[i >> 2].x[i & 3]);
+    W4 sw[HC_MULT];
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        C4_SCHED();
+        const float o[2] = {bfr(fs[2 * p]), bfr(fs[2 * p + 1])};
+        float r[HC_MULT][2], sv2[HC_MULT][2], ssq = 0.f;
+#pragma unroll
+        for (int j = 0; j < HC_MULT; ++j)
+#pragma unroll
+            for (int dd = 0; dd < 2; ++dd) r[j][dd] = bf2f((uint16_t)(rw[j].x[p] >> (16 * dd)));
+#pragma unroll
+        for (int k = 0; k < HC_MULT; ++k) {
+            uint16_t sb[2];
+#pragma unroll
+            for (int dd = 0; dd < 2; ++dd) {
+                float sv = r[k][dd];
+                if (!ident) {
+                    float mix = cs[8 + 0 * 4 + k] * r[0][dd];
+                    mix += cs[8 + 1 * 4 + k] * r[1][dd];
+                    mix += cs[8 + 2 * 4 + k] * r[2][dd];
+                    mix += cs[8 + 3 * 4 + k] * r[3][dd];
+                    sv = bfr(cs[4 + k] * o[dd] + mix);
+                }
+                sv2[k][dd] = sv;
+                sb[dd] = f2bf(sv);
+                ssq += sv * sv;
+            }
+            sw[k].x[p] = (uint32_t)sb[0] | ((uint32_t)sb[1] << 16);
+        }
+        float xsq = 0.f;
+        if (norm) {
+            uint16_t xb2[2];
+#pragma unroll
+            for (int dd = 0; dd < 2; ++dd) {
+                float x = cs[0] * sv2[0][dd];
+                x += cs[1] * sv2[1][dd];
+                x += cs[2] * sv2[2][dd];
+                x += cs[3] * sv2[3][dd];
+                xb2[dd] = f2bf(x);
+                xsq += bf2f(xb2[dd]) * bf2f(xb2[dd]);
+            }
+            q.xbw.x[p] = (uint32_t)xb2[0] | ((uint32_t)xb2[1] << 16);
+        }
+        HC_ROW(sh, tid0 + p)[2 * tt] = ssq;
+        HC_ROW(sh, tid0 + p)[2 * tt + 1] = xsq;
+    }
+#pragma unroll
+    for (int k = 0; k < HC_MULT; ++k) w4_st(&sh.st[tt][k * HC_CHUNK + col0], sw[k]);
+    if (C || a.S) {
+        uint16_t* S = a.S + (long long)t * HC_MULT * HC_DIM + d0;
+#pragma unroll
+        for (int k = 0; k < HC_MULT; ++k) c4_st4(S + k * HC_DIM, sw[k]);
+    }
+    if (norm) c4_st4(a.xb + (long long)t * HC_DIM + d0, q.xbw);
+}
+
+// The mixes_wave product (same operands, same step order) with the fn steps of the ring; lanes of half 0 store the
+// sums of tokens 0..3. Rows 4..15 of the A operand repeat rows 0..3 and are dropped.
+#ifdef HC_CPU
+// one wmma_f32_16x16x4 on lane arrays: D[lane n + 16 h][v] is row 8 h + v, column n; K = (half, element)
+static void c4_wmma(const float (*A)[2], const float (*B)[2], float (*D)[8]) {
+    for (int m = 0; m < 16; ++m)
+        for (int n = 0; n < 16; ++n) {
+            float s = 0.f;
+            for (int h = 0; h < 2; ++h) for (int e = 0; e < 2; ++e) s += A[m + 16 * h][e] * B[n + 16 * h][e];
+            D[n + 16 * (m >> 3)][m & 7] += s;
+        }
+}
+template <int P> static void c4_mixes_cpu(const Dsv41HcSeamArgs& a, int ch, int w, C4Fn (*ring)[P], Shared& sh) {
+    float c0[32][8] = {}, c1[32][8] = {};
+    for (int q = 0; q < 16; ++q) {
+        for (int j = 0; j < 4; ++j) {
+            float A[32][2], B0[32][2], B1[32][2];
+            for (int lane = 0; lane < 32; ++lane) {
+                const uint16_t* sa = &sh.st[(lane & 15) % HC_TG][(w >> 1) * HC_CHUNK + (w & 1) * 256 + 8 * (lane >> 4)];
+                const W4 av = w4_ld(sa + q * 16);
+                const C4Fn& f = ring[lane][q % P];
+                for (int e = 0; e < 2; ++e) {
+                    A[lane][e] = bf2f((uint16_t)(av.x[j] >> (16 * e)));
+                    B0[lane][e] = j < 2 ? f.x0.x[2 * j + e] : f.x1.x[2 * j - 4 + e];
+                    B1[lane][e] = j < 2 ? f.y0.x[2 * j + e] : f.y1.x[2 * j - 4 + e];
+                }
+            }
+            c4_wmma(A, B0, c0); c4_wmma(A, B1, c1);
+        }
+        if (q + P < 16) for (int lane = 0; lane < 32; ++lane) c4_fn_ld(a, ch, w, lane, q + P, ring[lane][q % P]);
+    }
+    for (int r = 0; r < 16; ++r)
+        for (int v = 0; v < HC_TG; ++v) {
+            HC_MX(sh, w, r, v) = c0[r][v];
+            if (r < 8) HC_MX(sh, w, 16 + r, v) = c1[r][v];
+        }
+}
+#else
+template <bool C, int P> DEV void c4_mixes(const Dsv41HcSeamArgs& a, int ch, int w, int lane, C4Fn (&ring)[P], Shared& sh) {
+    const int r = lane & 15, h = lane >> 4;
+    const uint16_t* sa = &sh.st[r % HC_TG][(w >> 1) * HC_CHUNK + (w & 1) * 256 + 8 * h];
+    hc_v8f c0 = {}, c1 = {};
+    static_assert(C || 4 % P == 0, "the rolled loop needs a ring index that repeats every 4 steps");
+    const auto steps = [&](int b) __attribute__((always_inline)) {
+        hc_v4u av[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) av[i] = *(const hc_v4u*)(sa + (b + i) * 16);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int q = b + i;
+            C4Fn& f = ring[C ? q % P : i % P];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const hc_v2f A = {bf2f((uint16_t)(av[i][j] & 0xffffu)), bf2f((uint16_t)(av[i][j] >> 16))};
+                const hc_v2f B0 = j < 2 ? hc_v2f{f.x0.x[2 * j], f.x0.x[2 * j + 1]} : hc_v2f{f.x1.x[2 * j - 4], f.x1.x[2 * j - 3]};
+                const hc_v2f B1 = j < 2 ? hc_v2f{f.y0.x[2 * j], f.y0.x[2 * j + 1]} : hc_v2f{f.y1.x[2 * j - 4], f.y1.x[2 * j - 3]};
+                c0 = __builtin_amdgcn_wmma_f32_16x16x4_f32(false, A, false, B0, (short)0, c0, false, false);
+                c1 = __builtin_amdgcn_wmma_f32_16x16x4_f32(false, A, false, B1, (short)0, c1, false, false);
+            }
+            if (q + P < 16) c4_fn_ld(a, ch, w, lane, q + P, f);
+        }
+    };
+    if (C) { steps(0); steps(4); steps(8); steps(12); }
+    else {                                                  // the general flow is rolled: the whole blob fits the launch prefetch
+#pragma nounroll
+        for (int b = 0; b < 16; b += 4) steps(b);
+    }
+    if (h == 0) {
+#pragma unroll
+        for (int v = 0; v < HC_TG; ++v) {
+            HC_MX(sh, w, r, v) = c0[v];
+            if (r < 8) HC_MX(sh, w, 16 + r, v) = c1[v];
+        }
+    }
+}
+#endif
+
+// ssq_level1 with all loads before the additions (same order)
+DEV void c4_ssq(int tid, Shared& sh) {
+    const int v = tid & 31, q = tid >> 5;
+    if (v >= HC_REDW) return;
+    float x[32], s0 = 0.f, s1 = 0.f;
+#pragma unroll
+    for (int i = 0; i < 32; ++i) x[i] = HC_ROW(sh, q * 32 + i)[v];
+    C4_SCHED();
+#pragma unroll
+    for (int i = 0; i < 32; i += 2) { s0 += x[i]; s1 += x[i + 1]; }
+    sh.rq[q][v] = s0 + s1;
+}
+// chunk values -> the chunk's part slots; thread tid = token * 26 + value
+DEV void c4_push(const Dsv41HcSeamArgs& a, int g, int ch, int tid, const Shared& sh) {
+    if (tid >= HC_TG * 26) return;
+    const float v = chunk_value(a, tid, sh);
+    const int t = g * HC_TG + tid / 26;
+    if (t < a.M) part_push(part_slot(a, t, ch, tid % 26), part_word(v));
+}
+DEV void c4_arm(const Dsv41HcSeamArgs& a, int g, int ch, int tid) {
+    if (tid < HC_TG * 26 && g * HC_TG + tid / 26 < a.M) part_arm(part_slot(a, g * HC_TG + tid / 26, ch, tid % 26));
+}
+DEV bool c4_is_coef(const Dsv41HcSeamArgs& a, int g, int ch, int tid) {       // 16 lanes of the token's first wave
+    return a.fn && ch == HC_NCH - 1 && !((tid >> 5) & 1) && (tid & 31) < 16 && g * HC_TG + (tid >> 6) < a.M;
+}
+// the wave's token words of every chunk, summed in chunk order (as phase3_par)
+DEV C4Take c4_take(const Dsv41HcSeamArgs& a, int g, int ch, int tid) {
+    C4Take r = {};
+    const int t = g * HC_TG + (tid >> 6), j = tid & 15;
+    if (t >= a.M) return r;                                 // uniform per wave
+    uint32_t* p = part_slot(a, t, 0, 0);
+    uint32_t wx[HC_NCH], ws[HC_NCH], wa[HC_NCH], wb[HC_NCH];
+#pragma unroll
+    for (int c = 0; c < HC_NCH; ++c) wx[c] = part_ld(p + c * 26 + 25);
+    if (c4_is_coef(a, g, ch, tid)) {
+#pragma unroll
+        for (int c = 0; c < HC_NCH; ++c) ws[c] = part_ld(p + c * 26 + 24);
+#pragma unroll
+        for (int c = 0; c < HC_NCH; ++c) wa[c] = part_ld(p + c * 26 + 8 + j);
+#pragma unroll
+        for (int c = 0; c < HC_NCH; ++c) wb[c] = part_ld(p + c * 26 + (j & 7));
+        r.base1 = c4_ldf(a.base + 8 + j); r.base0 = c4_ldf(a.base + (j & 7));     // with the words: no later round trip
+#pragma unroll
+        for (int i = 0; i < 3; ++i) r.scale[i] = c4_ldf(a.scale + i);
+#pragma unroll
+        for (int c = 0; c < HC_NCH; ++c) {
+            float f;
+            __builtin_memcpy(&f, &ws[c], 4); r.ssq += f;
+            __builtin_memcpy(&f, &wa[c], 4); r.sA += f;
+            __builtin_memcpy(&f, &wb[c], 4); r.sB += f;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < HC_NCH; ++c) { float f; __builtin_memcpy(&f, &wx[c], 4); r.xsq += f; }
+    return r;
+}
+// max over the 4 lanes of a quad = one 32-column group
+#ifdef HC_CPU
+DEV float c4_max4(float v, int lane) {
+    for (int m = 1; m < 4; m <<= 1) {
+        uint32_t u; __builtin_memcpy(&u, &v, 4);
+        u = wave::exchange(1, u, (uint32_t)(lane ^ m));
+        float o; __builtin_memcpy(&o, &u, 4);
+        v = fmaxf(v, o);
+    }
+    return v;
+}
+#else
+DEV float c4_max4(float v, int) { return fmaxf(fmaxf(p3_quad<0>(v), p3_quad<1>(v)), fmaxf(p3_quad<2>(v), p3_quad<3>(v))); }
+#endif
+// phase 4 (split4_phase4 per column) on the wave's 256 columns of its token, xB and norm weights in registers
+DEV void c4_phase4(const Dsv41HcSeamArgs& a, int g, int ch, int tid, const C4Regs& q, float xsq) {
+    const int w = tid >> 5, lane = tid & 31, t = g * HC_TG + (w >> 1);
+    const int d0 = ch * HC_CHUNK + (w & 1) * 256 + lane * 8;
+    if (!a.norm_w || t >= a.M) return;                      // uniform per wave
+    const float rms = 1.f / sqrtf(xsq * (1.f / HC_DIM) + a.norm_eps);
+    float y[8], amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const float x = bf2f((uint16_t)(q.xbw.x[i >> 1] >> (16 * (i & 1))));
+        y[i] = bfr(bf2f((uint16_t)(q.nw.x[i >> 1] >> (16 * (i & 1)))) * (x * rms));
+        amax = fmaxf(amax, fabsf(y[i]));
+    }
+    if (a.xn) {
+        W4 n;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) n.x[p] = (uint32_t)f2bf(y[2 * p]) | ((uint32_t)f2bf(y[2 * p + 1]) << 16);
+        c4_st4(a.xn + (long long)t * HC_DIM + d0, n);
+    }
+    const int e = ue8m0_exp(c4_max4(amax, lane));
+    const float inv = __builtin_bit_cast(float, (uint32_t)(127 - e) << 23);
+    uint32_t qw[2] = {0u, 0u};
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const float q0 = fminf(fmaxf(y[2 * p] * inv, -448.f), 448.f), q1 = fminf(fmaxf(y[2 * p + 1] * inv, -448.f), 448.f);
+#if defined(HC_CPU) || HC_SW_FP8
+        const uint32_t qq = (uint32_t)f2e4m3(q0) | ((uint32_t)f2e4m3(q1) << 8);
+#else
+        const uint32_t qq = (uint32_t)__builtin_amdgcn_cvt_pk_fp8_f32(q0, q1, 0, false) & 0xffffu;
+#endif
+        qw[p >> 1] |= qq << (16 * (p & 1));
+    }
+    c4_st2(a.xq + (long long)t * HC_DIM + d0, qw[0], qw[1]);
+    if (!(lane & 3)) c4_st1b(a.xs + (long long)t * (HC_DIM / 32) + d0 / 32, (uint8_t)(e + 127));
+}
+// coefficients of the token: the phase3_par arithmetic on the sums of c4_take
+#ifdef HC_CPU
+static void c4_coef16(const Dsv41HcSeamArgs& a, int t, const C4Take* k) {
+    float* out = a.coef_out + (long long)t * HC_MIX;
+    const float eps = a.hc_eps, rs = 1.f / sqrtf(k[0].ssq * (1.f / HC_FLAT) + a.norm_eps);
+    float x[16], e[16], cm[16], y[16];
+    for (int j = 0; j < 16; ++j) {
+        if (j < 8) out[j] = j < 4 ? sigm((k[j].sB * rs) * k[j].scale[0] + k[j].base0) + eps : 2.f * sigm((k[j].sB * rs) * k[j].scale[1] + k[j].base0);
+        x[j] = (k[j].sA * rs) * k[j].scale[2] + k[j].base1;
+    }
+    for (int j = 0; j < 16; ++j) e[j] = expf(x[j] - p3_row(x, j, false));
+    for (int j = 0; j < 16; ++j) cm[j] = e[j] * inv_pos(p3_row(e, j, true)) + eps;
+    for (int it = 0; it < a.sinkhorn_iters; ++it) {
+        if (it > 0) {
+            for (int j = 0; j < 16; ++j) y[j] = cm[j] * inv_pos(p3_row(cm, j, true) + eps);
+            for (int j = 0; j < 16; ++j) cm[j] = y[j];
+        }
+        for (int j = 0; j < 16; ++j) y[j] = cm[j] * inv_pos(p3_col(cm, j) + eps);
+        for (int j = 0; j < 16; ++j) cm[j] = y[j];
+    }
+    for (int j = 0; j < 16; ++j) out[8 + j] = cm[j];
+}
+#else
+DEV void c4_coef(const Dsv41HcSeamArgs& a, int t, int j, const C4Take& k) {
+    const float rs = 1.f / sqrtf(k.ssq * (1.f / HC_FLAT) + a.norm_eps), eps = a.hc_eps;
+    float* out = a.coef_out + (long long)t * HC_MIX;
+    if (j < 8) {
+        const float mj = k.sB * rs;
+        c4_stf(out + j, j < 4 ? sigm(mj * k.scale[0] + k.base0) + eps : 2.f * sigm(mj * k.scale[1] + k.base0));
+    }
+    const float x = (k.sA * rs) * k.scale[2] + k.base1;
+    const float mx = fmaxf(fmaxf(p3_quad<0>(x), p3_quad<1>(x)), fmaxf(p3_quad<2>(x), p3_quad<3>(x)));
+    const float e = expf(x - mx);
+    float cm = e * inv_pos(p3_rowsum(e)) + eps;
+    for (int it = 0; it < a.sinkhorn_iters; ++it) {
+        if (it > 0) cm = cm * inv_pos(p3_rowsum(cm) + eps);
+        cm = cm * inv_pos(p3_colsum(cm) + eps);
+    }
+    c4_stf(out + 8 + j, cm);
+}
+#endif
+#endif   // HC_C4
 #endif   // HC_BIG
 
 // HC_CLUSTER: TG 1 push build launched as one 10-workgroup hardware
@@ -1894,7 +2414,7 @@ extern "C" int c1_flow_calls;
 int c1_flow_calls;
 #endif
 #endif
-#if HC_BIG
+#if HC_BIG && !HC_C4
 #if !HC_SPLIT4
 static int g_sub;
 static void run_phase4_big(int lane) { phase4_t<2>(*g_wa, g_wg * HC_TG + g_sub * 2, g_wbase + lane, g_sh.rms + g_sub * 2); }
@@ -1910,11 +2430,61 @@ static void run_split4(int lane) {
 // reductions run by the last call (exactly one per token group is correct)
 extern "C" int dsv41_hc_seam_cpu_reductions;
 int dsv41_hc_seam_cpu_reductions;
+#if HC_C4
+// HC_C4 model: per cluster, every chunk up to its published parts (cluster barrier), every chunk's reads (cluster
+// barrier), then re-arm, phase 4 and the tail's coefficients. The chunk order inside each stage follows the seed.
+static Shared g_c4sh[HC_NCH];
+static C4Regs g_c4q[HC_NCH][HC_THREADS];
+static C4Take g_c4k[HC_NCH][HC_THREADS];
+static int g_c4ch;
+static void run_c4p4(int lane) {
+    const int tid = g_wbase + lane;
+    c4_phase4(*g_wa, g_wg, g_c4ch, tid, g_c4q[g_c4ch][tid], g_c4k[g_c4ch][tid].xsq);
+}
+extern "C" int c4_common_calls;
+int c4_common_calls;                                       // groups that took the C = true flow
+template <bool C, int P> static void c4_cpu(const Dsv41HcSeamArgs& a, int groups, int seed) {
+    static C4Fn ring[HC_THREADS][P];
+    part_unfilled = part_overwrite = 0;
+    g_wa = &a;
+    for (int gi = 0; gi < groups; ++gi) {
+        const int g = (int)(((long long)gi * (groups - 1) + seed) % groups);
+        g_wg = g;
+        memset(g_c4q, 0xff, sizeof g_c4q); memset(g_c4sh, 0xff, sizeof g_c4sh);     // NaN: a value used before it is set shows
+        for (int i = 0; i < HC_NCH; ++i) {
+            const int ch = (i * 3 + seed) % HC_NCH;
+            Shared& sh = g_c4sh[ch];
+            memset(ring, 0xff, sizeof ring);
+            for (int n = 0; n < HC_THREADS; ++n) { const int tid = (n * 5 + seed) % HC_THREADS; c4_phase1<C, P>(a, g, ch, tid, g_c4q[ch][tid], ring[tid], sh); }
+            if (!c4_parts(a)) continue;
+            for (int tid = 0; tid < HC_THREADS; ++tid) c4_ssq(tid, sh);
+            if (a.fn) for (int w = 0; w < HC_WAVES; ++w) c4_mixes_cpu<P>(a, ch, w, ring + 32 * w, sh);
+            for (int tid = 0; tid < HC_THREADS; ++tid) c4_push(a, g, ch, tid, sh);
+        }
+        ++dsv41_hc_seam_cpu_reductions; c4_common_calls += C;
+        if (!c4_parts(a)) continue;
+        for (int ch = 0; ch < HC_NCH; ++ch) for (int tid = 0; tid < HC_THREADS; ++tid) g_c4k[ch][tid] = c4_take(a, g, ch, tid);
+        for (int i = 0; i < HC_NCH; ++i) {
+            const int ch = (i * 7 + seed) % HC_NCH;
+            for (int tid = 0; tid < HC_THREADS; ++tid) c4_arm(a, g, ch, tid);
+            g_c4ch = ch;
+            for (g_wbase = 0; g_wbase < HC_THREADS; g_wbase += 32) wave::execute(run_c4p4);
+            for (int tid = 0; tid < HC_THREADS; tid += 64)
+                if (c4_is_coef(a, g, ch, tid)) c4_coef16(a, g * HC_TG + tid / 64, g_c4k[ch] + tid);
+        }
+    }
+}
+#endif
 extern "C" void dsv41_hc_seam_cpu(const Dsv41HcSeamArgs* ap, int wg_order_seed) {
     dsv41_hc_seam_cpu_reductions = 0;
     const Dsv41HcSeamArgs& a = *ap;
     const int groups = (a.M + HC_TG - 1) / HC_TG, n = groups * HC_NCH;
-#if HC_BIG
+#if HC_C4
+    if (c4_common(a)) c4_cpu<true, HC_C4_PRE>(a, groups, wg_order_seed); else c4_cpu<false, HC_C4_PRE_GEN>(a, groups, wg_order_seed);
+    (void)n;
+    return;
+#endif
+#if HC_BIG && !HC_C4
     {
         // pass 1: every workgroup in the permuted order up to its 416 chunk values (a tail keeps them);
         // pass 2: each group's tail takes the pushed words, reduces, phase 4 in 2-token slices
@@ -2071,6 +2641,63 @@ extern "C" void dsv41_hc_seam_cpu(const Dsv41HcSeamArgs* ap, int wg_order_seed) 
         a.counters[g] = 0;
     }
 }
+#elif HC_C4
+// LDS-only workgroup sync: no thread reads another thread's global stores before the first cluster barrier
+#define C4_WG_SYNC() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local"); __builtin_amdgcn_s_barrier(); \
+                          __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local"); } while (0)
+#define C4_CLUSTER_SYNC() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster"); __builtin_amdgcn_s_cluster_barrier(); \
+                               __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster"); } while (0)
+// all 216 bytes of kernel arguments in one burst (else: a chain of scalar loads, each before the test that needs it)
+typedef uint32_t c4_u16 __attribute__((ext_vector_type(16)));
+typedef uint32_t c4_u4 __attribute__((ext_vector_type(4)));
+DEV Dsv41HcSeamArgs c4_kargs() {
+    c4_u16 x, y, z; c4_u4 u; uint64_t e;
+    asm volatile("s_load_b512 %0, %5, 0x0\n\ts_load_b512 %1, %5, 0x40\n\ts_load_b512 %2, %5, 0x80\n\t"
+                 "s_load_b128 %3, %5, 0xc0\n\ts_load_b64 %4, %5, 0xd0\n\ts_wait_kmcnt 0x0"
+                 : "=&s"(x), "=&s"(y), "=&s"(z), "=&s"(u), "=&s"(e) : "s"(__builtin_amdgcn_kernarg_segment_ptr()));
+    Dsv41HcSeamArgs a;
+    static_assert(sizeof a == 216, "kernarg layout");
+    __builtin_memcpy((char*)&a, &x, 64); __builtin_memcpy((char*)&a + 64, &y, 64); __builtin_memcpy((char*)&a + 128, &z, 64);
+    __builtin_memcpy((char*)&a + 192, &u, 16); __builtin_memcpy((char*)&a + 208, &e, 8);
+    return a;
+}
+template <bool C, int P> DEV void c4_flow(const Dsv41HcSeamArgs& a, int g, int ch, int tid, Shared& sh) {
+    C4Regs q; C4Fn ring[P];
+    c4_phase1<C, P>(a, g, ch, tid, q, ring, sh);
+    if (!C && !c4_parts(a)) return;                       // Engram post: S only, no partials
+    C4_WG_SYNC();                                         // red and st complete
+    c4_ssq(tid, sh);
+    if (C || a.fn) c4_mixes<C, P>(a, ch, tid >> 5, tid & 31, ring, sh);   // uniform: every lane runs the WMMA
+    C4_WG_SYNC();                                         // rq and mx complete
+    c4_push(a, g, ch, tid, sh);
+    C4_CLUSTER_SYNC();                                    // all parts of the cluster visible
+    const C4Take k = c4_take(a, g, ch, tid);
+    C4_CLUSTER_SYNC();                                    // all reads done before any re-arm
+    c4_arm(a, g, ch, tid);
+    c4_phase4(a, g, ch, tid, q, k.xsq);
+    if (c4_is_coef(a, g, ch, tid)) c4_coef(a, g * HC_TG + (tid >> 6), tid & 15, k);
+}
+// not a 10-workgroup cluster (dispatch-uniform): flag it and leave before any side effect
+DEV bool c4_no_cluster(const Dsv41HcSeamArgs& a, int tid) {
+    if (__builtin_amdgcn_s_getreg(0x199c) != 0 && __builtin_amdgcn_cluster_workgroup_max_id_x() == HC_NCH - 1) return false;
+    if (tid == 0) c4_err(a);
+    return true;
+}
+extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSeamArgs ka) {
+    __shared__ Shared sh;
+    const Dsv41HcSeamArgs a = c4_kargs();
+    const int tid = threadIdx.x, g = blockIdx.x / HC_NCH, ch = blockIdx.x % HC_NCH;
+    // the common flow comes first in the code: the launch prefetch covers only the first 32,640 bytes
+    uint32_t common = c4_common(a);
+    asm volatile("" : "+s"(common));                        // one scalar test: the compiler then keeps this flow first
+    if (__builtin_expect(common != 0, 1)) {
+        if (c4_no_cluster(a, tid)) return;
+        c4_flow<true, HC_C4_PRE>(a, g, ch, tid, sh);
+        return;
+    }
+    if (c4_no_cluster(ka, tid)) return;
+    c4_flow<false, HC_C4_PRE_GEN>(ka, g, ch, tid, sh);      // from memory: this flow indexes src[] at run time
+}
 #elif HC_BIG
 #ifndef HC_RELAXF
 #define HC_RELAXF 0
@@ -2080,8 +2707,18 @@ extern "C" void dsv41_hc_seam_cpu(const Dsv41HcSeamArgs* ap, int wg_order_seed) 
 #endif
 #define HC_WG_SYNC() do { __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup"); __builtin_amdgcn_s_barrier(); \
                           __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup"); } while (0)
+// HC_WIDE: only the ordinary seam (4 Lamport sources, S, mixes, norm), compiled with these facts as constants. The code of
+// the other call shapes is left out, so the whole blob fits the launch prefetch (32,640 bytes). The host sends the other
+// calls to the general blob (dsv41_launch_seam_wide). Outputs are bit-identical to the same HC_TG without HC_WIDE.
+#ifndef HC_WIDE
+#define HC_WIDE 0
+#endif
+#if HC_WIDE
+DEV void big_body(const Dsv41HcSeamArgs& a, Shared& sh) {
+#else
 extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSeamArgs a) {
     __shared__ Shared sh;
+#endif
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
     const int g = blockIdx.x / HC_NCH, ch = blockIdx.x % HC_NCH;   // ch = HC_NCH - 1: the tail (highest ids)
 #ifndef HC_TIME_VARIANT
@@ -2134,6 +2771,17 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
         HC_PC(sh, HC_PT + tid / 26, HC_NCH - 1, tid % 26) = own1;
     }
 #else
+#if HC_WIDEPRE
+    {   // the lane's fn words of the mixes, into the cache while phase 1 runs (32 bytes per K step of 16)
+        const int r = lane & 15, hh = lane >> 4;
+        const float* f = a.fn + (long long)(w >> 1) * HC_DIM + ch * HC_CHUNK + (w & 1) * 256 + 8 * hh;
+#pragma unroll
+        for (int q = 0; q < 16; ++q) {
+            __builtin_prefetch(f + (long long)r * HC_FLAT + q * 16, 0, 3);
+            __builtin_prefetch(f + (long long)(16 + (r & 7)) * HC_FLAT + q * 16, 0, 3);
+        }
+    }
+#endif
 #if HC_P1WIDE
     phase1_wide(a, g, ch, tid, sh);
 #else
@@ -2156,6 +2804,30 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
     const bool h0 = hv[0], h1 = hv[1];
     const float v0 = h0 ? chunk_value(a, f0, sh) : 0.f, v1 = h1 ? chunk_value(a, f1, sh) : 0.f;
     if (HC_TIME_VARIANT == 3) { if (v0 == 12345.f && v1 == 12345.f) a.part[0] = v0; return; }   // keep the values live
+#if HC_WIDE
+    // same steps as below, with one copy of phase 4 for the tail and the chunks (code size: launch prefetch)
+    static_assert(HC_SPLIT4 && HC_RELAXF && HC_P3PAR, "HC_WIDE: the shipped TG 8 / TG 16 options");
+    Split4Regs rh;
+    HC_WG_SYNC();                                         // own xb visible to split4_load; tail: mx / rq reads done
+    if (ch != HC_NCH - 1) {
+        if (h0 && g * HC_TG + f0 / 26 < a.M) part_push(part_slot(a, g * HC_TG + f0 / 26, ch, f0 % 26), part_word(v0));
+        if (h1 && g * HC_TG + f1 / 26 < a.M) part_push(part_slot(a, g * HC_TG + f1 / 26, ch, f1 % 26), part_word(v1));
+        split4_load(a, g, ch, tid, rh);
+        split4_take(a, g, ch, tid, sh);
+        HC_WG_SYNC();
+    } else {
+        if (h0) HC_PC(sh, f0 / 26, HC_NCH - 1, f0 % 26) = v0;
+        if (h1) HC_PC(sh, f1 / 26, HC_NCH - 1, f1 % 26) = v1;
+        split4_load(a, g, ch, tid, rh);
+        take_parts(a, g, tid, sh);
+        HC_WG_SYNC();
+        phase3_par(a, g, tid, sh);
+        HC_WG_SYNC();
+        split4_publish(a, g, tid, sh);
+    }
+    split4_phase4(a, g, ch, tid, rh, sh.rms);
+    return;
+#endif
     if (ch != HC_NCH - 1) {                               // uniform per workgroup
 #if HC_RELAXF
         // v2h: with SPLIT4 no workgroup reads another chunk's S or xb (the tail reads only the
@@ -2209,6 +2881,18 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
     for (int sub = 0; sub < HC_TG / 2; ++sub) phase4_t<2>(a, g * HC_TG + sub * 2, tid, sh.rms + sub * 2);   // 2-token slices: 4 took it past 256 VGPRs
 #endif
 }
+#if HC_WIDE
+extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSeamArgs a) {
+    __shared__ Shared sh;
+    if (a.n_src != 4 || !(a.src_kind & HC_SRC_LAMPORT) || (a.src_kind & HC_SRC_IDENTITY) || !a.S || !a.fn || !a.norm_w) {
+        // not an ordinary seam (dispatch-uniform; the host never sends one): flag it and leave before any side effect
+        if (threadIdx.x == 0 && a.lamport_err) __hip_atomic_store(a.lamport_err, 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        return;
+    }
+    a.n_src = 4; a.src_kind = HC_SRC_LAMPORT;             // constants from here on
+    big_body(a, sh);
+}
+#endif
 #else
 extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSeamArgs a) {
     __shared__ Shared sh;
@@ -2243,7 +2927,7 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
     }
 #endif
     phase1(a, g, ch, tid, T, sh);
-    if (HC_TIME_VARIANT == 2) return;
+    if (HC_TIME_VARIANT == 2) { asm volatile("" : : "v"(sh.red[tid][tid % 26])); return; }
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
@@ -2258,6 +2942,7 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
         const float v = tid < HC_RED ? phase2_sum(tid, sh) : 0.f;
         if (tid < HC_RED && g < a.M) part_push(part_slot(a, g, ch, tid), part_word(v));
     }
+    if (HC_TIME_VARIANT == 3) return;
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");  // parts before the cluster barrier (only the cluster reads them)
     __builtin_amdgcn_s_cluster_barrier();                 // also a workgroup barrier: phase 2 reads of red done
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
@@ -2265,15 +2950,24 @@ extern "C" __global__ __launch_bounds__(HC_THREADS) void dsv41_hc_seam(Dsv41HcSe
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+    if (HC_TIME_VARIANT == 8) { asm volatile("" : : "v"(HC_PC(sh, 0, tid % 10, tid % 26))); return; }
     {   // every chunk needs rms; only the tail writes coef_out (one writer per word)
         Dsv41HcSeamArgs b = a;
         if (ch != HC_NCH - 1) b.fn = nullptr;
         HC_PHASE3(b, g, tid, sh);
     }
+    if (HC_TIME_VARIANT == 5) return;   // rms kept by the sink in phase3_par
+#if HC_TIME_VARIANT == 11   // no re-arm: workgroup barrier only (rms), phase 4 at once
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup");
+#else
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");  // every chunk's slot reads done before the re-arm
     __builtin_amdgcn_s_cluster_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
+    if (HC_TIME_VARIANT == 10) { asm volatile("" : : "v"(sh.rms[0])); return; }
     cl_arm(a, g, ch, tid);
+#endif
     cl_phase4(a, g, ch, tid, sh.rms);
     return;
 #endif

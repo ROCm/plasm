@@ -78,6 +78,8 @@ static const Dsv41EngineKernel *ekern(const Dsv41Engine *e, const Dsv41Launch *l
     if (dsv41_launch_gu_bn96(l)) return &e->kern_gu_bn96;
     if (dsv41_launch_gu_mid(l)) return &e->kern_gu_mid;
     if (l->kernel == K_MOE_DN_SH && l->M <= e->dn_deep_max) return &e->kern_dn_deep;
+    if (dsv41_launch_seam_wide(l)) return dsv41_launch_seam_wide(l) == 8 ? &e->kern_tg8w : &e->kern_tg16w;
+    if (dsv41_launch_tg4c(l)) return &e->kern_tg4c[l->kernel];
     if (dsv41_launch_tg1(l)) return &e->kern_tg1[l->kernel];
     if (dsv41_launch_tg2(l)) return &e->kern_tg2[l->kernel];
     if (dsv41_launch_kv4(l)) return &e->kern_kv4[l->kernel];
@@ -198,11 +200,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
     if (g_dn_deep && !g_dn_tile) { *why = "DSV41_MOE_DN_DEEP requires DSV41_MOE_DN_TILE=1"; return -2; }
     if (g_dn_deep && (!g_dn_deep_max || g_dn_deep_max > PL_MAX_M)) { *why = "invalid deep DN row limit"; return -2; }
     e->dn_deep_max = g_dn_deep ? g_dn_deep_max : 0;
-    for (int kv = 0; kv < 8 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8, 7 deep DN */
+    for (int kv = 0; kv < 11 * K_COUNT; ++kv) {          /* variant kv / K_COUNT: 0 base, 1 big, 2 tg1, 3 tg2, 4 kv4, 5 tg16, 6 tg8, 7 deep DN, 8 tg4c, 9 tg8w, 10 tg16w */
         const int k = kv % K_COUNT, var = kv / K_COUNT, big = var == 1, tg1 = var == 2, tg2 = var == 3, kv4 = var == 4, tg16 = var == 5,
-                  tg8 = var == 6;
+                  tg8 = var == 6, tg4c = var == 8, tg8w = var == 9, tg16w = var == 10, wide = tg8w || tg16w;
         const Dsv41KernelInfo *ki = &dsv41_kernels[k];
-        if (!ki->blob || (big && !dsv41_kernel_needs_big(k)) || ((tg1 || tg2 || tg16 || tg8) && !dsv41_kernel_has_tg1(k))) continue;
+        if (!ki->blob || (big && !dsv41_kernel_needs_big(k)) || ((tg1 || tg2 || tg16 || tg8 || tg4c) && !dsv41_kernel_has_tg1(k)) || (wide && k != K_HC_SEAM)) continue;
         if (k == K_ATTN_INV && !dsv41_attn_inv_enabled()) continue;
         if (k == K_GEMM_M32 && !dsv41_gemm_m32_enabled()) continue;
         if (k == K_GEMM_K4 && !dsv41_gemm_k4_enabled()) continue;
@@ -212,6 +214,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_GEMM_K16 && !(dsv41_gemm_k8_mask() & 24)) continue;
         if (k == K_GEMM_TDM5 && !dsv41_gemm_tdm5_mask()) continue;
         if ((tg16 || tg8) && !g_seam_push) continue;    /* the tg16 / tg8 builds exist only with the push protocol */
+        if (tg4c && !dsv41_seam_tg4c_enabled()) continue;
+        if (wide && !dsv41_seam_wide_enabled()) continue;
+        if (wide && !g_seam_push) { *why = "seam wide requires the push seams"; return -2; }
+        if (tg4c && !g_seam_push) { *why = "seam tg4c requires the push seams"; return -2; }
+        if (tg4c && !kfd_mgpu_cluster_packets) { *why = "seam tg4c requires a runtime with cluster packets"; return -2; }
         if (tg8 && !dsv41_seam_tg8_enabled()) continue; /* tg8 blobs only with DSV41_SEAM_TG8 */
         if (kv4 && (!dsv41_kv4() || !dsv41_kernel_has_kv4(k))) continue;   /* KV4 blobs only with DSV41_KV4 */
         char name[256];
@@ -248,11 +255,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         } else if (var || push || tile || plane) {
             if (L < 4 || L + 18 >= sizeof name || strcmp(ki->blob + L - 4, ".bin")) { *why = "blob name"; return -2; }
             snprintf(name, sizeof name, "%.*s%s%s%s.bin", (int)(L - 4), ki->blob,
-                     !var ? "" : big ? "_big" : tg1_v2 ? "_tg1_v2" : tg1 ? "_tg1" : tg2 ? "_tg2" : kv4 ? "_kv4" : tg16 ? "_tg16" : "_tg8",
+                     !var ? "" : big ? "_big" : tg1_v2 ? "_tg1_v2" : tg1 ? "_tg1" : tg2 ? "_tg2" : kv4 ? "_kv4" : tg16 ? "_tg16" : tg8 ? "_tg8" : tg4c ? "_tg4c" : tg8w ? "_tg8w" : "_tg16w",
                      push ? "_push" : "",
                      tile ? "_tile" : plane ? "_plane" : "");
         } else snprintf(name, sizeof name, "%s", ki->blob);
-        Dsv41EngineKernel *ek = big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : dn_deep ? &e->kern_dn_deep : &e->kern[k];
+        Dsv41EngineKernel *ek = big ? &e->kern_big[k] : tg1 ? &e->kern_tg1[k] : tg2 ? &e->kern_tg2[k] : kv4 ? &e->kern_kv4[k] : tg16 ? &e->kern_tg16[k] : tg8 ? &e->kern_tg8[k] : tg4c ? &e->kern_tg4c[k] : tg8w ? &e->kern_tg8w : tg16w ? &e->kern_tg16w : dn_deep ? &e->kern_dn_deep : &e->kern[k];
         uint8_t *b = NULL;
         size_t n = 0;
         char p[4096];
@@ -290,6 +297,8 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && big && k == K_MOE_DN) { *why = "missing k_dsv41_moe_dn_w4a8_k640_big_tile.bin"; return -2; }
         if (!b && plane) { *why = "missing dense GEMM plane blob"; return -2; }
         if (!b && tg1_v2) { *why = "missing seam tg1 v2 blob (k_dsv41_hc_seam_tg1_v2_push.bin)"; return -2; }
+        if (!b && tg4c) { *why = "missing seam tg4c blob (k_dsv41_hc_seam*_tg4c_push.bin)"; return -2; }
+        if (!b && wide) { *why = "missing seam wide blob (k_dsv41_hc_seam_tg8w_push.bin / _tg16w_push.bin)"; return -2; }
         if (!b && tg8) { *why = "missing seam tg8 blob (k_dsv41_hc_seam*_tg8_push.bin)"; return -2; }
         if (!b) continue;
         if (n < 260) { free(b); *why = "blob shorter than descriptor + code"; return -2; }
@@ -298,7 +307,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         uint16_t kprops;
         memcpy(&lds, b, 4); memcpy(&priv, b + 4, 4); memcpy(&karg, b + 8, 4);
         memcpy(&entry, b + 16, 8); memcpy(&kprops, b + 56, 2);
-        if (lds != (tg1 ? PL_SEAM_TG1_LDS : tg2 ? PL_SEAM_TG2_LDS : tg16 ? PL_SEAM_TG16_LDS : tg8 ? PL_SEAM_TG8_LDS :
+        if (lds != (tg1 ? PL_SEAM_TG1_LDS : tg2 ? PL_SEAM_TG2_LDS : tg16 || tg16w ? PL_SEAM_TG16_LDS : tg8 || tg8w ? PL_SEAM_TG8_LDS : tg4c ? PL_SEAM_TG4C_LDS :
                     big2d ? PL_GEMM_BIG2D_LDS :
                     rt_fast ? (k == K_ROUTER_M16 ? PL_ROUTER_FAST_M16_LDS : PL_ROUTER_FAST_LDS) :
                     rt_v3 ? PL_ROUTER_V3_LDS :
@@ -306,6 +315,16 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
                     big && k == K_MOE_GU ? PL_GU_BIG_LDS :
                     big && k == K_MOE_DN ? PL_DN_BIG_LDS : ki->lds) || karg != ki->karg_size) { free(b); *why = "blob header differs from the kernel table"; return -2; }
         if (priv || entry != 256 || kprops != 0x0408) { free(b); *why = "blob descriptor: scratch, entry or properties unexpected"; return -2; }
+        /* Catch stale wide builds even when their descriptors match the generic images. */
+        if (tg4c || wide) {
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if ((tg4c && (n != 34572u || tag != UINT64_C(0x3448ed58069978c3))) ||
+                (tg8w && (n != 28976u || tag != UINT64_C(0xf97d05cea703c26c))) ||
+                (tg16w && (n != 32172u || tag != UINT64_C(0x75fef23c745005e4)))) {
+                free(b); *why = tg4c ? "wrong seam tg4c image" : "wrong seam wide image"; return -2;
+            }
+        }
         /* Old push and plain tg1 images also satisfy the descriptor checks. Pin the
          * opt-in build to the reviewed image. Refresh its byte count and FNV-1a
          * with k_dsv41_hc_seam_tg1_v2_push.asm when that image changes. */
@@ -377,7 +396,7 @@ static void free_shadows(Dsv41Engine *e) {
     for (int r = 0; r < EN_RANKS; ++r) for (int t = 0; t < 2; ++t) { free(e->kshadow[r][t]); e->kshadow[r][t] = NULL; }
 }
 
-/* Decimal bits: WO_B 1, AR_PUSH 2. Add 8 to admit TG8 consumers. */
+/* Decimal bits: WO_B 1, AR_PUSH 2. Add 8 to admit TG8 and TG4C consumers. */
 static int en_lp_config(Dsv41Engine *e, const char *lm, int n_gpu, int allow_missing, const char **why) {
     e->lamport_mask = 0;
     if (!lm || !*lm || !strcmp(lm, "0")) return 0;
@@ -400,7 +419,7 @@ int dsv41_engine_init(Dsv41Engine *e, int n_gpu, uint32_t max_m, uint32_t flags,
     if (n_gpu != EN_RANKS && n_gpu != 1) { *why = "n_gpu must be 4 (TP4) or 1 (4 virtual ranks)"; return -1; }
     if (en_lp_config(e, getenv("DSV41_LAMPORT_OVERLAP"), n_gpu, allow_missing, why)) return -1;
     if (e->lamport_mask)
-        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8)\n", e->lamport_mask);
+        fprintf(stderr, "engine: Lamport overlap mask %u (1 WO_B, 2 AR, +8 allow tg8 / tg4c)\n", e->lamport_mask);
     /* Only the in-register M1 and big2d M6 variants have the corresponding plane layout. */
     if (g_gemm_plane && (!g_gemm_m16_inreg || !g_gemm_big2d)) {
         *why = "DSV41_GEMM_PLANE=1 requires DSV41_GEMM_M16_INREG=1 and DSV41_GEMM_BIG2D=1";
@@ -558,9 +577,10 @@ static int en_lp_pair(const Dsv41Launch *p, const Dsv41Launch *s, unsigned mask)
         (s->n_rd != 4 && (s->kernel != K_HC_SEAM || s->n_rd != 2)) || s->zrd) return 0;
     const unsigned tg = dsv41_launch_seam_tg(s);
     /* Keep the producer barrier dependency for newly admitted TG1 clusters. */
-    if (s->cluster && s->M > PL_SEAM_TG1_MAX_M) return 0;
-    if ((tg != 1 && tg != 2 && !(tg == 8 && (mask & LP_WIDE))) ||
-        (s->cluster && (tg != 1 || s->cluster != 10))) return 0;
+    if (tg == 1 && s->cluster && s->M > PL_SEAM_TG1_MAX_M) return 0;
+    const int tg4c = dsv41_launch_tg4c(s);                  /* 4-token clusters: admitted with the wide bit, as tg8 */
+    if ((tg != 1 && tg != 2 && !((tg == 8 || tg4c) && (mask & LP_WIDE))) ||
+        (s->cluster && ((tg != 1 && !tg4c) || s->cluster != 10)) || (tg4c && s->cluster != 10)) return 0;
     const int ib = B_INBOX0 + p->lamport_slot;
     if (s->rd[0] != ib || s->rd[s->n_rd-1] != B_COUNTERS || !s->n_wr ||
         s->wr[s->n_wr-1] != B_LAMPORT_ERR) return 0;
@@ -939,6 +959,8 @@ int dsv41_engine_step_range(Dsv41Engine *e, uint32_t M, uint32_t first, uint32_t
             if (built && e->grid[r][i] && !ekern(e, l)->code[g] && !e->allow_missing) {
                 *why = dsv41_launch_gu_bn96(l) ? "MoE GU BN96 launch without k_dsv41_moe_gu_m16_bn96_k8.bin"
                      : dsv41_launch_gu_mid(l) ? "MoE GU mid launch without k_dsv41_moe_gu_w4a8_mid_tile.bin"
+                     : dsv41_launch_seam_wide(l) ? "seam launch without its _tg8w_push / _tg16w_push blob"
+                     : dsv41_launch_tg4c(l) ? "seam tg4c launch without the _tg4c_push blob"
                      : dsv41_launch_tg1(l) ? "seam tg1 launch without the _tg1 blob"
                      : dsv41_launch_tg2(l) ? "seam tg2 launch without the _tg2 blob"
                      : dsv41_launch_kv4(l) ? "KV4 launch without the _kv4 blob"

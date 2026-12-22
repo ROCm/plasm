@@ -474,6 +474,63 @@ int main(int argc, char **argv) {
 #undef MUT
         dsv41_kernels_use_gemm_c8_mask(0); dsv41_kernels_use_gemm_k8_mask(0); dsv41_kernels_use_gemm_m16_inreg(0);
     }
+    /* seam wide: the switch changes no plan; it selects exactly the K_HC_SEAM launches with mixes in the tg8 / tg16 ranges */
+    {
+        uint32_t w8 = 0, w16 = 0, keep = 0, bad = 0;
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg16(1); dsv41_kernels_use_seam_tg4c(1);
+        for (int rg = 0; rg < 2; ++rg) for (uint32_t M = 1; M <= PL_MAX_M_BIG && !bad; M += M < 130 ? 1 : M < 520 ? 7 : 61) {
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE), mx = rg ? 512 : PL_SEAM_TG8_MAX_M;
+            dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, mx);
+            dsv41_kernels_use_seam_wide(0); const int r0 = dsv41_plan_step(&Q, M, f);
+            for (uint32_t i = 0; !r0 && i < Q.n; ++i) if (dsv41_launch_seam_wide(&Q.l[i])) bad = 1;
+            dsv41_kernels_use_seam_wide(1); const int r1 = dsv41_plan_step(&P, M, f);
+            if (r0 != r1 || (!r0 && P.n != Q.n)) { bad = 2; break; }
+            for (uint32_t i = 0; !r0 && i < P.n; ++i) {
+                const Dsv41Launch *l = &P.l[i];
+                const int want = l->kernel == K_HC_SEAM && l->n_wr == 7 && M > 96 ? (M <= mx ? 8 : 16) : 0, got = dsv41_launch_seam_wide(l);
+                if (got != want) bad = 3;
+                if (memcmp(l, &Q.l[i], sizeof *l)) bad = 4;
+                w8 += got == 8; w16 += got == 16; keep += !got && dsv41_kernel_has_tg1(l->kernel);
+                if (bad) { printf("  seam wide: M %u launch %u kernel %u: %d, want %d (%u)\n", M, i, l->kernel, got, want, bad); break; }
+            }
+        }
+        dsv41_kernels_use_seam_wide(0); dsv41_kernels_use_seam_tg4c(0); dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_cluster(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
+        const int good = !bad && w8 > 1000 && w16 > 1000 && keep > 1000;
+        printf("seam wide: %u tg8w, %u tg16w, %u other seam launches keep their blob: %s\n", w8, w16, keep, good ? "PASS" : "FAIL");
+        ok &= good;
+    }
+    /* seam tg4c: with tg1, cluster, tg2, tg8 and tg16 on, the switch moves exactly the seam launches with 64 < M <= 96 from
+     * tg8 to 4-token clusters (cluster 10, grid ceil(M / 4) x 10) and changes nothing else in any plan */
+    {
+        uint32_t n4 = 0, nsame = 0, bad = 0;
+        dsv41_kernels_use_seam_tg1(1); dsv41_kernels_use_seam_cluster(1); dsv41_kernels_use_seam_tg2(1); dsv41_kernels_use_seam_tg16(1);
+        dsv41_kernels_use_seam_tg8(1, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        for (uint32_t M = 1; M <= PL_MAX_M_BIG && !bad; M += M < 130 ? 1 : 61) {
+            const uint32_t f = PL_FUSE_ZERO | PL_FUSE_EPI | (M > PL_MAX_M ? PL_MID_PREFILL : PL_FUSE_MOE);
+            dsv41_kernels_use_seam_tg4c(0); const int r0 = dsv41_plan_step(&Q, M, f);
+            dsv41_kernels_use_seam_tg4c(1); const int r1 = dsv41_plan_step(&P, M, f);
+            if (r0 != r1 || (!r0 && P.n != Q.n)) { bad = 1; break; }
+            if (r0) continue;
+            for (uint32_t i = 0; i < P.n && !bad; ++i) {
+                Dsv41Launch a = P.l[i]; const Dsv41Launch *b = &Q.l[i];
+                const int want = dsv41_kernel_has_tg1(a.kernel) && a.M > 64 && a.M <= 96;
+                if (dsv41_launch_tg4c(&a) != want) bad = 2;
+                if (want) {
+                    if (a.cluster != 10 || a.grid_wgs != (a.M + 3) / 4 * 10 || a.grid_wgs % a.cluster || dsv41_launch_seam_tg(&a) != 4 || dsv41_launch_tg8(&a)) bad = 3;
+                    if (b->cluster || b->grid_wgs != (a.M + 7) / 8 * 10) bad = 4;
+                    a.cluster = b->cluster; a.grid_wgs = b->grid_wgs; ++n4;
+                } else ++nsame;
+                if (memcmp(&a, b, sizeof a)) bad = 5;
+                if (bad) printf("  seam tg4c: M %u launch %u kernel %u grid %u cluster %u (%u)\n", M, i, P.l[i].kernel, P.l[i].grid_wgs, P.l[i].cluster, bad);
+            }
+        }
+        dsv41_kernels_use_seam_tg4c(0); dsv41_kernels_use_seam_tg8(0, PL_SEAM_TG8_MIN_M, PL_SEAM_TG8_MAX_M);
+        dsv41_kernels_use_seam_tg1(0); dsv41_kernels_use_seam_cluster(0); dsv41_kernels_use_seam_tg2(0); dsv41_kernels_use_seam_tg16(0);
+        const int good = !bad && n4 > 1000 && nsame > n4 && !dsv41_seam_tg4c_enabled();
+        printf("seam tg4c: %u launches on 4-token clusters, %u others unchanged: %s\n", n4, nsame, good ? "PASS" : "FAIL");
+        ok &= good;
+    }
     /* big plain decode steps (C512_PLAN.md): logits on every row, K_HEAD (48-row tiles) + exchange _big, no DSpark */
     {
         Dsv41Arena B;

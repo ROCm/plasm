@@ -359,6 +359,7 @@ int main(int argc, char **argv) {
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
         "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
+        "DSV41_SEAM_TG4C", "DSV41_SEAM_WIDE",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
         "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST", "DSV41_MOE_GU_MID", "DSV41_WQB_IN",
     };
@@ -719,6 +720,26 @@ int main(int argc, char **argv) {
         }
         dsv41_kernels_use_seam_tg8(1, (uint32_t)lo, (uint32_t)hi);
         fprintf(stderr, "server: seam %lu < M <= %lu runs k_dsv41_hc_seam_tg8_push.bin (8-token groups, wide phase 1)\n", lo, hi);
+    }
+    const char *sw = getenv("DSV41_SEAM_WIDE");
+    if (sw && !strcmp(sw, "1")) {
+        const char *ps = getenv("DSV41_SEAM_PUSH");
+        if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_WIDE=1 needs DSV41_SEAM_PUSH=1 (push-only builds)\n"); return 2; }
+        if ((!tg8 || strcmp(tg8,"1")) && (!tg16 || strcmp(tg16,"1"))) {
+            fprintf(stderr, "server: DSV41_SEAM_WIDE=1 needs TG8 or TG16\n"); return 2;
+        }
+        dsv41_kernels_use_seam_wide(1);
+        fprintf(stderr, "server: ordinary seams of the tg8 / tg16 ranges run k_dsv41_hc_seam_tg8w_push.bin / _tg16w_push.bin\n");
+    }
+    const char *tg4c = getenv("DSV41_SEAM_TG4C");
+    if (tg4c && !strcmp(tg4c, "1")) {
+        const char *ps = getenv("DSV41_SEAM_PUSH");
+        if (!ps || strcmp(ps, "1")) { fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_PUSH=1 (push-only build)\n"); return 2; }
+        if (dsv41_seam_tg1_max() > PL_SEAM_TG4C_MIN_M) {
+            fprintf(stderr, "server: DSV41_SEAM_TG4C=1 needs DSV41_SEAM_TG1_MAX <= 64\n"); return 2;
+        }
+        dsv41_kernels_use_seam_tg4c(1);
+        fprintf(stderr, "server: seam %u < M <= %u runs k_dsv41_hc_seam_tg4c_push.bin (4-token clusters, cluster-packet runtime)\n", PL_SEAM_TG4C_MIN_M, PL_SEAM_TG4C_MAX_M);
     }
     const char *kv4 = getenv("DSV41_KV4");
     if (kv4 && !strcmp(kv4, "1")) {   /* before engine init (blob variants) and kvmem init (row sizes) */
