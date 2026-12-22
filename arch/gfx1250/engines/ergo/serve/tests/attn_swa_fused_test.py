@@ -7,7 +7,7 @@ the pair it replaces: k_cb_attn_bf16kvw_q8_ergo with 4 KV splits and k_cb_gqa_sp
   python3 tests/attn_swa_fused_test.py --krun KRUN --work DIR [--wrap "CMD ARGS"] [--build build] [--check] [--big-pages]
       [--time] [--cold] [--images p4,p6] [--tiles 1,3,6,10,14,20]
 
---check      tiles of 1 to 8 rows, contexts from 0 to 8,000 tokens, every alignment of the window start to a page
+--check      tiles of 1 to 8 rows, contexts from 0 tokens to the end of the block table, every alignment of the window start to a page
 --big-pages  the same with page ids up to 131,071 (byte offsets of 1 GiB)
 --time       tiles of 7 rows, 12 layers back to back; --cold: as in qkv_fused_test.py
 """
@@ -96,6 +96,7 @@ def check(a, big):
     pool(s, "kp", ids, K, npage), pool(s, "vp", ids, V, npage)
     s.buf("part", 640 << 20), s.buf("cnt", 8192), s.buf("out", 257 * 4096)
     cases = [("1 row", [1], [0]), ("1 row", [1], [700]), ("8 rows", [8], [0]), ("8 rows", [8], [506]), ("7 rows", [7], [8000])]
+    cases += [("table end", [8], [MPR * 16 - 8]), ("table end", [7, 7, 1], [MPR * 16 - 24, MPR * 16 - 8, MPR * 16 - 1])]
     cases += [(f"{t} x 7 rows", [7] * t, rng.integers(520, 8000, t)) for t in (1, 3, 6, 10, 14, 20, 28, 32)]
     cases += [("window start", [8] * 16, 512 + np.arange(16)), ("window start", [7] * 16, 528 + np.arange(16)),
               ("window filling", [8] * 16, 496 + np.arange(16)), ("short", [7] * 16, 9 * np.arange(16))]

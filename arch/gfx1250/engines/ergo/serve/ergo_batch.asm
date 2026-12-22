@@ -332,7 +332,7 @@ default rel
 %define CK_SWA_FUSED            (CK_QKV_FUSED + CK_QKV_FUSED_N) ; kernels/k_cb_attn_swa_fused_p4_ergo, _p6: one-dispatch SWA
 %define SWF_P4_WAVES            18              ; one-wave workgroups a (tile, KV head)
 %define SWF_P6_WAVES            12
-%define SWF_P4_TILES            7               ; up to this many tiles _p4 has a CU a wave; more take _p6
+%define SWF_P4_TILES            15              ; up to this many tiles _p4 is faster, above it _p6 (fewer waves)
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
 %define CK_COUNT                (CK_SWA_FUSED + 2)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
