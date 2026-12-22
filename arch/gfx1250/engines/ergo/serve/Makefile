@@ -99,7 +99,8 @@ AGENT_KERNELS_REQUIRED := \
 	k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo \
 	k_cb_moe_dn_mxfp4_persist_tk512_ergo \
 	k_cb_lamp_ar2_fused_tp4_ergo \
-	k_cb_ar_tail_tp4_ergo
+	k_cb_ar_tail_tp4_ergo \
+	k_cb_ar1w_tail_tp4_ergo
 # dense BF16 GEMM images selected by ergo_dense_sel.inc (gluon/dense_import.py): all are loaded
 AGENT_KERNELS_REQUIRED += $(patsubst kernels/%.asm,%,$(wildcard kernels/k_cb_dense_*_ergo.asm))
 AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))
@@ -117,7 +118,7 @@ TEP4_KERNELS := \
 # BM 64 / 128 bucket images: k_cb_moe_bucket_m32_ergo.asm with BM_LOG2 6 / 7 (prefill tiles for the tep4 GEMMs)
 BUCKET_BM_KERNELS := k_cb_moe_bucket_m64_ergo k_cb_moe_bucket_m128_ergo
 # k_cb_ar_tail_tp4_ergo.asm with AR_NORM: all-reduce + output RMSNorm only (shared expert, small steps)
-AR_NORM_KERNEL := k_cb_ar_norm_tp4_ergo
+AR_NORM_KERNEL := k_cb_ar_norm_tp4_ergo k_cb_ar1w_norm_tp4_ergo
 ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS) $(TEP4_KERNELS) $(BUCKET_BM_KERNELS) $(AR_NORM_KERNEL)
 KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
 REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED) $(TEP4_KERNELS) k_cb_moe_bucket_m64_ergo $(AR_NORM_KERNEL))
@@ -178,7 +179,9 @@ $(BUILD)/k_cb_moe_bucket_m64_ergo.bin: kernels/k_cb_moe_bucket_m32_ergo.asm Make
 $(BUILD)/k_cb_moe_bucket_m128_ergo.bin: kernels/k_cb_moe_bucket_m32_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DBM_LOG2=7 $< -o $@
 
-$(BUILD)/$(AR_NORM_KERNEL).bin: kernels/k_cb_ar_tail_tp4_ergo.asm Makefile | $(BUILD)
+$(BUILD)/k_cb_ar_norm_tp4_ergo.bin: kernels/k_cb_ar_tail_tp4_ergo.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DAR_NORM $< -o $@
+$(BUILD)/k_cb_ar1w_norm_tp4_ergo.bin: kernels/k_cb_ar1w_tail_tp4_ergo.asm Makefile | $(BUILD)
 	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) -DAR_NORM $< -o $@
 
 check-kernels:

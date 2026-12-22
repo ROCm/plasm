@@ -89,6 +89,7 @@ default rel
 %define AQL_HDR_DISP_NOBAR_NOREL 0x0002                 ; type=2 | bar=0 | acq=NONE(0) | rel=NONE(0)
 %define AQL_HDR_DISP_CSBAR      0x0B02                  ; type=2 | bar=1 | acq=AGENT(1) | rel=AGENT(1)
 %define AQL_HDR_BARRIER_AND_SYS 0x1503
+%define AQL_HDR_BARRIER_AND_NOBAR 0x0003               ; type=3 | bar=0 | no fences: completes as soon as the CP reaches it
 %define AQL_HDR_BARRIER_AND_AGENT 0x0B03               ; type=3 | bar=1 | acq=AGENT(1) | rel=AGENT(1)                  ; type=3 | bar=1 | acq=SYSTEM(2) | rel=SYSTEM(2)
 %define AQL_HDR_DISP_STAMP      0x0102                  ; type=2 | bar=1 | acq=NONE | rel=NONE (timestamp kernel)
 %ifndef MGPU_STAMP_MAX
@@ -283,6 +284,7 @@ global kfd_mgpu_set_cluster
 global kfd_mgpu_set_gpu_base
 global kfd_mgpu_kick_all
 global kfd_mgpu_select_queue, kfd_mgpu_select_queue_all, kfd_mgpu_signal, kfd_mgpu_wait_sig
+global kfd_mgpu_signal_nobar
 global g_q2_want, g_q2_on
 global kfd_mgpu_sync_all
 global kfd_mgpu_set_inst_pref
@@ -2353,9 +2355,12 @@ m_q2_init:
 ; m_barrier_pkt(edi = gpu, rsi = dep signal VA | 0, rdx = completion signal VA | 0) -> CF = 1 on no ring space
 ; AQL BARRIER_AND, barrier bit, agent-scope acquire / release, on the selected queue.
 m_barrier_pkt:
+    mov eax,AQL_HDR_BARRIER_AND_AGENT
+.hdr:                                   ; eax = header
     push rbx
     push rbp
     push r10
+    push rax
     mov eax,edi
     shl eax,8
     lea rbp,[g_gpus]
@@ -2377,11 +2382,13 @@ m_barrier_pkt:
     mov qword [rbx + 0x28],0
     mov qword [rbx + 0x30],0
     mov qword [rbx + 0x38],rdx
-    mov word  [rbx + 0x00],AQL_HDR_BARRIER_AND_AGENT
+    mov eax,[rsp]
+    mov word  [rbx + 0x00],ax
     inc r10
     mov [rbp + GpuCtx.wptr_val],r10
     clc
 .ret:
+    pop rax                             ; (flags kept)
     pop r10
     pop rbp
     pop rbx
@@ -2397,6 +2404,22 @@ kfd_mgpu_signal:
     mov rdx,rsi
     xor esi,esi
     call m_barrier_pkt
+    pop rsi
+    pop rdx
+    ret
+
+; kfd_mgpu_signal_nobar(edi = gpu, rsi = amd_signal_t VA): value := 1 now; the CP decrements it to 0 as soon as it reaches the
+; packet (no barrier bit, no fences): after a barrier dispatch that is once that dispatch has launched, i.e. everything
+; before it has completed and released.
+kfd_mgpu_signal_nobar:
+    push rdx
+    push rsi
+    mov qword [rsi + AMD_SIG_KIND],1
+    mov qword [rsi + AMD_SIG_VALUE],1
+    mov rdx,rsi
+    xor esi,esi
+    mov eax,AQL_HDR_BARRIER_AND_NOBAR
+    call m_barrier_pkt.hdr
     pop rsi
     pop rdx
     ret

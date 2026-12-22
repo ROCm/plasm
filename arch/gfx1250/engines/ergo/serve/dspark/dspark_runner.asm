@@ -165,6 +165,7 @@ dsp_df_temps:      resd DSP_MAX_REQS
 dsp_df_top_p:      resd DSP_MAX_REQS
 dsp_df_seeds:      resq DSP_MAX_REQS
 alignb 8
+global dsp_kern
 dsp_kern:          resq (DSP_MAX_GPUS * DSK_COUNT)
 dsp_ids:           resd DSP_MAX_REQS
 dsp_sargs:         resb ErgoSampleArgs_size
@@ -195,6 +196,12 @@ global ergo_cb_dspark_capture
 
 ; ----------------------------------------------------------------------------
 ; helpers
+; kernel-stamp phase of the dispatches that follow (0x60 + n; ergo_kstamp_dsp)
+extern g_stamp_tag
+%macro DTAG 1
+    mov     dword [g_stamp_tag], (0xFF60 + %1)
+%endmacro
+
 ; ----------------------------------------------------------------------------
 ; dsp_ka(edi = g, esi = bytes) -> rax = zeroed VRAM kernarg block
 dsp_ka:
@@ -900,6 +907,7 @@ ergo_cb_dspark_step:
     cmp     ebx, [g_n_gpus]
     jge     .a1_ar
     mov     rbp, [g_dsp_ws + rbx*8]
+    DTAG    0
     mov     edi, ebx
     mov     esi, 40
     call    dsp_ka
@@ -923,6 +931,7 @@ ergo_cb_dspark_step:
     xor     r9d, r9d
     call    dsp_enq_sys
     ; fc GEMM -> BF16 partial
+    DTAG    1
     mov     edi, ebx
     mov     rsi, [cb_p2p_a + rbx*8]
     lea     rdx, [rbp + DSP_WS_CTX_TAPS]
@@ -935,6 +944,7 @@ ergo_cb_dspark_step:
     inc     ebx
     jmp     .a1_g
 .a1_ar:
+    DTAG    2
     call    kfd_mgpu_kick_all
     mov     edi, [rsp + L_NCTX]
     mov     esi, ERGO_WS_BR_F32
@@ -948,6 +958,7 @@ ergo_cb_dspark_step:
     mov     edi, ebx
     call    dsp_br
     mov     rcx, rax                ; res_x = fc output (in place)
+    DTAG    3
     mov     edi, ebx
     lea     rsi, [rbp + DSP_WS_CTX_H_BF16]
     lea     rdx, [rbp + DSP_WS_ZERO_F32]
@@ -962,6 +973,7 @@ ergo_cb_dspark_step:
     mov     esi, r14d
     call    dsp_st_get_layer
     mov     r15, rax
+    DTAG    4
     mov     edi, ebx
     lea     rsi, [rbp + DSP_WS_KV_OUT]
     lea     rdx, [rbp + DSP_WS_CTX_H_BF16]
@@ -971,6 +983,7 @@ ergo_cb_dspark_step:
     mov     r10d, DSP_HIDDEN
     xor     r11d, r11d
     call    dsp_gemm
+    DTAG    5
     mov     edi, ebx
     mov     esi, 80
     call    dsp_ka
@@ -1016,6 +1029,7 @@ ergo_cb_dspark_step:
     cmp     ebx, [g_n_gpus]
     jge     .b2
     mov     rbp, [g_dsp_ws + rbx*8]
+    DTAG    6
     mov     edi, ebx
     mov     esi, 32
     call    dsp_ka
@@ -1037,6 +1051,7 @@ ergo_cb_dspark_step:
     xor     r9d, r9d
     call    dsp_enq_sys
     ; layer 0 input norm (x_ar = zeros)
+    DTAG    7
     mov     edi, ebx
     xor     esi, esi
     call    dsp_st_get_layer
@@ -1067,6 +1082,7 @@ ergo_cb_dspark_step:
     call    dsp_st_get_layer
     mov     r15, rax
     ; QKV GEMM
+    DTAG    8
     mov     edi, ebx
     lea     rsi, [rbp + DSP_WS_QKV_F32]
     lea     rdx, [rbp + DSP_WS_XN_BF16]
@@ -1077,6 +1093,7 @@ ergo_cb_dspark_step:
     xor     r11d, r11d
     call    dsp_gemm
     ; q/k norm + RoPE (mode 1)
+    DTAG    9
     mov     edi, ebx
     mov     esi, 80
     call    dsp_ka
@@ -1108,6 +1125,7 @@ ergo_cb_dspark_step:
     xor     r9d, r9d
     call    dsp_enq
     ; split-KV attention over ring + K live block keys
+    DTAG    10
     mov     edi, ebx
     mov     esi, 96
     call    dsp_ka
@@ -1147,6 +1165,7 @@ ergo_cb_dspark_step:
     mov     r9d, 12800
     call    dsp_enq
     ; LSE merge -> BF16 [M, 2048]
+    DTAG    11
     mov     edi, ebx
     mov     esi, 48
     call    dsp_ka
@@ -1168,6 +1187,7 @@ ergo_cb_dspark_step:
     mov     r9d, 64
     call    dsp_enq
     ; o_proj -> BF16 partial
+    DTAG    12
     mov     edi, ebx
     mov     rsi, [cb_p2p_a + rbx*8]
     lea     rdx, [rbp + DSP_WS_ATT_BF16]
@@ -1180,6 +1200,7 @@ ergo_cb_dspark_step:
     inc     ebx
     jmp     .att_g
 .att_ar:
+    DTAG    13
     call    kfd_mgpu_kick_all
     mov     edi, [rsp + L_M]
     mov     esi, ERGO_WS_BR_F32
@@ -1202,8 +1223,10 @@ ergo_cb_dspark_step:
     lea     rsi, [rbp + DSP_WS_XN_BF16]
     lea     rcx, [rbp + DSP_WS_X_F32]
     mov     r8, [r15 + DSparkLayer.post_attn_layernorm]
+    DTAG    14
     mov     r9d, [rsp + L_M]
     call    dsp_norm
+    DTAG    15
     mov     edi, ebx
     lea     rsi, [rbp + DSP_WS_GU_F32]
     lea     rdx, [rbp + DSP_WS_XN_BF16]
@@ -1213,6 +1236,7 @@ ergo_cb_dspark_step:
     mov     r10d, DSP_HIDDEN
     xor     r11d, r11d
     call    dsp_gemm
+    DTAG    16
     mov     edi, ebx
     mov     esi, 56
     call    dsp_ka
@@ -1231,6 +1255,7 @@ ergo_cb_dspark_step:
     mov     r8d, 512
     mov     r9d, 64
     call    dsp_enq
+    DTAG    17
     mov     edi, ebx
     mov     rsi, [cb_p2p_a + rbx*8]
     lea     rdx, [rbp + DSP_WS_ACT_BF16]
@@ -1243,6 +1268,7 @@ ergo_cb_dspark_step:
     inc     ebx
     jmp     .mlp_g
 .mlp_ar:
+    DTAG    18
     call    kfd_mgpu_kick_all
     mov     edi, [rsp + L_M]
     mov     esi, ERGO_WS_BR_F32
@@ -1266,6 +1292,7 @@ ergo_cb_dspark_step:
     call    dsp_st_get_layer
     mov     r15, [rax + DSparkLayer.input_layernorm]
 .tail_w:
+    DTAG    19
     mov     edi, ebx
     call    dsp_br
     mov     rdx, rax
@@ -1287,6 +1314,7 @@ ergo_cb_dspark_step:
 .lm_g:
     cmp     ebx, [g_n_gpus]
     jge     .b4
+    DTAG    20
     mov     rbp, [g_dsp_ws + rbx*8]
     mov     edi, ebx
     lea     rsi, [rbp + DSP_WS_LOGITS]
@@ -1375,6 +1403,7 @@ ergo_cb_dspark_step:
     mov     rax, r11
     mov     ecx, r10d
 .mkp_m:
+    DTAG    21
     SMB_RDX
     add     rdx, DSP_SM_PREV
     add     rdx, rcx
@@ -1387,6 +1416,7 @@ ergo_cb_dspark_step:
     mov     r9d, 65536
     call    dsp_enq_sys
     ; shard sampling prologue over the c corrected rows
+    DTAG    22
     mov     edi, ebx
     mov     esi, 64
     call    dsp_ka

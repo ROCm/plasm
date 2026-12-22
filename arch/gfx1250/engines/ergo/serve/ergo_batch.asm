@@ -323,7 +323,9 @@ default rel
 %define CB_ATTN_BF16W_LDS       215040          ; 3 stages x 71680
 %define CK_AR2_TAIL             59  ; kernels/k_cb_ar_tail_tp4_ergo (two-hop AR + residual blend + both row norms)
 %define CK_AR2_NORM             60  ; the same source with AR_NORM (two-hop AR + output RMSNorm -> f32: the shared expert)
-%define CK_DG_BASE              61  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_AR1W_TAIL            61  ; kernels/k_cb_ar1w_tail_tp4_ergo (small steps: one-hop AR + tail, 32 single-wave workgroups a row)
+%define CK_AR1W_NORM            62  ; the same source with AR_NORM
+%define CK_DG_BASE              63  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_COUNT                (CK_DG_BASE + CK_DG_N)
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
@@ -411,6 +413,8 @@ struc CbAt
     .add:               resq 1          ; f32 [M, 8192] added to the sum, or 0
     .rs:                resd 1          ; inbox slots (cb_ar_begin)
     .ag:                resd 1
+    .epoch:             resd 1          ; tag of the row exchange in k_cb_ar1w_tail_tp4_ergo: new for every collective
+                        resd 1
 endstruc
 
 ; --- Externs: ergo_serve_main / safetensors_ergo / kfd_mgpu ---
@@ -520,6 +524,8 @@ kn_57: db 'k_cb_attn_bf16kvw_q16_ergo.bin',0
 kn_58: db 'k_cb_attn_bf16kvw_q8_ergo.bin',0
 kn_59: db 'k_cb_ar_tail_tp4_ergo.bin',0
 kn_60: db 'k_cb_ar_norm_tp4_ergo.bin',0
+kn_61: db 'k_cb_ar1w_tail_tp4_ergo.bin',0
+kn_62: db 'k_cb_ar1w_norm_tp4_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
@@ -530,7 +536,7 @@ cb_kname_tbl:
     dq kn_10, kn_11, kn_12, kn_13, kn_14, kn_15, kn_16, kn_17, kn_18, kn_19
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
-    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60
+    dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -564,13 +570,20 @@ global ergo_pf16
 global ergo_attn_bf16
 global ergo_attn_bf16kv
 ergo_ar_ov:         dd 0                ; 1 (needs the second AQL queue): shared expert + FFN all-reduce in 4 row chunks, AR on queue B
+global ergo_sh_q2, ergo_shq2_max
+extern kfd_mgpu_signal_nobar
+ergo_sh_q2:         dd 1                ; 1 (needs the second AQL queue): token-parallel steps run the shared expert on queue B, beside
+                                        ;    the router, the expert buckets and the routed experts of queue A
+ergo_shq2_max:      dd 2048             ; ... in steps of up to this many rows (larger ones are no faster)
+cb_shq2_now:        dd 0                ; this step takes that path
 ergo_moe_v3:        dd 1                ; 1: BM 64 tier through the agy v3 up/down images (CK_T4_UP_V3 / DN_V3)
 cb_kern_count:      dd CK_COUNT
 ergo_swa_cap:       dd 4                ; max split-KV count of the sliding-window layers
+ergo_swa1_min:      dd 512              ; ... which take one split in steps of more rows than this (0 = never)
 ergo_gsp_tgt:       dd 1024             ; global layers: target workgroups and max split-KV count
 ergo_gsp_cap:       dd 64
 ergo_gw:            dd 1                ; 1: balanced splits on the global layers (work maps), 0: one split count for all tiles
-ergo_gw_tgt:        dd 2048             ; workgroups of the decode / verify tiles
+ergo_gw_tgt:        dd 1000             ; workgroups of the decode / verify tiles (1,024 of them run at once: 4 a CU by LDS)
 ergo_gw_pf_tgt:     dd 2048             ; workgroups of the prefill tiles
 ergo_gw_minch:      dd 4                ; at least this many 128-key chunks a workgroup
 ergo_gw_minlen:     dd 8192             ; longest context of the step from which the maps are used
@@ -580,7 +593,8 @@ ergo_ar1_max:       dd 64               ; plain all-reduces of up to this many r
 ergo_ar_tail:       dd 1                ; 1: all-reduce + residual blend + norms in one kernel (CK_AR2_TAIL), and in small steps the
                                         ;    shared expert's all-reduce + norm (CK_AR2_NORM) beside the expert up GEMM; 0: separate kernels
 cb_ar_tail_now:     dd 0                ; this step takes that path
-global ergo_ar_tail
+ergo_ar1w_max:      dd 0                ; those of up to this many rows take the one-hop single-wave kernels (CK_AR1W_*)
+global ergo_ar_tail, ergo_ar1w_max
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
@@ -604,6 +618,10 @@ ergo_shtp_min_m:    dd 0
 %endif
 ergo_dense_gl:      dd 1                ; 1: dense GEMMs through cb_disp_dense's Gluon images; 0: cb_disp_gemm_bf16_opt only
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
+ergo_kstamp_dsp:    dd 0                ; 1: stamp the drafter's steps instead of the forwards
+global ergo_kstamp_dsp
+align 8
+cb_ks_dsp_args:     times CbFwdArgs_size db 0
                     dd 0
 ergo_kstamp_path:   dq 0                ; char*: output file (truncated at init)
 cb_ks_fd:           dd -1
@@ -617,7 +635,7 @@ ergo_cb_debug_layers: dd 0              ; bring-up: > 0 = stop after that many l
 global cb_df_overlap_fn
 cb_df_overlap_fn:   dq 0                ; kept for the serve layer (no drafter: never called)
 global cb_df_splits, cb_swa_splits
-global ergo_sm_ov, ergo_swa_cap, ergo_gsp_tgt, ergo_gsp_cap, ergo_ar1_max
+global ergo_sm_ov, ergo_swa_cap, ergo_swa1_min, ergo_gsp_tgt, ergo_gsp_cap, ergo_ar1_max
 global cb_kern_va, cb_kern_count, cb_ws   ; forward bench: kernel hot-swap, buffer census
 cb_df_splits:       dd 0                ; Muse env knobs referenced by the serve layer; unused
 cb_swa_splits:      dd 0
@@ -1237,6 +1255,9 @@ cb_kstamp_init:
 ; cb_kstamp_begin(rdi = CbFwdArgs*, esi = n_lm): on every ergo_kstamp_period-th forward,
 ; record the batch shape and arm stamps. Preserves every register.
 cb_kstamp_begin:
+    cmp     dword [ergo_kstamp_dsp], 0
+    jne     cb_kstamp_begin_any.ret0
+cb_kstamp_begin_any:
     cmp     dword [ergo_kstamp_period], 0
     je      .ret0
     push    rax
@@ -1381,7 +1402,22 @@ cb_ks_harvest:
     jmp     .ck_lp
 .ck_hit:
     mov     [r15 + 6], dx
+    jmp     .ck_out
 .ck_done:
+    imul    r8d, ebx, 9                         ; the drafter's kernels (DSK_COUNT): 0x8000 + id
+    xor     edx, edx
+.dk_lp:
+    lea     r10d, [r8d + edx]
+    cmp     rax, [dsp_kern + r10*8]
+    je      .dk_hit
+    inc     edx
+    cmp     edx, 9
+    jb      .dk_lp
+    jmp     .ck_out
+.dk_hit:
+    or      edx, 0x8000
+    mov     [r15 + 6], dx
+.ck_out:
     add     r15, CB_KS_DISP_REC
     inc     r13d
     inc     ecx
@@ -2813,6 +2849,13 @@ cb_ar_begin:
     mov     [cb_at + CbAt.rs], eax
     call    cb_next_ag_slot
     mov     [cb_at + CbAt.ag], eax
+    mov     eax, [cb_at + CbAt.epoch]
+    inc     eax
+    and     eax, 0x3FFFFFFF
+    jnz     .ep_ok
+    inc     eax
+.ep_ok:
+    mov     [cb_at + CbAt.epoch], eax
     mov     dword [cb_fault_skip_now], 0
     mov     eax, [ergo_fault_lamp_skip]
     test    eax, eax
@@ -2824,7 +2867,8 @@ cb_ar_begin:
 .ret:
     ret
 
-; cb_disp_ar_tail(edi = g, esi = CK_AR2_TAIL | CK_AR2_NORM, edx = M); the rest in cb_at
+; cb_disp_ar_tail(edi = g, esi = CK_AR2_TAIL | CK_AR2_NORM, edx = M); the rest in cb_at. Up to ergo_ar1w_max rows go
+; through the one-hop single-wave image of the same job (CK_AR1W_TAIL / CK_AR1W_NORM, same kernarg but +0x5C)
 cb_disp_ar_tail:
     push    rbx
     push    r12
@@ -2866,20 +2910,34 @@ cb_disp_ar_tail:
     cmovb   ecx, r12d
     mov     [rax + 0x68], ecx               ; nwg = min(M, CB_AR2_NWG)
     mov     dword [rax + 0x6C], 0           ; spin limit: kernel default
-    mov     r12, rax
     shl     ecx, 8                          ; nwg * 256 threads
+    mov     r8d, 256
+    mov     r9d, 128
+    cmp     r12d, [ergo_ar1w_max]
+    ja      .k_ok
+    add     r13d, CK_AR1W_TAIL - CK_AR2_TAIL
+    mov     edx, [cb_at + CbAt.epoch]
+    mov     [rax + 0x5C], edx
+    mov     ecx, r12d
+    shl     ecx, 10                         ; 32 waves a row
+    mov     r8d, 32
+    xor     r9d, r9d
+.k_ok:
+    mov     r12, rax
     push    rcx
-    push    rcx
+    push    r8
+    push    r9
+    push    r9
     mov     edi, ebx
     mov     esi, r13d
     call    cb_get_kern
     mov     rsi, rax
-    pop     rcx
+    pop     r9
+    pop     r9
+    pop     r8
     pop     rcx
     mov     rdx, r12
     mov     edi, ebx
-    mov     r8d, 256
-    mov     r9d, 128
     call    kfd_mgpu_enqueue
 .ret:
     pop     r13
@@ -3895,6 +3953,125 @@ cb_attn_bf16_disp:
     pop     rbx
     ret
 
+; cb_shq2_set(r12 = CbFwdArgs*): [cb_shq2_now] = 1 when this step's shared expert goes to the second queue: token-parallel
+; steps, not the stamped ones (stamps serialize one queue). Preserves every register.
+cb_shq2_set:
+    push    rax
+    push    rcx
+    push    rdx
+    push    rsi
+    push    rdi
+    xor     edx, edx
+    cmp     dword [ergo_sh_q2], 0
+    je      .set
+    cmp     dword [g_q2_on], 0
+    je      .set
+    cmp     dword [ergo_ar_ov], 0
+    jne     .set
+    cmp     dword [cb_ks_on], 0
+    jne     .set
+    mov     ecx, [ergo_shtp_min_m]
+    test    ecx, ecx
+    jz      .set
+    cmp     [r12 + CbFwdArgs.M], ecx
+    jb      .set
+    mov     ecx, [r12 + CbFwdArgs.M]
+    cmp     ecx, [ergo_shq2_max]
+    ja      .set
+    xor     edi, edi
+    mov     esi, 1
+    call    ergo_get_layer          ; whole shared weights loaded? (clobbers rax rcx)
+    cmp     qword [rax + ErgoLayer.shared_dn_full], 0
+    je      .set
+    mov     edx, 1
+.set:
+    mov     [cb_shq2_now], edx
+    pop     rdi
+    pop     rsi
+    pop     rdx
+    pop     rcx
+    pop     rax
+    ret
+
+; cb_ov_next_sig(edi = g) -> rax = the next amd_signal_t of GPU g's ring (clobbers rcx)
+cb_ov_next_sig:
+    mov     ecx, edi
+    mov     eax, [cb_sig_cur + rcx*4]
+    inc     dword [cb_sig_cur + rcx*4]
+    and     eax, (CB_SIG_N - 1)
+    shl     rax, 6
+    shl     rcx, 18                 ; CB_SIG_N * 64
+    add     rax, rcx
+    add     rax, [cb_sig_pool]
+    ret
+
+; cb_shq2_start(edi = g, rsi = CbGpuWs*, rdx = ErgoLayer*, ecx = M): the token-parallel shared expert of GPU g (rows r0 .. r0 + n - 1,
+; as in .shtp_g) on the second queue. It starts once the packet before (the router GEMM, whose barrier waited for x_bf16) has
+; launched; cb_ov_sig[g] fires when the normed-output source sh_f32 is complete. n = 0: nothing is enqueued.
+cb_shq2_start:
+    push    rbx
+    push    rbp
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    sub     rsp, 8
+    mov     ebx, edi
+    mov     rbp, rsi
+    mov     r15, rdx
+    lea     eax, [rcx + 3]
+    shr     eax, 2                  ; q = ceil(M / 4)
+    mov     r12d, eax
+    imul    r12d, ebx
+    cmp     r12d, ecx
+    cmova   r12d, ecx               ; r0 = min(M, g q)
+    sub     ecx, r12d
+    cmp     ecx, eax
+    cmova   ecx, eax
+    mov     r13d, ecx               ; n = min(M - r0, q)
+    test    r13d, r13d
+    jz      .out
+    mov     edi, ebx
+    call    cb_ov_next_sig
+    mov     r14, rax
+    mov     edi, ebx
+    mov     rsi, r14
+    call    kfd_mgpu_signal_nobar   ; queue A: no barrier bit, processed right after the router GEMM's launch
+    mov     edi, ebx
+    mov     esi, 1
+    call    kfd_mgpu_select_queue
+    mov     edi, ebx
+    mov     rsi, r14
+    call    kfd_mgpu_wait_sig
+    mov     dword [cb_dg_alt], 1    ; own split-K scratch (the router GEMM runs beside)
+    mov     rcx, [rbp + CbGpuWs.x_bf16]
+    mov     eax, r12d
+    shl     rax, 14                 ; BF16 row = 16 KiB
+    add     rcx, rax
+    mov     r10, [r15 + ErgoLayer.shared_up_full]
+    CB_DENSE DG_L0UP, ebx, [rbp + CbGpuWs.ffn_mid_bf16], rcx, r10, r13d   ; relu(y)^2 -> bf16 [n, 8192]
+    mov     r10, [r15 + ErgoLayer.shared_dn_full]
+    CB_DENSE DG_L0DN, ebx, [rbp + CbGpuWs.sh_f32], [rbp + CbGpuWs.ffn_mid_bf16], r10, r13d   ; bf16 [n, 8192]
+    mov     dword [cb_dg_alt], 0
+    mov     edi, ebx
+    call    cb_ov_next_sig
+    mov     [cb_ov_sig + rbx*8], rax
+    mov     edi, ebx
+    mov     rsi, rax
+    call    kfd_mgpu_signal
+    mov     edi, ebx
+    xor     esi, esi
+    call    kfd_mgpu_select_queue
+.out:
+    add     rsp, 8
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbp
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; i32 ergo_cb_forward(rdi = const CbFwdArgs *args) -> eax = 0 or < 0
 ; 64-layer ragged paged continuous-batching Ergo forward (TP4/EP4)
@@ -4052,6 +4229,7 @@ muse_cb_forward_816b:
     mov     rdi, r12
     mov     esi, [rsp + 48]
     call    cb_kstamp_begin         ; sampled steps: arm per-kernel stamps (preserves all)
+    call    cb_shq2_set             ; [cb_shq2_now] from M (r12 = CbFwdArgs)
     rdtsc
     shl     rdx, 32
     or      rax, rdx
@@ -4474,6 +4652,12 @@ muse_cb_forward_816b:
     test    ecx, ecx
     jnz     .sp_glob
     mov     r11d, [ergo_swa_cap]
+    mov     edx, [ergo_swa1_min]
+    test    edx, edx
+    jz      .sp_tgt_ok
+    cmp     [rsp + 8], edx
+    jbe     .sp_tgt_ok
+    mov     r11d, 1                 ; many rows: the merge costs more than the shorter splits save
     jmp     .sp_tgt_ok
 .sp_glob:
     cmp     eax, 8192
@@ -5053,6 +5237,14 @@ muse_cb_forward_816b:
     mov     r10, [r8 + ErgoLayer.gate_kernel]
     mov     eax, [rsp + 8]
     CB_DENSE DG_ROUTER, ebx, [rbp + CbGpuWs.router_logits], [rbp + CbGpuWs.x_bf16], r10, eax
+    cmp     dword [cb_shq2_now], 0
+    je      .sq_no
+    mov     edi, ebx
+    mov     rsi, rbp
+    mov     rdx, [rsp + 24]
+    mov     ecx, [rsp + 8]
+    call    cb_shq2_start
+.sq_no:
     cmp     dword [cb_sm_ov_now], 0
     je      .ov_quant
     KSTAG   PH_SH_UP                ; small step: shared up beside the router GEMM (both read x_bf16 only)
@@ -5645,6 +5837,13 @@ muse_cb_forward_816b:
     mov     r13d, edx               ; n
     test    r13d, r13d
     jz      .shtp_next
+    cmp     dword [cb_shq2_now], 0
+    je      .shtp_gemm
+    mov     edi, ebx                ; ran on queue B (cb_shq2_start)
+    mov     rsi, [cb_ov_sig + rbx*8]
+    call    kfd_mgpu_wait_sig
+    jmp     .shtp_add
+.shtp_gemm:
     mov     rcx, [rbp + CbGpuWs.x_bf16]
     mov     eax, r12d
     shl     rax, 14                 ; BF16 row = 16 KiB
@@ -5656,6 +5855,7 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn_full]
     CB_DENSE DG_L0DN, ebx, [rbp + CbGpuWs.sh_f32], [rbp + CbGpuWs.ffn_mid_bf16], r10, r13d   ; bf16 [n, 8192]
+.shtp_add:
     KSTAG   PH_NORM_ACC
     ; routed partial rows r0.. (cb_p2p_a, BF16) += RMSNorm(shared rows) * shared_expert_output_norm
     mov     edi, ebx
@@ -6380,6 +6580,22 @@ cb_sync_bt_row:
 ; ============================================================================
 extern ergo_cb_dspark_step_df
 extern ergo_cb_dspark_capture
+extern dsp_kern
 ergo_cb_dflash2_step:
 muse_cb_dflash2_step:
-    jmp     ergo_cb_dspark_step_df
+    cmp     dword [ergo_kstamp_dsp], 0
+    je      ergo_cb_dspark_step_df
+    push    rbx                                 ; stamped: header M = context rows, n_tiles = drafting requests, n_lm = 0xD5
+    mov     rbx, rdi
+    lea     rdi, [cb_ks_dsp_args]
+    mov     eax, [rbx + CbDfArgs.n_ctx]
+    mov     [rdi + CbFwdArgs.M], eax
+    mov     eax, [rbx + CbDfArgs.c_draft]
+    mov     [rdi + CbFwdArgs.n_tiles], eax
+    mov     esi, 0xD5
+    call    cb_kstamp_begin_any
+    mov     rdi, rbx
+    call    ergo_cb_dspark_step_df
+    call    cb_kstamp_end
+    pop     rbx
+    ret
