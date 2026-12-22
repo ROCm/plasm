@@ -739,6 +739,15 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_draft_loop(*dloop - '0');
         fprintf(stderr, "server: draft sampling of up to 16 requests runs %s\n", dsv41_kernels[K_DRAFT_LOOP].blob);
     }
+    const char *par = getenv("DSV41_PAR");
+    if (par && strcmp(par, "0")) {
+        const char *pair = getenv("DSV41_PAIR_OVERLAP"), *sl = getenv("DSV41_SPLIT_LAYER");
+        if (par[0] < '1' || par[0] > '7' || par[1]) { fprintf(stderr, "server: DSV41_PAR=%s: want 0..7\n", par); return 2; }
+        if (pair && *pair && strcmp(pair, "0")) { fprintf(stderr, "server: DSV41_PAR conflicts with DSV41_PAIR_OVERLAP\n"); return 2; }
+        if ((par[0] - '0') & PL_PAR_ENGRAM && sl && !strcmp(sl, "1")) { fprintf(stderr, "server: DSV41_PAR bit 4 needs DSV41_SPLIT_LAYER 0 or 2\n"); return 2; }
+        dsv41_kernels_use_par(par[0] - '0');
+        fprintf(stderr, "server: decode steps of up to 16 rows start independent launches together (mask %s)\n", par);
+    }
     const char *sel1 = getenv("DSV41_SELECT1");
     if (sel1 && strcmp(sel1, "0")) {
         const char *pair = getenv("DSV41_PAIR_OVERLAP");
@@ -1133,6 +1142,8 @@ int main(int argc, char **argv) {
                 (unsigned long long)ofl.cancel_waits, (unsigned long long)ofl.fit_waits,
                 (unsigned long long)ofl.kicks);
     if (sv.ofl) dsv41_serve_offload_fini(&ofl);
+    if (dsv41_par_mask())
+        fprintf(stderr, "server: %llu launches started beside the one before\n", (unsigned long long)e.par_launches);
     if (dsv41_select1_enabled()) {
         uint64_t scans;
         const uint32_t stuck = dsv41_engine_select1_slow(&e, &scans);

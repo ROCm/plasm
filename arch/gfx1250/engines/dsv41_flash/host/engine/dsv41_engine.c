@@ -1160,6 +1160,7 @@ static void pool_enqueue(Dsv41Engine *e, uint32_t first, uint32_t last, int cont
 /* kernels whose workgroups wait for each other need their queue barriers */
 static int step_guard(const Dsv41Engine *e, const char **why) {
     if (e && dsv41_draft_loop_mode() && e->n_gpu != EN_RANKS && !e->allow_missing) { *why = "the draft loop needs four GPUs"; return -1; }
+    if (e && (dsv41_par_mask() & PL_PAR_ENGRAM) && e->split_layer == 1) { *why = "DSV41_PAR bit 4 moves Engram into layer 0: use DSV41_SPLIT_LAYER=2"; return -1; }
     if (!e || !e->overlap) return 0;
     if (dsv41_draft_loop_mode()) { *why = "the draft loop needs its queue barrier: the overlap mode must be off"; return -1; }
     if (dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -1; }
@@ -1205,18 +1206,55 @@ static uint32_t enqueue_readback(Dsv41Engine *e) {
     return (uint32_t)e->n_rank;
 }
 
+/* DSV41_PAR: launches that may start while earlier ones still run. All of these finish on their own (no workgroup
+ * waits for another launch, another workgroup or another GPU), so they cannot starve the launch they join, whose
+ * workgroups are all placed before them. */
+#ifndef EN_PAR_MUT
+#define EN_PAR_MUT 0      /* test mutants, see test_split.c */
+#endif
+static int en_par_kind(const Dsv41Launch *l) {
+    if (l->cluster > 1 || l->lamport_slot != 0xFFFF || !l->M || l->M > 48) return 0;   /* dkv: 3 x 16 rows */
+    switch (l->kernel) {
+    case K_CSA2: case K_INDEX_KEY: case K_INDEX_IQW: return PL_PAR_INDEX;
+    case K_DNORM: case K_DKV: return PL_PAR_DRAFT;
+    case K_EMBED: return l->layer >= PL_LAYERS ? PL_PAR_DRAFT : 0;
+    case K_ENGRAM_GATHER: return PL_PAR_ENGRAM;
+    case K_GEMM_M1: case K_GEMM_K16:
+        return l->epi ? 0 : l->wt == W_COMP ? PL_PAR_INDEX : l->wt == W_DPROJ || l->wt == W_DKV ? PL_PAR_DRAFT : l->wt == W_ENG_WKV ? PL_PAR_ENGRAM : 0;
+    default: return 0;
+    }
+}
+/* may others join this launch? Not cluster launches, inbox producers and consumers, or the single launches whose
+ * workgroups wait for each other */
+static int en_par_lead(const Dsv41Launch *l) {
+    return l->cluster <= 1 && l->lamport_slot == 0xFFFF && l->kernel != K_SELECT1 && l->kernel != K_MOE_MONO && l->kernel != K_DRAFT_LOOP;
+}
+
 /* e->enq_bar of [first, last) for enqueue_rank; the first packet of the range always has a barrier */
 static uint32_t step_bars(Dsv41Engine *e, uint32_t first, uint32_t last, int overlap, unsigned lp_mask,
                           uint8_t hz_rd[B_COUNT], uint8_t hz_wr[B_COUNT]) {
     const Dsv41Plan *P0 = e->step_plan;
     uint32_t bars = 0;
-    int any = 0;
+    int any = 0, open = 0;                       /* open: the launches since the last barrier accept another one */
+    const Dsv41Launch *tail = P0->n ? &P0->l[P0->n - 1] : NULL;
+    const int par = !overlap && tail && dsv41_kernel_ends_decode(tail->kernel) && P0->l[0].M <= 16 ? dsv41_par_mask() : 0;
     for (uint32_t i = first; i < last; ++i) {
         const Dsv41Launch *l = &P0->l[i];
         if (!e->grid[0][i] || !e->step_kern[i]->code[0]) { e->enq_bar[i] = 0; continue; }
         const int lp = lp_mask && any && en_lp_at(P0, e->grid[0], i, first, lp_mask);
-        const int bar = !lp && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any);
-        e->enq_bar[i] = bar ? 1 : lp ? 3 : 2;
+        int ov = 0;
+        if (par) {   /* hz: buffers of every launch since the last barrier */
+            const int hit = dsv41_engine_needs_barrier(l, hz_rd, hz_wr);
+            ov = !lp && any && open && (!hit || EN_PAR_MUT == 1) && ((en_par_kind(l) & par) || EN_PAR_MUT == 2);
+            if (!ov) {
+                memset(hz_rd, 0, B_COUNT); memset(hz_wr, 0, B_COUNT);
+                (void)dsv41_engine_needs_barrier(l, hz_rd, hz_wr);
+                open = !lp && en_par_lead(l);
+            }
+            e->par_launches += ov;
+        }
+        const int bar = !lp && !ov && (!overlap || dsv41_engine_needs_barrier(l, hz_rd, hz_wr) || !any);
+        e->enq_bar[i] = bar ? 1 : lp || ov ? 3 : 2;
         bars += bar; any = 1;
     }
     return bars;

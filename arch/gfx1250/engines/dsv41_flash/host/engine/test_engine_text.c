@@ -151,7 +151,7 @@ static int step(U n, U seed, U width, U it, int bad_rank, int expect_ok) {
             const uint8_t *code = (const uint8_t *)k->code[r] + (l->layer % e.code_copies) * k->code_stride;
             bad |= z->karg != e.kargs[r] + e.off[r][i] || z->grid_x != e.grid[r][i] * l->block || z->desc != code ||
                    (first || i == e.last_split_at ? z->sys != 1 : e.overlap ? z->sys == 1 :
-                    e.lamport_mask ? z->sys != 0 && z->sys != 3 : z->sys != 0);
+                    e.lamport_mask || dsv41_par_mask() ? z->sys != 0 && z->sys != 3 : z->sys != 0);
             first = 0; ++nq;
         }
         uint32_t rbq = 0;   /* then only the readback copy (staging on), nothing else on this GPU */

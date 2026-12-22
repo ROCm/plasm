@@ -133,6 +133,9 @@ int dsv41_kernels_use_head64(int mode) {
     return 0;
 }
 int  dsv41_head64_mode(void) { return g_head64; }
+static int g_par;
+int dsv41_kernels_use_par(int mask) { if (mask < 0 || mask > 7) return -1; g_par = mask; return 0; }
+int  dsv41_par_mask(void) { return g_par; }
 static int g_draft_loop;
 int dsv41_kernels_use_draft_loop(int mode) {
     if (mode < 0 || mode > 2) return -1;

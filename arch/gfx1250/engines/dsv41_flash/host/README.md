@@ -93,6 +93,11 @@ Opt-in environment variables:
   Other steps keep the separate rounds. Work groups wait for each other, so the queue barriers must be on
   (no overlap mode). Same results as the separate rounds. The engine checks the image identity.
 
+- `DSV41_PAR=mask` (decode steps of up to 16 rows) moves independent launches next to each other and starts them
+  together: 1 compressor, CSA2 and index key/query, 2 draft context beside the last attention, the head and its
+  exchange, 4 Engram beside the attention of the layer before. A launch joins only if it writes nothing that a
+  running one reads or writes, reads nothing that a running one writes, and waits for nobody. Needs
+  `--par-enqueue 1`; bit 4 needs `DSV41_SPLIT_LAYER` 0 or 2.
 - `DSV41_DRAFT_LOOP=1|2` runs the five draft sampling rounds and the confidence scores of up to 16 requests as one
   launch instead of 11; same tokens and scores. The ranks exchange their keys inside the launch. 1: one workgroup
   reads the peers' keys and wakes the others. 2: every workgroup reads them. Needs four GPUs, no overlap mode.

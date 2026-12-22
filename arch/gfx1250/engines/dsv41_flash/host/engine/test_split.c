@@ -25,6 +25,50 @@ static void on_kick(uint32_t n) {
 }
 static int inside(uint64_t p, const void *b, uint64_t n) { return p >= (uint64_t)(uintptr_t)b && p < (uint64_t)(uintptr_t)b + n; }
 
+/* DSV41_PAR, independent of the engine's own choice: a launch without barrier writes nothing that a launch since the
+ * last barrier reads or writes, and reads nothing that one writes. The sets are the declared buffers; every kernarg
+ * pointer (and record pointer of the index launches) into the arena must be one of them. */
+static uint32_t pars;
+static void par_sets(const Dsv41Launch *l, uint8_t v[B_COUNT]) {   /* 1 read, 2 written */
+    memset(v, 0, B_COUNT);
+    for (int j = 0; j < l->n_rd; ++j) v[l->rd[j]] |= l->rd[j] == B_COUNTERS || (l->rd[j] >= B_INBOX0 && l->rd[j] <= B_INBOX2) || (l->zrd >> j & 1) ? 3 : 1;
+    for (int j = 0; j < l->n_wr; ++j) v[l->wr[j]] |= 2;
+}
+static void par_ptrs(int r, const Dsv41Launch *l, const uint8_t *ka, uint32_t bytes, const uint8_t v[B_COUNT]) {
+    for (uint32_t o = 0; o + 8 <= bytes; o += 8) {
+        uint64_t p; memcpy(&p, ka + o, 8);
+        if (!inside(p, e.arena_va[r], e.arena.total)) continue;
+        const uint64_t at = p - (uint64_t)(uintptr_t)e.arena_va[r];
+        int ok = 0, b0 = 0;
+        for (int b = 1; b < B_COUNT; ++b) if (e.arena.size[b] && at >= e.arena.off[b] && at < e.arena.off[b] + e.arena.size[b]) { b0 = b; ok |= v[b] != 0; }
+        CHECK(ok, "kernel %u layer %u: pointer at byte %u into undeclared buffer %d", l->kernel, l->layer, o, b0);
+    }
+}
+static void par_join(int r, uint32_t lead, uint32_t i, const uint32_t *off, const uint32_t *grid) {
+    static const uint8_t never[] = {K_SELECT1, K_MOE_MONO, K_DRAFT_LOOP, K_AR_PUSH, K_HC_SEAM, K_HC_POST, K_HC_MIX};
+    const Dsv41Launch *l = e.plan[r].l;
+    uint8_t a[B_COUNT], b[B_COUNT];
+    par_sets(l + i, b);
+    const int kn = l[i].kernel, wt = l[i].wt, gemm = kn == K_GEMM_M1 || kn == K_GEMM_K16;
+    CHECK(kn == K_CSA2 || kn == K_INDEX_KEY || kn == K_INDEX_IQW || kn == K_DNORM || kn == K_DKV || kn == K_ENGRAM_GATHER || (kn == K_EMBED && i) ||
+          (gemm && !l[i].epi && (wt == W_COMP || wt == W_DPROJ || wt == W_DKV || wt == W_ENG_WKV)), "launch %u (kernel %d) is not on the list", i, kn);
+    for (uint32_t k = lead; k <= i; ++k) {
+        if (!grid[k]) continue;
+        par_sets(l + k, a);
+        const uint8_t *ka = e.kargs[r] + off[k];
+        par_ptrs(r, l + k, ka, dsv41_kernels[l[k].kernel].karg_size, a);
+        if (l[k].kernel == K_INDEX_KEY || l[k].kernel == K_INDEX_IQW) {
+            const uint8_t *rec; memcpy(&rec, ka, 8);
+            par_ptrs(r, l + k, rec, (l[k].kernel == K_INDEX_KEY ? grid[k] * 64u : grid[k] / 160u * 96u), a);
+        }
+        CHECK(l[k].cluster <= 1 && l[k].lamport_slot == 0xFFFF, "launch %u beside a cluster launch or an inbox user %u", i, k);
+        for (unsigned z = 0; z < sizeof never; ++z) CHECK(l[k].kernel != never[z], "launch %u beside kernel %u", i, never[z]);
+        if (k == i) break;
+        for (int q = 1; q < B_COUNT; ++q) CHECK(!((a[q] & 2 && b[q]) || (b[q] & 2 && a[q])), "launches %u and %u run together and share a written buffer %d", k, i, q);
+    }
+    ++pars;
+}
+
 static uint32_t cut_launch;   /* launches before this one belong to the first doorbell; plan n: single doorbell */
 static void check_step(void) {
     static uint8_t *ref;
@@ -34,7 +78,7 @@ static void check_step(void) {
     CHECK(nkick == (cut_launch < n ? 2u : 1u), "%u doorbells", nkick);
     CHECK(nkick && kick[nkick - 1 < MAXK ? nkick - 1 : 0].n == fake_n, "the last doorbell does not cover every packet");
     for (int r = 0; r < e.n_rank; ++r) {
-        uint32_t unb = 0, i = 0, nq = 0;
+        uint32_t unb = 0, i = 0, nq = 0, lead = 0;
         const char *why = "";
         if (dsv41_kargs_build(&e.plan[r], &e.arena, &e.bind[r], ref, e.kargs_cap, off, grid, &unb, &why)) { CHECK(0, "reference build: %s", why); return; }
         for (uint32_t q = base_n; q < fake_n; ++q) {
@@ -63,9 +107,11 @@ static void check_step(void) {
             /* barrier bits: SYSTEM at the first packet and at part B's first, else barrier or a proven Lamport pair */
             const int sys = z->sys;
             if (i == e.last_split_at) CHECK(sys == 1, "rank %d: part B does not start with a SYSTEM barrier (%d)", r, sys);
+            else if (sys == 3 && dsv41_par_mask() && e.plan[r].l[i].kernel != K_HC_SEAM && e.plan[r].l[i].kernel != K_HC_POST) par_join(r, lead, i, off, grid);
             else if (sys == 3) CHECK(i && i != e.last_split_at && e.plan[r].l[i].kernel != e.plan[r].l[i - 1].kernel &&
                                      (e.plan[r].l[i].kernel == K_HC_SEAM || e.plan[r].l[i].kernel == K_HC_POST) && e.lamport_mask, "launch %u overlapped", i);
             else CHECK(sys == (nq == 0), "rank %d launch %u flags %d", r, i, sys);
+            if (sys != 3) lead = i;
             ++i; ++nq;
         }
         while (i < n && !grid[i]) ++i;
@@ -120,6 +166,8 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gemm_m32_mask(7); dsv41_kernels_use_gemm_k4_mask(15); dsv41_kernels_use_gemm_k8_mask(31);
     }
     if (getenv("DSV41_SELECT1")) dsv41_kernels_use_select1(1);
+    if (getenv("SPLIT_WQB")) { dsv41_kernels_use_wqb_in(1); if (atoi(getenv("SPLIT_WQB")) > 1) dsv41_kernels_use_gemm_c8_mask(3); }
+    if (getenv("DSV41_PAR") && dsv41_kernels_use_par(atoi(getenv("DSV41_PAR")))) return 2;
     if (getenv("DSV41_DRAFT_LOOP") && dsv41_kernels_use_draft_loop(atoi(getenv("DSV41_DRAFT_LOOP")))) return 2;
     if (dsv41_engine_use_code_copies(getenv("DSV41_CODE_COPIES"))) return 2;
     if (dsv41_engine_init(&e, EN_RANKS, 96, PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_SEED_HEAD, 4096, (const char *const *)argv + 2, !prod, &why)) {
@@ -179,6 +227,10 @@ int main(int argc, char **argv) {
         nkick = 0;
         CHECK(step(4, 1, 24, 0, -1, 1) != 0 && nkick == 0, "a step ran after a part B error");
         printf("part B error: drained, engine refuses later steps\n");
+    }
+    if (dsv41_par_mask()) {
+        CHECK(pars && e.par_launches * EN_RANKS >= pars, "no launch was joined");
+        printf("DSV41_PAR %d: %u launches started beside the one before\n", dsv41_par_mask(), pars / EN_RANKS);
     }
     dsv41_engine_threads(&e, 0);
     printf(fails ? "SPLIT_FAIL (%d)\n" : "SPLIT_OK\n", fails);

@@ -28,14 +28,20 @@ test_split: test_split.c test_engine_text.c $(SPLIT_SRC) $(ENGINE)
 	$(CC) $(CFLAGS) -I$(E24B) -o $@ test_split.c $(SPLIT_SRC) $(SPLIT_LIB)
 	$(CC) $(CFLAGS) -I$(E24B) $(TSAN) -o $@_tsan test_split.c $(SPLIT_SRC) $(SPLIT_LIB)
 	for m in 1 2 3 5; do $(CC) $(CFLAGS) -I$(E24B) -DEN_SPLIT_MUT=$$m -o $@_m$$m test_split.c $(SPLIT_SRC) $(SPLIT_LIB) || exit 1; done
+	for m in 1 2; do $(CC) $(CFLAGS) -I$(E24B) -DEN_PAR_MUT=$$m -o $@_p$$m test_split.c $(SPLIT_SRC) $(SPLIT_LIB) || exit 1; done
 STEP_ENVS = A=1 DSV41_SPLIT_LAYER=1 DSV41_SPLIT_LAYER=2 DSV41_EARLY_KICK=40
+# DSV41_PAR: bit 4 is refused with the split at layer 1, so that combination uses 3
+PAR_ENVS = "DSV41_SPLIT_LAYER=1 DSV41_PAR=3" "DSV41_SPLIT_LAYER=2 DSV41_PAR=7" "DSV41_EARLY_KICK=40 DSV41_PAR=7" "DSV41_PAR=1" "DSV41_PAR=2" "DSV41_PAR=4"
 test_steps: test_split
 	set -e; for v in $(STEP_ENVS); do for p in B=1 "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_WORKER_SPIN_US=500 DSV41_LAMPORT_OVERLAP=11" \
 	  "SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_SELECT1=1 DSV41_DRAFT_LOOP=1 DSV41_CODE_COPIES=4"; do \
 	  env $$v $$p ./test_split $(LUT) $(BLOBS) > split.log 2>&1 && grep -q "^SPLIT_OK" split.log; \
 	  env $$v $$p SPLIT_STEPS=200 ./test_split_tsan $(LUT) $(BLOBS) > split_tsan.log 2>&1 && ! grep -q "data race" split_tsan.log; done; done
 	for m in split_m1 split_m2 split_m3 split_m5; do rc=0; DSV41_SPLIT_LAYER=2 ./test_$$m $(LUT) $(BLOBS) > $$m.log 2>&1 || rc=$$?; test $$rc -eq 1 && grep -q "^SPLIT_FAIL" $$m.log || exit 1; done
-	@echo "random steps, thread sanitizer, 4 mutants caught: STEPS_OK"
+	set -e; for v in $(PAR_ENVS); do for p in "SPLIT_STAGE=1 DSV41_SELECT1=1 DSV41_DRAFT_LOOP=1 DSV41_LAMPORT_OVERLAP=11" "SPLIT_STAGE=1 SPLIT_WQB=1" "SPLIT_WQB=2"; do \
+	  env SPLIT_PROD=1 $$v $$p ./test_split $(LUT) $(BLOBS) > split.log 2>&1 && grep -q "^SPLIT_OK" split.log; done; done
+	for m in split_p1 split_p2; do rc=0; SPLIT_PROD=1 SPLIT_STAGE=1 DSV41_PAR=7 ./test_$$m $(LUT) $(BLOBS) > $$m.log 2>&1 || rc=$$?; test $$rc -eq 1 && grep -q "share a written buffer\|not on the list" $$m.log || exit 1; done
+	@echo "random steps, thread sanitizer, 6 mutants caught: STEPS_OK"
 
 test: test_split test_code_copies test_lamport test_engine test_engine_tdm test_engine_tdm5 test_engine_c512 test_engine_c512_oldrt test_engine_l0_dry test_engine_text test_kvmem test_text_window $(FIX) nopush notg16 notg1v2 test_lp_gate noc8 test_engine_oldrt
 	$(MAKE) test_steps

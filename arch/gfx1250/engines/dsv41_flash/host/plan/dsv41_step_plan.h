@@ -262,6 +262,16 @@ int  dsv41_kernels_use_draft_loop(int mode);   /* 0..2, else -1 */
 int  dsv41_draft_loop_mode(void);
 /* last launch of a step with draft outputs */
 static inline int dsv41_kernel_ends_decode(int k) { return k == K_CONFIDENCE || k == K_DRAFT_LOOP; }
+/* opt-in (DSV41_PAR=mask): decode steps of up to 16 rows are reordered so that launches that share no written buffer
+ * are neighbours; the engine then starts them together (en_par_kind). Bit 1: compressor, CSA2 and index key beside the
+ * attention input launches of the owner layers. Bit 2: draft context (dproj, norm, dkv) beside the last target
+ * attention, the head and its exchange. Bit 4: Engram gather and GEMM beside the attention of the layer before.
+ * Every pair of launches that share a written buffer keeps its order (test_par). Needs PL_FUSE_EPI. */
+#define PL_PAR_INDEX  1
+#define PL_PAR_DRAFT  2
+#define PL_PAR_ENGRAM 4
+int  dsv41_kernels_use_par(int mask);      /* 0..7, else -1 */
+int  dsv41_par_mask(void);
 /* opt-in (DSV41_SELECT1=1): the index planner replaces the K_SELECT rounds of a layer by one K_SELECT1 launch where
  * dsv41_select1_plan() accepts the step. The template keeps K_SELECT. The workgroups wait for each other, so the
  * launch needs its queue barrier. Set before dsv41_arena_init. */
