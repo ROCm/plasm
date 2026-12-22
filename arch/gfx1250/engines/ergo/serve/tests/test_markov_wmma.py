@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT
 """Test k_dsp_markov_wmma against numpy (float64) and k_dsp_markov_bias.
 
-Same options as test_topk_hist_ergo.py. The biased rows may differ from the float64 result by at most
-twice the old kernel's largest error; every other row of the logits must keep its bits. --time also
-times bias + top-K, the two dispatches of a draft step, old pair against new pair.
+Same options as test_topk_hist_ergo.py. The old kernel must be within 1e-4 of the float64 result, the
+new one within twice the old one's largest error; every other row of the logits must keep its bits.
+--time also times bias + top-K, the two dispatches of a draft step, old pair against new pair.
 """
 import argparse
 import re
@@ -94,7 +94,7 @@ def main():
             if not np.array_equal(y[keep].view(np.uint32), b.x[keep].view(np.uint32)):
                 bad += 1
                 print(f"  FAIL c {c}: {tag} kernel changed another row")
-        ok = err["new"] <= 2 * err["old"] and np.abs(ref - b.x[rows]).max() > 0.5
+        ok = err["old"] < 1e-4 and err["new"] <= 2 * err["old"] and np.abs(ref - b.x[rows]).max() > 0.5
         bad += not ok
         print(f"c {c:2d}: largest error old {err['old']:.2e} new {err['new']:.2e} (bias up to "
               f"{np.abs(ref - b.x[rows]).max():.1f}) {'ok' if ok else 'FAIL'}", flush=True)

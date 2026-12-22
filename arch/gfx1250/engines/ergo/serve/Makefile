@@ -113,7 +113,8 @@ TEP4_KERNELS := \
 	ergo_moe_up_m64_n256_k256_b2_w4m2 \
 	ergo_moe_dn_m64_n256_k256_b2_w4m2 \
 	ergo_moe_up_m64_n256_k256_v3_agy \
-	ergo_moe_dn_m64_n256_k256_v3_agy
+	ergo_moe_dn_m64_n256_k256_v3_agy \
+	ergo_dense_lmhead
 
 # BM 64 / 128 bucket images: k_cb_moe_bucket_m32_ergo.asm with BM_LOG2 6 / 7 (prefill tiles for the tep4 GEMMs)
 BUCKET_BM_KERNELS := k_cb_moe_bucket_m64_ergo k_cb_moe_bucket_m128_ergo

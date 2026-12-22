@@ -58,7 +58,7 @@ extern ergo_moe_v3
 extern ergo_pf16
 extern ergo_attn_bf16
 extern ergo_attn_bf16kv
-extern ergo_fast_topk, g_dsp_fast_markov
+extern ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows, ergo_lm_dense
 extern ergo_ar_ov, ergo_sh_q2, ergo_shq2_max, ergo_swa1_min
 extern sched_fast_radix, sched_h1, sched_h1_limit, sched_mixed_cap, sched_pd_interval, sched_swa_trim_keep
 extern sched_swa_ckpt, sched_swa_radix_commit_first, sched_evict_batch
@@ -169,6 +169,8 @@ s_shq2_max:     db '--sh-q2-max',0
 s_swa1_min:     db '--swa-one-split',0
 s_fast_topk:    db '--fast-topk',0
 s_dsp_mk:       db '--dsp-fast-markov',0
+s_dsp_lmr:      db '--dsp-lm-rows',0
+s_lm_dense:     db '--lm-dense',0
 align 8
 int_flag_tbl:
     dq s_fast_radix, sched_fast_radix   ; 1: radix appends resume at the request's tail node, 0: walk from the root
@@ -191,6 +193,8 @@ int_flag_tbl:
     dq s_swa1_min,   ergo_swa1_min      ; sliding-window layers take one KV split in steps of more rows than this (0 = never)
     dq s_fast_topk,  ergo_fast_topk     ; 1: one-pass top-K sampling kernel for the target and the drafter
     dq s_dsp_mk,     g_dsp_fast_markov  ; 1: the drafter's Markov bias on the matrix units
+    dq s_dsp_lmr,    g_dsp_lm_rows      ; 1: the drafter's final norm and LM head run on the K drafted rows of a request, 0: on all 8
+    dq s_lm_dense,   ergo_lm_dense      ; 1: LM heads of 17..48 rows through k_cb_lmhead_m48_ergo, larger ones in 128-row tiles (ergo_dense_lmhead)
     dq s_ar1w_max,   ergo_ar1w_max      ; ... with the one-hop single-wave kernel for steps of up to this many rows
     dq 0
 msg_dsp_ok:     db '[ERGO-SERVE] DSpark drafter on: verify rows = K + 1',10,0

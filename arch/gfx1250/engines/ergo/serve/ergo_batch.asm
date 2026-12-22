@@ -212,6 +212,7 @@ default rel
 %include "tep4/kernels/ergo_moe_dn_m64_n256_k256_b2_w4m2.inc"
 %include "tep4/kernels/ergo_moe_up_m64_n256_k256_v3_agy.inc"
 %include "tep4/kernels/ergo_moe_dn_m64_n256_k256_v3_agy.inc"
+%include "tep4/kernels/ergo_dense_lmhead.inc"
 %define T4U(f)                  ERGO_MOE_UP_M16_N128_K512_B2_ %+ f
 %define T4D(f)                  ERGO_MOE_DN_M16_N128_K512_B2_ %+ f
 %if (ERGO_MOE_UP_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_UP_M32_N128_K512_B2_KARG_SIZE) || (ERGO_MOE_DN_M16_N128_K512_B2_KARG_SIZE != ERGO_MOE_DN_M32_N128_K512_B2_KARG_SIZE)
@@ -327,7 +328,14 @@ default rel
 %define CK_AR1W_NORM            62  ; the same source with AR_NORM
 %define CK_DG_BASE              63  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
-%define CK_COUNT                (CK_DG_BASE + CK_DG_N)
+%define CK_REQUIRED             (CK_DG_BASE + CK_DG_N)  ; ids below: always loaded
+%define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
+%define CK_LM_DENSE             (CK_REQUIRED + 1)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
+%define CK_COUNT                (CK_REQUIRED + 2)
+%define LM_M48_ROWS             48
+%define LM_M48_BLOCK            32
+%define LM_M48_GRID             (1024 * LM_M48_BLOCK)
+%define LM_M48_LDS              80640
 %define CB_PF_TILE_Q            32              ; k_cb_gqa_pf_fp8_ergo query tokens a tile
 %define CB_PF_LDS               36848           ; its LDS bytes (build/ergo_attn_pf_fp8_q32_n64_b2_w4.inc)
 %define CB_PF_KA                112
@@ -452,10 +460,11 @@ section .rodata
 %defstr CB_REQS_TEXT CB_MAX_REQS
 %defstr CB_PAGES_TEXT CB_KV_FULL_PAGES
 %defstr CB_SWA_PAGES_TEXT CB_KV_SWA_PAGES
-%defstr CB_COUNT_TEXT CK_COUNT
+%defstr CB_COUNT_TEXT CK_REQUIRED
 m_cb_init_ok:       db 'ERGO-CB: continuous batching engine READY (c=1..', CB_REQS_TEXT, ', ', CB_PAGES_TEXT, ' global + ', CB_SWA_PAGES_TEXT, ' SWA FP8 KV pages, ', CB_COUNT_TEXT, ' kernels)',10,0
 m_cb_init_err:      db 'ERGO-CB FATAL: init failed err=',0
 m_cb_kern_err:      db 'ERGO-CB FATAL: missing kernel: ',0
+m_cb_kern_warn:     db 'ERGO-CB WARNING: kernel not loaded, its switch is off: ',0
 m_cb_nl:            db 10,0
 m_ks_on:            db 'ERGO-CB: kstamp on: every ',0
 m_ks_on2:           db '-th forward, GPU realtime ticks/s = ',0
@@ -527,6 +536,8 @@ kn_60: db 'k_cb_ar_norm_tp4_ergo.bin',0
 kn_61: db 'k_cb_ar1w_tail_tp4_ergo.bin',0
 kn_62: db 'k_cb_ar1w_norm_tp4_ergo.bin',0
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
+kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
+kn_lm_dense: db 'ergo_dense_lmhead.bin',0
 align 8
     CB_DG_TABLES                        ; ergo_dense_sel.inc: cb_dg_geom, cb_dg_site (per-site M ranges)
 
@@ -538,6 +549,7 @@ cb_kname_tbl:
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
+    dq kn_lm_m48, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
 %endif
@@ -617,6 +629,9 @@ ergo_shtp_min_m:    dd ERGO_SHTP_MIN_M
 ergo_shtp_min_m:    dd 0
 %endif
 ergo_dense_gl:      dd 1                ; 1: dense GEMMs through cb_disp_dense's Gluon images; 0: cb_disp_gemm_bf16_opt only
+global ergo_lm_dense
+ergo_lm_dense:      dd 0                ; 1: LM heads (target and drafter) of 17..48 rows through k_cb_lmhead_m48_ergo, larger ones
+                                        ;    through ergo_dense_lmhead; ergo_cb_init clears it when an image is missing
 ergo_kstamp_period: dd 0                ; > 0: per-kernel stamps on every N-th forward (set before ergo_cb_init)
 ergo_kstamp_dsp:    dd 0                ; 1: stamp the drafter's steps instead of the forwards
 global ergo_kstamp_dsp
@@ -908,6 +923,9 @@ cb_load_kern_one:
     jns     .opened
 
     lea     rdi, [m_cb_kern_err]
+    lea     rax, [m_cb_kern_warn]
+    cmp     dword [rsp + 0], CK_REQUIRED
+    cmovae  rdi, rax
     call    muse_print_str
     mov     rdi, r12
     call    muse_print_str
@@ -1404,14 +1422,15 @@ cb_ks_harvest:
     mov     [r15 + 6], dx
     jmp     .ck_out
 .ck_done:
-    imul    r8d, ebx, 9                         ; the drafter's kernels (DSK_COUNT): 0x8000 + id
+    mov     r8d, [dsp_kern_count]               ; the drafter's kernels: 0x8000 + id
+    imul    r8d, ebx
     xor     edx, edx
 .dk_lp:
     lea     r10d, [r8d + edx]
     cmp     rax, [dsp_kern + r10*8]
     je      .dk_hit
     inc     edx
-    cmp     edx, 9
+    cmp     edx, [dsp_kern_count]
     jb      .dk_lp
     jmp     .ck_out
 .dk_hit:
@@ -1477,14 +1496,27 @@ muse_cb_init:
     ; 1. Load all kernels
     xor     ebx, ebx
 .ld_k:
-    cmp     ebx, CK_COUNT
-    jge     .alloc_shared
+    cmp     ebx, CK_REQUIRED
+    jge     .ld_opt
     mov     edi, ebx
     call    cb_load_kern_one
     test    eax, eax
     js      .fail
     inc     ebx
     jmp     .ld_k
+.ld_opt:
+    cmp     dword [ergo_lm_dense], 0
+    je      .alloc_shared
+    mov     edi, ebx
+    call    cb_load_kern_one
+    test    eax, eax
+    js      .no_lm_dense
+    inc     ebx
+    cmp     ebx, CK_COUNT
+    jb      .ld_opt
+    jmp     .alloc_shared
+.no_lm_dense:
+    mov     dword [ergo_lm_dense], 0
 
 .alloc_shared:
     ; 2. Coherent GTT: argmax vals+ids (2 x 64 KiB), shared meta (512 KiB)
@@ -1905,6 +1937,71 @@ cb_disp_gemm_bf16_opt:
     mov     [rsp + 8], eax          ; K
     mov     eax, [rsp + 96]
     mov     [rsp + 12], eax         ; out_bf16 (0=F32, 1=BF16)
+
+    ; the shape identifies an LM head: no other GEMM has N = MS_VOCAB_PER_GPU. Up to 16 rows keep the
+    ; 16-row tiles.
+    cmp     dword [ergo_lm_dense], 0
+    je      .not_lm
+    cmp     dword [rsp + 0], 16
+    jbe     .not_lm
+    test    eax, eax
+    jnz     .not_lm
+    cmp     dword [rsp + 4], MS_VOCAB_PER_GPU
+    jne     .not_lm
+    cmp     dword [rsp + 8], MS_HIDDEN
+    jne     .not_lm
+    cmp     dword [rsp + 0], LM_M48_ROWS
+    ja      .lm_dense
+    mov     edi, ebx
+    mov     esi, 32
+    call    cb_alloc_ka
+    mov     rbp, rax
+    mov     [rax + 0x00], r12
+    mov     [rax + 0x08], r13
+    mov     [rax + 0x10], r14
+    mov     ecx, [rsp + 0]
+    mov     [rax + 0x18], rcx       ; M
+    mov     edi, ebx
+    mov     esi, CK_LM_M48
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     edi, ebx
+    mov     rdx, rbp
+    mov     ecx, LM_M48_GRID
+    mov     r8d, LM_M48_BLOCK
+    mov     r9d, LM_M48_LDS
+    call    kfd_mgpu_enqueue
+    jmp     .opt_done
+.lm_dense:
+    mov     edi, ebx
+    mov     esi, ERGO_DENSE_LMHEAD_KARG_SIZE
+    call    cb_alloc_ka
+    mov     rbp, rax
+    mov     rdi, rax
+    xor     eax, eax
+    mov     ecx, ERGO_DENSE_LMHEAD_KARG_SIZE / 8
+    rep     stosq                   ; the image has no use for the pointers left null
+    mov     [rbp + ERGO_DENSE_LMHEAD_KA_Y], r12
+    mov     [rbp + ERGO_DENSE_LMHEAD_KA_X], r13
+    mov     [rbp + ERGO_DENSE_LMHEAD_KA_W], r14
+    mov     ecx, [rsp + 0]
+    mov     [rbp + ERGO_DENSE_LMHEAD_KA_M], ecx
+    mov     [rbp + ERGO_DENSE_LMHEAD_KA_ROWS_PER_RANK], ecx
+    add     ecx, 127
+    shr     ecx, 7                  ; 128-row tiles, each MS_VOCAB_PER_GPU / 128 workgroups
+    imul    r15d, ecx, (MS_VOCAB_PER_GPU / 128) * ERGO_DENSE_LMHEAD_BLOCK_X
+    mov     edi, ebx
+    mov     esi, CK_LM_DENSE
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     edi, ebx
+    mov     rdx, rbp
+    mov     ecx, r15d
+    mov     r8d, ERGO_DENSE_LMHEAD_BLOCK_X
+    mov     r9d, ERGO_DENSE_LMHEAD_LDS
+    call    kfd_mgpu_enqueue
+    jmp     .opt_done
+.not_lm:
 
     ; Select M_TILE=64, N_TILE=64 (CK_GEMM_BF16_M64_N64, 27 KiB LDS -> 2 WGs/CU!) for ALL M >= 48!
     ; At M=512: qkvg (N=2304) gets 288 WGs at sk=1 (ZERO k_cb_reduce_splitk!),
@@ -6580,7 +6677,7 @@ cb_sync_bt_row:
 ; ============================================================================
 extern ergo_cb_dspark_step_df
 extern ergo_cb_dspark_capture
-extern dsp_kern
+extern dsp_kern, dsp_kern_count
 ergo_cb_dflash2_step:
 muse_cb_dflash2_step:
     cmp     dword [ergo_kstamp_dsp], 0

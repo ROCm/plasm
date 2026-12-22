@@ -18,8 +18,8 @@
 #include <unistd.h>
 
 #define STUB __attribute__((force_align_arg_pointer))
-enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16, KCOUNT = 10 };   /* KCOUNT = DSK_COUNT */
-enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 9 };
+enum { G = 4, V = 65536, HID = 16384, MAXR = 64, NKERN = 16, KCOUNT = 11 };   /* KCOUNT = DSK_COUNT */
+enum { K_NORM = 4, K_MARKOV = 6, K_TOPK = 7, K_MARKOV_WMMA = 9, K_FINAL_NORM = 10 };
 typedef struct { float y; uint32_t id; } Cand;
 typedef struct { float t, top_p; uint64_t seed; } Req;
 typedef struct {
@@ -32,8 +32,7 @@ typedef struct { int g; char *C; const char *A; uint32_t M; int seq; } Gemm;
 
 extern int ergo_cb_dspark_init(const char *dir);
 extern int ergo_cb_dspark_step(const Args *);
-extern uint32_t ergo_fast_topk, g_dsp_fast_markov;
-extern uint32_t g_dsp_lm_rows __attribute__((weak));
+extern uint32_t ergo_fast_topk, g_dsp_fast_markov, g_dsp_lm_rows;
 extern void *dsp_kern[];
 uint32_t g_n_gpus = G, g_stamp_tag;
 const char *g_kern_dir;
@@ -41,7 +40,7 @@ void *g_ergo_output_w[8], *cb_p2p_a[8], *g_dsp_fc[8], *g_dsp_hidden_norm[8], *g_
 void *g_dsp_markov_w1[8], *g_dsp_markov_w2[8], *g_ergo_embed_host, *cb_df_overlap_fn;
 Req ergo_req_sampling[64];
 
-static int bad, seq, nq, ng, count[NKERN], lm_rows_seen, have_hist, have_wmma;
+static int bad, seq, nq, ng, count[NKERN], lm_rows_seen, have_hist, have_wmma, have_norm;
 static Disp q[8192];
 static Gemm gm[256];
 static char *br[G], *ka_pool[G];
@@ -121,6 +120,14 @@ static void run(const Disp *d)
         uint64_t row = (U64(d, 0x10) - (uint64_t)br[d->g]) / 32768;
         CHECK(d->grid == U32(d, 0x38) * 256 && U64(d, 0x30) != 0);
         for (uint32_t r = 0; r < U32(d, 0x38); r++) *(uint64_t *)(U64(d, 0) + (uint64_t)r * HID) = row + r;
+    } else if (d->kid == K_FINAL_NORM) {
+        uint32_t k = U32(d, 0x20), rcp = U32(d, 0x24);
+        CHECK(U64(d, 8) == (uint64_t)br[d->g] && U64(d, 0x10) != 0 && U64(d, 0x18) == (uint64_t)g_dsp_final_norm[d->g]);
+        CHECK(rcp == (65536 + k - 1) / k && d->block == 256 && d->lds == 32 && U32(d, 0x28) == 0x2B8CBCCC);
+        for (uint32_t r = 0; r < d->grid / 256; r++) {
+            uint32_t req = r * rcp >> 16;
+            *(uint64_t *)(U64(d, 0) + (uint64_t)r * HID) = req * 8 + r - req * k;
+        }
     } else if (d->kid == K_MARKOV || d->kid == K_MARKOV_WMMA) {
         const uint32_t *prev = d->kid == K_MARKOV ? (const uint32_t *)U64(d, 0x20) : (const uint32_t *)(d->ka + 0x20);
         CHECK(U64(d, 8) == (uint64_t)g_dsp_markov_w2[d->g] && U64(d, 0x10) == (uint64_t)g_dsp_markov_w1[d->g]);
@@ -169,6 +176,8 @@ int main(int argc, char **argv)
     have_hist = (mode & 1) && !access(path, R_OK);
     snprintf(path, sizeof path, "%s/k_dsp_markov_wmma.bin", argv[1]);
     have_wmma = (mode & 2) && !access(path, R_OK);
+    snprintf(path, sizeof path, "%s/k_dsp_final_norm.bin", argv[1]);
+    have_norm = (mode & 4) && !access(path, R_OK);
     for (int g = 0; g < G; g++) {
         br[g] = zmap(512ull * 32768);
         ka_pool[g] = zmap((8 << 20) + 65536);
@@ -179,8 +188,7 @@ int main(int argc, char **argv)
         for (int l = 0; l < 8; l++) for (int i = 0; i < 512; i++) ((void **)layers[g][l])[i] = g_dsp_fc[g];
     }
     g_ergo_embed_host = zmap(262144ull * 8192 * 4);
-    ergo_fast_topk = mode & 1; g_dsp_fast_markov = mode >> 1 & 1;
-    if (&g_dsp_lm_rows) g_dsp_lm_rows = mode >> 2 & 1;
+    ergo_fast_topk = mode & 1; g_dsp_fast_markov = mode >> 1 & 1; g_dsp_lm_rows = mode >> 2 & 1;
     CHECK(ergo_cb_dspark_init("") == 0);
     for (unsigned t = 0; t < sizeof shape / sizeof *shape; t++) {
         int c = shape[t].c, K = shape[t].K;
@@ -209,8 +217,9 @@ int main(int argc, char **argv)
             for (int s = K; s < 7; s++) CHECK(out[r * 8 + 1 + s] >= 4 * V || out[r * 8 + 1 + s] == out[c * 8 - 1] || K == 7);
         }
         CHECK(count[K_TOPK] == G * K && count[have_wmma ? K_MARKOV_WMMA : K_MARKOV] == G * K && count[have_wmma ? K_MARKOV : K_MARKOV_WMMA] == 0);
-        CHECK(lm_rows_seen == (mode & 4 ? K : 8) * c);
-        printf("mode %d: %2d requests, K %d: LM head rows %d, norm dispatches %d\n", mode, c, K, lm_rows_seen, count[K_NORM] / G);
+        CHECK(lm_rows_seen == (have_norm ? K : 8) * c && count[K_FINAL_NORM] == (have_norm ? G : 0));
+        CHECK(count[K_NORM] == G * (have_norm ? 10 : 11));
+        printf("mode %d: %2d requests, K %d: LM head rows %d\n", mode, c, K, lm_rows_seen);
     }
     printf(bad ? "%d checks FAILED\n" : "PASSED\n", bad);
     return bad != 0;
