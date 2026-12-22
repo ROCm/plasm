@@ -11,7 +11,7 @@ check, for every M and rank:
   - logits of the fused kernel against float64 numpy, and against the current router GEMM
   - the current top-8 and bucket kernels run on the logits of the fused kernel: ids, weights and all
     tile tables must be the same bits; the same tables against a numpy version of the rules
-  - the scratch buffers are back at 0xFF after every run
+  - the scratch is back at 0xFF: mail, and the partials of the dispatch before the last
 time: both sequences back to back, one weight buffer a layer (NW of them, more than the MALL holds).
 
 One GPU. --prefix is put before the krun command (GPU selection, locks). Exit status 1 on a mismatch.
@@ -77,15 +77,16 @@ def top8(M, r, lo, t):
 def bucket(M, t):
     return head("k_cb_moe_bucket_fast", 256, 64, 2048, 64) + [f"arg 0 ptr ids{t}", f"arg 8 ptr te{t}", f"arg 16 ptr tt{t}", f"arg 24 ptr sl{t}", f"arg 32 ptr mt{t}",
         f"arg 40 u32 {M}", f"arg 44 u32 {max_tiles(M)}", "arg 48 u32 0", "arg 52 u32 0", "arg 56 u64 0"]
+prev = [0, 0]                                   # scratch buffer of the last fused dispatch, its rows
 def fused(M, r, wn, lo, t):
-    nt = cd(M, 48)
-    return head(a.image, 32, nt * 256 + 1, 16896, 128) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", "arg 24 ptr part", "arg 32 ptr mail",
+    nt = cd(M, 48); p, mp = prev; prev[:] = 1 - p, M
+    return head(a.image, 32, (nt * 256 if nt > 1 else 512) + 1, 16896, 144) + ["arg 0 ptr x", f"arg 8 ptr {wn}", "arg 16 ptr bias", f"arg 24 ptr part{1 - p}", "arg 32 ptr mail",
         f"arg 40 ptr ids{t}", f"arg 48 ptr wts{t}", f"arg 56 ptr te{t}", f"arg 64 ptr tt{t}", f"arg 72 ptr sl{t}", f"arg 80 ptr mt{t}", f"arg 88 u32 {M}",
         f"arg 92 u32 {max_tiles(M)}", f"arg 96 u32 {r}", f"arg 100 u32 {SCALE}", "arg 104 ptr err", f"arg 112 ptr {lo}" if lo else "arg 112 null",
-        f"arg 120 u32 {a.spin}", f"arg 124 u32 {nt}"]
+        f"arg 120 u32 {a.spin}", f"arg 124 u32 {nt}", f"arg 128 ptr part{p}", f"arg 136 u32 {mp}", "arg 140 u32 0"]
 OUTS = (("ids", MM * 32), ("wts", MM * 32), ("te", 1024), ("tt", 16384), ("sl", MM * 32), ("mt", 64))
 def outs(t): return [f"buf {n}{t} {s} fill 0xEE" for n, s in OUTS]
-SCR = [f"buf part {MM * 32768} fill 0xFF", "buf mail 4096 fill 0xFF", "buf err 4096 zero", "buf gpart 67108864 zero", "buf gcnt 65536 zero"]
+SCR = [f"buf part{i} {MM * 32768} fill 0xFF" for i in (0, 1)] + ["buf mail 4096 fill 0xFF", "buf err 4096 zero", "buf gpart 67108864 zero", "buf gcnt 65536 zero"]
 BASE = ["gpus 1", "on 0", f"buf x {MM * H * 2} file {wd}/x.bin", f"buf bias 1024 file {wd}/bias.bin"] + SCR
 
 def buckets(ids, M):
@@ -102,12 +103,12 @@ def check():
     print(f"{len(cases) - bad} of {len(cases)} ok"); return bad
 def check_some(cases):
     bad = 0; ref = dec(xb).astype(np.float64) @ dec(wb).astype(np.float64).T
-    L = BASE + [f"buf w0 {NE * H * 2} file {wd}/w.bin"]
+    L = BASE + [f"buf w0 {NE * H * 2} file {wd}/w.bin"]; prev[:] = 0, 0
     for i, (M, r) in enumerate(cases):
         L += outs(f"n{i}") + outs(f"c{i}") + [f"buf ln{i} {MM * 1024} fill 0xEE", f"buf lc{i} {MM * 1024} fill 0xEE"]
-        L += fused(M, r, "w0", f"ln{i}", f"n{i}") + ["run"] * a.runs + gemm(M, "w0", f"lc{i}") + ["run"] + top8(M, r, f"ln{i}", f"c{i}") + ["run"] + bucket(M, f"c{i}") + ["run"]
+        L += sum((fused(M, r, "w0", f"ln{i}", f"n{i}") + ["run"] for _ in range(a.runs)), []) + [f"dump part{1 - prev[0]} {wd}/part{i}.bin"] + gemm(M, "w0", f"lc{i}") + ["run"] + top8(M, r, f"ln{i}", f"c{i}") + ["run"] + bucket(M, f"c{i}") + ["run"]
         L += [f"dump {n}{t}{i} {wd}/{n}{t}{i}.bin" for n, _ in OUTS for t in "nc"] + [f"dump l{t}{i} {wd}/l{t}{i}.bin" for t in "nc"]
-        L += [f"dump part {wd}/part{i}.bin", f"dump mail {wd}/mail{i}.bin", f"dump err {wd}/err{i}.bin 0 4"]
+        L += [f"dump mail {wd}/mail{i}.bin", f"dump err {wd}/err{i}.bin 0 4"]
     krun(L, "check")
     rd = lambda n, t: np.fromfile(wd / f"{n}.bin", t)
     for i, (M, r) in enumerate(cases):
@@ -138,18 +139,19 @@ def check_some(cases):
 
 def timing():
     L = BASE + outs("n") + outs("c") + [f"buf lc {MM * 1024} zero"] + [f"buf w{i} {NE * H * 2} file {wd}/w.bin" for i in range(a.nw)]
-    lab = []; r = ranks[0]
+    lab = []; r = ranks[0]; prev[:] = 0, 0
     for M in Ms:
         for n in ("current", "fused"):
             L.append("stage clear")
-            for i in range(a.nw):
+            prev[1] = max(prev[1], M)               # the list repeats: its first dispatch also cleans up after the last
+            for i in range(a.nw & ~1):
                 if n == "fused": L += fused(M, r, f"w{i}", None, "n") + ["stage"]
                 else: L += gemm(M, f"w{i}", "lc") + ["stage"] + top8(M, r, "lc", "c") + ["stage"] + bucket(M, "c") + ["stage"]
             L.append(f"timestaged {a.warm} {a.iters}"); lab.append((M, n))
     L.append(f"dump err {wd}/err.bin 0 4")
     o = krun(L, "time"); t = [float(v) for v in re.findall(r": ([\d.]+) us a", o)]; res = dict(zip(lab, t))
     if len(t) != len(lab): sys.exit(o)
-    for M in Ms: print(f"M {M:3d}: current {res[M, 'current'] / a.nw:6.2f} us, fused {res[M, 'fused'] / a.nw:6.2f} us")
+    for M in Ms: print(f"M {M:3d}: current {res[M, 'current'] / (a.nw & ~1):6.2f} us, fused {res[M, 'fused'] / (a.nw & ~1):6.2f} us")
     err = np.fromfile(wd / "err.bin", np.uint32)[0]
     if err: print(f"error word {err:#x}")
     return int(err != 0)

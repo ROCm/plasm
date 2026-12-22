@@ -7,25 +7,30 @@
 ; Replaces k_cb_dense_router_* -> k_ergo_router -> k_cb_moe_bucket_fast (16-row tiles) for M <= 224.
 ; Same outputs: ids, weights, tile_local_e, tile_tok_ids, tok_tile_slot, meta[0], in the same order.
 ;
-; Launch: block 32 (one wave a workgroup), grid = NT * 256 + 1 workgroups, NT = ceil(M / 48).
-;   A  workgroup g < NT * 256: 48 rows x 32 experts x 256 inputs. g = tile * 256 + n * 32 + s:
+; Launch: block 32 (one wave a workgroup), NT = ceil(M / 48), grid = NT * 256 + 1 workgroups, but 513
+; for NT = 1: there every second workgroup of an XCD ends at once (the dispatcher puts two in a row on
+; the same CU, and the loads of A are bound by its address unit).
+;   A  units g < NT * 256: 48 rows x 32 experts x 256 inputs. g = tile * 256 + n * 32 + s:
 ;      inputs s * 256 .. + 255, experts x + 32 j with x = 4n .. 4n + 3, j = 0..7.
 ;      Partial logits go to part[row][s][x][j].
-;   B  workgroup g < M, after its part of A: adds the 32 partials of row g in a fixed order (all
+;   B  unit g < M, after its part of A: adds the 32 partials of row g in a fixed order (all
 ;      ranks get the same bits), sigmoid, + bias, top-8, ids and weights, one mail entry.
 ;   C  the last workgroup: waits for the mail of all rows, builds the tile tables.
-; Hand-over: every word of part and mail is 0xFFFFFFFF between runs (the host fills both once, the
-; reader puts it back). A reader polls until no word has that value; a partial logit cannot have it
-; (a WMMA NaN is not all ones). Polls are bounded; the exit is that of lamp_err.inc (kernel id 10).
+; Hand-over: a word of part or mail that has not been written yet is 0xFFFFFFFF; a reader polls until
+; no word has that value. A partial logit cannot have it (a WMMA NaN is not all ones). The host fills
+; mail and two part buffers once and swaps the two every dispatch: each unit cleans its share of the
+; one used by the previous dispatch (M_prev rows, 0 = clean), C cleans the mail. Polls are bounded;
+; the exit is that of lamp_err.inc (kernel id 10).
 ; Ties: the winner has the smallest (bitrev5(e & 31), e >> 5), as in k_ergo_router.
 ;
-; Kernarg (128 B):
+; Kernarg (144 B):
 ;   +0x00 x bf16[M, 8192]     +0x08 gate bf16[256, 8192]   +0x10 bias f32[256]
 ;   +0x18 part 32 KiB a row   +0x20 mail 16 B a row (both 128 B aligned, 0xFF, no other user)
 ;   +0x28 ids i32[M, 8]       +0x30 weights f32[M, 8]
 ;   +0x38 tile_local_e        +0x40 tile_tok_ids           +0x48 tok_tile_slot      +0x50 meta
 ;   +0x58 u32 M   +0x5C u32 max_tiles   +0x60 u32 rank   +0x64 f32 scale   +0x68 lamp_err
 ;   +0x70 logits f32[M, 256] or NULL    +0x78 u32 poll limit (0 = default)  +0x7C u32 NT
+;   +0x80 part_prev                     +0x88 u32 M_prev
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
@@ -123,7 +128,7 @@ bits 64
     %endrep
 %endmacro
 
-    G1250_KERNEL_DESC_FULL LDS_BYTES, 0, 128, (0xE00F0000 | ((512 - 1) / 16)), 0x84, (PREF_UNITS << 4), 0x0408, 0
+    G1250_KERNEL_DESC_FULL LDS_BYTES, 0, 144, (0xE00F0000 | ((512 - 1) / 16)), 0x84, (PREF_UNITS << 4), 0x0408, 0
 _code:
     G1250_S_MOV_B64      64, R_IMM(0)
     G1250_V_NOP
@@ -132,11 +137,8 @@ _code:
     R4_S_LOAD_B256       12, 0, 32
     R4_S_LOAD_B256       20, 0, 64
     R4_S_LOAD_B256       28, 0, 96
+    R4_S_LOAD_B128       80, 0, 128                 ; s[80:81] = part_prev, s82 = M_prev
     R4_S_MOV_B32         S_G, S_TTMP9
-    R4_S_LSHR_B32        37, S_G, R_IMM(8)          ; t = row tile
-    R4_S_LSHR_B32        40, S_G, R_IMM(5)
-    R4_S_AND_B32         40, 40, R_IMM(7)           ; n
-    R4_S_AND_B32         39, S_G, R_IMM(31)         ; s
     R4_V_AND_B32_E32     1, R_IMM(15), 0            ; i = lane & 15
     R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0             ; h = lane >> 4
     R4_V_LSHLREV_B32_E32 10, R_IMM(5), 0            ; lane * 32
@@ -146,6 +148,35 @@ _code:
     R4_V_LSHLREV_B32_E32 3, R_IMM(5), 3
     R4_V_LSHRREV_B32_E32 4, R_IMM(3), 1
     R4_V_ADD_NC_U32_E32  3, R_VSRC(4), 3            ; 32 * (i & 7) + (i >> 3)
+    R4_S_WAIT_KMCNT      0
+    G1250_S_MOV_B64      64, 30                     ; lamp_err
+    R4_S_CMP_EQ_U32      S_SPIN, R_IMM(0)
+    R4_S_MOV_B32_LIT     S_CNT, SPIN_LIMIT
+    G1250_S_CSELECT_B32  S_CNT, S_CNT, S_SPIN
+    R4_S_LSHL_B32        41, S_NT, R_IMM(8)
+    R4_S_CMP_EQ_U32      S_NT, R_IMM(1)
+    R4_S_CBRANCH_SCC0    .all_real
+    R4_S_LSHL_B32        41, 41, R_IMM(1)           ; one tile: only every second workgroup of an XCD works
+    R4_S_CMP_LT_U32      S_G, 41
+    R4_S_CBRANCH_SCC0    .tables
+    R4_S_AND_B32         38, S_G, R_IMM(8)
+    R4_S_CMP_EQ_U32      38, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .idle
+    R4_S_AND_B32         38, S_G, R_IMM(7)
+    R4_S_LSHR_B32        S_G, S_G, R_IMM(4)
+    R4_S_LSHL_B32        S_G, S_G, R_IMM(3)
+    R4_S_OR_B32          S_G, S_G, 38
+    R4_S_BRANCH          .unit
+.idle:
+    R4_S_ENDPGM
+.all_real:
+    R4_S_CMP_LT_U32      S_G, 41
+    R4_S_CBRANCH_SCC0    .tables
+.unit:
+    R4_S_LSHR_B32        37, S_G, R_IMM(8)          ; t = row tile
+    R4_S_LSHR_B32        40, S_G, R_IMM(5)
+    R4_S_AND_B32         40, 40, R_IMM(7)           ; n
+    R4_S_AND_B32         39, S_G, R_IMM(31)         ; s
     R4_S_LSHL_B32        41, 40, R_IMM(2)           ; 4n
     R4_V_ADD_NC_U32_E32  3, 41, 3                   ; expert of W row i (first W tile)
     G1250_V_LSHL_OR_B32  4, R_VSRC(3), R_IMM(14), R_VSRC(12)
@@ -160,19 +191,12 @@ _code:
     G1250_V_LSHL_ADD_U32 9, R_VSRC(6), R_IMM(15), R_VSRC(9) ; partial offset of the first X tile
     R4_S_LSHL_B32        49, 39, R_IMM(9)           ; s * 512
     R4_S_LSHL_B32        51, 39, R_IMM(10)          ; s * 1024
-    R4_S_WAIT_KMCNT      0
-    G1250_S_MOV_B64      64, 30                     ; lamp_err
-    R4_S_CMP_EQ_U32      S_SPIN, R_IMM(0)
-    R4_S_MOV_B32_LIT     S_CNT, SPIN_LIMIT
-    G1250_S_CSELECT_B32  S_CNT, S_CNT, S_SPIN
-    R4_S_LSHL_B32        41, S_NT, R_IMM(8)
-    R4_S_CMP_LT_U32      S_G, 41
-    R4_S_CBRANCH_SCC0    .tables
 
 ; --- A: partial logits of 48 rows x 32 experts x 256 inputs ------------------
     ADDR64               42, S_W, 49
     ADDR64               44, S_X, 49
     ADDR64               46, S_PART, 51
+    ADDR64               80, 80, 51
     R4_S_SUB_CO_U32      50, S_M, 48                ; rows left from the tile's first (> 0)
     R4_S_SUB_CO_U32      52, S_M, R_IMM(1)
     G1250_V_MIN_U32_E32  6, 52, 6                   ; rows past the end load the last row
@@ -255,6 +279,39 @@ _code:
     %endrep
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
 %endmacro
+%macro CLEAN 0                              ; rows t * 48 .. + 47 (and + NT tiles ..) of part_prev, below M_prev
+    %assign _j 0
+    %rep 4
+    R4_V_MOV_B32_E32     (216 + _j), R_NEG(1)
+    %assign _j _j + 1
+    %endrep
+    R4_S_MUL_I32         83, 37, R_IMM(48)          ; first row
+    R4_S_MUL_I32         84, S_NT, R_IMM(48)
+    R4_S_LSHL_B32        85, 84, R_IMM(15)
+%%next:
+    %assign _mu 0
+    %rep 3
+    R4_S_ADD_CO_U32      53, 83, R_IMM(16 * _mu)
+    R4_S_CMP_LT_U32      53, 82
+    R4_S_CBRANCH_SCC0    %%done
+    R4_S_SUB_CO_U32      53, 82, 53
+    R4_V_CMP_GT_U32_E32  53, 1
+    R4_S_MOV_B32         S_EXEC_LO, S_VCC_LO
+    G1250_S_WAIT_ALU     0x0f9f
+    %assign _w 0
+    %rep 2
+    G1250_GLOBAL_STORE_B128 9, 216, 80, (0x80000 * _mu + 64 * _w), M_SCOPE_DEV
+    G1250_GLOBAL_STORE_B128 9, 216, 80, (0x80000 * _mu + 64 * _w + 16), M_SCOPE_DEV
+    %assign _w _w + 1
+    %endrep
+    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
+    %assign _mu _mu + 1
+    %endrep
+    R4_S_ADD_CO_U32      83, 83, 84
+    ADDR64               80, 80, 85
+    R4_S_BRANCH          %%next
+%%done:
+%endmacro
     R4_S_CMP_LT_U32      R_IMM(16), 50
     R4_S_CBRANCH_SCC0    .gemm1
     R4_S_CMP_LT_U32      R_IMM(32), 50
@@ -279,6 +336,7 @@ _code:
     R4_S_CMP_LT_U32      S_G, S_M
     R4_S_CBRANCH_SCC1    .row
 .end:
+    CLEAN
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
 
@@ -548,19 +606,8 @@ _code:
     G1250_GLOBAL_STORE_B128 15, 108, 72, 16
     G1250_GLOBAL_STORE_B128 15, 112, 74, 0
     G1250_GLOBAL_STORE_B128 15, 116, 74, 16
-    ; the partials of this row go back to the empty value
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    %assign _j 0
-    %rep 4
-    R4_V_MOV_B32_E32     (128 + _j), R_NEG(1)
-    %assign _j _j + 1
-    %endrep
-    G1250_S_WAIT_ALU     0x0f9f
-    %assign _s 0
-    %rep 64
-    G1250_GLOBAL_STORE_B128 11, 128, 48, (512 * _s), M_SCOPE_DEV
-    %assign _s _s + 1
-    %endrep
+    CLEAN
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
 
