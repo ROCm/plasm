@@ -253,10 +253,13 @@ def gen_attn():
     a.smov(IT, 0)
     a.smov(STB, 0)
 
-    def fetch(ids, t_add):
-        """request K, V and scales of unit IT + t_add (page ids in ids, ids + 1) into stage STB"""
+    def fetch(ids, t_add, AD=AD, AT=AT):
+        """request K, V and scales of unit IT + t_add (page ids in ids, ids + 1) into stage STB. AD, AT: the async load's address
+        registers; a write to them before the load is translated hangs the wave (see tools/gluon2plasm/xcnt_fix.py)"""
         if "noload" in ABL:
             return
+        if t_add == NST:
+            s("G1250_S_WAIT_XCNT 0")                            # the load of a pass ago
         # the last unit may have one page: read it twice (its keys are masked)
         s(f"R4_S_ADD_CO_U32 {T0}, {U0}, {IT}")
         if t_add:
@@ -289,7 +292,7 @@ def gen_attn():
             s(f"R4_S_CMP_LT_U32 R_IMM({q}), {NIT}")
             a.br("R4_S_CBRANCH_SCC0 .pro_done")
             a.smov(STB, q * STG)
-        fetch(IDS + 2 * q, q)
+        fetch(IDS + 2 * q, q, KS + 4 * q + 2, KS + 4 * q)        # (KS, VS: not in use yet)
     a.label(".pro_done")
     a.smov(STB, 0)
     a.smov(T1, 0)
@@ -504,6 +507,7 @@ def gen_attn():
 
     s(f"R4_S_SUB_CO_U32 {R}, {NIT}, R_IMM(1)")                  # units after this one
     landed(0, R)
+    s("G1250_S_WAIT_XCNT 0")                                    # KS and VS held the addresses of the first loads
     a.v2("R4_V_ADD_NC_U32_E32", KA, STB, KO)
     a.v2("R4_V_ADD_NC_U32_E32", SA, STB, SO)
     fd = Feed([k_frag(f, SB[0]) for f in range(8)])
