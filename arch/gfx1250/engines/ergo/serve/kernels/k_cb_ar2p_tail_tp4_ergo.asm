@@ -25,8 +25,11 @@
 ; instruction moves 512 contiguous bytes of BF16.
 ;
 ; Inboxes as in k_cb_ar_tail_tp4_ergo: [slot << 26][rank << 24][row], rows of 4 KiB, 0x8000 = not arrived.
-; No deadlock: producers wait for nothing, reduce waves for producers, tails for reduce waves, and a queue starts the
-; waves of a dispatch, and of successive dispatches, in this order; so what a wave waits for never needs its slot.
+; No deadlock, for any M: producers wait for nothing, reduce waves for producers, tails for reduce waves. A queue hands out the
+; workgroups of a dispatch, and of successive dispatches, in this order, so when a tail holds a slot, everything it waits for
+; on its GPU has had one. On another GPU the producer has the barrier bit: it starts when the collective before it is complete,
+; with no polling wave around. Work on the second queue (the shared expert) is waited for in front of a producer only, never by a
+; polling wave.
 ; Slot reuse: each inbox slot has one reader, this dispatch on the GPU that owns it, and it puts 0x8000 back as soon as it
 ; has the data. A producer starts after the previous collective of its GPU (barrier bit), and a tail ends only when the
 ; reduce waves of all four GPUs have run. So when the producer of collective n + 2 runs anywhere, every GPU has started

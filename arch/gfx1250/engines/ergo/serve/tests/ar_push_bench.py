@@ -25,7 +25,7 @@ in the last-level cache), and prints the time of one layer: the median of 7 repe
 place, the inbox slots go round) and compares res / out with float64 numpy (attn: from the dumped partials, ffn: from the raw inputs); it also checks that the four GPUs
 hold the same bits and that every inbox range is back at the 0x8000 sentinel (ffn: with rows whose experts are all on
 one GPU). --fault: rank 3 never pushes and the poll
-limit is short; the tails of 'new' that wait for it must leave with their error code (lamp_err.inc) in lamp_err.
+limit is short; the tails of 'new' / 'own' that wait for it must leave with their error code (lamp_err.inc) in lamp_err.
 Environment: AR_KRUN = command that runs krun (it may take a lock), AR_KDIR = image directory, AR_WORK = scratch directory;
 AR_KRUN_MULTI=1: AR_KRUN takes every spec at once and prints a line '== spec' before the output of each.
 No timeout is put around krun: it has its own.
@@ -383,25 +383,25 @@ def evaluate(M, seq, impls, wd, res):
     res.append(good)
 
 
-def fault(M, seq, wd, seed, res):
+def fault(M, seq, wd, seed, res, im="new"):
     """Rank 3 never pushes: every waiting tail must time out and leave its code (lamp_err.inc)."""
     data(M, seq, wd, 1, seed)
     S = Spec(); bufs(S, M, seq, wd, 1)
     for g in range(4): S.add(f"on {g}", f"buf lamp{g} 4096 zero")
-    layer(S, M, seq, "new", 0, fault=True); S.add("timestaged 0 1", "stage clear")
+    layer(S, M, seq, im, 0, fault=True); S.add("timestaged 0 1", "stage clear")
     for g in range(4): S.add(f"dump lamp{g} {wd}/lamp{g}.o 0 64")
 
     def done(out):
         us = [x.split(":")[1].split("us")[0].strip() for x in out.splitlines() if x.startswith("timestaged")]
-        kid, gpus = (12, 4) if seq == "attn" else (13, 3)
+        kid, gpus = (15, 4) if im != "new" else (12, 4) if seq == "attn" else (13, 3)
         c = [int(np.fromfile(wd / f"lamp{g}.o", np.uint32)[0]) for g in range(4)]
         ok = all(x >> 31 and (x >> 24) & 127 == kid and (x >> 16) & 255 == g and (x & 0xFFFF) < M     # low 16 bits: the row
                  for g, x in enumerate(c[:gpus])) and not any(c[gpus:])
         res.append(ok)
-        print(f"  {'PASS' if ok else 'FAIL'} {seq} M={M:<4d} new, rank 3 missing: codes {' '.join(hex(x) for x in c)}; "
+        print(f"  {'PASS' if ok else 'FAIL'} {seq} M={M:<4d} {im}, rank 3 missing: codes {' '.join(hex(x) for x in c)}; "
               f"all queues done after {us[0] if us else '?'} us")
         for f in wd.glob("lamp?.o"): f.unlink()
-    S.queue(wd, "fault", done)
+    S.queue(wd, f"fault_{im}", done)
 
 
 def timing(M, seq, impls, wd, seed, iters, NL, only, prof):
@@ -446,7 +446,7 @@ def main():
             impls = a.impl.split(",")
             wd = (WORK / f"{seq}_M{M}").resolve(); wd.mkdir(parents=True, exist_ok=True)
             if a.check: (wd / "check").mkdir(exist_ok=True); check(M, seq, impls, wd / "check", a.seed, res)    # (other data)
-            if a.fault: fault(M, seq, wd, a.seed, res)
+            if a.fault: [fault(M, seq, wd, a.seed, res, im) for im in impls if im == "new" or im.startswith("own")]
             for only in (a.only.split(",") if a.only else [None]) if a.time else []:
                 timing(M, seq, impls, wd, a.seed, a.time, a.NL, None if only == "seq" else only, a.prof)
     run_jobs()

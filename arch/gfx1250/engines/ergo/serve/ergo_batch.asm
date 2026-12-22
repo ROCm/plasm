@@ -365,7 +365,10 @@ default rel
 %define CK_SCAT_AR1P            71  ; the same source with SCAT (expert scatter, push, AR and tail in one dispatch)
 %define CK_AR1P_NORM            72  ; the same source with AR_NORM (one-hop AR + output RMSNorm -> f32 of pushed partials: the shared expert)
 %define CK_DGP_BASE             73  ; 73..76: push builds of the site WO images CK_DG_6..CK_DG_9 (kernels/k_cb_dense_push.inc)
-%define CK_DG_BASE              77  ; first dense GEMM image id (after the tep4 / AR ids above)
+%define CK_AR2P_TAIL            77  ; kernels/k_cb_ar2p_tail_tp4_ergo (second hop + tail of partials the producer pushed to their owners)
+%define CK_SCAT_OPUSH           78  ; kernels/k_cb_scat_opush_ergo (expert scatter + shared rows, pushed to the owners)
+%define CK_DGO_BASE             79  ; 79..81: owner-push builds of the site WO images CK_DG_9..CK_DG_11 (kernels/k_cb_dense_opush.inc)
+%define CK_DG_BASE              82  ; first dense GEMM image id (after the tep4 / AR ids above)
 %include "ergo_dense_sel.inc"
 %define CK_QKV_FUSED            (CK_DG_BASE + CK_DG_N)  ; kernels/k_cb_qkv_fused_rNN_ergo (QKV GEMM + norm + RoPE + KV write),
 %define CK_QKV_FUSED_N          14                      ;   NN = ceil(M / 16) = 1..14
@@ -613,6 +616,11 @@ kn_73: db 'k_cb_dense_wo_e0_m16_n128_k64_b4_w4_s4_wn2_ergo_push.bin',0     ; CK_
 kn_74: db 'k_cb_dense_wo_e0_m32_n128_k64_b6_w4_s2_wn2_ergo_push.bin',0     ; CK_DG_7
 kn_75: db 'k_cb_dense_wo_e0_m64_n64_k64_b6_w4_s2_wn2_ergo_push.bin',0      ; CK_DG_8
 kn_76: db 'k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo_push.bin',0         ; CK_DG_9
+kn_77: db 'k_cb_ar2p_tail_tp4_ergo.bin',0
+kn_78: db 'k_cb_scat_opush_ergo.bin',0
+kn_79: db 'k_cb_dense_wo_e0_m64_n128_k64_b6_w4_s1_ergo_opush.bin',0        ; CK_DG_9
+kn_80: db 'k_cb_dense_wo_e0_m128_n128_k64_b6_w4_s1_ergo_opush.bin',0       ; CK_DG_10
+kn_81: db 'k_cb_dense_wo_e0_m128_n128_k64_b4_w4_s1_ergo_opush.bin',0       ; CK_DG_11
     CB_DG_KNAME_STRS                    ; ergo_dense_sel.inc: dense GEMM image file names
 %assign qf_i 1
 %rep CK_QKV_FUSED_N
@@ -640,7 +648,7 @@ cb_kname_tbl:
     dq kn_20, kn_21, kn_22, kn_23, kn_24, kn_25, kn_26, kn_27, kn_28, kn_29
     dq kn_30, kn_31, kn_32, kn_33, kn_34, kn_35, kn_36, kn_37, kn_38, kn_39, kn_40
     dq kn_41, kn_42, kn_43, kn_44, kn_45, kn_46, kn_47, kn_48, kn_49, kn_50, kn_51, kn_52, kn_53, kn_54, kn_55, kn_56, kn_57, kn_58, kn_59, kn_60, kn_61, kn_62
-    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68, kn_69, kn_70, kn_71, kn_72, kn_73, kn_74, kn_75, kn_76
+    dq kn_63, kn_64, kn_65, kn_66, kn_67, kn_68, kn_69, kn_70, kn_71, kn_72, kn_73, kn_74, kn_75, kn_76, kn_77, kn_78, kn_79, kn_80, kn_81
     CB_DG_KNAMES                        ; ergo_dense_sel.inc: dq of the dense GEMM image names
 %assign qf_i 1
 %rep CK_QKV_FUSED_N
@@ -741,6 +749,15 @@ cb_apa_slot:        dd 0                ; AG inbox slot of the attention push an
 cb_apf_slot:        dd 0                ; ... of the FFN push
 cb_apf_shift:       dd 0                ; log2 of the expert tiles' rows (CK_SCAT_AR1P)
 global ergo_ar_push_attn, ergo_ar_push_ffn, ergo_ar_push_sh
+; All-reduces of larger steps whose producer pushes quarter r of its BF16 partials into the RS inbox of GPU r only; CK_AR2P_TAIL,
+; dispatched behind it without a barrier, does the second hop and the tail (0 = off):
+ergo_ar_own_attn:   dd 0                ; steps of up to this many rows (that --ar-push-attn leaves): o_proj through a CK_DGO_BASE image
+ergo_ar_own_ffn:    dd 0                ; token-parallel steps of up to this many rows: CK_SCAT_OPUSH in place of the expert scatter and
+                                        ;    the addition of the shared expert's normed rows
+cb_ar_oa_now:       dd 0                ; this step's attention takes that path
+cb_ar_of_now:       dd 0                ; ... its MoE layers
+cb_ar_of_lay:       dd 0                ; ... this layer's FFN
+global ergo_ar_own_attn, ergo_ar_own_ffn
 ergo_sm_ov:         dd 1                ; small steps (shared expert folded into the routed all-reduce): the shared expert and the
                                         ; MXFP8 quantization run beside the router GEMM / top-8 (no barrier), own split-K scratch
 cb_sm_ov_now:       dd 0                ; this step takes that path
@@ -3324,6 +3341,126 @@ cb_disp_ar1p:
     pop     rbx
     ret
 
+; cb_disp_ar2p(edi = g, edx = M): CK_AR2P_TAIL without a barrier, right behind the producer that pushes into the RS slot
+; cb_at.rs; the rest in cb_at. Slots and why it cannot keep a producer from running: header of k_cb_ar2p_tail_tp4_ergo.asm
+cb_disp_ar2p:
+    push    rbx
+    push    r12
+    push    r13
+    mov     ebx, edi
+    mov     r12d, edx
+    call    cb_ka_align128          ; no acquire fence: nothing else may be written on the kernarg's 128 B lines
+    mov     edi, ebx
+    mov     esi, 256
+    call    cb_alloc_ka
+    xor     ecx, ecx
+.cp:
+    mov     rdx, [cb_lamp_rs + rcx*8]
+    mov     [rax + rcx*8], rdx              ; rs_inbox[0..3]
+    mov     rdx, [cb_lamp_ag + rcx*8]
+    mov     [rax + 0x20 + rcx*8], rdx       ; ag_inbox[0..3]
+    inc     ecx
+    cmp     ecx, 4
+    jb      .cp
+    vmovdqu ymm0, [cb_at + CbAt.pw]         ; post_w, bc, rc, next_w
+    vmovdqu [rax + 0x70], ymm0
+    vzeroupper
+    mov     qword [rax + 0x40], 0
+    mov     rdx, [cb_at + CbAt.res]
+    mov     [rax + 0x48], rdx
+    mov     [rax + 0x50], ebx               ; rank
+    mov     [rax + 0x54], r12d              ; M
+    mov     rdx, [cb_at + CbAt.rs]
+    mov     [rax + 0x58], rdx               ; rs_slot_off, ag_slot_off
+    mov     rdx, [ergo_lamp_err_va]
+    mov     [rax + 0x60], rdx
+    mov     qword [rax + 0x68], 0           ; -, spin limit: kernel default
+    mov     rdx, [cb_at + CbAt.out]
+    mov     [rax + 0x90], rdx
+    mov     qword [rax + 0x98], 0
+    mov     r13, rax
+    mov     edi, ebx
+    mov     esi, CK_AR2P_TAIL
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r13
+    lea     ecx, [r12d + 3]
+    shr     ecx, 2
+    add     ecx, r12d                       ; ceil(M / 4) reduce workgroups, M tails
+    shl     ecx, 7
+    mov     r8d, 128
+    mov     r9d, 64
+    mov     edi, ebx
+    call    kfd_mgpu_enqueue_nobar
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; cb_disp_scat_opush(edi = g, esi = M, edx = r0, ecx = n, r8 = ErgoLayer*, r9d = log2 of the expert tiles' rows, rbp = CbGpuWs*):
+; CK_SCAT_OPUSH into the RS slot cb_at.rs. r0, n: the rows whose shared-expert output (BF16, not normed) is in sh_f32; n may be 0
+cb_disp_scat_opush:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    push    r15
+    mov     ebx, edi
+    mov     r12d, esi
+    mov     r13d, edx
+    mov     r14d, ecx
+    mov     r15, r8
+    push    r9
+    mov     esi, 128
+    call    cb_alloc_ka
+    pop     r9
+    xor     ecx, ecx
+.cp:
+    mov     rdx, [cb_lamp_rs + rcx*8]
+    mov     [rax + rcx*8], rdx              ; rs_inbox[0..3]
+    inc     ecx
+    cmp     ecx, 4
+    jb      .cp
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + 0x20], rdx               ; BF16 tile rows
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0x28], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [rax + 0x30], rdx
+    mov     rdx, [r15 + ErgoLayer.exp_out_norm]
+    mov     [rax + 0x38], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_local_e]
+    mov     [rax + 0x40], rdx
+    mov     rdx, [rbp + CbGpuWs.sh_f32]
+    mov     [rax + 0x48], rdx               ; the shared rows
+    mov     rdx, [r15 + ErgoLayer.shared_out_norm]
+    mov     [rax + 0x50], rdx
+    mov     [rax + 0x58], ebx               ; rank
+    mov     [rax + 0x5C], r12d              ; M
+    mov     edx, [cb_at + CbAt.rs]
+    mov     [rax + 0x60], edx               ; rs_slot_off
+    mov     [rax + 0x64], r9d               ; tile_shift
+    mov     [rax + 0x68], r13d              ; r0
+    mov     [rax + 0x6C], r14d              ; n
+    mov     r13, rax
+    mov     edi, ebx
+    mov     esi, CK_SCAT_OPUSH
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r13
+    mov     ecx, r12d
+    shl     ecx, 8
+    mov     r8d, 256
+    mov     r9d, 128
+    mov     edi, ebx
+    call    kfd_mgpu_enqueue
+    pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
 ; ============================================================================
 ; Ergo row-kernel dispatch helpers (all use ws of GPU edi; M rows)
 ; ============================================================================
@@ -3631,6 +3768,16 @@ cb_disp_dense:
     jmp     .sel
 .hit:
     mov     eax, [rax + 4]
+    cmp     dword [cb_dg_push], 2
+    jne     .kid_sel
+    mov     eax, CK_DG_9            ; owner push: these three have such a build
+    cmp     r15d, 256
+    jbe     .kid_sel
+    mov     eax, CK_DG_10
+    cmp     r15d, 512
+    jbe     .kid_sel
+    mov     eax, CK_DG_11
+.kid_sel:
     cmp     eax, -1
     je      .fallback
     mov     [rsp + 8], eax
@@ -3655,8 +3802,20 @@ cb_disp_dense:
     mov     qword [rax + 0x00], 0   ; push build: Y = 0, Inbox p = AG inbox of GPU p + slot + (g << 24)
     mov     edx, ebx
     shl     edx, 24
-    add     edx, [cb_apa_slot]
     xor     ecx, ecx
+    cmp     dword [cb_dg_push], 2
+    jne     .push_all
+    add     edx, [cb_at + CbAt.rs]
+.push_rs:                           ; owner push: Inbox p = RS inbox of GPU p + slot + (g << 24)
+    mov     rsi, [cb_lamp_rs + rcx*8]
+    add     rsi, rdx
+    mov     [rax + 0x18 + rcx*8], rsi
+    inc     ecx
+    cmp     ecx, 4
+    jb      .push_rs
+    jmp     .no_push
+.push_all:
+    add     edx, [cb_apa_slot]
 .push_ib:
     mov     rsi, [cb_lamp_ag + rcx*8]
     add     rsi, rdx
@@ -3699,6 +3858,11 @@ cb_disp_dense:
     mov     esi, [rsp + 8]
     cmp     dword [cb_dg_push], 0
     je      .kid_ok
+    cmp     dword [cb_dg_push], 2
+    jne     .kid_push
+    add     esi, CK_DGO_BASE - CK_DG_9
+    jmp     .kid_ok
+.kid_push:
     add     esi, CK_DGP_BASE - CK_DG_6      ; (M <= 256: CK_DG_6..9)
 .kid_ok:
     call    cb_get_kern
@@ -4731,6 +4895,34 @@ muse_cb_forward_816b:
     ja      .ps_set
     mov     dword [cb_ar_ps_now], 1
 .ps_set:
+    xor     ecx, ecx                ; partials pushed to their owners: the fused tail's conditions again
+    mov     [cb_ar_oa_now], ecx
+    mov     [cb_ar_of_now], ecx
+    test    edx, edx
+    jz      .own_set
+    cmp     dword [ergo_fault_lamp_skip], 0
+    jne     .own_set
+    cmp     dword [ergo_dense_gl], 0
+    je      .oa_set
+    cmp     dword [cb_ar_pa_now], 0
+    jne     .oa_set
+    cmp     eax, [ergo_ar_own_attn]
+    ja      .oa_set
+    mov     dword [cb_ar_oa_now], 1
+.oa_set:
+    cmp     dword [cb_sm_ov_now], 0
+    jne     .own_set
+    cmp     dword [ergo_ar_ov], 0   ; (the row-chunked all-reduce)
+    jne     .own_set
+    mov     ecx, [ergo_shtp_min_m]  ; token-parallel shared expert only
+    test    ecx, ecx
+    jz      .own_set
+    cmp     eax, ecx
+    jb      .own_set
+    cmp     eax, [ergo_ar_own_ffn]
+    ja      .own_set
+    mov     dword [cb_ar_of_now], 1
+.own_set:
     mov     ecx, [r12 + CbFwdArgs.n_tiles]
     test    ecx, ecx
     jle     .err_inval
@@ -5899,6 +6091,13 @@ muse_cb_forward_816b:
     call    cb_next_ag_slot         ; same slot on every GPU
     mov     [cb_apa_slot], eax
 .op_std:
+    cmp     dword [cb_ar_oa_now], 0
+    je      .op_go
+    mov     dword [cb_dg_push], 2
+    test    ebx, ebx
+    jnz     .op_go
+    call    cb_ar_begin             ; the inbox slots of this all-reduce, same on every GPU
+.op_go:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.wo]
     mov     r11, [cb_p2p_a + rbx*8]
@@ -5915,8 +6114,9 @@ muse_cb_forward_816b:
     je      .attn_ar_sep
     ; A6 + A7 in one kernel: br = sum of the partials; x_hidden = bc*RMSNorm(br)*post_attention_norm + rc*x_hidden;
     ; x = RMSNorm(x_hidden)*ffn_norm
-    cmp     dword [cb_ar_pa_now], 0
-    jne     .attn_at_go             ; the slot was taken with o_proj
+    mov     eax, [cb_ar_pa_now]
+    or      eax, [cb_ar_oa_now]
+    jnz     .attn_at_go             ; the slot was taken with o_proj
     call    cb_ar_begin
 .attn_at_go:
     xor     ebx, ebx
@@ -5944,10 +6144,15 @@ muse_cb_forward_816b:
     mov     qword [cb_at + CbAt.add], 0
     mov     edi, ebx
     mov     edx, [rsp + 8]
+    cmp     dword [cb_ar_oa_now], 0
+    jne     .attn_at_own
     cmp     dword [cb_ar_pa_now], 0
     jne     .attn_at_push
     mov     esi, CK_AR2_TAIL
     call    cb_disp_ar_tail
+    jmp     .attn_at_next
+.attn_at_own:
+    call    cb_disp_ar2p
     jmp     .attn_at_next
 .attn_at_push:
     mov     esi, CK_AR1P_TAIL
@@ -5968,6 +6173,17 @@ muse_cb_forward_816b:
     ; ======================= Attention tail + FFN =======================
 .ffn_start:
     xor     ebx, ebx
+    mov     [cb_ar_of_lay], ebx
+    cmp     [cb_ar_of_now], ebx
+    je      .ffn_g
+    mov     edi, ebx
+    mov     esi, r14d
+    call    ergo_get_layer
+    cmp     dword [rax + ErgoLayer.is_dense], 0
+    jne     .ffn_g
+    cmp     qword [rax + ErgoLayer.shared_dn_full], 0
+    je      .ffn_g
+    mov     dword [cb_ar_of_lay], 1 ; the expert scatter waits for the shared expert (.shtp_own)
 .ffn_g:
     cmp     ebx, [g_n_gpus]
     jge     .ffn_ar
@@ -6380,6 +6596,8 @@ muse_cb_forward_816b:
     call    cb_disp_ar1p
     jmp     .ffn_next_g
 .t4_scat:
+    cmp     dword [cb_ar_of_lay], 0
+    jne     .ffn_next_g
     ; B7t. per-route expert_output_norm * topk weight, summed -> BF16 cb_p2p_a[g]
     mov     edi, ebx
     mov     esi, 64
@@ -6720,7 +6938,7 @@ muse_cb_forward_816b:
     mov     r12d, ecx               ; r0
     mov     r13d, edx               ; n
     test    r13d, r13d
-    jz      .shtp_next
+    jz      .shtp_n0
     cmp     dword [cb_shq2_now], 0
     je      .shtp_gemm
     mov     edi, ebx                ; ran on queue B (cb_shq2_start)
@@ -6739,7 +6957,28 @@ muse_cb_forward_816b:
     mov     r8, [rsp + 24]
     mov     r10, [r8 + ErgoLayer.shared_dn_full]
     CB_DENSE DG_L0DN, ebx, [rbp + CbGpuWs.sh_f32], [rbp + CbGpuWs.ffn_mid_bf16], r10, r13d   ; bf16 [n, 8192]
+    jmp     .shtp_add
+.shtp_n0:
+    cmp     dword [cb_ar_of_lay], 0
+    je      .shtp_next
+.shtp_own:
+    KSTAG   PH_SCATTER
+    ; expert scatter + those rows -> the RS inboxes of the owners
+    test    ebx, ebx
+    jnz     .shtp_own_go
+    call    cb_ar_begin             ; same inbox slots on every GPU
+.shtp_own_go:
+    mov     edi, ebx
+    mov     esi, [rsp + 8]
+    mov     edx, r12d
+    mov     ecx, r13d
+    mov     r8, [rsp + 24]
+    mov     r9d, [rsp + 72]
+    call    cb_disp_scat_opush
+    jmp     .shtp_next
 .shtp_add:
+    cmp     dword [cb_ar_of_lay], 0
+    jne     .shtp_own
     KSTAG   PH_NORM_ACC
     ; routed partial rows r0.. (cb_p2p_a, BF16) += RMSNorm(shared rows) * shared_expert_output_norm
     mov     edi, ebx
@@ -7014,7 +7253,10 @@ muse_cb_forward_816b:
     KSTAG   PH_AR_FFN
     ; FFN all-reduce + tail in one kernel: br = sum of the partials (+ sh_f32); x_hidden = bc*RMSNorm(br)*post_ffn_norm
     ; + rc*x_hidden; x = RMSNorm(x_hidden) * (attention_norm of il+1 | final norm after il = 63)
+    cmp     dword [cb_ar_of_lay], 0
+    jne     .ffn_at_slot            ; the slots were taken with the scatter
     call    cb_ar_begin
+.ffn_at_slot:
     xor     ebx, ebx
 .ffn_at_g:
     lea     eax, [r14d + 1]
@@ -7052,9 +7294,15 @@ muse_cb_forward_816b:
 .ffn_at_add:
     mov     [cb_at + CbAt.add], rdx
     mov     edi, ebx
-    mov     esi, CK_AR2_TAIL
     mov     edx, [rsp + 8]
+    cmp     dword [cb_ar_of_lay], 0
+    je      .ffn_at_std
+    call    cb_disp_ar2p
+    jmp     .ffn_at_next
+.ffn_at_std:
+    mov     esi, CK_AR2_TAIL
     call    cb_disp_ar_tail
+.ffn_at_next:
     inc     ebx
     cmp     ebx, [g_n_gpus]
     jb      .ffn_at_g
