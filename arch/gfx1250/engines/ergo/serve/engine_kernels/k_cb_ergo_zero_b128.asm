@@ -1,7 +1,9 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; k_cb_ergo_zero_b128.asm
 ; gfx1250 zero fill: dst[0 .. 16 * n16) = 0 (16 B a thread).
-; Used to clear the split-KV (m, l) partials of the splits the prefill attention does not write in a
+; Clears the split-KV (m, l) partials of the splits the prefill attention does not write in a
 ; mixed step (it runs fewer splits than the verify tiles; the LSE merge skips l == 0 splits).
 ;
 ; Kernarg (16 B):

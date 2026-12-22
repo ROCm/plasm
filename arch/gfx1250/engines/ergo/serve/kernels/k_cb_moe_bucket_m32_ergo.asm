@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; kernels/k_cb_moe_bucket_m32_ergo.asm
 ; Ergo serve: MoE token bucketing into BM-row expert tiles (default BM = 32) for
@@ -92,9 +95,7 @@ times (256 - 64) db 0
 
     ; --- Pass 1: this wave's count of each local expert over its token chunk ---
     ; Vector loads (one token's 8 ids a lane, 32 tokens a round) + LDS atomics into the wave's
-    ; 64 counters at [wave * 256 + e * 4] (the layout the reduction below reads). Was one
-    ; s_load_b256 per token, 4 tokens a round trip: 32 serial scalar-cache round trips a wave
-    ; at M = 1024 (~27 us a call in the engine, 12-21).
+    ; 64 counters at [wave * 256 + e * 4] (the layout the reduction below reads).
     R4_S_LSHL_B32        22, 16, R_IMM(8)           ; s22 = wave * 256
     R4_V_LSHLREV_B32_E32 14, R_IMM(2), 12
     R4_V_ADD_NC_U32_E32  15, 22, 14                 ; v15 = wave * 256 + lane * 4

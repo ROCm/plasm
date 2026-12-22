@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; k_cb_attn_bf16kv_q32_ergo.asm: Ergo global prefill attention, BF16 compute on bf16(e4m3 * scale) scratch pages
 ; (k_cb_kv_dequant_bf16_ergo), 32-token tiles, 8 waves. Generated: python3 gen/agy/gen_attn_pf_bf16kv.py <dir> k_cb_attn_bf16kv_q32_ergo.
 bits 64

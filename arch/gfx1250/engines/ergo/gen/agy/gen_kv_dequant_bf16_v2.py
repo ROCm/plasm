@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_kv_dequant_bf16_agy.py: Optimized 32-VGPR (2x occupancy) K/V-overlapped FP8->BF16 KV dequant.
 
 Upgrades over cld's k_cb_kv_dequant_bf16_ergo (28.5 us @ 147K tokens, 13.3 us HBM floor):
@@ -39,25 +42,14 @@ def pk_bcast_mul(vd, scal, vec):
 def cvt_bf16(vd, a, b):
     e(f"    dd 0x{0xD76D0000 | vd:08x}, 0x{0x02000000 | (256 + a) | ((256 + b) << 9):08x}")
 
-# VGPR map (32 VGPRs total! rsrc1 = 0xe00f0001 -> 2x occupancy!):
+# VGPR map (32 VGPRs):
 #   v[0]     : tid (0..255)
 #   v[1]     : src byte offset in the page (16*t)
 #   v[2]     : scale byte offset in the page (64*kvh + 4*row)
 #   v[3]     : dst byte offset (j * 8192 + 32*t)
-#   v[4:7]   : K FP8 (16 bytes)
-#   v[8:11]  : V FP8 (16 bytes)
-#   v[12]    : ks (f32)
-#   v[13]    : vs (f32)
-#   v[14:15] : bt2 addr/data temps (dead after bt2 store)
-#   v[16:31] : 16 f32 temps -> K packs BF16 into v[16:23] (stored from v[16:23]),
-#              then V uses v[16:31] (wait_alu vm_vsrc? No, wait: V uses v[16:23] AFTER K store reads them,
-#              OR K uses v[16:31] -> packs into v[24:31], and V uses v[16:23] + v[4:11] (K FP8 is DEAD!))!
-#   OH! GENIUS: After K is converted to f32 in v[16:31], K FP8 v[4:7] is DEAD!
-#   So K packs BF16 into v[4:7] + v[12]? No, 8 contiguous VGPRs:
-#   K packs BF16 into v[16:23] -> GLOBAL_STORE_B128 from v[16:19], v[20:23].
-#   Then V converts V FP8 (v[8:11]) into v[24:31] (8 f32) + v[4:11] (WAIT: v[8:11] is V FP8, read first!).
-#   Even cleaner: K stores from v[16:23], WAIT_ALU 0xff83 (vm_vsrc, 1 cycle after store issues!),
-#   then V converts into v[16:31] and stores from v[16:23]! Total = 32 VGPRs!
+#   v[4:7]   : K FP8 (16 bytes), v[8:11] : V FP8
+#   v[12]    : ks (f32), v[14] : vs
+#   v[16:31] : 16 f32 temps, packed to BF16 in v[16:23]: the bt2 entry first, then K, then V once the K stores have read them
 
 e(f"; {NAME}.asm - Optimized 32-VGPR K/V-overlapped FP8->BF16 KV dequant")
 e("bits 64")
@@ -87,7 +79,7 @@ e(f"    R4_S_LSHL_B32 {S_ROW}, {S_ROW}, R_IMM(2)")
 e(f"    R4_S_ADD_CO_U32    {S_T0}, {S_BT}, {S_ROW}")
 e(f"    R4_S_ADD_CO_CI_U32 {S_T1}, {S_BT + 1}, R_IMM(0)")
 e(f"    R4_S_LOAD_B32 {S_SRC}, {S_T0}, 0")
-# Compute thread-dependent offsets while S_SRC loads from global memory!
+# Compute thread-dependent offsets while S_SRC loads from global memory
 e("    R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0")
 e("    R4_V_LSHRREV_B32_E32 2, R_IMM(3), 0")
 e("    R4_V_AND_B32_E32 2, R_IMM(1), 2")
@@ -99,8 +91,8 @@ e(f"    R4_S_LSHL_B32 {S_T0}, {S_J}, R_IMM(13)")
 e("    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 0")
 e(f"    R4_V_ADD_NC_U32_E32 3, {S_T0}, 3")
 e("    R4_S_WAIT_KMCNT 0")
-# The page offset goes into the 64-bit scalar bases: a vector register offset is a SIGNED 32-bit value on gfx1250, so
-# page * 4096 in v1 read 4 GiB below the pool for pages >= 524,288.
+# The page offset goes into the 64-bit scalar bases: page * 4096 overflows the signed 32-bit vector register offset from
+# page 524,288 on (see serve/tests/test_attn_pf.py --idbase).
 for base, sh in ((S_KP, 12), (S_VP, 12), (S_KS, 7), (S_VS, 7)):
     if base in (S_KP, S_KS):
         e(f"    R4_S_LSHL_B32 {S_T0}, {S_SRC}, R_IMM({sh})")
@@ -108,12 +100,12 @@ for base, sh in ((S_KP, 12), (S_VP, 12), (S_KS, 7), (S_VS, 7)):
     e(f"    R4_S_ADD_CO_U32    {base}, {base}, {S_T0}")
     e(f"    R4_S_ADD_CO_CI_U32 {base + 1}, {base + 1}, {S_T1}")
 e("    G1250_S_WAIT_ALU 0x0f9f")
-# Issue K + ks FIRST, then V + vs (so s_wait_loadcnt 2 lets K start while V streams!)
+# K + ks first, then V + vs: s_wait_loadcnt 2 below starts K while V loads
 e(f"    G1250_GLOBAL_LOAD_B128 4, 1, {S_KP}, 0, 0x08")
 e(f"    G1250_GLOBAL_LOAD_B32 12, 2, {S_KS}, 0")
 e(f"    G1250_GLOBAL_LOAD_B128 8, 1, {S_VP}, 0, 0x08")
 e(f"    G1250_GLOBAL_LOAD_B32 14, 2, {S_VS}, 0")
-# bt2 entry (only thread 0 of wave 0; waves 1..7 skip!)
+# bt2 entry (only thread 0 of wave 0; waves 1..7 skip)
 e("    R4_V_CMP_EQ_U32_E32 R_IMM(0), 0")
 e(f"    R4_S_AND_SAVEEXEC_B32 {S_T3}, S_VCC_LO")
 e("    R4_S_CBRANCH_EXECZ .skip_bt2")
@@ -125,7 +117,7 @@ e("    G1250_S_WAIT_ALU 0xff83")
 e(".skip_bt2:")
 e(f"    R4_S_MOV_B32 S_EXEC_LO, {S_T3}")
 
-# 1. Wait ONLY for K + ks (loadcnt 2), dequant K while V + vs stream from HBM!
+# 1. Wait for K + ks (loadcnt 2), dequant K while V + vs load
 e("    G1250_S_WAIT_LOADCNT 2")
 for i in range(4):
     cvt_f32_fp8(16 + 4 * i, 4 + i, 0)
@@ -138,7 +130,7 @@ e("    G1250_S_WAIT_ALU 0x0f9f")
 e(f"    G1250_GLOBAL_STORE_B128 3, 16, {S_DK}, 0, 0x1e")
 e(f"    G1250_GLOBAL_STORE_B128 3, 20, {S_DK}, 16, 0x1e")
 
-# 2. Wait for V + vs (loadcnt 0) + vm_vsrc so v[16:23] can be reused cleanly!
+# 2. Wait for V + vs (loadcnt 0) and until the K stores have read v[16:23] (vm_vsrc)
 e("    G1250_S_WAIT_LOADCNT 0")
 e("    G1250_S_WAIT_ALU 0xff83")
 for i in range(4):

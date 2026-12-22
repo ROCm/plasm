@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_attn_pf_bf16_r32.py: gfx1250 Ergo prefill attention, BF16 compute (AgentX: attention computes in BF16, KV may be
 FP8), 32 query rows a wave (two 16-row WMMA blocks share every converted K/V fragment).
 

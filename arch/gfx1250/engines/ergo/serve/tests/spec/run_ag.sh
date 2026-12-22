@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # run_ag.sh <dir> [extra engine args...]: frozen copy of the engine build -> serve on 18080 -> AgentX c32 8 min
 # (kstamp every 20th step, step log) -> stop the server. Refuses to start if an engine is already running.
 set -u

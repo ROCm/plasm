@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; k_cb_attn_bf16_q16_ergo.asm: Ergo attention, BF16 compute (AgentX rule) on the FP8 paged KV (e4m3 -> bf16 in registers, scales in f32).
 ; Generated: BQ=16 NST=3 python3 gen/agy/gen_attn_pf_bf16_r32.py <dir> k_cb_attn_bf16_q16_ergo; kernarg = k_cb_gqa_pf_fp8_ergo (112 B).
 bits 64

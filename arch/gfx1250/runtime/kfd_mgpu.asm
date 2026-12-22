@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/runtime/kfd_mgpu.asm - Pure x86-64 NASM 8-GPU /dev/kfd 3-XCC AQL
 ;
@@ -1287,10 +1290,9 @@ kfd_mgpu_alloc_vram_p2p:
 ; ----------------------------------------------------------------------------
 ; kfd_mgpu_set_inst_pref(rdi = kernel image VA (256 B descriptor, then code), rsi = image bytes)
 ; COMPUTE_PGM_RSRC3.INST_PREF_SIZE ([11:4], units of 128 B, at descriptor +0x2C) := the image's code
-; without its trailing s_nop / s_code_end / zero padding, unless it already asks for more. Hand-written
-; images ask for 128 B, so every dispatch whose code has left the instruction cache fetched it line by
-; line; asking for all of it took 5-8% off an Ergo step (12-22). Call after the image is in place and
-; before its first dispatch. Clobbers rax, rcx, rdx, rsi.
+; without its trailing s_nop / s_code_end / zero padding, unless it already asks for more (hand-written
+; images ask for 128 B). Call after the image is in place and before its first dispatch.
+; Clobbers rax, rcx, rdx, rsi.
 ; ----------------------------------------------------------------------------
 kfd_mgpu_set_inst_pref:
     and rsi,~3
@@ -2184,7 +2186,7 @@ m_make_queue:
 ; Second AQL queue per GPU (g_q2_want = 1 before kfd_mgpu_init). g_gpus[g] always holds the
 ; SELECTED queue's fields (ring, ptrs, signal, doorbell, wptr, caches); m_q2_ctx[g] holds the other
 ; one's, so every enqueue path works unchanged on the selected queue. kick_all and sync_all cover
-; both queues. Cross-queue order: kfd_mgpu_signal / kfd_mgpu_wait_sig (AQL BARRIER_AND packets).
+; both queues. Cross-queue order: kfd_mgpu_signal / kfd_mgpu_wait_sig.
 ; ----------------------------------------------------------------------------
 ; m_q_swap(edi = gpu): exchange the queue fields of g_gpus[g] and m_q2_ctx[g] (clobbers rax rcx rdx rsi)
 m_q_swap:
@@ -2808,7 +2810,7 @@ mgpu_ring_reserve:
 ; kfd_mgpu_sync_all -> appends AQL BARRIER_AND(SYSTEM) with completion_signal
 ; on all GPUs, kicks doorbells, polls sig->value == 0
 ; ----------------------------------------------------------------------------
-; m_sync_emit: BARRIER_AND(SYS) with the queue's own completion signal on every GPU's selected queue
+; m_sync_emit: one BARRIER_AND(SYS) a GPU, completing the queue's own sync signal
 m_sync_emit:
     push rbx
     push rbp

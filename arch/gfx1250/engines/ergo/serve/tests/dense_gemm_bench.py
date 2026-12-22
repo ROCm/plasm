@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Ergo serve dense BF16 GEMMs on krun: correctness vs numpy + cold-weight timing, per shape and M.
 
   dense_gemm_bench.py --impl cur|tep4|var:<image> --shapes qkv,oproj,... --M 8,47,64,448,1024,4096 \

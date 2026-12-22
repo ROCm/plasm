@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/ergo_batch.asm
 ; Ergo (Amazon-FMR/Ergo 1.1T-A55B MXFP4) continuous-batching forward engine
@@ -62,20 +65,8 @@
 ;   B7 k_cb_ergo_moe_norm_scatter_bf16: per route RMSNorm *
 ;      expert_output_norm.scale[e] * topk_w, summed per token -> BF16 cb_p2p_a[g];
 ;      AR -> br_f32 (routed sum over all 256 experts)
-;   B3-B7 with -DERGO_MOE_TEP4 (Makefile MOE_TEP4=1, the default; MOE_TEP4.md):
-;      A8W4 tep4 expert GEMMs instead of the A4W4 kernels above:
-;   B3t k_cb_quant_mxfp8_bf16_ergo: x_bf16 -> moe_pre_q4 as e4m3 [M, 8192] +
-;      moe_pre_sc e8m0 [M, 256] (vLLM Ergo MXFP8 rule)
-;   B4t BM-row tiles, BM = 16 (M < ERGO_T4_M32_MIN_M: k_cb_moe_bucket_fast,
-;      pack_valid 0) or 32 (k_cb_moe_bucket_m32_ergo); max_tiles = the bound
-;      min((8M + 64 (BM-1)) / BM, 64 ceil(M / BM), 8M) ([rsp+64])
-;   B5t tep4 ergo_moe_up_m{BM}_n128_k512_b2: TDM gather of the tile rows,
-;      preshuffled MXFP4 up (loader relayout), relu^2 -> MXFP8 tile_mid_q4
-;      [max_tiles*BM, 4096] + tile_mid_sc [.., 128]; grid max_tiles * 32
-;   B6t tep4 ergo_moe_dn_m{BM}_n128_k512_b2 -> BF16 tile rows in tile_dn_f32
-;      [max_tiles*BM, 8192]; grid max_tiles * 64
-;   B7t k_cb_ergo_moe_norm_scatter_y16_ergo: B7 on the BF16 tile rows,
-;      tile = slot >> log2(BM)
+;   B3-B7 with -DERGO_MOE_TEP4 (Makefile MOE_TEP4=1, the default): A8W4 tep4
+;      expert GEMMs instead of the A4W4 kernels above; B3t-B7t in MOE_TEP4.md
 ;   B8 shared expert: up GEMM shared_up[2048,8192] -> relu^2 -> BF16 -> down
 ;      GEMM shared_dn[8192,2048] -> BF16 cb_p2p_a[g]; AR -> sh_f32
 ;   B9 k_cb_ergo_norm_accum_rows: br_f32 += RMSNorm(sh_f32) * shared_out_norm
@@ -97,11 +88,8 @@
 ;   gate temperature 1/0.3, 4096 latent, pre/post expert projections) and is
 ;   dropped. Collectives are the generic Lamport AR to F32 + Ergo row kernels.
 ;   Expect ~5 extra launches/layer vs Muse; fuse once correct.
-; - KV: FP8 (per-(token, head) E4M3 + F32 scale) on the 16 global layers, BF16 on the 48 sliding-window layers
-;   (AgentX Ergo policy: sliding-window KV is BF16 only). A null scale pool in a layer's cb_kv_lptr entry marks a
-;   BF16 pool: the KV writer stores BF16 and cb_attn_bf16_disp picks k_cb_attn_bf16kvw_*.
-; - Split KV pools: a global layer owns planes of CB_KV_FULL_PAGES pages (bt_full), a sliding-window layer
-;   planes of CB_KV_SWA_PAGES pages (bt_swa). cb_kv_lptr holds every layer's plane addresses.
+; - KV formats and pools: see CB_KV_FULL_PAGES in ergo_batch_consts.inc. cb_kv_lptr holds every layer's plane
+;   addresses; a null scale address marks BF16 KV (the KV writer and cb_attn_bf16_disp test it).
 ; - MoE activations are MXFP4 (A4W4 like Muse's kernels). HF Ergo runs the
 ;   experts W4A16; accuracy check pending (switch to a BF16-activation path if
 ;   GSM8K drops).
@@ -250,7 +238,7 @@ default rel
 %define ERGO_T4_M32_MIN_M       256             ; M >= this: 32-row expert tiles
 %endif
 %ifndef ERGO_T4_M64_MIN_M
-%define ERGO_T4_M64_MIN_M       640             ; M >= this: 64-row tiles, BLOCK_N 256 (12-21: M 1024 237 -> 206 us, M 4096 675 -> 468 us up+down)
+%define ERGO_T4_M64_MIN_M       640             ; M >= this: 64-row tiles, BLOCK_N 256
 %endif
 
 ; ---------------------------------------------------------------------------
@@ -560,8 +548,8 @@ ergo_attn_pf:       dd 1                ; 1: prefill tiles through k_cb_gqa_pf_f
 cb_ar2_fused_on:    dd CB_AR2_FUSED_DEFAULT ; 1: M > 1-hop limit all-reduces in one k_cb_lamp_ar2_fused_tp4_ergo dispatch; 0: 3 kernels
 global ergo_dense_gl
 global ergo_shtp_min_m, ergo_attn_verify
-; 1: verify / multi-row decode tiles of the 16 global layers through k_cb_gqa_verify_fp8_ergo (K/V read
-; once a (tile, KV head, split); 3x pairv at 16 x 7 rows, 95K context); 0: pairv (SWA layers always pairv)
+; 1: global-layer verify / multi-row decode tiles through k_cb_gqa_verify_fp8_ergo (K/V read once a tile, KV head,
+; split); 0: pairv
 ergo_attn_verify:   dd 1
 global ergo_embed_gpu
 ; 1: F32 embedding table in VRAM on every GPU (8 GiB each) + k_cb_ergo_embed_gather_f32; 0: host gather
@@ -600,9 +588,8 @@ cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the bar
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
 ergo_attn_bf16:     dd 1                ; 1: all target attention in BF16 compute (AgentX rule; KV stays FP8):
                                         ;    k_cb_attn_bf16_q8 (<= 8-row tiles) / _q16 (prefill tiles); 0: FP8 kernels
-ergo_attn_bf16kv:   dd 1                ; (with ergo_attn_bf16) global-layer prefill tiles through k_cb_kv_dequant_bf16 (bf16
-                                        ;    scratch pages, CB_DQ_BYTES a GPU) + 1: k_cb_attn_bf16kv_q16 (16-token tiles),
-                                        ;    2: _q32 (32-token tiles); 0: k_cb_attn_bf16_q16 (converts in registers)
+ergo_attn_bf16kv:   dd 1                ; global-layer prefill with ergo_attn_bf16: 1: k_cb_kv_dequant_bf16 + k_cb_attn_bf16kv_q16,
+                                        ;    2: the same + _q32, 0: k_cb_attn_bf16_q16 (see cb_build_bf16kv_lists)
 ergo_pf16:          dd 1                ; 1: prefill tiles of 16 tokens through k_cb_gqa_pf16_fp8_ergo; 0: 32 / k_cb_gqa_pf
 ergo_pf_split_cap:  dd 8                ; mixed steps: k_cb_gqa_pf runs at most this many splits (0 = the step's)
 cb_pf_nsp:          dd 0                ; this layer's k_cb_gqa_pf split count
@@ -1612,7 +1599,7 @@ muse_cb_init:
     rep     stosq
     sfence
 
-    ; Paged FP8 KV pools: (K, V) planes of CB_KV_FULL_PAGES (global layers) / CB_KV_SWA_PAGES (SWA layers) pages
+    ; KV data, then the FP8 scales (see CB_KV_FULL_PAGES)
     mov     edi, ebx
     mov     rsi, CB_KV_DATA_B
     mov     edx, KFD_ALLOC_VRAM
@@ -4512,8 +4499,7 @@ muse_cb_forward_816b:
     je      .sp_tgt_bf
     cmp     r9d, 2048
     jbe     .sp_tgt_bf
-    mov     r9d, 2048               ; k_cb_attn_bf16_q8 (4 WGs a CU), 7-row verify tiles at ~100K: 9 tiles x 64 splits
-                                    ; 64 us (verify_fp8 x 32: 93), 32 tiles x 32 splits 152 us (verify_fp8 x 16: 144)
+    mov     r9d, 2048               ; k_cb_attn_bf16_q8: two rounds of 4 workgroups a CU
 .sp_tgt_bf:
     lea     eax, [r9d + r8d - 1]
     xor     edx, edx
@@ -4703,10 +4689,9 @@ muse_cb_forward_816b:
     mov     ecx, [cb_n_dec_tiles]
     test    ecx, ecx
     jz      .gqa_pf_main
-    ; The step's n_splits is sized for the decode/verify tiles (32 at c32); the prefill tiles alone fill the
-    ; GPU with fewer (8: 648 vs 709 us a global layer at 145K). They write splits [0, cap) of the same
-    ; [n_splits, M, 16] layout; the (m, l) of splits [cap, n_splits) are zeroed first (all rows, before the
-    ; verify kernel writes its own), and the merge skips l == 0 splits.
+    ; The prefill tiles run at most ergo_pf_split_cap splits and write [0, cap) of the same [n_splits, M, 16]
+    ; layout. The (m, l) of the others are zeroed first (all rows, before the verify kernel writes its own);
+    ; the merge skips l == 0 splits.
     mov     edx, [ergo_pf_split_cap]
     test    edx, edx
     jz      .pfc_done
@@ -5644,8 +5629,7 @@ muse_cb_forward_816b:
     jmp     .sh_g
 
 .shtp_g:
-    ; Token-parallel shared expert: GPU ebx owns rows r0 .. r0 + n - 1, q = ceil(M / 4),
-    ; r0 = min(M, ebx q), n = min(M - r0, q); whole shared weights (L0-shaped GEMMs, 8192 x 8192)
+    ; GPU ebx's rows (see ergo_shtp_min_m): r0 = min(M, ebx q), n = min(M - r0, q), q = ceil(M / 4)
     mov     eax, [rsp + 8]
     add     eax, 3
     shr     eax, 2
@@ -5706,9 +5690,8 @@ muse_cb_forward_816b:
     jmp     .sh_g
 
 .shov:
-    ; Row-chunked token-parallel shared expert + FFN all-reduce on two queues (--ar-ov): chunk c
-    ; (rows c q .. , q = ceil(M / 4)) is computed by the 4 GPUs (a quarter each) on queue A, which then
-    ; signals; queue B waits for it and all-reduces those rows while queue A computes chunk c + 1.
+    ; --ar-ov: rows in 4 chunks of q = ceil(M / 4). Queue A computes chunk c (a quarter of it on each GPU) and
+    ; signals; queue B waits for that and all-reduces those rows while queue A computes chunk c + 1.
     mov     dword [rsp + 80], 0
     mov     eax, [rsp + 8]
     add     eax, 3

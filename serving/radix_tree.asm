@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; serving/radix_tree.asm
 ; Zero-Libc Arena-Allocated RadixAttention Prefix Tree (16-Token Page Granularity)
@@ -1867,19 +1870,14 @@ radix_swa_trim:
     ret
 
 ; ----------------------------------------------------------------------------
-; u32 radix_swa_trim_span(RadixTree *tree [rdi], u32 last_node [esi],
-;                         u32 skip [edx], u32 n [ecx], u32 idx [r8d],
-;                         u32 ckpt [r9d])
-; Releases the tree's SWA pages on n consecutive nodes of the path ending at
-; last_node, starting skip nodes above it. Nodes without an SWA page are
-; stepped over: a prefill chunk longer than the window leaves such a gap in
-; front of its live tail, and radix_swa_trim, which stops there, keeps the
-; tail of every chunk alive until the LRU reaches it.
-; idx is the page index of the first of the n nodes. With ckpt != 0 (a power
-; of two > the window) the window of pages in front of each multiple of ckpt
-; stays: a prompt that changes before its last window resumes there.
+; u32 radix_swa_trim_span(RadixTree *tree [rdi], u32 last_node [esi], u32 skip [edx], u32 n [ecx],
+;                         u32 idx [r8d], u32 ckpt [r9d]) -> eax = number of SWA pages released
+; Releases the tree's SWA pages on n consecutive nodes of the path ending at last_node, starting skip nodes
+; above it. Nodes without an SWA page are stepped over: a prefill chunk longer than the window leaves such a
+; gap in front of its live tail, and radix_swa_trim stops there, so every chunk's tail would stay until LRU.
+; idx is the page index of the first of the n nodes. With ckpt != 0 (a power of two > the window) the window
+; of pages in front of each multiple of ckpt stays: a prompt that changes before its last window resumes there.
 ; Active requests hold their own references, as in radix_swa_trim.
-; Returns eax = number of SWA pages released.
 ; ----------------------------------------------------------------------------
 radix_swa_trim_span:
     test    rdi, rdi

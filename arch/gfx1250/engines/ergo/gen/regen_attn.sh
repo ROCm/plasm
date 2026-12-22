@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 # regen_attn.sh [OUT]: regenerate the BF16 attention kernels (keeps each .asm file's header comment). Default OUT = serve/kernels.
 set -eu; cd "$(dirname "$0")/.."; O=${1:-serve/kernels}; T=$(mktemp -d); P=${PYTHON:-python3}
 g() { local n=$1 s=$2; shift 2; env "$@" $P gen/agy/$s $T $n > /dev/null; { grep '^;' serve/kernels/$n.asm | grep -v ' - gfx1250 \| - Red-team '; grep -v '^;' $T/$n.asm; } > $T/$n.new; mv $T/$n.new $O/$n.asm; }

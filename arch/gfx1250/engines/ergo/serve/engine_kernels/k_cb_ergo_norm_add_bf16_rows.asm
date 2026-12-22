@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; k_cb_ergo_norm_add_bf16_rows.asm
 ; gfx1250 row-batched RMSNorm + add into a BF16 accumulator (dim = 8192):

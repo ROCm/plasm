@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """k_cb_kv_dequant_bf16_ergo: FP8 paged KV -> bf16(e4m3 * scale) scratch pages for the BF16-compute prefill
 attention (k_cb_attn_bf16kv_q32_ergo), one workgroup (256 threads) a scratch page.
 

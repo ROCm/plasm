@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_ar_tail_tp4_ergo.asm
 ; 4-GPU Lamport all-reduce fused with the sub-layer tail that always follows it (dim 8192):
@@ -17,9 +19,9 @@
 ;
 ; 256 threads a workgroup; thread t owns columns q * 2048 + 8 t .. + 7 of each quarter q (16 B of BF16).
 ; Two-hop: workgroup w owns rows w, w + nwg, .. on every GPU, pushes all of them before it polls, and
-; waits only for workgroup w of the peers: no cross-workgroup dependency. nwg <= 256 (one a CU) reaches
-; 1.2 TB/s of push bandwidth (12-22, 72 lanes); 512 is slower. The own quarter of the all-gather goes
-; through the GPU's own inbox like the peers' (rank slot of its own inbox, otherwise unused).
+; waits only for workgroup w of the peers: no cross-workgroup dependency. nwg <= 256 (one a CU).
+; The own quarter of the all-gather goes through the GPU's own inbox like the peers' (rank slot of its
+; own inbox, otherwise unused).
 ; Inboxes, slots and the 0x8000 sentinel as in the separate kernels: [slot << 26][rank << 24][row], rows
 ; of 4 KiB (two-hop) or 16 KiB (one-hop, M <= 1024). A packed signed-16 minimum finds the sentinel
 ; (0x8000 is the smallest i16); x + 0.0 turns -0.0 into +0.0 so data never equals it.

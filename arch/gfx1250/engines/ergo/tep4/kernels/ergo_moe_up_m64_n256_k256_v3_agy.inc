@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ergo_moe_up_m64_n256_k256_v3_agy.inc - launch metadata (kernargs as ergo_moe_up_m64_n256_k256_b2_w4m2.inc)
 %define ERGO_MOE_UP_M64_N256_K256_V3_AGY_BLOCK_X 128
 %define ERGO_MOE_UP_M64_N256_K256_V3_AGY_LDS 105696

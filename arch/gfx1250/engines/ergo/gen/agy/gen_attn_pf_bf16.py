@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_attn_pf_bf16.py: gfx1250 Ergo prefill attention with BF16 compute (AgentX rule: attention computes in BF16,
 KV may be FP8). Same ABI, tiles, splits and LDS pipeline (TDM, 3 stages of 128 keys) as gen_attn_pf_v5_pk8.py.
 
@@ -284,7 +287,7 @@ def emit_qk(kb, ksb, tag):
         if n % 8 == 3:
             emit_ks_load(ksb, j)
     emit_ks_apply(3)
-    # Boundary mask (ONLY taken on <1% of chunks! If taken, recomputes 4-way rowmax after masking)
+    # Boundary mask: a chunk that needs it recomputes the 4-way rowmax after masking
     e(f"    R4_S_CMP_EQ_U32 {S_T5}, R_IMM(0)")
     e(f"    R4_S_CBRANCH_SCC1 .nomask_{tag}")
     e(f"    R4_S_MOV_B32_LIT {S_T0}, {Q_ROWS_WAVE}")

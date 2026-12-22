@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; k_cb_attn_bf16kvw_q8_ergo.asm: Ergo sliding-window attention, BF16 compute on the layer's native BF16 KV pool
 ; (AgentX rule: sliding-window KV is BF16 only), 8-token tiles, 2 waves. Generated:
 ; BQ=8 python3 gen/agy/gen_attn_pf_bf16kv.py <dir> k_cb_attn_bf16kvw_q8_ergo.

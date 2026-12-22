@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Ergo serve prefill attention (gluon/attn_pf.py -> build/ergo_attn_pf_fp8_*.bin): checks and timing via krun.
 
     python3 test_attn_pf.py check [--kernel TAG] [--keep DIR]

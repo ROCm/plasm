@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""gen_moe_dn_v3_3wg.py: 256-VGPR, ZERO-MSB, 3-WG/CU (12 waves/CU) hand-written gfx1250 MoE A8W4 down-proj!
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""gen_moe_dn_v3_3wg.py: 256-VGPR, 3-WG/CU (12 waves/CU) hand-written gfx1250 MoE A8W4 down-proj
 
 Upgrades:
   --splitbar : hides s_barrier_signal -> last 6 WMMAs -> s_barrier_wait
@@ -30,9 +33,9 @@ SBK, XS_BYTES = BK // 32, BM * (BK // 32)
 OFF_W  = 0
 OFF_X  = OFF_W + W_BYTES
 OFF_WS = OFF_X + X_BYTES
-OFF_XS = OFF_WS + WS_BYTES - 16          # last WS row needs no trailing 16B pad -> exact 52848 B stage!
-STAGE  = OFF_XS + XS_BYTES               # 52848 B (16-byte aligned!)
-LDS    = NST * STAGE                     # 105,696 B -> exact drop-in for kernel_tests.py AND 3 WGs/CU!
+OFF_XS = OFF_WS + WS_BYTES - 16          # the last WS row needs no 16 B pad
+STAGE  = OFF_XS + XS_BYTES               # 52848 B (16-byte aligned)
+LDS    = NST * STAGE                     # 105,696 B, 3 WGs/CU
 
 TDM_DW0_NOPAD  = 0x00000000
 TDM_DW0_PAD256 = 0x07500000
@@ -133,10 +136,8 @@ def emit_kh0_wmmas(st):
         if j < NJ - 1: smods.append("WS_B_REUSE")
         else:          smods.append("WS_A_REUSE")
         emit_wmma_ij(0, j, smods)
-    # i=1: j=7..0; if OVLP, immediately preload kh=1's W[j] after W[j] is consumed!
-    # Note: W[j] is read by WMMA (0-cycle WAR on VALU->DS? Wait: WMMA reads src0 in matrix pipe -> need WAIT_VA_VDST?
-    # No, DS_LOAD writes VGPR -> WMMA reading W[j] is a WAR hazard if DS returns before WMMA reads W[j]!
-    # Delay issuing ds_load for W[j] by 2 WMMAs (j+2) so WMMA has already read W[j+2]!
+    # i=1: j=7..0. With OVLP, kh=1's W[j] is loaded over kh=0's two WMMAs after the one that reads it: a load that
+    # returned before that WMMA has read W[j] would overwrite it (WAR hazard)
     for idx_j, j in enumerate(range(NJ - 1, -1, -1)):
         smods = []
         if j % 2 == 1: smods.append("WS_A_SCALE_ROW1")
@@ -151,7 +152,7 @@ def emit_kh0_wmmas(st):
     if PRIO:
         e("    dd 0xBFB50000 ; s_setprio 0")
     if OVLP:
-        # Finish remaining 2 W tiles (j=1, j=0) + X/XS/WS for kh=1!
+        # Finish remaining 2 W tiles (j=1, j=0) + X/XS/WS for kh=1
         for jp in (1, 0):
             base_off = jp * PK_W + 1024
             r = W_REG + 8 * jp
@@ -159,8 +160,7 @@ def emit_kh0_wmmas(st):
             e(f"    R4_DS_LOAD_B128 {r + 4}, {V_W_ST[st]}, {base_off + 512}")
 
 def emit_kh1_wmmas_and_barrier(st, tag):
-    # If OVLP: W[7..0] were loaded first, then X(8)+XS(2)+WS(4)=14 ops loaded last!
-    # Wait dscnt 0 before kh=1 when OVLP (since X/XS/WS are last), OR load X/XS/WS BEFORE W[1,0] -> wait dscnt 0 is already fast because W[7..2] returned during i=1!
+    # With OVLP: W[7..0] are loaded first, then X (8) + XS (2) + WS (4) = 14 loads; wait for all of them before kh=1
     if OVLP:
         emit_ds_x_scales(1, st)
         e("    R4_S_WAIT_DSCNT 0")
@@ -179,7 +179,7 @@ def emit_kh1_wmmas_and_barrier(st, tag):
         if j < NJ - 1: smods.append("WS_B_REUSE")
         else:          smods.append("WS_A_REUSE")
         emit_wmma_ij(0, j, smods)
-    # i=1: j=7..0 (with optional split barrier around last 6 WMMAs!)
+    # i=1: j=7..0 (with optional split barrier around last 6 WMMAs)
     if SPLITBAR:
         for idx_j, j in enumerate((7, 6)):
             smods = ["WS_B_REUSE"]
@@ -219,7 +219,7 @@ def emit_kh1_wmmas_and_barrier(st, tag):
         e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
         e("    G1250_S_BARRIER_WAIT 0xffff")
 
-e(f"; {NAME}.asm - 256-VGPR ZERO-MSB 3-WG/CU hand-written gfx1250 MoE A8W4 down-proj")
+e(f"; {NAME}.asm - 256-VGPR 3-WG/CU hand-written gfx1250 MoE A8W4 down-proj")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
 

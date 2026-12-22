@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/safetensors_ergo.asm
 ; Zero-libc x86-64 NASM 65-Shard Safetensors Loader for Amazon Ergo (1.1T MXFP4)
@@ -1123,7 +1126,7 @@ dispatch_tensor:
 
 .d_shared_up:
 %ifdef ERGO_SHARED_TOKPAR
-    ; Whole transposed shared up [n 8192, k 8192] on every GPU (token-parallel shared expert);
+    ; Whole transposed shared up [n 8192, k 8192] on every GPU (see ergo_shtp_min_m);
     ; .shared_up = GPU r's TP4 slice = rows r*2048.. of it (the same bytes the sliced load writes)
     mov     rdi, r14
     mov     esi, r13d

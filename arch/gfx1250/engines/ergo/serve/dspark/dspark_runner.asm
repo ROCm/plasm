@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/dspark/dspark_runner.asm
 ; Batched DSpark drafter step for the Ergo TP4 serving engine (4x gfx1250). Zero-libc NASM.
@@ -170,9 +173,8 @@ dsp_stat:          resb STAT_BUF_SIZE
 
 section .data
 ; 1: kernels read the step metadata (ctx idx/meta, tok ids, slots, base pos, temps, Markov prev ids)
-; from a per-GPU VRAM mirror the host fills over the BAR (DSP_WS_SMD); 0: straight from the GTT
-; block (each read is a PCIe round trip: the mode-1 rope, split-KV and Markov kernels were
-; 150-420 us at c32). --dsp-smd 0|1.
+; from a per-GPU VRAM mirror the host fills over the BAR (DSP_WS_SMD); 0: from the GTT block, over
+; PCIe. --dsp-smd 0|1.
 g_dsp_smd_on:      dd 1
 
 section .text

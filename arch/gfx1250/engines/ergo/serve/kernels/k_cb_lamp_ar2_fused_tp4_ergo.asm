@@ -1,10 +1,11 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_lamp_ar2_fused_tp4_ergo.asm
 ; One-dispatch 4-GPU Lamport two-hop all-reduce: BF16 [M, 8192] partials -> F32 [M, 8192].
 ;
-; Replaces k_cb_lamp_push_rs_bf16 + k_cb_lamp_rs_push_ag_bf16 + k_cb_lamp_ag_8k_f32 (three
-; dispatches, 4M + 4M + 8M small workgroups) with one persistent grid of nwg workgroups of 256
-; threads. Workgroup w owns rows m = w, w + nwg, ... on every GPU (same mapping on all ranks, so a
+; Replaces k_cb_lamp_push_rs_bf16 + k_cb_lamp_rs_push_ag_bf16 + k_cb_lamp_ag_8k_f32 with one
+; persistent grid of nwg workgroups of 256 threads. Workgroup w owns rows m = w, w + nwg, ... on every GPU (same mapping on all ranks, so a
 ; workgroup only ever waits for the same-numbered workgroup on the peers, which pushed before it
 ; polls: no cross-workgroup dependency, deadlock-free when nwg workgroups are resident). A thread
 ; owns 16 B (8 BF16) of each 4 KiB quarter of a row.
@@ -35,12 +36,7 @@
 ;
 ; Launch: block_x = 256, grid_x = nwg * 256 (nwg <= M, all resident: <= 1024), lds 0, vgprs 112
 ;
-; Transport experiments (not built by the Makefile; tests/ar_bench.py --kernel): -DAR2_EXP_PUSH_ONLY
-; (phase A only), -DAR2_EXP_ONE_PEER (push to rank ^ 1 only), -DAR2_EXP_PLAIN (plain pushes),
-; -DAR2_EXP_PULL (remote loads instead of pushes), -DAR2_EXP_MIX (push one peer + pull another).
-; MI455X 12-21: CU-driven xGMI tops out at ~240 GB/s a GPU whatever the peer count (push 3 peers
-; 239 GB/s, 1 peer 234; pull 3 peers 143, 1 peer 210; push+pull 185); this kernel reaches 228-231
-; GB/s at M >= 1024, so large-M all-reduces are transport-bound.
+; Transport experiments (tests/ar_bench.py --kernel): the -DAR2_EXP_* branches below, not built by the Makefile.
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """4-GPU test + timing of the fused all-reduce + tail kernels (k_cb_ar_tail_tp4_ergo.asm).
 
   flock ~/plasm_work/ops/gpu.lock python3 tests/ar_tail_bench.py --M 42 [--hops 1|2] [--norm] [--add] [--wg N]

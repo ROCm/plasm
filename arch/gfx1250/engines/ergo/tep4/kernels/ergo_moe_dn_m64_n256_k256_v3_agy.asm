@@ -1,6 +1,8 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ergo_moe_dn_m64_n256_k256_v3_agy.asm: A8W4 MoE dn BM 64 BN 256, 3 WGs/CU (256 VGPRs), drop-in for ergo_moe_dn_m64_n256_k256_b2_w4m2
-; (same kernargs, block 128, LDS 105696). Hand-written by red_team_agy: gen/agy/gen_moe_dn_v3_3wg.py (agy_moe_dn_v3_sb_prio).
-; agy_moe_dn_v3_sb_prio.asm - 256-VGPR ZERO-MSB 3-WG/CU hand-written gfx1250 MoE A8W4 down-proj
+; (same kernargs, block 128, LDS 105696). Hand-written by agy: gen/agy/gen_moe_dn_v3_3wg.py (agy_moe_dn_v3_sb_prio).
+; agy_moe_dn_v3_sb_prio.asm - 256-VGPR 3-WG/CU hand-written gfx1250 MoE A8W4 down-proj
 bits 64
 %include "gfx1250_ext.inc"
     G1250_KERNEL_DESC_FULL 105696, 0, 88, 0xc00f000f, 0x00000384, 0x00000520, 0x0408, 0x0000

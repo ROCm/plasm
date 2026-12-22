@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """On-device tests of the Ergo serve (gfx1250) batch kernels against numpy references, via krun.
 
     make -C arch/gfx1250/engines/ergo/serve           (builds build/*.bin)

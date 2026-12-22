@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """4-GPU all-reduce micro-benchmark + numpy check for the Ergo serve Lamport collectives.
 
   flock ~/plasm_work/ops/gpu.lock python3 tests/ar_bench.py --variant {base2,base1,new} --M 47

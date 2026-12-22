@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1250/engines/ergo/serve/Makefile
 # Ergo TP4/EP4 serving engine (fork of the Muse Spark TP4 continuous-batching engine).
 #

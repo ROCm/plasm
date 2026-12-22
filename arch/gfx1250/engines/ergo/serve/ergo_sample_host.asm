@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/ergo_sample_host.asm
 ; Ergo exact temperature + top-p sampling: host-side 4-GPU candidate merge.

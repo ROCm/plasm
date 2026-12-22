@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""gen_moe_up_v3_3wg.py: 256-VGPR, ZERO-MSB, 3-WG/CU (12 waves/CU) hand-written gfx1250 MoE A8W4 up-proj!
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""gen_moe_up_v3_3wg.py: 256-VGPR, 3-WG/CU (12 waves/CU) hand-written gfx1250 MoE A8W4 up-proj
 
 Shape: N=4096, K=8192, GATHER=True, RELU2_MX_OUT=True, BM=64, BN=256, BK=256, NST=2, NW=4.
 Key upgrades over cld's Gluon kernel (362 VGPRs, 2 WGs/CU, 4-barrier LDS epilogue):
@@ -38,12 +41,12 @@ OFF_X  = OFF_W + W_BYTES                         # 32768
 OFF_WS = OFF_X + X_BYTES                         # 50176
 OFF_XS = OFF_WS + WS_BYTES - 16                  # 52336
 STAGE  = OFF_XS + XS_BYTES                       # 52848
-LDS    = NST * STAGE                             # 105696 B (exact 3 WGs/CU!)
+LDS    = NST * STAGE                             # 105696 B (exact 3 WGs/CU)
 
 TDM_DW0_NOPAD  = 0x00000000
 TDM_DW0_PAD256 = 0x07500000
 
-# VGPR map (256 VGPRs, ZERO MSB!)
+# VGPR map (256 VGPRs, no MSB switches)
 W_REG   = 16   # v[16:79]
 X_REG   = 80   # v[80:111]
 WS_REG  = 112  # v[112:115]
@@ -67,7 +70,7 @@ S_DS0, S_DS1 = 56, 60
 S_LDS_W, S_LDS_X0, S_LDS_X1, S_LDS_WS = 68, 69, 70, 71
 S_T0, S_T1, S_T2, S_T3 = 72, 73, 74, 75
 S_X16_LO, S_X16_HI = 76, 77
-S_IDX = 80  # s[80:95] = 16 gather row indices for this wave!
+S_IDX = 80  # s[80:95] = 16 gather row indices for this wave
 
 out = []
 def e(s=""):
@@ -103,7 +106,7 @@ def emit_tdm_stage(st, tag):
     e(f"    R4_S_MOV_B32_LIT {S_T1}, {PK_W}")
     e(f"    R4_S_ADD_CO_U32 {S_DW0 + 2}, {S_DW0 + 2}, {S_T1}")
     e(f"    R4_S_ADD_CO_CI_U32 {S_DW0 + 3}, {S_DW0 + 3}, R_IMM(0)")
-    # 2. X Gather TDM (2 calls x 8 rows = 16 rows/wave using s[80:95]!)
+    # 2. X Gather TDM (2 calls x 8 rows = 16 rows/wave using s[80:95])
     e(f"    R4_S_ADD_CO_U32 {S_DX0 + 1}, {S_LDS_X0}, {S_T0}")
     e(f"    G1250_TENSOR_LOAD_TO_LDS_D4 {S_DX0}, {S_DX1}, {S_IDX}, {S_IDX + 4}")
     e(f"    R4_S_ADD_CO_U32 {S_DX0 + 1}, {S_LDS_X1}, {S_T0}")
@@ -242,7 +245,7 @@ def emit_kh1_wmmas_and_barrier(st, tag):
         e("    G1250_S_BARRIER_WAIT 0xffff")
 
 # ---- Emit Kernel ----
-e(f"; {NAME}.asm - 256-VGPR ZERO-MSB 3-WG/CU hand-written gfx1250 MoE A8W4 up-proj (GATHER + RELU2_MX_OUT)")
+e(f"; {NAME}.asm - 256-VGPR 3-WG/CU hand-written gfx1250 MoE A8W4 up-proj (GATHER + RELU2_MX_OUT)")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
 
@@ -269,7 +272,7 @@ if TINNER:
     e("    R4_S_CBRANCH_SCC1 .active_tile_div")
     e("    R4_S_ENDPGM")
     e(".active_tile_div:")
-    # Fast 4-bit restoring division (since pid_n is strictly in 0..15!)
+    # Fast 4-bit restoring division (since pid_n is strictly in 0..15)
     e(f"    R4_S_MOV_B32 {S_PIDN}, R_IMM(0)")
     e(f"    R4_S_MOV_B32 {S_TILE}, 2")
     for bit in (3, 2, 1, 0):
@@ -304,7 +307,7 @@ e("    R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0")
 e("    R4_V_AND_B32_E32 2, R_IMM(1), 2")
 e("    R4_V_AND_B32_E32 0, R_IMM(31), 0")
 
-# Load this wave's 16 gather row indices from TileTok[tile*64 + wave*16 .. +15] into s[80:95]!
+# Load this wave's 16 gather row indices from TileTok[tile*64 + wave*16 .. +15] into s[80:95]
 e(f"    R4_S_LSHL_B32 {S_T0}, {S_TILE}, R_IMM(8)")         # tile * 64 * 4 = tile * 256
 e(f"    R4_S_LSHL_B32 {S_T1}, {S_WAVE}, R_IMM(6)")         # wave * 16 * 4 = wave * 64
 e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, {S_T1}")
@@ -313,7 +316,7 @@ e(f"    R4_S_ADD_CO_CI_U32 {S_T3}, {S_TT + 1}, R_IMM(0)")
 e(f"    R4_S_LOAD_B256 {S_IDX},     {S_T2}, 0")
 e(f"    R4_S_LOAD_B256 {S_IDX + 8}, {S_T2}, 32")
 e("    R4_S_WAIT_KMCNT 0")
-# Clamp negative row indices to n_x_rows (hardware OOB returns exact 0.0!)
+# Clamp negative row indices to n_x_rows: outside the descriptor's range, read as 0.0
 for k in range(16):
     e(f"    G1250_S_CMP_LT_I32 {S_IDX + k}, R_IMM(0)")
     e(f"    G1250_S_CSELECT_B32 {S_IDX + k}, {S_NX}, {S_IDX + k}")
@@ -356,7 +359,7 @@ e(f"    R4_S_MOV_B32     {S_DW1 + 7}, R_IMM(0)")
 e(f"    R4_S_MOV_B32_LIT {S_T0}, {W_ROWS_W * PK_W}")
 e(f"    R4_S_MUL_I32 {S_LDS_W}, {S_WAVE}, {S_T0}")
 
-# X Gather TDM descriptor (0xC0000001, 8 rows per call, 2 calls/wave!)
+# X Gather TDM descriptor (0xC0000001, 8 rows per call, 2 calls/wave)
 e(f"    R4_S_MOV_B32_LIT {S_DX0},     0xC0000001")
 e(f"    R4_S_MOV_B32     {S_DX0 + 2}, {S_X}")
 e(f"    R4_S_MOV_B32     {S_DX0 + 3}, {S_X + 1}")
@@ -423,7 +426,7 @@ e("    G1250_V_ADD_NC_U64_E32 14, R_VSRC(14), 12")
 e(WAIT_VA_VDST0)
 e("    G1250_GLOBAL_LOAD_B32 10, 14, S_NULL, 0")
 e("    R4_S_WAIT_LOADCNT 0")
-e("    G1250_V_MAX_I32_E32 10, R_IMM(0), 10")            # clamp -1 -> 0 (in-bounds; X is 0!)
+e("    G1250_V_MAX_I32_E32 10, R_IMM(0), 10")            # clamp -1 -> 0 (in-bounds; X is 0)
 e("    R4_V_LSHLREV_B32_E32 12, R_IMM(8), 10")           # tok * (K/32 = 256)
 e("    R4_V_LSHRREV_B32_E32 13, R_IMM(24), 10")
 e(f"    R4_V_MOV_B32_E32 8, {S_XS}")
@@ -508,7 +511,7 @@ if SPLITBAR:
             emit_wmma_ij(1, j, smods)
         e("    R4_S_BRANCH .epilogue")
 
-# ---- ZERO-LDS, ZERO-BARRIER IN-REGISTER ReLU^2 + MXFP8 + E8M0 EPILOGUE ----
+# ---- In-register ReLU^2 + MXFP8 + E8M0 epilogue (no LDS, no barrier) ----
 e(".epilogue:")
 e(WAIT_VA_VDST0)
 e(f"    R4_S_MOV_B32_LIT {S_X16_LO}, 0x76543210")
@@ -571,8 +574,8 @@ e(f"    R4_S_MOV_B32_LIT {S_T1}, 0x007FFFFF")            # mantissa mask
 e(f"    R4_S_MOV_B32_LIT {S_T2}, 0x7F000000")            # 2^127 f32 exp
 
 # For each 16-row block i in (0, 1):
-#   v30 = packed 4 E8M0 bytes for blocks b=0..3!
-#   Scratch VGPRs: v[32:63] (plenty of free VGPRs!)
+#   v30 = packed 4 E8M0 bytes for blocks b=0..3
+#   Scratch VGPRs: v[32:63] (plenty of free VGPRs)
 e("    R4_V_MOV_B32_E32 60, R_IMM(0)")                   # constant 0.0f
 for i in range(MI):
     y_addr = 20 + i * 2
@@ -589,7 +592,7 @@ for i in range(MI):
         for r in (r0, r1):
             for v in range(0, 8, 2):
                 emit_pk_mul(r + v, r + v, r + v)
-        # 3. Local max of 16 non-negative floats (4-way tree in v32..35!)
+        # 3. Local max of 16 non-negative floats (4-way tree in v32..35)
         emit_max3(32, r0 + 0, r0 + 1, r0 + 2)
         emit_max3(33, r0 + 3, r0 + 4, r0 + 5)
         emit_max3(34, r0 + 6, r0 + 7, r1 + 0)
@@ -599,9 +602,9 @@ for i in range(MI):
         emit_max_num(32, 32, 34)
         emit_max_num(33, 33, 35)
         emit_max_num(32, 32, 33)                         # v32 = local max of 16 floats
-        # 4. Exchange with partner lane (lr <-> lr+16) via v_permlanex16_b32 -> exact 32-elem amax!
+        # 4. Exchange with partner lane (lr <-> lr+16) via v_permlanex16_b32 -> exact 32-elem amax
         emit_x16(33, 32)
-        emit_max_num(32, 32, 33)                         # v32 = amax over all 32 cols!
+        emit_max_num(32, 32, 33)                         # v32 = amax over all 32 cols
         # 5. Exact ceil E8M0 scale:
         #    s_f = amax * (1/448)
         #    exp = (s_f >> 23) & 0xFF; mant = s_f & 0x7FFFFF
@@ -609,9 +612,6 @@ for i in range(MI):
         #    e8m0 = max(1, exp)
         e(f"    R4_V_MUL_F32_E32 32, {S_T0}, 32")
         e("    R4_V_LSHRREV_B32_E32 33, R_IMM(23), 32")
-        e("    R4_V_AND_B32_E32 33, R_IMM(0), 33")       # wait: use lit 0xFF!
-        # Replace above with clean BFE!
-        out.pop()
         e(f"    R4_S_MOV_B32_LIT {S_T3}, 0xFF")
         e(f"    R4_V_AND_B32_E32 33, {S_T3}, 33")        # v33 = exp (0..255)
         e(f"    R4_V_AND_B32_E32 34, {S_T1}, 32")        # v34 = mant
@@ -629,10 +629,10 @@ for i in range(MI):
         else:
             e(f"    R4_V_LSHLREV_B32_E32 34, R_IMM({b * 8}), 33")
             e("    R4_V_OR_B32_E32 30, R_VSRC(30), 34")
-        # 6. inv_scale_f32 = 0x7F000000 - (e8m0 << 23) in even v36!
+        # 6. inv_scale_f32 = 0x7F000000 - (e8m0 << 23) in even v36
         e("    R4_V_LSHLREV_B32_E32 35, R_IMM(23), 33")
-        e(f"    G1250_V_SUB_NC_U32_E32 36, {S_T2}, 35")  # v36 (even!) = inv_scale_f32
-        # 7. Scale all 16 floats & convert to 16 FP8 bytes via 2x v_cvt_scalef32_pk8_fp8_f32!
+        e(f"    G1250_V_SUB_NC_U32_E32 36, {S_T2}, 35")  # v36 (even) = inv_scale_f32
+        # 7. Scale all 16 floats & convert to 16 FP8 bytes via 2x v_cvt_scalef32_pk8_fp8_f32
         for r in (r0, r1):
             for v in range(0, 8, 2):
                 emit_pk_bcast_mul(r + v, 36, r + v)
@@ -645,7 +645,7 @@ for i in range(MI):
         e(f"    G1250_GLOBAL_STORE_B64 {y_addr}, {dst_fp8},     S_NULL, {b * 32}")
         e(f"    G1250_GLOBAL_STORE_B64 {y_addr}, {dst_fp8 + 2}, S_NULL, {b * 32 + 16}")
     e(WAIT_VM_VSRC0)
-    # Store 4 packed E8M0 bytes (half == 0 lanes only!)
+    # Store 4 packed E8M0 bytes (half == 0 lanes only)
     e("    R4_V_CMP_EQ_U32_E32 R_IMM(0), 2")
     e("    R4_S_AND_SAVEEXEC_B32 69, S_VCC_LO")
     e(WAIT_VA_VDST0)

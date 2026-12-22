@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Compile Ergo serve dense BF16 GEMM images from the TEP4 Gluon core (tep4/gluon/dense_gemm.py).
 
     python3 build_dense.py OUT_DIR SHAPE:BM:BN:BK:NB:WARPS:SPLIT:WN:EPI[:PF] ...     (in a Triton 3.9 container)

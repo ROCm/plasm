@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Import the dense GEMM images build_dense.py compiled and write ergo_dense_sel.inc (cb_disp_dense's tables).
 
     python3 dense_import.py BUILD_DIR[:BUILD_DIR...] SELECTION.json

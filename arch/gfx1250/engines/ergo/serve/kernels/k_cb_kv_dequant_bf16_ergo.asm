@@ -1,3 +1,5 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; k_cb_kv_dequant_bf16_ergo.asm: FP8 KV pages -> bf16(e4m3 * scale) scratch pages + bt2 for k_cb_attn_bf16kv_* (red-team
 ; agy's 32-VGPR version, 12-22). Generated: python3 gen/agy/gen_kv_dequant_bf16_v2.py <dir> k_cb_kv_dequant_bf16_ergo.
 ; k_cb_kv_dequant_bf16_ergo.asm - Optimized 32-VGPR K/V-overlapped FP8->BF16 KV dequant

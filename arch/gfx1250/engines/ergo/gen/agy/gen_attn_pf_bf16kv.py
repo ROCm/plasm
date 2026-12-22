@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_attn_pf_bf16kv.py: gfx1250 Ergo prefill attention, BF16 compute on a BF16 copy of the (FP8) KV cache.
 
 The engine's dequant pass (k_cb_kv_dequant_bf16_ergo) writes the prefill requests' K/V pages as bf16(e4m3 * scale)
@@ -31,8 +34,7 @@ OUT_DIR = Path(sys.argv[1])
 NAME = sys.argv[2]
 ABL = set(os.environ.get("ABL", "").split(","))  # timing ablations only (wrong results)
 
-NB = int(os.environ.get("NB", "2"))  # 16-row blocks a wave: 2 (8 waves, 2 a SIMD) or 4 (4 waves of 1024-VGPR mode: half the LDS
-#                                      reads a WMMA, but 1 wave a SIMD serializes WMMA / softmax / DS: 634 vs 546 us at 146K, 12-22)
+NB = int(os.environ.get("NB", "2"))  # 16-row blocks a wave: 2 (8 waves, 2 a SIMD) or 4 (4 waves in 1024-VGPR mode)
 BQ = int(os.environ.get("BQ", "32"))  # tokens a tile: 32 / 16 / 8 -> 8 / 4 / 2 waves (16 and 8: sliding-window layers on their BF16 KV pool)
 NW = BQ * 8 // (16 * NB)
 TN, HD, GQA, NKV = 128, 128, 8, 2
@@ -585,9 +587,7 @@ e(f"    R4_S_MOV_B32_LIT {S_CATT},   0x3E0293EE")
 e(f"    R4_S_MOV_B32_LIT {S_NEG1E30},0xF193E593")
 e(f"    R4_S_MOV_B32_LIT {S_E8},     0x7F7F7F7F")
 
-# program id -> (tile, kv head, split)
-# work map (kernarg +0x60, optional): one u32 a workgroup = kvh:1 | tile:10 | split:10 | n_splits of the tile:11, so that
-# every tile has splits in proportion to its context (equal work a workgroup)
+# program id -> (tile, kv head, split); work map: see gen_attn_pf_bf16_r32.py
 e(f"    R4_S_OR_B32 {S_T1}, 82, 83")
 e(f"    R4_S_CMP_EQ_U32 {S_T1}, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .no_map")

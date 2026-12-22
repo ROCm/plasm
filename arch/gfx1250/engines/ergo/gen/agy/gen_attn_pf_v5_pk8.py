@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""gen_attn_pf_v5.py: Full Dual-Overlap AITER-grade gfx1250 Global Prefill Attention ASM.
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
+"""gen_attn_pf_v5.py: gfx1250 global prefill attention.
 
 Two-phase full hardware overlap in 256 VGPRs (ZERO s_set_vgpr_msb, 2 WGs/CU = 16 waves/CU):
   Phase A: QK(t) (8 WMMAs + 32 ds_load K) OVERLAPPED with:
@@ -47,7 +50,7 @@ V_Q     = 16
 V_KV    = [32, 48]
 V_PV    = [64, 72]
 V_SC    = [80, 88]
-# During QK: v[64:95] is a 4-deep ks ring buffer: V_KS_RING[0..3] = 64, 72, 80, 88!
+# During QK: v[64:95] is a 4-deep ks ring buffer: V_KS_RING[0..3] = 64, 72, 80, 88
 V_KS_RING = [64, 72, 80, 88]
 V_P     = 96
 V_QSC   = 112
@@ -186,7 +189,7 @@ def emit_kv_load(st, t_sgpr):
 
 def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
     """PHASE A: 8x QK WMMA OVERLAPPED with 4-deep ks ring buffer + 32x pk_mul(ks) + 4-way rowmax (on interior chunks)!"""
-    # Compute boundary mask flag S_T5 FIRST so we know whether we can fuse rowmax inside QK!
+    # Compute boundary mask flag S_T5 FIRST so we know whether we can fuse rowmax inside QK
     e(f"    R4_S_MOV_B32 {S_T5}, R_IMM(1)")
     e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_TCUR}, R_IMM(64)")
     e(f"    R4_S_ADD_CO_U32 {S_T0}, {S_T0}, R_IMM(64)")
@@ -225,9 +228,7 @@ def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
         else:
             e("    R4_S_WAIT_DSCNT 0")
         emit_wmma128_zero(S_BASE + kt * 8, V_KV[p], V_Q)
-        # Overlap S[kt-2] *= ks[kt-2] AND rowmax(S[kt-3]) right behind WMMA(kt)!!
-        # kt-2 WMMA ran 2 WMMAs (~32 cycles) ago -> 0 stalls!
-        # kt-3 pk_mul ran 1 WMMA (~16 cycles) ago -> 0 stalls!
+        # S[kt-2] *= ks[kt-2] and rowmax(S[kt-3]) go right behind WMMA(kt)
         if kt >= 2:
             km2 = kt - 2
             kr2 = V_KS_RING[km2 & 3]
@@ -240,7 +241,7 @@ def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
     if PRIO:
         e("    dd 0xBFB50000 ; s_setprio 0")
 
-    # Drain kt=6 and kt=7 ks multiply + kt=5,6,7 rowmax!
+    # Drain kt=6 and kt=7 ks multiply + kt=5,6,7 rowmax
     e(WAIT_VA_VDST0)
     for km in (6, 7):
         kr = V_KS_RING[km & 3]
@@ -251,7 +252,7 @@ def emit_qk_ks_rowmax(k_base_v, ks_base_v, tag):
         for idx, v in enumerate(range(0, 8, 2)):
             emit_max3(V_TREE + idx, V_TREE + idx, S_BASE + km * 8 + v, S_BASE + km * 8 + v + 1)
 
-    # Boundary mask (ONLY taken on <1% of chunks! If taken, recomputes 4-way rowmax after masking)
+    # Boundary mask: a chunk that needs it recomputes the 4-way rowmax after masking
     e(f"    R4_S_CMP_EQ_U32 {S_T5}, R_IMM(0)")
     e(f"    R4_S_CBRANCH_SCC1 .nomask_{tag}")
     e(f"    R4_S_MOV_B32_LIT {S_T0}, {Q_ROWS_WAVE}")
@@ -491,7 +492,7 @@ def emit_pv_only(v_base_pv):
         emit_pk_fma_bcast(ACC_O + 7 * 8 + v, V_PV[1] + v, V_SCR)
 
 # ---- Emit Kernel ----
-e(f"; {NAME}.asm - Full Dual-Overlap AITER-grade gfx1250 Global Prefill Attention v5")
+e(f"; {NAME}.asm - gfx1250 global prefill attention v5")
 e("bits 64")
 e('%include "gfx1250_ext.inc"')
 

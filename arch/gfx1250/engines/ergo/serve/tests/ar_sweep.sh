@@ -1,4 +1,6 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
 # ar_sweep.sh "variant:M[:extra args]" ... : runs ar_bench.py for each, one GPU-lock hold for all.
 ulimit -c 0
 cd "$(dirname "$0")"

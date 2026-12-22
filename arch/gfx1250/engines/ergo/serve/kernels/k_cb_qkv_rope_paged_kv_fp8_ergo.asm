@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; ergo/serve/kernels/k_cb_qkv_rope_paged_kv_fp8_ergo.asm
 ; Ergo (hd = 128) ragged continuous-batching QKV split + per-head q/k RMSNorm

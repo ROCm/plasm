@@ -1,8 +1,9 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
 ; ============================================================================
 ; k_cb_ergo_embed_gather_f32.asm
 ; gfx1250 F32 embedding row gather (dim = 8192): out[row, :] = table[ids[row], :]
-; Replaces the host gather of tok_embeddings rows into CPU-visible x_hidden (M x 32 KiB a GPU over
-; the BAR each step, ~10 ms of idle GPUs at M = 1024): the table lives in VRAM, the host writes only ids.
+; The table lives in VRAM; the host writes only the ids.
 ;
 ; Kernarg (32 B):
 ;   +0x00: u64 out_f32   (f32[M, 8192])

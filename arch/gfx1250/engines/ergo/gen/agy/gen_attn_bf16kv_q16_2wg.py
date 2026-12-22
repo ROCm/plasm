@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_attn_bf16kv_agy.py: Red-team hand-written gfx1250 BF16-compute attention on BF16 KV scratch pages.
 
 Upgrades over cld's k_cb_attn_bf16kv_q32_ergo (566.6 us @ ctx=146589, chunk=947):
@@ -50,7 +53,7 @@ PAGE_SHIFT = 13
 #     v[256:383] : S_[0] (256..319), S_[1] (320..383)
 #     v[384:399] : TREE[0] (384..391), TREE[1] (392..399)
 #     v[400:415] : V_QSC(400), V_M[0..1](401..402), V_L[0..1](403..404), SCR[0](408..411), SCR[1](412..415)
-#     v[432:495] : P_BUF[0] (432..463), P_BUF[1] (464..495)  <-- 64 FREE VGPRs for P_bf16(t-1)!
+#     v[432:495] : P_BUF[0] (432..463), P_BUF[1] (464..495): P_bf16(t-1)
 V_LANE, V_ROW, V_HALF = 0, 1, 2
 V_KB0, V_VB0 = 3, 4
 Q_     = [16, 48]
@@ -457,7 +460,7 @@ def build_coissued_softmax_group(w, write_pbuf=True):
         sc = SCR[b] + 2
         main_ops.append(lambda s0=s0, sc=sc: pk_fma_scale_shift(s0 + 0, V_QSC, s0 + 0, sc))
         main_ops.append(lambda s0=s0, sc=sc: pk_fma_scale_shift(s0 + 2, V_QSC, s0 + 2, sc))
-    # 16-step co-issue loop: each step issues v_exp(b=0), v_exp(b=1) interleaved with next pk_fma and prev pk_add!
+    # 16-step co-issue loop: each step issues v_exp(b=0), v_exp(b=1) interleaved with next pk_fma and prev pk_add
     for k in range(16):
         h = k >> 3
         kk = k & 7
@@ -576,13 +579,13 @@ def emit_pv_and_softmax_overlapped(vb_pv, do_split_bar_tag=None):
         if n + NRING - 1 < 32:
             vload(n + NRING - 1)
 
-        # Spread prev_c (16 cvt_bf16 of w-1) smoothly across dt=1..7 (all Bank-1, batched with pending_m!)
+        # Spread prev_c (16 cvt_bf16 of w-1) smoothly across dt=1..7 (all Bank-1, batched with pending_m)
         if prev_c and dt >= 1:
             tc = -(-len(prev_c) // (8 - dt))
             for f in prev_c[:tc]:
                 f()
             prev_c = prev_c[tc:]
-        # Drain main_ops evenly across dt = 0..7 (all Bank-1!)
+        # Drain main_ops evenly across dt = 0..7 (all Bank-1)
         if pending_m:
             take = -(-len(pending_m) // (8 - dt))
             for f in pending_m[:take]:
@@ -594,7 +597,7 @@ def emit_pv_and_softmax_overlapped(vb_pv, do_split_bar_tag=None):
     if PRIO:
         e("    dd 0xBFB50000 ; s_setprio 0")
     DS.drain()
-    # Wait for last PV WMMA to read P_BUF[w=3], then write P_BUF[w=3] + finish l_run reduction!
+    # Wait for last PV WMMA to read P_BUF[w=3], then write P_BUF[w=3] + finish l_run reduction
     e(WAIT_VA_VDST0)
     for f in prev_c:
         f()
@@ -662,9 +665,7 @@ e(f"    R4_S_MOV_B32_LIT {S_X16_HI}, 0xFEDCBA98")
 e(f"    R4_S_MOV_B32_LIT {S_CATT},   0x3E0293EE")
 e(f"    R4_S_MOV_B32_LIT {S_NEG1E30},0xF193E593")
 
-# pid -> (tile, kvh, split)
-# work map (kernarg +0x60, optional): one u32 a workgroup = kvh:1 | tile:10 | split:10 | n_splits of the tile:11, so that
-# every tile has splits in proportion to its context (equal work a workgroup)
+# pid -> (tile, kvh, split); work map: see gen_attn_pf_bf16_r32.py
 e(f"    R4_S_OR_B32 {S_T1}, 82, 83")
 e(f"    R4_S_CMP_EQ_U32 {S_T1}, R_IMM(0)")
 e("    R4_S_CBRANCH_SCC1 .no_map")
@@ -871,7 +872,7 @@ e("    G1250_S_WAIT_TENSORCNT 0")
 e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
 e("    G1250_S_BARRIER_WAIT 0xffff")
 
-# ---- Prologue Iter 0 (st_qk = 0; K0+V0 already in stage 0; launch K1 -> stage 1!) ----
+# ---- Prologue Iter 0 (st_qk = 0; K0+V0 already in stage 0; launch K1 -> stage 1) ----
 e(f"    R4_S_MOV_B32 {S_IT}, R_IMM(0)")
 e(f"    R4_S_MOV_B32 {S_TCUR}, {S_A0}")
 e(f"    R4_S_CMP_LT_U32 R_IMM(1), {S_NITER}")
@@ -897,12 +898,12 @@ e(f"    R4_S_ADD_CO_U32 {S_TCUR}, {S_TCUR}, R_IMM(64)")
 e(f"    R4_S_ADD_CO_U32 {S_TCUR}, {S_TCUR}, R_IMM(64)")
 br("R4_S_BRANCH .kv1")
 
-# ---- Steady-State 2-Stage Split-K/V Loop (.kv1 <-> .kv0): 143,360 B LDS = 2 WGs/CU = 8 waves/CU! ----
+# ---- Steady-State 2-Stage Split-K/V Loop (.kv1 <-> .kv0): 143,360 B LDS = 2 WGs/CU = 8 waves/CU ----
 for st_qk in (1, 0):
     st_pv = 1 - st_qk
     label(f".kv{st_qk}")
-    # 1. V(st_qk) is FREE now (loaded for iter t, needed at iter t+1 PV!) -> launch V(t) into st_qk!
-    #    K(st_pv) is FREE now (was read at iter t-1 QK!) -> launch K(t+1) into st_pv if t+1 < NITER!
+    # 1. V(st_qk) is free (loaded for iter t, needed at iter t+1 PV): launch V(t) into st_qk
+    #    K(st_pv) is free (read at iter t-1 QK): launch K(t+1) into st_pv if t+1 < NITER
     e(f"    R4_S_ADD_CO_U32 {S_T3}, {S_TCUR}, R_IMM(64)")
     e(f"    R4_S_ADD_CO_U32 {S_T3}, {S_T3}, R_IMM(64)")
     emit_vk_batched_load(st_qk, S_TCUR, st_pv, S_T3, f"s{st_qk}")
