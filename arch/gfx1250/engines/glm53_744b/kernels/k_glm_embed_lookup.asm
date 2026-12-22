@@ -13,6 +13,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/glm_dev_mem.inc"
 
 GFX1250_KERNEL_DESC 256, 24, 0, 16, 0, 0x80
 times (256 - 64) db 0
@@ -46,9 +47,9 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 8, R_IMM(16), 5
     R4_V_AND_B32_E32     9, 14, 5
 
-    R4_GLOBAL_STORE_B32  2, 6, 4, 0
-    R4_GLOBAL_STORE_B32  2, 7, 4, 4
-    R4_GLOBAL_STORE_B32  2, 8, 4, 8
-    R4_GLOBAL_STORE_B32  2, 9, 4, 12
+    G1250_GLOBAL_STORE_B32_DEV 2, 6, 4, 0
+    G1250_GLOBAL_STORE_B32_DEV 2, 7, 4, 4
+    G1250_GLOBAL_STORE_B32_DEV 2, 8, 4, 8
+    G1250_GLOBAL_STORE_B32_DEV 2, 9, 4, 12
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """pytest setup for the gfx950 GPU tests (make test-gfx950).
 
 Scripts without a test_* function are not run. Known broken, so left without one:

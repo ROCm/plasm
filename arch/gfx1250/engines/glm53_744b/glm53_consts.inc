@@ -138,10 +138,14 @@ struc GlmGpuState
     .exp_h_f32:                 resq 1          ; +0x88 F32 [8, 2048] (routed SwiGLU hidden)
     .logits_f32:                resq 1          ; +0x90 F32 [19360] (TP8 LM head logits)
 
-    ; Shared coherent GTT buffers (8-GPU AllReduce & argmax readback)
-    .ar_partial:                resq 1          ; +0x98 F32 [6144] (shared GTT per GPU)
-    .ar_out:                    resq 1          ; +0xA0 F32 [6144] (local HBM reduced out)
+    ; Multi-GPU AllReduce & argmax buffers
+    .ar_partial:                resq 1          ; +0x98 F32 [6144] (local HBM partial)
+    .lamport_inbox:             resq 1          ; +0xA0 F32 [3, 8, 6144] (XGMI P2P VRAM 3-slot inbox)
     .argmax_val:                resq 1          ; +0xA8 F32 [1] (shared GTT)
     .argmax_idx:                resq 1          ; +0xB0 U32 [1] (shared GTT)
     ._pad:                      resq 1          ; +0xB8 (total 192 bytes)
 endstruc
+
+%define GLM_LAMPORT_SLOT_BYTES      (GLM_TP_SIZE * GLM_HIDDEN * 4)  ; 8 * 6144 * 4 = 196608 B
+%define GLM_LAMPORT_RING_BYTES      (3 * GLM_LAMPORT_SLOT_BYTES)    ; 589824 B (576 KiB)
+%define GLM_LAMPORT_SENT_F32        0x80000000                      ; -0.0f sentinel

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Kernel correctness CI on AMD self-hosted runners. gfx950 (MI355X): build and statically verify every
 # gfx950 kernel and engine, then run the kernel correctness tests on the GPU (pytest).
 #

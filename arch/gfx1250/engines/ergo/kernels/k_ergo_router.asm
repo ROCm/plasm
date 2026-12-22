@@ -52,6 +52,7 @@ times (256 - 64) db 0
 
     ; Load 8 logits per lane: e = lane + 32*j
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = lane * 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B32   8,  1, 8, 0
     R4_GLOBAL_LOAD_B32   9,  1, 8, 128
     R4_GLOBAL_LOAD_B32   10, 1, 8, 256
@@ -119,6 +120,7 @@ times (256 - 64) db 0
     %rep 5
     R4_V_XOR_B32_E32     16, R_IMM(_xor), 0
     R4_V_LSHLREV_B32_E32 16, R_IMM(2), 16
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   17, 16, 4                  ; peer_sel
     R4_DS_BPERMUTE_B32   18, 16, 5                  ; peer_id
     R4_DS_BPERMUTE_B32   23, 16, 6                  ; peer_score
@@ -177,6 +179,7 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 23, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .done
     R4_GLOBAL_STORE_B32  1, 20, 4, 0
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_STORE_B32  1, 21, 6, 0
     R4_S_WAIT_STORECNT   0
 .done:

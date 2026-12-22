@@ -37,6 +37,10 @@
 bits 64
 %include "gfx1250_strict.inc"
 
+%macro R4_S_CSELECT_B32 3           ; sdst, ssrc0 (SCC==1), ssrc1 (SCC==0) (op=0x30)
+    dd (0x98000000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
 %define V_ROW_STRIDE    68                          ; 64B FP8 + 4B bank-pad
 %define V_WAVE_STRIDE   (32 * V_ROW_STRIDE)         ; 2176 B/wave (>= 2112 B epilogue!)
 %define LDS_BYTES       (8 * V_WAVE_STRIDE)         ; 17408 B total (zero barriers!)
@@ -102,6 +106,7 @@ bits 64
 
     R4_S_WAIT_DSCNT      0
     G1250_V_WMMA_F32_16X16X64_FP8 72, 64, 80, 72
+    dd 0x7e000000       ; v_nop. Separate the FP8 WMMA result from its first VALU read.
 %endmacro
 
 %macro PV_ACC 1 ; o_vbase (32, 40, 48, or 56)
@@ -139,10 +144,19 @@ bits 64
     R4_S_WAIT_KMCNT      0
     R4_S_MOV_B32         45, 44
 .p_ready_%1:
+    ; Clamp RADIX_NULL (0xFFFFFFFF) -> 0 before page_id * stride / XOR 0x80000000
+    R4_S_CMP_EQ_U32      44, R_NEG(1)
+    R4_S_CSELECT_B32     44, R_IMM(0), 44
+    R4_S_CMP_EQ_U32      45, R_NEG(1)
+    R4_S_CSELECT_B32     45, R_IMM(0), 45
     R4_S_MUL_I32         46, 44, 25                 ; s46 = p0_scale_off = phys_p0 * (n_kv * 64)
     R4_S_MUL_I32         50, 45, 25                 ; s50 = p1_scale_off = phys_p1 * (n_kv * 64)
     R4_S_MUL_I32         44, 44, 41                 ; s44 = p0_byte_off = phys_p0 * page_bytes
     R4_S_MUL_I32         45, 45, 41                 ; s45 = p1_byte_off = phys_p1 * page_bytes
+    ; Bias-cancel bit 31 for signed 32-bit GLOBAL_LOAD vaddr (paired with +0x80000000 on k_pool/v_pool)
+    R4_S_MOV_B32_LIT     30, 0x80000000
+    R4_S_XOR_B32         44, 44, 30
+    R4_S_XOR_B32         45, 45, 30
 
     R4_S_SUB_CO_U32      30, 49, 24                 ; rem = my_t_end - t_cur
     R4_S_CMP_LT_U32      30, R_IMM(32)
@@ -342,7 +356,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        25, 18, R_IMM(6)           ; s25 = kv_stride = kv_heads_pg * 64 (also scale_page_stride!)
     R4_S_LSHL_B32        41, 18, R_IMM(10)          ; s41 = page_bytes = 16 * kv_stride (2048B for TP8)
     R4_S_MOV_B32_LIT     26, 0x43DC0000             ; 440.0f
-    R4_S_MOV_B32_LIT     27, 0x3B14E5E1             ; 1.0f / 440.0f
+    R4_S_MOV_B32_LIT     27, 0x3B14F209             ; 1.0f / 440.0f
     R4_S_MOV_B32_LIT     28, 0x05040100             ; perm sel: combine two u16 pairs
     R4_S_MOV_B32_LIT     29, 0xFF800000             ; -inf
     R4_S_MOV_B32_LIT     63, 0x7FFFFFFF             ; abs mask
@@ -497,6 +511,12 @@ times (256 - 64) db 0
     R4_S_ADD_CO_CI_U32   65, 65, R_IMM(0)
     R4_S_ADD_CO_U32      66, 66, 30
     R4_S_ADD_CO_CI_U32   67, 67, R_IMM(0)
+    ; Bias k_pool/v_pool by +2 GiB so signed 32-bit vaddr XOR 0x80000000 covers [0..4 GiB)
+    R4_S_MOV_B32_LIT     30, 0x80000000
+    R4_S_ADD_CO_U32      8,  8,  30
+    R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
+    R4_S_ADD_CO_U32      10, 10, 30
+    R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
 
     ; Precompute per-wave LDS V-transpose addresses (2176 B/wave, zero bank conflicts!)
     R4_S_MOV_B32_LIT     30, V_WAVE_STRIDE
@@ -820,6 +840,15 @@ times (256 - 64) db 0
     R4_V_RCP_F32_E32     14, R_VSRC(11)
     R4_V_MUL_F32_E32     14, 26, 14
     R4_V_CNDMASK_B32_E32 14, R_VSRC(14), 15         ; v14 = inv_p_scale
+    ; A positive, tiny pv_max can make 440 * rcp(pv_max) overflow.
+    ; Only for +inf, choose reciprocal normal powers of two. The largest
+    ; scaled input is then about 110. Keep the existing zero case intact.
+    R4_V_CMP_NE_U32_E32  255, 14
+    dd 0x7F800000                                   ; +inf
+    R4_V_CNDMASK_B32_E32 14, 255, 14
+    dd 0x7E800000                                   ; 2^126
+    R4_V_CNDMASK_B32_E32 10, 255, 10
+    dd 0x00800000                                   ; 2^-126
 
     %assign _q 0
     %rep 8

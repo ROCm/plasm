@@ -50,9 +50,10 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "muse_batch_consts.inc"
 
 %ifndef TDM_FLAGS
-%define TDM_FLAGS       TDM_FLAG_TH_NT
+%define TDM_FLAGS       TDM_FLAG_DEFAULT
 %endif
 
 %define WAVES_PER_WG    4
@@ -228,8 +229,8 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        21, 2, R_IMM(5)
     R4_S_AND_B32         22, 2, R_IMM(31)
 
-    ; Guard slot < 32
-    R4_S_MOV_B32_LIT     23, 576
+    ; Guard slot < CB_MAX_TILES
+    R4_S_MOV_B32_LIT     23, CB_MAX_TILES
     R4_S_CMP_LT_U32      21, 23
     R4_S_CBRANCH_SCC1    .slot_ok
     R4_S_ENDPGM
@@ -478,6 +479,7 @@ times (256 - 64) db 0
     ; sub1: silu(v[64+i]) * v[72+i] -> v[64+i] (cols 16..31)
     ; ========================================================================
     R4_S_MOV_B32_LIT     28, 0xBFB8AA3B             ; s28 = -log2(e) = -1.44269504f
+    times 1 dd 0x7e000000    ; v_nop. Three later BF16 WMMA ops precede the first read of v48.
     %assign _i 0
     %rep 8
     R4_V_MUL_F32_E32     7, 28, (48 + _i)

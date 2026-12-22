@@ -27,17 +27,18 @@ times (256 - 64) db 0
     R4_S_MOV_B32         18, 6
     R4_S_MOV_B32         19, 7
 
-    ; Pass 1: sum of squares (256 F32/iter = 1024 B/iter)
-    R4_S_LSHR_B32        14, 10, R_IMM(8)           ; n_iters = dim / 256
-    R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = tid * 4
+    ; Pass 1: sum of squares (512 F32/iter = 2048 B/iter via GLOBAL_LOAD_B64)
+    R4_S_LSHR_B32        14, 10, R_IMM(9)           ; n_iters = dim / 512
+    R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; v1 = tid * 8 (2 F32)
     R4_V_MOV_B32_E32     2, R_IMM(0)                ; v2 = sum_sq
     R4_S_MOV_B32         15, R_IMM(0)
-    R4_S_MOV_B32_LIT     16, 1024
+    R4_S_MOV_B32_LIT     16, 2048
 
 .ss_lp:
-    R4_GLOBAL_LOAD_B32   4, 1, 6, 0
+    R4_GLOBAL_LOAD_B64   4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_FMAC_F32_E32    2, R_VSRC(4), 4
+    R4_V_FMAC_F32_E32    2, R_VSRC(5), 5
     R4_S_ADD_CO_U32      6, 6, 16
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
     R4_S_ADD_CO_U32      15, 15, R_IMM(1)
@@ -103,17 +104,22 @@ times (256 - 64) db 0
     R4_S_CMP_EQ_U32      22, R_IMM(0)
     R4_S_CBRANCH_SCC1    .unweighted_lp
 
-    ; Weighted path: y[i] = x[i] * inv_rms * bf16_to_f32(w[i])
-    R4_V_LSHLREV_B32_E32 5, R_IMM(1), 0             ; v5 = tid * 2 (bf16 offset)
-    R4_S_MOV_B32_LIT     17, 512                    ; w stride = 256 * 2
+    ; Weighted path: y[i] = x[i] * inv_rms * bf16_to_f32(w[i]) (2 elems/thread via B64/B32)
+    R4_V_LSHLREV_B32_E32 11, R_IMM(2), 0            ; v11 = tid * 4 (2 bf16 offset)
+    R4_S_MOV_B32_LIT     17, 1024                   ; w stride = 512 * 2
+    R4_S_MOV_B32_LIT     23, 0xFFFF0000
 .w_lp:
-    R4_GLOBAL_LOAD_B32   4, 1, 6, 0
-    R4_GLOBAL_LOAD_U16   6, 5, 8, 0
+    R4_GLOBAL_LOAD_B64   4, 1, 6, 0                 ; v[4:5] = x0, x1
+    R4_GLOBAL_LOAD_B32   6, 11, 8, 0                ; v6 = {w1, w0} bf16
     R4_S_WAIT_LOADCNT    0
-    R4_V_LSHLREV_B32_E32 6, R_IMM(16), 6            ; bf16 -> f32
+    R4_V_LSHLREV_B32_E32 7, R_IMM(16), 6            ; w0 f32
+    R4_V_AND_B32_E32     8, 23, 6                   ; w1 f32
     R4_V_MUL_F32_E32     4, 21, 4
-    R4_V_MUL_F32_E32     4, R_VSRC(4), 6
+    R4_V_MUL_F32_E32     4, R_VSRC(4), 7
+    R4_V_MUL_F32_E32     5, 21, 5
+    R4_V_MUL_F32_E32     5, R_VSRC(5), 8
     R4_GLOBAL_STORE_B32  1, 4, 4, 0
+    R4_GLOBAL_STORE_B32  1, 5, 4, 4
     R4_S_ADD_CO_U32      4, 4, 16
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_ADD_CO_U32      6, 6, 16
@@ -127,10 +133,12 @@ times (256 - 64) db 0
     R4_S_ENDPGM
 
 .unweighted_lp:
-    R4_GLOBAL_LOAD_B32   4, 1, 6, 0
+    R4_GLOBAL_LOAD_B64   4, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_MUL_F32_E32     4, 21, 4
+    R4_V_MUL_F32_E32     5, 21, 5
     R4_GLOBAL_STORE_B32  1, 4, 4, 0
+    R4_GLOBAL_STORE_B32  1, 5, 4, 4
     R4_S_ADD_CO_U32      4, 4, 16
     R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
     R4_S_ADD_CO_U32      6, 6, 16

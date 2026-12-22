@@ -13,13 +13,58 @@
 ; Launch: block_x = 32, grid_x = 32, lds_bytes = 0
 ; ============================================================================
 bits 64
+%ifdef MM_T4_PAGED
+%include "kernels/chunk_attention.inc"
+%else
 %include "gfx1250_strict.inc"
+%endif
+%include "kernels/prefill.inc"
 
+%ifdef MM_T4_PAGED
+; T4 compacted LM-head argmax extension (40 B):
+;   +0x20: u32 n_head
+;   +0x24: u32 _pad
+; Launch: block_x = 32, grid_x = n_head * 32
+GFX1250_KERNEL_DESC 256, 40, 0, 16, 0, 0x80
+%elifdef MM_PREFILL
+GFX1250_KERNEL_DESC 256, 32, 0, 56, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 32, 0, 16, 0, 0x80
+%endif
 times (256 - 64) db 0
 
+%ifdef MM_T4_PAGED
+    R4_S_MOV_B32         3, S_TTMP9                 ; s3 = h_idx
+    R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_val, s[6:7]=out_idx, s[8:9]=logits, s10=vloc, s11=voff
+    R4_S_LOAD_B32        14, 0, 32                  ; s14 = n_head
+    R4_S_WAIT_KMCNT      0
+    R4_S_CMP_LT_U32      3, 14
+    R4_S_CBRANCH_SCC1    .t4_head_ok
+    R4_S_ENDPGM
+.t4_head_ok:
+    R4_S_LSHL_B32        15, 3, R_IMM(2)            ; h_idx * 4 bytes
+    R4_S_ADD_CO_U32      4, 4, 15
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 15
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_LSHL_B32        15, 10, R_IMM(2)           ; vloc * 4 bytes/row
+    CHUNK_ADD_MUL_U64    8, 3, 15, 16, 17
+%else
+    MM_ROW
     R4_S_LOAD_B256       4, 0, 0                    ; s[4:5]=out_val, s[6:7]=out_idx, s[8:9]=logits, s10=vloc, s11=voff
     R4_S_WAIT_KMCNT      0
+%ifdef MM_PREFILL
+    R4_S_LSHL_B32        48, 3, R_IMM(2)            ; row * 4 bytes
+    R4_S_ADD_CO_U32      4, 4, 48
+    R4_S_ADD_CO_CI_U32   5, 5, R_IMM(0)
+    R4_S_ADD_CO_U32      6, 6, 48
+    R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
+    R4_S_LSHL_B32        48, 10, R_IMM(2)           ; vloc * 4 bytes/row
+    R4_S_MUL_I32         48, 3, 48
+    R4_S_ADD_CO_U32      8, 8, 48
+    R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
+%endif
+%endif
 
     R4_V_MOV_B32_LIT     2, 0xF149F2CA              ; best_val = -1e30f
     R4_V_MOV_B32_E32     3, R_IMM(0)                ; best_idx = 0

@@ -52,7 +52,7 @@ bits 64
 
 %ifndef PERSIST_WGS
 %ifdef MS_SPX_TP4
-%define PERSIST_WGS     1024
+%define PERSIST_WGS     2560
 %else
 %define PERSIST_WGS     576
 %endif
@@ -128,11 +128,12 @@ bits 64
 ; Async w_table & persistent compaction SGPRs (all < 96, untouched by K-loop!)
 ; s[72:79] = async w_table[slot, 0..7]
 ; s[80:87] = async w_table[slot, 8..15]
-%define S_ACT_LO            88
-%define S_ACT_HI            89
+%define S_TOK_LO            88
+%define S_TOK_HI            89
 %define S_N_ACT             90
 %define S_WTAB_OFF          91
 %define S_VALID_M           92
+%define S_HAS_TOK           93
 
 %macro G1250_GLOBAL_STORE_B8 4      ; vaddr, vdata, saddr, offset
     dd (0xEE060000 | ((%3) & 0x7F))
@@ -304,9 +305,11 @@ GFX1250_KERNEL_DESC 256, 112, LDS_TOTAL_BYTES, VGPR_COUNT, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = task_id = tgid
-    ; Load meta_ptr (+0x60) -> S_N_ACT = meta[0] ONCE at entry!
+    ; Load meta_ptr (+0x60) & optional tile_tok_ids (+0x68) ONCE at entry!
     R4_S_LOAD_B64        28, 0, 96
+    R4_S_LOAD_B64        S_TOK_LO, 0, 104
     R4_S_WAIT_KMCNT      0
+    R4_S_OR_B32          S_HAS_TOK, S_TOK_LO, S_TOK_HI
     R4_S_LOAD_B32        S_N_ACT, 28, 0
     ; Load all 96B kernargs ONCE at entry
     R4_S_LOAD_B256       4,  0, 0
@@ -412,19 +415,27 @@ times (256 - 64) db 0
     R4_S_ADD_CO_U32      6, 6, 67
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
 
-    ; Prefill per-slot A_base & As_base advance:
-    ; A_base += slot * M * (K/2)
-    ; As_base += slot * M * (K/32)
-    R4_S_LSHR_B32        65, 24, R_IMM(1)
-    R4_S_MUL_I32         66, 22, 65
+    ; Per-slot A_base & As_base advance (contiguous tile_a when S_HAS_TOK==0,
+    ; or indirect gather pointer s[94:95] = tile_tok_ids + slot * M * 4 when S_HAS_TOK!=0!)
+    R4_S_CMP_EQ_U32      S_HAS_TOK, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .a_indirect_ptr
+    R4_S_LSHR_B32        66, 24, R_IMM(1)
+    R4_S_MUL_I32         66, 22, 66
     R4_S_MUL_I32         66, 66, 29
     R4_S_ADD_CO_U32      8,  8,  66
     R4_S_ADD_CO_CI_U32   9,  9,  R_IMM(0)
-    R4_S_LSHR_B32        65, 24, R_IMM(5)
-    R4_S_MUL_I32         66, 22, 65
+    R4_S_LSHR_B32        66, 24, R_IMM(5)
+    R4_S_MUL_I32         66, 22, 66
     R4_S_MUL_I32         66, 66, 29
     R4_S_ADD_CO_U32      10, 10, 66
     R4_S_ADD_CO_CI_U32   11, 11, R_IMM(0)
+    R4_S_BRANCH          .a_ptr_done
+.a_indirect_ptr:
+    R4_S_MUL_I32         66, 29, 22
+    R4_S_LSHL_B32        66, 66, R_IMM(2)
+    R4_S_ADD_CO_U32      94, S_TOK_LO, 66
+    R4_S_ADD_CO_CI_U32   95, S_TOK_HI, R_IMM(0)
+.a_ptr_done:
 
     ; Row strides for K: s30 = K/2, s29 = K/32
     R4_S_LSHR_B32        30, 24, R_IMM(1)
@@ -532,10 +543,22 @@ times (256 - 64) db 0
 %endif
 
     ; Per-lane A/As gmem offsets & W/Ws LDS offsets (overlapped with Wgs+Wus preload!)
+    R4_S_CMP_EQ_U32      S_HAS_TOK, R_IMM(0)
+    R4_S_CBRANCH_SCC0    .load_tok_id
     R4_S_SUB_CO_U32      67, 22, R_IMM(1)
     R4_V_MOV_B32_E32     9, 67
     R4_V_CMP_LT_U32_E32  67, 1
     R4_V_CNDMASK_B32_E32 9, R_VSRC(1), 9
+    R4_S_BRANCH          .tok_id_ok
+.load_tok_id:
+    R4_V_LSHLREV_B32_E32 9, R_IMM(2), 1             ; v9 = lane_row * 4
+    R4_GLOBAL_LOAD_B32   9, 9, 94, 0                ; v9 = tile_tok_ids[slot * M_TILE + lane_row]
+    R4_V_MOV_B32_E32     10, R_IMM(0)
+    R4_S_MOV_B32_LIT     67, 0x7FFFFFFF
+    R4_S_WAIT_LOADCNT    0
+    R4_V_CMP_LT_U32_E32  67, 9                      ; vcc = (tok_id < 0, i.e. -1 pad)
+    R4_V_CNDMASK_B32_E32 9, R_VSRC(9), 10           ; v9 = (tok_id < 0) ? 0 : tok_id
+.tok_id_ok:
 
     R4_V_LSHLREV_B32_E32 10, R_IMM(5), 2
     R4_V_MUL_LO_U32      3, R_VSRC(9), 30
@@ -1021,7 +1044,12 @@ times (256 - 64) db 0
 %if PERSIST_WGS > 0
     R4_S_MOV_B32_LIT     4, PERSIST_WGS
     R4_S_ADD_CO_U32      2, 2, 4
+    ; Use the same slot divisor as .persist_iter (4096 / N_TILE tasks per slot).
+%if N_TILE == 32
+    R4_S_LSHR_B32        4, 2, R_IMM(7)
+%else
     R4_S_LSHR_B32        4, 2, R_IMM(6)
+%endif
     R4_S_CMP_LT_U32      4, S_N_ACT
     R4_S_CBRANCH_SCC1    .persist_reload
     R4_S_ENDPGM

@@ -1,11 +1,11 @@
 ; ============================================================================
-; minimax_m31/kernels/k_allreduce_8gpu_res.asm - gfx1250 8-GPU AllReduce + Residual Add
+; minimax_m31/kernels/k_allreduce_8gpu_res.asm - gfx1250 4/8-GPU AllReduce + Residual Add
 ;
-; Computes: out[i] = res[i] + p0[i] + p1[i] + p2[i] + p3[i] + p4[i] + p5[i] + p6[i] + p7[i]
+; Computes: out[i] = res[i] + sum(p_rank[i]) over all four or eight ranks
 ; (If out == res, does in-place residual update!)
 ; 1 WG = 64 threads, each thread processes 4 F32s (256 F32/WG; 6144 = 24 WGs).
 ;
-; Kernarg (88B):
+; Kernarg (56B SPX with N at +0x30, 88B DPX):
 ;   +0x00: u64 out_ptr (f32[N])
 ;   +0x08: u64 res_ptr (f32[N])
 ;   +0x10: u64 p0_ptr  (f32[N])
@@ -23,14 +23,23 @@
 bits 64
 %include "gfx1250_strict.inc"
 
+%ifdef MM_SPX_TP4
+GFX1250_KERNEL_DESC 256, 56, 0, 28, 0, 0x80
+%else
 GFX1250_KERNEL_DESC 256, 88, 0, 28, 0, 0x80
+%endif
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
     R4_S_LOAD_B256       4,  0, 0                   ; s[4:5]=out, s[6:7]=res, s[8:9]=p0, s[10:11]=p1
+%ifdef MM_SPX_TP4
+    R4_S_LOAD_B128       12, 0, 32
+    R4_S_LOAD_B32        24, 0, 48
+%else
     R4_S_LOAD_B256       12, 0, 32                  ; s[12:13]=p2, s[14:15]=p3, s[16:17]=p4, s[18:19]=p5
     R4_S_LOAD_B128       20, 0, 64                  ; s[20:21]=p6, s[22:23]=p7
     R4_S_LOAD_B32        24, 0, 80                  ; s24=N
+%endif
     R4_S_WAIT_KMCNT      0
 
     R4_S_LSHL_B32        25, 2, R_IMM(8)
@@ -48,6 +57,9 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  8,  1, 8,  0               ; p0
     R4_GLOBAL_LOAD_B128  12, 1, 10, 0               ; p1
     R4_GLOBAL_LOAD_B128  16, 1, 12, 0               ; p2
+%ifdef MM_SPX_TP4
+    R4_GLOBAL_LOAD_B128  20, 1, 14, 0               ; p3
+%endif
     R4_S_WAIT_LOADCNT    0
 
     R4_V_ADD_F32_E32     4,  R_VSRC(4),  8
@@ -63,6 +75,13 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     6,  R_VSRC(6),  14
     R4_V_ADD_F32_E32     7,  R_VSRC(7),  15
 
+%ifdef MM_SPX_TP4
+    %assign i 0
+    %rep 4
+        R4_V_ADD_F32_E32 4+i, R_VSRC(4+i), 20+i
+    %assign i i+1
+    %endrep
+%else
     ; Batch 2: p3 + p4 + p5 + p6
     R4_GLOBAL_LOAD_B128  8,  1, 14, 0               ; p3
     R4_GLOBAL_LOAD_B128  12, 1, 16, 0               ; p4
@@ -96,6 +115,7 @@ times (256 - 64) db 0
     R4_V_ADD_F32_E32     6, R_VSRC(6), 14
     R4_V_ADD_F32_E32     7, R_VSRC(7), 15
 
+%endif
     R4_GLOBAL_STORE_B32  1, 4, 4, 0
     R4_GLOBAL_STORE_B32  1, 5, 4, 4
     R4_GLOBAL_STORE_B32  1, 6, 4, 8

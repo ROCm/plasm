@@ -7,7 +7,7 @@
 ; 0x80008000, RNE-packs to sanitized BF16, stores local_out (cb_p2p_b[my_rank]),
 ; and pushes to all 7 remote peers' ag_inbox[p][ag_slot][my_rank][m, c]!
 ;
-; Kernarg (112B):
+; Kernarg (120B):
 ; +0x00..+0x3F: u64 ag_inbox[0..7]
 ; +0x40: u64 own_rs_inbox
 ; +0x48: u64 local_in
@@ -18,11 +18,13 @@
 ; +0x64: u32 rs_slot_off
 ; +0x68: u32 ag_slot_off
 ; +0x6C: u32 _pad
+; +0x70: u64 lamp_err (NULL = no error word; see lamp_err.inc)
 ;
 ; Launch: block_x = 64, grid_x = (M << col_shift) * 64, lds_bytes = 0, vgprs = 48
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/lamp_err.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
 
@@ -86,9 +88,11 @@ bits 64
     %rep 4
     R4_S_CMP_EQ_U32      22, R_IMM((%1) + _i)
     R4_S_CBRANCH_SCC0    .ld_rem_%1_%[_i]
+    G1250_S_WAIT_ALU 0x9f9f  ; gfx1250 hazard: va_vdst(9)
     R4_GLOBAL_LOAD_B128  (12 + _i * 4), 1, 18, 0
     R4_S_BRANCH          .ld_done_%1_%[_i]
 .ld_rem_%1_%[_i]:
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128_SYS (12 + _i * 4), (28 + _i), 16, 0
 .ld_done_%1_%[_i]:
     %assign _i _i + 1
@@ -96,25 +100,27 @@ bits 64
 
     R4_S_WAIT_LOADCNT    0
 
-    ; Check all 16 dwords for 0x8000 sentinel (branchless VCC accumulation -> 1 branch!)
-    R4_S_MOV_B32         54, R_IMM(0)
+    ; Check all received BF16 words for 0x8000 (-32768) sentinel via packed v_pk_min_i16
+    R4_V_MOV_B32_E32     36, R_IMM(0)
+    R4_V_MOV_B32_E32     37, R_IMM(0)
     %assign _i 0
     %rep 4
     R4_S_CMP_EQ_U32      22, R_IMM((%1) + _i)
     R4_S_CBRANCH_SCC1    .chk_ok_%1_%[_i]
-    %assign _d 0
-    %rep 4
-    R4_V_LSHLREV_B32_E32 36, R_IMM(16), (12 + _i * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  31, 36
-    R4_S_OR_B32          54, 54, S_VCC_LO
-    R4_V_AND_B32_E32     36, 29, (12 + _i * 4 + _d)
-    R4_V_CMP_EQ_U32_E32  31, 36
-    R4_S_OR_B32          54, 54, S_VCC_LO
-    %assign _d _d + 1
-    %endrep
+    dd 0xcc084000 | (36), 0x1a020100 | (36) | ((12 + _i * 4 + 0) << 9)
+    dd 0xcc084000 | (37), 0x1a020100 | (37) | ((12 + _i * 4 + 1) << 9)
+    dd 0xcc084000 | (36), 0x1a020100 | (36) | ((12 + _i * 4 + 2) << 9)
+    dd 0xcc084000 | (37), 0x1a020100 | (37) | ((12 + _i * 4 + 3) << 9)
 .chk_ok_%1_%[_i]:
     %assign _i _i + 1
     %endrep
+    dd 0xcc084000 | (36), 0x1a020100 | (37) | ((36) << 9)
+    R4_V_LSHLREV_B32_E32 37, R_IMM(16), 36
+    R4_V_AND_B32_E32     36, 29, 36
+    R4_V_CMP_EQ_U32_E32  31, 37
+    R4_S_MOV_B32         54, S_VCC_LO
+    R4_V_CMP_EQ_U32_E32  31, 36
+    R4_S_OR_B32          54, 54, S_VCC_LO
     R4_S_CMP_EQ_U32      54, R_IMM(0)
     R4_S_CBRANCH_SCC0    .dly_grp_%1
 
@@ -123,6 +129,7 @@ bits 64
     %rep 4
     R4_S_CMP_EQ_U32      22, R_IMM((%1) + _i)
     R4_S_CBRANCH_SCC1    .clr_sk_%1_%[_i]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS (28 + _i), 40, 16, 0
 .clr_sk_%1_%[_i]:
     %assign _i _i + 1
@@ -132,10 +139,7 @@ bits 64
 .dly_grp_%1:
     R4_S_NOP             15
     R4_S_SUB_CO_U32      53, 53, R_IMM(1)
-    R4_S_CMP_EQ_U32      53, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .spin_grp_%1
-    R4_S_WAIT_STORECNT   0
-    R4_S_ENDPGM
+    LAMP_POLL_TAIL       53, .spin_grp_%1
 
 .acc_grp_%1:
     ; Accumulate all 4 peers in exact deterministic order!
@@ -162,12 +166,13 @@ bits 64
     %endrep
 %endmacro
 
-GFX1250_KERNEL_DESC 256, 112, 0, 48, 0, 0x80
+GFX1250_KERNEL_DESC 256, 120, 0, 48, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = tgid
     R4_S_LOAD_B256       16, 0, 64                  ; s[16:17]=own_rs, s[18:19]=local_in, s[20:21]=local_out, s22=rank, s23=M
     R4_S_LOAD_B128       12, 0, 96                  ; s12=col_shift, s13=rs_slot_off, s14=ag_slot_off, s15=_pad
+    LAMP_ERR_LOAD_PTR    0x70
     R4_S_WAIT_KMCNT      0
 
 %ifdef MS_SPX_TP4
@@ -301,6 +306,7 @@ times (256 - 64) db 0
     PACK_2F32_BF16_SAN 14, 8,  9
     PACK_2F32_BF16_SAN 15, 10, 11
 
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128     1, 12, 20, 0
 %ifdef MS_SPX_TP4
     %define _LAMP_REM_PEERS 3
@@ -315,3 +321,5 @@ times (256 - 64) db 0
 
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM
+
+    LAMP_ERR_EXITS       1, 22, 2, 44, 45

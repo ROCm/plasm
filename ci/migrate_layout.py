@@ -87,7 +87,21 @@ def new_path(p, build=False):
             return "toolchain/isa/tests/" + name
         return "toolchain/isa/" + name
     if top == "shim":
-        return "/".join(["arch/gfx1151/shim"] + parts[1:])
+        if len(parts) == 1:
+            return "arch/gfx1151"
+        sub = parts[1]
+        rest = parts[2:]
+        if sub == "host":
+            return "/".join(["arch/gfx1151/runtime"] + rest)
+        if sub == "isa":
+            return "/".join(["arch/gfx1151/translate"] + rest)
+        if sub in ("p1", "p3", "ctx"):
+            return "/".join(["arch/gfx1151/tests", sub] + rest)
+        if sub in ("engines", "tools"):
+            return "/".join(["arch/gfx1151/tools"] + rest)
+        if sub == "serve":
+            return "/".join(["arch/gfx1151/tools/serve"] + rest)
+        return "/".join(["arch/gfx1151"] + parts[1:])
     if top != "kernels":
         return p
     if len(parts) == 1:
@@ -561,29 +575,29 @@ def rel_token(old_file, token, base_old_dir):
 def explicit_edits():
     q4c = "kernels/gfx1151/qwen4ctx"
     return [
-        ("arch/gfx1151/shim/isa/build_kernels.sh", 'KROOT="$PORT/arch/gfx1201"', 'KROOT="$PORT/arch/gfx1201/engines"'),
+        ("arch/gfx1151/translate/build_kernels.sh", 'KROOT="$PORT/arch/gfx1201"', 'KROOT="$PORT/arch/gfx1201/engines"'),
         (
-            "arch/gfx1151/shim/isa/build_kernels.sh",
+            "arch/gfx1151/translate/build_kernels.sh",
             "path relative to arch/gfx1201>",
             "path relative to arch/gfx1201/engines>",
         ),
         (
-            "arch/gfx1151/shim/isa/build_kernels.sh",
+            "arch/gfx1151/translate/build_kernels.sh",
             '"$NASM" -Wall -Werror -I "$sub" -f bin',
             '"$NASM" -Wall -Werror -I "$sub" -I "$PORT/toolchain/isa/" -f bin',
         ),
         (
-            "arch/gfx1151/shim/isa/build_kernels.sh",
+            "arch/gfx1151/translate/build_kernels.sh",
             '"$sub/$k.asm" "$sub" --bin',
             '"$sub/$k.asm" "$sub:$PORT/toolchain/isa" --bin',
         ),
         (
-            "arch/gfx1151/shim/isa/nasm_lite.py",
+            "arch/gfx1151/translate/nasm_lite.py",
             "a = assemble(path, [inc])",
             "a = assemble(path, inc.split(os.pathsep))",
         ),
         (
-            "arch/gfx1151/shim/isa/nasm_lite.py",
+            "arch/gfx1151/translate/nasm_lite.py",
             "<kernel.asm> <include_dir>",
             "<kernel.asm> <include_dir[:include_dir...]>",
         ),
@@ -596,9 +610,9 @@ def explicit_edits():
             ),
         ),
         (
-            "arch/gfx1151/shim/serve/plasm-qwen4.service",
+            "arch/gfx1151/tools/serve/plasm-qwen4.service",
             "/opt/plasm/src/shim/serve/",
-            "/opt/plasm/src/arch/gfx1151/shim/serve/",
+            "/opt/plasm/src/arch/gfx1151/tools/serve/",
         ),
         # pf_gpu_test.asm used "../kfd_consts.inc" from $H = $W/harness; the bare name needs $W
         (

@@ -13,39 +13,38 @@
 ; - hidden_act = swigluoai (alpha = 1.702, limit = 7.0)
 ; - Router: F32 gate [128, 6144], sigmoid + e_score_correction_bias [128],
 ;           Top-4, renormalize * routed_scaling_factor (2.0)
+; - SPX TP4/EP4: 16 Q heads, one unique KV head, 32 routed experts per rank.
 ; - DPX 8-GPU TP8/EP8:
 ;   * 8 Q heads/GPU (1024), 1 KV head/GPU (128, replicated on rank>>1 pairs)
 ;   * Dense inter/GPU = 1536, Shared inter/GPU = 384, LM head/GPU = 25008
 ;   * Routed experts/GPU = 16 (EP8)
 ; ============================================================================
 
-%define MM_TP_SIZE              8
-%define MM_EP_SIZE              8
+%include "minimax_parallel.inc"
 
 %define MM_N_LAYER              60
 %define MM_N_DENSE_LAYERS       3
 %define MM_HIDDEN               6144
 %define MM_DENSE_INTER          12288
-%define MM_DENSE_INTER_GPU      1536            ; 12288 / 8
+%define MM_DENSE_INTER_GPU      (MM_DENSE_INTER / MM_TP_SIZE)
 %define MM_MOE_INTER            3072
 %define MM_SHARED_INTER         3072
-%define MM_SHARED_INTER_GPU     384             ; 3072 / 8
+%define MM_SHARED_INTER_GPU     (MM_SHARED_INTER / MM_TP_SIZE)
 %define MM_VOCAB                200064
-%define MM_VOCAB_PER_GPU        25008           ; 200064 / 8 (exact)
+%define MM_VOCAB_PER_GPU        (MM_VOCAB / MM_TP_SIZE)
 
 %define MM_N_HEAD               64
 %define MM_N_KV_HEAD            4
 %define MM_HEAD_DIM             128
 %define MM_ROTARY_DIM           64
-%define MM_Q_PER_GPU            8               ; 64 / 8
-%define MM_KV_PER_GPU           1               ; 4 KV heads, replicated per (rank >> 1)
-%define MM_Q_DIM_PER_GPU        1024            ; 8 * 128
+%define MM_Q_PER_GPU            (MM_N_HEAD / MM_TP_SIZE)
+%define MM_KV_PER_GPU           (1)
+%define MM_Q_DIM_PER_GPU        (MM_Q_PER_GPU * MM_HEAD_DIM)
 %define MM_KV_DIM_PER_GPU       128             ; 1 * 128
 
-%define MM_N_EXPERT             128
 %define MM_N_EXPERT_USED        4
-%define MM_EXPERTS_PER_GPU      16              ; 128 / 8
 
+; serve_c1.c accepts only this length; keep both in step (test_serve_c1_consts.py).
 %define MM_MAX_SEQ              2048            ; <= sparse_topk_blocks(16) * block_size(128)
 %define MM_N_SHARDS             48
 
@@ -59,9 +58,9 @@
 %define MM_SWIGLU_ALPHA_F32     0x3FD9DB23      ; 1.702f
 %define MM_SWIGLU_LIMIT_F32     0x40E00000      ; 7.0f
 %define MM_ROUTED_SCALE_F32     0x40000000      ; 2.0f
-%define MM_ROPE_NEG_STEP_F32    0xBF3A0716      ; -log2(10000000.0) / 32.0 = -0.72667397f
+%define MM_ROPE_NEG_STEP_F32    0xBF3A0729      ; -log2(10000000.0) / 32.0 = -0.72667397f
 
-; --- Per-layer weight record (per GPU in DPX TP8/EP8, 256 bytes/layer) ---
+; --- Per-layer weight record (example shapes below for TP8/EP8) ---
 struc MiniMaxLayer
     ; Norms (replicated BF16, zero-centered GemmaRMSNorm)
     .input_layernorm:           resq 1          ; +0x00 BF16 [6144]
@@ -105,9 +104,19 @@ struc MiniMaxLayer
     .exp_w2_w:                  resq 1          ; +0xC0
     .exp_w2_s:                  resq 1          ; +0xC8
 
-    ; KV cache (F32 [MM_MAX_SEQ, 1, 128] per GPU) & layer metadata
+    ; KV cache (activation dtype [MM_MAX_SEQ, 1, 128] per GPU) & layer metadata
     .kv_cache_k:                resq 1          ; +0xD0
     .kv_cache_v:                resq 1          ; +0xD8
     .is_moe:                    resd 1          ; +0xE0 (0 = layers 0..2, 1 = layers 3..59)
-    ._pad:                      resd 7          ; +0xE4..+0xFF (256B aligned)
+    ._pad:                      resd 7          ; +0xE4..+0xFF
+%ifdef MM_SPX_TP4
+    ; One index query head per rank and one replicated key head.
+    .iq_w: resq 1
+    .iq_s: resq 1
+    .ik_w: resq 1
+    .ik_s: resq 1
+    .iq_norm: resq 1
+    .ik_norm: resq 1
+    .index_cache: resq 1
+%endif
 endstruc

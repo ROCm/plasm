@@ -536,3 +536,135 @@
     dd (((%2) & 0xFF) << 23)
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
+
+; ============================================================================
+; Shared Wave32 Router Helper: Broadcast Canonical Lane-0 Winner & Mask Slot
+; ============================================================================
+; Under exact selection-score ties across lanes, strict-GT XOR bpermute
+; reductions leave different lanes holding different winning expert IDs and
+; unbiased scores. Broadcast lane 0's canonical (win_id, win_score) across
+; the Wave32 and mask only that single slot to neg_inf.
+;
+; Args: v_win_id, v_win_score, s_win_id, s_win_score, v_lane, v_slot_tmp,
+;       v_sel_base, n_slots, v_neg_inf
+; Effects:
+;   - s_win_id    <- lane-0 v_win_id
+;   - s_win_score <- lane-0 v_win_score
+;   - v_win_id    <- s_win_id (uniform across all 32 lanes)
+;   - v_win_score <- s_win_score (uniform across all 32 lanes)
+;   - v[v_sel_base + j] <- v_neg_inf where (v_lane + 32 * j) == s_win_id
+%macro R4_ROUTER_BROADCAST_MASK_WINNER 9
+    R4_V_READFIRSTLANE_B32  %3, %1
+    R4_V_READFIRSTLANE_B32  %4, %2
+    R4_V_MOV_B32_E32        %1, %3
+    R4_V_MOV_B32_E32        %2, %4
+    R4_V_MOV_B32_E32        %6, R_VSRC(%5)
+    %assign _rbmw_j 0
+    %rep %8
+    %if _rbmw_j > 0
+    R4_V_ADD_NC_U32_E32     %6, R_IMM(32), %6
+    %endif
+    R4_V_CMP_EQ_U32_E32     %3, %6
+    R4_V_CNDMASK_B32_E32    (%7 + _rbmw_j), R_VSRC(%7 + _rbmw_j), %9
+    %assign _rbmw_j _rbmw_j + 1
+    %endrep
+%endmacro
+
+; ============================================================================
+; Collectives — Wave32 polling and system-scope memory operations
+; ============================================================================
+%macro R4_COLL_S_SLEEP 1
+    dd (0xBF830000 | ((%1) & 0xF))
+%endmacro
+
+%macro R4_COLL_S_GET_REALTIME 1
+    dd (0xBE804D83 | (((%1) & 0x7F) << 16))
+%endmacro
+
+%macro R4_COLL_S_MUL_HI_U32_LIT 3
+    dd (0x9680FF00 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+    dd (%3)
+%endmacro
+
+%macro R4_COLL_S_SUB_CO_CI_U32 3
+    dd (0x82800000 | (((%1) & 0x7F) << 16) | (((%3) & 0xFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_COLL_S_BITCMP1_B32 2
+    dd (0xBF0D0000 | (((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_COLL_S_BITSET0_B32 2
+    dd (0xBE801000 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_COLL_S_CTZ_I32_B32 2
+    dd (0xBE800800 | (((%1) & 0x7F) << 16) | ((%2) & 0xFF))
+%endmacro
+
+%define R4_COLL_SYS_BYPASS 0x003C0000
+
+%macro R4_COLL_GLOBAL_LOAD_B32_SYS 4
+    dd (0xEE050000 | ((%3) & 0x7F))
+    dd (R4_COLL_SYS_BYPASS | ((%1) & 0xFF))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_LOAD_B64_SYS 4
+    dd (0xEE054000 | ((%3) & 0x7F))
+    dd (R4_COLL_SYS_BYPASS | ((%1) & 0xFF))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_LOAD_B128_SYS 4
+    dd (0xEE05C000 | ((%3) & 0x7F))
+    dd (R4_COLL_SYS_BYPASS | ((%1) & 0xFF))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_STORE_B32_SYS 4
+    dd (0xEE068000 | ((%3) & 0x7F))
+    dd (R4_COLL_SYS_BYPASS | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_STORE_B64 4-5 0
+    dd (0xEE06C000 | ((%3) & 0x7F))
+    dd ((%5) | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_STORE_B128 4-5 0
+    dd (0xEE074000 | ((%3) & 0x7F))
+    dd ((%5) | (((%2) & 0xFF) << 23))
+    dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_ATOMIC_CMPSWAP_B32_SYS 5
+    dd (0xEE0D0000 | ((%4) & 0x7F))
+    dd (0x001C0000 | (((%3) & 0xFF) << 23) | ((%1) & 0xFF))
+    dd ((((%5) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
+%endmacro
+
+%macro R4_COLL_GLOBAL_INV_SYS 0
+    dd 0xEE0AC07C, 0x000C0000, 0
+%endmacro
+
+%macro R4_COLL_GLOBAL_WB_SYS 0
+    dd 0xEE0B007C, 0x000C0000, 0
+%endmacro
+
+%macro R4_COLL_GLOBAL_WBINV_SYS 0
+    dd 0xEE13C07C, 0x000C0000, 0
+%endmacro
+
+; --- collectives: vector LDS spill and octet max ---
+%macro R4_COLL_DS_STORE_B128 3      ; vaddr, vdata, offset16
+    dd (0xDB7C0000 | ((%3) & 0xFFFF))
+    dd ((((%2) & 0xFF) << 8) | ((%1) & 0xFF))
+%endmacro
+
+%macro R4_COLL_V_MAX_NUM_F32_DPP 4  ; vdst, vsrc0, vsrc1, dpp_ctrl16
+    dd (0x2C0000FA | (((%1) & 0xFF) << 17) | (((%3) & 0xFF) << 9))
+    dd (0xFF000000 | (((%4) & 0xFFFF) << 8) | ((%2) & 0xFF))
+%endmacro

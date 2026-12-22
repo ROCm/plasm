@@ -101,6 +101,9 @@ bits 64
     R4_V_PERM_B32        86, R_VSRC(101), R_VSRC(100), R_VSRC(7)
     R4_V_PERM_B32        87, R_VSRC(103), R_VSRC(102), R_VSRC(7)
     G1250_V_WMMA_F32_16X16X32_BF16 (%1), 64, 80, (%1)
+    %if %1 != 56
+        times 4 dd 0x7e000000    ; v_nop. Protect v80 before the next V tile.
+    %endif
 %endmacro
 
 ; Lookup (p0_byte_off = s44, p1_byte_off = s45) and compute paged K0(v2), K1(v3), V(v4)
@@ -411,6 +414,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  84,  3, 8, 80
 
     ; Zero S0 (v[64:71]) while waiting for prefetched K0
+    times 4 dd 0x7e000000    ; v_nop. Protect PV input v64 on the loop edge.
     %assign _r 64
     %rep 8
     R4_V_MOV_B32_E32     _r, R_IMM(0)
@@ -426,6 +430,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  92, 4, 10, 16
 
     ; Zero S1 (v[72:79]) and combine S0 = S0_hi + S0_lo
+    times 3 dd 0x7e000000    ; v_nop. Protect input v72 after the second QK WMMA.
     %assign _r 72
     %rep 8
     R4_V_MOV_B32_E32     _r, R_IMM(0)
@@ -446,6 +451,7 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B128  80, 4, 10, 32
     R4_GLOBAL_LOAD_B128  84, 4, 10, 48
 
+    times 4 dd 0x7e000000    ; v_nop. Separate the BF16 WMMA from the first DPP read of v72.
     %assign _s 72
     %rep 8
     R4_V_ADD_F32_DPP     _s, _s, _s, 0x0168

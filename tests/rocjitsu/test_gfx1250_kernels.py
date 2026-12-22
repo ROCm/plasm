@@ -10,6 +10,7 @@ or inside a mirage session:
 
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -37,17 +38,21 @@ def _fp64_rmsnorm(x: np.ndarray, w: np.ndarray, eps: float) -> np.ndarray:
     return (x64 * inv_rms * w64).astype(np.float64)
 
 
+TARGET_ARCH = os.environ.get("PLASM_TARGET_ARCH", "gfx1250")
+STRICT_DEFINES = ["GFX1250_STRICT=1"] if TARGET_ARCH == "gfx1250-strict" else None
+
+
 def test_gfx1250_k_smoke(tmp_path: Path) -> None:
     """Assemble and execute arch/gfx1250/tests/smoke/k_smoke.asm (256 work-items, 8 wave32s)."""
     asm = REPO_ROOT / "arch/gfx1250/tests/smoke/k_smoke.asm"
-    bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_smoke_gfx1250.bin")
-    verify_objdump(bin_path, arch="gfx1250", skip_desc=256)
+    bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_smoke_gfx1250.bin", defines=STRICT_DEFINES)
+    verify_objdump(bin_path, arch=TARGET_ARCH, skip_desc=256)
 
     grid_x = 256
     block_x = 256
     base_val = 42
 
-    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+    with RocjitsuKFD(expected_arch=TARGET_ARCH) as kfd:
         kbuf = kfd.load_kernel(bin_path)
         out_buf = kfd.alloc(grid_x * 4)
         kernarg = struct.pack("<QI", out_buf.va, base_val)
@@ -56,14 +61,14 @@ def test_gfx1250_k_smoke(tmp_path: Path) -> None:
 
     expected = np.arange(grid_x, dtype=np.uint32) * np.uint32(3) + np.uint32(base_val)
     np.testing.assert_array_equal(got, expected)
-    print(f"[gfx1250 k_smoke] PASS ({grid_x} items, {dt_ms:.2f} ms)")
+    print(f"[{TARGET_ARCH} k_smoke] PASS ({grid_x} items, {dt_ms:.2f} ms)")
 
 
 def test_gfx1250_rmsnorm_vs_fp64(tmp_path: Path) -> None:
     """Assemble and execute arch/gfx1250/engines/ergo/kernels/k_ergo_rmsnorm.asm vs FP64 NumPy reference."""
     asm = REPO_ROOT / "arch/gfx1250/engines/ergo/kernels/k_ergo_rmsnorm.asm"
-    bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_ergo_rmsnorm_gfx1250.bin")
-    verify_objdump(bin_path, arch="gfx1250", skip_desc=256)
+    bin_path = assemble_nasm(asm, out_bin=tmp_path / "k_ergo_rmsnorm_gfx1250.bin", defines=STRICT_DEFINES)
+    verify_objdump(bin_path, arch=TARGET_ARCH, skip_desc=256)
 
     rng = np.random.default_rng(54321)
     batch = 2
@@ -73,7 +78,7 @@ def test_gfx1250_rmsnorm_vs_fp64(tmp_path: Path) -> None:
     w = (1.0 + 0.25 * rng.standard_normal(dim)).astype(np.float32)
     ref64 = _fp64_rmsnorm(x, w, eps)
 
-    with RocjitsuKFD(expected_arch="gfx1250") as kfd:
+    with RocjitsuKFD(expected_arch=TARGET_ARCH) as kfd:
         kbuf = kfd.load_kernel(bin_path)
         out_buf = kfd.alloc(batch * dim * 4)
         x_buf = kfd.alloc(batch * dim * 4)
@@ -88,4 +93,4 @@ def test_gfx1250_rmsnorm_vs_fp64(tmp_path: Path) -> None:
     max_abs = float(np.max(np.abs(got.astype(np.float64) - ref64)))
     assert np.all(np.isfinite(got)), "Non-finite values in gfx1250 rmsnorm output"
     assert max_abs < 1e-5, f"gfx1250 rmsnorm max_abs_err={max_abs:.3e} >= 1e-5"
-    print(f"[gfx1250 k_ergo_rmsnorm] PASS (B={batch}, dim={dim}, max_abs_err={max_abs:.3e}, {dt_ms:.2f} ms)")
+    print(f"[{TARGET_ARCH} k_ergo_rmsnorm] PASS (B={batch}, dim={dim}, max_abs_err={max_abs:.3e}, {dt_ms:.2f} ms)")

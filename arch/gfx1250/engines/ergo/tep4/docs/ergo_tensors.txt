@@ -1,0 +1,1344 @@
+# /mnt/data/models/Ergo: 1275 tensors in 65 shards
+# config.json
+{
+ "architectures": [
+  "ErgoForCausalLM"
+ ],
+ "bos_token_id": 2,
+ "eos_token_id": 1,
+ "first_dense_intermediate_size": 32768,
+ "global_attention_every_n_layers": 4,
+ "global_attention_scale": null,
+ "head_dim": 128,
+ "hidden_size": 8192,
+ "intermediate_size": 4096,
+ "local_attention_window": 512,
+ "max_position_embeddings": 1048576,
+ "model_flavor": "55b",
+ "model_type": "ergo",
+ "moe_expert_output_rms_norm": true,
+ "moe_intermediate_size": 4096,
+ "moe_latent_size": 0,
+ "moe_load_balance_strategy": "deepseek",
+ "moe_routed_scaling_factor": 2.8284271247461903,
+ "moe_routing_method": "sigmoid_topk",
+ "num_attention_heads": 64,
+ "num_dense_blocks": 1,
+ "num_experts": 256,
+ "num_experts_per_tok": 8,
+ "num_hidden_layers": 64,
+ "num_key_value_heads": 8,
+ "pad_token_id": 0,
+ "quantization_config": {
+  "quant_method": "mxfp4"
+ },
+ "rms_norm_eps": 1e-12,
+ "rope_theta": 1000000.0,
+ "shared_intermediate_size": 8192,
+ "source_tp_size": 1,
+ "tie_word_embeddings": false,
+ "torch_dtype": "bfloat16",
+ "vocab_size": 262144
+}
+# tensor patterns (name pattern | dtype | shape | count)
+norm.weight | F32 | [8192] | 1
+output.weight | BF16 | [262144, 8192] | 1
+tok_embeddings.weight | F32 | [262144, 8192] | 1
+layers.{L}.attention.k_norm.weight | F32 | [128] | 64
+layers.{L}.attention.q_norm.weight | F32 | [128] | 64
+layers.{L}.attention.wo.weight | BF16 | [8192, 8192] | 64
+layers.{L}.attention.wqkv.weight | BF16 | [10240, 8192] | 64
+layers.{L}.attention_norm.weight | F32 | [8192] | 64
+layers.{L}.feed_forward.down.weight | BF16 | [8192, 32768] | 1
+layers.{L}.feed_forward.up.weight | BF16 | [32768, 8192] | 1
+layers.{L}.ffn_norm.weight | F32 | [8192] | 64
+layers.{L}.post_attention_norm.weight | F32 | [8192] | 64
+layers.{L}.post_attention_residual.scale | F32 | [8192] | 64
+layers.{L}.post_ffn_norm.weight | F32 | [8192] | 64
+layers.{L}.post_ffn_residual.scale | F32 | [8192] | 64
+layers.{L}.feed_forward.down_proj | U8 | [256, 8192, 2048] | 63
+layers.{L}.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | 63
+layers.{L}.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | 63
+layers.{L}.feed_forward.gate_kernel | BF16 | [8192, 256] | 63
+layers.{L}.feed_forward.router_bias | F32 | [256] | 63
+layers.{L}.feed_forward.shared_down_proj | BF16 | [8192, 8192] | 63
+layers.{L}.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | 63
+layers.{L}.feed_forward.shared_up_proj | BF16 | [8192, 8192] | 63
+layers.{L}.feed_forward.up_proj | U8 | [256, 4096, 4096] | 63
+layers.{L}.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | 63
+# full list (name | dtype | shape | shard)
+norm.weight | F32 | [8192] | model-00001-of-00065.safetensors
+output.weight | BF16 | [262144, 8192] | model-00001-of-00065.safetensors
+tok_embeddings.weight | F32 | [262144, 8192] | model-00001-of-00065.safetensors
+layers.0.attention.k_norm.weight | F32 | [128] | model-00002-of-00065.safetensors
+layers.0.attention.q_norm.weight | F32 | [128] | model-00002-of-00065.safetensors
+layers.0.attention.wo.weight | BF16 | [8192, 8192] | model-00002-of-00065.safetensors
+layers.0.attention.wqkv.weight | BF16 | [10240, 8192] | model-00002-of-00065.safetensors
+layers.0.attention_norm.weight | F32 | [8192] | model-00002-of-00065.safetensors
+layers.0.feed_forward.down.weight | BF16 | [8192, 32768] | model-00002-of-00065.safetensors
+layers.0.feed_forward.up.weight | BF16 | [32768, 8192] | model-00002-of-00065.safetensors
+layers.0.ffn_norm.weight | F32 | [8192] | model-00002-of-00065.safetensors
+layers.0.post_attention_norm.weight | F32 | [8192] | model-00002-of-00065.safetensors
+layers.0.post_attention_residual.scale | F32 | [8192] | model-00002-of-00065.safetensors
+layers.0.post_ffn_norm.weight | F32 | [8192] | model-00002-of-00065.safetensors
+layers.0.post_ffn_residual.scale | F32 | [8192] | model-00002-of-00065.safetensors
+layers.1.attention.k_norm.weight | F32 | [128] | model-00003-of-00065.safetensors
+layers.1.attention.q_norm.weight | F32 | [128] | model-00003-of-00065.safetensors
+layers.1.attention.wo.weight | BF16 | [8192, 8192] | model-00003-of-00065.safetensors
+layers.1.attention.wqkv.weight | BF16 | [10240, 8192] | model-00003-of-00065.safetensors
+layers.1.attention_norm.weight | F32 | [8192] | model-00003-of-00065.safetensors
+layers.1.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00003-of-00065.safetensors
+layers.1.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00003-of-00065.safetensors
+layers.1.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00003-of-00065.safetensors
+layers.1.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00003-of-00065.safetensors
+layers.1.feed_forward.router_bias | F32 | [256] | model-00003-of-00065.safetensors
+layers.1.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00003-of-00065.safetensors
+layers.1.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00003-of-00065.safetensors
+layers.1.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00003-of-00065.safetensors
+layers.1.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00003-of-00065.safetensors
+layers.1.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00003-of-00065.safetensors
+layers.1.ffn_norm.weight | F32 | [8192] | model-00003-of-00065.safetensors
+layers.1.post_attention_norm.weight | F32 | [8192] | model-00003-of-00065.safetensors
+layers.1.post_attention_residual.scale | F32 | [8192] | model-00003-of-00065.safetensors
+layers.1.post_ffn_norm.weight | F32 | [8192] | model-00003-of-00065.safetensors
+layers.1.post_ffn_residual.scale | F32 | [8192] | model-00003-of-00065.safetensors
+layers.2.attention.k_norm.weight | F32 | [128] | model-00004-of-00065.safetensors
+layers.2.attention.q_norm.weight | F32 | [128] | model-00004-of-00065.safetensors
+layers.2.attention.wo.weight | BF16 | [8192, 8192] | model-00004-of-00065.safetensors
+layers.2.attention.wqkv.weight | BF16 | [10240, 8192] | model-00004-of-00065.safetensors
+layers.2.attention_norm.weight | F32 | [8192] | model-00004-of-00065.safetensors
+layers.2.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00004-of-00065.safetensors
+layers.2.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00004-of-00065.safetensors
+layers.2.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00004-of-00065.safetensors
+layers.2.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00004-of-00065.safetensors
+layers.2.feed_forward.router_bias | F32 | [256] | model-00004-of-00065.safetensors
+layers.2.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00004-of-00065.safetensors
+layers.2.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00004-of-00065.safetensors
+layers.2.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00004-of-00065.safetensors
+layers.2.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00004-of-00065.safetensors
+layers.2.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00004-of-00065.safetensors
+layers.2.ffn_norm.weight | F32 | [8192] | model-00004-of-00065.safetensors
+layers.2.post_attention_norm.weight | F32 | [8192] | model-00004-of-00065.safetensors
+layers.2.post_attention_residual.scale | F32 | [8192] | model-00004-of-00065.safetensors
+layers.2.post_ffn_norm.weight | F32 | [8192] | model-00004-of-00065.safetensors
+layers.2.post_ffn_residual.scale | F32 | [8192] | model-00004-of-00065.safetensors
+layers.3.attention.k_norm.weight | F32 | [128] | model-00005-of-00065.safetensors
+layers.3.attention.q_norm.weight | F32 | [128] | model-00005-of-00065.safetensors
+layers.3.attention.wo.weight | BF16 | [8192, 8192] | model-00005-of-00065.safetensors
+layers.3.attention.wqkv.weight | BF16 | [10240, 8192] | model-00005-of-00065.safetensors
+layers.3.attention_norm.weight | F32 | [8192] | model-00005-of-00065.safetensors
+layers.3.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00005-of-00065.safetensors
+layers.3.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00005-of-00065.safetensors
+layers.3.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00005-of-00065.safetensors
+layers.3.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00005-of-00065.safetensors
+layers.3.feed_forward.router_bias | F32 | [256] | model-00005-of-00065.safetensors
+layers.3.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00005-of-00065.safetensors
+layers.3.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00005-of-00065.safetensors
+layers.3.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00005-of-00065.safetensors
+layers.3.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00005-of-00065.safetensors
+layers.3.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00005-of-00065.safetensors
+layers.3.ffn_norm.weight | F32 | [8192] | model-00005-of-00065.safetensors
+layers.3.post_attention_norm.weight | F32 | [8192] | model-00005-of-00065.safetensors
+layers.3.post_attention_residual.scale | F32 | [8192] | model-00005-of-00065.safetensors
+layers.3.post_ffn_norm.weight | F32 | [8192] | model-00005-of-00065.safetensors
+layers.3.post_ffn_residual.scale | F32 | [8192] | model-00005-of-00065.safetensors
+layers.4.attention.k_norm.weight | F32 | [128] | model-00006-of-00065.safetensors
+layers.4.attention.q_norm.weight | F32 | [128] | model-00006-of-00065.safetensors
+layers.4.attention.wo.weight | BF16 | [8192, 8192] | model-00006-of-00065.safetensors
+layers.4.attention.wqkv.weight | BF16 | [10240, 8192] | model-00006-of-00065.safetensors
+layers.4.attention_norm.weight | F32 | [8192] | model-00006-of-00065.safetensors
+layers.4.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00006-of-00065.safetensors
+layers.4.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00006-of-00065.safetensors
+layers.4.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00006-of-00065.safetensors
+layers.4.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00006-of-00065.safetensors
+layers.4.feed_forward.router_bias | F32 | [256] | model-00006-of-00065.safetensors
+layers.4.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00006-of-00065.safetensors
+layers.4.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00006-of-00065.safetensors
+layers.4.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00006-of-00065.safetensors
+layers.4.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00006-of-00065.safetensors
+layers.4.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00006-of-00065.safetensors
+layers.4.ffn_norm.weight | F32 | [8192] | model-00006-of-00065.safetensors
+layers.4.post_attention_norm.weight | F32 | [8192] | model-00006-of-00065.safetensors
+layers.4.post_attention_residual.scale | F32 | [8192] | model-00006-of-00065.safetensors
+layers.4.post_ffn_norm.weight | F32 | [8192] | model-00006-of-00065.safetensors
+layers.4.post_ffn_residual.scale | F32 | [8192] | model-00006-of-00065.safetensors
+layers.5.attention.k_norm.weight | F32 | [128] | model-00007-of-00065.safetensors
+layers.5.attention.q_norm.weight | F32 | [128] | model-00007-of-00065.safetensors
+layers.5.attention.wo.weight | BF16 | [8192, 8192] | model-00007-of-00065.safetensors
+layers.5.attention.wqkv.weight | BF16 | [10240, 8192] | model-00007-of-00065.safetensors
+layers.5.attention_norm.weight | F32 | [8192] | model-00007-of-00065.safetensors
+layers.5.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00007-of-00065.safetensors
+layers.5.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00007-of-00065.safetensors
+layers.5.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00007-of-00065.safetensors
+layers.5.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00007-of-00065.safetensors
+layers.5.feed_forward.router_bias | F32 | [256] | model-00007-of-00065.safetensors
+layers.5.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00007-of-00065.safetensors
+layers.5.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00007-of-00065.safetensors
+layers.5.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00007-of-00065.safetensors
+layers.5.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00007-of-00065.safetensors
+layers.5.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00007-of-00065.safetensors
+layers.5.ffn_norm.weight | F32 | [8192] | model-00007-of-00065.safetensors
+layers.5.post_attention_norm.weight | F32 | [8192] | model-00007-of-00065.safetensors
+layers.5.post_attention_residual.scale | F32 | [8192] | model-00007-of-00065.safetensors
+layers.5.post_ffn_norm.weight | F32 | [8192] | model-00007-of-00065.safetensors
+layers.5.post_ffn_residual.scale | F32 | [8192] | model-00007-of-00065.safetensors
+layers.6.attention.k_norm.weight | F32 | [128] | model-00008-of-00065.safetensors
+layers.6.attention.q_norm.weight | F32 | [128] | model-00008-of-00065.safetensors
+layers.6.attention.wo.weight | BF16 | [8192, 8192] | model-00008-of-00065.safetensors
+layers.6.attention.wqkv.weight | BF16 | [10240, 8192] | model-00008-of-00065.safetensors
+layers.6.attention_norm.weight | F32 | [8192] | model-00008-of-00065.safetensors
+layers.6.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00008-of-00065.safetensors
+layers.6.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00008-of-00065.safetensors
+layers.6.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00008-of-00065.safetensors
+layers.6.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00008-of-00065.safetensors
+layers.6.feed_forward.router_bias | F32 | [256] | model-00008-of-00065.safetensors
+layers.6.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00008-of-00065.safetensors
+layers.6.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00008-of-00065.safetensors
+layers.6.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00008-of-00065.safetensors
+layers.6.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00008-of-00065.safetensors
+layers.6.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00008-of-00065.safetensors
+layers.6.ffn_norm.weight | F32 | [8192] | model-00008-of-00065.safetensors
+layers.6.post_attention_norm.weight | F32 | [8192] | model-00008-of-00065.safetensors
+layers.6.post_attention_residual.scale | F32 | [8192] | model-00008-of-00065.safetensors
+layers.6.post_ffn_norm.weight | F32 | [8192] | model-00008-of-00065.safetensors
+layers.6.post_ffn_residual.scale | F32 | [8192] | model-00008-of-00065.safetensors
+layers.7.attention.k_norm.weight | F32 | [128] | model-00009-of-00065.safetensors
+layers.7.attention.q_norm.weight | F32 | [128] | model-00009-of-00065.safetensors
+layers.7.attention.wo.weight | BF16 | [8192, 8192] | model-00009-of-00065.safetensors
+layers.7.attention.wqkv.weight | BF16 | [10240, 8192] | model-00009-of-00065.safetensors
+layers.7.attention_norm.weight | F32 | [8192] | model-00009-of-00065.safetensors
+layers.7.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00009-of-00065.safetensors
+layers.7.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00009-of-00065.safetensors
+layers.7.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00009-of-00065.safetensors
+layers.7.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00009-of-00065.safetensors
+layers.7.feed_forward.router_bias | F32 | [256] | model-00009-of-00065.safetensors
+layers.7.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00009-of-00065.safetensors
+layers.7.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00009-of-00065.safetensors
+layers.7.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00009-of-00065.safetensors
+layers.7.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00009-of-00065.safetensors
+layers.7.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00009-of-00065.safetensors
+layers.7.ffn_norm.weight | F32 | [8192] | model-00009-of-00065.safetensors
+layers.7.post_attention_norm.weight | F32 | [8192] | model-00009-of-00065.safetensors
+layers.7.post_attention_residual.scale | F32 | [8192] | model-00009-of-00065.safetensors
+layers.7.post_ffn_norm.weight | F32 | [8192] | model-00009-of-00065.safetensors
+layers.7.post_ffn_residual.scale | F32 | [8192] | model-00009-of-00065.safetensors
+layers.8.attention.k_norm.weight | F32 | [128] | model-00010-of-00065.safetensors
+layers.8.attention.q_norm.weight | F32 | [128] | model-00010-of-00065.safetensors
+layers.8.attention.wo.weight | BF16 | [8192, 8192] | model-00010-of-00065.safetensors
+layers.8.attention.wqkv.weight | BF16 | [10240, 8192] | model-00010-of-00065.safetensors
+layers.8.attention_norm.weight | F32 | [8192] | model-00010-of-00065.safetensors
+layers.8.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00010-of-00065.safetensors
+layers.8.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00010-of-00065.safetensors
+layers.8.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00010-of-00065.safetensors
+layers.8.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00010-of-00065.safetensors
+layers.8.feed_forward.router_bias | F32 | [256] | model-00010-of-00065.safetensors
+layers.8.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00010-of-00065.safetensors
+layers.8.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00010-of-00065.safetensors
+layers.8.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00010-of-00065.safetensors
+layers.8.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00010-of-00065.safetensors
+layers.8.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00010-of-00065.safetensors
+layers.8.ffn_norm.weight | F32 | [8192] | model-00010-of-00065.safetensors
+layers.8.post_attention_norm.weight | F32 | [8192] | model-00010-of-00065.safetensors
+layers.8.post_attention_residual.scale | F32 | [8192] | model-00010-of-00065.safetensors
+layers.8.post_ffn_norm.weight | F32 | [8192] | model-00010-of-00065.safetensors
+layers.8.post_ffn_residual.scale | F32 | [8192] | model-00010-of-00065.safetensors
+layers.9.attention.k_norm.weight | F32 | [128] | model-00011-of-00065.safetensors
+layers.9.attention.q_norm.weight | F32 | [128] | model-00011-of-00065.safetensors
+layers.9.attention.wo.weight | BF16 | [8192, 8192] | model-00011-of-00065.safetensors
+layers.9.attention.wqkv.weight | BF16 | [10240, 8192] | model-00011-of-00065.safetensors
+layers.9.attention_norm.weight | F32 | [8192] | model-00011-of-00065.safetensors
+layers.9.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00011-of-00065.safetensors
+layers.9.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00011-of-00065.safetensors
+layers.9.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00011-of-00065.safetensors
+layers.9.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00011-of-00065.safetensors
+layers.9.feed_forward.router_bias | F32 | [256] | model-00011-of-00065.safetensors
+layers.9.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00011-of-00065.safetensors
+layers.9.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00011-of-00065.safetensors
+layers.9.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00011-of-00065.safetensors
+layers.9.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00011-of-00065.safetensors
+layers.9.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00011-of-00065.safetensors
+layers.9.ffn_norm.weight | F32 | [8192] | model-00011-of-00065.safetensors
+layers.9.post_attention_norm.weight | F32 | [8192] | model-00011-of-00065.safetensors
+layers.9.post_attention_residual.scale | F32 | [8192] | model-00011-of-00065.safetensors
+layers.9.post_ffn_norm.weight | F32 | [8192] | model-00011-of-00065.safetensors
+layers.9.post_ffn_residual.scale | F32 | [8192] | model-00011-of-00065.safetensors
+layers.10.attention.k_norm.weight | F32 | [128] | model-00012-of-00065.safetensors
+layers.10.attention.q_norm.weight | F32 | [128] | model-00012-of-00065.safetensors
+layers.10.attention.wo.weight | BF16 | [8192, 8192] | model-00012-of-00065.safetensors
+layers.10.attention.wqkv.weight | BF16 | [10240, 8192] | model-00012-of-00065.safetensors
+layers.10.attention_norm.weight | F32 | [8192] | model-00012-of-00065.safetensors
+layers.10.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00012-of-00065.safetensors
+layers.10.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00012-of-00065.safetensors
+layers.10.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00012-of-00065.safetensors
+layers.10.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00012-of-00065.safetensors
+layers.10.feed_forward.router_bias | F32 | [256] | model-00012-of-00065.safetensors
+layers.10.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00012-of-00065.safetensors
+layers.10.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00012-of-00065.safetensors
+layers.10.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00012-of-00065.safetensors
+layers.10.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00012-of-00065.safetensors
+layers.10.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00012-of-00065.safetensors
+layers.10.ffn_norm.weight | F32 | [8192] | model-00012-of-00065.safetensors
+layers.10.post_attention_norm.weight | F32 | [8192] | model-00012-of-00065.safetensors
+layers.10.post_attention_residual.scale | F32 | [8192] | model-00012-of-00065.safetensors
+layers.10.post_ffn_norm.weight | F32 | [8192] | model-00012-of-00065.safetensors
+layers.10.post_ffn_residual.scale | F32 | [8192] | model-00012-of-00065.safetensors
+layers.11.attention.k_norm.weight | F32 | [128] | model-00013-of-00065.safetensors
+layers.11.attention.q_norm.weight | F32 | [128] | model-00013-of-00065.safetensors
+layers.11.attention.wo.weight | BF16 | [8192, 8192] | model-00013-of-00065.safetensors
+layers.11.attention.wqkv.weight | BF16 | [10240, 8192] | model-00013-of-00065.safetensors
+layers.11.attention_norm.weight | F32 | [8192] | model-00013-of-00065.safetensors
+layers.11.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00013-of-00065.safetensors
+layers.11.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00013-of-00065.safetensors
+layers.11.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00013-of-00065.safetensors
+layers.11.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00013-of-00065.safetensors
+layers.11.feed_forward.router_bias | F32 | [256] | model-00013-of-00065.safetensors
+layers.11.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00013-of-00065.safetensors
+layers.11.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00013-of-00065.safetensors
+layers.11.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00013-of-00065.safetensors
+layers.11.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00013-of-00065.safetensors
+layers.11.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00013-of-00065.safetensors
+layers.11.ffn_norm.weight | F32 | [8192] | model-00013-of-00065.safetensors
+layers.11.post_attention_norm.weight | F32 | [8192] | model-00013-of-00065.safetensors
+layers.11.post_attention_residual.scale | F32 | [8192] | model-00013-of-00065.safetensors
+layers.11.post_ffn_norm.weight | F32 | [8192] | model-00013-of-00065.safetensors
+layers.11.post_ffn_residual.scale | F32 | [8192] | model-00013-of-00065.safetensors
+layers.12.attention.k_norm.weight | F32 | [128] | model-00014-of-00065.safetensors
+layers.12.attention.q_norm.weight | F32 | [128] | model-00014-of-00065.safetensors
+layers.12.attention.wo.weight | BF16 | [8192, 8192] | model-00014-of-00065.safetensors
+layers.12.attention.wqkv.weight | BF16 | [10240, 8192] | model-00014-of-00065.safetensors
+layers.12.attention_norm.weight | F32 | [8192] | model-00014-of-00065.safetensors
+layers.12.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00014-of-00065.safetensors
+layers.12.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00014-of-00065.safetensors
+layers.12.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00014-of-00065.safetensors
+layers.12.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00014-of-00065.safetensors
+layers.12.feed_forward.router_bias | F32 | [256] | model-00014-of-00065.safetensors
+layers.12.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00014-of-00065.safetensors
+layers.12.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00014-of-00065.safetensors
+layers.12.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00014-of-00065.safetensors
+layers.12.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00014-of-00065.safetensors
+layers.12.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00014-of-00065.safetensors
+layers.12.ffn_norm.weight | F32 | [8192] | model-00014-of-00065.safetensors
+layers.12.post_attention_norm.weight | F32 | [8192] | model-00014-of-00065.safetensors
+layers.12.post_attention_residual.scale | F32 | [8192] | model-00014-of-00065.safetensors
+layers.12.post_ffn_norm.weight | F32 | [8192] | model-00014-of-00065.safetensors
+layers.12.post_ffn_residual.scale | F32 | [8192] | model-00014-of-00065.safetensors
+layers.13.attention.k_norm.weight | F32 | [128] | model-00015-of-00065.safetensors
+layers.13.attention.q_norm.weight | F32 | [128] | model-00015-of-00065.safetensors
+layers.13.attention.wo.weight | BF16 | [8192, 8192] | model-00015-of-00065.safetensors
+layers.13.attention.wqkv.weight | BF16 | [10240, 8192] | model-00015-of-00065.safetensors
+layers.13.attention_norm.weight | F32 | [8192] | model-00015-of-00065.safetensors
+layers.13.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00015-of-00065.safetensors
+layers.13.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00015-of-00065.safetensors
+layers.13.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00015-of-00065.safetensors
+layers.13.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00015-of-00065.safetensors
+layers.13.feed_forward.router_bias | F32 | [256] | model-00015-of-00065.safetensors
+layers.13.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00015-of-00065.safetensors
+layers.13.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00015-of-00065.safetensors
+layers.13.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00015-of-00065.safetensors
+layers.13.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00015-of-00065.safetensors
+layers.13.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00015-of-00065.safetensors
+layers.13.ffn_norm.weight | F32 | [8192] | model-00015-of-00065.safetensors
+layers.13.post_attention_norm.weight | F32 | [8192] | model-00015-of-00065.safetensors
+layers.13.post_attention_residual.scale | F32 | [8192] | model-00015-of-00065.safetensors
+layers.13.post_ffn_norm.weight | F32 | [8192] | model-00015-of-00065.safetensors
+layers.13.post_ffn_residual.scale | F32 | [8192] | model-00015-of-00065.safetensors
+layers.14.attention.k_norm.weight | F32 | [128] | model-00016-of-00065.safetensors
+layers.14.attention.q_norm.weight | F32 | [128] | model-00016-of-00065.safetensors
+layers.14.attention.wo.weight | BF16 | [8192, 8192] | model-00016-of-00065.safetensors
+layers.14.attention.wqkv.weight | BF16 | [10240, 8192] | model-00016-of-00065.safetensors
+layers.14.attention_norm.weight | F32 | [8192] | model-00016-of-00065.safetensors
+layers.14.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00016-of-00065.safetensors
+layers.14.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00016-of-00065.safetensors
+layers.14.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00016-of-00065.safetensors
+layers.14.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00016-of-00065.safetensors
+layers.14.feed_forward.router_bias | F32 | [256] | model-00016-of-00065.safetensors
+layers.14.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00016-of-00065.safetensors
+layers.14.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00016-of-00065.safetensors
+layers.14.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00016-of-00065.safetensors
+layers.14.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00016-of-00065.safetensors
+layers.14.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00016-of-00065.safetensors
+layers.14.ffn_norm.weight | F32 | [8192] | model-00016-of-00065.safetensors
+layers.14.post_attention_norm.weight | F32 | [8192] | model-00016-of-00065.safetensors
+layers.14.post_attention_residual.scale | F32 | [8192] | model-00016-of-00065.safetensors
+layers.14.post_ffn_norm.weight | F32 | [8192] | model-00016-of-00065.safetensors
+layers.14.post_ffn_residual.scale | F32 | [8192] | model-00016-of-00065.safetensors
+layers.15.attention.k_norm.weight | F32 | [128] | model-00017-of-00065.safetensors
+layers.15.attention.q_norm.weight | F32 | [128] | model-00017-of-00065.safetensors
+layers.15.attention.wo.weight | BF16 | [8192, 8192] | model-00017-of-00065.safetensors
+layers.15.attention.wqkv.weight | BF16 | [10240, 8192] | model-00017-of-00065.safetensors
+layers.15.attention_norm.weight | F32 | [8192] | model-00017-of-00065.safetensors
+layers.15.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00017-of-00065.safetensors
+layers.15.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00017-of-00065.safetensors
+layers.15.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00017-of-00065.safetensors
+layers.15.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00017-of-00065.safetensors
+layers.15.feed_forward.router_bias | F32 | [256] | model-00017-of-00065.safetensors
+layers.15.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00017-of-00065.safetensors
+layers.15.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00017-of-00065.safetensors
+layers.15.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00017-of-00065.safetensors
+layers.15.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00017-of-00065.safetensors
+layers.15.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00017-of-00065.safetensors
+layers.15.ffn_norm.weight | F32 | [8192] | model-00017-of-00065.safetensors
+layers.15.post_attention_norm.weight | F32 | [8192] | model-00017-of-00065.safetensors
+layers.15.post_attention_residual.scale | F32 | [8192] | model-00017-of-00065.safetensors
+layers.15.post_ffn_norm.weight | F32 | [8192] | model-00017-of-00065.safetensors
+layers.15.post_ffn_residual.scale | F32 | [8192] | model-00017-of-00065.safetensors
+layers.16.attention.k_norm.weight | F32 | [128] | model-00018-of-00065.safetensors
+layers.16.attention.q_norm.weight | F32 | [128] | model-00018-of-00065.safetensors
+layers.16.attention.wo.weight | BF16 | [8192, 8192] | model-00018-of-00065.safetensors
+layers.16.attention.wqkv.weight | BF16 | [10240, 8192] | model-00018-of-00065.safetensors
+layers.16.attention_norm.weight | F32 | [8192] | model-00018-of-00065.safetensors
+layers.16.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00018-of-00065.safetensors
+layers.16.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00018-of-00065.safetensors
+layers.16.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00018-of-00065.safetensors
+layers.16.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00018-of-00065.safetensors
+layers.16.feed_forward.router_bias | F32 | [256] | model-00018-of-00065.safetensors
+layers.16.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00018-of-00065.safetensors
+layers.16.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00018-of-00065.safetensors
+layers.16.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00018-of-00065.safetensors
+layers.16.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00018-of-00065.safetensors
+layers.16.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00018-of-00065.safetensors
+layers.16.ffn_norm.weight | F32 | [8192] | model-00018-of-00065.safetensors
+layers.16.post_attention_norm.weight | F32 | [8192] | model-00018-of-00065.safetensors
+layers.16.post_attention_residual.scale | F32 | [8192] | model-00018-of-00065.safetensors
+layers.16.post_ffn_norm.weight | F32 | [8192] | model-00018-of-00065.safetensors
+layers.16.post_ffn_residual.scale | F32 | [8192] | model-00018-of-00065.safetensors
+layers.17.attention.k_norm.weight | F32 | [128] | model-00019-of-00065.safetensors
+layers.17.attention.q_norm.weight | F32 | [128] | model-00019-of-00065.safetensors
+layers.17.attention.wo.weight | BF16 | [8192, 8192] | model-00019-of-00065.safetensors
+layers.17.attention.wqkv.weight | BF16 | [10240, 8192] | model-00019-of-00065.safetensors
+layers.17.attention_norm.weight | F32 | [8192] | model-00019-of-00065.safetensors
+layers.17.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00019-of-00065.safetensors
+layers.17.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00019-of-00065.safetensors
+layers.17.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00019-of-00065.safetensors
+layers.17.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00019-of-00065.safetensors
+layers.17.feed_forward.router_bias | F32 | [256] | model-00019-of-00065.safetensors
+layers.17.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00019-of-00065.safetensors
+layers.17.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00019-of-00065.safetensors
+layers.17.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00019-of-00065.safetensors
+layers.17.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00019-of-00065.safetensors
+layers.17.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00019-of-00065.safetensors
+layers.17.ffn_norm.weight | F32 | [8192] | model-00019-of-00065.safetensors
+layers.17.post_attention_norm.weight | F32 | [8192] | model-00019-of-00065.safetensors
+layers.17.post_attention_residual.scale | F32 | [8192] | model-00019-of-00065.safetensors
+layers.17.post_ffn_norm.weight | F32 | [8192] | model-00019-of-00065.safetensors
+layers.17.post_ffn_residual.scale | F32 | [8192] | model-00019-of-00065.safetensors
+layers.18.attention.k_norm.weight | F32 | [128] | model-00020-of-00065.safetensors
+layers.18.attention.q_norm.weight | F32 | [128] | model-00020-of-00065.safetensors
+layers.18.attention.wo.weight | BF16 | [8192, 8192] | model-00020-of-00065.safetensors
+layers.18.attention.wqkv.weight | BF16 | [10240, 8192] | model-00020-of-00065.safetensors
+layers.18.attention_norm.weight | F32 | [8192] | model-00020-of-00065.safetensors
+layers.18.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00020-of-00065.safetensors
+layers.18.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00020-of-00065.safetensors
+layers.18.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00020-of-00065.safetensors
+layers.18.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00020-of-00065.safetensors
+layers.18.feed_forward.router_bias | F32 | [256] | model-00020-of-00065.safetensors
+layers.18.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00020-of-00065.safetensors
+layers.18.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00020-of-00065.safetensors
+layers.18.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00020-of-00065.safetensors
+layers.18.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00020-of-00065.safetensors
+layers.18.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00020-of-00065.safetensors
+layers.18.ffn_norm.weight | F32 | [8192] | model-00020-of-00065.safetensors
+layers.18.post_attention_norm.weight | F32 | [8192] | model-00020-of-00065.safetensors
+layers.18.post_attention_residual.scale | F32 | [8192] | model-00020-of-00065.safetensors
+layers.18.post_ffn_norm.weight | F32 | [8192] | model-00020-of-00065.safetensors
+layers.18.post_ffn_residual.scale | F32 | [8192] | model-00020-of-00065.safetensors
+layers.19.attention.k_norm.weight | F32 | [128] | model-00021-of-00065.safetensors
+layers.19.attention.q_norm.weight | F32 | [128] | model-00021-of-00065.safetensors
+layers.19.attention.wo.weight | BF16 | [8192, 8192] | model-00021-of-00065.safetensors
+layers.19.attention.wqkv.weight | BF16 | [10240, 8192] | model-00021-of-00065.safetensors
+layers.19.attention_norm.weight | F32 | [8192] | model-00021-of-00065.safetensors
+layers.19.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00021-of-00065.safetensors
+layers.19.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00021-of-00065.safetensors
+layers.19.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00021-of-00065.safetensors
+layers.19.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00021-of-00065.safetensors
+layers.19.feed_forward.router_bias | F32 | [256] | model-00021-of-00065.safetensors
+layers.19.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00021-of-00065.safetensors
+layers.19.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00021-of-00065.safetensors
+layers.19.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00021-of-00065.safetensors
+layers.19.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00021-of-00065.safetensors
+layers.19.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00021-of-00065.safetensors
+layers.19.ffn_norm.weight | F32 | [8192] | model-00021-of-00065.safetensors
+layers.19.post_attention_norm.weight | F32 | [8192] | model-00021-of-00065.safetensors
+layers.19.post_attention_residual.scale | F32 | [8192] | model-00021-of-00065.safetensors
+layers.19.post_ffn_norm.weight | F32 | [8192] | model-00021-of-00065.safetensors
+layers.19.post_ffn_residual.scale | F32 | [8192] | model-00021-of-00065.safetensors
+layers.20.attention.k_norm.weight | F32 | [128] | model-00022-of-00065.safetensors
+layers.20.attention.q_norm.weight | F32 | [128] | model-00022-of-00065.safetensors
+layers.20.attention.wo.weight | BF16 | [8192, 8192] | model-00022-of-00065.safetensors
+layers.20.attention.wqkv.weight | BF16 | [10240, 8192] | model-00022-of-00065.safetensors
+layers.20.attention_norm.weight | F32 | [8192] | model-00022-of-00065.safetensors
+layers.20.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00022-of-00065.safetensors
+layers.20.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00022-of-00065.safetensors
+layers.20.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00022-of-00065.safetensors
+layers.20.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00022-of-00065.safetensors
+layers.20.feed_forward.router_bias | F32 | [256] | model-00022-of-00065.safetensors
+layers.20.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00022-of-00065.safetensors
+layers.20.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00022-of-00065.safetensors
+layers.20.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00022-of-00065.safetensors
+layers.20.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00022-of-00065.safetensors
+layers.20.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00022-of-00065.safetensors
+layers.20.ffn_norm.weight | F32 | [8192] | model-00022-of-00065.safetensors
+layers.20.post_attention_norm.weight | F32 | [8192] | model-00022-of-00065.safetensors
+layers.20.post_attention_residual.scale | F32 | [8192] | model-00022-of-00065.safetensors
+layers.20.post_ffn_norm.weight | F32 | [8192] | model-00022-of-00065.safetensors
+layers.20.post_ffn_residual.scale | F32 | [8192] | model-00022-of-00065.safetensors
+layers.21.attention.k_norm.weight | F32 | [128] | model-00023-of-00065.safetensors
+layers.21.attention.q_norm.weight | F32 | [128] | model-00023-of-00065.safetensors
+layers.21.attention.wo.weight | BF16 | [8192, 8192] | model-00023-of-00065.safetensors
+layers.21.attention.wqkv.weight | BF16 | [10240, 8192] | model-00023-of-00065.safetensors
+layers.21.attention_norm.weight | F32 | [8192] | model-00023-of-00065.safetensors
+layers.21.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00023-of-00065.safetensors
+layers.21.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00023-of-00065.safetensors
+layers.21.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00023-of-00065.safetensors
+layers.21.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00023-of-00065.safetensors
+layers.21.feed_forward.router_bias | F32 | [256] | model-00023-of-00065.safetensors
+layers.21.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00023-of-00065.safetensors
+layers.21.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00023-of-00065.safetensors
+layers.21.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00023-of-00065.safetensors
+layers.21.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00023-of-00065.safetensors
+layers.21.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00023-of-00065.safetensors
+layers.21.ffn_norm.weight | F32 | [8192] | model-00023-of-00065.safetensors
+layers.21.post_attention_norm.weight | F32 | [8192] | model-00023-of-00065.safetensors
+layers.21.post_attention_residual.scale | F32 | [8192] | model-00023-of-00065.safetensors
+layers.21.post_ffn_norm.weight | F32 | [8192] | model-00023-of-00065.safetensors
+layers.21.post_ffn_residual.scale | F32 | [8192] | model-00023-of-00065.safetensors
+layers.22.attention.k_norm.weight | F32 | [128] | model-00024-of-00065.safetensors
+layers.22.attention.q_norm.weight | F32 | [128] | model-00024-of-00065.safetensors
+layers.22.attention.wo.weight | BF16 | [8192, 8192] | model-00024-of-00065.safetensors
+layers.22.attention.wqkv.weight | BF16 | [10240, 8192] | model-00024-of-00065.safetensors
+layers.22.attention_norm.weight | F32 | [8192] | model-00024-of-00065.safetensors
+layers.22.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00024-of-00065.safetensors
+layers.22.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00024-of-00065.safetensors
+layers.22.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00024-of-00065.safetensors
+layers.22.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00024-of-00065.safetensors
+layers.22.feed_forward.router_bias | F32 | [256] | model-00024-of-00065.safetensors
+layers.22.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00024-of-00065.safetensors
+layers.22.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00024-of-00065.safetensors
+layers.22.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00024-of-00065.safetensors
+layers.22.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00024-of-00065.safetensors
+layers.22.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00024-of-00065.safetensors
+layers.22.ffn_norm.weight | F32 | [8192] | model-00024-of-00065.safetensors
+layers.22.post_attention_norm.weight | F32 | [8192] | model-00024-of-00065.safetensors
+layers.22.post_attention_residual.scale | F32 | [8192] | model-00024-of-00065.safetensors
+layers.22.post_ffn_norm.weight | F32 | [8192] | model-00024-of-00065.safetensors
+layers.22.post_ffn_residual.scale | F32 | [8192] | model-00024-of-00065.safetensors
+layers.23.attention.k_norm.weight | F32 | [128] | model-00025-of-00065.safetensors
+layers.23.attention.q_norm.weight | F32 | [128] | model-00025-of-00065.safetensors
+layers.23.attention.wo.weight | BF16 | [8192, 8192] | model-00025-of-00065.safetensors
+layers.23.attention.wqkv.weight | BF16 | [10240, 8192] | model-00025-of-00065.safetensors
+layers.23.attention_norm.weight | F32 | [8192] | model-00025-of-00065.safetensors
+layers.23.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00025-of-00065.safetensors
+layers.23.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00025-of-00065.safetensors
+layers.23.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00025-of-00065.safetensors
+layers.23.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00025-of-00065.safetensors
+layers.23.feed_forward.router_bias | F32 | [256] | model-00025-of-00065.safetensors
+layers.23.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00025-of-00065.safetensors
+layers.23.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00025-of-00065.safetensors
+layers.23.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00025-of-00065.safetensors
+layers.23.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00025-of-00065.safetensors
+layers.23.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00025-of-00065.safetensors
+layers.23.ffn_norm.weight | F32 | [8192] | model-00025-of-00065.safetensors
+layers.23.post_attention_norm.weight | F32 | [8192] | model-00025-of-00065.safetensors
+layers.23.post_attention_residual.scale | F32 | [8192] | model-00025-of-00065.safetensors
+layers.23.post_ffn_norm.weight | F32 | [8192] | model-00025-of-00065.safetensors
+layers.23.post_ffn_residual.scale | F32 | [8192] | model-00025-of-00065.safetensors
+layers.24.attention.k_norm.weight | F32 | [128] | model-00026-of-00065.safetensors
+layers.24.attention.q_norm.weight | F32 | [128] | model-00026-of-00065.safetensors
+layers.24.attention.wo.weight | BF16 | [8192, 8192] | model-00026-of-00065.safetensors
+layers.24.attention.wqkv.weight | BF16 | [10240, 8192] | model-00026-of-00065.safetensors
+layers.24.attention_norm.weight | F32 | [8192] | model-00026-of-00065.safetensors
+layers.24.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00026-of-00065.safetensors
+layers.24.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00026-of-00065.safetensors
+layers.24.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00026-of-00065.safetensors
+layers.24.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00026-of-00065.safetensors
+layers.24.feed_forward.router_bias | F32 | [256] | model-00026-of-00065.safetensors
+layers.24.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00026-of-00065.safetensors
+layers.24.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00026-of-00065.safetensors
+layers.24.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00026-of-00065.safetensors
+layers.24.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00026-of-00065.safetensors
+layers.24.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00026-of-00065.safetensors
+layers.24.ffn_norm.weight | F32 | [8192] | model-00026-of-00065.safetensors
+layers.24.post_attention_norm.weight | F32 | [8192] | model-00026-of-00065.safetensors
+layers.24.post_attention_residual.scale | F32 | [8192] | model-00026-of-00065.safetensors
+layers.24.post_ffn_norm.weight | F32 | [8192] | model-00026-of-00065.safetensors
+layers.24.post_ffn_residual.scale | F32 | [8192] | model-00026-of-00065.safetensors
+layers.25.attention.k_norm.weight | F32 | [128] | model-00027-of-00065.safetensors
+layers.25.attention.q_norm.weight | F32 | [128] | model-00027-of-00065.safetensors
+layers.25.attention.wo.weight | BF16 | [8192, 8192] | model-00027-of-00065.safetensors
+layers.25.attention.wqkv.weight | BF16 | [10240, 8192] | model-00027-of-00065.safetensors
+layers.25.attention_norm.weight | F32 | [8192] | model-00027-of-00065.safetensors
+layers.25.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00027-of-00065.safetensors
+layers.25.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00027-of-00065.safetensors
+layers.25.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00027-of-00065.safetensors
+layers.25.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00027-of-00065.safetensors
+layers.25.feed_forward.router_bias | F32 | [256] | model-00027-of-00065.safetensors
+layers.25.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00027-of-00065.safetensors
+layers.25.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00027-of-00065.safetensors
+layers.25.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00027-of-00065.safetensors
+layers.25.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00027-of-00065.safetensors
+layers.25.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00027-of-00065.safetensors
+layers.25.ffn_norm.weight | F32 | [8192] | model-00027-of-00065.safetensors
+layers.25.post_attention_norm.weight | F32 | [8192] | model-00027-of-00065.safetensors
+layers.25.post_attention_residual.scale | F32 | [8192] | model-00027-of-00065.safetensors
+layers.25.post_ffn_norm.weight | F32 | [8192] | model-00027-of-00065.safetensors
+layers.25.post_ffn_residual.scale | F32 | [8192] | model-00027-of-00065.safetensors
+layers.26.attention.k_norm.weight | F32 | [128] | model-00028-of-00065.safetensors
+layers.26.attention.q_norm.weight | F32 | [128] | model-00028-of-00065.safetensors
+layers.26.attention.wo.weight | BF16 | [8192, 8192] | model-00028-of-00065.safetensors
+layers.26.attention.wqkv.weight | BF16 | [10240, 8192] | model-00028-of-00065.safetensors
+layers.26.attention_norm.weight | F32 | [8192] | model-00028-of-00065.safetensors
+layers.26.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00028-of-00065.safetensors
+layers.26.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00028-of-00065.safetensors
+layers.26.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00028-of-00065.safetensors
+layers.26.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00028-of-00065.safetensors
+layers.26.feed_forward.router_bias | F32 | [256] | model-00028-of-00065.safetensors
+layers.26.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00028-of-00065.safetensors
+layers.26.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00028-of-00065.safetensors
+layers.26.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00028-of-00065.safetensors
+layers.26.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00028-of-00065.safetensors
+layers.26.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00028-of-00065.safetensors
+layers.26.ffn_norm.weight | F32 | [8192] | model-00028-of-00065.safetensors
+layers.26.post_attention_norm.weight | F32 | [8192] | model-00028-of-00065.safetensors
+layers.26.post_attention_residual.scale | F32 | [8192] | model-00028-of-00065.safetensors
+layers.26.post_ffn_norm.weight | F32 | [8192] | model-00028-of-00065.safetensors
+layers.26.post_ffn_residual.scale | F32 | [8192] | model-00028-of-00065.safetensors
+layers.27.attention.k_norm.weight | F32 | [128] | model-00029-of-00065.safetensors
+layers.27.attention.q_norm.weight | F32 | [128] | model-00029-of-00065.safetensors
+layers.27.attention.wo.weight | BF16 | [8192, 8192] | model-00029-of-00065.safetensors
+layers.27.attention.wqkv.weight | BF16 | [10240, 8192] | model-00029-of-00065.safetensors
+layers.27.attention_norm.weight | F32 | [8192] | model-00029-of-00065.safetensors
+layers.27.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00029-of-00065.safetensors
+layers.27.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00029-of-00065.safetensors
+layers.27.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00029-of-00065.safetensors
+layers.27.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00029-of-00065.safetensors
+layers.27.feed_forward.router_bias | F32 | [256] | model-00029-of-00065.safetensors
+layers.27.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00029-of-00065.safetensors
+layers.27.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00029-of-00065.safetensors
+layers.27.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00029-of-00065.safetensors
+layers.27.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00029-of-00065.safetensors
+layers.27.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00029-of-00065.safetensors
+layers.27.ffn_norm.weight | F32 | [8192] | model-00029-of-00065.safetensors
+layers.27.post_attention_norm.weight | F32 | [8192] | model-00029-of-00065.safetensors
+layers.27.post_attention_residual.scale | F32 | [8192] | model-00029-of-00065.safetensors
+layers.27.post_ffn_norm.weight | F32 | [8192] | model-00029-of-00065.safetensors
+layers.27.post_ffn_residual.scale | F32 | [8192] | model-00029-of-00065.safetensors
+layers.28.attention.k_norm.weight | F32 | [128] | model-00030-of-00065.safetensors
+layers.28.attention.q_norm.weight | F32 | [128] | model-00030-of-00065.safetensors
+layers.28.attention.wo.weight | BF16 | [8192, 8192] | model-00030-of-00065.safetensors
+layers.28.attention.wqkv.weight | BF16 | [10240, 8192] | model-00030-of-00065.safetensors
+layers.28.attention_norm.weight | F32 | [8192] | model-00030-of-00065.safetensors
+layers.28.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00030-of-00065.safetensors
+layers.28.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00030-of-00065.safetensors
+layers.28.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00030-of-00065.safetensors
+layers.28.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00030-of-00065.safetensors
+layers.28.feed_forward.router_bias | F32 | [256] | model-00030-of-00065.safetensors
+layers.28.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00030-of-00065.safetensors
+layers.28.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00030-of-00065.safetensors
+layers.28.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00030-of-00065.safetensors
+layers.28.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00030-of-00065.safetensors
+layers.28.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00030-of-00065.safetensors
+layers.28.ffn_norm.weight | F32 | [8192] | model-00030-of-00065.safetensors
+layers.28.post_attention_norm.weight | F32 | [8192] | model-00030-of-00065.safetensors
+layers.28.post_attention_residual.scale | F32 | [8192] | model-00030-of-00065.safetensors
+layers.28.post_ffn_norm.weight | F32 | [8192] | model-00030-of-00065.safetensors
+layers.28.post_ffn_residual.scale | F32 | [8192] | model-00030-of-00065.safetensors
+layers.29.attention.k_norm.weight | F32 | [128] | model-00031-of-00065.safetensors
+layers.29.attention.q_norm.weight | F32 | [128] | model-00031-of-00065.safetensors
+layers.29.attention.wo.weight | BF16 | [8192, 8192] | model-00031-of-00065.safetensors
+layers.29.attention.wqkv.weight | BF16 | [10240, 8192] | model-00031-of-00065.safetensors
+layers.29.attention_norm.weight | F32 | [8192] | model-00031-of-00065.safetensors
+layers.29.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00031-of-00065.safetensors
+layers.29.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00031-of-00065.safetensors
+layers.29.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00031-of-00065.safetensors
+layers.29.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00031-of-00065.safetensors
+layers.29.feed_forward.router_bias | F32 | [256] | model-00031-of-00065.safetensors
+layers.29.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00031-of-00065.safetensors
+layers.29.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00031-of-00065.safetensors
+layers.29.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00031-of-00065.safetensors
+layers.29.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00031-of-00065.safetensors
+layers.29.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00031-of-00065.safetensors
+layers.29.ffn_norm.weight | F32 | [8192] | model-00031-of-00065.safetensors
+layers.29.post_attention_norm.weight | F32 | [8192] | model-00031-of-00065.safetensors
+layers.29.post_attention_residual.scale | F32 | [8192] | model-00031-of-00065.safetensors
+layers.29.post_ffn_norm.weight | F32 | [8192] | model-00031-of-00065.safetensors
+layers.29.post_ffn_residual.scale | F32 | [8192] | model-00031-of-00065.safetensors
+layers.30.attention.k_norm.weight | F32 | [128] | model-00032-of-00065.safetensors
+layers.30.attention.q_norm.weight | F32 | [128] | model-00032-of-00065.safetensors
+layers.30.attention.wo.weight | BF16 | [8192, 8192] | model-00032-of-00065.safetensors
+layers.30.attention.wqkv.weight | BF16 | [10240, 8192] | model-00032-of-00065.safetensors
+layers.30.attention_norm.weight | F32 | [8192] | model-00032-of-00065.safetensors
+layers.30.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00032-of-00065.safetensors
+layers.30.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00032-of-00065.safetensors
+layers.30.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00032-of-00065.safetensors
+layers.30.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00032-of-00065.safetensors
+layers.30.feed_forward.router_bias | F32 | [256] | model-00032-of-00065.safetensors
+layers.30.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00032-of-00065.safetensors
+layers.30.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00032-of-00065.safetensors
+layers.30.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00032-of-00065.safetensors
+layers.30.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00032-of-00065.safetensors
+layers.30.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00032-of-00065.safetensors
+layers.30.ffn_norm.weight | F32 | [8192] | model-00032-of-00065.safetensors
+layers.30.post_attention_norm.weight | F32 | [8192] | model-00032-of-00065.safetensors
+layers.30.post_attention_residual.scale | F32 | [8192] | model-00032-of-00065.safetensors
+layers.30.post_ffn_norm.weight | F32 | [8192] | model-00032-of-00065.safetensors
+layers.30.post_ffn_residual.scale | F32 | [8192] | model-00032-of-00065.safetensors
+layers.31.attention.k_norm.weight | F32 | [128] | model-00033-of-00065.safetensors
+layers.31.attention.q_norm.weight | F32 | [128] | model-00033-of-00065.safetensors
+layers.31.attention.wo.weight | BF16 | [8192, 8192] | model-00033-of-00065.safetensors
+layers.31.attention.wqkv.weight | BF16 | [10240, 8192] | model-00033-of-00065.safetensors
+layers.31.attention_norm.weight | F32 | [8192] | model-00033-of-00065.safetensors
+layers.31.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00033-of-00065.safetensors
+layers.31.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00033-of-00065.safetensors
+layers.31.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00033-of-00065.safetensors
+layers.31.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00033-of-00065.safetensors
+layers.31.feed_forward.router_bias | F32 | [256] | model-00033-of-00065.safetensors
+layers.31.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00033-of-00065.safetensors
+layers.31.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00033-of-00065.safetensors
+layers.31.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00033-of-00065.safetensors
+layers.31.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00033-of-00065.safetensors
+layers.31.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00033-of-00065.safetensors
+layers.31.ffn_norm.weight | F32 | [8192] | model-00033-of-00065.safetensors
+layers.31.post_attention_norm.weight | F32 | [8192] | model-00033-of-00065.safetensors
+layers.31.post_attention_residual.scale | F32 | [8192] | model-00033-of-00065.safetensors
+layers.31.post_ffn_norm.weight | F32 | [8192] | model-00033-of-00065.safetensors
+layers.31.post_ffn_residual.scale | F32 | [8192] | model-00033-of-00065.safetensors
+layers.32.attention.k_norm.weight | F32 | [128] | model-00034-of-00065.safetensors
+layers.32.attention.q_norm.weight | F32 | [128] | model-00034-of-00065.safetensors
+layers.32.attention.wo.weight | BF16 | [8192, 8192] | model-00034-of-00065.safetensors
+layers.32.attention.wqkv.weight | BF16 | [10240, 8192] | model-00034-of-00065.safetensors
+layers.32.attention_norm.weight | F32 | [8192] | model-00034-of-00065.safetensors
+layers.32.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00034-of-00065.safetensors
+layers.32.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00034-of-00065.safetensors
+layers.32.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00034-of-00065.safetensors
+layers.32.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00034-of-00065.safetensors
+layers.32.feed_forward.router_bias | F32 | [256] | model-00034-of-00065.safetensors
+layers.32.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00034-of-00065.safetensors
+layers.32.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00034-of-00065.safetensors
+layers.32.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00034-of-00065.safetensors
+layers.32.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00034-of-00065.safetensors
+layers.32.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00034-of-00065.safetensors
+layers.32.ffn_norm.weight | F32 | [8192] | model-00034-of-00065.safetensors
+layers.32.post_attention_norm.weight | F32 | [8192] | model-00034-of-00065.safetensors
+layers.32.post_attention_residual.scale | F32 | [8192] | model-00034-of-00065.safetensors
+layers.32.post_ffn_norm.weight | F32 | [8192] | model-00034-of-00065.safetensors
+layers.32.post_ffn_residual.scale | F32 | [8192] | model-00034-of-00065.safetensors
+layers.33.attention.k_norm.weight | F32 | [128] | model-00035-of-00065.safetensors
+layers.33.attention.q_norm.weight | F32 | [128] | model-00035-of-00065.safetensors
+layers.33.attention.wo.weight | BF16 | [8192, 8192] | model-00035-of-00065.safetensors
+layers.33.attention.wqkv.weight | BF16 | [10240, 8192] | model-00035-of-00065.safetensors
+layers.33.attention_norm.weight | F32 | [8192] | model-00035-of-00065.safetensors
+layers.33.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00035-of-00065.safetensors
+layers.33.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00035-of-00065.safetensors
+layers.33.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00035-of-00065.safetensors
+layers.33.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00035-of-00065.safetensors
+layers.33.feed_forward.router_bias | F32 | [256] | model-00035-of-00065.safetensors
+layers.33.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00035-of-00065.safetensors
+layers.33.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00035-of-00065.safetensors
+layers.33.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00035-of-00065.safetensors
+layers.33.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00035-of-00065.safetensors
+layers.33.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00035-of-00065.safetensors
+layers.33.ffn_norm.weight | F32 | [8192] | model-00035-of-00065.safetensors
+layers.33.post_attention_norm.weight | F32 | [8192] | model-00035-of-00065.safetensors
+layers.33.post_attention_residual.scale | F32 | [8192] | model-00035-of-00065.safetensors
+layers.33.post_ffn_norm.weight | F32 | [8192] | model-00035-of-00065.safetensors
+layers.33.post_ffn_residual.scale | F32 | [8192] | model-00035-of-00065.safetensors
+layers.34.attention.k_norm.weight | F32 | [128] | model-00036-of-00065.safetensors
+layers.34.attention.q_norm.weight | F32 | [128] | model-00036-of-00065.safetensors
+layers.34.attention.wo.weight | BF16 | [8192, 8192] | model-00036-of-00065.safetensors
+layers.34.attention.wqkv.weight | BF16 | [10240, 8192] | model-00036-of-00065.safetensors
+layers.34.attention_norm.weight | F32 | [8192] | model-00036-of-00065.safetensors
+layers.34.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00036-of-00065.safetensors
+layers.34.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00036-of-00065.safetensors
+layers.34.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00036-of-00065.safetensors
+layers.34.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00036-of-00065.safetensors
+layers.34.feed_forward.router_bias | F32 | [256] | model-00036-of-00065.safetensors
+layers.34.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00036-of-00065.safetensors
+layers.34.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00036-of-00065.safetensors
+layers.34.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00036-of-00065.safetensors
+layers.34.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00036-of-00065.safetensors
+layers.34.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00036-of-00065.safetensors
+layers.34.ffn_norm.weight | F32 | [8192] | model-00036-of-00065.safetensors
+layers.34.post_attention_norm.weight | F32 | [8192] | model-00036-of-00065.safetensors
+layers.34.post_attention_residual.scale | F32 | [8192] | model-00036-of-00065.safetensors
+layers.34.post_ffn_norm.weight | F32 | [8192] | model-00036-of-00065.safetensors
+layers.34.post_ffn_residual.scale | F32 | [8192] | model-00036-of-00065.safetensors
+layers.35.attention.k_norm.weight | F32 | [128] | model-00037-of-00065.safetensors
+layers.35.attention.q_norm.weight | F32 | [128] | model-00037-of-00065.safetensors
+layers.35.attention.wo.weight | BF16 | [8192, 8192] | model-00037-of-00065.safetensors
+layers.35.attention.wqkv.weight | BF16 | [10240, 8192] | model-00037-of-00065.safetensors
+layers.35.attention_norm.weight | F32 | [8192] | model-00037-of-00065.safetensors
+layers.35.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00037-of-00065.safetensors
+layers.35.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00037-of-00065.safetensors
+layers.35.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00037-of-00065.safetensors
+layers.35.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00037-of-00065.safetensors
+layers.35.feed_forward.router_bias | F32 | [256] | model-00037-of-00065.safetensors
+layers.35.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00037-of-00065.safetensors
+layers.35.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00037-of-00065.safetensors
+layers.35.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00037-of-00065.safetensors
+layers.35.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00037-of-00065.safetensors
+layers.35.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00037-of-00065.safetensors
+layers.35.ffn_norm.weight | F32 | [8192] | model-00037-of-00065.safetensors
+layers.35.post_attention_norm.weight | F32 | [8192] | model-00037-of-00065.safetensors
+layers.35.post_attention_residual.scale | F32 | [8192] | model-00037-of-00065.safetensors
+layers.35.post_ffn_norm.weight | F32 | [8192] | model-00037-of-00065.safetensors
+layers.35.post_ffn_residual.scale | F32 | [8192] | model-00037-of-00065.safetensors
+layers.36.attention.k_norm.weight | F32 | [128] | model-00038-of-00065.safetensors
+layers.36.attention.q_norm.weight | F32 | [128] | model-00038-of-00065.safetensors
+layers.36.attention.wo.weight | BF16 | [8192, 8192] | model-00038-of-00065.safetensors
+layers.36.attention.wqkv.weight | BF16 | [10240, 8192] | model-00038-of-00065.safetensors
+layers.36.attention_norm.weight | F32 | [8192] | model-00038-of-00065.safetensors
+layers.36.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00038-of-00065.safetensors
+layers.36.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00038-of-00065.safetensors
+layers.36.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00038-of-00065.safetensors
+layers.36.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00038-of-00065.safetensors
+layers.36.feed_forward.router_bias | F32 | [256] | model-00038-of-00065.safetensors
+layers.36.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00038-of-00065.safetensors
+layers.36.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00038-of-00065.safetensors
+layers.36.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00038-of-00065.safetensors
+layers.36.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00038-of-00065.safetensors
+layers.36.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00038-of-00065.safetensors
+layers.36.ffn_norm.weight | F32 | [8192] | model-00038-of-00065.safetensors
+layers.36.post_attention_norm.weight | F32 | [8192] | model-00038-of-00065.safetensors
+layers.36.post_attention_residual.scale | F32 | [8192] | model-00038-of-00065.safetensors
+layers.36.post_ffn_norm.weight | F32 | [8192] | model-00038-of-00065.safetensors
+layers.36.post_ffn_residual.scale | F32 | [8192] | model-00038-of-00065.safetensors
+layers.37.attention.k_norm.weight | F32 | [128] | model-00039-of-00065.safetensors
+layers.37.attention.q_norm.weight | F32 | [128] | model-00039-of-00065.safetensors
+layers.37.attention.wo.weight | BF16 | [8192, 8192] | model-00039-of-00065.safetensors
+layers.37.attention.wqkv.weight | BF16 | [10240, 8192] | model-00039-of-00065.safetensors
+layers.37.attention_norm.weight | F32 | [8192] | model-00039-of-00065.safetensors
+layers.37.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00039-of-00065.safetensors
+layers.37.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00039-of-00065.safetensors
+layers.37.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00039-of-00065.safetensors
+layers.37.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00039-of-00065.safetensors
+layers.37.feed_forward.router_bias | F32 | [256] | model-00039-of-00065.safetensors
+layers.37.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00039-of-00065.safetensors
+layers.37.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00039-of-00065.safetensors
+layers.37.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00039-of-00065.safetensors
+layers.37.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00039-of-00065.safetensors
+layers.37.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00039-of-00065.safetensors
+layers.37.ffn_norm.weight | F32 | [8192] | model-00039-of-00065.safetensors
+layers.37.post_attention_norm.weight | F32 | [8192] | model-00039-of-00065.safetensors
+layers.37.post_attention_residual.scale | F32 | [8192] | model-00039-of-00065.safetensors
+layers.37.post_ffn_norm.weight | F32 | [8192] | model-00039-of-00065.safetensors
+layers.37.post_ffn_residual.scale | F32 | [8192] | model-00039-of-00065.safetensors
+layers.38.attention.k_norm.weight | F32 | [128] | model-00040-of-00065.safetensors
+layers.38.attention.q_norm.weight | F32 | [128] | model-00040-of-00065.safetensors
+layers.38.attention.wo.weight | BF16 | [8192, 8192] | model-00040-of-00065.safetensors
+layers.38.attention.wqkv.weight | BF16 | [10240, 8192] | model-00040-of-00065.safetensors
+layers.38.attention_norm.weight | F32 | [8192] | model-00040-of-00065.safetensors
+layers.38.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00040-of-00065.safetensors
+layers.38.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00040-of-00065.safetensors
+layers.38.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00040-of-00065.safetensors
+layers.38.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00040-of-00065.safetensors
+layers.38.feed_forward.router_bias | F32 | [256] | model-00040-of-00065.safetensors
+layers.38.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00040-of-00065.safetensors
+layers.38.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00040-of-00065.safetensors
+layers.38.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00040-of-00065.safetensors
+layers.38.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00040-of-00065.safetensors
+layers.38.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00040-of-00065.safetensors
+layers.38.ffn_norm.weight | F32 | [8192] | model-00040-of-00065.safetensors
+layers.38.post_attention_norm.weight | F32 | [8192] | model-00040-of-00065.safetensors
+layers.38.post_attention_residual.scale | F32 | [8192] | model-00040-of-00065.safetensors
+layers.38.post_ffn_norm.weight | F32 | [8192] | model-00040-of-00065.safetensors
+layers.38.post_ffn_residual.scale | F32 | [8192] | model-00040-of-00065.safetensors
+layers.39.attention.k_norm.weight | F32 | [128] | model-00041-of-00065.safetensors
+layers.39.attention.q_norm.weight | F32 | [128] | model-00041-of-00065.safetensors
+layers.39.attention.wo.weight | BF16 | [8192, 8192] | model-00041-of-00065.safetensors
+layers.39.attention.wqkv.weight | BF16 | [10240, 8192] | model-00041-of-00065.safetensors
+layers.39.attention_norm.weight | F32 | [8192] | model-00041-of-00065.safetensors
+layers.39.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00041-of-00065.safetensors
+layers.39.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00041-of-00065.safetensors
+layers.39.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00041-of-00065.safetensors
+layers.39.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00041-of-00065.safetensors
+layers.39.feed_forward.router_bias | F32 | [256] | model-00041-of-00065.safetensors
+layers.39.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00041-of-00065.safetensors
+layers.39.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00041-of-00065.safetensors
+layers.39.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00041-of-00065.safetensors
+layers.39.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00041-of-00065.safetensors
+layers.39.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00041-of-00065.safetensors
+layers.39.ffn_norm.weight | F32 | [8192] | model-00041-of-00065.safetensors
+layers.39.post_attention_norm.weight | F32 | [8192] | model-00041-of-00065.safetensors
+layers.39.post_attention_residual.scale | F32 | [8192] | model-00041-of-00065.safetensors
+layers.39.post_ffn_norm.weight | F32 | [8192] | model-00041-of-00065.safetensors
+layers.39.post_ffn_residual.scale | F32 | [8192] | model-00041-of-00065.safetensors
+layers.40.attention.k_norm.weight | F32 | [128] | model-00042-of-00065.safetensors
+layers.40.attention.q_norm.weight | F32 | [128] | model-00042-of-00065.safetensors
+layers.40.attention.wo.weight | BF16 | [8192, 8192] | model-00042-of-00065.safetensors
+layers.40.attention.wqkv.weight | BF16 | [10240, 8192] | model-00042-of-00065.safetensors
+layers.40.attention_norm.weight | F32 | [8192] | model-00042-of-00065.safetensors
+layers.40.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00042-of-00065.safetensors
+layers.40.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00042-of-00065.safetensors
+layers.40.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00042-of-00065.safetensors
+layers.40.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00042-of-00065.safetensors
+layers.40.feed_forward.router_bias | F32 | [256] | model-00042-of-00065.safetensors
+layers.40.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00042-of-00065.safetensors
+layers.40.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00042-of-00065.safetensors
+layers.40.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00042-of-00065.safetensors
+layers.40.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00042-of-00065.safetensors
+layers.40.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00042-of-00065.safetensors
+layers.40.ffn_norm.weight | F32 | [8192] | model-00042-of-00065.safetensors
+layers.40.post_attention_norm.weight | F32 | [8192] | model-00042-of-00065.safetensors
+layers.40.post_attention_residual.scale | F32 | [8192] | model-00042-of-00065.safetensors
+layers.40.post_ffn_norm.weight | F32 | [8192] | model-00042-of-00065.safetensors
+layers.40.post_ffn_residual.scale | F32 | [8192] | model-00042-of-00065.safetensors
+layers.41.attention.k_norm.weight | F32 | [128] | model-00043-of-00065.safetensors
+layers.41.attention.q_norm.weight | F32 | [128] | model-00043-of-00065.safetensors
+layers.41.attention.wo.weight | BF16 | [8192, 8192] | model-00043-of-00065.safetensors
+layers.41.attention.wqkv.weight | BF16 | [10240, 8192] | model-00043-of-00065.safetensors
+layers.41.attention_norm.weight | F32 | [8192] | model-00043-of-00065.safetensors
+layers.41.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00043-of-00065.safetensors
+layers.41.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00043-of-00065.safetensors
+layers.41.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00043-of-00065.safetensors
+layers.41.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00043-of-00065.safetensors
+layers.41.feed_forward.router_bias | F32 | [256] | model-00043-of-00065.safetensors
+layers.41.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00043-of-00065.safetensors
+layers.41.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00043-of-00065.safetensors
+layers.41.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00043-of-00065.safetensors
+layers.41.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00043-of-00065.safetensors
+layers.41.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00043-of-00065.safetensors
+layers.41.ffn_norm.weight | F32 | [8192] | model-00043-of-00065.safetensors
+layers.41.post_attention_norm.weight | F32 | [8192] | model-00043-of-00065.safetensors
+layers.41.post_attention_residual.scale | F32 | [8192] | model-00043-of-00065.safetensors
+layers.41.post_ffn_norm.weight | F32 | [8192] | model-00043-of-00065.safetensors
+layers.41.post_ffn_residual.scale | F32 | [8192] | model-00043-of-00065.safetensors
+layers.42.attention.k_norm.weight | F32 | [128] | model-00044-of-00065.safetensors
+layers.42.attention.q_norm.weight | F32 | [128] | model-00044-of-00065.safetensors
+layers.42.attention.wo.weight | BF16 | [8192, 8192] | model-00044-of-00065.safetensors
+layers.42.attention.wqkv.weight | BF16 | [10240, 8192] | model-00044-of-00065.safetensors
+layers.42.attention_norm.weight | F32 | [8192] | model-00044-of-00065.safetensors
+layers.42.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00044-of-00065.safetensors
+layers.42.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00044-of-00065.safetensors
+layers.42.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00044-of-00065.safetensors
+layers.42.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00044-of-00065.safetensors
+layers.42.feed_forward.router_bias | F32 | [256] | model-00044-of-00065.safetensors
+layers.42.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00044-of-00065.safetensors
+layers.42.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00044-of-00065.safetensors
+layers.42.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00044-of-00065.safetensors
+layers.42.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00044-of-00065.safetensors
+layers.42.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00044-of-00065.safetensors
+layers.42.ffn_norm.weight | F32 | [8192] | model-00044-of-00065.safetensors
+layers.42.post_attention_norm.weight | F32 | [8192] | model-00044-of-00065.safetensors
+layers.42.post_attention_residual.scale | F32 | [8192] | model-00044-of-00065.safetensors
+layers.42.post_ffn_norm.weight | F32 | [8192] | model-00044-of-00065.safetensors
+layers.42.post_ffn_residual.scale | F32 | [8192] | model-00044-of-00065.safetensors
+layers.43.attention.k_norm.weight | F32 | [128] | model-00045-of-00065.safetensors
+layers.43.attention.q_norm.weight | F32 | [128] | model-00045-of-00065.safetensors
+layers.43.attention.wo.weight | BF16 | [8192, 8192] | model-00045-of-00065.safetensors
+layers.43.attention.wqkv.weight | BF16 | [10240, 8192] | model-00045-of-00065.safetensors
+layers.43.attention_norm.weight | F32 | [8192] | model-00045-of-00065.safetensors
+layers.43.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00045-of-00065.safetensors
+layers.43.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00045-of-00065.safetensors
+layers.43.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00045-of-00065.safetensors
+layers.43.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00045-of-00065.safetensors
+layers.43.feed_forward.router_bias | F32 | [256] | model-00045-of-00065.safetensors
+layers.43.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00045-of-00065.safetensors
+layers.43.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00045-of-00065.safetensors
+layers.43.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00045-of-00065.safetensors
+layers.43.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00045-of-00065.safetensors
+layers.43.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00045-of-00065.safetensors
+layers.43.ffn_norm.weight | F32 | [8192] | model-00045-of-00065.safetensors
+layers.43.post_attention_norm.weight | F32 | [8192] | model-00045-of-00065.safetensors
+layers.43.post_attention_residual.scale | F32 | [8192] | model-00045-of-00065.safetensors
+layers.43.post_ffn_norm.weight | F32 | [8192] | model-00045-of-00065.safetensors
+layers.43.post_ffn_residual.scale | F32 | [8192] | model-00045-of-00065.safetensors
+layers.44.attention.k_norm.weight | F32 | [128] | model-00046-of-00065.safetensors
+layers.44.attention.q_norm.weight | F32 | [128] | model-00046-of-00065.safetensors
+layers.44.attention.wo.weight | BF16 | [8192, 8192] | model-00046-of-00065.safetensors
+layers.44.attention.wqkv.weight | BF16 | [10240, 8192] | model-00046-of-00065.safetensors
+layers.44.attention_norm.weight | F32 | [8192] | model-00046-of-00065.safetensors
+layers.44.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00046-of-00065.safetensors
+layers.44.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00046-of-00065.safetensors
+layers.44.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00046-of-00065.safetensors
+layers.44.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00046-of-00065.safetensors
+layers.44.feed_forward.router_bias | F32 | [256] | model-00046-of-00065.safetensors
+layers.44.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00046-of-00065.safetensors
+layers.44.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00046-of-00065.safetensors
+layers.44.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00046-of-00065.safetensors
+layers.44.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00046-of-00065.safetensors
+layers.44.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00046-of-00065.safetensors
+layers.44.ffn_norm.weight | F32 | [8192] | model-00046-of-00065.safetensors
+layers.44.post_attention_norm.weight | F32 | [8192] | model-00046-of-00065.safetensors
+layers.44.post_attention_residual.scale | F32 | [8192] | model-00046-of-00065.safetensors
+layers.44.post_ffn_norm.weight | F32 | [8192] | model-00046-of-00065.safetensors
+layers.44.post_ffn_residual.scale | F32 | [8192] | model-00046-of-00065.safetensors
+layers.45.attention.k_norm.weight | F32 | [128] | model-00047-of-00065.safetensors
+layers.45.attention.q_norm.weight | F32 | [128] | model-00047-of-00065.safetensors
+layers.45.attention.wo.weight | BF16 | [8192, 8192] | model-00047-of-00065.safetensors
+layers.45.attention.wqkv.weight | BF16 | [10240, 8192] | model-00047-of-00065.safetensors
+layers.45.attention_norm.weight | F32 | [8192] | model-00047-of-00065.safetensors
+layers.45.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00047-of-00065.safetensors
+layers.45.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00047-of-00065.safetensors
+layers.45.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00047-of-00065.safetensors
+layers.45.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00047-of-00065.safetensors
+layers.45.feed_forward.router_bias | F32 | [256] | model-00047-of-00065.safetensors
+layers.45.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00047-of-00065.safetensors
+layers.45.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00047-of-00065.safetensors
+layers.45.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00047-of-00065.safetensors
+layers.45.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00047-of-00065.safetensors
+layers.45.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00047-of-00065.safetensors
+layers.45.ffn_norm.weight | F32 | [8192] | model-00047-of-00065.safetensors
+layers.45.post_attention_norm.weight | F32 | [8192] | model-00047-of-00065.safetensors
+layers.45.post_attention_residual.scale | F32 | [8192] | model-00047-of-00065.safetensors
+layers.45.post_ffn_norm.weight | F32 | [8192] | model-00047-of-00065.safetensors
+layers.45.post_ffn_residual.scale | F32 | [8192] | model-00047-of-00065.safetensors
+layers.46.attention.k_norm.weight | F32 | [128] | model-00048-of-00065.safetensors
+layers.46.attention.q_norm.weight | F32 | [128] | model-00048-of-00065.safetensors
+layers.46.attention.wo.weight | BF16 | [8192, 8192] | model-00048-of-00065.safetensors
+layers.46.attention.wqkv.weight | BF16 | [10240, 8192] | model-00048-of-00065.safetensors
+layers.46.attention_norm.weight | F32 | [8192] | model-00048-of-00065.safetensors
+layers.46.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00048-of-00065.safetensors
+layers.46.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00048-of-00065.safetensors
+layers.46.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00048-of-00065.safetensors
+layers.46.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00048-of-00065.safetensors
+layers.46.feed_forward.router_bias | F32 | [256] | model-00048-of-00065.safetensors
+layers.46.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00048-of-00065.safetensors
+layers.46.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00048-of-00065.safetensors
+layers.46.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00048-of-00065.safetensors
+layers.46.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00048-of-00065.safetensors
+layers.46.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00048-of-00065.safetensors
+layers.46.ffn_norm.weight | F32 | [8192] | model-00048-of-00065.safetensors
+layers.46.post_attention_norm.weight | F32 | [8192] | model-00048-of-00065.safetensors
+layers.46.post_attention_residual.scale | F32 | [8192] | model-00048-of-00065.safetensors
+layers.46.post_ffn_norm.weight | F32 | [8192] | model-00048-of-00065.safetensors
+layers.46.post_ffn_residual.scale | F32 | [8192] | model-00048-of-00065.safetensors
+layers.47.attention.k_norm.weight | F32 | [128] | model-00049-of-00065.safetensors
+layers.47.attention.q_norm.weight | F32 | [128] | model-00049-of-00065.safetensors
+layers.47.attention.wo.weight | BF16 | [8192, 8192] | model-00049-of-00065.safetensors
+layers.47.attention.wqkv.weight | BF16 | [10240, 8192] | model-00049-of-00065.safetensors
+layers.47.attention_norm.weight | F32 | [8192] | model-00049-of-00065.safetensors
+layers.47.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00049-of-00065.safetensors
+layers.47.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00049-of-00065.safetensors
+layers.47.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00049-of-00065.safetensors
+layers.47.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00049-of-00065.safetensors
+layers.47.feed_forward.router_bias | F32 | [256] | model-00049-of-00065.safetensors
+layers.47.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00049-of-00065.safetensors
+layers.47.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00049-of-00065.safetensors
+layers.47.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00049-of-00065.safetensors
+layers.47.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00049-of-00065.safetensors
+layers.47.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00049-of-00065.safetensors
+layers.47.ffn_norm.weight | F32 | [8192] | model-00049-of-00065.safetensors
+layers.47.post_attention_norm.weight | F32 | [8192] | model-00049-of-00065.safetensors
+layers.47.post_attention_residual.scale | F32 | [8192] | model-00049-of-00065.safetensors
+layers.47.post_ffn_norm.weight | F32 | [8192] | model-00049-of-00065.safetensors
+layers.47.post_ffn_residual.scale | F32 | [8192] | model-00049-of-00065.safetensors
+layers.48.attention.k_norm.weight | F32 | [128] | model-00050-of-00065.safetensors
+layers.48.attention.q_norm.weight | F32 | [128] | model-00050-of-00065.safetensors
+layers.48.attention.wo.weight | BF16 | [8192, 8192] | model-00050-of-00065.safetensors
+layers.48.attention.wqkv.weight | BF16 | [10240, 8192] | model-00050-of-00065.safetensors
+layers.48.attention_norm.weight | F32 | [8192] | model-00050-of-00065.safetensors
+layers.48.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00050-of-00065.safetensors
+layers.48.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00050-of-00065.safetensors
+layers.48.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00050-of-00065.safetensors
+layers.48.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00050-of-00065.safetensors
+layers.48.feed_forward.router_bias | F32 | [256] | model-00050-of-00065.safetensors
+layers.48.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00050-of-00065.safetensors
+layers.48.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00050-of-00065.safetensors
+layers.48.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00050-of-00065.safetensors
+layers.48.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00050-of-00065.safetensors
+layers.48.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00050-of-00065.safetensors
+layers.48.ffn_norm.weight | F32 | [8192] | model-00050-of-00065.safetensors
+layers.48.post_attention_norm.weight | F32 | [8192] | model-00050-of-00065.safetensors
+layers.48.post_attention_residual.scale | F32 | [8192] | model-00050-of-00065.safetensors
+layers.48.post_ffn_norm.weight | F32 | [8192] | model-00050-of-00065.safetensors
+layers.48.post_ffn_residual.scale | F32 | [8192] | model-00050-of-00065.safetensors
+layers.49.attention.k_norm.weight | F32 | [128] | model-00051-of-00065.safetensors
+layers.49.attention.q_norm.weight | F32 | [128] | model-00051-of-00065.safetensors
+layers.49.attention.wo.weight | BF16 | [8192, 8192] | model-00051-of-00065.safetensors
+layers.49.attention.wqkv.weight | BF16 | [10240, 8192] | model-00051-of-00065.safetensors
+layers.49.attention_norm.weight | F32 | [8192] | model-00051-of-00065.safetensors
+layers.49.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00051-of-00065.safetensors
+layers.49.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00051-of-00065.safetensors
+layers.49.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00051-of-00065.safetensors
+layers.49.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00051-of-00065.safetensors
+layers.49.feed_forward.router_bias | F32 | [256] | model-00051-of-00065.safetensors
+layers.49.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00051-of-00065.safetensors
+layers.49.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00051-of-00065.safetensors
+layers.49.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00051-of-00065.safetensors
+layers.49.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00051-of-00065.safetensors
+layers.49.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00051-of-00065.safetensors
+layers.49.ffn_norm.weight | F32 | [8192] | model-00051-of-00065.safetensors
+layers.49.post_attention_norm.weight | F32 | [8192] | model-00051-of-00065.safetensors
+layers.49.post_attention_residual.scale | F32 | [8192] | model-00051-of-00065.safetensors
+layers.49.post_ffn_norm.weight | F32 | [8192] | model-00051-of-00065.safetensors
+layers.49.post_ffn_residual.scale | F32 | [8192] | model-00051-of-00065.safetensors
+layers.50.attention.k_norm.weight | F32 | [128] | model-00052-of-00065.safetensors
+layers.50.attention.q_norm.weight | F32 | [128] | model-00052-of-00065.safetensors
+layers.50.attention.wo.weight | BF16 | [8192, 8192] | model-00052-of-00065.safetensors
+layers.50.attention.wqkv.weight | BF16 | [10240, 8192] | model-00052-of-00065.safetensors
+layers.50.attention_norm.weight | F32 | [8192] | model-00052-of-00065.safetensors
+layers.50.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00052-of-00065.safetensors
+layers.50.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00052-of-00065.safetensors
+layers.50.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00052-of-00065.safetensors
+layers.50.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00052-of-00065.safetensors
+layers.50.feed_forward.router_bias | F32 | [256] | model-00052-of-00065.safetensors
+layers.50.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00052-of-00065.safetensors
+layers.50.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00052-of-00065.safetensors
+layers.50.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00052-of-00065.safetensors
+layers.50.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00052-of-00065.safetensors
+layers.50.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00052-of-00065.safetensors
+layers.50.ffn_norm.weight | F32 | [8192] | model-00052-of-00065.safetensors
+layers.50.post_attention_norm.weight | F32 | [8192] | model-00052-of-00065.safetensors
+layers.50.post_attention_residual.scale | F32 | [8192] | model-00052-of-00065.safetensors
+layers.50.post_ffn_norm.weight | F32 | [8192] | model-00052-of-00065.safetensors
+layers.50.post_ffn_residual.scale | F32 | [8192] | model-00052-of-00065.safetensors
+layers.51.attention.k_norm.weight | F32 | [128] | model-00053-of-00065.safetensors
+layers.51.attention.q_norm.weight | F32 | [128] | model-00053-of-00065.safetensors
+layers.51.attention.wo.weight | BF16 | [8192, 8192] | model-00053-of-00065.safetensors
+layers.51.attention.wqkv.weight | BF16 | [10240, 8192] | model-00053-of-00065.safetensors
+layers.51.attention_norm.weight | F32 | [8192] | model-00053-of-00065.safetensors
+layers.51.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00053-of-00065.safetensors
+layers.51.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00053-of-00065.safetensors
+layers.51.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00053-of-00065.safetensors
+layers.51.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00053-of-00065.safetensors
+layers.51.feed_forward.router_bias | F32 | [256] | model-00053-of-00065.safetensors
+layers.51.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00053-of-00065.safetensors
+layers.51.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00053-of-00065.safetensors
+layers.51.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00053-of-00065.safetensors
+layers.51.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00053-of-00065.safetensors
+layers.51.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00053-of-00065.safetensors
+layers.51.ffn_norm.weight | F32 | [8192] | model-00053-of-00065.safetensors
+layers.51.post_attention_norm.weight | F32 | [8192] | model-00053-of-00065.safetensors
+layers.51.post_attention_residual.scale | F32 | [8192] | model-00053-of-00065.safetensors
+layers.51.post_ffn_norm.weight | F32 | [8192] | model-00053-of-00065.safetensors
+layers.51.post_ffn_residual.scale | F32 | [8192] | model-00053-of-00065.safetensors
+layers.52.attention.k_norm.weight | F32 | [128] | model-00054-of-00065.safetensors
+layers.52.attention.q_norm.weight | F32 | [128] | model-00054-of-00065.safetensors
+layers.52.attention.wo.weight | BF16 | [8192, 8192] | model-00054-of-00065.safetensors
+layers.52.attention.wqkv.weight | BF16 | [10240, 8192] | model-00054-of-00065.safetensors
+layers.52.attention_norm.weight | F32 | [8192] | model-00054-of-00065.safetensors
+layers.52.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00054-of-00065.safetensors
+layers.52.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00054-of-00065.safetensors
+layers.52.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00054-of-00065.safetensors
+layers.52.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00054-of-00065.safetensors
+layers.52.feed_forward.router_bias | F32 | [256] | model-00054-of-00065.safetensors
+layers.52.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00054-of-00065.safetensors
+layers.52.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00054-of-00065.safetensors
+layers.52.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00054-of-00065.safetensors
+layers.52.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00054-of-00065.safetensors
+layers.52.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00054-of-00065.safetensors
+layers.52.ffn_norm.weight | F32 | [8192] | model-00054-of-00065.safetensors
+layers.52.post_attention_norm.weight | F32 | [8192] | model-00054-of-00065.safetensors
+layers.52.post_attention_residual.scale | F32 | [8192] | model-00054-of-00065.safetensors
+layers.52.post_ffn_norm.weight | F32 | [8192] | model-00054-of-00065.safetensors
+layers.52.post_ffn_residual.scale | F32 | [8192] | model-00054-of-00065.safetensors
+layers.53.attention.k_norm.weight | F32 | [128] | model-00055-of-00065.safetensors
+layers.53.attention.q_norm.weight | F32 | [128] | model-00055-of-00065.safetensors
+layers.53.attention.wo.weight | BF16 | [8192, 8192] | model-00055-of-00065.safetensors
+layers.53.attention.wqkv.weight | BF16 | [10240, 8192] | model-00055-of-00065.safetensors
+layers.53.attention_norm.weight | F32 | [8192] | model-00055-of-00065.safetensors
+layers.53.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00055-of-00065.safetensors
+layers.53.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00055-of-00065.safetensors
+layers.53.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00055-of-00065.safetensors
+layers.53.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00055-of-00065.safetensors
+layers.53.feed_forward.router_bias | F32 | [256] | model-00055-of-00065.safetensors
+layers.53.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00055-of-00065.safetensors
+layers.53.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00055-of-00065.safetensors
+layers.53.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00055-of-00065.safetensors
+layers.53.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00055-of-00065.safetensors
+layers.53.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00055-of-00065.safetensors
+layers.53.ffn_norm.weight | F32 | [8192] | model-00055-of-00065.safetensors
+layers.53.post_attention_norm.weight | F32 | [8192] | model-00055-of-00065.safetensors
+layers.53.post_attention_residual.scale | F32 | [8192] | model-00055-of-00065.safetensors
+layers.53.post_ffn_norm.weight | F32 | [8192] | model-00055-of-00065.safetensors
+layers.53.post_ffn_residual.scale | F32 | [8192] | model-00055-of-00065.safetensors
+layers.54.attention.k_norm.weight | F32 | [128] | model-00056-of-00065.safetensors
+layers.54.attention.q_norm.weight | F32 | [128] | model-00056-of-00065.safetensors
+layers.54.attention.wo.weight | BF16 | [8192, 8192] | model-00056-of-00065.safetensors
+layers.54.attention.wqkv.weight | BF16 | [10240, 8192] | model-00056-of-00065.safetensors
+layers.54.attention_norm.weight | F32 | [8192] | model-00056-of-00065.safetensors
+layers.54.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00056-of-00065.safetensors
+layers.54.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00056-of-00065.safetensors
+layers.54.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00056-of-00065.safetensors
+layers.54.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00056-of-00065.safetensors
+layers.54.feed_forward.router_bias | F32 | [256] | model-00056-of-00065.safetensors
+layers.54.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00056-of-00065.safetensors
+layers.54.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00056-of-00065.safetensors
+layers.54.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00056-of-00065.safetensors
+layers.54.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00056-of-00065.safetensors
+layers.54.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00056-of-00065.safetensors
+layers.54.ffn_norm.weight | F32 | [8192] | model-00056-of-00065.safetensors
+layers.54.post_attention_norm.weight | F32 | [8192] | model-00056-of-00065.safetensors
+layers.54.post_attention_residual.scale | F32 | [8192] | model-00056-of-00065.safetensors
+layers.54.post_ffn_norm.weight | F32 | [8192] | model-00056-of-00065.safetensors
+layers.54.post_ffn_residual.scale | F32 | [8192] | model-00056-of-00065.safetensors
+layers.55.attention.k_norm.weight | F32 | [128] | model-00057-of-00065.safetensors
+layers.55.attention.q_norm.weight | F32 | [128] | model-00057-of-00065.safetensors
+layers.55.attention.wo.weight | BF16 | [8192, 8192] | model-00057-of-00065.safetensors
+layers.55.attention.wqkv.weight | BF16 | [10240, 8192] | model-00057-of-00065.safetensors
+layers.55.attention_norm.weight | F32 | [8192] | model-00057-of-00065.safetensors
+layers.55.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00057-of-00065.safetensors
+layers.55.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00057-of-00065.safetensors
+layers.55.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00057-of-00065.safetensors
+layers.55.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00057-of-00065.safetensors
+layers.55.feed_forward.router_bias | F32 | [256] | model-00057-of-00065.safetensors
+layers.55.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00057-of-00065.safetensors
+layers.55.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00057-of-00065.safetensors
+layers.55.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00057-of-00065.safetensors
+layers.55.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00057-of-00065.safetensors
+layers.55.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00057-of-00065.safetensors
+layers.55.ffn_norm.weight | F32 | [8192] | model-00057-of-00065.safetensors
+layers.55.post_attention_norm.weight | F32 | [8192] | model-00057-of-00065.safetensors
+layers.55.post_attention_residual.scale | F32 | [8192] | model-00057-of-00065.safetensors
+layers.55.post_ffn_norm.weight | F32 | [8192] | model-00057-of-00065.safetensors
+layers.55.post_ffn_residual.scale | F32 | [8192] | model-00057-of-00065.safetensors
+layers.56.attention.k_norm.weight | F32 | [128] | model-00058-of-00065.safetensors
+layers.56.attention.q_norm.weight | F32 | [128] | model-00058-of-00065.safetensors
+layers.56.attention.wo.weight | BF16 | [8192, 8192] | model-00058-of-00065.safetensors
+layers.56.attention.wqkv.weight | BF16 | [10240, 8192] | model-00058-of-00065.safetensors
+layers.56.attention_norm.weight | F32 | [8192] | model-00058-of-00065.safetensors
+layers.56.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00058-of-00065.safetensors
+layers.56.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00058-of-00065.safetensors
+layers.56.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00058-of-00065.safetensors
+layers.56.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00058-of-00065.safetensors
+layers.56.feed_forward.router_bias | F32 | [256] | model-00058-of-00065.safetensors
+layers.56.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00058-of-00065.safetensors
+layers.56.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00058-of-00065.safetensors
+layers.56.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00058-of-00065.safetensors
+layers.56.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00058-of-00065.safetensors
+layers.56.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00058-of-00065.safetensors
+layers.56.ffn_norm.weight | F32 | [8192] | model-00058-of-00065.safetensors
+layers.56.post_attention_norm.weight | F32 | [8192] | model-00058-of-00065.safetensors
+layers.56.post_attention_residual.scale | F32 | [8192] | model-00058-of-00065.safetensors
+layers.56.post_ffn_norm.weight | F32 | [8192] | model-00058-of-00065.safetensors
+layers.56.post_ffn_residual.scale | F32 | [8192] | model-00058-of-00065.safetensors
+layers.57.attention.k_norm.weight | F32 | [128] | model-00059-of-00065.safetensors
+layers.57.attention.q_norm.weight | F32 | [128] | model-00059-of-00065.safetensors
+layers.57.attention.wo.weight | BF16 | [8192, 8192] | model-00059-of-00065.safetensors
+layers.57.attention.wqkv.weight | BF16 | [10240, 8192] | model-00059-of-00065.safetensors
+layers.57.attention_norm.weight | F32 | [8192] | model-00059-of-00065.safetensors
+layers.57.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00059-of-00065.safetensors
+layers.57.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00059-of-00065.safetensors
+layers.57.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00059-of-00065.safetensors
+layers.57.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00059-of-00065.safetensors
+layers.57.feed_forward.router_bias | F32 | [256] | model-00059-of-00065.safetensors
+layers.57.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00059-of-00065.safetensors
+layers.57.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00059-of-00065.safetensors
+layers.57.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00059-of-00065.safetensors
+layers.57.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00059-of-00065.safetensors
+layers.57.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00059-of-00065.safetensors
+layers.57.ffn_norm.weight | F32 | [8192] | model-00059-of-00065.safetensors
+layers.57.post_attention_norm.weight | F32 | [8192] | model-00059-of-00065.safetensors
+layers.57.post_attention_residual.scale | F32 | [8192] | model-00059-of-00065.safetensors
+layers.57.post_ffn_norm.weight | F32 | [8192] | model-00059-of-00065.safetensors
+layers.57.post_ffn_residual.scale | F32 | [8192] | model-00059-of-00065.safetensors
+layers.58.attention.k_norm.weight | F32 | [128] | model-00060-of-00065.safetensors
+layers.58.attention.q_norm.weight | F32 | [128] | model-00060-of-00065.safetensors
+layers.58.attention.wo.weight | BF16 | [8192, 8192] | model-00060-of-00065.safetensors
+layers.58.attention.wqkv.weight | BF16 | [10240, 8192] | model-00060-of-00065.safetensors
+layers.58.attention_norm.weight | F32 | [8192] | model-00060-of-00065.safetensors
+layers.58.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00060-of-00065.safetensors
+layers.58.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00060-of-00065.safetensors
+layers.58.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00060-of-00065.safetensors
+layers.58.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00060-of-00065.safetensors
+layers.58.feed_forward.router_bias | F32 | [256] | model-00060-of-00065.safetensors
+layers.58.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00060-of-00065.safetensors
+layers.58.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00060-of-00065.safetensors
+layers.58.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00060-of-00065.safetensors
+layers.58.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00060-of-00065.safetensors
+layers.58.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00060-of-00065.safetensors
+layers.58.ffn_norm.weight | F32 | [8192] | model-00060-of-00065.safetensors
+layers.58.post_attention_norm.weight | F32 | [8192] | model-00060-of-00065.safetensors
+layers.58.post_attention_residual.scale | F32 | [8192] | model-00060-of-00065.safetensors
+layers.58.post_ffn_norm.weight | F32 | [8192] | model-00060-of-00065.safetensors
+layers.58.post_ffn_residual.scale | F32 | [8192] | model-00060-of-00065.safetensors
+layers.59.attention.k_norm.weight | F32 | [128] | model-00061-of-00065.safetensors
+layers.59.attention.q_norm.weight | F32 | [128] | model-00061-of-00065.safetensors
+layers.59.attention.wo.weight | BF16 | [8192, 8192] | model-00061-of-00065.safetensors
+layers.59.attention.wqkv.weight | BF16 | [10240, 8192] | model-00061-of-00065.safetensors
+layers.59.attention_norm.weight | F32 | [8192] | model-00061-of-00065.safetensors
+layers.59.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00061-of-00065.safetensors
+layers.59.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00061-of-00065.safetensors
+layers.59.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00061-of-00065.safetensors
+layers.59.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00061-of-00065.safetensors
+layers.59.feed_forward.router_bias | F32 | [256] | model-00061-of-00065.safetensors
+layers.59.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00061-of-00065.safetensors
+layers.59.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00061-of-00065.safetensors
+layers.59.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00061-of-00065.safetensors
+layers.59.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00061-of-00065.safetensors
+layers.59.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00061-of-00065.safetensors
+layers.59.ffn_norm.weight | F32 | [8192] | model-00061-of-00065.safetensors
+layers.59.post_attention_norm.weight | F32 | [8192] | model-00061-of-00065.safetensors
+layers.59.post_attention_residual.scale | F32 | [8192] | model-00061-of-00065.safetensors
+layers.59.post_ffn_norm.weight | F32 | [8192] | model-00061-of-00065.safetensors
+layers.59.post_ffn_residual.scale | F32 | [8192] | model-00061-of-00065.safetensors
+layers.60.attention.k_norm.weight | F32 | [128] | model-00062-of-00065.safetensors
+layers.60.attention.q_norm.weight | F32 | [128] | model-00062-of-00065.safetensors
+layers.60.attention.wo.weight | BF16 | [8192, 8192] | model-00062-of-00065.safetensors
+layers.60.attention.wqkv.weight | BF16 | [10240, 8192] | model-00062-of-00065.safetensors
+layers.60.attention_norm.weight | F32 | [8192] | model-00062-of-00065.safetensors
+layers.60.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00062-of-00065.safetensors
+layers.60.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00062-of-00065.safetensors
+layers.60.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00062-of-00065.safetensors
+layers.60.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00062-of-00065.safetensors
+layers.60.feed_forward.router_bias | F32 | [256] | model-00062-of-00065.safetensors
+layers.60.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00062-of-00065.safetensors
+layers.60.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00062-of-00065.safetensors
+layers.60.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00062-of-00065.safetensors
+layers.60.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00062-of-00065.safetensors
+layers.60.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00062-of-00065.safetensors
+layers.60.ffn_norm.weight | F32 | [8192] | model-00062-of-00065.safetensors
+layers.60.post_attention_norm.weight | F32 | [8192] | model-00062-of-00065.safetensors
+layers.60.post_attention_residual.scale | F32 | [8192] | model-00062-of-00065.safetensors
+layers.60.post_ffn_norm.weight | F32 | [8192] | model-00062-of-00065.safetensors
+layers.60.post_ffn_residual.scale | F32 | [8192] | model-00062-of-00065.safetensors
+layers.61.attention.k_norm.weight | F32 | [128] | model-00063-of-00065.safetensors
+layers.61.attention.q_norm.weight | F32 | [128] | model-00063-of-00065.safetensors
+layers.61.attention.wo.weight | BF16 | [8192, 8192] | model-00063-of-00065.safetensors
+layers.61.attention.wqkv.weight | BF16 | [10240, 8192] | model-00063-of-00065.safetensors
+layers.61.attention_norm.weight | F32 | [8192] | model-00063-of-00065.safetensors
+layers.61.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00063-of-00065.safetensors
+layers.61.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00063-of-00065.safetensors
+layers.61.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00063-of-00065.safetensors
+layers.61.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00063-of-00065.safetensors
+layers.61.feed_forward.router_bias | F32 | [256] | model-00063-of-00065.safetensors
+layers.61.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00063-of-00065.safetensors
+layers.61.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00063-of-00065.safetensors
+layers.61.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00063-of-00065.safetensors
+layers.61.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00063-of-00065.safetensors
+layers.61.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00063-of-00065.safetensors
+layers.61.ffn_norm.weight | F32 | [8192] | model-00063-of-00065.safetensors
+layers.61.post_attention_norm.weight | F32 | [8192] | model-00063-of-00065.safetensors
+layers.61.post_attention_residual.scale | F32 | [8192] | model-00063-of-00065.safetensors
+layers.61.post_ffn_norm.weight | F32 | [8192] | model-00063-of-00065.safetensors
+layers.61.post_ffn_residual.scale | F32 | [8192] | model-00063-of-00065.safetensors
+layers.62.attention.k_norm.weight | F32 | [128] | model-00064-of-00065.safetensors
+layers.62.attention.q_norm.weight | F32 | [128] | model-00064-of-00065.safetensors
+layers.62.attention.wo.weight | BF16 | [8192, 8192] | model-00064-of-00065.safetensors
+layers.62.attention.wqkv.weight | BF16 | [10240, 8192] | model-00064-of-00065.safetensors
+layers.62.attention_norm.weight | F32 | [8192] | model-00064-of-00065.safetensors
+layers.62.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00064-of-00065.safetensors
+layers.62.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00064-of-00065.safetensors
+layers.62.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00064-of-00065.safetensors
+layers.62.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00064-of-00065.safetensors
+layers.62.feed_forward.router_bias | F32 | [256] | model-00064-of-00065.safetensors
+layers.62.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00064-of-00065.safetensors
+layers.62.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00064-of-00065.safetensors
+layers.62.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00064-of-00065.safetensors
+layers.62.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00064-of-00065.safetensors
+layers.62.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00064-of-00065.safetensors
+layers.62.ffn_norm.weight | F32 | [8192] | model-00064-of-00065.safetensors
+layers.62.post_attention_norm.weight | F32 | [8192] | model-00064-of-00065.safetensors
+layers.62.post_attention_residual.scale | F32 | [8192] | model-00064-of-00065.safetensors
+layers.62.post_ffn_norm.weight | F32 | [8192] | model-00064-of-00065.safetensors
+layers.62.post_ffn_residual.scale | F32 | [8192] | model-00064-of-00065.safetensors
+layers.63.attention.k_norm.weight | F32 | [128] | model-00065-of-00065.safetensors
+layers.63.attention.q_norm.weight | F32 | [128] | model-00065-of-00065.safetensors
+layers.63.attention.wo.weight | BF16 | [8192, 8192] | model-00065-of-00065.safetensors
+layers.63.attention.wqkv.weight | BF16 | [10240, 8192] | model-00065-of-00065.safetensors
+layers.63.attention_norm.weight | F32 | [8192] | model-00065-of-00065.safetensors
+layers.63.feed_forward.down_proj | U8 | [256, 8192, 2048] | model-00065-of-00065.safetensors
+layers.63.feed_forward.down_proj_scale | U8 | [256, 8192, 128] | model-00065-of-00065.safetensors
+layers.63.feed_forward.expert_output_norm.scale | F32 | [256, 8192] | model-00065-of-00065.safetensors
+layers.63.feed_forward.gate_kernel | BF16 | [8192, 256] | model-00065-of-00065.safetensors
+layers.63.feed_forward.router_bias | F32 | [256] | model-00065-of-00065.safetensors
+layers.63.feed_forward.shared_down_proj | BF16 | [8192, 8192] | model-00065-of-00065.safetensors
+layers.63.feed_forward.shared_expert_output_norm.scale | F32 | [8192] | model-00065-of-00065.safetensors
+layers.63.feed_forward.shared_up_proj | BF16 | [8192, 8192] | model-00065-of-00065.safetensors
+layers.63.feed_forward.up_proj | U8 | [256, 4096, 4096] | model-00065-of-00065.safetensors
+layers.63.feed_forward.up_proj_scale | U8 | [256, 4096, 256] | model-00065-of-00065.safetensors
+layers.63.ffn_norm.weight | F32 | [8192] | model-00065-of-00065.safetensors
+layers.63.post_attention_norm.weight | F32 | [8192] | model-00065-of-00065.safetensors
+layers.63.post_attention_residual.scale | F32 | [8192] | model-00065-of-00065.safetensors
+layers.63.post_ffn_norm.weight | F32 | [8192] | model-00065-of-00065.safetensors
+layers.63.post_ffn_residual.scale | F32 | [8192] | model-00065-of-00065.safetensors

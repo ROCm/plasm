@@ -18,6 +18,7 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "kernels/glm_dev_mem.inc"
 
 GFX1250_KERNEL_DESC 256, 40, 32, 24, 0, 0x80
 times (256 - 64) db 0
@@ -45,7 +46,7 @@ times (256 - 64) db 0
 
     ; Load q_d = q[h, d] * 0.0625f once into v2
     R4_V_LSHLREV_B32_E32 1, R_IMM(2), 0             ; v1 = d * 4
-    R4_GLOBAL_LOAD_B32   2, 1, 6, 0
+    G1250_GLOBAL_LOAD_B32_DEV 2, 1, 6, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_MUL_F32_LIT     2, 0x3D800000, 2           ; q_d * (1/16)
 
@@ -66,8 +67,8 @@ times (256 - 64) db 0
     R4_S_MOV_B32_LIT     18, 0x3FB8AA3B             ; s18 = log2(e)
 
 .t_lp:
-    R4_GLOBAL_LOAD_B32   8, 1, 8, 0                 ; v8 = K[t, h, d]
-    R4_GLOBAL_LOAD_B32   9, 1, 10, 0                ; v9 = V[t, h, d]
+    G1250_GLOBAL_LOAD_B32_DEV 8, 1, 8, 0            ; v8 = K[t, h, d]
+    G1250_GLOBAL_LOAD_B32_DEV 9, 1, 10, 0           ; v9 = V[t, h, d]
     R4_S_WAIT_LOADCNT    0
 
     ; dot = sum_{d=0..255} q_d * k_d
@@ -139,6 +140,6 @@ times (256 - 64) db 0
     ; Normalize acc_d / l and store out[h, d]
     R4_V_RCP_F32_E32     5, R_VSRC(5)
     R4_V_MUL_F32_E32     3, R_VSRC(3), 5
-    R4_GLOBAL_STORE_B32  1, 3, 4, 0
+    G1250_GLOBAL_STORE_B32_DEV 1, 3, 4, 0
     R4_S_WAIT_STORECNT   0
     R4_S_ENDPGM

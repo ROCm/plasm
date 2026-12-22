@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""amdgpu.py - RDNA4 (gfx1201) & CDNA/GFX1250 (gfx1250-strict) machine-code verifier.
+"""amdgpu.py - RDNA2 (gfx1030), RDNA4 (gfx1201) & CDNA/GFX1250 machine-code verifier.
 
 Wraps raw assembled AMDGPU code bytes (or extracts a symbol from an ELF .o)
 into a minimal ELF64 AMDGPU object and verifies every instruction decodes
@@ -14,10 +14,25 @@ import tempfile
 from pathlib import Path
 
 ELF_MACH_FLAGS = {
+    "gfx90a": 0x3F,  # EF_AMDGPU_MACH_AMDGCN_GFX90A
+    "gfx1030": 0x36,  # EF_AMDGPU_MACH_AMDGCN_GFX1030
+    "gfx942": 0x4C,  # EF_AMDGPU_MACH_AMDGCN_GFX942
+    "gfx950": 0x4F,  # EF_AMDGPU_MACH_AMDGCN_GFX950
     "gfx1201": 0x4E,  # EF_AMDGPU_MACH_AMDGCN_GFX1201
-    "gfx1250": 0x4F,  # EF_AMDGPU_MACH_AMDGCN_GFX1250
+    "gfx1250": 0x49,  # EF_AMDGPU_MACH_AMDGCN_GFX1250
     "gfx1250-strict": 0xEB,  # EF_AMDGPU_MACH_AMDGCN_GFX1250_STRICT
 }
+
+STRICT_ARCHES = frozenset({"gfx1250-strict"})
+OBJDUMP_MCPU = {
+    "gfx1030": "gfx1030",
+    "gfx1201": "gfx1201",
+    "gfx1250": "gfx1250",
+    "gfx1250-strict": "gfx1250",
+}
+
+GFX1250_MAX_LDS_BYTES = 320 * 1024  # 320 KiB max LDS per workgroup
+HSA_KCP_WAVEFRONT_SIZE32 = 0x0400  # kernel_code_properties bit 10 (Wave32)
 
 
 def wrap_amdgpu_elf(code: bytes, sym_name: str = "kernel", arch: str = "gfx1201") -> bytes:
@@ -66,26 +81,102 @@ def wrap_amdgpu_elf(code: bytes, sym_name: str = "kernel", arch: str = "gfx1201"
     return ehdr + code + shstrtab + strtab + pad + symtab + shdrs
 
 
+def verify_strict_invariants(raw: bytes, disasm: str, skip_desc: int) -> list[str]:
+    """Validate gfx1250-strict descriptor and ISA encoding invariants."""
+    errors: list[str] = []
+    if skip_desc >= 64 and len(raw) >= 64:
+        lds_bytes = struct.unpack_from("<I", raw, 0x00)[0]
+        entry_off = struct.unpack_from("<Q", raw, 0x10)[0]
+        kcp = struct.unpack_from("<H", raw, 0x38)[0]
+        if lds_bytes > GFX1250_MAX_LDS_BYTES:
+            errors.append(f"LDS size {lds_bytes} exceeds gfx1250 limit ({GFX1250_MAX_LDS_BYTES} B)")
+        if entry_off != skip_desc or (entry_off % 256) != 0:
+            errors.append(
+                f"kernel_code_entry_byte_offset={entry_off} must match skip_desc={skip_desc} and be 256-byte aligned"
+            )
+        if (kcp & HSA_KCP_WAVEFRONT_SIZE32) == 0:
+            errors.append(f"kernel_code_properties=0x{kcp:04x} missing Wave32 bit (0x{HSA_KCP_WAVEFRONT_SIZE32:04x})")
+
+    inst_lines = [ln.strip() for ln in disasm.splitlines() if "\t" in ln and "//" in ln]
+    if not any(ln.startswith("s_endpgm") for ln in inst_lines):
+        errors.append("missing s_endpgm terminator in kernel instruction stream")
+    legacy_wait = [ln for ln in inst_lines if ln.startswith("s_waitcnt ") or ln == "s_waitcnt"]
+    if legacy_wait:
+        errors.append(f"legacy pre-GFX12 s_waitcnt found ({len(legacy_wait)} occurrence(s))")
+    return errors
+
+
+def verify_gfx1030_invariants(raw: bytes, disasm: str, skip_desc: int) -> list[str]:
+    """Check the wave32 ABI used by the RDNA2 kernels (workgroup id in s2)."""
+    errors = []
+    if skip_desc:
+        if skip_desc < 64 or len(raw) < 64:
+            return ["truncated kernel descriptor"]
+        entry = struct.unpack_from("<Q", raw, 0x10)[0]
+        rsrc3, rsrc1, rsrc2, kcp = struct.unpack_from("<IIIH", raw, 0x2C)
+        if entry != 256 or entry != skip_desc:
+            errors.append(f"entry offset {entry} and --skip-desc {skip_desc} must both be 256")
+        if rsrc3 != 0:
+            errors.append(f"COMPUTE_PGM_RSRC3=0x{rsrc3:x} must be zero")
+        if rsrc1 & (1 << 23):
+            errors.append("IEEE_MODE must be clear for min/max_num")
+        if not rsrc2 & 0x80:
+            errors.append("COMPUTE_PGM_RSRC2 missing TGID_X_EN")
+        if (rsrc2 >> 1) & 0x1F != 2 or not kcp & 8:
+            errors.append("expected USER_SGPR_COUNT=2 and kernarg_segment_ptr in s[0:1]")
+        if not kcp & HSA_KCP_WAVEFRONT_SIZE32:
+            errors.append("kernel_code_properties missing Wave32 bit")
+
+    ops = {ln.split()[0] for ln in disasm.splitlines() if "\t" in ln and "//" in ln}
+    if "s_endpgm" not in ops:
+        errors.append("missing s_endpgm terminator in kernel instruction stream")
+    for op in sorted(ops):
+        if op.startswith(("v_dual_", "v_wmma_", "s_barrier_", "s_wait_", "s_load_b96")):
+            errors.append(f"unexpected instruction {op}")
+    return errors
+
+
 def verify_bin(path: Path, objdump: str, arch: str, skip_desc: int) -> int:
     raw = path.read_bytes()
     code = raw[skip_desc:]
     assert len(code) > 0 and len(code) % 4 == 0, f"bad code length {len(code)}"
+    mcpu = OBJDUMP_MCPU.get(arch, arch)
     with tempfile.NamedTemporaryFile(suffix=".o", delete=False) as tf:
         tf.write(wrap_amdgpu_elf(code, path.stem, arch))
         tmp = Path(tf.name)
     try:
-        out = subprocess.check_output([objdump, "-d", f"--mcpu={arch}", str(tmp)], text=True)
+        out = subprocess.check_output([objdump, "-d", f"--mcpu={mcpu}", str(tmp)], text=True)
         print(out)
         bad = [
             ln
             for ln in out.splitlines()
-            if "invalid" in ln.lower() or "<unknown>" in ln.lower() or "code_end" in ln.lower()
+            if "invalid" in ln.lower()
+            or "<unknown>" in ln.lower()
+            or "code_end" in ln.lower()
+            or (arch in ("gfx90a", "gfx1030", "gfx942") and ln.lstrip().startswith(".long"))
         ]
         if bad:
             print("VERIFY FAIL — invalid/unknown instructions:", file=sys.stderr)
             for ln in bad:
                 print("  " + ln, file=sys.stderr)
             return 1
+        if arch == "gfx1030":
+            errors = verify_gfx1030_invariants(raw, out, skip_desc)
+            if errors:
+                print("VERIFY FAIL (gfx1030): " + "; ".join(errors), file=sys.stderr)
+                return 1
+        if arch in STRICT_ARCHES:
+            strict_errs = verify_strict_invariants(raw, out, skip_desc)
+            if strict_errs:
+                print(f"STRICT VERIFY FAIL ({arch}):", file=sys.stderr)
+                for err in strict_errs:
+                    print("  " + err, file=sys.stderr)
+                return 1
+            print(
+                f"GFX1250-STRICT VERIFY PASS: {path.name} "
+                f"({len(code)} bytes, 0 invalid instructions, strict invariants OK on {arch})"
+            )
+            return 0
         print(f"RDNA VERIFY PASS: {path.name} ({len(code)} bytes, 0 invalid instructions on {arch})")
         return 0
     finally:

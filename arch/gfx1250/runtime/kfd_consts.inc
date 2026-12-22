@@ -52,6 +52,9 @@
 %define KFD_ALLOC_GTT_EXEC      (KFD_ALLOC_GTT_COHERENT | KFD_MEM_EXECUTABLE)
 %define KFD_ALLOC_VRAM          (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_NO_SUBSTITUTE)
 %define KFD_ALLOC_VRAM_PUBLIC   (KFD_MEM_VRAM | KFD_MEM_WRITABLE | KFD_MEM_PUBLIC | KFD_MEM_NO_SUBSTITUTE)
+; Kernarg segments: executable like code. With kernarg preload (descriptor +0x3A) the CP's fetch unit (CPF) copies
+; kernarg dwords into user SGPRs and takes a permission fault (queue hang) on a non-executable mapping.
+%define KFD_ALLOC_KERNARG       (KFD_ALLOC_VRAM_PUBLIC | KFD_MEM_EXECUTABLE)
 
 ; --- KFD_IOC_QUEUE_TYPE ---
 %define KFD_QUEUE_TYPE_COMPUTE      0
@@ -84,3 +87,6 @@
 %define PM4_INDIRECT_BUFFER_HDR     0xC0023F00  ; TYPE3(IT_INDIRECT_BUFFER=0x3F, count=2 -> 4 dws)
 %define PM4_IB_SIZE_MASK            0x000FFFFF  ; bits [19:0] = IB_SIZE in dwords
 %define PM4_IB_VALID                0x00800000  ; bit 23 = INDIRECT_BUFFER_VALID (GFX12/1250 MEC)
+
+; --- Distinct negative error code for GPU wait/sync timeout (outside Linux -errno [-4095..-1]) ---
+%define KFD_ERR_WAIT_TIMEOUT        -4097

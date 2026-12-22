@@ -23,10 +23,11 @@ bits 64
 %include "gfx1250_strict.inc"
 
 %define LAMP_MEM_MOD 0x003C0000
+%define DEV_SCOPE_MOD 0x00080000
 
-%macro G1250_GLOBAL_STORE_B128 4 ; vaddr, vdata, saddr, offset
+%macro G1250_GLOBAL_STORE_B128_DEV 4 ; vaddr, vdata, saddr, offset
     dd (0xEE074000 | ((%3) & 0x7F))
-    dd (((%2) & 0xFF) << 23)
+    dd (DEV_SCOPE_MOD | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
@@ -151,10 +152,11 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        47, 25, R_IMM(10)
     R4_S_ADD_CO_U32      46, 46, 47
 
-    ; Advance local_out += bf16_chunk_off and write local B128
+    ; Advance local_out += bf16_chunk_off and write local B128 with SCOPE_DEV
+    ; (required because caller launches with kfd_mgpu_enqueue_norel / release=NONE!)
     R4_S_ADD_CO_U32      16, 16, 46
     R4_S_ADD_CO_CI_U32   17, 17, R_IMM(0)
-    G1250_GLOBAL_STORE_B128 2, 4, 16, 0
+    G1250_GLOBAL_STORE_B128_DEV 2, 4, 16, 0
 
     ; dst_base_off = rs_slot_off + (my_rank << 24) + bf16_chunk_off -> s50
     R4_S_LSHL_B32        50, 22, R_IMM(24)

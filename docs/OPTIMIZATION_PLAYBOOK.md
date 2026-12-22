@@ -61,10 +61,11 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
   - Activation quantization (`k_quant_mxfp4.asm`, `k_quant_mxfp4_active.asm`) must clamp and round consistently with the checkpoint's OCP MXFP4 scale convention.
 
 ### `OPT-GEMM-04`: Two-Stage Screened LM Head with Exact Top-K Rescore
-- **Target Archs:** `gfx1201`, `gfx1250`
+- **Target Archs:** `gfx1201`, `gfx1250`, `gfx1151`
 - **Mechanism & Repo Files:**
   - Replaces a full-precision scan over 200K–262K vocabulary rows with a cheap low-precision screen (`2-bit` Lloyd-Max on `gfx1201`, `FP8` on `gfx1250`) to select the top-K candidate vocabulary indices per token, followed by an exact full-precision rescore (`Q4_0` / `EXL3 K=8` on `gfx1201`, `BF16` on `gfx1250`) over only those candidates before final argmax.
   - Implementations: `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_screen_2bit_b8_wmma.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_screen_2bit_b16_wmma.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_pick_top4x64.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_verify_exl3_k8_b8.asm`, `arch/gfx1201/engines/qwen4-exl3/kernels/k_head_verify_q4_0_b8.asm`, `arch/gfx1250/engines/muse_spark/kernels/k_lmhead_screen_rescore_argmax.asm`, `arch/gfx1250/engines/muse_spark/serving/kernels/k_cb_lmhead_screen_rescore_argmax.asm`.
+  - `gfx1151` (`-DLMH_SCREEN`, `arch/gfx1151/engines/qwen4ctx/gen_lmh.py`, load-time build `arch/gfx1201/engines/qwen4/lmh_screen.inc`): the MTP **draft** head only (first 64K rows). The screen is derived from the engine's own `Q4_0` rows (each nibble to its nearest of 4 levels, `3.5 * d` as an `E5M2` byte; 576 B per row instead of 1,152), the candidates are the rows reaching the 64th largest per-128-row screen maximum, and `k_lmh_pick` rescores them with the exact `Q4_0` arithmetic and tie order. Draft heads `3 x 0.44 -> 3 x 0.19 ms` per step. The verify head stays the full `Q4_0` head: sound bounds on the 2-bit screen error (per-row Cauchy-Schwarz, per-block C-S, L1) run ~68x the actual error and certified 0 of 1,541 decode-time head evaluations, so a screened verify head cannot be proven exact; drafts only propose tokens, so screening them cannot change greedy output.
 - **Why It Works (Hardware Physics):**
   - Decode LM-head projections are strictly memory-bandwidth-bound across massive vocabulary tables. Screening cuts weight bytes transferred by `2x–8x` while rescoring a tiny candidate set (`K_cand <= 32..256`) preserves **100% exact top-1 greedy parity** across the entire vocabulary.
   - On `SPX (8 XCC)` TP4 deployments (where each rank holds twice as many vocabulary rows as TP8), the absolute memory-traffic savings double.
@@ -81,7 +82,7 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
   - Pre-rotating and quantizing activations once per projection removes redundant per-tile Hadamard transforms from the GEMM inner loop.
   - Hardware `iu8` WMMA delivers higher throughput than FP16/F32 SIMT dequantization while QTIP trellis packing compresses weights to ~4 bits per weight with minimal KL divergence.
 - **Pitfalls / Regime Boundaries:**
-  - `gfx1151` (RDNA3.5) uses a different WMMA register layout than `gfx1201` (RDNA4), so `gfx1201` WMMA kernels cannot be mechanically translated without a hand rewrite (`arch/gfx1151/shim/isa/isa-map.tsv`).
+  - `gfx1151` (RDNA3.5) uses a different WMMA register layout than `gfx1201` (RDNA4), so `gfx1201` WMMA kernels cannot be mechanically translated without a hand rewrite (`arch/gfx1151/translate/isa-map.tsv`).
 
 ### `OPT-GEMM-06`: Zero-LDS 2-Row Vectorized BF16/FP8/MXFP4 GEMV & Fused Epilogues
 - **Target Archs:** `gfx1250`, `gfx950`, `gfx1201`
@@ -455,7 +456,7 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 - **Mechanism & Repo Files:**
   - Issues raw Linux `open`/`ioctl`/`mmap` syscalls directly to `/dev/kfd` and writes PM4 (`gfx1201`, `gfx1151`) or AQL (`gfx950`, `gfx1250`) packets directly into user-space ring buffers, linked with `ld -static -nostdlib` (verified by `! readelf -lW <bin> | grep -q INTERP` and `GNU_STACK RW`).
   - On `gfx1201`, also cold-boots the GPU from bare-metal UEFI without an OS (`baremetal/efi/`, `baremetal/drivers/amd_gfx12/`).
-  - Implementations: `arch/gfx1201/runtime/kfd.asm`, `arch/gfx1151/shim/host/kfd.asm`, `arch/gfx950/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd_mgpu.asm`.
+  - Implementations: `arch/gfx1201/runtime/kfd.asm`, `arch/gfx1151/runtime/kfd.asm`, `arch/gfx950/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd.asm`, `arch/gfx1250/runtime/kfd_mgpu.asm`.
 - **Why It Works (Hardware Physics):**
   - Removes the entire ROCr/HIP/PyTorch runtime stack, cutting binary size to ~50 KB, eliminating dynamic-loader and driver-layer dispatch jitter, and giving cycle-exact control over cache scopes, barriers, and doorbell timing.
 - **Pitfalls / Regime Boundaries:**
@@ -533,11 +534,11 @@ Every technique is cataloged with a stable **Technique ID**, **Target Archs**, *
 ### `OPT-TOOL-03`: Deterministic Source-to-Source `gfx1201 -> gfx1151` ISA Translation
 - **Target Archs:** `gfx1151`
 - **Mechanism & Repo Files:**
-  - Assembles unchanged `gfx1201` NASM kernels to words, lifts them with `llvm-objdump` (enforcing byte-for-byte re-assembly parity), rewrites architectural deltas via a cited rule table (`arch/gfx1151/shim/isa/isa-map.tsv`, `arch/gfx1151/shim/isa/plasm_isa.py`), re-assembles for `gfx1151`, and rebuilds the `gfx11` kernel descriptor (`arch/gfx1151/shim/isa/build_kernels.sh`).
+  - Assembles unchanged `gfx1201` NASM kernels to words, lifts them with `llvm-objdump` (enforcing byte-for-byte re-assembly parity), rewrites architectural deltas via a cited rule table (`arch/gfx1151/translate/isa-map.tsv`, `arch/gfx1151/translate/plasm_isa.py`), re-assembles for `gfx1151`, and rebuilds the `gfx11` kernel descriptor (`arch/gfx1151/translate/build_kernels.sh`).
 - **Why It Works (Hardware Physics):**
   - Lets `gfx1151` (RDNA3.5) reuse dozens of tuned `gfx1201` Wave32 kernels automatically without maintaining a forked assembly tree, reserving hand-written `gfx1151` assembly (`arch/gfx1151/engines/qwen4ctx/`) strictly for long-context QSA and `gfx11` `iu8` WMMA prefill kernels.
 - **Pitfalls / Regime Boundaries:**
-  - Kernels using `gfx12`-only instructions (`wmma_fp8`, `cvt_fp8`, or `gfx12` WMMA register layouts) cannot be auto-translated and are marked unsupported in `arch/gfx1151/shim/isa/isa-map.tsv`.
+  - Kernels using `gfx12`-only instructions (`wmma_fp8`, `cvt_fp8`, or `gfx12` WMMA register layouts) cannot be auto-translated and are marked unsupported in `arch/gfx1151/translate/isa-map.tsv`.
 
 ### `OPT-TOOL-04`: Explicit CDNA4 Hardware Hazard Macros & `ktest` / `PLL` Verification Discipline
 - **Target Archs:** `gfx950`, `gfx1201`

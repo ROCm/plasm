@@ -12,19 +12,20 @@
 #            Needs the model: MODELS holds qwen4-35b-a3b/ (passed to the engine as PLASM_MODEL_DIR).
 #   all      cpu, harness, gemm, engine in that order; prints one PASS/FAIL line per stage at the end.
 # Env: KBIN (Plasm's translated k_*.bin, default $WORK/isa/bin), LLVM (/opt/rocm/llvm/bin),
-#      NASM (nasm), WORK (default shim/build), W (default $WORK/prefill-tests), MODELS (default models/), PF_C (512).
+#      NASM (nasm), WORK (default arch/gfx1151/build), W (default $WORK/prefill-tests), MODELS (default models/), PF_C (512).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PORT="$(cd "$HERE/../../../.." && pwd)"
 STAGE="${1:-harness}"
-WORK="${WORK:-$PORT/arch/gfx1151/shim/build}"
+WORK="${WORK:-$PORT/arch/gfx1151/build}"
 W="${W:-$WORK/prefill-tests}"
 KBIN="${KBIN:-$WORK/isa/bin}"
 LLVM="${LLVM:-/opt/rocm/llvm/bin}"
 NASM="${NASM:-nasm}"
 export PLASM_MODEL_DIR="${MODELS:-$PORT/models}"
 PF_C="${PF_C:-512}"
-LOCK=/tmp/qwen4-gpu.lock
+LOCK="${GPU_LOCK:-/tmp/qwen4-gpu.lock}"
+. "$HERE/gpu_run.sh"   # gpu_run: GPU lock, timeout, queue-start retry; exit-code convention
 CC="${CC:-$(command -v cc || command -v gcc || echo "$LLVM/clang")}"
 mkdir -p "$W"
 # C checkers: built here, or prebuilt static elsewhere (gcc -static ... -lm) and copied to $W/bin/ when
@@ -56,32 +57,34 @@ harness)
   for k in k_delta128 k_conv4_silu k_ple_conv_add k_ple_gate k_gqa_gate_fast k_gemv_f32; do
     cp "$KBIN/$k.bin" "$H/build/"
   done
-  cp "$PORT/arch/gfx1151/shim/host/kfd_consts.inc" "$W/kfd_consts.inc"
+  cp "$PORT/arch/gfx1151/runtime/kfd_consts.inc" "$W/kfd_consts.inc"
   cd "$H"
-  "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I"$W/" -f elf64 "$PORT/arch/gfx1151/shim/host/kfd.asm" -o kfd.o
+  "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I"$W/" -f elf64 "$PORT/arch/gfx1151/runtime/kfd.asm" -o kfd.o
   "$NASM" -Wall -Werror -w-reloc-rel -w-reloc-abs -I"$H/" -I"$W/" -f elf64 "$HERE/pf_gpu_test.asm" -o pf_gpu_test.o
   ld -static -nostdlib -z noexecstack -o pf_gpu_test pf_gpu_test.o kfd.o
   cbuild pf_gpu_check
   "$W/pf_gpu_check" gen "$W/run"
-  flock -w 600 "$LOCK" timeout -k 5 120 ./pf_gpu_test "$W/run"
+  GPU_LOCK="$LOCK" gpu_run 120 ./pf_gpu_test "$W/run" || { rc=$?; echo "pf_gpu_test rc=$rc ($(gpu_rc_text $rc))"; exit 1; }
   "$W/pf_gpu_check" verify "$W/run"
   ;;
 gemm)
   G="$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm"
   LLVM="$LLVM" bash "$G/build_pf.sh" | tail -1
-  "$NASM" -w-reloc-rel -w-reloc-abs -f elf64 -I "$PORT/arch/gfx1151/shim/host/" "$PORT/arch/gfx1151/shim/host/kfd.asm" -o "$G/build/kfd.o"
+  "$NASM" -w-reloc-rel -w-reloc-abs -f elf64 -I "$PORT/arch/gfx1151/runtime/" "$PORT/arch/gfx1151/runtime/kfd.asm" -o "$G/build/kfd.o"
   "$CC" -O2 -no-pie -I "$G/build/src" -I "$G/tests" "$G/tests/pf_gpu.c" "$G/tests/pf_ref.c" "$G/build/kfd.o" -lm -o "$G/build/pf_gpu"
-  flock -w 600 "$LOCK" timeout -k 10 900 "$G/build/pf_gpu" "$G/build/bin" --plant
+  GPU_LOCK="$LOCK" gpu_run 900 "$G/build/pf_gpu" "$G/build/bin" --plant || { rc=$?; echo "pf_gpu rc=$rc ($(gpu_rc_text $rc))"; exit 1; }
   ;;
 engine)
   OUT="$W/pf-build" LLVM="$LLVM" "$PORT/arch/gfx1151/engines/qwen4ctx/build_prefill.sh" >/dev/null
+  LLVM="$LLVM" bash "$PORT/arch/gfx1151/engines/qwen4ctx/build_q4gemv.sh" | tail -1
+  LLVM="$LLVM" bash "$PORT/arch/gfx1151/engines/qwen4ctx/gemv/build_gemv.sh" | tail -1
   LLVM="$LLVM" bash "$PORT/arch/gfx1151/engines/qwen4ctx/pf_gemm/build_pf.sh" | tail -1
   for cfg in tok pf gemv; do
     pf=1; gemv=0
     [ $cfg = tok ] && pf=0
     [ $cfg = gemv ] && gemv=1
     flock -w 600 "$LOCK" env B="$W/b-$cfg" NASM="$NASM" KBIN="$KBIN" PF_KBIN="$W/pf-build" \
-      PRINT_IDS=1 PF=$pf PF_GEMV=$gemv PF_C="$PF_C" bash "$PORT/arch/gfx1151/shim/engines/build_qwen4.sh" | tail -1
+      PRINT_IDS=1 PF=$pf PF_GEMV=$gemv PF_C="$PF_C" bash "$PORT/arch/gfx1151/tools/build_qwen4.sh" | tail -1
   done
   bad=0
   LONG=$(python3 -I -c "print(' '.join(['Unified memory lets the CPU and the GPU of an APU share one pool of DRAM, so a model loaded once is visible to both without copies.']*40) + ' Summarize the text above in one sentence.')")

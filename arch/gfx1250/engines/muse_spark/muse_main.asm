@@ -58,6 +58,7 @@ extern kfd_mgpu_ib_end
 extern kfd_mgpu_enqueue_ib
 extern kfd_mgpu_enqueue_ib_all_split
 extern kfd_mgpu_fini
+extern g_vram_contig
 
 extern st_load_model_dir
 extern st_set_ep_remap
@@ -72,6 +73,10 @@ extern g_st_stats_loaded
 extern g_st_stats_skipped
 extern g_st_vram_bytes
 extern g_st_vram_per_gpu
+extern g_st_ep_ring_ready
+extern g_st_ep_ring_layers
+extern g_st_ep_ring_layer_mask
+extern muse_cb_set_ep_ring_state
 
 extern df_init
 extern df_draft_b8
@@ -84,7 +89,9 @@ extern df_get_lm_sc
 extern df_get_fp8_quant_kern
 extern df_get_fp8_gemm_kern
 extern g_df_dry_run
-extern muse_serve_loop
+extern muse_serve_loop, sv_synth_env, sv_step_trace_env
+extern cb_set_trace_buf, cb_vram_contig_cfg, cb_fast_radix_cfg, sched_fast_radix
+extern cb_swa_radix_commit_first_cfg, sched_swa_radix_commit_first, sched_swa_trim_keep
 
 ; --- Constants ---
 %define SYS_fstat               5
@@ -335,7 +342,9 @@ m_coll_32wg_on:     db 'MUSE-SPARK-KFD: 32-WG single-kernel fused collectives EN
 m_gu_highbw_on:     db 'MUSE-SPARK-KFD: MoE Gate+Up High-BW (38 KiB LDS, 8 WGs/CU) ENABLED',10,0
 m_pipe_on:          db 'MUSE-SPARK-KFD: bar=0 Atomic-Flag Pipelines (MoE #10->#11 + Dense->Lamport) ENABLED',10,0
 m_moe_mega_on:      db 'MUSE-SPARK-KFD: Single-Kernel Persistent MoE gu+dn Mega-Kernel (288 WGs, 38 KiB LDS) ENABLED',10,0
-m_dense_mega_on:    db 'MUSE-SPARK-KFD: Single-Kernel Dense+Lamport Mega-Kernels (#5+#6 AR, #13+#14 AG) ENABLED',10,0
+m_dense_mega_on:    db 'MUSE-SPARK-KFD: Fused output projection and attention reduction (#5+#6 AR) ENABLED',10,0
+m_ep_remap_err:     db 'MUSE-SPARK-KFD FATAL --ep-remap requires exactly 8 GPUs',10,0
+m_ep_remap_arg_err: db 'MUSE-SPARK-KFD FATAL --ep-remap requires a map file path',10,0
 m_ep_remap_on:      db 'MUSE-SPARK-KFD: Profile-Guided EP8 Expert Remap (62x256) ENABLED',10,0
 m_prefill_pfx:      db 'MUSE-SPARK-KFD: prefilling prompt_len=',0
 m_prefill_sfx:      db ' tokens...',10,0
@@ -345,6 +354,7 @@ m_prefill_tgt_err:  db 'MUSE-SPARK-KFD FATAL: prefill muse_forward_token failed 
 m_prefill_df_err:   db 'MUSE-SPARK-KFD FATAL: prefill df_draft_b8 failed at pos=',0
 m_df_init_ok:       db 'MUSE-SPARK-DFLASH2: drafter initialized (B=8 speculative decode)',10,0
 m_df_init_err:      db 'MUSE-SPARK-DFLASH2 FATAL: df_init failed err=0x',0
+m_df_init_wait_hold: db 'MUSE-SPARK-DFLASH2 FATAL: GPU wait failed during init; holding process idle without teardown.',10,0
 m_df_done:          db 'MUSE-SPARK-DFLASH2: steps=',0
 m_df_tokens:        db ' tokens=',0
 m_df_al:            db ' avg_AL=',0
@@ -354,6 +364,7 @@ m_df_tps_sfx:       db ' tok/s',0
 m_df_brk_draft:     db ' (draft=',0
 m_df_brk_ver:       db ' ms, verify=',0
 m_df_brk_end:       db ' ms)',10,0
+m_sv_drain_ok:      db 'PLASM-SERVE-816B: drain complete',10,0
 m_df_err_draft:     db 'MUSE-SPARK-DFLASH2 ERR: df_draft_b8 failed ret=',0
 m_df_err_fwd:       db 'MUSE-SPARK-DFLASH2 ERR: muse_forward_b8 failed ret=',0
 m_neg:              db '-',0
@@ -687,7 +698,7 @@ g_use_coll_32wg:       resd 1                                        ; 1 if --co
 g_use_gu_highbw:       resd 1                                        ; 2=static HighBW (default), 1=persist (--gu-highbw), 0=N128
 g_use_pipe:            resd 1                                        ; 1 if --pipe enabled (bar=0 atomic-flag pipelines)
 g_use_moe_mega:        resd 1                                        ; 1 if --moe-mega enabled (single-kernel gu+dn!)
-g_use_dense_mega:      resd 1                                        ; 1 if --dense-mega enabled (#5+#6, #13+#14 mega!)
+g_use_dense_mega:      resd 1                                        ; 1 if --dense-mega enabled (fuses #5 and #6)
 g_dense_mega_gen:      resd 1                                        ; monotonic step_gen for --dense-mega (0 PCIe BAR writes!)
 g_b8_ib_dm_cnt:        resd MUSE_IB_SLOTS                            ; count of dense-mega target_cnt patches per IB slot
 g_b8_ib_dm_ptrs:       resq (MUSE_IB_SLOTS * 1024)                   ; pointers to target_cnt dwords in WB GTT kernargs
@@ -760,6 +771,59 @@ muse_print_str:
     mov rsi,rbx
     mov eax,SYS_write
     syscall
+    pop rbx
+    ret
+
+muse_print_stderr:
+    push rbx
+    mov rbx,rdi
+    xor edx,edx
+.len:
+    cmp byte [rbx + rdx],0
+    je .wr
+    inc rdx
+    jmp .len
+.wr:
+    mov edi,2                   ; stderr
+    mov rsi,rbx
+    mov eax,SYS_write
+    syscall
+    pop rbx
+    ret
+
+; muse_handle_df_init_ret(rdi = signed 64-bit return from df_init) -> eax:
+;   0 = ok (rdi >= 0)
+;   1 = ordinary init error (logged; kfd_mgpu_fini called if not dry-run)
+;   2 = GPU wait timeout (contextual stderr logged; NO fini -> caller holds idle)
+global muse_handle_df_init_ret
+muse_handle_df_init_ret:
+    push rbx                    ; keep SysV 16-byte rsp alignment for all nested calls
+    test rdi,rdi
+    jns .ok
+    cmp rdi,KFD_ERR_WAIT_TIMEOUT
+    je .wait_hold
+    mov rbx,rdi
+    lea rdi,[m_df_init_err]
+    call muse_print_str
+    mov rdi,rbx
+    call muse_print_hex64
+    lea rdi,[m_nl]
+    call muse_print_str
+    cmp dword [g_st_dry_run],0
+    jne .err_done
+    call kfd_mgpu_fini
+.err_done:
+    mov eax,1
+    pop rbx
+    ret
+.wait_hold:
+    lea rdi,[m_df_init_wait_hold]
+    call muse_print_stderr
+    mov eax,2
+    pop rbx
+    ret
+.ok:
+    xor eax,eax
     pop rbx
     ret
 
@@ -7384,9 +7448,7 @@ muse_forward_b8:
     mov edi,r14d
     call m_dispatch_lamport_moe_finalize_all
 
-    ; If --dense-mega enabled, #13 post_exp is fused directly into #14 k_postexp_lamport_ag_mega_b8!
-    cmp dword [g_use_dense_mega],0
-    jne .b8_post_exp_ag
+    ; Both post-FFN tails consume the split-K partials, including with --dense-mega.
     xor ebx,ebx
 .b8_post_exp_g:
     cmp ebx,[g_n_gpus]
@@ -7824,11 +7886,735 @@ muse_forward_b8:
     ret
 
 ; ============================================================================
+%ifdef CB_H1
+section .rodata
+extern sched_h1, sched_mixed_cap, sched_align64
+extern sched_pd_interval, sched_pd_burst
+align64_key: db 'PLASM_ALIGN64='
+align64_len equ $ - align64_key
+h1_key: db 'PLASM_H1='
+h1_len equ $ - h1_key
+mixed_key: db 'PLASM_MIXED_CAP='
+mixed_len equ $ - mixed_key
+pdint_key: db 'PLASM_PD_INTERVAL='
+pdint_len equ $ - pdint_key
+pdburst_key: db 'PLASM_PD_BURST='
+pdburst_len equ $ - pdburst_key
+%endif
+%ifdef CB_H1
+section .text
+; All three knobs are independent. Reject duplicate keys and malformed values.
+h1_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [h1_key]
+    mov ecx, h1_len
+    repe cmpsb
+    jne .cap
+    bts r9d, 0
+    jc .bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 1
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [sched_h1], eax
+    jmp .next
+.cap:
+    mov rdi, [r8-8]
+    lea rsi, [align64_key]
+    mov ecx, align64_len
+    repe cmpsb
+    jne .mixed
+    bts r9d, 2
+    jc .bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 1
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [sched_align64], eax
+    jmp .next
+.mixed:
+    mov rdi, [r8-8]
+    lea rsi, [mixed_key]
+    mov ecx, mixed_len
+    repe cmpsb
+    jne .pdint
+    bts r9d, 1
+    jc .bad
+    xor eax, eax
+.digit:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    imul eax, 10
+    add eax, edx
+    jz .bad
+    cmp eax, 4096
+    ja .bad
+    inc rdi
+    cmp byte [rdi], 0
+    jne .digit
+    cmp eax, 256
+    je .set
+    cmp eax, 512
+    je .set
+    cmp eax, 1024
+    je .set
+    cmp eax, 2048
+    je .set
+    cmp eax, 4096
+    jne .bad
+.set:
+    mov [sched_mixed_cap], eax
+    jmp .next
+.pdint:
+    ; v22: PLASM_PD_INTERVAL=N (0..100000): while requests decode, N decode-only steps follow each prefill burst
+    mov rdi, [r8-8]
+    lea rsi, [pdint_key]
+    mov ecx, pdint_len
+    repe cmpsb
+    jne .pdburst
+    bts r9d, 4
+    jc .bad
+    call .pd_u32
+    cmp eax, 100000
+    ja .bad
+    mov [sched_pd_interval], eax
+    jmp .next
+.pdburst:
+    ; v22: PLASM_PD_BURST=K (1..64): steps that may carry prefill before the next decode-only interval
+    mov rdi, [r8-8]
+    lea rsi, [pdburst_key]
+    mov ecx, pdburst_len
+    repe cmpsb
+    jne .next
+    bts r9d, 5
+    jc .bad
+    call .pd_u32
+    test eax, eax
+    jz .bad
+    cmp eax, 64
+    ja .bad
+    mov [sched_pd_burst], eax
+    jmp .next
+; .pd_u32: rdi -> decimal string; eax = value; exits via .bad on empty, non-digit, leading zero, or > 7 digits
+.pd_u32:
+    xor eax, eax
+    xor ecx, ecx
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .pd_bad
+    cmp edx, '0'
+    jne .pd_lp
+    cmp byte [rdi+1], 0
+    jne .pd_bad
+.pd_lp:
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .pd_done
+    sub edx, '0'
+    cmp edx, 9
+    ja .pd_bad
+    imul eax, eax, 10
+    add eax, edx
+    inc ecx
+    cmp ecx, 7
+    ja .pd_bad
+    inc rdi
+    jmp .pd_lp
+.pd_done:
+    ret
+.pd_bad:
+    add rsp, 8                  ; drop the return address, then fail
+    jmp .bad
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+%ifdef CB_S7
+section .rodata
+s7_key: db 'PLASM_S7='
+s7_len equ $-s7_key
+section .data
+global cb_s7_mode
+cb_s7_mode: dd 0
+section .text
+s7_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [s7_key]
+    mov ecx, s7_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 2
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [cb_s7_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+section .rodata
+rx_key: db 'PLASM_FAST_RADIX='
+rx_len equ $-rx_key
+section .text
+rx_env:
+    mov dword [sched_fast_radix], 1 ; v9 default ON (0=off, 1=on)
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [rx_key]
+    mov ecx, rx_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 1
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [sched_fast_radix], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+
+section .rodata
+swa_rcf_key: db 'PLASM_SWA_RADIX_COMMIT_FIRST='
+swa_rcf_len equ $-swa_rcf_key
+swa_tk_key:  db 'PLASM_SWA_TRIM_KEEP='
+swa_tk_len   equ $-swa_tk_key
+section .text
+swa_radix_commit_first_env:
+    mov dword [sched_swa_radix_commit_first], 0 ; opt-in default OFF (0=legacy, 1=commit-before-evict)
+    mov dword [sched_swa_trim_keep], 192        ; default 192 pages (128 window + 64 margin; 0=off, 128..65536)
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [swa_rcf_key]
+    mov ecx, swa_rcf_len
+    repe cmpsb
+    jne .chk_tk
+    bts r9d, 0
+    jc .bad
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 1
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [sched_swa_radix_commit_first], eax
+    jmp .next
+.chk_tk:
+    mov rdi, [r8-8]
+    lea rsi, [swa_tk_key]
+    mov ecx, swa_tk_len
+    repe cmpsb
+    jne .next
+    bts r9d, 1
+    jc .bad
+    ; Parse strict decimal u32: 0 (disabled) or 128..65536
+    xor eax, eax
+    xor ecx, ecx
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .bad
+    cmp edx, '0'
+    jne .tk_lp
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov dword [sched_swa_trim_keep], 0
+    jmp .next
+.tk_lp:
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .tk_done
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    inc ecx
+    cmp ecx, 7
+    ja .bad
+    imul eax, eax, 10
+    add eax, edx
+    inc rdi
+    jmp .tk_lp
+.tk_done:
+    cmp eax, 128
+    jb .bad
+    cmp eax, 65536
+    ja .bad
+    mov [sched_swa_trim_keep], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+
+
+%ifdef CB_S3
+section .data
+align 4
+global cb_s3_mode
+cb_s3_mode: dd 0
+s3_key: db 'PLASM_S3='
+s3_len equ $-s3_key
+section .text
+s3_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [s3_key]
+    mov ecx, s3_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 2
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [cb_s3_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+
+%ifdef CB_S4
+section .rodata
+s4_key: db 'PLASM_S4='
+s4_len equ $-s4_key
+section .data
+global cb_s4_mode
+cb_s4_mode: dd 0
+section .text
+s4_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [s4_key]
+    mov ecx, s4_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 2
+    ja .bad
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov [cb_s4_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+
+%ifdef CB_D3
+section .rodata
+d3_key: db 'PLASM_D3='
+d3_len equ $-d3_key
+section .data
+global cb_d3_mode
+cb_d3_mode: dd 0
+section .text
+d3_env:
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [d3_key]
+    mov ecx, d3_len
+    repe cmpsb
+    jne .next
+    test r9d, r9d
+    jnz .bad
+    inc r9d
+    movzx eax, byte [rdi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .bad
+    cmp byte [rdi+1], 0
+    je .save
+    cmp eax, 1
+    jne .bad
+    movzx eax, byte [rdi+1]
+    sub eax, '0'
+    cmp eax, 5
+    ja .bad
+    cmp byte [rdi+2], 0
+    jne .bad
+    add eax, 10
+.save:
+    mov [cb_d3_mode], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+%ifdef MS_SPX_TP4
+; ============================================================================
+; split_knobs_env - Parse PLASM_DF_SPLITS and PLASM_SWA_SPLITS from envp
+; ============================================================================
+section .rodata
+df_sp_key:  db 'PLASM_DF_SPLITS='
+df_sp_len   equ $-df_sp_key
+swa_sp_key: db 'PLASM_SWA_SPLITS='
+swa_sp_len  equ $-swa_sp_key
+section .data
+align 4
+global cb_df_splits, cb_swa_splits
+cb_df_splits:  dd 0
+cb_swa_splits: dd 0
+section .text
+global split_knobs_env
+split_knobs_env:
+    mov dword [cb_df_splits], 0
+    mov dword [cb_swa_splits], 0
+    mov r8, rdi
+    xor r9d, r9d                ; bit0=df_splits, bit1=swa_splits
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [df_sp_key]
+    mov ecx, df_sp_len
+    repe cmpsb
+    jne .chk_swa
+    bts r9d, 0
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_df
+    cmp eax, 8
+    je .set_df
+    cmp eax, 16
+    je .set_df
+    cmp eax, 32
+    jne .bad
+.set_df:
+    mov [cb_df_splits], eax
+    jmp .next
+.chk_swa:
+    mov rdi, [r8-8]
+    lea rsi, [swa_sp_key]
+    mov ecx, swa_sp_len
+    repe cmpsb
+    jne .next
+    bts r9d, 1
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_swa
+    cmp eax, 16
+    je .set_swa
+    cmp eax, 22
+    je .set_swa
+    cmp eax, 32
+    je .set_swa
+    cmp eax, 33
+    jne .bad
+.set_swa:
+    mov [cb_swa_splits], eax
+    jmp .next
+.parse_u32:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .p_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    xor eax, eax
+    ret
+.p_nonzero:
+    xor eax, eax
+.p_loop:
+    imul eax, 10
+    add eax, edx
+    cmp eax, 4096
+    ja .bad
+    inc rdi
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .p_ret
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    jmp .p_loop
+.p_ret:
+    ret
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+%ifdef CB_DECODE_KNOBS
+section .rodata
+dn_ex4_key: db 'PLASM_DN_EX4='
+dn_ex4_len  equ $-dn_ex4_key
+section .data
+global cb_dn_wgs
+cb_dn_wgs:     dd 0
+section .text
+decode_knobs_env:
+    mov r8, rdi
+    xor r9d, r9d                ; bit0=dn_ex4
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [dn_ex4_key]
+    mov ecx, dn_ex4_len
+    repe cmpsb
+    jne .next
+    bts r9d, 0
+    jc .bad
+    call .parse_u32
+    test eax, eax
+    jz .set_dn
+    cmp eax, 1
+    jne .dn_lit
+    mov eax, 2560
+    jmp .set_dn
+.dn_lit:
+    cmp eax, 1280
+    je .set_dn
+    cmp eax, 1536
+    je .set_dn
+    cmp eax, 2560
+    jne .bad
+.set_dn:
+    mov [cb_dn_wgs], eax
+    jmp .next
+.parse_u32:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .p_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    xor eax, eax
+    ret
+.p_nonzero:
+    xor eax, eax
+.p_loop:
+    imul eax, 10
+    add eax, edx
+    cmp eax, 4096
+    ja .bad
+    inc rdi
+    movzx edx, byte [rdi]
+    test edx, edx
+    jz .p_ret
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    jmp .p_loop
+.p_ret:
+    ret
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+%endif
+
+
+; ============================================================================
+; maxrun_env - Parse PLASM_MAX_RUN=0..64 from envp (exit 64 on malformed/dup)
+; ============================================================================
+extern sched_max_run
+section .rodata
+maxrun_key: db 'PLASM_MAX_RUN='
+maxrun_len  equ $ - maxrun_key
+section .text
+global maxrun_env
+maxrun_env:
+    mov dword [sched_max_run], 0
+    mov r8, rdi
+    xor r9d, r9d
+.next:
+    mov rdi, [r8]
+    add r8, 8
+    test rdi, rdi
+    jz .ok
+    lea rsi, [maxrun_key]
+    mov ecx, maxrun_len
+    repe cmpsb
+    jne .next
+    bts r9d, 0
+    jc .bad
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    test edx, edx
+    jnz .mr_nonzero
+    cmp byte [rdi+1], 0
+    jne .bad
+    mov dword [sched_max_run], 0
+    jmp .next
+.mr_nonzero:
+    xor eax, eax
+.mr_digit:
+    movzx edx, byte [rdi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+    imul eax, 10
+    add eax, edx
+    cmp eax, 64
+    ja .bad
+    inc rdi
+    cmp byte [rdi], 0
+    jne .mr_digit
+    mov [sched_max_run], eax
+    jmp .next
+.bad:
+    mov edi, 64
+    mov eax, SYS_exit
+    syscall
+.ok:
+    ret
+
+; ============================================================================
 ; _start - Static ELF64 Entry Point
 ; ============================================================================
+%ifdef CB_META_VRAM
+extern cb_meta_env
+%endif
+
 _start:
     mov rbx,[rsp]               ; argc
     lea r12,[rsp + 8]           ; argv
+    lea rdi,[rsp + rbx*8 + 16]
+    call sv_synth_env
+    lea rdi,[rsp + rbx*8 + 16]
+    call sv_step_trace_env
+    mov rdi,rax
+    call cb_set_trace_buf
+    lea rdi,[rsp + rbx*8 + 16]
+    call rx_env
+    lea rdi,[rsp + rbx*8 + 16]
+    call swa_radix_commit_first_env
+%ifdef CB_S7
+    lea rdi, [rsp + rbx*8 + 16]
+    call s7_env
+%endif
+%ifdef CB_S3
+    lea rdi, [rsp + rbx*8 + 16]
+    call s3_env
+%endif
+%ifdef CB_S4
+    lea rdi, [rsp + rbx*8 + 16]
+    call s4_env
+%endif
+%ifdef CB_D3
+    lea rdi, [rsp + rbx*8 + 16]
+    call d3_env
+%endif
+%ifdef CB_H1
+    lea rdi, [rsp + rbx*8 + 16]
+    call h1_env
+%endif
+    lea rdi, [rsp + rbx*8 + 16]
+    call maxrun_env
+%ifdef MS_SPX_TP4
+    lea rdi, [rsp + rbx*8 + 16]
+    call split_knobs_env
+%endif
+%ifdef CB_META_VRAM
+    lea rdi,[rsp + rbx*8 + 16]  ; envp
+    call cb_meta_env
+%endif
+%ifdef CB_DECODE_KNOBS
+    lea rdi, [rsp + rbx*8 + 16]
+    call decode_knobs_env
+%endif
 
     lea rdi,[m_banner]
     call muse_print_str
@@ -8061,7 +8847,7 @@ _start:
     jz .chk_draft_len_flag
     inc r13
     cmp r13,rbx
-    jae .args_done
+    jae .missing_ep_remap_arg
     mov rax,[r12 + r13*8]
     mov [g_ep_remap_path],rax
     jmp .arg_next
@@ -8148,7 +8934,24 @@ _start:
     mov eax,SYS_exit
     syscall
 
+.missing_ep_remap_arg:
+    lea rdi,[m_ep_remap_arg_err]
+    jmp .ep_remap_error
+
 .init_kfd:
+    ; The loader and router encode an EP8 owner and a 5-bit local expert.
+    ; Check after parsing so a positional GPU count can follow the option.
+    cmp qword [g_ep_remap_path],0
+    je .ep_remap_ok
+    cmp dword [g_n_gpus],8
+    je .ep_remap_ok
+    lea rdi,[m_ep_remap_err]
+.ep_remap_error:
+    call muse_print_str
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+.ep_remap_ok:
     ; Compute derived TP/EP shard sizes
     mov eax,MS_N_EXPERT
     xor edx,edx
@@ -8195,6 +8998,12 @@ _start:
     syscall
 
 .kfd_ok:
+    mov eax,[g_vram_contig]
+    mov [cb_vram_contig_cfg],eax
+    mov eax,[sched_fast_radix]
+    mov [cb_fast_radix_cfg],eax
+    mov eax,[sched_swa_radix_commit_first]
+    mov [cb_swa_radix_commit_first_cfg],eax
     lea rdi,[m_init_ok]
     call muse_print_str
     mov edi,[g_n_gpus]
@@ -8385,6 +9194,12 @@ _start:
     mov edi,[g_n_gpus]
     call st_print_stats
 
+    ; Propagate v19 EP Ring-1 loader readiness to serving batch engine (before muse_cb_init)
+    mov edi,[g_st_ep_ring_ready]
+    mov esi,[g_st_ep_ring_layers]
+    mov rdx,[g_st_ep_ring_layer_mask]
+    call muse_cb_set_ep_ring_state
+
     ; Verify global & L0/L1/L61 layer weight pointers
     call m_verify_loaded_weights
     test eax,eax
@@ -8432,19 +9247,12 @@ _start:
     mov rdx,[g_kern_dir]
     mov rcx,[g_df_kern_dir]
     call df_init
-    test rax,rax
-    jns .df_init_ok
-    push rax
-    lea rdi,[m_df_init_err]
-    call muse_print_str
-    pop rdi
-    call muse_print_hex64
-    lea rdi,[m_nl]
-    call muse_print_str
-    cmp dword [g_st_dry_run],0
-    jne .df_err_exit
-    call kfd_mgpu_fini
-.df_err_exit:
+    mov rdi,rax
+    call muse_handle_df_init_ret
+    test eax,eax
+    jz .df_init_ok
+    cmp eax,2
+    je .serve_fault_hold
     mov edi,5
     mov eax,SYS_exit
     syscall
@@ -8455,11 +9263,41 @@ _start:
 
 .chk_smoke_max:
     ; --serve <port> -> enter live 816B OpenAI HTTP/SSE serving loop
+    ; Return codes: 0=clean drain, 1=init error (no GPU work pending), 2=GPU wait failed (hold idle)
     cmp dword [g_serve_port],0
     je .chk_smoke_max_orig
     mov edi,[g_serve_port]
     call muse_serve_loop
-    jmp .shutdown
+    test eax,eax
+    jz .serve_drain_ok
+    cmp eax,1
+    je .serve_init_err
+    ; Status 2 (GPU wait/sync failure): do NOT call kfd_mgpu_fini; hold idle for user inspection.
+.serve_fault_hold:
+    sub rsp,16
+.sfh_lp:
+    mov qword [rsp + 0],1           ; tv_sec = 1
+    mov qword [rsp + 8],0           ; tv_nsec = 0
+    mov rdi,rsp
+    xor esi,esi
+    mov eax,35                      ; SYS_nanosleep
+    syscall
+    jmp .sfh_lp
+.serve_init_err:
+    cmp dword [g_st_dry_run],0
+    jne .serve_exit_err
+    call kfd_mgpu_fini
+.serve_exit_err:
+    mov edi,1
+    mov eax,SYS_exit
+    syscall
+.serve_drain_ok:
+    cmp dword [g_st_dry_run],0
+    jne .exit_ok
+    call kfd_mgpu_fini
+    lea rdi,[m_sv_drain_ok]
+    call muse_print_str
+    jmp .exit_ok
 .chk_smoke_max_orig:
     ; max_tokens == 0 (or --load-only / --dry-run) -> clean smoke-test exit
     cmp dword [g_max_tokens],0
@@ -8582,6 +9420,8 @@ _start:
     call muse_print_str
     jmp .shutdown
 .prefill_df_fail:
+    cmp rax,KFD_ERR_WAIT_TIMEOUT
+    je .df_wait_hold
     lea rdi,[m_prefill_df_err]
     call muse_print_str
     mov edi,r12d
@@ -8589,6 +9429,10 @@ _start:
     lea rdi,[m_nl]
     call muse_print_str
     jmp .shutdown
+.df_wait_hold:
+    lea rdi,[m_df_init_wait_hold]
+    call muse_print_stderr
+    jmp .serve_fault_hold
 
 .prefill_done:
     ; Print first generated token tok[0] = last_pred (produced by prompt prefill)
@@ -8799,6 +9643,8 @@ _start:
     pop rax
     test rax,rax
     jns .df_draft_ok
+    cmp rax,KFD_ERR_WAIT_TIMEOUT
+    je .df_wait_hold
     neg rax
     push rax
     lea rdi,[m_df_err_draft]

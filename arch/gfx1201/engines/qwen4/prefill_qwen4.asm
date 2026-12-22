@@ -50,7 +50,7 @@ default rel
 %if PGF(QSA_IN,X) != 0 || PGF(QSA_IN,C) != 8 || PGF(QSA_IN,W0) != 0x10 || PGF(QSA_IN,Y2) != 0x38
 %error "pf_abi.inc dense kernarg layout changed"
 %endif
-%if PGF(GDN_IN,Y1) != 0x28 || PGF(BF16_PLE,Y1) != 0x28 || PGF(BF16_INDEXER,Y1) != 0x28 || PGF(SHEXP_GU,W1) != 0x20
+%if PGF(BF16_PLE,Y1) != 0x28 || PGF(BF16_INDEXER,Y1) != 0x28 || PGF(SHEXP_GU,W1) != 0x20
 %error "pf_abi.inc dense kernarg layout changed"
 %endif
 %endif
@@ -88,6 +88,10 @@ extern g_ple_cur
 %ifdef PF_QSA
 extern g_ctx
 %endif
+extern g_df_enabled
+extern g_pf_df_taps
+extern g_samp_active
+extern df_absorb_from
 
 global qwen4_prefill_chunk
 
@@ -95,24 +99,30 @@ section .rodata
 pf_m_fail:      db 'QWEN4-PREFILL FAIL code=0x',0
 pf_m_nl:        db 10,0
 
+%ifndef KBIN_DIR
+%define KBIN_DIR build
+%endif
+%defstr KBIN_DIR_S KBIN_DIR
+
 %macro PF_INCBIN 2
+%strcat %%p KBIN_DIR_S, "/", %2
 align 256
 %1:
-    incbin %2
+    incbin %%p
 %1_end:
 %endmacro
-PF_INCBIN pfb_gdn_scan,   "build/pf_gdn_scan.bin"
-PF_INCBIN pfb_conv_c,     "build/pf_conv_c.bin"
-PF_INCBIN pfb_ple_gate,   "build/pf_misc_ple_gate.bin"
-PF_INCBIN pfb_ple_conv,   "build/pf_misc_ple_conv.bin"
-PF_INCBIN pfb_attn_dense, "build/pf_misc_attn_dense.bin"
-PF_INCBIN pfb_rowdot,     "build/pf_misc_rowdot.bin"
-PF_INCBIN pfb_mtp_pack,   "build/pf_misc_mtp_pack.bin"
-PF_INCBIN pfb_rowcopy,    "build/pf_misc_rowcopy.bin"
+PF_INCBIN pfb_gdn_scan,   "pf_gdn_scan.bin"
+PF_INCBIN pfb_conv_c,     "pf_conv_c.bin"
+PF_INCBIN pfb_ple_gate,   "pf_misc_ple_gate.bin"
+PF_INCBIN pfb_ple_conv,   "pf_misc_ple_conv.bin"
+PF_INCBIN pfb_attn_dense, "pf_misc_attn_dense.bin"
+PF_INCBIN pfb_rowdot,     "pf_misc_rowdot.bin"
+PF_INCBIN pfb_mtp_pack,   "pf_misc_mtp_pack.bin"
+PF_INCBIN pfb_rowcopy,    "pf_misc_rowcopy.bin"
 %ifndef PF_GEMV_FALLBACK
 %defstr PF_C_STR PF_C
 %macro PF_INCBIN_PG 2               ; label, kernel name without _c<PF_C>
-  %strcat %%f "build/", %2, "_c", PF_C_STR, ".bin"
+  %strcat %%f %2, "_c", PF_C_STR, ".bin"
   PF_INCBIN %1, %%f
 %endmacro
 PF_INCBIN_PG pfb_g_gdn_in,    "pf_gemm_gdn_in"
@@ -131,11 +141,12 @@ PF_INCBIN_PG pfb_g_gu_q5k,    "pf_gemm_moe_gu_q5k"
 PF_INCBIN_PG pfb_g_gu_iq4xs,  "pf_gemm_moe_gu_iq4xs"
 PF_INCBIN_PG pfb_g_dn_q5k,    "pf_gemm_moe_dn_q5k"
 PF_INCBIN_PG pfb_g_dn_q6k,    "pf_gemm_moe_dn_q6k"
-PF_INCBIN pfb_g_combine, "build/pf_gemm_moe_combine.bin"
+PF_INCBIN pfb_g_combine, "pf_gemm_moe_combine.bin"
 PF_INCBIN_PG pfb_g_mtp_eh,    "pf_gemm_mtp_eh"
 PF_INCBIN_PG pfb_g_mtp_hc_dn, "pf_gemm_mtp_hc_dn"
 PF_INCBIN_PG pfb_g_mtp_hc_up, "pf_gemm_mtp_hc_up"
 PF_INCBIN_PG pfb_g_mtp_qsa_in,"pf_gemm_mtp_qsa_in"
+PF_INCBIN_PG pfb_g_gdn_ba,    "pf_gemm_gdn_ba"
 %endif
 ; blob table in PFK_* order: {start, end}; a fallback build has no pf_gemm entries (end = start = 0)
 align 8
@@ -151,7 +162,7 @@ pf_blob_tab:
     dq pfb_g_gu_q4k, pfb_g_gu_q4k_end, pfb_g_gu_q5k, pfb_g_gu_q5k_end, pfb_g_gu_iq4xs, pfb_g_gu_iq4xs_end
     dq pfb_g_dn_q5k, pfb_g_dn_q5k_end, pfb_g_dn_q6k, pfb_g_dn_q6k_end, pfb_g_combine, pfb_g_combine_end
     dq pfb_g_mtp_eh, pfb_g_mtp_eh_end, pfb_g_mtp_hc_dn, pfb_g_mtp_hc_dn_end, pfb_g_mtp_hc_up, pfb_g_mtp_hc_up_end
-    dq pfb_g_mtp_qsa_in, pfb_g_mtp_qsa_in_end
+    dq pfb_g_mtp_qsa_in, pfb_g_mtp_qsa_in_end, pfb_g_gdn_ba, pfb_g_gdn_ba_end
 %else
     times (2 * (PF_NKERN - 8)) dq 0
 %endif
@@ -173,6 +184,7 @@ pf_pos0:        resd 1
 pf_nprompt:     resd 1
 pf_m:           resd 1          ; MTP rows this chunk
 pf_final:       resd 1          ; 1 if this chunk ends the prompt
+pf_df_active:   resd 1          ; 1 if DFlash2 taps & absorb needed for this chunk
 ; pf_dense arguments
 pfg_y:          resq 1
 pfg_w:          resq 1
@@ -740,27 +752,58 @@ pf_qsa_groups:
     mov rbx,[g_state]                       ; ACT_QSA_* scratch
     mov rbp,[pf_bo]
     mov r12d,r12d
-    xor r10d,r10d                           ; first row of the group
+    ; c. k_qsa_iprep over ALL r12d rows -> ACT_QSA_IQ[0..r12d-1] + IK + IP.
+    ; When (pos0 & 3) == 0 (always true for PF_C=512 prefill chunks), every 4-cell pooled block lies
+    ; within one 8-row WG's LDS, so ONE multi-WG launch (ceil(r12d/8) WGs) processes all rows at once!
+    test r13d,3
+    jnz .iprep_seq
+    call pf_maybe_sync
+    PF_KA r9
+    lea rdx,[rbp+PFA_IQK]
+    mov [r9+KA_IP_IQK],rdx
+    lea rdx,[rbx+ACT_QSA_IQ]
+    mov [r9+KA_IP_IQ_OUT],rdx
+    mov rdx,CTX_IK_OFF
+    add rdx,r14
+    mov [r9+KA_IP_IK],rdx
+    mov rdx,CTX_IP_OFF
+    add rdx,r14
+    mov [r9+KA_IP_IP],rdx
+    mov rdx,[r15+Q4Layer.idx_q_norm]
+    mov [r9+KA_IP_Q_NORM],rdx
+    mov rdx,[r15+Q4Layer.idx_k_norm]
+    mov [r9+KA_IP_K_NORM],rdx
+    mov [r9+KA_IP_POS0],r13d
+    mov [r9+KA_IP_NROWS],r12d
+    lea edx,[r12d+7]
+    shr edx,3
+    shl edx,8                               ; ceil(r12d / 8) * 256 threads
+    ENQM KSLOT_QSA_IPREP, 256, 4096, 1
+    jmp .iprep_done
+.iprep_seq:
+    ; Fallback when pos0 is not 4-aligned: sequential 8-row WGs so cross-WG IK->IP sees prior IK
+    xor r10d,r10d
     mov [rsp+8],r10d
-.grp:
+.iprep_seq_lp:
     mov r10d,[rsp+8]
     mov eax,r12d
     sub eax,r10d
-    jbe .done
-    mov ecx,QSA_B_MAX
+    jbe .iprep_done
+    mov ecx,8
     cmp eax,ecx
     cmova eax,ecx
-    mov [rsp+12],eax                        ; nr
+    mov [rsp+12],eax
     call pf_maybe_sync
     mov r10d,[rsp+8]
-    lea r11d,[r13d+r10d]                    ; p = pos0 + first row
-    ; c. k_qsa_iprep (barrier: the previous group's scores read ACT_QSA_IQ and the IP it wrote)
+    lea r11d,[r13d+r10d]
     PF_KA r9
     mov eax,r10d
     imul eax,eax,PFS_IQK
     lea rdx,[rbp+PFA_IQK+rax]
     mov [r9+KA_IP_IQK],rdx
-    lea rdx,[rbx+ACT_QSA_IQ]
+    mov eax,r10d
+    shl eax,11                              ; * ACT_QSA_IQ_STRIDE (2048)
+    lea rdx,[rbx+ACT_QSA_IQ+rax]
     mov [r9+KA_IP_IQ_OUT],rdx
     mov rdx,CTX_IK_OFF
     add rdx,r14
@@ -777,20 +820,42 @@ pf_qsa_groups:
     mov [r9+KA_IP_NROWS],eax
     mov edx,256
     ENQM KSLOT_QSA_IPREP, 256, 4096, 1
+    mov eax,[rsp+12]
+    add [rsp+8],eax
+    jmp .iprep_seq_lp
+.iprep_done:
     cmp dword [rsp],0
-    je .next
+    je .done
+    xor r10d,r10d                           ; first row of the group (steps of QSA_B_MAX = 64)
+    mov [rsp+8],r10d
+.grp:
+    mov r10d,[rsp+8]
+    mov eax,r12d
+    sub eax,r10d
+    jbe .run_attn_pf
+    mov ecx,QSA_B_MAX
+    cmp eax,ecx
+    cmova eax,ecx
+    mov [rsp+12],eax                        ; nr
+    call pf_maybe_sync
     mov r10d,[rsp+8]
     lea r11d,[r13d+r10d]
     mov eax,[rsp+12]
     lea eax,[r11d+eax]
     shr eax,2                               ; nv_max
     cmp eax,QSA_DENSE_NV
-    jbe .dense
-    ; d. scores + top-k (some row of the group is sparse)
+%ifdef PF_QSA_SPLITK
+    jbe .splitk_attn
+%else
+    jbe .next
+%endif
+    ; d. scores + top-k (some row of the group is sparse) -> write sel into ACT_QSA_SEL[r10..r10+nr-1]
     push rax
     PF_KA r9
     pop rax
-    lea rdx,[rbx+ACT_QSA_IQ]
+    mov ecx,[rsp+8]
+    shl ecx,11                              ; r10 * ACT_QSA_IQ_STRIDE (2048)
+    lea rdx,[rbx+ACT_QSA_IQ+rcx]
     mov [r9+KA_SC_IQ],rdx
     mov rdx,CTX_IP_OFF
     add rdx,r14
@@ -812,7 +877,9 @@ pf_qsa_groups:
     mov rdx,CTX_SCORES_OFF
     add rdx,[g_ctx]
     mov [r9+KA_TK_SCORES],rdx
-    lea rdx,[rbx+ACT_QSA_SEL]
+    mov eax,r10d
+    shl eax,12                              ; r10 * QSA_SEL_STRIDE (4096)
+    lea rdx,[rbx+ACT_QSA_SEL+rax]
     mov [r9+KA_TK_SEL],rdx
     mov [r9+KA_TK_POS0],r11d
     mov ecx,[rsp+12]
@@ -822,14 +889,16 @@ pf_qsa_groups:
     mov [r9+KA_TK_NCOLS],eax
     mov edx,ecx
     shl edx,10
-    ENQM KSLOT_QSA_TOPK, 1024, 40960, 1
-.dense:
-    ; e. gathered split-K attention, f. combine -> PFA_ATTN_OUT rows of the group
+    ENQM KSLOT_QSA_TOPK, 1024, 17920, 1
+%ifdef PF_QSA_SPLITK
+.splitk_attn:
+    ; Row-major split-K gathered attention + combine per 64-row group (optimal on gfx1151 APU GTT/4KB pages:
+    ; keeps both interleaved KV heads g=0,1 of 1..2 adjacent rows hot together in L2/MALL without TLB thrashing).
     mov r10d,[rsp+8]
     lea r11d,[r13d+r10d]
     PF_KA r9
     mov eax,r10d
-    shl eax,14                              ; * PFS_ATTN_Q
+    shl eax,14                              ; r10 * PFS_ATTN_Q (16384)
     lea rdx,[rbp+PFA_ATTN_Q+rax]
     mov [r9+KA_AT_Q],rdx
     mov rdx,CTX_K_OFF
@@ -838,7 +907,9 @@ pf_qsa_groups:
     mov rdx,CTX_V_OFF
     add rdx,r14
     mov [r9+KA_AT_V_CACHE],rdx
-    lea rdx,[rbx+ACT_QSA_SEL]
+    mov eax,r10d
+    shl eax,12                              ; r10 * QSA_SEL_STRIDE (4096)
+    lea rdx,[rbx+ACT_QSA_SEL+rax]
     mov [r9+KA_AT_SEL],rdx
     lea rdx,[rbx+ACT_QSA_PART_O]
     mov [r9+KA_AT_PART_O],rdx
@@ -855,7 +926,7 @@ pf_qsa_groups:
     lea r11d,[r13d+r10d]
     PF_KA r9
     mov eax,r10d
-    shl eax,14                              ; * PFS_ATTN_OUT (= PFS_ATTN_GATE)
+    shl eax,14                              ; r10 * PFS_ATTN_OUT (= PFS_ATTN_GATE)
     lea rdx,[rbp+PFA_ATTN_OUT+rax]
     mov [r9+KA_CB_OUT],rdx
     lea rdx,[rbp+PFA_ATTN_GATE+rax]
@@ -869,10 +940,38 @@ pf_qsa_groups:
     mov [r9+KA_CB_NROWS],ecx
     imul edx,ecx,(16*32)
     ENQM KSLOT_QSA_COMBINE, 32, 0, 1
+%endif
 .next:
     mov eax,[rsp+12]
     add [rsp+8],eax
     jmp .grp
+.run_attn_pf:
+%ifndef PF_QSA_SPLITK
+    ; ONE non-split-K KV-head-major launch for ALL r12d rows -> PFA_ATTN_OUT directly!
+    ; Eliminates 2.77 GB/chunk part_o writes/reads + k_qsa_combine, keeps 33.5 MB KV head MALL-resident on R9700!
+    PF_KA r9
+    lea rdx,[rbp+PFA_ATTN_OUT]
+    mov [r9+KA_APF_OUT],rdx
+    lea rdx,[rbp+PFA_ATTN_Q]
+    mov [r9+KA_APF_Q],rdx
+    mov rdx,CTX_K_OFF
+    add rdx,r14
+    mov [r9+KA_APF_K_CACHE],rdx
+    mov rdx,CTX_V_OFF
+    add rdx,r14
+    mov [r9+KA_APF_V_CACHE],rdx
+    lea rdx,[rbp+PFA_ATTN_GATE]
+    mov [r9+KA_APF_GATE],rdx
+    lea rdx,[rbx+ACT_QSA_SEL]
+    mov [r9+KA_APF_SEL],rdx
+    mov [r9+KA_APF_POS0],r13d
+    mov [r9+KA_APF_NROWS],r12d
+    mov dword [r9+KA_APF_SCALE],Q4_ATTN_SCALE_F32
+    mov dword [r9+KA_APF_SCALE+4],0
+    mov edx,r12d
+    shl edx,9                               ; r12d * 2 * 256
+    ENQM KSLOT_QSA_ATTN_PF, 256, 0, 1
+%endif
 .done:
     add rsp,16
     pop r15
@@ -890,28 +989,15 @@ pf_qsa_groups:
 ; parallel with the Q/K/V GEMVs (r15 = layer, r12d rows)
 pf_qsa_index_gemv:
 %ifndef PF_GEMV_FALLBACK
-    ; pf_gemm bf16 indexer: q [rows][512] and k [rows][128], packed into the [rows][640] IQK rows
+    ; pf_gemm bf16 indexer writes directly into [rows][640] PFA_IQK (ldy = 2560 B; q at +0, k at +2048)
     mov rcx,[r15+Q4Layer.idx_qk]
     add rcx,(512 * Q4_N_EMBD * 2)           ; BF16 rows 512..639 = index_k_proj
     lea r8,[rbx+PFA_CUR]
-    lea r10,[rbx+PFA_IQ_Q]
-    lea r11,[rbx+PFA_IQ_K]
+    lea r10,[rbx+PFA_IQK]
+    lea r11,[rbx+PFA_IQK+2048]
     PGSET r8, [r15+Q4Layer.idx_qk], r10, rcx, r11
     PGGO PFK_G_INDEXER, BF16_INDEXER, 0     ; parallel with the q/k/v GEMM
-    lea rdi,[rbx+PFA_IQK]
-    lea rsi,[rbx+PFA_IQ_Q]
-    mov edx,PFS_IQK
-    mov ecx,PFS_IQ_Q
-    mov r8d,(PFS_IQ_Q / 16)
-    mov r10d,1
-    call pf_rowcopy
-    lea rdi,[rbx+PFA_IQK+2048]
-    lea rsi,[rbx+PFA_IQ_K]
-    mov edx,PFS_IQK
-    mov ecx,PFS_IQ_K
-    mov r8d,(PFS_IQ_K / 16)
-    xor r10d,r10d
-    jmp pf_rowcopy
+    ret
 %endif
     lea rax,[rbx+PFA_IQK]
     mov [pfg_y],rax
@@ -959,8 +1045,10 @@ pf_pg_dense:
     mov r9d,r8d
     xor r8d,r8d                             ; LDS from the descriptor
     jmp pf_enq
+%endif
 
 ; pf_rowcopy(rdi = dst, rsi = src, edx = dst_stride, ecx = src_stride, r8d = n16, r10d = barrier), rows r12d
+; (also in PF_GEMV_FALLBACK builds: the DFlash2 tap capture of qwen4_prefill_chunk uses it)
 pf_rowcopy:
     PF_KA r9
     mov [r9+0x00],rdi
@@ -976,6 +1064,7 @@ pf_rowcopy:
     mov r9d,r10d
     jmp pf_enq
 
+%ifndef PF_GEMV_FALLBACK
 ; pf_gemm MoE kernel entry by GGML type: eax = type, ecx = 0 gate/up, 1 down -> edi = PFK entry
 pf_pg_moe_kernel:
     test ecx,ecx
@@ -1032,6 +1121,20 @@ pf_hc_mix:
     mov [r9+0x20],rdx
     GRID_ROWS (4*256)
     ENQM KSLOT_HC_NORM, 256, 1024, 1
+    jmp pf_hc_mix_body
+
+; pf_hc_mix_after_norm(rsi = down_w, rdx = up_w, ecx = wtype): PFA_XN + PFA_XN_Q8 already computed by KSLOT_HC_COMB_NORM!
+pf_hc_mix_after_norm:
+    push rbx
+    push r13
+    push r14
+    push r15
+    mov rbx,[pf_bo]
+    mov r13,rsi
+    mov r14,rdx
+    mov r15d,ecx
+    call pf_maybe_sync
+pf_hc_mix_body:
     ; down + inject (260 x 8192)
 %ifdef PF_GEMV_FALLBACK
     lea rax,[rbx+PFA_LO_INJ]
@@ -1048,8 +1151,8 @@ pf_hc_mix:
     mov dword [pfg_bar],1
     call pf_dense
 %else
-    ; pf_gemm hc_dn writes [rows][260]; Plasm's scale-silu and combine read 2048-byte LO_INJ rows
-    lea rcx,[rbx+PFA_LO_PACK]
+    ; pf_gemm hc_dn writes directly into [rows][260] with ldy = 2048 B (PFA_LO_INJ)
+    lea rcx,[rbx+PFA_LO_INJ]
     lea rdx,[rbx+PFA_XN_Q8]
     PGSET rdx, r13, rcx
     cmp r15d,PF_WT_Q8_0
@@ -1059,13 +1162,6 @@ pf_hc_mix:
 .dn_mtp:
     PGGO PFK_G_MTP_HC_DN, MTP_HC_DN, 1
 .dn_done:
-    lea rdi,[rbx+PFA_LO_INJ]
-    lea rsi,[rbx+PFA_LO_PACK]
-    mov edx,PFS_LO_INJ
-    mov ecx,PFS_LO_PACK
-    mov r8d,(PFS_LO_PACK / 16)
-    mov r10d,1
-    call pf_rowcopy
 %endif
     PF_KA r9
     lea rdx,[rbx+PFA_LO_Q8]
@@ -1159,6 +1255,34 @@ pf_hc_mix:
     ENQM KSLOT_HC_COMBINE, 256, 0, 1
 %endmacro
 
+; Fused HC combine + next RMSNorm + Q8_1 (1-barrier k_hc_comb_norm, kills 78x 16 MB roundtrips!)
+%macro HC_COMB_NORM 3                   ; block_out offset, with_shexp, next_norm_w operand
+    PF_KA r9
+    lea rdx,[rbx+PFA_RES_HC]
+    mov [r9+0x00],rdx
+    lea rdx,[rbx+(%1)]
+    mov [r9+0x08],rdx
+    lea rdx,[rbx+PFA_LO_INJ+1024]
+    mov [r9+0x10],rdx
+  %if %2
+    lea rdx,[rbx+PFA_SHEXP_OUT]
+    mov [r9+0x18],rdx
+    lea rdx,[rbx+PFA_SHEXP_GATE]
+    mov [r9+0x20],rdx
+  %else
+    mov qword [r9+0x18],0
+    mov qword [r9+0x20],0
+  %endif
+    mov rdx,%3
+    mov [r9+0x28],rdx
+    lea rdx,[rbx+PFA_XN]
+    mov [r9+0x30],rdx
+    lea rdx,[rbx+PFA_XN_Q8]
+    mov [r9+0x38],rdx
+    GRID_ROWS (4*256)
+    ENQM KSLOT_HC_COMB_NORM, 256, 1024, 1
+%endmacro
+
 ; ============================================================================
 ; qwen4_prefill_chunk(rdi = &tok_hist[0], esi = n, edx = pos0, ecx = n_prompt) -> eax
 ; ============================================================================
@@ -1199,6 +1323,20 @@ qwen4_prefill_chunk:
     mov eax,r12d
     sub eax,ecx
     mov [pf_m],eax
+    ; DFlash2 tail window: capture 5 trunk taps if g_df_enabled && pos0 + n > max(0, n_prompt - 2048)
+    mov dword [pf_df_active],0
+    cmp dword [g_df_enabled],0
+    je .df_chk_done
+    mov eax,[pf_nprompt]
+    sub eax,2048
+    jns .df_wstart_ok
+    xor eax,eax
+.df_wstart_ok:
+    lea ecx,[r13d+r12d]
+    cmp ecx,eax
+    jbe .df_chk_done
+    mov dword [pf_df_active],1
+.df_chk_done:
 
     ; 1. Host rows: embeddings (n rows + the next token for the MTP), PLE n-gram lookups
     xor r14d,r14d
@@ -1256,7 +1394,42 @@ qwen4_prefill_chunk:
     mov rsi,[r15+Q4Layer.hc_attn_down_inject]
     mov rdx,[r15+Q4Layer.hc_attn_up]
     mov ecx,PF_WT_Q8_0
+    cmp r14d,2
+    jae .pre_attn_fused
     call pf_hc_mix
+    jmp .pre_attn_done
+.pre_attn_fused:
+    call pf_hc_mix_after_norm
+.pre_attn_done:
+    ; DFlash2 trunk tap capture at layers 20, 24, 28, 32, 36 (last <= 2048 prompt tokens only!)
+    cmp dword [pf_df_active],0
+    je .no_df_tap
+    mov eax,r14d
+    sub eax,20
+    cmp eax,16
+    ja .no_df_tap
+    test eax,3
+    jnz .no_df_tap
+    shr eax,2                               ; col = 0..4
+    shl rax,13                              ; col * 8192
+    mov rdi,[g_pf_df_taps]
+    add rdi,rax
+    push rdi
+    lea rsi,[rbx+PFA_CUR]
+    mov edx,40960
+    mov ecx,8192
+    mov r8d,256                             ; first 4096 B (dims 0..1023; pf_rowcopy max n16 = 256)
+    mov r10d,1
+    call pf_rowcopy
+    pop rdi
+    add rdi,4096
+    lea rsi,[rbx+PFA_CUR+4096]
+    mov edx,40960
+    mov ecx,8192
+    mov r8d,256                             ; second 4096 B (dims 1024..2047) in parallel!
+    xor r10d,r10d
+    call pf_rowcopy
+.no_df_tap:
     call pf_maybe_sync
     cmp dword [r15+Q4Layer.is_full_attn],0
     jne .full_attn
@@ -1266,12 +1439,15 @@ qwen4_prefill_chunk:
     DENSE PFA_QKVZ, [r15+Q4Layer.attn_q], PFA_CUR_Q8, 12288, Q4_N_EMBD, PFS_QKVZ, PFS_CUR_Q8, PF_WT_Q4_0, 1
     DENSE PFA_BA, [r15+Q4Layer.attn_k], PFA_CUR_Q8, 64, Q4_N_EMBD, PFS_BA, PFS_CUR_Q8, PF_WT_Q8_0, 0
 %else
-    ; one launch: QKVZ (Q4_0 12288) and beta/alpha (Q8_0 64) on the same Q8_1 rows
+    ; Split Q4_0 QKVZ (30,208 B LDS -> 2 WG/CU on R9700) + Q8_0 BA (28,160 B LDS) in parallel!
     lea r8,[rbx+PFA_CUR_Q8]
     lea r10,[rbx+PFA_QKVZ]
-    lea r11,[rbx+PFA_BA]
-    PGSET r8, [r15+Q4Layer.attn_q], r10, [r15+Q4Layer.attn_k], r11
+    PGSET r8, [r15+Q4Layer.attn_q], r10
     PGGO PFK_G_GDN_IN, GDN_IN, 1
+    lea r8,[rbx+PFA_CUR_Q8]
+    lea r10,[rbx+PFA_BA]
+    PGSET r8, [r15+Q4Layer.attn_k], r10
+    PGGO PFK_G_GDN_BA, GDN_BA, 0
 %endif
     ; conv1d (k=4) + SiLU over the rows, then the conv-state carry
     mov eax,[r15+Q4Layer.state_idx]
@@ -1325,8 +1501,18 @@ qwen4_prefill_chunk:
     mov rdx,[r15+Q4Layer.ssm_norm]
     mov [r9+0x38],rdx
     mov [r9+0x40],r12d
-    mov edx,(32*128)
-    ENQP PFK_GDN_SCAN, 128, PF_GDN_LDS, 0  ; parallel with the conv-state copy (mode 0 done)
+    push r9
+    mov edx,(64*64)
+    ENQP PFK_GDN_SCAN, 64, PF_GDN_LDS, 0    ; 64 WGs fill all 64 CUs, LDS 20,736 B; parallel with conv-state copy
+    ; Epilogue: RMSNorm + ssm_norm * sigmoid(z) -> Q8_1 (reuses exact same kernarg!)
+    pop rsi
+    mov rdi,[g_code_vram]
+    add rdi,KSLOT_GDN_NORM_GATE_Q8
+    GRID_ROWS (32*32)
+    mov ecx,32
+    xor r8d,r8d
+    mov r9d,1
+    call pf_enq
 %ifdef PF_GEMV_FALLBACK
     DENSE PFA_BLOCK_OUT, [r15+Q4Layer.attn_out], PFA_MIX_Q8, Q4_N_EMBD, Q4_SSM_VAL_DIM, PFS_BLOCK_OUT, PFS_MIX_Q8, PF_WT_Q4_0, 1
 %else
@@ -1366,12 +1552,11 @@ qwen4_prefill_chunk:
 %endif
 
 .after_mixer:
-    HC_COMBINE PFA_BLOCK_OUT, 0
-    mov rdi,[r15+Q4Layer.hc_ffn_norm]
+    HC_COMB_NORM PFA_BLOCK_OUT, 0, [r15+Q4Layer.hc_ffn_norm]
     mov rsi,[r15+Q4Layer.hc_ffn_down_inject]
     mov rdx,[r15+Q4Layer.hc_ffn_up]
     mov ecx,PF_WT_Q8_0
-    call pf_hc_mix
+    call pf_hc_mix_after_norm
     call pf_ffn_block
 
     add r15,Q4Layer_size
@@ -1409,8 +1594,16 @@ qwen4_prefill_chunk:
 %endrep
 .no_copy:
     ; 5. blk.40 MTP KV for the rows that have a next token
+    ;    Skipped when DFlash2 is active and MTP cannot run (non-CB, or single-slot CB MAX_SLOTS==1).
     cmp dword [pf_m],0
     je .no_mtp
+%ifndef SERVE_CB
+    cmp dword [g_df_enabled],0
+    jne .no_mtp
+%elif Q4_MAX_SLOTS == 1
+    cmp dword [g_df_enabled],0
+    jne .no_mtp
+%endif
     call pf_mtp_block
 .no_mtp:
     ; 6. Last chunk: output HC mix + LM head + argmax for the last token (main.asm B=1 tail)
@@ -1420,11 +1613,42 @@ qwen4_prefill_chunk:
     call pf_lm_tail
 .sync:
     call pf_sync
-    xor eax,eax
+    xor r15d,r15d
     cmp dword [pf_final],0
-    je .ret
+    je .no_argmax
     mov rax,[g_arena]
-    mov eax,[rax+KSLOT_HOST_ARGMAX]
+    mov r15d,[rax+KSLOT_HOST_ARGMAX]
+.no_argmax:
+    ; 7. DFlash2 absorb: project & store captured trunk taps for tail window [max(0, n_prompt-2048) .. pos0+n-1]
+    cmp dword [pf_df_active],0
+    je .ret_r15
+    mov eax,[pf_nprompt]
+    sub eax,2048
+    jns .abs_ws_ok
+    xor eax,eax
+.abs_ws_ok:
+    sub eax,r13d                            ; start offset t in chunk
+    jns .abs_t_ok
+    xor eax,eax
+.abs_t_ok:
+    mov r14d,eax                            ; r14d = t (0 .. r12d-1)
+.abs_lp:
+    cmp r14d,r12d
+    jae .ret_r15
+    mov esi,r12d
+    sub esi,r14d
+    cmp esi,8
+    jbe .abs_cnt_ok
+    mov esi,8
+.abs_cnt_ok:
+    lea edi,[r13d+r14d]                     ; pos0 + t
+    imul rdx,r14,40960
+    add rdx,[g_pf_df_taps]                  ; taps VA for row t
+    add r14d,esi
+    call df_absorb_from
+    jmp .abs_lp
+.ret_r15:
+    mov eax,r15d
 .ret:
     pop r15
     pop r14
@@ -1494,14 +1718,26 @@ pf_qk_rope:
 ; pf_ple_block: layer-1 PLE / Engram over the rows (main.asm qwen4_forward_token, il == 1)
 ; ----------------------------------------------------------------------------
 pf_ple_block:
+    ; Stage host PLE rows from uncached GTT (pf_host) into VRAM (PFA_QKVZ, dead at layer 1 entry)
+    ; once so the 2,560-WG BF16 PLE GEMM reads L2-cached VRAM instead of 160x uncached PCIe GTT!
+    PF_KA r9
+    lea rdx,[rbx+PFA_QKVZ]
+    mov [r9+0x00],rdx
+    mov rdx,[pf_host]
+    add rdx,PFH_PLE
+    mov [r9+0x08],rdx
+    mov eax,r12d
+    shl eax,11                              ; r12d * Q4_N_EMBD dwords
+    mov [r9+0x10],eax
+    GRID_ROWS (Q4_N_EMBD / 4)
+    ENQM KSLOT_COPY_F32, 256, 0, 1
 %ifdef PF_GEMV_FALLBACK
     ; key = W_key (BF16 8192 x 2048) @ ple rows, val = W_val (BF16 2048 x 2048) @ ple rows
     lea rax,[rbx+PFA_PLE_KEY]
     mov [pfg_y],rax
     mov rax,[g_ple_key]
     mov [pfg_w],rax
-    mov rax,[pf_host]
-    add rax,PFH_PLE
+    lea rax,[rbx+PFA_QKVZ]
     mov [pfg_x],rax
     mov dword [pfg_m],Q4_HC_DIM
     mov dword [pfg_k],Q4_N_EMBD
@@ -1515,8 +1751,7 @@ pf_ple_block:
     mov [pfg_y],rax
     mov rax,[g_ple_val]
     mov [pfg_w],rax
-    mov rax,[pf_host]
-    add rax,PFH_PLE
+    lea rax,[rbx+PFA_QKVZ]
     mov [pfg_x],rax
     mov dword [pfg_m],Q4_N_EMBD
     mov dword [pfg_k],Q4_N_EMBD
@@ -1527,9 +1762,8 @@ pf_ple_block:
     mov dword [pfg_bar],0
     call pf_dense
 %else
-    ; key (BF16 8192 x 2048) and val (BF16 2048 x 2048) in one launch on the f32 PLE rows
-    mov r8,[pf_host]
-    add r8,PFH_PLE
+    ; key (BF16 8192 x 2048) and val (BF16 2048 x 2048) in one launch on the VRAM-staged f32 PLE rows
+    lea r8,[rbx+PFA_QKVZ]
     lea r10,[rbx+PFA_PLE_KEY]
     lea r11,[rbx+PFA_PLE_VAL]
     PGSET r8, [g_ple_key], r10, [g_ple_val], r11
@@ -1763,6 +1997,13 @@ pf_ffn_block:
     GRID_ROWS PFK_PF_GEMM_MOE_COMBINE_BLOCK
     ENQP PFK_G_COMBINE, PFK_PF_GEMM_MOE_COMBINE_BLOCK, 0, 1
 %endif
+    test r14d,r14d
+    jz .ffn_plain_comb
+    cmp r14d,(Q4_N_LAYER - 1)
+    je .ffn_plain_comb
+    HC_COMB_NORM PFA_MOE_OUT, 1, [r15 + Q4Layer_size + Q4Layer.hc_attn_norm]
+    ret
+.ffn_plain_comb:
     HC_COMBINE PFA_MOE_OUT, 1
     ret
 %ifndef PF_GEMV_FALLBACK
@@ -1988,6 +2229,24 @@ pf_lm_tail:
     mov dword [r9+0x1C],Q4_N_EMBD
     mov edx,(Q4_N_VOCAB*8)
     ENQM KSLOT_GEMV_Q4_0, 32, 0, 1
+%ifdef QSA_CTX
+    cmp dword [g_samp_active],0
+    je .lm_greedy
+    mov rax,[g_arena]
+    PF_KA r9
+    lea rdx,[rbx+ACT_LOGITS]
+    mov [r9+0x00],rdx
+    lea rdx,[rax+HOST_SAMP_BUF]
+    mov [r9+0x08],rdx
+    mov dword [r9+0x10],Q4_N_VOCAB
+    mov dword [r9+0x14],1
+    mov qword [r9+0x18],0
+    mov edx,1024
+    ENQM KSLOT_QSA_SAMP_TOPK, 1024, 17920, 1
+    pop rbx
+    ret
+.lm_greedy:
+%endif
     PF_KA r9
     lea rdx,[rbx+ACT_ARGMAX_VAL]
     mov [r9+0x00],rdx

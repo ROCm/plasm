@@ -31,7 +31,7 @@
 bits 64
 %include "gfx1250_strict.inc"
 
-GFX1250_KERNEL_DESC 256, 96, 1600, 28, 0, 0x80
+GFX1250_KERNEL_DESC 256, 96, 1600, 40, 0, 0x80
 times (256 - 64) db 0
 
     R4_S_MOV_B32         2, S_TTMP9                 ; s2 = head h (0..63)
@@ -163,28 +163,37 @@ times (256 - 64) db 0
     R4_S_WAIT_DSCNT      0
     R4_S_BARRIER
 
-    ; --- Recurrent Pass 1: kv_mem[v] = sum_{k=0..127} (S[k,v] * g_exp[k]) * k_n[k] ---
+    ; --- Recurrent Pass 1 (4x unrolled): kv_mem[v] = sum_{k=0..127} (S[k,v] * g_exp[k]) * k_n[k] ---
     R4_S_MOV_B32         38, 6                      ; save S base lo
     R4_S_MOV_B32         39, 7                      ; save S base hi
     R4_S_MOV_B32         40, R_IMM(0)               ; k = 0
     R4_S_MOV_B32_LIT     41, 128
-    R4_S_MOV_B32_LIT     42, 512                    ; S row stride = 128 * 4 B
+    R4_S_MOV_B32_LIT     42, 2048                   ; 4 S rows = 4 * 512 B
     R4_V_MOV_B32_E32     15, R_IMM(0)               ; v15 = kv_mem = 0.0f
 
 .p1_lp:
     R4_S_LSHL_B32        43, 40, R_IMM(2)           ; s43 = k * 4
     R4_V_MOV_B32_E32     16, 43
-    R4_GLOBAL_LOAD_B32   17, 2, 6, 0                ; v17 = S[k, v]
-    R4_DS_LOAD_B32       18, 16, 1024               ; v18 = g_exp[k]
-    R4_DS_LOAD_B32       19, 16, 512                ; v19 = k_n[k]
+    R4_GLOBAL_LOAD_B32   17, 2, 6, 0                ; S[k+0, v]
+    R4_GLOBAL_LOAD_B32   18, 2, 6, 512              ; S[k+1, v]
+    R4_GLOBAL_LOAD_B32   19, 2, 6, 1024             ; S[k+2, v]
+    R4_GLOBAL_LOAD_B32   23, 2, 6, 1536             ; S[k+3, v]
+    R4_DS_LOAD_B128      24, 16, 1024               ; v[24:27] = g_exp[k..k+3]
+    R4_DS_LOAD_B128      28, 16, 512                ; v[28:31] = k_n[k..k+3]
     R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_DSCNT      0
-    R4_V_MUL_F32_E32     17, R_VSRC(17), 18         ; S[k,v] * g_exp[k]
-    R4_V_FMAC_F32_E32    15, R_VSRC(17), 19         ; += * k_n[k]
+    R4_V_MUL_F32_E32     17, R_VSRC(17), 24
+    R4_V_FMAC_F32_E32    15, R_VSRC(17), 28
+    R4_V_MUL_F32_E32     18, R_VSRC(18), 25
+    R4_V_FMAC_F32_E32    15, R_VSRC(18), 29
+    R4_V_MUL_F32_E32     19, R_VSRC(19), 26
+    R4_V_FMAC_F32_E32    15, R_VSRC(19), 30
+    R4_V_MUL_F32_E32     23, R_VSRC(23), 27
+    R4_V_FMAC_F32_E32    15, R_VSRC(23), 31
 
     R4_S_ADD_CO_U32      6, 6, 42
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_ADD_CO_U32      40, 40, R_IMM(1)
+    R4_S_ADD_CO_U32      40, 40, R_IMM(4)
     R4_S_CMP_LT_U32      40, 41
     R4_S_CBRANCH_SCC1    .p1_lp
 
@@ -192,7 +201,7 @@ times (256 - 64) db 0
     R4_V_SUB_F32_E32     6, R_VSRC(6), 15
     R4_V_MUL_F32_E32     6, 31, 6
 
-    ; --- Recurrent Pass 2: S[k,v] = S[k,v]*g_exp[k] + k_n[k]*delta[v], out[v] += S[k,v]*q_n[k] ---
+    ; --- Recurrent Pass 2 (4x unrolled): S_new = S*g_exp + k_n*delta, out += S_new*q_n ---
     R4_S_MOV_B32         6, 38
     R4_S_MOV_B32         7, 39
     R4_S_MOV_B32         40, R_IMM(0)
@@ -201,20 +210,39 @@ times (256 - 64) db 0
 .p2_lp:
     R4_S_LSHL_B32        43, 40, R_IMM(2)
     R4_V_MOV_B32_E32     16, 43
-    R4_GLOBAL_LOAD_B32   17, 2, 6, 0                ; S[k, v]
-    R4_DS_LOAD_B32       18, 16, 1024               ; g_exp[k]
-    R4_DS_LOAD_B32       19, 16, 512                ; k_n[k]
-    R4_DS_LOAD_B32       23, 16, 0                  ; q_n[k]
+    R4_GLOBAL_LOAD_B32   17, 2, 6, 0                ; S[k+0, v]
+    R4_GLOBAL_LOAD_B32   18, 2, 6, 512              ; S[k+1, v]
+    R4_GLOBAL_LOAD_B32   19, 2, 6, 1024             ; S[k+2, v]
+    R4_GLOBAL_LOAD_B32   23, 2, 6, 1536             ; S[k+3, v]
+    R4_DS_LOAD_B128      24, 16, 1024               ; g_exp[k..k+3]
+    R4_DS_LOAD_B128      28, 16, 512                ; k_n[k..k+3]
+    R4_DS_LOAD_B128      32, 16, 0                  ; q_n[k..k+3]
     R4_S_WAIT_LOADCNT    0
     R4_S_WAIT_DSCNT      0
-    R4_V_MUL_F32_E32     17, R_VSRC(17), 18         ; S * g_exp
-    R4_V_FMAC_F32_E32    17, R_VSRC(19), 6          ; + k_n * delta
-    R4_GLOBAL_STORE_B32  2, 17, 6, 0                ; write updated S[k, v]
-    R4_V_FMAC_F32_E32    15, R_VSRC(17), 23         ; core_out += S_new * q_n
+
+    R4_V_MUL_F32_E32     17, R_VSRC(17), 24
+    R4_V_FMAC_F32_E32    17, R_VSRC(28), 6
+    R4_GLOBAL_STORE_B32  2, 17, 6, 0
+    R4_V_FMAC_F32_E32    15, R_VSRC(17), 32
+
+    R4_V_MUL_F32_E32     18, R_VSRC(18), 25
+    R4_V_FMAC_F32_E32    18, R_VSRC(29), 6
+    R4_GLOBAL_STORE_B32  2, 18, 6, 512
+    R4_V_FMAC_F32_E32    15, R_VSRC(18), 33
+
+    R4_V_MUL_F32_E32     19, R_VSRC(19), 26
+    R4_V_FMAC_F32_E32    19, R_VSRC(30), 6
+    R4_GLOBAL_STORE_B32  2, 19, 6, 1024
+    R4_V_FMAC_F32_E32    15, R_VSRC(19), 34
+
+    R4_V_MUL_F32_E32     23, R_VSRC(23), 27
+    R4_V_FMAC_F32_E32    23, R_VSRC(31), 6
+    R4_GLOBAL_STORE_B32  2, 23, 6, 1536
+    R4_V_FMAC_F32_E32    15, R_VSRC(23), 35
 
     R4_S_ADD_CO_U32      6, 6, 42
     R4_S_ADD_CO_CI_U32   7, 7, R_IMM(0)
-    R4_S_ADD_CO_U32      40, 40, R_IMM(1)
+    R4_S_ADD_CO_U32      40, 40, R_IMM(4)
     R4_S_CMP_LT_U32      40, 41
     R4_S_CBRANCH_SCC1    .p2_lp
 

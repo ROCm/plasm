@@ -1,0 +1,28 @@
+#!/bin/bash
+# arch/gfx1100/tests/qwen4ctx/link_check.sh - CPU-only build check (no GPU, any x86-64 Linux): assemble
+# the prefill kernels, then assemble and link the gfx11.0 qwen4 engine in six configurations (per-token and
+# chunked prefill, serve build, PF_C 128/256/512, GEMV fallback). Plasm's translated k_*.bin blobs are
+# zero-filled placeholders here (arch/gfx1100/translate/build_kernels.sh makes the real ones), so the binaries link but
+# must not be run.
+#   NASM=<nasm>  LLVM=<llvm bin dir>  W=<work dir>
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PORT="$(cd "$HERE/../../../.." && pwd)"
+W="${W:-$PORT/arch/gfx1100/build/link-check}"
+NASM="${NASM:-nasm}"
+LLVM="${LLVM:-/opt/rocm/llvm/bin}"
+mkdir -p "$W/placeholder-kbin"
+KERNELS=$(sed -n '/^KERNELS :=/,/^KERNEL_BINS/p' "$PORT/arch/gfx1201/engines/qwen4/Makefile" | grep -o 'k_[a-z0-9_]*')
+# 512 B, as build_qwen4.sh's PLACEHOLDER=1: the smallest shared code slots are 1 KiB (KSLOT_CHECK in main.asm)
+for k in $KERNELS; do head -c 512 /dev/zero > "$W/placeholder-kbin/$k.bin"; done
+LLVM="$LLVM" "$PORT/arch/gfx1100/engines/qwen4ctx/build_qsa.sh" | tail -1   # F32 QSA kernels -> qwen4ctx/build
+QSA_KV_F16=1 LLVM="$LLVM" "$PORT/arch/gfx1100/engines/qwen4ctx/build_qsa.sh" | tail -1   # KV16 QSA kernels -> qwen4ctx/build-f16
+OUT="$W/pf-build" LLVM="$LLVM" "$PORT/arch/gfx1100/engines/qwen4ctx/build_prefill.sh"
+LLVM="$LLVM" "$PORT/arch/gfx1100/engines/qwen4ctx/pf_gemm/build_pf.sh" | tail -1   # pf_gemm kernels -> pf_gemm/build/bin
+for cfg in "PF=0 SERVE=0" "PF=1 SERVE=0" "PF=1 SERVE=1" "PF=1 PF_C=256" "PF=1 PF_C=128" "PF=1 PF_GEMV=1 PF_C=1024"; do
+  echo "== $cfg"
+  env $cfg B="$W/b" NASM="$NASM" KBIN="$W/placeholder-kbin" PF_KBIN="$W/pf-build" \
+    bash "$PORT/arch/gfx1100/tools/build_qwen4.sh" | tail -2
+  size "$W/b/qwen4/build/qwen4_kfd"
+done
+echo "LINK CHECK OK"

@@ -34,9 +34,10 @@
 ; ============================================================================
 bits 64
 %include "gfx1250_strict.inc"
+%include "muse_batch_consts.inc"
 
 %ifndef TDM_FLAGS
-%define TDM_FLAGS       TDM_FLAG_TH_NT
+%define TDM_FLAGS       TDM_FLAG_DEFAULT
 %endif
 
 %define WAVES_PER_WG    4
@@ -158,8 +159,8 @@ times (256 - 64) db 0
     R4_S_LSHR_B32        19, 2, R_IMM(5)
     R4_S_AND_B32         20, 2, R_IMM(31)
 
-    ; Guard slot < 32
-    R4_S_MOV_B32_LIT     21, 576
+    ; Guard slot < CB_MAX_TILES
+    R4_S_MOV_B32_LIT     21, CB_MAX_TILES
     R4_S_CMP_LT_U32      19, 21
     R4_S_CBRANCH_SCC1    .slot_ok
     R4_S_ENDPGM
@@ -418,6 +419,7 @@ times (256 - 64) db 0
     ; Store 2 x (16x16) tiles to C_base[slot, row, col]
     ; s3 == 0 -> F32 output; s3 == 1 -> RNE BF16 output
     ; ========================================================================
+    times 2 dd 0x7e000000    ; v_nop. Allow four VALU slots before reusing BF16 WMMA input v10.
     R4_V_LSHLREV_B32_E32 10, R_IMM(3), 2            ; v10 = row0 = 8 * lane_half
     R4_V_MOV_B32_E32     14, 10                     ; v14 = s10 = active-token bitmask
     R4_S_CMP_EQ_U32      3, R_IMM(0)

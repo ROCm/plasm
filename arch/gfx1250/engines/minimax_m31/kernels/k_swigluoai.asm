@@ -37,8 +37,8 @@ times (256 - 64) db 0
     R4_GLOBAL_LOAD_B32   4, 2, 8, 0                 ; v4 = up
     R4_S_MOV_B32_LIT     14, 0x40E00000             ; +7.0f
     R4_S_MOV_B32_LIT     15, 0xC0E00000             ; -7.0f
-    ; -alpha * log2(e) = -1.702 * 1.4426950408889634 = -2.45546696f = 0xC01D266A
-    R4_S_MOV_B32_LIT     16, 0xC01D266A
+    ; -alpha * log2(e) = -1.702 * 1.4426950408889634 = -2.45546696f = 0xC01D265F
+    R4_S_MOV_B32_LIT     16, 0xC01D265F
     R4_S_WAIT_LOADCNT    0
 
     ; g = min(gate, 7.0f)

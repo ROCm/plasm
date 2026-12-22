@@ -23,6 +23,7 @@ extern kfd_mgpu_alloc_vram
 extern kfd_mgpu_alloc_vram_p2p
 extern kfd_mgpu_alloc_shared
 extern kfd_mgpu_enqueue
+extern kfd_mgpu_enqueue_norel
 extern kfd_mgpu_enqueue_sys
 extern kfd_mgpu_kick_all
 extern kfd_mgpu_sync_all
@@ -59,13 +60,19 @@ extern g_glm_vram_per_gpu
 %define KID_LAMP_AR2        15
 %define KID_ARGMAX          16
 %define KID_FILL_U32        17
-%define KID_COUNT           18
+%define KID_GEMV_BF16_KS    18
+%define KID_HC_COL_NORM     19
+%define KID_HC_PRE_PROJ     20
+%define KID_GEMV_BF16_3W    21
+%define KID_GEMV_BF16_KS3W  22
+%define KID_CONV1D_3W       23
+%define KID_COUNT           24
 
 global _start
 
 section .rodata
 msg_banner:     db '[GLM53] GLM-5.3-Flash Quark-MXFP4 2x gfx1250 DPX EP2 (Zero-Libc Static ELF64)',10,0
-msg_init_ok:    db '[GLM53] 2x DPX KFD + 18 kernels initialized',10,0
+msg_init_ok:    db '[GLM53] 2x DPX KFD + 24 kernels initialized (TP2+EP2 fused)',10,0
 msg_init_err:   db '[GLM53] ERR: kfd_mgpu_init(2) failed',10,0
 msg_load_err:   db '[GLM53] ERR: glm53_load_model failed',10,0
 msg_load_ok:    db '[GLM53] All 62 shards loaded!',10,0
@@ -111,6 +118,12 @@ EMBED_BIN bin_moe_dn,       "build/k_glm_moe_mxfp4_dn_accum.bin"
 EMBED_BIN bin_lamp_ar2,     "build/k_glm_lamport_ar_2gpu.bin"
 EMBED_BIN bin_argmax,       "build/k_glm_argmax.bin"
 EMBED_BIN bin_fill_u32,     "build/k_glm_fill_u32.bin"
+EMBED_BIN bin_gemv_bf16_ks, "build/k_glm_gemv_bf16_ksplit.bin"
+EMBED_BIN bin_hc_col_norm,  "build/k_glm_hc_collapse_rmsnorm.bin"
+EMBED_BIN bin_hc_pre_proj,  "build/k_glm_hc_pre_proj.bin"
+EMBED_BIN bin_bf16_3w,      "build/k_glm_gemv_bf16_3way.bin"
+EMBED_BIN bin_bf16_ks3w,    "build/k_glm_gemv_bf16_ksplit_3way.bin"
+EMBED_BIN bin_conv1d_3w,    "build/k_glm_conv1d_silu_3way.bin"
 
 align 8
 kernel_table:
@@ -132,6 +145,12 @@ kernel_table:
     dq bin_lamp_ar2,    bin_lamp_ar2_end    - bin_lamp_ar2
     dq bin_argmax,      bin_argmax_end      - bin_argmax
     dq bin_fill_u32,    bin_fill_u32_end    - bin_fill_u32
+    dq bin_gemv_bf16_ks, bin_gemv_bf16_ks_end - bin_gemv_bf16_ks
+    dq bin_hc_col_norm,  bin_hc_col_norm_end  - bin_hc_col_norm
+    dq bin_hc_pre_proj,  bin_hc_pre_proj_end  - bin_hc_pre_proj
+    dq bin_bf16_3w,      bin_bf16_3w_end      - bin_bf16_3w
+    dq bin_bf16_ks3w,    bin_bf16_ks3w_end    - bin_bf16_ks3w
+    dq bin_conv1d_3w,    bin_conv1d_3w_end    - bin_conv1d_3w
 
 section .bss
 alignb 64
@@ -495,22 +514,22 @@ reset_states:
     jne     .nx_l
     mov     edi, r12d
     mov     rsi, [rbx + Glm53Layer.kda_conv_q_st]
-    mov     edx, 32768
+    mov     edx, 16384
     xor     ecx, ecx
     call    enqueue_fill
     mov     edi, r12d
     mov     rsi, [rbx + Glm53Layer.kda_conv_k_st]
-    mov     edx, 32768
+    mov     edx, 16384
     xor     ecx, ecx
     call    enqueue_fill
     mov     edi, r12d
     mov     rsi, [rbx + Glm53Layer.kda_conv_v_st]
-    mov     edx, 32768
+    mov     edx, 16384
     xor     ecx, ecx
     call    enqueue_fill
     mov     edi, r12d
     mov     rsi, [rbx + Glm53Layer.kda_state]
-    mov     edx, 1048576
+    mov     edx, 524288
     xor     ecx, ecx
     call    enqueue_fill
 .nx_l:
@@ -531,11 +550,17 @@ reset_states:
 ; Convenience enqueue helpers (all take edi=gpu, ...):
 ; enq_rmsnorm(edi=gpu, rsi=y, rdx=x, rcx=w_or_0, r8d=dim)
 enq_rmsnorm:
+    xor     r9d, r9d
+    jmp     enq_rmsnorm_ex
+enq_rmsnorm_nobar:
+    mov     r9d, 1
+enq_rmsnorm_ex:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
+    push    r9
     mov     r12d, edi
     mov     r13, rsi
     mov     r14, rdx
@@ -548,6 +573,7 @@ enq_rmsnorm:
     mov     [rax + 16], r15
     mov     [rax + 24], ebx
     mov     dword [rax + 28], GLM_RMS_EPS_F32
+    pop     r10
     mov     edi, r12d
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_RMSNORM*8]
@@ -555,7 +581,13 @@ enq_rmsnorm:
     mov     ecx, 256
     mov     r8d, 256
     mov     r9d, 32
-    call    kfd_mgpu_enqueue
+    test    r10d, r10d
+    jnz     .nb
+    call    kfd_mgpu_enqueue_norel
+    jmp     .ret
+.nb:
+    call    kfd_mgpu_enqueue_norel
+.ret:
     pop     r15
     pop     r14
     pop     r13
@@ -564,12 +596,20 @@ enq_rmsnorm:
     ret
 
 ; enq_gemv_bf16(edi=gpu, rsi=y, rdx=x, rcx=W, r8d=N, r9d=K)
+; Automatically selects 8-wave K-split for small N <= 288 && K >= 2048,
+; else 4-row/wave B128 GEMV!
 enq_gemv_bf16:
+    xor     r10d, r10d
+    jmp     enq_gemv_bf16_ex
+enq_gemv_bf16_nobar:
+    mov     r10d, 1
+enq_gemv_bf16_ex:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
+    push    r10
     push    r9
     mov     r12d, edi
     mov     r13, rsi
@@ -578,7 +618,8 @@ enq_gemv_bf16:
     mov     ebx, r8d
     mov     esi, 32
     call    alloc_karg
-    pop     r9
+    pop     r9                                      ; K
+    pop     r10                                     ; nobar flag
     mov     [rax],      r13
     mov     [rax + 8],  r14
     mov     [rax + 16], r15
@@ -586,13 +627,32 @@ enq_gemv_bf16:
     mov     [rax + 28], r9d
     mov     edi, r12d
     lea     rcx, [g_kdesc]
-    mov     rsi, [rcx + KID_GEMV_BF16*8]
     mov     rdx, rax
+    ; Check if N <= 288 && K >= 2048 -> K-split 8-wave/row
+    cmp     ebx, 288
+    ja      .use_4row
+    cmp     r9d, 2048
+    jb      .use_4row
+    mov     rsi, [rcx + KID_GEMV_BF16_KS*8]
     mov     ecx, ebx
-    shl     ecx, 5                                  ; N * 32
+    shl     ecx, 8                                  ; N * 256
+    mov     r8d, 256
+    mov     r9d, 32
+    jmp     .do_enq
+.use_4row:
+    mov     rsi, [rcx + KID_GEMV_BF16*8]
+    mov     ecx, ebx
+    shl     ecx, 3                                  ; (N / 4) * 32
     mov     r8d, 32
     xor     r9d, r9d
-    call    kfd_mgpu_enqueue
+.do_enq:
+    test    r10d, r10d
+    jnz     .nb
+    call    kfd_mgpu_enqueue_norel
+    jmp     .ret
+.nb:
+    call    kfd_mgpu_enqueue_norel
+.ret:
     pop     r15
     pop     r14
     pop     r13
@@ -602,12 +662,18 @@ enq_gemv_bf16:
 
 ; enq_gemv_fp8(edi=gpu, rsi=y, rdx=x, rcx=W, r8=S, r9d=N, [rsp+8]=K)
 enq_gemv_fp8:
+    xor     r11d, r11d
+    jmp     enq_gemv_fp8_ex
+enq_gemv_fp8_nobar:
+    mov     r11d, 1
+enq_gemv_fp8_ex:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
     mov     r10d, [rsp + 48]                        ; K (5 pushes * 8 + ret 8 = 48)
+    push    r11
     push    r10
     push    r9
     push    r8
@@ -615,19 +681,17 @@ enq_gemv_fp8:
     mov     r13, rsi
     mov     r14, rdx
     mov     r15, rcx
-    call    get_gpu_state
-    mov     rbx, [rax + Glm53GpuState.fp8_lut]
-    mov     edi, r12d
     mov     esi, 48
     call    alloc_karg
     pop     r8
     pop     r9
     pop     r10
+    pop     r11
     mov     [rax],      r13
     mov     [rax + 8],  r14
     mov     [rax + 16], r15
     mov     [rax + 24], r8
-    mov     [rax + 32], rbx
+    mov     qword [rax + 32], 0                     ; fp8_lut unused (hardware V_CVT_PK_F32_FP8)
     mov     [rax + 40], r9d
     mov     [rax + 44], r10d
     mov     edi, r12d
@@ -635,10 +699,16 @@ enq_gemv_fp8:
     mov     rsi, [rcx + KID_GEMV_FP8*8]
     mov     rdx, rax
     mov     ecx, r9d
-    shl     ecx, 5                                  ; N * 32
+    shl     ecx, 3                                  ; (N / 4) * 32
     mov     r8d, 32
-    mov     r9d, 1024
-    call    kfd_mgpu_enqueue
+    xor     r9d, r9d                                ; lds_bytes = 0!
+    test    r11d, r11d
+    jnz     .nb
+    call    kfd_mgpu_enqueue_norel
+    jmp     .ret
+.nb:
+    call    kfd_mgpu_enqueue_norel
+.ret:
     pop     r15
     pop     r14
     pop     r13
@@ -646,14 +716,16 @@ enq_gemv_fp8:
     pop     rbx
     ret
 
-; enq_hc_pre(edi=gpu, rsi=fn, rdx=base, rcx=scale)
-; Runs unweighted RMSNorm(streams[16384]) -> fn @ hc_norm -> Sinkhorn -> Collapse -> x_col[4096]
-enq_hc_pre:
+; enq_hc_pre_norm(edi=gpu, rsi=fn, rdx=base, rcx=scale, r8=norm_w)
+; Runs unweighted RMSNorm(streams[16384]) -> fn @ hc_norm -> Sinkhorn
+;   -> Fused Collapse+RMSNorm -> x_norm[4096]!
+enq_hc_pre_norm:
     push    rbx
     push    r12
     push    r13
     push    r14
     push    r15
+    push    r8                                      ; [rsp] = norm_w
     mov     r12d, edi
     mov     r13, rsi                                ; fn
     mov     r14, rdx                                ; base
@@ -661,22 +733,25 @@ enq_hc_pre:
     call    get_gpu_state
     mov     rbx, rax
 
-    ; 1. Unweighted RMSNorm(streams -> hc_norm, dim=16384)
+    ; 1+2. Fused Unweighted RMSNorm(streams[16384]) + hc_proj[24] = fn @ hc_norm
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.hc_norm]
-    mov     rdx, [rbx + Glm53GpuState.streams]
-    xor     ecx, ecx
-    mov     r8d, GLM_HC_FLAT
-    call    enq_rmsnorm
-
-    ; 2. hc_proj[24] = fn[24, 16384] @ hc_norm[16384]
+    mov     esi, 32
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.hc_proj]
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.streams]
+    mov     [rax + 8],  rcx
+    mov     [rax + 16], r13
+    mov     dword [rax + 24], GLM_HC_OUT
+    mov     dword [rax + 28], GLM_HC_FLAT
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.hc_proj]
-    mov     rdx, [rbx + Glm53GpuState.hc_norm]
-    mov     rcx, r13
-    mov     r8d, GLM_HC_OUT
-    mov     r9d, GLM_HC_FLAT
-    call    enq_gemv_bf16
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_HC_PRE_PROJ*8]
+    mov     rdx, rax
+    mov     ecx, (GLM_HC_OUT * 256)
+    mov     r8d, 256
+    mov     r9d, 64
+    call    kfd_mgpu_enqueue_norel
 
     ; 3. Sinkhorn-Knopp -> hc_pre, hc_post, hc_comb
     mov     edi, r12d
@@ -701,28 +776,86 @@ enq_hc_pre:
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    ; 4. Collapse streams -> x_col[4096]
+    ; 4. Fused Collapse + RMSNorm -> x_norm[4096]
     mov     edi, r12d
-    mov     esi, 32
+    mov     esi, 48
     call    alloc_karg
-    mov     rcx, [rbx + Glm53GpuState.x_col]
+    pop     r8                                      ; norm_w
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
     mov     [rax],      rcx
     mov     rcx, [rbx + Glm53GpuState.streams]
     mov     [rax + 8],  rcx
     mov     rcx, [rbx + Glm53GpuState.hc_pre]
     mov     [rax + 16], rcx
-    mov     dword [rax + 24], GLM_HIDDEN
-    mov     dword [rax + 28], 0
+    mov     [rax + 24], r8
+    mov     dword [rax + 32], GLM_HIDDEN
+    mov     dword [rax + 36], GLM_RMS_EPS_F32
     mov     edi, r12d
     lea     rcx, [g_kdesc]
-    mov     rsi, [rcx + KID_HC_COLLAPSE*8]
+    mov     rsi, [rcx + KID_HC_COL_NORM*8]
     mov     rdx, rax
-    mov     ecx, GLM_HIDDEN
+    mov     ecx, 256
     mov     r8d, 256
-    xor     r9d, r9d
-    call    kfd_mgpu_enqueue
+    mov     r9d, 16416
+    call    kfd_mgpu_enqueue_norel
 
     pop     r15
+    pop     r14
+    pop     r13
+    pop     r12
+    pop     rbx
+    ret
+
+; enq_lamport_ar2_hc(edi=gpu, rsi=shared_in_or_0, edx=slot)
+; Reduces moe_local[4096] across GPUs 0 & 1 (+ optional shared_in) AND
+; applies fused mHC Post-Mix directly into streams[4, 4096] in-place!
+enq_lamport_ar2:
+    push    rbx
+    push    r12
+    push    r13
+    push    r14
+    mov     r12d, edi                               ; gpu
+    mov     r13, rsi                                ; shared_in (0 or ptr)
+    mov     r14d, edx                               ; cur_slot
+    call    get_gpu_state
+    mov     rbx, rax
+    mov     edi, r12d
+    xor     edi, 1
+    call    get_gpu_state
+    mov     r10, [rax + Glm53GpuState.inbox_p2p]    ; peer_inbox
+    push    r10
+    mov     edi, r12d
+    mov     esi, 64
+    call    alloc_karg
+    pop     r10
+    mov     rcx, [rbx + Glm53GpuState.streams]      ; out_ptr = streams (fused mHC!)
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.moe_local]
+    mov     [rax + 8],  rcx
+    mov     [rax + 16], r13
+    mov     rcx, [rbx + Glm53GpuState.inbox_p2p]
+    mov     [rax + 24], rcx
+    mov     [rax + 32], r10
+    mov     [rax + 40], r14d                        ; cur_slot
+    mov     ecx, r14d
+    add     ecx, 2
+    cmp     ecx, 3
+    jb      .clr_ok
+    sub     ecx, 3
+.clr_ok:
+    mov     [rax + 44], ecx                         ; clr_slot = (cur + 2) % 3
+    mov     rcx, [rbx + Glm53GpuState.hc_post]
+    mov     [rax + 48], rcx
+    mov     rcx, [rbx + Glm53GpuState.hc_comb]
+    mov     [rax + 56], rcx
+    mov     edi, r12d
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_LAMP_AR2*8]
+    mov     rdx, rax
+    mov     ecx, 1024
+    mov     r8d, 64
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue_sys
     pop     r14
     pop     r13
     pop     r12
@@ -825,118 +958,145 @@ run_token_step:
     call    glm53_get_layer
     mov     r13, rax                                ; r13 = Glm53Layer*
 
-    ; --- A. mHC Attention Pre + input_layernorm ---
+    ; --- A. mHC Attention Pre + fused input_layernorm -> x_norm ---
     mov     edi, r12d
     mov     rsi, [r13 + Glm53Layer.hc_attn_fn]
     mov     rdx, [r13 + Glm53Layer.hc_attn_base]
     mov     rcx, [r13 + Glm53Layer.hc_attn_scale]
-    call    enq_hc_pre
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.x_norm]
-    mov     rdx, [rbx + Glm53GpuState.x_col]
-    mov     rcx, [r13 + Glm53Layer.in_norm]
-    mov     r8d, GLM_HIDDEN
-    call    enq_rmsnorm
+    mov     r8,  [r13 + Glm53Layer.in_norm]
+    call    enq_hc_pre_norm
 
     ; --- B. Self-Attention (KDA or MLA) ---
     cmp     dword [r13 + Glm53Layer.is_mla], 0
     jne     .do_mla
 
-    ; === KDA Linear Attention ===
-    ; q, k, v projections [8192, 4096]
+    ; === KDA Linear Attention (TP2: 32 heads / 4096 dim per GPU, FUSED!) ===
+    ; 1. Fused 3-way q_proj + k_proj + v_proj [4096, 4096]
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_q]
-    mov     rdx, [rbx + Glm53GpuState.x_norm]
+    mov     esi, 80
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.kda_q]
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 8],  rcx
     mov     rcx, [r13 + Glm53Layer.kda_q_proj]
-    mov     r8d, GLM_KDA_DIM
-    mov     r9d, GLM_HIDDEN
-    call    enq_gemv_bf16
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_k]
-    mov     rdx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 16], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_k]
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 32], rcx
     mov     rcx, [r13 + Glm53Layer.kda_k_proj]
-    mov     r8d, GLM_KDA_DIM
-    mov     r9d, GLM_HIDDEN
-    call    enq_gemv_bf16
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_v]
-    mov     rdx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 40], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_v]
+    mov     [rax + 48], rcx
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 56], rcx
     mov     rcx, [r13 + Glm53Layer.kda_v_proj]
-    mov     r8d, GLM_KDA_DIM
-    mov     r9d, GLM_HIDDEN
-    call    enq_gemv_bf16
-
-    ; Conv1d + SiLU on q, k, v
-    %macro ENQ_CONV 3
-        mov     edi, r12d
-        mov     esi, 32
-        call    alloc_karg
-        mov     rcx, [rbx + Glm53GpuState.%1]
-        mov     [rax],      rcx
-        mov     rcx, [r13 + Glm53Layer.%2]
-        mov     [rax + 8],  rcx
-        mov     rcx, [r13 + Glm53Layer.%3]
-        mov     [rax + 16], rcx
-        mov     dword [rax + 24], GLM_KDA_DIM
-        mov     dword [rax + 28], 0
-        mov     edi, r12d
-        lea     rcx, [g_kdesc]
-        mov     rsi, [rcx + KID_CONV1D_SILU*8]
-        mov     rdx, rax
-        mov     ecx, GLM_KDA_DIM
-        mov     r8d, 256
-        xor     r9d, r9d
-        call    kfd_mgpu_enqueue
-    %endmacro
-    ENQ_CONV kda_q, kda_conv_q_st, kda_q_conv
-    ENQ_CONV kda_k, kda_conv_k_st, kda_k_conv
-    ENQ_CONV kda_v, kda_conv_v_st, kda_v_conv
-
-    ; Forget gate f_a -> f_b, input gate b_proj, output gate g_a -> g_b
+    mov     [rax + 64], rcx
+    mov     dword [rax + 72], GLM_KDA_DIM_LOCAL
+    mov     dword [rax + 76], GLM_HIDDEN
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_fa]
-    mov     rdx, [rbx + Glm53GpuState.x_norm]
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_GEMV_BF16_3W*8]
+    mov     rdx, rax
+    mov     ecx, (3 * (GLM_KDA_DIM_LOCAL / 4) * 32)
+    mov     r8d, 32
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue_norel
+
+    ; 2. Fused 3-way K-split f_a[128] + g_a[128] + b_proj[32]
+    mov     edi, r12d
+    mov     esi, 64
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_fa]
+    mov     [rax + 8],  rcx
     mov     rcx, [r13 + Glm53Layer.kda_f_a]
-    mov     r8d, GLM_KDA_HDIM
-    mov     r9d, GLM_HIDDEN
-    call    enq_gemv_bf16
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_g]
-    mov     rdx, [rbx + Glm53GpuState.kda_fa]
-    mov     rcx, [r13 + Glm53Layer.kda_f_b]
-    mov     r8d, GLM_KDA_DIM
-    mov     r9d, GLM_KDA_HDIM
-    call    enq_gemv_bf16
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_b]
-    mov     rdx, [rbx + Glm53GpuState.x_norm]
-    mov     rcx, [r13 + Glm53Layer.kda_b_proj]
-    mov     r8d, GLM_KDA_HEADS
-    mov     r9d, GLM_HIDDEN
-    call    enq_gemv_bf16
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_ga]
-    mov     rdx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 16], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_ga]
+    mov     [rax + 24], rcx
     mov     rcx, [r13 + Glm53Layer.kda_g_a]
-    mov     r8d, GLM_KDA_HDIM
-    mov     r9d, GLM_HIDDEN
-    call    enq_gemv_bf16
-
+    mov     [rax + 32], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_b]
+    mov     [rax + 40], rcx
+    mov     rcx, [r13 + Glm53Layer.kda_b_proj]
+    mov     [rax + 48], rcx
+    mov     dword [rax + 56], GLM_HIDDEN
+    mov     dword [rax + 60], 0
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.kda_og]
-    mov     rdx, [rbx + Glm53GpuState.kda_ga]
-    mov     rcx, [r13 + Glm53Layer.kda_g_b]
-    mov     r8d, GLM_KDA_DIM
-    mov     r9d, GLM_KDA_HDIM
-    call    enq_gemv_bf16
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_GEMV_BF16_KS3W*8]
+    mov     rdx, rax
+    mov     ecx, (288 * 256)
+    mov     r8d, 256
+    mov     r9d, 32
+    call    kfd_mgpu_enqueue_norel
 
-    ; Fused KDA recurrent step + gated RMSNorm -> kda_y
+    ; 3. Fused 3-way conv1d_silu(q, k, v)
+    mov     edi, r12d
+    mov     esi, 80
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.kda_q]
+    mov     [rax],      rcx
+    mov     rcx, [r13 + Glm53Layer.kda_conv_q_st]
+    mov     [rax + 8],  rcx
+    mov     rcx, [r13 + Glm53Layer.kda_q_conv]
+    mov     [rax + 16], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_k]
+    mov     [rax + 24], rcx
+    mov     rcx, [r13 + Glm53Layer.kda_conv_k_st]
+    mov     [rax + 32], rcx
+    mov     rcx, [r13 + Glm53Layer.kda_k_conv]
+    mov     [rax + 40], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_v]
+    mov     [rax + 48], rcx
+    mov     rcx, [r13 + Glm53Layer.kda_conv_v_st]
+    mov     [rax + 56], rcx
+    mov     rcx, [r13 + Glm53Layer.kda_v_conv]
+    mov     [rax + 64], rcx
+    mov     dword [rax + 72], GLM_KDA_DIM_LOCAL
+    mov     dword [rax + 76], 0
+    mov     edi, r12d
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_CONV1D_3W*8]
+    mov     rdx, rax
+    mov     ecx, (3 * GLM_KDA_DIM_LOCAL)
+    mov     r8d, 256
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue_norel
+
+    ; 4. Fused 2-way f_b + g_b [4096, 128]
+    mov     edi, r12d
+    mov     esi, 80
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.kda_g]
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_fa]
+    mov     [rax + 8],  rcx
+    mov     rcx, [r13 + Glm53Layer.kda_f_b]
+    mov     [rax + 16], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_og]
+    mov     [rax + 24], rcx
+    mov     rcx, [rbx + Glm53GpuState.kda_ga]
+    mov     [rax + 32], rcx
+    mov     rcx, [r13 + Glm53Layer.kda_g_b]
+    mov     [rax + 40], rcx
+    mov     qword [rax + 48], 0
+    mov     qword [rax + 56], 0
+    mov     qword [rax + 64], 0
+    mov     dword [rax + 72], GLM_KDA_DIM_LOCAL
+    mov     dword [rax + 76], GLM_KDA_HDIM
+    mov     edi, r12d
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_GEMV_BF16_3W*8]
+    mov     rdx, rax
+    mov     ecx, (2 * (GLM_KDA_DIM_LOCAL / 4) * 32)
+    mov     r8d, 32
+    xor     r9d, r9d
+    call    kfd_mgpu_enqueue_norel
+
+    ; Fused KDA recurrent step (32 local heads) + gated RMSNorm -> kda_y
     mov     edi, r12d
     mov     esi, 96
     call    alloc_karg
@@ -967,24 +1127,29 @@ run_token_step:
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_KDA_STEP*8]
     mov     rdx, rax
-    mov     ecx, (GLM_KDA_HEADS * GLM_KDA_HDIM)
+    mov     ecx, (GLM_KDA_HEADS_LOCAL * GLM_KDA_HDIM)
     mov     r8d, GLM_KDA_HDIM
     mov     r9d, 1600
-    call    kfd_mgpu_enqueue
+    call    kfd_mgpu_enqueue_norel
 
-    ; o_proj [4096, 8192] -> blk_out
+    ; TP2 partial o_proj [4096, 4096] -> moe_local, then 1-hop Lamport AR -> blk_out!
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.blk_out]
+    mov     rsi, [rbx + Glm53GpuState.moe_local]
     mov     rdx, [rbx + Glm53GpuState.kda_y]
     mov     rcx, [r13 + Glm53Layer.kda_o_proj]
     mov     r8d, GLM_HIDDEN
-    mov     r9d, GLM_KDA_DIM
+    mov     r9d, GLM_KDA_DIM_LOCAL
     call    enq_gemv_bf16
+
+    mov     edi, r12d
+    xor     esi, esi                                ; shared_in = 0
+    mov     edx, [g_lamp_slot]                      ; attn slot
+    call    enq_lamport_ar2
     jmp     .after_attn
 
 .do_mla:
     ; === MLA NoPE Full Attention ===
-    ; q_a_proj (FP8 [1536, 4096]) -> q_a_layernorm -> q_b_proj (FP8 [16384, 1536])
+    ; Group 1 (concurrent): q_a_proj (FP8 [1536, 4096]) + kv_a_proj (FP8 [512, 4096])
     push    qword GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mla_qa]
@@ -995,24 +1160,6 @@ run_token_step:
     call    enq_gemv_fp8
     add     rsp, 8
 
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.mla_qa]
-    mov     rdx, [rbx + Glm53GpuState.mla_qa]
-    mov     rcx, [r13 + Glm53Layer.mla_qa_norm]
-    mov     r8d, GLM_MLA_Q_RANK
-    call    enq_rmsnorm
-
-    push    qword GLM_MLA_Q_RANK
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.mla_q]
-    mov     rdx, [rbx + Glm53GpuState.mla_qa]
-    mov     rcx, [r13 + Glm53Layer.mla_qb_w]
-    mov     r8,  [r13 + Glm53Layer.mla_qb_s]
-    mov     r9d, GLM_MLA_Q_DIM
-    call    enq_gemv_fp8
-    add     rsp, 8
-
-    ; kv_a_proj (FP8 [512, 4096]) -> kv_a_layernorm -> c_kv[512]
     push    qword GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mla_ckv]
@@ -1020,17 +1167,36 @@ run_token_step:
     mov     rcx, [r13 + Glm53Layer.mla_kva_w]
     mov     r8,  [r13 + Glm53Layer.mla_kva_s]
     mov     r9d, GLM_MLA_KV_RANK
-    call    enq_gemv_fp8
+    call    enq_gemv_fp8_nobar
     add     rsp, 8
+
+    ; Group 2 (concurrent): q_a_layernorm + kv_a_layernorm
+    mov     edi, r12d
+    mov     rsi, [rbx + Glm53GpuState.mla_qa]
+    mov     rdx, [rbx + Glm53GpuState.mla_qa]
+    mov     rcx, [r13 + Glm53Layer.mla_qa_norm]
+    mov     r8d, GLM_MLA_Q_RANK
+    call    enq_rmsnorm
 
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mla_ckv]
     mov     rdx, [rbx + Glm53GpuState.mla_ckv]
     mov     rcx, [r13 + Glm53Layer.mla_kva_norm]
     mov     r8d, GLM_MLA_KV_RANK
-    call    enq_rmsnorm
+    call    enq_rmsnorm_nobar
 
-    ; Q absorption: q_abs[64, 512] = q @ W_K
+    ; q_b_proj (TP2 FP8 [8192, 1536])
+    push    qword GLM_MLA_Q_RANK
+    mov     edi, r12d
+    mov     rsi, [rbx + Glm53GpuState.mla_q]
+    mov     rdx, [rbx + Glm53GpuState.mla_qa]
+    mov     rcx, [r13 + Glm53Layer.mla_qb_w]
+    mov     r8,  [r13 + Glm53Layer.mla_qb_s]
+    mov     r9d, GLM_MLA_Q_DIM_LOCAL
+    call    enq_gemv_fp8
+    add     rsp, 8
+
+    ; Q absorption (TP2: 32 local heads -> 256 WGs of 64)
     mov     edi, r12d
     mov     esi, 24
     call    alloc_karg
@@ -1044,12 +1210,12 @@ run_token_step:
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_MLA_Q_ABS*8]
     mov     rdx, rax
-    mov     ecx, (512 * 64)
+    mov     ecx, (256 * 64)
     mov     r8d, 64
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    ; Latent attention: o_lat[64, 512]
+    ; Latent attention (TP2: 32 local heads)
     mov     edi, r12d
     mov     esi, 40
     call    alloc_karg
@@ -1068,12 +1234,12 @@ run_token_step:
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_MLA_ATTN*8]
     mov     rdx, rax
-    mov     ecx, (64 * 64)
+    mov     ecx, (GLM_MLA_HEADS_LOCAL * 64)
     mov     r8d, 64
     mov     r9d, 16
     call    kfd_mgpu_enqueue
 
-    ; V expansion: attn_v[64, 256] = W_V @ o_lat
+    ; V expansion (TP2: 32 local heads -> 8192 rows)
     mov     edi, r12d
     mov     esi, 24
     call    alloc_karg
@@ -1087,15 +1253,15 @@ run_token_step:
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_MLA_V_EXP*8]
     mov     rdx, rax
-    mov     ecx, (16384 * 32)
+    mov     ecx, (GLM_MLA_Q_DIM_LOCAL * 32)
     mov     r8d, 32
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    ; o_proj (FP8 [4096, 16384]) -> blk_out
-    push    qword GLM_MLA_Q_DIM
+    ; TP2 partial o_proj (FP8 [4096, 8192]) -> moe_local, then 1-hop Lamport AR -> blk_out!
+    push    qword GLM_MLA_Q_DIM_LOCAL
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.blk_out]
+    mov     rsi, [rbx + Glm53GpuState.moe_local]
     mov     rdx, [rbx + Glm53GpuState.mla_attnv]
     mov     rcx, [r13 + Glm53Layer.mla_o_w]
     mov     r8,  [r13 + Glm53Layer.mla_o_s]
@@ -1103,36 +1269,33 @@ run_token_step:
     call    enq_gemv_fp8
     add     rsp, 8
 
-.after_attn:
-    ; --- C. mHC Attention Post + mHC FFN Pre + post_attention_layernorm ---
     mov     edi, r12d
-    call    enq_hc_post
+    xor     esi, esi                                ; shared_in = 0
+    mov     edx, [g_lamp_slot]                      ; attn slot
+    call    enq_lamport_ar2
 
+.after_attn:
+    ; --- C. (mHC Attention Post already fused into Attention Lamport AR!)
+    ;        mHC FFN Pre + fused post_attention_layernorm ---
     mov     edi, r12d
     mov     rsi, [r13 + Glm53Layer.hc_ffn_fn]
     mov     rdx, [r13 + Glm53Layer.hc_ffn_base]
     mov     rcx, [r13 + Glm53Layer.hc_ffn_scale]
-    call    enq_hc_pre
-
-    mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.x_norm]
-    mov     rdx, [rbx + Glm53GpuState.x_col]
-    mov     rcx, [r13 + Glm53Layer.post_norm]
-    mov     r8d, GLM_HIDDEN
-    call    enq_rmsnorm
+    mov     r8,  [r13 + Glm53Layer.post_norm]
+    call    enq_hc_pre_norm
 
     ; --- D. MLP (Dense L0..L2 or MoE L3..L44) ---
     cmp     dword [r13 + Glm53Layer.is_dense], 0
     je      .do_moe
 
-    ; === Dense FP8 MLP (L0..L2) ===
+    ; === Dense FP8 MLP (L0..L2, TP2: 6144 inter/GPU) ===
     push    qword GLM_HIDDEN
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.mlp_gate]
     mov     rdx, [rbx + Glm53GpuState.x_norm]
     mov     rcx, [r13 + Glm53Layer.dense_g_w]
     mov     r8,  [r13 + Glm53Layer.dense_g_s]
-    mov     r9d, GLM_DENSE_INTER
+    mov     r9d, GLM_DENSE_INTER_LOCAL
     call    enq_gemv_fp8
     add     rsp, 8
 
@@ -1142,8 +1305,8 @@ run_token_step:
     mov     rdx, [rbx + Glm53GpuState.x_norm]
     mov     rcx, [r13 + Glm53Layer.dense_u_w]
     mov     r8,  [r13 + Glm53Layer.dense_u_s]
-    mov     r9d, GLM_DENSE_INTER
-    call    enq_gemv_fp8
+    mov     r9d, GLM_DENSE_INTER_LOCAL
+    call    enq_gemv_fp8_nobar
     add     rsp, 8
 
     mov     edi, r12d
@@ -1154,31 +1317,42 @@ run_token_step:
     mov     [rax + 8],  rcx
     mov     rcx, [rbx + Glm53GpuState.mlp_up]
     mov     [rax + 16], rcx
-    mov     dword [rax + 24], GLM_DENSE_INTER
+    mov     dword [rax + 24], GLM_DENSE_INTER_LOCAL
     mov     dword [rax + 28], 0
     mov     edi, r12d
     lea     rcx, [g_kdesc]
     mov     rsi, [rcx + KID_SWIGLU_CLAMP*8]
     mov     rdx, rax
-    mov     ecx, GLM_DENSE_INTER
+    mov     ecx, GLM_DENSE_INTER_LOCAL
     mov     r8d, 256
     xor     r9d, r9d
     call    kfd_mgpu_enqueue
 
-    push    qword GLM_DENSE_INTER
+    push    qword GLM_DENSE_INTER_LOCAL
     mov     edi, r12d
-    mov     rsi, [rbx + Glm53GpuState.blk_out]
+    mov     rsi, [rbx + Glm53GpuState.moe_local]
     mov     rdx, [rbx + Glm53GpuState.mlp_gate]
     mov     rcx, [r13 + Glm53Layer.dense_d_w]
     mov     r8,  [r13 + Glm53Layer.dense_d_s]
     mov     r9d, GLM_HIDDEN
     call    enq_gemv_fp8
     add     rsp, 8
+
+    ; 1-hop Lamport AR for TP2 Dense MLP (slot = (g_lamp_slot + 1) % 3)
+    mov     edx, [g_lamp_slot]
+    inc     edx
+    cmp     edx, 3
+    jb      .d_sl_ok
+    xor     edx, edx
+.d_sl_ok:
+    mov     edi, r12d
+    xor     esi, esi                                ; shared_in = 0
+    call    enq_lamport_ar2
     jmp     .after_mlp
 
 .do_moe:
     ; === Sparse MoE (288E top-8 EP2 + 1 Shared Expert, Quark MXFP4) ===
-    ; 1. Router GEMV [288, 4096]
+    ; Group 1 (concurrent, both read x_norm!): Router GEMV [288, 4096] + Shared Gate+Up+SwiGLU
     mov     edi, r12d
     mov     rsi, [rbx + Glm53GpuState.router_logits]
     mov     rdx, [rbx + Glm53GpuState.x_norm]
@@ -1187,7 +1361,35 @@ run_token_step:
     mov     r9d, GLM_HIDDEN
     call    enq_gemv_bf16
 
-    ; 2. Top-8 Router with EP2 local mask
+    mov     edi, r12d
+    mov     esi, 64
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.sh_mid]
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
+    mov     [rax + 8],  rcx
+    mov     rcx, [rbx + Glm53GpuState.sh_id_zero]
+    mov     [rax + 16], rcx
+    mov     rcx, [r13 + Glm53Layer.sh_g_w]
+    mov     [rax + 24], rcx
+    mov     rcx, [r13 + Glm53Layer.sh_g_s]
+    mov     [rax + 32], rcx
+    mov     rcx, [r13 + Glm53Layer.sh_u_w]
+    mov     [rax + 40], rcx
+    mov     rcx, [r13 + Glm53Layer.sh_u_s]
+    mov     [rax + 48], rcx
+    mov     dword [rax + 56], 1
+    mov     dword [rax + 60], 0
+    mov     edi, r12d
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_MOE_GU*8]
+    mov     rdx, rax
+    mov     ecx, (GLM_MOE_INTER * 32)
+    mov     r8d, 32
+    mov     r9d, 64
+    call    kfd_mgpu_enqueue
+
+    ; Group 2 (concurrent!): Top-8 Router + Shared Expert Down -> sh_out
     mov     edi, r12d
     mov     esi, 48
     call    alloc_karg
@@ -1210,6 +1412,32 @@ run_token_step:
     mov     ecx, 32
     mov     r8d, 32
     xor     r9d, r9d
+    call    kfd_mgpu_enqueue
+
+    mov     edi, r12d
+    mov     esi, 56
+    call    alloc_karg
+    mov     rcx, [rbx + Glm53GpuState.sh_out]
+    mov     [rax],      rcx
+    mov     rcx, [rbx + Glm53GpuState.sh_mid]
+    mov     [rax + 8],  rcx
+    mov     rcx, [rbx + Glm53GpuState.sh_id_zero]
+    mov     [rax + 16], rcx
+    mov     rcx, [rbx + Glm53GpuState.sh_w_one]
+    mov     [rax + 24], rcx
+    mov     rcx, [r13 + Glm53Layer.sh_d_w]
+    mov     [rax + 32], rcx
+    mov     rcx, [r13 + Glm53Layer.sh_d_s]
+    mov     [rax + 40], rcx
+    mov     dword [rax + 48], 1
+    mov     dword [rax + 52], 0
+    mov     edi, r12d
+    lea     rcx, [g_kdesc]
+    mov     rsi, [rcx + KID_MOE_DN*8]
+    mov     rdx, rax
+    mov     ecx, (GLM_HIDDEN * 32)
+    mov     r8d, 32
+    mov     r9d, 64
     call    kfd_mgpu_enqueue
 
     ; 3. Routed experts Gate+Up+SwiGLU (8 slots)
@@ -1238,7 +1466,7 @@ run_token_step:
     mov     rdx, rax
     mov     ecx, (GLM_N_EXPERT_USED * GLM_MOE_INTER * 32)
     mov     r8d, 32
-    mov     r9d, 32
+    mov     r9d, 64
     call    kfd_mgpu_enqueue
 
     ; 4. Routed experts Down+Accum (8 slots) -> moe_local
@@ -1265,119 +1493,33 @@ run_token_step:
     mov     rdx, rax
     mov     ecx, (GLM_HIDDEN * 32)
     mov     r8d, 32
-    mov     r9d, 32
+    mov     r9d, 64
     call    kfd_mgpu_enqueue
 
-    ; 5. Shared expert Gate+Up+SwiGLU (1 slot) -> sh_mid
+    ; 7. 2-GPU Zero-Host-Sync Lamport AllReduce + Shared Add -> blk_out (slot = (g_lamp_slot + 1) % 3)
+    mov     edx, [g_lamp_slot]
+    inc     edx
+    cmp     edx, 3
+    jb      .m_sl_ok
+    xor     edx, edx
+.m_sl_ok:
     mov     edi, r12d
-    mov     esi, 64
-    call    alloc_karg
-    mov     rcx, [rbx + Glm53GpuState.sh_mid]
-    mov     [rax],      rcx
-    mov     rcx, [rbx + Glm53GpuState.x_norm]
-    mov     [rax + 8],  rcx
-    mov     rcx, [rbx + Glm53GpuState.sh_id_zero]
-    mov     [rax + 16], rcx
-    mov     rcx, [r13 + Glm53Layer.sh_g_w]
-    mov     [rax + 24], rcx
-    mov     rcx, [r13 + Glm53Layer.sh_g_s]
-    mov     [rax + 32], rcx
-    mov     rcx, [r13 + Glm53Layer.sh_u_w]
-    mov     [rax + 40], rcx
-    mov     rcx, [r13 + Glm53Layer.sh_u_s]
-    mov     [rax + 48], rcx
-    mov     dword [rax + 56], 1
-    mov     dword [rax + 60], 0
-    mov     edi, r12d
-    lea     rcx, [g_kdesc]
-    mov     rsi, [rcx + KID_MOE_GU*8]
-    mov     rdx, rax
-    mov     ecx, (GLM_MOE_INTER * 32)
-    mov     r8d, 32
-    mov     r9d, 32
-    call    kfd_mgpu_enqueue
-
-    ; 6. Shared expert Down (1 slot, w=1.0) -> sh_out
-    mov     edi, r12d
-    mov     esi, 56
-    call    alloc_karg
-    mov     rcx, [rbx + Glm53GpuState.sh_out]
-    mov     [rax],      rcx
-    mov     rcx, [rbx + Glm53GpuState.sh_mid]
-    mov     [rax + 8],  rcx
-    mov     rcx, [rbx + Glm53GpuState.sh_id_zero]
-    mov     [rax + 16], rcx
-    mov     rcx, [rbx + Glm53GpuState.sh_w_one]
-    mov     [rax + 24], rcx
-    mov     rcx, [r13 + Glm53Layer.sh_d_w]
-    mov     [rax + 32], rcx
-    mov     rcx, [r13 + Glm53Layer.sh_d_s]
-    mov     [rax + 40], rcx
-    mov     dword [rax + 48], 1
-    mov     dword [rax + 52], 0
-    mov     edi, r12d
-    lea     rcx, [g_kdesc]
-    mov     rsi, [rcx + KID_MOE_DN*8]
-    mov     rdx, rax
-    mov     ecx, (GLM_HIDDEN * 32)
-    mov     r8d, 32
-    mov     r9d, 32
-    call    kfd_mgpu_enqueue
-
-    ; 7. 2-GPU Zero-Host-Sync Lamport AllReduce + Shared Add -> blk_out
-    mov     edi, r12d
-    xor     edi, 1                                  ; peer gpu
-    call    get_gpu_state
-    mov     r14, [rax + Glm53GpuState.inbox_p2p]    ; peer_inbox
-
-    mov     edi, r12d
-    mov     esi, 56
-    call    alloc_karg
-    mov     rcx, [rbx + Glm53GpuState.blk_out]
-    mov     [rax],      rcx
-    mov     rcx, [rbx + Glm53GpuState.moe_local]
-    mov     [rax + 8],  rcx
-    mov     rcx, [rbx + Glm53GpuState.sh_out]
-    mov     [rax + 16], rcx
-    mov     rcx, [rbx + Glm53GpuState.inbox_p2p]
-    mov     [rax + 24], rcx
-    mov     [rax + 32], r14
-    mov     ecx, [g_lamp_slot]
-    mov     [rax + 40], ecx                         ; cur_slot
-    add     ecx, 2
-    cmp     ecx, 3
-    jb      .clr_ok
-    sub     ecx, 3
-.clr_ok:
-    mov     [rax + 44], ecx                         ; clr_slot = (cur + 2) % 3
-    mov     dword [rax + 48], GLM_HIDDEN
-    mov     dword [rax + 52], 0
-    mov     edi, r12d
-    lea     rcx, [g_kdesc]
-    mov     rsi, [rcx + KID_LAMP_AR2*8]
-    mov     rdx, rax
-    mov     ecx, 1024                               ; (4096/256) * 64
-    mov     r8d, 64
-    xor     r9d, r9d
-    call    kfd_mgpu_enqueue_sys
+    mov     rsi, [rbx + Glm53GpuState.sh_out]
+    call    enq_lamport_ar2
 
 .after_mlp:
-    ; --- E. mHC FFN Post ---
-    mov     edi, r12d
-    call    enq_hc_post
+    ; --- E. (mHC FFN Post already fused into MLP Lamport AR!) ---
 
     inc     r12d
     cmp     r12d, GLM_EP_SIZE
     jl      .gpu_layer_lp
 
-    ; Advance Lamport slot after MoE layer (both GPUs used same slot!)
-    cmp     r15d, GLM_N_DENSE
-    jl      .next_layer
+    ; Advance Lamport slot by 2 (1 for TP2 Attn AR, 1 for TP2 Dense / EP2 MoE AR)
     mov     eax, [g_lamp_slot]
-    inc     eax
+    add     eax, 2
     cmp     eax, 3
     jb      .sl_ok
-    xor     eax, eax
+    sub     eax, 3
 .sl_ok:
     mov     [g_lamp_slot], eax
 
@@ -1391,34 +1533,28 @@ run_token_step:
     call    get_gpu_state
     mov     rbx, rax
 
-    ; Collapse with w = {0.25, 0.25, 0.25, 0.25} -> x_col
+    ; Fused mean(streams) Collapse + Final RMSNorm -> x_norm
     xor     edi, edi
-    mov     esi, 32
+    mov     esi, 48
     call    alloc_karg
-    mov     rcx, [rbx + Glm53GpuState.x_col]
+    mov     rcx, [rbx + Glm53GpuState.x_norm]
     mov     [rax],      rcx
     mov     rcx, [rbx + Glm53GpuState.streams]
     mov     [rax + 8],  rcx
     mov     rcx, [rbx + Glm53GpuState.hc_mean_w]
     mov     [rax + 16], rcx
-    mov     dword [rax + 24], GLM_HIDDEN
-    mov     dword [rax + 28], 0
+    mov     rcx, [g_glm_final_norm]
+    mov     [rax + 24], rcx
+    mov     dword [rax + 32], GLM_HIDDEN
+    mov     dword [rax + 36], GLM_RMS_EPS_F32
     xor     edi, edi
     lea     rcx, [g_kdesc]
-    mov     rsi, [rcx + KID_HC_COLLAPSE*8]
+    mov     rsi, [rcx + KID_HC_COL_NORM*8]
     mov     rdx, rax
-    mov     ecx, GLM_HIDDEN
+    mov     ecx, 256
     mov     r8d, 256
-    xor     r9d, r9d
-    call    kfd_mgpu_enqueue
-
-    ; Final RMSNorm -> x_norm
-    xor     edi, edi
-    mov     rsi, [rbx + Glm53GpuState.x_norm]
-    mov     rdx, [rbx + Glm53GpuState.x_col]
-    mov     rcx, [g_glm_final_norm]
-    mov     r8d, GLM_HIDDEN
-    call    enq_rmsnorm
+    mov     r9d, 16416
+    call    kfd_mgpu_enqueue_norel
 
     ; LM head BF16 GEMV [154880, 4096] -> logits
     xor     edi, edi

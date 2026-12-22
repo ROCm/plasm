@@ -71,6 +71,14 @@ static void load_kern_4(const char *name, void *va[NG]) { load_kern_dir_4(KDIR, 
 
 static void *ka_buf[NG];
 static size_t ka_off[NG];
+/* Include the first repeated task for each persistent MoE kernel. */
+static const uint32_t persist_counts[] = {1, 8, 9, 15, 16, 17, 19, 20, 32, 33};
+
+static int still_filled(const uint8_t *p, size_t n, uint8_t fill) {
+    for (size_t i = 0; i < n; ++i) if (p[i] != fill) return 0;
+    return 1;
+}
+
 static void reset_ka(void) { for (int g = 0; g < NG; g++) ka_off[g] = 0; }
 static void *alloc_ka(int g, size_t sz) {
     sz = (sz + 63) & ~63ULL;
@@ -1335,8 +1343,9 @@ static int test_lamp_ar1hop(void) {
     return total_errs;
 }
 
-static int test_wave7_kernels(void) {
+static int test_wave7_kernels(int only) {
     int total_errs = 0;
+    if (only == 0) {
 
     /* === Test 19: k_cb_gemm_bf16_m64_n64_ab_rs TP4 (M=30 & M=64, N=8192, K=2048, flags=2) === */
     {
@@ -1558,13 +1567,13 @@ static int test_wave7_kernels(void) {
         *(uint32_t *)(ka1 + 0x48) = M; *(uint32_t *)(ka1 + 0x4C) = N; *(uint32_t *)(ka1 + 0x50) = K;
         *(uint32_t *)(ka1 + 0x54) = N * (K / 2); *(uint32_t *)(ka1 + 0x58) = N * (K / 32);
         *(uint32_t *)(ka1 + 0x5C) = 0; *(uint64_t *)(ka1 + 0x60) = (uint64_t)meta;
-        kfd_mgpu_enqueue(0, k_gu[0], ka1, 1024 * 32, 32, 26624);
+        kfd_mgpu_enqueue(0, k_gu[0], ka1, 2560 * 32, 32, 26624);
 
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
         memcpy(ka2, ka1, 128);
         *(uint64_t *)(ka2 + 0x00) = (uint64_t)out2; *(uint64_t *)(ka2 + 0x08) = (uint64_t)sc2;
         *(uint64_t *)(ka2 + 0x40) = (uint64_t)el2;
-        kfd_mgpu_enqueue(0, k_gu[0], ka2, 1024 * 32, 32, 26624);
+        kfd_mgpu_enqueue(0, k_gu[0], ka2, 2560 * 32, 32, 26624);
         if (kfd_mgpu_sync_all() < 0) return 1;
 
         int errs = 0;
@@ -1840,20 +1849,22 @@ static int test_wave7_kernels(void) {
         load_kern_4("k_cb_moe_dn_mxfp4_persist.bin", k_dn16);
         load_kern_4("k_cb_moe_dn_mxfp4_m32_persist.bin", k_dn32);
 
-        const uint32_t N = 4096, K = 4096;
-        float   *O1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)16 * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        const uint32_t N = 4096, K = 4096, rows = 33 * 16;
+        float   *O1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)rows * N * 4, KFD_ALLOC_VRAM_PUBLIC);
         float   *O2  = (float *)kfd_mgpu_alloc_vram(0, (size_t)32 * N * 4, KFD_ALLOC_VRAM_PUBLIC);
-        uint8_t *A   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)32 * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
-        uint8_t *As  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)32 * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *A   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)rows * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *As  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)rows * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
         uint8_t *W   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
         uint8_t *Ws  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
         uint32_t *el = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
         uint32_t *mt = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
-        for (size_t i = 0; i < (size_t)32 * (K / 2); i++) A[i] = (uint8_t)(((i * 37) & 0x77) | 0x11);
-        for (size_t i = 0; i < (size_t)32 * (K / 32); i++) As[i] = 127;
+        for (size_t i = 0; i < (size_t)rows * (K / 2); i++) A[i] = (uint8_t)(((i * 37) & 0x77) | 0x11);
+        for (size_t i = 0; i < (size_t)rows * (K / 32); i++) As[i] = 127;
         for (size_t i = 0; i < (size_t)N * (K / 2); i++) W[i] = (uint8_t)(((i * 29) & 0x77) | 0x22);
         for (size_t i = 0; i < (size_t)N * (K / 32); i++) Ws[i] = (uint8_t)(124 + (i % 5));
-        el[0] = 0u | (16u << 8);
+        /* Every 16-row input has the same bytes and uses expert zero. */
+        for (uint32_t t = 0; t < 33; ++t) el[t] = 16u << 8;
+        memset(O2, 0xff, (size_t)32 * N * sizeof(float));
         mt[0] = 1;
         __sync_synchronize();
         reset_ka();
@@ -1864,7 +1875,7 @@ static int test_wave7_kernels(void) {
         *(uint32_t *)(ka1 + 0x3C) = 16 * (K / 2); *(uint32_t *)(ka1 + 0x40) = 16 * (K / 32);
         *(uint32_t *)(ka1 + 0x44) = N * (K / 2); *(uint32_t *)(ka1 + 0x48) = N * (K / 32);
         *(uint32_t *)(ka1 + 0x4C) = 0; *(uint64_t *)(ka1 + 0x50) = (uint64_t)mt;
-        kfd_mgpu_enqueue(0, k_dn16[0], ka1, 1024 * 64, 64, 45056);
+
 
         uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
         memcpy(ka2, ka1, 128);
@@ -1874,7 +1885,25 @@ static int test_wave7_kernels(void) {
         kfd_mgpu_enqueue(0, k_dn32[0], ka2, 1024 * 128, 128, 73728);
         if (kfd_mgpu_sync_all() < 0) return 1;
         int errs = 0;
-        for (size_t i = 0; i < (size_t)16 * N; i++) if (fabsf(O1[i] - O2[i]) > 1e-4f) errs++;
+        /* O2 holds one M32 reference. Only its first 16 rows are live. */
+        for (size_t p = 0; p < sizeof(persist_counts) / sizeof(persist_counts[0]); ++p) {
+            const uint32_t live = persist_counts[p];
+            mt[0] = live;
+            memset(O1, 0xff, (size_t)rows * N * sizeof(float));  /* NaN poison */
+            __sync_synchronize();
+            kfd_mgpu_enqueue(0, k_dn16[0], ka1, 1024 * 64, 64, 45056);
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (uint32_t t = 0; t < live; ++t) {
+                const float *out = O1 + (size_t)t * 16 * N;
+                for (size_t i = 0; i < (size_t)16 * N; ++i) {
+                    if (!isfinite(out[i]) || !isfinite(O2[i]) || fabsf(out[i] - O2[i]) > 1e-4f) {
+                        fprintf(stderr, "DN live=%u tile=%u word=%zu\n", live, t, i);
+                        ++errs;
+                        break;
+                    }
+                }
+            }
+        }
         printf("[%s] MoE DN M16 Persist (W=2 S=4 PAD=0 N64) vs M32 (errs=%d)\n",
                errs ? "FAIL" : "PASS", errs);
         total_errs += errs;
@@ -1955,25 +1984,955 @@ static int test_wave7_kernels(void) {
         total_errs += errs;
     }
 
+    }
+
+    if (only == 0 || only == 28) {
+        void *k_sk[NG];
+        load_kern_4("k_cb_gemm_bf16_m16_n64_ab_sk.bin", k_sk);
+        const uint32_t maxM = 24, N = 256, K = 1024;
+        uint16_t *A = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)maxM * K * 2, KFD_ALLOC_VRAM_PUBLIC);
+        uint16_t *B = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)N * K * 2, KFD_ALLOC_VRAM_PUBLIC);
+        float    *C_f32 = (float *)kfd_mgpu_alloc_vram(0, (size_t)maxM * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint16_t *C_bf  = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)maxM * N * 2, KFD_ALLOC_VRAM_PUBLIC);
+        float    *part  = (float *)kfd_mgpu_alloc_vram(0, (size_t)8 * maxM * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *tdone = (uint32_t *)kfd_mgpu_alloc_vram(0, 4096, KFD_ALLOC_VRAM_PUBLIC);
+        memset(tdone, 0, 4096);
+        for (size_t i = 0; i < (size_t)maxM * K; i++) A[i] = f32_to_bf16_rne(0.05f * sinf((float)i * 0.013f));
+        for (size_t i = 0; i < (size_t)N * K; i++)    B[i] = f32_to_bf16_rne(0.05f * cosf((float)i * 0.017f));
+        __sync_synchronize();
+
+        uint32_t Ms[2] = {8, 24}, sks[4] = {1, 2, 4, 8};
+        int errs = 0;
+        float max_err = 0.0f;
+        for (int mi = 0; mi < 2; mi++) {
+            uint32_t M = Ms[mi], mt = (M + 15) / 16, nt = N / 64;
+            /* CPU exact reference */
+            float *ref = (float *)calloc((size_t)M * N, sizeof(float));
+            for (uint32_t m = 0; m < M; m++)
+                for (uint32_t n = 0; n < N; n++) {
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; k++)
+                        acc += bf16_to_f32(A[(size_t)m * K + k]) * bf16_to_f32(B[(size_t)n * K + k]);
+                    ref[(size_t)m * N + n] = acc;
+                }
+            for (int si = 0; si < 4; si++) {
+                uint32_t sk = sks[si];
+                /* Run 2 back-to-back iterations (F32 then BF16) WITHOUT clearing tdone! */
+                for (int flg = 0; flg < 2; flg++) {
+                    reset_ka();
+                    uint8_t *ka = (uint8_t *)alloc_ka(0, 64);
+                    *(uint64_t *)(ka + 0x00) = (uint64_t)(flg ? (void *)C_bf : (void *)C_f32);
+                    *(uint64_t *)(ka + 0x08) = (uint64_t)A;
+                    *(uint64_t *)(ka + 0x10) = (uint64_t)B;
+                    *(uint32_t *)(ka + 0x18) = M;
+                    *(uint32_t *)(ka + 0x1C) = N;
+                    *(uint32_t *)(ka + 0x20) = K;
+                    *(uint32_t *)(ka + 0x24) = sk;
+                    *(uint32_t *)(ka + 0x28) = (uint32_t)flg;
+                    *(uint32_t *)(ka + 0x2C) = 0;
+                    *(uint64_t *)(ka + 0x30) = (uint64_t)part;
+                    *(uint64_t *)(ka + 0x38) = (uint64_t)tdone;
+                    kfd_mgpu_enqueue(0, k_sk[0], ka, mt * nt * sk * 32, 32, 34560);
+                    if (kfd_mgpu_sync_all() < 0) { free(ref); return 1; }
+                    for (uint32_t t = 0; t < mt * nt; t++) if (tdone[t] != 0) errs++;
+                    float tol = flg ? 0.05f : 0.02f;
+                    for (size_t i = 0; i < (size_t)M * N; i++) {
+                        float got = flg ? bf16_to_f32(C_bf[i]) : C_f32[i];
+                        if (!isfinite(got) || !isfinite(ref[i])) { errs++; continue; }
+                        float e = fabsf(got - ref[i]);
+                        if (e > max_err) max_err = e;
+                        if (e > tol) errs++;
+                    }
+                }
+            }
+            free(ref);
+        }
+        printf("[%s] BF16 M16_N64_AB_SK Single-Pass Atomic Split-K (M=8,24 sk=1,2,4,8 F32+BF16 self-reset, max_err=%.5f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
+    /* === Test 29: Single-Pass Atomic Split-K FP8 M16_N64_AB_SK (non-64 N=272, sk=1,2,4,8, self-reset) === */
+    if (only == 0 || only == 29) {
+        void *k_f8sk[NG];
+        load_kern_4("k_cb_gemm_fp8_m16_n64_ab_sk.bin", k_f8sk);
+        const uint32_t M = 20, N = 272, K = 1024;
+        uint32_t mt = (M + 15) / 16, nt = (N + 63) / 64;
+        uint8_t  *A = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M * K, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *B = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)N * K, KFD_ALLOC_VRAM_PUBLIC);
+        float    *scA = (float *)kfd_mgpu_alloc_vram(0, M * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *scB = (float *)kfd_mgpu_alloc_vram(0, N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *C1  = (float *)kfd_mgpu_alloc_vram(0, (size_t)M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        float    *C2  = (float *)kfd_mgpu_alloc_vram(0, (size_t)M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint16_t *Cbf = (uint16_t *)kfd_mgpu_alloc_vram(0, (size_t)M * N * 2, KFD_ALLOC_VRAM_PUBLIC);
+        float    *part  = (float *)kfd_mgpu_alloc_vram(0, (size_t)8 * M * N * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *tdone = (uint32_t *)kfd_mgpu_alloc_vram(0, 4096, KFD_ALLOC_VRAM_PUBLIC);
+        memset(tdone, 0, 4096);
+        /* Valid OCP E4M3 codes (0x38 = 1.0, 0x30 = 0.5, 0xB8 = -1.0, 0xB0 = -0.5) */
+        const uint8_t lut[4] = {0x38, 0x30, 0xB8, 0xB0};
+        for (size_t i = 0; i < (size_t)M * K; i++) A[i] = lut[(i * 7 + 3) & 3];
+        for (size_t i = 0; i < (size_t)N * K; i++) B[i] = lut[(i * 11 + 5) & 3];
+        for (uint32_t i = 0; i < M; i++) scA[i] = 0.02f + 0.003f * (float)i;
+        for (uint32_t i = 0; i < N; i++) scB[i] = 0.03f + 0.001f * (float)(i & 15);
+        __sync_synchronize();
+
+        /* Baseline sk=1 -> C1 (keep immutable host template outside reset_ka arena!) */
+        uint8_t ka_tmpl[80];
+        memset(ka_tmpl, 0, sizeof(ka_tmpl));
+        *(uint64_t *)(ka_tmpl + 0x00) = (uint64_t)C1; *(uint64_t *)(ka_tmpl + 0x08) = (uint64_t)A; *(uint64_t *)(ka_tmpl + 0x10) = (uint64_t)B;
+        *(uint32_t *)(ka_tmpl + 0x18) = M; *(uint32_t *)(ka_tmpl + 0x1C) = N; *(uint32_t *)(ka_tmpl + 0x20) = K;
+        *(uint32_t *)(ka_tmpl + 0x24) = 1; *(uint32_t *)(ka_tmpl + 0x28) = 0; *(uint32_t *)(ka_tmpl + 0x2C) = 0;
+        *(uint64_t *)(ka_tmpl + 0x30) = (uint64_t)scB; *(uint64_t *)(ka_tmpl + 0x38) = (uint64_t)scA;
+        *(uint64_t *)(ka_tmpl + 0x40) = (uint64_t)part; *(uint64_t *)(ka_tmpl + 0x48) = (uint64_t)tdone;
+
+        reset_ka();
+        uint8_t *ka0 = (uint8_t *)alloc_ka(0, 80);
+        memcpy(ka0, ka_tmpl, 80);
+        kfd_mgpu_enqueue(0, k_f8sk[0], ka0, mt * nt * 32, 32, 34560);
+        if (kfd_mgpu_sync_all() < 0) return 1;
+
+        uint32_t sks[3] = {2, 4, 8};
+        int errs = 0;
+        float max_err = 0.0f;
+        for (int si = 0; si < 3; si++) {
+            uint32_t sk = sks[si];
+            for (int flg = 0; flg < 2; flg++) {
+                reset_ka();
+                uint8_t *ka = (uint8_t *)alloc_ka(0, 80);
+                memcpy(ka, ka_tmpl, 80);
+                *(uint64_t *)(ka + 0x00) = (uint64_t)(flg ? (void *)Cbf : (void *)C2);
+                *(uint32_t *)(ka + 0x24) = sk;
+                *(uint32_t *)(ka + 0x28) = (uint32_t)flg;
+                kfd_mgpu_enqueue(0, k_f8sk[0], ka, mt * nt * sk * 32, 32, 34560);
+                if (kfd_mgpu_sync_all() < 0) return 1;
+                for (uint32_t t = 0; t < mt * nt; t++) if (tdone[t] != 0) errs++;
+                float tol = flg ? 0.02f : 1e-3f;
+                for (size_t i = 0; i < (size_t)M * N; i++) {
+                    float got = flg ? bf16_to_f32(Cbf[i]) : C2[i];
+                    if (!isfinite(got) || !isfinite(C1[i])) { errs++; continue; }
+                    float e = fabsf(got - C1[i]);
+                    if (e > max_err) max_err = e;
+                    if (e > tol) errs++;
+                }
+            }
+        }
+        printf("[%s] FP8 M16_N64_AB_SK Single-Pass Atomic Split-K (M=20 N=272 sk=2,4,8 F32+BF16 self-reset, max_err=%.5f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
+    /* === Test 30: Dynamic grid_wgs k_cb_moe_gather_persist (grid_wgs=64 vs 1024 parity) === */
+    if (only == 0 || only == 30) {
+        void *k_gath[NG];
+        load_kern_4("k_cb_moe_gather_persist.bin", k_gath);
+        const uint32_t n_tiles = 20, total_rows = n_tiles * 16, M = 32;
+        uint8_t *src_a = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M * 2048, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *src_s = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M * 128, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *dst_a1 = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)total_rows * 2048, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *dst_s1 = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)total_rows * 128, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *dst_a2 = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)total_rows * 2048, KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t *dst_s2 = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)total_rows * 128, KFD_ALLOC_VRAM_PUBLIC);
+        int32_t *tids   = (int32_t *)kfd_mgpu_alloc_vram(0, (size_t)total_rows * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *meta  = (uint32_t *)kfd_mgpu_alloc_vram(0, 64, KFD_ALLOC_VRAM_PUBLIC);
+        for (size_t i = 0; i < (size_t)M * 2048; i++) src_a[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+        for (size_t i = 0; i < (size_t)M * 128; i++)  src_s[i] = (uint8_t)(0x70 + (i & 15));
+        for (uint32_t r = 0; r < total_rows; r++) tids[r] = ((r % 5) == 4) ? -1 : (int32_t)(r % M);
+        meta[0] = n_tiles;
+        memset(dst_a1, 0xAA, (size_t)total_rows * 2048); memset(dst_s1, 0xAA, (size_t)total_rows * 128);
+        memset(dst_a2, 0x55, (size_t)total_rows * 2048); memset(dst_s2, 0x55, (size_t)total_rows * 128);
+        __sync_synchronize();
+
+        reset_ka();
+        uint8_t *ka1 = (uint8_t *)alloc_ka(0, 64);
+        *(uint64_t *)(ka1 + 0x00) = (uint64_t)dst_a1; *(uint64_t *)(ka1 + 0x08) = (uint64_t)dst_s1;
+        *(uint64_t *)(ka1 + 0x10) = (uint64_t)src_a;  *(uint64_t *)(ka1 + 0x18) = (uint64_t)src_s;
+        *(uint64_t *)(ka1 + 0x20) = (uint64_t)tids;   *(uint64_t *)(ka1 + 0x28) = (uint64_t)meta;
+        *(uint32_t *)(ka1 + 0x30) = 0; *(uint32_t *)(ka1 + 0x34) = 4; *(uint32_t *)(ka1 + 0x38) = 0; *(uint32_t *)(ka1 + 0x3C) = 0;
+        kfd_mgpu_enqueue(0, k_gath[0], ka1, 1024 * 64, 64, 0);
+
+        uint8_t *ka2 = (uint8_t *)alloc_ka(0, 64);
+        memcpy(ka2, ka1, 64);
+        *(uint64_t *)(ka2 + 0x00) = (uint64_t)dst_a2; *(uint64_t *)(ka2 + 0x08) = (uint64_t)dst_s2;
+        *(uint32_t *)(ka2 + 0x38) = 64;
+        kfd_mgpu_enqueue(0, k_gath[0], ka2, 64 * 64, 64, 0);
+        if (kfd_mgpu_sync_all() < 0) return 1;
+
+        int errs = 0;
+        for (size_t i = 0; i < (size_t)total_rows * 2048; i++) if (dst_a1[i] != dst_a2[i]) errs++;
+        for (size_t i = 0; i < (size_t)total_rows * 128; i++)  if (dst_s1[i] != dst_s2[i]) errs++;
+        printf("[%s] Dynamic grid_wgs MoE Gather Persist (64 WGs vs 1024 WGs, 320 rows, errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 31: Persistent MoE GU+DN Megakernel (vs separate GU+DN, packed valid_rows, self-reset) === */
+
+    if (only == 0 || only == 31) {
+        void *k_4wg[NG], *k_rbc[NG], *k_ref[NG];
+        load_kern_4("k_cb_lamp_ar1hop_attn_tail_4wg_tp4.bin", k_4wg);
+        load_kern_4("k_cb_reduce_splitk_bcast8k_bf16.bin", k_rbc);
+        load_kern_4("k_cb_lamp_ar1hop_attn_tail_bf16.bin", k_ref);
+
+        const uint32_t maxM = 64, H = 8192, maxSK = 4;
+        float    *skp[NG], *xh_ref[NG], *xh_4w[NG];
+        uint16_t *loc[NG], *obf_ref[NG], *obf_4w[NG], *rgw[NG], *pfw[NG];
+        uint32_t *ssq[NG];
+        void     *rs_ref[NG], *rs_4w[NG];
+        for (int g = 0; g < NG; g++) {
+            skp[g]     = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxSK * maxM * H * 4, KFD_ALLOC_VRAM_PUBLIC);
+            loc[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            xh_ref[g]  = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 4, KFD_ALLOC_VRAM_PUBLIC);
+            xh_4w[g]   = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 4, KFD_ALLOC_VRAM_PUBLIC);
+            obf_ref[g] = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            obf_4w[g]  = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            rgw[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            pfw[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            ssq[g]     = (uint32_t *)kfd_mgpu_alloc_vram(g, 8192, KFD_ALLOC_VRAM_PUBLIC);
+            rs_ref[g]  = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            rs_4w[g]   = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            for (size_t i = 0; i < 8192 / 4; i++) ssq[g][i] = 0x80000000u;
+            for (int sl = 0; sl < 3; sl++) {
+                for (int p = 0; p < NG; p++) {
+                    uint32_t *r0 = (uint32_t *)((uint8_t *)rs_ref[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    uint32_t *r1 = (uint32_t *)((uint8_t *)rs_4w[g]  + ((size_t)sl << 26) + ((size_t)p << 24));
+                    for (size_t i = 0; i < (size_t)maxM * H / 2; i++) { r0[i] = 0x80008000u; r1[i] = 0x80008000u; }
+                }
+            }
+            for (uint32_t d = 0; d < H; d++) {
+                rgw[g][d] = f32_to_bf16_rne(0.15f * sinf((float)d * 0.01f));
+                pfw[g][d] = f32_to_bf16_rne(0.05f * cosf((float)d * 0.02f));
+            }
+        }
+        uint32_t Ms[4] = {8, 32, 64, 16};
+        uint32_t SKs[4] = {2, 4, 2, 1};
+        int errs = 0;
+        float max_err = 0.0f;
+        float ep = 1e-8f, epre = 1e-5f, it = 1.0f / 0.3f;
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t M = Ms[ci], sk = SKs[ci];
+            uint32_t sl = (uint32_t)(ci % 3);
+            uint32_t rs_off = sl << 26;
+            uint32_t cur_ssq = sl * 2048u;
+            uint32_t clr_ssq = ((sl + 2u) % 3u) * 2048u;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H; i++) {
+                    float x0 = 0.2f * sinf((float)(i + ci * 17) * 0.003f);
+                    xh_ref[g][i] = x0; xh_4w[g][i] = x0;
+                    if (sk == 1) {
+                        float v = 0.3f * cosf((float)(i + g * 19 + ci * 7) * 0.005f);
+                        loc[g][i] = f32_to_bf16_rne(v);
+                        skp[g][i] = v;
+                    }
+                }
+                if (sk > 1) {
+                    for (uint32_t s = 0; s < sk; s++)
+                        for (size_t i = 0; i < (size_t)M * H; i++)
+                            skp[g][(size_t)s * M * H + i] = 0.1f * sinf((float)(i + g * 11 + s * 37 + ci * 5) * 0.007f);
+                }
+            }
+            __sync_synchronize();
+            reset_ka();
+            /* Reference: (sk > 1 ? reduce_splitk_bcast8k : bcast8k) + lamp_ar1hop_attn_tail */
+            if (sk > 1) {
+                for (int g = 0; g < NG; g++) {
+                    uint8_t *ka = (uint8_t *)alloc_ka(g, 112);
+                    for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_ref[p];
+                    *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g];
+                    *(uint64_t *)(ka + 0x48) = (uint64_t)skp[g];
+                    *(uint32_t *)(ka + 0x50) = M; *(uint32_t *)(ka + 0x54) = sk;
+                    *(uint32_t *)(ka + 0x58) = (uint32_t)g; *(uint32_t *)(ka + 0x5C) = rs_off;
+                    kfd_mgpu_enqueue(g, k_rbc[g], ka, M * 16 * 64, 64, 0);
+                }
+            } else {
+                void *k_bc[NG]; load_kern_4("k_cb_lamp_bcast8k_bf16.bin", k_bc);
+                for (int g = 0; g < NG; g++) {
+                    uint8_t *ka = (uint8_t *)alloc_ka(g, 96);
+                    for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_ref[p];
+                    *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g];
+                    *(uint32_t *)(ka + 0x48) = (uint32_t)g; *(uint32_t *)(ka + 0x4C) = M;
+                    *(uint32_t *)(ka + 0x54) = rs_off;
+                    kfd_mgpu_enqueue(g, k_bc[g], ka, M * 16 * 64, 64, 0);
+                }
+            }
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 80);
+                *(uint64_t *)(ka + 0x00) = (uint64_t)rs_ref[g]; *(uint64_t *)(ka + 0x08) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x10) = (uint64_t)xh_ref[g]; *(uint64_t *)(ka + 0x18) = (uint64_t)obf_ref[g];
+                *(uint64_t *)(ka + 0x20) = (uint64_t)rgw[g]; *(uint64_t *)(ka + 0x28) = (uint64_t)pfw[g];
+                *(uint32_t *)(ka + 0x30) = M; memcpy(ka + 0x34, &ep, 4); memcpy(ka + 0x38, &epre, 4); memcpy(ka + 0x3C, &it, 4);
+                *(uint32_t *)(ka + 0x40) = (uint32_t)g; *(uint32_t *)(ka + 0x44) = rs_off;
+                kfd_mgpu_enqueue(g, k_ref[g], ka, M * 256, 256, 32);
+            }
+            /* New 4-WG/token single-dispatch kernel */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 160);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_4w[p];
+                *(uint64_t *)(ka + 0x20) = (uint64_t)skp[g]; *(uint64_t *)(ka + 0x28) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x30) = (uint64_t)xh_4w[g]; *(uint64_t *)(ka + 0x38) = (uint64_t)obf_4w[g];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)rgw[g]; *(uint64_t *)(ka + 0x48) = (uint64_t)pfw[g];
+                *(uint64_t *)(ka + 0x50) = (uint64_t)ssq[g];
+                *(uint32_t *)(ka + 0x58) = M; *(uint32_t *)(ka + 0x5C) = sk;
+                memcpy(ka + 0x60, &ep, 4); memcpy(ka + 0x64, &epre, 4); memcpy(ka + 0x68, &it, 4);
+                *(uint32_t *)(ka + 0x6C) = (uint32_t)g; *(uint32_t *)(ka + 0x70) = rs_off;
+                *(uint32_t *)(ka + 0x74) = cur_ssq; *(uint32_t *)(ka + 0x78) = clr_ssq;
+                kfd_mgpu_enqueue(g, k_4wg[g], ka, (4 * M) * 256, 256, 32);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H; i++) {
+                    if (!isfinite(xh_4w[g][i]) || !isfinite(xh_ref[g][i])) { errs++; continue; }
+                    float e = fabsf(xh_4w[g][i] - xh_ref[g][i]);
+                    if (e > max_err) max_err = e;
+                    if (e > 1e-4f) errs++;
+                    float e2 = fabsf(bf16_to_f32(obf_4w[g][i]) - bf16_to_f32(obf_ref[g][i]));
+                    if (e2 > 2e-2f) errs++;
+                    if (g > 0 && (xh_4w[g][i] != xh_4w[0][i] || obf_4w[g][i] != obf_4w[0][i])) errs++;
+                }
+            }
+        }
+        printf("[%s] 4-WG/Token Fused 1-Hop AR+AttnTail TP4 (M=8,32,64,16 sk=2,4,2,1, max_err=%.6f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
+    /* === Test 32: 4-WG/token Fused 1-Hop post_exp Split-K + AG + PostFFN Tail vs 2-Kernel Ref (M=8,32,64,16; +/- next_inorm) === */
+    if (only == 0 || only == 32) {
+        void *k_4wg[NG], *k_pag[NG], *k_ref[NG];
+        load_kern_4("k_cb_lamp_ag_postffn_tail_4wg_tp4.bin", k_4wg);
+        load_kern_4("k_cb_reduce_splitk_push_ag_bf16.bin", k_pag);
+        load_kern_4("k_cb_lamp_ag_postffn_tail_bf16.bin", k_ref);
+
+        const uint32_t maxM = 64, H = 8192, Npg = 2048, maxSK = 8;
+        float    *skp[NG], *xh_ref[NG], *xh_4w[NG];
+        uint16_t *loc[NG], *obf_ref[NG], *obf_4w[NG], *pfw[NG], *rgw[NG], *niw[NG];
+        uint32_t *ssq[NG];
+        void     *ag_ref[NG], *ag_4w[NG];
+        for (int g = 0; g < NG; g++) {
+            skp[g]     = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxSK * maxM * Npg * 4, KFD_ALLOC_VRAM_PUBLIC);
+            loc[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * Npg * 2, KFD_ALLOC_VRAM_PUBLIC);
+            xh_ref[g]  = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 4, KFD_ALLOC_VRAM_PUBLIC);
+            xh_4w[g]   = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 4, KFD_ALLOC_VRAM_PUBLIC);
+            obf_ref[g] = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            obf_4w[g]  = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            pfw[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            rgw[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            niw[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H * 2, KFD_ALLOC_VRAM_PUBLIC);
+            ssq[g]     = (uint32_t *)kfd_mgpu_alloc_vram(g, 8192, KFD_ALLOC_VRAM_PUBLIC);
+            ag_ref[g]  = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            ag_4w[g]   = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            for (size_t i = 0; i < 8192 / 4; i++) ssq[g][i] = 0x80000000u;
+            for (int sl = 0; sl < 3; sl++) {
+                for (int p = 0; p < NG; p++) {
+                    uint32_t *a0 = (uint32_t *)((uint8_t *)ag_ref[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    uint32_t *a1 = (uint32_t *)((uint8_t *)ag_4w[g]  + ((size_t)sl << 26) + ((size_t)p << 24));
+                    for (size_t i = 0; i < (size_t)maxM * Npg / 2; i++) { a0[i] = 0x80008000u; a1[i] = 0x80008000u; }
+                }
+            }
+            for (uint32_t d = 0; d < H; d++) {
+                pfw[g][d] = f32_to_bf16_rne(0.08f * sinf((float)d * 0.013f));
+                rgw[g][d] = f32_to_bf16_rne(0.15f * cosf((float)d * 0.011f));
+                niw[g][d] = f32_to_bf16_rne(0.05f * sinf((float)d * 0.017f));
+            }
+        }
+        uint32_t Ms[4]  = {8, 32, 64, 16};
+        uint32_t SKs[4] = {8, 4, 2, 1};
+        int has_ni[4]   = {1, 0, 1, 1};
+        int errs = 0;
+        float max_err = 0.0f;
+        float ep = 1e-8f, en = 1e-5f, it = 1.0f / 0.3f;
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t M = Ms[ci], sk = SKs[ci];
+            uint32_t sl = (uint32_t)(ci % 3);
+            uint32_t ag_off = sl << 26;
+            uint32_t cur_ssq = sl * 2048u;
+            uint32_t clr_ssq = ((sl + 2u) % 3u) * 2048u;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H; i++) {
+                    float x0 = 0.25f * cosf((float)(i + ci * 23) * 0.004f);
+                    xh_ref[g][i] = x0; xh_4w[g][i] = x0;
+                }
+                for (size_t i = 0; i < (size_t)M * Npg; i++) {
+                    if (sk == 1) {
+                        float v = 0.2f * sinf((float)(i + g * 29 + ci * 13) * 0.006f);
+                        loc[g][i] = f32_to_bf16_rne(v);
+                        skp[g][i] = v;
+                    }
+                }
+                if (sk > 1) {
+                    for (uint32_t s = 0; s < sk; s++)
+                        for (size_t i = 0; i < (size_t)M * Npg; i++)
+                            skp[g][(size_t)s * M * Npg + i] = 0.08f * cosf((float)(i + g * 17 + s * 31 + ci * 3) * 0.009f);
+                }
+            }
+            __sync_synchronize();
+            reset_ka();
+            /* Reference: (sk > 1 ? reduce_splitk_push_ag : lamp_push_ag) + lamp_ag_postffn_tail */
+            if (sk > 1) {
+                for (int g = 0; g < NG; g++) {
+                    uint8_t *ka = (uint8_t *)alloc_ka(g, 112);
+                    for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)ag_ref[p];
+                    *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g];
+                    *(uint64_t *)(ka + 0x48) = (uint64_t)skp[g];
+                    *(uint32_t *)(ka + 0x50) = M; *(uint32_t *)(ka + 0x54) = sk;
+                    *(uint32_t *)(ka + 0x58) = (uint32_t)g; *(uint32_t *)(ka + 0x5C) = ag_off;
+                    kfd_mgpu_enqueue(g, k_pag[g], ka, M * 4 * 64, 64, 0);
+                }
+            } else {
+                void *k_pa[NG]; load_kern_4("k_cb_lamp_push_ag_bf16.bin", k_pa);
+                for (int g = 0; g < NG; g++) {
+                    uint8_t *ka = (uint8_t *)alloc_ka(g, 96);
+                    for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)ag_ref[p];
+                    *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g];
+                    *(uint32_t *)(ka + 0x48) = (uint32_t)g; *(uint32_t *)(ka + 0x4C) = M;
+                    *(uint32_t *)(ka + 0x50) = 1; *(uint32_t *)(ka + 0x54) = ag_off; /* col_shift=1 (8K) */
+                    kfd_mgpu_enqueue(g, k_pa[g], ka, (M << 2) * 64, 64, 0);
+                }
+            }
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 96);
+                *(uint64_t *)(ka + 0x00) = (uint64_t)ag_ref[g]; *(uint64_t *)(ka + 0x08) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x10) = (uint64_t)xh_ref[g]; *(uint64_t *)(ka + 0x18) = (uint64_t)obf_ref[g];
+                *(uint64_t *)(ka + 0x20) = (uint64_t)pfw[g]; *(uint64_t *)(ka + 0x28) = (uint64_t)rgw[g];
+                *(uint64_t *)(ka + 0x30) = has_ni[ci] ? (uint64_t)niw[g] : 0ULL;
+                *(uint32_t *)(ka + 0x38) = M; memcpy(ka + 0x3C, &ep, 4); memcpy(ka + 0x40, &en, 4); memcpy(ka + 0x44, &it, 4);
+                *(uint32_t *)(ka + 0x48) = (uint32_t)g; *(uint32_t *)(ka + 0x4C) = ag_off;
+                kfd_mgpu_enqueue(g, k_ref[g], ka, M * 256, 256, 32);
+            }
+            /* New 4-WG/token single-dispatch kernel */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 176);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)ag_4w[p];
+                *(uint64_t *)(ka + 0x20) = (uint64_t)skp[g]; *(uint64_t *)(ka + 0x28) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x30) = (uint64_t)xh_4w[g]; *(uint64_t *)(ka + 0x38) = (uint64_t)obf_4w[g];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)pfw[g]; *(uint64_t *)(ka + 0x48) = (uint64_t)rgw[g];
+                *(uint64_t *)(ka + 0x50) = has_ni[ci] ? (uint64_t)niw[g] : 0ULL;
+                *(uint64_t *)(ka + 0x58) = (uint64_t)ssq[g];
+                *(uint32_t *)(ka + 0x60) = M; *(uint32_t *)(ka + 0x64) = sk;
+                memcpy(ka + 0x68, &ep, 4); memcpy(ka + 0x6C, &en, 4); memcpy(ka + 0x70, &it, 4);
+                *(uint32_t *)(ka + 0x74) = (uint32_t)g; *(uint32_t *)(ka + 0x78) = ag_off;
+                *(uint32_t *)(ka + 0x7C) = cur_ssq; *(uint32_t *)(ka + 0x80) = clr_ssq;
+                kfd_mgpu_enqueue(g, k_4wg[g], ka, (4 * M) * 256, 256, 32);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H; i++) {
+                    if (!isfinite(xh_4w[g][i]) || !isfinite(xh_ref[g][i])) { errs++; continue; }
+                    float e = fabsf(xh_4w[g][i] - xh_ref[g][i]);
+                    if (e > max_err) max_err = e;
+                    if (e > 1e-4f) errs++;
+                    if (has_ni[ci]) {
+                        float e2 = fabsf(bf16_to_f32(obf_4w[g][i]) - bf16_to_f32(obf_ref[g][i]));
+                        if (e2 > 2e-2f) errs++;
+                    }
+                    if (g > 0 && xh_4w[g][i] != xh_4w[0][i]) errs++;
+                    if (g > 0 && has_ni[ci] && obf_4w[g][i] != obf_4w[0][i]) errs++;
+                }
+            }
+        }
+        printf("[%s] 4-WG/Token Fused 1-Hop AG+PostFFN TP4 (M=8,32,64,16 sk=8,4,2,1, max_err=%.6f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
+    /* === Test 33: Fused MoE Norm+Scatter + 1-Hop 4K AR vs Exact CPU Ref (M=8,32,64, incl 0-expert tokens) === */
+    if (only == 0 || only == 33) {
+        void *k_fused[NG];
+        load_kern_4("k_cb_moe_norm_scatter_ar1hop_4k_bf16.bin", k_fused);
+
+        const uint32_t maxM = 64, H4 = 4096, maxSlots = 128;
+        float    *tdn[NG], *tw[NG];
+        int32_t  *tslot[NG];
+        uint16_t *wb[NG], *dst_fus[NG];
+        void     *rs_fus[NG];
+        for (int g = 0; g < NG; g++) {
+            tdn[g]     = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxSlots * H4 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tslot[g]   = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tw[g]      = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            wb[g]      = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H4 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            dst_fus[g] = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H4 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            rs_fus[g]  = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            for (int sl = 0; sl < 3; sl++) {
+                for (int p = 0; p < NG; p++) {
+                    uint32_t *r1 = (uint32_t *)((uint8_t *)rs_fus[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    for (size_t i = 0; i < (size_t)maxM * H4 / 2; i++) r1[i] = 0x80008000u;
+                }
+            }
+            for (uint32_t d = 0; d < H4; d++) wb[g][d] = f32_to_bf16_rne(0.12f * sinf((float)d * 0.011f));
+            for (size_t i = 0; i < (size_t)maxSlots * H4; i++)
+                tdn[g][i] = 0.25f * sinf((float)(i + g * 19) * 0.007f);
+        }
+        float *ref_sum = (float *)malloc((size_t)maxM * H4 * sizeof(float));
+        uint32_t Ms[4] = {8, 32, 64, 16};
+        int errs = 0;
+        float max_err = 0.0f;
+        float eps = 1e-8f;
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t M = Ms[ci];
+            uint32_t sl = (uint32_t)(ci % 3);
+            uint32_t rs_off = sl << 26;
+            for (int g = 0; g < NG; g++) {
+                for (uint32_t m = 0; m < M; m++) {
+                    for (int k = 0; k < 8; k++) {
+                        int owner = ((int)(m + k + ci) % NG);
+                        if ((int)(m % 4) == g) owner = (g + 1) % NG;
+                        tslot[g][m * 8 + k] = (owner == g) ? (int32_t)((m * 2 + k) % maxSlots) : -1;
+                        tw[g][m * 8 + k]    = 0.1f + 0.05f * (float)k;
+                    }
+                }
+            }
+            memset(ref_sum, 0, (size_t)M * H4 * sizeof(float));
+            for (int g = 0; g < NG; g++) {
+                for (uint32_t m = 0; m < M; m++) {
+                    float loc_tok[4096];
+                    memset(loc_tok, 0, sizeof(loc_tok));
+                    for (int k = 0; k < 8; k++) {
+                        int32_t slot = tslot[g][m * 8 + k];
+                        if (slot < 0) continue;
+                        double ss = 0.0;
+                        const float *src = tdn[g] + (size_t)slot * H4;
+                        for (uint32_t d = 0; d < H4; d++) ss += (double)src[d] * (double)src[d];
+                        float inv = (float)(1.0 / sqrt(ss / (double)H4 + (double)eps));
+                        float w_tok = tw[g][m * 8 + k];
+                        for (uint32_t d = 0; d < H4; d++) {
+                            float nw = 1.0f + bf16_to_f32(wb[g][d]);
+                            loc_tok[d] += src[d] * inv * nw * w_tok;
+                        }
+                    }
+                    for (uint32_t d = 0; d < H4; d++)
+                        ref_sum[(size_t)m * H4 + d] += bf16_to_f32(f32_to_bf16_rne(loc_tok[d]));
+                }
+            }
+            __sync_synchronize();
+            reset_ka();
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 128);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_fus[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)dst_fus[g];
+                *(uint64_t *)(ka + 0x48) = (uint64_t)tdn[g];
+                *(uint64_t *)(ka + 0x50) = (uint64_t)tslot[g];
+                *(uint64_t *)(ka + 0x58) = (uint64_t)tw[g];
+                *(uint64_t *)(ka + 0x60) = (uint64_t)wb[g];
+                *(uint32_t *)(ka + 0x68) = M; memcpy(ka + 0x6C, &eps, 4);
+                *(uint32_t *)(ka + 0x70) = (uint32_t)g; *(uint32_t *)(ka + 0x74) = rs_off;
+                kfd_mgpu_enqueue(g, k_fused[g], ka, M * 256, 256, 256);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H4; i++) {
+                    float e = fabsf(bf16_to_f32(dst_fus[g][i]) - bf16_to_f32(f32_to_bf16_rne(ref_sum[i])));
+                    if (e > max_err) max_err = e;
+                    if (e > 0.02f) errs++;
+                    if (g > 0 && dst_fus[g][i] != dst_fus[0][i]) errs++;
+                }
+            }
+        }
+        free(ref_sum);
+        printf("[%s] Fused MoE Norm+Scatter+1Hop AR4K TP4 (M=8,32,64,16, max_err=%.6f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
+    /* === Test 34: Fused 1-Hop 8K Bcast+AR->F32 TP4 (DFlash2) vs 2-Kernel Ref (M=8,32,64, incl -0.0) === */
+    if (only == 0 || only == 34) {
+        void *k_fused[NG], *k_bc[NG], *k_ar[NG];
+        load_kern_4("k_cb_lamp_ar1hop_8k_f32_fused_tp4.bin", k_fused);
+        load_kern_4("k_cb_lamp_bcast8k_bf16.bin", k_bc);
+        load_kern_4("k_cb_lamp_ar1hop_8k_f32.bin", k_ar);
+
+        const uint32_t maxM = 64, H8 = 8192;
+        uint16_t *loc[NG];
+        float    *out_ref[NG], *out_fus[NG];
+        void     *rs_ref[NG], *rs_fus[NG];
+        for (int g = 0; g < NG; g++) {
+            loc[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H8 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            out_ref[g] = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            out_fus[g] = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            rs_ref[g]  = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            rs_fus[g]  = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            for (int sl = 0; sl < 3; sl++) {
+                for (int p = 0; p < NG; p++) {
+                    uint32_t *r0 = (uint32_t *)((uint8_t *)rs_ref[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    uint32_t *r1 = (uint32_t *)((uint8_t *)rs_fus[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    for (size_t i = 0; i < (size_t)maxM * H8 / 2; i++) { r0[i] = 0x80008000u; r1[i] = 0x80008000u; }
+                }
+            }
+        }
+        uint32_t Ms[4] = {8, 32, 64, 16};
+        int errs = 0;
+        float max_err = 0.0f;
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t M = Ms[ci];
+            uint32_t sl = (uint32_t)(ci % 3);
+            uint32_t rs_off = sl << 26;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H8; i++) {
+                    if ((i & 31) == 0) loc[g][i] = 0x8000u; /* -0.0 sentinel stress test! */
+                    else loc[g][i] = f32_to_bf16_rne(0.2f * sinf((float)(i + g * 29 + ci * 7) * 0.005f));
+                }
+            }
+            __sync_synchronize();
+            reset_ka();
+            /* Reference: lamp_bcast8k + lamp_ar1hop_8k_f32 */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 96);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_ref[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g];
+                *(uint32_t *)(ka + 0x48) = (uint32_t)g; *(uint32_t *)(ka + 0x4C) = M;
+                *(uint32_t *)(ka + 0x54) = rs_off;
+                kfd_mgpu_enqueue(g, k_bc[g], ka, (M * 16) * 64, 64, 0);
+            }
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 48);
+                *(uint64_t *)(ka + 0x00) = (uint64_t)rs_ref[g];
+                *(uint64_t *)(ka + 0x08) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x10) = (uint64_t)out_ref[g];
+                *(uint32_t *)(ka + 0x18) = (uint32_t)g; *(uint32_t *)(ka + 0x1C) = M;
+                *(uint32_t *)(ka + 0x20) = rs_off;
+                kfd_mgpu_enqueue(g, k_ar[g], ka, (M * 8) * 128, 128, 0);
+            }
+            /* Fused single-dispatch kernel */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 96);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)rs_fus[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x48) = (uint64_t)out_fus[g];
+                *(uint32_t *)(ka + 0x50) = (uint32_t)g; *(uint32_t *)(ka + 0x54) = M;
+                *(uint32_t *)(ka + 0x58) = rs_off;
+                kfd_mgpu_enqueue(g, k_fused[g], ka, (M * 8) * 128, 128, 0);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * H8; i++) {
+                    float e = fabsf(out_fus[g][i] - out_ref[g][i]);
+                    if (e > max_err) max_err = e;
+                    if (out_fus[g][i] != out_ref[g][i]) errs++;
+                    if (g > 0 && out_fus[g][i] != out_fus[0][i]) errs++;
+                }
+            }
+        }
+        printf("[%s] Fused 1-Hop 8K Bcast+AR->F32 TP4 (M=8,32,64,16, max_err=%.6f, errs=%d)\n",
+               errs ? "FAIL" : "PASS", max_err, errs);
+        total_errs += errs;
+    }
+
+    /* === Test 35: Fused PreExp Split+1Hop AG+Norm+MXFP4/BF16 vs 2-Kernel Ref (M=8,32,64,16; mode=0 & 1) === */
+    if (only == 0 || only == 35) {
+        void *k_fus[NG], *k_sp[NG], *k_ag[NG];
+        load_kern_4("k_cb_split_ag_preexp_norm_q4_tp4.bin", k_fus);
+        load_kern_4("k_cb_split_rtr_router_push_ag_bf16.bin", k_sp);
+        load_kern_4("k_cb_lamp_ag_preexp_norm_q4.bin", k_ag);
+
+        const uint32_t maxM = 64, H4 = 4096, RP_N = 1280;
+        float    *rp[NG], *tw_d[NG];
+        int32_t  *ti_d[NG];
+        uint16_t *nw[NG], *loc[NG], *bf_ref[NG], *bf_fus[NG];
+        uint8_t  *q4_ref[NG], *q4_fus[NG], *sc_ref[NG], *sc_fus[NG];
+        void     *ag_ref[NG], *ag_fus[NG];
+        for (int g = 0; g < NG; g++) {
+            rp[g]     = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * RP_N * 4, KFD_ALLOC_VRAM_PUBLIC);
+            ti_d[g]   = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tw_d[g]   = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            nw[g]     = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)H4 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            loc[g]    = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 1024 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            q4_ref[g] = (uint8_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 2048, KFD_ALLOC_VRAM_PUBLIC);
+            q4_fus[g] = (uint8_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 2048, KFD_ALLOC_VRAM_PUBLIC);
+            sc_ref[g] = (uint8_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 128, KFD_ALLOC_VRAM_PUBLIC);
+            sc_fus[g] = (uint8_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 128, KFD_ALLOC_VRAM_PUBLIC);
+            bf_ref[g] = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H4 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            bf_fus[g] = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * H4 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            ag_ref[g] = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            ag_fus[g] = kfd_mgpu_alloc_vram_p2p(g, (size_t)3 * 4 * (1ULL << 24));
+            for (int sl = 0; sl < 3; sl++) {
+                for (int p = 0; p < NG; p++) {
+                    uint32_t *a0 = (uint32_t *)((uint8_t *)ag_ref[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    uint32_t *a1 = (uint32_t *)((uint8_t *)ag_fus[g] + ((size_t)sl << 26) + ((size_t)p << 24));
+                    for (size_t i = 0; i < (size_t)maxM * 2048 / 2; i++) { a0[i] = 0x80008000u; a1[i] = 0x80008000u; }
+                }
+            }
+            for (uint32_t d = 0; d < H4; d++) nw[g][d] = f32_to_bf16_rne(0.09f * cosf((float)d * 0.009f));
+        }
+        uint32_t Ms[4]    = {8, 32, 64, 16};
+        uint32_t modes[4] = {0, 0, 1, 1};
+        float eps = 1e-5f, om = 0.176776695f;
+        int errs = 0;
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t M = Ms[ci], mode = modes[ci];
+            uint32_t sl = (uint32_t)(ci % 3);
+            uint32_t ag_off = sl << 26;
+            for (int g = 0; g < NG; g++) {
+                for (size_t i = 0; i < (size_t)M * RP_N; i++)
+                    rp[g][i] = ((i & 31) == 0) ? -0.0f : (0.3f * sinf((float)(i + g * 13 + ci * 5) * 0.011f));
+            }
+            __sync_synchronize();
+            reset_ka();
+            /* Ref: split_rtr_router_push_ag + lamp_ag_preexp_norm_q4 */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 144);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)ag_ref[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g]; *(uint64_t *)(ka + 0x48) = (uint64_t)rp[g];
+                *(uint64_t *)(ka + 0x50) = (uint64_t)ti_d[g]; *(uint64_t *)(ka + 0x58) = (uint64_t)tw_d[g];
+                *(uint32_t *)(ka + 0x70) = (uint32_t)g; *(uint32_t *)(ka + 0x74) = M;
+                *(uint32_t *)(ka + 0x78) = ag_off; memcpy(ka + 0x7C, &om, 4); *(uint32_t *)(ka + 0x80) = 64;
+                kfd_mgpu_enqueue(g, k_sp[g], ka, M * 96, 96, 0);
+            }
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 64);
+                *(uint64_t *)(ka + 0x00) = (uint64_t)ag_ref[g]; *(uint64_t *)(ka + 0x08) = (uint64_t)loc[g];
+                *(uint64_t *)(ka + 0x10) = (mode == 0) ? (uint64_t)q4_ref[g] : (uint64_t)bf_ref[g];
+                *(uint64_t *)(ka + 0x18) = (mode == 0) ? (uint64_t)sc_ref[g] : 0ULL;
+                *(uint64_t *)(ka + 0x20) = (uint64_t)nw[g];
+                *(uint32_t *)(ka + 0x28) = M; memcpy(ka + 0x2C, &eps, 4);
+                *(uint32_t *)(ka + 0x30) = mode; *(uint32_t *)(ka + 0x34) = (uint32_t)g;
+                *(uint32_t *)(ka + 0x38) = ag_off;
+                kfd_mgpu_enqueue(g, k_ag[g], ka, M * 256, 256, 32);
+            }
+            /* Fused single-dispatch */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 128);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)ag_fus[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)rp[g];
+                *(uint64_t *)(ka + 0x48) = (mode == 0) ? (uint64_t)q4_fus[g] : (uint64_t)bf_fus[g];
+                *(uint64_t *)(ka + 0x50) = (mode == 0) ? (uint64_t)sc_fus[g] : 0ULL;
+                *(uint64_t *)(ka + 0x58) = (uint64_t)nw[g];
+                *(uint32_t *)(ka + 0x60) = M; memcpy(ka + 0x64, &eps, 4);
+                *(uint32_t *)(ka + 0x68) = mode; *(uint32_t *)(ka + 0x6C) = (uint32_t)g;
+                *(uint32_t *)(ka + 0x70) = ag_off;
+                kfd_mgpu_enqueue(g, k_fus[g], ka, M * 256, 256, 32);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                if (mode == 0) {
+                    for (size_t i = 0; i < (size_t)M * 2048; i++)
+                        if (q4_fus[g][i] != q4_ref[g][i] || (g > 0 && q4_fus[g][i] != q4_fus[0][i])) errs++;
+                    for (size_t i = 0; i < (size_t)M * 128; i++)
+                        if (sc_fus[g][i] != sc_ref[g][i] || (g > 0 && sc_fus[g][i] != sc_fus[0][i])) errs++;
+                } else {
+                    for (size_t i = 0; i < (size_t)M * H4; i++)
+                        if (bf_fus[g][i] != bf_ref[g][i] || (g > 0 && bf_fus[g][i] != bf_fus[0][i])) errs++;
+                }
+            }
+        }
+        printf("[%s] Fused PreExp Split+1Hop AG+Norm+Q4/BF16 TP4 (M=8,32,64,16, errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 36: Fused Single-WG Router + In-LDS M16 Bucket vs 2-Kernel Ref (M=8,32,64,1; pack_valid=0,1) === */
+    if (only == 0 || only == 36) {
+        void *k_fus[NG], *k_sp[NG], *k_bk[NG];
+        load_kern_4("k_cb_router_bucket_fused_tp4.bin", k_fus);
+        load_kern_4("k_cb_split_rtr_router_push_ag_bf16.bin", k_sp);
+        load_kern_4("k_cb_moe_bucket_fast.bin", k_bk);
+
+        const uint32_t maxM = 64, maxT = 128, RP_N = 1280;
+        float    *rp[NG], *rb[NG], *tw_ref[NG], *tw_fus[NG];
+        int32_t  *ti_ref[NG], *ti_fus[NG], *le_ref[NG], *le_fus[NG], *tt_ref[NG], *tt_fus[NG], *ts_ref[NG], *ts_fus[NG];
+        uint32_t *mt_ref[NG], *mt_fus[NG];
+        uint16_t *loc[NG];
+        void     *ag_d[NG];
+        for (int g = 0; g < NG; g++) {
+            rp[g]     = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * RP_N * 4, KFD_ALLOC_VRAM_PUBLIC);
+            rb[g]     = (float    *)kfd_mgpu_alloc_vram(g, 256 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            ti_ref[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            ti_fus[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tw_ref[g] = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tw_fus[g] = (float    *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            le_ref[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxT * 4, KFD_ALLOC_VRAM_PUBLIC);
+            le_fus[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxT * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tt_ref[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxT * 16 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            tt_fus[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxT * 16 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            ts_ref[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            ts_fus[g] = (int32_t  *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 8 * 4, KFD_ALLOC_VRAM_PUBLIC);
+            mt_ref[g] = (uint32_t *)kfd_mgpu_alloc_vram(g, 16, KFD_ALLOC_VRAM_PUBLIC);
+            mt_fus[g] = (uint32_t *)kfd_mgpu_alloc_vram(g, 16, KFD_ALLOC_VRAM_PUBLIC);
+            loc[g]    = (uint16_t *)kfd_mgpu_alloc_vram(g, (size_t)maxM * 1024 * 2, KFD_ALLOC_VRAM_PUBLIC);
+            ag_d[g]   = kfd_mgpu_alloc_vram_p2p(g, (size_t)4 * (1ULL << 24));
+            for (int e = 0; e < 256; e++) rb[g][e] = 0.05f * cosf((float)e * 0.13f);
+        }
+        uint32_t Ms[4] = {8, 32, 64, 1};
+        uint32_t PVs[4] = {1, 1, 0, 1};
+        float om = 0.176776695f;
+        int errs = 0;
+        for (int ci = 0; ci < 4; ci++) {
+            uint32_t M = Ms[ci], pv = PVs[ci];
+            for (int g = 0; g < NG; g++) {
+                for (uint32_t m = 0; m < M; m++)
+                    for (uint32_t j = 0; j < 256; j++)
+                        rp[g][m * RP_N + j] = 2.0f * sinf((float)(m * 257 + j * 13 + ci * 7) * 0.031f);
+            }
+            __sync_synchronize();
+            reset_ka();
+            /* Ref: split_rtr_router_push_ag + moe_bucket_fast */
+            for (int g = 0; g < NG; g++) {
+                uint8_t *ka = (uint8_t *)alloc_ka(g, 144);
+                for (int p = 0; p < NG; p++) *(uint64_t *)(ka + p * 8) = (uint64_t)ag_d[p];
+                *(uint64_t *)(ka + 0x40) = (uint64_t)loc[g]; *(uint64_t *)(ka + 0x48) = (uint64_t)rp[g];
+                *(uint64_t *)(ka + 0x50) = (uint64_t)ti_ref[g]; *(uint64_t *)(ka + 0x58) = (uint64_t)tw_ref[g];
+                *(uint64_t *)(ka + 0x60) = (ci == 2) ? 0ULL : (uint64_t)rb[g];
+                *(uint32_t *)(ka + 0x70) = (uint32_t)g; *(uint32_t *)(ka + 0x74) = M;
+                memcpy(ka + 0x7C, &om, 4); *(uint32_t *)(ka + 0x80) = 64;
+                kfd_mgpu_enqueue(g, k_sp[g], ka, M * 96, 96, 0);
+
+                uint8_t *kb = (uint8_t *)alloc_ka(g, 64);
+                *(uint64_t *)(kb + 0x00) = (uint64_t)ti_ref[g]; *(uint64_t *)(kb + 0x08) = (uint64_t)le_ref[g];
+                *(uint64_t *)(kb + 0x10) = (uint64_t)tt_ref[g]; *(uint64_t *)(kb + 0x18) = (uint64_t)ts_ref[g];
+                *(uint64_t *)(kb + 0x20) = (uint64_t)mt_ref[g];
+                *(uint32_t *)(kb + 0x28) = M; *(uint32_t *)(kb + 0x2C) = maxT; *(uint32_t *)(kb + 0x30) = pv;
+                kfd_mgpu_enqueue(g, k_bk[g], kb, 64 * 256, 256, 2048);
+
+                /* Fused single-WG */
+                uint8_t *kf = (uint8_t *)alloc_ka(g, 112);
+                *(uint64_t *)(kf + 0x00) = (uint64_t)rp[g]; *(uint64_t *)(kf + 0x08) = (uint64_t)ti_fus[g];
+                *(uint64_t *)(kf + 0x10) = (uint64_t)tw_fus[g];
+                *(uint64_t *)(kf + 0x18) = (ci == 2) ? 0ULL : (uint64_t)rb[g];
+                *(uint64_t *)(kf + 0x20) = 0ULL;
+                *(uint64_t *)(kf + 0x28) = (uint64_t)le_fus[g]; *(uint64_t *)(kf + 0x30) = (uint64_t)tt_fus[g];
+                *(uint64_t *)(kf + 0x38) = (uint64_t)ts_fus[g]; *(uint64_t *)(kf + 0x40) = (uint64_t)mt_fus[g];
+                *(uint32_t *)(kf + 0x48) = (uint32_t)g; *(uint32_t *)(kf + 0x4C) = M;
+                memcpy(kf + 0x50, &om, 4); *(uint32_t *)(kf + 0x54) = 64;
+                *(uint32_t *)(kf + 0x58) = maxT; *(uint32_t *)(kf + 0x5C) = pv;
+                kfd_mgpu_enqueue(g, k_fus[g], kf, 256, 256, 4096);
+            }
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (int g = 0; g < NG; g++) {
+                if (mt_fus[g][0] != mt_ref[g][0]) errs++;
+                uint32_t nt = mt_ref[g][0];
+                for (uint32_t i = 0; i < M * 8; i++) {
+                    if (ti_fus[g][i] != ti_ref[g][i]) errs++;
+                    if (tw_fus[g][i] != tw_ref[g][i]) errs++;
+                    if (ts_fus[g][i] != ts_ref[g][i]) errs++;
+                }
+                for (uint32_t i = 0; i < maxT; i++) if (le_fus[g][i] != le_ref[g][i]) errs++;
+                for (uint32_t i = 0; i < nt * 16; i++) if (tt_fus[g][i] != tt_ref[g][i]) errs++;
+            }
+        }
+        printf("[%s] Fused Single-WG Router+InLDS Bucket TP4 (M=8,32,64,1, pv=0,1, errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
+    /* === Test 37: Direct Indirect-Gather MoE GU (Zero-Gather vs Gather+GU) === */
+    if (only == 0 || only == 37) {
+        void *k_gath[NG], *k_gu[NG];
+        load_kern_4("k_cb_moe_gather_persist.bin", k_gath);
+        load_kern_4("k_cb_moe_gu_mxfp4_persist.bin", k_gu);
+
+        const uint32_t M_tok = 28, n_tiles = 33, N = 4096, K = 4096;
+        uint8_t  *src_a  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M_tok * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *src_s  = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)M_tok * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *gath_a = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *gath_s = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *Wg     = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)2 * N * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *Wgs    = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)2 * N * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *Wu     = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)2 * N * (K / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *Wus    = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)2 * N * (K / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *out1   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (N / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *sc1    = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (N / 32), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *out2   = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (N / 2), KFD_ALLOC_VRAM_PUBLIC);
+        uint8_t  *sc2    = (uint8_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * (N / 32), KFD_ALLOC_VRAM_PUBLIC);
+        int32_t  *toks   = (int32_t *)kfd_mgpu_alloc_vram(0, (size_t)n_tiles * 16 * 4, KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *el     = (uint32_t *)kfd_mgpu_alloc_vram(0, 256, KFD_ALLOC_VRAM_PUBLIC);
+        uint32_t *meta   = (uint32_t *)kfd_mgpu_alloc_vram(0, 64, KFD_ALLOC_VRAM_PUBLIC);
+
+        for (size_t i = 0; i < (size_t)M_tok * (K / 2); i++) src_a[i] = (uint8_t)(((i * 37 + 13) & 0x77) | 0x11);
+        for (size_t i = 0; i < (size_t)M_tok * (K / 32); i++) src_s[i] = (uint8_t)(0x7B + (i % 5));
+        for (size_t i = 0; i < (size_t)2 * N * (K / 2); i++) {
+            Wg[i] = (uint8_t)(((i * 19 + 5) & 0x77) | 0x21);
+            Wu[i] = (uint8_t)(((i * 41 + 9) & 0x77) | 0x12);
+        }
+        for (size_t i = 0; i < (size_t)2 * N * (K / 32); i++) {
+            Wgs[i] = (uint8_t)(0x7A + (i & 3));
+            Wus[i] = (uint8_t)(0x7B + (i & 3));
+        }
+        uint32_t vr[33] = {1, 5, 16, 3, 12, 1, 8, 2, 16, 4, 1, 7, 11, 16, 2, 9, 1, 15, 6, 3,
+                           4, 1, 12, 13, 9, 3, 2, 7, 8, 10, 15, 16, 1};
+        for (uint32_t s = 0; s < n_tiles; s++) {
+            el[s] = (s & 1u) | (vr[s] << 8);
+            for (uint32_t r = 0; r < 16; r++)
+                toks[s * 16 + r] = (r < vr[s]) ? (int32_t)((s * 7 + r * 5 + 3) % M_tok) : -1;
+        }
+        reset_ka();
+        /* Ref: gather_persist + GU (tile_tok_ids=0) */
+        uint8_t *kg = (uint8_t *)alloc_ka(0, 64);
+        *(uint64_t *)(kg + 0x00) = (uint64_t)gath_a; *(uint64_t *)(kg + 0x08) = (uint64_t)gath_s;
+        *(uint64_t *)(kg + 0x10) = (uint64_t)src_a;  *(uint64_t *)(kg + 0x18) = (uint64_t)src_s;
+        *(uint64_t *)(kg + 0x20) = (uint64_t)toks;   *(uint64_t *)(kg + 0x28) = (uint64_t)meta;
+        *(uint32_t *)(kg + 0x30) = 0; *(uint32_t *)(kg + 0x34) = 4; *(uint32_t *)(kg + 0x38) = 64;
+
+        uint8_t *ka1 = (uint8_t *)alloc_ka(0, 128);
+        *(uint64_t *)(ka1 + 0x00) = (uint64_t)out1;   *(uint64_t *)(ka1 + 0x08) = (uint64_t)sc1;
+        *(uint64_t *)(ka1 + 0x10) = (uint64_t)gath_a; *(uint64_t *)(ka1 + 0x18) = (uint64_t)gath_s;
+        *(uint64_t *)(ka1 + 0x20) = (uint64_t)Wg;     *(uint64_t *)(ka1 + 0x28) = (uint64_t)Wgs;
+        *(uint64_t *)(ka1 + 0x30) = (uint64_t)Wu;     *(uint64_t *)(ka1 + 0x38) = (uint64_t)Wus;
+        *(uint64_t *)(ka1 + 0x40) = (uint64_t)el;
+        *(uint32_t *)(ka1 + 0x48) = 16; *(uint32_t *)(ka1 + 0x4C) = N; *(uint32_t *)(ka1 + 0x50) = K;
+        *(uint32_t *)(ka1 + 0x54) = N * (K / 2); *(uint32_t *)(ka1 + 0x58) = N * (K / 32);
+        *(uint32_t *)(ka1 + 0x5C) = 0; *(uint64_t *)(ka1 + 0x60) = (uint64_t)meta;
+        *(uint64_t *)(ka1 + 0x68) = 0;
+
+        /* Direct Indirect-Gather GU (no gather kernel!) */
+        uint8_t *ka2 = (uint8_t *)alloc_ka(0, 128);
+        memcpy(ka2, ka1, 128);
+        *(uint64_t *)(ka2 + 0x00) = (uint64_t)out2;  *(uint64_t *)(ka2 + 0x08) = (uint64_t)sc2;
+        *(uint64_t *)(ka2 + 0x10) = (uint64_t)src_a; *(uint64_t *)(ka2 + 0x18) = (uint64_t)src_s;
+        *(uint64_t *)(ka2 + 0x68) = (uint64_t)toks;
+
+        int errs = 0;
+        for (size_t p = 0; p < sizeof(persist_counts) / sizeof(persist_counts[0]); ++p) {
+            const uint32_t live = persist_counts[p];
+            meta[0] = live;
+            /* Equal poison would let both paths skip the same tile and pass. */
+            memset(out1, 0xA5, (size_t)n_tiles * 16 * (N / 2));
+            memset(sc1,  0xA5, (size_t)n_tiles * 16 * (N / 32));
+            memset(out2, 0x5A, (size_t)n_tiles * 16 * (N / 2));
+            memset(sc2,  0x5A, (size_t)n_tiles * 16 * (N / 32));
+            __sync_synchronize();
+            kfd_mgpu_enqueue(0, k_gath[0], kg, 64 * 64, 64, 0);
+            kfd_mgpu_enqueue(0, k_gu[0], ka1, 2560 * 32, 32, 26624);
+            kfd_mgpu_enqueue(0, k_gu[0], ka2, 2560 * 32, 32, 26624);
+            if (kfd_mgpu_sync_all() < 0) return 1;
+            for (uint32_t t = 0; t < live; ++t) {
+                for (uint32_t r = 0; r < vr[t]; ++r) {
+                    size_t a = ((size_t)t * 16 + r) * (N / 2);
+                    size_t b = ((size_t)t * 16 + r) * (N / 32);
+                    if (still_filled(out1 + a, N / 2, 0xA5) || still_filled(out2 + a, N / 2, 0x5A) ||
+                        still_filled(sc1 + b, N / 32, 0xA5) || still_filled(sc2 + b, N / 32, 0x5A) ||
+                        memcmp(out1 + a, out2 + a, N / 2) || memcmp(sc1 + b, sc2 + b, N / 32)) {
+                        fprintf(stderr, "GU live=%u tile=%u row=%u\n", live, t, r);
+                        ++errs;
+                        break;
+                    }
+                }
+            }
+        }
+        printf("[%s] Direct Indirect-Gather MoE GU vs Gather+GU (1..33 tiles, multi-iter persist, errs=%d)\n",
+               errs ? "FAIL" : "PASS", errs);
+        total_errs += errs;
+    }
+
     return total_errs;
 }
 
-int main(void) {
-    printf("=== Native 4x SPX TP4/EP4 Unit Verification Suite ===\n");
+int main(int argc, char **argv) {
+    int only = (argc > 1) ? atoi(argv[1]) : 0;
+
+    printf("=== Native 4x SPX TP4/EP4 Unit Verification Suite (filter=%d) ===\n", only);
     if (kfd_mgpu_init(NG) < 0) { fprintf(stderr, "kfd_mgpu_init(4) failed\n"); return 1; }
     for (int g = 0; g < NG; g++) ka_buf[g] = kfd_mgpu_alloc_vram(g, 1024 * 1024, KFD_ALLOC_VRAM_PUBLIC);
 
     int errs = 0;
-    errs += test_moe_bucket(1);
-    errs += test_moe_bucket(0);
-    errs += test_df_taps_pack();
-    errs += test_df_swiglu_fp8();
-    errs += test_df_gqa();
-    errs += test_lamport_all();
-    errs += test_fp8_gqa_fused();
-    errs += test_moe_dn_m32_m16spec();
-    errs += test_lamp_ar1hop();
-    errs += test_wave7_kernels();
+    if (only == 0) {
+        errs += test_moe_bucket(1);
+        errs += test_moe_bucket(0);
+        errs += test_df_taps_pack();
+        errs += test_df_swiglu_fp8();
+        errs += test_df_gqa();
+        errs += test_lamport_all();
+        errs += test_fp8_gqa_fused();
+        errs += test_moe_dn_m32_m16spec();
+        errs += test_lamp_ar1hop();
+    }
+    errs += test_wave7_kernels(only);
 
     kfd_mgpu_fini();
     printf("=== SUMMARY: %s (total_errs=%d) ===\n", errs ? "FAILED" : "ALL PASSED", errs);
