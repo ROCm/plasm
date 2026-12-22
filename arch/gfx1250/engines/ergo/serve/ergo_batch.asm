@@ -5458,8 +5458,10 @@ muse_cb_forward_816b:
 %endif
 
     KSTAG   PH_ROUTER
+%ifdef ERGO_MOE_TEP4
     cmp     dword [cb_rf_now], 0
     jne     .rf_tiles
+%endif
     ; B2. k_ergo_router: sigmoid + bias top-8, renorm * sqrt(8), EP4 local ids
     mov     edi, ebx
     mov     esi, 48
