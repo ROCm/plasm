@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Exercise dependent draft rounds and token gathers on CPU."""
 import ctypes as ct

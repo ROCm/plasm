@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU unit tests for GLM-5.3 744B gfx942 (CDNA3) kernels via rocjitsu (mi300x)."""
 
 import math

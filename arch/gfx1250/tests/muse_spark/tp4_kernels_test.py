@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Opt in with PLASM_RUN_GFX1250_TP4=1 on a dedicated four-device host."""
 import os
 import shutil

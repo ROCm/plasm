@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Verify plasm gfx942 kernels (64-byte HSA descriptor, padding, code at +256).
 
 Pass .bin files or directories of kernel blobs. This checks static allocation

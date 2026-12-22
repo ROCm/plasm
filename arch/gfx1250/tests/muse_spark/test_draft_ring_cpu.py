@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Run the serving prefill metadata loop on CPU with a ring-tracking stub."""
 from pathlib import Path
 import subprocess

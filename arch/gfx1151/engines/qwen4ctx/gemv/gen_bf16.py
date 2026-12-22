@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_bf16.py - emit gemv_bf16.s, the gfx1151 BF16 GEMV that replaces Plasm's k_gemv_bf16 (same kernarg, same launch).
 
 Plasm's k_gemv_bf16 (arch/gfx1201/engines/qwen4/kernels/k_gemv_bf16.asm): one Wave32 per row, 128 elements per

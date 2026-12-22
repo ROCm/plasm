@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; k_cb_ergo_blend_norm_rows.asm
 ; Tuned & hazard-fixed gfx1250 row-batched Ergo sub-layer tail (dim = 8192):

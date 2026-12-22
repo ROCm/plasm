@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """idcheck.py <engine> <ref dir> [--lens 128,1024,4096,16384] [--new 256] [--out DIR] - greedy-id regression check of
 a serve build (SERVE=1 PF=1) against reference ids: for each length N, a fresh engine start runs <ref dir>/pN.ids.json
 ({"prompt": [...]}) for --new tokens, and its ids must equal the "plasm" list of <ref dir>/plasm.pN.r0.json (the

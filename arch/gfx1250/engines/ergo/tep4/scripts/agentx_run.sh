@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # One AgentX point against the Ergo plasm engine (docs/AGENTX_PLAN.md).
 #
 #   ERGO_ENGINE_PORT=18080 CONC=32 DURATION=1800 OUT=/data/agentx/ergo_c32 scripts/agentx_run.sh

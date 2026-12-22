@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only build, descriptor, gfx1250 disassembly, and WMMA hazard checks
 for the optimized draft and SWA attention kernels.
 """

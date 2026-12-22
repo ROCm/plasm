@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """serve_client.py - client for Plasm's persistent serve engine (qwen4_kfd built with SERVE=1), used by the
 reliability tests in this directory (starts.sh, soak.py, cold_start.py). No GPU lock here: callers hold it.
 

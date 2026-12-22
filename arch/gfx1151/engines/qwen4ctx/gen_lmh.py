@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_lmh.py - generate the gfx1151 LM-head screen kernels (LLVM AMDGPU asm) of the qwen4 engine (-DLMH_SCREEN).
 
 The MTP draft head (the first 65,536 rows of output.weight) is Q4_0 [rows x 2048], scored by k_lmhead_q4_0_b1_r128

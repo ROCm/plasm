@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Check and time gen_gemm_pf.py kernels (gfx1250 host with /dev/kfd; PLASM_GPU_BASE picks the GPU).
 
   python3 bench_pf.py --krun <krun> --bin <image.bin> --cluster CX CY [--check M N K] [--time M N K ...]

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """start_once.py <engine> <ids.json> [max_new] [n_ids] [--json] - one serve-engine start: start, one request, EOF.
 Prints one line: status rc load_s majflt n_tokens avail_gib cache_gib gtt_gib kind   (--json: one JSON object that also has the ids, decode tok/s and
 the major faults taken during the request and the engine's mlock-ed GiB after the load, for cold_start.py)

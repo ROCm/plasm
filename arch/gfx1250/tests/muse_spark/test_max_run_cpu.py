@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU unit tests for PLASM_MAX_RUN (sched_max_run) active-request cap."""
 import shutil
 import subprocess

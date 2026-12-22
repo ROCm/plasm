@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_glimmer/kernels/k_df_dyn_conv_q8.asm
 ; Muse Glimmer DFlash-2 Dynamic 2-Tap Grouped Conv (D=6656, group=16, 416 groups)

@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/plasm_openai_serve.c - native OpenAI-compatible HTTP/1.1 + SSE front for Plasm's persistent Qwen4
  * serve engines. C11 + serving/http_epoll.o (raw Linux syscalls: listen, accept4, epoll, read, write, shutdown,

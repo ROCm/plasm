@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Ergo routed-expert GEMMs for gfx1250 (Gluon), EP4: 64 local experts a rank.
 
 Forked from aiter's gfx1250 `_moe_gemm_a8w4_decode` (TDM pipeline, MXFP8 x

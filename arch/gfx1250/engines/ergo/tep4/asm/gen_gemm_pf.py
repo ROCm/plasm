@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gfx1250 BF16 prefill (large-M) GEMM with workgroup clusters, TDM multicast and kernarg preload (plasm asm).
 
   python3 gen_gemm_pf.py MT_M CX CY MC_A MC_B PRELOAD [NAME]

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """plasm_openai.py: Unified OpenAI-compatible HTTP front for Plasm persistent serve engines
 (Qwen4-35B-A3B and Muse Glimmer 1.5 30B; both SERVE_STDIN and concurrent SERVE_CB).
 Python stdlib only.

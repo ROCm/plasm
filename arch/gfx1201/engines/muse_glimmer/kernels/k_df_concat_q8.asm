@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; muse_glimmer/kernels/k_df_concat_q8.asm
 ; Concatenates 5 tapped target layers [5, 256, 6656] F32 -> Q8_1 [B, 33280]

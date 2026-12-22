@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1151/tools/build_qwen4.sh - build Plasm's qwen4 /dev/kfd engine (and its unit test) for gfx1151:
 # the arch/gfx1201/engines/qwen4 engine sources built with -DQSA_CTX + the host runtime (arch/gfx1151/runtime) + kernels from
 # the ISA translator (arch/gfx1151/translate) and the gfx1151 kernels in arch/gfx1151/engines/qwen4ctx (QSA, prefill,

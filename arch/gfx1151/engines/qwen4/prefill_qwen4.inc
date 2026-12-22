@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1151/engines/qwen4/prefill_qwen4.inc - chunked prefill (gfx1151 port): sizes and layouts
 ; (overlay: build_qwen4.sh copies it over the shared arch/gfx1201/engines/qwen4/prefill_qwen4.inc)

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU unit tests for TP4 split-count knobs (PLASM_DF_SPLITS, PLASM_SWA_SPLITS)."""
 import shutil
 import subprocess

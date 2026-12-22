@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1250/engines/ergo/serve/dspark/Makefile -- DSpark drafter for the Ergo TP4 engine.
 #
 #   make -C arch/gfx1250/engines/ergo/serve/dspark            # objects + kernels into dspark/build

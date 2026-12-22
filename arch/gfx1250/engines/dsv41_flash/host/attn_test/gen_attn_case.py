@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Fixtures and the CPU reference for k_dsv41_attn_a8w8_h16 (DSv4.1 TP4 sparse
 MLA attention, 16 heads per rank, D = 512).

@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only build, descriptor, disassembly, and persistent-loop checks for MoE TK512 kernels."""
 import os
 import re

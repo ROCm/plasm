@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """emu_pfattn.py - run pf_qsa_fattn.s (engines/qwen4ctx/gen_pf_qsa_fattn.py) in the CPU emulator
 (engines/qwen4ctx/pf_gemm/gen/pfemu.py, with WMMA rounding toward zero as gfx1151 does) on chosen workgroups and compare every output of those workgroups with a
 float64 reference of the qwen4_ctx.inc cell rule. CPU only (no GPU); slow (pure Python WMMA), so cases are small.

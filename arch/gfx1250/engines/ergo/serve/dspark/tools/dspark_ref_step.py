@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU numpy reference of one DSpark draft step on the real checkpoints.
 
 Math (SGLang sglang_srt_models_dspark.py / sglang_srt_speculative_dspark_components_dspark_draft.py,

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # arch/gfx1151/tests/ctx/gates.sh [pr|all|build|link|unit|ids|gates|soak|ref REV]: the gates on a Strix Halo (gfx1151),
 # Linux.
 #   pr  = build, link, unit (kernels only), ids: everything a change must pass, no llama.cpp needed (REF required);

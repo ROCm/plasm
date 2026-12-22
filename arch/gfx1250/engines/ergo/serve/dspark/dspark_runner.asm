@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/serve/dspark/dspark_runner.asm
 ; Batched DSpark drafter step for the Ergo TP4 serving engine (4x gfx1250). Zero-libc NASM.

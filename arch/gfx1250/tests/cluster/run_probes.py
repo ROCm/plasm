@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Run the gen_probes.py kernels with krun and check them (gfx1250 host with /dev/kfd).
 
   python3 run_probes.py --krun <krun> --build <dir with k_*.bin> [--only preload,ids,cbar1,cbar2,mc]

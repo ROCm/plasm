@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Regenerate the DSpark kernels that are constant/ABI patches of Muse DFlash2 kernels.
 
   k_dsp_qkv_rope_ring.asm <- muse_spark/serving/kernels/k_cb_df_qkv_rope_ring.asm

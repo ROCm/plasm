@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """Fixture generator, host hasher/rollback verifier, and E1 golden.py / ref engram.py
 cross-checker for DeepSeek-V4.1-Flash E2-4b Engram.

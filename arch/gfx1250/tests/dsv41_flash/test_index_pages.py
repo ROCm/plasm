@@ -1,3 +1,4 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
 # SPDX-License-Identifier: MIT
 """CPU-only checks for Plasm's 16-token full page to H32 index mapping."""
 from pathlib import Path

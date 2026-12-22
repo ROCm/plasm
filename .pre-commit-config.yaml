@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Lint hooks for Plasm. Run once: `pip install pre-commit && pre-commit install`.
 # CI runs the same hooks on every PR (`pre-commit run --all-files`); the versions are pinned so
 # the rule sets do not change under us.
@@ -12,3 +15,11 @@ repos:
     hooks:
       - id: shellcheck
         args: [--severity=warning]
+  - repo: local
+    hooks:
+      - id: license-headers
+        name: license headers (AMD copyright + SPDX MIT)
+        entry: python3 tools/license_headers.py --fix
+        language: system
+        types: [text]
+        files: \.(py|sh|mk|ya?ml|toml|c|h|cpp|hpp|cu|hip|cl|s|asm|inc|ld)$|(^|/)Makefile[^/]*$

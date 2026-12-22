@@ -186,3 +186,14 @@ flowchart TD
 ## License
 
 [MIT](LICENSE)
+
+Every source file starts with
+
+```
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+SPDX-License-Identifier: MIT
+```
+
+in the comment syntax of its language. `tools/license_headers.py` checks this (add `--fix` to insert missing
+headers); it runs as a pre-commit hook and in the `license-headers` GitHub workflow. Third-party code under
+`opus_src/` keeps its upstream notice.

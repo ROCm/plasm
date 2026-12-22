@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Summarise an Ergo serve step log (--step-log <file>): which steps take the wall time in a real run.
 
 Record (96 B, little endian), see ergo_serve.asm sv_slog_*:

@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_moedn.py - gfx1151 decode MoE down-reduce for the 4-token verify batch (dec_moe_dn_q5k_b128.s,
 dec_moe_dn_q6k_b128.s; LLVM AMDGPU assembly, built by build_dec.sh).
 

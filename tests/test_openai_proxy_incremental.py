@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Portable CPU unit tests for IncrementalPrefixCache and fast JSON helpers in serving/openai_proxy.py."""
 from __future__ import annotations
 

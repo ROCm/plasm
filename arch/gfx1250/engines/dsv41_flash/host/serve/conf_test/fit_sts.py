@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 # Fit DSpark STS temperatures (one per draft position) from a --conf-log file.
 # Record (28 B): 5 float32 confidence logits of a draft, uint32 width (verify rows incl. the anchor),
 # uint32 kept (inputs kept incl. the anchor). Draft position j was verified iff j < width - 1; it was

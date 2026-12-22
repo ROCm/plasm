@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_m3.inc - M3-AMD Zero-Linux Bare-Metal Qwen3-0.6B Q8_0
 ;

@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; arch/gfx1250/engines/ergo/ergo_consts.inc
 ; Amazon Ergo (1.1T-A55B Native MXFP4) 4x gfx1250 SPX TP4/EP4 Constants & ABI

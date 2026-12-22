@@ -1,3 +1,6 @@
+// Copyright (C) 2026 Advanced Micro Devices, Inc.
+// SPDX-License-Identifier: MIT
+
 /*
  * serving/tool_call.c - Qwen4 tool calling and reasoning: JSON DOM, chat template, streaming parser.
  * C11, libc only (allocation, memory and string functions, vsnprintf). See tool_call.h.

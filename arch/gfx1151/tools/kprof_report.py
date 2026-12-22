@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """arch/gfx1151/tools/kprof_report.py - per-kernel GPU time table from a KPROF=1 engine run.
 
 Usage: kprof_report.py STDERR_LOG [qwen4_consts.inc] [--mhz 100] [--top N]

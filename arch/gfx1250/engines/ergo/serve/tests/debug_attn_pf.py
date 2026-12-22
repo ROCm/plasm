@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """One-workgroup debug of attn_pf (PF_DEBUG builds): raw / scaled QK of the first tiles vs numpy."""
 
 import os

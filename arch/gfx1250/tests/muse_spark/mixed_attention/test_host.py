@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Inspect host dispatch with synthetic data and link-time queue stubs."""
 from pathlib import Path
 import shutil

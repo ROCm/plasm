@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Run the actual Muse argv parser without linking a loader or a device runtime."""
 from pathlib import Path
 import platform

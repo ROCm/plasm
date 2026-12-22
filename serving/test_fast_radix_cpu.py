@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU-only equivalence tests for cursor-resumed RadixAttention commits and SWA advance.
 
 Builds the live x86-64 serving assembly (scheduler.asm, radix_tree.asm, paged_kv.asm)

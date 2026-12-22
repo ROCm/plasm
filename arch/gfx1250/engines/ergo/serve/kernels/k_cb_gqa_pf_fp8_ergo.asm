@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; k_cb_gqa_pf_fp8_ergo.asm: Ergo prefill attention, 32-token query tiles x 8 heads (256 rows) a workgroup,
 ; 64-key FP8 K/V tiles by TDM, 2 buffers, 4 waves. Imported from gluon/attn_pf.py (build_attn_pf.py 32:64:2:4).
 ; Regenerate: docker (Triton 3.9 gfx1250) python3 gluon/build_attn_pf.py --import 32:64:2:4, then copy

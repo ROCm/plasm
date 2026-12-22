@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """cold_start.py <engine> <ids.json> [--n-ids 1024] [--new 128] [--shards 1,2] | --evict-only
 Cold-start check of the serve engine. The engine reads two host-side tables per token: one row of shard 2
 (11.5 GiB of per-layer token embeddings) and one row of token_embd.weight (the 0.35 GiB tail of shard 1). With

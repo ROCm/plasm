@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_pf_route.py - generate the chunked-prefill MoE routing kernels (gfx1151 LLVM AMDGPU assembly).
 
 Usage: python3 -I gen_pf_route.py <out_dir>

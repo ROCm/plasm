@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """CPU coverage for the TP4 dispatch and the partition of mixed batches."""
 from pathlib import Path
 import subprocess

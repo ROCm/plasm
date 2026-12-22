@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """gen_q4gemv.py - generate the gfx1151 decode Q4_0 x Q8_1 GEMV kernel for B = 4 token rows (LLVM AMDGPU asm).
 
 k_gemv_q4_0_b4_fast: drop-in for the gfx1201 kernel of the same name (arch/gfx1201/engines/qwen4/kernels/

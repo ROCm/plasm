@@ -1,3 +1,6 @@
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 import json, os, socket, sys, threading
 port = int(sys.argv[1]); res = {}
 FAM = int(sys.argv[3]) if len(sys.argv) > 3 else 0   # family offset (another wave of distinct prompts)

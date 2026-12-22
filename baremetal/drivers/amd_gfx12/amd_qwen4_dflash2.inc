@@ -1,3 +1,6 @@
+; Copyright (C) 2026 Advanced Micro Devices, Inc.
+; SPDX-License-Identifier: MIT
+
 ; ============================================================================
 ; drivers/amd_gfx12/amd_qwen4_dflash2.inc - Zero-Linux Bare-Metal Qwen4-35B-A3B
 ; + DFlash2 (B=8 Block Drafting) Engine on AMD RDNA4 (gfx1201)

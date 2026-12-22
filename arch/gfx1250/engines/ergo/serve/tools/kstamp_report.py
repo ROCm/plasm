@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """Summarize an Ergo serve kstamp file (sampled per-kernel GPU timing; format in ergo_batch.asm).
 
 Each dispatch's duration = stamp after it - stamp before it: the kernel's launch + execution +
