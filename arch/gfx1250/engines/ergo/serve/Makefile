@@ -1,0 +1,175 @@
+# arch/gfx1250/engines/ergo/serve/Makefile
+# Ergo TP4/EP4 serving engine (fork of the Muse Spark TP4 continuous-batching engine).
+#
+#   make -C arch/gfx1250/engines/ergo/serve          # build/ergo_serve_kfd + every kernel .bin
+#   make -C arch/gfx1250/engines/ergo/serve verify   # amdgpu.py verify of every kernel + static ELF check
+#   make -C arch/gfx1250/engines/ergo/serve check-kernels   # list kernels the engine loads that are missing
+#
+# Everything is built into build/ (the engine loads kernels from the directory of
+# the executable by default, or --kern-dir). Muse objects are never touched: the
+# serving core (http_epoll, paged_kv, radix_tree, scheduler) is reassembled here
+# from serving/*.asm with -DMS_SPX_TP4 -DKV_SWA_WINDOW_DEFAULT=512, so Muse's own
+# serving/*.o (window 2048) cannot leak in (the stale scheduler.o pitfall).
+ROOT      := ../../../../..
+ENG       := $(ROOT)/arch/gfx1250/engines
+MUSE      := $(ENG)/muse_spark
+ERGO      := $(ENG)/ergo
+TOP_SERVE := $(ROOT)/serving
+BUILD     := build
+NASM      ?= nasm
+OBJDUMP   ?= /opt/rocm/llvm/bin/llvm-objdump
+ARCH      ?= gfx1250
+SWA_WINDOW ?= 512
+
+NASM_INC  := -I$(ROOT)/toolchain/isa/ -I$(ROOT)/arch/gfx1250/runtime/ -I$(ROOT)/tools/prof/ -I$(TOP_SERVE)/
+DEFS      := -DMS_SPX_TP4 -DKV_SWA_WINDOW_DEFAULT=$(SWA_WINDOW) $(EXTRA_DEFS)
+OBJFLAGS  := -f elf64 -Wall -Werror -w-unknown-warning -w-reloc-rel -w-reloc-abs
+# Fork includes first (ergo/serve, then ergo/ for ergo_consts.inc), then Muse serving.
+ENG_INC   := -I./ -I$(ERGO)/ $(NASM_INC)
+KFLAGS    := -f bin -Wall -Werror -w-unknown-warning -I$(ROOT)/toolchain/isa/
+# Every NASM rule writes <target>.d (all %include / incbin files), so an .inc change rebuilds its users.
+# Rules also depend on this Makefile, which carries the build defines.
+DEPF       = -MD $@.d -MT $@ -MP
+
+# --- Kernels the engine loads (ergo_batch.asm cb_kname_tbl + main) ---
+MUSE_SERVING_KERNELS := \
+	k_cb_gemm_bf16_m32_n128_tdm \
+	k_cb_gemm_bf16_m64_n128_tdm \
+	k_cb_gemm_bf16_m64_n64_tdm \
+	k_cb_gemm_bf16_m64_n64_ab \
+	k_cb_gemm_bf16_m16_n64_ab \
+	k_cb_gemm_bf16_m16_n64_ab_sk \
+	k_cb_reduce_splitk \
+	k_cb_lamp_push_rs_bf16 \
+	k_cb_lamp_rs_push_ag_bf16 \
+	k_cb_lamp_ag_8k_f32 \
+	k_cb_lamp_bcast8k_bf16 \
+	k_cb_lamp_ar1hop_8k_f32 \
+	k_cb_lamp_ar1hop_8k_f32_fused_tp4 \
+	k_cb_moe_bucket_fast \
+	k_cb_embed_lookup
+MUSE_KERNELS := \
+	k_gemm_bf16_wmma_n128_tdm \
+	k_f32_to_bf16 \
+	k_quant_mxfp4 \
+	k_lmhead_softcap_argmax
+ERGO_REF_KERNELS := \
+	k_ergo_rmsnorm \
+	k_ergo_relu2 \
+	k_ergo_router \
+	k_ergo_init_res_coeff
+ENGINE_KERNELS := \
+	k_cb_ergo_blend_norm_rows \
+	k_cb_ergo_norm_accum_rows \
+	k_cb_ergo_moe_norm_scatter_bf16 \
+	k_cb_ergo_tstamp
+# Ergo kernel variants owned by the kernel/sampling agents (ergo/serve/kernels/*.asm):
+# every .asm there is built; the ones the engine requires are listed for check-kernels.
+AGENT_KERNELS_REQUIRED := \
+	k_cb_qkv_rope_paged_kv_fp8_ergo \
+	k_cb_gqa_mixed_splitkv_fp8_ergo \
+	k_cb_gqa_splitkv_merge_bf16_ergo \
+	k_cb_gqa_pairv_fp8_ergo \
+	k_cb_gqa_decodev_fp8_ergo \
+	k_cb_moe_up_relu2_mxfp4_persist_tk512_ergo \
+	k_cb_moe_dn_mxfp4_persist_tk512_ergo
+AGENT_KERNELS := $(patsubst kernels/%.asm,%,$(wildcard kernels/*.asm))
+
+ALL_KERNELS := $(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS)
+KERNEL_BINS := $(patsubst %,$(BUILD)/%.bin,$(ALL_KERNELS))
+REQUIRED_BINS := $(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS) $(MUSE_KERNELS) $(ERGO_REF_KERNELS) $(ENGINE_KERNELS) $(AGENT_KERNELS_REQUIRED))
+
+# --- Host objects ---
+SERVE_CORE_OBJS := $(BUILD)/http_epoll.o $(BUILD)/paged_kv.o $(BUILD)/radix_tree.o $(BUILD)/scheduler.o
+# Extra host sources other agents add here (e.g. ergo_sample_host.asm) are linked automatically.
+# ergo_kv_tier.asm (host-DRAM KV tier, unreviewed 12-21 agent work) targets a radix_tier_* API that main's host
+# KV offload tier (#109) replaced; not built until it is ported (see KV_TIER.md).
+EXTRA_SRCS := $(filter-out ergo_batch.asm ergo_serve.asm ergo_serve_main.asm ergo_kv_tier.asm,$(wildcard *.asm))
+EXTRA_OBJS := $(patsubst %.asm,$(BUILD)/%.o,$(EXTRA_SRCS))
+# DSpark drafter (dspark/, DSPARK.md): runner + loader objects; its 7 kernel images are installed into build/.
+DSPARK_OBJS := dspark/build/dspark_runner.o dspark/build/safetensors_dspark.o
+ENGINE_OBJS := $(BUILD)/ergo_serve_main.o $(BUILD)/ergo_batch.o $(BUILD)/ergo_serve.o $(EXTRA_OBJS) \
+	$(BUILD)/safetensors_ergo.o $(BUILD)/kfd_mgpu.o $(SERVE_CORE_OBJS) $(DSPARK_OBJS)
+FORK_INCS := ergo_batch_consts.inc ergo_serve_consts.inc $(ERGO)/ergo_consts.inc $(wildcard *.inc) \
+	$(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc
+
+.PHONY: all kernels check-kernels verify clean
+
+all: kernels dspark $(BUILD)/ergo_serve_kfd check-kernels
+
+# The drafter's own Makefile builds its objects and kernels; install copies the images into build/.
+.PHONY: dspark
+dspark: | $(BUILD)
+	$(MAKE) -C dspark all install NASM=$(NASM)
+$(DSPARK_OBJS): dspark
+
+kernels: $(KERNEL_BINS)
+
+$(BUILD):
+	mkdir -p $@
+
+# Kernels -------------------------------------------------------------------
+$(BUILD)/k_cb_ergo_%.bin: engine_kernels/k_cb_ergo_%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) $< -o $@
+
+$(BUILD)/k_ergo_%.bin: $(ERGO)/kernels/k_ergo_%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) $< -o $@
+
+$(patsubst %,$(BUILD)/%.bin,$(AGENT_KERNELS)): $(BUILD)/%.bin: kernels/%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -Ikernels/ -I./ $(DEFS) $< -o $@
+
+# Muse serving kernels: TP4 variants (k_cb_moe_bucket_fast has a TP4 64-WG path)
+$(patsubst %,$(BUILD)/%.bin,$(MUSE_SERVING_KERNELS)): $(BUILD)/%.bin: $(MUSE)/serving/kernels/%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(KFLAGS) -I$(MUSE)/serving/ -I$(MUSE)/serving/kernels/ -DMS_SPX_TP4 $< -o $@
+
+$(patsubst %,$(BUILD)/%.bin,$(MUSE_KERNELS)): $(BUILD)/%.bin: $(MUSE)/kernels/%.asm Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(NASM_INC) $(KFLAGS) $< -o $@
+
+check-kernels:
+	@missing=0; for b in $(REQUIRED_BINS); do \
+		if [ ! -f $$b ]; then echo "MISSING KERNEL (engine init will fail): $$b"; missing=1; fi; \
+	done; if [ $$missing = 0 ]; then echo "all $(words $(REQUIRED_BINS)) engine kernels present in $(BUILD)/"; fi
+
+# Host objects --------------------------------------------------------------
+$(BUILD)/ergo_batch.o: ergo_batch.asm $(FORK_INCS) Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+
+$(BUILD)/ergo_serve.o: ergo_serve.asm $(FORK_INCS) Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+
+$(BUILD)/ergo_serve_main.o: ergo_serve_main.asm $(FORK_INCS) $(BUILD)/k_ergo_init_res_coeff.bin | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+
+$(EXTRA_OBJS): $(BUILD)/%.o: %.asm $(FORK_INCS) Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+
+$(BUILD)/safetensors_ergo.o: $(ERGO)/safetensors_ergo.asm $(ERGO)/ergo_consts.inc $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc | $(BUILD)
+	$(NASM) $(DEPF) $(ENG_INC) $(OBJFLAGS) $< -o $@
+
+$(BUILD)/kfd_mgpu.o: $(ROOT)/arch/gfx1250/runtime/kfd_mgpu.asm $(ROOT)/arch/gfx1250/runtime/kfd_consts.inc $(ROOT)/tools/prof/plasm_prof.asm $(ROOT)/tools/prof/plasm_prof.inc | $(BUILD)
+	$(NASM) $(DEPF) $(NASM_INC) $(OBJFLAGS) $< -o $@
+
+# Serving core rebuilt with the fork's settings (never Muse's serving/*.o)
+$(SERVE_CORE_OBJS): $(BUILD)/%.o: $(TOP_SERVE)/%.asm $(TOP_SERVE)/serving_consts.inc $(TOP_SERVE)/scheduler_consts.inc Makefile | $(BUILD)
+	$(NASM) $(DEPF) $(NASM_INC) $(OBJFLAGS) $(DEFS) $< -o $@
+
+$(BUILD)/ergo_serve_kfd: $(ENGINE_OBJS)
+	ld -static -nostdlib -z noexecstack -o $@ $^
+	@! readelf -lW $@ | grep -q INTERP && echo "STATIC_ELF_OK: $@"
+
+verify: kernels $(BUILD)/ergo_serve_kfd
+	@for b in $(KERNEL_BINS); do \
+		out=$$(python3 $(ROOT)/toolchain/verify/amdgpu.py --arch $(ARCH) --objdump $(OBJDUMP) --skip-desc 256 $$b 2>&1) \
+			|| { echo "$$out"; echo "VERIFY FAILED: $$b"; exit 1; }; \
+		echo "$$out" | tail -n 1; \
+	done
+	@python3 $(ROOT)/toolchain/verify/g1250_alu_hazards.py --objdump $(OBJDUMP) $(KERNEL_BINS) \
+		&& echo "ALU HAZARDS OK: $(words $(KERNEL_BINS)) images" \
+		|| { echo "ALU HAZARDS FOUND (toolchain/verify/g1250_alu_hazards.py)"; exit 1; }
+	! readelf -lW $(BUILD)/ergo_serve_kfd | grep -q INTERP
+	readelf -lW $(BUILD)/ergo_serve_kfd | grep GNU_STACK
+
+clean:
+	rm -rf $(BUILD)
+
+-include $(wildcard $(BUILD)/*.d)

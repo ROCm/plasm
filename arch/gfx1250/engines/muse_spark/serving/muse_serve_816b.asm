@@ -185,6 +185,7 @@ extern plasm_sys_close
 extern kv_pool_init
 extern radix_init
 extern radix_match_prefix
+extern radix_match_prefix_swa
 extern sched_init
 extern sched_submit_req
 extern sched_build_batch
@@ -2830,7 +2831,7 @@ sv_cb_admit_queued:
     lea     r8,  [sv_cb_tmp_swa]
 %endif
     lea     r9,  [rsp + 0]
-    call    radix_match_prefix
+    call    radix_match_prefix_swa
 .calc_pages:
     shl     eax, KV_PAGE_SHIFT      ; hit_toks
     mov     ecx, [rbp + ConnMeta.prompt_len]
@@ -3611,7 +3612,7 @@ sv_cb_mirror_c1_prefix:
     lea     r8,  [sv_cb_tmp_swa]
 %endif
     lea     r9,  [rsp + 0]
-    call    radix_match_prefix
+    call    radix_match_prefix_swa
     mov     ecx, r13d
     shr     ecx, KV_PAGE_SHIFT      ; full_pages
     cmp     eax, ecx

@@ -29,12 +29,14 @@ bits 64
 %define G1250_SCOPE_DEV 0x00080000
 
 %macro G1250_GLOBAL_LOAD_B32_DEV 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE050000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 %macro G1250_GLOBAL_LOAD_B64_DEV 4
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     dd (0xEE054000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
@@ -45,12 +47,14 @@ bits 64
 %endmacro
 
 %macro G1250_GLOBAL_STORE_B16_DEV 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE064000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro G1250_GLOBAL_STORE_B32_DEV 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE068000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
@@ -62,6 +66,7 @@ bits 64
 %endmacro
 
 %macro G1250_GLOBAL_ATOMIC_ADD_U32_DEV 3
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE0D4000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((%1) & 0xFF)
@@ -217,6 +222,7 @@ times (256 - 64) db 0
     %rep 5
     R4_V_XOR_B32_E32     8, R_IMM(_xor), 6
     R4_V_LSHLREV_B32_E32 8, R_IMM(2), 8
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   9, 8, 24
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 24, R_VSRC(24), 9
@@ -227,6 +233,7 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 6
     R4_S_AND_SAVEEXEC_B32 24, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .sw_skip_amax_st
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_DS_STORE_B32      7, 24, 0
     R4_S_WAIT_DSCNT      0
 .sw_skip_amax_st:
@@ -234,6 +241,7 @@ times (256 - 64) db 0
     R4_S_BARRIER
 
     R4_V_MOV_B32_E32     8, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       24, 8, 0
     R4_DS_LOAD_B32       9,  8, 4
     R4_DS_LOAD_B32       10, 8, 8
@@ -306,6 +314,7 @@ times (256 - 64) db 0
     R4_V_CMP_GT_U32_E32  18, 3
     R4_S_AND_SAVEEXEC_B32 24, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .sw_st_nx_%[_it]
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MUL_F32_E32     8, 34, (16 + _it*2 + 0)
     R4_V_MUL_F32_E32     9, 34, (16 + _it*2 + 1)
     G1250_V_CVT_PK_FP8_F32_LO 8, 8, 9
@@ -327,6 +336,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_EXECZ   .next_pair
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 3             ; v1 = pair * 8 (F32 byte off)
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_LSHLREV_B32_E32 2, R_IMM(2), 3             ; v2 = pair * 4 (BF16 byte off)
 
     ; Copy base pointers for split-K loop

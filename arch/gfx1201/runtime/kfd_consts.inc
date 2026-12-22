@@ -139,13 +139,7 @@
 %error "kfd_consts.inc: RELEASE_MEM dword 1 is not the reviewed value"
 %endif
 
-; --- DRM ioctls that fence the graphics VM before AMDKFD_IOC_ACQUIRE_VM on a large-BAR GPU ---
-%define KFD_DRM_SYNCOBJ_CREATE      0xC00864BF
-%define KFD_DRM_SYNCOBJ_DESTROY     0xC00864C0
-%define KFD_DRM_SYNCOBJ_WAIT        0xC02864C3
-%define KFD_DRM_GEM_CREATE          0xC0206440
-%define KFD_DRM_GEM_VA              0x40406448
-%define KFD_DRM_GEM_CLOSE           0x40086409
+; --- KFD topology ---
 %define KFD_HEAP_FB_PUBLIC          1           ; mem_banks heap_type: all VRAM is CPU-visible (large BAR)
 
 ; --- Legacy HSA AQL constants (kept for source compatibility) ---
@@ -154,3 +148,16 @@
 %define AQL_HDR_KERNEL_DISPATCH_SYS     0x1502
 %define AQL_HDR_BARRIER_AND             0x1503
 %define AMD_SIGNAL_KIND_USER            1
+
+; --- runtime: gfx1201 multi-GPU discovery and PM4 memory-to-memory DMA ---
+%define KFD_MGPU_ALL_VISIBLE            (1 << 31)
+%define PM4_MGPU_DMA_DATA_HDR           0xC0055000
+%define PM4_MGPU_DMA_SYNC_L2            ((1 << 31) | (3 << 29) | (3 << 20))
+
+; --- runtime: fence graphics VM initialization before a large-BAR ACQUIRE_VM ---
+%define MGPU_DRM_SYNCOBJ_CREATE         0xC00864BF
+%define MGPU_DRM_SYNCOBJ_DESTROY        0xC00864C0
+%define MGPU_DRM_SYNCOBJ_WAIT           0xC02864C3
+%define MGPU_DRM_GEM_CREATE             0xC0206440
+%define MGPU_DRM_GEM_VA                 0x40406448
+%define MGPU_DRM_GEM_CLOSE              0x40086409

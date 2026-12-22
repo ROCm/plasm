@@ -1,0 +1,4 @@
+DSv4.1-Flash E2-4b Engram UVA/Pinned Gather & Fused Signed-Sqrt Sigmoid Gate Kernels
+Source: plasm/arch/gfx1250/engines/dsv41_flash/e24b/dsv41_engram.cu
+Compiled with ROCm Clang 24 (-x hip --offload-arch=gfx1250 --offload-device-only --no-gpu-bundle-output -O3 -ffp-contract=off).
+SPDX-License-Identifier: MIT

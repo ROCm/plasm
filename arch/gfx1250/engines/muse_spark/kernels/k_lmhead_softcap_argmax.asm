@@ -77,7 +77,9 @@ times (256 - 64) db 0
     R4_S_AND_SAVEEXEC_B32 20, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .lp_next
 
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_LSHLREV_B32_E32 8, R_IMM(2), 1             ; v8 = idx * 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B32   4, 8, 8, 0                 ; v4 = raw logit
     R4_S_WAIT_LOADCNT    0
 
@@ -94,6 +96,7 @@ times (256 - 64) db 0
     R4_V_MUL_F32_E32     6, R_VSRC(6), 7            ; v6 = tanh(u)
     R4_V_MUL_F32_E32     4, 15, 6                   ; v4 = 20.0f * tanh(x / 20.0f)
 
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  8, 4, 8, 0
 
     ; Update per-lane argmax
@@ -121,6 +124,7 @@ times (256 - 64) db 0
     R4_S_CBRANCH_SCC1    .fast_tail
 
     ; Prologue: issue first 512B chunk -> v[4:7]
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  4, 8, 8, 0
     R4_S_ADD_CO_U32      8, 8, 21
     R4_S_ADD_CO_CI_U32   9, 9, R_IMM(0)
@@ -192,6 +196,7 @@ times (256 - 64) db 0
     R4_V_CMP_GT_U32_E32  10, 1
     R4_S_AND_SAVEEXEC_B32 20, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .fast_tail_next
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B32   4, 8, 8, 0
     R4_S_WAIT_LOADCNT    0
     R4_V_CMP_GT_F32_E32  R_VSRC(4), 2
@@ -211,6 +216,7 @@ times (256 - 64) db 0
     %rep 5
     R4_V_XOR_B32_E32     9, R_IMM(_xor), 0
     R4_V_LSHLREV_B32_E32 9, R_IMM(2), 9
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   10, 9, 2                   ; v10 = peer_val
     R4_DS_BPERMUTE_B32   11, 9, 3                   ; v11 = peer_idx
     R4_S_WAIT_DSCNT      0
@@ -241,6 +247,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  3, 11, 3                   ; global_id = vocab_offset + local_idx
     R4_S_LSHL_B32        21, 2, R_IMM(2)            ; tok * 4
     R4_V_MOV_B32_E32     9, 21
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  9, 2, 4, 0                 ; out_val[tok]
     R4_GLOBAL_STORE_B32  9, 3, 6, 0                 ; out_idx[tok]
 .done:

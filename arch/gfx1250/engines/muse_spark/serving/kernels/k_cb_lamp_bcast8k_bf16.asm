@@ -91,6 +91,7 @@ times (256 - 64) db 0
     R4_V_ADD_NC_U32_E32  8, 50, 1                   ; v8 = dst_off
 
     ; Issue 1 local B128 load into v[4:7]
+    G1250_S_WAIT_ALU 0x1f9f  ; gfx1250 hazard: va_vdst(1)
     R4_GLOBAL_LOAD_B128  4, 1, 20, 0
 
     R4_S_MOV_B32_LIT     28, 0x0000FFFF
@@ -103,6 +104,7 @@ times (256 - 64) db 0
 
     ; Sanitize ONCE and fire all 3 remote P2P stores in parallel!
     SANITIZE_B128_BF16   4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_STORE_B128_SYS 8, 4, 32, 0
     G1250_GLOBAL_STORE_B128_SYS 8, 4, 34, 0
     G1250_GLOBAL_STORE_B128_SYS 8, 4, 36, 0

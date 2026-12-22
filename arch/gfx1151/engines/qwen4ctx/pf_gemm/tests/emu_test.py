@@ -8,6 +8,8 @@ Usage: emu_test.py <build dir> <libpfref.so> [kernel-name-substring ...] [--plan
 Tolerances: iu8 kernels |y - ref| <= 1e-5 * sum_k |x_k w_k| (f32 epilogue sums; the int8 dots are exact);
 bf16 kernels 4e-5 * sum|x w| (x split into two bf16: |x - hi - lo| <= 2^-16 |x|); SwiGLU+Q8_1 output within
 half a quantization step plus 1e-4 of the block max; integer outputs (grouping) exact.
+f16 activation stores (pfgen.py f16_sat: out16 rows, routed and shared-expert H, f16 Ypair) are compared with the
+reference clamped to [-65504, 65504] (f16_sat / f16_sat_tol below); in range the check is the unclamped one.
 """
 
 import ctypes
@@ -42,6 +44,7 @@ class Ref:
         L.pf_ref_mm_bf16.argtypes = [P, I, I, P, I, P, I]
         L.pf_deq_q8_1.argtypes = [P, P, I]
         L.pf_ref_group.argtypes = [P, P, I, P, P, P, P]
+        L.pf_dequant_row.argtypes = [I, P, P, I]
 
     def quant(self, xs):
         n = len(xs)
@@ -144,28 +147,61 @@ class Fail(Exception):
     pass
 
 
-def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False):
+F16_MAX = 65504.0  # the largest finite f16
+
+
+def f16_sat(x):
+    """pfgen.py's f16_sat on a float64 reference: the kernels clamp an f16 activation to the finite f16 range
+    [-65504, 65504] before v_cvt_f16_f32, so an out-of-range value is stored as the range end, not as inf."""
+    return min(max(x, -F16_MAX), F16_MAX)  # x first: a NaN reference stays NaN
+
+
+def f16_sat_tol(x, tol):
+    """Tolerance of a store through f16_sat against the reference f16_sat(x), where tol bounds the error of the
+    unclamped value x (f32 arithmetic and f16 rounding). In range it is tol. For x beyond the range by d the
+    kernel's f32 value, within tol of x, is clamped to the range end (stored exactly) or lies less than tol - d
+    inside it: the tolerance is tol - d, and 0 (exactly +-65504) once d >= tol."""
+    d = abs(x) - F16_MAX
+    return max(0.0, tol - d) if d > 0 else tol
+
+
+def check_close(tag, got, ref, bnd, tol, extra_nan_ok=False, sat=False):
+    """sat: got was stored through pfgen.py's f16_sat (f16 outputs)."""
     worst = 0.0
     nbad = 0
     for g, r, b in zip(got, ref, bnd):
         if math.isnan(g):
             nbad += 1
             continue
+        t = tol * b
+        if sat:
+            t = f16_sat_tol(r, t)
+            r = f16_sat(r)
         e = abs(g - r) / (b + 1e-30)
         worst = max(worst, e)
-        if abs(g - r) > tol * b + 1e-30:
+        if abs(g - r) > t + 1e-30:
             nbad += 1
     return worst, nbad
 
 
 # ------------------------------------------------------------------------------------------------
-def test_dense(name, man, text, ref, rng, quick):
+def wg_id(man, t, mb, MB):
+    """workgroup id of (tile t, M-block mb): build_dense16's banded order (notes "gm"), else M-block fastest."""
+    GM = man["notes"].get("gm") or MB
+    NT = man["notes"].get("NT", 0)
+    return ((mb // GM) * NT + t) * GM + mb % GM
+
+
+def test_dense(name, man, text, ref, rng, quick, c_override=None):
     cfg = man["cfg"]
     K, segs, TM, CMAX = cfg["K"], cfg["segs"], cfg["TM"], cfg["CMAX"]
-    epi = cfg["epi"]
+    h16 = man["notes"].get("mode") == "h16"  # dense f16: 128-column tiles, f16 rounding tolerance
+    epi = cfg.get("epi", "f32")
     BM = 16 * TM
     MB = CMAX // BM
     C = BM + 9 if BM + 9 <= CMAX else CMAX - 7  # one full M-block and one partial
+    if c_override:
+        C = c_override
     mem = pfemu.Mem()
     xs = [rng.uniform(-2, 2) * (8.0 if rng.random() < 0.02 else 1.0) for _ in range(C * K)]
     X = ref.quant(xs)
@@ -190,7 +226,7 @@ def test_dense(name, man, text, ref, rng, quick):
     NT = man["notes"]["NT"]
     # choose tiles: first, last, each segment start/end
     tiles = {0, NT - 1}
-    BN = 64 if epi == "swiglu" else 64 * cfg["TN"]
+    BN = 128 if h16 else 64 if epi == "swiglu" else 64 * cfg["TN"]
     t0 = 0
     if epi != "swiglu":
         for f, n in segs:
@@ -200,11 +236,11 @@ def test_dense(name, man, text, ref, rng, quick):
     if quick:
         tiles = set(sorted(tiles)[:2])
     mbs = sorted({0, (C - 1) // BM})
-    wgs = [t * MB + mb for t in sorted(tiles) for mb in mbs]
+    wgs = [wg_id(man, t, mb, MB) for t in sorted(tiles) for mb in mbs]
     emu.dispatch(ka, 128, wgs, order=OPTS["order"])
     # also one WG beyond C (must exit without writing)
     if MB > (C - 1) // BM + 1:
-        emu.dispatch(ka, 128, [min(tiles) * MB + MB - 1], order=OPTS["order"])
+        emu.dispatch(ka, 128, [wg_id(man, min(tiles), MB - 1, MB)], order=OPTS["order"])
     worst, nbad, ncheck = 0.0, 0, 0
     if epi == "swiglu":
         f, n, Wg, _ = Ws[0]
@@ -228,11 +264,17 @@ def test_dense(name, man, text, ref, rng, quick):
         return worst, nbad, ncheck, len(wgs)
     for i, (f, n, W, wa) in enumerate(Ws):
         rb = pfgen.rowbytes(f, K)
-        Yg = readf(mem, Ys[i], C * n)
+        o16 = man["cfg"].get("out16", False)  # f16 output rows (pf_gemm_h16o_*)
+        if o16:
+            Yg = [pfemu.h2f(v) for v in struct.unpack("<%dH" % (C * n), bytes(mem.region(Ys[i]))[: 2 * C * n])]
+        else:
+            Yg = readf(mem, Ys[i], C * n)
         segt0 = sum((nn + BN - 1) // BN for _, nn in segs[:i])
         segt1 = segt0 + (n + BN - 1) // BN
         for t in range(segt0, segt1):
             c0, c1 = (t - segt0) * BN, min(n, (t - segt0) * BN + BN)
+            if t not in tiles and o16:
+                continue  # f16 rows: NaN-fill check does not apply (pf_gpu checks rows past C)
             if t not in tiles:
                 # untouched: still NaN
                 for m in range(C):
@@ -244,7 +286,7 @@ def test_dense(name, man, text, ref, rng, quick):
             B = ref.mm(X, C, K, TID[f], W[c0 * rb : c1 * rb], c1 - c0, absv=True)
             for m in range(C):
                 got = Yg[m * n + c0 : m * n + c1]
-                w_, b_ = check_close(name, got, R[m], B[m], 1e-5)
+                w_, b_ = check_close(name, got, R[m], B[m], 2e-3 if h16 else 1e-5, sat=o16)
                 worst = max(worst, w_)
                 nbad += b_
                 ncheck += c1 - c0
@@ -277,7 +319,7 @@ def test_bf16(name, man, text, ref, rng, quick):
     tiles = sorted(set([0, NT - 1] + ([] if quick else [len(range(0, segs[0][1], 64))])))
     tiles = [t for t in tiles if t < NT]
     mbs = [0, (C - 1) // BM]
-    emu.dispatch(ka, 128, [t * MB + mb for t in tiles for mb in mbs], order=OPTS["order"])
+    emu.dispatch(ka, 128, [wg_id(man, t, mb, MB) for t in tiles for mb in mbs], order=OPTS["order"])
     worst, nbad, ncheck = 0.0, 0, 0
     t0 = 0
     for i, (n, W) in enumerate(Ws):
@@ -319,6 +361,239 @@ def routing(C, rng, hot=None, hot_n=0):
         sm = sum(ww)
         w += [x / sm for x in ww]
     return ids, w
+
+
+def sigma4(c):
+    return (c & ~3) | ((c & 1) << 1) | ((c >> 1) & 1)
+
+
+def h16(b):
+    return pfemu.h2f(b)
+
+
+def test_moe16(name, man, text, ref, rng, quick):
+    """f16 MoE kernels: hgu (Q8_1 X -> H f16 in sigma column order) and hdn (H f16 -> Ypair f32).
+    Tolerance: A and W rounded to f16 once each (2^-11) -> 2e-3 of sum|x w| (gu also f16 output: + 1e-3 |h|);
+    dn 1.5e-3 of sum|h w| times the routing weight."""
+    cfg = man["cfg"]
+    mode, K, f = cfg["mode"], cfg["K"], cfg["fmt"]
+    gu = mode == "hgu"
+    C = 48
+    hot = 7
+    ids, w = routing(C, rng, hot=hot, hot_n=40)  # expert 7: 40+ rows -> nT = 3
+    ei, st, sw, _ts = ref.group(ids, w, C)
+    one = next(e for e in range(256) if ei[2 * e + 1] == 1)
+    zero = next((e for e in range(256) if ei[2 * e + 1] == 0), None)
+    mem = pfemu.Mem()
+    NE = 512 if gu else 2048
+    rb = pfgen.rowbytes(f, K)
+    exps = [hot, one] + ([zero] if zero is not None else [])
+    tensors = []
+    for g in range(2 if gu else 1):
+        buf = bytearray(256 * NE * rb)
+        for e in exps:
+            buf[e * NE * rb : (e + 1) * NE * rb] = rand_matrix(f, NE, K, rng)
+        tensors.append(bytes(buf))
+    ea = mem.alloc(struct.pack("<512I", *ei), "einfo")
+    NAN16 = b"\xff\xff"
+    if gu:
+        xs = [rng.uniform(-2, 2) for _ in range(C * K)]
+        X = ref.quant(xs)
+        H = mem.alloc(NAN16 * ((C * 8 + 64) * 512), "H")
+        sta = mem.alloc(struct.pack("<%dI" % (C * 8 + 64), *(st + [0] * 64)), "slot_tok")
+        vals = {"X": mem.alloc(X, "X"), "C": C, "Wgate": mem.alloc(tensors[0]), "Wup": mem.alloc(tensors[1]),
+                "H": H, "einfo": ea, "slot_tok": sta}
+    else:
+        hv = [pfemu.f2h(rng.uniform(-1, 1)) for _ in range(C * 8 * K)]
+        ha = mem.alloc(struct.pack("<%dH" % len(hv), *hv), "H")
+        # NaN canary: f32 NaN, or all-ones (f16 NaN) for the f16 Ypair kernels
+        Yp = mem.alloc(b"\xff" * (2 * C * 8 * 2048) if "_y16" in name else NANB * (C * 8 * 2048), "Ypair")
+        swa = mem.alloc(struct.pack("<%df" % (C * 8 + 64), *(sw + [0.0] * 64)), "slot_w")
+        vals = {"H": ha, "C": C, "Wdown": mem.alloc(tensors[0]), "Ypair": Yp, "einfo": ea, "slot_w": swa}
+    emu = pfemu.Emu(text, mem)
+    NT = man["notes"]["NT"]
+    nts = [0, NT - 1] if not quick else [NT - 1]
+    wgs = [e * NT + t for e in exps for t in nts]
+    emu.dispatch(pack_kargs(man, vals), 128, wgs, order=OPTS["order"])
+    worst, nbad, ncheck = 0.0, 0, 0
+    TIDf = TID[f]
+    if gu:
+        Hb = bytes(mem.region(H))
+        hval = lambda s_, p_: h16(struct.unpack_from("<H", Hb, 2 * (s_ * 512 + p_))[0])
+        tested = set()
+        for e in exps[:2]:
+            off, cnt = ei[2 * e], ei[2 * e + 1]
+            Xg = b"".join(X[st[s_] * (K // 32 * 40) : (st[s_] + 1) * (K // 32 * 40)] for s_ in range(off, off + cnt))
+            for t in nts:
+                c0 = t * 64
+                Wg = tensors[0][e * NE * rb + c0 * rb : e * NE * rb + (c0 + 64) * rb]
+                Wu = tensors[1][e * NE * rb + c0 * rb : e * NE * rb + (c0 + 64) * rb]
+                G, U = ref.mm(Xg, cnt, K, TIDf, Wg, 64), ref.mm(Xg, cnt, K, TIDf, Wu, 64)
+                GB, UB = ref.mm(Xg, cnt, K, TIDf, Wg, 64, absv=True), ref.mm(Xg, cnt, K, TIDf, Wu, 64, absv=True)
+                for m in range(cnt):
+                    for j in range(64):
+                        g, u = G[m][j], U[m][j]
+                        hr = silu(g) * u
+                        got = hval(off + m, c0 + sigma4(j))
+                        sg = 1 / (1 + math.exp(-g)) if g > -700 else 0.0
+                        bnd = 2e-3 * (1.1 * abs(u) * GB[m][j] + abs(g * sg) * UB[m][j]) + 1e-3 * abs(hr)
+                        bnd = f16_sat_tol(hr, bnd)  # the kernel stores f16_sat(h)
+                        e_ = abs(got - f16_sat(hr)) if not math.isnan(got) else math.inf
+                        worst = max(worst, e_ / (bnd + 1e-30))
+                        nbad += not (e_ <= bnd + 1e-30)
+                        ncheck += 1
+                    tested |= {(off + m, c0 + j) for j in range(64)}
+        # untouched: every other (slot, col) of H must still be the NaN canary
+        for s_ in range(C * 8):
+            for p_ in range(512):
+                if (s_, p_) not in tested and not any(ei[2 * e] <= s_ < ei[2 * e] + ei[2 * e + 1] and (p_ // 64) in nts for e in exps):
+                    if Hb[2 * (s_ * 512 + p_) : 2 * (s_ * 512 + p_) + 2] != NAN16:
+                        nbad += 1
+        return worst, nbad, ncheck, len(wgs)
+    y16 = "_y16" in name  # f16 Ypair (2^-11 output rounding: tolerance 2e-3)
+    if y16:
+        raw = bytes(mem.region(Yp))[: 2 * C * 8 * 2048]
+        Yg = [h16(v) for v in struct.unpack("<%dH" % (C * 8 * 2048), raw)]
+    else:
+        Yg = readf(mem, Yp, C * 8 * 2048)
+    hb = struct.pack("<%dH" % len(hv), *hv)
+    for e in exps:
+        off, cnt = ei[2 * e], ei[2 * e + 1]
+        if cnt == 0:
+            continue
+        for t in nts:
+            c0 = t * 128
+            Wt = tensors[0][e * NE * rb + c0 * rb : e * NE * rb + (c0 + 128) * rb]
+            # dequantized weights via the Q8_1 reference with a one-hot X would be slow; use H as Q8_1-free
+            # float64: R[m][n] = sum_k h[m][sigma(k)] * W[n][k]
+            Wd = deq_rows(ref, f, Wt, 128, K)
+            for m in range(cnt):
+                hrow = [h16(hv[(off + m) * K + sigma4(q)]) for q in range(K)]
+                ws = sw[off + m]
+                for n in range(128):
+                    r = sum(a * b for a, b in zip(hrow, Wd[n]))
+                    b = sum(abs(a * b) for a, b in zip(hrow, Wd[n]))
+                    got = Yg[(off + m) * 2048 + c0 + n]
+                    yr, tol = r * ws, (2e-3 if y16 else 1.5e-3) * b * ws
+                    if y16:  # f16 Ypair: the kernel stores f16_sat(y)
+                        tol = f16_sat_tol(yr, tol)
+                        yr = f16_sat(yr)
+                    e_ = abs(got - yr) if not math.isnan(got) else math.inf
+                    worst = max(worst, e_ / (b * ws + 1e-30))
+                    nbad += not (e_ <= tol + 1e-30)
+                    ncheck += 1
+    tested = set()
+    for e in exps:
+        tested |= set(range(ei[2 * e], ei[2 * e] + ei[2 * e + 1]))
+    for s_ in range(C * 8):
+        row = Yg[s_ * 2048 : (s_ + 1) * 2048]
+        for n in range(2048):
+            written = s_ in tested and (n // 128) in nts
+            if written != (not math.isnan(row[n])):
+                nbad += 1
+    return worst, nbad, ncheck, len(wgs)
+
+
+def test_dense16x(name, man, text, ref, rng, quick, c_override=None):
+    """h16 shared-expert kernels: epi swiglu (Q8_1 X -> H f16 [C][512] in sigma order, the moe_hgu
+    bound) and a16 (H f16 sigma order -> Y f32, 1.5e-3 of sum|h w| as moe_hdn). Rows past C untouched."""
+    cfg = man["cfg"]
+    K, segs, TM, CMAX = cfg["K"], cfg["segs"], cfg["TM"], cfg["CMAX"]
+    sw_ = cfg.get("epi") == "swiglu"
+    BM = 16 * TM
+    MB = CMAX // BM
+    C = BM + 9 if BM + 9 <= CMAX else CMAX - 7
+    if c_override:
+        C = c_override
+    mem = pfemu.Mem()
+    f = segs[0][0]
+    rb = pfgen.rowbytes(f, K)
+    NAN16 = b"\xff\xff"
+    Ws = [rand_matrix(f, n, K, rng) for _, n in segs]
+    vals = {"C": C}
+    for i, W in enumerate(Ws):
+        vals["W%d" % i] = mem.alloc(W, "W%d" % i)
+    if sw_:
+        xs = [rng.uniform(-2, 2) * (8.0 if rng.random() < 0.02 else 1.0) for _ in range(C * K)]
+        X = ref.quant(xs)
+        vals["X"] = mem.alloc(X, "X")
+        H = mem.alloc(NAN16 * (CMAX * 512), "H")
+        vals.update(Y0=H, Y1=0)
+    else:
+        hv = [pfemu.f2h(rng.uniform(-1, 1)) for _ in range(C * K)]
+        vals["X"] = mem.alloc(struct.pack("<%dH" % len(hv), *hv), "X")
+        n = segs[0][1]
+        Y = mem.alloc(NANB * (CMAX * n), "Y0")
+        vals["Y0"] = Y
+    emu = pfemu.Emu(text, mem)
+    NT = man["notes"]["NT"]
+    tiles = sorted({0, NT - 1})
+    if quick:
+        tiles = tiles[:1]
+    mbs = sorted({0, (C - 1) // BM})
+    wgs = [wg_id(man, t, mb, MB) for t in tiles for mb in mbs]
+    emu.dispatch(pack_kargs(man, vals), 128, wgs, order=OPTS["order"])
+    if MB > (C - 1) // BM + 1:
+        emu.dispatch(pack_kargs(man, vals), 128, [wg_id(man, tiles[0], MB - 1, MB)], order=OPTS["order"])
+    worst, nbad, ncheck = 0.0, 0, 0
+    if sw_:
+        Hb = bytes(mem.region(H))
+        hval = lambda r_, p_: h16(struct.unpack_from("<H", Hb, 2 * (r_ * 512 + p_))[0])
+        for t in tiles:
+            c0 = t * 64
+            Wg, Wu = Ws[0][c0 * rb : (c0 + 64) * rb], Ws[1][c0 * rb : (c0 + 64) * rb]
+            G, U = ref.mm(X, C, K, TID[f], Wg, 64), ref.mm(X, C, K, TID[f], Wu, 64)
+            GB, UB = ref.mm(X, C, K, TID[f], Wg, 64, absv=True), ref.mm(X, C, K, TID[f], Wu, 64, absv=True)
+            for m in range(C):
+                for j in range(64):
+                    g, u = G[m][j], U[m][j]
+                    hr = silu(g) * u
+                    got = hval(m, c0 + sigma4(j))
+                    sg = 1 / (1 + math.exp(-g)) if g > -700 else 0.0
+                    bnd = 2e-3 * (1.1 * abs(u) * GB[m][j] + abs(g * sg) * UB[m][j]) + 1e-3 * abs(hr)
+                    bnd = f16_sat_tol(hr, bnd)  # the kernel stores f16_sat(h)
+                    e_ = abs(got - f16_sat(hr)) if not math.isnan(got) else math.inf
+                    worst = max(worst, e_ / (bnd + 1e-30))
+                    nbad += not (e_ <= bnd + 1e-30)
+                    ncheck += 1
+        for r_ in range(CMAX):
+            for p_ in range(512):
+                written = r_ < C and (p_ // 64) in tiles
+                if (Hb[2 * (r_ * 512 + p_) : 2 * (r_ * 512 + p_) + 2] != NAN16) != written:
+                    nbad += 1
+        return worst, nbad, ncheck, len(wgs)
+    n = segs[0][1]
+    Yg = readf(mem, Y, CMAX * n)
+    for t in tiles:
+        c0 = t * 128
+        Wd = deq_rows(ref, f, Ws[0][c0 * rb : (c0 + 128) * rb], 128, K)
+        for m in range(C):
+            hrow = [h16(hv[m * K + sigma4(q)]) for q in range(K)]
+            for j in range(128):
+                r = sum(a * b for a, b in zip(hrow, Wd[j]))
+                b = sum(abs(a * b) for a, b in zip(hrow, Wd[j]))
+                got = Yg[m * n + c0 + j]
+                e_ = abs(got - r) if not math.isnan(got) else math.inf
+                worst = max(worst, e_ / (b + 1e-30))
+                nbad += not (e_ <= 1.5e-3 * b + 1e-30)
+                ncheck += 1
+    for m in range(CMAX):
+        for j in range(0, n, 7):
+            written = m < C and (j // 128) in tiles
+            if written != (not math.isnan(Yg[m * n + j])):
+                nbad += 1
+    return worst, nbad, ncheck, len(wgs)
+
+
+def deq_rows(ref, f, W, N, K):
+    out = []
+    buf = (ctypes.c_double * K)()
+    rb = pfgen.rowbytes(f, K)
+    for n in range(N):
+        rbuf = ctypes.create_string_buffer(W[n * rb : (n + 1) * rb], rb)
+        ref.L.pf_dequant_row(TID[f], rbuf, buf, K)
+        out.append(list(buf))
+    return out
 
 
 def test_moe(name, man, text, ref, rng, quick):
@@ -457,9 +732,15 @@ def test_combine(name, man, text, ref, rng, quick):
     _ei, _st, _sw, ts = ref.group(ids, w, C)
     mem = pfemu.Mem()
     yp = [pfemu.rf(rng.uniform(-1, 1)) for _ in range(C * 8 * 2048)]
+    if name.endswith("_h"):  # f16 Ypair
+        yb = [pfemu.f2h(x) for x in yp]
+        yp = [pfemu.h2f(x) for x in yb]
+        ybuf = struct.pack("<%dH" % len(yb), *yb)
+    else:
+        ybuf = struct.pack("<%df" % len(yp), *yp)
     vals = {
         "out": mem.alloc(NANB * (C * 2048)),
-        "Ypair": mem.alloc(struct.pack("<%df" % len(yp), *yp)),
+        "Ypair": mem.alloc(ybuf),
         "tok_slot": mem.alloc(struct.pack("<%dI" % (C * 8), *ts)),
     }
     emu = pfemu.Emu(text, mem)
@@ -512,6 +793,9 @@ def plant(text, name):
     m = re.search(r"v_wmma_f32_16x16x16_bf16 (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\])", text)
     if m:
         return text.replace(m.group(0), "v_nop", 1), "drop one bf16 WMMA"
+    m = re.search(r"v_wmma_f32_16x16x16_f16 (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\]), (v\[\d+:\d+\])", text)
+    if m:
+        return text.replace(m.group(0), "v_nop", 1), "drop one f16 WMMA"
     if "global_load_b128" in text:
         i = text.index("v_add_f32_e32")
         return text[:i] + "v_sub_f32_e32" + text[i + len("v_add_f32_e32") :], "add -> sub"
@@ -538,11 +822,19 @@ def main():
         if "--plant" in flags:
             text, note = plant(text, name)
         mode = m["notes"].get("mode")
+        if mode == "hcmix":
+            continue  # pf_gemm_hc_upmix: GPU-tested bit for bit against its kernel chain (tests/qwen4ctx/gpu_test_pfhc.c)
+        if mode == "h16" and (m["notes"].get("a16") or m["notes"].get("epi") == "swiglu_f16"):
+            mode = "h16x"
         fn = {
+            "h16x": test_dense16x,
             "dense": test_dense,
+            "h16": test_dense,
             "bf16": test_bf16,
             "gu": test_moe,
             "dn": test_moe,
+            "hgu": test_moe16,
+            "hdn": test_moe16,
             "group": test_group,
             "combine": test_combine,
             "dot": test_dot,
@@ -550,6 +842,11 @@ def main():
         rng = random.Random(zlib.crc32(name.encode()) + int(os.environ.get("PF_SEED", "0")))
         try:
             worst, nbad, ncheck, nwg = fn(name, m, text, ref, rng, quick)
+            BMh = 16 * m["cfg"].get("TM", 0)
+            if mode in ("h16", "h16x") and m["cfg"]["CMAX"] <= BMh + 8:
+                # one M-block per chunk: also a C = 9 chunk so the nT = 1 code path runs (the plant's target)
+                w2, b2, c2, g2 = fn(name, m, text, ref, rng, quick, c_override=9)
+                worst, nbad, ncheck, nwg = max(worst, w2), nbad + b2, ncheck + c2, nwg + g2
             ok = nbad == 0
             msg = "checked %d outputs on %d WGs, worst err/bound %.2e, %d bad" % (ncheck, nwg, worst, nbad)
         except pfemu.EmuError as e:

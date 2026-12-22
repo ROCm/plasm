@@ -46,6 +46,7 @@ times (256 - 64) db 0
     R4_S_LSHL_B32        13, 12, R_IMM(2)           ; s13 = tgid * 512 (F32 byte offset)
     R4_V_LSHLREV_B32_E32 3, R_IMM(2), 0             ; v3 = tid * 4
     R4_V_ADD_NC_U32_E32  3, 13, 3                   ; v3 = byte offset in x_f32
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B32   3, 3, 8, 0                 ; v3 = x[i]
     R4_S_MOV_B32_LIT     14, 0x7FFFFFFF             ; s14 = abs mask
     R4_S_WAIT_LOADCNT    0
@@ -56,30 +57,35 @@ times (256 - 64) db 0
     ; 5-step Wave32 XOR bpermute max-abs reduction (all 32 lanes get block max_abs in v4)
     R4_V_XOR_B32_E32     7, R_IMM(1), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 4
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
 
     R4_V_XOR_B32_E32     7, R_IMM(2), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 4
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
 
     R4_V_XOR_B32_E32     7, R_IMM(4), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 4
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
 
     R4_V_XOR_B32_E32     7, R_IMM(8), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 4
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
 
     R4_V_XOR_B32_E32     7, R_IMM(16), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 4
     R4_S_WAIT_DSCNT      0
     R4_V_MAX_NUM_F32_E32 4, R_VSRC(4), 8
@@ -152,6 +158,7 @@ times (256 - 64) db 0
     ; Step 1: pair (2j, 2j+1) -> byte in even lanes (low nibble = even)
     R4_V_XOR_B32_E32     7, R_IMM(1), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 6
     R4_S_WAIT_DSCNT      0
     R4_V_LSHLREV_B32_E32 8, R_IMM(4), 8
@@ -160,6 +167,7 @@ times (256 - 64) db 0
     ; Step 2: pair (4m, 4m+2) -> u16 in lanes 0,4,8,12,16,20,24,28
     R4_V_XOR_B32_E32     7, R_IMM(2), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 6
     R4_S_WAIT_DSCNT      0
     R4_V_LSHLREV_B32_E32 8, R_IMM(8), 8
@@ -168,6 +176,7 @@ times (256 - 64) db 0
     ; Step 3: pair (8w, 8w+4) -> u32 in lanes 0, 8, 16, 24
     R4_V_XOR_B32_E32     7, R_IMM(4), 1
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   8, 7, 6
     R4_S_WAIT_DSCNT      0
     R4_V_LSHLREV_B32_E32 8, R_IMM(16), 8
@@ -186,6 +195,7 @@ times (256 - 64) db 0
     R4_V_LSHLREV_B32_E32 8, R_IMM(2), 8             ; v8 = (lane >> 3) * 4
     R4_V_ADD_NC_U32_E32  7, R_VSRC(7), 8
     R4_V_ADD_NC_U32_E32  7, 18, 7
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  7, 6, 4, 0
 .skip_fp4_st:
     R4_S_MOV_B32         S_EXEC_LO, 17
@@ -194,7 +204,9 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 1
     R4_S_AND_SAVEEXEC_B32 17, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .skip_lds_st
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_LSHLREV_B32_E32 7, R_IMM(2), 2             ; wave_id * 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_STORE_B32      7, 10, 0
     R4_S_WAIT_DSCNT      0
 .skip_lds_st:
@@ -205,7 +217,9 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 0
     R4_S_AND_SAVEEXEC_B32 17, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .done
+    G1250_S_WAIT_ALU 0xff83  ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MOV_B32_E32     7, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       8,  7, 0                   ; e8m0[0]
     R4_DS_LOAD_B32       9,  7, 4                   ; e8m0[1]
     R4_DS_LOAD_B32       12, 7, 8                   ; e8m0[2]
@@ -219,6 +233,7 @@ times (256 - 64) db 0
     R4_V_OR_B32_E32      8, R_VSRC(8), 13
     R4_S_LSHL_B32        18, 2, R_IMM(2)            ; s18 = tgid * 4
     R4_V_MOV_B32_E32     7, 18                      ; v7 = tgid * 4
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  7, 8, 6, 0                 ; out_scale[tgid*4 .. +3]
 .done:
     R4_S_MOV_B32         S_EXEC_LO, 17

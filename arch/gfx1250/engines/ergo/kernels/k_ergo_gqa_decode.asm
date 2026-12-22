@@ -86,6 +86,7 @@ times (256 - 64) db 0
 
     ; Load Q[tok, q_h, 4*lane .. 4*lane+3] -> v[2:5]
     R4_V_LSHLREV_B32_E32 1, R_IMM(4), 0             ; v1 = lane * 16
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_LOAD_B128  2, 1, 6, 0                 ; v[2:5] = q0..q3
     R4_S_WAIT_LOADCNT    0
 
@@ -184,6 +185,7 @@ times (256 - 64) db 0
     R4_V_OR_B32_E32      8, R_VSRC(8), 9
 
     R4_V_LSHLREV_B32_E32 1, R_IMM(3), 0             ; v1 = lane * 8 (BF16 offset)
+    G1250_S_WAIT_ALU 0x0f9f  ; gfx1250 hazard: va_vdst(0)
     R4_GLOBAL_STORE_B32  1, 6, 4, 0
     R4_GLOBAL_STORE_B32  1, 8, 4, 4
     R4_S_WAIT_STORECNT   0

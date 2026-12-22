@@ -32,12 +32,14 @@ bits 64
 %define G1250_SCOPE_DEV 0x00080000
 
 %macro G1250_GLOBAL_LOAD_B32_DEV 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE050000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
 %endmacro
 
 %macro G1250_GLOBAL_LOAD_B128_DEV 4
+    G1250_S_WAIT_ALU 0x4f9f   ; gfx1250 hazard: va_vdst(4)
     dd (0xEE05C000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | ((%1) & 0xFF))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%2) & 0xFF))
@@ -48,18 +50,21 @@ bits 64
 %endmacro
 
 %macro G1250_GLOBAL_STORE_B32_DEV 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE068000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro G1250_GLOBAL_STORE_B64_DEV 4
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE06C000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
 %endmacro
 
 %macro G1250_V_CVT_PK_FP8_F32_LO 3
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     dd (0xD7690000 | ((%1) & 0xFF))
     dd (0x02000000 | (((256 + (%3)) & 0x1FF) << 9) | ((256 + (%2)) & 0x1FF))
 %endmacro
@@ -70,12 +75,14 @@ bits 64
 %endmacro
 
 %macro G1250_GLOBAL_ATOMIC_ADD_U32_DEV 3
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE0D4000 | ((%3) & 0x7F))
     dd (G1250_SCOPE_DEV | (((%2) & 0xFF) << 23))
     dd ((%1) & 0xFF)
 %endmacro
 
 %macro G1250_GLOBAL_STORE_B128 4        ; vaddr, vdata (4 regs), saddr, offset
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     dd (0xEE074000 | ((%3) & 0x7F))
     dd (((%2) & 0xFF) << 23)
     dd ((((%4) & 0xFFFFFF) << 8) | ((%1) & 0xFF))
@@ -96,6 +103,7 @@ bits 64
     %assign _doff  ((%1) * 256)
 
     ; Load Tap 0: x_ar[t] (SCOPE_DEV for bar=0 AR->conv_norm coherence!), base_bf16[1,0], dyn[t,1,0], res_x[t]
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     G1250_GLOBAL_LOAD_B128_DEV _dst, 1, 8,  _foff   ; x_t[0..3]
     R4_GLOBAL_LOAD_B64   6,    3, 12, _boff         ; base0[0..3] (2x packed bf16)
     R4_GLOBAL_LOAD_B32   8,    4, 10, _doff         ; dyn0[g]
@@ -192,12 +200,14 @@ bits 64
     R4_V_MAX_NUM_F32_E32 6, R_VSRC(6), 7
     R4_V_MAX_NUM_F32_E32 8, R_VSRC(8), 9
     R4_V_MAX_NUM_F32_E32 6, R_VSRC(6), 8
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MAX_NUM_F32_E32 28, R_VSRC(28), 6
     R4_S_BRANCH          .out_done_%1
 .pack_bf16_%1:
     ; RNE BF16 pack (_src+0, _src+1) -> v28, (_src+2, _src+3) -> v29
     R4_V_LSHRREV_B32_E32 10, R_IMM(16), (_src+0)
     R4_V_AND_B32_E32     10, R_IMM(1), 10
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_ADD_NC_U32_E32  28, 27, (_src+0)
     R4_V_ADD_NC_U32_E32  28, R_VSRC(10), 28
     R4_V_LSHRREV_B32_E32 28, R_IMM(16), 28
@@ -340,6 +350,7 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 6
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .skip_lds_st
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_DS_STORE_B32      7, 2, 0
     R4_S_WAIT_DSCNT      0
 .skip_lds_st:
@@ -347,6 +358,7 @@ times (256 - 64) db 0
     R4_S_BARRIER
 
     R4_V_MOV_B32_E32     10, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       2, 10, 0
     R4_DS_LOAD_B32       5, 10, 4
     R4_DS_LOAD_B32       6, 10, 8
@@ -404,8 +416,10 @@ times (256 - 64) db 0
     %rep 5
     R4_V_XOR_B32_E32     8, R_IMM(_xor), 6
     R4_V_LSHLREV_B32_E32 8, R_IMM(2), 8
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_BPERMUTE_B32   9, 8, 28
     R4_S_WAIT_DSCNT      0
+    G1250_S_WAIT_ALU 0xff83   ; gfx1250 hazard: vm_vsrc(0)
     R4_V_MAX_NUM_F32_E32 28, R_VSRC(28), 9
     %assign _xor _xor >> 1
     %endrep
@@ -414,6 +428,7 @@ times (256 - 64) db 0
     R4_V_CMP_EQ_U32_E32  R_IMM(0), 6
     R4_S_AND_SAVEEXEC_B32 28, S_VCC_LO
     R4_S_CBRANCH_EXECZ   .skip_amax_st
+    G1250_S_WAIT_ALU 0x1f9f   ; gfx1250 hazard: va_vdst(1)
     R4_DS_STORE_B32      7, 28, 0
     R4_S_WAIT_DSCNT      0
 .skip_amax_st:
@@ -421,6 +436,7 @@ times (256 - 64) db 0
     R4_S_BARRIER
 
     R4_V_MOV_B32_E32     10, R_IMM(0)
+    G1250_S_WAIT_ALU 0x0f9f   ; gfx1250 hazard: va_vdst(0)
     R4_DS_LOAD_B32       28, 10, 0
     R4_DS_LOAD_B32       6,  10, 4
     R4_DS_LOAD_B32       7,  10, 8

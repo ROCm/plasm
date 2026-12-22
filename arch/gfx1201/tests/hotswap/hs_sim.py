@@ -95,6 +95,7 @@ FD_KFD, FD_DRM, FD_FILE0 = 40, 41, 50
 BACKING_BYTES = 512 << 20
 NODE, GPU_ID, RENDER_MINOR = 1, 45678, 128
 VA_SIG = 0x0000001000300000  # kfd.asm: the fence value page
+VA_VM_FENCE = 0x0000001000000000  # kfd.asm: the scratch page of kfd_fence_render_vm (KFD_VM_FENCE_VA)
 HS_E_DRAIN, HS_E_NOROOM, HS_E_LDS = -23, -30, -16
 KHO_GTT, HT_MODE_RW, HT_MODE_RO = 0, 1, 2
 # (RSRC1, RSRC2, RSRC3, threads per workgroup) each test generation must be launched with
@@ -248,8 +249,8 @@ class KfdSim:
             drm_fd, gpu = struct.unpack("<II", ctypes.string_at(arg, 8))
             if drm_fd != FD_DRM or gpu != GPU_ID:
                 return -EINVAL
-            if self.large_bar and self.syncobj and not self.vm["fenced"]:
-                raise gm.ModelError("ACQUIRE_VM on a large-BAR GPU before the graphics VM was fenced")
+            if self.syncobj and not self.vm["fenced"]:
+                raise gm.ModelError("ACQUIRE_VM before the page-table updates of the render VM were waited for")
             self.events.append("acquire_vm")
             return 0
         if cmd == IOC_ALLOC:
@@ -318,7 +319,7 @@ class KfdSim:
         if cmd == DRM_GEM_VA:
             handle, _pad, op, flags, va, off, size, point, sync_out, n_in, in_ptr = struct.unpack(
                 "<IIIIQQQQIIQ", ctypes.string_at(arg, 64))  # fmt: skip
-            if handle != vm["gem"] or va != 0x10000 or size != PAGE or off or point or n_in or in_ptr:
+            if handle != vm["gem"] or va != VA_VM_FENCE or size != PAGE or off or point or n_in or in_ptr:
                 return -EINVAL
             if op == 1 and not vm["mapped"] and flags == 2:
                 vm["mapped"] = True
@@ -494,7 +495,7 @@ def scenario_e2e(args, name, *, expect_fail=False, placements=2, mode=0, **sim_k
     else:
         ok = (rc == 0 and not sim.errors and not stale and not missing and out.count("SUMMARY") == placements
               and "FAIL" not in out and f"placements run: {placements} ***" in out)  # fmt: skip
-        ok = ok and (not sim.large_bar or not sim.syncobj or sim.vm["fenced"])
+        ok = ok and (not sim.syncobj or sim.vm["fenced"])
         why = "" if ok else f" errors={sim.errors[:3]} stale={len(stale)} unprogrammed={len(missing)}"
         if ok:
             # every generation ran with its own resources, and code regions honour the mapping that was granted
