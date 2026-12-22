@@ -8,11 +8,23 @@
 // Root, workgroup 0. Let F be the largest bound. Every score >= F of the row is
 // in `pairs`. If there are k or more of them, they contain the winners, ties
 // included. Otherwise the root scans the row itself (full()).
+// DSV41_SELECT96: the build for up to 96 rows, see dsv41_select96.h. A list names the task of every workgroup.
 #include "../dsv41_select1.h"
+#ifdef DSV41_SELECT96
+#include "../dsv41_select96.h"
+#endif
 using U=unsigned;
 using W=unsigned long long;
 constexpr U THREADS=256, WAVES=8, WORDS=DSV41_SELECT1_LIMIT/32, CAND=2*THREADS;
-constexpr U SLOTS=DSV41_SELECT1_SLOTS, QUADS=DSV41_SELECT1_QUADS, FAIL=~0u;
+constexpr U FAIL=~0u;
+#ifdef DSV41_SELECT96
+constexpr U SLOTS=DSV41_SELECT96_SLOTS, QUADS=DSV41_SELECT96_QUADS;
+using Mask=W;                   // one bit per loaded score
+static_assert(4*QUADS<=64);
+#else
+constexpr U SLOTS=DSV41_SELECT1_SLOTS, QUADS=DSV41_SELECT1_QUADS;
+using Mask=U;
+#endif
 struct Local {
     U h[256];
     U totals[WAVES];
@@ -184,13 +196,21 @@ static INLINE void full(LDS Local &sm,const Dsv41Select1Task &a,U tid){
     }
 }
 
+#ifdef DSV41_SELECT96
+extern "C" GROUP void k_dsv41_select96(const Dsv41Select1Task DSV41_GLOBAL *tasks,const U DSV41_GLOBAL *owner,U,U){
+#else
 extern "C" GROUP void k_dsv41_select1(const Dsv41Select1Task DSV41_GLOBAL *tasks,U count_a,U groups_a,U groups_b,U){
+#endif
 #ifndef DSV41_TEST_CPU
     static LDS Local local;
 #endif
     U tid=workitem(), g=groupid(), task=0;
+#ifdef DSV41_SELECT96
+    task=owner[g]; g=task&255; task>>=8;
+#else
     #pragma clang loop unroll(disable)
     while(g>=(task<count_a?groups_a:groups_b)){g-=task<count_a?groups_a:groups_b;task++;}
+#endif
     const Dsv41Select1Task a=tasks[task];
     const U n=a.n, G=a.groups, lastq=(n-1)/4, pinned=a.flags&DSV41_SELECT_BLOCKS?n-1:~0u;
     const U cap=1u<<a.cap_shift;
@@ -261,11 +281,11 @@ extern "C" GROUP void k_dsv41_select1(const Dsv41Select1Task DSV41_GLOBAL *tasks
         bound=cut==0?hi+1:width>=hi?0:hi-width;
         break;
     }
-    U pass=0;
+    Mask pass=0;
     const U pick=most(bound,1u);
     #pragma unroll
-    for(U i=0;i<4*QUADS;i++) pass|=U(keys[i]>=pick)<<i;
-    U at=before(local,__builtin_popcount(pass),tid);
+    for(U i=0;i<4*QUADS;i++) pass|=Mask(keys[i]>=pick)<<i;
+    U at=before(local,sizeof(Mask)==8?U(__builtin_popcountll(pass)):U(__builtin_popcount(U(pass))),tid);
     const U sent=all_threads(local);
     auto mine=a.pairs+(W(g)<<a.cap_shift);
     const bool room=sent<=cap;          // always true, see cut. The root would scan the row.

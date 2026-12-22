@@ -62,6 +62,7 @@ typedef enum {
     K_MOE_DN_SH,      /* routed DN mode 3 + implicit shared chunks; one push of moe_out */
     K_MOE_MONO,       /* k_dsv41_moe_mono_m16_e384: router + routed GU / DN + shared expert + push in one launch (target layers) */
     K_SELECT1,        /* k_dsv41_select1: all K_SELECT rounds of an index layer in one launch (index planner) */
+    K_SELECT96,       /* k_dsv41_select96: the same for 8..96 rows (DSV41_SELECT96) */
     K_HEAD64,         /* k_dsv41_top_head64_*: K_HEAD16 with 64 columns per workgroup (DSV41_HEAD64) */
     K_BASE64,         /* k_dsv41_base_head64_*: K_BASE16 the same way */
     K_DRAFT_LOOP,     /* k_dsv41_draft_loop*: the five K_MARKOV + K_TOP_EXCHANGE rounds and K_CONFIDENCE in one launch */
@@ -292,6 +293,14 @@ int  dsv41_par_mask(void);
 #define PL_SEL1_SYNC  8064u      /* bytes: 14 tasks x 72 u64 */
 #define PL_SEL1_PAIRS 688128u    /* bytes: 14 tasks x 6144 u64 */
 void dsv41_kernels_use_select1(int on);
+/* opt-in (DSV41_SELECT96=1): the same for steps of 8..96 rows where dsv41_select96_plan() accepts the layer. Shares the two buffers. */
+#define PL_SEL96_MIN_M 8u
+#define PL_SEL96_LDS   87360u
+#define PL_SEL96_WGS   4096u
+#define PL_SEL96_SYNC  110592u    /* bytes: 192 tasks x 72 u64 */
+#define PL_SEL96_PAIRS 7864320u   /* bytes: 192 tasks x 5120 u64 */
+void dsv41_kernels_use_select96(int on);
+int  dsv41_select96_enabled(void);
 int  dsv41_select1_enabled(void);
 /* Set before loading kernels and constructing plans. Only the routed 112-byte ABI. */
 #define PL_GU_BIG_BLOCK 192u

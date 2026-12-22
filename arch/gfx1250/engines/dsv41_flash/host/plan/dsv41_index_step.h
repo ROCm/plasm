@@ -4,6 +4,7 @@
 #include "dsv41_kargs.h"
 #include "dsv41_compression.h"
 #include "dsv41_select1_plan.h"
+#include "dsv41_select96_plan.h"
 
 /* Inputs for a rank and a batch. Keep run page tables and tiles live
  * until attention completes. tiles and Dsv41IndexBound use CPU writable
@@ -37,6 +38,10 @@ typedef struct Dsv41IndexBound {
     _Alignas(64) Dsv41Select1Task one[3][DSV41_SELECT1_TASKS];   /* K_SELECT1 tasks per phase */
     Dsv41Select1Args one_arg[3];
     uint32_t one_groups[3];              /* 0: the phase keeps its K_SELECT rounds */
+    _Alignas(64) Dsv41Select1Task many[3][DSV41_SELECT96_TASKS];   /* K_SELECT96: tasks and the task of every workgroup */
+    uint32_t owner[3][DSV41_SELECT96_WGS];
+    Dsv41Select96Args many_arg[3];
+    uint32_t many_groups[3];             /* 0: not used by the phase */
     uint32_t rows, rank, max_m;
     uint64_t arena_base;
 } Dsv41IndexBound;

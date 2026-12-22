@@ -17,7 +17,7 @@ deps:
 	$(MAKE) -C $(FLASH) kernels NASM_216=$(NASM) NASM_301=$(NASM)
 	$(MAKE) -C $(FLASH)/e24a kernels NASM_216=$(NASM)
 	$(MAKE) -C $(FLASH)/e24b kernels NASM_216=$(NASM)
-	cd $(FLASH) && $(MAKE) -f Index.mk index select select-pack select1 query query-weights index-key NASM=$(NASM)
+	cd $(FLASH) && $(MAKE) -f Index.mk index select select-pack select1 select96 query query-weights index-key NASM=$(NASM)
 	cd $(FLASH) && $(MAKE) -f Head.mk head seed-head head64 head96 draft-loop NASM=$(NASM)
 	$(MAKE) -C ../hc/hc_test blobs NASM=$(NASM)
 

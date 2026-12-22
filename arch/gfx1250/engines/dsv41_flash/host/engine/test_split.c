@@ -45,7 +45,7 @@ static void par_ptrs(int r, const Dsv41Launch *l, const uint8_t *ka, uint32_t by
     }
 }
 static void par_join(int r, uint32_t lead, uint32_t i, const uint32_t *off, const uint32_t *grid) {
-    static const uint8_t never[] = {K_SELECT1, K_MOE_MONO, K_DRAFT_LOOP, K_AR_PUSH, K_HC_SEAM, K_HC_POST, K_HC_MIX};
+    static const uint8_t never[] = {K_SELECT1, K_SELECT96, K_MOE_MONO, K_DRAFT_LOOP, K_AR_PUSH, K_HC_SEAM, K_HC_POST, K_HC_MIX};
     const Dsv41Launch *l = e.plan[r].l;
     uint8_t a[B_COUNT], b[B_COUNT];
     par_sets(l + i, b);
@@ -95,7 +95,7 @@ static void check_step(void) {
             if (k >= 0 && k < MAXK) CHECK(!memcmp(kick[k].karg[r] + off[i], ref + off[i], ks), "rank %d launch %u published before its kernargs", r, i);
             if (a && e.split_layer) {
                 const int kn = e.plan[r].l[i].kernel;
-                CHECK(kn != K_INDEX_KEY && kn != K_INDEX_IQW && kn != K_INDEX_H32 && kn != K_SELECT && kn != K_SELECT1 && kn != K_CSA2,
+                CHECK(kn != K_INDEX_KEY && kn != K_INDEX_IQW && kn != K_INDEX_H32 && kn != K_SELECT && kn != K_SELECT1 && kn != K_SELECT96 && kn != K_CSA2,
                       "index launch %u in part A", i);
                 for (uint32_t o = 0; o + 8 <= ks; o += 8) {
                     uint64_t p; memcpy(&p, ref + off[i] + o, 8);
@@ -166,6 +166,7 @@ int main(int argc, char **argv) {
         dsv41_kernels_use_gemm_m32_mask(7); dsv41_kernels_use_gemm_k4_mask(15); dsv41_kernels_use_gemm_k8_mask(31);
     }
     if (getenv("DSV41_SELECT1")) dsv41_kernels_use_select1(1);
+    if (getenv("DSV41_SELECT96")) dsv41_kernels_use_select96(1);
     if (getenv("SPLIT_WQB")) { dsv41_kernels_use_wqb_in(1); if (atoi(getenv("SPLIT_WQB")) > 1) dsv41_kernels_use_gemm_c8_mask(3); }
     if (getenv("DSV41_PAR") && dsv41_kernels_use_par(atoi(getenv("DSV41_PAR")))) return 2;
     if (getenv("DSV41_DRAFT_LOOP") && dsv41_kernels_use_draft_loop(atoi(getenv("DSV41_DRAFT_LOOP")))) return 2;

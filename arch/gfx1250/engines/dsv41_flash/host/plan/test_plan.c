@@ -10,7 +10,7 @@
 #include "dsv41_rows.h"   /* DSV41_DRAFT_MAX (launch_big test) */
 
 static const char *knames[K_COUNT] = {
-    [K_MOE_MONO] = "moe_mono", [K_SELECT1] = "select1", [K_HEAD64] = "head64", [K_BASE64] = "base64", [K_HEAD96M] = "head96m", [K_HEAD96] = "head96", [K_BASE96M] = "base96m", [K_BASE96] = "base96", [K_DRAFT_LOOP] = "draft_loop",
+    [K_MOE_MONO] = "moe_mono", [K_SELECT1] = "select1", [K_SELECT96] = "select96", [K_HEAD64] = "head64", [K_BASE64] = "base64", [K_HEAD96M] = "head96m", [K_HEAD96] = "head96", [K_BASE96M] = "base96m", [K_BASE96] = "base96", [K_DRAFT_LOOP] = "draft_loop",
     [K_EMBED] = "embed", [K_AR_PUSH] = "ar_push", [K_HC_SEAM] = "hc_seam", [K_HC_POST] = "hc_post",
     [K_HC_MIX] = "hc_mix", [K_ENGRAM_GATHER] = "engram_gather", [K_ENGRAM_PREP] = "engram_prep",
     [K_ENGRAM_GATE] = "engram_gate", [K_GEMM_M1] = "gemm_m1", [K_GEMM_M2] = "gemm_m2", [K_GEMM_M4] = "gemm_m4",

@@ -102,6 +102,7 @@ typedef struct {
     unsigned   lamport_mask;                 /* DSV41_LAMPORT_OVERLAP, zero disables pair matching */
     uint64_t   kdiff_lines[K_COUNT];         /* changed kernarg lines per kernel id, steps with the same template (stats) */
     uint64_t   par_launches;                 /* launches started beside the one before (DSV41_PAR) */
+    uint64_t   select96_launches;            /* K_SELECT96 launches so far (stats) */
     uint64_t   select1_launches;             /* K_SELECT1 launches so far (stats) */
     uint64_t   tmpl_builds, tmpl_builds_seen, kdiff_steps_same, kdiff_steps_rebuilt;
     float     *rot[EN_RANKS][2];

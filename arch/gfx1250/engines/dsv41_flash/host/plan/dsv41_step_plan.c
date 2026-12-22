@@ -59,6 +59,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_INDEX_H32] = {32, 0, 16, 4096, "k_dsv41_index_h32.bin"},   /* <= 6 rows per record, records per step free */
     [K_SELECT]    = {256, 8232, 16, 4096, "k_dsv41_select.bin"},
     [K_SELECT1]   = {PL_SEL1_BLOCK, PL_SEL1_LDS, 24, 4096, "k_dsv41_select1.bin"},   /* Dsv41Select1Args */
+    [K_SELECT96]  = {PL_SEL1_BLOCK, PL_SEL96_LDS, 24, 96, "k_dsv41_select96.bin"},   /* Dsv41Select96Args */
     [K_HEAD64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_top_head64_rows.bin"},
     [K_BASE64]    = {256, PL_HEAD64_LDS, 32, 16, "k_dsv41_base_head64_rows.bin"},
     [K_HEAD96M]   = {256, PL_HEAD96_LDS_MID, 32, 48, "k_dsv41_top_head96_48_rows.bin"},
@@ -163,6 +164,9 @@ int  dsv41_draft_loop_mode(void) { return g_draft_loop; }
 static int g_select1;
 void dsv41_kernels_use_select1(int on) { g_select1 = on != 0; }
 int  dsv41_select1_enabled(void) { return g_select1; }
+static int g_select96;
+void dsv41_kernels_use_select96(int on) { g_select96 = on != 0; }
+int  dsv41_select96_enabled(void) { return g_select96; }
 static int g_moe_mono;
 void dsv41_kernels_use_moe_mono(int on) { g_moe_mono = on != 0; }
 int  dsv41_moe_mono_enabled(void) { return g_moe_mono; }
@@ -548,6 +552,7 @@ int dsv41_arena_init(Dsv41Arena *a, uint32_t m, uint32_t max_tasks) {
     if (g_wqb_in) sz[B_QKV_F] = 4ull * (m < PL_WQB_IN_MAX_M ? m : PL_WQB_IN_MAX_M) * QKV_A;   /* last: other offsets do not move */
     if (g_moe_mono) sz[B_MOE_SYNC] = PL_MOE_MONO_SYNC;
     if (g_select1) { sz[B_SEL_SYNC] = PL_SEL1_SYNC; sz[B_SEL_PAIRS] = PL_SEL1_PAIRS; }
+    if (g_select96) { sz[B_SEL_SYNC] = PL_SEL96_SYNC; sz[B_SEL_PAIRS] = PL_SEL96_PAIRS; }
     if (g_draft_loop) sz[B_DLOOP] = PL_DLOOP_SYNC;
     /* index scores are sized by the index planner per step (context dependent); KV pools and the
      * RoPE table live outside the step arena */
@@ -1040,7 +1045,7 @@ int dsv41_plan_step(Dsv41Plan *p, uint32_t M, uint32_t flags) {
     for (int i = 0; i < B_COUNT; ++i) p->zero_at_init[i] = 0;
     p->zero_at_init[B_LOGIT_TOP] = 1;    /* the greedy head accumulates; the exchange clears it */
     p->zero_at_init[B_MOE_SYNC] = (uint8_t)g_moe_mono;
-    p->zero_at_init[B_SEL_SYNC] = (uint8_t)g_select1;
+    p->zero_at_init[B_SEL_SYNC] = (uint8_t)(g_select1 || g_select96);
     p->zero_at_init[B_DLOOP] = (uint8_t)(g_draft_loop != 0);
     if (flags & PL_FUSE_ZERO) {          /* decided up front: a consumer must know before the producer runs */
         static const uint8_t acc_bufs[] = {B_QKV_A, B_Q_B, B_WO_A_OUT, B_PARTIAL, B_SH_GU, B_SH_OUT, B_MOE_OUT};
@@ -1169,10 +1174,16 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (a && a->size[B_DLOOP] < PL_DLOOP_SYNC) { *why = "draft loop sync block not in the arena"; return (int)i + 1; }
         } else for (int j = 0; j < l->n_rd + l->n_wr; ++j)
             if ((j < l->n_rd ? l->rd[j] : l->wr[j - l->n_rd]) == B_DLOOP) { *why = "draft loop sync block used by another kernel"; return (int)i + 1; }
-        if (l->kernel == K_SELECT1) {
-            const int src20 = l->layer == 20;
-            if (!g_select1) { *why = "select1 launch with the switch off"; return (int)i + 1; }
-            if (l->block != PL_SEL1_BLOCK || l->lds != PL_SEL1_LDS || !l->grid_wgs || l->grid_wgs > PL_SEL1_WGS || l->cluster > 1) { *why = "select1 block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
+        if (l->kernel == K_SELECT96) {
+            if (!g_select96) { *why = "select96 launch with the switch off"; return (int)i + 1; }
+            if (l->block != PL_SEL1_BLOCK || l->lds != PL_SEL96_LDS || !l->grid_wgs || l->grid_wgs > PL_SEL96_WGS || l->cluster > 1 ||
+                l->M < PL_SEL96_MIN_M || l->M > 96) { *why = "select96 rows, block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
+            if (a && (a->size[B_SEL_SYNC] < PL_SEL96_SYNC || a->size[B_SEL_PAIRS] < PL_SEL96_PAIRS)) { *why = "select96 buffers not in the arena"; return (int)i + 1; }
+        }
+        if (l->kernel == K_SELECT1 || l->kernel == K_SELECT96) {
+            const int src20 = l->layer == 20, one = l->kernel == K_SELECT1;
+            if (one && !g_select1) { *why = "select1 launch with the switch off"; return (int)i + 1; }
+            if (one && (l->block != PL_SEL1_BLOCK || l->lds != PL_SEL1_LDS || !l->grid_wgs || l->grid_wgs > PL_SEL1_WGS || l->cluster > 1)) { *why = "select1 block, LDS, grid or cluster differs from blob"; return (int)i + 1; }
             if (!dsv41_layer_indexes(l->layer) || !l->acc || !l->epi_zero || l->zrd || l->round || l->lamport_slot != 0xFFFF) { *why = "select1 layer or zero flags"; return (int)i + 1; }
             if (l->n_rd != (l->layer > 20 ? 2 : 1) || l->rd[0] != B_IDX_SCORE || (l->layer > 20 && l->rd[1] != B_IDX_CAND) || l->n_wr != 3 + src20 ||
                 l->wr[0] != B_SEL_SYNC || l->wr[1] != B_SEL_PAIRS || l->wr[2] != B_TOPK || (src20 && l->wr[3] != B_IDX_CAND)) { *why = "select1 buffers"; return (int)i + 1; }

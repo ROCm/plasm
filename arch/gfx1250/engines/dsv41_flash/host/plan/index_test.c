@@ -19,7 +19,7 @@ static Dsv41Bind b;
 static Dsv41DraftInputs x;
 static Dsv41WRef w[44][W_COUNT];
 static _Alignas(64) unsigned char out[512*1024];
-static uint32_t off[PL_MAX_LAUNCH],nb,checks,zero_skips,ones;
+static uint32_t off[PL_MAX_LAUNCH],nb,checks,zero_skips,ones,many;
 static const char *why;
 static float *rot;
 #define V(id) ((uintptr_t)dsv41_buf_va(&a,&b,b.rank,(id)))
@@ -112,7 +112,7 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
     assert(A(k.kv_indices_extend)==b.csr[0].indices_extend&&k.total_tokens==8192);
     assert(k.total_pages==(int)(in.pages*(f?16:8)));attn++;
   }
-  if(l->kernel!=K_INDEX_KEY&&l->kernel!=K_INDEX_IQW&&l->kernel!=K_INDEX_H32&&l->kernel!=K_SELECT&&l->kernel!=K_SELECT1)continue;
+  if(l->kernel!=K_INDEX_KEY&&l->kernel!=K_INDEX_IQW&&l->kernel!=K_INDEX_H32&&l->kernel!=K_SELECT&&l->kernel!=K_SELECT1&&l->kernel!=K_SELECT96)continue;
   unsigned ix=0;
   while(ix<8&&layers[ix]!=L)ix++;
   assert(ix<8&&l->grid_wgs>0&&l->M==m);
@@ -153,6 +153,36 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
       if(rr[u].blocks)assert(f==2&&rr[u].blocks>=A(in.candidates)&&rr[u].blocks<A(in.candidates+in.candidate_count));
     }
     mask[ix]|=4;
+  }else if(l->kernel==K_SELECT96){
+    /* one task per root on the leaf scores. Every workgroup of every task is named once, a root after its filters */
+    D(Dsv41Select96Args);
+    static unsigned char seen[DSV41_SELECT96_TASKS][DSV41_SELECT1_GROUPS];
+    const unsigned roots=ip->select_count[2];
+    assert(k.tasks==bound.many[f]&&k.owner==bound.owner[f]&&k.count==roots&&m>=8&&m<=96&&roots&&roots<=DSV41_SELECT96_TASKS);
+    assert(bound.many_groups[f]==g&&g<=DSV41_SELECT96_WGS&&!bound.one_groups[f]);
+    memset(seen,0,sizeof seen);
+    for(unsigned u=0;u<g;u++){
+      const unsigned t=k.owner[u]>>8,q=k.owner[u]&255;
+      assert(t<roots&&q<k.tasks[t].groups&&!seen[t][q]);
+      if(!q)for(unsigned z=1;z<k.tasks[t].groups;z++)assert(seen[t][z]);
+      seen[t][q]=1;
+    }
+    unsigned sum=0;
+    for(unsigned u=0;u<roots;u++){
+      const Dsv41Select1Task *t=k.tasks+u;
+      const Dsv41SelectTask *o=ip->tasks[2]+u;
+      sum+=t->groups;
+      assert(seen[u][0]&&t->n>t->k&&t->k==o->k&&t->mapped_out==o->mapped_out&&t->ids_out==o->ids_out&&t->pids==o->pids);
+      assert(A(t->sync)==V(B_SEL_SYNC)+8ull*DSV41_SELECT1_SYNC*u&&A(t->pairs)==V(B_SEL_PAIRS)+8ull*DSV41_SELECT96_PAIRS*u);
+      assert((t->groups<<t->cap_shift)<=DSV41_SELECT96_PAIRS&&t->groups+1<=DSV41_SELECT1_SYNC);
+      assert((unsigned long long)t->groups*t->quads*1024>=((t->n+7u)&~7u)-0ull);
+      const Dsv41SelectTask *leaf=o;   /* walk back to the scores of the index launch */
+      for(int z=1;z>=0;z--)for(unsigned r=0;r<ip->select_count[z];r++)if(ip->tasks[z][r].values_out==leaf->scores){leaf=ip->tasks[z]+r;break;}
+      assert(t->scores==leaf->scores&&t->n==leaf->n&&(t->ids?leaf->flags&DSV41_SELECT_LIFT&&t->ids==leaf->ids:!(leaf->flags&DSV41_SELECT_LIFT)));
+      assert(A(t->scores)>=V(B_IDX_SCORE)&&A(t->scores)+4ull*t->n<=V(B_IDX_SCORE)+4ull*in.words);
+    }
+    assert(sum==g);
+    mask[ix]|=64;many++;
   }else if(l->kernel==K_SELECT1){
     /* one task per root, with its outputs and page table, on the leaf scores; groups and scratch do not overlap */
     D(Dsv41Select1Args);
@@ -186,7 +216,7 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
  for(unsigned ix=0;ix<8;ix++){
    Dsv41IndexPlan *ip=&bound.plans[ix<3?0:ix==3?1:2];
    unsigned want=(!!ip->size.appends)|(ip->size.scored?6u:0u);
-   if(bound.one_groups[ix<3?0:ix==3?1:2])want|=64;
+   if(bound.one_groups[ix<3?0:ix==3?1:2]||bound.many_groups[ix<3?0:ix==3?1:2])want|=64;
    else for(unsigned lev=0;lev<3;lev++)if(ip->select_count[lev])want|=8u<<lev;
    assert(mask[ix]==want);
    if(!want)zero_skips++;
@@ -208,6 +238,7 @@ static void cases(unsigned n,unsigned pos,unsigned width,unsigned mixed,unsigned
 int main(void){
  if(getenv("DSV41_WQB_IN")){dsv41_kernels_use_gemm_k8_mask(31);dsv41_kernels_use_wqb_in(1);}
  if(getenv("DSV41_SELECT1"))dsv41_kernels_use_select1(1);
+ if(getenv("DSV41_SELECT96"))dsv41_kernels_use_select96(1);
  setup();
  unsigned pos[]={0,1,509,511,512,513,1022,1023,1024,8191,8192,16381,16383,16384,16385,65537,131070,LIM-6};
  for(unsigned i=0;i<sizeof pos/sizeof *pos;i++){
@@ -228,6 +259,29 @@ int main(void){
  for(unsigned j=0;j<p.n;j++)if(p.l[j].kernel==K_SELECT){
    p.l[j].round=3;assert(bind());break;
  }
+ if(dsv41_select96_enabled()){
+   assert(many>200);
+   for(unsigned q=0;q<4;q++){cases(16,17000+41000*q,6,0,q,7);cases(16,142016,6,0,q,5);cases(7,142016,6,0,q,7);cases(2,65537,6,0,q,7);}
+   unsigned at=p.n;
+   for(unsigned j=0;j<p.n;j++)if(p.l[j].kernel==K_SELECT96&&p.l[j].layer==20)at=j;
+   assert(at<p.n&&!dsv41_plan_check(&p,&a,&why)&&!bind());
+   Dsv41Launch keep=p.l[at];
+#define BAD96(edit,msg) do{Dsv41Launch *l=p.l+at;edit;assert(dsv41_plan_check(&p,&a,&why)&&!strcmp(why,msg));p.l[at]=keep;}while(0)
+   BAD96(l->grid_wgs=4097,"select96 rows, block, LDS, grid or cluster differs from blob");
+   BAD96(l->lds=0,"select96 rows, block, LDS, grid or cluster differs from blob");
+   BAD96(l->cluster=8,"select96 rows, block, LDS, grid or cluster differs from blob");
+   BAD96(l->M=7,"select96 rows, block, LDS, grid or cluster differs from blob");
+   BAD96(l->epi_zero=0,"select1 layer or zero flags");
+   BAD96(l->layer=25,"select1 layer or zero flags");
+   BAD96(l->n_wr=3,"select1 buffers");
+   BAD96(l->wr[1]=B_IDX_MERGE0,"select1 buffers");
+   BAD96(l->kernel=K_SELECT,"select1 buffer used by another kernel");
+   p.l[at].grid_wgs--;assert(bind());p.l[at]=keep;
+   const uint64_t sy=a.size[B_SEL_SYNC];a.size[B_SEL_SYNC]=PL_SEL1_SYNC;
+   assert(dsv41_plan_check(&p,&a,&why)&&!strcmp(why,"select96 buffers not in the arena"));a.size[B_SEL_SYNC]=sy;
+   dsv41_kernels_use_select96(0);assert(dsv41_plan_check(&p,&a,&why)&&!strcmp(why,"select96 launch with the switch off"));dsv41_kernels_use_select96(1);
+   printf("SELECT96_PLAN_OK %u single launches\n",many);
+ }else assert(!many);
  if(dsv41_select1_enabled()){
    assert(ones>200);
    cases(1,65537,6,0,1,7);

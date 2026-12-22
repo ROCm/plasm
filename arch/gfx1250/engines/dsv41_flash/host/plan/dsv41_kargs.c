@@ -488,7 +488,7 @@ int dsv41_kargs_built(const Dsv41Bind *b, int kernel) {
     if (dsv41_kernel_is_tdm(kernel)) return dsv41_kernels[kernel].blob != 0;
     switch (kernel) {
     case K_ENGRAM_GATE: case K_ENGRAM_GATHER: return b && b->engram;
-    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1:
+    case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1: case K_SELECT96:
         return b && b->index;                 /* bound by dsv41_index_step for this step */
     case K_EMBED: case K_TAP: case K_HEAD16: case K_HEAD: case K_TOP_EXCHANGE: case K_SEED_HEAD:
     case K_ADVANCE: case K_DNORM: case K_DKV: case K_BASE16: case K_BASE: case K_HEAD64: case K_BASE64:
@@ -573,7 +573,7 @@ int dsv41_kargs_build_range(const Dsv41Plan *p, const Dsv41Arena *a, const Dsv41
             if (!b->engram) { ++nb; g=0; break; }
             if (build_engram(&c,dst,ks)) { *why="bad Engram inputs"; return -1; }
             break;
-        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1:
+        case K_INDEX_KEY: case K_INDEX_IQW: case K_INDEX_H32: case K_SELECT: case K_SELECT1: case K_SELECT96:
             if (!b->index) { ++nb; g = 0; break; }
             if (build_index(&c,dst,ks)) { *why="bad index launch"; return -1; }
             break;

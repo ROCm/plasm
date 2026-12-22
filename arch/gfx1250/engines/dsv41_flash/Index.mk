@@ -222,3 +222,23 @@ $(BUILD)/test_compression: $(TESTS)/test_compression.c $(BUILD)/dsv41_index_plan
 .PHONY: compression-check
 compression-check: $(BUILD)/test_compression
 	$(BUILD)/test_compression
+
+# The same selector for up to 96 rows. Opt-in, checked by the engine.
+S96 := k_dsv41_select96
+.PHONY: select96 select96-check
+select96: $(BUILD)/$(S96).bin
+
+$(BUILD)/$(S96).s: kernels/$(S1).cpp dsv41_select96.h dsv41_select1.h dsv41_select.h | $(BUILD)
+	$(LLVM_BIN)/clang++ --target=amdgcn-amd-amdhsa -mcpu=gfx1250 -nogpulib -O3 -ffreestanding -std=c++17 -fno-exceptions -fno-rtti -DDSV41_SELECT96 -S $< -o $@
+
+$(BUILD)/$(S96).co: $(BUILD)/$(S96).s
+	$(LLVM_BIN)/llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1250 -filetype=obj $< -o $(BUILD)/$(S96).o
+	$(LLVM_BIN)/ld.lld -shared $(BUILD)/$(S96).o -o $@
+
+$(BUILD)/$(S96).bin: $(BUILD)/$(S96).co $(CO2PLASM) $(TESTS)/check_select_barriers.py
+	python3 -B $(TESTS)/check_select_barriers.py $< --count 29 --objdump $(LLVM_BIN)/llvm-objdump
+	NASM=$(NASM) python3 -B $(CO2PLASM) $< $(S96) $(BUILD)/$(S96).asm --objdump $(LLVM_BIN)/llvm-objdump --blob $@ --verify
+
+select96-check: $(TESTS)/test_select96_cpu.cpp $(TESTS)/select96_emu.h kernels/$(S1).cpp dsv41_select96.h | $(BUILD)
+	$(CXX) -std=c++17 -O2 -Wall -Wno-unknown-pragmas -Wno-class-memaccess -Wno-misleading-indentation $< -o $(BUILD)/test_select96_cpu
+	$(BUILD)/test_select96_cpu 1 26

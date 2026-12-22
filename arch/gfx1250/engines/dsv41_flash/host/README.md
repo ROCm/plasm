@@ -93,6 +93,10 @@ Opt-in environment variables:
   Other steps keep the separate rounds. Work groups wait for each other, so the queue barriers must be on
   (no overlap mode). Same results as the separate rounds. The engine checks the image identity.
 
+- `DSV41_SELECT96=1` does the same as `DSV41_SELECT1` for steps of 8 to 96 rows, with its own image
+  (`k_dsv41_select96.bin`): each row gets the workgroups that its context length needs, 200 to 2,600 per launch. A step
+  keeps the separate rounds in the layers where a row has at most 512 scores to select from, or more than about 245,000.
+  Adds 8 MB of scratch per rank.
 - `DSV41_PAR=mask` (decode steps of up to 16 rows) moves independent launches next to each other and starts them
   together: 1 compressor, CSA2 and index key/query, 2 draft context beside the last attention, the head and its
   exchange, 4 Engram beside the attention of the layer before. A launch joins only if it writes nothing that a

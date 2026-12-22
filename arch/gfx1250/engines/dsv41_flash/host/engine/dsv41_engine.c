@@ -266,6 +266,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (k == K_WQB_IN && !dsv41_wqb_in_enabled()) continue;
         if (k == K_MOE_MONO && !dsv41_moe_mono_enabled()) continue;
         if (k == K_SELECT1 && !dsv41_select1_enabled()) continue;
+        if (k == K_SELECT96 && !dsv41_select96_enabled()) continue;
         if ((k == K_HEAD64 || k == K_BASE64) && !dsv41_head64_mode()) continue;
         if (dsv41_kernel_is_head96(k) && !dsv41_head96_mode()) continue;
         if (k == K_DRAFT_LOOP && !dsv41_draft_loop_mode()) continue;
@@ -351,6 +352,7 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
         if (!b && (k == K_HEAD64 || k == K_BASE64)) { *why = "missing head64 blob"; return -2; }
         if (!b && dsv41_kernel_is_head96(k)) { *why = "missing head96 blob"; return -2; }
         if (!b && k == K_DRAFT_LOOP) { *why = "missing draft_loop blob"; return -2; }
+        if (!b && k == K_SELECT96) { *why = "missing k_dsv41_select96.bin"; return -2; }
         if (!b && k == K_SELECT1) { *why = "missing k_dsv41_select1.bin"; return -2; }
         if (!b && k == K_MOE_MONO) { *why = "missing k_dsv41_moe_mono_m16_e384.bin"; return -2; }
         if (!b && k == K_GEMM_K16) { *why = "missing k_dsv41_gemm_mxfp8_m16x16_k8.bin"; return -2; }
@@ -484,6 +486,11 @@ static int load_kernels(Dsv41Engine *e, const char *const *dirs, const char **wh
             }
         }
         /* Refresh the byte count and FNV-1a after a reviewed rebuild of kernels/k_dsv41_select1.cpp. */
+        if (k == K_SELECT96) {   /* the DSV41_SELECT96 build of the same source */
+            uint64_t tag = UINT64_C(14695981039346656037);
+            for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
+            if (n != 46272u || tag != UINT64_C(0xc22f224774355138)) { free(b); *why = "wrong select96 image"; return -2; }
+        }
         if (k == K_SELECT1) {
             uint64_t tag = UINT64_C(14695981039346656037);
             for (size_t j = 0; j < n; ++j) tag = (tag ^ b[j]) * UINT64_C(1099511628211);
@@ -743,7 +750,7 @@ uint32_t dsv41_engine_select1_slow(Dsv41Engine *e, uint64_t *full_scans) {
     *full_scans = 0;
     for (int r = 0; r < e->n_rank; ++r) {
         const volatile uint64_t *s = dsv41_engine_buf(e, r, B_SEL_SYNC);
-        for (uint32_t t = 0; s && t < DSV41_SELECT1_TASKS; ++t) {
+        for (uint32_t t = 0; s && t < e->arena.size[B_SEL_SYNC] / (8u * DSV41_SELECT1_SYNC); ++t) {
             const uint64_t v = s[t * DSV41_SELECT1_SYNC];   /* bit 0: a workgroup was lost; high word: full scans */
             stuck += (uint32_t)(v & 1); *full_scans += v >> 32;
         }
@@ -1185,6 +1192,7 @@ static int step_guard(const Dsv41Engine *e, const char **why) {
     if (e && (dsv41_par_mask() & PL_PAR_ENGRAM) && e->split_layer == 1) { *why = "DSV41_PAR bit 4 moves Engram into layer 0: use DSV41_SPLIT_LAYER=2"; return -1; }
     if (!e || !e->overlap) return 0;
     if (dsv41_draft_loop_mode()) { *why = "the draft loop needs its queue barrier: the overlap mode must be off"; return -1; }
+    if (dsv41_select96_enabled()) { *why = "select96 needs its queue barriers: the overlap mode must be off"; return -1; }
     if (dsv41_select1_enabled()) { *why = "select1 needs its queue barriers: the overlap mode must be off"; return -1; }
     if (dsv41_moe_mono_enabled()) { *why = "moe_mono needs its queue barriers: the overlap mode must be off"; return -1; }
     return 0;
@@ -1249,7 +1257,7 @@ static int en_par_kind(const Dsv41Launch *l) {
 /* may others join this launch? Not cluster launches, inbox producers and consumers, or the single launches whose
  * workgroups wait for each other */
 static int en_par_lead(const Dsv41Launch *l) {
-    return l->cluster <= 1 && l->lamport_slot == 0xFFFF && l->kernel != K_SELECT1 && l->kernel != K_MOE_MONO && l->kernel != K_DRAFT_LOOP;
+    return l->cluster <= 1 && l->lamport_slot == 0xFFFF && l->kernel != K_SELECT1 && l->kernel != K_SELECT96 && l->kernel != K_MOE_MONO && l->kernel != K_DRAFT_LOOP;
 }
 
 /* e->enq_bar of [first, last) for enqueue_rank; the first packet of the range always has a barrier */
@@ -1298,6 +1306,7 @@ static int step_check(Dsv41Engine *e, uint32_t first, uint32_t last, uint32_t pe
         const int built = kbuilt[l->kernel];
         unb_range += !built;
         e->select1_launches += l->kernel == K_SELECT1;
+        e->select96_launches += l->kernel == K_SELECT96;
         for (int r = 0; r < e->n_rank; ++r) {
             const int g = dsv41_engine_gpu(e, r);
             if (e->grid[r][i] != e->grid[0][i]) { *why = "ranks disagree on a launch grid"; return -8; }

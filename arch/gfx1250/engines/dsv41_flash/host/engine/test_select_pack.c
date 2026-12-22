@@ -186,6 +186,15 @@ int main(void) {
         assert(!dsv41_kernels_use_head96(0));
         check96(K_HEAD96M, 0, NULL);
     }
+    {
+        char path[80];
+        snprintf(path, sizeof path, "%s/k_dsv41_select96.bin", dir);
+        check96(K_SELECT96, 0, NULL);
+        dsv41_kernels_use_select96(1);
+        image96(dir, "index", "k_dsv41_select96.bin", K_SELECT96, 1, "wrong select96 image", "missing k_dsv41_select96.bin");
+        dsv41_kernels_use_select96(0);
+        assert(!unlink(path));
+    }
     static Dsv41Engine z;   /* the status line's counters */
     static uint64_t sync[EN_RANKS][PL_SEL1_SYNC / 8];
     uint64_t scans = 7;
