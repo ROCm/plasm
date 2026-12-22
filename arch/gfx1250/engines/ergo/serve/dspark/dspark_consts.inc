@@ -192,6 +192,7 @@ endstruc
 %define DSP_SM_SLOTS           0x00C800        ; u64[64]
 %define DSP_SM_BASEPOS         0x00CA00        ; u64[64]
 %define DSP_SM_TEMPS           0x00CC00        ; f32[64]
+%define DSP_SM_DMAP            0x00D000        ; u32[64][8] work map of the --dsp-attn2 attention (dsp_build_map)
 %define DSP_SM_E_ROWS          0x010000        ; bf16[8 steps][64][256] Markov W1[prev] rows (256 KiB)
 %define DSP_SM_CAND            0x050000        ; per GPU: {f32,u32}[64][64] (32 KiB each)
 %define DSP_SM_STATS           0x090000        ; per GPU: {f32 m, f32 Z}[64]  (512 B each)
