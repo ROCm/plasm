@@ -375,7 +375,8 @@ default rel
 %define SWF_P4_ROWS             104             ; steps of more rows take _p6 (fewer waves), unless the tiles have 4 rows or less
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
 %define CK_ROUTER_BIG           (CK_SWA_FUSED + 2)      ; kernels/k_cb_router_big_ergo (router GEMM + top-8 + buckets, 225 .. 2,048 rows)
-%define CK_SCAT_SHADD           (CK_ROUTER_BIG + 1)     ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
+%define CK_ROUTER_BIG_S2        (CK_ROUTER_BIG + 1)     ; the same source with STAGES 2, more than CB_RB_S3_MAX_M rows
+%define CK_SCAT_SHADD           (CK_ROUTER_BIG + 2)     ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
 %define CK_REQUIRED             (CK_SCAT_SHADD + 1)     ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
@@ -481,6 +482,8 @@ endstruc
 %define CB_RB_MIN_M             192             ; below: k_cb_router_fused_ergo or the separate kernels
 %define CB_RB_SCR_B             (CB_RB_MAX_M * (16384 + 16))    ; one scratch: partials, then mail
 %define CB_RB_LDS               55296           ; its STAGES * 18,432
+%define CB_RB_S2_LDS            36864
+%define CB_RB_S3_MAX_M          1024            ; up to here every workgroup of the 3-stage image fits on the GPU at once
 %define CB_RB_TLOG              7               ; log2 of the rows a table workgroup writes (its TLOG + 5)
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
@@ -632,6 +635,7 @@ kn_qf_ %+ qf_i: db 'k_cb_qkv_fused_r', '0' + qf_i / 10, '0' + (qf_i - qf_i / 10 
 kn_sf_4: db 'k_cb_attn_swa_fused_p4_ergo.bin',0
 kn_sf_6: db 'k_cb_attn_swa_fused_p6_ergo.bin',0
 kn_rb: db 'k_cb_router_big_ergo.bin',0
+kn_rb_s2: db 'k_cb_router_big_s2_ergo.bin',0
 kn_ssa: db 'k_cb_moe_scat_shadd_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
 kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
@@ -660,7 +664,7 @@ cb_kname_tbl:
 %assign qf_i qf_i + 1
 %endrep
     dq kn_sf_4, kn_sf_6
-    dq kn_rb
+    dq kn_rb, kn_rb_s2
     dq kn_ssa
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
@@ -3545,13 +3549,19 @@ cb_disp_router_big:
     mov     r14d, eax
     mov     edi, ebx
     mov     esi, CK_ROUTER_BIG
+    mov     r15d, CB_RB_LDS
+    cmp     r13d, CB_RB_S3_MAX_M
+    jbe     .s3
+    mov     esi, CK_ROUTER_BIG_S2
+    mov     r15d, CB_RB_S2_LDS
+.s3:
     call    cb_get_kern
     mov     rsi, rax
     mov     rdx, r12
     mov     ecx, r14d
     mov     edi, ebx
     mov     r8d, 32
-    mov     r9d, CB_RB_LDS
+    mov     r9d, r15d
     call    kfd_mgpu_enqueue
     add     rsp, 8
     pop     r15

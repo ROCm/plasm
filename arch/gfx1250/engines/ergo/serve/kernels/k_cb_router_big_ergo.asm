@@ -42,7 +42,7 @@ bits 64
 %define LDS_BYTES   (STAGES * 2 * 64 * 144) ; stages of 64 + 64 rows of 64 inputs
 %define SPIN_LIMIT  0x00200000
 %ifndef SLEEP_B
-%define SLEEP_B     24
+%define SLEEP_B     16
 %endif
 %ifndef STAGES
 %define STAGES      3                       ; LDS slots of the GEMM: 18 KiB each
