@@ -375,7 +375,8 @@ default rel
 %define SWF_P4_ROWS             104             ; steps of more rows take _p6 (fewer waves), unless the tiles have 4 rows or less
 %define SWF_MAX_TILES           32              ; more tiles: split-KV kernel + merge
 %define CK_ROUTER_BIG           (CK_SWA_FUSED + 2)      ; kernels/k_cb_router_big_ergo (router GEMM + top-8 + buckets, 225 .. 2,048 rows)
-%define CK_REQUIRED             (CK_SWA_FUSED + 3)      ; ids below: always loaded
+%define CK_SCAT_SHADD           (CK_ROUTER_BIG + 1)     ; kernels/k_cb_moe_scat_shadd_ergo (expert scatter + shared expert's normed rows)
+%define CK_REQUIRED             (CK_SCAT_SHADD + 1)     ; ids below: always loaded
 %define CK_LM_M48               CK_REQUIRED     ; kernels/k_cb_lmhead_m48_ergo, loaded with ergo_lm_dense
 %define CK_LM_M96               (CK_REQUIRED + 1)       ; the same source with BM 96, the same
 %define CK_LM_DENSE             (CK_REQUIRED + 2)       ; tep4/kernels/ergo_dense_lmhead (128-row tiles), the same
@@ -478,8 +479,8 @@ endstruc
 %define CB_RF_LDS               20992
 %define CB_RB_MAX_M             2048            ; rows k_cb_router_big_ergo takes
 %define CB_RB_MIN_M             192             ; below: k_cb_router_fused_ergo or the separate kernels
-%define CB_RB_SCR_B             (CB_RB_MAX_M * (32768 + 16))    ; one scratch: partials, then mail
-%define CB_RB_LDS               4224
+%define CB_RB_SCR_B             (CB_RB_MAX_M * (16384 + 16))    ; one scratch: partials, then mail
+%define CB_RB_LDS               55296
 
 ; cb_disp_ar_tail's arguments for one GPU (kernarg fields of k_cb_ar_tail_tp4_ergo)
 struc CbAt
@@ -630,6 +631,7 @@ kn_qf_ %+ qf_i: db 'k_cb_qkv_fused_r', '0' + qf_i / 10, '0' + (qf_i - qf_i / 10 
 kn_sf_4: db 'k_cb_attn_swa_fused_p4_ergo.bin',0
 kn_sf_6: db 'k_cb_attn_swa_fused_p6_ergo.bin',0
 kn_rb: db 'k_cb_router_big_ergo.bin',0
+kn_ssa: db 'k_cb_moe_scat_shadd_ergo.bin',0
 kn_lm_m48: db 'k_cb_lmhead_m48_ergo.bin',0
 kn_lm_m96: db 'k_cb_lmhead_m96_ergo.bin',0
 kn_lm_dense: db 'ergo_dense_lmhead.bin',0
@@ -658,6 +660,7 @@ cb_kname_tbl:
 %endrep
     dq kn_sf_4, kn_sf_6
     dq kn_rb
+    dq kn_ssa
     dq kn_lm_m48, kn_lm_m96, kn_lm_dense
 %if ($ - cb_kname_tbl) != (CK_COUNT * 8)
     %error "cb_kname_tbl length mismatch vs CK_COUNT"
@@ -762,6 +765,10 @@ ergo_router_big:    dd 0                ; steps of more rows than --router-fused
                                         ;    router GEMM, top-8 and buckets as one dispatch too (k_cb_router_big_ergo)
 cb_rb_now:          dd 0                ; this step takes that path
 global ergo_router_big
+ergo_scat_shadd:    dd 0                ; steps of up to this many rows whose shared expert ran on the second queue (0 = off): one kernel
+                                        ;    scatters the expert rows and adds the shared expert's normed rows (k_cb_moe_scat_shadd_ergo)
+cb_ssa_now:         dd 0                ; this step takes that path
+global ergo_scat_shadd
 cb_dg_nobar:        dd 0                ; cb_disp_dense: enqueue without the barrier bit
 cb_dg_alt:          dd 0                ; cb_disp_dense: second split-K scratch area (runs beside another split-K GEMM)
 ergo_attn_bf16:     dd 1                ; 1: all target attention in BF16 compute (AgentX rule; KV stays FP8):
@@ -4951,6 +4958,15 @@ muse_cb_forward_816b:
     mov     esi, [rsp + 48]
     call    cb_kstamp_begin         ; sampled steps: arm per-kernel stamps (preserves all)
     call    cb_shq2_set             ; [cb_shq2_now] from M (r12 = CbFwdArgs)
+    xor     edx, edx                ; scatter + shared rows in one kernel: only where the shared expert is on the second queue
+%ifdef ERGO_MOE_TEP4
+    mov     eax, [rsp + 8]
+    cmp     eax, [ergo_scat_shadd]
+    ja      .ssa_set
+    mov     edx, [cb_shq2_now]
+.ssa_set:
+%endif
+    mov     [cb_ssa_now], edx
     xor     eax, eax                ; fused router: 16- or 32-row tiles, up to CB_RF_MAX_M rows, scratch allocated, and not
 %ifdef ERGO_MOE_TEP4                ; beside the second queue (which starts behind the router GEMM)
     cmp     dword [ergo_router_fused], 0
@@ -6531,6 +6547,65 @@ muse_cb_forward_816b:
     call    cb_disp_ar1p
     jmp     .ffn_next_g
 .t4_scat:
+    cmp     dword [cb_ssa_now], 0
+    je      .t4_scat_sep
+    ; B7t + the shared expert's normed rows: r0 = min(M, g q), n = min(M - r0, q), q = ceil(M / 4), as in .shtp_g
+    mov     eax, [rsp + 8]
+    add     eax, 3
+    shr     eax, 2
+    mov     r12d, eax
+    imul    r12d, ebx
+    mov     r13d, [rsp + 8]
+    cmp     r12d, r13d
+    cmova   r12d, r13d              ; r0
+    sub     r13d, r12d
+    cmp     r13d, eax
+    cmova   r13d, eax               ; n
+    test    r13d, r13d
+    jz      .t4_ssa_go
+    mov     edi, ebx                ; sh_f32 is complete (cb_shq2_start)
+    mov     rsi, [cb_ov_sig + rbx*8]
+    call    kfd_mgpu_wait_sig
+.t4_ssa_go:
+    mov     edi, ebx
+    mov     esi, 80
+    call    cb_alloc_ka
+    mov     r8, [rsp + 24]
+    mov     rdx, [cb_p2p_a + rbx*8]
+    mov     [rax + 0x00], rdx
+    mov     rdx, [rbp + CbGpuWs.tile_dn_f32]
+    mov     [rax + 0x08], rdx       ; BF16 tile rows
+    mov     rdx, [rbp + CbGpuWs.tok_tile_slot]
+    mov     [rax + 0x10], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_weights]
+    mov     [rax + 0x18], rdx
+    mov     rdx, [r8 + ErgoLayer.exp_out_norm]
+    mov     [rax + 0x20], rdx
+    mov     rdx, [rbp + CbGpuWs.topk_ids]
+    mov     [rax + 0x28], rdx
+    mov     edx, [rsp + 8]
+    mov     [rax + 0x30], edx
+    mov     dword [rax + 0x34], MS_RMS_EPS_F32
+    mov     [rax + 0x38], r12d
+    mov     [rax + 0x3C], r13d
+    mov     rdx, [rbp + CbGpuWs.sh_f32]
+    mov     [rax + 0x40], rdx       ; BF16 rows
+    mov     rdx, [r8 + ErgoLayer.shared_out_norm]
+    mov     [rax + 0x48], rdx
+    mov     r12, rax
+    mov     edi, ebx
+    mov     esi, CK_SCAT_SHADD
+    call    cb_get_kern
+    mov     rsi, rax
+    mov     rdx, r12
+    mov     ecx, [rsp + 8]
+    shl     ecx, 8
+    mov     edi, ebx
+    mov     r8d, 256
+    mov     r9d, 256
+    call    kfd_mgpu_enqueue
+    jmp     .ffn_next_g
+.t4_scat_sep:
     ; B7t. per-route expert_output_norm * topk weight, summed -> BF16 cb_p2p_a[g]
     mov     edi, ebx
     mov     esi, 64
@@ -6872,6 +6947,8 @@ muse_cb_forward_816b:
     mov     r13d, edx               ; n
     test    r13d, r13d
     jz      .shtp_next
+    cmp     dword [cb_ssa_now], 0
+    jne     .shtp_next              ; the scatter has added them
     cmp     dword [cb_shq2_now], 0
     je      .shtp_gemm
     mov     edi, ebx                ; ran on queue B (cb_shq2_start)

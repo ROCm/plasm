@@ -9,10 +9,9 @@
 ; the same order.
 ;
 ; Launch: block 32 (one wave a workgroup), NT = ceil(M / 64), NC = ceil(M / 256), grid = NT * 64 + NC workgroups.
-;   A  units g < NT * 64: 64 rows x 128 experts x 256 inputs. g = tile * 64 + n * 32 + s:
-;      inputs s * 256 .. + 255, experts x + 32 j with x = 16n .. 16n + 15, j = 0..7.
-;      Partial logits go to part[row][s][x][j].
-;   B  unit g < M, after its part of A: adds the 32 partials of row g in a fixed order (all
+;   A  units g < NT * 64: 64 rows x 64 experts x 512 inputs. g = tile * 64 + n * 16 + s:
+;      inputs s * 512 .. + 511, experts 64 n .. + 63. Partial logits go to part[row][s][expert].
+;   B  unit g < M, after its part of A: adds the 16 partials of row g in a fixed order (all
 ;      ranks get the same bits), sigmoid, + bias, top-8, ids and weights, one mail entry.
 ;      Row g belongs to the tile of unit g, so B waits only for the 64 units launched with it.
 ;   C  the last NC workgroups wait for the mail of all rows; each counts all rows and writes the slots of 256 of them.
@@ -25,7 +24,7 @@
 ;
 ; Kernarg (144 B):
 ;   +0x00 x bf16[M, 8192]     +0x08 gate bf16[256, 8192]   +0x10 bias f32[256]
-;   +0x18 scratch: partials 2,048 x 32 KiB, then mail 2,048 x 16 B (128 B aligned, 0xFF, no other user)
+;   +0x18 scratch: partials 2,048 x 16 KiB, then mail 2,048 x 16 B (128 B aligned, 0xFF, no other user)
 ;   +0x20 0
 ;   +0x28 ids i32[M, 8]       +0x30 weights f32[M, 8]
 ;   +0x38 tile_local_e        +0x40 tile_tok_ids           +0x48 tok_tile_slot      +0x50 meta
@@ -38,9 +37,9 @@ bits 64
 %include "../../muse_spark/serving/kernels/lamp_err.inc"
 
 %define MAXM        2048
-%define MAIL_OFF    (MAXM * 32768)
+%define MAIL_OFF    (MAXM * 16384)
 %define TBL_STRIDE  528                     ; LDS: 65 entries {first slot, row mask} a chunk of 32 rows
-%define LDS_BYTES   (8 * TBL_STRIDE)
+%define LDS_BYTES   (3 * 2 * 64 * 144)      ; 3 stages of 64 + 64 rows of 64 inputs
 %define SPIN_LIMIT  0x00200000
 %ifndef SLEEP_B
 %define SLEEP_B     24
@@ -135,7 +134,7 @@ bits 64
     %endrep
 %endmacro
 
-    G1250_KERNEL_DESC_FULL LDS_BYTES, 0, 144, (0xE00F0000 | ((1024 - 1) / 16)), 0x84, (PREF_UNITS << 4), 0x0408, 0
+    G1250_KERNEL_DESC_FULL LDS_BYTES, 0, 144, (0xE00F0000 | ((512 - 1) / 16)), 0x84, (PREF_UNITS << 4), 0x0408, 0
 _code:
     G1250_S_MOV_B64      64, R_IMM(0)
     G1250_V_NOP
@@ -148,13 +147,12 @@ _code:
     R4_S_MOV_B32         S_G, S_TTMP9
     R4_V_AND_B32_E32     1, R_IMM(15), 0            ; i = lane & 15
     R4_V_LSHRREV_B32_E32 2, R_IMM(4), 0             ; h = lane >> 4
-    R4_V_LSHLREV_B32_E32 10, R_IMM(5), 0            ; lane * 32
     R4_V_LSHLREV_B32_E32 11, R_IMM(4), 0            ; lane * 16
-    R4_V_LSHLREV_B32_E32 12, R_IMM(5), 2            ; h * 32
-    R4_V_AND_B32_E32     3, R_IMM(7), 1
-    R4_V_LSHLREV_B32_E32 3, R_IMM(5), 3
-    R4_V_LSHRREV_B32_E32 4, R_IMM(3), 1
-    R4_V_ADD_NC_U32_E32  3, R_VSRC(4), 3            ; 32 * (i & 7) + (i >> 3)
+    R4_V_LSHLREV_B32_E32 3, R_IMM(4), 1
+    G1250_V_LSHL_ADD_U32 4, R_VSRC(3), R_IMM(3), R_VSRC(3) ; i * 144
+    G1250_V_LSHL_ADD_U32 4, R_VSRC(2), R_IMM(5), R_VSRC(4) ; + h * 32: LDS offset of a fragment row
+    R4_V_LSHLREV_B32_E32 9, R_IMM(17), 2
+    G1250_V_LSHL_ADD_U32 9, R_VSRC(1), R_IMM(2), R_VSRC(9) ; 8 h rows of 16 KiB + i experts
     R4_S_WAIT_KMCNT      0
     G1250_S_MOV_B64      64, 30                     ; lamp_err
     R4_S_CMP_EQ_U32      S_SPIN, R_IMM(0)
@@ -166,70 +164,76 @@ _code:
     R4_S_CMP_LT_U32      S_G, 41
     R4_S_CBRANCH_SCC0    .tables
     R4_S_LSHR_B32        37, S_G, R_IMM(6)          ; t = row tile
-    R4_S_LSHR_B32        40, S_G, R_IMM(5)
-    R4_S_AND_B32         40, 40, R_IMM(1)           ; n
-    R4_S_AND_B32         39, S_G, R_IMM(31)         ; s
-    R4_S_LSHL_B32        41, 40, R_IMM(4)           ; 16n
-    R4_V_ADD_NC_U32_E32  3, 41, 3                   ; expert of W row i (first W tile; tile w: + 2w)
-    G1250_V_LSHL_OR_B32  4, R_VSRC(3), R_IMM(14), R_VSRC(12)
-    R4_S_LSHL_B32        48, 37, R_IMM(6)           ; first row of the tile
-    R4_V_ADD_NC_U32_E32  5, 48, 1                   ; row
-    R4_V_ADD_NC_U32_E32  9, 41, 2                   ; x = 16n + h
-    R4_V_LSHLREV_B32_E32 9, R_IMM(5), 9
-    G1250_V_LSHL_ADD_U32 9, R_VSRC(5), R_IMM(15), R_VSRC(9) ; partial offset of the first X tile
-    R4_S_LSHL_B32        49, 39, R_IMM(9)           ; s * 512
-    R4_S_LSHL_B32        51, 39, R_IMM(10)          ; s * 1024
+    R4_S_LSHR_B32        38, S_G, R_IMM(4)
+    R4_S_AND_B32         38, 38, R_IMM(3)           ; n
+    R4_S_AND_B32         39, S_G, R_IMM(15)         ; s
 
-; --- A: partial logits of 64 rows x 128 experts x 256 inputs ------------------
-; VGPRs: v[16..207] X fragments (6 slots of 4 tiles x 8), v[256..767] W fragments (8 x 8 tiles x 8), v[768..1023] accumulators
-; mu * 64 + w * 8. Fragment q = inputs 32 q .. + 31.
-    ADDR64               42, S_W, 49
-    ADDR64               44, S_X, 49
-    ADDR64               46, S_PART, 51
-    ADDR64               80, 80, 51
-    R4_S_SUB_CO_U32      50, S_M, 48                ; rows left from the tile's first (> 0)
-    R4_S_SUB_CO_U32      52, S_M, R_IMM(1)
-    R4_V_ADD_NC_U32_E32  6, R_IMM(16), 5
-    R4_V_ADD_NC_U32_E32  7, R_IMM(32), 5
-    R4_V_ADD_NC_U32_E32  8, R_IMM(48), 5
-    %assign _mu 0
-    %rep 4
-    G1250_V_MIN_U32_E32  (5 + _mu), 52, (5 + _mu)   ; rows past the end load the last row
-    %assign _mu _mu + 1
-    %endrep
-    %assign _mu 0
-    %rep 4
-    G1250_V_LSHL_OR_B32  (5 + _mu), R_VSRC(5 + _mu), R_IMM(14), R_VSRC(12)
-    %assign _mu _mu + 1
-    %endrep
-    R4_V_LSHLREV_B32_E32 13, R_IMM(2), 0
-    G1250_S_WAIT_ALU     0x0f9f
-%macro FLOAD 1                              ; fragment %1 of X and W
-    %assign _mu 0
-    %rep 4
-    G1250_GLOBAL_LOAD_B128 (16 + 32 * ((%1) % 6) + 8 * _mu), (5 + _mu), 44, (64 * (%1))
-    G1250_GLOBAL_LOAD_B128 (16 + 32 * ((%1) % 6) + 8 * _mu + 4), (5 + _mu), 44, (64 * (%1) + 16)
-    %assign _mu _mu + 1
-    %endrep
-    MSB (((%1) / 4 + 1) << 6)
-    %assign _w 0
+; --- A: partial logits of 64 rows x 64 experts x 512 inputs --------------------
+; Stage p = inputs 64 p .. + 63 of the 64 rows and the 64 experts, by tensor load into LDS slot p % 3 (rows of 128 + 16 B).
+; Fragment f = half a stage: v[16 + 64 (f % 3) ..] = 4 X tiles x 8, then 4 W tiles x 8. Accumulators v[384 ..].
+%define STAGE_B     (2 * 64 * 144)
+%define FR(f)       (16 + 64 * ((f) % 3))
+%define DX          40                      ; tensor descriptors: 4 + 8 SGPRs each
+%define DW          88
+    R4_S_LSHL_B32        53, 39, R_IMM(10)          ; s * 1024: input bytes, and the partial's offset in a row
+    R4_S_LSHL_B32        54, 37, R_IMM(20)          ; t * 64 rows * 16 KiB
+    R4_S_LSHL_B32        55, 38, R_IMM(20)          ; n * 64 experts * 16 KiB
+    ADDR64               56, S_X, 53
+    ADDR64               56, 56, 54
+    ADDR64               58, S_W, 53
+    ADDR64               58, 58, 55
+    ADDR64               86, S_PART, 54             ; partial of row 0, expert 0 of the unit
+    ADDR64               86, 86, 53
+    R4_S_LSHL_B32        55, 38, R_IMM(8)
+    ADDR64               86, 86, 55
+    R4_S_LSHL_B32        54, 37, R_IMM(6)
+    R4_S_SUB_CO_U32      54, S_M, 54                ; rows left from the tile's first (> 0)
+    G1250_S_MIN_U32      55, 54, R_IMM(64)
+    R4_S_MOV_B32_LIT     51 + 1, 0x01FFFFFF
+    R4_S_MOV_B32_LIT     100, 0x80000000
+%macro TDESC 3                              ; descriptor, pointer, rows
+    R4_S_MOV_B32         (%1), R_IMM(1)
+    R4_S_MOV_B32         (%1 + 2), (%2)
+    R4_S_AND_B32         (%1 + 3), (%2 + 1), 52
+    R4_S_OR_B32          (%1 + 3), (%1 + 3), 100
+    R4_S_MOV_B32_LIT     (%1 + 4), 0x07100000
+    R4_S_MOV_B32_LIT     (%1 + 5), (128 << 16)
+    R4_S_LSHL_B32        (%1 + 6), %3, R_IMM(16)
+    R4_S_MOV_B32_LIT     (%1 + 7), (128 << 16)
+    R4_S_MOV_B32         (%1 + 8), %3
+    R4_S_MOV_B32_LIT     (%1 + 9), 16384
+    R4_S_MOV_B32         (%1 + 10), R_IMM(0)
+    R4_S_MOV_B32         (%1 + 11), R_IMM(0)
+%endmacro
+    TDESC DX, 56, 55
+    TDESC DW, 58, R_IMM(64)
+    R4_S_MOV_B32_LIT     101, 128
+%macro TLOAD 1                              ; stage %1
+    R4_S_MOV_B32_LIT     (DX + 1), (STAGE_B * ((%1) % 3))
+    R4_S_MOV_B32_LIT     (DW + 1), (STAGE_B * ((%1) % 3) + STAGE_B / 2)
+    G1250_TENSOR_LOAD_TO_LDS DX, (DX + 4)
+    G1250_TENSOR_LOAD_TO_LDS DW, (DW + 4)
+    ADDR64               (DX + 2), (DX + 2), 101
+    ADDR64               (DW + 2), (DW + 2), 101
+%endmacro
+%macro FLOAD 1                              ; fragment %1 out of LDS
+    %assign _r 0
     %rep 8
-    G1250_GLOBAL_LOAD_B128 (64 * ((%1) & 3) + 8 * _w), 4, 42, (32768 * _w + 64 * (%1))
-    G1250_GLOBAL_LOAD_B128 (64 * ((%1) & 3) + 8 * _w + 4), 4, 42, (32768 * _w + 64 * (%1) + 16)
-    %assign _w _w + 1
+    R4_DS_LOAD_B128      (FR(%1) + 8 * _r), 4, (STAGE_B * (((%1) / 2) % 3) + _r * 2304 + ((%1) & 1) * 64)
+    R4_DS_LOAD_B128      (FR(%1) + 8 * _r + 4), 4, (STAGE_B * (((%1) / 2) % 3) + _r * 2304 + ((%1) & 1) * 64 + 16)
+    %assign _r _r + 1
     %endrep
-    MSB 0
 %endmacro
 %macro FMUL 3                               ; fragment %1, W tiles %2 .. %3 - 1
-    MSB (0xF0 | ((%1) / 4 + 1))
+    MSB 0x50
     %assign _w %2
     %rep (%3) - (%2)
     %assign _mu 0
     %rep 4
     %if (%1) == 0
-    WMMA0 (64 * _mu + 8 * _w), (64 * ((%1) & 3) + 8 * _w), (16 + 32 * ((%1) % 6) + 8 * _mu)
+    WMMA0 (128 + 32 * _mu + 8 * _w), (FR(%1) + 8 * _mu), (FR(%1) + 32 + 8 * _w)
     %else
-    G1250_V_WMMA_F32_16X16X32_BF16 (64 * _mu + 8 * _w), (64 * ((%1) & 3) + 8 * _w), (16 + 32 * ((%1) % 6) + 8 * _mu), (64 * _mu + 8 * _w)
+    G1250_V_WMMA_F32_16X16X32_BF16 (128 + 32 * _mu + 8 * _w), (FR(%1) + 8 * _mu), (FR(%1) + 32 + 8 * _w), (128 + 32 * _mu + 8 * _w)
     %endif
     %assign _mu _mu + 1
     %endrep
@@ -237,102 +241,89 @@ _code:
     %endrep
     MSB 0
 %endmacro
+    TLOAD 0
+    TLOAD 1
+    TLOAD 2
     R4_S_CMP_LT_U32      S_G, S_M
     R4_S_CBRANCH_SCC0    .bias_done
-    %assign _j 0
-    %rep 8
-    R4_GLOBAL_LOAD_B32   (224 + _j), 13, S_BIAS, (128 * _j)
-    %assign _j _j + 1
-    %endrep
+    G1250_S_WAIT_ALU     0x0f9f
+    G1250_GLOBAL_LOAD_B128 224, 11, S_BIAS, 0       ; bias of experts 4 lane + 0..3, 128 + 4 lane + 0..3
+    G1250_GLOBAL_LOAD_B128 228, 11, S_BIAS, 512
 .bias_done:
+    G1250_S_WAIT_ALU     0x0f9f
+    G1250_S_WAIT_TENSORCNT 4
     FLOAD 0
-    FLOAD 1
-    FLOAD 2
-    ; 24 loads a fragment, two fragments in flight behind the one that is used
-    R4_S_WAIT_LOADCNT    48
-    FMUL 0, 0, 4
-    FLOAD 3
-    FMUL 0, 4, 8
-    R4_S_WAIT_LOADCNT    48
-    FMUL 1, 0, 4
-    FLOAD 4
-    FMUL 1, 4, 8
-    R4_S_WAIT_LOADCNT    48
-    FMUL 2, 0, 4
-    FLOAD 5
-    FMUL 2, 4, 8
-    R4_S_WAIT_LOADCNT    48
-    FMUL 3, 0, 4
-    FLOAD 6
-    FMUL 3, 4, 8
-    R4_S_WAIT_LOADCNT    48
-    FMUL 4, 0, 4
-    FLOAD 7
-    FMUL 4, 4, 8
-    R4_S_WAIT_LOADCNT    48
-    FMUL 5, 0, 8
-    R4_S_WAIT_LOADCNT    24
-    FMUL 6, 0, 8
-    R4_S_WAIT_LOADCNT    0
-    FMUL 7, 0, 8
+    %assign _f 0
+    %rep 16
+    %if _f < 15
+    R4_S_WAIT_DSCNT      0
+    FMUL _f, 0, 1
+    %if (_f & 1) && ((_f >> 1) + 3 < 8)
+    TLOAD ((_f >> 1) + 3)                           ; stage f / 2 has been read
+    %endif
+    %if _f & 1                                      ; stage (f + 1) / 2: the loads of up to two later stages may be in flight
+    %assign _q (_f + 1) >> 1
+    %assign _last (_f >> 1) + 3
+    %if _last > 7
+    %assign _last 7
+    %endif
+    G1250_S_WAIT_TENSORCNT (2 * (_last - _q))
+    %endif
+    FLOAD (_f + 1)
+    FMUL _f, 1, 4
+    %else
+    R4_S_WAIT_DSCNT      0
+    FMUL _f, 0, 4
+    %endif
+    %assign _f _f + 1
+    %endrep
 
-%macro CLEAN 0                              ; rows t * 64 .. + 63 (and + NT tiles ..) of the previous scratch, below M_prev
+%macro CLEAN 0                              ; row g (and g + 64 NT ..) of the previous scratch, below M_prev
     %assign _j 0
     %rep 4
     R4_V_MOV_B32_E32     (216 + _j), R_NEG(1)
     %assign _j _j + 1
     %endrep
-    R4_S_LSHL_B32        83, 37, R_IMM(6)           ; first row
+    R4_S_MOV_B32         83, S_G
     R4_S_LSHL_B32        84, S_NT, R_IMM(6)
-    R4_S_LSHL_B32        85, 84, R_IMM(15)
-%%next:
-    %assign _mu 0
-    %rep 4
-    R4_S_ADD_CO_U32      53, 83, R_IMM(16 * _mu)
-    R4_S_CMP_LT_U32      53, 82
-    R4_S_CBRANCH_SCC0    %%done
-    R4_S_SUB_CO_U32      53, 82, 53
-    R4_V_CMP_GT_U32_E32  53, 1
-    R4_S_MOV_B32         S_EXEC_LO, S_VCC_LO
     G1250_S_WAIT_ALU     0x0f9f
-    %assign _w 0
-    %rep 8
-    G1250_GLOBAL_STORE_B128 9, 216, 80, (0x80000 * _mu + 64 * _w), M_SCOPE_DEV
-    G1250_GLOBAL_STORE_B128 9, 216, 80, (0x80000 * _mu + 64 * _w + 16), M_SCOPE_DEV
-    %assign _w _w + 1
-    %endrep
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    %assign _mu _mu + 1
+%%next:
+    R4_S_CMP_LT_U32      83, 82
+    R4_S_CBRANCH_SCC0    %%done
+    R4_S_LSHL_B32        85, 83, R_IMM(14)
+    ADDR64               52, 80, 85
+    %assign _s 0
+    %rep 32
+    G1250_GLOBAL_STORE_B128 11, 216, 52, (512 * _s), M_SCOPE_DEV
+    %assign _s _s + 1
     %endrep
     R4_S_ADD_CO_U32      83, 83, 84
-    R4_S_WAIT_STORECNT   0
-    ADDR64               80, 80, 85
+    G1250_S_WAIT_XCNT    0                          ; s[52:53]
     R4_S_BRANCH          %%next
 %%done:
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
 %endmacro
     WMMA_WAIT
-    MSB 0x0C                                ; src1 (store data): bank 3
-    %assign _mu 0
-    %rep 4
-    R4_S_SUB_CO_U32      53, 50, R_IMM(16 * _mu)
-    G1250_S_CMP_GT_I32     53, R_IMM(0)
-    R4_S_CBRANCH_SCC0    .a_done
-    MSB 0
-    R4_V_CMP_GT_U32_E32  53, 1                      ; rows below M
-    MSB 0x0C
-    R4_S_MOV_B32         S_EXEC_LO, S_VCC_LO
+    MSB 0x04                                        ; store data: bank 1
+    R4_S_MOV_B32_LIT     55, 0x0000FFFF
+    R4_S_MOV_B32_LIT     56, 0xFFFF0000
+    %assign _r 0
+    %rep 64
+    %if (_r & 8) == 0                               ; rows r (lanes 0-15) and r + 8 (16-31), those below M
+    R4_S_CMP_LT_U32      R_IMM(_r), 54
+    G1250_S_CSELECT_B32  57, 55, R_IMM(0)
+    R4_S_CMP_LT_U32      R_IMM(_r + 8), 54
+    G1250_S_CSELECT_B32  58, 56, R_IMM(0)
+    R4_S_OR_B32          S_EXEC_LO, 57, 58
     %assign _w 0
-    %rep 8
-    G1250_GLOBAL_STORE_B128 9, (64 * _mu + 8 * _w), 46, (0x80000 * _mu + 64 * _w), M_SCOPE_DEV
-    G1250_GLOBAL_STORE_B128 9, (64 * _mu + 8 * _w + 4), 46, (0x80000 * _mu + 64 * _w + 16), M_SCOPE_DEV
+    %rep 4
+    G1250_GLOBAL_STORE_B32 9, (128 + 32 * (_r >> 4) + 8 * _w + (_r & 7)), 86, (16384 * _r + 64 * _w), M_SCOPE_DEV
     %assign _w _w + 1
     %endrep
-    R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
-    %assign _mu _mu + 1
+    %endif
+    %assign _r _r + 1
     %endrep
-.a_done:
     MSB 0
+.a_done:
     R4_S_MOV_B32         S_EXEC_LO, R_NEG(1)
     R4_S_CMP_LT_U32      S_G, S_M
     R4_S_CBRANCH_SCC1    .row
@@ -342,43 +333,79 @@ _code:
     R4_S_ENDPGM
 
 ; --- B: one row: sum of the partials, top-8, mail ----------------------------
-; v[256 + 8 s + j] = partial s of expert lane + 32 j. Eight groups of four partials {q, q + 8, q + 16,
-; q + 24} are polled in turn, all in flight: a group is checked when its loads are back and loaded
+; v[256 + 8 s + j] = partial s of expert id(lane, j) = 4 lane + (j & 3) + 128 (j >> 2). Four groups of four partials {q, q + 4,
+; q + 8, q + 12} are polled in turn, all in flight: a group is checked when its loads are back and loaded
 ; again at once, so a late partial costs one round trip. s76 = groups that are complete.
 %macro GLOAD 1
     MSB 0x40
     %assign _s %1
     %rep 4
-    G1250_S_WAIT_ALU 0xdf9f   ; gfx1250 hazard: va_vdst(13)
-    G1250_GLOBAL_LOAD_B128 (8 * _s), 10, 48, (1024 * _s), M_SCOPE_DEV
-    G1250_S_WAIT_ALU 0x3f9f   ; gfx1250 hazard: va_vdst(3)
-    G1250_GLOBAL_LOAD_B128 (8 * _s + 4), 10, 48, (1024 * _s + 16), M_SCOPE_DEV
-    %assign _s _s + 8
+    G1250_GLOBAL_LOAD_B128 (8 * _s), 11, 48, (1024 * _s), M_SCOPE_DEV
+    G1250_GLOBAL_LOAD_B128 (8 * _s + 4), 11, 48, (1024 * _s + 512), M_SCOPE_DEV
+    %assign _s _s + 4
     %endrep
     MSB 0
 %endmacro
 .row:
+    ; low words of the keys: v[232 + j] = (255 - tie order) << 8 | id
+    R4_S_MOV_B32_LIT     54, 255
+    R4_S_MOV_B32_LIT     53, -896                   ; id + 128: tie order + 4
+    G1250_S_WAIT_ALU     0xff83
+    %assign _j 0
+    %rep 4
+    G1250_V_LSHL_ADD_U32 (16 + _j), R_VSRC(0), R_IMM(2), R_IMM(_j)
+    %assign _j _j + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    G1250_V_BFREV_B32_E32 (20 + _j), R_VSRC(16 + _j)
+    R4_V_LSHRREV_B32_E32 (24 + _j), R_IMM(5), (16 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    R4_V_LSHRREV_B32_E32 (20 + _j), R_IMM(27), (20 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    G1250_V_LSHL_ADD_U32 (20 + _j), R_VSRC(20 + _j), R_IMM(3), R_VSRC(24 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    R4_V_SUB_NC_U32_E32  (20 + _j), 54, (20 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    G1250_V_LSHL_OR_B32  (232 + _j), R_VSRC(20 + _j), R_IMM(8), R_VSRC(16 + _j)
+    %assign _j _j + 1
+    %endrep
+    %assign _j 0
+    %rep 4
+    R4_V_ADD_NC_U32_E32  (236 + _j), 53, (232 + _j)
+    %assign _j _j + 1
+    %endrep
     R4_S_MOV_B32         70, R_IMM(SLEEP_B)         ; early polls only slow the writers down: sleep (tuned)
     dd 0xBE805800 | 70                              ; s_sleep_var s70, units of 64 clocks
-    R4_S_LSHL_B32        48, S_G, R_IMM(15)
+    R4_S_LSHL_B32        48, S_G, R_IMM(14)
     ADDR64               48, S_PART, 48
     R4_S_MOV_B32         76, R_IMM(0)
-    R4_S_MOV_B32_LIT     77, 255
     %assign _g 0
-    %rep 8
+    %rep 4
     GLOAD _g
     %assign _g _g + 1
     %endrep
-    G1250_S_WAIT_ALU     0xff83                     ; the stores of A have read v[144..191]
 .row_poll:
     %assign _g 0
-    %rep 8
-    R4_S_WAIT_LOADCNT    56                         ; the seven other groups may be in flight
+    %rep 4
+    R4_S_WAIT_LOADCNT    24                         ; the three other groups may be in flight
     MSB 0x05
     %assign _j 0
     %rep 4
-    PKADD (16 + 8 * _g + 2 * _j), (8 * _g + 2 * _j), (8 * (_g + 16) + 2 * _j)
-    PKADD (80 + 8 * _g + 2 * _j), (8 * (_g + 8) + 2 * _j), (8 * (_g + 24) + 2 * _j)
+    PKADD (16 + 8 * _g + 2 * _j), (8 * _g + 2 * _j), (8 * (_g + 8) + 2 * _j)
+    PKADD (80 + 8 * _g + 2 * _j), (8 * (_g + 4) + 2 * _j), (8 * (_g + 12) + 2 * _j)
     %assign _j _j + 1
     %endrep
     MSB 0
@@ -405,7 +432,7 @@ _code:
     MSB 0x05
     %assign _k 0
     %rep 16
-    VMAX3_U32 (24 + (_k & 3)), (8 * _g + 64 * (_k & 3) + 2 * (_k >> 2)), (8 * _g + 64 * (_k & 3) + 2 * (_k >> 2) + 1), (24 + (_k & 3))
+    VMAX3_U32 (24 + (_k & 3)), (8 * _g + 32 * (_k & 3) + 2 * (_k >> 2)), (8 * _g + 32 * (_k & 3) + 2 * (_k >> 2) + 1), (24 + (_k & 3))
     %assign _k _k + 1
     %endrep
     MSB 0
@@ -415,13 +442,8 @@ _code:
     R4_S_CMP_EQ_U32      S_VCC_LO, R_IMM(0)
     R4_S_CBRANCH_SCC0    .again %+ _g
 .in %+ _g:
-    %if _g < 7
     R4_S_OR_B32          76, 76, R_IMM(1 << _g)
-    %else
-    R4_S_MOV_B32_LIT     70, 128
-    R4_S_OR_B32          76, 76, 70
-    %endif
-    R4_S_CMP_EQ_U32      76, 77
+    R4_S_CMP_EQ_U32      76, R_IMM(15)
     R4_S_CBRANCH_SCC1    .row_in
 .again %+ _g:
     G1250_S_WAIT_ALU     0x0f9f                     ; the sums have read the registers the loads overwrite
@@ -438,21 +460,12 @@ _code:
     LAMP_POLL_TAIL       S_CNT, .row_poll
 
 .row_in:
-    ; rest of the sum: the 8 groups, pairwise
-    %assign _s 0
-    %rep 4
-    %assign _j 0
-    %rep 4
-    PKADD (48 + 8 * _s + 2 * _j), (144 + 8 * _s + 2 * _j), (176 + 8 * _s + 2 * _j)
-    %assign _j _j + 1
-    %endrep
-    %assign _s _s + 1
-    %endrep
+    ; rest of the sum: the 4 groups, pairwise
     %assign _s 0
     %rep 2
     %assign _j 0
     %rep 4
-    PKADD (32 + 8 * _s + 2 * _j), (48 + 8 * _s + 2 * _j), (64 + 8 * _s + 2 * _j)
+    PKADD (32 + 8 * _s + 2 * _j), (144 + 8 * _s + 2 * _j), (160 + 8 * _s + 2 * _j)
     %assign _j _j + 1
     %endrep
     %assign _s _s + 1
@@ -468,18 +481,12 @@ _code:
     R4_S_CBRANCH_SCC1    .no_logits
     R4_S_LSHL_B32        70, S_G, R_IMM(10)
     ADDR64               70, S_LOGITS, 70
-    R4_V_LSHLREV_B32_E32 13, R_IMM(2), 0
     G1250_S_WAIT_ALU     0x0f9f
-    %assign _j 0
-    %rep 8
-    G1250_GLOBAL_STORE_B32 13, (16 + _j), 70, (128 * _j)
-    %assign _j _j + 1
-    %endrep
+    G1250_GLOBAL_STORE_B128 11, 16, 70, 0
+    G1250_GLOBAL_STORE_B128 11, 20, 70, 512
 .no_logits:
     R4_S_MOV_B32_LIT     51, 0xBFB8AA3B             ; -log2(e)
     R4_S_MOV_B32_LIT     52, 0x80000000
-    R4_S_MOV_B32_LIT     53, -224
-    R4_S_MOV_B32_LIT     54, 255
     ; score v[24..31] = sigmoid(logit)
     %assign _j 0
     %rep 8
@@ -502,19 +509,14 @@ _code:
     %assign _j _j + 1
     %endrep
     ; 64-bit keys v[40 + 2j]: high word orders score + bias, low word the ties; id in bits 7:0
-    G1250_V_BFREV_B32_E32 14, R_VSRC(0)
-    R4_V_LSHRREV_B32_E32 14, R_IMM(27), 14
-    R4_V_LSHLREV_B32_E32 14, R_IMM(3), 14
-    R4_V_SUB_NC_U32_E32  14, 54, 14
-    G1250_V_LSHL_OR_B32  40, R_VSRC(14), R_IMM(8), R_VSRC(0)
     %assign _j 0
     %rep 8
     R4_V_ADD_F32_E32     (32 + _j), R_VSRC(24 + _j), (224 + _j)
     %assign _j _j + 1
     %endrep
     G1250_S_WAIT_ALU     0x0f9f
-    R4_DS_STORE_B128     10, 24, 0                  ; scores for the winners' lookup
-    R4_DS_STORE_B128     10, 28, 16
+    R4_DS_STORE_B128     11, 24, 0                  ; scores for the winners' lookup, by id
+    R4_DS_STORE_B128     11, 28, 512
     %assign _j 0
     %rep 8
     R4_V_ASHRREV_I32_E32 (56 + _j), R_IMM(31), (32 + _j)
@@ -528,9 +530,7 @@ _code:
     %assign _j 0
     %rep 8
     R4_V_XOR_B32_E32     (41 + 2 * _j), R_VSRC(56 + _j), (32 + _j)
-    %if _j
-    R4_V_ADD_NC_U32_E32  (40 + 2 * _j), 53, (38 + 2 * _j)
-    %endif
+    R4_V_MOV_B32_E32     (40 + 2 * _j), R_VSRC(232 + _j)
     %assign _j _j + 1
     %endrep
     %assign _j 0
@@ -591,18 +591,7 @@ _code:
     %endrep
     %assign _j 0
     %rep 8
-    R4_V_LSHRREV_B32_E32 (88 + _j), R_IMM(5), (80 + _j)
-    R4_V_AND_B32_E32     (96 + _j), R_IMM(31), (80 + _j)
-    %assign _j _j + 1
-    %endrep
-    %assign _j 0
-    %rep 8
-    R4_V_LSHLREV_B32_E32 (88 + _j), R_IMM(2), (88 + _j)
-    %assign _j _j + 1
-    %endrep
-    %assign _j 0
-    %rep 8
-    G1250_V_LSHL_OR_B32  (88 + _j), R_VSRC(96 + _j), R_IMM(5), R_VSRC(88 + _j)
+    R4_V_LSHLREV_B32_E32 (88 + _j), R_IMM(2), (80 + _j)
     %assign _j _j + 1
     %endrep
     G1250_S_WAIT_ALU     0x0f9f
@@ -674,6 +663,7 @@ _code:
     G1250_ENC_VOP3       0x212, %1, R_VSRC(%2), R_VSRC(%3), R_VSRC(%4), 0, 0
 %endmacro
 .tables:
+    R4_V_LSHLREV_B32_E32 10, R_IMM(5), 0            ; lane * 32
     R4_S_MOV_B32         S_BSH, 83
     SBFM_LO              S_BM1, 83
     R4_S_LSHL_B32        41, S_NT, R_IMM(6)
