@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+
 """cdna4_verify.py - check NASM ISA encoders against LLVM (default: gfx950).
 
 Test formats (toolchain/isa/tests):
