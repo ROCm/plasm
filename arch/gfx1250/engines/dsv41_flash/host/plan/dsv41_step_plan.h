@@ -221,7 +221,8 @@ void dsv41_kernels_use_gemm_m32_mask(int mask);
 int dsv41_gemm_m32_enabled(void);
 /* opt-in (DSV41_GEMM_K4=1, requires DSV41_GEMM_PLANE=1): M in 65..96 (see PL_GEMM_MID_MIN_M) selected GEMMs run
  * k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32 tile, 8 waves = 256 thr, LDS 16384, ks=1).
- * Optional mask: bit0=W_WO_A, bit1=W_WQKV_A, bit2=W_COMP, bit3=W_WO_B (default 15 = all). */
+ * Optional mask: bit0=W_WO_A, bit1=W_WQKV_A, bit2=W_COMP, bit3=W_WO_B (default 15 = these four), bit4=W_WQ_B
+ * (off by default; replaces the M32X64 build for it; with DSV41_GEMM_K4_WIDE up to PL_GEMM_K4_WIDE_WQ_B rows). */
 #define PL_GEMM_K4_BLOCK    256u
 #define PL_GEMM_K4_LDS      16384u
 void dsv41_kernels_use_gemm_k4(int on);
@@ -321,6 +322,18 @@ void dsv41_kernels_set_gemm_mid_min_wqkv_a(uint32_t m);
 /* the M32X64 and K4 GEMM builds (when on) start above this M; DSV41_GEMM_MID_MIN overrides (32..95) */
 #define PL_GEMM_MID_MIN_M 64u
 void dsv41_kernels_set_gemm_mid_min(uint32_t m);
+/* opt-in (DSV41_GEMM_K4_WIDE=n, requires DSV41_GEMM_K4=1): the K4 build also runs big steps of PL_MAX_M < M <= n
+ * rows for the weights of its mask, plus the shared expert's W_SH_GU. More 32x32 tiles than the big2d build:
+ * faster until the grid is large. W_WO_B stops at PL_GEMM_K4_WIDE_WO_B, where the two builds meet. 0 = off. */
+#define PL_GEMM_K4_WIDE_LIMIT 384u
+#define PL_GEMM_K4_WIDE_WO_B  256u
+#define PL_GEMM_K4_WIDE_WQ_B  128u
+void dsv41_kernels_set_gemm_k4_wide(uint32_t max_m);
+/* opt-in (DSV41_GEMM_WOA_KS1=1, requires DSV41_GEMM_BIG2D=1): the big2d WO_A is not split along K above this many
+ * rows. The split doubles the workgroups but each reads the output block again: slower at 256 and 384 rows,
+ * equal at 192, faster at 128. Above 384 rows the planner never splits it. */
+#define PL_WOA_KS1_MIN_M 192u
+void dsv41_kernels_use_woa_ks1(int on);
 
 /* opt-in (DSV41_SEAM_TG2=1): the remaining seam launches with M <= PL_SEAM_TG2_MAX_M run "<stem>_tg2.bin"
  * (HC_TG 2: grid ceil(M/2) x 10, ceil(M/2) counters <= 32 u32 = KC_SEAM's 128 bytes, LDS PL_SEAM_TG2_LDS).

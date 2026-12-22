@@ -81,7 +81,7 @@ Dsv41KernelInfo dsv41_kernels[K_COUNT] = {
     [K_MOE_DN_SH] = {32, 0, 208, 4096, "k_dsv41_moe_dn_w4a8_k640_sh.bin"},  /* Dsv41MoeDnSharedArgs */
     [K_SEED_HEAD] = {256, 8192, 48, PL_MAX_M, "k_dsv41_seed_head.bin"},     /* Dsv41SeedHead, grid 2020 */
     [K_GEMM_M32]  = {128, 9476, 216, 96, "k_dsv41_gemm_mxfp8_m32x64.bin"},
-    [K_GEMM_K4]   = {256, 16384, 216, 96, "k_dsv41_gemm_mxfp8_m32x32_k4.bin"},
+    [K_GEMM_K4]   = {256, 16384, 216, PL_GEMM_K4_WIDE_LIMIT, "k_dsv41_gemm_mxfp8_m32x32_k4.bin"},
     [K_GEMM_K8]   = {256, 16384, 216, 16, "k_dsv41_gemm_mxfp8_m16x32_k8.bin"},
     [K_GEMM_K16]  = {256, 8192, 216, 16, "k_dsv41_gemm_mxfp8_m16x16_k8.bin"},
     [K_ZERO]      = {256, 0, 0, 1u << 30, 0},
@@ -107,7 +107,7 @@ void dsv41_kernels_use_gemm_m32(int on) { g_gemm_m32 = on ? 7 : 0; }
 void dsv41_kernels_use_gemm_m32_mask(int mask) { g_gemm_m32 = mask & 7; }
 int dsv41_gemm_m32_enabled(void) { return g_gemm_m32; }
 void dsv41_kernels_use_gemm_k4(int on) { g_gemm_k4 = on ? 15 : 0; }
-void dsv41_kernels_use_gemm_k4_mask(int mask) { g_gemm_k4 = mask & 15; }
+void dsv41_kernels_use_gemm_k4_mask(int mask) { g_gemm_k4 = mask & 31; }
 int dsv41_gemm_k4_enabled(void) { return g_gemm_k4; }
 void dsv41_kernels_use_gemm_m16_inreg(int on) { g_gemm_m16_inreg = on != 0; }
 static int g_gemm_k8;
@@ -191,6 +191,18 @@ static uint32_t g_gemm_mid_min_wqkv_a = PL_GEMM_MID_MIN_WQKV_A_M;
 void dsv41_kernels_set_gemm_mid_min_wqkv_a(uint32_t m) { g_gemm_mid_min_wqkv_a = m; }
 static uint32_t mid_min(int wt) {
     return wt == W_WQKV_A && g_gemm_mid_min_wqkv_a > g_gemm_mid_min ? g_gemm_mid_min_wqkv_a : g_gemm_mid_min;
+}
+static uint32_t g_gemm_k4_wide;   /* 0 = K4 stops at PL_MAX_M */
+void dsv41_kernels_set_gemm_k4_wide(uint32_t max_m) { g_gemm_k4_wide = max_m > PL_GEMM_K4_WIDE_LIMIT ? PL_GEMM_K4_WIDE_LIMIT : max_m; }
+static int g_woa_ks1;
+void dsv41_kernels_use_woa_ks1(int on) { g_woa_ks1 = on != 0; }
+/* does the K4 build run weight wt at M rows? */
+static int k4_runs(int wt, uint32_t M) {
+    const int bit = wt == W_WO_A ? 1 : wt == W_WQKV_A ? 2 : wt == W_COMP ? 4 : wt == W_WO_B ? 8 : wt == W_WQ_B ? 16 : 0;
+    if (M <= PL_MAX_M) return (g_gemm_k4 & bit) && M > mid_min(wt);
+    if (!g_gemm_k4 || M > g_gemm_k4_wide || (wt == W_WO_B && M > PL_GEMM_K4_WIDE_WO_B) ||
+        (wt == W_WQ_B && M > PL_GEMM_K4_WIDE_WQ_B)) return 0;
+    return wt == W_SH_GU || (g_gemm_k4 & bit) != 0;
 }
 static int g_seam_tg1, g_seam_tg2, g_seam_tg16, g_seam_tg8, g_seam_cluster;
 static uint32_t g_tg1_max = PL_SEAM_TG1_MAX_M;
@@ -414,6 +426,7 @@ static Dsv41Launch *gemm_ks(Ctx *c, int wt, uint32_t G, uint32_t N, uint32_t Kp,
     const int k = M <= 16 ? K_GEMM_M1 : M <= 32 ? K_GEMM_M2 : M <= 64 ? K_GEMM_M4 : K_GEMM_M6;
     const uint32_t nb = G * N / 32, steps = Kp / 128, sl = dsv41_slabs(M);   /* big steps: row slabs */
     uint32_t ks = 1;
+    if (g_woa_ks1 && g_gemm_big2d && wt == W_WO_A && M > PL_WOA_KS1_MIN_M) max_ks = 1;
     while (ks * 2 <= max_ks && steps / (ks * 2) >= 4 && nb * sl * ks * 2 <= 512) ks *= 2;
     if (ks > 1 && !(c->p->flags & PL_FUSE_ZERO)) zero(c, y, 4u * M * N * G);
     const int big2d = g_gemm_big2d && M > PL_MAX_M;
@@ -478,12 +491,11 @@ static Dsv41Launch *gemm_tdm(Ctx *c, int row, uint32_t G, uint32_t N, uint32_t K
 /* GEMM + fused epilogue (PL_FUSE_EPI): the epilogue reads the f32 block it accumulated, writes `out`
  * and zeroes the block again (zero_after), so y ends ZEROED for the next use. */
 static Dsv41Launch *gemm_epi(Ctx *c, int wt, int mode, uint32_t G, uint32_t N, uint32_t Kp, int x, int y, int out) {
-    const int k4_bit = wt == W_WO_A ? 1 : 0;
     const int m32_bit = wt == W_WQ_B ? 1 : wt == W_WO_A ? 2 : 0;
     const int tdm = tdm_row(c, wt);
     Dsv41Launch *l = tdm >= 0
         ? gemm_tdm(c, tdm, G, N, Kp, x, y)
-        : ((g_gemm_k4 & k4_bit) && c->M > g_gemm_mid_min && c->M <= PL_MAX_M && (N % 32u) == 0u)
+        : ((wt == W_WO_A || wt == W_WQ_B) && k4_runs(wt, c->M) && (N % 32u) == 0u)
         ? gemm_k4(c, wt, G, N, Kp, x, y)
         : ((g_gemm_m32 & m32_bit) && c->M > g_gemm_mid_min && c->M <= PL_MAX_M && (N % 64u) == 0u)
         ? gemm_m32(c, wt, G, N, Kp, x, y)
@@ -573,14 +585,14 @@ static void attention(Ctx *c, int L) {
     const int tdm_a = tdm_row(c, W_WQKV_A), tdm_o = tdm_row(c, W_WO_B);
     if (tdm_a >= 0)
         gemm_tdm(c, tdm_a, 1, QKV_A, DIM, B_XQ, B_QKV_A);
-    else if ((g_gemm_k4 & 2) && M > mid_min(W_WQKV_A) && M <= PL_MAX_M)
+    else if (k4_runs(W_WQKV_A, M))
         gemm_k4(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     else
         gemm(c, W_WQKV_A, 1, QKV_A, DIM, B_XQ, B_QKV_A);
     if (dsv41_layer_owner(L)) {
         /* compressor wkv (+ wgate on ratio-2 owners) on the MXFP8 GEMM, planar [G][max_m][512] f32 for
          * CSA2 (v_in, g_in). One K slice: CSA2 cannot zero its input. */
-        Dsv41Launch *cp = ((g_gemm_k4 & 4) && M > g_gemm_mid_min && M <= PL_MAX_M)
+        Dsv41Launch *cp = k4_runs(W_COMP, M)
             ? gemm_k4(c, W_COMP, dsv41_layer_ratio(L) == 2 ? 2 : 1, HDIM, DIM, B_XQ, B_COMP_VG)
             : gemm_ks(c, W_COMP, dsv41_layer_ratio(L) == 2 ? 2 : 1, HDIM, DIM, B_XQ, B_COMP_VG, 1);
         if (cp) cp->g_flags = PL_G_PLANAR | PL_G_SHARED_X;
@@ -626,7 +638,7 @@ static void attention(Ctx *c, int L) {
     }
     if (tdm_o >= 0) {
         gemm_tdm(c, tdm_o, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);                   /* push: in dsv41_plan_step */
-    } else if ((c->p->flags & PL_FUSE_EPI) && (g_gemm_k4 & 8) && M > g_gemm_mid_min && M <= PL_MAX_M) {
+    } else if ((c->p->flags & PL_FUSE_EPI) && k4_runs(W_WO_B, M)) {
         gemm_k4(c, W_WO_B, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);                    /* push: in dsv41_plan_step */
     } else if ((c->p->flags & PL_FUSE_EPI) && (g_gemm_m32 & 4) && M > g_gemm_mid_min && M <= PL_MAX_M) {
         gemm_m32(c, W_WO_B, 1, DIM, WOB_K, B_WO_B_X, B_PARTIAL);                  /* push: in dsv41_plan_step */
@@ -683,7 +695,8 @@ static int moe(Ctx *c) {
         l->epi = 3; l->epi_zero = 1;
         return slot;
     }
-    gemm(c, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
+    if (k4_runs(W_SH_GU, M)) gemm_k4(c, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
+    else gemm(c, W_SH_GU, 1, 2 * SH_N, DIM, B_XQ, B_SH_GU);
     consume_zero(c, emit(c, K_SWIGLU, M, RD(B_SH_GU), WR(B_SH_ACT)));
     gemm(c, W_SH_DN, 1, DIM, SH_KP, B_SH_ACT, B_SH_OUT);
     const int big_gu = g_gu_big && M > PL_MAX_M;
@@ -902,11 +915,10 @@ int dsv41_plan_check(const Dsv41Plan *p, const Dsv41Arena *a, const char **why) 
             if (l->grid_wgs != tdm_grid(t, l->g_g, l->g_n, l->M)) { *why = "gemm_tdm grid mismatch"; return (int)i + 1; }
         }
         if (l->kernel == K_GEMM_K4) {
-            const int bit = l->wt == W_WO_A ? 1 : l->wt == W_WQKV_A ? 2 : l->wt == W_COMP ? 4 : l->wt == W_WO_B ? 8 : 0;
-            if (!(g_gemm_k4 & bit) || l->M <= mid_min(l->wt) || l->M > PL_MAX_M) { *why = "gemm_k4 unexpected M, weight or disabled"; return (int)i + 1; }
+            if (!k4_runs(l->wt, l->M)) { *why = "gemm_k4 unexpected M, weight or disabled"; return (int)i + 1; }
             if ((l->g_n % 32u) != 0u || l->g_ks != 1u) { *why = "gemm_k4 requires N % 32 == 0 and ks=1"; return (int)i + 1; }
-            if ((l->wt == W_WO_A || l->wt == W_WO_B) && l->epi == 0u) { *why = "gemm_k4 WO_A/WO_B requires fused epi"; return (int)i + 1; }
-            if ((l->wt == W_WQKV_A || l->wt == W_COMP) && l->epi != 0u) { *why = "gemm_k4 WQKV_A/W_COMP requires epi=0"; return (int)i + 1; }
+            if ((l->wt == W_WO_A || l->wt == W_WO_B || l->wt == W_WQ_B) && l->epi == 0u) { *why = "gemm_k4 WO_A/WO_B/WQ_B requires fused epi"; return (int)i + 1; }
+            if ((l->wt == W_WQKV_A || l->wt == W_COMP || l->wt == W_SH_GU) && l->epi != 0u) { *why = "gemm_k4 WQKV_A/W_COMP/W_SH_GU requires epi=0"; return (int)i + 1; }
             if (l->block != PL_GEMM_K4_BLOCK || l->lds != PL_GEMM_K4_LDS) { *why = "gemm_k4 block or LDS differs from blob"; return (int)i + 1; }
             if (l->grid_wgs != (l->g_g * (l->g_n / 32u)) * cdiv(l->M, 32u)) { *why = "gemm_k4 grid mismatch"; return (int)i + 1; }
         }

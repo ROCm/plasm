@@ -344,7 +344,7 @@ int main(int argc, char **argv) {
     /* on / off switches: unset, empty or 0 is off, 1 is on; anything else would be off without a word */
     static const char *const sw01[] = {
         "DSV41_MOE_GU_SH_K4", "DSV41_MOE_GU_BIG", "DSV41_MOE_GU_TILE", "DSV41_MOE_DN_TILE", "DSV41_MOE_DN_BIG",
-        "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG",
+        "DSV41_GEMM_PLANE", "DSV41_GEMM_BIG2D", "DSV41_GEMM_M32X64", "DSV41_GEMM_K4", "DSV41_GEMM_M16_INREG", "DSV41_GEMM_WOA_KS1",
         "DSV41_ROUTER_BIG_V2", "DSV41_ROUTER_V3", "DSV41_SEAM_TG1", "DSV41_SEAM_TG2", "DSV41_SEAM_TG8", "DSV41_SEAM_TG16",
         "DSV41_SEAM_PUSH", "DSV41_SEAM_CLUSTER", "DSV41_KV4", "DSV41_INDEX_STAGE", "DSV41_TILE_CACHE", "DSV41_LOCAL_PIDS",
         "DSV41_PAR_WIRE", "DSV41_ROUTER_FAST",
@@ -417,12 +417,27 @@ int main(int argc, char **argv) {
         if (k4_mask_env && *k4_mask_env) {
             char *end;
             unsigned long v = strtoul(k4_mask_env, &end, 0);
-            if (*end || v == 0 || v > 15) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..15)\n"); return 2; }
+            if (*end || v == 0 || v > 31) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_MASK (want 1..31)\n"); return 2; }
             mask = (int)v;
         }
         dsv41_kernels_use_gemm_k4_mask(mask);
         fprintf(stderr, "server: GEMM M in 65..%u by default (mask=%d) runs k_dsv41_gemm_mxfp8_m32x32_k4.bin (32x32, block %u, LDS %u, ks=1)\n",
                 (unsigned)PL_MAX_M, mask, PL_GEMM_K4_BLOCK, PL_GEMM_K4_LDS);
+    }
+    const char *k4_wide_env = getenv("DSV41_GEMM_K4_WIDE");
+    if (k4_wide_env && *k4_wide_env && strcmp(k4_wide_env, "0")) {
+        char *end;
+        const unsigned long v = strtoul(k4_wide_env, &end, 10);
+        if (*end || v <= PL_MAX_M || v > PL_GEMM_K4_WIDE_LIMIT) { fprintf(stderr, "server: invalid DSV41_GEMM_K4_WIDE, need %u < rows <= %u\n", (unsigned)PL_MAX_M, PL_GEMM_K4_WIDE_LIMIT); return 2; }
+        if (!(k4_env && !strcmp(k4_env, "1"))) { fprintf(stderr, "server: DSV41_GEMM_K4_WIDE requires DSV41_GEMM_K4=1\n"); return 2; }
+        dsv41_kernels_set_gemm_k4_wide((uint32_t)v);
+        fprintf(stderr, "server: the K4 GEMM build also runs big steps of %u < M <= %lu (wo_b up to %u)\n", (unsigned)PL_MAX_M, v, PL_GEMM_K4_WIDE_WO_B);
+    }
+    const char *ks1_env = getenv("DSV41_GEMM_WOA_KS1");
+    if (ks1_env && !strcmp(ks1_env, "1")) {
+        if (!big2d_on) { fprintf(stderr, "server: DSV41_GEMM_WOA_KS1=1 requires DSV41_GEMM_BIG2D=1\n"); return 2; }
+        dsv41_kernels_use_woa_ks1(1);
+        fprintf(stderr, "server: big2d WO_A runs without a K split for M > %u\n", PL_WOA_KS1_MIN_M);
     }
     const char *mid_env = getenv("DSV41_GEMM_MID_MIN");
     if (mid_env && *mid_env) {

@@ -517,7 +517,7 @@ static int mid_build(int wt, int fuse_epi, int k4, int m32) {
     if (!fuse_epi) return -1;
     if (wt == W_WO_A) return k4 & 1 ? K_GEMM_K4 : m32 & 2 ? K_GEMM_M32 : -1;
     if (wt == W_WO_B) return k4 & 8 ? K_GEMM_K4 : m32 & 4 ? K_GEMM_M32 : -1;
-    if (wt == W_WQ_B) return m32 & 1 ? K_GEMM_M32 : -1;
+    if (wt == W_WQ_B) return k4 & 16 ? K_GEMM_K4 : m32 & 1 ? K_GEMM_M32 : -1;
     return -1;
 }
 
@@ -546,7 +546,72 @@ int main(void) {
         dsv41_kernels_use_gemm_m32_mask(m32); dsv41_kernels_use_gemm_k4_mask(k4);
         dsv41_kernels_set_gemm_mid_min((uint32_t)atoi(mid)); printf("gemm m32x64 (mask %d) / k4 (mask %d) above M %s\n", m32, k4, mid);
     }
+    /* TEST_WOA_KS1=1: big2d WO_A keeps one K slice above 192 rows; every other GEMM keeps the planner's split */
+    if (getenv("TEST_WOA_KS1")) {
+        static Dsv41Plan off;
+        int changed = 0;
+        dsv41_kernels_use_gemm_big2d(1);
+        wsizes();
+        for (uint32_t M = 1; M <= PL_MAX_M_BIG; ++M)
+            for (uint32_t f = 0; f <= (PL_FUSE_ZERO | PL_FUSE_EPI); ++f) {
+                const uint32_t flags = f | (M > PL_MAX_M ? PL_MID_PREFILL : 0);
+                const char *why = "";
+                dsv41_kernels_use_woa_ks1(0);
+                if (dsv41_plan_step(&off, M, flags)) return 1;
+                dsv41_kernels_use_woa_ks1(1);
+                if (dsv41_arena_init(&A, PL_MAX_M_BIG, dsv41_moe_tasks_bound(PL_MAX_M_BIG)) || dsv41_plan_step(&P, M, flags)) return 1;
+                if (dsv41_plan_check(&P, &A, &why)) { printf("woa ks1 plan check M=%u flags=%u: %s\n", M, flags, why); return 1; }
+                uint32_t i = 0, j = 0;
+                while (i < P.n && j < off.n) {   /* without PL_FUSE_ZERO a split WO_A has one zero launch more */
+                    const Dsv41Launch *a = &P.l[i], *b = &off.l[j];
+                    if (a->kernel != b->kernel && b->kernel == K_ZERO && M > 192) { ++j; continue; }
+                    if (a->kernel != b->kernel || a->wt != b->wt) { printf("woa ks1 order M=%u launch %u\n", M, i); return 1; }
+                    if (a->wt == W_WO_A && M > 192) {
+                        if (a->g_ks != 1 || a->acc || a->grid_wgs * b->g_ks != b->grid_wgs) { printf("woa ks1 M=%u ks %u grid %u/%u\n", M, a->g_ks, a->grid_wgs, b->grid_wgs); return 1; }
+                        changed += b->g_ks != 1;
+                    } else if (memcmp(a, b, sizeof *a)) { printf("woa ks1 changed launch %u M=%u weight %d\n", i, M, a->wt); return 1; }
+                    ++i; ++j;
+                }
+                if (i != P.n || j != off.n) { printf("woa ks1 length M=%u\n", M); return 1; }
+                if (M == 193 || M == 256 || M == 384 || M == 385) { setup(2); if (run(M, flags, 2, 1)) ok = 0; }
+            }
+        printf("woa ks1: %d launches lose their K split, pointer checks %d, failures %d\n", changed, checks, fails);
+        if (!changed || fails) ok = 0;
+        printf(ok ? "WOA_KS1_OK\n" : "WOA_KS1_FAIL\n");
+        return !ok;
+    }
+    /* TEST_K4_WIDE=n: K4 on big steps up to n rows; every GEMM's build is checked at each M below */
+    const uint32_t wide = getenv("TEST_K4_WIDE") ? (uint32_t)atoi(getenv("TEST_K4_WIDE")) : 0;
+    if (wide) { dsv41_kernels_use_gemm_k4_mask(k4); dsv41_kernels_use_gemm_big2d(1); dsv41_kernels_set_gemm_k4_wide(wide); }
     wsizes();
+    if (wide) {
+        static const uint32_t wm[] = {97, 128, 129, 192, 255, 256, 257, 300, 383, 384, 385, 512, 1024};
+        int n4 = 0;
+        for (unsigned j = 0; j < sizeof wm / sizeof *wm; ++j)
+            for (uint32_t f = 0; f <= (PL_FUSE_ZERO | PL_FUSE_EPI); ++f)
+                for (int rank = 0; rank < 4; ++rank) {
+                    const uint32_t M = wm[j], flags = f | PL_MID_PREFILL;
+                    const char *why = "";
+                    if (dsv41_arena_init(&A, PL_MAX_M_BIG, dsv41_moe_tasks_bound(PL_MAX_M_BIG)) || dsv41_plan_step(&P, M, flags)) return 1;
+                    if (dsv41_plan_check(&P, &A, &why)) { printf("wide plan check M=%u flags=%u: %s\n", M, flags, why); return 1; }
+                    for (uint32_t i = 0; i < P.n; ++i) {
+                        const int wt = P.l[i].wt, got = P.l[i].kernel == K_GEMM_K4;
+                        if (P.l[i].g_n == 0) continue;
+                        const int in = M <= wide, epi = (f & PL_FUSE_EPI) != 0;
+                        const int want = in && (wt == W_SH_GU || (wt == W_WQKV_A && (k4 & 2)) || (wt == W_COMP && (k4 & 4)) ||
+                            (wt == W_WO_A && (k4 & 1) && epi) || (wt == W_WO_B && (k4 & 8) && epi && M <= 256) || (wt == W_WQ_B && (k4 & 16) && epi && M <= 128));
+                        if (got != want) { printf("wide build M=%u flags=%u weight %d: k4 %d want %d\n", M, flags, wt, got, want); return 1; }
+                        if (got && P.l[i].grid_wgs != P.l[i].g_g * (P.l[i].g_n / 32) * ((M + 31) / 32)) { printf("wide grid M=%u weight %d\n", M, wt); return 1; }
+                        n4 += got;
+                    }
+                    setup(rank);
+                    if (run(M, flags, rank, 1)) ok = 0;
+                }
+        printf("k4 wide %u: %d K4 launches, pointer checks %d, failures %d\n", wide, n4, checks, fails);
+        if (!n4 || fails) ok = 0;
+        printf(ok ? "GEMM_WIDE_OK\n" : "GEMM_WIDE_FAIL\n");
+        return !ok;
+    }
     for (uint32_t flags = 0; flags <= (PL_FUSE_ZERO | PL_FUSE_EPI | PL_FUSE_MOE | PL_FUSE_SHARED); ++flags)
         for (uint32_t M = 1; M <= PL_MAX_M; ++M)
             for (int rank = 0; rank < 4; ++rank) {
