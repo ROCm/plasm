@@ -3035,7 +3035,7 @@ cb_disp_ar1p:
     mov     [rax + 0xD8], edx               ; tile_shift
     mov     dword [rax + 0xDC], 0
     lea     r12d, [r12 + r12*2]             ; and two scatter workgroups a row
-    mov     r9d, 1024
+    mov     r9d, 200000                     ; LDS: one workgroup a CU (see the kernel's header)
 .kern:
     mov     r15d, r9d
     mov     edi, ebx

@@ -5,8 +5,8 @@
 ; One-hop 4-GPU all-reduce + sub-layer tail whose partials the PRODUCER pushes (small steps, dim 8192).
 ; Same job as k_cb_ar_tail_tp4_ergo:
 ;
-;   br       = sum over ranks 0..3 of the BF16 partials  (F32, rank order, same value on every GPU)
-;   br      += addend[m]                                 (optional: normed shared-expert rows)
+;   br       = addend[m] (optional: normed shared-expert rows) + the BF16 partials of ranks 0..3
+;                                                        (F32, in this order: the same bits on every GPU)
 ;   res[m]   = rc * res[m] + inv * pb * br               (in place; pb = post_w * bc, inv = 1 / rms(br))
 ;   out[m]   = bf16_rne(res[m] / rms(res[m]) * next_w)
 ;
@@ -38,14 +38,16 @@
 ; +0x00 u64 inbox[0..3]
 ; +0x48 u64 res_io    f32[M, 8192]
 ; +0x50 u32 rank, M, slot_off, -
-; +0x60 u64 lamp_err (lamp_err.inc)
+; +0x60 u64 lamp_err (lamp_err.inc; ids 12 / SCAT 13, the low 16 bits hold the row)
 ; +0x68 u32 -, spin limit (0 = 0x04000000)
 ; +0x70 u64 post_w, bc, rc, next_w  f32[8192]
 ; +0x90 u64 out_bf16  bf16[M, 8192]
 ; +0x98 u64 addend    f32[M, 8192] or NULL
 ; SCAT: +0xB0 u64 tile_y bf16[tiles * BM, 8192], tok_tile_slot i32[M, 8], topk_weights f32[M, 8], exp_norm f32[64, 8192]
 ;       +0xD0 u64 tile_local_e i32[tiles]   +0xD8 u32 tile_shift (log2 BM), -
-; Launch: block_x = 1024, grid_x = M * 1024 (SCAT 3 * M * 1024), lds 512 (SCAT 1024)
+; Launch: block_x = 1024, grid_x = M * 1024, lds 512. SCAT: grid_x = 3 * M * 1024, lds 200000: more than half of a CU's,
+; so each workgroup has a CU of its own. From 86 rows on (3 M > 256) the last tails would otherwise share one with a
+; scatter, and their loads would queue behind its remote stores (98 rows: 14.7 us instead of 13.2).
 ; ============================================================================
 bits 64
 %include "gfx1250_ext.inc"
@@ -53,18 +55,19 @@ bits 64
 
 %ifdef SCAT
 %define AR_ERR_ID 13
-%define N_VGPR_BLK 6            ; 112 VGPRs
 %define AR_KARG 224
 %define AR_LDS 1024
 %define INST_PREF 0x300
 %else
 %define AR_ERR_ID 12
-%define N_VGPR_BLK 5            ; 96 VGPRs: 32 waves fit on a CU beside a producer workgroup
 %define AR_KARG 176
 %define AR_LDS 512
 %define INST_PREF 0x180
 %endif
 
+; 64 VGPRs: a CU has 64 wave slots and 4,096 VGPRs per lane, so two of these workgroups run on it at once (measured), or
+; one tail beside a GEMM workgroup of up to 512 VGPRs a wave
+%define N_VGPR_BLK 3
 %define WAIT_VA_VDST    G1250_S_WAIT_ALU 0x0f9f
 %define WAIT_VM_VSRC    G1250_S_WAIT_ALU 0xff83
 %define LAMP_MEM_MOD    0x003C0000
@@ -139,18 +142,16 @@ bits 64
 %define S_SIGN  11
 %define S_HI    12
 ; v0 tid, v1 = 16 tid (BF16 columns), v2 = 32 tid (F32 columns), v3 = 16 lane
-%define VS      4           ; v[4:7] sentinel
-%define VT      8           ; v[8:15] scratch
-%define VV      16          ; v[16:31] partials of ranks 0..3 (4 each)
-%define VB      32          ; br (8)
-%define VR      40          ; residual -> rr = rc * res (8)
-%define VPB     48          ; post_w -> pb (8)
-%define VRC     56          ; rc (8)
-%define VNW     64          ; next_w (8)
-%define VAD     72          ; addend (8)
-%define VQ      80          ; bc, then q = pb * br (8)
-%define VSM     88          ; v[88:91] S0..S3
-%define VI      92          ; v[92:93] inv, v[94:95] inv2
+%define VT      4           ; v[4:11] scratch; v[8:11] = 0x8000 sentinels while polling
+%define VS      (VT + 4)
+%define VV      12          ; v[12:27] first post_w' factor bc (8) and next_w (8), then the partials of ranks 0..3 (4 each),
+                            ; then inv (2), inv2 (2)
+%define VR      28          ; residual -> rr = rc * res -> new residual (8)
+%define VPB     36          ; post_w -> pb = post_w * bc -> q = pb * br (8)
+%define VNW     44          ; rc, then next_w (8)
+%define VB      52          ; addend (or 0) -> br (8) -> normed output
+%define VSM     60          ; v[60:63] S0..S3
+%define VI      VV
 
 %macro LD_COL8 2 ; vdst, saddr: 8 floats at v2
     R4_GLOBAL_LOAD_B128  (%1),       2, (%2), 0
@@ -233,14 +234,17 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
 ; Workgroups 0 .. 2 M - 1, the scatter: part p of row m, columns 4096 p .. + 4095. Both parts load the whole tile rows
 ; and form the routes' norms themselves: no exchange between them.
 ; ============================================================================
-%define VYN(k)    (64 + 4 * (k))                    ; tile row of route k, 8 columns (16 tid) for its norm
-%define VYO(k)    (16 + 2 * (k))                    ; ... the 4 columns this lane puts out (2)
-%define VEN(k)    (32 + 4 * (k))                    ; exp_norm of route k there (4)
-%define VSQ       96                                ; v[96:103] norm factors
-%define VAC       104                               ; the row's sum (4)
-%macro IF_ROUTE 2 ; k, label: skip to label unless route k is on this GPU
-    R4_S_LSHR_B32        58, (24 + (%1)), R_IMM(31)
-    R4_S_CMP_EQ_U32      58, R_IMM(0)
+%define VAC       12                                ; the row's sum (4)
+%define VYO(i)    (16 + 2 * (i))                    ; tile row of route i: the 4 columns this lane puts out
+%define VYN(i)    (28 + 2 * (i))                    ; ... 4 columns of the other half, for the norm
+%define VSQ       28                                ; v[28:33] norm sums, then factors (over VYN once that is consumed)
+%define VEN(i)    (40 + 4 * (i))                    ; exp_norm of route i in the lane's columns (4)
+%define NRT       6                                 ; routes a pass
+%macro S_MOVRELD 2 ; s[%1 + m0] = s%2
+    dd (0xBE804200 | ((%1) << 16) | (%2))
+%endmacro
+%macro IF_ROUTE 2 ; i, label: skip to label unless this pass has a route i
+    R4_S_CMP_LT_U32      R_IMM(%1), 9
     R4_S_CBRANCH_SCC0    %2
 %endmacro
     R4_S_LSHL_B32        58, 37, R_IMM(1)           ; 2 M
@@ -249,6 +253,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_S_SUB_CO_U32      2, 2, 58                   ; the tail of row m
     R4_S_BRANCH          .tail
 .scatter:
+    R4_S_MOV_B32_LIT     57, 0x2000                 ; half a row
     R4_S_AND_B32         59, 2, R_IMM(1)            ; part p
     R4_S_LSHR_B32        2, 2, R_IMM(1)             ; row m
     R4_S_LSHL_B32        58, 59, R_IMM(13)
@@ -257,14 +262,41 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_S_LSHL_B32        58, 59, R_IMM(14)
     R4_V_LSHLREV_B32_E32 3, R_IMM(4), 0
     R4_V_ADD_NC_U32_E32  3, 58, 3                   ; the same in F32
+    R4_V_XOR_B32_E32     1, 57, 2                   ; ... and of 4 columns in the other half of the row (norm only)
     R4_S_LSHL_B32        58, 2, R_IMM(5)
     SADD64               50, 50, 58
     SADD64               52, 52, 58
     R4_S_LOAD_B256       24, 50, 0                  ; tok_tile_slot[m, 0..7]
     R4_S_LOAD_B256       84, 52, 0                  ; topk_weights[m, 0..7]
+    %assign _p 0
+    %rep 4
+    R4_V_MOV_B32_E32     (VAC + _p), R_IMM(0)
+    %assign _p _p + 1
+    %endrep
     R4_S_WAIT_KMCNT      0
+    ; the routes on this GPU (slot >= 0) to the front of the lists; s8 = their number
+    R4_S_MOV_B32         8, R_IMM(0)
     %assign _p 0
     %rep 8
+    G1250_S_CMP_GE_I32   (24 + _p), R_IMM(0)
+    R4_S_CBRANCH_SCC0    .no_c_%[_p]
+    R4_S_MOV_B32         125, 8                     ; m0
+    S_MOVRELD            24, (24 + _p)
+    S_MOVRELD            84, (84 + _p)
+    R4_S_ADD_CO_U32      8, 8, R_IMM(1)
+.no_c_%[_p]:
+    %assign _p _p + 1
+    %endrep
+    R4_S_CMP_EQ_U32      8, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .put                       ; none: the partial is 0
+.pass:                                              ; up to NRT of them (a second pass is rare: 7 or 8 of 8 on one GPU)
+    R4_S_MOV_B32         9, 8
+    R4_S_CMP_LT_U32      9, R_IMM(NRT)
+    R4_S_CBRANCH_SCC1    .n_ok
+    R4_S_MOV_B32         9, R_IMM(NRT)
+.n_ok:
+    %assign _p 0
+    %rep NRT
     IF_ROUTE             _p, .no_e_%[_p]
     R4_S_LSHR_B32        58, (24 + _p), 6           ; tile = slot >> tile_shift
     R4_S_LSHL_B32        58, 58, R_IMM(2)
@@ -273,61 +305,52 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
 .no_e_%[_p]:
     %assign _p _p + 1
     %endrep
-    WAIT_VA_VDST                                    ; v2 / v3
+    WAIT_VA_VDST                                    ; v1..v3
     %assign _p 0
-    %rep 8
+    %rep NRT
     IF_ROUTE             _p, .no_y_%[_p]
     R4_S_LSHL_B32        58, (24 + _p), R_IMM(14)   ; slot * 16 KiB
     R4_S_LSHR_B32        59, (24 + _p), R_IMM(18)
     R4_S_ADD_CO_U32      60, 48, 58
     R4_S_ADD_CO_CI_U32   61, 49, 59
-    R4_GLOBAL_LOAD_B128  VYN(_p), 1, 60, 0
     G1250_GLOBAL_LOAD_B64 VYO(_p), 2, 60, 0
+    G1250_GLOBAL_LOAD_B64 VYN(_p), 1, 60, 0
 .no_y_%[_p]:
     %assign _p _p + 1
     %endrep
     R4_S_WAIT_KMCNT      0
-    R4_S_MOV_B32         4, R_IMM(63)
     %assign _p 0
-    %rep 8
+    %rep NRT
     IF_ROUTE             _p, .no_n_%[_p]
-    R4_S_AND_B32         58, (72 + _p), 4
+    R4_S_AND_B32         58, (72 + _p), R_IMM(63)
     R4_S_LSHL_B32        58, 58, R_IMM(15)          ; expert * 32 KiB
     SADD64               60, 54, 58
     R4_GLOBAL_LOAD_B128  VEN(_p), 3, 60, 0
 .no_n_%[_p]:
     %assign _p _p + 1
     %endrep
-    %assign _p 0
-    %rep 8
-    R4_V_MOV_B32_E32     (VSQ + _p), R_IMM(0)
-    %assign _p _p + 1
-    %endrep
-    %assign _p 0
-    %rep 4
-    R4_V_MOV_B32_E32     (VAC + _p), R_IMM(0)
-    %assign _p _p + 1
-    %endrep
     R4_S_WAIT_LOADCNT    0
     STAMP 8
     %assign _p 0
-    %rep 8
+    %rep NRT
     IF_ROUTE             _p, .no_q_%[_p]
     %assign _i 0                                    ; the 8 BF16 as F32
-    %rep 4
-    R4_V_LSHLREV_B32_E32 (VT + 2 * _i), R_IMM(16), (VYN(_p) + _i)
-    R4_V_AND_B32_E32     (VT + 2 * _i + 1), S_HI, (VYN(_p) + _i)
+    %rep 2
+    R4_V_LSHLREV_B32_E32 (VT + 2 * _i), R_IMM(16), (VYO(_p) + _i)
+    R4_V_AND_B32_E32     (VT + 2 * _i + 1), S_HI, (VYO(_p) + _i)
+    R4_V_LSHLREV_B32_E32 (VT + 2 * _i + 4), R_IMM(16), (VYN(_p) + _i)
+    R4_V_AND_B32_E32     (VT + 2 * _i + 5), S_HI, (VYN(_p) + _i)
     %assign _i _i + 1
     %endrep
     PK_MUL_F32           VT, VT, VT
     PK_FMA_F32           VT, (VT + 2), (VT + 2), VT
     PK_FMA_F32           VT, (VT + 4), (VT + 4), VT
     PK_FMA_F32           VT, (VT + 6), (VT + 6), VT
-    R4_V_ADD_F32_E32     (VSQ + _p), R_VSRC(VT), (VT + 1)
+    R4_V_ADD_F32_E32     (VSQ + _p), R_VSRC(VT), (VT + 1)   ; (VYN of later routes lies further up)
 .no_q_%[_p]:
     %assign _p _p + 1
     %endrep
-    RED                  VSQ, 8, VT
+    RED                  VSQ, NRT, VT
     R4_V_AND_B32_E32     (VT + 1), R_IMM(31), 0
     R4_V_LSHLREV_B32_E32 (VT + 1), R_IMM(5), (VT + 1)   ; 32 lane
     WAIT_VA_VDST
@@ -340,30 +363,30 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_DS_LOAD_B128      VSQ, (VT + 1), 0
     R4_DS_LOAD_B128      (VSQ + 4), (VT + 1), 16
     R4_S_WAIT_DSCNT      0
-    RED                  VSQ, 8, VT
+    RED                  VSQ, NRT, VT
     %assign _p 0
-    %rep 8
+    %rep NRT
     R4_V_MUL_F32_LIT     (VSQ + _p), 0x39000000, (VSQ + _p)     ; / 8192
     %assign _p _p + 1
     %endrep
     %assign _p 0
-    %rep 8
+    %rep NRT
     R4_V_ADD_F32_LIT     (VSQ + _p), 0x2B8CBCCC, (VSQ + _p)     ; + 1e-12
     %assign _p _p + 1
     %endrep
     %assign _p 0
-    %rep 8
+    %rep NRT
     R4_V_RSQ_F32_E32     (VSQ + _p), R_VSRC(VSQ + _p)
     %assign _p _p + 1
     %endrep
     %assign _p 0
-    %rep 8
+    %rep NRT
     R4_V_MUL_F32_E32     (VSQ + _p), (84 + _p), (VSQ + _p)      ; * topk weight
     %assign _p _p + 1
     %endrep
     STAMP 9
     %assign _p 0
-    %rep 8
+    %rep NRT
     IF_ROUTE             _p, .no_a_%[_p]
     R4_V_MOV_B32_E32     (VT + 4), R_VSRC(VSQ + _p)
     R4_V_MOV_B32_E32     (VT + 5), R_VSRC(VSQ + _p)
@@ -378,6 +401,16 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
 .no_a_%[_p]:
     %assign _p _p + 1
     %endrep
+    R4_S_SUB_CO_U32      8, 8, 9
+    R4_S_CMP_EQ_U32      8, R_IMM(0)
+    R4_S_CBRANCH_SCC1    .put
+    R4_S_BARRIER                                    ; every wave has read the first pass's records
+    R4_S_MOV_B32         24, (24 + NRT)             ; routes 6 and 7
+    R4_S_MOV_B32         25, (25 + NRT)
+    R4_S_MOV_B32         84, (84 + NRT)
+    R4_S_MOV_B32         85, (85 + NRT)
+    R4_S_BRANCH          .pass
+.put:
     ; round, -0.0 -> +0.0, push to all four inboxes
     G1250_V_CVT_PK_BF16_F32 (VT + 0), R_VSRC(VAC + 0), R_VSRC(VAC + 1)
     G1250_V_CVT_PK_BF16_F32 (VT + 1), R_VSRC(VAC + 2), R_VSRC(VAC + 3)
@@ -405,15 +438,22 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     SADD64               80, 80, 60                 ; out row
     ; the norm vectors, the residual and the addend: nothing of it depends on the partials
     LD_COL8              VPB, 72                    ; post_w
-    LD_COL8              VQ, 74                     ; bc
+    LD_COL8              VV, 74                     ; bc
     LD_COL8              VR, 34
-    LD_COL8              VRC, 76
-    LD_COL8              VNW, 78
+    LD_COL8              VNW, 76                    ; rc
+    LD_COL8              (VV + 8), 78               ; next_w
     R4_S_OR_B32          5, 82, 83                  ; addend given?
     SADD64               82, 82, 61
     R4_S_CMP_EQ_U32      5, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .ld_ok
-    LD_COL8              VAD, 82
+    R4_S_CBRANCH_SCC1    .no_add
+    LD_COL8              VB, 82
+    R4_S_BRANCH          .ld_ok
+.no_add:
+    %assign _i 0
+    %rep 8
+    R4_V_MOV_B32_E32     (VB + _i), R_IMM(0)
+    %assign _i _i + 1
+    %endrep
 .ld_ok:
 
 ; ============================================================================
@@ -447,11 +487,22 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     %endrep
     R4_S_MOV_B32         57, 41
 
+    R4_S_WAIT_LOADCNT    0
+    STAMP 2
+    %assign _i 0
+    %rep 4
+    PK_MUL_F32           (VPB + 2 * _i), (VPB + 2 * _i), (VV + 2 * _i)      ; pb = post_w * bc
+    PK_MUL_F32           (VR + 2 * _i), (VR + 2 * _i), (VNW + 2 * _i)       ; rr = rc * res
+    %assign _i _i + 1
+    %endrep
+    %assign _i 0
+    %rep 8
+    R4_V_MOV_B32_E32     (VNW + _i), R_VSRC(VV + 8 + _i)
+    %assign _i _i + 1
+    %endrep
     ; While the producer runs: one lane of the wave looks at one dword of each partial (little traffic) until the
     ; first one shows up
     WAIT_VA_VDST
-    R4_S_WAIT_LOADCNT    0
-    STAMP 2
     R4_S_MOV_B32         S_EXEC_LO, R_IMM(1)
 .spin_p:
     %assign _r 0
@@ -521,22 +572,10 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     LAMP_POLL_TAIL       57, .spin_a
 .arrived_a:
     STAMP 4
-    %assign _i 0
+    WAIT_VM_VSRC                                    ; the sentinel stores have read VS
+    ; br = (((addend + V0) + V1) + V2) + V3 in F32
+    %assign _r 0
     %rep 4
-    PK_MUL_F32           (VPB + 2 * _i), (VPB + 2 * _i), (VQ + 2 * _i)      ; pb = post_w * bc
-    PK_MUL_F32           (VR + 2 * _i), (VR + 2 * _i), (VRC + 2 * _i)       ; rr = rc * res
-    %assign _i _i + 1
-    %endrep
-
-    ; br = ((V0 + V1) + V2) + V3 in F32
-    %assign _i 0
-    %rep 4
-    R4_V_LSHLREV_B32_E32 (VB + 2 * _i), R_IMM(16), (VV + _i)
-    R4_V_AND_B32_E32     (VB + 2 * _i + 1), S_HI, (VV + _i)
-    %assign _i _i + 1
-    %endrep
-    %assign _r 1
-    %rep 3
     %assign _i 0
     %rep 4
     ADDH                 (VB + 2 * _i),     (VV + 4 * _r + _i), 0, (VB + 2 * _i)
@@ -545,31 +584,23 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     %endrep
     %assign _r _r + 1
     %endrep
-    R4_S_CMP_EQ_U32      5, R_IMM(0)
-    R4_S_CBRANCH_SCC1    .no_add
     %assign _i 0
     %rep 4
-    PK_ADD_F32           (VB + 2 * _i), (VB + 2 * _i), (VAD + 2 * _i)
-    %assign _i _i + 1
-    %endrep
-.no_add:
-    %assign _i 0
-    %rep 4
-    PK_MUL_F32           (VQ + 2 * _i), (VPB + 2 * _i), (VB + 2 * _i)       ; q = pb * br
+    PK_MUL_F32           (VPB + 2 * _i), (VPB + 2 * _i), (VB + 2 * _i)      ; q = pb * br
     %assign _i _i + 1
     %endrep
 
     ; the row's four sums: my 8 columns, my wave, the 32 waves
     PK_MUL_F32           (VT + 0), VB, VB
     PK_MUL_F32           (VT + 2), VR, VR
-    PK_MUL_F32           (VT + 4), VR, VQ
-    PK_MUL_F32           (VT + 6), VQ, VQ
+    PK_MUL_F32           (VT + 4), VR, VPB
+    PK_MUL_F32           (VT + 6), VPB, VPB
     %assign _i 1
     %rep 3
     PK_FMA_F32           (VT + 0), (VB + 2 * _i), (VB + 2 * _i), (VT + 0)
     PK_FMA_F32           (VT + 2), (VR + 2 * _i), (VR + 2 * _i), (VT + 2)
-    PK_FMA_F32           (VT + 4), (VR + 2 * _i), (VQ + 2 * _i), (VT + 4)
-    PK_FMA_F32           (VT + 6), (VQ + 2 * _i), (VQ + 2 * _i), (VT + 6)
+    PK_FMA_F32           (VT + 4), (VR + 2 * _i), (VPB + 2 * _i), (VT + 4)
+    PK_FMA_F32           (VT + 6), (VPB + 2 * _i), (VPB + 2 * _i), (VT + 6)
     %assign _i _i + 1
     %endrep
     %assign _k 0
@@ -606,7 +637,7 @@ G1250_KERNEL_DESC_FULL AR_LDS, 0, AR_KARG, (0xe00f0000 | N_VGPR_BLK), 0x00000084
     R4_V_MOV_B32_E32     (VI + 3), R_VSRC(VI + 2)
     %assign _i 0
     %rep 4
-    PK_FMA_F32           (VR + 2 * _i), (VQ + 2 * _i), VI, (VR + 2 * _i)    ; res = rr + inv * q
+    PK_FMA_F32           (VR + 2 * _i), (VPB + 2 * _i), VI, (VR + 2 * _i)    ; res = rr + inv * q
     %assign _i _i + 1
     %endrep
     WAIT_VA_VDST
