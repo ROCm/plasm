@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+# Copyright (C) 2026 Advanced Micro Devices, Inc.
+# SPDX-License-Identifier: MIT
+"""gen_sh8.py: the token-parallel shared expert in MXFP8 (gfx1250), three kernels:
+
+k_cb_sh8_up_ergo    y = mxfp8(relu(x W^T)^2),  x MXFP8 [n, 8192], W MXFP8 [8192, 8192]
+k_cb_sh8_dn_ergo    y = bf16(x W^T)
+k_cb_sh8_conv_ergo  load time: BF16 [8192, 8192] -> the MXFP8 weight layout below
+
+Usage: gen_sh8.py <up|dn|conv> <out.asm>
+
+MXFP8: E4M3 elements, one power-of-two scale (E8M0) per 32 elements along the summation dimension, the rule of
+k_cb_quant_mxfp8_bf16_ergo: scale = 2^ceil(log2(max / 448)), codes rounded to nearest even.
+Activations: codes u8 [n, 8192] and scales u8 [n, 256], row-major (as the experts' input).
+Weights, 64 MiB of codes and 2 MiB of scales, in the order the registers want them:
+  codes  [512 n16][64 k128][4 h][32 lane][16 b]    n = 16 n16 + lane % 16, k = 128 k128 + 32 h + 16 (lane / 16) + b
+  scales [256 n32][16 k512][32 lane][4 q][4 h]     n = 32 n32 + lane,         k = 512 k512 + 128 q + 32 h ..
+
+up / dn: grid 256 ceil(n / 256) workgroups, block 128 (4 waves of 1,024 VGPRs), LDS 319,488. Kernarg, 72 bytes:
+  +0x00 u64 y         up: u8 [n, 8192]; dn: bf16 [n, 8192]
+  +0x08 u64 y_scale   up: u8 [n, 256]
+  +0x10 u64 x, +0x18 u64 x_scale    (the scales are read up to the next multiple of 64 rows)
+  +0x20 u64 w, +0x28 u64 w_scale
+  +0x30 u64 partials  scratch, 32 MiB a 256 rows
+  +0x38 u64 counters  64 x 128 bytes a 256 rows: zero before the first dispatch, then used by nothing else
+  +0x40 u32 n
+conv: grid 512, block 32, no LDS. Kernarg, 24 bytes: +0 u64 w, +8 u64 w_scale, +0x10 u64 src.
+
+Method: a workgroup owns 256 rows x 128 columns x one of 4 K slices, so each weight is read from memory once. A wave multiplies
+64 of the rows. Tensor loads fill a ring of 6 stages of 128 K in LDS. A wave stores its F32 sums and counts itself in; when the
+16 waves of the 128 columns have arrived, each of them adds up the 4 partials of 16 rows and writes the result. The slices of
+a column group are neighbours in dispatch order, so a waiting wave only waits for workgroups launched before or right after it.
+"""
+import os
+import subprocess
+import sys
+
+KIND, OUT = sys.argv[1], sys.argv[2]
+NAME = f"k_cb_sh8_{KIND}_ergo"
+NSTEP, NST = 16, 6
+WPART = 8 * 2048
+XSTR = 144
+STAGE = WPART + 256 * XSTR
+LDS = NST * STAGE
+
+VA = "    G1250_S_WAIT_ALU 0x0f9f"
+VS = "    G1250_S_WAIT_ALU 0xff83"
+
+# SGPRs
+S_Y, S_YS, S_X, S_XS, S_W, S_WS, S_PART, S_CNT = 4, 6, 8, 10, 12, 14, 16, 18
+S_WAVE, S_SL, S_NT, S_MT, S_GRP, S_RB, S_N = 20, 21, 22, 23, 24, 25, 26
+DW0, DW1, DX0, DX1 = 28, 32, 40, 44
+S_LW, S_LX, S_R0, S_NR = 52, 53, 54, 55
+B0, B1 = 56, 58
+S_OLD = 60
+T4, T5 = 62, 63
+T0, T1, T2, T3 = 72, 73, 74, 75
+X16L, X16H = 76, 77
+
+# VGPRs: bank 0 addresses, scales and the epilogue; bank 1 sums; bank 2 weights; bank 3 activations
+V_R, V_H, V_L16, V_XSA = 1, 2, 3, 4
+V_AW, V_AX = 8, 16                      # LDS addresses, one a slot
+XSR, WSR = 64, 128                      # 16 a row block / column pair: one a K step
+ACC = 256
+WB = [512, 640]
+XB = [768, 832]
+RED = 512                               # partials: 64 a slice
+SUM = 128                               # reduced sums, 8 tiles
+
+out = []
+cur = 0
+
+
+def e(s=""):
+    out.append(s)
+
+
+def need(dst=None, s0=None, s1=None, s2=None):
+    global cur
+    mask = val = 0
+    for sh, r in ((0, s0), (2, s1), (4, s2), (6, dst)):
+        if r is not None:
+            mask |= 3 << sh
+            val |= (r >> 8) << sh
+    if (cur & mask) != val:
+        new = (cur & ~mask) | val
+        e(f"    G1250_S_SET_VGPR_MSB 0x{(cur << 8) | new:x}")
+        cur = new
+
+
+def mode0():
+    global cur
+    if cur:
+        e(f"    G1250_S_SET_VGPR_MSB 0x{cur << 8:x}")
+        cur = 0
+
+
+def label(n):
+    mode0()
+    e(f"{n}:")
+
+
+def br(s):
+    mode0()
+    e(f"    {s}")
+
+
+def lo(r):
+    return r & 255
+
+
+def lit(s, v):
+    e(f"    R4_S_MOV_B32_LIT {s}, {v:#x}" if v > 64 else f"    R4_S_MOV_B32 {s}, R_IMM({v})")
+
+
+def add64(d, a, b32):
+    e(f"    R4_S_ADD_CO_U32 {d}, {a}, {b32}")
+    e(f"    R4_S_ADD_CO_CI_U32 {d + 1}, {a + 1}, R_IMM(0)")
+
+
+def addlit(d, a, v):
+    e(f"    G1250_S_ADD_CO_I32 {d}, {a}, S_LIT32, {v}" if v > 64 else f"    R4_S_ADD_CO_U32 {d}, {a}, R_IMM({v})")
+
+
+def mul64(d, a, k, t):
+    """s[d:d+1] = s[a] * k"""
+    lit(t, k)
+    e(f"    G1250_S_MUL_HI_U32 {d + 1}, {a}, {t}")
+    e(f"    R4_S_MUL_I32 {d}, {a}, {t}")
+
+
+def addr64(d, base):
+    """s[d:d+1] += s[base:base+1]"""
+    e(f"    R4_S_ADD_CO_U32 {d}, {d}, {base}")
+    e(f"    R4_S_ADD_CO_CI_U32 {d + 1}, {d + 1}, {base + 1}")
+
+
+def pk_mul(d, a, b):
+    e(f"    dd 0x{0xCC284000 | d:08x}, 0x{0x1A000000 | (256 + a) | ((256 + b) << 9):08x}")
+
+
+def pk_bcast_mul(d, s, v):
+    e(f"    dd 0x{0xCC284000 | d:08x}, 0x{0x12000000 | (256 + s) | ((256 + v) << 9):08x}")
+
+
+def pk_add(d, a, b):
+    need(d, a, b)
+    e(f"    dd 0x{0xCC294000 | lo(d):08x}, 0x{0x1A000000 | (256 + lo(a)) | ((256 + lo(b)) << 9):08x}")
+
+
+def max3(d, a, b, c):
+    e(f"    G1250_V_MAX3_NUM_F32 {d}, R_VSRC({a}), R_VSRC({b}), R_VSRC({c}), V3_ABS(7)")
+
+
+def maxnum(d, a, b):
+    e(f"    dd 0x{0x2C000000 | (d << 17) | (b << 9) | (256 + a):08x}")
+
+
+def x16(d, a):
+    e(f"    dd 0x{0xD65C0000 | d:08x}, 0x{(256 + a) | (X16L << 9) | (X16H << 18):08x}")
+
+
+def header(lds, vgprs, karg):
+    e("; Copyright (C) 2026 Advanced Micro Devices, Inc.")
+    e("; SPDX-License-Identifier: MIT")
+    e(f"; {NAME}.asm: shared expert in MXFP8. Generated: python3 gen/gen_sh8.py {KIND} <this file> (contract and method: see there).")
+    e("bits 64")
+    e('%include "gfx1250_ext.inc"')
+    e(f"    G1250_KERNEL_DESC_FULL {lds}, 0, {karg}, 0x{0xC00F0000 | (vgprs // 16 - 1):08x}, 0x00000384, 0x00000520, 0x0408, 0x0000")
+
+
+def quant32(r0, r1, dst):
+    """32 columns (this lane: r0 .. r0 + 7, r1 .. r1 + 7; the partner lane has the others) -> codes dst .. dst + 3, scale v33.
+    Constants: T0 1/448, T1 mantissa mask, T2 2^127."""
+    max3(32, r0, r0 + 1, r0 + 2)
+    max3(33, r0 + 3, r0 + 4, r0 + 5)
+    max3(34, r0 + 6, r0 + 7, r1)
+    max3(35, r1 + 1, r1 + 2, r1 + 3)
+    max3(32, 32, r1 + 4, r1 + 5)
+    max3(33, 33, r1 + 6, r1 + 7)
+    maxnum(32, 32, 34)
+    maxnum(33, 33, 35)
+    maxnum(32, 32, 33)
+    x16(33, 32)
+    maxnum(32, 32, 33)
+    e(f"    R4_V_MUL_F32_E32 32, {T0}, 32")
+    e("    R4_V_LSHRREV_B32_E32 33, R_IMM(23), 32")
+    e(f"    R4_V_AND_B32_E32 34, {T1}, 32")
+    e("    R4_V_CMP_NE_U32_E32 R_IMM(0), 34")
+    e("    R4_V_ADD_NC_U32_E32 34, R_IMM(1), 33")
+    e("    R4_V_CNDMASK_B32_E32 33, R_VSRC(33), 34             ; rounded up (max / 448 < 2^120: no overflow)")
+    e("    G1250_V_MAX_U32_E32 33, R_IMM(1), 33")
+    e("    R4_V_LSHLREV_B32_E32 35, R_IMM(23), 33")
+    e(f"    G1250_V_SUB_NC_U32_E32 36, {T2}, 35")
+    for r in (r0, r1):
+        for v in range(0, 8, 2):
+            pk_bcast_mul(r + v, 36, r + v)
+    e(f"    G1250_V_CVT_SCALEF32_PK8_FP8_F32 {dst}, R_VSRC({r0}), R_F1, R_IMM(0)")
+    e(f"    G1250_V_CVT_SCALEF32_PK8_FP8_F32 {dst + 2}, R_VSRC({r1}), R_F1, R_IMM(0)")
+
+
+def quant_const():
+    e(f"    R4_S_MOV_B32_LIT {X16L}, 0x76543210")
+    e(f"    R4_S_MOV_B32_LIT {X16H}, 0xFEDCBA98")
+    e(f"    R4_S_MOV_B32_LIT {T0}, 0x3B124925             ; 1 / 448")
+    e(f"    R4_S_MOV_B32_LIT {T1}, 0x007FFFFF")
+    e(f"    R4_S_MOV_B32_LIT {T2}, 0x7F000000")
+
+
+def lanes():
+    e("    R4_V_AND_B32_E32 0, R_IMM(31), 0")
+    e(f"    R4_V_AND_B32_E32 {V_R}, R_IMM(15), 0")
+    e(f"    R4_V_LSHRREV_B32_E32 {V_H}, R_IMM(4), 0")
+    e(f"    R4_V_LSHLREV_B32_E32 {V_L16}, R_IMM(4), 0")
+
+
+# ------------------------------------------------------------------------------------------------ weights, load time
+def conv():
+    header(0, 128, 24)
+    e("    R4_S_LOAD_B128 4, 0, 0                       ; s[4:5] codes, s[6:7] scales")
+    e("    R4_S_LOAD_B64 14, 0, 16                      ; s[14:15] source")
+    e("    R4_S_MOV_B32 2, S_TTMP9                      ; n16")
+    e("    R4_S_WAIT_KMCNT 0")
+    lanes()
+    quant_const()
+    mul64(8, 2, 16 * 16384, T3)
+    addr64(8, 14)                                       # source rows
+    mul64(10, 2, 64 * 2048, T3)
+    addr64(10, 4)                                       # codes
+    e("    R4_S_LSHR_B32 12, 2, R_IMM(1)")
+    e("    R4_S_LSHL_B32 12, 12, R_IMM(13)")
+    e("    R4_S_AND_B32 13, 2, R_IMM(1)")
+    e("    R4_S_LSHL_B32 13, 13, R_IMM(8)")
+    e("    R4_S_ADD_CO_U32 12, 12, 13")
+    e("    R4_S_ADD_CO_U32 12, 6, 12")
+    e("    R4_S_ADD_CO_CI_U32 13, 7, R_IMM(0)           ; scales: n32, 16 lanes a tile")
+    e(f"    R4_V_LSHLREV_B32_E32 4, R_IMM(14), {V_R}")
+    e(f"    R4_V_LSHLREV_B32_E32 5, R_IMM(5), {V_H}")
+    e("    R4_V_ADD_NC_U32_E32 4, R_VSRC(4), 5           ; row, half")
+    e(f"    R4_V_LSHLREV_B32_E32 6, R_IMM(4), {V_R}")
+    e("    R4_V_CMP_EQ_U32_E32 R_IMM(0), 2")
+    e("    R4_S_MOV_B32 20, S_VCC_LO                    ; lanes that write the scales")
+    lit(16, 0)
+    label(".k")
+    e(VA)
+    for i in range(8):
+        e(f"    G1250_GLOBAL_LOAD_B128 {96 + 4 * i}, 4, 8, {(i // 2) * 64 + (i % 2) * 16}")
+    e("    R4_S_WAIT_LOADCNT 0")
+    for h in range(4):
+        for i in range(8):
+            s, d = 96 + 8 * h + i, 64 + 2 * i
+            e(f"    G1250_V_LSHLREV_B32_E32 {d}, R_IMM(16), {s}")
+            e(f"    G1250_V_AND_B32_E32 {d + 1}, S_LIT32, {s}, 0xffff0000")
+        quant32(64, 72, 40 + 4 * h)
+        if h == 0:
+            e("    R4_V_MOV_B32_E32 30, R_VSRC(33)")
+        else:
+            e(f"    R4_V_LSHLREV_B32_E32 34, R_IMM({8 * h}), 33")
+            e("    R4_V_OR_B32_E32 30, R_VSRC(30), 34")
+    e(VA)
+    for h in range(4):
+        e(f"    G1250_GLOBAL_STORE_B128 {V_L16}, {40 + 4 * h}, 10, {h * 512}")
+    e("    R4_S_MOV_B32 S_EXEC_LO, 20")
+    e("    G1250_GLOBAL_STORE_B32 6, 30, 12, 0")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
+    e("    R4_S_WAIT_STORECNT 0")
+    e("    G1250_S_WAIT_XCNT 0")
+    e("    G1250_S_ADD_NC_U64 8, 8, S_LIT32, 256")
+    e("    G1250_S_ADD_NC_U64 10, 10, S_LIT32, 2048")
+    # scales: q within 16 bytes, then the next 512-byte block
+    e("    R4_S_ADD_CO_U32 16, 16, R_IMM(1)")
+    e("    R4_S_AND_B32 17, 16, R_IMM(3)")
+    e("    R4_S_CMP_EQ_U32 17, R_IMM(0)")
+    e("    G1250_S_CSELECT_B32 17, S_LIT32, R_IMM(4), 500")
+    add64(12, 12, 17)
+    e("    R4_S_CMP_LT_U32 16, R_IMM(64)")
+    br("R4_S_CBRANCH_SCC1 .k")
+    e("    R4_S_ENDPGM")
+
+
+# ------------------------------------------------------------------------------------------------ the GEMMs
+def tdm(t):
+    """tensor loads of K step t: this wave's 2 weight tiles and 64 activation rows"""
+    addlit(DW0 + 1, S_LW, (t % NST) * STAGE)
+    e(f"    G1250_TENSOR_LOAD_TO_LDS {DW0}, {DW1}")
+    addlit(DX0 + 1, S_LX, (t % NST) * STAGE)
+    e(f"    G1250_TENSOR_LOAD_TO_LDS {DX0}, {DX1}")
+    e(f"    G1250_S_ADD_NC_U64 {DW0 + 2}, {DW0 + 2}, S_LIT32, 2048")
+    e(f"    G1250_S_ADD_NC_U64 {DX0 + 2}, {DX0 + 2}, S_LIT32, 128")
+
+
+def desc(d0, d1, row, rows, stride, dw0):
+    """row bytes, SGPR with the number of rows, stride; the address is in d0 + 2"""
+    e(f"    R4_S_MOV_B32 {d0}, R_IMM(1)")
+    e(f"    G1250_S_AND_B32 {d0 + 3}, {d0 + 3}, S_LIT32, 0x01ffffff")
+    e(f"    G1250_S_BITSET1_B32 {d0 + 3}, R_IMM(31)")
+    lit(d1, dw0)
+    lit(d1 + 1, row << 16)
+    e(f"    R4_S_LSHL_B32 {d1 + 2}, {rows}, R_IMM(16)")
+    lit(d1 + 3, row << 16)
+    e(f"    R4_S_MOV_B32 {d1 + 4}, {rows}")
+    lit(d1 + 5, stride)
+    lit(d1 + 6, 0)
+    lit(d1 + 7, 0)
+
+
+def ds_loads(t):
+    """LDS loads of step t, in issue order"""
+    p, sl, r = t & 1, t % NST, []
+    for i in range(4):
+        r += [(XB[p] + 16 * i + 4 * h, V_AX + sl, i * 16 * XSTR + 32 * h) for h in range(4)]
+    for j in range(8):
+        r += [(WB[p] + 16 * j + 4 * h, V_AW + sl, j * 2048 + 512 * h) for h in range(4)]
+    return r
+
+
+def ds(x):
+    need(x[0], x[1])
+    e(f"    R4_DS_LOAD_B128 {lo(x[0])}, {x[1]}, {x[2]}")
+
+
+def wmma_row(t, i):
+    """8 products of row block i in step t, columns in snake order"""
+    p = t & 1
+    js = range(8) if i % 2 == 0 else range(7, -1, -1)
+    for n, j in enumerate(js):
+        d, w, x = ACC + 8 * (8 * i + j), WB[p] + 16 * j, XB[p] + 16 * i
+        m = (["WS_A_SCALE_ROW1"] if j & 1 else []) + (["WS_B_REUSE"] if n < 7 else [])
+        need(d, w, x, d)
+        e(f"    G1250_V_WMMA_SCALE_F32_16X16X128_F8F6F4 {lo(d)}, R_VSRC({lo(w)}), R_VSRC({lo(x)}), R_VSRC({lo(d)}), "
+          f"R_VSRC({WSR + 16 * (j >> 1) + t}), R_VSRC({XSR + 16 * i + t}), 0, {'|'.join(m) or '0'}")
+        yield
+
+
+def signal(t):
+    """this wave is done with step t in LDS and has its part of step t + 1 there"""
+    issued = min(NSTEP, t + NST)
+    e(f"    G1250_S_WAIT_TENSORCNT {2 * (issued - (t + 2))}")
+    e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
+
+
+def gemm():
+    up = KIND == "up"
+    header(LDS, 1024, 72)
+    e("    G1250_S_SETREG_IMM32_B32 HWREG(26, 0, 2), 0x2")
+    e("    R4_S_MOV_B32 2, S_TTMP9")
+    e(f"    R4_S_LOAD_B256 {S_Y}, 0, 0")
+    e(f"    R4_S_LOAD_B256 {S_W}, 0, 32")
+    e(f"    R4_S_LOAD_B32 {S_N}, 0, 64")
+    e(f"    G1250_S_BFE_U32 {S_WAVE}, S_TTMP(8), S_LIT32, 0x50019")
+    e(f"    R4_S_AND_B32 {S_SL}, 2, R_IMM(3)")
+    e(f"    R4_S_LSHR_B32 {S_GRP}, 2, R_IMM(2)")
+    e(f"    R4_S_AND_B32 {S_NT}, {S_GRP}, R_IMM(63)")
+    e(f"    R4_S_LSHR_B32 {S_MT}, 2, R_IMM(8)")
+    e("    R4_S_WAIT_KMCNT 0")
+    # rows of this wave: r0, number (1 .. 64; none left: the last row again, unused)
+    e(f"    R4_S_LSHL_B32 {S_R0}, {S_MT}, R_IMM(8)")
+    e(f"    R4_S_LSHL_B32 {T0}, {S_WAVE}, R_IMM(6)")
+    e(f"    R4_S_ADD_CO_U32 {S_R0}, {S_R0}, {T0}")
+    e(f"    R4_S_SUB_CO_U32 {T1}, {S_N}, R_IMM(1)")
+    e(f"    G1250_S_MIN_U32 {S_R0}, {S_R0}, {T1}")
+    e(f"    R4_S_SUB_CO_U32 {S_NR}, {S_N}, {S_R0}")
+    e(f"    G1250_S_MIN_U32 {S_NR}, {S_NR}, R_IMM(64)")
+    # weights: tiles 8 nt + 2 wave, + 1; K from 2048 slice
+    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM(20)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_WAVE}, R_IMM(18)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(15)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(DW0 + 2, S_W, T0)
+    e(f"    R4_S_MOV_B32 {T2}, R_IMM(2)")
+    desc(DW0, DW1, 2048, T2, 64 * 2048, 0)
+    # activations: rows r0 .., K from 2048 slice
+    mul64(DX0 + 2, S_R0, 8192, T0)
+    addr64(DX0 + 2, S_X)
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(11)")
+    add64(DX0 + 2, DX0 + 2, T1)
+    desc(DX0, DX1, 128, S_NR, 8192, 0x07100000)
+    e(f"    R4_S_LSHL_B32 {S_LW}, {S_WAVE}, R_IMM(12)")
+    e(f"    G1250_S_MUL_I32 {S_LX}, {S_WAVE}, S_LIT32, {64 * XSTR}")
+    addlit(S_LX, S_LX, WPART)
+    for t in range(NST):
+        tdm(t)
+    lanes()
+    # LDS addresses
+    lit(T0, XSTR)
+    e(f"    G1250_V_MUL_LO_U32 5, R_VSRC({V_R}), {T0}")
+    e(f"    G1250_V_LSHL_ADD_U32 5, R_VSRC({V_H}), R_IMM(4), R_VSRC(5)")
+    e(f"    R4_V_ADD_NC_U32_E32 5, {S_LX}, 5")
+    for s in range(NST):
+        lit(T0, s * STAGE)
+        e(f"    R4_V_ADD_NC_U32_E32 {V_AW + s}, {T0}, {V_L16}")
+        e(f"    R4_V_ADD_NC_U32_E32 {V_AX + s}, {T0}, 5")
+    # scales of the whole slice
+    e(f"    R4_V_LSHLREV_B32_E32 {V_XSA}, R_IMM(8), {V_R}")
+    e(f"    R4_S_LSHL_B32 {T0}, {S_R0}, R_IMM(8)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(6)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(B0, S_XS, T0)
+    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM(15)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_SL}, R_IMM(11)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(B1, S_WS, T0)
+    e(VA)
+    for i in range(4):
+        for u in range(4):
+            e(f"    G1250_GLOBAL_LOAD_B128 {XSR + 16 * i + 4 * u}, {V_XSA}, {B0}, {i * 4096 + u * 16}")
+    for jp in range(4):
+        for u in range(4):
+            e(f"    G1250_GLOBAL_LOAD_B128 {WSR + 16 * jp + 4 * u}, {V_L16}, {B1}, {jp * 8192 + u * 512}")
+    for r in range(256):
+        need(ACC + r)
+        e(f"    R4_V_MOV_B32_E32 {r}, R_IMM(0)")
+    mode0()
+    e(f"    G1250_S_WAIT_TENSORCNT {2 * (NST - 1)}")
+    e("    G1250_S_BARRIER_SIGNAL R_NEG(1)")
+    e("    G1250_S_BARRIER_WAIT 0xffff")
+    for x in ds_loads(0):
+        ds(x)
+    e("    R4_S_WAIT_LOADCNT 0")
+    for t in range(NSTEP):
+        e(f"    ; K step {t}")
+        e("    R4_S_WAIT_DSCNT 0")
+        last = t == NSTEP - 1
+        if not last:
+            signal(t)
+        for _ in wmma_row(t, 0):
+            pass
+        q = []
+        if not last:
+            e("    G1250_S_BARRIER_WAIT 0xffff")
+            if t + NST < NSTEP:
+                tdm(t + NST)
+            q = ds_loads(t + 1)
+        for i in range(1, 4):
+            for _ in wmma_row(t, i):
+                for x in q[:3]:
+                    ds(x)
+                q = q[3:]
+        assert not q
+    # ---- partial sums: [group][slice][64 rows of a wave][tile i 8 + j], a tile as its registers lie
+    mode0()
+    e(f"    R4_S_LSHL_B32 {T0}, {S_GRP}, R_IMM(2)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {S_SL}")
+    e(f"    R4_S_LSHL_B32 {T0}, {T0}, R_IMM(17)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_WAVE}, R_IMM(15)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(B0, S_PART, T0)
+    e(VA)
+    for k in range(64):
+        need(None, V_L16, ACC + 4 * k)
+        e(f"    G1250_GLOBAL_STORE_B128 {V_L16}, {4 * k}, {B0}, {k * 512}, M_SCOPE_DEV")
+    mode0()
+    e("    R4_S_WAIT_STORECNT 0")
+    # ---- arrive: 16 waves a group; done when the count passes the next multiple of 16
+    e(f"    R4_S_LSHL_B32 {T0}, {S_GRP}, R_IMM(7)")
+    add64(B1, S_CNT, T0)
+    e("    R4_V_MOV_B32_E32 32, R_IMM(1)")
+    e("    R4_V_MOV_B32_E32 33, R_IMM(0)")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_IMM(1)")
+    e(VA)
+    e(f"    G1250_GLOBAL_ATOMIC_ADD_U32 34, 33, 32, {B1}, 0, M_SCOPE_DEV|M_TH(1)")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {S_OLD}, 34")
+    # rows of the reduction, before the wait
+    e(f"    G1250_S_LSHL2_ADD_U32 {S_RB}, {S_SL}, {S_WAVE}")
+    e(f"    R4_S_LSHL_B32 {T4}, {S_MT}, R_IMM(8)")
+    e(f"    R4_S_LSHL_B32 {T5}, {S_RB}, R_IMM(4)")
+    e(f"    R4_S_ADD_CO_U32 {T4}, {T4}, {T5}               ; first row")
+    e(f"    R4_S_CMP_LT_U32 {T4}, {S_N}")
+    br("R4_S_CBRANCH_SCC0 .end")
+    e(f"    R4_S_AND_B32 {T0}, {S_OLD}, R_IMM(15)")
+    e(f"    R4_S_CMP_EQ_U32 {T0}, R_IMM(15)")
+    br("R4_S_CBRANCH_SCC1 .go")
+    label(".poll")
+    e(f"    G1250_GLOBAL_LOAD_B32 35, 33, {B1}, 0, M_SCOPE_DEV")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_READFIRSTLANE_B32 {T1}, 35")
+    e(f"    R4_S_XOR_B32 {T1}, {T1}, {S_OLD}")
+    e(f"    R4_S_CMP_LT_U32 {T1}, R_IMM(16)")
+    br("R4_S_CBRANCH_SCC1 .poll")
+    label(".go")
+    e("    R4_S_MOV_B32 S_EXEC_LO, R_NEG(1)")
+    e(f"    R4_S_LSHL_B32 {T0}, {S_GRP}, R_IMM(19)")
+    e(f"    R4_S_LSHL_B32 {T1}, {S_RB}, R_IMM(13)")
+    e(f"    R4_S_ADD_CO_U32 {T0}, {T0}, {T1}")
+    add64(B0, S_PART, T0)
+    for s in range(4):
+        for k in range(16):
+            need(RED + 64 * s + 4 * k, V_L16)
+            e(f"    G1250_GLOBAL_LOAD_B128 {lo(RED + 64 * s + 4 * k)}, {V_L16}, {B0}, {s * 131072 + k * 512}, M_SCOPE_DEV")
+    mode0()
+    # output addresses
+    e(f"    R4_S_SUB_CO_U32 {T5}, {S_N}, {T4}               ; rows left")
+    mul64(B1, T4, 8192 if up else 16384, T0)
+    addr64(B1, S_Y)
+    e(f"    R4_S_LSHL_B32 {T0}, {S_NT}, R_IMM({7 if up else 8})")
+    add64(B1, B1, T0)
+    if up:
+        e(f"    R4_V_LSHLREV_B32_E32 20, R_IMM(13), {V_R}")
+        e(f"    R4_V_LSHLREV_B32_E32 21, R_IMM(3), {V_H}")
+        e("    R4_V_ADD_NC_U32_E32 20, R_VSRC(20), 21")
+        e(f"    R4_V_LSHLREV_B32_E32 24, R_IMM(8), {V_R}")
+        e(f"    R4_S_LSHL_B32 {T0}, {T4}, R_IMM(8)")
+        e(f"    G1250_S_LSHL2_ADD_U32 {T0}, {S_NT}, {T0}")
+        add64(S_YS, S_YS, T0)
+    else:
+        e(f"    R4_V_LSHLREV_B32_E32 20, R_IMM(14), {V_R}")
+        e(f"    R4_V_LSHLREV_B32_E32 21, R_IMM(4), {V_H}")
+        e("    R4_V_ADD_NC_U32_E32 20, R_VSRC(20), 21")
+    e("    R4_S_WAIT_LOADCNT 0")
+    e(f"    R4_V_CMP_GT_U32_E32 {T5}, {V_R}               ; lanes of rows < n")
+    e("    R4_S_MOV_B32 S_EXEC_LO, S_VCC_LO")
+    for v in range(0, 64, 2):
+        pk_add(SUM + v, RED + v, RED + 64 + v)
+    for s in range(2, 4):
+        for v in range(0, 64, 2):
+            pk_add(SUM + v, RED + 64 * s + v, SUM + v)
+    mode0()
+    if up:
+        quant_const()
+        e("    R4_V_MOV_B32_E32 60, R_IMM(0)")
+        for b in range(4):
+            r0, r1 = SUM + 16 * b, SUM + 16 * b + 8
+            for v in range(16):
+                maxnum(r0 + v, r0 + v, 60)
+            for v in range(0, 16, 2):
+                pk_mul(r0 + v, r0 + v, r0 + v)
+            quant32(r0, r1, 40 + 4 * b)
+            if b == 0:
+                e("    R4_V_MOV_B32_E32 30, R_VSRC(33)")
+            else:
+                e(f"    R4_V_LSHLREV_B32_E32 34, R_IMM({8 * b}), 33")
+                e("    R4_V_OR_B32_E32 30, R_VSRC(30), 34")
+            e(VA)
+            e(f"    G1250_GLOBAL_STORE_B64 20, {40 + 4 * b}, {B1}, {b * 32}, M_SCOPE_DEV")
+            e(f"    G1250_GLOBAL_STORE_B64 20, {42 + 4 * b}, {B1}, {b * 32 + 16}, M_SCOPE_DEV")
+        e(f"    R4_V_CMP_EQ_U32_E32 R_IMM(0), {V_H}")
+        e("    R4_S_AND_B32 S_EXEC_LO, S_EXEC_LO, S_VCC_LO")
+        e(VA)
+        e(f"    G1250_GLOBAL_STORE_B32 24, 30, {S_YS}, 0, M_SCOPE_DEV")
+    else:
+        for j in range(8):
+            r = SUM + 8 * j
+            for v in range(4):
+                e(f"    G1250_V_CVT_PK_BF16_F32 {32 + 4 * j + v}, R_VSRC({r + 2 * v}), R_VSRC({r + 2 * v + 1})")
+        e(VA)
+        for j in range(8):
+            e(f"    G1250_GLOBAL_STORE_B128 20, {32 + 4 * j}, {B1}, {j * 32}, M_SCOPE_DEV")
+    label(".end")
+    e("    R4_S_WAIT_STORECNT 0")
+    e("    R4_S_ENDPGM")
+
+
+conv() if KIND == "conv" else gemm()
+e("    times 4096 dd 0xBF800000")
+os.makedirs(os.path.dirname(os.path.abspath(OUT)), exist_ok=True)
+with open(OUT, "w") as f:
+    f.write("\n".join(out) + "\n")
+ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../.."))
+subprocess.run([sys.executable, f"{ROOT}/toolchain/verify/g1250_hazard_fix.py", OUT, "--", "-w-unknown-warning",
+                f"-I{ROOT}/toolchain/isa/"], check=True)
